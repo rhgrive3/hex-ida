@@ -603,7 +603,8 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
     assert.equal(flushedBatches.length, 1);
     assert.deepEqual(flushedBatches[0].map((m) => m.newName), ['fn_zero', 'fn_one']);
 
-    // ABORTED mid-chunk -> remaining chunkBatch must NOT be flushed
+    // ABORTED mid-chunk -> already-committed pre-abort match (fn_zero) is flushed
+    // consistently with resAbort.named === 1, while unprocessed 0x2000 is excluded (#9766)
     const ac = new AbortController();
     let abortReads = 0;
     const abortBatches = [];
@@ -629,6 +630,8 @@ describe('v6-auto-hexsig-scanner (Track 2)', () => {
 
     assert.equal(resAbort.status, AUTO_ANALYSIS_STATUS.ABORTED);
     assert.equal(resAbort.named, 1);
-    assert.equal(abortBatches.length, 0);
+    assert.equal(abortBatches.length, 1);
+    assert.deepEqual(abortBatches[0].map((m) => m.newName), ['fn_zero']);
+    assert.equal(abortBatches[0].some((m) => m.vaHex === '0x2000'), false);
   });
 });

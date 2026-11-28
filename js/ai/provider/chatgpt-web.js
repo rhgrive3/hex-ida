@@ -208,9 +208,9 @@ export class UserscriptAIProvider extends AIProvider {
   }
 
   async setSelection(selection = {}, options = {}) {
-    const seq = ++this._selectionSeq;
     const provider = canonicalProviderId(selection.provider);
     if (provider === 'gemini') {
+      const seq = ++this._selectionSeq;
       if (seq === this._selectionSeq) {
         globalThis.__HEX_AI_PROVIDER__ = provider;
         try { globalThis.localStorage?.setItem?.('hex.ai.provider', provider); } catch { /* private mode */ }
@@ -218,6 +218,7 @@ export class UserscriptAIProvider extends AIProvider {
       return { provider: 'gemini', model: null, reasoning: null };
     }
     if (typeof this.chatgpt.bridge?.setSelection !== 'function') throw new AIError('provider_error', 'ChatGPT Web model selection is unavailable.');
+    const seq = ++this._selectionSeq;
     // Commit the provider only after the ChatGPT-side selection actually
     // succeeded: a failed selection must leave the previous provider active
     // instead of persisting 'chatgpt' on its own (#5455).

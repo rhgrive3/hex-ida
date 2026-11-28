@@ -1912,7 +1912,7 @@ export class V6Workbench {
         import('../analysis/signature/hexsig-auto-scanner.js'),
         import('../analysis/deobf/auto-analysis-queue.js'),
       ]);
-      if (gen !== this._autoGen || signal.aborted) return;
+      if (!isStillCurrent()) return;
 
       let binaryMeta = {};
       try {
@@ -1972,7 +1972,7 @@ export class V6Workbench {
       }
 
       // ── Phase 1: TIL Auto-Loader ──────────────────────────────────────────
-      if (gen !== this._autoGen || signal.aborted) return;
+      if (!isStillCurrent()) return;
       const tilCtrl = new AbortController();
       this._activeTilAbortController = tilCtrl;
       const onParentAbortForTil = () => {

@@ -208,7 +208,10 @@ function guardedDivision(n, opts, parentPrec, ptrSet, ptrMemo) {
     if (typeof divisor.value === 'bigint') constVal = divisor.value;
     else if (typeof divisor.value === 'number' && Number.isSafeInteger(divisor.value)) constVal = BigInt(divisor.value);
     else if (typeof divisor.value === 'string') {
-      try { constVal = BigInt(divisor.value.trim()); } catch { constVal = null; }
+      const trimmed = divisor.value.trim();
+      if (trimmed) {
+        try { constVal = BigInt(trimmed); } catch { constVal = null; }
+      }
     }
     if (constVal !== null) {
       if (BigInt.asUintN(bits, constVal) === 0n) {

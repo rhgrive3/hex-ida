@@ -200,9 +200,10 @@ test('swift_demangle_wasm: handles valid symbols and adversarial/oversized input
 
 test('ASRV under JS parity mode emits signed arithmetic right shift (not unsigned SHR)', () => {
   resetHexEngineForTest();
-  // asrv x0, x0, x1 (0x9AC12800); ret (0xD65F03C0)
+  // add x0, x0, #1 (0x91000400); asrv x0, x0, x1 (0x9AC12800); ret (0xD65F03C0)
+  // (3 words so it exercises arm64_general_emit rather than #9767's 2-word stub JS-parity fallback)
   const res = wasmDecompileArm64Function({
-    words: [0x9ac12800, 0xd65f03c0],
+    words: [0x91000400, 0x9ac12800, 0xd65f03c0],
     baseAddr: 0x1000n,
     funcName: 'asr_test',
   });

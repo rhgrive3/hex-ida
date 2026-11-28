@@ -565,3 +565,29 @@ test('css/components.css [P1/P2]: gutter highlight, undefined UI classes, aria-c
   const provenanceMatches = componentsCssSrc.match(/\.product-ui-ready\s+\.ui-decompiler-provenance\s*>\s*\.ui-code-toolbar:first-child\s*\{/g) || [];
   assert.equal(provenanceMatches.length, 1, 'duplicate provenance toolbar selector must be consolidated into 1 block');
 });
+
+test('V6Workbench [recheck]: _runAutoAnalysisPipeline stops before Phase 1 TIL when providers.isCurrent() is false', async () => {
+  const wb = new V6Workbench(null, {
+    hexdbFactory: () => ({ open: async () => {}, close: async () => {} }),
+  });
+  let tilManifestRequested = false;
+  let binaryMetaCalled = false;
+  const ctrl = new AbortController();
+  wb._autoGen = 1;
+  wb._autoAbortController = ctrl;
+  await wb._runAutoAnalysisPipeline(1, ctrl.signal, {
+    isCurrent: () => false,
+    getBinaryMeta: () => {
+      binaryMetaCalled = true;
+      return { platform: 'ios', arch: 'arm64' };
+    },
+    tilFetchManifest: async () => {
+      tilManifestRequested = true;
+      throw new Error('must-not-fetch-til');
+    },
+    getFunctions: () => [],
+    getDeobfCandidates: () => [],
+  });
+  assert.equal(binaryMetaCalled, false, 'stale generation must exit right after dynamic imports');
+  assert.equal(tilManifestRequested, false, 'stale generation must not launch Phase 1 TIL auto-loader');
+});

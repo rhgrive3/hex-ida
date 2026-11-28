@@ -670,20 +670,44 @@ async function waitWithSignal(promise, signal) {
 function batchedScanAccess(scanAccess, opts) {
   if (typeof scanAccess !== 'function') return scanAccess;
   const state = burstScopedState(ACCESS_BATCHES, scanAccess, opts,
-    () => ({ promise: null, groups: null, scannedOffsets: new Set(), failed: false }));
+    () => ({ promise: null, inFlight: null, groups: null, scannedOffsets: new Set(), failed: false }));
   const isAborted = () => Boolean(opts?.signal?.aborted || opts?.isCancelled?.());
+  const awaitEntry = async (entry) => {
+    const waiter = {};
+    entry.waiters.add(waiter);
+    try {
+      const waiterAborted = await waitWithSignal(entry.promise, opts?.signal || null);
+      if (waiterAborted || isAborted()) {
+        entry.waiters.delete(waiter);
+        if (entry.waiters.size === 0 && !entry.deferred) {
+          entry.parentAborted = true;
+          if (!entry.controller.signal.aborted) {
+            entry.controller.abort('pinpoint-parent-abort');
+          }
+          if (state.promise === entry.promise) {
+            state.promise = null;
+            state.inFlight = null;
+          }
+        }
+        return true;
+      }
+      return false;
+    } finally {
+      entry.waiters.delete(waiter);
+    }
+  };
   return async (requested = []) => {
     if (isAborted()) return emptyGroups();
     while (!state.failed && !isAborted()) {
       const toScan = missingOffsets(state, opts, requested);
       if (!toScan.length) break;
 
-      if (state.promise) {
+      if (state.promise && state.inFlight) {
         if (opts?.deferAccessScan === true && !state.groups) {
           state.promise.catch(() => {});
           return emptyGroups();
         }
-        const waiterAborted = await waitWithSignal(state.promise, opts?.signal || null);
+        const waiterAborted = await awaitEntry(state.inFlight);
         if (waiterAborted || isAborted()) return emptyGroups();
         continue;
       }
@@ -694,6 +718,13 @@ function batchedScanAccess(scanAccess, opts) {
       let operation = null;
       let timedOut = false;
       let onControllerAbort = null;
+      const entry = {
+        promise: null,
+        controller,
+        waiters: new Set(),
+        parentAborted: false,
+        deferred: false,
+      };
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => {
           timedOut = true;
@@ -719,12 +750,12 @@ function batchedScanAccess(scanAccess, opts) {
       }
       const inFlight = Promise.race([Promise.resolve(operation), timeout])
         .then((groups) => {
-          if (timedOut || controller.signal.aborted) return state.groups || emptyGroups();
+          if (timedOut || entry.parentAborted || controller.signal.aborted) return state.groups || emptyGroups();
           mergeScannedGroups(state, toScan, groups);
           return state.groups;
         })
         .catch(() => {
-          if (timedOut || (!controller.signal.aborted && !isAborted())) {
+          if (timedOut || (!entry.parentAborted && !controller.signal.aborted && !isAborted())) {
             state.failed = true;
           }
           return state.groups || emptyGroups();
@@ -732,16 +763,22 @@ function batchedScanAccess(scanAccess, opts) {
         .finally(() => {
           if (timer != null) clearTimeout(timer);
           if (onControllerAbort) controller.signal.removeEventListener('abort', onControllerAbort);
-          if (state.promise === inFlight) state.promise = null;
+          if (state.promise === inFlight) {
+            state.promise = null;
+            state.inFlight = null;
+          }
         });
+      entry.promise = inFlight;
       state.promise = inFlight;
+      state.inFlight = entry;
 
       if (opts?.deferAccessScan === true && !state.groups) {
         // Avoid stalling the initial interactive query on a whole-binary scan.
+        entry.deferred = true;
         inFlight.catch(() => {});
         return emptyGroups();
       }
-      const waiterAborted = await waitWithSignal(inFlight, opts?.signal || null);
+      const waiterAborted = await awaitEntry(entry);
       if (waiterAborted || isAborted()) return emptyGroups();
     }
     if (isAborted()) return emptyGroups();
