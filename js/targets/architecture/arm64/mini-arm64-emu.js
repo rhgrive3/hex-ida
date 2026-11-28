@@ -1035,7 +1035,7 @@ export class MiniArm64Emu {
         const size = (w >>> 30) & 3;
         const opc = (w >>> 22) & 3;
         const opt = (w >>> 13) & 7;
-        if ((size === 3 && opc === 2) || (opt !== 2 && opt !== 3 && opt !== 6 && opt !== 7)) {
+        if ((size === 3 && opc === 2) || (opc === 3 && size >= 2) || (opt !== 2 && opt !== 3 && opt !== 6 && opt !== 7)) {
           this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
           break;
         }
@@ -1065,8 +1065,10 @@ export class MiniArm64Emu {
           if (v === null) break;
           this.setGpr(rt, BigInt.asUintN(64, signExtendBig(v, width * 8)));
         } else {
-          this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
-          break;
+          // opc === 3 && size < 2: 32-bit sign-extending LDRSB/LDRSH Wt
+          const v = this.readInt(addr, width);
+          if (v === null) break;
+          this.setGpr(rt, BigInt.asUintN(32, signExtendBig(v, width * 8)));
         }
         this.pc = nextPc;
         continue;

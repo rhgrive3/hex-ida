@@ -123,6 +123,46 @@ test('MiniArm64Emu pre/post-index LDRSB/LDRSH/LDRSW (opc=2,3) sign-extend and up
   assert.equal(badPre.stopReason, HEX_EMU_STOP_REASON.UNSUPPORTED_INSN);
 });
 
+test('MiniArm64Emu register-offset 32-bit LDRSB/LDRSH Wt (opc=3, size<2) sign-extend to 32-bit and reject size>=2', () => {
+  const data = new Uint8Array([
+    0x80, 0x00, 0x00, 0x00, // +0: -128 (i8)
+    0x00, 0x80, 0x00, 0x00, // +4: -32768 (i16)
+    0xfe, 0x00, 0x00, 0x00, // +8: -2 (i8)
+  ]);
+  // ldrsb w0, [x1, x2]         (size=0, opc=3, rm=2, opt=3, S=0, rn=1, rt=0): 0x38e26820
+  // ldrsh w3, [x1, x4, lsl #1] (size=1, opc=3, rm=4, opt=3, S=1, rn=1, rt=3): 0x78e47823
+  // ldrsb w5, [x1, w6, sxtw]   (size=0, opc=3, rm=6, opt=6, S=0, rn=1, rt=5): 0x38e6c825
+  // ret
+  const code = u32WordsToBytes([
+    0x38e26820,
+    0x78e47823,
+    0x38e6c825,
+    0xd65f03c0,
+  ]);
+  const emu = new MiniArm64Emu([
+    { va: 0x10000n, bytes: code, prot: HEX_EMU_PROT.R | HEX_EMU_PROT.X },
+    { va: 0x20000n, bytes: data, prot: HEX_EMU_PROT.R | HEX_EMU_PROT.W },
+  ], [], {
+    entryVa: 0x10000n,
+    initialRegs: { 1: 0x20000n, 2: 0n, 4: 2n, 6: 8n },
+  });
+  const res = emu.run();
+  assert.equal(res.stopReason, HEX_EMU_STOP_REASON.RETURN_OK);
+  assert.equal(res.x0, 0xffffff80n);
+  assert.equal(emu.getGpr(3), 0xffff8000n);
+  assert.equal(emu.getGpr(5), 0xfffffffen);
+  assert.equal(res.cowPagesUsed, 0);
+
+  // Unallocated register-offset opc=3 with size=2 (0xb8e26820) and size=3 (0xf8e26820)
+  for (const word of [0xb8e26820, 0xf8e26820]) {
+    const bad = runMiniArm64Emu([
+      { va: 0x10000n, bytes: u32WordsToBytes([word, 0xd65f03c0]), prot: HEX_EMU_PROT.R | HEX_EMU_PROT.X },
+      { va: 0x20000n, bytes: data, prot: HEX_EMU_PROT.R | HEX_EMU_PROT.W },
+    ], [], { entryVa: 0x10000n, initialRegs: { 1: 0x20000n, 2: 0n } });
+    assert.equal(bad.stopReason, HEX_EMU_STOP_REASON.UNSUPPORTED_INSN);
+  }
+});
+
 // =============================================================================
 // 2. MiniArm64Emu: initialRegs[31] (SP), unallocated encodings, BSS/bounds, fetch, BLR stub, cross-page dirtySpans
 // =============================================================================

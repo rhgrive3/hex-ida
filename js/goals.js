@@ -194,7 +194,7 @@ export const GOALS = [
     weak: [/upgrade/i, /grow/i, /rank/i, /強化/, /育成/],
     avoid: [
       /(?:log|verbosity|battery|zoom|compression|mip(?:map)?|window|api|feature|debug|error|warning|trace|severity|nesting|indent|low)[\s_-]*level/i,
-      /\b(?:Marketing[\s_-]*Ad|Ad|Log|Logger|Trace|Debug|Console|Severity)[\w\s_-]{0,32}Error[^\r\n]{0,256}?level\b/i,
+      /\b(?:Marketing[\s_-]*Ad|Ad|Log|Logger|Trace|Debug|Console|Severity)[\w\s_-]{0,32}?Error[^\r\n]{0,256}?level\b/i,
       /\b(?:alloc(?:ator)?|prev->levels|even one level|level\s*>=\s*1|skiplist\w*)\b|lla_skiplist\w*/i,
       /(?:crank|frank|prank|drank|shrank)/i,
       /^_*(?:exp|exp2|exp10|expm1|frexp|ldexp)$/i,
@@ -221,7 +221,7 @@ export const GOALS = [
       /(?:menu|tab[\s_-]*bar|bar[\s_-]*button|nav(?:igation)?|tool[\s_-]*bar|list|collection[\s_-]*view|status|accessibility)[\s_-]*items?/i,
       /material[\s_-]*(?:design|shader|texture|pbr|diffuse|specular|albedo|metallic|roughness)/i,
       /\bad[\s_-]*inventory\b/i,
-      /(?:Marketing[\s_-]*Ad|Ad[\s_-]*Unit|Ad[\s_-]*User|Ad[\s_-]*Slot|Ad[\s_-]*Request|Ad[\s_-]*Placement)[^\r\n]{0,256}?inventory\b/i,
+      /(?:Marketing[\s_-]*Ad|Ad[\s_-]*Unit|Ad[\s_-]*User|Ad[\s_-]*Slot|Ad[\s_-]*Request|Ad[\s_-]*Placement)[^\r\n]{0,256}?inventory(?!(?:ing|ed)\b)/i,
     ],
     expects: { numeric: true, store: true },
   },
