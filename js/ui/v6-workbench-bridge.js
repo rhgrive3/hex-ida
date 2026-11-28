@@ -879,6 +879,9 @@ export class V6Workbench {
     const cxxRtti = wasmAnalysis.cxxRtti && typeof wasmAnalysis.cxxRtti === 'object'
       ? wasmAnalysis.cxxRtti
       : null;
+    const objcMethods = wasmAnalysis.objcMethods && typeof wasmAnalysis.objcMethods === 'object'
+      ? wasmAnalysis.objcMethods
+      : null;
     const unifiedMetadata = wasmAnalysis.unifiedMetadata && typeof wasmAnalysis.unifiedMetadata === 'object'
       ? wasmAnalysis.unifiedMetadata
       : null;
@@ -957,6 +960,7 @@ export class V6Workbench {
       jumpTables: jumpTableList,
       constTables: constTableList,
       objcSwift,
+      objcMethods,
       cxxRtti,
       unifiedMetadata,
       virtualTree,
@@ -1001,6 +1005,14 @@ export class V6Workbench {
 
   getCxxRtti() {
     return this._wasmIndex?.cxxRtti ?? this._wasmAnalysis?.cxxRtti ?? null;
+  }
+
+  getUnifiedMetadata() {
+    return this._wasmIndex?.unifiedMetadata ?? this._wasmAnalysis?.unifiedMetadata ?? null;
+  }
+
+  getObjcMethods() {
+    return this._wasmIndex?.objcMethods ?? this._wasmAnalysis?.objcMethods ?? null;
   }
 
   getVirtualTree() {

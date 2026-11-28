@@ -172,6 +172,7 @@
     padding: 3px max(3px, var(--ui-safe-right)) 3px 3px;
   }
   .product-ui-ready .ui-nav-item { min-height: var(--ui-touch); font-size: 10px; }
+  .product-ui-ready .integrity-banner { padding-right: calc(72px + var(--ui-safe-right, 0px)); }
   .product-ui-ready .ui-delta-strip { padding-right: calc(72px + var(--ui-safe-right, 0px)); }
   .product-ui-ready .ui-route-host { padding-top: var(--ui-space-2); padding-right: calc(72px + var(--ui-safe-right)); padding-bottom: var(--ui-space-2); }
   .product-ui-ready .ui-code-route .statusbar { padding-bottom: 0; padding-right: 70px; }

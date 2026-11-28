@@ -732,6 +732,7 @@ export class App {
     const msg = formatProjectError(error, lang());
     this._saveErrorActive = true;
     this._lastSaveErrorMessage = msg;
+    this.store?.set?.({ saveError: msg || null });
     const stRight = this.dom?.stRight;
     if (stRight) {
       stRight.classList?.add('status-save-error');
@@ -763,6 +764,7 @@ export class App {
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
     this._lastSaveErrorMessage = '';
+    this.store?.set?.({ saveError: null });
     const badges = [];
     if (this._saveErrorBadgeText) badges.push(this._saveErrorBadgeText);
     const currentBadge = t('status.saveFailed');
@@ -1515,6 +1517,11 @@ export class App {
     if (wa && (wa !== this._lastIngestedWasmAnalysis || !this.v6Workbench?._wasmAnalysis)) {
       this._lastIngestedWasmAnalysis = wa;
       try { this.v6Workbench?.ingestWasmAnalysis?.(wa); } catch { /* non-fatal */ }
+      try {
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          document.dispatchEvent(new CustomEvent('hex:wasm-analysis-updated'));
+        }
+      } catch { /* non-fatal */ }
     }
   }
 
@@ -2272,6 +2279,11 @@ export class App {
       this.viewer?.setSymbols?.(this.symbols);
       this.syncSymbolsStore();
       this.updateChrome?.();
+      try {
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } }));
+        }
+      } catch { /* non-fatal */ }
       toast(isUndo ? pick('名前の変更を元に戻しました', 'Undid rename') : pick('名前の変更をやり直しました', 'Redid rename'));
       return true;
     }

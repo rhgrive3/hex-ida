@@ -22,7 +22,16 @@ const hex = (value) => {
 const bytesHex = (bytes) => Array.from(bytes || [], (b) => Number(b).toString(16).padStart(2, '0').toUpperCase()).join(' ');
 
 function nameAt(app, addr) {
-  try { return app?.symbols?.nameAt?.(addr) || `sub_${addr.toString(16).toUpperCase()}`; } catch { return hex(addr); }
+  try {
+    const sym = app?.symbols?.nameAt?.(addr);
+    if (sym) return sym;
+    const sem = app?.v6Workbench?.getSemanticName?.(addr);
+    const semName = sem?.nameEn || sem?.labelJa || sem?.naming?.nameEn || sem?.naming?.labelJa || '';
+    if (semName) return semName;
+    return `sub_${addr.toString(16).toUpperCase()}`;
+  } catch {
+    return hex(addr);
+  }
 }
 
 function reasonText(reason) {

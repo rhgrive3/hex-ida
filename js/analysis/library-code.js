@@ -92,6 +92,13 @@ function classifyAt(app, addr, learned) {
     }
     return first;
   }
+  try {
+    const cxxOwner = app?.v6Workbench?.getFunctionEnrichment?.(addr)?.cxxClass?.primaryOwner;
+    if (typeof cxxOwner === 'string' && cxxOwner) {
+      const hit = classifyClassName(app, cxxOwner, learned);
+      if (hit) return { ...hit, via: 'cxx-rtti' };
+    }
+  } catch { /* optional */ }
   let name = null;
   try { name = symbols.nameAt?.(addr) ?? null; } catch { name = null; }
   return classifyName(name, learned);
@@ -130,8 +137,9 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
   if (!symbols || !funcs || !Number.isSafeInteger(funcs.length)) return emptyIndex();
   const gen = symbols.gen ?? 0;
   const fields = app.fields || null;
+  const cxxRtti = app?.v6Workbench?.getCxxRtti?.() || null;
   const cached = cache.get(symbols);
-  if (cached && cached.gen === gen && cached.fields === fields) return cached.index;
+  if (cached && cached.gen === gen && cached.fields === fields && cached.cxxRtti === cxxRtti) return cached.index;
   const learned = learnedOf(app);
   const folded = new Set();
   const byAddr = new Map();
@@ -155,7 +163,7 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
     }
   }
   const index = { folded, byAddr, vendors, total: funcs.length, foldedCount: folded.size };
-  cache.set(symbols, { gen, fields, index });
+  cache.set(symbols, { gen, fields, cxxRtti, index });
   return index;
 }
 

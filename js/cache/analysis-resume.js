@@ -65,6 +65,7 @@ function captureSymbols(app) {
     flags:sym.flags,
     funcs:sym.funcs,
     funcEnds:sym.funcEnds || null,
+    funcPrototypes:sym.funcPrototypes instanceof Map ? Object.fromEntries(sym.funcPrototypes) : {},
     regions:app?.store?.get?.('regions') || [],
     capped:!!sym.capped,
     symbolTruth:sym.symbolTruth || null,

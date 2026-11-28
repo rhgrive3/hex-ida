@@ -274,6 +274,7 @@ export function createApi(app, out, options = {}) {
       if (app.notes.setName(a, name) === false) return false;
       app.symbols.rename(a, name);
       app.viewer.setSymbols(app.symbols);
+      try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr: a } })); } catch { /* ignore */ }
       return true;
     },
 

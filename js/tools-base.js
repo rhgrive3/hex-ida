@@ -1318,7 +1318,10 @@ export function showComment(app, addr) {
 }
 
 export function showNotes(app) {
-  const sheet = new Sheet(pick('自分で付けた名前とメモ', 'Saved names & notes'));
+  let unsubNotes = null;
+  const sheet = new Sheet(pick('自分で付けた名前とメモ', 'Saved names & notes'), {
+    onClose: () => { unsubNotes?.(); unsubNotes = null; },
+  });
   const render = () => {
     body.replaceChildren();
     if (app.notes.dirty) {
@@ -1400,6 +1403,7 @@ export function showNotes(app) {
             else for (const e of app.notes.nameEntries()) app.symbols.rename(e.addr, e.name);
           }
           app.viewer.setSymbols(app.symbols);
+          try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
           app.updateChrome?.();
           sh.close();
           render();
@@ -1424,6 +1428,7 @@ export function showNotes(app) {
             const saved = app.notes.clear();
             app.clearUndoHistory?.();
             app.viewer.setSymbols(app.symbols);
+            try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
             app.updateChrome?.();
             render();
             if (!saved) { notePersistenceFailure(app, pick('全消去', 'Clear all')); return; }
@@ -1436,6 +1441,8 @@ export function showNotes(app) {
   };
   const body = el('div');
   sheet.body.append(body);
+  const unsub = app.notes?.subscribe?.(() => render());
+  unsubNotes = typeof unsub === 'function' ? unsub : null;
   render();
 }
 
