@@ -118,7 +118,8 @@ export function createHexAIContext(app) {
       const limits = opts.limits && typeof opts.limits === 'object' && !Array.isArray(opts.limits) ? opts.limits : {};
       result = await api[method](snapshot, request, { signal:opts.signal ?? null, limits });
     } catch (error) {
-      rethrowWithExactAbortReason(opts.signal, error);
+      if (!isCancel) rethrowWithExactAbortReason(opts.signal, error);
+      throw error;
     }
     if (!isCancel) abortIfNeeded(opts.signal);
     if (!result || typeof result !== 'object' || Array.isArray(result)) {

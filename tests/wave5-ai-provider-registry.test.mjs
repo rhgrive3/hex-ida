@@ -324,3 +324,46 @@ test('registry & registry-query-base: AnalysisQueryAPI decompile string, continu
     (err) => err?.type === 'invalid_tool_call',
   );
 });
+
+test('chatgpt-web [recheck]: invalid setSelection does not bump _selectionSeq and suppress valid in-flight selection', async () => {
+  const prevProvider = globalThis.__HEX_AI_PROVIDER__;
+  try {
+    globalThis.__HEX_AI_PROVIDER__ = 'gemini';
+    let resolveChatgpt;
+    const up = new UserscriptAIProvider({
+      bridge: {
+        request: async () => '{"type":"final","answer":"ok"}',
+        setSelection: () => new Promise((resolve) => { resolveChatgpt = resolve; }),
+      },
+      fetchImpl: async () => ({ ok: false, status: 500 }),
+    });
+
+    const pValid = up.setSelection({ provider: 'chatgpt-web', model: 'gpt-5' });
+    await assert.rejects(() => up.setSelection({ provider: 'bogus-provider' }), /Unknown AI provider/);
+    resolveChatgpt({ model: 'gpt-5' });
+    await pValid;
+    assert.equal(globalThis.__HEX_AI_PROVIDER__, 'chatgpt', 'invalid call must not swallow valid in-flight selection commit');
+  } finally {
+    if (prevProvider === undefined) delete globalThis.__HEX_AI_PROVIDER__;
+    else globalThis.__HEX_AI_PROVIDER__ = prevProvider;
+  }
+});
+
+test('registry-base [recheck]: non-number maxInstructions ("", false) does not coerce to 0 instruction limit', async () => {
+  const observedMax = [];
+  const reg = createHexToolRegistry({
+    architecture: 'arm64',
+    analyze: async (addr, _end, opts) => {
+      observedMax.push(opts.maxInstructions);
+      return {
+        address: addr,
+        instructions: [{ address: BigInt(addr), mnemonic: 'ret', operands: '' }],
+      };
+    },
+  }, { maxDisassembly: 500 });
+
+  await reg.legacyTools.__loader.get(0x1000n, { maxInstructions: '' });
+  await reg.legacyTools.__loader.get(0x2000n, { maxInstructions: false });
+  assert.equal(observedMax[0], 500);
+  assert.equal(observedMax[1], 499);
+});
