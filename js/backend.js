@@ -500,7 +500,7 @@ export class Backend {
     return 'platform';
   }
 
-  call(t, payload, transfer, onProgress) { return this._callTo(this._engineWorker(t), t, payload, transfer, onProgress); }
+  call(t, payload, transfer, onProgress, options) { return this._callTo(this._engineWorker(t), t, payload, transfer, onProgress, options); }
 
   _releaseDisassembly(error) {
     if (this._disasmWorker) { this._disasmWorker.terminate(); this._disasmWorker = null; }
@@ -2094,7 +2094,7 @@ export class Backend {
 
   _dispatch(job) {
     job.dispatchedWantAsm = !!job.wantAsm;
-    this.call('chunk', { regionId: job.regionId, chunk: job.chunk, wantAsm: job.dispatchedWantAsm }, undefined, { trackLastRequest: false })
+    this.call('chunk', { regionId: job.regionId, chunk: job.chunk, wantAsm: job.dispatchedWantAsm }, undefined, null, { trackLastRequest: false })
       .then(
         (res) => this._finishChunk(job, res),
         (err) => this._finishChunk(job, null, err),

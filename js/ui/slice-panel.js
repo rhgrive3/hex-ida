@@ -7,6 +7,8 @@
  * construction (`textContent` only, never `innerHTML`).
  */
 
+import { pick } from '../i18n.js';
+
 export const SLICE_DIRECTIONS = Object.freeze(['backward', 'forward']);
 
 export const DEOBF_BADGE_KINDS = Object.freeze({
@@ -270,26 +272,32 @@ export function renderSlicePanel(controller, options = {}) {
   const root = el('aside', 'hex-drawer hex-slice-panel');
   root.setAttribute('role', 'complementary');
   root.setAttribute('data-panel', 'slice-drawer');
-  root.setAttribute('aria-label', 'Value Slice Provenance');
+  root.setAttribute('aria-label', pick('値スライスの由来', 'Value Slice Provenance'));
 
   const header = el('div', 'hex-drawer-header');
-  const titleEl = el('h3', 'hex-drawer-title', 'Value Slice');
+  const titleEl = el('h3', 'hex-drawer-title', pick('値スライス', 'Value Slice'));
   const targetMeta = el('div', 'hex-slice-root-meta', '');
   const closeBtn = el('button', 'hex-drawer-close', '×');
   closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', 'Close');
-  closeBtn.addEventListener('click', () => controller.close(), { signal });
+  closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
+  let destroyed = false;
+  let destroy = () => {};
+  closeBtn.addEventListener('click', () => {
+    controller.close();
+    destroy();
+    if (typeof options.onClose === 'function') options.onClose();
+  }, { signal });
   header.appendChild(titleEl);
   header.appendChild(targetMeta);
   header.appendChild(closeBtn);
 
   const controls = el('div', 'hex-slice-controls');
-  const backBtn = el('button', 'hex-slice-dir-btn', 'Backward');
+  const backBtn = el('button', 'hex-slice-dir-btn', pick('後方スライス', 'Backward'));
   backBtn.type = 'button';
   backBtn.setAttribute('data-dir', 'backward');
   backBtn.addEventListener('click', () => controller.setDirection('backward'), { signal });
 
-  const fwdBtn = el('button', 'hex-slice-dir-btn', 'Forward');
+  const fwdBtn = el('button', 'hex-slice-dir-btn', pick('前方スライス', 'Forward'));
   fwdBtn.type = 'button';
   fwdBtn.setAttribute('data-dir', 'forward');
   fwdBtn.addEventListener('click', () => controller.setDirection('forward'), { signal });
@@ -301,7 +309,7 @@ export function renderSlicePanel(controller, options = {}) {
     controller.setFilter({ onlyDeobfuscated: Boolean(deobfOnlyCheck.checked) });
   }, { signal });
   deobfOnlyLabel.appendChild(deobfOnlyCheck);
-  deobfOnlyLabel.appendChild(el('span', '', 'Deobfuscated only'));
+  deobfOnlyLabel.appendChild(el('span', '', pick('難読化解除のみ', 'Deobfuscated only')));
 
   const summaryBadge = el('span', 'hex-slice-deobf-summary', '');
   controls.appendChild(backBtn);
@@ -410,14 +418,25 @@ export function renderSlicePanel(controller, options = {}) {
 
   sync(controller.getState());
   const unsubscribe = controller.subscribe(sync);
+  if (
+    options.container
+    && typeof options.container.appendChild === 'function'
+    && !root.isConnected
+    && root.parentNode !== options.container
+  ) {
+    options.container.appendChild(root);
+  }
+  destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    unsubscribe();
+    ac.abort();
+    root.remove?.();
+  };
 
   return {
     element: root,
-    destroy: () => {
-      unsubscribe();
-      ac.abort();
-      root.remove?.();
-    },
+    destroy,
     sync: () => sync(controller.getState()),
   };
 }

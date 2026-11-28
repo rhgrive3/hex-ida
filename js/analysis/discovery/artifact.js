@@ -1022,7 +1022,7 @@ function normalizeProducerRunV2(input) {
 function canonicalCandidatesV2(raw) {
   return arrayItems(raw, 'discovery-artifact-candidates-invalid')
     .map((item) => createFunctionCandidate(item))
-    .sort((a, b) => compareAddress(a.start, b.start) || String(a.architectureId ?? '').localeCompare(String(b.architectureId ?? '')));
+    .sort((a, b) => compareAddress(a.start, b.start) || (() => { const sa = String(a.architectureId ?? ''); const sb = String(b.architectureId ?? ''); return sa < sb ? -1 : sa > sb ? 1 : 0; })());
 }
 
 function conflictRecordV2(candidate, conflict, index) {

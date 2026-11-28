@@ -82,6 +82,7 @@ export class HexDbIdbBackend {
     this._shards = new Map();
     this._lru = new Map();
     this._dirtyKeys = new Map();
+    this._legacyRecordIds = new Map();
     this._totalBytes = 0;
     this._evictedCount = 0;
     this._degraded = false;
@@ -104,7 +105,10 @@ export class HexDbIdbBackend {
   }
 
   _recordKey(shard, key) {
-    return `${this._binaryKey}::${shard}::${key}`;
+    const b = String(this._binaryKey);
+    const s = String(shard);
+    const k = String(key);
+    return `v2:${b.length}:${b}:${s.length}:${s}:${k}`;
   }
 
   _compositeKey(shard, key) {
@@ -130,6 +134,7 @@ export class HexDbIdbBackend {
       shards: shardsCopy,
       lru: new Map(this._lru),
       dirtyKeys: new Map(this._dirtyKeys),
+      legacyRecordIds: new Map(this._legacyRecordIds),
       totalBytes: this._totalBytes,
       evictedCount: this._evictedCount,
       degraded: this._degraded,
@@ -141,6 +146,7 @@ export class HexDbIdbBackend {
     this._shards = snap.shards;
     this._lru = snap.lru;
     this._dirtyKeys = snap.dirtyKeys;
+    this._legacyRecordIds = snap.legacyRecordIds;
     this._totalBytes = snap.totalBytes;
     this._evictedCount = snap.evictedCount;
     this._degraded = snap.degraded;
@@ -255,9 +261,10 @@ export class HexDbIdbBackend {
     await txDone(tx);
   }
 
-  async _evictOldestEntries(count = 16, protectedCompositeKeys = null) {
+  async _evictOldestEntries(count = 16, protectedCompositeKeys = null, rollbackSnap = null) {
     let evicted = 0;
     const toDelete = [];
+    const evictedEntries = [];
     for (const [ck, entry] of this._lru) {
       if (evicted >= count) break;
       if (protectedCompositeKeys && protectedCompositeKeys.has(ck)) continue;
@@ -270,7 +277,13 @@ export class HexDbIdbBackend {
       }
       this._lru.delete(ck);
       this._dirtyKeys.delete(ck);
-      toDelete.push(this._recordKey(entry.shard, entry.key));
+      const canonicalId = this._recordKey(entry.shard, entry.key);
+      toDelete.push(canonicalId);
+      const legacyId = this._legacyRecordIds.get(ck);
+      if (legacyId != null && legacyId !== canonicalId) {
+        toDelete.push(legacyId);
+      }
+      evictedEntries.push({ ck, shard: entry.shard, key: entry.key });
       this._evictedCount += 1;
       this._degraded = true;
       evicted += 1;
@@ -283,16 +296,35 @@ export class HexDbIdbBackend {
       }
       await txDone(tx);
     }
+    for (const item of evictedEntries) {
+      this._legacyRecordIds.delete(item.ck);
+      if (rollbackSnap) {
+        const snapMap = rollbackSnap.shards.get(item.shard);
+        if (snapMap && snapMap.has(item.key)) {
+          const prev = snapMap.get(item.key);
+          rollbackSnap.totalBytes -= prev.byteLength;
+          snapMap.delete(item.key);
+          if (snapMap.size === 0) rollbackSnap.shards.delete(item.shard);
+        }
+        rollbackSnap.lru.delete(item.ck);
+        rollbackSnap.dirtyKeys.delete(item.ck);
+        rollbackSnap.legacyRecordIds.delete(item.ck);
+      }
+    }
+    if (rollbackSnap && evicted > 0) {
+      rollbackSnap.evictedCount = this._evictedCount;
+      rollbackSnap.degraded = this._degraded;
+    }
     return evicted;
   }
 
-  async _withQuotaRetry(fn, protectedCompositeKeys = null) {
+  async _withQuotaRetry(fn, protectedCompositeKeys = null, rollbackSnap = null) {
     try {
       return await fn();
     } catch (err) {
       if (!isQuotaError(err)) throw err;
       const evictBatch = Math.max(1, Math.ceil(this._lru.size * 0.25));
-      const evicted = await this._evictOldestEntries(evictBatch, protectedCompositeKeys);
+      const evicted = await this._evictOldestEntries(evictBatch, protectedCompositeKeys, rollbackSnap);
       if (evicted === 0) throw err;
       return await fn();
     }
@@ -315,6 +347,7 @@ export class HexDbIdbBackend {
       this._shards.clear();
       this._lru.clear();
       this._dirtyKeys.clear();
+      this._legacyRecordIds.clear();
       this._totalBytes = 0;
 
       const readTx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readonly');
@@ -334,7 +367,15 @@ export class HexDbIdbBackend {
           map = new Map();
           this._shards.set(rec.shard, map);
         }
+        const canonicalId = this._recordKey(rec.shard, rec.key);
+        const ck = this._compositeKey(rec.shard, rec.key);
+        if (rec.id !== canonicalId) {
+          this._legacyRecordIds.set(ck, rec.id);
+          if (map.has(rec.key)) continue;
+        }
         const bytes = normalizeValueBytes(rec.value);
+        const prev = map.get(rec.key);
+        if (prev) this._totalBytes -= prev.byteLength;
         map.set(rec.key, bytes);
         this._totalBytes += bytes.byteLength;
         this._touchLru(rec.shard, rec.key, bytes.byteLength);
@@ -420,12 +461,16 @@ export class HexDbIdbBackend {
     const builtWal = this._wal.buildCompactedBuffer({ writeCheckpointMarker: true });
     const nextCheckpointCount = this._checkpointCount + 1;
 
+    let clearedLegacyKeys = [];
     await this._withQuotaRetry(async () => {
+      const txClearedLegacy = [];
       const tx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readwrite');
       const shardStore = tx.objectStore(IDB_STORE_SHARDS);
       for (let i = 0; i < dirtySnapshot.length; i++) {
         const entry = dirtySnapshot[i];
+        const ck = this._compositeKey(entry.shard, entry.key);
         const id = this._recordKey(entry.shard, entry.key);
+        const legacyId = this._legacyRecordIds.get(ck);
         if (entry.op === 'put') {
           shardStore.put({
             id,
@@ -436,6 +481,10 @@ export class HexDbIdbBackend {
           });
         } else {
           shardStore.delete(id);
+        }
+        if (legacyId != null && legacyId !== id) {
+          shardStore.delete(legacyId);
+          txClearedLegacy.push(ck);
         }
       }
       tx.objectStore(IDB_STORE_WAL).put({
@@ -451,6 +500,7 @@ export class HexDbIdbBackend {
         updatedAt: Date.now(),
       });
       await txDone(tx);
+      clearedLegacyKeys = txClearedLegacy;
     });
 
     // Commit in-memory WAL compaction, checkpoint counter, and dirtyKeys ONLY AFTER txDone succeeds!
@@ -458,6 +508,9 @@ export class HexDbIdbBackend {
     this._checkpointCount = nextCheckpointCount;
     this._lastCheckpointLsn = durableLsn;
     this._dirtyKeys.clear();
+    for (const ck of clearedLegacyKeys) {
+      this._legacyRecordIds.delete(ck);
+    }
 
     return {
       checkpointCount: this._checkpointCount,
@@ -481,8 +534,9 @@ export class HexDbIdbBackend {
       const snap = this._snapshotMemoryState();
       const protectedKeys = new Set([this._compositeKey(s, k)]);
 
+      let lsn;
       try {
-        const { lsn } = this._wal.appendPut(s, k, bytes);
+        ({ lsn } = this._wal.appendPut(s, k, bytes));
         let map = this._shards.get(s);
         if (!map) {
           map = new Map();
@@ -495,16 +549,16 @@ export class HexDbIdbBackend {
         this._touchLru(s, k, bytes.byteLength);
         this._dirtyKeys.set(this._compositeKey(s, k), { op: 'put', shard: s, key: k, value: bytes });
 
-        await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys);
-
-        if (this._wal.needsCompaction()) {
-          await this._checkpointUnlocked();
-        }
-        return { lsn, bytes: bytes.byteLength, degraded: this._degraded };
+        await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
         throw err;
       }
+
+      if (this._wal.needsCompaction()) {
+        await this._checkpointUnlocked();
+      }
+      return { lsn, bytes: bytes.byteLength, degraded: this._degraded };
     });
   }
 
@@ -515,10 +569,11 @@ export class HexDbIdbBackend {
       const k = String(key);
       const snap = this._snapshotMemoryState();
 
+      let lsn;
+      let deleted = false;
       try {
-        const { lsn } = this._wal.appendDel(s, k);
+        ({ lsn } = this._wal.appendDel(s, k));
         const map = this._shards.get(s);
-        let deleted = false;
         if (map && map.has(k)) {
           const prev = map.get(k);
           this._totalBytes -= prev.byteLength;
@@ -529,16 +584,16 @@ export class HexDbIdbBackend {
         this._removeLru(s, k);
         this._dirtyKeys.set(this._compositeKey(s, k), { op: 'del', shard: s, key: k });
 
-        await this._withQuotaRetry(() => this._persistWalBytes());
-
-        if (this._wal.needsCompaction()) {
-          await this._checkpointUnlocked();
-        }
-        return { lsn, deleted };
+        await this._withQuotaRetry(() => this._persistWalBytes(), null, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
         throw err;
       }
+
+      if (this._wal.needsCompaction()) {
+        await this._checkpointUnlocked();
+      }
+      return { lsn, deleted };
     });
   }
 
@@ -568,8 +623,8 @@ export class HexDbIdbBackend {
       this._assertBatchFitsShards(normalized);
 
       const snap = this._snapshotMemoryState();
+      let applied = 0;
       try {
-        let applied = 0;
         for (let i = 0; i < normalized.length; i++) {
           const item = normalized[i];
           if (item.op === 'put') {
@@ -610,16 +665,16 @@ export class HexDbIdbBackend {
           }
         }
 
-        await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys);
-
-        if (this._wal.needsCompaction()) {
-          await this._checkpointUnlocked();
-        }
-        return { applied, lsn: this._wal.lastLsn, degraded: this._degraded };
+        await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
         throw err;
       }
+
+      if (this._wal.needsCompaction()) {
+        await this._checkpointUnlocked();
+      }
+      return { applied, lsn: this._wal.lastLsn, degraded: this._degraded };
     });
   }
 

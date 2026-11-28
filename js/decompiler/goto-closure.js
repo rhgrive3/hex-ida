@@ -126,7 +126,44 @@ function indentOf(line) {
 
 /** Braces are counted on code only: comments and string bodies never open a block. */
 function stripNonCode(text) {
-  return text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  let out = '';
+  let inQuote = null;
+  let inBlockComment = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (inQuote !== null) {
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 1;
+      } else if (ch === inQuote) {
+        out += inQuote + inQuote;
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      break;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 /**

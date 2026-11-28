@@ -400,6 +400,7 @@ export class App {
       onLongPress: (row, x, y) => instructionMenu(this, row, x, y),
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
+      onVariableBoundaryNotice: ({ status }) => toast(pick(`前の命令境界を確定できませんでした（${status}）`, `Could not determine previous instruction boundary (${status})`)),
     });
     this.viewer.setBookmarks?.(this.bookmarks);
     this.viewer.setCommentProvider?.((addr) => this.notes?.comment?.(addr) || null);
@@ -629,13 +630,19 @@ export class App {
     if (e.defaultPrevented) return;
     if (this.store.get('fileLoading')) { e.preventDefault(); return; }
     const target = e.target;
-    const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+    const typing = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
     if (e.key === 'Escape') {
+      if (this.v6?.getActivePopoverKind?.()) { this.v6.closeActivePopover(); e.preventDefault(); return; }
       if (closeMenu() || closeTopSheet()) { e.preventDefault(); return; }
       if (this.viewer.highlightedReg) { this.viewer.clearHighlightedReg(); e.preventDefault(); return; }
       if (this.viewer.rangeMode) { this.viewer.clearRange(); e.preventDefault(); }
       return;
     }
+    const hasOverlay = Boolean(
+      typeof document !== 'undefined'
+      && document.querySelector?.('.sheet:not(.parked), .menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'),
+    );
+    if (hasOverlay || typing) return;
     const meta = e.metaKey || e.ctrlKey;
     if (meta && (e.key === 'f' || e.key === 'F')) {
       if (!this.store.get('currentRegion')) return;
@@ -645,7 +652,7 @@ export class App {
       if (!this.store.get('currentRegion')) return;
       e.preventDefault(); showJump(this); return;
     }
-    if (typing || target?.closest?.('button, a, [role="button"], [role="tab"]')) return;
+    if (target?.closest?.('button, a, [role="button"], [role="tab"]')) return;
     if (e.key === '?') { e.preventDefault(); showHelp(this); return; }
     if (!this.store.get('currentRegion')) return;
     // Viewer shortcuts must not consume native button activation or scroll
@@ -1553,13 +1560,6 @@ export class App {
     wrap.setAttribute('role', 'status');
     wrap.setAttribute('aria-live', 'polite');
     wrap.hidden = true;
-    if (wrap.style) {
-      wrap.style.display = 'inline-flex';
-      wrap.style.alignItems = 'center';
-      wrap.style.gap = '6px';
-      wrap.style.marginLeft = 'auto';
-      wrap.style.marginRight = '8px';
-    }
 
     const textEl = document.createElement('span');
     textEl.id = 'st-auto-text';
@@ -2924,6 +2924,7 @@ export class App {
       if (!sampleOpen) {
         try { await this.restoreDeltaSession(openEpoch, sliceIndex); } catch { /* non-fatal */ }
       }
+      if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       this._startV6AutoAnalysis(openEpoch, sliceIndex);
       if (!restored && !sampleOpen) void this.persistAnalysisSession(['symbols']);
       if (restored && restoredOpen) toast(pick('前回の解析結果を復元しました', 'Restored the previous analysis results'));
@@ -3357,6 +3358,7 @@ export class App {
       if (!this.sampleOpen) {
         try { await this.restoreDeltaSession(epoch, index); } catch { /* non-fatal */ }
       }
+      if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return false;
       this._startV6AutoAnalysis(epoch, index);
       if (!restored) void this.persistAnalysisSession(['symbols']);
       return restored;
@@ -3512,9 +3514,16 @@ export class App {
     const region = this.store.get('currentRegion');
     if (!region) return;
     const row = this.viewer.rowOfAddress(addr);
-    if (row == null) return;
-    this.viewer.select(row, false);
-    this.store.set({ selectedRow: row });
+    if (row != null) {
+      this.viewer.select(row, false);
+      this.store.set({ selectedRow: row });
+    } else if (typeof this.viewer?.selectAddressWhenReady === 'function') {
+      this.viewer.selectAddressWhenReady(addr, {
+        select: true,
+        mark: true,
+        onApplied: (resolvedRow) => this.store.set({ selectedRow: resolvedRow }),
+      });
+    }
     // 関数を開いた「そのとき」だけ意味解析を走らせる（描画とは別の流れ）
     this.analyzeFunctionAt(addr);
   }

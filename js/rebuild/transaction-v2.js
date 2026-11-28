@@ -314,11 +314,12 @@ function preservationEvidenceValid(transaction, validation) {
     ? expected.section
     : expected?.kind === 'pe-timestamp'
       ? expected.field
-      : null;
-  // The format-safe adapter currently represents Mach-O's command target with
-  // a null impact section. Bind that representation as well: otherwise a
-  // caller can rebind transaction/validation identities while changing the
-  // claimed affected section and still inherit a preservation proof.
+      : expected?.kind === 'macho-min-version'
+        ? expected.command
+        : null;
+  // Bind every format-safe target's impact section (including Mach-O's
+  // command target) so a caller cannot rebind transaction/validation identities
+  // while changing the claimed affected section and still inherit a proof.
   const impactSections = transaction?.impact?.sections;
   const impactSectionMatches = expectedImpactSection == null
     ? Array.isArray(impactSections) && impactSections.length === 1 && impactSections[0] == null
@@ -902,7 +903,8 @@ function relocationBindingsMatchMaterialization(transaction, materialized) {
     } catch {
       return false;
     }
-    if (sourceOffset == null || sourceOffset < 0n) continue;
+    if (sourceOffset == null) continue;
+    if (sourceOffset < 0n) return false;
     const sourceNumber = Number(sourceOffset);
     if (!Number.isSafeInteger(sourceNumber) || sourceNumber > materialized.sourceLength) return false;
     const mapped = mappedOutputOffset(materialized.mappings, sourceNumber);

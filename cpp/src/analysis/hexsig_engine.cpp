@@ -1,4 +1,6 @@
 #include "hex_hexsig.hpp"
+#include "hex_type_system.hpp"
+#include "hex_core/types.hpp"
 #include "arm64_insn_bits.hpp"
 
 namespace {
@@ -14,6 +16,7 @@ struct MountedHsigPack {
   bool mounted;
   const uint8_t* pack_ptr;
   uint32_t pack_len;
+  uint32_t arena_generation;
   uint16_t arch_mask;
   uint32_t entry_count;
   uint32_t entries_off;
@@ -21,7 +24,25 @@ struct MountedHsigPack {
   uint32_t str_pool_len;
 };
 
-MountedHsigPack g_pack{false, nullptr, 0u, 0u, 0u, 0u, 0u, 0u};
+MountedHsigPack g_pack{false, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+
+bool is_pack_live() {
+  if (!g_pack.mounted || g_pack.pack_ptr == nullptr) return false;
+  HexTypeArenaSlotInfo info = {};
+  if (hex_type_arena_slot_info(HEX_ARENA_SLOT_HSIG1, &info) != HEX_OK) {
+    g_pack.mounted = false;
+    g_pack.pack_ptr = nullptr;
+    return false;
+  }
+  if ((info.flags & HEX_ARENA_FLAG_MOUNTED) == 0u ||
+      info.generation != g_pack.arena_generation ||
+      info.used < g_pack.pack_len) {
+    g_pack.mounted = false;
+    g_pack.pack_ptr = nullptr;
+    return false;
+  }
+  return true;
+}
 
 inline uint16_t read_u16_le(const uint8_t* p, uint32_t off) {
   return static_cast<uint16_t>(p[off]) |
@@ -427,14 +448,18 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
     return HEX_ERR_INVALID_ARG;
   }
   if (total_size != pack_len) return HEX_ERR_INVALID_ARG;
-  if (entries_off < sizeof(HexSigHeader) || (entries_off & 7u) != 0u) {
+  if (entries_off < sizeof(HexSigHeader) || (entries_off & 7u) != 0u || entries_off > pack_len) {
     return HEX_ERR_INVALID_ARG;
   }
 
   // Overflow-safe section bounds checks
-  const uint32_t max_entries = (pack_len - entries_off) / sizeof(HexSigEntry);
+  const uint32_t max_entries = (pack_len - entries_off) / static_cast<uint32_t>(sizeof(HexSigEntry));
   if (entry_count > max_entries) return HEX_ERR_INVALID_ARG;
-  const uint32_t entries_end = entries_off + entry_count * static_cast<uint32_t>(sizeof(HexSigEntry));
+  const uint64_t entries_end64 =
+      static_cast<uint64_t>(entries_off) +
+      static_cast<uint64_t>(entry_count) * static_cast<uint64_t>(sizeof(HexSigEntry));
+  if (entries_end64 > static_cast<uint64_t>(pack_len)) return HEX_ERR_INVALID_ARG;
+  const uint32_t entries_end = static_cast<uint32_t>(entries_end64);
 
   if (str_pool_off < entries_end || str_pool_off > pack_len) return HEX_ERR_INVALID_ARG;
   if (str_pool_len > pack_len - str_pool_off) return HEX_ERR_INVALID_ARG;
@@ -468,9 +493,20 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
     }
   }
 
+  uint8_t* dst = hex_type_arena_alloc_slot(HEX_ARENA_SLOT_HSIG1, pack_len);
+  if (dst == nullptr) return HEX_ERR_OOM;
+  if (dst != pack_ptr) {
+    hex::mem_move(dst, pack_ptr, pack_len);
+  }
+  HexTypeArenaSlotInfo slot_info = {};
+  if (hex_type_arena_slot_info(HEX_ARENA_SLOT_HSIG1, &slot_info) != HEX_OK) {
+    return HEX_ERR_INTERNAL;
+  }
+
   g_pack.mounted = true;
-  g_pack.pack_ptr = pack_ptr;
+  g_pack.pack_ptr = dst;
   g_pack.pack_len = pack_len;
+  g_pack.arena_generation = slot_info.generation;
   g_pack.arch_mask = arch_mask;
   g_pack.entry_count = entry_count;
   g_pack.entries_off = entries_off;
@@ -539,7 +575,7 @@ HexStatus hex_hexsig_match_fn(
   out_result->tail_crc_matched = 0u;
   out_result->candidate_count = 0u;
 
-  if (!g_pack.mounted || g_pack.pack_ptr == nullptr) {
+  if (!is_pack_live()) {
     return HEX_ERR_INVALID_ARG;
   }
 

@@ -414,8 +414,8 @@ export function analyzeSemanticDominance(cfg, options = {}) {
   }
   idomIdx[0] = -1;
 
-  const dominators = {};
-  const immediateDominators = {};
+  const dominators = Object.create(null);
+  const immediateDominators = Object.create(null);
   for (const block of cfg.blocks) {
     const id = block.id;
     const rIdx = order.get(id);
@@ -447,7 +447,7 @@ export function analyzeSemanticDominance(cfg, options = {}) {
     }
   }
 
-  const dominanceFrontier = {};
+  const dominanceFrontier = Object.create(null);
   for (const block of cfg.blocks) {
     const bIdx = order.get(block.id);
     dominanceFrontier[block.id] = bIdx === undefined ? [] : [...frontierSets[bIdx]].sort();

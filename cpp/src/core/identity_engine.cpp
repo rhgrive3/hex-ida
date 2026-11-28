@@ -1192,6 +1192,7 @@ Arena* g_active_arena = nullptr;
 bool g_external_arena_bound = false;
 bool g_owned_fixed_bound = false;
 bool g_owned_arena_ready = false;
+void (*g_scratch_reset_hook)(void) = nullptr;
 
 #if defined(HEX_UNIFIED_WASM)
 void init_default_arena() {
@@ -1371,6 +1372,10 @@ void bind_global_arena(uint8_t* buffer, size_t capacity) {
   g_active_arena = &g_owned_arena;
 }
 
+void set_scratch_reset_hook(void (*hook)(void)) {
+  g_scratch_reset_hook = hook;
+}
+
 }  // namespace identity
 }  // namespace hex
 
@@ -1378,7 +1383,11 @@ extern "C" {
 
 void hex_identity_reset(void) {
   if (hex::identity::g_external_arena_bound && hex::identity::g_active_arena != nullptr) {
-    hex::identity::g_active_arena->reset();
+    if (hex::identity::g_scratch_reset_hook != nullptr) {
+      hex::identity::g_scratch_reset_hook();
+    } else {
+      hex::identity::g_active_arena->reset();
+    }
     return;
   }
   if (hex::identity::g_owned_fixed_bound) {

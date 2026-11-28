@@ -402,13 +402,19 @@ function explicitTimeout(value) {
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null;
 }
 
+function isLoopbackHostname(hostname) {
+  const value = String(hostname || '').trim().toLowerCase();
+  return value === 'localhost' || value === '127.0.0.1' || value === '[::1]' || value === '::1';
+}
+
 function apiEndpoint(path) {
   const base = globalThis.__HEX_API_BASE__;
   if (!base) return path;
   try {
     const url = new URL(path, base);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return path;
-    return url.href;
+    if (url.protocol === 'https:') return url.href;
+    if (url.protocol === 'http:' && isLoopbackHostname(url.hostname)) return url.href;
+    return path;
   } catch {
     return path;
   }

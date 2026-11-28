@@ -511,11 +511,11 @@ export async function autoAnalyze(opts) {
           const sName = String(s.name || '');
           const segName = String(s.segment || s.segname || '');
           if (sName === '__text' || sName === '.text' || (segName === '__TEXT' && sName === '__text')) {
-            const addr = s.address ?? s.vaddr ?? s.addr ?? s.vmAddr ?? s.va;
-            const size = s.size ?? s.byteLength ?? s.fileSize;
-            if (addr != null && size != null) {
-              imgTextLo = BigInt(addr);
-              imgTextHi = imgTextLo + BigInt(size);
+            const addr = toBigIntAddress(s.address ?? s.vaddr ?? s.addr ?? s.vmAddr ?? s.va);
+            const size = toBigIntAddress(s.size ?? s.byteLength ?? s.fileSize);
+            if (addr != null && size != null && size > 0n) {
+              imgTextLo = addr;
+              imgTextHi = imgTextLo + size;
               break;
             }
           }
@@ -540,7 +540,8 @@ export async function autoAnalyze(opts) {
         textHi,
         arch: o.architecture || o.arch || program?.architecture || program?.arch || 'arm64',
         ptrSize: o.ptrSize ?? 8,
-        pointerFormat: o.pointerFormat ?? null,
+        pointerFormat: o.pointerFormat ?? o.image?.pointerFormat ?? null,
+        onError: (stage, err) => diagnose(`wasm-analysis:${stage}`, err),
         resolveBindSymbol: typeof o.resolveBindSymbol === 'function' ? o.resolveBindSymbol : null,
         stringsByFunc: (() => {
           if (o.stringsByFunc != null) return o.stringsByFunc;
@@ -552,7 +553,9 @@ export async function autoAnalyze(opts) {
           for (let si = 0; si < maxStrScan; si++) {
             const st = strings[si];
             if (!st || st.addr == null || typeof st.text !== 'string' || st.text.length < 3) continue;
-            const refs = program.functionsReferencing(st.addr);
+            const strAddr = toBigIntAddress(st.addr);
+            if (strAddr == null) continue;
+            const refs = program.functionsReferencing(strAddr);
             if (!Array.isArray(refs) || refs.length === 0) continue;
             for (let ri = 0; ri < refs.length; ri++) {
               const fnAddr = refs[ri]?.addr ?? refs[ri];

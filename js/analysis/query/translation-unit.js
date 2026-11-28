@@ -1846,7 +1846,7 @@ function compareAddressThenName(a, b) {
     if (av > bv) return 1;
   } else if (ak != null) return -1;
   else if (bk != null) return 1;
-  return String(a?.name ?? '').localeCompare(String(b?.name ?? ''));
+  const sa = String(a?.name ?? ''); const sb = String(b?.name ?? ''); return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
 function unresolvedComment(row) {
@@ -2153,7 +2153,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   const declarationAliasText = declarationSectionText([...prototypeMap.values()]);
   if (declarationAliasText) aliasContractsForText(declarationAliasText, headers, typeDeclarations);
 
-  const helpers = [...helperMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const helpers = [...helperMap.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
   /*
    * Emitted-definition decision point.  A function whose recovered body passes
@@ -2229,7 +2229,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   for (const fn of normalizedFunctions) {
     if (fn.syntaxOnly) unresolvedRows.push(unresolved('syntax-only-function-body', fn.renderedName ?? 'unknown', fn.bodyWithheldReason ?? 'body-syntax-unavailable'));
   }
-  const unresolvedList = unresolvedRows.slice().sort((a, b) => `${a.kind}:${a.subject}`.localeCompare(`${b.kind}:${b.subject}`));
+  const unresolvedList = unresolvedRows.slice().sort((a, b) => { const ka = `${a.kind}:${a.subject}`; const kb = `${b.kind}:${b.subject}`; return ka < kb ? -1 : ka > kb ? 1 : 0; });
   const includes = [...headers].sort();
   const fallbacks = fallbackDeclarations.slice().sort();
   const orderedFunctions = normalizedFunctions.slice().sort((a, b) => compareAddressThenName(a, b) || a.index - b.index);

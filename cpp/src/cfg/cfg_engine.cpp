@@ -577,11 +577,44 @@ extern "C" HexStatus hex_cfg_analyze_arena(
   return HEX_OK;
 }
 
+namespace {
+static hex::Arena* g_bound_cfg_arena = nullptr;
+}  // namespace
+
+namespace hex {
+namespace cfg {
+
+void bind_global_arena(hex::Arena* arena) {
+  g_bound_cfg_arena = arena;
+}
+
+}  // namespace cfg
+}  // namespace hex
+
 #if defined(__wasm__)
 extern unsigned char __heap_base;
+#if defined(HEX_UNIFIED_WASM)
+extern "C" HexStatus hex_engine_init(void);
+#endif
 
 static hex::Arena g_wasm_arena;
 static HexCfgResult g_wasm_result;
+
+static hex::Arena& active_cfg_arena() {
+#if defined(HEX_UNIFIED_WASM)
+  if (!g_bound_cfg_arena) {
+    hex_engine_init();
+  }
+  if (g_bound_cfg_arena) {
+    return *g_bound_cfg_arena;
+  }
+#else
+  if (g_bound_cfg_arena) {
+    return *g_bound_cfg_arena;
+  }
+#endif
+  return g_wasm_arena;
+}
 
 extern "C" {
 
@@ -592,14 +625,23 @@ uint32_t get_heap_base(void) {
 
 HEX_WASM_EXPORT("cfg_reset")
 void cfg_reset(void) {
+  hex::mem_set(&g_wasm_result, 0, sizeof(g_wasm_result));
+#if defined(HEX_UNIFIED_WASM)
+  active_cfg_arena().reset();
+#else
+  if (g_bound_cfg_arena) {
+    g_bound_cfg_arena->reset();
+    return;
+  }
   const uint32_t base = (get_heap_base() + 7u) & ~7u;
   const size_t total = static_cast<size_t>(__builtin_wasm_memory_size(0)) * 65536u;
   g_wasm_arena.init_external(reinterpret_cast<uint8_t*>(base), total > base ? total - base : 0);
+#endif
 }
 
 HEX_WASM_EXPORT("cfg_alloc")
 uint32_t cfg_alloc(uint32_t bytes) {
-  uint8_t* p = g_wasm_arena.alloc<uint8_t>(bytes);
+  uint8_t* p = active_cfg_arena().alloc<uint8_t>(bytes);
   return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
 }
 
@@ -610,6 +652,7 @@ uint32_t cfg_analyze(
     uint32_t succ_dst_ptr,
     int32_t entry,
     uint32_t terminating_mask_ptr) {
+  hex::mem_set(&g_wasm_result, 0, sizeof(g_wasm_result));
   if ((succ_off_ptr & 3u) != 0u || (succ_dst_ptr & 3u) != 0u) {
     return static_cast<uint32_t>(HEX_ERR_INVALID_ARG);
   }
@@ -622,7 +665,11 @@ uint32_t cfg_analyze(
   const uint8_t* term_mask = terminating_mask_ptr
       ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(terminating_mask_ptr))
       : nullptr;
-  return static_cast<uint32_t>(hex_cfg_analyze_arena(g_wasm_arena, n, succ_off, succ_dst, entry, term_mask, &g_wasm_result));
+  const HexStatus st = hex_cfg_analyze_arena(active_cfg_arena(), n, succ_off, succ_dst, entry, term_mask, &g_wasm_result);
+  if (st != HEX_OK) {
+    hex::mem_set(&g_wasm_result, 0, sizeof(g_wasm_result));
+  }
+  return static_cast<uint32_t>(st);
 }
 
 HEX_WASM_EXPORT("cfg_get_result_ptr")

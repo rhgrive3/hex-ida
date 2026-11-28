@@ -81,6 +81,8 @@ function op(name, ...args) {
 }
 
 function binOp(name, a, b, bits = 64) {
+  if (a?.kind === SYM.UNKNOWN) return a;
+  if (b?.kind === SYM.UNKNOWN) return b;
   const resolved = resolveWidth([bits]);
   const rejected = unsupportedWidth(resolved);
   if (rejected) return rejected;
@@ -382,7 +384,8 @@ function evalValue(value, state, ir, opts, memo, active) {
       const m = /^(sxt|uxt)(8|16|32|64)?$/.exec(d.sub || '');
       const toResolved = resolveWidth([d.dst?.bits, value?.bits]);
       const toRejected = unsupportedWidth(toResolved);
-      if (toRejected) out = toRejected;
+      if (x.kind === SYM.UNKNOWN) out = x;
+      else if (toRejected) out = toRejected;
       else {
         const toBits = toResolved.width;
         if (d.sub === 'neg') out = binOp('sub', c(0n), x, toBits);

@@ -42,69 +42,71 @@ export async function handleAITurn(request, env) {
   request.signal.addEventListener('abort', abortOnDisconnect, { once: true });
   if (request.signal.aborted) abortOnDisconnect();
   const cleanup = async () => { clearTimeout(timeout); request.signal.removeEventListener('abort', abortOnDisconnect); await releaseQuota(); };
-  if (upstreamAbort.signal.aborted) {
-    await cleanup();
-    return jsonError(499, 'client_cancelled', 'The client disconnected before the provider request started.');
-  }
-
-  const prompt = composePrompt({
-    mode: payload.mode, style: payload.style, scope: payload.effectiveScope,
-    question: payload.goal, task: payload.task, intent: payload.intent,
-    context: promptWorkbench(payload.context),
-  });
-  const tools = [...payload.tools, finalResultTool()];
-  const upstreamRequest = adapter.build({ payload, systemInstruction: prompt.system, tools });
-  const upstreamBody = JSON.stringify(upstreamRequest);
-  const upstreamLimit = positiveLimit(adapter.capabilities.maxRequestBytes, MAX_CONTEXT_CHARS);
-  if (byteLength(upstreamBody) > upstreamLimit) {
-    await cleanup();
-    return jsonError(413, 'request_too_large', 'The provider request exceeds its configured transport limit.');
-  }
-
-  let upstream = null;
-  for (let attempt = 1; attempt <= MAX_UPSTREAM_ATTEMPTS; attempt++) {
-    try {
-      upstream = await fetch(adapter.endpoint, { method: 'POST', headers: adapter.headers, body: upstreamBody, signal: upstreamAbort.signal });
-    } catch {
-      if (upstreamAbort.signal.aborted) {
-        await cleanup();
-        return request.signal.aborted
-          ? jsonError(499, 'client_cancelled', 'The client disconnected during the provider request.')
-          : jsonError(504, 'upstream_timeout', 'The analysis service did not respond in time.');
-      }
-      if (attempt === MAX_UPSTREAM_ATTEMPTS) { await cleanup(); return jsonError(502, 'upstream_unavailable', 'The analysis service could not be reached after retrying.'); }
-      if (!await waitForRetry(attempt, null, upstreamAbort.signal)) {
-        await cleanup();
-        return request.signal.aborted
-          ? jsonError(499, 'client_cancelled', 'The client disconnected during the provider request.')
-          : jsonError(504, 'upstream_timeout', 'The analysis service did not respond in time.');
-      }
-      continue;
-    }
-    if (upstream.ok) break;
-    const failure = await readUpstreamFailure(upstream, responseByteLimit(adapter, payload.mode));
-    if (!isRetryableUpstreamFailure(upstream.status, failure.code) || attempt === MAX_UPSTREAM_ATTEMPTS) { await cleanup(); return upstreamError(upstream.status, failure.code, upstream.headers.get('retry-after')); }
-    if (!await waitForRetry(attempt, upstream.headers.get('retry-after'), upstreamAbort.signal)) {
-      await cleanup();
-      return request.signal.aborted
-        ? jsonError(499, 'client_cancelled', 'The client disconnected during the provider request.')
-        : jsonError(504, 'upstream_timeout', 'The analysis service did not respond in time.');
-    }
-  }
-  if (!upstream?.ok) { await cleanup(); return jsonError(502, 'upstream_error', 'The analysis service returned an unexpected error.'); }
   let interaction;
-  // The provider response is untrusted transport input: materialize it under
-  // the same class of byte ceiling the request path enforces (#6144).
-  try { interaction = adapter.normalize(JSON.parse(await readLimitedText(upstream, responseByteLimit(adapter, payload.mode)))); }
-  catch {
-    // readLimitedText can reject on Content-Length before it acquires a reader.
-    // Close that still-unconsumed upstream body before releasing the request
-    // quota so an oversized response cannot keep its transport alive (#6144).
-    try { await upstream.body?.cancel(); } catch {}
+  try {
+    if (upstreamAbort.signal.aborted) {
+      return jsonError(499, 'client_cancelled', 'The client disconnected before the provider request started.');
+    }
+
+    const prompt = composePrompt({
+      mode: payload.mode, style: payload.style, scope: payload.effectiveScope,
+      question: payload.goal, task: payload.task, intent: payload.intent,
+      context: promptWorkbench(payload.context),
+    });
+    const tools = [...payload.tools, finalResultTool()];
+    const upstreamRequest = adapter.build({ payload, systemInstruction: prompt.system, tools });
+    const upstreamBody = JSON.stringify(upstreamRequest);
+    const upstreamLimit = positiveLimit(adapter.capabilities.maxRequestBytes, MAX_CONTEXT_CHARS);
+    if (byteLength(upstreamBody) > upstreamLimit) {
+      return jsonError(413, 'request_too_large', 'The provider request exceeds its configured transport limit.');
+    }
+
+    let upstream = null;
+    for (let attempt = 1; attempt <= MAX_UPSTREAM_ATTEMPTS; attempt++) {
+      try {
+        upstream = await fetch(adapter.endpoint, { method: 'POST', headers: adapter.headers, body: upstreamBody, signal: upstreamAbort.signal });
+      } catch {
+        if (upstreamAbort.signal.aborted) {
+          return request.signal.aborted
+            ? jsonError(499, 'client_cancelled', 'The client disconnected during the provider request.')
+            : jsonError(504, 'upstream_timeout', 'The analysis service did not respond in time.');
+        }
+        if (attempt === MAX_UPSTREAM_ATTEMPTS) return jsonError(502, 'upstream_unavailable', 'The analysis service could not be reached after retrying.');
+        if (!await waitForRetry(attempt, null, upstreamAbort.signal)) {
+          return request.signal.aborted
+            ? jsonError(499, 'client_cancelled', 'The client disconnected during the provider request.')
+            : jsonError(504, 'upstream_timeout', 'The analysis service did not respond in time.');
+        }
+        continue;
+      }
+      if (upstream.ok) break;
+      const failure = await readUpstreamFailure(upstream, responseByteLimit(adapter, payload.mode));
+      if (!isRetryableUpstreamFailure(upstream.status, failure.code) || attempt === MAX_UPSTREAM_ATTEMPTS) return upstreamError(upstream.status, failure.code, upstream.headers.get('retry-after'));
+      if (!await waitForRetry(attempt, upstream.headers.get('retry-after'), upstreamAbort.signal)) {
+        return request.signal.aborted
+          ? jsonError(499, 'client_cancelled', 'The client disconnected during the provider request.')
+          : jsonError(504, 'upstream_timeout', 'The analysis service did not respond in time.');
+      }
+    }
+    if (!upstream?.ok) return jsonError(502, 'upstream_error', 'The analysis service returned an unexpected error.');
+    // The provider response is untrusted transport input: materialize it under
+    // the same class of byte ceiling the request path enforces (#6144).
+    try { interaction = adapter.normalize(JSON.parse(await readLimitedText(upstream, responseByteLimit(adapter, payload.mode)))); }
+    catch (error) {
+      // readLimitedText can reject on Content-Length before it acquires a reader.
+      // Close that still-unconsumed upstream body before releasing the request
+      // quota so an oversized response cannot keep its transport alive (#6144).
+      try { await upstream.body?.cancel(); } catch {}
+      if (upstreamAbort.signal.aborted) {
+        return request.signal.aborted
+          ? jsonError(499, 'client_cancelled', 'The client disconnected during the provider request.')
+          : jsonError(504, 'upstream_timeout', 'The analysis service did not respond in time.');
+      }
+      return jsonError(502, 'invalid_model_output', 'The model returned malformed JSON.');
+    }
+  } finally {
     await cleanup();
-    return jsonError(502, 'invalid_model_output', 'The model returned malformed JSON.');
   }
-  await cleanup();
   try {
     const decision = normalizeAIInteraction(interaction, payload.tools.map((tool) => tool.name));
     return jsonResponse({ decision, capabilities: clientSafeCapabilities(adapter.capabilities) });

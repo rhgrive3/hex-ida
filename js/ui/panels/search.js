@@ -396,7 +396,7 @@ export function showSearch(app) {
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
   sheet.body.append(chips, field, bar, status, results); setKind(kind); setTimeout(() => input.focus(), 50);
-  input.addEventListener('keydown', (event) => { if (event.key === 'Enter') run(); });
+  input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next) {
     kind=next; app.store?.set?.({searchKind:next});

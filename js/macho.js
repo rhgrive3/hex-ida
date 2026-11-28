@@ -616,7 +616,7 @@
     }
     if (info.entry==null) {
       for (const pc0 of threadEntries) {
-        const pc=architecture==='arm' ? (pc0 & ~1n) : pc0;
+        const pc=isArm32Architecture(architecture) ? (pc0 & ~1n) : pc0;
         if (validPc(pc)) { info.entry=pc; info.entrySource='LC_THREAD'; break; }
       }
       if (threadEntries.length && info.entry==null) info.diagnostics.push('thread entrypoint is outside executable mapping/alignment');

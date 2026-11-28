@@ -571,7 +571,7 @@ export async function buildUserscript() {
     .replaceAll('__HEX_RUNTIME_BYTE_LENGTH__', String(ciphertext.length))
     .replaceAll('__HEX_RUNTIME_LOCATOR__', runtimeLocator)
     .replaceAll('__HEX_RELEASE_MANIFEST_HASH__', releaseManifestHash);
-  const publicLoader = loaderForOrigin('https://ida.rhgrive.workers.dev');
+  const publicLoader = loaderForOrigin('__HEX_RUNTIME_ORIGIN__');
   if (Buffer.byteLength(publicLoader) > MAX_LOADER_BYTES) throw new Error(`Tiny loader exceeds ${MAX_LOADER_BYTES} bytes.`);
   const loaderName = `loader.${sha256(publicLoader).slice(0, 12)}.js`;
   await writeFile(resolve(dist, 'assets', loaderName), publicLoader);

@@ -1,12 +1,15 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseJsonc } from './validate-auth-config.mjs';
 
 const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const validatorPath = resolve(repoRoot, 'scripts/validate-auth-config.mjs');
+const userscriptBuilderPath = resolve(repoRoot, 'scripts/build-userscript.mjs');
+const deploymentIdentityPath = resolve(repoRoot, 'scripts/write-deployment-identity.mjs');
 const wranglerPath = resolve(repoRoot, 'node_modules/wrangler/bin/wrangler.js');
 const productionConfigPath = resolve(repoRoot, 'wrangler.jsonc');
 const HANDOFF_CONFIG_NAME = 'wrangler.jsonc';
@@ -67,6 +70,58 @@ export function closeDescriptorPreservingPrimary(closeImpl, fd, primaryError = n
   return null;
 }
 
+function resolveEsbuildSync(esbuildImpl) {
+  if (typeof esbuildImpl === 'function') return esbuildImpl;
+  if (esbuildImpl && typeof esbuildImpl.buildSync === 'function') return esbuildImpl.buildSync.bind(esbuildImpl);
+  let loaded;
+  try {
+    const require = createRequire(import.meta.url);
+    loaded = require('esbuild');
+  } catch (error) {
+    throw new Error('Production deploy requires esbuild to bundle worker-entry.js.', { cause: error });
+  }
+  if (!loaded || typeof loaded.buildSync !== 'function') {
+    throw new Error('Production deploy requires esbuild.buildSync to bundle worker-entry.js.');
+  }
+  return loaded.buildSync.bind(loaded);
+}
+
+function bundleWorkerEntrypointBytes(sourceBytes, resolveDir, esbuildImpl) {
+  const buildSync = resolveEsbuildSync(esbuildImpl);
+  const result = buildSync({
+    stdin: {
+      contents: sourceBytes.toString('utf8'),
+      resolveDir,
+      sourcefile: HANDOFF_ENTRY_NAME,
+      loader: 'js',
+    },
+    absWorkingDir: resolveDir,
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    mainFields: ['module', 'main'],
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+  });
+  const output = result?.outputFiles?.[0];
+  const contents = output?.contents ?? (typeof output?.text === 'string' ? Buffer.from(output.text, 'utf8') : null);
+  if (!contents || contents.length === 0) {
+    throw new Error('Production worker entrypoint bundling produced no output.');
+  }
+  return Buffer.from(contents);
+}
+
+function stripWranglerBuildCommandBytes(approvedConfig) {
+  const cloned = structuredClone(approvedConfig);
+  if (cloned && typeof cloned === 'object' && cloned.build && typeof cloned.build === 'object') {
+    delete cloned.build.command;
+    if (Object.keys(cloned.build).length === 0) delete cloned.build;
+  }
+  return Buffer.from(`${JSON.stringify(cloned, null, 2)}
+`, 'utf8');
+}
+
 export function runProductionDeploy({
   run = spawnSync,
   args = [],
@@ -87,6 +142,10 @@ export function runProductionDeploy({
   readSync = fs.readSync,
   randomUUIDImpl = randomUUID,
   snapshotDirectory = repoRoot,
+  prebuild = false,
+  bundleEntrypoint = false,
+  stripBuildCommand = false,
+  esbuildImpl = null,
   onCleanupError = (error, details) => console.warn(
     details.deploymentCommitted
       ? `Production deployment succeeded, but snapshot cleanup failed: ${error?.message || error}`
@@ -98,13 +157,32 @@ export function runProductionDeploy({
     throw new Error('Production deploy requires Linux /proc file-descriptor handoff support.');
   }
 
-  const approvedBytes = Buffer.from(readFileSync(configPath));
-  const approvedConfig = parseJsonc(approvedBytes.toString('utf8'));
+  const rawApprovedBytes = Buffer.from(readFileSync(configPath));
+  const approvedConfig = parseJsonc(rawApprovedBytes.toString('utf8'));
   const approvedAssetsDirectory = approvedConfig?.assets?.directory;
   if (approvedAssetsDirectory !== './dist' && approvedAssetsDirectory !== 'dist') {
     throw new Error('Production assets directory must be ./dist.');
   }
+  const approvedBytes = stripBuildCommand
+    ? stripWranglerBuildCommandBytes(approvedConfig)
+    : rawApprovedBytes;
   const configRoot = dirname(resolve(configPath));
+
+  if (prebuild) {
+    const prebuildUserscript = run(process.execPath, [userscriptBuilderPath], {
+      cwd: repoRoot,
+      stdio: 'inherit',
+    });
+    const userscriptStatus = subprocessStatus(prebuildUserscript, 'Production userscript prebuild');
+    if (userscriptStatus !== 0) return userscriptStatus;
+
+    const prebuildIdentity = run(process.execPath, [deploymentIdentityPath], {
+      cwd: repoRoot,
+      stdio: 'inherit',
+    });
+    const identityStatus = subprocessStatus(prebuildIdentity, 'Production deployment identity prebuild');
+    if (identityStatus !== 0) return identityStatus;
+  }
   const token = randomUUIDImpl();
   const snapshotPath = resolve(snapshotDirectory, `.wrangler.production-snapshot-${process.pid}-${token}.jsonc`);
   const handoffDirectoryPath = resolve(snapshotDirectory, `.wrangler.production-handoff-${process.pid}-${token}`);
@@ -195,11 +273,15 @@ export function runProductionDeploy({
         throw new Error('Production worker entrypoint changed while snapshotting.');
       }
 
+      const handoffMainBytes = bundleEntrypoint
+        ? bundleWorkerEntrypointBytes(approvedMainBytes, configRoot, esbuildImpl)
+        : approvedMainBytes;
+
       parentStableMainPath = `/proc/self/fd/${handoffDirectoryFd}/${HANDOFF_ENTRY_NAME}`;
       const stableMainFd = openSync(parentStableMainPath, 'wx', 0o400);
       ownsHandoffEntrypoint = true;
       try {
-        writeFileSync(stableMainFd, approvedMainBytes);
+        writeFileSync(stableMainFd, handoffMainBytes);
       } finally {
         closeSync(stableMainFd);
       }
@@ -211,7 +293,7 @@ export function runProductionDeploy({
         throw new Error('Production worker entrypoint handoff is not an independent regular snapshot.');
       }
       const stableMainBytes = Buffer.from(readSnapshotSync(parentStableMainPath));
-      if (!stableMainBytes.equals(approvedMainBytes)) {
+      if (!stableMainBytes.equals(handoffMainBytes)) {
         throw new Error('Production worker entrypoint snapshot changed before validation.');
       }
     } finally {
@@ -508,9 +590,23 @@ export function runProductionDeploy({
   return status;
 }
 
-export function main(args = process.argv.slice(2), { run = spawnSync, reportError = console.error } = {}) {
+export function main(args = process.argv.slice(2), {
+  run = spawnSync,
+  reportError = console.error,
+  prebuild = run === spawnSync,
+  bundleEntrypoint = run === spawnSync,
+  stripBuildCommand = run === spawnSync,
+  esbuildImpl = null,
+} = {}) {
   try {
-    return runProductionDeploy({ args, run });
+    return runProductionDeploy({
+      args,
+      run,
+      prebuild,
+      bundleEntrypoint,
+      stripBuildCommand,
+      esbuildImpl,
+    });
   } catch (error) {
     reportError(error instanceof Error ? error.message : 'Production deploy failed.');
     return 1;

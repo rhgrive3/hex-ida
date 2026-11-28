@@ -1148,7 +1148,9 @@ export class BinaryImage {
     return out;
   }
 
-  async readVirtualAsync(address, size) {
+  async readVirtualAsync(address, size, options = {}) {
+    const signal = options?.signal || null;
+    throwIfSignalAborted(signal);
     const resident = this.readVirtual(address, size);
     if (resident) return resident;
     if (!this.source) return null;
@@ -1163,14 +1165,17 @@ export class BinaryImage {
       : null;
     let cursor = 0;
     for (const chunk of plan) {
+      throwIfSignalAborted(signal);
       const length = Number(chunk.length);
       if (chunk.kind === 'zero') { cursor += length; continue; }
       if (chunk.offset < 0n || chunk.offset > this.fileSize || chunk.length > this.fileSize - chunk.offset) return null;
       let done = 0n;
       while (done < chunk.length) {
+        throwIfSignalAborted(signal);
         const remaining = chunk.length - done;
         const take = sourceReadLimit == null ? remaining : minBigInt(remaining, sourceReadLimit);
-        const bytes = await this.source.readExactly(chunk.offset + done, take);
+        const bytes = await this.source.readExactly(chunk.offset + done, take, { signal });
+        throwIfSignalAborted(signal);
         const expected = Number(take);
         if (!bytes || bytes.length !== expected) return null;
         out.set(bytes, cursor);

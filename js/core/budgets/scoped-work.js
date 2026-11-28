@@ -139,8 +139,10 @@ export class ScopedAnalysisWork {
       signal.addEventListener('abort', cancel, { once: true });
       if (signal.aborted) cancel();
     });
+    const pending = Promise.resolve().then(() => { this.checkpoint(); return operation(signal); });
+    pending.catch(() => {});
     try {
-      const value = await Promise.race([Promise.resolve().then(() => { this.checkpoint(); return operation(signal); }), stopped]);
+      const value = await Promise.race([pending, stopped]);
       this.checkpoint();
       return value;
     } finally { signal.removeEventListener('abort', cancel); }

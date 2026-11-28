@@ -81,6 +81,7 @@ function byteCountOption(value, fallback, minimum = 1) {
  * Callers that need to support both forms may simply `await` the result.
  */
 export function fingerprintFunction(image, fn, opts = {}) {
+  const signal = opts.signal ?? null;
   const maxBytes = byteCountOption(opts.maxBytes, 1 << 20, 16);
   let size = fn.size == null ? BigInt(byteCountOption(opts.fallbackBytes, 64)) : BigInt(fn.size);
   if (size <= 0n) return null;
@@ -88,13 +89,22 @@ export function fingerprintFunction(image, fn, opts = {}) {
   const length = Number(size);
 
   if (image.bytes && typeof image.readVirtual === 'function') {
+    throwIfFingerprintAborted(signal);
     return functionFingerprintResult(image.readVirtual(fn.address, length), fn);
   }
   if (typeof image.readVirtualAsync === 'function') {
-    return Promise.resolve(image.readVirtualAsync(fn.address, length))
-      .then((bytes) => functionFingerprintResult(bytes, fn));
+    return Promise.resolve()
+      .then(() => {
+        throwIfFingerprintAborted(signal);
+        return image.readVirtualAsync(fn.address, length, { signal });
+      })
+      .then((bytes) => {
+        throwIfFingerprintAborted(signal);
+        return functionFingerprintResult(bytes, fn);
+      });
   }
   if (typeof image.readVirtual === 'function') {
+    throwIfFingerprintAborted(signal);
     return functionFingerprintResult(image.readVirtual(fn.address, length), fn);
   }
   return null;

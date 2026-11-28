@@ -2,7 +2,18 @@ import { compareFingerprints, fingerprintFunction } from '../fingerprint/index.j
 import { matchFunctions } from '../recognition/matcher.js';
 export { compareFingerprints, fingerprintFunction };
 
-function byAddress(a,b) { const x=a.before?.address??a.after?.address??0n, y=b.before?.address??b.after?.address??0n; return x<y?-1:x>y?1:0; }
+function normalizeSortAddress(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^(?:0[xX][0-9a-fA-F]+|[+-]?[0-9]+)$/.test(trimmed)) {
+      try { return BigInt(trimmed); } catch { /* fall through */ }
+    }
+  }
+  return 0n;
+}
+function byAddress(a,b) { const x=normalizeSortAddress(a.before?.address??a.after?.address), y=normalizeSortAddress(b.before?.address??b.after?.address); return x<y?-1:x>y?1:0; }
 function setDiff(a,b) { const B=new Set(b||[]); return [...new Set(a||[])].filter((x)=>!B.has(x)); }
 function semanticSummary(before,after) {
   const b=before.semantic || {}, a=after.semantic || {};

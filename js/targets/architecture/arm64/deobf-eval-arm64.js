@@ -146,7 +146,14 @@ export function evalArm64Deobf(codeBytes, opts = {}) {
   }
 
   function writeStack(addr, val, widthBytes) {
-    if (addr === null || val === null) return;
+    if (addr === null) {
+      clearAllStack();
+      return;
+    }
+    if (val === null) {
+      clearStackRange(addr, addr + BigInt(widthBytes));
+      return;
+    }
     if (addr < vstackBase || addr + BigInt(widthBytes) > vstackBase + BigInt(ABSTRACT_VM_VSTACK_SIZE)) {
       return;
     }

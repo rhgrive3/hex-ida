@@ -29,6 +29,7 @@ function acquireScratchBuffer(M, need) {
     scratchM = null;
   }
   const ptr = M._malloc(need);
+  if (!ptr) throw new Error('Capstone scratch buffer allocation failed');
   scratchM = M;
   scratchPtr = ptr;
   scratchCap = need;
@@ -160,6 +161,7 @@ async function decodeMessage(msg) {
     const need = Math.max(1, bytes.length);
     const useScratch = need <= MAX_SCRATCH_BYTES;
     const buf = useScratch ? acquireScratchBuffer(M, need) : M._malloc(need);
+    if (!buf) throw new Error('Capstone buffer allocation failed');
     try {
       if (bytes.length) M.writeArrayToMemory(bytes, buf);
       const count = M.ccall('cs_disasm', 'number', ['number','number','number','number','number','number'],

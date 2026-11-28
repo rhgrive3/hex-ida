@@ -86,10 +86,22 @@
       for (const r of pointerRegions) {
         const vm = BigInt(r.vmAddr), end = vm + BigInt(r.size);
         if (addr < vm || addr + 8n > end) continue;
-        const p = await pageFor(r, addr);
-        if (!p || !p.bytes || p.offset + 8 > p.bytes.length) return null;
+        const buf = new Uint8Array(8);
+        let filled = 0;
+        let cur = addr;
+        for (let steps = 0; filled < 8 && steps < 8; steps++) {
+          const p = await pageFor(r, cur);
+          if (!p || !p.bytes || p.offset >= p.bytes.length) return null;
+          const avail = p.bytes.length - p.offset;
+          const take = Math.min(avail, 8 - filled);
+          if (take <= 0) return null;
+          buf.set(p.bytes.subarray(p.offset, p.offset + take), filled);
+          filled += take;
+          cur += BigInt(take);
+        }
+        if (filled !== 8) return null;
         let v = 0n;
-        for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(p.bytes[p.offset + i]);
+        for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(buf[i]);
         return v;
       }
       return null;
@@ -125,48 +137,55 @@
     const SCAN = 256 * 1024;
     let relBase = 0n;
 
-    while (relBase < BigInt(stubs.size) && out.length < maxStubs) {
-      if (isCancelled()) break;
-      const remain = BigInt(stubs.size) - relBase;
-      const len = Number(remain < BigInt(SCAN) ? remain : BigInt(SCAN));
-      if (!budget.takeRead(len)) break;
-      const code = await readRange(BigInt(stubs.fileOffset) + relBase, len);
-      const words = Math.floor(code.length / 4);
-      const dv = new DataView(code.buffer, code.byteOffset, words * 4);
-      for (let i = 0; i < words && out.length < maxStubs; i++) {
-        if (!budget.takeOperation() || isCancelled()) break;
-        const w = dv.getUint32(i * 4, true);
-        const pc = BigInt(stubs.vmAddr) + relBase + BigInt(i * 4);
-        const rel = Words.pcRelTarget(w, pc);
-        if (rel) {
-          if (start === null) start = pc;
-          pageOf[rel.reg] = rel.value;
-          continue;
-        }
-        const pair = Words.pairedOffset(w);
-        if (pair && pair.load && pageOf[pair.rn] != null) {
-          const at = pageOf[pair.rn] + pair.imm;
-          if (pair.rd === 1) selref = at; else target = at;
-          pageOf[pair.rd] = null;
-          continue;
-        }
-        const kind = Words.classifyWord(w);
-        if (kind === Words.KIND.BRANCH || kind === Words.KIND.RET) {
-          if (start !== null && selref != null) {
-            const rawSelref = await slotOf(selref);
-            const p = rawSelref == null ? null : sanitizePointer(rawSelref, imageBase);
-            const sel = p == null ? null : await textAt(p);
-            if (sel && budget.takeName()) {
-              const via = target == null ? null : gotName.get(target.toString());
-              const send = via && /msgSend/.test(via) ? via.replace(/^_/, '') : 'objc_msgSend';
-              out.push({ addr:start, name:'_' + send + '$' + sel });
-            }
+    try {
+      while (relBase < BigInt(stubs.size) && out.length < maxStubs) {
+        if (isCancelled()) break;
+        const remain = BigInt(stubs.size) - relBase;
+        const len = Number(remain < BigInt(SCAN) ? remain : BigInt(SCAN));
+        if (!budget.takeRead(len)) break;
+        const code = await readRange(BigInt(stubs.fileOffset) + relBase, len);
+        if (!code || code.length < 4) break;
+        const words = Math.floor(code.length / 4);
+        const dv = new DataView(code.buffer, code.byteOffset, words * 4);
+        for (let i = 0; i < words && out.length < maxStubs; i++) {
+          if (!budget.takeOperation() || isCancelled()) break;
+          const w = dv.getUint32(i * 4, true);
+          const pc = BigInt(stubs.vmAddr) + relBase + BigInt(i * 4);
+          const rel = Words.pcRelTarget(w, pc);
+          if (rel) {
+            if (start === null) start = pc;
+            pageOf[rel.reg] = rel.value;
+            continue;
           }
-          start = null; selref = null; target = null; pageOf.fill(null);
+          const pair = Words.pairedOffset(w);
+          if (pair && pair.load && pageOf[pair.rn] != null) {
+            const at = pageOf[pair.rn] + pair.imm;
+            if (pair.rd === 1) selref = at; else target = at;
+            pageOf[pair.rd] = null;
+            continue;
+          }
+          const kind = Words.classifyWord(w);
+          if (kind === Words.KIND.BRANCH || kind === Words.KIND.RET) {
+            if (start !== null && selref != null) {
+              const rawSelref = await slotOf(selref);
+              const p = rawSelref == null ? null : sanitizePointer(rawSelref, imageBase);
+              const sel = p == null ? null : await textAt(p);
+              if (sel && budget.takeName()) {
+                const via = target == null ? null : gotName.get(target.toString());
+                const send = via && /msgSend/.test(via) ? via.replace(/^_/, '') : 'objc_msgSend';
+                out.push({ addr:start, name:'_' + send + '$' + sel });
+              }
+            }
+            start = null; selref = null; target = null; pageOf.fill(null);
+          }
         }
+        relBase += BigInt(words * 4);
       }
-      if (!code.length) break;
-      relBase += BigInt(code.length);
+    } finally {
+      for (const cached of pages.values()) {
+        budget.releaseResident(cached?.length || 0);
+      }
+      pages.clear();
     }
     if (out.length >= maxStubs) {
       budget.markTruncated?.('stubs-count-max');

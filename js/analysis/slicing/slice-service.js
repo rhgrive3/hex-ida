@@ -57,36 +57,46 @@ export class SliceService {
     const controller = new AbortController();
     this._activeAbort = controller;
 
+    let onAbort = null;
     if (signal) {
-      if (signal.aborted) controller.abort(signal.reason);
-      else signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        onAbort = () => controller.abort(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     }
 
-    const intraSliceAdapter = arch ? this.getIntraAdapter(arch) : null;
-    const result = runCrossFuncSlice(program, seed, {
-      direction,
-      intraSliceAdapter,
-      budget: budget || CROSS_SLICE_HARD_BUDGET,
-      signal: controller.signal,
-    });
+    try {
+      const intraSliceAdapter = arch ? this.getIntraAdapter(arch) : null;
+      const result = runCrossFuncSlice(program, seed, {
+        direction,
+        intraSliceAdapter,
+        budget: budget || CROSS_SLICE_HARD_BUDGET,
+        signal: controller.signal,
+      });
 
-    this._session = {
-      binding: binding ? {
-        epoch: binding.epoch ?? 0,
-        sliceIndex: binding.sliceIndex ?? 0,
-        symbolsGen: binding.symbolsGen ?? 0,
-        recoveredTypesRevision: binding.recoveredTypesRevision ?? 0,
-      } : { epoch: 0, sliceIndex: 0, symbolsGen: 0, recoveredTypesRevision: 0 },
-      arch,
-      result,
-      createdAt: Date.now(),
-    };
+      this._session = {
+        binding: binding ? {
+          epoch: binding.epoch ?? 0,
+          sliceIndex: binding.sliceIndex ?? 0,
+          symbolsGen: binding.symbolsGen ?? 0,
+          recoveredTypesRevision: binding.recoveredTypesRevision ?? 0,
+        } : { epoch: 0, sliceIndex: 0, symbolsGen: 0, recoveredTypesRevision: 0 },
+        arch,
+        result,
+        createdAt: Date.now(),
+      };
 
-    if (this._activeAbort === controller) {
-      this._activeAbort = null;
+      return result;
+    } finally {
+      if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (this._activeAbort === controller) {
+        this._activeAbort = null;
+      }
     }
-
-    return result;
   }
 
   /**

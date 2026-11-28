@@ -247,7 +247,7 @@ export function editBookmarkNote(app, addr, name) {
   };
   field.append(input, button(text('保存', 'Save'), 'chip', save));
   sheet.body.append(field);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') save(); });
   setTimeout(() => input.focus(), 50);
 }
 
@@ -2045,6 +2045,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       fallbackRouteController?.abort('explorer-disposed');
       clearTimeout(timer);
       virtual?.dispose();
+      scopes.disposeScrollStrip?.();
     },
   };
 }
@@ -2235,12 +2236,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         dispose: () => {
           disposedWait = true;
           cleanupWait();
+          tabbar.disposeScrollStrip?.();
         },
       };
     }
     content.append(buildUnverifiedState(verifiedRange.reason || 'unverified-function-range'));
     s.body.append(content);
-    return {root:s.root};
+    return { root: s.root, dispose: () => { tabbar.disposeScrollStrip?.(); } };
   }
   const actions = h('div', 'ui-screen-actions');
   const starBtn = makeStarButton(app, addr, functionName(app, addr));
@@ -2280,6 +2282,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let unsubNotes = null;
   let lastSyncedName = functionName(app, addr);
   let refreshActiveTabOnRename = null;
+  let activeGraphWraps = [];
+  const disposeGraphWraps = () => {
+    for (const wrap of activeGraphWraps) wrap?.dispose?.();
+    activeGraphWraps = [];
+  };
+  const trackGraphWrap = (wrap) => {
+    if (wrap && typeof wrap.dispose === 'function') activeGraphWraps.push(wrap);
+    return wrap;
+  };
   const syncLiveName = (forceRefresh = false) => {
     if (disposed) return;
     const liveName = functionName(app, addr);
@@ -2948,9 +2959,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       onNode: (_block, target) => { setSyncAddress(app, addr, target); router.navigate('/code/' + BigInt(target).toString()); },
     });
     if (!graph.nodes.length) { content.replaceChildren(emptyState(text('フローを作れませんでした', 'No control flow available'), text('この関数には図にできるブロック情報がありません。', 'This function has no graphable block information.'))); return; }
+    disposeGraphWraps();
     const mode = h('div', 'ui-graph-shell');
     const graphHost = h('div', 'ui-graph-host');
-    graphHost.append(renderGraph(graph.nodes, graph.edges, {}));
+    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})));
     highlightGraphNode(graphHost, graph.nodes, syncAddressFor(app, addr));
     const list = h('details', 'ui-graph-text');
     list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -3110,9 +3122,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             content.replaceChildren(emptyState(text('フローを作れませんでした', 'No control flow available'), text('この関数には図にできるブロック情報がありません。', 'This function has no graphable block information.')));
             return;
           }
+          disposeGraphWraps();
           const mode = h('div', 'ui-graph-shell');
           const graphHost = h('div', 'ui-graph-host');
-          graphHost.append(renderGraph(nodes, edges, {}));
+          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, {})));
           highlightGraphNode(graphHost, nodes, syncAddressFor(app, addr));
           const list = h('details', 'ui-graph-text');
           list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -3185,7 +3198,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         }
       }
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
-      shell.append(origin.root, callsActions, renderGraph(graph.nodes, graph.edges, {}), graphLegend('call'));
+      disposeGraphWraps();
+      shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
       const callers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, 50) || []) : [];
@@ -3300,13 +3314,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     content.replaceChildren(...nodes);
   };
 
-  const renderEvidenceTab = async () => {
+  const renderEvidenceTab = async (tabSignal = routeSignal) => {
     content.replaceChildren(loadingState(text('根拠を集めています…', 'Collecting evidence…')));
     if (app.analysisQueries) {
       try {
-        const snapshot = await app.analysisQueries.snapshot({ signal: routeSignal });
-        const res = await app.analysisQueries.evidence(snapshot, { functionId: addr }, { limit: 100 }, { signal: routeSignal });
-        if (!viewCurrent()) return;
+        const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
+        const res = await app.analysisQueries.evidence(snapshot, { functionId: addr }, { limit: 100 }, { signal: tabSignal });
+        if (!viewCurrent() || tabSignal.aborted) return;
         const stack = h('div', 'ui-evidence-stack');
         const name = app.symbols?.nameAt?.(addr);
         const boundaryEvidence = app.symbols?.functionEvidence?.(addr);
@@ -3353,12 +3367,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         content.replaceChildren(note.root, stack);
         return;
       } catch (err) {
-        if (routeSignal.aborted) return;
+        if (tabSignal.aborted || routeSignal.aborted) return;
         throw err;
       }
     }
-    const res = await app.analyzeFunctionAt(addr, { signal: routeSignal });
-    if (!viewCurrent()) return;
+    const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
+    if (!viewCurrent() || tabSignal.aborted) return;
     if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
     renderEvidence(res);
   };
@@ -3451,16 +3465,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
   const fallbackRouteController = routeContext.signal ? null : new AbortController();
   const routeSignal = routeContext.signal || fallbackRouteController.signal;
+  const tabRenderScope = createChildTaskScope(routeSignal);
 
   refreshActiveTabOnRename = () => {
     if (!viewCurrent() || routeSignal.aborted) return;
     if (tab === 'pseudocode') {
+      tabRenderScope.spawn('rename-refresh-pseudocode');
       void renderPseudocodeTab().catch(() => {});
     } else if (tab === 'evidence') {
-      void renderEvidenceTab().catch(() => {});
+      const tabSignal = tabRenderScope.spawn('rename-refresh-evidence');
+      void renderEvidenceTab(tabSignal).catch(() => {});
     } else if (tab === 'overview' || !tab) {
-      void app.analyzeFunctionAt(addr, { signal: routeSignal })
-        .then((res) => { if (viewCurrent() && res?.model) renderOverview(res); })
+      const tabSignal = tabRenderScope.spawn('rename-refresh-overview');
+      void app.analyzeFunctionAt(addr, { signal: tabSignal })
+        .then((res) => { if (viewCurrent() && !tabSignal.aborted && res?.model) renderOverview(res); })
         .catch(() => {});
     }
   };
@@ -3476,10 +3494,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       } else if (tab === 'flow') {
         await renderFlowTab();
       } else if (tab === 'evidence') {
-        await renderEvidenceTab();
+        const tabSignal = tabRenderScope.spawn('initial-evidence');
+        await renderEvidenceTab(tabSignal);
       } else {
-        const res = await app.analyzeFunctionAt(addr, { signal: routeSignal });
-        if (!viewCurrent()) return;
+        const tabSignal = tabRenderScope.spawn('initial-overview');
+        const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
+        if (!viewCurrent() || tabSignal.aborted) return;
         if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
         renderOverview(res);
       }
@@ -3516,6 +3536,9 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     },
     dispose: () => {
       disposed = true;
+      tabRenderScope.abort('function-workspace-disposed');
+      disposeGraphWraps();
+      tabbar.disposeScrollStrip?.();
       activeProvenanceView?.tokenHighlight?.destroy?.();
       activeProvenanceView = null;
       activeFallbackTokHl?.destroy?.();
@@ -5023,7 +5046,7 @@ export function installProductUI(app) {
       }
     }
     if (typing) return;
-    const hasOverlay = !!Boolean(document.getElementById('overlays')?.querySelector('.sheet, .menu, .dialog') || document.querySelector('.menu, .dialog'));
+    const hasOverlay = !!Boolean(document.getElementById('overlays')?.querySelector('.sheet, .menu, .dialog') || document.querySelector('.menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'));
     if (!hasOverlay && (event.metaKey || event.ctrlKey) && !event.altKey) {
       if (key === 'z') {
         if (event.shiftKey) {

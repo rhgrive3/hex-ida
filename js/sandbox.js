@@ -634,8 +634,11 @@ const FRAME = `<!doctype html><meta charset="utf-8">
       const source = workerProgram(m.source, m.mode, m.index, m.expectedDefinition);
       const blob = new Blob([source], { type: 'text/javascript' });
       const url = URL.createObjectURL(blob);
-      worker = new Worker(url);
-      URL.revokeObjectURL(url);
+      try {
+        worker = new Worker(url);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
     } catch (err) {
       port.postMessage({ t: 'error', error: '安全な実行用Workerを作れませんでした: ' + ((err && err.message) || err) });
       return;
@@ -1099,8 +1102,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
       if (!document.body) throw new Error('document.body is unavailable');
       document.body.append(frame);
     } catch (err) {
-      cleanup();
-      reject(err);
+      finish({ error: (err && err.message) || String(err) });
     }
   });
 }

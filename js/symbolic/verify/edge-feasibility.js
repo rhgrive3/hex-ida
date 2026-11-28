@@ -110,7 +110,14 @@ export async function verifyConditionalEdgeFeasibility({
 
   // 2. Normalize preconditions P
   let pExpr = null;
+  const statusRank = (status) => status === TRANSLATION_STATUS.EXACT ? 3
+    : status === TRANSLATION_STATUS.EXACT_WITH_ASSUMPTIONS ? 2
+      : status === TRANSLATION_STATUS.PARTIAL ? 1
+        : 0;
   const mergePreconditionTranslation = (pTrans) => {
+    if (pTrans.status && statusRank(pTrans.status) < statusRank(translationRes.status)) {
+      translationRes.status = pTrans.status;
+    }
     if (pTrans.assumptions?.length) {
       translationRes.assumptions = [...(translationRes.assumptions || []), ...pTrans.assumptions];
     }

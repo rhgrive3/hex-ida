@@ -505,9 +505,15 @@ export function resolveX86SwitchTables(instructions, memorySegments, classifyCon
         comparison = destination && constant != null
           ? { lhs:readRegister(destination, state), rhs:constant, widthBits:destination.viewBits, op:family }
           : null;
-        if (family === 'sub' && destination && constant != null) {
-          const lhs = readRegister(destination, state);
-          writeRegister(destination, boundExpression({ kind:'subtract', left:lhs, right:constant.toString(), widthBits:destination.viewBits }, [lhs]), state);
+        if (family === 'sub') {
+          if (destination && constant != null) {
+            const lhs = readRegister(destination, state);
+            writeRegister(destination, boundExpression({ kind:'subtract', left:lhs, right:constant.toString(), widthBits:destination.viewBits }, [lhs]), state);
+          } else if (destination) {
+            writeRegister(destination, { kind:'unresolved-write', instructionAddress:String(instruction.address) }, state);
+          } else if (first?.type === 'memory') {
+            if (!storeStackValue(first, null, state)) state.stack = [];
+          }
         }
         pendingTable = null;
         pendingJump = null;
@@ -520,6 +526,9 @@ export function resolveX86SwitchTables(instructions, memorySegments, classifyCon
           const left = readRegister(destination, state), right = readRegister(source, state);
           writeRegister(destination, boundExpression({ kind:'add', left, right, widthBits:destination.viewBits }, [left, right]), state);
         } else if (destination) writeRegister(destination, { kind:'unresolved-write', instructionAddress:String(instruction.address) }, state);
+        else if (first?.type === 'memory') {
+          if (!storeStackValue(first, null, state)) state.stack = [];
+        }
         comparison = null;
         pendingTable = null;
         pendingJump = null;

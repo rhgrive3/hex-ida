@@ -1,4 +1,5 @@
 import { dexMethodDefinitions } from './method-definitions.js';
+import { readDexSleb128, readDexUleb128 } from './leb128.js';
 
 const ACC_STATIC = 0x0008;
 const ACC_NATIVE = 0x0100;
@@ -37,27 +38,12 @@ function methodEntry(image, methodIdx) {
   return dexMethodDefinitions(image).get(methodIdx) ?? null;
 }
 function uleb(bytes, start) {
-  let value = 0, shift = 0, pos = start;
-  for (let i = 0; i < 5; i++) {
-    if (pos >= bytes.length) throw new TypeError('dex-validation-truncated-uleb128');
-    const byte = bytes[pos++];
-    value |= (byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value: value >>> 0, next: pos };
-    shift += 7;
-  }
-  throw new TypeError('dex-validation-malformed-uleb128');
+  const decoded = readDexUleb128(bytes, start, bytes.length, 'dex-validation-malformed-uleb128');
+  return { value: decoded.value, next: decoded.nextOffset };
 }
 function sleb(bytes, start) {
-  let value = 0, shift = 0, pos = start, byte = 0;
-  for (let i = 0; i < 5; i++) {
-    if (pos >= bytes.length) throw new TypeError('dex-validation-truncated-sleb128');
-    byte = bytes[pos++]; value |= (byte & 0x7f) << shift; shift += 7;
-    if ((byte & 0x80) === 0) {
-      if (shift < 32 && (byte & 0x40)) value |= (~0 << shift);
-      return { value: value | 0, next: pos };
-    }
-  }
-  throw new TypeError('dex-validation-malformed-sleb128');
+  const decoded = readDexSleb128(bytes, start, bytes.length, 'dex-validation-malformed-sleb128');
+  return { value: decoded.value, next: decoded.nextOffset };
 }
 
 function instructionFact(view, start, pc, op, w, image) {

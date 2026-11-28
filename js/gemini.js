@@ -16,8 +16,13 @@ const RETRYABLE_STREAM_CODES = new Set([
   'api_error',
   'deadline_exceeded',
   'rate_limit_exceeded',
+  'rate_limited',
   'service_unavailable',
   'stream_ended_early',
+  'upstream_error',
+  'upstream_rate_limited',
+  'upstream_timeout',
+  'upstream_unavailable',
 ]);
 
 export function buildGeminiPayload(report, model, question, thinkingLevel) {
@@ -290,8 +295,12 @@ async function responseError(response) {
       if (typeof body.error.code === 'string') code = body.error.code;
     }
   } catch { /* JSON でないエラー本文はブラウザへ表示しない */ }
-  const error = new Error(message);
-  error.code = code;
+  if (code === 'request_failed') {
+    if (response.status === 429) code = 'rate_limit_exceeded';
+    else if (response.status === 504) code = 'deadline_exceeded';
+    else if (response.status === 502 || response.status === 503) code = 'service_unavailable';
+  }
+  const error = new GeminiStreamError(message, code);
   error.status = response.status;
   return error;
 }

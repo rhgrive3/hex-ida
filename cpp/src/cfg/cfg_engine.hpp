@@ -58,4 +58,14 @@ uint32_t cfg_get_result_ptr(uint32_t field_id);
 }
 #endif
 
+#ifdef __cplusplus
+namespace hex {
+namespace cfg {
+
+void bind_global_arena(hex::Arena* arena);
+
+}  // namespace cfg
+}  // namespace hex
+#endif
+
 #endif  // HEX_CFG_ENGINE_HPP

@@ -46,7 +46,7 @@ function eligible(member, receiver) {
 
 function publishedField(record) {
   const provenance = Object.freeze([...record.sources.values()].sort((a, b) =>
-    a.member.functionId.localeCompare(b.member.functionId) || a.member.digest.localeCompare(b.member.digest)));
+    (a.member.functionId < b.member.functionId ? -1 : a.member.functionId > b.member.functionId ? 1 : 0) || (a.member.digest < b.member.digest ? -1 : a.member.digest > b.member.digest ? 1 : 0)));
   const names = [...record.names].sort();
   const member = provenance[0].member;
   const iv = Object.freeze({

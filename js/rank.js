@@ -101,9 +101,16 @@ function normalizeClassOwnerEntry(addr, rawEntry) {
   return { addr, primaryOwner, sharedOwners, slotIndex, isShared };
 }
 
+const normalizedClassOwnersCache = new WeakMap();
+
 function normalizeClassOwners(classOwners) {
   if (!classOwners || typeof classOwners !== 'object' || Array.isArray(classOwners) || classOwners instanceof Set) return null;
-  const entries = classOwners instanceof Map
+  const isMap = classOwners instanceof Map;
+  const cacheable = !isMap && Object.isFrozen(classOwners);
+  if (cacheable && normalizedClassOwnersCache.has(classOwners)) {
+    return normalizedClassOwnersCache.get(classOwners);
+  }
+  const entries = isMap
     ? classOwners.entries()
     : Object.entries(classOwners);
   const out = new Map();
@@ -116,7 +123,9 @@ function normalizeClassOwners(classOwners) {
     if (!normalized) continue;
     out.set(addr.toString(), normalized);
   }
-  return out.size > 0 ? out : null;
+  const result = out.size > 0 ? out : null;
+  if (cacheable) normalizedClassOwnersCache.set(classOwners, result);
+  return result;
 }
 
 function vendorOfClassOwners(primaryOwner, sharedOwners, learned) {

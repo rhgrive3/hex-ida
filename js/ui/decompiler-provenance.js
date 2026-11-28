@@ -658,6 +658,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return select(() => navigation.selectOrigin('addr', address));
   } });
   input.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter') { event.preventDefault(); find.click(); }
   });
   input.disabled = find.disabled = !(navigation.available || sourceMap);

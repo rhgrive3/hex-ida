@@ -90,6 +90,8 @@
   const rm = (w) => (w >>> 16) & 0x1f;
 
   const isPrefetchImmediate = (w) => masked(w, 0xffc00000) === 0xf9800000;
+  const isPrefetchUnscaled = (w) => masked(w, 0xffe00c00) === 0xf8800000;
+  const isPrefetchRegister = (w) => masked(w, 0xffe00c00) === 0xf8a00800;
   const isPrefetchLiteral = (w) => masked(w, 0x3b000000) === 0x18000000
     && ((w >>> 30) & 3) === 3 && ((w >>> 26) & 1) === 0;
 
@@ -220,7 +222,7 @@
    * 「この関数はメモリに書いている」という説明が丸ごと逆になる。
    */
   function transferIsLoad(w) {
-    if (isPrefetchImmediate(w)) return false;
+    if (isPrefetchImmediate(w) || isPrefetchUnscaled(w) || isPrefetchRegister(w)) return false;
     if (((w >>> 26) & 1) === 1) return ((w >>> 22) & 1) === 1;   // SIMD は bit 22 のみ
     return ((w >>> 22) & 3) !== 0;
   }
@@ -247,8 +249,12 @@
       if (isPrefetchImmediate(w)) return KIND.OTHER;
       return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
     }
-    if (masked(w, 0x3b200000) === 0x38000000 ||
-        masked(w, 0x3b200c00) === 0x38200800) {
+    if (masked(w, 0x3b200000) === 0x38000000) {
+      if (isPrefetchUnscaled(w)) return KIND.OTHER;
+      return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
+    }
+    if (masked(w, 0x3b200c00) === 0x38200800) {
+      if (isPrefetchRegister(w)) return KIND.OTHER;
       return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
     }
     return KIND.OTHER;
@@ -388,19 +394,22 @@ acquire, release,
     }
     // Pre/post/unscaled immediate.
     if (masked(w, 0x3b200000) === 0x38000000) {
-      const load = transferIsLoad(w);
+      const prefetch = isPrefetchUnscaled(w);
+      const load = !prefetch && transferIsLoad(w);
       const kind = (w >>> 10) & 3;
       const imm9 = signExtend32((w >>> 12) & 0x1ff, 9);
       return {
-        load, store: !load, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1, base: rn(w), reg: rd(w),
+        load, store: !load && !prefetch, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1,
+        prefetch, base: rn(w), reg: rd(w),
         disp: BigInt(imm9), mode: kind === 1 ? 'post' : kind === 3 ? 'pre' : 'offset',
       };
     }
     if (masked(w, 0x3b200c00) === 0x38200800) {
-      const load = transferIsLoad(w);
+      const prefetch = isPrefetchRegister(w);
+      const load = !prefetch && transferIsLoad(w);
       return {
-        load, store: !load, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1,
-        base: rn(w), reg: rd(w), disp: null, indexed: true,
+        load, store: !load && !prefetch, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1,
+        prefetch, base: rn(w), reg: rd(w), disp: null, indexed: true,
       };
     }
     return null;
@@ -408,7 +417,7 @@ acquire, release,
 
   /* ── 計算 ───────────────────────────────────────────────── */
 
-  function isAddSubImm(w) { return masked(w, 0x1f000000) === 0x11000000; }
+  function isAddSubImm(w) { return masked(w, 0x1f800000) === 0x11000000; }
   function isAddSubShifted(w) { return masked(w, 0x1f200000) === 0x0b000000; }
   function isAddSubExtended(w) { return masked(w, 0x1f200000) === 0x0b200000; }
   function isLogicImm(w) { return masked(w, 0x1f800000) === 0x12000000; }
@@ -567,7 +576,7 @@ acquire, release,
           if (sBit === 1 && rd(w) === 31) return KIND.CMP;
           /* add xD, xN, #0 は実質コピー。ただし S ビットが立っていれば
              旗を立てる計算なのでコピーとは呼べない。 */
-          if (((w >>> 10) & 0xfff) === 0 && !sBit && (rn(w) === 31 || rd(w) === 31)) return KIND.MOVREG;
+          if (((w >>> 30) & 1) === 0 && ((w >>> 22) & 1) === 0 && ((w >>> 10) & 0xfff) === 0 && !sBit && (rn(w) === 31 || rd(w) === 31)) return KIND.MOVREG;
           return KIND.ARITH;
         }
         return KIND.OTHER;
@@ -598,7 +607,7 @@ acquire, release,
         return KIND.OTHER;
       case 12:
       case 14:
-        if (masked(w, 0x3b000000) === 0x18000000) return isPrefetchLiteral(w) ? KIND.OTHER : KIND.LITERAL;
+        if (masked(w, 0x3b000000) === 0x18000000) return KIND.LITERAL;
         return classifyMemoryKind(w);
       case 13:
         if (isCondCompare(w)) return KIND.CMP;
@@ -904,7 +913,7 @@ acquire, release,
     KIND, KIND_NAME,
     masked, signExtend,
     branchImm26, condBranchTarget, literalTarget, wordTarget, pcRelTarget, pairedOffset,
-    memoryAccess, compareImmediate, isPrefetchImmediate, isPrefetchLiteral,
+    memoryAccess, compareImmediate, isPrefetchImmediate, isPrefetchUnscaled, isPrefetchRegister, isPrefetchLiteral,
     isCallImm, isBranchImm, isCondBranch, isIndirectCall, isRet, isBr,
     isCompare, isMultiply, isDivide, isShiftOp, isFpMulDiv, isFpAddSub, isFpCondSelect, isSimd, isMoveWide,
     isNop,
