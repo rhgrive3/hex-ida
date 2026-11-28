@@ -839,6 +839,7 @@ export class App {
   }
 
   updateChrome() {
+    if (!this.dom) return;
     const info = this.store.get('fileInfo');
     const region = this.store.get('currentRegion');
     const loading = !!this.store.get('fileLoading');
@@ -2839,7 +2840,7 @@ export class App {
     let resolvedOpenEpoch;
     try {
       this.store.set({ fileLoading: true });
-      this.dom.app?.classList?.add('is-file-loading');
+      this.dom?.app?.classList?.add('is-file-loading');
       if (typeof document !== 'undefined') document.body?.classList?.add('is-file-loading');
       this.setBusy(true, t('status.reading', { name:file.name }));
       this.updateChrome();
@@ -2888,7 +2889,7 @@ export class App {
     } finally {
       if (openSeq === this._openSequence) {
         this.store.set({ fileLoading: false });
-        this.dom.app?.classList?.remove('is-file-loading');
+        this.dom?.app?.classList?.remove('is-file-loading');
         if (typeof document !== 'undefined') document.body?.classList?.remove('is-file-loading');
         this.setBusy(false);
         this.updateChrome();

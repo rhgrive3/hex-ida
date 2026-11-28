@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { parseDebugInfo, extractFunctionPrototypes } from '../js/analysis/debug/dwarf.js';
 import assert from 'node:assert/strict';
 
@@ -698,4 +699,109 @@ test('Bug #5 R3 regression: DWARF subprogram with DW_AT_type pointing to unknown
   assert.ok(proto, 'expected prototype at 0x4000 (16384)');
   assert.equal(proto.name, 'mystery');
   assert.equal(proto.returnType, 'uint64', `non-void DW_AT_type resolving to unknown must fall back to uint64, got ${proto.returnType}`);
+});
+
+test('Audit #5 regression: DWARF prototype sanitization, pointer casts, param collision, and return normalization pass cc -fsyntax-only -Wall -Werror', () => {
+  const hasCc = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status === 0;
+  function assertCompilesClean(code, label) {
+    if (!hasCc) return;
+    const res = spawnSync('cc', ['-x', 'c', '-fsyntax-only', '-Wall', '-Werror', '-'], {
+      input: code,
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, `${label} failed cc -Wall -Werror:\n${res.stderr}\n--- CODE ---\n${code}`);
+  }
+
+  // 1. Undefined/incomplete DWARF types + ssize_t / uint8 / int8 / uint16 / int16
+  const addTwo = new Uint32Array([0x0b010000, 0x11000400, 0xd65f03c0]); // add w0,w0,w1; add w0,w0,#1; ret
+  const r1 = wasmDecompileArm64Function({
+    words: addTwo,
+    baseAddr: 0x4100n,
+    funcName: 'dwarf_types_test',
+    functionPrototype: {
+      name: 'dwarf_types_test',
+      returnType: 'ssize_t',
+      params: [
+        { name: 'pt', type: 'struct Point' },
+        { name: 'ptr', type: 'struct Point *' },
+        { name: 'col', type: 'enum Color' },
+        { name: 'h', type: 'MyHandle' },
+        { name: 'b', type: 'base' },
+        { name: 'cv', type: 'const void' },
+      ],
+    },
+  });
+  assert.ok(r1 && r1.pseudocode);
+  assert.doesNotMatch(r1.pseudocode, /struct Point|enum Color|MyHandle|\bbase\b|const void/);
+  assertCompilesClean(r1.pseudocode, 'Audit #5 Case 1 (undefined/incomplete types + ssize_t)');
+
+  // 2. Pointer DWARF params & return type against general WASM uint64 locals/returns
+  const r2 = wasmDecompileArm64Function({
+    words: addTwo,
+    baseAddr: 0x4200n,
+    funcName: 'ptr_proto_test',
+    functionPrototype: {
+      name: 'ptr_proto_test',
+      returnType: 'const char *',
+      params: [
+        { name: 'dst', type: 'void *' },
+        { name: 'src', type: 'int *' },
+      ],
+    },
+  });
+  assert.ok(r2 && r2.pseudocode);
+  assert.match(r2.pseudocode, /const char \* ptr_proto_test\(void \* dst, int \* src\)/);
+  assert.match(r2.pseudocode, /uintptr_t/);
+  assertCompilesClean(r2.pseudocode, 'Audit #5 Case 2 (pointer params & return)');
+
+  // 3. Partial DWARF param named a2 colliding with trailing original param a2
+  const r3 = wasmDecompileArm64Function({
+    words: addTwo,
+    baseAddr: 0x4300n,
+    funcName: 'param_collision_test',
+    functionPrototype: {
+      name: 'param_collision_test',
+      returnType: 'int',
+      params: [{ name: 'a2', type: 'int' }],
+    },
+  });
+  assert.ok(r3 && r3.pseudocode);
+  const sigLine = r3.pseudocode.split('\n').find((l) => l.includes('param_collision_test('));
+  assert.ok(sigLine, 'missing signature line');
+  assert.equal((sigLine.match(/\ba2\b/g) || []).length, 1, `duplicate a2 in signature: ${sigLine}`);
+  assertCompilesClean(r3.pseudocode, 'Audit #5 Case 3 (partial param a2 collision)');
+
+  // 4a. Non-void ret-only with 0 params -> must return 0 (no bare return;)
+  const retOnly = new Uint32Array([0xd65f03c0]);
+  const r4a = wasmDecompileArm64Function({
+    words: retOnly,
+    baseAddr: 0x4400n,
+    funcName: 'ret_only_zero_params',
+    functionPrototype: {
+      name: 'ret_only_zero_params',
+      returnType: 'int',
+      params: [],
+    },
+  });
+  assert.ok(r4a && r4a.pseudocode);
+  assert.doesNotMatch(r4a.pseudocode, /\breturn\s*;/);
+  assertCompilesClean(r4a.pseudocode, 'Audit #5 Case 4a (non-void ret-only 0 params)');
+
+  // 4b. void DWARF return type on value-returning body -> must not emit return <expr>;
+  const r4b = wasmDecompileArm64Function({
+    words: addTwo,
+    baseAddr: 0x4500n,
+    funcName: 'void_ret_override',
+    functionPrototype: {
+      name: 'void_ret_override',
+      returnType: 'void',
+      params: [
+        { name: 'x', type: 'int' },
+        { name: 'y', type: 'int' },
+      ],
+    },
+  });
+  assert.ok(r4b && r4b.pseudocode);
+  assert.doesNotMatch(r4b.pseudocode, /\breturn\s+[^;]+;/);
+  assertCompilesClean(r4b.pseudocode, 'Audit #5 Case 4b (void return override)');
 });
