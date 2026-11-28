@@ -196,6 +196,7 @@ const UTILITY_HUB_CALLER_LIMIT = 16;
 const MAX_CALLGRAPH_HOPS = 2;
 
 const ROLE_ORDER = Object.freeze([
+  'Security',
   'Crypto',
   'Network',
   'Storage',
@@ -205,6 +206,7 @@ const ROLE_ORDER = Object.freeze([
 ]);
 
 const ROLE_PATTERNS = Object.freeze({
+  Security: /(?:antidebug|anti_debug|antitamper|anti_tamper|anticheat|anti_cheat|jailbreak|jailbroken|\bfrida\b|\bptrace\b|\bcydia\b|\bsubstrate\b|\bcodesign\b|mach_exception|debugger_?detect|tamper_?detect|root_?detect)/i,
   Crypto: /(?:cccrypt|commoncrypto|seckey|openssl|boringssl|\bevp\b|\baes\b|\bsha1\b|\bsha256\b|\bsha512\b|\bmd5\b|\bhmac\b|\brsa\b|\becdsa\b|\bchacha\b|\bpoly1305\b|\bpbkdf\b|\bhkdf\b|\bcipher\b|\bencrypt\b|\bdecrypt\b|\bdigest\b|\bsignature\b|\bx509\b|\bcrypto\b|\bkeystore\b)/i,
   Network: /(?:nsurl|urlsession|cfnetwork|cfstream|websocket|https?:\/\/|\bhttp\b|\bhttps\b|\bsocket\b|\btcp\b|\budp\b|\btls\b|\bssl\b|\bcurl\b|\bgrpc\b|\bprotobuf\b|\breachability\b|\bendpoint\b|\bdns\b|\bfetch\b|\bconnect\b|\brecv\b|\bnetwork\b)/i,
   Storage: /(?:sqlite|coredata|userdefaults|keychain|secitem|nsfilemanager|leveldb|rocksdb|sharedpreferences|\bsql\b|\brealm\b|\bfopen\b|\bfread\b|\bfwrite\b|\bmmap\b|\bplist\b|\barchive\b|\bdatabase\b|\bstorage\b|\bsavefile\b|\bloadfile\b|\bdiskcache\b)/i,
@@ -568,6 +570,69 @@ function normalizeTextForRole(text) {
   return text
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/_/g, ' ');
+}
+
+
+const SOURCE_FILE_PATH_EXT_RE = /\.(?:c|cc|cpp|cxx|m|mm|swift|rs|go|java|kt)$/i;
+const SOURCE_PATH_URL_PREFIX_RE = /^(?:https?|ftps?|file|mailto|data|about|javascript):/i;
+const SOURCE_PATH_SYSTEM_PREFIX_RE = /^(?:\/usr\/|\/System\/|\/Library\/|\/Developer\/|\/Applications\/|\/var\/|\/private\/|\/tmp\/|\/dev\/|\/proc\/|\/sys\/|c:\\windows\\)/i;
+const SOURCE_PATH_SAFE_SEG_RE = /^[A-Za-z0-9_.+-]{2,64}$/;
+const SOURCE_PATH_FORBIDDEN_SEGS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf']);
+const SOURCE_PATH_GENERIC_DIRS = new Set([
+  'src', 'source', 'sources', 'include', 'inc', 'client', 'server',
+  'ios', 'android', 'macos', 'darwin', 'linux', 'win32', 'windows',
+  'common', 'core', 'shared', 'base', 'impl', 'internal', 'detail', 'details',
+  'util', 'utils', 'helper', 'helpers', 'lib', 'libs', 'libraries', 'library',
+  'vendor', 'vendors', 'third_party', 'thirdparty', 'external', 'deps',
+  'users', 'home', 'desktop', 'documents', 'workspace', 'workspaces',
+  'repos', 'repo', 'projects', 'project', 'build', 'classes', 'service', 'services',
+  'ver1', 'ver2', 'ver3', 'ver4', 'ver5', 'ios_next', 'main',
+]);
+
+function extractDeterministicSourceModule(text) {
+  if (typeof text !== 'string' || text.length < 5 || text.length > 512) return null;
+  if (/[\s\r\n\t?*<>|"']/.test(text)) return null;
+  if (SOURCE_PATH_URL_PREFIX_RE.test(text) || SOURCE_PATH_SYSTEM_PREFIX_RE.test(text)) return null;
+  if (!text.includes('/') && !text.includes('\\')) return null;
+  if (!SOURCE_FILE_PATH_EXT_RE.test(text)) return null;
+
+  const rawParts = text.split(/[\/]+/).filter(Boolean);
+  if (rawParts.length < 2) return null;
+
+  // Walk from immediate parent directory upward to pick the first non-generic module directory.
+  // Stop before user home directory segment right after "Users"/"home" when path starts with /Users/<user>/...
+  let userHomeSegIdx = -1;
+  if (rawParts.length >= 3 && /^(?:users|home)$/i.test(rawParts[0])) {
+    userHomeSegIdx = 1;
+  }
+
+  for (let i = rawParts.length - 2; i >= 0; i--) {
+    if (i === userHomeSegIdx) break;
+    const seg = rawParts[i];
+    if (!seg || seg === '.' || seg === '..') continue;
+    if (SOURCE_PATH_FORBIDDEN_SEGS.has(seg)) return null;
+    if (/^[A-Za-z]:$/.test(seg)) continue;
+    if (SOURCE_PATH_GENERIC_DIRS.has(seg.toLowerCase())) continue;
+    if (!SOURCE_PATH_SAFE_SEG_RE.test(seg)) return null;
+    return seg;
+  }
+  return null;
+}
+
+function classifyDeterministicSourceModule(stringsList) {
+  if (!Array.isArray(stringsList) || stringsList.length === 0) return null;
+  let matched = null;
+  for (let i = 0; i < stringsList.length; i++) {
+    const mod = extractDeterministicSourceModule(stringsList[i]);
+    if (!mod) continue;
+    if (matched === null) {
+      matched = mod;
+    } else if (matched !== mod) {
+      // Conflicting source paths in the same function: fail closed (zero false positives).
+      return null;
+    }
+  }
+  return matched;
 }
 
 function classifyRole(stringsList, apisList) {
@@ -1059,7 +1124,7 @@ export function buildVirtualFolderTree(opts = {}) {
   }
   if (!allSorted) allFuncAddrs.sort(compareBigInt);
 
-  // --- Tier 2: OS API / String role classification ---
+  // --- Tier 2: Deterministic source-path modules & OS API / String role classification ---
   if (stringsMap.size > 0 || apisMap.size > 0) {
     for (let i = 0; i < allFuncAddrs.length; i++) {
       const fnVa = allFuncAddrs[i];
@@ -1067,6 +1132,14 @@ export function buildVirtualFolderTree(opts = {}) {
       const stringsList = extractTextList(stringsMap.get(fnVa));
       const apisList = extractTextList(apisMap.get(fnVa));
       if (stringsList.length === 0 && apisList.length === 0) continue;
+      const sourceModule = classifyDeterministicSourceModule(stringsList);
+      if (sourceModule) {
+        const folderId = ensureFolderPath(['Modules', sourceModule], 'namespace', 'source-path', 'high');
+        if (assignFunction(fnVa, folderId)) {
+          tier2Count++;
+          continue;
+        }
+      }
       const role = classifyRole(stringsList, apisList);
       if (!role) continue;
       const folderId = ensureFolderPath(['Roles', role], 'role', 'api-role', 'medium');

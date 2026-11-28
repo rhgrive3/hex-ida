@@ -357,4 +357,38 @@ describe('virtual-tree (Track T3)', () => {
     }
     assert.equal([...capped.functionToFolderId.keys()].length, capped.functionToFolderId.size);
   });
+
+  it('classifies deterministic __FILE__ source-path modules and Security role without false positives', () => {
+    const fModA = 0x100d00000n;
+    const fModB = 0x100d00040n;
+    const fConflict = 0x100d00080n;
+    const fUrlAndSys = 0x100d000c0n;
+    const fPrototype = 0x100d00100n;
+    const fSecurity = 0x100d00140n;
+
+    const tree = buildVirtualFolderTree({
+      functions: [fModA, fModB, fConflict, fUrlAndSys, fPrototype, fSecurity],
+      stringsByFunc: new Map([
+        [fModA, ['/Users/dev/Desktop/Source/SdkAlpha/IOS_NEXT/VER5/Client/libAlpha/AntiDebug.cpp']],
+        [fModB, ['vendor/Libraries/AudienceNetwork/FBAdEvents/service/FBAdEventStorage.m']],
+        [fConflict, ['/src/ModuleOne/a.cpp', '/src/ModuleTwo/b.cpp']],
+        [fUrlAndSys, ['https://example.com/path/foo.cpp', '/System/Library/Frameworks/Core.c', 'error in foo.cpp']],
+        [fPrototype, ['/Users/dev/__proto__/bad.cpp']],
+        [fSecurity, ['ptrace deny attach', 'anti_debug check']],
+      ]),
+    });
+
+    assert.equal(tree.functionToFolderId.get(fModA), 'Modules/libAlpha');
+    assert.equal(tree.nodes.get('Modules/libAlpha')?.source, 'source-path');
+    assert.equal(tree.nodes.get('Modules/libAlpha')?.confidence, 'high');
+    assert.equal(tree.functionToFolderId.get(fModB), 'Modules/FBAdEvents');
+    // Conflicting source paths in one function fail closed (Unclassified)
+    assert.equal(tree.functionToFolderId.get(fConflict), 'Unclassified');
+    // URLs, system paths, and prose with spaces must NEVER become Modules/* (fail closed)
+    assert.equal(tree.functionToFolderId.get(fUrlAndSys)?.startsWith('Modules/'), false);
+    // Forbidden segment rejected
+    assert.equal(tree.functionToFolderId.get(fPrototype), 'Unclassified');
+    // Unambiguous Security role classified cleanly
+    assert.equal(tree.functionToFolderId.get(fSecurity), 'Roles/Security');
+  });
 });
