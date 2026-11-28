@@ -10,7 +10,7 @@ import {
 import { createAppAnalysisQueryAdapter } from '../js/analysis/query/app-adapter.js';
 import { AUTO_ANALYSIS_STATUS, PATCH_RISK_LEVEL } from '../js/analysis/common/v6-auto-contracts.js';
 import { encodeHsig1Pack } from '../js/analysis/signature/hex-sig-pack.js';
-import { HEXSIG_ARCH_ARM64 } from '../js/analysis/signature/hex-sig-extractor.js';
+import { HEXSIG_ARCH_ARM64, crc16Ccitt } from '../js/analysis/signature/hex-sig-extractor.js';
 import { HEXSIG_HUB_SCHEMA } from '../js/analysis/signature/hexsig-hub-loader.js';
 import { compileTil1 } from '../js/analysis/types/core/til-binary-compiler.js';
 import { SymbolIndex, EMPTY_INDEX } from '../js/symbols.js';
@@ -43,6 +43,9 @@ function makeFakeHsigPack(symbolName, codeBytes) {
   const prologueLen = Math.min(32, codeBytes.length);
   const pattern = codeBytes.subarray(0, prologueLen);
   const mask = new Uint8Array(prologueLen).fill(0xff);
+  const tailOffset = prologueLen;
+  const tailLen = Math.max(0, codeBytes.length - prologueLen);
+  const tailCrc16 = tailLen > 0 ? crc16Ccitt(codeBytes, tailOffset, tailOffset + tailLen, 0xffff) : 0;
   return encodeHsig1Pack({
     archMask: HEXSIG_ARCH_ARM64,
     entries: [{
@@ -50,6 +53,9 @@ function makeFakeHsigPack(symbolName, codeBytes) {
       libId: 1,
       archId: HEXSIG_ARCH_ARM64,
       prologueLen,
+      tailOffset,
+      tailLen,
+      tailCrc16,
       pattern,
       mask,
       minFuncLen: codeBytes.length,
