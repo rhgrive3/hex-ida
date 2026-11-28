@@ -549,13 +549,13 @@ export async function autoAnalyze(opts) {
             return null;
           }
           const map = new Map();
-          const maxStrScan = Math.min(strings.length, 10000);
+          const maxStrScan = Math.min(strings.length, 100000);
           for (let si = 0; si < maxStrScan; si++) {
             const st = strings[si];
             if (!st || st.addr == null || typeof st.text !== 'string' || st.text.length < 3) continue;
             const strAddr = toBigIntAddress(st.addr);
             if (strAddr == null) continue;
-            const refs = program.functionsReferencing(strAddr);
+            const refs = program.functionsReferencing(strAddr, 1n, 16);
             if (!Array.isArray(refs) || refs.length === 0) continue;
             for (let ri = 0; ri < refs.length; ri++) {
               const fnAddr = refs[ri]?.addr ?? refs[ri];
