@@ -538,6 +538,7 @@ async function prefetchDwarfSections(selected, signal) {
   }
   if (!hasDebugInfo || matched.length === 0) return null;
 
+  const baseOffset = BigInt(selected?.fileOffset ?? 0);
   const dwarfSections = {};
   try {
     for (const { key, sec, size } of matched) {
@@ -547,7 +548,7 @@ async function prefetchDwarfSections(selected, signal) {
         continue;
       }
       if (!source || sec.fileOffset == null) continue;
-      const bytes = await readFileRange(BigInt(sec.fileOffset), size, signal);
+      const bytes = await readFileRange(baseOffset + BigInt(sec.fileOffset), size, signal);
       dwarfSections[key] = bytes;
     }
   } catch (err) {

@@ -1,0 +1,461 @@
+/*
+ * Build WASM structural analysis inputs from production browser state
+ * (`app.backend.file`, `app.store.get('regions')`, `app.currentSlice()`).
+ *
+ * Keeps memory bounded:
+ *   - Slices <= 32 MiB are read in a single `file.slice()` call.
+ *   - Slices > 32 MiB selectively read only const/vtable/ObjC/Swift/RTTI
+ *     sections and pack them into a single virtual image buffer (<= 64 MiB),
+ *     rewriting `fileOffset`/`foff` to packed offsets.
+ *   - Executable code bytes are bounded to 32 MiB from the primary exec region.
+ */
+
+import { SYM_STUB, SYM_POINTER } from '../symbols.js';
+
+export const MAX_CODE_BYTES = 32 * 1024 * 1024;
+export const MAX_SECTION_BYTES = 16 * 1024 * 1024;
+export const MAX_TOTAL_IMAGE_BYTES = 64 * 1024 * 1024;
+const WHOLE_SLICE_LIMIT = 32 * 1024 * 1024;
+const MAX_API_EDGE_SCAN = 200_000;
+const MAX_APIS_PER_FUNC = 16;
+
+function toBigIntOrNull(value) {
+  if (value == null) return null;
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+      const b = BigInt(trimmed);
+      return b >= 0n ? b : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function toSafeNonNegInt(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Number(value);
+  }
+  return null;
+}
+
+function sectionNamesOf(region) {
+  const seg = typeof region?.segment === 'string' ? region.segment : '';
+  let sec = typeof region?.section === 'string' ? region.section : '';
+  if (!sec && typeof region?.name === 'string') {
+    const raw = region.name;
+    if (seg && raw.startsWith(`${seg},`)) sec = raw.slice(seg.length + 1);
+    else if (seg && raw.startsWith(`${seg}.`)) sec = raw.slice(seg.length + 1);
+    else sec = raw;
+  }
+  const displayName = seg && sec && !sec.startsWith(`${seg}.`)
+    ? `${seg}.${sec}`
+    : (sec || seg || '');
+  return { seg, sec, displayName };
+}
+
+function isConstOrVtableDataSection(seg, sec) {
+  if (!sec) return false;
+  if ((seg === '__DATA_CONST' || seg === '__DATA' || seg === '__TEXT') && sec === '__const') {
+    return true;
+  }
+  if (seg === '__DATA' && sec === '__data') return true;
+  if (
+    sec === '__DATA_CONST.__const'
+    || sec === '__DATA.__const'
+    || sec === '__TEXT.__const'
+    || sec === '__DATA.__data'
+  ) {
+    return true;
+  }
+  if (
+    sec === '.rodata'
+    || sec.startsWith('.rodata.')
+    || sec === '.data.rel.ro'
+    || sec.startsWith('.data.rel.ro.')
+    || sec === '.rdata'
+    || sec.startsWith('.rdata.')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sectionPackPriority(seg, sec) {
+  if (!sec) return -1;
+  if ((seg === '__DATA_CONST' || seg === '__DATA' || seg === '__TEXT') && sec === '__const') return 0;
+  if (sec === '__DATA_CONST.__const' || sec === '__DATA.__const' || sec === '__TEXT.__const') return 0;
+  if (sec === '.data.rel.ro' || sec.startsWith('.data.rel.ro.') || sec === '.rodata' || sec.startsWith('.rodata.') || sec === '.rdata' || sec.startsWith('.rdata.')) return 1;
+  if ((seg === '__TEXT' && sec === '__cstring') || sec === '__TEXT.__cstring' || sec === '__cstring') return 2;
+  if (sec.startsWith('__objc_') || sec.startsWith('__swift5_')) return 3;
+  if (seg === '__DATA' && sec === '__data') return 4;
+  if (sec === '__DATA.__data') return 4;
+  return -1;
+}
+
+async function readBlobSlice(file, start, length, signal = null) {
+  if (signal?.aborted) return null;
+  if (!file || typeof file.slice !== 'function') return null;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length <= 0) {
+    return null;
+  }
+  const fileSize = toSafeNonNegInt(file.size);
+  if (fileSize != null) {
+    if (start >= fileSize) return null;
+    const clampedLen = Math.min(length, fileSize - start);
+    if (clampedLen <= 0) return null;
+    const blob = file.slice(start, start + clampedLen);
+    const buf = await blob.arrayBuffer();
+    if (signal?.aborted) return null;
+    return new Uint8Array(buf);
+  }
+  const blob = file.slice(start, start + length);
+  const buf = await blob.arrayBuffer();
+  if (signal?.aborted) return null;
+  return new Uint8Array(buf);
+}
+
+function collectApisByFunc(program, symbols) {
+  if (!program || !symbols) return null;
+  const callFrom = program.callFrom;
+  const callTo = program.callTo;
+  if (!callFrom || !callTo || typeof callFrom.length !== 'number' || callFrom.length === 0) {
+    return null;
+  }
+  if (typeof program.functionStartOf !== 'function') return null;
+
+  const hasExact = typeof symbols.exact === 'function';
+  const hasNameAt = typeof symbols.nameAt === 'function';
+  if (!hasExact && !hasNameAt) return null;
+
+  const len = Math.min(callFrom.length, callTo.length, MAX_API_EDGE_SCAN);
+  const targetCache = new Map();
+  const byFunc = new Map();
+
+  for (let i = 0; i < len; i++) {
+    const target = callTo[i];
+    if (typeof target !== 'bigint') continue;
+
+    let apiName = targetCache.get(target);
+    if (apiName === undefined) {
+      apiName = null;
+      if (hasExact) {
+        const entry = symbols.exact(target);
+        if (entry && entry.name && (entry.kind === SYM_STUB || entry.kind === SYM_POINTER)) {
+          apiName = entry.name;
+        }
+      } else if (hasNameAt) {
+        const name = symbols.nameAt(target);
+        if (typeof name === 'string' && name.length > 0) {
+          const isLocalFn = typeof symbols.isFunctionStart === 'function' && symbols.isFunctionStart(target);
+          if (!isLocalFn) apiName = name;
+        }
+      }
+      targetCache.set(target, apiName);
+    }
+    if (!apiName) continue;
+
+    const site = callFrom[i];
+    if (typeof site !== 'bigint') continue;
+    const fnStart = program.functionStartOf(site);
+    if (typeof fnStart !== 'bigint') continue;
+
+    let list = byFunc.get(fnStart);
+    if (!list) {
+      list = [];
+      byFunc.set(fnStart, list);
+    }
+    if (list.length < MAX_APIS_PER_FUNC && !list.includes(apiName)) {
+      list.push(apiName);
+    }
+  }
+
+  return byFunc.size > 0 ? byFunc : null;
+}
+
+/**
+ * Build WASM structural analysis inputs from `app` and optional overrides.
+ *
+ * @param {object} app
+ * @param {object} [opts]
+ * @returns {Promise<{
+ *   image: object | null,
+ *   dataSections: Array<{ name: string, bytes: Uint8Array, va: bigint | null }> | null,
+ *   codeBytes: Uint8Array | null,
+ *   imageBase: bigint | null,
+ *   textVa: bigint | null,
+ *   textLo: bigint | null,
+ *   textHi: bigint | null,
+ *   apisByFunc: Map<bigint, string[]> | null,
+ *   architecture: string | null,
+ * }>}
+ */
+export async function buildWasmAnalysisInputs(app, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const signal = o.signal ?? null;
+
+  const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
+  const sliceInfo = slice?.info ?? null;
+  const architecture = app?.store?.get?.('architecture')
+    || slice?.capability?.architecture
+    || sliceInfo?.architecture
+    || null;
+
+  const imageBase = toBigIntOrNull(
+    app?.imageBase
+    ?? app?.image?.imageBase
+    ?? sliceInfo?.formatMetadata?.imageBase
+    ?? sliceInfo?.textVM
+    ?? null,
+  );
+
+  const rawRegions = app?.store?.get?.('regions');
+  const regions = Array.isArray(rawRegions) ? rawRegions : [];
+
+  const execRegions = regions.filter((r) => {
+    if (!r || r.exec !== true || r.zerofill === true) return false;
+    const sz = toBigIntOrNull(r.size);
+    return sz != null && sz > 0n;
+  });
+
+  let textLo = null;
+  let textHi = null;
+  for (const r of execRegions) {
+    const vm = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
+    const sz = toBigIntOrNull(r.size);
+    if (vm == null || sz == null || sz <= 0n) continue;
+    const hi = vm + sz;
+    if (textLo == null || vm < textLo) textLo = vm;
+    if (textHi == null || hi > textHi) textHi = hi;
+  }
+
+  let primaryExec = null;
+  if (o.region && o.region.exec === true && !o.region.zerofill && (toBigIntOrNull(o.region.size) ?? 0n) > 0n) {
+    primaryExec = o.region;
+  } else {
+    primaryExec = execRegions.find((r) => r.section === '__text' || r.section === '.text')
+      || execRegions[0]
+      || (o.region && !o.region.zerofill ? o.region : null);
+  }
+
+  const primaryVm = toBigIntOrNull(primaryExec?.vmAddr ?? primaryExec?.address ?? primaryExec?.va);
+  const primarySz = toBigIntOrNull(primaryExec?.size);
+  if (textLo == null && primaryVm != null) textLo = primaryVm;
+  if (textHi == null && primaryVm != null && primarySz != null && primarySz > 0n) {
+    textHi = primaryVm + primarySz;
+  }
+  const textVa = primaryVm ?? textLo ?? null;
+
+  const apisByFunc = collectApisByFunc(o.program ?? app?.program ?? null, o.symbols ?? app?.symbols ?? null);
+
+  let image = app?.image ?? app?.backend?.image ?? null;
+  let dataSections = Array.isArray(app?.dataSections) && app.dataSections.length > 0
+    ? app.dataSections
+    : null;
+  let codeBytes = app?.codeBytes instanceof Uint8Array
+    ? app.codeBytes
+    : (primaryExec?.bytes instanceof Uint8Array ? primaryExec.bytes : null);
+
+  const file = app?.backend?.file ?? null;
+  if (!file || typeof file.slice !== 'function' || signal?.aborted) {
+    return {
+      image,
+      dataSections,
+      codeBytes,
+      imageBase,
+      textVa,
+      textLo,
+      textHi,
+      apisByFunc,
+      architecture,
+    };
+  }
+
+  const fileSizeBig = toBigIntOrNull(file.size) ?? 0n;
+  const sliceOffsetBig = toBigIntOrNull(slice?.offset ?? sliceInfo?.sliceOffset) ?? 0n;
+  let sliceSizeBig = toBigIntOrNull(slice?.size ?? sliceInfo?.sliceSize);
+  if (sliceSizeBig == null || sliceSizeBig <= 0n) {
+    sliceSizeBig = fileSizeBig > sliceOffsetBig ? (fileSizeBig - sliceOffsetBig) : 0n;
+  }
+
+  const fileBackedRegions = regions.filter((r) => {
+    if (!r || r.zerofill === true) return false;
+    const sz = toBigIntOrNull(r.size);
+    const foff = toBigIntOrNull(r.fileOffset ?? r.foff);
+    return sz != null && sz > 0n && foff != null;
+  });
+
+  if (!image && fileBackedRegions.length > 0 && sliceSizeBig > 0n) {
+    if (sliceSizeBig <= BigInt(WHOLE_SLICE_LIMIT)) {
+      const sliceStart = toSafeNonNegInt(sliceOffsetBig);
+      const sliceLen = toSafeNonNegInt(sliceSizeBig);
+      if (sliceStart != null && sliceLen != null && sliceLen > 0) {
+        const sliceBytes = await readBlobSlice(file, sliceStart, sliceLen, signal);
+        if (sliceBytes && sliceBytes.length > 0) {
+          const sections = [];
+          const builtDataSections = [];
+          for (const r of fileBackedRegions) {
+            const absOff = toBigIntOrNull(r.fileOffset ?? r.foff);
+            const szBig = toBigIntOrNull(r.size);
+            if (absOff == null || szBig == null || absOff < sliceOffsetBig) continue;
+            const relOff = toSafeNonNegInt(absOff - sliceOffsetBig);
+            const byteLen = toSafeNonNegInt(szBig);
+            if (relOff == null || byteLen == null || byteLen <= 0) continue;
+            if (relOff + byteLen > sliceBytes.length) continue;
+
+            const { seg, sec, displayName } = sectionNamesOf(r);
+            const vmAddr = toBigIntOrNull(r.vmAddr ?? r.address ?? r.va);
+            sections.push({
+              segment: seg,
+              segname: seg,
+              name: sec,
+              address: vmAddr,
+              va: vmAddr,
+              fileOffset: relOff,
+              foff: relOff,
+              size: byteLen,
+              fileSize: byteLen,
+            });
+
+            if (isConstOrVtableDataSection(seg, sec) && byteLen >= 16) {
+              const cappedLen = Math.min(byteLen, MAX_SECTION_BYTES);
+              builtDataSections.push({
+                name: displayName || sec,
+                bytes: sliceBytes.subarray(relOff, relOff + cappedLen),
+                va: vmAddr,
+              });
+            }
+          }
+
+          image = {
+            bytes: sliceBytes,
+            sections,
+            imageBase,
+          };
+          if (!dataSections && builtDataSections.length > 0) {
+            dataSections = builtDataSections;
+          }
+
+          if (!codeBytes && primaryExec) {
+            const absOff = toBigIntOrNull(primaryExec.fileOffset ?? primaryExec.foff);
+            const szBig = toBigIntOrNull(primaryExec.size);
+            if (absOff != null && szBig != null && absOff >= sliceOffsetBig) {
+              const relOff = toSafeNonNegInt(absOff - sliceOffsetBig);
+              const byteLen = toSafeNonNegInt(szBig);
+              if (relOff != null && byteLen != null && relOff < sliceBytes.length) {
+                const clamped = Math.min(byteLen, MAX_CODE_BYTES, sliceBytes.length - relOff);
+                if (clamped > 0) {
+                  codeBytes = sliceBytes.subarray(relOff, relOff + clamped);
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // Large slice (> 32 MiB): read only relevant metadata/const/vtable sections and pack them.
+      const candidates = [];
+      for (const r of fileBackedRegions) {
+        const { seg, sec, displayName } = sectionNamesOf(r);
+        const priority = sectionPackPriority(seg, sec);
+        if (priority < 0) continue;
+        const absOff = toSafeNonNegInt(toBigIntOrNull(r.fileOffset ?? r.foff));
+        const rawLen = toSafeNonNegInt(toBigIntOrNull(r.size));
+        if (absOff == null || rawLen == null || rawLen <= 0) continue;
+        const readLen = Math.min(rawLen, MAX_SECTION_BYTES);
+        candidates.push({
+          priority,
+          seg,
+          sec,
+          displayName,
+          absOff,
+          readLen,
+          vmAddr: toBigIntOrNull(r.vmAddr ?? r.address ?? r.va),
+        });
+      }
+
+      candidates.sort((a, b) => a.priority - b.priority || a.absOff - b.absOff);
+
+      const loaded = [];
+      let totalBytes = 0;
+      for (const item of candidates) {
+        if (signal?.aborted) break;
+        const remaining = MAX_TOTAL_IMAGE_BYTES - totalBytes;
+        if (remaining <= 0) break;
+        const want = Math.min(item.readLen, remaining);
+        if (want <= 0) continue;
+        const chunk = await readBlobSlice(file, item.absOff, want, signal);
+        if (!chunk || chunk.length === 0) continue;
+        loaded.push({ ...item, chunk, packedOff: totalBytes });
+        totalBytes += chunk.length;
+      }
+
+      if (loaded.length > 0 && !signal?.aborted) {
+        const packed = new Uint8Array(totalBytes);
+        const sections = [];
+        const builtDataSections = [];
+        for (const item of loaded) {
+          packed.set(item.chunk, item.packedOff);
+          const len = item.chunk.length;
+          sections.push({
+            segment: item.seg,
+            segname: item.seg,
+            name: item.sec,
+            address: item.vmAddr,
+            va: item.vmAddr,
+            fileOffset: item.packedOff,
+            foff: item.packedOff,
+            size: len,
+            fileSize: len,
+          });
+          if (isConstOrVtableDataSection(item.seg, item.sec) && len >= 16) {
+            builtDataSections.push({
+              name: item.displayName || item.sec,
+              bytes: packed.subarray(item.packedOff, item.packedOff + len),
+              va: item.vmAddr,
+            });
+          }
+        }
+        image = {
+          bytes: packed,
+          sections,
+          imageBase,
+        };
+        if (!dataSections && builtDataSections.length > 0) {
+          dataSections = builtDataSections;
+        }
+      }
+    }
+  }
+
+  if (!codeBytes && primaryExec && !signal?.aborted) {
+    const absOff = toSafeNonNegInt(toBigIntOrNull(primaryExec.fileOffset ?? primaryExec.foff));
+    const rawLen = toSafeNonNegInt(toBigIntOrNull(primaryExec.size));
+    if (absOff != null && rawLen != null && rawLen > 0) {
+      const readLen = Math.min(rawLen, MAX_CODE_BYTES);
+      codeBytes = await readBlobSlice(file, absOff, readLen, signal);
+    }
+  }
+
+  return {
+    image,
+    dataSections,
+    codeBytes,
+    imageBase,
+    textVa,
+    textLo,
+    textHi,
+    apisByFunc,
+    architecture,
+  };
+}

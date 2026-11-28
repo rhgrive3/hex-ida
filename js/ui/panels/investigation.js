@@ -452,6 +452,7 @@ export function showOverview(app) {
     if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
     sheet.setTitle(pick('このアプリを解析しました', 'Application overview'));
     app.autoReport = { report:result.report, key:result.context.region?.id ?? null, gen:app.symbols?.gen, snapshotId:result.snapshotId };
+    app._syncAutoReportWasmAnalysis?.(result.report);
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
     appendCompleteness(host, result, {
       app,

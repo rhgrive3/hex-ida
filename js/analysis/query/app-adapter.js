@@ -576,7 +576,7 @@ function imageDecompilerOptions(app, model, options = {}) {
     ?? storeValue(app, 'fileBytes') ?? storeValue(app, 'bytes')
     ?? image?.fileBytes ?? image?.bytes ?? app?.backend?.fileBytes ?? app?.backend?.bytes
     ?? app?.fileBytes ?? app?.bytes ?? cachedFileBytesForApp(app) ?? null;
-  const explicitRelocations = options.relocations ?? model?.relocations ?? slice?.relocations ?? platformSlice?.relocations ?? info?.relocations
+  const explicitRelocations = options.relocations ?? model?.relocations ?? slice?.relocations ?? slice?.info?.relocations ?? platformSlice?.relocations ?? info?.relocations
     ?? storeValue(app, 'relocations') ?? image?.relocations ?? app?.backend?.relocations ?? app?.relocations ?? null;
   const parsedRelocations = explicitRelocations == null && fileBytes instanceof Uint8Array
     ? parseElfRelativeRelocations(fileBytes)
@@ -1311,7 +1311,8 @@ export function createAppAnalysisQueryAdapter(app) {
     const requestedCompleteness = budgeted || range.complete === false ? 'partial' : 'complete';
     const canonical = await app.backend.analyzeSemanticFunction({
       address:range.start, length, architecture, abiId:abi.abiId, platform:abi.platform, sliceIndex,
-      name:name ?? undefined, completeness:requestedCompleteness, signal:options.signal ?? null,
+      name:name ?? undefined, functionPrototype:symbols?.functionPrototypeAt?.(range.start) ?? null,
+      completeness:requestedCompleteness, signal:options.signal ?? null,
       onIdentityProgress:options.onIdentityProgress ?? options.onProgress,
     });
     const completeness = budgeted ? 'truncated' : range.complete === false ? 'partial' : completenessOf(canonical);

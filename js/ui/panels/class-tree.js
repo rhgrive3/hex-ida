@@ -121,6 +121,66 @@ function createBadge(text, extraClass = '') {
   return badge;
 }
 
+function resolveClassFields(app, className) {
+  if (typeof className !== 'string' || !className.trim()) return null;
+  if (typeof app?.v6Workbench?.getClassFields !== 'function') return null;
+  try {
+    const layout = app.v6Workbench.getClassFields(className);
+    if (!layout) return null;
+    const fields = Array.isArray(layout) ? layout : (Array.isArray(layout.fields) ? layout.fields : []);
+    if (!fields.length) return null;
+    return { layout, fields };
+  } catch {
+    return null;
+  }
+}
+
+function formatFieldPreview(field) {
+  if (!field || typeof field !== 'object') return '';
+  const parts = [];
+  if (field.offset != null) {
+    try {
+      const off = typeof field.offset === 'bigint' ? field.offset : BigInt(field.offset);
+      parts.push(`+0x${off.toString(16)}`);
+    } catch {
+      parts.push(String(field.offset));
+    }
+  }
+  const name = field.name || field.fieldName || '';
+  if (name) parts.push(String(name));
+  const type = field.type || field.typeName || field.inferredType || '';
+  if (type) parts.push(`(${type})`);
+  else if (Number.isFinite(Number(field.size)) && Number(field.size) > 0) parts.push(`(${Number(field.size)}B)`);
+  return parts.join(' ').trim();
+}
+
+function buildClassFieldsRow(app, className, depth) {
+  const info = resolveClassFields(app, className);
+  if (!info) return null;
+  const { fields } = info;
+  const li = el('li', 'class-tree-fields-summary');
+  li.setAttribute('role', 'note');
+  li.setAttribute('data-class-fields-for', String(className));
+  setStyles(li, {
+    listStyle: 'none',
+    padding: `6px 10px 6px ${Math.min(depth, MAX_RENDER_DEPTH) * 16 + 14}px`,
+    borderBottom: '1px solid var(--border, #2a2a2a)',
+    fontSize: '12px',
+    opacity: '0.88',
+    borderRadius: '0px',
+  });
+  const preview = fields.slice(0, 4).map(formatFieldPreview).filter(Boolean).join(', ');
+  const moreSuffix = fields.length > 4 ? ` … (+${fields.length - 4})` : '';
+  const summaryText = preview
+    ? pick(
+        `推定フィールド ${fields.length} 件: ${preview}${moreSuffix}`,
+        `${fields.length} inferred fields: ${preview}${moreSuffix}`,
+      )
+    : pick(`推定フィールド ${fields.length} 件`, `${fields.length} inferred fields`);
+  li.append(el('span', 'class-tree-fields-text', summaryText));
+  return li;
+}
+
 function navigateToAddress(app, sheet, addr) {
   if (addr == null) return false;
   sheet?.close?.();
@@ -130,9 +190,11 @@ function navigateToAddress(app, sheet, addr) {
   const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;
   if (router && typeof router.navigate === 'function') {
     try { app?.goToAddress?.(addr, { announce: true }); } catch { /* cursor sync only */ }
+    let addrStr;
+    try { addrStr = BigInt(addr).toString(); } catch { addrStr = String(addr); }
     const last = app?.uiResume?.lastFunctionTab;
     const tab = typeof last === 'string' && /^[a-z]+$/.test(last) ? last : 'pseudocode';
-    router.navigate(`/function/${BigInt(addr).toString()}/${tab}`);
+    router.navigate(`/function/${addrStr}/${tab}`);
     return true;
   }
   showCodeRoute();
@@ -462,7 +524,7 @@ export function showClassTree(app, opts = {}) {
         li.setAttribute('aria-expanded', 'true');
         chevron.textContent = '▾';
         childList.style.display = '';
-        renderFolderPage(folderId, childList, depth + 1, false);
+        renderFolderPage(folderId, childList, depth + 1, false, folder.label);
       }
     };
 
@@ -487,6 +549,14 @@ export function showClassTree(app, opts = {}) {
     const srcText = sourceLabel(folder.source);
     if (srcText) rowBtn.append(createBadge(srcText, `class-tree-src-${folder.source}`));
 
+    const fieldInfo = resolveClassFields(app, folder.label);
+    if (fieldInfo) {
+      rowBtn.append(createBadge(
+        pick(`${fieldInfo.fields.length}F`, `${fieldInfo.fields.length}F`),
+        'class-tree-fields-badge',
+      ));
+    }
+
     const fnCountVal = Number.isFinite(folder.functionCount) ? folder.functionCount : 0;
     rowBtn.append(createBadge(String(fnCountVal), 'class-tree-count'));
 
@@ -494,12 +564,16 @@ export function showClassTree(app, opts = {}) {
     return li;
   }
 
-  function renderFolderPage(folderId, container, depth, append) {
+  function renderFolderPage(folderId, container, depth, append, folderLabel = null) {
     if (closed || depth > MAX_RENDER_DEPTH) return;
     const offset = append ? (folderOffsets.get(folderId) ?? 0) : 0;
     if (!append) {
       container.replaceChildren();
       folderOffsets.set(folderId, 0);
+      if (folderLabel) {
+        const fieldsRow = buildClassFieldsRow(app, folderLabel, depth);
+        if (fieldsRow) container.append(fieldsRow);
+      }
     } else {
       // Remove only this folder's direct load-more row (never a nested child folder's button)
       const kids = Array.isArray(container.children) ? container.children : Array.from(container.children || []);
@@ -680,7 +754,7 @@ export function showClassTree(app, opts = {}) {
             `フォルダ表示中: ${String(m.fullPath || m.label || m.nodeId)}`,
             `Viewing folder: ${String(m.fullPath || m.label || m.nodeId)}`,
           );
-          renderFolderPage(String(m.nodeId), folderUl, 0, false);
+          renderFolderPage(String(m.nodeId), folderUl, 0, false, m.label || m.fullPath || null);
         }
       });
       setStyles(rowBtn, {

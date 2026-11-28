@@ -578,6 +578,9 @@ export function applyWorkspaceProject(app, project){
     rollback();
     throw error;
   }
+  if (app.symbols) {
+    try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
+  }
   return true;
 }
 
