@@ -76,3 +76,33 @@ test('#6261 valid runtime paths retain existing authorization behavior', async (
   assert.equal(invalidToken.status, 403);
   assert.deepEqual(await invalidToken.json(), { error: 'invalid-or-expired-session' });
 });
+
+test('same-origin Safari GET without Origin header is allowed only with Sec-Fetch-Site: same-origin or same-origin Referer', async () => {
+  const missingOriginNoProof = await worker.fetch(new Request(`${workerOrigin}/_runtime/${RUNTIME_BUILD.manifest.buildId}`, {
+    method: 'GET',
+    headers: { authorization: 'Bearer invalid-token' },
+  }), {});
+  assert.equal(missingOriginNoProof.status, 403);
+  assert.deepEqual(await missingOriginNoProof.json(), { error: 'origin-not-allowed' });
+
+  const crossSite = await worker.fetch(new Request(`${workerOrigin}/_runtime/${RUNTIME_BUILD.manifest.buildId}`, {
+    method: 'GET',
+    headers: { 'sec-fetch-site': 'cross-site', authorization: 'Bearer invalid-token' },
+  }), {});
+  assert.equal(crossSite.status, 403);
+  assert.deepEqual(await crossSite.json(), { error: 'origin-not-allowed' });
+
+  const safariSameOrigin = await worker.fetch(new Request(`${workerOrigin}/_runtime/${RUNTIME_BUILD.manifest.buildId}`, {
+    method: 'GET',
+    headers: { 'sec-fetch-site': 'same-origin', authorization: 'Bearer invalid-token' },
+  }), {});
+  assert.equal(safariSameOrigin.status, 403);
+  assert.deepEqual(await safariSameOrigin.json(), { error: 'invalid-or-expired-session' });
+
+  const refererSameOrigin = await worker.fetch(new Request(`${workerOrigin}/_runtime/${RUNTIME_BUILD.manifest.buildId}`, {
+    method: 'GET',
+    headers: { referer: `${workerOrigin}/`, authorization: 'Bearer invalid-token' },
+  }), {});
+  assert.equal(refererSameOrigin.status, 403);
+  assert.deepEqual(await refererSameOrigin.json(), { error: 'invalid-or-expired-session' });
+});

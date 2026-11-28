@@ -369,10 +369,25 @@ async function runtimeBootstrap(request, env, url) {
   }
 }
 
+function isTrustedSameOriginGet(request, workerOrigin) {
+  const secFetchSite = request.headers.get('sec-fetch-site');
+  if (typeof secFetchSite === 'string' && secFetchSite.length > 0) {
+    return secFetchSite === 'same-origin';
+  }
+  const referer = request.headers.get('referer');
+  if (typeof referer !== 'string' || referer.length === 0) return false;
+  try {
+    return new URL(referer).origin === workerOrigin;
+  } catch {
+    return false;
+  }
+}
+
 async function protectedRuntime(request, env, url) {
-  const origin = request.headers.get('origin');
+  let origin = request.headers.get('origin');
   if (request.method === 'OPTIONS') return runtimeAssetPreflight(origin, url.origin);
   if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+  if (!origin && isTrustedSameOriginGet(request, url.origin)) origin = url.origin;
   if (!isAllowedRequestOrigin(origin, url.origin)) return json({ error: 'origin-not-allowed' }, 403);
   let buildId;
   try {
