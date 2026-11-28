@@ -45,7 +45,7 @@ function buildDefUseMaps(ssa) {
       const phi = ssa.phis[i];
       const id = phi.id ?? `phi${i}`;
       const srcs = Array.isArray(phi.incoming)
-        ? phi.incoming.map((inc) => (typeof inc === 'object' ? inc.value : inc))
+        ? phi.incoming.map((inc) => (inc && typeof inc === 'object' ? inc.value : inc))
         : (phi.srcs || []);
       const norm = { ...phi, id, op: 'phi', srcs };
       nodeById.set(id, norm);
@@ -95,7 +95,7 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
 
     if (direction === SLICE_DIRECTION.BACKWARD) {
       const defNodeId = defByValue.get(valKey);
-      if (!defNodeId) {
+      if (defNodeId == null) {
         boundaryInputs.add(valKey);
         continue;
       }

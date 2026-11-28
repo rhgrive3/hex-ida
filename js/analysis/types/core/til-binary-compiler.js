@@ -548,6 +548,68 @@ export function validateTil1Buffer(input) {
     }
   }
 
+  // Verify ExtChunk (8B header, 8B enumDef, 12B layoutDef, 16B enumItem/layoutMember, NUL-terminated nameOff)
+  if (hasExt) {
+    const extEnumCount = view.getUint32(extChunkOff, true);
+    const extLayoutCount = view.getUint32(extChunkOff + 4, true);
+    const enumDefsOff = extChunkOff + 8;
+    const enumDefsBytes = extEnumCount * 8;
+    const layoutDefsOff = enumDefsOff + enumDefsBytes;
+    const layoutDefsBytes = extLayoutCount * 12;
+    const extDefsEnd = layoutDefsOff + layoutDefsBytes;
+    if (
+      !Number.isSafeInteger(enumDefsBytes) ||
+      !Number.isSafeInteger(layoutDefsBytes) ||
+      !Number.isSafeInteger(extDefsEnd) ||
+      layoutDefsOff > bytes.byteLength ||
+      extDefsEnd > bytes.byteLength
+    ) {
+      return { ok: false, error: `ExtChunk directory out of bounds (enums=${extEnumCount}, layouts=${extLayoutCount})` };
+    }
+
+    for (let i = 0; i < extEnumCount; i++) {
+      const p = enumDefsOff + i * 8;
+      const itemCount = view.getUint16(p + 2, true);
+      const relItemsOff = view.getUint32(p + 4, true);
+      const itemsOff = extChunkOff + relItemsOff;
+      const itemsEnd = itemsOff + itemCount * 16;
+      if (
+        !Number.isSafeInteger(itemsEnd) ||
+        itemsOff < extDefsEnd ||
+        itemsEnd > bytes.byteLength
+      ) {
+        return { ok: false, error: `ExtChunk enum[${i}] items out of bounds` };
+      }
+      for (let j = 0; j < itemCount; j++) {
+        const nameOff = view.getUint32(itemsOff + j * 16 + 8, true);
+        if (!validateNulString(bytes, strPoolOff, strPoolEnd, nameOff)) {
+          return { ok: false, error: `Invalid or non-NUL-terminated name_off (${nameOff}) at ExtChunk enum[${i}].item[${j}]` };
+        }
+      }
+    }
+
+    for (let i = 0; i < extLayoutCount; i++) {
+      const p = layoutDefsOff + i * 12;
+      const memberCount = view.getUint16(p + 2, true);
+      const relMembersOff = view.getUint32(p + 8, true);
+      const membersOff = extChunkOff + relMembersOff;
+      const membersEnd = membersOff + memberCount * 16;
+      if (
+        !Number.isSafeInteger(membersEnd) ||
+        membersOff < extDefsEnd ||
+        membersEnd > bytes.byteLength
+      ) {
+        return { ok: false, error: `ExtChunk layout[${i}] members out of bounds` };
+      }
+      for (let j = 0; j < memberCount; j++) {
+        const nameOff = view.getUint32(membersOff + j * 16 + 8, true);
+        if (!validateNulString(bytes, strPoolOff, strPoolEnd, nameOff)) {
+          return { ok: false, error: `Invalid or non-NUL-terminated name_off (${nameOff}) at ExtChunk layout[${i}].member[${j}]` };
+        }
+      }
+    }
+  }
+
   return {
     ok: true,
     header: {

@@ -41,12 +41,14 @@ jobs:
           node scripts/fetch-real-fixtures.mjs battlecats
           node scripts/fetch-real-fixtures.mjs battlecats --check
       - name: Run recompilation benchmark shard ${{ matrix.shard }}/16
+        env:
+          TOTAL_SAMPLE: ${{ github.event.inputs.total_sample || '4000' }}
         run: |
           node scripts/measure-battlecats-recomp.mjs \
             --binary tests/.real-fixtures/battlecats \
             --shard-index "${{ matrix.shard }}" \
             --shard-total 16 \
-            --total-sample "${{ github.event.inputs.total_sample || '4000' }}" \
+            --total-sample "$TOTAL_SAMPLE" \
             --compiler clang \
             --out "artifacts/shard-${{ matrix.shard }}.json"
       - uses: actions/upload-artifact@v7

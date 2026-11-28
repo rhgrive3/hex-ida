@@ -586,6 +586,8 @@ export function createManualRecoveryPopoverController(options = {}) {
   }
 
   function loadState(snapshot = {}) {
+    undoStack.length = 0;
+    redoStack.length = 0;
     state = {
       ...state,
       manualSegments: Array.isArray(snapshot.manualSegments) ? snapshot.manualSegments.map((x) => ({ ...x })) : [],

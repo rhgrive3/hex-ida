@@ -836,14 +836,20 @@ function showXrefsLegacy(app, target) {
   const region = app.store.get('currentRegion');
   if (!region) return;
   const codeRegion = pickCodeRegion(app) || region;
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  let closed = false;
   let request = null;
   const sheet = new Sheet(t('xref.title'), {
     onClose: () => {
+      closed = true;
       if (request) app.backend.cancelSearch(request);
       request = null;
       app.backend.onScanProgress = null;
     },
   });
+  const isCurrent = () => !closed && sheet.root.isConnected !== false
+    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
 
   sheet.body.append(el('div', 'hint',
     addrHex(target) + '\n' + t('xref.hint') + '\n' + pick(
@@ -863,6 +869,7 @@ function showXrefsLegacy(app, target) {
 
   request = app.backend.xrefs({ regionId: codeRegion.id, target }, progress);
   request.then((res) => {
+    if (!isCurrent()) return;
     fill.style.width = '100%';
     if (!res.results.length) { status.textContent = t('xref.none'); return; }
     status.textContent = t('xref.count', { n: res.results.length });
@@ -893,6 +900,7 @@ function showXrefsLegacy(app, target) {
       }));
     }
   }).catch((err) => {
+    if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     status.textContent = '';
     alertDialog(t('search.failed'), userError(err));
   });
@@ -2321,14 +2329,20 @@ export function showClass(app, className) {
 }
 
 function showFieldLegacy(app, className, field) {
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  let closed = false;
   let fieldRequest = null;
   const sheet = new Sheet(className + '.' + plainFieldName(field.name), {
     onClose: () => {
+      closed = true;
       if (fieldRequest) app.backend.cancelSearch(fieldRequest);
       fieldRequest = null;
       app.backend.onScanProgress = null;
     },
   });
+  const isCurrent = () => !closed && sheet.root.isConnected !== false
+    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
   const body = sheet.body;
 
   const type = typeWord(field.type);
@@ -2361,7 +2375,7 @@ function showFieldLegacy(app, className, field) {
   ]).then(([program, res]) => {
     fieldRequest = null;
     box.done();
-    if (!sheet.root.isConnected) return;
+    if (!isCurrent()) return;
 
     const sites = res.results || [];
     if (!sites.length) {
@@ -2435,6 +2449,7 @@ function showFieldLegacy(app, className, field) {
     void writes;
   }).catch((err) => {
     box.done();
+    if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     results.append(para(userError(err, pick(
       'この値を使っている場所を表示できませんでした。別の処理から確認できます。',
       'The uses of this value could not be shown. Try opening another routine.'))));
@@ -3492,10 +3507,12 @@ export function showDataTables(app) {
   body.append(out);
 
   const schemaEpoch = app.backend?.gen;
-  const schemaSlice = app.sliceIndex;
-  app.ensureSchemas((p) => box.set(p)).then((schemas) => {
+  const schemaSlice = app.store?.get?.('sliceIndex');
+  const isSchemaCurrent = () => sheet.root.isConnected !== false
+    && app.backend?.gen === schemaEpoch && app.store?.get?.('sliceIndex') === schemaSlice;
+  app.ensureSchemas((p) => { if (isSchemaCurrent()) box.set(p); }).then((schemas) => {
     box.done();
-    if (!sheet.root.isConnected || app.backend?.gen !== schemaEpoch || app.sliceIndex !== schemaSlice) return;
+    if (!isSchemaCurrent()) return;
     if (!schemas || !schemas.length) {
       out.append(para(pick(
         'データファイルを読み込んでいるところが見つかりませんでした。',
@@ -3529,6 +3546,7 @@ export function showDataTables(app) {
     }
   }).catch((err) => {
     box.done();
+    if (!isSchemaCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     out.append(para(userError(err, pick(
       'データの表を解析できませんでした。文字列や関数の一覧は引き続き利用できます。',
       'The data tables could not be analysed. Strings and functions are still available.'))));
@@ -5035,8 +5053,15 @@ function cfgSection(app, report, region, sheet) {
 export function showCallGraph(app, addr) {
   const epoch = app.backend?.gen;
   const sliceIndex = app.store?.get?.('sliceIndex');
+  let graphWrap = null;
+  const sheet = new Sheet(pick('呼び出しの流れ', 'Call graph'), {
+    size: 'wide',
+    onClose: () => {
+      graphWrap?.dispose?.();
+      graphWrap = null;
+    },
+  });
   const isCurrent = () => sheet.root.isConnected !== false && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
-  const sheet = new Sheet(pick('呼び出しの流れ', 'Call graph'), { size: 'wide' });
   const body = sheet.body;
   const box = progressBox(body, pick('呼び出し関係を調べています…', 'Mapping calls…'));
 
@@ -5067,15 +5092,17 @@ export function showCallGraph(app, addr) {
       body.append(para(pick('静的に確認できる呼び出しは見つかりませんでした。',
         'No statically resolvable calls were found.'), 'hint'));
     } else {
-      body.append(renderGraph(nodes, edges, {}), graphLegend('call'));
+      graphWrap = renderGraph(nodes, edges, {});
+      body.append(graphWrap, graphLegend('call'));
     }
 
     body.append(para(pick(
       'この図は bl 命令（呼び出し）の飛び先を数えたものです。推測ではありません。' +
       'ただし、行き先が実行時に決まる呼び出し（メソッド呼び出しなど）はここには出てきません。',
       'This graph is built from real call instructions. Calls resolved at run time do not appear here.'), 'sub'));
-  }).catch(() => {
+  }).catch((err) => {
     box.done();
+    if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     body.append(para(pick('呼び出し関係を調べられませんでした。', 'The call graph could not be built.')));
   });
 }

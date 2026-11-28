@@ -635,10 +635,17 @@ export async function compileSdkBatch(inputs, {
 
   function mergeUnit(irUnit) {
     const tidMap = new Map();
-    for (const t of (irUnit.types || [])) {
+    const unitTypes = irUnit.types || [];
+    for (const t of unitTypes) {
       const newTid = nextLocalTid++;
       tidMap.set(t.tid, newTid);
-      mergedTypes.push({ ...t, tid: newTid });
+    }
+    for (const t of unitTypes) {
+      const newTid = tidMap.get(t.tid);
+      const remappedPointee = t.pointeeTid && tidMap.has(t.pointeeTid)
+        ? tidMap.get(t.pointeeTid)
+        : t.pointeeTid;
+      mergedTypes.push({ ...t, tid: newTid, pointeeTid: remappedPointee });
     }
     const remapHex = (hex) => {
       const base = hex & 0xFFFF;

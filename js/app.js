@@ -2924,8 +2924,15 @@ export class App {
     const openEpoch = resolvedOpenEpoch;
     if (openSeq !== this._openSequence || openEpoch !== this.backend.gen) return;
     const projectReady = this.attachNotes(file,info,sliceIndex,openEpoch)
-      .then(()=>this.workspace?.bind())
-      .then((project)=>{if(project)this.activeProject=project; return project;})
+      .then((notes)=>{
+        if(!notes || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
+        return this.workspace?.bind();
+      })
+      .then((project)=>{
+        if(!project || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
+        this.activeProject=project;
+        return project;
+      })
       .catch(()=>null);
     const baseSymbolsReady = this.analysisBaseSymbolsReady || this.symbolsReady || Promise.resolve();
     if (!sampleOpen && !restoredOpen) void this.analysisResume.saveLastFile(file, { sliceIndex }).catch(() => {});
@@ -3360,8 +3367,15 @@ export class App {
     const epoch=this.backend.gen;
     this.applySlice(index,info);
     const projectReady = this.attachNotes(file,info,index,epoch)
-      .then(()=>this.workspace?.bind())
-      .then((project)=>{if(project)this.activeProject=project; return project;})
+      .then((notes)=>{
+        if(!notes || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;
+        return this.workspace?.bind();
+      })
+      .then((project)=>{
+        if(!project || epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return null;
+        this.activeProject=project;
+        return project;
+      })
       .catch(()=>null);
     const baseSymbolsReady = this.analysisBaseSymbolsReady || this.symbolsReady || Promise.resolve();
     this.analysisResumeReady = Promise.allSettled([projectReady, baseSymbolsReady]).then(async () => {

@@ -405,7 +405,7 @@ export function createPruningProxy(options = {}) {
       });
 
       if (config.background && plan.stats.cacheMisses > 0) {
-        void pipeline.prewarm(extracted.items, { scope: `proxy:${upstreamUrl.host}`, taskText: lastUserText(parsed) });
+        void pipeline.prewarm(extracted.items, { scope: `proxy:${upstreamUrl.host}`, taskText: lastUserText(parsed), mode: config.mode });
       }
 
       if (config.mode !== "active") {
@@ -589,7 +589,13 @@ export function createPruningProxy(options = {}) {
         }
       });
     });
-    return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
+    return new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, host, () => {
+        server.off("error", reject);
+        resolve(server);
+      });
+    });
   }
 
   return { listen, handle, pruneRequestBody, pipeline };

@@ -396,6 +396,7 @@ function createStringResolver(byteBudget, maxDecodedStringBytes) {
   return {
     /** Scan cost still belongs to the shared `.debug_info`/section scan budget. */
     chargeScan(count) { byteBudget?.charge(count); },
+    decodedBudget,
     get decodedExhausted() { return decodedBudget.exhausted; },
     resolve(namespace, bytes, offset) {
       if (!bytes || !Number.isSafeInteger(offset) || offset < 0) return null;

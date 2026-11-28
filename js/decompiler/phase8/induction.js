@@ -271,6 +271,9 @@ export function resolveStep(incomingValue, phiValue, {
   if (definition.op !== 'bin' || (definition.sub !== 'add' && definition.sub !== 'sub')) {
     return { step: null, reason: `the update is ${definition.op}/${definition.sub ?? '-'}, not an add or a subtract`, origins, copies: chain.length };
   }
+  if (definition.extra?.float === true || (definition.args ?? []).some((arg) => arg?.shift != null || arg?.extend != null)) {
+    return { step: null, reason: 'the update carries floating-point or unlowered operand modifiers', origins, copies: chain.length };
+  }
   const updateOrigins = [...origins, ...originIdsOf(definition)];
   const left = unwrapCopies(argValue(definition, 0), limits).value;
   const right = unwrapCopies(argValue(definition, 1), limits).value;
@@ -409,8 +412,18 @@ export function tripCountOf({ predicate, init, bound, step, bits, signedness }) 
  * representable at the declared width, then count the remaining pre-test
  * checks from that updated state.
  */
-function guardedTripCount({ predicate, init, bound, step, bits, signedness, comparesUpdated }) {
-  if (!comparesUpdated) return tripCountOf({ predicate, init, bound, step, bits, signedness });
+function guardedTripCount({ predicate, init, bound, step, bits, signedness, comparesUpdated, isPostTest = false }) {
+  if (!comparesUpdated) {
+    const base = tripCountOf({ predicate, init, bound, step, bits, signedness });
+    if (!isPostTest || base.exact == null) return base;
+    const mode = signedness === 'signed' ? 'signed' : 'unsigned';
+    const start = mode === 'signed' ? signedOf(init, bits) : unsignedOf(init, bits);
+    const total = 1n + base.exact;
+    if (!fitsWidth(start + total * step, bits, mode)) {
+      return { exact: null, reason: 'the post-test counter wraps its width on the final iteration' };
+    }
+    return { exact: total, reason: null };
+  }
 
   const mode = signedness === 'signed' ? 'signed' : 'unsigned';
   const start = mode === 'signed' ? signedOf(init, bits) : unsignedOf(init, bits);
@@ -744,6 +757,7 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
       if (bound?.constant == null && predicate != null) blockers.push('the bound is not a proved constant');
       if (target.bits == null) blockers.push('the loop variable has no declared width');
 
+      const isPostTest = guardBlock != null && guardBlock !== header && latches.includes(guardBlock);
       let trip = { exact: null, minimum: null, maximum: null, completeness: 'unknown', reason: blockers[0] ?? null };
       if (blockers.length === 0) {
         const counted = guardedTripCount({
@@ -754,6 +768,7 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
           bits: target.bits,
           signedness: signedness === 'signed' ? 'signed' : 'unsigned',
           comparesUpdated,
+          isPostTest,
         });
         if (counted.exact != null) {
           trip = { exact: counted.exact, minimum: counted.exact, maximum: counted.exact, completeness: 'complete', reason: null };
@@ -763,7 +778,7 @@ export function runInductionPass(context = {}, budget = {}, area = null) {
       } else if (blockers.length === 1 && earlyExitEdges.length > 0 && predicate != null && step != null && initConstant != null && bound?.constant != null && target.bits != null) {
         // An early exit can only make the loop run fewer times, so the counted
         // form is still a sound upper bound.
-        const counted = guardedTripCount({ predicate, init: initConstant, bound: bound.constant, step, bits: target.bits, signedness: signedness === 'signed' ? 'signed' : 'unsigned', comparesUpdated });
+        const counted = guardedTripCount({ predicate, init: initConstant, bound: bound.constant, step, bits: target.bits, signedness: signedness === 'signed' ? 'signed' : 'unsigned', comparesUpdated, isPostTest });
         trip = counted.exact != null
           ? { exact: null, minimum: 0n, maximum: counted.exact, completeness: 'partial', reason: 'an early exit can end the loop sooner' }
           : { exact: null, minimum: null, maximum: null, completeness: 'partial', reason: counted.reason };

@@ -345,6 +345,7 @@ export class IndexedDbTilStorage {
       getAllReq.onerror = () => reject(getAllReq.error || new Error('IndexedDB getAll failed'));
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => reject(tx.error || new Error('IndexedDB put transaction failed'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
   }
 
@@ -356,6 +357,7 @@ export class IndexedDbTilStorage {
       tx.objectStore(this.storeName).delete(key);
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
   }
 
@@ -388,6 +390,7 @@ export class IndexedDbTilStorage {
       tx.objectStore(this.storeName).clear();
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
   }
 }

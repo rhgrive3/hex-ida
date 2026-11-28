@@ -37,6 +37,8 @@ export async function handleGemini(request, env) {
   request.signal.addEventListener('abort', abortOnDisconnect, { once: true });
   if (request.signal.aborted) abortOnDisconnect();
   const cleanup = async () => { clearTimeout(timeout); request.signal.removeEventListener('abort', abortOnDisconnect); await releaseQuota(); };
+  let streamOwned = false;
+  try {
   if (upstreamAbort.signal.aborted) {
     await cleanup();
     return jsonError(499, 'client_cancelled', 'The client disconnected before the provider request started.');
@@ -103,5 +105,9 @@ export async function handleGemini(request, env) {
       try { await upstreamReader.cancel(reason); } catch { /* ignore */ } finally { await cleanup(); }
     },
   });
+  streamOwned = true;
   return new Response(readable, { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store, no-transform', 'x-content-type-options': 'nosniff' } });
+  } finally {
+    if (!streamOwned) await cleanup();
+  }
 }

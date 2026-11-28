@@ -292,6 +292,17 @@ export class HexDbConverger {
       let yieldReason = null;
 
       while (this._queue.length > 0 && processed < maxItems) {
+        if (this._disposed) {
+          yielded = true;
+          yieldReason = 'disposed';
+          break;
+        }
+        if (this._manualPaused) {
+          this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+          yielded = true;
+          yieldReason = 'manual';
+          break;
+        }
         if (this._foregroundDepth > 0) {
           this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
           yielded = true;
@@ -324,6 +335,17 @@ export class HexDbConverger {
         }
         processed += 1;
 
+        if (this._disposed) {
+          yielded = true;
+          yieldReason = 'disposed';
+          break;
+        }
+        if (this._manualPaused) {
+          this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+          yielded = true;
+          yieldReason = 'manual';
+          break;
+        }
         if (this._foregroundDepth > 0) {
           this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
           yielded = true;
@@ -338,7 +360,7 @@ export class HexDbConverger {
         }
       }
 
-      if (processed > 0 && this._foregroundDepth === 0 && !this._pressurePaused) {
+      if (processed > 0 && !this._disposed && !this._manualPaused && this._foregroundDepth === 0 && !this._pressurePaused) {
         this._batchesSinceCheckpoint += 1;
         const now = this._now();
         const shouldCheckpoint = this._batchesSinceCheckpoint >= this._checkpointEveryBatches
@@ -349,7 +371,7 @@ export class HexDbConverger {
         }
       }
 
-      if (this._queue.length === 0 && this._foregroundDepth === 0 && !this._pressurePaused) {
+      if (this._queue.length === 0 && !this._disposed && !this._manualPaused && this._foregroundDepth === 0 && !this._pressurePaused) {
         this._setState(CONVERGER_STATE.CONVERGED);
       }
 

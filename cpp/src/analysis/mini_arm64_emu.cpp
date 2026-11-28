@@ -272,8 +272,8 @@ HexStatus hex_arm64_emu_step(
   }
 
   const uint32_t eff_len = (code_len < state->code_len) ? code_len : state->code_len;
-  if ((state->pc & 3ULL) != 0ULL || state->pc < state->code_va ||
-      (state->pc - state->code_va) + 4ULL > static_cast<uint64_t>(eff_len)) {
+  if ((state->pc & 3ULL) != 0ULL || state->pc < state->code_va || eff_len < 4u ||
+      (state->pc - state->code_va) > static_cast<uint64_t>(eff_len - 4u)) {
     return set_fault(state, HEX_ARM64_FAULT_PC_OOB, HEX_ERR_RESOURCE_LIMIT);
   }
 

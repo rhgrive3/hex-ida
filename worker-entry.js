@@ -422,19 +422,22 @@ async function protectedRuntime(request, env, url) {
   try {
     buildId = decodeURIComponent(url.pathname.slice('/_runtime/'.length));
   } catch {
-    return json({ error: 'invalid-runtime-path' }, 400);
+    return json({ error: 'invalid-runtime-path' }, 400, origin);
   }
-  if (buildId !== RUNTIME_BUILD.manifest.buildId) return json({ error: 'wrong-build' }, 403);
+  if (buildId !== RUNTIME_BUILD.manifest.buildId) return json({ error: 'wrong-build' }, 403, origin);
   const raw = request.headers.get('authorization') || '';
   const token = raw.startsWith('Bearer ') ? raw.slice(7) : '';
   const payload = await verifyRuntimeSession(token, decodeBase64URL(RUNTIME_BUILD.signingKey));
-  if (!payload || payload.bid !== buildId) return json({ error: 'invalid-or-expired-session' }, 403);
+  if (!payload || payload.bid !== buildId) return json({ error: 'invalid-or-expired-session' }, 403, origin);
   const response = await asset(env, url, RUNTIME_BUILD.manifest.assetPath);
-  if (!response.ok) return json({ error: 'runtime-unavailable' }, 503);
+  if (!response.ok) {
+    try { await response.body?.cancel?.(); } catch { /* best effort */ }
+    return json({ error: 'runtime-unavailable' }, 503, origin);
+  }
   const consumed = await runtimeState(env).consume({ sessionId: payload.sid, requestId: payload.rid });
   if (!consumed.ok) {
     await response.body?.cancel?.().catch(() => {});
-    return json({ error: consumed.reason }, 403);
+    return json({ error: consumed.reason }, 403, origin);
   }
   const headers = new Headers(securityHeaders()); headers.set('content-type', 'application/octet-stream'); headers.set('content-length', String(RUNTIME_BUILD.manifest.byteLength)); headers.set('cache-control', 'private, max-age=120'); headers.set('x-hex-runtime-build', buildId);
   if (origin && CHATGPT_ORIGINS.has(origin)) { headers.set('access-control-allow-origin', origin); headers.set('vary', 'Origin'); }

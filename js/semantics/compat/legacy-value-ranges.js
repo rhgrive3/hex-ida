@@ -72,6 +72,7 @@ function rangeEq(a, b) {
 }
 
 function argumentRange(arg, bits = null, signed = undefined) {
+  if (arg?.shift != null || arg?.extend != null) return null;
   const range = arg && arg.value ? arg.value.range : null;
   if (!range || bits == null) return range;
   return normalizeRangeDomain(range, bits, signed);

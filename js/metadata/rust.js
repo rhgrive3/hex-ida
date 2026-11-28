@@ -1031,9 +1031,9 @@ export class RustMetadataProvider extends LanguageMetadataProvider {
     const complete = unreadable === 0 && invalidEntries === 0 && resourceLimited === 0 && rustSymbols.length > 0;
     const hasIdentityBinding = this.binaryIdentity != null;
     const identity = createLanguageMetadataIdentity({
-      verdict: complete
-        ? (hasIdentityBinding ? 'matched-authoritative' : 'identity-unavailable')
-        : 'matched-partial',
+      verdict: !hasIdentityBinding
+        ? 'identity-unavailable'
+        : (complete ? 'matched-authoritative' : 'matched-partial'),
       providerId: this.id,
       providerVersion: this.version,
       ecosystem: 'rust',

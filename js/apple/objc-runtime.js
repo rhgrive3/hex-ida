@@ -455,7 +455,7 @@ export function resolveObjcDispatch(index, { receiverType = null, selector, clas
     const nearestRank = Math.min(...narrowed.map((m) => ranks.get(m.className)));
     candidates = narrowed.filter((m) => ranks.get(m.className) === nearestRank);
   }
-  candidates.sort((a, b) => b.score - a.score || String(a.className).localeCompare(String(b.className)));
+  candidates.sort((a, b) => b.score - a.score || (String(a.className) < String(b.className) ? -1 : String(a.className) > String(b.className) ? 1 : 0));
 
   const top = candidates[0];
   const second = candidates[1];

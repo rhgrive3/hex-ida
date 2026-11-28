@@ -1271,6 +1271,14 @@ function restrictFactToRange(factInputValue, targetRange, reason = 'edge refinem
   // reachable value. Keep the input fact instead of manufacturing a hull.
   if (narrowed == null) return fact;
   if (sameRange(narrowed, fact.range)) return fact;
+  if (narrowed.kind !== 'empty' && (fact.knownZero !== 0n || fact.knownOne !== 0n)
+      && !rangeHasMaskValue(narrowed, fact.knownZero, fact.knownOne)) {
+    return emptyFact(fact.bits, {
+      status: combinedFactStatus(fact, null, 'conservative'),
+      reason,
+      provenance: fact.provenance,
+    });
+  }
   return factFromRange(narrowed, {
     knownZero: fact.knownZero,
     knownOne: fact.knownOne,

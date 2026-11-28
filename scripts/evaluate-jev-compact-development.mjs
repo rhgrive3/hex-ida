@@ -38,9 +38,11 @@ for(const id of ids){
    if(sha256(options.body)!==sha256(JSON.stringify(request)))throw new Error('compact production request drift');
    const start=performance.now();let status=null;
    try{
-    const response=await fetch(url,options);status=response.status;const body=await response.json();
-    call={response:body,status,latencyMs:performance.now()-start,error:response.ok?null:`http-${status}`};
-    return {ok:response.ok,json:async()=>body};
+    const response=await fetch(url,options);status=response.status;const rawText=await response.text();
+    let body=null;try{body=JSON.parse(rawText);}catch{body=null;}
+    const parseFailed=response.ok&&body===null;
+    call={response:body,status,latencyMs:performance.now()-start,error:!response.ok?`http-${status}`:parseFailed?'invalid-json':null};
+    return {ok:response.ok&&!parseFailed,json:async()=>body};
    }catch(error){call={response:null,status,latencyMs:performance.now()-start,
     error:error?.name==='AbortError'?'timeout':'network'};throw error;}
   }});

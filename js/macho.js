@@ -1082,7 +1082,7 @@
       }
       if (out.truncated) break;
     }
-    out.sort((a, b) => (a.lsda < b.lsda ? -1 : a.lsda > b.lsda ? 1 : a.functionStart < b.functionStart ? -1 : 1));
+    out.sort((a, b) => (a.lsda < b.lsda ? -1 : a.lsda > b.lsda ? 1 : a.functionStart < b.functionStart ? -1 : a.functionStart > b.functionStart ? 1 : 0));
     const uniq = attachTruncatedFlag([]);
     uniq.truncated = out.truncated;
     uniq.truncationReason = out.truncationReason;
@@ -1434,8 +1434,22 @@
 
   /* ── Objective-C method lists (authoritative function starts) ── */
 
-  function objcMethodPointer(v, imageBase) {
+  function objcMethodPointer(v, imageBase, arch = null, pointerFormat = null) {
     if (v === 0n) return null;
+    const fmt = pointerFormat == null ? null : Number(pointerFormat);
+    const isArm64eFmt = fmt === 1 || fmt === 7 || fmt === 9 || fmt === 10 || fmt === 12
+      || (fmt == null && arch === 'arm64e');
+    if (isArm64eFmt && v >= 0x0001000000000000n) {
+      const auth = ((v >> 63n) & 1n) !== 0n;
+      const bind = ((v >> 62n) & 1n) !== 0n;
+      if (bind) return null;
+      if (auth) return imageBase == null ? null : imageBase + (v & 0xffffffffn);
+      const target = v & 0x7ffffffffffn;
+      if (target === 0n) return null;
+      if (fmt === 7 || fmt === 9 || fmt === 12) return imageBase == null ? null : imageBase + target;
+      if (fmt === 1 || fmt === 10) return target;
+      return (imageBase != null && target < imageBase) ? imageBase + target : target;
+    }
     if (imageBase != null && v < imageBase) return imageBase + v;
     if (v < 0x0001000000000000n) return v;
     const low = v & 0x0000000fffffffffn;
@@ -1570,9 +1584,10 @@
            if (!inside(nameAddr, nameRanges)) { valid = false; break; }
          } else {
            const readPtr = is32 ? u32 : u64;
-           nameAddr = objcMethodPointer(readPtr(q), imageBase);
-           typeAddr = objcMethodPointer(readPtr(q + ptrSize), imageBase);
-           imp = objcMethodPointer(readPtr(q + ptrSize * 2), imageBase);
+           const pointerFormat = options.pointerFormat ?? options.pointer_format ?? null;
+           nameAddr = objcMethodPointer(readPtr(q), imageBase, arch, pointerFormat);
+           typeAddr = objcMethodPointer(readPtr(q + ptrSize), imageBase, arch, pointerFormat);
+           imp = objcMethodPointer(readPtr(q + ptrSize * 2), imageBase, arch, pointerFormat);
            if (!inside(nameAddr, index.selectorText)) { valid = false; break; }
          }
          const normalizedImp = isArm32 && imp != null ? (imp & ~1n) : imp;

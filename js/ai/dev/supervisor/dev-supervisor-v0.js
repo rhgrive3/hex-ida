@@ -24,6 +24,7 @@ export class DevSupervisorV0 {
     // authenticated admin principal at dispatch time; without an explicit trusted provider it fails
     // closed, so neither the Dev UI nor a model-driven decision can reach an Admin mutation.
     this.adminAuthProvider = adminAuthProvider || new DenyAllAdminProvider();
+    this._hasExplicitAdminAuthProvider = Boolean(adminAuthProvider);
     this.availableTools = Object.freeze([...new Set([
       ...availableTools.map(String),
       ...(this.workerTools?.toolNames || []),

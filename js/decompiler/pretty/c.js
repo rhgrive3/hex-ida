@@ -22,6 +22,9 @@ const RIGHT_ASSOC_PREC_OPS = new Set([
   'mod', 'rem', 'smod', 'umod', 'srem', 'urem',
   'shl', 'lshr', 'ashr', 'shr',
 ]);
+const NON_ASSOC_MUL_RHS_OPS = new Set([
+  'div', 'fdiv', 'sdiv', 'udiv', 'mod', 'rem', 'smod', 'umod', 'srem', 'urem',
+]);
 const PTR_CAST_VAR_RE = /^\(\s*(?:const\s+|volatile\s+|struct\s+|union\s+|enum\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*+\s*\)/;
 
 function normalizePointerVarSet(pointerVarNames) {
@@ -166,7 +169,7 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
   const rightIsPtr = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo);
   const leftText = leftIsPtr ? printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo) : printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo);
   const rightText = n.op === 'shl'
-    ? (rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.shl + 1, opts, ptrSet, ptrMemo))
+    ? (rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printShiftCountOperand(n.right, bits, PREC.shl + 1, opts, ptrSet, ptrMemo))
     : (rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.unary, opts, ptrSet, ptrMemo));
   const raw = n.op === 'shl'
     ? `(${arithmetic})${leftText} << ${rightText}`
@@ -409,19 +412,30 @@ function printIntegerBinaryOperand(n, bits, signed, p, opts, forceCast, ptrSet, 
   return printIntegerView(n, bits, signed, p, opts, forceCast, ptrSet, ptrMemo);
 }
 
+function printShiftCountOperand(right, bits, prec, opts, ptrSet, ptrMemo) {
+  if (right?.kind === 'const' && typeof right.value === 'bigint') {
+    const w = BigInt(normalizedIntegerWidth(bits || 64));
+    if (right.value < 0n || right.value >= w) {
+      const norm = ((right.value % w) + w) % w;
+      return norm.toString();
+    }
+  }
+  return printExpr(right, prec, opts, ptrSet, ptrMemo);
+}
+
 function signedBinaryOperands(n, p, opts, ptrSet, ptrMemo) {
   const bits = integerWidth(n, n.left, n.right);
   switch (n.op) {
     case 'lshr': {
       const rightText = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo)
         ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo)
-        : printExpr(n.right, p + 1, opts, ptrSet, ptrMemo);
+        : printShiftCountOperand(n.right, bits, p + 1, opts, ptrSet, ptrMemo);
       return [printIntegerBinaryOperand(n.left, bits, false, p, opts, false, ptrSet, ptrMemo), rightText];
     }
     case 'ashr': {
       const rightText = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo)
         ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo)
-        : printExpr(n.right, p + 1, opts, ptrSet, ptrMemo);
+        : printShiftCountOperand(n.right, bits, p + 1, opts, ptrSet, ptrMemo);
       return [printIntegerBinaryOperand(n.left, bits, true, p, opts, false, ptrSet, ptrMemo), rightText];
     }
     case 'udiv':
@@ -498,11 +512,13 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
     case 'call': return `${sanitizeCallableIdent(n.callee, 'unknown_call')}(${(n.args || []).map((a) => printExpr(a, 0, opts, ptrSet, ptrMemo)).join(', ')})`;
     case 'intrinsic': {
       if (n.name === 'madd' && n.args?.length === 3) {
-        const text = `${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], PREC.mul, opts, ptrSet, ptrMemo)} + ${printExpr(n.args[2], PREC.add + 1, opts, ptrSet, ptrMemo)}`;
+        const rhsPrec = PREC.mul + (n.args[1]?.kind === 'binary' && NON_ASSOC_MUL_RHS_OPS.has(n.args[1].op) ? 1 : 0);
+        const text = `${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], rhsPrec, opts, ptrSet, ptrMemo)} + ${printExpr(n.args[2], PREC.add + 1, opts, ptrSet, ptrMemo)}`;
         return wrap(text, PREC.add, parentPrec);
       }
       if (n.name === 'msub' && n.args?.length === 3) {
-        const text = `${printExpr(n.args[2], PREC.sub, opts, ptrSet, ptrMemo)} - ${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], PREC.mul, opts, ptrSet, ptrMemo)}`;
+        const rhsPrec = PREC.mul + (n.args[1]?.kind === 'binary' && NON_ASSOC_MUL_RHS_OPS.has(n.args[1].op) ? 1 : 0);
+        const text = `${printExpr(n.args[2], PREC.sub, opts, ptrSet, ptrMemo)} - ${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], rhsPrec, opts, ptrSet, ptrMemo)}`;
         return wrap(text, PREC.sub, parentPrec);
       }
       return `${sanitizeCallableIdent(n.name, 'unknown_intrinsic')}(${(n.args || []).map((a) => printExpr(a, 0, opts, ptrSet, ptrMemo)).join(', ')})`;
@@ -620,9 +636,11 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
       const effLeft = (isFpBin && n.left?.kind === 'unary' && (n.left.op === 'trunc' || n.left.op === 'zext')) ? n.left.arg : n.left;
       const effRight = (isFpBin && n.right?.kind === 'unary' && (n.right.op === 'trunc' || n.right.op === 'zext')) ? n.right.arg : n.right;
       const left = semanticOperands?.[0] ?? (castLeft ? printPointerAsUintptr(effLeft, opts, ptrSet, ptrMemo) : printExpr(effLeft, p, opts, ptrSet, ptrMemo));
+      const needsRightParens = RIGHT_ASSOC_PREC_OPS.has(n.op)
+        || ((n.op === 'mul' || n.op === 'fmul') && effRight?.kind === 'binary' && NON_ASSOC_MUL_RHS_OPS.has(effRight.op));
       const right = semanticOperands?.[1] ?? (castRight
         ? printPointerAsUintptr(effRight, opts, ptrSet, ptrMemo)
-        : printExpr(effRight, p + (RIGHT_ASSOC_PREC_OPS.has(n.op) ? 1 : 0), opts, ptrSet, ptrMemo));
+        : printExpr(effRight, p + (needsRightParens ? 1 : 0), opts, ptrSet, ptrMemo));
       return wrap(`${left} ${OP_TEXT[n.op] || n.op} ${right}`, p, parentPrec);
     }
     case 'select': {

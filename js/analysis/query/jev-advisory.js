@@ -390,6 +390,7 @@ export async function requestJevFunctionAlternative(query, candidates, options =
   const none = { advisory: { source: 'none', candidate: null, confidence: null } };
   if (options.enabled !== true || typeof query !== 'string' || !query.trim() || query.length > 2048) return none;
   if (!Array.isArray(candidates) || candidates.length < 2) return none;
+  if (options.signal?.aborted) return none;
   const apiKey = typeof options.apiKey === 'string' ? options.apiKey.trim() : '';
   if (!apiKey || apiKey.length > 4096) return none;
   const shortlist = candidates.slice(0, 24);

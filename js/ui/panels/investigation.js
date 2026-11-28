@@ -422,7 +422,7 @@ export function showCandidates(app, goal) {
     host.append(rows);
   }).catch((error) => {
     progress.done();
-    if (isAbort(error) || !sheet.root.isConnected) return;
+    if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
     const retryBtn = el('button', 'btn sm', pick('再試行', 'Retry'));
     retryBtn.type = 'button';
     retryBtn.addEventListener('click', () => { sheet.close(); showCandidates(app, goal); });
@@ -483,7 +483,7 @@ export function showOverview(app) {
       for (const item of combined.slice(0, 32)) {
         const address = item?.top?.addr ?? item?.addr ?? item?.address ?? null;
         const target = address == null ? fieldOf(item?.top) : null;
-        const label = item?.goal?.ja || item?.goal?.en || item?.goal?.id || pick('解析結果', 'Finding');
+        const label = item?.goal ? goalLabel(item.goal) : pick('解析結果', 'Finding');
         if (target) {
           rows.append(tapRow(label, {
             sub:`${fieldLabel(target)} · ${verdictLabel(item?.verdict)}`,
@@ -518,7 +518,7 @@ export function showOverview(app) {
     }
   }).catch((error) => {
     progress.done();
-    if (isAbort(error) || !sheet.root.isConnected) return;
+    if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
     const rawMsg = String(error?.message || error);
     const friendly = reasonText(rawMsg);
     host.replaceChildren(friendly ? statusNotice(rawMsg) : para(pick('解析に失敗しました: ', 'Analysis failed: ') + rawMsg));

@@ -541,7 +541,7 @@ function classifyDarwinArm64CallReturn(insn, opts = {}) {
   if (conflict) return conflict;
   const normalized = normalizeAppleReturnType(proto, opts);
   const normalizedOpts = normalizeAppleReturnOptions(proto, opts);
-  if (normalized === proto) return classifyAAPCS64CallReturn(insn, normalizedOpts);
+  if (normalized === proto && (!proto || insn?.callPrototype)) return classifyAAPCS64CallReturn(insn, normalizedOpts);
   return classifyAAPCS64CallReturn({ ...(insn || {}), callPrototype:normalized }, normalizedOpts);
 }
 

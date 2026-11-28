@@ -84,18 +84,24 @@ void record_written_regs(uint32_t insn, uint32_t& written_mask) {
     }
     return;
   }
-  // LDR/STR unsigned offset / register offset
-  if ((insn & 0x3F000000u) == 0x39000000u || (insn & 0x3F200C00u) == 0x38200800u) {
+  // LDR/STR unsigned offset / register offset / unscaled immediate (LDUR/STUR)
+  if ((insn & 0x3F000000u) == 0x39000000u ||
+      (insn & 0x3F200C00u) == 0x38200800u ||
+      (insn & 0x3F200C00u) == 0x38000000u) {
+    const uint32_t size = (insn >> 30) & 3u;
     const uint32_t opc = (insn >> 22) & 3u;
-    if (opc == 1u || opc == 2u) {
+    if (opc == 1u || (opc == 2u && size < 3u) || (opc == 3u && size < 2u)) {
       mark_reg(written_mask, insn & 31u);
     }
     return;
   }
   // LDR/STR pre/post-index
   if ((insn & 0x3F200400u) == 0x38000400u) {
+    const uint32_t size = (insn >> 30) & 3u;
     const uint32_t opc = (insn >> 22) & 3u;
-    if (opc == 1u) mark_reg(written_mask, insn & 31u);
+    if (opc == 1u || (opc == 2u && size < 3u) || (opc == 3u && size < 2u)) {
+      mark_reg(written_mask, insn & 31u);
+    }
     mark_reg(written_mask, (insn >> 5) & 31u);
     return;
   }
@@ -123,8 +129,8 @@ HexStatus hex_deobf_eval_opaque_branch(
   out_result->fallthrough_va = branch_va + 4ULL;
   out_result->resolved_target = 0ULL;
 
-  if ((branch_va & 3ULL) != 0ULL || branch_va < code_va ||
-      (branch_va - code_va) + 4ULL > static_cast<uint64_t>(code_len)) {
+  if ((branch_va & 3ULL) != 0ULL || branch_va < code_va || code_len < 4u ||
+      (branch_va - code_va) > static_cast<uint64_t>(code_len - 4u)) {
     out_result->fault_code = HEX_ARM64_FAULT_PC_OOB;
     return HEX_ERR_INVALID_ARG;
   }
@@ -263,8 +269,8 @@ HexStatus hex_deobf_resolve_indirect_target(
       out_result->steps_used = emu.step_count;
       return HEX_OK;
     }
-    if ((emu.pc & 3ULL) != 0ULL || emu.pc < code_va ||
-        (emu.pc - code_va) + 4ULL > static_cast<uint64_t>(code_len)) {
+    if ((emu.pc & 3ULL) != 0ULL || emu.pc < code_va || code_len < 4u ||
+        (emu.pc - code_va) > static_cast<uint64_t>(code_len - 4u)) {
       out_result->fault_code = HEX_ARM64_FAULT_PC_OOB;
       out_result->steps_used = emu.step_count;
       return HEX_OK;

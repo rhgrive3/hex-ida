@@ -890,7 +890,7 @@ function classifyReturn(ctx, ret, opts = {}) {
 
 function hiddenResultRegisterFrom(classified, ctx) {
   const hidden = classified?.hiddenResultPointer;
-  const raw = typeof hidden === 'object' ? hidden.input : null;
+  const raw = hidden && typeof hidden === 'object' ? hidden.input : null;
   if (abiResultInvalidState(classified) || classified?.indirect !== true || classified?.resultLocation !== 'memory'
     || !raw || typeof raw !== 'string'
     || !canonicalAbiHiddenResult(classified, hidden)) return null;

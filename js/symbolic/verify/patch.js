@@ -12,7 +12,7 @@ import { ownDataEntries } from '../expr/data-boundary.js';
 function snapshotPatchMemoryRegions(memoryRegions) {
   if (!Array.isArray(memoryRegions)) return memoryRegions;
   const normalize = (value, seen = new Set()) => {
-    if (typeof value === 'bigint') return `0x${value.toString(16)}`;
+    if (typeof value === 'bigint') return value < 0n ? `-0x${(-value).toString(16)}` : `0x${value.toString(16)}`;
     if (value == null || typeof value !== 'object') return value;
     if (seen.has(value)) throw new TypeError('verifyPatchEquivalence: cyclic memoryRegions');
     seen.add(value);

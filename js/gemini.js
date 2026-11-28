@@ -272,6 +272,7 @@ function consumeEvent(raw, handlers) {
   let value;
   try { value = JSON.parse(joined); }
   catch { return false; }
+  if (!value || typeof value !== 'object') return false;
   if (eventName === 'error' || value.event_type === 'error') {
     const code = value.error && typeof value.error.code === 'string' ? value.error.code : 'unknown';
     const message = value.error && value.error.message ? value.error.message : '解析サービスでエラーが発生しました。';

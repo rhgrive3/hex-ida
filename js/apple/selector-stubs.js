@@ -73,7 +73,7 @@ export function resolveSelectorStub({ address, symbol = null, symbolFor = null, 
     for (const e of selectorIndex.byAddress.get(addressKey) || []) add(e.selector, e.source, e.source === 'message-stub' ? 0.96 : 0.9);
   }
   if (isCallableResolverHook(selectorFor) && address != null) add(selectorFor(address), 'selector resolver', 0.9);
-  candidates.sort((a, b) => b.confidence - a.confidence || a.selector.localeCompare(b.selector));
+  candidates.sort((a, b) => b.confidence - a.confidence || (a.selector < b.selector ? -1 : a.selector > b.selector ? 1 : 0));
   return {
     address: address ?? null,
     selector: candidates.length === 1 ? candidates[0].selector : null,

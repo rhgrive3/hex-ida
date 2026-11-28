@@ -145,9 +145,10 @@ export function createGCaseRunner({
   spawnRunner = spawnSync,
   runSubject = runCase,
 } = {}) {
+  const ownsScratch = tmpRoot == null;
   const scratch = tmpRoot ?? fs.mkdtempSync(path.join(os.tmpdir(), 'hex-g-measure-'));
   fs.mkdirSync(scratch, { recursive: true });
-  return async (manifestCase) => {
+  const runner = async (manifestCase) => {
     const subjectOut = path.join(scratch, `${Buffer.from(manifestCase.id).toString('hex')}.subject.json`);
     let subject;
     try {
@@ -184,6 +185,12 @@ export function createGCaseRunner({
     if (!link.ok) return { state: 'FAIL', reason: 'link-failed', functions: progress };
     return { state: 'PASS', reason: null, functions: progress };
   };
+  runner.cleanup = () => {
+    if (ownsScratch) {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  };
+  return runner;
 }
 
 export async function measureG({

@@ -625,12 +625,20 @@ export async function autoAnalyze(opts) {
   const budget = { left: startBudget };
   const budgetExceeded = new Set();
   const baseMemo = o.analyze ? memoize(o.analyze) : null;
+  const isStandardAnalyzeOptions = (opts) => {
+    if (opts === undefined) return true;
+    if (!opts || typeof opts !== 'object') return false;
+    for (const k of Object.keys(opts)) {
+      if (k !== 'signal' && k !== 'perFunctionBudgetMs') return false;
+    }
+    return true;
+  };
   const memo = baseMemo ? (addr, end, options = undefined) => {
-    if (options === undefined && (typeof addr === 'bigint' || typeof addr === 'number' || typeof addr === 'string')) {
+    if (isStandardAnalyzeOptions(options) && (typeof addr === 'bigint' || typeof addr === 'number' || typeof addr === 'string')) {
       const bKey = `${typeof addr}:${String(addr)}`;
       if (budgetExceeded.has(bKey)) return Promise.resolve(null);
-      return baseMemo(addr, end, options).catch((err) => {
-        if (err?.reason === 'per-function-budget-exceeded') {
+      return Promise.resolve(baseMemo(addr, end, options)).catch((err) => {
+        if (err?.reason === 'per-function-budget-exceeded' || err?.code === 'pinpoint-analysis-timeout') {
           budgetExceeded.add(bKey);
           return null;
         }

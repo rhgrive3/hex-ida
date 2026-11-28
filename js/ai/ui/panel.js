@@ -272,7 +272,8 @@ export function createPanel({ session, handlers }) {
 
   function turnSignature(turn) {
     if (turn.role === 'user') return 'u:' + turn.text;
-    return [turn.status, turn.activity.length, turn.text.length, turn.response ? 'r' : '-', turn.error || ''].join('|');
+    const lastActivityId = turn.activity.length ? (turn.activity[turn.activity.length - 1]?.id || '') : '';
+    return [turn.status, turn.activity.length, lastActivityId, turn.text.length, turn.response ? 'r' : '-', turn.error || ''].join('|');
   }
 
   function atBottom() {

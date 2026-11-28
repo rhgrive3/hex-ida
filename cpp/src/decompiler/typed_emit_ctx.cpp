@@ -243,6 +243,12 @@ int32_t hex_typed_emit_format(
         break;
       }
       case HEX_EMIT_TOK_SHIFTED_PTR: {
+        if (op.name_len == 0u) {
+          w.finish();
+          *out_written_len = w.pos;
+          if (out_token_count != nullptr) *out_token_count = emitted_tokens;
+          return HEX_ERR_INVALID_ARG;
+        }
         const bool has_target = (op.field_len > 0u);
         ok = w.write_bytes("((", 2u);
         if (ok) {

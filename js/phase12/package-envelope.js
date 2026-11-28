@@ -345,7 +345,7 @@ function normalizeDependencies(value) {
     const contentHash = required(dependency.contentHash, 'package-dependency-content-identity-required');
     if (!/^[a-z0-9:_-]{4,256}$/i.test(contentHash)) throw new PackageValidationError('package-dependency-content-identity-invalid');
     return { packageId: id, contentHash, packageVersion: required(dependency.packageVersion ?? dependency.version, 'package-dependency-version-required') };
-  }).sort((a, b) => a.packageId.localeCompare(b.packageId) || a.contentHash.localeCompare(b.contentHash));
+  }).sort((a, b) => (a.packageId < b.packageId ? -1 : a.packageId > b.packageId ? 1 : 0) || (a.contentHash < b.contentHash ? -1 : a.contentHash > b.contentHash ? 1 : 0));
 }
 
 export function packageContentIdentity(input) { return stableDigest(packageKey(input)); }

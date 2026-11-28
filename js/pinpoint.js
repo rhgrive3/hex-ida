@@ -140,8 +140,11 @@ async function boundedJevCall(client, input, opts) {
     abort = () => { controller.abort(); reject(new Error('Jev query cancelled')); };
     opts.signal?.addEventListener('abort', abort, { once: true });
   });
+  deadline.catch(() => {});
   try {
-    return await Promise.race([Promise.resolve().then(() => client.call({ ...input, signal: controller.signal })), deadline]);
+    const op = Promise.resolve().then(() => client.call({ ...input, signal: controller.signal }));
+    op.catch(() => {});
+    return await Promise.race([op, deadline]);
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener('abort', abort);
@@ -546,7 +549,9 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
     timeout.catch(() => {});
     try {
       operation = analyze(...analyzeArgsWithSignal(args, controller.signal, ms));
-      const res = await Promise.race([Promise.resolve(operation), timeout]);
+      const opPromise = Promise.resolve(operation);
+      opPromise.catch(() => {});
+      const res = await Promise.race([opPromise, timeout]);
       const elapsedMs = Date.now() - startedAt;
       if (elapsedMs > ms) {
         recordBudgetExceeded(budgetTracker, args[0], elapsedMs, ms);
@@ -748,7 +753,9 @@ function batchedScanAccess(scanAccess, opts) {
         state.failed = true;
         throw error;
       }
-      const inFlight = Promise.race([Promise.resolve(operation), timeout])
+      const opPromise = Promise.resolve(operation);
+      opPromise.catch(() => {});
+      const inFlight = Promise.race([opPromise, timeout])
         .then((groups) => {
           if (timedOut || entry.parentAborted || controller.signal.aborted) return state.groups || emptyGroups();
           mergeScannedGroups(state, toScan, groups);
@@ -826,9 +833,12 @@ function guardedScanAccess(scanAccess, opts) {
       };
       controller.signal.addEventListener('abort', onControllerAbort, { once: true });
     });
+    timeout.catch(() => {});
     try {
       operation = scanAccess(requested, { signal: controller.signal });
-      const groups = await Promise.race([Promise.resolve(operation), timeout]);
+      const opPromise = Promise.resolve(operation);
+      opPromise.catch(() => {});
+      const groups = await Promise.race([opPromise, timeout]);
       if (isAborted()) return emptyGroups();
       return groups;
     } catch {

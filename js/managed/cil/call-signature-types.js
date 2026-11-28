@@ -486,7 +486,7 @@ export function substituteCilMethodGeneric(value, args) {
   }
   // A nested generic fnPtr declares its own method-generic parameter scope,
   // shadowing outer MVAR indices (!!N).
-  if (typeof value.genericParameterCount === 'number' && value.genericParameterCount > 0 && value.callingConvention != null) {
+  if (typeof value.genericParameterCount === 'number' && value.genericParameterCount > 0 && value.callConvention != null) {
     return value;
   }
   let changed = false;

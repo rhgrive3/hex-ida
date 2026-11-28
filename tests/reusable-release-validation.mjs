@@ -24,7 +24,7 @@ assert.ok(reusableText.includes("actions/setup-node@v7"), "7. setup-node");
 assert.ok(reusableText.includes("22"), "7. node 22");
 assert.ok(reusableText.includes("cache: npm"), "7. npm cache");
 assert.ok(reusableText.includes("npm ci --no-audit --no-fund"), "8. npm ci");
-assert.ok(reusableText.includes("node ${{ inputs.ownership_script }}"), "9. ownership execution");
+assert.ok(reusableText.includes("OWNERSHIP_SCRIPT: ${{ inputs.ownership_script }}") && reusableText.includes('node "$OWNERSHIP_SCRIPT"'), "9. ownership execution");
 assert.ok(reusableText.includes("--expect-sha"), "10. --expect-sha");
 assert.ok(reusableText.includes("--shadow"), "11. --shadow");
 assert.ok(

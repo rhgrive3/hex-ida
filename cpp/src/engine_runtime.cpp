@@ -512,6 +512,9 @@ HexStatus lift_arm64_insn(
       if (d.rm == 31u) {
         return store.add_inst(ir_handle, block_id, HEX_IR_OP_CONST, wflag, d.rd, kNone, kNone, kNone, 0u, nullptr);
       }
+      if (wflag == HEX_IR_FLAG_WIDTH32) {
+        return store.add_inst(ir_handle, block_id, HEX_IR_OP_UN, HEX_IR_UN_ZEXT32, d.rd, d.rm, kNone, kNone, 0u, nullptr);
+      }
       return store.add_inst(ir_handle, block_id, HEX_IR_OP_MOV, wflag, d.rd, d.rm, kNone, kNone, 0u, nullptr);
     }
 

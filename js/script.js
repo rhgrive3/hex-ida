@@ -222,7 +222,7 @@ export function createApi(app, out, options = {}) {
       for (const r of execRegions.length ? execRegions : [region()].filter(Boolean)) {
         throwIfAborted(signal);
         const list = app.symbols.functionList(r, Math.max(0, max - rows.length));
-        rows.push(...list);
+        for (let i = 0; i < list.length; i++) rows.push(list[i]);
         if (rows.length >= max) break;
       }
       const total=Number(app.symbols?.funcs?.length ?? rows.length);

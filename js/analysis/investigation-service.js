@@ -692,17 +692,37 @@ export class InvestigationService {
       const offsets = (list || []).map((item) => ({ offset:item.offset, size:item.size || 0 }));
       const merged = new Map();
       if (!offsets.length) return merged;
-      for (const region of execRegions(this.app)) {
-        abortIfNeeded(signal);
-        const request = this.app.backend.fieldAccessMany(region.id, offsets);
-        const result = await requestWithSignal(request, signal);
-        for (const [key, rows] of result || []) {
-          const current = merged.get(key) || [];
-          current.push(...(rows || []).map((row) => ({ ...row, regionId:region.id })));
-          merged.set(key, current);
+      const optSignal = options?.signal || null;
+      const controller = (signal && optSignal && signal !== optSignal) ? new AbortController() : null;
+      const activeSignal = controller ? controller.signal : (optSignal || signal || null);
+      const onOuterAbort = () => controller?.abort(signal?.reason);
+      const onInnerAbort = () => controller?.abort(optSignal?.reason);
+      if (controller) {
+        if (signal.aborted) controller.abort(signal.reason);
+        else if (optSignal.aborted) controller.abort(optSignal.reason);
+        else {
+          signal.addEventListener('abort', onOuterAbort, { once: true });
+          optSignal.addEventListener('abort', onInnerAbort, { once: true });
         }
       }
-      return merged;
+      try {
+        for (const region of execRegions(this.app)) {
+          abortIfNeeded(activeSignal);
+          const request = this.app.backend.fieldAccessMany(region.id, offsets);
+          const result = await requestWithSignal(request, activeSignal);
+          for (const [key, rows] of result || []) {
+            const current = merged.get(key) || [];
+            current.push(...(rows || []).map((row) => ({ ...row, regionId:region.id })));
+            merged.set(key, current);
+          }
+        }
+        return merged;
+      } finally {
+        if (controller) {
+          signal.removeEventListener('abort', onOuterAbort);
+          optSignal.removeEventListener('abort', onInnerAbort);
+        }
+      }
     };
   }
 

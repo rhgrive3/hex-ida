@@ -228,7 +228,7 @@ export function scanCryptoConstants(bytes, {
         ex.hex_engine_scratch_reset();
         const inPtr = ex.hex_engine_scratch_alloc(chunkLen);
         const outPtr = ex.hex_engine_scratch_alloc(remain * 12);
-        if (!inPtr || !outPtr) break;
+        if (!inPtr || !outPtr) throw new Error('scratch_alloc_failed');
         new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(u8.subarray(chunkStart, chunkEnd));
         const count = ex.hex_crypto_scan_buffer(inPtr, chunkLen, outPtr, remain) >>> 0;
         const triples = new Uint32Array(ex.memory.buffer, outPtr, count * 3);
