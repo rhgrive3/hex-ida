@@ -1256,10 +1256,12 @@ function compareFromFlags(flagValue, cond, state) {
     if (cycleKey) active.add(cycleKey);
     try {
       const incoming = (d.args || []).map(valueOf).filter((arg) => arg && arg !== flagValue && (flagValue.id == null || arg.id !== flagValue.id));
+      if (!incoming.length) return expr.variable('condition_' + (cond || 'flags'), 1, false);
       const lowered = [];
       for (const inc of incoming) {
         const cand = compareFromFlags(inc, cond, state);
-        if (!isFallbackConditionExpr(cand)) lowered.push(cand);
+        if (isFallbackConditionExpr(cand)) return expr.variable('condition_' + (cond || 'flags'), 1, false);
+        lowered.push(cand);
       }
       if (lowered.length === 1) return lowered[0];
       if (lowered.length > 1) {

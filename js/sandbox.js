@@ -8,7 +8,7 @@
  */
 
 const MAX_RPC_TOTAL = 1000;
-const MAX_RPC_CONCURRENT = 8;
+const MAX_RPC_CONCURRENT = 16;
 const MAX_RPC_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_RPC_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_SANDBOX_OUTPUT_MESSAGES = 256;
@@ -123,7 +123,7 @@ const WORKER_PRELUDE = String.raw`
     catch { try { globalThis[name] = undefined; } catch {} }
   }
 
-  const MAX_OUTSTANDING_RPC = 16;
+  const MAX_OUTSTANDING_RPC = 16; // Must match Host MAX_RPC_CONCURRENT (16)
   const MAX_TOTAL_RPC = 1000;
   const MAX_ARGUMENT_UNITS = 4 * 1024 * 1024;
   const MAX_METHOD_LENGTH = 128;

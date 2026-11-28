@@ -2195,10 +2195,12 @@ export function renderBranchCondition(inst, ctx, invert = false) {
 
 function selectAsMinMax(inst, ctx) {
   if (!inst || inst.op !== OP.SEL || inst.args.length < 3) return null;
-  if (inst.sub && inst.sub !== 'sel' && inst.sub !== 'csel' && inst.sub !== 'fcsel') return null;
+  if (inst.sub && inst.sub !== 'sel' && inst.sub !== 'csel') return null;
   const t = valueOf(inst.args[0]), f = valueOf(inst.args[1]), flags = valueOf(inst.args[2]);
   const cmp = cmpFromFlags(flags);
-  if (!cmp || cmp.args.length < 2 || cmp.sub !== 'sub' || cmp.extra?.conditional) return null;
+  if (!cmp || cmp.args.length < 2 || cmp.sub !== 'sub' || cmp.extra?.conditional || cmp.extra?.float) return null;
+  if (cmp.args[0]?.shift != null || cmp.args[1]?.shift != null || cmp.args[0]?.extend != null || cmp.args[1]?.extend != null) return null;
+  if (Number(cmp.bits || 64) !== 64 || Number(inst.dst?.bits || 64) !== 64) return null;
   const a = valueOf(cmp.args[0]), b = valueOf(cmp.args[1]);
   const cond = inst.cond;
   const cursor = initialValueCursor(ctx);

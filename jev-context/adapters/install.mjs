@@ -65,14 +65,25 @@ function sameOwnKeys(value, expectedKeys) {
   return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
 }
 
+function quoteShellArg(arg) {
+  const value = String(arg);
+  if (!/[\s"'\\$`!;&|<>()[\]{}*?~#]/.test(value)) return value;
+  if (process.platform === "win32") return `"${value.replace(/"/g, '\\"')}"`;
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function isOurs(entry, host, event) {
   if (!sameOwnKeys(entry, ["hooks"]) || !Array.isArray(entry.hooks) || entry.hooks.length !== 1) return false;
   const specConfig = (HOST_HOOKS[host] || []).find((candidate) => candidate.event === event);
   if (!specConfig) return false;
   const expected = hookHandlerSpec(host, specConfig);
+  const legacyCommand = `${process.execPath} ${path.join(JEV_ROOT, "adapters", host, "hooks.mjs")}`;
   const handler = entry.hooks[0];
   if (!sameOwnKeys(handler, Object.keys(expected))) return false;
-  return Object.entries(expected).every(([key, value]) => handler[key] === value);
+  return Object.entries(expected).every(([key, value]) => {
+    if (key === "command") return handler[key] === value || handler[key] === legacyCommand;
+    return handler[key] === value;
+  });
 }
 
 function backup(filePath) {
@@ -198,7 +209,7 @@ const AGY_EVENTS = HOST_HOOKS.agy.map((entry) => entry.event);
 
 function hookHandlerSpec(host, { async: isAsync, timeout = 5 }) {
   const script = path.join(JEV_ROOT, "adapters", host, "hooks.mjs");
-  const spec = { type: "command", command: `${process.execPath} ${script}`, timeout };
+  const spec = { type: "command", command: `${quoteShellArg(process.execPath)} ${quoteShellArg(script)}`, timeout };
   if (isAsync) spec.async = true;
   return spec;
 }

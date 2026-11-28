@@ -132,7 +132,7 @@ export function buildBatches(candidates, options) {
     let blockTokens = estimateTokens(block);
 
     const wouldExceedQuestions = current.items.length >= config.maxQuestionsPerCall;
-    const wouldExceedState = current.stateTokens + blockTokens > maxStateTokens;
+    const wouldExceedState = current.stateTokens + separator + blockTokens > maxStateTokens;
 
     if ((wouldExceedQuestions || wouldExceedState) && current.items.length > 0) {
       batches.push(current);

@@ -441,7 +441,7 @@ export function cfgGraph(model, opts) {
       lines,
       kind: b.isLoopHeader ? 'loop' : (b.index === 0 ? 'entry' : ''),
       addr,
-      onTap: o.onNode ? () => o.onNode(b, addr) : null,
+      onTap: o.onNode && addr != null ? () => o.onNode(b, addr) : null,
     };
   });
 

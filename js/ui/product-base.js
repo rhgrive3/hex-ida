@@ -1499,7 +1499,8 @@ export function externalItems(app, query) {
 }
 
 function renderExplorer(app, router, route, routeContext = {}) {
-  const scope = EXPLORER_SCOPES.some((x) => x.id === route.params.scope) ? route.params.scope : 'functions';
+  const normalizedScope = route.params.scope === 'types' ? 'classes' : route.params.scope;
+  const scope = EXPLORER_SCOPES.some((x) => x.id === normalizedScope) ? normalizedScope : 'functions';
   const s = screen(text('索引', 'Explorer'), {
     id: 'explorer',
     subtitle: text('関数・文字列・型・データ・外部API・セクションを、ここでまとめて探せます。',
@@ -2945,7 +2946,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const graph = cfgGraph(res.model, {
       rowOfAddress: map.rowOfAddress,
       text: (insn) => insn.mnemonic + ' ' + insn.operands,
-      onNode: (_block, target) => { setSyncAddress(app, addr, target); router.navigate('/code/' + BigInt(target).toString()); },
+      onNode: (_block, target) => { if (target == null) return; setSyncAddress(app, addr, target); router.navigate('/code/' + BigInt(target).toString()); },
     });
     if (!graph.nodes.length) { content.replaceChildren(emptyState(text('フローを作れませんでした', 'No control flow available'), text('この関数には図にできるブロック情報がありません。', 'This function has no graphable block information.'))); return; }
     const mode = h('div', 'ui-graph-shell');
@@ -4853,7 +4854,7 @@ export function installProductUI(app) {
         const raw = route.params.address;
         if (raw && !app.store?.get?.('fileInfo')) {
           landingHost.hidden = true;
-          landingHost.replaceChildren();
+          clearLandingHost();
           routeHost.hidden = false;
           const s = screen(text('コード', 'Code'), { id: 'code', subtitle: addressText(raw) });
           s.body.append(renderBinaryUnboundCard(app));
@@ -4891,7 +4892,7 @@ export function installProductUI(app) {
         return codeViewState(app);
       }
       landingHost.hidden = true;
-      landingHost.replaceChildren();
+      clearLandingHost();
       routeHost.hidden = false;
       routeHost.replaceChildren();
       let view;
@@ -5289,6 +5290,7 @@ export function installProductUI(app) {
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;
     if (originalSelectSlice) app.selectSlice = originalSelectSlice;
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;
+    clearLandingHost();
     landingHost.remove(); deltaStrip.remove(); chrome.remove(); nav.remove(); routeHost.remove();
     uiRoot()?.classList.remove('product-ui-ready');
   };

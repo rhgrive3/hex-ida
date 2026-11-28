@@ -1229,39 +1229,56 @@ export class V6Workbench {
 
   openTypeEditPopover(target = {}, options = {}) {
     const vaHex = normalizeVaHex(target.va ?? target.address);
+    const kind = target.kind || 'function';
+    const name = target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
+    const defaultType = kind === 'function' ? `int64_t ${name}(int64_t a1)` : 'int64_t';
     this.typeEditController.openForTarget({
-      kind: target.kind || 'function',
+      kind,
       va: vaHex || '0x0',
-      name: target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn'),
-      currentType: target.currentType || 'int64_t (int64_t a1)',
+      name,
+      currentType: target.currentType || defaultType,
       pinned: Boolean(target.pinned),
     });
     return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
   }
 
   openManualRecoveryPopover(target = {}, options = {}) {
-    const vaHex = normalizeVaHex(target.va ?? target.address) || '0x0';
-    this.manualRecoveryController.open({
-      tab: target.tab || 'segment',
-      va: vaHex,
-    });
+    const tab = typeof target === 'string' ? target : (target?.tab || 'segment');
+    this.manualRecoveryController.open(tab);
     return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, options);
   }
 
   openSlicePanel(target = {}, options = {}) {
     const vaHex = normalizeVaHex(target.va ?? target.address) || '0x0';
+    const funcVaHex = normalizeVaHex(target.funcVa ?? target.va ?? target.address) || vaHex;
     this.slicePanelController.openSlice({
-      anchorVa: vaHex,
       direction: target.direction || 'backward',
+      rootTarget: target.rootTarget && typeof target.rootTarget === 'object'
+        ? target.rootTarget
+        : {
+          va: vaHex,
+          funcVa: funcVaHex,
+          funcName: target.funcName || '',
+          varName: target.varName || '',
+          expr: target.expr || '',
+        },
       steps: Array.isArray(target.steps) ? target.steps : [],
-      deobfBadges: Array.isArray(target.deobfBadges) ? target.deobfBadges : [],
+      budgetStatus: target.budgetStatus ?? null,
     });
     return this._mountPopover('slice-panel', renderSlicePanel, this.slicePanelController, options);
   }
 
   openExportInteropModal(options = {}) {
     const state = this._buildInteropState();
-    this.exportInteropController.open(state);
+    this.exportInteropController.open({
+      format: options.format || 'c-header',
+      model: {
+        functions: state.functions,
+        structs: state.structs,
+        globals: state.globals,
+      },
+      deltaState: state.delta,
+    });
     return this._mountPopover('export-interop', renderExportInteropModal, this.exportInteropController, options);
   }
 

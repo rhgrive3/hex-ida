@@ -257,7 +257,10 @@ export function typeCheckPattern(parsed) {
   const names = new Set();
   for (const item of structs) {
     if (!item || typeof item !== 'object' || Array.isArray(item) || item.kind !== 'struct') fail('pattern-root-must-be-struct');
-    if (!item.name) continue;
+    if (!item.name) {
+      if (ast.kind === 'module') fail('pattern-module-struct-name-required');
+      continue;
+    }
     if (names.has(item.name)) fail(`pattern-duplicate-struct:${item.name}`);
     names.add(item.name);
   }
@@ -646,6 +649,7 @@ export function evaluatePattern(compiled, byteSource, options = {}) {
   const structs = pattern.ast.kind === 'module' ? pattern.ast.structs : [pattern.ast];
   const typeMap = new Map(structs.filter((item) => item?.name).map((item) => [item.name, item]));
   const root = pattern.ast.kind === 'module' ? typeMap.get(pattern.ast.root || structs[0]?.name) : pattern.ast;
+  if (!root) fail('pattern-module-root-unknown');
   const ctx = { patternId: pattern.patternId, source, budget, types: typeMap };
   const initialValues = pattern.ast.constants && typeof pattern.ast.constants === 'object' ? { constants: pattern.ast.constants } : {};
   const result = readType(root, 0n, options.addressSpace || 'file', ctx, initialValues, 0);
@@ -661,6 +665,7 @@ export async function evaluatePatternAsync(compiled, byteSource, options = {}) {
   const structs = pattern.ast.kind === 'module' ? pattern.ast.structs : [pattern.ast];
   const typeMap = new Map(structs.filter((item) => item?.name).map((item) => [item.name, item]));
   const root = pattern.ast.kind === 'module' ? typeMap.get(pattern.ast.root || structs[0]?.name) : pattern.ast;
+  if (!root) fail('pattern-module-root-unknown');
   const ctx = { patternId: pattern.patternId, source, budget, types: typeMap, signal: options.signal || null };
   const initialValues = pattern.ast.constants && typeof pattern.ast.constants === 'object' ? { constants: pattern.ast.constants } : {};
   const result = await readTypeAsync(root, 0n, options.addressSpace || 'file', ctx, initialValues, 0);

@@ -489,18 +489,19 @@ async function readIvars(get, listAddr, instanceSize, completeness = null) {
   const out = [];
   if (listAddr == null) return out;
   const head = await get(listAddr, 8);
-  if (!head) return out;
+  if (!head) { markLegacyPartial(completeness, 'ivar-list-unreadable', 'invalidIvars'); return out; }
   const entsize = u32(head, 0);
   const count = u32(head, 4);
-  if (!count || count > MAX_IVARS) return out;
+  if (!count) return out;
+  if (count > MAX_IVARS) { markLegacyPartial(completeness, 'ivar-list-capped', 'invalidIvars'); return out; }
   const layout = legacyLayout(pointerBytesOf(get));
   const stride = entsize & 0xffff;
-  if (stride < layout.ivarStrideMin) return out;
+  if (stride < layout.ivarStrideMin) { markLegacyPartial(completeness, 'ivar-list-stride-invalid', 'invalidIvars'); return out; }
 
   for (let i = 0; i < count; i++) {
     const entry = listAddr + 8n + BigInt(i) * BigInt(stride);
     const b = await get(entry, layout.ivarStrideMin);
-    if (!b) break;
+    if (!b) { markLegacyPartial(completeness, 'ivar-entry-unreadable', 'invalidIvars'); break; }
     /*
      * 位置そのものではなく「位置が書いてある場所」も覚えておく。
      *

@@ -87,6 +87,7 @@ uint32_t hex_analyze_callgraph(
     return 0u;
   }
 
+  if ((reinterpret_cast<uintptr_t>(scratch_ptr) & 3u) != 0u) return 0u;
   const uint32_t need = hex_callgraph_scratch_bytes(num_nodes, num_edges);
   if (need == 0u || scratch_bytes < need) return 0u;
 

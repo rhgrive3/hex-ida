@@ -71,7 +71,7 @@ function writesRegister(w, reg) {
   ]);
   if (kind != null && noDest.has(kind)) return false;
   const mem = W.memoryAccess(w);
-  if (mem?.load && mem.reg === reg) return true;
+  if (mem?.load && (mem.reg === reg || (mem.pair && mem.reg2 === reg))) return true;
   if (mem && !mem.load) return false;
   if (W.isCallImm(w) || W.isIndirectCall(w)) return reg <= 18;
   if (W.compareImmediate(w) != null) return false;

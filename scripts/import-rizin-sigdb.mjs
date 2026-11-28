@@ -748,7 +748,7 @@ function compilePackFromSig(spec, sigPath, outDir) {
     });
   }
 
-  candidates.sort((a, b) => (b.rankScore - a.rankScore) || a.symbolName.localeCompare(b.symbolName));
+  candidates.sort((a, b) => (b.rankScore - a.rankScore) || (a.symbolName < b.symbolName ? -1 : a.symbolName > b.symbolName ? 1 : 0));
 
   const selected = [];
   let estStrBytes = 0;
@@ -992,7 +992,7 @@ function compileIosArm64MachoPack({ sigDir, iosObjDir, outDir }) {
     }
   }
 
-  candidates.sort((a, b) => (b.rankScore - a.rankScore) || a.symbolName.localeCompare(b.symbolName));
+  candidates.sort((a, b) => (b.rankScore - a.rankScore) || (a.symbolName < b.symbolName ? -1 : a.symbolName > b.symbolName ? 1 : 0));
 
   const selected = [];
   let estStrBytes = 0;

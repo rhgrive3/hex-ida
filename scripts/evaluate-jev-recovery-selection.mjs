@@ -28,9 +28,11 @@ for (const id of ids) {
     const client=createJevRecoveryClient({apiKey:process.env.OPENJEV_API_KEY,fetchImpl:async(url,options)=>{
       if(sha256(options.body)!==sha256(JSON.stringify(input.body)))throw new Error('production request projection drift');
       const start=performance.now();let response=null,error=null,status=null;
-      try{response=await fetch(url,options);status=response.status;const body=await response.json();
-        call={response:body,status,latencyMs:performance.now()-start,error:response.ok?null:`http-${status}`};
-        return {ok:response.ok,json:async()=>body};
+      try{response=await fetch(url,options);status=response.status;const rawText=await response.text();
+        let body=null;try{body=JSON.parse(rawText);}catch{body=null;}
+        const parseFailed=response.ok&&body===null;
+        call={response:body,status,latencyMs:performance.now()-start,error:!response.ok?`http-${status}`:parseFailed?'invalid-json':null};
+        return {ok:response.ok&&!parseFailed,json:async()=>body};
       }catch(e){error=e?.name==='AbortError'?'timeout':'network';call={response:null,status,latencyMs:performance.now()-start,error};throw e;}
     }});
     // Read-only replay of the actual, bound release-function shortlist. No

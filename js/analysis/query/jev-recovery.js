@@ -129,8 +129,11 @@ export async function selectJevRecoveryPlan(query, planner, options = {}) {
       abort = () => { controller.abort(); reject(new Error('recovery-selection-cancelled')); };
       options.signal?.addEventListener('abort', abort, { once: true });
     });
-    const payload = await Promise.race([Promise.resolve().then(() => options.client.call({ query,
-      choices, requestPolicy, body: jevRecoveryRequest(query, choices, { requestPolicy }), signal: controller.signal })), deadline]);
+    deadline.catch(() => {});
+    const op = Promise.resolve().then(() => options.client.call({ query,
+      choices, requestPolicy, body: jevRecoveryRequest(query, choices, { requestPolicy }), signal: controller.signal }));
+    op.catch(() => {});
+    const payload = await Promise.race([op, deadline]);
     if (options.isCurrent() !== true || options.signal?.aborted || payload?.model !== 'openjev') return fallback();
     if(requestPolicy===PARALLEL_POLICY){
       const body=jevRecoveryRequest(query,choices,{requestPolicy});

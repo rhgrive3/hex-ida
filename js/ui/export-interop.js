@@ -1142,12 +1142,17 @@ export function createExportInteropController(options = {}) {
   const listeners = new Set();
 
   function generatePreview(fmt, model, deltaState) {
-    if (fmt === 'c-header') return exportCHeader(model);
-    if (fmt === 'interop-json') return JSON.stringify(exportInteropJson(model), null, 2);
-    if (fmt === 'dwarf-json') return JSON.stringify(exportDwarfSummaryJson(model), null, 2);
-    if (fmt === 'hexdb-delta-v2') return exportHexDbDeltaBundle(deltaState).json;
-    if (fmt === 'binexport2') return exportBinExport2(model).base64;
-    return '';
+    try {
+      if (fmt === 'c-header') return exportCHeader(model);
+      if (fmt === 'interop-json') return JSON.stringify(exportInteropJson(model), null, 2);
+      if (fmt === 'dwarf-json') return JSON.stringify(exportDwarfSummaryJson(model), null, 2);
+      if (fmt === 'hexdb-delta-v2') return exportHexDbDeltaBundle(deltaState).json;
+      if (fmt === 'binexport2') return exportBinExport2(model).base64;
+      return '';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return `/* Export preview failed: ${msg} */`;
+    }
   }
 
   function emit() {

@@ -63,14 +63,37 @@ export function createOpenJevClient(config, deps = {}) {
       const latencyMs = Date.now() - started;
 
       if (!response.ok) {
-        // Body is read but never surfaced verbatim (it can echo request content).
+        // Body is discarded without surfacing verbatim (it can echo request content).
+        if (response.body && typeof response.body.cancel === "function") {
+          await response.body.cancel().catch(() => {});
+        }
         return { ok: false, reason: `http-${response.status}`, status: response.status, latencyMs };
       }
 
       let payload;
       try {
         const MAX_BODY = 512 * 1024;
-        if (typeof response.text === "function") {
+        if (response.body && typeof response.body.getReader === "function") {
+          const reader = response.body.getReader();
+          const chunks = [];
+          let totalBytes = 0;
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const buf = value instanceof Uint8Array ? value : Buffer.from(String(value), "utf8");
+              totalBytes += buf.byteLength;
+              if (totalBytes > MAX_BODY) {
+                await reader.cancel().catch(() => {});
+                return { ok: false, reason: "response-too-large", latencyMs };
+              }
+              chunks.push(buf);
+            }
+          } finally {
+            reader.releaseLock?.();
+          }
+          payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } else if (typeof response.text === "function") {
           const text = await response.text();
           if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_BODY) {
             return { ok: false, reason: "response-too-large", latencyMs };

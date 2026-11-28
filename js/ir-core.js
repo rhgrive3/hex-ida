@@ -1308,7 +1308,14 @@ function exactLegacyConstantEntry(value, active, observation, depth, memo) {
     cutOff = childA.cutOff;
     const inner = childA.result;
     if (inner != null) {
-      if (def.sub === 'trunc' || def.sub === 'zext') result = BigInt.asUintN(Number(value.bits || 64), inner);
+      if (def.sub === 'trunc') result = BigInt.asUintN(Number(value.bits || 64), inner);
+      else if (def.sub === 'zext') {
+        const dstBits = Number(value.bits || 64);
+        const srcBits = Number(def.args[0]?.bits || def.args[0]?.value?.bits || def.extra?.srcBits || 0);
+        if (Number.isInteger(srcBits) && srcBits > 0 && srcBits <= dstBits) {
+          result = BigInt.asUintN(dstBits, BigInt.asUintN(srcBits, inner));
+        }
+      }
       else if (def.sub == null || def.sub === 'copy' || def.sub === 'bitcast') result = inner;
     }
   } else if (def.op === LEGACY_OP.BIN && def.args?.length >= 2) {
@@ -2020,13 +2027,13 @@ function hasInterveningClobberingCall(projected, value, retInst, reg, adapter) {
   // (including non-dominating diamond arms) carrying a clobbering CALL is caught.
   const canReachRet = new Set();
   const backStack = [];
-  for (const pred of blocks[retInst.block]?.preds || []) {
+  for (const pred of blocks[retInst.block]?.pred || blocks[retInst.block]?.preds || []) {
     if (!canReachRet.has(pred)) { canReachRet.add(pred); backStack.push(pred); }
   }
   while (backStack.length) {
     const cur = backStack.pop();
     if (cur === defBlock) continue;
-    for (const pred of blocks[cur]?.preds || []) {
+    for (const pred of blocks[cur]?.pred || blocks[cur]?.preds || []) {
       if (!canReachRet.has(pred)) { canReachRet.add(pred); backStack.push(pred); }
     }
   }
@@ -2034,7 +2041,7 @@ function hasInterveningClobberingCall(projected, value, retInst, reg, adapter) {
   const fwdStack = [defBlock];
   while (fwdStack.length) {
     const cur = fwdStack.pop();
-    for (const succ of blocks[cur]?.succs || []) {
+    for (const succ of blocks[cur]?.succ || blocks[cur]?.succs || []) {
       if (succ === retInst.block || fromDef.has(succ)) continue;
       if (canReachRet.has(succ)) { fromDef.add(succ); fwdStack.push(succ); }
     }

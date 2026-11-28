@@ -72,7 +72,9 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - name: ${{ inputs.phase_name }} ownership inventory
-        run: node ${{ inputs.ownership_script }}
+        env:
+          OWNERSHIP_SCRIPT: ${{ inputs.ownership_script }}
+        run: node "$OWNERSHIP_SCRIPT"
       # Pull requests already run the complete repository-wide contract through
       # Invariant Gates. Re-running npm run check inside every matching Phase
       # validator duplicates the same work and dominates PR wall-clock time.
@@ -86,12 +88,13 @@ jobs:
         env:
           EXPECT_SHA: ${{ inputs.expected_sha }}
           SHADOW: ${{ inputs.shadow }}
+          VERIFY_SCRIPT: ${{ inputs.verify_script }}
         run: |
           set -euo pipefail
           args=()
           if [ -n "${EXPECT_SHA:-}" ]; then args+=(--expect-sha "$EXPECT_SHA"); fi
           if [ "${SHADOW:-false}" = "true" ]; then args+=(--shadow); fi
-          node ${{ inputs.verify_script }} "${args[@]}"
+          node "$VERIFY_SCRIPT" "${args[@]}"
       - name: Publish validated ${{ inputs.phase_name }} evidence
         if: success()
         uses: actions/upload-artifact@v7

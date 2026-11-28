@@ -420,16 +420,18 @@ export function createPipeline(overrides = {}) {
           const answer = result.answers[entry.questionId];
           if (!answer) continue;
           const judgement = interpretAnswer(answer, config);
+          const effectiveMode = options.mode || config.mode;
           if (judgement.action === "drop") {
             cache.set(entry.item.digest, judgement);
             classified += 1;
-            if (options.mode !== "active") {
+            if (effectiveMode !== "active") {
               wouldDrop += 1;
               droppedTokens += entry.item.tokens || 0;
             }
           }
         }
       }
+      const effectiveMode = options.mode || config.mode;
       cache.save();
       // Background work still has to be visible in `jev-prune stats`, otherwise
       // shadow mode on a hook-only host would look like it did nothing at all.
@@ -443,7 +445,7 @@ export function createPipeline(overrides = {}) {
         apiFailureCount: failures,
         fallbackCount: failures,
         itemsWouldDrop: wouldDrop,
-        shadowEvaluations: options.mode === "active" ? 0 : 1,
+        shadowEvaluations: effectiveMode === "active" ? 0 : 1,
       });
       metrics.save();
       return { classified, wouldDrop, droppedTokens, skipped: false };

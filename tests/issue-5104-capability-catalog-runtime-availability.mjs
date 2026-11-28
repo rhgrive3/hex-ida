@@ -93,6 +93,7 @@ function runtimeAvailability(context) {
     stepInto: async () => ({}), stepOver: async () => ({}), stepOut: async () => ({}),
     setBreakpoint: async (spec) => spec, watchMemory: async (spec) => spec, removeBreakpoint: async () => ({}),
     readRegisters: async () => ({}), readMemory: async (_address, size) => new Uint8Array(size || 1), writeMemory: async () => ({}),
+    compareAndWriteMemoryAtomic: true, compareAndWriteMemory: async () => ({}),
   });
   const platform = fakePlatform({ session: { id: 's2', backend: 'issue-5104', adapter }, adapters: new Map([['issue-5104', adapter]]) });
   const map = runtimeAvailability({ runtimePlatform: platform });

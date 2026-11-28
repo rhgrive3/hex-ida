@@ -283,6 +283,12 @@ function prepareRouteShell(appRoot, routeHost, route) {
   for (const button of appRoot.querySelectorAll('.ui-bottom-nav [data-route-id]')) {
     button.setAttribute('aria-current', button.dataset.routeId === activeNavId ? 'page' : 'false');
   }
+  const landingHost = appRoot.querySelector('.ui-quickstart-host');
+  if (landingHost) {
+    landingHost.firstElementChild?._cleanupMission?.();
+    landingHost.replaceChildren();
+    landingHost.hidden = true;
+  }
   routeHost.hidden = false;
   routeHost.replaceChildren();
 }

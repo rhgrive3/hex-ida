@@ -102,7 +102,14 @@ export class StackSlotOverrideRegistry {
       return { ok: false, reason: 'need_at_least_two_subslots' };
     }
 
-    const totalSize = subSlots.reduce((s, x) => s + Number(x.byteSize || 0), 0);
+    for (const sub of subSlots) {
+      const sz = Number(sub?.byteSize);
+      if (!Number.isInteger(sz) || sz < 1) {
+        return { ok: false, reason: 'invalid_subslot_byte_size' };
+      }
+    }
+
+    const totalSize = subSlots.reduce((s, x) => s + Number(x.byteSize), 0);
     if (totalSize !== existing.byteSize) {
       return { ok: false, reason: 'split_size_mismatch', expected: existing.byteSize, actual: totalSize };
     }

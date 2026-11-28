@@ -311,6 +311,15 @@ export class HexDbIdbBackend {
         throw new Error('HEXDB_IDB_UNAVAILABLE: indexedDB is unavailable');
       }
 
+      if (this._db && typeof this._db.close === 'function') {
+        try {
+          this._db.close();
+        } catch {
+          // Best-effort close of previous connection before reopening
+        }
+      }
+      this._db = null;
+      this._open = false;
       this._db = await this._openDatabase(factory);
       this._shards.clear();
       this._lru.clear();
@@ -414,13 +423,14 @@ export class HexDbIdbBackend {
   }
 
   async _checkpointUnlocked() {
-    const dirtySnapshot = [...this._dirtyKeys.values()];
     const durableLsn = this._wal.lastLsn;
     // Build compacted WAL buffer BEFORE touching this._wal state
     const builtWal = this._wal.buildCompactedBuffer({ writeCheckpointMarker: true });
     const nextCheckpointCount = this._checkpointCount + 1;
 
     await this._withQuotaRetry(async () => {
+      // Re-snapshot dirty keys on each attempt so entries evicted during quota retry are not re-written.
+      const dirtySnapshot = [...this._dirtyKeys.values()];
       const tx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readwrite');
       const shardStore = tx.objectStore(IDB_STORE_SHARDS);
       for (let i = 0; i < dirtySnapshot.length; i++) {

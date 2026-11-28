@@ -431,13 +431,21 @@ export function showStrings(app) {
       const pageSize = 120;
       let shown = 0;
       const more = tapRow(t('search.more'), { onTap:() => page() });
-      const completeness = collection.complete === false || collection.truncated ? '一部' : '完全';
+      const completeness = collection.complete === false || collection.truncated
+        ? pick('一部', 'partial')
+        : pick('完全', 'complete');
       const updateStatus = () => {
-        status.textContent = `${rows.length.toLocaleString()} 個 · ${completeness}` +
+        status.textContent = pick(
+          `${rows.length.toLocaleString()} 個 · ${completeness}`,
+          `${rows.length.toLocaleString()} items · ${completeness}`,
+        ) +
           (filtered.length > pageSize
-            ? ` · ${shown.toLocaleString()}/${filtered.length.toLocaleString()}件表示`
+            ? pick(
+              ` · ${shown.toLocaleString()}/${filtered.length.toLocaleString()}件表示`,
+              ` · showing ${shown.toLocaleString()}/${filtered.length.toLocaleString()}`,
+            )
             : '') +
-          (filtered.length >= 600 ? ' · 検索結果は先頭600件' : '');
+          (filtered.length >= 600 ? pick(' · 検索結果は先頭600件', ' · first 600 matches') : '');
       };
       const page = () => {
         more.remove();
@@ -532,12 +540,21 @@ export function showXrefs(app, target) {
     if (!loaded && nextOffset == null) {
       status.textContent = state === 'complete'
         ? t('xref.none')
-        : `この時点では参照を確認できません（解析状態: ${state}）。`;
+        : pick(
+          `この時点では参照を確認できません（解析状態: ${state}）。`,
+          `No references confirmed yet (analysis state: ${state}).`,
+        );
       return;
     }
     const count = exactTotal != null && exactTotal >= loaded
-      ? `${loaded.toLocaleString()}/${exactTotal.toLocaleString()} 件表示`
-      : `${loaded.toLocaleString()} 件表示`;
+      ? pick(
+        `${loaded.toLocaleString()}/${exactTotal.toLocaleString()} 件表示`,
+        `showing ${loaded.toLocaleString()}/${exactTotal.toLocaleString()}`,
+      )
+      : pick(
+        `${loaded.toLocaleString()} 件表示`,
+        `showing ${loaded.toLocaleString()}`,
+      );
     status.textContent = `${count} · ${state}`;
   };
 

@@ -1,4 +1,5 @@
 import { FUNCTION_TABS } from './registry.js';
+import { syncRouteNavigation } from './product-base.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow } from './primitives.js';
 import { addrHex } from '../format.js';
 import { uiRoot } from '../ui-root.js';
@@ -65,6 +66,12 @@ function prepareRouteShell(appRoot, routeHost, route) {
   appRoot.classList.toggle('ui-screen-route', route.route.id !== 'code');
   for (const button of appRoot.querySelectorAll('.ui-bottom-nav [data-route-id]')) {
     button.setAttribute('aria-current', button.dataset.routeId === route.route.id ? 'page' : 'false');
+  }
+  const landingHost = appRoot.querySelector('.ui-quickstart-host');
+  if (landingHost) {
+    landingHost.firstElementChild?._cleanupMission?.();
+    landingHost.replaceChildren();
+    landingHost.hidden = true;
   }
   routeHost.hidden = false;
   routeHost.replaceChildren();
@@ -203,6 +210,7 @@ export function installCanonicalProductEvidence(app, installed) {
     const view = renderCanonicalEvidence(app, router, route, meta, installed.actions);
     routeHost.append(view.root);
     updateScreenTitle(view.root);
+    syncRouteNavigation(app, router, route, meta);
     requestAnimationFrame(() => routeHost.focus({ preventScroll:true }));
     return wrapRouteView(view, routeHost);
   };

@@ -465,11 +465,18 @@ HexStatus optimize_ir(
     if (val_count > 0u) {
       for (uint32_t v = 0; v < val_count; ++v) rep[v] = v;
 
-      // Collect copies from HEX_IR_OP_MOV.
+      // Collect copies from 64-bit HEX_IR_OP_MOV; normalize 32-bit MOV to ZEXT32.
       for (uint32_t i = 0; i < inst_count; ++i) {
         if (fn.insts[i].op != HEX_IR_OP_MOV) continue;
         const uint32_t dst = fn.inst_ssa_dst[i];
         const uint32_t src = fn.inst_ssa_arg0[i];
+        if ((fn.insts[i].flags & HEX_IR_FLAG_WIDTH32) != 0u) {
+          if (src != kNone) {
+            rewrite_to_zext32(fn, i, src);
+            ++iter_changes;
+          }
+          continue;
+        }
         if (dst != kNone && src != kNone && dst < val_count && src < val_count && dst != src) {
           rep[dst] = src;
         }

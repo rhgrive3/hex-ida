@@ -15,7 +15,8 @@ export function recoverArm64ClangIdiom(root) {
   if (root.kind === 'binary' && root.op === 'and' && root.left?.kind === 'binary' && root.left.op === 'lshr' && root.right?.kind === 'const') {
     const mask = root.right.value;
     const shift = root.left.right?.kind === 'const' ? root.left.right.value : null;
-    if (Number(root.left.bits || 64) === rootBits && typeof mask === 'bigint' && mask > 0n && (mask & (mask + 1n)) === 0n
+    if (Number(root.left.bits || 64) === rootBits && Number(root.left.left?.bits || rootBits) === rootBits
+        && typeof mask === 'bigint' && mask > 0n && (mask & (mask + 1n)) === 0n
         && typeof shift === 'bigint' && shift >= 0n && shift < BigInt(rootBits)) {
       let width = 0n; for (let x = mask; x; x >>= 1n) width++;
       return expr.intrinsic('bit_extract', [root.left.left, root.left.right, expr.constant(width, root.bits)], root.bits, false, root.source);
@@ -25,7 +26,8 @@ export function recoverArm64ClangIdiom(root) {
   //   bic w0, w0, w0, asr #31
   // i.e. x & ~(x >>s (bits-1)). Keep the exact bitvector shape until this
   // proof point so negative values and INT_MIN retain correct two's-complement semantics.
-  if (root.kind === 'binary' && root.op === 'and' && root.right?.kind === 'unary' && root.right.op === 'not') {
+  if (root.kind === 'binary' && root.op === 'and' && root.right?.kind === 'unary' && root.right.op === 'not'
+      && Number(root.right.bits || rootBits) === rootBits && Number(root.left?.bits || rootBits) === rootBits) {
     const shifted = root.right.arg;
     if (shifted?.kind === 'binary' && shifted.op === 'ashr' && Number(shifted.bits || 64) === rootBits
         && shifted.right?.kind === 'const' && shifted.right.value === BigInt(rootBits - 1)
@@ -59,6 +61,7 @@ export function recognizeClamp(root) {
   if (opposing.length !== 1) return null;
   const other = opposing[0];
   if (other.args?.length !== 2) return null;
+  if (root.signed !== other.signed || Number(root.bits || 64) !== Number(other.bits || 64)) return null;
   // Historical spelling: the clamped value appears directly in the outer args
   // as well as inside the opposing intrinsic. This is direct structural authority
   // for the value role, so retain the established result.

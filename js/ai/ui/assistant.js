@@ -88,7 +88,22 @@ export function installAssistant(app, ui) {
       ask(question);
       return true;
     },
-    onRetry(turn) { session.retry({ context: workbenchContext(app), targetTurn: turn }); },
+    onRetry(turn) {
+      const context = workbenchContext(app);
+      const turns = session.turns || [];
+      let idx = turn ? turns.indexOf(turn) : -1;
+      if (idx === -1 && turn?.id) idx = turns.findIndex((t) => t.id === turn.id);
+      const start = idx !== -1 ? idx - 1 : turns.length - 1;
+      let question = '';
+      for (let i = start; i >= 0; i--) {
+        if (turns[i]?.role === 'user' && turns[i].text) { question = String(turns[i].text).trim(); break; }
+      }
+      if (question && context.state) {
+        const task = detectTask(question, { selection: context.selection ? context.selection.kind : null });
+        if (task) context.state = { ...context.state, task };
+      }
+      session.retry({ context, targetTurn: turn });
+    },
     onFollowup(text) { ask(text); },
     onTerm(id) { showTerm(app, id); },
     onAction(action) { runAction(action); },

@@ -1,4 +1,5 @@
 import { Sheet, el, list, tapRow, noteBox } from '../../ui.js';
+import { pick } from '../../i18n.js';
 import { addrHex } from '../../format.js';
 import { findGlobals } from '../../linkage.js';
 import { globalReferenceStats } from '../../analysis/global-ref-stats.js';
@@ -97,15 +98,24 @@ export function mergeGlobals(named, stats, limit = 400) {
 function renderRows(app, sheet, host, rows, { pending = false, complete = true, reason = null } = {}) {
   host.replaceChildren();
   host.append(el('div', 'hint', pending
-    ? '名前付きの共有データを先に表示しています。参照頻度は共有Program artifactから集計中です。'
+    ? pick(
+      '名前付きの共有データを先に表示しています。参照頻度は共有Program artifactから集計中です。',
+      'Showing named globals first. Reference counts are being aggregated from the shared Program artifact.',
+    )
     : complete
-      ? '参照頻度まで確認済みです。'
-      : `参照頻度は一部のみ確認済みです${reason ? `（${reason}）` : ''}。`));
+      ? pick('参照頻度まで確認済みです。', 'Reference counts are complete.')
+      : pick(
+        `参照頻度は一部のみ確認済みです${reason ? `（${reason}）` : ''}。`,
+        `Reference counts are partially available${reason ? ` (${reason})` : ''}.`,
+      )));
 
   if (!rows.length) {
     host.append(noteBox(pending
-      ? '名前付きグローバルはまだ見つかっていません。'
-      : '見つかりませんでした（未解析範囲がある場合は absence を確定しません）。'));
+      ? pick('名前付きグローバルはまだ見つかっていません。', 'No named globals found yet.')
+      : pick(
+        '見つかりませんでした（未解析範囲がある場合は absence を確定しません）。',
+        'No globals found (absence is not guaranteed when unanalysed ranges remain).',
+      )));
     return;
   }
 
@@ -140,7 +150,7 @@ export function showGlobals(app) {
       const program = await app.ensureProgram?.({ signal:controller.signal, priority:'user-visible' });
       if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
       if (!program) {
-        renderRows(app, sheet, host, named, { pending:false, complete:false, reason:'ProgramIndex 未準備' });
+        renderRows(app, sheet, host, named, { pending:false, complete:false, reason:pick('ProgramIndex 未準備', 'ProgramIndex not ready') });
         return;
       }
       const stats = await globalReferenceStats(program, regions, { signal:controller.signal });
@@ -148,7 +158,7 @@ export function showGlobals(app) {
       renderRows(app, sheet, host, mergeGlobals(named, stats), { complete:stats.complete, reason:stats.reason });
     } catch (error) {
       if (error?.name === 'AbortError' || controller.signal.aborted || !isCurrentBinary()) return;
-      if (sheet.root.isConnected) renderRows(app, sheet, host, named, { complete:false, reason:error?.message || '参照集計に失敗' });
+      if (sheet.root.isConnected) renderRows(app, sheet, host, named, { complete:false, reason:error?.message || pick('参照集計に失敗', 'Reference aggregation failed') });
     }
   })();
 

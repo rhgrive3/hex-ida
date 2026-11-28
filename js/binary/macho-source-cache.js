@@ -98,15 +98,11 @@ function cloneCachedArtifact(value) {
       const budget = createMachOMetadataBudget(copy, {
         signal: copy.signal,
         limits: producerBudget.limits,
+        stopped: producerBudget.stopped === true,
       });
       if (producerBudget.used) {
         Object.assign(budget.used, producerBudget.used);
         budget.used.warnings = Math.min(copy.warnings?.length || 0, budget.limits.warnings);
-      }
-      if (producerBudget.stopped === true) {
-        budget.stopped = true;
-        if (producerBudget.stopReason !== undefined) budget.stopReason = producerBudget.stopReason;
-        if (producerBudget.reason !== undefined) budget.reason = producerBudget.reason;
       }
       ensureMachOMetadataBudget(copy, budget);
     }

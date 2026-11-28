@@ -84,16 +84,20 @@ self.onmessage = async (e) => {
     }
     return;
   }
+  const isOpen = msg.t === 'open';
+  if (isOpen) {
+    currentEpoch = msg.epoch;
+  }
   const reqKey = msg.id != null ? requestKey(msg.epoch, msg.id) : null;
   const run = async () => {
-    if (msg.t === 'open') currentEpoch = msg.epoch;
     if (msg.epoch !== currentEpoch) throw new Error('Stale analysis request.');
     if (reqKey != null) activeRequests.set(reqKey, { id: msg.id, epoch: msg.epoch });
     return handle(msg);
   };
   try {
-    /* File opens mutate all worker state, so serialize them. A later epoch always wins. */
-    const task = msg.t === 'open' ? (openChain = openChain.then(run, run)) : run();
+    /* File opens mutate all worker state, so serialize them and chain dependent requests. */
+    const task = isOpen ? openChain.then(run, run) : openChain.then(run);
+    if (isOpen) openChain = task.then(() => undefined, () => undefined);
     const result = await task;
     if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: msg.epoch, result }, result && result.__transfer);
   } catch (err) {

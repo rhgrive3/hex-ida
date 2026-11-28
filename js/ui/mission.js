@@ -5,26 +5,39 @@
  */
 const marks = new WeakMap();
 
-function fileKeyOf(info) {
+function fileKeyOf(info, app = null) {
   if (!info || typeof info !== 'object') return null;
   const name = String(info.name ?? info.fileName ?? '');
   const size = info.size ?? info.byteLength ?? '';
-  const arch = String(info.arch ?? info.architecture ?? info.cpu ?? '');
+  const arch = String(app?.store?.get?.('architecture') ?? info.arch ?? info.architecture ?? info.cpu ?? '');
   const format = String(info.format ?? '');
   const hash = String(info.sha256 ?? info.hash ?? '');
-  return JSON.stringify([name, size === '' ? '' : String(size), arch, format, hash]);
+  const gen = app?.backend?.gen;
+  const slice = app?.store?.get?.('sliceIndex');
+  return JSON.stringify([
+    name,
+    size === '' ? '' : String(size),
+    arch,
+    format,
+    hash,
+    gen == null ? '' : String(gen),
+    slice == null ? '' : String(slice),
+  ]);
 }
 
 function stateOf(app) {
   let s = marks.get(app);
   if (!s) { s = { fileKey: null, openedFunction: null, readPseudo: false, report: false }; marks.set(app, s); }
-  const key = fileKeyOf(app?.store?.get?.('fileInfo') || null);
+  const key = fileKeyOf(app?.store?.get?.('fileInfo') || null, app);
   if (s.fileKey !== key) Object.assign(s, { fileKey: key, openedFunction: null, readPseudo: false, report: false });
   return s;
 }
 
 export function notifyMission() {
-  try { globalThis.document?.dispatchEvent?.(new CustomEvent('hex:mission')); } catch { /* no DOM */ }
+  try {
+    const ev = typeof CustomEvent === 'function' ? new CustomEvent('hex:mission') : { type: 'hex:mission' };
+    globalThis.document?.dispatchEvent?.(ev);
+  } catch { /* no DOM */ }
 }
 
 export function markMission(app, key, value = true) {
