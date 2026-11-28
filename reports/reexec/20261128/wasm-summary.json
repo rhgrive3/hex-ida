@@ -1,0 +1,223 @@
+{
+  "schema": "hex-reexec-summary/v1",
+  "suite": "humaneval-decompile-c-aarch64",
+  "measuredAt": "2026-11-28T15:13:26.079Z",
+  "denominatorFrozen": true,
+  "denominator": 656,
+  "provenance": {
+    "git": {
+      "sha": "f71cfaddf954e2972a51ba22a8ae3a94485ce931",
+      "headSha": "f71cfaddf954e2972a51ba22a8ae3a94485ce931",
+      "dirty": false,
+      "dirtyEntries": []
+    },
+    "corpus": {
+      "path": "benchmarks/public/humaneval-decompile/corpus.json",
+      "sha256": "65745059c0c74ae75caaa7d13d6a8fae017a05724a8fbdb9756314e4742a0893",
+      "source": {
+        "dataset": "LLM4Binary/decompile-eval",
+        "language": "c",
+        "license": "CC0-1.0",
+        "note": "idaX86_64Pseudo is the published IDA Pro (Hex-Rays) output for the dataset x86-64 GCC build; it is not an ARM64 artifact.",
+        "revision": "b9271fae3c556e46948559f4176ffa6f8b4f9491",
+        "sha256": "9134d4b6f83d251bac6d1175fe0d1ae5c797b568a13ebd5deb6ac11e607f102c",
+        "shard": "humaneval/data-00000-of-00001.arrow",
+        "url": "https://huggingface.co/datasets/LLM4Binary/decompile-eval/resolve/b9271fae3c556e46948559f4176ffa6f8b4f9491/humaneval/data-00000-of-00001.arrow"
+      }
+    },
+    "wasm": {
+      "path": "wasm/hex_engine.wasm",
+      "sha256": "1b23b0494f1bba6094631af9fa17eac7c61e6c67de29872f214179c8ee379064",
+      "bytes": 1237542
+    },
+    "toolchain": {
+      "cc": "aarch64-linux-gnu-gcc",
+      "ccVersion": "aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "runner": "qemu-aarch64",
+      "runnerVersion": "qemu-aarch64 version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
+      "sysroot": "/usr/aarch64-linux-gnu",
+      "node": "v22.23.5"
+    },
+    "recompileFlags": "-O0 -lm"
+  },
+  "metrics": {
+    "total": {
+      "denominator": 656,
+      "receipts": 656,
+      "originalPass": 653,
+      "engines": {
+        "wasm": 653,
+        "none": 3
+      },
+      "wasmCoverage": 0.995427,
+      "raw": {
+        "states": {
+          "PASS": 555,
+          "RUN_FAIL": 92,
+          "COMPILE_FAIL": 6,
+          "NOT_RUN": 3
+        },
+        "wasmPass": 555,
+        "wasmReexecRate": 0.846037,
+        "productPass": 555,
+        "productReexecRate": 0.846037,
+        "wasmRegisterLevel": 622
+      },
+      "clean": {
+        "states": {
+          "PASS": 555,
+          "RUN_FAIL": 92,
+          "COMPILE_FAIL": 6,
+          "NOT_RUN": 3
+        },
+        "wasmPass": 555,
+        "wasmReexecRate": 0.846037,
+        "productPass": 555,
+        "productReexecRate": 0.846037,
+        "wasmRegisterLevel": 622
+      }
+    },
+    "byOpt": {
+      "O0": {
+        "denominator": 164,
+        "receipts": 164,
+        "originalPass": 164,
+        "engines": {
+          "wasm": 164
+        },
+        "wasmCoverage": 1,
+        "raw": {
+          "states": {
+            "PASS": 141,
+            "RUN_FAIL": 23
+          },
+          "wasmPass": 141,
+          "wasmReexecRate": 0.859756,
+          "productPass": 141,
+          "productReexecRate": 0.859756,
+          "wasmRegisterLevel": 156
+        },
+        "clean": {
+          "states": {
+            "PASS": 141,
+            "RUN_FAIL": 23
+          },
+          "wasmPass": 141,
+          "wasmReexecRate": 0.859756,
+          "productPass": 141,
+          "productReexecRate": 0.859756,
+          "wasmRegisterLevel": 156
+        }
+      },
+      "O1": {
+        "denominator": 164,
+        "receipts": 164,
+        "originalPass": 163,
+        "engines": {
+          "wasm": 163,
+          "none": 1
+        },
+        "wasmCoverage": 0.993902,
+        "raw": {
+          "states": {
+            "PASS": 138,
+            "RUN_FAIL": 23,
+            "COMPILE_FAIL": 2,
+            "NOT_RUN": 1
+          },
+          "wasmPass": 138,
+          "wasmReexecRate": 0.841463,
+          "productPass": 138,
+          "productReexecRate": 0.841463,
+          "wasmRegisterLevel": 156
+        },
+        "clean": {
+          "states": {
+            "PASS": 138,
+            "RUN_FAIL": 23,
+            "COMPILE_FAIL": 2,
+            "NOT_RUN": 1
+          },
+          "wasmPass": 138,
+          "wasmReexecRate": 0.841463,
+          "productPass": 138,
+          "productReexecRate": 0.841463,
+          "wasmRegisterLevel": 156
+        }
+      },
+      "O2": {
+        "denominator": 164,
+        "receipts": 164,
+        "originalPass": 163,
+        "engines": {
+          "wasm": 163,
+          "none": 1
+        },
+        "wasmCoverage": 0.993902,
+        "raw": {
+          "states": {
+            "PASS": 138,
+            "RUN_FAIL": 23,
+            "COMPILE_FAIL": 2,
+            "NOT_RUN": 1
+          },
+          "wasmPass": 138,
+          "wasmReexecRate": 0.841463,
+          "productPass": 138,
+          "productReexecRate": 0.841463,
+          "wasmRegisterLevel": 155
+        },
+        "clean": {
+          "states": {
+            "PASS": 138,
+            "RUN_FAIL": 23,
+            "COMPILE_FAIL": 2,
+            "NOT_RUN": 1
+          },
+          "wasmPass": 138,
+          "wasmReexecRate": 0.841463,
+          "productPass": 138,
+          "productReexecRate": 0.841463,
+          "wasmRegisterLevel": 155
+        }
+      },
+      "O3": {
+        "denominator": 164,
+        "receipts": 164,
+        "originalPass": 163,
+        "engines": {
+          "wasm": 163,
+          "none": 1
+        },
+        "wasmCoverage": 0.993902,
+        "raw": {
+          "states": {
+            "PASS": 138,
+            "RUN_FAIL": 23,
+            "COMPILE_FAIL": 2,
+            "NOT_RUN": 1
+          },
+          "wasmPass": 138,
+          "wasmReexecRate": 0.841463,
+          "productPass": 138,
+          "productReexecRate": 0.841463,
+          "wasmRegisterLevel": 155
+        },
+        "clean": {
+          "states": {
+            "PASS": 138,
+            "RUN_FAIL": 23,
+            "COMPILE_FAIL": 2,
+            "NOT_RUN": 1
+          },
+          "wasmPass": 138,
+          "wasmReexecRate": 0.841463,
+          "productPass": 138,
+          "productReexecRate": 0.841463,
+          "wasmRegisterLevel": 155
+        }
+      }
+    }
+  },
+  "harnessErrors": []
+}

@@ -78,6 +78,7 @@ jobs:
             ['architecture', 'npm run ui:test'],
             ['browser-regression', 'npm run browser'],
             ['workspace-settings', 'node tests/ui/project-settings-import.browser.mjs'],
+            ['pseudocode-layout', 'node tests/ui/pseudocode-layout.browser.mjs'],
             ['analysis-navigation', 'node tests/ui/analysis-navigation.mjs'],
             ['accessibility', 'node tests/ui/accessibility.mjs'],
             ['ai-browser', 'npm run ai:browser'],
@@ -165,6 +166,7 @@ jobs:
           import { spawnSync } from 'node:child_process';
 
           const suites = [
+            ['pseudocode-layout', 'node tests/ui/pseudocode-layout.browser.mjs'],
             ['browser', 'node tests/ui/browser.mjs'],
             ['mobile-state', 'node tests/ui/mobile-state.mjs'],
           ];

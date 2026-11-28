@@ -4,8 +4,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice,
-} from './primitives.js';
+  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs } from './primitives.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
 import { pick, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
@@ -53,6 +52,8 @@ const showSections = lazyProductPanel('showSections');
 const showStructure = lazyProductPanel('showStructure');
 const showCandidates = lazyProductPanel('showCandidates');
 const showClass = lazyProductPanel('showClass');
+// The class tree is not on the js/panels.js facade (by contract); load it directly.
+const showClassTree = (...args) => import('./panels/class-tree.js').then((module) => module.showClassTree(...args));
 const showJump = lazyProductPanel('showJump');
 const showSearchPanel = lazyProductPanel('showSearch');
 const showXrefs = lazyProductPanel('showXrefs');
@@ -1975,6 +1976,37 @@ function renderExplorer(app, router, route, routeContext = {}) {
         subtitle: item.meta,
         onClick: () => requireFile(app, () => showClass(app, item.name)),
       }), text('クラス情報がありません。', 'No class information is available.'));
+      // The namespace / class folder tree used to be reachable only from a chip
+      // inside the search sheet. It belongs with the classes it organises.
+      try { app._syncAutoReportWasmAnalysis?.(); } catch { /* the tree stays unavailable */ }
+      const virtualTree = app.v6Workbench?.getVirtualTree?.();
+      if ((!virtualTree || typeof virtualTree.getChildren !== 'function') && current() && app.store?.get?.('fileInfo') && typeof app.openOverview === 'function') {
+        // The tree is built by the whole-app analysis. Say so, and offer it.
+        const entry = h('div', 'ui-class-tree-entry');
+        entry.append(
+          h('span', 'ui-hint', text(
+            'クラスツリー（名前空間・クラスごとの関数の一覧）は、アプリ全体の解析のあとで作られます。',
+            'The class tree (functions grouped by namespace and class) is built by the whole-app analysis.',
+          )),
+          uiButton(text('全体を解析する', 'Analyse the app'), { cls: 'ui-secondary-action', onClick: () => app.openOverview() }),
+        );
+        content.prepend(entry);
+      }
+      if (virtualTree && typeof virtualTree.getChildren === 'function' && current()) {
+        const entry = h('div', 'ui-class-tree-entry');
+        const stats = virtualTree.stats || {};
+        entry.append(
+          h('span', 'ui-hint', text(
+            `名前空間・クラスごとに ${Number(stats.totalFunctions || 0).toLocaleString()} 個の関数を整理しています。`,
+            `${Number(stats.totalFunctions || 0).toLocaleString()} functions organised by namespace and class.`,
+          )),
+          uiButton(text('クラスツリーを開く', 'Open class tree'), {
+            cls: 'ui-secondary-action',
+            onClick: () => requireFile(app, () => showClassTree(app, { tree: virtualTree })),
+          }),
+        );
+        content.prepend(entry);
+      }
       return;
     }
     if (scope === 'data') {
@@ -2185,7 +2217,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
        was stuck on one tab with only a reason code and no way forward. */
     const s=screen(functionName(app,addr),{id:'function',subtitle:addressText(addr)});
     const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
-    s.body.append(tabbar);
+    placeWorkspaceTabs(s, tabbar);
     const content=tabPanel(tabbar,'ui-workspace-content');
     const buildUnverifiedState = (reasonCode) => {
       const actions = h('div', 'ui-actions');
@@ -2269,7 +2301,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     )));
   }
   const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
-  s.body.append(tabbar);
+  placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
   s.body.append(content);
@@ -2340,12 +2372,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   s.root._selectedCodeAddress = selectedPseudocodeAddress;
 
-  const createPseudocodeFindBar = (codeEl) => {
+  const createPseudocodeFindBar = (codeEl, { lookupAddress = null } = {}) => {
     const bar = h('div', 'ui-pseudocode-find');
     bar.hidden = true;
     const findInput = h('input', 'ui-pseudocode-find-input');
     findInput.type = 'search';
-    findInput.placeholder = text('関数内を検索…', 'Find in function…');
+    findInput.placeholder = lookupAddress
+      ? text('文字で検索 / 0x… で命令の行へ', 'Find text, or 0x… to go to an instruction')
+      : text('関数内を検索…', 'Find in function…');
     findInput.setAttribute('aria-label', text('関数内を検索', 'Find in function'));
     const countEl = h('span', 'ui-hint ui-pseudocode-find-count', '0/0');
     let matches = [];
@@ -2395,7 +2429,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     findInput.addEventListener('keydown', (event) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeBar(); return; }
-      if (event.key === 'Enter') { event.preventDefault(); focusMatch(event.shiftKey ? matchIdx - 1 : matchIdx + 1); }
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        const raw = findInput.value.trim();
+        if (lookupAddress && !matches.length && /^0x[0-9a-f]+$/i.test(raw) && lookupAddress(raw)) return;
+        focusMatch(event.shiftKey ? matchIdx - 1 : matchIdx + 1);
+      }
     });
     bar.append(findInput, countEl, prevBtn, nextBtn, closeBtn);
     return { root: bar, open: openBar, close: closeBar };
@@ -2853,10 +2892,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => { if (codeRef) copyText(codeRef.textContent, text('疑似C', 'Pseudocode')); } });
         const wrapBtn = uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; codeRef?.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } });
         const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
-        findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
-        const asmBtn = uiButton(text('アセンブリへ', 'Assembly'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/code/' + selectedPseudocodeAddress().toString()) });
-        asmBtn.title = text('アセンブリへ切り替え (Space)', 'Switch to assembly (Space)');
-        const extraToolbarActions = [copyBtn, wrapBtn, findBtn, asmBtn];
+        findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
+        const asmBtn = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/code/' + selectedPseudocodeAddress().toString()) });
+        asmBtn.title = text('選んだ行のアセンブリへ (Space)', 'Open the selected line in assembly (Space)');
+        // One row of actions; display toggles (Wrap / Clean View / type
+        // definitions) are grouped in the provenance view's "View" menu.
+        const extraToolbarActions = [copyBtn, findBtn, asmBtn];
 
         const provenanceView = createDecompilerProvenanceView(res, {
           text, signal:routeSignal,
@@ -2866,6 +2907,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           resolveCallee:(name) => symbolAddress(app, name),
           onOpenCallee:(targetAddr) => router.navigate('/function/' + BigInt(targetAddr).toString() + '/pseudocode'),
           extraToolbarActions,
+          viewToggles: [wrapBtn],
           functionComment,
           initialAddr,
           onSelectAddress:(selected) => setSyncAddress(app, addr, selected),
@@ -2887,12 +2929,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         markMission(app, 'read-pseudo');
         const code = provenanceView.code;
         codeRef = code;
-        const findBar = createPseudocodeFindBar(code);
+        const findBar = createPseudocodeFindBar(code, { lookupAddress: provenanceView.lookupAddress });
         findBarRef = findBar;
         activeFindBar = findBar;
         if (!provenanceView.root.contains(copyBtn)) {
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
-          if (innerToolbar) innerToolbar.prepend(copyBtn, wrapBtn, findBtn, asmBtn);
+          if (innerToolbar) innerToolbar.prepend(copyBtn, findBtn, asmBtn);
         }
         code.before(findBar.root);
         const goalCtx = resolveMatchingGoalContext();
@@ -2923,8 +2965,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         const notice = decompileNotice(res);
         if (notice) {
+          // Sits inside the toolbar row (an ⓘ summary) so it costs no extra line.
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
-          if (innerToolbar) innerToolbar.after(notice);
+          const moreMenu = innerToolbar?.querySelector?.('.ui-view-menu');
+          if (moreMenu) moreMenu.before(notice);
+          else if (innerToolbar) innerToolbar.after(notice);
           else provenanceView.root.prepend(notice);
         }
         if (pendingPseudoState) applyPseudoState(pendingPseudoState);
@@ -3918,13 +3963,24 @@ function decompileNotice(res) {
     const hit = DECOMPILE_WARNING_TEXT.find(([pattern]) => pattern.test(warning));
     if (hit) lines.push(text(hit[1][0], hit[1][1]));
   }
-  for (const line of [...new Set(lines)]) root.append(h('p', null, line));
+  // One compact line above the code; the full explanation stays one tap away.
+  const unique = [...new Set(lines)];
+  const summaryText = [
+    fallback ? text('簡易版の逆コンパイラ', 'Fallback decompiler') : text('意味解析', 'Semantic IR'),
+    partial ? text('一部の結果', 'partial') : null,
+    warnings.length ? text(`注意 ${warnings.length} 件`, `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`) : null,
+  ].filter(Boolean).join(' · ');
+  const disclosure = h('details', 'ui-decompile-notice-raw');
+  const summary = h('summary', null);
+  summary.setAttribute('aria-label', summaryText);
+  summary.title = summaryText;
+  summary.append(h('span', 'ui-decompile-notice-text', summaryText));
+  disclosure.append(summary);
+  for (const line of unique) disclosure.append(h('p', null, line));
   if (warnings.length || res?.status?.reason) {
-    const raw = h('details', 'ui-decompile-notice-raw');
-    raw.append(h('summary', null, text('くわしい情報', 'Details')));
-    raw.append(h('pre', 'mono', [res?.status?.reason ? `reason: ${res.status.reason}` : null, `completeness: ${res?.completeness ?? '—'}`, ...warnings].filter(Boolean).join('\n')));
-    root.append(raw);
+    disclosure.append(h('pre', 'mono', [res?.status?.reason ? `reason: ${res.status.reason}` : null, `completeness: ${res?.completeness ?? '—'}`, ...warnings].filter(Boolean).join('\n')));
   }
+  root.append(disclosure);
   return root;
 }
 

@@ -1,0 +1,70 @@
+name: HumanEval-Decompile re-executability (WASM decompiler)
+
+# Exact-SHA, on-demand measurement (EP-012). Builds every frozen
+# HumanEval-Decompile C task for AArch64 at O0-O3, decompiles func0 through
+# the shipped product path, recompiles the raw and Clean View outputs with the
+# test driver, and runs them under qemu-aarch64. Also runs the published-IDA
+# x86-64 reference lane. Summaries are validated before upload (EP-015).
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact commit SHA to measure
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: humaneval-reexec-${{ inputs.sha }}
+  cancel-in-progress: false
+
+jobs:
+  reexec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        run: test "$(git rev-parse HEAD)" = "${{ inputs.sha }}"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install AArch64 toolchain and user-mode runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Unit tests
+        run: npm run benchmark:reexec:test
+      - name: WASM decompiler lane
+        run: node tools/validation/reexec/run.mjs --out "$RUNNER_TEMP/reexec" --jobs 4
+      - name: Published IDA reference lane
+        run: node tools/validation/reexec/run-ida.mjs --out "$RUNNER_TEMP/reexec-ida" --jobs 4
+      - name: Validate summaries
+        run: |
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/reexec/summary.json"));
+            const i = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/reexec-ida/summary.json"));
+            if (s.schema !== "hex-reexec-summary/v1" || s.denominatorFrozen !== true || s.denominator !== 656) process.exit(1);
+            if (s.provenance.git.sha !== process.env.SHA) process.exit(1);
+            if (s.harnessErrors.length !== 0) process.exit(1);
+            if (i.schema !== "hex-reexec-ida-reference-summary/v1" || i.total.denominator !== 656) process.exit(1);
+            console.log(JSON.stringify({ raw: s.metrics.total.raw.wasmPass, clean: s.metrics.total.clean.wasmPass, ida: i.total.pass }));
+          '
+        env:
+          SHA: ${{ inputs.sha }}
+      # Gate E stays UNMEASURED on its other axes, so its exit code is informational here.
+      - name: Gate E with measured re-executability
+        run: node tools/validation/public-benchmark/run-gate-e-live.mjs --reexec "$RUNNER_TEMP/reexec/summary.json" || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: humaneval-reexec-${{ inputs.sha }}
+          path: |
+            ${{ runner.temp }}/reexec/summary.json
+            ${{ runner.temp }}/reexec/cases
+            ${{ runner.temp }}/reexec-ida/summary.json
+          if-no-files-found: error

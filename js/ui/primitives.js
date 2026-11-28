@@ -227,6 +227,22 @@ export function screen(title, { subtitle, actions, id } = {}) {
   return { root, head, body, heading };
 }
 
+/* Function workspace: the view tabs share the heading row (title · tabs ·
+   actions) so the code starts near the top of the screen. Falls back to the
+   body when the host cannot place it (minimal DOMs in tests). */
+export function placeWorkspaceTabs(s, tabbar) {
+  try {
+    const actions = typeof s.head.querySelector === 'function' ? s.head.querySelector('.ui-screen-actions') : null;
+    s.head.classList?.add?.('ui-workspace-head');
+    if (actions && typeof s.head.insertBefore === 'function') s.head.insertBefore(tabbar, actions);
+    else if (typeof s.head.append === 'function') s.head.append(tabbar);
+    else s.body.append(tabbar);
+  } catch {
+    s.body.append(tabbar);
+  }
+  return tabbar;
+}
+
 export function updateScreenTitle(root) {
   const heading = root?.querySelector('.ui-screen-title')?.textContent;
   const selected = root?.querySelector('[role="tab"][aria-selected="true"]')?.textContent;

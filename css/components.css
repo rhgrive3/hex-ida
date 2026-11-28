@@ -482,13 +482,17 @@
 /* The phone toolbar rule (nowrap + fixed-size children) squeezed the address
    field to a sliver; this row wraps and lets the field take a full line. */
 .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child {
-  border-radius: 0;
+  border-radius: var(--ui-radius-md) var(--ui-radius-md) 0 0;
   border-bottom: 0;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
   overflow-x: visible;
 }
 .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > input {
-  flex: 1 1 160px;
+  flex: 0 1 220px;
+  margin-left: auto;
   min-width: 0;
   min-height: var(--ui-touch);
   padding: 0 var(--ui-space-3);
@@ -498,9 +502,10 @@
   color: var(--ui-text);
 }
 
-/* Which decompiler produced the pseudocode and whether it is whole. */
+/* Which decompiler produced the pseudocode and whether it is whole:
+   one compact line, details on demand. */
 .product-ui-ready .ui-decompile-notice {
-  padding: 8px 12px;
+  padding: 0 12px;
   border: 1px solid var(--ui-border);
   border-top: 0;
   background: var(--ui-surface-2);
@@ -510,8 +515,11 @@
 }
 .product-ui-ready .ui-decompile-notice p { margin: 0; }
 .product-ui-ready .ui-decompile-notice p + p { margin-top: 4px; }
-.product-ui-ready .ui-decompile-notice-raw { margin-top: 6px; }
-.product-ui-ready .ui-decompile-notice-raw > summary { cursor: pointer; min-height: 44px; }
+.product-ui-ready .ui-decompile-notice-raw { margin: 0; }
+.product-ui-ready .ui-decompile-notice-raw > summary { cursor: pointer; min-height: 32px; display: flex; align-items: center; gap: 6px; list-style: none; }
+.product-ui-ready .ui-decompile-notice-raw > summary::-webkit-details-marker { display: none; }
+.product-ui-ready .ui-decompile-notice-raw > summary::before { content: "ⓘ"; color: var(--ui-text-muted); }
+.product-ui-ready .ui-decompile-notice-raw[open] { padding-bottom: 8px; }
 .product-ui-ready .ui-decompile-notice-raw pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--ui-font-xs); }
 
 /* Track D: Bookmarks, Instant Jump, Back/Forward, Clickable Callees & Delta Resume UI */
@@ -1010,3 +1018,213 @@
   overflow: auto;
   max-height: 260px;
 }
+
+/* Function workspace: a compact header so the code starts near the top of
+   the screen, and a wider column for reading code. */
+.product-ui-ready .ui-screen[data-screen="function"] { width: min(100%, 1440px); }
+.product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head { align-items: center; margin-bottom: var(--ui-space-2); }
+.product-ui-ready .ui-screen[data-screen="function"] .ui-screen-head-copy { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: var(--ui-space-3); row-gap: 0; }
+.product-ui-ready .ui-screen[data-screen="function"] .ui-screen-title { font-size: var(--ui-font-lg); }
+.product-ui-ready .ui-screen[data-screen="function"] .ui-screen-subtitle { margin: 0; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--ui-font-sm); }
+.product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: var(--ui-space-2); }
+.product-ui-ready .ui-screen[data-screen="function"] .ui-library-note { margin: 0 0 var(--ui-space-2); }
+/* The code is not a small inner scroll box: it grows with its content and
+   the screen scrolls, so the header scrolls away and the code gets almost the
+   whole viewport (the toolbar stays pinned). Long lines still scroll sideways. */
+.product-ui-ready .ui-decompiler-provenance .ui-pseudocode { max-height: none; min-height: 0; overflow-x: auto; overflow-y: hidden; }
+
+/* Pseudo-C "View" menu: display toggles grouped in one dropdown. */
+.product-ui-ready .ui-view-menu { position: relative; flex: 0 0 auto; }
+.product-ui-ready .ui-view-menu-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: var(--ui-z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 240px;
+  padding: 6px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  box-shadow: var(--ui-shadow);
+}
+.product-ui-ready .ui-view-menu-panel[hidden] { display: none; }
+.product-ui-ready .ui-view-menu-panel > .ui-view-toggle {
+  justify-content: flex-start;
+  width: 100%;
+  border-color: transparent;
+  background: transparent;
+  text-align: left;
+}
+/* Check mark drawn with borders, not text, so the button's accessible name
+   stays "Wrap" / "Clean View" whether it is on or off. */
+.product-ui-ready .ui-view-menu-panel > .ui-view-toggle::before {
+  content: ""; flex: none; box-sizing: border-box; width: 16px; height: 16px; margin-right: 8px;
+  border: 1.5px solid var(--ui-border); border-radius: 4px; background: var(--ui-surface);
+}
+.product-ui-ready .ui-view-menu-panel > .ui-view-toggle[aria-pressed="true"]::before {
+  border-color: var(--ui-accent); background: var(--ui-accent)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-7' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 14px no-repeat;
+}
+.product-ui-ready .ui-view-menu-panel > .ui-view-toggle:hover { background: var(--ui-surface-2); }
+
+/* The route host takes programmatic focus on navigation so screen readers
+   land on the new screen; it is a landmark, not a control, so it gets no
+   ring (interactive children keep theirs). */
+.product-ui-ready .ui-route-host:focus,
+.product-ui-ready .ui-route-host:focus-visible { outline: none; }
+/* Code reading uses the full width on large screens. */
+.product-ui-ready .ui-route-host:has(> .ui-screen[data-screen="function"]) { max-width: 1440px; }
+
+/* Class tree (virtual class / namespace folders). Same tokens, radii and
+   touch targets as the rest of the product. */
+.class-tree-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px 16px; }
+.class-tree-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  color: var(--ui-text-muted); font-size: var(--ui-font-sm);
+}
+.class-tree-search-row { display: flex; gap: 6px; align-items: stretch; }
+.class-tree-search-input {
+  flex: 1 1 auto; min-width: 0; min-height: 44px; padding: 0 12px;
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md);
+  background: var(--ui-surface-2); color: var(--ui-text); font-size: var(--ui-font-md);
+}
+.class-tree-search-input:focus { outline: 2px solid var(--ui-accent); outline-offset: 0; background: var(--ui-surface); }
+.class-tree-search-row > .chip { min-height: 44px; border-radius: var(--ui-radius-md); padding: 0 14px; }
+.class-tree-status { color: var(--ui-text-muted); font-size: var(--ui-font-sm); }
+.class-tree-view,
+.class-tree-search-results {
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md);
+  background: var(--ui-surface); overflow: hidden;
+}
+.class-tree-view ul, .class-tree-search-results ul { margin: 0; padding: 0; list-style: none; }
+.class-tree-row {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px;
+  border: 0; border-bottom: 1px solid var(--ui-border); border-radius: 0;
+  background: transparent; color: var(--ui-text); text-align: left; cursor: pointer;
+  touch-action: manipulation; font: inherit;
+}
+.class-tree-row:hover { background: var(--ui-surface-2); }
+.class-tree-row:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+.class-tree-folder-item[aria-expanded="true"] > .class-tree-folder-btn { background: var(--ui-accent-soft); }
+.class-tree-chevron { display: inline-block; width: 16px; flex: none; color: var(--ui-text-muted); text-align: center; }
+.class-tree-folder-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.class-tree-row-main { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+.class-tree-func-title, .class-tree-search-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.class-tree-func-sub, .class-tree-search-sub {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--ui-text-muted); font-size: var(--ui-font-xs); font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+.class-tree-func-item .class-tree-row::before { content: "ƒ"; flex: none; width: 16px; color: var(--ui-accent); font-style: italic; text-align: center; }
+.class-tree-badge {
+  display: inline-flex; align-items: center; flex: none; margin-left: 6px; padding: 1px 8px;
+  border: 1px solid var(--ui-border); border-radius: 999px; background: var(--ui-surface-2);
+  color: var(--ui-text-muted); font-size: 11px; line-height: 1.5;
+}
+.class-tree-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.class-tree-src-cxx-rtti { color: #2f5fa7; border-color: #2f5fa755; }
+.class-tree-src-objc, .class-tree-src-swift { color: #b0581c; border-color: #b0581c55; }
+.class-tree-conf-high { color: var(--ui-confirmed); border-color: currentColor; }
+.class-tree-conf-medium { color: var(--ui-likely); border-color: currentColor; }
+.class-tree-conf-low { color: var(--ui-unverified); }
+.class-tree-badge-partial { color: var(--ui-warning); border-color: currentColor; }
+.class-tree-load-more-btn { width: calc(100% - 16px); margin: 8px; min-height: 40px; border-radius: var(--ui-radius-md); }
+.class-tree-back-root-btn {
+  margin: 8px; min-height: 36px; padding: 0 12px; border: 1px solid var(--ui-border);
+  border-radius: 999px; background: var(--ui-surface-2); color: var(--ui-text); cursor: pointer;
+}
+.class-tree-search-empty { padding: 16px; color: var(--ui-text-muted); }
+.product-ui-ready .ui-class-tree-entry {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ui-space-2);
+  margin-bottom: var(--ui-space-3); padding: var(--ui-space-2) var(--ui-space-3);
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-accent-soft);
+}
+.product-ui-ready .ui-class-tree-entry .ui-hint { margin: 0; }
+
+.product-ui-ready .ui-view-menu-lookup { display: flex; gap: 6px; padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px solid var(--ui-border); }
+.product-ui-ready .ui-view-menu-lookup > input {
+  flex: 1 1 auto; min-width: 0; min-height: var(--ui-touch); padding: 0 var(--ui-space-3);
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md);
+  background: var(--ui-surface-2); color: var(--ui-text);
+}
+.product-ui-ready .ui-view-menu-panel { max-width: min(92vw, 360px); }
+.product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-view-menu { margin-left: auto; }
+/* Decompiler notice inside the toolbar row: an ⓘ chip; opening it shows the
+   full explanation on its own line below the actions. */
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice {
+  flex: 0 1 auto; min-width: 0; margin-left: auto; padding: 0;
+  border: 0; background: transparent;
+}
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice:has(details[open]) { flex-basis: 100%; order: 10; }
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice + .ui-view-menu { margin-left: 0; }
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary {
+  min-height: var(--ui-touch); padding: 0 10px; border-radius: 999px; white-space: nowrap;
+}
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary:hover { background: var(--ui-surface-2); }
+.product-ui-ready .ui-decompile-notice-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw { min-width: 0; }
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { min-width: 0; overflow: hidden; }
+@media (max-width: 599px), (max-height: 520px) {
+  .product-ui-ready .ui-code-toolbar > .ui-decompile-notice:not(:has(details[open])) .ui-decompile-notice-text { display: none; }
+}
+.product-ui-ready .ui-provenance-details:empty,
+.product-ui-ready .ui-provenance-history:empty { display: none; }
+/* Function workspace on small screens: tighter head. */
+@media (max-width: 899px) {
+  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head { margin-bottom: var(--ui-space-1); }
+  .product-ui-ready .ui-screen[data-screen="function"] .ui-workspace-content { margin-top: var(--ui-space-1); }
+}
+
+/* Function workspace head: title · tabs · actions on one row (wide screens);
+   on narrow screens title + actions, then the tabs, both compact. */
+.product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head {
+  flex-wrap: wrap; align-items: center; column-gap: var(--ui-space-3); row-gap: 2px;
+}
+.product-ui-ready .ui-workspace-head > .ui-screen-head-copy { order: 1; flex: 0 1 auto; max-width: 40%; }
+.product-ui-ready .ui-workspace-head > .ui-tabs { order: 2; flex: 1 1 auto; }
+.product-ui-ready .ui-workspace-head > .ui-screen-actions { order: 3; margin-left: auto; }
+.product-ui-ready .ui-workspace-head .ui-screen-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; }
+.product-ui-ready .ui-workspace-head .ui-tab { min-height: 40px; padding-inline: 12px; }
+.product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-height: 40px; min-width: 40px; }
+@media (max-width: 899px) {
+  .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { max-width: none; flex: 1 1 0; min-width: 0; }
+  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 4; flex-basis: 100%; }
+  .product-ui-ready .ui-workspace-head .ui-screen-subtitle { display: none; }
+  .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: var(--ui-font-md); }
+}
+/* While reading a function: no file row and no file-warning banner (both
+   stay on the other screens), and less padding above the head. */
+.product-ui-ready:has(.ui-screen[data-screen="function"]) .integrity-banner { display: none; }
+@media (max-width: 1199px), (max-height: 820px) {
+  .product-ui-ready:has(.ui-screen[data-screen="function"]) .titlebar { display: none; }
+}
+.product-ui-ready .ui-route-host:has(> .ui-screen[data-screen="function"]) { padding-top: var(--ui-space-2); }
+/* Toolbar, find bar and code read as one block (no grid gap between them). */
+.product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child + .ui-pseudocode-find,
+.product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child + .ui-pseudocode,
+.product-ui-ready .ui-decompiler-provenance > .ui-pseudocode-find + .ui-pseudocode { margin-top: calc(-1 * var(--ui-space-3)); }
+
+/* Short landscape screens: title, tabs and actions share one row. */
+@media (max-height: 520px) {
+  .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { flex: 0 1 auto; max-width: 30%; }
+  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 2; flex: 1 1 0; flex-basis: auto; min-width: 0; }
+  .product-ui-ready .ui-workspace-head .ui-tab { min-height: 36px; }
+  .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-height: 36px; min-width: 36px; }
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action,
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-decompile-notice-raw > summary { min-height: 36px; }
+}
+@media (max-width: 599px) {
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:not(.ui-provenance-details) { gap: 4px; padding: 4px; }
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action { padding-inline: 10px; }
+  .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { padding-inline: 8px; }
+}
+@media (max-width: 599px) {
+  /* 16px avoids iOS zoom-on-focus. */
+  .product-ui-ready .ui-view-menu-lookup > input,
+  .product-ui-ready .ui-pseudocode-find-input { font-size: 16px; }
+}
+
+/* Low-confidence names are the default state; only medium / high get a badge. */
+.class-tree-conf-low { display: none; }

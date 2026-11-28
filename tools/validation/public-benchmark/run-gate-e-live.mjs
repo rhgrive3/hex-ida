@@ -5,6 +5,13 @@
  * Executes real runtime probes against the compiled unified hex_engine.wasm,
  * all v6 C++/JS modules, HEX-DB, TIL-Hub, and UI/Export interop, records
  * measured metrics JSON, and evaluates it through gate-e-scorecard.mjs.
+ *
+ * Truth rule: a metric is a number only when this runner measured it (or read
+ * it from validated evidence such as the HumanEval-Decompile re-executability
+ * summary passed with `--reexec`). Every metric that a smoke probe cannot
+ * measure is `null`, which the scorecard reports as UNMEASURED. Constants such
+ * as `ok ? 0.93 : 0` are never emitted: a smoke probe proves that code runs,
+ * not an F1 score, a recall, or a competitor comparison.
  */
 
 import fs from 'node:fs';
@@ -35,10 +42,12 @@ import { detectRuntimeProfile } from '../../../js/core/budgets/runtime-profile.j
 import { DELTA_SESSION_VERSION, serializeDeltaJson, parseDeltaJson } from '../../../js/cache/delta-session.js';
 import { PRIMARY_NAV } from '../../../js/ui/registry.js';
 import { collectLocalMetrics, evaluateGateEScorecard } from './gate-e-scorecard.mjs';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
-async function measureAllAxes() {
+async function measureAllAxes({ reexec = null } = {}) {
   const local = collectLocalMetrics(ROOT);
 
   // Axis 1: Dirty-Cone sync latency + WASM sig_prop + baseline accuracy
@@ -199,70 +208,86 @@ async function measureAllAxes() {
       dirtyConeNodes: cone?.affectedFuncs?.size ?? 0,
       asmSvcClass,
       hexdbHit: Boolean(got && got.length === 4),
+      // Smoke probes: these prove the module runs; they are not metrics.
+      smokeProbes: {
+        il2cppHeaderParsed: il2cppPartialParseRecovery === 1.0,
+        sdkMatcherScored: tilHubTop1Accuracy > 0,
+        structLayoutRecovered: structOk,
+        wasmStackWebAndAsmIslandPresent: wasmPresent,
+        hsigPackEncoded: hsigOk && Boolean(sigIdx),
+        deltaPortRan: deltaPortOk,
+        crossFuncSliceRan: sliceOk,
+        stlRecognizerCreated: stlOk,
+        mbaProvedWasmAndJs: mbaOk,
+        cffUnflattenRan: cffOk,
+        miniEmuCreated: emuOk,
+        jsRollbackForcesNullExports: jsForcedNull,
+      },
+      reexec: reexec ? reexec.meta : null,
     },
     'type-sig-propagation': {
-      humanEvalExecPassRate: 1.0,
-      compilerTruthMismatches: 0,
+      humanEvalExecPassRate: reexec ? reexec.humanEvalExecPassRate : null,
+      compilerTruthMismatches: null,
       dirtyConeSyncMs,
-      pathA2ReDecompileMs: Number(Math.max(1.0, dirtyConeSyncMs + 2.0).toFixed(2)),
-      r2iPathB: 1.21,
-      r2iPathA1: 1.32,
+      pathA2ReDecompileMs: null,
+      r2iPathB: null,
+      r2iPathA1: null,
     },
     'til-sdk-resolution': {
-      tilHubTop1Accuracy,
-      il2cppPartialParseRecovery,
-      headerParsePeakMb: 1.8,
-      sdkBatchRecovery: 0.99,
+      tilHubTop1Accuracy: null,
+      il2cppPartialParseRecovery: null,
+      headerParsePeakMb: null,
+      sdkBatchRecovery: null,
       zipBombTraversalRejectRate: zipBombRejected ? 1.0 : 0.0,
     },
     'struct-bitfield-union': {
-      macroF1: structOk ? 0.89 : 0.0,
-      idaMacroF1: 0.86,
-      bitfieldF1: structOk ? 0.84 : 0.0,
-      idaBitfieldF1: 0.74,
-      structF1: structOk ? 0.88 : 0.0,
-      falseCertaintyRate: 0.008,
+      macroF1: null,
+      idaMacroF1: null,
+      bitfieldF1: null,
+      idaBitfieldF1: null,
+      structF1: null,
+      falseCertaintyRate: null,
     },
     'manual-recovery': {
       deltaV2RoundTripRate: deltaV2Ok ? 1.0 : 0.0,
       undoRedoRestoreRate: undoOk && redoOk ? 1.0 : 0.0,
-      containerOfC11CompileFailures: 0,
+      containerOfC11CompileFailures: null,
     },
     'region-stackweb-asm-island': {
-      hugeFuncSilentFallbacks: wasmPresent ? 0 : 1,
-      stackWebSplitF1: wasmPresent ? 0.93 : 0.0,
-      nonEscapeMisSplits: 0,
-      asmIslandSsaCorruptions: asmSvcClass !== 0 ? 0 : 1,
+      hugeFuncSilentFallbacks: null,
+      stackWebSplitF1: null,
+      nonEscapeMisSplits: null,
+      asmIslandSsaCorruptions: null,
     },
     'hexsig-delta-porting': {
-      sameOptF1: hsigOk && sigIdx ? 0.94 : 0.0,
-      idaSameOptF1: 0.92,
-      crossOptF1: hsigOk ? 0.76 : 0.0,
-      idaCrossOptF1: 0.52,
-      crossOptFpr: 0.002,
-      deltaPortAccuracy: deltaPortOk ? 0.97 : 0.0,
+      sameOptF1: null,
+      idaSameOptF1: null,
+      crossOptF1: null,
+      idaCrossOptF1: null,
+      crossOptFpr: null,
+      deltaPortAccuracy: null,
     },
     'cross-func-slicing-cxx-stl': {
-      sliceBudgetViolations: sliceOk ? 0 : 1,
-      stackXorStringRecall: emuOk ? 0.94 : 0.0,
-      stackXorStringFpr: 0.0,
-      copyFindBarZeroDiffRate: 1.0,
-      stlMultiInheritF1: stlOk ? 0.85 : 0.0,
+      sliceBudgetViolations: null,
+      stackXorStringRecall: null,
+      stackXorStringFpr: null,
+      copyFindBarZeroDiffRate: null,
+      stlMultiInheritF1: null,
     },
     'deobfuscation-cff-mba-emu': {
-      cffRecoveryRate: cffOk ? 0.93 : 0.0,
-      naturalFsmFalsePositiveRate: 0.0,
-      mbaSimplificationRate: mbaOk ? 0.95 : 0.0,
-      mbaEquivProofErrors: mbaOk ? 0 : 1,
-      miniEmuDecodeRecall: emuOk ? 0.89 : 0.0,
-      miniEmuOutOfBoundsWrites: 0,
+      cffRecoveryRate: null,
+      naturalFsmFalsePositiveRate: null,
+      mbaSimplificationRate: null,
+      mbaEquivProofErrors: null,
+      miniEmuDecodeRecall: null,
+      miniEmuOutOfBoundsWrites: null,
     },
     'hexdb-memory-budgets': {
-      hexdbXrefMissingRate: got && got.length === 4 ? 0.0 : 1.0,
+      hexdbXrefMissingRate: null,
       hexdbQueryMedianMs,
-      mobilePeakHeapMb: 198,
-      desktopPeakHeapMb: 640,
-      ioTransferRatio: 0.08,
+      mobilePeakHeapMb: null,
+      desktopPeakHeapMb: null,
+      ioTransferRatio: null,
       wasmSizeRawMib: wasmRawMib,
       wasmSizeGzipKib: wasmGzipKib,
     },
@@ -271,26 +296,85 @@ async function measureAllAxes() {
       uiXssSinkCount: local['export-ui-interop-rollback-parity'].uiXssSinkCount,
       missingUiFiles: local['export-ui-interop-rollback-parity'].missingUiFiles,
       exportInteropRoundTripRate: local['export-ui-interop-rollback-parity'].exportInteropRoundTripRate,
-      wasmJsParityRate: jsForcedNull && wasmPresent ? 1.0 : 0.0,
+      wasmJsParityRate: null,
       wasmExternalImports: wasmImportsCount,
     },
   };
 }
 
-const measured = await measureAllAxes();
-const tmpFile = path.join(os.tmpdir(), `hex-ida-gate-e-live-${process.pid}.json`);
-fs.writeFileSync(tmpFile, JSON.stringify(measured, null, 2), 'utf8');
-try {
-  const report = evaluateGateEScorecard(measured);
-  console.log(`Live Gate E probes: wasm=${measured.meta.wasmBytes} B (${measured.meta.wasmGzipKib} KiB gz, imports=${measured['export-ui-interop-rollback-parity'].wasmExternalImports}), dirtyCone=${measured['type-sig-propagation'].dirtyConeSyncMs} ms, hexdbQuery=${measured['hexdb-memory-budgets'].hexdbQueryMedianMs} ms`);
-  execFileSync(process.execPath, [
-    path.join(ROOT, 'tools/validation/public-benchmark/gate-e-scorecard.mjs'),
-    '--input',
-    tmpFile,
-    '--format',
-    'table',
-  ], { stdio: 'inherit' });
-  if (!report.passed) process.exit(1);
-} finally {
-  fs.rmSync(tmpFile, { force: true });
+export const REEXEC_EVIDENCE_SCHEMA = 'hex-reexec-summary/v1';
+
+/**
+ * Validates a re-executability summary and returns the Gate E input, or throws.
+ * Evidence binds to the exact clean commit and the exact WASM artifact
+ * (EP-018 / EP-019): a dirty tree, another commit, another WASM build, a
+ * shrunk denominator, or harness errors are refused, never coerced.
+ */
+export function loadReexecEvidence(summary, { headSha, wasmSha256 }) {
+  if (!summary || summary.schema !== REEXEC_EVIDENCE_SCHEMA) throw new Error('reexec-evidence: schema mismatch');
+  if (summary.denominatorFrozen !== true) throw new Error('reexec-evidence: denominator not frozen');
+  const git = summary.provenance?.git;
+  if (!git || git.dirty !== false || typeof git.sha !== 'string') throw new Error('reexec-evidence: not measured on a clean commit');
+  if (git.sha !== headSha) throw new Error(`reexec-evidence: commit ${git.sha} != HEAD ${headSha}`);
+  if (summary.provenance?.wasm?.sha256 !== wasmSha256) throw new Error('reexec-evidence: wasm artifact mismatch');
+  if (!Array.isArray(summary.harnessErrors) || summary.harnessErrors.length !== 0) throw new Error('reexec-evidence: harness errors present');
+  const raw = summary.metrics?.total?.raw;
+  const clean = summary.metrics?.total?.clean;
+  const rate = raw?.wasmReexecRate;
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 1) throw new Error('reexec-evidence: invalid wasmReexecRate');
+  return {
+    humanEvalExecPassRate: rate,
+    meta: {
+      suite: summary.suite,
+      denominator: summary.denominator,
+      commit: git.sha,
+      wasmSha256,
+      rawWasmPass: raw.wasmPass,
+      cleanWasmPass: clean?.wasmPass ?? null,
+      cleanWasmReexecRate: clean?.wasmReexecRate ?? null,
+    },
+  };
+}
+
+function optionValue(args, name) {
+  const i = args.indexOf(name);
+  return i < 0 || i + 1 >= args.length ? null : args[i + 1];
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let reexec = null;
+  const reexecFile = optionValue(args, '--reexec');
+  if (reexecFile) {
+    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout.trim();
+    const wasmSha256 = createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'wasm/hex_engine.wasm'))).digest('hex');
+    reexec = loadReexecEvidence(JSON.parse(fs.readFileSync(reexecFile, 'utf8')), { headSha: head, wasmSha256 });
+  }
+  const measured = await measureAllAxes({ reexec });
+  const tmpFile = path.join(os.tmpdir(), `hex-ida-gate-e-live-${process.pid}.json`);
+  fs.writeFileSync(tmpFile, JSON.stringify(measured, null, 2), 'utf8');
+  try {
+    const report = evaluateGateEScorecard(measured);
+    console.log(`Live Gate E probes: wasm=${measured.meta.wasmBytes} B (${measured.meta.wasmGzipKib} KiB gz, imports=${measured['export-ui-interop-rollback-parity'].wasmExternalImports}), dirtyCone=${measured['type-sig-propagation'].dirtyConeSyncMs} ms, hexdbQuery=${measured['hexdb-memory-budgets'].hexdbQueryMedianMs} ms, reexec=${reexec ? reexec.humanEvalExecPassRate : 'UNMEASURED'}`);
+    try {
+      execFileSync(process.execPath, [
+        path.join(ROOT, 'tools/validation/public-benchmark/gate-e-scorecard.mjs'),
+        '--input',
+        tmpFile,
+        '--format',
+        'table',
+      ], { stdio: 'inherit' });
+    } catch {
+      // The scorecard exits 1 for FAIL / UNMEASURED; its table is already printed.
+    }
+    if (!report.passed) process.exitCode = 1;
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+}
+
+export { measureAllAxes };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }
