@@ -68,6 +68,7 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   for (let i = 0; i < sorted.length; i++) { addrs[i] = sorted[i].addr; kinds[i] = sorted[i].kind; flags[i] = sorted[i].flag; }
   return {
     ...legacy, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
+    funcPrototypes: { ...(legacy?.funcPrototypes || {}), ...(normalized?.funcPrototypes || {}) },
     symbolCount:sorted.length,
     symbolTruth:normalizedInvalid ? truthFallback('normalized-macho-symbol-record-invalid') : (normalized.symbolTruth || truthFallback('normalized-macho-completeness-unreported')),
     __transfer:[addrs.buffer, kinds.buffer, flags.buffer, legacy.funcs?.buffer].filter(Boolean),

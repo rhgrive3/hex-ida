@@ -453,7 +453,7 @@ export function showSearch(app) {
     if (item.category === 'class') {
       sheet.close();
       if (typeof router?.navigate === 'function') {
-        router.navigate('/explorer/types?q=' + encodeURIComponent(item.name));
+        router.navigate('/explorer/classes?q=' + encodeURIComponent(item.name));
         return;
       }
       if (item.addr != null) {
@@ -476,7 +476,7 @@ export function showSearch(app) {
         return;
       }
       if (typeof router?.navigate === 'function') {
-        router.navigate('/explorer/types?q=' + encodeURIComponent(item.className || item.fieldName || item.name));
+        router.navigate('/explorer/classes?q=' + encodeURIComponent(item.className || item.fieldName || item.name));
       }
       return;
     }

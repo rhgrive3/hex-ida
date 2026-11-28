@@ -45,8 +45,17 @@ import {
 
 
 let _productPanelsPromise = null;
+let _classTreePanelPromise = null;
 function productPanels() { return _productPanelsPromise ||= import('../panels.js'); }
-function lazyProductPanel(name) { return (...args) => productPanels().then((module) => module[name](...args)); }
+function lazyProductPanel(name) {
+  return (...args) => productPanels().then((module) => {
+    if (typeof module?.[name] === 'function') return module[name](...args);
+    if (name === 'showClassTree') {
+      return (_classTreePanelPromise ||= import('./panels/class-tree.js')).then((m) => m.showClassTree(...args));
+    }
+    return module[name](...args);
+  });
+}
 const showFileInfo = lazyProductPanel('showFileInfo');
 const showSections = lazyProductPanel('showSections');
 const showStructure = lazyProductPanel('showStructure');
@@ -57,6 +66,11 @@ const showClassTree = (...args) => import('./panels/class-tree.js').then((module
 const showJump = lazyProductPanel('showJump');
 const showSearchPanel = lazyProductPanel('showSearch');
 const showXrefs = lazyProductPanel('showXrefs');
+
+function openClassTreeFromProduct(app) {
+  try { app?._syncAutoReportWasmAnalysis?.(); } catch { /* ignore */ }
+  return showClassTree(app);
+}
 
 const { addrHex, parseAddress, sizeText } = formatMod;
 function isExplicitAddressOrExpr(q) {
@@ -523,17 +537,31 @@ export function buildMissionSection(app, router, { signal = null } = {}) {
     markMounted();
     render();
   };
-  const unsubNotes = app?.notes?.subscribe?.(refresh) || null;
+  let unsubNotes = null;
+  const bindNotesSub = () => {
+    if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
+    unsubNotes = app?.notes?.subscribe?.(refresh) || null;
+  };
+  bindNotesSub();
+  const unsubBookmarks = app?.bookmarks?.subscribe?.(refresh) || null;
+  const onNotesAttached = () => {
+    if (cleaned) return;
+    bindNotesSub();
+    refresh();
+  };
   const doc = globalThis.document;
   const win = globalThis.window;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     doc?.removeEventListener?.('hex:mission', refresh);
+    doc?.removeEventListener?.('hex:notes-attached', onNotesAttached);
     win?.removeEventListener?.('hashchange', refresh);
-    if (typeof unsubNotes === 'function') unsubNotes();
+    if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
+    if (typeof unsubBookmarks === 'function') unsubBookmarks();
   };
   doc?.addEventListener?.('hex:mission', refresh);
+  doc?.addEventListener?.('hex:notes-attached', onNotesAttached);
   win?.addEventListener?.('hashchange', refresh);
   if (signal) {
     if (signal.aborted) cleanup();
@@ -1155,6 +1183,17 @@ async function stringItems(app, query, options) {
 }
 let cachedClassesRef = null;
 let cachedClassEntities = null;
+let classEntitiesWasmRev = 0;
+
+function invalidateClassEntitiesCache() {
+  classEntitiesWasmRev += 1;
+  cachedClassesRef = null;
+  cachedClassEntities = null;
+}
+
+if (typeof globalThis.document?.addEventListener === 'function') {
+  globalThis.document.addEventListener('hex:wasm-analysis-updated', invalidateClassEntitiesCache);
+}
 
 function getClassEntities(app) {
   const classes = app.fields?.classes || app.objcModel?.classes || null;
@@ -1162,6 +1201,12 @@ function getClassEntities(app) {
   const il2cppTypes = app.il2cppModel?.types || app.il2cpp?.types || null;
   const symbols = app.symbols || null;
   const symbolsGen = symbols?.gen ?? null;
+  let cxxRtti = null;
+  let unifiedMeta = null;
+  let objcMethods = null;
+  try { cxxRtti = app.v6Workbench?.getCxxRtti?.() || null; } catch { cxxRtti = null; }
+  try { unifiedMeta = app.v6Workbench?.getUnifiedMetadata?.() || null; } catch { unifiedMeta = null; }
+  try { objcMethods = app.v6Workbench?.getObjcMethods?.() || null; } catch { objcMethods = null; }
   const isJapanese = ja();
 
   if (
@@ -1171,6 +1216,10 @@ function getClassEntities(app) {
     && cachedClassesRef.il2cpp === il2cppTypes
     && cachedClassesRef.symbols === symbols
     && cachedClassesRef.symbolsGen === symbolsGen
+    && cachedClassesRef.cxxRtti === cxxRtti
+    && cachedClassesRef.unifiedMeta === unifiedMeta
+    && cachedClassesRef.objcMethods === objcMethods
+    && cachedClassesRef.wasmRev === classEntitiesWasmRev
     && cachedClassesRef.isJapanese === isJapanese
     && cachedClassEntities
   ) {
@@ -1264,7 +1313,130 @@ function getClassEntities(app) {
     }
   }
 
-  cachedClassesRef = { classes, swift: swiftTypes, il2cpp: il2cppTypes, symbols, symbolsGen, isJapanese };
+  const cxxRttiClasses = Array.isArray(cxxRtti?.classes)
+    ? cxxRtti.classes
+    : (cxxRtti?.classes instanceof Map ? [...cxxRtti.classes.values()] : []);
+  for (const c of cxxRttiClasses) {
+    const name = c?.className || c?.name;
+    if (!name || seen.has('cxx:' + name)) continue;
+    seen.add('cxx:' + name);
+    const metaParts = [text('C++ クラス (RTTI)', 'C++ Class (RTTI)')];
+    const mCount = Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.methodCount) ? c.methodCount : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
+    if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} methods`));
+    const vtableAddr = c?.vtableVa ?? c?.vtable ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
+    if (vtableAddr != null) metaParts.push('vtable ' + addressText(vtableAddr));
+    items.push({
+      name: String(name),
+      normalizedName: String(name).toLowerCase(),
+      kind: 'cxx',
+      methods: mCount,
+      meta: metaParts.join(' · '),
+      addr: vtableAddr,
+    });
+  }
+
+  if (unifiedMeta && typeof unifiedMeta === 'object') {
+    const unifiedCollections = [
+      { list: unifiedMeta.classes, defaultKind: 'cxx' },
+      { list: unifiedMeta.types, defaultKind: 'cxx' },
+      { list: unifiedMeta.objcClasses, defaultKind: 'objc' },
+      { list: unifiedMeta.cxxClasses, defaultKind: 'cxx' },
+      { list: unifiedMeta.swiftTypes, defaultKind: 'swift' },
+    ];
+    for (const col of unifiedCollections) {
+      const list = Array.isArray(col.list)
+        ? col.list
+        : (col.list instanceof Map ? [...col.list.values()] : (col.list && typeof col.list === 'object' ? Object.values(col.list) : []));
+      for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const name = entry.className || entry.name || entry.fullName;
+        if (!name) continue;
+        const rawKind = String(entry.language || entry.runtime || entry.kind || col.defaultKind).toLowerCase();
+        const kind = rawKind.includes('objc') ? 'objc' : rawKind.includes('swift') ? 'swift' : rawKind.includes('il2cpp') ? 'il2cpp' : 'cxx';
+        if (seen.has(kind + ':' + name)) continue;
+        seen.add(kind + ':' + name);
+        const mCount = Array.isArray(entry.methods) ? entry.methods.length : (Number.isFinite(entry.methodCount) ? entry.methodCount : 0);
+        const fCount = Array.isArray(entry.fields) ? entry.fields.length : (Array.isArray(entry.ivars) ? entry.ivars.length : 0);
+        const label = kind === 'objc'
+          ? text('Objective-C クラス', 'Objective-C Class')
+          : kind === 'swift'
+            ? text('Swift 型', 'Swift Type')
+            : kind === 'il2cpp'
+              ? text('IL2CPP 型', 'IL2CPP Type')
+              : text('C++ クラス', 'C++ Class');
+        const metaParts = [label];
+        if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} methods`));
+        if (fCount) metaParts.push(text(`${fCount} フィールド`, `${fCount} fields`));
+        items.push({
+          name: String(name),
+          normalizedName: String(name).toLowerCase(),
+          kind,
+          methods: mCount,
+          ivars: fCount,
+          meta: metaParts.join(' · '),
+          addr: entry.addr ?? entry.address ?? entry.vtableVa ?? entry.vtable ?? null,
+        });
+      }
+    }
+  }
+
+  if (objcMethods) {
+    const byClass = new Map();
+    const rawList = Array.isArray(objcMethods)
+      ? objcMethods
+      : (Array.isArray(objcMethods.methods) ? objcMethods.methods : null);
+    if (rawList) {
+      for (const m of rawList) {
+        const clsName = m?.className || m?.owner || m?.class;
+        if (!clsName) continue;
+        const key = String(clsName);
+        const prev = byClass.get(key) || { count: 0, addr: null };
+        prev.count += 1;
+        if (prev.addr == null && (m?.imp != null || m?.addr != null || m?.address != null)) {
+          prev.addr = m.imp ?? m.addr ?? m.address;
+        }
+        byClass.set(key, prev);
+      }
+    } else if (objcMethods instanceof Map) {
+      for (const [k, v] of objcMethods.entries()) {
+        if (!k) continue;
+        const count = Array.isArray(v) ? v.length : (Number.isFinite(v?.count) ? v.count : 1);
+        byClass.set(String(k), { count, addr: v?.[0]?.imp ?? v?.[0]?.addr ?? v?.addr ?? null });
+      }
+    } else if (objcMethods.byClass instanceof Map) {
+      for (const [k, v] of objcMethods.byClass.entries()) {
+        if (!k) continue;
+        const count = Array.isArray(v) ? v.length : 1;
+        byClass.set(String(k), { count, addr: v?.[0]?.imp ?? v?.[0]?.addr ?? null });
+      }
+    } else if (typeof objcMethods === 'object') {
+      const mapObj = (objcMethods.byClass && typeof objcMethods.byClass === 'object') ? objcMethods.byClass : objcMethods;
+      for (const [k, v] of Object.entries(mapObj)) {
+        if (!k || k === 'methods' || k === 'byClass') continue;
+        const count = Array.isArray(v) ? v.length : (Number.isFinite(v?.count) ? v.count : 0);
+        if (count > 0) byClass.set(String(k), { count, addr: v?.[0]?.imp ?? v?.[0]?.addr ?? v?.addr ?? null });
+      }
+    }
+    for (const [name, info] of byClass.entries()) {
+      if (seen.has('objc:' + name)) continue;
+      seen.add('objc:' + name);
+      const metaParts = [text('Objective-C クラス', 'Objective-C Class')];
+      if (info.count) metaParts.push(text(`${info.count} メソッド`, `${info.count} methods`));
+      items.push({
+        name,
+        normalizedName: name.toLowerCase(),
+        kind: 'objc',
+        methods: info.count,
+        meta: metaParts.join(' · '),
+        addr: info.addr,
+      });
+    }
+  }
+
+  cachedClassesRef = {
+    classes, swift: swiftTypes, il2cpp: il2cppTypes, symbols, symbolsGen,
+    cxxRtti, unifiedMeta, objcMethods, wasmRev: classEntitiesWasmRev, isJapanese,
+  };
   cachedClassEntities = items;
   return items;
 }
@@ -1577,6 +1749,23 @@ function renderExplorer(app, router, route, routeContext = {}) {
     void update();
   };
   controls.append(scopes, searchRow);
+  let classTreeBar = null;
+  let syncClassTreeAction = null;
+  if (scope === 'classes') {
+    classTreeBar = h('div', 'ui-explorer-filter-bar ui-explorer-class-tree-bar');
+    const classTreeBtn = uiButton(text('クラスツリーを開く', 'Open Class Tree'), {
+      cls: 'ui-secondary-action ui-class-tree-btn',
+      onClick: () => requireFile(app, () => openClassTreeFromProduct(app)),
+    });
+    classTreeBar.append(classTreeBtn);
+    syncClassTreeAction = () => {
+      let hasTree = false;
+      try { hasTree = Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { hasTree = false; }
+      classTreeBar.hidden = !hasTree;
+    };
+    syncClassTreeAction();
+    controls.append(classTreeBar);
+  }
   if (scope === 'functions') {
     const filterBar = h('div', 'ui-explorer-filter-bar');
     allChip = uiButton('', {
@@ -1970,6 +2159,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       return;
     }
     if (scope === 'classes') {
+      syncClassTreeAction?.();
       const items = classItems(app, q);
       showRows(items, (item) => listRow({
         title: item.name,
@@ -2044,6 +2234,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
     if (scope === 'functions') { syncFilterChips(); void update(); }
   };
   document.addEventListener('hex:notes-attached', onNotesAttached);
+  const onWasmAnalysisUpdated = () => {
+    if (disposed) return;
+    invalidateClassEntitiesCache();
+    syncClassTreeAction?.();
+    if (scope === 'classes' || scope === 'functions') void update();
+  };
+  document.addEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
   const isSymbolReactiveScope = scope === 'functions' || scope === 'classes' || scope === 'data' || scope === 'external';
   const unsubStore = isSymbolReactiveScope ? (app.store?.subscribe?.((_state, patch) => {
     if (disposed || !patch) return;
@@ -2070,6 +2267,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
     dispose: () => {
       disposed = true;
       document.removeEventListener('hex:notes-attached', onNotesAttached);
+      document.removeEventListener('hex:wasm-analysis-updated', onWasmAnalysisUpdated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
       if (typeof unsubStore === 'function') unsubStore();
@@ -2327,7 +2525,17 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
   const bindNotesSub = () => {
     if (typeof unsubNotes === 'function') { unsubNotes(); unsubNotes = null; }
-    unsubNotes = app.notes?.subscribe?.(() => syncLiveName(false)) || null;
+    unsubNotes = app.notes?.subscribe?.((ev) => {
+      const force = Boolean(
+        ev?.remote
+        || ev?.kind === 'remote-sync'
+        || ev?.kind === 'comment'
+        || ev?.kind === 'var'
+        || ev?.kind === 'type'
+        || ev?.kind === 'struct'
+      );
+      syncLiveName(force);
+    }) || null;
   };
   bindNotesSub();
   const onNotesAttached = () => { if (!disposed) { bindNotesSub(); syncLiveName(false); } };
@@ -2504,6 +2712,70 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     facts.body.append(listRow({ title: text('アドレス', 'Address'), meta: addressText(addr), mono: true }));
     facts.body.append(listRow({ title: text('アーキテクチャ', 'Architecture'), meta: architectureOf(app) }));
     grid.append(facts.root);
+
+    let enrichment = null;
+    try { enrichment = app.v6Workbench?.getFunctionEnrichment?.(addr) ?? null; } catch { enrichment = null; }
+    const cxxOwner = enrichment?.cxxClass?.primaryOwner || enrichment?.cxxClass?.className || enrichment?.cxxClass?.name || null;
+    const semObj = enrichment?.semanticName || null;
+    const semRole = semObj
+      ? text(
+          semObj.labelJa || semObj.nameEn || semObj.naming?.labelJa || semObj.naming?.nameEn || '',
+          semObj.nameEn || semObj.labelJa || semObj.naming?.nameEn || semObj.naming?.labelJa || '',
+        )
+      : '';
+    const virtualFolder = typeof enrichment?.virtualFolderPath === 'string' && enrichment.virtualFolderPath
+      ? enrichment.virtualFolderPath
+      : null;
+    const targetClassName = cxxOwner || ownerFact.unique?.className || null;
+    let classFields = [];
+    if (targetClassName) {
+      try {
+        const rawLayout = app.v6Workbench?.getClassFields?.(targetClassName);
+        if (Array.isArray(rawLayout)) classFields = rawLayout;
+        else if (Array.isArray(rawLayout?.fields)) classFields = rawLayout.fields;
+      } catch { classFields = []; }
+    }
+    if (cxxOwner || semRole || virtualFolder || classFields.length) {
+      const recoveredCard = card(text('復元された構造・役割', 'Recovered structure & role'));
+      if (cxxOwner) {
+        recoveredCard.body.append(listRow({
+          title: text('所属クラス', 'Owner class'),
+          meta: String(cxxOwner),
+          mono: true,
+        }));
+      }
+      if (semRole) {
+        recoveredCard.body.append(listRow({
+          title: text('役割推定', 'Inferred role'),
+          meta: String(semRole),
+        }));
+      }
+      if (virtualFolder) {
+        recoveredCard.body.append(listRow({
+          title: text('仮想フォルダ', 'Virtual folder'),
+          meta: String(virtualFolder),
+          mono: true,
+        }));
+      }
+      if (classFields.length) {
+        const fieldSummary = classFields.slice(0, 6).map((f) => {
+          const parts = [];
+          if (f?.offset != null) {
+            try { parts.push('+0x' + BigInt(f.offset).toString(16)); } catch { parts.push(String(f.offset)); }
+          }
+          if (f?.name || f?.fieldName) parts.push(String(f.name || f.fieldName));
+          if (f?.type || f?.typeName || f?.inferredType) parts.push(`(${f.type || f.typeName || f.inferredType})`);
+          return parts.join(' ').trim();
+        }).filter(Boolean).join(', ');
+        recoveredCard.body.append(listRow({
+          title: text(`推定フィールド (${classFields.length} 件)`, `Inferred fields (${classFields.length})`),
+          subtitle: fieldSummary || text(`${targetClassName} のフィールド`, `Fields on ${targetClassName}`),
+          meta: String(targetClassName),
+          mono: true,
+        }));
+      }
+      grid.append(recoveredCard.root);
+    }
     const next = card(text('次に見る', 'Next steps'));
     for (const [dest, label] of [
       ['/function/' + addr.toString() + '/pseudocode', text('疑似Cで読む', 'Read pseudocode')],
@@ -2614,11 +2886,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.replaceChildren(emptyState(text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'), text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.')));
       return;
     }
+    const sliceInfo = app.currentSlice?.()?.info || null;
     const out = decompile(res.model, {
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
       symbolFor: (a) => app.symbols?.nameAt?.(a) || null,
       notes: app.notes,
+      relocations: sliceInfo?.relocations || [],
+      isRelocatableObject: sliceInfo?.filetype === 1,
     });
     const toolbar = h('div', 'ui-code-toolbar');
     const code = h('pre', 'ui-pseudocode mono');
@@ -2645,8 +2920,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const calleeOpts = {
       resolveCallee: (name) => symbolAddress(app, name),
       onOpenCallee: (targetAddr) => router.navigate('/function/' + BigInt(targetAddr).toString() + '/pseudocode'),
-      onOpenAddress: (targetAddr) => router.navigate('/code/' + BigInt(targetAddr).toString()),
+      onOpenAddress: (targetAddr) => {
+        setSyncAddress(app, addr, targetAddr);
+        router.navigate('/code/' + BigInt(targetAddr).toString());
+      },
     };
+    const syncedAddr = syncAddressFor(app, addr);
+    const outLineAddrs = Array.isArray(out?.lineAddrs)
+      ? out.lineAddrs
+      : (Array.isArray(out?.lines) ? out.lines.map((l) => (l && typeof l === 'object' ? (l.addr ?? l.address ?? null) : null)) : null);
     if (prelude > 0) code.classList.add('fold-prelude');
     for (let index = 0; index < rawLines.length; index++) {
       const lineText = rawLines[index];
@@ -2655,6 +2937,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const isSig = index === sigIdx;
       if (isSig) rowClasses.push('is-sig');
       const row = h('span', rowClasses.join(' '));
+      const rawLineAddr = outLineAddrs ? outLineAddrs[index] : null;
+      const lineAddr = safeBigInt(rawLineAddr);
+      if (lineAddr != null) {
+        row.dataset.addr = lineAddr.toString();
+        if (syncedAddr != null && lineAddr === syncedAddr) {
+          row.classList.add('selected');
+          row.setAttribute('aria-current', 'true');
+        }
+      }
+      row.addEventListener('click', () => {
+        const target = lineAddr ?? addr;
+        setSyncAddress(app, addr, target);
+      });
       if (highlightSet.has(index)) {
         applyGoalLineHighlight(row, index);
         if (!firstGoalHighlight) firstGoalHighlight = row;
@@ -2688,7 +2983,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
     findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
-    const asmBtn = uiButton(text('アセンブリへ', 'Assembly'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/code/' + selectedPseudocodeAddress().toString()) });
+    const asmBtn = uiButton(text('アセンブリへ', 'Assembly'), {
+      cls: 'ui-secondary-action',
+      onClick: () => {
+        const sel = selectedPseudocodeAddress();
+        setSyncAddress(app, addr, sel);
+        router.navigate('/code/' + sel.toString());
+      },
+    });
     asmBtn.title = text('アセンブリへ切り替え (Space)', 'Switch to assembly (Space)');
     toolbar.append(
       uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(code.textContent, text('疑似C', 'Pseudocode')) }),
@@ -2710,6 +3012,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       });
       toolbar.append(toggle);
     }
+    markMission(app, 'read-pseudo');
     const goalBanner = goalSummary ? buildGoalBanner(goalSummary, highlightLines, firstGoalHighlight) : null;
     content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
@@ -3004,7 +3307,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       title: String(node.label || node.title || node.id || `Block ${index + 1}`),
       subtitle: node.addr != null ? addressText(node.addr) : '',
       // Same destination as tapping the block in the graph.
-      onClick: node.addr != null ? () => router.navigate('/code/' + BigInt(node.addr).toString()) : null,
+      onClick: node.addr != null ? () => { setSyncAddress(app, addr, node.addr); router.navigate('/code/' + BigInt(node.addr).toString()); } : null,
     })));
     list.append(rows);
     mode.append(graphHost, graphLegend('cfg'), list);
@@ -3114,6 +3417,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               lines: blockLinesOf(b),
               kind,
               addr: nodeAddr,
+              end: b?.endAddr ?? b?.end ?? null,
               onTap: nodeAddr != null ? () => { setSyncAddress(app, addr, nodeAddr); router.navigate('/code/' + nodeAddr.toString()); } : null,
             };
           });
@@ -3165,7 +3469,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           nodes.forEach((node, index) => rows.append(listRow({
             title: String(node.title || node.label || node.id || `Block ${index + 1}`),
             subtitle: node.addr != null ? addressText(node.addr) : '',
-            onClick: node.addr != null ? () => router.navigate('/code/' + BigInt(node.addr).toString()) : null,
+            onClick: node.addr != null ? () => { setSyncAddress(app, addr, node.addr); router.navigate('/code/' + BigInt(node.addr).toString()); } : null,
           })));
           list.append(rows);
           mode.append(graphHost, graphLegend('cfg'), list);
@@ -3211,7 +3515,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         onClick: () => requireFile(app, () => showXrefs(app, addr)),
       }));
       const origin = card(text('どこから来る？', 'Where it comes from'));
-      const { paths, complete } = findEntryPaths(app.program, (a) => app.symbols?.nameAt?.(a) || null, addr);
+      const nameOf = (a) => {
+        const sym = app.symbols?.nameAt?.(a);
+        if (sym) return sym;
+        try {
+          const enr = app.v6Workbench?.getFunctionEnrichment?.(a);
+          if (enr?.displayName) return enr.displayName;
+          const sem = enr?.semanticName || app.v6Workbench?.getSemanticName?.(a);
+          const semName = sem?.nameEn || sem?.labelJa || sem?.naming?.nameEn || sem?.naming?.labelJa || null;
+          if (semName) return semName;
+        } catch { /* ignore */ }
+        return null;
+      };
+      const { paths, complete } = findEntryPaths(app.program, nameOf, addr);
       if (!paths.length) {
         origin.body.append(h('p', 'ui-sub', text('入口までの道は見つかりませんでした。', 'No path from a known entry point.')));
       } else {
@@ -3456,7 +3772,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         try {
           const snap = await app.analysisQueries.snapshot({ signal: ioSignal });
           const dec = await app.analysisQueries.decompile(snap, addr, { signal: ioSignal });
-          arity = arityFromPseudocode(dec?.value?.pseudocode ?? dec?.value?.code ?? '');
+          const decSource = dec?.value?.pseudocode
+            ?? dec?.value?.code
+            ?? dec?.value?.text
+            ?? (Array.isArray(dec?.value?.lines) ? dec.value.lines.map((l) => (typeof l === 'string' ? l : (l?.text ?? ''))).join('\n') : '');
+          arity = arityFromPseudocode(decSource);
         } catch (err) { if (ioSignal.aborted) return; }
         const { rows } = await probeFunction(app, addr, { trace: traceAppFunction, arity, signal: ioSignal });
         if (!viewCurrent() || ioSignal.aborted) return;
@@ -3501,6 +3821,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (!viewCurrent() || routeSignal.aborted) return;
     if (tab === 'pseudocode') {
       void renderPseudocodeTab().catch(() => {});
+    } else if (tab === 'calls') {
+      void renderCalls().catch(() => {});
+    } else if (tab === 'flow') {
+      void renderFlowTab().catch(() => {});
     } else if (tab === 'evidence') {
       void renderEvidenceTab().catch(() => {});
     } else if (tab === 'overview' || !tab) {
@@ -4426,10 +4750,15 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
     const raw = input.value.trim();
     const intent = classifyOmnibox(raw);
     if (intent.kind === 'ai') { hideResults(); return; }
+    const classTreeCommand = { id: 'classtree', ja: 'クラスツリーを開く', en: 'Open class tree', match: /^(class-?tree|tree|クラスツリー|ツリー)$/i };
+    const hasVirtualTree = () => {
+      try { return Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { return false; }
+    };
     if (intent.kind === 'command') {
       const cq = String(intent.value || '').trim().toLowerCase();
       const cmdItems = [];
-      for (const cmd of COMMANDS) {
+      const availableCommands = hasVirtualTree() ? [...COMMANDS, classTreeCommand] : COMMANDS;
+      for (const cmd of availableCommands) {
         if (!cq
           || cmd.id.toLowerCase().includes(cq)
           || cmd.ja.toLowerCase().includes(cq)
@@ -4605,7 +4934,9 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
   document.addEventListener('pointerdown', onDocPointerDown);
 
   const runCommand = (intent) => {
-    switch (intent.command) {
+    const cmdId = intent.command || (/^(class-?tree|tree|クラスツリー|ツリー)$/i.test(String(intent.value || '').trim()) ? 'classtree' : null);
+    switch (cmdId) {
+      case 'classtree': requireFile(app, () => openClassTreeFromProduct(app)); return true;
       case 'code': router.navigate('/code'); return true;
       case 'explorer': router.navigate('/explorer/functions'); return true;
       case 'results': router.navigate('/results'); return true;
@@ -4970,11 +5301,32 @@ export function installProductUI(app) {
       };
     },
   });
+  const saveErrorBadge = h('span', 'ui-chrome-save-error status-save-error');
+  saveErrorBadge.setAttribute('role', 'status');
+  saveErrorBadge.setAttribute('aria-live', 'polite');
+  saveErrorBadge.hidden = true;
+  const syncSaveErrorBadge = () => {
+    const err = app.store?.get?.('saveError');
+    if (err) {
+      const msg = typeof err === 'string'
+        ? err
+        : (typeof err?.message === 'string' && err.message ? err.message : text('自動保存に失敗しました', 'Autosave failed'));
+      saveErrorBadge.textContent = text('保存失敗', 'Save failed');
+      saveErrorBadge.title = msg;
+      saveErrorBadge.hidden = false;
+    } else {
+      saveErrorBadge.textContent = '';
+      saveErrorBadge.title = '';
+      saveErrorBadge.hidden = true;
+    }
+  };
   const unsubDeltaStore = app.store?.subscribe?.((_state, patch) => {
     if (!patch || 'deltaRestored' in patch || 'fileInfo' in patch) syncDeltaStrip();
     if (!patch || 'fileInfo' in patch || 'symbolsReady' in patch || 'symbolsGen' in patch) syncLandingCard();
+    if (!patch || 'saveError' in patch) syncSaveErrorBadge();
   }) || null;
   syncDeltaStrip();
+  syncSaveErrorBadge();
 
   let assistant = null;
   const originalSelectSlice = typeof app.selectSlice === 'function' ? app.selectSlice.bind(app) : null;
@@ -5019,7 +5371,10 @@ export function installProductUI(app) {
   const commandCenter = installCommandCenter(app, router, actions, chrome, () => assistant);
   const more = uiButton('•••', { cls: 'ui-more-button', ariaLabel: text('その他', 'More'), onClick: (event) => {
     const r = event.currentTarget.getBoundingClientRect();
+    let hasVirtualTree = false;
+    try { hasVirtualTree = Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { hasVirtualTree = false; }
     menu([
+      ...(hasVirtualTree ? [{ label: text('クラスツリー', 'Class Tree'), action: () => requireFile(app, () => openClassTreeFromProduct(app)) }] : []),
       { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app)) },
       { label: text('レポートを書き出す (HTML)', 'Export report (HTML)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'html')) },
       { label: text('レポートを書き出す (Markdown)', 'Export report (Markdown)'), action: () => requireFile(app, () => exportReportFromProduct(app, 'md')) },
@@ -5033,7 +5388,7 @@ export function installProductUI(app) {
       { label: text('高度な機能', 'Advanced / Lab'), action: () => router.navigate('/advanced') },
     ], r.left + r.width / 2, r.bottom + 4);
   } });
-  chrome.append(more);
+  chrome.append(saveErrorBadge, more);
 
   for (const item of PRIMARY_NAV) {
     const navLabel = !ja() && item.labelEn ? item.labelEn : item.label;
@@ -5280,7 +5635,11 @@ export function installProductUI(app) {
       });
     }
   };
-  document.addEventListener('keydown', shortcut, true);
+  const captureShortcut = (event) => {
+    if (isFileLoading(app)) { event.preventDefault(); return; }
+    shortcut(event);
+  };
+  document.addEventListener('keydown', captureShortcut, true);
 
   uiRoot()?.classList.add('product-ui-ready');
   router.start();
@@ -5314,6 +5673,7 @@ export function installProductUI(app) {
     deltaResetBtn.textContent = text('リセット', 'Reset');
     deltaDismissBtn.setAttribute('aria-label', text('閉じる', 'Dismiss'));
     syncDeltaStrip();
+    syncSaveErrorBadge();
     more.setAttribute('aria-label', text('その他', 'More'));
     for (const item of PRIMARY_NAV) {
       const btn = nav.querySelector(`[data-route-id="${item.routeId}"]`);
@@ -5335,7 +5695,7 @@ export function installProductUI(app) {
 
   const destroy = () => {
     router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
-    document.removeEventListener('keydown', shortcut, true);
+    document.removeEventListener('keydown', captureShortcut, true);
     app?.v6?.closeActivePopover?.();
     document.removeEventListener('hex:file-opened', onFileOpened);
     document.removeEventListener('hex:language-changed', onLanguageChanged);
