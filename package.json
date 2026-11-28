@@ -69,7 +69,7 @@
     "browser": "node tests/browser.mjs",
     "ui:test": "node tests/format-mnemonic-class.test.mjs && node tests/arm64-presentation-compat.mjs && node tests/panels-compat-surface.mjs && node tests/ux.mjs && node tests/ui/routes.mjs && node tests/ui/issue-5481-call-graph-self-edge-dedupe.test.mjs && node tests/ui/next-views.mjs && node tests/ui/integration-hardening.mjs",
     "ui:routes": "node tests/ui/routes.mjs",
-    "ui:browser": "node tests/ui/browser.mjs && node tests/ui/project-settings-import.browser.mjs && node tests/ui/analysis-navigation.mjs && node tests/ui/mobile-state.mjs && node tests/ui/accessibility.mjs && npm run ai:browser",
+    "ui:browser": "node tests/ui/pseudocode-layout.browser.mjs && node tests/ui/browser.mjs && node tests/ui/project-settings-import.browser.mjs && node tests/ui/analysis-navigation.mjs && node tests/ui/mobile-state.mjs && node tests/ui/accessibility.mjs && npm run ai:browser",
     "ui:mobile": "node tests/ui/mobile-state.mjs",
     "sandbox": "node tests/sandbox.mjs && node --test tests/sandbox-rpc-key-budget.test.mjs tests/issue-8668-sandbox-binary-transport-budget.test.mjs tests/issue-8694-frame-public-output-backing-budget.test.mjs",
     "tools": "node tests/tools.mjs",
