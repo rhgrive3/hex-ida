@@ -60,6 +60,9 @@ export class ToolRegistry {
     if (this.evidenceStore?.setObservationStore) this.evidenceStore.setObservationStore(this.observationStore);
     this.tools = new Map();
     this.accounting = { calls: 0, cost: 0, elapsedMs: 0, failures: 0, cacheHits: 0 };
+    // Signal of the tool call currently executing (read by scoped tools as a
+    // fallback); always restored when that call settles, including on timeout.
+    this.executionSignal = null;
   }
 
   register(definition) {
@@ -107,6 +110,8 @@ export class ToolRegistry {
     const scopeBoundary = scopeBoundaryFor(scope, args, options, this.context);
     const timeoutMs = resolveToolTimeout(tool, options);
     const execution = createExecutionSignal(options.signal, timeoutMs);
+    const previousExecutionSignal = this.executionSignal;
+    this.executionSignal = execution.signal;
     try {
       assertSchema(args, tool.inputSchema, "invalid_tool_call");
       this.assertScope(tool, args, scope);
@@ -199,6 +204,7 @@ export class ToolRegistry {
       }
       throw new AIError("tool_failed", `${name} failed: ${message}`);
     } finally {
+      this.executionSignal = previousExecutionSignal;
       execution.dispose();
     }
   }

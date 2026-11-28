@@ -238,6 +238,9 @@ function isPreludeLine(line, hasSigAhead) {
   const text = lineTextOf(line).trim();
   if (!text) return hasSigAhead;
   if (/^(\/\*.*\*\/|\/\/|#(?:if|ifdef|ifndef|elif|else|endif|pragma|include|define)\b)/.test(text)) return true;
+  // A helper definition header (`static T sub_x(...)` without `;`) starts real
+  // code; folding it would leave its body's `{` orphaned on screen.
+  if (/^(?:static|extern)\b/.test(text) && !/;\s*$/.test(text) && /\)\s*\{?\s*$/.test(text)) return false;
   if (/^(?:typedef|static|extern)\b/.test(text) && (hasSigAhead || /;\s*$/.test(text))) return true;
   if (hasSigAhead && /;\s*$/.test(text) && !text.includes('{') && !text.includes('}')) return true;
   return false;
@@ -443,8 +446,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const controls = h('div', 'ui-code-toolbar');
   const input = h('input', 'mono');
   input.type = 'text';
-  input.placeholder = '0x…';
-  input.setAttribute('aria-label', text('対応する命令アドレス', 'Instruction address'));
+  input.placeholder = text('命令アドレス 0x…', 'Instruction 0x…');
+  input.setAttribute('aria-label', text('命令アドレスから疑似Cの行を探す', 'Find the pseudocode line for an instruction address'));
+  input.classList.add('ui-addr-lookup');
   const rows = [];
   let action = 0;
   const label = value => {
@@ -631,7 +635,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (visibleNearest >= 0) return visibleNearest;
     return hiddenExact >= 0 ? hiddenExact : hiddenNearest;
   };
-  const find = uiButton(text('命令 → 疑似C', 'Instruction → pseudocode'), { cls:'ui-secondary-action', onClick:() => {
+  const find = uiButton(text('行へ', 'Go to line'), { cls:'ui-secondary-action ui-addr-lookup-go', ariaLabel:text('命令アドレスの行へ移動', 'Go to the line for this instruction address'), onClick:() => {
     const address = parseAddress(input.value);
     if (address == null || address < 0n) {
       action++;
@@ -666,7 +670,41 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (extra) controls.append(extra);
     }
   }
-  controls.append(input, find);
+  /* Secondary tools live in one "More" menu so the toolbar stays a single
+     short row on phones and iPad mini: display toggles (wrap, Clean View,
+     type definitions) and the instruction-address → line lookup. The Find bar
+     also accepts an address, so the lookup is never the only way in. */
+  const viewMenu = h('div', 'ui-view-menu');
+  const viewMenuButton = uiButton(text('その他 ▾', 'More ▾'), { cls:'ui-secondary-action ui-view-menu-toggle', ariaLabel:text('表示の切り替えと行への移動', 'Display options and go to line') });
+  viewMenuButton.setAttribute('aria-haspopup', 'true');
+  viewMenuButton.setAttribute('aria-expanded', 'false');
+  const viewMenuPanel = h('div', 'ui-view-menu-panel');
+  viewMenuPanel.hidden = true;
+  viewMenuPanel.setAttribute('role', 'group');
+  viewMenuPanel.setAttribute('aria-label', text('表示の切り替え', 'Display options'));
+  const setViewMenuOpen = (open) => {
+    viewMenuPanel.hidden = !open;
+    viewMenuButton.setAttribute('aria-expanded', String(open));
+  };
+  viewMenuButton.addEventListener('click', () => setViewMenuOpen(viewMenuPanel.hidden));
+  viewMenu.addEventListener?.('keydown', (event) => {
+    if (event.key === 'Escape' && !viewMenuPanel.hidden) { event.preventDefault?.(); setViewMenuOpen(false); viewMenuButton.focus?.(); }
+  });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const onOutside = (event) => {
+      if (viewMenuPanel.hidden || !viewMenu.isConnected) return;
+      if (event?.target && typeof viewMenu.contains === 'function' && viewMenu.contains(event.target)) return;
+      setViewMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onOutside, true);
+    options.signal?.addEventListener?.('abort', () => document.removeEventListener('pointerdown', onOutside, true), { once:true });
+  }
+  viewMenu.append(viewMenuButton, viewMenuPanel);
+  const lookupRow = h('div', 'ui-view-menu-lookup');
+  lookupRow.append(input, find);
+  viewMenuPanel.append(lookupRow);
+  const addViewToggle = (node) => { if (node) { node.classList.add('ui-view-toggle'); viewMenuPanel.append(node); } };
+  if (Array.isArray(options.viewToggles)) for (const node of options.viewToggles) addViewToggle(node);
 
   let tokenHighlight = null;
   const tokNav = h('span', 'ui-tok-nav');
@@ -705,7 +743,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         toggle.setAttribute('aria-pressed', String(shown));
         toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${prelude} 行）`, `Show type definitions (${prelude} lines)`);
       } });
-      controls.append(toggle);
+      addViewToggle(toggle);
     }
     const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
       cls: 'ui-secondary-action',
@@ -716,7 +754,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         renderActiveLines();
       },
     });
-    controls.append(cleanToggle);
+    addViewToggle(cleanToggle);
 
     const fnComment = typeof options.functionComment === 'string' ? options.functionComment.trim() : '';
     const makeCommentRow = () => {
@@ -838,6 +876,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     ? text('行を選ぶと元の命令を表示します。命令アドレスから逆引きもできます。', 'Select a line to inspect its instructions, or look up an instruction address.')
     : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.') + ` (${navigation.reason})`
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.') + ` (${navigation.reason})`;
+  controls.append(viewMenu);
   root.append(controls, code, status, details, history);
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     let initAddr = null;
@@ -857,5 +896,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
     navigation,
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
+    addressLookup: Object.freeze({ input, button:find }),
+    /** Select the line(s) for an instruction address; false when unavailable. */
+    lookupAddress: (address) => {
+      if (find.disabled) return false;
+      let big = null;
+      try { big = typeof address === 'bigint' ? address : BigInt(address); } catch { big = null; }
+      if (big == null || big < 0n) return false;
+      input.value = addrHex(big);
+      find.click();
+      return true;
+    },
   });
 }

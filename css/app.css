@@ -1805,6 +1805,13 @@ body.is-file-loading #overlays {
 .integrity-banner[hidden] {
   display: none;
 }
+.integrity-banner { padding-block: 4px; }
+.integrity-banner-body {
+  flex: 1 1 auto; min-width: 0; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.integrity-banner.expanded .integrity-banner-body { white-space: normal; }
+.integrity-banner-close { flex: none; min-width: 32px; min-height: 32px; }
 @media (prefers-color-scheme: dark) {
   .integrity-banner {
     background: #3b2806;
