@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 const source = readFileSync(new URL('../js/ui/panels/function-analysis.js', import.meta.url), 'utf8');
 assert.doesNotMatch(source, /app(?:\?\.)?\.symbols/,
   'first-party function summary must not bypass AnalysisQueryAPI through SymbolIndex');
-assert.match(source, /api\.function\(snapshot, functionId\)/,
+assert.match(source, /api\.function\(snapshot, functionId(?:\s*,\s*options)?\)/,
   'function summary must resolve the containing function through the typed QueryAPI');
 assert.match(source, /value\.startAddress/,
   'function summary must use the canonical returned function identity');
