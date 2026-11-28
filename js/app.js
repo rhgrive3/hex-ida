@@ -823,6 +823,19 @@ export class App {
       const detail = doc.createElement('span');
       detail.textContent = bannerDetail;
       body.append(title, ' — ', detail);
+      // One line by default (it used to take ~100px on phones); tap to read all.
+      body.setAttribute('role', 'button');
+      body.tabIndex = 0;
+      body.setAttribute('aria-expanded', 'false');
+      const toggleExpanded = () => {
+        const expanded = !banner.classList.contains('expanded');
+        banner.classList.toggle('expanded', expanded);
+        body.setAttribute('aria-expanded', String(expanded));
+      };
+      body.addEventListener('click', toggleExpanded);
+      body.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault?.(); toggleExpanded(); }
+      });
       const closeBtn = doc.createElement('button');
       closeBtn.type = 'button';
       closeBtn.className = 'integrity-banner-close';

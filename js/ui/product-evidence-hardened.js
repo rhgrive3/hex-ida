@@ -1,5 +1,5 @@
 import { FUNCTION_TABS } from './registry.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs } from './primitives.js';
 import { addrHex } from '../format.js';
 import { uiRoot } from '../ui-root.js';
 
@@ -119,7 +119,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     subtitle:addressText(address),
   });
   const tabbar = tabs(FUNCTION_TABS, 'evidence', (next) => router.navigate(`/function/${address.toString()}/${next}`), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
-  s.body.append(tabbar);
+  placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('根拠を集めています…', 'Collecting evidence…')));
   s.body.append(content);

@@ -12,6 +12,7 @@ import {
   wasmDecompileArm64Function,
   wasmDecompileX86_64Function,
 } from './core/hex-engine-bridge.js';
+import { recordWasmCall } from './core/wasm-telemetry.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
@@ -297,11 +298,23 @@ function tryWasmDecompile(model, opts) {
   };
 }
 
+// Final-result engine provenance (telemetry only, never published in the DTO):
+// `decompile_result_wasm` counts results produced by the unified WASM engine,
+// `decompile_result:js` / `decompile_result:canonical` count the other routes.
+// Nested helper decompiles inside the WASM bridge never touch these counters,
+// so measurement harnesses can attribute each top-level result exactly.
 export function decompile(model, opts = {}) {
   const canonical = canonicalSnapshot(model);
-  if (canonical) return canonical;
+  if (canonical) {
+    recordFallback('decompile_result:canonical');
+    return canonical;
+  }
   const wasmRes = tryWasmDecompile(model, opts);
-  if (wasmRes) return wasmRes;
+  if (wasmRes) {
+    recordWasmCall('decompile_result_wasm');
+    return wasmRes;
+  }
+  recordFallback('decompile_result:js');
   if (getEngineMode(opts) === 'js') {
     const prevMode = globalThis.__HEX_ENGINE_MODE__;
     globalThis.__HEX_ENGINE_MODE__ = 'js';

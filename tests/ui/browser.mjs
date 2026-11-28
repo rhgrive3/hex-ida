@@ -453,6 +453,13 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
         }));
         check(`${browserName}/${viewportName}: function/${tab} has a distinct browser title`, (await page.title()).includes(' — ' + (await page.locator('[data-screen="function"] [role="tab"][aria-selected="true"]').innerText()) + ' — Hex'));
         if (tab === 'pseudocode') {
+          // The code must start in the upper part of the screen, not under a
+          // tall stack of headers (phones, iPad mini, landscape).
+          const codeTop = await page.locator('.ui-pseudocode').evaluate((el) => el.getBoundingClientRect().top / innerHeight);
+          check(`${browserName}/${viewportName}: pseudocode starts in the upper part of the screen`, codeTop <= (height <= 480 ? 0.45 : 0.32), codeTop.toFixed(2));
+          const toolbarRows = await page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first().evaluate((bar) => new Set([...bar.children].filter((c) => c.getBoundingClientRect().height > 0).map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.top + r.height / 2) / 24); })).size);
+          check(`${browserName}/${viewportName}: pseudocode toolbar is a single row`, toolbarRows === 1, String(toolbarRows));
+          await page.getByRole('button', { name: /^(表示の切り替えと行への移動|Display options and go to line)$/ }).click();
           const wrap = page.getByRole('button', { name: /^(折り返し|Wrap)$/ });
           await wrap.waitFor();
           check(`${browserName}/${viewportName}: wrap starts as an unpressed toggle`, await wrap.getAttribute('aria-pressed') === 'false');

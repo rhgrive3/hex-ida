@@ -294,7 +294,7 @@ test('Req 1: class-tree.js navigates to /function/<addr>/overview via Product UI
     const funcBtn = panel.rootEl.querySelector('.class-tree-func-btn');
     assert.ok(funcBtn, 'function row must render inside expanded folder');
     funcBtn.click();
-    assert.deepEqual(navigatedRoutes, [`/function/${0x10004000n.toString()}/overview`]);
+    assert.deepEqual(navigatedRoutes, [`/function/${0x10004000n.toString()}/pseudocode`]);
     panel.close();
     await new Promise((r) => setTimeout(r, 260));
   } finally {
@@ -307,7 +307,7 @@ test('Req 1: class-tree.js navigates to /function/<addr>/overview via Product UI
 });
 
 test('Req 1: product-base.js wires lazyProductPanel(showClassTree), Explorer classes button, and command menu with _syncAutoReportWasmAnalysis', () => {
-  assert.match(productBaseSrc, /const showClassTree = lazyProductPanel\('showClassTree'\);/);
+  assert.match(productBaseSrc, /const showClassTree = \(\.\.\.args\) => import\('\.\/panels\/class-tree\.js'\)/);
   assert.match(productBaseSrc, /app\?\._syncAutoReportWasmAnalysis\?\.\(\)/);
   assert.match(productBaseSrc, /ui-explorer-class-tree-bar/);
   assert.match(productBaseSrc, /ui-class-tree-btn/);
