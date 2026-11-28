@@ -788,7 +788,7 @@ export class App {
   }
 
   _renderIntegrityBanner(info, slice = null) {
-    const banner = this.dom?.integrityBanner || (typeof document !== 'undefined' ? document.getElementById('integrity-banner') : null);
+    const banner = this.dom?.integrityBanner || (typeof document !== 'undefined' ? document.getElementById?.('integrity-banner') : null);
     if (!banner) return;
     const truncated = Boolean(info?.truncated || slice?.info?.truncated || slice?.truncated);
     const warnings = [];
@@ -2834,7 +2834,8 @@ export class App {
     const sampleOpen = !!(opts && opts.sample);
     const restoredOpen = !!(opts && opts.restored);
     this.workspace?.autosave({ immediate: true });
-    const openSeq = ++this._openSequence;
+    this._openSequence = (this._openSequence || 0) + 1;
+    const openSeq = this._openSequence;
     let info;
     let sliceIndex = -1;
     let resolvedOpenEpoch;
