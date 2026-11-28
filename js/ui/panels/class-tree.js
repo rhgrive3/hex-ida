@@ -6,7 +6,8 @@
  * - Semantic naming enrichment via `app?.v6Workbench?.getSemanticName?.(addr)`
  * - Safe navigation via `app?.goToAddress?.(addr, { announce: true })`
  * - Zero `innerHTML` usage (XSS-safe for C++ template names containing `<`, `>`, `&`)
- * - Sharp `border-radius: 0` visual styling and touch-friendly targets for iPad/mobile
+ * - Visual styling lives in css/components.css (`.class-tree-*`, app design tokens);
+ *   only per-row depth indentation and show/hide are set inline.
  */
 
 import { Sheet, el, button, noteBox } from '../../ui.js';
@@ -25,10 +26,13 @@ function showCodeRoute() {
   }
 }
 
+// Visual styles live in css/components.css. Only layout state that depends on
+// runtime data (tree depth indentation) is applied inline.
+const INLINE_STYLE_KEYS = new Set(['padding']);
 function setStyles(node, styles) {
   if (!node || !node.style || !styles) return;
   for (const [k, v] of Object.entries(styles)) {
-    node.style[k] = v;
+    if (INLINE_STYLE_KEYS.has(k)) node.style[k] = v;
   }
 }
 
@@ -106,7 +110,6 @@ function createBadge(text, extraClass = '') {
   const badge = el('span', extraClass ? `class-tree-badge ${extraClass}` : 'class-tree-badge', text);
   setStyles(badge, {
     display: 'inline-block',
-    padding: '1px 6px',
     marginLeft: '6px',
     fontSize: '11px',
     lineHeight: '1.4',
@@ -121,6 +124,17 @@ function createBadge(text, extraClass = '') {
 function navigateToAddress(app, sheet, addr) {
   if (addr == null) return false;
   sheet?.close?.();
+  // A tree entry is a function: open its workspace (last-used tab, else
+  // pseudo-C) and keep the code cursor in sync, instead of dropping the user
+  // on raw assembly.
+  const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;
+  if (router && typeof router.navigate === 'function') {
+    try { app?.goToAddress?.(addr, { announce: true }); } catch { /* cursor sync only */ }
+    const last = app?.uiResume?.lastFunctionTab;
+    const tab = typeof last === 'string' && /^[a-z]+$/.test(last) ? last : 'pseudocode';
+    router.navigate(`/function/${BigInt(addr).toString()}/${tab}`);
+    return true;
+  }
   showCodeRoute();
 
   let navigated = false;
@@ -213,7 +227,6 @@ export function showClassTree(app, opts = {}) {
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: '6px',
-    padding: '6px 8px',
     border: '1px solid var(--border, #3a3a3a)',
     borderRadius: '0px',
     fontSize: '12px',
@@ -257,7 +270,6 @@ export function showClassTree(app, opts = {}) {
   setStyles(searchInput, {
     flex: '1',
     minHeight: '40px',
-    padding: '6px 10px',
     borderRadius: '0px',
     touchAction: 'manipulation',
   });
@@ -337,7 +349,7 @@ export function showClassTree(app, opts = {}) {
       justifyContent: 'space-between',
       width: '100%',
       minHeight: '40px',
-      padding: `6px 10px 6px ${Math.min(depth, MAX_RENDER_DEPTH) * 16 + 14}px`,
+      padding: `6px 12px 6px ${Math.min(depth, MAX_RENDER_DEPTH) * 18 + 36}px`,
       textAlign: 'left',
       border: 'none',
       borderBottom: '1px solid var(--border, #2a2a2a)',
@@ -459,7 +471,7 @@ export function showClassTree(app, opts = {}) {
       alignItems: 'center',
       width: '100%',
       minHeight: '40px',
-      padding: `6px 10px 6px ${Math.min(depth, MAX_RENDER_DEPTH) * 16 + 8}px`,
+      padding: `6px 12px 6px ${Math.min(depth, MAX_RENDER_DEPTH) * 18 + 12}px`,
       textAlign: 'left',
       border: 'none',
       borderBottom: '1px solid var(--border, #2a2a2a)',
@@ -563,8 +575,8 @@ export function showClassTree(app, opts = {}) {
     searchResultsEl.replaceChildren();
     treeContainer.style.display = '';
     statusLine.textContent = pick(
-      'フォルダをタップして展開・関数をタップしてコードへジャンプします。',
-      'Tap a folder to expand or a function to jump to its code.',
+      'フォルダを押すと開きます。関数（ƒ）を押すと、その関数の画面を開きます。',
+      'Tap a folder to expand it. Tap a function (ƒ) to open it.',
     );
   }
 
@@ -602,7 +614,7 @@ export function showClassTree(app, opts = {}) {
         'hint class-tree-search-empty',
         pick('一致するクラス・関数は見つかりませんでした。', 'No matching classes or functions found.'),
       );
-      setStyles(empty, { padding: '12px 8px', borderRadius: '0px' });
+      setStyles(empty, { borderRadius: '0px' });
       searchResultsEl.append(empty);
       return;
     }
@@ -652,7 +664,6 @@ export function showClassTree(app, opts = {}) {
           backBtn.setAttribute('data-back-to-root', 'true');
           setStyles(backBtn, {
             minHeight: '36px',
-            padding: '4px 10px',
             marginBottom: '6px',
             borderRadius: '0px',
             cursor: 'pointer',
@@ -677,7 +688,6 @@ export function showClassTree(app, opts = {}) {
         justifyContent: 'space-between',
         width: '100%',
         minHeight: '40px',
-        padding: '6px 10px',
         textAlign: 'left',
         border: 'none',
         borderBottom: '1px solid var(--border, #2a2a2a)',
