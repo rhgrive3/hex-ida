@@ -415,6 +415,7 @@ function composeReturn(wrapper, callee) {
 }
 
 const SUMMARY_ACTIVE_PATH = Symbol('summary-active-path');
+const SUMMARY_INCOMPLETE_META = Symbol('summary-incomplete-meta');
 
 function cacheScopeOf(context) {
   const generation=context?.analysisGeneration ?? context?.generation ?? context?.epoch ?? '';
@@ -504,6 +505,9 @@ export class FunctionSummaryCache {
             nextOpts[SUMMARY_ACTIVE_PATH] = nextActivePath;
             const callee = await this.summaryFor(target, nextOpts);
             if (cancelled()) return null;
+            const calleeMeta = callee?.[SUMMARY_INCOMPLETE_META];
+            if (calleeMeta?.depthTruncated) depthTruncated = true;
+            if (calleeMeta?.cycleBlocked) cycleBlocked = true;
             if (callee?.cycle) {
               cycleBlocked = true;
             } else {
@@ -518,6 +522,13 @@ export class FunctionSummaryCache {
         } else {
           depthTruncated = true;
         }
+      }
+      if (depthTruncated || cycleBlocked) {
+        Object.defineProperty(summary, SUMMARY_INCOMPLETE_META, {
+          value: { depthTruncated, cycleBlocked },
+          enumerable: false,
+          configurable: true,
+        });
       }
       if (cacheable && !depthTruncated && !cycleBlocked && !cancelled()) this._touch(key, summary);
       return summary;

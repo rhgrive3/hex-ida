@@ -560,3 +560,93 @@ test('byte-memory: joinByteMemory enforces guard.check() at entry on cancelled g
     (err) => err instanceof QueryFailure && /cancel/.test(err.reason),
   );
 });
+
+function explicitForwardingModel(base, target) {
+  const model = modelAt(base, [`bl #0x${target.toString(16)}`, 'ret']);
+  const ir = irFor(model);
+  const callInst = ir.instructions.find((i) => i.op === OP.CALL);
+  const retInst = ir.instructions.find((i) => i.op === OP.RET);
+  const callRet = {
+    id: `call_ret_${base.toString(16)}`,
+    kind: 'def',
+    reg: 'x0',
+    bits: 64,
+    const: null,
+    def: callInst,
+    uses: [retInst],
+  };
+  callInst.dst = callRet;
+  retInst.args = [{ value: callRet, bits: 64 }];
+  ir.values.push(callRet);
+  return ir;
+}
+
+function explicitConstModel(base, value) {
+  const model = modelAt(base, [`mov x0, #${value}`, 'ret']);
+  const ir = irFor(model);
+  const retInst = ir.instructions.find((i) => i.op === OP.RET);
+  const cVal = {
+    id: `const_ret_${base.toString(16)}`,
+    kind: 'const',
+    reg: null,
+    bits: 64,
+    const: BigInt(value),
+    def: null,
+    uses: [retInst],
+  };
+  retInst.args = [{ value: cVal, bits: 64 }];
+  ir.values.push(cVal);
+  return ir;
+}
+
+test('interproc: 4-hop forwarding chain A->B->C->D (cacheable=true, maxDepth=2) propagates depthTruncated and does not poison intermediate cache', async () => {
+  const CALLEE_D = 0x100003000n;
+  const models = new Map([
+    [BASE, explicitForwardingModel(BASE, CALLEE_B)],
+    [CALLEE_B, explicitForwardingModel(CALLEE_B, CALLEE_C)],
+    [CALLEE_C, explicitForwardingModel(CALLEE_C, CALLEE_D)],
+    [CALLEE_D, explicitConstModel(CALLEE_D, 42)],
+  ]);
+
+  // No returnEvidenceFor / no function-local opts => cacheable === true
+  const cache = createFunctionSummaryCache({
+    analyze: async (addr) => models.get(addr) || null,
+  }, { maxDepth: 2 });
+
+  const sumA = await cache.summaryFor(BASE);
+  assert.ok(sumA);
+  // C was truncated at depth=2; depthTruncated must propagate to B and A so none are cached.
+  const keyOf = (addr) => JSON.stringify([JSON.stringify(['', '']), addr.toString()]);
+  assert.equal(cache.cache.has(keyOf(CALLEE_C)), false, 'C must not be cached');
+  assert.equal(cache.cache.has(keyOf(CALLEE_B)), false, 'intermediate B must not be cached');
+  assert.equal(cache.cache.has(keyOf(BASE)), false, 'root A must not be cached');
+  assert.equal(cache.cache.size, 0);
+
+  // Now query B directly at depth=0: B(0) -> C(1) -> D(2) expands completely to 42n and caches cleanly.
+  const sumB = await cache.summaryFor(CALLEE_B);
+  assert.ok(sumB);
+  assert.equal(sumB.returns.some((r) => r.kind === 'constant' && r.value === 42n), true);
+  assert.equal(cache.cache.has(keyOf(CALLEE_B)), true, 'expanded B should now be cached');
+  assert.equal(cache.cache.has(keyOf(CALLEE_C)), true, 'expanded C should now be cached');
+  assert.equal(cache.cache.has(keyOf(CALLEE_D)), true, 'leaf D should now be cached');
+});
+
+test('interproc: 3-hop cycle chain A->B->C->A (cacheable=true) propagates cycleBlocked and does not poison intermediate cache', async () => {
+  const models = new Map([
+    [BASE, explicitForwardingModel(BASE, CALLEE_B)],
+    [CALLEE_B, explicitForwardingModel(CALLEE_B, CALLEE_C)],
+    [CALLEE_C, explicitForwardingModel(CALLEE_C, BASE)],
+  ]);
+
+  const cache = createFunctionSummaryCache({
+    analyze: async (addr) => models.get(addr) || null,
+  }, { maxDepth: 5 });
+
+  const sumA = await cache.summaryFor(BASE);
+  assert.ok(sumA);
+  const keyOf = (addr) => JSON.stringify([JSON.stringify(['', '']), addr.toString()]);
+  assert.equal(cache.cache.has(keyOf(CALLEE_C)), false, 'C must not be cached');
+  assert.equal(cache.cache.has(keyOf(CALLEE_B)), false, 'intermediate B must not be cached');
+  assert.equal(cache.cache.has(keyOf(BASE)), false, 'root A must not be cached');
+  assert.equal(cache.cache.size, 0);
+});

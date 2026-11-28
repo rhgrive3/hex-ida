@@ -452,3 +452,28 @@ test('clean-view.js: formatCleanViewText remains backward-compatible end-to-end'
   assert.equal(res.stats.deadSpillsElided, 1);
   assert.ok(res.code.includes('return [[self foo] bar:1];'));
 });
+
+test('pretty/c.js: guardedDivision does not coerce empty or whitespace string const divisors to 0n', () => {
+  for (const emptyDiv of ['', '   ', '\t\n']) {
+    const out = printExpression({
+      kind: 'binary',
+      op: 'udiv',
+      bits: 64,
+      left: { kind: 'var', name: 'x0', bits: 64, signed: false },
+      right: { kind: 'const', value: emptyDiv, bits: 64 },
+    });
+    assert.notEqual(out, '0', `empty/whitespace divisor ${JSON.stringify(emptyDiv)} must not fold to 0`);
+    assert.ok(out.includes('/'), `expected guarded division expression for ${JSON.stringify(emptyDiv)}, got: ${out}`);
+  }
+  // Explicit '0' string still folds to '0'
+  assert.equal(
+    printExpression({
+      kind: 'binary',
+      op: 'udiv',
+      bits: 64,
+      left: { kind: 'var', name: 'x0', bits: 64, signed: false },
+      right: { kind: 'const', value: ' 0 ', bits: 64 },
+    }),
+    '0',
+  );
+});
