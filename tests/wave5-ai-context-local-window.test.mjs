@@ -483,3 +483,24 @@ test('tool-window: null/non-array observations & hypotheses and null entries do 
   const winNullOpts = selectToolWindow(registry, null);
   assert.ok(Array.isArray(winNullOpts.tools));
 });
+
+test('hex-context [recheck]: cancelScopedQuery preserves real runtime error even when signal has falsy abort reason', async () => {
+  const backendError = new Error('cancel-rpc-failed');
+  const app = makeQueryApp({
+    async scopedSnapshot() { return { id: 'snap-1' }; },
+    async cancelScopedQuery() { throw backendError; },
+  });
+  configureScopedAnalysisHost(app, { enabled: true });
+  try {
+    const facade = createFacadeContext(app);
+    const ac = new AbortController();
+    ac.abort(null);
+
+    await assert.rejects(
+      () => facade.runScopedAnalysis('cancelScopedQuery', { queryId: 'q1' }, { signal: ac.signal }),
+      (err) => err === backendError,
+    );
+  } finally {
+    disableScopedAnalysisHost(app);
+  }
+});

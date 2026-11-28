@@ -249,6 +249,20 @@ test('Review Finding 5: local-engine-base treats beginner chips as function-scop
       onActivity: () => {},
     });
     assert.equal(res.answer, 'これはテスト用のわかりやすい説明です。');
+    assert.equal(capturedBody?.currentFunction?.assembly, '', 'assembly is omitted on-demand for plain explanation questions');
+
+    // Explicit assembly question requests assembly on-demand and forwards it
+    capturedBody = null;
+    await engine.run({
+      mode: 'chat',
+      style: 'beginner',
+      scope: 'auto',
+      question: 'Show the assembly instructions for this function',
+      context: {
+        function: { name: 'sub_1000', address: '0x1000', addressValue: 0x1000n },
+      },
+      onActivity: () => {},
+    });
     assert.ok(capturedBody?.currentFunction?.assembly?.includes('mov w0, #1'));
   } finally {
     globalThis.fetch = origFetch;

@@ -67,7 +67,7 @@ export function createHexToolRegistry(context = {}, options = {}) {
       if (remaining <= 0) throw new Error('disassembly-budget');
       const estimated = estimateInstructionCount(context, address, end);
       const callerOptions = callOptions && typeof callOptions === 'object' && !Array.isArray(callOptions) ? callOptions : {};
-      const hasExplicitMax = callerOptions.maxInstructions != null && Number.isFinite(Number(callerOptions.maxInstructions));
+      const hasExplicitMax = typeof callerOptions.maxInstructions === 'number' && Number.isFinite(callerOptions.maxInstructions);
       const requestedMax = hasExplicitMax ? Math.max(0, Math.floor(Number(callerOptions.maxInstructions))) : remaining;
       const reserved = estimated != null ? estimated : (hasExplicitMax ? Math.min(requestedMax, remaining) : 1);
       if (reserved > remaining) throw new Error('disassembly-budget');

@@ -219,13 +219,13 @@ test('tainted uses vendorOfCandidate (including string-based vendor), excludes s
   const UNNAMED_VENDOR = 0x1000n; // no name, but references Firebase string
   const UNNAMED_CALLEE = 0x1100n;
   const SELF_REC = 0x2000n;       // calls itself
-  const LOW_SEED = 0x3000n;       // baseScore < 20, boosted during loop by CALLEE_NAME
+  const LOW_SEED = 0x3000n;       // baseScore < 9, boosted during loop by CALLEE_NAME
   const BOOST_CALLEE = 0x3100n;   // matching name that boosts LOW_SEED
-  const DOWNSTREAM = 0x3200n;     // caller of LOW_SEED; must NOT get CALLS_MATCH because LOW_SEED baseScore < 20
+  const DOWNSTREAM = 0x3200n;     // caller of LOW_SEED; must NOT get CALLS_MATCH because LOW_SEED baseScore < 9
 
   const namesByAddr = new Map([
     [SELF_REC, 'getMoney'],
-    [LOW_SEED, 'isMoneyValid'], // non-value => roleMult 0.4 => 10 points (< 20)
+    [LOW_SEED, '_$s5MoneyMa'], // stub => roleMult 0.2 => 5 points (< 9)
     [BOOST_CALLEE, 'addMoney'],
   ]);
   const symbols = {
@@ -275,7 +275,7 @@ test('tainted uses vendorOfCandidate (including string-based vendor), excludes s
   // baseScore snapshot prevents mid-loop boosted seed from propagating CALLS_MATCH
   const lowCand = byAddr.get(LOW_SEED);
   assert.ok(lowCand);
-  assert.ok(lowCand.score >= 20, 'LOW_SEED was boosted >= 20 during loop via CALLEE_NAME');
+  assert.ok(lowCand.score >= 9, 'LOW_SEED was boosted >= 9 during loop via CALLEE_NAME');
   assert.equal(byAddr.has(DOWNSTREAM), false, 'LOW_SEED must not propagate based on post-boost score');
 });
 
