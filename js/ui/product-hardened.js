@@ -1,7 +1,7 @@
 import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard } from './product.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES } from './registry.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
 import { showRename, showComment, showPatches } from '../tools.js';
@@ -346,7 +346,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   const onNotesAttached = () => { if (!overviewDisposed) { bindNotesSub(); syncLiveName(); } };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   const tabbar = tabs(FUNCTION_TABS, 'overview', (next) => router.navigate(`/function/${address.toString()}/${next}`), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
-  s.body.append(tabbar);
+  placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
   s.body.append(content);

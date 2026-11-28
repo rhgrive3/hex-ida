@@ -103,7 +103,9 @@ test('without a verified map, sourceMap enables line selection and reverse addre
     const selected = [];
     const view = createDecompilerProvenanceView(f.query, { currentSnapshot:f.currentSnapshot, onSelectAddress:(a) => selected.push(a), initialAddr:0x1008n });
     const [controls, code, status, details] = view.root.children;
-    const [input, find] = controls.children;
+    // The lookup lives in the toolbar's "More" menu; the view exposes it directly.
+    const { input, button:find } = view.addressLookup;
+    assert.ok(controls.children.length > 0);
     assert.equal(input.disabled, false, 'reverse lookup input enabled under sourceMap fallback');
     assert.equal(find.disabled, false, 'reverse lookup button enabled under sourceMap fallback');
     assert.match(status.textContent, /missing-render-snapshot/);
@@ -130,8 +132,9 @@ test('without a verified map, sourceMap enables line selection and reverse addre
     const fClean = await queryOf({ lines:cleanLines });
     const cleanView = createDecompilerProvenanceView(fClean.query, { currentSnapshot:fClean.currentSnapshot, cleanView:true });
     const [cControls, cCode] = cleanView.root.children;
-    cControls.children[0].value = '0x2004';
-    await cControls.children[1].click();
+    assert.ok(cControls.children.length > 0);
+    cleanView.addressLookup.input.value = '0x2004';
+    await cleanView.addressLookup.button.click();
     const visibleSelected = cCode.children.filter((r) => r.classList.contains('selected'));
     assert.equal(visibleSelected.length, 1, 'Clean View reverse lookup selects a visible row');
     assert.match(visibleSelected[0].textContent, /return a1 \+ 2;/);
@@ -139,8 +142,9 @@ test('without a verified map, sourceMap enables line selection and reverse addre
     // Without sourceMap addresses, reverse lookup remains disabled.
     const noSource = await queryOf({ lines:[{ kind:'sig', indent:0, text:'void empty()' }, { kind:'stmt', indent:1, text:'return;' }] });
     const disabledView = createDecompilerProvenanceView(noSource.query, { currentSnapshot:noSource.currentSnapshot });
-    assert.equal(disabledView.root.children[0].children[0].disabled, true);
-    assert.equal(disabledView.root.children[0].children[1].disabled, true);
+    assert.equal(disabledView.addressLookup.input.disabled, true);
+    assert.equal(disabledView.addressLookup.button.disabled, true);
+    assert.equal(disabledView.lookupAddress(0x1000n), false, 'lookupAddress refuses when no map exists');
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }
