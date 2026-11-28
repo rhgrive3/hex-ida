@@ -252,7 +252,9 @@ export function categoryLabel(c) {
 const LOAD_SIZES = {
   ldrb: [1, false], ldrsb: [1, true], ldrh: [2, false], ldrsh: [2, true], ldrsw: [4, true],
   ldurb: [1, false], ldursb: [1, true], ldurh: [2, false], ldursh: [2, true], ldursw: [4, true],
+  ldtrb: [1, false], ldtrsb: [1, true], ldtrh: [2, false], ldtrsh: [2, true], ldtrsw: [4, true],
   strb: [1, false], strh: [2, false], sturb: [1, false], sturh: [2, false],
+  sttrb: [1, false], sttrh: [2, false],
 };
 
 function sizeOfReg(r) {

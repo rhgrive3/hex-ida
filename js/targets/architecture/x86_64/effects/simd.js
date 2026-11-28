@@ -28,7 +28,8 @@ export function x86VectorEncodingInfo(instruction){
   if(kind==='evex'){
     const p0=bytes[1]??0,p1=bytes[2]??0,p2=bytes[3]??0,map=p0&3,ll=(p2>>>5)&3,aaa=p2&7,zeroing=(p2&0x80)!==0,broadcastOrRounding=(p2&0x10)!==0;
     const fixedBitsValid=(p0&0x0c)===0&&(p1&0x04)!==0;
-    const hasMemoryOperand=Array.isArray(instruction?.operands)&&instruction.operands.some((op)=>op?.type==='memory');
+    const operands=Array.isArray(instruction?.detail?.operands)?instruction.detail.operands:instruction?.operands;
+    const hasMemoryOperand=Array.isArray(operands)&&operands.some((op)=>op?.type==='memory');
     const llValid=ll!==3||(broadcastOrRounding&&!hasMemoryOperand);
     const valid=bytes.length===4&&bytes[0]===0x62&&fixedBitsValid&&map!==0&&llValid&&!(zeroing&&aaa===0);
     return Object.freeze({kind:valid?'evex':'invalid',prefixKind:'evex',vectorWidthBits:ll===0?128:ll===1?256:(ll===2||(ll===3&&llValid))?512:null,valid,opcodeMap:map,mandatoryPrefixCode:p1&3,encodedVvvv:(p1>>>3)&15,maskRegister:aaa===0?null:`k${aaa}`,zeroing,broadcastOrRounding,evexLengthCode:ll});

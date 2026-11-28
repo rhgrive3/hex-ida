@@ -693,12 +693,17 @@ class vector {
     for (size_t i = size_; i < n; ++i) new (data_ + i) T();
     size_ = n;
   }
-  T& back() noexcept { return data_[size_ - 1u]; }
-  const T& back() const noexcept { return data_[size_ - 1u]; }
-  T& front() noexcept { return data_[0]; }
-  const T& front() const noexcept { return data_[0]; }
-  T& operator[](size_t i) noexcept { return data_[i]; }
-  const T& operator[](size_t i) const noexcept { return data_[i]; }
+  static T& oom_fallback() noexcept {
+    hex_swift_demangle_detail::g_swift_arena_oom = true;
+    alignas(T) static unsigned char buf[sizeof(T)] = {};
+    return *reinterpret_cast<T*>(buf);
+  }
+  T& back() noexcept { return (data_ && size_ > 0u) ? data_[size_ - 1u] : oom_fallback(); }
+  const T& back() const noexcept { return (data_ && size_ > 0u) ? data_[size_ - 1u] : oom_fallback(); }
+  T& front() noexcept { return (data_ && size_ > 0u) ? data_[0] : oom_fallback(); }
+  const T& front() const noexcept { return (data_ && size_ > 0u) ? data_[0] : oom_fallback(); }
+  T& operator[](size_t i) noexcept { return (data_ && i < size_) ? data_[i] : oom_fallback(); }
+  const T& operator[](size_t i) const noexcept { return (data_ && i < size_) ? data_[i] : oom_fallback(); }
   T* data() noexcept { return data_; }
   const T* data() const noexcept { return data_; }
   iterator begin() noexcept { return data_; }
@@ -759,7 +764,17 @@ class function<R(Args...)> {
     }
   }
   explicit operator bool() const noexcept { return fn_ != nullptr; }
-  R operator()(Args... args) const { return fn_(obj_, forward<Args>(args)...); }
+  R operator()(Args... args) const {
+    if (!fn_) {
+      hex_swift_demangle_detail::g_swift_arena_oom = true;
+      if constexpr (is_same<R, void>::value) {
+        return;
+      } else {
+        return R{};
+      }
+    }
+    return fn_(obj_, forward<Args>(args)...);
+  }
 };
 
 }  // namespace std

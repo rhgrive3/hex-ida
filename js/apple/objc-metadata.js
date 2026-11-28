@@ -429,7 +429,7 @@ function collectCategoryBindImports(sections, opts) {
   const out = [];
   for (const src of [opts?.binaryImage, sections?.binaryImage, opts, sections]) {
     const imports = src?.imports;
-    if (Array.isArray(imports)) out.push(...imports);
+    if (Array.isArray(imports)) { for (let i = 0; i < imports.length; i++) out.push(imports[i]); }
   }
   return out;
 }

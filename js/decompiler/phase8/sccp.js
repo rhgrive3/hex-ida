@@ -837,6 +837,13 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
   function refinementForCondition(condition, truth) {
     const definition = condition?.def;
     if (definition?.op !== 'bin') return new Map();
+    const extra = definition.extra ?? {};
+    const unloweredView = (definition.args ?? []).some((argument) =>
+      argument?.shift != null || argument?.extend != null
+      || (argument?.bits != null && argument.bits !== argument.value?.bits));
+    if (unloweredView || (extra.negate != null && extra.negate !== false) || (extra.float != null && extra.float !== false)) {
+      return new Map();
+    }
     const operands = argumentValues(definition);
     if (operands.length < 2) return new Map();
     return refineComparisonFacts(definition.sub,
@@ -1170,10 +1177,17 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
     for (const valueId of candidateValueIds) {
       let joined = null;
       let valid = true;
-      for (const entry of incomingEdges) {
-        const edgeFact = entry.facts.get(valueId) ?? facts.get(valueId) ?? null;
-        if (edgeFact == null) { valid = false; break; }
-        joined = joined == null ? edgeFact : joinFacts(joined, edgeFact);
+      if (entry != null && blockId === entry.index) {
+        const baseline = facts.get(valueId) ?? null;
+        if (baseline == null) { valid = false; }
+        else { joined = baseline; }
+      }
+      if (valid) {
+        for (const incEdge of incomingEdges) {
+          const edgeFact = incEdge.facts.get(valueId) ?? facts.get(valueId) ?? null;
+          if (edgeFact == null) { valid = false; break; }
+          joined = joined == null ? edgeFact : joinFacts(joined, edgeFact);
+        }
       }
       if (valid && joined != null) merged.set(valueId, joined);
     }

@@ -54,11 +54,29 @@ export function repairElfZeroAddressFunctionSeeds(image) {
     }));
     if (symbol.riscvVariantCc && image.metadata) {
       if (!Array.isArray(image.metadata.riscvVariantCcFunctions)) image.metadata.riscvVariantCcFunctions = [];
-      if (!image.metadata.riscvVariantCcFunctions.includes(0n)) image.metadata.riscvVariantCcFunctions.push(0n);
+      if (!image.metadata.riscvVariantCcFunctions.some((entry) => entry?.address === 0n && entry?.name === symbol.name)) {
+        image.metadata.riscvVariantCcFunctions.push({
+          name: symbol.name,
+          address: 0n,
+          symbolIndex: symbol.index ?? null,
+          tableIndex: symbol.tableIndex ?? null,
+          stOther: symbol.stOther,
+          callingConvention: symbol.callingConvention || 'riscv-vector-variant',
+        });
+      }
     }
     if (symbol.aarch64VariantPcs && image.metadata) {
       if (!Array.isArray(image.metadata.aarch64VariantPcsFunctions)) image.metadata.aarch64VariantPcsFunctions = [];
-      if (!image.metadata.aarch64VariantPcsFunctions.includes(0n)) image.metadata.aarch64VariantPcsFunctions.push(0n);
+      if (!image.metadata.aarch64VariantPcsFunctions.some((entry) => entry?.address === 0n && entry?.name === symbol.name)) {
+        image.metadata.aarch64VariantPcsFunctions.push({
+          name: symbol.name,
+          address: 0n,
+          symbolIndex: symbol.index ?? null,
+          tableIndex: symbol.tableIndex ?? null,
+          stOther: symbol.stOther,
+          callingConvention: symbol.callingConvention || 'aarch64-variant-pcs',
+        });
+      }
     }
   }
   if (zeroSeeds.length) image.functions = mergeFunctionSeeds([...(image.functions || []), ...zeroSeeds], image);

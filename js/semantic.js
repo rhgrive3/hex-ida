@@ -562,7 +562,7 @@ export function semanticFacts(ir, options = null) {
   }
   const out = [];
   memoryFacts(ir, out); rmwFacts(ir, out, precomputedRmw); controlFacts(ir, out); sourceSinkFacts(ir, out);
-  out.sort((a, b) => (a.row == null ? -1 : a.row) - (b.row == null ? -1 : b.row) || String(a.kind).localeCompare(String(b.kind)));
+  out.sort((a, b) => (a.row == null ? -1 : a.row) - (b.row == null ? -1 : b.row) || (String(a.kind) < String(b.kind) ? -1 : String(a.kind) > String(b.kind) ? 1 : 0));
   if (precomputedRmw === null) {
     factCache.set(ir, out);
   } else {

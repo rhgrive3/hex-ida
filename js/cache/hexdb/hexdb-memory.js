@@ -292,19 +292,29 @@ export class HexDbMemoryBackend {
     if (!Array.isArray(ops)) {
       throw new TypeError('HEXDB_BATCH_INVALID: ops must be an array');
     }
-    let applied = 0;
+    const prepared = new Array(ops.length);
     for (let i = 0; i < ops.length; i++) {
       const item = ops[i];
+      if (!item || typeof item !== 'object') {
+        throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item}`);
+      }
       if (item.op === 'put' || item.op === WAL_OP_PUT) {
-        const bytes = normalizeValueBytes(item.value);
-        this._putInternal(String(item.shard), String(item.key), bytes);
-        applied += 1;
+        prepared[i] = { op: 'put', shard: String(item.shard), key: String(item.key), bytes: normalizeValueBytes(item.value) };
       } else if (item.op === 'del' || item.op === WAL_OP_DEL) {
-        this._delInternal(String(item.shard), String(item.key));
-        applied += 1;
+        prepared[i] = { op: 'del', shard: String(item.shard), key: String(item.key) };
       } else {
         throw new TypeError(`HEXDB_BATCH_UNKNOWN_OP: ${item.op}`);
       }
+    }
+    let applied = 0;
+    for (let i = 0; i < prepared.length; i++) {
+      const item = prepared[i];
+      if (item.op === 'put') {
+        this._putInternal(item.shard, item.key, item.bytes);
+      } else {
+        this._delInternal(item.shard, item.key);
+      }
+      applied += 1;
     }
     if (this._wal.needsCompaction()) {
       await this.checkpoint();

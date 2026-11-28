@@ -1020,7 +1020,8 @@ uint32_t hex_scan_x86_64_rmw_fields(
     uint32_t base_off,
     uint8_t* out_ptr,
     uint32_t max_out) {
-  if (code_ptr == nullptr || out_ptr == nullptr || code_len < 1u || max_out == 0u) {
+  if (code_ptr == nullptr || out_ptr == nullptr || code_len < 1u || max_out == 0u ||
+      (reinterpret_cast<uintptr_t>(out_ptr) & 3u) != 0u) {
     return 0u;
   }
 

@@ -13,13 +13,20 @@ export function setSyncAddress(app, functionAddr, addr) {
   const fn = toBig(functionAddr);
   const at = toBig(addr);
   if (!app || fn == null || at == null || at < 0n) return;
-  state.set(app, { fn, addr: at });
+  state.set(app, {
+    gen: app.backend?.gen,
+    slice: app.store?.get?.('sliceIndex'),
+    fn,
+    addr: at,
+  });
 }
 
 export function syncAddressFor(app, functionAddr) {
   const fn = toBig(functionAddr);
   const entry = app ? state.get(app) : null;
-  return entry && fn != null && entry.fn === fn ? entry.addr : null;
+  if (!entry || fn == null || entry.fn !== fn) return null;
+  if (entry.gen !== app.backend?.gen || entry.slice !== app.store?.get?.('sliceIndex')) return null;
+  return entry.addr;
 }
 
 /** Index of the node whose block contains `addr` (largest start <= addr), or -1. */

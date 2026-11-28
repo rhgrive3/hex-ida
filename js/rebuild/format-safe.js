@@ -687,6 +687,7 @@ function machoSectionSizePlan(source, image, mutation) {
       section: sectionName,
       sourceSectionCount: image.sections.length,
       outputSectionCount: image.sections.length,
+      segmentSectionCount: segment.sectionCount,
       segmentCommandIndex: segment.commandIndex,
       segmentCommandName: segment.name,
       segmentFileOffset: segment.fileOffset,

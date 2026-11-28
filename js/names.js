@@ -688,7 +688,13 @@ export class NoteStore {
         const o = JSON.parse(event.newValue);
         this._validatePayload(o);
         if (o.generation && o.generation === this._snapshotGeneration) return;
+        const prevGeneration = this._snapshotGeneration;
         this._mergeRemoteSnapshot(o);
+        if (this._snapshotGeneration !== prevGeneration) {
+          this._deltaBytes.clear();
+          this._deltaTotalBytes = 0;
+        }
+        if (o.cleared === true && this._localDirty.size === 0) this.dirty = false;
         this._snapshotBytes = new TextEncoder().encode(event.newValue).byteLength;
         this._notifyChange('remote-sync', { op: o.cleared ? 'clear' : 'save', generation: o.generation || null });
       } catch { /* ignore malformed remote event */ }
@@ -706,6 +712,10 @@ export class NoteStore {
         if (delta.deleted) map.delete(delta.key);
         else map.set(delta.key, String(delta.value ?? ''));
         this._localDirty.delete(dirtyKey);
+        const remoteBytes = new TextEncoder().encode(event.newValue).byteLength;
+        const prevDeltaBytes = this._deltaBytes.get(changedKey) || 0;
+        this._deltaBytes.set(changedKey, remoteBytes);
+        this._deltaTotalBytes += remoteBytes - prevDeltaBytes;
         this._notifyChange('remote-sync', {
           op: 'delta',
           kind: delta.kind,
@@ -725,6 +735,23 @@ export class NoteStore {
       if (msg.deleted || msg.value == null) map.delete(msg.key);
       else map.set(msg.key, String(msg.value));
       this._localDirty.delete(`${msg.kind}:${msg.key}`);
+      if (!this._useIdb && this._deltaPrefix) {
+        const storageKey = this._deltaKey(msg.kind, msg.key);
+        let raw = null;
+        try { raw = this._storage()?.getItem?.(storageKey) ?? null; } catch { raw = null; }
+        const remoteBytes = raw != null
+          ? new TextEncoder().encode(raw).byteLength
+          : new TextEncoder().encode(JSON.stringify({
+            kind: msg.kind,
+            key: msg.key,
+            deleted: Boolean(msg.deleted || msg.value == null),
+            generation: msg.generation ?? this._snapshotGeneration,
+            ...(msg.deleted || msg.value == null ? {} : { value: String(msg.value) }),
+          })).byteLength;
+        const prevDeltaBytes = this._deltaBytes.get(storageKey) || 0;
+        this._deltaBytes.set(storageKey, remoteBytes);
+        this._deltaTotalBytes += remoteBytes - prevDeltaBytes;
+      }
       if (Number.isFinite(msg.idbRev)) this._updateIdbRevision(msg.idbRev);
       this._notifyChange('remote-sync', {
         op: 'delta',
@@ -741,8 +768,14 @@ export class NoteStore {
       this.types.clear();
       this.structs = [];
       this._localDirty.clear();
+      this.dirty = false;
       this._snapshotState = SNAPSHOT_TOMBSTONE;
+      const prevGeneration = this._snapshotGeneration;
       if (typeof msg.generation === 'string' && msg.generation) this._snapshotGeneration = msg.generation;
+      if (this._snapshotGeneration !== prevGeneration || !prevGeneration) {
+        this._deltaBytes.clear();
+        this._deltaTotalBytes = 0;
+      }
       if (Number.isFinite(msg.idbRev)) this._updateIdbRevision(msg.idbRev);
       this._notifyChange('remote-sync', { op: 'clear', generation: msg.generation || null });
       return;
@@ -752,6 +785,7 @@ export class NoteStore {
         void this.hydrateFromIdb();
         return;
       }
+      const prevGeneration = this._snapshotGeneration;
       if (msg.snapshot) {
         this._mergeRemoteSnapshot(msg.snapshot, { replace: Boolean(msg.replace) });
       } else {
@@ -764,6 +798,10 @@ export class NoteStore {
             this._mergeRemoteSnapshot(o, { replace: Boolean(msg.replace) });
           }
         } catch { /* ignore */ }
+      }
+      if (this._snapshotGeneration !== prevGeneration) {
+        this._deltaBytes.clear();
+        this._deltaTotalBytes = 0;
       }
       this._notifyChange('remote-sync', { op: 'save', generation: msg.generation || null });
     }
@@ -1202,7 +1240,20 @@ export class NoteStore {
     const storage = this._storage();
     const remaining = new Map();
     const failedKeys = [];
-    for (const [storageKey, bytes] of this._deltaBytes) {
+    const keysToDelete = new Map(this._deltaBytes);
+    if (this._deltaPrefix && storage && typeof storage.length === 'number' && typeof storage.key === 'function') {
+      try {
+        const discovered = [];
+        for (let i = 0; i < storage.length; i++) {
+          const sk = storage.key(i);
+          if (typeof sk === 'string' && sk.startsWith(this._deltaPrefix)) discovered.push(sk);
+        }
+        for (const sk of discovered) {
+          if (!keysToDelete.has(sk)) keysToDelete.set(sk, 0);
+        }
+      } catch { /* fallback to tracked delta keys */ }
+    }
+    for (const [storageKey, bytes] of keysToDelete) {
       try { storage?.removeItem(storageKey); }
       catch {
         remaining.set(storageKey, bytes);

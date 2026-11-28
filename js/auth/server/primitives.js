@@ -38,7 +38,10 @@ export function objectShape(value, allowed, required = []) {
 }
 export async function readTextBounded(response, maxBytes = MAX_BODY_BYTES, signal = null) {
   const size = response.headers.get('content-length');
-  if (size && (!/^\d+$/.test(size) || Number(size) > maxBytes)) throw new AuthError('body-too-large', 413);
+  if (size && (!/^\d+$/.test(size) || Number(size) > maxBytes)) {
+    try { await response.body?.cancel?.(); } catch { /* best effort */ }
+    throw new AuthError('body-too-large', 413);
+  }
   if (!response.body) return '';
   const reader = response.body.getReader();
   const abort = () => { void reader.cancel().catch(() => {}); };

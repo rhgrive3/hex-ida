@@ -1,4 +1,5 @@
 import { Sheet, copyText } from '../ui.js';
+import { pick } from '../i18n.js';
 import { h, uiButton } from './primitives.js';
 import { createDecompilerProvenanceView } from './decompiler-provenance.js';
 
@@ -7,10 +8,16 @@ import { createDecompilerProvenanceView } from './decompiler-provenance.js';
  */
 export async function showDecompilerProvenanceSheet(app, address, { SheetClass = Sheet } = {}) {
   const controller = new AbortController();
-  const sheet = new SheetClass('疑似Cと命令の対応', { size:'full', onClose:() => controller.abort('provenance-sheet-closed') });
+  const sheet = new SheetClass(
+    pick('疑似Cと命令の対応', 'Pseudocode and instruction provenance'),
+    { size:'full', onClose:() => controller.abort('provenance-sheet-closed') },
+  );
   // The shared component also works in a legacy shell without a product router.
   sheet.body.classList.add('product-ui-ready');
-  const status = h('p', 'hint', '同じ解析スナップショットから対応表を取得しています…');
+  const status = h('p', 'hint', pick(
+    '同じ解析スナップショットから対応表を取得しています…',
+    'Loading provenance map from the current analysis snapshot…',
+  ));
   status.setAttribute('role', 'status');
   sheet.body.append(status);
   const api = app?.analysisQueries;
@@ -21,7 +28,10 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     && app?.analysisQueries === api && app?.backend === backend
     && backend?.gen === generation && app?.store?.get('sliceIndex') === slice;
   if (typeof api?.snapshot !== 'function' || typeof api?.decompile !== 'function') {
-    status.textContent = '解析クエリが利用できないため、対応表を表示できません。';
+    status.textContent = pick(
+      '解析クエリが利用できないため、対応表を表示できません。',
+      'Analysis queries are unavailable; provenance map cannot be displayed.',
+    );
     return sheet;
   }
   try {
@@ -30,11 +40,14 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     const query = await api.decompile(snapshot, address, { signal:controller.signal });
     if (!isCurrent()) return sheet;
     if (query?.completeness === 'unsupported' || query?.value == null) {
-      status.textContent = 'この解析結果には表示できる疑似コードがありません。';
+      status.textContent = pick(
+        'この解析結果には表示できる疑似コードがありません。',
+        'No pseudocode is available for this analysis result.',
+      );
       return sheet;
     }
     const view = createDecompilerProvenanceView(query, {
-      text:(ja) => ja,
+      text:(jaText, enText) => pick(jaText, enText ?? jaText),
       signal:controller.signal,
       isCurrent,
       currentSnapshot:() => api.snapshot({ signal:controller.signal }),
@@ -43,8 +56,8 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     const toolbar = h('div', 'ui-code-toolbar');
     let wrap = false;
     toolbar.append(
-      uiButton('コピー', { cls:'ui-secondary-action', onClick:() => copyText(view.code.textContent, '疑似C') }),
-      uiButton('折り返し', { cls:'ui-secondary-action', pressed:false, onClick:event => {
+      uiButton(pick('コピー', 'Copy'), { cls:'ui-secondary-action', onClick:() => copyText(view.code.textContent, pick('疑似C', 'Pseudocode')) }),
+      uiButton(pick('折り返し', 'Wrap'), { cls:'ui-secondary-action', pressed:false, onClick:event => {
         wrap = !wrap;
         view.code.classList.toggle('wrap', wrap);
         event.currentTarget.setAttribute('aria-pressed', String(wrap));
@@ -52,7 +65,12 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     );
     sheet.body.replaceChildren(toolbar, view.root);
   } catch (error) {
-    if (isCurrent()) status.textContent = `対応表を取得できませんでした: ${error?.message ?? String(error)}`;
+    if (isCurrent()) {
+      status.textContent = pick(
+        `対応表を取得できませんでした: ${error?.message ?? String(error)}`,
+        `Could not load provenance map: ${error?.message ?? String(error)}`,
+      );
+    }
   }
   return sheet;
 }

@@ -94,7 +94,7 @@ export function importList(symbols, program, limit = 4000) {
       if (kind === SYM_STUB) { e.addr = s.addr; e.stub = true; }
     }
   }
-  return Array.from(seen.values()).sort((a, b) => b.calls - a.calls || a.name.localeCompare(b.name));
+  return Array.from(seen.values()).sort((a, b) => b.calls - a.calls || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 /** 借りている先を framework ごとにまとめる（アプリの性格が見える）。 */

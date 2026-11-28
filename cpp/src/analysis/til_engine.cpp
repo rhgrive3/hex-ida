@@ -370,7 +370,7 @@ HexStatus hex_til_mount(
   }
 
   // 3. Overflow-safe section bounds verification
-  if (hdr.entry_count > 65535u) {
+  if (hdr.entry_count > 65535u || hdr.sel_count > 65535u) {
     return HEX_ERR_INVALID_ARG;
   }
 

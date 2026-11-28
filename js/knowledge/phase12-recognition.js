@@ -52,7 +52,7 @@ export function createMatchResult(input = {}) {
     evidenceIds: list(candidate.evidenceIds || candidate.evidence),
     packageContentHash: String(candidate.packageContentHash || input.packageContentHash || ''),
   };
-  }).sort((a, b) => b.score - a.score || tierRank(a.tier) - tierRank(b.tier) || a.packageEntryId.localeCompare(b.packageEntryId));
+  }).sort((a, b) => b.score - a.score || tierRank(a.tier) - tierRank(b.tier) || (a.packageEntryId < b.packageEntryId ? -1 : a.packageEntryId > b.packageEntryId ? 1 : 0));
   const top = candidates[0];
   const second = candidates[1] || null;
   const rawAmbiguityWindow = Number(input.ambiguityWindow ?? 0.035);

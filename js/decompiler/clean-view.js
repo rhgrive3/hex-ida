@@ -312,6 +312,26 @@ export function isTypedefPreludeLine(text) {
  * @param {Array<string|{ kind?: string, indent?: number, text: string }>} lines
  * @returns {{ lines: Array, stats: { deadSpillsElided: number, deadDeclsElided: number } }}
  */
+function preserveLabelBeforeClosingBrace(lines, usesLineObjects) {
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    out.push(lines[i]);
+    const cur = getLineText(lines[i]).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*:$/.test(cur)) continue;
+    let nextIdx = i + 1;
+    while (nextIdx < lines.length) {
+      const nt = getLineText(lines[nextIdx]).trim();
+      if (nt === '' || nt.startsWith('//') || (/^\/\*[\s\S]*\*\/$/.test(nt))) { nextIdx++; continue; }
+      break;
+    }
+    if (nextIdx < lines.length && getLineText(lines[nextIdx]).trim() === '}') {
+      const indent = typeof lines[i]?.indent === 'number' ? lines[i].indent + 1 : 1;
+      out.push(usesLineObjects ? { kind: 'stmt', indent, text: ';', row: null, addr: null, note: null } : `${'  '.repeat(indent)};`);
+    }
+  }
+  return out;
+}
+
 export function elideDeadStackSpills(lines) {
   if (!Array.isArray(lines) || lines.length === 0) {
     return {
@@ -401,7 +421,8 @@ export function elideDeadStackSpills(lines) {
     }
   }
 
-  const outLines = lines.filter((_, idx) => !elideIndices.has(idx));
+  const usesLineObjects = lines.some((item) => item && typeof item === 'object');
+  const outLines = preserveLabelBeforeClosingBrace(lines.filter((_, idx) => !elideIndices.has(idx)), usesLineObjects);
   return {
     lines: outLines,
     stats: { deadSpillsElided, deadDeclsElided },
@@ -851,7 +872,7 @@ export function foldCalleeSavedStackSpills(lines) {
   }
 
   return {
-    lines: outLines,
+    lines: preserveLabelBeforeClosingBrace(outLines, usesLineObjects),
     stats: { calleeSavedSpillsFolded: count, deadDeclsElided: elideDeclIndices.size },
   };
 }
@@ -960,7 +981,7 @@ export function formatCleanViewLines(lines, options = {}) {
       stats.arcLinesRemoved += res.stats.arcLinesRemoved;
       stats.symbolsDemangled += res.stats.symbolsDemangled;
 
-      if (res.stats.arcLinesRemoved > 0) {
+      if (res.stats.arcLinesRemoved > 0 && res.code.trim() === '') {
         continue;
       }
       refined.push(setLineText(item, res.code));

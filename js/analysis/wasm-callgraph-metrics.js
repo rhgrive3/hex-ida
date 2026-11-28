@@ -370,10 +370,31 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
           recordFallback('callgraph:no_memory_grow');
         } else {
           let extBase = EXT_BASE_BY_MEMORY.get(ex.memory);
-          if (extBase === undefined) {
-            extBase = Math.max(8, align8(ex.memory.buffer.byteLength));
+          let arenaReserveFailed = false;
+          let arenaCeiling = 0;
+          // On unified WASM instances carrying type_arena, always verify extBase stays
+          // strictly above all type_arena slots (including after Mobile -> Desktop profile switches).
+          if (typeof ex.hex_type_arena_slot_cap === 'function' && typeof ex.hex_type_arena_slot_ptr === 'function') {
+            for (let s = 0; s < 16; s += 1) {
+              const cap = ex.hex_type_arena_slot_cap(s) >>> 0;
+              if (cap === 0) continue;
+              const ptr = ex.hex_type_arena_slot_ptr(s) >>> 0;
+              if (ptr === 0) {
+                arenaReserveFailed = true;
+                break;
+              }
+              const end = ptr + cap;
+              if (end > arenaCeiling) arenaCeiling = end;
+            }
+          }
+          if (!arenaReserveFailed && (extBase === undefined || extBase < arenaCeiling)) {
+            let minBase = Math.max(ex.memory.buffer.byteLength, arenaCeiling);
+            extBase = Math.max(8, align8(minBase));
             EXT_BASE_BY_MEMORY.set(ex.memory, extBase);
           }
+          if (arenaReserveFailed) {
+            recordFallback('callgraph:arena_reserve_failed');
+          } else {
 
           let cursor = extBase;
           const srcPtr = activeE > 0 ? cursor : 0;
@@ -434,6 +455,7 @@ export function analyzeCallGraphMetrics(numNodes, edgeSrc, edgeDst, opts = {}) {
                 recordWasmCall('callgraph');
               }
             }
+          }
           }
         }
       }

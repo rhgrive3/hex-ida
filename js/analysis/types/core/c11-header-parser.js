@@ -1117,6 +1117,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (resolvedLayoutCache.has(key)) return;
     if (visiting.has(key) || visiting.size > maxDepth) return;
     visiting.add(key);
+    try {
 
     const members = [];
     const packLimit = def.pack > 0 ? def.pack : Infinity;
@@ -1213,6 +1214,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     def.size = alignUp(totalRaw, maxAlign);
     def.members = members;
     resolvedLayoutCache.set(key, true);
+    } finally {
+      visiting.delete(key);
+    }
   }
 
   for (const def of structs.values()) {

@@ -771,6 +771,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
       history.replaceChildren();
       tokenHighlight?.destroy?.();
       tokenHighlight = null;
+      tokNav.hidden = true;
+      tokCount.textContent = '';
+      tokCount.title = '';
       code.replaceChildren();
       rows.length = 0;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;

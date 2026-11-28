@@ -184,8 +184,13 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         const target = frames[frames.length - 1 - depth.value];
         const targetTypes = labelTypes(target);
         budget.chargeValues(targetTypes.length);
-        assertSuffix(targetTypes, 'wasm-stack-underflow-branch-values');
-        if (opcode === 0x0c) markUnreachable();
+        if (opcode === 0x0d) {
+          popTypes(targetTypes, 'wasm-stack-underflow-branch-values');
+          pushTypes(targetTypes);
+        } else {
+          assertSuffix(targetTypes, 'wasm-stack-underflow-branch-values');
+          markUnreachable();
+        }
         break;
       }
       case 0x0e: {

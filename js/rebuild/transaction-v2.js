@@ -422,7 +422,7 @@ function machoLayoutEvidenceValid(transaction, validation) {
     && evidence?.segment?.name === expected.segment
     && evidence?.segment?.fileOffset === expected.segmentFileOffset
     && evidence?.segment?.fileSize === expected.segmentFileSize
-    && evidence?.segment?.sectionCount === expected.outputSectionCount
+    && evidence?.segment?.sectionCount === (expected.segmentSectionCount ?? expected.outputSectionCount)
     && evidence?.section?.index === expected.sectionIndex
     && evidence?.section?.segment === expected.segment
     && evidence?.section?.name === expected.section
@@ -733,7 +733,7 @@ const impact = {
       for (const [key, expected] of Object.entries(expectedDiscovery)) {
         if (discoveryBinding.binding?.[key] !== expected) throw new TypeError(`rebuild-v2-discovery-${key}-mismatch`);
       }
-    } else if (input.discoveryRequired === true) {
+    } else if (discoveryRequested) {
       throw new TypeError('rebuild-v2-discovery-binding-required');
     }
     if (discoveryBinding != null) {
@@ -1058,10 +1058,11 @@ async function executeExternal(name, fn, context) {
       if (contractFailure) return validatorResult(name, true, false, contractFailure, result);
     }
     if (result.ok === false) return validatorResult(name, true, false, result?.reason || 'validator-reported-failure', result);
-    if (result.status === 'failed' || result.status === 'invalid' || result.status === 'rejected') {
-      return validatorResult(name, true, false, result?.reason || `validator-status-${result.status}`, result);
+    const normalizedStatus = result.status == null ? null : String(result.status).trim().toLowerCase();
+    if (normalizedStatus !== null && normalizedStatus !== 'passed' && normalizedStatus !== 'valid') {
+      return validatorResult(name, true, false, result?.reason || `validator-status-${normalizedStatus || 'invalid'}`, result);
     }
-    if (result.ok !== true && result.status !== 'passed' && result.status !== 'valid') return validatorResult(name, true, false, result?.reason || 'validator-rejected', result || null);
+    if (result.ok !== true && normalizedStatus !== 'passed' && normalizedStatus !== 'valid') return validatorResult(name, true, false, result?.reason || 'validator-rejected', result || null);
     if (name === 'loader-reparse') {
       const contractFailure = loaderReparseResultFailure(result, context);
       if (contractFailure) return validatorResult(name, true, false, contractFailure, result);
