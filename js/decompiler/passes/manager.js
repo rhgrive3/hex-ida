@@ -318,6 +318,7 @@ export class PassManager {
     const deadlinePolls = { calls: 0, reason: null };
     const pollDeadline = () => {
       deadlinePolls.calls += 1;
+      if (deadlinePolls.reason) return true;
       // The published hook is called on bounded but tight intervals (per
       // observed node, per recorded selection), so the clock itself is read
       // on a bounded sample of those calls: a per-node consumer cannot burn

@@ -229,8 +229,9 @@ export async function validateRebuildOutput(plan, materialized, options = {}) {
   if (typeof options.independentOracle === 'function') {
     try {
       const result = await options.independentOracle(output);
-      independentDifferential = result?.ok === false || result?.status === 'rejected' ? 'failed' : 'executed';
-      if (independentDifferential === 'failed') results.set('independent-differential', validatorResult('independent-differential', 'failed', result?.reason || 'independent-oracle-rejected-output'));
+      const passed = validatorPassed(result);
+      independentDifferential = passed ? 'executed' : 'failed';
+      if (!passed) results.set('independent-differential', validatorResult('independent-differential', 'failed', result?.reason || 'independent-oracle-rejected-output'));
     } catch (error) {
       independentDifferential = 'failed';
       results.set('independent-differential', validatorResult('independent-differential', 'failed', error?.message || String(error)));

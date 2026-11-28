@@ -736,14 +736,19 @@ export function buildVirtualFolderTree(opts = {}) {
         childrenMap = new Map();
         nodeChildMaps.set(parentNode, childrenMap);
       }
-      let nextNode = childrenMap.get(seg);
+      const childKey = (parentNode === rootNode && seg === UNCLASSIFIED_ID && leafKind === 'unclassified')
+        ? '__reserved:Unclassified'
+        : seg;
+      let nextNode = childrenMap.get(childKey);
       if (!nextNode) {
         if (nodes.size >= maxNodes) {
           truncated = true;
           return parentNode === rootNode ? null : parentNode;
         }
         let nextId = currentPath ? `${currentPath}/${seg}` : seg;
-        if (seg.indexOf('/') >= 0 && nodes.has(nextId)) {
+        const isReservedCollision = nextId === ROOT_ID
+          || (nextId === UNCLASSIFIED_ID && leafKind !== 'unclassified');
+        if (isReservedCollision || nodes.has(nextId)) {
           let suffix = 1;
           while (nodes.has(`${nextId}#${suffix}`)) suffix++;
           nextId = `${nextId}#${suffix}`;
@@ -765,7 +770,7 @@ export function buildVirtualFolderTree(opts = {}) {
         };
         nodes.set(nextId, nextNode);
         if (!isLeaf) nodeChildMaps.set(nextNode, new Map());
-        childrenMap.set(seg, nextNode);
+        childrenMap.set(childKey, nextNode);
         parentNode.childFolderIds.push(nextId);
         let childList = nodeChildLists.get(parentNode);
         if (!childList) {
@@ -1066,8 +1071,10 @@ export function buildVirtualFolderTree(opts = {}) {
           const name = cls.className ?? cls.name;
           const lang = String(cls.language || 'objc').toLowerCase();
           const methods = Array.isArray(cls.methods) ? cls.methods : [];
-          for (let j = 0; j < methods.length; j++) {
-            const m = methods[j];
+          const classMethods = Array.isArray(cls.classMethods) ? cls.classMethods : [];
+          const allMethods = classMethods.length > 0 ? methods.concat(classMethods) : methods;
+          for (let j = 0; j < allMethods.length; j++) {
+            const m = allMethods[j];
             const fnVa = toBigIntOrNull(m?.imp ?? m?.fnVa ?? m?.addr ?? m?.va);
             if (fnVa == null) continue;
             if (lang === 'swift') placeSwiftClass(fnVa, name);

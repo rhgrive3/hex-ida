@@ -175,7 +175,8 @@ export function showSearch(app) {
     },
   });
 
-  let kind = app.store.get("searchKind") || "asm";
+  const rawKind = app.store.get("searchKind") || "asm";
+  let kind = ["asm", "text", "hex", "num", "addr"].includes(rawKind) ? rawKind : "asm";
 
   const chips = el("div", "chips");
   const defs = [
@@ -214,16 +215,17 @@ export function showSearch(app) {
   setKind(kind);
   setTimeout(() => input.focus(), 50);
 
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  input.addEventListener("keydown", (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === "Enter") run(); });
 
   let running = false;
 
   function setKind(k) {
-    kind = k;
-    app.store.set({ searchKind: k });
-    for (const [key, c] of chipEls) c.setAttribute("aria-pressed", String(key === k));
-    input.placeholder = t("search.ph." + k);
-    status.textContent = t("search.help." + k, { region: region.name });
+    const safeKind = chipEls.has(k) ? k : "asm";
+    kind = safeKind;
+    app.store.set({ searchKind: safeKind });
+    for (const [key, c] of chipEls) c.setAttribute("aria-pressed", String(key === safeKind));
+    input.placeholder = t("search.ph." + safeKind);
+    status.textContent = t("search.help." + safeKind, { region: region.name });
   }
 
   function run() {

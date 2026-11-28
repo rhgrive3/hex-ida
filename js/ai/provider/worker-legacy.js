@@ -82,29 +82,27 @@ export async function handleGemini(request, env) {
   const upstreamReader = upstream.body.getReader();
   let cancelled = false;
   const readable = new ReadableStream({
-    start(controller) {
-      return (async () => {
-        try {
-          while (!cancelled) {
-            const { done, value } = await upstreamReader.read();
-            if (done || cancelled) break;
-            controller.enqueue(value);
-          }
+    async pull(controller) {
+      if (cancelled) return;
+      try {
+        const { done, value } = await upstreamReader.read();
+        if (cancelled) return;
+        if (done) {
           await cleanup();
-          if (!cancelled) {
-            try { controller.close(); } catch { /* stream already closed/cancelled */ }
-          }
-        } catch (error) {
-          await cleanup();
-          if (!cancelled) {
-            try { controller.error(error); } catch { /* stream already closed/cancelled */ }
-          }
+          try { controller.close(); } catch { /* stream already closed/cancelled */ }
+          return;
         }
-      })();
+        controller.enqueue(value);
+      } catch (error) {
+        await cleanup();
+        if (!cancelled) {
+          try { controller.error(error); } catch { /* stream already closed/cancelled */ }
+        }
+      }
     },
     async cancel(reason) {
       cancelled = true;
-      try { await upstreamReader.cancel(reason); } finally { await cleanup(); }
+      try { await upstreamReader.cancel(reason); } catch { /* ignore */ } finally { await cleanup(); }
     },
   });
   streamOwned = true;

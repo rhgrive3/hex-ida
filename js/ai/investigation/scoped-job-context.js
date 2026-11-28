@@ -4,6 +4,7 @@
  * Only an already loaded, idle job and its captured namespace may be borrowed.
  */
 import { EvidenceStore } from '../evidence.js';
+import { storeNamespaceKey } from '../runtime.js';
 import { HypothesisStore } from '../hypothesis.js';
 import { deepFreeze, stableDigest, lossyTypeWitness } from '../../core/identity/index.js';
 import { snapshotContractData, exactString, stringSet, contractFail } from '../../core/identity/structured.js';
@@ -53,7 +54,7 @@ export function createScopedJobContextProvider(runtime, { binaryId, getObligatio
       && !manager.pendingCheckpoints.has(jobId) && job.executionRecoveryPending !== true;
     if (!idle()) contractFail('investigation-job-not-idle');
     const view = jobInspection(job), capturedDigest = digest(view);
-    const key = `${binaryId}::${view.sessionId}`;
+    const key = storeNamespaceKey(binaryId, view.sessionId);
     const stores = runtime.storeNamespaces.get(key);
     if (!stores || runtime.storeNamespaceOwners.get(key) !== view.sessionId) return null;
     if (!(stores.evidenceStore instanceof EvidenceStore) || !(stores.hypothesisStore instanceof HypothesisStore)

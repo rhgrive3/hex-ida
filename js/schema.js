@@ -10,7 +10,7 @@ const rn = (w) => (w >>> 5) & 31;
 const rm = (w) => (w >>> 16) & 31;
 
 function addSubImm(w) {
-  if (W.masked(w, 0x1f000000) !== 0x11000000) return null;
+  if (W.masked(w, 0x1f800000) !== 0x11000000) return null;
   if (((w >>> 29) & 1) === 1 && rd(w) === 31) return null;
   const imm = ((w >>> 10) & 0xfff) << (((w >>> 22) & 1) ? 12 : 0);
   return { d: rd(w), n: rn(w), imm, sub: ((w >>> 30) & 1) === 1 };
@@ -27,9 +27,12 @@ function moveWide(w) {
 }
 
 function indexedAccess(w) {
-  if (W.masked(w, 0x3b200c00) !== 0x38200800) return null;
-  const size = 1 << ((w >>> 30) & 3);
-  return { load: ((w >>> 22) & 1) === 1, size, base: rn(w), index: rm(w), reg: rd(w), stride: ((w >>> 12) & 1) === 1 ? size : 1 };
+  if (W.masked(w, 0x3f200c00) !== 0x38200800) return null;
+  const sizeBits = (w >>> 30) & 3;
+  const opc = (w >>> 22) & 3;
+  if (sizeBits === 3 && opc === 2) return null;
+  const size = 1 << sizeBits;
+  return { load: opc !== 0, size, base: rn(w), index: rm(w), reg: rd(w), stride: ((w >>> 12) & 1) === 1 ? size : 1 };
 }
 
 function plainAccess(w) {

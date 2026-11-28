@@ -184,10 +184,12 @@ export class NotesIdbBackend {
 
     this._closed = false;
     this._openPromise = new Promise((resolve, reject) => {
+      let settled = false;
       let req;
       try {
         req = this._idbFactory.open(this._dbName, NOTES_IDB_VERSION);
       } catch (err) {
+        settled = true;
         this._openPromise = null;
         reject(normalizeNotesIdbError(err, 'Failed to open IndexedDB'));
         return;
@@ -216,6 +218,16 @@ export class NotesIdbBackend {
 
       req.onsuccess = () => {
         const db = req.result;
+        if (settled || this._closed) {
+          try { db?.close?.(); } catch { /* ignore */ }
+          if (!settled) {
+            settled = true;
+            this._openPromise = null;
+            reject(normalizeNotesIdbError(new Error('IndexedDB closed during open'), 'IndexedDB closed during open'));
+          }
+          return;
+        }
+        settled = true;
         this._db = db;
         this._openPromise = null;
         if (typeof db.onversionchange !== 'undefined' || 'onversionchange' in db) {
@@ -233,12 +245,17 @@ export class NotesIdbBackend {
       };
 
       req.onerror = () => {
+        if (settled) return;
+        settled = true;
         this._openPromise = null;
         reject(normalizeNotesIdbError(req.error, 'Failed to open IndexedDB'));
       };
 
       req.onblocked = () => {
-        // Leave pending until unblocked or errored; do not hang silently if factory errors.
+        if (settled) return;
+        settled = true;
+        this._openPromise = null;
+        reject(normalizeNotesIdbError(new Error('IndexedDB open blocked'), 'IndexedDB open blocked'));
       };
     });
 

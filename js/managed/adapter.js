@@ -220,6 +220,83 @@ function populateDexImage(image, managedImage) {
   }
 }
 
+function populateCilImage(image, managedImage) {
+  const bodies = Array.isArray(managedImage?.methodBodies) ? managedImage.methodBodies : [];
+  const methods = Array.isArray(managedImage?.methods) ? managedImage.methods : [];
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    if (!body) continue;
+    const offset = BigInt(body.codeOffset ?? body.headerOffset ?? 0);
+    const size = BigInt(body.bytecode?.byteLength ?? body.codeSize ?? 0);
+    const method = methods[i];
+    const name = method?.name || `cil_method_${i}`;
+    image.functions.push({
+      address: offset,
+      end: size > 0n ? offset + size : null,
+      size: size > 0n ? size : null,
+      name,
+      methodIdx: i,
+      source: 'cil-method-body',
+      exactFunctionStart: true,
+      confidence: 1,
+      extentConfidence: size > 0n ? 1 : null,
+      extentInferred: false,
+    });
+    image.symbols.push({
+      name,
+      address: offset,
+      size,
+      defined: true,
+      exported: false,
+      type: 'function',
+      source: 'cil-method-body',
+    });
+  }
+}
+
+function populateJvmImage(image, managedImage) {
+  const methods = Array.isArray(managedImage?.methods) ? managedImage.methods : [];
+  const className = managedImage?.className || '';
+  for (let i = 0; i < methods.length; i++) {
+    const method = methods[i];
+    if (!method?.code) continue;
+    const offset = BigInt(method.code.offset ?? 0);
+    const size = BigInt(method.code.bytecode?.byteLength ?? method.code.codeLength ?? 0);
+    const name = className ? `${className}.${method.name || `method_${i}`}` : (method.name || `jvm_method_${i}`);
+    const isPublic = ((method.accessFlags || 0) & 0x0001) !== 0;
+    image.functions.push({
+      address: offset,
+      end: size > 0n ? offset + size : null,
+      size: size > 0n ? size : null,
+      name,
+      methodIdx: i,
+      source: 'jvm-method-code',
+      exactFunctionStart: true,
+      confidence: 1,
+      extentConfidence: size > 0n ? 1 : null,
+      extentInferred: false,
+    });
+    image.symbols.push({
+      name,
+      address: offset,
+      size,
+      defined: true,
+      exported: isPublic,
+      type: 'function',
+      source: 'jvm-method-code',
+    });
+    if (isPublic) {
+      image.exports.push({
+        name,
+        kind: 'method',
+        index: i,
+        address: offset,
+        source: 'jvm-method-code',
+      });
+    }
+  }
+}
+
 export function adaptManagedImage(managedImage, {
   frontendId,
   bytes = null,
@@ -235,16 +312,22 @@ export function adaptManagedImage(managedImage, {
     ? BigInt(fileSize)
     : BigInt(rawBytes.byteLength || Number(source?.size ?? 0n));
 
+  if (id !== 'wasm' && id !== 'dex' && id !== 'cil' && id !== 'jvm') {
+    throw new TypeError(`managed-adapter-unsupported-frontend:${id}`);
+  }
   const arch = id === 'wasm' ? 'wasm32' : (id === 'dex' ? 'dalvik' : id);
-  const bits = id === 'wasm' && (managedImage?.memories || []).some((m) => m?.addressType === 'i64') ? 64 : 32;
-  const platform = id === 'wasm' ? 'wasm' : (id === 'dex' ? 'android' : id);
+  const bits = id === 'wasm' && (managedImage?.memories || []).some((m) => m?.addressType === 'i64')
+    ? 64
+    : (id === 'cil' && managedImage?.requires64Bit === true ? 64 : 32);
+  const platform = id === 'wasm' ? 'wasm' : (id === 'dex' ? 'android' : (id === 'cil' ? 'dotnet' : 'jvm'));
+  const endian = id === 'jvm' ? 'big' : 'little';
 
   const image = new BinaryImage(rawBytes, {
     source,
     format: id,
     arch,
     bits,
-    endian: 'little',
+    endian,
     platform,
     fileSize: resolvedFileSize,
     metadata: {
@@ -266,6 +349,10 @@ export function adaptManagedImage(managedImage, {
     populateWasmImage(image, managedImage);
   } else if (id === 'dex') {
     populateDexImage(image, managedImage);
+  } else if (id === 'cil') {
+    populateCilImage(image, managedImage);
+  } else if (id === 'jvm') {
+    populateJvmImage(image, managedImage);
   }
 
   image.finalize();

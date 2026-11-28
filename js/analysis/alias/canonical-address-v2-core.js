@@ -539,7 +539,7 @@ function buildContext(ir, options) {
     list.push(use);
     ssaUsesByEntity.set(key, list);
   }
-  for (const list of ssaUsesByEntity.values()) list.sort((a, b) => String(a.useId).localeCompare(String(b.useId)));
+  for (const list of ssaUsesByEntity.values()) list.sort((a, b) => { const sa = String(a.useId); const sb = String(b.useId); return sa < sb ? -1 : sa > sb ? 1 : 0; });
   cached.ssa = options.ssa;
   cached.shape = shape;
   cached.core = { values, nodes, blocks, nodePosition, ssaDefinitions, ssaUsesByEntity };

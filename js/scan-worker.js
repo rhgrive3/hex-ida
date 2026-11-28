@@ -2,6 +2,7 @@
 
 importScripts('./words.js', './worker-budget.js', './address-provenance.js', './scan-core.js');
 
+const MAX_CANCELLED_REQUESTS = 4096;
 let currentEpoch = 0;
 const cancelledRequests = new Set();
 const activeJobIds = new Set();
@@ -9,6 +10,27 @@ const cancelledJobIds = new Set();
 
 function requestKey(epoch, requestId) {
   return `${epoch ?? 0}:${requestId ?? ''}`;
+}
+
+function addCancelledRequest(epoch, requestId) {
+  const key = requestKey(epoch, requestId);
+  if (cancelledRequests.has(key)) cancelledRequests.delete(key);
+  while (cancelledRequests.size >= MAX_CANCELLED_REQUESTS) {
+    const oldest = cancelledRequests.values().next().value;
+    if (oldest === undefined) break;
+    cancelledRequests.delete(oldest);
+  }
+  cancelledRequests.add(key);
+}
+
+function pruneCancelledRequestsBefore(minEpoch) {
+  for (const key of [...cancelledRequests]) {
+    const sep = key.indexOf(':');
+    const keyEpoch = sep >= 0 ? Number(key.slice(0, sep)) : NaN;
+    if (!Number.isFinite(keyEpoch) || keyEpoch < minEpoch) {
+      cancelledRequests.delete(key);
+    }
+  }
 }
 
 function isCancelled(requestId, epoch, id) {
@@ -22,7 +44,7 @@ async function handleTask(msg) {
   const { t, id, epoch, requestId } = msg;
   if (epoch != null && epoch > currentEpoch) {
     currentEpoch = epoch;
-    cancelledRequests.clear();
+    pruneCancelledRequestsBefore(currentEpoch);
     cancelledJobIds.clear();
   }
   if (id != null) activeJobIds.add(id);
@@ -107,16 +129,16 @@ self.onmessage = function onScanWorkerMessage(event) {
         cancelledJobIds.add(msg.id);
       }
     } else if (msg.requestId != null) {
-      cancelledRequests.add(requestKey(msg.epoch, msg.requestId));
+      addCancelledRequest(msg.epoch, msg.requestId);
     } else if (msg.epoch != null) {
       if (msg.epoch + 1 > currentEpoch) {
         currentEpoch = msg.epoch + 1;
-        cancelledRequests.clear();
+        pruneCancelledRequestsBefore(currentEpoch);
         cancelledJobIds.clear();
       }
     } else {
       currentEpoch++;
-      cancelledRequests.clear();
+      pruneCancelledRequestsBefore(currentEpoch);
       cancelledJobIds.clear();
     }
     return;

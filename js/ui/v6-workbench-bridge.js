@@ -1220,7 +1220,8 @@ export class V6Workbench {
       return { kind, controller, mounted: false };
     }
     const userOnClose = typeof options.onClose === 'function' ? options.onClose : null;
-    const mounted = renderFn(controller, {
+    let mounted = null;
+    mounted = renderFn(controller, {
       document: doc,
       container,
       ...options,
@@ -1232,6 +1233,14 @@ export class V6Workbench {
         safeInvokeCallback(userOnClose);
       },
     });
+    if (
+      mounted?.element
+      && typeof container.appendChild === 'function'
+      && !mounted.element.isConnected
+      && mounted.element.parentNode !== container
+    ) {
+      container.appendChild(mounted.element);
+    }
     this._activePopoverCleanup = () => {
       mounted?.destroy?.();
       controller?.close?.();

@@ -45,10 +45,7 @@ export class AIRuntime {
   }
 
   storesFor(session, binaryId) {
-    const binTag = binaryId == null
-      ? '<none>'
-      : String(binaryId).replace(/%/g, '%25').replace(/::/g, '%3A%3A').replace(/^<none>$/, '%3Cnone%3E');
-    const key = `${binTag}::${String(session.id)}`;
+    const key = storeNamespaceKey(binaryId, session.id);
     let stores = this.storeNamespaces.get(key);
     if (stores) return stores;
     const hasPersistedState = (session.confirmedFindings?.length || 0) > 0
@@ -272,6 +269,13 @@ function isPlainObject(value) {
   if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+export function storeNamespaceKey(binaryId, sessionId) {
+  const binTag = binaryId == null
+    ? '<none>'
+    : String(binaryId).replace(/%/g, '%25').replace(/::/g, '%3A%3A').replace(/^<none>$/, '%3Cnone%3E');
+  return `${binTag}::${String(sessionId)}`;
 }
 
 export function createAIRuntime(options) { return new AIRuntime(options); }

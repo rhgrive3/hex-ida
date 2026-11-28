@@ -597,12 +597,24 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
         break;
       }
 
-      case 0x59: // dup
+      case 0x59: { // dup
         mnemonic = 'dup';
-        consumedValues.push({ id: 'top' });
-        producedValues.push({ id: 'dup1' }, { id: 'dup2' });
+        const topCategory = stackCategories[stackCategories.length - 1];
+        if (stackModelTrusted && topCategory === 2) {
+          completeness = 'partial';
+          stackModelTrusted = false;
+          unknownEffects.push({ category: 'stack', reason: 'jvm-dup-category2-top-invalid' });
+        } else {
+          consumedValues.push({ id: 'top' });
+          if (stackModelTrusted && topCategory === 1) {
+            producedValues.push({ id: 'dup1', category: 1 }, { id: 'dup2', category: 1 });
+          } else {
+            producedValues.push({ id: 'dup1' }, { id: 'dup2' });
+          }
+        }
         currentStackHeight++;
         break;
+      }
 
       // iadd (0x60), isub (0x64), imul (0x68), idiv (0x6C), irem (0x70), iand (0x7E), ior (0x80), ixor (0x82), ishl (0x78), ishr (0x7A), iushr (0x7C)
       case 0x60: case 0x64: case 0x68: case 0x6c: case 0x70: case 0x78: case 0x7a: case 0x7c: case 0x7e: case 0x80: case 0x82:

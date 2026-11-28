@@ -310,6 +310,7 @@ export function parseMachOSource(input, options = {}, prefix = null, rangeOption
         entry.retire();
         throw error;
       });
+    entry.promise.catch(() => {});
     if (cache.size >= 32) {
       for (const [oldKey, oldEntry] of cache) {
         if (oldEntry.waiters === 0) {

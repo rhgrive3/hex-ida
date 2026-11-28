@@ -104,9 +104,18 @@ function compareBigInt(a, b) {
  * @param {unknown} source
  * @returns {Map<bigint, unknown>}
  */
-function normalizeFnMap(source) {
+function isFastBigIntMap(source) {
+  if (!(source instanceof Map) || source.size === 0) return false;
+  for (const [k, v] of source.entries()) {
+    if (typeof k !== 'bigint' || k < 0n || v == null) return false;
+  }
+  return true;
+}
+
+function normalizeFnMap(source, allowDirectBigIntMap = false) {
+  if (!source || typeof source !== 'object') return new Map();
+  if (allowDirectBigIntMap && isFastBigIntMap(source)) return source;
   const out = new Map();
-  if (!source || typeof source !== 'object') return out;
   if (source instanceof Map) {
     for (const [k, v] of source.entries()) {
       const va = toBigIntVa(k);
@@ -192,8 +201,8 @@ function extractUniqueSortedStrings(arr) {
  *   }>,
  *   methodsByFn: Map<bigint, {
  *     fnVa: bigint,
- *     classId: string,
- *     className: string,
+ *     classId: string|null,
+ *     className: string|null,
  *     language: 'cpp'|'objc'|'swift'|'symbol',
  *     methodName: string|null,
  *     slotIndex: number|null,
@@ -393,7 +402,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
       addPartialReason('cxx_rtti_partial');
     }
 
-    const byFunctionMap = normalizeFnMap(cxxRtti.byFunction);
+    const byFunctionMap = normalizeFnMap(cxxRtti.byFunction, true);
     const cxxClasses = Array.isArray(cxxRtti.classes) ? cxxRtti.classes : [];
     for (let i = 0; i < cxxClasses.length; i++) {
       const cls = cxxClasses[i];
@@ -418,7 +427,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
         if (fnVa == null) continue;
         const link = byFunctionMap.get(fnVa) || null;
         const isPrimary = link
-          ? (link.primaryOwner === className || (link.primaryOwner == null && m.isPrimaryOwner !== false))
+          ? (link.primaryOwner === className || (link.primaryOwner == null && !link.isShared && m.isPrimaryOwner !== false))
           : (m.isPrimaryOwner !== false);
         registerMethod(rec, {
           fnVa,
@@ -437,19 +446,34 @@ export function normalizeUnifiedMetadata(opts = {}) {
       if (methodsByFn.has(fnVa)) continue;
       const primaryName = normalizeNonEmptyString(link.primaryOwner);
       const sharedOwners = extractUniqueSortedStrings(link.sharedOwners);
-      const ownerName = primaryName || (sharedOwners.length > 0 ? sharedOwners[0] : null);
-      if (!ownerName) continue;
+      if (!primaryName) {
+        if (sharedOwners.length === 0) continue;
+        const normSlot = typeof link.slotIndex === 'number' && Number.isInteger(link.slotIndex) && link.slotIndex >= 0
+          ? link.slotIndex
+          : null;
+        methodsByFn.set(fnVa, {
+          fnVa,
+          classId: null,
+          className: null,
+          language: 'cpp',
+          methodName: null,
+          slotIndex: normSlot,
+          isShared: true,
+          sharedOwners,
+        });
+        continue;
+      }
       const rec = getOrCreateClass({
         language: 'cpp',
-        className: ownerName,
-        confidence: primaryName ? 'high' : 'medium',
+        className: primaryName,
+        confidence: 'high',
       });
       if (!rec) continue;
       registerMethod(rec, {
         fnVa,
         methodName: null,
         slotIndex: link.slotIndex ?? null,
-        isShared: Boolean(link.isShared || !primaryName),
+        isShared: Boolean(link.isShared),
         sharedOwners,
         isPrimaryForGlobal: true,
       });

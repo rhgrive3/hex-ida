@@ -35,18 +35,24 @@ function mask(v, bits) {
  * normal ARM64 way to assemble constants larger than 16 bits. We evaluate that
  * SSA expression here rather than guessing from the last MOVK fragment.
  */
-function provenConstant(value, memo, active = new Set()) {
+const MAX_COMPARE_WALK_DEPTH = 128;
+
+function provenConstant(value, memo, active = new Set(), depth = 0, state = null) {
   if (!value) return null;
   if (value.const != null) return value.const;
   if (memo.has(value.id)) return memo.get(value.id);
-  if (active.has(value.id)) return null;
+  if (depth >= MAX_COMPARE_WALK_DEPTH || active.has(value.id)) {
+    if (state) state.incomplete = true;
+    return null;
+  }
   active.add(value.id);
 
+  const localState = { incomplete: false };
   let result = null;
   const def = value.def;
   if (def && def.op === OP.MOV && def.args && def.args[0]) {
     const srcVal = def.args[0].value;
-    const inner = provenConstant(srcVal, memo, active);
+    const inner = provenConstant(srcVal, memo, active, depth + 1, localState);
     if (inner != null) {
       const dstBits = value.bits != null ? validBits(value.bits) : (srcVal?.bits != null ? validBits(srcVal.bits) : 64);
       if (dstBits != null) {
@@ -63,11 +69,11 @@ function provenConstant(value, memo, active = new Set()) {
       }
     }
   } else if (def && def.op === OP.PHI && def.args && def.args.length) {
-    const vals = def.args.map((a) => provenConstant(a && a.value, memo, active));
+    const vals = def.args.map((a) => provenConstant(a && a.value, memo, active, depth + 1, localState));
     if (vals.length && vals.every((v) => v != null && v === vals[0])) result = vals[0];
   } else if (def && def.op === OP.BFI && def.args && def.args.length >= 2) {
-    const old = provenConstant(def.args[0].value, memo, active);
-    const inserted = provenConstant(def.args[1].value, memo, active);
+    const old = provenConstant(def.args[0].value, memo, active, depth + 1, localState);
+    const inserted = provenConstant(def.args[1].value, memo, active, depth + 1, localState);
     const lsb = def.extra && Number.isInteger(def.extra.lsb) ? def.extra.lsb : null;
     const width = def.extra && Number.isInteger(def.extra.width) ? def.extra.width : null;
     if (old != null && inserted != null && lsb != null && width != null && width > 0 && width <= 64 && lsb >= 0 && lsb + width <= 64) {
@@ -76,7 +82,7 @@ function provenConstant(value, memo, active = new Set()) {
       result = mask((old & ~fieldMask) | piece, value.bits || 64);
     }
   } else if (def && def.op === OP.BFX && def.args && def.args[0]) {
-    const src = provenConstant(def.args[0].value, memo, active);
+    const src = provenConstant(def.args[0].value, memo, active, depth + 1, localState);
     const lsb = def.extra && Number.isInteger(def.extra.lsb) ? def.extra.lsb : null;
     const width = def.extra && Number.isInteger(def.extra.width) ? def.extra.width : null;
     const bits = value.bits || 64;
@@ -98,7 +104,11 @@ function provenConstant(value, memo, active = new Set()) {
   }
 
   active.delete(value.id);
-  memo.set(value.id, result);
+  if (localState.incomplete) {
+    if (state) state.incomplete = true;
+  } else {
+    memo.set(value.id, result);
+  }
   return result;
 }
 
@@ -107,24 +117,32 @@ function provenConstant(value, memo, active = new Set()) {
  * such as an exact width truncation. This follows only projected def-use edges;
  * it does not infer a register from instruction text or architecture names.
  */
-function provenRegister(value, memo, active = new Set()) {
+function provenRegister(value, memo, active = new Set(), depth = 0, state = null) {
   if (!value) return null;
   if (value.reg) return value.reg;
   if (memo.has(value.id)) return memo.get(value.id);
-  if (active.has(value.id)) return null;
+  if (depth >= MAX_COMPARE_WALK_DEPTH || active.has(value.id)) {
+    if (state) state.incomplete = true;
+    return null;
+  }
   active.add(value.id);
 
+  const localState = { incomplete: false };
   let result = null;
   const def = value.def;
   if (def && def.op === OP.MOV && def.args && def.args[0]) {
-    result = provenRegister(def.args[0].value, memo, active);
+    result = provenRegister(def.args[0].value, memo, active, depth + 1, localState);
   } else if (def && def.op === OP.PHI && def.args && def.args.length) {
-    const regs = def.args.map((a) => provenRegister(a && a.value, memo, active));
+    const regs = def.args.map((a) => provenRegister(a && a.value, memo, active, depth + 1, localState));
     if (regs.length && regs[0] != null && regs.every((reg) => reg === regs[0])) result = regs[0];
   }
 
   active.delete(value.id);
-  memo.set(value.id, result);
+  if (localState.incomplete) {
+    if (state) state.incomplete = true;
+  } else {
+    memo.set(value.id, result);
+  }
   return result;
 }
 
@@ -134,9 +152,9 @@ function provenRegister(value, memo, active = new Set()) {
  * the comparison pair. Two constants are compiler-folding noise; zero constants
  * means there is no threshold we can state.
  */
-export function findIrConstantComparisons(model, opts) {
+export function findIrConstantComparisons(model, opts, precomputedIr = null) {
   if (!model || !model.instructions || !model.instructions.length) return [];
-  const ir = irFor(model, opts && opts.ir);
+  const ir = precomputedIr || irFor(model, opts && opts.ir);
   if (!ir) return [];
 
   // Large game functions can contain thousands of comparisons. Row lookup used

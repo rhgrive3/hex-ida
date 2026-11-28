@@ -339,6 +339,7 @@ export function showClassTree(app, opts = {}) {
   const clearBtn = button(pick('クリア', 'Clear'), 'chip class-tree-clear-btn', () => {
     searchInput.value = '';
     renderTreeMode();
+    if (isFocusedFolderView) resetToRootTree();
   });
   setStyles(clearBtn, {
     minHeight: '40px',
@@ -805,6 +806,7 @@ export function showClassTree(app, opts = {}) {
   }
 
   searchInput.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter') {
       if (searchTimer != null) {
         clearTimeout(searchTimer);
@@ -823,6 +825,7 @@ export function showClassTree(app, opts = {}) {
     const val = (searchInput.value || '').trim();
     if (!val) {
       renderTreeMode();
+      if (isFocusedFolderView) resetToRootTree();
       return;
     }
     searchTimer = setTimeout(() => {

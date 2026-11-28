@@ -1,7 +1,7 @@
 import { assemble as assembleArm64 } from '../../patch.js';
 import { extendArm64WithArm64eEffects, isArm64ePointerAuthenticationInstruction } from './arm64e/effects.js';
 import { isArm64eAuthenticatedLoadInstruction } from './arm64e/effects-memory.js';
-import { extendArm64eWithPacmEffects } from './arm64e/effects-pacm.js';
+import { extendArm64eWithPacmEffects, isArm64ePacmInstruction } from './arm64e/effects-pacm.js';
 import { arm64ePointerAuthenticationOperandShapeFailureBundle } from './arm64e/encoding.js';
 import { ARM64_MACHINE_EFFECTS_SEMANTIC_VERSION, liftArm64MachineEffects } from './arm64/effects/index.js';
 import { decorateArm64BtypeEffects } from './arm64/effects/btype.js';
@@ -28,7 +28,24 @@ const X86_SYSCALL_OPS = new Set(['syscall','sysret','sysretq']);
 const RISCV_COND_BRANCH_OPS = new Set(['beq','bne','blt','bge','bltu','bgeu']);
 const RISCV_DIRECT_TARGET_OPS = new Set(['jal','beq','bne','blt','bge','bltu','bgeu']);
 
-const ARM64_PAUTH_HINT_NOPS = new Set(['paciasp', 'pacibsp', 'autiasp', 'autibsp', 'paciaz', 'pacibz', 'autiaz', 'autibz', 'pacia1716', 'pacib1716', 'autia1716', 'autib1716', 'xpaclri']);
+const ARM64_PAUTH_HINT_NOPS = new Set(['paciasp', 'pacibsp', 'autiasp', 'autibsp', 'paciaz', 'pacibz', 'autiaz', 'autibz', 'pacia1716', 'pacib1716', 'autia1716', 'autib1716', 'xpaclri', 'pacm']);
+
+function isArm64PacmHintAlias(decoded) {
+  const op = typeof decoded?.mnemonic === 'string' ? decoded.mnemonic.trim().toLowerCase() : '';
+  if (op !== 'hint') return false;
+  const ops = Array.isArray(decoded?.operands) ? decoded.operands : [];
+  if (ops.length !== 1) return false;
+  const raw = ops[0]?.value ?? ops[0]?.imm ?? ops[0]?.immediate ?? ops[0]?.text;
+  if (typeof raw === 'bigint') return raw === 0x27n;
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw === 0x27;
+  if (typeof raw === 'string') {
+    const text = raw.trim().toLowerCase().replace(/^#/, '');
+    if (/^(?:0x[0-9a-f]+|[0-9]+)$/.test(text)) {
+      try { return BigInt(text) === 0x27n; } catch { return false; }
+    }
+  }
+  return false;
+}
 
 function arm64ControlFlow(instruction) {
   const rawMnemonic = instruction?.mnemonic;
@@ -155,7 +172,7 @@ const liftArm64eMachineEffects = (decoded, context = {}) => {
 };
 
 const liftArm64ArchitectureMachineEffects = (decoded, context = {}) => {
-  if (isArm64ePointerAuthenticationInstruction(decoded) || isArm64eAuthenticatedLoadInstruction(decoded)) {
+  if (isArm64ePointerAuthenticationInstruction(decoded) || isArm64eAuthenticatedLoadInstruction(decoded) || isArm64ePacmInstruction(decoded) || isArm64PacmHintAlias(decoded)) {
     const pacRequested = context.pacRequested ?? context.pacPolicy?.pacRequested ?? context.aarch64SecurityFeatures?.pacRequested ?? context.arm64GnuProperty?.pacRequested ?? context.arm64Bti?.pacRequested ?? context.image?.metadata?.arm64GnuProperty?.pacRequested ?? context.image?.metadata?.arm64Bti?.pacRequested ?? null;
     const pacEnabled = context.pacEnabled ?? context.runtime?.pacEnabled ?? null;
 
@@ -182,7 +199,7 @@ const liftArm64ArchitectureMachineEffects = (decoded, context = {}) => {
 
     if (pacEnabled === false || pacRequested === false) {
       const mnemonic = typeof decoded?.mnemonic === 'string' ? decoded.mnemonic.toLowerCase() : '';
-      if (ARM64_PAUTH_HINT_NOPS.has(mnemonic)) {
+      if (ARM64_PAUTH_HINT_NOPS.has(mnemonic) || isArm64ePacmInstruction(decoded) || isArm64PacmHintAlias(decoded)) {
         const instructionId = decoded.instructionId || context.instructionId || 'arm64:pauth:nop';
         return createMachineEffectBundle({
           instructionId,

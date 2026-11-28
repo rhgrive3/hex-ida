@@ -269,10 +269,12 @@ export async function pinpointField(opts) {
      ここがこのツールの新しいところ。候補を並べて終わりにしない。 */
 
   let checked = 0;
+  const diagnostics = [];
   if (o.analyze) {
     const verified = new Set();
+    let aborted = false;
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      if (result.verdict === VERDICT.CONFIRMED) break;
+      if (aborted || result.verdict === VERDICT.CONFIRMED) break;
       if (cancelled() || spent(o)) break;
       /*
        * recall lane の候補は metadata-only のままにする。語並び・語彙の一致は
@@ -299,7 +301,14 @@ export async function pinpointField(opts) {
            * 3 位以下を深追いしても、決着には効かないので。
            */
           await verifyCandidate(c, goal, o, { deep: ranked.indexOf(c) < 4 }, fields);
-        } catch { /* 1 個読めなくても、ほかは確かめる */ }
+        } catch (err) {
+          if (isCancellationError(err)) {
+            aborted = true;
+            diagnostics.push({ phase: 'verify-field', key: c.key, cancelled: true, message: String(err?.message || err) });
+            break;
+          }
+          diagnostics.push({ phase: 'verify-field', key: c.key, message: String(err?.message || err) });
+        }
         if (c.evidence.length !== beforeLen) dirty.push(c);
         checked++;
       }
@@ -342,6 +351,7 @@ export async function pinpointField(opts) {
     universe,
     checked,
     changeSites,
+    ...(diagnostics.length ? { diagnostics } : {}),
   };
 }
 
@@ -608,6 +618,16 @@ function findAccessors(cls, iv) {
  * 「開いた瞬間に終わっている」が守れなくなる。使い切ったら検証はやめて、
  * 決着していないことを正直に返す（無理に断定しない）。
  */
+function isCancellationError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.reason === 'per-function-budget-exceeded' || err.message === 'per-function-budget-exceeded') return false;
+  return err.name === 'AbortError'
+    || err.code === 'ABORT_ERR'
+    || err.code === 'pinpoint-analysis-aborted'
+    || err.type === 'cancelled'
+    || err.reason === 'cancelled';
+}
+
 function spent(o) {
   const b = o.budget;
   if (!b) return false;
@@ -943,6 +963,7 @@ export async function pinpointLocation(opts) {
   if (!byKey.size) return Object.assign({}, empty, { checked, missing: ['no-value-change'] });
 
   /* 2. コード全体で、同じ場所を触っている命令がいくつあるかを数える */
+  const diagnostics = [];
   let list = Array.from(byKey.values());
   if (o.scanAccess && !cancelled()) {
     try {
@@ -958,7 +979,23 @@ export async function pinpointLocation(opts) {
         e.siteCount = sites.length;
         e.sites = groupSites(sites, program, o.fields, null);
       }
-    } catch { /* 数えられなくても、形の証拠だけで並べる */ }
+    } catch (err) {
+      if (isCancellationError(err)) {
+        diagnostics.push({ phase: 'scan-access', cancelled: true, message: String(err?.message || err) });
+        return {
+          kind: 'location',
+          verdict: VERDICT.UNKNOWN,
+          winner: null,
+          candidates: [],
+          cancelled: true,
+          diagnostics,
+        };
+      }
+      diagnostics.push({
+        phase: 'scan-access',
+        message: String(err?.message || err),
+      });
+    }
   }
 
   /*
@@ -1148,6 +1185,7 @@ export async function pinpointLocation(opts) {
     universe: list.length,
     checked,
     changeSites: result.top ? (result.top.sites || []) : [],
+    ...(diagnostics.length ? { diagnostics } : {}),
   };
 }
 
@@ -1284,10 +1322,12 @@ export async function pinpointFunction(opts) {
   }
 
   let checked = 0;
+  const diagnostics = [];
   if (o.analyze) {
     const seen = new Set();
+    let aborted = false;
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      if (result.verdict === VERDICT.CONFIRMED) break;
+      if (aborted || result.verdict === VERDICT.CONFIRMED) break;
       if (cancelled() || spent(o)) break;
       const targets = candidates.filter((c) => !seen.has(c.key)).slice(0, VERIFY_ROUND);
       if (!targets.length) break;
@@ -1298,7 +1338,14 @@ export async function pinpointFunction(opts) {
         progress({ phase: 'verify-fn', done: checked, all: checked + targets.length });
         charge(o);
         const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch { /* 読めなくても続ける */ }
+        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+          if (isCancellationError(err)) {
+            aborted = true;
+            diagnostics.push({ phase: 'verify-fn', key: c.key, cancelled: true, message: String(err?.message || err) });
+            break;
+          }
+          diagnostics.push({ phase: 'verify-fn', key: c.key, message: String(err?.message || err) });
+        }
         if (c.evidence.length !== beforeLen) dirty.push(c);
         checked++;
       }
@@ -1308,7 +1355,7 @@ export async function pinpointFunction(opts) {
         result = decide(candidates);
       }
     }
-    if (expandedCallers.length && result.verdict !== VERDICT.CONFIRMED && !cancelled() && !spent(o)) {
+    if (!aborted && expandedCallers.length && result.verdict !== VERDICT.CONFIRMED && !cancelled() && !spent(o)) {
       const pendingCallers = expandedCallers.filter((c) => !seen.has(c.key));
       const dirty = [];
       for (const c of pendingCallers) {
@@ -1317,7 +1364,14 @@ export async function pinpointFunction(opts) {
         progress({ phase: 'verify-fn', done: checked, all: checked + pendingCallers.length });
         charge(o);
         const beforeLen = c.evidence.length;
-        try { await verifyFunctionCandidate(c, goal, o); } catch { /* 読めなくても続ける */ }
+        try { await verifyFunctionCandidate(c, goal, o); } catch (err) {
+          if (isCancellationError(err)) {
+            aborted = true;
+            diagnostics.push({ phase: 'verify-fn-caller', key: c.key, cancelled: true, message: String(err?.message || err) });
+            break;
+          }
+          diagnostics.push({ phase: 'verify-fn-caller', key: c.key, message: String(err?.message || err) });
+        }
         if (c.evidence.length !== beforeLen) dirty.push(c);
         checked++;
       }
@@ -1358,6 +1412,7 @@ export async function pinpointFunction(opts) {
     tiedVerified,
     candidates: candidates.slice(0, resultLimit(o.limit, 12)),
     universe, checked,
+    ...(diagnostics.length ? { diagnostics } : {}),
   };
 }
 

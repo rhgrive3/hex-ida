@@ -492,7 +492,7 @@ export function linkWasmStructuralHints(opts = {}) {
           sharedOwners: Array.isArray(link.sharedOwners) ? [...link.sharedOwners] : [],
           baseClassNames,
         };
-        addTag(entry, 'vtable_member');
+        addTag(entry, link.isVtableRef ? 'vtable_ref' : 'vtable_member');
         addTag(entry, 'cxx_method');
         cxxMethodLinks++;
       }

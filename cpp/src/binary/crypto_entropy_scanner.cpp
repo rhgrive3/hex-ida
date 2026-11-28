@@ -205,15 +205,16 @@ uint32_t hex_scan_high_entropy_windows(
 
   uint32_t hits = 0u;
   uint32_t pos = 0u;
-  while (pos + window_size <= len && hits < max_hits) {
+  while (pos <= len && window_size <= len - pos && hits < max_hits) {
     uint32_t ent = entropy_from_hist_x1000(hist, window_size);
     if (ent >= threshold_x1000) {
       out_pairs[hits * 2u] = pos;
       out_pairs[hits * 2u + 1u] = ent;
       hits++;
     }
+    if (step > len - pos) break;
     uint32_t next_pos = pos + step;
-    if (next_pos + window_size > len) break;
+    if (window_size > len - next_pos) break;
     if (step < window_size) {
       for (uint32_t i = 0; i < step; ++i) {
         hist[data[pos + i]]--;

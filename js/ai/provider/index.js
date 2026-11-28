@@ -6,6 +6,42 @@ import { getAuthContext } from '../../auth/runtime-context.js';
 
 const CAPABILITIES_MAX_RESPONSE_BYTES = 64 * 1024;
 
+function isLoopbackHostname(hostname) {
+  const value = String(hostname || '').trim().toLowerCase();
+  return value === 'localhost' || value === '127.0.0.1' || value === '[::1]' || value === '::1';
+}
+
+export function canSendCapabilityToEndpoint(endpoint, trustedOrigins = null) {
+  const raw = typeof endpoint === 'string' ? endpoint.trim() : '';
+  if (!raw) return false;
+  if (raw.startsWith('/') && !raw.startsWith('//')) return true;
+  let url;
+  try { url = new URL(raw); } catch { return false; }
+  const isAllowedProtocol = (candidateUrl) =>
+    candidateUrl.protocol === 'https:' ||
+    (candidateUrl.protocol === 'http:' && isLoopbackHostname(candidateUrl.hostname));
+  if (!isAllowedProtocol(url)) return false;
+  const pageOrigin = typeof globalThis.location?.origin === 'string' ? globalThis.location.origin : null;
+  if (pageOrigin && pageOrigin !== 'null' && url.origin === pageOrigin) return true;
+  const apiBase = globalThis.__HEX_API_BASE__;
+  if (typeof apiBase === 'string' && apiBase.trim()) {
+    try {
+      const baseUrl = new URL(apiBase.trim());
+      if (isAllowedProtocol(baseUrl) && url.origin === baseUrl.origin) return true;
+    } catch { /* ignore invalid base */ }
+  }
+  if (Array.isArray(trustedOrigins)) {
+    for (const candidate of trustedOrigins) {
+      if (typeof candidate !== 'string' || !candidate.trim()) continue;
+      try {
+        const trustedUrl = new URL(candidate.trim());
+        if (isAllowedProtocol(trustedUrl) && url.origin === trustedUrl.origin) return true;
+      } catch { /* ignore */ }
+    }
+  }
+  return false;
+}
+
 async function currentAICapability() {
   try {
     const grant = await getAuthContext()?.auth?.aiCapability?.();
@@ -31,12 +67,13 @@ export class AIProvider {
 }
 
 export class WorkerAIProvider extends AIProvider {
-  constructor({ endpoint = '/api/ai/turn', capabilitiesEndpoint = null, fetchImpl = globalThis.fetch, timeoutMs = 110000, capabilities = {} } = {}) {
+  constructor({ endpoint = '/api/ai/turn', capabilitiesEndpoint = null, fetchImpl = globalThis.fetch, timeoutMs = 110000, capabilities = {}, trustedOrigins = null } = {}) {
     // Before the first Worker response reveals the selected inference adapter,
     // use the conservative envelope-safe limit. A quota-free preflight normally
     // replaces this with the server-derived provider-aware limit before turn 1.
     super({ capabilities: { provider: 'worker', contextTokens: 32768, maxOutputTokens: 8192, maxTools: 10, maxRequestBytes: 64 * 1024, ...capabilities } });
     this.endpoint = endpoint;
+    this.trustedOrigins = Array.isArray(trustedOrigins) ? [...trustedOrigins] : null;
     this.capabilitiesEndpoint = capabilitiesEndpoint || deriveCapabilitiesEndpoint(endpoint);
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
@@ -137,14 +174,13 @@ export class WorkerAIProvider extends AIProvider {
     this.controllers.add(controller);
     try {
       const response = await this.fetchImpl(this.capabilitiesEndpoint, { method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal });
-      if (!response?.ok) { this.capabilitiesPrepared = true; return this.getCapabilities(); }
+      if (!response?.ok) { return this.getCapabilities(); }
       // Capability discovery is optional, but its 64 KiB budget is a hard
       // transport bound: reject a declared oversize before materializing any body.
       const contentLength = Number(response.headers?.get?.('content-length'));
       if (contentLength > CAPABILITIES_MAX_RESPONSE_BYTES) {
         controller.abort('response-too-large');
         try { await response.body?.cancel?.('response-too-large'); } catch { /* best effort */ }
-        this.capabilitiesPrepared = true;
         return this.getCapabilities();
       }
       // Missing/untrusted Content-Length still stays bounded by the shared
@@ -152,8 +188,9 @@ export class WorkerAIProvider extends AIProvider {
       const text = await readBoundedText(response, CAPABILITIES_MAX_RESPONSE_BYTES, controller);
       let payload = null;
       try { payload = JSON.parse(text); } catch { /* conservative fallback below */ }
-      if (payload?.capabilities && typeof payload.capabilities === 'object') this.providerCapabilities = { ...this.providerCapabilities, ...payload.capabilities };
-      if (typeof payload?.configured === 'boolean') this.configured = payload.configured;
+      if (!payload || typeof payload !== 'object') return this.getCapabilities();
+      if (payload.capabilities && typeof payload.capabilities === 'object') this.providerCapabilities = { ...this.providerCapabilities, ...payload.capabilities };
+      if (typeof payload.configured === 'boolean') this.configured = payload.configured;
       this.capabilitiesPrepared = true;
       return this.getCapabilities();
     } catch (error) {
@@ -166,8 +203,8 @@ export class WorkerAIProvider extends AIProvider {
         throw interruptionError(options.signal || controller.signal);
       }
       // Capability discovery must not make the provider unavailable. A failed or
-      // timed-out preflight falls back to the conservative built-in budget.
-      this.capabilitiesPrepared = true;
+      // timed-out preflight falls back to the conservative built-in budget,
+      // while leaving capabilitiesPrepared false so a later turn can retry.
       return this.getCapabilities();
     } finally {
       clearTimeout(timeout);
@@ -184,7 +221,9 @@ export class WorkerAIProvider extends AIProvider {
     this.controllers.add(controller);
     try {
       if (controller.signal.aborted) throw interruptionError(options.signal || controller.signal);
-      const aiCapability = await currentAICapability();
+      const aiCapability = canSendCapabilityToEndpoint(this.endpoint, this.trustedOrigins)
+        ? await currentAICapability()
+        : null;
       const response = await requestJSON(this.endpoint, {
         sessionId: request.sessionId || null,
         mode: request.mode,

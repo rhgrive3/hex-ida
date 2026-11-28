@@ -302,6 +302,11 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     return { root:s.root };
   }
   app.setUiResume?.({ lastFunctionTab: 'overview' });
+  if (!app.store?.get?.('fileInfo')) {
+    const s = screen(text('関数', 'Function'), { id:'function', subtitle:addressText(address) });
+    s.body.append(renderBinaryUnboundCard(app));
+    return { root:s.root };
+  }
   const actions = h('div', 'ui-screen-actions');
   const starBtn = makeStarButton(app, address, currentFunctionName(app, address));
   const unsubBookmarks = app.bookmarks?.subscribe?.(() => starBtn._syncStar?.()) || null;
@@ -321,11 +326,6 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       ], r.left + r.width / 2, r.bottom + 4);
     },
   }));
-  if (!app.store?.get?.('fileInfo')) {
-    const s = screen(text('関数', 'Function'), { id:'function', subtitle:addressText(address) });
-    s.body.append(renderBinaryUnboundCard(app));
-    return { root:s.root };
-  }
   const s = screen(currentFunctionName(app, address), { id:'function', subtitle:addressText(address), actions });
   markMission(app, 'open-function', address);
   const libInfo = libraryInfoAt(app, address);
@@ -436,7 +436,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     }
   })();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
 function renderCanonicalClaims(app, router, route, meta, queries) {
@@ -674,7 +674,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       if (virtual) virtual.restoreState(state?.virtual);
       else pendingVirtualState = state?.virtual ?? null;
     },
-    dispose:() => { disposed = true; clearTimeout(timer); queryController?.abort('strings-view-disposed'); virtual?.dispose(); },
+    dispose:() => { disposed = true; clearTimeout(timer); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
   };
 }
 

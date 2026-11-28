@@ -1433,8 +1433,10 @@ export function foldMagic(n, depth) {
 
 /** 右へずらす連なりを 1 つにまとめる。`(X >> 32) >> 5` は `X >> 37`。 */
 function unwrapShift(n) {
+  if (!n || n.k !== 'bin' || (n.op !== 'shr' && n.op !== 'sar')) return null;
+  const expectedOp = n.op;
   let inner = n, shift = 0n;
-  while (inner && inner.k === 'bin' && (inner.op === 'shr' || inner.op === 'sar')) {
+  while (inner && inner.k === 'bin' && inner.op === expectedOp) {
     const k = constOf(inner.b);
     if (k == null || k <= 0n) break;
     shift += k;

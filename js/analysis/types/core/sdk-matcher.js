@@ -156,7 +156,7 @@ function compareCandidates(a, b, fpSdkVersion) {
   }
   const semCmp = compareVersionStr(b.pack.version || '0', a.pack.version || '0');
   if (semCmp !== 0) return semCmp;
-  return String(a.pack.id).localeCompare(String(b.pack.id));
+  const sa = String(a.pack.id); const sb = String(b.pack.id); return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
 /**

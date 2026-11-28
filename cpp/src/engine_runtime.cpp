@@ -28,6 +28,15 @@ uint32_t get_general_loss_flags();
 }  // namespace hex
 #endif
 
+namespace hex {
+namespace identity {
+void set_scratch_reset_hook(void (*hook)(void));
+}  // namespace identity
+namespace binary {
+void set_scratch_reset_hook(void (*hook)(void));
+}  // namespace binary
+}  // namespace hex
+
 namespace {
 
 constexpr uint32_t kEmitArenaBytes = 1536u * 1024u;
@@ -37,12 +46,23 @@ alignas(16) uint8_t g_image_storage[HEX_ENGINE_IMAGE_ARENA_BYTES];
 alignas(16) uint8_t g_ir_storage[HEX_ENGINE_IR_ARENA_BYTES];
 alignas(16) uint8_t g_scratch_storage[HEX_ENGINE_SCRATCH_ARENA_BYTES];
 alignas(16) uint8_t g_emit_storage[kEmitArenaBytes];
+alignas(16) uint8_t g_cfg_storage[HEX_ENGINE_CFG_ARENA_BYTES];
+alignas(16) uint8_t g_loop_storage[HEX_ENGINE_LOOP_ARENA_BYTES];
 
 hex::Arena g_image_arena;
 hex::Arena g_ir_arena;
 hex::Arena g_scratch_arena;
 hex::Arena g_emit_arena;
+hex::Arena g_cfg_arena;
+hex::Arena g_loop_arena;
 bool g_initialized = false;
+
+void reset_shared_scratch_arena() {
+#if defined(HEX_HAS_DECOMP_PASSES)
+  hex::decompiler::passes::clear_general_rodata_slice();
+#endif
+  g_scratch_arena.reset();
+}
 
 const char* g_last_text = nullptr;
 uint32_t g_last_text_len = 0u;
@@ -132,8 +152,12 @@ void clear_last_output() {
 
 void bind_all_subsystems() {
   hex::identity::bind_global_arena_ptr(&g_scratch_arena);
+  hex::identity::set_scratch_reset_hook(&reset_shared_scratch_arena);
   hex::binary::bind_global_arenas(&g_image_arena, &g_scratch_arena);
+  hex::binary::set_scratch_reset_hook(&reset_shared_scratch_arena);
   hex::ir::default_store().init(&g_ir_arena, &g_scratch_arena);
+  hex::cfg::bind_global_arena(&g_cfg_arena);
+  hex::loop::bind_global_arena(&g_loop_arena);
   // Dedicated fixed emit arena isolates c_emitter output/work buffers from g_scratch_arena.
   hex::decompiler::bind_arena(&g_emit_arena);
 }
@@ -630,6 +654,8 @@ HexStatus bind_external_arenas(
   g_ir_arena.init_fixed(ir_buf, ir_cap);
   g_scratch_arena.init_fixed(scratch_buf, scratch_cap);
   g_emit_arena.init_fixed(g_emit_storage, sizeof(g_emit_storage));
+  g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
+  g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   bind_all_subsystems();
   clear_last_output();
   g_initialized = true;
@@ -659,6 +685,8 @@ HexStatus hex_engine_init(void) {
   g_ir_arena.init_fixed(g_ir_storage, sizeof(g_ir_storage));
   g_scratch_arena.init_fixed(g_scratch_storage, sizeof(g_scratch_storage));
   g_emit_arena.init_fixed(g_emit_storage, sizeof(g_emit_storage));
+  g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
+  g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   bind_all_subsystems();
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::clear_general_rodata_slice();
@@ -683,10 +711,7 @@ void* hex_engine_scratch_alloc(uint32_t bytes) {
 HEX_WASM_EXPORT("hex_engine_scratch_reset")
 void hex_engine_scratch_reset(void) {
   ensure_initialized();
-#if defined(HEX_HAS_DECOMP_PASSES)
-  hex::decompiler::passes::clear_general_rodata_slice();
-#endif
-  g_scratch_arena.reset();
+  reset_shared_scratch_arena();
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_arm64")

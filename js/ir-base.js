@@ -637,7 +637,7 @@ export function irFor(model, opts) {
   if (!model || !model.instructions || !model.instructions.length) return null;
   const mode = getSemanticMigrationMode();
   const cacheMode = isLightweightIdentityActive() ? `${mode}:lw` : mode;
-  const nullKey = irForNullCacheKey(mode, opts);
+  const nullKey = irForNullCacheKey(cacheMode, opts);
   if (nullKey !== null && irNullCache.get(model)?.has(nullKey)) return null;
   const cacheable = opts == null
     || (typeof opts === 'object' && (Object.getPrototypeOf(opts) === Object.prototype || Object.getPrototypeOf(opts) === null) && Object.keys(opts).length === 0);

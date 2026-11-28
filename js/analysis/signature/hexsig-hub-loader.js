@@ -439,6 +439,6 @@ export function selectHexSigPacksForBinary(manifest, {
     }
     scored.push({ pack: p, score });
   }
-  scored.sort((a, b) => (b.score - a.score) || String(a.pack.packId).localeCompare(String(b.pack.packId)));
+  scored.sort((a, b) => (b.score - a.score) || (() => { const sa = String(a.pack.packId); const sb = String(b.pack.packId); return sa < sb ? -1 : sa > sb ? 1 : 0; })());
   return scored.map((s) => s.pack);
 }

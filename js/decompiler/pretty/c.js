@@ -187,8 +187,19 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
 // select that restores the architectural result (#4689). The constant-zero
 // divisor is already folded by the truth evaluator and never reaches a
 // printed division, so this guard only fires where the divisor is unknown.
+let activeDivGuardDepth = 0;
+
+function signedMinLiteral(bits) {
+  if (bits <= 8) return 'INT8_MIN';
+  if (bits <= 16) return 'INT16_MIN';
+  if (bits <= 32) return 'INT32_MIN';
+  if (bits <= 64) return 'INT64_MIN';
+  return '((__int128)((unsigned __int128)1 << 127))';
+}
+
 function exprHasSideEffect(node, depth = 0) {
-  if (!node || typeof node !== 'object' || depth > 64) return false;
+  if (!node || typeof node !== 'object') return false;
+  if (depth > 64) return true;
   if (node.kind === 'call') return true;
   const eff = effectOf(node);
   if (eff !== 'pure' && eff !== 'read') return true;
@@ -203,8 +214,18 @@ function guardedDivision(n, opts, parentPrec, ptrSet, ptrMemo) {
   const bits = normalizedIntegerWidth(n.bits || n.left?.bits || n.right?.bits || 64);
   const signed = n.op === 'sdiv' && n.compareSigned !== false ? true : false;
   const divType = signed ? exactSignedType(bits) : exactUnsignedType(bits);
+  const minLit = signed ? signedMinLiteral(bits) : null;
+  const guardDepth = activeDivGuardDepth;
+  const divVar = guardDepth === 0 ? '__div' : `__div_${guardDepth}`;
+  const lhsVar = guardDepth === 0 ? '__lhs' : `__lhs_${guardDepth}`;
+  const matchesUnsignedVar = (node) => !signed && node?.kind === 'var'
+    && node.bits != null && normalizedIntegerWidth(node.bits) === bits
+    && node.signed === false;
+
   // A divisor statically known to be 0 makes the whole quotient the
   // architectural 0; printing any division there would be UB-in-C.
+  // For signed division, INT_MIN / -1 is also UB in C (SIGFPE on x86-64)
+  // while AArch64 SDIV produces INT_MIN.
   const divisor = n.right;
   if (divisor?.kind === 'const') {
     let constVal = null;
@@ -223,30 +244,64 @@ function guardedDivision(n, opts, parentPrec, ptrSet, ptrMemo) {
         }
         return '0';
       }
+      if (signed && BigInt.asIntN(bits, constVal) === -1n) {
+        activeDivGuardDepth = guardDepth + 1;
+        try {
+          const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);
+          const castLeft = leftIsPtr
+            ? `(${divType})${printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo)}`
+            : ((hasIntegerView(n.left, bits, signed) || matchesUnsignedVar(n.left))
+              ? printExpr(n.left, PREC.sdiv, opts, ptrSet, ptrMemo)
+              : `(${divType})${printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo)}`);
+          if (exprHasSideEffect(n.left)) {
+            return wrap(`(${divType})({ ${divType} ${lhsVar} = ${castLeft}; ${lhsVar} == ${minLit} ? ${minLit} : ${lhsVar} / -1; })`, PREC.unary, parentPrec);
+          }
+          return wrap(`(${divType})(${castLeft} == ${minLit} ? ${minLit} : ${castLeft} / -1)`, PREC.unary, parentPrec);
+        } finally {
+          activeDivGuardDepth = guardDepth;
+        }
+      }
       return null;
     }
   }
-  const matchesUnsignedVar = (node) => !signed && node?.kind === 'var'
-    && node.bits != null && normalizedIntegerWidth(node.bits) === bits
-    && node.signed === false;
-  const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);
-  const rightIsPtr = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo);
-  const castLeft = leftIsPtr
-    ? `(${divType})${printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo)}`
-    : ((hasIntegerView(n.left, bits, signed) || matchesUnsignedVar(n.left))
-      ? printExpr(n.left, PREC.sdiv, opts, ptrSet, ptrMemo)
-      : `(${divType})${printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo)}`);
-  const rawRight = rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.unary, opts, ptrSet, ptrMemo);
-  const castRight = rightIsPtr
-    ? `(${divType})${rawRight}`
-    : ((hasIntegerView(n.right, bits, signed) || matchesUnsignedVar(n.right))
-      ? printExpr(n.right, PREC.sdiv + 1, opts, ptrSet, ptrMemo)
-      : `(${divType})${rawRight}`);
-  const divEffect = effectOf(divisor);
-  if (divisor?.kind === 'call' || (divEffect !== 'pure' && divEffect !== 'read')) {
-    return wrap(`(${divType})({ ${divType} __div = (${divType})${rawRight}; __div == 0 ? 0 : ${castLeft} / __div; })`, PREC.unary, parentPrec);
+
+  activeDivGuardDepth = guardDepth + 1;
+  try {
+    const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);
+    const rightIsPtr = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo);
+    const castLeft = leftIsPtr
+      ? `(${divType})${printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo)}`
+      : ((hasIntegerView(n.left, bits, signed) || matchesUnsignedVar(n.left))
+        ? printExpr(n.left, PREC.sdiv, opts, ptrSet, ptrMemo)
+        : `(${divType})${printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo)}`);
+    const rawRight = rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.unary, opts, ptrSet, ptrMemo);
+    const castRight = rightIsPtr
+      ? `(${divType})${rawRight}`
+      : ((hasIntegerView(n.right, bits, signed) || matchesUnsignedVar(n.right))
+        ? printExpr(n.right, PREC.sdiv + 1, opts, ptrSet, ptrMemo)
+        : `(${divType})${rawRight}`);
+    const leftSideEffect = exprHasSideEffect(n.left);
+    const divEffect = effectOf(divisor);
+    const rightSideEffect = divisor?.kind === 'call'
+      || (divEffect !== 'pure' && divEffect !== 'read')
+      || exprHasSideEffect(divisor);
+    const guardedQuotient = (lhsExpr, rhsExpr) => signed
+      ? `${rhsExpr} == 0 ? 0 : (${lhsExpr} == ${minLit} && ${rhsExpr} == -1 ? ${minLit} : ${lhsExpr} / ${rhsExpr})`
+      : `${rhsExpr} == 0 ? 0 : ${lhsExpr} / ${rhsExpr}`;
+
+    if (leftSideEffect && rightSideEffect) {
+      return wrap(`(${divType})({ ${divType} ${lhsVar} = ${castLeft}; ${divType} ${divVar} = (${divType})${rawRight}; ${guardedQuotient(lhsVar, divVar)}; })`, PREC.unary, parentPrec);
+    }
+    if (leftSideEffect) {
+      return wrap(`(${divType})({ ${divType} ${lhsVar} = ${castLeft}; ${guardedQuotient(lhsVar, castRight)}; })`, PREC.unary, parentPrec);
+    }
+    if (rightSideEffect) {
+      return wrap(`(${divType})({ ${divType} ${divVar} = (${divType})${rawRight}; ${guardedQuotient(castLeft, divVar)}; })`, PREC.unary, parentPrec);
+    }
+    return wrap(`(${divType})(${guardedQuotient(castLeft, castRight)})`, PREC.unary, parentPrec);
+  } finally {
+    activeDivGuardDepth = guardDepth;
   }
-  return wrap(`(${divType})(${castRight} == 0 ? 0 : ${castLeft} / ${castRight})`, PREC.unary, parentPrec);
 }
 
 function integerWidth(...nodes) {

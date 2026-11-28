@@ -1839,3 +1839,64 @@ body.is-file-loading #overlays {
     color: #ff8a80;
   }
 }
+
+/* Track 2 (T2-L3): integrity banner inner controls, nav history, and #st-auto */
+.integrity-banner-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.integrity-banner-close {
+  flex: 0 0 auto;
+  min-width: 28px;
+  min-height: 28px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  line-height: 1;
+}
+.nav-history-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.nav-history-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.nav-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.nav-sep {
+  opacity: 0.55;
+  user-select: none;
+}
+.st-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  margin-right: 8px;
+}
+.st-auto[hidden],
+.st-auto-cancel[hidden] {
+  display: none;
+}

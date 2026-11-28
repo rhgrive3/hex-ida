@@ -3,7 +3,9 @@ import { decompressGzipExact } from './decompress.js';
 import { createAttemptDeadline, readBoundedBytes, readBoundedText } from './loader-transport.js';
 import { captureRuntimeHostLocation } from './runtime-host-location.js';
 
-const HEX_ORIGIN = '__HEX_ORIGIN__';
+const RUNTIME_HOST_LOCATION = captureRuntimeHostLocation();
+const RAW_HEX_ORIGIN = '__HEX_ORIGIN__';
+const HEX_ORIGIN = RAW_HEX_ORIGIN === '__HEX_RUNTIME_ORIGIN__' ? RUNTIME_HOST_LOCATION.origin : RAW_HEX_ORIGIN;
 const LOADER_VERSION = '__HEX_LOADER_VERSION__';
 const EXPECTED_BUILD = '__HEX_BUILD_ID__';
 const EXPECTED_CONTENT_HASH = '__HEX_CONTENT_HASH__';
@@ -16,7 +18,6 @@ const BOOTSTRAP_MAX_JSON_BYTES = 64 * 1024;
 const RUNTIME_MAX_CIPHERTEXT_BYTES = 32 * 1024 * 1024;
 const RUNTIME_MAX_PLAINTEXT_BYTES = 64 * 1024 * 1024;
 const NETWORK_ATTEMPT_DEADLINE_MS = 60 * 1000;
-const RUNTIME_HOST_LOCATION = captureRuntimeHostLocation();
 const stopSmartAppBannerSuppression = suppressSmartAppBanner();
 
 if (document.readyState === 'loading') {

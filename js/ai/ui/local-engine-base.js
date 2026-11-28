@@ -70,11 +70,36 @@ function escapeInlineCode(text) {
   return `${fence}${pad}${normalized}${pad}${fence}`;
 }
 
-function assemblyText(model) {
-  const rows = (model && model.instructions) || [];
-  return rows.slice(0, MAX_ASSEMBLY_LINES)
+function assemblyContext(model) {
+  const all = Array.isArray(model?.instructions) ? model.instructions : [];
+  const rows = all.slice(0, MAX_ASSEMBLY_LINES);
+  const totalInstructions = all.length;
+  const includedInstructions = rows.length;
+  const truncated = totalInstructions > includedInstructions;
+  const startRow = includedInstructions ? (Number.isInteger(rows[0]?.row) ? rows[0].row : 0) : null;
+  const endRow = includedInstructions ? (Number.isInteger(rows[rows.length - 1]?.row) ? rows[rows.length - 1].row : includedInstructions - 1) : null;
+  const rendered = rows
     .map((item) => [safeAddrHex(item?.address), item?.mnemonic, item?.operands].filter(Boolean).join(' '))
     .join('\n');
+  const marker = truncated
+    ? `// [Hex context incomplete: showing ${includedInstructions} of ${totalInstructions} instructions; trailing instructions omitted]`
+    : '';
+  return {
+    text: marker ? `${marker}\n${rendered}` : rendered,
+    meta: {
+      totalInstructions,
+      includedInstructions,
+      startRow,
+      endRow,
+      truncated,
+      omittedInstructions: Math.max(0, totalInstructions - includedInstructions),
+      selection: 'head',
+    },
+  };
+}
+
+function assemblyText(model) {
+  return assemblyContext(model).text;
 }
 
 function evidenceFromModel(model, addr, name) {
@@ -174,7 +199,7 @@ async function runChat({ app, question, mode, style, scope, context, signal, onA
   const name = activeFn ? activeFn.name : pick('この関数', 'this function');
   const address = activeFn ? activeFn.address : '—';
   const prompt = composePrompt({ mode, style, scope, question, context: ctx });
-  const assembly = dependencies.assembly ? assemblyText(model) : '';
+  const assembly = assemblyContext(model);
   const evidence = evidenceFromModel(model, addr, activeFn ? activeFn.name : null);
   const openTarget = safeAddrHex(addr);
   const base = {
@@ -187,8 +212,10 @@ async function runChat({ app, question, mode, style, scope, context, signal, onA
     const reason = fn ? 'scope-unsupported-offline' : 'missing-context';
     return { ...base, answer: localChatAnswer({ name, address, model, selection: ctx.selection, reason }) };
   }
+  if (!assembly.text) {
+    return { ...base, answer: localChatAnswer({ name, address, model, selection: ctx.selection, reason: 'unreachable' }) };
+  }
 
-  const functionAssembly = assembly;
   const userQuestion = String(question ?? '').trim();
   const guidance = String(compactGuidance(prompt) || '').slice(0, 4000);
   const combinedQuestion = guidance && userQuestion
@@ -198,7 +225,13 @@ async function runChat({ app, question, mode, style, scope, context, signal, onA
     question: combinedQuestion,
     thinkingLevel: style === 'analyst' ? 'high' : 'medium',
     untrustedTarget: compactUntrustedTarget(ctx.untrustedTarget),
-    currentFunction: { address, name: activeFn.name || null, assembly: functionAssembly, pseudocode: null },
+    currentFunction: {
+      address,
+      name: activeFn.name || null,
+      assembly: assembly.text,
+      assemblyMeta: assembly.meta,
+      pseudocode: null,
+    },
     xrefs: [], callers: [], callees: [], strings: [], globals: [],
   };
   const MAX_STREAMED_CHARS = 512 * 1024;

@@ -458,8 +458,11 @@ export function decodeStrippedPointer(raw, slotVa, opts = {}) {
     const high8 = (raw >> 43n) & 0xffn;
     const isVmOffset = pointerFormat === 7 || pointerFormat === 9 || pointerFormat === 12;
     const baseAddr = isVmOffset ? (imageBase + target) : target;
+    const va = high8 !== 0n && !stripPac
+      ? BigInt.asUintN(64, baseAddr | (high8 << 56n))
+      : BigInt.asUintN(64, baseAddr);
     return {
-      va: BigInt.asUintN(64, baseAddr | (high8 << 56n)),
+      va,
       isBind: false,
       ordinal: null,
       authenticated: false,
@@ -753,7 +756,10 @@ export function resolveStrippedCxxRtti(opts = {}) {
   };
   const decodePtr = (raw, slotVa, encoding) => {
     decodeOptsBase.encoding = encoding;
-    decodeOptsBase.pointerFormat = encoding === 'absolute' ? null : pointerFormat;
+    // relative32 slots are PC-relative offsets (never chained pointers), and format 6
+    // (DYLD_CHAINED_PTR_64_OFFSET) is only valid for chained-fixup slots, not raw
+    // absolute VA pointers. All other arm64e pointerFormats are preserved.
+    decodeOptsBase.pointerFormat = (encoding === 'relative32' || (encoding === 'absolute' && pointerFormat === 6)) ? null : pointerFormat;
     return decodeStrippedPointer(raw, slotVa, decodeOptsBase);
   };
 
@@ -1306,6 +1312,11 @@ export function resolveStrippedCxxRtti(opts = {}) {
   const getOrCreateClassRecord = (ti) => {
     let cls = clsByTiId[ti._id];
     if (cls !== undefined) return cls;
+    const existingByVa = byRttiVa.get(ti.rttiVa);
+    if (existingByVa !== undefined) {
+      clsByTiId[ti._id] = existingByVa;
+      return existingByVa;
+    }
     if (byRttiVa.size >= maxClasses) {
       truncated = true;
       return null;

@@ -189,6 +189,11 @@ function authenticatedControlModifierRegisterId(operand) {
   return registerId && registerId !== 'xzr' ? registerId : null;
 }
 
+function authenticatedEnhancedReturnModifierRegisterId(operand) {
+  const registerId = pointerRegisterId(operand);
+  return registerId && registerId !== 'sp' ? registerId : null;
+}
+
 function authenticatedTargetAlignmentFault() {
   return {
     kind: 'pc-alignment-fault',
@@ -780,7 +785,7 @@ function enhancedAuthenticatedReturn(decoded, context, instructionId, descriptor
     if (operands.length !== 1) {
       return partialMissing(decoded, context, instructionId, 'enhanced authenticated return register operand shape is invalid', { control:true, fault:true });
     }
-    const registerId = authenticatedControlModifierRegisterId(operands[0]);
+    const registerId = authenticatedEnhancedReturnModifierRegisterId(operands[0]);
     if (!registerId) {
       return partialMissing(decoded, context, instructionId, 'enhanced authenticated return second-modifier register is invalid', { control:true, fault:true });
     }

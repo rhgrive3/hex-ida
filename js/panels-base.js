@@ -87,8 +87,10 @@ export function showFunctions(app) {
   const region = app.store.get('currentRegion');
   if (!region) { toast(t('err.openFirst')); return; }
   let activeRequest = null;
+  let closed = false;
   const sheet = new Sheet(t('functions.title'), {
     onClose: () => {
+      closed = true;
       if (activeRequest?.requestId != null) app.backend.cancelSearch(activeRequest);
       activeRequest = null;
       app.backend.onScanProgress = null;
@@ -182,17 +184,19 @@ export function showFunctions(app) {
     status.textContent = t('functions.analyzing');
     try {
       const req = app.ensureFunctions(region, (p) => {
-        if (!p.all) return;
+        if (closed || sheet.root.isConnected === false || !p.all) return;
         fill.style.width = Math.min(100, Math.round((p.done / p.all) * 100)) + '%';
       });
       activeRequest = req;
       const guessed = await req;
       if (activeRequest === req) activeRequest = null;
+      if (closed || sheet.root.isConnected === false) return;
       fill.style.width = '100%';
       setAll(guessed.functionList(region));
       status.textContent = all.length ? t('functions.hintNoSymbols') : t('functions.none');
       render();
     } catch (err) {
+      if (closed || sheet.root.isConnected === false || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
       status.textContent = '';
       alertDialog(t('search.failed'), userError(err));
     }
@@ -1646,7 +1650,7 @@ function goalInput(app, onPick) {
     /* 分解した結果を目的に添えて渡す。探索側はこれを使って形まで確かめられる。 */
     onPick(Object.assign({}, goal, { query }));
   };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') go(); });
   input.addEventListener('input', () => {
     if (!input.value.trim()) { reading.hidden = true; return; }
     showReading(compileGoal(input.value));
@@ -3655,7 +3659,7 @@ export function showDataTable(app, schema) {
       nth + ' 列目は、1 件の先頭から +' + addrHex(BigInt(off)) + ' にあります。',
       'Column ' + nth + ' sits at +' + addrHex(BigInt(off)) + ' from the start of a record.');
   };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') go(); });
   field.append(input, button(pick('どこにあるか', 'Where is it'), 'chip', go));
   body.append(field, answer);
 

@@ -56,7 +56,7 @@ export function buildCfg(model, opts) {
     }
     for (let i = candidate; i >= 0 && blockIntervals[i].start <= row; i--) {
       if (row <= blockIntervals[i].end) return blockIntervals[i].index;
-      if (blockIntervals[i].end < row && i < candidate - 1) break;
+      if (blockPrefixMaxEnd[i] < row) break;
     }
     return -1;
   };

@@ -55,7 +55,12 @@ export function parseMetadataFileInWorker(file, options = {}) {
     worker.onmessageerror = fail;
     try {
       // File/Blob is structured-cloneable. Do not call file.arrayBuffer() here.
-      worker.postMessage({ t:'parse', id, file });
+      const maxInputBytes = options.maxInputBytes ?? options.budget?.maxInputBytes;
+      const payload = { t:'parse', id, file };
+      if (typeof maxInputBytes === 'number' && Number.isSafeInteger(maxInputBytes) && maxInputBytes > 0) {
+        payload.maxInputBytes = maxInputBytes;
+      }
+      worker.postMessage(payload);
     } catch (error) {
       finish(reject, error);
     }

@@ -263,7 +263,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
     const count = reader.readU32Off(mlistOff + 4);
     if (entsizeAndFlags == null || count == null || count === 0) return [];
     const isRelative = (entsizeAndFlags & 0x80000000) !== 0;
-    const entsize = entsizeAndFlags & 0xffff;
+    const entsize = entsizeAndFlags & 0xfffc;
     const safeCount = Math.min(count, MAX_METHODS_PER_LIST);
     const methods = [];
 
@@ -292,7 +292,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
       const rawName = reader.readU64Off(entryOff);
       const rawImp = reader.readU64Off(entryOff + 16);
       if (rawName == null || rawImp == null) continue;
-      let impVa = decodeObjcPointer(rawImp, { imageBase, pointerFormat, stripPac, reader: null });
+      let impVa = decodeObjcPointer(rawImp, ptrOpts);
       if (impVa == null && rawImp >= codeLo && rawImp < codeHi) impVa = rawImp;
       if (!isCodeVa(impVa)) continue;
       const nameVa = decodeObjcPointer(rawName, ptrOpts);
@@ -356,7 +356,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
     if (clsOff < 0 || clsOff + 40 > rawBytes.length) return null;
     const rawRo = reader.readU64Off(clsOff + 32);
     if (rawRo == null) return null;
-    const roVa = decodeObjcPointer(rawRo & ~3n, ptrOpts);
+    const roVa = decodeObjcPointer(rawRo & ~7n, ptrOpts);
     if (roVa == null) return null;
     const roOff = reader.vaToOffset(roVa);
     if (roOff < 0 || roOff + 40 > rawBytes.length) return null;
@@ -384,7 +384,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
       const rawSuper = reader.readU64Off(clsOff + 8);
       const rawRo = reader.readU64Off(clsOff + 32);
       if (rawRo == null) continue;
-      const roVa = decodeObjcPointer(rawRo & ~3n, ptrOpts);
+      const roVa = decodeObjcPointer(rawRo & ~7n, ptrOpts);
       if (roVa == null) continue;
       const roOff = reader.vaToOffset(roVa);
       if (roOff < 0 || roOff + 40 > rawBytes.length) continue;
@@ -411,7 +411,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
         if (metaOff >= 0 && metaOff + 40 <= rawBytes.length) {
           const rawMetaRo = reader.readU64Off(metaOff + 32);
           if (rawMetaRo != null) {
-            const metaRoVa = decodeObjcPointer(rawMetaRo & ~3n, ptrOpts);
+            const metaRoVa = decodeObjcPointer(rawMetaRo & ~7n, ptrOpts);
             const metaRoOff = metaRoVa != null ? reader.vaToOffset(metaRoVa) : -1;
             if (metaRoOff >= 0 && metaRoOff + 40 <= rawBytes.length) {
               const metaMlistVa = decodeObjcPointer(reader.readU64Off(metaRoOff + 32), ptrOpts);

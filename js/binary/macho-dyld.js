@@ -513,10 +513,14 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
       const starts = [];
       if (start & 0x8000) {
         let oi = start & 0x7fff;
-        if (oi >= overflowCount) { fail(`segment ${segIndex} page ${page} chain_starts index is out of range`); continue; }
+        // dyld resolves DYLD_CHAINED_PTR_START_MULTI against page_start[0]
+        // (p + 22); valid overflow indices begin at pageCount and stay within
+        // the combined page_start + chain_starts uint16 pool.
+        const poolCount = pageCount + overflowCount;
+        if (oi < pageCount || oi >= poolCount) { fail(`segment ${segIndex} page ${page} chain_starts index is out of range`); continue; }
         let terminated = false;
-        for (let guard = 0; guard < 4096 && oi < overflowCount; guard++, oi++) {
-          const x = r.u16(overflowBase + oi * 2);
+        for (let guard = 0; guard < 4096 && oi < poolCount; guard++, oi++) {
+          const x = r.u16(p + 22 + oi * 2);
           starts.push(x & 0x7fff);
           if (x & 0x8000) { terminated = true; break; }
         }
