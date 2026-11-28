@@ -16,7 +16,7 @@ import {
   mergeOriginSets,
 } from '../js/core/identity/origin.js';
 import { analyzeFunction } from '../js/analyze.js';
-import { buildIR, MK } from '../js/ir.js';
+import { buildIR, irFor, MK } from '../js/ir.js';
 import {
   constantComparisons,
   dataflowEngine,
@@ -660,4 +660,108 @@ test('pinpoint-worker threshold (160 insns) records legacy-fallback above thresh
   }
   const semanticOverride = findValueUpdates(resp.result.model, { requireSemanticIr: true });
   assert.ok(semanticOverride.some((u) => u.engine === 'ir-ssa' || u.engine === 'ir-semantic'));
+});
+
+test('Audit #2 regression: lightweight irFor(model) does not poison canonical irFor(model) cache', async () => {
+  const asm = [
+    'ldr w8, [x0, #0x20]',
+    'add w8, w8, #1',
+    'str w8, [x0, #0x20]',
+    'ret',
+  ];
+  const m1 = await makeArm64Model(asm, 0x600000000n);
+  const m2 = await makeArm64Model(asm, 0x600000000n);
+
+  const lwIr = withLightweightIdentity(() => irFor(m1));
+  assert.ok(lwIr, 'lightweight irFor should build IR');
+  const lwOrigin = (lwIr.values || []).find((v) => v?.origin)?.origin;
+  assert.ok(lwOrigin, 'lightweight IR should contain value origins');
+  assert.equal(Object.isFrozen(lwOrigin), false, 'lightweight origin set must stay unfrozen');
+
+  const canonIr = irFor(m1);
+  const freshCanonIr = irFor(m2);
+  assert.ok(canonIr && freshCanonIr, 'canonical irFor should build IR');
+  assert.notEqual(canonIr, lwIr, 'canonical irFor must not return cached lightweight IR');
+  const canonOrigin = (canonIr.values || []).find((v) => v?.origin)?.origin;
+  const freshOrigin = (freshCanonIr.values || []).find((v) => v?.origin)?.origin;
+  assert.ok(canonOrigin && freshOrigin, 'canonical IR should contain value origins');
+  assert.equal(Object.isFrozen(canonOrigin), true, 'canonical origin set must be deeply frozen');
+  assert.equal(canonOrigin.id, freshOrigin.id, 'canonical origin id must be deterministic and match fresh canonical build');
+});
+
+test('Audit #2 regression: InvestigationService epoch invalidation replaces functionModelCache Map so stale writes cannot pollute new epoch', async () => {
+  const region = { id: 'text', vmAddr: 0x1000n, size: 0x100n, executable: true };
+  let releaseEpoch1;
+  const epoch1Gate = new Promise((r) => { releaseEpoch1 = r; });
+  let fetchCalls = 0;
+
+  const app = {
+    backend: {
+      gen: 1,
+      async fetchChunk() {
+        fetchCalls++;
+        if (fetchCalls === 1) {
+          await epoch1Gate;
+          return { mn: ['mov', 'ret'], ops: ['w0, #1', ''], bytes: new Uint8Array([0x20, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]) };
+        }
+        return { mn: ['mov', 'ret'], ops: ['w0, #2', ''], bytes: new Uint8Array([0x40, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]) };
+      },
+      async fieldAccessMany() { return new Map(); },
+      async strings() { return []; },
+    },
+    store: {
+      get: (k) => {
+        if (k === 'canDisassemble') return true;
+        if (k === 'architecture') return 'arm64';
+        if (k === 'regions') return [region];
+        if (k === 'binaryInfo' || k === 'macho') return { architecture: 'arm64', fixedInstructionSize: 4 };
+        return null;
+      },
+    },
+    codeRegion: () => region,
+    symbols: {
+      gen: 1,
+      nameAt: () => null,
+      label: () => null,
+      functionWindowBound: () => 0x1008n,
+      list: () => [],
+    },
+    program: {
+      functionRange: () => ({ start: 0x1000n, end: 0x1008n }),
+      functionStartOf: () => 0x1000n,
+      callersOf: () => [],
+      functions: [{ start: 0x1000n, end: 0x1008n, name: 'sub_1000' }],
+      stringsInFunction: () => [],
+    },
+    strings: [],
+    fields: null,
+    cxxFields: null,
+    shapes: null,
+    ensureStrings: async () => [],
+    ensureShapes: async () => null,
+    ensureProgram: async () => app.program,
+    ensureFields: async () => null,
+    analysisQueries: {
+      async snapshot() { return { snapshotId: `snap-${app.backend.gen}` }; },
+      async binaryInfo() { return {}; },
+    },
+  };
+
+  const service = new InvestigationService(app);
+  const epoch1Map = service.functionModelCache;
+  // Trigger epoch-1 investigate in flight
+  const p1 = service.investigate(goalFromPreset('money')).catch(() => null);
+  // Advance epoch before epoch-1 settles
+  app.backend.gen = 2;
+  const p2 = service.investigate(goalFromPreset('money')).catch(() => null);
+  const epoch2Map = service.functionModelCache;
+  assert.notEqual(epoch2Map, epoch1Map, 'epoch invalidation must allocate a new Map instance');
+  // Now release epoch-1
+  releaseEpoch1();
+  await Promise.all([p1, p2]);
+  assert.notEqual(service.functionModelCache, epoch1Map, 'active cache must never revert to epoch-1 Map');
+  for (const [, cached] of service.functionModelCache.entries()) {
+    const ops0 = cached?.instructions?.[0]?.operands;
+    assert.notEqual(ops0, 'w0, #1', 'stale epoch-1 model must never land in epoch-2 functionModelCache');
+  }
 });

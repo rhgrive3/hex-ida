@@ -10,6 +10,7 @@
 
 export * from './ir-core.js';
 
+import { isLightweightIdentityActive } from './core/identity/index.js';
 import {
   buildIR as buildCoreIR,
   readModifyWrite as coreReadModifyWrite,
@@ -633,12 +634,13 @@ function irForNullCacheKey(mode, opts) {
 export function irFor(model, opts) {
   if (!model || !model.instructions || !model.instructions.length) return null;
   const mode = getSemanticMigrationMode();
+  const cacheMode = isLightweightIdentityActive() ? `${mode}:lw` : mode;
   const nullKey = irForNullCacheKey(mode, opts);
   if (nullKey !== null && irNullCache.get(model)?.has(nullKey)) return null;
   const cacheable = opts == null
     || (typeof opts === 'object' && (Object.getPrototypeOf(opts) === Object.prototype || Object.getPrototypeOf(opts) === null) && Object.keys(opts).length === 0);
   const byMode = cacheable ? irCache.get(model) : null;
-  if (byMode?.has(mode)) return byMode.get(mode);
+  if (byMode?.has(cacheMode)) return byMode.get(cacheMode);
   let ir = null;
   try { ir = buildIR(model, opts); } catch { ir = null; }
   if (ir === null) {
@@ -649,14 +651,14 @@ export function irFor(model, opts) {
     }
     if (cacheable) {
       const next = byMode ?? new Map();
-      next.set(mode, null);
+      next.set(cacheMode, null);
       if (!byMode) irCache.set(model, next);
     }
     return null;
   }
   if (cacheable) {
     const next = byMode ?? new Map();
-    next.set(mode, ir);
+    next.set(cacheMode, ir);
     if (!byMode) irCache.set(model, next);
   }
   return ir;

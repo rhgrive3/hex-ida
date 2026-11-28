@@ -383,7 +383,7 @@ export class InvestigationService {
     this.shared.clear();
     this.pinCache.clear();
     this.pinRequestIdentityCache.clear();
-    this.functionModelCache.clear();
+    this.functionModelCache = new Map();
     this.pinSnapshotId = undefined;
     this.cacheGeneration++;
   }
@@ -400,7 +400,7 @@ export class InvestigationService {
     if (Object.is(snapshotId, this.pinSnapshotId)) return;
     this.pinCache.clear();
     this.pinRequestIdentityCache.clear();
-    this.functionModelCache.clear();
+    this.functionModelCache = new Map();
     this.pinSnapshotId = snapshotId;
   }
 

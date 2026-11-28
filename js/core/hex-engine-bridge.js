@@ -1747,11 +1747,18 @@ const PROTO_STD_TYPEDEFS = [
   ['intptr_t', 'typedef __INTPTR_TYPE__ intptr_t;', '<stdint.h>'],
   ['size_t', 'typedef __SIZE_TYPE__ size_t;', '<stddef.h>'],
   ['ptrdiff_t', 'typedef __PTRDIFF_TYPE__ ptrdiff_t;', '<stddef.h>'],
+  ['ssize_t', 'typedef __INTPTR_TYPE__ ssize_t;', '<sys/types.h>'],
   ['uint64', 'typedef __UINT64_TYPE__ uint64;', null],
   ['int64', 'typedef __INT64_TYPE__ int64;', null],
   ['uint32', 'typedef __UINT32_TYPE__ uint32;', null],
   ['int32', 'typedef __INT32_TYPE__ int32;', null],
+  ['uint16', 'typedef __UINT16_TYPE__ uint16;', null],
+  ['int16', 'typedef __INT16_TYPE__ int16;', null],
+  ['uint8', 'typedef __UINT8_TYPE__ uint8;', null],
+  ['int8', 'typedef __INT8_TYPE__ int8;', null],
   ['bool', 'typedef _Bool bool;', '<stdbool.h>'],
+  ['id', 'typedef void * id;', null],
+  ['SEL', 'typedef void * SEL;', null],
 ];
 
 function extractCParamName(paramDecl) {
@@ -1868,17 +1875,37 @@ function replaceCIdentifiersSafely(code, renameMap) {
   return out;
 }
 
+const C_TYPE_QUALIFIERS = new Set(['const', 'volatile', 'restrict']);
+
 function sanitizeCPrototypeType(rawType, { allowVoid = false } = {}) {
   const trimmed = typeof rawType === 'string' ? rawType.trim().replace(/\s+/g, ' ') : '';
   if (!trimmed) return allowVoid ? 'void' : 'uint64';
-  if (trimmed === 'void') return allowVoid ? 'void' : 'uint64';
-  const isPointerLike = /\*\s*$/.test(trimmed);
-  if (
-    /[<>\[\]()&:]/.test(trimmed)
-    || /[^A-Za-z0-9_*\s]/.test(trimmed)
-    || /\b(?:unknown|subroutine|class)\b/.test(trimmed)
-  ) {
+  const isPointerLike = /\*/.test(trimmed);
+  if (/[^A-Za-z0-9_*\s]/.test(trimmed)) {
     return isPointerLike ? 'void *' : 'uint64';
+  }
+  const tokens = trimmed.replace(/\*/g, ' * ').trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return allowVoid ? 'void' : 'uint64';
+  let sawBase = false;
+  let sawStar = false;
+  let hasVoid = false;
+  for (const tok of tokens) {
+    if (tok === '*') {
+      if (!sawBase) return 'void *';
+      sawStar = true;
+      continue;
+    }
+    if (C_TYPE_QUALIFIERS.has(tok)) continue;
+    if (!sawStar && C_TYPE_IDENT_SET.has(tok)) {
+      sawBase = true;
+      if (tok === 'void') hasVoid = true;
+      continue;
+    }
+    return isPointerLike ? 'void *' : 'uint64';
+  }
+  if (!sawBase) return isPointerLike ? 'void *' : 'uint64';
+  if (!sawStar && hasVoid) {
+    return allowVoid ? 'void' : 'uint64';
   }
   return trimmed;
 }
@@ -1886,6 +1913,7 @@ function sanitizeCPrototypeType(rawType, { allowVoid = false } = {}) {
 function applyFunctionPrototypeToC(text, proto) {
   if (!proto || typeof proto !== 'object') return text;
   const retType = sanitizeCPrototypeType(proto.returnType, { allowVoid: true });
+  const isPtrRet = /\*/.test(retType);
   const params = Array.isArray(proto.params) ? proto.params : [];
   const lines = text.split('\n');
   let sigIdx = -1;
@@ -1920,30 +1948,39 @@ function applyFunctionPrototypeToC(text, proto) {
     ? collectDeclaredLocalIdents(lines.slice(sigIdx + 2, closeIdx))
     : new Set();
 
+  // Pre-collect trailing original parameter names still referenced in body so
+  // partial DWARF params cannot collide with them and silently drop them.
+  const trailingPreserved = [];
+  const reservedTrailingNames = new Set();
+  if (origParamDecls.length > params.length && closeIdx > sigIdx + 1) {
+    const rawBodyStr = lines.slice(sigIdx + 2, closeIdx).join('\n');
+    for (let idx = params.length; idx < origParamDecls.length; idx += 1) {
+      const origName = origParamNames[idx];
+      if (!origName || declaredLocals.has(origName)) continue;
+      if (new RegExp(`\\b${origName}\\b`).test(rawBodyStr)) {
+        reservedTrailingNames.add(origName);
+        trailingPreserved.push({ decl: origParamDecls[idx], type: null, name: origName, origName });
+      }
+    }
+  }
+
   const usedParamNames = new Set();
   const paramEntries = params.map((p, idx) => {
     const pType = sanitizeCPrototypeType(p?.type, { allowVoid: false });
     const origName = origParamNames[idx] || null;
     let pName = isSafeCIdent(p?.name) ? p.name : (origName || `a${idx + 1}`);
-    if ((declaredLocals.has(pName) && pName !== origName) || usedParamNames.has(pName)) {
+    if ((declaredLocals.has(pName) && pName !== origName) || usedParamNames.has(pName) || reservedTrailingNames.has(pName)) {
       let cand = `${pName}_arg`;
-      while (declaredLocals.has(cand) || usedParamNames.has(cand)) cand = `${cand}_`;
+      while (declaredLocals.has(cand) || usedParamNames.has(cand) || reservedTrailingNames.has(cand)) cand = `${cand}_`;
       pName = cand;
     }
     usedParamNames.add(pName);
     return { type: pType, name: pName, origName };
   });
-  // Preserve trailing original parameter declarations if the body still references them
-  // (e.g., partial DWARF / -gline-tables-only / variadic functions with fewer proto.params).
-  if (origParamDecls.length > params.length && closeIdx > sigIdx + 1) {
-    const rawBodyStr = lines.slice(sigIdx + 2, closeIdx).join('\n');
-    for (let idx = params.length; idx < origParamDecls.length; idx += 1) {
-      const origName = origParamNames[idx];
-      if (!origName || declaredLocals.has(origName) || usedParamNames.has(origName)) continue;
-      if (new RegExp(`\\b${origName}\\b`).test(rawBodyStr)) {
-        usedParamNames.add(origName);
-        paramEntries.push({ decl: origParamDecls[idx], type: null, name: origName, origName });
-      }
+  for (const tp of trailingPreserved) {
+    if (!usedParamNames.has(tp.name)) {
+      usedParamNames.add(tp.name);
+      paramEntries.push(tp);
     }
   }
   const paramListStr = paramEntries.length > 0
@@ -1951,18 +1988,43 @@ function applyFunctionPrototypeToC(text, proto) {
     : 'void';
   lines[sigIdx] = `${retType} ${fnName}(${paramListStr})`;
 
+  let needsUintptr = false;
   if (closeIdx > sigIdx + 1) {
+    const rawBodyForRename = lines.slice(sigIdx + 2, closeIdx).join('\n');
     const renameMap = new Map();
+    const ptrShadowDecls = [];
+    const ptrParamNames = paramEntries
+      .filter((p) => typeof p.type === 'string' && /\*/.test(p.type))
+      .map((p) => p.name);
+
     for (let idx = 0; idx < paramEntries.length; idx += 1) {
-      const { name: newName, origName } = paramEntries[idx];
-      if (origName && origName !== newName && !declaredLocals.has(origName)) {
+      const { type: pType, name: newName, origName } = paramEntries[idx];
+      if (!origName || declaredLocals.has(origName)) continue;
+      const origDecl = origParamDecls[idx] || '';
+      const origWasPtr = /\*/.test(origDecl);
+      const newIsPtr = typeof pType === 'string' && /\*/.test(pType);
+      const usedInBody = new RegExp(`\\b${origName}\\b`).test(rawBodyForRename);
+      if (newIsPtr && !origWasPtr && usedInBody) {
+        // Original WASM body treats this parameter as an integer (uint64);
+        // cast via uintptr_t so arithmetic, assignments, and returns pass -Werror=int-conversion.
+        const isAssigned = new RegExp(`\\b${origName}\\s*(?:[+*/%&|^-]|<<|>>)?=(?!=)`).test(rawBodyForRename);
+        if (isAssigned) {
+          let shadow = `${newName}_val`;
+          while (declaredLocals.has(shadow) || usedParamNames.has(shadow)) shadow = `${shadow}_`;
+          ptrShadowDecls.push(`    uint64 ${shadow} = (uint64)(uintptr_t)${newName};`);
+          renameMap.set(origName, shadow);
+        } else {
+          renameMap.set(origName, `((uint64)(uintptr_t)${newName})`);
+        }
+        needsUintptr = true;
+      } else if (origName !== newName) {
         renameMap.set(origName, newName);
       }
     }
     if (renameMap.size > 0) {
-      const bodyStr = lines.slice(sigIdx + 2, closeIdx).join('\n');
-      const replacedBody = replaceCIdentifiersSafely(bodyStr, renameMap);
+      const replacedBody = replaceCIdentifiersSafely(rawBodyForRename, renameMap);
       const replacedLines = replacedBody.split('\n');
+      if (ptrShadowDecls.length > 0) replacedLines.unshift(...ptrShadowDecls);
       lines.splice(sigIdx + 2, closeIdx - (sigIdx + 2), ...replacedLines);
       closeIdx = sigIdx + 2 + replacedLines.length;
     }
@@ -1971,21 +2033,52 @@ function applyFunctionPrototypeToC(text, proto) {
     const substantive = bodyLines
       .map((l, idx) => ({ idx, trimmed: l.trim() }))
       .filter(({ trimmed }) => trimmed.length > 0 && !trimmed.startsWith('//') && !trimmed.startsWith('/*'));
-    // Bug #5: `ret`-only identity function with non-void return type and >= 1 parameter
+    // Bug #5: `ret`-only function with non-void return type
     if (
       retType !== 'void'
-      && paramEntries.length >= 1
       && substantive.length === 1
       && substantive[0].trimmed === 'return;'
     ) {
       const targetLineIdx = sigIdx + 2 + substantive[0].idx;
       const indent = lines[targetLineIdx].match(/^\s*/)?.[0] || '    ';
-      lines[targetLineIdx] = `${indent}return ${paramEntries[0].name};`;
+      if (paramEntries.length >= 1) {
+        const p0 = paramEntries[0];
+        const p0IsPtr = typeof p0.type === 'string' && /\*/.test(p0.type);
+        if (isPtrRet !== p0IsPtr) {
+          lines[targetLineIdx] = `${indent}return (${retType})(uintptr_t)(${p0.name});`;
+          needsUintptr = true;
+        } else {
+          lines[targetLineIdx] = `${indent}return ${p0.name};`;
+        }
+      } else {
+        lines[targetLineIdx] = `${indent}return ${isPtrRet ? `(${retType})0` : '0'};`;
+      }
+    } else if (retType === 'void') {
+      // Void DWARF return type: rewrite `return <expr>;` so `-Werror=return-type` passes
+      for (let i = closeIdx - 1; i >= sigIdx + 2; i -= 1) {
+        const rm = lines[i].match(/^(\s*)return\s+([^;]+);\s*$/);
+        if (rm) {
+          lines.splice(i, 1, `${rm[1]}(void)(${rm[2]});`, `${rm[1]}return;`);
+          closeIdx += 1;
+        }
+      }
+    } else if (isPtrRet) {
+      // Pointer DWARF return type: cast integer return expressions via uintptr_t
+      const ptrNameSet = new Set(ptrParamNames);
+      for (let i = sigIdx + 2; i < closeIdx; i += 1) {
+        const rm = lines[i].match(/^(\s*)return\s+([^;]+);\s*$/);
+        if (rm) {
+          const expr = rm[2].trim();
+          if (expr === '0' || expr === 'NULL' || ptrNameSet.has(expr) || expr.startsWith(`(${retType})`)) continue;
+          lines[i] = `${rm[1]}return (${retType})(uintptr_t)(${expr});`;
+          needsUintptr = true;
+        }
+      }
     }
   }
 
   // Ensure standard-width integer/helper typedefs referenced by the prototype are defined
-  const protoTypeText = [retType, ...paramEntries.map((p) => p.type)].join(' ');
+  const protoTypeText = [retType, ...paramEntries.map((p) => p.decl || p.type || ''), needsUintptr ? 'uintptr_t' : ''].join(' ');
   const preludeAdds = [];
   for (const [typeName, typedefLine, headerName] of PROTO_STD_TYPEDEFS) {
     if (!new RegExp(`\\b${typeName}\\b`).test(protoTypeText)) continue;

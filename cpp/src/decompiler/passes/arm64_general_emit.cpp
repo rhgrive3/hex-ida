@@ -10402,7 +10402,8 @@ HexStatus try_emit_arm64_general(
   // In JS-parity mode, tiny 2-word `op; ret` stubs not matched by simple/IR emitters
   // fall back to JS to preserve 0-diff parity (e.g. mov x0, x1; ret / add x0, x0, x9; ret).
   if ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
-      word_count == 2u && words[1] == 0xD65F03C0u) {
+      word_count == 2u && words[1] == 0xD65F03C0u &&
+      (words[0] & 0x7FE0F000u) != 0x1AC02000u) {
     return HEX_ERR_UNSUPPORTED;
   }
   // Preserve exact JS lines/sourceMap parity on 5-word synthetic framed single-ALU stubs
