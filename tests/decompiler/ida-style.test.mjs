@@ -311,3 +311,46 @@ test('IDA style folds a multi-statement division and a constant-guarded quotient
     return (int32_t)((uint32_t)10 != 0 ? (uint32_t)((int32_t)a1 / 10) : 0);
 }`), /return a1 \/ 10;|return \(unsigned int\)\(a1 \/ 10\);/);
 });
+
+test('IDA style rewrites each function of a translation unit on its own and names helpers', () => {
+  const unit = `static uint64 sub_105B0(uint64 a1, uint64 a2)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    if (x0 == 0) return x0;
+    do {
+        x8 = *(uint32_t *)(uintptr_t)x0;
+        if ((uint32_t)x8 == (uint32_t)a2) return x0;
+        x0 = *(uint64 *)((uintptr_t)(x0) + 8);
+    } while (x0 != 0);
+    return x0;
+}
+#ifndef __HEX_UNUSED
+#define __HEX_UNUSED
+#endif
+int start(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    x8 = x0;
+    x0 = sub_105B0(x8, 3);
+    return (int32_t)x0;
+}`;
+  const names = new Map([[0x105B0n, 'find']]);
+  const { lines, applied } = idaStyleLines(unit.split('\n'), { symbolFor: (a) => names.get(a) ?? null });
+  const out = lines.join('\n');
+  assert.equal(applied, true);
+  assert.match(out, /^static _DWORD \*find\(_DWORD \*a1, unsigned int a2\)$/m);
+  assert.doesNotMatch(out, /#ifndef|#define/, 'compile-only lines between functions are hidden');
+  assert.match(out, /^int start\(unsigned __int64 a1\)$/m);
+  assert.match(out, /find\(\(_DWORD \*\)a1, 3\)/, 'the caller keeps its own a1 and passes a typed pointer');
+  assert.equal((out.match(/\{$/gm) || []).length, (out.match(/^\s*\}$/gm) || []).length);
+});
+
+test('the legacy decompile sheet passes the binary to the decompiler', () => {
+  const src = fs.readFileSync(new URL('../../js/tools-base.js', import.meta.url), 'utf8');
+  const start = src.indexOf('export async function showDecompiler(app, addr)');
+  const surface = src.slice(start, src.indexOf('function paintCode(', start));
+  assert.match(surface, /imageDecompilerOptionsForApp\(app, res\.model\)/, 'callee arity needs the callee bytes');
+  assert.match(surface, /\.\.\.imageOptions,/);
+});

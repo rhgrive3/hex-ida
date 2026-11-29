@@ -743,7 +743,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     });
     const baseClean = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
     const stringAt = typeof options.stringAt === 'function' ? options.stringAt : null;
-    const cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt }).lines;
+    const symbolFor = typeof options.symbolFor === 'function' ? options.symbolFor : null;
+    const cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
     // view until the reader decides for themselves.

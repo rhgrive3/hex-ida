@@ -448,7 +448,8 @@ function parseSignature(code) {
       if (pm) params.set(pm[2], normType(pm[1]));
     }
   }
-  return { ret: normType(m[1]), name: m[2], params };
+  // storage class words do not change the value type
+  return { ret: normType(m[1].replace(/\b(?:static|inline|extern|__attribute__\(\([^)]*\)\))\s*/g, '')), name: m[2], params };
 }
 
 /** Expands `if (c) { a; b; }`, `if (c) a;` and `else { a; }` one-liners. */
@@ -1043,7 +1044,7 @@ function retypePointers(sigRec, recs, declRecs, sig) {
       r.code = code;
     }
     if (retPointer) {
-      sigRec.code = sigRec.code.replace(/^unsigned __int64 (?=[A-Za-z_])/, `${P} *`);
+      sigRec.code = sigRec.code.replace(/^((?:(?:static|inline|extern)\s+)*)unsigned __int64 (?=[A-Za-z_])/, `$1${P} *`);
       sig.ret = `${P} *`;
     }
     if (decl) decl.code = decl.code.replace(/^unsigned __int64 /, `${P} *`);
@@ -1725,12 +1726,125 @@ function idaStyleCore(lines, options) {
  * Applies the IDA-style presentation to decompiler lines (objects or strings).
  * Returns the input unchanged when the function shape is not recognised.
  */
+/**
+ * Whole-unit touches after each function was rewritten:
+ *  - `sub_10610` helpers get their symbol name (`push`) when the binary has one;
+ *  - a helper parameter that became a pointer gets a matching cast at calls.
+ */
+function finishTranslationUnit(lines, options) {
+  const recs = lines.map(recFromLine);
+  const used = new Set();
+  for (const r of recs) for (const id of identsOf(r.code)) used.add(id);
+  const rename = new Map();
+  if (typeof options.symbolFor === 'function') {
+    for (const id of used) {
+      const m = /^sub_([0-9A-Fa-f]+)$/.exec(id);
+      if (!m) continue;
+      let name = null;
+      try { name = options.symbolFor(BigInt('0x' + m[1])); } catch { name = null; }
+      if (typeof name !== 'string') continue;
+      name = name.trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
+      if (used.has(name) || [...rename.values()].includes(name)) continue;
+      rename.set(id, name);
+    }
+  }
+  // pointer parameters and return types of functions defined in this unit
+  const pointerParams = new Map();
+  const returnTypes = new Map();
+  for (let i = 0; i < recs.length; i++) {
+    const r = recs[i];
+    if (r.blank || !/\)$/.test(r.code)) continue;
+    let n = i + 1;
+    while (n < recs.length && recs[n].blank) n++;
+    if (recs[n]?.code !== '{') continue;
+    const sig = /^((?:(?:static|inline|extern)\s+)*)([A-Za-z_][\w\s]*?\s*\**)\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$/.exec(r.code);
+    if (!sig || KEYWORDS.has(sig[3])) continue;
+    const fname = rename.get(sig[3]) ?? sig[3];
+    returnTypes.set(fname, sig[2].trim());
+    const params = splitTop(sig[4], ',').map((p) => /^(.*?\*)\s*a\d+$/.exec(p.trim())?.[1]?.trim() ?? null);
+    if (params.some(Boolean)) pointerParams.set(fname, params);
+  }
+  let touched = rename.size > 0;
+  for (const r of recs) {
+    if (r.blank) continue;
+    let code = rename.size ? replaceIdents(r.code, rename) : r.code;
+    for (const [fn, params] of pointerParams) {
+      let from = 0;
+      for (;;) {
+        const at = code.indexOf(`${fn}(`, from);
+        if (at < 0) break;
+        from = at + 1;
+        if (at > 0 && /[A-Za-z0-9_]/.test(code[at - 1])) continue;
+        // skip the definition itself
+        if (/^[A-Za-z_][\w\s*]*$/.test(code.slice(0, at)) && /\)$/.test(code)) continue;
+        const open = at + fn.length;
+        const close = matchParen(code, open);
+        if (close < 0) break;
+        const args = splitTop(code.slice(open + 1, close), ',');
+        let changed = false;
+        params.forEach((ptype, k) => {
+          if (!ptype || k >= args.length) return;
+          const arg = args[k].trim();
+          if (arg === '0' || arg.startsWith(`(${ptype})`) || /^__hexlit\d+__$/.test(arg)) return;
+          args[k] = `${k ? ' ' : ''}(${ptype})${isUnaryExpr(arg) ? arg : `(${arg})`}`;
+          changed = true;
+        });
+        if (changed) { code = code.slice(0, open + 1) + args.join(',') + code.slice(close); touched = true; }
+      }
+    }
+    // `(unsigned __int64)push(...)` where push already returns that type
+    for (const [fn, ret] of returnTypes) {
+      const castRe = new RegExp(String.raw`\(\s*${ret.replace(/[*]/g, '\\*').replace(/\s+/g, '\\s*')}\s*\)\s*(?=${fn}\s*\()`, 'g');
+      const next = code.replace(castRe, '');
+      if (next !== code) { code = next; touched = true; }
+    }
+    r.code = code;
+  }
+  if (!touched) return lines;
+  const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
+  return recs.map((r) => recToLine(r, usesObjects));
+}
+
+/** Splits a translation unit into one chunk per function definition. */
+function functionChunks(lines) {
+  const recs = lines.map(recFromLine);
+  const chunks = [];
+  let start = 0;
+  while (start < recs.length) {
+    const rel = findSignature(recs.slice(start));
+    if (rel < 0) break;
+    const sigAt = start + rel;
+    let open = sigAt + 1;
+    while (open < recs.length && recs[open].blank) open++;
+    let close = -1;
+    for (let i = open + 1; i < recs.length; i++) {
+      if (!recs[i].blank && recs[i].code === '}' && recs[i].indent === recs[sigAt].indent) { close = i; break; }
+    }
+    if (close < 0) break;
+    chunks.push([start, close + 1]);
+    start = close + 1;
+  }
+  return { chunks, tail: start };
+}
+
 export function idaStyleLines(lines, options = {}) {
   if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
   try {
-    const out = idaStyleCore(lines, options);
-    if (!out) return { lines: lines.slice(), applied: false };
-    return { lines: out, applied: true };
+    // A translation unit may hold helper functions before the one asked for:
+    // each function is rewritten on its own, never as one body.
+    const { chunks, tail } = functionChunks(lines);
+    if (!chunks.length) return { lines: lines.slice(), applied: false };
+    const out = [];
+    let applied = false;
+    for (const [from, to] of chunks) {
+      const part = lines.slice(from, to);
+      // compile-only lines between two functions are always noise
+      const done = idaStyleCore(part, from === 0 ? options : { ...options, hideCompilePrelude: true });
+      if (done) { out.push(...done); applied = true; } else out.push(...part);
+    }
+    out.push(...lines.slice(tail));
+    return { lines: finishTranslationUnit(out, options), applied };
   } catch {
     return { lines: lines.slice(), applied: false };
   }

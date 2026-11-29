@@ -3197,6 +3197,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const provenanceView = createDecompilerProvenanceView(res, {
           text, signal:routeSignal, stringAt,
+          symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
           currentSnapshot:() => app.analysisQueries.snapshot({ signal:routeSignal }),
           onNavigate:address => router.navigate('/code/' + address.toString()),
