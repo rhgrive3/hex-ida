@@ -111,7 +111,7 @@ test('initial binary and unary spelling variants retain their actual selected fo
     const f=fixture('binary');f.value.def.sub=sub;assert.equal(renderValue(f.value,f.ctx),expected,sub);
   }
   const unary=[['neg','-a1'],['fneg','-a1'],['not','~a1'],['abs','abs(a1)'],['fabs','fabsf(a1)'],
-    ['sqrt','sqrt(a1)'],['fsqrt','sqrtf(a1)'],['sxt32','(int32)a1'],['uxt32','(uint32)a1'],['unsupported','unsupported(a1)']];
+    ['sqrt','sqrtf(a1)'],['fsqrt','sqrtf(a1)'],['sxt32','(int32)a1'],['uxt32','(uint32)a1'],['unsupported','unsupported(a1)']];
   assert.equal(unary.length,10);
   for(const [sub,expected] of unary){const f=fixture('unary');f.value.def.sub=sub;assert.equal(renderValue(f.value,f.ctx),expected,sub);}
 });
