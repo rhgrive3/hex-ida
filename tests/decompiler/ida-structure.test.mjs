@@ -1,0 +1,506 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { structureStateMachine, structureLoops } from '../../js/decompiler/ida-structure.js';
+
+function recsFrom(lines) {
+  return lines.map((line) => {
+    if (!line.trim()) {
+      return { src: null, indent: 0, code: '', lits: [], cmt: '', kind: 'blank', blank: true, removed: false };
+    }
+    const lead = line.match(/^ */)[0].length;
+    return {
+      src: null,
+      indent: Math.floor(lead / 4),
+      code: line.trim(),
+      lits: [],
+      cmt: '',
+      kind: 'stmt',
+      blank: false,
+      removed: false,
+    };
+  });
+}
+
+function formatRecs(recs) {
+  return recs.map((r) => (r.blank ? '' : '    '.repeat(r.indent) + r.code)).join('\n');
+}
+
+/* ── structureLoops: rewrite cases ─────────────────────────────────────── */
+
+test('structureLoops converts init + while + step into a for loop', () => {
+  const input = recsFrom([
+    '    i = 0;',
+    '    while (i < n) {',
+    '        sum += a[i];',
+    '        ++i;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected rewrite');
+  assert.equal(formatRecs(out), [
+    '    for (i = 0; i < n; ++i) {',
+    '        sum += a[i];',
+    '    }',
+  ].join('\n'));
+});
+
+test('structureLoops hoists init across commuting pure scalar init into for loop', () => {
+  const input = recsFrom([
+    '    i = 0;',
+    '    sum = 0;',
+    '    while (i < n) {',
+    '        sum += a[i];',
+    '        ++i;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected rewrite');
+  assert.equal(formatRecs(out), [
+    '    sum = 0;',
+    '    for (i = 0; i < n; ++i) {',
+    '        sum += a[i];',
+    '    }',
+  ].join('\n'));
+});
+
+test('structureLoops converts while (1) with head break + step into for loop', () => {
+  const input = recsFrom([
+    '    i = 0;',
+    '    while (1) {',
+    '        if (i >= n) {',
+    '            break;',
+    '        }',
+    '        work(i);',
+    '        ++i;',
+    '        continue;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected rewrite');
+  assert.equal(formatRecs(out), [
+    '    for (i = 0; i < n; ++i) {',
+    '        work(i);',
+    '    }',
+  ].join('\n'));
+});
+
+test('structureLoops converts while (1) with head break and no step into while (!c)', () => {
+  const input = recsFrom([
+    '    while (1) {',
+    '        if (done != 0) {',
+    '            break;',
+    '        }',
+    '        poll();',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected rewrite');
+  assert.equal(formatRecs(out), [
+    '    while (done == 0) {',
+    '        poll();',
+    '    }',
+  ].join('\n'));
+});
+
+test('structureLoops converts while (1) with tail break and no continue into do-while', () => {
+  const input = recsFrom([
+    '    while (1) {',
+    '        x = step(x);',
+    '        if (x == 0) {',
+    '            break;',
+    '        }',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected rewrite');
+  assert.equal(formatRecs(out), [
+    '    do {',
+    '        x = step(x);',
+    '    } while (x != 0);',
+  ].join('\n'));
+});
+
+test('structureLoops allows outer while-to-for when continue only belongs to an inner loop', () => {
+  const input = recsFrom([
+    '    i = 0;',
+    '    while (i < n) {',
+    '        while (j < m) {',
+    '            if (skip) {',
+    '                continue;',
+    '            }',
+    '            use(j);',
+    '        }',
+    '        ++i;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected outer while to become for');
+  assert.match(formatRecs(out), /^    for \(i = 0; i < n; \+\+i\) \{/m);
+});
+
+test('structureLoops flattens else after early return and else-if chains', () => {
+  const input = recsFrom([
+    '    if (n < 1) {',
+    '        return 0;',
+    '    } else if (n == 1) {',
+    '        return 1;',
+    '    } else {',
+    '        res = compute(n);',
+    '        return res;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected early-return else flattening');
+  assert.equal(formatRecs(out), [
+    '    if (n < 1) {',
+    '        return 0;',
+    '    }',
+    '    if (n == 1) {',
+    '        return 1;',
+    '    }',
+    '    res = compute(n);',
+    '    return res;',
+  ].join('\n'));
+});
+
+test('structureLoops structures consecutive if-goto-label into if (!c1 && !c2) and drops unused label', () => {
+  const input = recsFrom([
+    '    if (a == 0) {',
+    '        goto LABEL_1;',
+    '    }',
+    '    if (b < 0) {',
+    '        goto LABEL_1;',
+    '    }',
+    '    do_work(a, b);',
+    'LABEL_1:',
+    '    return 0;',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected if-goto structuring');
+  const txt = formatRecs(out);
+  assert.equal(txt, [
+    '    if (a != 0 && b >= 0) {',
+    '        do_work(a, b);',
+    '    }',
+    '    return 0;',
+  ].join('\n'));
+  assert.doesNotMatch(txt, /goto|LABEL_1/);
+});
+
+test('structureLoops removes unreferenced labels while keeping backward-referenced labels', () => {
+  const input = recsFrom([
+    'UNUSED_1:',
+    'USED_1:',
+    '    x = next(x);',
+    '    if (x > 0) {',
+    '        goto USED_1;',
+    '    }',
+    '    return x;',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected unused label removal');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /UNUSED_1/);
+  assert.match(txt, /USED_1:/);
+});
+
+test('structureLoops cascades if-goto elimination into for-loop recovery', () => {
+  const input = recsFrom([
+    '    i = 0;',
+    '    while (i < n) {',
+    '        if (skip == 1) {',
+    '            goto L_STEP;',
+    '        }',
+    '        work(i);',
+    'L_STEP:',
+    '        ++i;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out);
+  assert.equal(formatRecs(out), [
+    '    for (i = 0; i < n; ++i) {',
+    '        if (skip != 1) {',
+    '            work(i);',
+    '        }',
+    '    }',
+  ].join('\n'));
+});
+
+/* ── structureLoops: MUST-NOT-REWRITE safety cases ─────────────────────── */
+
+test('MUST NOT rewrite while+step to for when body has loop-level continue (would run step on continue)', () => {
+  const input = recsFrom([
+    '    i = 0;',
+    '    while (i < n) {',
+    '        if (skip(i)) {',
+    '            continue;',
+    '        }',
+    '        work(i);',
+    '        ++i;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+test('MUST NOT rewrite while (1) tail-break to do-while when body has loop-level continue (would test break cond on continue)', () => {
+  const input = recsFrom([
+    '    while (1) {',
+    '        if (retry()) {',
+    '            continue;',
+    '        }',
+    '        work();',
+    '        if (done) {',
+    '            break;',
+    '        }',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+test('MUST NOT invert floating-point relational comparison (NaN safety: !(a < b) != (a >= b))', () => {
+  const input = recsFrom([
+    '    double a;',
+    '    double b;',
+    '    while (1) {',
+    '        if (a < b) {',
+    '            break;',
+    '        }',
+    '        a = next_val(a);',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected while (1) -> while (!(a < b))');
+  const txt = formatRecs(out);
+  assert.match(txt, /while \(!\(a < b\)\) \{/);
+  assert.doesNotMatch(txt, /a >= b/);
+});
+
+test('MUST NOT invert floating-point literal or FP register comparison in if-goto', () => {
+  const input = recsFrom([
+    '    if (d0 <= 1.0) {',
+    '        goto L_END;',
+    '    }',
+    '    work(d0);',
+    'L_END:',
+    '    return 0;',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out);
+  const txt = formatRecs(out);
+  assert.match(txt, /if \(!\(d0 <= 1\.0\)\) \{/);
+  assert.doesNotMatch(txt, /d0 > 1\.0/);
+});
+
+test('floating-point == / != CAN safely invert (IEEE-754 NaN preserves == <-> !=)', () => {
+  const input = recsFrom([
+    '    double x;',
+    '    while (1) {',
+    '        if (x == 0.0) {',
+    '            break;',
+    '        }',
+    '        x = shrink(x);',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out);
+  assert.match(formatRecs(out), /while \(x != 0\.0\) \{/);
+});
+
+test('MUST NOT invert if-goto when middle block contains another label', () => {
+  const input = recsFrom([
+    '    if (a == 0) {',
+    '        goto L_OUT;',
+    '    }',
+    '    work1();',
+    'L_MID:',
+    '    work2();',
+    'L_OUT:',
+    '    if (b) {',
+    '        goto L_MID;',
+    '    }',
+    '    return 0;',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+test('MUST NOT invert if-goto when middle block declares a variable used later', () => {
+  const input = recsFrom([
+    '    if (a == 0) {',
+    '        goto L_OUT;',
+    '    }',
+    '    int tmp = compute();',
+    '    use(tmp);',
+    'L_OUT:',
+    '    return 0;',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+test('MUST NOT flatten else when then branch does not terminate with jump', () => {
+  const input = recsFrom([
+    '    if (a < 0) {',
+    '        x = 1;',
+    '    } else {',
+    '        x = 2;',
+    '    }',
+    '    return x;',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+test('MUST NOT flatten else when if is directly under a brace-less parent header', () => {
+  const input = recsFrom([
+    '    if (outer)',
+    '        if (inner) {',
+    '            return 1;',
+    '        } else {',
+    '            x = 2;',
+    '        }',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+test('MUST NOT hoist step into for loop when a live label immediately precedes step', () => {
+  const input = recsFrom([
+    '    i = 0;',
+    '    while (i < n) {',
+    '        if (a) {',
+    '            if (b) {',
+    '                goto L_STEP;',
+    '            }',
+    '            work1(i);',
+    '        }',
+    '        work2(i);',
+    'L_STEP:',
+    '        ++i;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+/* ── structureStateMachine: enhanced coverage & bail cases ─────────────── */
+
+test('structureStateMachine handles generic __state with split decl/init and stacked cases', () => {
+  const body = recsFrom([
+    '    unsigned int __state;',
+    '    __state = 0;',
+    '    while (__state != 0xFFFFFFFFu) {',
+    '        switch (__state) {',
+    '        case 0:',
+    '            if (x < 0) {',
+    '                __state = 1;',
+    '                break;',
+    '            }',
+    '            __state = 2;',
+    '            break;',
+    '        case 1:',
+    '        case 2:',
+    '            y = x + 1;',
+    '            __state = 0xFFFFFFFFu;',
+    '            break;',
+    '        default:',
+    '            break;',
+    '        }',
+    '    }',
+    '    return y;',
+  ]);
+  const out = structureStateMachine(body, 1, { isVoid: false });
+  assert.ok(out, 'expected state machine to structure');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /__state|switch|goto|LABEL_/);
+  assert.match(txt, /y = x \+ 1;/);
+  assert.match(txt, /return y;/);
+});
+
+test('structureStateMachine folds if-goto-label into structured if/else without leftover goto', () => {
+  const body = recsFrom([
+    '    unsigned int __hex_state = 0u;',
+    '    while (__hex_state != 0xFFFFFFFFu) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            if (a != 0) {',
+    '                __hex_state = 1u;',
+    '                break;',
+    '            }',
+    '            __hex_state = 2u;',
+    '            break;',
+    '        case 1u:',
+    '            res = 10;',
+    '            __hex_state = 3u;',
+    '            break;',
+    '        case 2u:',
+    '            res = 20;',
+    '            __hex_state = 3u;',
+    '            break;',
+    '        case 3u:',
+    '            return res;',
+    '        default:',
+    '            __hex_state = 0xFFFFFFFFu;',
+    '            break;',
+    '        }',
+    '    }',
+  ]);
+  const out = structureStateMachine(body, 1, { isVoid: false });
+  assert.ok(out);
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /goto|LABEL_|__hex_state/);
+  assert.match(txt, /res = 10;/);
+  assert.match(txt, /res = 20;/);
+});
+
+test('structureStateMachine preserves NaN safety when negating float comparisons', () => {
+  const body = recsFrom([
+    '    double f;',
+    '    unsigned int __hex_state = 0u;',
+    '    while (__hex_state != 0xFFFFFFFFu) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            if (f < 1.0) {',
+    '                __hex_state = 0xFFFFFFFFu;',
+    '                break;',
+    '            }',
+    '            f = f - 1.0;',
+    '            __hex_state = 0u;',
+    '            break;',
+    '        default:',
+    '            __hex_state = 0xFFFFFFFFu;',
+    '            break;',
+    '        }',
+    '    }',
+    '    return f;',
+  ]);
+  const out = structureStateMachine(body, 1, { isVoid: false });
+  assert.ok(out);
+  const txt = formatRecs(out);
+  assert.match(txt, /while \(!\(f < 1\.0\)\) \{/);
+  assert.doesNotMatch(txt, /f >= 1\.0/);
+});
+
+test('structureStateMachine bails and returns null on unknown/unsafe shape (case fallthrough)', () => {
+  const body = recsFrom([
+    '    unsigned int __hex_state = 0u;',
+    '    while (__hex_state != 0xFFFFFFFFu) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            x = 1;',
+    '        case 1u:',
+    '            x = 2;',
+    '            __hex_state = 0xFFFFFFFFu;',
+    '            break;',
+    '        default:',
+    '            __hex_state = 0xFFFFFFFFu;',
+    '            break;',
+    '        }',
+    '    }',
+  ]);
+  const out = structureStateMachine(body, 1, { isVoid: true });
+  assert.equal(out, null);
+});
