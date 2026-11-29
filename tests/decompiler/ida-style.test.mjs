@@ -35,14 +35,14 @@ uint64 find(uint64 a1, uint64 a2)
 test('IDA style hides the compile prelude and reads like Hex-Rays', () => {
   assert.equal(body(FIND), `_DWORD *find(_DWORD *a1, unsigned int a2)
 {
-    unsigned __int64 v1; // x8
+    unsigned int v1; // x8
 
     if ( a1 == 0 )
         return a1;
     do
     {
         v1 = *a1;
-        if ( (unsigned int)v1 == a2 )
+        if ( v1 == a2 )
             return a1;
         a1 = (_DWORD *)*((_QWORD *)a1 + 1);
     }
@@ -337,7 +337,7 @@ int start(uint64 a1)
     return (int32_t)x0;
 }`;
   const names = new Map([[0x105B0n, 'find']]);
-  const { lines, applied } = idaStyleLines(unit.split('\n'), { symbolFor: (a) => names.get(a) ?? null });
+  const { lines, applied } = idaStyleLines(unit.split('\n'), { symbolFor: (a) => names.get(a) ?? null, hideHelpers: false });
   const out = lines.join('\n');
   assert.equal(applied, true);
   assert.match(out, /^static _DWORD \*find\(_DWORD \*a1, unsigned int a2\)$/m);
@@ -397,4 +397,74 @@ test('a compare chain on one value becomes a switch, but never around a break', 
     return (int32_t)v1;
 }`);
   assert.doesNotMatch(looped, /switch/);
+});
+
+test('condition flags become comparisons, capturing operands that change before the test', () => {
+  const out = body(`int s_digits(uint64 a1)
+{
+    uint32_t __hex_nzcv = 0;
+    uint64 x0 = a1;
+    uint64 x8 = 0, x9 = 0, x10 = 0;
+    if ((uint32_t)x0 < 10) { x0 = 1; return (int32_t)x0; }
+    x9 = 0xCCCD;
+    x8 = (uint32_t)(x0);
+    x0 = 1;
+    x9 = (x9 & 0xFFFFULL) | 0xCCCC0000ULL;
+    do {
+        x10 = ((uint64_t)(uint32_t)x8 * (uint64_t)(uint32_t)x9);
+        { uint32_t __ca = (uint32_t)x8, __cb = (uint32_t)99; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) ? 4u : 0u) | ((__ca >= __cb) ? 2u : 0u) | ((((__ca ^ __cb) & (__ca ^ __cr)) >> 31) & 1u); }
+        x0 = (uint32_t)(x0 + 1);
+        x10 = x10 >> 35;
+        x8 = (uint32_t)(x10);
+    } while (((__hex_nzcv & 2u) != 0u) && ((__hex_nzcv & 4u) == 0u));
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(out, /__hex_nzcv|__ca|__cr/);
+  assert.match(out, /(v\d+) = v\d+;[\s\S]*\/ 10\);[\s\S]*while \( \1 > 99 \);/, 'the compared value is captured before x8 changes');
+});
+
+test('flags stay untouched when a reader can be reached from two producers', () => {
+  const out = body(`int f(uint64 a1, uint64 a2)
+{
+    uint32_t __hex_nzcv = 0;
+    uint64 x0 = a1;
+    if ((uint32_t)a2 == 0) {
+        { uint32_t __ca = (uint32_t)x0, __cb = (uint32_t)1; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) ? 4u : 0u) | ((__ca >= __cb) ? 2u : 0u) | ((((__ca ^ __cb) & (__ca ^ __cr)) >> 31) & 1u); }
+    } else {
+        { uint32_t __ca = (uint32_t)x0, __cb = (uint32_t)2; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) ? 4u : 0u) | ((__ca >= __cb) ? 2u : 0u) | ((((__ca ^ __cb) & (__ca ^ __cr)) >> 31) & 1u); }
+    }
+    if (((__hex_nzcv & 4u) != 0u)) { return 1; }
+    return 0;
+}`);
+  assert.match(out, /__hex_nzcv/);
+});
+
+test('nested one-line blocks expand into structured lines', () => {
+  const out = body(`int g(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    if ((uint32_t)x0 > 3) { x8 = 1; if ((uint32_t)x0 > 9) { x8 = 2; } { x0 = x8; return (int32_t)x0; } }
+    return 0;
+}`);
+  assert.match(out, /if \( a1 > 3 \)\n\s+\{/);
+  assert.match(out, /if \( a1 > 9 \)\n\s+v1 = 2;/);
+  assert.equal((out.match(/\{$/gm) || []).length, (out.match(/^\s*\}$/gm) || []).length);
+});
+
+test('helper bodies before the function being read fold into one line', () => {
+  const unit = `static uint64 sub_10610(uint64 a1)
+{
+    return a1;
+}
+int start(uint64 a1)
+{
+    uint64 x0 = a1;
+    x0 = sub_10610(x0);
+    return (int32_t)x0;
+}`;
+  const out = idaStyleLines(unit.split('\n'), { symbolFor: (a) => (a === 0x10610n ? 'push' : null) }).lines.join('\n');
+  assert.match(out, /^\/\/ helper functions shown on their own pages: push$/m);
+  assert.doesNotMatch(out, /^static/m);
+  assert.match(out, /return \(int\)push\(a1\);/);
 });

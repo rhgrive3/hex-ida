@@ -453,38 +453,103 @@ function parseSignature(code) {
 }
 
 /** Expands `if (c) { a; b; }`, `if (c) a;` and `else { a; }` one-liners. */
+function matchBrace(s, open) {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === '{') depth++;
+    else if (s[i] === '}' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** One C statement starting at `i` (string literals are already masked). */
+function parseOneStatement(s, i) {
+  while (i < s.length && /\s/.test(s[i])) i++;
+  if (i >= s.length) return null;
+  if (s[i] === '{') {
+    const j = matchBrace(s, i);
+    if (j < 0) return null;
+    const inner = s.slice(i + 1, j).trim();
+    // a group that declares locals (flag helpers, lane loops) stays one opaque statement
+    if (/^(?:const\s+)?(?:unsigned\s+)?(?:u?int\d*_t|uint\d+|int\d*|__int\d+|double|float|char|long)\s+[A-Za-z_]/.test(inner)) {
+      return { node: { type: 'simple', code: s.slice(i, j + 1) }, next: j + 1 };
+    }
+    const nodes = parseStatementList(inner);
+    if (!nodes) return null;
+    return { node: { type: 'list', nodes }, next: j + 1 };
+  }
+  const km = /^(if|while)\s*\(/.exec(s.slice(i));
+  if (km) {
+    const open = i + km[0].length - 1;
+    const close = matchParen(s, open);
+    if (close < 0) return null;
+    const thenPart = parseOneStatement(s, close + 1);
+    if (!thenPart) return null;
+    const node = { type: km[1], cond: s.slice(open + 1, close).trim(), then: thenPart.node, else: null };
+    let next = thenPart.next;
+    if (km[1] === 'if') {
+      let k = next;
+      while (k < s.length && /\s/.test(s[k])) k++;
+      if (/^else\b/.test(s.slice(k))) {
+        const elsePart = parseOneStatement(s, k + 4);
+        if (!elsePart) return null;
+        node.else = elsePart.node;
+        next = elsePart.next;
+      }
+    }
+    return { node, next };
+  }
+  if (/^(?:do|for|switch|else|case|default)\b/.test(s.slice(i))) return null;
+  // simple statement up to the next top-level `;`
+  let depth = 0;
+  for (let k = i; k < s.length; k++) {
+    const c = s[k];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') { depth--; if (depth < 0) return null; }
+    else if (c === ';' && depth === 0) return { node: { type: 'simple', code: s.slice(i, k + 1).trim() }, next: k + 1 };
+  }
+  return null;
+}
+
+function parseStatementList(s) {
+  const nodes = [];
+  let i = 0;
+  for (;;) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) return nodes;
+    const part = parseOneStatement(s, i);
+    if (!part) return null;
+    nodes.push(part.node);
+    i = part.next;
+  }
+}
+
+/** Expands one-line `if (c) { a; { flags } if (d) {..} }` lines into structured records. */
 function expandOneLiners(body) {
   const out = [];
   for (const r of body) {
     if (r.blank) { out.push(r); continue; }
     const code = r.code;
-    let head = null;
-    let rest = null;
-    const km = /^(else\s+if|if|while)\s*\(/.exec(code);
-    if (km) {
-      const open = km[0].length - 1;
-      const close = matchParen(code, open);
-      if (close > 0) {
-        head = `${km[1]} (${code.slice(open + 1, close).trim()})`;
-        rest = code.slice(close + 1).trim();
+    const isGroup = code.startsWith('{') && code.endsWith('}');
+    if (!/^(?:if|while)\s*\(/.test(code) && !isGroup) { out.push(r); continue; }
+    const parsed = parseStatementList(code);
+    if (!parsed || (parsed.length === 1 && parsed[0].type === 'simple')) { out.push(r); continue; }
+    const emitted = [];
+    const emit = (node, indent) => {
+      if (node.type === 'simple') { emitted.push(makeRec(r.src, indent, node.code, r.lits, '', { kind: 'stmt' })); return; }
+      if (node.type === 'list') { for (const n of node.nodes) emit(n, indent); return; }
+      const asBlock = (n) => (n.type === 'list' ? n.nodes : [n]);
+      emitted.push(makeRec(r.src, indent, `${node.type} (${node.cond}) {`, r.lits, '', { kind: 'ctrl' }));
+      for (const n of asBlock(node.then)) emit(n, indent + 1);
+      if (node.else) {
+        emitted.push(makeRec(r.src, indent, '} else {', r.lits, '', { kind: 'ctrl', synthetic: true }));
+        for (const n of asBlock(node.else)) emit(n, indent + 1);
       }
-    } else if (/^else\s*\{.*\}$/.test(code)) {
-      head = 'else';
-      rest = code.slice(4).trim();
-    }
-    if (head == null || !rest) { out.push(r); continue; }
-    let inner;
-    if (rest.startsWith('{') && rest.endsWith('}')) {
-      inner = rest.slice(1, -1).trim();
-      if (/[{}]/.test(inner)) { out.push(r); continue; }
-    } else if (rest.endsWith(';') && !/[{}]/.test(rest) && !/^(?:if|while|for|do|else)\b/.test(rest)) {
-      inner = rest;
-    } else { out.push(r); continue; }
-    const stmts = splitTop(inner, ';').map((s) => s.trim()).filter(Boolean);
-    if (!stmts.length) { out.push(r); continue; }
-    out.push(makeRec(r.src, r.indent, `${head} {`, r.lits, r.cmt, { kind: 'ctrl' }));
-    for (const s of stmts) out.push(makeRec(r.src, r.indent + 1, `${s};`, r.lits, '', { kind: 'stmt' }));
-    out.push(makeRec(r.src, r.indent, '}', r.lits, '', { kind: 'ctrl', synthetic: true }));
+      emitted.push(makeRec(r.src, indent, '}', r.lits, '', { kind: 'ctrl', synthetic: true }));
+    };
+    for (const n of parsed) emit(n, r.indent);
+    if (emitted.length && r.cmt) emitted[0].cmt = r.cmt;
+    out.push(...emitted);
   }
   return out;
 }
@@ -694,6 +759,14 @@ function simplifyExpr(code, ctx) {
     s = s.replace(/\((?:int32_t|int32|int)\)\s*(0[xX][0-9A-Fa-f]+|\d+)\b(?![xX.uUlL])/g, (all, lit) => {
       const v = literalValue(lit);
       return v != null && v < 0x80000000n ? lit : all;
+    });
+    // `x > (uint32_t)99` with an unsigned x: the literal converts to x's type anyway
+    s = s.replace(new RegExp(String.raw`(\((?:uint32_t|uint32|uint64_t|uint64|uintptr_t)\)\s*)?\b([A-Za-z_][A-Za-z0-9_]*)\s*(==|!=|<=|>=|<|>)\s*\((?:uint32_t|uint32|uint64_t|uint64)\)\s*(0[xX][0-9A-Fa-f]+|\d+)\b(?![xX.uUlL])`, 'g'), (all, cast, id, op, lit) => {
+      const t = intInfo(ctx.types.get(id));
+      const v = literalValue(lit);
+      if (v == null || v >= 0x80000000n) return all;
+      if (!cast && !(t && !t.s)) return all;
+      return `${cast ?? ''}${id} ${op} ${lit}`;
     });
     // (T)0 -> 0
     s = s.replace(new RegExp(String.raw`${CAST_RE_SRC}\s*0\b(?![xX.])`, 'g'), '0');
@@ -940,6 +1013,146 @@ export function matchMagicDivision(expanded) {
   const D = magicDivisor(BigInt(Mtxt), BigInt(m[3]), kind);
   if (D == null) return null;
   return kind === 'signed' ? `(uint32_t)((int32_t)${X} / ${D})` : `(uint32_t)((uint32_t)${X} / ${D})`;
+}
+
+/* ── condition flags (NZCV) back to comparisons ─────────────────────── */
+
+const FLAG_SUB_RE = /^\{ (uint32_t|uint64_t) __ca = (.+?), __cb = (.+?); \1 __cr = __ca ([-+]) __cb; __hex_nzcv = ([^;]+);(?: ([A-Za-z_][A-Za-z0-9_]*) = __cr;)? \}$/;
+const FLAG_TST_RE = /^\{ (uint32_t|uint64_t) __tr = (.+?); __hex_nzcv = ([^;]+);(?: ([A-Za-z_][A-Za-z0-9_]*) = __tr;)? \}$/;
+
+/** The 14 condition texts the ARM64 emitter prints for a flags variable. */
+const FLAG_CONDS = [
+  ['((__hex_nzcv & 4u) != 0u)', 'eq'], ['((__hex_nzcv & 4u) == 0u)', 'ne'],
+  ['((__hex_nzcv & 2u) != 0u)', 'hs'], ['((__hex_nzcv & 2u) == 0u)', 'lo'],
+  ['((__hex_nzcv & 8u) != 0u)', 'mi'], ['((__hex_nzcv & 8u) == 0u)', 'pl'],
+  ['((__hex_nzcv & 1u) != 0u)', 'vs'], ['((__hex_nzcv & 1u) == 0u)', 'vc'],
+  ['(((__hex_nzcv & 2u) != 0u) && ((__hex_nzcv & 4u) == 0u))', 'hi'],
+  ['(((__hex_nzcv & 2u) == 0u) || ((__hex_nzcv & 4u) != 0u))', 'ls'],
+  ['((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u)))', 'ge'],
+  ['((((__hex_nzcv >> 3u) & 1u) != (__hex_nzcv & 1u)))', 'lt'],
+  ['(((__hex_nzcv & 4u) == 0u) && (((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u)))', 'gt'],
+  ['(((__hex_nzcv & 4u) != 0u) || (((__hex_nzcv >> 3u) & 1u) != (__hex_nzcv & 1u)))', 'le'],
+].sort((x, y) => y[0].length - x[0].length);
+
+/** Comparison text for condition `cc` on flags from `a OP b` (or a TST of `a`). */
+function flagComparison(kind, cc, w, a, b) {
+  const s = w === 32 ? 'int32_t' : 'int64_t';
+  const u = w === 32 ? 'uint32_t' : 'uint64_t';
+  const sa = `(${s})${paren(a)}`;
+  if (kind === 'sub') {
+    const sb = `(${s})${paren(b)}`;
+    return {
+      eq: `${a} == ${b}`, ne: `${a} != ${b}`, hs: `${a} >= ${b}`, lo: `${a} < ${b}`,
+      hi: `${a} > ${b}`, ls: `${a} <= ${b}`, ge: `${sa} >= ${sb}`, lt: `${sa} < ${sb}`,
+      gt: `${sa} > ${sb}`, le: `${sa} <= ${sb}`, mi: `(${s})(${u})(${a} - ${b}) < 0`, pl: `(${s})(${u})(${a} - ${b}) >= 0`,
+    }[cc] ?? null;
+  }
+  if (kind === 'add') {
+    return { eq: `(${u})(${a} + ${b}) == 0`, ne: `(${u})(${a} + ${b}) != 0`, mi: `(${s})(${u})(${a} + ${b}) < 0`, pl: `(${s})(${u})(${a} + ${b}) >= 0` }[cc] ?? null;
+  }
+  // TST/ANDS: C = V = 0
+  return {
+    eq: `${a} == 0`, ne: `${a} != 0`, mi: `${sa} < 0`, pl: `${sa} >= 0`, ge: `${sa} >= 0`, lt: `${sa} < 0`,
+    gt: `${sa} > 0`, le: `${sa} <= 0`, vc: '1', vs: '0', lo: '1', hs: '0', hi: '0', ls: '1',
+  }[cc] ?? null;
+}
+
+/**
+ * Rewrites `{ ... __hex_nzcv = ...; }` producers and their condition readers as
+ * plain comparisons. All-or-nothing per function: every read of the flags must
+ * come from exactly one producer on every path, otherwise nothing changes.
+ * Operands that change before the reader are captured in a fresh local first.
+ */
+function foldConditionFlags(body, { bodyIndent, addTemp }) {
+  const recs = body.filter((r) => !r.blank && !r.removed);
+  if (!recs.some((r) => r.code.includes('__hex_nzcv'))) return false;
+  if (recs.some((r) => LABEL_RE.test(r.code) || /^goto\b/.test(r.code))) return false;
+  const producers = new Map();
+  const readers = [];
+  for (let i = 0; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r.code.includes('__hex_nzcv')) continue;
+    if (/^(?:uint32_t|uint32)\s+__hex_nzcv\s*=\s*0u?;$/.test(r.code)) continue; // the declaration
+    const sub = FLAG_SUB_RE.exec(r.code);
+    if (sub) {
+      const isSub = sub[4] === '-';
+      if (/__cin/.test(sub[5]) || (isSub ? !sub[5].includes('__ca >= __cb') : !sub[5].includes('__cr < __ca'))) return false;
+      producers.set(i, { kind: isSub ? 'sub' : 'add', w: sub[1] === 'uint32_t' ? 32 : 64, a: sub[2].trim(), b: sub[3].trim(), dest: sub[6] ?? null, op: sub[4] });
+      continue;
+    }
+    const tst = FLAG_TST_RE.exec(r.code);
+    if (tst) {
+      producers.set(i, { kind: 'tst', w: tst[1] === 'uint32_t' ? 32 : 64, a: tst[2].trim(), b: null, dest: tst[4] ?? null });
+      continue;
+    }
+    // a reader: only the known condition texts may mention the flags
+    let rest = r.code;
+    for (const [text] of FLAG_CONDS) rest = rest.split(text).join('');
+    if (rest.includes('__hex_nzcv')) return false;
+    readers.push(i);
+  }
+  if (!producers.size) return false;
+  const plan = [];
+  for (const ri of readers) {
+    let pi = ri - 1;
+    while (pi >= 0 && !producers.has(pi)) pi--;
+    if (pi < 0) return false;
+    const p = recs[pi];
+    const r = recs[ri];
+    // the producer must reach the reader on every path
+    const between = recs.slice(pi + 1, ri);
+    const loopCloser = /^\}\s*while\s*\(/.test(r.code) && r.indent === p.indent - 1 && between.every((x) => x.indent >= p.indent);
+    if (!loopCloser && (r.indent < p.indent || between.some((x) => x.indent < p.indent))) return false;
+    if (/^(?:\}\s*)?else\b/.test(r.code) && !loopCloser) return false;
+    plan.push({ pi, ri });
+  }
+  // operands: capture when a variable they read is written on the way to a reader
+  const info = new Map();
+  for (const [pi, p] of producers) {
+    const readersOf = plan.filter((x) => x.pi === pi);
+    const lastReader = readersOf.length ? Math.max(...readersOf.map((x) => x.ri)) : pi;
+    const writes = (expr) => identsOf(expr).some((id) => (p.dest === id) || recs.slice(pi + 1, lastReader).some((x) => writesAnywhere(x.code, id)));
+    info.set(pi, { ...p, captureA: readersOf.length > 0 && writes(p.a), captureB: readersOf.length > 0 && p.b != null && writes(p.b) });
+  }
+  // rewrite readers first (they need the producer facts), then producers
+  for (const { pi, ri } of plan) {
+    const p = info.get(pi);
+    p.tempA ??= p.captureA ? addTemp(p.w) : null;
+    p.tempB ??= p.captureB ? addTemp(p.w) : null;
+    const a = p.tempA ?? p.a;
+    const b = p.tempB ?? p.b;
+    let code = recs[ri].code;
+    for (const [text, cc] of FLAG_CONDS) {
+      if (!code.includes(text)) continue;
+      const cmp = flagComparison(p.kind, cc, p.w, a, b);
+      if (cmp == null) return false;
+      code = code.split(text).join(`(${cmp})`);
+    }
+    recs[ri].pending = code;
+  }
+  for (const [pi, p] of info) {
+    const r = recs[pi];
+    const parts = [];
+    const u = p.w === 32 ? 'uint32_t' : 'uint64_t';
+    if (p.tempA) parts.push(`${p.tempA} = ${p.a};`);
+    if (p.tempB) parts.push(`${p.tempB} = ${p.b};`);
+    if (p.dest) parts.push(p.kind === 'tst' ? `${p.dest} = ${p.a};` : `${p.dest} = (${u})(${p.a} ${p.op} ${p.b});`);
+    r.pendingProducer = parts;
+  }
+  // commit
+  for (const { ri } of plan) { recs[ri].code = recs[ri].pending; delete recs[ri].pending; }
+  for (const [pi] of info) {
+    const r = recs[pi];
+    const parts = r.pendingProducer;
+    delete r.pendingProducer;
+    if (!parts.length) { r.removed = true; continue; }
+    r.code = parts[0];
+    r.kind = r.kind === 'ctrl' ? 'stmt' : r.kind;
+    let at = body.indexOf(r);
+    for (const extra of parts.slice(1)) body.splice(++at, 0, makeRec(r.src, r.indent, extra, r.lits, '', { kind: 'stmt' }));
+  }
+  for (const r of body) if (/^(?:uint32_t|uint32)\s+__hex_nzcv\s*=\s*0u?;$/.test(r.code) && r.indent === bodyIndent) r.removed = true;
+  return true;
 }
 
 /* ── switch statements from compare chains ──────────────────────────── */
@@ -1219,6 +1432,23 @@ function idaStyleCore(lines, options) {
     neon.forEach((c, k) => expanded.push(makeRec(r.src, r.indent, c, r.lits, k === 0 ? r.cmt : '', { kind: 'stmt' })));
   }
   body = expanded;
+
+  // condition flags back to comparisons (before anything reads the records)
+  {
+    let tempNo = 9000;
+    foldConditionFlags(body, {
+      bodyIndent,
+      addTemp: (w) => {
+        const name = `v${tempNo++}`;
+        let at = -1;
+        for (let k = 0; k < body.length; k++) if (isDeclRec(body[k])) at = k;
+        const ref = body[at] ?? body[0];
+        body.splice(at + 1, 0, makeRec(ref?.src ?? null, bodyIndent, `${w === 32 ? 'uint32_t' : 'uint64_t'} ${name};`, [], '', { kind: 'decl' }));
+        return name;
+      },
+    });
+    body = body.filter((r) => !r.removed);
+  }
 
   // declarations
   const decls = new Map();
@@ -1669,6 +1899,72 @@ function idaStyleCore(lines, options) {
     if (!changed) break;
   }
 
+  // 64-bit register locals whose every read only looks at the low 32 bits are
+  // 32-bit locals: `uint64 x8; x8 = (uint32_t)(...); if ((int32_t)x8 > 0)`
+  // -> `unsigned int v1; v1 = ...; if ((int)v1 > 0)`.
+  {
+    const TRUNC32 = /^\((?:uint32_t|uint32|int32_t|int32)\)/;
+    const castedRead = (name) => new RegExp(String.raw`\((?:uint32_t|uint32|int32_t|int32)\)\s*${name}\b`, 'g');
+    /** Low 32 bits of `e` depend only on low 32 bits of its operands. */
+    const truncSafe = (e) => {
+      const t = e.replace(new RegExp(String.raw`\((?:${INT_TYPE_ALT})\)`, 'g'), ' ');
+      if (/>>|\/|%|[<>]=?|==|!=|\?|\[|->|\.|&&|\|\|/.test(t.replace(/<</g, '  '))) return false;
+      if (/(?:^|[(+\-*&|^~=,])\s*\*/.test(t)) return false; // a dereference
+      if (/[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(t)) return false; // a call
+      return /^[\sA-Za-z0-9_()+\-*&|^~<]*$/.test(t);
+    };
+    const rhsTruncated = (rhs) => {
+      const m = TRUNC32.exec(rhs.trim());
+      if (!m) return null;
+      const rest = rhs.trim().slice(m[0].length).trim();
+      return isUnaryExpr(rest) ? rest : null;
+    };
+    for (const [name, d] of decls) {
+      if (d.removed || !/^(?:uint64|uint64_t)$/.test(d.type) || addrTaken(name)) continue;
+      if (d.init != null && !(LITERAL_RE.test(d.init) || sig.params.has(d.init) || isLocal(d.init))) continue;
+      let ok = true;
+      let reads = 0;
+      for (const r of live()) {
+        if (r === d.rec) continue;
+        const total = countIdent(r.code, name);
+        if (!total) continue;
+        const a = parseAssign(r.code);
+        const rm = /^return\s+(.+);$/.exec(r.code);
+        const ownWrite = a && a.lhs === name;
+        const rhs = a ? a.rhs : rm ? rm[1] : null;
+        const inner = rhs != null ? rhsTruncated(rhs) : null;
+        const readsHere = total - (ownWrite ? 1 : 0);
+        reads += readsHere;
+        if (!readsHere) {
+          if (!ownWrite) { ok = false; break; }
+          continue;
+        }
+        const casted = (r.code.match(castedRead(name)) || []).length;
+        if (casted === readsHere) continue;
+        // reads inside a 32-bit truncation of + - * & | ^ ~ << only
+        const truncCtx = inner != null && truncSafe(inner) && (rm ? /^(?:int32_t|int32|int)$|^(?:uint32_t|uint32)$/.test(String(sig.ret)) || intInfo(sig.ret)?.w === 32 : true);
+        if (truncCtx && (!a || intInfo(types.get(a.lhs))?.w >= 32)) continue;
+        ok = false;
+        break;
+      }
+      if (!ok || !reads) continue;
+      // rewrite
+      d.type = 'uint32_t';
+      d.rec.code = d.rec.code.replace(/^(?:uint64|uint64_t)\s+/, 'uint32_t ');
+      types.set(name, 'uint32_t');
+      for (const r of live()) {
+        if (r === d.rec || !countIdent(r.code, name)) continue;
+        let code = r.code.replace(new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*(${name})\b`, 'g'), '$1');
+        const a = parseAssign(code);
+        if (a && a.lhs === name) {
+          const inner = rhsTruncated(a.rhs);
+          if (inner != null && /^\((?:uint32_t|uint32)\)/.test(a.rhs.trim())) code = `${name} = ${inner};`;
+        }
+        r.code = dropRedundantParens(code);
+      }
+    }
+  }
+
   // parameters only ever read through a 32-bit cast are 32-bit parameters (IDA: `int a1`)
   for (const [param, ptype] of sig.params) {
     const info = intInfo(ptype);
@@ -1936,16 +2232,57 @@ export function idaStyleLines(lines, options = {}) {
     // each function is rewritten on its own, never as one body.
     const { chunks, tail } = functionChunks(lines);
     if (!chunks.length) return { lines: lines.slice(), applied: false };
-    const out = [];
     let applied = false;
-    for (const [from, to] of chunks) {
+    // Helper functions emitted before the one being read (`static` bodies kept
+    // for recompilation) are folded into one line, as IDA shows one function.
+    // They are rewritten first, so the unit-wide pass still sees their types.
+    const recsAll = lines.map(recFromLine);
+    const chunkSig = ([from, to]) => {
+      const rel = findSignature(recsAll.slice(from, to));
+      return rel < 0 ? null : recsAll[from + rel];
+    };
+    const sigs = chunks.map(chunkSig);
+    const targets = sigs.filter((r) => r && !/^static\b/.test(r.code));
+    const foldHelpers = options.hideHelpers !== false && chunks.length > 1 && targets.length === 1;
+    const segments = [];
+    for (let c = 0; c < chunks.length; c++) {
+      const [from, to] = chunks[c];
       const part = lines.slice(from, to);
       // compile-only lines between two functions are always noise
       const done = idaStyleCore(part, from === 0 ? options : { ...options, hideCompilePrelude: true });
-      if (done) { out.push(...done); applied = true; } else out.push(...part);
+      if (done) applied = true;
+      segments.push({ lines: done ?? part, helper: foldHelpers && sigs[c] && /^static\b/.test(sigs[c].code), from });
     }
-    out.push(...lines.slice(tail));
-    return { lines: finishTranslationUnit(out, options), applied };
+    segments.push({ lines: lines.slice(tail), helper: false, from: tail });
+    const finished = finishTranslationUnit(segments.flatMap((seg) => seg.lines), options);
+    if (!foldHelpers) return { lines: finished, applied };
+    const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
+    const out = [];
+    const helperNames = [];
+    let at = 0;
+    for (const seg of segments) {
+      const segLines = finished.slice(at, at + seg.lines.length);
+      at += seg.lines.length;
+      if (!seg.helper) {
+        if (helperNames.length && !out.some((x) => lineText(x).startsWith('// helper functions'))) {
+          const note = `// helper functions shown on their own pages: ${helperNames.join(', ')}`;
+          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null } : note);
+        }
+        out.push(...segLines);
+        continue;
+      }
+      const recs = segLines.map(recFromLine);
+      const sigAt = findSignature(recs);
+      const sig = sigAt >= 0 ? parseSignature(recs[sigAt].code) : null;
+      if (sig) helperNames.push(sig.name);
+      // keep what precedes the helper (type definitions); compile-only lines are dropped
+      for (let k = 0; k < (sigAt < 0 ? 0 : sigAt); k++) {
+        const r = recs[k];
+        const hide = r.blank || ((options.hideCompilePrelude !== false || seg.from > 0) && isCompilePrelude(r.code, r.cmt));
+        if (!hide) out.push(segLines[k]);
+      }
+    }
+    return { lines: out, applied };
   } catch {
     return { lines: lines.slice(), applied: false };
   }
