@@ -33,7 +33,7 @@ uint64 find(uint64 a1, uint64 a2)
 }`;
 
 test('IDA style hides the compile prelude and reads like Hex-Rays', () => {
-  assert.equal(body(FIND), `unsigned __int64 find(unsigned __int64 a1, unsigned int a2)
+  assert.equal(body(FIND), `_DWORD *find(_DWORD *a1, unsigned int a2)
 {
     unsigned __int64 v1; // x8
 
@@ -41,10 +41,10 @@ test('IDA style hides the compile prelude and reads like Hex-Rays', () => {
         return a1;
     do
     {
-        v1 = *(_DWORD *)a1;
+        v1 = *a1;
         if ( (unsigned int)v1 == a2 )
             return a1;
-        a1 = *(_QWORD *)(a1 + 8);
+        a1 = (_DWORD *)*((_QWORD *)a1 + 1);
     }
     while ( a1 != 0 );
     return a1;
@@ -61,7 +61,7 @@ test('IDA style keeps line metadata and the decompiler line kind for provenance'
   }));
   const { lines: out, applied } = idaStyleLines(lines);
   assert.equal(applied, true);
-  const load = out.find((l) => l.text === 'v1 = *(_DWORD *)a1;');
+  const load = out.find((l) => l.text === 'v1 = *a1;');
   assert.ok(load, 'load line survives');
   assert.equal(load._origIdx, 15);
   assert.equal(load.kind, 'stmt');
@@ -113,7 +113,8 @@ test('IDA style removes callee-saved spills and dead register copies', () => {
     return x0;
 }`);
   assert.doesNotMatch(out, /local_sp|x29|x30|\/\/ x19\b.*\n.*\/\/ x29/);
-  assert.match(out, /v1 = \*\(_QWORD \*\)\(a1 \+ 8\);\n\s+free\(\(void \*\)a1\);\n\s+a1 = v1;/);
+  assert.match(out, /^_QWORD \*freeall\(_QWORD \*a1\)$/m);
+  assert.match(out, /v1 = a1\[1\];\n\s+free\(\(void \*\)a1\);\n\s+a1 = \(_QWORD \*\)v1;/);
 });
 
 test('IDA style never drops the parentheses that decide precedence', () => {
@@ -158,6 +159,20 @@ test('IDA style composes with the Clean View passes', () => {
   const on = idaStyleLines(base);
   assert.equal(on.applied, true);
   assert.ok(on.lines.join('\n').includes('_DWORD'));
+});
+
+test('IDA style types a dereferenced integer as a pointer only when every use allows it', () => {
+  const out = body(`int f(uint64 a1, uint64 a2)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    x8 = *(uint32_t *)((uintptr_t)(x0) + 4) + *(uint32_t *)((uintptr_t)(x0) + 12);
+    x8 = x8 + *(uint32_t *)((uintptr_t)(a2) + 4) + a2;
+    return (int32_t)x8;
+}`);
+  assert.match(out, /^int f\(_DWORD \*a1, unsigned __int64 a2\)$/m, 'a2 is also used as a number, so it stays an integer');
+  assert.match(out, /a1\[1\] \+ a1\[3\]/);
+  assert.match(out, /\*\(_DWORD \*\)\(a2 \+ 4\)/);
 });
 
 test('IDA style is deterministic', () => {
@@ -255,4 +270,44 @@ int main(void) { static int a[64]; for (int i = 0; i < 64; i++) a[i] = i * 7 - 1
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('magic-number division is recovered only when the magic is exact', async () => {
+  const { magicDivisor, matchMagicDivision } = await import('../../js/decompiler/ida-style.js');
+  assert.equal(magicDivisor(0x66666667n, 34n, 'signed'), 10n);
+  assert.equal(magicDivisor(0x55555556n, 32n, 'signed'), 3n);
+  assert.equal(magicDivisor(0xCCCCCCCDn, 35n, 'unsigned'), 10n);
+  assert.equal(magicDivisor(0x66666666n, 34n, 'signed'), null, 'an inexact magic is rejected');
+  assert.equal(matchMagicDivision('(uint32_t)((uint64)((int64_t)((int64_t)(int32_t)x8 * (int64_t)0x66666667) >> 34) + (uint32_t)(((int64_t)(int32_t)x8 * (int64_t)0x66666667) >> 63))'), '(uint32_t)((int32_t)x8 / 10)');
+  assert.equal(matchMagicDivision('(uint32_t)((int32_t)((uint64)((int64_t)(int32_t)x2 * (int64_t)0x66666667) >> 32) >> 2) - (uint32_t)((int32_t)x2 >> 31)'), '(uint32_t)((int32_t)x2 / 10)');
+  assert.equal(matchMagicDivision('(uint32_t)((uint32_t)x8 * (uint32_t)0x66666667 >> 34)'), null, 'a signed magic on an unsigned operand is not a division');
+});
+
+test('IDA style folds a multi-statement division and a constant-guarded quotient', () => {
+  const out = body(`int loop_while(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0, x9 = 0, x10 = 0, x11 = 0;
+    if ((uint32_t)x0 == 0) { x0 = 1; return (int32_t)x0; }
+    x9 = 0x6667;
+    x8 = (uint32_t)(x0);
+    x0 = (uint32_t)(0ULL);
+    x9 = (x9 & 0xFFFFULL) | 0x66660000ULL;
+    do {
+        x10 = (uint64)((int64_t)(int32_t)x8 * (int64_t)(int32_t)x9);
+        x0 = (uint32_t)(x0 + 1);
+        x11 = x10 >> 63;
+        x10 = (uint64)((int64_t)x10 >> 34);
+        x10 = (uint32_t)(x10 + (uint32_t)x11);
+        x11 = (uint32_t)(x8 + 9);
+        x8 = (uint32_t)(x10);
+    } while ((uint32_t)x11 > 18);
+    return (int32_t)x0;
+}`);
+  assert.match(out, /\(int\)v\d+ \/ 10/);
+  assert.doesNotMatch(out, /0x66666667|>> 34|>> 63/);
+  assert.match(body(`int g(uint64 a1)
+{
+    return (int32_t)((uint32_t)10 != 0 ? (uint32_t)((int32_t)a1 / 10) : 0);
+}`), /return a1 \/ 10;|return \(unsigned int\)\(a1 \/ 10\);/);
 });

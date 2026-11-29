@@ -582,8 +582,42 @@ function simplifyNegations(code, isFloatName) {
   return s;
 }
 
-function simplifyExpr(code, ctx) {
+/** `(10 != 0 ? a : b)` -> `a`: the condition is a literal compared with 0. */
+function foldConstantTernaries(code) {
   let s = code;
+  for (let guard = 0; guard < 16; guard++) {
+    let hit = false;
+    for (let i = s.indexOf('('); i >= 0; i = s.indexOf('(', i + 1)) {
+      const close = matchParen(s, i);
+      if (close < 0) break;
+      const inner = s.slice(i + 1, close);
+      const m = /^\s*(?:\((?:unsigned int|uint32_t|uint32|int|int32_t|int32|uint64|uint64_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*)\s*(!=|==)\s*0\s*\?/.exec(inner);
+      if (!m) continue;
+      const rest = inner.slice(m[0].length);
+      let depth = 0;
+      let colon = -1;
+      let nested = 0;
+      for (let k = 0; k < rest.length; k++) {
+        const c = rest[k];
+        if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if (depth === 0 && c === '?') nested++;
+        else if (depth === 0 && c === ':') { if (nested === 0) { colon = k; break; } nested--; }
+      }
+      if (colon < 0) continue;
+      const nonzero = literalValue(m[1]) !== 0n;
+      const take = (m[2] === '!=') === nonzero ? rest.slice(0, colon) : rest.slice(colon + 1);
+      s = s.slice(0, i) + `(${take.trim()})` + s.slice(close + 1);
+      hit = true;
+      break;
+    }
+    if (!hit) break;
+  }
+  return s;
+}
+
+function simplifyExpr(code, ctx) {
+  let s = foldConstantTernaries(code);
   s = dropRedundantParens(s);
   // (uintptr_t)(x) / (uintptr_t)x on integer operands
   s = s.replace(new RegExp(String.raw`\(uintptr_t\)\s*\(\s*(${ATOM_SRC})\s*\)|\(uintptr_t\)\s*(${ATOM_SRC})\b`, 'g'), (all, a, b) => {
@@ -614,8 +648,16 @@ function simplifyExpr(code, ctx) {
       return `${v}${sa || sb ? 'ULL' : ''}`;
     });
     // (0x6667 & 0xFFFF) | 0x66660000 -> 0x66666667 (int-sized, unsuffixed bit operations)
-    s = s.replace(/(^|[=(,?:)]\s*|\breturn\s+)(\()?(0[xX][0-9A-Fa-f]+|\d+) ([&|^]) (0[xX][0-9A-Fa-f]+|\d+)(\))?(?![0-9A-Za-z_])(?=\s*(.?))/g, (all, pre, open, a, op, b, close, next) => {
+    s = s.replace(/(^|[=(,?:)]\s*|\breturn\s+)(\()?(0[xX][0-9A-Fa-f]+|\d+)((?:ULL|ull)?) ([&|^]) (0[xX][0-9A-Fa-f]+|\d+)((?:ULL|ull)?)(\))?(?![0-9A-Za-z_])(?=\s*(.?))/g, (all, pre, open, a, sa, op, b, sb, close, next) => {
       if (!!open !== !!close || (!open && /\)\s*$/.test(pre))) return all;
+      if (sa || sb) {
+        // unsigned long long operands: the folded value keeps that type
+        if (!open && !(next === '' || /[;),:?]/.test(next))) return all;
+        const x = BigInt(a);
+        const y = BigInt(b);
+        const v = op === '&' ? x & y : op === '|' ? x | y : x ^ y;
+        return `${pre}0x${v.toString(16).toUpperCase()}ULL`;
+      }
       // bare `a op b` must not be the left half of a tighter-binding operator
       if (!open && !(next === '' || /[;),:?]/.test(next) || (next === '|' && op !== '|' ? true : false) || (next === '^' && op === '&') || next === op)) return all;
       const x = BigInt(a);
@@ -814,6 +856,221 @@ function dropDefinitelyAssignedInits(body, decls) {
     const d = decls.get(name);
     d.rec.code = `${d.type} ${name};`;
     d.init = null;
+  }
+}
+
+/* ── division by a constant (compilers emit multiply + shift) ──────────── */
+
+const DIV_CAST_RE = /\((?:unsigned\s+)?(?:__int64|__int32|int64_t|int64|uint64_t|uint64|int32_t|int32|uint32_t|uint32|int|unsigned int)\)/g;
+
+function stripForDivision(e) {
+  return e.replace(DIV_CAST_RE, '').replace(/\s+/g, '').replace(/[()]/g, '').replace(/(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull|LL|ll|UL|ul|U|u|L|l)\b/g, '$1');
+}
+
+function divisionSamples(D, signed) {
+  const xs = new Set([0n, 1n, 2n, 3n, D - 1n, D, D + 1n, 2n * D - 1n, 2n * D, 0x7FFFFFFFn, 0x7FFFFFFEn, 12345n, 99999n, 0x40000000n, 0x3FFFFFFFn]);
+  if (signed) for (const v of [...xs]) xs.add(-v);
+  if (signed) { xs.add(-0x80000000n); xs.add(-0x7FFFFFFFn); }
+  else { xs.add(0xFFFFFFFFn); xs.add(0xFFFFFFFEn); xs.add(0x80000000n); xs.add(0x80000001n); }
+  let seed = 0x2545F491n;
+  for (let i = 0; i < 400; i++) {
+    seed = (seed * 6364136223846793005n + 1442695040888963407n) & 0xFFFFFFFFFFFFFFFFn;
+    let v = seed >> 32n;
+    if (signed) v -= 0x80000000n;
+    xs.add(v);
+  }
+  return [...xs].filter((x) => (signed ? x >= -0x80000000n && x <= 0x7FFFFFFFn : x >= 0n && x <= 0xFFFFFFFFn));
+}
+
+const floorShift = (v, s) => (v >= 0n ? v >> s : -((-v + (1n << s) - 1n) >> s));
+const truncDiv = (a, b) => (a < 0n ? -((-a) / b) : a / b);
+
+/**
+ * Divisor that a magic multiply + shift computes, or null. The result is
+ * only accepted when the exact formula agrees with C division on edge and
+ * random inputs and the magic constant satisfies the error bound.
+ */
+export function magicDivisor(M, S, kind) {
+  if (S < 32n || S > 63n || M <= 1n) return null;
+  const pow = 1n << S;
+  const base = pow / M;
+  for (const D of [base, base + 1n, base - 1n]) {
+    if (D < 2n || D > 0x7FFFFFFFn) continue;
+    const e = M * D - pow;
+    if (e <= 0n) continue;
+    if (kind === 'unsigned' ? e * 0xFFFFFFFFn >= pow : e * 0x80000000n > pow) continue;
+    const ok = divisionSamples(D, kind !== 'unsigned').every((x) => {
+      const t = x * M;
+      let q;
+      if (kind === 'unsigned') q = t >> S;
+      else q = floorShift(t, S) + (x < 0n ? 1n : 0n);
+      return q === truncDiv(x, D);
+    });
+    if (ok) return D;
+  }
+  return null;
+}
+
+/** `(int)X * M >> S + (X*M >> 63)` / `... - (X >> 31)` / unsigned `X * M >> S` -> `X / D`. */
+export function matchMagicDivision(expanded) {
+  const flat = stripForDivision(expanded);
+  const id = '([A-Za-z_][A-Za-z0-9_]*)';
+  const lit = '(0[xX][0-9A-Fa-f]+|\\d+)';
+  const twoShift = new RegExp(`^(.*?)>>32>>(\\d+)(.*)$`).exec(flat);
+  if (twoShift && !/>>32>>/.test(twoShift[3])
+    && /\((?:int|int32_t|int32)\)\s*\(\s*\((?:unsigned __int64|uint64_t|uint64)\)/.test(expanded)) {
+    // `(int)(t >> 32) >> s` is `t >> (32 + s)` for the 64-bit product t
+    return matchMagicDivision(expanded.replace(/>>\s*32\s*\)\s*>>\s*(\d+)/, (all, k) => `>> ${32 + Number(k)})`));
+  }
+  let m = new RegExp(`^${id}\\*${lit}>>(\\d+)\\+\\1\\*\\2>>63$`).exec(flat)
+    || new RegExp(`^${lit}\\*${id}>>(\\d+)\\+\\1\\*\\2>>63$`).exec(flat);
+  let kind = 'signed';
+  if (!m) { m = new RegExp(`^${id}\\*${lit}>>(\\d+)-\\1>>31$`).exec(flat); kind = 'signed'; }
+  if (!m) { m = new RegExp(`^${id}\\*${lit}>>(\\d+)$`).exec(flat); kind = 'unsigned'; }
+  if (!m) return null;
+  let X = m[1];
+  let Mtxt = m[2];
+  if (/^(?:0[xX]|\d)/.test(X)) { X = m[2]; Mtxt = m[1]; }
+  const xCast = new RegExp(String.raw`\((?:int32_t|int32|int)\)\s*\(?\s*${X}\b`);
+  const uCast = new RegExp(String.raw`\((?:uint32_t|uint32|unsigned int)\)\s*\(?\s*${X}\b`);
+  if (kind === 'signed' && !xCast.test(expanded)) return null;
+  if (kind === 'unsigned' && (!uCast.test(expanded) || xCast.test(expanded))) return null;
+  if (kind === 'signed' && !/\(\s*(?:int64_t|int64|__int64)\s*\)/.test(expanded)) return null;
+  const D = magicDivisor(BigInt(Mtxt), BigInt(m[3]), kind);
+  if (D == null) return null;
+  return kind === 'signed' ? `(uint32_t)((int32_t)${X} / ${D})` : `(uint32_t)((uint32_t)${X} / ${D})`;
+}
+
+/* ── pointer types (IDA: `_DWORD *a1`, `a1[1]`) ─────────────────────── */
+
+const ELEM_SIZE = new Map([
+  ['_BYTE', 1], ['char', 1], ['__int8', 1], ['unsigned __int8', 1],
+  ['_WORD', 2], ['__int16', 2], ['unsigned __int16', 2], ['short', 2],
+  ['_DWORD', 4], ['int', 4], ['unsigned int', 4], ['float', 4],
+  ['_QWORD', 8], ['__int64', 8], ['unsigned __int64', 8], ['double', 8],
+  ['_OWORD', 16],
+]);
+const DEREF_TYPE_SRC = String.raw`(?:const\s+)?(?:unsigned\s+__int(?:8|16|64)|unsigned\s+int|__int(?:8|16|64)|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|float|double)`;
+
+function elemType(t) {
+  return String(t).replace(/^const\s+/, '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * A 64-bit integer that is only ever dereferenced, compared with 0, stepped by
+ * whole elements, assigned or passed on is really a pointer: give it the
+ * element type IDA would and index it. Every rewrite keeps the same bytes and
+ * the same address arithmetic.
+ */
+function retypePointers(sigRec, recs, declRecs, sig) {
+  const candidates = [];
+  for (const [name, type] of sig.params) if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(type)) candidates.push({ name, decl: null });
+  for (const rec of declRecs) {
+    const m = /^unsigned __int64 ([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*0)?;$/.exec(rec.code);
+    if (m) candidates.push({ name: m[1], decl: rec });
+  }
+  const retIsInt = /^(?:unsigned\s+)?(?:__int\d+|int|char|short|long)/.test(String(sig.ret)) || INT_TYPES.has(String(sig.ret));
+  for (const { name: X, decl } of candidates) {
+    const derefOff = new RegExp(String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*\(\s*${X}\s*([+-])\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\)`, 'g');
+    const derefBare = new RegExp(String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*${X}\b(?!\s*(?:[\[(.]|->|\+\+|--))`, 'g');
+    const cmpZero = new RegExp(String.raw`\b${X}\s*[!=]=\s*0\b(?![xX.])`, 'g');
+    const ptrCast = new RegExp(String.raw`\((?:const\s+)?(?:void|char)\s*\*\)\s*${X}\b(?!\s*[\[(])`, 'g');
+    const stepRe = new RegExp(String.raw`^${X}\s*([-+])=\s*(0[xX][0-9A-Fa-f]+|\d+);$`);
+    const typeCount = new Map();
+    let total = 0;
+    let covered = 0;
+    let ok = true;
+    for (const r of recs) {
+      if (r === decl) continue;
+      const n = countIdent(r.code, X);
+      if (!n) continue;
+      total += n;
+      for (const m of r.code.matchAll(derefOff)) {
+        const t = elemType(m[1]);
+        if (!ELEM_SIZE.has(t) || literalValue(m[3]) == null) { ok = false; break; }
+        typeCount.set(t, (typeCount.get(t) ?? 0) + 1);
+        covered++;
+      }
+      for (const m of r.code.matchAll(derefBare)) {
+        const t = elemType(m[1]);
+        typeCount.set(t, (typeCount.get(t) ?? 0) + 1);
+        covered++;
+      }
+      covered += (r.code.match(cmpZero) || []).length;
+      covered += (r.code.match(ptrCast) || []).length;
+      if (new RegExp(String.raw`^${X}\s*=(?!=)`).test(r.code)) covered++;
+      if (stepRe.test(r.code)) covered++;
+      if (new RegExp(String.raw`^return ${X};$`).test(r.code)) covered++;
+      if (!ok) break;
+    }
+    if (!ok || !total || covered !== total || typeCount.size === 0) continue;
+    let P = null;
+    let best = -1;
+    for (const [t, n] of typeCount) if (n > best) { P = t; best = n; }
+    const size = BigInt(ELEM_SIZE.get(P));
+    // a function that only ever returns this pointer (or 0) returns a pointer
+    const returns = recs.filter((r) => /^return\b/.test(r.code));
+    const retPointer = /^(?:uint64|uint64_t|unsigned __int64)$/.test(String(sig.ret)) && returns.length > 0
+      && returns.every((r) => r.code === `return ${X};` || r.code === 'return 0;');
+    if (recs.some((r) => { const m = stepRe.exec(r.code); return m && literalValue(m[2]) % size !== 0n; })) continue;
+    for (const r of recs) {
+      if (r === decl || !countIdent(r.code, X)) continue;
+      let code = r.code.replace(derefOff, (all, t0, sign, lit) => {
+        const t = elemType(t0);
+        const ts = BigInt(ELEM_SIZE.get(t));
+        const k = literalValue(lit);
+        if (k % ts !== 0n) return `*(${t0} *)((char *)${X} ${sign} ${lit})`;
+        const idx = k / ts;
+        if (t === P) return sign === '-' ? `${X}[-${idx}]` : `${X}[${idx}]`;
+        return `*((${t0} *)${X} ${sign} ${idx})`;
+      });
+      code = code.replace(derefBare, (all, t0) => (elemType(t0) === P ? `*${X}` : `*(${t0} *)${X}`));
+      const step = stepRe.exec(code);
+      if (step) {
+        const k = literalValue(step[2]) / size;
+        code = k === 1n ? `${step[1]}${step[1]}${X};` : `${X} ${step[1]}= ${k};`;
+      }
+      const asg = new RegExp(String.raw`^${X}\s*=(?!=)\s*(.+);$`).exec(code);
+      if (asg) {
+        let rhs = asg[1].trim();
+        if (rhs !== '0' && !rhs.startsWith(`(${P} *)`)) {
+          rhs = rhs.replace(/^\((?:unsigned __int64|uintptr_t)\)\s*/, '');
+          rhs = `(${P} *)${isUnaryExpr(rhs) ? rhs : `(${rhs})`}`;
+        }
+        code = `${X} = ${rhs};`;
+      }
+      if (retIsInt && !retPointer && new RegExp(String.raw`^return ${X};$`).test(code)) code = `return (unsigned __int64)${X};`;
+      r.code = code;
+    }
+    if (retPointer) {
+      sigRec.code = sigRec.code.replace(/^unsigned __int64 (?=[A-Za-z_])/, `${P} *`);
+      sig.ret = `${P} *`;
+    }
+    if (decl) decl.code = decl.code.replace(/^unsigned __int64 /, `${P} *`);
+    else sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)unsigned __int64 ${X}\b`), `$1${P} *${X}`);
+    sig.params.set(X, `${P} *`);
+    // recursive calls pass the same parameter slot: keep them type-correct
+    const index = [...sig.params.keys()].indexOf(X);
+    if (decl == null && index >= 0) {
+      for (const r of recs) {
+        let from = 0;
+        for (;;) {
+          const at = r.code.indexOf(`${sig.name}(`, from);
+          if (at < 0) break;
+          from = at + 1;
+          if (at > 0 && /[A-Za-z0-9_]/.test(r.code[at - 1])) continue;
+          const open = at + sig.name.length;
+          const close = matchParen(r.code, open);
+          if (close < 0) break;
+          const args = splitTop(r.code.slice(open + 1, close), ',');
+          if (index >= args.length) continue;
+          const arg = args[index].trim();
+          if (arg === '0' || arg === X || arg.startsWith(`(${P} *)`)) continue;
+          args[index] = `${index ? ' ' : ''}(${P} *)${isUnaryExpr(arg) ? arg : `(${arg})`}`;
+          r.code = r.code.slice(0, open + 1) + args.join(',') + r.code.slice(close);
+        }
+      }
+    }
   }
 }
 
@@ -1030,6 +1287,25 @@ function idaStyleCore(lines, options) {
           j = end;
           continue;
         }
+        const dw = /^\}\s*while\s*\((.*)\);$/.exec(n.code);
+        if (dw && countIdent(dw[1], name) === 0) {
+          // next iteration: the body must overwrite `name` before it reads it
+          let k = j - 1;
+          while (k >= 0 && !(rs[k].indent === n.indent && /^do\s*\{$/.test(rs[k].code))) k--;
+          if (k < 0) return false;
+          let fresh = false;
+          for (let b = k + 1; b < j; b++) {
+            const x = rs[b];
+            if (!countIdent(x.code, name)) continue;
+            const xa = parseAssign(x.code);
+            fresh = x.indent === n.indent + 1 && isSimpleStmt(x) && xa && xa.lhs === name && countIdent(xa.rhs, name) === 0;
+            break;
+          }
+          if (!fresh) return false;
+          ind = n.indent;
+          j++;
+          continue;
+        }
         return false;
       }
       if (n.indent > ind) return false;
@@ -1088,6 +1364,64 @@ function idaStyleCore(lines, options) {
       if (!replaced) continue;
       changed = true;
       if (overwritten || deadAfter(rs, last, v, r)) r.removed = true;
+    }
+    return changed;
+  };
+
+  // magic-number division: expand a statement through earlier statements of the
+  // same straight-line run and recognise `X * M >> S` forms.
+  const recoverDivisions = () => {
+    let changed = false;
+    const rs = stmtRecs();
+    for (let i = 0; i < rs.length; i++) {
+      if (overBudget()) break;
+      const b = rs[i];
+      if (b.removed || !isSimpleStmt(b)) continue;
+      const rm = /^return\s+(.+);$/.exec(b.code);
+      const ba = parseAssign(b.code) ?? (rm ? { lhs: null, rhs: rm[1] } : null);
+      if (!ba) continue;
+      const put = (rhs) => (ba.lhs == null ? `return ${rhs};` : `${ba.lhs} = ${rhs};`);
+      let expr = ba.rhs;
+      let depth = 0;
+      // run start: earlier simple statements of the same block
+      let start = i;
+      while (start > 0 && rs[start - 1].indent === b.indent && isSimpleStmt(rs[start - 1])) start--;
+      let progress = true;
+      const direct = /\*/.test(expr) && />>/.test(expr) ? matchMagicDivision(expr) : null;
+      if (direct) {
+        b.code = put(direct);
+        changed = true;
+        continue;
+      }
+      while (progress && depth < 4 && expr.length < 600) {
+        progress = false;
+        for (const id of new Set(identsOf(expr))) {
+          if (!isLocal(id) && !sig.params.has(id)) continue;
+          let k = i - 1;
+          for (; k >= start; k--) if (!rs[k].removed && writesAnywhere(rs[k].code, id)) break;
+          if (k < start) continue;
+          const da = parseAssign(rs[k].code);
+          if (!da || da.lhs !== id || !isPureExpr(da.rhs)) continue;
+          const deps = new Set(identsOf(da.rhs));
+          let clean = true;
+          for (let j = k + 1; j < i; j++) {
+            if (rs[j].removed) continue;
+            for (const dep of deps) if (writesAnywhere(rs[j].code, dep)) { clean = false; break; }
+            if (!clean) break;
+          }
+          if (!clean) continue;
+          expr = replaceIdents(expr, new Map([[id, paren(da.rhs)]]));
+          progress = true;
+          depth++;
+          break;
+        }
+        const div = /\*/.test(expr) && />>/.test(expr) ? matchMagicDivision(expr) : null;
+        if (div) {
+          b.code = put(div);
+          changed = true;
+          break;
+        }
+      }
     }
     return changed;
   };
@@ -1153,6 +1487,7 @@ function idaStyleCore(lines, options) {
     changed = foldCalleeSaved() || changed;
     changed = forwardSubstitute() || changed;
     changed = propagateConstants() || changed;
+    changed = recoverDivisions() || changed;
     const rs = live();
     // write-only locals
     for (const [name, d] of decls) {
@@ -1200,12 +1535,13 @@ function idaStyleCore(lines, options) {
         changed = true;
       }
     }
-    // single literal assignment that dominates every read (top level, structured code)
+    // single literal assignment that dominates every read (structured code: every
+    // later read sits inside the block that holds the assignment)
     if (!stmtRecs().some((r) => LABEL_RE.test(r.code) || /^goto\b|\bswitch\b/.test(r.code))) {
       const ss = stmtRecs();
       for (let pi = 0; pi < ss.length; pi++) {
         const rec = ss[pi];
-        if (rec.removed || rec.indent !== bodyIndent || !isSimpleStmt(rec)) continue;
+        if (rec.removed || !isSimpleStmt(rec)) continue;
         if (pi > 0 && BRACELESS_HEAD_RE.test(ss[pi - 1].code)) continue;
         const a = parseAssign(rec.code);
         if (!a || !isLocal(a.lhs) || !LITERAL_RE.test(a.rhs)) continue;
@@ -1213,6 +1549,10 @@ function idaStyleCore(lines, options) {
         if (ss.slice(0, pi).some((r) => !r.removed && countIdent(r.code, name) > 0)) continue;
         const others = ss.slice(pi + 1).filter((r) => !r.removed && countIdent(r.code, name) > 0);
         if (others.some((r) => writesAnywhere(r.code, name)) || addrTaken(name)) continue;
+        if (others.length) {
+          const lastRead = ss.lastIndexOf(others[others.length - 1]);
+          if (ss.slice(pi + 1, lastRead + 1).some((r) => !r.removed && r.indent < rec.indent)) continue;
+        }
         const map = new Map([[name, a.rhs]]);
         for (const r of others) r.code = replaceIdents(r.code, map);
         rec.removed = true;
@@ -1273,6 +1613,7 @@ function idaStyleCore(lines, options) {
   for (const r of live()) r.code = finish(r.code);
   for (const [, d] of decls) if (!d.removed && d.regComment && !d.rec.cmt) d.rec.cmt = d.regComment;
   sigRec.code = replaceIdents(sigRec.code, typeMap);
+  retypePointers(sigRec, live(), [...decls.values()].filter((d) => !d.removed).map((d) => d.rec), sig);
 
   let out = live();
   // string literals: `(const char *)0x3B8` -> "text"; other string addresses get a comment
