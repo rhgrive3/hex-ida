@@ -115,13 +115,19 @@ export function installAssistant(app, ui) {
       const context = workbenchContext(app);
       if (context.function && context.function.addressValue != null) {
         runAction({ kind: 'open-function', address: context.function.addressValue, target: context.function.address });
+      } else if (context.selection && context.selection.addressValue != null) {
+        runAction({ kind: 'open-address', address: context.selection.addressValue, target: context.selection.address });
       }
     },
     contextLabel() {
       const context = workbenchContext(app);
       if (!context.binary) return { label: pick('ファイル未選択', 'No file open'), actionable: false };
-      if (context.selection) return { label: context.selection.address + ' · ' + (context.selection.text || ''), actionable: true };
-      if (context.function) return { label: context.function.name, actionable: true };
+      if (context.selection) {
+        const label = [context.selection.address, context.selection.text].filter(Boolean).join(' · ') || context.binary.name || '';
+        const actionable = context.function?.addressValue != null || context.selection.addressValue != null;
+        return { label, actionable };
+      }
+      if (context.function) return { label: context.function.name, actionable: context.function.addressValue != null };
       return { label: context.binary.name, actionable: false };
     },
     proposalsFor(response) {
@@ -177,8 +183,14 @@ export function installAssistant(app, ui) {
     uiRoot()?.classList.toggle('ai-docked', open && layout === 'dock');
   }
 
-  function openPanel({ focus = true } = {}) {
-    if (open) return;
+  function openPanel({ focus = true, mode = null, style = null, scope = null } = {}) {
+    if (mode) session.setMode(mode);
+    if (style) session.setStyle(style);
+    if (scope) session.setScope(scope);
+    if (open) {
+      if (mode || style || scope) panel.update({ stick: false });
+      return;
+    }
     open = true;
     unread = 0;
     launcher.setUnread(0);
@@ -249,7 +261,7 @@ export function installAssistant(app, ui) {
    */
   const onKey = (event) => {
     if (event.key !== 'Escape' || !open) return;
-    if (document.querySelector('#overlays .sheet, #overlays .menu, #overlays .dialog')) return;
+    if (document.querySelector('#overlays .sheet:not(.parked), #overlays .menu, #overlays .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])')) return;
     event.preventDefault();
     event.stopPropagation();
     close();
@@ -274,8 +286,16 @@ export function installAssistant(app, ui) {
   const onSymbolRenamed = () => {
     if (open) panel.update({ stick: false });
   };
+  const onLanguageChanged = () => {
+    panel.root.dataset.locale = isJa() ? 'ja' : 'en';
+    panel.refreshLanguage?.();
+    launcher.refreshLanguage?.(open);
+    panel.setSuggestions(suggestionsFor(app));
+    panel.update({ stick: false });
+  };
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
+    document.addEventListener('hex:language-changed', onLanguageChanged);
   }
 
   function api() {
@@ -285,7 +305,7 @@ export function installAssistant(app, ui) {
       launcher,
       engine,
       get dev() { return extensionHost.dev; },
-      open: () => openPanel(),
+      open: (options) => openPanel(options),
       close,
       collapse: () => { if (window.innerWidth < DOCK_MIN_WIDTH) close(); },
       toggle: () => (open ? close() : openPanel()),
@@ -310,6 +330,7 @@ export function installAssistant(app, ui) {
         document.removeEventListener('keydown', onKey, true);
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
           document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
+          document.removeEventListener('hex:language-changed', onLanguageChanged);
         }
         window.removeEventListener('resize', onResize);
         window.removeEventListener('orientationchange', onResize);

@@ -1495,7 +1495,7 @@ export function showNotes(app) {
           app.viewer.setSymbols(app.symbols);
           try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
           app.updateChrome?.();
-          sh.close();
+          closeChildSheet(sh);
           render();
           if (!app.notes.lastMutationSaved) { notePersistenceFailure(app, pick('取り込み', 'Import')); return; }
           toast(pick(n + ' 件を取り込みました', `Imported ${n} items`));
@@ -1683,6 +1683,19 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     sheet.body.append(noteBox(capability.reason));
     return;
   }
+  let normalizedAddr = null;
+  if (typeof addr === 'bigint') {
+    normalizedAddr = addr;
+  } else if (typeof addr === 'number' && Number.isSafeInteger(addr)) {
+    normalizedAddr = BigInt(addr);
+  } else if (typeof addr === 'string' && addr.trim()) {
+    try { normalizedAddr = BigInt(addr.trim()); } catch { normalizedAddr = null; }
+  }
+  if (normalizedAddr == null) {
+    sheet.body.append(noteBox(pick('アドレスが不正です。', 'Invalid address.')));
+    return;
+  }
+  addr = normalizedAddr;
   const insn = insnArg || await instructionAt(app, addr);
   if (!isAppEpochCurrent(app, snap, sheet)) return;
   const region = patchRegionForAddress(app, addr);

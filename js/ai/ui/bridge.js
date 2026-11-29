@@ -9,6 +9,7 @@ import { createProjectSessionPersistence } from '../session-core/index.js';
 import { canonicalConversationId, isCanonicalConversationId } from '../conversation-identity.js';
 import { sessionMatchesSnapshot } from '../control/runtime-support.js';
 import { resolveBinaryIdentity } from '../control/snapshot.js';
+import { pick } from '../../i18n.js';
 
 async function loadCoreRuntime(localContext, persistence = null) {
   const runtimeModule = await import('../runtime.js');
@@ -102,7 +103,7 @@ export function createAiEngine(app, options = {}) {
             // investigation rather than repeatedly presenting the old session.
             sessionId = null;
             if (conversationKey) { sessions.delete(conversationKey); persistConversationBindings(sessions); } else defaultSessionId = null;
-            onActivity?.({ type: 'session-rebind', label: '新しい解析対象へAIセッションを切り替え' });
+            onActivity?.({ type: 'session-rebind', label: pick('新しい解析対象へAIセッションを切り替え', 'Switched AI session to new analysis target') });
             result = await runCore();
           }
           if (result?.sessionId) {
@@ -116,7 +117,7 @@ export function createAiEngine(app, options = {}) {
           // live local engine here would re-run the same turn against a newly
           // visible function/binary and defeat TurnSnapshot semantics.
           if (isSafetyBoundaryError(error)) throw error;
-          onActivity?.({ type: 'error', label: 'AI core unavailable', detail: String(error?.message || error).slice(0, 120) });
+          onActivity?.({ type: 'error', label: pick('AI コアを利用できません', 'AI core unavailable'), detail: String(error?.message || error).slice(0, 120) });
           // Never label a local/Gemini fallback as a ChatGPT answer.
           if (globalThis.__HEX_CHATGPT_BRIDGE__ && globalThis.__HEX_AI_PROVIDER__ !== 'gemini') throw error;
         }

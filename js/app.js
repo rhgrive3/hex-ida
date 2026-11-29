@@ -2344,10 +2344,16 @@ export class App {
   }
 
   async restoreLastAnalysisFile() {
-    if (this.store.get('fileInfo')) return false;
+    const blocked = () => Boolean(
+      this.store.get('fileInfo')
+      || this.store.get('fileLoading')
+      || (this._openSequence || 0) > 0
+      || this._lifecycleController?.signal?.aborted
+    );
+    if (blocked()) return false;
     try {
       const saved = await this.analysisResume.loadLastFile();
-      if (!saved?.file || this.store.get('fileInfo')) return false;
+      if (!saved?.file || blocked()) return false;
       await this.openFile(saved.file, { restored:true });
       return !!this.store.get('fileInfo');
     } catch {

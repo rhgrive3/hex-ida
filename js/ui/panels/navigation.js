@@ -38,7 +38,14 @@ export function showJump(app) {
   }));
   quick.append(tapRow(t("jump.sectionEnd"), {
     right: addrHex(region.vmAddr + region.size),
-    onTap: () => { sheet.close(); app.viewer.goToRow(app.viewer.totalRows - 1, "top"); },
+    onTap: () => {
+      sheet.close();
+      if (!app.viewer.totalRows) return;
+      const lastRow = typeof app.viewer.totalRowsBig === "bigint" && app.viewer.totalRowsBig > 0n
+        ? app.viewer.totalRowsBig - 1n
+        : app.viewer.totalRows - 1;
+      app.viewer.goToRow(lastRow, "top");
+    },
   }));
   const slice = app.currentSlice();
   if (slice && slice.info && slice.info.entry != null) {
@@ -419,7 +426,7 @@ export function showStrings(app) {
   });
   const regions = app.store.get('regions') || [];
   const candidates = regions.filter((r) => r.size > 0n &&
-    (r.cstrings || /string|cstring|objc_method|objc_class|__const/i.test(r.section || '')));
+    (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')));
   const currentRegion = app.store.get('currentRegion');
   const targets = candidates.length ? candidates : (currentRegion ? [currentRegion] : []);
   let active = targets[0] || null;
@@ -513,16 +520,21 @@ export function showStrings(app) {
     }
   };
 
-  for (const region of targets) {
+  const targetIds = new Set(targets.map((r) => r.id));
+  const syncChipPressed = () => {
+    for (const child of chips.children) child.setAttribute('aria-pressed', String(child._region === active));
+  };
+  const addRegionChip = (region) => {
     const chip = button(region.section || region.name, 'chip', () => {
       active = region;
-      for (const child of chips.children) child.setAttribute('aria-pressed', String(child._region === region));
+      syncChipPressed();
       void renderRows();
     });
     chip._region = region;
     chip.setAttribute('aria-pressed', String(region === active));
     chips.append(chip);
-  }
+  };
+  for (const region of targets) addRegionChip(region);
   input.addEventListener('input', (e) => { if (e?.isComposing) return; void renderRows(); });
 
   void (async () => {
@@ -538,9 +550,21 @@ export function showStrings(app) {
       for (const row of collection) {
         const id = row?.region?.id;
         if (id == null) continue;
+        if (!targetIds.has(id) && row.region) {
+          targetIds.add(id);
+          targets.push(row.region);
+          addRegionChip(row.region);
+        }
         const bucket = rowsByRegion.get(id) || [];
         bucket.push(row);
         rowsByRegion.set(id, bucket);
+      }
+      if (!active || !(rowsByRegion.get(active.id)?.length)) {
+        const firstWithRows = targets.find((r) => (rowsByRegion.get(r.id)?.length || 0) > 0);
+        if (firstWithRows) {
+          active = firstWithRows;
+          syncChipPressed();
+        }
       }
       await renderRows();
     } catch (error) {

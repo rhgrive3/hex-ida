@@ -106,7 +106,8 @@ export function createPanel({ session, handlers }) {
   body.setAttribute('aria-label', pick('AI との会話', 'Assistant conversation'));
 
   const empty = h('div', 'ai-empty');
-  empty.append(h('p', 'ai-empty-title', pick('いま開いているコードについて聞けます。', 'Ask about the code you have open.')));
+  const emptyTitle = h('p', 'ai-empty-title', pick('いま開いているコードについて聞けます。', 'Ask about the code you have open.'));
+  empty.append(emptyTitle);
   const suggestions = h('div', 'ai-empty-suggestions');
   empty.append(suggestions);
   body.append(empty);
@@ -331,6 +332,33 @@ export function createPanel({ session, handlers }) {
     if (shouldStick) body.scrollTop = body.scrollHeight;
   }
 
+  function refreshLanguage() {
+    const ja = isJa();
+    root.setAttribute('aria-label', pick('AI アシスタント', 'AI assistant'));
+    modes.setAttribute('aria-label', pick('モード', 'Mode'));
+    for (const button of modes.querySelectorAll('.ai-seg')) {
+      const item = MODE_ITEMS.find((entry) => entry.id === button.dataset.value);
+      if (!item) continue;
+      button.textContent = ja ? item.ja : item.en;
+      button.title = ja ? item.hintJa : item.hintEn;
+    }
+    styles.setAttribute('aria-label', pick('答え方', 'Answer style'));
+    for (const button of styles.querySelectorAll('.ai-seg')) {
+      const item = STYLE_ITEMS.find((entry) => entry.id === button.dataset.value);
+      if (!item) continue;
+      button.textContent = ja ? item.ja : item.en;
+      button.title = ja ? item.hintJa : item.hintEn;
+    }
+    newChat.setAttribute('aria-label', pick('新しいチャット', 'New chat'));
+    close.setAttribute('aria-label', pick('閉じる', 'Close'));
+    body.setAttribute('aria-label', pick('AI との会話', 'Assistant conversation'));
+    emptyTitle.textContent = pick('いま開いているコードについて聞けます。', 'Ask about the code you have open.');
+    input.placeholder = pick('この画面について聞く', 'Ask about this screen');
+    input.setAttribute('aria-label', pick('AI への質問', 'Question for the assistant'));
+    send.setAttribute('aria-label', pick('送る', 'Send'));
+    stop.textContent = pick('停止', 'Stop');
+  }
+
   function setSuggestions(items) {
     suggestions.replaceChildren();
     for (const item of items) {
@@ -342,6 +370,7 @@ export function createPanel({ session, handlers }) {
     root,
     input,
     update,
+    refreshLanguage,
     setSuggestions,
     focusComposer() { input.focus(); },
     scrollToProposal(id) {

@@ -485,5 +485,10 @@ test('7. tools-base.js showNotes subscribes to notes, unsubscribes on close, and
   const importEvents = dispatched.filter((e) => e.type === 'hex:symbol-renamed');
   assert.equal(importEvents.length, 2, 'JSON import must dispatch hex:symbol-renamed');
   assert.deepEqual(importEvents[1].detail, { bulk: true });
-  assert.equal(unsubscribeCalls, 2, 'showNotes must unsubscribe when child import sheet closes chain');
+  assert.equal(unsubscribeCalls, 1, 'showNotes stays open and subscribed when child import sheet closes');
+  const doneBtn2 = overlays.querySelector('.sheet-done');
+  assert.ok(doneBtn2, 'Parent Notes sheet Done button should remain open after import');
+  doneBtn2.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(unsubscribeCalls, 2, 'showNotes must unsubscribe when parent sheet closes');
 }));

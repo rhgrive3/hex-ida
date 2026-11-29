@@ -409,13 +409,14 @@ export function showSearch(app) {
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next) {
-    kind=next; app.store?.set?.({searchKind:next});
-    for (const [key,chip] of chipEls) chip.setAttribute('aria-pressed', String(key === next));
-    if (next === 'unified') {
+    const safeKind = chipEls.has(next) ? next : 'unified';
+    kind = safeKind; app.store?.set?.({ searchKind: safeKind });
+    for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
+    if (safeKind === 'unified') {
       input.placeholder = pick('例: HP, 攻撃, Player, _hp', 'e.g. HP, attack, Player, _hp');
       status.textContent = pick('関数・文字列・クラス・フィールドを関連度順で検索します。', 'Search functions, strings, classes, and fields ranked by relevance.');
     } else {
-      input.placeholder=t('search.ph.'+next); status.textContent=t('search.help.'+next,{region:region?.name || ''});
+      input.placeholder = t('search.ph.' + safeKind); status.textContent = t('search.help.' + safeKind, { region: region?.name || '' });
     }
   }
   function createGoalBridgeRow(goalAction) {

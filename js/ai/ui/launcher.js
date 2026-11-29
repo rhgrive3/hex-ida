@@ -45,14 +45,24 @@ export function createLauncher({ onToggle }) {
   root.append(svg, badge);
   root.addEventListener('click', onToggle);
 
+  let isOpen = false;
+  const syncLabels = (open = isOpen) => {
+    root.title = pick('AI アシスタント', 'AI assistant');
+    root.setAttribute('aria-label', open
+      ? pick('AI アシスタントを閉じる', 'Close AI assistant')
+      : pick('AI アシスタントを開く', 'Open AI assistant'));
+  };
+
   return {
     root,
     setOpen(open) {
-      root.setAttribute('aria-expanded', String(!!open));
-      root.setAttribute('aria-label', open
-        ? pick('AI アシスタントを閉じる', 'Close AI assistant')
-        : pick('AI アシスタントを開く', 'Open AI assistant'));
-      root.classList.toggle('open', !!open);
+      isOpen = !!open;
+      root.setAttribute('aria-expanded', String(isOpen));
+      syncLabels(isOpen);
+      root.classList.toggle('open', isOpen);
+    },
+    refreshLanguage(open = isOpen) {
+      syncLabels(!!open);
     },
     /** @param {'idle'|'running'|'attention'} state */
     setState(state) {

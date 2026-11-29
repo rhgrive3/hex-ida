@@ -206,7 +206,7 @@ export class ProductRouter {
     const path = this.locationPath();
     const raw = history.state;
     const state = raw && ownedState(raw) ? raw : null;
-    if (!state) { this.depth = 0; this.maxDepth = 0; history.replaceState({ hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); }
+    if (!state) { this.depth = 0; this.maxDepth = 0; try { history.replaceState({ hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); } catch { /* Safari private mode / srcdoc */ } }
     else { this.serial = Math.max(this.serial, Number(state.key) || 0); this.depth = state.depth; this.maxDepth = Math.max(this.maxDepth, state.depth); }
     this._render(path, { replace: true, historyNavigation: true });
   }

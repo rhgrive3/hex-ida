@@ -360,6 +360,7 @@ export function showClassTree(app, opts = {}) {
   });
 
   const clearBtn = button(pick('クリア', 'Clear'), 'chip class-tree-clear-btn', () => {
+    if (searchTimer != null) { clearTimeout(searchTimer); searchTimer = null; }
     searchInput.value = '';
     renderTreeMode();
     if (isFocusedFolderView) resetToRootTree();
@@ -838,6 +839,14 @@ export function showClassTree(app, opts = {}) {
       }
       runSearch();
     } else if (event.key === 'Escape') {
+      const hasActiveFilter = (searchInput.value || '').trim() !== '' || isFocusedFolderView || searchResultsEl.style.display !== 'none';
+      if (searchTimer != null) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      if (!hasActiveFilter) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
       searchInput.value = '';
       renderTreeMode();
       if (isFocusedFolderView) resetToRootTree();

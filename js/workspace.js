@@ -881,7 +881,10 @@ export class ProductWorkspace{
       const previous=this.baseline;
       this.baseline={file,backend:other,ownedBackend,info,sliceIndex,slice,architecture:arch,hash,symbols,functions,complete:functions.complete===true};
       if(previous?.ownedBackend&&previous.backend!==other)previous.backend?.dispose?.();
-      this.diffState=null;this.busy=null;return this.baseline;
+      this.diffState=null;
+      try{this._busyAbortController?.abort('baseline-replaced');}catch{/* best-effort */}
+      this._busyAbortController=null;this.busy=null;this._busyKey=null;this._busyJoin=null;
+      return this.baseline;
     }catch(error){disposeOwned();throw error;}
     finally{if(listenerRegistered)signal.removeEventListener('abort',onAbort);}
   }

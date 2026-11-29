@@ -1404,6 +1404,7 @@ export class V6Workbench {
   }
 
   openTypeEditPopover(target = {}, options = {}) {
+    this.closeActivePopover();
     const vaHex = normalizeVaHex(target.va ?? target.address);
     const kind = target.kind || 'function';
     const name = target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
@@ -1419,12 +1420,14 @@ export class V6Workbench {
   }
 
   openManualRecoveryPopover(target = {}, options = {}) {
+    this.closeActivePopover();
     const tab = typeof target === 'string' ? target : (target?.tab || 'segment');
     this.manualRecoveryController.open(tab);
     return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, options);
   }
 
   openSlicePanel(target = {}, options = {}) {
+    this.closeActivePopover();
     const vaHex = normalizeVaHex(target.va ?? target.address) || '0x0';
     const funcVaHex = normalizeVaHex(target.funcVa ?? target.va ?? target.address) || vaHex;
     this.slicePanelController.openSlice({
@@ -1445,6 +1448,7 @@ export class V6Workbench {
   }
 
   openExportInteropModal(options = {}) {
+    this.closeActivePopover();
     const state = this._buildInteropState();
     this.exportInteropController.open({
       format: options.format || 'c-header',
@@ -1458,14 +1462,58 @@ export class V6Workbench {
     return this._mountPopover('export-interop', renderExportInteropModal, this.exportInteropController, options);
   }
 
+  _applyNotesDelta(tx, direction) {
+    const entries = tx?.deltas?.notesDelta;
+    if (!Array.isArray(entries) || !(this.app?.notes?.types instanceof Map)) return;
+    if (direction === 'undo') {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (!entry?.key) continue;
+        if (entry.before == null || entry.before === '') {
+          this.app.notes.types.delete(entry.key);
+        } else {
+          this.app.notes.types.set(entry.key, entry.before);
+        }
+      }
+    } else {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry?.key) continue;
+        if (entry.after == null || entry.after === '') {
+          this.app.notes.types.delete(entry.key);
+        } else {
+          this.app.notes.types.set(entry.key, entry.after);
+        }
+      }
+    }
+  }
+
   undoTypeEdit() {
     if (!this.typeTx.canUndo()) return { ok: false, reason: 'nothing-to-undo' };
-    return this.typeTx.undo();
+    const topTx = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1] || null;
+    const res = this.typeTx.undo();
+    if (res?.ok && topTx) {
+      this._applyNotesDelta(topTx, 'undo');
+      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canUndo) {
+        this._syncingTypeTx = true;
+        try { this.typeEditController.undo(); } finally { this._syncingTypeTx = false; }
+      }
+    }
+    return res;
   }
 
   redoTypeEdit() {
     if (!this.typeTx.canRedo()) return { ok: false, reason: 'nothing-to-redo' };
-    return this.typeTx.redo();
+    const topTx = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1] || null;
+    const res = this.typeTx.redo();
+    if (res?.ok && topTx) {
+      this._applyNotesDelta(topTx, 'redo');
+      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canRedo) {
+        this._syncingTypeTx = true;
+        try { this.typeEditController.redo(); } finally { this._syncingTypeTx = false; }
+      }
+    }
+    return res;
   }
 
   _buildInteropState() {
@@ -2033,7 +2081,7 @@ export class V6Workbench {
       ? providers.getFunctionAnchors
       : (typeof cfg.hexsigGetFunctionAnchors === 'function' ? cfg.hexsigGetFunctionAnchors : null);
     const applyAutoNamedBatch = (batch) => {
-      if (gen !== this._autoGen || signal.aborted) return;
+      if (!isStillCurrent()) return;
       let accepted = batch;
       if (typeof providers.onAutoNamedBatch === 'function') {
         try {
@@ -2356,7 +2404,7 @@ export class V6Workbench {
             });
             manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
           }
-          if (gen !== this._autoGen || signal.aborted) return;
+          if (!isStillCurrent()) return;
           const derivedBase = hexsigBaseUrl
             || (hexsigManifestUrl ? String(hexsigManifestUrl).replace(/[^/]*$/, '') : '');
           hubLoader = createHexSigHubLoader({
@@ -2366,7 +2414,7 @@ export class V6Workbench {
             verifySha256: cfg.hexsigVerifySha256 ?? true,
           });
         } catch (manifestErr) {
-          if (gen !== this._autoGen || signal.aborted) return;
+          if (!isStillCurrent()) return;
           if (!this.hexsigIndex?.entries?.length) {
             this._autoAnalysisState.hexsig = {
               status: AUTO_ANALYSIS_STATUS.OFFLINE,
@@ -2599,7 +2647,7 @@ export class V6Workbench {
             signal,
             onBatchNamed: applyAutoNamedBatch,
             onProgress: (ev) => {
-              if (gen !== this._autoGen || signal.aborted) return;
+              if (!isStillCurrent()) return;
               this._autoAnalysisState.hexsig = {
                 ...this._autoAnalysisState.hexsig,
                 status: ev.status,
@@ -2668,7 +2716,7 @@ export class V6Workbench {
         generation: gen,
         getCurrentGeneration: () => this._autoGen,
         onResult: ({ vaHex, deobf, stl, deobfHit, stlHit }) => {
-          if (gen !== this._autoGen || signal.aborted || !vaHex) return;
+          if (!isStillCurrent() || !vaHex) return;
           const hasDeobfHit = Boolean(
             deobfHit
             || deobf?.cffRecovered
