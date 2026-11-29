@@ -982,6 +982,7 @@ int32_t hex_arm64_paired_offset(uint32_t w, HexArm64PairedOffset* out) {
   }
   // LDR/STR (immediate, unsigned offset)
   if (masked(w, 0x3b000000U) == 0x39000000U) {
+    if (!single_transfer_size_opc_valid(w)) return 0;
     const uint32_t scale = transfer_scale(w);
     const bool is_load = transfer_is_load(w);
     const bool prefetch = is_prefetch_immediate(w);

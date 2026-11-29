@@ -537,7 +537,7 @@ void scan_chunk_impl(
         active_page_mask |= (1u << rd);
         continue;
       }
-    } else if ((w & 0x3b000000u) == 0x39000000u) {
+    } else if ((w & 0x3b000000u) == 0x39000000u && single_transfer_size_opc_valid_inline(w)) {
       // pairedOffset: LDR/STR (immediate, unsigned offset)
       const uint32_t rn = (w >> 5) & 31u;
       if (((active_page_mask >> rn) & 1u) != 0u) {
