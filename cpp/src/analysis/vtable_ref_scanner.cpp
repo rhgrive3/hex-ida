@@ -51,7 +51,7 @@ uint32_t hex_scan_arm64_vtable_refs(
     uint32_t vt_count,
     uint32_t* out_pairs,
     uint32_t max_out) {
-  if (!code_ptr || code_len < 4u || !fn_ranges_ptr || fn_count == 0u ||
+  if (!code_ptr || code_len < 4u || code_len > 0x7FFFFFFFu || !fn_ranges_ptr || fn_count == 0u ||
       !sorted_vt_vas || vt_count == 0u || !out_pairs || max_out == 0u) {
     return 0u;
   }
@@ -65,7 +65,7 @@ uint32_t hex_scan_arm64_vtable_refs(
   constexpr uint32_t BLOOM_WORDS = 256u;
   constexpr uint32_t BLOOM_MASK = (BLOOM_WORDS * 64u) - 1u;
   uint64_t bloom[BLOOM_WORDS];
-  for (uint32_t i = 0u; i < BLOOM_WORDS; ++i) bloom[i] = 0ULL;
+  __builtin_memset(bloom, 0, sizeof(bloom));
   for (uint32_t i = 0u; i < vt_count; ++i) {
     const uint64_t page = sorted_vt_vas[i] >> 12;
     const uint32_t h = static_cast<uint32_t>((page ^ (page >> 14)) & BLOOM_MASK);
@@ -89,51 +89,79 @@ uint32_t hex_scan_arm64_vtable_refs(
     if (f_end > code_len) f_end = code_len;
     if (f_start >= f_end || (f_end - f_start) < 4u) continue;
 
+    const uint32_t limit = f_end - 4u;
     uint32_t active_mask = 0u;
     int32_t last_vt_idx = -1;
+    uint32_t o = f_start;
 
-    for (uint32_t o = f_start; o <= f_end - 4u; ) {
-      do {
-      const uint32_t insn = read_u32_le(code_ptr + o);
-      const uint64_t pc_va = text_va + static_cast<uint64_t>(o);
-
-      // ADRP Xd, #imm: bits [31,28..24] == 1001_0000
-      if ((insn & 0x9f000000u) == 0x90000000u) {
-        const uint32_t rd = insn & 31u;
-        if (rd < 31u) {
-          const uint32_t immlo = (insn >> 29) & 3u;
-          const uint32_t immhi = (insn >> 5) & 0x7ffffu;
-          int64_t imm = static_cast<int64_t>((immhi << 2) | immlo);
-          if (imm & 0x100000LL) imm -= 0x200000LL;
-          adrp_page[rd] = (pc_va & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12);
-          active_mask |= (1u << rd);
-        }
-        continue;
-      }
-
-      // ADR Xd, #imm: bits [31,28..24] == 0001_0000
-      if ((insn & 0x9f000000u) == 0x10000000u) {
-        const uint32_t rd = insn & 31u;
-        if (rd < 31u) {
-          const uint32_t immlo = (insn >> 29) & 3u;
-          const uint32_t immhi = (insn >> 5) & 0x7ffffu;
-          int64_t imm = static_cast<int64_t>((immhi << 2) | immlo);
-          if (imm & 0x100000LL) imm -= 0x200000LL;
-          const uint64_t target = pc_va + static_cast<uint64_t>(imm);
-          const int32_t vt_idx = lookup_vt(target);
-          if (vt_idx >= 0 && vt_idx != last_vt_idx) {
-            if (out_count >= max_out) return 0xFFFFFFFFu;
-            out_pairs[out_count * 2u] = r;
-            out_pairs[out_count * 2u + 1u] = static_cast<uint32_t>(vt_idx);
-            out_count += 1u;
-            last_vt_idx = vt_idx;
+    while (o <= limit) {
+      // Fast path when active_mask == 0: skip every non-ADRP/ADR instruction
+      // with a single mask+compare `(insn & 0x1f000000u) != 0x10000000u`.
+      if (active_mask == 0u) {
+        for (;;) {
+          const uint32_t insn = read_u32_le(code_ptr + o);
+          if ((insn & 0x1f000000u) == 0x10000000u) {
+            const uint32_t rd = insn & 31u;
+            if (rd < 31u) {
+              const uint64_t pc_va = text_va + static_cast<uint64_t>(o);
+              const uint32_t raw_imm = (((insn >> 5) & 0x7ffffu) << 2) | ((insn >> 29) & 3u);
+              const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
+              if ((insn & 0x80000000u) != 0u) {
+                // ADRP Xd, #imm
+                adrp_page[rd] = (pc_va & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12);
+                active_mask = 1u << rd;
+                o += 4u;
+                break;
+              } else {
+                // ADR Xd, #imm (active_mask stays 0)
+                const uint64_t target = pc_va + static_cast<uint64_t>(imm);
+                const int32_t vt_idx = lookup_vt(target);
+                if (vt_idx >= 0 && vt_idx != last_vt_idx) {
+                  if (out_count >= max_out) return 0xFFFFFFFFu;
+                  out_pairs[out_count * 2u] = r;
+                  out_pairs[out_count * 2u + 1u] = static_cast<uint32_t>(vt_idx);
+                  out_count += 1u;
+                  last_vt_idx = vt_idx;
+                }
+              }
+            }
           }
-          active_mask &= ~(1u << rd);
+          o += 4u;
+          if (o > limit) break;
         }
         continue;
       }
 
-      if (active_mask == 0u) continue;
+      const uint32_t insn = read_u32_le(code_ptr + o);
+
+      // ADRP / ADR: bits [28..24] == 10000
+      if ((insn & 0x1f000000u) == 0x10000000u) {
+        const uint32_t rd = insn & 31u;
+        if (rd < 31u) {
+          const uint64_t pc_va = text_va + static_cast<uint64_t>(o);
+          const uint32_t raw_imm = (((insn >> 5) & 0x7ffffu) << 2) | ((insn >> 29) & 3u);
+          const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
+          if ((insn & 0x80000000u) != 0u) {
+            // ADRP
+            adrp_page[rd] = (pc_va & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12);
+            active_mask |= (1u << rd);
+          } else {
+            // ADR
+            const uint64_t target = pc_va + static_cast<uint64_t>(imm);
+            const int32_t vt_idx = lookup_vt(target);
+            if (vt_idx >= 0 && vt_idx != last_vt_idx) {
+              if (out_count >= max_out) return 0xFFFFFFFFu;
+              out_pairs[out_count * 2u] = r;
+              out_pairs[out_count * 2u + 1u] = static_cast<uint32_t>(vt_idx);
+              out_count += 1u;
+              last_vt_idx = vt_idx;
+            }
+            active_mask &= ~(1u << rd);
+          }
+        }
+        o += 4u;
+        continue;
+      }
 
       // ADD Xd, Xn, #imm12{, LSL #12}
       if ((insn & 0xff800000u) == 0x91000000u) {
@@ -153,6 +181,7 @@ uint32_t hex_scan_arm64_vtable_refs(
           }
         }
         if (rd < 31u) active_mask &= ~(1u << rd);
+        o += 4u;
         continue;
       }
 
@@ -161,6 +190,7 @@ uint32_t hex_scan_arm64_vtable_refs(
       const uint32_t br_mask = insn & 0xfffffc1fu;
       if (op6 == 0x94000000u || op6 == 0x14000000u || br_mask == 0xd63f0000u || br_mask == 0xd61f0000u) {
         active_mask &= ~0x7FFFFu;
+        o += 4u;
         continue;
       }
 
@@ -170,6 +200,7 @@ uint32_t hex_scan_arm64_vtable_refs(
         const uint32_t rt2 = (insn >> 10) & 31u;
         if (rt < 31u) active_mask &= ~(1u << rt);
         if (rt2 < 31u) active_mask &= ~(1u << rt2);
+        o += 4u;
         continue;
       }
 
@@ -185,8 +216,6 @@ uint32_t hex_scan_arm64_vtable_refs(
         const uint32_t rd = insn & 31u;
         if (rd < 31u) active_mask &= ~(1u << rd);
       }
-      } while (false);
-      if (f_end < 8u || o > f_end - 8u) break;
       o += 4u;
     }
   }

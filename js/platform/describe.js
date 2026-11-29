@@ -158,6 +158,7 @@ export function describeBinaryImage(image, options = {}) {
     capability,
     support,
     supportDisplay,
+    ...(Array.isArray(image.relocations) && image.relocations.length ? { relocations: image.relocations } : {}),
   };
   const summary = image.summary();
   const formatMetadata = {

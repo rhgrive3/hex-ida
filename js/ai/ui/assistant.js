@@ -255,6 +255,12 @@ export function installAssistant(app, ui) {
       panel.update({ stick: false });
     })
     : null;
+  const onSymbolRenamed = () => {
+    if (open) panel.update({ stick: false });
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
+  }
 
   function api() {
     return {
@@ -280,6 +286,9 @@ export function installAssistant(app, ui) {
         clearTimeout(resizeTimer);
         resizeTimer = 0;
         document.removeEventListener('keydown', onKey, true);
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
+        }
         window.removeEventListener('resize', onResize);
         window.removeEventListener('orientationchange', onResize);
         if (unsubscribeSession) unsubscribeSession();

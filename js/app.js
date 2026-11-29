@@ -263,6 +263,7 @@ export class App {
     this.cryptoScanBusy = null;
     this.cryptoScanBusyEpoch = -1;
     this.lastGoal = null;       // 直近に調べた目的
+    this.lastGoalContext = null;
     // Objective-C のクラスとフィールド。x0+0x20 を self.hp と言えるようにする索引。
     this.fields = EMPTY_FIELDS;
     this.objcModel = null;
@@ -626,6 +627,7 @@ export class App {
     this.notes?.dispose?.();
     this.notes = EMPTY_NOTES;
     this.forgetSemantics(true);
+    this.v6?.dispose?.();
   }
 
   onKey(e) {
@@ -1098,6 +1100,7 @@ export class App {
       this.symbolsReadyEpoch = -1;
       this.analysisBaseSymbolsReady = null;
       this.lastGoal = null;
+      this.lastGoalContext = null;
       clearAnalysisCache();
     }
     if (this.viewer) this.viewer.clearBlockOverlay();
@@ -1798,8 +1801,8 @@ export class App {
       }
       recentBytesCache.set(vaBig, bytes);
     };
-    const readFunctionBytes = async (va, size) => {
-      if (!isCurrent() || !this.backend || typeof this.backend.readAt !== 'function') return null;
+    const readFunctionBytes = async (va, size, opts = null) => {
+      if (opts?.signal?.aborted || !isCurrent() || !this.backend || typeof this.backend.readAt !== 'function') return null;
       try {
         const vaBig = typeof va === 'bigint' ? va : BigInt(va);
         const region = this.executableRegionFor?.(vaBig);
@@ -1812,7 +1815,7 @@ export class App {
         const readLen = Number(remaining < requested ? remaining : requested);
         if (!Number.isFinite(readLen) || readLen <= 0) return null;
         const res = await this.backend.readAt(vaBig, readLen, false, { priority: 'background' });
-        if (!isCurrent()) return null;
+        if (opts?.signal?.aborted || !isCurrent()) return null;
         const bytes = res instanceof Uint8Array
           ? res
           : (res && res.found && res.bytes instanceof Uint8Array ? res.bytes : null);
@@ -1844,9 +1847,9 @@ export class App {
       cachedStringByAddr = map;
       return map;
     };
-    const getFunctionAnchors = async (fnOrVa, maybeFn) => {
+    const getFunctionAnchors = async (fnOrVa, maybeFn, opts = null) => {
       try {
-        if (!isCurrent()) return { strings: [], constants: [] };
+        if (opts?.signal?.aborted || !isCurrent()) return { strings: [], constants: [] };
         const fnObj = (maybeFn && typeof maybeFn === 'object')
           ? maybeFn
           : (fnOrVa && typeof fnOrVa === 'object' ? fnOrVa : null);
@@ -1966,7 +1969,8 @@ export class App {
           const cached = recentBytesCache.get(vaBig);
           const codeBytes = (cached && cached.length >= desiredLen)
             ? cached.subarray(0, desiredLen)
-            : await readFunctionBytes(vaBig, desiredLen);
+            : await readFunctionBytes(vaBig, desiredLen, opts);
+          if (opts?.signal?.aborted || !isCurrent()) return { strings: [], constants: [] };
           if (codeBytes && codeBytes.length >= 4) {
             constants = this._extractArm64MagicConstants(codeBytes, 64, 64);
           }
@@ -2500,6 +2504,7 @@ export class App {
       projectAnnotations: Array.isArray(this.projectAnnotations) ? this.projectAnnotations.slice() : [],
     };
     const routePath = this.store.get('routePath')
+      || this.router?.currentPath
       || (typeof window !== 'undefined' && window.location?.hash ? window.location.hash.replace(/^#/, '') : null)
       || null;
     const resume = {
@@ -2833,6 +2838,7 @@ export class App {
       }
       this.projectAnnotations = [];
       this.lastGoal = null;
+      this.lastGoalContext = null;
       if (this.symbols && this.symbols !== EMPTY_INDEX) {
         this._applySymbolRenames([], { replace: true });
         this.viewer?.setSymbols?.(this.symbols);
@@ -2971,7 +2977,9 @@ export class App {
     if (info.warnings && info.warnings.length) toast(info.warnings[0]);
     const slice=this.currentSlice();
     if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'));
-    document.dispatchEvent(new CustomEvent('hex:file-opened',{detail:{name:info.name,sample:this.sampleOpen}}));
+    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('hex:file-opened',{detail:{name:info.name,sample:this.sampleOpen}}));
+    }
     if (this.sampleOpen) setTimeout(() => { if (openEpoch === this.backend.gen && this.sampleOpen) showSampleGuide(this); }, 250);
   }
 
@@ -3025,7 +3033,9 @@ export class App {
       } else {
         this.viewer?.invalidate?.();
       }
-      document.dispatchEvent(new CustomEvent('hex:notes-attached',{detail:{sliceIndex}}));
+      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('hex:notes-attached',{detail:{sliceIndex}}));
+      }
       return notes;
     } catch (error) {
       if (notes && this.notes !== notes) notes.dispose?.();
@@ -3345,8 +3355,9 @@ export class App {
     if (!info || !info.slices[index] || info.slices[index].error) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
-    this.workspace?.autosave();
+    this.workspace?.autosave({ immediate: true });
     this.workspace?.invalidate();
+    this._clearSaveError();
     this.activeProject=null;
     this.noteAttachController?.abort();
     this.backend.advanceEpoch();
@@ -3427,7 +3438,7 @@ export class App {
   async loadDiffBaseline(file, options={}){return this.workspace.loadBaseline(file, options);}
   async runBinaryDiff(options){return this.workspace.diff(options);}
   getBinaryDiff(){return this.workspace.getBinaryDiff();}
-  saveWorkspace(){return this.workspace.autosave();}
+  saveWorkspace(){return this.workspace?.autosave();}
 
 
   selectRegion(region, { silent } = {}) {

@@ -58,3 +58,4 @@ tests/.accuracy-active-*.mjs
 # Python bytecode caches created by test helpers
 __pycache__/
 *.pyc
+/.cache/

@@ -17,6 +17,9 @@ import { findGlobals, importList } from '../linkage.js';
 import { findCxxClasses } from '../rtti.js';
 import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
+import { formatCleanViewLines } from '../decompiler/clean-view.js';
+import { idaStyleLines } from '../decompiler/ida-style.js';
+import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
@@ -1321,9 +1324,9 @@ function getClassEntities(app) {
     if (!name || seen.has('cxx:' + name)) continue;
     seen.add('cxx:' + name);
     const metaParts = [text('C++ クラス (RTTI)', 'C++ Class (RTTI)')];
-    const mCount = Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.methodCount) ? c.methodCount : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
+    const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
     if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} methods`));
-    const vtableAddr = c?.vtableVa ?? c?.vtable ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
+    const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
     if (vtableAddr != null) metaParts.push('vtable ' + addressText(vtableAddr));
     items.push({
       name: String(name),
@@ -1385,7 +1388,21 @@ function getClassEntities(app) {
     const rawList = Array.isArray(objcMethods)
       ? objcMethods
       : (Array.isArray(objcMethods.methods) ? objcMethods.methods : null);
-    if (rawList) {
+    if (Array.isArray(objcMethods.classes)) {
+      for (const c of objcMethods.classes) {
+        if (!c || typeof c !== 'object') continue;
+        const clsName = c.className || c.name;
+        if (!clsName) continue;
+        const key = String(clsName);
+        const count = (Array.isArray(c.methods) ? c.methods.length : 0)
+          + (Array.isArray(c.classMethods) ? c.classMethods.length : 0);
+        const repAddr = c.methods?.[0]?.imp ?? c.classMethods?.[0]?.imp ?? null;
+        const prev = byClass.get(key) || { count: 0, addr: null };
+        prev.count += count;
+        if (prev.addr == null && repAddr != null) prev.addr = repAddr;
+        byClass.set(key, prev);
+      }
+    } else if (rawList) {
       for (const m of rawList) {
         const clsName = m?.className || m?.owner || m?.class;
         if (!clsName) continue;
@@ -1411,8 +1428,9 @@ function getClassEntities(app) {
       }
     } else if (typeof objcMethods === 'object') {
       const mapObj = (objcMethods.byClass && typeof objcMethods.byClass === 'object') ? objcMethods.byClass : objcMethods;
+      const excludedKeys = new Set(['methods', 'byClass', 'classes', 'methodsByIMP', 'stats', 'completeness', 'truncated']);
       for (const [k, v] of Object.entries(mapObj)) {
-        if (!k || k === 'methods' || k === 'byClass') continue;
+        if (!k || excludedKeys.has(k)) continue;
         const count = Array.isArray(v) ? v.length : (Number.isFinite(v?.count) ? v.count : 0);
         if (count > 0) byClass.set(String(k), { count, addr: v?.[0]?.imp ?? v?.[0]?.addr ?? v?.addr ?? null });
       }
@@ -1879,12 +1897,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
         : rawCodes;
       if (codes.length > 0) {
         const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
-          && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || scope === 'functions');
+          && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
         content.append(statusNotice(codes, {
           actionLabel: text('続きを調べる', 'Continue scanning'),
           onAction: canContinue ? () => {
             if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
             else if (typeof app.resumeDiscovery === 'function') Promise.resolve(app.resumeDiscovery()).finally(() => void update());
+            else if (typeof app.ensureFunctions === 'function') Promise.resolve(app.ensureFunctions()).finally(() => void update());
             else void update();
           } : null,
         }));
@@ -2761,7 +2780,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             try { parts.push('+0x' + BigInt(f.offset).toString(16)); } catch { parts.push(String(f.offset)); }
           }
           if (f?.name || f?.fieldName) parts.push(String(f.name || f.fieldName));
-          if (f?.type || f?.typeName || f?.inferredType) parts.push(`(${f.type || f.typeName || f.inferredType})`);
+          const fieldType = f?.type || f?.typeName || f?.inferredType || f?.typeHint || '';
+          if (fieldType) {
+            parts.push(`(${fieldType})`);
+          } else {
+            const byteWidth = f?.width ?? f?.size;
+            if (byteWidth != null && Number.isFinite(Number(byteWidth)) && Number(byteWidth) > 0) {
+              parts.push(`(${Number(byteWidth)}B)`);
+            }
+          }
           return parts.join(' ').trim();
         }).filter(Boolean).join(', ');
         recoveredCard.body.append(listRow({
@@ -2877,17 +2904,31 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return banner;
   };
 
+  let pendingFallbackImageOptions = null;
+  let pendingFallbackSignal = null;
+
   const renderPseudocode = (res) => {
     const map = rowMapper();
     if (!map.supported) {
       content.replaceChildren(emptyState(text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'), text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.')));
       return;
     }
+    const imageOptions = pendingFallbackImageOptions && typeof pendingFallbackImageOptions === 'object'
+      ? pendingFallbackImageOptions
+      : {};
+    const fallbackSignal = pendingFallbackSignal || routeSignal;
+    pendingFallbackImageOptions = null;
+    pendingFallbackSignal = null;
+
     const sliceInfo = app.currentSlice?.()?.info || null;
+    const symbolFor = (a) => {
+      try { return app.symbols?.nameAt?.(a) || null; } catch { return null; }
+    };
     const out = decompile(res.model, {
+      ...imageOptions,
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
-      symbolFor: (a) => app.symbols?.nameAt?.(a) || null,
+      symbolFor,
       notes: app.notes,
       relocations: sliceInfo?.relocations || [],
       isRelocatableObject: sliceInfo?.filetype === 1,
@@ -2895,25 +2936,55 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const toolbar = h('div', 'ui-code-toolbar');
     const code = h('pre', 'ui-pseudocode mono');
     code.tabIndex = 0;
-    const rawText = decompiledText(out);
-    const rawLines = rawText.split('\n');
-    const sigIdx = findSignatureLineIndex(rawLines);
-    const prelude = preludeLength(rawLines);
-    const goalCtx = resolveMatchingGoalContext();
-    const highlightLines = goalCtx && rawText ? findGoalHighlightLines(rawText, { ...goalCtx, functionAddr: addr }) : [];
-    const highlightSet = new Set(highlightLines);
-    const goalSummary = goalCtx
-      ? buildGoalCandidateSummary({
-        goal: goalCtx.goal,
-        candidate: goalCtx.candidate,
-        pinpoint: goalCtx.pinpoint,
-        fields: goalCtx.fields,
-        pseudocode: rawText || null,
-        disasm: goalCtx.disasm ?? res?.model?.instructions ?? null,
-        functionAddr: addr,
-      })
-      : null;
-    let firstGoalHighlight = null;
+
+    const structuredRawLines = Array.isArray(out?.lines) ? out.lines : null;
+    const fallbackRawText = decompiledText(out);
+    const fallbackRawLines = fallbackRawText.split('\n');
+
+    let cleanViewOn = true;
+    let notesOn = false;
+    let notesTouched = false;
+    let activeStringAt = null;
+
+    const buildActiveLines = (stringAt) => {
+      if (!structuredRawLines) {
+        return {
+          lines: fallbackRawLines.map((t, i) => ({
+            kind: 'stmt',
+            indent: 0,
+            text: t,
+            addr: Array.isArray(out?.lineAddrs) ? out.lineAddrs[i] : null,
+          })),
+          text: fallbackRawText,
+        };
+      }
+      let active = structuredRawLines;
+      if (cleanViewOn) {
+        try {
+          const cleaned = formatCleanViewLines(structuredRawLines, {
+            hideTypedefPrelude: false,
+            elideDeadSpills: true,
+            refineAppleSwift: true,
+          });
+          const baseClean = Array.isArray(cleaned?.lines) ? cleaned.lines : structuredRawLines;
+          const styled = idaStyleLines(baseClean, {
+            hideCompilePrelude: false,
+            stringAt,
+            symbolFor,
+          });
+          active = Array.isArray(styled?.lines) ? styled.lines : baseClean;
+        } catch {
+          active = structuredRawLines;
+        }
+      }
+      const renderedText = active.map((l) => (
+        typeof l === 'string'
+          ? l
+          : (l?.kind === 'blank' ? '' : '    '.repeat(Math.max(0, l?.indent || 0)) + String(l?.text ?? ''))
+      )).join('\n');
+      return { lines: active, text: renderedText };
+    };
+
     const calleeOpts = {
       resolveCallee: (name) => symbolAddress(app, name),
       onOpenCallee: (targetAddr) => router.navigate('/function/' + BigInt(targetAddr).toString() + '/pseudocode'),
@@ -2923,38 +2994,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     };
     const syncedAddr = syncAddressFor(app, addr);
-    const outLineAddrs = Array.isArray(out?.lineAddrs)
-      ? out.lineAddrs
-      : (Array.isArray(out?.lines) ? out.lines.map((l) => (l && typeof l === 'object' ? (l.addr ?? l.address ?? null) : null)) : null);
-    if (prelude > 0) code.classList.add('fold-prelude');
-    for (let index = 0; index < rawLines.length; index++) {
-      const lineText = rawLines[index];
-      const rowClasses = ['ui-pseudocode-line'];
-      if (index < prelude) rowClasses.push('prelude');
-      const isSig = index === sigIdx;
-      if (isSig) rowClasses.push('is-sig');
-      const row = h('span', rowClasses.join(' '));
-      const rawLineAddr = outLineAddrs ? outLineAddrs[index] : null;
-      const lineAddr = safeBigInt(rawLineAddr);
-      if (lineAddr != null) {
-        row.dataset.addr = lineAddr.toString();
-        if (syncedAddr != null && lineAddr === syncedAddr) {
-          row.classList.add('selected');
-          row.setAttribute('aria-current', 'true');
-        }
-      }
-      row.addEventListener('click', () => {
-        const target = lineAddr ?? addr;
-        setSyncAddress(app, addr, target);
-      });
-      if (highlightSet.has(index)) {
-        applyGoalLineHighlight(row, index);
-        if (!firstGoalHighlight) firstGoalHighlight = row;
-      }
-      appendHighlighted(row, lineText, { ...calleeOpts, isSig });
-      if (index + 1 < rawLines.length) row.append(h('span', null, '\n'));
-      code.append(row);
-    }
     const hlBadge = h('span', 'ui-highlight-nav');
     hlBadge.hidden = true;
     const hlCount = h('span', 'ui-hint ui-highlight-count', '');
@@ -2962,20 +3001,121 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const hlPrev = uiButton('↑', { cls: 'ui-icon-action', ariaLabel: text('前の出現', 'Previous occurrence'), onClick: () => tokHl?.prev?.() });
     const hlNext = uiButton('↓', { cls: 'ui-icon-action', ariaLabel: text('次の出現', 'Next occurrence'), onClick: () => tokHl?.next?.() });
     hlBadge.append(hlCount, hlPrev, hlNext);
-    tokHl = attachTokenHighlight(code, {
-      onHighlightChange: (info) => {
-        const count = Number(info?.count || 0);
-        if (!info || count <= 0) { hlBadge.hidden = true; return; }
-        const idx = Number.isSafeInteger(info.index) ? info.index + 1 : 1;
-        hlCount.textContent = `${idx}/${count}`;
-        hlBadge.hidden = false;
-      },
-    });
-    let wrap = false;
+
+    const goalCtx = resolveMatchingGoalContext();
+    let initialHighlightLines = [];
+    let initialFirstGoalHighlight = null;
+    let initialGoalSummary = null;
+    let activePreludeCount = 0;
+
+    const renderFallbackLines = (isInitial = false) => {
+      tokHl?.destroy?.();
+      tokHl = null;
+      hlBadge.hidden = true;
+      hlCount.textContent = '';
+      code.replaceChildren();
+
+      const { lines: activeLines, text: activeText } = buildActiveLines(activeStringAt);
+      const lineStrings = activeLines.map((l) => (
+        typeof l === 'string'
+          ? l
+          : (l?.kind === 'blank' ? '' : '    '.repeat(Math.max(0, l?.indent || 0)) + String(l?.text ?? ''))
+      ));
+      const sigIdx = findSignatureLineIndex(activeLines);
+      const prelude = preludeLength(activeLines);
+      activePreludeCount = prelude;
+      code.classList.toggle('fold-prelude', prelude > 0);
+
+      const highlightLines = goalCtx && activeText ? findGoalHighlightLines(activeText, { ...goalCtx, functionAddr: addr }) : [];
+      const highlightSet = new Set(highlightLines);
+      let firstGoalHighlight = null;
+      const noteCache = new Map();
+      const noteFor = (lineObj) => {
+        if (!lineObj || lineObj.kind === 'blank' || lineObj.kind === 'sig') return null;
+        const key = String(lineObj.text ?? '');
+        if (!noteCache.has(key)) {
+          try {
+            const n = explainDecompiledLine(key, { stringAt: activeStringAt });
+            noteCache.set(key, n ? text(n.ja, n.en) : null);
+          } catch {
+            noteCache.set(key, null);
+          }
+        }
+        return noteCache.get(key);
+      };
+
+      for (let index = 0; index < activeLines.length; index++) {
+        const lineObj = activeLines[index];
+        const lineText = lineStrings[index];
+        const rowClasses = ['ui-pseudocode-line'];
+        if (index < prelude) rowClasses.push('prelude');
+        const isSig = index === sigIdx || lineObj?.kind === 'sig';
+        if (isSig) rowClasses.push('is-sig');
+        const row = h('span', rowClasses.join(' '));
+        const rawLineAddr = (lineObj && typeof lineObj === 'object')
+          ? (lineObj.addr ?? lineObj.address ?? null)
+          : (Array.isArray(out?.lineAddrs) ? out.lineAddrs[index] : null);
+        const lineAddr = safeBigInt(rawLineAddr);
+        if (lineAddr != null) {
+          row.dataset.addr = lineAddr.toString();
+          if (syncedAddr != null && lineAddr === syncedAddr) {
+            row.classList.add('selected');
+            row.setAttribute('aria-current', 'true');
+          }
+        }
+        row.addEventListener('click', () => {
+          const target = lineAddr ?? addr;
+          setSyncAddress(app, addr, target);
+        });
+        if (highlightSet.has(index)) {
+          applyGoalLineHighlight(row, index);
+          if (!firstGoalHighlight) firstGoalHighlight = row;
+        }
+        appendHighlighted(row, lineText, { ...calleeOpts, isSig });
+        if (notesOn && index >= prelude) {
+          const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
+          if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+        }
+        if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
+        code.append(row);
+      }
+
+      tokHl = attachTokenHighlight(code, {
+        onHighlightChange: (info) => {
+          const count = Number(info?.count || 0);
+          if (!info || count <= 0) { hlBadge.hidden = true; return; }
+          const idx = Number.isSafeInteger(info.index) ? info.index + 1 : 1;
+          hlCount.textContent = `${idx}/${count}`;
+          hlBadge.hidden = false;
+        },
+      });
+      activeFallbackTokHl = tokHl;
+
+      if (isInitial) {
+        initialHighlightLines = highlightLines;
+        initialFirstGoalHighlight = firstGoalHighlight;
+        initialGoalSummary = goalCtx
+          ? buildGoalCandidateSummary({
+            goal: goalCtx.goal,
+            candidate: goalCtx.candidate,
+            pinpoint: goalCtx.pinpoint,
+            fields: goalCtx.fields,
+            pseudocode: activeText || null,
+            disasm: goalCtx.disasm ?? res?.model?.instructions ?? null,
+            functionAddr: addr,
+          })
+          : null;
+      }
+    };
+
     activeProvenanceView?.tokenHighlight?.destroy?.();
     activeProvenanceView = null;
     activeFallbackTokHl?.destroy?.();
-    activeFallbackTokHl = tokHl;
+    activeFallbackTokHl = null;
+
+    renderFallbackLines(true);
+
+    let wrap = false;
     const findBar = createPseudocodeFindBar(code);
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
@@ -2989,30 +3129,68 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     asmBtn.title = text('アセンブリへ切り替え (Space)', 'Switch to assembly (Space)');
+    const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
+      cls: 'ui-secondary-action',
+      pressed: cleanViewOn,
+      onClick: () => {
+        cleanViewOn = !cleanViewOn;
+        cleanToggle.setAttribute('aria-pressed', String(cleanViewOn));
+        if (!notesTouched) {
+          notesOn = !cleanViewOn;
+          notesToggle.setAttribute('aria-pressed', String(notesOn));
+        }
+        renderFallbackLines(false);
+      },
+    });
+    const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
+      cls: 'ui-secondary-action',
+      pressed: notesOn,
+      onClick: () => {
+        notesOn = !notesOn;
+        notesTouched = true;
+        notesToggle.setAttribute('aria-pressed', String(notesOn));
+        renderFallbackLines(false);
+      },
+    });
     toolbar.append(
       uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(code.textContent, text('疑似C', 'Pseudocode')) }),
       uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; code.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } }),
+      cleanToggle,
+      notesToggle,
       findBtn,
       asmBtn,
       hlBadge,
     );
-    if (prelude > 0) {
-      const toggle = uiButton(text(`型の定義を表示（${prelude} 行）`, `Show type definitions (${prelude} lines)`), {
+    if (activePreludeCount > 0) {
+      const preludeCount = activePreludeCount;
+      const toggle = uiButton(text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`), {
         cls: 'ui-secondary-action',
         pressed: false,
         onClick: () => {
           const shown = !code.classList.contains('show-prelude');
           code.classList.toggle('show-prelude', shown);
           toggle.setAttribute('aria-pressed', String(shown));
-          toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${prelude} 行）`, `Show type definitions (${prelude} lines)`);
+          toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`);
         },
       });
       toolbar.append(toggle);
     }
     markMission(app, 'read-pseudo');
-    const goalBanner = goalSummary ? buildGoalBanner(goalSummary, highlightLines, firstGoalHighlight) : null;
+    const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines, initialFirstGoalHighlight) : null;
     content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
+
+    if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
+      void import('../decompiler/string-literals.js')
+        .then(async (strings) => {
+          const mapRes = await strings.loadStringLiteralsForApp(app, structuredRawLines, { signal: fallbackSignal });
+          if (!mapRes || mapRes.size === 0) return;
+          if (!viewCurrent() || fallbackSignal?.aborted || routeSignal.aborted) return;
+          activeStringAt = strings.stringLookup(mapRes);
+          renderFallbackLines(false);
+        })
+        .catch(() => { /* string literal hydration is optional */ });
+    }
   };
 
   const renderPseudocodeTab = async () => {
@@ -3276,6 +3454,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const res = await app.analyzeFunctionAt(addr, { signal: localSignal });
       if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
       if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
+      let imageOptions = {};
+      try {
+        const { imageDecompilerOptionsForApp } = await import('../analysis/query/app-adapter.js');
+        imageOptions = await imageDecompilerOptionsForApp(app, res.model, { signal: localSignal });
+      } catch { imageOptions = {}; }
+      if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+      pendingFallbackImageOptions = imageOptions && typeof imageOptions === 'object' ? imageOptions : {};
+      pendingFallbackSignal = localSignal;
       renderPseudocode(res);
     } catch (err) {
       if (cancelledByUser || localSignal.aborted || routeSignal.aborted) return;
@@ -5452,7 +5638,7 @@ export function installProductUI(app) {
       }
     }
     if (typing) return;
-    const hasOverlay = !!Boolean(document.getElementById('overlays')?.querySelector('.sheet, .menu, .dialog') || document.querySelector('.menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'));
+    const hasOverlay = !!Boolean(document.getElementById('overlays')?.querySelector('.sheet:not(.parked), .menu, .dialog') || document.querySelector('.menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'));
     if (!hasOverlay && (event.metaKey || event.ctrlKey) && !event.altKey) {
       if (key === 'z') {
         if (event.shiftKey) {
