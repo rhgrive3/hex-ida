@@ -38,7 +38,7 @@ function pendingRequest(onCancel) {
   };
   installSharedAppArtifacts(app);
 
-  assert.throws(
+  await assert.rejects(
     () => app.ensureStrings({ signal: firstConsumer.signal }),
     abortErrorMatcher,
     'the producer-start-aborted consumer must fail immediately',
@@ -103,7 +103,7 @@ function pendingRequest(onCancel) {
   };
   installSharedAppArtifacts(app);
 
-  assert.throws(
+  await assert.rejects(
     () => app.ensureProgram({ signal: firstConsumer.signal }),
     abortErrorMatcher,
     'the program producer-start-aborted consumer must fail immediately',
