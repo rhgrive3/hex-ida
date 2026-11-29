@@ -1508,33 +1508,27 @@ function resolveFastHashTable(
 
     let dominatorId = -1;
     if (minimalCount === 1) {
-      if (!sawCycleOrDepthCap) {
-        // In a finite acyclic inheritance graph of depth <= MAX_INHERITANCE_DEPTH,
-        // a unique minimal element in the pool mathematically dominates every other element.
-        dominatorId = minimalId;
-      } else {
-        let dominatesAll = true;
-        for (let i = 0; i < uLen; i++) {
-          const otherId = uniqueOwnersScratch[i];
-          if (otherId === minimalId) continue;
-          let anc = ancCacheById[otherId];
-          if (anc === undefined) {
-            anc = getAncestorIdsFast(otherId, tiById, ancCacheById, ancVisitStamp, stampBox);
-          }
-          let found = false;
-          for (let j = anc.length - 1; j >= 0; j--) {
-            if (anc[j] === minimalId) {
-              found = true;
-              break;
-            }
-          }
-          if (!found) {
-            dominatesAll = false;
+      let dominatesAll = true;
+      for (let i = 0; i < uLen; i++) {
+        const otherId = uniqueOwnersScratch[i];
+        if (otherId === minimalId) continue;
+        let anc = ancCacheById[otherId];
+        if (anc === undefined) {
+          anc = getAncestorIdsFast(otherId, tiById, ancCacheById, ancVisitStamp, stampBox);
+        }
+        let found = false;
+        for (let j = anc.length - 1; j >= 0; j--) {
+          if (anc[j] === minimalId) {
+            found = true;
             break;
           }
         }
-        if (dominatesAll) dominatorId = minimalId;
+        if (!found) {
+          dominatesAll = false;
+          break;
+        }
       }
+      if (dominatesAll) dominatorId = minimalId;
     }
 
     if (dominatorId >= 0) {
@@ -1909,9 +1903,13 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
   const resolveTypeinfoFastNum = (rttiVaNum, rttiVaOrNull, depth = 0) => {
     const cached = parsedTypeinfoNum.get(rttiVaNum);
+    if (activeVisitedNum.has(rttiVaNum)) {
+      sawCycleOrDepthCap = true;
+      return cached !== undefined ? cached : null;
+    }
     if (cached !== undefined) return cached;
     if (depth >= MAX_INHERITANCE_DEPTH) sawCycleOrDepthCap = true;
-    if (depth > MAX_INHERITANCE_DEPTH || activeVisitedNum.has(rttiVaNum)) {
+    if (depth > MAX_INHERITANCE_DEPTH) {
       sawCycleOrDepthCap = true;
       return null;
     }
@@ -2072,6 +2070,9 @@ export function resolveStrippedCxxRtti(opts = {}) {
     parsedTypeinfoNum.set(rttiVaNum, record);
 
     if (siBaseNum >= 0) {
+      if (siBaseNum === rttiVaNum || activeVisitedNum.has(siBaseNum)) {
+        sawCycleOrDepthCap = true;
+      }
       let baseRec = parsedTypeinfoNum.get(siBaseNum);
       if (baseRec !== undefined) {
         if (baseRec !== null) {
@@ -2102,6 +2103,9 @@ export function resolveStrippedCxxRtti(opts = {}) {
       try {
         for (let i = 0; i < vmiBaseNums.length; i++) {
           const bNum = vmiBaseNums[i];
+          if (bNum === rttiVaNum || activeVisitedNum.has(bNum)) {
+            sawCycleOrDepthCap = true;
+          }
           let baseRec = parsedTypeinfoNum.get(bNum);
           if (baseRec !== undefined) {
             if (baseRec !== null) {
@@ -2136,9 +2140,13 @@ export function resolveStrippedCxxRtti(opts = {}) {
       return resolveTypeinfoFastNum(Number(rttiVa), rttiVa, depth);
     }
     const cachedTi = parsedTypeinfo.get(rttiVa);
+    if (activeVisited.has(rttiVa)) {
+      sawCycleOrDepthCap = true;
+      return cachedTi !== undefined ? cachedTi : null;
+    }
     if (cachedTi !== undefined) return cachedTi;
     if (depth >= MAX_INHERITANCE_DEPTH) sawCycleOrDepthCap = true;
-    if (depth > MAX_INHERITANCE_DEPTH || activeVisited.has(rttiVa)) {
+    if (depth > MAX_INHERITANCE_DEPTH) {
       sawCycleOrDepthCap = true;
       return null;
     }
@@ -2777,31 +2785,27 @@ export function resolveStrippedCxxRtti(opts = {}) {
 
     let uniqueDominator = null;
     if (minimalCount === 1) {
-      if (!sawCycleOrDepthCap) {
-        uniqueDominator = poolBestObj[minimalId];
-      } else {
-        let dominatesAll = true;
-        for (let i = 0; i < uLen; i++) {
-          const otherId = uniqueOwnersScratch[i];
-          if (otherId === minimalId) continue;
-          let anc = ancCacheById[otherId];
-          if (anc === undefined) {
-            anc = getAncestorIdsFast(otherId, tiById, ancCacheById, ancVisitStamp, stampBox);
-          }
-          let found = false;
-          for (let j = anc.length - 1; j >= 0; j--) {
-            if (anc[j] === minimalId) {
-              found = true;
-              break;
-            }
-          }
-          if (!found) {
-            dominatesAll = false;
+      let dominatesAll = true;
+      for (let i = 0; i < uLen; i++) {
+        const otherId = uniqueOwnersScratch[i];
+        if (otherId === minimalId) continue;
+        let anc = ancCacheById[otherId];
+        if (anc === undefined) {
+          anc = getAncestorIdsFast(otherId, tiById, ancCacheById, ancVisitStamp, stampBox);
+        }
+        let found = false;
+        for (let j = anc.length - 1; j >= 0; j--) {
+          if (anc[j] === minimalId) {
+            found = true;
             break;
           }
         }
-        if (dominatesAll) uniqueDominator = poolBestObj[minimalId];
+        if (!found) {
+          dominatesAll = false;
+          break;
+        }
       }
+      if (dominatesAll) uniqueDominator = poolBestObj[minimalId];
     }
 
     if (uniqueDominator) {
