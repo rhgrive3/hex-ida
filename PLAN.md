@@ -12,7 +12,7 @@ Hex-IDA は、ブラウザおよび iPad Safari 上でネイティブ解析ツ�
 | Targets | `targets/{arm64,x86_64,riscv64}_decode.cpp`, `targets/x86_64_{decomp,semantic_emit}.cpp` | ARM64/ARM64e・x86_64・RISC-V64 デコード、x86_64 デコンパイル・セマンティック出力 |
 | CFG & Semantics | `cfg/{cfg_engine,loop_engine,cff_unflatten}.cpp`, `semantics/resident_ir.cpp` | 支配木・SCC・ループ解析・CFF 平坦化解除・Resident IR/SSA |
 | Decompiler | `decompiler/{ir_optimizer,c_emitter,region_decomp,stack_web,asm_island,typed_emit_ctx,mba_simplifier}.cpp`, `decompiler/passes/*.cpp` | IR 最適化・制御構造化・C 生成・ARM64 専用パス群（ObjC / PAC / フレーム / FP・Atomic 等）・MBA 簡約 |
-| Analysis & v6 | `analysis/{type_arena,til_engine,hexsig_engine,sig_prop_wasm,mini_arm64_emu,deobf_eval_arm64,objc_swift_metadata_scanner,vtable_rtti_scanner,llvm_demangle_wasm,swift_demangle_wasm,msvc_demangle_wasm,...}.cpp` | 型アリーナ・TIL・HEX-SIG・4-ABI デマングラ・MiniArm64Emu（SIMD&FP / PAC）・ObjC/Swift5・RTTI/vtable・行動分類 |
+| Analysis & v6 | `analysis/{type_arena,til_engine,hexsig_engine,sig_prop_wasm,mini_arm64_emu,deobf_eval_arm64,objc_swift_metadata_scanner,vtable_rtti_scanner,vtable_ref_scanner,arm64_program_scan,llvm_demangle_wasm,swift_demangle_wasm,msvc_demangle_wasm,...}.cpp` | 型アリーナ・TIL・HEX-SIG・4-ABI デマングラ・MiniArm64Emu（SIMD&FP / PAC）・ObjC/Swift5・RTTI/vtable・vtable 参照スキャン・ARM64 プログラムスキャン・行動分類 |
 | Manual Recovery | `recovery/{manual_segment_map,func_chunk_cfg,custom_abi_spec}.cpp` | 手動セグメント配置・関数チャンク CFG 結合・カスタム ABI / スタック上書き / シフトポインタ |
 
 ## 2. メモリ分離と Host 層境界
@@ -30,5 +30,5 @@ Hex-IDA は、ブラウザおよび iPad Safari 上でネイティブ解析ツ�
 
 1. **Exact MachineEffects 網羅率の継続拡大**: ARM64 / ARM64e / x86_64 / RISC-V64 における未対応命令・拡張命令（RISC-V A/F/D/V 等）の正確なセマンティックカバレッジ拡充（`docs/SUPPORT_MATRIX.md` と同期）。
 2. **デコンパイラ可読性と Clean View の深化**: ObjC / Swift 5 ARC 畳み込み・callee-saved 畳み込み・型伝播精度のさらなる向上（completeness と provenance を犠牲にしない範囲）。
-3. **iOS / Safari 制約下での低メモリ・高応答性維持**: 初期線形メモリ（現在 9.3125 MiB）とピークヒープの抑制、キャンセル可能な解析パイプラインの徹底。
+3. **iOS / Safari 制約下での低メモリ・高応答性維持**: 初期線形メモリ（現在 9.0625 MiB [145 pages]）とピークヒープの抑制、キャンセル可能な解析パイプラインの徹底。
 4. **ネイティブ ASan/UBSan と JS/WASM 差分テストの継続**: すべての C++ 変更に対しネイティブ ASan/UBSan テストおよび Node 差分テストで 0-diff・0-UB を維持する。

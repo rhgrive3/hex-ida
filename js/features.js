@@ -119,6 +119,102 @@ const ENGINES = [
     en: 'Looks like a React Native app; the UI logic lives in the JS bundle.' },
 ];
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const PURE_NON_ASCII_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
+const JA_RE = /[ぁ-んァ-ヶ一-龥]/;
+const WS_RE = /\s/;
+const ALNUM_ONLY_RE = /^[A-Za-z0-9_]+$/;
+const SYM_ONLY_RE = /^[\-_./\\%@#$*+]+$/;
+
+function splitTopLevelAlternation(source) {
+  const parts = [];
+  let depth = 0;
+  let inClass = false;
+  let escaped = false;
+  let start = 0;
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charCodeAt(i);
+    if (escaped) { escaped = false; continue; }
+    if (c === 92) { escaped = true; continue; }
+    if (inClass) {
+      if (c === 93) inClass = false;
+      continue;
+    }
+    if (c === 91) { inClass = true; continue; }
+    if (c === 40) { depth++; continue; }
+    if (c === 41) { if (depth > 0) depth--; continue; }
+    if (c === 124 && depth === 0) {
+      parts.push(source.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(source.slice(start));
+  return parts;
+}
+
+function extractAsciiSource(re) {
+  const parts = splitTopLevelAlternation(re.source);
+  const asciiParts = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (PURE_NON_ASCII_LITERAL_RE.test(p)) continue;
+    asciiParts.push(p);
+  }
+  return asciiParts.length ? asciiParts.join('|') : null;
+}
+
+const FEATURE_ASCII_RES = FEATURES.map((f) => {
+  const src = extractAsciiSource(f.re);
+  return src ? new RegExp(src, f.re.flags) : null;
+});
+function stripLookbehinds(source) {
+  let out = '';
+  let inClass = false;
+  let escaped = false;
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charCodeAt(i);
+    if (escaped) { out += source[i]; escaped = false; continue; }
+    if (c === 92) { out += source[i]; escaped = true; continue; }
+    if (inClass) {
+      out += source[i];
+      if (c === 93) inClass = false;
+      continue;
+    }
+    if (c === 91) { inClass = true; out += source[i]; continue; }
+    if (source.startsWith('(?<!', i)) {
+      let depth = 1;
+      let lbClass = false;
+      let lbEsc = false;
+      let j = i + 4;
+      for (; j < source.length && depth > 0; j++) {
+        const ch = source.charCodeAt(j);
+        if (lbEsc) { lbEsc = false; continue; }
+        if (ch === 92) { lbEsc = true; continue; }
+        if (lbClass) { if (ch === 93) lbClass = false; continue; }
+        if (ch === 91) { lbClass = true; continue; }
+        if (ch === 40) depth++;
+        else if (ch === 41) depth--;
+      }
+      i = j - 1;
+      continue;
+    }
+    out += source[i];
+  }
+  return out;
+}
+
+// Prefilter superset for pure-ASCII strings: strips lookbehinds so V8 Irregexp can use a faster
+// automaton; every hit is still verified by FEATURE_ASCII_RES[i].
+const ALL_FEATURES_ASCII_RE = new RegExp(
+  FEATURE_ASCII_RES
+    .filter(Boolean)
+    .map((re) => `(?:${stripLookbehinds(re.source)})`)
+    .join('|'),
+  'i',
+);
+const ALL_FEATURES_RE = new RegExp(FEATURES.map((f) => `(?:${f.re.source})`).join('|'), 'i');
+const ALL_ENGINES_RE = new RegExp(ENGINES.map((e) => `(?:${e.re.source})`).join('|'), 'i');
+
 export function featureLabelOf(id) {
   const f = FEATURES.find((x) => x.id === id);
   return f ? pick(f.ja, f.en) : id;
@@ -128,27 +224,40 @@ export function featureLabelOf(id) {
 export function classifyString(text) {
   if (typeof text !== 'string') return [];
   const s = text.trim();
-  if (!s) return [];
-  const hasJapanese = /[ぁ-んァ-ヶ一-龥]/.test(s);
-  if (s.length < 3 && !(s.length >= 2 && hasJapanese)) return [];
+  const len = s.length;
+  if (len < 2) return [];
+  const nonAscii = NON_ASCII_RE.test(s);
+  if (len === 2 && (!nonAscii || !JA_RE.test(s))) return [];
+  if (!(nonAscii ? ALL_FEATURES_RE.test(s) : ALL_FEATURES_ASCII_RE.test(s))) return [];
   const out = [];
-  for (const f of FEATURES) {
-    if (f.re.test(s)) out.push({ id: f.id, weak: !!f.weak });
+  for (let i = 0; i < FEATURES.length; i++) {
+    const f = FEATURES[i];
+    const re = nonAscii ? f.re : FEATURE_ASCII_RES[i];
+    if (re && re.test(s)) out.push({ id: f.id, weak: !!f.weak });
   }
   return out;
 }
 
 /** エンジンの見当。分からなければ null。 */
 export function detectEngine(strings) {
-  for (const e of ENGINES) {
-    for (const s of strings || []) {
-      if (typeof s?.text !== 'string') continue;
-      if (e.re.test(s.text)) {
-        return { id: e.id, note: pick(e.ja, e.en), sample: s.text, addr: s.addr };
+  if (!strings) return null;
+  let bestRank = ENGINES.length;
+  let bestHit = null;
+  for (const s of strings) {
+    const text = s?.text;
+    if (typeof text !== 'string') continue;
+    if (!ALL_ENGINES_RE.test(text)) continue;
+    for (let ei = 0; ei < bestRank; ei++) {
+      const e = ENGINES[ei];
+      if (e.re.test(text)) {
+        bestRank = ei;
+        bestHit = { id: e.id, note: pick(e.ja, e.en), sample: text, addr: s.addr };
+        if (bestRank === 0) return bestHit;
+        break;
       }
     }
   }
-  return null;
+  return bestHit;
 }
 
 /*
@@ -157,14 +266,14 @@ export function detectEngine(strings) {
  * 意味のある単語が入った、ほどよい長さの文字列ほど当たりやすい。
  * 逆に、記号だらけ・極端に長い・型名らしきものは外れやすい。
  */
-function strength(text, weak) {
+function strength(text, weak, knownPureAscii = false) {
   const s = String(text);
   let score = weak ? 0.35 : 0.6;
   if (s.length >= 6 && s.length <= 60) score += 0.15;
-  if (/[ぁ-んァ-ヶ一-龥]/.test(s)) score += 0.15;          // 日本語＝人が読む文言
-  if (/\s/.test(s)) score += 0.05;                          // 単語ではなく文
-  if (/^[A-Za-z0-9_]+$/.test(s) && s.length < 8) score -= 0.1;
-  if (/^[\-_./\\%@#$*+]+$/.test(s)) score -= 0.3;
+  if (!knownPureAscii && JA_RE.test(s)) score += 0.15;        // 日本語＝人が読む文言
+  if (WS_RE.test(s)) score += 0.05;                          // 単語ではなく文
+  if (ALNUM_ONLY_RE.test(s) && s.length < 8) score -= 0.1;
+  if (SYM_ONLY_RE.test(s)) score -= 0.3;
   if (s.length > 120) score -= 0.2;
   return Math.max(0.1, Math.min(0.95, score));
 }
@@ -183,23 +292,48 @@ function featureRetentionLimit(value, fallback = 200) {
   return Math.max(0, Math.floor(requested || 0));
 }
 
-function insertSorted(list, item, limit) {
+function insertSorted(list, addr, text, score, limit) {
   if (limit <= 0) return;
-  if (list.length >= limit && item.score <= list[list.length - 1].score) {
+  if (list.length >= limit && score <= list[limit - 1].score) {
     return;
   }
   let low = 0, high = list.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    if (list[mid].score < item.score) {
+    if (list[mid].score < score) {
       high = mid;
     } else {
       low = mid + 1;
     }
   }
-  list.splice(low, 0, item);
+  list.splice(low, 0, { addr, text, score });
   if (list.length > limit) {
     list.pop();
+  }
+}
+
+function classifyAndInsert(addr, text, buckets, limit) {
+  const s = text.trim();
+  const len = s.length;
+  if (len < 2) return;
+  const nonAscii = NON_ASCII_RE.test(s);
+  if (len === 2 && (!nonAscii || !JA_RE.test(s))) return;
+  if (!(nonAscii ? ALL_FEATURES_RE.test(s) : ALL_FEATURES_ASCII_RE.test(s))) return;
+  let strongScore = -1;
+  let weakScore = -1;
+  for (let i = 0; i < FEATURES.length; i++) {
+    const f = FEATURES[i];
+    const re = nonAscii ? f.re : FEATURE_ASCII_RES[i];
+    if (!re || !re.test(s)) continue;
+    let score;
+    if (f.weak) {
+      if (weakScore < 0) weakScore = strength(text, true, !nonAscii);
+      score = weakScore;
+    } else {
+      if (strongScore < 0) strongScore = strength(text, false, !nonAscii);
+      score = strongScore;
+    }
+    insertSorted(buckets[i], addr, text, score, limit);
   }
 }
 
@@ -212,8 +346,8 @@ function insertSorted(list, item, limit) {
  */
 export function groupByFeature(strings, perFeature = 200, options = {}) {
   const limit = featureRetentionLimit(perFeature);
-  const buckets = new Map();
-  for (const f of FEATURES) buckets.set(f.id, []);
+  if (limit <= 0) return [];
+  const buckets = FEATURES.map(() => []);
   const signal = options?.signal || null;
 
   // Evaluate every matching string. The limit is a retention bound, not an
@@ -221,19 +355,14 @@ export function groupByFeature(strings, perFeature = 200, options = {}) {
   for (const s of strings || []) {
     if (signal?.aborted) break;
     if (typeof s?.text !== 'string') continue;
-    const hits = classifyString(s.text);
-    for (const h of hits) {
-      const list = buckets.get(h.id);
-      if (!list || limit <= 0) continue;
-      const item = { addr: s.addr, text: s.text, score: strength(s.text, h.weak) };
-      insertSorted(list, item, limit);
-    }
+    classifyAndInsert(s.addr, s.text, buckets, limit);
   }
 
   const out = [];
-  for (const f of FEATURES) {
-    const list = buckets.get(f.id);
+  for (let i = 0; i < FEATURES.length; i++) {
+    const list = buckets[i];
     if (!list.length) continue;
+    const f = FEATURES[i];
     out.push({ id: f.id, label: pick(f.ja, f.en), items: list });
   }
   out.sort((a, b) => b.items.length - a.items.length);
@@ -250,8 +379,7 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
   const chunkSize = typeof requestedChunkSize === 'number' && Number.isFinite(requestedChunkSize)
     ? Math.max(100, Math.min(5000, Math.floor(requestedChunkSize)))
     : 1000;
-  const buckets = new Map();
-  for (const f of FEATURES) buckets.set(f.id, []);
+  const buckets = FEATURES.map(() => []);
   let detectedEngine = null;
   let detectedEngineRank = ENGINES.length;
 
@@ -265,7 +393,7 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
     }
     const s = strings[i];
     if (typeof s?.text !== 'string') continue;
-    if (detectedEngineRank > 0) {
+    if (detectedEngineRank > 0 && ALL_ENGINES_RE.test(s.text)) {
       for (let ei = 0; ei < detectedEngineRank; ei++) {
         const e = ENGINES[ei];
         if (e.re.test(s.text)) {
@@ -275,19 +403,15 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
         }
       }
     }
-    const hits = classifyString(s.text);
-    for (const h of hits) {
-      const list = buckets.get(h.id);
-      if (!list || limit <= 0) continue;
-      const item = { addr: s.addr, text: s.text, score: strength(s.text, h.weak) };
-      insertSorted(list, item, limit);
-    }
+    if (limit <= 0) continue;
+    classifyAndInsert(s.addr, s.text, buckets, limit);
   }
 
   const out = [];
-  for (const f of FEATURES) {
-    const list = buckets.get(f.id);
+  for (let i = 0; i < FEATURES.length; i++) {
+    const list = buckets[i];
     if (!list.length) continue;
+    const f = FEATURES[i];
     out.push({ id: f.id, label: pick(f.ja, f.en), items: list });
   }
   out.sort((a, b) => b.items.length - a.items.length);

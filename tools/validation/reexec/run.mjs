@@ -123,7 +123,7 @@ function runProcess(cmd, args, { cwd, timeoutMs, input = null } = {}) {
 }
 
 async function compileAarch64(toolchain, source, exe, opt, cwd) {
-  const r = await runProcess(toolchain.cc, [`-${opt}`, '-o', exe, source, '-lm'], { cwd, timeoutMs: COMPILE_TIMEOUT_MS });
+  const r = await runProcess(toolchain.cc, [`-${opt}`, '-U_FORTIFY_SOURCE', '-o', exe, source, '-lm'], { cwd, timeoutMs: COMPILE_TIMEOUT_MS });
   return { ok: r.code === 0 && !r.timedOut, timedOut: r.timedOut, log: tail(r.stderr) };
 }
 
@@ -291,32 +291,58 @@ async function main() {
   const limit = optionValue(args, '--limit') == null ? corpus.tasks.length : Number(optionValue(args, '--limit'));
   const jobs = Number(optionValue(args, '--jobs', String(os.availableParallelism?.() ?? os.cpus().length)));
   const resume = args.includes('--resume');
+  const mergeOnly = args.includes('--merge');
+  const shardArg = optionValue(args, '--shard', null);
+  let shardIndex = null;
+  let shardTotal = null;
+  if (shardArg != null) {
+    const m = /^(\d+)\/(\d+)$/.exec(String(shardArg).trim());
+    if (!m) throw new Error(`invalid --shard format (expected <index>/<total>): ${shardArg}`);
+    shardIndex = Number(m[1]);
+    shardTotal = Number(m[2]);
+    if (!Number.isInteger(shardTotal) || shardTotal < 1 || shardIndex < 0 || shardIndex >= shardTotal) {
+      throw new Error(`invalid --shard range: ${shardArg}`);
+    }
+  }
   const tasks = corpus.tasks.slice(0, limit);
   const fullDenominator = tasks.length === corpus.tasks.length && opts.length === corpus.opts.length;
   const toolchain = DEFAULT_TOOLCHAIN;
   const identity = toolchainIdentity(toolchain);
-  if (!identity.ccVersion || !identity.runnerVersion) throw new Error(`toolchain unavailable: ${JSON.stringify(identity)}`);
+  if (!mergeOnly && (!identity.ccVersion || !identity.runnerVersion)) {
+    throw new Error(`toolchain unavailable: ${JSON.stringify(identity)}`);
+  }
 
   const casesDir = path.join(outDir, 'cases');
   fs.mkdirSync(casesDir, { recursive: true });
   const items = tasks.flatMap((task) => opts.map((opt) => ({ task, opt })));
-  let done = 0;
-  const started = Date.now();
-  await pool(items, jobs, async ({ task, opt }) => {
-    const file = path.join(casesDir, `${task.id}-${opt}.json`);
-    if (resume && fs.existsSync(file)) { done++; return; }
-    let receipt;
-    try {
-      receipt = await runOneCase({ task, opt, outDir, toolchain });
-    } catch (error) {
-      receipt = { schema: REEXEC_CASE_SCHEMA, id: `${task.id}-${opt}`, task: task.id, opt, harnessError: String(error?.stack || error), presentations: {} };
+
+  if (!mergeOnly) {
+    const targetItems = shardTotal != null
+      ? items.filter((_, idx) => idx % shardTotal === shardIndex)
+      : items;
+    let done = 0;
+    const started = Date.now();
+    await pool(targetItems, jobs, async ({ task, opt }) => {
+      const file = path.join(casesDir, `${task.id}-${opt}.json`);
+      if (resume && fs.existsSync(file)) { done++; return; }
+      let receipt;
+      try {
+        receipt = await runOneCase({ task, opt, outDir, toolchain });
+      } catch (error) {
+        receipt = { schema: REEXEC_CASE_SCHEMA, id: `${task.id}-${opt}`, task: task.id, opt, harnessError: String(error?.stack || error), presentations: {} };
+      }
+      atomicWriteJson(file, receipt);
+      done++;
+      if (done % 25 === 0 || done === targetItems.length) {
+        const tag = shardTotal != null ? ` shard ${shardIndex}/${shardTotal}` : '';
+        process.stderr.write(`[reexec${tag}] ${done}/${targetItems.length} (${Math.round((Date.now() - started) / 1000)}s)\n`);
+      }
+    });
+    if (shardTotal != null) {
+      console.log(JSON.stringify({ shard: `${shardIndex}/${shardTotal}`, completed: targetItems.length }));
+      return;
     }
-    atomicWriteJson(file, receipt);
-    done++;
-    if (done % 25 === 0 || done === items.length) {
-      process.stderr.write(`[reexec] ${done}/${items.length} (${Math.round((Date.now() - started) / 1000)}s)\n`);
-    }
-  });
+  }
 
   const receipts = items.map(({ task, opt }) => {
     const file = path.join(casesDir, `${task.id}-${opt}.json`);
@@ -334,7 +360,7 @@ async function main() {
       corpus: { path: path.relative(REPOSITORY_ROOT, corpusFile), sha256: sha256(corpusBytes), source: corpus.source },
       wasm: { path: 'wasm/hex_engine.wasm', sha256: sha256(wasmBytes), bytes: wasmBytes.length },
       toolchain: identity,
-      recompileFlags: '-O0 -lm',
+      recompileFlags: '-O0 -U_FORTIFY_SOURCE -lm',
     },
     metrics: summarize({ receipts, denominator: items.length, opts }),
     harnessErrors: receipts.filter((r) => r.harnessError).map((r) => r.id),

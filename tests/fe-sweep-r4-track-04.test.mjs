@@ -1,0 +1,424 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { showPinned, showAccuracyNotes, showFunctionReport } from '../js/panels-base.js';
+import { showGlobals } from '../js/tools-base.js';
+import { showTools, showTypes, showStructRecover, parseDebuggerArgument } from '../js/tools.js';
+import { closeAllSheets } from '../js/ui.js';
+import { setLang } from '../js/i18n.js';
+
+function installMiniDom(lang = 'ja') {
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: globalThis.navigator,
+  };
+
+  class ClassList {
+    constructor() { this.set = new Set(); }
+    add(...xs) { for (const x of xs) if (x) this.set.add(x); }
+    remove(...xs) { for (const x of xs) this.set.delete(x); }
+    contains(x) { return this.set.has(x); }
+    toggle(x, force) {
+      const next = force === undefined ? !this.set.has(x) : !!force;
+      if (next) this.set.add(x); else this.set.delete(x);
+      return next;
+    }
+  }
+
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.nodeType = 1;
+      this.id = '';
+      this.htmlFor = '';
+      this.classList = new ClassList();
+      this.dataset = {};
+      this.style = {};
+      this.attributes = new Map();
+      this.children = [];
+      this.parentNode = null;
+      this._text = '';
+      this.value = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.tabIndex = 0;
+      this._listeners = new Map();
+    }
+    get className() { return [...this.classList.set].join(' '); }
+    set className(v) {
+      this.classList = new ClassList();
+      for (const part of String(v || '').split(/\s+/).filter(Boolean)) this.classList.add(part);
+    }
+    get childNodes() { return this.children; }
+    get childElementCount() { return this.children.length; }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement || cur === doc.body) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this._text + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this._text = v == null ? '' : String(v);
+      this.children.length = 0;
+    }
+    setAttribute(k, v) { this.attributes.set(String(k), String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(String(k)); }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+    prepend(...nodes) {
+      const valid = nodes.filter(Boolean);
+      for (const n of valid) {
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+      }
+      this.children.unshift(...valid);
+    }
+    appendChild(n) { this.append(n); return n; }
+    replaceChildren(...nodes) {
+      for (const c of this.children) c.parentNode = null;
+      this.children.length = 0;
+      this.append(...nodes);
+    }
+    replaceWith(node) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx < 0) return;
+      if (node.parentNode) node.remove();
+      node.parentNode = this.parentNode;
+      this.parentNode.children[idx] = node;
+      this.parentNode = null;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    addEventListener(type, fn) {
+      let arr = this._listeners.get(type);
+      if (!arr) { arr = []; this._listeners.set(type, arr); }
+      arr.push(fn);
+    }
+    removeEventListener(type, fn) {
+      const arr = this._listeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+    click() {
+      for (const fn of [...(this._listeners.get('click') || [])]) {
+        fn({ type: 'click', target: this, currentTarget: this, stopPropagation() {}, preventDefault() {} });
+      }
+    }
+    focus() {}
+    select() {}
+    scrollIntoView() {}
+    closest() { return null; }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const matches = (el) => {
+        if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+        return el.tagName === sel.toUpperCase();
+      };
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (matches(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const root = new MiniEl('html');
+  root.lang = lang;
+  const body = new MiniEl('body');
+  const overlays = new MiniEl('div');
+  overlays.id = 'overlays';
+  body.append(overlays);
+  root.append(body);
+
+  const doc = {
+    documentElement: root,
+    body,
+    activeElement: null,
+    createElement: (tag) => new MiniEl(tag),
+    createTextNode: (text) => {
+      const n = new MiniEl('#text');
+      n.nodeType = 3;
+      n._text = String(text ?? '');
+      return n;
+    },
+    getElementById: (id) => (id === 'overlays' ? overlays : null),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+  };
+
+  globalThis.document = doc;
+  globalThis.window = { innerWidth: 1024, innerHeight: 768, addEventListener() {}, removeEventListener() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  if (typeof globalThis.CustomEvent !== 'function') {
+    globalThis.CustomEvent = class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+  }
+  setLang(lang);
+
+  return {
+    overlays,
+    restore() {
+      closeAllSheets();
+      setLang('ja');
+      globalThis.document = prev.document;
+      globalThis.window = prev.window;
+      globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+      globalThis.CustomEvent = prev.CustomEvent;
+    },
+  };
+}
+
+let env = null;
+afterEach(() => {
+  if (env) {
+    env.restore();
+    env = null;
+  }
+});
+
+describe('fe-sweep-r4-track-04: Track 4 regression tests', () => {
+  it('R4-T4-01: showPinned aborts attachIrFlow on sheet close and ignores stale slice/epoch updates', async () => {
+    env = installMiniDom('en');
+    let resolveChunk = null;
+    let capturedSignal = null;
+    const region = { id: 1, name: '__TEXT,__text', vmAddr: 0x100004000n, size: 0x100n, exec: true };
+    const app = {
+      backend: {
+        gen: 1,
+        fetchChunk(_rid, _c, _asm, opts) {
+          capturedSignal = opts?.signal || null;
+          return new Promise((resolve) => { resolveChunk = resolve; });
+        },
+      },
+      store: {
+        _slice: 0,
+        get(k) {
+          if (k === 'canDisassemble') return true;
+          if (k === 'architecture') return 'arm64';
+          if (k === 'sliceIndex') return this._slice;
+          return null;
+        },
+      },
+      symbols: {
+        functionCount: 1,
+        nameAt: () => '_calcHp',
+        functionAt: () => ({ start: 0x100004000n, end: 0x100004010n }),
+      },
+      executableRegionFor: () => region,
+      validatedFunctionRange: () => ({ ok: true, region, start: 0x100004000n, end: 0x100004010n }),
+    };
+    const pin = {
+      goal: { id: 'hp', text: 'HP' },
+      verdict: 'confirmed',
+      missing: [],
+      candidates: [],
+      universe: 1,
+      top: {
+        kind: 'function',
+        addr: 0x100004000n,
+        fusion: { probability: 0.99 },
+        why: [],
+      },
+    };
+
+    // Case A: slice changes before async analysis finishes -> flow-host must not be overwritten with stale empty/IR state
+    showPinned(app, pin);
+    const flowHost = env.overlays.querySelector('.flow-host');
+    assert.ok(flowHost, 'flow-host should be mounted');
+    assert.ok(flowHost.querySelector('.flow-pending'), 'initial pending message should be present');
+
+    await new Promise((r) => setTimeout(r, 5));
+    assert.ok(capturedSignal, 'attachIrFlow should receive AbortSignal from showPinned');
+    assert.equal(capturedSignal.aborted, false);
+
+    app.store._slice = 1;
+    if (resolveChunk) resolveChunk({ mn: ['ret'], ops: [''], bytes: new Uint8Array([0xC0, 0x03, 0x5F, 0xD6]) });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(flowHost.querySelector('.beginner-empty'), null, 'stale slice completion must not overwrite flow-host');
+
+    closeAllSheets();
+
+    // Case B: closing sheet while attachIrFlow is in-flight aborts its AbortSignal
+    capturedSignal = null;
+    resolveChunk = null;
+    app.backend = {
+      gen: 2,
+      fetchChunk(_rid, _c, _asm, opts) {
+        capturedSignal = opts?.signal || null;
+        return new Promise((resolve) => { resolveChunk = resolve; });
+      },
+    };
+    showPinned(app, pin);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.ok(capturedSignal, 'in-flight attachIrFlow should receive AbortSignal');
+    assert.equal(capturedSignal.aborted, false);
+    closeAllSheets();
+    assert.equal(capturedSignal.aborted, true, 'closing showPinned sheet must abort in-flight attachIrFlow signal');
+    assert.equal(env.overlays.querySelectorAll('.sheet').length, 0);
+  });
+
+  it('R4-T4-02: tools-base showGlobals does not render "null か所から参照" when program is null and respects i18n', async () => {
+    env = installMiniDom('en');
+    const dataRegion = { id: 2, name: '__DATA,__data', section: '__data', vmAddr: 0x100010000n, size: 0x100n, exec: false };
+    const app = {
+      backend: { gen: 1 },
+      program: null,
+      ensureProgram: () => Promise.reject(new Error('unsupported')),
+      store: {
+        get(k) {
+          if (k === 'regions') return [dataRegion];
+          if (k === 'sliceIndex') return 0;
+          return null;
+        },
+      },
+      symbols: {
+        symbolList: () => [{ addr: 0x100010010n, name: '_g_gold' }],
+      },
+      goToAddress() {},
+    };
+
+    await showGlobals(app);
+    const text = env.overlays.textContent;
+    assert.ok(!text.includes('null か所から参照'), `must not render null ref count, got: ${text}`);
+    assert.ok(text.includes('references unknown'), `English mode should render English fallback, got: ${text}`);
+    assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(text), `English mode must not leak Japanese text, got: ${text}`);
+  });
+
+  it('R4-T4-03: showAccuracyNotes renders ACCURACY_NOTES in English when lang is en', () => {
+    env = installMiniDom('en');
+    showAccuracyNotes({}, null);
+    const text = env.overlays.textContent;
+    assert.ok(text.includes('Reading Mach-O sections'), 'should include English feature name');
+    assert.ok(text.includes('Disassembling instructions'), 'should include English disassembly entry');
+    assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(text), `English showAccuracyNotes must not contain Japanese text, got: ${text}`);
+
+    closeAllSheets();
+    setLang('ja');
+    showAccuracyNotes({}, null);
+    const jaText = env.overlays.textContent;
+    assert.ok(jaText.includes('Mach-O の区画を読む'), 'Japanese mode should preserve Japanese feature names');
+  });
+
+  it('R4-T4-04: stacked showFunctionReport sheets for the same address get unique gemini-question IDs', async () => {
+    env = installMiniDom('en');
+    const region = { id: 1, name: '__TEXT,__text', vmAddr: 0x100004000n, size: 0x100n, exec: true };
+    const app = {
+      backend: {
+        gen: 1,
+        fetchChunk: async () => ({
+          mn: ['ret'],
+          ops: [''],
+          bytes: new Uint8Array([0xC0, 0x03, 0x5F, 0xD6]),
+        }),
+      },
+      store: {
+        get(k) {
+          if (k === 'architecture') return 'arm64';
+          if (k === 'sliceIndex') return 0;
+          if (k === 'canDisassemble') return true;
+          return null;
+        },
+      },
+      symbols: {
+        gen: 1,
+        functionCount: 1,
+        nameAt: () => '_sameFn',
+        functionAt: () => ({ start: 0x100004000n, end: 0x100004004n }),
+      },
+      viewer: { setBlockOverlay() {} },
+      ownerOf: () => null,
+      ensureProgram: async () => null,
+      executableRegionFor: () => region,
+      validatedFunctionRange: () => ({ ok: true, region, start: 0x100004000n, end: 0x100004004n }),
+    };
+
+    showFunctionReport(app, 0x100004000n, null);
+    await new Promise((r) => setTimeout(r, 20));
+    showFunctionReport(app, 0x100004000n, null);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const textareas = env.overlays.querySelectorAll('textarea');
+    const labels = env.overlays.querySelectorAll('label').filter((l) => l.htmlFor && l.htmlFor.startsWith('gemini-question-'));
+    assert.equal(textareas.length, 2, 'both stacked sheets should have a gemini textarea');
+    assert.equal(labels.length, 2, 'both stacked sheets should have a gemini label');
+    assert.notEqual(textareas[0].id, textareas[1].id, 'textarea IDs must be unique across stacked sheets');
+    assert.equal(labels[0].htmlFor, textareas[0].id);
+    assert.equal(labels[1].htmlFor, textareas[1].id);
+  });
+
+  it('R4-T4-05: js/tools.js showTools, showTypes, showStructRecover, and parseDebuggerArgument localize in English', async () => {
+    env = installMiniDom('en');
+    const badArg = parseDebuggerArgument('not-a-number');
+    assert.equal(badArg.ok, false);
+    assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(badArg.error), `parseDebuggerArgument error should be English: ${badArg.error}`);
+
+    const app = {
+      backend: { gen: 1 },
+      store: {
+        get(k) {
+          if (k === 'architecture') return 'mips';
+          if (k === 'currentRegion') return null;
+          return null;
+        },
+      },
+      symbols: { functionCount: 0 },
+      viewer: { selectedRow: -1 },
+      codeRegion: () => null,
+      openOverview() {},
+      openInvestigate() {},
+      openFeatures() {},
+    };
+
+    showTools(app);
+    const toolsText = env.overlays.textContent;
+    assert.ok(toolsText.includes('Analysis Tools'), 'showTools title should be English');
+    assert.ok(toolsText.includes('Start here'), 'showTools group header should be English');
+    assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(toolsText), `English showTools must not contain Japanese text: ${toolsText}`);
+
+    closeAllSheets();
+    await showTypes(app, 0x1000n);
+    const typesText = env.overlays.textContent;
+    assert.ok(typesText.includes('Types & variables'), 'showTypes title should be English');
+    assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(typesText), `English showTypes must not contain Japanese text: ${typesText}`);
+
+    closeAllSheets();
+    await showStructRecover(app, 0x1000n);
+    const structText = env.overlays.textContent;
+    assert.ok(structText.includes('Recover struct layout'), 'showStructRecover title should be English');
+    assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(structText), `English showStructRecover must not contain Japanese text: ${structText}`);
+  });
+});

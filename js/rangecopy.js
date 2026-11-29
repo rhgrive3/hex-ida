@@ -38,7 +38,8 @@ export function rangeCopyItems(app) {
     { label:t('sel.copyAddresses'), action:() => copyRange(app,'address') },
     { label:t('sel.copyHex'), action:() => copyRange(app,'hex') },
   ];
-  if (app.store.get('canDisassemble')) {
+  const region = app.store.get('currentRegion');
+  if (app.store.get('canDisassemble') && region?.disasm !== false) {
     items.push({ label:t('sel.copyAsm'), action:() => copyRange(app,'asm') });
     items.push({ label:t('sel.copyExplained'), action:() => copyRange(app,'explained') });
   }
@@ -108,7 +109,7 @@ async function buildFixedText(app, region, sel, what, wantAsm) {
     const step=Number.isInteger(rawFixed)&&rawFixed>0?rawFixed:4;
     for(let row=from;row<=to;row++){
       const idx=isBig?Number(row-base):row-base, off=idx*step, avail=entry.bytes?Math.min(step,entry.bytes.length-off):0;
-      const hex=avail>0?bytesHex(entry.bytes,off,avail,spaced):'', mn=entry.mn?(entry.mn[idx]||''):'', ops=entry.ops?(entry.ops[idx]||''):'';
+      const hex=avail>0?bytesHex(entry.bytes,off,avail,spaced):'', mn=wantAsm&&entry.mn?(entry.mn[idx]||''):'', ops=wantAsm&&entry.ops?(entry.ops[idx]||''):'';
       if(what==='address')out.push(addrHex(app.viewer.rowAddress(row)));
       else if(what==='hex')out.push(hex);
       else if(what==='asm')out.push(asmText(mn,ops,true));

@@ -370,8 +370,17 @@ export function showSearch(app) {
     ? app.v6Workbench.getVirtualTree()
     : null;
   if (!region && !app.symbols && !app.fields && !app.stringIndex && !virtualTree) return;
+  const initialGen = app?.backend?.gen;
+  const initialFile = app?.store?.get?.('fileInfo');
+  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   const runs = createSearchRunLifecycle();
-  const sheet = new Sheet(t('search.title'), { onClose:() => runs.cancel('search-sheet-closed') });
+  let focusTimer = null;
+  const sheet = new Sheet(t('search.title'), {
+    onClose:() => {
+      if (focusTimer != null) { clearTimeout(focusTimer); focusTimer = null; }
+      runs.cancel('search-sheet-closed');
+    },
+  });
   let kind = app.store?.get?.('searchKind') || 'unified';
   const chips = el('div', 'chips');
   const defs = [
@@ -395,17 +404,19 @@ export function showSearch(app) {
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
-  sheet.body.append(chips, field, bar, status, results); setKind(kind); setTimeout(() => input.focus(), 50);
+  sheet.body.append(chips, field, bar, status, results); setKind(kind);
+  focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50);
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next) {
-    kind=next; app.store?.set?.({searchKind:next});
-    for (const [key,chip] of chipEls) chip.setAttribute('aria-pressed', String(key === next));
-    if (next === 'unified') {
+    const safeKind = chipEls.has(next) ? next : 'unified';
+    kind = safeKind; app.store?.set?.({ searchKind: safeKind });
+    for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
+    if (safeKind === 'unified') {
       input.placeholder = pick('例: HP, 攻撃, Player, _hp', 'e.g. HP, attack, Player, _hp');
       status.textContent = pick('関数・文字列・クラス・フィールドを関連度順で検索します。', 'Search functions, strings, classes, and fields ranked by relevance.');
     } else {
-      input.placeholder=t('search.ph.'+next); status.textContent=t('search.help.'+next,{region:region?.name || ''});
+      input.placeholder = t('search.ph.' + safeKind); status.textContent = t('search.help.' + safeKind, { region: region?.name || '' });
     }
   }
   function createGoalBridgeRow(goalAction) {
@@ -483,7 +494,7 @@ export function showSearch(app) {
     navigateToAddress(item);
   }
   const progressFor = (controller) => (progress) => {
-    if (!progress?.all) return;
+    if (!progress?.all || !isCurrentBinary()) return;
     runs.runIfActive(controller, () => {
       fill.style.width=Math.min(100,Math.round(progress.done/progress.all*100))+'%';
       status.textContent=t('search.searchingN',{n:progress.hits??0});
@@ -504,39 +515,53 @@ export function showSearch(app) {
     status.textContent = items.length
       ? t('search.count', { n: items.length })
       : pick('目的に一致しました。上のボタンから自動解析できます。', 'Matched a goal. Click above to investigate.');
-    const frag = document.createDocumentFragment();
-    for (const item of items.slice(0, PAGE)) {
-      frag.append(tapRow(item.name, {
-        sub: item.sub || (item.addr != null ? addrText(item.addr) : ''),
-        tag: item.badge,
-        tagClass: `search-cat-${item.category}`,
-        mono: item.category === 'function' || item.category === 'field',
-        onTap: () => openUnifiedItem(item),
-      }));
-    }
-    results.append(frag);
+    let shown = 0;
+    const more = tapRow(t('search.more'), { onTap: () => appendUnifiedPage() });
+    const appendUnifiedPage = () => {
+      more.remove();
+      const frag = document.createDocumentFragment();
+      const end = Math.min(items.length, shown + PAGE);
+      for (; shown < end; shown++) {
+        const item = items[shown];
+        frag.append(tapRow(item.name, {
+          sub: item.sub || (item.addr != null ? addrText(item.addr) : ''),
+          tag: item.badge,
+          tagClass: `search-cat-${item.category}`,
+          mono: item.category === 'function' || item.category === 'field',
+          onTap: () => openUnifiedItem(item),
+        }));
+      }
+      results.append(frag);
+      if (shown < items.length) {
+        more.replaceChildren(el('div', null, t('search.showMore', { n: Math.min(PAGE, items.length - shown) })));
+        results.append(more);
+      }
+    };
+    if (items.length) appendUnifiedPage();
   }
   async function run() {
     const text=input.value.trim(); app.store?.set?.({searchQuery:text}); if(!text){toast(t('search.needQuery'));return;}
     if(kind==='addr') { const address=parseAddress(text); if(address==null){toast(t('search.badAddr'));return;} sheet.close(); app.goToAddress(address,{announce:true}); return; }
     if(kind==='unified') {
       runs.cancel('search-replaced');
+      goBtn.textContent=t('btn.find');
       renderUnified(unifiedSearch(app, text));
       return;
     }
     if(!region) return;
-    const controller=runs.replace();
-    results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     const query={regionId:region.id,kind,from:0};
     if(kind==='hex'||kind==='num') {
       const patternText=kind==='num'?numberPattern(text):text; const pattern=patternText?parseHexPattern(patternText):null;
-      if(!pattern){toast(t(kind==='num'?'search.badNum':'search.badHex'));runs.finish(controller,()=>{goBtn.textContent=t('btn.find');});return;}
+      if(!pattern){toast(t(kind==='num'?'search.badNum':'search.badHex'));return;}
       query.kind='hex'; query.hex=pattern;
     } else query.query=text;
+    const controller=runs.replace();
+    results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
       const pager=createSearchPager(app.analysisQueries,snapshot,query);
       const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
+      if (!isCurrentBinary() || !sheet.root.isConnected) return;
       runs.runIfActive(controller, () => {
         const rawItems=response.value;
         const items=(kind==='text'||kind==='asm')
@@ -547,6 +572,7 @@ export function showSearch(app) {
         render(items,pager,text);
       });
     } catch(error) {
+      if (!isCurrentBinary() || !sheet.root.isConnected) return;
       runs.runIfActive(controller, () => {
         if(!isAbort(error)){status.textContent='';alertDialog(t('search.failed'),userError(error));}
         else status.textContent=t('search.stopped',{n:0});
@@ -575,7 +601,8 @@ export function showSearch(app) {
     }
     const more=tapRow(t('search.more'),{onTap:()=>{void page();}});
     const setMoreLoading=(isLoading)=>{
-      more.disabled=isLoading;
+      more.classList.toggle('disabled',isLoading);
+      more.setAttribute('aria-disabled',isLoading?'true':'false');
       more.setAttribute('aria-busy',isLoading?'true':'false');
       if(isLoading){
         more.replaceChildren(el('div',null,t('status.loading')));
@@ -583,7 +610,8 @@ export function showSearch(app) {
       }
     };
     const addMore=()=>{
-      more.disabled=false;
+      more.classList.remove('disabled');
+      more.setAttribute('aria-disabled','false');
       more.setAttribute('aria-busy','false');
       if(shown>=items.length&&!pager.hasMore){more.remove();return;}
       const remaining=items.length-shown;
@@ -598,6 +626,7 @@ export function showSearch(app) {
         setMoreLoading(true);
         try {
           const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
+          if(!isCurrentBinary() || !sheet.root.isConnected) return;
           if(!runs.runIfActive(controller, () => {
             items.push(...response.value); fill.style.width='100%'; updateStatus(items,pager);
           })){
@@ -605,6 +634,7 @@ export function showSearch(app) {
             return;
           }
         } catch(error) {
+          if(!isCurrentBinary() || !sheet.root.isConnected) return;
           const wasActive=runs.runIfActive(controller, () => {
             if(!isAbort(error))alertDialog(t('search.failed'),userError(error));
             addMore();
@@ -620,9 +650,10 @@ export function showSearch(app) {
       }
       more.remove();
       const frag=document.createDocumentFragment();const end=Math.min(items.length,shown+PAGE);
-      for(;shown<end;shown++){const item=items[shown];frag.append(tapRow(addrText(item.addr),{sub:item.text,onTap:()=>navigateToAddress(item)}));}
+      for(;shown<end;shown++){const item=items[shown];frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:item?.text??'',onTap:()=>navigateToAddress(item)}));}
       results.append(frag);addMore();
     };
     if(items.length)void page();
+    else addMore();
   }
 }

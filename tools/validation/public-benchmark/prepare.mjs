@@ -151,7 +151,7 @@ try {
     }
   }
 
-  cases.sort((left, right) => left.id.localeCompare(right.id));
+  cases.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   if (!cases.length) throw new Error('no matched ARM64 binary/IDA pairs');
 
   const manifest = {

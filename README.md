@@ -16,25 +16,26 @@
   - **マネージド / VM フロントエンド**: WebAssembly (`wasm`)、Android Dalvik (`dex`)、.NET (`cil`)、Java (`jvm`)
   - 詳細な成熟度と制約は [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md)（`js/platform/capability-maturity.js` の機械可読プロファイルから投影）を参照してください。
 - **統合 C++20/WASM エンジン (`wasm/hex_engine.wasm`)**
-  - Emscripten 不使用の Freestanding C++20 エンジン（61 ユニット [本体 58 + デマングラ 3]・214 エクスポート・0 外部インポート・`bulk-memory` 対応）。
-  - Identity ハッシュ、CFG / ループ解析、バイナリ画像ストア、文字列・バイト検索、SHA-256（>1 MiB ストリーミング対応）、ARM64 / x86_64 / RISC-V64 デコード、Resident IR・SSA・最適化・C コード生成、暗号・エントロピー解析、Callgraph / 行動分類、難読化解除（CFF Unflatten / MBA Simplifier）までを単一 WASM で高速実行。
+  - Emscripten 不使用の Freestanding C++20 エンジン（64 ユニット [本体 61 + デマングラ 3]・221 エクスポート・0 外部インポート・`bulk-memory` 対応・`1,247,993 B` / gzip 約 `380 KB`・初期リニアメモリ `9.0625 MiB` / `145` ページ）。
+  - Identity ハッシュ、CFG / ループ解析、バイナリ画像ストア、文字列・バイト検索、SHA-256（>1 MiB ストリーミング対応）、ARM64 / x86_64 / RISC-V64 デコード、Resident IR・SSA・最適化・ARM64 SSA-IR C コード生成（reexec 656/656 検証済）、暗号・エントロピー解析、Callgraph / 行動分類、難読化解除（CFF Unflatten / MBA Simplifier）までを単一 WASM で高速実行。
   - `HEX_ENGINE=js` または `globalThis.HEX_ENGINE = 'js'` による即時 JS フォールバックに対応（[`ROLLBACK.md`](ROLLBACK.md)）。
 - **iOS / Apple 高度なメタデータ・型ライブラリ・シグネチャ認識**
-  - **ARM64e PAC & Objective-C / Swift 5**: PAC 命令・`LDUR`/`STUR` 認識、`objc_msgSend$` スタブ解決、ObjC / Swift ARC 畳み込みパス（`js/decompiler/apple-arc-swift-pass.js`）、`__objc_classlist`・Swift 5 メタデータスキャン。
+  - **ARM64e PAC & Objective-C / Swift 5**: PAC 命令・`LDUR`/`STUR` 認識、`objc_msgSend$` スタブ解決、ObjC / Swift ARC 畳み込みパス（`js/decompiler/apple-arc-swift-pass.js`）、`__objc_classlist`・Swift 5 メタデータスキャン、stripped ObjC メソッド・非仮想 C++ ctor/dtor・文字列参照復元。
   - **4-ABI ネイティブ WASM デマングラ**: LLVM Itanium C++ / Rust、Apple Swift 5、LLVM Microsoft MSVC デマングラを `wasm/hex_engine.wasm` に統合。
   - **TIL (Type Information Library) & HEX-SIG**: Ghidra GDT（macOS / Win32 13,176 定義等）および iOS フレームワーク TIL、Rizin sigdb / iOS Mach-O HEX-SIG による高速なライブラリ関数・型・セレクタ解決。
-  - **Unity (IL2CPP) / Go / Rust / C++ RTTI**: `global-metadata.dat` 復元、C++ RTTI / vtable 抽出、Go / Rust メタデータプロバイダ。
+  - **Unity (IL2CPP) / Go / Rust / Stripped C++ RTTI & Virtual Tree**: `global-metadata.dat` 復元、stripped C++ RTTI リゾルバ・vtable 抽出・Virtual Class Tree（`__FILE__` モジュール分類 & `Roles/Security` 分類）、Go / Rust メタデータプロバイダ。
 - **洗練されたデコンパイラ & 対話型 UX**
-  - **Clean View**: デコンパイラの擬似 C タブで、callee-saved レジスタの退避/復元畳み込み、連続重複する `semantic-v2` の `__asm` 行の集約、安全な不要スタックスピル除去を切り替え可能（`js/decompiler/clean-view.js`）。
-  - **GraphView (CFG / Callgraph) i18n**: SVG ベースのインタラクティブな制御フローグラフ・コールグラフ（日英ローカライズ対応）。
-  - **Omnibox & キャンセル可能なデコンパイル**: 厳密アドレスジャンプ・シンボル検索を備えた Omnibox と、重い関数でも UI をブロックしないキャンセル可能なデコンパイル実行。
+  - **Clean View & IDA-Style View**: `js/decompiler/clean-view.js`（callee-saved 退避/復元畳み込み、連続重複 `semantic-v2` `__asm` 集約、不要スタックスピル除去）と `js/decompiler/ida-style.js`（ポインタ型復元・定数除算復元・call arity・switch 化・NZCV フラグ比較化・one-function view・32-bit ローカル変数）、`js/decompiler/line-notes.js`（日英の行単位自然言語注釈）、`js/decompiler/string-literals.js`（rodata からの実文字列リテラル復元）を統合。
+  - **V6 バックグラウンド自動解析 & UX スイート**: 専用 Pinpoint Worker を含む V6 バックグラウンド自動解析パイプライン（総時間 7.28x / `autoAnalyze` 8.15x 高速化）と、ライブラリ折りたたみ・調査レポート・I/O テーブル・ビュー同期・エントリーパス・ミッションガイドを備えた初心者〜実戦向け UX。
+  - **GraphView (CFG / Callgraph) i18n & Omnibox**: SVG ベースのインタラクティブな制御フローグラフ・コールグラフ（日英ローカライズ対応）、厳密アドレスジャンプ・シンボル検索を備えた Omnibox、キャンセル可能なデコンパイル実行。
   - **目的指向解析 (Pinpoint / Goal-Oriented Analysis)**: 証拠ベースのスコアリングにより、関心領域（数値計算・課金・通信・暗号など）の関数やフィールド候補を根拠付きで特定。
 - **ARM64 エミュレータ (`MiniArm64Emu` & ブラウザ内エミュレータ)**
   - `MiniArm64Emu`（JS / C++ WASM 両対応）により、整数命令に加え **SIMD & FP（`LDR`/`STR` B/H/S/D/Q、`LDUR`/`STUR`、リテラルロード、NEON `EOR`）** や ARM64e PAC 命令を含む高速部分エミュレーション・不透明述語評価・間接分岐解決を実行。
   - 対話型ステップ実行・ブレークポイント・レジスタ/メモリ監視・バイナリパッチ出力も内蔵。
-- **AI 支援解析 & Userscript / Worker 実行環境**
+- **データ永続化・Resilience & AI / Userscript / Worker 実行環境**
+  - `js/platform/notes-idb.js` による IndexedDB 永続化・マルチタブ同期・バッチシンボルリネーム・CSP 強化を実装。
   - 承認ゲート付き（Evidence-backed proposal → 承認トークン → `CapabilityExecutor`）の AI アナリスト統合（`js/ai/`）。
-  - ChatGPT Web 連携・iPad Safari 単一タブ同一オリジン iframe 構成に対応した Userscript（`userscript/hex.user.template.js`）と Cloudflare Worker（`worker-entry.js`）。
+  - ChatGPT Web 連携・iPad Safari 単一タブ同一オリジン iframe 構成・Worker 間の `hex_engine.wasm` 単一埋め込み重複排除＆非同期プリウォームに対応した Userscript（`userscript/hex.user.template.js`）と Cloudflare Worker（`worker-entry.js`）。
 
 ## クイックスタート
 
@@ -78,14 +79,14 @@ python3 -m http.server 8080
 │   ├── binary/                 # Mach-O / ELF / PE / Fat ローダ・文字列・マッピング
 │   ├── targets/                # アーキテクチャ (ARM64/x86_64/RISC-V64)・ABI・プラットフォーム定義
 │   ├── semantics/              # MachineEffects・Semantic IR・CFG・SSA・MemorySSA
-│   ├── decompiler/             # デコンパイラパイプライン・Clean View・ARC/Swift パス・検証
-│   ├── analysis/               # 型復元・TIL・HEX-SIG・デマングラ・エイリアス・Pinpoint・スライシング
+│   ├── decompiler/             # デコンパイラパイプライン・Clean View / IDA-style View・行注釈・文字列リテラル復元・ARC/Swift パス・検証
+│   ├── analysis/               # 型復元・TIL・HEX-SIG・デマングラ・RTTI/VirtualTree・エイリアス・Pinpoint・スライシング
 │   ├── managed/                # マネージドフロントエンド (wasm / dex / cil / jvm)
 │   ├── symbolic/               # シンボリック実行・e-graph・ソルバ抽象化・テイント解析
 │   ├── runtime/ / trace/       # ランタイムプロバイダ・証拠融合・トレース
 │   ├── ai/ / agent/            # AI アナリスト・承認ゲート付きツール実行・セッション管理
 │   ├── auth/                   # Discord 認証・サーバー検証
-│   ├── platform/               # 能力成熟度 (`capability-maturity.js`)・プラグイン API・キャッシュ
+│   ├── platform/               # 能力成熟度 (`capability-maturity.js`)・IndexedDB 永続化 (`notes-idb.js`)・プラグイン API・キャッシュ
 │   ├── project/ / collaboration/ # `.hexproj` 永続化・ChangeLog
 │   ├── ui/                     # ルータ・パネル・GraphView・Omnibox・V6 Workbench ブリッジ
 │   └── userscript/             # Userscript ホスト・ChatGPT ブリッジ
@@ -118,9 +119,13 @@ npm run semantic-v2:test        # Semantic IR v2 テスト
 npm run decompiler:test         # デコンパイラテスト
 npm run platform:test           # プラットフォーム・プラグイン・キャッシュテスト
 npm run metadata:test           # Apple (ObjC/Swift) / Go / Rust メタデータテスト
+npm run rtti:test               # Stripped C++ RTTI・Virtual Tree テスト
+npm run resilience:test         # IndexedDB 永続化・マルチタブ同期・バッチリネーム・CSP テスト
+npm run wiring:test             # プロダクション UI・RTTI・DWARF・横断配線テスト
 npm run ai:test                 # AI 統合・境界・Dev Agent テスト
 npm run userscript:test         # Userscript ビルド＆プロトコルテスト
 npm run performance:test        # C++/WASM 差分・パリティ・パフォーマンスゲート
+npm run benchmark:reexec:test   # WASM デコンパイラ再実行ハーネス & 実コーパス Gate E テスト
 npm run auth:test               # 認証・Userscript 公開検証
 
 # 能力真実性・フェーズ検証の例

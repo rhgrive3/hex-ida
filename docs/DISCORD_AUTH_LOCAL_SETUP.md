@@ -72,6 +72,8 @@ browser acceptance.
   rejection triggers.
 - `0002_oauth_transaction_consumed.sql` — adds the `oauth_consumed_at` index on
   `oauth_transactions(consumed_at)`.
+- `0003_sessions_revoked_at.sql` — adds the `sessions_revoked_at` index on
+  `sessions(revoked_at)`.
 
 Apply migrations using the canonical `package.json` scripts:
 

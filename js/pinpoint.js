@@ -22,6 +22,7 @@ import {
 } from './pinpoint-legacy.js';
 import { fuse, decide, explain, starsOf, verdictRank, VERDICT } from './evidence.js';
 import { withCxxSemanticPreference } from './analysis/query/cxx-semantic-preference.js';
+import { entriesAtOffset } from './shapes.js';
 
 export * from './pinpoint-legacy.js';
 
@@ -504,6 +505,7 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
   const ms = timeoutMs(opts);
   const uniqueLimit = uniqueAnalysisLimit(opts);
   let callCount = 0;
+  let lastYieldAt = Date.now();
   return async (...args) => {
     const argSignal = args[2] && typeof args[2] === 'object' ? args[2].signal : null;
     if (opts?.signal?.aborted || opts?.isCancelled?.() || argSignal?.aborted) {
@@ -513,8 +515,9 @@ function guardedAnalyze(analyze, opts, budgetTracker = null) {
     if (cacheKey !== null && resultCache.has(cacheKey)) {
       return resultCache.get(cacheKey);
     }
-    if (callCount > 0) {
+    if (callCount > 0 && Date.now() - lastYieldAt >= 12) {
       await yieldToEventLoop(opts?.signal || null);
+      lastYieldAt = Date.now();
       if (opts?.signal?.aborted || opts?.isCancelled?.() || argSignal?.aborted) {
         throw abortError(argSignal?.aborted ? argSignal.reason : opts?.signal?.reason);
       }
@@ -877,12 +880,14 @@ function shapeMutationSites(shapes, offset) {
   if (!shapes || typeof shapes.values !== 'function' || offset == null) return [];
   const wanted = Number(offset);
   if (!Number.isFinite(wanted)) return [];
+  const entries = entriesAtOffset(shapes, wanted);
+  if (!entries.length) return [];
   const out = [];
   const seen = new Set();
   let family = null;
   let hasFamily = false;
-  for (const entry of shapes.values()) {
-    if (!entry || Number(entry.offset) !== wanted) continue;
+  for (const entry of entries) {
+    if (!entry) continue;
     const entryFamily = entry.identity ?? null;
     for (const site of entry.sites || []) {
       if (site?.addr == null) continue;

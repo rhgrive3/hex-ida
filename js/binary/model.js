@@ -1285,16 +1285,8 @@ export class BinaryImage {
   }
 
   finalize(opts = null) {
-    const byAddr = (a, b) => {
-      const aa = a?.address;
-      const bb = b?.address;
-      if (aa == null && bb == null) return 0;
-      if (aa == null) return 1;
-      if (bb == null) return -1;
-      return aa < bb ? -1 : aa > bb ? 1 : 0;
-    };
-    this.segments.sort(byAddr);
-    this.sections.sort(byAddr);
+    sortByAddressInPlace(this.segments);
+    sortByAddressInPlace(this.sections);
     this._mappingLookups.segments = null;
     this._mappingLookups.sections = null;
     this._mappingLookups.virtual = null;
@@ -1303,9 +1295,9 @@ export class BinaryImage {
     this._lastOffsetLookupEntry = null;
     this._mappingSorted.segments = true;
     this._mappingSorted.sections = true;
-    this.symbols.sort(byAddr);
-    this.exports.sort(byAddr);
-    this.relocations.sort(byAddr);
+    sortByAddressInPlace(this.symbols);
+    sortByAddressInPlace(this.exports);
+    sortByAddressInPlace(this.relocations);
     this.functions = mergeFunctionSeeds(this.functions, { sections:this.sections, segments:this.segments, _consumeOwnedSeeds: opts?._consumeOwnedSeeds === true });
     if ((this.metadata?.hybrid || this.metadata?.isHybrid) && Array.isArray(this.functions)) {
       for (const f of this.functions) {
@@ -1315,8 +1307,8 @@ export class BinaryImage {
         }
       }
     }
-    this.imports = dedupeImports(this.imports);
-    this.libraries = [...new Set(this.libraries.filter(Boolean))];
+    this.imports = this.imports.length === 0 ? [] : dedupeImports(this.imports);
+    this.libraries = this.libraries.length === 0 ? [] : [...new Set(this.libraries.filter(Boolean))];
     this._finalized = true;
     return this;
   }
@@ -1377,12 +1369,46 @@ export class BinaryImage {
   }
 }
 
-const EXACT_FUNCTION_START_SOURCES = new Set([
-  'entrypoint', 'export', 'exception', 'unwind', 'function_starts',
-  'tls-callback', 'guard-cf', 'constructor',
-]);
+function compareByAddress(a, b) {
+  const aa = a?.address;
+  const bb = b?.address;
+  if (aa == null && bb == null) return 0;
+  if (aa == null) return 1;
+  if (bb == null) return -1;
+  return aa < bb ? -1 : aa > bb ? 1 : 0;
+}
+
+function sortByAddressInPlace(arr) {
+  const len = arr.length;
+  if (len <= 1) return;
+  let prevAddr = arr[0]?.address;
+  let prevNull = prevAddr == null;
+  for (let i = 1; i < len; i++) {
+    const addr = arr[i]?.address;
+    const isNull = addr == null;
+    if (prevNull) {
+      if (!isNull) {
+        arr.sort(compareByAddress);
+        return;
+      }
+    } else if (!isNull && addr < prevAddr) {
+      arr.sort(compareByAddress);
+      return;
+    }
+    prevAddr = addr;
+    prevNull = isNull;
+  }
+}
+
+const EXACT_FUNCTION_START_SOURCES = Object.freeze(Object.assign(Object.create(null), {
+  entrypoint: true, export: true, exception: true, unwind: true, function_starts: true,
+  'tls-callback': true, 'guard-cf': true, constructor: true,
+}));
 
 const ELF_LOADER_ENTRY_CONTRACTS = new Set(['DT_INIT', 'DT_FINI']);
+const EMPTY_LOADER_ENTRY_CONTRACTS = Object.freeze([]);
+const MAX_SAFE_BIGINT = 9007199254740991n;
+const MAX_SORTED_RUNS = 16;
 
 function normalizedLoaderEntryContracts(value, sourceEvidence = []) {
   const raw = Array.isArray(value) ? value : value == null ? [] : [value];
@@ -1421,17 +1447,17 @@ export function functionSeed(address, opts = {}) {
   const confidence = (typeof rawConf === 'number' && rawConf > 0 && rawConf <= 1)
     ? rawConf
     : finiteConfidence(rawConf, 0.5);
-  const hasExtent = size != null || end != null;
+  const hasExtent = size !== null || end !== null;
   const rawContracts = opts.loaderEntryContracts ?? opts.loaderEntryContract;
-  const loaderEntryContracts = (rawContracts == null || (Array.isArray(rawContracts) && rawContracts.length === 0))
-    ? []
+  const loaderEntryContracts = (rawContracts == null || rawContracts === EMPTY_LOADER_ENTRY_CONTRACTS || (Array.isArray(rawContracts) && rawContracts.length === 0))
+    ? EMPTY_LOADER_ENTRY_CONTRACTS
     : normalizedLoaderEntryContracts(rawContracts, source);
-  const analysisWindow = (opts.analysisWindow && loaderEntryContracts.length > 0)
+  const analysisWindow = (opts.analysisWindow != null && loaderEntryContracts.length > 0)
     ? normalizedLoaderAnalysisWindow(opts.analysisWindow, canonicalAddress, loaderEntryContracts)
     : null;
   const rawExactConf = opts.exactFunctionStartConfidence;
   const exactFunctionStartConfidence = rawExactConf == null
-    ? (opts.exactFunctionStart === true || EXACT_FUNCTION_START_SOURCES.has(source) ? confidence : null)
+    ? (opts.exactFunctionStart === true || EXACT_FUNCTION_START_SOURCES[source] === true ? confidence : null)
     : ((typeof rawExactConf === 'number' && rawExactConf > 0 && rawExactConf <= 1) ? rawExactConf : finiteConfidence(rawExactConf, 0));
   const rawExtConf = opts.extentConfidence;
   const extentConfidence = rawExtConf == null
@@ -1456,32 +1482,45 @@ export function functionSeed(address, opts = {}) {
 
 
 function createMonotonicRegionLookup(regions) {
-  const ordered = regions.map((region, order) => ({
-    region,
-    order,
-    start: BigInt(region.address),
-    size: BigInt(region.size),
-    end: BigInt(region.address) + BigInt(region.size),
-  })).sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.order - b.order);
+  const ordered = regions.map((region, order) => {
+    const start = typeof region.address === 'bigint' ? region.address : BigInt(region.address);
+    const size = typeof region.size === 'bigint' ? region.size : BigInt(region.size);
+    return { region, order, start, size, end: start + size };
+  }).sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.order - b.order);
 
   const heap = createSizeOrderMinHeap();
+  const len = ordered.length;
   let cursor = 0;
   let lastAddress = null;
+  let nextStart = len > 0 ? ordered[0].start : null;
+  let topEntry = null;
 
   const reset = () => {
     cursor = 0;
     heap.clear();
     lastAddress = null;
+    nextStart = len > 0 ? ordered[0].start : null;
+    topEntry = null;
   };
 
   return (address) => {
     const value = typeof address === 'bigint' ? address : BigInt(address);
-    if (lastAddress !== null && value < lastAddress) reset();
+    if (lastAddress !== null) {
+      if (value >= lastAddress) {
+        if (topEntry !== null && value < topEntry.end && (nextStart === null || value < nextStart)) {
+          lastAddress = value;
+          return topEntry.region;
+        }
+      } else {
+        reset();
+      }
+    }
     lastAddress = value;
-    while (cursor < ordered.length && ordered[cursor].start <= value) heap.push(ordered[cursor++]);
+    while (cursor < len && ordered[cursor].start <= value) heap.push(ordered[cursor++]);
+    nextStart = cursor < len ? ordered[cursor].start : null;
     while (heap.size() > 0 && heap.top().end <= value) heap.pop();
-    const best = heap.top();
-    return best ? best.region : null;
+    topEntry = heap.top() || null;
+    return topEntry ? topEntry.region : null;
   };
 }
 
@@ -1491,227 +1530,447 @@ const SEED_SOURCE_RANK = Object.freeze(Object.assign(Object.create(null), {
 }));
 
 function hasSeedSource(seed, target) {
-  if (Array.isArray(seed.sources)) return seed.sources.includes(target);
-  if (seed.sources instanceof Set) return seed.sources.has(target);
+  const srcs = seed.sources;
+  if (srcs == null) return seed.source === target;
+  if (Array.isArray(srcs)) return srcs[0] === target || srcs.includes(target);
+  if (srcs instanceof Set) return srcs.has(target);
   return seed.source === target;
 }
 
-export function mergeFunctionSeeds(input, context = {}) {
-  const rank = SEED_SOURCE_RANK;
-  const consumeOwned = context?._consumeOwnedSeeds === true;
-  const m = new Map();
-  for (const f0 of input || []) {
-    if (f0 == null || f0.address == null) continue;
-    const rawConf = f0.confidence;
-    const confidence = (typeof rawConf === 'number' && rawConf > 0 && rawConf <= 1)
-      ? rawConf
-      : finiteConfidence(rawConf, 0.5);
-    const rawExactConf = f0.exactFunctionStartConfidence;
-    const exactFunctionStartConfidence = rawExactConf == null
-      ? (f0.exactFunctionStart === true || (!Array.isArray(f0.sources) && EXACT_FUNCTION_START_SOURCES.has(f0.source)) ? confidence : null)
-      : ((typeof rawExactConf === 'number' && rawExactConf > 0 && rawExactConf <= 1) ? rawExactConf : finiteConfidence(rawExactConf, 0));
-    const address = typeof f0.address === 'bigint' ? f0.address : strictBigIntOrNull(f0.address);
-    if (address === null) continue;
-    const size = f0.size == null ? null : (typeof f0.size === 'bigint' ? f0.size : strictBigIntOrNull(f0.size));
-    const end = f0.end == null ? null : (typeof f0.end === 'bigint' ? f0.end : strictBigIntOrNull(f0.end));
-    // Raw providers may use exact numbers or numeric strings, but structured,
-    // fractional, unsafe, and malformed extents are not promoted through
-    // BigInt() coercion. Drop that seed at the canonical boundary (#5891).
-    if ((f0.size != null && size === null) || (f0.end != null && end === null)) continue;
-    const rawContracts = f0.loaderEntryContracts ?? f0.loaderEntryContract;
-    const loaderEntryContracts = (rawContracts == null || (Array.isArray(rawContracts) && rawContracts.length === 0))
-      ? []
-      : normalizedLoaderEntryContracts(
-        rawContracts,
-        [f0.source, ...(Array.isArray(f0.sources) ? f0.sources : [])],
-      );
-    const analysisWindow = (f0.analysisWindow && loaderEntryContracts.length > 0)
-      ? normalizedLoaderAnalysisWindow(f0.analysisWindow, address, loaderEntryContracts)
-      : null;
-    // Safe-integer Number key avoids V8 BigInt Map hashing overhead on 100k+ seeds (exact 1:1 with BigInt).
-    const k = (address >= 0n && address <= 9007199254740991n) ? Number(address) : address;
-    const prev = m.get(k);
-    const rawExtConf = f0.extentConfidence;
-    const extentConfidenceVal = rawExtConf == null
-      ? ((size != null || end != null) ? Number(confidence ?? 0) : null)
-      : ((typeof rawExtConf === 'number' && rawExtConf > 0 && rawExtConf <= 1) ? rawExtConf : finiteConfidence(rawExtConf, 0.5));
-    const extentSourceVal = (size != null || end != null) ? (f0.extentSource || f0.source || 'unknown') : f0.extentSource;
-    if (!prev) {
-      let f;
-      if (consumeOwned) {
-        f = f0;
-        f.address = address;
-        f.size = size;
-        f.end = end;
-        f.confidence = confidence;
-        f.exactFunctionStartConfidence = exactFunctionStartConfidence;
-        f.loaderEntryContracts = loaderEntryContracts;
-        f.analysisWindow = analysisWindow;
-        f.extentConfidence = extentConfidenceVal;
-        if (extentSourceVal !== undefined) f.extentSource = extentSourceVal;
-      } else {
-        f = {
-          ...f0,
-          address,
-          size,
-          end,
-          confidence,
-          exactFunctionStartConfidence,
-          loaderEntryContracts,
-          analysisWindow,
-          extentConfidence: extentConfidenceVal,
-        };
-        if (extentSourceVal !== undefined) f.extentSource = extentSourceVal;
-      }
-      m.set(k, f);
-      continue;
-    }
-    const prevRank = rank[prev.source] || 0;
-    const curRank = rank[f0.source] || 0;
-    const fWins = curRank > prevRank || (curRank === prevRank && (confidence || 0) > (prev.confidence || 0));
-    let best;
-    if (fWins) {
-      if (consumeOwned && f0 !== prev) {
-        best = f0;
-        best.address = address;
-        best.size = size;
-        best.end = end;
-        best.confidence = confidence;
-        best.exactFunctionStartConfidence = exactFunctionStartConfidence;
-        best.loaderEntryContracts = loaderEntryContracts;
-        best.analysisWindow = analysisWindow;
-        best.extentConfidence = extentConfidenceVal;
-        if (extentSourceVal !== undefined) best.extentSource = extentSourceVal;
-      } else {
-        best = {
-          ...f0,
-          address,
-          size,
-          end,
-          confidence,
-          exactFunctionStartConfidence,
-          loaderEntryContracts,
-          analysisWindow,
-          extentConfidence: extentConfidenceVal,
-        };
-        if (extentSourceVal !== undefined) best.extentSource = extentSourceVal;
-      }
-      if (!best.name && prev.name) best.name = prev.name;
-      if (!best.functionStartEvidence) best.functionStartEvidence = prev.functionStartEvidence || null;
-      if (!best.callingConvention && prev.callingConvention) best.callingConvention = prev.callingConvention;
-      if (!best.abiMetadata && prev.abiMetadata) best.abiMetadata = { ...prev.abiMetadata };
-      if (!best.arch && prev.arch) best.arch = prev.arch;
+function finalizeNewSeed(f0, address, size, end, confidence, exactFunctionStartConfidence, loaderEntryContracts, analysisWindow, extentConfidenceVal, extentSourceVal, consumeOwned) {
+  if (consumeOwned) {
+    if (f0.address !== address) f0.address = address;
+    if (f0.size !== size) f0.size = size;
+    if (f0.end !== end) f0.end = end;
+    if (f0.confidence !== confidence) f0.confidence = confidence;
+    if (f0.exactFunctionStartConfidence !== exactFunctionStartConfidence) f0.exactFunctionStartConfidence = exactFunctionStartConfidence;
+    if (f0.loaderEntryContracts !== loaderEntryContracts) f0.loaderEntryContracts = loaderEntryContracts;
+    if (f0.analysisWindow !== analysisWindow) f0.analysisWindow = analysisWindow;
+    if (f0.extentConfidence !== extentConfidenceVal) f0.extentConfidence = extentConfidenceVal;
+    if (extentSourceVal !== undefined && f0.extentSource !== extentSourceVal) f0.extentSource = extentSourceVal;
+    return f0;
+  }
+  const f = {
+    ...f0,
+    address,
+    size,
+    end,
+    confidence,
+    exactFunctionStartConfidence,
+    loaderEntryContracts,
+    analysisWindow,
+    extentConfidence: extentConfidenceVal,
+  };
+  if (extentSourceVal !== undefined) f.extentSource = extentSourceVal;
+  return f;
+}
+
+function mergeDuplicateSeed(prev, f0, address, size, end, confidence, exactFunctionStartConfidence, loaderEntryContracts, analysisWindow, extentConfidenceVal, extentSourceVal, consumeOwned) {
+  const prevRank = SEED_SOURCE_RANK[prev.source] || 0;
+  const curRank = SEED_SOURCE_RANK[f0.source] || 0;
+  const fWins = curRank > prevRank || (curRank === prevRank && (confidence || 0) > (prev.confidence || 0));
+  let best;
+  if (fWins) {
+    if (consumeOwned && f0 !== prev) {
+      best = f0;
+      if (best.address !== address) best.address = address;
+      if (best.size !== size) best.size = size;
+      if (best.end !== end) best.end = end;
+      if (best.confidence !== confidence) best.confidence = confidence;
+      if (best.exactFunctionStartConfidence !== exactFunctionStartConfidence) best.exactFunctionStartConfidence = exactFunctionStartConfidence;
+      if (best.loaderEntryContracts !== loaderEntryContracts) best.loaderEntryContracts = loaderEntryContracts;
+      if (best.analysisWindow !== analysisWindow) best.analysisWindow = analysisWindow;
+      if (best.extentConfidence !== extentConfidenceVal) best.extentConfidence = extentConfidenceVal;
+      if (extentSourceVal !== undefined && best.extentSource !== extentSourceVal) best.extentSource = extentSourceVal;
     } else {
-      best = prev;
-      if (!best.name && f0.name) best.name = f0.name;
-      if (!best.functionStartEvidence) best.functionStartEvidence = f0.functionStartEvidence || null;
-      if (!best.callingConvention && f0.callingConvention) best.callingConvention = f0.callingConvention;
-      if (!best.abiMetadata && f0.abiMetadata) best.abiMetadata = { ...f0.abiMetadata };
-      if (!best.arch && f0.arch) best.arch = f0.arch;
+      best = {
+        ...f0,
+        address,
+        size,
+        end,
+        confidence,
+        exactFunctionStartConfidence,
+        loaderEntryContracts,
+        analysisWindow,
+        extentConfidence: extentConfidenceVal,
+      };
+      if (extentSourceVal !== undefined) best.extentSource = extentSourceVal;
     }
-    const prevContracts = prev.loaderEntryContracts;
-    if ((!prevContracts || prevContracts.length === 0) && loaderEntryContracts.length === 0) {
-      best.loaderEntryContracts = [];
-    } else {
-      best.loaderEntryContracts = [...new Set([
-        ...(prevContracts || []),
-        ...loaderEntryContracts,
-      ])].filter((item) => ELF_LOADER_ENTRY_CONTRACTS.has(item)).sort();
+    if (!best.name && prev.name) best.name = prev.name;
+    if (!best.functionStartEvidence) best.functionStartEvidence = prev.functionStartEvidence || null;
+    if (!best.callingConvention && prev.callingConvention) best.callingConvention = prev.callingConvention;
+    if (!best.abiMetadata && prev.abiMetadata) best.abiMetadata = { ...prev.abiMetadata };
+    if (!best.arch && prev.arch) best.arch = prev.arch;
+  } else {
+    best = prev;
+    if (!best.name && f0.name) best.name = f0.name;
+    if (!best.functionStartEvidence) best.functionStartEvidence = f0.functionStartEvidence || null;
+    if (!best.callingConvention && f0.callingConvention) best.callingConvention = f0.callingConvention;
+    if (!best.abiMetadata && f0.abiMetadata) best.abiMetadata = { ...f0.abiMetadata };
+    if (!best.arch && f0.arch) best.arch = f0.arch;
+  }
+  const prevContracts = prev.loaderEntryContracts;
+  if ((!prevContracts || prevContracts.length === 0) && loaderEntryContracts.length === 0) {
+    if (best.loaderEntryContracts !== EMPTY_LOADER_ENTRY_CONTRACTS) {
+      best.loaderEntryContracts = EMPTY_LOADER_ENTRY_CONTRACTS;
     }
-    const otherWindowRaw = fWins ? prev.analysisWindow : analysisWindow;
-    if (best.analysisWindow == null && otherWindowRaw == null) {
+  } else {
+    best.loaderEntryContracts = [...new Set([
+      ...(prevContracts || []),
+      ...loaderEntryContracts,
+    ])].filter((item) => ELF_LOADER_ENTRY_CONTRACTS.has(item)).sort();
+  }
+  const otherWindowRaw = fWins ? prev.analysisWindow : analysisWindow;
+  if (best.analysisWindow == null && otherWindowRaw == null) {
+    if (best.analysisWindow !== null) best.analysisWindow = null;
+  } else {
+    const bestWindow = normalizedLoaderAnalysisWindow(best.analysisWindow, best.address, best.loaderEntryContracts);
+    const otherWindow = normalizedLoaderAnalysisWindow(otherWindowRaw, best.address, best.loaderEntryContracts);
+    if (bestWindow && otherWindow && (bestWindow.end !== otherWindow.end || bestWindow.sectionIndex !== otherWindow.sectionIndex)) {
       best.analysisWindow = null;
+      best.analysisWindowConflict = true;
     } else {
-      const bestWindow = normalizedLoaderAnalysisWindow(best.analysisWindow, best.address, best.loaderEntryContracts);
-      const otherWindow = normalizedLoaderAnalysisWindow(otherWindowRaw, best.address, best.loaderEntryContracts);
-      if (bestWindow && otherWindow && (bestWindow.end !== otherWindow.end || bestWindow.sectionIndex !== otherWindow.sectionIndex)) {
-        best.analysisWindow = null;
-        best.analysisWindowConflict = true;
-      } else {
-        best.analysisWindow = bestWindow || otherWindow || null;
+      best.analysisWindow = bestWindow || otherWindow || null;
+    }
+  }
+  let inheritedExtent = false;
+  const bestHasExtent = best.size != null || best.end != null;
+  const otherSize = fWins ? prev.size : size;
+  const otherEnd = fWins ? prev.end : end;
+  const otherHasExtent = otherSize != null || otherEnd != null;
+  if (!bestHasExtent && otherHasExtent) {
+    best.size = otherSize ?? null;
+    best.end = otherEnd ?? null;
+    inheritedExtent = true;
+  }
+  if (inheritedExtent) {
+    best.extentSource = fWins ? (prev.extentSource || prev.source || 'unknown') : (extentSourceVal || f0.source || 'unknown');
+    best.extentConfidence = fWins ? Number(prev.extentConfidence ?? prev.confidence ?? 0) : Number(extentConfidenceVal ?? confidence ?? 0);
+    best.extentInherited = true;
+  } else if ((best.size != null || best.end != null) && !best.extentSource) {
+    best.extentSource = best.source || 'unknown';
+    best.extentConfidence = Number(best.confidence ?? 0);
+  }
+  const prevSrcs = prev.sources;
+  const fSrcs = f0.sources;
+  if (!prevSrcs && !fSrcs) {
+    best.sources = prev.source === f0.source ? [prev.source] : [prev.source, f0.source];
+  } else {
+    const mergedSrcs = [];
+    if (prevSrcs) {
+      for (const s of prevSrcs) {
+        if (!mergedSrcs.includes(s)) mergedSrcs.push(s);
       }
-    }
-    let inheritedExtent = false;
-    const bestHasExtent = best.size != null || best.end != null;
-    const otherSize = fWins ? prev.size : size;
-    const otherEnd = fWins ? prev.end : end;
-    const otherHasExtent = otherSize != null || otherEnd != null;
-    if (!bestHasExtent && otherHasExtent) {
-      best.size = otherSize ?? null;
-      best.end = otherEnd ?? null;
-      inheritedExtent = true;
-    }
-    if (inheritedExtent) {
-      best.extentSource = fWins ? (prev.extentSource || prev.source || 'unknown') : (extentSourceVal || f0.source || 'unknown');
-      best.extentConfidence = fWins ? Number(prev.extentConfidence ?? prev.confidence ?? 0) : Number(extentConfidenceVal ?? confidence ?? 0);
-      best.extentInherited = true;
-    } else if ((best.size != null || best.end != null) && !best.extentSource) {
-      best.extentSource = best.source || 'unknown';
-      best.extentConfidence = Number(best.confidence ?? 0);
-    }
-    const prevSrcs = prev.sources;
-    const fSrcs = f0.sources;
-    if (!prevSrcs && !fSrcs) {
-      best.sources = prev.source === f0.source ? [prev.source] : [prev.source, f0.source];
     } else {
-      const mergedSrcs = [];
-      if (prevSrcs) {
-        for (const s of prevSrcs) {
-          if (!mergedSrcs.includes(s)) mergedSrcs.push(s);
+      mergedSrcs.push(prev.source);
+    }
+    if (fSrcs) {
+      for (const s of fSrcs) {
+        if (!mergedSrcs.includes(s)) mergedSrcs.push(s);
+      }
+    } else if (!mergedSrcs.includes(f0.source)) {
+      mergedSrcs.push(f0.source);
+    }
+    best.sources = mergedSrcs;
+  }
+  const prevExConf = prev.exactFunctionStartConfidence;
+  const prevExOk = Number.isFinite(prevExConf);
+  const fExOk = Number.isFinite(exactFunctionStartConfidence);
+  best.exactFunctionStartConfidence = prevExOk && fExOk
+    ? (prevExConf >= exactFunctionStartConfidence ? prevExConf : exactFunctionStartConfidence)
+    : (prevExOk ? prevExConf : (fExOk ? exactFunctionStartConfidence : null));
+  // Exactness authority and its confidence must come from the SAME evidence
+  // record: adopting the exact marker of one seed while inflating the merged
+  // confidence with an unrelated seed's score would synthesize
+  // exactFunctionStart+high-confidence evidence that neither input carried
+  // (#5950).
+  const prevExact = !!prev.exactFunctionStart;
+  const curExact = !!f0.exactFunctionStart;
+  if (prevExact && curExact) {
+    // Both records carry the exact marker: their confidences agree in kind.
+    best.exactFunctionStart = true;
+    best.confidence = Math.max(prev.confidence || 0, confidence || 0);
+  } else if (prevExact) {
+    best.exactFunctionStart = true;
+    best.confidence = prev.confidence || 0;
+  } else if (curExact) {
+    best.exactFunctionStart = true;
+    best.confidence = confidence || 0;
+  } else {
+    best.exactFunctionStart = false;
+    best.confidence = Math.max(prev.confidence || 0, confidence || 0);
+  }
+  return best;
+}
+
+export function mergeFunctionSeeds(input, context = {}) {
+  const consumeOwned = context?._consumeOwnedSeeds === true;
+  let out;
+
+  // Fast path: when input is an array of >= 64 BigInt-addressed seeds partitioned
+  // into <= MAX_SORTED_RUNS non-decreasing runs (e.g. Mach-O/ELF/PE parser output),
+  // perform a stable K-way merge directly into sorted `out` without Map hashing,
+  // HeapNumber conversion, or a post-merge sort.
+  let useRunMerge = Array.isArray(input) && input.length >= 64;
+  let runStarts = null;
+  let runEnds = null;
+  let runCount = 0;
+  let maxRunLen = 0;
+  if (useRunMerge) {
+    runStarts = new Int32Array(MAX_SORTED_RUNS);
+    runEnds = new Int32Array(MAX_SORTED_RUNS);
+    let prevA = null;
+    runStarts[0] = 0;
+    runCount = 1;
+    for (let i = 0; i < input.length; i++) {
+      const f0 = input[i];
+      if (f0 == null || typeof f0.address !== 'bigint') {
+        useRunMerge = false;
+        break;
+      }
+      const a = f0.address;
+      if (prevA !== null && a < prevA) {
+        const rLen = i - runStarts[runCount - 1];
+        if (rLen > maxRunLen) maxRunLen = rLen;
+        runEnds[runCount - 1] = i;
+        if (runCount >= MAX_SORTED_RUNS) {
+          useRunMerge = false;
+          break;
+        }
+        runStarts[runCount] = i;
+        runCount++;
+      }
+      prevA = a;
+    }
+    if (useRunMerge) {
+      const rLen = input.length - runStarts[runCount - 1];
+      if (rLen > maxRunLen) maxRunLen = rLen;
+      runEnds[runCount - 1] = input.length;
+    }
+  }
+
+  if (useRunMerge) {
+    out = new Array(maxRunLen);
+    let outIdx = 0;
+    let activeCount = runCount;
+    const rCur = new Int32Array(activeCount);
+    const rEnd = new Int32Array(activeCount);
+    const rAddr = new Array(activeCount);
+    for (let r = 0; r < activeCount; r++) {
+      rCur[r] = runStarts[r];
+      rEnd[r] = runEnds[r];
+      rAddr[r] = input[runStarts[r]].address;
+    }
+    let lastOut = null;
+    let lastAddr = null;
+    while (activeCount > 0) {
+      let bestR = 0;
+      if (activeCount === 2) {
+        if (rAddr[1] < rAddr[0]) bestR = 1;
+      } else if (activeCount > 2) {
+        let bestAddr = rAddr[0];
+        for (let r = 1; r < activeCount; r++) {
+          if (rAddr[r] < bestAddr) {
+            bestAddr = rAddr[r];
+            bestR = r;
+          }
+        }
+      }
+      const idx = rCur[bestR];
+      const f0 = input[idx];
+      const address = rAddr[bestR];
+      const nextIdx = idx + 1;
+      if (nextIdx < rEnd[bestR]) {
+        rCur[bestR] = nextIdx;
+        rAddr[bestR] = input[nextIdx].address;
+      } else {
+        activeCount--;
+        for (let r = bestR; r < activeCount; r++) {
+          rCur[r] = rCur[r + 1];
+          rEnd[r] = rEnd[r + 1];
+          rAddr[r] = rAddr[r + 1];
+        }
+      }
+
+      // Ultra-fast path for owned seeds already normalized by functionSeed()
+      if (
+        consumeOwned
+        && f0.size === null
+        && f0.end === null
+        && f0.loaderEntryContracts === EMPTY_LOADER_ENTRY_CONTRACTS
+        && f0.analysisWindow === null
+        && f0.extentConfidence === null
+      ) {
+        const rawConf = f0.confidence;
+        const rawExactConf = f0.exactFunctionStartConfidence;
+        if (
+          typeof rawConf === 'number' && rawConf > 0 && rawConf <= 1
+          && typeof rawExactConf === 'number' && rawExactConf > 0 && rawExactConf <= 1
+        ) {
+          if (lastOut === null || lastAddr !== address) {
+            out[outIdx++] = f0;
+            lastOut = f0;
+            lastAddr = address;
+            continue;
+          }
+          // Fast duplicate merge when incoming seed loses rank/confidence and adds only source
+          const prevRank = SEED_SOURCE_RANK[lastOut.source] || 0;
+          const curRank = SEED_SOURCE_RANK[f0.source] || 0;
+          if (
+            !(curRank > prevRank || (curRank === prevRank && rawConf > (lastOut.confidence || 0)))
+            && !f0.name
+            && !f0.functionStartEvidence
+            && !f0.callingConvention
+            && !f0.abiMetadata
+            && !f0.arch
+            && !lastOut.exactFunctionStart
+            && !f0.exactFunctionStart
+            && lastOut.sources == null
+            && f0.sources == null
+            && lastOut.loaderEntryContracts === EMPTY_LOADER_ENTRY_CONTRACTS
+            && lastOut.analysisWindow === null
+          ) {
+            lastOut.sources = lastOut.source === f0.source ? [lastOut.source] : [lastOut.source, f0.source];
+            const prevExConf = lastOut.exactFunctionStartConfidence;
+            if (typeof prevExConf === 'number' && Number.isFinite(prevExConf)) {
+              if (rawExactConf > prevExConf) lastOut.exactFunctionStartConfidence = rawExactConf;
+            } else {
+              lastOut.exactFunctionStartConfidence = rawExactConf;
+            }
+            lastOut.exactFunctionStart = false;
+            if (rawConf > (lastOut.confidence || 0)) lastOut.confidence = rawConf;
+            continue;
+          }
+          const best = mergeDuplicateSeed(
+            lastOut, f0, address, null, null, rawConf, rawExactConf,
+            EMPTY_LOADER_ENTRY_CONTRACTS, null, null, f0.extentSource, true,
+          );
+          if (best !== lastOut) {
+            out[outIdx - 1] = best;
+            lastOut = best;
+          }
+          continue;
+        }
+      }
+
+      const rawSize = f0.size;
+      const size = rawSize == null ? null : (typeof rawSize === 'bigint' ? rawSize : strictBigIntOrNull(rawSize));
+      const rawEnd = f0.end;
+      const end = rawEnd == null ? null : (typeof rawEnd === 'bigint' ? rawEnd : strictBigIntOrNull(rawEnd));
+      if ((rawSize != null && size === null) || (rawEnd != null && end === null)) continue;
+      const rawConf = f0.confidence;
+      const confidence = (typeof rawConf === 'number' && rawConf > 0 && rawConf <= 1)
+        ? rawConf
+        : finiteConfidence(rawConf, 0.5);
+      const rawExactConf = f0.exactFunctionStartConfidence;
+      const exactFunctionStartConfidence = rawExactConf != null
+        ? ((typeof rawExactConf === 'number' && rawExactConf > 0 && rawExactConf <= 1) ? rawExactConf : finiteConfidence(rawExactConf, 0))
+        : ((f0.exactFunctionStart === true || (!Array.isArray(f0.sources) && EXACT_FUNCTION_START_SOURCES[f0.source] === true)) ? confidence : null);
+      const rawContracts = f0.loaderEntryContracts ?? f0.loaderEntryContract;
+      const loaderEntryContracts = (rawContracts === EMPTY_LOADER_ENTRY_CONTRACTS || rawContracts == null || (Array.isArray(rawContracts) && rawContracts.length === 0))
+        ? EMPTY_LOADER_ENTRY_CONTRACTS
+        : normalizedLoaderEntryContracts(
+          rawContracts,
+          [f0.source, ...(Array.isArray(f0.sources) ? f0.sources : [])],
+        );
+      const analysisWindow = (f0.analysisWindow != null && loaderEntryContracts.length > 0)
+        ? normalizedLoaderAnalysisWindow(f0.analysisWindow, address, loaderEntryContracts)
+        : null;
+      const hasExtent = size !== null || end !== null;
+      const rawExtConf = f0.extentConfidence;
+      const extentConfidenceVal = rawExtConf == null
+        ? (hasExtent ? Number(confidence ?? 0) : null)
+        : ((typeof rawExtConf === 'number' && rawExtConf > 0 && rawExtConf <= 1) ? rawExtConf : finiteConfidence(rawExtConf, 0.5));
+      const extentSourceVal = hasExtent ? (f0.extentSource || f0.source || 'unknown') : f0.extentSource;
+
+      if (lastOut !== null && lastAddr === address) {
+        const best = mergeDuplicateSeed(
+          lastOut, f0, address, size, end, confidence, exactFunctionStartConfidence,
+          loaderEntryContracts, analysisWindow, extentConfidenceVal, extentSourceVal, consumeOwned,
+        );
+        if (best !== lastOut) {
+          out[outIdx - 1] = best;
+          lastOut = best;
         }
       } else {
-        mergedSrcs.push(prev.source);
+        const f = finalizeNewSeed(
+          f0, address, size, end, confidence, exactFunctionStartConfidence,
+          loaderEntryContracts, analysisWindow, extentConfidenceVal, extentSourceVal, consumeOwned,
+        );
+        out[outIdx++] = f;
+        lastOut = f;
+        lastAddr = address;
       }
-      if (fSrcs) {
-        for (const s of fSrcs) {
-          if (!mergedSrcs.includes(s)) mergedSrcs.push(s);
-        }
-      } else if (!mergedSrcs.includes(f0.source)) {
-        mergedSrcs.push(f0.source);
+    }
+    if (out.length !== outIdx) out.length = outIdx;
+  } else {
+    const m = new Map();
+    for (const f0 of input || []) {
+      if (f0 == null || f0.address == null) continue;
+      const address = typeof f0.address === 'bigint' ? f0.address : strictBigIntOrNull(f0.address);
+      if (address === null) continue;
+      const rawSize = f0.size;
+      const size = rawSize == null ? null : (typeof rawSize === 'bigint' ? rawSize : strictBigIntOrNull(rawSize));
+      const rawEnd = f0.end;
+      const end = rawEnd == null ? null : (typeof rawEnd === 'bigint' ? rawEnd : strictBigIntOrNull(rawEnd));
+      // Raw providers may use exact numbers or numeric strings, but structured,
+      // fractional, unsafe, and malformed extents are not promoted through
+      // BigInt() coercion. Drop that seed at the canonical boundary (#5891).
+      if ((rawSize != null && size === null) || (rawEnd != null && end === null)) continue;
+      const rawConf = f0.confidence;
+      const confidence = (typeof rawConf === 'number' && rawConf > 0 && rawConf <= 1)
+        ? rawConf
+        : finiteConfidence(rawConf, 0.5);
+      const rawExactConf = f0.exactFunctionStartConfidence;
+      const exactFunctionStartConfidence = rawExactConf != null
+        ? ((typeof rawExactConf === 'number' && rawExactConf > 0 && rawExactConf <= 1) ? rawExactConf : finiteConfidence(rawExactConf, 0))
+        : ((f0.exactFunctionStart === true || (!Array.isArray(f0.sources) && EXACT_FUNCTION_START_SOURCES[f0.source] === true)) ? confidence : null);
+      const rawContracts = f0.loaderEntryContracts ?? f0.loaderEntryContract;
+      const loaderEntryContracts = (rawContracts === EMPTY_LOADER_ENTRY_CONTRACTS || rawContracts == null || (Array.isArray(rawContracts) && rawContracts.length === 0))
+        ? EMPTY_LOADER_ENTRY_CONTRACTS
+        : normalizedLoaderEntryContracts(
+          rawContracts,
+          [f0.source, ...(Array.isArray(f0.sources) ? f0.sources : [])],
+        );
+      const analysisWindow = (f0.analysisWindow != null && loaderEntryContracts.length > 0)
+        ? normalizedLoaderAnalysisWindow(f0.analysisWindow, address, loaderEntryContracts)
+        : null;
+      // Safe-integer Number key avoids V8 BigInt Map hashing overhead on 100k+ seeds (exact 1:1 with BigInt).
+      const k = (address >= 0n && address <= MAX_SAFE_BIGINT) ? Number(address) : address;
+      const prev = m.get(k);
+      const hasExtent = size !== null || end !== null;
+      const rawExtConf = f0.extentConfidence;
+      const extentConfidenceVal = rawExtConf == null
+        ? (hasExtent ? Number(confidence ?? 0) : null)
+        : ((typeof rawExtConf === 'number' && rawExtConf > 0 && rawExtConf <= 1) ? rawExtConf : finiteConfidence(rawExtConf, 0.5));
+      const extentSourceVal = hasExtent ? (f0.extentSource || f0.source || 'unknown') : f0.extentSource;
+      if (!prev) {
+        m.set(k, finalizeNewSeed(
+          f0, address, size, end, confidence, exactFunctionStartConfidence,
+          loaderEntryContracts, analysisWindow, extentConfidenceVal, extentSourceVal, consumeOwned,
+        ));
+        continue;
       }
-      best.sources = mergedSrcs;
+      const best = mergeDuplicateSeed(
+        prev, f0, address, size, end, confidence, exactFunctionStartConfidence,
+        loaderEntryContracts, analysisWindow, extentConfidenceVal, extentSourceVal, consumeOwned,
+      );
+      if (best !== prev) m.set(k, best);
     }
-    const prevExConf = prev.exactFunctionStartConfidence;
-    const prevExOk = Number.isFinite(prevExConf);
-    const fExOk = Number.isFinite(exactFunctionStartConfidence);
-    best.exactFunctionStartConfidence = prevExOk && fExOk
-      ? (prevExConf >= exactFunctionStartConfidence ? prevExConf : exactFunctionStartConfidence)
-      : (prevExOk ? prevExConf : (fExOk ? exactFunctionStartConfidence : null));
-    // Exactness authority and its confidence must come from the SAME evidence
-    // record: adopting the exact marker of one seed while inflating the merged
-    // confidence with an unrelated seed's score would synthesize
-    // exactFunctionStart+high-confidence evidence that neither input carried
-    // (#5950).
-    const prevExact = !!prev.exactFunctionStart;
-    const curExact = !!f0.exactFunctionStart;
-    if (prevExact && curExact) {
-      // Both records carry the exact marker: their confidences agree in kind.
-      best.exactFunctionStart = true;
-      best.confidence = Math.max(prev.confidence || 0, confidence || 0);
-    } else if (prevExact) {
-      best.exactFunctionStart = true;
-      best.confidence = prev.confidence || 0;
-    } else if (curExact) {
-      best.exactFunctionStart = true;
-      best.confidence = confidence || 0;
-    } else {
-      best.exactFunctionStart = false;
-      best.confidence = Math.max(prev.confidence || 0, confidence || 0);
+    out = new Array(m.size);
+    let outIdx = 0;
+    let alreadySorted = true;
+    let prevAddr = null;
+    for (const val of m.values()) {
+      if (prevAddr !== null && val.address < prevAddr) alreadySorted = false;
+      prevAddr = val.address;
+      out[outIdx++] = val;
     }
-    if (fWins) m.set(k, best);
+    if (!alreadySorted) {
+      out.sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
+    }
   }
-  const out = new Array(m.size);
-  let outIdx = 0;
-  let alreadySorted = true;
-  let prevAddr = null;
-  for (const val of m.values()) {
-    if (prevAddr !== null && val.address < prevAddr) alreadySorted = false;
-    prevAddr = val.address;
-    out[outIdx++] = val;
-  }
-  if (!alreadySorted) {
-    out.sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
-  }
+
   const regions = [...(context.sections || []), ...(context.segments || [])]
     .filter((r) => r && r.address != null && r.size != null && BigInt(r.size) > 0n && r.perms?.execute)
     .sort((a,b) => BigInt(a.size) < BigInt(b.size) ? -1 : BigInt(a.size) > BigInt(b.size) ? 1 : 0);
@@ -1721,37 +1980,50 @@ export function mergeFunctionSeeds(input, context = {}) {
   let cachedRegionVal = null;
   let cachedEndRegion = null;
   let cachedEndVal = 0n;
-  for (let i = 0; i < out.length; i++) {
+  let cachedFnStartsIdx = -1;
+  let cachedFnStartsVal = false;
+  const outLen = out.length;
+  for (let i = 0; i < outLen; i++) {
     const f = out[i];
     if (f.end == null && f.size != null) f.end = f.address + f.size;
     if (f.size == null && f.end != null && f.end > f.address) f.size = f.end - f.address;
-    if (f.size == null && i + 1 < out.length && out[i + 1].address > f.address) {
+    if (f.size == null && i + 1 < outLen) {
       const next = out[i + 1];
-      const provenFunctionStarts = hasSeedSource(f, 'function_starts') && hasSeedSource(next, 'function_starts');
-      const delta = next.address - f.address;
-      let currentRegion = null;
-      let sameCanonicalRegion = true;
-      if (hasRegions) {
-        currentRegion = cachedRegionIdx === i ? cachedRegionVal : regionFor(f.address);
-        const nextRegion = regionFor(next.address);
-        cachedRegionIdx = i + 1;
-        cachedRegionVal = nextRegion;
-        sameCanonicalRegion = currentRegion != null && currentRegion === nextRegion;
-      }
-      let withinRegionEnd = true;
-      if (currentRegion) {
-        if (currentRegion !== cachedEndRegion) {
-          cachedEndRegion = currentRegion;
-          cachedEndVal = (typeof currentRegion.address === 'bigint' ? currentRegion.address : BigInt(currentRegion.address))
-            + (typeof currentRegion.size === 'bigint' ? currentRegion.size : BigInt(currentRegion.size));
+      if (next.address > f.address) {
+        const curFnStarts = cachedFnStartsIdx === i ? cachedFnStartsVal : hasSeedSource(f, 'function_starts');
+        const nextFnStarts = hasSeedSource(next, 'function_starts');
+        cachedFnStartsIdx = i + 1;
+        cachedFnStartsVal = nextFnStarts;
+        if (curFnStarts && nextFnStarts) {
+          const delta = next.address - f.address;
+          if (delta <= 0x1000000n) {
+            let currentRegion = null;
+            let sameCanonicalRegion = true;
+            if (hasRegions) {
+              currentRegion = cachedRegionIdx === i ? cachedRegionVal : regionFor(f.address);
+              const nextRegion = regionFor(next.address);
+              cachedRegionIdx = i + 1;
+              cachedRegionVal = nextRegion;
+              sameCanonicalRegion = currentRegion != null && currentRegion === nextRegion;
+            }
+            let withinRegionEnd = true;
+            if (currentRegion) {
+              if (currentRegion !== cachedEndRegion) {
+                cachedEndRegion = currentRegion;
+                cachedEndVal = (typeof currentRegion.address === 'bigint' ? currentRegion.address : BigInt(currentRegion.address))
+                  + (typeof currentRegion.size === 'bigint' ? currentRegion.size : BigInt(currentRegion.size));
+              }
+              withinRegionEnd = next.address <= cachedEndVal;
+            }
+            if (sameCanonicalRegion && withinRegionEnd) {
+              f.size = delta; f.end = next.address;
+              f.extentInferred = true;
+              const fc = f.confidence;
+              f.extentConfidence = typeof fc === 'number' ? (fc < 0.35 ? fc : 0.35) : Math.min(0.35, Number(fc ?? 0.35));
+              f.extentSource = 'next-function-start';
+            }
+          }
         }
-        withinRegionEnd = next.address <= cachedEndVal;
-      }
-      if (provenFunctionStarts && sameCanonicalRegion && withinRegionEnd && delta <= 0x1000000n) {
-        f.size = delta; f.end = next.address;
-        f.extentInferred = true;
-        f.extentConfidence = Math.min(0.35, Number(f.confidence ?? 0.35));
-        f.extentSource = 'next-function-start';
       }
     }
   }

@@ -13,7 +13,9 @@ const VERDICT_TEXT = {
 
 function toBig(value) {
   if (typeof value === 'bigint') return value;
-  try { return value == null ? null : BigInt(value); } catch { return null; }
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  try { return BigInt(value); } catch { return null; }
 }
 const hex = (value) => {
   const big = toBig(value);
@@ -37,7 +39,17 @@ function nameAt(app, addr) {
 function reasonText(reason) {
   if (reason == null) return '';
   if (typeof reason === 'string') return reason;
-  return String(reason.label || reason.text || reason.detail || reason.kind || reason.code || '');
+  if (typeof reason.label === 'string' && reason.label) return reason.label;
+  if (typeof reason.text === 'string' && reason.text) return reason.text;
+  if (typeof reason.detail === 'string' && reason.detail) return reason.detail;
+  if (reason.detail && typeof reason.detail === 'object') {
+    const d = reason.detail;
+    const concrete = d.text || d.string || d.name || d.field || d.fromName || d.toName || d.vendor || d.algo || '';
+    const base = String(reason.code || reason.kind || '');
+    if (concrete && base) return `${base}: ${concrete}`;
+    if (concrete) return String(concrete);
+  }
+  return String(reason.kind || reason.code || '');
 }
 
 function targetOf(app, pin) {
@@ -118,7 +130,7 @@ export function collectReport(app, { now = new Date() } = {}) {
       name: String(info.name || info.fileName || ''),
       format: String(info.format || info.formatName || slice?.info?.format || ''),
       architecture: String(app?.store?.get?.('architecture') || slice?.capability?.architecture || ''),
-      size: info.size != null ? Number(info.size) : null,
+      size: info.size != null && Number.isFinite(Number(info.size)) ? Number(info.size) : null,
     },
     generatedAt: now.toISOString(),
     findings: collectFindings(app),
@@ -142,7 +154,8 @@ export function reportMarkdown(model, { ja = true } = {}) {
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');
     for (const f of model.findings) {
       const target = f.target.addr != null ? `${md(f.target.label)} (\`${hex(f.target.addr)}\`)` : md(f.target.label);
-      out.push(`| ${md(f.goal)} | ${target} | ${L(...VERDICT_TEXT[f.verdict], ja)} | ${f.reasons.map(md).join(' / ')} |`);
+      const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
+      out.push(`| ${md(f.goal)} | ${target} | ${L(...verdictPair, ja)} | ${f.reasons.map(md).join(' / ')} |`);
     }
   }
   if (model.functions.length) {
@@ -174,7 +187,10 @@ export function reportHtml(model, { ja = true } = {}) {
   parts.push(`<p class="meta">${esc([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}${model.file.size != null ? ` · ${esc(model.file.size.toLocaleString())} bytes` : ''} · ${esc(model.generatedAt)}</p>`);
   if (model.findings.length) {
     parts.push(`<h2>${esc(L('調べた結果', 'Findings', ja))}</h2>`);
-    parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...VERDICT_TEXT[f.verdict], ja))}</span></td><td>${f.reasons.map(esc).join('<br>')}</td></tr>`)));
+    parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => {
+      const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
+      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...verdictPair, ja))}</span></td><td>${f.reasons.map(esc).join('<br>')}</td></tr>`;
+    })));
   }
   if (model.functions.length) {
     parts.push(`<h2>${esc(L('名前とメモ', 'Names and notes', ja))}</h2>`);

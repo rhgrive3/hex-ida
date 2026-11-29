@@ -1134,6 +1134,34 @@ export function createHexSigAutoScanner({
                         sessionPreferWasm = false;
                       }
 
+                      // Re-evaluate WASM prologue-only matches (HEX_SIG_MATCH_PROLOGUE, status === 1)
+                      // through the JS path only when the matched entry has no tail-CRC16 contract
+                      // (!(matchedEntry?.tailLen > 0)), preserving strict tail-CRC16 enforcement for
+                      // tailLen > 0 entries while restoring JS/WASM parity for tailLen === 0 built-in signatures.
+                      if (
+                        res
+                        && res.engine === 'wasm'
+                        && res.verdict === HEXSIG_VERDICT.VENDOR_FOLD_ONLY
+                        && res.wasmResult?.status === 1
+                      ) {
+                        const matchedEntry = (
+                          typeof res.entryIndex === 'number'
+                          && res.entryIndex >= 0
+                          && Array.isArray(hexSigIndex.entries)
+                        )
+                          ? hexSigIndex.entries[res.entryIndex]
+                          : null;
+                        if (!(matchedEntry?.tailLen > 0)) {
+                          const jsRes = hexSigIndex.match(query, {
+                            ...baseMatchOpts,
+                            preferWasm: false,
+                          });
+                          if (jsRes) {
+                            res = jsRes;
+                          }
+                        }
+                      }
+
                       // Promote high-confidence WASM prologue-only matches (VENDOR_FOLD_ONLY) to AUTO_NAME
                       // when corroborated by a string or constant anchor (e.g., tailLen=0 entries after callgraph/xref pass).
                       if (

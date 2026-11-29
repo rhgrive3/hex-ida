@@ -1,0 +1,287 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { showPatchEditor, showNotes } from '../js/tools-base.js';
+import { closeAllSheets } from '../js/ui.js';
+import { PatchSet } from '../js/patch.js';
+
+function installMiniDom() {
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    CustomEvent: globalThis.CustomEvent,
+  };
+
+  class ClassList {
+    constructor() { this.set = new Set(); }
+    add(...xs) { for (const x of xs) if (x) this.set.add(x); }
+    remove(...xs) { for (const x of xs) this.set.delete(x); }
+    contains(x) { return this.set.has(x); }
+    toggle(x, force) {
+      const next = force === undefined ? !this.set.has(x) : !!force;
+      if (next) this.set.add(x); else this.set.delete(x);
+      return next;
+    }
+  }
+
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.nodeType = 1;
+      this.id = '';
+      this._className = '';
+      this.classList = new ClassList();
+      this.dataset = {};
+      this.style = {};
+      this.attributes = new Map();
+      this.children = [];
+      this.parentNode = null;
+      this._text = '';
+      this.value = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.tabIndex = 0;
+      this._listeners = new Map();
+    }
+    get className() { return [...this.classList.set].join(' '); }
+    set className(v) {
+      this.classList = new ClassList();
+      for (const part of String(v || '').split(/\s+/).filter(Boolean)) this.classList.add(part);
+    }
+    get childNodes() { return this.children; }
+    get childElementCount() { return this.children.length; }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.documentElement || cur === doc.body) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this._text + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this._text = v == null ? '' : String(v);
+      this.children.length = 0;
+    }
+    setAttribute(k, v) { this.attributes.set(String(k), String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(String(k)); }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+    appendChild(n) { this.append(n); return n; }
+    replaceChildren(...nodes) {
+      for (const c of this.children) c.parentNode = null;
+      this.children.length = 0;
+      this.append(...nodes);
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    addEventListener(type, fn) {
+      let arr = this._listeners.get(type);
+      if (!arr) { arr = []; this._listeners.set(type, arr); }
+      arr.push(fn);
+    }
+    removeEventListener(type, fn) {
+      const arr = this._listeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+    click() {
+      for (const fn of [...(this._listeners.get('click') || [])]) {
+        fn({ type: 'click', target: this, currentTarget: this, stopPropagation() {}, preventDefault() {} });
+      }
+    }
+    focus() {}
+    select() {}
+    closest() { return null; }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const matches = (el) => {
+        if (sel === '.sheet') return el.classList.contains('sheet');
+        if (sel === 'button') return el.tagName === 'BUTTON';
+        if (sel === 'textarea') return el.tagName === 'TEXTAREA';
+        if (sel === 'input') return el.tagName === 'INPUT';
+        return false;
+      };
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (matches(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const root = new MiniEl('html');
+  root.lang = 'ja';
+  const body = new MiniEl('body');
+  const overlays = new MiniEl('div');
+  overlays.id = 'overlays';
+  body.append(overlays);
+  root.append(body);
+
+  const doc = {
+    documentElement: root,
+    body,
+    activeElement: null,
+    createElement: (tag) => new MiniEl(tag),
+    getElementById: (id) => (id === 'overlays' ? overlays : null),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+  };
+
+  globalThis.document = doc;
+  globalThis.window = { innerWidth: 1024, innerHeight: 768, addEventListener() {}, removeEventListener() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  if (typeof globalThis.CustomEvent !== 'function') {
+    globalThis.CustomEvent = class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+  }
+
+  return {
+    overlays,
+    restore() {
+      closeAllSheets();
+      globalThis.document = prev.document;
+      globalThis.window = prev.window;
+      globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+      globalThis.CustomEvent = prev.CustomEvent;
+    },
+  };
+}
+
+let env = null;
+afterEach(() => {
+  if (env) {
+    env.restore();
+    env = null;
+  }
+});
+
+describe('fe-sweep-r3-track-04: tools-base regressions', () => {
+  it('R3-T4-01: showPatchEditor normalizes string/number addr to BigInt without BigInt-mix TypeError or malformed addrHex', async () => {
+    env = installMiniDom();
+    const region = { id: 0, vmAddr: 0x100004000n, size: 0x100n, fileOffset: 0x4000n, exec: true };
+    const app = {
+      backend: { gen: 1 },
+      store: {
+        get(k) {
+          if (k === 'architecture') return 'ARM64';
+          if (k === 'sliceIndex') return 0;
+          if (k === 'file') return { size: 0x10000 };
+          return null;
+        },
+        set() {},
+      },
+      codeRegion: () => region,
+      executableRegionFor: () => region,
+      patches: new PatchSet(),
+      symbols: {
+        functionAt: () => ({ start: 0x100004000n, end: 0x100004040n }),
+      },
+    };
+
+    // Hex string address must render cleanly without throwing TypeError
+    await assert.doesNotReject(() =>
+      showPatchEditor(app, '0x100004000', { mnemonic: 'ret', operands: '', address: 0x100004000n }),
+    );
+    const sheetTextStr = env.overlays.querySelector('.sheet').textContent;
+    assert.ok(sheetTextStr.includes('0x100004000'), 'expected normalized hex address');
+    assert.equal(sheetTextStr.includes('0x0X'), false, 'must not emit malformed 0x0X prefix');
+    assert.ok(sheetTextStr.includes('よく使う書き換え'), 'expected suggestions section to render');
+
+    closeAllSheets();
+
+    // Numeric address must also render cleanly
+    await assert.doesNotReject(() =>
+      showPatchEditor(app, 0x100004000, { mnemonic: 'nop', operands: '', address: 0x100004000n }),
+    );
+    const sheetTextNum = env.overlays.querySelector('.sheet').textContent;
+    assert.ok(sheetTextNum.includes('0x100004000'));
+    assert.ok(sheetTextNum.includes('よく使う書き換え'));
+
+    closeAllSheets();
+
+    // Invalid address must show a clean note instead of throwing
+    await assert.doesNotReject(() => showPatchEditor(app, 'not-an-addr'));
+    const sheetTextBad = env.overlays.querySelector('.sheet').textContent;
+    assert.ok(sheetTextBad.includes('アドレスが不正です'));
+  });
+
+  it('R3-T4-02: importing notes in showNotes closes only the child sheet and keeps the parent Notes sheet open', async () => {
+    env = installMiniDom();
+    const names = new Map();
+    const comments = new Map();
+    const app = {
+      notes: {
+        dirty: false,
+        lastMutationSaved: true,
+        comments,
+        nameEntries: () => [...names.entries()].map(([k, name]) => ({ addr: BigInt(k), name })),
+        commentCount: () => comments.size,
+        fromJSON: (raw) => {
+          const parsed = JSON.parse(raw);
+          for (const [k, v] of Object.entries(parsed.names || {})) names.set(k, v);
+          return Object.keys(parsed.names || {}).length;
+        },
+        subscribe: () => () => {},
+      },
+      symbols: { rename() {}, renameMany() {} },
+      viewer: { setSymbols() {} },
+      updateChrome() {},
+    };
+
+    showNotes(app);
+    const notesSheet = env.overlays.querySelector('.sheet');
+    assert.ok(notesSheet, 'parent Notes sheet should be mounted');
+
+    const importBtn = notesSheet.querySelectorAll('button').find((b) => b.textContent === '読み込む');
+    assert.ok(importBtn, 'expected Import button');
+    importBtn.click();
+
+    const sheetsAfterOpen = env.overlays.querySelectorAll('.sheet');
+    assert.equal(sheetsAfterOpen.length, 2, 'child Import sheet should be stacked over parent');
+    const childSheet = sheetsAfterOpen[1];
+    const ta = childSheet.querySelector('textarea');
+    ta.value = JSON.stringify({ names: { '4096': 'imported_fn' } });
+
+    const submitBtn = childSheet.querySelectorAll('button').find((b) => b.textContent === '取り込む');
+    assert.ok(submitBtn, 'expected Submit button on child Import sheet');
+    submitBtn.click();
+
+    // Wait past setTimeout(0) used by Sheet.prototype.close()
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const remainingSheets = env.overlays.querySelectorAll('.sheet');
+    assert.equal(remainingSheets.length, 1, 'parent Notes sheet must remain open after import');
+    assert.equal(remainingSheets[0], notesSheet, 'remaining sheet must be the parent Notes sheet');
+    assert.equal(notesSheet.classList.contains('parked'), false, 'parent Notes sheet must be unparked and visible');
+    assert.ok(notesSheet.textContent.includes('imported_fn'), 'parent Notes sheet must show imported entry');
+  });
+});

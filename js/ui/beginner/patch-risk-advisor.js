@@ -74,7 +74,7 @@ export const ARM64E_PAC_MNEMONICS = Object.freeze({
 
 const SYSCALL_MNEMONICS = new Set(['svc', 'syscall']);
 const INDIRECT_BRANCH_MNEMONICS = new Set(['br', 'blr']);
-const ATOMIC_RMW_RE = /^(?:ldxr|stxr|ldaxr|stlxr|ldxp|stxp|ldaxp|stlxp|cas(?:a|al|l)?[bh]?|ldadd(?:a|al|l)?[bh]?|ldclr(?:a|al|l)?[bh]?|ldeor(?:a|al|l)?[bh]?|ldset(?:a|al|l)?[bh]?|swp(?:a|al|l)?[bh]?|cmpxchg|xchg)$/;
+const ATOMIC_RMW_RE = /^(?:ldxr|stxr|ldaxr|stlxr|ldxp|stxp|ldaxp|stlxp|cas(?:a|al|l)?[bh]?|ldadd(?:a|al|l)?[bh]?|ldclr(?:a|al|l)?[bh]?|ldeor(?:a|al|l)?[bh]?|ldset(?:a|al|l)?[bh]?|swp(?:a|al|l)?[bh]?|cmpxchg|xchg|lock)$/;
 
 const OBF_TAG_RE = /(?:obfuscated|high_entropy|cff|mba|vm_protect|packed)/i;
 const CFF_TAG_RE = /\bcff\b|control_flow_flat/i;

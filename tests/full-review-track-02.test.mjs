@@ -524,7 +524,7 @@ test('T2-M6: class-tree.js resets focused folder view on clear button and empty 
   const clearBlock = src.slice(clearIdx, clearIdx + 220);
   assert.equal(clearBlock.includes('if (isFocusedFolderView) resetToRootTree();'), true);
   const inputIdx = src.indexOf("searchInput.addEventListener('input'");
-  const inputBlock = src.slice(inputIdx, inputIdx + 260);
+  const inputBlock = src.slice(inputIdx, inputIdx + 320);
   assert.equal(inputBlock.includes('if (isFocusedFolderView) resetToRootTree();'), true);
 });
 

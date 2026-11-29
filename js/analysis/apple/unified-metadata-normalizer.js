@@ -10,6 +10,8 @@ const HEX_VA_RE = /^0[xX][0-9a-fA-F]+$/;
 const DEC_VA_RE = /^[0-9]+$/;
 const OBJC_METHOD_RE = /^([+-])\[([^\s\]()]+)(?:\([^)]*\))?\s+([^\]]+)\]$/;
 const STRIPPED_NAME_RE = /^(?:sub|FUN|func|fn|loc|unk)_[0-9a-fA-F]+$/;
+const EMPTY_STRINGS = Object.freeze([]);
+const OBJC_NS_PATH = ['ObjC'];
 
 const LANGUAGE_PRIORITY = Object.freeze({
   cpp: 4,
@@ -41,6 +43,11 @@ function toBigIntVa(value) {
 
 function normalizeNonEmptyString(value) {
   if (typeof value !== 'string') return null;
+  const len = value.length;
+  if (len === 0) return null;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first > 32 && first < 127 && last > 32 && last < 127) return value;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
@@ -137,37 +144,573 @@ function makeClassId(language, className) {
   return `${language}:${className}`;
 }
 
-function extractBaseClassNames(raw) {
-  const out = [];
-  const seen = new Set();
-  const pushName = (n) => {
-    const clean = normalizeNonEmptyString(n);
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      out.push(clean);
+function addBaseClassNamesToRec(rec, raw) {
+  if (typeof raw === 'string') {
+    const clean = normalizeNonEmptyString(raw);
+    if (clean) {
+      if (rec.baseSet === null) rec.baseSet = new Set();
+      rec.baseSet.add(clean);
     }
-  };
-  if (Array.isArray(raw)) {
-    for (let i = 0; i < raw.length; i++) {
-      const item = raw[i];
-      if (typeof item === 'string') pushName(item);
-      else if (item && typeof item === 'object') pushName(item.className ?? item.name);
-    }
-  } else if (typeof raw === 'string') {
-    pushName(raw);
+    return;
   }
-  return out;
+  if (!Array.isArray(raw) || raw.length === 0) return;
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    const clean = typeof item === 'string'
+      ? normalizeNonEmptyString(item)
+      : (item && typeof item === 'object' ? normalizeNonEmptyString(item.className ?? item.name) : null);
+    if (clean) {
+      if (rec.baseSet === null) rec.baseSet = new Set();
+      rec.baseSet.add(clean);
+    }
+  }
 }
 
 function extractUniqueSortedStrings(arr) {
-  if (!Array.isArray(arr) || arr.length === 0) return [];
+  if (!Array.isArray(arr) || arr.length === 0) return EMPTY_STRINGS;
+  const len = arr.length;
+  if (len === 1) {
+    const s = normalizeNonEmptyString(arr[0]);
+    return s ? [s] : EMPTY_STRINGS;
+  }
+  if (len === 2) {
+    const a = normalizeNonEmptyString(arr[0]);
+    const b = normalizeNonEmptyString(arr[1]);
+    if (!a) return b ? [b] : EMPTY_STRINGS;
+    if (!b || a === b) return [a];
+    return a < b ? [a, b] : [b, a];
+  }
   const set = new Set();
-  for (let i = 0; i < arr.length; i++) {
+  for (let i = 0; i < len; i++) {
     const s = normalizeNonEmptyString(arr[i]);
     if (s) set.add(s);
   }
+  if (set.size === 0) return EMPTY_STRINGS;
   return Array.from(set).sort(compareStringsCodepoint);
 }
+
+function mergeNormalizedSharedOwners(existingOwners, incomingOwners) {
+  const inLen = incomingOwners.length;
+  if (inLen === 0) return existingOwners;
+  const exLen = existingOwners.length;
+  if (exLen === 0) return incomingOwners;
+  if (exLen === 1 && inLen === 1) {
+    const a = existingOwners[0];
+    const b = incomingOwners[0];
+    if (a === b) return existingOwners;
+    return a < b ? [a, b] : [b, a];
+  }
+  const set = new Set(existingOwners);
+  for (let i = 0; i < inLen; i++) {
+    set.add(incomingOwners[i]);
+  }
+  if (set.size === exLen) return existingOwners;
+  return Array.from(set).sort(compareStringsCodepoint);
+}
+
+function buildUnifiedRefFromRttiFields(va, rawPrimaryOwner, slotIndex, isShared, rawSharedOwners) {
+  const primaryName = normalizeNonEmptyString(rawPrimaryOwner);
+  const sharedOwners = extractUniqueSortedStrings(rawSharedOwners);
+  const normSlot = typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0
+    ? slotIndex
+    : null;
+  if (!primaryName) {
+    if (sharedOwners.length === 0) return undefined;
+    return {
+      fnVa: va,
+      classId: null,
+      className: null,
+      language: 'cpp',
+      methodName: null,
+      slotIndex: normSlot,
+      isShared: true,
+      sharedOwners,
+    };
+  }
+  return {
+    fnVa: va,
+    classId: makeClassId('cpp', primaryName),
+    className: primaryName,
+    language: 'cpp',
+    methodName: null,
+    slotIndex: normSlot,
+    isShared: Boolean(isShared || sharedOwners.length > 1),
+    sharedOwners,
+  };
+}
+
+function convertRttiLinkToUnified(va, link) {
+  if (!link || typeof link !== 'object') return undefined;
+  return buildUnifiedRefFromRttiFields(
+    va,
+    link.primaryOwner,
+    link.slotIndex,
+    link.isShared,
+    link.sharedOwners,
+  );
+}
+
+const mapGet = Map.prototype.get;
+const mapSet = Map.prototype.set;
+
+/**
+ * Memory-efficient Map<bigint, UnifiedMethodRef> backed directly by a
+ * `LazyRttiFunctionMap` without materializing tens of thousands of wrapper
+ * objects up front, while maintaining 100% standard `Map` compatibility.
+ */
+class LazyUnifiedMethodMap extends Map {
+  constructor(backingRttiByFn, backingActiveCount, incompleteBacking) {
+    super();
+    this._backing = backingRttiByFn;
+    this._initialBackingCount = backingActiveCount;
+    this._deleted = null;
+    this._excludedBacking = null;
+    this._incompleteBacking = incompleteBacking;
+  }
+
+  _backingGet(key) {
+    if (!this._backing || this._initialBackingCount === 0 || typeof key !== 'bigint') return undefined;
+    if (this._deleted && this._deleted.has(key)) return undefined;
+    const link = this._backing.get(key);
+    return link ? convertRttiLinkToUnified(key, link) : undefined;
+  }
+
+  _inInitialBacking(key) {
+    if (!this._backing || this._initialBackingCount === 0 || typeof key !== 'bigint') return false;
+    if (!this._backing.has(key)) return false;
+    return convertRttiLinkToUnified(key, this._backing.get(key)) !== undefined;
+  }
+
+  _hasActiveBacking(key) {
+    if (!this._backing || this._initialBackingCount === 0 || typeof key !== 'bigint') return false;
+    if (this._deleted && this._deleted.has(key)) return false;
+    if (super.has(key)) return false;
+    if (!this._backing.has(key)) return false;
+    return convertRttiLinkToUnified(key, this._backing.get(key)) !== undefined;
+  }
+
+  _hasCompleteOwnerAndSlot(va) {
+    if (typeof va !== 'bigint') return false;
+    if (super.has(va)) {
+      const v = super.get(va);
+      return Boolean(
+        v && typeof v === 'object'
+        && typeof v.className === 'string' && v.className.length > 0
+        && typeof v.slotIndex === 'number' && Number.isInteger(v.slotIndex) && v.slotIndex >= 0
+        && !v.isShared,
+      );
+    }
+    if (!this._backing || this._initialBackingCount === 0) return false;
+    if (this._deleted && this._deleted.has(va)) return false;
+    if (!this._backing.has(va)) return false;
+    if (this._incompleteBacking && this._incompleteBacking.has(va)) return false;
+    if (this._incompleteBacking !== undefined) return true;
+    const ref = convertRttiLinkToUnified(va, this._backing.get(va));
+    return Boolean(
+      ref
+      && typeof ref.className === 'string' && ref.className.length > 0
+      && typeof ref.slotIndex === 'number' && Number.isInteger(ref.slotIndex) && ref.slotIndex >= 0
+      && !ref.isShared,
+    );
+  }
+
+  get size() {
+    return super.size + this._initialBackingCount - (this._excludedBacking ? this._excludedBacking.size : 0);
+  }
+
+  has(key) {
+    if (super.has(key)) return true;
+    return this._hasActiveBacking(key);
+  }
+
+  get(key) {
+    const v = super.get(key);
+    if (v !== undefined || super.has(key)) return v;
+    if (!this._backing || this._initialBackingCount === 0 || typeof key !== 'bigint') return undefined;
+    if (this._deleted && this._deleted.has(key)) return undefined;
+    const link = this._backing.get(key);
+    return link ? convertRttiLinkToUnified(key, link) : undefined;
+  }
+
+  set(key, value) {
+    if (this._deleted) this._deleted.delete(key);
+    if (this._inInitialBacking(key)) {
+      if (!this._excludedBacking) this._excludedBacking = new Set();
+      this._excludedBacking.add(key);
+    }
+    return super.set(key, value);
+  }
+
+  delete(key) {
+    const hadSuper = super.delete(key);
+    const inBacking = this._inInitialBacking(key);
+    if (inBacking) {
+      const alreadyDeleted = Boolean(this._deleted && this._deleted.has(key));
+      if (!hadSuper && alreadyDeleted) return false;
+      if (!this._deleted) this._deleted = new Set();
+      this._deleted.add(key);
+      if (!this._excludedBacking) this._excludedBacking = new Set();
+      this._excludedBacking.add(key);
+      return true;
+    }
+    return hadSuper;
+  }
+
+  clear() {
+    super.clear();
+    this._backing = null;
+    this._initialBackingCount = 0;
+    this._deleted = null;
+    this._excludedBacking = null;
+    this._incompleteBacking = null;
+  }
+
+  *keys() {
+    yield* super.keys();
+    if (!this._backing || this._initialBackingCount === 0) return;
+    for (const [va, link] of this._backing.entries()) {
+      if (super.has(va)) continue;
+      if (this._deleted && this._deleted.has(va)) continue;
+      if (convertRttiLinkToUnified(va, link) !== undefined) {
+        yield va;
+      }
+    }
+  }
+
+  *values() {
+    yield* super.values();
+    if (!this._backing || this._initialBackingCount === 0) return;
+    for (const [va, link] of this._backing.entries()) {
+      if (super.has(va)) continue;
+      if (this._deleted && this._deleted.has(va)) continue;
+      const ref = convertRttiLinkToUnified(va, link);
+      if (ref !== undefined) yield ref;
+    }
+  }
+
+  *entries() {
+    yield* super.entries();
+    if (!this._backing || this._initialBackingCount === 0) return;
+    for (const [va, link] of this._backing.entries()) {
+      if (super.has(va)) continue;
+      if (this._deleted && this._deleted.has(va)) continue;
+      const ref = convertRttiLinkToUnified(va, link);
+      if (ref !== undefined) yield [va, ref];
+    }
+  }
+
+  [Symbol.iterator]() {
+    return this.entries();
+  }
+
+  _forEachUnified(cb) {
+    for (const [va, ref] of super.entries()) {
+      if (!ref || typeof ref !== 'object') continue;
+      cb(
+        va,
+        ref.language ?? null,
+        ref.className ?? null,
+        ref.methodName ?? null,
+        Boolean(ref.isShared),
+        ref.slotIndex ?? null,
+      );
+    }
+    if (!this._backing || this._initialBackingCount === 0) return;
+    const deleted = this._deleted;
+    this._backing._forEachPrimaryDetailed((va, primaryOwner, _rttiVa, slotIndex, isShared, sharedOwners) => {
+      if (super.has(va)) return;
+      if (deleted && deleted.has(va)) return;
+      const primaryName = normalizeNonEmptyString(primaryOwner);
+      const normSlot = typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0
+        ? slotIndex
+        : null;
+      if (!primaryName) {
+        let hasValidShared = false;
+        if (Array.isArray(sharedOwners)) {
+          for (let i = 0; i < sharedOwners.length; i++) {
+            if (normalizeNonEmptyString(sharedOwners[i])) {
+              hasValidShared = true;
+              break;
+            }
+          }
+        }
+        if (!hasValidShared) return;
+        cb(va, 'cpp', null, null, true, normSlot);
+        return;
+      }
+      let normIsShared = Boolean(isShared);
+      if (!normIsShared && Array.isArray(sharedOwners) && sharedOwners.length > 1) {
+        let first = null;
+        for (let i = 0; i < sharedOwners.length; i++) {
+          const s = normalizeNonEmptyString(sharedOwners[i]);
+          if (s) {
+            if (first === null) first = s;
+            else if (s !== first) {
+              normIsShared = true;
+              break;
+            }
+          }
+        }
+      }
+      cb(va, 'cpp', primaryName, null, normIsShared, normSlot);
+    });
+  }
+
+  forEach(cb, thisArg) {
+    super.forEach(cb, thisArg);
+    if (!this._backing || this._initialBackingCount === 0) return;
+    this._backing._forEachPrimaryDetailed((va, primaryOwner, _rttiVa, slotIndex, isShared, sharedOwners) => {
+      if (super.has(va)) return;
+      if (this._deleted && this._deleted.has(va)) return;
+      const ref = buildUnifiedRefFromRttiFields(va, primaryOwner, slotIndex, isShared, sharedOwners);
+      if (ref !== undefined) {
+        cb.call(thisArg, ref, va, this);
+      }
+    });
+  }
+}
+
+Object.defineProperty(LazyUnifiedMethodMap.prototype, '_isBigIntKeyed', {
+  value: true,
+  enumerable: false,
+  writable: false,
+  configurable: true,
+});
+
+function mergeFieldsIntoExistingMethod(existing, methodName, slotIndex, isShared, normSharedOwners) {
+  let mutated = false;
+  if (existing.methodName == null && methodName != null) {
+    existing.methodName = methodName;
+    mutated = true;
+  }
+  if (existing.slotIndex == null && slotIndex != null) {
+    existing.slotIndex = slotIndex;
+    mutated = true;
+  }
+  if (isShared && !existing.isShared) {
+    existing.isShared = true;
+    mutated = true;
+  }
+  if (normSharedOwners.length > 0) {
+    const merged = mergeNormalizedSharedOwners(existing.sharedOwners, normSharedOwners);
+    if (merged !== existing.sharedOwners) {
+      existing.sharedOwners = merged;
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
+function mergeMethodIntoAddrMap(byAddr, ref) {
+  const existing = byAddr.get(ref.fnVa);
+  if (!existing) {
+    byAddr.set(ref.fnVa, ref);
+    return;
+  }
+  mergeFieldsIntoExistingMethod(existing, ref.methodName, ref.slotIndex, ref.isShared, ref.sharedOwners);
+}
+
+function findExistingMethodInClassRec(rec, va) {
+  if (rec.methodsByAddr !== null) {
+    return rec.methodsByAddr.get(va) || null;
+  }
+  const arr = rec._methodsArr;
+  if (arr === null) return null;
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const cur = arr[mid].fnVa;
+    if (cur < va) lo = mid + 1;
+    else if (cur > va) hi = mid - 1;
+    else return arr[mid];
+  }
+  return null;
+}
+
+function mergeMethodIntoClassRec(rec, ref) {
+  if (rec.methodsByAddr !== null) {
+    mergeMethodIntoAddrMap(rec.methodsByAddr, ref);
+    return;
+  }
+  const arr = rec._methodsArr;
+  if (arr === null) {
+    rec._methodsArr = [ref];
+    rec._lastMethodVa = ref.fnVa;
+    return;
+  }
+  const va = ref.fnVa;
+  if (va > rec._lastMethodVa) {
+    arr.push(ref);
+    rec._lastMethodVa = va;
+    return;
+  }
+  // Binary search strictly-ascending array to handle duplicate merge without allocating a Map.
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const cur = arr[mid].fnVa;
+    if (cur < va) lo = mid + 1;
+    else if (cur > va) hi = mid - 1;
+    else {
+      mergeFieldsIntoExistingMethod(arr[mid], ref.methodName, ref.slotIndex, ref.isShared, ref.sharedOwners);
+      return;
+    }
+  }
+  // Out-of-order distinct method: promote to Map for general deduplication & final sort.
+  const byAddr = new Map();
+  for (let i = 0; i < arr.length; i++) {
+    byAddr.set(arr[i].fnVa, arr[i]);
+  }
+  byAddr.set(va, ref);
+  rec.methodsByAddr = byAddr;
+  rec._methodsArr = null;
+}
+
+class EagerUnifiedClassRecord {
+  constructor(id, language, className, namespacePath, shortName, baseClassNames, methods, confidence) {
+    this.id = id;
+    this.language = language;
+    this.className = className;
+    this.namespacePath = namespacePath;
+    this.shortName = shortName;
+    this.baseClassNames = baseClassNames;
+    this.methods = methods;
+    this.confidence = confidence;
+  }
+
+  get _methodCount() {
+    return this.methods.length;
+  }
+}
+
+const LAZY_CLASS_STATE = new WeakMap();
+
+function materializeLazyClassMethods(obj) {
+  const st = LAZY_CLASS_STATE.get(obj);
+  if (st.methodsCache !== null) return st.methodsCache;
+  const byAddr = new Map();
+  const lazyCxxList = st.lazyCxxList;
+  const lazyExtra = st.lazyExtra;
+  const backingRttiByFn = st.backingRttiByFn;
+  if (lazyCxxList) {
+    for (let ci = 0; ci < lazyCxxList.length; ci++) {
+      const srcCls = lazyCxxList[ci];
+      const srcMethods = Array.isArray(srcCls.methods) ? srcCls.methods : [];
+      for (let j = 0; j < srcMethods.length; j++) {
+        const m = srcMethods[j];
+        if (!m || typeof m !== 'object') continue;
+        const fnVa = toBigIntVa(m.fnVa ?? m.addr ?? m.address);
+        if (fnVa == null) continue;
+        const link = backingRttiByFn ? backingRttiByFn.get(fnVa) : null;
+        const rawSlot = m.slotIndex ?? link?.slotIndex;
+        const normSlot = typeof rawSlot === 'number' && Number.isInteger(rawSlot) && rawSlot >= 0
+          ? rawSlot
+          : null;
+        const sharedOwners = link?.sharedOwners ? extractUniqueSortedStrings(link.sharedOwners) : EMPTY_STRINGS;
+        mergeMethodIntoAddrMap(byAddr, {
+          fnVa,
+          classId: obj.id,
+          className: obj.className,
+          language: obj.language,
+          methodName: normalizeNonEmptyString(m.methodName ?? m.name ?? null),
+          slotIndex: normSlot,
+          isShared: Boolean(link?.isShared || sharedOwners.length > 1),
+          sharedOwners,
+        });
+      }
+    }
+  }
+  if (lazyExtra) {
+    for (let i = 0; i < lazyExtra.length; i++) {
+      const ex = lazyExtra[i];
+      const normSlot = typeof ex.slotIndex === 'number' && Number.isInteger(ex.slotIndex) && ex.slotIndex >= 0
+        ? ex.slotIndex
+        : null;
+      const sharedOwners = extractUniqueSortedStrings(ex.sharedOwners);
+      mergeMethodIntoAddrMap(byAddr, {
+        fnVa: ex.fnVa,
+        classId: obj.id,
+        className: obj.className,
+        language: obj.language,
+        methodName: null,
+        slotIndex: normSlot,
+        isShared: Boolean(ex.isShared || sharedOwners.length > 1),
+        sharedOwners,
+      });
+    }
+  }
+  if (st.eagerMethodsArr !== null) {
+    for (let i = 0; i < st.eagerMethodsArr.length; i++) {
+      mergeMethodIntoAddrMap(byAddr, st.eagerMethodsArr[i]);
+    }
+  } else if (st.eagerMethodsByAddr !== null && st.eagerMethodsByAddr.size > 0) {
+    for (const ref of st.eagerMethodsByAddr.values()) {
+      mergeMethodIntoAddrMap(byAddr, ref);
+    }
+  }
+  st.methodsCache = Array.from(byAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
+  return st.methodsCache;
+}
+
+function getLazyClassMethodCount() {
+  const st = LAZY_CLASS_STATE.get(this);
+  if (st.methodsCache !== null) return st.methodsCache.length;
+  let count = st.eagerMethodsArr !== null
+    ? st.eagerMethodsArr.length
+    : (st.eagerMethodsByAddr !== null ? st.eagerMethodsByAddr.size : 0);
+  const lazyCxxList = st.lazyCxxList;
+  if (lazyCxxList) {
+    for (let ci = 0; ci < lazyCxxList.length; ci++) {
+      const srcCls = lazyCxxList[ci];
+      if (typeof srcCls.methodCount === 'number') {
+        count += srcCls.methodCount;
+      } else if (typeof srcCls._methodCount === 'number') {
+        count += srcCls._methodCount;
+      } else if (Array.isArray(srcCls.methods)) {
+        count += srcCls.methods.length;
+      }
+    }
+  }
+  if (st.lazyExtra) count += st.lazyExtra.length;
+  return count;
+}
+
+const LAZY_METHODS_DESC = {
+  enumerable: true,
+  configurable: true,
+  get() {
+    return materializeLazyClassMethods(this);
+  },
+};
+
+class LazyUnifiedClassRecord {
+  constructor(rec, baseClassNames, backingRttiByFn) {
+    this.id = rec.id;
+    this.language = rec.language;
+    this.className = rec.className;
+    this.namespacePath = rec.namespacePath;
+    this.shortName = rec.shortName;
+    this.baseClassNames = baseClassNames;
+    this.confidence = rec.confidence;
+    LAZY_CLASS_STATE.set(this, {
+      lazyCxxList: rec._lazyCxxClsList,
+      lazyExtra: rec._lazyExtraCxx,
+      eagerMethodsByAddr: rec.methodsByAddr,
+      eagerMethodsArr: rec._methodsArr,
+      backingRttiByFn,
+      methodsCache: null,
+    });
+    Object.defineProperty(this, 'methods', LAZY_METHODS_DESC);
+  }
+}
+
+Object.defineProperty(LazyUnifiedClassRecord.prototype, '_methodCount', {
+  enumerable: false,
+  configurable: true,
+  get: getLazyClassMethodCount,
+});
 
 /**
  * Normalize C++ RTTI, Objective-C, Swift 5, and SymbolIndex metadata into a
@@ -228,8 +771,14 @@ export function normalizeUnifiedMetadata(opts = {}) {
   const swiftModel = o.swiftModel && typeof o.swiftModel === 'object' ? o.swiftModel : null;
   const symbols = o.symbols && typeof o.symbols === 'object' ? o.symbols : null;
 
+  const hasFastCxxRtti = Boolean(
+    cxxRtti
+    && cxxRtti.byFunction
+    && typeof cxxRtti.byFunction._forEachPrimaryDetailed === 'function'
+  );
+
   const classMap = new Map(); // classId -> internal builder
-  const methodsByFn = new Map(); // fnVa: bigint -> UnifiedMethodRef
+  let methodsByFn = new Map(); // fnVa: bigint -> UnifiedMethodRef (or LazyUnifiedMethodMap)
   const partialReasonSet = new Set();
 
   const addPartialReason = (reason) => {
@@ -237,23 +786,31 @@ export function normalizeUnifiedMetadata(opts = {}) {
     if (clean) partialReasonSet.add(clean);
   };
 
-  const getOrCreateClass = ({
+  const getOrCreateClass = (
     language,
     className,
     namespacePath = null,
     shortName = null,
     baseClassNames = null,
     confidence = 'high',
-  }) => {
+  ) => {
     const cleanName = normalizeNonEmptyString(className);
     if (!cleanName) return null;
-    const id = makeClassId(language, cleanName);
+    const id = `${language}:${cleanName}`;
     let rec = classMap.get(id);
     if (!rec) {
       let nsPath;
       let resolvedShort;
-      if (Array.isArray(namespacePath)) {
-        nsPath = namespacePath.map(normalizeNonEmptyString).filter(Boolean).slice(0, MAX_NAMESPACE_DEPTH);
+      if (namespacePath === OBJC_NS_PATH) {
+        nsPath = ['ObjC'];
+        resolvedShort = normalizeNonEmptyString(shortName) ?? cleanName;
+      } else if (Array.isArray(namespacePath)) {
+        const limit = namespacePath.length;
+        nsPath = [];
+        for (let i = 0; i < limit && nsPath.length < MAX_NAMESPACE_DEPTH; i++) {
+          const seg = normalizeNonEmptyString(namespacePath[i]);
+          if (seg) nsPath.push(seg);
+        }
         const explicitShort = normalizeNonEmptyString(shortName);
         if (explicitShort) {
           resolvedShort = explicitShort;
@@ -288,9 +845,13 @@ export function normalizeUnifiedMetadata(opts = {}) {
         className: cleanName,
         namespacePath: nsPath,
         shortName: resolvedShort,
-        baseSet: new Set(),
-        methodsByAddr: new Map(),
+        baseSet: null,
+        methodsByAddr: null,
+        _methodsArr: null,
+        _lastMethodVa: -1n,
         confidence: confidence === 'high' ? 'high' : 'medium',
+        _lazyCxxClsList: null,
+        _lazyExtraCxx: null,
       };
       classMap.set(id, rec);
     } else if (confidence === 'high' && rec.confidence !== 'high') {
@@ -298,30 +859,31 @@ export function normalizeUnifiedMetadata(opts = {}) {
     }
 
     if (baseClassNames) {
-      const bases = extractBaseClassNames(baseClassNames);
-      for (let i = 0; i < bases.length; i++) {
-        rec.baseSet.add(bases[i]);
-      }
+      addBaseClassNamesToRec(rec, baseClassNames);
     }
     return rec;
   };
 
-  const registerMethod = (classRec, {
+  const registerMethodDirect = (
+    classRec,
     fnVa,
-    methodName = null,
-    slotIndex = null,
-    isShared = false,
-    sharedOwners = [],
-    isPrimaryForGlobal = true,
-  }) => {
-    const va = toBigIntVa(fnVa);
+    methodName,
+    slotIndex,
+    isShared,
+    sharedOwners,
+    isPrimaryForGlobal,
+    sharedAlreadyNormalized,
+  ) => {
+    const va = typeof fnVa === 'bigint' ? (fnVa >= 0n ? fnVa : null) : toBigIntVa(fnVa);
     if (va == null || !classRec) return;
 
-    const cleanMethodName = normalizeNonEmptyString(methodName);
+    const cleanMethodName = methodName == null ? null : normalizeNonEmptyString(methodName);
     const normSlot = typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0
       ? slotIndex
       : null;
-    const normSharedOwners = extractUniqueSortedStrings(sharedOwners);
+    const normSharedOwners = sharedAlreadyNormalized
+      ? sharedOwners
+      : extractUniqueSortedStrings(sharedOwners);
     const normIsShared = Boolean(isShared || normSharedOwners.length > 1);
 
     const ref = {
@@ -335,61 +897,76 @@ export function normalizeUnifiedMetadata(opts = {}) {
       sharedOwners: normSharedOwners,
     };
 
-    const existingClassMethod = classRec.methodsByAddr.get(va);
-    if (!existingClassMethod) {
-      classRec.methodsByAddr.set(va, ref);
-    } else {
-      if (existingClassMethod.methodName == null && ref.methodName != null) {
-        existingClassMethod.methodName = ref.methodName;
-      }
-      if (existingClassMethod.slotIndex == null && ref.slotIndex != null) {
-        existingClassMethod.slotIndex = ref.slotIndex;
-      }
-      if (ref.isShared && !existingClassMethod.isShared) {
-        existingClassMethod.isShared = true;
-      }
-      if (ref.sharedOwners.length > 0) {
-        existingClassMethod.sharedOwners = extractUniqueSortedStrings([
-          ...existingClassMethod.sharedOwners,
-          ...ref.sharedOwners,
-        ]);
-      }
-    }
+    mergeMethodIntoClassRec(classRec, ref);
 
     if (!isPrimaryForGlobal) return;
 
-    const existingGlobal = methodsByFn.get(va);
+    let existingGlobal;
+    let fromSuper = false;
+    if (hasFastCxxRtti) {
+      existingGlobal = mapGet.call(methodsByFn, va);
+      if (existingGlobal !== undefined) {
+        fromSuper = true;
+      } else {
+        existingGlobal = methodsByFn._backingGet(va);
+      }
+    } else {
+      existingGlobal = methodsByFn.get(va);
+    }
+
     if (!existingGlobal) {
-      methodsByFn.set(va, { ...ref, sharedOwners: [...ref.sharedOwners] });
+      const globalRef = {
+        fnVa: va,
+        classId: classRec.id,
+        className: classRec.className,
+        language: classRec.language,
+        methodName: cleanMethodName,
+        slotIndex: normSlot,
+        isShared: normIsShared,
+        sharedOwners: normSharedOwners.length === 0 ? EMPTY_STRINGS : [...normSharedOwners],
+      };
+      if (hasFastCxxRtti) {
+        // Confirmed absent from both super and backing; bypass redundant _inInitialBacking check.
+        mapSet.call(methodsByFn, va, globalRef);
+      } else {
+        methodsByFn.set(va, globalRef);
+      }
       return;
     }
 
     const prevPrio = LANGUAGE_PRIORITY[existingGlobal.language] || 0;
     const nextPrio = LANGUAGE_PRIORITY[ref.language] || 0;
     if (nextPrio > prevPrio) {
-      methodsByFn.set(va, {
-        ...ref,
-        methodName: ref.methodName ?? existingGlobal.methodName,
-        slotIndex: ref.slotIndex ?? existingGlobal.slotIndex,
-        sharedOwners: extractUniqueSortedStrings([...ref.sharedOwners, ...existingGlobal.sharedOwners]),
-      });
+      const replaced = {
+        fnVa: va,
+        classId: classRec.id,
+        className: classRec.className,
+        language: classRec.language,
+        methodName: cleanMethodName ?? existingGlobal.methodName,
+        slotIndex: normSlot ?? existingGlobal.slotIndex,
+        isShared: normIsShared,
+        sharedOwners: mergeNormalizedSharedOwners(normSharedOwners, existingGlobal.sharedOwners),
+      };
+      if (hasFastCxxRtti && fromSuper) {
+        mapSet.call(methodsByFn, va, replaced);
+      } else {
+        methodsByFn.set(va, replaced);
+      }
     } else if (nextPrio === prevPrio) {
-      if (existingGlobal.methodName == null && ref.methodName != null) {
-        existingGlobal.methodName = ref.methodName;
+      const mutated = mergeFieldsIntoExistingMethod(
+        existingGlobal,
+        cleanMethodName,
+        normSlot,
+        normIsShared,
+        normSharedOwners,
+      );
+      if (mutated && hasFastCxxRtti && !fromSuper) {
+        methodsByFn.set(va, existingGlobal);
       }
-      if (existingGlobal.slotIndex == null && ref.slotIndex != null) {
-        existingGlobal.slotIndex = ref.slotIndex;
-      }
-      if (ref.isShared) existingGlobal.isShared = true;
-      if (ref.sharedOwners.length > 0) {
-        existingGlobal.sharedOwners = extractUniqueSortedStrings([
-          ...existingGlobal.sharedOwners,
-          ...ref.sharedOwners,
-        ]);
-      }
-    } else {
-      if (existingGlobal.methodName == null && ref.methodName != null) {
-        existingGlobal.methodName = ref.methodName;
+    } else if (existingGlobal.methodName == null && cleanMethodName != null) {
+      existingGlobal.methodName = cleanMethodName;
+      if (hasFastCxxRtti && !fromSuper) {
+        methodsByFn.set(va, existingGlobal);
       }
     }
   };
@@ -402,81 +979,171 @@ export function normalizeUnifiedMetadata(opts = {}) {
       addPartialReason('cxx_rtti_partial');
     }
 
-    const byFunctionMap = normalizeFnMap(cxxRtti.byFunction, true);
-    const cxxClasses = Array.isArray(cxxRtti.classes) ? cxxRtti.classes : [];
-    for (let i = 0; i < cxxClasses.length; i++) {
-      const cls = cxxClasses[i];
-      if (!cls || typeof cls !== 'object') continue;
-      const className = normalizeNonEmptyString(cls.className);
-      if (!className) continue;
-      const rec = getOrCreateClass({
-        language: 'cpp',
-        className,
-        namespacePath: Array.isArray(cls.namespacePath) ? cls.namespacePath : null,
-        shortName: cls.shortClassName ?? cls.shortName ?? null,
-        baseClassNames: cls.baseClassNames ?? null,
-        confidence: 'high',
-      });
-      if (!rec) continue;
-
-      const methods = Array.isArray(cls.methods) ? cls.methods : [];
-      for (let j = 0; j < methods.length; j++) {
-        const m = methods[j];
-        if (!m || typeof m !== 'object') continue;
-        const fnVa = toBigIntVa(m.fnVa ?? m.addr ?? m.address);
-        if (fnVa == null) continue;
-        const link = byFunctionMap.get(fnVa) || null;
-        const isPrimary = link
-          ? (link.primaryOwner === className || (link.primaryOwner == null && !link.isShared && m.isPrimaryOwner !== false))
-          : (m.isPrimaryOwner !== false);
-        registerMethod(rec, {
-          fnVa,
-          methodName: m.methodName ?? m.name ?? null,
-          slotIndex: m.slotIndex ?? link?.slotIndex ?? null,
-          isShared: Boolean(link?.isShared),
-          sharedOwners: link?.sharedOwners ?? [],
-          isPrimaryForGlobal: isPrimary,
-        });
+    if (hasFastCxxRtti) {
+      // Fast path: avoid isFastBigIntMap full scan and 388k cls.methods materialization.
+      const cxxRecByName = new Map();
+      const cxxClasses = Array.isArray(cxxRtti.classes) ? cxxRtti.classes : [];
+      for (let i = 0; i < cxxClasses.length; i++) {
+        const cls = cxxClasses[i];
+        if (!cls || typeof cls !== 'object') continue;
+        const className = normalizeNonEmptyString(cls.className);
+        if (!className) continue;
+        const rec = getOrCreateClass(
+          'cpp',
+          className,
+          Array.isArray(cls.namespacePath) ? cls.namespacePath : null,
+          cls.shortClassName ?? cls.shortName ?? null,
+          cls.baseClassNames ?? null,
+          'high',
+        );
+        if (!rec) continue;
+        cxxRecByName.set(className, rec);
+        if (!rec._lazyCxxClsList) rec._lazyCxxClsList = [cls];
+        else rec._lazyCxxClsList.push(cls);
       }
-    }
 
-    // Backfill any function present in cxxRtti.byFunction not yet indexed globally.
-    for (const [fnVa, link] of byFunctionMap.entries()) {
-      if (!link || typeof link !== 'object') continue;
-      if (methodsByFn.has(fnVa)) continue;
-      const primaryName = normalizeNonEmptyString(link.primaryOwner);
-      const sharedOwners = extractUniqueSortedStrings(link.sharedOwners);
-      if (!primaryName) {
-        if (sharedOwners.length === 0) continue;
-        const normSlot = typeof link.slotIndex === 'number' && Number.isInteger(link.slotIndex) && link.slotIndex >= 0
-          ? link.slotIndex
-          : null;
-        methodsByFn.set(fnVa, {
+      let backingActiveCount = 0;
+      let incompleteBacking = null;
+      const markIncomplete = (va) => {
+        if (!incompleteBacking) incompleteBacking = new Set();
+        incompleteBacking.add(va);
+      };
+      const hasNonEmptySharedOwner = (owners) => {
+        if (!Array.isArray(owners)) return false;
+        for (let i = 0; i < owners.length; i++) {
+          if (normalizeNonEmptyString(owners[i]) !== null) return true;
+        }
+        return false;
+      };
+      cxxRtti.byFunction._forEachPrimaryDetailed((fnVa, primaryOwner, _rttiVa, slotIndex, isShared, sharedOwners, isVtableRef) => {
+        if (!primaryOwner) {
+          markIncomplete(fnVa);
+          if (hasNonEmptySharedOwner(sharedOwners)) {
+            backingActiveCount++;
+          }
+          return;
+        }
+        let rec = cxxRecByName.get(primaryOwner);
+        if (rec === undefined) {
+          const primaryName = normalizeNonEmptyString(primaryOwner);
+          if (!primaryName) {
+            markIncomplete(fnVa);
+            if (hasNonEmptySharedOwner(sharedOwners)) {
+              backingActiveCount++;
+            }
+            return;
+          }
+          rec = cxxRecByName.get(primaryName);
+          if (rec === undefined) {
+            rec = getOrCreateClass('cpp', primaryName, null, null, null, 'high');
+            if (rec) cxxRecByName.set(primaryName, rec);
+          }
+        }
+        backingActiveCount++;
+        const hasValidSlot = typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0;
+        let normIsShared = Boolean(isShared);
+        if (!normIsShared && Array.isArray(sharedOwners) && sharedOwners.length > 1) {
+          let first = null;
+          for (let i = 0; i < sharedOwners.length; i++) {
+            const s = normalizeNonEmptyString(sharedOwners[i]);
+            if (s) {
+              if (first === null) first = s;
+              else if (s !== first) {
+                normIsShared = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!hasValidSlot || normIsShared) {
+          markIncomplete(fnVa);
+        }
+        if (!rec) return;
+        // Backfill methods not present in cls.methods (e.g., vtableRefOwners or classes absent from cxxRtti.classes).
+        if (isVtableRef || !rec._lazyCxxClsList) {
+          if (!rec._lazyExtraCxx) rec._lazyExtraCxx = [];
+          rec._lazyExtraCxx.push({ fnVa, slotIndex, isShared, sharedOwners });
+        }
+      });
+
+      methodsByFn = new LazyUnifiedMethodMap(cxxRtti.byFunction, backingActiveCount, incompleteBacking);
+    } else {
+      const byFunctionMap = normalizeFnMap(cxxRtti.byFunction, true);
+      const cxxClasses = Array.isArray(cxxRtti.classes) ? cxxRtti.classes : [];
+      for (let i = 0; i < cxxClasses.length; i++) {
+        const cls = cxxClasses[i];
+        if (!cls || typeof cls !== 'object') continue;
+        const className = normalizeNonEmptyString(cls.className);
+        if (!className) continue;
+        const rec = getOrCreateClass(
+          'cpp',
+          className,
+          Array.isArray(cls.namespacePath) ? cls.namespacePath : null,
+          cls.shortClassName ?? cls.shortName ?? null,
+          cls.baseClassNames ?? null,
+          'high',
+        );
+        if (!rec) continue;
+
+        const methods = Array.isArray(cls.methods) ? cls.methods : [];
+        for (let j = 0; j < methods.length; j++) {
+          const m = methods[j];
+          if (!m || typeof m !== 'object') continue;
+          const fnVa = toBigIntVa(m.fnVa ?? m.addr ?? m.address);
+          if (fnVa == null) continue;
+          const link = byFunctionMap.get(fnVa) || null;
+          const isPrimary = link
+            ? (link.primaryOwner === className || (link.primaryOwner == null && !link.isShared && m.isPrimaryOwner !== false))
+            : (m.isPrimaryOwner !== false);
+          registerMethodDirect(
+            rec,
+            fnVa,
+            m.methodName ?? m.name ?? null,
+            m.slotIndex ?? link?.slotIndex ?? null,
+            Boolean(link?.isShared),
+            link?.sharedOwners ?? EMPTY_STRINGS,
+            isPrimary,
+            !link?.sharedOwners,
+          );
+        }
+      }
+
+      // Backfill any function present in cxxRtti.byFunction not yet indexed globally.
+      for (const [fnVa, link] of byFunctionMap.entries()) {
+        if (!link || typeof link !== 'object') continue;
+        if (methodsByFn.has(fnVa)) continue;
+        const primaryName = normalizeNonEmptyString(link.primaryOwner);
+        const sharedOwners = extractUniqueSortedStrings(link.sharedOwners);
+        if (!primaryName) {
+          if (sharedOwners.length === 0) continue;
+          const normSlot = typeof link.slotIndex === 'number' && Number.isInteger(link.slotIndex) && link.slotIndex >= 0
+            ? link.slotIndex
+            : null;
+          methodsByFn.set(fnVa, {
+            fnVa,
+            classId: null,
+            className: null,
+            language: 'cpp',
+            methodName: null,
+            slotIndex: normSlot,
+            isShared: true,
+            sharedOwners,
+          });
+          continue;
+        }
+        const rec = getOrCreateClass('cpp', primaryName, null, null, null, 'high');
+        if (!rec) continue;
+        registerMethodDirect(
+          rec,
           fnVa,
-          classId: null,
-          className: null,
-          language: 'cpp',
-          methodName: null,
-          slotIndex: normSlot,
-          isShared: true,
+          null,
+          link.slotIndex ?? null,
+          Boolean(link.isShared),
           sharedOwners,
-        });
-        continue;
+          true,
+          true,
+        );
       }
-      const rec = getOrCreateClass({
-        language: 'cpp',
-        className: primaryName,
-        confidence: 'high',
-      });
-      if (!rec) continue;
-      registerMethod(rec, {
-        fnVa,
-        methodName: null,
-        slotIndex: link.slotIndex ?? null,
-        isShared: Boolean(link.isShared),
-        sharedOwners,
-        isPrimaryForGlobal: true,
-      });
     }
   }
 
@@ -490,41 +1157,57 @@ export function normalizeUnifiedMetadata(opts = {}) {
       addPartialReason('objc_model_partial');
     }
 
+    const objcRecByName = new Map();
+
+    const getOrCreateObjcClass = (className, baseClassNames) => {
+      let rec = objcRecByName.get(className);
+      if (rec !== undefined) {
+        if (baseClassNames) addBaseClassNamesToRec(rec, baseClassNames);
+        return rec;
+      }
+      rec = getOrCreateClass('objc', className, OBJC_NS_PATH, className, baseClassNames, 'high');
+      if (rec) objcRecByName.set(className, rec);
+      return rec;
+    };
+
     const ingestObjcClass = (cls, fallbackName = null) => {
       if (!cls || typeof cls !== 'object') return;
       const className = normalizeNonEmptyString(cls.name ?? cls.className ?? fallbackName);
       if (!className) return;
-      const rec = getOrCreateClass({
-        language: 'objc',
+      const rec = getOrCreateObjcClass(
         className,
-        namespacePath: ['ObjC'],
-        shortName: className,
-        baseClassNames: cls.superName ?? cls.superClass ?? cls.baseClassNames ?? null,
-        confidence: 'high',
-      });
+        cls.superName ?? cls.superClass ?? cls.baseClassNames ?? null,
+      );
       if (!rec) return;
       objcResolvedClasses++;
 
       const ingestList = (list, isClassMethod) => {
         if (!Array.isArray(list)) return;
-        for (let i = 0; i < list.length; i++) {
+        const len = list.length;
+        for (let i = 0; i < len; i++) {
           const m = list[i];
           if (!m || typeof m !== 'object') continue;
-          const fnVa = toBigIntVa(m.imp ?? m.fnVa ?? m.address ?? m.addr);
+          const rawVa = m.imp ?? m.fnVa ?? m.address ?? m.addr;
+          const fnVa = typeof rawVa === 'bigint' ? (rawVa >= 0n ? rawVa : null) : toBigIntVa(rawVa);
           if (fnVa == null) continue;
           const rawSel = normalizeNonEmptyString(m.selector ?? m.name ?? m.methodName);
-          const prefix = isClassMethod || m.classMethod ? '+' : '-';
-          const methodName = rawSel
-            ? (rawSel.startsWith('+') || rawSel.startsWith('-') ? rawSel : `${prefix}${rawSel}`)
-            : null;
-          registerMethod(rec, {
+          let methodName = null;
+          if (rawSel) {
+            const c0 = rawSel.charCodeAt(0);
+            methodName = (c0 === 43 || c0 === 45)
+              ? rawSel
+              : ((isClassMethod || m.classMethod ? '+' : '-') + rawSel);
+          }
+          registerMethodDirect(
+            rec,
             fnVa,
             methodName,
-            slotIndex: null,
-            isShared: false,
-            sharedOwners: [],
-            isPrimaryForGlobal: true,
-          });
+            null,
+            false,
+            EMPTY_STRINGS,
+            true,
+            true,
+          );
           objcResolvedMethods++;
         }
       };
@@ -550,36 +1233,87 @@ export function normalizeUnifiedMetadata(opts = {}) {
     }
 
     if (objcModel.methodsByIMP instanceof Map) {
+      let lastClassName = null;
+      let lastRec = null;
+      let lastSingleOwner = null;
       for (const [rawAddr, list] of objcModel.methodsByIMP.entries()) {
-        const fnVa = toBigIntVa(rawAddr);
+        const fnVa = typeof rawAddr === 'bigint' ? (rawAddr >= 0n ? rawAddr : null) : toBigIntVa(rawAddr);
         if (fnVa == null) continue;
-        const items = Array.isArray(list) ? list : [list];
-        for (let i = 0; i < items.length; i++) {
-          const m = items[i];
+        if (!Array.isArray(list)) {
+          // Fast path for single-object entries (standard resolveStrippedObjcMethods output)
+          const m = list;
+          if (!m || typeof m !== 'object') continue;
+          const rawCls = m.className;
+          let className;
+          let rec;
+          let singleOwner;
+          if (rawCls === lastClassName && lastRec !== null) {
+            className = lastClassName;
+            rec = lastRec;
+            singleOwner = lastSingleOwner;
+          } else {
+            className = normalizeNonEmptyString(rawCls);
+            if (!className) continue;
+            rec = getOrCreateObjcClass(className, null);
+            if (!rec) continue;
+            singleOwner = Object.freeze([className]);
+            lastClassName = className;
+            lastRec = rec;
+            lastSingleOwner = singleOwner;
+          }
+          const rawSel = normalizeNonEmptyString(m.selector ?? m.name ?? m.methodName);
+          let methodName = null;
+          if (rawSel) {
+            const c0 = rawSel.charCodeAt(0);
+            methodName = (c0 === 43 || c0 === 45) ? rawSel : ((m.classMethod ? '+' : '-') + rawSel);
+          }
+          // Hot-path: if already registered in both classRec and global map as objc, update in place without ref allocation
+          const existingInClass = findExistingMethodInClassRec(rec, fnVa);
+          if (existingInClass !== null) {
+            const existingGlobal = hasFastCxxRtti ? mapGet.call(methodsByFn, fnVa) : methodsByFn.get(fnVa);
+            if (existingGlobal !== undefined && existingGlobal.language === 'objc') {
+              mergeFieldsIntoExistingMethod(existingInClass, methodName, null, false, singleOwner);
+              mergeFieldsIntoExistingMethod(existingGlobal, methodName, null, false, singleOwner);
+              objcResolvedMethods++;
+              continue;
+            }
+          }
+          registerMethodDirect(rec, fnVa, methodName, null, false, singleOwner, true, true);
+          objcResolvedMethods++;
+          continue;
+        }
+
+        const itemCount = list.length;
+        const rawOwners = [];
+        for (let k = 0; k < itemCount; k++) {
+          const cn = list[k]?.className;
+          if (cn) rawOwners.push(cn);
+        }
+        const normOwners = extractUniqueSortedStrings(rawOwners);
+        const isMulti = itemCount > 1;
+        for (let i = 0; i < itemCount; i++) {
+          const m = list[i];
           if (!m || typeof m !== 'object') continue;
           const className = normalizeNonEmptyString(m.className);
           if (!className) continue;
-          const rec = getOrCreateClass({
-            language: 'objc',
-            className,
-            namespacePath: ['ObjC'],
-            shortName: className,
-            confidence: 'high',
-          });
+          const rec = getOrCreateObjcClass(className, null);
           if (!rec) continue;
           const rawSel = normalizeNonEmptyString(m.selector ?? m.name ?? m.methodName);
-          const prefix = m.classMethod ? '+' : '-';
-          const methodName = rawSel
-            ? (rawSel.startsWith('+') || rawSel.startsWith('-') ? rawSel : `${prefix}${rawSel}`)
-            : null;
-          registerMethod(rec, {
+          let methodName = null;
+          if (rawSel) {
+            const c0 = rawSel.charCodeAt(0);
+            methodName = (c0 === 43 || c0 === 45) ? rawSel : ((m.classMethod ? '+' : '-') + rawSel);
+          }
+          registerMethodDirect(
+            rec,
             fnVa,
             methodName,
-            slotIndex: null,
-            isShared: items.length > 1,
-            sharedOwners: items.map((x) => x?.className).filter(Boolean),
-            isPrimaryForGlobal: i === 0,
-          });
+            null,
+            isMulti,
+            normOwners,
+            i === 0,
+            true,
+          );
           objcResolvedMethods++;
         }
       }
@@ -600,12 +1334,14 @@ export function normalizeUnifiedMetadata(opts = {}) {
       if (!t || typeof t !== 'object') return;
       const className = normalizeNonEmptyString(t.fullName ?? t.className ?? t.name ?? fallbackName);
       if (!className) return;
-      const rec = getOrCreateClass({
-        language: 'swift',
+      const rec = getOrCreateClass(
+        'swift',
         className,
-        baseClassNames: t.superclassName ?? t.superName ?? t.baseClassNames ?? null,
-        confidence: 'high',
-      });
+        null,
+        null,
+        t.superclassName ?? t.superName ?? t.baseClassNames ?? null,
+        'high',
+      );
       if (!rec) return;
       swiftResolvedTypes++;
 
@@ -619,14 +1355,16 @@ export function normalizeUnifiedMetadata(opts = {}) {
           if (!m || typeof m !== 'object') continue;
           const fnVa = toBigIntVa(m.fnVa ?? m.imp ?? m.address ?? m.addr);
           if (fnVa == null) continue;
-          registerMethod(rec, {
+          registerMethodDirect(
+            rec,
             fnVa,
-            methodName: m.name ?? m.methodName ?? m.selector ?? null,
-            slotIndex: typeof m.slot === 'number' ? m.slot : (typeof m.slotIndex === 'number' ? m.slotIndex : null),
-            isShared: false,
-            sharedOwners: [],
-            isPrimaryForGlobal: true,
-          });
+            m.name ?? m.methodName ?? m.selector ?? null,
+            typeof m.slot === 'number' ? m.slot : (typeof m.slotIndex === 'number' ? m.slotIndex : null),
+            false,
+            EMPTY_STRINGS,
+            true,
+            true,
+          );
           swiftResolvedMethods++;
         }
       }
@@ -654,7 +1392,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
       if (!vt || typeof vt !== 'object') continue;
       const className = normalizeNonEmptyString(vt.typeName ?? vt.className ?? vt.name);
       if (!className) continue;
-      const rec = getOrCreateClass({ language: 'swift', className, confidence: 'high' });
+      const rec = getOrCreateClass('swift', className, null, null, null, 'high');
       if (!rec) continue;
       const entries = Array.isArray(vt.methods) ? vt.methods : (Array.isArray(vt.entries) ? vt.entries : []);
       for (let j = 0; j < entries.length; j++) {
@@ -662,14 +1400,16 @@ export function normalizeUnifiedMetadata(opts = {}) {
         if (!m || typeof m !== 'object') continue;
         const fnVa = toBigIntVa(m.fnVa ?? m.imp ?? m.address ?? m.addr);
         if (fnVa == null) continue;
-        registerMethod(rec, {
+        registerMethodDirect(
+          rec,
           fnVa,
-          methodName: m.name ?? m.methodName ?? null,
-          slotIndex: typeof m.slot === 'number' ? m.slot : (typeof m.slotIndex === 'number' ? m.slotIndex : j),
-          isShared: false,
-          sharedOwners: [],
-          isPrimaryForGlobal: true,
-        });
+          m.name ?? m.methodName ?? null,
+          typeof m.slot === 'number' ? m.slot : (typeof m.slotIndex === 'number' ? m.slotIndex : j),
+          false,
+          EMPTY_STRINGS,
+          true,
+          true,
+        );
         swiftResolvedMethods++;
       }
     }
@@ -710,21 +1450,10 @@ export function normalizeUnifiedMetadata(opts = {}) {
           hasUnresolvedRawObjc = true;
           if (va == null || seenObjcVa.has(va)) continue;
           seenObjcVa.add(va);
-          getOrCreateClass({
-            language: 'objc',
-            className: `ObjC_Class_0x${va.toString(16)}`,
-            namespacePath: ['ObjC'],
-            shortName: `ObjC_Class_0x${va.toString(16)}`,
-            confidence: 'medium',
-          });
+          const cname = `ObjC_Class_0x${va.toString(16)}`;
+          getOrCreateClass('objc', cname, OBJC_NS_PATH, cname, null, 'medium');
         } else {
-          const rec = getOrCreateClass({
-            language: 'objc',
-            className: explicitName,
-            namespacePath: ['ObjC'],
-            shortName: explicitName,
-            confidence: 'medium',
-          });
+          const rec = getOrCreateClass('objc', explicitName, OBJC_NS_PATH, explicitName, null, 'medium');
           if (rec && (!Array.isArray(entry.methods) || entry.methods.length === 0)) {
             hasUnresolvedRawObjc = true;
           }
@@ -760,19 +1489,10 @@ export function normalizeUnifiedMetadata(opts = {}) {
           hasUnresolvedRawSwift = true;
           if (va == null || seenSwiftVa.has(va)) continue;
           seenSwiftVa.add(va);
-          getOrCreateClass({
-            language: 'swift',
-            className: `Swift_Type_0x${va.toString(16)}`,
-            namespacePath: [],
-            shortName: `Swift_Type_0x${va.toString(16)}`,
-            confidence: 'medium',
-          });
+          const sname = `Swift_Type_0x${va.toString(16)}`;
+          getOrCreateClass('swift', sname, [], sname, null, 'medium');
         } else {
-          const rec = getOrCreateClass({
-            language: 'swift',
-            className: explicitName,
-            confidence: 'medium',
-          });
+          const rec = getOrCreateClass('swift', explicitName, null, null, null, 'medium');
           if (rec && (!Array.isArray(entry.methods) || entry.methods.length === 0)) {
             hasUnresolvedRawSwift = true;
           }
@@ -801,22 +1521,18 @@ export function normalizeUnifiedMetadata(opts = {}) {
         const sign = objcMatch[1];
         const className = objcMatch[2];
         const selector = objcMatch[3];
-        const rec = getOrCreateClass({
-          language: 'objc',
-          className,
-          namespacePath: ['ObjC'],
-          shortName: className,
-          confidence: 'medium',
-        });
+        const rec = getOrCreateClass('objc', className, OBJC_NS_PATH, className, null, 'medium');
         if (rec) {
-          registerMethod(rec, {
+          registerMethodDirect(
+            rec,
             fnVa,
-            methodName: `${sign}${selector}`,
-            slotIndex: null,
-            isShared: false,
-            sharedOwners: [],
-            isPrimaryForGlobal: true,
-          });
+            `${sign}${selector}`,
+            null,
+            false,
+            EMPTY_STRINGS,
+            true,
+            true,
+          );
         }
         return;
       }
@@ -831,26 +1547,34 @@ export function normalizeUnifiedMetadata(opts = {}) {
         if (parts.length >= 2) {
           const methodName = parts[parts.length - 1];
           const className = parts.slice(0, -1).join('::');
-          const rec = getOrCreateClass({
-            language: 'symbol',
-            className,
-            confidence: 'medium',
-          });
+          const rec = getOrCreateClass('symbol', className, null, null, null, 'medium');
           if (rec) {
-            registerMethod(rec, {
+            registerMethodDirect(
+              rec,
               fnVa,
               methodName,
-              slotIndex: null,
-              isShared: false,
-              sharedOwners: [],
-              isPrimaryForGlobal: true,
-            });
+              null,
+              false,
+              EMPTY_STRINGS,
+              true,
+              true,
+            );
           }
         }
       }
     };
 
     let scanned = 0;
+    const isProductionSymbolIndex = (
+      !Array.isArray(symbols)
+      && symbols.funcs
+      && typeof symbols.funcs.length === 'number'
+      && symbols.addrs
+      && typeof symbols.addrs.length === 'number'
+      && Array.isArray(symbols.names)
+      && symbols.renames instanceof Map
+    );
+
     if (Array.isArray(symbols)) {
       if (symbols.length > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
       for (let i = 0; i < symbols.length && scanned < MAX_SYMBOL_SCAN; i++) {
@@ -859,6 +1583,36 @@ export function normalizeUnifiedMetadata(opts = {}) {
           ingestSymbol(s.addr ?? s.address ?? s.va ?? s.start, s.name);
           scanned++;
         }
+      }
+    } else if (isProductionSymbolIndex) {
+      // Two-pointer merge of SymbolIndex funcs against addrs/names + renames avoids materializing functionList objects
+      // while matching functionList() semantics (function symbols only, truncated by funcs.length).
+      const funcs = symbols.funcs;
+      const funcLen = funcs.length;
+      const addrs = symbols.addrs;
+      const names = symbols.names;
+      const addrsLen = Math.min(addrs.length, names.length);
+      const renames = symbols.renames;
+      const hasRenames = renames.size > 0;
+      if (funcLen > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
+      const n = Math.min(funcLen, MAX_SYMBOL_SCAN);
+      let symIdx = 0;
+      for (let i = 0; i < n; i++) {
+        const addr = funcs[i];
+        let name = hasRenames
+          ? (renames.get(typeof addr === 'bigint' ? addr.toString() : String(addr)) || null)
+          : null;
+        if (!name && addrsLen > 0) {
+          while (symIdx > 0 && addrs[symIdx - 1] >= addr) symIdx--;
+          while (symIdx < addrsLen && addrs[symIdx] < addr) symIdx++;
+          if (symIdx < addrsLen && addrs[symIdx] === addr) {
+            name = names[symIdx];
+          }
+        }
+        if (name) {
+          ingestSymbol(addr, name);
+        }
+        scanned++;
       }
     } else if (typeof symbols.functionList === 'function') {
       try {
@@ -886,7 +1640,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
         }
         scanned++;
       }
-    } else if (Array.isArray(symbols.addrs) && Array.isArray(symbols.names)) {
+    } else if (symbols.addrs && typeof symbols.addrs.length === 'number' && Array.isArray(symbols.names)) {
       const totalPairs = Math.min(symbols.addrs.length, symbols.names.length);
       if (totalPairs > MAX_SYMBOL_SCAN) addPartialReason('symbols_truncated');
       const n = Math.min(totalPairs, MAX_SYMBOL_SCAN);
@@ -900,26 +1654,43 @@ export function normalizeUnifiedMetadata(opts = {}) {
   // -------------------------------------------------------------------------
   // 6. Finalize deterministic output arrays and statistics
   // -------------------------------------------------------------------------
-  const classes = [];
+  const classes = new Array(classMap.size);
   let cppClasses = 0;
   let objcClasses = 0;
   let swiftClasses = 0;
 
   const sortedIds = Array.from(classMap.keys()).sort(compareStringsCodepoint);
+  const backingRttiByFn = hasFastCxxRtti ? cxxRtti.byFunction : null;
   for (let i = 0; i < sortedIds.length; i++) {
     const rec = classMap.get(sortedIds[i]);
-    const methods = Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
-    const baseClassNames = Array.from(rec.baseSet).sort(compareStringsCodepoint);
-    classes.push({
-      id: rec.id,
-      language: rec.language,
-      className: rec.className,
-      namespacePath: rec.namespacePath,
-      shortName: rec.shortName,
-      baseClassNames,
-      methods,
-      confidence: rec.confidence,
-    });
+    const baseClassNames = rec.baseSet !== null && rec.baseSet.size > 0
+      ? (rec.baseSet.size === 1
+        ? [rec.baseSet.values().next().value]
+        : Array.from(rec.baseSet).sort(compareStringsCodepoint))
+      : EMPTY_STRINGS;
+    if (rec._lazyCxxClsList || rec._lazyExtraCxx) {
+      classes[i] = new LazyUnifiedClassRecord(rec, baseClassNames, backingRttiByFn);
+    } else {
+      let methods;
+      if (rec._methodsArr !== null) {
+        // Strictly ascending and deduplicated during registration; no Map/sort needed.
+        methods = rec._methodsArr;
+      } else if (rec.methodsByAddr !== null && rec.methodsByAddr.size > 0) {
+        methods = Array.from(rec.methodsByAddr.values()).sort((a, b) => compareBigInt(a.fnVa, b.fnVa));
+      } else {
+        methods = [];
+      }
+      classes[i] = new EagerUnifiedClassRecord(
+        rec.id,
+        rec.language,
+        rec.className,
+        rec.namespacePath,
+        rec.shortName,
+        baseClassNames,
+        methods,
+        rec.confidence,
+      );
+    }
     if (rec.language === 'cpp') cppClasses++;
     else if (rec.language === 'objc') objcClasses++;
     else if (rec.language === 'swift') swiftClasses++;

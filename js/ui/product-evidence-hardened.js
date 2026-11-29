@@ -1,13 +1,14 @@
 import { FUNCTION_TABS } from './registry.js';
-import { syncRouteNavigation } from './product-base.js';
+import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product-base.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs } from './primitives.js';
 import { addrHex } from '../format.js';
 import { uiRoot } from '../ui-root.js';
 
-const ja = () => (uiRoot()?.lang || navigator.language || 'ja').toLowerCase().startsWith('ja');
+const ja = () => (uiRoot()?.lang || globalThis.navigator?.language || 'ja').toLowerCase().startsWith('ja');
 const text = (j, e) => ja() ? j : e;
 const PAGE_SIZE = 100;
 const MAX_RENDERED_EVIDENCE = 5_000;
+const MAX_EVIDENCE_PAGES = 100;
 
 function addressText(value) {
   try { return addrHex(typeof value === 'bigint' ? value : BigInt(value)); }
@@ -92,8 +93,10 @@ function wrapRouteView(view, routeHost) {
 async function loadEvidencePages(app, address, rows, signal) {
   const snapshot = await app.analysisQueries.snapshot({ signal });
   let offset = 0;
+  let pages = 0;
   let finalResult = null;
-  while (rows.length < MAX_RENDERED_EVIDENCE) {
+  while (rows.length < MAX_RENDERED_EVIDENCE && pages < MAX_EVIDENCE_PAGES) {
+    pages += 1;
     const result = await app.analysisQueries.evidence(
       snapshot,
       { functionId:address },
@@ -105,19 +108,23 @@ async function loadEvidencePages(app, address, rows, signal) {
     const pageRows = Array.isArray(result.value) ? result.value : [];
     rows.push(...pageRows);
     const next = result.page?.next;
-    if (next == null || next === offset || pageRows.length === 0) break;
+    if (!Number.isSafeInteger(next) || next <= offset || pageRows.length === 0) break;
     offset = next;
   }
   return finalResult;
 }
 
 function renderCanonicalEvidence(app, router, route, meta, actions) {
-  let address;
-  try { address = BigInt(route.params.address); }
-  catch {
+  const address = safeNonNegativeBigInt(route.params.address);
+  if (address == null) {
     const invalid = screen(text('根拠', 'Evidence'), { id:'function' });
     invalid.body.append(errorState(text('関数アドレスが不正です', 'Invalid function address'), String(route.params.address || '')));
     return { root:invalid.root };
+  }
+  if (!app.store?.get?.('fileInfo')) {
+    const unbound = screen(text('根拠', 'Evidence'), { id:'function', subtitle:addressText(address) });
+    unbound.body.append(renderBinaryUnboundCard(app));
+    return { root:unbound.root };
   }
 
   // Same heading as the other function tabs: the function, not the tab name.
@@ -130,6 +137,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('根拠を集めています…', 'Collecting evidence…')));
   s.body.append(content);
+  let disposed = false;
 
   (async () => {
     try {
@@ -147,7 +155,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
           if (!staleSnapshot(error) || attempt >= 3 || meta.signal?.aborted) throw error;
         }
       }
-      if (meta.signal?.aborted) return;
+      if (disposed || meta.signal?.aborted) return;
 
       if (!rows.length) {
         const reason = finalResult?.status?.reason || null;
@@ -186,13 +194,14 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
       }
       content.replaceChildren(...nodes);
     } catch (error) {
-      if (!meta.signal?.aborted) {
-        content.replaceChildren(errorState(text('根拠を表示できませんでした', 'Could not show evidence'), String(error?.message || error)));
+      if (!disposed && !meta.signal?.aborted) {
+        if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));
+        else content.replaceChildren(errorState(text('根拠を表示できませんでした', 'Could not show evidence'), String(error?.message || error)));
       }
     }
   })();
 
-  return { root:s.root, dispose:() => { tabbar.disposeScrollStrip?.(); } };
+  return { root:s.root, dispose:() => { disposed = true; tabbar.disposeScrollStrip?.(); } };
 }
 
 export function installCanonicalProductEvidence(app, installed) {

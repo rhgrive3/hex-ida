@@ -380,9 +380,9 @@ function buildNormalizedEnrichmentMap(enrichmentsByVa) {
   return map;
 }
 
-function collectLowerTags(fn, enrichment) {
+function collectLowerTags(fn, wasmHints) {
   const tags = new Set();
-  const sources = [fn?.tags, enrichment?.wasmHints?.tags];
+  const sources = [fn?.tags, wasmHints?.tags];
   for (const list of sources) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
@@ -496,10 +496,12 @@ export function rankStarterFunctions(functions = [], { limit = 5, enrichmentsByV
       rawName,
     ) || `sub_${vaHex.slice(2)}`;
 
-    const tags = collectLowerTags(fn, enrichment);
-    const wasmHints = enrichment?.wasmHints && typeof enrichment.wasmHints === 'object'
+    const wasmHints = enrichment?.wasmHints
+      && typeof enrichment.wasmHints === 'object'
+      && enrichment.wasmHints.available !== false
       ? enrichment.wasmHints
       : null;
+    const tags = collectLowerTags(fn, wasmHints);
 
     const callgraphRole = typeof wasmHints?.callgraph?.roleName === 'string'
       ? wasmHints.callgraph.roleName.trim().toLowerCase()

@@ -80,7 +80,41 @@ export function isWasmBulkMemorySupported() {
   }
 }
 
+export async function initHexEngineWasmAsync(opts = null) {
+  if (!wasmModuleApi || typeof wasmModuleApi.initHexEngineWasmAsync !== 'function') {
+    return null;
+  }
+  try {
+    return (await wasmModuleApi.initHexEngineWasmAsync(opts)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getHexEngineLastError() {
+  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineLastError !== 'function') {
+    return null;
+  }
+  try {
+    return wasmModuleApi.getHexEngineLastError();
+  } catch {
+    return null;
+  }
+}
+
+export function getHexEngineStatus() {
+  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineStatus !== 'function') {
+    return { ready: false, failed: false, bulkMemorySupported: false, source: null, error: null };
+  }
+  try {
+    return wasmModuleApi.getHexEngineStatus();
+  } catch {
+    return { ready: false, failed: true, bulkMemorySupported: false, source: null, error: null };
+  }
+}
+
 export function resetHexEngineForTest() {
+  activeProgramScanGeneration = 0;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
     wasmModuleApi.resetHexEngineForTest();
   }
@@ -699,6 +733,54 @@ const WASM_GENERAL_LIBC_SPECS = {
   __ctype_b_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_b_loc()', regs: ['x0'], needUintptr: true },
   __ctype_tolower_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_tolower_loc()', regs: ['x0'], needUintptr: true },
   __ctype_toupper_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_toupper_loc()', regs: ['x0'], needUintptr: true },
+  __strcpy_chk: { hdr: '<string.h>', proto: 'extern char *__strcpy_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strcpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  __stpcpy_chk: { hdr: '<string.h>', proto: 'extern char *__stpcpy_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__stpcpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  __strncpy_chk: { hdr: '<string.h>', proto: 'extern char *__strncpy_chk(char *, const char *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strncpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __strcat_chk: { hdr: '<string.h>', proto: 'extern char *__strcat_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strcat_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  __strncat_chk: { hdr: '<string.h>', proto: 'extern char *__strncat_chk(char *, const char *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strncat_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __memcpy_chk: { hdr: '<string.h>', proto: 'extern void *__memcpy_chk(void *, const void *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__memcpy_chk((void *)(uintptr_t)x0, (const void *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __memmove_chk: { hdr: '<string.h>', proto: 'extern void *__memmove_chk(void *, const void *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__memmove_chk((void *)(uintptr_t)x0, (const void *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __memset_chk: { hdr: '<string.h>', proto: 'extern void *__memset_chk(void *, int, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__memset_chk((void *)(uintptr_t)x0, (int)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __sprintf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __sprintf_chk(char *, int, size_t, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__sprintf_chk((char *)(uintptr_t)x0, (int)x1, (size_t)x2, (const char *)(uintptr_t)x3)',
+    regs: ['x0', 'x1', 'x2', 'x3'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 3, kind: 'printf', fn: '__sprintf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(char *)(uintptr_t)x0, (int)x1, (size_t)x2, (const char *)(uintptr_t)x3', fixedRegs: ['x0', 'x1', 'x2', 'x3'] },
+  },
+  __snprintf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __snprintf_chk(char *, size_t, int, size_t, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__snprintf_chk((char *)(uintptr_t)x0, (size_t)x1, (int)x2, (size_t)x3, (const char *)(uintptr_t)x4)',
+    regs: ['x0', 'x1', 'x2', 'x3', 'x4'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 4, kind: 'printf', fn: '__snprintf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(char *)(uintptr_t)x0, (size_t)x1, (int)x2, (size_t)x3, (const char *)(uintptr_t)x4', fixedRegs: ['x0', 'x1', 'x2', 'x3', 'x4'] },
+  },
+  __printf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __printf_chk(int, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__printf_chk((int)x0, (const char *)(uintptr_t)x1)',
+    regs: ['x0', 'x1'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 1, kind: 'printf', fn: '__printf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(int)x0, (const char *)(uintptr_t)x1', fixedRegs: ['x0', 'x1'] },
+  },
+  __fprintf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __fprintf_chk(FILE *, int, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__fprintf_chk((FILE *)(uintptr_t)x0, (int)x1, (const char *)(uintptr_t)x2)',
+    regs: ['x0', 'x1', 'x2'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 2, kind: 'printf', fn: '__fprintf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(FILE *)(uintptr_t)x0, (int)x1, (const char *)(uintptr_t)x2', fixedRegs: ['x0', 'x1', 'x2'] },
+  },
   pow: { hdr: '<math.h>', ret: 'd0', call: 'pow(d0, d1)', regs: ['d0', 'd1'] },
   sqrt: { hdr: '<math.h>', ret: 'd0', call: 'sqrt(d0)', regs: ['d0'] },
   sqrtf: { hdr: '<math.h>', ret: 'd0', call: '(double)sqrtf((float)d0)', regs: ['d0'] },
@@ -2654,7 +2736,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
           let foundCaller = false;
           for (let li = 0; li < outLines.length; li += 1) {
             if (!outLines[li].includes(bareNeedle)) continue;
-            const inferred = inferCallerDefinedArgRegs(outLines, li);
+            const inferred = inferCallerDefinedArgRegs(outLines, li, bareNeedle);
             if (inferred.found) {
               foundCaller = true;
               if (inferred.intCount > bestInt) bestInt = inferred.intCount;
@@ -5188,5 +5270,149 @@ export function wasmExtractElfSymbols(
     };
   } catch {
     return noteFallback('elf_symbols', 'wasm_exception');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ARM64 Stateful Single-Pass ProgramScan API
+// ---------------------------------------------------------------------------
+let activeProgramScanGeneration = 0;
+let nextProgramScanGeneration = 1;
+
+export function wasmCreateArm64ProgramScanSession(opts = {}) {
+  if (getEngineMode(opts) === 'js') return noteFallback('program_scan', 'wasm_disabled');
+  if (activeProgramScanGeneration !== 0) return noteFallback('program_scan', 'session_busy');
+  const ex = getHexEngineExportsSafe(opts);
+  if (
+    !isWasmBulkMemorySupported()
+    || !ex
+    || !ex.memory
+    || typeof ex.hex_arm64_program_scan_init !== 'function'
+    || typeof ex.hex_arm64_program_scan_add_func_starts !== 'function'
+    || typeof ex.hex_arm64_program_scan_chunk !== 'function'
+    || typeof ex.hex_engine_scratch_alloc !== 'function'
+    || typeof ex.hex_engine_scratch_reset !== 'function'
+  ) {
+    return noteFallback('program_scan', 'wasm_unavailable');
+  }
+
+  const rangeStart = BigInt(opts.rangeStart ?? 0n);
+  const totalWords = (opts.totalWords >>> 0);
+  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0);
+
+  try {
+    const rsLo = Number(rangeStart & 0xffffffffn) >>> 0;
+    const rsHi = Number((rangeStart >> 32n) & 0xffffffffn) >>> 0;
+    const initStatus = ex.hex_arm64_program_scan_init(rsLo, rsHi, totalWords, flags);
+    if (initStatus !== HEX_OK) {
+      return noteFallback('program_scan', `init_status_${initStatus}`);
+    }
+
+    const fnStarts = opts.functionStarts;
+    if (fnStarts && fnStarts.length > 0) {
+      const BATCH = 16384; // 128 KiB
+      for (let off = 0; off < fnStarts.length; off += BATCH) {
+        const cnt = Math.min(BATCH, fnStarts.length - off);
+        ex.hex_engine_scratch_reset();
+        try {
+          const ptr = ex.hex_engine_scratch_alloc(cnt * 8) >>> 0;
+          if (!ptr) return noteFallback('program_scan', 'oom');
+          const view = new BigUint64Array(ex.memory.buffer, ptr, cnt);
+          for (let i = 0; i < cnt; i += 1) {
+            view[i] = BigInt(fnStarts[off + i]);
+          }
+          const st = ex.hex_arm64_program_scan_add_func_starts(ptr, cnt);
+          if (st !== HEX_OK) return noteFallback('program_scan', `starts_status_${st}`);
+        } finally {
+          ex.hex_engine_scratch_reset();
+        }
+      }
+    }
+
+    // 32768 words/sub-chunk: 128K(words) + 32K(kinds) + 512K(calls) + 512K(refs) + 32K(refKind) + 16B = 1216 KiB < 1536 KiB
+    const SUB_CHUNK_WORDS = 32768;
+    const sessionGen = nextProgramScanGeneration++;
+    activeProgramScanGeneration = sessionGen;
+    let disposed = false;
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      if (activeProgramScanGeneration === sessionGen) {
+        activeProgramScanGeneration = 0;
+      }
+    };
+
+    recordWasmCall('program_scan');
+    return {
+      dispose,
+      scanChunk(wordsU32, count, onSubChunk) {
+        if (disposed || activeProgramScanGeneration !== sessionGen) {
+          throw new Error('program_scan:session_disposed');
+        }
+        const total = count >>> 0;
+        let pos = 0;
+        while (pos < total) {
+          const n = Math.min(SUB_CHUNK_WORDS, total - pos);
+          ex.hex_engine_scratch_reset();
+          try {
+            const wordsPtr = ex.hex_engine_scratch_alloc(n * 4) >>> 0;
+            const kindsPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
+            const callFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const callToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const refFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const refToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const refKindPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
+            const countsPtr = ex.hex_engine_scratch_alloc(16) >>> 0;
+            if (
+              !wordsPtr || !kindsPtr || !callFromPtr || !callToPtr
+              || !refFromPtr || !refToPtr || !refKindPtr || !countsPtr
+            ) {
+              throw new Error('program_scan:oom');
+            }
+
+            const memBuf = ex.memory.buffer;
+            const srcWords = new Uint32Array(wordsU32.buffer, wordsU32.byteOffset + pos * 4, n);
+            new Uint32Array(memBuf, wordsPtr, n).set(srcWords);
+
+            const st = ex.hex_arm64_program_scan_chunk(
+              wordsPtr,
+              n,
+              kindsPtr,
+              callFromPtr,
+              callToPtr,
+              n,
+              refFromPtr,
+              refToPtr,
+              refKindPtr,
+              n,
+              countsPtr,
+            );
+            if (st !== HEX_OK) {
+              throw new Error(`program_scan:status_${st}`);
+            }
+
+            const outBuf = ex.memory.buffer;
+            const counts = new Uint32Array(outBuf, countsPtr, 2);
+            const nCalls = counts[0];
+            const nRefs = counts[1];
+            onSubChunk(
+              new Uint8Array(outBuf, kindsPtr, n),
+              nCalls > 0 ? new BigUint64Array(outBuf, callFromPtr, nCalls) : null,
+              nCalls > 0 ? new BigUint64Array(outBuf, callToPtr, nCalls) : null,
+              nCalls,
+              nRefs > 0 ? new BigUint64Array(outBuf, refFromPtr, nRefs) : null,
+              nRefs > 0 ? new BigUint64Array(outBuf, refToPtr, nRefs) : null,
+              nRefs > 0 ? new Uint8Array(outBuf, refKindPtr, nRefs) : null,
+              nRefs,
+            );
+          } finally {
+            ex.hex_engine_scratch_reset();
+          }
+          pos += n;
+        }
+      },
+    };
+  } catch {
+    return noteFallback('program_scan', 'wasm_exception');
   }
 }

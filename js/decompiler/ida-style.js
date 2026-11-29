@@ -401,7 +401,7 @@ function recFromLine(item) {
 function recToLine(rec, usesObjects) {
   const text = rec.blank ? '' : unmask(rec.code, rec.lits) + (rec.cmt ? (rec.code ? ' ' : '') + rec.cmt : '');
   if (!usesObjects) return rec.blank ? '' : '    '.repeat(Math.max(0, rec.indent)) + text;
-  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null };
+  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null, _origIdx: -1 };
   // Keep the decompiler's own line kind: provenance keys (`L<n>:<kind>`) depend on it.
   return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
 }
@@ -1002,7 +1002,8 @@ export function matchMagicDivision(expanded) {
   if (twoShift && !/>>32>>/.test(twoShift[3])
     && /\((?:int|int32_t|int32)\)\s*\(\s*\((?:unsigned __int64|uint64_t|uint64)\)/.test(expanded)) {
     // `(int)(t >> 32) >> s` is `t >> (32 + s)` for the 64-bit product t
-    return matchMagicDivision(expanded.replace(/>>\s*32\s*\)\s*>>\s*(\d+)/, (all, k) => `>> ${32 + Number(k)})`));
+    const collapsed = expanded.replace(/>>\s*32\s*\)\s*>>\s*(\d+)/, (all, k) => `>> ${32 + Number(k)})`);
+    if (collapsed !== expanded) return matchMagicDivision(collapsed);
   }
   let m = new RegExp(`^${id}\\*${lit}>>(\\d+)\\+\\1\\*\\2>>63$`).exec(flat)
     || new RegExp(`^${lit}\\*${id}>>(\\d+)\\+\\1\\*\\2>>63$`).exec(flat);
@@ -1043,24 +1044,26 @@ const FLAG_CONDS = [
 ].sort((x, y) => y[0].length - x[0].length);
 
 /** Comparison text for condition `cc` on flags from `a OP b` (or a TST of `a`). */
-function flagComparison(kind, cc, w, a, b) {
+function flagComparison(kind, cc, w, a, b, { isExactA = false, isExactB = false } = {}) {
   const s = w === 32 ? 'int32_t' : 'int64_t';
   const u = w === 32 ? 'uint32_t' : 'uint64_t';
   const sa = `(${s})${paren(a)}`;
+  const ua = (w === 32 && !isExactA) ? `(${u})${paren(a)}` : paren(a);
+  const ub = b == null ? null : ((w === 32 && !isExactB) ? `(${u})${paren(b)}` : paren(b));
   if (kind === 'sub') {
     const sb = `(${s})${paren(b)}`;
     return {
-      eq: `${a} == ${b}`, ne: `${a} != ${b}`, hs: `${a} >= ${b}`, lo: `${a} < ${b}`,
-      hi: `${a} > ${b}`, ls: `${a} <= ${b}`, ge: `${sa} >= ${sb}`, lt: `${sa} < ${sb}`,
-      gt: `${sa} > ${sb}`, le: `${sa} <= ${sb}`, mi: `(${s})(${u})(${a} - ${b}) < 0`, pl: `(${s})(${u})(${a} - ${b}) >= 0`,
+      eq: `${ua} == ${ub}`, ne: `${ua} != ${ub}`, hs: `${ua} >= ${ub}`, lo: `${ua} < ${ub}`,
+      hi: `${ua} > ${ub}`, ls: `${ua} <= ${ub}`, ge: `${sa} >= ${sb}`, lt: `${sa} < ${sb}`,
+      gt: `${sa} > ${sb}`, le: `${sa} <= ${sb}`, mi: `(${s})(${u})(${ua} - ${ub}) < 0`, pl: `(${s})(${u})(${ua} - ${ub}) >= 0`,
     }[cc] ?? null;
   }
   if (kind === 'add') {
-    return { eq: `(${u})(${a} + ${b}) == 0`, ne: `(${u})(${a} + ${b}) != 0`, mi: `(${s})(${u})(${a} + ${b}) < 0`, pl: `(${s})(${u})(${a} + ${b}) >= 0` }[cc] ?? null;
+    return { eq: `(${u})(${ua} + ${ub}) == 0`, ne: `(${u})(${ua} + ${ub}) != 0`, mi: `(${s})(${u})(${ua} + ${ub}) < 0`, pl: `(${s})(${u})(${ua} + ${ub}) >= 0` }[cc] ?? null;
   }
   // TST/ANDS: C = V = 0
   return {
-    eq: `${a} == 0`, ne: `${a} != 0`, mi: `${sa} < 0`, pl: `${sa} >= 0`, ge: `${sa} >= 0`, lt: `${sa} < 0`,
+    eq: `${ua} == 0`, ne: `${ua} != 0`, mi: `${sa} < 0`, pl: `${sa} >= 0`, ge: `${sa} >= 0`, lt: `${sa} < 0`,
     gt: `${sa} > 0`, le: `${sa} <= 0`, vc: '1', vs: '0', lo: '1', hs: '0', hi: '0', ls: '1',
   }[cc] ?? null;
 }
@@ -1134,7 +1137,7 @@ function foldConditionFlags(body, { bodyIndent, addTemp }) {
     let code = recs[ri].code;
     for (const [text, cc] of FLAG_CONDS) {
       if (!code.includes(text)) continue;
-      const cmp = flagComparison(p.kind, cc, p.w, a, b);
+      const cmp = flagComparison(p.kind, cc, p.w, a, b, { isExactA: p.tempA != null, isExactB: p.tempB != null });
       if (cmp == null) return false;
       code = code.split(text).join(`(${cmp})`);
     }
@@ -1429,7 +1432,7 @@ function idaStyleCore(lines, options) {
   let prelude = recs.slice(0, sigIdx);
   if (options.hideCompilePrelude !== false) {
     prelude = prelude.filter((r) => !(r.blank || isCompilePrelude(r.code, r.cmt)));
-    if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], blank: true, code: '', cmt: '', kind: 'blank' });
+    if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], src: null, blank: true, code: '', cmt: '', kind: 'blank' });
   }
   const sigRec = recs[sigIdx];
   const tail = recs.slice(close + 1);
@@ -2282,7 +2285,7 @@ export function idaStyleLines(lines, options = {}) {
       if (!seg.helper) {
         if (helperNames.length && !out.some((x) => lineText(x).startsWith('// helper functions'))) {
           const note = `// helper functions shown on their own pages: ${helperNames.join(', ')}`;
-          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null } : note);
+          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null, _origIdx: -1 } : note);
         }
         out.push(...segLines);
         continue;

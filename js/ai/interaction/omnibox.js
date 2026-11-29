@@ -153,7 +153,7 @@ export function compareSearchResults(a, b) {
     return 1;
   }
 
-  return nameA.localeCompare(nameB);
+  return nameA < nameB ? -1 : nameA > nameB ? 1 : 0;
 }
 
 /**

@@ -123,8 +123,9 @@ export function createActionRunner(app, { ui, assistant } = {}) {
         return;
       }
       case 'show-xrefs': {
-        if (addr == null) return;
-        showXrefs(app, addr);
+        const targetAddr = toAddressBigInt(addr);
+        if (targetAddr == null) return;
+        showXrefs(app, targetAddr);
         if (narrow() && assistant) assistant.collapse();
         return;
       }

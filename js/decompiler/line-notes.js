@@ -225,7 +225,7 @@ export function explainDecompiledLine(text, options = {}) {
   if (typeof options?.stringAt !== 'function') return base;
   let hitLit = null;
   let str = null;
-  for (const m of stripComment(String(text ?? '')).matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/g)) {
+  for (const m of stripComment(String(text ?? '')).matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*|global_[0-9A-Fa-f]{3,})\b/g)) {
     const found = options.stringAt(m[1]);
     if (found != null) { hitLit = m[1]; str = found; break; }
   }
@@ -276,7 +276,7 @@ function explainLine(text) {
     if (kw === 'while') return note(`${w.ja.replace(/とき$/, '間')}、繰り返す`, `repeat ${w.en.replace(/^when/, 'while')}`);
     const pre = kw === 'else if' ? note('そうでなく、', 'otherwise, ') : note('', '');
     if (!rest || rest === '{') return note(`${pre.ja}${w.ja}だけ、次の { } を実行する`, `${pre.en}${w.en}: run the next block`);
-    if (/^(?:\{\s*)?(?:[^{}]*;\s*)*return\b/.test(rest)) {
+    if (/^(?:\{\s*)?(?:[^{};]*;\s*)*return\b/.test(rest)) {
       const rv = /return\b\s*([^;]*);/.exec(rest);
       const r = returnNote(rv ? rv[1] : '');
       return note(`${pre.ja}${w.ja}、${r.ja}`, `${pre.en}${w.en}: ${r.en}`);
@@ -326,11 +326,11 @@ function explainLine(text) {
 }
 
 /** Adds a `note` to line objects that have none. Never overwrites an existing note. */
-export function withLineNotes(lines, lang = 'ja') {
+export function withLineNotes(lines, lang = 'ja', options = {}) {
   if (!Array.isArray(lines)) return [];
   return lines.map((line) => {
     if (!line || typeof line !== 'object' || line.note || line.kind === 'blank' || line.kind === 'sig') return line;
-    const n = explainDecompiledLine(line.text);
+    const n = explainDecompiledLine(line.text, options);
     return n ? { ...line, note: lang === 'en' ? n.en : n.ja } : line;
   });
 }

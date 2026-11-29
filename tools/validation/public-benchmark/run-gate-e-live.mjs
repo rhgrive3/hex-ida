@@ -170,7 +170,12 @@ async function main() {
   let reexec = null;
   const reexecFile = optionValue(args, '--reexec');
   if (reexecFile) {
-    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout.trim();
+    const gitHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' });
+    if (gitHead.status !== 0 || typeof gitHead.stdout !== 'string' || !gitHead.stdout.trim()) {
+      const detail = gitHead.error?.message || (typeof gitHead.stderr === 'string' && gitHead.stderr.trim()) || `exit ${gitHead.status}`;
+      throw new Error(`gate-e-live-git-head-failed: ${detail}`);
+    }
+    const head = gitHead.stdout.trim();
     const wasmSha256 = createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'wasm/hex_engine.wasm'))).digest('hex');
     reexec = loadReexecEvidence(JSON.parse(fs.readFileSync(reexecFile, 'utf8')), { headSha: head, wasmSha256 });
   }

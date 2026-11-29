@@ -4,7 +4,7 @@
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
-const SCRATCH_CHUNK_MAX = 1536 * 1024;
+const SCRATCH_CHUNK_MAX = 960 * 1024; // 960 KiB + 384 KiB fieldmd out <= 1.5 MiB WASM scratch arena
 const PTR_CHUNK_MAX = 512 * 1024;
 const REL32_CHUNK_MAX = 256 * 1024;
 const FIELDMD_CHUNK_MAX_OUT = 16384;

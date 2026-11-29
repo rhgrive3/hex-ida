@@ -67,7 +67,8 @@ export function scanModuleBoundaries(options = {}) {
   }
 
   walk(absoluteRoot);
-  return violations.sort((a, b) => a.importer.localeCompare(b.importer) || a.target.localeCompare(b.target) || a.rule.localeCompare(b.rule));
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  return violations.sort((a, b) => cmp(a.importer, b.importer) || cmp(a.target, b.target) || cmp(a.rule, b.rule));
 }
 
 export function validateModuleBoundaries(options = {}) {

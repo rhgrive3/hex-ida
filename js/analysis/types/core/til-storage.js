@@ -250,12 +250,13 @@ export class IndexedDbTilStorage {
   _open() {
     if (!this._idb) return Promise.reject(new Error('IndexedDB unavailable'));
     if (this._dbPromise) return this._dbPromise;
-    this._dbPromise = new Promise((resolve, reject) => {
+    let syncFailed = false;
+    const openPromise = new Promise((resolve, reject) => {
       let req;
       try {
         req = this._idb.open(this.dbName, 1);
       } catch (err) {
-        this._dbPromise = null;
+        syncFailed = true;
         reject(err);
         return;
       }
@@ -267,15 +268,18 @@ export class IndexedDbTilStorage {
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => {
-        this._dbPromise = null;
+        syncFailed = true;
+        if (this._dbPromise === openPromise) this._dbPromise = null;
         reject(req.error || new Error('IndexedDB open failed'));
       };
       req.onblocked = () => {
-        this._dbPromise = null;
+        syncFailed = true;
+        if (this._dbPromise === openPromise) this._dbPromise = null;
         reject(new Error('IndexedDB open blocked'));
       };
     });
-    return this._dbPromise;
+    if (!syncFailed) this._dbPromise = openPromise;
+    return openPromise;
   }
 
   async get(key) {

@@ -41,7 +41,7 @@ export function verifyProvenance({ entities = [], roots = [] } = {}) {
     if (originAnchors(origin).some((anchor) => rootAnchors.has(anchor))) { cache.set(id, true); return true; }
     const nextStack = new Set(stack); nextStack.add(id);
     const grounded = originParents(origin).some((parent) => descends(parent, nextStack));
-    cache.set(id, grounded);
+    if (grounded || stack.size === 0) cache.set(id, grounded);
     return grounded;
   };
 
@@ -54,7 +54,7 @@ export function verifyProvenance({ entities = [], roots = [] } = {}) {
     }
     if (!descends(id)) losses.push({ id, kind: String(entity.kind ?? 'unknown'), reason: 'origin-not-grounded' });
   }
-  losses.sort((a, b) => a.id.localeCompare(b.id) || a.kind.localeCompare(b.kind));
+  losses.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
   return Object.freeze({ provenanceLossCount: losses.length, losses: Object.freeze(losses) });
 }
 

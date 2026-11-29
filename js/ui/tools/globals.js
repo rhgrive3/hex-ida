@@ -123,8 +123,12 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
   for (const global of rows.slice(0, 300)) {
     rowsList.append(tapRow(global.readable || global.name || ('off_' + global.addr.toString(16).toUpperCase()), {
       sub:addrHex(global.addr) + '  ·  ' + (global.region || '')
-        + (pending ? '  ·  参照数を集計中' : '  ·  ' + global.refs + ' か所から参照')
-        + (global.named ? '' : '\n（名前は残っていません。参照の多さから見つけました）'),
+        + (pending
+          ? pick('  ·  参照数を集計中', '  ·  counting references')
+          : (global.refs != null
+            ? pick('  ·  ' + global.refs + ' か所から参照', '  ·  ' + global.refs + ' refs')
+            : pick('  ·  参照数未集計', '  ·  refs unavailable')))
+        + (global.named ? '' : pick('\n（名前は残っていません。参照の多さから見つけました）', '\n(Unnamed; found by reference count)')),
       onTap:() => { sheet.close(); app.goToAddress(global.addr, { announce:true }); },
     }));
   }
@@ -133,7 +137,7 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
 
 export function showGlobals(app) {
   const controller = new AbortController();
-  const sheet = new Sheet('グローバル変数', { onClose:() => controller.abort('globals-sheet-closed') });
+  const sheet = new Sheet(pick('グローバル変数', 'Global variables'), { onClose:() => controller.abort('globals-sheet-closed') });
   const host = el('div');
   sheet.body.append(host);
   const regions = app.store.get('regions') || [];

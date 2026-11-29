@@ -54,17 +54,38 @@ function expand(button, open) {
  * one way to keep aria-expanded honest that cannot leak a listener.
  */
 let expandedButton = null;
-function trackExpanded(button) {
+let expandedTimer = 0;
+export function clearExpandedTracker(button = null) {
+  if (button && expandedButton !== button) return;
+  clearTimeout(expandedTimer);
+  expandedTimer = 0;
+  if (expandedButton) {
+    expand(expandedButton, false);
+    expandedButton = null;
+  }
+}
+
+export function trackExpanded(button) {
+  clearTimeout(expandedTimer);
+  expandedTimer = 0;
   if (expandedButton && expandedButton !== button) expand(expandedButton, false);
   expandedButton = button;
   expand(button, true);
+  const menuNode = typeof document !== 'undefined' ? document.querySelector('#overlays .menu') : null;
   const poll = () => {
+    expandedTimer = 0;
     if (expandedButton !== button) return;
-    if (document.querySelector('#overlays .menu')) { setTimeout(poll, 150); return; }
+    if (button.isConnected === false) {
+      expand(button, false);
+      expandedButton = null;
+      return;
+    }
+    const stillOpen = menuNode ? menuNode.isConnected : !!document.querySelector('#overlays .menu');
+    if (stillOpen) { expandedTimer = setTimeout(poll, 150); return; }
     expand(button, false);
     expandedButton = null;
   };
-  setTimeout(poll, 150);
+  expandedTimer = setTimeout(poll, 150);
 }
 
 export function openSessionMenu({ button, session, ja = true, onChange = () => {} }) {
@@ -116,17 +137,16 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
     trackExpanded(button);
     return;
   }
-  for (const provider of capabilities.providers) {
-    const isCurrent = provider.id === selection.provider;
+  const provider = findProvider(capabilities, selection.provider);
+  for (const entry of capabilities.providers) {
+    const isCurrent = !!provider && entry.id === provider.id;
     if (isCurrent) currentIndex = items.length;
-    const note = provider.available === false ? (ja ? '（利用不可）' : ' (unavailable)') : '';
+    const note = entry.available === false ? (ja ? '（利用不可）' : ' (unavailable)') : '';
     items.push({
-      label: (isCurrent ? '✓ ' : '') + provider.label + note,
-      action: () => { session.setSelection(selectionForProvider(capabilities, provider.id, selection)); onChange(); },
+      label: (isCurrent ? '✓ ' : '') + entry.label + note,
+      action: () => { if (session.busy) return; session.setSelection(selectionForProvider(capabilities, entry.id, selection)); onChange(); },
     });
   }
-
-  const provider = findProvider(capabilities, selection.provider);
   if (provider && provider.models.length) {
     items.push('-');
     for (const model of provider.models) {
@@ -134,7 +154,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
       const note = model.available === false ? (ja ? '（利用不可）' : ' (unavailable)') : '';
       items.push({
         label: (isCurrent ? '✓ ' : '') + model.label + note,
-        action: () => { session.setSelection(selectionForModel(capabilities, provider.id, model.id, selection)); onChange(); },
+        action: () => { if (session.busy) return; session.setSelection(selectionForModel(capabilities, provider.id, model.id, selection)); onChange(); },
       });
     }
   }
@@ -147,7 +167,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
       const isCurrent = level.id === selection.reasoning;
       items.push({
         label: (isCurrent ? '✓ ' : '') + level.label,
-        action: () => { session.setSelection({ reasoning: level.id }); onChange(); },
+        action: () => { if (session.busy) return; session.setSelection({ reasoning: level.id }); onChange(); },
       });
     }
   }
@@ -182,7 +202,12 @@ function openDialog({ title, build, ja }) {
   const returnFocus = document.activeElement;
   const { backdrop, root } = dialogShell(title);
   const actions = h('div', 'actions');
+  let focusFrame = 0;
   const close = () => {
+    if (focusFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(focusFrame);
+      focusFrame = 0;
+    }
     document.removeEventListener('keydown', key, true);
     backdrop.remove();
     root.remove();
@@ -190,15 +215,49 @@ function openDialog({ title, build, ja }) {
       try { returnFocus.focus({ preventScroll: true }); } catch { /* best effort */ }
     }
   };
-  const key = (event) => { if (event.key === 'Escape') { event.preventDefault(); close(); } };
+  const key = (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const focusable = [...root.querySelectorAll('button, input, textarea, [tabindex]:not([tabindex="-1"])')]
+      .filter((node) => !node.disabled && !node.hidden);
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (typeof root.contains === 'function' && !root.contains(document.activeElement)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+      return;
+    }
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  };
   const cancel = uiButton(ja ? 'やめる' : 'Cancel', { cls: 'ai-dialog-cancel', onClick: close });
-  const { body, confirm } = build({ close });
+  const { body, confirm, initialFocus, selectOnFocus } = build({ close });
   if (body) root.append(body);
   actions.append(cancel, confirm);
   root.append(actions);
   overlayHost().append(backdrop, root);
   backdrop.addEventListener('click', close);
   document.addEventListener('keydown', key, true);
+  const target = initialFocus || cancel;
+  const applyFocus = () => {
+    if (!root.isConnected || !target || !target.isConnected) return;
+    try { target.focus({ preventScroll: true }); } catch { /* best effort */ }
+    if (selectOnFocus && typeof target.select === 'function') {
+      try { target.select(); } catch { /* best effort */ }
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    focusFrame = requestAnimationFrame(() => { focusFrame = 0; applyFocus(); });
+  } else {
+    applyFocus();
+  }
   return { root, close };
 }
 
@@ -215,14 +274,19 @@ export function openRename({ session, ja = true, onChange = () => {} }) {
     build: ({ close }) => {
       const apply = () => { session.renameConversation(conversation.id, input.value); onChange(); close(); };
       input.addEventListener('keydown', (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key !== 'Enter') return;
         event.preventDefault();
         apply();
       });
-      return { body: input, confirm: uiButton(ja ? '変える' : 'Rename', { cls: 'ai-dialog-confirm', onClick: apply }) };
+      return {
+        body: input,
+        confirm: uiButton(ja ? '変える' : 'Rename', { cls: 'ai-dialog-confirm', onClick: apply }),
+        initialFocus: input,
+        selectOnFocus: true,
+      };
     },
   });
-  requestAnimationFrame(() => { input.focus(); input.select(); });
   return dialog;
 }
 

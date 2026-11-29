@@ -13,6 +13,8 @@ const DEFAULT_MAX_CLASSES = 20000;
 const MAX_SAMPLE_FUNCTIONS = 8;
 const MAX_REASONABLE_OFFSET = 0x10000000; // 256 MiB struct offset guard
 const MAX_REASONABLE_WIDTH = 1024;
+const MAX_SAFE_BIGINT = 0x1fffffffffffffn;
+const NORMALIZED_FNS_META = Symbol.for('hex.normalizedFunctions');
 const HEX_OR_DEC_VA_RE = /^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/;
 
 function toBigIntVa(value) {
@@ -76,12 +78,15 @@ function compareBigIntAsc(a, b) {
 /**
  * Normalize diverse function list / SymbolIndex / ProgramIndex inputs into a
  * sorted, deduplicated array of `{ start: bigint, end: bigint | null }`.
- * When `end` is explicitly provided it is preserved; otherwise neighboring
- * function starts bound each interval (last entry remains open-ended if no
- * explicit end was supplied).
+ * Zero-copy reuses arrays tagged with `NORMALIZED_FNS_META`.
  */
 function normalizeFunctionRanges(functions, textHiBig = null) {
   if (!functions) return [];
+
+  if (Array.isArray(functions) && functions[NORMALIZED_FNS_META]) {
+    return functions;
+  }
+
   const byStart = new Map();
 
   const addCandidate = (rawStart, rawEnd, rawSize) => {
@@ -237,6 +242,24 @@ function findContainingFunctionVa(sortedRanges, va) {
   return fn.start;
 }
 
+function findContainingFunctionIdxNum(startsNum, endsNum, len, vaNum) {
+  let lo = 0;
+  let hi = len - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const s = startsNum[mid];
+    if (s <= vaNum) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidate < 0) return -1;
+  return vaNum < endsNum[candidate] ? candidate : -1;
+}
+
 function normalizeAccessesByFunc(accessesByFunc) {
   const out = new Map();
   if (!accessesByFunc) return out;
@@ -273,12 +296,27 @@ function normalizeAccessesByFunc(accessesByFunc) {
   return out;
 }
 
-function ingestRmwHits(targetByFunc, rmwSource, textVaBig, sortedRanges) {
+function ingestRmwHits(targetByFunc, rmwSource, textVaBig, sortedRanges, fnFilter) {
   if (!rmwSource) return;
   const hits = Array.isArray(rmwSource)
     ? rmwSource
     : (Array.isArray(rmwSource.hits) ? rmwSource.hits : null);
   if (!hits || hits.length === 0) return;
+
+  const rangeLen = sortedRanges.length;
+  const meta = rangeLen > 0 ? sortedRanges[NORMALIZED_FNS_META] : null;
+  const useFastNum = Boolean(
+    meta
+    && meta.safe53
+    && meta.startsNum
+    && meta.endsNum
+    && textVaBig >= 0n
+    && textVaBig <= MAX_SAFE_BIGINT
+  );
+  const startsNum = useFastNum ? meta.startsNum : null;
+  const endsNum = useFastNum ? meta.endsNum : null;
+  const textVaNum = useFastNum ? Number(textVaBig) : 0;
+  let lastIdx = 0;
 
   for (let i = 0; i < hits.length; i++) {
     const hit = hits[i];
@@ -287,14 +325,39 @@ function ingestRmwHits(targetByFunc, rmwSource, textVaBig, sortedRanges) {
     const offset = toValidOffset(hit.disp ?? hit.offset);
     if (offset == null) continue;
 
-    let fnVa = toBigIntVa(hit.funcVa ?? hit.fnVa);
-    if (fnVa == null) {
-      const loadOff = toBigIntVa(hit.loadOff);
-      if (loadOff == null || sortedRanges.length === 0) continue;
-      const hitVa = textVaBig + loadOff;
-      fnVa = findContainingFunctionVa(sortedRanges, hitVa);
-      if (fnVa == null) continue;
+    let fnVa = null;
+    const rawFnVa = hit.funcVa ?? hit.fnVa;
+    if (rawFnVa != null) {
+      fnVa = toBigIntVa(rawFnVa);
     }
+
+    if (fnVa == null) {
+      if (rangeLen === 0) continue;
+      const rawLoadOff = hit.loadOff;
+      if (useFastNum && typeof rawLoadOff === 'number' && Number.isSafeInteger(rawLoadOff) && rawLoadOff >= 0) {
+        const hitVaNum = textVaNum + rawLoadOff;
+        let idx = -1;
+        if (lastIdx < rangeLen && hitVaNum >= startsNum[lastIdx] && hitVaNum < endsNum[lastIdx]) {
+          idx = lastIdx;
+        } else if (lastIdx + 1 < rangeLen && hitVaNum >= startsNum[lastIdx + 1] && hitVaNum < endsNum[lastIdx + 1]) {
+          idx = lastIdx + 1;
+          lastIdx = idx;
+        } else {
+          idx = findContainingFunctionIdxNum(startsNum, endsNum, rangeLen, hitVaNum);
+          if (idx >= 0) lastIdx = idx;
+        }
+        if (idx < 0) continue;
+        fnVa = sortedRanges[idx].start;
+      } else {
+        const loadOff = toBigIntVa(rawLoadOff);
+        if (loadOff == null) continue;
+        const hitVa = textVaBig + loadOff;
+        fnVa = findContainingFunctionVa(sortedRanges, hitVa);
+        if (fnVa == null) continue;
+      }
+    }
+
+    if (fnFilter && !fnFilter.has(fnVa)) continue;
 
     const width = toValidWidth(hit.width);
     const typeHint = hit.isFloat === true
@@ -316,8 +379,45 @@ function ingestRmwHits(targetByFunc, rmwSource, textVaBig, sortedRanges) {
 }
 
 function extractClassMethods(cxxRtti) {
+  if (!cxxRtti || typeof cxxRtti !== 'object') {
+    return { fast: false, classToMethods: new Map(), fnFilter: null };
+  }
+
+  const byFn = cxxRtti.byFunction;
+
+  // Fast 1-pass path: skip 388k cls.methods materialization when _forEachPrimary is available.
+  if (byFn && typeof byFn._forEachPrimary === 'function') {
+    const classMethodCount = new Map();
+    const fnToClass = new Map();
+
+    if (Array.isArray(cxxRtti.classes)) {
+      for (let i = 0; i < cxxRtti.classes.length; i++) {
+        const cls = cxxRtti.classes[i];
+        if (!cls || typeof cls !== 'object' || typeof cls.className !== 'string') continue;
+        const cleanName = cls.className.trim();
+        if (!cleanName) continue;
+        if (!classMethodCount.has(cleanName)) {
+          classMethodCount.set(cleanName, 0);
+        }
+      }
+    }
+
+    byFn._forEachPrimary((fnVa, primaryOwner) => {
+      if (typeof primaryOwner !== 'string') return;
+      const cleanName = primaryOwner.trim();
+      if (!cleanName) return;
+      if (!fnToClass.has(fnVa)) {
+        fnToClass.set(fnVa, cleanName);
+        classMethodCount.set(cleanName, (classMethodCount.get(cleanName) || 0) + 1);
+      }
+    });
+
+    return { fast: true, classMethodCount, fnToClass };
+  }
+
+  // Fallback path for plain/mock cxxRtti inputs.
   const classToMethods = new Map();
-  if (!cxxRtti || typeof cxxRtti !== 'object') return classToMethods;
+  const knownFnVas = new Set();
 
   const addMethod = (className, rawFnVa) => {
     if (typeof className !== 'string') return;
@@ -331,6 +431,7 @@ function extractClassMethods(cxxRtti) {
       classToMethods.set(cleanName, set);
     }
     set.add(fnVa);
+    knownFnVas.add(fnVa);
   };
 
   if (Array.isArray(cxxRtti.classes)) {
@@ -343,7 +444,7 @@ function extractClassMethods(cxxRtti) {
         classToMethods.set(cleanName, new Set());
       }
       if (Array.isArray(cls.methods)) {
-        const byFnMap = cxxRtti.byFunction instanceof Map ? cxxRtti.byFunction : null;
+        const byFnMap = byFn instanceof Map ? byFn : null;
         for (let j = 0; j < cls.methods.length; j++) {
           const m = cls.methods[j];
           if (!m || typeof m !== 'object') continue;
@@ -360,7 +461,6 @@ function extractClassMethods(cxxRtti) {
     }
   }
 
-  const byFn = cxxRtti.byFunction;
   if (byFn instanceof Map) {
     for (const [k, link] of byFn.entries()) {
       if (!link || typeof link !== 'object') continue;
@@ -381,7 +481,7 @@ function extractClassMethods(cxxRtti) {
     }
   }
 
-  return classToMethods;
+  return { fast: false, classToMethods, fnFilter: knownFnVas };
 }
 
 function pickBestWidth(widthCounts) {
@@ -406,6 +506,112 @@ function pickBestTypeHint(hintCounts) {
     }
   }
   return bestHint;
+}
+
+function accumulateRecordsForFunc(fieldBuckets, fnVa, records) {
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    let bucket = fieldBuckets.get(rec.offset);
+    if (!bucket) {
+      bucket = {
+        offset: rec.offset,
+        reads: 0,
+        writes: 0,
+        totalAccesses: 0,
+        firstWidth: null,
+        firstWidthCount: 0,
+        widthCounts: null,
+        firstTypeHint: null,
+        firstTypeHintCount: 0,
+        typeHintCounts: null,
+        firstFunc: fnVa,
+        funcSet: null,
+      };
+      fieldBuckets.set(rec.offset, bucket);
+    } else if (bucket.funcSet !== null) {
+      bucket.funcSet.add(fnVa);
+    } else if (fnVa !== bucket.firstFunc) {
+      bucket.funcSet = new Set([bucket.firstFunc, fnVa]);
+    }
+
+    if (rec.kind === 'read') {
+      bucket.reads += 1;
+    } else if (rec.kind === 'write') {
+      bucket.writes += 1;
+    } else {
+      bucket.reads += 1;
+      bucket.writes += 1;
+    }
+    bucket.totalAccesses += 1;
+
+    if (rec.width != null) {
+      if (bucket.widthCounts !== null) {
+        bucket.widthCounts.set(rec.width, (bucket.widthCounts.get(rec.width) || 0) + 1);
+      } else if (bucket.firstWidth === null) {
+        bucket.firstWidth = rec.width;
+        bucket.firstWidthCount = 1;
+      } else if (bucket.firstWidth === rec.width) {
+        bucket.firstWidthCount += 1;
+      } else {
+        bucket.widthCounts = new Map([
+          [bucket.firstWidth, bucket.firstWidthCount],
+          [rec.width, 1],
+        ]);
+      }
+    }
+
+    if (rec.typeHint != null) {
+      if (bucket.typeHintCounts !== null) {
+        bucket.typeHintCounts.set(rec.typeHint, (bucket.typeHintCounts.get(rec.typeHint) || 0) + 1);
+      } else if (bucket.firstTypeHint === null) {
+        bucket.firstTypeHint = rec.typeHint;
+        bucket.firstTypeHintCount = 1;
+      } else if (bucket.firstTypeHint === rec.typeHint) {
+        bucket.firstTypeHintCount += 1;
+      } else {
+        bucket.typeHintCounts = new Map([
+          [bucket.firstTypeHint, bucket.firstTypeHintCount],
+          [rec.typeHint, 1],
+        ]);
+      }
+    }
+  }
+}
+
+function finalizeFieldBuckets(fieldBuckets) {
+  const fields = [];
+  for (const bucket of fieldBuckets.values()) {
+    let sampleFunctions;
+    let funcCount;
+    if (bucket.funcSet !== null) {
+      funcCount = bucket.funcSet.size;
+      sampleFunctions = Array.from(bucket.funcSet)
+        .sort(compareBigIntAsc)
+        .slice(0, MAX_SAMPLE_FUNCTIONS);
+    } else {
+      funcCount = 1;
+      sampleFunctions = [bucket.firstFunc];
+    }
+
+    let confidence = 'low';
+    if (funcCount >= 2) {
+      confidence = 'high';
+    } else if (bucket.totalAccesses >= 2) {
+      confidence = 'medium';
+    }
+
+    fields.push({
+      offset: bucket.offset,
+      width: bucket.widthCounts !== null ? pickBestWidth(bucket.widthCounts) : bucket.firstWidth,
+      reads: bucket.reads,
+      writes: bucket.writes,
+      typeHint: bucket.typeHintCounts !== null ? pickBestTypeHint(bucket.typeHintCounts) : bucket.firstTypeHint,
+      confidence,
+      sampleFunctions,
+    });
+  }
+  fields.sort((a, b) => a.offset - b.offset);
+  return fields;
 }
 
 /**
@@ -453,9 +659,10 @@ export function aggregateClassFields(opts = {}) {
     ? 'partial'
     : 'complete';
 
-  const classToMethods = extractClassMethods(o.cxxRtti);
-  if (classToMethods.size === 0 || maxClasses === 0) {
-    if (classToMethods.size > maxClasses) {
+  const extracted = extractClassMethods(o.cxxRtti);
+  const totalClassCount = extracted.fast ? extracted.classMethodCount.size : extracted.classToMethods.size;
+  if (totalClassCount === 0 || maxClasses === 0) {
+    if (totalClassCount > maxClasses) {
       truncated = true;
       completeness = 'partial';
     }
@@ -476,101 +683,90 @@ export function aggregateClassFields(opts = {}) {
   const hasRmw = Boolean(o.rmw || o.x86Rmw);
   const textHiBig = toBigIntVa(o.textHi);
   const sortedRanges = hasRmw ? normalizeFunctionRanges(o.functions, textHiBig) : [];
+  const fnFilter = extracted.fast ? extracted.fnToClass : extracted.fnFilter;
 
-  if (o.rmw) ingestRmwHits(accessesByFunc, o.rmw, textVaBig, sortedRanges);
-  if (o.x86Rmw) ingestRmwHits(accessesByFunc, o.x86Rmw, textVaBig, sortedRanges);
+  if (o.rmw) ingestRmwHits(accessesByFunc, o.rmw, textVaBig, sortedRanges, fnFilter);
+  if (o.x86Rmw) ingestRmwHits(accessesByFunc, o.x86Rmw, textVaBig, sortedRanges, fnFilter);
 
   let classesProcessed = 0;
   let classesWithFields = 0;
   let totalFields = 0;
 
-  for (const [className, methodSet] of classToMethods.entries()) {
-    if (classesProcessed >= maxClasses) {
-      truncated = true;
-      completeness = 'partial';
-      break;
-    }
-    classesProcessed += 1;
-
-    if (methodSet.size === 0) continue;
-
-    const fieldBuckets = new Map();
-
-    for (const fnVa of methodSet) {
-      const records = accessesByFunc.get(fnVa);
-      if (!records || records.length === 0) continue;
-
-      for (let i = 0; i < records.length; i++) {
-        const rec = records[i];
-        let bucket = fieldBuckets.get(rec.offset);
-        if (!bucket) {
-          bucket = {
-            offset: rec.offset,
-            reads: 0,
-            writes: 0,
-            totalAccesses: 0,
-            widthCounts: new Map(),
-            typeHintCounts: new Map(),
-            funcSet: new Set(),
-          };
-          fieldBuckets.set(rec.offset, bucket);
-        }
-
-        if (rec.kind === 'read') {
-          bucket.reads += 1;
-        } else if (rec.kind === 'write') {
-          bucket.writes += 1;
-        } else {
-          bucket.reads += 1;
-          bucket.writes += 1;
-        }
-        bucket.totalAccesses += 1;
-        bucket.funcSet.add(fnVa);
-
-        if (rec.width != null) {
-          bucket.widthCounts.set(rec.width, (bucket.widthCounts.get(rec.width) || 0) + 1);
-        }
-        if (rec.typeHint != null) {
-          bucket.typeHintCounts.set(rec.typeHint, (bucket.typeHintCounts.get(rec.typeHint) || 0) + 1);
-        }
+  if (extracted.fast) {
+    // Group only functions that actually have field accesses by owning class.
+    const classToAccessedFns = new Map();
+    const fnToClass = extracted.fnToClass;
+    for (const fnVa of accessesByFunc.keys()) {
+      const className = fnToClass.get(fnVa);
+      if (!className) continue;
+      let list = classToAccessedFns.get(className);
+      if (!list) {
+        list = [];
+        classToAccessedFns.set(className, list);
       }
+      list.push(fnVa);
     }
 
-    if (fieldBuckets.size === 0) continue;
+    for (const [className, methodCount] of extracted.classMethodCount.entries()) {
+      if (classesProcessed >= maxClasses) {
+        truncated = true;
+        completeness = 'partial';
+        break;
+      }
+      classesProcessed += 1;
 
-    const fields = [];
-    for (const bucket of fieldBuckets.values()) {
-      const sampleFunctions = Array.from(bucket.funcSet)
-        .sort(compareBigIntAsc)
-        .slice(0, MAX_SAMPLE_FUNCTIONS);
+      if (methodCount === 0) continue;
+      const accessedFns = classToAccessedFns.get(className);
+      if (!accessedFns || accessedFns.length === 0) continue;
 
-      let confidence = 'low';
-      if (bucket.funcSet.size >= 2) {
-        confidence = 'high';
-      } else if (bucket.totalAccesses >= 2) {
-        confidence = 'medium';
+      const fieldBuckets = new Map();
+      for (let i = 0; i < accessedFns.length; i++) {
+        const fnVa = accessedFns[i];
+        const records = accessesByFunc.get(fnVa);
+        if (!records || records.length === 0) continue;
+        accumulateRecordsForFunc(fieldBuckets, fnVa, records);
       }
 
-      fields.push({
-        offset: bucket.offset,
-        width: pickBestWidth(bucket.widthCounts),
-        reads: bucket.reads,
-        writes: bucket.writes,
-        typeHint: pickBestTypeHint(bucket.typeHintCounts),
-        confidence,
-        sampleFunctions,
+      if (fieldBuckets.size === 0) continue;
+
+      const fields = finalizeFieldBuckets(fieldBuckets);
+      layouts.set(className, {
+        className,
+        methodCount,
+        fields,
       });
+      classesWithFields += 1;
+      totalFields += fields.length;
     }
+  } else {
+    for (const [className, methodSet] of extracted.classToMethods.entries()) {
+      if (classesProcessed >= maxClasses) {
+        truncated = true;
+        completeness = 'partial';
+        break;
+      }
+      classesProcessed += 1;
 
-    fields.sort((a, b) => a.offset - b.offset);
+      if (methodSet.size === 0) continue;
 
-    layouts.set(className, {
-      className,
-      methodCount: methodSet.size,
-      fields,
-    });
-    classesWithFields += 1;
-    totalFields += fields.length;
+      const fieldBuckets = new Map();
+      for (const fnVa of methodSet) {
+        const records = accessesByFunc.get(fnVa);
+        if (!records || records.length === 0) continue;
+        accumulateRecordsForFunc(fieldBuckets, fnVa, records);
+      }
+
+      if (fieldBuckets.size === 0) continue;
+
+      const fields = finalizeFieldBuckets(fieldBuckets);
+      layouts.set(className, {
+        className,
+        methodCount: methodSet.size,
+        fields,
+      });
+      classesWithFields += 1;
+      totalFields += fields.length;
+    }
   }
 
   return {

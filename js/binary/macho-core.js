@@ -37,7 +37,80 @@ function containerOffset(value) {
 }
 
 const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
-const WASM_SHA256_FAST_LIMIT = 1048576;
+const MAX_SAFE_BIGINT = 9007199254740991n;
+const MAX_SAFE_NUM = 9007199254740991;
+const FUNC_STARTS_SEED_OPTS = Object.freeze({ source: 'function_starts', confidence: 0.995 });
+const UNWIND_SEED_OPTS = Object.freeze({ source: 'unwind', confidence: 0.95 });
+
+function addrMapKey(addr) {
+  return addr >= 0n && addr <= MAX_SAFE_BIGINT ? Number(addr) : addr;
+}
+
+let cachedUtf8LossyDecoder = undefined;
+function getUtf8LossyDecoder() {
+  if (cachedUtf8LossyDecoder === undefined) {
+    try { cachedUtf8LossyDecoder = new TextDecoder('utf-8', { fatal: false }); }
+    catch { cachedUtf8LossyDecoder = null; }
+  }
+  return cachedUtf8LossyDecoder;
+}
+
+const HAS_NODE_BUFFER = typeof Buffer === 'function' && typeof Buffer.from === 'function';
+
+function decodeResidentUtf8(bytes, start, end, nodeBuf = null) {
+  const len = end - start;
+  if (len <= 0) return '';
+  if (nodeBuf !== null) {
+    let allAscii = true;
+    for (let i = start; i < end; i++) {
+      if (bytes[i] >= 0x80) { allAscii = false; break; }
+    }
+    if (allAscii) return nodeBuf.toString('latin1', start, end);
+  } else if (len <= 16) {
+    let out = '';
+    for (let i = start; i < end; i++) {
+      const c = bytes[i];
+      if (c >= 0x80) {
+        const dec = getUtf8LossyDecoder();
+        if (dec) {
+          try { return dec.decode(bytes.subarray(start, end)); } catch {}
+        }
+        let fallback = out;
+        for (let j = i; j < end; j++) {
+          const cj = bytes[j];
+          fallback += cj >= 0x20 && cj <= 0x7e ? String.fromCharCode(cj) : '�';
+        }
+        return fallback;
+      }
+      out += String.fromCharCode(c);
+    }
+    return out;
+  }
+  const dec = getUtf8LossyDecoder();
+  if (dec) {
+    try { return dec.decode(bytes.subarray(start, end)); } catch {}
+  }
+  let out = '';
+  for (let i = start; i < end; i++) {
+    const c = bytes[i];
+    out += c >= 0x20 && c <= 0x7e ? String.fromCharCode(c) : '�';
+  }
+  return out;
+}
+
+let cachedNodeCrypto = undefined;
+function getNodeCrypto() {
+  if (cachedNodeCrypto === undefined) {
+    try {
+      cachedNodeCrypto = (typeof process !== 'undefined' && typeof process?.getBuiltinModule === 'function')
+        ? (process.getBuiltinModule('node:crypto') ?? null)
+        : null;
+    } catch {
+      cachedNodeCrypto = null;
+    }
+  }
+  return cachedNodeCrypto;
+}
 
 function digestBytesToHex(digest) {
   let hex = '';
@@ -57,7 +130,16 @@ function sameByteSlice(a, b) {
 
 function residentDigest(bytes, engineOpts = undefined) {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength > MACHO_METADATA_LIMITS.inputBytes) return null;
-  if (bytes.byteLength <= WASM_SHA256_FAST_LIMIT && getEngineMode(engineOpts) !== 'js' && typeof wasmSha256Hash === 'function') {
+  const mode = getEngineMode(engineOpts);
+  if (mode !== 'js' && mode !== 'wasm') {
+    const nc = getNodeCrypto();
+    if (nc && typeof nc.createHash === 'function') {
+      try {
+        return `bin_sha256_${nc.createHash('sha256').update(bytes).digest('hex')}`;
+      } catch {}
+    }
+  }
+  if (mode !== 'js' && typeof wasmSha256Hash === 'function') {
     const raw = wasmSha256Hash(bytes, engineOpts);
     if (raw instanceof Uint8Array && raw.length === 32) {
       return `bin_sha256_${digestBytesToHex(raw)}`;
@@ -543,8 +625,16 @@ function parseThin(bytes, opts) {
   const namesByAddr = new Map();
   const nameIndexEntries = image.symbols.length + image.exports.length;
   if (metadataBudget.take({ objects:nameIndexEntries, operations:nameIndexEntries, estimatedHeapBytes:nameIndexEntries*48 }, 'name-address-index')) {
-    for (const sym of image.symbols) if (sym.defined && sym.address != null) namesByAddr.set(sym.address.toString(), sym.name);
-    for (const ex of image.exports) if (ex.address != null) namesByAddr.set(ex.address.toString(), ex.name);
+    const syms = image.symbols;
+    for (let i = 0, len = syms.length; i < len; i++) {
+      const sym = syms[i];
+      if (sym.defined && sym.address != null) namesByAddr.set(addrMapKey(sym.address), sym.name);
+    }
+    const exps = image.exports;
+    for (let i = 0, len = exps.length; i < len; i++) {
+      const ex = exps[i];
+      if (ex.address != null) namesByAddr.set(addrMapKey(ex.address), ex.name);
+    }
   }
   /* Issue #5275: an LC_FUNCTION_STARTS stream is closed-world exclusion
      evidence only when it was parsed to completion.  A partial/failed stream
@@ -552,18 +642,48 @@ function parseThin(bytes, opts) {
      whose data never got parsed at all — cannot prove that its missing
      suffix contains no functions, so export-derived seeds must be kept. */
   const functionStartsAuthoritative = hadFunctionStarts && image.metadata.functionStarts?.complete === true;
-  if (hadFunctionStarts) {
-    for (const f of image.functions) if (!f.name) f.name = namesByAddr.get(f.address.toString()) || null;
+  if (hadFunctionStarts && namesByAddr.size > 0) {
+    const funcs = image.functions;
+    for (let i = 0, len = funcs.length; i < len; i++) {
+      const f = funcs[i];
+      if (!f.name) f.name = namesByAddr.get(addrMapKey(f.address)) || null;
+    }
   }
   if (functionStartsAuthoritative) {
-    const provenStarts = new Set(image.functions.filter((f) => f.source !== 'export').map((f) => f.address.toString()));
-    image.functions = image.functions.filter((f) => f.source !== 'export' || provenStarts.has(f.address.toString()));
+    const funcs = image.functions;
+    const fnLen = funcs.length;
+    let hasExportSeed = false;
+    for (let i = 0; i < fnLen; i++) {
+      if (funcs[i].source === 'export') { hasExportSeed = true; break; }
+    }
+    if (hasExportSeed) {
+      const exportAddrs = new Set();
+      for (let i = 0; i < fnLen; i++) {
+        const f = funcs[i];
+        if (f.source === 'export') exportAddrs.add(addrMapKey(f.address));
+      }
+      const provenExports = new Set();
+      for (let i = 0; i < fnLen; i++) {
+        const f = funcs[i];
+        if (f.source !== 'export') {
+          const k = addrMapKey(f.address);
+          if (exportAddrs.has(k)) provenExports.add(k);
+        }
+      }
+      const filtered = [];
+      for (let i = 0; i < fnLen; i++) {
+        const f = funcs[i];
+        if (f.source !== 'export' || provenExports.has(addrMapKey(f.address))) filtered.push(f);
+      }
+      image.functions = filtered;
+    }
   } else if (hadFunctionStarts) {
     /* Partial stream: independent symbol evidence still seeds functions, but
        never duplicates a start the stream already recovered. */
-    const seeded = new Set(image.functions.map((f) => f.address.toString()));
+    const seeded = new Set();
+    for (let i = 0; i < image.functions.length; i++) seeded.add(addrMapKey(image.functions[i].address));
     for (const sym of image.symbols) {
-      if (!sym.defined || sym.address == null || seeded.has(sym.address.toString())) continue;
+      if (!sym.defined || sym.address == null || seeded.has(addrMapKey(sym.address))) continue;
       if (isSymbolFunctionCandidate(image, sym.address, false) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) image.functions.push(functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 }));
     }
   } else {
@@ -1019,15 +1139,26 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
     if (section && section.index >= 1) knownSectionOrdinals.add(section.index);
   }
   let minUnterminatedStrx = Infinity;
+  const strEnd = st.stroff + st.strsize;
+  const isResident = r.view !== null && st.symoff + st.nsyms * ent <= r.bytes.byteLength && strEnd <= r.bytes.byteLength;
+  const rBytes = isResident ? r.bytes : null;
+  const rNodeBuf = (isResident && HAS_NODE_BUFFER) ? Buffer.from(rBytes.buffer, rBytes.byteOffset, rBytes.byteLength) : null;
+  const rView = isResident ? r.view : null;
+  const rLE = r.littleEndian;
+  const symRecordCost = { inputBytes: ent, records: 1, objects: 1, operations: 2, estimatedHeapBytes: 224 };
+  const symScanCost = { inputBytes: 0 };
+  const symNameCost = { stringBytes: 0, estimatedHeapBytes: 0 };
   for (let i = 0; i < st.nsyms; i++) {
-    if (!budget.take({ inputBytes:ent, records:1,objects:1,operations:2,estimatedHeapBytes:224 }, 'symbol-record')) break;
+    if (!budget.take(symRecordCost, 'symbol-record')) break;
     const p = st.symoff + i * ent;
-    const strx = r.u32(p);
-    const type = r.u8(p + 4);
-    const sect = r.u8(p + 5);
-    const desc = r.u16(p + 6);
-    const value = bits === 64 ? r.u64(p + 8) : BigInt(r.u32(p + 8));
+    const type = isResident ? rBytes[p + 4] : r.u8(p + 4);
     if (type & 0xe0) continue;
+    const strx = isResident ? rView.getUint32(p, rLE) : r.u32(p);
+    const sect = isResident ? rBytes[p + 5] : r.u8(p + 5);
+    const desc = isResident ? rView.getUint16(p + 6, rLE) : r.u16(p + 6);
+    const value = isResident
+      ? (bits === 64 ? rView.getBigUint64(p + 8, rLE) : BigInt(rView.getUint32(p + 8, rLE)))
+      : (bits === 64 ? r.u64(p + 8) : BigInt(r.u32(p + 8)));
     let name = '';
     if (strx >= st.strsize) {
       markMachOMetadataPartial(image, 'symbol-name-index-out-of-range');
@@ -1042,9 +1173,17 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
       budget.warn(`Mach-O symbol ${i} name has no NUL terminator before string-table end`);
       continue;
     }
-    const nameEnd = r.findZero(st.stroff + strx, st.stroff + st.strsize);
-    const scannedBytes = nameEnd < 0 ? (st.strsize - strx) : (nameEnd - (st.stroff + strx) + 1);
-    if (!budget.take({ inputBytes: scannedBytes }, 'symbol-name-scan')) break;
+    const nameStart = st.stroff + strx;
+    let nameEnd;
+    if (isResident) {
+      const idx = rBytes.indexOf(0, nameStart);
+      nameEnd = (idx < 0 || idx >= strEnd) ? -1 : idx;
+    } else {
+      nameEnd = r.findZero(nameStart, strEnd);
+    }
+    const scannedBytes = nameEnd < 0 ? (st.strsize - strx) : (nameEnd - nameStart + 1);
+    symScanCost.inputBytes = scannedBytes;
+    if (!budget.take(symScanCost, 'symbol-name-scan')) break;
     if (nameEnd < 0) {
       if (strx < minUnterminatedStrx) minUnterminatedStrx = strx;
       markMachOMetadataPartial(image, 'symbol-name-not-terminated');
@@ -1053,9 +1192,13 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
     }
     // An empty name at n_strx==0 is the string-table sentinel, not a malformed
     // symbol. Keep the existing behavior for any other valid empty entry too.
-    name = r.decodeString(st.stroff + strx, nameEnd);
+    if (nameEnd === nameStart) continue;
+    name = isResident ? decodeResidentUtf8(rBytes, nameStart, nameEnd, rNodeBuf) : r.decodeString(nameStart, nameEnd);
     if (!name) continue;
-    if (!budget.take({ stringBytes:name.length*2, estimatedHeapBytes:name.length*2+32 }, 'symbol-name')) break;
+    const strBytes = name.length * 2;
+    symNameCost.stringBytes = strBytes;
+    symNameCost.estimatedHeapBytes = strBytes + 32;
+    if (!budget.take(symNameCost, 'symbol-name')) break;
     const ntype = type & 0x0e;
     const external = !!(type & 1);
     if (ntype === 0x0a) {
@@ -1067,11 +1210,18 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
       const targetIndex = Number(value);
       let cached = indirectTargets.get(targetIndex);
       if (cached === undefined) {
-        const targetEnd = r.findZero(st.stroff + targetIndex, st.stroff + st.strsize);
+        const targetStart = st.stroff + targetIndex;
+        let targetEnd;
+        if (isResident) {
+          const idx = rBytes.indexOf(0, targetStart);
+          targetEnd = (idx < 0 || idx >= strEnd) ? -1 : idx;
+        } else {
+          targetEnd = r.findZero(targetStart, strEnd);
+        }
         if (targetEnd < 0) {
           cached = INDIRECT_TARGET_INVALID;
         } else {
-          const target = r.decodeString(st.stroff + targetIndex, targetEnd);
+          const target = isResident ? decodeResidentUtf8(rBytes, targetStart, targetEnd, rNodeBuf) : r.decodeString(targetStart, targetEnd);
           if (target && !budget.take({
             stringBytes: target.length * 2,
             estimatedHeapBytes: target.length * 2 + 32,
@@ -1184,39 +1334,175 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
   let p = dc.offset;
   const end = dc.offset + dc.size;
   let addr = image.imageBase;
-  const maxAddress = image.bits === 32 ? 0xffffffffn : 0xffffffffffffffffn;
+  const is32 = image.bits === 32;
+  const maxAddress = is32 ? 0xffffffffn : 0xffffffffffffffffn;
+  const maxSafeNum = is32 ? 0xffffffff : MAX_SAFE_NUM;
   const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : image.arch === 'arm' ? 2n : 1n;
   const alignMask = alignment > 1n ? alignment - 1n : 0n;
+  const alignMaskNum = Number(alignMask);
   const width = instructionWidthForArch(image.arch);
+  const widthNum = Number(width);
   const canFastPath = image.arch !== 'arm64ec' && typeof image.resolveVirtualMapping === 'function' && (!image.dataInCode || image.dataInCode.length === 0) && !(image.sections || []).some((s) => s?.source === 'unmapped-section');
   let fastRunLo = 0n;
   let fastRunHi = -1n;
+  let fastRunLoNum = 0;
+  let fastRunHiNum = -1;
+  let addrIsSafe = addr >= 0n && addr <= MAX_SAFE_BIGINT;
+  let addrNum = addrIsSafe ? Number(addr) : 0;
   const fnStartCost = { records: 1, operations: 1, estimatedHeapBytes: 32 };
+  const fnStartOutCost = { inputBytes: 0, objects: 1, estimatedHeapBytes: 128 };
+  const fnStartBatchCost = { inputBytes: 0, records: 0, objects: 0, operations: 0, estimatedHeapBytes: 0 };
+  const isResident = r.view !== null && end <= r.bytes.byteLength;
+  const rBytes = isResident ? r.bytes : null;
+  const canBatchBudget = isResident && budget.limits != null && budget.used != null && budget.limits.wallClockMs === Infinity && !budget.stopped;
+  let batchCount = 0;
+  let batchInputBytes = 0;
+  let batchBudgetRemaining = 0;
+  const flushBatch = () => {
+    if (batchCount === 0) return true;
+    fnStartBatchCost.inputBytes = batchInputBytes;
+    fnStartBatchCost.records = batchCount;
+    fnStartBatchCost.objects = batchCount;
+    fnStartBatchCost.operations = batchCount;
+    fnStartBatchCost.estimatedHeapBytes = batchCount * 160;
+    batchCount = 0;
+    batchInputBytes = 0;
+    return budget.take(fnStartBatchCost, 'function-start-output');
+  };
+  const refillBatch = () => {
+    if (!canBatchBudget || budget.stopped || budget.signal?.aborted) return 0;
+    const lim = budget.limits;
+    const u = budget.used;
+    let safe = lim.records - u.records;
+    const remOps = lim.operations - u.operations;
+    if (remOps < safe) safe = remOps;
+    const remObj = lim.objects - u.objects;
+    if (remObj < safe) safe = remObj;
+    const remHeap = Math.floor((lim.estimatedHeapBytes - u.estimatedHeapBytes) / 160);
+    if (remHeap < safe) safe = remHeap;
+    const remIn = Math.floor((lim.inputBytes - u.inputBytes) / 10);
+    if (remIn < safe) safe = remIn;
+    if (safe <= 0) return 0;
+    const cap = budget.signal ? 1024 : 4096;
+    return safe > cap ? cap : safe;
+  };
+  const functions = image.functions;
   let terminated = false;
   while (p < end) {
-    if (!budget.take(fnStartCost, 'function-start-record')) { status.complete=false; status.partialReason='metadata-budget'; break; }
-    let x;
-    try { x = r.uleb(p, 10, end); }
-    catch (e) {
-      if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
-      status.complete = false; status.partialReason = 'truncated-leb';
-      image.warnings.push(`LC_FUNCTION_STARTS: ${e.message}`); break;
+    let inBatch = false;
+    if (batchBudgetRemaining > 0) {
+      if (budget.signal?.aborted) {
+        flushBatch();
+        if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+      }
+      inBatch = true;
+    } else if (canBatchBudget) {
+      if (batchCount > 0 && !flushBatch()) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+      batchBudgetRemaining = refillBatch();
+      inBatch = batchBudgetRemaining > 0;
     }
-    p = x.next;
-    if (x.value === 0n) { terminated = true; break; }
-    if (addr < 0n || addr > maxAddress || x.value > maxAddress - addr) {
-      status.complete = false; status.partialReason = 'address-overflow';
-      image.warnings.push('LC_FUNCTION_STARTS address overflow'); break;
+    if (!inBatch) {
+      if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
     }
-    const next = addr + x.value;
-    addr = next;
-    const inFastRun = canFastPath
-      && addr >= fastRunLo
-      && addr + width <= fastRunHi
-      && (alignMask === 0n || (addr & alignMask) === 0n);
+    let ulebSmall = -1;
+    let ulebVal = 0n;
+    let ulebBytes = 0;
+    if (isResident) {
+      const startP = p;
+      let b = rBytes[p++];
+      if (b < 0x80) {
+        ulebSmall = b;
+        ulebBytes = 1;
+      } else {
+        let small = b & 0x7f;
+        let shift = 7;
+        let wide = false;
+        let lebError = null;
+        for (let i = 1; i < 10; i++) {
+          if (p >= end) {
+            lebError = `ULEB128 crosses bounded substream @ 0x${(r.base + BigInt(p)).toString(16)}`;
+            break;
+          }
+          b = rBytes[p++];
+          if (!wide) {
+            if (shift < 28) {
+              small |= (b & 0x7f) << shift;
+              if (b < 0x80) { ulebSmall = small; ulebBytes = p - startP; break; }
+              shift += 7;
+              continue;
+            }
+            wide = true;
+            ulebVal = BigInt(small);
+          }
+          ulebVal |= BigInt(b & 0x7f) << BigInt(shift);
+          if (b < 0x80) { ulebBytes = p - startP; break; }
+          shift += 7;
+        }
+        if (lebError === null && ulebBytes === 0) {
+          lebError = `ULEB128 is too long @ 0x${(r.base + BigInt(startP)).toString(16)}`;
+        }
+        if (lebError !== null) {
+          if (inBatch) {
+            flushBatch();
+            if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+          }
+          status.complete = false; status.partialReason = 'truncated-leb';
+          image.warnings.push(`LC_FUNCTION_STARTS: ${lebError}`); break;
+        }
+      }
+    } else {
+      let x;
+      try { x = r.uleb(p, 10, end); }
+      catch (e) {
+        if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
+        status.complete = false; status.partialReason = 'truncated-leb';
+        image.warnings.push(`LC_FUNCTION_STARTS: ${e.message}`); break;
+      }
+      p = x.next;
+      ulebVal = x.value;
+      ulebBytes = x.bytes;
+    }
+    if (ulebSmall === 0 || (ulebSmall < 0 && ulebVal === 0n)) {
+      if (inBatch) {
+        flushBatch();
+        if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+      }
+      terminated = true;
+      break;
+    }
+    let inFastRun = false;
+    if (ulebSmall > 0 && addrIsSafe && addrNum <= maxSafeNum - ulebSmall) {
+      addrNum += ulebSmall;
+      inFastRun = canFastPath
+        && addrNum >= fastRunLoNum
+        && addrNum + widthNum <= fastRunHiNum
+        && (alignMaskNum === 0 || (addrNum & alignMaskNum) === 0);
+      addr = BigInt(addrNum);
+    } else {
+      const delta = ulebSmall > 0 ? BigInt(ulebSmall) : ulebVal;
+      if (addr < 0n || addr > maxAddress || delta > maxAddress - addr) {
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
+        status.complete = false; status.partialReason = 'address-overflow';
+        image.warnings.push('LC_FUNCTION_STARTS address overflow'); break;
+      }
+      addr = addr + delta;
+      addrIsSafe = addr >= 0n && addr <= MAX_SAFE_BIGINT;
+      if (addrIsSafe) addrNum = Number(addr);
+      inFastRun = canFastPath
+        && addr >= fastRunLo
+        && addr + width <= fastRunHi
+        && (alignMask === 0n || (addr & alignMask) === 0n);
+    }
     if (!inFastRun) {
       const seg = image.segmentAt(addr);
       if (!seg || !seg.perms.execute || (alignment > 1n && addr % alignment !== 0n) || !image.isInstructionAllowed(addr)) {
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
         status.complete = false; status.partialReason = 'invalid-entry';
         image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)}`);
         break;
@@ -1225,6 +1511,10 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       // zero-fill. A start without contiguous file-backed instruction bytes is
       // not static evidence and must not become a 0.995-confidence seed (#5551).
       if (!hasContiguousFileBackedInstruction(image, addr)) {
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
         status.complete = false; status.partialReason = 'invalid-entry';
         image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)} (no file-backed instruction bytes)`);
         break;
@@ -1257,15 +1547,33 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
               if (addr >= safeLo && addr + width <= safeHi) {
                 fastRunLo = safeLo;
                 fastRunHi = safeHi;
+                if (safeLo >= 0n && safeHi <= MAX_SAFE_BIGINT) {
+                  fastRunLoNum = Number(safeLo);
+                  fastRunHiNum = Number(safeHi);
+                } else {
+                  fastRunLoNum = 0;
+                  fastRunHiNum = -1;
+                }
               }
             }
           }
         }
       }
     }
-    if (!budget.take({ inputBytes:x.bytes, objects:1, estimatedHeapBytes:128 }, 'function-start-output')) { status.complete=false; status.partialReason='metadata-budget'; break; }
-    image.functions.push(functionSeed(addr, { source: 'function_starts', confidence: 0.995 }));
+    if (inBatch) {
+      batchCount++;
+      batchInputBytes += ulebBytes;
+      batchBudgetRemaining--;
+    } else {
+      fnStartOutCost.inputBytes = ulebBytes;
+      if (!budget.take(fnStartOutCost, 'function-start-output')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+    }
+    functions.push(functionSeed(addr, FUNC_STARTS_SEED_OPTS));
     status.recovered++;
+  }
+  if (batchCount > 0 && !flushBatch()) {
+    status.complete = false;
+    status.partialReason = 'metadata-budget';
   }
   if (!terminated && p >= end && status.complete) {
     status.complete = false; status.partialReason = 'missing-terminator';
@@ -1477,40 +1785,64 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     const nextPhysical = physicalPageOffsets[i + 1] ?? fileSize;
     pageEndByOffset.set(pageOff, Math.min(fileSize, pageOff + 4096, nextPhysical));
   }
-  const candidateRanges = [];
+  let candCap = Math.max(64, (indexCount - 1) * 64);
+  let candStarts = new Uint32Array(candCap);
+  let candEnds = new Uint32Array(candCap);
+  let candEncodings = new Uint32Array(candCap);
+  let candCount = 0;
+  const ensureCandCap = (extra) => {
+    const needed = candCount + extra;
+    if (needed <= candCap) return;
+    let newCap = candCap;
+    while (newCap < needed) newCap = newCap < 1024 ? newCap * 2 : newCap + (newCap >>> 1);
+    const ns = new Uint32Array(newCap); ns.set(candStarts); candStarts = ns;
+    const ne = new Uint32Array(newCap); ne.set(candEnds); candEnds = ne;
+    const nc = new Uint32Array(newCap); nc.set(candEncodings); candEncodings = nc;
+    candCap = newCap;
+  };
+  const isResident = r.view !== null && fileOff + fileSize <= r.bytes.byteLength;
+  const rView = isResident ? r.view : null;
+  const rLE = r.littleEndian;
+  const pageHeaderCost = { inputBytes: 8, records: 1, operations: 1, estimatedHeapBytes: 32 };
+
+  // Pass 1: decode second-level pages directly into flat TypedArrays with inline order/range checks.
   for (let i = 0; i < indexCount - 1; i++) {
     const lower = indexes[i].functionOffset;
     const upper = indexes[i + 1].functionOffset;
     const pageOff = indexes[i].pageOff;
     const pageEnd = pageEndByOffset.get(pageOff) ?? pageOff;
     const pageSpan = pageEnd - pageOff;
-    if (pageSpan < 8 || !take({ inputBytes:8, records:1, operations:1, estimatedHeapBytes:32 }, 'page-header')) return;
+    if (pageSpan < 8 || !take(pageHeaderCost, 'page-header')) return;
 
     const pageAbs = fileOff + pageOff;
-    const kind = r.u32(pageAbs);
-    const entries = [];
+    const kind = isResident ? rView.getUint32(pageAbs, rLE) : r.u32(pageAbs);
+    const pageBaseIdx = candCount;
+    let count = 0;
     if (kind === 2) {
-      const entryOff = r.u16(pageAbs + 4);
-      const count = r.u16(pageAbs + 6);
+      const entryOff = isResident ? rView.getUint16(pageAbs + 4, rLE) : r.u16(pageAbs + 4);
+      count = isResident ? rView.getUint16(pageAbs + 6, rLE) : r.u16(pageAbs + 6);
       const entryBytes = count * 8;
       if (!count || entryOff < 8 || !Number.isSafeInteger(entryBytes) || entryOff > pageSpan || entryBytes > pageSpan - entryOff) {
         fail('regular-page-range-invalid', `regular page ${i} entry array escapes its page`);
         return;
       }
       if (!take({ inputBytes:entryBytes, records:count, operations:count, estimatedHeapBytes:count*24 }, 'regular-entry')) return;
+      ensureCandCap(count);
+      const entriesBase = pageAbs + entryOff;
       for (let k = 0; k < count; k++) {
-        const at = pageAbs + entryOff + k * 8;
-        entries.push({ functionOffset:r.u32(at), encoding:r.u32(at + 4) });
+        const at = entriesBase + k * 8;
+        candStarts[pageBaseIdx + k] = isResident ? rView.getUint32(at, rLE) : r.u32(at);
+        candEncodings[pageBaseIdx + k] = isResident ? rView.getUint32(at + 4, rLE) : r.u32(at + 4);
       }
     } else if (kind === 3) {
       if (pageSpan < 12) {
         fail('compressed-page-header-truncated', `compressed page ${i} header is truncated`);
         return;
       }
-      const entryOff = r.u16(pageAbs + 4);
-      const count = r.u16(pageAbs + 6);
-      const encodingsOff = r.u16(pageAbs + 8);
-      const encodingsCount = r.u16(pageAbs + 10);
+      const entryOff = isResident ? rView.getUint16(pageAbs + 4, rLE) : r.u16(pageAbs + 4);
+      count = isResident ? rView.getUint16(pageAbs + 6, rLE) : r.u16(pageAbs + 6);
+      const encodingsOff = isResident ? rView.getUint16(pageAbs + 8, rLE) : r.u16(pageAbs + 8);
+      const encodingsCount = isResident ? rView.getUint16(pageAbs + 10, rLE) : r.u16(pageAbs + 10);
       const entryBytes = count * 4;
       const encodingBytes = encodingsCount * 4;
       if (!count || entryOff < 12 || !Number.isSafeInteger(entryBytes) || entryOff > pageSpan || entryBytes > pageSpan - entryOff) {
@@ -1526,110 +1858,208 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
         return;
       }
       if (!take({ inputBytes:entryBytes + encodingBytes, records:count, operations:count, estimatedHeapBytes:count*24 }, 'compressed-entry')) return;
+      ensureCandCap(count);
       const encodingDomain = commonCount + encodingsCount;
+      const entriesBase = pageAbs + entryOff;
+      const commonBase = fileOff + commonOff;
+      const localEncBase = pageAbs + encodingsOff;
       for (let k = 0; k < count; k++) {
-        const entry = r.u32(pageAbs + entryOff + k * 4);
+        const entry = isResident ? rView.getUint32(entriesBase + k * 4, rLE) : r.u32(entriesBase + k * 4);
         const encodingIndex = entry >>> 24;
         if (encodingIndex >= encodingDomain) {
           fail('compressed-encoding-index-invalid', `compressed page ${i} uses encoding index ${encodingIndex} outside ${encodingDomain}`, true);
           return;
         }
         const encoding = encodingIndex < commonCount
-          ? r.u32(fileOff + commonOff + encodingIndex * 4)
-          : r.u32(pageAbs + encodingsOff + (encodingIndex - commonCount) * 4);
-        entries.push({ functionOffset:lower + (entry & 0x00ffffff), encoding });
+          ? (isResident ? rView.getUint32(commonBase + encodingIndex * 4, rLE) : r.u32(commonBase + encodingIndex * 4))
+          : (isResident ? rView.getUint32(localEncBase + (encodingIndex - commonCount) * 4, rLE) : r.u32(localEncBase + (encodingIndex - commonCount) * 4));
+        candStarts[pageBaseIdx + k] = (lower + (entry & 0x00ffffff)) >>> 0;
+        candEncodings[pageBaseIdx + k] = encoding;
       }
     } else {
       fail('page-kind-unsupported', `second-level page ${i} has unsupported kind ${kind}`);
       return;
     }
 
-    if (entries[0].functionOffset !== lower) {
+    if (candStarts[pageBaseIdx] !== lower) {
       fail('page-first-entry-mismatch', `page ${i} first function offset does not match its first-level owner`, true);
       return;
     }
-    for (let k = 0; k < entries.length; k++) {
-      const { functionOffset, encoding } = entries[k];
+    for (let k = 0; k < count; k++) {
+      const idx = pageBaseIdx + k;
+      const functionOffset = candStarts[idx];
       if (functionOffset < lower || functionOffset >= upper) {
         fail('entry-out-of-range', `function offset 0x${functionOffset.toString(16)} escapes [0x${lower.toString(16)},0x${upper.toString(16)})`, true);
         return;
       }
-      if (k > 0 && functionOffset <= entries[k - 1].functionOffset) {
+      if (k > 0 && functionOffset <= candStarts[idx - 1]) {
         fail('entry-order-invalid', `page ${i} function offsets must be strictly increasing`, true);
         return;
       }
-      const endOffset = entries[k + 1]?.functionOffset ?? upper;
+      const endOffset = (k + 1 < count) ? candStarts[idx + 1] : upper;
       if (endOffset <= functionOffset) {
         fail('entry-extent-invalid', `page ${i} produced a non-positive function extent`, true);
         return;
       }
-      candidateRanges.push({ startOffset:functionOffset, endOffset, encoding });
+      candEnds[idx] = endOffset;
     }
+    candCount = pageBaseIdx + count;
   }
 
+  // Pass 2: validate mappings with fastOffLo/fastOffHi run cache, then emit outputs.
   const textSeg = image.segments.find((s) => s.name === '__TEXT');
   const imageBase = textSeg ? textSeg.address : (image.segments[0] ? image.segments[0].address : 0n);
   const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : image.arch === 'arm' ? 2n : 1n;
-  const ranges = [];
-  let currentOwnerStart = null;
-  for (const candidate of candidateRanges) {
-    const start = imageBase + BigInt(candidate.startOffset);
-    const end = imageBase + BigInt(candidate.endOffset);
-    const seg = image.segmentAt(start);
-    if (!seg || seg.perms?.execute !== true || (alignment > 1n && start % alignment !== 0n)) {
-      fail('entry-mapping-invalid', `function offset 0x${candidate.startOffset.toString(16)} is not executable/aligned`, true);
-      return;
-    }
-    if (end <= start) {
-      fail('entry-extent-invalid', `function offset 0x${candidate.startOffset.toString(16)} has an invalid end`, true);
-      return;
-    }
-    if (end > seg.address + seg.size || image.segmentAt(end - 1n) !== seg) {
-      fail('entry-extent-mapping-invalid', `function range 0x${candidate.startOffset.toString(16)}..0x${candidate.endOffset.toString(16)} escapes its executable mapping`, true);
-      return;
-    }
-    // #5571: vmsize > filesize segments zero-fill the tail. A unwind entry
-    // whose bytes live past the segment's file-backed extent describes no
-    // real code and must not become a 0.95-confidence function seed.
-    if (end > seg.address + BigInt(seg.fileSize ?? seg.size ?? 0n)) {
-      fail('entry-zero-fill-invalid', `function range 0x${candidate.startOffset.toString(16)}..0x${candidate.endOffset.toString(16)} extends into the executable zero-fill tail`, true);
-      return;
-    }
-    if (!hasContiguousFileBackedInstruction(image, start)) {
-      fail('entry-file-backing-invalid', `function offset 0x${candidate.startOffset.toString(16)} lacks contiguous file-backed instruction bytes`, true);
-      return;
-    }
-    if (typeof image?.isInstructionAllowed === 'function' && !image.isInstructionAllowed(start)) {
-      fail('entry-data-in-code-invalid', `function offset 0x${candidate.startOffset.toString(16)} overlaps LC_DATA_IN_CODE or is not an allowed instruction start`, true);
-      return;
-    }
-    const continuation = (candidate.encoding & notFunctionStartMask) !== 0;
-    if (continuation) {
-      if (currentOwnerStart == null) {
-        fail('continuation-owner-missing', `continuation range at 0x${candidate.startOffset.toString(16)} has no preceding primary function`, true);
+  const alignMask = alignment > 1n ? alignment - 1n : 0n;
+  const alignMaskNum = Number(alignMask);
+  const baseAlignMod = alignMaskNum > 0 ? Number(imageBase & alignMask) : 0;
+  const width = instructionWidthForArch(image.arch);
+  const widthNum = Number(width);
+  const canFastPath = image.arch !== 'arm64ec'
+    && typeof image.resolveVirtualMapping === 'function'
+    && (!image.dataInCode || image.dataInCode.length === 0)
+    && !(image.sections || []).some((s) => s?.source === 'unmapped-section');
+  let fastOffLo = 0;
+  let fastOffHi = -1;
+
+  const ownerIdxByEntry = new Int32Array(candCount);
+  let currentOwnerIdx = -1;
+  for (let i = 0; i < candCount; i++) {
+    const startOff = candStarts[i];
+    const endOff = candEnds[i];
+    const inFastRun = canFastPath
+      && startOff >= fastOffLo
+      && endOff <= fastOffHi
+      && startOff + widthNum <= fastOffHi
+      && endOff > startOff
+      && (alignMaskNum === 0 || ((baseAlignMod + startOff) & alignMaskNum) === 0);
+    if (!inFastRun) {
+      const start = imageBase + BigInt(startOff);
+      const end = imageBase + BigInt(endOff);
+      const seg = image.segmentAt(start);
+      if (!seg || seg.perms?.execute !== true || (alignment > 1n && start % alignment !== 0n)) {
+        fail('entry-mapping-invalid', `function offset 0x${startOff.toString(16)} is not executable/aligned`, true);
         return;
       }
-      ranges.push({ start, end, primary:false, ownerStart:currentOwnerStart });
+      if (end <= start) {
+        fail('entry-extent-invalid', `function offset 0x${startOff.toString(16)} has an invalid end`, true);
+        return;
+      }
+      if (end > seg.address + seg.size || image.segmentAt(end - 1n) !== seg) {
+        fail('entry-extent-mapping-invalid', `function range 0x${startOff.toString(16)}..0x${endOff.toString(16)} escapes its executable mapping`, true);
+        return;
+      }
+      // #5571: vmsize > filesize segments zero-fill the tail. A unwind entry
+      // whose bytes live past the segment's file-backed extent describes no
+      // real code and must not become a 0.95-confidence function seed.
+      if (end > seg.address + BigInt(seg.fileSize ?? seg.size ?? 0n)) {
+        fail('entry-zero-fill-invalid', `function range 0x${startOff.toString(16)}..0x${endOff.toString(16)} extends into the executable zero-fill tail`, true);
+        return;
+      }
+      if (!hasContiguousFileBackedInstruction(image, start)) {
+        fail('entry-file-backing-invalid', `function offset 0x${startOff.toString(16)} lacks contiguous file-backed instruction bytes`, true);
+        return;
+      }
+      if (typeof image?.isInstructionAllowed === 'function' && !image.isInstructionAllowed(start)) {
+        fail('entry-data-in-code-invalid', `function offset 0x${startOff.toString(16)} overlaps LC_DATA_IN_CODE or is not an allowed instruction start`, true);
+        return;
+      }
+      if (canFastPath) {
+        const vRuns = image._mappingLookups?.virtual?.runs;
+        if (vRuns && vRuns.starts.length >= 2) {
+          const vStarts = vRuns.starts;
+          let lo = 0, hi = vStarts.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (vStarts[mid] <= start) lo = mid + 1;
+            else hi = mid;
+          }
+          if (lo > 0 && lo < vStarts.length) {
+            const runStart = vStarts[lo - 1];
+            const runEnd = vStarts[lo];
+            const owner = image._virtualMappingAt(start);
+            const sec = image.sectionAt(start);
+            if (owner && (!sec || sec.perms?.execute)) {
+              const ownerFileEnd = owner.address + (owner.fileSize ?? 0n);
+              const segFileEnd = seg.address + BigInt(seg.fileSize ?? seg.size ?? 0n);
+              const segEnd = seg.address + seg.size;
+              let safeHi = runEnd < ownerFileEnd ? runEnd : ownerFileEnd;
+              if (segEnd < safeHi) safeHi = segEnd;
+              if (segFileEnd < safeHi) safeHi = segFileEnd;
+              if (sec && sec.address + sec.size < safeHi) safeHi = sec.address + sec.size;
+              let safeLo = runStart > seg.address ? runStart : seg.address;
+              if (sec && sec.address > safeLo) safeLo = sec.address;
+              // Clamp to segment boundaries so image.segmentAt(x) === seg for all x in [safeLo, safeHi)
+              for (const other of image.segments) {
+                if (other === seg || !other || other.size <= 0n) continue;
+                if (other.address > start && other.address < safeHi) safeHi = other.address;
+                const otherEnd = other.address + other.size;
+                if (otherEnd > safeLo && otherEnd <= start) safeLo = otherEnd;
+              }
+              if (start >= safeLo && end <= safeHi && start + width <= safeHi) {
+                const offLoBig = safeLo >= imageBase ? safeLo - imageBase : 0n;
+                const offHiBig = safeHi >= imageBase ? safeHi - imageBase : -1n;
+                if (offLoBig <= MAX_SAFE_BIGINT && offHiBig >= 0n && offHiBig <= MAX_SAFE_BIGINT) {
+                  fastOffLo = Number(offLoBig);
+                  fastOffHi = Number(offHiBig);
+                } else {
+                  fastOffLo = 0;
+                  fastOffHi = -1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    const continuation = (candEncodings[i] & notFunctionStartMask) !== 0;
+    if (continuation) {
+      if (currentOwnerIdx < 0) {
+        fail('continuation-owner-missing', `continuation range at 0x${startOff.toString(16)} has no preceding primary function`, true);
+        return;
+      }
+      ownerIdxByEntry[i] = currentOwnerIdx;
     } else {
-      currentOwnerStart = start;
-      ranges.push({ start, end, primary:true, ownerStart:null });
+      currentOwnerIdx = i;
+      ownerIdxByEntry[i] = -1;
     }
   }
 
-  if (!take({ objects:ranges.length*2, operations:ranges.length, estimatedHeapBytes:ranges.length*256 }, 'output')) return;
-  for (const range of ranges) {
-    const sizeBytes = Number(range.end - range.start);
-    image.unwindEntries.push({
-      start:range.start,
-      end:range.end,
-      sizeBytes,
-      primary:range.primary,
-      ...(range.primary ? {} : { ownerStart:range.ownerStart }),
-      source:'compact-unwind',
-    });
-    if (range.primary) image.functions.push(functionSeed(range.start, { source:'unwind', confidence:0.95 }));
+  if (!take({ objects:candCount*2, operations:candCount, estimatedHeapBytes:candCount*256 }, 'output')) return;
+  const baseSafe = imageBase >= 0n && imageBase <= MAX_SAFE_BIGINT - 0xffffffffn;
+  const baseNum = baseSafe ? Number(imageBase) : 0;
+  const unwindEntries = image.unwindEntries;
+  const functions = image.functions;
+  let lastPrimaryStart = 0n;
+  for (let i = 0; i < candCount; i++) {
+    const startOff = candStarts[i];
+    const endOff = candEnds[i];
+    const start = baseSafe ? BigInt(baseNum + startOff) : imageBase + BigInt(startOff);
+    const end = baseSafe ? BigInt(baseNum + endOff) : imageBase + BigInt(endOff);
+    const sizeBytes = endOff - startOff;
+    const ownerIdx = ownerIdxByEntry[i];
+    if (ownerIdx < 0) {
+      lastPrimaryStart = start;
+      unwindEntries.push({
+        start,
+        end,
+        sizeBytes,
+        primary: true,
+        source: 'compact-unwind',
+      });
+      functions.push(functionSeed(start, UNWIND_SEED_OPTS));
+    } else {
+      unwindEntries.push({
+        start,
+        end,
+        sizeBytes,
+        primary: false,
+        ownerStart: lastPrimaryStart,
+        source: 'compact-unwind',
+      });
+    }
   }
-  status.recovered = ranges.length;
+  status.recovered = candCount;
 }
 
 

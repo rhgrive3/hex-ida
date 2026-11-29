@@ -315,7 +315,7 @@ export function applyWorkspaceProject(app, project){
   const stagedNames=projectAnnotationCommitList(project.user?.names,'user.names');
   const stagedComments=projectAnnotationCommitList(project.user?.comments,'user.comments');
   const stagedTypes=[];
-  for(const entry of project.user.types||[]){
+  for(const entry of project.user?.types||[]){
     if(!entry?.key)continue;
     const key=String(entry.key);
     const value=String(entry.value||'');
@@ -326,7 +326,7 @@ export function applyWorkspaceProject(app, project){
   }
   const stagedVars=[];
   if(replaceVars){
-    for(const entry of (project.user.vars||project.user.varNames||[])){
+    for(const entry of (project.user?.vars||project.user?.varNames||[])){
       if(!entry?.key)continue;
       const key=String(entry.key);
       const value=String(entry.value||'');
@@ -336,7 +336,7 @@ export function applyWorkspaceProject(app, project){
       stagedVars.push([key,value]);
     }
   }
-  const stagedStructs=Array.isArray(project.user.structs)?project.user.structs.slice():[];
+  const stagedStructs=Array.isArray(project.user?.structs)?project.user.structs.slice():[];
 
   // Preflight the investigation sessions BEFORE any mutation (#8961). `register`
   // only publishes records that already pass `createInvestigationSession`, whose
@@ -456,6 +456,7 @@ export function applyWorkspaceProject(app, project){
       try{
         syncSymbolRenames(restoreTarget,stagedNames.map(([addr])=>addr));
         app.viewer?.setSymbols?.(app.symbols);
+        app.syncSymbolsStore?.();
       }catch{ /* best-effort */ }
     }
     app.autoReport=previous.autoReport;
@@ -465,6 +466,7 @@ export function applyWorkspaceProject(app, project){
       if(previous.navEntries!==null)app.navigation.entries=previous.navEntries;
       if(previous.navIndex!==null)app.navigation.index=previous.navIndex;
       if(previous.navBookmarks!==null)app.navigation.bookmarks=previous.navBookmarks;
+      try{ if(typeof app.navigation.snapshot==='function')app.navigation.onChange?.(app.navigation.snapshot()); }catch{ /* best-effort */ }
     }
     if(previous.bookmarks!==null&&typeof app.bookmarks?.restore==='function'){ try{ app.bookmarks.restore(previous.bookmarks); }catch{ /* best-effort */ } }
     if(app?.prefs){ app.prefs.lang=previous.lang; app.prefs.explain=previous.explain; app.prefs.textSize=previous.textSize; }
@@ -502,7 +504,7 @@ export function applyWorkspaceProject(app, project){
     }
     app.patches.clear();
     for(const [offset,before,after,meta] of stagedPatches)app.patches.add(offset,before,after,meta);
-    if(app.symbols){syncSymbolRenames(notes.nameEntries().map((entry)=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));app.viewer?.setSymbols?.(app.symbols);}
+    if(app.symbols){syncSymbolRenames(notes.nameEntries().map((entry)=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));app.viewer?.setSymbols?.(app.symbols);app.syncSymbolsStore?.();}
     const findings=project.findings;
     if(findings&&typeof findings==='object'&&!Array.isArray(findings)
       &&(Array.isArray(findings.confirmed)||Array.isArray(findings.evidence))){
@@ -550,8 +552,18 @@ export function applyWorkspaceProject(app, project){
         // selected (secondary code sections, data regions, ...); invalid
         // addresses stay silently skipped exactly as before (#5944).
         const regions=app.store?.get?.('regions')||[];
-        const target=regions.find((r)=>r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
-        if(target)app.goToAddress(curAddr,{history:false});
+        const matchesAddr=(r)=>Boolean(r&&!r.zerofill&&r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
+        let target=regions.find(matchesAddr)||null;
+        if(!target){
+          const raw=app.store?.get?.('fileInfo')?.raw||null;
+          if(raw&&(regions.length===0||app.store?.get?.('currentRegion')===raw)&&matchesAddr(raw))target=raw;
+        }
+        if(target){
+          if(target.id==='raw'&&app.store?.get?.('currentRegion')!==target&&typeof app.selectRegion==='function'){
+            app.selectRegion(target,{silent:true});
+          }
+          app.goToAddress(curAddr,{history:false});
+        }
       }else{
         const region = (app.regionForAddress ? app.regionForAddress(curAddr) : null) || app.codeRegion?.();
         if(region && curAddr >= region.vmAddr && curAddr < region.vmAddr + region.size){
@@ -561,19 +573,24 @@ export function applyWorkspaceProject(app, project){
       }
     }
     // Restore bookmarks
-    const bookmarks=project.navigation?.bookmarks||project.user?.bookmarks||[];
-    if(bookmarks.length){
+    const navBookmarks = Array.isArray(project.navigation?.bookmarks) ? project.navigation.bookmarks : null;
+    const userBookmarks = Array.isArray(project.user?.bookmarks) ? project.user.bookmarks : null;
+    const hasBookmarksField = navBookmarks !== null || userBookmarks !== null;
+    const bookmarks = (navBookmarks && navBookmarks.length)
+      ? navBookmarks
+      : (userBookmarks && userBookmarks.length)
+        ? userBookmarks
+        : [];
+    if(hasBookmarksField){
       if(app.navigation)app.navigation.bookmarks=bookmarks.slice(-500);
       if(app.bookmarks?.restore)app.bookmarks.restore(bookmarks);
     }
-    // Apply imported analysis settings only after the rest of the project restore succeeds.
-    applyWorkspaceAnalysisSettings(app,project.analysis?.settings);
     app.project = project;
     if (app.workspace) app.workspace.project = project;
-    // Commit durability last (#8961): every fallible in-memory step already
-    // succeeded, so a storage failure here is the only post-mutation risk and
-    // it is fully rolled back before it propagates.
+    // Commit durability before applying side-effecting UI/localStorage settings (#8961):
+    // if notes.save fails, rollback restores memory cleanly without leaking prefs/DOM side effects.
     if(!notes.save({ replace: true }))throw new Error(notes.lastSaveError?.code||'notes-save-failed');
+    applyWorkspaceAnalysisSettings(app,project.analysis?.settings);
   } catch (error) {
     rollback();
     throw error;
@@ -633,6 +650,7 @@ export class ProductWorkspace{
     this._autosavePromise=Promise.resolve(false);
     this._autosaveRevision=0;
     this.project=null;this.identity=null;this.baseline=null;this.diffState=null;this.busy=null;
+    this._busyAbortController=null;
     this.bindingRevision=0;this.bindSequence=0;this.baselineSequence=0;
   }
   setIdb(idb){this.idb=idb||null;}
@@ -642,20 +660,27 @@ export class ProductWorkspace{
       this._autosaveTimer=null;
     }
   }
-  _resetBoundState(){
+  _resetBoundState({flushPending=true}={}){
     if(this._autosaveTimer!=null){
       this._cancelAutosaveTimer();
-      if(this.identity&&this.idb&&typeof this.idb.saveProject==='function'){
-        this.autosave({immediate:true});
+      if(flushPending&&this.identity&&this.idb&&typeof this.idb.saveProject==='function'){
+        const liveHash=resolvePrimaryHash(this.app?.backend);
+        const liveKey=liveHash?identityKey(binaryIdentity(this.app,liveHash)):'';
+        if(liveKey&&liveKey===identityKey(this.identity)){
+          this.autosave({immediate:true});
+        }
       }
     }
-    const previous=this.baseline;this.bindingRevision++;this.baselineSequence++;this.lastAutosaveError=null;this.project=null;if(this.app)this.app.project=null;this.baseline=null;this.diffState=null;this.busy=null;if(previous?.ownedBackend)previous.backend?.dispose?.();
+    const previous=this.baseline;this.bindingRevision++;this.baselineSequence++;this.lastAutosaveError=null;this.project=null;if(this.app)this.app.project=null;this.baseline=null;this.diffState=null;
+    try{this._busyAbortController?.abort('workspace-reset');}catch{/* best-effort */}
+    this._busyAbortController=null;this.busy=null;this._busyKey=null;this._busyJoin=null;
+    if(previous?.ownedBackend)previous.backend?.dispose?.();
   }
   _assertBinding(revision){if(revision!==this.bindingRevision)throw staleWorkspaceError();}
   async bind(){
     const sequence=++this.bindSequence;
     const sourceInfo=this.app?.store?.get?.('fileInfo')||null;
-    if(!sourceInfo){this._resetBoundState();this.identity=null;return null;}
+    if(!sourceInfo){this._resetBoundState({flushPending:false});this.identity=null;return null;}
     const sourceSlice=this.app?.store?.get?.('sliceIndex')??-1;
     const sourceBackendGen=this.app?.backend?.gen;
     const backend=this.app?.backend;
@@ -681,12 +706,12 @@ export class ProductWorkspace{
     const isSuperseded=()=>sequence!==this.bindSequence || this.app?.store?.get?.('fileInfo')!==sourceInfo ||
       (this.app?.store?.get?.('sliceIndex')??-1)!==sourceSlice ||
       (sourceBackendGen!=null&&this.app?.backend?.gen!==sourceBackendGen);
-    if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState();this.identity=null;}return null;}
+    if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     const nextIdentity=binaryIdentity(this.app,primaryHash,legacyHash);
-    if(this.identity&&identityKey(this.identity)!==identityKey(nextIdentity))this._resetBoundState();
+    if(this.identity&&identityKey(this.identity)!==identityKey(nextIdentity))this._resetBoundState({flushPending:false});
     this.identity=nextIdentity;
     const saved=await this._loadLocal(this.identity);
-    if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState();this.identity=null;}return null;}
+    if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch{/* local restore is best effort */}}}
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity);
     this.app.project=this.project;
@@ -867,7 +892,10 @@ export class ProductWorkspace{
       const previous=this.baseline;
       this.baseline={file,backend:other,ownedBackend,info,sliceIndex,slice,architecture:arch,hash,symbols,functions,complete:functions.complete===true};
       if(previous?.ownedBackend&&previous.backend!==other)previous.backend?.dispose?.();
-      this.diffState=null;this.busy=null;return this.baseline;
+      this.diffState=null;
+      try{this._busyAbortController?.abort('baseline-replaced');}catch{/* best-effort */}
+      this._busyAbortController=null;this.busy=null;this._busyKey=null;this._busyJoin=null;
+      return this.baseline;
     }catch(error){disposeOwned();throw error;}
     finally{if(listenerRegistered)signal.removeEventListener('abort',onAbort);}
   }
@@ -885,7 +913,7 @@ export class ProductWorkspace{
         Promise.resolve(promise).then((v)=>{cleanup();resolve(v);},(e)=>{cleanup();reject(e);});
       });
     };
-    if(this.busy){
+    while(this.busy){
       if(this._busyKey===optionsKey){
         const join=this._busyJoin;
         return join?join(options.signal):waitWithSignal(this.busy,options.signal);
@@ -937,9 +965,9 @@ export class ProductWorkspace{
       result.provenance={baselineHash:baseline.hash,currentHash:this.identity?.hash||null,architecture:baseline.architecture,currentArchitecture:this.identity?.metadata?.architecture||null,baselineName:baseline.info?.name||baseline.file?.name||null,currentName:this.identity?.metadata?.name||null,complete:false,functionSetsComplete:inputsComplete,fingerprintProfile:before.evidenceProfile,evidenceSymmetric:true};
       assertCurrent();
       this.diffState=result;return result;
-    })().finally(()=>{settled=true;if(this.busy===task){this.busy=null;this._busyKey=null;this._busyJoin=null;}});
+    })().finally(()=>{settled=true;if(this.busy===task){this.busy=null;this._busyKey=null;this._busyJoin=null;this._busyAbortController=null;}});
     task.catch(()=>{});
-    this.busy=task;this._busyKey=optionsKey;this._busyJoin=(signal)=>attachWaiter(task,signal);
+    this.busy=task;this._busyKey=optionsKey;this._busyJoin=(signal)=>attachWaiter(task,signal);this._busyAbortController=sharedController;
     return attachWaiter(task,options.signal);
   }
   getBinaryDiff(){return this.diffState;}

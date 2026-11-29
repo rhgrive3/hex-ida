@@ -2,6 +2,7 @@ import { PROTECTED_WORKER_ASSETS } from '../../.runtime-build/embedded-assets.js
 import { runtimeHostSnapshotFromGlobals, runtimeLocationFromSnapshot } from './runtime-host-location.js';
 
 const CAPSTONE_WASM_BOOTSTRAP = '__hex_capstone_wasm__';
+const HEX_ENGINE_WASM_BOOTSTRAP = '__hex_engine_wasm__';
 const PROTECTED_LOGICAL_ORIGIN = 'https://hex.invalid';
 const NESTED_WORKER_BOOTSTRAP = '__hex_nested_worker_runtime__';
 const PLATFORM_WORKER = 'js/platform/worker.js';
@@ -24,8 +25,26 @@ export function installProtectedWorkers() {
   let installedWorker = null;
   let runtime = null;
   let ownedByRuntime = false;
+  const hadPrevHexEngineBytes = Object.prototype.hasOwnProperty.call(globalThis, '__HEX_ENGINE_WASM_BYTES__');
+  const prevHexEngineBytes = globalThis.__HEX_ENGINE_WASM_BYTES__;
+  let installedHexEngineBytes = false;
+  const restoreHexEngineBytes = () => {
+    if (!installedHexEngineBytes) return;
+    installedHexEngineBytes = false;
+    try {
+      if (hadPrevHexEngineBytes) globalThis.__HEX_ENGINE_WASM_BYTES__ = prevHexEngineBytes;
+      else delete globalThis.__HEX_ENGINE_WASM_BYTES__;
+    } catch {}
+  };
   try {
     const wasmBytes = decodeArrayBuffer(PROTECTED_WORKER_ASSETS.wasm);
+    const hexEngineWasmBytes = typeof PROTECTED_WORKER_ASSETS.hexEngineWasm === 'string' && PROTECTED_WORKER_ASSETS.hexEngineWasm.length > 0
+      ? decodeArrayBuffer(PROTECTED_WORKER_ASSETS.hexEngineWasm)
+      : null;
+    if (hexEngineWasmBytes) {
+      globalThis.__HEX_ENGINE_WASM_BYTES__ = hexEngineWasmBytes;
+      installedHexEngineBytes = true;
+    }
     const wasmURL = workerStage('protected worker WASM Blob', () =>
       URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' })));
     revoke.push(wasmURL);
@@ -39,10 +58,13 @@ export function installProtectedWorkers() {
       urls.set(path, url);
       revoke.push(url);
     }
+    const modulePaths = new Set();
     for (const [path, source] of Object.entries(PROTECTED_WORKER_ASSETS.modules)) {
+      modulePaths.add(path);
       const prelude = path === PLATFORM_WORKER ? nestedWorkerPrelude() : '';
+      const hexPrelude = hexEngineWasmBytes ? hexEngineWasmPrelude() : '';
       const url = workerStage(`protected module worker Blob (${path})`, () =>
-        URL.createObjectURL(new Blob([logicalWorkerPrelude(path), prelude, source], { type: 'text/javascript' })));
+        URL.createObjectURL(new Blob([logicalWorkerPrelude(path), hexPrelude, prelude, source], { type: 'text/javascript' })));
       urls.set(path, url);
       revoke.push(url);
     }
@@ -59,6 +81,9 @@ export function installProtectedWorkers() {
          the URL path in the prelude only as a compatibility fallback. */
       if (local && CAPSTONE_CLASSIC_WORKERS.has(path)) {
         bootstrapCapstone(worker, wasmBytes, path);
+      }
+      if (local && hexEngineWasmBytes && modulePaths.has(path)) {
+        bootstrapHexEngine(worker, hexEngineWasmBytes, path);
       }
       if (local && path === PLATFORM_WORKER) {
         const semanticURL = urls.get(X86_REVALIDATION_WORKER);
@@ -93,6 +118,7 @@ export function installProtectedWorkers() {
         if (cleaned) return;
         cleaned = true;
         if (globalThis.Worker === HexWorker) globalThis.Worker = NativeWorker;
+        restoreHexEngineBytes();
         revokeBlobURLs(revoke);
         if (globalThis.__HEX_WORKER_RUNTIME__ === runtime) delete globalThis.__HEX_WORKER_RUNTIME__;
       },
@@ -104,6 +130,7 @@ export function installProtectedWorkers() {
   } finally {
     if (!ownedByRuntime) {
       if (installedWorker && globalThis.Worker === installedWorker) globalThis.Worker = NativeWorker;
+      restoreHexEngineBytes();
       if (runtime && globalThis.__HEX_WORKER_RUNTIME__ === runtime) delete globalThis.__HEX_WORKER_RUNTIME__;
       revokeBlobURLs(revoke);
     }
@@ -124,6 +151,23 @@ function bootstrapCapstone(worker, wasmBytes, path) {
     worker.terminate();
     throw new Error(`protected worker WASM bootstrap (${path}): ${String(error?.message || error || 'failed')}`);
   }
+}
+
+function bootstrapHexEngine(worker, wasmBytes, path) {
+  const wasmBinary = wasmBytes.slice(0);
+  try {
+    worker.postMessage({ t: HEX_ENGINE_WASM_BOOTSTRAP, wasmBinary }, [wasmBinary]);
+  } catch (error) {
+    worker.terminate();
+    throw new Error(`protected worker Hex Engine WASM bootstrap (${path}): ${String(error?.message || error || 'failed')}`);
+  }
+}
+
+function hexEngineWasmPrelude() {
+  return `;(()=>{
+const B=${JSON.stringify(HEX_ENGINE_WASM_BOOTSTRAP)};
+addEventListener('message',e=>{const d=e.data;if(d&&d.t===B&&d.wasmBinary instanceof ArrayBuffer){globalThis.__HEX_ENGINE_WASM_BYTES__=d.wasmBinary;e.stopImmediatePropagation()}},true);
+})();\n`;
 }
 
 function workerStage(name, operation) {

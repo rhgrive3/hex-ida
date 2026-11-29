@@ -147,7 +147,7 @@ across follow-up turns unless new evidence explicitly reopens or replaces them.
 
 An action is a validated UI capability, not arbitrary model JSON.
 
-Examples:
+Canonical action kinds (`AI_ACTION_KINDS` in `js/ai/schema.js`, 13 kinds):
 
 ```text
 open-function
@@ -161,6 +161,8 @@ open-evidence
 trace-value
 run-agent
 review-proposal
+emulate-function
+open-patch-editor
 ```
 
 Action targets must be derivable from observed evidence/tool output. The UI
@@ -173,8 +175,8 @@ Read-only investigation may execute automatically. Mutations use a proposal
 state machine:
 
 ```text
-pending → approved → applied
-       ↘ rejected
+pending → approved → applying → applied
+       ↘ rejected         ↘ failed (stale/conflict/validation error)
 approved → failed (stale/conflict/validation error)
 ```
 
