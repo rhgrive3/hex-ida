@@ -182,7 +182,7 @@ export function runHeuristic(row, probes, kind, rates = {}, budget = BUDGET) {
     const affordable = remaining.filter((p) => withinEstimatedBudget(sequence, p, budget));
     if (!affordable.length) { stopReason = STOP.BUDGET; break; }
     affordable.sort((a, b) => scoreProbe(b, row, state, kind, rates, sequence) - scoreProbe(a, row, state, kind, rates, sequence)
-      || a.probeId.localeCompare(b.probeId));
+      || (a.probeId < b.probeId ? -1 : a.probeId > b.probeId ? 1 : 0));
     const next = affordable[0];
     if (!next) { stopReason = STOP.NO_USEFUL; break; }
     const actual = costOf(sequence);
@@ -234,7 +234,7 @@ export function runOracle(row, probes, budget = null, seed = null) {
     if (!old || p.analysisCalls < old.analysisCalls
       || (p.analysisCalls === old.analysisCalls && p.elapsedMs < old.elapsedMs)) canonical.set(key, p);
   }
-  const pool = [...canonical.values()].sort((a, b) => a.probeId.localeCompare(b.probeId));
+  const pool = [...canonical.values()].sort((a, b) => (a.probeId < b.probeId ? -1 : a.probeId > b.probeId ? 1 : 0));
   let best = seed || evaluateSequence(row, []);
   let states = 0;
   const memo = new Set();

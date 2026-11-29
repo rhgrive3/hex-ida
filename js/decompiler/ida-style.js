@@ -663,7 +663,7 @@ function foldConstantTernaries(code) {
       const close = matchParen(s, i);
       if (close < 0) break;
       const inner = s.slice(i + 1, close);
-      const m = /^\s*(?:\((?:unsigned int|uint32_t|uint32|int|int32_t|int32|uint64|uint64_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*)\s*(!=|==)\s*0\s*\?/.exec(inner);
+      const m = /^\s*(?:\((unsigned int|uint32_t|uint32|int|int32_t|int32|uint64|uint64_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*)\s*(!=|==)\s*0\s*\?/.exec(inner);
       if (!m) continue;
       const rest = inner.slice(m[0].length);
       let depth = 0;
@@ -677,8 +677,16 @@ function foldConstantTernaries(code) {
         else if (depth === 0 && c === ':') { if (nested === 0) { colon = k; break; } nested--; }
       }
       if (colon < 0) continue;
-      const nonzero = literalValue(m[1]) !== 0n;
-      const take = (m[2] === '!=') === nonzero ? rest.slice(0, colon) : rest.slice(colon + 1);
+      const rawVal = literalValue(m[2]);
+      if (rawVal == null) continue;
+      const castType = m[1] ?? null;
+      const val = castType == null
+        ? rawVal
+        : (/^(?:unsigned int|uint32_t|uint32|int|int32_t|int32)$/.test(castType)
+          ? BigInt.asUintN(32, rawVal)
+          : BigInt.asUintN(64, rawVal));
+      const nonzero = val !== 0n;
+      const take = (m[3] === '!=') === nonzero ? rest.slice(0, colon) : rest.slice(colon + 1);
       s = s.slice(0, i) + `(${take.trim()})` + s.slice(close + 1);
       hit = true;
       break;
@@ -1000,7 +1008,8 @@ export function matchMagicDivision(expanded) {
   if (twoShift && !/>>32>>/.test(twoShift[3])
     && /\((?:int|int32_t|int32)\)\s*\(\s*\((?:unsigned __int64|uint64_t|uint64)\)/.test(expanded)) {
     // `(int)(t >> 32) >> s` is `t >> (32 + s)` for the 64-bit product t
-    return matchMagicDivision(expanded.replace(/>>\s*32\s*\)\s*>>\s*(\d+)/, (all, k) => `>> ${32 + Number(k)})`));
+    const collapsed = expanded.replace(/>>\s*32\s*\)\s*>>\s*(\d+)/, (all, k) => `>> ${32 + Number(k)})`);
+    if (collapsed !== expanded) return matchMagicDivision(collapsed);
   }
   let m = new RegExp(`^${id}\\*${lit}>>(\\d+)\\+\\1\\*\\2>>63$`).exec(flat)
     || new RegExp(`^${lit}\\*${id}>>(\\d+)\\+\\1\\*\\2>>63$`).exec(flat);
@@ -1041,24 +1050,26 @@ const FLAG_CONDS = [
 ].sort((x, y) => y[0].length - x[0].length);
 
 /** Comparison text for condition `cc` on flags from `a OP b` (or a TST of `a`). */
-function flagComparison(kind, cc, w, a, b) {
+function flagComparison(kind, cc, w, a, b, { isExactA = false, isExactB = false } = {}) {
   const s = w === 32 ? 'int32_t' : 'int64_t';
   const u = w === 32 ? 'uint32_t' : 'uint64_t';
   const sa = `(${s})${paren(a)}`;
+  const ua = (w === 32 && !isExactA) ? `(${u})${paren(a)}` : paren(a);
+  const ub = b == null ? null : ((w === 32 && !isExactB) ? `(${u})${paren(b)}` : paren(b));
   if (kind === 'sub') {
     const sb = `(${s})${paren(b)}`;
     return {
-      eq: `${a} == ${b}`, ne: `${a} != ${b}`, hs: `${a} >= ${b}`, lo: `${a} < ${b}`,
-      hi: `${a} > ${b}`, ls: `${a} <= ${b}`, ge: `${sa} >= ${sb}`, lt: `${sa} < ${sb}`,
-      gt: `${sa} > ${sb}`, le: `${sa} <= ${sb}`, mi: `(${s})(${u})(${a} - ${b}) < 0`, pl: `(${s})(${u})(${a} - ${b}) >= 0`,
+      eq: `${ua} == ${ub}`, ne: `${ua} != ${ub}`, hs: `${ua} >= ${ub}`, lo: `${ua} < ${ub}`,
+      hi: `${ua} > ${ub}`, ls: `${ua} <= ${ub}`, ge: `${sa} >= ${sb}`, lt: `${sa} < ${sb}`,
+      gt: `${sa} > ${sb}`, le: `${sa} <= ${sb}`, mi: `(${s})(${u})(${ua} - ${ub}) < 0`, pl: `(${s})(${u})(${ua} - ${ub}) >= 0`,
     }[cc] ?? null;
   }
   if (kind === 'add') {
-    return { eq: `(${u})(${a} + ${b}) == 0`, ne: `(${u})(${a} + ${b}) != 0`, mi: `(${s})(${u})(${a} + ${b}) < 0`, pl: `(${s})(${u})(${a} + ${b}) >= 0` }[cc] ?? null;
+    return { eq: `(${u})(${ua} + ${ub}) == 0`, ne: `(${u})(${ua} + ${ub}) != 0`, mi: `(${s})(${u})(${ua} + ${ub}) < 0`, pl: `(${s})(${u})(${ua} + ${ub}) >= 0` }[cc] ?? null;
   }
   // TST/ANDS: C = V = 0
   return {
-    eq: `${a} == 0`, ne: `${a} != 0`, mi: `${sa} < 0`, pl: `${sa} >= 0`, ge: `${sa} >= 0`, lt: `${sa} < 0`,
+    eq: `${ua} == 0`, ne: `${ua} != 0`, mi: `${sa} < 0`, pl: `${sa} >= 0`, ge: `${sa} >= 0`, lt: `${sa} < 0`,
     gt: `${sa} > 0`, le: `${sa} <= 0`, vc: '1', vs: '0', lo: '1', hs: '0', hi: '0', ls: '1',
   }[cc] ?? null;
 }
@@ -1108,6 +1119,8 @@ function foldConditionFlags(body, { bodyIndent, addTemp }) {
     // the producer must reach the reader on every path
     const between = recs.slice(pi + 1, ri);
     const loopCloser = /^\}\s*while\s*\(/.test(r.code) && r.indent === p.indent - 1 && between.every((x) => x.indent >= p.indent);
+    if (between.some((x) => /^(?:\}\s*)?(?:do|while|for)\b/.test(x.code))) return false;
+    if (!loopCloser && /^(?:while|for)\b/.test(r.code)) return false;
     if (!loopCloser && (r.indent < p.indent || between.some((x) => x.indent < p.indent))) return false;
     if (/^(?:\}\s*)?else\b/.test(r.code) && !loopCloser) return false;
     plan.push({ pi, ri });
@@ -1130,7 +1143,7 @@ function foldConditionFlags(body, { bodyIndent, addTemp }) {
     let code = recs[ri].code;
     for (const [text, cc] of FLAG_CONDS) {
       if (!code.includes(text)) continue;
-      const cmp = flagComparison(p.kind, cc, p.w, a, b);
+      const cmp = flagComparison(p.kind, cc, p.w, a, b, { isExactA: p.tempA != null, isExactB: p.tempB != null });
       if (cmp == null) return false;
       code = code.split(text).join(`(${cmp})`);
     }
@@ -1290,39 +1303,44 @@ function retypePointers(sigRec, recs, declRecs, sig) {
   }
   const retIsInt = /^(?:unsigned\s+)?(?:__int\d+|int|char|short|long)/.test(String(sig.ret)) || INT_TYPES.has(String(sig.ret));
   for (const { name: X, decl } of candidates) {
-    const derefOff = new RegExp(String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*\(\s*${X}\s*([+-])\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\)`, 'g');
+    const derefOff = new RegExp(String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*\(\s*${X}\b\s*([+-])\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\)`, 'g');
     const derefBare = new RegExp(String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*${X}\b(?!\s*(?:[\[(.]|->|\+\+|--))`, 'g');
-    const cmpZero = new RegExp(String.raw`\b${X}\s*[!=]=\s*0\b(?![xX.])`, 'g');
-    const ptrCast = new RegExp(String.raw`\((?:const\s+)?(?:void|char)\s*\*\)\s*${X}\b(?!\s*[\[(])`, 'g');
+    const derefOffIdx = new RegExp(String.raw`(\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*\(\s*)${X}\b\s*([+-])\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\)`, 'g');
+    const derefBareIdx = new RegExp(String.raw`(\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*)${X}\b(?!\s*(?:[\[(.]|->|\+\+|--))`, 'g');
+    const cmpZeroIdx = new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${X}\b\s*[!=]=\s*0\b(?![xX.])`, 'g');
+    const ptrCastIdx = new RegExp(String.raw`(\((?:const\s+)?(?:void|char)\s*\*\)\s*)${X}\b(?!\s*[\[(])`, 'g');
     const stepRe = new RegExp(String.raw`^${X}\s*([-+])=\s*(0[xX][0-9A-Fa-f]+|\d+);$`);
+    const assignLhsRe = new RegExp(String.raw`^${X}\s*=(?!=)`);
+    const returnVarRe = new RegExp(String.raw`^return ${X};$`);
     const typeCount = new Map();
     let total = 0;
-    let covered = 0;
     let ok = true;
     for (const r of recs) {
       if (r === decl) continue;
       const n = countIdent(r.code, X);
       if (!n) continue;
       total += n;
-      for (const m of r.code.matchAll(derefOff)) {
-        const t = elemType(m[1]);
-        if (!ELEM_SIZE.has(t) || literalValue(m[3]) == null) { ok = false; break; }
+      const coveredIndices = new Set();
+      for (const m of r.code.matchAll(derefOffIdx)) {
+        const t = elemType(m[2]);
+        if (!ELEM_SIZE.has(t) || literalValue(m[4]) == null) { ok = false; break; }
         typeCount.set(t, (typeCount.get(t) ?? 0) + 1);
-        covered++;
+        coveredIndices.add(m.index + m[1].length);
       }
-      for (const m of r.code.matchAll(derefBare)) {
-        const t = elemType(m[1]);
-        typeCount.set(t, (typeCount.get(t) ?? 0) + 1);
-        covered++;
-      }
-      covered += (r.code.match(cmpZero) || []).length;
-      covered += (r.code.match(ptrCast) || []).length;
-      if (new RegExp(String.raw`^${X}\s*=(?!=)`).test(r.code)) covered++;
-      if (stepRe.test(r.code)) covered++;
-      if (new RegExp(String.raw`^return ${X};$`).test(r.code)) covered++;
       if (!ok) break;
+      for (const m of r.code.matchAll(derefBareIdx)) {
+        const t = elemType(m[2]);
+        typeCount.set(t, (typeCount.get(t) ?? 0) + 1);
+        coveredIndices.add(m.index + m[1].length);
+      }
+      for (const m of r.code.matchAll(cmpZeroIdx)) coveredIndices.add(m.index + m[1].length);
+      for (const m of r.code.matchAll(ptrCastIdx)) coveredIndices.add(m.index + m[1].length);
+      if (assignLhsRe.test(r.code)) coveredIndices.add(0);
+      if (stepRe.test(r.code)) coveredIndices.add(0);
+      if (returnVarRe.test(r.code)) coveredIndices.add(7);
+      if (coveredIndices.size !== n) { ok = false; break; }
     }
-    if (!ok || !total || covered !== total || typeCount.size === 0) continue;
+    if (!ok || !total || typeCount.size === 0) continue;
     let P = null;
     let best = -1;
     for (const [t, n] of typeCount) if (n > best) { P = t; best = n; }
@@ -2287,10 +2305,11 @@ function idaStyleCore(lines, options) {
         if (touched) r.code = r.code.slice(0, open + 1) + next.join(',') + r.code.slice(close);
       }
       if (!r.cmt) {
-        const m = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b|&\s*(global_[0-9A-Fa-f]+)\b/.exec(r.code);
-        if (m && m[1] && notText.has(m[1])) continue;
-        const text = m ? options.stringAt(m[1] ?? m[2]) : null;
-        if (text != null) r.cmt = `// ${cStringLiteral(text)}`;
+        for (const m of r.code.matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b|&\s*(global_[0-9A-Fa-f]+)\b/g)) {
+          if (m[1] && notText.has(m[1])) continue; // a size argument, not an address
+          const text = options.stringAt(m[1] ?? m[2]);
+          if (text != null) { r.cmt = `// ${cStringLiteral(text)}`; break; }
+        }
       }
     }
   }

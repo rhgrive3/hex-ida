@@ -24,8 +24,10 @@ export async function readBoundedJson(path, { maxBytes, work } = {}) {
     work.checkpoint(); const result = JSON.parse(text); work.checkpoint(); return result;
   } finally {
     if (file) {
+      const closing = Promise.resolve(file.close());
+      closing.catch(() => {});
       let timer;
-      try { await Promise.race([file.close(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('local-json-close-timeout')), 1000); })]); }
+      try { await Promise.race([closing, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('local-json-close-timeout')), 1000); })]); }
       finally { clearTimeout(timer); }
     }
   }

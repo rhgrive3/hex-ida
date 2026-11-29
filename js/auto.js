@@ -4,7 +4,7 @@ import { stableDigest, jsonSafe } from './core/identity/index.js';
  * 重い処理は索引 → 採点 → pinpoint → 深掘りの順で、失敗を隠さない。
  */
 import { GOALS, goalFromPreset } from './goals.js';
-import { rankCandidates } from './rank.js';
+import { rankCandidates, prepareRankContext } from './rank.js';
 import { vendorsOf } from './vendors.js';
 import { groupByFeature, detectEngine } from './features.js';
 import { findValueUpdates, constantComparisons, stripHeavyIrRefs } from './dataflow.js';
@@ -23,6 +23,10 @@ const SIGNALS = [
   { id: 'debuglog', level: 'low', re: /\bdebug\b|verbose|assert|FIXME/i, caseRe: /\bTODO\b/, max: 4 },
   { id: 'path', level: 'low', re: /^\/(Users|var|private|tmp|Applications)\/[^\s"']{4,}/, max: 6 },
 ];
+const ALL_SIGNALS_RE = new RegExp(
+  SIGNALS.flatMap((sig) => (sig.caseRe ? [`(?:${sig.re.source})`, `(?:${sig.caseRe.source})`] : [`(?:${sig.re.source})`])).join('|'),
+  'i',
+);
 
 function toSafeNonNegInt(v) {
   let bi = null;
@@ -130,7 +134,7 @@ function fairFunctionList(symbols, region, max = 20000) {
         name = symbols.nameAt?.(addr) || null;
       }
     }
-    return { addr, name, size: end != null ? end - addr : null };
+    return { addr, end, name, size: end != null ? end - addr : null };
   });
   Object.defineProperties(out, {
     complete: { value: total <= max, enumerable: false },
@@ -166,9 +170,12 @@ function fallbackFunctionEnd(symbols, addr, region) {
 export function notableFunctions(program, symbols, region, limit = 12) {
   if (!program || !symbols || !symbols.functionCount) return [];
   const list = fairFunctionList(symbols, region, 20000);
+  const canFastRange = region != null && program.symbols === symbols && typeof program._regionFor === 'function';
   const out = [];
   for (const f of list) {
-    const rawRange = program.functionRange(f.addr);
+    const rawRange = (canFastRange && f.end !== undefined)
+      ? { start: f.addr, end: f.end, region: program._regionFor(f.addr) || program.region }
+      : program.functionRange(f.addr);
     if (!rawRange) continue;
     const end = rawRange.end != null ? rawRange.end : fallbackFunctionEnd(symbols, rawRange.start, rawRange.region || region);
     if (end == null || end <= rawRange.start) continue;
@@ -299,6 +306,7 @@ export function findings(strings, program, symbols, limit = 50) {
     if (activeSignals === 0) break;
     if (typeof s?.text !== 'string') continue;
     const text = s.text;
+    if (!ALL_SIGNALS_RE.test(text)) continue;
     for (let si = 0; si < SIGNALS.length; si++) {
       const sig = SIGNALS[si];
       const bucket = buckets[si];
@@ -545,7 +553,13 @@ export async function autoAnalyze(opts) {
         resolveBindSymbol: typeof o.resolveBindSymbol === 'function' ? o.resolveBindSymbol : null,
         stringsByFunc: (() => {
           if (o.stringsByFunc != null) return o.stringsByFunc;
-          if (!Array.isArray(strings) || strings.length === 0 || !program || typeof program.functionsReferencing !== 'function') {
+          if (!Array.isArray(strings) || strings.length === 0 || !program) {
+            return null;
+          }
+          if (typeof program.collectStringsByFunction === 'function') {
+            return program.collectStringsByFunction(strings, 100000, 16, 16);
+          }
+          if (typeof program.functionsReferencing !== 'function') {
             return null;
           }
           const map = new Map();
@@ -594,12 +608,19 @@ export async function autoAnalyze(opts) {
   const rankedByGoal = new Map();
   const vendors = vendorsOf(fields);
   const classOwners = report.wasmAnalysis?.cxxRtti?.byFunction ?? null;
+  if (cancelled()) { report.notes.push('cancelled'); return report; }
+  progress({ phase: 'goals', done: 0, all });
+  let sharedRankCtx = prepareRankContext({
+    strings, symbols, region, vendors, classOwners, program,
+  });
+  let lastGoalYield = Date.now();
   for (let i = 0; i < GOALS.length; i++) {
-    if (cancelled()) { report.notes.push('cancelled'); return report; }
-    progress({ phase: 'goals', done: i, all });
+    if (cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
+    if (i > 0) progress({ phase: 'goals', done: i, all });
     const goal = goalFromPreset(GOALS[i].id);
     const ranked = rankCandidates({
       goal, strings, program, symbols, region, limit: 12, vendors, cryptoConstants, classOwners,
+      sharedContext: sharedRankCtx,
     });
     rankedByGoal.set(goal.id, { goal, ranked });
     if (ranked.candidates.length) {
@@ -608,8 +629,12 @@ export async function autoAnalyze(opts) {
         matchedStrings: ranked.matchedStrings.length, notes: ranked.notes,
       });
     }
-    await tick();
+    if (Date.now() - lastGoalYield >= 12) {
+      await tick();
+      lastGoalYield = Date.now();
+    }
   }
+  sharedRankCtx = null;
   report.goals.sort((a, b) => b.best.score - a.best.score);
 
   // Pinpoint budgets are analysis-coverage authorities. Only primitive finite
@@ -708,6 +733,7 @@ export async function autoAnalyze(opts) {
       const ranked = entry ? entry.ranked.candidates : [];
       const common = {
         goal, fields, program, symbols, strings, region, map: report.map,
+        matchedStrings: entry ? entry.ranked.matchedStrings : null,
         cxxFields: o.cxxFields || null,
         binaryContextPreference: true,
         shapes: o.shapes || null, analyze: memo, scanAccess: o.scanAccess || null,

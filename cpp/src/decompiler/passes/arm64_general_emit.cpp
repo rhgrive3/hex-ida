@@ -9946,12 +9946,15 @@ static bool reg_is_redefined_before_use_or_dead(const uint32_t* words, uint32_t 
         continue;
       }
     }
-    // LDR / STR (unsigned offset, GPR: 8/16/32/64-bit)
-    if ((w & 0x3B000000u) == 0x39000000u) {
+    // LDR / STR / PRFM (unsigned offset, GPR only: bit 26 V == 0)
+    if ((w & 0x3F000000u) == 0x39000000u) {
       const uint32_t rn = (w >> 5u) & 31u;
       const uint32_t rt = w & 31u;
+      const uint32_t l_size = (w >> 30u) & 3u;
       const uint32_t l_opc = (w >> 22u) & 3u;
       if (rn < 31u && rn == reg) return false;
+      if (l_opc == 2u && l_size == 3u) continue; // PRFM: rt is prefetch hint, not a GPR
+      if (l_opc == 3u && l_size >= 2u) return false; // unallocated
       if (l_opc == 0u) { // STR/STRB/STRH
         if (rt < 31u && rt == reg) return false;
       } else { // LDR/LDRB/LDRH/LDRSW/LDRSB/LDRSH
@@ -9959,18 +9962,29 @@ static bool reg_is_redefined_before_use_or_dead(const uint32_t* words, uint32_t 
       }
       continue;
     }
-    // LDR / STR (pre/post-index, GPR)
-    if ((w & 0x3B200400u) == 0x38000400u) {
+    // LDR / STR (pre/post-index, GPR only: bit 26 V == 0)
+    if ((w & 0x3F200400u) == 0x38000400u) {
       const uint32_t rn = (w >> 5u) & 31u;
       const uint32_t rt = w & 31u;
+      const uint32_t l_size = (w >> 30u) & 3u;
       const uint32_t l_opc = (w >> 22u) & 3u;
       if (rn < 31u && rn == reg) return false;
+      if ((l_opc == 2u && l_size == 3u) || (l_opc == 3u && l_size >= 2u)) return false; // unallocated
       if (l_opc == 0u) {
         if (rt < 31u && rt == reg) return false;
       } else {
         if (rt < 31u && rt == reg) return true;
       }
       continue;
+    }
+    // LDR / STR (unsigned offset or pre/post-index, SIMD/FP: bit 26 V == 1)
+    if ((w & 0x3F000000u) == 0x3D000000u || (w & 0x3F200400u) == 0x3C000400u) {
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t l_size = (w >> 30u) & 3u;
+      const uint32_t l_opc = (w >> 22u) & 3u;
+      if (rn < 31u && rn == reg) return false;
+      if (l_opc >= 2u && l_size != 0u) return false; // unallocated SIMD/FP encoding
+      continue; // rt is SIMD/FP register, never a GPR
     }
     return false;
   }

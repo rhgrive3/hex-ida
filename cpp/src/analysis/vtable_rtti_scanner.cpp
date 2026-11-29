@@ -5,23 +5,19 @@
 namespace {
 
 inline uint32_t read_u32_le(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0])
-      | (static_cast<uint32_t>(p[1]) << 8)
-      | (static_cast<uint32_t>(p[2]) << 16)
-      | (static_cast<uint32_t>(p[3]) << 24);
+  uint32_t v = 0u;
+  __builtin_memcpy(&v, p, sizeof(v));
+  return v;
 }
 
 inline uint64_t read_u64_le(const uint8_t* p) {
-  const uint64_t lo = static_cast<uint64_t>(read_u32_le(p));
-  const uint64_t hi = static_cast<uint64_t>(read_u32_le(p + 4));
-  return lo | (hi << 32);
+  uint64_t v = 0ULL;
+  __builtin_memcpy(&v, p, sizeof(v));
+  return v;
 }
 
 inline void write_u32_le(uint8_t* p, uint32_t v) {
-  p[0] = static_cast<uint8_t>(v & 0xFFu);
-  p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-  p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-  p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+  __builtin_memcpy(p, &v, sizeof(v));
 }
 
 inline uint64_t read_ptr_raw(const uint8_t* p, uint32_t ptr_size) {

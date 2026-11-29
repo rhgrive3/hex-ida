@@ -223,13 +223,17 @@ function assignNote(lhs, rhs) {
 export function explainDecompiledLine(text, options = {}) {
   const base = explainLine(text);
   if (typeof options?.stringAt !== 'function') return base;
-  const m = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/.exec(stripComment(String(text ?? '')));
-  const str = m ? options.stringAt(m[1]) : null;
+  let hitLit = null;
+  let str = null;
+  for (const m of stripComment(String(text ?? '')).matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/g)) {
+    const found = options.stringAt(m[1]);
+    if (found != null) { hitLit = m[1]; str = found; break; }
+  }
   if (str == null) return base;
   const shown = str.length > 40 ? str.slice(0, 40) + '…' : str;
   const lit = JSON.stringify(shown);
-  if (!base) return note(`${m[1]} は文字列 ${lit} の場所`, `${m[1]} is the string ${lit}`);
-  return note(`${base.ja}（${m[1]} は文字列 ${lit}）`, `${base.en} (${m[1]} is the string ${lit})`);
+  if (!base) return note(`${hitLit} は文字列 ${lit} の場所`, `${hitLit} is the string ${lit}`);
+  return note(`${base.ja}（${hitLit} は文字列 ${lit}）`, `${base.en} (${hitLit} is the string ${lit})`);
 }
 
 function explainLine(text) {

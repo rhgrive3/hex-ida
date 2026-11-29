@@ -314,7 +314,7 @@ export function buildCorpus({ clang = process.env.CLANG || 'clang', includeMemor
     fs.rmSync(temporaryDirectory, { recursive:true, force:true });
   }
 
-  functions.sort((left, right) => left.id.localeCompare(right.id));
+  functions.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   const corpus = {
     schemaVersion:2,
     corpusId:CORPUS_ID,

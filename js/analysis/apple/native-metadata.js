@@ -171,9 +171,9 @@ export function createNativeAppleDispatchResolver({ snapshotId, getContext, reso
       const entries = indexScopedFunctionEntries(members.map(row => row.projection));
       work.charge('workUnits', Math.min(64, node.call.targetValueIds?.length ?? 0) * 512 + 1);
       const targets = [...scopedCallTargetRows(projection, node, entries, demand)].filter(row => row.address != null);
-      const selectors = new Set();
+      const matchedBySelector = new Map();
       const readBase = () => ['objc-imp', 'swift-witness', 'swift-vtable'].flatMap(kind => recordsFor(context, { kind }, work).records);
-      const metadata = readBase(), selectorRecords = [], alternatives = [];
+      const metadata = readBase(), alternatives = [];
       for (const target of targets) {
         work.charge('workUnits', metadata.length + 1);
         for (const record of metadata) if (record.address != null && sameAddress(record.address, target.address)) alternatives.push({ record, target, selector: null });
@@ -181,16 +181,18 @@ export function createNativeAppleDispatchResolver({ snapshotId, getContext, reso
           const symbol = await work.await(signal => context.symbolFor(BigInt(target.address), { signal }));
           const selector = typeof symbol === 'string' ? selectorFromSymbol(symbol) : null;
           if (selector) {
-            selectors.add(selector);
-            const matched = recordsFor(context, { kind: 'objc-selector', selector }, work).records;
-            selectorRecords.push(...matched);
+            let matched = matchedBySelector.get(selector);
+            if (!matched) {
+              matched = recordsFor(context, { kind: 'objc-selector', selector }, work).records;
+              matchedBySelector.set(selector, matched);
+            }
             for (const record of matched) alternatives.push({ record, target, selector });
           }
         }
       }
-      const sortedSelectors = [...selectors].sort();
+      const sortedSelectors = [...matchedBySelector.keys()].sort();
       const read = () => [...readBase(), ...sortedSelectors.flatMap(selector => recordsFor(context, { kind: 'objc-selector', selector }, work).records)];
-      const before = digest([...metadata, ...selectorRecords]);
+      const before = digest([...metadata, ...sortedSelectors.flatMap(selector => matchedBySelector.get(selector))]);
       if (demand) {
         const cut = await nativeLoadCut(projection, node, work, query.maxHops);
         if (cut.cut) result.requirements.push('native-apple-load-dependency-cut');

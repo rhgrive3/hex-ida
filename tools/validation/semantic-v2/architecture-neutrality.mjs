@@ -224,7 +224,8 @@ export function analyzeArchitectureNeutralSource(source, file = '<memory>') {
   for (const item of architectureLogicViolations(source)) {
     violations.push({ file, line: lineOf(source, item.start), kind: item.kind, token: item.token, reason: item.reason });
   }
-  return violations.sort((a, b) => a.line - b.line || a.kind.localeCompare(b.kind) || String(a.token).localeCompare(String(b.token)));
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  return violations.sort((a, b) => a.line - b.line || cmp(a.kind, b.kind) || cmp(String(a.token), String(b.token)));
 }
 
 export function scanArchitectureNeutrality({ root, directories = DEFAULT_DIRS } = {}) {

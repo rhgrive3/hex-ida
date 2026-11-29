@@ -6,6 +6,7 @@ import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engi
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
 export const SCRATCH_CHUNK_MAX = 1536 * 1024;
+const WASM_SAFE_CHUNK_MAX = 1216 * 1024; // inBytes (1216 KiB) + outBytes (256 KiB) = 1472 KiB < 1536 KiB scratch
 export const OVERLAP = 1024; // multiple of 8
 
 const SAFE_MAX_OUT = 262144;
@@ -303,8 +304,8 @@ function mergeChunkTables(rawTables) {
 function resolveChunkParams(chunkSizeOpt) {
   const raw = Number.isFinite(chunkSizeOpt) && chunkSizeOpt >= 16
     ? Math.floor(chunkSizeOpt)
-    : SCRATCH_CHUNK_MAX;
-  const effChunkSize = Math.max(16, Math.min(SCRATCH_CHUNK_MAX, raw & ~7));
+    : WASM_SAFE_CHUNK_MAX;
+  const effChunkSize = Math.max(16, Math.min(WASM_SAFE_CHUNK_MAX, raw & ~7));
   const effOverlap = effChunkSize > OVERLAP
     ? OVERLAP
     : Math.max(8, Math.min(OVERLAP, (effChunkSize >>> 1) & ~7));

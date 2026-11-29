@@ -132,7 +132,10 @@ function decodeObjcPointer(raw, { imageBase = 0n, pointerFormat = null, stripPac
     const bind = ((raw >> 62n) & 1n) !== 0n;
     if (bind) return null;
     if (auth) {
-      return imageBase + (raw & U32_MASK);
+      const offset = raw & U32_MASK;
+      if (offset === 0n) return null;
+      const target = imageBase + offset;
+      return target <= 0xffffffffffffffffn ? target : null;
     }
     const target = raw & U43_MASK;
     if (target === 0n) return null;

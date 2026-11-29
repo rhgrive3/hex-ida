@@ -60,19 +60,19 @@ function validateLinkIndexes(output, errors) {
   const uses = asArray(output.uses);
   const defsByValue = definitionByValue(output);
   const expectedUseDef = uses.map((use) => ({ useId: String(use.useId), valueId: String(use.valueId), definitionId: String(defsByValue.get(String(use.valueId))?.definitionId ?? '') }))
-    .sort((a, b) => a.useId.localeCompare(b.useId));
+    .sort((a, b) => (a.useId < b.useId ? -1 : a.useId > b.useId ? 1 : 0));
   const actualUseDef = asArray(output.useDefLinks).map((link) => ({ useId: String(link.useId), valueId: String(link.valueId), definitionId: String(link.definitionId) }))
-    .sort((a, b) => a.useId.localeCompare(b.useId));
+    .sort((a, b) => (a.useId < b.useId ? -1 : a.useId > b.useId ? 1 : 0));
   if (stableStringify(expectedUseDef) !== stableStringify(actualUseDef)) errors.push('use-def index does not match definitions/uses');
 
   const expectedDefUse = definitions.map((definition) => ({
     definitionId: String(definition.definitionId),
     valueId: String(definition.valueId),
     useIds: uses.filter((use) => String(use.valueId) === String(definition.valueId)).map((use) => String(use.useId)).sort(),
-  })).sort((a, b) => a.definitionId.localeCompare(b.definitionId));
+  })).sort((a, b) => (a.definitionId < b.definitionId ? -1 : a.definitionId > b.definitionId ? 1 : 0));
   const actualDefUse = asArray(output.defUseLinks).map((link) => ({
     definitionId: String(link.definitionId), valueId: String(link.valueId), useIds: asArray(link.useIds).map(String).sort(),
-  })).sort((a, b) => a.definitionId.localeCompare(b.definitionId));
+  })).sort((a, b) => (a.definitionId < b.definitionId ? -1 : a.definitionId > b.definitionId ? 1 : 0));
   if (stableStringify(expectedDefUse) !== stableStringify(actualDefUse)) errors.push('def-use index does not match definitions/uses');
 }
 

@@ -119,6 +119,13 @@ const ENGINES = [
     en: 'Looks like a React Native app; the UI logic lives in the JS bundle.' },
 ];
 
+const JA_RE = /[ぁ-んァ-ヶ一-龥]/;
+const WS_RE = /\s/;
+const ALNUM_ONLY_RE = /^[A-Za-z0-9_]+$/;
+const SYM_ONLY_RE = /^[\-_./\\%@#$*+]+$/;
+const ALL_FEATURES_RE = new RegExp(FEATURES.map((f) => `(?:${f.re.source})`).join('|'), 'i');
+const ALL_ENGINES_RE = new RegExp(ENGINES.map((e) => `(?:${e.re.source})`).join('|'), 'i');
+
 export function featureLabelOf(id) {
   const f = FEATURES.find((x) => x.id === id);
   return f ? pick(f.ja, f.en) : id;
@@ -128,11 +135,13 @@ export function featureLabelOf(id) {
 export function classifyString(text) {
   if (typeof text !== 'string') return [];
   const s = text.trim();
-  if (!s) return [];
-  const hasJapanese = /[ぁ-んァ-ヶ一-龥]/.test(s);
-  if (s.length < 3 && !(s.length >= 2 && hasJapanese)) return [];
+  const len = s.length;
+  if (len < 2) return [];
+  if (len === 2 && !JA_RE.test(s)) return [];
+  if (!ALL_FEATURES_RE.test(s)) return [];
   const out = [];
-  for (const f of FEATURES) {
+  for (let i = 0; i < FEATURES.length; i++) {
+    const f = FEATURES[i];
     if (f.re.test(s)) out.push({ id: f.id, weak: !!f.weak });
   }
   return out;
@@ -140,15 +149,24 @@ export function classifyString(text) {
 
 /** エンジンの見当。分からなければ null。 */
 export function detectEngine(strings) {
-  for (const e of ENGINES) {
-    for (const s of strings || []) {
-      if (typeof s?.text !== 'string') continue;
-      if (e.re.test(s.text)) {
-        return { id: e.id, note: pick(e.ja, e.en), sample: s.text, addr: s.addr };
+  if (!strings) return null;
+  let bestRank = ENGINES.length;
+  let bestHit = null;
+  for (const s of strings) {
+    const text = s?.text;
+    if (typeof text !== 'string') continue;
+    if (!ALL_ENGINES_RE.test(text)) continue;
+    for (let ei = 0; ei < bestRank; ei++) {
+      const e = ENGINES[ei];
+      if (e.re.test(text)) {
+        bestRank = ei;
+        bestHit = { id: e.id, note: pick(e.ja, e.en), sample: text, addr: s.addr };
+        if (bestRank === 0) return bestHit;
+        break;
       }
     }
   }
-  return null;
+  return bestHit;
 }
 
 /*
@@ -161,10 +179,10 @@ function strength(text, weak) {
   const s = String(text);
   let score = weak ? 0.35 : 0.6;
   if (s.length >= 6 && s.length <= 60) score += 0.15;
-  if (/[ぁ-んァ-ヶ一-龥]/.test(s)) score += 0.15;          // 日本語＝人が読む文言
-  if (/\s/.test(s)) score += 0.05;                          // 単語ではなく文
-  if (/^[A-Za-z0-9_]+$/.test(s) && s.length < 8) score -= 0.1;
-  if (/^[\-_./\\%@#$*+]+$/.test(s)) score -= 0.3;
+  if (JA_RE.test(s)) score += 0.15;                          // 日本語＝人が読む文言
+  if (WS_RE.test(s)) score += 0.05;                          // 単語ではなく文
+  if (ALNUM_ONLY_RE.test(s) && s.length < 8) score -= 0.1;
+  if (SYM_ONLY_RE.test(s)) score -= 0.3;
   if (s.length > 120) score -= 0.2;
   return Math.max(0.1, Math.min(0.95, score));
 }
@@ -183,21 +201,21 @@ function featureRetentionLimit(value, fallback = 200) {
   return Math.max(0, Math.floor(requested || 0));
 }
 
-function insertSorted(list, item, limit) {
+function insertSorted(list, addr, text, score, limit) {
   if (limit <= 0) return;
-  if (list.length >= limit && item.score <= list[list.length - 1].score) {
+  if (list.length >= limit && score <= list[limit - 1].score) {
     return;
   }
   let low = 0, high = list.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    if (list[mid].score < item.score) {
+    if (list[mid].score < score) {
       high = mid;
     } else {
       low = mid + 1;
     }
   }
-  list.splice(low, 0, item);
+  list.splice(low, 0, { addr, text, score });
   if (list.length > limit) {
     list.pop();
   }
@@ -212,6 +230,7 @@ function insertSorted(list, item, limit) {
  */
 export function groupByFeature(strings, perFeature = 200, options = {}) {
   const limit = featureRetentionLimit(perFeature);
+  if (limit <= 0) return [];
   const buckets = new Map();
   for (const f of FEATURES) buckets.set(f.id, []);
   const signal = options?.signal || null;
@@ -222,11 +241,12 @@ export function groupByFeature(strings, perFeature = 200, options = {}) {
     if (signal?.aborted) break;
     if (typeof s?.text !== 'string') continue;
     const hits = classifyString(s.text);
-    for (const h of hits) {
+    for (let hi = 0; hi < hits.length; hi++) {
+      const h = hits[hi];
       const list = buckets.get(h.id);
-      if (!list || limit <= 0) continue;
-      const item = { addr: s.addr, text: s.text, score: strength(s.text, h.weak) };
-      insertSorted(list, item, limit);
+      if (!list) continue;
+      const score = strength(s.text, h.weak);
+      insertSorted(list, s.addr, s.text, score, limit);
     }
   }
 
@@ -265,7 +285,7 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
     }
     const s = strings[i];
     if (typeof s?.text !== 'string') continue;
-    if (detectedEngineRank > 0) {
+    if (detectedEngineRank > 0 && ALL_ENGINES_RE.test(s.text)) {
       for (let ei = 0; ei < detectedEngineRank; ei++) {
         const e = ENGINES[ei];
         if (e.re.test(s.text)) {
@@ -275,12 +295,14 @@ export async function classifyFeaturesAndEngineAsync(strings, options = {}) {
         }
       }
     }
+    if (limit <= 0) continue;
     const hits = classifyString(s.text);
-    for (const h of hits) {
+    for (let hi = 0; hi < hits.length; hi++) {
+      const h = hits[hi];
       const list = buckets.get(h.id);
-      if (!list || limit <= 0) continue;
-      const item = { addr: s.addr, text: s.text, score: strength(s.text, h.weak) };
-      insertSorted(list, item, limit);
+      if (!list) continue;
+      const score = strength(s.text, h.weak);
+      insertSorted(list, s.addr, s.text, score, limit);
     }
   }
 
