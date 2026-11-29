@@ -64,6 +64,30 @@ inline bool is_fp_cond_select(uint32_t w) {
   return (w & 0x5f200c00u) == 0x1e200c00u;
 }
 
+inline uint32_t transfer_scale_inline(uint32_t w) {
+  const uint32_t size = (w >> 30) & 3u;
+  const bool vector = ((w >> 26) & 1u) != 0u;
+  const bool opc_high = ((w >> 23) & 1u) != 0u;
+  return (vector && opc_high) ? (size + 4u) : size;
+}
+
+inline bool single_transfer_size_opc_valid_inline(uint32_t w) {
+  const uint32_t size = (w >> 30) & 3u;
+  const bool vector = ((w >> 26) & 1u) != 0u;
+  const uint32_t opc = (w >> 22) & 3u;
+  if (!vector) {
+    if (opc == 3u && size >= 2u) return false;
+    return true;
+  }
+  return transfer_scale_inline(w) <= 4u;
+}
+
+inline bool is_single_transfer_prefetch_bits_inline(uint32_t w) {
+  return ((w >> 26) & 1u) == 0u &&
+         ((w >> 30) & 3u) == 3u &&
+         ((w >> 22) & 3u) == 2u;
+}
+
 inline bool transfer_is_load_inline(uint32_t w) {
   if ((w & 0xffc00000u) == 0xf9800000u) return false;
   if (((w >> 26) & 1u) != 0u) return ((w >> 22) & 1u) != 0u;
@@ -81,10 +105,23 @@ inline uint8_t classify_memory_kind_inline(uint32_t w) {
     return ((w >> 22) & 1u) != 0u ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   if ((w & 0x3b000000u) == 0x39000000u) {
-    if ((w & 0xffc00000u) == 0xf9800000u) return HEX_ARM64_KIND_OTHER;
+    if (!single_transfer_size_opc_valid_inline(w) || (w & 0xffc00000u) == 0xf9800000u) {
+      return HEX_ARM64_KIND_OTHER;
+    }
     return transfer_is_load_inline(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
-  if ((w & 0x3b200000u) == 0x38000000u || (w & 0x3b200c00u) == 0x38200800u) {
+  if ((w & 0x3b200000u) == 0x38000000u) {
+    if (!single_transfer_size_opc_valid_inline(w) || is_single_transfer_prefetch_bits_inline(w)) {
+      return HEX_ARM64_KIND_OTHER;
+    }
+    return transfer_is_load_inline(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
+  }
+  if ((w & 0x3b200c00u) == 0x38200800u) {
+    if (((w >> 14) & 1u) == 0u ||
+        !single_transfer_size_opc_valid_inline(w) ||
+        is_single_transfer_prefetch_bits_inline(w)) {
+      return HEX_ARM64_KIND_OTHER;
+    }
     return transfer_is_load_inline(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   return HEX_ARM64_KIND_OTHER;
