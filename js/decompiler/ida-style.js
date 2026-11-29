@@ -401,7 +401,7 @@ function recFromLine(item) {
 function recToLine(rec, usesObjects) {
   const text = rec.blank ? '' : unmask(rec.code, rec.lits) + (rec.cmt ? (rec.code ? ' ' : '') + rec.cmt : '');
   if (!usesObjects) return rec.blank ? '' : '    '.repeat(Math.max(0, rec.indent)) + text;
-  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null };
+  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null, _origIdx: -1 };
   // Keep the decompiler's own line kind: provenance keys (`L<n>:<kind>`) depend on it.
   return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
 }
@@ -1432,7 +1432,7 @@ function idaStyleCore(lines, options) {
   let prelude = recs.slice(0, sigIdx);
   if (options.hideCompilePrelude !== false) {
     prelude = prelude.filter((r) => !(r.blank || isCompilePrelude(r.code, r.cmt)));
-    if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], blank: true, code: '', cmt: '', kind: 'blank' });
+    if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], src: null, blank: true, code: '', cmt: '', kind: 'blank' });
   }
   const sigRec = recs[sigIdx];
   const tail = recs.slice(close + 1);
@@ -2285,7 +2285,7 @@ export function idaStyleLines(lines, options = {}) {
       if (!seg.helper) {
         if (helperNames.length && !out.some((x) => lineText(x).startsWith('// helper functions'))) {
           const note = `// helper functions shown on their own pages: ${helperNames.join(', ')}`;
-          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null } : note);
+          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null, _origIdx: -1 } : note);
         }
         out.push(...segLines);
         continue;

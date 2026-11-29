@@ -49,6 +49,25 @@ function toSafeNonNegInt(value) {
   return null;
 }
 
+function toPositiveSafeInt(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === 'bigint') {
+    if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Number(value);
+  }
+  return null;
+}
+
+function resolvePointerFormat(...candidates) {
+  for (const candidate of candidates) {
+    const parsed = toPositiveSafeInt(candidate);
+    if (parsed != null) return parsed;
+  }
+  return null;
+}
+
 function sectionNamesOf(region) {
   const seg = typeof region?.segment === 'string' ? region.segment : '';
   let sec = typeof region?.section === 'string' ? region.section : '';
@@ -198,6 +217,7 @@ function collectApisByFunc(program, symbols) {
  *   textHi: bigint | null,
  *   apisByFunc: Map<bigint, string[]> | null,
  *   architecture: string | null,
+ *   pointerFormat: number | null,
  * }>}
  */
 export async function buildWasmAnalysisInputs(app, opts = {}) {
@@ -217,6 +237,17 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     ?? sliceInfo?.formatMetadata?.imageBase
     ?? sliceInfo?.textVM
     ?? null,
+  );
+
+  const pointerFormat = resolvePointerFormat(
+    o.pointerFormat,
+    app?.pointerFormat,
+    app?.image?.pointerFormat,
+    app?.backend?.image?.pointerFormat,
+    sliceInfo?.pointerFormat,
+    sliceInfo?.formatMetadata?.pointerFormat,
+    sliceInfo?.formatMetadata?.chainedFixups?.pointerFormat,
+    slice?.pointerFormat,
   );
 
   const rawRegions = app?.store?.get?.('regions');
@@ -259,6 +290,9 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   const apisByFunc = collectApisByFunc(o.program ?? app?.program ?? null, o.symbols ?? app?.symbols ?? null);
 
   let image = app?.image ?? app?.backend?.image ?? null;
+  if (image && typeof image === 'object' && pointerFormat != null && toPositiveSafeInt(image.pointerFormat) == null) {
+    image = { ...image, pointerFormat };
+  }
   let dataSections = Array.isArray(app?.dataSections) && app.dataSections.length > 0
     ? app.dataSections
     : null;
@@ -278,6 +312,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       textHi,
       apisByFunc,
       architecture,
+      pointerFormat,
     };
   }
 
@@ -341,6 +376,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             bytes: sliceBytes,
             sections,
             imageBase,
+            pointerFormat,
           };
           if (!dataSections && builtDataSections.length > 0) {
             dataSections = builtDataSections;
@@ -430,6 +466,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
           bytes: packed,
           sections,
           imageBase,
+          pointerFormat,
         };
         if (!dataSections && builtDataSections.length > 0) {
           dataSections = builtDataSections;
@@ -457,5 +494,6 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     textHi,
     apisByFunc,
     architecture,
+    pointerFormat,
   };
 }

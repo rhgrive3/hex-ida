@@ -6,7 +6,7 @@
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
-const SCRATCH_CHUNK_MAX = 1536 * 1024; // stay comfortably inside 2.5MB WASM scratch arena
+const SCRATCH_CHUNK_MAX = 960 * 1024; // 960 KiB (inside 1.5 MiB WASM scratch arena with output headroom)
 
 export const CRYPTO_ALGO_BY_ID = Object.freeze({
   1:  { id: 'aes-sbox',     name: 'AES S-Box' },

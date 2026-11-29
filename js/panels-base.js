@@ -1777,39 +1777,46 @@ export function showOverview(app) {
         signal: runController.signal,
       });
       if (isStale()) return;
-      const report = await autoAnalyze({
-        cxxFields,
-        strings, program, symbols: app.symbols, region, fields: app.fields,
-        shapes, cryptoScan, recognition,
-        image: wasmInputs.image ?? app.image ?? app.backend?.image ?? null,
-        dataSections: wasmInputs.dataSections ?? (Array.isArray(app.dataSections) ? app.dataSections : null),
-        objcModel: app.objcModel ?? null,
-        swiftModel: app.swiftModel ?? null,
-        codeBytes: wasmInputs.codeBytes ?? app.codeBytes ?? null,
-        dataBytes: app.dataBytes ?? null,
-        textConstBytes: app.textConstBytes ?? null,
-        textConstVa: app.textConstVa ?? null,
-        dataVa: app.dataVa ?? null,
-        imageBase: wasmInputs.imageBase ?? app.imageBase ?? app.image?.imageBase ?? sliceInfo?.textVM ?? null,
-        textVa: wasmInputs.textVa ?? undefined,
-        textLo: wasmInputs.textLo ?? undefined,
-        textHi: wasmInputs.textHi ?? undefined,
-        apisByFunc: wasmInputs.apisByFunc ?? undefined,
-        architecture: wasmInputs.architecture || app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
-        analyze: makeAnalyzer(app, region, runController.signal),
-        scanAccess: makeAccessScanner(app, region, runController.signal),
-        isCancelled: () => isStale(),
-        onProgress: (p) => {
-          box.set({ done: p.done, all: p.all });
-          /*
-           * 何個目まで進んだかを文にも出す。目的 16 個を 1 つずつ絞る間は
-           * 10 秒ほど同じ文言のままになるので、棒だけだと止まったように見える。
-           */
-          box.say(autoPhaseText(p.phase) +
-            (p.all > 1 ? pick('（' + (p.done + 1) + ' / ' + p.all + '）',
-              ' (' + (p.done + 1) + ' / ' + p.all + ')') : ''));
-        },
-      });
+      const analyze = makeAnalyzer(app, region, runController.signal);
+      let report;
+      try {
+        report = await autoAnalyze({
+          cxxFields,
+          strings, program, symbols: app.symbols, region, fields: app.fields,
+          shapes, cryptoScan, recognition,
+          image: wasmInputs.image ?? app.image ?? app.backend?.image ?? null,
+          dataSections: wasmInputs.dataSections ?? (Array.isArray(app.dataSections) ? app.dataSections : null),
+          objcModel: app.objcModel ?? null,
+          swiftModel: app.swiftModel ?? null,
+          codeBytes: wasmInputs.codeBytes ?? app.codeBytes ?? null,
+          dataBytes: app.dataBytes ?? null,
+          textConstBytes: app.textConstBytes ?? null,
+          textConstVa: app.textConstVa ?? null,
+          dataVa: app.dataVa ?? null,
+          imageBase: wasmInputs.imageBase ?? app.imageBase ?? app.image?.imageBase ?? sliceInfo?.textVM ?? null,
+          textVa: wasmInputs.textVa ?? undefined,
+          textLo: wasmInputs.textLo ?? undefined,
+          textHi: wasmInputs.textHi ?? undefined,
+          apisByFunc: wasmInputs.apisByFunc ?? undefined,
+          pointerFormat: wasmInputs?.pointerFormat ?? undefined,
+          architecture: wasmInputs.architecture || app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
+          analyze,
+          scanAccess: makeAccessScanner(app, region, runController.signal),
+          isCancelled: () => isStale(),
+          onProgress: (p) => {
+            box.set({ done: p.done, all: p.all });
+            /*
+             * 何個目まで進んだかを文にも出す。目的 16 個を 1 つずつ絞る間は
+             * 10 秒ほど同じ文言のままになるので、棒だけだと止まったように見える。
+             */
+            box.say(autoPhaseText(p.phase) +
+              (p.all > 1 ? pick('（' + (p.done + 1) + ' / ' + p.all + '）',
+                ' (' + (p.done + 1) + ' / ' + p.all + ')') : ''));
+          },
+        });
+      } finally {
+        analyze?.dispose?.();
+      }
       box.done();
       if (isStale()) return;
       app.autoReport = { report, key: region ? region.id : null, gen: app.symbols.gen, cxxFields, cxxRevision };
@@ -1878,6 +1885,7 @@ async function pinnedFor(app, goal, ctx) {
   if (!entry) {
     if (ctx.box) ctx.box.say(pick('値を 1 つに絞り込んでいます…', 'Narrowing down to one value…'));
     const sharedController = new AbortController();
+    const analyze = makeAnalyzer(app, region, sharedController.signal);
     const common = {
       goal,
       fields: app.fields,
@@ -1890,7 +1898,7 @@ async function pinnedFor(app, goal, ctx) {
       map: report ? report.map : null,
       textAt: stringLookup(ctx.strings || []),
       signal: sharedController.signal,
-      analyze: makeAnalyzer(app, region, sharedController.signal),
+      analyze,
       scanAccess: makeAccessScanner(app, region, sharedController.signal),
       budget: { left: 48 },
       limit: 12,
@@ -1908,21 +1916,25 @@ async function pinnedFor(app, goal, ctx) {
       }
     };
     const promise = (async () => {
-      let pin = null;
-      if (app.fields?.classCount || cxxFields?.fieldCount) {
-        pin = await attempt(() => pinpointField(common));
+      try {
+        let pin = null;
+        if (app.fields?.classCount || cxxFields?.fieldCount) {
+          pin = await attempt(() => pinpointField(common));
+        }
+        const undecided = (p) => !p || !p.top ||
+          verdictRank(p.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
+        if (undecided(pin) && ((ctx.ranked && ctx.ranked.length) || (common.shapes && common.shapes.size))) {
+          const loc = await attempt(() => pinpointLocation(Object.assign({}, common, { ranked: ctx.ranked || [] })));
+          if (beats(loc, pin)) pin = loc;
+        }
+        if (undecided(pin) && ctx.ranked && ctx.ranked.length) {
+          const fn = await attempt(() => pinpointFunction(Object.assign({}, common, { ranked: ctx.ranked })));
+          if (beats(fn, pin)) pin = fn;
+        }
+        return pin;
+      } finally {
+        analyze?.dispose?.();
       }
-      const undecided = (p) => !p || !p.top ||
-        verdictRank(p.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
-      if (undecided(pin) && ((ctx.ranked && ctx.ranked.length) || (common.shapes && common.shapes.size))) {
-        const loc = await attempt(() => pinpointLocation(Object.assign({}, common, { ranked: ctx.ranked || [] })));
-        if (beats(loc, pin)) pin = loc;
-      }
-      if (undecided(pin) && ctx.ranked && ctx.ranked.length) {
-        const fn = await attempt(() => pinpointFunction(Object.assign({}, common, { ranked: ctx.ranked })));
-        if (beats(fn, pin)) pin = fn;
-      }
-      return pin;
     })();
     entry = { promise, controller: sharedController, waiters: 0, settled: false };
     app.pinnedCache.set(key, entry);
@@ -2004,10 +2016,14 @@ const PURPOSE_ROWS = 10;
 /** 答えに選ばれた処理 1 個ぶんの「何をしているか」を、見出しの下に足す。 */
 async function describeAnswer(app, region, program, strings, addr, into, signal = null) {
   const analyze = makeAnalyzer(app, region, signal);
-  if (!analyze || !into) return;
+  if (!analyze || !into) { analyze?.dispose?.(); return; }
   const range = program ? program.functionRange(addr) : null;
   let model = null;
-  try { model = await analyze(addr, range ? range.end : null); } catch { model = null; }
+  try {
+    try { model = await analyze(addr, range ? range.end : null); } catch { model = null; }
+  } finally {
+    analyze?.dispose?.();
+  }
   if (!model || !into.isConnected) return;
   let text = '';
   try {
@@ -2023,38 +2039,42 @@ async function describeAnswer(app, region, program, strings, addr, into, signal 
 
 async function fillPurpose(app, region, program, strings, rows, signal = null) {
   const analyze = makeAnalyzer(app, region, signal);
-  if (!analyze || !rows || !rows.length) return;
-  const lookup = stringLookup(strings || []);
-  const targets = rows.slice(0, PURPOSE_ROWS);
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < targets.length) {
-      const r = targets[cursor++];
-      if (signal?.aborted || !r.row.isConnected) return; // 閉じられた。追いかけない。
-      const range = program ? program.functionRange(r.addr) : null;
-      let model = null;
-      try { model = await analyze(r.addr, range ? range.end : null); } catch { model = null; }
-      if (signal?.aborted || !model || !r.row.isConnected) continue;
-      let text = '';
-      try {
-        const owner = app.fields ? app.fields.ownerOf(r.addr) : null;
-        text = purposeText(describePurpose({
-          model, addr: r.addr, fields: app.fields, owner, textAt: lookup,
-        }));
-      } catch { text = ''; }
-      if (!text) continue;
-      const sub = r.row.querySelector('.sub');
-      if (!sub) continue;
-      /*
-       * 「たぶん 🎒 アイテムに関わる処理（判定）」のような下見は、ここで消す。
-       * 命令から確かめた文と、名前から当てた推測を並べると、読む人は
-       * どちらを信じればいいのか分からなくなる。確かめたほうだけを残す。
-       */
-      sub.textContent = text + '\n' + r.rest;
-    }
-  };
-  const concurrency = Math.min(3, targets.length);
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (!analyze || !rows || !rows.length) { analyze?.dispose?.(); return; }
+  try {
+    const lookup = stringLookup(strings || []);
+    const targets = rows.slice(0, PURPOSE_ROWS);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const r = targets[cursor++];
+        if (signal?.aborted || !r.row.isConnected) return; // 閉じられた。追いかけない。
+        const range = program ? program.functionRange(r.addr) : null;
+        let model = null;
+        try { model = await analyze(r.addr, range ? range.end : null); } catch { model = null; }
+        if (signal?.aborted || !model || !r.row.isConnected) continue;
+        let text = '';
+        try {
+          const owner = app.fields ? app.fields.ownerOf(r.addr) : null;
+          text = purposeText(describePurpose({
+            model, addr: r.addr, fields: app.fields, owner, textAt: lookup,
+          }));
+        } catch { text = ''; }
+        if (!text) continue;
+        const sub = r.row.querySelector('.sub');
+        if (!sub) continue;
+        /*
+         * 「たぶん 🎒 アイテムに関わる処理（判定）」のような下見は、ここで消す。
+         * 命令から確かめた文と、名前から当てた推測を並べると、読む人は
+         * どちらを信じればいいのか分からなくなる。確かめたほうだけを残す。
+         */
+        sub.textContent = text + '\n' + r.rest;
+      }
+    };
+    const concurrency = Math.min(3, targets.length);
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  } finally {
+    analyze?.dispose?.();
+  }
 }
 
 /** 自動解析の深掘り用。関数 1 つを解析してモデルだけ返す。 */
@@ -2691,7 +2711,9 @@ async function attachIrFlow(app, host, addr, offset, signal = null) {
   let model = null;
   try {
     model = await analyze(start, end);
-  } catch { return; }
+  } catch { return; } finally {
+    analyze?.dispose?.();
+  }
   if (!model || !host.isConnected) return;
   const rowOfAddress = (a) => {
     const rel = BigInt(a) - region.vmAddr;

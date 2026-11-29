@@ -100,6 +100,7 @@ function sourceLabel(source) {
     case 'objc': return 'ObjC';
     case 'swift': return 'Swift';
     case 'api-role': return pick('役割', 'Role');
+    case 'source-path': return pick('ソース', 'Source');
     case 'callgraph': return pick('補助', 'Helper');
     case 'unclassified': return pick('未分類', 'Other');
     default: return '';
@@ -121,18 +122,39 @@ function createBadge(text, extraClass = '') {
   return badge;
 }
 
-function resolveClassFields(app, className) {
-  if (typeof className !== 'string' || !className.trim()) return null;
+function resolveClassFields(app, folderOrName, fullPath = null) {
   if (typeof app?.v6Workbench?.getClassFields !== 'function') return null;
-  try {
-    const layout = app.v6Workbench.getClassFields(className);
-    if (!layout) return null;
-    const fields = Array.isArray(layout) ? layout : (Array.isArray(layout.fields) ? layout.fields : []);
-    if (!fields.length) return null;
-    return { layout, fields };
-  } catch {
-    return null;
+  const label = (folderOrName && typeof folderOrName === 'object')
+    ? folderOrName.label
+    : folderOrName;
+  const pathCandidate = (typeof fullPath === 'string' && fullPath.trim())
+    ? fullPath
+    : ((folderOrName && typeof folderOrName === 'object' && typeof folderOrName.fullPath === 'string')
+      ? folderOrName.fullPath
+      : null);
+
+  const candidates = [];
+  if (typeof pathCandidate === 'string' && pathCandidate.trim()) {
+    const qualified = pathCandidate.trim().split('/').filter(Boolean).join('::');
+    if (qualified) candidates.push(qualified);
   }
+  if (typeof label === 'string' && label.trim()) {
+    const trimmedLabel = label.trim();
+    if (!candidates.includes(trimmedLabel)) candidates.push(trimmedLabel);
+  }
+  if (!candidates.length) return null;
+
+  for (const key of candidates) {
+    try {
+      const layout = app.v6Workbench.getClassFields(key);
+      if (!layout) continue;
+      const fields = Array.isArray(layout) ? layout : (Array.isArray(layout.fields) ? layout.fields : []);
+      if (fields.length) return { layout, fields, matchedKey: key };
+    } catch {
+      // Try next candidate key.
+    }
+  }
+  return null;
 }
 
 function formatFieldPreview(field) {
@@ -148,19 +170,20 @@ function formatFieldPreview(field) {
   }
   const name = field.name || field.fieldName || '';
   if (name) parts.push(String(name));
-  const type = field.type || field.typeName || field.inferredType || '';
+  const type = field.type || field.typeName || field.inferredType || field.typeHint || '';
+  const byteWidth = field.width ?? field.size;
   if (type) parts.push(`(${type})`);
-  else if (Number.isFinite(Number(field.size)) && Number(field.size) > 0) parts.push(`(${Number(field.size)}B)`);
+  else if (byteWidth != null && Number.isFinite(Number(byteWidth)) && Number(byteWidth) > 0) parts.push(`(${Number(byteWidth)}B)`);
   return parts.join(' ').trim();
 }
 
-function buildClassFieldsRow(app, className, depth) {
-  const info = resolveClassFields(app, className);
+function buildClassFieldsRow(app, className, depth, fullPath = null) {
+  const info = resolveClassFields(app, className, fullPath);
   if (!info) return null;
   const { fields } = info;
   const li = el('li', 'class-tree-fields-summary');
   li.setAttribute('role', 'note');
-  li.setAttribute('data-class-fields-for', String(className));
+  li.setAttribute('data-class-fields-for', String(info.matchedKey || className));
   setStyles(li, {
     listStyle: 'none',
     padding: `6px 10px 6px ${Math.min(depth, MAX_RENDER_DEPTH) * 16 + 14}px`,
@@ -524,7 +547,7 @@ export function showClassTree(app, opts = {}) {
         li.setAttribute('aria-expanded', 'true');
         chevron.textContent = '▾';
         childList.style.display = '';
-        renderFolderPage(folderId, childList, depth + 1, false, folder.label);
+        renderFolderPage(folderId, childList, depth + 1, false, folder.label, folder.fullPath || null);
       }
     };
 
@@ -549,7 +572,7 @@ export function showClassTree(app, opts = {}) {
     const srcText = sourceLabel(folder.source);
     if (srcText) rowBtn.append(createBadge(srcText, `class-tree-src-${folder.source}`));
 
-    const fieldInfo = resolveClassFields(app, folder.label);
+    const fieldInfo = resolveClassFields(app, folder.label, folder.fullPath || null);
     if (fieldInfo) {
       rowBtn.append(createBadge(
         pick(`${fieldInfo.fields.length}F`, `${fieldInfo.fields.length}F`),
@@ -564,14 +587,14 @@ export function showClassTree(app, opts = {}) {
     return li;
   }
 
-  function renderFolderPage(folderId, container, depth, append, folderLabel = null) {
+  function renderFolderPage(folderId, container, depth, append, folderLabel = null, folderFullPath = null) {
     if (closed || depth > MAX_RENDER_DEPTH) return;
     const offset = append ? (folderOffsets.get(folderId) ?? 0) : 0;
     if (!append) {
       container.replaceChildren();
       folderOffsets.set(folderId, 0);
-      if (folderLabel) {
-        const fieldsRow = buildClassFieldsRow(app, folderLabel, depth);
+      if (folderLabel || folderFullPath) {
+        const fieldsRow = buildClassFieldsRow(app, folderLabel || folderFullPath, depth, folderFullPath);
         if (fieldsRow) container.append(fieldsRow);
       }
     } else {
@@ -754,7 +777,7 @@ export function showClassTree(app, opts = {}) {
             `フォルダ表示中: ${String(m.fullPath || m.label || m.nodeId)}`,
             `Viewing folder: ${String(m.fullPath || m.label || m.nodeId)}`,
           );
-          renderFolderPage(String(m.nodeId), folderUl, 0, false, m.label || m.fullPath || null);
+          renderFolderPage(String(m.nodeId), folderUl, 0, false, m.label || m.fullPath || null, m.fullPath || null);
         }
       });
       setStyles(rowBtn, {

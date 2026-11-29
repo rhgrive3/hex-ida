@@ -630,7 +630,7 @@ function extractDeterministicSourceModule(text) {
   if (!text.includes('/') && !text.includes('\\')) return null;
   if (!SOURCE_FILE_PATH_EXT_RE.test(text)) return null;
 
-  const rawParts = text.split(/[\/]+/).filter(Boolean);
+  const rawParts = text.split(/[\/\\]+/).filter(Boolean);
   if (rawParts.length < 2) return null;
 
   // Walk from immediate parent directory upward to pick the first non-generic module directory.

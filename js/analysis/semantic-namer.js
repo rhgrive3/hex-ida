@@ -426,6 +426,7 @@ const ROLE_FOLDER_SUBJECTS = new Map([
   ['ui', { ja: '画面UI', en: 'UiView' }],
   ['audio', { ja: '音声', en: 'Audio' }],
   ['crypto', { ja: '暗号データ', en: 'CryptoData' }],
+  ['security', { ja: 'セキュリティ', en: 'Security' }],
   ['game', { ja: 'ゲーム状態', en: 'GameState' }],
 ]);
 
