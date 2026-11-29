@@ -83,6 +83,8 @@ enum DecKind : uint8_t {
   DK_SP_FROM_FP,   // add sp, x29, #imm     (disp in imm_s)
   DK_ADD_REG,      // shifted reg
   DK_SUB_REG,      // shifted reg
+  DK_ADD_EXT,      // extended reg
+  DK_SUB_EXT,      // extended reg
   DK_MADD,         // rd = ra + rn * rm
   DK_MSUB,         // rd = ra - rn * rm
   DK_UDIV,
@@ -256,6 +258,29 @@ static bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint3
     d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
     d->subop = static_cast<uint8_t>(shift);
     d->aux = static_cast<uint8_t>(imm6);
+    d->flags = static_cast<uint8_t>(S ? 1u : 0u);
+    return true;
+  }
+
+  // ADD / ADDS / SUB / SUBS (extended register, non-SP)
+  if ((w & 0x1F200000u) == 0x0B200000u) {
+    const uint32_t opt = (w >> 22u) & 3u;
+    const uint32_t imm3 = (w >> 10u) & 7u;
+    const uint32_t rn = (w >> 5u) & 31u;
+    const uint32_t rd = w & 31u;
+    const uint32_t S = (w >> 29u) & 1u;
+    if (opt != 0u || imm3 > 4u) return false;
+    if (rn == 31u || (!S && rd == 31u)) return false;
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;
+    const uint32_t option = (w >> 13u) & 7u;
+    d->kind = op ? DK_SUB_EXT : DK_ADD_EXT;
+    d->width = sf ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(rd);
+    d->rn = static_cast<uint8_t>(rn);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>(option);
+    d->aux = static_cast<uint8_t>(imm3);
     d->flags = static_cast<uint8_t>(S ? 1u : 0u);
     return true;
   }
@@ -1228,7 +1253,7 @@ static bool build_ssa(PipelineCtx& ctx) {
         case DK_SP_ADD_IMM: sp += d.imm_s; break;
         case DK_FP_FROM_SP: fp = sp + d.imm_s; break;
         case DK_SP_FROM_FP: sp = fp + d.imm_s; break;
-        case DK_ADD_IMM: case DK_SUB_IMM: case DK_ADD_REG: case DK_SUB_REG:
+        case DK_ADD_IMM: case DK_SUB_IMM: case DK_ADD_REG: case DK_SUB_REG: case DK_ADD_EXT: case DK_SUB_EXT:
         case DK_LOGIC_IMM: case DK_LOGIC_REG:
           if (d.rd < 31u) mark_def(d.rd);
           if ((d.flags & 1u) != 0u) mark_def(kSlotFlags);
@@ -1534,6 +1559,37 @@ static bool build_ssa(PipelineCtx& ctx) {
             }
             if (d.rd < 31u) {
               const uint32_t res = emit_bin(b, d.kind == DK_SUB_IMM ? OP_SUB : OP_ADD, d.width, lhs, rhs, d.pc);
+              if (res == kNoVal) return false;
+              cur_val[d.rd] = res;
+              if (d.rd == 0u) any_x0_written = true;
+            }
+            break;
+          }
+          case DK_ADD_EXT:
+          case DK_SUB_EXT: {
+            const uint32_t lhs = read_reg(b, d.rn, d.width, d.pc);
+            uint32_t rhs = read_reg(b, d.rm, d.width, d.pc);
+            if (lhs == kNoVal || rhs == kNoVal) return false;
+            const uint32_t opt_lo = d.subop & 3u;
+            const bool is_signed_ext = (d.subop & 4u) != 0u;
+            const uint64_t ext_bits = (opt_lo == 0u) ? 8ULL : (opt_lo == 1u ? 16ULL : (opt_lo == 2u ? 32ULL : 64ULL));
+            if (ext_bits < static_cast<uint64_t>(d.width)) {
+              rhs = emit_un(b, is_signed_ext ? OP_SEXT : OP_ZEXT, d.width, rhs, ext_bits, d.pc);
+              if (rhs == kNoVal) return false;
+            }
+            if (d.aux > 0u) {
+              const uint32_t shc = make_const(b, d.width, d.aux, d.pc);
+              if (shc == kNoVal) return false;
+              rhs = emit_bin(b, OP_SHL, d.width, rhs, shc, d.pc);
+              if (rhs == kNoVal) return false;
+            }
+            if ((d.flags & 1u) != 0u) {
+              const uint32_t fl = emit_bin(b, d.kind == DK_SUB_EXT ? OP_FLAG_SUB : OP_FLAG_ADD, d.width, lhs, rhs, d.pc);
+              if (fl == kNoVal) return false;
+              cur_val[kSlotFlags] = fl;
+            }
+            if (d.rd < 31u) {
+              const uint32_t res = emit_bin(b, d.kind == DK_SUB_EXT ? OP_SUB : OP_ADD, d.width, lhs, rhs, d.pc);
               if (res == kNoVal) return false;
               cur_val[d.rd] = res;
               if (d.rd == 0u) any_x0_written = true;
