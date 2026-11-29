@@ -67,14 +67,17 @@ inline bool decode_sub_imm(uint32_t w, uint8_t& rd, uint8_t& rn, uint32_t& imm) 
   return true;
 }
 
-inline bool decode_movz_movk(uint32_t w, bool& is_movk, uint8_t& rd, uint16_t& imm16, uint8_t& shift) {
+inline bool decode_movz_movk(uint32_t w, bool& is_movk, bool& is_64, uint8_t& rd, uint16_t& imm16, uint8_t& shift) {
   if ((w & 0x1F800000u) != 0x12800000u) return false;
   const uint32_t opc = (w >> 29) & 3u;
   if (opc != 2u && opc != 3u) return false;
+  is_64 = ((w >> 31) & 1u) != 0u;
+  const uint32_t hw = (w >> 21) & 3u;
+  if (!is_64 && hw >= 2u) return false;
   is_movk = (opc == 3u);
   rd = static_cast<uint8_t>(w & 31u);
   imm16 = static_cast<uint16_t>((w >> 5) & 0xFFFFu);
-  shift = static_cast<uint8_t>(((w >> 21) & 3u) * 16u);
+  shift = static_cast<uint8_t>(hw * 16u);
   return true;
 }
 
@@ -553,16 +556,18 @@ HexStatus hex_sparse_switch_detect(
 
     // Track MOVZ/MOVK constants for large switch case values
     bool is_movk = false;
+    bool is_64 = false;
     uint8_t mrd = 0u;
     uint16_t mimm = 0u;
     uint8_t mshift = 0u;
-    if (decode_movz_movk(w, is_movk, mrd, mimm, mshift) && mrd < 31u) {
+    if (decode_movz_movk(w, is_movk, is_64, mrd, mimm, mshift) && mrd < 31u) {
       if (!is_movk) {
         reg_const[mrd] = static_cast<uint64_t>(mimm) << mshift;
         reg_has_const[mrd] = true;
       } else if (reg_has_const[mrd]) {
         reg_const[mrd] = (reg_const[mrd] & ~(0xFFFFULL << mshift)) |
                          (static_cast<uint64_t>(mimm) << mshift);
+        if (!is_64) reg_const[mrd] &= 0xFFFFFFFFULL;
       }
       if (has_last_cmp && mrd == last_cmp_reg) has_last_cmp = false;
       continue;
