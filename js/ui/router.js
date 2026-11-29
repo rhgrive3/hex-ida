@@ -112,8 +112,35 @@ export class ProductRouter {
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
-    this.onPop = () => { const raw = history.state; const state = ownedState(raw) ? raw : null; if (state) { this.depth = state.depth; if (this.depth > this.maxDepth) this.maxDepth = this.depth; } this._render(this.locationPath(), { historyNavigation: true }); };
-    this.onHash = () => { const path = this.locationPath(); if (this.current?.fullPath === path) return; this._render(path, { historyNavigation: true, hashNavigation: true }); };
+    const syncExternalHash = (path) => {
+      if (!this.current || this.current.fullPath === path) return;
+      this.depth += 1;
+      this.maxDepth = this.depth;
+      for (const d of [...this._stack.keys()]) {
+        if (d > this.depth) this._stack.delete(d);
+      }
+      try {
+        history.replaceState({ hexUi: true, key: ++this.serial, depth: this.depth, viewState: null }, '', routeHistoryUrl(path, window.location));
+      } catch { /* best effort */ }
+    };
+    this.onPop = () => {
+      const path = this.locationPath();
+      const raw = history.state;
+      const state = ownedState(raw) ? raw : null;
+      if (state) {
+        this.depth = state.depth;
+        if (this.depth > this.maxDepth) this.maxDepth = this.depth;
+      } else {
+        syncExternalHash(path);
+      }
+      this._render(path, { historyNavigation: true });
+    };
+    this.onHash = () => {
+      const path = this.locationPath();
+      if (this.current?.fullPath === path) return;
+      if (!ownedState(history.state)) syncExternalHash(path);
+      this._render(path, { historyNavigation: true, hashNavigation: true });
+    };
   }
 
   locationPath() { const hash = window.location.hash.replace(/^#/, ''); return normalize(hash || this.defaultPath); }
@@ -179,7 +206,7 @@ export class ProductRouter {
     const path = this.locationPath();
     const raw = history.state;
     const state = raw && ownedState(raw) ? raw : null;
-    if (!state) { this.depth = 0; this.maxDepth = 0; history.replaceState({ hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); }
+    if (!state) { this.depth = 0; this.maxDepth = 0; try { history.replaceState({ hexUi: true, key: ++this.serial, depth: 0, viewState: null }, '', routeHistoryUrl(path, window.location)); } catch { /* Safari private mode / srcdoc */ } }
     else { this.serial = Math.max(this.serial, Number(state.key) || 0); this.depth = state.depth; this.maxDepth = Math.max(this.maxDepth, state.depth); }
     this._render(path, { replace: true, historyNavigation: true });
   }
@@ -283,6 +310,11 @@ export class ProductRouter {
       return false;
     }
     this._pendingPath = prevPending;
+    if (routeGeneration !== this.renderGeneration) {
+      controller.abort('route-superseded');
+      if (nextView && nextView !== this.view) this.disposeView(nextView);
+      return true;
+    }
 
     if (previousController && previousController !== controller) {
       previousController.abort('route-changed');

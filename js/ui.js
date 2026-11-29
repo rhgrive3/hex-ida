@@ -188,12 +188,16 @@ export class Sheet {
   trapFocus(e) {
     if (e.key !== 'Tab' || openSheet !== this) return;
     const focusable = [...this.root.querySelectorAll(
-      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')]
+      'a[href], summary, button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')]
       .filter((n) => n.offsetParent !== null);
     if (!focusable.length) { e.preventDefault(); this.root.focus(); return; }
     const first = focusable[0], last = focusable[focusable.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    const active = document.activeElement;
+    if (active === this.root || !this.root.contains(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
   }
 
   /** 表示から外すだけ。中身も onClose も生かしたまま。 */
@@ -575,6 +579,8 @@ export function closeMenu() {
 
 /* ── Dialog ─────────────────────────────────────────────────── */
 
+const openDialogs = [];
+
 export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancelLabel = t('btn.cancel'), onConfirm, onCancel } = {}) {
   closeMenu();
   const returnFocus = document.activeElement;
@@ -582,12 +588,15 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
   const d = el('div', 'dialog');
   d.setAttribute('role', 'alertdialog');
   d.setAttribute('aria-modal', 'true');
+  d.tabIndex = -1;
   d.append(el('h3', null, title), el('p', null, message));
   const actions = el('div', 'actions');
   let closed = false;
   const cleanup = () => {
     if (closed) return false;
     closed = true;
+    const idx = openDialogs.indexOf(d);
+    if (idx >= 0) openDialogs.splice(idx, 1);
     document.removeEventListener('keydown', key, true);
     backdrop.remove(); d.remove();
     if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') {
@@ -603,17 +612,40 @@ export function alertDialog(title, message, { confirmLabel = t('btn.ok'), cancel
     if (!cleanup()) return;
     if (onConfirm) onConfirm();
   };
-  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); cancel(); } };
+  const key = (e) => {
+    if (openDialogs[openDialogs.length - 1] !== d) return;
+    if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusable = [...d.querySelectorAll(
+        'a[href], summary, button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')]
+        .filter((n) => n.offsetParent !== null);
+      if (!focusable.length) { e.preventDefault(); d.focus(); return; }
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (active === d || !d.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
+    }
+  };
   if (onConfirm) {
     actions.append(button(cancelLabel, null, cancel));
   }
   const ok = button(confirmLabel, null, confirm);
   actions.append(ok);
   d.append(actions);
+  openDialogs.push(d);
   overlays().append(backdrop, d);
   backdrop.addEventListener('click', cancel);
   document.addEventListener('keydown', key, true);
-  requestAnimationFrame(() => ok.focus({ preventScroll: true }));
+  requestAnimationFrame(() => { if (!closed) ok.focus({ preventScroll: true }); });
   return d;
 }
 

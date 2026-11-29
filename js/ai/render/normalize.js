@@ -9,6 +9,7 @@
  * Pure module — no DOM. Tested by tests/ai-ui-evidence.mjs.
  */
 import { starsOf } from '../../evidence.js';
+import { isJa } from '../../i18n.js';
 
 /* The four statuses of js/ai/schema.js EVIDENCE_STATUSES, plus one UI-only
    state for a hypothesis the evidence has ruled out. */
@@ -65,7 +66,7 @@ export function normalizeStatus(value, confidence) {
   return STATUS.UNKNOWN;
 }
 
-export function statusText(status, ja = true) {
+export function statusText(status, ja = isJa()) {
   const item = (typeof status === 'string' && Object.hasOwn(STATUS_TEXT, status)) ? STATUS_TEXT[status] : STATUS_TEXT.unknown;
   return ja ? item.ja : item.en;
 }
@@ -203,7 +204,7 @@ const ACTION_LABELS = Object.freeze({
   'open-patch-editor': { ja: 'ここを書き換える', en: 'Edit this instruction' },
 });
 
-export function actionLabel(kind, ja = true) {
+export function actionLabel(kind, ja = isJa()) {
   const item = typeof kind === 'string' && Object.hasOwn(ACTION_LABELS, kind) ? ACTION_LABELS[kind] : null;
   return item ? (ja ? item.ja : item.en) : kind;
 }

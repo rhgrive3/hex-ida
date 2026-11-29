@@ -24,11 +24,13 @@ export function createUserscriptLogin({ auth, apiOrigin, windowRef = globalThis.
     const close = documentRef.createElement('button'); close.type = 'button'; close.textContent = 'Cancel'; close.onclick = cancel;
     for (const control of [open, proof, complete, close]) control.style.cssText = 'font:inherit;min-height:44px;max-width:100%;margin:6px;';
     label.append(proof); root.append(title, status, open, label, complete, close); documentRef.documentElement.append(root);
-    const state = { root, proof, controller: new AbortController(), pollSecret: null, timer: null, popup: null, listener: () => {}, completing: false };
+    const state = { root, proof, controller: new AbortController(), pollSecret: null, timer: null, popup: null, listener: () => {}, completing: false, confirmed: false };
     active = state;
     const failure = (text) => { if (active === state) { status.textContent = text; open.disabled = true; complete.disabled = true; state.controller.abort(); clearTimeout(state.timer); windowRef.removeEventListener('message', state.listener); } };
-    async function finish(value) {
-      if (active !== state || state.completing || !SECRET.test(value || '') || Date.now() >= state.expiresAt) return;
+    async function finish(value, { manual = false } = {}) {
+      if (active !== state || state.completing) return;
+      if (Date.now() >= state.expiresAt) { failure('Login expired. Cancel and start again.'); return; }
+      if (!SECRET.test(value || '')) { if (manual) status.textContent = 'Invalid completion code. Paste the 43-character code and try again.'; return; }
       state.completing = true; complete.disabled = true; status.textContent = 'Completing…';
       try {
         await auth.completePairing(state.id, state.pollSecret, value, state.controller.signal);
@@ -46,7 +48,7 @@ export function createUserscriptLogin({ auth, apiOrigin, windowRef = globalThis.
       windowRef.addEventListener('message', state.listener);
       // A real click in this realm, never a child postMessage activation.
       open.onclick = () => { state.popup = windowRef.open(url.href, '_blank'); };
-      complete.onclick = () => { void finish(proof.value.trim()); };
+      complete.onclick = () => { void finish(proof.value.trim(), { manual: true }); };
       open.disabled = false; complete.disabled = false; status.textContent = 'Open Discord, then return here. Do not share the completion code.';
       const poll = async () => {
         if (active !== state || state.controller.signal.aborted) return;
@@ -58,7 +60,7 @@ export function createUserscriptLogin({ auth, apiOrigin, windowRef = globalThis.
           if (state.completing) { state.timer = setTimeout(poll, Math.max(500, intervalMs)); return; }
           if (!result || Object.keys(result).length !== 1 || !['pending', 'completed', 'expired', 'consumed'].includes(result.status)) throw new Error('invalid status');
           if (result.status === 'expired' || result.status === 'consumed') { failure('Login expired or already used.'); return; }
-          if (result.status === 'completed') status.textContent = 'Discord confirmed. Paste the completion code if login did not finish automatically.';
+          if (result.status === 'completed' && !state.confirmed) { state.confirmed = true; status.textContent = 'Discord confirmed. Paste the completion code if login did not finish automatically.'; }
           state.timer = setTimeout(poll, Math.max(500, intervalMs));
         } catch {
           if (active !== state || state.controller.signal.aborted) return;

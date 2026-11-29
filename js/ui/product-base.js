@@ -118,6 +118,11 @@ function safeBigInt(value) {
   return null;
 }
 
+export function safeNonNegativeBigInt(value) {
+  const big = safeBigInt(value);
+  return big != null && big >= 0n ? big : null;
+}
+
 function addressText(value) {
   const big = safeBigInt(value);
   if (big != null) {
@@ -204,15 +209,18 @@ export function syncRouteNavigation(app, router, route, routeContext = {}) {
   const id = route.route?.id;
   let label = '';
   let navAddr = null;
+  if (!routeContext?.replace && !routeContext?.historyNavigation && route.fullPath !== '/code') {
+    router?._onUserNavigation?.();
+  }
   if (id === 'code') {
     if (route.params?.address) {
-      try { navAddr = BigInt(route.params.address); } catch { navAddr = null; }
+      navAddr = safeNonNegativeBigInt(route.params.address);
     }
     const addr = navAddr ?? currentAddress(app);
     label = addr != null ? bookmarkLabel(app, addr) : text('コード', 'Code');
   } else if (id === 'function') {
     if (route.params?.address) {
-      try { navAddr = BigInt(route.params.address); } catch { navAddr = null; }
+      navAddr = safeNonNegativeBigInt(route.params.address);
     }
     label = navAddr != null ? functionName(app, navAddr) : text('関数', 'Function');
   } else if (id === 'explorer') {
@@ -2071,6 +2079,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         return;
       }
 
+      virtual?.dispose(); virtual = null;
       content.replaceChildren(loadingState(text('索引を検索しています…', 'Searching index…')));
       try {
         let library = null;
@@ -2123,7 +2132,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           if (status) status.after(note); else content.prepend(note);
         }
       } catch (err) {
-        if (err?.name !== 'AbortError' && current()) content.replaceChildren(errorState(text('検索できませんでした', 'Search failed'), String(err?.message || err)));
+        if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('検索できませんでした', 'Search failed'), String(err?.message || err))); }
       }
       return;
     }
@@ -2163,6 +2172,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       return wrap;
     };
     if (scope === 'strings') {
+      virtual?.dispose(); virtual = null;
       content.replaceChildren(loadingState(text('文字列を集めています…', 'Collecting strings…')));
       try {
         const items = await stringItems(app, q, { signal, offset:queryOffset, limit:pageSize });
@@ -2174,7 +2184,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           onClick: () => { app.goToStringAddress(item.region, item.addr); router.navigate('/code/' + BigInt(item.addr).toString()); },
         }), text('文字列が見つかりません。', 'No strings were found.'));
       } catch (err) {
-        if (err?.name !== 'AbortError' && current()) content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err)));
+        if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
       }
       return;
     }
@@ -2400,8 +2410,14 @@ function evidenceSubtitle(item) {
 }
 
 function renderFunctionWorkspace(app, router, route, routeContext = {}) {
-  let addr;
-  try { addr = BigInt(route.params.address); } catch { addr = currentFunctionAddr(app); }
+  const rawAddrParam = route.params?.address;
+  let addr = safeNonNegativeBigInt(rawAddrParam);
+  if (addr == null && rawAddrParam != null && rawAddrParam !== '') {
+    const s = screen(text('関数', 'Function'), { id: 'function' });
+    s.body.append(errorState(text('関数アドレスが不正です', 'Invalid function address'), String(rawAddrParam)));
+    return { root: s.root };
+  }
+  if (addr == null) addr = currentFunctionAddr(app);
   if (!app.store?.get?.('fileInfo')) {
     const s = screen(text('関数', 'Function'), { id: 'function', subtitle: addr != null ? addressText(addr) : '' });
     s.body.append(renderBinaryUnboundCard(app));
@@ -2511,6 +2527,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let disposed = false;
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
+  const disposeProvenanceView = () => {
+    if (!activeProvenanceView) return;
+    if (typeof activeProvenanceView.destroy === 'function') activeProvenanceView.destroy();
+    else activeProvenanceView.tokenHighlight?.destroy?.();
+    activeProvenanceView = null;
+  };
   let activeFallbackTokHl = null;
   let activeFindBar = null;
   let activeDecompileCleanup = null;
@@ -2706,18 +2728,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     grid.append(summary.root);
 
     const identity = card(text('コードの分類', 'Code identity'));
+    const recScore = Number(recognition.confidence ?? 0);
     identity.body.append(listRow({
       title: recognition.classification,
       subtitle: (recognition.evidence || []).join(' · ') || text('まだ十分な識別根拠がありません', 'Not enough identity evidence yet'),
-      meta: 'score ' + Number(recognition.confidence || 0).toFixed(2),
+      meta: Number.isFinite(recScore) ? 'score ' + recScore.toFixed(2) : '',
       badge: evidenceBadge(recognition.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
     }));
-    for (const subsystem of subsystems.slice(0, 3)) identity.body.append(listRow({
-      title: subsystem.subsystem,
-      subtitle: (subsystem.evidence || []).join(' · '),
-      meta: 'score ' + Number(subsystem.confidence || 0).toFixed(2),
-      badge: evidenceBadge(subsystem.confidence >= 0.72 ? 'likely' : 'unverified'),
-    }));
+    for (const subsystem of subsystems.slice(0, 3)) {
+      const subScore = Number(subsystem.confidence ?? 0);
+      identity.body.append(listRow({
+        title: subsystem.subsystem,
+        subtitle: (subsystem.evidence || []).join(' · '),
+        meta: Number.isFinite(subScore) ? 'score ' + subScore.toFixed(2) : '',
+        badge: evidenceBadge(subsystem.confidence >= 0.72 ? 'likely' : 'unverified'),
+      }));
+    }
     grid.append(identity.root);
 
     const facts = card(text('基本情報', 'Basic facts'));
@@ -3108,8 +3134,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
     };
 
-    activeProvenanceView?.tokenHighlight?.destroy?.();
-    activeProvenanceView = null;
+    disposeProvenanceView();
     activeFallbackTokHl?.destroy?.();
     activeFallbackTokHl = null;
 
@@ -3196,6 +3221,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const renderPseudocodeTab = async () => {
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
+    disposeProvenanceView();
     if (!viewCurrent() || routeSignal.aborted) return;
 
     if (!app.analysisQueries) {
@@ -3397,7 +3423,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               : text(`☆「${name}」のブックマークを解除しました。`, `☆ Removed bookmark "${name}".`));
           },
         });
-        activeProvenanceView?.tokenHighlight?.destroy?.();
+        disposeProvenanceView();
         activeFallbackTokHl?.destroy?.();
         activeFallbackTokHl = null;
         activeProvenanceView = provenanceView;
@@ -4089,8 +4115,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       tabRenderScope.abort('function-workspace-disposed');
       disposeGraphWraps();
       tabbar.disposeScrollStrip?.();
-      activeProvenanceView?.tokenHighlight?.destroy?.();
-      activeProvenanceView = null;
+      disposeProvenanceView();
       activeFallbackTokHl?.destroy?.();
       activeFallbackTokHl = null;
       activeFindBar = null;
@@ -4146,9 +4171,10 @@ function renderFindingDetail(app, router, findingId) {
   const address = item.addr ?? item.address ?? item.functionAddr ?? item.function;
   const c = card(String(title), { subtitle: address != null ? addressText(address) : '' });
   const verdict = item.verdict || (item.confirmed ? 'confirmed' : item.confidence > 0.7 ? 'likely' : 'unverified');
+  const itemConf = Number(item.confidence);
   c.body.append(listRow({
     title: text('確信度 / 状態', 'Verdict / Status'),
-    meta: item.confidence != null ? `confidence ${Number(item.confidence).toFixed(2)}` : '',
+    meta: item.confidence != null && Number.isFinite(itemConf) ? `confidence ${itemConf.toFixed(2)}` : '',
     badge: evidenceBadge(verdict),
   }));
   if (item.summary || item.description || item.detail) {
@@ -4375,14 +4401,14 @@ function renderDiff(app,router,routeContext = {}) {
         await app.workspace.loadBaseline(file,{signal});
         await app.workspace.diff({signal});
         if(!signal.aborted&&!routeSignal.aborted)renderContent();
-      } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(errorState(text('比較できませんでした','Could not compare'),String(error?.message||error)));}
+      } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     if(baseline)controls.append(uiButton(text('再比較','Compare again'),{onClick:async()=>{
       const signal=compareScope.spawn('diff-rerun-replaced');
       disposeVirtual();
       host.replaceChildren(loadingState(text('比較しています…','Comparing…')));
       try{await app.workspace.diff({signal});if(!signal.aborted&&!routeSignal.aborted)renderContent();}
-      catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(errorState(text('比較できませんでした','Could not compare'),String(error?.message||error)));}
+      catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     host.append(controls);
     if(!state){host.append(emptyState(text('比較元を選ぶと変更された関数を抽出します','Choose a baseline to find changed functions'),text('同じ CPU 向けのファイルどうしだけを比べます。比較が途中までのときは「新しい」「削除された」と決めつけません。','Only matching architectures/slices are compared; incomplete matching never invents new/deleted certainty.')));return;}
@@ -4838,6 +4864,7 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
 
   const hideResults = () => {
     clearTimeout(dropdownTimer);
+    dropdownSerial++;
     dropdownController?.abort?.('dropdown-closed');
     dropdownController = null;
     dropdownItems = [];
@@ -5110,7 +5137,19 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
     hint.textContent = intent.kind === 'empty' ? '' : intentLabel(intent.kind, ja());
     form.dataset.intent = intent.kind;
   };
-  input.addEventListener('input', () => { dropdownItems = []; activeIndex = -1; refreshHint(); scheduleDropdown(); });
+  input.addEventListener('input', () => {
+    dropdownSerial++;
+    dropdownController?.abort?.('dropdown-superseded');
+    dropdownController = null;
+    dropdownItems = [];
+    activeIndex = -1;
+    results.hidden = true;
+    results.replaceChildren();
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    refreshHint();
+    scheduleDropdown();
+  });
   input.addEventListener('focus', () => { scheduleDropdown(); });
   input.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
@@ -5457,7 +5496,8 @@ export function installProductUI(app) {
           userNavigatedSinceFileOpen = true;
           routingCodeAddress = true;
           try {
-            const target = BigInt(raw);
+            const target = safeNonNegativeBigInt(raw);
+            if (target == null) throw new RangeError('Invalid code address');
             const region = (app.store.get('regions') || []).find((r) => r.size > 0n && target >= r.vmAddr && target < r.vmAddr + r.size);
             /* Data (a string, a constant) is not code: show its bytes in Hex
                instead of disassembling it into meaningless instructions. */
@@ -5505,6 +5545,7 @@ export function installProductUI(app) {
       };
     },
   });
+  router._onUserNavigation = () => { userNavigatedSinceFileOpen = true; };
   const saveErrorBadge = h('span', 'ui-chrome-save-error status-save-error');
   saveErrorBadge.setAttribute('role', 'status');
   saveErrorBadge.setAttribute('aria-live', 'polite');
@@ -5621,6 +5662,7 @@ export function installProductUI(app) {
   }
   const shortcut = (event) => {
     if (isFileLoading(app)) return;
+    if (event.isComposing || event.keyCode === 229) return;
     const target = event.target;
     const tag = target?.tagName || '';
     const typing = !!(target && (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || target.isContentEditable));
@@ -5840,7 +5882,7 @@ export function installProductUI(app) {
     }
   };
   const captureShortcut = (event) => {
-    if (isFileLoading(app)) { event.preventDefault(); return; }
+    if (isFileLoading(app)) return;
     shortcut(event);
   };
   document.addEventListener('keydown', captureShortcut, true);
@@ -5885,7 +5927,8 @@ export function installProductUI(app) {
     }
     commandCenter.refreshLanguage();
     addressBar.refreshLanguage();
-    if (router.current?.route?.id === 'code') { updateScreenTitle(null); syncLandingCard(); }
+    const isUnboundCodeDeepLink = router.current?.route?.id === 'code' && Boolean(router.current?.params?.address) && !app.store?.get?.('fileInfo');
+    if (router.current?.route?.id === 'code' && !isUnboundCodeDeepLink) { updateScreenTitle(null); syncLandingCard(); }
     else if (router.current?.fullPath) router._render(router.current.fullPath, { replace: true, restoredState: null });
   };
   document.addEventListener('hex:language-changed', onLanguageChanged);

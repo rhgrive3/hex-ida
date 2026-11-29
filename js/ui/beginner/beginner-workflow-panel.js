@@ -588,8 +588,20 @@ export function renderBeginnerWorkflowPanel(
       clearChildren(root);
       if (root.parentNode === container && typeof container.removeChild === 'function') {
         container.removeChild(root);
-      } else {
-        clearChildren(container);
+      } else if (
+        typeof container.contains === 'function'
+          ? container.contains(root)
+          : (Array.isArray(container.children) && container.children.includes(root))
+      ) {
+        if (root.parentNode && typeof root.parentNode.removeChild === 'function') {
+          root.parentNode.removeChild(root);
+        } else if (typeof root.remove === 'function') {
+          root.remove();
+        } else if (typeof container.removeChild === 'function') {
+          container.removeChild(root);
+        } else {
+          clearChildren(container);
+        }
       }
       if (ACTIVE_PANELS.get(container) === handle) {
         ACTIVE_PANELS.delete(container);

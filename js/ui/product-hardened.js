@@ -1,4 +1,4 @@
-import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard } from './product.js';
+import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs } from './primitives.js';
@@ -294,9 +294,8 @@ function prepareRouteShell(appRoot, routeHost, route) {
 }
 
 function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
-  let address;
-  try { address = BigInt(route.params.address); }
-  catch {
+  const address = safeNonNegativeBigInt(route.params.address);
+  if (address == null) {
     const s = screen(text('関数', 'Function'), { id:'function' });
     s.body.append(errorState(text('関数アドレスが不正です', 'Invalid function address'), String(route.params.address || '')));
     return { root:s.root };
@@ -361,7 +360,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   (async () => {
     try {
       const result = await withCurrentSnapshot(queries, signal, (snapshot) => queries.classification(snapshot, address, { signal }));
-      if (signal?.aborted) return;
+      if (overviewDisposed || signal?.aborted) return;
       const value = result.value || {};
       const grid = h('div', 'ui-card-grid');
       const identity = card(text('コードの分類', 'Code identity'), {
@@ -429,7 +428,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       grid.append(next.root);
       content.replaceChildren(grid);
     } catch (error) {
-      if (!signal?.aborted) {
+      if (!overviewDisposed && !signal?.aborted) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));
         else content.replaceChildren(errorState(text('分類を表示できませんでした', 'Could not render classification'), String(error?.message || error)));
       }
@@ -484,8 +483,8 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         const actions = h('div', 'ui-actions');
         // A claim about data (a string, a table) has no function to open;
         // show its bytes instead of a made-up sub_<address> function.
-        if (claim.address != null) {
-          const target = BigInt(claim.address);
+        const target = safeNonNegativeBigInt(claim.address);
+        if (target != null) {
           actions.append(inCodeRegion(app, target)
             ? uiButton(text('該当関数を開く', 'Open function'), { cls:'ui-primary-action', onClick:() => router.navigate(`/function/${target.toString()}/overview`) })
             : uiButton(text('この場所を開く', 'Open this location'), { cls:'ui-primary-action', onClick:() => router.navigate(`/code/${target.toString()}`) }));
@@ -616,8 +615,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         return;
       }
       const renderRow = (item) => {
-        let bigAddr = null;
-        try { bigAddr = item.addr != null ? BigInt(item.addr) : null; } catch { bigAddr = null; }
+        const bigAddr = safeNonNegativeBigInt(item.addr);
         let rowAction = null;
         if (bigAddr != null) {
           const wrap = h('span', 'ui-row-actions');
@@ -642,7 +640,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           subtitle:addressText(item.addr),
           meta:item.region?.section || item.region?.name || '',
           action:rowAction,
-          onClick:() => router.navigate(`/code/${BigInt(item.addr).toString()}`),
+          onClick:bigAddr != null ? () => router.navigate(`/code/${bigAddr.toString()}`) : null,
         });
       };
       virtual = new VirtualList({ items, rowHeight:64, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });

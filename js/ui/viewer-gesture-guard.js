@@ -23,7 +23,10 @@ export function installViewerDragReturnGuard(viewer, { moveTolerance = DEFAULT_M
     if (!gesture || event.pointerId !== gesture.pointerId) return;
     const moved = gesture.moved;
     gesture = null;
-    if (moved) event.stopImmediatePropagation();
+    if (moved) {
+      viewer._resetPointerGesture?.({ suppressClick: true });
+      event.stopImmediatePropagation();
+    }
   };
   const pointercancel = (event) => {
     if (!gesture || event?.pointerId == null || event.pointerId === gesture.pointerId) gesture = null;

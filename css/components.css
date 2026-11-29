@@ -72,7 +72,7 @@
   border: 1px solid var(--ui-border);
   padding: 9px 14px;
 }
-.product-ui-ready .ui-primary-action { border-color: var(--ui-accent); background: var(--ui-accent); color: #fff; font-weight: 700; }
+.product-ui-ready .ui-primary-action { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); font-weight: 700; }
 .product-ui-ready .ui-secondary-action,
 .product-ui-ready .ui-icon-action,
 .product-ui-ready .ui-suggestion { background: var(--ui-surface); color: var(--ui-text); }
@@ -432,7 +432,7 @@
   width: auto;
   height: auto;
   background: none;
-  color: #fff;
+  color: var(--ui-surface);
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
@@ -1126,6 +1126,12 @@
 .class-tree-count { margin-left: auto; font-variant-numeric: tabular-nums; }
 .class-tree-src-cxx-rtti { color: #2f5fa7; border-color: #2f5fa755; }
 .class-tree-src-objc, .class-tree-src-swift { color: #b0581c; border-color: #b0581c55; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .class-tree-src-cxx-rtti { color: #82b4ff; border-color: #82b4ff66; }
+  :root:not([data-theme="light"]) .class-tree-src-objc, :root:not([data-theme="light"]) .class-tree-src-swift { color: #f4a66a; border-color: #f4a66a66; }
+}
+:root[data-theme="dark"] .class-tree-src-cxx-rtti { color: #82b4ff; border-color: #82b4ff66; }
+:root[data-theme="dark"] .class-tree-src-objc, :root[data-theme="dark"] .class-tree-src-swift { color: #f4a66a; border-color: #f4a66a66; }
 .class-tree-conf-high { color: var(--ui-confirmed); border-color: currentColor; }
 .class-tree-conf-medium { color: var(--ui-likely); border-color: currentColor; }
 .class-tree-conf-low { color: var(--ui-unverified); }

@@ -288,9 +288,14 @@ export class App {
     this._openSequence = 0;
     this._lastSaveErrorToastAt = 0;
     this._saveErrorActive = false;
+    this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
     this._saveErrorBadgeText = '';
     this._deltaSaveTimer = null;
+    this._welcomeTimer = null;
+    this._resizeTimer = null;
+    this._sampleGuideTimer = null;
+    this._analyzeSeq = 0;
     this._applyingDelta = false;
     this.lastDeltaRestore = null;
     this.onDeltaRestored = null;
@@ -481,8 +486,11 @@ export class App {
     this.updateChrome();
 
     const startupRestore = this.restoreLastAnalysisFile().catch(() => false);
-    if (!this.prefs.guideSeen) setTimeout(() => {
+    if (!this.prefs.guideSeen) this._welcomeTimer = setTimeout(() => {
+      this._welcomeTimer = null;
+      if (this._lifecycleController?.signal?.aborted) return;
       startupRestore.then((restored) => {
+        if (this._lifecycleController?.signal?.aborted) return;
         if (!restored && !this.store.get('fileInfo') && !this.store.get('fileLoading')) showWelcome(this);
       }).catch(() => {});
     }, 300);
@@ -522,37 +530,84 @@ export class App {
     this.dom.explain.setAttribute('aria-pressed', String(!!this.prefs.explain));
     this.updateChrome();
     this._renderAutoAnalysisStatus();
+    const info = this.store?.get?.('fileInfo');
+    if (info && this.dom?.integrityBanner && !this.dom.integrityBanner.hidden) {
+      this._renderIntegrityBanner(info, this.currentSlice());
+    }
+    const region = this.store?.get?.('currentRegion');
+    if (info && region && this.dom?.stRight && this.viewer && typeof this.viewer.topRow === 'function') {
+      const total = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
+        ? this.viewer.totalRowsBig
+        : this.viewer.totalRows;
+      if (total) {
+        const top = this.viewer.topRow();
+        const rowStatus = t('status.rowOf', {
+          cur: (typeof top === 'bigint' ? top + 1n : Number(top || 0) + 1).toLocaleString(),
+          total: total.toLocaleString(),
+        });
+        if (this._saveErrorActive) {
+          const badge = t('status.saveFailed');
+          this._saveErrorBadgeText = badge;
+          this.dom.stRight.textContent = `${rowStatus} · ${badge}`;
+        } else {
+          this.dom.stRight.textContent = rowStatus;
+        }
+      }
+    }
+    if (this._saveErrorActive && this.dom?.stRight) {
+      const nextBadge = t('status.saveFailed');
+      const prevBadge = this._saveErrorBadgeText;
+      let currentText = String(this.dom.stRight.textContent || '');
+      if (prevBadge && prevBadge !== nextBadge) {
+        if (currentText === prevBadge) currentText = '';
+        else if (currentText.endsWith(` · ${prevBadge}`)) {
+          currentText = currentText.slice(0, -(` · ${prevBadge}`).length);
+        }
+      }
+      if (!currentText.includes(nextBadge)) {
+        currentText = currentText ? `${currentText} · ${nextBadge}` : nextBadge;
+      }
+      this.dom.stRight.textContent = currentText;
+      this._saveErrorBadgeText = nextBadge;
+      if (this._lastSaveError) {
+        const msg = formatProjectError(this._lastSaveError, lang());
+        this._lastSaveErrorMessage = msg;
+        this.dom.stRight.title = msg;
+        this.store?.set?.({ saveError: msg || null });
+      }
+    }
   }
 
   /* ── 配線 ─────────────────────────────────────────────────── */
 
   bind() {
+    const listenerOpts = this._lifecycleController?.signal ? { signal: this._lifecycleController.signal } : undefined;
     const pick2 = () => this.dom.fileInput.click();
-    this.dom.open.addEventListener('click', pick2);
-    if (this.dom.open2) this.dom.open2.addEventListener('click', pick2);
-    this.dom.sample.addEventListener('click', () => this.openSample());
-    this.dom.learn.addEventListener('click', () => showLearn(this));
+    this.dom.open.addEventListener('click', pick2, listenerOpts);
+    if (this.dom.open2) this.dom.open2.addEventListener('click', pick2, listenerOpts);
+    this.dom.sample.addEventListener('click', () => this.openSample(), listenerOpts);
+    this.dom.learn.addEventListener('click', () => showLearn(this), listenerOpts);
     this.dom.fileInput.addEventListener('change', (e) => {
       const f = e.target.files && e.target.files[0];
       e.target.value = '';
       if (f) this.openFile(f);
-    });
+    }, listenerOpts);
 
     this.dom.modeSwitch.addEventListener('click', (e) => {
       const b = e.target.closest('.seg');
       if (b) this.setMode(b.dataset.mode);
-    });
+    }, listenerOpts);
 
-    this.dom.explain.addEventListener('click', () => this.setExplain(!this.prefs.explain));
-    this.dom.sections.addEventListener('click', () => showSections(this));
-    this.dom.investigate.addEventListener('click', () => showInvestigate(this));
-    this.dom.tools.addEventListener('click', () => showTools(this));
-    this.dom.functions.addEventListener('click', () => showFunctions(this));
-    this.dom.strings.addEventListener('click', () => showStrings(this));
-    this.dom.struct.addEventListener('click', () => showStructure(this));
-    this.dom.jump.addEventListener('click', () => showJump(this));
-    this.dom.search.addEventListener('click', () => showSearch(this));
-    this.dom.help.addEventListener('click', () => showHelp(this));
+    this.dom.explain.addEventListener('click', () => this.setExplain(!this.prefs.explain), listenerOpts);
+    this.dom.sections.addEventListener('click', () => showSections(this), listenerOpts);
+    this.dom.investigate.addEventListener('click', () => showInvestigate(this), listenerOpts);
+    this.dom.tools.addEventListener('click', () => showTools(this), listenerOpts);
+    this.dom.functions.addEventListener('click', () => showFunctions(this), listenerOpts);
+    this.dom.strings.addEventListener('click', () => showStrings(this), listenerOpts);
+    this.dom.struct.addEventListener('click', () => showStructure(this), listenerOpts);
+    this.dom.jump.addEventListener('click', () => showJump(this), listenerOpts);
+    this.dom.search.addEventListener('click', () => showSearch(this), listenerOpts);
+    this.dom.help.addEventListener('click', () => showHelp(this), listenerOpts);
     /*
      * 「その他」。ツールバーに収まりきらない 4 つを、浮かせたメニューで出す。
      * 中身は同じボタンをそのまま押すので、有効・無効の扱いは 1 か所のままになる。
@@ -568,18 +623,18 @@ export class App {
         item(this.dom.strings), item(this.dom.sections),
         item(this.dom.struct), item(this.dom.select),
       ], r.left + r.width / 2, r.bottom + 4);
-    });
+    }, listenerOpts);
     this.dom.select.addEventListener('click', () => {
       if (this.viewer.rangeMode) this.viewer.clearRange();
       else this.startSelection();
-    });
+    }, listenerOpts);
 
-    this.dom.selAll.addEventListener('click', () => this.viewer.selectAllRows());
-    this.dom.selDone.addEventListener('click', () => this.viewer.clearRange());
+    this.dom.selAll.addEventListener('click', () => this.viewer.selectAllRows(), listenerOpts);
+    this.dom.selDone.addEventListener('click', () => this.viewer.clearRange(), listenerOpts);
     this.dom.selCopy.addEventListener('click', (e) => {
       const r = e.currentTarget.getBoundingClientRect();
       rangeCopyMenu(this, r.left + r.width / 2, r.top);
-    });
+    }, listenerOpts);
     this.dom.more.addEventListener('click', (e) => {
       const r = e.currentTarget.getBoundingClientRect();
       const needFile = (fn) => () => (this.store.get('fileInfo') ? fn() : toast(t('err.openFirst')));
@@ -595,16 +650,19 @@ export class App {
         { label: t('settings.title') + '…', action: () => showSettings(this) },
         { label: t('btn.openFile'), action: () => this.dom.fileInput.click() },
       ], r.left + r.width / 2, r.bottom - 4);
-    });
-    this.dom.navBack.addEventListener('click', () => this.navigation.back());
-    this.dom.navForward.addEventListener('click', () => this.navigation.forward());
+    }, listenerOpts);
+    this.dom.navBack.addEventListener('click', () => this.navigation.back(), listenerOpts);
+    this.dom.navForward.addEventListener('click', () => this.navigation.forward(), listenerOpts);
 
-    let resizeTimer = 0;
     const onResize = () => {
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => { this.layout(); this.viewer.measure(); }, 80);
+      clearTimeout(this._resizeTimer);
+      this._resizeTimer = setTimeout(() => {
+        this._resizeTimer = null;
+        if (this._lifecycleController?.signal?.aborted) return;
+        this.layout();
+        this.viewer.measure();
+      }, 80);
     };
-    const listenerOpts = this._lifecycleController?.signal ? { signal: this._lifecycleController.signal } : undefined;
     window.addEventListener('resize', onResize, listenerOpts);
     window.addEventListener('orientationchange', onResize, listenerOpts);
 
@@ -620,6 +678,13 @@ export class App {
 
   dispose() {
     this._lifecycleController?.abort('app-disposed');
+    this._openSequence = (this._openSequence || 0) + 1;
+    clearTimeout(this._welcomeTimer);
+    this._welcomeTimer = null;
+    clearTimeout(this._resizeTimer);
+    this._resizeTimer = null;
+    clearTimeout(this._sampleGuideTimer);
+    this._sampleGuideTimer = null;
     this._unsubAutoAnalysisStatus?.();
     this._unsubAutoAnalysisStatus = null;
     this._resetDeltaReadiness();
@@ -627,14 +692,26 @@ export class App {
     this.notes?.dispose?.();
     this.notes = EMPTY_NOTES;
     this.forgetSemantics(true);
+    this.workspace?.dispose?.();
     this.v6?.dispose?.();
+    this.viewer?.dispose?.();
+    this.backend?.dispose?.();
   }
 
   onKey(e) {
-    if (e.defaultPrevented) return;
-    if (this.store.get('fileLoading')) { e.preventDefault(); return; }
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    const meta = e.metaKey || e.ctrlKey;
     const target = e.target;
     const typing = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
+    if (this.store.get('fileLoading')) {
+      if (typing) return;
+      const k = typeof e.key === 'string' ? e.key : '';
+      const isAppShortcut = k === 'Escape'
+        || (meta && !e.altKey && (k === 'f' || k === 'F' || k === 'g' || k === 'G' || k === 'a' || k === 'A' || k === 'c' || k === 'C'))
+        || (!meta && !e.altKey && (k === '?' || k === 'g' || k === 'G' || k === '/' || k === 'e' || k === 'E' || k === 'ArrowDown' || k === 'ArrowUp' || k === 'PageDown' || k === 'PageUp' || k === 'Home' || k === 'End' || k === ' '));
+      if (isAppShortcut) e.preventDefault();
+      return;
+    }
     if (e.key === 'Escape') {
       if (this.v6?.getActivePopoverKind?.()) { this.v6.closeActivePopover(); e.preventDefault(); return; }
       if (closeMenu() || closeTopSheet()) { e.preventDefault(); return; }
@@ -647,29 +724,29 @@ export class App {
       && document.querySelector?.('.sheet:not(.parked), .menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'),
     );
     if (hasOverlay || typing) return;
-    const meta = e.metaKey || e.ctrlKey;
-    if (meta && (e.key === 'f' || e.key === 'F')) {
+    if (meta && !e.altKey && (e.key === 'f' || e.key === 'F')) {
       if (!this.store.get('currentRegion')) return;
       e.preventDefault(); showSearch(this); return;
     }
-    if (meta && (e.key === 'g' || e.key === 'G')) {
+    if (meta && !e.altKey && (e.key === 'g' || e.key === 'G')) {
       if (!this.store.get('currentRegion')) return;
       e.preventDefault(); showJump(this); return;
     }
     if (target?.closest?.('button, a, [role="button"], [role="tab"]')) return;
-    if (e.key === '?') { e.preventDefault(); showHelp(this); return; }
+    if (!meta && !e.altKey && e.key === '?') { e.preventDefault(); showHelp(this); return; }
     if (!this.store.get('currentRegion')) return;
     // Viewer shortcuts must not consume native button activation or scroll
     // the hidden code view while a product screen owns keyboard focus.
     if (document.getElementById('app')?.classList.contains('ui-screen-route')) return;
 
-    if (meta && (e.key === 'a' || e.key === 'A')) {
+    if (meta && !e.altKey && (e.key === 'a' || e.key === 'A')) {
       e.preventDefault(); this.viewer.selectAllRows(); return;
     }
-    if (meta && (e.key === 'c' || e.key === 'C')) {
+    if (meta && !e.altKey && (e.key === 'c' || e.key === 'C')) {
       if (!this.viewer.selectionRange()) return;
       e.preventDefault(); copyRange(this, 'all'); return;
     }
+    if (meta || e.altKey) return;
 
     const shift = e.shiftKey;
     const v = this.viewer;
@@ -701,8 +778,13 @@ export class App {
       case 'PageDown': case ' ': e.preventDefault(); shift ? v.extendByPages(1) : v.scrollByPages(1); break;
       case 'PageUp': e.preventDefault(); shift ? v.extendByPages(-1) : v.scrollByPages(-1); break;
       case 'Home': e.preventDefault(); shift ? v.extendToRow(0) : v.goToRow(0, 'top'); break;
-      case 'End': e.preventDefault();
-        shift ? v.extendToRow(v.totalRows - 1) : v.goToRow(v.totalRows - 1, 'top'); break;
+      case 'End': {
+        e.preventDefault();
+        if (!v.totalRows) break;
+        const lastRow = typeof v.totalRowsBig === 'bigint' && v.totalRowsBig > 0n ? v.totalRowsBig - 1n : v.totalRows - 1;
+        shift ? v.extendToRow(lastRow) : v.goToRow(lastRow, 'top');
+        break;
+      }
       default: break;
     }
   }
@@ -742,6 +824,7 @@ export class App {
   _reportSaveError(error) {
     const msg = formatProjectError(error, lang());
     this._saveErrorActive = true;
+    this._lastSaveError = error;
     this._lastSaveErrorMessage = msg;
     this.store?.set?.({ saveError: msg || null });
     const stRight = this.dom?.stRight;
@@ -774,6 +857,7 @@ export class App {
   _clearSaveError() {
     if (!this._saveErrorActive) return;
     this._saveErrorActive = false;
+    this._lastSaveError = null;
     this._lastSaveErrorMessage = '';
     this.store?.set?.({ saveError: null });
     const badges = [];
@@ -906,9 +990,12 @@ export class App {
       this.dom.addrRegion.textContent = region.name;
       this.dom.addrRange.textContent =
         addrText(region.vmAddr) + '–' + addrText(region.vmAddr + region.size);
+      const totalDisplay = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
+        ? this.viewer.totalRowsBig
+        : this.viewer.totalRows;
       this.dom.stLeft.textContent =
         (this.store.get('canDisassemble') ? (arch || 'code') : (arch || t('status.data'))) + ' · ' +
-        sizeText(region.size) + ' · ' + t('status.rows', { n: this.viewer.totalRows.toLocaleString() });
+        sizeText(region.size) + ' · ' + t('status.rows', { n: totalDisplay.toLocaleString() });
     }
     this.updateModeUI();
   }
@@ -924,8 +1011,10 @@ export class App {
   }
 
   onTopChange(row, addr) {
-    this.dom.addrCur.textContent = addrHex(addr);
-    const total = this.viewer.totalRows;
+    this.dom.addrCur.textContent = addr != null ? addrHex(addr) : '—';
+    const total = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
+      ? this.viewer.totalRowsBig
+      : this.viewer.totalRows;
     const rowStatus = total
       ? t('status.rowOf', { cur: (typeof row === 'bigint' ? row + 1n : row + 1).toLocaleString(), total: total.toLocaleString() })
       : '';
@@ -970,8 +1059,10 @@ export class App {
     });
     if (!sel) return;
     this.dom.selCount.textContent = t('sel.rows', { n: sel.count.toLocaleString() });
+    const startAddr = this.viewer.rowAddress(sel.start);
+    const endAddr = this.viewer.rowAddress(sel.end);
     this.dom.selRange.textContent =
-      addrText(this.viewer.rowAddress(sel.start)) + '–' + addrText(this.viewer.rowAddress(sel.end));
+      (startAddr != null ? addrText(startAddr) : '—') + '–' + (endAddr != null ? addrText(endAddr) : '—');
   }
 
   /* ── 設定 ─────────────────────────────────────────────────── */
@@ -998,7 +1089,9 @@ export class App {
 
   applyTextSize(size) {
     const root = uiRoot();
-    for (const s of ['s', 'm', 'l', 'xl']) root.classList.toggle('size-' + s, s === size);
+    if (root) {
+      for (const s of ['s', 'm', 'l', 'xl']) root.classList.toggle('size-' + s, s === size);
+    }
     if (this.viewer) this.viewer.measure();
   }
 
@@ -1487,9 +1580,11 @@ export class App {
     const startRow=Number((range.start-region.vmAddr)/width);
     const endRow=Math.min(Number((range.end-region.vmAddr+width-1n)/width)-1, Math.max(0,Number(region.size/width)-1));
     if(endRow<startRow)return null;
+    const epoch = this.backend.gen;
+    const seq = ++this._analyzeSeq;
     try {
       const res=await analyzeFunctionCached(this.backend,region,startRow,endRow,sym);
-      if(this.store.get('sliceIndex')<0 || this.executableRegionFor(range.start)!==region)return null;
+      if(epoch!==this.backend.gen || this.store.get('sliceIndex')<0 || this.executableRegionFor(range.start)!==region)return null;
       let out=res;
       let completeness={complete:range.complete!==false,reason:range.reason||null,provenance:range.provenance,regionId:region.id};
       if(!res?.truncated && range.complete===false && range.reason==='function-end-unproven' && res?.model){
@@ -1516,7 +1611,7 @@ export class App {
       if(out===res){
         out={...res,completeness};
       }
-      if(this._presentationMatchesFunction(range.start)){
+      if(seq===this._analyzeSeq && this._presentationMatchesFunction(range.start)){
         this.semantic={regionId:region.id,model:out.model,result:out};
         if(this.store.get('currentRegion')===region)this.viewer.setBlockOverlay(region.id,buildOverlay(out.model));
       }
@@ -1528,7 +1623,8 @@ export class App {
     const sym=this.symbols;
     if(typeof sym?.functionAt!=='function')return true;
     const row=this.store.get('selectedRow');
-    if(typeof row!=='number'||!Number.isSafeInteger(row)||row<0)return true;
+    if(typeof row==='bigint'){if(row<0n)return false;}
+    else if(typeof row!=='number'||!Number.isSafeInteger(row)||row<0)return false;
     if(typeof this.viewer?.rowAddress!=='function')return true;
     let selected;
     try{selected=BigInt(this.viewer.rowAddress(row));}catch{return true;}
@@ -2063,6 +2159,7 @@ export class App {
           if (added > 0) {
             try { this.viewer?.setSymbols?.(this.symbols); } catch { /* non-fatal */ }
             try { this.viewer?.invalidate?.(); } catch { /* non-fatal */ }
+            try { this.syncSymbolsStore?.(); } catch { /* non-fatal */ }
           }
         }
         // Only return entries actually reflected in SymbolIndex so _autoNamedFunctions stays consistent.
@@ -2235,7 +2332,9 @@ export class App {
 
   async persistAnalysisSession(fields = null) {
     this._syncAutoReportWasmAnalysis();
-    if (this.sampleOpen || !this.store.get('fileInfo')) return false;
+    const fileInfo = this.store.get('fileInfo');
+    if (this.sampleOpen || !fileInfo) return false;
+    const epoch = this.backend?.gen;
     const sliceIndex = this.store.get('sliceIndex');
     if (!Number.isSafeInteger(sliceIndex) || sliceIndex < 0) return false;
     let binaryId = this.backend?.binaryId || null;
@@ -2243,7 +2342,7 @@ export class App {
       try { binaryId = await this.backend.ensureBinaryId(); }
       catch { return false; }
     }
-    if (!binaryId || this.store.get('sliceIndex') !== sliceIndex) return false;
+    if (!binaryId || epoch !== this.backend?.gen || this.store.get('fileInfo') !== fileInfo || this.store.get('sliceIndex') !== sliceIndex) return false;
     try {
       return await this.analysisResume.save(binaryId, sliceIndex, captureAppAnalysisState(this, fields));
     } catch {
@@ -2267,10 +2366,16 @@ export class App {
   }
 
   async restoreLastAnalysisFile() {
-    if (this.store.get('fileInfo')) return false;
+    const blocked = () => Boolean(
+      this.store.get('fileInfo')
+      || this.store.get('fileLoading')
+      || (this._openSequence || 0) > 0
+      || this._lifecycleController?.signal?.aborted
+    );
+    if (blocked()) return false;
     try {
       const saved = await this.analysisResume.loadLastFile();
-      if (!saved?.file || this.store.get('fileInfo')) return false;
+      if (!saved?.file || blocked()) return false;
       await this.openFile(saved.file, { restored:true });
       return !!this.store.get('fileInfo');
     } catch {
@@ -2325,7 +2430,11 @@ export class App {
       try { offset = BigInt(entry.offset); } catch { return false; }
       const isRemoval = entry.action === 'remove' || entry.after == null;
       try {
-        const metaOf = (p, fallback) => p?.meta || (p && (p.addr != null || p.text != null) ? { addr: p.addr, text: p.text } : fallback);
+        const metaOf = (p, fallback) => p?.meta || (
+          p && (p.addr != null || p.text != null || p.label != null || p.reason != null)
+            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null }
+            : fallback
+        );
         if (isUndo) {
           if (isRemoval && entry.before) {
             const prev = entry.before;
@@ -2669,6 +2778,7 @@ export class App {
         this.navigation.onChange?.(this.navigation.snapshot());
       }
 
+      let restoredPosition = false;
       if (restoreNavigation && resume.lastAddress != null) {
         let lastAddr = null;
         try {
@@ -2676,14 +2786,34 @@ export class App {
         } catch { lastAddr = null; }
         if (lastAddr != null) {
           const regions = this.store.get('regions') || [];
-          const target = regions.find(
-            (r) => !r.zerofill && r.size > 0n && lastAddr >= r.vmAddr && lastAddr < r.vmAddr + r.size,
-          );
-          if (target) this.goToAddress(lastAddr, { history: false });
+          const raw = this.store.get('fileInfo')?.raw || null;
+          const matchesAddr = (r) => Boolean(r && !r.zerofill && r.size > 0n && lastAddr >= r.vmAddr && lastAddr < r.vmAddr + r.size);
+          let target = null;
+          if (resume.lastRegionId) {
+            if (raw && raw.id === resume.lastRegionId && matchesAddr(raw)) {
+              target = raw;
+            } else {
+              target = regions.find((r) => r.id === resume.lastRegionId && matchesAddr(r)) || null;
+            }
+          }
+          if (!target) {
+            target = regions.find(matchesAddr) || (regions.length === 0 && matchesAddr(raw) ? raw : null);
+          }
+          if (target) {
+            const cur = this.store.get('currentRegion');
+            if (cur !== target && (target === raw || Boolean(resume.lastRegionId) || Boolean(cur))) {
+              this.selectRegion(target, { silent: true });
+            }
+            this.goToAddress(lastAddr, { history: false });
+            restoredPosition = true;
+          }
         }
-      } else if (restoreNavigation && resume.lastRegionId) {
+      }
+      if (!restoredPosition && restoreNavigation && resume.lastRegionId) {
         const regions = this.store.get('regions') || [];
-        const target = regions.find((r) => r.id === resume.lastRegionId && !r.zerofill && r.size > 0n);
+        const raw = this.store.get('fileInfo')?.raw || null;
+        const target = regions.find((r) => r.id === resume.lastRegionId && !r.zerofill && r.size > 0n)
+          || (raw && raw.id === resume.lastRegionId && !raw.zerofill && raw.size > 0n ? raw : null);
         if (target) this.selectRegion(target, { silent: true });
       }
 
@@ -2820,12 +2950,15 @@ export class App {
       clearTimeout(this._deltaSaveTimer);
       this._deltaSaveTimer = null;
     }
-    this._deltaReadyEpoch = this.backend.gen;
-    this._deltaReadySlice = this.store.get('sliceIndex');
+    const epoch = this.backend.gen;
+    const sliceIndex = this.store.get('sliceIndex');
+    this._deltaReadyEpoch = epoch;
+    this._deltaReadySlice = sliceIndex;
     const deltaKey = this._currentDeltaKey();
     if (deltaKey) {
       try { await this.deltaSession.remove(deltaKey); } catch { /* best effort */ }
     }
+    if (epoch !== this.backend.gen || sliceIndex !== this.store.get('sliceIndex')) return false;
     this._applyingDelta = true;
     try {
       if (this.notes && this.notes !== EMPTY_NOTES) this.notes.clear();
@@ -2864,7 +2997,7 @@ export class App {
   /* ── ファイルを開く ───────────────────────────────────────── */
 
   async openFile(file, opts) {
-    if (!file) return;
+    if (!file || this._lifecycleController?.signal?.aborted) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
     if (file.size === 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
@@ -2884,11 +3017,11 @@ export class App {
       this.updateChrome();
       try { info = await this.backend.open(file); }
       catch (err) {
-        if (openSeq !== this._openSequence || (err && err.stale)) return;
+        if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || (err && (err.stale || err.code === 'BACKEND_DISPOSED'))) return;
         alertDialog(t('err.openTitle'), friendly(err.message));
         return;
       }
-      if (openSeq !== this._openSequence) return;
+      if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted) return;
       const openEpoch=this.backend.gen;
       resolvedOpenEpoch = openEpoch;
       this.analysisResumeReady = Promise.resolve(false);
@@ -2925,7 +3058,7 @@ export class App {
       this.applySlice(sliceIndex,info);
       this._renderIntegrityBanner(info, sliceIndex >= 0 ? info.slices?.[sliceIndex] : null);
     } finally {
-      if (openSeq === this._openSequence) {
+      if (openSeq === this._openSequence && !this._lifecycleController?.signal?.aborted) {
         this.store.set({ fileLoading: false });
         this.dom?.app?.classList?.remove('is-file-loading');
         if (typeof document !== 'undefined') document.body?.classList?.remove('is-file-loading');
@@ -2934,7 +3067,7 @@ export class App {
       }
     }
     const openEpoch = resolvedOpenEpoch;
-    if (openSeq !== this._openSequence || openEpoch !== this.backend.gen) return;
+    if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || openEpoch !== this.backend.gen) return;
     const projectReady = this.attachNotes(file,info,sliceIndex,openEpoch)
       .then((notes)=>{
         if(!notes || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
@@ -2980,7 +3113,13 @@ export class App {
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:file-opened',{detail:{name:info.name,sample:this.sampleOpen}}));
     }
-    if (this.sampleOpen) setTimeout(() => { if (openEpoch === this.backend.gen && this.sampleOpen) showSampleGuide(this); }, 250);
+    if (this.sampleOpen) {
+      clearTimeout(this._sampleGuideTimer);
+      this._sampleGuideTimer = setTimeout(() => {
+        this._sampleGuideTimer = null;
+        if (!this._lifecycleController?.signal?.aborted && openEpoch === this.backend.gen && this.sampleOpen) showSampleGuide(this);
+      }, 250);
+    }
   }
 
   async attachNotes(file, info, sliceIndex, epoch = this.backend.gen) {
@@ -3086,7 +3225,7 @@ export class App {
         alertDialog(t('err.engineTitle'), friendly(err.message));
       });
     } else if (slice && slice.info) {
-      toast(t('err.notArm64', { arch }));
+      toast(t('err.notArm64', { arch: arch || pick('このファイル', 'This binary') }));
     }
 
     // 名前と関数の一覧はここで作る。失敗しても表示自体は続けられる。
@@ -3490,7 +3629,9 @@ export class App {
   restoreNavigation(entry) {
     if (!entry) return;
     const regions = this.store.get('regions') || [];
-    const region = regions.find((r) => r.id === entry.regionId);
+    const raw = this.store.get('fileInfo')?.raw || null;
+    const region = regions.find((r) => r.id === entry.regionId)
+      || (raw && raw.id === entry.regionId ? raw : null);
     if (!region) return;
     if (this.store.get('currentRegion') !== region) this.selectRegion(region, { silent: true });
     if (entry.mode) this.setMode(entry.mode);

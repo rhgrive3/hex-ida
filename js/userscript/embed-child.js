@@ -185,6 +185,7 @@ export async function startEmbedChildRuntime(options = {}) {
         safeClose(authContext);
         safeClose(bridge);
         safeClose(devWorkerClient);
+        safeClose(attach.port);
       },
     });
   } catch (error) {

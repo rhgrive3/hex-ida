@@ -360,6 +360,7 @@ export function showClassTree(app, opts = {}) {
   });
 
   const clearBtn = button(pick('クリア', 'Clear'), 'chip class-tree-clear-btn', () => {
+    if (searchTimer != null) { clearTimeout(searchTimer); searchTimer = null; }
     searchInput.value = '';
     renderTreeMode();
     if (isFocusedFolderView) resetToRootTree();
@@ -659,10 +660,11 @@ export function showClassTree(app, opts = {}) {
     isFocusedFolderView = false;
     expandedFolders.clear();
     folderOffsets.clear();
+    expandedFolders.add(rootId);
     const freshRootUl = el('ul', 'class-tree-root-list');
     setStyles(freshRootUl, { margin: '0', padding: '0', listStyle: 'none', borderRadius: '0px' });
     treeContainer.replaceChildren(freshRootUl);
-    statusLine.textContent = '';
+    renderTreeMode();
     renderFolderPage(rootId, freshRootUl, 0, false);
   }
 
@@ -837,13 +839,35 @@ export function showClassTree(app, opts = {}) {
       }
       runSearch();
     } else if (event.key === 'Escape') {
+      const hasActiveFilter = (searchInput.value || '').trim() !== '' || isFocusedFolderView || searchResultsEl.style.display !== 'none';
+      if (searchTimer != null) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      if (!hasActiveFilter) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
       searchInput.value = '';
       renderTreeMode();
       if (isFocusedFolderView) resetToRootTree();
     }
   });
 
-  searchInput.addEventListener('input', () => {
+  searchInput.addEventListener('input', (event) => {
+    if (event?.isComposing) return;
+    if (searchTimer != null) clearTimeout(searchTimer);
+    const val = (searchInput.value || '').trim();
+    if (!val) {
+      renderTreeMode();
+      if (isFocusedFolderView) resetToRootTree();
+      return;
+    }
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      runSearch();
+    }, SEARCH_DEBOUNCE_MS);
+  });
+  searchInput.addEventListener('compositionend', () => {
     if (searchTimer != null) clearTimeout(searchTimer);
     const val = (searchInput.value || '').trim();
     if (!val) {

@@ -203,7 +203,7 @@ export function attachTokenHighlight(codeEl, { onHighlightChange } = {}) {
   };
   const onKeyDown = (event) => {
     if (event.key !== 'Escape' || activeToken == null || event.defaultPrevented) return;
-    if (typeof document !== 'undefined' && document.querySelector?.('.sheet, .menu, .dialog')) return;
+    if (typeof document !== 'undefined' && document.querySelector?.('.sheet:not(.parked), .menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])')) return;
     event.preventDefault();
     clear();
   };
