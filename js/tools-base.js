@@ -398,7 +398,16 @@ export async function showDecompiler(app, addr) {
   try { await app.ensureObjc?.(); } catch { /* ObjC metadata is optional */ }
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
+  /* 呼び先の引数の数や文字列を読むため、検索の経路と同じバイナリ情報を渡す。 */
+  let imageOptions = {};
+  try {
+    const { imageDecompilerOptionsForApp } = await import('./analysis/query/app-adapter.js');
+    imageOptions = await imageDecompilerOptionsForApp(app, res.model);
+  } catch { imageOptions = {}; }
+  if (!isAppEpochCurrent(app, snap, sheet)) return;
+
   const out = decompile(res.model, {
+    ...imageOptions,
     name: app.symbols.nameAt(addr),
     addr,
     rowOfAddress: map.rowOfAddress,
@@ -507,7 +516,11 @@ export async function showDecompiler(app, addr) {
         refineAppleSwift: true,
       });
       const base = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
-      cleanLinesCache = idaStyleLines(base, { hideCompilePrelude: true, stringAt }).lines;
+      cleanLinesCache = idaStyleLines(base, {
+        hideCompilePrelude: true,
+        stringAt,
+        symbolFor: (a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
+      }).lines;
     }
     return cleanLinesCache;
   }
