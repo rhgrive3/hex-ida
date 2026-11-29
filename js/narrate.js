@@ -969,6 +969,9 @@ export function reasonText(r) {
     case 'name-match':
       return pick('関数の名前「' + trim(shortName(d.name), 40) + '」が目的の言葉を含んでいる',
         'the function name “' + trim(shortName(d.name), 40) + '” contains the word you are looking for');
+    case 'class-owner':
+      return pick('クラス「' + trim(shortName(d.name || d.owner), 36) + '」に属するメソッドだから',
+        'it belongs to class “' + trim(shortName(d.name || d.owner), 36) + '”');
     case 'callee-name':
       return pick('目的の言葉を含む処理「' + trim(shortName(d.name), 32) + '」を呼んでいる',
         'it calls “' + trim(shortName(d.name), 32) + '”, whose name matches');

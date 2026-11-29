@@ -399,16 +399,6 @@ export function analyzeSemanticFunction(input = {}, options = {}) {
             _engine: options._engine ?? null,
           })
           : null;
-        if (!wasmResult) {
-          wasmResult = wasmDecompileX86_64Function({
-            bytes: contiguous.bytes,
-            baseAddr: contiguous.baseAddr,
-            funcName,
-            abiId: supportedAbiId,
-            insns: orderedInstructions,
-            _engine: options._engine ?? null,
-          });
-        }
         if (wasmResult) {
           abortIfRequested(options.signal);
           const cfg = {

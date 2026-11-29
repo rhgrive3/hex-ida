@@ -61,9 +61,10 @@ test('R2-T10-1: hex_image_open rolls back image arena when section allocation fa
   ex.hex_engine_init();
   ex.hex_engine_scratch_reset();
 
-  // Allocate a nearly-2MiB ELF64 in scratch (outside image arena) so alloc_bytes(len, 16)
-  // succeeds inside the 2MiB image arena, leaving too little space for 4 HexSectionInfo structs.
-  const almostFullLen = 2 * 1024 * 1024 - 64;
+  // Allocate a nearly-1MiB ELF64 in scratch (outside image arena) so alloc_bytes(len, 16)
+  // succeeds inside the 1MiB image arena (HEX_ENGINE_IMAGE_ARENA_BYTES), leaving too little
+  // space for 4 HexSectionInfo structs.
+  const almostFullLen = 1024 * 1024 - 64;
   const bigElf = buildMinimalElf64(almostFullLen, 4);
   const bigPtr = ex.hex_engine_scratch_alloc(almostFullLen) >>> 0;
   assert.ok(bigPtr > 0, 'scratch allocation for test ELF must succeed');

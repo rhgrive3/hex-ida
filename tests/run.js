@@ -1174,16 +1174,28 @@ test('FLOW: 別の場所へ移しているだけなら「往復」と言わな�
 });
 
 test('FLOW: ARC property helper への tail-call setter を getter と逆判定しない', () => {
+  // objc_setProperty_nonatomic_copy(id self, SEL _cmd, id newValue=x2, ptrdiff_t offset=x3)
   const m = build([
     'adrp x8, #0x100004000',
-    'ldrsw x2, [x8, #0x20]',
+    'ldrsw x3, [x8, #0x20]',
     'b #0x100000100',
   ], { '0x100000100': '_objc_setProperty_nonatomic_copy' });
   const ups = findValueUpdates(m);
   eq(ups.length, 1, '薄い property setter を拾えていない');
   eq(ups[0].kind, 'write', 'objc_setProperty* を getter と逆判定している');
-  eq(ups[0].register, 'x3', 'setter の newValue register は x3 でなければならない');
+  eq(ups[0].register, 'x2', 'objc_setProperty_nonatomic_copy の newValue register は x2 でなければならない');
   ok(ups[0].location.indexAddr != null, 'ivar offset variable の場所を失っている');
+
+  // 汎用 objc_setProperty(id self, SEL _cmd, ptrdiff_t offset=x2, id newValue=x3, ...)
+  const m2 = build([
+    'adrp x8, #0x100004000',
+    'ldrsw x2, [x8, #0x20]',
+    'b #0x100000100',
+  ], { '0x100000100': '_objc_setProperty' });
+  const ups2 = findValueUpdates(m2);
+  eq(ups2.length, 1, '汎用 objc_setProperty setter を拾えていない');
+  eq(ups2[0].kind, 'write', 'objc_setProperty を getter と逆判定している');
+  eq(ups2[0].register, 'x3', 'objc_setProperty の newValue register は x3 でなければならない');
 });
 
 test('FLOW: lazy getter は同じ field への書き込みがあっても return-read を残す', () => {

@@ -2945,9 +2945,7 @@ async function classifyExecutableCoverage({ gaps, regionIds, endian = 'little', 
             if (subOff + subLen <= blk.length) {
               classifySliceWords(blk, subOff, subLen, subVm);
             } else {
-              const readable = subOff < blk.length ? ((Math.min(subLen, blk.length - subOff)) & ~3) : 0;
-              if (readable > 0) classifySliceWords(blk, subOff, readable, subVm);
-              if (readable < subLen) appendSpan(subVm + BigInt(readable), subVm + BigInt(subLen), 'unknown');
+              appendSpan(subVm, subVm + BigInt(subLen), 'unknown');
             }
           }
         }

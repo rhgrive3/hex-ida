@@ -39,7 +39,7 @@ void set_scratch_reset_hook(void (*hook)(void));
 
 namespace {
 
-constexpr uint32_t kEmitArenaBytes = 1536u * 1024u;
+constexpr uint32_t kEmitArenaBytes = 1024u * 1024u;
 constexpr uint32_t kMaxParityWords = 16u;
 
 alignas(16) uint8_t g_image_storage[HEX_ENGINE_IMAGE_ARENA_BYTES];
