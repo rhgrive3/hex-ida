@@ -942,6 +942,105 @@ export function matchMagicDivision(expanded) {
   return kind === 'signed' ? `(uint32_t)((int32_t)${X} / ${D})` : `(uint32_t)((uint32_t)${X} / ${D})`;
 }
 
+/* ── switch statements from compare chains ──────────────────────────── */
+
+/** `else { if (c) {...} else {...} }` -> `else if (c) {...} else {...}` when the else holds only that chain. */
+function flattenElseIf(recs) {
+  let out = recs;
+  for (let guard = 0; guard < 64; guard++) {
+    let hit = false;
+    for (let i = 0; i < out.length; i++) {
+      const h = out[i];
+      if (!/^\}\s*else\s*\{$/.test(h.code)) continue;
+      const inner = out[i + 1];
+      if (!inner || inner.indent !== h.indent + 1 || !/^if\s*\(.*\)\s*\{$/.test(inner.code)) continue;
+      // the inner chain must end right before the else block's own `}`
+      let k = i + 2;
+      let end = -1;
+      for (; k < out.length; k++) {
+        const r = out[k];
+        if (r.indent > inner.indent) continue;
+        if (r.indent < inner.indent) { if (r.code === '}' && r.indent === h.indent) end = k; break; }
+        if (/^\}\s*else\b/.test(r.code)) continue;
+        if (r.code === '}') { const n = out[k + 1]; if (n && n.indent === h.indent && n.code === '}') end = k + 1; break; }
+        break;
+      }
+      if (end < 0) continue;
+      const mid = out.slice(i + 1, end).map((r) => ({ ...r, indent: r.indent - 1 }));
+      mid[0] = { ...mid[0], code: `} else ${mid[0].code}` };
+      out = [...out.slice(0, i), ...mid, ...out.slice(end + 1)];
+      hit = true;
+      break;
+    }
+    if (!hit) break;
+  }
+  return out;
+}
+
+/** `if (x == 1) {..} else if (x == 2) {..} else if (x == 3) {..} else {..}` -> `switch (x)`. */
+function chainsToSwitch(recs) {
+  let out = recs;
+  for (let guard = 0; guard < 64; guard++) {
+    let hit = false;
+    for (let i = 0; i < out.length; i++) {
+      const head = /^if\s*\((.+)\)\s*\{$/.exec(out[i].code);
+      if (!head) continue;
+      const ind = out[i].indent;
+      const arms = [];
+      let subject = null;
+      let k = i;
+      let ok = true;
+      let end = -1;
+      let defaultArm = null;
+      let cond = head[1];
+      let start = i;
+      for (;;) {
+        let matched = null;
+        if (cond != null) {
+          matched = /^(.+?)\s*==\s*(-?(?:0[xX][0-9A-Fa-f]+|\d+))(?:[uU]?[lL]{0,2})$/.exec(cond.trim());
+          if (!matched || /[?&|=<>!]/.test(matched[1].replace(/^\(\s*(?:unsigned\s+)?(?:int|__int\d+)\s*\)/, ''))) { ok = false; break; }
+          const subj = matched[1].trim();
+          // one plain value: no call, no memory read, no side effect to repeat or drop
+          if (!isUnaryExpr(subj) || /[A-Za-z_]\w*\s*\(/.test(subj.replace(/^\(\s*(?:unsigned\s+)?(?:int|__int\d+)\s*\)/, '')) || subj.includes('*') || /\+\+|--/.test(subj)) { ok = false; break; }
+          if (subject == null) subject = subj;
+          else if (subject !== subj) { ok = false; break; }
+        }
+        // body: records deeper than `ind` until the next record at `ind`
+        let b = start + 1;
+        while (b < out.length && out[b].indent > ind) b++;
+        if (b >= out.length) { ok = false; break; }
+        const body = out.slice(start + 1, b);
+        if (body.some((r) => /^break\s*;$|^case\b|^default\s*:|^switch\b/.test(r.code) || LABEL_RE.test(r.code))) { ok = false; break; }
+        if (cond != null) arms.push({ value: matched[2], body, src: out[start] });
+        else defaultArm = { body, src: out[start] };
+        const closer = out[b];
+        const elif = /^\}\s*else\s+if\s*\((.+)\)\s*\{$/.exec(closer.code);
+        if (elif && closer.indent === ind) { cond = elif[1]; start = b; continue; }
+        if (/^\}\s*else\s*\{$/.test(closer.code) && closer.indent === ind && cond != null) { cond = null; start = b; continue; }
+        if (closer.code === '}' && closer.indent === ind) { end = b; break; }
+        ok = false;
+        break;
+      }
+      if (!ok || end < 0 || arms.length < 3) continue;
+      if (new Set(arms.map((a) => literalValue(a.value.replace(/^-/, '')) * (a.value.startsWith('-') ? -1n : 1n))).size !== arms.length) continue;
+      const mk = (src, indent, code) => ({ ...src, indent, code, cmt: '', blank: false, removed: false });
+      const lines = [mk(out[i], ind, `switch (${subject}) {`)];
+      const endsFlow = (body) => body.length && /^(?:return\b|goto\b|continue\s*;)/.test(body[body.length - 1].code) && body[body.length - 1].indent === ind + 1;
+      for (const arm of [...arms, ...(defaultArm ? [{ value: null, ...defaultArm }] : [])]) {
+        lines.push(mk(arm.src, ind + 1, arm.value == null ? 'default:' : `case ${arm.value}:`));
+        for (const r of arm.body) lines.push({ ...r, indent: r.indent + 1 });
+        if (!endsFlow(arm.body)) lines.push(mk(arm.src, ind + 2, 'break;'));
+      }
+      lines.push(mk(out[end], ind, '}'));
+      out = [...out.slice(0, i), ...lines, ...out.slice(end + 1)];
+      hit = true;
+      break;
+    }
+    if (!hit) break;
+  }
+  return out;
+}
+
 /* ── pointer types (IDA: `_DWORD *a1`, `a1[1]`) ─────────────────────── */
 
 const ELEM_SIZE = new Map([
@@ -1660,6 +1759,8 @@ function idaStyleCore(lines, options) {
     out[out.length - 1].removed = true;
     out = out.filter((r) => !r.removed);
   }
+  // compare chains on one value read like the switch they came from
+  out = chainsToSwitch(flattenElseIf(out));
   // brace-less single statements
   for (let guard = 0; guard < 4; guard++) {
     let changed = false;

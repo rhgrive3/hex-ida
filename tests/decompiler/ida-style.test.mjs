@@ -354,3 +354,47 @@ test('the legacy decompile sheet passes the binary to the decompiler', () => {
   assert.match(surface, /imageDecompilerOptionsForApp\(app, res\.model\)/, 'callee arity needs the callee bytes');
   assert.match(surface, /\.\.\.imageOptions,/);
 });
+
+test('a compare chain on one value becomes a switch, but never around a break', () => {
+  const chain = (extra) => `int f(uint64 a1)
+{
+    uint32_t v1;
+    uint32_t v2;
+    v2 = a1;
+    if (v2 == 1) {
+        v1 = 100;${extra}
+    } else {
+        if (v2 == 2) {
+            v1 = 200;
+        } else {
+            if (v2 == 3) {
+                return 7;
+            } else {
+                v1 = 0;
+            }
+        }
+    }
+    return (int32_t)v1;
+}`;
+  const out = body(chain(''));
+  assert.match(out, /switch \( v2 \)\n\s+\{\n\s+case 1:\n\s+v1 = 100;\n\s+break;\n\s+case 2:/);
+  assert.match(out, /case 3:\n\s+return 7;\n\s+default:/, 'no break after a return');
+  assert.match(out, /default:\n\s+v1 = 0;\n\s+break;/);
+  // a `break` inside an arm would bind to the switch instead of the loop: keep the ifs
+  const looped = body(`int g(uint64 a1)
+{
+    uint32_t v1;
+    do {
+        if ((uint32_t)a1 == 1) {
+            break;
+        } else if ((uint32_t)a1 == 2) {
+            v1 = 2;
+        } else if ((uint32_t)a1 == 3) {
+            v1 = 3;
+        }
+        a1 = a1 - 1;
+    } while (a1 != 0);
+    return (int32_t)v1;
+}`);
+  assert.doesNotMatch(looped, /switch/);
+});
