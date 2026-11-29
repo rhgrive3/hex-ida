@@ -42,11 +42,21 @@ test('canonical SSA query helpers reuse one index instead of repeated linear fin
   const expectedUseBySemantic = new Map();
   for (const definition of ssa.definitions) {
     const id = definition.proof?.sourceSemanticValueId;
-    if (id != null && !expectedDefinitionBySemantic.has(id)) expectedDefinitionBySemantic.set(id, definition);
+    if (id != null) {
+      const existing = expectedDefinitionBySemantic.get(id);
+      if (!existing || (definition.proof?.kind === 'semantic-value-definition' && existing.proof?.kind !== 'semantic-value-definition')) {
+        expectedDefinitionBySemantic.set(id, definition);
+      }
+    }
   }
   for (const use of ssa.uses) {
     const id = use.proof?.sourceSemanticValueId;
-    if (id != null && !expectedUseBySemantic.has(id)) expectedUseBySemantic.set(id, use);
+    if (id != null) {
+      const existing = expectedUseBySemantic.get(id);
+      if (!existing || (use.proof?.kind === 'semantic-value-use' && existing.proof?.kind !== 'semantic-value-use')) {
+        expectedUseBySemantic.set(id, use);
+      }
+    }
   }
   const originalFind = Array.prototype.find;
   const originalFilter = Array.prototype.filter;

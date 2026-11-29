@@ -886,12 +886,15 @@ function semanticDigest(value, memo, digests, path, trustedFrozen = false) {
       digests.set(value, digest);
       return digest;
     } catch {
-      // Maps/Sets/host objects or invalid values (functions, symbols, NaN,
-      // cycles) must go through the strict semanticObject validator below.
-      const canonical = semanticObject(value, new Set(), NO_SKIPPED_KEYS, path, memo);
-      const digest = stableDigest(canonical);
-      digests.set(value, digest);
-      return digest;
+      // Untrusted metadata with Maps/Sets/host objects or invalid values
+      // (functions, symbols, NaN, cycles) must go through semanticObject.
+      // Trusted frozen origins fall through to the legacy JSON fallback below.
+      if (!trustedFrozen) {
+        const canonical = semanticObject(value, new Set(), NO_SKIPPED_KEYS, path, memo);
+        const digest = stableDigest(canonical);
+        digests.set(value, digest);
+        return digest;
+      }
     }
   }
   // Canonical OriginSets are validated and deeply frozen by the producer.  A
@@ -899,7 +902,7 @@ function semanticDigest(value, memo, digests, path, trustedFrozen = false) {
   // provenance arrays on large functions.  Untrusted/mutable metadata still
   // takes the strict semantic walk, which rejects functions, symbols and
   // cycles instead of letting jsonSafe erase them.
-  const canonical = trustedFrozen && typeof value === 'object' && isDeeplyFrozenFinite(value)
+  const canonical = trustedFrozen && typeof value === 'object' && Object.isFrozen(value)
     ? value : semanticObject(value, new Set(), NO_SKIPPED_KEYS, path, memo);
   const digest = stableDigest(canonical);
   if (typeof value === 'object') digests.set(value, digest);

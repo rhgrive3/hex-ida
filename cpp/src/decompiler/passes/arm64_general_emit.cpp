@@ -9865,13 +9865,28 @@ static bool decode_mov_const_seq(const uint32_t* words, uint32_t word_count, uin
 
 static bool reg_is_redefined_before_use_or_dead(const uint32_t* words, uint32_t word_count,
                                                 uint32_t start, uint32_t reg) {
-  const uint32_t limit = (start + 16u < word_count) ? (start + 16u) : word_count;
-  for (uint32_t k = start; k < limit; ++k) {
+  uint32_t k = start;
+  uint32_t jumps = 0u;
+  for (uint32_t step = 0u; step < 24u && k < word_count; ++step, ++k) {
     const uint32_t w = words[k];
-    if (w == 0xD65F03C0u) return (reg >= 8u && reg <= 17u);
+    if (w == 0xD65F03C0u) return (reg >= 2u && reg <= 17u);
     if (w == 0xD503201Fu) continue; // NOP
-    if ((w & 0xFC000000u) == 0x14000000u || (w & 0xFC000000u) == 0x94000000u ||
-        (w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u ||
+    // Unconditional B #imm26: follow internal target up to 2 hops
+    if ((w & 0xFC000000u) == 0x14000000u) {
+      if (jumps >= 2u) return false;
+      const int64_t delta = sign_extend(w & 0x03FFFFFFu, 26u);
+      const int64_t target = static_cast<int64_t>(k) + delta;
+      if (target < 0 || target >= static_cast<int64_t>(word_count)) return false;
+      k = static_cast<uint32_t>(target) - 1u;
+      ++jumps;
+      continue;
+    }
+    // BL: caller-clobbered scratch regs x9..x18 are dead across call
+    if ((w & 0xFC000000u) == 0x94000000u) {
+      return (reg >= 9u && reg <= 18u);
+    }
+    // Conditional branches / indirect branch: stop conservatively
+    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u ||
         (w & 0x7E000000u) == 0x36000000u || (w & 0xFE1FFC1Fu) == 0xD61F0000u) {
       return false;
     }
@@ -9881,29 +9896,80 @@ static bool reg_is_redefined_before_use_or_dead(const uint32_t* words, uint32_t 
       if ((w & 31u) == reg) return true;
       continue;
     }
-    // Epilogue SP adjust: ADD/SUB sp, sp, #imm (does not read GPR reg < 31)
-    if ((w & 0x7F8003FFu) == 0x110003FFu || (w & 0x7F8003FFu) == 0x510003FFu) {
+    // ADR / ADRP (no source register)
+    if ((w & 0x1F000000u) == 0x10000000u) {
+      if ((w & 31u) == reg) return true;
       continue;
     }
-    // Epilogue LDP Rt1, Rt2, [sp, ...] (GPR)
-    if ((w & 0x3E4003E0u) == 0x284003E0u) {
-      const uint32_t ldp_opc = (w >> 30u) & 3u;
+    // ADD/ADDS/SUB/SUBS (immediate)
+    if ((w & 0x1F800000u) == 0x11000000u) {
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      const bool sets_flags = ((w >> 29u) & 1u) != 0u;
+      if (rn < 31u && rn == reg) return false;
+      if ((!sets_flags || rd < 31u) && rd == reg) return true;
+      continue;
+    }
+    // ADD/ADDS/SUB/SUBS (shifted register) or logical (shifted register)
+    if ((w & 0x1F200000u) == 0x0B000000u || (w & 0x1F000000u) == 0x0A000000u) {
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if ((rn < 31u && rn == reg) || (rm < 31u && rm == reg)) return false;
+      if (rd < 31u && rd == reg) return true;
+      continue;
+    }
+    // LDP / STP (GPR, signed offset / pre / post)
+    if ((w & 0x3E000000u) == 0x28000000u) {
+      const uint32_t pair_opc = (w >> 30u) & 3u;
       const uint32_t mode = (w >> 23u) & 7u;
-      if (ldp_opc != 3u && mode >= 1u && mode <= 3u) {
+      const bool is_load = ((w >> 22u) & 1u) != 0u;
+      if (pair_opc != 3u && mode >= 1u && mode <= 3u) {
+        const uint32_t rn = (w >> 5u) & 31u;
         const uint32_t rt1 = w & 31u;
         const uint32_t rt2 = (w >> 10u) & 31u;
-        if (rt1 == reg || rt2 == reg) return true;
+        if (rn < 31u && rn == reg) return false;
+        if (is_load) {
+          if (rt1 == reg || rt2 == reg) return true;
+        } else {
+          if (rt1 == reg || rt2 == reg) return false;
+        }
         continue;
       }
     }
-    // Epilogue LDP Dt1, Dt2, [sp, ...] (SIMD/FP, does not touch GPR)
-    if ((w & 0x3E4003E0u) == 0x2C4003E0u) {
+    // LDP / STP (SIMD/FP, does not read/write GPR other than base Rn)
+    if ((w & 0x3E000000u) == 0x2C000000u) {
       const uint32_t mode = (w >> 23u) & 7u;
-      if (mode >= 1u && mode <= 3u) continue;
+      const uint32_t rn = (w >> 5u) & 31u;
+      if (mode >= 1u && mode <= 3u) {
+        if (rn < 31u && rn == reg) return false;
+        continue;
+      }
     }
-    // Epilogue LDR Rt, [sp, ...] (unsigned offset or pre/post-index, GPR)
-    if ((w & 0xBFC003E0u) == 0xB94003E0u || (w & 0xBFE007E0u) == 0xB84007E0u) {
-      if ((w & 31u) == reg) return true;
+    // LDR / STR (unsigned offset, GPR: 8/16/32/64-bit)
+    if ((w & 0x3B000000u) == 0x39000000u) {
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rt = w & 31u;
+      const uint32_t l_opc = (w >> 22u) & 3u;
+      if (rn < 31u && rn == reg) return false;
+      if (l_opc == 0u) { // STR/STRB/STRH
+        if (rt < 31u && rt == reg) return false;
+      } else { // LDR/LDRB/LDRH/LDRSW/LDRSB/LDRSH
+        if (rt < 31u && rt == reg) return true;
+      }
+      continue;
+    }
+    // LDR / STR (pre/post-index, GPR)
+    if ((w & 0x3B200400u) == 0x38000400u) {
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rt = w & 31u;
+      const uint32_t l_opc = (w >> 22u) & 3u;
+      if (rn < 31u && rn == reg) return false;
+      if (l_opc == 0u) {
+        if (rt < 31u && rt == reg) return false;
+      } else {
+        if (rt < 31u && rt == reg) return true;
+      }
       continue;
     }
     return false;
@@ -10756,7 +10822,8 @@ HexStatus try_emit_arm64_general(
                 continue;
               }
             }
-            const uint32_t max_k = is_addsub_zn ? 6u : 8u;
+            const uint32_t max_k = is_addsub_zn ? 8u : 16u;
+            bool any_signed_cmp = false;
             for (uint32_t k = 1u; k <= max_k && idx + k < word_count; ++k) {
               if (is_label[idx + k] != 0u) break;
               const uint32_t wk = words[idx + k];
@@ -10767,20 +10834,46 @@ HexStatus try_emit_arm64_general(
                 const bool cond_ok = is_addsub_zn
                     ? (cc == 0x0u || cc == 0x1u || cc == 0x4u || cc == 0x5u)
                     : cond_fusable_for_cmp(fcmp, cond);
-                if (cond_ok && !nzcv_live_after(idx + k)) {
+                if (!cond_ok) break;
+                if (cc == 0x4u || cc == 0x5u || cc == 0xAu || cc == 0xBu || cc == 0xCu || cc == 0xDu) {
+                  any_signed_cmp = true;
+                }
+                if (!nzcv_live_after(idx + k)) {
                   fuse_cmp_dist[idx] = static_cast<uint8_t>(k);
                   if (!fcmp.is_fp) {
-                    const bool need_signed = (cc == 0x4u || cc == 0x5u || cc == 0xAu || cc == 0xBu || cc == 0xCu || cc == 0xDu);
                     if (fcmp.is32) {
                       ctx.uses_uint32 = true;
-                      if (need_signed) ctx.uses_int32 = true;
+                      if (any_signed_cmp) ctx.uses_int32 = true;
                     } else {
                       ctx.uses_uint64_t = true;
-                      if (need_signed) ctx.uses_int64_t = true;
+                      if (any_signed_cmp) ctx.uses_int64_t = true;
                     }
                   }
+                  break;
                 }
-                break;
+                // More consumers follow in the same block: continue only if this consumer is non-branching
+                // (CSEL/CSINC/CSINV/CSNEG/FCSEL) and does not overwrite fcmp's operands.
+                if (is_control_flow_or_call(wk) || insn_writes_nzcv(wk)) break;
+                __builtin_memset(bctx_ptr, 0, offsetof(AnalysisCtx, globals));
+                bctx_ptr->global_count = 0u;
+                bctx_ptr->callee_count = 0u;
+                CmpState scmp{};
+                process_insn(wk, pc_k, base_addr, word_count, *bctx_ptr, scmp, false, nullptr);
+                if (fcmp.is_fp) {
+                  const uint32_t fp_mod = bctx_ptr->fp_written | bctx_ptr->q_used;
+                  if ((fp_mod & (1u << fcmp.lhs_reg)) != 0u) break;
+                  if (!fcmp.is_imm && (fp_mod & (1u << fcmp.rhs_reg)) != 0u) break;
+                } else {
+                  if (fcmp.lhs_is_sp) {
+                    if (bctx_ptr->uses_sp) break;
+                  } else if (fcmp.lhs_reg < 31u && (bctx_ptr->gpr_written_insn & (1u << fcmp.lhs_reg)) != 0u) {
+                    break;
+                  }
+                  if (!fcmp.is_imm && fcmp.rhs_reg < 31u && (bctx_ptr->gpr_written_insn & (1u << fcmp.rhs_reg)) != 0u) {
+                    break;
+                  }
+                }
+                continue;
               }
               if (is_control_flow_or_call(wk) || insn_reads_nzcv(wk) || insn_writes_nzcv(wk)) break;
               __builtin_memset(bctx_ptr, 0, offsetof(AnalysisCtx, globals));
@@ -11102,10 +11195,16 @@ HexStatus try_emit_arm64_general(
       pending_label = true;
     }
     bool consumed_pending = false;
-    if (has_pending_cmp && i == pending_consumer) {
-      cmp = pending_cmp;
-      has_pending_cmp = false;
-      consumed_pending = true;
+    if (has_pending_cmp && i <= pending_consumer) {
+      uint32_t dummy_cond = 0u;
+      if (i == pending_consumer) {
+        cmp = pending_cmp;
+        has_pending_cmp = false;
+        consumed_pending = true;
+      } else if (try_get_fusable_consumer_cond(words[i], pc, base_addr, word_count, &dummy_cond)) {
+        cmp = pending_cmp;
+        consumed_pending = true;
+      }
     }
     if (fuse_ccmp && fuse_ccmp[i] != 0u && i + 1u < word_count) {
       CmpState inner_cmp{};

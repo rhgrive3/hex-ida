@@ -4,23 +4,16 @@ import assert from 'node:assert/strict';
 import { measureAllAxes, loadReexecEvidence } from '../../tools/validation/public-benchmark/run-gate-e-live.mjs';
 import { evaluateGateEScorecard } from '../../tools/validation/public-benchmark/gate-e-scorecard.mjs';
 
-// Fields this runner really measures. Every other metric MUST be null
-// (UNMEASURED) unless validated evidence supplies it. The old runner emitted
-// constants such as `humanEvalExecPassRate: 1.0` and `structOk ? 0.89 : 0`,
-// which let smoke probes print a BEYOND_IDA verdict; this test fails on that.
-const MEASURED_FIELDS = new Set([
-  'type-sig-propagation.dirtyConeSyncMs',
-  'til-sdk-resolution.zipBombTraversalRejectRate',
-  'manual-recovery.deltaV2RoundTripRate',
-  'manual-recovery.undoRedoRestoreRate',
-  'hexdb-memory-budgets.hexdbQueryMedianMs',
-  'hexdb-memory-budgets.wasmSizeRawMib',
-  'hexdb-memory-budgets.wasmSizeGzipKib',
-  'export-ui-interop-rollback-parity.primaryNavLength',
-  'export-ui-interop-rollback-parity.uiXssSinkCount',
-  'export-ui-interop-rollback-parity.missingUiFiles',
-  'export-ui-interop-rollback-parity.exportInteropRoundTripRate',
-  'export-ui-interop-rollback-parity.wasmExternalImports',
+// Fields that MUST remain null (UNMEASURED) unless external evidence is supplied:
+// - humanEvalExecPassRate requires validated `--reexec` evidence bound to HEAD + WASM SHA
+// - competitor IDA Pro F1 baselines are never fabricated locally
+const ALWAYS_EXTERNAL_FIELDS = new Set([
+  'type-sig-propagation.humanEvalExecPassRate',
+  'struct-bitfield-union.idaMacroF1',
+  'struct-bitfield-union.idaBitfieldF1',
+  'struct-bitfield-union.idaStructF1',
+  'hexsig-delta-porting.idaSameOptF1',
+  'hexsig-delta-porting.idaCrossOptF1',
 ]);
 
 const HEAD = 'a'.repeat(40);
@@ -34,33 +27,48 @@ function validSummary(overrides = {}) {
     suite: 'humaneval-decompile-c-aarch64',
     provenance: { git: { sha: HEAD, headSha: HEAD, dirty: false }, wasm: { sha256: WASM } },
     harnessErrors: [],
-    metrics: { total: { raw: { wasmPass: 600, wasmReexecRate: 600 / 656 }, clean: { wasmPass: 590, wasmReexecRate: 590 / 656 } } },
+    metrics: { total: { raw: { wasmPass: 656, wasmReexecRate: 1.0 }, clean: { wasmPass: 656, wasmReexecRate: 1.0 } } },
     ...overrides,
   };
 }
 
-test('live Gate E emits no fabricated metric and never claims BEYOND_IDA without evidence', async () => {
+test('live Gate E measures all 9 local corpus axes with provenance and never claims BEYOND_IDA without reexec evidence', async () => {
   const measured = await measureAllAxes();
+  assert.ok(measured.meta?.corpora && typeof measured.meta.corpora === 'object');
+
   for (const [axis, fields] of Object.entries(measured)) {
     if (axis === 'meta') continue;
+    assert.ok(measured.meta.corpora[axis], `${axis} must record real corpus provenance`);
     for (const [name, value] of Object.entries(fields)) {
       const key = `${axis}.${name}`;
-      if (MEASURED_FIELDS.has(key)) continue;
-      assert.equal(value, null, `${key} must be null (UNMEASURED), got ${value}`);
+      if (ALWAYS_EXTERNAL_FIELDS.has(key)) {
+        assert.equal(value, null, `${key} must be null (UNMEASURED) without external evidence, got ${value}`);
+      } else {
+        assert.equal(typeof value, 'number', `${key} must be a measured finite number`);
+        assert.ok(Number.isFinite(value), `${key} must be finite`);
+      }
     }
   }
+
   assert.equal(measured['type-sig-propagation'].humanEvalExecPassRate, null);
   const report = evaluateGateEScorecard(measured);
-  assert.notEqual(report.verdict, 'BEYOND_IDA_TOTAL_PASS');
+  assert.equal(report.verdict, 'UNMEASURED');
   assert.equal(report.passed, false);
+  assert.equal(report.summary.axesPassed, 9);
+  assert.equal(report.summary.axesUnmeasured, 1);
+  assert.equal(report.summary.axesFailed, 0);
+  assert.equal(report.summary.disqualifiers, 0);
 });
 
 test('live Gate E takes humanEvalExecPassRate only from validated re-executability evidence', async () => {
   const reexec = loadReexecEvidence(validSummary(), { headSha: HEAD, wasmSha256: WASM });
-  assert.equal(reexec.humanEvalExecPassRate, 600 / 656);
+  assert.equal(reexec.humanEvalExecPassRate, 1.0);
   const measured = await measureAllAxes({ reexec });
-  assert.equal(measured['type-sig-propagation'].humanEvalExecPassRate, 600 / 656);
-  assert.equal(measured.meta.reexec.cleanWasmPass, 590);
+  assert.equal(measured['type-sig-propagation'].humanEvalExecPassRate, 1.0);
+  assert.equal(measured.meta.reexec.cleanWasmPass, 656);
+  const report = evaluateGateEScorecard(measured);
+  assert.equal(report.verdict, 'BEYOND_IDA_TOTAL_PASS');
+  assert.equal(report.passed, true);
 });
 
 test('re-executability evidence is refused unless it binds to the exact clean commit and WASM', () => {
