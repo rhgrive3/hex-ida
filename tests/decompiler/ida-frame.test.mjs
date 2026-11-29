@@ -1,0 +1,383 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { dropStackProtector, promoteStackSlots } from '../../js/decompiler/ida-frame.js';
+import { idaStyleText } from '../../js/decompiler/ida-style.js';
+
+const PRELUDE = `#include <stddef.h>
+typedef __UINT64_TYPE__ uint64;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+`;
+
+const ida = (src) => idaStyleText(PRELUDE + src).code;
+const noComments = (s) => s.replace(/\/\/[^\n]*/g, "");
+
+function makeRecs(lines) {
+  return lines.map((line) => {
+    const trimmed = line.trim();
+    const indent = Math.floor(/^ */.exec(line)[0].length / 4);
+    const kind = /^(?:uint|int|float|double)\w*\s+\w+/.test(trimmed) ? 'decl' : 'stmt';
+    return { code: trimmed, indent, kind, blank: !trimmed, removed: false, lits: [], cmt: '' };
+  });
+}
+
+// ============================================================================
+// Positive tests: safe rewrites that preserve semantics
+// ============================================================================
+
+test('promotes isolated stack slots to locals and drops the emulated frame', () => {
+  const out = ida(`int add_slots(uint64 a1, uint64 a2)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x8 = 0;
+    sp = sp - 32;
+    *(uint32_t *)((uintptr_t)(sp) + 12) = (uint32_t)x0;
+    *(uint32_t *)((uintptr_t)(sp) + 8) = (uint32_t)x1;
+    x8 = *(uint32_t *)((uintptr_t)(sp) + 12);
+    x0 = (uint32_t)(x8 + *(uint32_t *)((uintptr_t)(sp) + 8));
+    sp = sp + 32;
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(noComments(out), /__hex_stack_frame|\bsp\b|stack_buf/);
+  assert.match(out, /return/);
+});
+
+test('dropStackProtector removes forward check with trailing return and hex canary offset', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 0x90;',
+    '    x2 = *(uint64 *)(uintptr_t)global_13FE8;',
+    '    *(uint64 *)((uintptr_t)(sp) + 0x88) = x2;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    x3 = *(uint64 *)((uintptr_t)(sp) + 0x88);',
+    '    x2 = *(uint64 *)(uintptr_t)global_13FE8;',
+    '    x3 = x3 - x2;',
+    '    if (x3 != 0) {',
+    '        x0 = __stack_chk_fail();',
+    '        return 0;',
+    '    }',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 0x90;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = dropStackProtector(body);
+  assert.ok(res, 'should drop stack protector');
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /__stack_chk_fail|0x88/);
+  assert.match(joined, /\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 16\)/);
+});
+
+test('dropStackProtector unwraps inverted if (v == 0) { epilogue } __stack_chk_fail()', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    x2 = *(uint64 *)(uintptr_t)global_13FE8;',
+    '    *(uint64 *)((uintptr_t)(sp) + 40) = x2;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    x3 = *(uint64 *)((uintptr_t)(sp) + 40);',
+    '    x3 = x3 - x2;',
+    '    if (x3 == 0) {',
+    '        x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '        sp = sp + 48;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    __stack_chk_fail();',
+  ]);
+  const res = dropStackProtector(body);
+  assert.ok(res, 'should unwrap inverted stack protector');
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /__stack_chk_fail|if \(x3 == 0\)|\+ 40/);
+  const ret = res.find((r) => r.code === 'return (int32_t)x0;');
+  assert.equal(ret.indent, 1, 'unwrapped epilogue must be dedented back to body indent');
+});
+
+test('promotes constant-frame functions containing labels and goto', () => {
+  const out = ida(`int goto_frame(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    sp = sp - 32;
+    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;
+    if ((int32_t)x0 == 0) goto L_DONE;
+    x8 = *(uint32_t *)((uintptr_t)(sp) + 16);
+    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)(x8 + 1);
+L_DONE:
+    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);
+    sp = sp + 32;
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(noComments(out), /__hex_stack_frame|\bsp\b/);
+});
+
+test('promotes constant-frame __hex_state switch when case 0u is never re-entered', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint32_t __hex_state = 0u;',
+    '    while (1) {',
+    '        switch (__hex_state) {',
+    '        case 0u: /* entry */',
+    '            sp = sp - 48;',
+    '            *(uint64 *)((uintptr_t)(sp) + 16) = x0;',
+    '            __hex_state = 1u;',
+    '            break;',
+    '        case 1u: /* exit */',
+    '            x0 = *(uint64 *)((uintptr_t)(sp) + 16);',
+    '            sp = sp + 48;',
+    '            return x0;',
+    '        }',
+    '    }',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res, 'should promote state-machine constant frame');
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /__hex_stack_frame|\bsp\b/);
+  assert.match(joined, /local_frame_10/);
+});
+
+test('folds adjacent base offset chain (sp + 88; x0 = x0 - 48) into frame array', () => {
+  const out = ida(`extern uint64 consume(uint64);
+int offset_chain(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    sp = sp - 80;
+    *(uint32_t *)((uintptr_t)(sp) + 24) = (uint32_t)x0;
+    x0 = sp + 88;
+    x0 = x0 - 48;
+    x8 = consume(x0);
+    x0 = (uint32_t)(x8 + *(uint32_t *)((uintptr_t)(sp) + 24));
+    sp = sp + 80;
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(noComments(out), /__hex_stack_frame|\bsp\b/);
+  assert.match(out, /stack_buf/);
+});
+
+test('resolves non-escaping local offset alias in a single basic block without creating stack_buf', () => {
+  const out = ida(`int local_alias(uint64 a1, uint64 a2)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x2 = 0;
+    sp = sp - 48;
+    x2 = sp + 16;
+    *(uint32_t *)(uintptr_t)x2 = (uint32_t)x0;
+    *(uint32_t *)((uintptr_t)(x2) + 4) = (uint32_t)x1;
+    x2 = 0;
+    x0 = (uint32_t)(*(uint32_t *)((uintptr_t)(sp) + 16) + *(uint32_t *)((uintptr_t)(sp) + 20));
+    sp = sp + 48;
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(noComments(out), /__hex_stack_frame|\bsp\b|stack_buf/);
+});
+
+test('handles negative pointer dereference alongside escaped buffer by keeping non-spill slots in stack_buf', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint64 *)(uintptr_t)sp = x29;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 32) = (uint32_t)x1;',
+    '    x0 = sp + 32;',
+    '    x1 = helper(x0);',
+    '    x2 = *(uint32_t *)((uintptr_t)(x1) - 4);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    x29 = *(uint64 *)(uintptr_t)sp;',
+    '    sp = sp + 64;',
+    '    return (int32_t)(x0 + x2);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res, 'should promote spills and keep non-spills in stack_buf');
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /__hex_stack_frame|\bsp\b/);
+  // Because x1 is dereferenced at -4, slot sp+16 MUST NOT be separated from stack_buf
+  assert.match(joined, /uint8_t stack_buf\[48\] = \{0\};/);
+  assert.doesNotMatch(joined, /local_frame_10/, 'slot below escape must stay in stack_buf when negative deref exists');
+  assert.match(joined, /local_frame_0/, 'callee-saved x29 spill may still be promoted');
+});
+
+// ============================================================================
+// Negative tests: must NOT rewrite when semantics could change
+// ============================================================================
+
+test('does NOT separate slots at or above an escaped buffer address', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = (uint32_t)x0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 24) = (uint32_t)x1;',
+    '    x0 = sp + 16;',
+    '    fill(x0);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 24);',
+    '    x1 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '    sp = sp + 48;',
+    '    return (int32_t)(x0 + x1);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /local_frame_8/, 'slot strictly below escape is safe to promote');
+  assert.doesNotMatch(joined, /local_frame_18/, 'slot above escaped sp+16 must stay inside stack_buf');
+  assert.match(joined, /\*\(uint32_t \*\)\(stack_buf \+ 8\)/);
+});
+
+test('does NOT promote partially overlapping stack accesses to separate locals', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 32;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    x1 = *(uint16_t *)((uintptr_t)(sp) + 18);',
+    '    sp = sp + 32;',
+    '    return (int32_t)x1;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /local_frame_10|local_frame_12/, 'overlapping slots must remain contiguous memory');
+  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/);
+});
+
+test('does NOT promote mixed int/float accesses at the same offset', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 32;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    s0 = *(float *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 32;',
+    '    return s0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /local_frame_10/, 'bit-punning int/float slot must stay in stack_buf');
+  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/);
+});
+
+test('bails when an escaped frame pointer is stepped downwards', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    x1 = sp + 32;',
+    '    x2 = x1 - 16;',
+    '    x0 = *(uint32_t *)(uintptr_t)x2;',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  assert.equal(promoteStackSlots(body, 1), null, 'downward arithmetic on frame pointer must bail');
+});
+
+test('bails on dynamic stack allocation (alloca / VLA)', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 32;',
+    '    sp = sp - x0;',
+    '    *(uint32_t *)(uintptr_t)sp = 1;',
+    '    return 0;',
+  ]);
+  assert.equal(promoteStackSlots(body, 1), null, 'dynamic sp subtraction must bail');
+});
+
+test('bails on __hex_state switch when case 0u can be re-entered', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint32_t __hex_state = 0u;',
+    '    while (1) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            sp = sp - 32;',
+    '            *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '            __hex_state = 1u;',
+    '            break;',
+    '        case 1u:',
+    '            if (x1 != 0) { __hex_state = 0u; break; }',
+    '            x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '            sp = sp + 32;',
+    '            return (int32_t)x0;',
+    '        }',
+    '    }',
+  ]);
+  assert.equal(promoteStackSlots(body, 1), null, 're-entrant case 0u changes frame depth and must bail');
+});
+
+test('bails when a goto/label function has a label before prologue sp adjustment', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    'L_TOP:',
+    '    sp = sp - 32;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    if (x0 != 0) goto L_TOP;',
+    '    sp = sp + 32;',
+    '    return 0;',
+  ]);
+  assert.equal(promoteStackSlots(body, 1), null, 'label before prologue sp -= C must bail');
+});
+
+test('does NOT fold a local offset alias when the alias escapes to a function call', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    x2 = sp + 16;',
+    '    *(uint32_t *)(uintptr_t)x2 = (uint32_t)x0;',
+    '    mutate(x2);',
+    '    x2 = 0;',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /stack_buf/, 'escaped alias must keep slot in stack_buf');
+  assert.doesNotMatch(joined, /local_frame_10/, 'aliased slot must not be promoted to a disconnected local');
+});
+
+test('dropStackProtector leaves non-canary checks and live tested registers intact', () => {
+  const nonCanary = makeRecs([
+    '    if (x3 == 0) {',
+    '        return 1;',
+    '    }',
+    '    abort();',
+  ]);
+  assert.equal(dropStackProtector(nonCanary), null, 'non-__stack_chk_fail must not be touched');
+
+  const liveReg = makeRecs([
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    x3 = *(uint64 *)((uintptr_t)(sp) + 24);',
+    '    if (x3 != 0) {',
+    '        __stack_chk_fail();',
+    '    }',
+    '    return (int32_t)x3;',
+  ]);
+  const res = dropStackProtector(liveReg);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /__stack_chk_fail/);
+  assert.match(joined, /x3 = \*\(uint64 \*\)\(\(uintptr_t\)\(sp\) \+ 24\);/, 'load must remain when x3 is still read later');
+});
