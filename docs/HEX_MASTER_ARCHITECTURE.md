@@ -1,7 +1,7 @@
 # Hex Master Architecture Specification
 
 > **Status:** Canonical target architecture specification  
-> **Updated:** 2026-11-28  
+> **Updated:** 2026-11-29  
 > **Repository:** `rhgrive3/hex-ida`  
 > **Primary product constraint:** Browser/iPad-first, universal binary analysis, beginner-to-expert, evidence-first  
 > **Current capability truth:** [`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md), projected from `js/platform/capability-maturity.js` (and evidence-gated promotions in `js/platform/stage2-capability-maturity.js`)  
@@ -43,7 +43,7 @@ Host & Orchestration Layer (js/app.js, js/backend.js, js/worker.js, js/ai/, js/u
   │  Strict module boundary -> js/core/hex-engine-bridge.js (internal -> js/core/hex-engine-wasm.js)
   ▼
 Unified Analysis & Execution Engine
-  ├── Freestanding C++20/WASM Engine (wasm/hex_engine.wasm, 61 units, 214 exports, 0 imports)
+  ├── Freestanding C++20/WASM Engine (wasm/hex_engine.wasm, ~1.19 MiB / 1,247,993 bytes, 64 units, 221 exports, 0 imports)
   │     ├── Core: Identity (FNV-1a/digest), Byte Search, Streaming SHA-256
   │     ├── Binary & Targets: ImageStore, String/ELF/Crypto Scanners, ARM64/ARM64e, x86_64, RISC-V64
   │     ├── CFG / IR / Decompiler: CFG, Loops, Resident IR/SSA, IR Optimizer, C Emitter, ARM64 Passes
@@ -53,8 +53,8 @@ Unified Analysis & Execution Engine
   │     ├── Target semantics (js/targets/, js/semantics/): MachineEffects, Semantic IR v2, CFG, SSA, MemorySSA
   │     └── Managed frontends (js/managed/): WebAssembly (wasm), Dalvik (dex), .NET (cil), JVM (jvm)
   ├── Middle-End, Decompiler & Verification
-  │     ├── js/decompiler/: Shared pipeline, Clean View, Apple ARC/Swift pass, provenance & verification
-  │     ├── js/analysis/: Types, TIL/HEX-SIG, ObjC/Swift5/C++/Go/Rust/IL2CPP metadata, Pinpoint, SCPA
+  │     ├── js/decompiler/: Shared pipeline, IDA-style Clean View (clean-view.js, ida-style.js, line-notes.js, string-literals.js), Apple ARC/Swift pass, provenance & verification
+  │     ├── js/analysis/: Types, TIL/HEX-SIG, stripped C++ RTTI/vtable-ref/field-aggregator, stripped ObjC/Swift5/Go/Rust/IL2CPP metadata, Virtual Tree, Semantic Namer, CFG function-end proof (function-end-proof.js), Pinpoint, SCPA
   │     └── js/symbolic/: Bounded symbolic evaluator, e-graph, solver abstraction, taint
   └── Platform, Persistence & Extensions
         ├── js/platform/: capability-maturity.js, stage2-capability-maturity.js, plugin-api.js
@@ -64,13 +64,13 @@ Unified Analysis & Execution Engine
 
 ## 4. Current implementation state
 
-Exact support truth always comes from `js/platform/capability-maturity.js` and automated tests. High-level summary as of 2026-11-28:
+Exact support truth always comes from `js/platform/capability-maturity.js` and automated tests. High-level summary as of 2026-11-29:
 
 1. **Semantic IR v2 is the production default**: `js/ir-core.js` is a compatibility facade; the legacy ARM64/AAPCS64 implementation remains only as an explicit compatibility/oracle path (`js/architecture/compat/ir-core-arm64-aapcs64-v1.js`).
 2. **Multi-architecture vertical coverage**: `arm64`, `arm64e`, `x86_64`, and `riscv64` (RV64IMC/LP64) all reach implemented depth **A6** through the shared Semantic IR / CFG / SSA / Decompiler pipeline. Because full-ISA exact `MachineEffects` coverage is still partial, cumulative maturity in the base matrix remains **A1** (with evidence-gated Stage 2 promotion modeled in `js/platform/stage2-capability-maturity.js`).
 3. **Multi-format & Managed coverage**: Native loaders cover Mach-O (F2 cumulative / F5 implemented), ELF (F2 / F4), and PE/PE32+ (F2 / F4). Managed frontends (`wasm`, `dex`, `cil`, `jvm`) reach **M5** (detect, metadata, VMEffects, CFG/SSA, types/interprocedural, decompiler), with M6 runtime debugging deferred.
 4. **Unified C++20/WASM acceleration**: `wasm/hex_engine.wasm` accelerates identity hashing, binary/string/byte/SHA-256 scanning, multi-arch decoding, CFG/loops, ARM64 & x86_64 decompilation, TIL, HEX-SIG, 4-ABI demangling (Itanium/Rust/Swift5/MSVC), and `MiniArm64Emu` (including SIMD&FP and ARM64e PAC), with instant JS rollback via `HEX_ENGINE=js`.
-5. **UI & Plugin contracts**: The canonical default route is **Code** (`/code`), paired with Clean View, i18n GraphView, Omnibox exact jump, cancellable decompile, and V6 Workbench wiring. Plugin contribution categories are defined in `js/platform/plugin-api.js`.
+5. **UI & Plugin contracts**: The canonical default route is **Code** (`/code`), paired with IDA-style Clean View (per-line notes & real string literals), i18n GraphView, Omnibox exact jump, cancellable decompile, Class Tree / Virtual Tree, library folding, investigation report, I/O probe table, view sync, entry paths, mission guide, and V6 Workbench wiring. Plugin contribution categories are defined in `js/platform/plugin-api.js`.
 
 ## 5. Maintenance rule
 

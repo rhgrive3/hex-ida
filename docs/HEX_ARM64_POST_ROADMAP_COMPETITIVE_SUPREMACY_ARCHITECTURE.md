@@ -1,12 +1,12 @@
 # HEX ARM64 Competitive Architecture
 
-Last updated: 2026-11-28
+Last updated: 2026-11-29
 
 ## 1. Executive Summary
 
-Hex is a browser-first, iPad-capable binary analysis and decompilation platform centered on ARM64 / ARM64e (with multi-architecture support for x86-64 and RISC-V64 across Mach-O, dyld shared cache, ELF, and PE). As of 2026-11-28, the architecture combines:
+Hex is a browser-first, iPad-capable binary analysis and decompilation platform centered on ARM64 / ARM64e (with multi-architecture support for x86-64 and RISC-V64 across Mach-O, dyld shared cache, ELF, and PE). As of 2026-11-29, the architecture combines:
 
-1. **Unified C++/WASM Core Engine (`wasm/hex_engine.wasm`, ~1.1 MiB)** implementing the 10-track v6 architecture with 1:1 JS fallbacks and `js/core/wasm-telemetry.js` observability.
+1. **Unified C++/WASM Core Engine (`wasm/hex_engine.wasm`, 1.19 MiB, 64 units, 221 exports)** implementing the 10-track v6 architecture with 1:1 JS fallbacks and `js/core/wasm-telemetry.js` observability.
 2. **ARM64 / ARM64e & Apple Ecosystem Specialization**: full ARM64e PAC (`PAC*`/`AUT*`/`XPAC*`) + `LDUR`/`STUR` semantics, PAC ObjC emitter, ObjC/Swift5 metadata WASM scanners, 7-pack HSIG1 hub (6 Rizin `sigdb` packs + 1 `ios-arm64-macho` pack, `6,022` total signatures across all 7 packs, achieving `24/24` function matching against `ios_arm64_crypto.o`), Ghidra `mac_osx.gdt` + Network/Metal/CoreGraphics iOS TIL packs, Ghidra `windows_vs12_64.gdt` Win32/Win64 full TIL (`13,176` definitions), and a unified 4-ABI WASM symbol demangler (Apple Swift 5, LLVM Itanium C++, Rust, and LLVM `MicrosoftDemangle`).
 3. **Bounded Concrete ARM64 Micro-Emulator (`MiniArm64Emu`)**: C++/WASM-parity GPR core (arithmetic/logical/shifts/flags, `LDR`/`STR`, `LDUR`/`STUR`, and PAC/BTI hints) plus JS-side extensions for SIMD&FP `LDR`/`STR` (`B`/`H`/`S`/`D`/`Q`), `LDUR`/`STUR`, literal loads (`S`/`D`/`Q`), and NEON `EOR`/`ADD`/`DUP`.
 4. **Clean View & Verified Decompiler Pipeline**: deterministic transform budgets (`fast`/`deep` profiles), optional solver/e-graph proof-backed Phase 8 scalar projection (`decompileWithProof`), and the Clean View post-emit pass (typedef prelude hiding, dead stack-spill elision, ARM64 callee-saved prologue/epilogue folding, consecutive duplicate `semantic-v2` `__asm` collapsing, and Apple ObjC/Swift ARC & `_objc_msgSend$` folding).
@@ -17,7 +17,7 @@ Hex is a browser-first, iPad-capable binary analysis and decompilation platform 
 | Subsystem | Primary Modules | Current Implementation |
 | --- | --- | --- |
 | Unified WASM engine | `wasm/hex_engine.wasm`, `js/core/hex-engine-wasm.js`, `js/core/wasm-telemetry.js` | Compiled C++/WASM engine with streaming `> 1 MiB` SHA-256, adaptive bisection, callgraph `memory.grow`, uncapped chunk `maxOut`, multi-section const scanning, xref linking, and chained/relative32 vtable scanners. |
-| Binary analysis WASM scanners | `js/analysis/wasm-abi-scanner.js`, `wasm-behavior-classifier.js`, `wasm-callgraph-metrics.js`, `wasm-const-table-scanner.js`, `wasm-func-fingerprint.js`, `wasm-jumptable-scanner.js`, `wasm-objc-swift-scanner.js`, `wasm-rmw-scanner.js`, `wasm-vtable-scanner.js`, `wasm-x86-64-rmw-scanner.js`, `wasm-xref-linker.js` | Native-speed scanning over ARM64 and x86-64 code/metadata with JS parity fallbacks. |
+| Binary analysis WASM scanners & recovery | `js/analysis/wasm-suite.js`, `wasm-input-builder.js`, `wasm-abi-scanner.js`, `wasm-behavior-classifier.js`, `wasm-callgraph-metrics.js`, `wasm-const-table-scanner.js`, `wasm-func-fingerprint.js`, `wasm-jumptable-scanner.js`, `wasm-objc-swift-scanner.js`, `wasm-rmw-scanner.js`, `wasm-vtable-scanner.js`, `wasm-x86-64-rmw-scanner.js`, `wasm-xref-linker.js`, `cxx/stripped-rtti-resolver.js`, `cxx/vtable-ref-resolver.js`, `cxx/class-field-aggregator.js`, `apple/objc-method-resolver.js`, `apple/unified-metadata-normalizer.js`, `virtual-tree.js`, `semantic-namer.js`, `function-end-proof.js` | Native-speed scanning over ARM64 and x86-64 code/metadata with JS parity fallbacks, stripped C++ RTTI / non-virtual ctor-dtor / class-field recovery, stripped ObjC method recovery, deterministic `__FILE__` / Security-role Virtual Tree, Semantic Namer, and CFG-based function-end proof. |
 | Type & TIL infrastructure | `js/analysis/types/core/` (`c11-header-parser.js`, `til-binary-compiler.js`, `til-pack-manager.js`, `til-lite-resolver.js`, `sdk-batch-compiler.js`, `sdk-fingerprint.js`, `sdk-matcher.js`, `struct-recovery.js`, `dirty-cone.js`, `type-transaction.js`, `tbd-parser.js`, `swiftinterface-parser.js`) | Transactional type system with dirty-cone invalidation, C11 header / `.tbd` / `.swiftinterface` parsing, Ghidra `mac_osx.gdt` Apple Darwin/iOS/macOS full TIL, Network/Metal/CoreGraphics iOS TIL, and Ghidra `windows_vs12_64.gdt` Win32/Win64 full TIL (`13,176` definitions) built via `npm run hubs:build`. |
 | 4-ABI Symbol Demangler | `js/analysis/types/core/symbol-demangler.js`, `third_party/llvm-demangle/`, `third_party/swift-demangle/` | WASM-first demangler with 1:1 JS fallback covering Apple Swift 5 (`$s`/`_$s`/`_T0`), LLVM Itanium C++ (`_Z`), Rust (`_R`/legacy), and LLVM `MicrosoftDemangle` MSVC C++ (`?`). |
 | Signatures & Delta Porting | `js/analysis/signature/` (`hex-sig-extractor.js`, `hex-sig-index.js`, `hex-sig-pack.js`, `hexsig-hub-loader.js`, `delta-porting.js`), `scripts/import-rizin-sigdb.mjs` | `HSIG1` pack encoder/matcher with ARM64 PC-relative masking, 7-pack hub (6 Rizin `sigdb` packs + 1 `ios-arm64-macho` pack; `6,022` total signatures across all 7 packs, `24/24` function matching on `ios_arm64_crypto.o`), and cross-version annotation porting. |
@@ -43,11 +43,12 @@ Bounded concrete micro-emulator pairing the C++/WASM GPR core (`cpp/src/analysis
 ## 4. Decompiler, Clean View & Proof-Carrying Optimization
 
 - **Core Pipeline (`js/decompiler/pipeline.js`, `pipeline-core.js`, `semantic-core.js`, `c-output-closure.js`)**: Semantic IR v2 → CFG → SSA → MemorySSA → Phase 8 transforms → C AST → pretty-printer, governed by deterministic work limits and monotonic safety ceilings (`docs/DECOMPILER_BUDGETS.md`).
-- **Clean View (`js/decompiler/clean-view.js`, `js/decompiler/apple-arc-swift-pass.js`)**: Pure, deterministic post-emit presentation pass enabled by default in the Pseudo-C tab:
+- **IDA-style Clean View (`js/decompiler/clean-view.js`, `js/decompiler/ida-style.js`, `js/decompiler/line-notes.js`, `js/decompiler/string-literals.js`, `js/decompiler/apple-arc-swift-pass.js`)**: Pure, deterministic post-emit presentation passes enabled by default in the Pseudo-C tab:
   - Hides fixed-width primitive/`id` typedef preludes while keeping recovered `typedef struct`/`union`/`enum` declarations.
   - Conservatively elides dead stack-spill assignments and unused local declarations.
   - Folds ARM64 callee-saved register prologue/epilogue stack save/restore pairs (`x19..x30`, `fp`, `lr`, `d8..d15`).
   - Collapses consecutive duplicate `semantic-v2` `__asm(...)` lines.
+  - Formats IDA-style expressions (`ida-style.js`: pointer types, constant division, call arity, switch recovery, NZCV flag comparisons, 32-bit locals, one-function view), renders per-line explanatory notes (`line-notes.js`), and hydrates real string literals (`string-literals.js`).
   - Rewrites `_objc_msgSend$<sel>` and direct `objc_msgSend` calls to Objective-C message syntax, folds ObjC/Swift ARC retain/release boilerplate, and demangles inline 4-ABI symbols.
 - **Explicit Solver-Backed Scalar Projection (`decompileWithProof`)**: Opt-in asynchronous e-graph / representation-rule / SMT verification with private `WeakMap` proof capabilities and frozen `generatorAudit` metadata (`docs/symbolic-proof-optimizer-v8.md`).
 

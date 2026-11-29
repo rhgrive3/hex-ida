@@ -99,7 +99,9 @@ The global field accepts intent without requiring command syntax
   function starts via `isFunctionStart`, which supports both arrays and typed
   views), while ambiguous multi-target names fall through to Explorer search;
 - `"reward"` → string search;
-- `PlayerData` / `Reward` → Explorer search across relevant names;
+- `PlayerData` / `Reward` → Explorer search across relevant names (expanding the
+  candidate pool to 1,000 entries before relevance ranking, and routing
+  class/field hits to `/explorer/classes`);
 - `> settings` or `> 設定` → command navigation;
 - `? コインが増えるのはどこ` → ask the AI Assistant.
 
@@ -137,6 +139,9 @@ route**. It contains:
 - common goal suggestions;
 - recent questions;
 - automatic overview entry;
+- a real-state 6-step Mission guide (`js/ui/mission.js`: goal → open →
+  pseudocode → name → note → report) and shareable HTML/Markdown Investigation
+  report export (`js/ui/investigation-report.js`);
 - contextual next questions/results.
 
 Feature words, strings, function candidates, and other strategies are
@@ -155,30 +160,45 @@ Explorer has one search model with scopes (`EXPLORER_SCOPES`):
 - Sections (`sections`)
 
 Large flat lists use `VirtualList`; only visible rows plus overscan exist in
-the DOM. Source/query budgets are explicit and may produce partial result sets
-with completeness/truncation metadata; an unscanned tail is never treated as
-negative evidence. Search/filter chrome is sticky. Selecting a function pushes
-the Function Workspace; selecting an address moves to Code.
+the DOM. In the `functions` scope, SDK/library code can be folded with an
+explicit toggle (`js/analysis/library-code.js`). In the `classes` scope
+(`/explorer/classes`) and command menu, the lazy-loaded Virtual Class Tree
+(`js/ui/panels/class-tree.js`, `js/analysis/virtual-tree.js`,
+`js/analysis/cxx/stripped-rtti-resolver.js`) merges stripped C++ RTTI, Unified
+Metadata, Objective-C methods, and deterministic `__FILE__` / Security role
+groupings. Source/query budgets are explicit and may produce partial result
+sets with completeness/truncation metadata; an unscanned tail is never treated
+as negative evidence. Search/filter chrome is sticky. Selecting a function
+pushes the Function Workspace; selecting an address moves to Code.
 
 ## Function Workspace
 
 A function is one route (`/function/:address/:tab?`) with progressive tabs
 (`FUNCTION_TABS`):
 
-- **Overview** (`overview`) — plain-language role, core facts, next steps.
+- **Overview** (`overview`) — plain-language role, core facts, I/O probe table
+  (`js/analysis/io-probe.js`), entry paths (`js/analysis/entry-paths.js`), and
+  next steps.
 - **Pseudo-C** (`pseudocode`) — C-like reconstruction with copy/wrap/assembly
-  jump, **Clean View** presentation (`js/decompiler/clean-view.js`: typedef
-  prelude stripping, dead stack spill elision, and callee-saved stack spill
-  folding via `foldCalleeSavedStackSpills`), and **cancellable decompilation**
-  (`js/ui/product-base.js`: `AbortController`-backed progress indicator with
-  live Cancel button, Retry action on cancellation, and automatic abort on
-  route change or superseded render).
+  jump, **IDA-style Clean View** presentation (`js/decompiler/clean-view.js`,
+  `js/decompiler/ida-style.js`: typedef prelude stripping, dead/callee-saved
+  stack spill folding, pointer types, constant division, call arity, switch
+  recovery, NZCV comparison recovery, one-function view, and 32-bit locals),
+  **per-line plain-language notes** (`js/decompiler/line-notes.js`), **real
+  string literal resolution** (`js/decompiler/string-literals.js`), **view
+  sync** (`js/ui/view-sync.js`: address sync across Pseudo-C, Flow, and Code),
+  and **cancellable decompilation** (`js/ui/product-base.js`:
+  `AbortController`-backed progress indicator with live Cancel button, Retry
+  action on cancellation, and automatic abort on route change or superseded
+  render).
 - **Flow** (`flow`) — interactive CFG (`js/graphview.js`,
-  `js/graphview-base.js`) plus text representation. GraphView UI chrome, node
-  aria-labels, overflow line counts, zoom/fit controls, legends, loop-header
-  markers, and branch labels are fully localized in Japanese and English via
-  `js/i18n.js` (`pick()`).
-- **Calls** (`calls`) — callers/callees and deduplicated call graph.
+  `js/graphview-base.js`) synchronized with Pseudo-C/Code via `view-sync.js`
+  plus text representation. GraphView UI chrome, node aria-labels, overflow
+  line counts, zoom/fit controls, legends, loop-header markers, and branch
+  labels are fully localized in Japanese and English via `js/i18n.js`
+  (`pick()`).
+- **Calls** (`calls`) — callers/callees, entry paths
+  (`js/analysis/entry-paths.js`), and deduplicated call graph.
 - **Evidence** (`evidence`) — observed facts vs inference.
 - **Runtime** (`runtime`) — runtime verification/debugger entry.
 
@@ -202,11 +222,16 @@ binary load:
   - Manual Recovery Popover (`js/ui/manual-recovery-popover.js`) — manual
     segments, function chunks, custom ABI specs, stack-slot overrides, and
     shifted pointers.
-- **Integrated analysis overlays:** TIL packs (`TilPackManager`,
-  `TilLiteResolver`), HexSig hubs (`HexSigIndex`, `hexsig-hub-loader`),
-  deobfuscation overlays (`DeobfOverlayStore`, CFF unflattening, MBA
-  simplification), STL pattern recognition, Apple/Swift ARC decompilation
-  refinement, Clean View formatting, and JEV query overlays.
+- **Integrated analysis overlays & workbench status:** background staged
+  auto-analysis status with live cancel control (`#st-auto`) and beginner
+  workflow panel, TIL packs (`TilPackManager`, `TilLiteResolver`), HexSig hubs
+  (`HexSigIndex`, `hexsig-hub-loader`), deobfuscation overlays
+  (`DeobfOverlayStore`, CFF unflattening, MBA simplification), STL pattern
+  recognition, Apple/Swift ARC decompilation refinement, IDA-style Clean View
+  formatting, and JEV query overlays.
+- **Resilience UI:** persistent `#integrity-banner` for truncated or warning-
+  bearing binaries, throttled save-failure indicator (`#st-right` /
+  `store.saveError`), and loading interaction lock (`fileLoading`).
 
 ## Evidence model
 
@@ -327,9 +352,20 @@ graph transforms, and measured viewport values.
   `tests/ux.mjs`, `tests/ui/next-views.mjs`, `tests/ui/integration-hardening.mjs`,
   `tests/format-mnemonic-class.test.mjs`, `tests/arm64-presentation-compat.mjs`,
   `tests/panels-compat-surface.mjs`, and `tests/ui/issue-5481-call-graph-self-edge-dedupe.test.mjs`.
-- `npm run ui:browser` — Playwright browser verification across `tests/ui/browser.mjs`
-  (Chromium viewport matrix 375×667 through 1440×900 + WebKit),
+- `npm run ui:browser` — Playwright browser verification across
+  `tests/ui/pseudocode-layout.browser.mjs`, `tests/ui/browser.mjs` (Chromium
+  viewport matrix 375×667 through 1440×900 + WebKit),
   `tests/ui/project-settings-import.browser.mjs`, `tests/ui/analysis-navigation.mjs`,
   `tests/ui/mobile-state.mjs`, `tests/ui/accessibility.mjs`, and `npm run ai:browser`.
-- `npm run decompiler:test` — includes Clean View tests (`tests/decompiler/clean-view.test.mjs`).
+- `npm test` — runs the IDA-style Clean View and UX suites directly
+  (`tests/decompiler/clean-view.test.mjs`, `tests/decompiler/ida-style.test.mjs`,
+  `tests/decompiler/line-notes.test.mjs`, `tests/decompiler/string-literals.test.mjs`,
+  `tests/library-code.test.mjs`, `tests/investigation-report.test.mjs`,
+  `tests/io-probe.test.mjs`, `tests/view-sync.test.mjs`,
+  `tests/entry-paths.test.mjs`, `tests/mission.test.mjs`), as well as
+  `npm run rtti:test` (RTTI / Virtual Class Tree) and `npm run wiring:test`
+  (production browser wiring).
+- `npm run decompiler:test` — core decompiler pipeline regressions
+  (`tests/decompiler/run.mjs`, `tests/issue-5936-msgsend-symbol-boundary.mjs`,
+  `tests/issue-5676-text-target-primitive-string.mjs`).
 - `npm run browser` — real-analysis browser suite (`tests/browser.mjs`).

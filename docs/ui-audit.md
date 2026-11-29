@@ -16,8 +16,12 @@ and the live code:
   Code, Explorer, Results), with `/code` as the default landing route.
 - **Contextual workbench integration:** `js/ui/v6-workbench-bridge.js` attaches
   contextual popovers and modals (Type Edit, Slice Panel, Export Interop,
-  Manual Recovery) and Clean View formatting without adding top-level
-  navigation tabs.
+  Manual Recovery), background staged auto-analysis (`#st-auto`), Virtual Class
+  Tree (`js/ui/panels/class-tree.js` / `js/analysis/virtual-tree.js`), Mission
+  guide (`js/ui/mission.js`), Investigation report export
+  (`js/ui/investigation-report.js`), IDA-style Clean View & per-line notes
+  (`js/decompiler/ida-style.js`, `js/decompiler/line-notes.js`), and the
+  persistent `#integrity-banner` without adding top-level navigation tabs.
 - **Verification:** `npm run ui:test` (`tests/ui/routes.mjs`, `tests/ux.mjs`,
   `tests/ui/next-views.mjs`, `tests/ui/integration-hardening.mjs`, etc.) and
   `npm run ui:browser` enforce route, layout, mobile, and accessibility
