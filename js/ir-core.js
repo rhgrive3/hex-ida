@@ -1423,7 +1423,7 @@ function canonicalAddressBase(value, active = new Set()) {
   active.add(value.id);
   const def = value.def;
   if (def?.op === LEGACY_OP.MOV && def.args?.length === 1
-      && (def.extra?.stateRead || def.extra?.stateWrite || def.sub == null)) {
+      && (def.extra?.stateRead || def.extra?.stateWrite || def.sub == null || def.sub === 'copy' || def.sub === 'memory-forward')) {
     const inner = canonicalAddressBase(def.args[0]?.value, active);
     active.delete(value.id);
     return inner || value;
@@ -1563,13 +1563,16 @@ function restoreAapcs64PublicLocations(projected, history = null) {
       continue;
     }
     const base = canonicalAddressBase(inst.addr.base);
-    if (base?.def?.op !== LEGACY_OP.LOAD
+    const isForwardedArgBase = base?.kind === 'arg';
+    if (!isForwardedArgBase && (base?.def?.op !== LEGACY_OP.LOAD
         || !isCanonicalExactMemoryForwarding(base.def.memoryForwarding,
           canonicalMemoryForwardingContextForLoad(base.def.memoryForwarding, base.def,
-            base.def.memoryForwardingContext ?? base.def.extra?.memoryForwardingContext))) continue;
+            base.def.memoryForwardingContext ?? base.def.extra?.memoryForwardingContext)))) continue;
     const disp = BigInt(inst.addr.disp ?? 0n);
     const size = inst.addr.size ?? inst.extra?.size ?? null;
-    const key = `field:loaded:${base.id}+${disp.toString()}:s${size ?? '?'}`;
+    const key = isForwardedArgBase
+      ? `field:arg:${base.reg ?? base.id}+${disp.toString()}:s${size ?? '?'}`
+      : `field:loaded:${base.id}+${disp.toString()}:s${size ?? '?'}`;
     const before = beforePublicLocation(projected, inst, key);
     const loc = {
       key,
@@ -1586,7 +1589,8 @@ function restoreAapcs64PublicLocations(projected, history = null) {
     inst.loc = loc;
     inst.extra = { ...(inst.extra ?? {}), compatibilityShapeOnly: true };
     retainPublicLocation(observer, projected, inst, before, { operation:'replace-field-location', base, mapWrite:true,
-      memory:base.def.memoryForwarding, proofContext:base.def.memoryForwardingContext ?? base.def.extra?.memoryForwardingContext }, history);
+      memory: isForwardedArgBase ? null : base.def.memoryForwarding,
+      proofContext: isForwardedArgBase ? null : (base.def.memoryForwardingContext ?? base.def.extra?.memoryForwardingContext) }, history);
   }
   return observer;
 }

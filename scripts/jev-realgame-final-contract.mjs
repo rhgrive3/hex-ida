@@ -10,13 +10,20 @@ export const PICK_INSTRUCTION = 'Pick the existing field most likely to be the r
 export const UNIQUE_INSTRUCTION = 'Does the user phrase uniquely identify one of these candidates without additional context?';
 export const evidenceJSON = value => JSON.stringify(value, (_key, item) => typeof item === 'bigint' ? String(item) : item, 2);
 
+function persistentPrefix() {
+  if (process.env.HEX_PERSISTENT_ROOT) return `${path.resolve(process.env.HEX_PERSISTENT_ROOT)}/`;
+  if (fs.existsSync('/mnt/workspace')) return '/mnt/workspace/';
+  return `${fs.realpathSync(process.cwd())}/`;
+}
+
 export function persistentWrite(file, value) {
+  const prefix = persistentPrefix();
   const dir = path.dirname(path.resolve(file));
   let ancestor = dir;
   while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
-  if (!fs.realpathSync(ancestor).startsWith('/mnt/workspace/')) throw new Error('persistent storage required');
+  if (!fs.realpathSync(ancestor).startsWith(prefix)) throw new Error('persistent storage required');
   fs.mkdirSync(dir, { recursive: true });
-  if (!fs.realpathSync(dir).startsWith('/mnt/workspace/')) throw new Error('persistent storage required');
+  if (!fs.realpathSync(dir).startsWith(prefix)) throw new Error('persistent storage required');
   const pending = `${file}.pending-${process.pid}`;
   fs.writeFileSync(pending, typeof value === 'string' ? value : `${evidenceJSON(value)}\n`, { flag: 'wx' });
   fs.renameSync(pending, file);

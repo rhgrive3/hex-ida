@@ -186,6 +186,9 @@ export function createCxxQueryPlanner({symbols,classEvidence,isExecutable=()=>fa
     plan(phrase,{maxFunctions=8,excludeOwners=new Set(),maxDeclaredSizeBytes=65536}={}) {
       if(!Number.isSafeInteger(maxFunctions)||maxFunctions<1||maxFunctions>32)throw new Error('C++ recovery function budget must be 1..32');
       if(!(excludeOwners instanceof Set))throw new Error('C++ recovery owner exclusions must be a set');
+      if (planningPolicy !== 'semantic-retrieval-v5') {
+        return Object.freeze(scoreRows(phrase).filter(row=>row.score>0&&!excludeOwners.has(row.className)).slice(0,maxFunctions).map(Object.freeze));
+      }
       const ACCESSOR_VERB_RE = /^(?:get|set|add|sub|update|damage|spend|is|has)/i;
       const eligible = scoreRows(phrase)
         .filter(row=>row.score>0&&!excludeOwners.has(row.className)&&(row.sizeBytes==null||row.sizeBytes<=maxDeclaredSizeBytes))

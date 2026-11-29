@@ -102,7 +102,7 @@ function buildFixture({ armBOffset }) {
           { id: 'b3', successors: [] },
         ],
   });
-  const ssa = buildSemanticSsa(ir, cfg);
+  const ssa = buildSemanticSsa(ir, cfg, { snapshotId: 'snapshot_5729' });
   const solver = createPhase7AliasSolver({ ir, cfg, ssa, options: { snapshotId: 'snapshot_5729' } });
   const semanticIrDigest = stableDigest(ir);
   const memorySsa = buildMemorySsa(ir, cfg, {
