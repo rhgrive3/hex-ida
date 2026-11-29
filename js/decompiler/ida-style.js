@@ -2168,7 +2168,47 @@ export function idaStyleLines(lines, options = {}) {
     if (!chunks.length) return { lines: lines.slice(), applied: false };
     const out = [];
     let applied = false;
-    for (const [from, to] of chunks) {
+    // Helper functions emitted before the one being read (`static` bodies kept
+    // for recompilation) are folded into one line, as IDA shows one function.
+    const recsAll = lines.map(recFromLine);
+    const chunkSig = ([from, to]) => {
+      const rel = findSignature(recsAll.slice(from, to));
+      return rel < 0 ? null : recsAll[from + rel];
+    };
+    const sigs = chunks.map(chunkSig);
+    const targets = sigs.filter((r) => r && !/^static\b/.test(r.code));
+    const foldHelpers = options.hideHelpers !== false && chunks.length > 1 && targets.length === 1;
+    const helperNames = [];
+    for (let c = 0; c < chunks.length; c++) {
+      const [from, to] = chunks[c];
+      if (foldHelpers && sigs[c] && /^static\b/.test(sigs[c].code)) {
+        const sig = parseSignature(sigs[c].code);
+        if (sig) {
+          let name = sig.name;
+          const m = /^sub_([0-9A-Fa-f]+)$/.exec(name);
+          if (m && typeof options.symbolFor === 'function') {
+            try {
+              const sym = options.symbolFor(BigInt('0x' + m[1]));
+              if (typeof sym === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(sym.trim())) name = sym.trim();
+            } catch { /* keep sub_ name */ }
+          }
+          helperNames.push(name);
+        }
+        // keep what precedes the helper (type definitions); compile-only lines follow the prelude rule
+        const sigAt = recsAll.indexOf(sigs[c]);
+        for (let k = from; k < sigAt; k++) {
+          const r = recsAll[k];
+          const hide = r.blank || ((options.hideCompilePrelude !== false || from > 0) && isCompilePrelude(r.code, r.cmt));
+          if (!hide) out.push(lines[k]);
+        }
+        continue;
+      }
+      if (foldHelpers && helperNames.length && from > 0 && !out.some((x) => lineText(x).startsWith('// helper functions'))) {
+        const note = `// helper functions shown on their own pages: ${helperNames.join(', ')}`;
+        out.push(lines.some((x) => x !== null && typeof x === 'object')
+          ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null }
+          : note);
+      }
       const part = lines.slice(from, to);
       // compile-only lines between two functions are always noise
       const done = idaStyleCore(part, from === 0 ? options : { ...options, hideCompilePrelude: true });

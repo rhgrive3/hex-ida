@@ -337,7 +337,7 @@ int start(uint64 a1)
     return (int32_t)x0;
 }`;
   const names = new Map([[0x105B0n, 'find']]);
-  const { lines, applied } = idaStyleLines(unit.split('\n'), { symbolFor: (a) => names.get(a) ?? null });
+  const { lines, applied } = idaStyleLines(unit.split('\n'), { symbolFor: (a) => names.get(a) ?? null, hideHelpers: false });
   const out = lines.join('\n');
   assert.equal(applied, true);
   assert.match(out, /^static _DWORD \*find\(_DWORD \*a1, unsigned int a2\)$/m);
@@ -450,4 +450,21 @@ test('nested one-line blocks expand into structured lines', () => {
   assert.match(out, /if \( a1 > 3 \)\n\s+\{/);
   assert.match(out, /if \( a1 > 9 \)\n\s+v1 = 2;/);
   assert.equal((out.match(/\{$/gm) || []).length, (out.match(/^\s*\}$/gm) || []).length);
+});
+
+test('helper bodies before the function being read fold into one line', () => {
+  const unit = `static uint64 sub_10610(uint64 a1)
+{
+    return a1;
+}
+int start(uint64 a1)
+{
+    uint64 x0 = a1;
+    x0 = sub_10610(x0);
+    return (int32_t)x0;
+}`;
+  const out = idaStyleLines(unit.split('\n'), { symbolFor: (a) => (a === 0x10610n ? 'push' : null) }).lines.join('\n');
+  assert.match(out, /^\/\/ helper functions shown on their own pages: push$/m);
+  assert.doesNotMatch(out, /^static/m);
+  assert.match(out, /return \(int\)push\(a1\);/);
 });
