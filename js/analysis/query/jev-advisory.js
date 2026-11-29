@@ -412,7 +412,7 @@ export async function requestJevFunctionAlternative(query, candidates, options =
   const timeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0 ? Math.min(options.timeoutMs, 15000) : 5000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort('jev-timeout'), timeoutMs);
-  const onParentAbort = () => controller.abort(options.signal?.reason || 'jev-cancelled');
+  const onParentAbort = () => controller.abort(options.signal?.reason ?? 'jev-cancelled');
   options.signal?.addEventListener?.('abort', onParentAbort, { once: true });
   try {
     const endpoint = resolveJevEndpoint(options.endpoint);

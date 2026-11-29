@@ -1503,7 +1503,7 @@ export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefin
       best = v; bestDepth = depth; bestPos = dPos ?? -Infinity; bestRow = d.row ?? -Infinity;
     }
   }
-  if (bestSameBlock) return best?.clobbered ? null : best;
+  if (bestSameBlock) return (best?.clobbered || (best?.def?.extra?.stateRead && best.def.args?.[0]?.value?.clobbered)) ? null : best;
 
   const blockPhis = ir.blocks?.[atInst.block]?.phis;
   if (Array.isArray(blockPhis)) {

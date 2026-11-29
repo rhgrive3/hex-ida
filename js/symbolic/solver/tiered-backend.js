@@ -412,7 +412,7 @@ class TieredSolverSession extends SolverSession {
           throwIfAborted() {
             if (!childController.signal.aborted && isCancelledNow()) onParentAbort();
             if (typeof childController.signal.throwIfAborted === 'function') childController.signal.throwIfAborted();
-            else if (childController.signal.aborted) throw childController.signal.reason || new Error('Aborted');
+            else if (childController.signal.aborted) throw childController.signal.reason ?? new Error('Aborted');
           },
           addEventListener(type, listener, opts) { return childController.signal.addEventListener(type, listener, opts); },
           removeEventListener(type, listener, opts) { return childController.signal.removeEventListener(type, listener, opts); },
