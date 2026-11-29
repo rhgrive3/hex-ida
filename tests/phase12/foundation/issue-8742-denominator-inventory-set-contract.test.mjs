@@ -60,7 +60,7 @@ assert.ok(renamedResult.failures.some((failure) => failure.startsWith(`${rejecti
 // a real regression in the pinning contract.
 const dependencyUnitId = 'knowledge.package-envelope.dependency-identity';
 assert.ok(
-  unit(dependencyUnitId, base).check.markers.includes('found.packageVersion !== dependency.packageVersion'),
+  unit(dependencyUnitId, base).check.markers.includes('item.contentHash === dependency.contentHash && item.packageVersion === dependency.packageVersion'),
   'dependency-identity marker must track the current canonical comparison',
 );
 const staleMarker = copy();

@@ -52,11 +52,11 @@ test('#7292 ACC_ANNOTATION without ACC_INTERFACE is rejected', () => {
 });
 
 test('#7292 an interface with ACC_SUPER on version 52+ is rejected', () => {
-  assert.throws(() => parseJvm(makeClass(0x0221), { binaryId: 'p-7292-ifsup' }),
+  assert.throws(() => parseJvm(makeClass(0x0621), { binaryId: 'p-7292-ifsup' }),
     (error) => /interface-super-flag-conflict/.test(error?.message ?? ''));
   // Pre-52 interface with ACC_SUPER stays legal.
-  const image = parseJvm(makeClass(0x0221, { major: 50 }), { binaryId: 'p-7292-old' });
-  assert.equal(image.accessFlags, 0x0221);
+  const image = parseJvm(makeClass(0x0621, { major: 50 }), { binaryId: 'p-7292-old' });
+  assert.equal(image.accessFlags, 0x0621);
 });
 
 test('#7292 ACC_MODULE below version 53 or combined with class-kind flags is rejected', () => {

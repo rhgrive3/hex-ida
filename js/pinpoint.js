@@ -78,6 +78,10 @@ export function narrowedPriorCount(candidates, universe) {
   const primary = candidates.filter((c) => c && !c.recallLane);
   const literal = primary.filter((c) => c.askedBySequence || c.askedByWords);
   if (literal.length && literal.length === primary.length) return literal.length;
+  const named = primary.filter((c) => !(c.source === 'cxx' && c.anonymous));
+  if (named.length && named.length < primary.length) {
+    return Math.max(1, (universe || candidates.length) - (primary.length - named.length));
+  }
   return Math.max(1, universe || candidates.length);
 }
 

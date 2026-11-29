@@ -488,24 +488,39 @@ test('C3-02 aggregate returns keep full canonical locations and reject scalar co
 
 test('C3-02 SysV aggregate return lanes retain physical eightbyte width at tail boundaries', () => {
   const returnAggregate = {
-    bits:96,
+    bits:128,
     bytes:16,
     members:[
       { type:'uint64', bits:64, bytes:8, byteOffset:0 },
-      { type:'uint32', bits:32, bytes:4, byteOffset:8 },
+      { type:'uint64', bits:64, bytes:8, byteOffset:8 },
     ],
-    padding:[{ byteOffset:12, bytes:4 }],
     eightbyteClasses:['INTEGER','INTEGER'],
   };
   const adapter = semanticAbiAdapter(SYSV_AMD64_ABI, { architecture:'x86_64', platform:'linux' });
   const locations = adapter.returnLocations({ functionPrototype:{
-    returnType:'struct TailPadded', aggregate:true, bits:96, returnsValue:true,
+    returnType:'struct Pair', aggregate:true, bits:128, returnsValue:true,
     returnAggregate,
   } });
   assert.deepEqual(locations.map(({ reg, bits, bytes, byteOffset }) => ({ reg, bits, bytes, byteOffset })), [
     { reg:'rax', bits:64, bytes:8, byteOffset:0 },
-    { reg:'rdx', bits:32, bytes:8, byteOffset:8 },
+    { reg:'rdx', bits:64, bytes:8, byteOffset:8 },
   ]);
+
+  // Per #6040, tail-padded aggregate returns (physicalBytes > logicalBytes) fail closed.
+  const padded = adapter.returnLocations({ functionPrototype:{
+    returnType:'struct TailPadded', aggregate:true, bits:96, returnsValue:true,
+    returnAggregate:{
+      bits:96,
+      bytes:16,
+      members:[
+        { type:'uint64', bits:64, bytes:8, byteOffset:0 },
+        { type:'uint32', bits:32, bytes:4, byteOffset:8 },
+      ],
+      padding:[{ byteOffset:12, bytes:4 }],
+      eightbyteClasses:['INTEGER','INTEGER'],
+    },
+  } });
+  assert.deepEqual(padded, [], 'tail-padded aggregate return must fail closed');
 
   const underfilled = adapter.returnLocations({ functionPrototype:{
     returnType:'struct InvalidTail', aggregate:true, bits:64, returnsValue:true,

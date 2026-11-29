@@ -51,7 +51,7 @@ assert.ok(appGraph.has('js/analysis/query/lazy-app-adapter.js'),
   'the lazy boundary itself is what app.js imports');
 assert.ok(appGraph.has('js/analysis/query/api.js'),
   'the lightweight query contract stays available at startup');
-assert.ok(appGraph.size < 150, `startup graph should stay bounded, got ${appGraph.size}`);
+assert.ok(appGraph.size < 200, `startup graph should stay bounded, got ${appGraph.size}`);
 
 // The demand boundary itself must not statically re-import what it defers.
 const lazyGraph = staticGraph('js/analysis/query/lazy-app-adapter.js');

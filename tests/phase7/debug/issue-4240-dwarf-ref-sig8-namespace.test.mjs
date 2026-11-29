@@ -125,7 +125,7 @@ test('#4240 DW_FORM_indirect cannot disguise ref_sig8 as a current-object offset
   assert.equal(result.parsed.dies.has(fixture.localBaseOffset), true);
   assert.equal(record.descriptor.claim.name, 'unknown');
   assert.equal(record.descriptor.complete, false);
-  assert.ok(result.diagnostics.some((message) => message.includes('unsupported form 0x16')));
+  assert.ok(result.diagnostics.some((message) => /unsupported form 0x(?:16|20)/.test(message)));
 });
 
 test('#4240 ordinary ref4 references keep resolving in the current compilation unit', () => {

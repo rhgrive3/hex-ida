@@ -175,7 +175,7 @@ export function createSandboxMemoryMap({ objectBase = 0x600000001000n, objectSiz
   // its AbortSignal (#8983). Regions are then normalised once and bulk-loaded (single sort + one
   // adjacency overlap pass) instead of a full scan + full sort per insertion.
   const collected = [];
-  let count = base.length;
+  let count = 0;
   const consume = (value, name, normalize) => {
     for (const item of regionCollection(value, name)) {
       if (signal && signal.aborted) throw new DebugAdapterError('cancelled', 'sandbox memory map build was cancelled', { kind:'cancelled' });
@@ -186,7 +186,7 @@ export function createSandboxMemoryMap({ objectBase = 0x600000001000n, objectSiz
   };
   consume(globals, 'globals', (g) => ({ ...g, kind:g.kind == null ? 'global' : g.kind }));
   consume(mappings, 'mappings', null);
-  const map = new RuntimeMemoryMap([], { maxRegions:cap });
+  const map = new RuntimeMemoryMap([], { maxRegions:cap + base.length });
   map.loadAll([...base, ...collected].map((spec) => new MemoryRegion(spec)));
   return map;
 }

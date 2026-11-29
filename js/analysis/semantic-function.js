@@ -369,7 +369,7 @@ export function analyzeSemanticFunction(input = {}, options = {}) {
   const cfgOptions = { callPrototypeAuthority, memorySegments:input.memorySegments };
   const blocks = partitionDecodedFunction(orderedInstructions, architecturePlugin, cfgOptions);
   const engineMode = getEngineMode(options);
-  const x86FastPathEligible = architectureId === 'x86_64'
+  const x86FastPathEligible = new Set(['x86_64']).has(architectureId)
     && options.canonicalProjectionOnly !== true
     && !input.cxxEvidence
     && !input.cxxEvidenceProvider

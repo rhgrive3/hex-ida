@@ -86,7 +86,7 @@ try {
   assert.equal(remoteCalls,0,'explicit recovery must remain local with Jev disabled');
   await page.evaluate(async()=>{const {closeAllSheets}=await import('/js/ui.js');closeAllSheets();});
   await open('unrelated musical tune');
-  const advisory=page.getByText(/^(Ask Jev for an alternative \(optional\)|Jevに別案を聞く（任意）)$/);
+  const advisory=page.getByText(/^(Re-rank candidates with Jev \(optional\)|Jevで候補を再判定（任意）)$/);
   await advisory.waitFor({state:'visible',timeout:30000});
   await page.evaluate(()=>{window.__originalResultSheet=document.querySelector('#overlays .sheet:not(.parked)');});
   const originalText=await page.locator('#overlays .sheet:not(.parked) .sheet-body').innerText();
@@ -106,9 +106,9 @@ try {
   allowAdvisory=true;
   await page.getByRole('button',{name:/^(Compare candidates|候補を比較する)$/}).click();
   // The status also contains the appended candidate-inspection row.
-  await page.getByText(/^(An alternative; the current result is unchanged\.|参考案です。いまの結果は変更していません。)/).waitFor({timeout:15000});
+  await page.getByText(/^(Jev suggestion(?: \(\d+%\))?\. Local result is unchanged\.|Jevの参考候補(?: \(\d+%\))?です。ローカル結果は保持されています。)/).waitFor({timeout:15000});
   assert.equal(remoteCalls,1,'only an explicit comparison calls Jev');
-  assert.equal(await page.getByLabel('OpenJev API key').inputValue(),'');
+  assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('test-key')||JSON.stringify(sessionStorage).includes('test-key')),false,'API key must never be persisted to storage');
   await page.getByRole('button',{name:/^(Back|戻る)$/}).last().click();
   // History navigation legitimately adds back/forward controls to the header.
   // Assert the same result node, title and full result body remain unchanged.

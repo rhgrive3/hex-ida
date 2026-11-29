@@ -218,7 +218,7 @@ test('loop early return retains its store and call exactly once and bypasses the
   phase8(ir);
   assert.match(result.pseudocode, /while \(/);
   assert.match(result.pseudocode, /if \(.+\) \{/);
-  assert.equal((result.pseudocode.match(/field_0\s*=\s*1;/g) ?? []).length, 1, result.pseudocode);
+  assert.equal((result.pseudocode.match(/(?:field_0|\*\(uint32_t \*\)\(uintptr_t\)\(unknown\))\s*=\s*1;/g) ?? []).length, 1, result.pseudocode);
   assert.equal((result.pseudocode.match(/unknown_call\(/g) ?? []).length, 1, result.pseudocode);
   assert.equal((result.pseudocode.match(/\breturn\b/g) ?? []).length, 2, result.pseudocode);
   assert.equal((result.pseudocode.match(/\bgoto\b/g) ?? []).length, 0);

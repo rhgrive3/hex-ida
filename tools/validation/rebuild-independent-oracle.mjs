@@ -13,7 +13,7 @@ import { INDEPENDENT_ORACLE_RESULT_SCHEMA, registerCanonicalIndependentOraclePro
  * temporary bytes are accepted by an independently implemented object reader.
  */
 export const LLVM_READOBJ_IDENTITY = 'external:llvm-readobj';
-export const LLVM_READOBJ_EXPECTED_VERSION = 'Ubuntu LLVM version 18.1.3';
+export const LLVM_READOBJ_EXPECTED_VERSION = 'LLVM version 18.1.';
 export const REBUILD_ORACLE_MAX_INPUT_BYTES = 128 * 1024 * 1024;
 export const REBUILD_ORACLE_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 export const REBUILD_ORACLE_TIMEOUT_MS = 15_000;

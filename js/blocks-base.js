@@ -923,7 +923,7 @@ export function analyzeDataFlow(insns, opts) {
 
     // 分岐で飛んでこられる場所 = 合流点。ここから先は前提を持ち越せない。
     if (joinRows.has(insn.row)) { regs.clear(); stack.clear(); stackBytes.clear(); stackFrame.clear(); stackFrameLost.clear(); }
-    if (blockStartRows.has(insn.row)) entryRegsByRow.set(insn.row, new Map(regs));
+    if (blockStartRows && blockStartRows.has(insn.row)) entryRegsByRow.set(insn.row, new Map(regs));
     if (rowKills && blockStartRows.has(insn.row)) written.clear();
 
     // 引数レジスタの検出は「自分で書く前に読んだか」で判定する

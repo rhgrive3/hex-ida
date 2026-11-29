@@ -524,6 +524,47 @@ export function attachMemorySsa(projected, memorySsa, valuesById, instructionByS
       delete source.reachingStore;
       replaceLoadWithForwardedValue(source, forwardedValue, operandProof);
     }
+    if (deferredStackOperandRewrites.size > 0) {
+      const resolveForwardedArgBase = (value) => {
+        let cur = value;
+        const seen = new Set();
+        while (cur && !seen.has(cur.id)) {
+          seen.add(cur.id);
+          if (cur.kind === 'arg') return cur;
+          const def = cur.def;
+          if (def?.op === V1_OP.MOV && def.args?.length === 1
+              && (def.extra?.stateRead || def.extra?.stateWrite || def.sub == null || def.sub === 'copy' || def.sub === 'memory-forward')) {
+            cur = def.args[0]?.value ?? null;
+            continue;
+          }
+          return null;
+        }
+        return null;
+      };
+      for (const inst of projected.instructions) {
+        if (inst.op !== V1_OP.LOAD && inst.op !== V1_OP.STORE) continue;
+        if (inst.loc?.kind !== V1_MK.UNKNOWN || inst.addr?.precise !== true || inst.addr.index != null) continue;
+        const argBase = resolveForwardedArgBase(inst.addr.base);
+        if (!argBase) continue;
+        const disp = BigInt(inst.addr.disp ?? 0n);
+        const size = inst.addr.size ?? inst.extra?.size ?? null;
+        const key = `field:arg:${argBase.reg ?? argBase.id}+${disp.toString()}:s${size ?? '?'}`;
+        const loc = {
+          key,
+          kind: V1_MK.FIELD,
+          base: argBase,
+          disp,
+          size,
+          regionId: inst.loc?.regionId ?? null,
+          origin: inst.loc?.origin ?? inst.addr?.origin ?? null,
+          aliasUncertain: true,
+          compatibilityShapeOnly: true,
+        };
+        projected.locations.set(key, loc);
+        inst.loc = loc;
+        inst.extra = { ...(inst.extra ?? {}), compatibilityShapeOnly: true };
+      }
+    }
     // A proof-bearing artifact with no canonical use for a projected load is a
     // malformed/incomplete handoff, not permission to revive the old
     // reachingStore or stack-flow fallback.

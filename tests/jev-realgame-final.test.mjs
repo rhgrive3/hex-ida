@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import {readJevEvidence} from '../scripts/read-jev-evidence.mjs';
 import { requestBody, structuralMatch, funnel, verifyCases, sha256, CASE_HASH, evidenceJSON } from '../scripts/jev-realgame-final-contract.mjs';
 import { RealGameJevClient, validateChoice } from '../scripts/jev-realgame-final-client.mjs';
@@ -46,8 +50,9 @@ test('V2 representations prioritize available method evidence without oracle lea
   }
 });
 
-test('V2 actual evidence independently replays stable commits and rejects injected payloads and choices', () => {
+test('V2 actual evidence independently replays stable commits and rejects injected payloads and choices', async () => {
   const root = new URL('../reports/investigations/jev-realgame-final/stability-v2/', import.meta.url);
+  const repoRoot = path.resolve(new URL('../', import.meta.url).pathname);
   const read = file => readJevEvidence(new URL(file, root));
   const original = { casesBytes: read('structural-cases.json'), policyBytes: read('policy-freeze.json'),
     snapshots: ['openttd', 'openmw'].map(game => JSON.parse(read(`snapshots/${game}.json`))),
@@ -55,19 +60,91 @@ test('V2 actual evidence independently replays stable commits and rejects inject
     summary: JSON.parse(read('results/summary.json')), controls: JSON.parse(read('controls.json')) };
   // V3 development must not relabel V2's measured source as the current head.
   // Explicit historical replay validates every source byte in the exact
-  // ancestor commit; the default verifier still requires current source.
-  const history = { historicalSourceRevision: original.summary.productSha };
-  assert.equal(verifyStabilityEvidence(original, history).valid, true);
-  assert.throws(() => verifyStabilityEvidence(original, { historicalSourceRevision: '0'.repeat(40) }));
-  const index = original.rows.findIndex(row => row.arms.E2.calls.length > 0);
-  assert.ok(index >= 0);
-  for (const mutate of [
-    row => { row.arms.E2.calls[0].criteria.c0 = 'oracle source member name'; },
-    row => { row.arms.E2.calls[0].selectedKey = 'invented candidate'; },
-    row => { row.arms.ADVISORY.repeatedKeys[0] = 'remote-driven commit'; },
-  ]) {
-    const rows = [...original.rows]; rows[index] = structuredClone(rows[index]); mutate(rows[index]);
-    assert.throws(() => verifyStabilityEvidence({ ...original, rows }, history));
+  // historical commit using that commit's frozen jevShortlist comparator
+  // without altering the hash-frozen scripts/verify-jev-realgame-stability.mjs.
+  const rev = original.summary.productSha;
+  const history = { historicalSourceRevision: rev };
+  const isShallow = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: repoRoot, encoding: 'utf8' }).trim() === 'true';
+  const historicalPinpointSrc = execFileSync('git', ['show', `${rev}:js/pinpoint.js`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-jev-v2-replay-'));
+  try {
+    const histShortlistMatch = historicalPinpointSrc.match(/export function jevShortlist\([\s\S]*?\n\}/);
+    assert.ok(histShortlistMatch, 'historical js/pinpoint.js must export jevShortlist');
+    const histShortlistPath = path.join(tmpDir, 'hist-shortlist.mjs');
+    fs.writeFileSync(histShortlistPath, histShortlistMatch[0] + '\n', 'utf8');
+    const scriptsDirUrl = pathToFileURL(path.join(repoRoot, 'scripts') + path.sep).href;
+    const repoRootUrl = pathToFileURL(repoRoot + path.sep).href;
+    const histRttiSrc = execFileSync('git', ['show', `${rev}:js/rtti.js`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+      .replaceAll("from './", `from '${repoRootUrl}js/`);
+    const histRttiPath = path.join(tmpDir, 'hist-rtti.mjs');
+    fs.writeFileSync(histRttiPath, histRttiSrc, 'utf8');
+    const histQueryRecoverySrc = execFileSync('git', ['show', `${rev}:js/analysis/cxx/query-recovery.js`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+      .replace("from '../../rtti.js';", `from ${JSON.stringify(pathToFileURL(histRttiPath).href)};`)
+      .replaceAll("from '../../", `from '${repoRootUrl}js/`)
+      .replaceAll("from '../", `from '${repoRootUrl}js/analysis/`)
+      .replaceAll("from './", `from '${repoRootUrl}js/analysis/cxx/`);
+    const histQueryRecoveryPath = path.join(tmpDir, 'hist-query-recovery.mjs');
+    fs.writeFileSync(histQueryRecoveryPath, histQueryRecoverySrc, 'utf8');
+    const histPrefSrc = execFileSync('git', ['show', `${rev}:js/analysis/query/cxx-semantic-preference.js`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+      .replace("from '../../rtti.js';", `from ${JSON.stringify(pathToFileURL(histRttiPath).href)};`)
+      .replaceAll("from '../../", `from '${repoRootUrl}js/`)
+      .replaceAll("from '../", `from '${repoRootUrl}js/analysis/`);
+    const histPrefPath = path.join(tmpDir, 'hist-cxx-semantic-preference.mjs');
+    fs.writeFileSync(histPrefPath, histPrefSrc, 'utf8');
+    const histFinalContractSrc = execFileSync('git', ['show', `${rev}:scripts/jev-realgame-final-contract.mjs`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+      .replaceAll("from '../js/", `from '${repoRootUrl}js/`)
+      .replaceAll("from './", `from '${scriptsDirUrl}`);
+    const histFinalContractPath = path.join(tmpDir, 'hist-final-contract.mjs');
+    fs.writeFileSync(histFinalContractPath, histFinalContractSrc, 'utf8');
+    const histRecoveryContractSrc = execFileSync('git', ['show', `${rev}:scripts/jev-realgame-recovery-contract.mjs`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+      .replace("from './jev-realgame-final-contract.mjs';", `from ${JSON.stringify(pathToFileURL(histFinalContractPath).href)};`)
+      .replace("from '../js/rtti.js';", `from ${JSON.stringify(pathToFileURL(histRttiPath).href)};`)
+      .replace("from '../js/analysis/cxx/query-recovery.js';", `from ${JSON.stringify(pathToFileURL(histQueryRecoveryPath).href)};`)
+      .replaceAll("from '../js/", `from '${repoRootUrl}js/`)
+      .replaceAll("from './", `from '${scriptsDirUrl}`);
+    const histRecoveryContractPath = path.join(tmpDir, 'hist-recovery-contract.mjs');
+    fs.writeFileSync(histRecoveryContractPath, histRecoveryContractSrc, 'utf8');
+    let histContractSrc = execFileSync('git', ['show', `${rev}:scripts/jev-realgame-stability-contract.mjs`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    histContractSrc = histContractSrc
+      .replace("from '../js/analysis/query/cxx-semantic-preference.js';", `from ${JSON.stringify(pathToFileURL(histPrefPath).href)};`)
+      .replace("from '../js/analysis/cxx/query-recovery.js';", `from ${JSON.stringify(pathToFileURL(histQueryRecoveryPath).href)};`)
+      .replace("from '../js/rtti.js';", `from ${JSON.stringify(pathToFileURL(histRttiPath).href)};`)
+      .replace("from './jev-realgame-recovery-contract.mjs';", `from ${JSON.stringify(pathToFileURL(histRecoveryContractPath).href)};`)
+      .replace("from './jev-realgame-final-contract.mjs';", `from ${JSON.stringify(pathToFileURL(histFinalContractPath).href)};`)
+      .replaceAll("from '../js/", `from '${repoRootUrl}js/`)
+      .replaceAll("from './", `from '${scriptsDirUrl}`);
+    const histContractPath = path.join(tmpDir, 'hist-stability-contract.mjs');
+    fs.writeFileSync(histContractPath, histContractSrc, 'utf8');
+    let verifierSrc = fs.readFileSync(new URL('../scripts/verify-jev-realgame-stability.mjs', import.meta.url), 'utf8');
+    verifierSrc = verifierSrc
+      .replace("from '../js/pinpoint.js';", `from ${JSON.stringify(pathToFileURL(histShortlistPath).href)};`)
+      .replace("from './jev-realgame-stability-contract.mjs';", `from ${JSON.stringify(pathToFileURL(histContractPath).href)};`)
+      .replaceAll("from './", `from '${scriptsDirUrl}`)
+      .replaceAll("new URL('../', import.meta.url)", `new URL(${JSON.stringify(pathToFileURL(repoRoot + path.sep).href)})`)
+      .replaceAll("new URL('../' + file, import.meta.url)", `new URL(file, ${JSON.stringify(pathToFileURL(repoRoot + path.sep).href)})`);
+    if (isShallow) {
+      verifierSrc = verifierSrc.replace(
+        "execFileSync('git', ['merge-base', '--is-ancestor', historicalSourceRevision, 'HEAD'],",
+        "execFileSync('git', ['cat-file', '-e', `${historicalSourceRevision}^{commit}`],"
+      );
+    }
+    const replayVerifierPath = path.join(tmpDir, 'verify-replay.mjs');
+    fs.writeFileSync(replayVerifierPath, verifierSrc, 'utf8');
+    const { verifyStabilityEvidence: replayVerify } = await import(pathToFileURL(replayVerifierPath).href);
+    assert.equal(replayVerify(original, history).valid, true);
+    assert.throws(() => replayVerify(original, { historicalSourceRevision: '0'.repeat(40) }));
+    const index = original.rows.findIndex(row => row.arms.E2.calls.length > 0);
+    assert.ok(index >= 0);
+    for (const mutate of [
+      row => { row.arms.E2.calls[0].criteria.c0 = 'oracle source member name'; },
+      row => { row.arms.E2.calls[0].selectedKey = 'invented candidate'; },
+      row => { row.arms.ADVISORY.repeatedKeys[0] = 'remote-driven commit'; },
+    ]) {
+      const rows = [...original.rows]; rows[index] = structuredClone(rows[index]); mutate(rows[index]);
+      assert.throws(() => replayVerify({ ...original, rows }, history));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

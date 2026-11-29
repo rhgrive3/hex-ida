@@ -134,11 +134,12 @@ export function translateSemanticIR(target, options = {}) {
     } else if (def) {
       if (def.dst != null && def.dst !== val) expression = unknown(width, 'value-definition-output-mismatch', val);
       else expression = visitInstruction(def, width, depth + 1);
-    } else if (val.const != null) expression = literalExpression(null, width, val);
-    else expression = unknown(width, 'value-without-definition', val);
-    if (expression?.kind === 'unknown_semantic' && !unsupportedEntities.some(e => e.id === (id ?? null) && e.reason === expression.reason)) {
-      semanticUnknowns++; unsupportedEntities.push(Object.freeze({ id:id ?? null, reason:expression.reason }));
-    }
+    } else if (val.const != null) {
+      expression = literalExpression(null, width, val);
+      if (expression?.kind === 'unknown_semantic') {
+        semanticUnknowns++; unsupportedEntities.push(Object.freeze({ id:id ?? null, reason:expression.reason }));
+      }
+    } else expression = unknown(width, 'value-without-definition', val);
     if (['bool','boolean'].includes(val.machineType?.kind) && expression?.sort.kind !== 'bool'
         || expression?.sort.kind === 'bool' && val.bits != null && width !== 1) expression = unknown(width, 'value-sort-mismatch', val);
     recordOrigin(expression, val.origin, def?.origin, def?.id != null ? `inst:${def.id}` : null);

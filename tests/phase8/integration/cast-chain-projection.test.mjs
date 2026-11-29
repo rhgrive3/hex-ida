@@ -56,7 +56,7 @@ test('P8-I preserves sign extension when truncation keeps sign-extension bits', 
   const unsignedView = expr.unary('trunc', signedWide, 32, false, source(3), { fromBits:64 });
   const result = project(unsignedView);
 
-  assert.match(result.pseudocode, /return \(uint32_t\)\(int64_t\)a1;/);
+  assert.match(result.pseudocode, /return \(uint32_t\)\(int64_t\)\(int8_t\)a1;/);
   assert.equal(result.phase8Projection.transforms.filter((entry) => entry.proof.includes('trunc_N(ext_M')).length, 0);
 });
 
@@ -66,7 +66,7 @@ test('P8-I collapses repeated equal-kind extensions and retains transform proven
   const wide = expr.unary('zext', mid, 64, false, source(3), { fromBits:32 });
   const result = project(wide);
 
-  assert.match(result.pseudocode, /return \(uint64_t\)a1;/);
+  assert.match(result.pseudocode, /return \(uint64_t\)\(uint8_t\)a1;/);
   assert.doesNotMatch(result.pseudocode, /\(uint64_t\)\(uint32_t\)/);
   const transform = result.phase8Projection.transforms.find((entry) => entry.proof.includes('zext_N(zext_M'));
   assert.ok(transform);

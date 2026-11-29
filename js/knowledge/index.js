@@ -85,7 +85,7 @@ export class KnowledgeDB {
     this.indexedDB = options.indexedDB === undefined ? globalThis.indexedDB : options.indexedDB;
     this.dbName = options.dbName || 'hex-knowledge';
     this.memory = options.memory || (!this.indexedDB ? new Map() : null);
-    this.negativeMemory = options.negativeMemory || (this.memory ? new Map() : (!this.indexedDB ? new Map() : null));
+    this.negativeMemory = options.negativeMemory || (!this.indexedDB ? new Map() : null);
     this._db = null;
     this._dbOpenPromise = null;
     // Changes only after a semantic mutation successfully commits (#5723).

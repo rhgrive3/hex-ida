@@ -58,8 +58,9 @@ function stringEntry(index, text = 'login') {
 {
   let xrefQueries = 0;
   const strings = Array.from({ length: MAX_INSPECTED + 1 }, (_, index) => stringEntry(index));
-  const inside = strings[MAX_INSPECTED - 1];
-  const outside = strings[MAX_INSPECTED];
+  const inside = strings[0];
+  const skippedIdx = Math.floor(MAX_INSPECTED / 2) + Math.floor(MAX_INSPECTED / 4);
+  const outside = strings[skippedIdx];
   const result = buildStringMap({
     strings,
     program: {

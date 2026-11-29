@@ -688,9 +688,6 @@ export class ChangeLog {
       const drained = this.#drainPending();
       const drainRejection = drained.find((entry) => entry.status === 'rejected');
       if (drainRejection) {
-        this.state = stateSnapshot;
-        this.operations = operationsSnapshot;
-        this.pending = pendingSnapshot;
         surfaced = drainRejection;
       }
     }

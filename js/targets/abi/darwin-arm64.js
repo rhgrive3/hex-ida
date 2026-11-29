@@ -411,7 +411,7 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
 
     const naturalStackAlignmentBytes = c.homogeneous
       ? Math.max(c.elementBytes ?? 1, c.explicitAlignmentBytes ?? 0)
-      : c.alignmentBytes;
+      : c.aggregate ? Math.max(8, c.alignmentBytes) : c.alignmentBytes;
     /* Apple ARM64 fixed stack arguments use compact natural alignment, but
      * the anonymous variadic area follows the Stage C word-slot cursor.  Once
      * an argument is proven anonymous, round its start to at least one LP64

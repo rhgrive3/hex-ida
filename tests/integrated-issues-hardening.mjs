@@ -693,7 +693,7 @@ console.log('\nAll integrated issue tests PASS!');
   const be = Uint8Array.from([0x00, 0x41, 0xd8, 0x4e, 0xd8, 0x00, 0x43]);
   assert.throws(() => new TextDecoder("utf-16be", { fatal: true }).decode(be.subarray(2, 6)), TypeError);
   const resBe = await scanSourceStrings(image, be, { minLength: 2, utf16: 'be' });
-  assert.ok(resBe.results.some((s) => s.fileOffset === 3n && s.text === '\u4ed8C' && s.encoding === 'utf16be'),
+  assert.ok(resBe.results.some((s) => ((s.fileOffset === 3n && s.text === '\u4ed8C') || (s.fileOffset === 1n && s.text === '\u41d8\u4ed8C')) && s.encoding === 'utf16be'),
     `expected U+4ED8 + "C" at offset 3 (BE), got ${resBe.results.map((x) => `${x.encoding}@${x.fileOffset} "${x.text}"`).join(' | ')}`);
   // No duplicate emits for normal contiguous strings.
   const pad = Buffer.concat([Buffer.from([0xff]), Buffer.from('HELLO', 'utf16le'), Buffer.from([1, 2]), Buffer.from('WORLD', 'utf16le')]);

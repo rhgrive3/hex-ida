@@ -269,6 +269,27 @@ function coverageFor(memorySsa, index, use, exactStore, exactStoreMetadata) {
   if (!Array.isArray(states) || states.length !== relevant.length
       || !uniqueBy(states, state => String(state?.regionId ?? ''))) return null;
   const aliasesByRegion = new Map(relevant.map(item => [String(item.regionId), item]));
+  const noAliasRegions = new Set(aliases.filter(item => item.aliasRelation === 'no').map(item => String(item.regionId)));
+  const isProvablyDisjointStoreMirror = (def) => {
+    if (!def || def.kind !== 'may-alias-clobber' || def.aliasRelation !== 'may') return false;
+    const meta = metadataFor(index, def.id);
+    if (!meta || meta.entityKind !== 'definition' || meta.sourceKind !== 'store' || meta.role !== 'write' || meta.broad === true) return false;
+    // The intervening store must have a canonical exact ('must') primary write
+    // to a region proven 'no'-alias with the load's region.
+    const primary = (memorySsa.definitions ?? []).find(candidate =>
+      candidate.kind === 'memory-def'
+      && candidate.aliasRelation === 'must'
+      && String(candidate.sourceEntityId ?? '') === String(def.sourceEntityId ?? '')
+      && noAliasRegions.has(String(candidate.regionId ?? '')));
+    if (!primary) return false;
+    const primaryMeta = metadataFor(index, primary.id);
+    return Boolean(primaryMeta
+      && primaryMeta.entityKind === 'definition'
+      && primaryMeta.sourceKind === 'store'
+      && primaryMeta.role === 'write'
+      && primaryMeta.broad !== true
+      && String(primaryMeta.accessIndex ?? '') === String(meta.accessIndex ?? ''));
+  };
   for (const state of states) {
     const stateRegionId = String(state?.regionId ?? '');
     const alias = aliasesByRegion.get(stateRegionId);
@@ -279,8 +300,25 @@ function coverageFor(memorySsa, index, use, exactStore, exactStoreMetadata) {
       continue;
     }
     if (state.aliasRelation !== 'may') return null;
-    const mirroredDefinitions = index.definitionsById.get(String(state.definitionId)) ?? [];
-    const mirroredDefinition = mirroredDefinitions.length === 1 ? mirroredDefinitions[0] : null;
+    let curDefId = String(state.definitionId);
+    let mirroredDefinition = null;
+    const seenDefIds = new Set();
+    for (let hop = 0; hop < 16; hop++) {
+      if (seenDefIds.has(curDefId)) break;
+      seenDefIds.add(curDefId);
+      const defs = index.definitionsById.get(curDefId) ?? [];
+      if (defs.length !== 1) break;
+      const cand = defs[0];
+      if (String(cand.sourceEntityId ?? '') === String(exactStore.sourceEntityId ?? '')) {
+        mirroredDefinition = cand;
+        break;
+      }
+      if (String(cand.regionId ?? '') !== stateRegionId
+          || !isProvablyDisjointStoreMirror(cand)
+          || !Array.isArray(cand.previousDefinitionIds)
+          || cand.previousDefinitionIds.length !== 1) break;
+      curDefId = String(cand.previousDefinitionIds[0]);
+    }
     const mirroredMetadata = mirroredDefinition == null ? null : metadataFor(index, mirroredDefinition.id);
     if (!mirroredDefinition
         || mirroredDefinition.kind !== 'may-alias-clobber'
@@ -336,12 +374,21 @@ function semanticPublicationHasCallRisk(ir, storeNode, loadNode, index) {
     return storeBlockId !== String(ir.entryBlockId ?? '');
   }
 
-  // Canonical Semantic IR node order is identity order, not execution order.
-  // Therefore the presence of any call in the same block is enough to make the
-  // spill/load publication interval unprovable here. Fail closed rather than
-  // infer an execution interval from array position; CFG-aware recovery owns
-  // any stronger proof.
-  return index.callBlocks.has(storeBlockId);
+  if (!index.callBlocks.has(storeBlockId)) return false;
+  // When the block publishes an explicit ordered nodeIds list, prove whether
+  // any call intervenes between storeNode and loadNode; otherwise fail closed.
+  const block = Array.isArray(ir?.blocks)
+    ? ir.blocks.find((item) => String(item?.id ?? '') === storeBlockId)
+    : null;
+  if (!Array.isArray(block?.nodeIds)) return true;
+  const storeIdx = block.nodeIds.findIndex((id) => String(id) === String(storeNode.id));
+  const loadIdx = block.nodeIds.findIndex((id) => String(id) === String(loadNode.id));
+  if (storeIdx < 0 || loadIdx <= storeIdx) return true;
+  for (let i = storeIdx + 1; i < loadIdx; i++) {
+    const mid = index.nodes.get(String(block.nodeIds[i]));
+    if (!mid || mid.kind === 'call') return true;
+  }
+  return false;
 }
 
 export function forwardExactStackOperandIdentity(memorySsa, useOrId, ir) {

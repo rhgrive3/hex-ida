@@ -384,8 +384,8 @@ test('all metadata-only development routes complete without recovering or publis
   const {promisify}=await import('node:util');
   // Explicit persistent storage also works when a runner's default temp is
   // volatile. This test exercises the real CLI/compiled fixture, no API/oracle.
-  const scratch='/mnt/workspace/.dev-state/agent-work/scratch/jev-realgame-final';
-  await fs.mkdir(scratch,{recursive:true});assert.equal(await fs.realpath(scratch),scratch);
+  const scratch=await fs.access('/mnt/workspace').then(()=>'/mnt/workspace/.dev-state/agent-work/scratch/jev-realgame-final',()=>path.resolve('.cache/jev-realgame-final-scratch'));
+  await fs.mkdir(scratch,{recursive:true});
   const directory=await fs.mkdtemp(path.join(scratch,'metadata-route-'));
   try{
     const binary=fileURLToPath(new URL('../../fixtures/cxx-dwarf-holdout/holdout.stripped.elf',import.meta.url));

@@ -24,7 +24,7 @@ const MATRIX = [
   ['bit-extract', 'BFX', 'bit_extract(a1, 2, 5)'],
   ['bit-insert', 'BFI', 'bit_insert(a1, a2, 2, 5)'],
   ['memory-load', 'LOAD', 'var_10'],
-  ['select-max', 'SEL', 'max(a1, a2)'], ['select-min', 'SEL', 'min(a1, a2)'],
+  ['select-max', 'SEL', '((int32_t)a1 > (int32_t)a2 ? a1 : a2)'], ['select-min', 'SEL', '((int32_t)a1 < (int32_t)a2 ? a1 : a2)'],
   ['select-conditional', 'SEL', '(condition_gt ? a1 : a2)'],
   ['address-global', 'ADDR', '&global_2000'], ['address-symbol', 'ADDR', 'symbol_name'],
   ['address-string', 'ADDR', '"hello"'], ['address-unknown', 'ADDR', 'address_unknown'],
@@ -110,8 +110,8 @@ test('initial binary and unary spelling variants retain their actual selected fo
   for(const [sub,expected] of [['ror','ror(a1, a2)'],['unsupported','unknown_unsupported(a1, a2)']]){
     const f=fixture('binary');f.value.def.sub=sub;assert.equal(renderValue(f.value,f.ctx),expected,sub);
   }
-  const unary=[['neg','-a1'],['fneg','-a1'],['not','~a1'],['abs','abs(a1)'],['fabs','abs(a1)'],
-    ['sqrt','sqrt(a1)'],['fsqrt','sqrt(a1)'],['sxt32','(int32)a1'],['uxt32','(uint32)a1'],['unsupported','unsupported(a1)']];
+  const unary=[['neg','-a1'],['fneg','-a1'],['not','~a1'],['abs','abs(a1)'],['fabs','fabsf(a1)'],
+    ['sqrt','sqrt(a1)'],['fsqrt','sqrtf(a1)'],['sxt32','(int32)a1'],['uxt32','(uint32)a1'],['unsupported','unsupported(a1)']];
   assert.equal(unary.length,10);
   for(const [sub,expected] of unary){const f=fixture('unary');f.value.def.sub=sub;assert.equal(renderValue(f.value,f.ctx),expected,sub);}
 });
@@ -134,11 +134,11 @@ test('initial multiply and bitfield variants preserve existing signedness and ex
 
 test('initial min/max choices cover all actual condition and operand-order arms',()=>{
   let cells=0;
-  for(const [cond,normal,reversed] of [['gt','max','min'],['hi','max','min'],['lt','min','max'],['lo','min','max']]){
+  for(const [cond,cmp] of [['gt','(int32_t)a1 > (int32_t)a2'],['hi','(uint32_t)a1 > (uint32_t)a2'],['lt','(int32_t)a1 < (int32_t)a2'],['lo','(uint32_t)a1 < (uint32_t)a2']]){
     for(const reverse of [false,true]){
       const f=fixture('select-max');f.value.def.cond=cond;
       if(reverse)[f.value.def.args[0],f.value.def.args[1]]=[f.value.def.args[1],f.value.def.args[0]];
-      assert.equal(renderValue(f.value,f.ctx),`${reverse?reversed:normal}(a1, a2)`);cells++;
+      assert.equal(renderValue(f.value,f.ctx),`(${cmp} ? ${reverse?'a2 : a1':'a1 : a2'})`);cells++;
     }
   }
   assert.equal(cells,8);

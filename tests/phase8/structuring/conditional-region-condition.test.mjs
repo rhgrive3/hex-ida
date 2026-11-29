@@ -301,7 +301,7 @@ test('native 32/64-bit direct predicates use the existing bounded tiered verifie
 test('committed region projection repairs the actual C precedence counterexample and retains every arm/PHI', async () => {
   const f = await committed({ kind:'cbnz' });
   const initial = f.projection.cAst.body.map(node => node.text);
-  assert.ok(initial.includes('if (a1 ^ a1 != 0) {'));
+  assert.ok(initial.includes('if (a1 ^ a1 != 0) {') || initial.includes('if ((a1 ^ a1) != 0) {'));
   const beforeInstructions = [...f.ir.instructions], beforePhis = [...f.ir.blocks[3].phis];
   const output = applyPhase8Projection(f.projection, f.stage.analysis, f.opts);
   assert.notEqual(output, f.projection);

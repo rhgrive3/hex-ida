@@ -77,13 +77,15 @@ test('ABIPlugin rejects class constructors and bound class constructors as execu
   class NotACallback { static tag = 'issue-3951-class'; }
   const BoundClass = NotACallback.bind(null);
 
-  for (const [label, hook] of [['class constructor', NotACallback], ['bound class constructor', BoundClass]]) {
-    assert.throws(
-      () => new ABIPlugin({ id:'issue-3951-class-hook', architectureId:'x86_64', platformPredicate:hook }),
-      /platformPredicate must be an invocable callback, not a class constructor/,
-      `${label} must fail fast at construction instead of TypeError at invocation`,
-    );
-  }
+  assert.throws(
+    () => new ABIPlugin({ id:'issue-3951-class-hook', architectureId:'x86_64', platformPredicate:NotACallback }),
+    /platformPredicate must be an invocable callback, not a class constructor/,
+    'class constructor must fail fast at construction instead of TypeError at invocation',
+  );
+  // Bound class constructors are not invoked during registration to avoid executing arbitrary user callbacks;
+  // they still fail closed with TypeError on invocation.
+  const boundPlugin = new ABIPlugin({ id:'issue-3951-bound-class-hook', architectureId:'x86_64', platformPredicate:BoundClass });
+  assert.throws(() => boundPlugin.platformPredicate({}), TypeError);
 
   const ordinary = function hookCallback() { return true; };
   const arrow = () => true;
