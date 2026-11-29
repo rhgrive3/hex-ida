@@ -2527,6 +2527,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let disposed = false;
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
+  const disposeProvenanceView = () => {
+    if (!activeProvenanceView) return;
+    if (typeof activeProvenanceView.destroy === 'function') activeProvenanceView.destroy();
+    else activeProvenanceView.tokenHighlight?.destroy?.();
+    activeProvenanceView = null;
+  };
   let activeFallbackTokHl = null;
   let activeFindBar = null;
   let activeDecompileCleanup = null;
@@ -3128,8 +3134,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
     };
 
-    activeProvenanceView?.tokenHighlight?.destroy?.();
-    activeProvenanceView = null;
+    disposeProvenanceView();
     activeFallbackTokHl?.destroy?.();
     activeFallbackTokHl = null;
 
@@ -3216,6 +3221,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const renderPseudocodeTab = async () => {
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
+    disposeProvenanceView();
     if (!viewCurrent() || routeSignal.aborted) return;
 
     if (!app.analysisQueries) {
@@ -3417,7 +3423,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               : text(`☆「${name}」のブックマークを解除しました。`, `☆ Removed bookmark "${name}".`));
           },
         });
-        activeProvenanceView?.tokenHighlight?.destroy?.();
+        disposeProvenanceView();
         activeFallbackTokHl?.destroy?.();
         activeFallbackTokHl = null;
         activeProvenanceView = provenanceView;
@@ -4109,8 +4115,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       tabRenderScope.abort('function-workspace-disposed');
       disposeGraphWraps();
       tabbar.disposeScrollStrip?.();
-      activeProvenanceView?.tokenHighlight?.destroy?.();
-      activeProvenanceView = null;
+      disposeProvenanceView();
       activeFallbackTokHl?.destroy?.();
       activeFallbackTokHl = null;
       activeFindBar = null;

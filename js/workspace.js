@@ -456,6 +456,7 @@ export function applyWorkspaceProject(app, project){
       try{
         syncSymbolRenames(restoreTarget,stagedNames.map(([addr])=>addr));
         app.viewer?.setSymbols?.(app.symbols);
+        app.syncSymbolsStore?.();
       }catch{ /* best-effort */ }
     }
     app.autoReport=previous.autoReport;
@@ -503,7 +504,7 @@ export function applyWorkspaceProject(app, project){
     }
     app.patches.clear();
     for(const [offset,before,after,meta] of stagedPatches)app.patches.add(offset,before,after,meta);
-    if(app.symbols){syncSymbolRenames(notes.nameEntries().map((entry)=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));app.viewer?.setSymbols?.(app.symbols);}
+    if(app.symbols){syncSymbolRenames(notes.nameEntries().map((entry)=>[entry.addr,entry.name]),previous.names.map(([addr])=>addr));app.viewer?.setSymbols?.(app.symbols);app.syncSymbolsStore?.();}
     const findings=project.findings;
     if(findings&&typeof findings==='object'&&!Array.isArray(findings)
       &&(Array.isArray(findings.confirmed)||Array.isArray(findings.evidence))){
@@ -551,7 +552,7 @@ export function applyWorkspaceProject(app, project){
         // selected (secondary code sections, data regions, ...); invalid
         // addresses stay silently skipped exactly as before (#5944).
         const regions=app.store?.get?.('regions')||[];
-        const target=regions.find((r)=>r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
+        const target=regions.find((r)=>!r.zerofill&&r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
         if(target)app.goToAddress(curAddr,{history:false});
       }else{
         const region = (app.regionForAddress ? app.regionForAddress(curAddr) : null) || app.codeRegion?.();

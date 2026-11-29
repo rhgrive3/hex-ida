@@ -203,7 +203,6 @@
 }
 
 @media (max-width: 599px) {
-  .ai-panel[data-layout="full"] { z-index: var(--ui-z-sheet); }
   .ai-panel .ai-panel-head { flex-wrap: nowrap; }
   .ai-panel .ai-seg { padding-inline: 8px; font-size: 12px; }
   .ai-panel .ai-icon-button { min-width: var(--ui-touch); min-height: var(--ui-touch); }

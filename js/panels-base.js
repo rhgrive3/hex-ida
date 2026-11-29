@@ -2036,7 +2036,7 @@ async function describeAnswer(app, region, program, strings, addr, into, signal 
   } finally {
     analyze?.dispose?.();
   }
-  if (!model || !into.isConnected) return;
+  if (signal?.aborted || !model || !into.isConnected) return;
   let text = '';
   try {
     text = purposeText(describePurpose({
@@ -2691,7 +2691,7 @@ function pickFlowSeed(ir, offset) {
  * 答えの画面（目的から入ったとき）と、根拠の画面の両方で同じものを出す。
  * どちらか一方にしか無いと、「さっき見えていた図がどこへ行った」になる。
  */
-function appendNumberFlow(app, parent, addr, offset, fallback) {
+function appendNumberFlow(app, parent, addr, offset, fallback, { signal = null } = {}) {
   parent.append(el('div', 'sec-title', pick('数の流れ', 'How the number moves')));
   const host = el('div', 'flow-host');
   host.tabIndex = -1;
@@ -2701,10 +2701,14 @@ function appendNumberFlow(app, parent, addr, offset, fallback) {
       '値の流れを組み立てています…', 'Reconstructing the value flow…')));
   }
   parent.append(host);
-  attachIrFlow(app, host, addr, offset)
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrent = () => !signal?.aborted && host.isConnected !== false
+    && app.backend?.gen === epoch && app.store?.get?.('sliceIndex') === sliceIndex;
+  attachIrFlow(app, host, addr, offset, signal)
     .catch(() => { /* 画面は壊さない */ })
     .finally(() => {
-      if (!host.querySelector('.flow-pending')) return;
+      if (!isCurrent() || !host.querySelector('.flow-pending')) return;
       host.replaceChildren();
       beginnerEmpty(host, pick('数の流れ', 'How the number moves'), pick(
         'この関数では値の流れを十分に復元できませんでした。推測で補わず、確認できた情報だけを表示しています。',
@@ -2714,7 +2718,11 @@ function appendNumberFlow(app, parent, addr, offset, fallback) {
 }
 
 async function attachIrFlow(app, host, addr, offset, signal = null) {
-  if (!host || addr == null || !app.store.get('canDisassemble')) return;
+  if (!host || addr == null || !app.store.get('canDisassemble') || signal?.aborted) return;
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrent = () => !signal?.aborted && host.isConnected !== false
+    && app.backend?.gen === epoch && app.store?.get?.('sliceIndex') === sliceIndex;
   const window = functionAnalysisWindow(app, addr);
   if (!window) return;
   const { region, start, end } = window;
@@ -2726,7 +2734,7 @@ async function attachIrFlow(app, host, addr, offset, signal = null) {
   } catch { return; } finally {
     analyze?.dispose?.();
   }
-  if (!model || !host.isConnected) return;
+  if (!model || !isCurrent()) return;
   const rowOfAddress = (a) => {
     const rel = BigInt(a) - region.vmAddr;
     if (rel < 0n || rel >= region.size) return null;
@@ -2738,14 +2746,19 @@ async function attachIrFlow(app, host, addr, offset, signal = null) {
   if (!seed) return;
   let view = null;
   try { view = irFlowView(ir, seed); } catch { view = null; }
-  if (!view || !host.isConnected) return;
+  if (!view || !isCurrent()) return;
   host.replaceChildren(view);
 }
 
 export function showPinned(app, pin) {
   if (!pin || !pin.top) return;
   const goal = pin.goal;
-  const sheet = new Sheet(goalLabel(goal));
+  const controller = new AbortController();
+  const sheet = new Sheet(goalLabel(goal), {
+    onClose: () => {
+      if (!controller.signal.aborted) controller.abort('pinned-sheet-closed');
+    },
+  });
   const body = sheet.body;
   const c = pin.top;
 
@@ -2840,7 +2853,7 @@ export function showPinned(app, pin) {
    */
   if (update) flow = valueFlowView(update);
   flowHost = appendNumberFlow(app, body, process,
-    c.kind === 'field' || c.kind === 'location' ? c.offset : null, flow);
+    c.kind === 'field' || c.kind === 'location' ? c.offset : null, flow, { signal: controller.signal });
 
   const expert = disclosure(pick('専門家向け詳細', 'Expert details'), {
     build: (into) => {
@@ -3090,35 +3103,49 @@ export function reliabilityClass(level) {
 
 /* 実測してある機能は、その数字をそのまま書く（tests/accuracy.mjs の結果）。 */
 const ACCURACY_NOTES = [
-  { level: RELIABILITY.FACT, name: 'Mach-O の区画を読む', measured: '100%',
-    note: 'ヘッダに書いてあるとおりに読んでいます。' },
-  { level: RELIABILITY.FACT, name: '命令を逆アセンブルする', measured: '100%',
-    note: 'Capstone（IDA と同じ系統の部品）を使っています。' },
-  { level: RELIABILITY.FACT, name: '呼び出し関係をたどる', measured: '100%',
-    note: 'bl 命令の飛び先をそのまま集めています。' },
-  { level: RELIABILITY.FACT, name: '外部 API の名前を出す', measured: '100%',
-    note: 'リンカが残した表を読んでいます。' },
-  { level: RELIABILITY.FACT, name: 'クラスとフィールドの表を読む', measured: '99.2%',
-    note: 'Objective-C の表がある場合のみ。C++ や Unity のアプリには、この表がありません。' },
-  { level: RELIABILITY.FACT, name: 'データの参照先を解く', measured: '99.1%',
-    note: 'adrp + add の組を追っています。' },
-  { level: RELIABILITY.FACT, name: '関数の切れ目を見つける', measured: '100%',
-    note: 'シンボル表がある場合。無い場合は推測になり、再現 83.9% まで落ちます。' },
-  { level: RELIABILITY.INFERRED, name: '関数が何をしているかを言う', measured: '91.3%',
-    note: '命令の並びから読み取っています。名前が残っていない関数では、当たりにくくなります。' },
-  { level: RELIABILITY.INFERRED, name: '引数・戻り値・変数の型', measured: null,
-    note: '使われ方からの推定です。「4 バイトで比較されている」以上のことは言えません。' },
-  { level: RELIABILITY.INFERRED, name: '構造体を組み立てる', measured: null,
-    note: '触っている位置から並びを起こしています。触られていない場所は空白のままです。' },
-  { level: RELIABILITY.INFERRED, name: '逆コンパイル', measured: null,
-    note: '訳であって、元のソースではありません。訳せない命令は __asm や goto のまま残します。' },
-  { level: RELIABILITY.INFERRED, name: '目的から値を 1 個に決める', measured: null,
+  { level: RELIABILITY.FACT, name: 'Mach-O の区画を読む', nameEn: 'Reading Mach-O sections', measured: '100%',
+    note: 'ヘッダに書いてあるとおりに読んでいます。',
+    noteEn: 'Read directly from the binary headers.' },
+  { level: RELIABILITY.FACT, name: '命令を逆アセンブルする', nameEn: 'Disassembling instructions', measured: '100%',
+    note: 'Capstone（IDA と同じ系統の部品）を使っています。',
+    noteEn: 'Decoded with Capstone (the same disassembly engine family used by IDA).' },
+  { level: RELIABILITY.FACT, name: '呼び出し関係をたどる', nameEn: 'Tracing call relationships', measured: '100%',
+    note: 'bl 命令の飛び先をそのまま集めています。',
+    noteEn: 'Collected directly from bl branch targets.' },
+  { level: RELIABILITY.FACT, name: '外部 API の名前を出す', nameEn: 'Listing external API names', measured: '100%',
+    note: 'リンカが残した表を読んでいます。',
+    noteEn: 'Read directly from the linker import tables.' },
+  { level: RELIABILITY.FACT, name: 'クラスとフィールドの表を読む', nameEn: 'Reading class and field tables', measured: '99.2%',
+    note: 'Objective-C の表がある場合のみ。C++ や Unity のアプリには、この表がありません。',
+    noteEn: 'Only when Objective-C metadata is present. C++ and Unity apps do not have this table.' },
+  { level: RELIABILITY.FACT, name: 'データの参照先を解く', nameEn: 'Resolving data references', measured: '99.1%',
+    note: 'adrp + add の組を追っています。',
+    noteEn: 'Resolved from adrp + add instruction pairs.' },
+  { level: RELIABILITY.FACT, name: '関数の切れ目を見つける', nameEn: 'Finding function boundaries', measured: '100%',
+    note: 'シンボル表がある場合。無い場合は推測になり、再現 83.9% まで落ちます。',
+    noteEn: 'With a symbol table; without one it falls back to heuristics (~83.9% recall).' },
+  { level: RELIABILITY.INFERRED, name: '関数が何をしているかを言う', nameEn: 'Describing what a function does', measured: '91.3%',
+    note: '命令の並びから読み取っています。名前が残っていない関数では、当たりにくくなります。',
+    noteEn: 'Inferred from instruction patterns; accuracy drops when symbol names are stripped.' },
+  { level: RELIABILITY.INFERRED, name: '引数・戻り値・変数の型', nameEn: 'Argument, return, and variable types', measured: null,
+    note: '使われ方からの推定です。「4 バイトで比較されている」以上のことは言えません。',
+    noteEn: 'Inferred from usage; cannot prove more than width and comparison patterns.' },
+  { level: RELIABILITY.INFERRED, name: '構造体を組み立てる', nameEn: 'Recovering struct layouts', measured: null,
+    note: '触っている位置から並びを起こしています。触られていない場所は空白のままです。',
+    noteEn: 'Reconstructed from accessed offsets; unaccessed gaps remain unknown.' },
+  { level: RELIABILITY.INFERRED, name: '逆コンパイル', nameEn: 'Decompilation', measured: null,
+    note: '訳であって、元のソースではありません。訳せない命令は __asm や goto のまま残します。',
+    noteEn: 'A translation, not original source. Unliftable instructions remain as __asm or goto.' },
+  { level: RELIABILITY.INFERRED, name: '目的から値を 1 個に決める', nameEn: 'Pinpointing a single value by goal', measured: null,
     note: '名前・型・命令の 3 方向から確かめて、そろったものだけ「確定」と言います。' +
-      'クラス表のないアプリでは、そもそも決まりません。' },
-  { level: RELIABILITY.HINT, name: '目的ごとの候補と ★', measured: null,
-    note: '「今どこから見るべきか」の順番です。★ 4 個でも、外れていることはふつうにあります。' },
-  { level: RELIABILITY.HINT, name: 'アプリの地図・注目すべき処理', measured: null,
-    note: '呼ばれた回数や言葉の集まりで分けたものです。分け方に正解はありません。' },
+      'クラス表のないアプリでは、そもそも決まりません。',
+    noteEn: 'Marked Confirmed only when name, type, and instructions agree. Cannot settle without class metadata.' },
+  { level: RELIABILITY.HINT, name: '目的ごとの候補と ★', nameEn: 'Per-goal candidates and stars', measured: null,
+    note: '「今どこから見るべきか」の順番です。★ 4 個でも、外れていることはふつうにあります。',
+    noteEn: 'A ranking of where to look first. Even 4-star candidates can still be misses.' },
+  { level: RELIABILITY.HINT, name: 'アプリの地図・注目すべき処理', nameEn: 'App map and notable routines', measured: null,
+    note: '呼ばれた回数や言葉の集まりで分けたものです。分け方に正解はありません。',
+    noteEn: 'Grouped by call counts and string clusters; there is no single ground-truth grouping.' },
 ];
 
 export function showAccuracyNotes(app, report) {
@@ -3165,8 +3192,8 @@ export function showAccuracyNotes(app, report) {
       current = item.level;
       ul.append(groupRow(reliabilityWord(item.level)));
     }
-    ul.append(tapRow(item.name, {
-      sub: item.note,
+    ul.append(tapRow(pick(item.name, item.nameEn), {
+      sub: pick(item.note, item.noteEn),
       right: item.measured || '',
       tag: reliabilityWord(item.level),
       tagClass: reliabilityClass(item.level),
@@ -3825,7 +3852,7 @@ export function showCandidates(app, goal) {
       const answerNote = el('div', 'pinned-work');
       if (isFn) {
         results.append(answerNote);
-        describeAnswer(app, region, program, strings, pin.top.addr, answerNote);
+        describeAnswer(app, region, program, strings, pin.top.addr, answerNote, controller.signal);
       }
       const top = list();
       top.append(tapRow(pick('なぜこれだと言えるのか、根拠をすべて見る',
@@ -3885,7 +3912,7 @@ export function showCandidates(app, goal) {
       }
       appendNumberFlow(app, results, flowAddr,
         pin.top.kind === 'field' || pin.top.kind === 'location' ? pin.top.offset : null,
-        flowFallback);
+        flowFallback, { signal: controller.signal });
 
       /*
        * 実際に開いて確かめた命令。
@@ -4843,6 +4870,8 @@ function renderGeminiMarkdown(target, source) {
   if (inCode) flushCode();
 }
 
+let geminiQuestionSeq = 0;
+
 /** Geminiへ送るのは、この関数に関係する上限付きの根拠だけにする。 */
 function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
   const getReport = typeof reportOrGetter === 'function' ? reportOrGetter : () => reportOrGetter;
@@ -4864,7 +4893,7 @@ function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
   question.value = pick(
     'この関数の役割と、値が書き込まれる経路を根拠となるARM64命令とともに説明してください。',
     'Explain this function’s role and the path by which it writes values, citing the relevant ARM64 instructions.');
-  label.htmlFor = 'gemini-question-' + String(initialReport.identity.startAddr);
+  label.htmlFor = 'gemini-question-' + String(initialReport.identity.startAddr) + '-' + (++geminiQuestionSeq);
   question.id = label.htmlFor;
   section.append(label, question);
 

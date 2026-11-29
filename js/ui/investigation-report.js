@@ -13,7 +13,9 @@ const VERDICT_TEXT = {
 
 function toBig(value) {
   if (typeof value === 'bigint') return value;
-  try { return value == null ? null : BigInt(value); } catch { return null; }
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  try { return BigInt(value); } catch { return null; }
 }
 const hex = (value) => {
   const big = toBig(value);

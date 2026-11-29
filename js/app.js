@@ -534,6 +534,26 @@ export class App {
     if (info && this.dom?.integrityBanner && !this.dom.integrityBanner.hidden) {
       this._renderIntegrityBanner(info, this.currentSlice());
     }
+    const region = this.store?.get?.('currentRegion');
+    if (info && region && this.dom?.stRight && this.viewer && typeof this.viewer.topRow === 'function') {
+      const total = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
+        ? this.viewer.totalRowsBig
+        : this.viewer.totalRows;
+      if (total) {
+        const top = this.viewer.topRow();
+        const rowStatus = t('status.rowOf', {
+          cur: (typeof top === 'bigint' ? top + 1n : Number(top || 0) + 1).toLocaleString(),
+          total: total.toLocaleString(),
+        });
+        if (this._saveErrorActive) {
+          const badge = t('status.saveFailed');
+          this._saveErrorBadgeText = badge;
+          this.dom.stRight.textContent = `${rowStatus} · ${badge}`;
+        } else {
+          this.dom.stRight.textContent = rowStatus;
+        }
+      }
+    }
     if (this._saveErrorActive && this.dom?.stRight) {
       const nextBadge = t('status.saveFailed');
       const prevBadge = this._saveErrorBadgeText;
@@ -658,6 +678,7 @@ export class App {
 
   dispose() {
     this._lifecycleController?.abort('app-disposed');
+    this._openSequence = (this._openSequence || 0) + 1;
     clearTimeout(this._welcomeTimer);
     this._welcomeTimer = null;
     clearTimeout(this._resizeTimer);
@@ -2138,6 +2159,7 @@ export class App {
           if (added > 0) {
             try { this.viewer?.setSymbols?.(this.symbols); } catch { /* non-fatal */ }
             try { this.viewer?.invalidate?.(); } catch { /* non-fatal */ }
+            try { this.syncSymbolsStore?.(); } catch { /* non-fatal */ }
           }
         }
         // Only return entries actually reflected in SymbolIndex so _autoNamedFunctions stays consistent.
@@ -2770,7 +2792,9 @@ export class App {
         }
       } else if (restoreNavigation && resume.lastRegionId) {
         const regions = this.store.get('regions') || [];
-        const target = regions.find((r) => r.id === resume.lastRegionId && !r.zerofill && r.size > 0n);
+        const raw = this.store.get('fileInfo')?.raw || null;
+        const target = regions.find((r) => r.id === resume.lastRegionId && !r.zerofill && r.size > 0n)
+          || (raw && raw.id === resume.lastRegionId && !raw.zerofill && raw.size > 0n ? raw : null);
         if (target) this.selectRegion(target, { silent: true });
       }
 
@@ -2954,7 +2978,7 @@ export class App {
   /* ── ファイルを開く ───────────────────────────────────────── */
 
   async openFile(file, opts) {
-    if (!file) return;
+    if (!file || this._lifecycleController?.signal?.aborted) return;
     void this.flushDeltaSave();
     void this.persistAnalysisSession();
     if (file.size === 0) { alertDialog(t('err.emptyTitle'), t('err.emptyText')); return; }
@@ -2974,11 +2998,11 @@ export class App {
       this.updateChrome();
       try { info = await this.backend.open(file); }
       catch (err) {
-        if (openSeq !== this._openSequence || (err && err.stale)) return;
+        if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || (err && (err.stale || err.code === 'BACKEND_DISPOSED'))) return;
         alertDialog(t('err.openTitle'), friendly(err.message));
         return;
       }
-      if (openSeq !== this._openSequence) return;
+      if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted) return;
       const openEpoch=this.backend.gen;
       resolvedOpenEpoch = openEpoch;
       this.analysisResumeReady = Promise.resolve(false);
@@ -3015,7 +3039,7 @@ export class App {
       this.applySlice(sliceIndex,info);
       this._renderIntegrityBanner(info, sliceIndex >= 0 ? info.slices?.[sliceIndex] : null);
     } finally {
-      if (openSeq === this._openSequence) {
+      if (openSeq === this._openSequence && !this._lifecycleController?.signal?.aborted) {
         this.store.set({ fileLoading: false });
         this.dom?.app?.classList?.remove('is-file-loading');
         if (typeof document !== 'undefined') document.body?.classList?.remove('is-file-loading');
@@ -3024,7 +3048,7 @@ export class App {
       }
     }
     const openEpoch = resolvedOpenEpoch;
-    if (openSeq !== this._openSequence || openEpoch !== this.backend.gen) return;
+    if (openSeq !== this._openSequence || this._lifecycleController?.signal?.aborted || openEpoch !== this.backend.gen) return;
     const projectReady = this.attachNotes(file,info,sliceIndex,openEpoch)
       .then((notes)=>{
         if(!notes || openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return null;
@@ -3586,7 +3610,9 @@ export class App {
   restoreNavigation(entry) {
     if (!entry) return;
     const regions = this.store.get('regions') || [];
-    const region = regions.find((r) => r.id === entry.regionId);
+    const raw = this.store.get('fileInfo')?.raw || null;
+    const region = regions.find((r) => r.id === entry.regionId)
+      || (raw && raw.id === entry.regionId ? raw : null);
     if (!region) return;
     if (this.store.get('currentRegion') !== region) this.selectRegion(region, { silent: true });
     if (entry.mode) this.setMode(entry.mode);

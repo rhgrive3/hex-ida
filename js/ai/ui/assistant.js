@@ -260,6 +260,7 @@ export function installAssistant(app, ui) {
    * ordering, dismissing a scope menu also closed the panel behind it.
    */
   const onKey = (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key !== 'Escape' || !open) return;
     if (document.querySelector('#overlays .sheet:not(.parked), #overlays .menu, #overlays .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])')) return;
     event.preventDefault();

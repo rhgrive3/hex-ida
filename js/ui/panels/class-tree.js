@@ -867,6 +867,19 @@ export function showClassTree(app, opts = {}) {
       runSearch();
     }, SEARCH_DEBOUNCE_MS);
   });
+  searchInput.addEventListener('compositionend', () => {
+    if (searchTimer != null) clearTimeout(searchTimer);
+    const val = (searchInput.value || '').trim();
+    if (!val) {
+      renderTreeMode();
+      if (isFocusedFolderView) resetToRootTree();
+      return;
+    }
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      runSearch();
+    }, SEARCH_DEBOUNCE_MS);
+  });
 
   // Initial lazy root render (only immediate children of rootId)
   const rootId = tree.rootId || 'root';

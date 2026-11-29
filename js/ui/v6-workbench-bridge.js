@@ -41,8 +41,16 @@ import { demangleSymbol, detectMangleKind, DEMANGLE_KIND } from '../analysis/typ
 import { demangleSwift } from '../rtti.js';
 import { ManualSegmentMap } from '../analysis/recovery/manual-segment-map.js';
 import { FuncChunkTable } from '../analysis/recovery/func-chunk-table.js';
-import { CustomAbiStore } from '../analysis/recovery/custom-abi-spec.js';
-import { StackSlotOverrideRegistry } from '../analysis/recovery/stack-slot-override.js';
+import {
+  CustomAbiStore,
+  ABI_LOC_KIND,
+  ABI_FLAGS,
+  ABI_LOC_FLAGS,
+} from '../analysis/recovery/custom-abi-spec.js';
+import {
+  StackSlotOverrideRegistry,
+  STACK_SLOT_FLAGS,
+} from '../analysis/recovery/stack-slot-override.js';
 import { ShiftedPtrRegistry } from '../analysis/recovery/shifted-ptr-spec.js';
 import { HexSigIndex } from '../analysis/signature/hex-sig-index.js';
 import { decodeHsig1Pack } from '../analysis/signature/hex-sig-pack.js';
@@ -419,6 +427,169 @@ function pushMapList(map, key, item) {
     map.set(key, list);
   }
   list.push(item);
+}
+
+const X64_GPR_IDS = Object.freeze({
+  rax: 0, eax: 0,
+  rcx: 1, ecx: 1,
+  rdx: 2, edx: 2,
+  rbx: 3, ebx: 3,
+  rbp: 5, ebp: 5,
+  rsi: 6, esi: 6,
+  rdi: 7, edi: 7,
+  r8: 8, r9: 9, r10: 10, r11: 11, r12: 12, r13: 13, r14: 14, r15: 15,
+});
+
+function parsePopoverAbiReg(rawTok) {
+  const s = String(rawTok ?? '').trim().toLowerCase();
+  if (!s) return null;
+  const armGp = /^([xw])(\d{1,2})$/.exec(s);
+  if (armGp) {
+    const regId = Number(armGp[2]);
+    if (regId >= 0 && regId <= 30) {
+      return {
+        bank: 'gpr',
+        regId,
+        byteWidth: armGp[1] === 'w' ? 4 : 8,
+        isFpOrLr: regId === 29 || regId === 30,
+      };
+    }
+    return null;
+  }
+  const armFp = /^([bhsdqv])(\d{1,2})$/.exec(s);
+  if (armFp) {
+    const regId = Number(armFp[2]);
+    if (regId >= 0 && regId <= 31) {
+      const widths = { b: 1, h: 2, s: 4, d: 8, q: 16, v: 16 };
+      return { bank: 'fpr', regId, byteWidth: widths[armFp[1]], isFpOrLr: false };
+    }
+    return null;
+  }
+  if (Object.hasOwn(X64_GPR_IDS, s)) {
+    return {
+      bank: 'gpr',
+      regId: X64_GPR_IDS[s],
+      byteWidth: s.startsWith('e') ? 4 : 8,
+      isFpOrLr: s === 'rbp' || s === 'ebp',
+    };
+  }
+  const xmm = /^xmm(\d{1,2})$/.exec(s);
+  if (xmm) {
+    const regId = Number(xmm[1]);
+    if (regId >= 0 && regId <= 15) {
+      return { bank: 'fpr', regId, byteWidth: 16, isFpOrLr: false };
+    }
+  }
+  return null;
+}
+
+function emptyAbiLoc() {
+  return {
+    locKind: ABI_LOC_KIND.NONE,
+    regId: 0xff,
+    regIdHi: 0xff,
+    byteWidth: 0,
+    spOffset: 0,
+    locFlags: 0,
+  };
+}
+
+function parsePopoverAbiLoc(locStr) {
+  const raw = String(locStr ?? '').trim();
+  if (!raw) return emptyAbiLoc();
+  const stackMatch = /^(0x[0-9a-f]+|\d+)\[(?:sp|rsp|esp)\]$/i.exec(raw);
+  if (stackMatch) {
+    const spOffset = Number.parseInt(stackMatch[1], 0);
+    return {
+      locKind: ABI_LOC_KIND.STACK,
+      regId: 0xff,
+      regIdHi: 0xff,
+      byteWidth: 8,
+      spOffset: Number.isSafeInteger(spOffset) ? spOffset : 0,
+      locFlags: 0,
+    };
+  }
+  if (raw.includes(':')) {
+    const parts = raw.split(':').map((part) => part.trim());
+    if (parts.length !== 2) return null;
+    const lo = parsePopoverAbiReg(parts[0]);
+    const hi = parsePopoverAbiReg(parts[1]);
+    if (!lo || !hi || lo.bank !== hi.bank) return null;
+    return {
+      locKind: lo.bank === 'fpr' ? ABI_LOC_KIND.FPR_PAIR : ABI_LOC_KIND.GPR_PAIR,
+      regId: lo.regId,
+      regIdHi: hi.regId,
+      byteWidth: 16,
+      spOffset: 0,
+      locFlags: (lo.isFpOrLr || hi.isFpOrLr) ? ABI_LOC_FLAGS.ALLOW_FP_LR : 0,
+    };
+  }
+  const single = parsePopoverAbiReg(raw);
+  if (!single) return null;
+  return {
+    locKind: single.bank === 'fpr' ? ABI_LOC_KIND.FPR_SIMD : ABI_LOC_KIND.GPR,
+    regId: single.regId,
+    regIdHi: 0xff,
+    byteWidth: single.byteWidth,
+    spOffset: 0,
+    locFlags: single.isFpOrLr ? ABI_LOC_FLAGS.ALLOW_FP_LR : 0,
+  };
+}
+
+function normalizeCustomAbiForStore(abi) {
+  if (!abi || typeof abi !== 'object') return abi;
+  if (Array.isArray(abi.argLocs) && (abi.retLoc == null || typeof abi.retLoc === 'object')) {
+    return abi;
+  }
+  const rawArgs = Array.isArray(abi.args) ? abi.args : [];
+  const argLocs = [];
+  const argTypes = [];
+  for (const arg of rawArgs) {
+    const locToken = typeof arg === 'string' ? arg : arg?.loc;
+    const parsedLoc = parsePopoverAbiLoc(locToken);
+    if (!parsedLoc) return abi;
+    argLocs.push(parsedLoc);
+    argTypes.push(String(arg?.decl ?? arg?.type ?? 'uint64_t'));
+  }
+  let retLoc = emptyAbiLoc();
+  if (abi.retLoc && typeof abi.retLoc === 'object') {
+    retLoc = abi.retLoc;
+  } else if (typeof abi.retLoc === 'string' && abi.retLoc.trim()) {
+    const parsedRet = parsePopoverAbiLoc(abi.retLoc);
+    if (!parsedRet) return abi;
+    retLoc = parsedRet;
+  }
+  const abiFlags = Number.isInteger(abi.abiFlags)
+    ? abi.abiFlags
+    : (abi.cc === '__userpurge' ? ABI_FLAGS.USERPURGE : 0);
+  return {
+    ...abi,
+    abiFlags,
+    retTypeStr: abi.retTypeStr ?? abi.retType ?? 'void',
+    retLoc,
+    argLocs,
+    argCount: argLocs.length,
+    argTypes,
+  };
+}
+
+function normalizeStackSlotOverrideForStore(ov) {
+  if (!ov || typeof ov !== 'object') return ov;
+  let slotFlags = ov.slotFlags ?? ov.slot_flags;
+  if (slotFlags == null) {
+    slotFlags = 0;
+    if (ov.forceSplit) slotFlags |= STACK_SLOT_FLAGS.FORCE_SPLIT;
+    if (ov.forceMerge) slotFlags |= STACK_SLOT_FLAGS.FORCE_MERGE;
+    if (ov.noRegPromote) slotFlags |= STACK_SLOT_FLAGS.NO_REG_PROMOTE;
+    if (ov.fpRel) slotFlags |= STACK_SLOT_FLAGS.FP_REL;
+  }
+  const typeName = ov.typeName
+    ?? (typeof ov.type === 'string' && ov.type.trim() ? ov.type.trim() : null);
+  return {
+    ...ov,
+    slotFlags,
+    typeName,
+  };
 }
 
 export class V6Workbench {
@@ -1597,7 +1768,7 @@ export class V6Workbench {
     if (typeof this.funcChunks?.list === 'function') {
       for (const c of this.funcChunks.list()) {
         chunks.push({
-          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa) || '0x0',
+          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? c.ownerFuncVa ?? c.funcVa) || '0x0',
           startVa: normalizeVaHex(c.startVa) || '0x0',
           endVa: normalizeVaHex(c.endVa) || '0x0',
           kind: c.kind ?? c.chunkKind ?? 0,
@@ -1609,7 +1780,7 @@ export class V6Workbench {
         const ownerHex = normalizeVaHex(ownerVa) || '0x0';
         for (const c of (Array.isArray(list) ? list : [])) {
           chunks.push({
-            ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? ownerHex) || ownerHex,
+            ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? c.ownerFuncVa ?? c.funcVa ?? ownerHex) || ownerHex,
             startVa: normalizeVaHex(c.startVa) || '0x0',
             endVa: normalizeVaHex(c.endVa) || '0x0',
             kind: c.kind ?? c.chunkKind ?? 0,
@@ -1620,7 +1791,7 @@ export class V6Workbench {
     } else if (Array.isArray(this.funcChunks?.globalIndex)) {
       for (const c of this.funcChunks.globalIndex) {
         chunks.push({
-          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa) || '0x0',
+          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? c.ownerFuncVa ?? c.funcVa) || '0x0',
           startVa: normalizeVaHex(c.startVa) || '0x0',
           endVa: normalizeVaHex(c.endVa) || '0x0',
           kind: c.kind ?? c.chunkKind ?? 0,
@@ -1713,7 +1884,7 @@ export class V6Workbench {
         for (const chunk of delta.funcChunks) {
           if (!chunk || typeof chunk !== 'object') continue;
           try {
-            attachFn(chunk.ownerVa ?? chunk.ownerFnVa, chunk);
+            attachFn(chunk.ownerVa ?? chunk.ownerFnVa ?? chunk.ownerFuncVa ?? chunk.funcVa, chunk);
           } catch {
             // Ignore malformed persisted chunk entries.
           }
@@ -1728,7 +1899,18 @@ export class V6Workbench {
       for (const abi of abiItems) {
         if (!abi || typeof abi !== 'object') continue;
         try {
-          this.customAbis.set(abi.fnVa ?? abi.funcVa, abi);
+          const abiVa = abi.fnVa ?? abi.funcVa;
+          if (
+            !Array.isArray(abi.argLocs)
+            && typeof abi.signature === 'string'
+            && abi.signature.trim()
+            && this.customAbis.archAdapter
+            && typeof this.customAbis.setFromSignature === 'function'
+          ) {
+            const sigRes = this.customAbis.setFromSignature(abiVa, abi.signature);
+            if (sigRes?.ok) continue;
+          }
+          this.customAbis.set(abiVa, normalizeCustomAbiForStore(abi));
         } catch {
           // Ignore malformed persisted ABI entries.
         }
@@ -1745,7 +1927,7 @@ export class V6Workbench {
       for (const ov of stackItems) {
         if (!ov || typeof ov !== 'object') continue;
         try {
-          setOverrideFn(ov.fnVa ?? ov.funcVa, ov);
+          setOverrideFn(ov.fnVa ?? ov.funcVa, normalizeStackSlotOverrideForStore(ov));
         } catch {
           // Ignore malformed persisted stack override entries.
         }

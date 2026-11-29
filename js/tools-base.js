@@ -1253,20 +1253,29 @@ export async function showGlobals(app) {
 
   const globals = findGlobals(app.symbols, app.program, app.store.get('regions') || [], { limit: 400 });
   status.remove();
-  sheet.body.append(el('div', 'hint',
+  sheet.body.append(el('div', 'hint', pick(
     'どこからでも触れる置き場です。所持金・ログイン状態・設定などは、\n' +
-    'たいていここに置かれています。よく参照されているものほど上に出ます。'));
+    'たいていここに置かれています。よく参照されているものほど上に出ます。',
+    'Shared storage reachable from anywhere (currency, login state, settings, etc.).\n' +
+    'Most-referenced entries appear first.',
+  )));
 
   if (!globals.length) {
-    sheet.body.append(noteBox('見つかりませんでした（データのセクションが無いか、参照が拾えていません）。'));
+    sheet.body.append(noteBox(pick(
+      '見つかりませんでした（データのセクションが無いか、参照が拾えていません）。',
+      'No globals found (no data sections or no references could be collected).',
+    )));
     return;
   }
 
   const l = list();
   for (const g of globals.slice(0, 300)) {
+    const refText = g.refs != null
+      ? pick(g.refs + ' か所から参照', g.refs + ' references')
+      : pick('参照数不明', 'references unknown');
     l.append(tapRow(g.readable, {
-      sub: addrHex(g.addr) + '  ·  ' + g.region + '  ·  ' + g.refs + ' か所から参照' +
-        (g.named ? '' : '\n（名前は残っていません。参照の多さから見つけました）'),
+      sub: addrHex(g.addr) + '  ·  ' + g.region + '  ·  ' + refText +
+        (g.named ? '' : '\n' + pick('（名前は残っていません。参照の多さから見つけました）', '(No symbol name — found by reference count)')),
       onTap: () => { sheet.close(); app.goToAddress(g.addr, { announce: true }); },
     }));
   }

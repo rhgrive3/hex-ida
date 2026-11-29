@@ -2,6 +2,7 @@ import { installFunctionAnalysisPresentation } from './ui/function-analysis-pres
 import { Sheet, el, button, list, groupRow, tapRow, toast, noteBox } from './ui.js';
 import { addrHex } from './format.js';
 import { isMangled, shortName, readableName } from './rtti.js';
+import { pick } from './i18n.js';
 
 let _toolsBasePromise = null;
 function loadToolsBase() {
@@ -18,7 +19,11 @@ function loadToolsBase() {
 const FACT = 'fact';
 const INFER = 'infer';
 const HINT = 'hint';
-const LEVEL_WORD = Object.freeze({ fact:'事実', infer:'推定', hint:'参考' });
+const levelWord = (level) => (
+  level === FACT ? pick('事実', 'Fact')
+    : level === INFER ? pick('推定', 'Inferred')
+      : pick('参考', 'Hint')
+);
 const LEVEL_CLASS = Object.freeze({ fact:'tag-fact', infer:'tag-infer', hint:'tag-hint' });
 
 function install(app) {
@@ -80,7 +85,7 @@ async function freshSnapshotOperation(app, operation, options = {}) {
 }
 
 function reasonText(result) {
-  return result?.status?.reason ? `（${result.status.reason}）` : '';
+  return result?.status?.reason ? pick(`（${result.status.reason}）`, ` (${result.status.reason})`) : '';
 }
 
 function confidenceMark(confidence) {
@@ -114,10 +119,10 @@ export async function modelOf(app, addr) {
 export function parseDebuggerArgument(value) {
   const raw = String(value ?? '');
   if (!raw || raw !== raw.trim() || !/^-?(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(raw)) {
-    return { ok: false, value: null, error: '10進整数か0x付き16進整数を入力してください。' };
+    return { ok: false, value: null, error: pick('10進整数か0x付き16進整数を入力してください。', 'Enter a decimal integer or a 0x-prefixed hex integer.') };
   }
   try { return { ok: true, value: /^-0[xX]/.test(raw) ? -BigInt(raw.slice(1)) : BigInt(raw), error: null }; }
-  catch { return { ok: false, value: null, error: '整数として読み取れません。' }; }
+  catch { return { ok: false, value: null, error: pick('整数として読み取れません。', 'Could not parse as an integer.') }; }
 }
 
 export function prettyName(name) {
@@ -133,7 +138,7 @@ export function fullName(name) {
 function needFunction(app) {
   const address = currentFunctionAddr(app);
   if (address == null) {
-    toast('先に関数を選んでください（「関数」から選ぶか、命令をタップします）。');
+    toast(pick('先に関数を選んでください（「関数」から選ぶか、命令をタップします）。', 'Select a function first (from Functions or by tapping an instruction).'));
     return null;
   }
   return address;
@@ -160,7 +165,7 @@ const base = {
 
 export function showTools(app) {
   install(app);
-  const sheet = new Sheet('解析');
+  const sheet = new Sheet(pick('解析', 'Analysis Tools'));
   const address = currentFunctionAddr(app);
   if (address != null) {
     const head = el('div', 'block');
@@ -170,7 +175,7 @@ export function showTools(app) {
   }
 
   const rowIn = (container) => (level, label, sub, action) => container.append(tapRow(label, {
-    sub, tag:LEVEL_WORD[level], tagClass:LEVEL_CLASS[level], right:'›',
+    sub, tag:levelWord(level), tagClass:LEVEL_CLASS[level], right:'›',
     onTap:() => { sheet.close(); action(); },
   }));
   const withFn = (action) => () => {
@@ -179,42 +184,42 @@ export function showTools(app) {
   };
 
   const first = list();
-  first.append(groupRow('まず、ここから'));
+  first.append(groupRow(pick('まず、ここから', 'Start here')));
   const firstRow = rowIn(first);
-  firstRow(INFER, '自動解析（ぜんぶ自動で調べる）', '分かったことと未確定なことをまとめます。', () => app.openOverview());
-  firstRow(INFER, '目的から探す（HP・所持金・攻撃力…）', '名前・参照・命令の複数方向から絞ります。', () => app.openInvestigate());
-  firstRow(HINT, '使っている言葉から見る（機能一覧）', '文字列を機能ごとに整理した手がかりです。', () => app.openFeatures());
+  firstRow(INFER, pick('自動解析（ぜんぶ自動で調べる）', 'Automatic analysis'), pick('分かったことと未確定なことをまとめます。', 'Summarises what was proved and what remained unknown.'), () => app.openOverview());
+  firstRow(INFER, pick('目的から探す（HP・所持金・攻撃力…）', 'Investigate by goal (HP, currency, attack…)'), pick('名前・参照・命令の複数方向から絞ります。', 'Narrows candidates by names, xrefs, and instructions.'), () => app.openInvestigate());
+  firstRow(HINT, pick('使っている言葉から見る（機能一覧）', 'Browse by feature words'), pick('文字列を機能ごとに整理した手がかりです。', 'Strings grouped by feature as starting clues.'), () => app.openFeatures());
   sheet.body.append(first);
 
   const perFunction = list();
-  perFunction.append(groupRow('いま見ている関数を調べる'));
+  perFunction.append(groupRow(pick('いま見ている関数を調べる', 'Inspect current function')));
   const functionRow = rowIn(perFunction);
-  functionRow(INFER, '逆コンパイル（C 風に読む）', 'canonical解析結果を読みやすい形で表示します。', withFn((a) => showDecompiler(app, a)));
-  functionRow(FACT, '制御フロー図（分かれ道を絵にする）', 'CFGの確定したedgeをそのまま図にします。', withFn((a) => showCfg(app, a)));
-  functionRow(FACT, '呼び出し図（誰が誰を呼ぶか）', 'callers/calleesを同じQuery層から辿ります。', withFn((a) => showCallGraphPanel(app, a)));
-  functionRow(INFER, '引数・戻り値・変数の型', '型projectionがある場合だけ表示します。', withFn((a) => showTypes(app, a)));
-  functionRow(INFER, '構造体を組み立てる', '対応する解析projectionがある場合だけ復元します。', withFn((a) => showStructRecover(app, a)));
-  functionRow(FACT, '実行してみる（1 命令ずつ・デバッガ）', 'ブラウザ内のエミュレータで確認します。', withFn((a) => base.showDebugger(app, a)));
-  functionRow(FACT, '名前を付ける / メモを書く', '分かったことを保存します。', withFn((a) => base.showRename(app, a)));
+  functionRow(INFER, pick('逆コンパイル（C 風に読む）', 'Decompile (pseudo-C)'), pick('canonical解析結果を読みやすい形で表示します。', 'Shows canonical analysis results in readable pseudo-C.'), withFn((a) => showDecompiler(app, a)));
+  functionRow(FACT, pick('制御フロー図（分かれ道を絵にする）', 'Control-flow graph (CFG)'), pick('CFGの確定したedgeをそのまま図にします。', 'Visualises confirmed CFG edges directly.'), withFn((a) => showCfg(app, a)));
+  functionRow(FACT, pick('呼び出し図（誰が誰を呼ぶか）', 'Call graph'), pick('callers/calleesを同じQuery層から辿ります。', 'Traces callers and callees from the unified query layer.'), withFn((a) => showCallGraphPanel(app, a)));
+  functionRow(INFER, pick('引数・戻り値・変数の型', 'Types & variables'), pick('型projectionがある場合だけ表示します。', 'Shown when a verified type projection is available.'), withFn((a) => showTypes(app, a)));
+  functionRow(INFER, pick('構造体を組み立てる', 'Recover struct layout'), pick('対応する解析projectionがある場合だけ復元します。', 'Reconstructed when a matching analysis projection is available.'), withFn((a) => showStructRecover(app, a)));
+  functionRow(FACT, pick('実行してみる（1 命令ずつ・デバッガ）', 'Emulate / Debugger (step by step)'), pick('ブラウザ内のエミュレータで確認します。', 'Step through instructions in the browser emulator.'), withFn((a) => base.showDebugger(app, a)));
+  functionRow(FACT, pick('名前を付ける / メモを書く', 'Rename / Add note'), pick('分かったことを保存します。', 'Save labels and notes as you analyse.'), withFn((a) => base.showRename(app, a)));
   sheet.body.append(perFunction);
 
   const whole = list();
-  whole.append(groupRow('ファイル全体を調べる'));
+  whole.append(groupRow(pick('ファイル全体を調べる', 'Inspect whole binary')));
   const wholeRow = rowIn(whole);
-  wholeRow(FACT, '外とのつながり（インポート / ライブラリ）', 'リンカ情報を確認します。', () => base.showLinkage(app));
-  wholeRow(FACT, 'グローバル変数', '参照の多い共有データを確認します。', () => base.showGlobals(app));
-  wholeRow(FACT, 'C++ のクラス（RTTI / vtable）', '残っている型情報を確認します。', () => base.showCxxClasses(app));
-  wholeRow(FACT, 'Unity（IL2CPP）の名前を戻す', 'global-metadata.datから名前を復元します。', () => base.showIl2cpp(app));
+  wholeRow(FACT, pick('外とのつながり（インポート / ライブラリ）', 'External linkage (imports / libraries)'), pick('リンカ情報を確認します。', 'Inspect linker import tables and libraries.'), () => base.showLinkage(app));
+  wholeRow(FACT, pick('グローバル変数', 'Global variables'), pick('参照の多い共有データを確認します。', 'Inspect frequently referenced shared storage.'), () => base.showGlobals(app));
+  wholeRow(FACT, pick('C++ のクラス（RTTI / vtable）', 'C++ classes (RTTI / vtable)'), pick('残っている型情報を確認します。', 'Inspect recovered RTTI classes and vtables.'), () => base.showCxxClasses(app));
+  wholeRow(FACT, pick('Unity（IL2CPP）の名前を戻す', 'Restore Unity (IL2CPP) names'), pick('global-metadata.datから名前を復元します。', 'Recover C# names from global-metadata.dat.'), () => base.showIl2cpp(app));
   sheet.body.append(whole);
 
   const work = list();
-  work.append(groupRow('書き換える・自動化する'));
+  work.append(groupRow(pick('書き換える・自動化する', 'Patch & automate')));
   const workRow = rowIn(work);
-  workRow(FACT, 'パッチ（命令の書き換え）', '結果は新しいファイルとして保存します。', () => base.showPatches(app));
-  workRow(FACT, '自分で付けた名前とメモ', '保存した解析メモを確認します。', () => base.showNotes(app));
-  workRow(FACT, '構造体（自分で作ったもの）', '保存済みの型を確認します。', () => base.showStructs(app));
-  workRow(FACT, 'スクリプト（自動化）', '同じ作業を繰り返すときに使います。', () => base.showScript(app));
-  workRow(FACT, 'プラグイン', '追加機能を管理します。', () => base.showPlugins(app));
+  workRow(FACT, pick('パッチ（命令の書き換え）', 'Patches (edit instructions)'), pick('結果は新しいファイルとして保存します。', 'Export changes as a new patched binary.'), () => base.showPatches(app));
+  workRow(FACT, pick('自分で付けた名前とメモ', 'Saved names & notes'), pick('保存した解析メモを確認します。', 'View, export, and import your annotations.'), () => base.showNotes(app));
+  workRow(FACT, pick('構造体（自分で作ったもの）', 'Custom structs'), pick('保存済みの型を確認します。', 'List custom structs and export C headers.'), () => base.showStructs(app));
+  workRow(FACT, pick('スクリプト（自動化）', 'Scripting (automation)'), pick('同じ作業を繰り返すときに使います。', 'Automate repetitive tasks with JavaScript.'), () => base.showScript(app));
+  workRow(FACT, pick('プラグイン', 'Plugins'), pick('追加機能を管理します。', 'Load and run custom extensions.'), () => base.showPlugins(app));
   sheet.body.append(work);
 }
 
@@ -246,10 +251,12 @@ export async function showTypes(app, addr, ...args) {
   install(app);
   const route = functionAnalysisUiRoute(app);
   if (route.route === 'unsupported') {
-    const sheet = new Sheet('引数・戻り値・変数');
-    sheet.body.append(noteBox(
+    const sheet = new Sheet(pick('引数・戻り値・変数', 'Types & variables'));
+    sheet.body.append(noteBox(pick(
       'このアーキテクチャでは、検証できる型projectionがまだありません。' +
-      ' ARM64向けの旧推論を流用して型を作ることはしません。'));
+      ' ARM64向けの旧推論を流用して型を作ることはしません。',
+      'No verified type projection is available for this architecture yet. Legacy ARM64 heuristics are not reused here.',
+    )));
     return;
   }
   const result = route.route === 'canonical' ? { presentationProjection: { canonical: true, analysisAuthority: 'AnalysisQueryAPI' } } : null;
@@ -259,7 +266,7 @@ export async function showTypes(app, addr, ...args) {
   const sliceIndex = app.store?.get?.('sliceIndex');
   const controller = new AbortController();
   let closed = false;
-  const sheet = new Sheet('引数・戻り値・変数', {
+  const sheet = new Sheet(pick('引数・戻り値・変数', 'Types & variables'), {
     onClose: () => {
       closed = true;
       controller.abort('types-sheet-closed');
@@ -267,7 +274,7 @@ export async function showTypes(app, addr, ...args) {
   });
   const isCurrent = () => !closed && !controller.signal.aborted && sheet.root.isConnected !== false
     && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
-  const status = el('div', 'hint', '型情報を同じ解析スナップショットから確認しています…');
+  const status = el('div', 'hint', pick('型情報を同じ解析スナップショットから確認しています…', 'Checking type information from the analysis snapshot…'));
   sheet.body.append(status);
   try {
     const queried = await freshSnapshotOperation(app, (api, snapshot) =>
@@ -275,25 +282,27 @@ export async function showTypes(app, addr, ...args) {
     if (!isCurrent()) return;
     status.remove();
     if (queried?.completeness === 'unsupported' || queried?.value == null) {
-      sheet.body.append(noteBox(
+      sheet.body.append(noteBox(pick(
         `このアーキテクチャでは、検証できる型projectionがまだありません${reasonText(queried)}。` +
-        ' ARM64向けの旧推論を流用して型を作ることはしません。'));
+        ' ARM64向けの旧推論を流用して型を作ることはしません。',
+        `No verified type projection is available for this architecture yet${reasonText(queried)}. Legacy ARM64 heuristics are not reused here.`,
+      )));
       return;
     }
     const value = queried.value;
     const argsList = list();
     const functionArgs = Array.isArray(value.args) ? value.args : [];
-    if (!functionArgs.length) argsList.append(tapRow('検証できる引数型はありません', { disabled:true }));
+    if (!functionArgs.length) argsList.append(tapRow(pick('検証できる引数型はありません', 'No verified argument types'), { disabled:true }));
     for (const arg of functionArgs) {
       const type = String(arg.type ?? arg.name ?? 'unknown');
       const index = Number.isSafeInteger(arg.index) ? arg.index + 1 : '?';
       const why = Array.isArray(arg.why) ? arg.why.map((x) => x?.why ?? x).filter(Boolean).join(' / ') : '';
       argsList.append(tapRow(`${type}  a${index}`, {
-        sub:[arg.reg ? `レジスタ ${arg.reg}` : '', why].filter(Boolean).join(' · '),
+        sub:[arg.reg ? pick(`レジスタ ${arg.reg}`, `Register ${arg.reg}`) : '', why].filter(Boolean).join(' · '),
         right:confidenceMark(arg.conf ?? arg.confidence), disabled:true,
       }));
     }
-    sheet.body.append(el('div', 'sec-title', '受け取っているもの（引数）'), argsList);
+    sheet.body.append(el('div', 'sec-title', pick('受け取っているもの（引数）', 'Arguments')), argsList);
 
     if (value.ret) {
       const ret = list();
@@ -301,7 +310,7 @@ export async function showTypes(app, addr, ...args) {
         sub:Array.isArray(value.ret.why) ? value.ret.why.map((x) => x?.why ?? x).filter(Boolean).join(' / ') : '',
         right:confidenceMark(value.ret.conf ?? value.ret.confidence), disabled:true,
       }));
-      sheet.body.append(el('div', 'sec-title', '戻り値'), ret);
+      sheet.body.append(el('div', 'sec-title', pick('戻り値', 'Return value')), ret);
     }
     const locals = Array.isArray(value.locals) ? value.locals : [];
     if (locals.length) {
@@ -312,12 +321,12 @@ export async function showTypes(app, addr, ...args) {
           right:confidenceMark(local.conf ?? local.confidence), disabled:true,
         }));
       }
-      sheet.body.append(el('div', 'sec-title', 'ローカル変数'), localList);
+      sheet.body.append(el('div', 'sec-title', pick('ローカル変数', 'Local variables')), localList);
     }
-    sheet.body.append(noteBox('ここに出すのはAnalysisQueryAPIが根拠付きで返した型だけです。'));
+    sheet.body.append(noteBox(pick('ここに出すのはAnalysisQueryAPIが根拠付きで返した型だけです。', 'Only types backed by AnalysisQueryAPI evidence are shown here.')));
   } catch (error) {
     if (closed || controller.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || !isCurrent()) return;
-    status.textContent = `型情報を取得できませんでした: ${error?.message || error}`;
+    status.textContent = pick(`型情報を取得できませんでした: ${error?.message || error}`, `Could not load type information: ${error?.message || error}`);
   }
 }
 
@@ -325,18 +334,22 @@ export async function showStructRecover(app, addr, ...args) {
   install(app);
   const route = functionAnalysisUiRoute(app);
   if (route.route === 'unsupported') {
-    const sheet = new Sheet('構造体を組み立てる');
-    sheet.body.append(noteBox(
+    const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'));
+    sheet.body.append(noteBox(pick(
       'このアーキテクチャでは、構造体復元のtyped query projectionがまだ提供されていません。' +
-      ' ARM64向けの旧モデルへ変換して構造体を推測することはしません。'));
+      ' ARM64向けの旧モデルへ変換して構造体を推測することはしません。',
+      'Typed query projection for struct recovery is not yet available for this architecture. Legacy ARM64 heuristics are not reused here.',
+    )));
     return;
   }
   const result = route.route === 'canonical' ? { presentationProjection: { canonical: true, analysisAuthority: 'AnalysisQueryAPI' } } : null;
   if (!isCanonicalPresentation(result)) return base.showStructRecover(app, addr, ...args);
-  const sheet = new Sheet('構造体を組み立てる');
-  sheet.body.append(noteBox(
+  const sheet = new Sheet(pick('構造体を組み立てる', 'Recover struct layout'));
+  sheet.body.append(noteBox(pick(
     'この関数はcanonical Semantic-v2経路で解析されていますが、構造体復元のtyped query projectionはまだ提供されていません。' +
-    ' ARM64向けの旧モデルへ変換して構造体を推測することはしません。'));
+    ' ARM64向けの旧モデルへ変換して構造体を推測することはしません。',
+    'This function uses the canonical Semantic-v2 pipeline, but typed query projection for struct recovery is not yet available. Legacy ARM64 heuristics are not reused here.',
+  )));
 }
 
 export async function buildQueryCallGraph(app, center, depth, options = {}) {
@@ -400,7 +413,7 @@ export async function showCallGraphPanel(app, addr) {
     currentGraph?.dispose?.();
     currentGraph = null;
   };
-  const sheet = new Sheet('呼び出し図', {
+  const sheet = new Sheet(pick('呼び出し図', 'Call graph'), {
     size:'full',
     onClose:() => {
       closed = true;
@@ -410,14 +423,14 @@ export async function showCallGraphPanel(app, addr) {
   });
   const isCurrent = () => !closed && sheet.root.isConnected !== false
     && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
-  const status = el('div', 'hint', 'AnalysisQueryAPIから呼び出し関係を集めています…');
+  const status = el('div', 'hint', pick('AnalysisQueryAPIから呼び出し関係を集めています…', 'Collecting call relationships from AnalysisQueryAPI…'));
   const host = el('div', 'graph-host');
   sheet.body.append(status, host);
   let depth = 1;
   let drawSerial = 0;
   const chips = el('div', 'chips inline');
   for (const value of [1, 2, 3]) {
-    chips.append(button(`${value} 段`, `chip${value === 1 ? ' on' : ''}`, (event) => {
+    chips.append(button(pick(`${value} 段`, `${value} hops`), `chip${value === 1 ? ' on' : ''}`, (event) => {
       depth = value;
       for (const child of chips.children) child.classList.remove('on');
       event.currentTarget.classList.add('on');
@@ -434,11 +447,11 @@ export async function showCallGraphPanel(app, addr) {
     const controller = new AbortController();
     drawController = controller;
     const serial = ++drawSerial;
-    status.textContent = 'AnalysisQueryAPIから呼び出し関係を集めています…';
+    status.textContent = pick('AnalysisQueryAPIから呼び出し関係を集めています…', 'Collecting call relationships from AnalysisQueryAPI…');
     try {
       const graph = await buildQueryCallGraph(app, BigInt(addr), depth, { signal:controller.signal });
       if (!isCurrent() || controller.signal.aborted || serial !== drawSerial) return;
-      status.textContent = `${graph.nodes.length} 個の関数 · 箱を押すとその関数を開きます`;
+      status.textContent = pick(`${graph.nodes.length} 個の関数 · 箱を押すとその関数を開きます`, `${graph.nodes.length} functions · tap a node to open it`);
       for (const node of graph.nodes) {
         node.onTap = () => { sheet.close(); app.openFunctionReport(node.addr); };
       }
@@ -447,7 +460,7 @@ export async function showCallGraphPanel(app, addr) {
       host.replaceChildren(currentGraph);
     } catch (error) {
       if (!isCurrent() || controller.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || serial !== drawSerial) return;
-      status.textContent = `呼び出し関係を取得できませんでした: ${error?.message || error}`;
+      status.textContent = pick(`呼び出し関係を取得できませんでした: ${error?.message || error}`, `Could not load call relationships: ${error?.message || error}`);
       disposeCurrentGraph();
       host.replaceChildren();
     }

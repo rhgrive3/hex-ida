@@ -536,6 +536,7 @@ export function showStrings(app) {
   };
   for (const region of targets) addRegionChip(region);
   input.addEventListener('input', (e) => { if (e?.isComposing) return; void renderRows(); });
+  input.addEventListener('compositionend', () => { void renderRows(); });
 
   void (async () => {
     try {
