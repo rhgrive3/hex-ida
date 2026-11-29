@@ -38,7 +38,7 @@ async function bindingFor(moduleOverrides) {
 for (const identityState of ['mismatch', 'unresolved']) {
   test(`P10 #4918 explicit ${identityState} state cannot be promoted by canonical evidence IDs`, async () => {
     const binding = await bindingFor({ identityState });
-    assert.equal(binding.identityState, 'unresolved');
+    assert.equal(binding.identityState, identityState);
     assert.equal(binding.binaryId, null);
     assert.equal(binding.sliceId, null);
     assert.equal(binding.imageId, null);

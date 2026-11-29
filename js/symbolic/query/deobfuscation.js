@@ -87,7 +87,7 @@ export async function queryDeobfuscationCandidates(options={}) {
     if (submittedInputs.some(pair => typeof pair.before !== 'string' || typeof pair.after !== 'string')) {
       return result('partial', 'invalid-input-correspondence');
     }
-    options.preconditions = queryArray(preconditions, guard);
+    options = { ...options, preconditions: queryArray(preconditions, guard) };
     options.correspondence = Object.freeze({ inputs: Object.freeze(submittedInputs.map(pair => Object.freeze({ before: pair.before, after: pair.after }))) });
     options.memoryObservables = Object.freeze([]);
     options.effectObservables = Object.freeze([]);

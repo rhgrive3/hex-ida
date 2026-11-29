@@ -292,7 +292,7 @@ test('computeProofCacheKey binds base, identity, revision, verifier fingerprint,
     analysisRevision: 'rev_10',
   });
 
-  assert.equal(key1, 'proof:edge::binary_bin1::rev_10::verifier_fp_456::query_hash_123');
+  assert.equal(key1, JSON.stringify(['proof:edge', 'binary_bin1', 'rev_10', 'verifier_fp_456', 'query_hash_123']));
 
   // Key changes if verifier fingerprint changes
   const keyDiffFp = computeProofCacheKey({

@@ -221,7 +221,6 @@ function providerEligible(provider, route, role, limits) {
   const bvWidthCaps = [
     cap.maxBvWidth,
     limits?.maxBvWidth,
-    ...(role === 'narrow' ? [limits?.exhaustiveMaxBvWidth] : []),
   ].filter((value) => value != null);
   const effectiveMaxBvWidth = bvWidthCaps.length ? Math.min(...bvWidthCaps) : cap.maxBvWidth;
   if (route.analysis.maxBvWidth > effectiveMaxBvWidth) return false;
@@ -239,14 +238,15 @@ function providerEligible(provider, route, role, limits) {
     : cap.maxExprDepth;
   if (effectiveMaxExprDepth != null && route.analysis.maxDepth > effectiveMaxExprDepth) return false;
   if (role === 'narrow') {
-    const assignmentCaps = [
-      cap.maxAssignments,
-      limits?.exhaustiveMaxAssignments,
-      limits?.maxAssignments,
-    ].filter((value) => value != null);
-    const effectiveMaxAssignments = assignmentCaps.length ? Math.min(...assignmentCaps) : null;
-    if (effectiveMaxAssignments != null && route.exhaustiveDomainSize &&
-        BigInt(route.exhaustiveDomainSize) > BigInt(effectiveMaxAssignments)) return false;
+    if (cap.maxAssignments != null) {
+      const assignmentCaps = [
+        cap.maxAssignments,
+        limits?.exhaustiveMaxAssignments,
+        limits?.maxAssignments,
+      ].filter((value) => value != null);
+      const effectiveMaxAssignments = Math.min(...assignmentCaps);
+      if (route.exhaustiveDomainSize && BigInt(route.exhaustiveDomainSize) > BigInt(effectiveMaxAssignments)) return false;
+    }
   }
   return true;
 }
@@ -453,9 +453,7 @@ class TieredSolverSession extends SolverSession {
           );
           const childLimits = {
             ...limits,
-            maxBvWidth: role === 'narrow'
-              ? Math.min(limits.exhaustiveMaxBvWidth, limits.maxBvWidth, cap.maxBvWidth)
-              : Math.min(limits.maxBvWidth, cap.maxBvWidth),
+            maxBvWidth: Math.min(limits.maxBvWidth, cap.maxBvWidth),
             maxConstraints: Math.min(limits.maxConstraints, cap.maxConstraints ?? limits.maxConstraints),
             maxExprNodes: Math.min(limits.maxExprNodes, cap.maxExprNodes ?? limits.maxExprNodes),
             maxExprDepth: Math.min(limits.maxExprDepth, cap.maxExprDepth ?? limits.maxExprDepth),
@@ -569,7 +567,7 @@ export class TieredBvBackend extends SolverBackend {
     const captured = safeOptions(options, 'tiered backend options');
     const values = {};
     for (const [name, fallback] of Object.entries(DEFAULTS)) values[name] = requirePositiveSafeInteger(
-      captured[name] !== undefined ? captured[name] : fallback, name);
+      Object.hasOwn(captured, name) ? captured[name] : fallback, name);
     if (values.exhaustiveMaxBvWidth > values.maxBvWidth) throw new TypeError('exhaustiveMaxBvWidth cannot exceed maxBvWidth');
     const id = captured.id !== undefined ? captured.id : TIERED_BACKEND_ID;
     const version = captured.version !== undefined ? captured.version : TIERED_BACKEND_VERSION;

@@ -33,6 +33,7 @@ function localHarness() {
 
 function remoteHarness() {
   return Object.assign(Object.create(RemoteDebugAdapter.prototype), {
+    connected: true,
     capabilities: { writeMemory: true },
     require(name) {
       if (!this.capabilities[name]) throw new Error('capability-unavailable:' + name);
