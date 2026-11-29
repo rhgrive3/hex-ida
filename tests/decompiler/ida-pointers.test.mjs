@@ -1,0 +1,389 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { rewritePointers } from '../../js/decompiler/ida-pointers.js';
+import { idaStyleText } from '../../js/decompiler/ida-style.js';
+
+function mask(text) {
+  const lits = [];
+  let code = '';
+  let cmt = '';
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '/' && text[i + 1] === '/') {
+      cmt = text.slice(i);
+      break;
+    }
+    if (text[i] === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      const tok = end < 0 ? text.slice(i) : text.slice(i, end + 2);
+      lits.push(tok);
+      code += `__hexlit${lits.length - 1}__`;
+      i = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (text[i] === '"' || text[i] === "'") {
+      const q = text[i];
+      let j = i + 1;
+      while (j < text.length) {
+        if (text[j] === '\\') { j += 2; continue; }
+        if (text[j] === q) { j++; break; }
+        j++;
+      }
+      lits.push(text.slice(i, j));
+      code += `__hexlit${lits.length - 1}__`;
+      i = j;
+      continue;
+    }
+    code += text[i++];
+  }
+  return { code: code.trim(), lits, cmt };
+}
+
+function unmask(code, lits) {
+  return code.replace(/__hexlit(\d+)__/g, (_, n) => lits[Number(n)] ?? _);
+}
+
+function toRecs(text) {
+  return text.split('\n').map((line, i) => {
+    const indent = Math.floor((/^\s*/.exec(line)[0].replace(/\t/g, '    ').length) / 4);
+    const blank = line.trim() === '';
+    const { code, lits, cmt } = mask(line.trim());
+    return {
+      src: { row: i, text: line },
+      indent,
+      code,
+      lits,
+      cmt,
+      blank,
+      kind: i === 0 ? 'sig' : blank ? 'blank' : 'stmt',
+      removed: false,
+    };
+  });
+}
+
+function fromRecs(recs) {
+  return recs.map((r) => {
+    if (r.blank) return '';
+    const t = unmask(r.code, r.lits) + (r.cmt ? (r.code ? ' ' : '') + r.cmt : '');
+    return '    '.repeat(Math.max(0, r.indent)) + t;
+  }).join('\n');
+}
+
+function runRewrite(text) {
+  const recs = toRecs(text);
+  const out = rewritePointers(recs);
+  return out ? fromRecs(out) : null;
+}
+
+/* ── positive cases: should rewrite accurately ──────────────────────── */
+
+test('rewrites scaled _DWORD, _QWORD, _WORD, and _BYTE array indexing', () => {
+  const dwordOut = runRewrite(`int get_dw(unsigned __int64 a1, unsigned __int64 i)
+{
+    return *(_DWORD *)(a1 + 4 * i);
+}`);
+  assert.equal(dwordOut, `int get_dw(_DWORD *a1, unsigned __int64 i)
+{
+    return a1[i];
+}`);
+
+  const qwordOut = runRewrite(`unsigned __int64 get_qw(unsigned __int64 a1, unsigned __int64 i)
+{
+    return *(_QWORD *)(a1 + (i << 3));
+}`);
+  assert.equal(qwordOut, `unsigned __int64 get_qw(_QWORD *a1, unsigned __int64 i)
+{
+    return a1[i];
+}`);
+
+  const wordOut = runRewrite(`int get_w(unsigned __int64 a1, int i)
+{
+    return *(_WORD *)(a1 + i * 2);
+}`);
+  assert.equal(wordOut, `int get_w(_WORD *a1, int i)
+{
+    return a1[i];
+}`);
+
+  const byteOut = runRewrite(`int get_b(unsigned __int64 a1, unsigned __int64 i)
+{
+    return *(_BYTE *)(i + a1);
+}`);
+  assert.equal(byteOut, `int get_b(_BYTE *a1, unsigned __int64 i)
+{
+    return a1[i];
+}`);
+});
+
+test('rewrites constant offsets, negative offsets, and combined scaled + constant offsets', () => {
+  const out = runRewrite(`int sum_elems(unsigned __int64 a1, unsigned __int64 i)
+{
+    return *(_DWORD *)a1 + *(_DWORD *)(a1 + 4) + *(_DWORD *)(a1 - 8) + *(_DWORD *)(a1 + 4 * i + 12);
+}`);
+  assert.equal(out, `int sum_elems(_DWORD *a1, unsigned __int64 i)
+{
+    return *a1 + a1[1] + a1[-2] + a1[i + 3];
+}`);
+});
+
+test('propagates pointer type across local copies, end-pointer bounds, and loop steps', () => {
+  const out = runRewrite(`int sum_struct(unsigned __int64 a1)
+{
+    unsigned __int64 v1; // x0
+    unsigned __int64 v2; // x1
+    unsigned int v3; // w2
+    unsigned __int64 v4; // x3
+
+    v2 = a1;
+    v4 = a1 + 0x80;
+    v3 = 0;
+    do
+    {
+        v1 = *(_QWORD *)v2;
+        v2 += 8;
+        v3 += v1;
+    }
+    while ( v2 != v4 );
+    return v3;
+}`);
+  assert.equal(out, `int sum_struct(_QWORD *a1)
+{
+    unsigned __int64 v1; // x0
+    _QWORD *v2; // x1
+    unsigned int v3; // w2
+    _QWORD *v4; // x3
+
+    v2 = a1;
+    v4 = a1 + 16;
+    v3 = 0;
+    do
+    {
+        v1 = *v2;
+        ++v2;
+        v3 += v1;
+    }
+    while ( v2 != v4 );
+    return v3;
+}`);
+});
+
+test('propagates scaled end-pointer arithmetic without double-scaling', () => {
+  const out = runRewrite(`int sum_vec(unsigned __int64 a1, unsigned int a2)
+{
+    unsigned __int64 v1;
+    unsigned __int64 v2;
+    unsigned __int64 v3;
+    unsigned int v4;
+    unsigned __int64 v5;
+
+    if ( (int)a2 <= 0 )
+        return 0;
+    v2 = a2 - 1;
+    v3 = a1;
+    v5 = a1 + 4 + ((unsigned __int64)(unsigned int)v2 << 2);
+    v4 = 0;
+    do
+    {
+        v1 = *(_DWORD *)v3;
+        v3 += 4;
+        v4 += v1;
+    }
+    while ( v3 != v5 );
+    return v4;
+}`);
+  assert.match(out, /^int sum_vec\(_DWORD \*a1, unsigned int a2\)$/m);
+  assert.match(out, /_DWORD \*v3;/);
+  assert.match(out, /_DWORD \*v5;/);
+  assert.match(out, /v5 = a1 \+ \(unsigned int\)v2 \+ 1;/);
+  assert.match(out, /v1 = \*v3;/);
+  assert.match(out, /\+\+v3;/);
+});
+
+test('scales pointer casts once and never double-divides offsets', () => {
+  const out = runRewrite(`int vec_sum(unsigned __int64 a1, int a2)
+{
+    _OWORD *v1;
+    unsigned int v6;
+    _DWORD *v7;
+
+    v1 = (_OWORD *)(a1 + 16);
+    v7 = (_DWORD *)(a1 + ((unsigned __int64)v6 << 2));
+    return *v7 + (int)*v1;
+}`);
+  assert.match(out, /^int vec_sum\(_DWORD \*a1, int a2\)$/m);
+  assert.match(out, /v1 = \(_OWORD \*\)\(a1 \+ 4\);/, '16 bytes / 4 = 4 elements (not 1)');
+  assert.match(out, /v7 = a1 \+ v6;/);
+});
+
+test('promotes libc pointer arguments (strlen, strcmp, free, memmove, qsort)', () => {
+  const strOut = runRewrite(`unsigned __int64 my_len(unsigned __int64 a1, unsigned __int64 a2)
+{
+    if ( strcmp((const char *)a1, (const char *)a2) == 0 )
+        return strlen((const char *)a1);
+    return 0;
+}`);
+  assert.match(strOut, /^unsigned __int64 my_len\(char \*a1, char \*a2\)$/m);
+  assert.match(strOut, /strcmp\(a1, a2\)/);
+  assert.match(strOut, /strlen\(a1\)/);
+
+  const freeOut = runRewrite(`void drop_buf(unsigned __int64 a1)
+{
+    if ( a1 != 0 )
+        free((void *)a1);
+}`);
+  assert.equal(freeOut, `void drop_buf(void *a1)
+{
+    if ( a1 != 0 )
+        free(a1);
+}`);
+
+  const memmoveOut = runRewrite(`int shift_left(unsigned __int64 a1, unsigned __int64 a2)
+{
+    if ( a1 == 0 || a2 < 2 )
+        return -1;
+    memmove((void *)(a1 + 1), (const void *)a1, a2 - 1);
+    return *(_BYTE *)(a1 + 1);
+}`);
+  assert.match(memmoveOut, /^int shift_left\(_BYTE \*a1, unsigned __int64 a2\)$/m);
+  assert.match(memmoveOut, /memmove\(a1 \+ 1, a1, a2 - 1\);/);
+  assert.match(memmoveOut, /return a1\[1\];/);
+});
+
+test('promotes return type when function returns promoted pointer or 0', () => {
+  const out = runRewrite(`unsigned __int64 find_pos(unsigned __int64 a1, unsigned __int64 i)
+{
+    if ( a1 == 0 )
+        return 0;
+    if ( *(_DWORD *)(a1 + 4 * i) != 0 )
+        return a1;
+    return 0;
+}`);
+  assert.match(out, /^_DWORD \*find_pos\(_DWORD \*a1, unsigned __int64 i\)$/m);
+  assert.match(out, /a1\[i\] != 0/);
+});
+
+test('works cleanly on idaStyleText output records and preserves record metadata', () => {
+  const raw = `int sum_indexed(uint64 a1, uint64 a2)
+{
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x2 = 0;
+    uint64 x3 = 0;
+    while (x2 < x1) {
+        x3 = (uint32_t)x3 + *(uint32_t *)(uintptr_t)(x0 + x2 * 4);
+        x2 = x2 + 1;
+    }
+    return (int32_t)x3;
+}`;
+  const styled = idaStyleText(raw).code;
+  const recs = toRecs(styled);
+  const origSig = recs[0].code;
+  const rewritten = rewritePointers(recs);
+  assert.ok(rewritten, 'rewritePointers should improve indexed access missed by idaStyleText');
+  assert.equal(recs[0].code, origSig, 'input records must not be mutated');
+  const out = fromRecs(rewritten);
+  assert.match(out, /^int sum_indexed\(_DWORD \*a1, unsigned __int64 a2\)$/m);
+  assert.match(out, /a1\[v\d+\]/);
+  assert.equal(rewritten[0].src.row, 0, 'record metadata is preserved');
+});
+
+/* ── negative cases: MUST NOT rewrite (bail with null) ──────────────── */
+
+test('bails on unaligned offset like a1 + 3 for _DWORD deref', () => {
+  const out = runRewrite(`int unaligned(unsigned __int64 a1)
+{
+    return *(_DWORD *)(a1 + 3);
+}`);
+  assert.equal(out, null);
+});
+
+test('bails on unaligned step like a1 += 3 for _DWORD pointer', () => {
+  const out = runRewrite(`int bad_step(unsigned __int64 a1)
+{
+    int s = *(_DWORD *)a1;
+    a1 += 3;
+    return s + *(_DWORD *)a1;
+}`);
+  assert.equal(out, null);
+});
+
+test('bails on unscaled dynamic offset for _DWORD deref', () => {
+  const out = runRewrite(`int unscaled(unsigned __int64 a1, unsigned __int64 off)
+{
+    return *(_DWORD *)(a1 + off);
+}`);
+  assert.equal(out, null);
+});
+
+test('bails on mixed-size accesses with unaligned offsets', () => {
+  const out = runRewrite(`int mixed(unsigned __int64 a1)
+{
+    return *(_DWORD *)(a1 + 4) + *(_WORD *)(a1 + 5);
+}`);
+  assert.equal(out, null);
+});
+
+test('bails when argument is also used in integer arithmetic or bitwise ops', () => {
+  const arith = runRewrite(`int arith_mix(unsigned __int64 a1)
+{
+    return *(_DWORD *)a1 + (int)a1;
+}`);
+  assert.equal(arith, null);
+
+  const bitop = runRewrite(`int bit_mix(unsigned __int64 a1)
+{
+    if ( (a1 & 7) != 0 )
+        return 0;
+    return *(_DWORD *)a1;
+}`);
+  assert.equal(bitop, null);
+
+  const rawAdd = runRewrite(`unsigned __int64 raw_add(unsigned __int64 a1, unsigned __int64 a2)
+{
+    return a1 + a2;
+}`);
+  assert.equal(rawAdd, null);
+});
+
+test('bails on pointer subtraction a2 - a1 that would change byte delta to element delta', () => {
+  const out = runRewrite(`unsigned __int64 byte_diff(unsigned __int64 a1, unsigned __int64 a2)
+{
+    int x = *(_DWORD *)a1 + *(_DWORD *)a2;
+    return (a2 - a1) + x;
+}`);
+  assert.equal(out, null);
+});
+
+test('bails when 32-bit unsigned index shift could wrap before 64-bit addition', () => {
+  const out = runRewrite(`int u32_shift_wrap(unsigned __int64 a1, unsigned int i)
+{
+    return *(_DWORD *)(a1 + (i << 2));
+}`);
+  assert.equal(out, null);
+});
+
+test('bails when a copied alias is used as an integer (disqualification propagation)', () => {
+  const out = runRewrite(`int alias_int(unsigned __int64 a1)
+{
+    unsigned __int64 v1;
+    v1 = a1;
+    return *(_DWORD *)a1 + (int)v1;
+}`);
+  assert.equal(out, null);
+});
+
+test('bails on address-taken local variable and malformed or empty inputs', () => {
+  const addrTaken = runRewrite(`int addr_taken(unsigned __int64 a1)
+{
+    unsigned __int64 v1;
+    v1 = a1;
+    escape(&v1);
+    return *(_DWORD *)v1;
+}`);
+  assert.equal(addrTaken, null);
+
+  assert.equal(rewritePointers(null), null);
+  assert.equal(rewritePointers([]), null);
+  assert.equal(rewritePointers(toRecs('int x = 1;')), null);
+});
