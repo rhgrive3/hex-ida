@@ -19,9 +19,9 @@ const IDENT_RE = /(?<![0-9A-Za-z_.])(?<!->)[A-Za-z_][A-Za-z0-9_]*/g;
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
 
-export function splitWebs(recs, { candidates, bodyIndent, nameTaken }) {
+export function splitWebs(recs, { candidates, bodyIndent, nameTaken, isDecl = null }) {
   try {
-    return run(recs, candidates, bodyIndent, nameTaken);
+    return run(recs, candidates, bodyIndent, nameTaken, isDecl);
   } catch (e) {
     if (e instanceof Bail) return null;
     throw e;
@@ -30,7 +30,7 @@ export function splitWebs(recs, { candidates, bodyIndent, nameTaken }) {
 
 const identsIn = (code) => [...code.matchAll(IDENT_RE)].map((m) => ({ name: m[0], at: m.index }));
 
-function run(recs, candidates, bodyIndent, nameTaken) {
+function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   if (!candidates.size) return null;
   const rs = recs.filter((r) => !r.blank && !r.removed);
   if (rs.some((r) => /^[A-Za-z_]\w*:$|^goto\b|\bswitch\s*\(|^case\b|^default\s*:|^for\s*\(/.test(r.code))) return null;
@@ -178,7 +178,8 @@ function run(recs, candidates, bodyIndent, nameTaken) {
     return { entry, open };
   };
   // declarations sit at the top; statements follow
-  const first = rs.findIndex((r) => !(r.kind === 'decl' && r.indent === bodyIndent));
+  const declOnly = (r) => (isDeclRec ? isDeclRec(r) : r.kind === 'decl') && r.indent === bodyIndent;
+  const first = rs.findIndex((r) => !declOnly(r));
   const top = build(first < 0 ? rs.length : first, rs.length, bodyIndent);
   ENTRY.succ.push(top.entry ?? EXIT);
   for (const o of top.open) o.succ.push(EXIT);

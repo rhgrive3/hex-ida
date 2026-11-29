@@ -1918,6 +1918,7 @@ function idaStyleCore(lines, options) {
     const taken = new Set();
     for (const r of live()) for (const id of identsOf(r.code)) taken.add(id);
     const split = splitWebs(live(), {
+      isDecl: (r) => declRecs.has(r),
       candidates,
       bodyIndent,
       nameTaken: (n) => taken.has(n) || decls.has(n) || sig.params.has(n),
@@ -2371,6 +2372,77 @@ function idaStyleCore(lines, options) {
  *  - `sub_10610` helpers get their symbol name (`push`) when the binary has one;
  *  - a helper parameter that became a pointer gets a matching cast at calls.
  */
+// Standard POSIX / C argument counts. When the decompiler did not know a callee it
+// passes every live argument register (`fork(x0, x1)`); a real `fork` takes none.
+const POSIX_ARITY = new Map(Object.entries({
+  fork: 0, vfork: 0, getpid: 0, getppid: 0, getuid: 0, geteuid: 0, getgid: 0, getegid: 0, setsid: 0, pause: 0,
+  sched_yield: 0, pthread_self: 0, __errno_location: 0, clock: 0, abort: 0, getchar: 0, rand: 0,
+  unlink: 1, rmdir: 1, chdir: 1, close: 1, dup: 1, pipe: 1, alarm: 1, sleep: 1, usleep: 1, raise: 1, wait: 1,
+  sysconf: 1, shmdt: 1, rewind: 1, time: 1, pthread_exit: 1, pthread_mutex_lock: 1, pthread_mutex_unlock: 1,
+  pthread_mutex_trylock: 1, pthread_mutex_destroy: 1, pthread_cond_signal: 1, pthread_cond_broadcast: 1,
+  pthread_cond_destroy: 1, pthread_detach: 1, pthread_attr_init: 1, pthread_attr_destroy: 1, pthread_cancel: 1,
+  pthread_rwlock_rdlock: 1, pthread_rwlock_wrlock: 1, pthread_rwlock_unlock: 1, pthread_rwlock_destroy: 1,
+  pthread_spin_lock: 1, pthread_spin_unlock: 1, pthread_spin_destroy: 1, pthread_key_delete: 1, pthread_getspecific: 1,
+  sem_wait: 1, sem_post: 1, sem_destroy: 1, sem_trywait: 1, closedir: 1, opendir: 1, readdir: 1, umask: 1,
+  _setjmp: 1, setjmp: 1, pipe2: 2, shutdown: 2,
+  kill: 2, signal: 2, dup2: 2, listen: 2, munmap: 2, ftok: 2, pthread_join: 2, pthread_mutex_init: 2,
+  pthread_cond_wait: 2, pthread_cond_init: 2, pthread_rwlock_init: 2, pthread_key_create: 2, pthread_setspecific: 2,
+  pthread_spin_init: 2, pthread_once: 2, nanosleep: 2, gettimeofday: 2, clock_gettime: 2, mkdir: 2, access: 2,
+  stat: 2, fstat: 2, lstat: 2, getcwd: 2, execv: 2, execvp: 2, symlink: 2, link: 2, truncate: 2,
+  ftruncate: 2, getrlimit: 2, setrlimit: 2, msgget: 2, mlock: 2, munlock: 2, sigemptyset: 1, sigfillset: 1,
+  sigaddset: 2, sigdelset: 2,
+  waitpid: 3, socket: 3, bind: 3, connect: 3, accept: 3, shmget: 3, shmat: 3, shmctl: 3, mprotect: 3,
+  semget: 3, setitimer: 3, sigaction: 3, sigprocmask: 3, pthread_sigmask: 3, execve: 3, poll: 3, madvise: 3,
+  msync: 3, posix_memalign: 3, readlink: 3, chown: 3, fchown: 3, sem_init: 3, pthread_cond_timedwait: 3,
+  send: 4, recv: 4, pthread_create: 4, msgsnd: 4, socketpair: 4, pthread_attr_setstacksize: 2,
+  setsockopt: 5, getsockopt: 5, select: 5, msgrcv: 5, mmap: 6, sendto: 6, recvfrom: 6,
+}));
+
+/** `fork(x0, x1)` -> `fork()`, with the unit's own declaration of fork changed to match. */
+function fixPosixArity(recs) {
+  const protos = new Map();
+  for (const r of recs) {
+    const m = /^extern\s+uint64\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\);$/.exec(r.code);
+    if (m && POSIX_ARITY.has(m[1])) protos.set(m[1], { r, params: m[2].trim() === 'void' || m[2].trim() === '' ? [] : splitTop(m[2], ',').map((x) => x.trim()) });
+  }
+  let touched = false;
+  for (const [name, arity] of POSIX_ARITY) {
+    const proto = protos.get(name);
+    if (proto && proto.params.length <= arity) continue;
+    // every call must drop only arguments that do nothing
+    const calls = [];
+    let ok = true;
+    for (const r of recs) {
+      if (r === proto?.r || r.blank) continue;
+      for (let from = 0; ;) {
+        const at = r.code.indexOf(`${name}(`, from);
+        if (at < 0) break;
+        from = at + 1;
+        if (at > 0 && /[A-Za-z0-9_.>]/.test(r.code[at - 1])) continue;
+        const open = at + name.length;
+        const close = matchParen(r.code, open);
+        if (close < 0) { ok = false; break; }
+        const inner = r.code.slice(open + 1, close).trim();
+        const args = inner ? splitTop(inner, ',') : [];
+        if (args.length <= arity) continue;
+        if (!args.slice(arity).every((a) => isPureExpr(a.trim()) && !/[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(a.replace(/\((?:const\s+)?(?:unsigned\s+)?[A-Za-z_][\w\s]*\**\)/g, '')))) { ok = false; break; }
+        calls.push({ r, open, close, args });
+      }
+      if (!ok) break;
+    }
+    if (!ok || (!proto && !calls.length)) continue;
+    // right to left inside each line keeps the earlier positions valid
+    calls.sort((a, b) => b.open - a.open);
+    for (const c of calls) {
+      const kept = c.args.slice(0, arity).map((a, k) => (k ? ' ' : '') + a.trim()).join(',');
+      c.r.code = c.r.code.slice(0, c.open + 1) + kept + c.r.code.slice(c.close);
+    }
+    if (proto) proto.r.code = `extern uint64 ${name}(${arity ? proto.params.slice(0, arity).join(', ') : 'void'});`;
+    touched = true;
+  }
+  return touched;
+}
+
 function finishTranslationUnit(lines, options) {
   const recs = lines.map(recFromLine);
   const used = new Set();
@@ -2473,6 +2545,12 @@ export function idaStyleLines(lines, options = {}) {
   try {
     // A translation unit may hold helper functions before the one asked for:
     // each function is rewritten on its own, never as one body.
+    // standard POSIX calls get their real argument count first (`fork(x0, x1)` -> `fork()`)
+    {
+      const usesObj = lines.some((x) => x !== null && typeof x === 'object');
+      const all = lines.map(recFromLine);
+      if (fixPosixArity(all)) lines = all.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
+    }
     const { chunks, tail } = functionChunks(lines);
     if (!chunks.length) return { lines: lines.slice(), applied: false };
     // the unit's globals: `#define global_1A2F (__hex_global_1A2F_buf[0])` is one byte

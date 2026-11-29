@@ -660,7 +660,8 @@ int reuse(uint64 a1)
   const handle = /(v\d+) = open_it\(a1\);/.exec(out)?.[1];
   assert.ok(handle, out);
   assert.match(out, new RegExp(String.raw`count_it\(${handle}\)`));
-  assert.match(out, new RegExp(String.raw`unsigned __int64 ${handle}; // x19`));
+  assert.match(out, new RegExp(String.raw`unsigned __int64 ${handle}; // x`));
+  assert.notEqual(handle, /(v\d+) = \(unsigned int\)\(count_it/.exec(out)?.[1]);
 });
 
 test('a size argument of a library call is never read as a string', () => {
@@ -673,4 +674,41 @@ uint64 alloc(void)
 }`, { stringAt: (a) => (String(a).includes('320') ? 't\\t' : null) }).code;
   assert.match(out, /malloc\((?:\(size_t\))?0x320\)/);
   assert.doesNotMatch(out, /"t/);
+});
+
+test('a standard POSIX call gets its real argument count, with its declaration', () => {
+  const src = `${SM_PRELUDE}extern uint64 fork(uint64, uint64);
+extern uint64 unlink(uint64, uint64, uint64);
+int spawn(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x1 = 2;
+    uint64 x2 = 0;
+    x0 = unlink(x0, x1, x2);
+    x0 = fork(x0, x1);
+    return (int32_t)x0;
+}`;
+  const full = idaStyleText(src, { hideCompilePrelude: false }).code;
+  assert.match(full, /extern uint64 fork\(void\);/);
+  assert.match(full, /extern uint64 unlink\(uint64\);/);
+  assert.match(body(src), /unlink\(a1\);[\s\S]*return (?:\(int\))?fork\(\);/);
+});
+
+test('a local that only holds a FILE pointer is a FILE pointer', () => {
+  const out = body(`${SM_PRELUDE}#include <stdio.h>
+int first(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x19 = 0;
+    x0 = (uint64)(uintptr_t)fopen((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x0);
+    if (x0 == 0) {
+        return -1;
+    }
+    x19 = x0;
+    x0 = (uint64)(int64_t)fgetc((FILE *)(uintptr_t)x19);
+    fclose((FILE *)(uintptr_t)x19);
+    return (int32_t)x0;
+}`);
+  assert.match(out, /FILE \*v\d+; \/\/ x/);
+  assert.match(out, /fclose\(v\d+\);/);
 });

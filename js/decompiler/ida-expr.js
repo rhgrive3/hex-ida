@@ -121,9 +121,18 @@ function parseExpr(text, isVar) {
     // `(` type-name `)`
     let j = i + 1;
     let words = 0;
-    while (toks[j]?.t === 'id' && (TYPE_TOKENS.has(toks[j].v) || (/_t$|^_[A-Z]+WORD$|^_BOOL\d$/.test(toks[j].v) && !isVar(toks[j].v)) || (toks[j - 1]?.v === 'struct'))) { j++; words++; }
-    if (!words) return -1;
-    while (toks[j]?.t === 'op' && toks[j].v === '*') j++;
+    let plain = 0; // other names: a type only when a `*` follows (`(FILE *)`)
+    while (toks[j]?.t === 'id' && !isVar(toks[j].v)) {
+      const v = toks[j].v;
+      if (TYPE_TOKENS.has(v) || /_t$|^_[A-Z]+WORD$|^_BOOL\d$/.test(v) || toks[j - 1]?.v === 'struct') words++;
+      else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(v) && !/^__hexlit\d+__$/.test(v)) plain++;
+      else break;
+      j++;
+    }
+    if (!words && !plain) return -1;
+    let stars = 0;
+    while (toks[j]?.t === 'op' && toks[j].v === '*') { j++; stars++; }
+    if (plain && (!stars || plain + words > 3)) return -1;
     return toks[j]?.t === 'op' && toks[j].v === ')' ? j : -1;
   };
   const primary = () => {
@@ -334,6 +343,12 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
   const vars = new Map();
   for (const [name, t] of params) vars.set(name, { name, type: parseType(t), param: true, rec: null });
   const declOf = new Map();
+  const arrays = new Map();
+  for (const r of recs) {
+    // `unsigned __int8 stack_buf[40] = {0};`: in an expression the array is a pointer
+    const am = /^((?:unsigned |signed )?[A-Za-z_][A-Za-z0-9_ ]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\[\d+\](?:\s*=\s*\{[^}]*\})?;$/.exec(r.code ?? '');
+    if (am && r.kind === 'decl') arrays.set(am[2], { k: 'ptr', to: am[1].trim() });
+  }
   for (const r of declRecs) {
     const m = DECL_RE.exec(r.code);
     if (!m || m[4]) continue;
@@ -373,7 +388,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       case 'fnum': return { k: 'float', w: /[fF]$/.test(n.text) ? 32 : 64 };
       case 'id': {
         if (/^__hexlit\d+__$/.test(n.name)) return { k: 'ptr', to: 'char' };
-        return env.get(n.name) ?? (globalTypes?.get(n.name) ? parseType(globalTypes.get(n.name)) : UNKNOWN);
+        return env.get(n.name) ?? arrays.get(n.name) ?? (globalTypes?.get(n.name) ? parseType(globalTypes.get(n.name)) : UNKNOWN);
       }
       case 'cast': return parseType(n.type);
       case 'un': {
@@ -818,6 +833,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         if (callee && !callee.variadic && Array.isArray(callee.paramTypes) && callee.paramTypes.length === args.length) {
           args.forEach((a, k) => {
             const pt = callee.paramTypes[k];
+            if (a.k === 'cast' && pt === 'ptr' && parseType(a.type).k === 'ptr' && a.e.k === 'num' && /^0[uUlL]*$/.test(a.e.text)) { args[k] = a.e; return; }
             if (a.k !== 'cast' || !(pt === 'int' || pt === 'size')) return;
             const t = parseType(a.type);
             const et = typeOf(a.e, env);
@@ -899,8 +915,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (v.param) {
       sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)[^,()]*?\b${name}\s*(?=[,)])`), ptrText.has(name) ? `$1${spelled}${name}` : `$1${spelled} ${name}`);
     } else {
-      v.rec.code = v.rec.code.replace(/^.*?(?=\b[A-Za-z_][A-Za-z0-9_]*(?:\s*=.*)?;$)/, `${spelled} `);
-      if (/^\/\/ x\d+$/.test(v.rec.cmt ?? '')) v.rec.cmt = v.rec.cmt.replace('// x', '// w');
+      v.rec.code = v.rec.code.replace(/^.*?(?=\b[A-Za-z_][A-Za-z0-9_]*(?:\s*=.*)?;$)/, ptrText.has(name) ? spelled : `${spelled} `);
+      if (!ptrText.has(name) && /^\/\/ x\d+$/.test(v.rec.cmt ?? '')) v.rec.cmt = v.rec.cmt.replace('// x', '// w');
       changed++;
     }
   }
