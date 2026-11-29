@@ -1,0 +1,1794 @@
+/*
+ * Standalone pointer retyping and array indexing pass for IDA-style pseudocode.
+ *
+ * Contract:
+ *   export function rewritePointers(recs, options = {})
+ *   - Input:  array of function records `{ src, indent, code, lits, cmt, blank, kind, removed }`
+ *             starting at the function signature followed by `{ ... }`.
+ *   - Output: new record array when at least one meaning-preserving rewrite is applied,
+ *             or `null` when unchanged or when the function shape is unrecognised.
+ *
+ * Independent of `ida-expr.js` and `ida-style.js`.
+ */
+
+const ELEM_SIZE = new Map([
+  ['_BYTE', 1], ['char', 1], ['signed char', 1], ['unsigned char', 1],
+  ['__int8', 1], ['unsigned __int8', 1], ['int8_t', 1], ['uint8_t', 1], ['uint8', 1],
+  ['_WORD', 2], ['short', 2], ['unsigned short', 2],
+  ['__int16', 2], ['unsigned __int16', 2], ['int16_t', 2], ['uint16_t', 2], ['uint16', 2],
+  ['_DWORD', 4], ['int', 4], ['unsigned int', 4],
+  ['__int32', 4], ['unsigned __int32', 4], ['int32_t', 4], ['uint32_t', 4], ['uint32', 4],
+  ['float', 4],
+  ['_QWORD', 8], ['__int64', 8], ['unsigned __int64', 8],
+  ['int64_t', 8], ['uint64_t', 8], ['uint64', 8],
+  ['long', 8], ['unsigned long', 8], ['long long', 8], ['unsigned long long', 8],
+  ['double', 8], ['size_t', 8], ['uintptr_t', 8],
+  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16],
+]);
+
+const INT64_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t)$/;
+const SIGNED32_TYPE_RE = /^(?:int|int32_t|int32|__int32)$/;
+const UNSIGNED32_TYPE_RE = /^(?:unsigned\s+int|uint32_t|uint32|unsigned\s+__int32)$/;
+const INT_RET_RE = /^(?:(?:unsigned|signed)\s+)?(?:__int(?:8|16|32|64)|int|char|short|long(?:\s+long)?|uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)_t|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD)$/;
+
+const DEREF_TYPE_SRC = String.raw`(?:const\s+)?(?:unsigned\s+__int(?:8|16|32|64|128)|signed\s+char|unsigned\s+(?:char|short|int|long(?:\s+long)?)|long\s+long|__int(?:8|16|32|64|128)|uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)_t|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|long|float|double)`;
+const CAST_PTR_TYPE_SRC = String.raw`(?:const\s+)?(?:void|${DEREF_TYPE_SRC})`;
+
+const KEYWORDS = new Set([
+  'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'return',
+  'break', 'continue', 'goto', 'sizeof', 'typedef', 'struct', 'union', 'enum',
+]);
+
+// Known libc functions with pointer parameters:
+// kind: 'char' (const char* / char*), 'void' (void*), 'cvoid' (const void*)
+const LIBC_PTR_ARGS = new Map([
+  ['strlen', { 0: 'char' }],
+  ['strcmp', { 0: 'char', 1: 'char' }],
+  ['strncmp', { 0: 'char', 1: 'char' }],
+  ['strcasecmp', { 0: 'char', 1: 'char' }],
+  ['strncasecmp', { 0: 'char', 1: 'char' }],
+  ['strcpy', { 0: 'char', 1: 'char' }],
+  ['strncpy', { 0: 'char', 1: 'char' }],
+  ['strcat', { 0: 'char', 1: 'char' }],
+  ['strncat', { 0: 'char', 1: 'char' }],
+  ['strchr', { 0: 'char' }],
+  ['strrchr', { 0: 'char' }],
+  ['strstr', { 0: 'char', 1: 'char' }],
+  ['strdup', { 0: 'char' }],
+  ['strndup', { 0: 'char' }],
+  ['strspn', { 0: 'char', 1: 'char' }],
+  ['strcspn', { 0: 'char', 1: 'char' }],
+  ['strpbrk', { 0: 'char', 1: 'char' }],
+  ['strtok', { 0: 'char', 1: 'char' }],
+  ['puts', { 0: 'char' }],
+  ['atoi', { 0: 'char' }],
+  ['atol', { 0: 'char' }],
+  ['atoll', { 0: 'char' }],
+  ['atof', { 0: 'char' }],
+  ['strtol', { 0: 'char' }],
+  ['strtoul', { 0: 'char' }],
+  ['strtoll', { 0: 'char' }],
+  ['strtoull', { 0: 'char' }],
+  ['strtod', { 0: 'char' }],
+  ['free', { 0: 'void' }],
+  ['memcpy', { 0: 'void', 1: 'cvoid' }],
+  ['memmove', { 0: 'void', 1: 'cvoid' }],
+  ['memset', { 0: 'void' }],
+  ['memcmp', { 0: 'cvoid', 1: 'cvoid' }],
+  ['memchr', { 0: 'cvoid' }],
+  ['realloc', { 0: 'void' }],
+  ['qsort', { 0: 'void' }],
+  ['bsearch', { 0: 'cvoid', 1: 'cvoid' }],
+  ['fread', { 0: 'void' }],
+  ['fwrite', { 0: 'cvoid' }],
+]);
+
+const ALLOC_FUNCS = new Set(['malloc', 'calloc', 'realloc', 'aligned_alloc']);
+
+/* ── string & syntax helpers ────────────────────────────────────────── */
+
+function isIdentChar(ch) {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+}
+
+function normType(t) {
+  return String(t).replace(/\s+/g, ' ').replace(/\s*\*\s*/g, ' *').trim();
+}
+
+function elemType(t) {
+  return String(t).replace(/^const\s+/, '').replace(/\s+/g, ' ').trim();
+}
+
+function sameElemType(a, b) {
+  return elemType(a) === elemType(b);
+}
+
+function matchParen(s, open) {
+  let depth = 0;
+  let quote = null;
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function splitTop(s, sep) {
+  const out = [];
+  let depth = 0;
+  let start = 0;
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth === 0 && c === sep) {
+      out.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(s.slice(start));
+  return out;
+}
+
+function stripOuterParens(s) {
+  let t = s.trim();
+  while (t.startsWith('(') && matchParen(t, 0) === t.length - 1) {
+    t = t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function parseIntLiteral(s) {
+  const m = /^(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.exec(s.trim());
+  if (!m) return null;
+  try {
+    return BigInt(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+function findIdentPositions(code, name) {
+  const out = [];
+  let quote = null;
+  const len = name.length;
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (code.startsWith(name, i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + len])) {
+      // Do not treat struct member names `.name` or `->name` as variable references.
+      let p = i - 1;
+      while (p >= 0 && code[p] === ' ') p--;
+      if (p >= 0 && (code[p] === '.' || (code[p] === '>' && code[p - 1] === '-'))) continue;
+      out.push(i);
+      i += len - 1;
+    }
+  }
+  return out;
+}
+
+function containsIdent(code, name) {
+  return findIdentPositions(code, name).length > 0;
+}
+
+function isSimpleAtom(s) {
+  return /^(?:[A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*)$/.test(s.trim());
+}
+
+function isUnaryExpr(s) {
+  const t = s.trim();
+  if (!t) return false;
+  if (isSimpleAtom(t)) return true;
+  if (t.startsWith('(')) {
+    const close = matchParen(t, 0);
+    if (close === t.length - 1) return true;
+    // Cast expression `(type)unary`
+    const inner = t.slice(1, close).trim();
+    if (/^[A-Za-z_][\w\s*]*$/.test(inner)) return isUnaryExpr(t.slice(close + 1));
+    return false;
+  }
+  if (/^(?:\*|&|!|~|\+\+|--|-|\+)/.test(t)) return isUnaryExpr(t.replace(/^(?:\+\+|--|[*&!~+-])\s*/, ''));
+  // Call or subscript or member access
+  const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(t);
+  if (m) {
+    let i = m[0].length;
+    while (i < t.length) {
+      if (t[i] === '(' || t[i] === '[') {
+        const openCh = t[i];
+        const closeCh = openCh === '(' ? ')' : ']';
+        let d = 0;
+        let q = null;
+        let j = i;
+        for (; j < t.length; j++) {
+          const c = t[j];
+          if (q) { if (c === '\\') { j++; continue; } if (c === q) q = null; continue; }
+          if (c === '"' || c === "'") { q = c; continue; }
+          if (c === openCh) d++;
+          else if (c === closeCh && --d === 0) break;
+        }
+        if (j >= t.length) return false;
+        i = j + 1;
+      } else if (t[i] === '.' || t.startsWith('->', i)) {
+        i += t[i] === '.' ? 1 : 2;
+        const f = /^[A-Za-z_][A-Za-z0-9_]*/.exec(t.slice(i));
+        if (!f) return false;
+        i += f[0].length;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+/* ── signature & declaration parsing ────────────────────────────────── */
+
+function findFunctionSpan(recs) {
+  let sigIdx = -1;
+  for (let i = 0; i < recs.length - 1; i++) {
+    const r = recs[i];
+    if (!r || r.removed || r.blank) continue;
+    const code = r.code ?? '';
+    const isSig = r.kind === 'sig'
+      || (/^[A-Za-z_][\w\s*:<>,~]*\b[A-Za-z_][\w:~<>]*\s*\(.*\)$/.test(code)
+          && !KEYWORDS.has(code.split(/[\s(]/)[0])
+          && !code.endsWith(';'));
+    if (!isSig) continue;
+    let j = i + 1;
+    while (j < recs.length && (recs[j].removed || recs[j].blank)) j++;
+    if (j < recs.length && recs[j].code === '{') {
+      sigIdx = i;
+      break;
+    }
+    if (r.kind === 'sig') return null;
+  }
+  if (sigIdx < 0) return null;
+  let openIdx = sigIdx + 1;
+  while (openIdx < recs.length && (recs[openIdx].removed || recs[openIdx].blank)) openIdx++;
+  if (openIdx >= recs.length || recs[openIdx].code !== '{') return null;
+
+  let closeIdx = -1;
+  for (let i = recs.length - 1; i > openIdx; i--) {
+    const r = recs[i];
+    if (!r || r.removed || r.blank) continue;
+    if (r.code === '}') { closeIdx = i; break; }
+  }
+  if (closeIdx < 0) return null;
+  return { sigIdx, openIdx, closeIdx };
+}
+
+function parseSignature(code) {
+  const close = code.lastIndexOf(')');
+  if (close < 0) return null;
+  // Find matching '(' for the parameter list (walking backward)
+  let depth = 0;
+  let open = -1;
+  for (let i = close; i >= 0; i--) {
+    if (code[i] === ')') depth++;
+    else if (code[i] === '(' && --depth === 0) { open = i; break; }
+  }
+  if (open < 0) return null;
+  const head = code.slice(0, open).trim();
+  const m = /^(.*?)([A-Za-z_][A-Za-z0-9_:~<>]*)$/.exec(head);
+  if (!m) return null;
+  const ret = normType(m[1].replace(/\b(?:static|inline|extern|__attribute__\(\([^)]*\)\))\s*/g, ''));
+  const name = m[2];
+  const params = [];
+  const inner = code.slice(open + 1, close).trim();
+  if (inner && inner !== 'void') {
+    for (const raw of splitTop(inner, ',')) {
+      const p = raw.trim();
+      if (p === '...') return null; // variadic: bail
+      const pm = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)$/.exec(p);
+      if (!pm) return null;
+      params.push({ name: pm[2], type: normType(pm[1]), raw: p });
+    }
+  }
+  return { ret, name, params, open, close };
+}
+
+function parseLocalDecl(code) {
+  // Single-variable declaration: `TYPE NAME;` or `TYPE NAME = INIT;`
+  // Also recognizes array declarations like `unsigned __int8 stack_buf[32] = {0};`
+  const arrM = /^((?:const\s+)?[A-Za-z_][\w\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]+\](?:\s*=\s*.*)?;$/.exec(code);
+  if (arrM) {
+    return { kind: 'array', type: normType(arrM[1]), name: arrM[2], init: null };
+  }
+  const m = /^((?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:long\s+long|[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+|\s+int|\s+char|\s+short|\s+long)?)\s*(?:\*+\s*)?)([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.+))?;$/.exec(code);
+  if (!m) return null;
+  const firstWord = m[1].trim().split(/[\s*]/)[0];
+  if (KEYWORDS.has(firstWord)) return null;
+  const type = normType(m[1]);
+  const name = m[2];
+  const init = m[3] !== undefined ? m[3].trim() : null;
+  // Reject multi-declarator lines (top-level comma in init)
+  if (init && splitTop(init, ',').length > 1) return null;
+  return { kind: type.endsWith('*') ? 'ptr' : 'scalar', type, name, init };
+}
+
+/* ── additive expression & divisibility algebra ─────────────────────── */
+
+/**
+ * Splits a top-level additive expression into signed terms:
+ *   `a + b - c` -> [{ sign: '+', expr: 'a' }, { sign: '+', expr: 'b' }, { sign: '-', expr: 'c' }]
+ * Respects parentheses and never splits unary +/- or operators inside parens.
+ * If the entire expression is wrapped in parens, unwraps them first.
+ */
+function splitAdditiveTerms(rawExpr) {
+  const s = stripOuterParens(rawExpr);
+  if (!s) return null;
+  const terms = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  let curSign = '+';
+
+  // Leading unary +/-
+  let i = 0;
+  if (s[0] === '+' || s[0] === '-') {
+    curSign = s[0];
+    i = 1;
+    while (i < s.length && s[i] === ' ') i++;
+    start = i;
+  }
+
+  for (; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(' || c === '[' || c === '{') { depth++; continue; }
+    if (c === ')' || c === ']' || c === '}') { depth--; continue; }
+    if (depth === 0 && (c === '+' || c === '-')) {
+      // Skip ++, --, ->
+      if (s[i + 1] === c || (c === '-' && s[i + 1] === '>')) { i++; continue; }
+      // Check if this is binary (preceded by an operand end, not another operator)
+      const prev = s.slice(start, i).trim();
+      if (!prev) continue;
+      if (/[+\-*/%&|^!<>=?:,(~]$/.test(prev)) continue;
+      terms.push({ sign: curSign, expr: prev });
+      curSign = c;
+      start = i + 1;
+    }
+  }
+  const tail = s.slice(start).trim();
+  if (!tail) return null;
+  terms.push({ sign: curSign, expr: tail });
+
+  // Flatten any parenthesized additive sub-term `(a + b)` with `+` sign
+  const flat = [];
+  for (const t of terms) {
+    const inner = stripOuterParens(t.expr);
+    if (inner !== t.expr && t.sign === '+') {
+      const sub = splitAdditiveTerms(inner);
+      if (sub && sub.length > 1) {
+        flat.push(...sub);
+        continue;
+      }
+    }
+    flat.push(t);
+  }
+  return flat;
+}
+
+/**
+ * Splits a top-level expression around a binary operator (like `*` or `<<`),
+ * returning `[lhs, rhs]` if that operator is the ONLY top-level low-precedence op.
+ */
+function hasLowerPrecThanMul(s) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) { if (c === '\\') { i++; continue; } if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(' || c === '[' || c === '{') { depth++; continue; }
+    if (c === ')' || c === ']' || c === '}') { depth--; continue; }
+    if (depth === 0) {
+      if (c === '?' || c === ':' || c === ',' || c === '|' || c === '&' || c === '^' || c === '=' || c === '<' || c === '>') {
+        // Allow unary `&` at start
+        if (c === '&' && i === 0) continue;
+        return true;
+      }
+      if ((c === '+' || c === '-') && i > 0) {
+        if (s[i + 1] === c || (c === '-' && s[i + 1] === '>')) { i++; continue; }
+        const prev = s.slice(0, i).trim();
+        if (prev && !/[+\-*/%&|^!<>=?:,(~]$/.test(prev)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function splitTopBinaryOp(rawExpr, op) {
+  const s = stripOuterParens(rawExpr);
+  let depth = 0;
+  let quote = null;
+  let found = -1;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) { if (c === '\\') { i++; continue; } if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(' || c === '[' || c === '{') { depth++; continue; }
+    if (c === ')' || c === ']' || c === '}') { depth--; continue; }
+    if (depth === 0 && s.startsWith(op, i)) {
+      // Avoid matching `<=` for `<`, or `*` as unary deref
+      if (op === '*') {
+        const prev = s.slice(0, i).trim();
+        if (!prev || /[+\-*/%&|^!<>=?:,(~]$/.test(prev)) continue;
+      }
+      if (op === '<<' && s[i + 2] === '=') continue;
+      found = i;
+      break;
+    }
+  }
+  if (found < 0) return null;
+  const lhs = s.slice(0, found).trim();
+  const rhs = s.slice(found + op.length).trim();
+  if (!lhs || !rhs) return null;
+  return [lhs, rhs];
+}
+
+function isSafe64OrSignedExpr(expr, varTypes) {
+  const t = stripOuterParens(expr);
+  if (/^\(\s*(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t|uintptr_t|int|int32_t|__int32)\s*\)/.test(t)) {
+    return true;
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) {
+    const ty = varTypes.get(t);
+    if (!ty) return false;
+    return INT64_TYPE_RE.test(ty) || SIGNED32_TYPE_RE.test(ty);
+  }
+  if (parseIntLiteral(t) !== null) return true;
+  return false;
+}
+
+function stripRedundantU64Cast(expr, varTypes) {
+  const t = stripOuterParens(expr);
+  const m = /^\(\s*(?:unsigned\s+__int64|uint64_t|uint64|size_t)\s*\)\s*(.+)$/.exec(t);
+  if (!m) return t;
+  const inner = stripOuterParens(m[1]);
+  if (!isUnaryExpr(m[1].trim())) return t;
+  if (/^\(\s*(?:int|unsigned\s+int|int32_t|uint32_t|short|unsigned\s+short)\s*\)\s*[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
+    return inner;
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
+    const ty = varTypes.get(inner);
+    if (ty && (INT64_TYPE_RE.test(ty) || SIGNED32_TYPE_RE.test(ty) || UNSIGNED32_TYPE_RE.test(ty))) {
+      return inner;
+    }
+  }
+  return t;
+}
+
+function log2BigInt(n) {
+  if (n <= 0n || (n & (n - 1n)) !== 0n) return -1n;
+  let k = 0n;
+  let v = n;
+  while (v > 1n) { v >>= 1n; k++; }
+  return k;
+}
+
+function needsParensInAdd(expr) {
+  const t = expr.trim();
+  if (isUnaryExpr(t)) return false;
+  // Multiplicative expressions bind tighter than +/-
+  if (!hasLowerPrecThanMul(t)) return false;
+  return true;
+}
+
+/**
+ * Divides a single byte-offset term by `D` (BigInt, element size in bytes).
+ * Returns `{ expr, isZero }` on exact semantic divisibility, or `null` if not provably divisible.
+ */
+function divideTermBySize(rawTerm, D, varTypes) {
+  const term = stripOuterParens(rawTerm);
+  if (D === 1n) {
+    const lit = parseIntLiteral(term);
+    if (lit === 0n) return { expr: '0', isZero: true };
+    return { expr: term, isZero: false };
+  }
+
+  // 1. Constant literal
+  const lit = parseIntLiteral(term);
+  if (lit !== null) {
+    if (lit % D !== 0n) return null;
+    const q = lit / D;
+    return { expr: q.toString(), isZero: q === 0n };
+  }
+
+  // 2. Left shift: `E << s` (only if no lower-precedence op outside)
+  const sh = splitTopBinaryOp(term, '<<');
+  if (sh) {
+    const [lhs, rhs] = sh;
+    const shiftAmt = parseIntLiteral(rhs);
+    if (shiftAmt !== null && shiftAmt >= 0n && shiftAmt < 64n && isSafe64OrSignedExpr(lhs, varTypes)) {
+      const logD = log2BigInt(D);
+      if (logD >= 0n && shiftAmt >= logD) {
+        const rem = shiftAmt - logD;
+        if (rem === 0n) {
+          return { expr: stripRedundantU64Cast(lhs, varTypes), isZero: false };
+        }
+        const lhsStr = isUnaryExpr(lhs) ? lhs : `(${lhs})`;
+        return { expr: `(${lhsStr} << ${rem})`, isZero: false };
+      }
+    }
+  }
+
+  // 3. Product: `E * K` or `K * E` (only if no lower-precedence op)
+  if (!hasLowerPrecThanMul(term)) {
+    const mul = splitTopBinaryOp(term, '*');
+    if (mul) {
+      const [lhs, rhs] = mul;
+      const rhsLit = parseIntLiteral(rhs);
+      if (rhsLit !== null && rhsLit > 0n && rhsLit % D === 0n && isSafe64OrSignedExpr(lhs, varTypes)) {
+        const q = rhsLit / D;
+        if (q === 1n) return { expr: stripRedundantU64Cast(lhs, varTypes), isZero: false };
+        const lhsClean = stripRedundantU64Cast(lhs, varTypes);
+        const lhsStr = isUnaryExpr(lhsClean) ? lhsClean : `(${lhsClean})`;
+        return { expr: `${lhsStr} * ${q}`, isZero: false };
+      }
+      const lhsLit = parseIntLiteral(lhs);
+      if (lhsLit !== null && lhsLit > 0n && lhsLit % D === 0n && isSafe64OrSignedExpr(rhs, varTypes)) {
+        const q = lhsLit / D;
+        if (q === 1n) return { expr: stripRedundantU64Cast(rhs, varTypes), isZero: false };
+        const rhsClean = stripRedundantU64Cast(rhs, varTypes);
+        const rhsStr = isUnaryExpr(rhsClean) ? rhsClean : `(${rhsClean})`;
+        return { expr: `${rhsStr} * ${q}`, isZero: false };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Divides a list of signed offset terms `[{ sign, expr }]` by `D` (BigInt).
+ * Returns `{ text, isZero, termCount }` or `null` if any term is not cleanly divisible.
+ */
+function divideOffsetsBySize(offsetTerms, D, varTypes) {
+  if (offsetTerms.length === 0) return { text: '0', isZero: true, termCount: 0, leadSign: '+' };
+  const parts = [];
+  let constAcc = 0n;
+  let hasConst = false;
+
+  for (const { sign, expr } of offsetTerms) {
+    const div = divideTermBySize(expr, D, varTypes);
+    if (!div) return null;
+    if (div.isZero) continue;
+    const asLit = parseIntLiteral(div.expr);
+    if (asLit !== null) {
+      constAcc += sign === '-' ? -asLit : asLit;
+      hasConst = true;
+    } else {
+      parts.push({ sign, expr: div.expr });
+    }
+  }
+  if (hasConst && constAcc !== 0n) {
+    if (constAcc < 0n) parts.push({ sign: '-', expr: (-constAcc).toString() });
+    else parts.push({ sign: '+', expr: constAcc.toString() });
+  }
+  if (parts.length === 0) return { text: '0', isZero: true, termCount: 0, leadSign: '+' };
+
+  let text = '';
+  for (let i = 0; i < parts.length; i++) {
+    const { sign, expr } = parts[i];
+    const wrapped = needsParensInAdd(expr) ? `(${expr})` : expr;
+    if (i === 0) {
+      text = sign === '-' ? `-${wrapped}` : wrapped;
+    } else {
+      text += ` ${sign} ${wrapped}`;
+    }
+  }
+  return { text, isZero: false, termCount: parts.length, leadSign: parts[0].sign, parts };
+}
+
+/**
+ * Formats `base + offsets` given `divided` from `divideOffsetsBySize`.
+ */
+function formatPtrAdd(base, divided) {
+  if (divided.isZero) return base;
+  let out = base;
+  for (const { sign, expr } of divided.parts) {
+    const wrapped = needsParensInAdd(expr) ? `(${expr})` : expr;
+    out += ` ${sign} ${wrapped}`;
+  }
+  return out;
+}
+
+/**
+ * Extracts `X` from an additive address expression `addrExpr`.
+ * Returns `{ offsetTerms, basePos }` if `X` appears ONCE at top-level with `+` sign
+ * and does NOT appear inside any other term; otherwise `null`.
+ */
+function decomposeAddrExpr(addrExpr, X) {
+  const terms = splitAdditiveTerms(addrExpr);
+  if (!terms) return null;
+  let foundIdx = -1;
+  for (let i = 0; i < terms.length; i++) {
+    const t = stripOuterParens(terms[i].expr);
+    if (t === X) {
+      if (terms[i].sign !== '+' || foundIdx >= 0) return null;
+      foundIdx = i;
+    } else if (containsIdent(terms[i].expr, X)) {
+      return null;
+    }
+  }
+  if (foundIdx < 0) return null;
+  const offsetTerms = terms.filter((_, idx) => idx !== foundIdx);
+  return { offsetTerms };
+}
+
+/* ── occurrence scanner for a single record ─────────────────────────── */
+
+function findDerefAndCastSpans(code) {
+  const spans = [];
+  // Match `*(TYPE *)` and `(TYPE *)` (not preceded by another identifier char)
+  const re = new RegExp(String.raw`(\*)?\(\s*(${CAST_PTR_TYPE_SRC})\s*\*\s*\)\s*`, 'g');
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    const isDeref = m[1] === '*';
+    const rawType = m[2].replace(/\s+/g, ' ').trim();
+    const start = m.index;
+    const afterCast = m.index + m[0].length;
+    if (afterCast >= code.length) continue;
+
+    // Make sure `(` was not a function call like `foo(int *)`
+    if (!isDeref && start > 0 && isIdentChar(code[start - 1])) continue;
+    // Skip function pointer casts like `((void (*)(...))a1)` — handled because `(*)` won't match `CAST_PTR_TYPE_SRC * )`
+    // Determine operand extent
+    let opStart = afterCast;
+    let opEnd = -1;
+    let parenthesized = false;
+    if (code[afterCast] === '(') {
+      const close = matchParen(code, afterCast);
+      if (close < 0) continue;
+      // Check if followed by postfix ops `[`, `(`, `.`, `->`
+      if (close + 1 < code.length && /[\[(.]/.test(code[close + 1])) continue;
+      opEnd = close + 1;
+      parenthesized = true;
+    } else {
+      const idM = /^[A-Za-z_][A-Za-z0-9_]*/.exec(code.slice(afterCast));
+      if (!idM) continue;
+      const afterId = afterCast + idM[0].length;
+      // Do not match if followed by `[`, `(`, `.`, `->`, `++`, `--`
+      const rest = code.slice(afterId);
+      if (/^\s*(?:[\[(.]|->|\+\+|--)/.test(rest)) continue;
+      opEnd = afterId;
+    }
+
+    spans.push({
+      kind: isDeref ? 'deref' : 'cast',
+      start,
+      end: opEnd,
+      opStart,
+      opEnd,
+      rawType,
+      elem: elemType(rawType),
+      isConst: /^const\s+/.test(rawType),
+      operand: code.slice(opStart, opEnd),
+      parenthesized,
+    });
+  }
+  return spans;
+}
+
+function findLibcCalls(code) {
+  const calls = [];
+  const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    const fn = m[1];
+    const spec = LIBC_PTR_ARGS.get(fn);
+    if (!spec) continue;
+    const open = m.index + m[0].length - 1;
+    const close = matchParen(code, open);
+    if (close < 0) continue;
+    const argStr = code.slice(open + 1, close);
+    const args = [];
+    let depth = 0;
+    let quote = null;
+    let segStart = open + 1;
+    for (let i = open + 1; i <= close; i++) {
+      const c = code[i];
+      if (quote) { if (c === '\\') { i++; continue; } if (c === quote) quote = null; continue; }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (i < close && (c === '(' || c === '[' || c === '{')) depth++;
+      else if (i < close && (c === ')' || c === ']' || c === '}')) depth--;
+      else if (i === close || (depth === 0 && c === ',')) {
+        const raw = code.slice(segStart, i);
+        const leadSpaces = /^\s*/.exec(raw)[0].length;
+        const trimmed = raw.trim();
+        args.push({
+          index: args.length,
+          start: segStart + leadSpaces,
+          end: segStart + leadSpaces + trimmed.length,
+          text: trimmed,
+        });
+        segStart = i + 1;
+      }
+    }
+    calls.push({ fn, spec, open, close, args, argStr });
+  }
+  return calls;
+}
+
+function isSimplePointerSourceRhs(rhs, existingPtrs, candidates) {
+  const t = rhs.trim();
+  if (t === '0' || t === 'NULL') return { kind: 'null' };
+  // Explicit pointer cast `(T *)...`
+  const castM = new RegExp(String.raw`^\(\s*(${CAST_PTR_TYPE_SRC})\s*\*\s*\)\s*(.+)$`).exec(t);
+  if (castM && isUnaryExpr(castM[2])) return { kind: 'cast', elem: elemType(castM[1]) };
+  // Allocator call: `malloc(...)` or `(unsigned __int64)malloc(...)`
+  const uncast = t.replace(/^\(\s*(?:unsigned\s+__int64|uintptr_t|uint64_t|uint64)\s*\)\s*/, '');
+  const allocM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(uncast);
+  if (allocM && ALLOC_FUNCS.has(allocM[1]) && matchParen(uncast, allocM[1].length) === uncast.length - 1) {
+    return { kind: 'alloc', expr: uncast };
+  }
+  // Memory load of 64-bit pointer: `*(_QWORD *)...` or `*(unsigned __int64 *)...` or `p[k]` where p is _QWORD*
+  if (/^\*\(\s*(?:const\s+)?(?:_QWORD|unsigned\s+__int64|__int64|uint64_t|uint64|uintptr_t)\s*\*\s*\)/.test(t)) {
+    return { kind: 'memload' };
+  }
+  // Direct copy or offset from another candidate or existing pointer
+  const terms = splitAdditiveTerms(t);
+  if (terms) {
+    for (let i = 0; i < terms.length; i++) {
+      if (terms[i].sign !== '+') continue;
+      const base = stripOuterParens(terms[i].expr);
+      if (candidates.has(base) || existingPtrs.has(base)) {
+        const rest = terms.filter((_, j) => j !== i);
+        if (rest.every((rt) => !containsIdent(rt.expr, base))) {
+          return { kind: 'copy', base, offsetTerms: rest };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/* ── main pass ──────────────────────────────────────────────────────── */
+
+export function rewritePointers(recs, options = {}) {
+  if (!Array.isArray(recs) || recs.length === 0) return null;
+
+  const span = findFunctionSpan(recs);
+  if (!span) return null;
+
+  const { sigIdx, openIdx, closeIdx } = span;
+  const sigRec = recs[sigIdx];
+  const sig = parseSignature(sigRec.code);
+  if (!sig) return null;
+
+  const bodyIndices = [];
+  for (let i = openIdx + 1; i < closeIdx; i++) {
+    const r = recs[i];
+    if (!r || r.removed || r.blank) continue;
+    bodyIndices.push(i);
+  }
+  if (bodyIndices.length === 0) return null;
+
+  // Collect variable types, candidates, and existing pointers
+  const varTypes = new Map();
+  const candidates = new Map(); // name -> { name, isParam, paramIndex, declIdx, origType }
+  const existingPtrs = new Map(); // name -> { elem, isConst, isArray }
+
+  sig.params.forEach((p, idx) => {
+    varTypes.set(p.name, p.type);
+    if (INT64_TYPE_RE.test(p.type)) {
+      candidates.set(p.name, { name: p.name, isParam: true, paramIndex: idx, declIdx: -1, origType: p.type });
+    } else if (p.type.endsWith('*')) {
+      const base = p.type.slice(0, -1).trim();
+      existingPtrs.set(p.name, { elem: elemType(base), isConst: /^const\s+/.test(base), isArray: false });
+    }
+  });
+
+  const declIdxSet = new Set();
+  for (const idx of bodyIndices) {
+    const r = recs[idx];
+    const d = parseLocalDecl(r.code);
+    if (!d) continue;
+    declIdxSet.add(idx);
+    varTypes.set(d.name, d.kind === 'array' ? `${d.type} *` : d.type);
+    if (d.kind === 'array') {
+      existingPtrs.set(d.name, { elem: elemType(d.type), isConst: /^const\s+/.test(d.type), isArray: true });
+    } else if (d.kind === 'ptr') {
+      const base = d.type.slice(0, -1).trim();
+      existingPtrs.set(d.name, { elem: elemType(base), isConst: /^const\s+/.test(base), isArray: false });
+    } else if (INT64_TYPE_RE.test(d.type)) {
+      // Never touch synthetic stack pointer or hex runtime helpers
+      if (d.name === 'sp' || d.name.startsWith('__hex_')) continue;
+      if (!candidates.has(d.name)) {
+        candidates.set(d.name, { name: d.name, isParam: false, paramIndex: -1, declIdx: idx, origType: d.type, init: d.init });
+      }
+    }
+  }
+
+  // Disqualify any candidate whose address is taken (`&X`)
+  const disqualified = new Set();
+  for (const [name] of candidates) {
+    const addrOfRe = new RegExp(String.raw`&\s*${name}\b`);
+    for (const idx of bodyIndices) {
+      if (addrOfRe.test(recs[idx].code)) {
+        disqualified.add(name);
+        break;
+      }
+    }
+  }
+
+  // Per-candidate evidence & constraints
+  const info = new Map();
+  for (const [name] of candidates) {
+    info.set(name, {
+      derefTypes: new Map(), // elem -> count
+      castTypes: new Map(),  // elem -> count (includes 'void')
+      libcTypes: new Map(),  // 'char' | 'void' -> count
+      existingLinks: new Set(), // elemType from existingPtrs
+      links: new Set(),      // other candidate names
+      offsets: [],           // { offsetTerms, derefElem: string|null, kind }
+      hasDeref: false,
+      hasStep: false,
+      hasNonZeroOffset: false,
+      hasReturn: false,
+      hasMemLoadAssign: false,
+      totalUses: 0,
+    });
+  }
+
+  // Pre-parse deref/cast spans and libc calls per body record
+  const recSpans = new Map();
+  const recLibc = new Map();
+  for (const idx of bodyIndices) {
+    recSpans.set(idx, findDerefAndCastSpans(recs[idx].code));
+    recLibc.set(idx, findLibcCalls(recs[idx].code));
+  }
+
+  // Analyze every candidate's occurrences across the function
+  const analyzeCandidate = (X) => {
+    const st = info.get(X);
+    const cand = candidates.get(X);
+    const stepRe = new RegExp(String.raw`^${X}\s*([-+])=\s*(.+);$`);
+    const assignRe = new RegExp(String.raw`^${X}\s*=(?!=)\s*(.+);$`);
+    const returnRe = new RegExp(String.raw`^return\s+${X};$`);
+    const copyToRe = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/;
+
+    // Check declaration initializer if any
+    if (cand.declIdx >= 0 && cand.init !== null && cand.init !== undefined) {
+      const src = isSimplePointerSourceRhs(cand.init, existingPtrs, candidates);
+      if (!src) {
+        disqualified.add(X);
+        return;
+      }
+      if (src.kind === 'copy') {
+        if (candidates.has(src.base)) {
+          st.links.add(src.base);
+          info.get(src.base).links.add(X);
+          if (src.offsetTerms.length > 0) {
+            st.hasNonZeroOffset = true;
+            st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
+          }
+        } else if (existingPtrs.has(src.base)) {
+          st.existingLinks.add(existingPtrs.get(src.base).elem);
+          if (src.offsetTerms.length > 0) {
+            st.hasNonZeroOffset = true;
+            st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
+          }
+        }
+      } else if (src.kind === 'cast' && src.elem !== 'void') {
+        st.castTypes.set(src.elem, (st.castTypes.get(src.elem) ?? 0) + 1);
+      } else if (src.kind === 'memload') {
+        st.hasMemLoadAssign = true;
+      }
+    }
+
+    for (const idx of bodyIndices) {
+      const code = recs[idx].code;
+      const positions = findIdentPositions(code, X);
+      if (positions.length === 0) continue;
+
+      // Handle own declaration record
+      if (idx === cand.declIdx) {
+        // Only the declared name itself is on LHS; if X appears in its own init, disqualify
+        if (positions.length > 1) { disqualified.add(X); return; }
+        continue;
+      }
+
+      // Handle another candidate's declaration record `TYPE Y = X + off;`
+      if (declIdxSet.has(idx)) {
+        const d = parseLocalDecl(code);
+        if (d && candidates.has(d.name) && d.init && containsIdent(d.init, X)) {
+          const dec = decomposeAddrExpr(d.init, X);
+          if (dec) {
+            st.totalUses += positions.length;
+            st.links.add(d.name);
+            info.get(d.name).links.add(X);
+            if (dec.offsetTerms.length > 0) {
+              st.hasNonZeroOffset = true;
+              st.offsets.push({ offsetTerms: dec.offsetTerms, derefElem: null, kind: 'copy' });
+            }
+            continue;
+          }
+        }
+        disqualified.add(X);
+        return;
+      }
+
+      st.totalUses += positions.length;
+      const covered = new Set();
+
+      // 1. Derefs and pointer casts
+      for (const sp of recSpans.get(idx)) {
+        const innerPositions = positions.filter((p) => p >= sp.opStart && p < sp.opEnd);
+        if (innerPositions.length === 0) continue;
+        if (sp.kind === 'deref') {
+          if (!ELEM_SIZE.has(sp.elem)) { disqualified.add(X); return; }
+          if (!sp.parenthesized && sp.operand === X) {
+            st.hasDeref = true;
+            st.derefTypes.set(sp.elem, (st.derefTypes.get(sp.elem) ?? 0) + 1);
+            covered.add(innerPositions[0]);
+          } else {
+            const dec = decomposeAddrExpr(sp.operand, X);
+            if (dec && innerPositions.length === 1) {
+              st.hasDeref = true;
+              st.derefTypes.set(sp.elem, (st.derefTypes.get(sp.elem) ?? 0) + 1);
+              if (dec.offsetTerms.length > 0) {
+                st.hasNonZeroOffset = true;
+                st.offsets.push({ offsetTerms: dec.offsetTerms, derefElem: sp.elem, kind: 'deref' });
+              }
+              covered.add(innerPositions[0]);
+            }
+          }
+        } else {
+          // Pointer cast `(T *)...`
+          if (sp.elem !== 'void' && !ELEM_SIZE.has(sp.elem)) continue;
+          if (!sp.parenthesized && sp.operand === X) {
+            st.castTypes.set(sp.elem, (st.castTypes.get(sp.elem) ?? 0) + 1);
+            covered.add(innerPositions[0]);
+          } else {
+            const dec = decomposeAddrExpr(sp.operand, X);
+            if (dec && innerPositions.length === 1) {
+              st.castTypes.set(sp.elem, (st.castTypes.get(sp.elem) ?? 0) + 1);
+              if (dec.offsetTerms.length > 0) {
+                st.hasNonZeroOffset = true;
+                st.offsets.push({ offsetTerms: dec.offsetTerms, derefElem: null, kind: 'cast' });
+              }
+              covered.add(innerPositions[0]);
+            }
+          }
+        }
+      }
+
+      // 2. Direct libc pointer arguments (without cast)
+      for (const call of recLibc.get(idx)) {
+        for (const arg of call.args) {
+          const argKind = call.spec[arg.index];
+          if (!argKind) continue;
+          const innerPositions = positions.filter((p) => p >= arg.start && p < arg.end && !covered.has(p));
+          if (innerPositions.length !== 1) continue;
+          const dec = decomposeAddrExpr(arg.text, X);
+          if (dec) {
+            const ltype = argKind === 'char' ? 'char' : 'void';
+            st.libcTypes.set(ltype, (st.libcTypes.get(ltype) ?? 0) + 1);
+            if (dec.offsetTerms.length > 0) {
+              st.hasNonZeroOffset = true;
+              st.offsets.push({ offsetTerms: dec.offsetTerms, derefElem: null, kind: 'libc' });
+            }
+            covered.add(innerPositions[0]);
+          }
+        }
+      }
+
+      // 3. Step statement: `X += offset;` / `X -= offset;`
+      const stepM = stepRe.exec(code);
+      if (stepM) {
+        const rhsTerms = splitAdditiveTerms(stepM[2]);
+        if (rhsTerms && !containsIdent(stepM[2], X)) {
+          st.hasStep = true;
+          st.hasNonZeroOffset = true;
+          st.offsets.push({ offsetTerms: rhsTerms, derefElem: null, kind: 'step' });
+          covered.add(0);
+        }
+      }
+
+      // 4. Assignment to X: `X = rhs;`
+      const asgM = assignRe.exec(code);
+      if (asgM) {
+        const src = isSimplePointerSourceRhs(asgM[1], existingPtrs, candidates);
+        if (src) {
+          covered.add(0);
+          if (src.kind === 'copy') {
+            if (src.base === X) {
+              // Self-offset `X = X + off;`
+              const rhsPos = positions.filter((p) => p > 0);
+              if (rhsPos.length === 1) {
+                covered.add(rhsPos[0]);
+                if (src.offsetTerms.length > 0) {
+                  st.hasNonZeroOffset = true;
+                  st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
+                }
+              }
+            } else if (candidates.has(src.base)) {
+              st.links.add(src.base);
+              info.get(src.base).links.add(X);
+              if (src.offsetTerms.length > 0) {
+                st.hasNonZeroOffset = true;
+                st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
+              }
+            } else if (existingPtrs.has(src.base)) {
+              st.existingLinks.add(existingPtrs.get(src.base).elem);
+              if (src.offsetTerms.length > 0) {
+                st.hasNonZeroOffset = true;
+                st.offsets.push({ offsetTerms: src.offsetTerms, derefElem: null, kind: 'copy' });
+              }
+            }
+          } else if (src.kind === 'memload') {
+            st.hasMemLoadAssign = true;
+          }
+        }
+      }
+
+      // 5. Copy from X to another candidate Y: `Y = X;` or `Y = X + off;`
+      const copyM = copyToRe.exec(code);
+      if (copyM && copyM[1] !== X && candidates.has(copyM[1])) {
+        const rhsStart = code.indexOf('=') + 1;
+        const rhsPositions = positions.filter((p) => p >= rhsStart && !covered.has(p));
+        if (rhsPositions.length === 1) {
+          const dec = decomposeAddrExpr(copyM[2], X);
+          if (dec) {
+            st.links.add(copyM[1]);
+            info.get(copyM[1]).links.add(X);
+            if (dec.offsetTerms.length > 0) {
+              st.hasNonZeroOffset = true;
+              st.offsets.push({ offsetTerms: dec.offsetTerms, derefElem: null, kind: 'copy' });
+            }
+            covered.add(rhsPositions[0]);
+          }
+        }
+      }
+
+      // 6. Null comparisons: `X == 0`, `X != 0`, `0 == X`, `0 != X`, `!X`, `if ( X )`, `while ( X )`
+      const nullCmp1 = new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${X}\b\s*[!=]=\s*0\b(?![xX.])`, 'g');
+      for (const m of code.matchAll(nullCmp1)) covered.add(m.index + m[1].length);
+      const nullCmp2 = new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${X}\b(?![\s]*[+\-*/%&|^<>=])`, 'g');
+      for (const m of code.matchAll(nullCmp2)) covered.add(m.index + m[1].length);
+      const boolNot = new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${X}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g');
+      for (const m of code.matchAll(boolNot)) covered.add(m.index + m[1].length);
+      const condBare = new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${X}\b(?=\s*\))`, 'g');
+      for (const m of code.matchAll(condBare)) covered.add(m.index + m[1].length);
+
+      // 7. Pointer-to-pointer comparisons: `X <op> Y` or `Y <op> X`
+      const ptrCmpL = new RegExp(String.raw`((?:^|[(?:,!]|&&|\|\||(?<![=!<>])=)\s*)${X}\b\s*(==|!=|<|<=|>|>=)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?=\s*(?:[),?:;]|&&|\|\||$))`, 'g');
+      for (const m of code.matchAll(ptrCmpL)) {
+        const other = m[3];
+        if (other !== X && (candidates.has(other) || existingPtrs.has(other))) {
+          covered.add(m.index + m[1].length);
+          if (candidates.has(other)) {
+            st.links.add(other);
+            info.get(other).links.add(X);
+          } else {
+            st.existingLinks.add(existingPtrs.get(other).elem);
+          }
+        }
+      }
+      const ptrCmpR = new RegExp(String.raw`((?:^|[(?:,!]|&&|\|\||(?<![=!<>])=)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:==|!=|<|<=|>|>=)\s*)${X}\b(?=\s*(?:[),?:;]|&&|\|\||$))`, 'g');
+      for (const m of code.matchAll(ptrCmpR)) {
+        const other = m[2];
+        if (other !== X && (candidates.has(other) || existingPtrs.has(other))) {
+          covered.add(m.index + m[1].length);
+          if (candidates.has(other)) {
+            st.links.add(other);
+            info.get(other).links.add(X);
+          } else {
+            st.existingLinks.add(existingPtrs.get(other).elem);
+          }
+        }
+      }
+
+      // 8. Return `return X;`
+      if (returnRe.test(code)) {
+        st.hasReturn = true;
+        covered.add(code.indexOf(X));
+      }
+
+      // 9. Recursive call passing X at its own param slot
+      if (cand.isParam && code.includes(`${sig.name}(`)) {
+        let from = 0;
+        for (;;) {
+          const at = code.indexOf(`${sig.name}(`, from);
+          if (at < 0) break;
+          from = at + 1;
+          if (at > 0 && isIdentChar(code[at - 1])) continue;
+          const open = at + sig.name.length;
+          const close = matchParen(code, open);
+          if (close < 0) break;
+          const argStr = code.slice(open + 1, close);
+          const args = splitTop(argStr, ',');
+          if (cand.paramIndex < args.length && args[cand.paramIndex].trim() === X) {
+            // Find exact offset of this arg
+            let off = open + 1;
+            for (let k = 0; k < cand.paramIndex; k++) off += args[k].length + 1;
+            const pos = off + args[cand.paramIndex].indexOf(X);
+            covered.add(pos);
+          }
+        }
+      }
+
+      if (covered.size !== positions.length) {
+        disqualified.add(X);
+        return;
+      }
+    }
+  };
+
+  for (const [name] of candidates) {
+    if (!disqualified.has(name)) analyzeCandidate(name);
+  }
+
+  // Propagate disqualification across linked candidates (fixed point)
+  let changedDisq = true;
+  while (changedDisq) {
+    changedDisq = false;
+    for (const [name, st] of info) {
+      if (disqualified.has(name)) continue;
+      for (const other of st.links) {
+        if (disqualified.has(other)) {
+          disqualified.add(name);
+          changedDisq = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Partition surviving candidates into connected components
+  const visited = new Set();
+  const promoted = new Map(); // name -> { elem, size, isVoid }
+
+  for (const [name] of candidates) {
+    if (disqualified.has(name) || visited.has(name)) continue;
+    const comp = [];
+    const queue = [name];
+    visited.add(name);
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      comp.push(cur);
+      for (const nxt of info.get(cur).links) {
+        if (!disqualified.has(nxt) && !visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+
+    // Aggregate evidence across component
+    const derefTypes = new Map();
+    const castTypes = new Map();
+    const libcTypes = new Map();
+    const existingLinks = new Set();
+    const allOffsets = [];
+    let hasDeref = false;
+    let hasStep = false;
+    let hasNonZeroOffset = false;
+    let totalUses = 0;
+
+    for (const v of comp) {
+      const st = info.get(v);
+      totalUses += st.totalUses;
+      if (st.hasDeref) hasDeref = true;
+      if (st.hasStep) hasStep = true;
+      if (st.hasNonZeroOffset) hasNonZeroOffset = true;
+      for (const [t, c] of st.derefTypes) derefTypes.set(t, (derefTypes.get(t) ?? 0) + c);
+      for (const [t, c] of st.castTypes) castTypes.set(t, (castTypes.get(t) ?? 0) + c);
+      for (const [t, c] of st.libcTypes) libcTypes.set(t, (libcTypes.get(t) ?? 0) + c);
+      for (const e of st.existingLinks) existingLinks.add(e);
+      allOffsets.push(...st.offsets);
+    }
+
+    if (totalUses === 0) continue;
+    if (derefTypes.size === 0 && castTypes.size === 0 && libcTypes.size === 0 && existingLinks.size === 0) continue;
+
+    // Build ordered candidate element types to test
+    const tryTypes = [];
+    const addTry = (t) => { if (t && !tryTypes.includes(t)) tryTypes.push(t); };
+
+    if (existingLinks.size === 1) {
+      const only = [...existingLinks][0];
+      if (ELEM_SIZE.has(only)) addTry(only);
+    }
+    const sortedDerefs = [...derefTypes.entries()].sort((a, b) => b[1] - a[1]);
+    for (const [t] of sortedDerefs) addTry(t);
+
+    const sortedCasts = [...castTypes.entries()].filter(([t]) => t !== 'void').sort((a, b) => b[1] - a[1]);
+    for (const [t] of sortedCasts) addTry(t);
+
+    if (libcTypes.has('char')) addTry('char');
+    if (!hasDeref && !hasStep && !hasNonZeroOffset
+        && !derefTypes.has('_BYTE') && !derefTypes.has('char') && !libcTypes.has('char')
+        && (libcTypes.has('void') || castTypes.has('void'))) {
+      addTry('void');
+    }
+    // Only consider 1-byte fallback when there is byte/char/libc-void evidence
+    if (derefTypes.has('_BYTE') || derefTypes.has('char') || libcTypes.has('char') || libcTypes.has('void') || castTypes.has('void')) {
+      addTry(libcTypes.has('char') ? 'char' : (derefTypes.has('_BYTE') ? '_BYTE' : 'char'));
+    }
+
+    // Pick the first candidate type that satisfies all alignment/divisibility & safety invariants
+    let chosen = null;
+    for (const P of tryTypes) {
+      if (P === 'void') {
+        if (hasDeref || hasStep || hasNonZeroOffset) continue;
+        chosen = { elem: 'void', size: 0n, isVoid: true };
+        break;
+      }
+      const sizeNum = ELEM_SIZE.get(P);
+      if (!sizeNum) continue;
+      const S = BigInt(sizeNum);
+
+      let valid = true;
+      for (const off of allOffsets) {
+        if (off.kind === 'deref') {
+          const derefSize = BigInt(ELEM_SIZE.get(off.derefElem));
+          if (sameElemType(off.derefElem, P)) {
+            if (!divideOffsetsBySize(off.offsetTerms, S, varTypes)) { valid = false; break; }
+          } else if (S === 1n) {
+            // With byte pointer, `*(T *)(X + byte_off)` remains valid C unchanged
+          } else {
+            // Different width deref on S>1 pointer: only allow if divisible by derefSize
+            // (so we can write `*((T *)X + idx)` without introducing `((char *)X + off)`)
+            if (!divideOffsetsBySize(off.offsetTerms, derefSize, varTypes)) { valid = false; break; }
+          }
+        } else {
+          // step, copy, cast, libc: pointer arithmetic on P* requires divisibility by S
+          if (!divideOffsetsBySize(off.offsetTerms, S, varTypes)) { valid = false; break; }
+        }
+      }
+      if (!valid) continue;
+
+      // Avoid pointless 1-byte promotion when there are only non-byte derefs and no libc/void casts
+      if (S === 1n && !derefTypes.has('_BYTE') && !derefTypes.has('char')
+          && !libcTypes.has('char') && !libcTypes.has('void') && !castTypes.has('void')
+          && !castTypes.has('char') && !castTypes.has('_BYTE')) {
+        continue;
+      }
+
+      chosen = { elem: P, size: S, isVoid: false };
+      break;
+    }
+
+    if (!chosen) continue;
+
+    // Verify we actually gain value (promote a param or eliminate a cast)
+    const hasParam = comp.some((v) => candidates.get(v).isParam);
+    const savesCast = (chosen.isVoid && (castTypes.has('void') || libcTypes.has('void')))
+      || (!chosen.isVoid && (
+        derefTypes.has(chosen.elem)
+        || castTypes.has(chosen.elem)
+        || castTypes.has('void')
+        || libcTypes.has('char')
+        || libcTypes.has('void')
+      ));
+    if (!hasParam && !savesCast) continue;
+
+    for (const v of comp) {
+      promoted.set(v, { ...chosen, comp });
+    }
+  }
+
+  // Resolve base-vs-index conflicts: if variable A's offsetTerms reference variable B
+  // and both A and B were promoted (e.g. `*(_BYTE *)(i + a1)`), only one can be the pointer
+  // base; the index must stay an integer.
+  if (promoted.size > 1) {
+    const compScore = (comp) => {
+      let s = 0;
+      let minParam = 9999;
+      for (const v of comp) {
+        const st = info.get(v);
+        const c = candidates.get(v);
+        if (st.hasStep) s += 100;
+        if (st.hasMemLoadAssign) s += 50;
+        if (st.libcTypes.size > 0) s += 40;
+        if (st.castTypes.size > 0) s += 30;
+        s += st.totalUses * 5;
+        if (c.isParam && c.paramIndex < minParam) minParam = c.paramIndex;
+      }
+      return s * 10000 - minParam;
+    };
+
+    const toRemove = new Set();
+    for (const [v, p] of promoted) {
+      if (toRemove.has(v)) continue;
+      const st = info.get(v);
+      for (const off of st.offsets) {
+        for (const term of off.offsetTerms) {
+          for (const [other, op] of promoted) {
+            if (other === v || toRemove.has(other)) continue;
+            if (p.comp === op.comp) continue;
+            if (containsIdent(term.expr, other)) {
+              // Conflict between p.comp (using `other` as offset) and op.comp (`other` promoted)
+              if (compScore(p.comp) >= compScore(op.comp)) {
+                for (const x of op.comp) toRemove.add(x);
+              } else {
+                for (const x of p.comp) toRemove.add(x);
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const x of toRemove) promoted.delete(x);
+  }
+
+  // Also check if we can drop redundant `(void *)` / `(const void *)` casts in libc calls
+  // even when no new integer variable was promoted.
+  const allPtrs = new Map();
+  for (const [name, p] of existingPtrs) allPtrs.set(name, p);
+  for (const [name, p] of promoted) allPtrs.set(name, { elem: p.elem, isConst: false, isArray: false });
+
+  const outRecs = recs.slice();
+  let anyChange = false;
+  const setRecCode = (idx, newCode) => {
+    if (outRecs[idx].code !== newCode) {
+      outRecs[idx] = { ...outRecs[idx], code: newCode };
+      anyChange = true;
+    }
+  };
+
+  // Determine whether return type should be promoted to pointer
+  const retIsInt = INT_RET_RE.test(sig.ret);
+  const returns = bodyIndices.filter((idx) => /^return\b/.test(recs[idx].code));
+  let promotedRetElem = null;
+  if (INT64_TYPE_RE.test(sig.ret) && returns.length > 0) {
+    const retElems = new Set();
+    let allPtrOrZero = true;
+    for (const rIdx of returns) {
+      const rc = recs[rIdx].code;
+      if (rc === 'return 0;') continue;
+      const m = /^return\s+([A-Za-z_][A-Za-z0-9_]*);$/.exec(rc);
+      if (m && promoted.has(m[1])) {
+        retElems.add(promoted.get(m[1]).elem);
+      } else {
+        allPtrOrZero = false;
+        break;
+      }
+    }
+    if (allPtrOrZero && retElems.size === 1) {
+      promotedRetElem = [...retElems][0];
+    }
+  }
+
+  // Rewrite body records for all promoted variables
+  if (promoted.size > 0) {
+    for (const idx of bodyIndices) {
+      let code = outRecs[idx].code;
+
+      // 1. Local declaration of a promoted variable
+      if (declIdxSet.has(idx)) {
+        const d = parseLocalDecl(code);
+        if (d && promoted.has(d.name)) {
+          const P = promoted.get(d.name);
+          const ptrType = `${P.elem} *`;
+          if (d.init !== null) {
+            const newInit = rewriteAssignedRhs(d.init, d.name, P, promoted, existingPtrs, varTypes);
+            code = `${ptrType}${d.name} = ${newInit};`;
+          } else {
+            code = `${ptrType}${d.name};`;
+          }
+          setRecCode(idx, code);
+        }
+        continue;
+      }
+
+      // Check if any promoted variable appears on this line
+      const present = [];
+      for (const [name] of promoted) {
+        if (containsIdent(code, name)) present.push(name);
+      }
+      if (present.length === 0) continue;
+
+      // 2. Step statement: `X += off;` / `X -= off;`
+      let handledWholeStmt = false;
+      for (const X of present) {
+        const P = promoted.get(X);
+        const stepM = new RegExp(String.raw`^${X}\s*([-+])=\s*(.+);$`).exec(code);
+        if (stepM && !P.isVoid) {
+          const rhsTerms = splitAdditiveTerms(stepM[2]);
+          const div = rhsTerms ? divideOffsetsBySize(rhsTerms, P.size, varTypes) : null;
+          if (div) {
+            if (div.isZero) {
+              // no-op step
+            } else if (div.text === '1') {
+              code = `${stepM[1]}${stepM[1]}${X};`;
+            } else {
+              code = `${X} ${stepM[1]}= ${div.text};`;
+            }
+            handledWholeStmt = true;
+            break;
+          }
+        }
+      }
+
+      if (!handledWholeStmt) {
+        // 3. Direct pointer assignment `Y = X +/- off;` handled in one step (no double-scaling)
+        const origAsgM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
+        if (origAsgM && promoted.has(origAsgM[1])) {
+          const Y = origAsgM[1];
+          const P = promoted.get(Y);
+          const origRhs = origAsgM[2].trim();
+          const direct = tryRewriteDirectCopyRhs(origRhs, P, promoted, existingPtrs, varTypes);
+          if (direct !== null) {
+            code = `${Y} = ${direct};`;
+            handledWholeStmt = true;
+          } else {
+            const rewrittenRhs = rewriteDerefsAndCastsInLine(
+              rewriteLibcArgsInLine(origRhs, promoted, varTypes),
+              promoted,
+              varTypes,
+            );
+            const wrapped = wrapAssignedRhs(rewrittenRhs, P, promoted, existingPtrs);
+            code = `${Y} = ${wrapped};`;
+            handledWholeStmt = true;
+          }
+        }
+      }
+
+      if (!handledWholeStmt) {
+        // 4. Rewrite direct uncast libc args with offsets `f(X + off, ...)` BEFORE casts
+        code = rewriteLibcArgsInLine(code, promoted, varTypes);
+
+        // 5. Rewrite derefs and pointer casts (single pass, right-to-left)
+        code = rewriteDerefsAndCastsInLine(code, promoted, varTypes);
+
+        // 6. Return statement `return X;` when function returns integer
+        const retM = /^return\s+([A-Za-z_][A-Za-z0-9_]*);$/.exec(code);
+        if (retM && promoted.has(retM[1]) && retIsInt && !promotedRetElem) {
+          code = `return (unsigned __int64)${retM[1]};`;
+        }
+
+        // 7. Recursive calls to sig.name(...)
+        if (code.includes(`${sig.name}(`)) {
+          code = rewriteRecursiveCalls(code, sig, promoted);
+        }
+      }
+
+      setRecCode(idx, code);
+    }
+
+    // Rewrite signature record
+    let newSigCode = sigRec.code;
+    if (promotedRetElem) {
+      newSigCode = newSigCode.replace(
+        /^((?:(?:static|inline|extern)\s+)*)(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t)\s+(?=[A-Za-z_])/,
+        `$1${promotedRetElem} *`,
+      );
+    }
+    const sigOpen = newSigCode.indexOf('(');
+    const sigClose = newSigCode.lastIndexOf(')');
+    if (sigOpen >= 0 && sigClose > sigOpen) {
+      const inner = newSigCode.slice(sigOpen + 1, sigClose);
+      const parts = splitTop(inner, ',').map((raw, i) => {
+        const p = sig.params[i];
+        if (!p || !promoted.has(p.name)) return raw;
+        const P = promoted.get(p.name);
+        const lead = /^\s*/.exec(raw)[0];
+        return `${lead}${P.elem} *${p.name}`;
+      });
+      newSigCode = newSigCode.slice(0, sigOpen + 1) + parts.join(',') + newSigCode.slice(sigClose);
+    }
+    setRecCode(sigIdx, newSigCode);
+  }
+
+  // Final cleanup: drop redundant `(void *)` / `(const void *)` casts in known libc calls
+  for (const idx of bodyIndices) {
+    const cleaned = dropRedundantLibcCasts(outRecs[idx].code, allPtrs);
+    if (cleaned !== outRecs[idx].code) {
+      setRecCode(idx, cleaned);
+    }
+  }
+
+  return anyChange ? outRecs : null;
+}
+
+function tryRewriteDirectCopyRhs(rhs, P, promoted, existingPtrs, varTypes) {
+  const t = rhs.trim();
+  if (t === '0' || t === 'NULL') return t;
+
+  // Check if RHS is `base +/- offsets` where `base` is promoted to the SAME type `P`
+  const terms = splitAdditiveTerms(t);
+  if (terms) {
+    for (let i = 0; i < terms.length; i++) {
+      if (terms[i].sign !== '+') continue;
+      const base = stripOuterParens(terms[i].expr);
+      const baseP = promoted.get(base);
+      if (baseP && sameElemType(baseP.elem, P.elem)) {
+        const rest = terms.filter((_, j) => j !== i);
+        if (rest.length === 0) return base;
+        if (!P.isVoid) {
+          const div = divideOffsetsBySize(rest, P.size, varTypes);
+          if (div) return formatPtrAdd(base, div);
+        }
+      }
+      const exP = existingPtrs.get(base);
+      if (exP && sameElemType(exP.elem, P.elem) && terms.length === 1) {
+        return base;
+      }
+    }
+  }
+  return null;
+}
+
+function wrapAssignedRhs(rhs, P, promoted, existingPtrs) {
+  const t = rhs.trim();
+  if (t === '0' || t === 'NULL') return t;
+
+  // If RHS was rewritten from `(P *)(base + off)` to `base + scaledOff`, it is already of type `P *`
+  const terms = splitAdditiveTerms(t);
+  if (terms) {
+    for (let i = 0; i < terms.length; i++) {
+      if (terms[i].sign !== '+') continue;
+      const base = stripOuterParens(terms[i].expr);
+      const baseP = promoted.get(base);
+      if (baseP && sameElemType(baseP.elem, P.elem)) return t;
+      const exP = existingPtrs.get(base);
+      if (exP && sameElemType(exP.elem, P.elem)) return t;
+    }
+  }
+
+  // Allocator call: strip `(unsigned __int64)` wrapper; C implicitly converts `void *` to `P *`
+  const uncast = t.replace(/^\(\s*(?:unsigned\s+__int64|uintptr_t|uint64_t|uint64)\s*\)\s*/, '');
+  const allocM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(uncast);
+  if (allocM && ALLOC_FUNCS.has(allocM[1]) && matchParen(uncast, allocM[1].length) === uncast.length - 1) {
+    return uncast;
+  }
+
+  // Already cast to `(P *)`
+  if (t.startsWith(`(${P.elem} *)`)) return t;
+
+  // Strip outer `(unsigned __int64)` cast if whole expr
+  let inner = t;
+  const whole = /^\(\s*(?:unsigned\s+__int64|uintptr_t)\s*\)\s*/.exec(inner);
+  if (whole && isUnaryExpr(inner.slice(whole[0].length))) {
+    inner = inner.slice(whole[0].length);
+  }
+  return `(${P.elem} *)${isUnaryExpr(inner) ? inner : `(${inner})`}`;
+}
+
+function rewriteAssignedRhs(rhs, lhsName, P, promoted, existingPtrs, varTypes) {
+  const direct = tryRewriteDirectCopyRhs(rhs, P, promoted, existingPtrs, varTypes);
+  if (direct !== null) return direct;
+  return wrapAssignedRhs(rhs, P, promoted, existingPtrs);
+}
+
+function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
+  // Single pass only so already-scaled pointer arithmetic is never divided twice.
+  const cur = code;
+  const spans = findDerefAndCastSpans(cur);
+  if (spans.length === 0) return cur;
+
+    // Collect non-overlapping replacements from innermost/rightmost
+    const edits = [];
+    for (const sp of spans) {
+      // Find which promoted variable is the base of `sp.operand`
+      let matchedX = null;
+      let matchedDec = null;
+      for (const [X] of promoted) {
+        if (!containsIdent(sp.operand, X)) continue;
+        if (!sp.parenthesized && sp.operand === X) {
+          matchedX = X;
+          matchedDec = { offsetTerms: [] };
+          break;
+        }
+        const dec = decomposeAddrExpr(sp.operand, X);
+        if (dec) {
+          matchedX = X;
+          matchedDec = dec;
+          break;
+        }
+      }
+      if (!matchedX) continue;
+      const P = promoted.get(matchedX);
+      if (P.isVoid && sp.kind === 'deref') continue;
+
+      let replacement = null;
+      if (sp.kind === 'deref') {
+        const derefSize = BigInt(ELEM_SIZE.get(sp.elem));
+        if (matchedDec.offsetTerms.length === 0) {
+          replacement = sameElemType(sp.elem, P.elem) ? `*${matchedX}` : `*(${sp.rawType} *)${matchedX}`;
+        } else if (sameElemType(sp.elem, P.elem)) {
+          const div = divideOffsetsBySize(matchedDec.offsetTerms, P.size, varTypes);
+          if (div) {
+            replacement = div.isZero ? `*${matchedX}` : `${matchedX}[${div.text}]`;
+          }
+        } else if (P.size === 1n) {
+          // Byte pointer: `*(T *)(X + byte_off)` stays valid C unchanged
+          replacement = null;
+        } else {
+          const div = divideOffsetsBySize(matchedDec.offsetTerms, derefSize, varTypes);
+          if (div) {
+            replacement = div.isZero
+              ? `*(${sp.rawType} *)${matchedX}`
+              : `*(${formatPtrAdd(`(${sp.rawType} *)${matchedX}`, div)})`;
+          }
+        }
+      } else {
+        // Pointer cast `(T *)...`
+        if (matchedDec.offsetTerms.length === 0) {
+          if (sameElemType(sp.elem, P.elem) && !sp.isConst) {
+            replacement = matchedX;
+          } else if (sp.elem === 'void' && P.isVoid) {
+            replacement = matchedX;
+          }
+        } else if (!P.isVoid) {
+          const div = divideOffsetsBySize(matchedDec.offsetTerms, P.size, varTypes);
+          if (div) {
+            const addrText = formatPtrAdd(matchedX, div);
+            if (sameElemType(sp.elem, P.elem) && !sp.isConst) {
+              // Check if surrounding context needs parens around `X + off`
+              const before = cur.slice(0, sp.start).trimEnd();
+              const after = cur.slice(sp.end).trimStart();
+              const safeBare = (!before || /[=,(?:]$|\breturn$/.test(before))
+                && (!after || /^[;,):?]/.test(after));
+              replacement = (div.isZero || safeBare) ? addrText : `(${addrText})`;
+            } else {
+              replacement = `(${sp.rawType} *)(${addrText})`;
+            }
+          }
+        }
+      }
+
+      if (replacement !== null && replacement !== cur.slice(sp.start, sp.end)) {
+        edits.push({ start: sp.start, end: sp.end, text: replacement });
+      }
+    }
+
+  if (edits.length === 0) return cur;
+  edits.sort((a, b) => b.start - a.start);
+  let next = cur;
+  let lastStart = Infinity;
+  for (const e of edits) {
+    if (e.end > lastStart) continue;
+    next = next.slice(0, e.start) + e.text + next.slice(e.end);
+    lastStart = e.start;
+  }
+  return next;
+}
+
+function rewriteLibcArgsInLine(code, promoted, varTypes) {
+  const calls = findLibcCalls(code);
+  if (calls.length === 0) return code;
+  const edits = [];
+  for (const call of calls) {
+    for (const arg of call.args) {
+      if (!call.spec[arg.index]) continue;
+      for (const [X, P] of promoted) {
+        if (P.isVoid || P.size === 1n) continue;
+        if (!containsIdent(arg.text, X)) continue;
+        const dec = decomposeAddrExpr(arg.text, X);
+        if (!dec || dec.offsetTerms.length === 0) continue;
+        const div = divideOffsetsBySize(dec.offsetTerms, P.size, varTypes);
+        if (div) {
+          const newArg = formatPtrAdd(X, div);
+          if (newArg !== arg.text) {
+            edits.push({ start: arg.start, end: arg.end, text: newArg });
+          }
+        }
+      }
+    }
+  }
+  if (edits.length === 0) return code;
+  edits.sort((a, b) => b.start - a.start);
+  let out = code;
+  let lastStart = Infinity;
+  for (const e of edits) {
+    if (e.end > lastStart) continue;
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    lastStart = e.start;
+  }
+  return out;
+}
+
+function dropRedundantLibcCasts(code, allPtrs) {
+  const calls = findLibcCalls(code);
+  if (calls.length === 0) return code;
+  const edits = [];
+  for (const call of calls) {
+    for (const arg of call.args) {
+      const argKind = call.spec[arg.index];
+      if (!argKind) continue;
+      const m = /^\(\s*(const\s+)?(void|char)\s*\*\s*\)\s*(.+)$/.exec(arg.text);
+      if (!m) continue;
+      const castIsConst = Boolean(m[1]);
+      const castBase = m[2];
+      const inner = stripOuterParens(m[3]);
+
+      // Check if `inner` is a known pointer, pointer + offset, or `&global`
+      let ptrInfo = null;
+      if (/^&[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
+        ptrInfo = { elem: 'unknown', isConst: false };
+      } else {
+        const terms = splitAdditiveTerms(inner);
+        if (terms) {
+          for (const t of terms) {
+            if (t.sign !== '+') continue;
+            const base = stripOuterParens(t.expr);
+            if (allPtrs.has(base)) {
+              ptrInfo = allPtrs.get(base);
+              break;
+            }
+          }
+        }
+      }
+      if (!ptrInfo) continue;
+
+      if (castBase === 'void') {
+        // Any non-const object pointer converts to `void *`, and any object pointer converts to `const void *`
+        if (argKind === 'cvoid' || (argKind === 'void' && !ptrInfo.isConst && !castIsConst)) {
+          edits.push({ start: arg.start, end: arg.end, text: inner });
+        }
+      } else if (castBase === 'char' && argKind === 'char' && ptrInfo.elem === 'char') {
+        edits.push({ start: arg.start, end: arg.end, text: inner });
+      }
+    }
+  }
+  if (edits.length === 0) return code;
+  edits.sort((a, b) => b.start - a.start);
+  let out = code;
+  let lastStart = Infinity;
+  for (const e of edits) {
+    if (e.end > lastStart) continue;
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    lastStart = e.start;
+  }
+  return out;
+}
+
+function rewriteRecursiveCalls(code, sig, promoted) {
+  let cur = code;
+  let from = 0;
+  for (;;) {
+    const at = cur.indexOf(`${sig.name}(`, from);
+    if (at < 0) break;
+    from = at + 1;
+    if (at > 0 && isIdentChar(cur[at - 1])) continue;
+    const open = at + sig.name.length;
+    const close = matchParen(cur, open);
+    if (close < 0) break;
+    const args = splitTop(cur.slice(open + 1, close), ',');
+    let changed = false;
+    for (let i = 0; i < sig.params.length && i < args.length; i++) {
+      const p = sig.params[i];
+      if (!promoted.has(p.name)) continue;
+      const P = promoted.get(p.name);
+      const arg = args[i].trim();
+      if (arg === '0' || arg === 'NULL' || arg === p.name || arg.startsWith(`(${P.elem} *)`)) continue;
+      if (promoted.has(arg) && sameElemType(promoted.get(arg).elem, P.elem)) continue;
+      args[i] = `${i ? ' ' : ''}(${P.elem} *)${isUnaryExpr(arg) ? arg : `(${arg})`}`;
+      changed = true;
+    }
+    if (changed) {
+      cur = cur.slice(0, open + 1) + args.join(',') + cur.slice(close);
+    }
+  }
+  return cur;
+}
