@@ -6,7 +6,7 @@ import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engi
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { scanArm64RmwCore } from './arm64-insn-bits.js';
 
-const SCRATCH_CHUNK_MAX = 1536 * 1024;
+const SCRATCH_CHUNK_MAX = 1152 * 1024;
 const OVERLAP = 128; // multiple of 8 (32 ARM64 instructions)
 const SAFE_MAX_OUT = 262144;
 const CHUNK_MAX_OUT = 16384; // 320KB/chunk (16384 * 20B)
@@ -84,17 +84,37 @@ function popcount8(v) {
   return c;
 }
 
-function mergeChunkHits(target, seen, chunkHits, chunkStart) {
+function makeOverlapKey(loadOff, storeOff) {
+  const delta = storeOff - loadOff;
+  if (delta >= 0 && delta < 128) {
+    return loadOff * 128 + delta;
+  }
+  return `${loadOff}:${storeOff}`;
+}
+
+function insertBoundaryHit(target, seen, rec) {
+  const key = makeOverlapKey(rec.loadOff, rec.storeOff);
+  const prevIdx = seen.get(key);
+  if (prevIdx !== undefined) {
+    const prev = target[prevIdx];
+    if (popcount8(rec.flags) > popcount8(prev.flags) || (!prev.clamped && rec.clamped)) {
+      target[prevIdx] = rec;
+    }
+    return;
+  }
+  seen.set(key, target.length);
+  target.push(rec);
+}
+
+function mergeChunkHits(target, seen, chunkHits, chunkStart, dedupLeft, dedupRight) {
   for (let i = 0; i < chunkHits.length; i++) {
     const h = chunkHits[i];
     const loadOff = h.loadOff + chunkStart;
     const storeOff = h.storeOff + chunkStart;
-    const arithOff = h.arithOff + chunkStart;
-    const key = `${loadOff}:${storeOff}`;
     const rec = {
       loadOff,
       storeOff,
-      arithOff,
+      arithOff: h.arithOff + chunkStart,
       disp: h.disp,
       baseReg: h.baseReg,
       opKind: h.opKind,
@@ -103,16 +123,47 @@ function mergeChunkHits(target, seen, chunkHits, chunkStart) {
       width: h.width,
       flags: h.flags,
     };
-    const prevIdx = seen.get(key);
-    if (prevIdx !== undefined) {
-      const prev = target[prevIdx];
-      if (popcount8(rec.flags) > popcount8(prev.flags) || (!prev.clamped && rec.clamped)) {
-        target[prevIdx] = rec;
-      }
-      continue;
+    if (loadOff >= dedupLeft && storeOff < dedupRight) {
+      target.push(rec);
+    } else {
+      insertBoundaryHit(target, seen, rec);
     }
-    seen.set(key, target.length);
-    target.push(rec);
+  }
+}
+
+function decodeAndMergeWasmHits(buffer, outPtr, count, chunkStart, dedupLeft, dedupRight, target, seen) {
+  if (count === 0) return;
+  const u32 = new Uint32Array(buffer, outPtr, count * 5);
+  const i32 = new Int32Array(buffer, outPtr, count * 5);
+  const u8 = new Uint8Array(buffer, outPtr, count * RMW_HIT_BYTES);
+  for (let i = 0; i < count; i++) {
+    const wIdx = i * 5;
+    const bIdx = i * RMW_HIT_BYTES;
+    const loadOff = u32[wIdx] + chunkStart;
+    const storeOff = u32[wIdx + 1] + chunkStart;
+    const disp = i32[wIdx + 2];
+    const baseReg = u8[bIdx + 12];
+    const opKind = u8[bIdx + 13];
+    const flags = u8[bIdx + 14];
+    const width = u8[bIdx + 15];
+    const arithOff = u32[wIdx + 4] + chunkStart;
+    const rec = {
+      loadOff,
+      storeOff,
+      arithOff,
+      disp,
+      baseReg,
+      opKind,
+      clamped: (flags & 1) !== 0,
+      isFloat: (flags & 2) !== 0,
+      width,
+      flags,
+    };
+    if (loadOff >= dedupLeft && storeOff < dedupRight) {
+      target.push(rec);
+    } else {
+      insertBoundaryHit(target, seen, rec);
+    }
   }
 }
 
@@ -128,31 +179,36 @@ function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
   const minBisectLen = Math.max((effOverlap * 4) & alignMask, 256);
   const chunkMaxOut = Math.min(CHUNK_MAX_OUT, maxOut + 1);
 
-  function scanRange(start, end, depth) {
+  function scanRange(start, end, depth, leftOverlap, rightOverlap) {
     const chunkLen = end - start;
     if (chunkLen < 4) return true;
 
+    const dedupLeft = start + leftOverlap;
+    const dedupRight = end - rightOverlap;
     const chunk = u8.subarray(start, end);
-    const chunkHits = scanChunk(chunk, chunkMaxOut);
-    if (chunkHits === null) {
+    const mid = (start + Math.floor(chunkLen / 2)) & alignMask;
+    const leftEnd = Math.min(end, (mid + effOverlap) & alignMask);
+    const rightStart = Math.max(start, (mid - effOverlap) & alignMask);
+    const canBisect = chunkMaxOut === CHUNK_MAX_OUT
+      && depth < MAX_BISECT_DEPTH
+      && chunkLen > minBisectLen
+      && leftEnd < end
+      && rightStart > start;
+    const count = scanChunk(chunk, chunkMaxOut, start, dedupLeft, dedupRight, hits, seen, canBisect);
+    if (count < 0) {
       return false;
     }
 
-    if (chunkMaxOut === CHUNK_MAX_OUT && chunkHits.length >= CHUNK_MAX_OUT) {
-      const mid = (start + Math.floor(chunkLen / 2)) & alignMask;
-      const leftEnd = Math.min(end, (mid + effOverlap) & alignMask);
-      const rightStart = Math.max(start, (mid - effOverlap) & alignMask);
-      if (depth < MAX_BISECT_DEPTH && chunkLen > minBisectLen && leftEnd < end && rightStart > start) {
-        if (!scanRange(start, leftEnd, depth + 1)) return false;
-        if (!scanRange(rightStart, end, depth + 1)) return false;
-        return true;
-      }
+    if (canBisect && count >= CHUNK_MAX_OUT) {
+      const bisectOverlap = leftEnd - rightStart;
+      if (!scanRange(start, leftEnd, depth + 1, leftOverlap, bisectOverlap)) return false;
+      if (!scanRange(rightStart, end, depth + 1, bisectOverlap, rightOverlap)) return false;
+      return true;
     }
 
-    if (chunkHits.length >= chunkMaxOut) {
+    if (count >= chunkMaxOut) {
       truncated = true;
     }
-    mergeChunkHits(hits, seen, chunkHits, start);
     return true;
   }
 
@@ -162,7 +218,9 @@ function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
     const chunkLen = chunkEnd - chunkStart;
     if (chunkLen < 4) break;
 
-    if (!scanRange(chunkStart, chunkEnd, 0)) {
+    const leftOverlap = chunkStart > 0 ? effOverlap : 0;
+    const rightOverlap = chunkEnd < u8.length ? effOverlap : 0;
+    if (!scanRange(chunkStart, chunkEnd, 0, leftOverlap, rightOverlap)) {
       return null;
     }
     if (chunkEnd >= u8.length) break;
@@ -176,35 +234,6 @@ function runChunkedScan(u8, maxOut, effChunkSize, scanChunk) {
   }
 
   return { hits, truncated };
-}
-
-function decodeWasmHits(buffer, outPtr, count) {
-  const dv = new DataView(buffer, outPtr, count * RMW_HIT_BYTES);
-  const out = new Array(count);
-  for (let i = 0; i < count; i++) {
-    const base = i * RMW_HIT_BYTES;
-    const loadOff = dv.getUint32(base + 0, true);
-    const storeOff = dv.getUint32(base + 4, true);
-    const disp = dv.getInt32(base + 8, true);
-    const baseReg = dv.getUint8(base + 12);
-    const opKind = dv.getUint8(base + 13);
-    const flags = dv.getUint8(base + 14);
-    const width = dv.getUint8(base + 15);
-    const arithOff = dv.getUint32(base + 16, true);
-    out[i] = {
-      loadOff,
-      storeOff,
-      arithOff,
-      disp,
-      baseReg,
-      opKind,
-      clamped: (flags & 1) !== 0,
-      isFloat: (flags & 2) !== 0,
-      width,
-      flags,
-    };
-  }
-  return out;
 }
 
 export function scanArm64RmwFields(bytes, opts = {}) {
@@ -233,18 +262,21 @@ export function scanArm64RmwFields(bytes, opts = {}) {
 
   if (ex) {
     try {
-      const wasmResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut) => {
+      const wasmResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut, start, dedupLeft, dedupRight, target, seen, canBisect) => {
         try {
           ex.hex_engine_scratch_reset();
           const inPtr = ex.hex_engine_scratch_alloc(chunk.length) >>> 0;
           const outPtr = ex.hex_engine_scratch_alloc(chunkMaxOut * RMW_HIT_BYTES) >>> 0;
           if (inPtr === 0 || outPtr === 0) {
             recordFallback('rmw_scanner:oom');
-            return null;
+            return -1;
           }
           new Uint8Array(ex.memory.buffer, inPtr, chunk.length).set(chunk);
           const count = ex.hex_scan_arm64_rmw_fields(inPtr, chunk.length, outPtr, chunkMaxOut) >>> 0;
-          return decodeWasmHits(ex.memory.buffer, outPtr, count);
+          if (!(canBisect && count >= CHUNK_MAX_OUT)) {
+            decodeAndMergeWasmHits(ex.memory.buffer, outPtr, count, start, dedupLeft, dedupRight, target, seen);
+          }
+          return count;
         } finally {
           ex.hex_engine_scratch_reset();
         }
@@ -264,9 +296,13 @@ export function scanArm64RmwFields(bytes, opts = {}) {
     }
   }
 
-  const jsResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut) => (
-    scanArm64RmwCore(chunk, chunkMaxOut, true).hits
-  ));
+  const jsResult = runChunkedScan(u8, maxOut, effChunkSize, (chunk, chunkMaxOut, start, dedupLeft, dedupRight, target, seen, canBisect) => {
+    const chunkHits = scanArm64RmwCore(chunk, chunkMaxOut, true).hits;
+    if (!(canBisect && chunkHits.length >= CHUNK_MAX_OUT)) {
+      mergeChunkHits(target, seen, chunkHits, start, dedupLeft, dedupRight);
+    }
+    return chunkHits.length;
+  });
 
   return {
     hits: jsResult.hits,

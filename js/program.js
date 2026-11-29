@@ -26,6 +26,111 @@ function lowerBoundDirect(values, addr) {
   }
   return lo;
 }
+
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+function sortBigUint64Order(to) {
+  const n = to.length;
+  const order = new Int32Array(n);
+  if (n < 256 || !IS_LITTLE_ENDIAN || !(to instanceof BigUint64Array)) {
+    for (let i = 0; i < n; i++) order[i] = i;
+    order.sort((a, b) => (to[a] < to[b] ? -1 : to[a] > to[b] ? 1 : a - b));
+    return order;
+  }
+
+  const u32 = new Uint32Array(to.buffer, to.byteOffset, n * 2);
+  const lo0 = u32[0];
+  const hi0 = u32[1];
+  let diffLo = 0;
+  let diffHi = 0;
+  for (let i = 1; i < n; i++) {
+    const j = i * 2;
+    diffLo |= u32[j] ^ lo0;
+    diffHi |= u32[j + 1] ^ hi0;
+  }
+
+  if ((diffLo | diffHi) === 0) {
+    for (let i = 0; i < n; i++) order[i] = i;
+    return order;
+  }
+
+  const counts = new Uint32Array(65536);
+  let src = order;
+  let dst = new Int32Array(n);
+  let firstPass = true;
+
+  // Pass 0: bits 0..15 (lo & 0xffff)
+  if ((diffLo & 0xffff) !== 0) {
+    for (let i = 0; i < n; i++) counts[u32[i * 2] & 0xffff]++;
+    let sum = 0;
+    for (let b = 0; b < 65536; b++) { const c = counts[b]; counts[b] = sum; sum += c; }
+    for (let i = 0; i < n; i++) dst[counts[u32[i * 2] & 0xffff]++] = i;
+    const t = src; src = dst; dst = t;
+    firstPass = false;
+  }
+
+  // Pass 1: bits 16..31 (lo >>> 16)
+  if ((diffLo >>> 16) !== 0) {
+    if (!firstPass) counts.fill(0);
+    for (let i = 0; i < n; i++) counts[u32[i * 2] >>> 16]++;
+    let sum = 0;
+    for (let b = 0; b < 65536; b++) { const c = counts[b]; counts[b] = sum; sum += c; }
+    if (firstPass) {
+      for (let i = 0; i < n; i++) dst[counts[u32[i * 2] >>> 16]++] = i;
+      firstPass = false;
+    } else {
+      for (let i = 0; i < n; i++) { const idx = src[i]; dst[counts[u32[idx * 2] >>> 16]++] = idx; }
+    }
+    const t = src; src = dst; dst = t;
+  }
+
+  // Pass 2: bits 32..47 (hi & 0xffff)
+  if ((diffHi & 0xffff) !== 0) {
+    if (!firstPass) counts.fill(0);
+    for (let i = 0; i < n; i++) counts[u32[i * 2 + 1] & 0xffff]++;
+    let sum = 0;
+    for (let b = 0; b < 65536; b++) { const c = counts[b]; counts[b] = sum; sum += c; }
+    if (firstPass) {
+      for (let i = 0; i < n; i++) dst[counts[u32[i * 2 + 1] & 0xffff]++] = i;
+      firstPass = false;
+    } else {
+      for (let i = 0; i < n; i++) { const idx = src[i]; dst[counts[u32[idx * 2 + 1] & 0xffff]++] = idx; }
+    }
+    const t = src; src = dst; dst = t;
+  }
+
+  // Pass 3: bits 48..63 (hi >>> 16)
+  if ((diffHi >>> 16) !== 0) {
+    if (!firstPass) counts.fill(0);
+    for (let i = 0; i < n; i++) counts[u32[i * 2 + 1] >>> 16]++;
+    let sum = 0;
+    for (let b = 0; b < 65536; b++) { const c = counts[b]; counts[b] = sum; sum += c; }
+    if (firstPass) {
+      for (let i = 0; i < n; i++) dst[counts[u32[i * 2 + 1] >>> 16]++] = i;
+      firstPass = false;
+    } else {
+      for (let i = 0; i < n; i++) { const idx = src[i]; dst[counts[u32[idx * 2 + 1] >>> 16]++] = idx; }
+    }
+    const t = src; src = dst; dst = t;
+  }
+
+  return src;
+}
+
+function toBigIntAddr(addr) {
+  if (typeof addr === 'bigint') return addr >= 0n ? addr : null;
+  if (typeof addr === 'number') return Number.isSafeInteger(addr) && addr >= 0 ? BigInt(addr) : null;
+  if (typeof addr === 'string') {
+    const text = addr.trim();
+    if (/^(?:\d+|0[xX][0-9a-fA-F]+)$/.test(text)) {
+      try {
+        const v = BigInt(text);
+        return v >= 0n ? v : null;
+      } catch { return null; }
+    }
+  }
+  return null;
+}
 export const PROGRAM_MERGE_LIMITS = Object.freeze({
   calls: 2_000_000,
   refs: 2_000_000,
@@ -219,6 +324,11 @@ export class ProgramIndex {
     const s = scan || {};
     this.region = region || null;
     this.regions = Array.isArray(s.regions) && s.regions.length ? s.regions.map((r)=>({ ...r, vmAddr:BigInt(r.vmAddr ?? 0), size:BigInt(r.size ?? 0) })) : (region ? [region] : []);
+    this._regionBounds = this.regions.map((r) => {
+      const vmAddr = BigInt(r.vmAddr ?? 0);
+      const size = BigInt(r.size ?? 0);
+      return { region: r, vmAddr, vmEnd: vmAddr + size };
+    });
     this.symbols = symbols || null;
     this.vmAddr = s.vmAddr != null ? s.vmAddr : (region ? region.vmAddr : 0n);
     const rawCallFrom = s.callFrom || new BigUint64Array(0);
@@ -235,8 +345,16 @@ export class ProgramIndex {
     this.refKind = rawRefKind.subarray(0, refCount);
     const singleKinds=s.kinds || new Uint8Array(0);
     this.kindRegions = Array.isArray(s.kindRegions) && s.kindRegions.length
-      ? s.kindRegions.map((k)=>({ regionId:k.regionId ?? null, vmAddr:BigInt(k.vmAddr ?? 0), words:Math.max(0,Number(k.words)||0), kinds:k.kinds||new Uint8Array(0), kindsCovered:Math.max(0,Number(k.kindsCovered)||0) }))
-      : (singleKinds.length || s.words ? [{ regionId:s.regionId ?? region?.id ?? null, vmAddr:BigInt(s.vmAddr ?? region?.vmAddr ?? 0), words:Math.max(0,Number(s.words)||0), kinds:singleKinds, kindsCovered:Math.max(0,Number(s.kindsCovered)||0) }] : []);
+      ? s.kindRegions.map((k) => {
+          const vmAddr = BigInt(k.vmAddr ?? 0);
+          const words = Math.max(0, Number(k.words) || 0);
+          return { regionId: k.regionId ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds: k.kinds || new Uint8Array(0), kindsCovered: Math.max(0, Number(k.kindsCovered) || 0) };
+        })
+      : (singleKinds.length || s.words ? (() => {
+          const vmAddr = BigInt(s.vmAddr ?? region?.vmAddr ?? 0);
+          const words = Math.max(0, Number(s.words) || 0);
+          return [{ regionId: s.regionId ?? region?.id ?? null, vmAddr, words, vmEnd: vmAddr + BigInt(words) * 4n, kinds: singleKinds, kindsCovered: Math.max(0, Number(s.kindsCovered) || 0) }];
+        })() : []);
     this.kinds = this.kindRegions.length===1 ? this.kindRegions[0].kinds : singleKinds;
     this.kindsCovered = this.kindRegions.length ? this.kindRegions.reduce((n,k)=>n+k.kindsCovered,0) : (s.kindsCovered || 0);
     this.callsCapped = !!s.callsCapped;
@@ -281,19 +399,13 @@ export class ProgramIndex {
 
   _callToOrder() {
     if (!this._byCallTo) {
-      const n = this.callTo.length, order = new Int32Array(n), to = this.callTo;
-      for (let i = 0; i < n; i++) order[i] = i;
-      order.sort((a, b) => (to[a] < to[b] ? -1 : to[a] > to[b] ? 1 : a - b));
-      this._byCallTo = order;
+      this._byCallTo = sortBigUint64Order(this.callTo);
     }
     return this._byCallTo;
   }
   _refToOrder() {
     if (!this._byRefTo) {
-      const n = this.refTo.length, order = new Int32Array(n), to = this.refTo;
-      for (let i = 0; i < n; i++) order[i] = i;
-      order.sort((a, b) => (to[a] < to[b] ? -1 : to[a] > to[b] ? 1 : a - b));
-      this._byRefTo = order;
+      this._byRefTo = sortBigUint64Order(this.refTo);
     }
     return this._byRefTo;
   }
@@ -304,8 +416,19 @@ export class ProgramIndex {
     return fn && !(fn.end != null && addr >= fn.end) ? fn.start : null;
   }
   _regionFor(addr) {
-    const a=BigInt(addr);
-    return this.regions.find((r)=>a>=BigInt(r.vmAddr) && a<BigInt(r.vmAddr)+BigInt(r.size)) || null;
+    const bounds = this._regionBounds;
+    const len = bounds.length;
+    if (len === 0) return null;
+    const a = typeof addr === 'bigint' ? addr : BigInt(addr);
+    if (len === 1) {
+      const b = bounds[0];
+      return a >= b.vmAddr && a < b.vmEnd ? b.region : null;
+    }
+    for (let i = 0; i < len; i++) {
+      const b = bounds[i];
+      if (a >= b.vmAddr && a < b.vmEnd) return b.region;
+    }
+    return null;
   }
   functionRange(addr) {
     if (!this.symbols || !this.symbols.functionCount) return null;
@@ -397,6 +520,61 @@ export class ProgramIndex {
     }
     return completeness(Array.from(seen.values()), this.refsCapped, 'refs', queryLimited, this.queryIncompleteReason);
   }
+  collectStringsByFunction(strings, maxStrings = 100000, maxRefsPerStr = 16, maxPerFunc = 16) {
+    if (!Array.isArray(strings) || strings.length === 0 || this.refTo.length === 0) return null;
+    const refLimit = queryLimit(maxRefsPerStr, 16);
+    if (refLimit <= 0) return null;
+    const order = this._refToOrder();
+    const orderLen = order.length;
+    if (orderLen === 0) return null;
+    const refTo = this.refTo;
+    const refFrom = this.refFrom;
+    const minRefTo = refTo[order[0]];
+    const maxRefTo = refTo[order[orderLen - 1]];
+    const map = new Map();
+    const seen = new Set();
+    const maxStrScan = Math.min(strings.length, maxStrings);
+    for (let si = 0; si < maxStrScan; si++) {
+      const st = strings[si];
+      if (!st || st.addr == null || typeof st.text !== 'string' || st.text.length < 3) continue;
+      const strAddr = toBigIntAddr(st.addr);
+      if (strAddr == null || strAddr < minRefTo || strAddr > maxRefTo) continue;
+      let i = lowerBound(refTo, order, strAddr);
+      if (i >= orderLen || refTo[order[i]] !== strAddr) continue;
+      if (i + 1 >= orderLen || refTo[order[i + 1]] !== strAddr) {
+        const fn = this.functionStartOf(refFrom[order[i]]);
+        if (typeof fn === 'bigint') {
+          let list = map.get(fn);
+          if (!list) {
+            list = [];
+            map.set(fn, list);
+          }
+          if (list.length < maxPerFunc) list.push(st.text);
+        }
+        continue;
+      }
+      seen.clear();
+      for (; i < orderLen; i++) {
+        const k = order[i];
+        if (refTo[k] !== strAddr) break;
+        const site = refFrom[k];
+        const fn = this.functionStartOf(site);
+        const key = fn != null ? fn : ('s' + site.toString());
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (typeof fn === 'bigint') {
+          let list = map.get(fn);
+          if (!list) {
+            list = [];
+            map.set(fn, list);
+          }
+          if (list.length < maxPerFunc) list.push(st.text);
+        }
+        if (seen.size >= refLimit) break;
+      }
+    }
+    return map.size > 0 ? map : null;
+  }
   refsFrom(start, end, limit = 400) {
     limit = queryLimit(limit, 400);
     const out = []; let i = lowerBoundDirect(this.refFrom, start), queryLimited = false;
@@ -410,13 +588,28 @@ export class ProgramIndex {
   statsOf(start, end) {
     const stats = { total: 0, covered: true, arith: 0, mul: 0, div: 0, logic: 0, shift: 0, farith: 0, fmul: 0, fconv: 0, simd: 0, load: 0, store: 0, cmp: 0, condbr: 0, branch: 0, call: 0, indcall: 0, ret: 0, csel: 0, atomic: 0, movimm: 0, adrp: 0, trap: 0, other: 0, numeric: 0, memory: 0 };
     if (this.unsupported) { stats.covered = false; stats.unsupported = true; stats.incompleteReason = 'unsupported-program-analysis'; return stats; }
-    const s=BigInt(start);
-    const lastAddr=end!=null?BigInt(end):s+4n;
-    if(lastAddr<=s){stats.covered=false;return stats;}
-    const spans=this.kindRegions.length?this.kindRegions:[{vmAddr:BigInt(this.vmAddr||0),words:this.words,kinds:this.kinds,kindsCovered:this.kindsCovered}];
-    const span=spans.find((k)=>s>=k.vmAddr && s<k.vmAddr+BigInt(k.words)*4n);
-    if(!span || !span.kinds.length){stats.covered=false;return stats;}
-    const spanEnd=span.vmAddr+BigInt(span.words)*4n;
+    const s = typeof start === 'bigint' ? start : BigInt(start);
+    const lastAddr = end != null ? (typeof end === 'bigint' ? end : BigInt(end)) : s + 4n;
+    if (lastAddr <= s) { stats.covered = false; return stats; }
+    let span = null;
+    const kr = this.kindRegions;
+    if (kr.length === 1) {
+      const k0 = kr[0];
+      if (s >= k0.vmAddr && s < k0.vmEnd) span = k0;
+    } else if (kr.length > 1) {
+      for (let i = 0; i < kr.length; i++) {
+        const k = kr[i];
+        if (s >= k.vmAddr && s < k.vmEnd) { span = k; break; }
+      }
+    } else if (this.kinds && this.kinds.length) {
+      const vmAddr = typeof this.vmAddr === 'bigint' ? this.vmAddr : BigInt(this.vmAddr || 0);
+      const vmEnd = vmAddr + BigInt(this.words) * 4n;
+      if (s >= vmAddr && s < vmEnd) {
+        span = { vmAddr, vmEnd, words: this.words, kinds: this.kinds, kindsCovered: this.kindsCovered };
+      }
+    }
+    if (!span || !span.kinds.length) { stats.covered = false; return stats; }
+    const spanEnd = span.vmEnd;
     const boundedEnd=lastAddr>spanEnd?spanEnd:lastAddr;
     if(lastAddr>spanEnd)stats.covered=false;
     const first=Number((s-span.vmAddr)/4n);
