@@ -15,7 +15,7 @@ export const ARM64_A64_SIMD_LOCKED_SCOPE_ID = 'arm64:a64:advanced-simd-fixed-wid
 // here means a silently shrunk or reordered corpus fails the dependency proof
 // instead of quietly proving a smaller claim.
 export const ARM64_A64_SIMD_LOCKED_CASE_COUNT = 891;
-export const ARM64_A64_SIMD_LOCKED_CORPUS_SHA256 = '7fe74945fe34e0f0c1f967297d53e25323d03bd446d701598211f15f49bedd4b';
+export const ARM64_A64_SIMD_LOCKED_CORPUS_SHA256 = '85918c723035608ba20975371dce17ddb42baf605d6ea76fbb2769747ce17728';
 
 export const ARM64_A64_SIMD_ORACLE_IDS = Object.freeze([
   'arm-a64-advanced-simd-encoding-tables',
@@ -288,7 +288,7 @@ export function validateArm64A64SimdDenominator() {
 
 export function arm64A64SimdCorpusSha256() {
   const hash = createHash('sha256');
-  for (const entry of [...ARM64_A64_SIMD_ASSEMBLY_CASES].sort((a, b) => a.id.localeCompare(b.id))) {
+  for (const entry of [...ARM64_A64_SIMD_ASSEMBLY_CASES].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
     hash.update(`${entry.id}\t${entry.registryMnemonic}\t${entry.form}\t${entry.assembly}\t${entry.expectedMnemonic}\n`);
   }
   return hash.digest('hex');

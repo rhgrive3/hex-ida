@@ -403,7 +403,7 @@ export function validateArm64A64MemoryDenominator() {
 
 export function arm64A64MemoryCorpusSha256() {
   const hash = createHash('sha256');
-  for (const entry of [...arm64A64MemoryEncodingCases()].sort((a, b) => a.id.localeCompare(b.id))) {
+  for (const entry of [...arm64A64MemoryEncodingCases()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
     hash.update(`${entry.id}\t${entry.familyId}\t${entry.mnemonic}\t${entry.asm}\t${entry.completeness}\n`);
   }
   return hash.digest('hex');

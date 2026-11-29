@@ -107,7 +107,7 @@ export function scanEvidenceWriters(rootDir = "js") {
     }
   }
   walk(rootDir);
-  return findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  return findings.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) || a.line - b.line);
 }
 
 export function validateEvidenceWriters(options = {}) {
