@@ -501,6 +501,10 @@ struct AnalysisCtx {
   uint32_t norm_len;
   uint32_t int_param_count;
   uint32_t fp_param_count;
+  bool is_swift_abi;
+  bool has_swift_self;
+  bool has_swift_error;
+  bool has_swift_async;
   const JumpTableInfo* jts;
   uint32_t jt_count;
   const uint8_t* call_argc;
@@ -1542,6 +1546,21 @@ static void process_insn(
           }
           first = false;
         }
+        if (ctx.has_swift_self) {
+          if (!first) tb->put_str(", ");
+          tb->put_str(((ctx.gpr_used & (1u << 20u)) != 0u) ? "x20" : "swift_self");
+          first = false;
+        }
+        if (ctx.has_swift_error) {
+          if (!first) tb->put_str(", ");
+          tb->put_str(((ctx.gpr_used & (1u << 21u)) != 0u) ? "x21" : "swift_error");
+          first = false;
+        }
+        if (ctx.has_swift_async) {
+          if (!first) tb->put_str(", ");
+          tb->put_str(((ctx.gpr_used & (1u << 22u)) != 0u) ? "x22" : "swift_async");
+          first = false;
+        }
         tb->put_str(");\n");
       } else {
         g_general_loss_flags |= kLossUnknownCallArgs;
@@ -1582,9 +1601,12 @@ static void process_insn(
   // BR Xn / BRAAZ / BRABZ / BRAA / BRAB (indirect branch / jump table / indirect tail call)
   if ((w & 0xFFFFFC1Fu) == 0xD61F0000u || (w & 0xFFFFF81Fu) == 0xD61F081Fu || (w & 0xFFFFF800u) == 0xD71F0800u) {
     const uint32_t rn = (w >> 5u) & 31u;
+    const bool has_rm = ((w & 0xFFFFF800u) == 0xD71F0800u);
+    const uint32_t rm = w & 31u;
     const JumpTableInfo* jt = find_jump_table(ctx, ctx.cur_insn_idx);
     if (!emit) {
       ctx.mark_gpr_read(rn);
+      if (has_rm && rm < 31u) ctx.mark_gpr_read(rm);
       if (jt && jt->resolved) {
         if (jt->index_reg < 31u) ctx.mark_gpr_read(jt->index_reg);
         ctx.uses_uint64_t = true;
@@ -10482,6 +10504,7 @@ HexStatus try_emit_arm64_general(
   // In JS-parity mode, tiny 2-word `op; ret` stubs not matched by simple/IR emitters
   // fall back to JS to preserve 0-diff parity (e.g. mov x0, x1; ret / add x0, x0, x9; ret).
   if ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
+      (emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) == 0u &&
       word_count == 2u && words[1] == 0xD65F03C0u &&
       (words[0] & 0x7FE0F000u) != 0x1AC02000u) {
     return HEX_ERR_UNSUPPORTED;
@@ -10945,6 +10968,171 @@ HexStatus try_emit_arm64_general(
       ctx.uses_int32 = true;
     }
   }
+  const bool swift_name =
+      (func_name_utf8 && func_name_len >= 2u && func_name_utf8[0] == '$' && (func_name_utf8[1] == 's' || func_name_utf8[1] == 'S' || func_name_utf8[1] == 'e')) ||
+      (func_name_utf8 && func_name_len >= 3u && func_name_utf8[0] == '_' && func_name_utf8[1] == '$' && (func_name_utf8[2] == 's' || func_name_utf8[2] == 'S' || func_name_utf8[2] == 'e')) ||
+      (func_name_utf8 && func_name_len >= 3u && func_name_utf8[0] == '_' && func_name_utf8[1] == 'T' && func_name_utf8[2] == '0') ||
+      (func_name_utf8 && func_name_len >= 4u && func_name_utf8[0] == '_' && func_name_utf8[1] == '_' && func_name_utf8[2] == 'T' && func_name_utf8[3] == '0') ||
+      (func_name_utf8 && func_name_len >= 7u && func_name_utf8[0] == '_' && func_name_utf8[1] == '_' && func_name_utf8[2] == 's' &&
+       func_name_utf8[3] == 'w' && func_name_utf8[4] == 'i' && func_name_utf8[5] == 'f' && func_name_utf8[6] == 't');
+  auto is_prologue_sp_save = [](uint32_t wk, uint32_t* out_mask) -> bool {
+    const uint32_t rn = (wk >> 5u) & 0x1Fu;
+    if (rn != 31u) return false;
+    const uint32_t op_stp = wk & 0xFFC00000u;
+    if (op_stp == 0xA9000000u || op_stp == 0xA9800000u || op_stp == 0xA8800000u || op_stp == 0xA8000000u) {
+      const uint32_t rt1 = wk & 0x1Fu;
+      const uint32_t rt2 = (wk >> 10u) & 0x1Fu;
+      if (out_mask) {
+        if (rt1 >= 20u && rt1 <= 22u) *out_mask |= (1u << rt1);
+        if (rt2 >= 20u && rt2 <= 22u) *out_mask |= (1u << rt2);
+      }
+      return true;
+    }
+    if ((wk & 0xFFC00000u) == 0xF9000000u ||
+        (wk & 0xFFE00C00u) == 0xF8000C00u ||
+        (wk & 0xFFE00C00u) == 0xF8000400u) {
+      const uint32_t rt = wk & 0x1Fu;
+      if (out_mask && rt >= 20u && rt <= 22u) *out_mask |= (1u << rt);
+      return true;
+    }
+    return false;
+  };
+  auto insn_writes_gpr = [](uint32_t w, uint32_t target_reg) -> bool {
+    // Reject branches, stores, and flag-setting compares (Rd == 31)
+    if (is_control_flow_or_call(w)) return false;
+    // Reject SIMD/FP load/store & data-processing encodings (V=1 / bit26+bit27).
+    if ((w & 0x0C000000u) == 0x0C000000u) return false;
+    // Load/Store Exclusive & Ordered stores (L=0): Rt/Rt2 are read; exclusive stores (bit23==0) write status Rs [20:16].
+    if ((w & 0x3F400000u) == 0x08000000u) {
+      return ((w & 0x00800000u) == 0u) && (((w >> 16u) & 0x1Fu) == target_reg);
+    }
+    // Detect GPR LDP/LDNP/LDPSW (V=0, bit26 included in mask) writing target_reg via Rt2 (bits [14:10]).
+    const uint32_t op_ldp = w & 0x3FC00000u;
+    if ((op_ldp == 0x29400000u || op_ldp == 0x29C00000u ||
+         op_ldp == 0x28C00000u || op_ldp == 0x28400000u) &&
+        (((w >> 10u) & 0x1Fu) == target_reg)) {
+      return true;
+    }
+    if ((w & 0x1Fu) != target_reg) return false;
+    // Exclude Load/Store stores (bit27=1, bit25=0) where Rt is read, not written
+    const uint32_t top4 = (w >> 28u) & 0xFu;
+    if ((w & 0x0A000000u) == 0x08000000u &&
+        (top4 & 0x3u) == 0x3u && ((w >> 22u) & 0x3u) == 0u) return false;
+    if (op_ldp == 0x29000000u || op_ldp == 0x29800000u || op_ldp == 0x28800000u || op_ldp == 0x28000000u) return false;
+    return true;
+  };
+  auto insn_reads_gpr_swift = [](uint32_t w, uint32_t target_reg) -> bool {
+    const uint32_t rn = (w >> 5u) & 0x1Fu;
+    const uint32_t rm = (w >> 16u) & 0x1Fu;
+    const uint32_t rt = w & 0x1Fu;
+    const uint32_t rt2 = (w >> 10u) & 0x1Fu;
+    // CBZ/CBNZ/TBZ/TBNZ read Rt
+    if ((w & 0x7E000000u) == 0x34000000u || (w & 0x7E000000u) == 0x36000000u) {
+      return rt == target_reg;
+    }
+    // BR/BLR/BRAAZ/BRABZ/BLRAAZ/BLRABZ read Rn; BRAA/BRAB/BLRAA/BLRAB read Rn and modifier Rm (bits [4:0])
+    if ((w & 0xFF9FFC1Fu) == 0xD61F0000u || (w & 0xFF9FF81Fu) == 0xD61F081Fu) return rn == target_reg;
+    if ((w & 0xFF9FF800u) == 0xD71F0800u) return rn == target_reg || rt == target_reg;
+    if (is_control_flow_or_call(w)) return false;
+    // Load/Store (bit27=1, bit25=0): base Rn is always read; GPR stores also read Rt (and Rt2 for pair stores).
+    if ((w & 0x0A000000u) == 0x08000000u) {
+      if (rn == target_reg) return true;
+      // Load/Store Exclusive & Ordered stores (STLR/STLLR/STXR/STLXR/STXP/STLXP, V=0, L=0).
+      if ((w & 0x3F400000u) == 0x08000000u) {
+        if (rt == target_reg) return true;
+        if ((w & 0x00200000u) != 0u && rt2 == target_reg) return true;
+        return false;
+      }
+      const uint32_t op_ldp = w & 0x3FC00000u;
+      if (op_ldp == 0x29000000u || op_ldp == 0x29800000u || op_ldp == 0x28800000u || op_ldp == 0x28000000u) {
+        return rt == target_reg || rt2 == target_reg;
+      }
+      const uint32_t top4 = (w >> 28u) & 0xFu;
+      if ((w & 0x04000000u) == 0u && (top4 & 0x3u) == 0x3u && ((w >> 22u) & 0x3u) == 0u) {
+        return rt == target_reg;
+      }
+      return false;
+    }
+    // Data-processing immediate (bit28=0, bit27=0, bit26=0, bit25=1 -> MOVZ/MOVN/MOVK/ADD/SUB/AND/ORR/EOR/BFM/ADR):
+    if ((w & 0x1C000000u) == 0x10000000u) {
+      // MOVZ/MOVN/ADR/ADRP do not read Rn; MOVK reads Rd; ADD/SUB/LOG/BFM read Rn.
+      const uint32_t op23 = (w >> 23u) & 0x7u;
+      if (op23 == 0x5u) {
+        // Move wide: MOVK has opc == 3 (bits 30:29 == 3)
+        return (((w >> 29u) & 0x3u) == 3u) && (rt == target_reg);
+      }
+      if ((w & 0x1F000000u) == 0x10000000u) return false;  // ADR/ADRP
+      return rn == target_reg;
+    }
+    // Data-processing register (op0 = x101 -> bit27=0, bit26=1, bit25=0): reads Rn, Rm (and Ra for 3-source MADD/MSUB).
+    if ((w & 0x0E000000u) == 0x0A000000u) {
+      if (rn == target_reg || rm == target_reg) return true;
+      if ((w & 0x1F000000u) == 0x1B000000u && rt2 == target_reg) return true;
+      return false;
+    }
+    return false;
+  };
+  // Detect callee-saved prologue saves of x20..x22 to [sp, ...], while still preserving real Swift live-in
+  // when a non-leaf Swift method saves x20/x22 in the prologue AND reads x20/x22 in the body before writing it.
+  uint32_t prologue_saved_swift_mask = 0u;
+  uint32_t prologue_end = 0u;
+  const uint32_t prologue_scan_limit = (word_count < 16u) ? word_count : 16u;
+  for (uint32_t k = 0u; k < prologue_scan_limit; ++k) {
+    const uint32_t wk = words[k];
+    if (is_control_flow_or_call(wk)) break;
+    if (is_prologue_sp_save(wk, &prologue_saved_swift_mask)) {
+      prologue_end = k + 1u;
+    }
+  }
+  uint32_t swift_live_in = ctx.gpr_read_before_write;
+  if (prologue_saved_swift_mask != 0u) {
+    uint32_t body_rbw = 0u;
+    uint32_t body_written = 0u;
+    for (uint32_t k = 0u; k < word_count; ++k) {
+      const uint32_t wk = words[k];
+      if (k < prologue_end && is_prologue_sp_save(wk, nullptr)) continue;
+      for (uint32_t r = 20u; r <= 22u; ++r) {
+        const uint32_t bit = 1u << r;
+        if ((prologue_saved_swift_mask & bit) == 0u || (body_written & bit) != 0u || (body_rbw & bit) != 0u) continue;
+        if (insn_reads_gpr_swift(wk, r)) {
+          body_rbw |= bit;
+        } else if (insn_writes_gpr(wk, r)) {
+          body_written |= bit;
+        }
+      }
+      if ((body_rbw | body_written) == prologue_saved_swift_mask) break;
+    }
+    swift_live_in = (ctx.gpr_read_before_write & ~prologue_saved_swift_mask) | body_rbw;
+  }
+  // Detect stripped Swift throwing call pattern: mov x21, xzr (0xAA1F03F5) / mov x21, #0 (0xD2800015) followed by BL and CBNZ/CBZ x21
+  // without an intervening write to x21 before BL or between BL and CBNZ/CBZ.
+  bool swift_throw_pattern = false;
+  for (uint32_t k = 0u; k + 2u < word_count; ++k) {
+    const uint32_t wk = words[k];
+    if (wk == 0xAA1F03F5u || wk == 0xD2800015u) {
+      for (uint32_t j = k + 1u; j < word_count && j <= k + 8u; ++j) {
+        if ((words[j] & 0xFC000000u) == 0x94000000u) {
+          for (uint32_t m = j + 1u; m < word_count && m <= j + 4u; ++m) {
+            if ((words[m] & 0xFF00001Fu) == 0xB5000015u || (words[m] & 0xFF00001Fu) == 0xB4000015u) {
+              swift_throw_pattern = true;
+              break;
+            }
+            if (insn_writes_gpr(words[m], 21u)) break;
+          }
+        } else if (insn_writes_gpr(words[j], 21u)) {
+          break;
+        }
+        if (swift_throw_pattern) break;
+      }
+    }
+    if (swift_throw_pattern) break;
+  }
+  ctx.is_swift_abi = ((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) || swift_name || swift_throw_pattern;
+  ctx.has_swift_self = ctx.is_swift_abi && ((swift_live_in & (1u << 20u)) != 0u);
+  ctx.has_swift_error = ctx.is_swift_abi &&
+      (((swift_live_in & (1u << 21u)) != 0u) ||
+       (swift_throw_pattern && ((prologue_saved_swift_mask & (1u << 21u)) == 0u)));
+  ctx.has_swift_async = ctx.is_swift_abi && ((swift_live_in & (1u << 22u)) != 0u);
   ctx.norm_name = norm_name;
   ctx.norm_len = norm_len;
   ctx.int_param_count = int_param_count;
@@ -11066,7 +11254,7 @@ HexStatus try_emit_arm64_general(
   else tb.put_str("void ");
   tb.put_bytes(norm_name, norm_len);
   tb.put_char('(');
-  if (int_param_count == 0u && fp_param_count == 0u) {
+  if (int_param_count == 0u && fp_param_count == 0u && !ctx.has_swift_self && !ctx.has_swift_error && !ctx.has_swift_async) {
     tb.put_str("void");
   } else {
     bool first = true;
@@ -11086,6 +11274,21 @@ HexStatus try_emit_arm64_general(
       tb.put_u64_dec(r + 1u);
       first = false;
     }
+    if (ctx.has_swift_self) {
+      if (!first) tb.put_str(", ");
+      tb.put_str("uint64 swift_self");
+      first = false;
+    }
+    if (ctx.has_swift_error) {
+      if (!first) tb.put_str(", ");
+      tb.put_str("uint64 swift_error");
+      first = false;
+    }
+    if (ctx.has_swift_async) {
+      if (!first) tb.put_str(", ");
+      tb.put_str("uint64 swift_async");
+      first = false;
+    }
   }
   tb.put_str(")\n{\n");
 
@@ -11096,6 +11299,9 @@ HexStatus try_emit_arm64_general(
   const uint32_t orig_gpr_used = ctx.gpr_used;
   const uint32_t orig_fp_used = ctx.fp_used;
   const uint32_t orig_q_used = ctx.q_used;
+  const bool orig_has_swift_self = ctx.has_swift_self;
+  const bool orig_has_swift_error = ctx.has_swift_error;
+  const bool orig_has_swift_async = ctx.has_swift_async;
 
   // Local declarations (grouped zero-init scratch x8..x30, 4 per line).
   auto emit_local_decls = [&](TextBuf& dst, bool emit_nzcv, uint32_t gpr_mask, uint32_t fp_mask, uint32_t q_mask) {
@@ -11145,7 +11351,10 @@ HexStatus try_emit_arm64_general(
         if (grp == 0u) dst.put_str("    uint64 x");
         else dst.put_str(", x");
         dst.put_u64_dec(r);
-        dst.put_str(" = 0");
+        if (r == 20u && orig_has_swift_self) dst.put_str(" = swift_self");
+        else if (r == 21u && orig_has_swift_error) dst.put_str(" = swift_error");
+        else if (r == 22u && orig_has_swift_async) dst.put_str(" = swift_async");
+        else dst.put_str(" = 0");
         if (++grp == 4u) {
           dst.put_str(";\n");
           grp = 0u;

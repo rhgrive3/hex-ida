@@ -3,7 +3,7 @@ import {
   isRegisteredABIPlugin, abiPluginRegistryDigest, abiPluginRegistryGeneration,
 } from './registry.js';
 import { AAPCS64_ABI, AAPCS64_ILP32_ABI } from './aapcs64.js';
-import { DARWIN_ARM64_ABI } from './darwin-arm64.js';
+import { DARWIN_ARM64_ABI, DARWIN_SWIFT_ARM64_ABI } from './darwin-arm64.js';
 import { SYSV_AMD64_ABI, SYSV_AMD64_ILP32_ABI as BASE_SYSV_AMD64_ILP32_ABI } from './sysv-amd64.js';
 import { MICROSOFT_X64_ABI } from './microsoft-x64.js';
 import { MICROSOFT_VECTORCALL_ABI } from './microsoft-vectorcall.js';
@@ -93,6 +93,7 @@ const UNKNOWN_ABI = new ABIPlugin({
 });
 
 registerABIPlugin(DARWIN_ARM64_ABI);
+registerABIPlugin(DARWIN_SWIFT_ARM64_ABI);
 registerABIPlugin(AAPCS64_ABI);
 registerABIPlugin(AAPCS64_ILP32_ABI);
 registerABIPlugin(SYSV_AMD64_ABI);
@@ -107,7 +108,7 @@ registerABIPlugin(UNKNOWN_ABI);
 export {
   ABIPlugin, registerABIPlugin, abiPlugin, abiPlugins, findABIPlugin,
   isRegisteredABIPlugin, abiPluginRegistryDigest, abiPluginRegistryGeneration,
-  AAPCS64_ABI, AAPCS64_ILP32_ABI, DARWIN_ARM64_ABI,
+  AAPCS64_ABI, AAPCS64_ILP32_ABI, DARWIN_ARM64_ABI, DARWIN_SWIFT_ARM64_ABI,
   SYSV_AMD64_ABI, SYSV_AMD64_ILP32_ABI, MICROSOFT_X64_ABI, MICROSOFT_VECTORCALL_ABI, UNKNOWN_ABI,
   RISCV_LP64_ABI, RISCV_LP64F_ABI, RISCV_LP64D_ABI,
 };

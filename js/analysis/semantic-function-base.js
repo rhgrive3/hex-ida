@@ -576,7 +576,7 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
   const architectureMatches = !targetArchitectureText
     || targetArchitectureText === String(architectureId || '').trim().toLowerCase()
     || (targetArchitectureText === 'arm64e' && String(architectureId || '').trim().toLowerCase() === 'arm64');
-  const platformMatches = pluginId === 'darwin-arm64' ? (() => {
+  const platformMatches = (pluginId === 'darwin-arm64' || pluginId === 'darwin-swift-arm64') ? (() => {
     try {
       return plugin?.platformPredicate?.({
         architecture:targetArchitectureText || String(architectureId || '').trim().toLowerCase(),
@@ -594,7 +594,7 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
   // Share the registry's platform-qualified arm64e mapping, including its
   // supported simulator profiles; a second platform list drifts independently.
   const arm64eProfileMatches = targetArchitectureText !== 'arm64e'
-    || resolveABIPlugin({ architecture:targetArchitectureText, platform:platformId }) === plugin;
+    || resolveABIPlugin({ abiId:pluginId, architecture:targetArchitectureText, platform:platformId }) === plugin;
   const supported = !!plugin && registryRegistered && !!registryDigest
     && plugin.supported !== false && pluginId !== 'unknown'
     && !!semanticVersion && !!semanticIdentity && !!architectureId
@@ -1379,9 +1379,16 @@ export function analyzeDecodedSemanticFunction(input = {}, options = {}) {
   const architecturePlugin = architecturePluginV2(architectureId);
   if (!architecturePlugin) throw new TypeError(`semantic-function-unsupported-architecture:${architectureId}`);
   const endianness = normalizeSemanticEndianness(input, architecturePlugin);
-  const abiPlugin = resolveABIPlugin({ architecture:architectureId, platform:input.platform, abiId:input.abiId });
+  const abiPlugin = resolveABIPlugin({
+    architecture:architectureId,
+    platform:input.platform,
+    abiId:input.abiId,
+    callingConvention:input.callingConvention ?? input.functionPrototype?.callingConvention ?? null,
+  });
   if (!abiPlugin?.supported) throw new TypeError('semantic-function-supported-abi-required');
-  if (abiPlugin.architectureId !== architectureId) throw new TypeError('semantic-function-abi-architecture-mismatch');
+  const abiArchMatches = abiPlugin.architectureId === architectureId
+    || (architectureId === 'arm64e' && abiPlugin.architectureId === 'arm64' && (abiPlugin.id === 'darwin-arm64' || abiPlugin.id === 'darwin-swift-arm64'));
+  if (!abiArchMatches) throw new TypeError('semantic-function-abi-architecture-mismatch');
   const decoderSemanticVersion = assertRequiredString(input.decoderSemanticVersion, 'decoder-semantic-version');
   const binaryId = assertRequiredString(input.binaryId, 'binary-id');
   const sliceId = assertRequiredString(input.sliceId, 'slice-id');
