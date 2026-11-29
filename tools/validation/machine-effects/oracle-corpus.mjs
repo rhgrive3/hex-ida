@@ -46,7 +46,7 @@ export function createCorpus(cases = [], {
     const caseValue = validateCorpusCase(item);
     assertProfileCase(caseValue);
     return caseValue;
-  }).sort((a, b) => a.caseId.localeCompare(b.caseId));
+  }).sort((a, b) => (a.caseId < b.caseId ? -1 : a.caseId > b.caseId ? 1 : 0));
   const ids = normalized.map((item) => item.caseId);
   if (new Set(ids).size !== ids.length) fail('corpus-duplicate-case-id');
   const profileIds = [...new Set(normalized.map((item) => item.profileId))].sort();

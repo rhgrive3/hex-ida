@@ -14,7 +14,7 @@ export function countFunctionStates(functions) {
     const state = typeof fn?.state === 'string' && fn.state ? fn.state : 'UNKNOWN';
     counts.set(state, (counts.get(state) ?? 0) + 1);
   }
-  return Object.fromEntries([...counts].sort(([left], [right]) => left.localeCompare(right)));
+  return Object.fromEntries([...counts].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 }
 
 export function classifySubjectResult(result) {

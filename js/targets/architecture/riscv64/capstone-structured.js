@@ -124,9 +124,14 @@
   }
 
   function verifyVersion(M) {
-    const major = M._malloc(4);
-    const minor = M._malloc(4);
+    let major = 0;
+    let minor = 0;
     try {
+      major = M._malloc(4);
+      minor = M._malloc(4);
+      if (!major || !minor) {
+        throw new Error('riscv64-capstone-version-alloc-failed');
+      }
       M.ccall('cs_version', 'number', ['pointer', 'pointer'], [major, minor]);
       const actualMajor = M.getValue(major, 'i32');
       const actualMinor = M.getValue(minor, 'i32');
@@ -135,8 +140,8 @@
       }
       return Object.freeze({ major: actualMajor, minor: actualMinor });
     } finally {
-      M._free(major);
-      M._free(minor);
+      if (major) M._free(major);
+      if (minor) M._free(minor);
     }
   }
 

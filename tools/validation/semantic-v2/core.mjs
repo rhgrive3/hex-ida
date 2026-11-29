@@ -41,7 +41,7 @@ export function canonicalClone(value) {
 }
 
 export function sortedUnique(values) {
-  return [...new Set(values.map(String))].sort((a, b) => a.localeCompare(b));
+  return [...new Set(values.map(String))].sort(compareCodeUnit);
 }
 
 export function asArray(value) {
@@ -69,7 +69,7 @@ export function walkFiles(root, relativeDirs, accept = (file) => /\.(?:m?js)$/.t
     }
   };
   for (const relative of relativeDirs) visit(path.join(root, relative));
-  return files.sort((a, b) => a.localeCompare(b));
+  return files.sort(compareCodeUnit);
 }
 
 export function relativePosix(root, file) {
