@@ -1,0 +1,248 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { idaStyleLines, idaStyleText, IDA_STAGE_ORDER } from '../../js/decompiler/ida-style.js';
+
+function style(code, options = {}) {
+  return idaStyleText(code, options).code;
+}
+
+/* ── §3 Stage Pipeline Hooks & Bail Contract ─────────────────────────── */
+
+test('IDA_STAGE_ORDER defines the §3 five-stage order', () => {
+  assert.deepEqual(IDA_STAGE_ORDER, ['structure', 'types', 'variables', 'names', 'layout']);
+});
+
+test('§3 stage hooks run in order (L4 -> L3 -> L7 -> L8) and bail cleanly on null/throw', () => {
+  const src = `int f(uint64 a1)
+{
+    uint64 x0 = a1;
+    return (int32_t)(x0 + 1);
+}`;
+  const order = [];
+  const baseline = style(src);
+  const withNullHooks = style(src, {
+    stages: {
+      structureLoops: () => { order.push('L4:structureLoops'); return null; },
+      rewritePointers: () => { order.push('L3:rewritePointers'); return undefined; },
+      annotateNames: () => { order.push('L7:annotateNames'); return null; },
+      polishLayout: () => { order.push('L8:polishLayout'); throw new Error('simulated failure'); },
+    },
+  });
+  assert.deepEqual(order, [
+    'L4:structureLoops',
+    'L3:rewritePointers',
+    'L7:annotateNames',
+    'L8:polishLayout',
+  ]);
+  assert.equal(withNullHooks, baseline, 'null/undefined/throwing hooks must bail without altering output');
+});
+
+test('§3 stage hooks can transform records when returning a new record array', () => {
+  const src = `int f(uint64 a1)
+{
+    return (int32_t)a1;
+}`;
+  const out = style(src, {
+    polishLayout: ({ recs }) => recs.map((r) => (r.code.startsWith('return ') ? { ...r, cmt: '// polished' } : r)),
+  });
+  assert.match(out, /return a1; \/\/ polished/);
+});
+
+/* ── Rewrite Examples (書き換える例) ─────────────────────────────────── */
+
+test('DCE removes self-assignments, pure NOPs, ARM64 NOP hints, and unreachable statements', () => {
+  const out = style(`int f(uint64 a1)
+{
+    uint32_t v1 = (uint32_t)a1;
+    v1 = v1;
+    (void)0;
+    (void)0; /* nop */
+    (void)0; /* arm64 insn 0xD503201F */
+    (void)(v1 + 5);
+    return v1;
+    v1 = 99;
+    return 0;
+}`);
+  assert.doesNotMatch(out, /v1 = v1/);
+  assert.doesNotMatch(out, /\(void\)/);
+  assert.doesNotMatch(out, /99/);
+  assert.match(out, /return a1;|return v1;/);
+});
+
+test('straight-line dead stores are eliminated even when labels/gotos exist elsewhere', () => {
+  const out = style(`int f(uint64 a1)
+{
+    uint64 x0 = 0;
+    if (a1 == 0) goto loc_done;
+    x0 = (uint64)puts("hello");
+    x0 = 42;
+    return (int32_t)x0;
+loc_done:
+    return 0;
+}`);
+  assert.match(out, /puts\("hello"\);/);
+  assert.doesNotMatch(out, /=\s*(?:\(unsigned __int64\)\s*)?puts\("hello"\)/);
+  assert.match(out, /return 42;/);
+});
+
+test('single-use temp inlining handles compound assign, memory store, do-while cond, and call-into-call', () => {
+  const out = style(`void f(uint64 a1, uint64 a2)
+{
+    uint32_t x8 = 0;
+    uint32_t x9 = 0;
+    uint32_t x10 = 0;
+    x8 = (uint32_t)a1 + 3;
+    x9 += x8;
+    x10 = (uint32_t)sub_1000(5);
+    printf("%d\\n", x10);
+    do {
+        x9 = x9 + 1;
+        x8 = x9 + 2;
+    } while (x8 < 20);
+}`);
+  assert.match(out, /\+=\s*a1 \+ 3|\+=\s*\(unsigned int\)a1 \+ 3/);
+  assert.match(out, /printf\("%d\\n",\s*(?:\(unsigned int\))?sub_1000\(5\)\);/);
+  assert.match(out, /while\s*\(\s*v\d+ \+ 2 < 20\s*\);/);
+});
+
+test('compound assignments handle commutative ops and same-type cast-wrapped updates', () => {
+  const out = style(`int f(uint64 a1, uint64 a2)
+{
+    uint32_t x8 = (uint32_t)a1;
+    uint32_t x9 = (uint32_t)a2;
+    do {
+        x8 = x9 * x8;
+        x9 = (uint32_t)(x9 - 1);
+    } while (x9 != 0);
+    return (int32_t)x8;
+}`);
+  assert.match(out, /\*=/);
+  assert.match(out, /--[av]\d+;/);
+});
+
+test('drops redundant else after return and folds short pure if-return-return to ternary', () => {
+  const out = style(`int f(int a1, int a2)
+{
+    if (a1 < 0) {
+        return -1;
+    } else {
+        if (a2 > 10) {
+            return 1;
+        }
+        return 0;
+    }
+}`);
+  assert.doesNotMatch(out, /\belse\b/);
+  assert.match(out, /return a2 > 10 \? 1 : 0;/);
+});
+
+test('handles K&R-style function signatures, NEON dup loops, identity arithmetic, and (size_t) literals', () => {
+  const out = style(`/* hex: fixed-width integer types */
+int32 add_kr(uint64 a1, uint64 a2) {
+    uint64 x0 = (uint64)malloc((size_t)40);
+    uint128 q0 = 0;
+    { uint32_t __el = (uint32_t)a1; uint128 __vr = 0; for (int __k = 0; __k < 4; ++__k) __vr |= (uint128)__el << (__k * 32); q0 = __vr; }
+    use_vec(q0);
+    free((void *)x0);
+    return (int32_t)(a1 + 0 + (a2 << 0));
+}`);
+  assert.doesNotMatch(out, /hex: fixed-width/);
+  assert.match(out, /malloc\(40\)/);
+  assert.match(out, /vdupq_n_u32\(/);
+  assert.doesNotMatch(out, /\+ 0\b|<< 0\b/);
+});
+
+/* ── Do-Not-Rewrite Examples (書き換えてはいけない例) ─────────────────── */
+
+test('never removes unknown unlifted arm64 insn comments, memory reads, or side-effecting (void) calls', () => {
+  const out = style(`void f(uint64 a1)
+{
+    (void)0; /* arm64 insn 0xD5033BBF */
+    (void)(*(uint32_t *)a1);
+    (void)side_effect();
+}`);
+  assert.match(out, /arm64 insn 0xD5033BBF/, 'memory barrier / unknown insn NOP comment must be preserved');
+  assert.match(out, /\*a1|\*\(_DWORD \*\)a1/, 'memory read inside (void) must be preserved');
+  assert.match(out, /side_effect\(\)/, 'side-effecting call inside (void) must be preserved');
+});
+
+test('never deletes labeled code after a return as unreachable', () => {
+  const out = style(`int f(int a1)
+{
+    if (a1 == 0) goto loc_target;
+    return 1;
+loc_target:
+    return 2;
+}`);
+  assert.match(out, /loc_target:/);
+  assert.match(out, /return 2;/);
+});
+
+test('never inlines a temp across a write to its dependency or a memory write', () => {
+  const out1 = style(`int f(int a1)
+{
+    int x8 = a1 + 1;
+    a1 = 99;
+    return x8 + a1;
+}`);
+  assert.match(out1, /v\d+ = a1 \+ 1;|a1 = 99;/);
+  assert.doesNotMatch(out1, /return \(?a1 \+ 1\)? \+ a1;/, 'must not inline x8 past a1 = 99');
+
+  const out2 = style(`int f(uint64 a1, uint64 a2)
+{
+    uint32_t x8 = *(uint32_t *)a1;
+    *(uint32_t *)a2 = 0;
+    return (int32_t)x8;
+}`);
+  assert.match(out2, /\*a1|\*\(_DWORD \*\)a1/);
+  assert.match(out2, /=\s*0;/);
+  // x8 must be loaded BEFORE *a2 = 0 (since a1 and a2 may alias)
+  assert.ok(out2.indexOf('*a1') < out2.indexOf('= 0;') || out2.indexOf('a1') < out2.indexOf('= 0;'));
+  assert.doesNotMatch(out2, /return \*a1;/, 'must not sink memory load past potential aliasing store');
+});
+
+test('never turns non-commutative subtraction or 64-bit narrowing cast into compound assign', () => {
+  const out = style(`uint64 f(uint64 a1, uint64 a2)
+{
+    uint64 x8 = a1;
+    x8 = a2 - x8;
+    x8 = (uint32_t)(x8 - 1);
+    return x8;
+}`);
+  assert.doesNotMatch(out, /-= a2;/, 'x8 = a2 - x8 is NOT x8 -= a2');
+  assert.doesNotMatch(out, /--[av]\d+;/, '64-bit x8 = (uint32_t)(x8 - 1) zeros upper 32 bits and is NOT --x8');
+});
+
+test('never inlines I/O calls like printf into another function call argument list', () => {
+  const out = style(`void f(void)
+{
+    uint64 x0 = (uint64)printf("step 1\\n");
+    sub_2000(x0, 2);
+}`);
+  assert.doesNotMatch(out, /sub_2000\([^)]*printf/, 'must not nest printf inside sub_2000 arguments');
+});
+
+test('never folds if-return-return into ternary when second return contains a call', () => {
+  const out = style(`int f(int a1)
+{
+    if (a1 == 0)
+        return 0;
+    return helper(a1);
+}`);
+  assert.doesNotMatch(out, /\?.*helper/, 'impure call return should stay an explicit if guard');
+});
+
+test('idaStyleLines is deterministic across repeated runs', () => {
+  const lines = [
+    'int f(uint64 a1) {',
+    '    uint32_t x8 = (uint32_t)a1;',
+    '    x8 = x8;',
+    '    (void)0;',
+    '    return (int32_t)(x8 + 0);',
+    '}',
+  ];
+  const r1 = idaStyleLines(lines);
+  const r2 = idaStyleLines(lines);
+  assert.deepEqual(r1, r2);
+  assert.equal(r1.applied, true);
+});
