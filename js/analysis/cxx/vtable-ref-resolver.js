@@ -19,6 +19,8 @@ import { getEngineMode, recordWasmCall, recordFallback } from '../../core/hex-en
 const SCRATCH_BUDGET_BYTES = 1472 * 1024; // stay safely under 1536 KiB scratch arena
 const BLOOM_WORDS = 512; // 16,384-bit 4 KiB-page Bloom filter
 const BLOOM_MASK = (BLOOM_WORDS * 32) - 1;
+const TWO_POW_32 = 4294967296;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 function toBigIntSafe(v) {
   if (typeof v === 'bigint') return v >= 0n ? v : null;
@@ -34,6 +36,20 @@ function toBigIntSafe(v) {
     }
   }
   return null;
+}
+
+function toSafeVaNumber(v) {
+  if (typeof v === 'bigint') {
+    return (v >= 0n && v <= MAX_SAFE_BIGINT) ? Number(v) : -1;
+  }
+  if (typeof v === 'number') {
+    return (Number.isSafeInteger(v) && v >= 0) ? v : -1;
+  }
+  if (typeof v === 'string') {
+    const b = toBigIntSafe(v);
+    return (b != null && b <= MAX_SAFE_BIGINT) ? Number(b) : -1;
+  }
+  return -1;
 }
 
 function compareLex(a, b) {
@@ -67,47 +83,108 @@ function findTextSection(image) {
   return null;
 }
 
-function normalizeRanges(functions, textVa, textEnd) {
-  if (!Array.isArray(functions) || functions.length === 0) return [];
+/**
+ * Single-pass candidate function collector (53-bit safe Number arithmetic, zero intermediate
+ * `{ start, end }` object allocations, single BigInt->Number conversion per function on the
+ * sorted BigInt[] fast path).
+ *
+ * Returns `{ candFnVas, candStarts, candEnds, count }`.
+ */
+function collectCandidateRanges(functions, textVa, textEnd, textVaNum, codeLen, existingByFn) {
+  const emptyResult = { candFnVas: null, candStarts: null, candEnds: null, count: 0 };
+  if (!Array.isArray(functions) || functions.length === 0) return emptyResult;
 
-  // Fast path: already sorted array of BigInt function starts (e.g. LC_FUNCTION_STARTS)
+  const n = functions.length;
+  const textEndNum = textVaNum + codeLen;
+
+  // Fast path: sorted array of BigInt function starts (e.g. LC_FUNCTION_STARTS with 100k+ entries).
+  // Converts each BigInt once to a 53-bit Number and resolves the previous entry's end offset
+  // on the next distinct address (zero lookahead loops, zero BigInt subtraction).
   if (typeof functions[0] === 'bigint') {
-    let allBigIntSorted = true;
-    let prev = functions[0];
-    for (let i = 1; i < functions.length; i++) {
-      const cur = functions[i];
-      if (typeof cur !== 'bigint' || cur < prev) {
-        allBigIntSorted = false;
+    const candFnVas = new Array(n);
+    const candStarts = new Uint32Array(n);
+    const candEnds = new Uint32Array(n);
+    let count = 0;
+    let sortedOk = true;
+    let prevRawNum = -1;
+    let prevValidNum = -1;
+    let openCandIdx = -1; // index in cand* whose end offset awaits the next distinct start
+
+    for (let i = 0; i < n; i++) {
+      const curS = functions[i];
+      if (typeof curS !== 'bigint') {
+        sortedOk = false;
         break;
       }
-      prev = cur;
-    }
-    if (allBigIntSorted) {
-      const out = [];
-      let prevStart = -1n;
-      const n = functions.length;
-      for (let i = 0; i < n; i++) {
-        const curS = functions[i];
-        if (curS < textVa || curS >= textEnd || curS === prevStart) continue;
-        prevStart = curS;
-        let nextS = textEnd;
-        for (let j = i + 1; j < n; j++) {
-          const cand = functions[j];
-          if (cand > curS) {
-            nextS = cand < textEnd ? cand : textEnd;
-            break;
-          }
+      if (curS > MAX_SAFE_BIGINT) {
+        if (i > 0 && curS < functions[i - 1]) {
+          sortedOk = false;
+          break;
         }
-        if (nextS > curS) out.push({ start: curS, end: nextS });
+        // Above textEndNum: closes any open candidate at codeLen
+        if (openCandIdx >= 0) {
+          if (candStarts[openCandIdx] + 4 <= codeLen) {
+            candEnds[openCandIdx] = codeLen;
+            count++;
+          }
+          openCandIdx = -1;
+        }
+        prevRawNum = Number.MAX_SAFE_INTEGER;
+        continue;
       }
-      return out;
+      const curNum = Number(curS);
+      if (i > 0 && curNum < prevRawNum) {
+        sortedOk = false;
+        break;
+      }
+      prevRawNum = curNum;
+
+      if (curNum < textVaNum) continue;
+
+      if (curNum >= textEndNum) {
+        if (openCandIdx >= 0) {
+          if (candStarts[openCandIdx] + 4 <= codeLen) {
+            candEnds[openCandIdx] = codeLen;
+            count++;
+          }
+          openCandIdx = -1;
+        }
+        continue;
+      }
+
+      if (curNum === prevValidNum) continue;
+      prevValidNum = curNum;
+
+      const curOff = curNum - textVaNum;
+      if (openCandIdx >= 0) {
+        if (candStarts[openCandIdx] + 4 <= curOff) {
+          candEnds[openCandIdx] = curOff;
+          count++;
+        }
+        openCandIdx = -1;
+      }
+
+      if (existingByFn && existingByFn.has(curS)) continue;
+
+      candFnVas[count] = curS;
+      candStarts[count] = curOff;
+      openCandIdx = count;
+    }
+
+    if (sortedOk) {
+      if (openCandIdx >= 0 && candStarts[openCandIdx] + 4 <= codeLen) {
+        candEnds[openCandIdx] = codeLen;
+        count++;
+      }
+      return { candFnVas, candStarts, candEnds, count };
     }
   }
 
+  // General path: unsorted or object-shaped function descriptors
   const starts = [];
   let isSorted = true;
   let prevS = null;
-  for (let i = 0; i < functions.length; i++) {
+  for (let i = 0; i < n; i++) {
     const f = functions[i];
     let s = null;
     let e = null;
@@ -126,19 +203,28 @@ function normalizeRanges(functions, textVa, textEnd) {
     prevS = s;
     starts.push({ s, e });
   }
-  if (starts.length === 0) return [];
+  if (starts.length === 0) return emptyResult;
   if (!isSorted) {
     starts.sort((a, b) => (a.s < b.s ? -1 : a.s > b.s ? 1 : 0));
   }
 
-  const out = [];
-  for (let i = 0; i < starts.length; i++) {
+  const m = starts.length;
+  const candFnVas = new Array(m);
+  const candStarts = new Uint32Array(m);
+  const candEnds = new Uint32Array(m);
+  let count = 0;
+  let lastStart = -1n;
+
+  for (let i = 0; i < m; i++) {
     const curS = starts[i].s;
-    if (out.length > 0 && out[out.length - 1].start === curS) continue;
+    if (curS === lastStart) continue;
+    lastStart = curS;
+    if (existingByFn && existingByFn.has(curS)) continue;
+
     let curE = starts[i].e;
     if (curE == null || curE <= curS) {
       let nextS = textEnd;
-      for (let j = i + 1; j < starts.length; j++) {
+      for (let j = i + 1; j < m; j++) {
         if (starts[j].s > curS) {
           nextS = starts[j].s;
           break;
@@ -146,10 +232,16 @@ function normalizeRanges(functions, textVa, textEnd) {
       }
       curE = nextS;
     }
-    if (curE > textEnd) curE = textEnd;
-    if (curE > curS) out.push({ start: curS, end: curE });
+    const fStart = Number(curS) - textVaNum;
+    const fEnd = curE >= textEnd ? codeLen : Math.min(codeLen, Number(curE) - textVaNum);
+    if (fStart >= 0 && fStart + 4 <= fEnd && (textVaNum + fEnd) <= textEndNum) {
+      candFnVas[count] = curS;
+      candStarts[count] = fStart;
+      candEnds[count] = fEnd;
+      count++;
+    }
   }
-  return out;
+  return { candFnVas, candStarts, candEnds, count };
 }
 
 function resolveWasmExports(opts) {
@@ -365,36 +457,36 @@ export function resolveVtableRefOwners(opts = {}) {
   }
   if (!codeBytes || codeBytes.length < 4 || textVa == null) return empty();
 
-  const textEnd = textVa + BigInt(codeBytes.length);
-  const ranges = normalizeRanges(opts.functions, textVa, textEnd);
-  if (ranges.length === 0) return empty();
+  const codeLen = codeBytes.length;
+  const textEnd = textVa + BigInt(codeLen);
 
   // Safe integer fast-path guard (ARM64 VAs fit in 48-bit < MAX_SAFE_INTEGER)
-  const useNumberFast = textEnd <= BigInt(Number.MAX_SAFE_INTEGER);
-  if (!useNumberFast) return empty();
+  if (textEnd > MAX_SAFE_BIGINT) return empty();
 
-  // Build class registry & inheritance ancestor cache + vtable VA lookup map
+  const textVaNum = Number(textVa);
+  const existingByFn = cxxRtti.byFunction instanceof Map ? cxxRtti.byFunction : null;
+
+  // Collect & filter candidate function ranges in a single pass using 53-bit safe Number arithmetic
+  const { candFnVas, candStarts, candEnds, count: scannedFunctions } =
+    collectCandidateRanges(opts.functions, textVa, textEnd, textVaNum, codeLen, existingByFn);
+  if (scannedFunctions === 0) return empty();
+
+  // Single-pass class registry & vtable VA lookup map (lazy classNameToId only when multi-class hit occurs)
   const classes = cxxRtti.classes;
-  const classNameToId = new Map();
-  const classRecords = new Array(classes.length);
+  const numClasses = classes.length;
+  const classRecords = new Array(numClasses);
   const vtableNumToClassIds = new Map();
 
-  for (let i = 0; i < classes.length; i++) {
+  for (let i = 0; i < numClasses; i++) {
     const cls = classes[i];
     if (!cls || typeof cls !== 'object' || typeof cls.className !== 'string' || !cls.className) continue;
-    classNameToId.set(cls.className, i);
     classRecords[i] = cls;
-  }
-
-  for (let i = 0; i < classes.length; i++) {
-    const cls = classRecords[i];
-    if (!cls) continue;
-    const vts = Array.isArray(cls.vtableVas) ? cls.vtableVas : [];
+    const vts = cls.vtableVas;
+    if (!Array.isArray(vts)) continue;
     for (let j = 0; j < vts.length; j++) {
       const vt = vts[j];
-      const vtVa = toBigIntSafe(vt?.va ?? vt);
-      if (vtVa == null || vtVa > BigInt(Number.MAX_SAFE_INTEGER)) continue;
-      const vtNum = Number(vtVa);
+      const vtNum = toSafeVaNumber(vt?.va ?? vt);
+      if (vtNum < 0) continue;
       // Clang/Itanium ARM64 sets vptr to vtable's first slot (`vt.va`) via ADRP+ADD.
       const bucket = vtableNumToClassIds.get(vtNum);
       if (bucket === undefined) {
@@ -409,41 +501,49 @@ export function resolveVtableRefOwners(opts = {}) {
 
   if (vtableNumToClassIds.size === 0) return empty();
 
-  // Precompute ancestor ID sets lazily per classId (to resolve Base + Derived -> Derived)
-  const baseIdsByClass = new Array(classes.length);
-  for (let i = 0; i < classes.length; i++) {
-    const cls = classRecords[i];
-    if (!cls || !Array.isArray(cls.baseClassNames) || cls.baseClassNames.length === 0) {
-      baseIdsByClass[i] = null;
-      continue;
+  // Lazily build classNameToId and ancestor sets ONLY if a function references multiple vtable classes
+  let classNameToId = null;
+  const ensureClassNameToId = () => {
+    if (classNameToId) return classNameToId;
+    classNameToId = new Map();
+    for (let i = 0; i < numClasses; i++) {
+      const cls = classRecords[i];
+      if (cls) classNameToId.set(cls.className, i);
     }
-    const bIds = [];
-    for (let j = 0; j < cls.baseClassNames.length; j++) {
-      const bId = classNameToId.get(cls.baseClassNames[j]);
-      if (bId !== undefined && bId !== i) bIds.push(bId);
-    }
-    baseIdsByClass[i] = bIds.length > 0 ? bIds : null;
-  }
+    return classNameToId;
+  };
 
-  const ancSetCache = new Array(classes.length);
+  const ancSetCache = new Array(numClasses);
   const getAncSet = (cid) => {
     const cached = ancSetCache[cid];
     if (cached !== undefined) return cached;
-    const bases = baseIdsByClass[cid];
-    if (!bases) {
+    const cls = classRecords[cid];
+    const baseNames = cls && Array.isArray(cls.baseClassNames) ? cls.baseClassNames : null;
+    if (!baseNames || baseNames.length === 0) {
+      ancSetCache[cid] = null;
+      return null;
+    }
+    const nameMap = ensureClassNameToId();
+    const stack = [];
+    for (let j = 0; j < baseNames.length; j++) {
+      const bId = nameMap.get(baseNames[j]);
+      if (bId !== undefined && bId !== cid) stack.push(bId);
+    }
+    if (stack.length === 0) {
       ancSetCache[cid] = null;
       return null;
     }
     const set = new Set();
-    const stack = [...bases];
     while (stack.length > 0 && set.size < 128) {
       const cur = stack.pop();
       if (set.has(cur)) continue;
       set.add(cur);
-      const nextBases = baseIdsByClass[cur];
-      if (nextBases) {
-        for (let k = 0; k < nextBases.length; k++) {
-          if (!set.has(nextBases[k])) stack.push(nextBases[k]);
+      const curCls = classRecords[cur];
+      const nextNames = curCls && Array.isArray(curCls.baseClassNames) ? curCls.baseClassNames : null;
+      if (nextNames) {
+        for (let k = 0; k < nextNames.length; k++) {
+          const nbId = nameMap.get(nextNames[k]);
+          if (nbId !== undefined && nbId !== cur && !set.has(nbId)) stack.push(nbId);
         }
       }
     }
@@ -451,27 +551,7 @@ export function resolveVtableRefOwners(opts = {}) {
     return set;
   };
 
-  const existingByFn = cxxRtti.byFunction instanceof Map ? cxxRtti.byFunction : null;
   const addedByFunction = new Map();
-  const textVaNum = Number(textVa);
-  const codeLen = codeBytes.length;
-
-  // Filter candidate functions upfront (skip already-attributed and <4B ranges)
-  const candFnVas = [];
-  const candStarts = [];
-  const candEnds = [];
-  for (let r = 0; r < ranges.length; r++) {
-    const fnVa = ranges[r].start;
-    if (existingByFn && existingByFn.has(fnVa)) continue;
-    const fStart = Number(fnVa - textVa);
-    const fEnd = Math.min(codeLen, Number(ranges[r].end - textVa));
-    if (fStart < 0 || fStart + 4 > fEnd) continue;
-    candFnVas.push(fnVa);
-    candStarts.push(fStart);
-    candEnds.push(fEnd);
-  }
-
-  const scannedFunctions = candFnVas.length;
   let resolvedUnique = 0;
   let resolvedShared = 0;
 
@@ -540,210 +620,214 @@ export function resolveVtableRefOwners(opts = {}) {
     }
   };
 
-  if (scannedFunctions > 0) {
-    const ex = resolveWasmExports(opts);
-    const vtCount = vtableNumToClassIds.size;
-    const vtBytes = vtCount * 8;
-    const maxOutPairs = 16384;
-    const outPairsBytes = maxOutPairs * 8; // 128 KiB
-    const maxBatchFns = 16384;
-    const maxFnRangeBytes = maxBatchFns * 8; // 128 KiB
-    const maxCodeChunkBytes = (SCRATCH_BUDGET_BYTES - vtBytes - outPairsBytes - maxFnRangeBytes) & ~7;
+  const ex = resolveWasmExports(opts);
+  const vtCount = vtableNumToClassIds.size;
+  const vtBytes = vtCount * 8;
+  const maxOutPairs = 16384;
+  const outPairsBytes = maxOutPairs * 8; // 128 KiB
+  const maxBatchFns = 16384;
+  const maxFnRangeBytes = maxBatchFns * 8; // 128 KiB
+  const maxCodeChunkBytes = (SCRATCH_BUDGET_BYTES - vtBytes - outPairsBytes - maxFnRangeBytes) & ~7;
 
-    let wasmSucceeded = false;
+  let wasmSucceeded = false;
 
-    if (ex && maxCodeChunkBytes >= 65536) {
-      try {
-        // Build sorted vtable VA array (u64) + parallel classId lookup array
-        const vtNums = Array.from(vtableNumToClassIds.keys()).sort((a, b) => a - b);
-        const sortedVtVas = new BigUint64Array(vtCount);
-        const vtIdxToClassIds = new Array(vtCount);
+  if (ex && maxCodeChunkBytes >= 65536) {
+    try {
+      // Build sorted vtable VA array as little-endian Uint32 pairs (zero BigInt allocations)
+      const vtNums = new Float64Array(vtCount);
+      let vi = 0;
+      for (const vn of vtableNumToClassIds.keys()) vtNums[vi++] = vn;
+      vtNums.sort();
+      const sortedVtU32 = new Uint32Array(vtCount * 2);
+      const vtIdxToClassIds = new Array(vtCount);
+      for (let i = 0; i < vtCount; i++) {
+        const vn = vtNums[i];
+        sortedVtU32[i * 2] = vn >>> 0;
+        sortedVtU32[i * 2 + 1] = Math.floor(vn / TWO_POW_32) >>> 0;
+        vtIdxToClassIds[i] = vtableNumToClassIds.get(vn);
+      }
+
+      // Lazy JS fallback helpers only if a single gigantic function exceeds maxCodeChunkBytes
+      let jsFallbackCtx = null;
+      const getJsFallbackCtx = () => {
+        if (jsFallbackCtx) return jsFallbackCtx;
+        const u32Aligned = (codeBytes.byteOffset & 3) === 0
+          ? new Uint32Array(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength >>> 2)
+          : null;
+        const dv = u32Aligned ? null : new DataView(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength);
+        const bloom = new Uint32Array(BLOOM_WORDS);
         for (let i = 0; i < vtCount; i++) {
-          const vn = vtNums[i];
-          sortedVtVas[i] = BigInt(vn);
-          vtIdxToClassIds[i] = vtableNumToClassIds.get(vn);
+          const page = Math.floor(vtNums[i] / 4096);
+          const h = (page ^ (page >>> 14)) & BLOOM_MASK;
+          bloom[h >>> 5] |= (1 << (h & 31));
         }
-
-        // Lazy JS fallback helpers only if a single gigantic function exceeds maxCodeChunkBytes
-        let jsFallbackCtx = null;
-        const getJsFallbackCtx = () => {
-          if (jsFallbackCtx) return jsFallbackCtx;
-          const u32Aligned = (codeBytes.byteOffset & 3) === 0
-            ? new Uint32Array(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength >>> 2)
-            : null;
-          const dv = u32Aligned ? null : new DataView(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength);
-          const bloom = new Uint32Array(BLOOM_WORDS);
-          for (let i = 0; i < vtCount; i++) {
-            const page = Math.floor(vtNums[i] / 4096);
-            const h = (page ^ (page >>> 14)) & BLOOM_MASK;
-            bloom[h >>> 5] |= (1 << (h & 31));
-          }
-          jsFallbackCtx = {
-            u32Aligned,
-            dv,
-            adrpPage: new Float64Array(32),
-            minVt: vtNums[0],
-            maxVt: vtNums[vtCount - 1],
-            bloom,
-          };
-          return jsFallbackCtx;
+        jsFallbackCtx = {
+          u32Aligned,
+          dv,
+          adrpPage: new Float64Array(32),
+          minVt: vtNums[0],
+          maxVt: vtNums[vtCount - 1],
+          bloom,
         };
-
-        const hitState = { firstCid: -1, hitCids: null };
-        let idx = 0;
-
-        while (idx < scannedFunctions) {
-          const batchStartByte = candStarts[idx];
-          const firstEndByte = candEnds[idx];
-
-          // Handle rare giant single function > maxCodeChunkBytes via JS fallback
-          if (firstEndByte - batchStartByte > maxCodeChunkBytes) {
-            const ctx = getJsFallbackCtx();
-            hitState.firstCid = -1;
-            hitState.hitCids = null;
-            scanSingleFunctionJs(
-              ctx.u32Aligned, ctx.dv, textVaNum,
-              batchStartByte, firstEndByte,
-              ctx.adrpPage, ctx.minVt, ctx.maxVt, ctx.bloom,
-              vtableNumToClassIds, hitState,
-            );
-            commitFunctionHits(candFnVas[idx], hitState.firstCid, hitState.hitCids);
-            idx++;
-            continue;
-          }
-
-          // Pack contiguous functions fitting within maxCodeChunkBytes and maxBatchFns
-          let batchEndIdx = idx + 1;
-          let batchEndByte = firstEndByte;
-          while (batchEndIdx < scannedFunctions && (batchEndIdx - idx) < maxBatchFns) {
-            const nextEnd = candEnds[batchEndIdx];
-            if (nextEnd - batchStartByte > maxCodeChunkBytes) break;
-            batchEndByte = nextEnd;
-            batchEndIdx++;
-          }
-
-          const batchFnCount = batchEndIdx - idx;
-          const chunkLen = batchEndByte - batchStartByte;
-
-          ex.hex_engine_scratch_reset();
-          try {
-            const vtPtr = ex.hex_engine_scratch_alloc(vtBytes) >>> 0;
-            const fnPtr = ex.hex_engine_scratch_alloc(batchFnCount * 8) >>> 0;
-            const outPtr = ex.hex_engine_scratch_alloc(outPairsBytes) >>> 0;
-            const codePtr = ex.hex_engine_scratch_alloc(chunkLen) >>> 0;
-            if (!vtPtr || !fnPtr || !outPtr || !codePtr) {
-              throw new Error('vtable_ref_scanner:scratch_alloc_failed');
-            }
-
-            const memBuf = ex.memory.buffer;
-            new BigUint64Array(memBuf, vtPtr, vtCount).set(sortedVtVas);
-            const fnView = new Uint32Array(memBuf, fnPtr, batchFnCount * 2);
-            for (let k = 0; k < batchFnCount; k++) {
-              fnView[k * 2] = candStarts[idx + k] - batchStartByte;
-              fnView[k * 2 + 1] = candEnds[idx + k] - batchStartByte;
-            }
-            new Uint8Array(memBuf, codePtr, chunkLen).set(
-              codeBytes.subarray(batchStartByte, batchEndByte),
-            );
-
-            const chunkTextVa = textVa + BigInt(batchStartByte);
-            const vaLo = Number(chunkTextVa & 0xffffffffn) >>> 0;
-            const vaHi = Number((chunkTextVa >> 32n) & 0xffffffffn) >>> 0;
-
-            const pairCount = ex.hex_scan_arm64_vtable_refs(
-              codePtr,
-              chunkLen,
-              vaLo,
-              vaHi,
-              fnPtr,
-              batchFnCount,
-              vtPtr,
-              vtCount,
-              outPtr,
-              maxOutPairs,
-            ) >>> 0;
-
-            if (pairCount === 0xffffffff) {
-              // Rare output overflow: fall back to JS for this batch
-              const ctx = getJsFallbackCtx();
-              for (let k = 0; k < batchFnCount; k++) {
-                hitState.firstCid = -1;
-                hitState.hitCids = null;
-                scanSingleFunctionJs(
-                  ctx.u32Aligned, ctx.dv, textVaNum,
-                  candStarts[idx + k], candEnds[idx + k],
-                  ctx.adrpPage, ctx.minVt, ctx.maxVt, ctx.bloom,
-                  vtableNumToClassIds, hitState,
-                );
-                commitFunctionHits(candFnVas[idx + k], hitState.firstCid, hitState.hitCids);
-              }
-            } else if (pairCount > 0) {
-              const outView = new Uint32Array(ex.memory.buffer, outPtr, pairCount * 2);
-              let curRelFn = outView[0];
-              hitState.firstCid = -1;
-              hitState.hitCids = null;
-              for (let p = 0; p < pairCount; p++) {
-                const relFn = outView[p * 2];
-                const vtIdx = outView[p * 2 + 1];
-                if (relFn !== curRelFn) {
-                  commitFunctionHits(candFnVas[idx + curRelFn], hitState.firstCid, hitState.hitCids);
-                  curRelFn = relFn;
-                  hitState.firstCid = -1;
-                  hitState.hitCids = null;
-                }
-                recordClassHitEntry(hitState, vtIdxToClassIds[vtIdx]);
-              }
-              commitFunctionHits(candFnVas[idx + curRelFn], hitState.firstCid, hitState.hitCids);
-            }
-          } finally {
-            ex.hex_engine_scratch_reset();
-          }
-
-          idx = batchEndIdx;
-        }
-
-        recordWasmCall('vtable_ref_scanner');
-        wasmSucceeded = true;
-      } catch {
-        // Clear any partial results before clean JS fallback
-        addedByFunction.clear();
-        resolvedUnique = 0;
-        resolvedShared = 0;
-        recordFallback('vtable_ref_scanner:wasm_exception');
-      }
-    }
-
-    if (!wasmSucceeded) {
-      const u32Aligned = (codeBytes.byteOffset & 3) === 0
-        ? new Uint32Array(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength >>> 2)
-        : null;
-      const dv = u32Aligned ? null : new DataView(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength);
-      const adrpPage = new Float64Array(32);
-
-      // Build 4 KiB-page Bloom filter + [minVt, maxVt] bounds
-      const bloom = new Uint32Array(BLOOM_WORDS);
-      let minVt = Infinity;
-      let maxVt = -Infinity;
-      for (const vn of vtableNumToClassIds.keys()) {
-        if (vn < minVt) minVt = vn;
-        if (vn > maxVt) maxVt = vn;
-        const page = Math.floor(vn / 4096);
-        const h = (page ^ (page >>> 14)) & BLOOM_MASK;
-        bloom[h >>> 5] |= (1 << (h & 31));
-      }
+        return jsFallbackCtx;
+      };
 
       const hitState = { firstCid: -1, hitCids: null };
-      for (let i = 0; i < scannedFunctions; i++) {
-        hitState.firstCid = -1;
-        hitState.hitCids = null;
-        scanSingleFunctionJs(
-          u32Aligned, dv, textVaNum,
-          candStarts[i], candEnds[i],
-          adrpPage, minVt, maxVt, bloom,
-          vtableNumToClassIds, hitState,
-        );
-        commitFunctionHits(candFnVas[i], hitState.firstCid, hitState.hitCids);
+      let idx = 0;
+
+      while (idx < scannedFunctions) {
+        const batchStartByte = candStarts[idx];
+        const firstEndByte = candEnds[idx];
+
+        // Handle rare giant single function > maxCodeChunkBytes via JS fallback
+        if (firstEndByte - batchStartByte > maxCodeChunkBytes) {
+          const ctx = getJsFallbackCtx();
+          hitState.firstCid = -1;
+          hitState.hitCids = null;
+          scanSingleFunctionJs(
+            ctx.u32Aligned, ctx.dv, textVaNum,
+            batchStartByte, firstEndByte,
+            ctx.adrpPage, ctx.minVt, ctx.maxVt, ctx.bloom,
+            vtableNumToClassIds, hitState,
+          );
+          commitFunctionHits(candFnVas[idx], hitState.firstCid, hitState.hitCids);
+          idx++;
+          continue;
+        }
+
+        // Pack contiguous functions fitting within maxCodeChunkBytes and maxBatchFns
+        let batchEndIdx = idx + 1;
+        let batchEndByte = firstEndByte;
+        const maxEndIdx = Math.min(scannedFunctions, idx + maxBatchFns);
+        while (batchEndIdx < maxEndIdx) {
+          const nextEnd = candEnds[batchEndIdx];
+          if (nextEnd - batchStartByte > maxCodeChunkBytes) break;
+          batchEndByte = nextEnd;
+          batchEndIdx++;
+        }
+
+        const batchFnCount = batchEndIdx - idx;
+        const chunkLen = batchEndByte - batchStartByte;
+
+        ex.hex_engine_scratch_reset();
+        try {
+          const vtPtr = ex.hex_engine_scratch_alloc(vtBytes) >>> 0;
+          const fnPtr = ex.hex_engine_scratch_alloc(batchFnCount * 8) >>> 0;
+          const outPtr = ex.hex_engine_scratch_alloc(outPairsBytes) >>> 0;
+          const codePtr = ex.hex_engine_scratch_alloc(chunkLen) >>> 0;
+          if (!vtPtr || !fnPtr || !outPtr || !codePtr) {
+            throw new Error('vtable_ref_scanner:scratch_alloc_failed');
+          }
+
+          const memBuf = ex.memory.buffer;
+          new Uint32Array(memBuf, vtPtr, vtCount * 2).set(sortedVtU32);
+          const fnView = new Uint32Array(memBuf, fnPtr, batchFnCount * 2);
+          for (let k = 0; k < batchFnCount; k++) {
+            const ci = idx + k;
+            fnView[k * 2] = candStarts[ci] - batchStartByte;
+            fnView[k * 2 + 1] = candEnds[ci] - batchStartByte;
+          }
+          new Uint8Array(memBuf, codePtr, chunkLen).set(
+            codeBytes.subarray(batchStartByte, batchEndByte),
+          );
+
+          const chunkTextVaNum = textVaNum + batchStartByte;
+          const vaLo = chunkTextVaNum >>> 0;
+          const vaHi = Math.floor(chunkTextVaNum / TWO_POW_32) >>> 0;
+
+          const pairCount = ex.hex_scan_arm64_vtable_refs(
+            codePtr,
+            chunkLen,
+            vaLo,
+            vaHi,
+            fnPtr,
+            batchFnCount,
+            vtPtr,
+            vtCount,
+            outPtr,
+            maxOutPairs,
+          ) >>> 0;
+
+          if (pairCount === 0xffffffff) {
+            // Rare output overflow: fall back to JS for this batch
+            const ctx = getJsFallbackCtx();
+            for (let k = 0; k < batchFnCount; k++) {
+              hitState.firstCid = -1;
+              hitState.hitCids = null;
+              scanSingleFunctionJs(
+                ctx.u32Aligned, ctx.dv, textVaNum,
+                candStarts[idx + k], candEnds[idx + k],
+                ctx.adrpPage, ctx.minVt, ctx.maxVt, ctx.bloom,
+                vtableNumToClassIds, hitState,
+              );
+              commitFunctionHits(candFnVas[idx + k], hitState.firstCid, hitState.hitCids);
+            }
+          } else if (pairCount > 0) {
+            const outView = new Uint32Array(ex.memory.buffer, outPtr, pairCount * 2);
+            let curRelFn = outView[0];
+            hitState.firstCid = -1;
+            hitState.hitCids = null;
+            for (let p = 0; p < pairCount; p++) {
+              const relFn = outView[p * 2];
+              const vtIdx = outView[p * 2 + 1];
+              if (relFn !== curRelFn) {
+                commitFunctionHits(candFnVas[idx + curRelFn], hitState.firstCid, hitState.hitCids);
+                curRelFn = relFn;
+                hitState.firstCid = -1;
+                hitState.hitCids = null;
+              }
+              recordClassHitEntry(hitState, vtIdxToClassIds[vtIdx]);
+            }
+            commitFunctionHits(candFnVas[idx + curRelFn], hitState.firstCid, hitState.hitCids);
+          }
+        } finally {
+          ex.hex_engine_scratch_reset();
+        }
+
+        idx = batchEndIdx;
       }
+
+      recordWasmCall('vtable_ref_scanner');
+      wasmSucceeded = true;
+    } catch {
+      // Clear any partial results before clean JS fallback
+      addedByFunction.clear();
+      resolvedUnique = 0;
+      resolvedShared = 0;
+      recordFallback('vtable_ref_scanner:wasm_exception');
+    }
+  }
+
+  if (!wasmSucceeded) {
+    const u32Aligned = (codeBytes.byteOffset & 3) === 0
+      ? new Uint32Array(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength >>> 2)
+      : null;
+    const dv = u32Aligned ? null : new DataView(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength);
+    const adrpPage = new Float64Array(32);
+
+    // Build 4 KiB-page Bloom filter + [minVt, maxVt] bounds
+    const bloom = new Uint32Array(BLOOM_WORDS);
+    let minVt = Infinity;
+    let maxVt = -Infinity;
+    for (const vn of vtableNumToClassIds.keys()) {
+      if (vn < minVt) minVt = vn;
+      if (vn > maxVt) maxVt = vn;
+      const page = Math.floor(vn / 4096);
+      const h = (page ^ (page >>> 14)) & BLOOM_MASK;
+      bloom[h >>> 5] |= (1 << (h & 31));
+    }
+
+    const hitState = { firstCid: -1, hitCids: null };
+    for (let i = 0; i < scannedFunctions; i++) {
+      hitState.firstCid = -1;
+      hitState.hitCids = null;
+      scanSingleFunctionJs(
+        u32Aligned, dv, textVaNum,
+        candStarts[i], candEnds[i],
+        adrpPage, minVt, maxVt, bloom,
+        vtableNumToClassIds, hitState,
+      );
+      commitFunctionHits(candFnVas[i], hitState.firstCid, hitState.hitCids);
     }
   }
 

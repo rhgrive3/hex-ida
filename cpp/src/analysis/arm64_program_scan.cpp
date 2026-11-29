@@ -27,71 +27,560 @@ struct ProgramScanState {
 
 ProgramScanState g_scan = {};
 
-// Matches WRITES_LOW_REG in js/worker-legacy.js
-constexpr uint8_t kWritesLowReg[27] = {
-    1,  // 0: OTHER
-    0,  // 1: NOP
-    1,  // 2: ADRP
-    1,  // 3: MOVIMM
-    1,  // 4: MOVREG
-    1,  // 5: ARITH
-    1,  // 6: MUL
-    1,  // 7: DIV
-    1,  // 8: LOGIC
-    1,  // 9: SHIFT
-    1,  // 10: FARITH (skipped before WRITES_LOW_REG check)
-    1,  // 11: FMUL (skipped before WRITES_LOW_REG check)
-    1,  // 12: FCONV
-    1,  // 13: SIMD (skipped before WRITES_LOW_REG check)
-    1,  // 14: LOAD
-    0,  // 15: STORE
-    0,  // 16: CMP
-    0,  // 17: CONDBR
-    0,  // 18: BRANCH
-    0,  // 19: CALL
-    0,  // 20: INDCALL
-    0,  // 21: RET
-    1,  // 22: CSEL
-    1,  // 23: ATOMIC
-    0,  // 24: SYS
-    0,  // 25: TRAP
-    1,  // 26: LITERAL
-};
+// Bitmask of HexArm64Kind values that can have effects when active_page_mask == 0
+// (excluding PC-relative ADRP/ADR which is tested directly via word bits).
+constexpr uint32_t kZeroMaskInterestingKinds =
+    (1u << HEX_ARM64_KIND_CONDBR) |
+    (1u << HEX_ARM64_KIND_BRANCH) |
+    (1u << HEX_ARM64_KIND_CALL) |
+    (1u << HEX_ARM64_KIND_LITERAL);
+
+// Bitmask of HexArm64Kind values that write low register (bits 4..0),
+// matching WRITES_LOW_REG in js/worker-legacy.js minus FARITH/FMUL/SIMD (skipped).
+constexpr uint32_t kKillLowRegKinds =
+    (1u << HEX_ARM64_KIND_OTHER) |
+    (1u << HEX_ARM64_KIND_ADRP) |
+    (1u << HEX_ARM64_KIND_MOVIMM) |
+    (1u << HEX_ARM64_KIND_MOVREG) |
+    (1u << HEX_ARM64_KIND_ARITH) |
+    (1u << HEX_ARM64_KIND_MUL) |
+    (1u << HEX_ARM64_KIND_DIV) |
+    (1u << HEX_ARM64_KIND_LOGIC) |
+    (1u << HEX_ARM64_KIND_SHIFT) |
+    (1u << HEX_ARM64_KIND_FCONV) |
+    (1u << HEX_ARM64_KIND_LOAD) |
+    (1u << HEX_ARM64_KIND_CSEL) |
+    (1u << HEX_ARM64_KIND_ATOMIC) |
+    (1u << HEX_ARM64_KIND_LITERAL);
+
+// Caller-saved registers X0-X18 (bits 0..18) and X30 (LR, bit 30).
+constexpr uint32_t kCallClobberedMask = ((1u << 19) - 1u) | (1u << 30);
 
 inline bool is_prefetch_literal(uint32_t w) {
-  return (w & 0x3b000000u) == 0x18000000u &&
-         ((w >> 30) & 3u) == 3u &&
-         ((w >> 26) & 1u) == 0u;
+  return (w & 0xff000000u) == 0xd8000000u;
 }
 
 inline bool is_fp_cond_select(uint32_t w) {
   return (w & 0x5f200c00u) == 0x1e200c00u;
 }
 
-inline uint8_t canonical_program_kind(uint32_t w, uint8_t fast_kind) {
-  if (w == 0u) return HEX_ARM64_KIND_TRAP;
-  if ((w & 0x7f20001fu) == 0x6a20001fu) return HEX_ARM64_KIND_LOGIC;
-  if ((w & 0x7f800000u) == 0x13800000u) return HEX_ARM64_KIND_SHIFT;
-  if ((w & 0x5f200000u) == 0x1e000000u) return HEX_ARM64_KIND_FCONV;
-  if ((w & 0xff3fe000u) == 0x04000000u) return HEX_ARM64_KIND_ARITH;
-  return fast_kind == HEX_ARM64_KIND_LITERAL ? HEX_ARM64_KIND_LOAD : fast_kind;
+inline bool transfer_is_load_inline(uint32_t w) {
+  if ((w & 0xffc00000u) == 0xf9800000u) return false;
+  if (((w >> 26) & 1u) != 0u) return ((w >> 22) & 1u) != 0u;
+  return ((w >> 22) & 3u) != 0u;
 }
 
-inline void mark_forward_entry(uint64_t target, uint64_t pc) {
-  if (target <= pc + 4ULL) return;
-  if (target < g_scan.range_start || target >= g_scan.range_end) return;
-  const uint64_t delta = target - g_scan.range_start;
-  if ((delta & 3ULL) != 0ULL) return;
-  const uint32_t idx = static_cast<uint32_t>(delta >> 2);
-  if (idx < g_scan.total_words) {
-    g_branch_bits[idx >> 5] |= (1u << (idx & 31u));
+inline uint8_t classify_memory_kind_inline(uint32_t w) {
+  const uint32_t atomic_class = w & 0x3f000000u;
+  if (atomic_class == 0x08000000u) return HEX_ARM64_KIND_ATOMIC;
+  if (atomic_class == 0x38000000u && ((w >> 21) & 1u) == 1u && ((w >> 10) & 3u) == 0u) {
+    if (((w >> 12) & 0xfu) < 9u) return HEX_ARM64_KIND_ATOMIC;
+  }
+  if ((w & 0x3a000000u) == 0x28000000u) {
+    if (((w >> 30) & 3u) == 3u) return HEX_ARM64_KIND_OTHER;
+    return ((w >> 22) & 1u) != 0u ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
+  }
+  if ((w & 0x3b000000u) == 0x39000000u) {
+    if ((w & 0xffc00000u) == 0xf9800000u) return HEX_ARM64_KIND_OTHER;
+    return transfer_is_load_inline(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
+  }
+  if ((w & 0x3b200000u) == 0x38000000u || (w & 0x3b200c00u) == 0x38200800u) {
+    return transfer_is_load_inline(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
+  }
+  return HEX_ARM64_KIND_OTHER;
+}
+
+inline bool is_simd_inline(uint32_t w) {
+  return (w & 0x9f000000u) == 0x0e000000u ||
+         (w & 0x9f000000u) == 0x0f000000u ||
+         (w & 0xbf000000u) == 0x0c000000u ||
+         (w & 0xbf000000u) == 0x0d000000u;
+}
+
+inline bool is_nop_inline(uint32_t w) {
+  return w == 0xd503201fu ||
+         (w & 0xffffff1fu) == 0xd503241fu ||
+         (w & 0xfffff01fu) == 0xd503201fu ||
+         w == 0xd503233fu || w == 0xd503237fu ||
+         w == 0xd50323bfu || w == 0xd50323ffu;
+}
+
+// Inline 1:1 mirror of hex_arm64_classify_word + canonical_program_kind folded
+// directly into the 16-way (w >> 25) & 0xf dispatch (eliminates 7M cross-TU calls
+// and per-instruction canonical mask checks).
+// Returns fast_kind and writes the emitted kind (canonical or fast) to *out_kind.
+template <bool UseCanonical>
+inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
+  if (__builtin_expect(w == 0u, 0)) {
+    *out_kind = UseCanonical ? HEX_ARM64_KIND_TRAP : HEX_ARM64_KIND_OTHER;
+    return HEX_ARM64_KIND_OTHER;
+  }
+  uint8_t fk = HEX_ARM64_KIND_OTHER;
+  switch ((w >> 25) & 0xfu) {
+    case 0:
+      fk = (w & 0xffff0000u) == 0x00000000u ? HEX_ARM64_KIND_TRAP : HEX_ARM64_KIND_OTHER;
+      *out_kind = fk;
+      return fk;
+    case 2:
+      if constexpr (UseCanonical) {
+        *out_kind = ((w & 0xff3fe000u) == 0x04000000u) ? HEX_ARM64_KIND_ARITH : HEX_ARM64_KIND_OTHER;
+      } else {
+        *out_kind = HEX_ARM64_KIND_OTHER;
+      }
+      return HEX_ARM64_KIND_OTHER;
+    case 4:
+      fk = classify_memory_kind_inline(w);
+      *out_kind = fk;
+      return fk;
+    case 5:
+      if ((w & 0x1f200000u) == 0x0b000000u || (w & 0x1f200000u) == 0x0b200000u) {
+        fk = (((w >> 29) & 1u) == 1u && (w & 31u) == 31u) ? HEX_ARM64_KIND_CMP : HEX_ARM64_KIND_ARITH;
+      } else if ((w & 0x1f000000u) == 0x0a000000u) {
+        const uint32_t opc = (w >> 29) & 3u;
+        if (opc == 3u && (w & 31u) == 31u) {
+          fk = HEX_ARM64_KIND_CMP;
+        } else if (opc == 1u && ((w >> 5) & 31u) == 31u && ((w >> 21) & 1u) == 0u &&
+                   ((w >> 22) & 3u) == 0u && ((w >> 10) & 0x3fu) == 0u) {
+          fk = HEX_ARM64_KIND_MOVREG;
+        } else {
+          fk = HEX_ARM64_KIND_LOGIC;
+        }
+      }
+      if constexpr (UseCanonical) {
+        *out_kind = ((w & 0x7f20001fu) == 0x6a20001fu) ? HEX_ARM64_KIND_LOGIC : fk;
+      } else {
+        *out_kind = fk;
+      }
+      return fk;
+    case 6: {
+      const uint8_t mk = classify_memory_kind_inline(w);
+      fk = (mk != HEX_ARM64_KIND_OTHER) ? mk : (is_simd_inline(w) ? HEX_ARM64_KIND_SIMD : HEX_ARM64_KIND_OTHER);
+      *out_kind = fk;
+      return fk;
+    }
+    case 7:
+      fk = is_simd_inline(w) ? HEX_ARM64_KIND_SIMD : HEX_ARM64_KIND_OTHER;
+      *out_kind = fk;
+      return fk;
+    case 8:
+      if ((w & 0x1f000000u) == 0x10000000u) {
+        fk = HEX_ARM64_KIND_ADRP;
+      } else if ((w & 0x1f000000u) == 0x11000000u) {
+        const uint32_t s_bit = (w >> 29) & 1u;
+        if (s_bit == 1u && (w & 31u) == 31u) {
+          fk = HEX_ARM64_KIND_CMP;
+        } else if (((w >> 10) & 0xfffu) == 0u && s_bit == 0u &&
+                   (((w >> 5) & 31u) == 31u || (w & 31u) == 31u)) {
+          fk = HEX_ARM64_KIND_MOVREG;
+        } else {
+          fk = HEX_ARM64_KIND_ARITH;
+        }
+      }
+      *out_kind = fk;
+      return fk;
+    case 9:
+      if ((w & 0x1f800000u) == 0x12000000u) {
+        const uint32_t opc = (w >> 29) & 3u;
+        if (opc == 3u && (w & 31u) == 31u) {
+          fk = HEX_ARM64_KIND_CMP;
+        } else if (opc == 1u && ((w >> 5) & 31u) == 31u) {
+          fk = HEX_ARM64_KIND_MOVIMM;
+        } else {
+          fk = HEX_ARM64_KIND_LOGIC;
+        }
+      } else if ((w & 0x1f800000u) == 0x12800000u) {
+        fk = HEX_ARM64_KIND_MOVIMM;
+      } else if ((w & 0x1f800000u) == 0x13000000u) {
+        fk = HEX_ARM64_KIND_SHIFT;
+      }
+      if constexpr (UseCanonical) {
+        *out_kind = ((w & 0x7f800000u) == 0x13800000u) ? HEX_ARM64_KIND_SHIFT : fk;
+      } else {
+        *out_kind = fk;
+      }
+      return fk;
+    case 10:
+      if ((w & 0xfc000000u) == 0x94000000u) {
+        fk = HEX_ARM64_KIND_CALL;
+      } else if ((w & 0xfc000000u) == 0x14000000u) {
+        fk = HEX_ARM64_KIND_BRANCH;
+      } else if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) {
+        fk = HEX_ARM64_KIND_CONDBR;
+      } else if (is_nop_inline(w)) {
+        fk = HEX_ARM64_KIND_NOP;
+      } else if ((w & 0xffe0001fu) == 0xd4200000u) {
+        fk = HEX_ARM64_KIND_TRAP;
+      } else if ((w & 0xffc00000u) == 0xd5000000u) {
+        fk = HEX_ARM64_KIND_SYS;
+      }
+      *out_kind = fk;
+      return fk;
+    case 11:
+      if ((w & 0xfc000000u) == 0x94000000u) {
+        fk = HEX_ARM64_KIND_CALL;
+      } else if ((w & 0xfc000000u) == 0x14000000u) {
+        fk = HEX_ARM64_KIND_BRANCH;
+      } else if ((w & 0x7e000000u) == 0x36000000u) {
+        fk = HEX_ARM64_KIND_CONDBR;
+      } else if ((w & 0xfffffc1fu) == 0xd65f0000u || (w & 0xfffffbffu) == 0xd65f0bffu) {
+        fk = HEX_ARM64_KIND_RET;
+      } else if ((w & 0xfffffc1fu) == 0xd63f0000u ||
+                 (w & 0xfffff800u) == 0xd63f0800u ||
+                 (w & 0xffe0f800u) == 0xd7200800u) {
+        fk = HEX_ARM64_KIND_INDCALL;
+      } else if ((w & 0xfffffc1fu) == 0xd61f0000u ||
+                 (w & 0xfffff81fu) == 0xd61f081fu ||
+                 (w & 0xffe0f800u) == 0xd7000800u) {
+        fk = HEX_ARM64_KIND_BRANCH;
+      }
+      *out_kind = fk;
+      return fk;
+    case 12:
+    case 14:
+      if ((w & 0x3b000000u) == 0x18000000u) {
+        fk = is_prefetch_literal(w) ? HEX_ARM64_KIND_OTHER : HEX_ARM64_KIND_LITERAL;
+      } else {
+        fk = classify_memory_kind_inline(w);
+      }
+      if constexpr (UseCanonical) {
+        *out_kind = (fk == HEX_ARM64_KIND_LITERAL) ? HEX_ARM64_KIND_LOAD : fk;
+      } else {
+        *out_kind = fk;
+      }
+      return fk;
+    case 13:
+      if ((w & 0x1fe00000u) == 0x1a400000u) {
+        fk = HEX_ARM64_KIND_CMP;
+      } else if ((w & 0x1f000000u) == 0x1b000000u && (((w >> 21) & 7u) != 4u)) {
+        fk = HEX_ARM64_KIND_MUL;
+      } else if ((w & 0x5fe00000u) == 0x1ac00000u) {
+        const uint32_t op = (w >> 10) & 0x3fu;
+        if (op == 2u || op == 3u) fk = HEX_ARM64_KIND_DIV;
+        else if (op >= 8u && op <= 11u) fk = HEX_ARM64_KIND_SHIFT;
+      } else if ((w & 0x1fe00000u) == 0x1a800000u) {
+        fk = HEX_ARM64_KIND_CSEL;
+      } else if ((w & 0x5fe00000u) == 0x5ac00000u) {
+        fk = HEX_ARM64_KIND_SHIFT;
+      }
+      *out_kind = fk;
+      return fk;
+    case 15:
+      if ((w & 0x5f203c00u) == 0x1e202000u) {
+        fk = HEX_ARM64_KIND_CMP;
+      } else if (((w & 0x5f200c00u) == 0x1e200800u &&
+                  ((((w >> 12) & 0xfu) == 0u) || (((w >> 12) & 0xfu) == 1u) || (((w >> 12) & 0xfu) == 8u))) ||
+                 (w & 0x5f200000u) == 0x1f000000u) {
+        fk = HEX_ARM64_KIND_FMUL;
+      } else if ((w & 0x5f200c00u) == 0x1e200800u &&
+                 (((w >> 12) & 0xfu) >= 2u && ((w >> 12) & 0xfu) <= 5u)) {
+        fk = HEX_ARM64_KIND_FARITH;
+      } else if ((w & 0x5f20fc00u) == 0x1e200000u ||
+                 (w & 0x5f200000u) == 0x1e000000u ||
+                 (w & 0xdf3ffc00u) == 0x5e21d800u) {
+        fk = HEX_ARM64_KIND_FCONV;
+      } else if ((w & 0x5f207c00u) == 0x1e204000u) {
+        const uint32_t op = (w >> 15) & 0x3fu;
+        fk = (op == 1u || op == 2u || op == 3u) ? HEX_ARM64_KIND_FARITH : HEX_ARM64_KIND_FCONV;
+      } else if ((w & 0x5f201c00u) == 0x1e201000u) {
+        fk = HEX_ARM64_KIND_MOVIMM;
+      } else if ((w & 0x5f200c00u) == 0x1e200c00u) {
+        fk = HEX_ARM64_KIND_CSEL;
+      }
+      if constexpr (UseCanonical) {
+        *out_kind = ((w & 0x5f200000u) == 0x1e000000u) ? HEX_ARM64_KIND_FCONV : fk;
+      } else {
+        *out_kind = fk;
+      }
+      return fk;
+    default:
+      *out_kind = HEX_ARM64_KIND_OTHER;
+      return HEX_ARM64_KIND_OTHER;
   }
 }
 
-inline void kill_call_clobbered() {
-  // Clears X0-X18 (bits 0..18) and X30 (LR, bit 30)
-  g_scan.valid_mask &= ~((1u << 19) - 1u);
-  g_scan.valid_mask &= ~(1u << 30);
+inline bool decode_cond_branch_target_inline(uint32_t w, uint64_t pc, uint64_t* out_target) {
+  if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) {
+    const int64_t delta =
+        static_cast<int64_t>(static_cast<int32_t>(((w >> 5) & 0x7ffffu) << 13) >> 13) * 4LL;
+    *out_target = pc + static_cast<uint64_t>(delta);
+    return true;
+  }
+  if ((w & 0x7e000000u) == 0x36000000u) {
+    const int64_t delta =
+        static_cast<int64_t>(static_cast<int32_t>(((w >> 5) & 0x3fffu) << 18) >> 18) * 4LL;
+    *out_target = pc + static_cast<uint64_t>(delta);
+    return true;
+  }
+  return false;
+}
+
+template <bool UseCanonical>
+void scan_chunk_impl(
+    const uint32_t* __restrict words_ptr,
+    uint32_t word_count,
+    uint8_t* __restrict out_kinds,
+    uint64_t* __restrict out_call_from,
+    uint64_t* __restrict out_call_to,
+    uint32_t max_calls,
+    uint64_t* __restrict out_ref_from,
+    uint64_t* __restrict out_ref_to,
+    uint8_t* __restrict out_ref_kind,
+    uint32_t max_refs,
+    uint32_t* __restrict out_counts,
+    bool tag_memwrite) {
+  const uint64_t range_start = g_scan.range_start;
+  const uint64_t range_end = g_scan.range_end;
+  const uint32_t total_words = g_scan.total_words;
+  uint64_t* const page_of = g_scan.page_of;
+
+  uint32_t active_page_mask = g_scan.valid_mask;
+  uint32_t n_calls = 0u;
+  uint32_t n_refs = 0u;
+  uint32_t idx = g_scan.cur_index;
+  uint64_t pc = range_start + static_cast<uint64_t>(idx) * 4ULL;
+
+  auto emit_ref = [&](uint64_t from, uint64_t to, uint8_t rk) {
+    if (n_refs < max_refs) {
+      out_ref_from[n_refs] = from;
+      out_ref_to[n_refs] = to;
+      out_ref_kind[n_refs] = rk;
+      n_refs += 1u;
+    }
+  };
+
+  auto mark_forward = [&](uint64_t target, uint64_t cur_pc) {
+    if (target > cur_pc + 4ULL && target >= range_start && target < range_end) {
+      const uint64_t delta = target - range_start;
+      if ((delta & 3ULL) == 0ULL) {
+        const uint32_t tidx = static_cast<uint32_t>(delta >> 2);
+        if (tidx < total_words) {
+          g_branch_bits[tidx >> 5] |= (1u << (tidx & 31u));
+        }
+      }
+    }
+  };
+
+  for (uint32_t i = 0u; i < word_count; ++i, ++idx, pc += 4ULL) {
+    // provenance.enter(pc): only check branch/function-start bitset when a page is tracked.
+    // Since idx is strictly monotonic within a session, clearing past bits is unnecessary.
+    if (active_page_mask != 0u && idx < total_words &&
+        ((g_branch_bits[idx >> 5] >> (idx & 31u)) & 1u) != 0u) {
+      active_page_mask = 0u;
+    }
+
+    const uint32_t w = words_ptr[i];
+    uint8_t emitted_kind;
+    const uint8_t kind = classify_word_inline<UseCanonical>(w, &emitted_kind);
+    out_kinds[i] = emitted_kind;
+
+    // Fast path when no register holds a tracked ADRP/ADR page:
+    // skip kill, pairedOffset, and memoryAccess checks for all ordinary instructions.
+    if (active_page_mask == 0u) {
+      if (kind == HEX_ARM64_KIND_ADRP) {
+        const uint32_t rd = w & 31u;
+        const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
+        const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
+        if ((w & 0x80000000u) != 0u) {
+          page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
+          active_page_mask = 1u << rd;
+        } else {
+          const uint64_t val = pc + static_cast<uint64_t>(imm);
+          page_of[rd] = val;
+          active_page_mask = 1u << rd;
+          emit_ref(pc, val, 0u);
+        }
+        continue;
+      }
+
+      if (((kZeroMaskInterestingKinds >> kind) & 1u) == 0u) {
+        continue;
+      }
+
+      if (kind == HEX_ARM64_KIND_CALL) {
+        if ((w & 0x7c000000u) == 0x14000000u) {
+          const int64_t delta =
+              static_cast<int64_t>(static_cast<int32_t>((w & 0x03ffffffu) << 6) >> 6) * 4LL;
+          const uint64_t target = pc + static_cast<uint64_t>(delta);
+          if (n_calls < max_calls) {
+            out_call_from[n_calls] = pc;
+            out_call_to[n_calls] = target;
+            n_calls += 1u;
+          }
+          mark_forward(target, pc);
+        }
+      } else if (kind == HEX_ARM64_KIND_CONDBR) {
+        uint64_t target = 0ULL;
+        if (decode_cond_branch_target_inline(w, pc, &target)) {
+          mark_forward(target, pc);
+        }
+      } else if (kind == HEX_ARM64_KIND_BRANCH) {
+        if ((w & 0x7c000000u) == 0x14000000u) {
+          const int64_t delta =
+              static_cast<int64_t>(static_cast<int32_t>((w & 0x03ffffffu) << 6) >> 6) * 4LL;
+          mark_forward(pc + static_cast<uint64_t>(delta), pc);
+        }
+      } else {
+        // HEX_ARM64_KIND_LITERAL
+        if ((w & 0x3b000000u) == 0x18000000u) {
+          const int64_t delta =
+              static_cast<int64_t>(static_cast<int32_t>(((w >> 5) & 0x7ffffu) << 13) >> 13) * 4LL;
+          emit_ref(pc, pc + static_cast<uint64_t>(delta), 1u);
+        }
+      }
+      continue;
+    }
+
+    // Active provenance path (active_page_mask != 0u)
+    if (kind == HEX_ARM64_KIND_CALL || kind == HEX_ARM64_KIND_INDCALL) {
+      if (kind == HEX_ARM64_KIND_CALL && (w & 0x7c000000u) == 0x14000000u) {
+        const int64_t delta =
+            static_cast<int64_t>(static_cast<int32_t>((w & 0x03ffffffu) << 6) >> 6) * 4LL;
+        const uint64_t target = pc + static_cast<uint64_t>(delta);
+        if (n_calls < max_calls) {
+          out_call_from[n_calls] = pc;
+          out_call_to[n_calls] = target;
+          n_calls += 1u;
+        }
+        mark_forward(target, pc);
+      }
+      active_page_mask &= ~kCallClobberedMask;
+      continue;
+    }
+
+    if (kind == HEX_ARM64_KIND_CONDBR) {
+      uint64_t target = 0ULL;
+      if (decode_cond_branch_target_inline(w, pc, &target)) {
+        mark_forward(target, pc);
+      }
+      continue;
+    }
+
+    if (kind == HEX_ARM64_KIND_BRANCH) {
+      if ((w & 0x7c000000u) == 0x14000000u) {
+        const int64_t delta =
+            static_cast<int64_t>(static_cast<int32_t>((w & 0x03ffffffu) << 6) >> 6) * 4LL;
+        mark_forward(pc + static_cast<uint64_t>(delta), pc);
+      }
+      active_page_mask = 0u;
+      continue;
+    }
+
+    if (kind == HEX_ARM64_KIND_RET || kind == HEX_ARM64_KIND_TRAP) {
+      active_page_mask = 0u;
+      continue;
+    }
+
+    // pcRelTarget (ADRP / ADR)
+    if (kind == HEX_ARM64_KIND_ADRP) {
+      const uint32_t rd = w & 31u;
+      const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
+      const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
+      if ((w & 0x80000000u) != 0u) {
+        page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
+        active_page_mask |= (1u << rd);
+      } else {
+        const uint64_t val = pc + static_cast<uint64_t>(imm);
+        page_of[rd] = val;
+        active_page_mask |= (1u << rd);
+        emit_ref(pc, val, 0u);
+      }
+      continue;
+    }
+
+    // pairedOffset: ADD (immediate, 64-bit) with optional LSL #12
+    if ((w & 0xff800000u) == 0x91000000u) {
+      const uint32_t rn = (w >> 5) & 31u;
+      if (((active_page_mask >> rn) & 1u) != 0u) {
+        const uint32_t rd = w & 31u;
+        const uint64_t imm =
+            static_cast<uint64_t>((w >> 10) & 0xfffu) << (((w >> 22) & 1u) ? 12u : 0u);
+        const uint64_t full = page_of[rn] + imm;
+        emit_ref(pc, full, 0u);
+        page_of[rd] = full;
+        active_page_mask |= (1u << rd);
+        continue;
+      }
+    } else if ((w & 0x3b000000u) == 0x39000000u) {
+      // pairedOffset: LDR/STR (immediate, unsigned offset)
+      const uint32_t rn = (w >> 5) & 31u;
+      if (((active_page_mask >> rn) & 1u) != 0u) {
+        const uint32_t size = (w >> 30) & 3u;
+        const bool vec = ((w >> 26) & 1u) != 0u;
+        const bool opc_hi = ((w >> 23) & 1u) != 0u;
+        const uint32_t scale = (vec && opc_hi) ? (size + 4u) : size;
+        const bool prefetch = (w & 0xffc00000u) == 0xf9800000u;
+        const bool is_load = !prefetch && (vec ? (((w >> 22) & 1u) != 0u) : (((w >> 22) & 3u) != 0u));
+        const bool is_store = !is_load && !prefetch;
+        const uint64_t imm = static_cast<uint64_t>((w >> 10) & 0xfffu) << scale;
+        const uint64_t full = page_of[rn] + imm;
+        const uint8_t rk = is_load ? 1u : (is_store ? 2u : 0u);
+        emit_ref(pc, full, rk);
+        if (is_load && !vec) {
+          active_page_mask &= ~(1u << (w & 31u));
+        }
+        continue;
+      }
+    }
+
+    // LITERAL
+    if (kind == HEX_ARM64_KIND_LITERAL) {
+      if ((w & 0x3b000000u) == 0x18000000u) {
+        const int64_t delta =
+            static_cast<int64_t>(static_cast<int32_t>(((w >> 5) & 0x7ffffu) << 13) >> 13) * 4LL;
+        emit_ref(pc, pc + static_cast<uint64_t>(delta), 1u);
+      }
+      if (!is_prefetch_literal(w)) {
+        active_page_mask &= ~(1u << (w & 0x1fu));
+      }
+      continue;
+    }
+
+    // memoryAccess (only possible when bits match memory families; fast guard)
+    if (kind == HEX_ARM64_KIND_LOAD || kind == HEX_ARM64_KIND_STORE ||
+        kind == HEX_ARM64_KIND_ATOMIC ||
+        (w & 0xffc00000u) == 0xf9800000u ||
+        (w & 0xffe00c00u) == 0xf8800000u ||
+        (w & 0xffe00c00u) == 0xf8a00800u) {
+      HexArm64MemAccess mem;
+      if (hex_arm64_memory_access(w, &mem)) {
+        const bool ref_worthy = (mem.pair != 0u) || (mem.rmw != 0u);
+        if (ref_worthy && !mem.indexed && mem.has_disp &&
+            mem.base < 32u && ((active_page_mask >> mem.base) & 1u) != 0u) {
+          const uint64_t known_base = page_of[mem.base];
+          const uint64_t full = (mem.mode == HEX_ARM64_MEM_MODE_POST)
+              ? known_base
+              : (known_base + static_cast<uint64_t>(mem.disp));
+          uint8_t rk = mem.rmw ? 3u : (mem.load ? 1u : (mem.store ? 2u : 0u));
+          if (tag_memwrite) rk |= 0x80u;
+          emit_ref(pc, full, rk);
+        }
+        if (mem.load && !mem.vector && !mem.prefetch) {
+          if (mem.reg < 32u) active_page_mask &= ~(1u << mem.reg);
+          if (mem.pair && mem.has_reg2 && mem.reg2 < 32u) {
+            active_page_mask &= ~(1u << mem.reg2);
+          }
+        }
+        if (mem.has_status_reg && mem.status_reg < 32u) {
+          active_page_mask &= ~(1u << mem.status_reg);
+        }
+        if (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST) {
+          if (mem.base < 32u) active_page_mask &= ~(1u << mem.base);
+        }
+        continue;
+      }
+    }
+
+    if (((kKillLowRegKinds >> kind) & 1u) != 0u) {
+      if ((kind != HEX_ARM64_KIND_CSEL || !is_fp_cond_select(w)) && !is_prefetch_literal(w)) {
+        active_page_mask &= ~(1u << (w & 0x1fu));
+      }
+    }
+  }
+
+  g_scan.valid_mask = active_page_mask;
+  g_scan.cur_index = idx;
+  out_counts[0] = n_calls;
+  out_counts[1] = n_refs;
 }
 
 }  // namespace
@@ -190,175 +679,15 @@ HexStatus hex_arm64_program_scan_chunk(
 
   const bool use_canonical = (g_scan.flags & 1u) != 0u;
   const bool tag_memwrite = (g_scan.flags & 2u) != 0u;
-  uint32_t n_calls = 0u;
-  uint32_t n_refs = 0u;
-  uint32_t idx = g_scan.cur_index;
-  uint64_t pc = g_scan.range_start + static_cast<uint64_t>(idx) * 4ULL;
-
-  auto emit_ref = [&](uint64_t from, uint64_t to, uint8_t rk) {
-    if (n_refs < max_refs) {
-      out_ref_from[n_refs] = from;
-      out_ref_to[n_refs] = to;
-      out_ref_kind[n_refs] = rk;
-      n_refs += 1u;
-    }
-  };
-
-  for (uint32_t i = 0u; i < word_count; ++i, ++idx, pc += 4ULL) {
-    // provenance.enter(pc)
-    if (idx < g_scan.total_words) {
-      const uint32_t bword = g_branch_bits[idx >> 5];
-      const uint32_t bbit = 1u << (idx & 31u);
-      if ((bword & bbit) != 0u) {
-        g_branch_bits[idx >> 5] = bword & ~bbit;
-        g_scan.valid_mask = 0u;
-      }
-    }
-
-    const uint32_t w = words_ptr[i];
-    const uint8_t kind = hex_arm64_classify_word(w);
-    out_kinds[i] = use_canonical ? canonical_program_kind(w, kind) : kind;
-
-    if (kind == HEX_ARM64_KIND_CALL || kind == HEX_ARM64_KIND_INDCALL) {
-      if (kind == HEX_ARM64_KIND_CALL) {
-        uint64_t target = 0ULL;
-        if (hex_arm64_branch_imm26(w, pc, &target)) {
-          if (n_calls < max_calls) {
-            out_call_from[n_calls] = pc;
-            out_call_to[n_calls] = target;
-            n_calls += 1u;
-          }
-          mark_forward_entry(target, pc);
-        }
-      }
-      kill_call_clobbered();
-      continue;
-    }
-
-    if (kind == HEX_ARM64_KIND_CONDBR) {
-      uint64_t target = 0ULL;
-      if (hex_arm64_cond_branch_target(w, pc, &target)) {
-        mark_forward_entry(target, pc);
-      }
-      continue;
-    }
-
-    if (kind == HEX_ARM64_KIND_BRANCH) {
-      uint64_t target = 0ULL;
-      if (hex_arm64_branch_imm26(w, pc, &target)) {
-        mark_forward_entry(target, pc);
-      }
-      g_scan.valid_mask = 0u;
-      continue;
-    }
-
-    if (kind == HEX_ARM64_KIND_RET || kind == HEX_ARM64_KIND_TRAP) {
-      g_scan.valid_mask = 0u;
-      continue;
-    }
-
-    // pcRelTarget (ADRP / ADR)
-    if ((w & 0x1f000000u) == 0x10000000u) {
-      HexArm64PcRel rel;
-      if (hex_arm64_pc_rel_target(w, pc, &rel)) {
-        if (rel.reg < 32u) {
-          g_scan.page_of[rel.reg] = rel.value;
-          g_scan.valid_mask |= (1u << rel.reg);
-        }
-        if (!rel.page) {
-          emit_ref(pc, rel.value, 0u);
-        }
-        continue;
-      }
-    }
-
-    // pairedOffset (ADD imm 64-bit / LDR-STR unsigned offset)
-    if (g_scan.valid_mask != 0u &&
-        ((((w >> 23) & 0x1ffu) == 0x122u) || ((w & 0x3b000000u) == 0x39000000u))) {
-      HexArm64PairedOffset pair;
-      if (hex_arm64_paired_offset(w, &pair)) {
-        if (pair.rn < 32u && ((g_scan.valid_mask >> pair.rn) & 1u) != 0u) {
-          const uint64_t full = g_scan.page_of[pair.rn] + pair.imm;
-          const uint8_t rk = pair.load ? 1u : (pair.store ? 2u : 0u);
-          emit_ref(pc, full, rk);
-          if (!pair.load && !pair.store) {
-            if (pair.rd < 32u) {
-              g_scan.page_of[pair.rd] = full;
-              g_scan.valid_mask |= (1u << pair.rd);
-            }
-          } else if (pair.load && pair.gp_dest != 0u) {
-            if (pair.rd < 32u) g_scan.valid_mask &= ~(1u << pair.rd);
-          }
-          continue;
-        }
-      }
-    }
-
-    // LITERAL
-    if (kind == HEX_ARM64_KIND_LITERAL) {
-      uint64_t target = 0ULL;
-      if (hex_arm64_literal_target(w, pc, &target)) {
-        emit_ref(pc, target, 1u);
-      }
-      if (!is_prefetch_literal(w)) {
-        g_scan.valid_mask &= ~(1u << (w & 0x1fu));
-      }
-      continue;
-    }
-
-    // memoryAccess (only possible when bits match memory families; fast guard)
-    if (kind == HEX_ARM64_KIND_LOAD || kind == HEX_ARM64_KIND_STORE ||
-        kind == HEX_ARM64_KIND_ATOMIC ||
-        (w & 0xffc00000u) == 0xf9800000u ||
-        (w & 0xffe00c00u) == 0xf8800000u ||
-        (w & 0xffe00c00u) == 0xf8a00800u) {
-      HexArm64MemAccess mem;
-      if (hex_arm64_memory_access(w, &mem)) {
-        if (g_scan.valid_mask != 0u) {
-          const bool ref_worthy = (mem.pair != 0u) || (mem.rmw != 0u);
-          if (ref_worthy && !mem.indexed && mem.has_disp &&
-              mem.base < 32u && ((g_scan.valid_mask >> mem.base) & 1u) != 0u) {
-            const uint64_t known_base = g_scan.page_of[mem.base];
-            const uint64_t full = (mem.mode == HEX_ARM64_MEM_MODE_POST)
-                ? known_base
-                : (known_base + static_cast<uint64_t>(mem.disp));
-            uint8_t rk = mem.rmw ? 3u : (mem.load ? 1u : (mem.store ? 2u : 0u));
-            if (tag_memwrite) rk |= 0x80u;
-            emit_ref(pc, full, rk);
-          }
-          if (mem.load && !mem.vector && !mem.prefetch) {
-            if (mem.reg < 32u) g_scan.valid_mask &= ~(1u << mem.reg);
-            if (mem.pair && mem.has_reg2 && mem.reg2 < 32u) {
-              g_scan.valid_mask &= ~(1u << mem.reg2);
-            }
-          }
-          if (mem.has_status_reg && mem.status_reg < 32u) {
-            g_scan.valid_mask &= ~(1u << mem.status_reg);
-          }
-          if (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST) {
-            if (mem.base < 32u) g_scan.valid_mask &= ~(1u << mem.base);
-          }
-        }
-        continue;
-      }
-    }
-
-    if (g_scan.valid_mask == 0u) continue;
-
-    if (kind == HEX_ARM64_KIND_FARITH || kind == HEX_ARM64_KIND_FMUL ||
-        kind == HEX_ARM64_KIND_SIMD ||
-        (kind == HEX_ARM64_KIND_CSEL && is_fp_cond_select(w))) {
-      continue;
-    }
-
-    if (kind < 27u && kWritesLowReg[kind] != 0u && !is_prefetch_literal(w)) {
-      g_scan.valid_mask &= ~(1u << (w & 0x1fu));
-    }
+  if (use_canonical) {
+    scan_chunk_impl<true>(
+        words_ptr, word_count, out_kinds, out_call_from, out_call_to, max_calls,
+        out_ref_from, out_ref_to, out_ref_kind, max_refs, out_counts, tag_memwrite);
+  } else {
+    scan_chunk_impl<false>(
+        words_ptr, word_count, out_kinds, out_call_from, out_call_to, max_calls,
+        out_ref_from, out_ref_to, out_ref_kind, max_refs, out_counts, tag_memwrite);
   }
-
-  g_scan.cur_index = idx;
-  out_counts[0] = n_calls;
-  out_counts[1] = n_refs;
   return HEX_OK;
 }
 

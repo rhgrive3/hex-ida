@@ -63,6 +63,12 @@ export {
   aggregateClassFields,
 };
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const MAX_SAFE_BI = 9007199254740991n;
+const U32_SCALE = 4294967296;
+const MAX_SAFE_HI = 0x1fffff; // 2^53 - 1 => hi <= 0x1fffff
+const CALLEE_LIMIT = 200;
+
 function toBigIntOrNull(v) {
   if (typeof v === 'bigint') return v;
   if (typeof v === 'number') {
@@ -76,11 +82,511 @@ function toBigIntOrNull(v) {
   return null;
 }
 
+/**
+ * Append freshly-created const-table records from `scanConstTables` into `agg`
+ * without redundant `{ ...t }` shallow cloning.
+ */
+function appendConstTables(agg, tables, secName, secVa) {
+  const len = tables.length;
+  if (len === 0) return agg;
+  const reuse = agg === null;
+  const target = reuse ? tables : agg;
+  const base = reuse ? 0 : agg.length;
+  if (!reuse) target.length = base + len;
+
+  if (secVa != null) {
+    for (let j = 0; j < len; j++) {
+      const t = tables[j];
+      t.section = secName;
+      t.va = secVa + BigInt(t.startOff);
+      if (!reuse) target[base + j] = t;
+    }
+  } else {
+    for (let j = 0; j < len; j++) {
+      const t = tables[j];
+      t.section = secName;
+      t.va = null;
+      if (!reuse) target[base + j] = t;
+    }
+  }
+  return target;
+}
+
+/**
+ * Append freshly-created vtable records from `scanVtables` into `agg`
+ * without redundant `{ ...v }` shallow cloning.
+ */
+function appendVtables(agg, vtables, secName, secVa) {
+  const len = vtables.length;
+  if (len === 0) return agg;
+  const reuse = agg === null;
+  const target = reuse ? vtables : agg;
+  const base = reuse ? 0 : agg.length;
+  if (!reuse) target.length = base + len;
+
+  if (secVa != null) {
+    for (let j = 0; j < len; j++) {
+      const v = vtables[j];
+      v.section = secName;
+      v.va = secVa + BigInt(v.vtableOff);
+      if (!reuse) target[base + j] = v;
+    }
+  } else {
+    for (let j = 0; j < len; j++) {
+      const v = vtables[j];
+      v.section = secName;
+      v.va = null;
+      if (!reuse) target[base + j] = v;
+    }
+  }
+  return target;
+}
+
+function summarizeCallGraphRoles(roles) {
+  const len = roles.length;
+  const R_NORMAL = CALLGRAPH_ROLE.NORMAL;
+  const R_REC = CALLGRAPH_ROLE.RECURSIVE_SCC;
+  const R_DISP = CALLGRAPH_ROLE.DISPATCHER;
+  const R_HUB = CALLGRAPH_ROLE.UTILITY_HUB;
+  const R_LEAF = CALLGRAPH_ROLE.LEAF_COMPUTE;
+  let recursiveCount = 0;
+  let dispatcherCount = 0;
+  let utilityHubCount = 0;
+  let leafCount = 0;
+  for (let i = 0; i < len; i++) {
+    const r = roles[i];
+    if (r === R_NORMAL) continue;
+    if (r === R_LEAF) leafCount++;
+    else if (r === R_HUB) utilityHubCount++;
+    else if (r === R_DISP) dispatcherCount++;
+    else if (r === R_REC) recursiveCount++;
+  }
+  return {
+    recursiveCount,
+    dispatcherCount,
+    utilityHubCount,
+    leafCount,
+  };
+}
+
+function mergeVtableRefLinks(byFunction, addedByFunction) {
+  addedByFunction.forEach((link, fnVa) => {
+    if (!byFunction.has(fnVa)) {
+      byFunction.set(fnVa, link);
+    }
+  });
+}
+
+function isSortedUniqueU32(u32, n) {
+  let prevLo = u32[0];
+  let prevHi = u32[1];
+  for (let i = 1; i < n; i++) {
+    const i2 = i << 1;
+    const lo = u32[i2];
+    const hi = u32[i2 + 1];
+    if (hi < prevHi || (hi === prevHi && lo <= prevLo)) return false;
+    prevLo = lo;
+    prevHi = hi;
+  }
+  return true;
+}
+
+function buildHtSameHi(funcsU32, numNodes, minLo, htMask) {
+  const ht = new Int32Array((htMask + 1) * 2);
+  for (let i = 0; i < numNodes; i++) {
+    const off = (funcsU32[i << 1] - minLo) >>> 0;
+    const k = (off + 1) | 0;
+    let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+    while (ht[slot << 1] !== 0) slot = (slot + 1) & htMask;
+    const s2 = slot << 1;
+    ht[s2] = k;
+    ht[s2 + 1] = i;
+  }
+  return ht;
+}
+
+function buildHtMixedHi(funcsU32, numNodes, minNodeNum, htMask) {
+  const ht = new Int32Array((htMask + 1) * 2);
+  for (let i = 0; i < numNodes; i++) {
+    const i2 = i << 1;
+    const off = (funcsU32[i2 + 1] * U32_SCALE + funcsU32[i2]) - minNodeNum;
+    const k = (off + 1) | 0;
+    let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+    while (ht[slot << 1] !== 0) slot = (slot + 1) & htMask;
+    const s2 = slot << 1;
+    ht[s2] = k;
+    ht[s2 + 1] = i;
+  }
+  return ht;
+}
+
+function buildHtFromNodes(nodes, numNodes, minNodeNum, htMask) {
+  const ht = new Int32Array((htMask + 1) * 2);
+  for (let i = 0; i < numNodes; i++) {
+    const off = Number(nodes[i]) - minNodeNum;
+    const k = (off + 1) | 0;
+    let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+    while (ht[slot << 1] !== 0) slot = (slot + 1) & htMask;
+    const s2 = slot << 1;
+    ht[s2] = k;
+    ht[s2 + 1] = i;
+  }
+  return ht;
+}
+
+/**
+ * Small, monomorphic hot loop for V8 OSR/TurboFan: merges sorted `callFrom`/`callTo`
+ * when all function starts and call sources lie within the same 32-bit `hi` word.
+ */
+function mergeCallsSameHiU32(
+  funcsU32,
+  numNodes,
+  cfU32,
+  ctU32,
+  callTo,
+  callLen,
+  ht,
+  htMask,
+  minHi,
+  minLo,
+  maxLo,
+  hasProgSym,
+  hasB0,
+  b0Valid,
+  b0StartNum,
+  b0EndNum,
+  fbRegEndNum,
+) {
+  const baseHiScaled = minHi * U32_SCALE;
+  const allInsideB0 = hasProgSym && hasB0 && b0Valid
+    && (baseHiScaled + minLo) >= b0StartNum
+    && (baseHiScaled + maxLo) < b0EndNum;
+
+  const seenStamp = new Uint16Array(numNodes);
+  let stamp = 0;
+  let edgeCap = Math.max(1024, Math.min(callLen, numNodes + (numNodes >>> 1)));
+  let edgeSrcBuf = new Uint32Array(edgeCap);
+  let edgeDstBuf = new Uint32Array(edgeCap);
+  let edgeCount = 0;
+  let cIdx = 0;
+
+  for (let u = 0; u < numNodes; u++) {
+    const startLo = funcsU32[u << 1];
+    const startNum = baseHiScaled + startLo;
+    let regEndNum = -1;
+    if (allInsideB0) {
+      regEndNum = b0EndNum;
+    } else if (hasProgSym) {
+      if (hasB0) {
+        regEndNum = (startNum >= b0StartNum && startNum < b0EndNum)
+          ? (b0Valid ? b0EndNum : -1)
+          : fbRegEndNum;
+      } else {
+        regEndNum = fbRegEndNum;
+      }
+    }
+
+    let endNum = -1;
+    if (u + 1 < numNodes) {
+      const nextNum = baseHiScaled + funcsU32[(u + 1) << 1];
+      if (regEndNum < 0 || nextNum <= regEndNum) {
+        endNum = nextNum;
+      } else if (regEndNum > startNum) {
+        endNum = regEndNum;
+      }
+    } else if (regEndNum > startNum) {
+      endNum = regEndNum;
+    }
+    if (endNum <= startNum) continue;
+
+    const endDiff = endNum - baseHiScaled;
+    const endLo = endDiff <= 0xffffffff ? endDiff : 0x100000000;
+    while (cIdx < callLen && cfU32[cIdx << 1] < startLo) cIdx++;
+    const cStart = cIdx;
+    while (cIdx < callLen && cfU32[cIdx << 1] < endLo) cIdx++;
+    const cEnd = cIdx;
+    if (cStart === cEnd) continue;
+
+    stamp++;
+    if (stamp === 65536) {
+      seenStamp.fill(0);
+      stamp = 1;
+    }
+
+    if (cEnd - cStart <= CALLEE_LIMIT) {
+      for (let k = cStart; k < cEnd; k++) {
+        const k2 = k << 1;
+        if (ctU32[k2 + 1] === minHi) {
+          const toLo = ctU32[k2];
+          if (toLo >= minLo && toLo <= maxLo) {
+            const off = (toLo - minLo) >>> 0;
+            const key = (off + 1) | 0;
+            let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+            let v = -1;
+            while (true) {
+              const s2 = slot << 1;
+              const cur = ht[s2];
+              if (cur === key) { v = ht[s2 + 1]; break; }
+              if (cur === 0) break;
+              slot = (slot + 1) & htMask;
+            }
+            if (v >= 0 && seenStamp[v] !== stamp) {
+              seenStamp[v] = stamp;
+              if (edgeCount >= edgeCap) {
+                edgeCap <<= 1;
+                const nextSrc = new Uint32Array(edgeCap);
+                nextSrc.set(edgeSrcBuf);
+                edgeSrcBuf = nextSrc;
+                const nextDst = new Uint32Array(edgeCap);
+                nextDst.set(edgeDstBuf);
+                edgeDstBuf = nextDst;
+              }
+              edgeSrcBuf[edgeCount] = u;
+              edgeDstBuf[edgeCount] = v;
+              edgeCount++;
+            }
+          }
+        }
+      }
+    } else {
+      // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
+      const seenAll = new Set();
+      for (let k = cStart; k < cEnd; k++) {
+        const k2 = k << 1;
+        const toLo = ctU32[k2];
+        const toHi = ctU32[k2 + 1];
+        const seenKey = toHi <= MAX_SAFE_HI ? (toHi * U32_SCALE + toLo) : callTo[k];
+        if (seenAll.has(seenKey)) continue;
+        if (seenAll.size >= CALLEE_LIMIT) continue;
+        seenAll.add(seenKey);
+        if (toHi === minHi && toLo >= minLo && toLo <= maxLo) {
+          const off = (toLo - minLo) >>> 0;
+          const key = (off + 1) | 0;
+          let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+          let v = -1;
+          while (true) {
+            const s2 = slot << 1;
+            const cur = ht[s2];
+            if (cur === key) { v = ht[s2 + 1]; break; }
+            if (cur === 0) break;
+            slot = (slot + 1) & htMask;
+          }
+          if (v >= 0 && seenStamp[v] !== stamp) {
+            seenStamp[v] = stamp;
+            if (edgeCount >= edgeCap) {
+              edgeCap <<= 1;
+              const nextSrc = new Uint32Array(edgeCap);
+              nextSrc.set(edgeSrcBuf);
+              edgeSrcBuf = nextSrc;
+              const nextDst = new Uint32Array(edgeCap);
+              nextDst.set(edgeDstBuf);
+              edgeDstBuf = nextDst;
+            }
+            edgeSrcBuf[edgeCount] = u;
+            edgeDstBuf[edgeCount] = v;
+            edgeCount++;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    edgeSrc: edgeCount === edgeCap ? edgeSrcBuf : edgeSrcBuf.slice(0, edgeCount),
+    edgeDst: edgeCount === edgeCap ? edgeDstBuf : edgeDstBuf.slice(0, edgeCount),
+  };
+}
+
+function mergeCallsGeneral(
+  nodes,
+  numNodes,
+  program,
+  callFrom,
+  callTo,
+  callLen,
+  useInt32Hash,
+  ht,
+  htMask,
+  minNode,
+  maxNode,
+  minNodeNum,
+  addrToIdxMap,
+  progSym,
+  directSymMatch,
+  hasExplicitEnds,
+  regionBounds,
+  regLen,
+  b0,
+  fbRegEnd,
+) {
+  const seenStamp = new Uint16Array(numNodes);
+  let stamp = 0;
+  let edgeCap = Math.max(1024, Math.min(callLen, numNodes + (numNodes >>> 1)));
+  let edgeSrcBuf = new Uint32Array(edgeCap);
+  let edgeDstBuf = new Uint32Array(edgeCap);
+  let edgeCount = 0;
+  let cIdx = 0;
+
+  for (let u = 0; u < numNodes; u++) {
+    const start = nodes[u];
+    let end = null;
+    let regEnd = null;
+
+    if (progSym) {
+      if (directSymMatch) {
+        if (hasExplicitEnds && typeof progSym._functionEnd === 'function') {
+          end = progSym._functionEnd(u);
+        }
+        if (regLen === 1) {
+          regEnd = (start >= b0.vmAddr && start < b0.vmEnd) ? (b0.vmEnd > b0.vmAddr ? b0.vmEnd : null) : fbRegEnd;
+        } else if (regLen > 1) {
+          let matched = false;
+          for (let ri = 0; ri < regLen; ri++) {
+            const b = regionBounds[ri];
+            if (start >= b.vmAddr && start < b.vmEnd) {
+              regEnd = b.vmEnd > b.vmAddr ? b.vmEnd : null;
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) regEnd = fbRegEnd;
+        } else {
+          regEnd = fbRegEnd;
+        }
+      } else if (typeof program.functionRange === 'function') {
+        const range = program.functionRange(start);
+        end = toBigIntOrNull(range?.end);
+        const rs = toBigIntOrNull(range?.region?.vmAddr);
+        const rsz = toBigIntOrNull(range?.region?.size);
+        regEnd = rs != null && rsz != null && rsz > 0n ? rs + rsz : null;
+      }
+    }
+
+    if (end == null || end <= start) {
+      const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
+      if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
+        end = nextStart;
+      } else if (regEnd != null && regEnd > start) {
+        end = regEnd;
+      }
+    }
+    if (end == null || end <= start) continue;
+
+    if (cIdx > 0 && callFrom[cIdx - 1] >= start) {
+      let lo = 0;
+      let hi = cIdx;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (callFrom[mid] < start) lo = mid + 1;
+        else hi = mid;
+      }
+      cIdx = lo;
+    }
+    while (cIdx < callLen && callFrom[cIdx] < start) cIdx++;
+    const cStart = cIdx;
+    while (cIdx < callLen && callFrom[cIdx] < end) cIdx++;
+    const cEnd = cIdx;
+    if (cStart === cEnd) continue;
+
+    stamp++;
+    if (stamp === 65536) {
+      seenStamp.fill(0);
+      stamp = 1;
+    }
+    if (cEnd - cStart <= CALLEE_LIMIT) {
+      for (let k = cStart; k < cEnd; k++) {
+        const to = callTo[k];
+        let v = -1;
+        if (useInt32Hash) {
+          if (to >= minNode && to <= maxNode) {
+            const off = Number(to) - minNodeNum;
+            const key = (off + 1) | 0;
+            let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+            while (true) {
+              const s2 = slot << 1;
+              const cur = ht[s2];
+              if (cur === key) { v = ht[s2 + 1]; break; }
+              if (cur === 0) break;
+              slot = (slot + 1) & htMask;
+            }
+          }
+        } else {
+          const idx = addrToIdxMap.get(to);
+          if (idx !== undefined) v = idx;
+        }
+        if (v >= 0 && seenStamp[v] !== stamp) {
+          seenStamp[v] = stamp;
+          if (edgeCount >= edgeCap) {
+            edgeCap <<= 1;
+            const nextSrc = new Uint32Array(edgeCap);
+            nextSrc.set(edgeSrcBuf);
+            edgeSrcBuf = nextSrc;
+            const nextDst = new Uint32Array(edgeCap);
+            nextDst.set(edgeDstBuf);
+            edgeDstBuf = nextDst;
+          }
+          edgeSrcBuf[edgeCount] = u;
+          edgeDstBuf[edgeCount] = v;
+          edgeCount++;
+        }
+      }
+    } else {
+      // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
+      const seenAll = new Set();
+      for (let k = cStart; k < cEnd; k++) {
+        const to = callTo[k];
+        if (seenAll.has(to)) continue;
+        if (seenAll.size >= CALLEE_LIMIT) continue;
+        seenAll.add(to);
+        let v = -1;
+        if (useInt32Hash) {
+          if (to >= minNode && to <= maxNode) {
+            const off = Number(to) - minNodeNum;
+            const key = (off + 1) | 0;
+            let slot = Math.imul(off >>> 2, 2654435761) & htMask;
+            while (true) {
+              const s2 = slot << 1;
+              const cur = ht[s2];
+              if (cur === key) { v = ht[s2 + 1]; break; }
+              if (cur === 0) break;
+              slot = (slot + 1) & htMask;
+            }
+          }
+        } else {
+          const idx = addrToIdxMap.get(to);
+          if (idx !== undefined) v = idx;
+        }
+        if (v >= 0 && seenStamp[v] !== stamp) {
+          seenStamp[v] = stamp;
+          if (edgeCount >= edgeCap) {
+            edgeCap <<= 1;
+            const nextSrc = new Uint32Array(edgeCap);
+            nextSrc.set(edgeSrcBuf);
+            edgeSrcBuf = nextSrc;
+            const nextDst = new Uint32Array(edgeCap);
+            nextDst.set(edgeDstBuf);
+            edgeDstBuf = nextDst;
+          }
+          edgeSrcBuf[edgeCount] = u;
+          edgeDstBuf[edgeCount] = v;
+          edgeCount++;
+        }
+      }
+    }
+  }
+
+  return {
+    edgeSrc: edgeCount === edgeCap ? edgeSrcBuf : edgeSrcBuf.slice(0, edgeCount),
+    edgeDst: edgeCount === edgeCap ? edgeDstBuf : edgeDstBuf.slice(0, edgeCount),
+  };
+}
+
 function extractCallGraphFromProgram(program, symbols) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   const limit = 262144;
   let nodes = null;
   let nodesMatchSymbolsFuncs = false;
+  let funcsU32 = null;
 
   if (symbols && symbols.funcs && typeof symbols.funcs.length === 'number') {
     // Production SymbolIndex stores sorted function addresses in BigUint64Array `symbols.funcs`.
@@ -89,15 +595,21 @@ function extractCallGraphFromProgram(program, symbols) {
     if (funcs instanceof BigUint64Array) {
       if (n === 0) return null;
       let sortedUnique = true;
-      for (let i = 1; i < n; i++) {
-        if (funcs[i] <= funcs[i - 1]) {
-          sortedUnique = false;
-          break;
+      if (IS_LITTLE_ENDIAN) {
+        const u32 = new Uint32Array(funcs.buffer, funcs.byteOffset, n * 2);
+        sortedUnique = isSortedUniqueU32(u32, n);
+        if (sortedUnique) funcsU32 = u32;
+      } else {
+        for (let i = 1; i < n; i++) {
+          if (funcs[i] <= funcs[i - 1]) {
+            sortedUnique = false;
+            break;
+          }
         }
       }
       if (sortedUnique) {
-        nodes = new Array(n);
-        for (let i = 0; i < n; i++) nodes[i] = funcs[i];
+        // Zero-copy view over sorted BigUint64Array avoids allocating an Array(n) of boxed BigInts.
+        nodes = funcs.length === n ? funcs : funcs.subarray(0, n);
         nodesMatchSymbolsFuncs = true;
       } else {
         const uniqueSet = new Set();
@@ -177,31 +689,37 @@ function extractCallGraphFromProgram(program, symbols) {
       };
     }
 
-    // Build zero-GC Int32 open-addressing hash table for addr -> nodeIdx when range fits 31-bit offset.
-    const MAX_SAFE_BI = 9007199254740991n;
+    // Build cache-friendly interleaved Int32 open-addressing hash table for addr -> nodeIdx
+    // when range fits in 31-bit offset within 53-bit safe integers.
     const minNode = nodes[0];
     const maxNode = nodes[numNodes - 1];
     const useInt32Hash = minNode >= 0n && maxNode <= MAX_SAFE_BI && (maxNode - minNode) < 0x7ffffffen;
-    let htKey = null;
-    let htVal = null;
+    let ht = null;
     let htMask = 0;
     let minNodeNum = 0;
+    let minLo = 0;
+    let minHi = 0;
+    let maxLo = 0;
+    let sameNodeHi = false;
     let addrToIdxMap = null;
 
     if (useInt32Hash) {
       minNodeNum = Number(minNode);
       let htSize = 16;
-      while (htSize < numNodes * 2) htSize <<= 1;
+      const minHt = numNodes + (numNodes >>> 1);
+      while (htSize < minHt) htSize <<= 1;
       htMask = htSize - 1;
-      htKey = new Int32Array(htSize);
-      htVal = new Int32Array(htSize);
-      for (let i = 0; i < numNodes; i++) {
-        const off = Number(nodes[i]) - minNodeNum;
-        const k = off + 1;
-        let slot = ((off >>> 2) * 2654435761) & htMask;
-        while (htKey[slot] !== 0) slot = (slot + 1) & htMask;
-        htKey[slot] = k;
-        htVal[slot] = i;
+      if (funcsU32 !== null) {
+        minLo = funcsU32[0];
+        minHi = funcsU32[1];
+        maxLo = funcsU32[(numNodes - 1) << 1];
+        const maxHi = funcsU32[((numNodes - 1) << 1) + 1];
+        sameNodeHi = minHi === maxHi;
+        ht = sameNodeHi
+          ? buildHtSameHi(funcsU32, numNodes, minLo, htMask)
+          : buildHtMixedHi(funcsU32, numNodes, minNodeNum, htMask);
+      } else {
+        ht = buildHtFromNodes(nodes, numNodes, minNodeNum, htMask);
       }
     } else {
       addrToIdxMap = new Map();
@@ -223,162 +741,66 @@ function extractCallGraphFromProgram(program, symbols) {
         || (progSym.functionTopologyEnds && progSym.functionTopologyEnds.size > 0)),
     );
 
-    const seenStamp = new Int32Array(numNodes);
-    const CALLEE_LIMIT = 200;
-    let edgeCap = Math.max(1024, Math.min(callLen, numNodes * 8));
-    let edgeSrcBuf = new Uint32Array(edgeCap);
-    let edgeDstBuf = new Uint32Array(edgeCap);
-    let edgeCount = 0;
-    let cIdx = 0;
-
-    for (let u = 0; u < numNodes; u++) {
-      const start = nodes[u];
-      let end = null;
-      let regEnd = null;
-
-      if (progSym) {
-        if (directSymMatch) {
-          if (hasExplicitEnds && typeof progSym._functionEnd === 'function') {
-            end = progSym._functionEnd(u);
-          }
-          if (regLen === 1) {
-            regEnd = (start >= b0.vmAddr && start < b0.vmEnd) ? (b0.vmEnd > b0.vmAddr ? b0.vmEnd : null) : fbRegEnd;
-          } else if (regLen > 1) {
-            let matched = false;
-            for (let ri = 0; ri < regLen; ri++) {
-              const b = regionBounds[ri];
-              if (start >= b.vmAddr && start < b.vmEnd) {
-                regEnd = b.vmEnd > b.vmAddr ? b.vmEnd : null;
-                matched = true;
-                break;
-              }
-            }
-            if (!matched) regEnd = fbRegEnd;
-          } else {
-            regEnd = fbRegEnd;
-          }
-        } else if (typeof program.functionRange === 'function') {
-          const range = program.functionRange(start);
-          end = toBigIntOrNull(range?.end);
-          const rs = toBigIntOrNull(range?.region?.vmAddr);
-          const rsz = toBigIntOrNull(range?.region?.size);
-          regEnd = rs != null && rsz != null && rsz > 0n ? rs + rsz : null;
-        }
-      }
-
-      if (end == null || end <= start) {
-        const nextStart = u + 1 < numNodes ? nodes[u + 1] : null;
-        if (nextStart != null && (regEnd == null || nextStart <= regEnd)) {
-          end = nextStart;
-        } else if (regEnd != null && regEnd > start) {
-          end = regEnd;
-        }
-      }
-      if (end == null || end <= start) continue;
-
-      if (cIdx > 0 && callFrom[cIdx - 1] >= start) {
-        let lo = 0;
-        let hi = cIdx;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          if (callFrom[mid] < start) lo = mid + 1;
-          else hi = mid;
-        }
-        cIdx = lo;
-      }
-      while (cIdx < callLen && callFrom[cIdx] < start) cIdx++;
-      const cStart = cIdx;
-      while (cIdx < callLen && callFrom[cIdx] < end) cIdx++;
-      const cEnd = cIdx;
-      if (cStart === cEnd) continue;
-
-      const stamp = u + 1;
-      if (cEnd - cStart <= CALLEE_LIMIT) {
-        for (let k = cStart; k < cEnd; k++) {
-          const to = callTo[k];
-          let v = -1;
-          if (useInt32Hash) {
-            if (to >= minNode && to <= maxNode) {
-              const off = Number(to) - minNodeNum;
-              const key = off + 1;
-              let slot = ((off >>> 2) * 2654435761) & htMask;
-              while (true) {
-                const cur = htKey[slot];
-                if (cur === key) { v = htVal[slot]; break; }
-                if (cur === 0) break;
-                slot = (slot + 1) & htMask;
-              }
-            }
-          } else {
-            const idx = addrToIdxMap.get(to);
-            if (idx !== undefined) v = idx;
-          }
-          if (v >= 0 && seenStamp[v] !== stamp) {
-            seenStamp[v] = stamp;
-            if (edgeCount >= edgeCap) {
-              edgeCap *= 2;
-              const nextSrc = new Uint32Array(edgeCap);
-              nextSrc.set(edgeSrcBuf);
-              edgeSrcBuf = nextSrc;
-              const nextDst = new Uint32Array(edgeCap);
-              nextDst.set(edgeDstBuf);
-              edgeDstBuf = nextDst;
-            }
-            edgeSrcBuf[edgeCount] = u;
-            edgeDstBuf[edgeCount] = v;
-            edgeCount++;
-          }
-        }
-      } else {
-        // Exact ProgramIndex.calleesOf(..., 200) parity for functions with >200 call sites.
-        const seenAll = new Set();
-        for (let k = cStart; k < cEnd; k++) {
-          const to = callTo[k];
-          if (seenAll.has(to)) continue;
-          if (seenAll.size >= CALLEE_LIMIT) continue;
-          seenAll.add(to);
-          let v = -1;
-          if (useInt32Hash) {
-            if (to >= minNode && to <= maxNode) {
-              const off = Number(to) - minNodeNum;
-              const key = off + 1;
-              let slot = ((off >>> 2) * 2654435761) & htMask;
-              while (true) {
-                const cur = htKey[slot];
-                if (cur === key) { v = htVal[slot]; break; }
-                if (cur === 0) break;
-                slot = (slot + 1) & htMask;
-              }
-            }
-          } else {
-            const idx = addrToIdxMap.get(to);
-            if (idx !== undefined) v = idx;
-          }
-          if (v >= 0 && seenStamp[v] !== stamp) {
-            seenStamp[v] = stamp;
-            if (edgeCount >= edgeCap) {
-              edgeCap *= 2;
-              const nextSrc = new Uint32Array(edgeCap);
-              nextSrc.set(edgeSrcBuf);
-              edgeSrcBuf = nextSrc;
-              const nextDst = new Uint32Array(edgeCap);
-              nextDst.set(edgeDstBuf);
-              edgeDstBuf = nextDst;
-            }
-            edgeSrcBuf[edgeCount] = u;
-            edgeDstBuf[edgeCount] = v;
-            edgeCount++;
-          }
-        }
+    if (
+      useInt32Hash
+      && sameNodeHi
+      && funcsU32 !== null
+      && IS_LITTLE_ENDIAN
+      && !hasExplicitEnds
+      && (!progSym || directSymMatch)
+      && regLen <= 1
+      && (b0 === null || (b0.vmAddr >= 0n && b0.vmEnd <= MAX_SAFE_BI))
+      && (fbRegEnd === null || (fbRegEnd >= 0n && fbRegEnd <= MAX_SAFE_BI))
+    ) {
+      const cfU32 = new Uint32Array(callFrom.buffer, callFrom.byteOffset, callLen * 2);
+      if (cfU32[1] === minHi && cfU32[((callLen - 1) << 1) + 1] === minHi) {
+        const ctU32 = new Uint32Array(callTo.buffer, callTo.byteOffset, callLen * 2);
+        const { edgeSrc, edgeDst } = mergeCallsSameHiU32(
+          funcsU32,
+          numNodes,
+          cfU32,
+          ctU32,
+          callTo,
+          callLen,
+          ht,
+          htMask,
+          minHi,
+          minLo,
+          maxLo,
+          Boolean(progSym),
+          b0 !== null,
+          b0 !== null && b0.vmEnd > b0.vmAddr,
+          b0 !== null ? Number(b0.vmAddr) : -1,
+          b0 !== null ? Number(b0.vmEnd) : -1,
+          fbRegEnd !== null ? Number(fbRegEnd) : -1,
+        );
+        return { numNodes, nodes, edgeSrc, edgeDst };
       }
     }
 
-    return {
-      numNodes,
+    const { edgeSrc, edgeDst } = mergeCallsGeneral(
       nodes,
-      edgeSrc: edgeCount === edgeCap ? edgeSrcBuf : edgeSrcBuf.slice(0, edgeCount),
-      edgeDst: edgeCount === edgeCap ? edgeDstBuf : edgeDstBuf.slice(0, edgeCount),
-    };
+      numNodes,
+      program,
+      callFrom,
+      callTo,
+      callLen,
+      useInt32Hash,
+      ht,
+      htMask,
+      minNode,
+      maxNode,
+      minNodeNum,
+      addrToIdxMap,
+      progSym,
+      directSymMatch,
+      hasExplicitEnds,
+      regionBounds,
+      regLen,
+      b0,
+      fbRegEnd,
+    );
+    return { numNodes, nodes, edgeSrc, edgeDst };
   }
 
   // Fallback path for mock programs without BigUint64Array callFrom/callTo.
@@ -435,9 +857,9 @@ function extractCallGraphFromProgram(program, symbols) {
 export function runWasmStructuralAnalysis(opts = {}) {
   const o = opts || {};
   const arch = o.arch || 'arm64';
-  const engineOpt = o.engine ? { engine: o.engine } : {};
-  const wasmOpt = o.wasmExports ? { wasmExports: o.wasmExports } : {};
-  const common = { ...engineOpt, ...wasmOpt };
+  const common = {};
+  if (o.engine) common.engine = o.engine;
+  if (o.wasmExports) common.wasmExports = o.wasmExports;
 
   const stringsByFunc = o.stringsByFunc ?? null;
   const apisByFunc = o.apisByFunc ?? null;
@@ -515,8 +937,9 @@ export function runWasmStructuralAnalysis(opts = {}) {
   } else {
     const sections = [];
     if (hasExplicitSections) {
-      for (let i = 0; i < o.dataSections.length; i++) {
-        const sec = o.dataSections[i];
+      const rawSecs = o.dataSections;
+      for (let i = 0; i < rawSecs.length; i++) {
+        const sec = rawSecs[i];
         if (sec && sec.bytes instanceof Uint8Array && sec.bytes.length >= 12) {
           sections.push(sec);
         }
@@ -542,15 +965,19 @@ export function runWasmStructuralAnalysis(opts = {}) {
       }
     }
 
-    const aggConstTables = [];
+    let aggConstTables = null;
     const constBySection = [];
     let allConstWasm = true;
     let anyConstTruncated = false;
 
-    const aggVtables = [];
+    let aggVtables = null;
     const vtBySection = [];
     let allVtWasm = true;
     let anyVtTruncated = false;
+
+    const canScanVtables = textLo != null && textHi != null && textHi > textLo;
+    const ptrSize = o.ptrSize ?? 8;
+    const stripPac = o.stripPac !== false;
 
     for (let i = 0; i < sections.length; i++) {
       const sec = sections[i];
@@ -570,23 +997,16 @@ export function runWasmStructuralAnalysis(opts = {}) {
           engine: ct.engine,
           truncated: Boolean(ct.truncated),
         });
-        for (let j = 0; j < ct.tables.length; j++) {
-          const t = ct.tables[j];
-          aggConstTables.push({
-            ...t,
-            section: secName,
-            va: secVa != null ? secVa + BigInt(t.startOff) : null,
-          });
-        }
+        aggConstTables = appendConstTables(aggConstTables, ct.tables, secName, secVa);
       }
 
-      if (sec.scanVtables !== false && textLo != null && textHi != null && textHi > textLo) {
+      if (sec.scanVtables !== false && canScanVtables) {
         const vt = scanVtables(sec.bytes, {
           ...common,
           textLo,
           textHi,
-          ptrSize: o.ptrSize ?? 8,
-          stripPac: o.stripPac !== false,
+          ptrSize,
+          stripPac,
           imageBase,
           dataVa: secVa,
           maxOut: o.vtableMaxOut,
@@ -599,20 +1019,13 @@ export function runWasmStructuralAnalysis(opts = {}) {
           engine: vt.engine,
           truncated: Boolean(vt.truncated),
         });
-        for (let j = 0; j < vt.vtables.length; j++) {
-          const v = vt.vtables[j];
-          aggVtables.push({
-            ...v,
-            section: secName,
-            va: secVa != null ? secVa + BigInt(v.vtableOff) : null,
-          });
-        }
+        aggVtables = appendVtables(aggVtables, vt.vtables, secName, secVa);
       }
     }
 
     if (constBySection.length > 0) {
       out.constTables = {
-        tables: aggConstTables,
+        tables: aggConstTables || [],
         engine: allConstWasm ? 'wasm' : 'js',
         truncated: anyConstTruncated,
         bySection: constBySection,
@@ -621,7 +1034,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     scannedSections = sections;
     if (vtBySection.length > 0) {
       out.vtables = {
-        vtables: aggVtables,
+        vtables: aggVtables || [],
         engine: allVtWasm ? 'wasm' : 'js',
         truncated: anyVtTruncated,
         bySection: vtBySection,
@@ -652,17 +1065,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     const cg = extractCallGraphFromProgram(o.program, o.symbols);
     if (cg && cg.numNodes > 0) {
       const metrics = analyzeCallGraphMetrics(cg.numNodes, cg.edgeSrc, cg.edgeDst, common);
-      let recursiveCount = 0;
-      let dispatcherCount = 0;
-      let utilityHubCount = 0;
-      let leafCount = 0;
-      for (let i = 0; i < metrics.role.length; i++) {
-        const r = metrics.role[i];
-        if (r === CALLGRAPH_ROLE.RECURSIVE_SCC) recursiveCount++;
-        else if (r === CALLGRAPH_ROLE.DISPATCHER) dispatcherCount++;
-        else if (r === CALLGRAPH_ROLE.UTILITY_HUB) utilityHubCount++;
-        else if (r === CALLGRAPH_ROLE.LEAF_COMPUTE) leafCount++;
-      }
+      const summary = summarizeCallGraphRoles(metrics.role);
       cgEdges = {
         nodes: cg.nodes,
         edgeSrc: cg.edgeSrc,
@@ -675,12 +1078,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
         nodes: cg.nodes,
         edgeSrc: cg.edgeSrc,
         edgeDst: cg.edgeDst,
-        summary: {
-          recursiveCount,
-          dispatcherCount,
-          utilityHubCount,
-          leafCount,
-        },
+        summary,
       };
     }
   }
@@ -754,11 +1152,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
       if (vtRef && vtRef.addedByFunction && vtRef.addedByFunction.size > 0) {
         out.vtableRefOwners = vtRef;
         if (out.cxxRtti.byFunction instanceof Map && typeof out.cxxRtti.byFunction.set === 'function') {
-          for (const [fnVa, link] of vtRef.addedByFunction.entries()) {
-            if (!out.cxxRtti.byFunction.has(fnVa)) {
-              out.cxxRtti.byFunction.set(fnVa, link);
-            }
-          }
+          mergeVtableRefLinks(out.cxxRtti.byFunction, vtRef.addedByFunction);
           if (out.cxxRtti.stats && typeof out.cxxRtti.stats.linkedFunctions === 'number') {
             out.cxxRtti.stats.linkedFunctions = out.cxxRtti.byFunction.size;
           }
