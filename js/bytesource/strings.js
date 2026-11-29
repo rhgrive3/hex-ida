@@ -806,13 +806,23 @@ function scanUtf16Parity1FromEvenLE(bytes, len, min, max, hasMoreInRange, cands,
 
     let chars = (qk - k) - surrogates;
     let q = (qk << 1) + 1;
-    if (q + 2 <= len && chars < max && qk >= kLimitMax) {
-      const unit = bytes[q] | (bytes[q + 1] << 8);
-      if (unit >= 0x100) {
-        if ((unit & 0xf800) !== 0xd800) { q += 2; chars++; }
-      } else {
-        const cls = UTF16_LOW_CLASS[unit];
-        if (cls !== 0) {
+    if (qk >= kLimitMax - 1) {
+      while (q + 2 <= len && chars < max) {
+        const unit = bytes[q] | (bytes[q + 1] << 8);
+        if (unit >= 0x100) {
+          if ((unit & 0xf800) !== 0xd800) {
+            q += 2;
+            chars++;
+            continue;
+          }
+          if (unit > 0xdbff || q + 4 > len) break;
+          const lo = bytes[q + 2] | (bytes[q + 3] << 8);
+          if ((lo & 0xfc00) !== 0xdc00) break;
+          q += 4;
+          chars++;
+        } else {
+          const cls = UTF16_LOW_CLASS[unit];
+          if (cls === 0) break;
           if (cls === 1) asciiCount++;
           q += 2;
           chars++;
