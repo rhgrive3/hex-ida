@@ -56,6 +56,8 @@ struct ImageSlot {
 };
 
 static ImageSlot g_slots[kMaxSlots];
+static uint32_t g_active_slot_count = 0u;
+static void (*g_scratch_reset_hook)(void) = nullptr;
 
 inline HexImageHandle make_handle(uint32_t idx, uint32_t gen) {
   return (gen << 8u) | (idx & 0xffu);
@@ -1016,8 +1018,20 @@ namespace binary {
 void bind_global_arenas(hex::Arena* image_arena, hex::Arena* scratch_arena) {
   if (image_arena) g_active_image_arena = image_arena;
   if (scratch_arena) g_active_scratch_arena = scratch_arena;
+  for (uint32_t i = 0u; i < kMaxSlots; ++i) {
+    g_slots[i].in_use = false;
+    g_slots[i].raw_data = nullptr;
+    g_slots[i].raw_len = 0u;
+    g_slots[i].sections = nullptr;
+    g_slots[i].section_count = 0u;
+  }
+  g_active_slot_count = 0u;
   g_externally_bound = true;
   g_arenas_initialized = true;
+}
+
+void set_scratch_reset_hook(void (*hook)(void)) {
+  g_scratch_reset_hook = hook;
 }
 
 }  // namespace binary
@@ -1039,6 +1053,10 @@ uint8_t* hex_image_scratch_alloc(uint32_t bytes) {
 
 void hex_image_scratch_reset(void) {
   ensure_arenas();
+  if (g_externally_bound && g_scratch_reset_hook) {
+    g_scratch_reset_hook();
+    return;
+  }
   if (g_active_scratch_arena) g_active_scratch_arena->reset();
 }
 
@@ -1113,6 +1131,7 @@ HexStatus hex_image_open(const uint8_t* data, uint32_t len, HexImageHandle* out_
   slot.raw_len = len;
   slot.sections = stored_secs;
   slot.section_count = sec_count;
+  ++g_active_slot_count;
 
   *out_handle = make_handle(slot_idx, next_gen);
   return HEX_OK;
@@ -1126,6 +1145,10 @@ HexStatus hex_image_close(HexImageHandle handle) {
   slot->raw_len = 0u;
   slot->sections = nullptr;
   slot->section_count = 0u;
+  if (g_active_slot_count > 0u) --g_active_slot_count;
+  if (g_active_slot_count == 0u && g_active_image_arena) {
+    g_active_image_arena->reset();
+  }
   return HEX_OK;
 }
 

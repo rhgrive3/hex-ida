@@ -578,6 +578,9 @@ export function applyWorkspaceProject(app, project){
     rollback();
     throw error;
   }
+  if (app.symbols) {
+    try { if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { bulk: true } })); } catch { /* ignore */ }
+  }
   return true;
 }
 
@@ -883,20 +886,47 @@ export class ProductWorkspace{
       });
     };
     if(this.busy){
-      if(this._busyKey===optionsKey)return waitWithSignal(this.busy,options.signal);
+      if(this._busyKey===optionsKey){
+        const join=this._busyJoin;
+        return join?join(options.signal):waitWithSignal(this.busy,options.signal);
+      }
       try{await waitWithSignal(this.busy,options.signal);}catch(e){if(options.signal?.aborted)throw e;}
       throwIfAborted(options.signal);
     }
+    throwIfAborted(options.signal);
     const revision=this.bindingRevision, baseline=this.baseline;
+    const sharedController=new AbortController();
+    const sharedSignal=sharedController.signal;
+    let activeWaiters=0, settled=false;
+    const attachWaiter=(promise,signal)=>{
+      if(signal?.aborted){Promise.resolve(promise).catch(()=>{});return Promise.reject(abortError());}
+      activeWaiters++;
+      let released=false;
+      const release=(fromAbort)=>{
+        if(released)return;
+        released=true;
+        activeWaiters--;
+        if(fromAbort&&activeWaiters===0&&!settled)sharedController.abort();
+      };
+      if(!signal){
+        return Promise.resolve(promise).finally(()=>release(false));
+      }
+      return new Promise((resolve,reject)=>{
+        const onAbort=()=>{cleanup();release(true);reject(abortError());};
+        const cleanup=()=>{signal.removeEventListener('abort',onAbort);};
+        signal.addEventListener('abort',onAbort,{once:true});
+        Promise.resolve(promise).then((v)=>{cleanup();release(false);resolve(v);},(e)=>{cleanup();release(false);reject(e);});
+      });
+    };
     let task;
     task=(async()=>{
       if(!baseline)throw new Error('baseline-not-loaded');
       const assertCurrent=()=>{this._assertBinding(revision);if(this.baseline!==baseline)throw staleWorkspaceError();};
-      throwIfAborted(options.signal);
-      try{await this.app.ensureRecognition?.({maxFunctions:MAX_DIFF_FUNCTIONS,knowledgeLimit:0,signal:options.signal});}catch(error){if(options.signal?.aborted)throwIfAborted(options.signal);/* symbol fallback remains valid */}
-      throwIfAborted(options.signal);assertCurrent();
+      throwIfAborted(sharedSignal);
+      try{await this.app.ensureRecognition?.({maxFunctions:MAX_DIFF_FUNCTIONS,knowledgeLimit:0,signal:sharedSignal});}catch(error){if(sharedSignal.aborted)throwIfAborted(sharedSignal);/* symbol fallback remains valid */}
+      throwIfAborted(sharedSignal);assertCurrent();
       const current=createCompactFunctionSet(this.app?.symbols,this.identity?.metadata?.architecture,MAX_DIFF_FUNCTIONS), before=baseline.functions;
-      let result=await runDiffInWorker(before,current,{mode:'fast',signal:options.signal,threshold,matchBudget});
+      let result=await runDiffInWorker(before,current,{mode:'fast',signal:sharedSignal,threshold,matchBudget});
       assertCurrent();
       result=demoteLowInformationAbsenceClaims(result);
       const inputsComplete=before.complete===true&&current.complete===true;
@@ -907,8 +937,10 @@ export class ProductWorkspace{
       result.provenance={baselineHash:baseline.hash,currentHash:this.identity?.hash||null,architecture:baseline.architecture,currentArchitecture:this.identity?.metadata?.architecture||null,baselineName:baseline.info?.name||baseline.file?.name||null,currentName:this.identity?.metadata?.name||null,complete:false,functionSetsComplete:inputsComplete,fingerprintProfile:before.evidenceProfile,evidenceSymmetric:true};
       assertCurrent();
       this.diffState=result;return result;
-    })().finally(()=>{if(this.busy===task){this.busy=null;this._busyKey=null;}});
-    this.busy=task;this._busyKey=optionsKey;return task;
+    })().finally(()=>{settled=true;if(this.busy===task){this.busy=null;this._busyKey=null;this._busyJoin=null;}});
+    task.catch(()=>{});
+    this.busy=task;this._busyKey=optionsKey;this._busyJoin=(signal)=>attachWaiter(task,signal);
+    return attachWaiter(task,options.signal);
   }
   getBinaryDiff(){return this.diffState;}
   invalidate(){this.bindSequence++;this._resetBoundState();this.identity=null;}

@@ -88,8 +88,8 @@ if (binaryPath) {
     check(`${target} identity format`, got.format === expected.identity.format, `${got.format} == ${expected.identity.format}`);
     check(`${target} identity arch`, got.arch === expected.identity.arch, `${got.arch} == ${expected.identity.arch}`);
     const ratio = baseline.regressionPolicy.deterministicWork.maxRatio;
-    check(`${target} range reads`, got.work?.rangeReads <= Math.ceil(expected.work.rangeReads * ratio), `${got.work?.rangeReads ?? 'N/A'} <= ${Math.ceil(expected.work.rangeReads * ratio)}`);
-    check(`${target} requested bytes`, got.work?.totalRequestedBytes <= Math.ceil(expected.work.totalRequestedBytes * ratio), `${got.work?.totalRequestedBytes ?? 'N/A'} <= ${Math.ceil(expected.work.totalRequestedBytes * ratio)}`);
+    check(`${target} range reads`, nonNegativeCountAtMost(got.work?.rangeReads, Math.ceil(expected.work.rangeReads * ratio)), `${got.work?.rangeReads ?? 'N/A'} <= ${Math.ceil(expected.work.rangeReads * ratio)}`);
+    check(`${target} requested bytes`, nonNegativeCountAtMost(got.work?.totalRequestedBytes, Math.ceil(expected.work.totalRequestedBytes * ratio)), `${got.work?.totalRequestedBytes ?? 'N/A'} <= ${Math.ceil(expected.work.totalRequestedBytes * ratio)}`);
   }
 }
 

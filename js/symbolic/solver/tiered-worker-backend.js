@@ -144,11 +144,39 @@ class WorkerSolverSession extends SolverSession {
     } catch (error) {
       return createSolverResult({ status: SOLVER_STATUS.INVALID_QUERY, reason: `invalid-budget:${error.message}`, backend: this.backend.id, backendVersion: this.backend.version, queryHash: null, lifecycle: { publishable: false } });
     }
+    const queryValidation = validateVerificationQuery(query, {
+      maxExprNodes: workerOptions.maxExprNodes,
+      maxExprDepth: workerOptions.maxExprDepth,
+    });
+    if (!queryValidation.valid) {
+      return createSolverResult({
+        status: queryValidation.limitExceeded ? SOLVER_STATUS.RESOURCE_LIMIT : SOLVER_STATUS.INVALID_QUERY,
+        reason: queryValidation.reason,
+        backend: this.backend.id,
+        backendVersion: this.backend.version,
+        queryHash: null,
+        lifecycle: { budgetExceeded: queryValidation.limitExceeded === true, publishable: false },
+      });
+    }
     let querySnapshot;
     try {
       querySnapshot = structuredClone(query);
     } catch (error) {
       return createSolverResult({ status: SOLVER_STATUS.INVALID_QUERY, reason: `solver-worker-query-clone-failed:${error?.message || 'uncloneable-query'}`, backend: this.backend.id, backendVersion: this.backend.version, queryHash: null, lifecycle: { publishable: false } });
+    }
+    const snapshotValidation = validateVerificationQuery(querySnapshot, {
+      maxExprNodes: workerOptions.maxExprNodes,
+      maxExprDepth: workerOptions.maxExprDepth,
+    });
+    if (!snapshotValidation.valid || snapshotValidation.recomputedHash !== queryValidation.recomputedHash) {
+      return createSolverResult({
+        status: snapshotValidation.limitExceeded ? SOLVER_STATUS.RESOURCE_LIMIT : SOLVER_STATUS.INVALID_QUERY,
+        reason: snapshotValidation.valid ? 'solver-worker-cloned-query-identity-mismatch' : snapshotValidation.reason,
+        backend: this.backend.id,
+        backendVersion: this.backend.version,
+        queryHash: null,
+        lifecycle: { budgetExceeded: snapshotValidation.limitExceeded === true, publishable: false },
+      });
     }
     const route = classifyTieredQuery(querySnapshot, workerOptions);
     if (!route.supported) {
@@ -159,17 +187,6 @@ class WorkerSolverSession extends SolverSession {
         backendVersion: this.backend.version,
         queryHash: route.status === SOLVER_STATUS.INVALID_QUERY ? null : querySnapshot?.queryHash || null,
         lifecycle: { budgetExceeded: route.status === SOLVER_STATUS.RESOURCE_LIMIT, publishable: false },
-      });
-    }
-    const queryValidation = validateVerificationQuery(querySnapshot, { maxExprNodes: workerOptions.maxExprNodes });
-    if (!queryValidation.valid) {
-      return createSolverResult({
-        status: queryValidation.limitExceeded ? SOLVER_STATUS.RESOURCE_LIMIT : SOLVER_STATUS.INVALID_QUERY,
-        reason: queryValidation.reason,
-        backend: this.backend.id,
-        backendVersion: this.backend.version,
-        queryHash: null,
-        lifecycle: { budgetExceeded: queryValidation.limitExceeded === true, publishable: false },
       });
     }
     if (!this.worker) {
@@ -205,7 +222,7 @@ class WorkerSolverSession extends SolverSession {
           reason: error?.message || 'solver-worker-post-failed',
           backend: this.backend.id,
           backendVersion: this.backend.version,
-          queryHash: query?.queryHash || null,
+          queryHash: querySnapshot.queryHash,
           lifecycle: { publishable: false },
         }));
       }

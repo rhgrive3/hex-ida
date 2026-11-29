@@ -19,9 +19,41 @@ import path from "node:path";
  */
 
 const MAX_ENTRIES = 20000;
+const DEFAULT_STALE_LOCK_MS = 30_000;
 const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
-function acquireLock(lockPath, { timeoutMs = 3000 } = {}) {
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+function tryReapStaleLock(lockPath, staleLockMs) {
+  try {
+    const stat = fs.statSync(lockPath);
+    const ageMs = Date.now() - stat.mtimeMs;
+    if (!Number.isFinite(ageMs) || ageMs < staleLockMs) return false;
+    let pid = null;
+    try {
+      const raw = fs.readFileSync(lockPath, "utf8").trim();
+      const match = /^(\d+)\b/.exec(raw);
+      if (match) pid = Number(match[1]);
+    } catch {
+      /* unreadable lock file past stale threshold is treated as stale */
+    }
+    if (pid != null && isProcessAlive(pid)) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireLock(lockPath, { timeoutMs = 3000, staleLockMs = DEFAULT_STALE_LOCK_MS } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     try {
@@ -30,6 +62,7 @@ function acquireLock(lockPath, { timeoutMs = 3000 } = {}) {
       return fd;
     } catch (error) {
       if (!error || error.code !== "EEXIST") return null;
+      if (tryReapStaleLock(lockPath, staleLockMs)) continue;
       if (Date.now() >= deadline) return null;
       // Fail-open backoff: wait up to 10ms or remaining time.
       Atomics.wait(LOCK_SLEEP, 0, 0, Math.min(10, Math.max(1, deadline - Date.now())));
@@ -59,6 +92,9 @@ export function createDecisionCache(options = {}) {
   const lockTimeoutMs = Number.isInteger(options.lockTimeoutMs) && options.lockTimeoutMs > 0
     ? options.lockTimeoutMs
     : 3000;
+  const staleLockMs = Number.isInteger(options.staleLockMs) && options.staleLockMs >= 0
+    ? options.staleLockMs
+    : DEFAULT_STALE_LOCK_MS;
 
   let entries = new Map();
   const dirtyKeys = new Set();
@@ -135,7 +171,7 @@ export function createDecisionCache(options = {}) {
     }
   }
 
-  function save() {
+  function save(saveOptions = {}) {
     if (!filePath || dirtyKeys.size === 0) return { saved: false };
     const lockPath = `${filePath}.lock`;
     const tmp = `${filePath}.${process.pid}.${Date.now()}-${Math.random().toString(36).slice(2, 10)}.tmp`;
@@ -145,7 +181,12 @@ export function createDecisionCache(options = {}) {
       return { saved: false, error: String(error && error.message ? error.message : error).slice(0, 200) };
     }
 
-    const lock = acquireLock(lockPath, { timeoutMs: lockTimeoutMs });
+    const requestedWait = saveOptions?.maxWaitMs ?? saveOptions?.lockTimeoutMs;
+    const effectiveWaitMs = Number.isInteger(requestedWait) && requestedWait > 0 ? requestedWait : lockTimeoutMs;
+    const effectiveStaleMs = Number.isInteger(saveOptions?.staleLockMs) && saveOptions.staleLockMs >= 0
+      ? saveOptions.staleLockMs
+      : staleLockMs;
+    const lock = acquireLock(lockPath, { timeoutMs: effectiveWaitMs, staleLockMs: effectiveStaleMs });
     if (lock == null) {
       return { saved: false, error: "could not acquire cache lock" };
     }

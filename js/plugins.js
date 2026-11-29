@@ -172,10 +172,13 @@ export class PluginHost {
     this.app = app;
     this.plugins = [];
     this.installations = new Map();
+    this._clearGeneration = 0;
+    this._removedIds = new Set();
     this.ready = this.load();
   }
 
   async load() {
+    const loadGeneration = this._clearGeneration;
     let raw = null;
     try { raw = localStorage.getItem(STORE_KEY); } catch { return; }
     if (!raw) return;
@@ -184,6 +187,7 @@ export class PluginHost {
       if (!Array.isArray(list)) return;
       const legacySeen = new Set();
       for (const p of list) {
+        if (this._clearGeneration !== loadGeneration) return;
         try {
           if (!p || typeof p.source !== 'string') continue;
           /* A present-but-malformed installationId would alias a canonical
@@ -206,11 +210,14 @@ export class PluginHost {
               await this.install(p.source, p.origin || '保存されたもの', {
                 silent: true,
                 fromLoad: true,
+                loadGeneration,
                 installationId: p.installationId,
                 enabledIndexes: Array.isArray(p.enabledIndexes) ? p.enabledIndexes : null,
               });
+              if (this._clearGeneration !== loadGeneration) return;
               continue;
             }
+            if (this._clearGeneration !== loadGeneration) return;
             const installationId = canonicalInstallationId(p.installationId, newInstallId());
             const enabled = canonicalEnabledIndexSet(p.enabledIndexes)
               ?? new Set(definitions.map((def) => def.index));
@@ -223,7 +230,11 @@ export class PluginHost {
               source: p.source,
               origin: p.origin || '保存されたもの',
             }));
-            const added = all.filter((plugin) => enabled.has(plugin.index));
+            const enabledPlugins = all.filter((plugin) => enabled.has(plugin.index));
+            const added = enabledPlugins.filter((plugin) => !this._removedIds.has(plugin.id));
+            if (enabledPlugins.length > 0 && added.length === 0) {
+              continue;
+            }
             this.plugins = this.plugins.filter((existing) => existing.installationId !== installationId);
             this.plugins.push(...added);
             this.installations.set(installationId, {
@@ -232,7 +243,7 @@ export class PluginHost {
               source: p.source,
               origin: p.origin || '保存されたもの',
               definitions,
-              enabledIndexes: Array.from(enabled),
+              enabledIndexes: added.map((plugin) => plugin.index),
               sourceDigest: p.sourceDigest,
               definitionsDigest: p.definitionsDigest,
             });
@@ -248,9 +259,11 @@ export class PluginHost {
           await this.install(p.source, p.origin || '保存されたもの', {
             silent: true,
             fromLoad: true,
+            loadGeneration,
             installationId: p.installationId || newInstallId(),
             enabledIndexes: Array.isArray(p.enabledIndexes) ? p.enabledIndexes : null,
           });
+          if (this._clearGeneration !== loadGeneration) return;
         } catch { continue; }
       }
     } catch { /* corrupted plugin storage is isolated */ }
@@ -341,10 +354,22 @@ export class PluginHost {
       origin: origin || '不明',
     }));
     if (!all.length) return { error: 'プラグインが 1 つも登録されませんでした（hex.plugin({…}) を呼んでください）。' };
-    const added = enabled ? all.filter((plugin) => enabled.has(plugin.index)) : all;
+    if (opts.fromLoad && opts.loadGeneration != null && this._clearGeneration !== opts.loadGeneration) {
+      return { ok: true, added: [], installationId, superseded: true };
+    }
+    const candidateAdded = enabled ? all.filter((plugin) => enabled.has(plugin.index)) : all;
+    const added = opts.fromLoad
+      ? candidateAdded.filter((plugin) => !this._removedIds.has(plugin.id))
+      : candidateAdded;
+    if (opts.fromLoad && candidateAdded.length > 0 && added.length === 0) {
+      return { ok: true, added: [], installationId, suppressedByRemove: true };
+    }
     /* A persisted installation may intentionally have no enabled definitions;
        a fresh installation may not. */
     if (!added.length && !enabled) return { error: 'プラグインが 1 つも登録されませんでした（hex.plugin({…}) を呼んでください）。' };
+    if (!opts.fromLoad) {
+      for (const plugin of added) this._removedIds.delete(plugin.id);
+    }
 
     const before = !opts.silent ? snapshotRegistryState(this) : null;
     this.installations.set(installationId, {
@@ -446,6 +471,7 @@ export class PluginHost {
     if (!saved.ok) {
       return { ok: false, error: saved.error, persistenceError: true };
     }
+    if (typeof id === 'string' && id) this._removedIds.add(id);
     return { ok: true };
   }
 
@@ -457,6 +483,8 @@ export class PluginHost {
     if (!saved.ok) {
       return { ok: false, error: saved.error, persistenceError: true };
     }
+    this._clearGeneration += 1;
+    this._removedIds.clear();
     return { ok: true };
   }
 

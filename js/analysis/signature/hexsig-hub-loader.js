@@ -293,7 +293,7 @@ export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
         }
         recordWasmCall('hexsig');
         const res = decodeMatchResult32(new Uint8Array(ex.memory.buffer, outPtr, HSIG1_MATCH_RESULT_SIZE));
-        const matched = res.status !== 0 && res.entryIndex < parsed.entryCount;
+        const matched = (res.status === 1 || res.status === 2) && res.entryIndex < parsed.entryCount;
         let symbolName = null;
         if (matched) {
           if (parsed.entries[res.entryIndex]) {
@@ -439,6 +439,6 @@ export function selectHexSigPacksForBinary(manifest, {
     }
     scored.push({ pack: p, score });
   }
-  scored.sort((a, b) => (b.score - a.score) || String(a.pack.packId).localeCompare(String(b.pack.packId)));
+  scored.sort((a, b) => (b.score - a.score) || (() => { const sa = String(a.pack.packId); const sb = String(b.pack.packId); return sa < sb ? -1 : sa > sb ? 1 : 0; })());
   return scored.map((s) => s.pack);
 }

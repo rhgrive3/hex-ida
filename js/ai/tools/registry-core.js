@@ -313,6 +313,7 @@ function createExecutionSignal(parentSignal, timeoutMs) {
 
 export async function raceAbort(promise, signal) {
   if (!signal) return promise;
+  Promise.resolve(promise).catch(() => {});
   if (signal.aborted) throw abortError(signal);
   let onAbort;
   const aborted = new Promise((_, reject) => { onAbort = () => reject(abortError(signal)); signal.addEventListener("abort", onAbort, { once: true }); });

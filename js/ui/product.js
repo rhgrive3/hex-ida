@@ -1,5 +1,6 @@
 import { ProductRouter } from './router.js';
-import { installProductUI as installBaseProductUI } from './product-base.js';
+import { installProductUI as installBaseProductUI, syncRouteNavigation } from './product-base.js';
+import { updateScreenTitle } from './primitives.js';
 import { renderProductResultsRoute } from './product-results.js';
 
 export * from './product-base.js';
@@ -19,10 +20,18 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
     button.setAttribute('aria-current', button.dataset.routeId === 'results' ? 'page' : 'false');
   }
 
+  const landingHost = appRoot.querySelector('.ui-quickstart-host');
+  if (landingHost) {
+    landingHost.firstElementChild?._cleanupMission?.();
+    landingHost.replaceChildren();
+    landingHost.hidden = true;
+  }
   routeHost.hidden = false;
   routeHost.replaceChildren();
   const view = renderProductResultsRoute(app, router, route, routeContext);
   routeHost.append(view.root);
+  updateScreenTitle(view.root);
+  syncRouteNavigation(app, router, route, routeContext);
   requestAnimationFrame(() => routeHost.focus({ preventScroll: true }));
 
   const originalGet = view.getState;

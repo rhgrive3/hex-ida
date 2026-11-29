@@ -66,11 +66,12 @@ export function deserializeFuncFingerprints(records) {
 function stringJaccardBonus(oldStrings, newStrings) {
   if (!oldStrings || !newStrings || oldStrings.length === 0 || newStrings.length === 0) return 0;
   const setA = new Set(oldStrings);
+  const setB = new Set(newStrings);
   let inter = 0;
-  for (const s of newStrings) {
+  for (const s of setB) {
     if (setA.has(s)) inter++;
   }
-  const union = setA.size + new Set(newStrings).size - inter;
+  const union = setA.size + setB.size - inter;
   if (union <= 0) return 0;
   return Math.round((inter / union) * 140);
 }

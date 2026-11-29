@@ -168,6 +168,25 @@ function registerSelector(reg) {
   if (typeof reg !== 'string' || !isRegisterName(reg)) throw new DebugAdapterError('invalid-register', 'unsupported register selector');
   return reg;
 }
+function isRemoteRegisterName(reg) {
+  return typeof reg === 'string' && /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(reg);
+}
+function remoteRegisterSelector(reg) {
+  if (!isRemoteRegisterName(reg)) throw new DebugAdapterError('invalid-register', 'unsupported register selector');
+  return reg;
+}
+function remoteRegisterWriteValue(reg, value) {
+  let normalized;
+  if (typeof value === 'bigint') normalized = value;
+  else if (typeof value === 'number' && Number.isSafeInteger(value)) normalized = BigInt(value);
+  else if (typeof value === 'string' && (/^[0-9]+$/.test(value) || /^0x[0-9a-f]+$/i.test(value))) normalized = BigInt(value);
+  else throw new DebugAdapterError('invalid-register-value', 'register value must be a non-negative integer scalar');
+  const bits = /^w([0-9]|[12][0-9]|30)$/.test(reg) ? 32n : 64n;
+  if (normalized < 0n || normalized >= (1n << bits)) {
+    throw new DebugAdapterError('invalid-register-value', `${reg} register value exceeds ${bits}-bit unsigned range`);
+  }
+  return normalized;
+}
 function evaluateExpressionText(expression) {
   if (typeof expression !== 'string') throw new DebugAdapterError('invalid-argument', 'evaluate expression must be a string');
   return expression;
@@ -495,7 +514,7 @@ export class LocalFunctionSandboxAdapter extends DebugAdapter {
     this.activeRun = run;
     this.running = true;
     try {
-      if (sandbox.emulator.stopped === 'paused') sandbox.emulator.stopped = null;
+      clearResumableStop(sandbox.emulator);
       const before = cloneRegisters(sandbox.emulator); const raw = await sandbox.step();
       if (this.activeRun !== run || sandbox !== this.sandbox || run.epoch !== this.epoch) {
         throw new DebugAdapterError('stale-run', 'local sandbox step was invalidated by a newer launch or session change', { runEpoch:run.epoch, currentEpoch:this.epoch });
@@ -762,7 +781,7 @@ export class RemoteDebugAdapter extends DebugAdapter {
   // #5696: canonical trailing options carry the session-owned AbortSignal into
   // the protocol request, so a session epoch switch/close cancels the in-flight
   // remote mutation at the transport instead of letting it run to completion.
-  writeRegister(reg,value,threadId,requestOptions={}){const name=registerSelector(reg); const normalized=registerWriteValue(name,value); return this.call('writeRegister',{reg:name,value:normalized.toString(),threadId},{ signal:requestOptions?.signal })}
+  writeRegister(reg,value,threadId,requestOptions={}){const name=remoteRegisterSelector(reg); const normalized=remoteRegisterWriteValue(name,value); return this.call('writeRegister',{reg:name,value:normalized.toString(),threadId},{ signal:requestOptions?.signal })}
   async readMemory(address,size){const n=memoryReadSize(size,1); if(n>256*1024) throw new DebugAdapterError('too-large','remote memory read exceeds 256 KiB'); return remoteBytes(await this.call('readMemory',{address:String(asAddress(address)),size:n}),n)}
   async writeMemory(address,bytes,requestOptions={}){this.requireConnected(); this.require('writeMemory'); const LIMIT=64*1024; let data; if(bytes instanceof Uint8Array)data=bytes; else { const it=bytes?.[Symbol.iterator]; if(typeof it==='function'&&typeof bytes!=='string'){ // bounded consumption (#5750): never enumerate past the limit
     data=new Uint8Array(LIMIT+1); let n=0; for(const b of bytes){ if(n>=LIMIT) throw new DebugAdapterError('too-large','remote memory write exceeds 64 KiB'); if(!Number.isInteger(b)||b<0||b>255)throw new DebugAdapterError('invalid-byte','memory write contains a non-byte value'); data[n++]=b; } data=data.subarray(0,n); } else { throw new DebugAdapterError('invalid-byte','memory write requires a byte array'); } }

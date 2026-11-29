@@ -190,8 +190,9 @@ export function lowerScalarInstruction(inst, args, bits, condition = null) {
       '<':signed?'slt':'ult', lt:signed?'slt':'ult', '<=':signed?'sle':'ule', le:signed?'sle':'ule',
       '>':signed?'sgt':'ugt', gt:signed?'sgt':'ugt', '>=':signed?'sge':'uge', ge:signed?'sge':'uge',
       ult:'ult', ule:'ule', ugt:'ugt', uge:'uge', slt:'slt', sle:'sle', sgt:'sgt', sge:'sge' };
-    if (typeof conditionToken !== 'string' || !Object.hasOwn(comparisons, conditionToken)) return undef(bits, 'unsupported-cmp-op');
-    return createCompare(comparisons[conditionToken], args[0], args[1]);
+    const normalizedToken = typeof conditionToken === 'string' ? conditionToken.trim().toLowerCase() : null;
+    if (!normalizedToken || !Object.hasOwn(comparisons, normalizedToken)) return undef(bits, 'unsupported-cmp-op');
+    return createCompare(comparisons[normalizedToken], args[0], args[1]);
   }
   if (inst.op === OP.SEL) {
     // Machine predicates are explicitly typed BV1 (0/1). Wider integers

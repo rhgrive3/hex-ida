@@ -21,9 +21,18 @@ const deploymentIdentityStamp = resolve(root, 'js/userscript/deployment-identity
 const ORIGIN_TOKEN = '__HEX_ORIGIN__';
 const releaseStatePath = resolve(root, 'userscript/release-version.json');
 const MAX_LOADER_BYTES = 64 * 1024;
-const CLASSIC_ENTRIES = ['js/worker.js', 'js/scan-worker.js', 'js/platform/capstone-probe-worker.js', 'js/platform/capstone-disasm-worker.js'];
-const OPTIONAL_BUNDLED_CLASSIC_ENTRIES = ['js/targets/architecture/x86_64/semantic-revalidation-worker.js'];
-const MODULE_WORKER_ENTRIES = ['js/platform/worker.js', 'js/symbolic/solver/worker-entry.js', 'js/cache/hexdb/hexdb-worker.js', 'js/analysis/pinpoint-worker.js'];
+export const CLASSIC_ENTRIES = ['js/worker.js', 'js/scan-worker.js', 'js/platform/capstone-probe-worker.js', 'js/platform/capstone-disasm-worker.js'];
+export const OPTIONAL_BUNDLED_CLASSIC_ENTRIES = ['js/targets/architecture/x86_64/semantic-revalidation-worker.js'];
+export const MODULE_WORKER_ENTRIES = [
+  'js/platform/worker.js',
+  'js/symbolic/solver/worker-entry.js',
+  'js/symbolic/solver/tiered-worker-entry.js',
+  'js/cache/hexdb/hexdb-worker.js',
+  'js/analysis/pinpoint-worker.js',
+  'js/diff/worker.js',
+  'js/il2cpp-worker.js',
+  'js/ui/dyld-runtime-worker.js',
+];
 
 async function bundleCss() {
   const result = await build({ absWorkingDir: root, stdin: { contents: '@import "./css/app.css";\n@import "./css/ux.css";', resolveDir: root, loader: 'css' }, bundle: true, write: false, minify: true, sourcemap: false, legalComments: 'none', target: ['safari17.4'] });
@@ -571,7 +580,7 @@ export async function buildUserscript() {
     .replaceAll('__HEX_RUNTIME_BYTE_LENGTH__', String(ciphertext.length))
     .replaceAll('__HEX_RUNTIME_LOCATOR__', runtimeLocator)
     .replaceAll('__HEX_RELEASE_MANIFEST_HASH__', releaseManifestHash);
-  const publicLoader = loaderForOrigin('https://ida.rhgrive.workers.dev');
+  const publicLoader = loaderForOrigin('__HEX_RUNTIME_ORIGIN__');
   if (Buffer.byteLength(publicLoader) > MAX_LOADER_BYTES) throw new Error(`Tiny loader exceeds ${MAX_LOADER_BYTES} bytes.`);
   const loaderName = `loader.${sha256(publicLoader).slice(0, 12)}.js`;
   await writeFile(resolve(dist, 'assets', loaderName), publicLoader);

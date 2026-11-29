@@ -916,13 +916,25 @@ function cLineWrittenRegKeys(trimmed) {
   return out;
 }
 
-function asmWrittenRegKey(payload) {
+function asmWrittenRegKeys(payload) {
   const sp = payload.indexOf(' ');
-  if (sp < 0) return null;
+  if (sp < 0) return [];
   const mn = payload.slice(0, sp).toLowerCase();
-  if (/^(?:st|b\b|cb|tb|cmp|cmn|tst|fcmp|fcmpe|fccmp|fccmpe|ccmp|ccmn|bl|blr|br|ret)/i.test(mn)) return null;
+  if (/^(?:st|b\b|cb|tb|cmp|cmn|tst|fcmp|fcmpe|fccmp|fccmpe|ccmp|ccmn|bl|blr|br|ret)/i.test(mn)) return [];
   const ops = splitOperands(payload.slice(sp + 1));
-  return ops.length ? registerFamilyKey(ops[0]) : null;
+  const keys = [];
+  const first = ops.length ? registerFamilyKey(ops[0]) : null;
+  if (first) keys.push(first);
+  if (/^(?:ldp|ldnp|ldxp|ldaxp)$/i.test(mn) && ops.length >= 2) {
+    const second = registerFamilyKey(ops[1]);
+    if (second && !keys.includes(second)) keys.push(second);
+  }
+  return keys;
+}
+
+function cLineIsFlagSettingFromMeta(line) {
+  const mn = String(line?.mnemonic || line?.semantic?.mnemonic || line?.source?.mnemonic || '').toLowerCase();
+  return mn !== '' && A64_FLAG_SETTING_MNEMONICS.has(mn);
 }
 
 function cmpReferencesAnyReg(cmpCtx, regKeys) {
@@ -955,10 +967,12 @@ export function lowerArm64RawAssembly(result, options = {}) {
     const cmp = parseComparisonContext(trimmed, canonicalGpNames);
     if (cmp) {
       lastCmp = cmp;
-    } else if (/^(?:loc_[0-9a-f]+:|return\b|goto\b|if\b|else\b|while\b|for\b|switch\b|\{|\})/i.test(trimmed)) {
+    } else if (/^(?:loc_[0-9a-f]+:|case\b|default\s*:|do\b|return\b|goto\b|if\b|else\b|while\b|for\b|switch\b|\{|\})/i.test(trimmed)) {
       lastCmp = null;
     } else if (!payload && lastCmp) {
-      if (!trimmed.startsWith('/*') && !trimmed.startsWith('//') && C_CALL_PATTERN.test(trimmed)) {
+      if (cLineIsFlagSettingFromMeta(line)) {
+        lastCmp = null;
+      } else if (!trimmed.startsWith('/*') && !trimmed.startsWith('//') && C_CALL_PATTERN.test(trimmed)) {
         lastCmp = null;
       } else if (cmpReferencesAnyReg(lastCmp, cLineWrittenRegKeys(trimmed))) {
         lastCmp = null;
@@ -975,8 +989,8 @@ export function lowerArm64RawAssembly(result, options = {}) {
       if (!cmp && A64_FLAG_SETTING_MNEMONICS.has(mn)) {
         lastCmp = null;
       } else if (lastCmp) {
-        const wKey = asmWrittenRegKey(payload);
-        if (wKey && cmpReferencesAnyReg(lastCmp, [wKey])) lastCmp = null;
+        const wKeys = asmWrittenRegKeys(payload);
+        if (wKeys.length && cmpReferencesAnyReg(lastCmp, wKeys)) lastCmp = null;
       }
       continue;
     }

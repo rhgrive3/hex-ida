@@ -283,8 +283,11 @@ export function createHexAIContext(app) {
   define(context, 'functionName', { value:(address) => nameOf(address) });
 
   define(context, 'analyze', {
-    value:async (address, _end = null, options = {}) => {
-      const { result, model } = await queryFunction(app, address, options);
+    value:async (address, end = null, options = {}) => {
+      const opts = normalizeOptions(options);
+      const parsedEnd = end != null ? toBigInt(end) : null;
+      const queryOpts = parsedEnd != null && opts.end == null ? { ...opts, end:parsedEnd } : opts;
+      const { result, model } = await queryFunction(app, address, queryOpts);
       remember(result?.value);
       return model;
     },

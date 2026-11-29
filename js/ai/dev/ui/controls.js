@@ -60,7 +60,9 @@ export function installDevAgentControls({ panel, session, settings } = {}) {
   };
   scopeChip.addEventListener('click', captureScope, true);
 
+  let destroyed = false;
   function render() {
+    if (destroyed) return;
     const inAgent = session.mode === 'agent';
     const inDev = inAgent && settings.agentProfile === AGENT_PROFILE.DEV;
     profile.hidden = !inAgent;
@@ -81,6 +83,7 @@ export function installDevAgentControls({ panel, session, settings } = {}) {
     settings,
     refresh: render,
     destroy() {
+      destroyed = true;
       unsubscribeSettings();
       unsubscribeSession();
       scopeObserver?.disconnect();

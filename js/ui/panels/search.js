@@ -396,7 +396,7 @@ export function showSearch(app) {
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
   sheet.body.append(chips, field, bar, status, results); setKind(kind); setTimeout(() => input.focus(), 50);
-  input.addEventListener('keydown', (event) => { if (event.key === 'Enter') run(); });
+  input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next) {
     kind=next; app.store?.set?.({searchKind:next});
@@ -453,7 +453,7 @@ export function showSearch(app) {
     if (item.category === 'class') {
       sheet.close();
       if (typeof router?.navigate === 'function') {
-        router.navigate('/explorer/types?q=' + encodeURIComponent(item.name));
+        router.navigate('/explorer/classes?q=' + encodeURIComponent(item.name));
         return;
       }
       if (item.addr != null) {
@@ -476,7 +476,7 @@ export function showSearch(app) {
         return;
       }
       if (typeof router?.navigate === 'function') {
-        router.navigate('/explorer/types?q=' + encodeURIComponent(item.className || item.fieldName || item.name));
+        router.navigate('/explorer/classes?q=' + encodeURIComponent(item.className || item.fieldName || item.name));
       }
       return;
     }

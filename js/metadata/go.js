@@ -516,17 +516,23 @@ export function parseGoFunctions(buf, header, options = {}) {
     if (is118Plus) {
       const nameOff = i32(buf, funcPos + 4, header.little);
       argsSize = i32(buf, funcPos + 8, header.little);
-      if (nameOff != null) namePosition = header.funcnametabOff + nameOff;
+      if (nameOff != null && nameOff >= 0) {
+        const candidate = header.funcnametabOff + nameOff;
+        if (candidate >= header.funcnametabOff) namePosition = candidate;
+      }
     } else if (header.version === '1.16') {
       const nameOff = i32(buf, funcPos + header.ptrSize, header.little);
       argsSize = i32(buf, funcPos + header.ptrSize + 4, header.little);
-      if (nameOff != null) namePosition = header.funcnametabOff + nameOff;
+      if (nameOff != null && nameOff >= 0) {
+        const candidate = header.funcnametabOff + nameOff;
+        if (candidate >= header.funcnametabOff) namePosition = candidate;
+      }
     } else {
       // 1.2
       const nameOff = i32(buf, funcPos + header.ptrSize, header.little);
       argsSize = i32(buf, funcPos + header.ptrSize + 4, header.little);
       frameSize = i32(buf, funcPos + header.ptrSize + 8, header.little);
-      if (nameOff != null) namePosition = nameOff;
+      if (nameOff != null && nameOff >= 0) namePosition = nameOff;
     }
 
     if (namePosition != null) {

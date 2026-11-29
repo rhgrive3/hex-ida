@@ -56,6 +56,7 @@ import {
   roleProofText, roleMissingText,
 } from './narrate.js';
 import { autoAnalyze, autoNextSteps } from './auto.js';
+import { buildWasmAnalysisInputs } from './analysis/wasm-input-builder.js';
 import { plainFieldName } from './fields.js';
 import { pinpointField, pinpointLocation, pinpointFunction } from './pinpoint.js';
 import { columnToOffset } from './schema.js';
@@ -86,8 +87,10 @@ export function showFunctions(app) {
   const region = app.store.get('currentRegion');
   if (!region) { toast(t('err.openFirst')); return; }
   let activeRequest = null;
+  let closed = false;
   const sheet = new Sheet(t('functions.title'), {
     onClose: () => {
+      closed = true;
       if (activeRequest?.requestId != null) app.backend.cancelSearch(activeRequest);
       activeRequest = null;
       app.backend.onScanProgress = null;
@@ -181,17 +184,19 @@ export function showFunctions(app) {
     status.textContent = t('functions.analyzing');
     try {
       const req = app.ensureFunctions(region, (p) => {
-        if (!p.all) return;
+        if (closed || sheet.root.isConnected === false || !p.all) return;
         fill.style.width = Math.min(100, Math.round((p.done / p.all) * 100)) + '%';
       });
       activeRequest = req;
       const guessed = await req;
       if (activeRequest === req) activeRequest = null;
+      if (closed || sheet.root.isConnected === false) return;
       fill.style.width = '100%';
       setAll(guessed.functionList(region));
       status.textContent = all.length ? t('functions.hintNoSymbols') : t('functions.none');
       render();
     } catch (err) {
+      if (closed || sheet.root.isConnected === false || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
       status.textContent = '';
       alertDialog(t('search.failed'), userError(err));
     }
@@ -831,14 +836,20 @@ function showXrefsLegacy(app, target) {
   const region = app.store.get('currentRegion');
   if (!region) return;
   const codeRegion = pickCodeRegion(app) || region;
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  let closed = false;
   let request = null;
   const sheet = new Sheet(t('xref.title'), {
     onClose: () => {
+      closed = true;
       if (request) app.backend.cancelSearch(request);
       request = null;
       app.backend.onScanProgress = null;
     },
   });
+  const isCurrent = () => !closed && sheet.root.isConnected !== false
+    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
 
   sheet.body.append(el('div', 'hint',
     addrHex(target) + '\n' + t('xref.hint') + '\n' + pick(
@@ -858,6 +869,7 @@ function showXrefsLegacy(app, target) {
 
   request = app.backend.xrefs({ regionId: codeRegion.id, target }, progress);
   request.then((res) => {
+    if (!isCurrent()) return;
     fill.style.width = '100%';
     if (!res.results.length) { status.textContent = t('xref.none'); return; }
     status.textContent = t('xref.count', { n: res.results.length });
@@ -888,6 +900,7 @@ function showXrefsLegacy(app, target) {
       }));
     }
   }).catch((err) => {
+    if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     status.textContent = '';
     alertDialog(t('search.failed'), userError(err));
   });
@@ -1522,7 +1535,12 @@ function beginnerEmpty(parent, title, text, { actionLabel, onAction } = {}) {
 async function prepare(app, box) {
   // クラスとフィールドの名前がいちばん効くので、まずこれを読む
   if (box) box.say(pick('クラスと、その中の値の名前を読んでいます…', 'Reading classes and their fields…'));
-  await app.ensureObjc();
+  try {
+    await (app.ensureObjcIndex?.() ?? app.ensureObjc?.(app.store?.get?.('sliceIndex')));
+  } catch { /* ObjC metadata is optional */ }
+  try {
+    await app.ensureSwift?.();
+  } catch { /* Swift metadata is optional */ }
   const strings = await app.ensureStrings((p) => {
     if (box) { box.set(p); box.say(pick('アプリの中の言葉を集めています…', 'Collecting text…')); }
   });
@@ -1632,7 +1650,7 @@ function goalInput(app, onPick) {
     /* 分解した結果を目的に添えて渡す。探索側はこれを使って形まで確かめられる。 */
     onPick(Object.assign({}, goal, { query }));
   };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') go(); });
   input.addEventListener('input', () => {
     if (!input.value.trim()) { reading.hidden = true; return; }
     showReading(compileGoal(input.value));
@@ -1752,21 +1770,32 @@ export function showOverview(app) {
       const cxxFields = cxxMemberIndexForApp(app);
       const cxxRevision = cxxFields?.revision || 0;
       const sliceInfo = app.currentSlice?.()?.info || null;
+      const wasmInputs = await buildWasmAnalysisInputs(app, {
+        region,
+        program,
+        symbols: app.symbols,
+        signal: runController.signal,
+      });
+      if (isStale()) return;
       const report = await autoAnalyze({
         cxxFields,
         strings, program, symbols: app.symbols, region, fields: app.fields,
         shapes, cryptoScan, recognition,
-        image: app.image ?? app.backend?.image ?? null,
-        dataSections: Array.isArray(app.dataSections) ? app.dataSections : null,
+        image: wasmInputs.image ?? app.image ?? app.backend?.image ?? null,
+        dataSections: wasmInputs.dataSections ?? (Array.isArray(app.dataSections) ? app.dataSections : null),
         objcModel: app.objcModel ?? null,
         swiftModel: app.swiftModel ?? null,
-        codeBytes: app.codeBytes ?? null,
+        codeBytes: wasmInputs.codeBytes ?? app.codeBytes ?? null,
         dataBytes: app.dataBytes ?? null,
         textConstBytes: app.textConstBytes ?? null,
         textConstVa: app.textConstVa ?? null,
         dataVa: app.dataVa ?? null,
-        imageBase: app.imageBase ?? app.image?.imageBase ?? sliceInfo?.textVM ?? null,
-        architecture: app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
+        imageBase: wasmInputs.imageBase ?? app.imageBase ?? app.image?.imageBase ?? sliceInfo?.textVM ?? null,
+        textVa: wasmInputs.textVa ?? undefined,
+        textLo: wasmInputs.textLo ?? undefined,
+        textHi: wasmInputs.textHi ?? undefined,
+        apisByFunc: wasmInputs.apisByFunc ?? undefined,
+        architecture: wasmInputs.architecture || app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
         analyze: makeAnalyzer(app, region, runController.signal),
         scanAccess: makeAccessScanner(app, region, runController.signal),
         isCancelled: () => isStale(),
@@ -2155,7 +2184,93 @@ export function showSubsystem(app, sub) {
 /** クラス 1 つ。ここが「どれがどの処理か」のいちばん分かりやすい単位。 */
 export function showClass(app, className) {
   const info = app.fields ? app.fields.classInfo(className) : null;
-  if (!info) { toast(pick('このクラスの情報がありません。', 'No information for this class.')); return; }
+  if (!info) {
+    const cxxRtti = app.v6Workbench?.getCxxRtti?.() ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti ?? null;
+    const cxxClass = Array.isArray(cxxRtti?.classes)
+      ? cxxRtti.classes.find((c) => c && (c.className === className || c.shortClassName === className)) || null
+      : null;
+    const resolvedName = cxxClass?.className || className;
+    const classLayout = app.v6Workbench?.getClassFields?.(resolvedName)
+      ?? (resolvedName !== className ? app.v6Workbench?.getClassFields?.(className) : null)
+      ?? null;
+    if (!cxxClass && !classLayout) {
+      toast(pick('このクラスの情報がありません。', 'No information for this class.'));
+      return;
+    }
+    const sheet = new Sheet(resolvedName);
+    const body = sheet.body;
+
+    const head = el('div', 'fn-head');
+    head.append(el('div', 'fn-name', resolvedName));
+    const meta = ['C++ RTTI'];
+    if (Array.isArray(cxxClass?.baseClassNames) && cxxClass.baseClassNames.length) {
+      meta.push(pick(cxxClass.baseClassNames.join(', ') + ' を継承', 'extends ' + cxxClass.baseClassNames.join(', ')));
+    }
+    if (Array.isArray(cxxClass?.methods) && cxxClass.methods.length) {
+      meta.push(pick('仮想メソッド ' + cxxClass.methods.length + ' 個', cxxClass.methods.length + ' virtual methods'));
+    }
+    head.append(el('div', 'fn-range', meta.join('  ·  ')));
+    body.append(head);
+
+    const inferredFields = Array.isArray(classLayout?.fields) ? classLayout.fields : [];
+    if (inferredFields.length) {
+      body.append(el('div', 'sec-title', pick('推定フィールド一覧  (' + inferredFields.length + ')', 'Inferred fields  (' + inferredFields.length + ')')));
+      const ul = list();
+      for (const f of inferredFields) {
+        const hasOffset = Number.isSafeInteger(f?.offset) && f.offset >= 0;
+        const fieldName = f?.name || (hasOffset ? 'field_' + offsetHex(BigInt(f.offset)) : '?');
+        const parts = [];
+        if (f?.typeHint) parts.push(String(f.typeHint));
+        if (f?.width) parts.push(f.width + 'B');
+        if (hasOffset) parts.push(pick('先頭から ' + offsetHex(BigInt(f.offset)), 'at ' + offsetHex(BigInt(f.offset))));
+        const rw = [];
+        if (Number(f?.reads) > 0) rw.push('R:' + f.reads);
+        if (Number(f?.writes) > 0) rw.push('W:' + f.writes);
+        if (rw.length) parts.push(rw.join('/'));
+        ul.append(tapRow(fieldName, {
+          sub: parts.join('  ·  '),
+          right: hasOffset ? '›' : '',
+          disabled: !hasOffset,
+          onTap: hasOffset ? () => {
+            sheet.close();
+            showField(app, resolvedName, {
+              name: fieldName,
+              offset: f.offset,
+              size: f.width || 0,
+              type: f.typeHint || '',
+            });
+          } : undefined,
+        }));
+      }
+      body.append(ul);
+    } else {
+      body.append(para(pick(
+        'このクラスの推定フィールドはまだ見つかっていません。',
+        'No inferred fields have been recovered for this class yet.')));
+    }
+
+    const methods = Array.isArray(cxxClass?.methods) ? cxxClass.methods : [];
+    if (methods.length) {
+      body.append(el('div', 'sec-title', pick('仮想メソッド  (' + methods.length + ')', 'Virtual methods  (' + methods.length + ')')));
+      const ul = list();
+      for (const m of methods.slice(0, 80)) {
+        const fnVa = m?.fnVa ?? m?.va ?? m?.addr ?? null;
+        if (fnVa == null) continue;
+        const slotText = Number.isSafeInteger(m?.slotIndex) ? `vslot[${m.slotIndex}]` : 'vmethod';
+        const symName = app.symbols?.nameAt?.(BigInt(fnVa));
+        ul.append(tapRow(symName || `${resolvedName}::${slotText}`, {
+          sub: `${slotText}  ·  ${addrHex(BigInt(fnVa))}`,
+          right: '›',
+          onTap: () => { sheet.close(); showFunctionReport(app, BigInt(fnVa)); },
+        }));
+      }
+      body.append(ul);
+      if (methods.length > 80) {
+        body.append(para(pick('※ 先頭 80 個だけ出しています。', 'Showing the first 80 only.'), 'sub'));
+      }
+    }
+    return;
+  }
   const sheet = new Sheet(className);
   const body = sheet.body;
 
@@ -2214,14 +2329,20 @@ export function showClass(app, className) {
 }
 
 function showFieldLegacy(app, className, field) {
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  let closed = false;
   let fieldRequest = null;
   const sheet = new Sheet(className + '.' + plainFieldName(field.name), {
     onClose: () => {
+      closed = true;
       if (fieldRequest) app.backend.cancelSearch(fieldRequest);
       fieldRequest = null;
       app.backend.onScanProgress = null;
     },
   });
+  const isCurrent = () => !closed && sheet.root.isConnected !== false
+    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
   const body = sheet.body;
 
   const type = typeWord(field.type);
@@ -2254,7 +2375,7 @@ function showFieldLegacy(app, className, field) {
   ]).then(([program, res]) => {
     fieldRequest = null;
     box.done();
-    if (!sheet.root.isConnected) return;
+    if (!isCurrent()) return;
 
     const sites = res.results || [];
     if (!sites.length) {
@@ -2328,6 +2449,7 @@ function showFieldLegacy(app, className, field) {
     void writes;
   }).catch((err) => {
     box.done();
+    if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     results.append(para(userError(err, pick(
       'この値を使っている場所を表示できませんでした。別の処理から確認できます。',
       'The uses of this value could not be shown. Try opening another routine.'))));
@@ -3385,10 +3507,12 @@ export function showDataTables(app) {
   body.append(out);
 
   const schemaEpoch = app.backend?.gen;
-  const schemaSlice = app.sliceIndex;
-  app.ensureSchemas((p) => box.set(p)).then((schemas) => {
+  const schemaSlice = app.store?.get?.('sliceIndex');
+  const isSchemaCurrent = () => sheet.root.isConnected !== false
+    && app.backend?.gen === schemaEpoch && app.store?.get?.('sliceIndex') === schemaSlice;
+  app.ensureSchemas((p) => { if (isSchemaCurrent()) box.set(p); }).then((schemas) => {
     box.done();
-    if (!sheet.root.isConnected || app.backend?.gen !== schemaEpoch || app.sliceIndex !== schemaSlice) return;
+    if (!isSchemaCurrent()) return;
     if (!schemas || !schemas.length) {
       out.append(para(pick(
         'データファイルを読み込んでいるところが見つかりませんでした。',
@@ -3422,6 +3546,7 @@ export function showDataTables(app) {
     }
   }).catch((err) => {
     box.done();
+    if (!isSchemaCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     out.append(para(userError(err, pick(
       'データの表を解析できませんでした。文字列や関数の一覧は引き続き利用できます。',
       'The data tables could not be analysed. Strings and functions are still available.'))));
@@ -3534,7 +3659,7 @@ export function showDataTable(app, schema) {
       nth + ' 列目は、1 件の先頭から +' + addrHex(BigInt(off)) + ' にあります。',
       'Column ' + nth + ' sits at +' + addrHex(BigInt(off)) + ' from the start of a record.');
   };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') go(); });
   field.append(input, button(pick('どこにあるか', 'Where is it'), 'chip', go));
   body.append(field, answer);
 
@@ -4928,8 +5053,15 @@ function cfgSection(app, report, region, sheet) {
 export function showCallGraph(app, addr) {
   const epoch = app.backend?.gen;
   const sliceIndex = app.store?.get?.('sliceIndex');
+  let graphWrap = null;
+  const sheet = new Sheet(pick('呼び出しの流れ', 'Call graph'), {
+    size: 'wide',
+    onClose: () => {
+      graphWrap?.dispose?.();
+      graphWrap = null;
+    },
+  });
   const isCurrent = () => sheet.root.isConnected !== false && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
-  const sheet = new Sheet(pick('呼び出しの流れ', 'Call graph'), { size: 'wide' });
   const body = sheet.body;
   const box = progressBox(body, pick('呼び出し関係を調べています…', 'Mapping calls…'));
 
@@ -4960,15 +5092,17 @@ export function showCallGraph(app, addr) {
       body.append(para(pick('静的に確認できる呼び出しは見つかりませんでした。',
         'No statically resolvable calls were found.'), 'hint'));
     } else {
-      body.append(renderGraph(nodes, edges, {}), graphLegend('call'));
+      graphWrap = renderGraph(nodes, edges, {});
+      body.append(graphWrap, graphLegend('call'));
     }
 
     body.append(para(pick(
       'この図は bl 命令（呼び出し）の飛び先を数えたものです。推測ではありません。' +
       'ただし、行き先が実行時に決まる呼び出し（メソッド呼び出しなど）はここには出てきません。',
       'This graph is built from real call instructions. Calls resolved at run time do not appear here.'), 'sub'));
-  }).catch(() => {
+  }).catch((err) => {
     box.done();
+    if (!isCurrent() || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     body.append(para(pick('呼び出し関係を調べられませんでした。', 'The call graph could not be built.')));
   });
 }

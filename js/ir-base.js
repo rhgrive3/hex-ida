@@ -439,6 +439,8 @@ function comparisonOfBranch(branch) {
   const flags = branch.args[0] && branch.args[0].value;
   const cmp = flags && flags.def && flags.def.op === OP.CMP ? flags.def : null;
   if (!cmp || !cmp.args[0] || !cmp.args[0].value || !cmp.args[1] || !cmp.args[1].value) return null;
+  if ((cmp.sub && cmp.sub !== 'sub') || cmp.extra?.conditional === true || cmp.extra?.float === true
+    || cmp.args[0].shift != null || cmp.args[0].extend != null) return null;
   const semanticBits = Number(
     cmp.extra?.attributes?.machineEffects?.operationMetadata?.widthBits
       ?? cmp.extra?.attributes?.machineEffects?.bundleMetadata?.widthBits
@@ -635,7 +637,7 @@ export function irFor(model, opts) {
   if (!model || !model.instructions || !model.instructions.length) return null;
   const mode = getSemanticMigrationMode();
   const cacheMode = isLightweightIdentityActive() ? `${mode}:lw` : mode;
-  const nullKey = irForNullCacheKey(mode, opts);
+  const nullKey = irForNullCacheKey(cacheMode, opts);
   if (nullKey !== null && irNullCache.get(model)?.has(nullKey)) return null;
   const cacheable = opts == null
     || (typeof opts === 'object' && (Object.getPrototypeOf(opts) === Object.prototype || Object.getPrototypeOf(opts) === null) && Object.keys(opts).length === 0);

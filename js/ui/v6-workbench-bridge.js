@@ -879,6 +879,9 @@ export class V6Workbench {
     const cxxRtti = wasmAnalysis.cxxRtti && typeof wasmAnalysis.cxxRtti === 'object'
       ? wasmAnalysis.cxxRtti
       : null;
+    const objcMethods = wasmAnalysis.objcMethods && typeof wasmAnalysis.objcMethods === 'object'
+      ? wasmAnalysis.objcMethods
+      : null;
     const unifiedMetadata = wasmAnalysis.unifiedMetadata && typeof wasmAnalysis.unifiedMetadata === 'object'
       ? wasmAnalysis.unifiedMetadata
       : null;
@@ -957,6 +960,7 @@ export class V6Workbench {
       jumpTables: jumpTableList,
       constTables: constTableList,
       objcSwift,
+      objcMethods,
       cxxRtti,
       unifiedMetadata,
       virtualTree,
@@ -1001,6 +1005,14 @@ export class V6Workbench {
 
   getCxxRtti() {
     return this._wasmIndex?.cxxRtti ?? this._wasmAnalysis?.cxxRtti ?? null;
+  }
+
+  getUnifiedMetadata() {
+    return this._wasmIndex?.unifiedMetadata ?? this._wasmAnalysis?.unifiedMetadata ?? null;
+  }
+
+  getObjcMethods() {
+    return this._wasmIndex?.objcMethods ?? this._wasmAnalysis?.objcMethods ?? null;
   }
 
   getVirtualTree() {
@@ -1208,7 +1220,8 @@ export class V6Workbench {
       return { kind, controller, mounted: false };
     }
     const userOnClose = typeof options.onClose === 'function' ? options.onClose : null;
-    const mounted = renderFn(controller, {
+    let mounted = null;
+    mounted = renderFn(controller, {
       document: doc,
       container,
       ...options,
@@ -1220,6 +1233,14 @@ export class V6Workbench {
         safeInvokeCallback(userOnClose);
       },
     });
+    if (
+      mounted?.element
+      && typeof container.appendChild === 'function'
+      && !mounted.element.isConnected
+      && mounted.element.parentNode !== container
+    ) {
+      container.appendChild(mounted.element);
+    }
     this._activePopoverCleanup = () => {
       mounted?.destroy?.();
       controller?.close?.();
@@ -1229,39 +1250,56 @@ export class V6Workbench {
 
   openTypeEditPopover(target = {}, options = {}) {
     const vaHex = normalizeVaHex(target.va ?? target.address);
+    const kind = target.kind || 'function';
+    const name = target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
+    const defaultType = kind === 'function' ? `int64_t ${name}(int64_t a1)` : 'int64_t';
     this.typeEditController.openForTarget({
-      kind: target.kind || 'function',
+      kind,
       va: vaHex || '0x0',
-      name: target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn'),
-      currentType: target.currentType || 'int64_t (int64_t a1)',
+      name,
+      currentType: target.currentType || defaultType,
       pinned: Boolean(target.pinned),
     });
     return this._mountPopover('type-edit', renderTypeEditPopover, this.typeEditController, options);
   }
 
   openManualRecoveryPopover(target = {}, options = {}) {
-    const vaHex = normalizeVaHex(target.va ?? target.address) || '0x0';
-    this.manualRecoveryController.open({
-      tab: target.tab || 'segment',
-      va: vaHex,
-    });
+    const tab = typeof target === 'string' ? target : (target?.tab || 'segment');
+    this.manualRecoveryController.open(tab);
     return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, options);
   }
 
   openSlicePanel(target = {}, options = {}) {
     const vaHex = normalizeVaHex(target.va ?? target.address) || '0x0';
+    const funcVaHex = normalizeVaHex(target.funcVa ?? target.va ?? target.address) || vaHex;
     this.slicePanelController.openSlice({
-      anchorVa: vaHex,
       direction: target.direction || 'backward',
+      rootTarget: target.rootTarget && typeof target.rootTarget === 'object'
+        ? target.rootTarget
+        : {
+          va: vaHex,
+          funcVa: funcVaHex,
+          funcName: target.funcName || '',
+          varName: target.varName || '',
+          expr: target.expr || '',
+        },
       steps: Array.isArray(target.steps) ? target.steps : [],
-      deobfBadges: Array.isArray(target.deobfBadges) ? target.deobfBadges : [],
+      budgetStatus: target.budgetStatus ?? null,
     });
     return this._mountPopover('slice-panel', renderSlicePanel, this.slicePanelController, options);
   }
 
   openExportInteropModal(options = {}) {
     const state = this._buildInteropState();
-    this.exportInteropController.open(state);
+    this.exportInteropController.open({
+      format: options.format || 'c-header',
+      model: {
+        functions: state.functions,
+        structs: state.structs,
+        globals: state.globals,
+      },
+      deltaState: state.delta,
+    });
     return this._mountPopover('export-interop', renderExportInteropModal, this.exportInteropController, options);
   }
 

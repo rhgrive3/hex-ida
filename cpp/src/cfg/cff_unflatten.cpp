@@ -55,10 +55,10 @@ uint32_t find_block_index(const HexCffBlock* blocks, uint32_t count, uint32_t bl
   return kNone;
 }
 
-uint32_t find_block_by_state(const HexCffBlock* blocks, uint32_t count, uint64_t state_val,
-                             uint32_t state_var_id, uint32_t dispatcher_idx) {
+uint32_t find_block_by_state(const HexCffBlock* blocks, uint32_t count, const uint8_t* is_real,
+                             uint64_t state_val, uint32_t state_var_id, uint32_t dispatcher_idx) {
   for (uint32_t i = 0u; i < count; ++i) {
-    if (i == dispatcher_idx) continue;
+    if (i == dispatcher_idx || is_real[i] == 0u) continue;
     if (blocks[i].has_match_state != 0u && blocks[i].match_state == state_val) {
       if (state_var_id == 0u || blocks[i].state_var_id == 0u ||
           blocks[i].state_var_id == state_var_id) {
@@ -370,7 +370,7 @@ HexStatus hex_cff_unflatten(
   // Recover mandatory entry -> first real block edge.
   {
     const uint32_t target_idx = find_block_by_state(
-        blocks, block_count, blocks[entry_idx].next_state_true, state_var, disp_idx);
+        blocks, block_count, is_real, blocks[entry_idx].next_state_true, state_var, disp_idx);
     if (target_idx == kNone) {
       out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
       out_result->guard_fail_reason = HEX_CFF_GUARD_UNRESOLVED_EDGE;
@@ -396,9 +396,9 @@ HexStatus hex_cff_unflatten(
 
     if ((blk.flags & HEX_CFF_BLK_COND_UPDATE) != 0u) {
       const uint32_t t_idx =
-          find_block_by_state(blocks, block_count, blk.next_state_true, state_var, disp_idx);
+          find_block_by_state(blocks, block_count, is_real, blk.next_state_true, state_var, disp_idx);
       const uint32_t f_idx =
-          find_block_by_state(blocks, block_count, blk.next_state_false, state_var, disp_idx);
+          find_block_by_state(blocks, block_count, is_real, blk.next_state_false, state_var, disp_idx);
       if (t_idx == kNone || f_idx == kNone) {
         out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
         out_result->guard_fail_reason = HEX_CFF_GUARD_UNRESOLVED_EDGE;
@@ -413,7 +413,7 @@ HexStatus hex_cff_unflatten(
       cond_count += 2u;
     } else if ((blk.flags & HEX_CFF_BLK_UPDATES_STATE) != 0u) {
       const uint32_t t_idx =
-          find_block_by_state(blocks, block_count, blk.next_state_true, state_var, disp_idx);
+          find_block_by_state(blocks, block_count, is_real, blk.next_state_true, state_var, disp_idx);
       if (t_idx == kNone) {
         out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
         out_result->guard_fail_reason = HEX_CFF_GUARD_UNRESOLVED_EDGE;

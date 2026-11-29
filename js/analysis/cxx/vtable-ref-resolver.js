@@ -176,7 +176,7 @@ export function resolveVtableRefOwners(opts = {}) {
       const vtNum = Number(vtVa);
       // Clang/Itanium ARM64 sets vptr to vtable's first slot (`vt.va`) via ADRP+ADD.
       let bucket = vtableNumToClassIds.get(vtNum);
-      if (!bucket) {
+      if (bucket === undefined) {
         vtableNumToClassIds.set(vtNum, i);
       } else if (typeof bucket === 'number') {
         if (bucket !== i) vtableNumToClassIds.set(vtNum, [bucket, i]);
@@ -320,18 +320,33 @@ export function resolveVtableRefOwners(opts = {}) {
         continue;
       }
 
-      // Invalidate destination register on BL / BLR / MOV / LDR / etc. when Rd < 31
+      // Invalidate caller-saved registers on BL / B / BLR / BR
       const op6 = (insn & 0xfc000000) >>> 0;
-      if (op6 === 0x94000000 || op6 === 0x14000000) {
-        // Branch: clear caller-saved page cache to prevent false pairing across calls
-        adrpPage[0] = -1; adrpPage[1] = -1; adrpPage[2] = -1; adrpPage[3] = -1;
-        adrpPage[8] = -1; adrpPage[9] = -1; adrpPage[10] = -1; adrpPage[11] = -1;
-        adrpPage[12] = -1; adrpPage[13] = -1; adrpPage[14] = -1; adrpPage[15] = -1;
-        adrpPage[16] = -1; adrpPage[17] = -1;
+      const brMask = (insn & 0xfffffc1f) >>> 0;
+      if (op6 === 0x94000000 || op6 === 0x14000000 || brMask === 0xd63f0000 || brMask === 0xd61f0000) {
+        // Branch/call: clear all ARM64 ABI caller-saved registers (X0-X18)
+        for (let cr = 0; cr <= 18; cr++) adrpPage[cr] = -1;
         continue;
       }
-      // Clear rd for common GPR writes (LDR literal / LDR / MOV / ORR / etc.)
-      if ((insn & 0x1f000000) === 0x18000000 || (insn & 0x3f000000) === 0x39000000 || (insn & 0x7f000000) === 0x52000000 || (insn & 0x7f000000) === 0x2a000000) {
+      // Clear both destinations for LDP (load pair)
+      if (((insn & 0x3e400000) >>> 0) === 0x28400000) {
+        const rt = insn & 31;
+        const rt2 = (insn >>> 10) & 31;
+        if (rt < 31) adrpPage[rt] = -1;
+        if (rt2 < 31) adrpPage[rt2] = -1;
+        continue;
+      }
+      // Clear rd for common GPR writes (LDR literal / LDR / MOV / ORR / SUB imm / ADD/SUB reg / CSEL)
+      if (
+        (insn & 0x1f000000) === 0x18000000
+        || (insn & 0x3f000000) === 0x39000000
+        || ((insn & 0x3f400000) >>> 0) === 0x38400000
+        || (insn & 0x7f000000) === 0x52000000
+        || (insn & 0x7f000000) === 0x2a000000
+        || ((insn & 0x1f800000) >>> 0) === 0x11000000
+        || ((insn & 0x1f000000) >>> 0) === 0x0b000000
+        || ((insn & 0x1fe00000) >>> 0) === 0x1a800000
+      ) {
         const rd = insn & 31;
         if (rd < 31) adrpPage[rd] = -1;
       }

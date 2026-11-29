@@ -1433,8 +1433,10 @@ export function foldMagic(n, depth) {
 
 /** 右へずらす連なりを 1 つにまとめる。`(X >> 32) >> 5` は `X >> 37`。 */
 function unwrapShift(n) {
+  if (!n || n.k !== 'bin' || (n.op !== 'shr' && n.op !== 'sar')) return null;
+  const expectedOp = n.op;
   let inner = n, shift = 0n;
-  while (inner && inner.k === 'bin' && (inner.op === 'shr' || inner.op === 'sar')) {
+  while (inner && inner.k === 'bin' && inner.op === expectedOp) {
     const k = constOf(inner.b);
     if (k == null || k <= 0n) break;
     shift += k;
@@ -1725,8 +1727,8 @@ function emit(n, prec, o, depth) {
 function emitUn(n, prec, o, depth) {
   const inner = emit(n.a, 11, o, depth + 1);
   switch (n.op) {
-    case 'neg': return '-' + inner;
-    case 'fneg': return '-' + inner;
+    case 'neg': return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
+    case 'fneg': return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
     case 'fabs': return 'fabs(' + emit(n.a, 0, o, depth + 1) + ')';
     case 'not': return '~' + inner;
     case 'sxt8': return '(int8)' + inner;

@@ -282,6 +282,16 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
       if (kind === ABI_LOC_KIND.GPR_PAIR && rHi === spRegId) {
         return { ok: false, reason: 'sp_reg_forbidden' };
       }
+      if (
+        isArg &&
+        kind === ABI_LOC_KIND.GPR_PAIR &&
+        archAdapter &&
+        typeof archAdapter.isFrameOrLinkReg === 'function' &&
+        archAdapter.isFrameOrLinkReg(rHi) &&
+        ((loc.locFlags ?? 0) & ABI_LOC_FLAGS.ALLOW_FP_LR) === 0
+      ) {
+        return { ok: false, reason: 'fp_lr_requires_allow_flag' };
+      }
     }
     return { ok: true };
   };

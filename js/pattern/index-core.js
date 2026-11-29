@@ -257,7 +257,10 @@ export function typeCheckPattern(parsed) {
   const names = new Set();
   for (const item of structs) {
     if (!item || typeof item !== 'object' || Array.isArray(item) || item.kind !== 'struct') fail('pattern-root-must-be-struct');
-    if (!item.name) continue;
+    if (!item.name) {
+      if (ast.kind === 'module') fail('pattern-module-struct-name-required');
+      continue;
+    }
     if (names.has(item.name)) fail(`pattern-duplicate-struct:${item.name}`);
     names.add(item.name);
   }
@@ -320,6 +323,12 @@ function primitiveValue(raw, name) { return typeof raw === 'bigint' && raw >= Bi
 function provenance(ctx, offset, length, space = 'file') { return { patternId: ctx.patternId, snapshotId: ctx.source.snapshotId, space, offset: String(offset), length: String(length) }; }
 function fieldValue(type, value, ctx, offset, length, space = 'file', extra = {}) { return { type: type.kind === 'primitive' ? type.name : type.kind, value, provenance: provenance(ctx, offset, length, space), ...extra }; }
 function valueAt(values, path) { let current = values; for (const part of String(path || '').split('.').filter(Boolean)) { if (current == null || (typeof current !== 'object' && typeof current !== 'function') || !Object.prototype.hasOwnProperty.call(current, part)) return undefined; const next = current[part]; current = next && typeof next === 'object' && Object.prototype.hasOwnProperty.call(next, 'value') ? next.value : next; } return current; }
+function equalPatternValues(left, right) {
+  if (left === right) return true;
+  if (typeof left === 'bigint' && typeof right === 'number' && Number.isInteger(right)) return left === BigInt(right);
+  if (typeof right === 'bigint' && typeof left === 'number' && Number.isInteger(left)) return BigInt(left) === right;
+  return false;
+}
 function evaluateExpression(expression, values) {
   if (!expression) return true;
   if (expression.op === 'const') return expression.value;
@@ -328,7 +337,7 @@ function evaluateExpression(expression, values) {
   if (expression.op === 'and') return expression.args.every((item) => evaluateExpression(item, values));
   if (expression.op === 'or') return expression.args.some((item) => evaluateExpression(item, values));
   const left = evaluateExpression(expression.left, values), right = evaluateExpression(expression.right, values);
-  if (expression.op === 'eq') return left === right; if (expression.op === 'ne') return left !== right; if (expression.op === 'lt') return left < right; if (expression.op === 'lte') return left <= right; if (expression.op === 'gt') return left > right; return left >= right;
+  if (expression.op === 'eq') return equalPatternValues(left, right); if (expression.op === 'ne') return !equalPatternValues(left, right); if (expression.op === 'lt') return left < right; if (expression.op === 'lte') return left <= right; if (expression.op === 'gt') return left > right; return left >= right;
 }
 
 function knownValueAt(values, path) {
@@ -362,8 +371,8 @@ function knownExpression(expression, values) {
   }
   const left = knownExpression(expression.left, values), right = knownExpression(expression.right, values);
   if (!left.known || !right.known) return { known: false };
-  if (expression.op === 'eq') return { known: true, value: left.value === right.value };
-  if (expression.op === 'ne') return { known: true, value: left.value !== right.value };
+  if (expression.op === 'eq') return { known: true, value: equalPatternValues(left.value, right.value) };
+  if (expression.op === 'ne') return { known: true, value: !equalPatternValues(left.value, right.value) };
   if (expression.op === 'lt') return { known: true, value: left.value < right.value };
   if (expression.op === 'lte') return { known: true, value: left.value <= right.value };
   if (expression.op === 'gt') return { known: true, value: left.value > right.value };
@@ -646,6 +655,7 @@ export function evaluatePattern(compiled, byteSource, options = {}) {
   const structs = pattern.ast.kind === 'module' ? pattern.ast.structs : [pattern.ast];
   const typeMap = new Map(structs.filter((item) => item?.name).map((item) => [item.name, item]));
   const root = pattern.ast.kind === 'module' ? typeMap.get(pattern.ast.root || structs[0]?.name) : pattern.ast;
+  if (!root) fail('pattern-module-root-unknown');
   const ctx = { patternId: pattern.patternId, source, budget, types: typeMap };
   const initialValues = pattern.ast.constants && typeof pattern.ast.constants === 'object' ? { constants: pattern.ast.constants } : {};
   const result = readType(root, 0n, options.addressSpace || 'file', ctx, initialValues, 0);
@@ -661,6 +671,7 @@ export async function evaluatePatternAsync(compiled, byteSource, options = {}) {
   const structs = pattern.ast.kind === 'module' ? pattern.ast.structs : [pattern.ast];
   const typeMap = new Map(structs.filter((item) => item?.name).map((item) => [item.name, item]));
   const root = pattern.ast.kind === 'module' ? typeMap.get(pattern.ast.root || structs[0]?.name) : pattern.ast;
+  if (!root) fail('pattern-module-root-unknown');
   const ctx = { patternId: pattern.patternId, source, budget, types: typeMap, signal: options.signal || null };
   const initialValues = pattern.ast.constants && typeof pattern.ast.constants === 'object' ? { constants: pattern.ast.constants } : {};
   const result = await readTypeAsync(root, 0n, options.addressSpace || 'file', ctx, initialValues, 0);

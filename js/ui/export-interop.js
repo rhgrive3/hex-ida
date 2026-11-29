@@ -17,6 +17,7 @@
  * with AbortController listener cleanup.
  */
 
+import { pick } from '../i18n.js';
 import {
   encodeBinExport2,
   decodeBinExport2,
@@ -1142,12 +1143,17 @@ export function createExportInteropController(options = {}) {
   const listeners = new Set();
 
   function generatePreview(fmt, model, deltaState) {
-    if (fmt === 'c-header') return exportCHeader(model);
-    if (fmt === 'interop-json') return JSON.stringify(exportInteropJson(model), null, 2);
-    if (fmt === 'dwarf-json') return JSON.stringify(exportDwarfSummaryJson(model), null, 2);
-    if (fmt === 'hexdb-delta-v2') return exportHexDbDeltaBundle(deltaState).json;
-    if (fmt === 'binexport2') return exportBinExport2(model).base64;
-    return '';
+    try {
+      if (fmt === 'c-header') return exportCHeader(model);
+      if (fmt === 'interop-json') return JSON.stringify(exportInteropJson(model), null, 2);
+      if (fmt === 'dwarf-json') return JSON.stringify(exportDwarfSummaryJson(model), null, 2);
+      if (fmt === 'hexdb-delta-v2') return exportHexDbDeltaBundle(deltaState).json;
+      if (fmt === 'binexport2') return exportBinExport2(model).base64;
+      return '';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return `/* Export preview failed: ${msg} */`;
+    }
   }
 
   function emit() {
@@ -1259,18 +1265,25 @@ export function renderExportInteropModal(controller, options = {}) {
   root.setAttribute('data-modal', 'export-interop');
 
   const header = el('div', 'hex-modal-header');
-  header.appendChild(el('h3', 'hex-modal-title', 'Export / Import Interop'));
+  header.appendChild(el('h3', 'hex-modal-title', pick('エクスポート / インポート', 'Export / Import Interop')));
   const closeBtn = el('button', 'hex-modal-close', '×');
   closeBtn.type = 'button';
-  closeBtn.addEventListener('click', () => controller.close(), { signal });
+  closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
+  let destroyed = false;
+  let destroy = () => {};
+  closeBtn.addEventListener('click', () => {
+    controller.close();
+    destroy();
+    if (typeof options.onClose === 'function') options.onClose();
+  }, { signal });
   header.appendChild(closeBtn);
 
   const tabs = el('div', 'hex-export-tabs');
   const tabButtons = new Map();
   const labels = {
-    'c-header': 'C Header (.h)',
+    'c-header': pick('C ヘッダ (.h)', 'C Header (.h)'),
     'interop-json': 'IDA/Ghidra JSON',
-    'dwarf-json': 'DWARF Summary JSON',
+    'dwarf-json': pick('DWARF 要約 JSON', 'DWARF Summary JSON'),
     'hexdb-delta-v2': 'HEX-DB Delta v2',
     binexport2: 'BinExport v2 (.BinExport)',
   };
@@ -1304,21 +1317,32 @@ export function renderExportInteropModal(controller, options = {}) {
     if (!snap.importStatus) {
       importStatusEl.textContent = '';
     } else if (snap.importStatus.ok) {
-      importStatusEl.textContent = 'Import validated and applied.';
+      importStatusEl.textContent = pick('インポートを検証・適用しました。', 'Import validated and applied.');
     } else {
-      importStatusEl.textContent = `Import error: ${snap.importStatus.errors.join('; ')}`;
+      importStatusEl.textContent = pick(`インポートエラー: ${snap.importStatus.errors.join('; ')}`, `Import error: ${snap.importStatus.errors.join('; ')}`);
     }
   }
 
   sync(controller.getState());
   const unsubscribe = controller.subscribe(sync);
+  if (
+    options.container
+    && typeof options.container.appendChild === 'function'
+    && !root.isConnected
+    && root.parentNode !== options.container
+  ) {
+    options.container.appendChild(root);
+  }
+  destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    unsubscribe();
+    ac.abort();
+    root.remove?.();
+  };
   return {
     element: root,
-    destroy: () => {
-      unsubscribe();
-      ac.abort();
-      root.remove?.();
-    },
+    destroy,
     sync: () => sync(controller.getState()),
   };
 }

@@ -6,13 +6,14 @@ self.onmessage = async () => {
     const M = await MCapstone({ locateFile: (p) => new URL('../../' + p, self.location.href).href, print: () => {}, printErr: () => {} });
     const probe = (arch, mode) => {
       const hp = M._malloc(4);
+      if (!hp) return false;
       try {
         const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'], [arch, mode, hp]);
         if (rc !== 0) return false;
         const handle = M.getValue(hp, 'i32');
         if (handle) M.ccall('cs_close', 'number', ['pointer'], [hp]);
         return true;
-      } finally { M._free(hp); }
+      } finally { if (hp) M._free(hp); }
     };
     self.postMessage({ ok: true, support: {
       arm64: probe(M.ARCH_ARM64, M.MODE_ARM | M.MODE_LITTLE_ENDIAN),

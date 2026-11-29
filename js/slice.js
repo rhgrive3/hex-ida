@@ -102,29 +102,49 @@ export function backwardSlice(ir, seed, opts) {
   return { instructions, values, truncated:truncated||memoryTraversalTruncated, seed, memoryAlternatives, memoryAmbiguous:memoryAlternatives.some((x)=>x.ambiguous), memoryTraversalTruncated };
 }
 
-function memoryNodeContainsStore(node, store) {
-  if (!node) return false;
+function memoryNodeContainsStore(node, store, opts = {}, memo = null) {
+  if (!node) return { found: false, truncated: false };
+  if (memo?.has(node)) return memo.get(node);
+  const maxNodes = boundedMemoryLimit(opts.maxNodes, 1024, 10000);
+  const maxEdges = opts.maxEdges === 0 ? 0 : boundedMemoryLimit(opts.maxEdges, 2048, 20000);
   const seen = new Set();
   const stack = [node];
+  let edges = 0;
+  let truncated = false;
+  let found = false;
   while (stack.length > 0) {
+    if (seen.size >= maxNodes) { truncated = true; break; }
     const cur = stack.pop();
     if (!cur || seen.has(cur)) continue;
+    if (memo?.has(cur)) {
+      const cached = memo.get(cur);
+      if (cached.found) { found = true; break; }
+      if (cached.truncated) truncated = true;
+      seen.add(cur);
+      continue;
+    }
     seen.add(cur);
     if (cur.kind === 'store') {
-      if (cur.inst === store) return true;
+      if (cur.inst === store) { found = true; break; }
       continue;
     }
     if (cur.kind !== 'phi') continue;
     for (const incoming of cur.incoming || []) {
+      edges++;
+      if (edges > maxEdges) { truncated = true; break; }
       if (incoming && incoming.node && !seen.has(incoming.node)) stack.push(incoming.node);
     }
+    if (truncated) break;
   }
-  return false;
+  const res = { found, truncated };
+  if (memo) memo.set(node, res);
+  return res;
 }
 
 export function forwardSlice(ir, seed, opts) {
   const o = opts || {};
   const limit = positiveLimit(o.limit, DEFAULT_LIMIT);
+  const memoryOpts = { maxNodes: o.memoryNodeLimit, maxEdges: o.memoryEdgeLimit };
   const seenInst = new Set();
   const instructions = [];
   const stack = [];
@@ -140,10 +160,15 @@ export function forwardSlice(ir, seed, opts) {
     if (!list) { list = []; readersByLoc.set(inst.loc.key, list); }
     list.push(inst);
   }
+  const storeReachMemo = new WeakMap();
   const pushReaders = (store) => {
     if (!store || store.op !== OP.STORE || !store.loc) return;
+    let memo = storeReachMemo.get(store);
+    if (!memo) { memo = new Map(); storeReachMemo.set(store, memo); }
     for (const reader of readersByLoc.get(store.loc.key) || []) {
-      if (memoryNodeContainsStore(reader.memUse, store)) stack.push(reader);
+      const check = memoryNodeContainsStore(reader.memUse, store, memoryOpts, memo);
+      if (check.truncated) truncated = true;
+      if (check.found) stack.push(reader);
     }
   };
   if (seed && seed.op === OP.STORE) pushReaders(seed);

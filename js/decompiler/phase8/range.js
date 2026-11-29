@@ -1271,6 +1271,14 @@ function restrictFactToRange(factInputValue, targetRange, reason = 'edge refinem
   // reachable value. Keep the input fact instead of manufacturing a hull.
   if (narrowed == null) return fact;
   if (sameRange(narrowed, fact.range)) return fact;
+  if (narrowed.kind !== 'empty' && (fact.knownZero !== 0n || fact.knownOne !== 0n)
+      && !rangeHasMaskValue(narrowed, fact.knownZero, fact.knownOne)) {
+    return emptyFact(fact.bits, {
+      status: combinedFactStatus(fact, null, 'conservative'),
+      reason,
+      provenance: fact.provenance,
+    });
+  }
   return factFromRange(narrowed, {
     knownZero: fact.knownZero,
     knownOne: fact.knownOne,
@@ -1550,7 +1558,8 @@ export function evaluateBinaryRange(operator, left, right) {
 
 /** Zero extension is exact for a non-wrapped range and unknown for a wrapped one. */
 export function zeroExtendRange(range, toBits) {
-  if (!isSupportedWidth(toBits) || toBits < range.bits) return { range: fullRange(toBits), exact: false, reason: 'invalid extension width' };
+  if (!isSupportedWidth(toBits)) return { range: null, exact: false, reason: 'invalid extension width' };
+  if (toBits < range.bits) return { range: fullRange(toBits), exact: false, reason: 'invalid extension width' };
   if (isEmpty(range)) return { range: emptyRange(toBits), exact: true, reason: null };
   if (isFull(range)) {
     // Every source bit pattern zero-extends into one contiguous target
@@ -1569,7 +1578,8 @@ export function zeroExtendRange(range, toBits) {
 
 /** Sign extension is exact when the range does not straddle the sign boundary. */
 export function signExtendRange(range, toBits) {
-  if (!isSupportedWidth(toBits) || toBits < range.bits) return { range: fullRange(toBits), exact: false, reason: 'invalid extension width' };
+  if (!isSupportedWidth(toBits)) return { range: null, exact: false, reason: 'invalid extension width' };
+  if (toBits < range.bits) return { range: fullRange(toBits), exact: false, reason: 'invalid extension width' };
   if (isEmpty(range)) return { range: emptyRange(toBits), exact: true, reason: null };
   if (range.kind === 'wrapped' || isFull(range)) {
     return { range: fullRange(toBits), exact: false, reason: 'wrapped source range cannot be sign extended exactly' };
@@ -1585,7 +1595,8 @@ export function signExtendRange(range, toBits) {
 
 /** Truncation is exact only when the range fits inside the narrower width. */
 export function truncateRange(range, toBits) {
-  if (!isSupportedWidth(toBits) || toBits > range.bits) return { range: fullRange(toBits), exact: false, reason: 'invalid truncation width' };
+  if (!isSupportedWidth(toBits)) return { range: null, exact: false, reason: 'invalid truncation width' };
+  if (toBits > range.bits) return { range: fullRange(toBits), exact: false, reason: 'invalid truncation width' };
   if (isEmpty(range)) return { range: emptyRange(toBits), exact: true, reason: null };
   if (toBits === range.bits) return { range, exact: true, reason: null };
   if (isFull(range) || range.kind === 'wrapped') return { range: fullRange(toBits), exact: false, reason: 'wrapped source range cannot be truncated exactly' };

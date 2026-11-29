@@ -813,16 +813,15 @@ export class SymbolIndex {
     }
 
     for (const { start } of canonical) {
-      let predAddr = null;
       for (let i = start > 0n && oldLen ? this._floor(oldFuncs, start - 1n) : -1; i >= 0; i--) {
         if (prefixMaxBound[i] <= start) break;
         const bound = priorBounds[i];
-        if (bound != null && start < bound) { predAddr = oldFuncs[i]; break; }
+        if (bound != null && start < bound) {
+          const predKey = oldFuncs[i].toString();
+          const previous = this.functionTopologyEnds.get(predKey);
+          if (previous == null || start < previous) this.functionTopologyEnds.set(predKey, start);
+        }
       }
-      if (predAddr == null) continue;
-      const predKey = predAddr.toString();
-      const previous = this.functionTopologyEnds.get(predKey);
-      if (previous == null || start < previous) this.functionTopologyEnds.set(predKey, start);
     }
 
     const total = oldLen + canonical.length;
@@ -874,11 +873,19 @@ export class SymbolIndex {
 
   /** 推測で得た関数の先頭を取り込む（LC_FUNCTION_STARTS がないとき）。 */
   setGuessedFunctions(starts) {
-    this.funcs = starts || new BigUint64Array(0);
+    this.funcs = SymbolIndex.canonicalizeFunctionStarts(starts);
     this.funcEnds = null;
     this.functionTopologyEnds.clear();
     this.functionProvenance.clear();
     for (const addr of this.funcs) this.functionProvenance.set(addr.toString(), { source: 'heuristic', confidence: 0.55, confirmed: false });
+    this.allSeedsExact = false;
+    this.functionStartsComplete = false;
+    this.functionStartsExact = false;
+    this.functionDiscovery = {
+      complete: false,
+      capped: false,
+      reasons: ['guessed-function-starts'],
+    };
     this.guessed = true;
     this.gen = ++SymbolIndex.gen;
     this.functionTopologyRevision += 1;

@@ -88,22 +88,27 @@ function decodeInsnDefUse(w, insnVa) {
   // LDR / STR unsigned offset: [Rn, #uimm]
   if ((w & 0x3f000000) === 0x39000000) {
     const size = (w >>> 30) & 3;
+    const opc = (w >>> 22) & 3;
+    // PRFM (size=3, opc=2) is a prefetch hint; opc=3 with size>=2 is unallocated.
+    if ((size === 3 && opc === 2) || (opc === 3 && size >= 2)) return edges;
     const width = 1 << size;
-    const isLoad = Boolean((w >>> 22) & 1);
+    const isLoad = opc !== 0;
     const imm = ((w >>> 10) & 0xfff) * width;
     const rn = (w >>> 5) & 0x1f;
     const rt = w & 0x1f;
+    if (isLoad && rt === 31) return edges;
+    const srcPort = rt === 31 ? 'imm' : `x${rt}`;
     if (rn === 31) {
       const slot = `stack:${imm}`;
       if (isLoad) {
         edges.push({ insnVa, srcPort: slot, dstPort: `x${rt}`, role: SLICE_EDGE_ROLE.STACK_LOAD, accessWidth: width, fieldOff: imm });
       } else {
-        edges.push({ insnVa, srcPort: `x${rt}`, dstPort: slot, role: SLICE_EDGE_ROLE.STACK_STORE, accessWidth: width, fieldOff: imm });
+        edges.push({ insnVa, srcPort, dstPort: slot, role: SLICE_EDGE_ROLE.STACK_STORE, accessWidth: width, fieldOff: imm });
       }
     } else if (isLoad) {
       edges.push({ insnVa, srcPort: `x${rn}`, dstPort: `x${rt}`, role: SLICE_EDGE_ROLE.FIELD_LOAD, accessWidth: width, fieldOff: imm });
     } else {
-      edges.push({ insnVa, srcPort: `x${rt}`, dstPort: `x${rn}`, role: SLICE_EDGE_ROLE.FIELD_STORE, accessWidth: width, fieldOff: imm });
+      edges.push({ insnVa, srcPort, dstPort: `x${rn}`, role: SLICE_EDGE_ROLE.FIELD_STORE, accessWidth: width, fieldOff: imm });
     }
     return edges;
   }

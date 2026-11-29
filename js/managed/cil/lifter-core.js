@@ -223,7 +223,7 @@ function resolveCilCalleeIdentity(cilImage, token) {
   return { tokenText, methodId: createManagedMethodId(cilImage.moduleId, tokenText) };
 }
 
-export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority = null) {
+export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority = null, internalState = null) {
   const methodBody = cilImage.methodBodies[bodyIndex];
   if (!methodBody) fail('cil-invalid-method-body-index');
 
@@ -260,9 +260,9 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
   let pc = 0;
   let opSeq = 0;
   let currentStackHeight = 0;
-  let pushWidthRun = [];
-  let pushIntegerRun = [];
-  let pushFloatRun = [];
+  let pushWidthRun = Array.isArray(internalState?.pushWidthRun) ? internalState.pushWidthRun.slice() : [];
+  let pushIntegerRun = Array.isArray(internalState?.pushIntegerRun) ? internalState.pushIntegerRun.slice() : [];
+  let pushFloatRun = Array.isArray(internalState?.pushFloatRun) ? internalState.pushFloatRun.slice() : [];
   const bundles = [];
   // ECMA-335 §II.25.1.2: modifier prefixes bind to the following instruction.
   // Keep them pending so their operands cannot become fabricated bundles (#5096).
@@ -332,7 +332,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
 
   // #8725: admit the operation budget during materialization (as the Wasm
   // lifter does), failing closed before an over-budget bundle graph is built.
-  const budget = createVMEffectBudgetTracker(options);
+  const budget = internalState?.budget || createVMEffectBudgetTracker(options);
 
   while (pc < bytecode.length) {
     budget.chargeOperation();
@@ -525,10 +525,25 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
           break;
 
         case 0x25: // dup
-          mnemonic = 'dup';
-          consumedValues.push({ id: 'top' });
-          producedValues.push({ id: 'dup1' }, { id: 'dup2' });
-          currentStackHeight++;
+          {
+            mnemonic = 'dup';
+            consumedValues.push({ id: 'top' });
+            let topMeta = {};
+            if (pushWidthRun.length > 0) {
+              const topWidth = pushWidthRun[pushWidthRun.length - 1];
+              const topIntegral = pushIntegerRun[pushIntegerRun.length - 1];
+              const topFloat = pushFloatRun[pushFloatRun.length - 1];
+              if (topFloat != null) {
+                topMeta = { stackType: 'float', primitive: topFloat === 64 ? 'r8' : 'r4', floating: true, bits: topFloat };
+              } else if (topWidth != null) {
+                topMeta = topIntegral === true
+                  ? { bits: topWidth, stackType: topWidth === 64 ? 'int64' : 'int32' }
+                  : { bits: topWidth };
+              }
+            }
+            producedValues.push({ id: 'dup1', ...topMeta }, { id: 'dup2', ...topMeta });
+            currentStackHeight++;
+          }
           break;
 
         case 0x26: // pop
@@ -652,8 +667,10 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
             const count = view.getUint32(pc, true);
             pc += 4;
             if (count > Math.floor((bytecode.length - pc) / 4)) fail('cil-truncated-operand');
+            budget.chargeValues(count);
             const deltas = [];
             for (let index = 0; index < count; index++) {
+              budget.checkpoint();
               deltas.push(view.getInt32(pc, true));
               pc += 4;
             }
@@ -1088,6 +1105,14 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
       }
     }
 
+    if (stoppedOnUnsupported && internalState) {
+      internalState.preUnsupportedStackRun = {
+        pushWidthRun: pushWidthRun.slice(),
+        pushIntegerRun: pushIntegerRun.slice(),
+        pushFloatRun: pushFloatRun.slice(),
+      };
+    }
+
     if (stackEffectUnmodeled || callEffects.length > 0 || controlEffects.length > 0
       || consumedValues.length > pushWidthRun.length) {
       pushWidthRun = [];
@@ -1184,6 +1209,12 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
   }
 
   if (pendingModifiers.length > 0) fail('cil-prefix-without-instruction');
+
+  if (internalState) {
+    internalState.pushWidthRun = pushWidthRun.slice();
+    internalState.pushIntegerRun = pushIntegerRun.slice();
+    internalState.pushFloatRun = pushFloatRun.slice();
+  }
 
   return createVMEffectFunction({
     methodId,

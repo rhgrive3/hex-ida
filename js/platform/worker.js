@@ -538,6 +538,7 @@ async function prefetchDwarfSections(selected, signal) {
   }
   if (!hasDebugInfo || matched.length === 0) return null;
 
+  const baseOffset = BigInt(selected?.fileOffset ?? 0);
   const dwarfSections = {};
   try {
     for (const { key, sec, size } of matched) {
@@ -547,7 +548,7 @@ async function prefetchDwarfSections(selected, signal) {
         continue;
       }
       if (!source || sec.fileOffset == null) continue;
-      const bytes = await readFileRange(BigInt(sec.fileOffset), size, signal);
+      const bytes = await readFileRange(baseOffset + BigInt(sec.fileOffset), size, signal);
       dwarfSections[key] = bytes;
     }
   } catch (err) {
@@ -615,8 +616,8 @@ async function scanStrings(msg, signal) {
     runDropped = 0;
   };
   let carry = new Uint8Array(0), carryAt = 0n;
-  while (pos < total && out.length < cap) {
-    if (signal.aborted) return { results: out, cancelled: true, capped: false, scannedBytes: exactExternalInteger(pos), complete: false };
+  while (pos < total && out.length <= cap) {
+    if (signal.aborted) return { results: out.slice(0, cap), cancelled: true, capped: false, scannedBytes: exactExternalInteger(pos), complete: false };
     const want = chunkLength(total - pos, SCAN_BLOCK);
     const block = await readFileRange(BigInt(region.fileOffset) + pos, want, signal);
     if (!block.length) break;
@@ -632,7 +633,7 @@ async function scanStrings(msg, signal) {
     for (; i < buffer.length; i++) {
       const n = utf8Len(buffer, i);
       if (n === -1 && !last) break;
-      if (n <= 0) { flush(); if (out.length >= cap) break; continue; }
+      if (n <= 0) { flush(); if (out.length > cap) break; continue; }
       if (runStart == null) { runStart = base + BigInt(i); runLen = 0; runDropped = 0; }
       runChars++;
       if (runDropped === 0 && runLen + n <= runBuf.length) {

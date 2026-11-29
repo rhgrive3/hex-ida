@@ -163,13 +163,20 @@ export function sanitizePointer(v, base, pointerFormat = null) {
   if (typeof v !== 'bigint' || v === 0n) return null;
   const baseBig = base == null ? null : BigInt(base);
   const format = pointerFormat == null ? null : Number(pointerFormat);
+  const composeTaggedOffset = (offset, high8) => {
+    if (baseBig == null) return null;
+    const baseTarget = baseBig + offset;
+    if (baseTarget > 0xffffffffffffffffn) return null;
+    if (high8 !== 0n && baseTarget > 0x00ffffffffffffffn) return null;
+    return (baseTarget | (high8 << 56n)) & 0xffffffffffffffffn;
+  };
   if (format === 2 || format === 6) {
     if (((v >> 63n) & 1n) !== 0n) return null;
     const target = v & 0xfffffffffn;
+    if (target === 0n) return null;
     const high8 = (v >> 36n) & 0xffn;
-    const reconstructed = target | (high8 << 56n);
-    if (format === 6) return baseBig == null ? null : baseBig + reconstructed;
-    return reconstructed;
+    if (format === 6) return composeTaggedOffset(target, high8);
+    return (target | (high8 << 56n)) & 0xffffffffffffffffn;
   }
   /* ARM64E chained fixup formats (dyld_chained_ptr_arm64e_*). They share auth /
      bind bit placement with each other, not with format 2/6: bind = bit 62,
@@ -183,17 +190,16 @@ export function sanitizePointer(v, base, pointerFormat = null) {
     if (auth) {
       // dyld chains "diversity+addr" authentication on bits 32..61 — no address.
       if (baseBig == null) return null;
-      return baseBig + (v & 0xffffffffn);
+      const target = baseBig + (v & 0xffffffffn);
+      return target <= 0xffffffffffffffffn ? target : null;
     }
     const target = v & 0x7ffffffffffn;
     if (target === 0n) return null;
     const high8 = (v >> 43n) & 0xffn;
-    const reconstructed = target | (high8 << 56n);
     if (format === 7 || format === 9 || format === 12) {
-      if (baseBig == null) return null;
-      return baseBig + reconstructed;
+      return composeTaggedOffset(target, high8);
     }
-    return reconstructed;
+    return (target | (high8 << 56n)) & 0xffffffffffffffffn;
   }
   if (format != null) return null;
   /* Some modern Mach-O metadata fields contain a bare image-relative offset
@@ -249,6 +255,7 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
   maxPages = pagedBudgetInteger(maxPages, 96, 0);
   const signal = options?.signal ?? null;
   const pages = new Map();
+  const MAX_DIRECT_CHUNKS = 1024;
   const direct = async (addr, len, soft) => {
     if (signal?.aborted) return null;
     const got = await read(addr, len);
@@ -257,16 +264,21 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
     // soft: 短くても受け取る（0 で終わる文字列は、区画の端に置かれていることがある）
     if (got.length >= len) return got.subarray(0, len);
     if (soft) return got;
-    if (got.length < len) {
-      const rest = await direct(BigInt(addr) + BigInt(got.length), len - got.length, soft);
-      if (rest && rest.length >= len - got.length) {
-        const combined = new Uint8Array(len);
-        combined.set(got, 0);
-        combined.set(rest.subarray(0, len - got.length), got.length);
-        return combined;
-      }
+    const combined = new Uint8Array(len);
+    let done = got.length;
+    combined.set(got, 0);
+    let cursor = BigInt(addr) + BigInt(done);
+    for (let steps = 1; done < len && steps < MAX_DIRECT_CHUNKS; steps++) {
+      if (signal?.aborted) return null;
+      const chunk = await read(cursor, len - done);
+      if (signal?.aborted) return null;
+      if (!chunk || !chunk.length) return null;
+      const take = Math.min(chunk.length, len - done);
+      combined.set(chunk.subarray(0, take), done);
+      done += take;
+      cursor += BigInt(take);
     }
-    return null;
+    return done === len ? combined : null;
   };
   return async function get(addr, len, soft) {
     if (signal?.aborted) return null;
@@ -288,8 +300,10 @@ export function pagedReader(read, pageBytes = 65536, maxPages = 96, options = {}
         if (signal?.aborted) return null;
         buf = await read(page, pageBytes);
         if (signal?.aborted) return null;
-        if (pages.size >= maxPages) pages.delete(pages.keys().next().value);
-        pages.set(key, buf || null);
+        if (maxPages > 0) {
+          if (pages.size >= maxPages) pages.delete(pages.keys().next().value);
+          pages.set(key, buf || null);
+        }
       }
       if (buf && off + len <= buf.length) return buf.subarray(off, off + len);
       if (soft && buf && off < buf.length) return buf.subarray(off);
@@ -489,18 +503,19 @@ async function readIvars(get, listAddr, instanceSize, completeness = null) {
   const out = [];
   if (listAddr == null) return out;
   const head = await get(listAddr, 8);
-  if (!head) return out;
+  if (!head) { markLegacyPartial(completeness, 'ivar-list-unreadable', 'invalidIvars'); return out; }
   const entsize = u32(head, 0);
   const count = u32(head, 4);
-  if (!count || count > MAX_IVARS) return out;
+  if (!count) return out;
+  if (count > MAX_IVARS) { markLegacyPartial(completeness, 'ivar-list-capped', 'invalidIvars'); return out; }
   const layout = legacyLayout(pointerBytesOf(get));
   const stride = entsize & 0xffff;
-  if (stride < layout.ivarStrideMin) return out;
+  if (stride < layout.ivarStrideMin) { markLegacyPartial(completeness, 'ivar-list-stride-invalid', 'invalidIvars'); return out; }
 
   for (let i = 0; i < count; i++) {
     const entry = listAddr + 8n + BigInt(i) * BigInt(stride);
     const b = await get(entry, layout.ivarStrideMin);
-    if (!b) break;
+    if (!b) { markLegacyPartial(completeness, 'ivar-entry-unreadable', 'invalidIvars'); break; }
     /*
      * 位置そのものではなく「位置が書いてある場所」も覚えておく。
      *

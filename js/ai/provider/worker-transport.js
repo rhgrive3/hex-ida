@@ -43,6 +43,7 @@ function rpcTimeoutMs(env) {
   return Number.isFinite(value) && value > 0 ? Math.min(value, QUOTA_RPC_TIMEOUT_MS) : QUOTA_RPC_TIMEOUT_MS;
 }
 function boundedRpc(promise, label, env) {
+  Promise.resolve(promise).catch(() => {});
   let timer;
   const timeout = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`quota-${label}-timeout`)), rpcTimeoutMs(env)); });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));

@@ -334,7 +334,7 @@ function mergeCompatibleMemberFacts(left, right, key = null) {
 
 function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
   const distinct = [...new Map(claims.map((claim) => [claim.key, claim])).values()]
-    .sort((left, right) => left.key.localeCompare(right.key));
+    .sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
   if (distinct.length === 1 && (layer !== 'structural' || (!needsStructuralReconstruction(distinct[0].descriptor)
       && !(distinct[0].descriptor.kind === 'array' && sccContext?.isRecursive)))) return distinct[0];
 
@@ -545,7 +545,7 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
     }
   }
   for (const descriptor of descriptors) {
-    for (const [key, value] of Object.entries(descriptor).sort(([left], [right]) => left.localeCompare(right))) {
+    for (const [key, value] of Object.entries(descriptor).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
       if (layer === 'nominal' && (key === 'name' || key === 'aliases')) continue;
       if (!Object.hasOwn(merged, key)) {
         Object.defineProperty(merged, key, { value, enumerable: true, writable: true, configurable: true });
@@ -941,7 +941,7 @@ function solveLayer(entityId, layer, bucket, { signal, maxComparisons, maxContra
             stopReason = 'budget-exhausted';
             break hardPairs;
           }
-          const pair = [bucket.hard[i], bucket.hard[j]].sort((left, right) => constraintOrderKey(left).localeCompare(constraintOrderKey(right)));
+          const pair = [bucket.hard[i], bucket.hard[j]].sort((left, right) => { const lk = constraintOrderKey(left); const rk = constraintOrderKey(right); return lk < rk ? -1 : lk > rk ? 1 : 0; });
           contradictions.push(createContradiction({
             layer,
             entityId,
@@ -981,7 +981,7 @@ function solveLayer(entityId, layer, bucket, { signal, maxComparisons, maxContra
   }
 
   const ranked = [...candidates.values()].sort((left, right) => (
-    right.weight - left.weight || left.claim.key.localeCompare(right.claim.key)
+    right.weight - left.weight || (left.claim.key < right.claim.key ? -1 : left.claim.key > right.claim.key ? 1 : 0)
   ));
 
   let selected = null;
@@ -1015,9 +1015,9 @@ function solveLayer(entityId, layer, bucket, { signal, maxComparisons, maxContra
       }))),
       selected,
       confidence,
-      hardConstraints: deepFreeze([...bucket.hard].sort((left, right) => constraintOrderKey(left).localeCompare(constraintOrderKey(right)))),
-      softEvidence: deepFreeze([...bucket.soft].sort((left, right) => constraintOrderKey(left).localeCompare(constraintOrderKey(right)))),
-      contradictions: deepFreeze(contradictions.sort((left, right) => stableDigest(left).localeCompare(stableDigest(right)))),
+      hardConstraints: deepFreeze([...bucket.hard].sort((left, right) => { const lk = constraintOrderKey(left); const rk = constraintOrderKey(right); return lk < rk ? -1 : lk > rk ? 1 : 0; })),
+      softEvidence: deepFreeze([...bucket.soft].sort((left, right) => { const lk = constraintOrderKey(left); const rk = constraintOrderKey(right); return lk < rk ? -1 : lk > rk ? 1 : 0; })),
+      contradictions: deepFreeze(contradictions.sort((left, right) => { const ld = stableDigest(left); const rd = stableDigest(right); return ld < rd ? -1 : ld > rd ? 1 : 0; })),
     }),
   };
 }

@@ -8,6 +8,7 @@ import { stringLookup } from '../role.js';
 import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
+import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
 
 const SERVICES = new WeakMap();
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
@@ -691,17 +692,37 @@ export class InvestigationService {
       const offsets = (list || []).map((item) => ({ offset:item.offset, size:item.size || 0 }));
       const merged = new Map();
       if (!offsets.length) return merged;
-      for (const region of execRegions(this.app)) {
-        abortIfNeeded(signal);
-        const request = this.app.backend.fieldAccessMany(region.id, offsets);
-        const result = await requestWithSignal(request, signal);
-        for (const [key, rows] of result || []) {
-          const current = merged.get(key) || [];
-          current.push(...(rows || []).map((row) => ({ ...row, regionId:region.id })));
-          merged.set(key, current);
+      const optSignal = options?.signal || null;
+      const controller = (signal && optSignal && signal !== optSignal) ? new AbortController() : null;
+      const activeSignal = controller ? controller.signal : (optSignal || signal || null);
+      const onOuterAbort = () => controller?.abort(signal?.reason);
+      const onInnerAbort = () => controller?.abort(optSignal?.reason);
+      if (controller) {
+        if (signal.aborted) controller.abort(signal.reason);
+        else if (optSignal.aborted) controller.abort(optSignal.reason);
+        else {
+          signal.addEventListener('abort', onOuterAbort, { once: true });
+          optSignal.addEventListener('abort', onInnerAbort, { once: true });
         }
       }
-      return merged;
+      try {
+        for (const region of execRegions(this.app)) {
+          abortIfNeeded(activeSignal);
+          const request = this.app.backend.fieldAccessMany(region.id, offsets);
+          const result = await requestWithSignal(request, activeSignal);
+          for (const [key, rows] of result || []) {
+            const current = merged.get(key) || [];
+            current.push(...(rows || []).map((row) => ({ ...row, regionId:region.id })));
+            merged.set(key, current);
+          }
+        }
+        return merged;
+      } finally {
+        if (controller) {
+          signal.removeEventListener('abort', onOuterAbort);
+          optSignal.removeEventListener('abort', onInnerAbort);
+        }
+      }
     };
   }
 
@@ -760,6 +781,9 @@ export class InvestigationService {
       limit:rankingLimit,
       vendors:vendorsOf(context.fields),
       cryptoConstants:context.cryptoScan?.constants || null,
+      classOwners:this.app.v6Workbench?.getCxxRtti?.()?.byFunction
+        ?? this.app.autoReport?.report?.wasmAnalysis?.cxxRtti?.byFunction
+        ?? null,
     });
     abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
@@ -866,6 +890,13 @@ export class InvestigationService {
     } catch (error) { if (options.signal?.aborted) throw error; }
     this.#syncPinSnapshot(context.snapshotId);
     const sliceInfo = this.app.currentSlice?.()?.info || null;
+    const wasmInputs = await buildWasmAnalysisInputs(this.app, {
+      region:context.region,
+      program:context.program,
+      symbols:context.symbols,
+      signal:options.signal || null,
+    });
+    abortIfNeeded(options.signal);
     const overviewAnalyzer = this.#addressAwareAnalyzer(options.signal || null, this.functionModelCache);
     let report;
     try {
@@ -879,17 +910,21 @@ export class InvestigationService {
         shapes:context.shapes,
         cryptoScan:context.cryptoScan || null,
         recognition,
-        image:this.app.image ?? this.app.backend?.image ?? null,
-        dataSections:Array.isArray(this.app.dataSections) ? this.app.dataSections : null,
+        image:wasmInputs.image ?? this.app.image ?? this.app.backend?.image ?? null,
+        dataSections:wasmInputs.dataSections ?? (Array.isArray(this.app.dataSections) ? this.app.dataSections : null),
         objcModel:context.metadata?.objc ?? this.app.objcModel ?? null,
         swiftModel:context.metadata?.swift ?? this.app.swiftModel ?? null,
-        codeBytes:this.app.codeBytes ?? null,
+        codeBytes:wasmInputs.codeBytes ?? this.app.codeBytes ?? null,
         dataBytes:this.app.dataBytes ?? null,
         textConstBytes:this.app.textConstBytes ?? null,
         textConstVa:this.app.textConstVa ?? null,
         dataVa:this.app.dataVa ?? null,
-        imageBase:this.app.imageBase ?? this.app.image?.imageBase ?? sliceInfo?.textVM ?? null,
-        architecture:storeValue(this.app, 'architecture') || this.app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
+        imageBase:wasmInputs.imageBase ?? this.app.imageBase ?? this.app.image?.imageBase ?? sliceInfo?.textVM ?? null,
+        textVa:wasmInputs.textVa ?? undefined,
+        textLo:wasmInputs.textLo ?? undefined,
+        textHi:wasmInputs.textHi ?? undefined,
+        apisByFunc:wasmInputs.apisByFunc ?? undefined,
+        architecture:wasmInputs.architecture || storeValue(this.app, 'architecture') || this.app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
         analyze:overviewAnalyzer,
         scanAccess:this.#globalAccessScanner(options.signal || null),
         isCancelled:() => !!options.signal?.aborted,

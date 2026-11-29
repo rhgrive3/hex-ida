@@ -142,7 +142,7 @@ function decodeAndroidTable(r, va, size64, image, bits, rela, source, budget, ou
         if (!budget.push(out,{address:relocationOffset,symIndex,type,addend:rela?relocationAddend:null,source},source)) break;
       }
     }
-  } catch(error){ if (!budget.stopped) partial(image,`${source}: ${error.message}`); }
+  } catch(error){ if (error?.code === 'BINARY_SOURCE_RANGE_MISSING') throw error; if (!budget.stopped) partial(image,`${source}: ${error.message}`); }
   return out;
 }
 

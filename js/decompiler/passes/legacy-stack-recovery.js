@@ -36,11 +36,20 @@ export function exactLegacySameBlockStackStore(load, ir) {
     if (typeof rawOff === 'bigint') off = rawOff;
     else if (typeof rawOff === 'number' && Number.isSafeInteger(rawOff)) off = BigInt(rawOff);
     else if (typeof loc.key === 'string') {
-      const m = /([+-]?\d+)$/.exec(loc.key);
+      const k = loc.key;
+      const m = /^stack:[^:]+:c(-?\d+):s\d+$/.exec(k)
+        || /^stack:[^:]+:e\d+:(-?\d+):s\d+$/.exec(k)
+        || /^stack:[^:+-]+([+-]\d+):s\d+$/.exec(k)
+        || /^stack:[^:]+:(-?\d+):s\d+$/.exec(k)
+        || /^stack:(-?\d+)(?::s\d+)?$/.exec(k)
+        || /^\[[^,\]]+,\s*#?(-?\d+)\]:s\d+$/.exec(k);
       if (m) off = BigInt(m[1]);
     }
     if (off == null) return null;
-    const base = loc.base?.reg ?? (typeof loc.key === 'string' ? loc.key.split(/[+-]/)[0] : null);
+    const keyBase = typeof loc.key === 'string'
+      ? (/^stack:([^:+-]+)(?:[:+-])/.exec(loc.key)?.[1] ?? /^\[([^,\]]+),/.exec(loc.key)?.[1]?.trim() ?? loc.key.split(/[+-]/)[0])
+      : null;
+    const base = loc.base?.reg ?? loc.baseReg ?? keyBase;
     return { base, start: off, end: off + BigInt(sz) };
   };
   const targetRange = parseStackRange(load.loc);

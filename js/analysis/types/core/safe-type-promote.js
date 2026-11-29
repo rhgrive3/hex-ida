@@ -338,6 +338,12 @@ export function promoteStructMemberSafe(notesStructs, structKey, memberSpec, opt
       conflicts,
     };
   } else if (resolution === 'replace_overlapping') {
+    const allowSameLevelUpdate = incomingConf === TYPE_CONFIDENCE.USER_PINNED && allowOverwritePinned;
+    for (const c of conflicts) {
+      if (!canPromoteType(c.confidence, incomingConf, { allowSameLevelUpdate })) {
+        return { ok: false, reason: 'lower_confidence', conflicts };
+      }
+    }
     const conflictSet = new Set(conflicts);
     nextMembers = currentMembers.filter((m) => !conflictSet.has(m));
     nextMembers.push(newMember);
@@ -352,6 +358,10 @@ export function promoteStructMemberSafe(notesStructs, structKey, memberSpec, opt
         reason: 'cannot_split_non_enclosing',
         conflicts,
       };
+    }
+    const allowSameLevelUpdate = incomingConf === TYPE_CONFIDENCE.USER_PINNED && allowOverwritePinned;
+    if (!canPromoteType(conflicts[0].confidence, incomingConf, { allowSameLevelUpdate })) {
+      return { ok: false, reason: 'lower_confidence', conflicts };
     }
     const container = conflicts[0];
     const cStart = container.offset;

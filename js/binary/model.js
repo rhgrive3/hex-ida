@@ -945,8 +945,26 @@ export class BinaryImage {
       this._mappingLookups.sectionsLen = Array.isArray(this.sections) ? this.sections.length : 0;
       this._mappingLookups.segmentsLen = Array.isArray(this.segments) ? this.segments.length : 0;
     }
-    const { items, starts } = this._mappingLookups.virtual;
+    const { items, starts, runs } = this._mappingLookups.virtual;
     const end = owner.address + owner.size;
+    if (runs && runs.starts.length) {
+      const runStarts = runs.starts;
+      const runOwners = runs.owners;
+      let lo = 0;
+      let hi = runStarts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (runStarts[mid] <= current) lo = mid + 1;
+        else hi = mid;
+      }
+      while (lo < runStarts.length && runStarts[lo] < end && runOwners[lo] === owner) lo++;
+      if (lo < runStarts.length && runStarts[lo] < end) return runStarts[lo];
+      return null;
+    }
+    let ownerOrder = Infinity;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].mapping === owner) { ownerOrder = items[i].order; break; }
+    }
     let lo = 0;
     let hi = starts.length;
     while (lo < hi) {
@@ -957,7 +975,9 @@ export class BinaryImage {
     for (let i = lo; i < items.length; i++) {
       const item = items[i];
       if (item.start >= end) break;
-      if (item.mapping !== owner && item.size < owner.size) return item.start;
+      if (item.mapping !== owner && (item.size < owner.size || (item.size === owner.size && item.order < ownerOrder))) {
+        return item.start;
+      }
     }
     return null;
   }
@@ -1148,7 +1168,9 @@ export class BinaryImage {
     return out;
   }
 
-  async readVirtualAsync(address, size) {
+  async readVirtualAsync(address, size, options = {}) {
+    const signal = options?.signal || null;
+    throwIfSignalAborted(signal);
     const resident = this.readVirtual(address, size);
     if (resident) return resident;
     if (!this.source) return null;
@@ -1163,14 +1185,17 @@ export class BinaryImage {
       : null;
     let cursor = 0;
     for (const chunk of plan) {
+      throwIfSignalAborted(signal);
       const length = Number(chunk.length);
       if (chunk.kind === 'zero') { cursor += length; continue; }
       if (chunk.offset < 0n || chunk.offset > this.fileSize || chunk.length > this.fileSize - chunk.offset) return null;
       let done = 0n;
       while (done < chunk.length) {
+        throwIfSignalAborted(signal);
         const remaining = chunk.length - done;
         const take = sourceReadLimit == null ? remaining : minBigInt(remaining, sourceReadLimit);
-        const bytes = await this.source.readExactly(chunk.offset + done, take);
+        const bytes = await this.source.readExactly(chunk.offset + done, take, { signal });
+        throwIfSignalAborted(signal);
         const expected = Number(take);
         if (!bytes || bytes.length !== expected) return null;
         out.set(bytes, cursor);

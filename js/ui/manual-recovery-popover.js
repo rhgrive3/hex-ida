@@ -12,6 +12,8 @@
  * construction (`textContent` only, never `innerHTML`).
  */
 
+import { pick } from '../i18n.js';
+
 export const MANUAL_SEG_KINDS = Object.freeze({
   UNDEF: 0,
   CODE: 1,
@@ -584,6 +586,8 @@ export function createManualRecoveryPopoverController(options = {}) {
   }
 
   function loadState(snapshot = {}) {
+    undoStack.length = 0;
+    redoStack.length = 0;
     state = {
       ...state,
       manualSegments: Array.isArray(snapshot.manualSegments) ? snapshot.manualSegments.map((x) => ({ ...x })) : [],
@@ -646,22 +650,29 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   const root = el('div', 'hex-popover hex-manual-recovery-popover');
   root.setAttribute('role', 'dialog');
   root.setAttribute('data-popover', 'manual-recovery');
-  root.setAttribute('aria-label', 'Manual Recovery Overrides');
+  root.setAttribute('aria-label', pick('手動復元の上書き設定', 'Manual Recovery Overrides'));
 
   const header = el('div', 'hex-popover-header');
-  header.appendChild(el('span', 'hex-popover-title', 'Manual Recovery (Authority L0)'));
+  header.appendChild(el('span', 'hex-popover-title', pick('手動復元 (Authority L0)', 'Manual Recovery (Authority L0)')));
   const closeBtn = el('button', 'hex-popover-close', '×');
   closeBtn.type = 'button';
-  closeBtn.addEventListener('click', () => controller.close(), { signal });
+  closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
+  let destroyed = false;
+  let destroy = () => {};
+  closeBtn.addEventListener('click', () => {
+    controller.close();
+    destroy();
+    if (typeof options.onClose === 'function') options.onClose();
+  }, { signal });
   header.appendChild(closeBtn);
 
   const tabBar = el('div', 'hex-recovery-tabs');
   const tabLabels = {
-    segment: 'Segments (C/D/U)',
-    chunk: 'Func Chunks',
-    abi: 'Custom ABI',
-    stack: 'Stack Slots',
-    shifted: 'Shifted Ptrs',
+    segment: pick('セグメント (C/D/U)', 'Segments (C/D/U)'),
+    chunk: pick('関数チャンク', 'Func Chunks'),
+    abi: pick('カスタム ABI', 'Custom ABI'),
+    stack: pick('スタックスロット', 'Stack Slots'),
+    shifted: pick('シフトポインタ', 'Shifted Ptrs'),
   };
   const tabBtns = new Map();
   for (const tab of RECOVERY_TABS) {
@@ -680,10 +691,10 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   listEl.setAttribute('data-role', 'entry-list');
 
   const footer = el('div', 'hex-popover-actions');
-  const undoBtn = el('button', 'hex-btn-undo', 'Undo');
+  const undoBtn = el('button', 'hex-btn-undo', pick('元に戻す', 'Undo'));
   undoBtn.type = 'button';
   undoBtn.addEventListener('click', () => controller.undo(), { signal });
-  const redoBtn = el('button', 'hex-btn-redo', 'Redo');
+  const redoBtn = el('button', 'hex-btn-redo', pick('やり直し', 'Redo'));
   redoBtn.type = 'button';
   redoBtn.addEventListener('click', () => controller.redo(), { signal });
   footer.appendChild(undoBtn);
@@ -730,13 +741,24 @@ export function renderManualRecoveryPopover(controller, options = {}) {
 
   sync(controller.getState());
   const unsubscribe = controller.subscribe(sync);
+  if (
+    options.container
+    && typeof options.container.appendChild === 'function'
+    && !root.isConnected
+    && root.parentNode !== options.container
+  ) {
+    options.container.appendChild(root);
+  }
+  destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    unsubscribe();
+    ac.abort();
+    root.remove?.();
+  };
   return {
     element: root,
-    destroy: () => {
-      unsubscribe();
-      ac.abort();
-      root.remove?.();
-    },
+    destroy,
     sync: () => sync(controller.getState()),
   };
 }

@@ -18,7 +18,7 @@ const ARM64_BTYPE_PRODUCERS = new Set(['br','braa','brab','braaz','brabz','blr',
 // SCTLR_ELx.BT policy, and an incompatible branch target must fault before
 // the pointer authentication executes. They are landing instructions even
 // though their mnemonic is not literally `bti`.
-export const ARM64_IMPLICIT_BTI_LANDING_MNEMONICS = new Set(['paciasp', 'pacibsp']);
+export const ARM64_IMPLICIT_BTI_LANDING_MNEMONICS = new Set(['paciasp', 'pacibsp', 'paciasppc', 'pacibsppc']);
 const IMPLICIT_LANDING_PAD_KIND = 'implicit-cj';
 
 function mnemonicOf(instruction) {

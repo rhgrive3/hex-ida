@@ -372,7 +372,7 @@ export function createSymbolicEvidence({
         canonicalOwn(
           normalizedWitness,
           key,
-          typeof value === 'bigint' ? `0x${value.toString(16)}` : canonicalize(value)
+          canonicalize(value)
         );
       }
     } else if (typeof witnessModel === 'object') {

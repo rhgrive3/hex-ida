@@ -345,7 +345,9 @@ class TieredSolverSession extends SolverSession {
     catch (error) { return resultFor(this.backend, null, SOLVER_STATUS.INVALID_QUERY,
       `query-snapshot-failed:${error?.message || 'uncloneable-query'}`); }
     const snapshotRoute = classifyTieredQuery(querySnapshot, limits);
-    if (!snapshotRoute.supported || querySnapshot.queryHash !== query.queryHash) {
+    const expectedHash = route.validation?.recomputedHash ?? null;
+    const snapshotHash = snapshotRoute.validation?.recomputedHash ?? null;
+    if (!snapshotRoute.supported || !expectedHash || snapshotHash !== expectedHash || querySnapshot.queryHash !== expectedHash) {
       return resultFor(this.backend, null, SOLVER_STATUS.INVALID_QUERY, 'query-snapshot-identity-mismatch');
     }
     const candidates = [

@@ -226,7 +226,7 @@ export function constantComparisons(model, opts) {
   if (!ir) return legacyConstantComparisons(model);
 
   let proven = [];
-  try { proven = findIrConstantComparisons(model, opts); } catch { return []; }
+  try { proven = findIrConstantComparisons(model, opts, ir); } catch { return []; }
   if (canUseCache) {
     constantComparisonCache.set(model, proven.slice());
   }

@@ -176,7 +176,11 @@ function createAuthorizationDeadline(timeoutMs, externalSignal = null) {
     get expired() { return expired; },
     get aborted() { return failure != null; },
     assertActive() { if (failure) throw failure; },
-    race(value) { return Promise.race([Promise.resolve(value), timeout]); },
+    race(value) {
+      const pending = Promise.resolve(value);
+      pending.catch(() => {});
+      return Promise.race([pending, timeout]);
+    },
     cancel() {
       clearTimeout(timer);
       if (externalSignal && onExternalAbort) {
@@ -188,8 +192,10 @@ function createAuthorizationDeadline(timeoutMs, externalSignal = null) {
 
 async function boundedFetch(transport, init, deadline) {
   const requestInit = deadline?.signal ? { ...init, signal: deadline.signal } : init;
+  const pending = Promise.resolve(transport.fetchImpl(transport.endpoint, requestInit));
+  pending.catch(() => {});
   return await Promise.race([
-    Promise.resolve(transport.fetchImpl(transport.endpoint, requestInit)),
+    pending,
     deadline.timeout,
   ]);
 }

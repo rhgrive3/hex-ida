@@ -1,6 +1,8 @@
 import http from "node:http";
 import https from "node:https";
 import { Readable } from "node:stream";
+import { loadConfig } from "../core/config.mjs";
+import { createDecisionCache } from "../core/decision-cache.mjs";
 import { createPipeline } from "../core/pipeline.mjs";
 
 /**
@@ -55,6 +57,51 @@ function hopByHopHeaders(headers) {
 }
 
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 120_000;
+const DEFAULT_PROXY_LOCK_WAIT_MS = 150;
+const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+
+function isLoopbackHostHeader(value) {
+  return typeof value === "string" && LOOPBACK_HOST_RE.test(value.trim());
+}
+
+function isAllowedOriginHeader(value) {
+  if (value === undefined) return true;
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === "null") return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return LOOPBACK_HOST_RE.test(parsed.host);
+  } catch {
+    return false;
+  }
+}
+
+function isCrossSiteRequest(req) {
+  const secFetchSite = req.headers?.["sec-fetch-site"];
+  if (typeof secFetchSite !== "string") return false;
+  return secFetchSite.split(",").some((token) => token.trim().toLowerCase() === "cross-site");
+}
+
+function resolveUpstreamTimeoutMs(options = {}) {
+  const raw = options.upstreamTimeoutMs ?? process.env.JEV_PROXY_UPSTREAM_TIMEOUT_MS ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error("jev-prune proxy upstream timeout must be a positive integer");
+  }
+  return value;
+}
+
+function resolveProxyLockWaitMs(options = {}) {
+  const raw = options.cacheLockTimeoutMs ?? options.maxWaitMs ?? DEFAULT_PROXY_LOCK_WAIT_MS;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error("jev-prune proxy cache lock wait must be a positive integer");
+  }
+  return value;
+}
 
 function resolveMaxBodyBytes(options = {}) {
   const raw = options.maxBodyBytes ?? process.env.JEV_PROXY_MAX_BODY_BYTES ?? DEFAULT_MAX_BODY_BYTES;
@@ -288,18 +335,45 @@ function applyToChat(body, extracted, plan) {
 }
 
 export function createPruningProxy(options = {}) {
-  const pipeline = options.pipeline || createPipeline();
+  const proxyLockWaitMs = resolveProxyLockWaitMs(options);
+  let pipeline = options.pipeline;
+  if (!pipeline) {
+    const defaultConfig = loadConfig();
+    const defaultCache = createDecisionCache({
+      path: defaultConfig.cachePath,
+      policyVersion: defaultConfig.policyVersion,
+      lockTimeoutMs: proxyLockWaitMs,
+    });
+    pipeline = createPipeline({ config: defaultConfig, cache: defaultCache });
+  }
   const config = pipeline.config;
   const upstream = options.upstream || process.env.JEV_PROXY_UPSTREAM || "https://api.openai.com";
   const upstreamUrl = new URL(upstream);
   const maxBodyBytes = resolveMaxBodyBytes(options);
+  const upstreamTimeoutMs = resolveUpstreamTimeoutMs(options);
+
+  function saveProxyState() {
+    let cacheResult;
+    if (pipeline.cache && typeof pipeline.cache.save === "function") {
+      cacheResult = pipeline.cache.save({ maxWaitMs: proxyLockWaitMs });
+      if (pipeline.metrics && typeof pipeline.metrics.save === "function") {
+        pipeline.metrics.save();
+      }
+    } else {
+      cacheResult = pipeline.saveState();
+    }
+    if (cacheResult && cacheResult.saved === false && cacheResult.error) {
+      process.stderr.write(`[jev-prune] proxy cache save failed: ${cacheResult.error}\n`);
+    }
+    return cacheResult;
+  }
 
   function isPrunableJsonRequest(req) {
     if (req.method !== "POST") return false;
     const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
     if (encoding && encoding !== "identity") return false;
     const contentType = String(req.headers["content-type"] || "").trim().toLowerCase();
-    if (!contentType) return true;
+    if (!contentType) return false;
     const mediaType = contentType.split(";")[0].trim();
     return mediaType === "application/json" || mediaType.endsWith("+json");
   }
@@ -331,18 +405,18 @@ export function createPruningProxy(options = {}) {
       });
 
       if (config.background && plan.stats.cacheMisses > 0) {
-        void pipeline.prewarm(extracted.items, { scope: `proxy:${upstreamUrl.host}`, taskText: lastUserText(parsed) });
+        void pipeline.prewarm(extracted.items, { scope: `proxy:${upstreamUrl.host}`, taskText: lastUserText(parsed), mode: config.mode });
       }
 
       if (config.mode !== "active") {
-        pipeline.saveState();
+        saveProxyState();
         return rawBody;
       }
 
       const applied = extractChatMessages(parsed)
         ? applyToChat(parsed, extracted, plan)
         : applyToResponses(parsed, extracted, plan);
-      pipeline.saveState();
+      saveProxyState();
       if (!applied.changed) return rawBody;
       const serialized = JSON.stringify(parsed);
       return isBuffer ? Buffer.from(serialized, "utf8") : serialized;
@@ -352,6 +426,15 @@ export function createPruningProxy(options = {}) {
   }
 
   async function handle(req, res) {
+    if (!isLoopbackHostHeader(req.headers?.host)) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }).end("forbidden host");
+      return;
+    }
+    if (!isAllowedOriginHeader(req.headers?.origin) || isCrossSiteRequest(req)) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }).end("forbidden origin");
+      return;
+    }
+
     const requestTarget = typeof req.url === "string" ? req.url : "";
     if (!requestTarget.startsWith("/") || requestTarget.startsWith("//")) {
       res.writeHead(400, { "content-type": "text/plain; charset=utf-8" }).end("unsupported request target");
@@ -412,6 +495,12 @@ export function createPruningProxy(options = {}) {
 
     const transport = target.protocol === "http:" ? http : https;
     let activeUpstreamResponse = null;
+    let upstreamTimedOut = false;
+    const outgoingLength = Buffer.byteLength(outgoingBody);
+    const omitContentLength = outgoingLength === 0 && (req.method === "GET" || req.method === "HEAD");
+    const upstreamHeaders = omitContentLength
+      ? forwardedHeaders
+      : { ...forwardedHeaders, "content-length": outgoingLength };
 
     const upstreamRequest = transport.request(
       {
@@ -420,7 +509,7 @@ export function createPruningProxy(options = {}) {
         port: target.port || (target.protocol === "http:" ? 80 : 443),
         path: `${target.pathname}${target.search}`,
         method: req.method,
-        headers: { ...forwardedHeaders, "content-length": Buffer.byteLength(outgoingBody) },
+        headers: upstreamHeaders,
       },
       (upstreamResponse) => {
         activeUpstreamResponse = upstreamResponse;
@@ -451,7 +540,19 @@ export function createPruningProxy(options = {}) {
       },
     );
 
+    upstreamRequest.setTimeout(upstreamTimeoutMs, () => {
+      upstreamTimedOut = true;
+      abortUpstream();
+      if (!res.headersSent) {
+        res.writeHead(504, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "jev-prune proxy upstream timeout" } }));
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    });
+
     upstreamRequest.on("error", (error) => {
+      if (upstreamTimedOut) return;
       // An unreachable upstream is reported as a normal upstream error; the
       // request itself was never blocked by pruning.
       if (!res.headersSent) {
@@ -488,7 +589,13 @@ export function createPruningProxy(options = {}) {
         }
       });
     });
-    return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
+    return new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, host, () => {
+        server.off("error", reject);
+        resolve(server);
+      });
+    });
   }
 
   return { listen, handle, pruneRequestBody, pipeline };

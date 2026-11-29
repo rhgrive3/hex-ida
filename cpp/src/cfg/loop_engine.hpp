@@ -113,4 +113,14 @@ uint32_t hex_loop_get_ptr(uint32_t field_id);
 }
 #endif
 
+#ifdef __cplusplus
+namespace hex {
+namespace loop {
+
+void bind_global_arena(hex::Arena* arena);
+
+}  // namespace loop
+}  // namespace hex
+#endif
+
 #endif  // HEX_LOOP_ENGINE_HPP

@@ -223,9 +223,13 @@ export class HexDbWorkerHost {
 
       case 'open': {
         this._clearEvictor();
+        this._converger._store = null;
         if (this._backend) {
-          await this._backend.close();
-          this._backend = null;
+          try {
+            await this._backend.close();
+          } finally {
+            this._backend = null;
+          }
         }
         const res = await this._selectAndOpenBackend(params);
         await this._syncMemoryAccounting();
@@ -289,6 +293,7 @@ export class HexDbWorkerHost {
           }
         } finally {
           this._backend = null;
+          this._converger._store = null;
           this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
         }
         return { closed: true };
@@ -419,6 +424,7 @@ export class HexDbWorkerHost {
       }
     } finally {
       this._backend = null;
+      this._converger._store = null;
       this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
     }
     this._inFlightIds.clear();

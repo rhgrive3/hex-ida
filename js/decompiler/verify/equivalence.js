@@ -50,7 +50,9 @@ export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = n
       } else if (n.name === 'bit_extract' && args.length >= 3) {
         if (args[1] < 0n || args[1] > MAX_BIT_EXTRACT_SHIFT || args[2] < 0n || args[2] > MAX_BIT_EXTRACT_SHIFT) { result = null; break; }
         const lsb = args[1], width = Number(args[2]);
-        result = u(args[0] >> lsb, width);
+        if (width === 0) result = 0n;
+        else if (width > 128) result = null;
+        else result = u(u(args[0] >> lsb, width), bits);
       } else if (n.name === 'madd' && args.length >= 3) {
         result = u(args[0] * args[1] + args[2], bits);
       } else if (n.name === 'msub' && args.length >= 3) {

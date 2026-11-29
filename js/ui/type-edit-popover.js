@@ -7,6 +7,8 @@
  * controller API.
  */
 
+import { pick } from '../i18n.js';
+
 export const DEFAULT_UNDO_LIMIT = 50;
 export const MAX_SLOT_VALUE_LEN = 80;
 export const DEFAULT_DEBOUNCE_MS = 80;
@@ -687,25 +689,29 @@ export function renderTypeEditPopover(controller, options = {}) {
   const root = el('div', 'hex-popover hex-type-edit-popover');
   root.setAttribute('role', 'dialog');
   root.setAttribute('data-popover', 'type-edit');
-  root.setAttribute('aria-label', 'Edit C Type');
+  root.setAttribute('aria-label', pick('Cの型を編集', 'Edit C Type'));
 
   const header = el('div', 'hex-popover-header');
-  const titleEl = el('span', 'hex-popover-title', 'Edit Type (Y)');
+  const titleEl = el('span', 'hex-popover-title', pick('型を編集 (Y)', 'Edit Type (Y)'));
   const targetBadge = el('code', 'hex-popover-target-badge', '');
   const closeBtn = el('button', 'hex-popover-close', '×');
   closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', 'Close');
+  closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
+  let destroyed = false;
+  let destroy = () => {};
   closeBtn.addEventListener('click', () => {
     if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
     pendingDraft = null;
     controller.close();
+    destroy();
+    if (typeof options.onClose === 'function') options.onClose();
   }, { signal });
   header.appendChild(titleEl);
   header.appendChild(targetBadge);
   header.appendChild(closeBtn);
 
   const form = el('div', 'hex-popover-body');
-  const inputLabel = el('label', 'hex-popover-label', 'C Type / Prototype');
+  const inputLabel = el('label', 'hex-popover-label', pick('Cの型 / プロトタイプ', 'C Type / Prototype'));
   const input = el('input', 'hex-type-edit-input');
   input.type = 'text';
   input.setAttribute('data-field', 'type-input');
@@ -734,7 +740,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     flushDebouncedDraft();
     controller.togglePinned(Boolean(pinCheckbox.checked));
   }, { signal });
-  const pinLabelText = el('span', 'hex-pin-label', 'USER_PINNED (lock against auto-propagation)');
+  const pinLabelText = el('span', 'hex-pin-label', pick('USER_PINNED（自動伝播で上書きしない）', 'USER_PINNED (lock against auto-propagation)'));
   pinRow.appendChild(pinCheckbox);
   pinRow.appendChild(pinLabelText);
 
@@ -745,7 +751,7 @@ export function renderTypeEditPopover(controller, options = {}) {
   diffEl.setAttribute('data-role', 'diff-preview');
 
   const actions = el('div', 'hex-popover-actions');
-  const undoBtn = el('button', 'hex-btn-undo', 'Undo');
+  const undoBtn = el('button', 'hex-btn-undo', pick('元に戻す', 'Undo'));
   undoBtn.type = 'button';
   undoBtn.addEventListener('click', () => {
     if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
@@ -753,7 +759,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     controller.undo();
   }, { signal });
 
-  const redoBtn = el('button', 'hex-btn-redo', 'Redo');
+  const redoBtn = el('button', 'hex-btn-redo', pick('やり直し', 'Redo'));
   redoBtn.type = 'button';
   redoBtn.addEventListener('click', () => {
     if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
@@ -761,7 +767,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     controller.redo();
   }, { signal });
 
-  const applyBtn = el('button', 'hex-btn-apply', 'Apply');
+  const applyBtn = el('button', 'hex-btn-apply', pick('適用', 'Apply'));
   applyBtn.type = 'button';
   applyBtn.addEventListener('click', () => {
     flushDebouncedDraft();
@@ -793,7 +799,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     pinCheckbox.checked = snap.pinned;
     if (snap.validation.valid) {
       statusEl.className = 'hex-validation-status is-valid';
-      statusEl.textContent = 'Valid C type syntax';
+      statusEl.textContent = pick('有効な C 型構文です', 'Valid C type syntax');
     } else {
       statusEl.className = 'hex-validation-status is-invalid';
       statusEl.textContent = snap.validation.errors.join('; ');
@@ -810,19 +816,30 @@ export function renderTypeEditPopover(controller, options = {}) {
 
   sync(controller.getState());
   const unsubscribe = controller.subscribe(sync);
+  if (
+    options.container
+    && typeof options.container.appendChild === 'function'
+    && !root.isConnected
+    && root.parentNode !== options.container
+  ) {
+    options.container.appendChild(root);
+  }
+  destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    pendingDraft = null;
+    unsubscribe();
+    ac.abort();
+    root.remove?.();
+  };
 
   return {
     element: root,
-    destroy: () => {
-      if (debounceTimer !== null) {
-        clearTimeout(debounceTimer);
-        debounceTimer = null;
-      }
-      pendingDraft = null;
-      unsubscribe();
-      ac.abort();
-      root.remove?.();
-    },
+    destroy,
     flushDebouncedDraft,
     sync: () => sync(controller.getState()),
   };

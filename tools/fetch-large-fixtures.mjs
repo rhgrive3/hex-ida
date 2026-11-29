@@ -44,6 +44,10 @@ async function fetchFixture(name, fixture) {
     transform(chunk, controller) {
       const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
       received += bytes.byteLength;
+      if (received > fixture.size) {
+        controller.error(new Error(`${name}: size exceeded limit (${received} > ${fixture.size})`));
+        return;
+      }
       hash.update(bytes);
       controller.enqueue(bytes);
     },

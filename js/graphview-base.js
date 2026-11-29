@@ -309,6 +309,11 @@ function attachPanZoom(wrap, svg, layout) {
   const release = (e) => {
     points.delete(e.pointerId);
     if (points.size < 2) pinch = 0;
+    if (points.size === 1) {
+      const [[remainingId, pt]] = points.entries();
+      last = { x: pt.x, y: pt.y, moved: true, pointerId: remainingId };
+      return;
+    }
     if (!points.size) {
       wrap.classList.remove('dragging');
       suppressClick = !!(last && last.moved) || multiTouchGesture;
@@ -441,7 +446,7 @@ export function cfgGraph(model, opts) {
       lines,
       kind: b.isLoopHeader ? 'loop' : (b.index === 0 ? 'entry' : ''),
       addr,
-      onTap: o.onNode ? () => o.onNode(b, addr) : null,
+      onTap: o.onNode && addr != null ? () => o.onNode(b, addr) : null,
     };
   });
 

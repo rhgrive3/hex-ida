@@ -8,7 +8,7 @@
  */
 
 const MAX_RPC_TOTAL = 1000;
-const MAX_RPC_CONCURRENT = 8;
+const MAX_RPC_CONCURRENT = 16;
 const MAX_RPC_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_RPC_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_SANDBOX_OUTPUT_MESSAGES = 256;
@@ -634,8 +634,11 @@ const FRAME = `<!doctype html><meta charset="utf-8">
       const source = workerProgram(m.source, m.mode, m.index, m.expectedDefinition);
       const blob = new Blob([source], { type: 'text/javascript' });
       const url = URL.createObjectURL(blob);
-      worker = new Worker(url);
-      URL.revokeObjectURL(url);
+      try {
+        worker = new Worker(url);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
     } catch (err) {
       port.postMessage({ t: 'error', error: '安全な実行用Workerを作れませんでした: ' + ((err && err.message) || err) });
       return;
@@ -1099,8 +1102,7 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
       if (!document.body) throw new Error('document.body is unavailable');
       document.body.append(frame);
     } catch (err) {
-      cleanup();
-      reject(err);
+      finish({ error: (err && err.message) || String(err) });
     }
   });
 }

@@ -46,7 +46,8 @@ uint32_t hex_scan_arm64_rmw_fields(
     uint32_t code_len,
     uint8_t* out_ptr,
     uint32_t max_out) {
-  if (code_ptr == nullptr || out_ptr == nullptr || code_len < 4u || max_out == 0u) {
+  if (code_ptr == nullptr || out_ptr == nullptr || code_len < 4u || max_out == 0u ||
+      (reinterpret_cast<uintptr_t>(out_ptr) & 3u) != 0u) {
     return 0u;
   }
 

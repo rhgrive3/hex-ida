@@ -1,6 +1,7 @@
 import { createOriginSet } from '../../core/identity/origin.js';
 import { createVMOperationId } from '../shared/identity.js';
-import { createVMEffectBundle, createVMEffectFunction } from '../shared/vm-effects.js';
+import { createVMEffectBudgetTracker, createVMEffectBundle, createVMEffectFunction } from '../shared/vm-effects.js';
+import { cilStackValueWidth } from './stack-width.js';
 import {
   createCilCallSignatureResolver,
   createCilCallStackEffect,
@@ -62,15 +63,53 @@ function canonicalizeBundleIds(methodId, bundles, options) {
   });
 }
 
+const MANAGED_FLOAT_PRIMITIVE_BITS = Object.freeze({ r4:32, r8:64 });
+function managedFloatWidth(value) {
+  if (!value || typeof value !== 'object') return null;
+  if (value.stackType === 'float') return MANAGED_FLOAT_PRIMITIVE_BITS[value.primitive] ?? null;
+  if (value.type?.kind === 'float' && Number.isSafeInteger(value.type.widthBits)) return value.type.widthBits;
+  return null;
+}
+function managedValueIsIntegral(value) {
+  if (cilStackValueWidth(value) == null) return false;
+  if (value.isNull === true || value.stringToken != null || value.stringRef != null) return false;
+  if (value.pointee != null || value.typeToken != null || value.valueType != null || value.referenceKind != null) return false;
+  if (value.floating === true || value.type?.kind === 'float') return false;
+  if (value.stackType != null) return value.stackType === 'int32' || value.stackType === 'int64';
+  return value.constant != null && (typeof value.constant === 'bigint' || Number.isSafeInteger(Number(value.constant)));
+}
+function advanceStackRunForBundle(run, bundle, nativePointerBits) {
+  const consumed = bundle?.consumedValues || [];
+  const produced = bundle?.producedValues || [];
+  const hasCall = (bundle?.callEffects || []).length > 0;
+  const hasControl = (bundle?.controlEffects || []).length > 0;
+  if (hasCall || hasControl || consumed.length > run.pushWidthRun.length) {
+    return { pushWidthRun: [], pushIntegerRun: [], pushFloatRun: [] };
+  }
+  const pushWidthRun = run.pushWidthRun.slice(0, run.pushWidthRun.length - consumed.length);
+  const pushIntegerRun = run.pushIntegerRun.slice(0, run.pushIntegerRun.length - consumed.length);
+  const pushFloatRun = run.pushFloatRun.slice(0, run.pushFloatRun.length - consumed.length);
+  for (const raw of produced) {
+    const value = attachNativeWidth(raw, nativePointerBits);
+    pushWidthRun.push(cilStackValueWidth(value));
+    pushIntegerRun.push(managedValueIsIntegral(value));
+    pushFloatRun.push(managedFloatWidth(value));
+  }
+  return { pushWidthRun, pushIntegerRun, pushFloatRun };
+}
+
 function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuthority, nativePointerBits) {
   const originalBody = cilImage?.methodBodies?.[bodyIndex];
   if (!originalBody) return liftCilMethodCore(bodyIndex, cilImage, options, methodAuthority);
   const bytecode = originalBody.bytecode;
   const codeBase = originalBody.codeOffset ?? originalBody.headerOffset;
+  const sharedBudget = createVMEffectBudgetTracker(options);
+  let stackRun = { pushWidthRun: [], pushIntegerRun: [], pushFloatRun: [] };
   let baseOffset = 0;
   const merged = [];
   let template = null;
   while (baseOffset < bytecode.length) {
+    sharedBudget.checkpoint();
     const segmentBody = baseOffset === 0 ? originalBody : {
       ...originalBody,
       bytecode:bytecode.subarray(baseOffset),
@@ -81,7 +120,13 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
     const bodies = cilImage.methodBodies.slice();
     bodies[bodyIndex] = segmentBody;
     const segmentImage = baseOffset === 0 ? cilImage : { ...cilImage, methodBodies:bodies };
-    const segment = liftCilMethodCore(bodyIndex, segmentImage, options, methodAuthority);
+    const segmentState = {
+      budget: sharedBudget,
+      pushWidthRun: stackRun.pushWidthRun,
+      pushIntegerRun: stackRun.pushIntegerRun,
+      pushFloatRun: stackRun.pushFloatRun,
+    };
+    const segment = liftCilMethodCore(bodyIndex, segmentImage, options, methodAuthority, segmentState);
     template ||= segment;
     const shifted = segment.bundles.map((bundle) => shiftBundle(bundle, baseOffset));
     const last = shifted.at(-1);
@@ -137,6 +182,9 @@ function liftCilMethodWithManagedFamily(bodyIndex, cilImage, options, methodAuth
           completeness: liftedBundle.completeness === 'unknown' ? 'unknown' : 'partial',
         };
       }
+      sharedBudget.chargeValues((liftedBundle.consumedValues?.length || 0) + (liftedBundle.producedValues?.length || 0));
+      const preRun = segmentState.preUnsupportedStackRun || { pushWidthRun: [], pushIntegerRun: [], pushFloatRun: [] };
+      stackRun = advanceStackRunForBundle(preRun, liftedBundle, nativePointerBits);
       merged.push(liftedBundle);
       baseOffset = lifted.end;
       continue;

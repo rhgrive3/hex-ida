@@ -8,21 +8,32 @@ const u16 = (b, at) => b[at] | b[at + 1] << 8;
 const u32 = (b, at = 0) => (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0;
 const rel = (at, raw) => raw ? at + BigInt(raw | 0) : null;
 const bounded = value => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? Math.min(value, 256) : 128;
+function abortReason(signal) {
+  if (signal?.reason !== undefined) return signal.reason;
+  const error = new Error('Swift metadata parsing was aborted');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
+}
 async function bytes(read, at, length, signal) {
-  if (signal?.aborted) throw signal.reason;
+  if (signal?.aborted) throw abortReason(signal);
   if (at < 0n || at + BigInt(length) > (1n << 64n)) return null;
   try {
     const result = await read(at, length);
-    if (signal?.aborted) throw signal.reason;
+    if (signal?.aborted) throw abortReason(signal);
     return result?.length >= length ? result.subarray(0, length) : null;
-  } catch (error) { if (signal?.aborted) throw error; return null; }
+  } catch (error) {
+    if (signal?.aborted) throw abortReason(signal);
+    if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+    return null;
+  }
 }
 async function encoding(read, at, options) {
-  if (options.signal?.aborted) throw options.signal.reason;
+  if (options.signal?.aborted) throw abortReason(options.signal);
   if (at == null) return null;
   if (at < 0n || at >= (1n << 64n)) return { address: at, complete: false, reason: 'relative-reference-out-of-range' };
   const value = await options.readMangledName(read, at, { ...options, maxBytes: 512, compilerMetadata: true });
-  if (options.signal?.aborted) throw options.signal.reason;
+  if (options.signal?.aborted) throw abortReason(options.signal);
   return { address: at, ...value };
 }
 

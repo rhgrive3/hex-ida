@@ -33,7 +33,7 @@ async function cstring(read, addr, max = MAX_NAME) {
 // entries are all `sizeof(void*)` words, so a known architecture must never be
 // silently parsed with the LP64 default (#8309).
 const SWIFT_ARCH_POINTER_BYTES = new Map([
-  ['arm64', 8], ['arm64e', 8], ['x86_64', 8], ['ppc64', 8],
+  ['arm64', 8], ['arm64e', 8], ['x86_64', 8], ['x86_64h', 8], ['ppc64', 8],
   ['arm64_32', 4], ['arm', 4], ['armv6', 4], ['armv7', 4], ['armv7s', 4], ['armv7k', 4],
   ['x86', 4], ['i386', 4], ['ppc', 4],
 ]);
@@ -610,10 +610,13 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
     if(type.generic!==true)continue;
     if(genericRemaining<=0){genericContextsComplete=false;continue;}
     let context=null;
-    try{context=await parseSwiftGenericContext(get,type,{...opts,budget:genericRemaining,readMangledName:readSwiftMangledName});}catch(error){if(isCancellationError(error))throw error;context=null;}
+    try{context=await parseSwiftGenericContext(get,type,{...opts,budget:genericRemaining,readMangledName:readSwiftMangledName});}catch(error){if(signal?.aborted)return null;if(isCancellationError(error))throw error;context=null;}
+    if(signal?.aborted)return null;
     if(context){genericContexts.push(context);type.genericContext=context;genericRemaining-=1+context.parameters.length+context.requirements.length;if(!context.complete)genericContextsComplete=false;}else{genericContextsComplete=false;}
   }
-  const captures=await parseSwiftCaptureSection(get,sectionRange(sections,['__swift5_capture']),{...opts,readMangledName:readSwiftMangledName});
+  let captures;
+  try{captures=await parseSwiftCaptureSection(get,sectionRange(sections,['__swift5_capture']),{...opts,readMangledName:readSwiftMangledName});}catch(error){if(signal?.aborted)return null;if(isCancellationError(error))throw error;captures={descriptors:[],completeness:{present:true,complete:false,parsed:0,scannedBytes:0,reason:'capture-section-parse-error'}};}
+  if(signal?.aborted)return null;
   for(const p of protocols){
     if(signal?.aborted)return null;
     const scan=await parseSwiftProtocolRequirements(get,p,Math.min(budget,4096),parseNested);

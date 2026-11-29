@@ -182,14 +182,22 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Verify exact Stage 2 product
         shell: bash
+        env:
+          INPUT_EXPECT_SHA: ${{ inputs.expect_sha }}
+          INPUT_FINAL: ${{ inputs.final }}
+          INPUT_PHYSICAL_EVIDENCE_PATH: ${{ inputs.physical_evidence_path }}
+          INPUT_PROFILE_EVIDENCE_PATH: ${{ inputs.profile_evidence_path }}
+          INPUT_EXPECT_MAIN_SHA: ${{ inputs.expect_main_sha }}
+          INPUT_RELEASE_BLOCKING_ISSUE_COUNT: ${{ inputs.release_blocking_issue_count }}
+          INPUT_BUILD_IDENTITY: ${{ inputs.build_identity }}
         run: |
-          args=(--expect-sha "${{ inputs.expect_sha }}" --full)
-          if [[ "${{ inputs.final }}" == "true" ]]; then
+          args=(--expect-sha "$INPUT_EXPECT_SHA" --full)
+          if [[ "$INPUT_FINAL" == "true" ]]; then
             args+=(--final
-              --physical-evidence "${{ inputs.physical_evidence_path }}"
-              --profile-evidence "${{ inputs.profile_evidence_path }}"
-              --expect-main-sha "${{ inputs.expect_main_sha }}"
-              --release-blocking-issue-count "${{ inputs.release_blocking_issue_count }}")
-            if [[ -n "${{ inputs.build_identity }}" ]]; then args+=(--build-identity "${{ inputs.build_identity }}"); fi
+              --physical-evidence "$INPUT_PHYSICAL_EVIDENCE_PATH"
+              --profile-evidence "$INPUT_PROFILE_EVIDENCE_PATH"
+              --expect-main-sha "$INPUT_EXPECT_MAIN_SHA"
+              --release-blocking-issue-count "$INPUT_RELEASE_BLOCKING_ISSUE_COUNT")
+            if [[ -n "$INPUT_BUILD_IDENTITY" ]]; then args+=(--build-identity "$INPUT_BUILD_IDENTITY"); fi
           fi
           node tools/validation/stage2/verify.mjs "${args[@]}"

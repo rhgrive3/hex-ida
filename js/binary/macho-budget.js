@@ -67,7 +67,7 @@ export function createMachOMetadataBudget(image, options = {}) {
   meta.limits = { ...limits }; meta.used = used;
   let nextTimeCheck = 1024;
   // Budget exhaustion is irreversible for this instance, unlike partial metadata.
-  let stopped = false;
+  let stopped = options.stopped === true;
   const stop = (reason) => { stopped = true; markMachOMetadataPartial(image, `budget:${reason}`); return false; };
   return {
     limits, used, signal,

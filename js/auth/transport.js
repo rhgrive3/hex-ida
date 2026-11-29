@@ -27,7 +27,10 @@ export function createAuthTransport({ apiOrigin, fetchRef = globalThis.fetch?.bi
   };
 }
 async function boundedResponseText(response, maxBytes, signal) {
-  if (Number(response.headers.get('content-length')) > maxBytes) throw new Error('HEX auth response too large.');
+  if (Number(response.headers.get('content-length')) > maxBytes) {
+    try { await response.body?.cancel?.(); } catch { /* best effort */ }
+    throw new Error('HEX auth response too large.');
+  }
   const reader = response.body?.getReader();
   if (!reader) return '';
   const abort = () => { void reader.cancel().catch(() => {}); };

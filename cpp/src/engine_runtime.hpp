@@ -20,9 +20,11 @@ extern "C" {
 #endif
 
 static const uint32_t HEX_ENGINE_ABI_VERSION = 0x00010000u;
-static const uint32_t HEX_ENGINE_IMAGE_ARENA_BYTES = 1536u * 1024u;
-static const uint32_t HEX_ENGINE_IR_ARENA_BYTES = 1024u * 1024u;
-static const uint32_t HEX_ENGINE_SCRATCH_ARENA_BYTES = 2048u * 1024u;
+static const uint32_t HEX_ENGINE_IMAGE_ARENA_BYTES = 1024u * 1024u;
+static const uint32_t HEX_ENGINE_IR_ARENA_BYTES = 768u * 1024u;
+static const uint32_t HEX_ENGINE_SCRATCH_ARENA_BYTES = 1536u * 1024u;
+static const uint32_t HEX_ENGINE_CFG_ARENA_BYTES = 512u * 1024u;
+static const uint32_t HEX_ENGINE_LOOP_ARENA_BYTES = 512u * 1024u;
 static const uint32_t HEX_ENGINE_MAX_DECOMP_WORDS = 8192u;
 
 typedef struct HexEngineArenaStats {

@@ -1,5 +1,5 @@
 import { Sheet, el, button, list, groupRow, tapRow } from "../../ui.js";
-import { t } from "../../i18n.js";
+import { t, lang } from "../../i18n.js";
 import { showWelcome } from "../../panels.js";
 
 export function showSettings(app) {
@@ -66,7 +66,7 @@ export function showSettings(app) {
   ul.append(groupRow(t("settings.group.lang")));
   for (const [key, label] of [["ja", t("settings.lang.ja")], ["en", t("settings.lang.en")]]) {
     ul.append(tapRow(label, {
-      right: (app.prefs.lang || "ja") === key ? "✓" : "",
+      right: lang() === key ? "✓" : "",
       onTap: () => { app.setLanguage(key); sheet.close(); showSettings(app); },
     }));
   }

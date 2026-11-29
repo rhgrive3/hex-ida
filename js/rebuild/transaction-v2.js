@@ -314,11 +314,12 @@ function preservationEvidenceValid(transaction, validation) {
     ? expected.section
     : expected?.kind === 'pe-timestamp'
       ? expected.field
-      : null;
-  // The format-safe adapter currently represents Mach-O's command target with
-  // a null impact section. Bind that representation as well: otherwise a
-  // caller can rebind transaction/validation identities while changing the
-  // claimed affected section and still inherit a preservation proof.
+      : expected?.kind === 'macho-min-version'
+        ? expected.command
+        : null;
+  // Bind every format-safe target's impact section (including Mach-O's
+  // command target) so a caller cannot rebind transaction/validation identities
+  // while changing the claimed affected section and still inherit a proof.
   const impactSections = transaction?.impact?.sections;
   const impactSectionMatches = expectedImpactSection == null
     ? Array.isArray(impactSections) && impactSections.length === 1 && impactSections[0] == null
@@ -422,7 +423,7 @@ function machoLayoutEvidenceValid(transaction, validation) {
     && evidence?.segment?.name === expected.segment
     && evidence?.segment?.fileOffset === expected.segmentFileOffset
     && evidence?.segment?.fileSize === expected.segmentFileSize
-    && evidence?.segment?.sectionCount === expected.outputSectionCount
+    && evidence?.segment?.sectionCount === (expected.segmentSectionCount ?? expected.outputSectionCount)
     && evidence?.section?.index === expected.sectionIndex
     && evidence?.section?.segment === expected.segment
     && evidence?.section?.name === expected.section
@@ -733,7 +734,7 @@ const impact = {
       for (const [key, expected] of Object.entries(expectedDiscovery)) {
         if (discoveryBinding.binding?.[key] !== expected) throw new TypeError(`rebuild-v2-discovery-${key}-mismatch`);
       }
-    } else if (input.discoveryRequired === true) {
+    } else if (discoveryRequested) {
       throw new TypeError('rebuild-v2-discovery-binding-required');
     }
     if (discoveryBinding != null) {
@@ -902,7 +903,8 @@ function relocationBindingsMatchMaterialization(transaction, materialized) {
     } catch {
       return false;
     }
-    if (sourceOffset == null || sourceOffset < 0n) continue;
+    if (sourceOffset == null) continue;
+    if (sourceOffset < 0n) return false;
     const sourceNumber = Number(sourceOffset);
     if (!Number.isSafeInteger(sourceNumber) || sourceNumber > materialized.sourceLength) return false;
     const mapped = mappedOutputOffset(materialized.mappings, sourceNumber);
@@ -1058,10 +1060,11 @@ async function executeExternal(name, fn, context) {
       if (contractFailure) return validatorResult(name, true, false, contractFailure, result);
     }
     if (result.ok === false) return validatorResult(name, true, false, result?.reason || 'validator-reported-failure', result);
-    if (result.status === 'failed' || result.status === 'invalid' || result.status === 'rejected') {
-      return validatorResult(name, true, false, result?.reason || `validator-status-${result.status}`, result);
+    const normalizedStatus = result.status == null ? null : String(result.status).trim().toLowerCase();
+    if (normalizedStatus !== null && normalizedStatus !== 'passed' && normalizedStatus !== 'valid') {
+      return validatorResult(name, true, false, result?.reason || `validator-status-${normalizedStatus || 'invalid'}`, result);
     }
-    if (result.ok !== true && result.status !== 'passed' && result.status !== 'valid') return validatorResult(name, true, false, result?.reason || 'validator-rejected', result || null);
+    if (result.ok !== true && normalizedStatus !== 'passed' && normalizedStatus !== 'valid') return validatorResult(name, true, false, result?.reason || 'validator-rejected', result || null);
     if (name === 'loader-reparse') {
       const contractFailure = loaderReparseResultFailure(result, context);
       if (contractFailure) return validatorResult(name, true, false, contractFailure, result);

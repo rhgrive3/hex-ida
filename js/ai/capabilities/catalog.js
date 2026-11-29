@@ -335,6 +335,10 @@ function runtimeAvailability(entry, runtimePlatform) {
   if (anyRequired && !anyRequired.some((capability) => adapterSupports(adapter, capability))) {
     return { ok: false, reason: `runtime-capability-unsupported:${entry.id}` };
   }
+  if (entry.id === 'runtime.memory-write'
+    && (adapter.compareAndWriteMemoryAtomic !== true || typeof adapter.compareAndWriteMemory !== 'function')) {
+    return { ok: false, reason: 'runtime-capability-unsupported:compareAndWriteMemoryAtomic' };
+  }
   return { ok: true };
 }
 

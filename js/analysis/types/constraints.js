@@ -387,7 +387,7 @@ function canonicalizeStructuralMembersInternal(members, seen) {
     } else if (right.offset != null) {
       return 1;
     }
-    return left.canonical.localeCompare(right.canonical);
+    return left.canonical < right.canonical ? -1 : left.canonical > right.canonical ? 1 : 0;
   });
 
   let previous = null;
@@ -611,7 +611,7 @@ function aggregateMembersConflict(aMembers, bMembers) {
       if (left.start > right.start) return 1;
       if (left.end < right.end) return -1;
       if (left.end > right.end) return 1;
-      return left.canonical.localeCompare(right.canonical);
+      return left.canonical < right.canonical ? -1 : left.canonical > right.canonical ? 1 : 0;
     });
 
     // A differing aggregate claim cannot safely add facts to an already

@@ -824,8 +824,12 @@ function extractSubject(ownerClass, folderPath, ownStrings, apiCalls) {
   // Infer subject from ownStrings / apiCalls if Tier 2 / direct evidence exists.
   const combined = `${ownStrings.join(' ')} ${apiCalls.join(' ')}`;
   if (combined.trim()) {
+    const tokenizedCombined = combined
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .replace(/[_-]+/g, ' ');
     for (let i = 0; i < SUBJECT_DICTIONARY.length; i += 1) {
-      if (SUBJECT_DICTIONARY[i].re.test(combined)) {
+      if (SUBJECT_DICTIONARY[i].re.test(tokenizedCombined)) {
         return { ja: SUBJECT_DICTIONARY[i].ja, en: SUBJECT_DICTIONARY[i].en, raw: null };
       }
     }
@@ -1467,15 +1471,9 @@ export function buildSemanticNames(opts = {}) {
     }
   }
 
-  const treeCoversAllFunctions = isPureRttiTreePass
-    && virtualTree?.truncated !== true
-    && Array.isArray(o.functions)
-    && fnToFolderId.size >= o.functions.length
-    && byFunction.size >= o.functions.length;
-
   if (hasRmwInput) {
     for (let i = 0; i < intervals.length; i += 1) scoreFunction(intervals[i].start);
-  } else if (o.functions && !treeCoversAllFunctions) {
+  } else if (o.functions) {
     const scoreFnList = (list) => {
       if (!list || typeof list.length !== 'number') return;
       for (let i = 0; i < list.length && byFunction.size < maxFunctions; i += 1) {

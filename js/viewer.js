@@ -26,6 +26,7 @@ const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
 function toRowBig(row) { return typeof row === 'bigint' ? row : BigInt(row); }
+function sameRow(a, b) { if (a == null || b == null) return false; if (typeof a === 'bigint' || typeof b === 'bigint') return toRowBig(a) === toRowBig(b); return a === b; }
 function bigMin(a, b) { return a < b ? a : b; }
 function bigMax(a, b) { return a > b ? a : b; }
 
@@ -63,6 +64,7 @@ export class CodeViewer {
     this.onLongPress = opts.onLongPress || (() => {});
     this.onRangeChange = opts.onRangeChange || (() => {});
     this.onJumpTarget = opts.onJumpTarget || null;
+    this.onVariableBoundaryNotice = opts.onVariableBoundaryNotice || null;
 
     this.region = null;
     this.mode = 'asm';
@@ -104,6 +106,7 @@ export class CodeViewer {
     this.variablePending = false;
     this.variablePendingAddress = null;
     this._variableNavController = null;
+    this._pendingAddressTarget = null;
     this.variableIndex = new VariableInstructionIndex({
       disassembleAt:(address, options) => this.backend.disassembleAt(address, options),
       onPublish:() => this._variablePublished(),
@@ -235,6 +238,7 @@ export class CodeViewer {
     this._abortVariableNavigation('region-changed');
     this.variablePending = false;
     this.variablePendingAddress = null;
+    this._pendingAddressTarget = null;
     this.variableIndex.configureRegion(region, { architecture });
     this.region = region;
     this.modeAddressAnchor = null;
@@ -604,6 +608,7 @@ export class CodeViewer {
       } else this.variableError = null;
       this._syncVariableRows(result.address ?? address);
       if (!this._goToKnownVariableAddress(result.address ?? address, where)) this.invalidate();
+      this._applyPendingAddressTarget();
     }).catch((error) => {
       if (isAbort(error) || controller.signal.aborted || requestGeneration !== this.variableNavigation) return;
       this.variablePending = false;
@@ -655,6 +660,33 @@ export class CodeViewer {
     this.variableIndex.ensurePage(page.nextAddress, { priority:'current', protect:false }).catch(() => {});
   }
 
+  selectAddressWhenReady(addr, { select = true, mark = false, onApplied = null } = {}) {
+    if (addr == null) return false;
+    const target = BigInt(addr);
+    const row = this.rowOfAddress(target);
+    if (row != null) {
+      this._pendingAddressTarget = null;
+      if (mark) this.mark(row);
+      if (select) this.select(row, false);
+      if (typeof onApplied === 'function') onApplied(row);
+      return true;
+    }
+    this._pendingAddressTarget = { address: target, select: Boolean(select), mark: Boolean(mark), onApplied };
+    return false;
+  }
+
+  _applyPendingAddressTarget() {
+    const pending = this._pendingAddressTarget;
+    if (!pending) return false;
+    const row = this.rowOfAddress(pending.address);
+    if (row == null) return false;
+    this._pendingAddressTarget = null;
+    if (pending.mark) this.mark(row);
+    if (pending.select) this.select(row, false);
+    if (typeof pending.onApplied === 'function') pending.onApplied(row);
+    return true;
+  }
+
   scrollByRows(n) {
     if (this.isVariableAsm() && this.totalRows) {
       const target = this.topRow() + n;
@@ -664,10 +696,25 @@ export class CodeViewer {
         const navGen = this.variableNavigation;
         const region = this.region;
         const controller = this._beginVariableNavigation('superseded-previous-boundary');
-        this.variableIndex.previousBoundary(first.address, { signal: controller.signal }).then((result) => {
+        this.variableIndex.previousBoundary(first.address, { signal: controller.signal }).then(async (result) => {
           if (navGen !== this.variableNavigation || controller.signal.aborted || this.disposed || this.region !== region || !this.isVariableAsm()) return;
-          if (result.status !== 'proven') { this.variableError = { address:first.address, status:result.status, bytes:null }; this.invalidate(); return; }
-          return this.variableIndex.ensurePage(result.address, { priority:'current', protect:false, signal: controller.signal });
+          if (result.status !== 'proven') {
+            if (typeof this.onVariableBoundaryNotice === 'function') {
+              this.onVariableBoundaryNotice({ address: first.address, status: result.status });
+            } else if (!this.variableRows.length) {
+              this.variableError = { address: first.address, status: result.status, bytes: null };
+              this.invalidate();
+            }
+            return;
+          }
+          await this.variableIndex.ensurePage(result.address, { priority:'current', protect:false, signal: controller.signal });
+          if (navGen !== this.variableNavigation || controller.signal.aborted || this.disposed || this.region !== region || !this.isVariableAsm()) return;
+          const prevFirstRow = findVariableRow(this.variableRows, first.address);
+          if (prevFirstRow > 0) {
+            this.goToRow(Math.max(0, prevFirstRow + n), 'top');
+          } else {
+            this._goToKnownVariableAddress(result.address, 'top');
+          }
         }).catch(() => {});
         return;
       }
@@ -701,11 +748,11 @@ export class CodeViewer {
     }
     return out;
   }
-  get selectedRow() { return this.selAnchor >= 0 && this.selAnchor === this.selFocus ? this.selAnchor : -1; }
+  get selectedRow() { return this.selAnchor >= 0 && sameRow(this.selAnchor, this.selFocus) ? this.selAnchor : -1; }
   select(row, notify = true) {
     row = this.clampRow(row);
     const wasRange = this.rangeMode; this.rangeMode = false;
-    if (row !== this.selAnchor || row !== this.selFocus) { this.selAnchor = row; this.selFocus = row; this.invalidate(); }
+    if (!sameRow(row, this.selAnchor) || !sameRow(row, this.selFocus)) { this.selAnchor = row; this.selFocus = row; this.invalidate(); }
     if (wasRange) this.onRangeChange();
     if (notify) this.onSelect(row);
   }
@@ -825,7 +872,7 @@ export class CodeViewer {
     const top=this._bigRows()
       ? rowIdentity(bigMax(0n,bigMin(this.totalRowsBig-1n,this.pageRow+BigInt(localTop))))
       : Math.max(0,Math.min(this.totalRows-1,localTop));
-    if(top!==this.lastTopRow){this.lastTopRow=top;this.onTopChange(top,this.rowAddress(top));}
+    if(!sameRow(top,this.lastTopRow)){this.lastTopRow=top;this.onTopChange(top,this.rowAddress(top));}
     this._updateScrubber(trackH,visible,top);
   }
 
@@ -904,7 +951,7 @@ export class CodeViewer {
     let cls='row';if(this.mode==='asm'){const k=mnemonicClass(mn);if(k)cls+=' '+k;if(!mn||mn==='…')cls+=' pending';const cg=instructionCategory(arch,mn);if(cg)cls+=' cat-'+cg;if(isFnStart)cls+=' fnstart';if(blk)cls+=' sblk sblk-'+blk.pos+' sblk-lv-'+blk.level;}else if(!bytes?.length)cls+=' pending';
     if(address!=null&&this.bookmarks?.has?.(address))cls+=' bookmarked';
     if(userComment&&this.mode==='asm')cls+=' has-comment';
-    if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(this._selLo!==this._selHi){if(row===this._selLo)cls+=' sel-first';if(row===this._selHi)cls+=' sel-last';}}if(row>=0&&row===this.markedRow)cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
+    if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(!sameRow(this._selLo,this._selHi)){if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
   }
 
   _setOps(el,str,mn='') {

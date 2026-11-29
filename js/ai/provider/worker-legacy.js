@@ -37,6 +37,8 @@ export async function handleGemini(request, env) {
   request.signal.addEventListener('abort', abortOnDisconnect, { once: true });
   if (request.signal.aborted) abortOnDisconnect();
   const cleanup = async () => { clearTimeout(timeout); request.signal.removeEventListener('abort', abortOnDisconnect); await releaseQuota(); };
+  let streamOwned = false;
+  try {
   if (upstreamAbort.signal.aborted) {
     await cleanup();
     return jsonError(499, 'client_cancelled', 'The client disconnected before the provider request started.');
@@ -80,30 +82,32 @@ export async function handleGemini(request, env) {
   const upstreamReader = upstream.body.getReader();
   let cancelled = false;
   const readable = new ReadableStream({
-    start(controller) {
-      return (async () => {
-        try {
-          while (!cancelled) {
-            const { done, value } = await upstreamReader.read();
-            if (done || cancelled) break;
-            controller.enqueue(value);
-          }
+    async pull(controller) {
+      if (cancelled) return;
+      try {
+        const { done, value } = await upstreamReader.read();
+        if (cancelled) return;
+        if (done) {
           await cleanup();
-          if (!cancelled) {
-            try { controller.close(); } catch { /* stream already closed/cancelled */ }
-          }
-        } catch (error) {
-          await cleanup();
-          if (!cancelled) {
-            try { controller.error(error); } catch { /* stream already closed/cancelled */ }
-          }
+          try { controller.close(); } catch { /* stream already closed/cancelled */ }
+          return;
         }
-      })();
+        controller.enqueue(value);
+      } catch (error) {
+        await cleanup();
+        if (!cancelled) {
+          try { controller.error(error); } catch { /* stream already closed/cancelled */ }
+        }
+      }
     },
     async cancel(reason) {
       cancelled = true;
-      try { await upstreamReader.cancel(reason); } finally { await cleanup(); }
+      try { await upstreamReader.cancel(reason); } catch { /* ignore */ } finally { await cleanup(); }
     },
   });
+  streamOwned = true;
   return new Response(readable, { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store, no-transform', 'x-content-type-options': 'nosniff' } });
+  } finally {
+    if (!streamOwned) await cleanup();
+  }
 }

@@ -41,6 +41,7 @@ const ARC_SIDE_EFFECT_CALL_RE = /[A-Za-z_][\w:.$]*\s*\(/;
 const ARC_SIDE_EFFECT_INCDEC_RE = /(\+\+|--)/;
 const ARC_SIDE_EFFECT_ASSIGN_RE = /(?:(?<![=!<>])=(?!=)|(?:[+\-*/%&|^]|<<|>>)=)/;
 const BRACELESS_CTRL_RE = /^\s*(?:(?:\}\s*)?else(?:\s+if\s*\(.+\))?|(?:if|while|for|switch)\s*\(.+\)|do)\s*$/;
+const LABEL_LINE_RE = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:|case\b[^:]*:|default\s*:)\s*$/;
 
 const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
 
@@ -140,6 +141,16 @@ function splitTopLevelArgs(argStr) {
     if (ch === '"' || ch === "'") {
       inQuote = ch;
       cur += ch;
+      continue;
+    }
+    if (ch === '/' && argStr[i + 1] === '/') {
+      break;
+    }
+    if (ch === '/' && argStr[i + 1] === '*') {
+      const end = argStr.indexOf('*/', i + 2);
+      if (end === -1) break;
+      cur += ' ';
+      i = end + 1;
       continue;
     }
     if (ch === '(') depthParen++;
@@ -511,6 +522,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
   const input = String(pseudoC ?? '');
   let inBlockComment = Boolean(state?.inBlockComment);
   let prevLineBracelessCtrl = Boolean(state?.prevLineBracelessCtrl);
+  let prevLineLabel = Boolean(state?.prevLineLabel);
   const stats = {
     objcStubsRewritten: 0,
     objcDirectRewritten: 0,
@@ -522,14 +534,27 @@ export function refineAppleSwiftDecompile(pseudoC, {
     return {
       code: '',
       stats,
-      state: { inBlockComment, prevLineBracelessCtrl },
+      state: { inBlockComment, prevLineBracelessCtrl, prevLineLabel },
     };
   }
 
   const lines = input.split('\n');
   const outLines = [];
 
-  for (let line of lines) {
+  const nextCodeStartsWithCloseBrace = (fromIdx, startBlockComment) => {
+    let bc = startBlockComment;
+    for (let j = fromIdx; j < lines.length; j++) {
+      const scan = scanLineCodeState(lines[j], bc);
+      bc = scan.nextInBlockComment;
+      const t = scan.codeOnly.trim();
+      if (t === '') continue;
+      return t.startsWith('}');
+    }
+    return true;
+  };
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    let line = lines[lineIdx];
     const startInBlockComment = inBlockComment;
     const { codeOnly, nextInBlockComment } = scanLineCodeState(line, startInBlockComment);
     const trimmedCode = codeOnly.trim();
@@ -545,11 +570,32 @@ export function refineAppleSwiftDecompile(pseudoC, {
       const storeNullMatch = dropMatch ? null : ARC_STORE_NULL_RE.exec(codeOnly);
       const argExpr = dropMatch ? dropMatch[1] : (storeNullMatch ? storeNullMatch[1] : null);
       if ((dropMatch || storeNullMatch) && !hasArcArgSideEffects(argExpr)) {
-        stats.arcLinesRemoved++;
-        stats.arcOpsFolded++;
-        inBlockComment = nextInBlockComment;
-        prevLineBracelessCtrl = false;
-        continue;
+        if (prevLineLabel) {
+          const singleLineMode = lines.length === 1;
+          if (singleLineMode) {
+            // Single-line incremental caller cannot see whether the next line is `}`; keep the statement fail-closed.
+          } else if (nextCodeStartsWithCloseBrace(lineIdx + 1, nextInBlockComment)) {
+            const leadWs = /^(\s*)/.exec(line)?.[1] ?? '';
+            stats.arcOpsFolded++;
+            inBlockComment = nextInBlockComment;
+            prevLineBracelessCtrl = false;
+            prevLineLabel = false;
+            outLines.push(`${leadWs};`);
+            continue;
+          } else {
+            stats.arcLinesRemoved++;
+            stats.arcOpsFolded++;
+            inBlockComment = nextInBlockComment;
+            prevLineBracelessCtrl = false;
+            continue;
+          }
+        } else {
+          stats.arcLinesRemoved++;
+          stats.arcOpsFolded++;
+          inBlockComment = nextInBlockComment;
+          prevLineBracelessCtrl = false;
+          continue;
+        }
       }
     }
 
@@ -565,6 +611,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
     }
     inBlockComment = nextInBlockComment;
     prevLineBracelessCtrl = BRACELESS_CTRL_RE.test(trimmedCode);
+    prevLineLabel = LABEL_LINE_RE.test(trimmedCode);
     outLines.push(line);
   }
 
@@ -582,6 +629,6 @@ export function refineAppleSwiftDecompile(pseudoC, {
   return {
     code: outLines.join('\n'),
     stats,
-    state: { inBlockComment, prevLineBracelessCtrl },
+    state: { inBlockComment, prevLineBracelessCtrl, prevLineLabel },
   };
 }

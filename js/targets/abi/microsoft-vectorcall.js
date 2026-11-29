@@ -497,6 +497,22 @@ function vectorcallReturn(prototype, options = {}) {
   const type = String(options.returnType || prototype.returnType || prototype.ret || prototype.result || '').trim().toLowerCase();
   const abiClass = String(options.returnClass || prototype.returnClass || prototype.abiClass || prototype.resultClass || '').trim().toLowerCase();
   if (options.returnsValue === false || prototype.returnsValue === false || prototype.void === true || type === 'void' || abiClass === 'void') return null;
+  const explicitlyIndirect = prototype.indirectResult === true || options.indirectResult === true || abiClass === 'indirect';
+  if (explicitlyIndirect) {
+    const descriptor = aggregateReturnDescriptor(prototype, options);
+    if (descriptor.malformed) {
+      return { reg:null, partial:true, aggregate:true,
+        pointeeBits:descriptor.bits ?? null, hiddenResultPossible:true,
+        reason:'microsoft-vectorcall-indirect-return-layout-not-proven' };
+    }
+    const rawPointeeBits = Number(descriptor.bits ?? options.returnBits ?? prototype.returnBits ?? prototype.bits);
+    return microsoftX64ReturnResult({
+      kind:'indirect',
+      bits:64,
+      ...(Number.isSafeInteger(rawPointeeBits) && rawPointeeBits > 0 ? { pointeeBits:rawPointeeBits } : {}),
+      reason:'explicit-indirect-result',
+    });
+  }
   const isPointerType = prototype.pointer === true || prototype.isPointer === true || options.pointer === true || options.isPointer === true
     || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(`${type} ${abiClass}`);
   const returnAggregate = prototype.returnAggregate && typeof prototype.returnAggregate === 'object'
@@ -543,7 +559,7 @@ function vectorcallReturn(prototype, options = {}) {
     };
   }
   const typeAndClass = `${type} ${abiClass}`;
-  const vector = !isPointerType && /vector|simd|sse|__m128|__m256|__m512/.test(typeAndClass);
+  const vector = !isPointerType && (prototype.vector === true || options.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(typeAndClass));
   if (vector) {
     const rawBits = Number(options.returnBits ?? prototype.returnBits ?? prototype.bits ?? typeBits(type, /__m512/.test(typeAndClass) ? 512 : /__m256/.test(typeAndClass) ? 256 : 128));
     const bits = Number.isSafeInteger(rawBits) && rawBits > 0 ? rawBits : 128;

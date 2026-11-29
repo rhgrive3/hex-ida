@@ -293,9 +293,18 @@ export class KnowledgeDB {
   async #dbOpen() {
     if (this._db) return this._db;
     if (this._dbOpenPromise) return this._dbOpenPromise;
-    this._dbOpenPromise = new Promise((resolve,reject) => {
+    let syncFailed = false;
+    const openPromise = new Promise((resolve,reject) => {
       let settled = false;
-      const req = this.indexedDB.open(this.dbName, KNOWLEDGE_SCHEMA_VERSION);
+      let req;
+      try {
+        req = this.indexedDB.open(this.dbName, KNOWLEDGE_SCHEMA_VERSION);
+      } catch (err) {
+        settled = true;
+        syncFailed = true;
+        reject(err);
+        return;
+      }
       req.onupgradeneeded = () => {
         const db=req.result;
         let store;
@@ -336,7 +345,8 @@ export class KnowledgeDB {
         reject(req.error);
       };
     });
-    return this._dbOpenPromise;
+    if (!syncFailed) this._dbOpenPromise = openPromise;
+    return openPromise;
   }
   async #put(storeName,record) {
     const db = await this.#dbOpen();

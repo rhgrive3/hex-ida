@@ -553,8 +553,14 @@ namespace {
 hex::Arena g_loop_arena;
 HexLoopResult g_loop_result;
 
+static hex::Arena* g_bound_loop_arena = nullptr;
+
 #if defined(__wasm__)
+#if defined(HEX_UNIFIED_WASM)
+extern "C" HexStatus hex_engine_init(void);
+#else
 extern "C" unsigned char __heap_base;
+#endif
 
 inline uint32_t loop_ptr_to_handle(const void* p) {
   return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
@@ -583,16 +589,48 @@ inline const T* loop_handle_to_ptr(uint32_t h) {
 }
 #endif
 
+hex::Arena& active_loop_arena() {
+#if defined(HEX_UNIFIED_WASM) && defined(__wasm__)
+  if (!g_bound_loop_arena) {
+    hex_engine_init();
+  }
+  if (g_bound_loop_arena) {
+    return *g_bound_loop_arena;
+  }
+#elif defined(__wasm__)
+  if (g_bound_loop_arena) {
+    return *g_bound_loop_arena;
+  }
+#endif
+  return g_loop_arena;
+}
+
 }  // namespace
+
+namespace hex {
+namespace loop {
+
+void bind_global_arena(hex::Arena* arena) {
+  g_bound_loop_arena = arena;
+}
+
+}  // namespace loop
+}  // namespace hex
 
 extern "C" {
 
 void hex_loop_reset(void) {
-#if defined(__wasm__)
-  const uint32_t raw_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&__heap_base));
-  const uint32_t base = (raw_base + 7u) & ~7u;
-  const size_t total = static_cast<size_t>(__builtin_wasm_memory_size(0)) * 65536u;
-  g_loop_arena.init_external(reinterpret_cast<uint8_t*>(base), total > base ? total - base : 0);
+#if defined(HEX_UNIFIED_WASM) && defined(__wasm__)
+  active_loop_arena().reset();
+#elif defined(__wasm__)
+  if (g_bound_loop_arena) {
+    g_bound_loop_arena->reset();
+  } else {
+    const uint32_t raw_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&__heap_base));
+    const uint32_t base = (raw_base + 7u) & ~7u;
+    const size_t total = static_cast<size_t>(__builtin_wasm_memory_size(0)) * 65536u;
+    g_loop_arena.init_external(reinterpret_cast<uint8_t*>(base), total > base ? total - base : 0);
+  }
 #else
   g_loop_arena.init_external(g_native_abi_buf + 8u, kNativeAbiArenaBytes - 8u);
 #endif
@@ -600,7 +638,7 @@ void hex_loop_reset(void) {
 }
 
 uint32_t hex_loop_alloc(uint32_t bytes) {
-  uint8_t* p = g_loop_arena.alloc<uint8_t>(bytes);
+  uint8_t* p = active_loop_arena().alloc<uint8_t>(bytes);
   return loop_ptr_to_handle(p);
 }
 
@@ -612,6 +650,7 @@ uint32_t hex_loop_analyze(
     uint32_t terminating_mask_ptr,
     uint32_t max_loop_memberships,
     uint32_t max_loop_walk_steps) {
+  hex::mem_set(&g_loop_result, 0, sizeof(g_loop_result));
   if ((succ_off_ptr & 3u) != 0u || (succ_dst_ptr & 3u) != 0u) {
     return static_cast<uint32_t>(HEX_ERR_INVALID_ARG);
   }
@@ -619,8 +658,12 @@ uint32_t hex_loop_analyze(
   const int32_t* succ_dst = loop_handle_to_ptr<int32_t>(succ_dst_ptr);
   const uint8_t* term_mask = loop_handle_to_ptr<uint8_t>(terminating_mask_ptr);
   HexLoopBudget budget{max_loop_memberships, max_loop_walk_steps};
-  return static_cast<uint32_t>(hex_loop_analyze_arena(
-      g_loop_arena, n, succ_off, succ_dst, entry, term_mask, &budget, &g_loop_result));
+  const HexStatus st = hex_loop_analyze_arena(
+      active_loop_arena(), n, succ_off, succ_dst, entry, term_mask, &budget, &g_loop_result);
+  if (st != HEX_OK) {
+    hex::mem_set(&g_loop_result, 0, sizeof(g_loop_result));
+  }
+  return static_cast<uint32_t>(st);
 }
 
 uint32_t hex_loop_get_ptr(uint32_t field_id) {

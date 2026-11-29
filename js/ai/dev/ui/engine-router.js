@@ -2,10 +2,14 @@ import { AGENT_PROFILE, canSelectAgentProfile } from '../policy/agent-profile.js
 import { DevSupervisorV0 } from '../supervisor/dev-supervisor-v0.js';
 import { ProgressBudgetDevSupervisorEngineV0 } from '../supervisor/dev-supervisor-progress-budget.js';
 
-export function createAgentProfileEngine({ standardEngine, settings, supervisor = new DevSupervisorV0(), devEngine = null } = {}) {
+export function createAgentProfileEngine({ standardEngine, settings, supervisor = null, devEngine = null } = {}) {
   if (!standardEngine || typeof standardEngine.run !== 'function') throw new TypeError('standardEngine.run is required.');
   if (!settings) throw new TypeError('DevAgentUiSettings is required.');
-  const dev = devEngine || new ProgressBudgetDevSupervisorEngineV0({ supervisor, settings });
+  const resolvedSupervisor = supervisor || new DevSupervisorV0({ adminAuthProvider: settings.authProvider });
+  if (supervisor && supervisor._hasExplicitAdminAuthProvider === false && settings.authProvider) {
+    resolvedSupervisor.adminAuthProvider = settings.authProvider;
+  }
+  const dev = devEngine || new ProgressBudgetDevSupervisorEngineV0({ supervisor: resolvedSupervisor, settings });
   const devBootstrap = Object.freeze({
     prepare: () => dev.prepareBootstrapExtension(),
     activateAtSafeBoundary: (options) => dev.activateBootstrapAtSafeBoundary(options),

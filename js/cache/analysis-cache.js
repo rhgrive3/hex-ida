@@ -117,6 +117,24 @@ export class AnalysisCache {
     return this.memory;
   }
 
+  #memoryGet(memory, key) {
+    if (!memory.has(key)) return null;
+    const record = memory.get(key);
+    memory.delete(key);
+    memory.set(key, record);
+    return record || null;
+  }
+
+  #memoryPut(memory, key, record) {
+    if (memory.has(key)) memory.delete(key);
+    memory.set(key, record);
+    while (memory.size > MAX_MEMORY_CACHE_ENTRIES) {
+      const oldestKey = memory.keys().next().value;
+      if (oldestKey === undefined) break;
+      memory.delete(oldestKey);
+    }
+  }
+
   #validRecord(record, hash, artifactId) {
     if (!record || record.schemaVersion !== this.schemaVersion) return false;
     if (artifactId) {
@@ -147,14 +165,14 @@ export class AnalysisCache {
     const key = this.key(binaryHash, { artifactId });
     let record;
     let fromNativeIdb = false;
-    if (this.memory) record = this.memory.get(key) || null;
+    if (this.memory) record = this.#memoryGet(this.memory, key);
     else {
       try {
         record = await this.#idbGet(key);
         fromNativeIdb = typeof IDBFactory === 'function' && this.indexedDB instanceof IDBFactory;
       } catch (error) {
         const memory = this.#fallback(error);
-        record = memory.get(key) || null;
+        record = this.#memoryGet(memory, key);
       }
     }
     if (!record) return null;
@@ -213,19 +231,14 @@ export class AnalysisCache {
       data:snapshot,
     };
     if (this.memory) {
-      if (this.memory.has(record.key)) this.memory.delete(record.key);
-      this.memory.set(record.key, record);
-      while (this.memory.size > MAX_MEMORY_CACHE_ENTRIES) {
-        const oldestKey = this.memory.keys().next().value;
-        this.memory.delete(oldestKey);
-      }
+      this.#memoryPut(this.memory, record.key, record);
       return cloneWithoutSharedCheck(snapshot);
     }
     try {
       await this.#idbPut(record);
       return snapshot;
     } catch (error) {
-      this.#fallback(error).set(record.key, record);
+      this.#memoryPut(this.#fallback(error), record.key, record);
       return cloneWithoutSharedCheck(snapshot);
     }
   }

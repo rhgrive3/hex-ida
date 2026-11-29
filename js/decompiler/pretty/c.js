@@ -22,6 +22,9 @@ const RIGHT_ASSOC_PREC_OPS = new Set([
   'mod', 'rem', 'smod', 'umod', 'srem', 'urem',
   'shl', 'lshr', 'ashr', 'shr',
 ]);
+const NON_ASSOC_MUL_RHS_OPS = new Set([
+  'div', 'fdiv', 'sdiv', 'udiv', 'mod', 'rem', 'smod', 'umod', 'srem', 'urem',
+]);
 const PTR_CAST_VAR_RE = /^\(\s*(?:const\s+|volatile\s+|struct\s+|union\s+|enum\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*+\s*\)/;
 
 function normalizePointerVarSet(pointerVarNames) {
@@ -166,7 +169,7 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
   const rightIsPtr = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo);
   const leftText = leftIsPtr ? printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo) : printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo);
   const rightText = n.op === 'shl'
-    ? (rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.shl + 1, opts, ptrSet, ptrMemo))
+    ? (rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printShiftCountOperand(n.right, bits, PREC.shl + 1, opts, ptrSet, ptrMemo))
     : (rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.unary, opts, ptrSet, ptrMemo));
   const raw = n.op === 'shl'
     ? `(${arithmetic})${leftText} << ${rightText}`
@@ -184,8 +187,19 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
 // select that restores the architectural result (#4689). The constant-zero
 // divisor is already folded by the truth evaluator and never reaches a
 // printed division, so this guard only fires where the divisor is unknown.
+let activeDivGuardDepth = 0;
+
+function signedMinLiteral(bits) {
+  if (bits <= 8) return 'INT8_MIN';
+  if (bits <= 16) return 'INT16_MIN';
+  if (bits <= 32) return 'INT32_MIN';
+  if (bits <= 64) return 'INT64_MIN';
+  return '((__int128)((unsigned __int128)1 << 127))';
+}
+
 function exprHasSideEffect(node, depth = 0) {
-  if (!node || typeof node !== 'object' || depth > 64) return false;
+  if (!node || typeof node !== 'object') return false;
+  if (depth > 64) return true;
   if (node.kind === 'call') return true;
   const eff = effectOf(node);
   if (eff !== 'pure' && eff !== 'read') return true;
@@ -200,8 +214,18 @@ function guardedDivision(n, opts, parentPrec, ptrSet, ptrMemo) {
   const bits = normalizedIntegerWidth(n.bits || n.left?.bits || n.right?.bits || 64);
   const signed = n.op === 'sdiv' && n.compareSigned !== false ? true : false;
   const divType = signed ? exactSignedType(bits) : exactUnsignedType(bits);
+  const minLit = signed ? signedMinLiteral(bits) : null;
+  const guardDepth = activeDivGuardDepth;
+  const divVar = guardDepth === 0 ? '__div' : `__div_${guardDepth}`;
+  const lhsVar = guardDepth === 0 ? '__lhs' : `__lhs_${guardDepth}`;
+  const matchesUnsignedVar = (node) => !signed && node?.kind === 'var'
+    && node.bits != null && normalizedIntegerWidth(node.bits) === bits
+    && node.signed === false;
+
   // A divisor statically known to be 0 makes the whole quotient the
   // architectural 0; printing any division there would be UB-in-C.
+  // For signed division, INT_MIN / -1 is also UB in C (SIGFPE on x86-64)
+  // while AArch64 SDIV produces INT_MIN.
   const divisor = n.right;
   if (divisor?.kind === 'const') {
     let constVal = null;
@@ -220,30 +244,64 @@ function guardedDivision(n, opts, parentPrec, ptrSet, ptrMemo) {
         }
         return '0';
       }
+      if (signed && BigInt.asIntN(bits, constVal) === -1n) {
+        activeDivGuardDepth = guardDepth + 1;
+        try {
+          const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);
+          const castLeft = leftIsPtr
+            ? `(${divType})${printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo)}`
+            : ((hasIntegerView(n.left, bits, signed) || matchesUnsignedVar(n.left))
+              ? printExpr(n.left, PREC.sdiv, opts, ptrSet, ptrMemo)
+              : `(${divType})${printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo)}`);
+          if (exprHasSideEffect(n.left)) {
+            return wrap(`(${divType})({ ${divType} ${lhsVar} = ${castLeft}; ${lhsVar} == ${minLit} ? ${minLit} : ${lhsVar} / -1; })`, PREC.unary, parentPrec);
+          }
+          return wrap(`(${divType})(${castLeft} == ${minLit} ? ${minLit} : ${castLeft} / -1)`, PREC.unary, parentPrec);
+        } finally {
+          activeDivGuardDepth = guardDepth;
+        }
+      }
       return null;
     }
   }
-  const matchesUnsignedVar = (node) => !signed && node?.kind === 'var'
-    && node.bits != null && normalizedIntegerWidth(node.bits) === bits
-    && node.signed === false;
-  const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);
-  const rightIsPtr = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo);
-  const castLeft = leftIsPtr
-    ? `(${divType})${printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo)}`
-    : ((hasIntegerView(n.left, bits, signed) || matchesUnsignedVar(n.left))
-      ? printExpr(n.left, PREC.sdiv, opts, ptrSet, ptrMemo)
-      : `(${divType})${printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo)}`);
-  const rawRight = rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.unary, opts, ptrSet, ptrMemo);
-  const castRight = rightIsPtr
-    ? `(${divType})${rawRight}`
-    : ((hasIntegerView(n.right, bits, signed) || matchesUnsignedVar(n.right))
-      ? printExpr(n.right, PREC.sdiv + 1, opts, ptrSet, ptrMemo)
-      : `(${divType})${rawRight}`);
-  const divEffect = effectOf(divisor);
-  if (divisor?.kind === 'call' || (divEffect !== 'pure' && divEffect !== 'read')) {
-    return wrap(`(${divType})({ ${divType} __div = (${divType})${rawRight}; __div == 0 ? 0 : ${castLeft} / __div; })`, PREC.unary, parentPrec);
+
+  activeDivGuardDepth = guardDepth + 1;
+  try {
+    const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);
+    const rightIsPtr = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo);
+    const castLeft = leftIsPtr
+      ? `(${divType})${printPointerAsUintptr(n.left, opts, ptrSet, ptrMemo)}`
+      : ((hasIntegerView(n.left, bits, signed) || matchesUnsignedVar(n.left))
+        ? printExpr(n.left, PREC.sdiv, opts, ptrSet, ptrMemo)
+        : `(${divType})${printExpr(n.left, PREC.unary, opts, ptrSet, ptrMemo)}`);
+    const rawRight = rightIsPtr ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo) : printExpr(n.right, PREC.unary, opts, ptrSet, ptrMemo);
+    const castRight = rightIsPtr
+      ? `(${divType})${rawRight}`
+      : ((hasIntegerView(n.right, bits, signed) || matchesUnsignedVar(n.right))
+        ? printExpr(n.right, PREC.sdiv + 1, opts, ptrSet, ptrMemo)
+        : `(${divType})${rawRight}`);
+    const leftSideEffect = exprHasSideEffect(n.left);
+    const divEffect = effectOf(divisor);
+    const rightSideEffect = divisor?.kind === 'call'
+      || (divEffect !== 'pure' && divEffect !== 'read')
+      || exprHasSideEffect(divisor);
+    const guardedQuotient = (lhsExpr, rhsExpr) => signed
+      ? `${rhsExpr} == 0 ? 0 : (${lhsExpr} == ${minLit} && ${rhsExpr} == -1 ? ${minLit} : ${lhsExpr} / ${rhsExpr})`
+      : `${rhsExpr} == 0 ? 0 : ${lhsExpr} / ${rhsExpr}`;
+
+    if (leftSideEffect && rightSideEffect) {
+      return wrap(`(${divType})({ ${divType} ${lhsVar} = ${castLeft}; ${divType} ${divVar} = (${divType})${rawRight}; ${guardedQuotient(lhsVar, divVar)}; })`, PREC.unary, parentPrec);
+    }
+    if (leftSideEffect) {
+      return wrap(`(${divType})({ ${divType} ${lhsVar} = ${castLeft}; ${guardedQuotient(lhsVar, castRight)}; })`, PREC.unary, parentPrec);
+    }
+    if (rightSideEffect) {
+      return wrap(`(${divType})({ ${divType} ${divVar} = (${divType})${rawRight}; ${guardedQuotient(castLeft, divVar)}; })`, PREC.unary, parentPrec);
+    }
+    return wrap(`(${divType})(${guardedQuotient(castLeft, castRight)})`, PREC.unary, parentPrec);
+  } finally {
+    activeDivGuardDepth = guardDepth;
   }
-  return wrap(`(${divType})(${castRight} == 0 ? 0 : ${castLeft} / ${castRight})`, PREC.unary, parentPrec);
 }
 
 function integerWidth(...nodes) {
@@ -354,19 +412,30 @@ function printIntegerBinaryOperand(n, bits, signed, p, opts, forceCast, ptrSet, 
   return printIntegerView(n, bits, signed, p, opts, forceCast, ptrSet, ptrMemo);
 }
 
+function printShiftCountOperand(right, bits, prec, opts, ptrSet, ptrMemo) {
+  if (right?.kind === 'const' && typeof right.value === 'bigint') {
+    const w = BigInt(normalizedIntegerWidth(bits || 64));
+    if (right.value < 0n || right.value >= w) {
+      const norm = ((right.value % w) + w) % w;
+      return norm.toString();
+    }
+  }
+  return printExpr(right, prec, opts, ptrSet, ptrMemo);
+}
+
 function signedBinaryOperands(n, p, opts, ptrSet, ptrMemo) {
   const bits = integerWidth(n, n.left, n.right);
   switch (n.op) {
     case 'lshr': {
       const rightText = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo)
         ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo)
-        : printExpr(n.right, p + 1, opts, ptrSet, ptrMemo);
+        : printShiftCountOperand(n.right, bits, p + 1, opts, ptrSet, ptrMemo);
       return [printIntegerBinaryOperand(n.left, bits, false, p, opts, false, ptrSet, ptrMemo), rightText];
     }
     case 'ashr': {
       const rightText = exprIsPointerTypedInternal(n.right, ptrSet, ptrMemo)
         ? printPointerAsUintptr(n.right, opts, ptrSet, ptrMemo)
-        : printExpr(n.right, p + 1, opts, ptrSet, ptrMemo);
+        : printShiftCountOperand(n.right, bits, p + 1, opts, ptrSet, ptrMemo);
       return [printIntegerBinaryOperand(n.left, bits, true, p, opts, false, ptrSet, ptrMemo), rightText];
     }
     case 'udiv':
@@ -443,11 +512,13 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
     case 'call': return `${sanitizeCallableIdent(n.callee, 'unknown_call')}(${(n.args || []).map((a) => printExpr(a, 0, opts, ptrSet, ptrMemo)).join(', ')})`;
     case 'intrinsic': {
       if (n.name === 'madd' && n.args?.length === 3) {
-        const text = `${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], PREC.mul, opts, ptrSet, ptrMemo)} + ${printExpr(n.args[2], PREC.add + 1, opts, ptrSet, ptrMemo)}`;
+        const rhsPrec = PREC.mul + (n.args[1]?.kind === 'binary' && NON_ASSOC_MUL_RHS_OPS.has(n.args[1].op) ? 1 : 0);
+        const text = `${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], rhsPrec, opts, ptrSet, ptrMemo)} + ${printExpr(n.args[2], PREC.add + 1, opts, ptrSet, ptrMemo)}`;
         return wrap(text, PREC.add, parentPrec);
       }
       if (n.name === 'msub' && n.args?.length === 3) {
-        const text = `${printExpr(n.args[2], PREC.sub, opts, ptrSet, ptrMemo)} - ${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], PREC.mul, opts, ptrSet, ptrMemo)}`;
+        const rhsPrec = PREC.mul + (n.args[1]?.kind === 'binary' && NON_ASSOC_MUL_RHS_OPS.has(n.args[1].op) ? 1 : 0);
+        const text = `${printExpr(n.args[2], PREC.sub, opts, ptrSet, ptrMemo)} - ${printExpr(n.args[0], PREC.mul, opts, ptrSet, ptrMemo)} * ${printExpr(n.args[1], rhsPrec, opts, ptrSet, ptrMemo)}`;
         return wrap(text, PREC.sub, parentPrec);
       }
       return `${sanitizeCallableIdent(n.name, 'unknown_intrinsic')}(${(n.args || []).map((a) => printExpr(a, 0, opts, ptrSet, ptrMemo)).join(', ')})`;
@@ -565,9 +636,11 @@ function printExpr(n, parentPrec, opts, ptrSet, ptrMemo) {
       const effLeft = (isFpBin && n.left?.kind === 'unary' && (n.left.op === 'trunc' || n.left.op === 'zext')) ? n.left.arg : n.left;
       const effRight = (isFpBin && n.right?.kind === 'unary' && (n.right.op === 'trunc' || n.right.op === 'zext')) ? n.right.arg : n.right;
       const left = semanticOperands?.[0] ?? (castLeft ? printPointerAsUintptr(effLeft, opts, ptrSet, ptrMemo) : printExpr(effLeft, p, opts, ptrSet, ptrMemo));
+      const needsRightParens = RIGHT_ASSOC_PREC_OPS.has(n.op)
+        || ((n.op === 'mul' || n.op === 'fmul') && effRight?.kind === 'binary' && NON_ASSOC_MUL_RHS_OPS.has(effRight.op));
       const right = semanticOperands?.[1] ?? (castRight
         ? printPointerAsUintptr(effRight, opts, ptrSet, ptrMemo)
-        : printExpr(effRight, p + (RIGHT_ASSOC_PREC_OPS.has(n.op) ? 1 : 0), opts, ptrSet, ptrMemo));
+        : printExpr(effRight, p + (needsRightParens ? 1 : 0), opts, ptrSet, ptrMemo));
       return wrap(`${left} ${OP_TEXT[n.op] || n.op} ${right}`, p, parentPrec);
     }
     case 'select': {

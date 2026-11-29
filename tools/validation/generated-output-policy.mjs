@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 /*
  * Generated userscript ownership is a transaction boundary. Component lanes
  * build the outputs ephemerally; PRs into release branches and explicit
@@ -93,7 +95,7 @@ export function shouldEnforceGeneratedOutput(context = {}) {
   return generatedOutputMode(context) === GENERATED_OUTPUT_MODE.ENFORCE;
 }
 
-const isMain = process.argv[1] && new URL(`file://${process.argv[1]}`).pathname === new URL(import.meta.url).pathname;
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const mode = generatedOutputMode({
     eventName: process.env.GITHUB_EVENT_NAME,

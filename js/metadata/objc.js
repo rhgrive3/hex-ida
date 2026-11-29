@@ -189,7 +189,7 @@ export class ObjcMetadataProvider extends LanguageMetadataProvider {
       classList,
       runtimeSections,
       this.options.onProgress,
-      this.options.imageBase ?? 0n,
+      this.options.imageBase ?? null,
       this.options.pointerFormat,
       this.options
     );

@@ -122,7 +122,7 @@ export default {
     if (url.pathname === '/runtime/bootstrap') return runtimeBootstrap(request, env, url);
     if (url.pathname.startsWith('/_runtime/')) return protectedRuntime(request, env, url);
     if (isPrivatePath(url.pathname)) return new Response('Not Found', { status: 404, headers: securityHeaders() });
-    if (url.pathname === '/api/jev/systemone') return handleOpenJevSystemOne(request);
+    if (url.pathname === '/api/jev/systemone') return handleOpenJevSystemOne(request, { env });
     if (url.pathname.startsWith('/api/')) {
       const origin = request.headers.get('origin');
       if (request.method === 'OPTIONS') return apiPreflight(origin);
@@ -207,7 +207,7 @@ async function readBoundedOpenJevText(message, limit = OPENJEV_MAX_BODY_BYTES, {
   return new TextDecoder('utf-8', { fatal: false }).decode(joined);
 }
 
-async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(...args), timeoutMs = OPENJEV_DEFAULT_TIMEOUT_MS } = {}) {
+async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(...args), timeoutMs = OPENJEV_DEFAULT_TIMEOUT_MS, env = null } = {}) {
   const origin = request.headers.get('origin');
   const workerOrigin = new URL(request.url).origin;
   if (request.method === 'OPTIONS') return openJevPreflight(origin, workerOrigin);
@@ -216,7 +216,8 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
   }
   if (request.method !== 'POST') return withOpenJevCors(methodNotAllowed('POST, OPTIONS'), origin, workerOrigin);
   const auth = request.headers.get('authorization') || '';
-  if (!/^Bearer\s+\S{4,4096}$/i.test(auth)) {
+  const bearerMatch = /^Bearer[ \t]+([^\s\x00-\x1f\x7f]{12,512})$/i.exec(auth);
+  if (!bearerMatch) {
     return withOpenJevCors(json({ error: { code: 'unauthorized', message: 'OpenJev Bearer token is required.' } }, 401), origin, workerOrigin);
   }
   let rawBody;
@@ -227,6 +228,31 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
       return withOpenJevCors(json({ error: { code: 'payload_too_large', message: 'Request body exceeds 512 KB.' } }, 413), origin, workerOrigin);
     }
     return withOpenJevCors(json({ error: { code: 'invalid_request', message: 'Failed to read request body.' } }, 400), origin, workerOrigin);
+  }
+  let quotaLease = null;
+  const quotaBinding = env?.AI_QUOTA;
+  if (quotaBinding && (typeof quotaBinding.getByName === 'function' || (typeof quotaBinding.idFromName === 'function' && typeof quotaBinding.get === 'function'))) {
+    try {
+      const ip = (request.headers.get('cf-connecting-ip') || '').trim().slice(0, 128) || 'unknown';
+      const tokenHash = await shortHash(bearerMatch[1]);
+      const quotaKey = `openjev:${ip}`;
+      const stub = typeof quotaBinding.getByName === 'function'
+        ? quotaBinding.getByName(quotaKey)
+        : quotaBinding.get(quotaBinding.idFromName(quotaKey));
+      if (!stub || typeof stub.acquire !== 'function' || typeof stub.release !== 'function') {
+        return withOpenJevCors(json({ error: { code: 'quota_unavailable', message: 'OpenJev rate limit enforcement is unavailable.' } }, 503), origin, workerOrigin);
+      }
+      const quota = await stub.acquire({ sessionId: `openjev:${tokenHash}` });
+      if (!quota?.allowed) {
+        const retryAfter = String(Math.max(1, Math.ceil(Number(quota?.retryAfterSec) || 1)));
+        return withOpenJevCors(json({ error: { code: 'rate_limited', message: 'OpenJev relay rate limit exceeded.' } }, 429, null, { 'retry-after': retryAfter }), origin, workerOrigin);
+      }
+      if (quota.token) {
+        quotaLease = { stub, token: quota.token };
+      }
+    } catch {
+      return withOpenJevCors(json({ error: { code: 'quota_unavailable', message: 'OpenJev rate limit enforcement is unavailable.' } }, 503), origin, workerOrigin);
+    }
   }
   const controller = new AbortController();
   const effectiveTimeout = Math.max(1, Math.floor(Number(timeoutMs) || OPENJEV_DEFAULT_TIMEOUT_MS));
@@ -260,6 +286,9 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
     return withOpenJevCors(json({ error: { code: 'upstream_error', message: 'OpenJev upstream request failed.' } }, 502), origin, workerOrigin);
   } finally {
     clearTimeout(timer);
+    if (quotaLease) {
+      try { await quotaLease.stub.release(quotaLease.token); } catch { /* best effort */ }
+    }
   }
 }
 
@@ -322,17 +351,17 @@ async function runtimeBootstrap(request, env, url) {
   const origin = request.headers.get('origin');
   if (!isAllowedRequestOrigin(origin, url.origin)) return json({ error: 'origin-not-allowed' }, 403);
   const declaredLength = Number(request.headers.get('content-length') || 0);
-  if (Number.isFinite(declaredLength) && declaredLength > BOOTSTRAP_MAX_BYTES) return json({ error: 'request-too-large' }, 413);
+  if (Number.isFinite(declaredLength) && declaredLength > BOOTSTRAP_MAX_BYTES) return json({ error: 'request-too-large' }, 413, origin);
   let text;
   try { text = await readBoundedBootstrapText(request, BOOTSTRAP_MAX_BYTES); }
   catch (error) {
-    if (error && error.bootstrapRequestTooLarge) return json({ error: 'request-too-large' }, 413);
-    return json({ error: 'invalid-bootstrap-request' }, 400);
+    if (error && error.bootstrapRequestTooLarge) return json({ error: 'request-too-large' }, 413, origin);
+    return json({ error: 'invalid-bootstrap-request' }, 400, origin);
   }
   let input;
-  try { input = JSON.parse(text); } catch { return json({ error: 'invalid-bootstrap-request' }, 400); }
+  try { input = JSON.parse(text); } catch { return json({ error: 'invalid-bootstrap-request' }, 400, origin); }
   const validation = validateRuntimeBootstrap(input, { buildId: RUNTIME_BUILD.manifest.buildId });
-  if (validation) return json({ error: validation }, validation === 'wrong-build' ? 409 : 400);
+  if (validation) return json({ error: validation }, validation === 'wrong-build' ? 409 : 400, origin);
 
   const sessionId = crypto.randomUUID(), expiryMs = Date.now() + SESSION_TTL_MS;
   const replay = runtimeState(env);
@@ -365,7 +394,7 @@ async function runtimeBootstrap(request, env, url) {
     }, 200, origin, { 'cache-control': 'no-store, private' });
   } catch {
     if (!committed) await replay.abortIssue({ leaseId: issued.leaseId, sessionId });
-    return json({ error: 'key-envelope-failed' }, 400);
+    return json({ error: 'key-envelope-failed' }, 400, origin);
   }
 }
 
@@ -393,17 +422,23 @@ async function protectedRuntime(request, env, url) {
   try {
     buildId = decodeURIComponent(url.pathname.slice('/_runtime/'.length));
   } catch {
-    return json({ error: 'invalid-runtime-path' }, 400);
+    return json({ error: 'invalid-runtime-path' }, 400, origin);
   }
-  if (buildId !== RUNTIME_BUILD.manifest.buildId) return json({ error: 'wrong-build' }, 403);
+  if (buildId !== RUNTIME_BUILD.manifest.buildId) return json({ error: 'wrong-build' }, 403, origin);
   const raw = request.headers.get('authorization') || '';
   const token = raw.startsWith('Bearer ') ? raw.slice(7) : '';
   const payload = await verifyRuntimeSession(token, decodeBase64URL(RUNTIME_BUILD.signingKey));
-  if (!payload || payload.bid !== buildId) return json({ error: 'invalid-or-expired-session' }, 403);
+  if (!payload || payload.bid !== buildId) return json({ error: 'invalid-or-expired-session' }, 403, origin);
   const response = await asset(env, url, RUNTIME_BUILD.manifest.assetPath);
-  if (!response.ok) return json({ error: 'runtime-unavailable' }, 503);
+  if (!response.ok) {
+    try { await response.body?.cancel?.(); } catch { /* best effort */ }
+    return json({ error: 'runtime-unavailable' }, 503, origin);
+  }
   const consumed = await runtimeState(env).consume({ sessionId: payload.sid, requestId: payload.rid });
-  if (!consumed.ok) return json({ error: consumed.reason }, 403);
+  if (!consumed.ok) {
+    await response.body?.cancel?.().catch(() => {});
+    return json({ error: consumed.reason }, 403, origin);
+  }
   const headers = new Headers(securityHeaders()); headers.set('content-type', 'application/octet-stream'); headers.set('content-length', String(RUNTIME_BUILD.manifest.byteLength)); headers.set('cache-control', 'private, max-age=120'); headers.set('x-hex-runtime-build', buildId);
   if (origin && CHATGPT_ORIGINS.has(origin)) { headers.set('access-control-allow-origin', origin); headers.set('vary', 'Origin'); }
   return new Response(response.body, { status: 200, headers });
@@ -531,8 +566,8 @@ function withOpenJevCors(response, origin, workerOrigin) {
   const body = OPENJEV_NULL_BODY_STATUSES.has(response.status) ? null : response.body;
   return new Response(body, { status: response.status, statusText: response.statusText, headers });
 }
-function apiPreflight(origin) { if (!CHATGPT_ORIGINS.has(origin)) return new Response(null, { status: 403 }); return new Response(null, { status: 204, headers: { 'access-control-allow-origin': origin, 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'Content-Type, Authorization, X-Hex-Session, X-Hex-AI-Capability', 'access-control-max-age': '86400', vary: 'Origin' } }); }
-function withApiCors(response, origin) { if (!CHATGPT_ORIGINS.has(origin)) return response; const headers = new Headers(response.headers); headers.set('access-control-allow-origin', origin); headers.set('access-control-allow-methods', 'POST, OPTIONS'); headers.set('access-control-allow-headers', 'Content-Type, Authorization, X-Hex-Session, X-Hex-AI-Capability'); headers.set('vary', appendVary(headers.get('vary'), 'Origin')); return new Response(response.body, { status: response.status, statusText: response.statusText, headers }); }
+function apiPreflight(origin) { if (!CHATGPT_ORIGINS.has(origin)) return new Response(null, { status: 403 }); return new Response(null, { status: 204, headers: { 'access-control-allow-origin': origin, 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'Content-Type, Authorization, X-Hex-Session, X-Hex-AI-Capability', 'access-control-max-age': '86400', vary: 'Origin' } }); }
+function withApiCors(response, origin) { if (!CHATGPT_ORIGINS.has(origin)) return response; const headers = new Headers(response.headers); headers.set('access-control-allow-origin', origin); headers.set('access-control-allow-methods', 'GET, POST, OPTIONS'); headers.set('access-control-allow-headers', 'Content-Type, Authorization, X-Hex-Session, X-Hex-AI-Capability'); headers.set('vary', appendVary(headers.get('vary'), 'Origin')); return new Response(response.body, { status: response.status, statusText: response.statusText, headers }); }
 function appendVary(current, value) { const parts = String(current || '').split(',').map((item) => item.trim()).filter(Boolean); if (!parts.some((item) => item.toLowerCase() === value.toLowerCase())) parts.push(value); return parts.join(', '); }
 function json(body, status = 200, origin = null, extra = {}) { const headers = new Headers({ ...securityHeaders(), 'content-type': 'application/json; charset=utf-8', ...extra }); if (origin && CHATGPT_ORIGINS.has(origin)) { headers.set('access-control-allow-origin', origin); headers.set('vary', 'Origin'); } return new Response(JSON.stringify(body), { status, headers }); }
 

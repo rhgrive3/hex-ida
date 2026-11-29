@@ -38,7 +38,7 @@ function walk(dir, root, out, visitedDirs = new Set(), allowedRealRoot = null) {
     throw new Error(`accuracy cache key: cannot establish directory identity: ${dir}`, { cause: error });
   }
 
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     const absolute = path.join(dir, entry.name);
 
     if (entry.isSymbolicLink()) {

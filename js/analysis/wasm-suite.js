@@ -553,7 +553,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
       const links = linkWasmStructuralHints({
         codeBytes: o.codeBytes instanceof Uint8Array ? o.codeBytes : null,
         textVa: xrefTextVa,
-        functions: fnSource,
+        functions: normalizedFns.length > 0 ? normalizedFns : fnSource,
         vtables: out.vtables,
         constTables: out.constTables,
         cxxRtti: out.cxxRtti,

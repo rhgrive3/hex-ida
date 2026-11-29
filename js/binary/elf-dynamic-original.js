@@ -258,8 +258,10 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
   }
 
   const recordLoaderEntry = (tag, tagName, source) => {
-    const address = one(tag);
-    if (address == null || address === 0n || Number(image?.metadata?.type) === ET_REL) return;
+    const rawAddress = one(tag);
+    if (rawAddress == null || rawAddress === 0n || Number(image?.metadata?.type) === ET_REL) return;
+    const isArm32 = Number(image?.metadata?.machine) === 40 || image?.arch === 'arm';
+    const address = isArm32 && (rawAddress & 1n) === 1n ? (rawAddress & ~1n) : rawAddress;
     const rejection = elfInstructionTargetRejection(image, address);
     if (rejection != null) {
       markDynamicPartial(image, `${tagName} 0x${address.toString(16)} ${rejection}`);

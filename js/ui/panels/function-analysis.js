@@ -3,7 +3,7 @@ import { addrHex, sizeText } from '../../format.js';
 import { showDecompiler, showCfg, showCallGraphPanel } from '../../tools.js';
 import { functionViews, openFunctionView } from '../next-views.js';
 import { decompile as decompileModel } from '../../decompile.js';
-import { t, pick } from '../../i18n.js';
+import { t, pick, isJa } from '../../i18n.js';
 import { buildGoalCandidateSummary, findGoalHighlightLines } from '../function-analysis-presentation.js';
 
 const COMPLETENESS_JA = Object.freeze({
@@ -12,6 +12,16 @@ const COMPLETENESS_JA = Object.freeze({
   truncated:'上限まで',
   unsupported:'未対応',
 });
+const COMPLETENESS_EN = Object.freeze({
+  complete:'complete',
+  partial:'partial',
+  truncated:'truncated',
+  unsupported:'unsupported',
+});
+function completenessLabel(value) {
+  const table = isJa() ? COMPLETENESS_JA : COMPLETENESS_EN;
+  return table[value] ?? value;
+}
 
 function functionName(value, address) {
   return value?.name ?? `sub_${BigInt(address).toString(16).toUpperCase()}`;
@@ -170,18 +180,18 @@ function summaryNextViews(app, sheet, address) {
     capability:{ canDisassemble:app.store?.get?.('canDisassemble') !== false },
     exclude:['report'],
     primary:'pseudocode',
-    ja:true,
+    ja:isJa(),
   });
   if (!views.length) return null;
   const root = el('section', 'next-views');
-  root.append(el('h4', 'sec-title', 'この関数を別の形で見る'));
+  root.append(el('h4', 'sec-title', pick('この関数を別の形で見る', 'See this routine another way')));
   const bar = el('div', 'action-bar');
   const legacy = summaryLegacyOpeners(app);
   for (const view of views) {
     const control = button('', 'action-btn' + (view.primary ? ' strong' : ''), () => {
       const opened = openFunctionView(view, { router:productRouter(), legacy });
       if (opened) sheet.close();
-      else toast('この形では開けませんでした。');
+      else toast(pick('この形では開けませんでした。', 'That view could not be opened.'));
     });
     control.replaceChildren(
       el('span', 'action-label', view.label),
@@ -353,14 +363,14 @@ function renderHighlightedPseudocode(pseudocode, highlightLines) {
 
 export function showFunctions(app) {
   const region = app.store.get('currentRegion');
-  if (!region) { toast('先にファイルを開いてください。'); return; }
+  if (!region) { toast(pick('先にファイルを開いてください。', 'Open a file first.')); return; }
   const initialGen = app?.backend?.gen;
   const initialFile = app?.store?.get?.('fileInfo');
   const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   let sequence = 0;
   let controller = null;
   let debounceTimer = 0;
-  const sheet = new Sheet('関数', {
+  const sheet = new Sheet(pick('関数', 'Functions'), {
     onClose:() => {
       clearTimeout(debounceTimer);
       debounceTimer = 0;
@@ -369,11 +379,11 @@ export function showFunctions(app) {
       controller = null;
     },
   });
-  const status = el('div', 'hint', '関数を確認しています…');
+  const status = el('div', 'hint', pick('関数を確認しています…', 'Loading functions…'));
   const field = el('div', 'field');
   const input = el('input');
   input.type = 'search';
-  input.placeholder = '名前またはアドレスで検索';
+  input.placeholder = pick('名前またはアドレスで検索', 'Search by name or address');
   input.autocapitalize = 'off';
   input.autocomplete = 'off';
   input.spellcheck = false;
@@ -388,9 +398,9 @@ export function showFunctions(app) {
 
   const updateStatus = (completeness, total) => {
     const count = total != null && total >= loaded
-      ? `${total.toLocaleString()} 個中 ${loaded.toLocaleString()} 個を表示`
-      : `${loaded.toLocaleString()} 個`;
-    status.textContent = `${count} · ${COMPLETENESS_JA[completeness] ?? completeness}`;
+      ? pick(`${total.toLocaleString()} 個中 ${loaded.toLocaleString()} 個を表示`, `Showing ${loaded.toLocaleString()} of ${total.toLocaleString()}`)
+      : pick(`${loaded.toLocaleString()} 個`, `${loaded.toLocaleString()} functions`);
+    status.textContent = `${count} · ${completenessLabel(completeness)}`;
   };
 
   const appendRows = (items) => {
@@ -407,7 +417,7 @@ export function showFunctions(app) {
         try { size = typeof item.size === 'bigint' ? item.size : BigInt(item.size); } catch { size = null; }
       }
       if (size != null && size > 0n) details.push(sizeText(size));
-      fragment.append(tapRow(item.name || '名前のない関数', {
+      fragment.append(tapRow(item.name || pick('名前のない関数', 'Unnamed function'), {
         sub:details.join('  ·  '),
         onTap:() => { sheet.close(); app.goToFunction(addr); },
       }));
@@ -443,7 +453,7 @@ export function showFunctions(app) {
       updateMore(current, page.completeness, page.total);
     } catch (error) {
       if (current !== sequence || signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
-      alertDialog('関数を調べられませんでした', userError(error));
+      alertDialog(pick('関数を調べられませんでした', 'Could not inspect functions'), userError(error));
       updateMore(current, pager.completeness, pager.total);
     } finally {
       if (current === sequence) loading = false;
@@ -457,7 +467,7 @@ export function showFunctions(app) {
     controller = activeController;
     const signal = activeController.signal;
     const text = input.value.trim();
-    status.textContent = '関数を確認しています…';
+    status.textContent = pick('関数を確認しています…', 'Loading functions…');
     results.replaceChildren();
     pager = createFunctionPager((offset, options) => functionPage(app, text, options.signal, offset));
     loaded = 0;
@@ -468,19 +478,19 @@ export function showFunctions(app) {
       if (current !== sequence || signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
       if (page.unsupported) {
         const reason = page.status?.reason ? `（${page.status.reason}）` : '';
-        status.textContent = `関数一覧は現在の解析経路では利用できません${reason}。`;
-        results.append(tapRow('関数一覧を作れませんでした', { disabled:true }));
+        status.textContent = pick(`関数一覧は現在の解析経路では利用できません${reason}。`, `Function list is unavailable in this analysis path${reason}.`);
+        results.append(tapRow(pick('関数一覧を作れませんでした', 'Could not build function list'), { disabled:true }));
         return;
       }
       loaded = page.value.length;
       appendRows(page.value);
-      if (!page.value.length) results.append(tapRow('見つかりませんでした', { disabled:true }));
+      if (!page.value.length) results.append(tapRow(pick('見つかりませんでした', 'No matches found'), { disabled:true }));
       updateStatus(page.completeness, page.total);
       updateMore(current, page.completeness, page.total);
     } catch (error) {
       if (error?.name === 'AbortError' || signal.aborted || current !== sequence || !isCurrentBinary()) return;
       status.textContent = '';
-      alertDialog('関数を調べられませんでした', userError(error));
+      alertDialog(pick('関数を調べられませんでした', 'Could not inspect functions'), userError(error));
     }
   };
   input.addEventListener('input', () => {
@@ -498,13 +508,13 @@ export function showFunctionSummary(app, row, options = {}) {
   if (!region) return;
   const address = app.viewer?.rowAddress?.(row) ?? null;
   if (address == null) {
-    toast('この行のアドレスを取得できませんでした。');
+    toast(pick('この行のアドレスを取得できませんでした。', 'Could not resolve the address for this row.'));
     return;
   }
 
   const controller = new AbortController();
-  const sheet = new Sheet('関数の要約', { onClose:() => controller.abort('function-summary-closed') });
-  const status = el('div', 'hint', '同じ解析スナップショットから要約を作っています…');
+  const sheet = new Sheet(pick('関数の要約', 'Function summary'), { onClose:() => controller.abort('function-summary-closed') });
+  const status = el('div', 'hint', pick('同じ解析スナップショットから要約を作っています…', 'Building summary from the current analysis snapshot…'));
   sheet.body.append(status);
 
   const initialGen = app?.backend?.gen;
@@ -518,7 +528,7 @@ export function showFunctionSummary(app, row, options = {}) {
 
       const fn = bundle.fn;
       if (!fn || fn.value == null || fn.completeness === 'unsupported') {
-        sheet.body.append(noteBox(`この関数は現在の解析経路では扱えません${fn?.status?.reason ? `（${fn.status.reason}）` : ''}。`));
+        sheet.body.append(noteBox(pick(`この関数は現在の解析経路では扱えません${fn?.status?.reason ? `（${fn.status.reason}）` : ''}。`, `This function is unavailable in the current analysis path${fn?.status?.reason ? ` (${fn.status.reason})` : ''}.`)));
         return;
       }
 
@@ -577,8 +587,8 @@ export function showFunctionSummary(app, row, options = {}) {
       sheet.body.append(head);
 
       const facts = list();
-      facts.append(tapRow('解析状態', {
-        sub:`${COMPLETENESS_JA[fn.completeness] ?? fn.completeness} · ${architecture}${abi ? ` · ${abi}` : ''}`,
+      facts.append(tapRow(pick('解析状態', 'Analysis status'), {
+        sub:`${completenessLabel(fn.completeness)} · ${architecture}${abi ? ` · ${abi}` : ''}`,
         disabled:true,
       }));
       let start = target;
@@ -590,12 +600,12 @@ export function showFunctionSummary(app, row, options = {}) {
         try { end = BigInt(value.endAddress); } catch { end = null; }
       }
       if (end != null && end > start) {
-        facts.append(tapRow('解析範囲', {
+        facts.append(tapRow(pick('解析範囲', 'Analysis range'), {
           sub:`${addrHex(start)} – ${addrHex(end)} · ${sizeText(end - start)}`,
           disabled:true,
         }));
       }
-      if (fn.status?.reason) facts.append(tapRow('解析上の注意', { sub:String(fn.status.reason), disabled:true }));
+      if (fn.status?.reason) facts.append(tapRow(pick('解析上の注意', 'Analysis note'), { sub:String(fn.status.reason), disabled:true }));
       sheet.body.append(facts);
 
       if (decompiled) {
@@ -607,7 +617,7 @@ export function showFunctionSummary(app, row, options = {}) {
       const cfg = bundle.cfg?.value ?? value.pipeline?.cfg ?? null;
       if (Array.isArray(cfg?.blocks)) {
         const edgeCount = cfg.blocks.reduce((sum, block) => sum + (block.successors?.length || 0), 0);
-        sheet.body.append(el('div', 'hint', `制御フロー: ${cfg.blocks.length} blocks · ${edgeCount} edges`));
+        sheet.body.append(el('div', 'hint', pick(`制御フロー: ${cfg.blocks.length} ブロック · ${edgeCount} エッジ`, `Control flow: ${cfg.blocks.length} blocks · ${edgeCount} edges`)));
       }
 
       const views = summaryNextViews(app, sheet, target);
@@ -615,7 +625,7 @@ export function showFunctionSummary(app, row, options = {}) {
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
       status.textContent = '';
-      alertDialog('解析できませんでした', userError(error));
+      alertDialog(pick('解析できませんでした', 'Analysis failed'), userError(error));
     }
   })();
 }

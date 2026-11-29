@@ -6,6 +6,32 @@ import { gzipSync } from 'node:zlib';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+const LLVM_FALLBACK_DIRS = [
+  '/usr/lib/llvm-14/bin',
+  '/usr/lib/llvm-18/bin',
+  '/usr/lib/llvm-17/bin',
+  '/usr/lib/llvm-16/bin',
+  '/usr/lib/llvm-15/bin',
+];
+
+function resolveWasmTool(name) {
+  const pathEntries = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of [...pathEntries, ...LLVM_FALLBACK_DIRS]) {
+    const candidate = path.join(dir, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return name;
+}
+
+const CLANG = resolveWasmTool('clang');
+const CLANGXX = resolveWasmTool('clang++');
+const WASM_OPT = resolveWasmTool('wasm-opt');
+const TOOL_ENV = (() => {
+  const current = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const extras = LLVM_FALLBACK_DIRS.filter((dir) => fs.existsSync(dir) && !current.includes(dir));
+  return extras.length ? { ...process.env, PATH: [...current, ...extras].join(path.delimiter) } : process.env;
+})();
+
 // Legacy C WASM targets (built automatically when source files are present).
 const LEGACY_C_TARGETS = [
   {
@@ -136,13 +162,13 @@ function buildLegacyCTarget(target, tmpDir) {
     rawWasm,
     srcPath,
   ];
-  execFileSync('clang', clangArgs, { stdio: 'inherit' });
+  execFileSync(CLANG, clangArgs, { stdio: 'inherit', env: TOOL_ENV });
 
   fs.mkdirSync(path.dirname(optWasm), { recursive: true });
   execFileSync(
-    'wasm-opt',
+    WASM_OPT,
     ['-O3', ...(target.simd ? ['--enable-simd'] : []), '-o', optWasm, rawWasm],
-    { stdio: 'inherit' },
+    { stdio: 'inherit', env: TOOL_ENV },
   );
 
   const wasmBytes = fs.readFileSync(optWasm);
@@ -267,7 +293,7 @@ function buildHexEngineUnified(tmpDir) {
       fs.writeFileSync(path.join(stubInc, rel), '#pragma once\n', 'utf8');
     }
     const demangleObj = path.join(tmpDir, 'llvm_demangle_wasm.o');
-    execFileSync('clang++', [
+    execFileSync(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
       '-Os',
@@ -286,7 +312,7 @@ function buildHexEngineUnified(tmpDir) {
       '-o',
       demangleObj,
       llvmDemangleSrc,
-    ], { stdio: 'inherit' });
+    ], { stdio: 'inherit', env: TOOL_ENV });
     extraObjs.push(demangleObj);
   }
 
@@ -339,7 +365,7 @@ function buildHexEngineUnified(tmpDir) {
     ].join('\n'), 'utf8');
 
     const swiftObj = path.join(tmpDir, 'swift_demangle_wasm.o');
-    execFileSync('clang++', [
+    execFileSync(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
       '-Os',
@@ -357,7 +383,7 @@ function buildHexEngineUnified(tmpDir) {
       '-o',
       swiftObj,
       swiftDemangleSrc,
-    ], { stdio: 'inherit' });
+    ], { stdio: 'inherit', env: TOOL_ENV });
     extraObjs.push(swiftObj);
   }
 
@@ -387,7 +413,7 @@ function buildHexEngineUnified(tmpDir) {
       'utf8'
     );
     const msvcObj = path.join(tmpDir, 'msvc_demangle_wasm.o');
-    execFileSync('clang++', [
+    execFileSync(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
       '-Os',
@@ -404,7 +430,7 @@ function buildHexEngineUnified(tmpDir) {
       '-o',
       msvcObj,
       msvcDemangleSrc,
-    ], { stdio: 'inherit' });
+    ], { stdio: 'inherit', env: TOOL_ENV });
     extraObjs.push(msvcObj);
   }
 
@@ -432,13 +458,13 @@ function buildHexEngineUnified(tmpDir) {
     ...srcs,
     ...extraObjs,
   ];
-  execFileSync('clang++', clangArgs, { stdio: 'inherit' });
+  execFileSync(CLANGXX, clangArgs, { stdio: 'inherit', env: TOOL_ENV });
 
   fs.mkdirSync(path.dirname(optWasm), { recursive: true });
   execFileSync(
-    'wasm-opt',
+    WASM_OPT,
     ['-O3', '--enable-bulk-memory', '-o', optWasm, rawWasm],
-    { stdio: 'inherit' },
+    { stdio: 'inherit', env: TOOL_ENV },
   );
 
   const wasmBytes = fs.readFileSync(optWasm);

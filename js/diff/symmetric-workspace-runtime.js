@@ -176,8 +176,19 @@ function demoteIncompleteAbsenceClaims(result, reason) {
     new:[],
     unresolved:[...(result.unresolved || []), ...unresolved],
     changes:[...keep, ...unresolved].sort((a, b) => {
-      const x = a.before?.address ?? a.after?.address ?? 0n;
-      const y = b.before?.address ?? b.after?.address ?? 0n;
+      const toBig = (v) => {
+        if (typeof v === 'bigint') return v;
+        if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v);
+        if (typeof v === 'string') {
+          const s = v.trim();
+          if (/^(?:0[xX][0-9a-fA-F]+|[+-]?[0-9]+)$/.test(s)) {
+            try { return BigInt(s); } catch { /* fall through */ }
+          }
+        }
+        return 0n;
+      };
+      const x = toBig(a.before?.address ?? a.after?.address);
+      const y = toBig(b.before?.address ?? b.after?.address);
       return x < y ? -1 : x > y ? 1 : 0;
     }),
   };
