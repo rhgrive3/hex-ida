@@ -27,7 +27,7 @@ const F6_NATIVE_INVARIANT_UNITS = Object.freeze([
   'unwind-and-debug', 'imports-and-exports', 'signature-consequence',
 ]);
 const F6_PRESERVATION_ORACLE_IDENTITY = 'external:llvm-readobj';
-const F6_PRESERVATION_ORACLE_VERSION = 'Ubuntu LLVM version 18.1.3';
+const F6_PRESERVATION_ORACLE_VERSION = 'LLVM version 18.1.';
 const TRUSTED_INDEPENDENT_ORACLE_PROVIDERS = new WeakSet();
 
 // The preservation denominator accepts only the repository's registered

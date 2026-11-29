@@ -133,8 +133,7 @@
               "package-dependency-content-identity-required",
               "package-dependency-version-required",
               "package-dependency-not-pinned",
-              "found.contentHash !== dependency.contentHash",
-              "found.packageVersion !== dependency.packageVersion"
+              "item.contentHash === dependency.contentHash && item.packageVersion === dependency.packageVersion"
             ]
           }
         },
@@ -145,7 +144,7 @@
             "type": "source-includes",
             "path": "js/phase12/package-envelope.js",
             "markers": [
-              "sort((a, b) => a.packageId.localeCompare(b.packageId) || a.contentHash.localeCompare(b.contentHash))"
+              "sort((a, b) => (a.packageId < b.packageId ? -1 : a.packageId > b.packageId ? 1 : 0) || (a.contentHash < b.contentHash ? -1 : a.contentHash > b.contentHash ? 1 : 0))"
             ]
           }
         },

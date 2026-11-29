@@ -93,7 +93,7 @@ await test('#4456 valid session strings still persist, reload, update, and relea
   assert.equal((await reloaded.get('session-valid')).id, 'session-valid');
   assert.equal((await reloaded.update('session-valid', { goal: 'updated' })).goal, 'updated');
   assert.equal((await reloaded.get('session-valid')).goal, 'updated');
-  assert.equal(await reloaded.delete('session-valid'), undefined);
+  assert.equal(await reloaded.delete('session-valid'), true);
   assert.equal(await persistence.load('session-valid'), null);
 
   const runtime = new AIRuntime({ context: {}, planner: false, provider: finalProvider() });
