@@ -357,7 +357,11 @@ export function createSandboxMonitor(options) {
 }
 
 async function raceSandboxFailure(operation, failure) {
-  return Promise.race([operation, failure.then((error) => Promise.reject(error))]);
+  const op = Promise.resolve(operation);
+  const fail = Promise.resolve(failure).then((error) => Promise.reject(error));
+  op.catch(() => {});
+  fail.catch(() => {});
+  return Promise.race([op, fail]);
 }
 
 function normalizeRuntimeSource(value) {

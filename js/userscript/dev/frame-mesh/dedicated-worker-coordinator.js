@@ -35,7 +35,9 @@ export class DedicatedWorkerCoordinator {
   async nudge(args={}) {
     const c=this.assertClaim(args);
     if (this.pendingTerminal) {
-      const initial = await Promise.race([Promise.resolve().then(() => this.controller.nudge(c)), this.pendingTerminal.closePromise]);
+      const op = Promise.resolve().then(() => this.controller.nudge(c));
+      op.catch(() => {});
+      const initial = await Promise.race([op, this.pendingTerminal.closePromise]);
       return this.withIdentity(initial);
     }
     return this.runTurn(() => this.controller.nudge(c), { allowImmediate:true });
@@ -82,7 +84,9 @@ export class DedicatedWorkerCoordinator {
   async runTurn(operation,{allowImmediate=false}={}) {
     const pending=this.armTerminal();
     try {
-      const initial=await Promise.race([Promise.resolve().then(operation), pending.closePromise]);
+      const op=Promise.resolve().then(operation);
+      op.catch(()=>{});
+      const initial=await Promise.race([op, pending.closePromise]);
       if(allowImmediate&&initial?.outcome==='still-working') { if(this.pendingTerminal===pending)this.pendingTerminal=null; pending.resolve(initial); return this.withIdentity(initial); }
       await pending.promise;
       return this.lastResult||this.withIdentity(this.controller.result());
