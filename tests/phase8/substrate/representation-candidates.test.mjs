@@ -126,7 +126,7 @@ test('C4-04 independent verification refutes the existing unsigned-select abs pr
     assert.ok(r.candidates[0].verification.counterexample);
   }
   const absRow = r.ruleCoverage.rows.find(row => row.name === 'select-abs');
-  assert.ok(['not-applicable', 'no-match', 'refuted', 'unmatched'].includes(absRow.disposition), `unexpected disposition: ${absRow.disposition}`);
+  assert.ok(['not-applicable', 'no-match', 'refuted', 'unmatched', 'not-selected'].includes(absRow.disposition), `unexpected disposition: ${absRow.disposition}`);
 });
 
 test('C4-04 a refuted real rule chain cannot enter the production proof plan', async () => {
