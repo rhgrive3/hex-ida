@@ -18,7 +18,7 @@ import { MODE_ITEMS, STYLE_ITEMS, SCOPE_ITEMS, scopeLabel } from './modes.js';
 import { renderTurn } from '../render/message.js';
 import { conversationTitle } from './conversations.js';
 import { applyStatus, capabilityApi, callSafely, normalizeCapabilities, selectionLabel } from './model-picker.js';
-import { openModelMenu, openSessionMenu } from './session-menu.js';
+import { openModelMenu, openSessionMenu, trackExpanded } from './session-menu.js';
 
 const MAX_RENDERED_TURNS = 40;
 
@@ -86,12 +86,14 @@ export function createPanel({ session, handlers }) {
   const contextBar = h('div', 'ai-context-bar');
   const scopeChip = uiButton('', { cls: 'ai-chip ai-scope-chip' });
   scopeChip.setAttribute('aria-haspopup', 'menu');
+  scopeChip.setAttribute('aria-expanded', 'false');
   scopeChip.addEventListener('click', (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
     menu(SCOPE_ITEMS.map((item) => ({
       label: (isJa() ? item.ja : item.en) + (item.id === session.scope ? ' ✓' : ''),
       action: () => handlers.onScope(item.id),
     })), rect.left + rect.width / 2, rect.bottom + 4);
+    trackExpanded(scopeChip);
   });
   const contextChip = uiButton('', { cls: 'ai-chip ai-context-chip', onClick: () => handlers.onContextTap() });
   contextBar.append(styles, scopeChip, contextChip);
@@ -144,6 +146,7 @@ export function createPanel({ session, handlers }) {
   };
   input.addEventListener('input', grow);
   input.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key !== 'Enter' || event.shiftKey) return;
     /* Touch keyboards put Enter where a newline is expected; there the send
        button is the only thing that sends. */
@@ -191,14 +194,19 @@ export function createPanel({ session, handlers }) {
   const capabilityFns = capabilityApi(session.engine);
   let capabilities = normalizeCapabilities(null);
   let capabilityRequest = null;
+  let destroyed = false;
 
   function loadCapabilities() {
+    if (destroyed) return Promise.resolve();
     if (capabilityRequest) return capabilityRequest;
     const request = (async () => {
       const advertised = await callSafely(capabilityFns.capabilities);
+      if (destroyed) return;
       const status = await callSafely(capabilityFns.status);
+      if (destroyed) return;
       capabilities = applyStatus(normalizeCapabilities(advertised), status);
       const current = await callSafely(capabilityFns.get);
+      if (destroyed) return;
       if (current && typeof current === 'object' && !session.current.provider) {
         session.setSelection({
           provider: current.provider == null ? null : current.provider,
@@ -281,6 +289,7 @@ export function createPanel({ session, handlers }) {
   }
 
   function update({ stick = true } = {}) {
+    if (destroyed) return;
     const shouldStick = stick && atBottom();
     if (typeof session.syncNamespace === 'function') session.syncNamespace();
     loadCapabilities();
@@ -343,6 +352,11 @@ export function createPanel({ session, handlers }) {
     body,
     refresh,
     capabilities: () => capabilities,
+    destroy() {
+      destroyed = true;
+      capabilityRequest = null;
+      root.remove();
+    },
     describeState() {
       return {
         mode: session.mode, style: session.style, scope: session.scope, busy: session.busy,

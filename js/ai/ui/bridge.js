@@ -160,9 +160,10 @@ export function createAiEngine(app, options = {}) {
     async deleteSession(conversationId, { reason = 'user-delete' } = {}) {
       if (conversationId == null) return false;
       const key = canonicalConversationId(conversationId);
-      const sessionId = sessions.get(key) || null;
+      let sessionId = sessions.get(key) || null;
       const removed = sessions.delete(key);
       persistConversationBindings(sessions);
+      if (!sessionId) sessionId = persistedSessionForConversation(sessionPersistence, key, localContext);
       if (!sessionId) return removed;
       const deletePersisted = reason === 'user-delete';
       if (core?.releaseSession) await core.releaseSession(sessionId, { deletePersisted });
@@ -492,7 +493,9 @@ function loadConversationBindings() {
   const out = new Map();
   try {
     const raw = JSON.parse(globalThis.localStorage?.getItem?.(CONVERSATION_BINDING_KEY) || '{}');
-    for (const [conversationId, sessionId] of Object.entries(raw || {})) if (conversationId && typeof sessionId === 'string' && sessionId) out.set(conversationId, sessionId);
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [conversationId, sessionId] of Object.entries(raw)) if (conversationId && typeof sessionId === 'string' && sessionId) out.set(conversationId, sessionId);
+    }
   } catch { /* optional persistence */ }
   return out;
 }

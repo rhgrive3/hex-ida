@@ -37,7 +37,17 @@ function nameAt(app, addr) {
 function reasonText(reason) {
   if (reason == null) return '';
   if (typeof reason === 'string') return reason;
-  return String(reason.label || reason.text || reason.detail || reason.kind || reason.code || '');
+  if (typeof reason.label === 'string' && reason.label) return reason.label;
+  if (typeof reason.text === 'string' && reason.text) return reason.text;
+  if (typeof reason.detail === 'string' && reason.detail) return reason.detail;
+  if (reason.detail && typeof reason.detail === 'object') {
+    const d = reason.detail;
+    const concrete = d.text || d.string || d.name || d.field || d.fromName || d.toName || d.vendor || d.algo || '';
+    const base = String(reason.code || reason.kind || '');
+    if (concrete && base) return `${base}: ${concrete}`;
+    if (concrete) return String(concrete);
+  }
+  return String(reason.kind || reason.code || '');
 }
 
 function targetOf(app, pin) {

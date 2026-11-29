@@ -475,7 +475,8 @@ export function createManualRecoveryPopoverController(options = {}) {
   function addOrUpdateManualSegment(entry) {
     const res = validateManualSegment(entry, { arch });
     if (!res.valid) return fail(res.errors);
-    if (state.manualSegments.length >= MAX_MANUAL_SEGMENTS) {
+    const exists = state.manualSegments.some((s) => s.startVa === res.normalized.startVa);
+    if (!exists && state.manualSegments.length >= MAX_MANUAL_SEGMENTS) {
       return fail([`Manual segment limit reached (${MAX_MANUAL_SEGMENTS})`]);
     }
     applyMutation((c) => {
@@ -488,7 +489,9 @@ export function createManualRecoveryPopoverController(options = {}) {
   }
 
   function removeManualSegment(startVa) {
-    const normVa = toHexVa(parseVa(startVa) ?? 0n);
+    const parsed = parseVa(startVa);
+    if (parsed == null) return fail(['startVa must be a valid VA']);
+    const normVa = toHexVa(parsed);
     applyMutation((c) => {
       c.manualSegments = c.manualSegments.filter((s) => s.startVa !== normVa);
     });
@@ -507,8 +510,11 @@ export function createManualRecoveryPopoverController(options = {}) {
   }
 
   function detachFuncChunk(funcVa, startVa) {
-    const fVa = toHexVa(parseVa(funcVa) ?? 0n);
-    const sVa = toHexVa(parseVa(startVa) ?? 0n);
+    const parsedFunc = parseVa(funcVa);
+    const parsedStart = parseVa(startVa);
+    if (parsedFunc == null || parsedStart == null) return fail(['funcVa and startVa must be valid VAs']);
+    const fVa = toHexVa(parsedFunc);
+    const sVa = toHexVa(parsedStart);
     applyMutation((c) => {
       const idx = c.funcChunks.findIndex((x) => x.funcVa === fVa && x.startVa === sVa);
       if (idx >= 0) c.funcChunks[idx] = { ...c.funcChunks[idx], detached: true };
@@ -528,7 +534,9 @@ export function createManualRecoveryPopoverController(options = {}) {
   }
 
   function removeCustomAbi(funcVa) {
-    const fVa = toHexVa(parseVa(funcVa) ?? 0n);
+    const parsed = parseVa(funcVa);
+    if (parsed == null) return fail(['funcVa must be a valid VA']);
+    const fVa = toHexVa(parsed);
     applyMutation((c) => {
       c.customAbis = c.customAbis.filter((a) => a.funcVa !== fVa);
     });
@@ -586,15 +594,18 @@ export function createManualRecoveryPopoverController(options = {}) {
   }
 
   function loadState(snapshot = {}) {
+    const src = snapshot && typeof snapshot === 'object' ? snapshot : {};
     undoStack.length = 0;
     redoStack.length = 0;
     state = {
       ...state,
-      manualSegments: Array.isArray(snapshot.manualSegments) ? snapshot.manualSegments.map((x) => ({ ...x })) : [],
-      funcChunks: Array.isArray(snapshot.funcChunks) ? snapshot.funcChunks.map((x) => ({ ...x })) : [],
-      customAbis: Array.isArray(snapshot.customAbis) ? snapshot.customAbis.map((x) => ({ ...x })) : [],
-      stackSlotOverrides: Array.isArray(snapshot.stackSlotOverrides) ? snapshot.stackSlotOverrides.map((x) => ({ ...x })) : [],
-      shiftedPtrs: Array.isArray(snapshot.shiftedPtrs) ? snapshot.shiftedPtrs.map((x) => ({ ...x })) : [],
+      manualSegments: Array.isArray(src.manualSegments) ? src.manualSegments.map((x) => ({ ...x })) : [],
+      funcChunks: Array.isArray(src.funcChunks) ? src.funcChunks.map((x) => ({ ...x })) : [],
+      customAbis: Array.isArray(src.customAbis)
+        ? src.customAbis.map((x) => ({ ...x, args: Array.isArray(x?.args) ? x.args.map((a) => ({ ...a })) : [] }))
+        : [],
+      stackSlotOverrides: Array.isArray(src.stackSlotOverrides) ? src.stackSlotOverrides.map((x) => ({ ...x })) : [],
+      shiftedPtrs: Array.isArray(src.shiftedPtrs) ? src.shiftedPtrs.map((x) => ({ ...x })) : [],
       lastError: null,
       revision: state.revision + 1,
     };
@@ -658,11 +669,25 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
   let destroyed = false;
+  let closedNotified = false;
+  let wasOpen = Boolean(controller.getState().open);
   let destroy = () => {};
-  closeBtn.addEventListener('click', () => {
-    controller.close();
+  const notifyClosed = () => {
+    if (closedNotified) return;
+    closedNotified = true;
     destroy();
     if (typeof options.onClose === 'function') options.onClose();
+  };
+  closeBtn.addEventListener('click', () => {
+    controller.close();
+    notifyClosed();
+  }, { signal });
+  root.addEventListener('keydown', (ev) => {
+    if (ev?.key === 'Escape' && !ev.defaultPrevented) {
+      ev.preventDefault?.();
+      controller.close();
+      notifyClosed();
+    }
   }, { signal });
   header.appendChild(closeBtn);
 
@@ -736,6 +761,12 @@ export function renderManualRecoveryPopover(controller, options = {}) {
 
     for (const line of items) {
       listEl.appendChild(el('li', 'hex-recovery-entry', line));
+    }
+    if (wasOpen && !snap.open) {
+      wasOpen = false;
+      notifyClosed();
+    } else {
+      wasOpen = Boolean(snap.open);
     }
   }
 

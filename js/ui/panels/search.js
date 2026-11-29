@@ -504,35 +504,48 @@ export function showSearch(app) {
     status.textContent = items.length
       ? t('search.count', { n: items.length })
       : pick('目的に一致しました。上のボタンから自動解析できます。', 'Matched a goal. Click above to investigate.');
-    const frag = document.createDocumentFragment();
-    for (const item of items.slice(0, PAGE)) {
-      frag.append(tapRow(item.name, {
-        sub: item.sub || (item.addr != null ? addrText(item.addr) : ''),
-        tag: item.badge,
-        tagClass: `search-cat-${item.category}`,
-        mono: item.category === 'function' || item.category === 'field',
-        onTap: () => openUnifiedItem(item),
-      }));
-    }
-    results.append(frag);
+    let shown = 0;
+    const more = tapRow(t('search.more'), { onTap: () => appendUnifiedPage() });
+    const appendUnifiedPage = () => {
+      more.remove();
+      const frag = document.createDocumentFragment();
+      const end = Math.min(items.length, shown + PAGE);
+      for (; shown < end; shown++) {
+        const item = items[shown];
+        frag.append(tapRow(item.name, {
+          sub: item.sub || (item.addr != null ? addrText(item.addr) : ''),
+          tag: item.badge,
+          tagClass: `search-cat-${item.category}`,
+          mono: item.category === 'function' || item.category === 'field',
+          onTap: () => openUnifiedItem(item),
+        }));
+      }
+      results.append(frag);
+      if (shown < items.length) {
+        more.replaceChildren(el('div', null, t('search.showMore', { n: Math.min(PAGE, items.length - shown) })));
+        results.append(more);
+      }
+    };
+    if (items.length) appendUnifiedPage();
   }
   async function run() {
     const text=input.value.trim(); app.store?.set?.({searchQuery:text}); if(!text){toast(t('search.needQuery'));return;}
     if(kind==='addr') { const address=parseAddress(text); if(address==null){toast(t('search.badAddr'));return;} sheet.close(); app.goToAddress(address,{announce:true}); return; }
     if(kind==='unified') {
       runs.cancel('search-replaced');
+      goBtn.textContent=t('btn.find');
       renderUnified(unifiedSearch(app, text));
       return;
     }
     if(!region) return;
-    const controller=runs.replace();
-    results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     const query={regionId:region.id,kind,from:0};
     if(kind==='hex'||kind==='num') {
       const patternText=kind==='num'?numberPattern(text):text; const pattern=patternText?parseHexPattern(patternText):null;
-      if(!pattern){toast(t(kind==='num'?'search.badNum':'search.badHex'));runs.finish(controller,()=>{goBtn.textContent=t('btn.find');});return;}
+      if(!pattern){toast(t(kind==='num'?'search.badNum':'search.badHex'));return;}
       query.kind='hex'; query.hex=pattern;
     } else query.query=text;
+    const controller=runs.replace();
+    results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
       const pager=createSearchPager(app.analysisQueries,snapshot,query);
@@ -575,7 +588,8 @@ export function showSearch(app) {
     }
     const more=tapRow(t('search.more'),{onTap:()=>{void page();}});
     const setMoreLoading=(isLoading)=>{
-      more.disabled=isLoading;
+      more.classList.toggle('disabled',isLoading);
+      more.setAttribute('aria-disabled',isLoading?'true':'false');
       more.setAttribute('aria-busy',isLoading?'true':'false');
       if(isLoading){
         more.replaceChildren(el('div',null,t('status.loading')));
@@ -583,7 +597,8 @@ export function showSearch(app) {
       }
     };
     const addMore=()=>{
-      more.disabled=false;
+      more.classList.remove('disabled');
+      more.setAttribute('aria-disabled','false');
       more.setAttribute('aria-busy','false');
       if(shown>=items.length&&!pager.hasMore){more.remove();return;}
       const remaining=items.length-shown;

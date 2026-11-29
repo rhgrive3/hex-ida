@@ -460,8 +460,10 @@ export class V6Workbench {
     this.displayHints = Object.create(null);
     this.pinnedMasks = Object.create(null);
 
+    this._syncingTypeTx = false;
     this.typeTx = new TypeTransactionManager({
       dirtyCone: this.dirtyCone,
+      dirtyConeIndex: this.dirtyCone,
       captureSnapshot: () => this.exportV2DeltaFields(),
       restoreSnapshot: (snap) => {
         if (snap && typeof snap === 'object') {
@@ -471,12 +473,114 @@ export class V6Workbench {
     });
 
     this.typeEditController = createTypeEditPopoverController({
-      transactionManager: this.typeTx,
+      onCommit: (tx) => {
+        if (this._syncingTypeTx || !tx?.target) return;
+        this._syncingTypeTx = true;
+        let began = false;
+        try {
+          const vaKey = normalizeVaHex(tx.target.va) || String(tx.target.va ?? '0x0');
+          if (!this.typeTx.activeTx) {
+            this.typeTx.begin({
+              label: 'type-edit',
+              requiresPathA2ReDecompile: Boolean(tx.requiresPathA2ReDecompile),
+            });
+            began = true;
+          }
+          if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
+          else delete this.pinnedMasks[vaKey];
+          if (this.app?.notes?.types instanceof Map) {
+            this.app.notes.types.set(vaKey, tx.afterType);
+          }
+          if (began) {
+            this.typeTx.recordDelta('pinMaskDelta', {
+              key: vaKey,
+              before: tx.beforePinned ? 1 : 0,
+              after: tx.afterPinned ? 1 : 0,
+            });
+            this.typeTx.recordDelta('notesDelta', {
+              key: vaKey,
+              before: tx.beforeType,
+              after: tx.afterType,
+            }, { requiresPathA2ReDecompile: Boolean(tx.requiresPathA2ReDecompile) });
+            this.typeTx.commit();
+          }
+        } catch {
+          if (began && this.typeTx.activeTx) {
+            try { this.typeTx.rollback(); } catch { /* ignore */ }
+          }
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
+      onUndo: (tx) => {
+        if (this._syncingTypeTx) return;
+        this._syncingTypeTx = true;
+        try {
+          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          if (vaKey && this.app?.notes?.types instanceof Map) {
+            this.app.notes.types.set(vaKey, tx.beforeType);
+          }
+          if (this.typeTx.canUndo()) this.typeTx.undo();
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
+      onRedo: (tx) => {
+        if (this._syncingTypeTx) return;
+        this._syncingTypeTx = true;
+        try {
+          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          if (vaKey && this.app?.notes?.types instanceof Map) {
+            this.app.notes.types.set(vaKey, tx.afterType);
+          }
+          if (this.typeTx.canRedo()) this.typeTx.redo();
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
     });
     this.slicePanelController = createSlicePanelController();
-    this.exportInteropController = createExportInteropController();
+    this.exportInteropController = createExportInteropController({
+      onImportApplied: (format, res) => {
+        if (format === 'hexdb-delta-v2' && res?.state && typeof res.state === 'object') {
+          this.importV2DeltaFields(res.state);
+        } else if (format === 'interop-json' && res?.model && typeof res.model === 'object') {
+          const notes = this.app?.notes;
+          if (notes && Array.isArray(res.model.functions)) {
+            for (const fn of res.model.functions) {
+              const vaHex = normalizeVaHex(fn?.va);
+              if (!vaHex) continue;
+              if (fn.name && notes.names instanceof Map) notes.names.set(vaHex, String(fn.name));
+              if (fn.sig && notes.types instanceof Map) notes.types.set(vaHex, String(fn.sig));
+            }
+          }
+        }
+      },
+    });
     this.manualRecoveryController = createManualRecoveryPopoverController({
-      transactionManager: this.typeTx,
+      onChange: (recoveryState) => {
+        if (this._syncingTypeTx || !recoveryState || typeof recoveryState !== 'object') return;
+        this._syncingTypeTx = true;
+        let began = false;
+        try {
+          if (!this.typeTx.activeTx) {
+            this.typeTx.begin({ label: 'manual-recovery' });
+            began = true;
+          }
+          const merged = { ...this.exportV2DeltaFields(), ...recoveryState };
+          this.importV2DeltaFields(merged);
+          if (began) {
+            this.typeTx.recordDelta('manualSegmentsDelta', { key: 'recovery', after: recoveryState });
+            this.typeTx.commit();
+          }
+        } catch {
+          if (began && this.typeTx.activeTx) {
+            try { this.typeTx.rollback(); } catch { /* ignore */ }
+          }
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
     });
 
     this._injectedHexSigHubLoader = options.hexsigHubLoader || null;
@@ -1219,13 +1323,26 @@ export class V6Workbench {
       };
       return { kind, controller, mounted: false };
     }
+    const previousFocus = doc.activeElement ?? null;
+    const overlayAc = new AbortController();
     const userOnClose = typeof options.onClose === 'function' ? options.onClose : null;
+    let focusRestored = false;
+    const teardownOverlay = () => {
+      overlayAc.abort();
+      if (!focusRestored) {
+        focusRestored = true;
+        if (previousFocus && previousFocus.isConnected !== false && typeof previousFocus.focus === 'function') {
+          try { previousFocus.focus(); } catch { /* ignore */ }
+        }
+      }
+    };
     let mounted = null;
     mounted = renderFn(controller, {
       document: doc,
       container,
       ...options,
       onClose: () => {
+        teardownOverlay();
         if (this._activePopoverKind === kind) {
           this._activePopoverCleanup = null;
           this._activePopoverKind = null;
@@ -1241,7 +1358,26 @@ export class V6Workbench {
     ) {
       container.appendChild(mounted.element);
     }
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('keydown', (ev) => {
+        if (ev?.key !== 'Escape' || ev.defaultPrevented) return;
+        ev.preventDefault?.();
+        this.closeActivePopover();
+      }, { signal: overlayAc.signal, capture: true });
+      doc.addEventListener('pointerdown', (ev) => {
+        const el = mounted?.element;
+        if (!el || !ev?.target) return;
+        if (typeof el.contains === 'function' && el.contains(ev.target)) return;
+        this.closeActivePopover();
+      }, { signal: overlayAc.signal, capture: true });
+    }
+    const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
+      || mounted?.element;
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      try { focusTarget.focus(); } catch { /* ignore */ }
+    }
     this._activePopoverCleanup = () => {
+      teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
     };
@@ -1809,6 +1945,11 @@ export class V6Workbench {
     const hasProviders = Boolean(providers && typeof providers === 'object');
 
     // 4-case matrix: resetState only on binary switch; initial phase status SKIPPED without providers, IDLE with providers.
+    if (isBinarySwitch) {
+      this.closeActivePopover();
+      this.dirtyCone?.clear?.();
+      this.typeTx?.clear?.();
+    }
     this.cancelAutoAnalysis({ resetState: isBinarySwitch });
     this._binaryKey = key;
     const gen = this._autoGen;

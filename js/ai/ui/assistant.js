@@ -70,6 +70,7 @@ export function installAssistant(app, ui) {
   const session = new AiSession({ engine: sessionEngine });
   let open = false;
   let unread = 0;
+  let focusFrame = 0;
 
   /* Bound after the instance exists: an action may collapse the panel it was
      dispatched from, so the runner needs the finished assistant, not a half
@@ -186,12 +187,22 @@ export function installAssistant(app, ui) {
     applyLayout();
     launcher.setOpen(true);
     panel.update();
-    if (focus) requestAnimationFrame(() => panel.focusComposer());
+    if (focus && typeof requestAnimationFrame === 'function') {
+      if (focusFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(focusFrame);
+      focusFrame = requestAnimationFrame(() => {
+        focusFrame = 0;
+        if (open) panel.focusComposer();
+      });
+    }
   }
 
   function close() {
     if (!open) return;
     open = false;
+    if (focusFrame && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(focusFrame);
+      focusFrame = 0;
+    }
     panel.root.hidden = true;
     uiRoot()?.classList.remove('ai-open', 'ai-docked');
     launcher.setOpen(false);
@@ -199,6 +210,10 @@ export function installAssistant(app, ui) {
   }
 
   function ask(question, options = {}) {
+    if (session.busy) {
+      toast(pick('いまの回答が終わってからにしてください。', 'Wait for the current answer to finish.'));
+      return null;
+    }
     if (!open) openPanel({ focus: false });
     if (options.mode) session.setMode(options.mode);
     if (options.style) session.setStyle(options.style);
@@ -216,7 +231,7 @@ export function installAssistant(app, ui) {
   const unsubscribeSession = session.on((event) => {
     const launcherState = launcherStateForSessionEvent(event.type, session.busy);
     if (launcherState) launcher.setState(launcherState);
-    if (event.type === 'settled' && launcherState === 'idle' && !open) {
+    if (event.type === 'settled' && launcherState === 'idle' && !open && event.turn?.status !== 'cancelled') {
       unread += 1;
       launcher.setUnread(unread);
       launcher.setState('attention');
@@ -283,8 +298,14 @@ export function installAssistant(app, ui) {
         // applyLayout() would re-add `ai-docked` to the UI root for an
         // assistant that no longer exists.
         open = false;
+        if (focusFrame && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(focusFrame);
+          focusFrame = 0;
+        }
         clearTimeout(resizeTimer);
         resizeTimer = 0;
+        session.cancel();
+        session.flushSave();
         document.removeEventListener('keydown', onKey, true);
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
           document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
@@ -295,7 +316,8 @@ export function installAssistant(app, ui) {
         if (unsubscribe) unsubscribe();
         extensionHost.destroy();
         accountControl.destroy();
-        panel.root.remove();
+        if (typeof panel.destroy === 'function') panel.destroy();
+        else panel.root.remove();
         launcher.destroy();
         uiRoot()?.classList.remove('ai-open', 'ai-docked');
         if (window.__hexAi && window.__hexAi.panel === panel) delete window.__hexAi;

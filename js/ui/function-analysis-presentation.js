@@ -121,8 +121,9 @@ export function buildBeginnerFunctionCard(result, name = null, opts = {}) {
   }
 
   const patchImpact = patchImpactPreview(detectPrimaryImpactKind(model, cfg));
-  const startHex = model?.startAddress != null
-    ? '0x' + BigInt(model.startAddress).toString(16).toUpperCase()
+  const startBig = normalizeAddressBigInt(model?.startAddress);
+  const startHex = startBig != null
+    ? '0x' + startBig.toString(16).toUpperCase()
     : null;
 
   const baseCard = {

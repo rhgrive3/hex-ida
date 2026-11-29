@@ -25,7 +25,7 @@ export class NavigationHistory {
   visit(entry) {
     if (!entry) return;
     const current = this.current();
-    if (current && current.key === entry.key) {
+    if (current && current.key != null && current.key === entry.key) {
       this.entries[this.index] = entry;
       this.onChange(this.snapshot());
       return;

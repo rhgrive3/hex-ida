@@ -138,10 +138,18 @@ async function startLegacy({ bridge, parentAuth, apiOrigin }) {
   installUserscriptNetworkBridge();
   installProtectedWorkers();
   const launcher = installLegacyLauncher(host);
-  const authContext = await startChildAuth({
-    apiOrigin, suppliedAuth: parentAuth.auth, showLogin: parentAuth.login,
-    workerClient: parentAuth.extension?.runtime,
-  });
+  let authContext;
+  try {
+    authContext = await startChildAuth({
+      apiOrigin, suppliedAuth: parentAuth.auth, showLogin: parentAuth.login,
+      workerClient: parentAuth.extension?.runtime,
+    });
+  } catch (error) {
+    try { host.remove(); } catch {}
+    try { launcher.remove(); } catch {}
+    try { document.getElementById('hex-userscript-style')?.remove(); } catch {}
+    throw error;
+  }
   installSessionCleanup(() => {
     try { host.remove(); } catch {}
     try { launcher.remove(); } catch {}
@@ -156,6 +164,7 @@ async function startLegacy({ bridge, parentAuth, apiOrigin }) {
     await revealLegacyWhenReady(host, launcher, bridge);
     return Object.freeze({ host, launcher, bridge });
   } catch (error) {
+    try { authContext.close(); } catch {}
     showLegacyFailure(launcher, error);
     throw error;
   }
@@ -179,7 +188,7 @@ function ensureLegacyStyle() {
   style = document.createElement('style');
   style.id = 'hex-userscript-style';
   style.textContent = PROTECTED_HOST.scopedCss;
-  document.head.append(style);
+  (document.head || document.documentElement).append(style);
   return style;
 }
 

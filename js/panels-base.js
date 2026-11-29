@@ -402,6 +402,15 @@ function blockListSection(app, model, sheet, region) {
   return ul;
 }
 
+function jumpToRegionRow(app, region, row, { select = true } = {}) {
+  if (region && app.store?.get?.('currentRegion') !== region) {
+    app.selectRegion?.(region, { silent: true });
+  }
+  app.viewer.goToRow(row, 'third');
+  if (select) app.viewer.select(row, false);
+  app.viewer.mark(row);
+}
+
 /** ひとつの「処理」の詳細。ここで初めて ARM64 が出てくる。 */
 export function showBlockDetail(app, model, b, region) {
   const sheet = new Sheet(blockTitle(b));
@@ -467,9 +476,7 @@ export function showBlockDetail(app, model, b, region) {
   const actions = el('div', 'detail-actions');
   actions.append(button(pick('この処理の先頭へ移動', 'Go to this step'), 'chip', () => {
     sheet.close();
-    app.viewer.goToRow(b.startRow, 'third');
-    app.viewer.select(b.startRow, false);
-    app.viewer.mark(b.startRow);
+    jumpToRegionRow(app, region, b.startRow);
   }));
   body.append(actions);
 }
@@ -921,9 +928,10 @@ function pickCodeRegion(app) {
 /* ── 命令の詳細（このアプリの主役） ──────────────────────── */
 
 export function showDetail(app, row) {
+  let refreshHandler = null;
   const sheet = new Sheet(t('detail.title'), {
     anchor: 'bottom', dim: 'light',
-    onClose: () => { app.detailRefresh = null; },
+    onClose: () => { if (app.detailRefresh === refreshHandler) app.detailRefresh = null; },
   });
   const body = sheet.body;
   const region = app.store.get('currentRegion');
@@ -940,10 +948,11 @@ export function showDetail(app, row) {
   };
   refresh();
   // チャンクが遅れて届いたら、命令名が埋まった時点で描き直す
-  app.detailRefresh = () => {
+  refreshHandler = () => {
     const d = app.viewer.rowData(row);
     if (d && d.mnemonic != null && !container.dataset.filled) refresh();
   };
+  app.detailRefresh = refreshHandler;
 }
 
 function renderDetail(app, sheet, root, d, row, region) {
@@ -1229,10 +1238,10 @@ function prevRow(app, row) {
 
 /** "FD 7B BF A9" → CPU から見た 1 個の 32 ビット値。 */
 function wordValue(hex) {
-  const parts = String(hex).replace(/\s+/g, '').match(/.{2}/g);
-  if (!parts || parts.length !== 4) return null;
+  const clean = String(hex ?? '').replace(/\s+/g, '');
+  if (!/^[0-9a-fA-F]{8}$/.test(clean)) return null;
   let v = 0;
-  for (let i = 3; i >= 0; i--) v = (v * 256) + parseInt(parts[i], 16);
+  for (let i = 3; i >= 0; i--) v = (v * 256) + parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   return v >>> 0;
 }
 
@@ -1283,7 +1292,10 @@ export function instructionMenu(app, row, x, y) {
   const sel = app.viewer.rangeMode ? app.viewer.selectionRange() : null;
   if (sel) { rangeCopyMenu(app, x, y); return; }
 
-  const d = app.viewer.rowData(row) || {};
+  const raw = app.viewer.rowData(row) || {};
+  const resolvedAddress = raw.address ?? app.viewer.rowAddress?.(row) ?? null;
+  const d = resolvedAddress != null && raw.address == null ? { ...raw, address: resolvedAddress } : raw;
+  const hasAddr = d.address != null;
   const asm = ((d.mnemonic || '') + ' ' + (d.operands || '')).trim();
   const sb = semanticBlockAt(app, row);
   const jumpTarget = instructionJumpTarget(d);
@@ -1293,25 +1305,25 @@ export function instructionMenu(app, row, x, y) {
         return targetSym ? prettyName(targetSym) : addrHex(jumpTarget);
       })()
     : null;
-  const hasBookmark = d.address != null && !!app.bookmarks?.has?.(d.address);
+  const hasBookmark = hasAddr && !!app.bookmarks?.has?.(d.address);
   /* AI は 1 行だけ足す。動詞は「AI に聞く…」の下に置いて、このメニューを太らせない。 */
   const assistant = typeof window !== 'undefined' ? window.__hexAi : null;
   menu([
-    ...(d.address != null ? [{ header: addrHex(d.address), sub: asm || null }] : []),
+    ...(hasAddr ? [{ header: addrHex(d.address), sub: asm || null }] : []),
     ...(assistant ? [askAiMenuItem(assistant, instructionAiItems(assistant, { address: d.address, text: asm }), { x, y })] : []),
     ...(jumpTarget != null ? [{
       label: pick(`${jumpLabel} へジャンプ`, `Jump to ${jumpLabel}`),
       action: () => app.goToAddress(jumpTarget, { announce: true }),
     }] : []),
-    { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'pseudocode') },
-    { label: pick('相互参照 (X)', 'Xrefs (X)'),
-      action: () => showXrefs(app, d.address) },
-    { label: pick('名前を付ける (N)', 'Rename (N)'),
-      action: () => showRename(app, functionStartOf(app, d.address)) },
-    { label: pick('メモを書く (;)', 'Comment (;)'),
-      action: () => showComment(app, d.address) },
-    ...(d.address != null && app.bookmarks ? [
+    { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'pseudocode'); } },
+    { label: pick('相互参照 (X)', 'Xrefs (X)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showXrefs(app, d.address); } },
+    { label: pick('名前を付ける (N)', 'Rename (N)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showRename(app, functionStartOf(app, d.address)); } },
+    { label: pick('メモを書く (;)', 'Comment (;)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showComment(app, d.address); } },
+    ...(hasAddr && app.bookmarks ? [
       {
         label: hasBookmark
           ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)')
@@ -1330,7 +1342,7 @@ export function instructionMenu(app, row, x, y) {
         action: () => editInstructionBookmarkNote(app, d.address),
       }] : []),
     ] : []),
-    { label: t('detail.copyAddress'), action: () => copyText(addrHex(d.address), t('toast.copyAddress')) },
+    { label: t('detail.copyAddress'), disabled: !hasAddr, action: () => { if (hasAddr) copyText(addrHex(d.address), t('toast.copyAddress')); } },
     { label: t('detail.copyHex'), action: () => copyText(d.bytes || '', t('toast.copyHex')) },
     { label: t('detail.copyAsm'), action: () => copyText(asm, t('toast.copyAsm')) },
     '-',
@@ -1339,23 +1351,23 @@ export function instructionMenu(app, row, x, y) {
       label: pick('この処理を見る', 'Show this step') + '（' + blockTitle(sb) + '）',
       action: () => showBlockDetail(app, app.semantic.model, sb, app.store.get('currentRegion')),
     }] : []),
-    { label: pick('この関数を調べる', 'Investigate this function'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'report') },
+    { label: pick('この関数を調べる', 'Investigate this function'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'report'); } },
     ...(sb ? [{
       label: pick('この値の行き先を追う', 'Follow this value'),
       action: () => showValueFlow(app, app.semantic.model, row, app.store.get('currentRegion')),
     }] : []),
-    { label: pick('制御フロー図を見る', 'Show control-flow graph'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'flow') },
-    { label: pick('呼び出し図を見る', 'Show call graph'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'calls') },
-    { label: pick('引数と戻り値を調べる', 'Show arguments and return value'),
-      action: () => showTypes(app, functionStartOf(app, d.address)) },
-    { label: pick('アドレスの対応を見る', 'Show address mapping'), action: () => showAddressInfo(app, d.address) },
-    { label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'),
-      action: () => showPatchEditor(app, d.address, { mnemonic: d.mnemonic, operands: d.operands, address: d.address }) },
-    { label: pick('ここから実行してみる', 'Run from here'),
-      action: () => showDebugger(app, functionStartOf(app, d.address)) },
+    { label: pick('制御フロー図を見る', 'Show control-flow graph'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'flow'); } },
+    { label: pick('呼び出し図を見る', 'Show call graph'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'calls'); } },
+    { label: pick('引数と戻り値を調べる', 'Show arguments and return value'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showTypes(app, functionStartOf(app, d.address)); } },
+    { label: pick('アドレスの対応を見る', 'Show address mapping'), disabled: !hasAddr, action: () => { if (hasAddr) showAddressInfo(app, d.address); } },
+    { label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showPatchEditor(app, d.address, { mnemonic: d.mnemonic, operands: d.operands, address: d.address }); } },
+    { label: pick('ここから実行してみる', 'Run from here'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showDebugger(app, functionStartOf(app, d.address)); } },
     '-',
     { label: t('detail.selectRows'), action: () => app.startSelection(row) },
   ], x, y);
@@ -2796,7 +2808,7 @@ export function showPinned(app, pin) {
    * 行く道が、材料の有無で消えていた。
    */
   actions.append(button(pick('数の流れを見る', 'Show the number flow'), 'chip', () => {
-    const target = flow || flowHost;
+    const target = (flow && flow.isConnected) ? flow : flowHost;
     if (!target) return;
     target.scrollIntoView({ block: 'center' });
     if (typeof target.focus === 'function') target.focus({ preventScroll: true });
@@ -3671,12 +3683,12 @@ export function showDataTable(app, schema) {
   input.placeholder = pick('例: 4（左から 4 番目）', 'e.g. 4 (the 4th column)');
   const go = () => {
     const nth = Number(input.value);
-    if (!(nth >= 1)) {
-      answer.textContent = pick('1 以上の数を入れてください。', 'Enter a number of 1 or more.');
+    if (!Number.isSafeInteger(nth) || nth < 1) {
+      answer.textContent = pick('1 以上の整数を入れてください。', 'Enter a whole number of 1 or more.');
       return;
     }
     const off = columnToOffset(schema, nth - 1);
-    if (off == null) {
+    if (off == null || !Number.isSafeInteger(off)) {
       answer.textContent = pick(
         'この表は ' + (b.columns != null ? b.columns + ' 列までです。' : '列の数が読み取れていません。'),
         b.columns != null ? 'This table only has ' + b.columns + ' columns.' : 'The column count could not be read.');
@@ -3729,7 +3741,7 @@ export function showCandidates(app, goal) {
   const candEpoch = app.backend?.gen;
   const candSlice = app.sliceIndex;
   const isCandStale = () => !sheet.root.isConnected || app.backend?.gen !== candEpoch || app.sliceIndex !== candSlice;
-  prepare(app, box).then(async ({ strings, program, shapes }) => {
+  prepare(app, box).then(async ({ strings, program, shapes, cryptoScan }) => {
     if (isCandStale()) { box.done(); return; }
     const region = app.codeRegion();
 
@@ -4174,9 +4186,7 @@ function roleHeadline(app, role, sheet, region) {
     wrap.append(button(pick('書き換えている命令へ移動', 'Go to the instruction that changes it'),
       'chip', () => {
         if (sheet) sheet.close();
-        app.viewer.goToRow(role.row, 'third');
-        app.viewer.select(role.row, false);
-        app.viewer.mark(role.row);
+        jumpToRegionRow(app, region, role.row);
       }));
   }
   return wrap;
@@ -4287,9 +4297,7 @@ function comprehensionSection(app, c, sheet, region) {
         onTap: () => {
           sheet.close();
           const row = Number((s.address - region.vmAddr) / 4n);
-          app.viewer.goToRow(row, 'third');
-          app.viewer.select(row, false);
-          app.viewer.mark(row);
+          jumpToRegionRow(app, region, row);
         },
       }));
     }
@@ -4322,9 +4330,7 @@ function comprehensionSection(app, c, sheet, region) {
             onTap: () => {
               sheet.close();
               const row = Number((h.address - region.vmAddr) / 4n);
-              app.viewer.goToRow(row, 'third');
-              app.viewer.select(row, false);
-              app.viewer.mark(row);
+              jumpToRegionRow(app, region, row);
             },
           }));
         }
@@ -5043,8 +5049,7 @@ function cfgSection(app, report, region, sheet) {
         sub: node ? addrHex(region.vmAddr + BigInt(node.startRow) * 4n) : null,
         onTap: node ? () => {
           sheet.close();
-          app.viewer.goToRow(node.startRow, 'third');
-          app.viewer.mark(node.startRow);
+          jumpToRegionRow(app, region, node.startRow, { select: false });
         } : null,
       }));
     }
@@ -5196,9 +5201,7 @@ export function showValueFlow(app, model, row, region) {
           sub: addrHex(addrOf(u.row)),
           onTap: () => {
             sheet.close();
-            app.viewer.goToRow(u.row, 'third');
-            app.viewer.select(u.row, false);
-            app.viewer.mark(u.row);
+            jumpToRegionRow(app, region, u.row);
           },
         }));
       }

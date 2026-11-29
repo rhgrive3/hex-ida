@@ -240,6 +240,21 @@ export function showSearch(app) {
       app.goToAddress(v, { announce: true });
       return;
     }
+    const params = { regionId: region.id, kind, from: 0 };
+    if (kind === "hex") {
+      const pat = parseHexPattern(q);
+      if (!pat) { toast(t("search.badHex")); return; }
+      params.hex = pat;
+    } else if (kind === "num") {
+      const hexText = numberPattern(q);
+      const pat = hexText ? parseHexPattern(hexText) : null;
+      if (!pat) { toast(t("search.badNum")); return; }
+      params.kind = "hex";
+      params.hex = pat;
+    } else {
+      params.query = q;
+    }
+
     const seq = ++runSeq;
     if (running) app.backend.cancelSearch(running);
 
@@ -248,21 +263,6 @@ export function showSearch(app) {
     status.textContent = t("search.searching");
     running = true;
     goBtn.textContent = t("btn.stop");
-
-    const params = { regionId: region.id, kind, from: 0 };
-    if (kind === "hex") {
-      const pat = parseHexPattern(q);
-      if (!pat) { toast(t("search.badHex")); running = false; goBtn.textContent = t("btn.find"); return; }
-      params.hex = pat;
-    } else if (kind === "num") {
-      const hexText = numberPattern(q);
-      const pat = hexText ? parseHexPattern(hexText) : null;
-      if (!pat) { toast(t("search.badNum")); running = false; goBtn.textContent = t("btn.find"); return; }
-      params.kind = "hex";
-      params.hex = pat;
-    } else {
-      params.query = q;
-    }
 
     const progress = (p) => {
       if (closed || seq !== runSeq || !sheet.root.isConnected || !p.all) return;
@@ -422,7 +422,12 @@ export function showStrings(app) {
     const serial = ++renderSerial;
     queryController?.abort('strings-query-superseded');
     queryController = null;
-    if (!collection || !active || controller.signal.aborted) return;
+    if (controller.signal.aborted || !collection) return;
+    if (!active) {
+      status.textContent = t('strings.none');
+      results.replaceChildren(tapRow(t('strings.none'), { disabled:true }));
+      return;
+    }
     const activeQuery = new AbortController();
     queryController = activeQuery;
     const rows = rowsByRegion.get(active.id) || [];
@@ -481,6 +486,7 @@ export function showStrings(app) {
       }
     } catch (error) {
       if (controller.signal.aborted || activeQuery.signal.aborted || error?.name === 'AbortError') return;
+      status.textContent = '';
       alertDialog(t('search.failed'), userError(error));
     }
   };
@@ -501,7 +507,12 @@ export function showStrings(app) {
     try {
       collection = await awaitConsumer(app.ensureStrings?.(), controller.signal);
       throwIfPanelAborted(controller.signal);
-      if (!Array.isArray(collection) || !sheet.root.isConnected) return;
+      if (!sheet.root.isConnected) return;
+      if (!Array.isArray(collection)) {
+        status.textContent = t('strings.none');
+        results.replaceChildren(tapRow(t('strings.none'), { disabled:true }));
+        return;
+      }
       for (const row of collection) {
         const id = row?.region?.id;
         if (id == null) continue;
@@ -677,7 +688,12 @@ export function showXrefs(app, target) {
       updateStatus();
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError') return;
-      status.textContent = '';
+      if (loaded > 0) {
+        updateStatus();
+        if (nextOffset != null && sheet.root.isConnected) results.append(more);
+      } else {
+        status.textContent = '';
+      }
       alertDialog(t('search.failed'), userError(error));
     } finally {
       loading = false;

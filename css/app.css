@@ -1542,6 +1542,16 @@ html, body {
 .verdict-confirmed .verdict-word, .verdict-confirmed .role-word { color: #0a5c56; }
 .verdict-likely, .rolebox.verdict-likely { border-left-color: #d97706; background: rgba(217,119,6,.09); }
 .verdict-likely .verdict-word, .verdict-likely .role-word { color: #8d5005; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .tag.tag-infer,
+  :root:not([data-theme="light"]) .conf.lv-high,
+  :root:not([data-theme="light"]) .verdict-likely .verdict-word,
+  :root:not([data-theme="light"]) .verdict-likely .role-word { color: #f5b942; }
+}
+:root[data-theme="dark"] .tag.tag-infer,
+:root[data-theme="dark"] .conf.lv-high,
+:root[data-theme="dark"] .verdict-likely .verdict-word,
+:root[data-theme="dark"] .verdict-likely .role-word { color: #f5b942; }
 @media (max-width: 700px) {
   .titlebar { padding: 6px 8px; gap: 5px; min-height: 50px; }
   .brand-lockup span { display: none; }
@@ -1809,11 +1819,16 @@ body.is-file-loading #overlays {
 .integrity-banner { padding-block: 4px; }
 .integrity-banner.expanded .integrity-banner-body { white-space: normal; }
 @media (prefers-color-scheme: dark) {
-  .integrity-banner {
+  :root:not([data-theme="light"]) .integrity-banner {
     background: #3b2806;
     color: #ffdca8;
     border-bottom-color: #7c5813;
   }
+}
+:root[data-theme="dark"] .integrity-banner {
+  background: #3b2806;
+  color: #ffdca8;
+  border-bottom-color: #7c5813;
 }
 
 .status-save-error {
@@ -1830,9 +1845,12 @@ body.is-file-loading #overlays {
   display: none;
 }
 @media (prefers-color-scheme: dark) {
-  .status-save-error {
+  :root:not([data-theme="light"]) .status-save-error {
     color: #ff8a80;
   }
+}
+:root[data-theme="dark"] .status-save-error {
+  color: #ff8a80;
 }
 
 /* Track 2 (T2-L3): integrity banner inner controls, nav history, and #st-auto */

@@ -193,7 +193,7 @@ export async function queryFunctionsFast(
       return {
         items,
         total: matched.length,
-        complete: rows?.completeness ? rows.completeness === 'complete' : true,
+        complete: (rows?.completeness ? rows.completeness === 'complete' : true) && rows?.queryPage?.next == null,
       };
     }
     const items = matched.map(({ addr, name, size }) => ({ addr, name, size }));

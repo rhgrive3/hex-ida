@@ -96,12 +96,14 @@ export function renderProposal(proposal, { onApply, onReject } = {}) {
     status.textContent = text;
   };
 
-  const initialSettled = proposal.status === 'applied' || proposal.status === 'rejected';
-  if (initialSettled) {
-    settle(
-      proposal.status === 'applied' ? pick('適用しました', 'Applied') : pick('却下しました', 'Rejected'),
-      proposal.status,
-    );
+  if (proposal.status === 'applied') {
+    settle(pick('適用しました', 'Applied'), 'applied');
+  } else if (proposal.status === 'rejected') {
+    settle(pick('却下しました', 'Rejected'), 'rejected');
+  } else if (proposal.status === 'failed') {
+    settle(pick('適用できませんでした', 'Could not apply'), 'failed');
+  } else if (proposal.status === 'applying') {
+    settle(pick('適用しています…', 'Applying…'), 'applying');
   }
 
   apply.addEventListener('click', async () => {

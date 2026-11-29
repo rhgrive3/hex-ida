@@ -83,7 +83,7 @@ function validateUsercallLocation(locRaw) {
     const okHi = VALID_ARM64_REG_RE.test(hi) || VALID_X64_REG_RE.test(hi);
     const okLo = VALID_ARM64_REG_RE.test(lo) || VALID_X64_REG_RE.test(lo);
     if (!okHi || !okLo) return { ok: false, error: `Unknown register in pair: ${loc}` };
-    return { ok: true, kind: 'pair', loc };
+    return { ok: true, kind: 'pair', loc, regs: [hi.toLowerCase(), lo.toLowerCase()] };
   }
   if (VALID_ARM64_REG_RE.test(loc) || VALID_X64_REG_RE.test(loc)) {
     return { ok: true, kind: 'reg', loc };
@@ -261,10 +261,14 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
         }
         const cleanedArg = arg.replace(/@LOC_(\d+)/g, (_m, idx) => {
           const info = abiLocations[Number(idx)];
-          if (info?.ok && info.kind === 'reg') {
-            const key = info.loc.toLowerCase();
-            if (seenRegs.has(key)) errors.push(`Duplicate ABI register: ${info.loc}`);
-            seenRegs.add(key);
+          if (info?.ok && (info.kind === 'reg' || info.kind === 'pair')) {
+            const regs = info.kind === 'pair' && Array.isArray(info.regs)
+              ? info.regs
+              : [info.loc.toLowerCase()];
+            for (const key of regs) {
+              if (seenRegs.has(key)) errors.push(`Duplicate ABI register: ${key}`);
+              seenRegs.add(key);
+            }
           }
           return '';
         }).trim();
@@ -698,13 +702,29 @@ export function renderTypeEditPopover(controller, options = {}) {
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
   let destroyed = false;
+  let closedNotified = false;
+  let wasOpen = Boolean(controller.getState().open);
   let destroy = () => {};
+  const notifyClosed = () => {
+    if (closedNotified) return;
+    closedNotified = true;
+    destroy();
+    if (typeof options.onClose === 'function') options.onClose();
+  };
   closeBtn.addEventListener('click', () => {
     if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
     pendingDraft = null;
     controller.close();
-    destroy();
-    if (typeof options.onClose === 'function') options.onClose();
+    notifyClosed();
+  }, { signal });
+  root.addEventListener('keydown', (ev) => {
+    if (ev?.key === 'Escape' && !ev.defaultPrevented) {
+      if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
+      pendingDraft = null;
+      ev.preventDefault?.();
+      controller.close();
+      notifyClosed();
+    }
   }, { signal });
   header.appendChild(titleEl);
   header.appendChild(targetBadge);
@@ -795,7 +815,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     } else {
       targetBadge.textContent = '';
     }
-    input.value = snap.draftText;
+    if (input.value !== snap.draftText) input.value = snap.draftText;
     pinCheckbox.checked = snap.pinned;
     if (snap.validation.valid) {
       statusEl.className = 'hex-validation-status is-valid';
@@ -812,6 +832,12 @@ export function renderTypeEditPopover(controller, options = {}) {
     undoBtn.disabled = !snap.canUndo;
     redoBtn.disabled = !snap.canRedo;
     applyBtn.disabled = !snap.validation.valid;
+    if (wasOpen && !snap.open) {
+      wasOpen = false;
+      notifyClosed();
+    } else {
+      wasOpen = Boolean(snap.open);
+    }
   }
 
   sync(controller.getState());

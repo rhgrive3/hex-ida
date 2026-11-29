@@ -96,6 +96,7 @@ function serializeTurn(turn) {
 }
 
 function reviveTurn(raw, index) {
+  if (!raw || typeof raw !== 'object') return null;
   const mode = raw.mode || 'chat';
   const style = raw.style || 'beginner';
   const scope = raw.scope || 'auto';
@@ -123,8 +124,9 @@ export function serializeConversation(conversation) {
 }
 
 export function reviveConversation(raw, namespace) {
-  const turns = Array.isArray(raw && raw.turns) ? raw.turns.map(reviveTurn) : [];
-  return createConversation({ ...raw, turns, namespace });
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const turns = Array.isArray(source.turns) ? source.turns.map(reviveTurn).filter(Boolean) : [];
+  return createConversation({ ...source, turns, namespace });
 }
 /**
  * Bounded localStorage for chat history.
@@ -180,7 +182,7 @@ export function createConversationStore({ namespace, storage, key = STORAGE_KEY 
     try {
       const raw = store.getItem(indexKey());
       const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && typeof parsed === 'object' ? toNullIndex(parsed) : nullIndex();
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? toNullIndex(parsed) : nullIndex();
     } catch { return nullIndex(); }
   };
 
@@ -254,14 +256,14 @@ export function createConversationStore({ namespace, storage, key = STORAGE_KEY 
         const raw = store.getItem(bucketKey(space));
         if (raw) {
           const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) return parsed.map((item) => reviveConversation(item, space));
+          if (Array.isArray(parsed)) return parsed.filter((item) => item && typeof item === 'object').map((item) => reviveConversation(item, space));
         }
         if (ownsLegacyStorage) {
           const legacyRaw = store.getItem(LEGACY_STORAGE_KEY);
           if (legacyRaw) {
             const parsed = JSON.parse(legacyRaw);
-            if (parsed && typeof parsed === 'object' && Array.isArray(parsed[space])) {
-              return parsed[space].map((item) => reviveConversation(item, space));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed[space])) {
+              return parsed[space].filter((item) => item && typeof item === 'object').map((item) => reviveConversation(item, space));
             }
           }
         }
@@ -321,7 +323,7 @@ export function createConversationStore({ namespace, storage, key = STORAGE_KEY 
 
 function lastTouched(bucket) {
   if (!Array.isArray(bucket) || !bucket.length) return 0;
-  return bucket.reduce((max, item) => Math.max(max, item.updatedAt || 0), 0);
+  return bucket.reduce((max, item) => Math.max(max, (item && item.updatedAt) || 0), 0);
 }
 
 export default { createConversation, createConversationStore, deriveTitle, conversationTitle };

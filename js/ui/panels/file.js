@@ -65,12 +65,13 @@ export function showFileInfo(app) {
 
     /* 名前の情報 */
     const sym = app.symbols;
+    const symCount = Number(sym?.symbolCount ?? 0);
     ul.append(groupRow(t("file.group.symbols")));
-    ul.append(kvRow(t("file.symbolCount"), sym.symbolCount.toLocaleString()));
+    ul.append(kvRow(t("file.symbolCount"), symCount.toLocaleString()));
     const fnCount = Number(sym?.functionCount ?? 0);
     ul.append(kvRow(t("file.functionCount"),
       fnCount.toLocaleString() + (sym?.guessed ? pick("（推測）", " (inferred)") : "")));
-    if (!sym.symbolCount) {
+    if (!symCount) {
       const li = el("li");
       li.append(el("span", "sub", t("functions.hintNoSymbols")));
       ul.append(li);
@@ -90,7 +91,7 @@ export function showFileInfo(app) {
       }
     }
 
-    const codeRegions = app.store.get("regions").filter((r) => r.exec && r.size > 0n);
+    const codeRegions = (app.store.get("regions") || []).filter((r) => r.exec && r.size > 0n);
     if (codeRegions.length) {
       ul.append(groupRow(t("file.group.code")));
       for (const r of codeRegions) {

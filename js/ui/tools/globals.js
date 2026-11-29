@@ -123,7 +123,11 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
   for (const global of rows.slice(0, 300)) {
     rowsList.append(tapRow(global.readable || global.name || ('off_' + global.addr.toString(16).toUpperCase()), {
       sub:addrHex(global.addr) + '  ·  ' + (global.region || '')
-        + (pending ? '  ·  参照数を集計中' : '  ·  ' + global.refs + ' か所から参照')
+        + (pending
+          ? pick('  ·  参照数を集計中', '  ·  counting references')
+          : (global.refs != null
+            ? pick('  ·  ' + global.refs + ' か所から参照', '  ·  ' + global.refs + ' refs')
+            : pick('  ·  参照数未集計', '  ·  refs unavailable')))
         + (global.named ? '' : '\n（名前は残っていません。参照の多さから見つけました）'),
       onTap:() => { sheet.close(); app.goToAddress(global.addr, { announce:true }); },
     }));

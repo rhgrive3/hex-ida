@@ -1,6 +1,6 @@
 /* Protected admin application. Every resource and API also has a Worker gate. */
 const $ = (id) => document.getElementById(id);
-let offset = 0, auditOffset = 0, generation = 0, auditGeneration = 0;
+let offset = 0, pendingOffset = 0, auditOffset = 0, pendingAuditOffset = 0, generation = 0, auditGeneration = 0, statusGeneration = 0;
 const limit = 25;
 async function request(path, method = 'GET', body) {
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 12000);
@@ -32,10 +32,12 @@ function api(path, method = 'GET', body) {
 }
 function status(text) { $('status').textContent = text; }
 async function action(task) {
+  const current = ++statusGeneration;
   status('Loading…');
-  try { await task(); status(''); } catch (error) { status(error.name === 'AbortError' ? 'Request timed out. Retry.' : error.message); }
+  try { await task(); if (current === statusGeneration) status(''); }
+  catch (error) { statusGeneration++; status(error.name === 'AbortError' ? 'Request timed out. Retry.' : error.message); }
 }
-function renderUsers(data) {
+function renderUsers(data, requestOffset = offset) {
   $('users').replaceChildren();
   for (const user of data.users) {
     const tr = document.createElement('tr'), label = document.createElement('td'), roleCell = document.createElement('td'), enabledCell = document.createElement('td');
@@ -48,34 +50,47 @@ function renderUsers(data) {
     const change = (patch) => action(async () => {
       role.disabled = true; enabled.disabled = true;
       try { await api(`/api/admin/users/${encodeURIComponent(user.discordId)}`, 'PATCH', patch); }
-      finally { await loadUsers(); }
+      finally {
+        try { await loadUsers(); }
+        finally { if (role.isConnected !== false) { role.disabled = user.owner; enabled.disabled = user.owner; } }
+      }
       await loadAudit();
     });
     role.onchange = () => change({ role: role.value }); enabled.onchange = () => change({ enabled: enabled.checked });
     roleCell.append(role); enabledCell.append(enabled); tr.append(label, roleCell, enabledCell); $('users').append(tr);
   }
-  $('previous').disabled = offset === 0; $('next').disabled = !data.hasMore;
+  $('previous').disabled = requestOffset === 0; $('next').disabled = !data.hasMore;
 }
-async function loadUsers() {
+async function loadUsers(requestOffset = offset) {
   const current = ++generation;
-  const query = new URLSearchParams({ q: $('query').value, role: $('filter').value, limit, offset });
-  const data = await api(`/api/admin/users?${query}`);
-  if (current === generation) renderUsers(data);
+  try {
+    const query = new URLSearchParams({ q: $('query').value, role: $('filter').value, limit, offset: requestOffset });
+    const data = await api(`/api/admin/users?${query}`);
+    if (current === generation) { offset = requestOffset; pendingOffset = requestOffset; renderUsers(data, requestOffset); }
+  } catch (error) {
+    if (current === generation) pendingOffset = offset;
+    throw error;
+  }
 }
-async function loadAudit() {
+async function loadAudit(requestOffset = auditOffset) {
   const current = ++auditGeneration;
-  const requestOffset = auditOffset;
-  const data = await api(`/api/admin/audit?limit=${limit}&offset=${requestOffset}`);
-  if (current !== auditGeneration) return;
-  $('audit').textContent = data.entries.map((entry) => `${new Date(entry.created_at).toISOString()} ${entry.actor_discord_id} → ${entry.target_discord_id} ${entry.action}\n${entry.old_value_json || 'new'} → ${entry.new_value_json}`).join('\n\n') || 'No entries';
-  $('audit-previous').disabled = requestOffset === 0; $('audit-next').disabled = !data.hasMore;
+  try {
+    const data = await api(`/api/admin/audit?limit=${limit}&offset=${requestOffset}`);
+    if (current !== auditGeneration) return;
+    auditOffset = requestOffset; pendingAuditOffset = requestOffset;
+    $('audit').textContent = data.entries.map((entry) => `${new Date(entry.created_at).toISOString()} ${entry.actor_discord_id} → ${entry.target_discord_id} ${entry.action}\n${entry.old_value_json || 'new'} → ${entry.new_value_json}`).join('\n\n') || 'No entries';
+    $('audit-previous').disabled = requestOffset === 0; $('audit-next').disabled = !data.hasMore;
+  } catch (error) {
+    if (current === auditGeneration) pendingAuditOffset = auditOffset;
+    throw error;
+  }
 }
-$('search').onsubmit = (event) => { event.preventDefault(); offset = 0; void action(loadUsers); };
+$('search').onsubmit = (event) => { event.preventDefault(); pendingOffset = 0; void action(() => loadUsers(0)); };
 $('register').onsubmit = (event) => { event.preventDefault(); void action(async () => { await api('/api/admin/users', 'POST', { discordId: $('discord-id').value.trim() }); $('discord-id').value = ''; await loadUsers(); await loadAudit(); }); };
-$('previous').onclick = () => { offset = Math.max(0, offset - limit); void action(loadUsers); };
-$('next').onclick = () => { offset += limit; void action(loadUsers); };
-$('audit-previous').onclick = () => { auditOffset = Math.max(0, auditOffset - limit); void action(loadAudit); };
-$('audit-next').onclick = () => { auditOffset += limit; void action(loadAudit); };
-$('audit-refresh').onclick = () => { auditOffset = 0; void action(loadAudit); };
+$('previous').onclick = () => { pendingOffset = Math.max(0, pendingOffset - limit); const target = pendingOffset; void action(() => loadUsers(target)); };
+$('next').onclick = () => { pendingOffset += limit; const target = pendingOffset; void action(() => loadUsers(target)); };
+$('audit-previous').onclick = () => { pendingAuditOffset = Math.max(0, pendingAuditOffset - limit); const target = pendingAuditOffset; void action(() => loadAudit(target)); };
+$('audit-next').onclick = () => { pendingAuditOffset += limit; const target = pendingAuditOffset; void action(() => loadAudit(target)); };
+$('audit-refresh').onclick = () => { pendingAuditOffset = 0; void action(() => loadAudit(0)); };
 $('logout').onclick = () => action(async () => { await api('/auth/logout', 'POST', {}); location.assign('/'); });
 void action(async () => { const me = await api('/api/auth/me'); $('identity').textContent = `${me.username || me.discordId} · ${me.role}`; await loadUsers(); await loadAudit(); });

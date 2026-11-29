@@ -334,7 +334,7 @@ export function showCandidates(app, goal) {
     const candidates = result.ranked?.candidates || [];
     appendCompleteness(host, result, {
       app,
-      onContinue: () => { sheet.close(); showCandidates(app, goal); },
+      onContinue: () => { sheet.destroy(); showCandidates(app, goal); },
     });
     const pin = result.pin;
     const findCandidateByAddr = (targetAddr) => {
@@ -411,12 +411,14 @@ export function showCandidates(app, goal) {
     host.append(el('div', 'sec-title', pick('候補一覧', 'Ranked candidates')));
     const rows = list();
     candidates.forEach((candidate, idx) => {
-      const reasons = formatCandidateReasons(candidate.reasons, 2).join(' · ');
+      const reasons = formatCandidateReasons(candidate?.reasons, 2).join(' · ');
       const rankTag = idx < 3 ? `#${idx + 1}` : '';
-      rows.append(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate.addr)}`, {
-        sub:[addrHex(candidate.addr), reasons].filter(Boolean).join(' · '),
-        right:'›',
-        onTap:() => openCandidateFunction(candidate.addr, candidate, 'pseudocode'),
+      const hasAddr = candidate?.addr != null;
+      rows.append(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate?.addr)}`, {
+        sub:[safeAddrHex(candidate?.addr), reasons].filter(Boolean).join(' · '),
+        right:hasAddr ? '›' : '',
+        disabled:!hasAddr,
+        onTap:hasAddr ? () => openCandidateFunction(candidate.addr, candidate, 'pseudocode') : null,
       }));
     });
     host.append(rows);
@@ -425,7 +427,7 @@ export function showCandidates(app, goal) {
     if (isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
     const retryBtn = el('button', 'btn sm', pick('再試行', 'Retry'));
     retryBtn.type = 'button';
-    retryBtn.addEventListener('click', () => { sheet.close(); showCandidates(app, goal); });
+    retryBtn.addEventListener('click', () => { sheet.destroy(); showCandidates(app, goal); });
     const rawMsg = String(error?.message || error);
     const friendly = reasonText(rawMsg);
     host.replaceChildren(friendly ? statusNotice(rawMsg) : para(pick('解析に失敗しました: ', 'Analysis failed: ') + rawMsg), retryBtn);
@@ -456,7 +458,7 @@ export function showOverview(app) {
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
     appendCompleteness(host, result, {
       app,
-      onContinue: () => { sheet.close(); showOverview(app); },
+      onContinue: () => { sheet.destroy(); showOverview(app); },
     });
     const report = result.report;
     const summary = list();
@@ -473,27 +475,38 @@ export function showOverview(app) {
     if (confirmed.length || goals.length) {
       host.append(el('div', 'sec-title', pick('目的ごとの結果', 'Goal results')));
       const rows = list();
+      const resolveOverviewEntry = (item) => {
+        const pin = item?.pinned ?? item;
+        const top = pin?.top ?? null;
+        const address = top?.addr ?? item?.best?.addr ?? item?.addr ?? item?.address ?? null;
+        const target = address == null ? fieldOf(top) : null;
+        const verdict = pin?.verdict ?? item?.verdict;
+        const dedupeTarget = address != null
+          ? String(address)
+          : (target?.field?.offset != null ? `field:${target.className}:${target.field.offset}` : '');
+        return { address, target, verdict, dedupeTarget };
+      };
       const seenGoals = new Set();
       const combined = [...confirmed, ...goals].filter((item) => {
-        const key = String(item?.goal?.id || item?.goal?.en || item?.goal?.ja || '') + ':' + String(item?.top?.addr ?? item?.addr ?? item?.top?.field?.offset ?? '');
+        const { dedupeTarget } = resolveOverviewEntry(item);
+        const key = String(item?.goal?.id || item?.goal?.en || item?.goal?.ja || '') + ':' + dedupeTarget;
         if (seenGoals.has(key)) return false;
         seenGoals.add(key);
         return true;
       });
       for (const item of combined.slice(0, 32)) {
-        const address = item?.top?.addr ?? item?.addr ?? item?.address ?? null;
-        const target = address == null ? fieldOf(item?.top) : null;
+        const { address, target, verdict } = resolveOverviewEntry(item);
         const label = item?.goal ? goalLabel(item.goal) : pick('解析結果', 'Finding');
         if (target) {
           rows.append(tapRow(label, {
-            sub:`${fieldLabel(target)} · ${verdictLabel(item?.verdict)}`,
+            sub:`${fieldLabel(target)} · ${verdictLabel(verdict)}`,
             right:'›',
             onTap:() => showField(app, target.className, target.field),
           }));
           continue;
         }
         rows.append(tapRow(label, {
-          sub:address != null ? `${functionLabel(app, address)} · ${addrHex(BigInt(address))}` : verdictLabel(item?.verdict),
+          sub:address != null ? `${functionLabel(app, address)} · ${safeAddrHex(address)}` : verdictLabel(verdict),
           right:address != null ? '›' : '',
           disabled:address == null,
           onTap:address != null ? () => openFunction(app, sheet, address) : null,

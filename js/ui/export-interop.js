@@ -404,7 +404,13 @@ export function validateInteropJson(input, options = {}) {
       return { valid: false, errors: [`Invalid JSON: ${err.message}`], data: null };
     }
   } else if (data && typeof data === 'object') {
-    const bytes = utf8ByteLength(JSON.stringify(data));
+    let serialized;
+    try {
+      serialized = JSON.stringify(data);
+    } catch (err) {
+      return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
+    }
+    const bytes = utf8ByteLength(serialized);
     if (bytes > maxBytes) {
       return { valid: false, errors: [`Interop JSON exceeds size cap (${bytes} > ${maxBytes} bytes)`], data: null };
     }
@@ -572,7 +578,7 @@ export function exportDwarfSummaryJson(model = {}) {
         name: String(l?.name ?? 'local'),
         type: String(l?.type ?? 'uint64_t'),
       })) : [],
-      chunks: Array.isArray(fn?.chunks) ? fn.chunks.map((c) => ({
+      chunks: Array.isArray(fn?.chunks) ? fn.chunks.filter((c) => c && typeof c === 'object').map((c) => ({
         lowPc: formatHexVa(c.startVa),
         highPc: formatHexVa(c.endVa),
       })) : [],
@@ -750,7 +756,13 @@ export function validateHexDbDeltaBundle(input) {
       return { valid: false, errors: [`Invalid JSON: ${err.message}`], data: null };
     }
   } else if (data && typeof data === 'object') {
-    const bytes = utf8ByteLength(JSON.stringify(data));
+    let serialized;
+    try {
+      serialized = JSON.stringify(data);
+    } catch (err) {
+      return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
+    }
+    const bytes = utf8ByteLength(serialized);
     if (bytes > MAX_DELTA_BUNDLE_BYTES) {
       return { valid: false, errors: [`Delta bundle exceeds 512 KiB limit (${bytes} bytes)`], data: null };
     }
@@ -1270,11 +1282,25 @@ export function renderExportInteropModal(controller, options = {}) {
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
   let destroyed = false;
+  let closedNotified = false;
+  let wasOpen = Boolean(controller.getState().open);
   let destroy = () => {};
-  closeBtn.addEventListener('click', () => {
-    controller.close();
+  const notifyClosed = () => {
+    if (closedNotified) return;
+    closedNotified = true;
     destroy();
     if (typeof options.onClose === 'function') options.onClose();
+  };
+  closeBtn.addEventListener('click', () => {
+    controller.close();
+    notifyClosed();
+  }, { signal });
+  root.addEventListener('keydown', (ev) => {
+    if (ev?.key === 'Escape' && !ev.defaultPrevented) {
+      ev.preventDefault?.();
+      controller.close();
+      notifyClosed();
+    }
   }, { signal });
   header.appendChild(closeBtn);
 
@@ -1320,6 +1346,12 @@ export function renderExportInteropModal(controller, options = {}) {
       importStatusEl.textContent = pick('インポートを検証・適用しました。', 'Import validated and applied.');
     } else {
       importStatusEl.textContent = pick(`インポートエラー: ${snap.importStatus.errors.join('; ')}`, `Import error: ${snap.importStatus.errors.join('; ')}`);
+    }
+    if (wasOpen && !snap.open) {
+      wasOpen = false;
+      notifyClosed();
+    } else {
+      wasOpen = Boolean(snap.open);
     }
   }
 

@@ -84,7 +84,7 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
             // serialized compare-before-delete.
             storageGeneration = null;
           }
-        } catch { bearer = null; storageGeneration = null; }
+        } catch { if (!closed && current === epoch) { bearer = null; storageGeneration = null; } }
       }
       return refresh();
     },
@@ -116,10 +116,12 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       // while this revoke is in flight.
       const token = bearer;
       const generation = storageGeneration;
+      bearer = null;
+      storageGeneration = null;
       invalidate();
       try { await mutation('/auth/logout', {}, { tokenOverride: token }); }
       finally {
-        if (bearer === token) { bearer = null; storageGeneration = null; invalidate(); }
+        if (token && bearer === token) { bearer = null; storageGeneration = null; invalidate(); }
         if (!web && token && manager?.deleteValue) await privateStorageDeleteIfValue(manager, generation, token);
       }
     },
