@@ -549,17 +549,23 @@ export function createTypeEditPopoverController(options = {}) {
     const tx = undoStack.pop();
     redoStack.push(tx);
 
-    const nextTarget = state.target && state.target.ref === tx.target.ref
+    const sameTarget = Boolean(
+      state.target
+      && state.target.kind === tx.target.kind
+      && state.target.ref === tx.target.ref
+      && state.target.va === tx.target.va,
+    );
+    const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.beforeType, pinned: tx.beforePinned }
       : state.target;
 
     state = {
       ...state,
       target: nextTarget,
-      draftText: nextTarget ? nextTarget.currentType : state.draftText,
-      pinned: nextTarget ? nextTarget.pinned : state.pinned,
-      validation: nextTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
-      diffPreview: nextTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : null,
+      draftText: sameTarget ? nextTarget.currentType : state.draftText,
+      pinned: sameTarget ? nextTarget.pinned : state.pinned,
+      validation: sameTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
+      diffPreview: sameTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : state.diffPreview,
       revision: state.revision + 1,
     };
 
@@ -574,23 +580,46 @@ export function createTypeEditPopoverController(options = {}) {
     const tx = redoStack.pop();
     undoStack.push(tx);
 
-    const nextTarget = state.target && state.target.ref === tx.target.ref
+    const sameTarget = Boolean(
+      state.target
+      && state.target.kind === tx.target.kind
+      && state.target.ref === tx.target.ref
+      && state.target.va === tx.target.va,
+    );
+    const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.afterType, pinned: tx.afterPinned }
       : state.target;
 
     state = {
       ...state,
       target: nextTarget,
-      draftText: nextTarget ? nextTarget.currentType : state.draftText,
-      pinned: nextTarget ? nextTarget.pinned : state.pinned,
-      validation: nextTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
-      diffPreview: nextTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : null,
+      draftText: sameTarget ? nextTarget.currentType : state.draftText,
+      pinned: sameTarget ? nextTarget.pinned : state.pinned,
+      validation: sameTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
+      diffPreview: sameTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : state.diffPreview,
       revision: state.revision + 1,
     };
 
     if (onRedo) onRedo(tx);
     emit();
     return { ok: true, transaction: tx };
+  }
+
+  function reset() {
+    abortInFlight('reset');
+    undoStack.length = 0;
+    redoStack.length = 0;
+    state = {
+      open: false,
+      target: null,
+      draftText: '',
+      pinned: false,
+      validation: { valid: true, normalized: '', errors: [] },
+      diffPreview: null,
+      revision: state.revision + 1,
+    };
+    emit();
+    return getState();
   }
 
   /**
@@ -600,7 +629,7 @@ export function createTypeEditPopoverController(options = {}) {
    * - `Ctrl/Cmd+Z` undoes; `Ctrl/Cmd+Shift+Z` or `Ctrl+Y` redoes.
    */
   function handleKeyDown(event, tokenTarget = null) {
-    if (!event) return false;
+    if (!event || event.isComposing || event.keyCode === 229) return false;
     const key = String(event.key ?? '');
     const mod = Boolean(event.ctrlKey || event.metaKey);
 
@@ -645,6 +674,7 @@ export function createTypeEditPopoverController(options = {}) {
     commit,
     undo,
     redo,
+    reset,
     handleKeyDown,
     setActiveAbortController,
     getState,
@@ -718,6 +748,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     notifyClosed();
   }, { signal });
   root.addEventListener('keydown', (ev) => {
+    if (ev?.isComposing || ev?.keyCode === 229) return;
     if (ev?.key === 'Escape' && !ev.defaultPrevented) {
       if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
       pendingDraft = null;

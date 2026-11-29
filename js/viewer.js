@@ -343,6 +343,7 @@ export class CodeViewer {
       }
       const remappedMark = markedAddr != null ? this.rowOfAddress(markedAddr) : null;
       this.markedRow = remappedMark != null ? remappedMark : -1;
+      let queuedPendingSelect = false;
       if (selectedAddr != null) {
         const remapped = this.rowOfAddress(selectedAddr);
         if (remapped != null) {
@@ -356,10 +357,9 @@ export class CodeViewer {
           if (this.isVariableAsm()) {
             const sameMark = markedAddr != null && BigInt(markedAddr) === BigInt(selectedAddr);
             this.selectAddressWhenReady(selectedAddr, { select: true, mark: sameMark });
+            queuedPendingSelect = true;
           }
         }
-      } else if (markedAddr != null && remappedMark == null && this.isVariableAsm()) {
-        this.selectAddressWhenReady(markedAddr, { select: false, mark: true });
       } else if (hadRangeSel) {
         const aRow = rangeAnchorAddr != null ? this.rowOfAddress(rangeAnchorAddr) : null;
         const fRow = rangeFocusAddr != null ? this.rowOfAddress(rangeFocusAddr) : null;
@@ -372,6 +372,9 @@ export class CodeViewer {
           this.selFocus = -1;
           if (this.rangeMode) { this.rangeMode = false; this.onRangeChange?.(); }
         }
+      }
+      if (!queuedPendingSelect && markedAddr != null && remappedMark == null && this.isVariableAsm()) {
+        this.selectAddressWhenReady(markedAddr, { select: false, mark: true });
       }
     }
     if (mode === 'asm') this.modeAddressAnchor = null;
@@ -1070,9 +1073,10 @@ export class CodeViewer {
       clearTimeout(gesture.timer);
       gesture.timer = 0;
     };
-    const reset = () => {
+    const reset = ({ suppressClick = false } = {}) => {
       clearTimer();
       gesture = null;
+      if (suppressClick) suppressTargetJumpUntil = Date.now() + 450;
     };
     this._resetPointerGesture = reset;
     const focus = (row) => {
@@ -1203,7 +1207,7 @@ export class CodeViewer {
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this._onDocKeyDown = (e) => {
         if (e.key !== 'Escape' || !this.highlightedReg || e.defaultPrevented) return;
-        if (document.querySelector('.sheet, .menu, .dialog')) return;
+        if (document.querySelector('.sheet:not(.parked), .menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])')) return;
         e.preventDefault();
         this.clearHighlightedReg();
       };

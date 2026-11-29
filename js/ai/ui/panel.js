@@ -18,7 +18,7 @@ import { MODE_ITEMS, STYLE_ITEMS, SCOPE_ITEMS, scopeLabel } from './modes.js';
 import { renderTurn } from '../render/message.js';
 import { conversationTitle } from './conversations.js';
 import { applyStatus, capabilityApi, callSafely, normalizeCapabilities, selectionLabel } from './model-picker.js';
-import { openModelMenu, openSessionMenu, trackExpanded } from './session-menu.js';
+import { clearExpandedTracker, openModelMenu, openSessionMenu, trackExpanded } from './session-menu.js';
 
 const MAX_RENDERED_TURNS = 40;
 
@@ -355,6 +355,7 @@ export function createPanel({ session, handlers }) {
     destroy() {
       destroyed = true;
       capabilityRequest = null;
+      clearExpandedTracker();
       root.remove();
     },
     describeState() {

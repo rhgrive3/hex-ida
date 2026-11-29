@@ -182,6 +182,7 @@ export function installAssistant(app, ui) {
     open = true;
     unread = 0;
     launcher.setUnread(0);
+    if (!session.busy) launcher.setState('idle');
     panel.root.hidden = false;
     uiRoot()?.classList.add('ai-open');
     applyLayout();

@@ -49,10 +49,16 @@ function renderUsers(data, requestOffset = offset) {
     const enabled = document.createElement('input'); enabled.type = 'checkbox'; enabled.checked = user.enabled; enabled.disabled = user.owner; enabled.setAttribute('aria-label', `Enabled: ${user.discordId}`);
     const change = (patch) => action(async () => {
       role.disabled = true; enabled.disabled = true;
-      try { await api(`/api/admin/users/${encodeURIComponent(user.discordId)}`, 'PATCH', patch); }
+      let patchSucceeded = false;
+      try { await api(`/api/admin/users/${encodeURIComponent(user.discordId)}`, 'PATCH', patch); patchSucceeded = true; }
       finally {
         try { await loadUsers(); }
-        finally { if (role.isConnected !== false) { role.disabled = user.owner; enabled.disabled = user.owner; } }
+        finally {
+          if (role.isConnected !== false) {
+            if (!patchSucceeded) { role.value = user.role; enabled.checked = user.enabled; }
+            role.disabled = user.owner; enabled.disabled = user.owner;
+          }
+        }
       }
       await loadAudit();
     });
@@ -68,7 +74,8 @@ async function loadUsers(requestOffset = offset) {
     const data = await api(`/api/admin/users?${query}`);
     if (current === generation) { offset = requestOffset; pendingOffset = requestOffset; renderUsers(data, requestOffset); }
   } catch (error) {
-    if (current === generation) pendingOffset = offset;
+    if (current !== generation) return;
+    pendingOffset = offset;
     throw error;
   }
 }
@@ -81,7 +88,8 @@ async function loadAudit(requestOffset = auditOffset) {
     $('audit').textContent = data.entries.map((entry) => `${new Date(entry.created_at).toISOString()} ${entry.actor_discord_id} → ${entry.target_discord_id} ${entry.action}\n${entry.old_value_json || 'new'} → ${entry.new_value_json}`).join('\n\n') || 'No entries';
     $('audit-previous').disabled = requestOffset === 0; $('audit-next').disabled = !data.hasMore;
   } catch (error) {
-    if (current === auditGeneration) pendingAuditOffset = auditOffset;
+    if (current !== auditGeneration) return;
+    pendingAuditOffset = auditOffset;
     throw error;
   }
 }

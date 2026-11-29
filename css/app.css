@@ -139,6 +139,7 @@
   --code-mn:     #ff7ab2;
   --code-mn-flow:#ffa14f;
   --code-mn-data:rgba(235,235,245,.35);
+  --code-str: #ff8170; --code-c-type: #35b7a6;
   --code-reg:    #e6e6ea;
   --code-imm:    #a5c8ff;
   --code-punct:  rgba(235,235,245,.40);
@@ -1426,13 +1427,6 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .chip.danger, .tb-btn.danger { color: var(--danger); }
 .chip.strong { background: var(--accent); color: #fff; }
 
-@media (prefers-color-scheme: dark) {
-  .graph .g-edge.true { stroke: #30d158; }
-  .graph .g-edge.false { stroke: #ff453a; }
-  .graph .g-arrow.true { fill: #30d158; }
-  .graph .g-arrow.false { fill: #ff453a; }
-}
-
 /* Evidence Atlas overrides: editorial hierarchy and explicit evidence language. */
 :root {
   --bg: #f7f5ef;
@@ -1529,10 +1523,16 @@ html, body {
 .graph .g-node.entry .g-box { fill: var(--accent-soft); stroke: var(--accent); }
 .graph .g-node.loop .g-box { fill: rgba(217,119,6,.10); stroke: #d97706; }
 .graph .g-node.caller .g-box { fill: #e6eeeb; stroke: #7d938e; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .graph .g-node.caller .g-box { fill: #22312e; stroke: #6f8580; }
+}
+:root[data-theme="dark"] .graph .g-node.caller .g-box { fill: #22312e; stroke: #6f8580; }
 .graph .g-node.callee .g-box { fill: var(--surface); stroke: #6f8592; }
 .graph .g-edge { stroke: #80938f; }
 .graph .g-edge.true { stroke: var(--accent); }
 .graph .g-edge.false { stroke: var(--danger); }
+.graph .g-arrow.true { fill: var(--accent); }
+.graph .g-arrow.false { fill: var(--danger); }
 .graph-legend { border: 1px solid var(--separator-2); }
 .graph-legend .lg-true i { border-color: var(--accent); }
 .graph-legend .lg-false i { border-color: var(--danger); }

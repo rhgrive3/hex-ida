@@ -128,7 +128,7 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
           : (global.refs != null
             ? pick('  ·  ' + global.refs + ' か所から参照', '  ·  ' + global.refs + ' refs')
             : pick('  ·  参照数未集計', '  ·  refs unavailable')))
-        + (global.named ? '' : '\n（名前は残っていません。参照の多さから見つけました）'),
+        + (global.named ? '' : pick('\n（名前は残っていません。参照の多さから見つけました）', '\n(Unnamed; found by reference count)')),
       onTap:() => { sheet.close(); app.goToAddress(global.addr, { announce:true }); },
     }));
   }
@@ -137,7 +137,7 @@ function renderRows(app, sheet, host, rows, { pending = false, complete = true, 
 
 export function showGlobals(app) {
   const controller = new AbortController();
-  const sheet = new Sheet('グローバル変数', { onClose:() => controller.abort('globals-sheet-closed') });
+  const sheet = new Sheet(pick('グローバル変数', 'Global variables'), { onClose:() => controller.abort('globals-sheet-closed') });
   const host = el('div');
   sheet.body.append(host);
   const regions = app.store.get('regions') || [];

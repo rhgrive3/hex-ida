@@ -1296,6 +1296,7 @@ export function renderExportInteropModal(controller, options = {}) {
     notifyClosed();
   }, { signal });
   root.addEventListener('keydown', (ev) => {
+    if (ev?.isComposing || ev?.keyCode === 229) return;
     if (ev?.key === 'Escape' && !ev.defaultPrevented) {
       ev.preventDefault?.();
       controller.close();

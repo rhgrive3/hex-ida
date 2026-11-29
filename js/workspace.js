@@ -562,8 +562,15 @@ export function applyWorkspaceProject(app, project){
       }
     }
     // Restore bookmarks
-    const bookmarks=project.navigation?.bookmarks||project.user?.bookmarks||[];
-    if(bookmarks.length){
+    const navBookmarks = Array.isArray(project.navigation?.bookmarks) ? project.navigation.bookmarks : null;
+    const userBookmarks = Array.isArray(project.user?.bookmarks) ? project.user.bookmarks : null;
+    const hasBookmarksField = navBookmarks !== null || userBookmarks !== null;
+    const bookmarks = (navBookmarks && navBookmarks.length)
+      ? navBookmarks
+      : (userBookmarks && userBookmarks.length)
+        ? userBookmarks
+        : [];
+    if(hasBookmarksField){
       if(app.navigation)app.navigation.bookmarks=bookmarks.slice(-500);
       if(app.bookmarks?.restore)app.bookmarks.restore(bookmarks);
     }
@@ -892,7 +899,7 @@ export class ProductWorkspace{
         Promise.resolve(promise).then((v)=>{cleanup();resolve(v);},(e)=>{cleanup();reject(e);});
       });
     };
-    if(this.busy){
+    while(this.busy){
       if(this._busyKey===optionsKey){
         const join=this._busyJoin;
         return join?join(options.signal):waitWithSignal(this.busy,options.signal);

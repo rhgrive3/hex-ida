@@ -427,7 +427,7 @@ export function createManualRecoveryPopoverController(options = {}) {
       lastError: null,
       revision: state.revision + 1,
     };
-    if (onChange) onChange(exportState());
+    if (onChange) onChange(exportState(), { source: 'mutation' });
     emit();
   }
 
@@ -574,7 +574,7 @@ export function createManualRecoveryPopoverController(options = {}) {
     const tx = undoStack.pop();
     redoStack.push(tx);
     state = { ...state, ...cloneCollections(tx.before), lastError: null, revision: state.revision + 1 };
-    if (onChange) onChange(exportState());
+    if (onChange) onChange(exportState(), { source: 'undo' });
     emit();
     return { ok: true };
   }
@@ -584,7 +584,7 @@ export function createManualRecoveryPopoverController(options = {}) {
     const tx = redoStack.pop();
     undoStack.push(tx);
     state = { ...state, ...cloneCollections(tx.after), lastError: null, revision: state.revision + 1 };
-    if (onChange) onChange(exportState());
+    if (onChange) onChange(exportState(), { source: 'redo' });
     emit();
     return { ok: true };
   }
@@ -683,6 +683,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
     notifyClosed();
   }, { signal });
   root.addEventListener('keydown', (ev) => {
+    if (ev?.isComposing || ev?.keyCode === 229) return;
     if (ev?.key === 'Escape' && !ev.defaultPrevented) {
       ev.preventDefault?.();
       controller.close();

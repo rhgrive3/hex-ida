@@ -76,6 +76,10 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
               { enabled: true, mode: 'partial', apiKey, symbols: app.symbols, timeoutMs: 5000, signal: controller.signal, isCurrent })
             : await requestJevFunctionAlternative(phrase, rankedFunctions,
               { enabled: true, apiKey, symbols: app.symbols, timeoutMs: 5000, signal: controller.signal, isCurrent });
+          if (controller.signal.aborted && !parentSignal?.aborted && sheet.root.isConnected) {
+            status.textContent = pick('比較をキャンセルしました。ローカル結果は保持されています。', 'Comparison cancelled. Local result is unchanged.');
+            return;
+          }
           if (!isCurrent()) return;
           const candidate = result.advisory.candidate;
           const conf = result.advisory.confidence;
@@ -101,7 +105,11 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
             })); status.append(row);
           }
         } catch (_) {
-          if (isCurrent()) status.textContent = pick('参考候補を取得できませんでした。ローカル結果は保持されています。', 'Suggestion unavailable. Local result is unchanged.');
+          if (controller.signal.aborted && !parentSignal?.aborted && sheet.root.isConnected) {
+            status.textContent = pick('比較をキャンセルしました。ローカル結果は保持されています。', 'Comparison cancelled. Local result is unchanged.');
+          } else if (isCurrent()) {
+            status.textContent = pick('参考候補を取得できませんでした。ローカル結果は保持されています。', 'Suggestion unavailable. Local result is unchanged.');
+          }
         } finally {
           running = false;
           activeController = null;

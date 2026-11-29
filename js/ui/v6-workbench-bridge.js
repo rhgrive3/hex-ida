@@ -517,10 +517,15 @@ export class V6Workbench {
         this._syncingTypeTx = true;
         try {
           const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
-          if (vaKey && this.app?.notes?.types instanceof Map) {
-            this.app.notes.types.set(vaKey, tx.beforeType);
+          if (vaKey) {
+            if (tx.beforePinned) this.pinnedMasks[vaKey] = 1;
+            else delete this.pinnedMasks[vaKey];
+            if (this.app?.notes?.types instanceof Map) {
+              this.app.notes.types.set(vaKey, tx.beforeType);
+            }
           }
-          if (this.typeTx.canUndo()) this.typeTx.undo();
+          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
+          if (this.typeTx.canUndo() && topUndo?.label === 'type-edit') this.typeTx.undo();
         } finally {
           this._syncingTypeTx = false;
         }
@@ -530,10 +535,15 @@ export class V6Workbench {
         this._syncingTypeTx = true;
         try {
           const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
-          if (vaKey && this.app?.notes?.types instanceof Map) {
-            this.app.notes.types.set(vaKey, tx.afterType);
+          if (vaKey) {
+            if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
+            else delete this.pinnedMasks[vaKey];
+            if (this.app?.notes?.types instanceof Map) {
+              this.app.notes.types.set(vaKey, tx.afterType);
+            }
           }
-          if (this.typeTx.canRedo()) this.typeTx.redo();
+          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
+          if (this.typeTx.canRedo() && topRedo?.label === 'type-edit') this.typeTx.redo();
         } finally {
           this._syncingTypeTx = false;
         }
@@ -558,12 +568,13 @@ export class V6Workbench {
       },
     });
     this.manualRecoveryController = createManualRecoveryPopoverController({
-      onChange: (recoveryState) => {
+      onChange: (recoveryState, meta = null) => {
         if (this._syncingTypeTx || !recoveryState || typeof recoveryState !== 'object') return;
+        const isHistoryReplay = meta?.source === 'undo' || meta?.source === 'redo';
         this._syncingTypeTx = true;
         let began = false;
         try {
-          if (!this.typeTx.activeTx) {
+          if (!isHistoryReplay && !this.typeTx.activeTx) {
             this.typeTx.begin({ label: 'manual-recovery' });
             began = true;
           }
@@ -1326,6 +1337,12 @@ export class V6Workbench {
     const previousFocus = doc.activeElement ?? null;
     const overlayAc = new AbortController();
     const userOnClose = typeof options.onClose === 'function' ? options.onClose : null;
+    let userOnCloseCalled = false;
+    const invokeUserOnClose = () => {
+      if (userOnCloseCalled) return;
+      userOnCloseCalled = true;
+      safeInvokeCallback(userOnClose);
+    };
     let focusRestored = false;
     const teardownOverlay = () => {
       overlayAc.abort();
@@ -1347,7 +1364,7 @@ export class V6Workbench {
           this._activePopoverCleanup = null;
           this._activePopoverKind = null;
         }
-        safeInvokeCallback(userOnClose);
+        invokeUserOnClose();
       },
     });
     if (
@@ -1360,6 +1377,7 @@ export class V6Workbench {
     }
     if (typeof doc.addEventListener === 'function') {
       doc.addEventListener('keydown', (ev) => {
+        if (ev?.isComposing || ev?.keyCode === 229) return;
         if (ev?.key !== 'Escape' || ev.defaultPrevented) return;
         ev.preventDefault?.();
         this.closeActivePopover();
@@ -1380,6 +1398,7 @@ export class V6Workbench {
       teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
+      invokeUserOnClose();
     };
     return { kind, controller, mounted: true, view: mounted };
   }
@@ -1949,6 +1968,8 @@ export class V6Workbench {
       this.closeActivePopover();
       this.dirtyCone?.clear?.();
       this.typeTx?.clear?.();
+      this.manualRecoveryController?.loadState?.({});
+      this.typeEditController?.reset?.();
     }
     this.cancelAutoAnalysis({ resetState: isBinarySwitch });
     this._binaryKey = key;
@@ -2987,6 +3008,8 @@ export class V6Workbench {
     this._binaryKey = null;
     this.dirtyCone?.clear?.();
     this.typeTx?.clear?.();
+    this.manualRecoveryController?.loadState?.({});
+    this.typeEditController?.reset?.();
     if (this.hexdb) {
       try {
         if (typeof this.hexdb.close === 'function') void Promise.resolve(this.hexdb.close()).catch(() => {});

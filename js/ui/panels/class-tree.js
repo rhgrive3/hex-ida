@@ -659,10 +659,11 @@ export function showClassTree(app, opts = {}) {
     isFocusedFolderView = false;
     expandedFolders.clear();
     folderOffsets.clear();
+    expandedFolders.add(rootId);
     const freshRootUl = el('ul', 'class-tree-root-list');
     setStyles(freshRootUl, { margin: '0', padding: '0', listStyle: 'none', borderRadius: '0px' });
     treeContainer.replaceChildren(freshRootUl);
-    statusLine.textContent = '';
+    renderTreeMode();
     renderFolderPage(rootId, freshRootUl, 0, false);
   }
 
@@ -843,7 +844,8 @@ export function showClassTree(app, opts = {}) {
     }
   });
 
-  searchInput.addEventListener('input', () => {
+  searchInput.addEventListener('input', (event) => {
+    if (event?.isComposing) return;
     if (searchTimer != null) clearTimeout(searchTimer);
     const val = (searchInput.value || '').trim();
     if (!val) {

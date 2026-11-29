@@ -129,7 +129,19 @@ function parseInt64(value, label = 'int64') {
 }
 
 function parseInt32(value, label = 'int32') {
-  const n = typeof value === 'bigint' ? Number(value) : Number(value);
+  let n;
+  if (typeof value === 'number') {
+    n = value;
+  } else if (typeof value === 'bigint') {
+    if (value < BigInt(MIN_INT32) || value > BigInt(MAX_INT32)) {
+      throw new RangeError(`${label} out of int32 range: ${value}`);
+    }
+    n = Number(value);
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    n = Number(value.trim());
+  } else {
+    throw new TypeError(`Invalid ${label}: ${String(value)}`);
+  }
   if (!Number.isFinite(n) || !Number.isInteger(n) || n < MIN_INT32 || n > MAX_INT32) {
     throw new RangeError(`${label} out of int32 range: ${value}`);
   }

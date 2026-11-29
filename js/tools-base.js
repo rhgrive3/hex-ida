@@ -54,6 +54,16 @@ function isAppEpochCurrent(app, snap, sheet = null) {
   if (snap.sliceIndex !== app?.store?.get?.('sliceIndex')) return false;
   return true;
 }
+function closeChildSheet(child) {
+  if (!child) return;
+  const parent = child.parent;
+  if (parent) {
+    child.back();
+    parent.destroyForward();
+  } else {
+    child.close();
+  }
+}
 
 /* ── 小道具 ─────────────────────────────────────────────── */
 
@@ -1030,7 +1040,7 @@ function showStructDetail(app, store, s, onChange) {
         if (error?.name !== 'PersistenceError') throw error;
         onChange(); notePersistenceFailure(app, '構造体の削除'); return;
       }
-      sheet.close();
+      closeChildSheet(sheet);
       onChange();
       toast('削除しました');
     }));
@@ -1291,7 +1301,11 @@ export function showRename(app, addr) {
       '分かったことに、その場で名前を付けておきます。\n命令一覧・関数一覧・呼び出し元まで、いっぺんに新しい名前になります。',
       'Assign a custom name here. It updates disassembly, functions, and cross-references immediately.',
     )));
-  if (cur) sheet.body.append(kvRow(pick('いまの名前', 'Current name'), readableName(cur)));
+  if (cur) {
+    const curList = list();
+    curList.append(kvRow(pick('いまの名前', 'Current name'), readableName(cur)));
+    sheet.body.append(curList);
+  }
 
   const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), initialName);
   sheet.body.append(field(nameIn, pick('決定', 'Save'), apply));
@@ -1587,22 +1601,20 @@ export function showPatches(app, targetAddr = null) {
     const capability = instructionPatchCapability(app);
     if (capability.supported === true) {
       if (targetAddr != null) {
-        chips.append(button(pick(`この関数を書き換える (${addrHex(targetAddr)})`, `Patch this function (${addrHex(targetAddr)})`), 'chip strong', async () => {
-          const insn = await instructionAt(app, targetAddr);
-          showPatchEditor(app, targetAddr, insn, { onChange: render });
+        chips.append(button(pick(`この関数を書き換える (${addrHex(targetAddr)})`, `Patch this function (${addrHex(targetAddr)})`), 'chip strong', () => {
+          showPatchEditor(app, targetAddr, null, { onChange: render });
         }));
       }
       chips.append(button(pick('アドレスを指定して書き換える', 'Patch by address'), 'chip', () => {
         const sh = new Sheet(pick('場所を指定', 'Choose address'));
         const a = input('0x100004000', targetAddr != null ? addrHex(targetAddr) : undefined);
-        const goAddr = async () => {
+        const goAddr = () => {
           let addr;
           const raw = a.value.trim();
           if (!raw) { toast(pick('アドレスの形が違います', 'Invalid address format')); return; }
           try { addr = BigInt(raw); } catch { toast(pick('アドレスの形が違います', 'Invalid address format')); return; }
-          sh.close();
-          const insn = await instructionAt(app, addr);
-          showPatchEditor(app, addr, insn, { onChange: render });
+          closeChildSheet(sh);
+          showPatchEditor(app, addr, null, { onChange: render });
         };
         a.addEventListener('keydown', (e) => {
           if (e.isComposing || e.keyCode === 229) return;
@@ -1704,7 +1716,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
       app.recordUndo?.({ type: 'patch', action: 'remove', offset: activePatch.offset, before: activePatch, after: null, meta: { addr: activePatch.addr, text: activePatch.text } });
       app.store?.set?.({ patches: app.patches.size });
       onChange?.();
-      sheet.close();
+      closeChildSheet(sheet);
       toast(pick('パッチを元に戻しました', 'Patch undone'));
     }));
     activeBlock.append(undoBar);
@@ -1718,7 +1730,7 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
   const availableBytes = Math.max(0, Math.min(regionRem, fileRem, fnRem));
 
   const atFunctionStart = !fnRange || fnRange.start == null || BigInt(fnRange.start) === BigInt(addr);
-  const arch = app.store?.get?.('fileInfo')?.arch || '';
+  const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('fileInfo')?.arch || '').toLowerCase();
   const suggestions = suggestPatches(insn ? insn.mnemonic : '', insn ? insn.operands : '', addr, { availableBytes, atFunctionStart, arch });
   const l = list();
   l.append(groupRow(pick('よく使う書き換え', 'Common patches')));
@@ -1768,32 +1780,39 @@ export async function showPatchEditor(app, addr, insnArg, options = {}) {
     commit(built.bytes, text);
   }
 
+  let committing = false;
   async function commit(bytes, text, { rawHex = false } = {}) {
-    const valid = rawHex
-      ? validatePatchRange(region, addr, bytes.length, file && file.size, false)
-      : (bytes.length === 4
-        ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
-        : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
-    if (valid.error) { alertDialog(pick('登録できません', 'Cannot stage patch'), valid.error); return; }
-    const before = await app.backend.readAt(addr, bytes.length)
-      .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
-    if (!isAppEpochCurrent(app, snap, sheet)) return;
-    if (!before || before.length !== bytes.length) {
-      alertDialog(pick('登録できません', 'Cannot stage patch'), pick('元のバイトを読み取れませんでした。', 'Could not read original bytes.'));
-      return;
-    }
-    const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
+    if (committing) return;
+    committing = true;
     try {
-      app.patches.add(valid.fileOffset, before, bytes, { addr, text });
-      app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch, meta: { addr, text } });
-      app.store?.set?.({ patches: app.patches.size });
-    } catch (err) {
-      alertDialog(pick('登録できません', 'Cannot stage patch'), userError(err, pick('既存のパッチと重なっています。先のパッチを元に戻してからお試しください。', 'Overlaps an existing patch. Undo the previous patch first.')));
-      return;
+      const valid = rawHex
+        ? validatePatchRange(region, addr, bytes.length, file && file.size, false)
+        : (bytes.length === 4
+          ? validatePatchRange(region, addr, bytes.length, file && file.size, true)
+          : validateMultiInstructionPatchRange(region, addr, bytes.length, file && file.size));
+      if (valid.error) { alertDialog(pick('登録できません', 'Cannot stage patch'), valid.error); return; }
+      const before = await app.backend.readAt(addr, bytes.length)
+        .then((r) => (r && r.found ? r.bytes : null)).catch(() => null);
+      if (!isAppEpochCurrent(app, snap, sheet)) return;
+      if (!before || before.length !== bytes.length) {
+        alertDialog(pick('登録できません', 'Cannot stage patch'), pick('元のバイトを読み取れませんでした。', 'Could not read original bytes.'));
+        return;
+      }
+      const prevPatch = app.patches?.at?.(valid.fileOffset) || null;
+      try {
+        app.patches.add(valid.fileOffset, before, bytes, { addr, text });
+        app.recordUndo?.({ type: 'patch', action: 'add', offset: valid.fileOffset, before, after: bytes, prevPatch, meta: { addr, text } });
+        app.store?.set?.({ patches: app.patches.size });
+      } catch (err) {
+        alertDialog(pick('登録できません', 'Cannot stage patch'), userError(err, pick('既存のパッチと重なっています。先のパッチを元に戻してからお試しください。', 'Overlaps an existing patch. Undo the previous patch first.')));
+        return;
+      }
+      onChange?.();
+      closeChildSheet(sheet);
+      toast(pick('書き換えを登録しました（エミュレータでそのまま試せます）', 'Patch staged (ready to test in the emulator)'));
+    } finally {
+      committing = false;
     }
-    onChange?.();
-    sheet.close();
-    toast(pick('書き換えを登録しました（エミュレータでそのまま試せます）', 'Patch staged (ready to test in the emulator)'));
   }
 }
 
@@ -1822,7 +1841,7 @@ async function savePatched(app) {
    ══════════════════════════════════════════════════════════ */
 
 export function showDebugger(app, addr) {
-  const arch = String(app?.store?.get?.('fileInfo')?.arch || '').toLowerCase();
+  const arch = String(app?.store?.get?.('architecture') || app?.store?.get?.('fileInfo')?.arch || '').toLowerCase();
   if (arch && !instructionPatchArchitectureSupported(arch)) {
     toast(pick(`エミュレータは現在 ARM64 のみ対応しています（現在: ${arch}）。`, `Emulator currently supports ARM64 only (current: ${arch}).`));
     return null;
@@ -2291,32 +2310,58 @@ export function showPlugins(app) {
           toast('プラグインが大きすぎます（512 KB まで）。');
           return;
         }
-        const text = await f.text();
-        confirmInstall(text, f.name);
+        try {
+          const text = await f.text();
+          if (!sheet.root.isConnected) return;
+          confirmInstall(text, f.name);
+        } catch (err) {
+          if (sheet.root.isConnected) alertDialog('読み込めません', userError(err, 'ファイルを読み込めませんでした。'));
+        }
       });
       picker.click();
     }));
     chips.append(button('URL から読み込む', 'chip', () => {
       const sh = new Sheet('URL から読み込む');
       const u = input('https://…');
+      let fetching = false;
       sh.body.append(para('プラグインの JavaScript ファイルの URL を入れてください。'), field(u, '取り寄せる', async () => {
-        sh.close();
+        if (fetching) return;
+        fetching = true;
         toast('取り寄せています…');
-        const res = await app.plugins.installFromUrl(u.value.trim());
-        if (res.error) alertDialog('読み込めません', res.error);
-        else confirmInstall(res.source, res.origin);
+        try {
+          const res = await app.plugins.installFromUrl(u.value.trim());
+          if (!sh.root.isConnected || !sheet.root.isConnected) return;
+          if (res?.error) { alertDialog('読み込めません', res.error); return; }
+          closeChildSheet(sh);
+          confirmInstall(res.source, res.origin);
+        } catch (err) {
+          if (sh.root.isConnected) alertDialog('読み込めません', userError(err, 'URL から読み込めませんでした。'));
+        } finally {
+          fetching = false;
+        }
       }));
     }));
     chips.append(button('お手本を見る', 'chip', () => {
       const s = new Sheet('プラグインの書き方');
       s.body.append(para('この形で書いて、.js として保存し、上の「ファイルから読み込む」で入れてください。'));
       s.body.append(codeBlock(EXAMPLE_PLUGIN));
-      s.body.append(button('このお手本を入れる', 'tb-btn strong', async () => {
-        const res = await app.plugins.install(EXAMPLE_PLUGIN, 'お手本');
-        s.close();
-        if (res.error) alertDialog('入れられません', res.error);
-        else { render(); toast('入れました'); }
-      }));
+      const installExampleBtn = button('このお手本を入れる', 'tb-btn strong', async () => {
+        if (installExampleBtn.disabled) return;
+        installExampleBtn.disabled = true;
+        try {
+          const res = await app.plugins.install(EXAMPLE_PLUGIN, 'お手本');
+          if (!s.root.isConnected) return;
+          if (res?.error) { alertDialog('入れられません', res.error); return; }
+          closeChildSheet(s);
+          render();
+          toast('入れました');
+        } catch (err) {
+          if (s.root.isConnected) alertDialog('入れられません', userError(err, 'プラグインを入れられませんでした。'));
+        } finally {
+          installExampleBtn.disabled = false;
+        }
+      });
+      s.body.append(installExampleBtn);
     }));
     body.append(chips);
   };
@@ -2326,12 +2371,23 @@ export function showPlugins(app) {
     s.body.append(para('入れる前に、中身を確かめてください。'));
     s.body.append(para('全 ' + text.length.toLocaleString() + ' 文字です。以下が全文です。'));
     s.body.append(codeBlock(text));
-    s.body.append(button('全文を確認して入れる', 'tb-btn strong', async () => {
-      const res = await app.plugins.install(text, origin);
-      s.close();
-      if (res.error) alertDialog('入れられません', res.error);
-      else { render(); toast(res.added.length + ' 個入りました'); }
-    }));
+    const confirmBtn = button('全文を確認して入れる', 'tb-btn strong', async () => {
+      if (confirmBtn.disabled) return;
+      confirmBtn.disabled = true;
+      try {
+        const res = await app.plugins.install(text, origin);
+        if (!s.root.isConnected) return;
+        if (res?.error) { alertDialog('入れられません', res.error); return; }
+        closeChildSheet(s);
+        render();
+        toast(res.added.length + ' 個入りました');
+      } catch (err) {
+        if (s.root.isConnected) alertDialog('入れられません', userError(err, 'プラグインを入れられませんでした。'));
+      } finally {
+        confirmBtn.disabled = false;
+      }
+    });
+    s.body.append(confirmBtn);
   }
 
   function runPlugin(p) {
@@ -2343,8 +2399,9 @@ export function showPlugins(app) {
         if (runController === controller) runController = null;
       },
     });
+    const status = el('div', 'hint', pick('実行しています…', 'Running…'));
     const out = el('div', 'codeview small');
-    s.body.append(el('div', 'hint', pick('実行しています…', 'Running…')), out);
+    s.body.append(status, out);
     const isCurrent = () => (
       !controller.signal.aborted
       && runController === controller
@@ -2359,8 +2416,17 @@ export function showPlugins(app) {
     };
     app.plugins.run(p.id, write, { signal:controller.signal }).then((res) => {
       if (!isCurrent()) return;
-      if (res.error) write('⚠ ' + res.error);
-      else write(pick('— おわり —', '— Done —'));
+      if (res?.error) {
+        status.textContent = pick('エラーが発生しました。', 'Error occurred.');
+        write('⚠ ' + res.error);
+      } else {
+        status.textContent = pick('完了しました。', 'Finished.');
+        write(pick('— おわり —', '— Done —'));
+      }
+    }).catch((err) => {
+      if (!isCurrent()) return;
+      status.textContent = pick('エラーが発生しました。', 'Error occurred.');
+      write('⚠ ' + userError(err, pick('プラグインの実行に失敗しました。', 'Plugin execution failed.')));
     }).finally(() => {
       if (runController === controller) runController = null;
     });
@@ -2498,7 +2564,10 @@ export function showIl2cpp(app) {
       for (const m of ms) {
         results.append(tapRow(m.name, {
           sub: (m.className || '（所属不明）') + (m.address != null ? '\n' + addrHex(m.address) : ''),
-          onTap: () => m.address != null ? app.goToAddress(m.address) : copyText(m.full, '名前'),
+          onTap: () => {
+            if (m.address != null) { sheet.close(); app.goToAddress(m.address, { announce: true }); }
+            else copyText(m.full, '名前');
+          },
         }));
       }
       if (ls.length) results.append(groupRow('プログラムの中の文字列'));

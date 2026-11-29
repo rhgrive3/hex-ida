@@ -128,7 +128,7 @@ export function collectReport(app, { now = new Date() } = {}) {
       name: String(info.name || info.fileName || ''),
       format: String(info.format || info.formatName || slice?.info?.format || ''),
       architecture: String(app?.store?.get?.('architecture') || slice?.capability?.architecture || ''),
-      size: info.size != null ? Number(info.size) : null,
+      size: info.size != null && Number.isFinite(Number(info.size)) ? Number(info.size) : null,
     },
     generatedAt: now.toISOString(),
     findings: collectFindings(app),
@@ -152,7 +152,8 @@ export function reportMarkdown(model, { ja = true } = {}) {
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');
     for (const f of model.findings) {
       const target = f.target.addr != null ? `${md(f.target.label)} (\`${hex(f.target.addr)}\`)` : md(f.target.label);
-      out.push(`| ${md(f.goal)} | ${target} | ${L(...VERDICT_TEXT[f.verdict], ja)} | ${f.reasons.map(md).join(' / ')} |`);
+      const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
+      out.push(`| ${md(f.goal)} | ${target} | ${L(...verdictPair, ja)} | ${f.reasons.map(md).join(' / ')} |`);
     }
   }
   if (model.functions.length) {
@@ -184,7 +185,10 @@ export function reportHtml(model, { ja = true } = {}) {
   parts.push(`<p class="meta">${esc([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}${model.file.size != null ? ` · ${esc(model.file.size.toLocaleString())} bytes` : ''} · ${esc(model.generatedAt)}</p>`);
   if (model.findings.length) {
     parts.push(`<h2>${esc(L('調べた結果', 'Findings', ja))}</h2>`);
-    parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...VERDICT_TEXT[f.verdict], ja))}</span></td><td>${f.reasons.map(esc).join('<br>')}</td></tr>`)));
+    parts.push(table([L('目的', 'Goal', ja), L('答え', 'Answer', ja), L('判定', 'Verdict', ja), L('根拠', 'Evidence', ja)], model.findings.map((f) => {
+      const verdictPair = Object.hasOwn(VERDICT_TEXT, f.verdict) ? VERDICT_TEXT[f.verdict] : ['未確認', 'Unverified'];
+      return `<tr><td>${esc(f.goal)}</td><td>${esc(f.target.label)}${f.target.addr != null ? ` <code>${esc(hex(f.target.addr))}</code>` : ''}</td><td><span class="v v-${esc(f.verdict)}">${esc(L(...verdictPair, ja))}</span></td><td>${f.reasons.map(esc).join('<br>')}</td></tr>`;
+    })));
   }
   if (model.functions.length) {
     parts.push(`<h2>${esc(L('名前とメモ', 'Names and notes', ja))}</h2>`);

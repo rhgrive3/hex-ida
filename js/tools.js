@@ -229,8 +229,8 @@ export async function showCfg(app, ...args) {
 }
 
 export function functionAnalysisUiRoute(app) {
-  const arch = app?.store?.get?.('architecture') || 'unknown';
-  if (arch === 'arm64' || arch === 'aarch64') {
+  const arch = String(app?.store?.get?.('architecture') || 'unknown').toLowerCase();
+  if (arch === 'arm64' || arch === 'arm64e' || arch === 'aarch64') {
     return { route: 'legacy' };
   }
   if (arch === 'x86_64' || arch === 'riscv64') {

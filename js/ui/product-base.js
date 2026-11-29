@@ -4396,14 +4396,14 @@ function renderDiff(app,router,routeContext = {}) {
         await app.workspace.loadBaseline(file,{signal});
         await app.workspace.diff({signal});
         if(!signal.aborted&&!routeSignal.aborted)renderContent();
-      } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(errorState(text('比較できませんでした','Could not compare'),String(error?.message||error)));}
+      } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     if(baseline)controls.append(uiButton(text('再比較','Compare again'),{onClick:async()=>{
       const signal=compareScope.spawn('diff-rerun-replaced');
       disposeVirtual();
       host.replaceChildren(loadingState(text('比較しています…','Comparing…')));
       try{await app.workspace.diff({signal});if(!signal.aborted&&!routeSignal.aborted)renderContent();}
-      catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(errorState(text('比較できませんでした','Could not compare'),String(error?.message||error)));}
+      catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     host.append(controls);
     if(!state){host.append(emptyState(text('比較元を選ぶと変更された関数を抽出します','Choose a baseline to find changed functions'),text('同じ CPU 向けのファイルどうしだけを比べます。比較が途中までのときは「新しい」「削除された」と決めつけません。','Only matching architectures/slices are compared; incomplete matching never invents new/deleted certainty.')));return;}
@@ -4859,6 +4859,7 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
 
   const hideResults = () => {
     clearTimeout(dropdownTimer);
+    dropdownSerial++;
     dropdownController?.abort?.('dropdown-closed');
     dropdownController = null;
     dropdownItems = [];
@@ -5132,6 +5133,9 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
     form.dataset.intent = intent.kind;
   };
   input.addEventListener('input', () => {
+    dropdownSerial++;
+    dropdownController?.abort?.('dropdown-superseded');
+    dropdownController = null;
     dropdownItems = [];
     activeIndex = -1;
     results.hidden = true;
@@ -5653,6 +5657,7 @@ export function installProductUI(app) {
   }
   const shortcut = (event) => {
     if (isFileLoading(app)) return;
+    if (event.isComposing || event.keyCode === 229) return;
     const target = event.target;
     const tag = target?.tagName || '';
     const typing = !!(target && (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || target.isContentEditable));

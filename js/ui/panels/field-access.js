@@ -10,8 +10,13 @@ function fieldName(name) {
 }
 
 function offsetHex(value) {
-  const n = BigInt(value);
-  return (n < 0n ? '-0x' + (-n).toString(16).toUpperCase() : '+0x' + n.toString(16).toUpperCase());
+  if (value == null) return '?';
+  try {
+    const n = typeof value === 'bigint' ? value : BigInt(value);
+    return (n < 0n ? '-0x' + (-n).toString(16).toUpperCase() : '+0x' + n.toString(16).toUpperCase());
+  } catch {
+    return '?';
+  }
 }
 
 // Field types arrive as a descriptor ({ kind:'int', bytes:4, signed:true });
@@ -41,7 +46,9 @@ function functionLabel(app, address) {
 function groupSites(app, className, sites, program) {
   const byFunction = new Map();
   for (const site of sites || []) {
-    const address = BigInt(site.addr);
+    if (!site || site.addr == null) continue;
+    let address;
+    try { address = typeof site.addr === 'bigint' ? site.addr : BigInt(site.addr); } catch { continue; }
     const functionAddress = program?.functionStartOf?.(address) ?? null;
     const key = functionAddress != null ? functionAddress.toString() : `site:${address}`;
     if (!byFunction.has(key)) {

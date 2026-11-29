@@ -539,11 +539,12 @@ export class App {
       const prevBadge = this._saveErrorBadgeText;
       let currentText = String(this.dom.stRight.textContent || '');
       if (prevBadge && prevBadge !== nextBadge) {
-        if (currentText === prevBadge) currentText = nextBadge;
+        if (currentText === prevBadge) currentText = '';
         else if (currentText.endsWith(` · ${prevBadge}`)) {
-          currentText = `${currentText.slice(0, -(` · ${prevBadge}`).length)} · ${nextBadge}`;
+          currentText = currentText.slice(0, -(` · ${prevBadge}`).length);
         }
-      } else if (!currentText.includes(nextBadge)) {
+      }
+      if (!currentText.includes(nextBadge)) {
         currentText = currentText ? `${currentText} · ${nextBadge}` : nextBadge;
       }
       this.dom.stRight.textContent = currentText;
@@ -679,7 +680,10 @@ export class App {
   onKey(e) {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     const meta = e.metaKey || e.ctrlKey;
+    const target = e.target;
+    const typing = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
     if (this.store.get('fileLoading')) {
+      if (typing) return;
       const k = typeof e.key === 'string' ? e.key : '';
       const isAppShortcut = k === 'Escape'
         || (meta && !e.altKey && (k === 'f' || k === 'F' || k === 'g' || k === 'G' || k === 'a' || k === 'A' || k === 'c' || k === 'C'))
@@ -687,8 +691,6 @@ export class App {
       if (isAppShortcut) e.preventDefault();
       return;
     }
-    const target = e.target;
-    const typing = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
     if (e.key === 'Escape') {
       if (this.v6?.getActivePopoverKind?.()) { this.v6.closeActivePopover(); e.preventDefault(); return; }
       if (closeMenu() || closeTopSheet()) { e.preventDefault(); return; }
@@ -755,8 +757,13 @@ export class App {
       case 'PageDown': case ' ': e.preventDefault(); shift ? v.extendByPages(1) : v.scrollByPages(1); break;
       case 'PageUp': e.preventDefault(); shift ? v.extendByPages(-1) : v.scrollByPages(-1); break;
       case 'Home': e.preventDefault(); shift ? v.extendToRow(0) : v.goToRow(0, 'top'); break;
-      case 'End': e.preventDefault();
-        shift ? v.extendToRow(v.totalRows - 1) : v.goToRow(v.totalRows - 1, 'top'); break;
+      case 'End': {
+        e.preventDefault();
+        if (!v.totalRows) break;
+        const lastRow = typeof v.totalRowsBig === 'bigint' && v.totalRowsBig > 0n ? v.totalRowsBig - 1n : v.totalRows - 1;
+        shift ? v.extendToRow(lastRow) : v.goToRow(lastRow, 'top');
+        break;
+      }
       default: break;
     }
   }
@@ -962,9 +969,12 @@ export class App {
       this.dom.addrRegion.textContent = region.name;
       this.dom.addrRange.textContent =
         addrText(region.vmAddr) + '–' + addrText(region.vmAddr + region.size);
+      const totalDisplay = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
+        ? this.viewer.totalRowsBig
+        : this.viewer.totalRows;
       this.dom.stLeft.textContent =
         (this.store.get('canDisassemble') ? (arch || 'code') : (arch || t('status.data'))) + ' · ' +
-        sizeText(region.size) + ' · ' + t('status.rows', { n: this.viewer.totalRows.toLocaleString() });
+        sizeText(region.size) + ' · ' + t('status.rows', { n: totalDisplay.toLocaleString() });
     }
     this.updateModeUI();
   }
@@ -981,7 +991,9 @@ export class App {
 
   onTopChange(row, addr) {
     this.dom.addrCur.textContent = addr != null ? addrHex(addr) : '—';
-    const total = this.viewer.totalRows;
+    const total = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
+      ? this.viewer.totalRowsBig
+      : this.viewer.totalRows;
     const rowStatus = total
       ? t('status.rowOf', { cur: (typeof row === 'bigint' ? row + 1n : row + 1).toLocaleString(), total: total.toLocaleString() })
       : '';
@@ -2390,7 +2402,11 @@ export class App {
       try { offset = BigInt(entry.offset); } catch { return false; }
       const isRemoval = entry.action === 'remove' || entry.after == null;
       try {
-        const metaOf = (p, fallback) => p?.meta || (p && (p.addr != null || p.text != null) ? { addr: p.addr, text: p.text } : fallback);
+        const metaOf = (p, fallback) => p?.meta || (
+          p && (p.addr != null || p.text != null || p.label != null || p.reason != null)
+            ? { addr: p.addr ?? null, text: p.text ?? null, label: p.label ?? null, reason: p.reason ?? null }
+            : fallback
+        );
         if (isUndo) {
           if (isRemoval && entry.before) {
             const prev = entry.before;

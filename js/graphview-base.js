@@ -350,7 +350,7 @@ function attachPanZoom(wrap, svg, layout) {
 
   wrap.addEventListener('wheel', (e) => {
     if (e.ctrlKey || e.metaKey) {
-      queueZoom(e.deltaY > 0 ? 0.9 : 1.1, e.clientX, e.clientY);
+      if (e.deltaY !== 0) queueZoom(e.deltaY > 0 ? 0.9 : 1.1, e.clientX, e.clientY);
       e.preventDefault();
       return;
     }

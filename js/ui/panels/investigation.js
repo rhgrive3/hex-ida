@@ -14,7 +14,12 @@ import { pinpointMatchesAddress } from '../function-analysis-presentation.js';
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
 function functionLabel(app, address) {
   if (address == null) return pick('不明な関数', 'Unknown function');
-  return app.symbols?.nameAt?.(address) || `sub_${BigInt(address).toString(16).toUpperCase()}`;
+  try {
+    const big = typeof address === 'bigint' ? address : BigInt(address);
+    return app.symbols?.nameAt?.(big) || `sub_${big.toString(16).toUpperCase()}`;
+  } catch {
+    return app.symbols?.nameAt?.(address) || String(address);
+  }
 }
 function verdictLabel(verdict) {
   if (verdict === VERDICT.CONFIRMED) return pick('確認済み', 'Confirmed');
@@ -197,7 +202,10 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   if (rawAddr != null && Array.isArray(rankedCandidates)) {
     try {
       const target = BigInt(rawAddr);
-      matchedCandidate = rankedCandidates.find((c) => c?.addr != null && BigInt(c.addr) === target) || null;
+      matchedCandidate = rankedCandidates.find((c) => {
+        if (c?.addr == null) return false;
+        try { return BigInt(c.addr) === target; } catch { return false; }
+      }) || null;
     } catch { /* ignore */ }
   }
   if (!matchedCandidate && rawAddr == null && Array.isArray(rankedCandidates) && rankedCandidates.length > 0) {
@@ -521,7 +529,7 @@ export function showOverview(app) {
         const users = Array.isArray(finding.users) ? finding.users.length : null;
         const usage = users == null ? '' : users ? pick(` · 使っている場所 ${users} か所`, ` · used in ${users} places`) : pick(' · どこからも使われていません', ' · not referenced');
         rows.append(tapRow(String(finding.text || finding.id || pick('手がかり', 'Evidence')), {
-          sub:finding.addr != null ? addrHex(BigInt(finding.addr)) + usage : '',
+          sub:finding.addr != null ? safeAddrHex(finding.addr) + usage : '',
           right:finding.addr != null ? '›' : '',
           disabled:finding.addr == null,
           onTap:finding.addr != null ? () => openAddress(app, sheet, finding.addr) : null,

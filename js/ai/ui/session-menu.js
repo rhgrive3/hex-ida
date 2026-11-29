@@ -55,6 +55,16 @@ function expand(button, open) {
  */
 let expandedButton = null;
 let expandedTimer = 0;
+export function clearExpandedTracker(button = null) {
+  if (button && expandedButton !== button) return;
+  clearTimeout(expandedTimer);
+  expandedTimer = 0;
+  if (expandedButton) {
+    expand(expandedButton, false);
+    expandedButton = null;
+  }
+}
+
 export function trackExpanded(button) {
   clearTimeout(expandedTimer);
   expandedTimer = 0;
@@ -65,6 +75,11 @@ export function trackExpanded(button) {
   const poll = () => {
     expandedTimer = 0;
     if (expandedButton !== button) return;
+    if (button.isConnected === false) {
+      expand(button, false);
+      expandedButton = null;
+      return;
+    }
     const stillOpen = menuNode ? menuNode.isConnected : !!document.querySelector('#overlays .menu');
     if (stillOpen) { expandedTimer = setTimeout(poll, 150); return; }
     expand(button, false);
@@ -129,7 +144,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
     const note = entry.available === false ? (ja ? '（利用不可）' : ' (unavailable)') : '';
     items.push({
       label: (isCurrent ? '✓ ' : '') + entry.label + note,
-      action: () => { session.setSelection(selectionForProvider(capabilities, entry.id, selection)); onChange(); },
+      action: () => { if (session.busy) return; session.setSelection(selectionForProvider(capabilities, entry.id, selection)); onChange(); },
     });
   }
   if (provider && provider.models.length) {
@@ -139,7 +154,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
       const note = model.available === false ? (ja ? '（利用不可）' : ' (unavailable)') : '';
       items.push({
         label: (isCurrent ? '✓ ' : '') + model.label + note,
-        action: () => { session.setSelection(selectionForModel(capabilities, provider.id, model.id, selection)); onChange(); },
+        action: () => { if (session.busy) return; session.setSelection(selectionForModel(capabilities, provider.id, model.id, selection)); onChange(); },
       });
     }
   }
@@ -152,7 +167,7 @@ export function openModelMenu({ button, session, capabilities, ja = true, onChan
       const isCurrent = level.id === selection.reasoning;
       items.push({
         label: (isCurrent ? '✓ ' : '') + level.label,
-        action: () => { session.setSelection({ reasoning: level.id }); onChange(); },
+        action: () => { if (session.busy) return; session.setSelection({ reasoning: level.id }); onChange(); },
       });
     }
   }
@@ -213,6 +228,11 @@ function openDialog({ title, build, ja }) {
     if (!focusable.length) return;
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
+    if (typeof root.contains === 'function' && !root.contains(document.activeElement)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+      return;
+    }
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   };

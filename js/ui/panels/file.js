@@ -230,7 +230,7 @@ export function showStructure(app) {
     return;
   }
   const m = slice.info;
-  const base = slice.offset;
+  const base = typeof slice.offset === 'bigint' ? slice.offset : BigInt(slice.offset ?? 0);
   const ul = list();
 
   /* ヘッダ */
@@ -262,21 +262,25 @@ export function showStructure(app) {
   cmdLi.append(el("span", "sub", t("struct.commandsSub", { n: m.ncmds })));
   ul.append(cmdLi);
   const counts = new Map();
-  for (const c of m.commands) counts.set(c.name, (counts.get(c.name) || 0) + 1);
+  for (const c of m.commands || []) counts.set(c.name, (counts.get(c.name) || 0) + 1);
   for (const [name, n] of counts) {
     ul.append(kvRow(name, n > 1 ? "× " + n : "1", commandHint(name)));
   }
 
   /* セグメント */
   ul.append(groupRow("3. " + t("struct.segments")));
-  for (const seg of m.segments) {
+  for (const seg of m.segments || []) {
     const prot = protText(seg.initprot);
+    const vmaddr = typeof seg.vmaddr === 'bigint' ? seg.vmaddr : BigInt(seg.vmaddr ?? 0);
+    const vmsize = typeof seg.vmsize === 'bigint' ? seg.vmsize : BigInt(seg.vmsize ?? 0);
+    const fileoff = typeof seg.fileoff === 'bigint' ? seg.fileoff : BigInt(seg.fileoff ?? 0);
+    const sections = Array.isArray(seg.sections) ? seg.sections : [];
     ul.append(tapRow(seg.name, {
-      sub: prot + "\n" + addrHex(seg.vmaddr) + " – " + addrHex(seg.vmaddr + seg.vmsize) +
-        "  ·  " + sizeText(seg.vmsize) +
-        pick("  ·  ファイル内 ", "  ·  file ") + addrHex(base + seg.fileoff),
-      right: seg.sections.length ? seg.sections.length + (isJa() ? " 区画" : " sections") : "",
-      onTap: () => { sheet.close(); app.goToAddress(seg.vmaddr, { announce: true }); },
+      sub: prot + "\n" + addrHex(vmaddr) + " – " + addrHex(vmaddr + vmsize) +
+        "  ·  " + sizeText(vmsize) +
+        pick("  ·  ファイル内 ", "  ·  file ") + addrHex(base + fileoff),
+      right: sections.length ? sections.length + (isJa() ? " 区画" : " sections") : "",
+      onTap: () => { sheet.close(); app.goToAddress(vmaddr, { announce: true }); },
     }));
   }
 

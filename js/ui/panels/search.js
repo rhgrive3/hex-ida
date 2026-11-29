@@ -370,8 +370,17 @@ export function showSearch(app) {
     ? app.v6Workbench.getVirtualTree()
     : null;
   if (!region && !app.symbols && !app.fields && !app.stringIndex && !virtualTree) return;
+  const initialGen = app?.backend?.gen;
+  const initialFile = app?.store?.get?.('fileInfo');
+  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   const runs = createSearchRunLifecycle();
-  const sheet = new Sheet(t('search.title'), { onClose:() => runs.cancel('search-sheet-closed') });
+  let focusTimer = null;
+  const sheet = new Sheet(t('search.title'), {
+    onClose:() => {
+      if (focusTimer != null) { clearTimeout(focusTimer); focusTimer = null; }
+      runs.cancel('search-sheet-closed');
+    },
+  });
   let kind = app.store?.get?.('searchKind') || 'unified';
   const chips = el('div', 'chips');
   const defs = [
@@ -395,7 +404,8 @@ export function showSearch(app) {
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
-  sheet.body.append(chips, field, bar, status, results); setKind(kind); setTimeout(() => input.focus(), 50);
+  sheet.body.append(chips, field, bar, status, results); setKind(kind);
+  focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50);
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next) {
@@ -483,7 +493,7 @@ export function showSearch(app) {
     navigateToAddress(item);
   }
   const progressFor = (controller) => (progress) => {
-    if (!progress?.all) return;
+    if (!progress?.all || !isCurrentBinary()) return;
     runs.runIfActive(controller, () => {
       fill.style.width=Math.min(100,Math.round(progress.done/progress.all*100))+'%';
       status.textContent=t('search.searchingN',{n:progress.hits??0});
@@ -550,6 +560,7 @@ export function showSearch(app) {
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
       const pager=createSearchPager(app.analysisQueries,snapshot,query);
       const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
+      if (!isCurrentBinary() || !sheet.root.isConnected) return;
       runs.runIfActive(controller, () => {
         const rawItems=response.value;
         const items=(kind==='text'||kind==='asm')
@@ -560,6 +571,7 @@ export function showSearch(app) {
         render(items,pager,text);
       });
     } catch(error) {
+      if (!isCurrentBinary() || !sheet.root.isConnected) return;
       runs.runIfActive(controller, () => {
         if(!isAbort(error)){status.textContent='';alertDialog(t('search.failed'),userError(error));}
         else status.textContent=t('search.stopped',{n:0});
@@ -613,6 +625,7 @@ export function showSearch(app) {
         setMoreLoading(true);
         try {
           const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
+          if(!isCurrentBinary() || !sheet.root.isConnected) return;
           if(!runs.runIfActive(controller, () => {
             items.push(...response.value); fill.style.width='100%'; updateStatus(items,pager);
           })){
@@ -620,6 +633,7 @@ export function showSearch(app) {
             return;
           }
         } catch(error) {
+          if(!isCurrentBinary() || !sheet.root.isConnected) return;
           const wasActive=runs.runIfActive(controller, () => {
             if(!isAbort(error))alertDialog(t('search.failed'),userError(error));
             addMore();
@@ -635,9 +649,10 @@ export function showSearch(app) {
       }
       more.remove();
       const frag=document.createDocumentFragment();const end=Math.min(items.length,shown+PAGE);
-      for(;shown<end;shown++){const item=items[shown];frag.append(tapRow(addrText(item.addr),{sub:item.text,onTap:()=>navigateToAddress(item)}));}
+      for(;shown<end;shown++){const item=items[shown];frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:item?.text??'',onTap:()=>navigateToAddress(item)}));}
       results.append(frag);addMore();
     };
     if(items.length)void page();
+    else addMore();
   }
 }

@@ -24,7 +24,7 @@ export function createUserscriptLogin({ auth, apiOrigin, windowRef = globalThis.
     const close = documentRef.createElement('button'); close.type = 'button'; close.textContent = 'Cancel'; close.onclick = cancel;
     for (const control of [open, proof, complete, close]) control.style.cssText = 'font:inherit;min-height:44px;max-width:100%;margin:6px;';
     label.append(proof); root.append(title, status, open, label, complete, close); documentRef.documentElement.append(root);
-    const state = { root, proof, controller: new AbortController(), pollSecret: null, timer: null, popup: null, listener: () => {}, completing: false };
+    const state = { root, proof, controller: new AbortController(), pollSecret: null, timer: null, popup: null, listener: () => {}, completing: false, confirmed: false };
     active = state;
     const failure = (text) => { if (active === state) { status.textContent = text; open.disabled = true; complete.disabled = true; state.controller.abort(); clearTimeout(state.timer); windowRef.removeEventListener('message', state.listener); } };
     async function finish(value, { manual = false } = {}) {
@@ -60,7 +60,7 @@ export function createUserscriptLogin({ auth, apiOrigin, windowRef = globalThis.
           if (state.completing) { state.timer = setTimeout(poll, Math.max(500, intervalMs)); return; }
           if (!result || Object.keys(result).length !== 1 || !['pending', 'completed', 'expired', 'consumed'].includes(result.status)) throw new Error('invalid status');
           if (result.status === 'expired' || result.status === 'consumed') { failure('Login expired or already used.'); return; }
-          if (result.status === 'completed') status.textContent = 'Discord confirmed. Paste the completion code if login did not finish automatically.';
+          if (result.status === 'completed' && !state.confirmed) { state.confirmed = true; status.textContent = 'Discord confirmed. Paste the completion code if login did not finish automatically.'; }
           state.timer = setTimeout(poll, Math.max(500, intervalMs));
         } catch {
           if (active !== state || state.controller.signal.aborted) return;

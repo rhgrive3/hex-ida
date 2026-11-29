@@ -32,11 +32,12 @@ export function newConversationId() {
 
 export function createConversation(fields = {}) {
   const now = Date.now();
+  const rawId = fields.id != null ? String(fields.id).trim() : '';
   return {
-    id: fields.id || newConversationId(),
+    id: rawId || newConversationId(),
     title: String(fields.title || ''),
-    createdAt: fields.createdAt || now,
-    updatedAt: fields.updatedAt || now,
+    createdAt: Number.isFinite(fields.createdAt) ? fields.createdAt : now,
+    updatedAt: Number.isFinite(fields.updatedAt) ? fields.updatedAt : now,
     turns: Array.isArray(fields.turns) ? fields.turns : [],
     mode: fields.mode || 'chat',
     style: fields.style || 'beginner',
