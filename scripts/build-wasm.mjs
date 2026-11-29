@@ -105,6 +105,8 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/core/sha256.cpp',
   'cpp/src/analysis/rmw_field_scanner.cpp',
   'cpp/src/analysis/vtable_rtti_scanner.cpp',
+  'cpp/src/analysis/vtable_ref_scanner.cpp',
+  'cpp/src/analysis/arm64_program_scan.cpp',
   'cpp/src/analysis/func_fingerprint_wasm.cpp',
   'cpp/src/analysis/jumptable_scanner.cpp',
   'cpp/src/analysis/abi_param_scanner.cpp',
