@@ -298,7 +298,7 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
     const poolEnd = base + dc.size;
     if (strp < base || strp >= poolEnd) { status.complete=false;status.importsComplete=false;status.importsPartialReason ||= 'invalid-name-offset';continue; }
     const maxNameScan = Math.min(poolEnd - strp, budget.remaining('inputBytes'), budget.remaining('stringBytes') * 2 + 1);
-    let nul = -1; if (maxNameScan > 0) { if (typeof r.findZero === 'function') nul = r.findZero(strp, strp + maxNameScan); else if (typeof r.u8 === 'function') { for (let j = 0; j < maxNameScan; j++) { if (r.u8(strp + j) === 0) { nul = strp + j; break; } } } }
+    let nul = -1; if (maxNameScan > 0) { if (typeof r.findZero === 'function') nul = r.findZero(strp, strp + maxNameScan); else if (typeof r.u8 === 'function') { for (let j = 0; j < maxNameScan; j++) { if (r.u8(strp + j) === 0) { nul = strp + j; break; } } } else if (r.bytes instanceof Uint8Array) { const idx = r.bytes.indexOf(0, strp); nul = (idx >= 0 && idx < strp + maxNameScan) ? idx : -1; } }
     if (nul < 0) {
       if (maxNameScan > 0) budget.take({ inputBytes: maxNameScan }, 'chained-import-name-scan');
       if (strp + maxNameScan < poolEnd || budget.stopped) {
