@@ -30,7 +30,7 @@ function indexedAccess(w) {
   if (W.masked(w, 0x3f200c00) !== 0x38200800) return null;
   const sizeBits = (w >>> 30) & 3;
   const opc = (w >>> 22) & 3;
-  if (sizeBits === 3 && opc === 2) return null;
+  if ((sizeBits === 3 && opc === 2) || (opc === 3 && sizeBits >= 2) || ((w >>> 14) & 1) === 0) return null;
   const size = 1 << sizeBits;
   return { load: opc !== 0, size, base: rn(w), index: rm(w), reg: rd(w), stride: ((w >>> 12) & 1) === 1 ? size : 1 };
 }

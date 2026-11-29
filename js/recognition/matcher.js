@@ -336,7 +336,8 @@ export function matchFunctions(beforeFunctions = [], afterFunctions = [], option
     try {
       alternatives.sort((a, b) => {
         if (!postprocessStep('alternative ordering')) throw MATCH_POSTPROCESSING_BUDGET_STOP;
-        return b.confidence - a.confidence || String(a.side).localeCompare(String(b.side)) || a.index - b.index;
+        const sa = String(a.side), sb = String(b.side);
+        return b.confidence - a.confidence || (sa < sb ? -1 : sa > sb ? 1 : 0) || a.index - b.index;
       });
     } catch (error) {
       if (error === MATCH_POSTPROCESSING_BUDGET_STOP) return false;

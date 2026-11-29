@@ -279,6 +279,10 @@ function initCapstone() {
       throw new Error(csError);
     }
     const hp = M._malloc(4);
+    if (!hp) {
+      csError = 'Capstone handle allocation failed.';
+      throw new Error(csError);
+    }
     const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'],
                        [M.ARCH_ARM64, M.MODE_ARM | M.MODE_LITTLE_ENDIAN, hp]);
     if (rc !== 0) {
@@ -290,7 +294,14 @@ function initCapstone() {
     // SKIPDATA keeps a 1:1 row↔address mapping: undecodable words come back as
     // ".byte" entries of 4 bytes instead of ending the run.
     M.ccall('cs_option', 'number', ['number', 'number', 'number'], [handle, M.OPT_SKIPDATA, M.OPT_ON]);
-    cs = { M, handle, hp, buf: 0, bufSize: 0, out: M._malloc(4) };
+    const out = M._malloc(4);
+    if (!out) {
+      try { M.ccall('cs_close', 'number', ['pointer'], [hp]); } catch { /* preserve allocation failure */ }
+      M._free(hp);
+      csError = 'Capstone output pointer allocation failed.';
+      throw new Error(csError);
+    }
+    cs = { M, handle, hp, buf: 0, bufSize: 0, out };
     return cs;
   })();
   csPromise.catch(() => { csPromise = null; });
@@ -315,8 +326,14 @@ function disasm(u8, addr) {
   const whole = Math.floor(u8.length / INSN_SIZE) * INSN_SIZE;
   if (whole > 0) {
     if (cs.bufSize < whole) {
-      if (cs.buf) M._free(cs.buf);
-      cs.buf = M._malloc(whole);
+      if (cs.buf) {
+        M._free(cs.buf);
+        cs.buf = 0;
+        cs.bufSize = 0;
+      }
+      const nextBuf = M._malloc(whole);
+      if (!nextBuf) throw new Error('Capstone buffer allocation failed.');
+      cs.buf = nextBuf;
       cs.bufSize = whole;
     }
     M.writeArrayToMemory(u8.subarray(0, whole), cs.buf);

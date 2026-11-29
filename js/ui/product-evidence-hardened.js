@@ -192,7 +192,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     }
   })();
 
-  return { root:s.root };
+  return { root:s.root, dispose:() => { tabbar.disposeScrollStrip?.(); } };
 }
 
 export function installCanonicalProductEvidence(app, installed) {

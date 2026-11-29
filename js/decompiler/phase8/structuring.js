@@ -506,7 +506,7 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
       origin: Object.freeze({ instructionIds: Object.freeze(originIdsOf(block)) }),
     }));
   }
-  regions.sort((left, right) => (left.entry - right.entry) || left.kind.localeCompare(right.kind));
+  regions.sort((left, right) => (left.entry - right.entry) || (left.kind < right.kind ? -1 : left.kind > right.kind ? 1 : 0));
 
   // Node-split candidates. A split is only ever *offered*: it is applied by
   // nobody in this checkpoint. A block carrying an observable effect is not

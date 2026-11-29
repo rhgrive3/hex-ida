@@ -12,6 +12,7 @@ import {
   probeCanonicalObjcMetadata,
 } from '../metadata/objc.js';
 import { IncrementalSha256 } from '../cache/content-identity.js';
+import { sanitizePointer } from '../objc-legacy.js';
 
 export const APPLE_KNOWLEDGE_SCHEMA = 'hex-apple-knowledge/v1';
 export const APPLE_KNOWLEDGE_PROVIDER_ID = 'apple.knowledge';
@@ -384,14 +385,46 @@ export async function probeAppleLanguageMetadata(image, ecosystem) {
   };
   const expectedProviderId = ecosystem === 'swift' ? SWIFT_PROVIDER_ID : OBJC_PROVIDER_ID;
   const expectedProviderVersion = ecosystem === 'swift' ? SWIFT_PROVIDER_VERSION : OBJC_PROVIDER_VERSION;
+  let objcPointerFormat = null;
+  let objcResolvePointer = null;
+  if (ecosystem === 'objc') {
+    const chainedSites = Array.isArray(imageAuthority.chainedSites) ? imageAuthority.chainedSites : [];
+    const formats = [...new Set(chainedSites.map((s) => s?.pointerFormat).filter((f) => Number.isInteger(f)))];
+    if (formats.length === 1) objcPointerFormat = formats[0];
+    if (chainedSites.length > 0) {
+      const siteByAddress = new Map();
+      for (const site of chainedSites) {
+        if (site?.address == null) continue;
+        const key = BigInt(site.address).toString();
+        if (!siteByAddress.has(key)) siteByAddress.set(key, site);
+        else siteByAddress.set(key, null);
+      }
+      objcResolvePointer = (raw, context = {}) => {
+        if (context?.address != null) {
+          const site = siteByAddress.get(BigInt(context.address).toString());
+          if (site && site.raw === BigInt(raw)) {
+            return site.semantics === 'rebase' ? (site.target ?? null) : null;
+          }
+        }
+        return sanitizePointer(
+          BigInt(raw),
+          context?.imageBase ?? imageAuthority.imageBase ?? null,
+          objcPointerFormat,
+        );
+      };
+    }
+  }
   const result = ecosystem === 'swift'
     ? await probeCanonicalSwiftMetadata(common)
     : await probeCanonicalObjcMetadata({
       ...common,
       options: {
         imageBase: imageAuthority.imageBase,
+        ...(objcPointerFormat != null ? { pointerFormat: objcPointerFormat } : {}),
+        ...(objcResolvePointer ? { resolvePointer: objcResolvePointer } : {}),
         runtimeSections: {
           architecture,
+          ...(objcResolvePointer ? { resolvePointer: objcResolvePointer } : {}),
           executableRanges: imageAuthority.segments
             .filter((segment) => segment.perms.execute)
             .map((segment) => ({ vmAddr: segment.address, size: segment.size })),

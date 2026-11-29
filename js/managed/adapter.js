@@ -223,12 +223,28 @@ function populateDexImage(image, managedImage) {
 function populateCilImage(image, managedImage) {
   const bodies = Array.isArray(managedImage?.methodBodies) ? managedImage.methodBodies : [];
   const methods = Array.isArray(managedImage?.methods) ? managedImage.methods : [];
+  const methodByBodyIndex = new Map();
+  const methodByToken = new Map();
+  for (const m of methods) {
+    if (!m) continue;
+    if (Number.isInteger(m.bodyIndex) && m.bodyIndex >= 0 && !methodByBodyIndex.has(m.bodyIndex)) {
+      methodByBodyIndex.set(m.bodyIndex, m);
+    }
+    if (m.token != null && !methodByToken.has(m.token)) {
+      methodByToken.set(m.token, m);
+    }
+  }
   for (let i = 0; i < bodies.length; i++) {
     const body = bodies[i];
     if (!body) continue;
     const offset = BigInt(body.codeOffset ?? body.headerOffset ?? 0);
     const size = BigInt(body.bytecode?.byteLength ?? body.codeSize ?? 0);
-    const method = methods[i];
+    const fallbackMethod = methods.length === bodies.length && methods[i]?.bodyIndex !== null
+      ? methods[i]
+      : null;
+    const method = methodByBodyIndex.get(i)
+      ?? (body.token != null ? methodByToken.get(body.token) : null)
+      ?? fallbackMethod;
     const name = method?.name || `cil_method_${i}`;
     image.functions.push({
       address: offset,
@@ -256,7 +272,7 @@ function populateCilImage(image, managedImage) {
 
 function populateJvmImage(image, managedImage) {
   const methods = Array.isArray(managedImage?.methods) ? managedImage.methods : [];
-  const className = managedImage?.className || '';
+  const className = managedImage?.thisClassName || managedImage?.className || '';
   for (let i = 0; i < methods.length; i++) {
     const method = methods[i];
     if (!method?.code) continue;

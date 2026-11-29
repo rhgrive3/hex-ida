@@ -244,7 +244,11 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
       }
       const quota = await stub.acquire({ sessionId: `openjev:${tokenHash}` });
       if (!quota?.allowed) {
-        const retryAfter = String(Math.max(1, Math.ceil(Number(quota?.retryAfterSec) || 1)));
+        const retryAfterMs = Number(quota?.retryAfterMs);
+        const retryAfterSec = Number.isFinite(retryAfterMs) && retryAfterMs > 0
+          ? Math.ceil(retryAfterMs / 1000)
+          : Math.ceil(Number(quota?.retryAfterSec) || 1);
+        const retryAfter = String(Math.max(1, retryAfterSec));
         return withOpenJevCors(json({ error: { code: 'rate_limited', message: 'OpenJev relay rate limit exceeded.' } }, 429, null, { 'retry-after': retryAfter }), origin, workerOrigin);
       }
       if (quota.token) {
@@ -295,7 +299,10 @@ async function handleOpenJevSystemOne(request, { fetchImpl = (...args) => fetch(
 async function serveUserscript(request, env, url, metadataOnly) {
   if (!['GET', 'HEAD'].includes(request.method)) return methodNotAllowed('GET, HEAD');
   const source = await asset(env, url, USER_SCRIPT_TEMPLATE);
-  if (!source.ok) return new Response('Hex userscript has not been built.', { status: 503 });
+  if (!source.ok) {
+    try { await source.body?.cancel?.(); } catch { /* best effort */ }
+    return new Response('Hex userscript has not been built.', { status: 503 });
+  }
   let body = (await source.text()).replaceAll('__HEX_ORIGIN__', url.origin);
   if (metadataOnly) { const marker = '// ==/UserScript=='; const end = body.indexOf(marker); if (end < 0) return new Response('Invalid userscript metadata.', { status: 500 }); body = body.slice(0, end + marker.length) + '\n'; }
   return new Response(request.method === 'HEAD' ? null : body, { headers: { ...securityHeaders(), 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache, no-store, must-revalidate' } });

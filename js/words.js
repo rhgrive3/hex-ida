@@ -607,7 +607,7 @@ acquire, release,
         return KIND.OTHER;
       case 12:
       case 14:
-        if (masked(w, 0x3b000000) === 0x18000000) return KIND.LITERAL;
+        if (masked(w, 0x3b000000) === 0x18000000) return isPrefetchLiteral(w) ? KIND.OTHER : KIND.LITERAL;
         return classifyMemoryKind(w);
       case 13:
         if (isCondCompare(w)) return KIND.CMP;

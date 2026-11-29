@@ -391,13 +391,13 @@ function abortError(b) {
   const error = new Error(code); error.code = code; return error;
 }
 async function awaitBudget(promise, b) {
+  const settled = Promise.resolve(promise);
+  settled.catch(() => {});
   if (expired(b)) throw abortError(b);
   let onAbort;
   const abortPromise = new Promise((_, reject) => {
     onAbort = () => reject(abortError(b)); b.signal.addEventListener('abort', onAbort, { once:true });
   });
-  const settled = Promise.resolve(promise);
-  settled.catch(() => {});
   try { return await Promise.race([settled, abortPromise]); }
   finally { b.signal.removeEventListener('abort', onAbort); }
 }

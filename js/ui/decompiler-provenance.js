@@ -693,14 +693,21 @@ export function createDecompilerProvenanceView(query, options = {}) {
   viewMenu.addEventListener?.('keydown', (event) => {
     if (event.key === 'Escape' && !viewMenuPanel.hidden) { event.preventDefault?.(); setViewMenuOpen(false); viewMenuButton.focus?.(); }
   });
-  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  let detachOutside = () => {};
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && !options.signal?.aborted) {
     const onOutside = (event) => {
       if (viewMenuPanel.hidden || !viewMenu.isConnected) return;
       if (event?.target && typeof viewMenu.contains === 'function' && viewMenu.contains(event.target)) return;
       setViewMenuOpen(false);
     };
+    let outsideDetached = false;
+    detachOutside = () => {
+      if (outsideDetached) return;
+      outsideDetached = true;
+      document.removeEventListener('pointerdown', onOutside, true);
+    };
     document.addEventListener('pointerdown', onOutside, true);
-    options.signal?.addEventListener?.('abort', () => document.removeEventListener('pointerdown', onOutside, true), { once:true });
+    options.signal?.addEventListener?.('abort', detachOutside, { once:true });
   }
   viewMenu.append(viewMenuButton, viewMenuPanel);
   const lookupRow = h('div', 'ui-view-menu-lookup');
@@ -943,6 +950,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
       input.value = addrHex(big);
       find.click();
       return true;
+    },
+    destroy: () => {
+      detachOutside();
+      tokenHighlight?.destroy?.();
+      tokenHighlight = null;
     },
   });
 }

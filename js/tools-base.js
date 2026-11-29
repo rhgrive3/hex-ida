@@ -686,8 +686,15 @@ function fieldNameFor(app, funcAddr, baseReg, offset) {
 
 export async function showCfg(app, addr) {
   const snap = captureAppEpoch(app);
+  let currentGraph = null;
   /* 図は画面いっぱいで見せる。小さい窓に押し込むと、結局そのたびに広げることになる。 */
-  const sheet = new Sheet(pick('制御フロー図', 'Control Flow Graph'), { size: 'full' });
+  const sheet = new Sheet(pick('制御フロー図', 'Control Flow Graph'), {
+    size: 'full',
+    onClose: () => {
+      currentGraph?.dispose?.();
+      currentGraph = null;
+    },
+  });
   const status = el('div', 'hint', pick('解析しています…', 'Analysing…'));
   sheet.body.append(status);
   const res = await modelOf(app, addr);
@@ -709,12 +716,21 @@ export async function showCfg(app, addr) {
     nodes.length + ' 個のかたまり · ' + edges.length + ' 本の道 · 箱を押すとその場所へ移動します'));
   head.append(button('この図の読み方', 'chip', () => showGraphHelp('cfg')));
   sheet.body.classList.add('nogrow');
-  sheet.body.append(head, renderGraph(nodes, edges, {}), graphLegend('cfg'));
+  currentGraph = renderGraph(nodes, edges, {});
+  sheet.body.append(head, currentGraph, graphLegend('cfg'));
 }
 
 export async function showCallGraphPanel(app, addr) {
   const snap = captureAppEpoch(app);
-  const sheet = new Sheet(pick('呼び出し図', 'Call Graph'), { size: 'full' });
+  let currentGraph = null;
+  const disposeCurrentGraph = () => {
+    currentGraph?.dispose?.();
+    currentGraph = null;
+  };
+  const sheet = new Sheet(pick('呼び出し図', 'Call Graph'), {
+    size: 'full',
+    onClose: () => { disposeCurrentGraph(); },
+  });
   const status = el('div', 'hint', pick('呼び出し関係を集めています…', 'Collecting call relationships…'));
   sheet.body.append(status);
   await app.ensureProgram();
@@ -750,7 +766,9 @@ export async function showCallGraphPanel(app, addr) {
     });
     count.textContent = '上が呼ぶ側・下が呼ばれる側 · ' + nodes.length + ' 個の関数 · ' +
       '箱を押すとその関数を開きます';
-    wrap.replaceChildren(renderGraph(nodes, edges, {}));
+    disposeCurrentGraph();
+    currentGraph = renderGraph(nodes, edges, {});
+    wrap.replaceChildren(currentGraph);
   }
   draw();
 }
@@ -1049,7 +1067,7 @@ export function showCxxClasses(app) {
     status.textContent = hits.length + ' 個' + (hits.length > 300 ? '（先頭 300 個を表示）' : '');
   }
   render();
-  search.addEventListener('keydown', (e) => { if (e.key === 'Enter') render(); });
+  search.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') render(); });
 }
 
 async function showVtable(app, cls) {
@@ -2474,7 +2492,7 @@ export function showIl2cpp(app) {
       }
       if (!cs.length && !ms.length && !ls.length) results.append(tapRow('見つかりませんでした', { disabled: true }));
     }
-    search.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
+    search.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') run(); });
     run();
   }
 }

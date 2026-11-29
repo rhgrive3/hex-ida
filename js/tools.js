@@ -255,12 +255,24 @@ export async function showTypes(app, addr, ...args) {
   const result = route.route === 'canonical' ? { presentationProjection: { canonical: true, analysisAuthority: 'AnalysisQueryAPI' } } : null;
   if (!isCanonicalPresentation(result)) return base.showTypes(app, addr, ...args);
 
-  const sheet = new Sheet('引数・戻り値・変数');
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  const controller = new AbortController();
+  let closed = false;
+  const sheet = new Sheet('引数・戻り値・変数', {
+    onClose: () => {
+      closed = true;
+      controller.abort('types-sheet-closed');
+    },
+  });
+  const isCurrent = () => !closed && !controller.signal.aborted && sheet.root.isConnected !== false
+    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
   const status = el('div', 'hint', '型情報を同じ解析スナップショットから確認しています…');
   sheet.body.append(status);
   try {
     const queried = await freshSnapshotOperation(app, (api, snapshot) =>
-      api.types(snapshot, { functionId:addr }, { offset:0, limit:600 }));
+      api.types(snapshot, { functionId:addr }, { offset:0, limit:600 }, { signal: controller.signal }), { signal: controller.signal });
+    if (!isCurrent()) return;
     status.remove();
     if (queried?.completeness === 'unsupported' || queried?.value == null) {
       sheet.body.append(noteBox(
@@ -304,6 +316,7 @@ export async function showTypes(app, addr, ...args) {
     }
     sheet.body.append(noteBox('ここに出すのはAnalysisQueryAPIが根拠付きで返した型だけです。'));
   } catch (error) {
+    if (closed || controller.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || !isCurrent()) return;
     status.textContent = `型情報を取得できませんでした: ${error?.message || error}`;
   }
 }
@@ -378,15 +391,25 @@ export async function buildQueryCallGraph(app, center, depth, options = {}) {
 }
 
 export async function showCallGraphPanel(app, addr) {
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
   let drawController = null;
+  let currentGraph = null;
   let closed = false;
+  const disposeCurrentGraph = () => {
+    currentGraph?.dispose?.();
+    currentGraph = null;
+  };
   const sheet = new Sheet('呼び出し図', {
     size:'full',
     onClose:() => {
       closed = true;
       drawController?.abort('call-graph-sheet-closed');
+      disposeCurrentGraph();
     },
   });
+  const isCurrent = () => !closed && sheet.root.isConnected !== false
+    && epoch === app.backend?.gen && sliceIndex === app.store?.get?.('sliceIndex');
   const status = el('div', 'hint', 'AnalysisQueryAPIから呼び出し関係を集めています…');
   const host = el('div', 'graph-host');
   sheet.body.append(status, host);
@@ -414,15 +437,18 @@ export async function showCallGraphPanel(app, addr) {
     status.textContent = 'AnalysisQueryAPIから呼び出し関係を集めています…';
     try {
       const graph = await buildQueryCallGraph(app, BigInt(addr), depth, { signal:controller.signal });
-      if (closed || controller.signal.aborted || serial !== drawSerial || !sheet.root.isConnected) return;
+      if (!isCurrent() || controller.signal.aborted || serial !== drawSerial) return;
       status.textContent = `${graph.nodes.length} 個の関数 · 箱を押すとその関数を開きます`;
       for (const node of graph.nodes) {
         node.onTap = () => { sheet.close(); app.openFunctionReport(node.addr); };
       }
-      host.replaceChildren(renderGraph(graph.nodes, graph.edges, {}));
+      disposeCurrentGraph();
+      currentGraph = renderGraph(graph.nodes, graph.edges, {});
+      host.replaceChildren(currentGraph);
     } catch (error) {
-      if (closed || controller.signal.aborted || error?.name === 'AbortError' || serial !== drawSerial) return;
+      if (!isCurrent() || controller.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || serial !== drawSerial) return;
       status.textContent = `呼び出し関係を取得できませんでした: ${error?.message || error}`;
+      disposeCurrentGraph();
       host.replaceChildren();
     }
   }
