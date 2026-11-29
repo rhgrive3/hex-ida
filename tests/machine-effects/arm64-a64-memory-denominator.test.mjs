@@ -29,8 +29,8 @@ function bytes32(word) {
 }
 function executable(candidates) { return candidates.find((candidate) => fs.existsSync(candidate)); }
 function assembleCases(cases) {
-  const clang = executable(['/usr/bin/clang-18','/usr/bin/clang','/usr/local/swift/usr/bin/clang']);
-  const objdump = executable(['/usr/bin/llvm-objdump-18','/usr/bin/llvm-objdump','/usr/local/swift/usr/bin/llvm-objdump']);
+  const clang = executable([process.env.CLANG, '/usr/bin/clang-18','/usr/bin/clang','/usr/local/swift/usr/bin/clang'].filter(Boolean));
+  const objdump = executable([process.env.LLVM_OBJDUMP, '/usr/bin/llvm-objdump-18','/usr/bin/llvm-objdump','/usr/local/swift/usr/bin/llvm-objdump'].filter(Boolean));
   assert.ok(clang, 'LLVM/Clang AArch64 integrated assembler is required');
   assert.ok(objdump, 'LLVM objdump AArch64 disassembler is required');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'arm64-memory-denominator-'));

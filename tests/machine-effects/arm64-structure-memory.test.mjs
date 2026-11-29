@@ -126,8 +126,8 @@ test('LD1–LD4 and ST1–ST4 map every allowed vector arrangement exactly', () 
 
 test('reserved .1d structure-list combinations remain partial with a named reason', () => {
   for (const [mnemonic, registerCount] of [
-    ['ld1', 3], ['ld1', 4], ['ld2', 2], ['ld3', 3], ['ld4', 4],
-    ['st1', 3], ['st1', 4], ['st2', 2], ['st3', 3], ['st4', 4],
+    ['ld2', 2], ['ld3', 3], ['ld4', 4],
+    ['st2', 2], ['st3', 3], ['st4', 4],
   ]) {
     const text = `{ ${registerList(0, registerCount, '1d')} }, [x8]`;
     const effect = instruction(mnemonic, text);

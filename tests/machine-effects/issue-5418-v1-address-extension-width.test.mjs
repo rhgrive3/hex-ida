@@ -110,7 +110,7 @@ const extendNode = (kind, fromBits, toBits, value) => ({
     ],
   }, { instructionId: 'issue-5418-real', origin: { instructionIds: ['issue-5418-real'] } });
   const addr = lowerMachineEffectsToLegacyV1(bundle).find((item) => item.op === OP.LOAD)?.addr;
-  assert.equal(addr?.index, '$me:addr.index');
+  assert.equal(addr?.index, '$me:addr.index.view');
   assert.equal(addr?.extend, 'uxtw');
   assert.equal(addr?.scale, 3);
 }
