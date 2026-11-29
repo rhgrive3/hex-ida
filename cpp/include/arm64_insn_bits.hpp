@@ -73,7 +73,7 @@ inline uint32_t read_u32_le(const uint8_t* p, uint32_t off) {
 // for instructions that reach step 4 of scan_arm64_rmw_core.
 inline uint32_t gp_write_reg_mask(uint32_t w) {
   // Register-offset Load
-  if ((w & 0x3B200C00u) == 0x38200800u && (w & 0x04000000u) == 0u) {
+  if ((w & 0x3B200C00u) == 0x38200800u && ((w >> 14) & 1u) != 0u && (w & 0x04000000u) == 0u) {
     const uint32_t size = (w >> 30) & 3u;
     const uint32_t opc = (w >> 22) & 3u;
     if (opc != 0u && !(opc == 2u && size == 3u) && !(opc == 3u && size >= 2u)) {
@@ -215,6 +215,7 @@ inline MemOp decode_imm_mem(uint32_t w) {
 
 inline bool is_reg_offset_load(uint32_t w, uint8_t& rt, uint8_t& rn, uint8_t& rm, uint8_t& width) {
   if ((w & 0x3B200C00u) != 0x38200800u) return false;
+  if (((w >> 14) & 1u) == 0u) return false;
   if ((w & 0x04000000u) != 0u) return false; // integer only
   const uint32_t size = (w >> 30) & 3u;
   const uint32_t opc = (w >> 22) & 3u;
@@ -383,10 +384,19 @@ inline InsnClass classify_insn(uint32_t w) {
   }
   // Register-offset store (int or FP) / pre-post-index single load-store / LDP-STP
   if ((w & 0x3B200C00u) == 0x38200800u) {
+    if (((w >> 14) & 1u) == 0u) return InsnClass::OTHER;
+    const uint32_t size = (w >> 30) & 3u;
     const uint32_t v = (w >> 26) & 1u;
     const uint32_t opc = (w >> 22) & 3u;
-    const bool is_store = v ? ((opc & 1u) == 0u) : (opc == 0u);
-    return is_store ? InsnClass::STORE : InsnClass::LOAD;
+    if (v == 0u) {
+      if ((opc == 2u && size == 3u) || (opc == 3u && size >= 2u)) {
+        return InsnClass::OTHER;
+      }
+      return (opc == 0u) ? InsnClass::STORE : InsnClass::LOAD;
+    }
+    const uint32_t scale = size | ((opc & 2u) ? 4u : 0u);
+    if (scale > 4u) return InsnClass::OTHER;
+    return ((opc & 1u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
   if ((w & 0x3B200400u) == 0x38000400u) {
     const uint32_t v = (w >> 26) & 1u;

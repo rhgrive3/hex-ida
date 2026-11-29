@@ -276,7 +276,7 @@ function explainLine(text) {
     if (kw === 'while') return note(`${w.ja.replace(/とき$/, '間')}、繰り返す`, `repeat ${w.en.replace(/^when/, 'while')}`);
     const pre = kw === 'else if' ? note('そうでなく、', 'otherwise, ') : note('', '');
     if (!rest || rest === '{') return note(`${pre.ja}${w.ja}だけ、次の { } を実行する`, `${pre.en}${w.en}: run the next block`);
-    if (/^(?:\{\s*)?(?:[^{}]*;\s*)*return\b/.test(rest)) {
+    if (/^(?:\{\s*)?(?:[^{};]*;\s*)*return\b/.test(rest)) {
       const rv = /return\b\s*([^;]*);/.exec(rest);
       const r = returnNote(rv ? rv[1] : '');
       return note(`${pre.ja}${w.ja}、${r.ja}`, `${pre.en}${w.en}: ${r.en}`);

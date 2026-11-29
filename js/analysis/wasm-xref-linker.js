@@ -797,7 +797,7 @@ function gpWriteMaskArm64(w) {
   }
 
   // Reg-offset load
-  if (((w & 0x3B200C00) >>> 0) === 0x38200800 && (w & 0x04000000) === 0) {
+  if (((w & 0x3B200C00) >>> 0) === 0x38200800 && ((w >>> 14) & 1) !== 0 && (w & 0x04000000) === 0) {
     const opc = (w >>> 22) & 3;
     const size = (w >>> 30) & 3;
     if (opc === 0 || (opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
