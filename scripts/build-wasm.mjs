@@ -503,6 +503,7 @@ const BULK_MEMORY_PROBE_BYTES = new Uint8Array([
 ]);
 
 function decodeBase64(b64) {
+  if (!b64) return null;
   if (typeof Buffer === 'function') {
     const buf = Buffer.from(b64, 'base64');
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -513,6 +514,29 @@ function decodeBase64(b64) {
     out[i] = bin.charCodeAt(i);
   }
   return out;
+}
+
+function normalizeWasmBytes(value) {
+  if (!value) return null;
+  if (value instanceof Uint8Array) return value.byteLength > 0 ? value : null;
+  if (value instanceof ArrayBuffer) return value.byteLength > 0 ? new Uint8Array(value) : null;
+  if (ArrayBuffer.isView(value) && value.byteLength > 0) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+function readInjectedWasmModule() {
+  if (typeof WebAssembly !== 'object' || WebAssembly === null || typeof WebAssembly.Module !== 'function') {
+    return null;
+  }
+  const mod = typeof globalThis === 'object' && globalThis !== null ? globalThis.__HEX_ENGINE_WASM_MODULE__ : null;
+  return mod instanceof WebAssembly.Module ? mod : null;
+}
+
+function readInjectedWasmBytes() {
+  const raw = typeof globalThis === 'object' && globalThis !== null ? globalThis.__HEX_ENGINE_WASM_BYTES__ : null;
+  return normalizeWasmBytes(raw);
 }
 
 function isJsEngineForced() {
@@ -526,9 +550,45 @@ function isJsEngineForced() {
   return norm(raw) === 'js';
 }
 
+function formatInitError(err) {
+  if (!err) return { name: 'Error', message: 'WASM initialization failed.' };
+  return {
+    name: typeof err.name === 'string' && err.name ? err.name : 'Error',
+    message: typeof err.message === 'string' && err.message ? err.message : String(err),
+  };
+}
+
+function finalizeExports(inst) {
+  const ex = inst.exports;
+  if (typeof ex.hex_engine_init === 'function') {
+    ex.hex_engine_init();
+  } else if (typeof ex.hex_runtime_init === 'function') {
+    ex.hex_runtime_init();
+  }
+  return ex;
+}
+
 let cachedBytes = null;
+let cachedModule = null;
 let cachedExports = null;
+let cachedInitFailed = false;
+let cachedSource = null;
+let lastInitError = null;
+let initPromise = null;
 let bulkMemorySupported = null;
+
+function resolveWasmBytes() {
+  const injected = readInjectedWasmBytes();
+  if (injected) {
+    cachedSource = 'injected-bytes';
+    return injected;
+  }
+  if (!cachedBytes && HEX_ENGINE_WASM_BASE64) {
+    cachedBytes = decodeBase64(HEX_ENGINE_WASM_BASE64);
+    cachedSource = 'inline-base64';
+  }
+  return cachedBytes;
+}
 
 export function isWasmBulkMemorySupported() {
   if (bulkMemorySupported !== null) return bulkMemorySupported;
@@ -544,31 +604,101 @@ export function isWasmBulkMemorySupported() {
   return bulkMemorySupported;
 }
 
+export function getHexEngineWasmModule() {
+  return cachedModule || readInjectedWasmModule();
+}
+
+export function getHexEngineLastError() {
+  return lastInitError ? { ...lastInitError } : null;
+}
+
+export function getHexEngineStatus() {
+  return {
+    ready: cachedExports !== null,
+    failed: cachedInitFailed,
+    bulkMemorySupported: isWasmBulkMemorySupported(),
+    source: cachedSource,
+    error: lastInitError ? { ...lastInitError } : null,
+  };
+}
+
 export function getHexEngineExports(opts = null) {
   const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
   if (forced === 'js' || (forced !== 'wasm' && forced !== 'auto' && isJsEngineForced())) return null;
   if (!isWasmBulkMemorySupported()) return null;
   if (cachedExports !== null) return cachedExports;
+  if (cachedInitFailed) return null;
   if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
   try {
-    if (!cachedBytes) cachedBytes = decodeBase64(HEX_ENGINE_WASM_BASE64);
-    const mod = new WebAssembly.Module(cachedBytes);
-    const inst = new WebAssembly.Instance(mod, {});
-    const ex = inst.exports;
-    if (typeof ex.hex_engine_init === 'function') {
-      ex.hex_engine_init();
-    } else if (typeof ex.hex_runtime_init === 'function') {
-      ex.hex_runtime_init();
+    let mod = cachedModule || readInjectedWasmModule();
+    if (mod && !cachedModule) {
+      cachedModule = mod;
+      cachedSource = 'injected-module';
     }
-    cachedExports = ex;
+    if (!mod) {
+      const bytes = resolveWasmBytes();
+      if (!bytes) return null;
+      mod = new WebAssembly.Module(bytes);
+      cachedModule = mod;
+    }
+    const inst = new WebAssembly.Instance(mod, {});
+    cachedExports = finalizeExports(inst);
+    cachedBytes = null;
+    lastInitError = null;
     return cachedExports;
-  } catch {
+  } catch (err) {
+    cachedInitFailed = true;
+    lastInitError = formatInitError(err);
     return null;
   }
 }
 
+export async function initHexEngineWasmAsync(opts = null) {
+  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
+  if (forced === 'js' || (forced !== 'wasm' && forced !== 'auto' && isJsEngineForced())) return null;
+  if (!isWasmBulkMemorySupported()) return null;
+  if (cachedExports !== null) return cachedExports;
+  if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    try {
+      let mod = cachedModule || readInjectedWasmModule();
+      if (mod && !cachedModule) {
+        cachedModule = mod;
+        cachedSource = 'injected-module';
+      }
+      if (!mod) {
+        const bytes = resolveWasmBytes();
+        if (!bytes) return null;
+        mod = await WebAssembly.compile(bytes);
+        cachedModule = mod;
+      }
+      const inst = await WebAssembly.instantiate(mod, {});
+      cachedExports = finalizeExports(inst);
+      cachedBytes = null;
+      cachedInitFailed = false;
+      lastInitError = null;
+      return cachedExports;
+    } catch (err) {
+      cachedInitFailed = true;
+      lastInitError = formatInitError(err);
+      return null;
+    } finally {
+      initPromise = null;
+    }
+  })();
+  return initPromise;
+}
+
 export function resetHexEngineForTest() {
+  cachedBytes = null;
+  cachedModule = null;
   cachedExports = null;
+  cachedInitFailed = false;
+  cachedSource = null;
+  lastInitError = null;
+  initPromise = null;
   bulkMemorySupported = null;
 }
 `;

@@ -79,6 +79,39 @@ export function isWasmBulkMemorySupported() {
   }
 }
 
+export async function initHexEngineWasmAsync(opts = null) {
+  if (!wasmModuleApi || typeof wasmModuleApi.initHexEngineWasmAsync !== 'function') {
+    return null;
+  }
+  try {
+    return (await wasmModuleApi.initHexEngineWasmAsync(opts)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getHexEngineLastError() {
+  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineLastError !== 'function') {
+    return null;
+  }
+  try {
+    return wasmModuleApi.getHexEngineLastError();
+  } catch {
+    return null;
+  }
+}
+
+export function getHexEngineStatus() {
+  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineStatus !== 'function') {
+    return { ready: false, failed: false, bulkMemorySupported: false, source: null, error: null };
+  }
+  try {
+    return wasmModuleApi.getHexEngineStatus();
+  } catch {
+    return { ready: false, failed: true, bulkMemorySupported: false, source: null, error: null };
+  }
+}
+
 export function resetHexEngineForTest() {
   activeProgramScanGeneration = 0;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
