@@ -2950,7 +2950,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       if (status !== HEX_OK && allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
         const fallbackIdent = `objc_${rawName.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'method'}`;
         const fbBytes = textEncoder.encode(fallbackIdent);
-        const fbPtr = allocScratch(ex, fbBytes.length + 1);
+        const fbPtr = allocEngineScratch(ex, fbBytes.length + 1);
         if (fbPtr) {
           const fbView = new Uint8Array(ex.memory.buffer, fbPtr, fbBytes.length + 1);
           fbView.set(fbBytes, 0);

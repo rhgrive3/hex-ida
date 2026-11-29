@@ -1379,6 +1379,7 @@ export function refineComparisonFacts(operator, leftInput, rightInput, truth = t
   const left = factInput(leftInput);
   const right = factInput(rightInput);
   if (left == null || right == null) return new Map();
+  if (left.bits !== right.bits) return new Map();
   const leftConstant = constantFromFact(left);
   const rightConstant = constantFromFact(right);
   const refined = new Map();
