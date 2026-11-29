@@ -187,7 +187,7 @@ async function runOneCase({ task, opt, outDir }) {
   }
   const results = {};
   for (const pres of ['raw', 'clean']) {
-    const text = parsed.presentations?.[pres]?.text;
+    const text = parsed?.[pres];
     if (typeof text !== 'string' || !text.trim()) {
       results[pres] = 'NO_OUTPUT';
       continue;
