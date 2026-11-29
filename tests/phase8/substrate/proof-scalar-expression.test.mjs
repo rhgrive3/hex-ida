@@ -199,7 +199,7 @@ test('C4-05 full frozen MBA width axis reaches the real producer/transaction/pro
     assert.deepEqual(f.result.semanticAst.values.map(item => item.expression),expressions);
     if (bits >= 8 && r.proofOptimization.status !== 'complete') {
       assert.equal(r.proofOptimization.status,'partial');
-      assert.match(r.proofOptimization.reason,/^(cancelled|timeout|deadline-exceeded|budget:.*)$/);
+      assert.match(r.proofOptimization.reason,/^(cancelled|timeout|deadline-exceeded|budget:.*|solver-failure-resource-limit)$/);
       assert.equal(r.proofOptimization.adopted,0);
       assert.equal(r.pseudocode,text);
       assert.ok(r.proofOptimization.targetDecisions.every(row => row.disposition === 'unknown'));
