@@ -873,7 +873,7 @@ export function parseCil(bytes, options = {}) {
       bsjbOffset = rawRoot.offset;
       runtimeVersion = rawRoot.runtimeVersion || runtimeVersion;
       const stringStream = rawRoot.streams.find((stream) => stream.name === '#Strings');
-      if (stringStream) strings.push(...parseStringsHeap(u8, stringStream.offset, stringStream.size));
+      if (stringStream) strings = parseStringsHeap(u8, stringStream.offset, stringStream.size);
     }
   }
 
