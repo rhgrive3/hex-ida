@@ -131,10 +131,9 @@ export class SingleConversationWorkerCoordinator {
     this.refreshSupervisorAnchor();
     if (!this.controller.isActive()) await this.ensureWorkerConversation();
     if (this.pendingTerminal) {
-      const initial = await Promise.race([
-        Promise.resolve().then(() => this.controller.nudge({ runId: claim.runId, workerId: claim.workerId })),
-        this.pendingTerminal.closePromise,
-      ]);
+      const op = Promise.resolve().then(() => this.controller.nudge({ runId: claim.runId, workerId: claim.workerId }));
+      op.catch(() => {});
+      const initial = await Promise.race([op, this.pendingTerminal.closePromise]);
       return this.withIdentity(initial);
     }
     return this.runWorkerTurn(() => this.controller.nudge({ runId: claim.runId, workerId: claim.workerId }), {
@@ -219,7 +218,9 @@ export class SingleConversationWorkerCoordinator {
   async runWorkerTurn(operation, { allowImmediate = false } = {}) {
     const pending = this.armTerminal();
     try {
-      const initial = await Promise.race([Promise.resolve().then(operation), pending.closePromise]);
+      const op = Promise.resolve().then(operation);
+      op.catch(() => {});
+      const initial = await Promise.race([op, pending.closePromise]);
       if (allowImmediate && initial?.outcome === 'still-working') {
         if (this.pendingTerminal === pending) this.pendingTerminal = null;
         pending.resolve(initial);
