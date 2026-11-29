@@ -779,7 +779,7 @@ function gpWriteMaskArm64(w) {
     || w === 0xD65F0BFF
     || w === 0xD65F0FFF
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
-    || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800
+    || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
   ) {
     return 0;
@@ -1302,7 +1302,7 @@ export function linkWasmStructuralHints(opts = {}) {
             || w === 0xD65F0BFF
             || w === 0xD65F0FFF
             || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
-            || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800
+            || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
             || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
           ))
         ) {
