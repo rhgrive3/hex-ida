@@ -85,7 +85,7 @@ function mapCount(rows, key, make = () => ({ count: 0, correct: 0, incorrect: 0 
     bucket.count++;
     if (row.topCorrect === true) bucket.correct++; else bucket.incorrect++;
   }
-  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => a.localeCompare(b)));
+  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 function verdictMetrics(rows, column) {
   const verdicts = {
@@ -175,8 +175,8 @@ export function evidenceSummary(rows) {
   }
   return {
     combinations: mapCount(rows, (row) => (row.groups || []).slice().sort().join('+') || 'none'),
-    individualGroups: Object.fromEntries(Object.entries(perGroup).sort(([a], [b]) => a.localeCompare(b))),
-    topEvidenceCodes: Object.fromEntries(Object.entries(codes).sort(([, a], [, b]) => b.occurrences - a.occurrences || (a.group || '').localeCompare(b.group || ''))),
+    individualGroups: Object.fromEntries(Object.entries(perGroup).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+    topEvidenceCodes: Object.fromEntries(Object.entries(codes).sort(([, a], [, b]) => b.occurrences - a.occurrences || ((a.group || '') < (b.group || '') ? -1 : (a.group || '') > (b.group || '') ? 1 : 0))),
   };
 }
 function rankSummary(rows) {

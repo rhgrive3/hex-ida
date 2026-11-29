@@ -32,11 +32,27 @@ function run(cmd, args, { cwd, timeoutMs }) {
   return new Promise((resolve) => {
     let out = '';
     let timedOut = false;
-    const child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    let settled = false;
+    let timer = null;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      if (timer != null) clearTimeout(timer);
+      resolve({ code, timedOut, log: out.slice(-1500) });
+    };
+    let child;
+    try {
+      child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      out += String(err);
+      finish(null);
+      return;
+    }
     child.stdout.on('data', (c) => { if (out.length < 1 << 20) out += c; });
     child.stderr.on('data', (c) => { if (out.length < 1 << 20) out += c; });
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code, timedOut, log: out.slice(-1500) }); });
+    timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
+    child.on('error', (err) => { out += String(err); finish(null); });
+    child.on('close', (code) => { finish(code); });
   });
 }
 
@@ -107,7 +123,7 @@ async function main() {
       git: gitIdentity(),
       corpus: { sha256: createHash('sha256').update(corpusBytes).digest('hex'), source: corpus.source },
       compatHeaderSha256: createHash('sha256').update(fs.readFileSync(COMPAT)).digest('hex'),
-      hostCc: spawnSync(CC, ['--version'], { encoding: 'utf8' }).stdout.split('\n')[0],
+      hostCc: String(spawnSync(CC, ['--version'], { encoding: 'utf8' }).stdout ?? '').split('\n')[0] || null,
     },
     total: block(receipts),
     byOpt: Object.fromEntries(corpus.opts.map((o) => [o, block(receipts.filter((r) => r.opt === o))])),

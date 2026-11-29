@@ -73,7 +73,7 @@ export function describeCandidate(c, arm) {
   if (arm === 'D') {
     description.push(`reads: ${c.readCount ?? 'unknown'}`, `writes: ${c.writeCount ?? 'unknown'}`);
     // Eight deterministic contexts, no new analysis or generated role claims.
-    for (const ctx of (c.functionContexts ?? []).slice().sort((a, b) => a.address.localeCompare(b.address)).slice(0, 8)) {
+    for (const ctx of (c.functionContexts ?? []).slice().sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : 0)).slice(0, 8)) {
       description.push(`access function: ${bounded(ctx.name ?? `0x${BigInt(ctx.address).toString(16)}`)}; proven receiver: ${ctx.receiverProven === true}; reads: ${ctx.readCount}; writes: ${ctx.writeCount}; rule: ${bounded(ctx.rule ?? 'unknown')}`);
     }
   }

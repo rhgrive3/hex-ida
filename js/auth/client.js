@@ -211,7 +211,9 @@ async function privateStorageDeleteIfValue(manager, generation, expected) {
 }
 async function privateStorage(operation) {
   let timer;
-  try { return await Promise.race([Promise.resolve().then(operation), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Private storage timed out.')), PRIVATE_STORAGE_TIMEOUT_MS); })]); }
+  const op = Promise.resolve().then(operation);
+  op.catch(() => {});
+  try { return await Promise.race([op, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Private storage timed out.')), PRIVATE_STORAGE_TIMEOUT_MS); })]); }
   finally { clearTimeout(timer); }
 }
 export async function verifySource(source, expected) {

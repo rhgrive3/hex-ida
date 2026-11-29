@@ -253,7 +253,7 @@ export function collectSymbols(expressions, { maxExprNodes = 100000, maxExprDept
     }
   }
   return {
-    symbols: [...symbols.values()].sort((a, b) => a.key.localeCompare(b.key)),
+    symbols: [...symbols.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
     nodeCount,
     maxBvWidth,
     unsupportedReason,

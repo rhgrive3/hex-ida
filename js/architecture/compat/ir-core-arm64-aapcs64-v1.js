@@ -1511,11 +1511,12 @@ export function stackPointerProvenanceOf(value, memo = new Map(), active = new S
   let out = null;
   const reg = String(value.reg || '');
   const def = value.def;
+  const dstBits = Number(value.bits) || Number(def?.dstBits) || 64;
   if (value.kind === VK.ARG && reg === 'sp') {
     out = { root: 'sp', offset: 0n, must: true, via: 'root' };
   } else if (value.kind === VK.ARG && reg === 'x29') {
     out = { root: 'x29', offset: 0n, must: false, via: 'fp-root' };
-  } else if (def?.op === OP.MOV && def.args?.[0]?.value) {
+  } else if (def?.op === OP.MOV && dstBits >= 64 && def.args?.[0]?.value && def.args[0].shift == null && def.args[0].extend == null) {
     const p = stackPointerProvenanceOf(def.args[0].value, memo, active, depth + 1);
     if (p) out = { ...p, via: 'mov' };
   } else if (def?.op === OP.PHI && def.args?.length) {
@@ -1532,13 +1533,13 @@ export function stackPointerProvenanceOf(value, memo = new Map(), active = new S
         via: 'phi',
       };
     }
-  } else if (def?.op === OP.BIN && (def.sub === 'add' || def.sub === 'sub') && def.args?.length >= 2) {
+  } else if (def?.op === OP.BIN && (def.sub === 'add' || def.sub === 'sub') && dstBits >= 64 && def.args?.length >= 2) {
     const left = def.args[0], right = def.args[1];
     const lc = pointerShiftedConst(left), rc = pointerShiftedConst(right);
-    if (rc != null && left?.value) {
+    if (rc != null && left?.value && left.shift == null && left.extend == null) {
       const p = stackPointerProvenanceOf(left.value, memo, active, depth + 1);
       if (p) out = { ...p, offset: p.offset == null ? null : p.offset + (def.sub === 'sub' ? -rc : rc), via: def.sub };
-    } else if (def.sub === 'add' && lc != null && right?.value) {
+    } else if (def.sub === 'add' && lc != null && right?.value && right.shift == null && right.extend == null) {
       const p = stackPointerProvenanceOf(right.value, memo, active, depth + 1);
       if (p) out = { ...p, offset: p.offset == null ? null : p.offset + lc, via: 'add' };
     }
