@@ -4,7 +4,7 @@
 
 ## Verification metadata
 
-- Last updated: **2026-11-28 (JST)**
+- Last updated: **2026-11-29 (JST)**
 - Repository: `rhgrive3/hex-ida` — https://github.com/rhgrive3/hex-ida
 - Primary architecture specification: [`HEX_MASTER_ARCHITECTURE.md`](HEX_MASTER_ARCHITECTURE.md)
 - Machine-readable capability truth: [`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md) (`js/platform/capability-maturity.js`)
@@ -30,7 +30,7 @@ Rules:
 - Unified C++20/WASM engine: `cpp/include/`, `cpp/src/`, `wasm/hex_engine.wasm` ([`../ABI.md`](../ABI.md))
 - Binary loaders & mapping: `js/binary/`, `js/bytesource/`
 - Architecture, ABI & semantics: `js/targets/`, `js/semantics/`, `js/ir-core.js`, `js/ir.js`
-- Decompiler & Clean View: `js/decompiler/` (`pipeline-core.js`, `clean-view.js`, `apple-arc-swift-pass.js`)
+- Decompiler & Clean View: `js/decompiler/` (`pipeline-core.js`, `clean-view.js`, `ida-style.js`, `line-notes.js`, `string-literals.js`, `apple-arc-swift-pass.js`)
 - Analysis, TIL, HEX-SIG & Demangler: `js/analysis/`
 - Managed / VM frontends: `js/managed/` (`wasm`, `dex`, `cil`, `jvm`)
 - Symbolic & Runtime: `js/symbolic/`, `js/runtime/`, `js/runtime-evidence/`, `js/trace/`

@@ -5,6 +5,7 @@ Frozen public benchmark manifests and inputs live under this directory. Competit
 ## Suites
 
 - `codefuse-arm64/` (`manifest.json`, schema `hex-public-benchmark-manifest/v1`): frozen 160-case ARM64 benchmark suite with 160 compiled binary inputs under `inputs/` and reference sources under `reference/`.
+- `humaneval-decompile/` (`corpus.json`, schema `hex-reexec-corpus/v1`): frozen 164-task C HumanEval-Decompile corpus across O0–O3 (656 cases) with provenance and regeneration instructions in `humaneval-decompile/SOURCE.md`.
 
 ## Commands
 

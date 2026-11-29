@@ -18,7 +18,7 @@
   - **32-bit 単位元簡約の `ZEXT32` 保持**: `HEX_IR_FLAG_WIDTH32` 付き二項演算の単位元簡約（`ADD32(x, 0)` 等）を `HEX_IR_OP_UN` (`HEX_IR_UN_ZEXT32`) に書き換え、上位 32-bit ゼロ拡張セマンティクスを保持。
   - **非再帰 CSE (`CMP` 即値キー対応)**: ドミネータ木反復 DFS + `hex::OrderedMap<CseKey, uint32_t, CseKeyTraits>` で、`HEX_IR_OP_CMP` の `imm64_or_sym` をキーに含めて誤統合を防止。
   - **非再帰 DCE & 副作用保護**: `STORE`, `LOAD`, `CALL`, `BR`, `CBR`, `RET`, `STATE_WRITE`, `UNKNOWN` を確実にルート保護し、冗長 PHI 簡約を行う。
-  - **固定スクラッチアリーナ**: BSS 固定 512 KiB `init_fixed` スクラッチで OOM 時に fail-closed。
+  - **スクラッチアリーナ**: 統合 WASM ビルド（`HEX_UNIFIED_WASM`）では `hex::runtime::shared_scratch_arena()`（`HEX_ENGINE_SCRATCH_ARENA_BYTES = 1.5 MiB`）を `ArenaScope` 経由で使用し、スタンドアロン（非統合）ビルド時は BSS 固定 256 KiB `init_fixed` スクラッチで OOM 時に fail-closed。
 
 ## 検証
 

@@ -46,7 +46,7 @@ on an external agent framework.
 
 ## Core module layout
 
-- `js/ai/runtime.js`, `js/ai/schema.js`, `js/ai/validation.js`, `js/ai/conversation-identity.js` — runtime orchestration, canonical schema, validation, and canonical conversation identity.
+- `js/ai/runtime.js`, `js/ai/schema.js`, `js/ai/validation.js`, `js/ai/conversation-identity.js`, `js/ai/routing/` (`intent.js`), `js/ai/transport.js` — runtime orchestration, canonical schema, validation, canonical conversation identity, intent routing, and transport.
 - `js/ai/control/` (`turn-executor.js`, `scope.js`, `snapshot.js`, `tool-window.js`, `runtime-support.js`) — turn execution, scope checks, snapshot binding, and tool-window controls.
 - `js/ai/context/` (`broker.js`, `planner-target-hint.js`, `index.js`) — browser-local vs model-projected context separation and compaction.
 - `js/ai/tools/` (`registry.js`, `registry-core.js`, `registry-base.js`, `registry-query-base.js`, `contracts.js`, `names.js`, `schemas.js`, `scoped-analysis.js`, `paging/cursor.js`, `projections/index.js`, `storage/observation-store.js`) — allowlisted deterministic tool registry, cursor paging, projections, and observation storage.
@@ -116,11 +116,15 @@ cost, scope support, mutability classification, approval requirement, and
 executor. Arguments, addresses, scope, cancellation, output size, and optional
 output schemas are checked at the registry boundary.
 
-The registry provides function/string search; current/selected/function
-context; xrefs/callers/callees; Semantic IR facts and decompilation; CFG;
-field/global reads and writes; value slicing; thresholds and field-update
-verification; related functions; knowledge/signature lookup; function
-comparison; project search; and conditional runtime/diff tools. Search output
+The registry (`AI_TOOL_NAMES` in `js/ai/tools/names.js`, 38 tools) provides
+function/string search; Objective-C dispatch resolution
+(`resolve_objc_dispatch`); current/selected/function context;
+xrefs/callers/callees; Semantic IR facts and decompilation; CFG; field/global
+reads and writes; value slicing; thresholds and field-update verification;
+symbolic execution and equivalence/feasibility verification
+(`symbolic_execute`, `verify_edge_feasibility`, `verify_bounded_equivalence`,
+`verify_patch_equivalence`); related functions; knowledge/signature lookup;
+function comparison; project search; and conditional runtime/diff tools. Search output
 is bounded and expensive analysis is never started across every function in a
 large binary.
 
