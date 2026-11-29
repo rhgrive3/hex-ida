@@ -76,10 +76,15 @@ async function main() {
   const out = path.resolve(opt(args, '--out', ''));
   if (!opt(args, '--out')) throw new Error('--out is required');
   const jobs = Number(opt(args, '--jobs', String(os.availableParallelism?.() ?? 4)));
-  const corpusFile = path.join(ROOT, 'benchmarks/public/humaneval-decompile/corpus.json');
+  const engine = opt(args, '--engine', 'ida');
+  if (engine !== 'ida' && engine !== 'ghidra') throw new Error(`unknown engine ${engine}`);
+  const corpusFile = path.resolve(opt(args, '--corpus', path.join(ROOT, 'benchmarks/public/humaneval-decompile/corpus.json')));
   const corpusBytes = fs.readFileSync(corpusFile);
   const corpus = JSON.parse(corpusBytes);
-  const items = corpus.tasks.flatMap((task) => corpus.opts.map((o) => ({ task, o })));
+  const opts = String(opt(args, '--opts', corpus.opts.join(','))).split(',').filter(Boolean);
+  for (const o of opts) if (!corpus.opts.includes(o)) throw new Error(`unknown opt ${o}`);
+  const limit = opt(args, '--limit') == null ? corpus.tasks.length : Number(opt(args, '--limit'));
+  const items = corpus.tasks.slice(0, limit).flatMap((task) => opts.map((o) => ({ task, o })));
   const receipts = new Array(items.length);
   let next = 0;
   await Promise.all(Array.from({ length: jobs }, async () => {
@@ -89,7 +94,7 @@ async function main() {
       const dir = path.join(out, 'work', `${task.id}-${o}`);
       fs.rmSync(dir, { recursive: true, force: true });
       fs.mkdirSync(dir, { recursive: true });
-      const pseudo = task.idaX86_64Pseudo?.[o] ?? null;
+      const pseudo = engine === 'ghidra' ? (task.ghidraX86_64Pseudo?.[o] ?? null) : (task.idaX86_64Pseudo?.[o] ?? null);
       const original = await buildAndRun(dir, 'original', `${task.funcDep}\n${task.func}\n\n${task.test}\n`);
       const ida = typeof pseudo === 'string' && pseudo.trim()
         ? await buildAndRun(dir, 'ida', idaUnit(task, pseudo))
@@ -116,9 +121,10 @@ async function main() {
   };
   const summary = {
     schema: IDA_SUMMARY_SCHEMA,
-    suite: 'humaneval-decompile-c-x86_64-published-ida',
+    suite: `${corpus.suite || 'humaneval-decompile-c-aarch64'}-x86_64-published-${engine}`,
+    engine,
     measuredAt: new Date().toISOString(),
-    claimScope: 'published IDA Pro x86-64 artifact under hex compat header v1; not a native IDA run; not ARM64',
+    claimScope: `published ${engine === 'ghidra' ? 'Ghidra' : 'IDA Pro'} x86-64 artifact under hex compat header v1; not a native run; not ARM64`,
     provenance: {
       git: gitIdentity(),
       corpus: { sha256: createHash('sha256').update(corpusBytes).digest('hex'), source: corpus.source },
@@ -126,7 +132,7 @@ async function main() {
       hostCc: String(spawnSync(CC, ['--version'], { encoding: 'utf8' }).stdout ?? '').split('\n')[0] || null,
     },
     total: block(receipts),
-    byOpt: Object.fromEntries(corpus.opts.map((o) => [o, block(receipts.filter((r) => r.opt === o))])),
+    byOpt: Object.fromEntries(opts.map((o) => [o, block(receipts.filter((r) => r.opt === o))])),
     receipts: receipts.map(({ log, ...r }) => r),
   };
   const file = path.join(out, 'summary.json');

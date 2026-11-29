@@ -1,0 +1,150 @@
+name: ExeBench-FHD ARM64 re-executability (WASM decompiler)
+
+# Exact-SHA, on-demand measurement across 10 parallel shards.
+# Downloads the pinned davish007/ExeBench-FHD test_real Parquet shard, extracts
+# clean ARM64 real-world C functions, decompiles via the WASM product path,
+# and verifies I/O equivalence under qemu-aarch64.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact commit SHA to measure
+        required: true
+      opt:
+        description: Optimization level (O0, O1, O2, O3)
+        required: false
+        default: O2
+      limit:
+        description: Max clean ARM64 functions to evaluate (0 = all 1541)
+        required: false
+        default: '300'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exebench-fhd-reexec-${{ inputs.sha }}-${{ inputs.opt || 'O2' }}-${{ inputs.limit || '300' }}
+  cancel-in-progress: false
+
+jobs:
+  reexec-shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - name: Validate SHA input format
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install AArch64 C/C++ toolchain, nlohmann-json3-dev, and qemu-user
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross nlohmann-json3-dev qemu-user
+          python3 -m pip install --quiet pyarrow
+      - name: Download pinned ExeBench-FHD test_real Parquet and prepare ARM64 corpus
+        env:
+          LIMIT: ${{ inputs.limit || '300' }}
+        run: |
+          curl -sSL "https://huggingface.co/datasets/davish007/ExeBench-FHD/resolve/041c19b7239e07c629bba439dfc19a6f6860a5f5/test_real-00000-of-00001.parquet" -o "$RUNNER_TEMP/exebench_test_real.parquet"
+          python3 tools/validation/reexec/prepare-exebench.py \
+            --parquet "$RUNNER_TEMP/exebench_test_real.parquet" \
+            --out "$RUNNER_TEMP/exebench-corpus.json" \
+            --limit "$LIMIT" \
+            --force
+      - name: WASM decompiler lane (shard ${{ matrix.shard }}/10)
+        env:
+          OPT: ${{ inputs.opt || 'O2' }}
+          LIMIT: ${{ inputs.limit || '300' }}
+        run: |
+          node tools/validation/reexec/run-exebench.mjs \
+            --corpus "$RUNNER_TEMP/exebench-corpus.json" \
+            --opt "$OPT" \
+            --limit "$LIMIT" \
+            --out "$RUNNER_TEMP/exebench" \
+            --jobs 4 \
+            --shard "${{ matrix.shard }}/10"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exebench-reexec-shard-${{ matrix.shard }}-${{ inputs.sha }}
+          path: ${{ runner.temp }}/exebench/cases
+          if-no-files-found: error
+          retention-days: 1
+
+  reexec:
+    needs: [reexec-shard]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Validate SHA input format
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Prepare corpus manifest for merge
+        env:
+          LIMIT: ${{ inputs.limit || '300' }}
+        run: |
+          python3 -m pip install --quiet pyarrow
+          curl -sSL "https://huggingface.co/datasets/davish007/ExeBench-FHD/resolve/041c19b7239e07c629bba439dfc19a6f6860a5f5/test_real-00000-of-00001.parquet" -o "$RUNNER_TEMP/exebench_test_real.parquet"
+          python3 tools/validation/reexec/prepare-exebench.py \
+            --parquet "$RUNNER_TEMP/exebench_test_real.parquet" \
+            --out "$RUNNER_TEMP/exebench-corpus.json" \
+            --limit "$LIMIT" \
+            --force
+      - name: Download all 10 shard receipts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: exebench-reexec-shard-*-${{ inputs.sha }}
+          path: ${{ runner.temp }}/exebench/cases
+          merge-multiple: true
+      - name: Merge 10 shards into summary.json
+        env:
+          OPT: ${{ inputs.opt || 'O2' }}
+          LIMIT: ${{ inputs.limit || '300' }}
+        run: |
+          node tools/validation/reexec/run-exebench.mjs \
+            --corpus "$RUNNER_TEMP/exebench-corpus.json" \
+            --opt "$OPT" \
+            --limit "$LIMIT" \
+            --out "$RUNNER_TEMP/exebench" \
+            --merge
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exebench-fhd-reexec-${{ inputs.sha }}
+          path: |
+            ${{ runner.temp }}/exebench/summary.json
+            ${{ runner.temp }}/exebench/cases
+          if-no-files-found: error
