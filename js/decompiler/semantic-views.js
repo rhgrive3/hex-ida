@@ -99,7 +99,7 @@ function viewFields(source, values) {
     if (descriptor && !Object.hasOwn(descriptor, 'value')) throw Error('view-write-accessor');
     fields.push({ object, key, before:descriptor?.value, beforePresent:descriptor != null });
   };
-  for (const key of ['op','sub','extra','args','loc','addr','reachingStore','memUse']) add(source, key);
+  for (const key of ['op','sub','extra','args','incoming','loc','addr','reachingStore','memUse']) add(source, key);
   for (const argument of source.args || []) {
     add(argument, 'value'); add(argument, 'bits'); values.add(argument.value);
   }
@@ -410,9 +410,8 @@ function projectCommittedPhiSnapshots(ir, writer) {
     };
     for (const incoming of phi.incoming || []) {
       const uses = incoming?.value?.uses;
-      if (Array.isArray(uses)) {
-        const idx = uses.indexOf(phi);
-        if (idx >= 0) uses.splice(idx, 1);
+      if (Array.isArray(uses) && uses.includes(phi)) {
+        incoming.value.uses = uses.filter((use) => use !== phi);
       }
     }
     phi.incoming = [];

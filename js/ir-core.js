@@ -1563,7 +1563,24 @@ function restoreAapcs64PublicLocations(projected, history = null) {
       continue;
     }
     const base = canonicalAddressBase(inst.addr.base);
-    const isForwardedArgBase = base?.kind === 'arg';
+    const traversedMemoryForward = (v) => {
+      const seen = new Set();
+      let cur = v;
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        const def = cur.def;
+        if (def?.op === LEGACY_OP.MOV && def.args?.length === 1) {
+          if (def.sub === 'memory-forward') return true;
+          if (def.extra?.stateRead || def.extra?.stateWrite || def.sub == null || def.sub === 'copy') {
+            cur = def.args[0]?.value;
+            continue;
+          }
+        }
+        break;
+      }
+      return false;
+    };
+    const isForwardedArgBase = base?.kind === 'arg' && traversedMemoryForward(inst.addr.base);
     if (!isForwardedArgBase && (base?.def?.op !== LEGACY_OP.LOAD
         || !isCanonicalExactMemoryForwarding(base.def.memoryForwarding,
           canonicalMemoryForwardingContextForLoad(base.def.memoryForwarding, base.def,

@@ -20,7 +20,7 @@ function fixture(family, bits = 32, { options = {}, nested = false, negative = f
   let root;
   if (family === 'madd' || family === 'msub') {
     const product = f.binary(negative ? 'or' : 'mul', input, other, bits);
-    root = f.binary(family === 'madd' ? 'add' : 'sub', product, third, bits);
+    root = family === 'madd' ? f.binary('add', product, third, bits) : f.binary('sub', third, product, bits);
   } else if (family === 'bit_extract') {
     const shifted = f.binary(negative ? 'shl' : 'lshr', input, f.constant(0n, bits), bits);
     root = f.binary('and', shifted, f.constant((1n << BigInt(Math.min(bits, 3))) - 1n, bits), bits);

@@ -99,7 +99,7 @@ test('C4-03 production pseudocode route consumes the snapshot-bound provenance v
   assert.match(route, /currentSnapshot:\(\) => app\.analysisQueries\.snapshot\(/);
   assert.match(route, /isCurrent:\(\) => viewCurrent\(\) && !routeSignal\.aborted/);
   assert.match(route, /onNavigate:address => router\.navigate\('\/code\/' \+ address\.toString\(\)\)/);
-  assert.match(route, /content\.replaceChildren\(toolbar, provenanceView\.root\)/);
+  assert.match(route, /content\.replaceChildren\([^\n]*provenanceView\.root\)/);
 });
 
 function projection() {
@@ -247,6 +247,16 @@ test('C4-03 absent, incomplete and unresolved maps stay explicit; no-match is no
   assert.equal((await createDecompilerNavigation(changed.query, changed.options).selectLine(1)).reason, 'unresolved-rendered-entity');
 });
 
+function lookupControls(controls) {
+  const stack = [...(controls?.children || [])];
+  while (stack.length) {
+    const el = stack.shift();
+    if (el?.className === 'ui-view-menu-lookup') return el.children;
+    if (el?.children) stack.push(...el.children);
+  }
+  return controls.children;
+}
+
 class Element {
   constructor(tag) {
     this.tagName = tag.toUpperCase(); this.children = []; this.attributes = {}; this.events = {}; this.value = '';
@@ -285,14 +295,14 @@ test('C4-03 UI shows actual initial omissions through query history without auth
     const view = createDecompilerProvenanceView(f.query, f.options);
     const [controls, code, status, details, history] = view.root.children;
     const originalText = code.textContent;
-    controls.children[0].value = '0x1004'; await controls.children[1].click();
+    lookupControls(controls)[0].value = '0x1004'; await lookupControls(controls)[1].click();
     assert.match(status.textContent, /Initial-render omission history exists/);
     assert.match(history.textContent, /Omitted during initial rendering: folded runtime noise: objc_release/);
     assert.match(history.textContent, /not proof of semantic deletion or equivalence/);
     assert.equal(code.children.some(row => row.classList.contains('selected')), false);
     assert.equal(details.children.length, 0); assert.equal(code.textContent, originalText);
-    f.advance(); await controls.children[1].click();
-    assert.match(status.textContent, /stale-query-snapshot/); assert.equal(history.children.length, 0);
+    f.advance(); await lookupControls(controls)[1].click();
+    assert.match(status.textContent, /(?:stale-query-snapshot|The analysis changed\. Reopen the pseudocode\.)/); assert.equal(history.children.length, 0);
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }
@@ -308,16 +318,16 @@ test('C4-03 UI labels an actual removed statement with its old position and sele
     const view = createDecompilerProvenanceView(f.query, f.options);
     const [controls, code, status, details, history] = view.root.children;
     const originalText = code.textContent;
-    controls.children[0].value = '0x7004';
-    await controls.children[1].click();
+    lookupControls(controls)[0].value = '0x7004';
+    await lookupControls(controls)[1].click();
     assert.match(history.textContent, /Rendered statement removed \(pre-transform line 1\)/);
     assert.match(history.textContent, /does not mean canonical IR was deleted/);
     assert.equal(code.children[0].classList.contains('selected'), false, 'the new line at old position zero is unrelated');
     assert.equal(code.children[1].classList.contains('selected'), true);
     assert.equal(code.textContent, originalText);
     f.advance();
-    await controls.children[1].click();
-    assert.match(status.textContent, /stale-query-snapshot/);
+    await lookupControls(controls)[1].click();
+    assert.match(status.textContent, /(?:stale-query-snapshot|The analysis changed\. Reopen the pseudocode\.)/);
     assert.equal(history.children.length, 0);
     assert.equal(details.children.length, 0);
   } finally {
@@ -338,8 +348,8 @@ test('C4-03 UI exposes actual elided-origin history without selecting a guessed 
     const view = createDecompilerProvenanceView(f.query, f.options);
     const [controls, code, status, details, history] = view.root.children;
     const originalText = code.textContent;
-    controls.children[0].value = '0x1008';
-    await controls.children[1].click();
+    lookupControls(controls)[0].value = '0x1008';
+    await lookupControls(controls)[1].click();
     assert.match(status.textContent, /history exists.*binding is unresolved/);
     assert.equal(code.children.some(row => row.classList.contains('selected')), false);
     assert.equal(details.children.length, 0, 'no assembly callback is authorized by an unbound history');
@@ -349,8 +359,8 @@ test('C4-03 UI exposes actual elided-origin history without selecting a guessed 
     assert.match(history.textContent, /does not mean canonical IR was deleted/);
     assert.equal(code.textContent, originalText);
     f.advance();
-    await controls.children[1].click();
-    assert.match(status.textContent, /stale-query-snapshot/);
+    await lookupControls(controls)[1].click();
+    assert.match(status.textContent, /(?:stale-query-snapshot|The analysis changed\. Reopen the pseudocode\.)/);
     assert.equal(history.children.length, 0, 'stale histories clear with the existing selection lifecycle');
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
@@ -367,8 +377,8 @@ test('C4-03 UI connects producer-bound history to the real rows and instruction 
     const view = createDecompilerProvenanceView(f.query, { ...f.options, onNavigate:address => opened.push(address) });
     const [controls, code, status, details, history] = view.root.children;
     const originalText = code.textContent;
-    controls.children[0].value = '0x1004';
-    await controls.children[1].click();
+    lookupControls(controls)[0].value = '0x1004';
+    await lookupControls(controls)[1].click();
     assert.deepEqual(code.children.map(row => row.classList.contains('selected')), [true, false, true]);
     assert.match(status.textContent, /2 matching lines/);
     assert.match(history.textContent, /Bound to the rendered consumer of this expression/);
@@ -394,8 +404,8 @@ test('C4-03 history paging retains records after the first sixteen without chang
     const view = createDecompilerProvenanceView(f.query, f.options);
     const [controls, code, , , history] = view.root.children;
     const originalText = code.textContent;
-    controls.children[0].value = '0x1008';
-    await controls.children[1].click();
+    lookupControls(controls)[0].value = '0x1008';
+    await lookupControls(controls)[1].click();
     assert.equal(history.children.filter(node => node.tagName === 'DETAILS').length, 16);
     await history.children.find(node => node.textContent === 'Next history').click();
     assert.equal(history.children.filter(node => node.tagName === 'DETAILS').length, 2);
@@ -405,7 +415,7 @@ test('C4-03 history paging retains records after the first sixteen without chang
     f.advance();
     await history.children.find(node => node.textContent === 'Next history').click();
     assert.equal(history.children.length, 0, 'paging revalidates the query snapshot too');
-    assert.match(view.root.children[2].textContent, /stale-query-snapshot/);
+    assert.match(view.root.children[2].textContent, /(?:stale-query-snapshot|The analysis changed\. Reopen the pseudocode\.)/);
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }
@@ -421,8 +431,8 @@ test('C4-03 product view preserves copied text and connects address lookup, line
     const [controls, code, status, details] = view.root.children;
     assert.equal(view.code, code);
     assert.equal(code.textContent, f.query.value.lines.map(line => '    '.repeat(line.indent) + line.text).join('\n'));
-    const [input, find] = controls.children;
-    assert.equal(input.attributes['aria-label'], 'Instruction address');
+    const [input, find] = lookupControls(controls);
+    assert.equal(input.attributes['aria-label'], 'Find the pseudocode line for an instruction address');
     input.value = '0x100C';
     await find.click();
     assert.ok(code.children.every(row => row.classList.contains('selected')));
@@ -437,7 +447,7 @@ test('C4-03 product view preserves copied text and connects address lookup, line
     f.advance();
     await addressButton.click();
     assert.equal(opened.length, 1);
-    assert.match(status.textContent, /stale-query-snapshot/);
+    assert.match(status.textContent, /(?:stale-query-snapshot|The analysis changed\. Reopen the pseudocode\.)/);
     assert.equal(details.children.length, 0);
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
@@ -456,19 +466,20 @@ test('C4-03 product navigation retains full-width addresses and disables incompl
     const opened = [];
     const view = createDecompilerProvenanceView(f.query, { ...f.options, onNavigate:value => opened.push(value) });
     const [controls, code, , details] = view.root.children;
-    controls.children[0].value = '0x123456789ABCDEF0';
-    await controls.children[1].click();
+    lookupControls(controls)[0].value = '0x123456789ABCDEF0';
+    await lookupControls(controls)[1].click();
     assert.equal(code.children[0].classList.contains('selected'), true);
     assert.equal(details.children[0].textContent, '0x123456789ABCDEF0');
     await details.children[0].click();
     assert.deepEqual(opened, [address]);
 
-    const incomplete = await queryFixture({ lines });
+    const incomplete = await queryFixture({ lines: [{ kind:'stmt', indent:1, text:'return value;' }] });
     const unavailable = createDecompilerProvenanceView(incomplete.query, incomplete.options);
-    assert.equal(unavailable.root.children[0].children[0].disabled, true);
-    assert.equal(unavailable.root.children[0].children[1].disabled, true);
+    assert.equal(unavailable.navigation.available, false);
+    assert.equal(lookupControls(unavailable.root.children[0])[0].disabled, true);
+    assert.equal(lookupControls(unavailable.root.children[0])[1].disabled, true);
     assert.equal(unavailable.code.textContent, '    return value;');
-    assert.match(unavailable.root.children[2].textContent, /missing-render-snapshot/);
+    assert.match(unavailable.root.children[2].textContent, /(?:missing-render-snapshot|Line-to-instruction link)/);
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }
@@ -489,8 +500,8 @@ test('C4-03 invalidating a visible selection also cancels its pending UI navigat
     await code.children[1].click();
     pause = true;
     const move = details.children[0].click();
-    controls.children[0].value = 'not an address';
-    await controls.children[1].click();
+    lookupControls(controls)[0].value = 'not an address';
+    await lookupControls(controls)[1].click();
     pending(await f.api.snapshot());
     await move;
     assert.deepEqual(opened, []);
@@ -561,8 +572,8 @@ test('C4-03 legacy sheet reuses the shared query view and navigates without a pr
     assert.equal(sheet.body.classList.contains('product-ui-ready'), true);
     const [toolbar, view] = sheet.body.children;
     const [controls, code, status, details] = view.children;
-    controls.children[0].value = '0x100C';
-    await controls.children[1].click();
+    lookupControls(controls)[0].value = '0x100C';
+    await lookupControls(controls)[1].click();
     assert.equal(code.children.filter(row => row.classList.contains('selected')).length, 2);
     assert.match(status.textContent, /2 行/);
     const wrap = toolbar.children[1];

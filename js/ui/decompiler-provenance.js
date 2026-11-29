@@ -866,7 +866,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
             const tokEl = event?.target?.closest?.('[data-tok]');
             if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
-            select(() => navigation.selectLine(origIdx));
+            return select(() => navigation.selectLine(origIdx));
           });
           row.addEventListener('keydown', event => {
             if (event.defaultPrevented) return;
