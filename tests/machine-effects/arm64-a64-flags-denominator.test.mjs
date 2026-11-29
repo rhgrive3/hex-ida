@@ -102,7 +102,7 @@ try {
 } finally { session.close(); }
 assert.equal(count, denominator.encodingCaseCount);
 
-const llvmMc=['/usr/bin/llvm-mc-18','/usr/bin/llvm-mc'].find((candidate)=>fs.existsSync(candidate));
+const llvmMc = [process.env.LLVM_MC, '/usr/bin/llvm-mc-18', '/usr/bin/llvm-mc'].filter(Boolean).find((candidate)=>fs.existsSync(candidate));
 assert.ok(llvmMc);
 const oracle=spawnSync(llvmMc,['--triple=aarch64','--show-encoding'],{
   input:'cmp x0, x1\ncmp x0, x1, uxtx #4\ncmp x0, #4095, lsl #12\ncmn w0, w1\ntst x0, x1, ror #63\ntst x0, #0x8000000000000001\nccmp x0, x1, #15, nv\nccmn w0, #31, #0, eq\n',encoding:'utf8',

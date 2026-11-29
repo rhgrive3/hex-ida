@@ -137,7 +137,7 @@ assert.equal(count, denominator.encodingCaseCount - 2);
 // LLVM MC is independent of both bundled Capstone and MachineEffects. Sample
 // every standard encoding row through the disassembler, then bind the newer
 // CSSC row through LLVM's explicit architectural feature gate.
-const llvmMc = ['/usr/bin/llvm-mc-18','/usr/bin/llvm-mc'].find((candidate) => fs.existsSync(candidate));
+const llvmMc = [process.env.LLVM_MC, '/usr/bin/llvm-mc-18', '/usr/bin/llvm-mc'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
 assert.ok(llvmMc, 'LLVM MC 18 AArch64 oracle is required');
 const onePerFamily = new Map();
 for (const item of arm64A64IntegerEncodingCases()) if (!onePerFamily.has(item.familyId)) onePerFamily.set(item.familyId,item.word);

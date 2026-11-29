@@ -48,38 +48,38 @@ function decompileLines(lines) {
 
 test('TBNZ renders the tested bit value, never a producer-less NZCV predicate', () => {
   const pseudocode = decompileLines(['tbnz w8, #31, #0x100000008', 'ret']);
-  assert.match(pseudocode, /bit_extract\([^,]+, 31, 1\)\s*!=\s*0/);
+  assert.match(pseudocode, /\(?bit_extract\([^,]+, 31, 1\)\)?\s*!=\s*0/);
   assert.doesNotMatch(pseudocode, /__arm64_condition_unknown/);
 });
 
 test('TBZ renders the same tested bit value under an equality test', () => {
   const pseudocode = decompileLines(['tbz w8, #31, #0x100000008', 'ret']);
-  assert.match(pseudocode, /bit_extract\([^,]+, 31, 1\)\s*==\s*0/);
+  assert.match(pseudocode, /\(?bit_extract\([^,]+, 31, 1\)\)?\s*==\s*0/);
   assert.doesNotMatch(pseudocode, /__arm64_condition_unknown/);
 });
 
 test('a flag-testing branch renders the predicate proven by its dominating CMP', () => {
-  const signed = decompileLines(['cmp w8, #0', 'b.lt #0x100000008', 'ret']);
+  const signed = decompileLines(['cmp w8, #0', 'b.lt #0x10000000c', 'ret']);
   assert.match(signed, /\(int32_t\)x8\s*<\s*0/);
   assert.doesNotMatch(signed, /__arm64_condition_unknown/);
 
-  const equality = decompileLines(['subs w8, w0, w1', 'b.eq #0x100000008', 'ret']);
+  const equality = decompileLines(['subs w8, w0, w1', 'b.eq #0x10000000c', 'ret']);
   assert.match(equality, /\(uint32_t\)a1\s*==\s*\(uint32_t\)a2/);
   assert.doesNotMatch(equality, /__arm64_condition_unknown/);
 
-  const logical = decompileLines(['tst w8, #1', 'b.ne #0x100000008', 'ret']);
+  const logical = decompileLines(['tst w8, #1', 'b.ne #0x10000000c', 'ret']);
   assert.match(logical, /\(\(uint32_t\)x8\s*&\s*\(uint32_t\)1\)\s*!=\s*0/);
   assert.doesNotMatch(logical, /__arm64_condition_unknown/);
 });
 
 test('an ADD-derived unsigned predicate keeps its named NZCV helper', () => {
-  const pseudocode = decompileLines(['adds w8, w0, w1', 'b.hi #0x100000008', 'ret']);
+  const pseudocode = decompileLines(['adds w8, w0, w1', 'b.hi #0x10000000c', 'ret']);
   assert.match(pseudocode, /__arm64_nzcv_add_hi_32\(\(uint32_t\)a1, \(uint32_t\)a2\)/);
   assert.doesNotMatch(pseudocode, /__arm64_condition_unknown/);
 });
 
 test('a branch with no proven flag source stays explicit instead of being fabricated', () => {
-  const pseudocode = decompileLines(['b.ne #0x100000008', 'ret']);
+  const pseudocode = decompileLines(['b.ne #0x10000000c', 'ret']);
   assert.match(pseudocode, /condition_ne/);
   assert.doesNotMatch(pseudocode, /__arm64_condition_unknown/);
   assert.doesNotMatch(pseudocode, /==\s*0\s*\)\s*goto/, 'no predicate may be invented for an unseen condition');

@@ -60,7 +60,7 @@ for (const [label, bits] of [
   assertFailClosed(fadd(bits, `arm64-fp-width-invalid-${label}`), label);
 }
 
-const invalidTransfer = lift('arm64-fmov-invalid-form-width', 'fmov', [fp(0, 16), gp(1, 64)]);
+const invalidTransfer = lift('arm64-fmov-invalid-form-width', 'fmov', [fp(0, 16), gp(1, 16)]);
 assertFailClosed(invalidTransfer, 'fmov-invalid-form-width');
 
 console.log('arm64 scalar FP strict width regression PASS');

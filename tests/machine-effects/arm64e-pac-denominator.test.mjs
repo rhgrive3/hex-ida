@@ -62,7 +62,7 @@ const spModifier=liftArm64eEffects({instructionId:'arm64e-pac:pacga-sp',mnemonic
 assert.equal(spModifier.completeness,'exact-with-intrinsic');
 assert.equal(spModifier.operations.some((operation)=>operation.kind==='register-read'&&operation.register?.registerId==='sp'),true);
 
-const llvmMc=['/usr/bin/llvm-mc-18','/usr/bin/llvm-mc'].find((candidate)=>fs.existsSync(candidate));
+const llvmMc = [process.env.LLVM_MC, '/usr/bin/llvm-mc-18', '/usr/bin/llvm-mc'].filter(Boolean).find((candidate)=>fs.existsSync(candidate));
 assert.ok(llvmMc);
 const sampleWords=ARM64E_PAC_ENCODING_FAMILIES.map(({match})=>match);
 const oracleInput=sampleWords.map((word)=>[...bytes32(word)].map((byte)=>`0x${byte.toString(16).padStart(2,'0')}`).join(' ')).join('\n');

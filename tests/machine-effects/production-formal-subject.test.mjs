@@ -267,7 +267,7 @@ test('shared Expr DAGs are costed before the recursive evaluator can expand them
           ' globalThis.__expandedSubjectDag = true;' +
           ' return { ...result, expression }; }\\nfunction originalTranslate(target, options = {}) {');
       } else if (url === ${JSON.stringify(evaluator)}) {
-        const marker = 'export function evaluateExpr(expr, env = null) {';
+        const marker = 'export function evaluateExpr(expr, env = null, options = {}) {';
         assert.equal(source.split(marker).length, 2);
         source = source.replace(marker, marker +
           ' if (globalThis.__expandedSubjectDag) { globalThis.__unbudgetedSubjectEvaluations++;' +
