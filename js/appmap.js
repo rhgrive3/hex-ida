@@ -407,8 +407,9 @@ export function buildStringMap(opts) {
     }
   }
   for (const s of selectedStrings) {
-    if (typeof s?.text !== 'string') continue;
-    const hits = classifyString(s.text);
+    const text = s?.text;
+    if (typeof text !== 'string') continue;
+    const hits = classifyString(text);
     if (!hits.length) continue;
     // The xref span is a virtual-address byte range (#5698): use the string's
     // authoritative raw byte extent; entries without one get no xref

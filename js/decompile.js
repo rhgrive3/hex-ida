@@ -13,6 +13,7 @@ import {
   wasmDecompileX86_64Function,
 } from './core/hex-engine-bridge.js';
 import { recordWasmCall } from './core/wasm-telemetry.js';
+import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
@@ -81,25 +82,6 @@ function toBigIntSafe(value) {
     try { return BigInt(trimmed); } catch { return null; }
   }
   return null;
-}
-
-function hasActiveUserNotes(notes) {
-  if (!notes || typeof notes !== 'object') return false;
-  const isStandardStore = notes.names instanceof Map
-    || notes.comments instanceof Map
-    || notes.vars instanceof Map
-    || notes.types instanceof Map
-    || Array.isArray(notes.structs);
-  if (isStandardStore) {
-    return (notes.names instanceof Map && notes.names.size > 0)
-      || (notes.comments instanceof Map && notes.comments.size > 0)
-      || (notes.vars instanceof Map && notes.vars.size > 0)
-      || (notes.types instanceof Map && notes.types.size > 0)
-      || (Array.isArray(notes.structs) && notes.structs.length > 0);
-  }
-  return typeof notes.nameOf === 'function'
-    || typeof notes.typeOf === 'function'
-    || typeof notes.varName === 'function';
 }
 
 function extractArm64Words(insns) {
@@ -182,18 +164,6 @@ function tryWasmDecompile(model, opts) {
     recordFallback('decompile:proof_mode');
     return null;
   }
-  if (hasActiveUserNotes(opts?.notes)) {
-    recordFallback('decompile:active_user_notes');
-    return null;
-  }
-  if (opts?.objcSyntax === 'c') {
-    recordFallback('decompile:objc_c_syntax');
-    return null;
-  }
-  if (typeof opts?.shouldAbort === 'function') {
-    recordFallback('decompile:abortable_request');
-    return null;
-  }
   if (!isWasmEngineAvailable()) {
     recordFallback('decompile:wasm_unavailable');
     return null;
@@ -205,13 +175,25 @@ function tryWasmDecompile(model, opts) {
     recordFallback(`decompile:non_arm64_arch:${arch}`);
     return null;
   }
-  if (opts?.beginner === true) {
-    recordFallback('decompile:beginner_mode');
+  if (opts?.ir) {
+    recordFallback('decompile:explicit_js_ir');
     return null;
   }
-  if (opts?.cxxEvidence || opts?.ir || opts?.abiAdapter) {
-    recordFallback('decompile:rich_semantic_context');
-    return null;
+  const checkAbort = () => {
+    if (typeof opts?.shouldAbort !== 'function') return false;
+    return opts.shouldAbort() === true;
+  };
+  if (checkAbort()) {
+    return {
+      pseudocode: '',
+      lines: [],
+      sourceMap: [],
+      warnings: ['aborted'],
+      evidence: [],
+      semantic: false,
+      wasmAccelerated: true,
+      aborted: true,
+    };
   }
   const insns = model?.instructions;
   let baseAddr = 0n;
@@ -237,9 +219,18 @@ function tryWasmDecompile(model, opts) {
       return null;
     }
     const rawAbiId = opts?.abiId ?? model?.abiId ?? null;
+    const abiHintCandidates = [
+      opts?.abi,
+      opts?.abiAdapter?.id,
+      model?.abi,
+      opts?.platform,
+      model?.platform,
+      model?.profile?.platform,
+    ];
     const abiHint = String(
-      opts?.abi ?? model?.abi ?? opts?.platform ?? model?.platform ?? model?.profile?.platform ?? '',
+      abiHintCandidates.find((v) => typeof v === 'string' && v.trim().length > 0) ?? '',
     ).trim().toLowerCase();
+    const overlayActive = hasOverlayWork(opts);
     const wasmRes = wasmDecompileX86_64Function({
       bytes,
       baseAddr,
@@ -247,10 +238,23 @@ function tryWasmDecompile(model, opts) {
       abiId: rawAbiId,
       abi: abiHint,
       insns,
+      userOverlayOpts: overlayActive ? opts : null,
       _engine: opts?._engine ?? null,
     });
     if (!wasmRes) return null;
-    return {
+    if (checkAbort()) {
+      return {
+        pseudocode: '',
+        lines: [],
+        sourceMap: [],
+        warnings: ['aborted'],
+        evidence: [],
+        semantic: false,
+        wasmAccelerated: true,
+        aborted: true,
+      };
+    }
+    const baseOut = {
       pseudocode: wasmRes.pseudocode,
       lines: wasmRes.lines,
       sourceMap: wasmRes.sourceMap,
@@ -259,6 +263,10 @@ function tryWasmDecompile(model, opts) {
       semantic: false,
       wasmAccelerated: true,
     };
+    if (overlayActive && !wasmRes.userContextApplied) {
+      return applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName });
+    }
+    return wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut;
   }
 
   const words = extractArm64Words(insns);
@@ -266,6 +274,7 @@ function tryWasmDecompile(model, opts) {
     recordFallback('decompile:missing_arm64_words');
     return null;
   }
+  const overlayActive = hasOverlayWork(opts);
   const wasmRes = wasmDecompileArm64Function({
     words,
     baseAddr,
@@ -276,14 +285,28 @@ function tryWasmDecompile(model, opts) {
     fileBytes: opts?.fileBytes ?? model?.fileBytes ?? null,
     sections: opts?.sections ?? model?.sections ?? null,
     functionPrototype: opts?.functionPrototype ?? model?.functionPrototype ?? null,
-    allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true,
+    abiAdapter: opts?.abiAdapter ?? null,
+    userOverlayOpts: overlayActive ? opts : null,
+    allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true || opts?.objcSyntax === 'c',
   });
   if (!wasmRes) return null;
+  if (checkAbort()) {
+    return {
+      pseudocode: '',
+      lines: [],
+      sourceMap: [],
+      warnings: ['aborted'],
+      evidence: [],
+      semantic: false,
+      wasmAccelerated: true,
+      aborted: true,
+    };
+  }
   const lossReasons = Array.isArray(wasmRes.lossReasons) ? wasmRes.lossReasons.slice() : [];
   const partial = Boolean(wasmRes.partial);
   const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
-  return {
+  const baseOut = {
     pseudocode: wasmRes.pseudocode,
     lines: wasmRes.lines,
     sourceMap: wasmRes.sourceMap,
@@ -296,6 +319,10 @@ function tryWasmDecompile(model, opts) {
     lossFlags,
     lossReasons,
   };
+  if (overlayActive && !wasmRes.userContextApplied) {
+    return applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName });
+  }
+  return wasmRes.userContextApplied ? { ...baseOut, nativeWasmUserContext: true } : baseOut;
 }
 
 // Final-result engine provenance (telemetry only, never published in the DTO):

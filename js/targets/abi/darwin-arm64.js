@@ -411,7 +411,7 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
 
     const naturalStackAlignmentBytes = c.homogeneous
       ? Math.max(c.elementBytes ?? 1, c.explicitAlignmentBytes ?? 0)
-      : c.alignmentBytes;
+      : c.aggregate ? Math.max(8, c.alignmentBytes) : c.alignmentBytes;
     /* Apple ARM64 fixed stack arguments use compact natural alignment, but
      * the anonymous variadic area follows the Stage C word-slot cursor.  Once
      * an argument is proven anonymous, round its start to at least one LP64
@@ -605,5 +605,330 @@ export const DARWIN_ARM64_ABI = new ABIPlugin({
     stackArguments:'unknown',
     stackArgsMayContainPointers:true,
     reservedRegisters:Object.freeze(['x18']),
+  }),
+});
+
+const SWIFT_CALLING_CONVENTIONS = Object.freeze([
+  'darwin-swift-arm64', 'swiftcall', '__swiftcall', 'swiftcc', 'swiftasynccc', 'swift-arm64',
+]);
+
+function swiftParameterRole(param) {
+  if (!param || typeof param !== 'object') return null;
+  const role = String(param.swiftRole || param.abiClass || param.class || '').trim().toLowerCase();
+  if (param.swiftSelf === true || param.swiftself === true || role === 'swiftself' || role === 'swift-self') return 'swiftself';
+  if (param.swiftError === true || param.swifterror === true || role === 'swifterror' || role === 'swift-error') return 'swifterror';
+  if (param.swiftAsync === true || param.swiftasync === true || role === 'swiftasync' || role === 'swift-async') return 'swiftasync';
+  return null;
+}
+
+function swiftRoleDescriptor(role) {
+  if (role === 'swiftself') return { reg:'x20', abiClass:'swift-self', swiftRole:'swiftself', pointer:true };
+  if (role === 'swifterror') return { reg:'x21', abiClass:'swift-error', swiftRole:'swifterror', pointer:true };
+  if (role === 'swiftasync') return { reg:'x22', abiClass:'swift-async', swiftRole:'swiftasync', pointer:true };
+  return null;
+}
+
+export function classifyDarwinSwiftArm64Arguments(insn, opts = {}) {
+  const proto = callPrototypeOf(insn, opts);
+  const params = parameterList(proto);
+  if (!params) {
+    const base = classifyDarwinArm64Arguments(insn, opts);
+    const extraSrcs = [
+      { t:'reg', reg:'x20', bits:64, possible:true, mustUse:false, exact:false, certainty:'unknown', abiClass:'swift-self', swiftRole:'swiftself' },
+      { t:'reg', reg:'x21', bits:64, possible:true, mustUse:false, exact:false, certainty:'unknown', abiClass:'swift-error', swiftRole:'swifterror' },
+      { t:'reg', reg:'x22', bits:64, possible:true, mustUse:false, exact:false, certainty:'unknown', abiClass:'swift-async', swiftRole:'swiftasync' },
+    ];
+    const extraArgs = [
+      { index:16, location:'register', reg:'x20', bits:64, abiClass:'swift-self', swiftRole:'swiftself', pointer:true, possible:true, mustUse:false, exact:false, certainty:'unknown', mayContainPointers:true },
+      { index:17, location:'register', reg:'x21', bits:64, abiClass:'swift-error', swiftRole:'swifterror', pointer:true, possible:true, mustUse:false, exact:false, certainty:'unknown', mayContainPointers:true },
+      { index:18, location:'register', reg:'x22', bits:64, abiClass:'swift-async', swiftRole:'swiftasync', pointer:true, possible:true, mustUse:false, exact:false, certainty:'unknown', mayContainPointers:true },
+    ];
+    return {
+      ...base,
+      srcs:[...base.srcs, ...extraSrcs],
+      arguments:[...base.arguments, ...extraArgs],
+      possibleRegisterInputs:[...(base.possibleRegisterInputs || []), ...extraSrcs],
+      swiftSelfRegister:'x20',
+      swiftErrorRegister:'x21',
+      swiftAsyncRegister:'x22',
+      evidence:'conservative-darwin-swift-arm64',
+    };
+  }
+
+  // Separate dedicated Swift register parameters (x20 swiftself, x21 swifterror, x22 swiftasync)
+  // so they do not consume general-purpose x0..x7 argument slots.
+  const regularParams = [];
+  const regularOrigIndices = [];
+  const specialEntries = [];
+  const specialSrcs = [];
+  const seenSwiftRoles = new Set();
+  let duplicateSwiftRole = false;
+  let hasSwiftSelf = false;
+  let hasSwiftError = proto?.swiftThrows === true || proto?.throws === true;
+  let hasSwiftAsync = proto?.swiftAsync === true || proto?.async === true;
+  const origFixedCount = Number.isInteger(proto?.fixedParameterCount) ? proto.fixedParameterCount : null;
+  let extractedBeforeFixed = 0;
+
+  for (let index = 0; index < params.length; index++) {
+    const param = params[index];
+    const role = swiftParameterRole(param);
+    if (role) {
+      if (origFixedCount != null && index < origFixedCount) extractedBeforeFixed += 1;
+      if (seenSwiftRoles.has(role)) duplicateSwiftRole = true;
+      seenSwiftRoles.add(role);
+      const desc = swiftRoleDescriptor(role);
+      if (role === 'swiftself') hasSwiftSelf = true;
+      if (role === 'swifterror') hasSwiftError = true;
+      if (role === 'swiftasync') hasSwiftAsync = true;
+      specialSrcs.push({ t:'reg', reg:desc.reg, bits:64, possible:false, mustUse:true, abiClass:desc.abiClass, swiftRole:desc.swiftRole });
+      specialEntries.push({
+        index,
+        location:'register',
+        reg:desc.reg,
+        bits:64,
+        abiClass:desc.abiClass,
+        swiftRole:desc.swiftRole,
+        pointer:true,
+        possible:false,
+        mustUse:true,
+        mayContainPointers:true,
+      });
+    } else {
+      regularParams.push(param);
+      regularOrigIndices.push(index);
+    }
+  }
+
+  const regularProto = { ...proto };
+  for (const key of ['args', 'parameters', 'params', 'arguments']) {
+    if (Array.isArray(regularProto[key])) regularProto[key] = regularParams;
+  }
+  if (origFixedCount != null) {
+    regularProto.fixedParameterCount = Math.max(0, origFixedCount - extractedBeforeFixed);
+  }
+  const baseInsn = insn ? { ...insn, callPrototype:regularProto } : { callPrototype:regularProto };
+  const base = classifyDarwinArm64Arguments(baseInsn, { ...opts, functionPrototype:regularProto });
+
+  const remappedByOrig = new Map();
+  const remappedRegularArgs = base.arguments.map((entry, idx) => {
+    const remapped = {
+      ...entry,
+      index:regularOrigIndices[idx] ?? entry.index,
+    };
+    remappedByOrig.set(entry, remapped);
+    return remapped;
+  });
+  const remappedStackArgs = (base.stackArguments || []).map((entry) => remappedByOrig.get(entry) ?? entry);
+  const allArgs = [...remappedRegularArgs, ...specialEntries].sort((a, b) => a.index - b.index);
+  const allSrcs = [...base.srcs, ...specialSrcs];
+
+  if (hasSwiftError && !specialEntries.some((e) => e.swiftRole === 'swifterror')) {
+    allSrcs.push({ t:'reg', reg:'x21', bits:64, possible:false, mustUse:true, abiClass:'swift-error', swiftRole:'swifterror', implicit:true });
+  }
+  if (hasSwiftAsync && !specialEntries.some((e) => e.swiftRole === 'swiftasync')) {
+    allSrcs.push({ t:'reg', reg:'x22', bits:64, possible:false, mustUse:true, abiClass:'swift-async', swiftRole:'swiftasync', implicit:true });
+  }
+
+  return {
+    ...base,
+    partial:Boolean(base.partial || duplicateSwiftRole),
+    srcs:allSrcs,
+    arguments:allArgs,
+    stackArguments:remappedStackArgs,
+    swiftSelf:hasSwiftSelf,
+    swiftThrows:hasSwiftError,
+    swiftAsync:hasSwiftAsync,
+    swiftSelfRegister:hasSwiftSelf ? 'x20' : null,
+    swiftErrorRegister:hasSwiftError ? 'x21' : null,
+    swiftAsyncRegister:hasSwiftAsync ? 'x22' : null,
+    evidence:'prototype-darwin-swift-arm64',
+  };
+}
+
+function classifySwiftMultiRegReturn(proto, opts = {}, baseReturn) {
+  const throwsError = proto?.swiftThrows === true || proto?.throws === true || opts?.swiftThrows === true || opts?.throws === true;
+  const rawRetType = String(proto?.returnType ?? proto?.resultType ?? proto?.ret ?? proto?.result ?? opts?.returnType ?? '').trim().toLowerCase();
+  if (rawRetType === 'void' || proto?.returnsValue === false || opts?.returnsValue === false || proto?.void === true || opts?.void === true || baseReturn?.abiClass === 'void') {
+    if (baseReturn && throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
+    return baseReturn;
+  }
+  if (baseReturn?.unsupported === true) {
+    return baseReturn;
+  }
+  const protoRetAgg = proto?.returnAggregate;
+  const optsRetAgg = opts?.returnAggregate;
+  const protoRetClassNorm = String(proto?.returnClass ?? '').trim().toLowerCase();
+  const optsRetClassNorm = String(opts?.returnClass ?? '').trim().toLowerCase();
+  const retClassNorm = protoRetClassNorm || optsRetClassNorm;
+  const protoAbiClassNorm = String(proto?.abiClass ?? protoRetAgg?.abiClass ?? '').trim().toLowerCase();
+  const optsAbiClassNorm = String(opts?.abiClass ?? optsRetAgg?.abiClass ?? '').trim().toLowerCase();
+  const baseReasonNorm = String(baseReturn?.reason ?? '').trim().toLowerCase();
+  const isHomogeneousClass = (c) => c === 'hfa' || c === 'hva' || c.includes('homogeneous');
+  const isExplicitIndirectOrNonTrivial = proto?.indirectResult === true
+    || opts?.indirectResult === true
+    || protoRetAgg?.indirectResult === true
+    || optsRetAgg?.indirectResult === true
+    || protoRetClassNorm === 'indirect'
+    || optsRetClassNorm === 'indirect'
+    || proto?.returnNonTrivialForCalls === true
+    || proto?.nonTrivialForCalls === true
+    || proto?.nonTrivial === true
+    || proto?.returnTrivialForCalls === false
+    || proto?.trivialForCalls === false
+    || protoRetAgg?.returnNonTrivialForCalls === true
+    || protoRetAgg?.nonTrivialForCalls === true
+    || protoRetAgg?.nonTrivial === true
+    || protoRetAgg?.returnTrivialForCalls === false
+    || protoRetAgg?.trivialForCalls === false
+    || opts?.returnNonTrivialForCalls === true
+    || opts?.nonTrivialForCalls === true
+    || opts?.nonTrivial === true
+    || opts?.returnTrivialForCalls === false
+    || opts?.trivialForCalls === false
+    || optsRetAgg?.returnNonTrivialForCalls === true
+    || optsRetAgg?.nonTrivialForCalls === true
+    || optsRetAgg?.nonTrivial === true
+    || optsRetAgg?.returnTrivialForCalls === false
+    || optsRetAgg?.trivialForCalls === false;
+  const isHomogeneousFpOrVec = baseReturn?.abiClass === 'hfa'
+    || baseReturn?.abiClass === 'hva'
+    || baseReasonNorm.includes('homogeneous')
+    || proto?.hfa === true
+    || proto?.hva === true
+    || opts?.hfa === true
+    || opts?.hva === true
+    || protoRetAgg?.hfa === true
+    || protoRetAgg?.hva === true
+    || optsRetAgg?.hfa === true
+    || optsRetAgg?.hva === true
+    || isHomogeneousClass(protoRetClassNorm)
+    || isHomogeneousClass(optsRetClassNorm)
+    || isHomogeneousClass(protoAbiClassNorm)
+    || isHomogeneousClass(optsAbiClassNorm);
+  const explicitRetBytes = Number(proto?.returnBytes ?? protoRetAgg?.sizeBytes ?? protoRetAgg?.bytes ?? opts?.returnBytes ?? optsRetAgg?.sizeBytes ?? optsRetAgg?.bytes ?? 0);
+  const rawRetBits = Number(proto?.returnBits ?? protoRetAgg?.bits ?? opts?.returnBits ?? optsRetAgg?.bits ?? 0);
+  const retBytes = explicitRetBytes > 0
+    ? explicitRetBytes
+    : (Number.isSafeInteger(rawRetBits) && rawRetBits > 0 && rawRetBits % 8 === 0 ? rawRetBits / 8 : 0);
+  const explicitNonAggregate = protoRetAgg === false || optsRetAgg === false;
+  const isAggregate = !explicitNonAggregate
+    && (Boolean(protoRetAgg || optsRetAgg) || proto?.aggregate === true || opts?.aggregate === true || retClassNorm === 'aggregate' || retClassNorm === 'tuple');
+  if (isHomogeneousFpOrVec) {
+    if (baseReturn && throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
+    return baseReturn;
+  }
+  const baseMissingAggLayout = baseReturn?.partial === true
+    && (baseReasonNorm === 'aapcs64-aggregate-return-size-layout-unproven'
+      || baseReasonNorm === 'aapcs64-aggregate-return-size-not-proven');
+  if (isExplicitIndirectOrNonTrivial || (isAggregate && Number.isSafeInteger(retBytes) && retBytes > 32)) {
+    if (baseReturn?.indirect === true || (baseReturn?.partial === true && !baseMissingAggLayout)) {
+      if (throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
+      return baseReturn;
+    }
+    return {
+      reg:null,
+      regs:[],
+      bits:64,
+      aggregate:true,
+      indirect:true,
+      resultLocation:'memory',
+      abiClass:'indirect-result',
+      pointerBits:64,
+      hiddenResultPointer:'x8',
+      ...(throwsError ? { swiftThrows:true, swiftErrorReg:'x21' } : {}),
+    };
+  }
+  // Swift ARM64 direct return supports up to 4 GPRs (x0..x3, <= 32 bytes).
+  // Also handle 1..16 byte Swift tuples/aggregates when AAPCS64 baseReturn lacked C struct layout or did not recognize them as aggregates.
+  const needsSwiftDirectAggregate = isAggregate
+    && Number.isSafeInteger(retBytes)
+    && ((retBytes > 16 && retBytes <= 32)
+      || (retBytes > 0 && retBytes <= 16 && baseMissingAggLayout)
+      || (retBytes > 8 && retBytes <= 16 && baseReturn?.aggregate !== true && baseReturn?.partial !== true && baseReturn?.indirect !== true));
+  if (needsSwiftDirectAggregate) {
+    const regCount = Math.ceil(retBytes / 8);
+    const regs = Array.from({ length:regCount }, (_, i) => `x${i}`);
+    const abiClass = 'swift-direct-aggregate-return';
+    return {
+      reg:regs[0],
+      regs,
+      bits:retBytes * 8,
+      bytes:retBytes,
+      abiClass,
+      aggregate:true,
+      indirect:false,
+      partial:false,
+      pieces:regs.map((reg, piece) => ({
+        pieceIndex:piece,
+        order:piece,
+        reg,
+        abiClass,
+        bits:Math.min(64, Math.max(1, retBytes * 8 - piece * 64)),
+        bytes:Math.min(8, Math.max(1, retBytes - piece * 8)),
+        byteOffset:piece * 8,
+      })),
+      ...(throwsError ? { swiftThrows:true, swiftErrorReg:'x21' } : {}),
+    };
+  }
+  if (baseReturn && throwsError) {
+    return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
+  }
+  return baseReturn;
+}
+
+function classifyDarwinSwiftArm64CallReturn(insn, opts = {}) {
+  const proto = callPrototypeOf(insn, opts);
+  const base = classifyDarwinArm64CallReturn(insn, opts);
+  return classifySwiftMultiRegReturn(proto, opts, base);
+}
+
+function classifyDarwinSwiftArm64FunctionReturn(opts = {}) {
+  const proto = opts?.functionPrototype || opts?.prototype || null;
+  const base = classifyDarwinArm64FunctionReturn(opts);
+  return classifySwiftMultiRegReturn(proto, opts, base);
+}
+
+const DARWIN_SWIFT_CALLER_SAVED = Object.freeze([...DARWIN_CALLER_SAVED, 'x21']);
+const DARWIN_SWIFT_CALLEE_SAVED = Object.freeze(DARWIN_CALLEE_SAVED.filter((reg) => reg !== 'x21'));
+
+export const DARWIN_SWIFT_ARM64_ABI = new ABIPlugin({
+  id:'darwin-swift-arm64',
+  semanticVersion:'1',
+  semanticIdentity:'darwin-swift-arm64@1',
+  architectureId:'arm64',
+  platformPredicate:({ platform }) => DARWIN_PLATFORMS.has(String(platform || '').toLowerCase()),
+  callingConventions:()=>SWIFT_CALLING_CONVENTIONS,
+  classifyArguments:classifyDarwinSwiftArm64Arguments,
+  classifyCallReturn:classifyDarwinSwiftArm64CallReturn,
+  classifyFunctionReturn:classifyDarwinSwiftArm64FunctionReturn,
+  classifyEntryRegister:(reg) => {
+    const text = String(reg || '').trim().toLowerCase();
+    if (text === 'x20') return { kind:'argument', reg:'x20', index:16, abiClass:'swift-self', swiftRole:'swiftself', pointer:true };
+    if (text === 'x21') return { kind:'argument', reg:'x21', index:17, abiClass:'swift-error', swiftRole:'swifterror', pointer:true };
+    if (text === 'x22') return { kind:'argument', reg:'x22', index:18, abiClass:'swift-async', swiftRole:'swiftasync', pointer:true };
+    return DARWIN_ARM64_ABI.classifyEntryRegister(text);
+  },
+  callerSaved:()=>DARWIN_SWIFT_CALLER_SAVED,
+  calleeSaved:()=>DARWIN_SWIFT_CALLEE_SAVED,
+  stackRules:()=>Object.freeze({
+    ...DARWIN_ARM64_ABI.stackRules(),
+    callingConvention:'swiftcall',
+    swiftSelfRegister:'x20',
+    swiftErrorRegister:'x21',
+    swiftAsyncRegister:'x22',
+    directReturnMaxRegisters:4,
+  }),
+  redZone:()=>128,
+  unwindRules:()=>Object.freeze({ framePointer:'x29', linkRegister:'x30', redZoneBytes:128 }),
+  defaultUnknownCallEffects:()=>Object.freeze({
+    registerClobbers:DARWIN_SWIFT_CALLER_SAVED,
+    memoryEffects:'unknown',
+    mayThrow:true,
+    stackArguments:'unknown',
+    stackArgsMayContainPointers:true,
+    reservedRegisters:Object.freeze(['x18']),
+    swiftSelfRegister:'x20',
+    swiftErrorRegister:'x21',
+    swiftAsyncRegister:'x22',
   }),
 });

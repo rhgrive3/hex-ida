@@ -94,13 +94,14 @@ test('#4147 concurrent waiters share one unavailable-dependency task', async () 
 });
 
 test('#4147 aborted consumer leaves the epoch entry retryable', async () => {
-  const { app, programCalls } = appWithProgramSequence(null, completeProgram());
+  const { app, programCalls } = appWithProgramSequence(completeProgram());
   const controller = new AbortController();
   controller.abort('consumer-closed');
   await assert.rejects(() => recoverSchemasForUi(app, { signal:controller.signal }), (error) => error.name === 'AbortError');
+  assert.equal(programCalls(), 0);
   const retry = await recoverSchemasForUi(app);
   assert.equal(retry.complete, true);
-  assert.equal(programCalls(), 2);
+  assert.equal(programCalls(), 1);
   clearSchemaRecoveryTasks(app);
 });
 

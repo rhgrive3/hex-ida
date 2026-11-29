@@ -72,7 +72,7 @@ export async function queryEqualitySaturation(options={}) {
         timeoutMs:verificationTimeoutMs,
       });
       guard.check();
-      if(!verification.eligible && /budget|timeout|deadline|cancel|stale/.test(verification.reason??''))throw new QueryFailure(verification.reason);
+      if(!verification.eligible && /budget|timeout|deadline|cancel|stale|resource-limit/.test(verification.reason??''))throw new QueryFailure(verification.reason);
       candidates.push(Object.freeze({rule:'equality-saturation',rules:search.rules,rulesetVersion:EQUALITY_RULESET_VERSION,ruleOrder,
         candidateId,before:expression,after:choice.expression,cost:choice.cost,eligible:verification.eligible,verification}));
     }

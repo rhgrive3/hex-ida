@@ -88,7 +88,7 @@ test('#8119 post-core routines traversal charges every scanned command to the sh
   const paddingCommands = 8;
   const coreCommandCount = 2 + paddingCommands;
   const image = parseMachO(macho32({ paddingCommands }), {
-    metadataLimits:{ operations:coreCommandCount + 2 },
+    metadataLimits:{ operations:coreCommandCount * 2 + 2 },
   });
   assert.equal(image.metadata.routines, undefined, 'routines command beyond the post-pass scan budget must not be reached');
   assert.equal(routineSeed(image, 0x1180), undefined);

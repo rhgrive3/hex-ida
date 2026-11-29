@@ -58,7 +58,7 @@ function disassemble(elfPath, symbol, tool) {
     rows.push({
       address: BigInt(`0x${match[1]}`),
       mnemonic: match[2],
-      opStr: match[3].replace(/\s*\/\/.*$/, '').trim(),
+      opStr: match[3].replace(/\s*\/\/.*$/, '').replace(/\s*<[^>]*>\s*$/, '').trim(),
     });
   }
   return rows.length ? rows : null;

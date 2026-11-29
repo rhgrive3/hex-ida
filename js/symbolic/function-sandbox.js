@@ -210,7 +210,7 @@ export class FunctionSandbox {
     const objectBase = o.objectBase != null ? asConcreteAddress(o.objectBase, 'objectBase') : this.objectBase;
     this.objectBase = objectBase;
     const args = (o.args || []).map((v, i) => (
-      i === 0 && v == null && o.objectAsArg0 !== false ? objectBase : asConcrete(v, 'args')
+      i === 0 && v === undefined && o.objectAsArg0 !== false ? objectBase : asConcrete(v, 'args')
     ));
     if (o.objectAsArg0 !== false && args.length === 0) args.push(objectBase);
     const firstSetupHeapOverride = this._setupCount === 0 && this.emulator.heap !== this._initialHeapBase ? this.emulator.heap : null;

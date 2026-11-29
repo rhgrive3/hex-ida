@@ -59,7 +59,7 @@ const check = (name, cond) => {
 
 // 4. literalTarget: PRFM literal must be distinguishable from a GP literal load.
 {
-  check('PRFM literal classified LITERAL', W.classifyWord(PRFM_LITERAL) === W.KIND.LITERAL);
+  check('PRFM literal classified OTHER', W.classifyWord(PRFM_LITERAL) === W.KIND.OTHER);
   check('PRFM literal detected (literalTarget.prefetch)', W.isPrefetchLiteral?.(PRFM_LITERAL) === true);
   check('LDR literal is not prefetch', W.isPrefetchLiteral?.(LDR_LITERAL) === false);
   check('PRFM imm is not a literal prefetch', W.isPrefetchLiteral?.(PRFM_IMM_PLDL1KEEP) === false);

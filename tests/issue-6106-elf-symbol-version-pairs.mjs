@@ -10,7 +10,7 @@ const DT_VERNEEDNUM = 0x6fffffffn;
 class Reader {
   constructor() { this.length = 0x100; }
   u16(offset) {
-    if (offset === 0x20 || offset === 0x40) return 1; // current record revision
+    if (offset === 0x20 || offset === 0x40 || offset === 0x42) return 1; // current record revision & vn_cnt=1
     return 2;
   }
   u32(offset) {

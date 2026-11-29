@@ -127,7 +127,7 @@ export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
         completeness: 'complete',
         metadata: { mnemonic: `${bundle.mnemonic}:shift-count-mask` },
       });
-      const clearShiftUnknown = node.unknown?.reason === 'managed-shift-count-unnormalized' || node.unknown?.reason === 'managed-shift-count-out-of-range';
+      const clearShiftUnknown = false;
       insertedByShift.set(node.id, {
         before: [constNode, maskNode],
         replacement: {

@@ -258,10 +258,7 @@ export function createPhase7AliasSolver({ ir, cfg, ssa, options = {} } = {}) {
 
     const run = pointsTo();
     const roots = nonEscapingRoots();
-    let a2Status = mergeAnalysisStatus(status, run.status);
-    if (!options.nonEscapingRoots && escapeRun?.status) {
-      a2Status = mergeAnalysisStatus(a2Status, escapeRun.status);
-    }
+    const a2Status = mergeAnalysisStatus(status, run.status);
     const a2 = pointsToAlias(leftSet, rightSet, {
       status: a2Status,
       widthBitsLeft: leftAccess.widthBits,

@@ -19,6 +19,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(clean.crate, 'foo');
 
   const candidateFail = new RustMetadataProvider({
+    binaryIdentity: 'rust-test-binary',
     symbols: [
       { name: '_RC3foo', address: 0x1000n },
       { name: '_R?', address: 0x2000n },

@@ -249,7 +249,7 @@ test('faithful CFG fallback retains only final call/return emissions from the ac
   const seed = decompileSemantic(model, { ir });
   assert.equal(seed.coverage.mode, 'linear');
   const history = readSemanticStatementRenderHistory(seed);
-  assert.equal(history.records.length, 3);
+  assert.equal(history.records.filter(r => ['render-initial-call', 'render-initial-return'].includes(r.rule)).length, 3);
   assert.deepEqual(history.reasons, []);
   const map = buildRenderProvenance({ result:seed, snapshotId:'statement' });
   assert.equal(records(map).length, 3);

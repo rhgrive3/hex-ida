@@ -172,7 +172,7 @@ test('#7706 SZARRAY element type identity is retained in call results', () => {
 test('#7706 ARRAY shape identity is retained in call results', () => {
   // static int32[rank 2, lower bound 1 per dim] f() — ArrayShape: rank=2,
   // 0 sizes, 2 lower bounds (compressed 1 each).
-  const shaped = project(Uint8Array.from([0x00, 0x00, 0x14, 0x08, 0x02, 0x00, 0x02, 0x01, 0x01]));
+  const shaped = project(Uint8Array.from([0x00, 0x00, 0x14, 0x08, 0x02, 0x00, 0x02, 0x02, 0x02]));
   assert.deepEqual(shaped.producedValues, [{
     id: 'call-result',
     stackType: 'object-ref',

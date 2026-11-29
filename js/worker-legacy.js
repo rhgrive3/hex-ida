@@ -2099,11 +2099,11 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   if (callsCapped) truncationReasons.push('call-edge-memory-budget');
   if (refsCapped) truncationReasons.push('reference-memory-budget');
   if (kinds.length < words) truncationReasons.push('kind-stat-budget');
-  const outCallFrom = nCalls === callFrom.length ? callFrom : callFrom.slice(0, nCalls);
-  const outCallTo = nCalls === callTo.length ? callTo : callTo.slice(0, nCalls);
-  const outRefFrom = nRefs === refFrom.length ? refFrom : refFrom.slice(0, nRefs);
-  const outRefTo = nRefs === refTo.length ? refTo : refTo.slice(0, nRefs);
-  const outRefKind = nRefs === refKind.length ? refKind : refKind.slice(0, nRefs);
+  const outCallFrom = nCalls === callFrom.length ? callFrom : callFrom.subarray(0, nCalls);
+  const outCallTo = nCalls === callTo.length ? callTo : callTo.subarray(0, nCalls);
+  const outRefFrom = nRefs === refFrom.length ? refFrom : refFrom.subarray(0, nRefs);
+  const outRefTo = nRefs === refTo.length ? refTo : refTo.subarray(0, nRefs);
+  const outRefKind = nRefs === refKind.length ? refKind : refKind.subarray(0, nRefs);
   const outKinds = kinds.length <= words ? kinds : kinds.slice(0, words);
   const result = {
     regionId,

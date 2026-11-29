@@ -200,5 +200,5 @@ test('#4206 DW_FORM_indirect cannot disguise a supplementary reference as a curr
   assert.equal(result.parsed.dies.has(localBaseOffset), true);
   assert.equal(record.descriptor.claim.name, 'unknown');
   assert.equal(record.descriptor.complete, false);
-  assert.ok(result.diagnostics.some((message) => message.includes('unsupported form 0x16')));
+  assert.ok(result.diagnostics.some((message) => /unsupported form 0x(?:16|1c|24)/.test(message)));
 });

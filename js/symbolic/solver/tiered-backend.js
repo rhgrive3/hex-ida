@@ -221,7 +221,6 @@ function providerEligible(provider, route, role, limits) {
   const bvWidthCaps = [
     cap.maxBvWidth,
     limits?.maxBvWidth,
-    ...(role === 'narrow' ? [limits?.exhaustiveMaxBvWidth] : []),
   ].filter((value) => value != null);
   const effectiveMaxBvWidth = bvWidthCaps.length ? Math.min(...bvWidthCaps) : cap.maxBvWidth;
   if (route.analysis.maxBvWidth > effectiveMaxBvWidth) return false;
@@ -239,14 +238,15 @@ function providerEligible(provider, route, role, limits) {
     : cap.maxExprDepth;
   if (effectiveMaxExprDepth != null && route.analysis.maxDepth > effectiveMaxExprDepth) return false;
   if (role === 'narrow') {
-    const assignmentCaps = [
-      cap.maxAssignments,
-      limits?.exhaustiveMaxAssignments,
-      limits?.maxAssignments,
-    ].filter((value) => value != null);
-    const effectiveMaxAssignments = assignmentCaps.length ? Math.min(...assignmentCaps) : null;
-    if (effectiveMaxAssignments != null && route.exhaustiveDomainSize &&
-        BigInt(route.exhaustiveDomainSize) > BigInt(effectiveMaxAssignments)) return false;
+    if (cap.maxAssignments != null) {
+      const assignmentCaps = [
+        cap.maxAssignments,
+        limits?.exhaustiveMaxAssignments,
+        limits?.maxAssignments,
+      ].filter((value) => value != null);
+      const effectiveMaxAssignments = Math.min(...assignmentCaps);
+      if (route.exhaustiveDomainSize && BigInt(route.exhaustiveDomainSize) > BigInt(effectiveMaxAssignments)) return false;
+    }
   }
   return true;
 }
@@ -412,7 +412,7 @@ class TieredSolverSession extends SolverSession {
           throwIfAborted() {
             if (!childController.signal.aborted && isCancelledNow()) onParentAbort();
             if (typeof childController.signal.throwIfAborted === 'function') childController.signal.throwIfAborted();
-            else if (childController.signal.aborted) throw childController.signal.reason || new Error('Aborted');
+            else if (childController.signal.aborted) throw childController.signal.reason ?? new Error('Aborted');
           },
           addEventListener(type, listener, opts) { return childController.signal.addEventListener(type, listener, opts); },
           removeEventListener(type, listener, opts) { return childController.signal.removeEventListener(type, listener, opts); },
@@ -453,9 +453,7 @@ class TieredSolverSession extends SolverSession {
           );
           const childLimits = {
             ...limits,
-            maxBvWidth: role === 'narrow'
-              ? Math.min(limits.exhaustiveMaxBvWidth, limits.maxBvWidth, cap.maxBvWidth)
-              : Math.min(limits.maxBvWidth, cap.maxBvWidth),
+            maxBvWidth: Math.min(limits.maxBvWidth, cap.maxBvWidth),
             maxConstraints: Math.min(limits.maxConstraints, cap.maxConstraints ?? limits.maxConstraints),
             maxExprNodes: Math.min(limits.maxExprNodes, cap.maxExprNodes ?? limits.maxExprNodes),
             maxExprDepth: Math.min(limits.maxExprDepth, cap.maxExprDepth ?? limits.maxExprDepth),

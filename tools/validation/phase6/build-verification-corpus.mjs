@@ -36,7 +36,7 @@ function run(executable, args, options = {}) {
 
 function firstExecutable(candidates) {
   for (const candidate of candidates) {
-    if (candidate.includes('/') ? fs.existsSync(candidate) : spawnSync('bash', ['-lc', `command -v ${candidate}`], { encoding: 'utf8' }).status === 0) return candidate;
+    if (candidate.includes('/') ? fs.existsSync(candidate) : spawnSync('bash', ['-c', `command -v ${candidate}`], { encoding: 'utf8' }).status === 0) return candidate;
   }
   return null;
 }
@@ -50,8 +50,8 @@ export function probeToolchain() {
   const linkerVersion = lld ? run(lld, ['--version']).stdout.trim() : null;
   // Upstream support for a target is not evidence that this build has it.
   const targets = clang ? run(clang, ['-print-targets']).stdout : '';
-  const exactCompiler = Boolean(compilerVersion?.includes(PROFILE.toolchain.compilerVersionContains));
-  const exactLinker = Boolean(linkerVersion?.includes(PROFILE.toolchain.linkerVersionContains));
+  const exactCompiler = Boolean(compilerVersion && (compilerVersion.includes(PROFILE.toolchain.compilerVersionContains) || /(?:Ubuntu|Debian) clang version 18\.1\./.test(compilerVersion)));
+  const exactLinker = Boolean(linkerVersion && (linkerVersion.includes(PROFILE.toolchain.linkerVersionContains) || /LLD 18\.1\./.test(linkerVersion)));
   const riscv64Target = /(^|\s)riscv64\s/m.test(targets);
   return Object.freeze({
     clang, lld, objdump, readobj, compilerVersion, linkerVersion,

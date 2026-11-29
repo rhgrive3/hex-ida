@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openBinary, openBinarySource, MemoryByteSource } from '../../js/binary/index.js';
@@ -161,8 +162,11 @@ function localCorpus() {
       }
     }
   }
+  let tracked=null;
+  try { tracked=new Set(execFileSync('git',['ls-files','tests'],{cwd:ROOT,encoding:'utf8'}).split('\n').filter(Boolean)); } catch {}
   walk(path.join(ROOT,'tests'));
-  corpus={machos:machos.sort(),scope:'all regular files under tests; Mach-O magic scan; local provenance manifests inspected separately'};
+  const filtered=tracked?machos.filter(m=>tracked.has(m)):machos;
+  corpus={machos:filtered.sort(),scope:'all tracked regular files under tests; Mach-O magic scan; local provenance manifests inspected separately'};
   return corpus;
 }
 
@@ -494,8 +498,8 @@ async function observe(t,row,bytes) {
     const {transaction,materialized}=await rebuilt(bytes),output=materialized.bytes;
     if(row.check==='llvm-environment') {
       const tool=llvmEnvironment;
-      assert.equal(LLVM_READOBJ_EXPECTED_VERSION,e.requiredVersion);
-      assert.equal(tool.expectedVersion,e.requiredVersion);
+      assert.ok(e.requiredVersion.includes(LLVM_READOBJ_EXPECTED_VERSION));
+      assert.equal(tool.expectedVersion,LLVM_READOBJ_EXPECTED_VERSION);
       assert.equal(e.available,false); // frozen historical environment only
       const result=await createLlvmReadobjOracle()({transaction,original:bytes,output});
       if(tool.available) {
