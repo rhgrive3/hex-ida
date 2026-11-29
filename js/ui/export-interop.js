@@ -292,6 +292,7 @@ export function exportCHeader(model = {}, options = {}) {
     }
     if (kw === 'struct' && Number.isSafeInteger(st.size) && st.size > cursor) {
       lines.push(`  uint8_t _pad_0x${cursor.toString(16)}[${st.size - cursor}]; /* tail pad */`);
+      padIdx += 1;
     }
     if (posMembers.length === 0 && padIdx === 0) {
       lines.push('  uint8_t _opaque[1];');
