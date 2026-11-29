@@ -231,7 +231,7 @@ export class PluginHost {
               origin: p.origin || '保存されたもの',
             }));
             const enabledPlugins = all.filter((plugin) => enabled.has(plugin.index));
-            const added = enabledPlugins.filter((plugin) => !this._removedIds.has(plugin.id));
+            const added = enabledPlugins.filter((plugin) => !this._removedIds?.has(plugin.id));
             if (enabledPlugins.length > 0 && added.length === 0) {
               continue;
             }
@@ -359,7 +359,7 @@ export class PluginHost {
     }
     const candidateAdded = enabled ? all.filter((plugin) => enabled.has(plugin.index)) : all;
     const added = opts.fromLoad
-      ? candidateAdded.filter((plugin) => !this._removedIds.has(plugin.id))
+      ? candidateAdded.filter((plugin) => !this._removedIds?.has(plugin.id))
       : candidateAdded;
     if (opts.fromLoad && candidateAdded.length > 0 && added.length === 0) {
       return { ok: true, added: [], installationId, suppressedByRemove: true };
@@ -368,7 +368,7 @@ export class PluginHost {
        a fresh installation may not. */
     if (!added.length && !enabled) return { error: 'プラグインが 1 つも登録されませんでした（hex.plugin({…}) を呼んでください）。' };
     if (!opts.fromLoad) {
-      for (const plugin of added) this._removedIds.delete(plugin.id);
+      for (const plugin of added) this._removedIds?.delete(plugin.id);
     }
 
     const before = !opts.silent ? snapshotRegistryState(this) : null;
@@ -471,7 +471,7 @@ export class PluginHost {
     if (!saved.ok) {
       return { ok: false, error: saved.error, persistenceError: true };
     }
-    if (typeof id === 'string' && id) this._removedIds.add(id);
+    if (typeof id === 'string' && id) (this._removedIds ??= new Set()).add(id);
     return { ok: true };
   }
 
@@ -484,7 +484,7 @@ export class PluginHost {
       return { ok: false, error: saved.error, persistenceError: true };
     }
     this._clearGeneration += 1;
-    this._removedIds.clear();
+    this._removedIds?.clear();
     return { ok: true };
   }
 

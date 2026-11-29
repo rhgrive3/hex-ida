@@ -461,6 +461,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     virtualTree: null,
     semanticNames: null,
     classFields: null,
+    textVa: null,
   };
 
   const archLower = String(arch || '').toLowerCase();
@@ -727,6 +728,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
 
   const fnSource = o.functions ?? o.symbols ?? o.program ?? null;
   const xrefTextVa = toBigIntOrNull(o.textVa) ?? toBigIntOrNull(o.baseVa) ?? textLo;
+  out.textVa = xrefTextVa ?? null;
   const derivedTextHi = textHi ?? (
     xrefTextVa != null && o.codeBytes instanceof Uint8Array && o.codeBytes.length > 0
       ? xrefTextVa + BigInt(o.codeBytes.length)

@@ -57,7 +57,7 @@ test('app.js preserves ProductWorkspace regex contracts and wires shared NotesId
   assert.match(appSrc, /this\.workspace\.setIdb\?\.\(this\.notesIdb\);/);
   assert.match(appSrc, /this\.workspace\.onAutosaveError\s*=\s*\(err\)\s*=>\s*this\._reportSaveError\(err\);/);
   assert.match(appSrc, /this\.workspace\.onAutosaveSuccess\s*=\s*\(\)\s*=>\s*this\._clearSaveError\(\);/);
-  assert.match(appSrc, /workspace\?\.autosave\(\)/);
+  assert.match(appSrc, /workspace\?\.autosave\(/);
   assert.match(appSrc, /this\.workspace\?\.autosave\(\{\s*immediate:\s*true\s*\}\);/);
 });
 

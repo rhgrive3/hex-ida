@@ -6,7 +6,7 @@
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
-const SCRATCH_BUDGET_BYTES = 2_200_000;
+const SCRATCH_BUDGET_BYTES = 1_500_000; // stay inside 1.5 MiB (1,572,864 B) static WASM scratch arena; route larger graphs to memory.grow
 const DEFAULT_MAX_DYNAMIC_WASM_BYTES = 64 * 1024 * 1024;
 const HARD_MAX_DYNAMIC_WASM_BYTES = 128 * 1024 * 1024;
 const WASM_PAGE_BYTES = 65536;
