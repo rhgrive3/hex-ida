@@ -1,10 +1,11 @@
 name: HumanEval-Decompile re-executability (WASM decompiler)
 
 # Exact-SHA, on-demand measurement (EP-012). Builds every frozen
-# HumanEval-Decompile C task for AArch64 at O0-O3, decompiles func0 through
-# the shipped product path, recompiles the raw and Clean View outputs with the
-# test driver, and runs them under qemu-aarch64. Also runs the published-IDA
-# x86-64 reference lane. Summaries are validated before upload (EP-015).
+# HumanEval-Decompile C task for AArch64 at O0-O3 across 10 parallel shards,
+# decompiles func0 through the shipped product path, recompiles the raw and
+# Clean View outputs with the test driver, and runs them under qemu-aarch64.
+# Also runs the published-IDA x86-64 reference lane in parallel.
+# Summaries are merged and validated before upload (EP-015).
 
 on:
   workflow_dispatch:
@@ -21,9 +22,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  reexec:
+  reexec-shard:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - name: Validate SHA input format
         shell: bash
@@ -48,12 +53,90 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
-      - name: Unit tests
-        run: npm run benchmark:reexec:test
-      - name: WASM decompiler lane
-        run: node tools/validation/reexec/run.mjs --out "$RUNNER_TEMP/reexec" --jobs 4
+      - name: WASM decompiler lane (shard ${{ matrix.shard }}/10)
+        run: node tools/validation/reexec/run.mjs --out "$RUNNER_TEMP/reexec" --jobs 4 --shard "${{ matrix.shard }}/10"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: humaneval-reexec-shard-${{ matrix.shard }}-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec/cases
+          if-no-files-found: error
+          retention-days: 1
+
+  reexec-ida:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate SHA input format
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
       - name: Published IDA reference lane
         run: node tools/validation/reexec/run-ida.mjs --out "$RUNNER_TEMP/reexec-ida" --jobs 4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: humaneval-reexec-ida-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec-ida/summary.json
+          if-no-files-found: error
+          retention-days: 1
+
+  reexec:
+    needs: [reexec-shard, reexec-ida]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Validate SHA input format
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install AArch64 toolchain for provenance metadata
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Unit tests
+        run: npm run benchmark:reexec:test
+      - name: Download all 10 shard receipts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: humaneval-reexec-shard-*-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec/cases
+          merge-multiple: true
+      - name: Download IDA reference summary
+        uses: actions/download-artifact@v8
+        with:
+          name: humaneval-reexec-ida-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec-ida
+      - name: Merge 10 shards into summary.json
+        run: node tools/validation/reexec/run.mjs --out "$RUNNER_TEMP/reexec" --merge
       - name: Validate summaries
         run: |
           node -e '

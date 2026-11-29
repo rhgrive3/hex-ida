@@ -732,6 +732,54 @@ const WASM_GENERAL_LIBC_SPECS = {
   __ctype_b_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_b_loc()', regs: ['x0'], needUintptr: true },
   __ctype_tolower_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_tolower_loc()', regs: ['x0'], needUintptr: true },
   __ctype_toupper_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_toupper_loc()', regs: ['x0'], needUintptr: true },
+  __strcpy_chk: { hdr: '<string.h>', proto: 'extern char *__strcpy_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strcpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  __stpcpy_chk: { hdr: '<string.h>', proto: 'extern char *__stpcpy_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__stpcpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  __strncpy_chk: { hdr: '<string.h>', proto: 'extern char *__strncpy_chk(char *, const char *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strncpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __strcat_chk: { hdr: '<string.h>', proto: 'extern char *__strcat_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strcat_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  __strncat_chk: { hdr: '<string.h>', proto: 'extern char *__strncat_chk(char *, const char *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strncat_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __memcpy_chk: { hdr: '<string.h>', proto: 'extern void *__memcpy_chk(void *, const void *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__memcpy_chk((void *)(uintptr_t)x0, (const void *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __memmove_chk: { hdr: '<string.h>', proto: 'extern void *__memmove_chk(void *, const void *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__memmove_chk((void *)(uintptr_t)x0, (const void *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __memset_chk: { hdr: '<string.h>', proto: 'extern void *__memset_chk(void *, int, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__memset_chk((void *)(uintptr_t)x0, (int)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
+  __sprintf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __sprintf_chk(char *, int, size_t, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__sprintf_chk((char *)(uintptr_t)x0, (int)x1, (size_t)x2, (const char *)(uintptr_t)x3)',
+    regs: ['x0', 'x1', 'x2', 'x3'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 3, kind: 'printf', fn: '__sprintf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(char *)(uintptr_t)x0, (int)x1, (size_t)x2, (const char *)(uintptr_t)x3', fixedRegs: ['x0', 'x1', 'x2', 'x3'] },
+  },
+  __snprintf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __snprintf_chk(char *, size_t, int, size_t, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__snprintf_chk((char *)(uintptr_t)x0, (size_t)x1, (int)x2, (size_t)x3, (const char *)(uintptr_t)x4)',
+    regs: ['x0', 'x1', 'x2', 'x3', 'x4'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 4, kind: 'printf', fn: '__snprintf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(char *)(uintptr_t)x0, (size_t)x1, (int)x2, (size_t)x3, (const char *)(uintptr_t)x4', fixedRegs: ['x0', 'x1', 'x2', 'x3', 'x4'] },
+  },
+  __printf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __printf_chk(int, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__printf_chk((int)x0, (const char *)(uintptr_t)x1)',
+    regs: ['x0', 'x1'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 1, kind: 'printf', fn: '__printf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(int)x0, (const char *)(uintptr_t)x1', fixedRegs: ['x0', 'x1'] },
+  },
+  __fprintf_chk: {
+    hdr: '<stdio.h>',
+    proto: 'extern int __fprintf_chk(FILE *, int, const char *, ...);',
+    ret: 'x0',
+    call: '(uint64)(int64_t)__fprintf_chk((FILE *)(uintptr_t)x0, (int)x1, (const char *)(uintptr_t)x2)',
+    regs: ['x0', 'x1', 'x2'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 2, kind: 'printf', fn: '__fprintf_chk', retCast: '(uint64)(int64_t)', fixedPrefix: '(FILE *)(uintptr_t)x0, (int)x1, (const char *)(uintptr_t)x2', fixedRegs: ['x0', 'x1', 'x2'] },
+  },
   pow: { hdr: '<math.h>', ret: 'd0', call: 'pow(d0, d1)', regs: ['d0', 'd1'] },
   sqrt: { hdr: '<math.h>', ret: 'd0', call: 'sqrt(d0)', regs: ['d0'] },
   sqrtf: { hdr: '<math.h>', ret: 'd0', call: '(double)sqrtf((float)d0)', regs: ['d0'] },
@@ -2602,7 +2650,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
           let foundCaller = false;
           for (let li = 0; li < outLines.length; li += 1) {
             if (!outLines[li].includes(bareNeedle)) continue;
-            const inferred = inferCallerDefinedArgRegs(outLines, li);
+            const inferred = inferCallerDefinedArgRegs(outLines, li, bareNeedle);
             if (inferred.found) {
               foundCaller = true;
               if (inferred.intCount > bestInt) bestInt = inferred.intCount;
