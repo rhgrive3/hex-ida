@@ -129,6 +129,8 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/decompiler/stack_web.cpp',
   'cpp/src/decompiler/asm_island.cpp',
   'cpp/src/decompiler/typed_emit_ctx.cpp',
+  'cpp/src/decompiler/user_context.cpp',
+  'cpp/src/decompiler/user_context_apply.cpp',
   'cpp/src/cfg/cff_unflatten.cpp',
   'cpp/src/decompiler/mba_simplifier.cpp',
   'cpp/src/analysis/mini_arm64_emu.cpp',

@@ -28,6 +28,7 @@ export {
 export const HEX_OK = 0;
 const HEX_ERR_OOM = 2;
 export const HEX_EMIT_FLAG_JS_PARITY = 1;
+export const HEX_EMIT_FLAG_SWIFT_ABI = 16;
 
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const SIZEOF_HEX_IMAGE_INFO = 72;
@@ -1813,9 +1814,9 @@ function resolveObjcIvarGlobals(text, symbolFor) {
   return out;
 }
 
-const OUTER_FN_SIG_LINE_RE = /^([A-Za-z_][A-Za-z0-9_\s*]*?)\s+([A-Za-z_][A-Za-z0-9_]*|[-+]\[[^\]]+\])\(([^)]*)\)$/;
+const OUTER_FN_SIG_LINE_RE = /^([A-Za-z_][A-Za-z0-9_\s*]*?)\s+([A-Za-z_][A-Za-z0-9_]*|[-+]\[[^\]]+\])\(([^)]*)\)((?:\s*\/\/.*)?)$/;
 
-function formatGeneralObjcOutput(text, rawName) {
+function formatGeneralObjcOutput(text, rawName, preserveCustomName = false) {
   if (!rawName || (!rawName.startsWith('-[') && !rawName.startsWith('+['))) return text;
   const lines = text.split('\n');
   let sigIdx = -1;
@@ -1829,7 +1830,9 @@ function formatGeneralObjcOutput(text, rawName) {
   const sigMatch = lines[sigIdx].match(OUTER_FN_SIG_LINE_RE);
   if (!sigMatch) return text;
   const retType = sigMatch[1].trim();
+  const existingName = sigMatch[2].trim();
   const existingParams = sigMatch[3].trim();
+  const trailingComment = sigMatch[4] || '';
   if (existingParams.startsWith('id self, SEL _cmd')) return text;
 
   const extraParams = [];
@@ -1840,18 +1843,98 @@ function formatGeneralObjcOutput(text, rawName) {
     }
   }
   const objcParams = ['id self', 'SEL _cmd', ...extraParams].join(', ');
-  lines[sigIdx] = `${retType} ${rawName}(${objcParams})`;
+  const outName = preserveCustomName ? existingName : rawName;
+  lines[sigIdx] = `${retType} ${outName}(${objcParams})${trailingComment}`;
 
-  for (let i = sigIdx + 2; i < lines.length; i += 1) {
-    let ln = lines[i];
-    if (/^\s*uint64\s+x0\s*=\s*a1;\s*$/.test(ln)) {
-      ln = ln.replace(/\ba1\b/, '(uint64)(uintptr_t)self');
-    } else if (/^\s*uint64\s+x1\s*=\s*a2;\s*$/.test(ln)) {
-      ln = ln.replace(/\ba2\b/, '(uint64)(uintptr_t)_cmd');
-    } else if (/\ba1\b/.test(ln) || /\ba2\b/.test(ln)) {
-      ln = ln.replace(/\ba1\b/g, 'self').replace(/\ba2\b/g, '_cmd');
+  let inBlockComment = false;
+  const isIdentChar = (c) => /[A-Za-z0-9_$]/.test(c);
+  const splitLineComment = (ln) => {
+    let j = 0;
+    let blk = inBlockComment;
+    while (j < ln.length) {
+      const ch = ln[j];
+      if (blk) {
+        if (ch === '*' && ln[j + 1] === '/') { blk = false; j += 2; continue; }
+        j += 1;
+        continue;
+      }
+      if (ch === '/' && ln[j + 1] === '*') { blk = true; j += 2; continue; }
+      if (ch === '/' && ln[j + 1] === '/') {
+        return [ln.slice(0, j), ln.slice(j)];
+      }
+      if (ch === '"' || ch === "'") {
+        const q = ch;
+        j += 1;
+        while (j < ln.length) {
+          if (ln[j] === '\\' && j + 1 < ln.length) { j += 2; continue; }
+          if (ln[j] === q) { j += 1; break; }
+          j += 1;
+        }
+        continue;
+      }
+      j += 1;
     }
-    lines[i] = ln;
+    return [ln, ''];
+  };
+  const replaceObjcArgIdents = (code) => {
+    let out = '';
+    let j = 0;
+    while (j < code.length) {
+      const ch = code[j];
+      if (inBlockComment) {
+        const end = code.indexOf('*/', j);
+        if (end < 0) {
+          out += code.slice(j);
+          return out;
+        }
+        out += code.slice(j, end + 2);
+        j = end + 2;
+        inBlockComment = false;
+        continue;
+      }
+      if (ch === '/' && code[j + 1] === '*') {
+        inBlockComment = true;
+        out += '/*';
+        j += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const q = ch;
+        let k = j + 1;
+        while (k < code.length) {
+          if (code[k] === '\\' && k + 1 < code.length) { k += 2; continue; }
+          if (code[k] === q) { k += 1; break; }
+          k += 1;
+        }
+        out += code.slice(j, k);
+        j = k;
+        continue;
+      }
+      if (ch === 'a' && (code[j + 1] === '1' || code[j + 1] === '2')) {
+        const prev = j > 0 ? code[j - 1] : '';
+        const next = j + 2 < code.length ? code[j + 2] : '';
+        if (!isIdentChar(prev) && !isIdentChar(next)) {
+          out += code[j + 1] === '1' ? 'self' : '_cmd';
+          j += 2;
+          continue;
+        }
+      }
+      out += ch;
+      j += 1;
+    }
+    return out;
+  };
+  for (let i = sigIdx + 2; i < lines.length; i += 1) {
+    const [codePart, commentSuffix] = splitLineComment(lines[i]);
+    let nextCode;
+    if (!inBlockComment && /^\s*uint64\s+x0\s*=\s*a1;\s*$/.test(codePart)) {
+      nextCode = codePart.replace(/\ba1\b/, '(uint64)(uintptr_t)self');
+    } else if (!inBlockComment && /^\s*uint64\s+x1\s*=\s*a2;\s*$/.test(codePart)) {
+      nextCode = codePart.replace(/\ba2\b/, '(uint64)(uintptr_t)_cmd');
+    } else {
+      nextCode = replaceObjcArgIdents(codePart);
+    }
+    lines[i] = `${nextCode}${commentSuffix}`;
   }
 
   const preludeAdds = [];
@@ -2129,7 +2212,7 @@ function applyFunctionPrototypeToC(text, proto) {
   const paramListStr = paramEntries.length > 0
     ? paramEntries.map((p) => (p.decl ? p.decl : `${p.type} ${p.name}`)).join(', ')
     : 'void';
-  lines[sigIdx] = `${retType} ${fnName}(${paramListStr})`;
+  lines[sigIdx] = `${retType} ${fnName}(${paramListStr})${sigMatch[4] || ''}`;
 
   let needsUintptr = false;
   if (closeIdx > sigIdx + 1) {
@@ -2235,7 +2318,7 @@ function applyFunctionPrototypeToC(text, proto) {
   return lines.join('\n');
 }
 
-function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '' } = {}) {
+function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
   const isObjcContext = (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')))
     || text.includes('typedef void * SEL;');
   let preText = text;
@@ -2246,7 +2329,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
   if (!isGeneral) {
     let earlyOut = preText;
     if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
-      earlyOut = formatGeneralObjcOutput(earlyOut, rawName);
+      earlyOut = formatGeneralObjcOutput(earlyOut, rawName, preserveCustomObjcName);
     }
     if (functionPrototype) {
       earlyOut = applyFunctionPrototypeToC(earlyOut, functionPrototype);
@@ -2269,7 +2352,10 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
         }
       }
       if (missingTds.length > 0) {
-        earlyOut = `/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n${missingTds.join('\n')}\n${earlyOut}`;
+        const banner = earlyOut.includes('/* hex: fixed-width integer types')
+          ? ''
+          : '/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n';
+        earlyOut = `${banner}${missingTds.join('\n')}\n${earlyOut}`;
       }
     }
     if (earlyOut === text) {
@@ -2765,21 +2851,49 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     changed = true;
   }
 
-  if (!changed) return { text, addedLines: 0, bodyAddedLines: 0, rawSigLine: -1, outerSigLine: -1, hasUnprovenCallArgs };
+  if (!changed) {
+    let earlyOut = out;
+    if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
+      earlyOut = formatGeneralObjcOutput(earlyOut, rawName, preserveCustomObjcName);
+      earlyOut = resolveObjcIvarGlobals(earlyOut, symbolFor);
+    }
+    if (functionPrototype) {
+      earlyOut = applyFunctionPrototypeToC(earlyOut, functionPrototype);
+    }
+    if (earlyOut === text) {
+      return { text, addedLines: 0, bodyAddedLines: 0, rawSigLine: -1, outerSigLine: -1, hasUnprovenCallArgs };
+    }
+    const rawLinesArr = text.split('\n');
+    const finalLinesArr = earlyOut.split('\n');
+    const findSig = (arr) => {
+      for (let i = 0; i < arr.length - 1; i += 1) {
+        if (arr[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(arr[i])) return i;
+      }
+      return -1;
+    };
+    const rawSigLine = findSig(rawLinesArr);
+    const finalSigLine = findSig(finalLinesArr);
+    const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : Math.max(0, finalLinesArr.length - rawLinesArr.length);
+    const bodyAdded = Math.max(0, (finalLinesArr.length - Math.max(0, finalSigLine)) - (rawLinesArr.length - Math.max(0, rawSigLine)));
+    return { text: earlyOut, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, outerSigLine: finalSigLine, hasUnprovenCallArgs };
+  }
 
   // Inject any missing local reg declarations inside function body `{`
+  const isLocalVarDeclared = (code, regName) =>
+    new RegExp(`(?:^|\\n)[ \\t]+(?!(?:return|goto|case|else|do|sizeof)\\b)(?:[A-Za-z_][A-Za-z0-9_:* \\t]*?)\\b${regName}\\b\\s*(?:=|;|,|\\[)`).test(code);
   const missingLocals = [];
   for (const r of extraRegs) {
     if (r.startsWith('x')) {
-      if (!new RegExp(`\\buint64 ${r}\\b`).test(out)) { const rIdx = Number(r.slice(1)); const hasParam = Number.isInteger(rIdx) && out.includes(`uint64 a${rIdx + 1}`); missingLocals.push(`    uint64 ${r} = ${hasParam ? `a${rIdx + 1}` : '0'};`); }
+      if (!isLocalVarDeclared(out, r)) { const rIdx = Number(r.slice(1)); const hasParam = Number.isInteger(rIdx) && out.includes(`uint64 a${rIdx + 1}`); missingLocals.push(`    uint64 ${r} = ${hasParam ? `a${rIdx + 1}` : '0'};`); }
     } else if (r.startsWith('d')) {
-      if (!new RegExp(`\\bdouble ${r}\\b`).test(out)) missingLocals.push(`    double ${r} = 0.0;`);
+      if (!isLocalVarDeclared(out, r)) missingLocals.push(`    double ${r} = 0.0;`);
     }
   }
   if (missingLocals.length > 0) {
-    const braceIdx = out.indexOf(')\n{\n');
-    if (braceIdx >= 0) {
-      out = out.slice(0, braceIdx + 4) + missingLocals.join('\n') + '\n' + out.slice(braceIdx + 4);
+    const braceM = /\)(?:\s*\/\/[^\n]*)?\n\{\n/.exec(out);
+    if (braceM) {
+      const insertAt = braceM.index + braceM[0].length;
+      out = out.slice(0, insertAt) + missingLocals.join('\n') + '\n' + out.slice(insertAt);
     }
   }
 
@@ -2858,13 +2972,13 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
         const hMissingLocals = [];
         for (const r of neededHelperRegs) {
           if (r.startsWith('x')) {
-            if (!new RegExp(`\\buint64 ${r}\\b`).test(body)) {
+            if (!isLocalVarDeclared(body, r)) {
               const rIdx = Number(r.slice(1));
               const hasParam = Number.isInteger(rIdx) && body.includes(`uint64 a${rIdx + 1}`);
               hMissingLocals.push(`    uint64 ${r} = ${hasParam ? `a${rIdx + 1}` : '0'};`);
             }
           } else if (r.startsWith('d')) {
-            if (!new RegExp(`\\bdouble ${r}\\b`).test(body)) {
+            if (!isLocalVarDeclared(body, r)) {
               hMissingLocals.push(`    double ${r} = 0.0;`);
             }
           }
@@ -2891,20 +3005,20 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     if (hBlock.includes('uint128') && !out.includes('typedef unsigned __int128 uint128;')) {
       hBlock = `typedef unsigned __int128 uint128;\n${hBlock}`;
     }
-    const fnSigIdx = out.search(/^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)\n\{/m);
+    const fnSigIdx = out.search(/^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)(?:\s*\/\/[^\n]*)?\n\{/m);
     if (fnSigIdx >= 0) {
       out = out.slice(0, fnSigIdx) + hBlock + out.slice(fnSigIdx);
     }
   }
   let finalText = prefix + out;
   if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
-    finalText = formatGeneralObjcOutput(finalText, rawName);
+    finalText = formatGeneralObjcOutput(finalText, rawName, preserveCustomObjcName);
     finalText = resolveObjcIvarGlobals(finalText, symbolFor);
   }
   if (functionPrototype) {
     finalText = applyFunctionPrototypeToC(finalText, functionPrototype);
   }
-  const outerSigRe = /^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)$/;
+  const outerSigRe = /^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)(?:\s*\/\/.*)?$/;
   const rawLinesArr = text.split('\n');
   const finalLinesArr = finalText.split('\n');
   const rawSigLine = rawLinesArr.findIndex((l) => outerSigRe.test(l) || OUTER_FN_SIG_LINE_RE.test(l));
@@ -2914,7 +3028,400 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
   return { text: finalText, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, outerSigLine: finalSigLine, hasUnprovenCallArgs };
 }
 
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false } = {}) {
+
+function parseAddressBigIntForUserCtx(raw) {
+  if (typeof raw === 'bigint') return raw >= 0n ? raw : null;
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  if (typeof raw === 'string') {
+    const t = raw.trim();
+    if (!t) return null;
+    try {
+      const v = /^0x/i.test(t) ? BigInt(t) : (/^[0-9]+$/.test(t) ? BigInt(t) : (/^[0-9a-f]+$/i.test(t) ? BigInt('0x' + t) : null));
+      return v != null && v >= 0n ? v : null;
+    } catch { return null; }
+  }
+  return null;
+}
+
+function writeUtf8ToScratch(ex, str) {
+  if (!str) return { ptr: 0, len: 0 };
+  const bytes = textEncoder.encode(String(str));
+  const ptr = allocEngineScratch(ex, bytes.length + 1);
+  if (!ptr) return null;
+  const view = new Uint8Array(ex.memory.buffer, ptr, bytes.length + 1);
+  view.set(bytes, 0);
+  view[bytes.length] = 0;
+  return { ptr, len: bytes.length };
+}
+
+function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
+  if (!userOverlayOpts || typeof userOverlayOpts !== 'object') {
+    return { active: false, synced: true, dirty: false };
+  }
+  const hasAnyOpts = Boolean(
+    userOverlayOpts.objcSyntax === 'c'
+    || userOverlayOpts.beginner === true
+    || (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object')
+    || (userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object'),
+  );
+  if (!hasAnyOpts) return { active: false, synced: true, dirty: false };
+  if (typeof ex.hex_engine_user_ctx_reset !== 'function') {
+    return { active: true, synced: false, dirty: false };
+  }
+
+  ex.hex_engine_user_ctx_reset();
+  try {
+  let ok = true;
+  let anySet = false;
+  let needsFallback = false;
+  const addrBig = typeof baseAddr === 'bigint' ? baseAddr : BigInt(baseAddr || 0);
+  const addrFallbackKey = addrBig <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(addrBig)
+    : `0x${addrBig.toString(16)}`;
+
+  const sanitizeIdent = (raw) => {
+    if (typeof raw !== 'string') return '';
+    const t = raw.trim();
+    if (!t || /[\r\n\0]/.test(t) || t.includes('/*') || t.includes('*/') || t.includes('//')) return '';
+    return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(t) ? t : '';
+  };
+  const OBJC_METHOD_SYM_RE = /^[-+]\[[A-Za-z_$][A-Za-z0-9_$.]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\s+[A-Za-z_$][A-Za-z0-9_$:]*\]$/;
+  const hasBalancedAngles = (s) => {
+    let depth = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      if (s[i] === '<') depth += 1;
+      else if (s[i] === '>') {
+        if (depth === 0) return false;
+        depth -= 1;
+      }
+    }
+    return depth === 0;
+  };
+  const sanitizeCxxSymbol = (raw) => {
+    if (typeof raw !== 'string') return '';
+    const t = raw.trim();
+    if (!t || /[\r\n\0;{}]/.test(t) || t.includes('/*') || t.includes('*/') || t.includes('//')) return '';
+    return /^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(t) && hasBalancedAngles(t) ? t : '';
+  };
+  const sanitizeSymbol = (raw) => {
+    if (typeof raw !== 'string') return '';
+    const t = raw.trim();
+    if (!t || /[\r\n\0;{}]/.test(t) || t.includes('/*') || t.includes('*/') || t.includes('//')) return '';
+    if (OBJC_METHOD_SYM_RE.test(t)) return t;
+    return /^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(t) && hasBalancedAngles(t) ? t : '';
+  };
+  const sanitizeType = (raw) => {
+    if (typeof raw !== 'string') return '';
+    const t = raw.trim();
+    if (!t || !/^[A-Za-z_$]/.test(t) || !/^[A-Za-z0-9_$:*&<>, \t]+$/.test(t)) return '';
+    let depth = 0;
+    for (let i = 0; i < t.length; i += 1) {
+      const ch = t[i];
+      if (ch === '<') depth += 1;
+      else if (ch === '>') {
+        if (depth === 0) return '';
+        depth -= 1;
+      } else if (ch === ',' && depth === 0) {
+        return '';
+      }
+    }
+    return depth === 0 ? t : '';
+  };
+  const sanitizeComment = (raw) => {
+    if (typeof raw !== 'string') return '';
+    return raw.replace(/\0/g, '').replace(/[\r\n]+/g, ' ').trim();
+  };
+
+  let flags = 0;
+  if (userOverlayOpts.objcSyntax === 'c') flags |= 1;
+  if (userOverlayOpts.beginner === true) flags |= 2;
+  const cxx = userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object' ? userOverlayOpts.cxxEvidence : null;
+  const rawCxxClass = typeof cxx?.className === 'string' && cxx.className.trim()
+    ? cxx.className.trim()
+    : (typeof cxx?.receiver?.className === 'string' && cxx.receiver.className.trim()
+      ? cxx.receiver.className.trim()
+      : (typeof cxx?.receiver?.typeName === 'string' && cxx.receiver.typeName.trim() ? cxx.receiver.typeName.trim() : ''));
+  const cxxClass = sanitizeCxxSymbol(rawCxxClass);
+  const rawCxxRecvReg = typeof cxx?.receiver === 'string'
+    ? cxx.receiver
+    : (cxx?.receiver?.abiBinding?.register || cxx?.receiver?.register || cxx?.receiver?.reg || cxx?.receiverReg || '');
+  const cxxReceiverReg = String(rawCxxRecvReg).trim().toLowerCase();
+  if (cxxReceiverReg && !['a1', 'x0'].includes(cxxReceiverReg)) {
+    needsFallback = true;
+  }
+  const hasNonEmptyArrayFields = Array.isArray(cxx?.fields) && cxx.fields.length > 0;
+  const hasNonEmptyArrayMembers = Array.isArray(cxx?.members) && cxx.members.length > 0;
+  const hasNonArrayFields = cxx?.fields != null && !Array.isArray(cxx.fields);
+  const hasNonArrayMembers = cxx?.members != null && !Array.isArray(cxx.members);
+  if (cxx && !cxxClass && (cxx.receiver || cxxReceiverReg || hasNonEmptyArrayMembers || hasNonEmptyArrayFields || hasNonArrayMembers || hasNonArrayFields)) {
+    needsFallback = true;
+  }
+  if (cxx && (hasNonArrayMembers || (hasNonArrayFields && !hasNonEmptyArrayMembers))) {
+    needsFallback = true;
+  }
+  if (flags !== 0 || cxxClass) {
+    const clsBuf = cxxClass ? writeUtf8ToScratch(ex, cxxClass) : { ptr: 0, len: 0 };
+    if (!clsBuf) return { active: true, synced: false, dirty: true };
+    if (ex.hex_engine_user_ctx_set_flags(flags, clsBuf.ptr, clsBuf.len) !== HEX_OK) ok = false;
+    anySet = true;
+  }
+
+  const notes = userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object' ? userOverlayOpts.notes : null;
+  let funcNameOverride = '';
+  let retTypeOverride = '';
+  const syncedTypePairs = [];
+  const explicitlyBoundVars = new Set();
+  const renamedVars = new Set();
+
+  if (notes) {
+    if (notes.names != null && !(notes.names instanceof Map)) needsFallback = true;
+    if (notes.comments != null && !(notes.comments instanceof Map)) needsFallback = true;
+    if (notes.vars != null && !(notes.vars instanceof Map)) needsFallback = true;
+    if (notes.types != null && !(notes.types instanceof Map)) needsFallback = true;
+
+    if (typeof notes.nameOf === 'function') {
+      try {
+        const n = sanitizeSymbol(notes.nameOf(addrBig) ?? notes.nameOf(addrFallbackKey));
+        if (n) funcNameOverride = n;
+      } catch {}
+    }
+    if (notes.names instanceof Map) {
+      for (const [k, v] of notes.names.entries()) {
+        const ka = parseAddressBigIntForUserCtx(k);
+        const cleanName = sanitizeSymbol(v);
+        if (ka != null && cleanName) {
+          if (ka === addrBig && !funcNameOverride) {
+            funcNameOverride = cleanName;
+          }
+          const nb = writeUtf8ToScratch(ex, cleanName);
+          if (!nb || ex.hex_engine_user_ctx_add_name(ka, nb.ptr, nb.len) !== HEX_OK) ok = false;
+          anySet = true;
+        }
+      }
+    }
+    if (typeof notes.typeOf === 'function') {
+      try {
+        const rt = sanitizeType(notes.typeOf(addrBig, 'ret') ?? notes.typeOf(addrFallbackKey, 'ret'));
+        if (rt) retTypeOverride = rt;
+      } catch {}
+    }
+    if (notes.types instanceof Map) {
+      const addrKeys = new Set([String(addrBig), `0x${addrBig.toString(16)}`, addrBig.toString(16)]);
+      for (const [k, v] of notes.types.entries()) {
+        if (typeof v !== 'string' || !v.trim()) continue;
+        const ks = String(k);
+        const colon = ks.indexOf(':');
+        if (colon <= 0) {
+          needsFallback = true;
+          continue;
+        }
+        const prefix = ks.slice(0, colon).toLowerCase();
+        const slot = ks.slice(colon + 1).trim();
+        if (addrKeys.has(prefix) || parseAddressBigIntForUserCtx(prefix) === addrBig) {
+          const cleanType = sanitizeType(v);
+          if (!cleanType) continue;
+          if (slot === 'ret' || slot === 'return') {
+            retTypeOverride = cleanType;
+          } else {
+            const cleanSlot = sanitizeIdent(slot);
+            if (!cleanSlot) continue;
+            const sb = writeUtf8ToScratch(ex, cleanSlot);
+            const tb = writeUtf8ToScratch(ex, cleanType);
+            if (!sb || !tb || ex.hex_engine_user_ctx_add_var_type(sb.ptr, sb.len, tb.ptr, tb.len) !== HEX_OK) ok = false;
+            syncedTypePairs.push([cleanSlot, cleanType]);
+            anySet = true;
+          }
+        }
+      }
+    }
+    if (notes.vars instanceof Map) {
+      for (const [k, v] of notes.vars.entries()) {
+        if (typeof v !== 'string' || !v.trim()) continue;
+        const ks = String(k);
+        const colon = ks.indexOf(':');
+        if (colon <= 0) {
+          needsFallback = true;
+          continue;
+        }
+        const prefix = ks.slice(0, colon);
+        const reg = ks.slice(colon + 1).trim();
+        if (parseAddressBigIntForUserCtx(prefix) === addrBig && reg) {
+          const cleanReg = sanitizeIdent(reg);
+          const cleanNew = sanitizeIdent(v);
+          if (!cleanReg || !cleanNew) continue;
+          const ob = writeUtf8ToScratch(ex, cleanReg);
+          const nb = writeUtf8ToScratch(ex, cleanNew);
+          if (!ob || !nb || ex.hex_engine_user_ctx_add_var_rename(ob.ptr, ob.len, nb.ptr, nb.len) !== HEX_OK) ok = false;
+          renamedVars.add(cleanReg);
+          anySet = true;
+        }
+      }
+    }
+    if (typeof notes.varName === 'function' && !(notes.vars instanceof Map)) {
+      needsFallback = true;
+    }
+    if (typeof notes.typeOf === 'function' && !(notes.types instanceof Map)) {
+      needsFallback = true;
+    }
+    if (Array.isArray(notes.structs)) {
+      const structNames = new Set();
+      for (const st of notes.structs) {
+        if (!st || typeof st.name !== 'string' || !st.name.trim()) continue;
+        if (st.members != null && (!Array.isArray(st.members) || st.members.length > 0)) {
+          needsFallback = true;
+          continue;
+        }
+        if (!Array.isArray(st.fields)) continue;
+        const sname = st.name
+          .replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '')
+          .replace(/\*+/g, '')
+          .trim();
+        if (!sname) continue;
+        structNames.add(sname);
+        const sb = writeUtf8ToScratch(ex, sname);
+        if (!sb) {
+          ok = false;
+          continue;
+        }
+        for (const f of st.fields) {
+          if (!f) continue;
+          if (f.offsetBytes != null || f.byteOffset != null || f.fieldName != null || f.label != null) {
+            needsFallback = true;
+            continue;
+          }
+          const cleanFieldName = sanitizeIdent(f.name);
+          if (!cleanFieldName) continue;
+          const rawOff = f.offset ?? f.off;
+          if (rawOff == null) continue;
+          const off = Number(rawOff);
+          if (!Number.isSafeInteger(off) || off < 0) continue;
+          if (off > 0xFFFFFFFF) {
+            needsFallback = true;
+            continue;
+          }
+          const ftype = sanitizeType(f.type) || 'uint64';
+          const fsize = Number(f.size ?? f.bytes ?? 8) >>> 0;
+          const fb = writeUtf8ToScratch(ex, cleanFieldName);
+          const tb = writeUtf8ToScratch(ex, ftype);
+          if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, fsize) !== HEX_OK) ok = false;
+          anySet = true;
+        }
+      }
+      if (structNames.size > 0 && syncedTypePairs.length > 0) {
+        const aliasMap = {
+          a1: ['x0', 'rdi', 'rcx'],
+          a2: ['x1', 'rsi', 'rdx'],
+          a3: ['x2', 'rdx', 'r8'],
+          a4: ['x3', 'rcx', 'r9'],
+          swift_self: ['x20'],
+          swift_error: ['x21'],
+          swift_async: ['x22'],
+        };
+        const bindIfStruct = (varName, typeStr) => {
+          const clean = String(typeStr || '')
+            .replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '')
+            .replace(/\*/g, '')
+            .trim();
+          if (!structNames.has(clean)) return;
+          const vb = writeUtf8ToScratch(ex, varName);
+          const sb = writeUtf8ToScratch(ex, clean);
+          if (!vb || !sb || ex.hex_engine_user_ctx_bind_var_struct(vb.ptr, vb.len, sb.ptr, sb.len) !== HEX_OK) ok = false;
+          explicitlyBoundVars.add(varName);
+        };
+        for (const [slot, typeStr] of syncedTypePairs) {
+          bindIfStruct(slot, typeStr);
+        }
+        for (const [slot, typeStr] of syncedTypePairs) {
+          const aliases = aliasMap[slot];
+          if (!aliases) continue;
+          for (const alias of aliases) {
+            if (!explicitlyBoundVars.has(alias)) {
+              bindIfStruct(alias, typeStr);
+            }
+          }
+        }
+      }
+    }
+    if (notes.comments instanceof Map) {
+      for (const [k, v] of notes.comments.entries()) {
+        const ka = parseAddressBigIntForUserCtx(k);
+        const cleanComment = sanitizeComment(v);
+        if (ka != null && cleanComment) {
+          const cb = writeUtf8ToScratch(ex, cleanComment);
+          if (!cb || ex.hex_engine_user_ctx_add_comment(ka, cb.ptr, cb.len) !== HEX_OK) ok = false;
+          anySet = true;
+        }
+      }
+    }
+  }
+
+  if (cxx && cxxClass) {
+    if (renamedVars.has('a1') || renamedVars.has('x0') || renamedVars.has('rdi') || renamedVars.has('rcx')) {
+      needsFallback = true;
+    }
+    const members = hasNonEmptyArrayMembers ? cxx.members : (hasNonEmptyArrayFields ? cxx.fields : null);
+    if (members) {
+      const sb = writeUtf8ToScratch(ex, cxxClass);
+      if (!sb) {
+        ok = false;
+      } else {
+        for (const f of members) {
+          if (!f) continue;
+          if (f.offsetBytes != null || f.byteOffset != null || f.fieldName != null || f.label != null) {
+            needsFallback = true;
+            continue;
+          }
+          const cleanFieldName = sanitizeIdent(f.name);
+          if (!cleanFieldName) continue;
+          const rawOff = f.offset ?? f.off;
+          if (rawOff == null) continue;
+          const off = Number(rawOff);
+          if (!Number.isSafeInteger(off) || off < 0) continue;
+          if (off > 0xFFFFFFFF) {
+            needsFallback = true;
+            continue;
+          }
+          const ftype = sanitizeType(f.type) || 'uint64';
+          const fb = writeUtf8ToScratch(ex, cleanFieldName);
+          const tb = writeUtf8ToScratch(ex, ftype);
+          if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, 8) !== HEX_OK) ok = false;
+          anySet = true;
+        }
+        for (const recvName of ['a1', 'this', 'x0', 'rdi', 'rcx']) {
+          if (explicitlyBoundVars.has(recvName)) continue;
+          const rb = writeUtf8ToScratch(ex, recvName);
+          if (!rb || ex.hex_engine_user_ctx_bind_var_struct(rb.ptr, rb.len, sb.ptr, sb.len) !== HEX_OK) ok = false;
+        }
+      }
+    }
+  }
+
+  if (funcNameOverride || retTypeOverride) {
+    const fb = funcNameOverride ? writeUtf8ToScratch(ex, funcNameOverride) : { ptr: 0, len: 0 };
+    const rb = retTypeOverride ? writeUtf8ToScratch(ex, retTypeOverride) : { ptr: 0, len: 0 };
+    if (!fb || !rb || ex.hex_engine_user_ctx_set_func(fb.ptr, fb.len, rb.ptr, rb.len) !== HEX_OK) ok = false;
+    anySet = true;
+  }
+
+  const hasOpaqueMethodProvider = Boolean(
+    notes && (
+      (typeof notes.nameOf === 'function' && !(notes.names instanceof Map))
+      || (typeof notes.comment === 'function' && !(notes.comments instanceof Map))
+      || (typeof notes.varName === 'function' && !(notes.vars instanceof Map))
+      || (typeof notes.typeOf === 'function' && !(notes.types instanceof Map))
+    ),
+  );
+  if (!ok || needsFallback || hasOpaqueMethodProvider) {
+    ex.hex_engine_user_ctx_reset();
+    return { active: anySet || needsFallback || hasOpaqueMethodProvider, synced: false, dirty: false };
+  }
+  return { active: anySet, synced: true, dirty: anySet, funcRenamed: Boolean(funcNameOverride) };
+  } catch (err) {
+    ex.hex_engine_user_ctx_reset();
+    throw err;
+  }
+}
+export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -3018,9 +3525,43 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       }
     }
 
-    const emitFlags = allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY;
+    const rawProtoCc = String(functionPrototype?.callingConvention || functionPrototype?.convention || functionPrototype?.cc || '').trim().toLowerCase();
+    const adapterId = String(abiAdapter?.id || '').trim().toLowerCase();
+    const isSwiftAbiCall = /^_?\$[sSe]|^__?T0|^__swift/.test(rawName)
+      || adapterId === 'darwin-swift-arm64'
+      || rawProtoCc === 'swiftcall'
+      || rawProtoCc === '__swiftcall'
+      || rawProtoCc === 'swiftcc'
+      || rawProtoCc === 'swiftasynccc'
+      || rawProtoCc === 'swift-arm64'
+      || rawProtoCc === 'darwin-swift-arm64';
+    const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0);
+    let userCtxState = { active: false, synced: true, dirty: false };
     let status;
+    let userContextApplied = false;
     try {
+      const isGeneralObjcMethod = allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[' ));
+      const hasObjcVarOrCxxOverlay = Boolean(
+        isGeneralObjcMethod
+        && userOverlayOpts
+        && (
+          userOverlayOpts.cxxEvidence
+          || (userOverlayOpts.notes && (
+            (userOverlayOpts.notes.vars && (userOverlayOpts.notes.vars instanceof Map ? userOverlayOpts.notes.vars.size > 0 : Object.keys(userOverlayOpts.notes.vars).length > 0))
+            || (userOverlayOpts.notes.types && (userOverlayOpts.notes.types instanceof Map ? userOverlayOpts.notes.types.size > 0 : Object.keys(userOverlayOpts.notes.types).length > 0))
+            || (userOverlayOpts.notes.functionVars && (userOverlayOpts.notes.functionVars instanceof Map ? userOverlayOpts.notes.functionVars.size > 0 : Object.keys(userOverlayOpts.notes.functionVars).length > 0))
+            || (userOverlayOpts.notes.functionTypes && (userOverlayOpts.notes.functionTypes instanceof Map ? userOverlayOpts.notes.functionTypes.size > 0 : Object.keys(userOverlayOpts.notes.functionTypes).length > 0))
+            || typeof userOverlayOpts.notes.getVar === 'function'
+            || typeof userOverlayOpts.notes.getVars === 'function'
+            || typeof userOverlayOpts.notes.getType === 'function'
+            || typeof userOverlayOpts.notes.getTypes === 'function'
+          ))
+        )
+      );
+      const deferUserOverlayToJs = Boolean(userOverlayOpts && (functionPrototype || hasObjcVarOrCxxOverlay));
+      userCtxState = deferUserOverlayToJs
+        ? { active: false, synced: false, dirty: false }
+        : syncUserContextToWasm(ex, userOverlayOpts, baseAddr);
       status = ex.hex_engine_decompile_arm64(
         wordsPtr,
         count,
@@ -3047,7 +3588,15 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           );
         }
       }
+      if (status === HEX_OK && userCtxState.active && userCtxState.synced) {
+        userContextApplied = typeof ex.hex_engine_decompile_was_user_ctx_applied === 'function'
+          ? ex.hex_engine_decompile_was_user_ctx_applied() === 1
+          : false;
+      }
     } finally {
+      if ((userCtxState.active || userCtxState.dirty) && typeof ex.hex_engine_user_ctx_reset === 'function') {
+        ex.hex_engine_user_ctx_reset();
+      }
       if (rodataSet && typeof ex.hex_engine_decompile_clear_rodata_slice === 'function') {
         ex.hex_engine_decompile_clear_rodata_slice();
       }
@@ -3088,7 +3637,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       }
     }
 
-    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName });
+    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed) });
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');
@@ -3303,8 +3852,8 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 
     recordWasmCall('decompile');
     return isLegacyOutput
-      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness }
-      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness };
+      ? { pseudocode, lines, sourceMap: undefined, lossFlags, lossReasons, partial, completeness, userContextApplied }
+      : { pseudocode, lines, sourceMap, lossFlags, lossReasons, partial, completeness, userContextApplied };
   } catch {
     return noteFallback('decompile', 'wasm_exception');
   }
@@ -3451,6 +4000,11 @@ function resolveX86_64AbiId(abiId, abi) {
       || norm === 'ms64'
       || norm === 'windows'
       || norm === 'pe'
+      || norm === 'pe32+'
+      || norm === 'coff'
+      || norm === 'msvc'
+      || norm === 'mingw64'
+      || norm === 'mingw'
     ) {
       return 1;
     }
@@ -3471,6 +4025,7 @@ export function wasmDecompileX86_64Function({
   abiId = null,
   abi = null,
   insns = null,
+  userOverlayOpts = null,
   _engine = null,
 } = {}) {
   if (getEngineMode({ _engine }) === 'js') return noteFallback('x86_64_decompile', 'wasm_disabled');
@@ -3520,15 +4075,30 @@ export function wasmDecompileX86_64Function({
     }
 
     const baseAddrBig = BigInt(baseAddr);
-    const status = ex.hex_engine_decompile_x86_64(
-      bytesPtr,
-      bytes.length,
-      baseAddrBig,
-      namePtr,
-      nameLen,
-      resolvedAbiId,
-      HEX_EMIT_FLAG_JS_PARITY,
-    );
+    let userCtxState = { active: false, synced: true, dirty: false };
+    let status;
+    let userContextApplied = false;
+    try {
+      userCtxState = syncUserContextToWasm(ex, userOverlayOpts, baseAddrBig);
+      status = ex.hex_engine_decompile_x86_64(
+        bytesPtr,
+        bytes.length,
+        baseAddrBig,
+        namePtr,
+        nameLen,
+        resolvedAbiId,
+        HEX_EMIT_FLAG_JS_PARITY,
+      );
+      if (status === HEX_OK && userCtxState.active && userCtxState.synced) {
+        userContextApplied = typeof ex.hex_x86_64_decomp_was_user_ctx_applied === 'function'
+          ? ex.hex_x86_64_decomp_was_user_ctx_applied() === 1
+          : false;
+      }
+    } finally {
+      if ((userCtxState.active || userCtxState.dirty) && typeof ex.hex_engine_user_ctx_reset === 'function') {
+        ex.hex_engine_user_ctx_reset();
+      }
+    }
     if (status !== HEX_OK) {
       return noteFallback('x86_64_decompile', `wasm_status_${status}`);
     }
@@ -3568,7 +4138,7 @@ export function wasmDecompileX86_64Function({
     );
 
     recordWasmCall('x86_64_decompile');
-    return { pseudocode, lines, sourceMap };
+    return { pseudocode, lines, sourceMap, userContextApplied };
   } catch {
     return noteFallback('x86_64_decompile', 'wasm_exception');
   }

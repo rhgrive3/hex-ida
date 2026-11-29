@@ -168,7 +168,12 @@ const liftArm64eMachineEffects = (decoded, context = {}) => {
   const bundle = liftArm64eMachineEffectsBase(decoded, context);
   if (bundle == null) return null;
   const postState = decorateArm64BtiGuardedPageEffects(decoded, bundle, context);
-  return decorateArm64BtypeEffects(decoded, context, postState);
+  const finalBundle = decorateArm64BtypeEffects(decoded, context, postState);
+  const targetArchId = context?.architectureId || 'arm64e';
+  if (finalBundle && finalBundle.architectureId && finalBundle.architectureId !== targetArchId) {
+    return createMachineEffectBundle({ ...finalBundle, architectureId: targetArchId });
+  }
+  return finalBundle;
 };
 
 const liftArm64ArchitectureMachineEffects = (decoded, context = {}) => {
