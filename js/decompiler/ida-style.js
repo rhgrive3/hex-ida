@@ -2166,10 +2166,10 @@ export function idaStyleLines(lines, options = {}) {
     // each function is rewritten on its own, never as one body.
     const { chunks, tail } = functionChunks(lines);
     if (!chunks.length) return { lines: lines.slice(), applied: false };
-    const out = [];
     let applied = false;
     // Helper functions emitted before the one being read (`static` bodies kept
     // for recompilation) are folded into one line, as IDA shows one function.
+    // They are rewritten first, so the unit-wide pass still sees their types.
     const recsAll = lines.map(recFromLine);
     const chunkSig = ([from, to]) => {
       const rel = findSignature(recsAll.slice(from, to));
@@ -2178,44 +2178,45 @@ export function idaStyleLines(lines, options = {}) {
     const sigs = chunks.map(chunkSig);
     const targets = sigs.filter((r) => r && !/^static\b/.test(r.code));
     const foldHelpers = options.hideHelpers !== false && chunks.length > 1 && targets.length === 1;
-    const helperNames = [];
+    const segments = [];
     for (let c = 0; c < chunks.length; c++) {
       const [from, to] = chunks[c];
-      if (foldHelpers && sigs[c] && /^static\b/.test(sigs[c].code)) {
-        const sig = parseSignature(sigs[c].code);
-        if (sig) {
-          let name = sig.name;
-          const m = /^sub_([0-9A-Fa-f]+)$/.exec(name);
-          if (m && typeof options.symbolFor === 'function') {
-            try {
-              const sym = options.symbolFor(BigInt('0x' + m[1]));
-              if (typeof sym === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(sym.trim())) name = sym.trim();
-            } catch { /* keep sub_ name */ }
-          }
-          helperNames.push(name);
-        }
-        // keep what precedes the helper (type definitions); compile-only lines follow the prelude rule
-        const sigAt = recsAll.indexOf(sigs[c]);
-        for (let k = from; k < sigAt; k++) {
-          const r = recsAll[k];
-          const hide = r.blank || ((options.hideCompilePrelude !== false || from > 0) && isCompilePrelude(r.code, r.cmt));
-          if (!hide) out.push(lines[k]);
-        }
-        continue;
-      }
-      if (foldHelpers && helperNames.length && from > 0 && !out.some((x) => lineText(x).startsWith('// helper functions'))) {
-        const note = `// helper functions shown on their own pages: ${helperNames.join(', ')}`;
-        out.push(lines.some((x) => x !== null && typeof x === 'object')
-          ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null }
-          : note);
-      }
       const part = lines.slice(from, to);
       // compile-only lines between two functions are always noise
       const done = idaStyleCore(part, from === 0 ? options : { ...options, hideCompilePrelude: true });
-      if (done) { out.push(...done); applied = true; } else out.push(...part);
+      if (done) applied = true;
+      segments.push({ lines: done ?? part, helper: foldHelpers && sigs[c] && /^static\b/.test(sigs[c].code), from });
     }
-    out.push(...lines.slice(tail));
-    return { lines: finishTranslationUnit(out, options), applied };
+    segments.push({ lines: lines.slice(tail), helper: false, from: tail });
+    const finished = finishTranslationUnit(segments.flatMap((seg) => seg.lines), options);
+    if (!foldHelpers) return { lines: finished, applied };
+    const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
+    const out = [];
+    const helperNames = [];
+    let at = 0;
+    for (const seg of segments) {
+      const segLines = finished.slice(at, at + seg.lines.length);
+      at += seg.lines.length;
+      if (!seg.helper) {
+        if (helperNames.length && !out.some((x) => lineText(x).startsWith('// helper functions'))) {
+          const note = `// helper functions shown on their own pages: ${helperNames.join(', ')}`;
+          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null } : note);
+        }
+        out.push(...segLines);
+        continue;
+      }
+      const recs = segLines.map(recFromLine);
+      const sigAt = findSignature(recs);
+      const sig = sigAt >= 0 ? parseSignature(recs[sigAt].code) : null;
+      if (sig) helperNames.push(sig.name);
+      // keep what precedes the helper (type definitions); compile-only lines are dropped
+      for (let k = 0; k < (sigAt < 0 ? 0 : sigAt); k++) {
+        const r = recs[k];
+        const hide = r.blank || ((options.hideCompilePrelude !== false || seg.from > 0) && isCompilePrelude(r.code, r.cmt));
+        if (!hide) out.push(segLines[k]);
+      }
+    }
+    return { lines: out, applied };
   } catch {
     return { lines: lines.slice(), applied: false };
   }
