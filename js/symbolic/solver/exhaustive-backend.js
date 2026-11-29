@@ -341,7 +341,7 @@ class ExhaustiveSolverSession extends SolverSession {
     } catch (error) {
       return createSolverResult({ status: SOLVER_STATUS.INVALID_QUERY, reason: `invalid-budget:${error.message}`, backend: this.backend.id, backendVersion: this.backend.version, queryHash: null, lifecycle: { publishable: false } });
     }
-    const queryValidation = validateVerificationQuery(query, { maxExprNodes });
+    const queryValidation = validateVerificationQuery(query, { maxExprNodes, maxExprDepth });
     if (!queryValidation.valid) {
       return createSolverResult({
         status: queryValidation.limitExceeded ? SOLVER_STATUS.RESOURCE_LIMIT : SOLVER_STATUS.INVALID_QUERY,
@@ -371,7 +371,7 @@ class ExhaustiveSolverSession extends SolverSession {
         lifecycle: { budgetExceeded: limitExceeded, publishable: false },
       });
     }
-    const snapshotValidation = validateVerificationQuery(querySnapshot, { maxExprNodes });
+    const snapshotValidation = validateVerificationQuery(querySnapshot, { maxExprNodes, maxExprDepth });
     if (!snapshotValidation.valid || snapshotValidation.recomputedHash !== queryValidation.recomputedHash) {
       return createSolverResult({
         status: snapshotValidation.limitExceeded ? SOLVER_STATUS.RESOURCE_LIMIT : SOLVER_STATUS.INVALID_QUERY,

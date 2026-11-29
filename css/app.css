@@ -1807,12 +1807,7 @@ body.is-file-loading #overlays {
   display: none;
 }
 .integrity-banner { padding-block: 4px; }
-.integrity-banner-body {
-  flex: 1 1 auto; min-width: 0; cursor: pointer;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
 .integrity-banner.expanded .integrity-banner-body { white-space: normal; }
-.integrity-banner-close { flex: none; min-width: 32px; min-height: 32px; }
 @media (prefers-color-scheme: dark) {
   .integrity-banner {
     background: #3b2806;
@@ -1844,12 +1839,16 @@ body.is-file-loading #overlays {
 .integrity-banner-body {
   flex: 1 1 auto;
   min-width: 0;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   overflow-wrap: anywhere;
 }
 .integrity-banner-close {
   flex: 0 0 auto;
-  min-width: 28px;
-  min-height: 28px;
+  min-width: 32px;
+  min-height: 32px;
   border: 1px solid currentColor;
   border-radius: 6px;
   background: transparent;
@@ -1863,10 +1862,10 @@ body.is-file-loading #overlays {
   gap: 4px;
   min-height: 30px;
   padding: 2px 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--separator, #d1d5db);
   border-radius: 6px;
   background: var(--surface);
-  color: var(--fg);
+  color: var(--label, inherit);
   font: inherit;
   font-size: 12px;
   cursor: pointer;

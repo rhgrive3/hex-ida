@@ -152,7 +152,7 @@ export const PHASE8_DEFAULT_WORK_BUDGET = 1_000_000;
  * than an arbitrary choice.
  */
 function orderWithinStage(passes) {
-  const remaining = [...passes].sort((left, right) => left.descriptor.id.localeCompare(right.descriptor.id));
+  const remaining = [...passes].sort((left, right) => (left.descriptor.id < right.descriptor.id ? -1 : left.descriptor.id > right.descriptor.id ? 1 : 0));
   const ordered = [];
   const satisfied = new Set();
   while (remaining.length > 0) {
@@ -251,10 +251,13 @@ function providerRegistryMaterial(providers) {
       interfaceVersion: provider.interfaceVersion,
       kinds: [...(provider.kinds ?? [])].sort(),
     }))
-    .sort((left, right) => left.id.localeCompare(right.id)
-      || String(left.version).localeCompare(String(right.version))
-      || String(left.interfaceVersion).localeCompare(String(right.interfaceVersion))
-      || left.kinds.join(',').localeCompare(right.kinds.join(',')));
+    .sort((left, right) => {
+      const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+      return cmp(left.id, right.id)
+        || cmp(String(left.version), String(right.version))
+        || cmp(String(left.interfaceVersion), String(right.interfaceVersion))
+        || cmp(left.kinds.join(','), right.kinds.join(','));
+    });
 
   for (let index = 1; index < material.length; index += 1) {
     if (material[index - 1].id === material[index].id) {

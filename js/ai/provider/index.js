@@ -14,14 +14,25 @@ function isLoopbackHostname(hostname) {
 export function canSendCapabilityToEndpoint(endpoint, trustedOrigins = null) {
   const raw = typeof endpoint === 'string' ? endpoint.trim() : '';
   if (!raw) return false;
-  if (raw.startsWith('/') && !raw.startsWith('//')) return true;
-  let url;
-  try { url = new URL(raw); } catch { return false; }
   const isAllowedProtocol = (candidateUrl) =>
     candidateUrl.protocol === 'https:' ||
     (candidateUrl.protocol === 'http:' && isLoopbackHostname(candidateUrl.hostname));
-  if (!isAllowedProtocol(url)) return false;
   const pageOrigin = typeof globalThis.location?.origin === 'string' ? globalThis.location.origin : null;
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//') || raw.includes('\\') || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+    if (pageOrigin && pageOrigin !== 'null') {
+      try {
+        const resolved = new URL(raw, pageOrigin);
+        return resolved.origin === pageOrigin && isAllowedProtocol(resolved);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  let url;
+  try { url = new URL(raw); } catch { return false; }
+  if (!isAllowedProtocol(url)) return false;
   if (pageOrigin && pageOrigin !== 'null' && url.origin === pageOrigin) return true;
   const apiBase = globalThis.__HEX_API_BASE__;
   if (typeof apiBase === 'string' && apiBase.trim()) {

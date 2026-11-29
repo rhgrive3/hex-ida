@@ -79,6 +79,7 @@ function spawnPrewarm(job) {
       env: process.env,
     });
     child.on("error", () => {});
+    child.stdin?.on("error", () => {});
     try {
       child.stdin.end(JSON.stringify(job));
     } catch {

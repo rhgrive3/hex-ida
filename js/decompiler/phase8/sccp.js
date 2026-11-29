@@ -1249,7 +1249,7 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
     )]))
     : blockEntryFacts;
   const numericMap = (source) => new Map([...source].sort(([left], [right]) => Number(left) - Number(right)));
-  const lexicalMap = (source) => new Map([...source].sort(([left], [right]) => String(left).localeCompare(String(right))));
+  const lexicalMap = (source) => new Map([...source].sort(([left], [right]) => { const a = String(left), b = String(right); return a < b ? -1 : a > b ? 1 : 0; }));
   const outputFactsMutable = numericMap(publishedFacts);
   const outputRangesMutable = numericMap(publishedRanges);
   const outputEdgesMutable = lexicalMap(publishedEdgeFacts);

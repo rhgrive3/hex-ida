@@ -304,7 +304,7 @@ export const ARRAY_TRAVERSAL_PROVIDER = createProvider({
 
 /** Providers that ship. Order is by id, so the registry digest is stable. */
 export const REGISTERED_PROVIDERS = Object.freeze(
-  [ARRAY_TRAVERSAL_PROVIDER, COUNTED_LOOP_PROVIDER].sort((left, right) => left.id.localeCompare(right.id)),
+  [ARRAY_TRAVERSAL_PROVIDER, COUNTED_LOOP_PROVIDER].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)),
 );
 
 function normalizeHint(raw, provider) {
@@ -344,7 +344,7 @@ export function runProviderPass(context = {}, budget = {}, area = null) {
   const hints = [];
   const failures = [];
   let budgetExhausted = false;
-  for (const provider of [...enabled].sort((left, right) => left.id.localeCompare(right.id))) {
+  for (const provider of [...enabled].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))) {
     if (abortedNow()) { budgetExhausted = true; break; }
     let produced = [];
     try {
@@ -389,10 +389,11 @@ export function runProviderPass(context = {}, budget = {}, area = null) {
     }
   }
 
-  hints.sort((left, right) => (left.providerId.localeCompare(right.providerId))
-    || left.kind.localeCompare(right.kind)
-    || left.name.localeCompare(right.name)
-    || left.targets.join().localeCompare(right.targets.join()));
+  const cmpText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  hints.sort((left, right) => cmpText(left.providerId, right.providerId)
+    || cmpText(left.kind, right.kind)
+    || cmpText(left.name, right.name)
+    || cmpText(left.targets.join(), right.targets.join()));
 
   const facts = Object.freeze({
     contractVersion: PROVIDER_PASS.contractVersion,
@@ -400,7 +401,7 @@ export function runProviderPass(context = {}, budget = {}, area = null) {
     interfaceVersion: PROVIDER_INTERFACE_VERSION,
     providers: Object.freeze([...enabled].map((provider) => Object.freeze({
       id: provider.id, version: provider.version, kinds: provider.kinds,
-    })).sort((left, right) => left.id.localeCompare(right.id))),
+    })).sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))),
     hints: Object.freeze(hints),
     acceptedCount: hints.filter((hint) => hint.status === 'accepted').length,
     // Rejected hints are published. A provider whose hints keep being rejected

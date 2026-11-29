@@ -305,6 +305,12 @@ export function createAutoAnalysisQueue({
         try {
           input = await loadCandidateInput(candidate, { signal, generation });
         } catch (err) {
+          if (isAborted()) {
+            return finish(AUTO_ANALYSIS_STATUS.ABORTED, i, total);
+          }
+          if (isStale()) {
+            return finish(AUTO_ANALYSIS_STATUS.STALE, i, total);
+          }
           errors.push({
             vaHex: candidate.vaHex,
             stage: 'load',
@@ -375,6 +381,12 @@ export function createAutoAnalysisQueue({
             signal,
           });
         } catch (err) {
+          if (isAborted()) {
+            return finish(AUTO_ANALYSIS_STATUS.ABORTED, i, total);
+          }
+          if (isStale()) {
+            return finish(AUTO_ANALYSIS_STATUS.STALE, i, total);
+          }
           errors.push({
             vaHex: candidate.vaHex,
             stage: 'deobf',
@@ -399,6 +411,12 @@ export function createAutoAnalysisQueue({
             signal,
           });
         } catch (err) {
+          if (isAborted()) {
+            return finish(AUTO_ANALYSIS_STATUS.ABORTED, i, total);
+          }
+          if (isStale()) {
+            return finish(AUTO_ANALYSIS_STATUS.STALE, i, total);
+          }
           errors.push({
             vaHex: candidate.vaHex,
             stage: 'stl',
