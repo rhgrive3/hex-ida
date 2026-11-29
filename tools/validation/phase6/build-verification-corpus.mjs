@@ -109,29 +109,36 @@ function buildOne({ toolchain, target, optimization, outDir }) {
   });
 }
 
-export function buildPhase6VerificationCorpus({ outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-p6-corpus-')) } = {}) {
+export function buildPhase6VerificationCorpus({ outDir = null } = {}) {
   const toolchain = probeToolchain();
   if (!toolchain.exact) {
     const error = new Error(`Phase 6 exact frozen toolchain unavailable: ${JSON.stringify(toolchain)}`);
     error.code = 'P6_TOOLCHAIN_MISMATCH';
     throw error;
   }
-  fs.mkdirSync(outDir, { recursive: true });
-  const sourceBytes = fs.readFileSync(SOURCE);
-  const fixtures = [];
-  for (const target of PROFILE.corpus.mandatoryTargets) {
-    for (const optimization of PROFILE.corpus.mandatoryOptimizationLevels) {
-      fixtures.push(buildOne({ toolchain, target, optimization, outDir }));
+  const ownsOutDir = outDir == null;
+  const targetDir = ownsOutDir ? fs.mkdtempSync(path.join(os.tmpdir(), 'hex-p6-corpus-')) : outDir;
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const sourceBytes = fs.readFileSync(SOURCE);
+    const fixtures = [];
+    for (const target of PROFILE.corpus.mandatoryTargets) {
+      for (const optimization of PROFILE.corpus.mandatoryOptimizationLevels) {
+        fixtures.push(buildOne({ toolchain, target, optimization, outDir: targetDir }));
+      }
     }
-  }
-  return Object.freeze({
+    return Object.freeze({
     schemaVersion: 'phase6-generated-corpus/v1',
     corpusId: PROFILE.corpus.id,
     profileVersion: PROFILE.profileVersion,
     toolchain,
-    source: { path: path.relative(ROOT, SOURCE).replaceAll('\\', '/'), sha256: sha256(sourceBytes) },
-    fixtures,
-  });
+      source: { path: path.relative(ROOT, SOURCE).replaceAll('\\', '/'), sha256: sha256(sourceBytes) },
+      fixtures,
+    });
+  } catch (error) {
+    if (ownsOutDir) fs.rmSync(targetDir, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /** Digest that binds evidence to this exact corpus content. */
@@ -140,7 +147,7 @@ export function corpusDigest(result) {
   hash.update(result.corpusId);
   hash.update('\0');
   hash.update(result.source.sha256);
-  for (const fixture of [...result.fixtures].sort((left, right) => left.id.localeCompare(right.id))) {
+  for (const fixture of [...result.fixtures].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))) {
     hash.update('\0');
     hash.update(fixture.id);
     hash.update('\0');

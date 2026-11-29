@@ -42,11 +42,24 @@ function rpcTimeoutMs(env) {
   const value = Number(env?.AI_QUOTA_RPC_TIMEOUT_MS);
   return Number.isFinite(value) && value > 0 ? Math.min(value, QUOTA_RPC_TIMEOUT_MS) : QUOTA_RPC_TIMEOUT_MS;
 }
-function boundedRpc(promise, label, env) {
+function boundedRpc(promise, label, env, abortSignal = null) {
   Promise.resolve(promise).catch(() => {});
   let timer;
-  const timeout = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`quota-${label}-timeout`)), rpcTimeoutMs(env)); });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  let onAbort;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`quota-${label}-timeout`)), rpcTimeoutMs(env));
+    if (abortSignal && typeof abortSignal.addEventListener === 'function') {
+      onAbort = () => reject(new Error(`quota-${label}-aborted`));
+      if (abortSignal.aborted) onAbort();
+      else abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    clearTimeout(timer);
+    if (onAbort && abortSignal && typeof abortSignal.removeEventListener === 'function') {
+      abortSignal.removeEventListener('abort', onAbort);
+    }
+  });
 }
 export async function acquireDistributedQuota(request, env, sessionId) {
   const binding = env?.[AI_QUOTA_BINDING];
@@ -90,9 +103,11 @@ export async function acquireDistributedQuota(request, env, sessionId) {
         }
       }).catch(() => {});
       try {
+        const acquireRpc = boundedRpc(settledAcquire, 'acquire', env, signal);
+        acquireRpc.catch(() => {});
         result = await (disconnect
-          ? Promise.race([boundedRpc(settledAcquire, 'acquire', env), disconnect])
-          : boundedRpc(settledAcquire, 'acquire', env));
+          ? Promise.race([acquireRpc, disconnect])
+          : acquireRpc);
       } catch (err) {
         abandoned = true;
         if (acquiredToken) releaseOrphan(acquiredToken);

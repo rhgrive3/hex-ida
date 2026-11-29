@@ -755,7 +755,7 @@ class BitBlastSolverSession extends SolverSession {
     } catch (error) {
       return createSolverResult({ ...resultBase, queryHash: null, status: SOLVER_STATUS.INVALID_QUERY, reason: `invalid-budget:${error.message}`, lifecycle: { publishable: false } });
     }
-    const queryValidation = validateVerificationQuery(query, { maxExprNodes: limits.maxExprNodes });
+    const queryValidation = validateVerificationQuery(query, { maxExprNodes: limits.maxExprNodes, maxExprDepth: limits.maxExprDepth });
     if (!queryValidation.valid) {
       return createSolverResult({
         ...resultBase,
@@ -778,7 +778,7 @@ class BitBlastSolverSession extends SolverSession {
         lifecycle: { budgetExceeded: limitExceeded, publishable: false },
       });
     }
-    const snapshotValidation = validateVerificationQuery(querySnapshot, { maxExprNodes: limits.maxExprNodes });
+    const snapshotValidation = validateVerificationQuery(querySnapshot, { maxExprNodes: limits.maxExprNodes, maxExprDepth: limits.maxExprDepth });
     if (!snapshotValidation.valid || snapshotValidation.recomputedHash !== queryValidation.recomputedHash) {
       return createSolverResult({
         ...resultBase,

@@ -190,7 +190,9 @@ export function sanitizePointer(v, base, pointerFormat = null) {
     if (auth) {
       // dyld chains "diversity+addr" authentication on bits 32..61 — no address.
       if (baseBig == null) return null;
-      const target = baseBig + (v & 0xffffffffn);
+      const offset = v & 0xffffffffn;
+      if (offset === 0n) return null;
+      const target = baseBig + offset;
       return target <= 0xffffffffffffffffn ? target : null;
     }
     const target = v & 0x7ffffffffffn;

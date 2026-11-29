@@ -51,6 +51,11 @@ function provenConstant(value, memo, active = new Set(), depth = 0, state = null
   let result = null;
   const def = value.def;
   if (def && def.op === OP.MOV && def.args && def.args[0]) {
+    if (def.args[0].shift != null || def.args[0].extend != null) {
+      active.delete(value.id);
+      memo.set(value.id, null);
+      return null;
+    }
     const srcVal = def.args[0].value;
     const inner = provenConstant(srcVal, memo, active, depth + 1, localState);
     if (inner != null) {

@@ -77,19 +77,27 @@ export function createOpenJevClient(config, deps = {}) {
           const reader = response.body.getReader();
           const chunks = [];
           let totalBytes = 0;
+          let streamFinished = false;
           try {
             for (;;) {
               const { done, value } = await reader.read();
-              if (done) break;
+              if (done) {
+                streamFinished = true;
+                break;
+              }
               const buf = value instanceof Uint8Array ? value : Buffer.from(String(value), "utf8");
               totalBytes += buf.byteLength;
               if (totalBytes > MAX_BODY) {
+                streamFinished = true;
                 await reader.cancel().catch(() => {});
                 return { ok: false, reason: "response-too-large", latencyMs };
               }
               chunks.push(buf);
             }
           } finally {
+            if (!streamFinished) {
+              await reader.cancel().catch(() => {});
+            }
             reader.releaseLock?.();
           }
           payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -103,6 +111,9 @@ export function createOpenJevClient(config, deps = {}) {
           payload = await response.json();
         }
       } catch (error) {
+        if (timedOut || error?.name === "AbortError" || signal?.aborted) {
+          throw error;
+        }
         return { ok: false, reason: "malformed-json", latencyMs };
       }
 

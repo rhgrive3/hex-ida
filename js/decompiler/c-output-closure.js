@@ -58,6 +58,7 @@ const KEYWORDS = new Set([
   'register', 'restrict', 'return', 'short', 'signed', 'sizeof', 'static', 'struct',
   'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while', '_Bool', 'bool',
   '_Static_assert', '__asm', '__asm__', 'asm', 'true', 'false', 'NULL',
+  'INT8_MIN', 'INT16_MIN', 'INT32_MIN', 'INT64_MIN',
 ]);
 
 /*
@@ -519,6 +520,9 @@ export function isHelperPreludeLine(text) {
   if (glibcIfndef && GLIBC_STRIPPED_ALIAS_MAP.has(glibcIfndef[1])) return true;
   const glibcDefine = /^#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmed);
   if (glibcDefine && GLIBC_STRIPPED_ALIAS_MAP.get(glibcDefine[1])?.target === glibcDefine[2]) return true;
+  if (glibcIfndef && SIGNED_MIN_MACRO_MAP.has(glibcIfndef[1])) return true;
+  const minMacroDef = /^#define\s+(INT(?:8|16|32|64)_MIN)\s+(.+)$/.exec(trimmed);
+  if (minMacroDef && SIGNED_MIN_MACRO_MAP.get(minMacroDef[1])?.value === minMacroDef[2]) return true;
   return false;
 }
 export function extractHelperPreludeBlocks(text) {
@@ -1838,6 +1842,16 @@ function definedTypeAliases(lines) {
  * declaration already defines.  Deterministic order; no output when the text
  * is already self-contained.
  */
+const SIGNED_MIN_MACROS = Object.freeze([
+  Object.freeze(['INT8_MIN', '((int8_t)(-127 - 1))', /\bINT8_MIN\b/, 'int8_t']),
+  Object.freeze(['INT16_MIN', '((int16_t)(-32767 - 1))', /\bINT16_MIN\b/, 'int16_t']),
+  Object.freeze(['INT32_MIN', '(-2147483647 - 1)', /\bINT32_MIN\b/, null]),
+  Object.freeze(['INT64_MIN', '(-9223372036854775807LL - 1LL)', /\bINT64_MIN\b/, null]),
+]);
+const SIGNED_MIN_MACRO_MAP = Object.freeze(new Map(
+  SIGNED_MIN_MACROS.map(([name, value, pattern, depType]) => [name, Object.freeze({ value, pattern, depType })]),
+));
+
 const FIXED_WIDTH_TYPE_PATTERNS = Object.freeze(
   [...FIXED_WIDTH_TYPES.entries()].map(([alias, builtin]) => Object.freeze([
     alias,
@@ -1848,12 +1862,27 @@ const FIXED_WIDTH_TYPE_PATTERNS = Object.freeze(
 
 export function fixedWidthPreludeLines(text, alreadyDefined = new Set()) {
   const source = declarationBearingSource(text);
+  const neededMacros = [];
+  const neededDepTypes = new Set();
+  for (const [name, value, pattern, depType] of SIGNED_MIN_MACROS) {
+    if (alreadyDefined.has(name)) continue;
+    if (!pattern.test(source)) continue;
+    if (new RegExp(`^\\s*#\\s*define\\s+${name}\\b`, 'm').test(String(text ?? ''))) continue;
+    neededMacros.push([name, value]);
+    if (depType) neededDepTypes.add(depType);
+  }
   const lines = [];
   for (const [alias, builtin, pattern] of FIXED_WIDTH_TYPE_PATTERNS) {
     if (alreadyDefined.has(alias)) continue;
-    if (!pattern.test(source)) continue;
+    if (!pattern.test(source) && !neededDepTypes.has(alias)) continue;
     if (!lines.length) lines.push({ kind: 'decl', indent: 0, text: PRELUDE_COMMENT, row: null, addr: null, note: null });
     lines.push({ kind: 'decl', indent: 0, text: `typedef ${builtin} ${alias};`, row: null, addr: null, note: null });
+  }
+  for (const [name, value] of neededMacros) {
+    if (!lines.length) lines.push({ kind: 'decl', indent: 0, text: PRELUDE_COMMENT, row: null, addr: null, note: null });
+    lines.push({ kind: 'decl', indent: 0, text: `#ifndef ${name}`, row: null, addr: null, note: null });
+    lines.push({ kind: 'decl', indent: 0, text: `#define ${name} ${value}`, row: null, addr: null, note: null });
+    lines.push({ kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null });
   }
   return lines;
 }

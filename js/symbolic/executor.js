@@ -126,6 +126,8 @@ return { kind: SYM.OP, op: name, args: [a, b], bits:width };
 }
 
 function cmp(name, a, b, options = {}) {
+  if (a?.kind === SYM.UNKNOWN) return a;
+  if (b?.kind === SYM.UNKNOWN) return b;
   const resolved = resolveWidth([a?.sort?.width, b?.sort?.width, options.bits]);
   const rejected = unsupportedWidth(resolved);
   if (rejected) return rejected;
@@ -416,12 +418,18 @@ function evalValue(value, state, ir, opts, memo, active) {
       } else if (condition.kind === SYM.CONST && condition.boolean) {
         out = evalValue(condition.value !== 0n ? d.args[0].value : d.args[1].value, state, ir, opts, memo, active);
       } else {
-        out = {
-          kind: SYM.ITE,
-          condition,
-          then: evalValue(d.args[0].value, state, ir, opts, memo, active),
-          else: evalValue(d.args[1].value, state, ir, opts, memo, active),
-        };
+        const thenVal = evalValue(d.args[0].value, state, ir, opts, memo, active);
+        const elseVal = evalValue(d.args[1].value, state, ir, opts, memo, active);
+        if (thenVal.kind === SYM.UNKNOWN) out = thenVal;
+        else if (elseVal.kind === SYM.UNKNOWN) out = elseVal;
+        else {
+          out = {
+            kind: SYM.ITE,
+            condition,
+            then: thenVal,
+            else: elseVal,
+          };
+        }
       }
     } else if (d.op === OP.ADDR && value.const != null) out = c(value.const);
     else out = unknown('unsupported-value-op', { op: d.op, sub: d.sub, instruction: d.id });

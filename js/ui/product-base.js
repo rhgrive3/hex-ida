@@ -2183,21 +2183,6 @@ function renderExplorer(app, router, route, routeContext = {}) {
         );
         content.prepend(entry);
       }
-      if (virtualTree && typeof virtualTree.getChildren === 'function' && current()) {
-        const entry = h('div', 'ui-class-tree-entry');
-        const stats = virtualTree.stats || {};
-        entry.append(
-          h('span', 'ui-hint', text(
-            `名前空間・クラスごとに ${Number(stats.totalFunctions || 0).toLocaleString()} 個の関数を整理しています。`,
-            `${Number(stats.totalFunctions || 0).toLocaleString()} functions organised by namespace and class.`,
-          )),
-          uiButton(text('クラスツリーを開く', 'Open class tree'), {
-            cls: 'ui-secondary-action',
-            onClick: () => requireFile(app, () => showClassTree(app, { tree: virtualTree })),
-          }),
-        );
-        content.prepend(entry);
-      }
       return;
     }
     if (scope === 'data') {
@@ -3203,8 +3188,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         // definitions) are grouped in the provenance view's "View" menu.
         const extraToolbarActions = [copyBtn, findBtn, asmBtn];
 
+        // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
+        let stringAt = null;
+        try {
+          const strings = await import('../decompiler/string-literals.js');
+          stringAt = strings.stringLookup(await strings.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal }));
+        } catch { stringAt = null; }
+        if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const provenanceView = createDecompilerProvenanceView(res, {
-          text, signal:routeSignal,
+          text, signal:routeSignal, stringAt,
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
           currentSnapshot:() => app.analysisQueries.snapshot({ signal:routeSignal }),
           onNavigate:address => router.navigate('/code/' + address.toString()),
@@ -3328,11 +3320,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   };
 
   const renderFlowTab = async () => {
+    const tabSignal = tabRenderScope.spawn('render-flow');
     if (app.analysisQueries) {
       try {
-        const snapshot = await app.analysisQueries.snapshot({ signal: routeSignal });
-        const res = await app.analysisQueries.cfg(snapshot, addr, { signal: routeSignal });
-        if (!viewCurrent()) return;
+        const snapshot = await app.analysisQueries.snapshot({ signal: tabSignal });
+        const res = await app.analysisQueries.cfg(snapshot, addr, { signal: tabSignal });
+        if (!viewCurrent() || tabSignal.aborted) return;
         const canonical = res.completeness !== 'unsupported' && !!res.value;
         if (!canonical && !rowMapper().supported) {
           content.replaceChildren(emptyState(text('このアーキテクチャのCFG表示は未対応です', 'CFG view is unavailable for this architecture'), text('このファイルの命令の長さが固定ではないため、図を正しく描けません。表示を止めています。', 'This view is disabled rather than assuming fixed four-byte instruction rows.')));
@@ -3491,7 +3484,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           return;
         }
       } catch (err) {
-        if (routeSignal.aborted) return;
+        if (tabSignal.aborted || routeSignal.aborted) return;
         throw err;
       }
     }
@@ -3500,17 +3493,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       content.replaceChildren(emptyState(text('このアーキテクチャのCFG表示は未対応です', 'CFG view is unavailable for this architecture'), text('このファイルの命令の長さが固定ではないため、図を正しく描けません。表示を止めています。', 'This view is disabled rather than assuming fixed four-byte instruction rows.')));
       return;
     }
-    const res = await app.analyzeFunctionAt(addr, { signal: routeSignal });
-    if (!viewCurrent()) return;
+    const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });
+    if (!viewCurrent() || tabSignal.aborted) return;
     if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
     renderFlow(res);
   };
 
   const renderCalls = async () => {
+    const tabSignal = tabRenderScope.spawn('render-calls');
     content.replaceChildren(loadingState(text('呼び出し関係を集めています…', 'Mapping calls…')));
     try {
       await app.ensureProgram();
-      if (!viewCurrent()) return;
+      if (!viewCurrent() || tabSignal.aborted) return;
       if (!app.program || app.program.unsupported || (app.program.graphCompleteness && !app.program.graphCompleteness.supported)) {
         content.replaceChildren(emptyState(
           text('呼び出し関係を構築できません', 'Call graph unsupported'),
@@ -3607,7 +3601,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       shell.append(listsGrid);
       content.replaceChildren(shell);
     } catch (err) {
-      if (routeSignal.aborted) return;
+      if (tabSignal.aborted || routeSignal.aborted) return;
       throw err;
     }
   };
@@ -3676,7 +3670,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     content.replaceChildren(...nodes);
   };
 
-  const renderEvidenceTab = async (tabSignal = routeSignal) => {
+  const renderEvidenceTab = async () => {
+    const tabSignal = tabRenderScope.spawn('render-evidence');
     content.replaceChildren(loadingState(text('根拠を集めています…', 'Collecting evidence…')));
     if (app.analysisQueries) {
       try {
@@ -3843,8 +3838,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     } else if (tab === 'flow') {
       void renderFlowTab().catch(() => {});
     } else if (tab === 'evidence') {
-      const tabSignal = tabRenderScope.spawn('rename-refresh-evidence');
-      void renderEvidenceTab(tabSignal).catch(() => {});
+      void renderEvidenceTab().catch(() => {});
     } else if (tab === 'overview' || !tab) {
       const tabSignal = tabRenderScope.spawn('rename-refresh-overview');
       void app.analyzeFunctionAt(addr, { signal: tabSignal })
@@ -3864,8 +3858,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       } else if (tab === 'flow') {
         await renderFlowTab();
       } else if (tab === 'evidence') {
-        const tabSignal = tabRenderScope.spawn('initial-evidence');
-        await renderEvidenceTab(tabSignal);
+        await renderEvidenceTab();
       } else {
         const tabSignal = tabRenderScope.spawn('initial-overview');
         const res = await app.analyzeFunctionAt(addr, { signal: tabSignal });

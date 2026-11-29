@@ -445,7 +445,7 @@ export function runAggregatePass(context = {}, budget = {}, area = null) {
   }
 
   const regions = [];
-  const orderedGroups = [...grouped.entries()].sort((left, right) => left[0].localeCompare(right[0]));
+  const orderedGroups = [...grouped.entries()].sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
   // Dropping whole regions to fit maxRegions discards evidence, so it marks
   // the published facts partial rather than complete (#5295).
   if (orderedGroups.length > limits.maxRegions) { truncatedByLimit = true; budgetExhausted = true; }

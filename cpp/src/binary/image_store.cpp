@@ -1103,6 +1103,7 @@ HexStatus hex_image_open(const uint8_t* data, uint32_t len, HexImageHandle* out_
   if (st != HEX_OK) return st;
 
   // Persist raw bytes (zero-copy if caller already used hex_image_alloc_input)
+  const size_t image_mark = g_active_image_arena->used();
   const uint8_t* stored_raw = data;
   if (!ptr_in_image_arena(data, len)) {
     uint8_t* dst = static_cast<uint8_t*>(g_active_image_arena->alloc_bytes(len, 16u));
@@ -1115,7 +1116,10 @@ HexStatus hex_image_open(const uint8_t* data, uint32_t len, HexImageHandle* out_
   const uint32_t sec_count = static_cast<uint32_t>(secs.size());
   if (sec_count > 0u) {
     stored_secs = g_active_image_arena->alloc<HexSectionInfo>(sec_count);
-    if (!stored_secs) return HEX_ERR_OOM;
+    if (!stored_secs) {
+      g_active_image_arena->restore(image_mark);
+      return HEX_ERR_OOM;
+    }
     hex::mem_copy(stored_secs, secs.data(), sec_count * sizeof(HexSectionInfo));
   }
 

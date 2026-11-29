@@ -1,0 +1,52 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { explainDecompiledLine, withLineNotes } from '../../js/decompiler/line-notes.js';
+
+const ja = (t) => explainDecompiledLine(t)?.ja ?? null;
+
+test('line notes explain loads, stores and calls in plain words', () => {
+  assert.equal(ja('x8 = *(uint32_t *)(uintptr_t)x0;'), 'x0 の場所から 4 バイト読み、x8 に入れる');
+  assert.equal(ja('*(uint64 *)((uintptr_t)(x0) + 8) = x20;'), 'x0 + 8 の場所へ x20 を 8 バイト書き込む');
+  assert.equal(ja('x0 = (uint64)(uintptr_t)malloc((size_t)x0);'), 'malloc を呼び、戻り値を x0 に入れる');
+  assert.equal(ja('free((void *)x0);'), 'free を呼ぶ');
+});
+
+test('line notes put simple conditions in words, including negations', () => {
+  assert.equal(ja('if (x0 == 0) return x0;'), 'x0 が 0 のとき、x0 を返して関数を終える');
+  assert.equal(ja('if (!((uint32_t)x1 >= 8)) {'), 'x1 が 8 より小さいときだけ、次の { } を実行する');
+  assert.equal(ja('} while (x9 != 0);'), 'x9 が 0 でない間、do へ戻って繰り返す');
+  assert.equal(ja('if ((uint32_t)x0 <= 0x64) {'), 'x0 が 0x64 以下のときだけ、次の { } を実行する');
+});
+
+test('line notes recognise parameters, arithmetic and register save/restore', () => {
+  assert.equal(ja('uint64 x0 = a1;'), '1 番目の引数を x0 に置く');
+  assert.equal(ja('x11 = x11 - 8;'), 'x11 から 8 を引く');
+  assert.equal(ja('--x9;'), 'x9 を 1 減らす');
+  assert.equal(ja('x9 = (uint32_t)(x1);'), 'x1 の下位 32 ビットを x9 に入れる');
+  assert.equal(ja('local_sp_0 = x29;'), 'x29 を退避する（関数の終わりで元に戻す）');
+  assert.equal(ja('x29 = local_sp_0;'), '退避しておいた x29 を元に戻す');
+});
+
+test('line notes stay silent on braces and prelude lines', () => {
+  for (const t of ['{', '}', '#include <stdio.h>', 'typedef __UINT64_TYPE__ uint64;', '']) assert.equal(explainDecompiledLine(t), null);
+});
+
+test('line notes ignore string contents and trailing comments', () => {
+  assert.equal(ja('x0 = printf("a = b; if (x) return 1;", x1); // note'), 'printf を呼び、戻り値を x0 に入れる');
+});
+
+test('line notes come in English too', () => {
+  assert.equal(explainDecompiledLine('return x0;').en, 'return x0 and leave');
+});
+
+test('withLineNotes fills only missing notes', () => {
+  const out = withLineNotes([
+    { kind: 'stmt', text: 'x8 = 1;', note: null },
+    { kind: 'stmt', text: 'x9 = 2;', note: 'kept' },
+    { kind: 'sig', text: 'int f(void)' },
+  ]);
+  assert.equal(out[0].note, 'x8 に 1 を入れる');
+  assert.equal(out[1].note, 'kept');
+  assert.equal(out[2].note, undefined);
+});

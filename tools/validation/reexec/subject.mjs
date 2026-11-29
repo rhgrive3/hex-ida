@@ -18,6 +18,8 @@
  * Usage: node subject.mjs <binary> <functionName>
  * Prints one JSON object on stdout. Exit 0 on a produced result, 1 otherwise.
  */
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { openProduct } from '../public-benchmark/product-host.mjs';
 import * as telemetry from '../../../js/core/wasm-telemetry.js';
 import { formatCleanViewLines } from '../../../js/decompiler/clean-view.js';
@@ -124,6 +126,6 @@ async function main() {
   process.exitCode = out.state === 'DECOMPILED' ? 0 : 1;
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   await main();
 }

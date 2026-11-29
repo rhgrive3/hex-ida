@@ -126,7 +126,7 @@ async function decodedPointer(get, raw, storageAddress = null) {
       return pointerTableAddress(resolved);
     } catch { return null; }
   }
-  return sanitizePointer(raw, get.base);
+  return sanitizePointer(raw, get.base, get.pointerFormat);
 }
 
 async function ptr(get, addr) { const b = await get(addr, pointerBytesOf(get)); return b ? decodedPointer(get, readWord(get, b, 0), addr) : null; }
@@ -594,6 +594,7 @@ export async function parseObjcExtendedMetadata(read, sections = {}, opts = {}) 
   get.__objcExtended = extendedCtx;
   get.pointerBytes = pointerAbi.bytes;
   get.base = opts.imageBase == null ? null : pointerTableAddress(opts.imageBase);
+  get.pointerFormat = opts.pointerFormat ?? sections?.pointerFormat ?? sections?.pointer_format ?? null;
   get.resolvePointer = opts.resolvePointer || opts.binaryImage?.resolvePointer || opts.binaryImage?.decodePointer || null;
   get.validateImplementation = typeof opts.validateImplementation === 'function' ? opts.validateImplementation : null;
   get.requireImplementationProof = opts.requireImplementationProof === true;

@@ -325,7 +325,7 @@ export function classifyCallWithAbi(node, ir, legacyValues, options) {
 
 export function blockOrder(ir) {
   const entry = ir.blocks.find((block) => block.id === ir.entryBlockId);
-  const rest = ir.blocks.filter((block) => block.id !== ir.entryBlockId).slice().sort((a, b) => a.id.localeCompare(b.id));
+  const rest = ir.blocks.filter((block) => block.id !== ir.entryBlockId).slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return entry ? [entry, ...rest] : rest;
 }
 
@@ -441,9 +441,9 @@ function variableVersions(ir, ssa, stateByKey) {
       if (!list) { list = []; groups.set(publicIdentity, list); }
       list.push(definition);
     }
-    for (const [publicIdentity, definitions] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-      const entries = definitions.filter((definition) => definition.kind === 'entry').sort((a, b) => a.valueId.localeCompare(b.valueId));
-      const others = definitions.filter((definition) => definition.kind !== 'entry').sort((a, b) => a.definitionId.localeCompare(b.definitionId));
+    for (const [publicIdentity, definitions] of [...groups.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+      const entries = definitions.filter((definition) => definition.kind === 'entry').sort((a, b) => (a.valueId < b.valueId ? -1 : a.valueId > b.valueId ? 1 : 0));
+      const others = definitions.filter((definition) => definition.kind !== 'entry').sort((a, b) => (a.definitionId < b.definitionId ? -1 : a.definitionId > b.definitionId ? 1 : 0));
       for (const definition of entries) map.set(definition.valueId, { reg: publicIdentity, version: 0, stateKey: definition.variableKey });
       others.forEach((definition, index) => map.set(definition.valueId, { reg: publicIdentity, version: index + 1, stateKey: definition.variableKey }));
     }
@@ -457,8 +457,8 @@ function variableVersions(ir, ssa, stateByKey) {
     if (!list) { list = []; fallbackGroups.set(publicIdentity, list); }
     list.push(value);
   }
-  for (const [publicIdentity, values] of [...fallbackGroups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    values.sort((a, b) => a.id.localeCompare(b.id));
+  for (const [publicIdentity, values] of [...fallbackGroups.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+    values.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     let version = 0;
     for (const value of values) map.set(value.id, { reg: publicIdentity, version: value.kind === 'entry' ? 0 : ++version, stateKey: value.variableKey });
   }
