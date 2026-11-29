@@ -42,7 +42,8 @@ const nonCallableCancellation = await runSingleTool(
   { isCancelled:true },
 );
 assert.deepEqual(nonCallableCancellation.seen, ['needle']);
-assert.equal(nonCallableCancellation.result.stats.toolCalls, 1);
+assert.equal(nonCallableCancellation.result.observations.length, 1);
+assert.equal(nonCallableCancellation.result.stats.toolCalls, 2);
 assert.ok(!nonCallableCancellation.result.missingEvidence.includes('cancelled'));
 
 // A real callback remains authoritative.

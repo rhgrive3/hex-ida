@@ -536,7 +536,7 @@ function isOrrImmediate(word) {
   return ((w & 0x7f800000) >>> 0) === 0x32000000;
 }
 
-function classifyUnsupportedArm64Insn(word, insn) {
+function classifyUnsupportedArm64Insn(word, insn, wordCount = 0) {
   const w = word >>> 0;
   const mn = String(insn?.mn ?? insn?.mnemonic ?? '').trim().toLowerCase();
   const ops = String(insn?.ops ?? insn?.opStr ?? '');
@@ -556,7 +556,7 @@ function classifyUnsupportedArm64Insn(word, insn) {
   if (((w & 0xff201fe0) >>> 0) === 0x1e201000) {
     return 'unsupported_insn:fmov';
   }
-  if (((w & 0x7f800000) >>> 0) === 0x12800000) {
+  if (wordCount === 2 && ((w & 0x7f800000) >>> 0) === 0x12800000) {
     return 'unsupported_insn:movn';
   }
   return null;
@@ -850,24 +850,57 @@ function parseElf64SectionsAndSyms(fileBytes) {
     }
   }
   const relativeRelocs = [];
+  const symbolRelocs = new Map();
+  const readElfStr = (off, sz, idx) => {
+    if (off + idx >= fileBytes.length || idx >= sz) return '';
+    let end = off + idx;
+    const lim = Math.min(fileBytes.length, off + sz);
+    while (end < lim && fileBytes[end] !== 0) end++;
+    let s = '';
+    for (let k = off + idx; k < end; k++) s += String.fromCharCode(fileBytes[k]);
+    return s;
+  };
   for (const sec of secs) {
     if (sec.type === 4) { // SHT_RELA
       const entsize = sec.entsize >= 24 ? sec.entsize : 24;
       const count = Math.floor(Number(sec.size) / entsize);
       const base = Number(sec.offset);
+      const symSec = sec.link < secs.length ? secs[sec.link] : null;
+      const strSec = (symSec && symSec.link < secs.length) ? secs[symSec.link] : null;
+      const symEntSize = (symSec && symSec.entsize >= 24) ? symSec.entsize : 24;
+      const symCount = symSec ? Math.floor(Number(symSec.size) / symEntSize) : 0;
+      const symBase = symSec ? Number(symSec.offset) : 0;
+      const strOff = strSec ? Number(strSec.offset) : 0;
+      const strSize = strSec ? Number(strSec.size) : 0;
       for (let i = 0; i < count; i += 1) {
         const ep = base + i * entsize;
         if (ep + 24 > fileBytes.length) break;
         const rOffset = dv.getBigUint64(ep, true);
         const rInfo = dv.getBigUint64(ep + 8, true);
-        if ((rInfo & 0xFFFFFFFFn) === 1027n) { // R_AARCH64_RELATIVE
+        const rType = rInfo & 0xFFFFFFFFn;
+        if (rType === 1027n) { // R_AARCH64_RELATIVE
           const rAddend = dv.getBigInt64(ep + 16, true);
           relativeRelocs.push({ offset: rOffset, addend: rAddend });
+        } else if ((rType === 1025n || rType === 1026n || rType === 257n) && symSec && strSec) {
+          // R_AARCH64_GLOB_DAT (1025), R_AARCH64_JUMP_SLOT (1026), R_AARCH64_ABS64 (257)
+          const rSym = Number(rInfo >> 32n);
+          if (rSym > 0 && rSym < symCount) {
+            const symEp = symBase + rSym * symEntSize;
+            if (symEp + 24 <= fileBytes.length) {
+              const stName = dv.getUint32(symEp, true);
+              const rawSymName = readElfStr(strOff, strSize, stName);
+              const cleanName = rawSymName.split('@')[0];
+              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanName)) {
+                const rAddend = dv.getBigInt64(ep + 16, true);
+                symbolRelocs.set(rOffset, { name: cleanName, type: Number(rType), addend: rAddend });
+              }
+            }
+          }
         }
       }
     }
   }
-  const info = { secs, syms, relativeRelocs };
+  const info = { secs, syms, relativeRelocs, symbolRelocs };
   ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
@@ -1155,44 +1188,60 @@ function parseFormatSpecifiers(fmt, kind, fmtRegIndex) {
   return { args, regs, needUintptr };
 }
 
-function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx) {
+function extractInlinePrefixStmts(line, callMarker) {
+  if (!callMarker || typeof line !== 'string') return [];
+  const pos = line.indexOf(callMarker);
+  if (pos <= 0) return [];
+  let prefix = line.slice(0, pos);
+  const bracePos = prefix.lastIndexOf('{');
+  if (bracePos >= 0) prefix = prefix.slice(bracePos + 1);
+  return prefix.split(';').map((s) => s.trim()).filter(Boolean).map((s) => `${s};`);
+}
+
+function resolveFormatStringBeforeLine(lines, lineIdx, fmtRegIndex, binaryCtx, callMarker = null) {
   const regName = `x${fmtRegIndex}`;
   const assignRe = new RegExp(`^\\s*${regName}\\s*=\\s*(.+);\\s*$`);
-  const stopLine = Math.max(0, lineIdx - 16);
-  for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) continue;
-    if (trimmed === '{' || trimmed === '}' || trimmed.startsWith('return ') || trimmed.startsWith('goto ')) break;
+  const inspectStmt = (trimmed) => {
+    if (!trimmed) return { done: false };
+    if (trimmed === '{' || trimmed === '}' || trimmed.startsWith('return ') || trimmed.startsWith('goto ')) return { done: true, value: null };
     const m = trimmed.match(assignRe);
     if (!m) {
-      if (trimmed.includes('sub_') && trimmed.includes('(')) break;
-      continue;
+      if (trimmed.includes('sub_') && trimmed.includes('(')) return { done: true, value: null };
+      return { done: false };
     }
     const rhs = m[1].trim();
     const litM = rhs.match(/"((?:\\.|[^"\\])*)"/);
-    if (litM) return unescapeCStringLiteral(litM[1]);
+    if (litM) return { done: true, value: unescapeCStringLiteral(litM[1]) };
     const globM = rhs.match(/(?:__hex_)?global_([0-9A-Fa-f]+)(?:_buf)?\b/);
     if (globM) {
       const s = readCStringFromBinary(BigInt(`0x${globM[1]}`), { ...binaryCtx, escape: false });
-      if (s != null) return s;
+      if (s != null) return { done: true, value: s };
     }
     const hexM = rhs.match(/\b0x([0-9A-Fa-f]+)(?:ULL|UL|LL|U|L)?\b/);
     if (hexM) {
       const s = readCStringFromBinary(BigInt(`0x${hexM[1]}`), { ...binaryCtx, escape: false });
-      if (s != null) return s;
+      if (s != null) return { done: true, value: s };
     }
-    break;
+    return { done: true, value: null };
+  };
+  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
+  for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
+    const res = inspectStmt(inlineStmts[k]);
+    if (res.done) return res.value;
+  }
+  const stopLine = Math.max(0, lineIdx - 16);
+  for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
+    const res = inspectStmt(lines[i].trim());
+    if (res.done) return res.value;
   }
   return null;
 }
 
-function inferCallerDefinedArgRegs(lines, lineIdx) {
+function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
   let maxInt = -1;
   let maxFp = -1;
-  const stopLine = Math.max(0, lineIdx - 16);
-  for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) continue;
+  const inspectStmt = (trimmed) => {
+    if (!trimmed) return false;
     if (
       trimmed === '{'
       || trimmed === '}'
@@ -1200,22 +1249,34 @@ function inferCallerDefinedArgRegs(lines, lineIdx) {
       || trimmed.startsWith('goto ')
       || /^[A-Za-z_][A-Za-z0-9_]*:\s*$/.test(trimmed)
     ) {
-      break;
+      return true;
     }
     // Stop at a prior call statement
     if (/\b(?:sub_[0-9A-Fa-f]+|[A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*;$/.test(trimmed) && !trimmed.includes('__hex_')) {
-      break;
+      return true;
     }
     const xm = trimmed.match(/^x([0-7])\s*=/);
     if (xm) {
       const k = Number(xm[1]);
       if (k > maxInt) maxInt = k;
-      continue;
+      return false;
     }
     const dm = trimmed.match(/^d([0-7])\s*=/);
     if (dm) {
       const k = Number(dm[1]);
       if (k > maxFp) maxFp = k;
+    }
+    return false;
+  };
+  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
+  let stopped = false;
+  for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
+    if (inspectStmt(inlineStmts[k])) { stopped = true; break; }
+  }
+  if (!stopped) {
+    const stopLine = Math.max(0, lineIdx - 16);
+    for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
+      if (inspectStmt(lines[i].trim())) break;
     }
   }
   return {
@@ -2108,6 +2169,27 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     if (functionPrototype) {
       earlyOut = applyFunctionPrototypeToC(earlyOut, functionPrototype);
     }
+    if (allowGeneralObjcWasm) {
+      const missingTds = [];
+      const tdSpecs = [
+        ['uint8', 'typedef __UINT8_TYPE__ uint8;'],
+        ['int8', 'typedef __INT8_TYPE__ int8;'],
+        ['uint16', 'typedef __UINT16_TYPE__ uint16;'],
+        ['int16', 'typedef __INT16_TYPE__ int16;'],
+        ['uint32', 'typedef __UINT32_TYPE__ uint32;'],
+        ['int32', 'typedef __INT32_TYPE__ int32;'],
+        ['uint64', 'typedef __UINT64_TYPE__ uint64;'],
+        ['int64', 'typedef __INT64_TYPE__ int64;'],
+      ];
+      for (const [ty, decl] of tdSpecs) {
+        if (new RegExp(`\\b${ty}\\b`).test(earlyOut) && !earlyOut.includes(decl)) {
+          missingTds.push(decl);
+        }
+      }
+      if (missingTds.length > 0) {
+        earlyOut = `/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n${missingTds.join('\n')}\n${earlyOut}`;
+      }
+    }
     if (earlyOut === text) {
       return { text, addedLines: 0, bodyAddedLines: 0, rawSigLine: -1, outerSigLine: -1, hasUnprovenCallArgs: false };
     }
@@ -2186,7 +2268,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
           const outLines = out.split('\n');
           for (let li = 0; li < outLines.length; li += 1) {
             if (!outLines[li].includes(bareCall)) continue;
-            const fmt = resolveFormatStringBeforeLine(outLines, li, va.fmtRegIndex, binaryCtx);
+            const fmt = resolveFormatStringBeforeLine(outLines, li, va.fmtRegIndex, binaryCtx, bareCall);
             let vaArgs = [];
             if (fmt != null) {
               const parsed = parseFormatSpecifiers(fmt, va.kind, va.fmtRegIndex);
@@ -2195,7 +2277,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
               for (const r of parsed.regs) extraRegs.add(r);
             } else {
               hasUnprovenCallArgs = true;
-              const inferred = inferCallerDefinedArgRegs(outLines, li);
+              const inferred = inferCallerDefinedArgRegs(outLines, li, bareCall);
               for (let k = va.fmtRegIndex + 1; k < inferred.intCount; k += 1) {
                 vaArgs.push(`x${k}`);
                 extraRegs.add(`x${k}`);
@@ -2568,7 +2650,22 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       return `static _Alignas(16) uint8_t __hex_global_${hex}_buf[${bytes.length}] = { ${arr} };`;
     });
     out = out.replace(/^static uint64 global_([0-9A-Fa-f]+) = 0;$/gm, (full, hex) => {
-      const bytes = readBinaryBytesAt(BigInt(`0x${hex}`), 8, { readBytes, fileBytes, sections });
+      const gAddr = BigInt(`0x${hex}`);
+      const symRel = elfInfoShared?.symbolRelocs?.get(gAddr);
+      if (symRel && symRel.name) {
+        changed = true;
+        needUintptr = true;
+        if (symRel.name === 'stdin' || symRel.name === 'stdout' || symRel.name === 'stderr') {
+          headers.add('<stdio.h>');
+        } else if (!STANDARD_C_POSIX_DECLARED.has(symRel.name)) {
+          extraProtos.add(`extern uint64 ${symRel.name};`);
+        }
+        if (symRel.addend && symRel.addend !== 0n) {
+          return `#define global_${hex} ((uint64)((uintptr_t)&${symRel.name} + (${symRel.addend.toString()}LL)))`;
+        }
+        return `#define global_${hex} ((uint64)(uintptr_t)&${symRel.name})`;
+      }
+      const bytes = readBinaryBytesAt(gAddr, 8, { readBytes, fileBytes, sections });
       if (!bytes || bytes.length === 0) return full;
       changed = true;
       let val = 0n;
@@ -2771,7 +2868,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       return noteFallback('decompile', 'invalid_word');
     }
     if (checkStrictTinyFilter) {
-      const reason = classifyUnsupportedArm64Insn(w >>> 0, insns ? insns[i] : null);
+      const reason = classifyUnsupportedArm64Insn(w >>> 0, insns ? insns[i] : null, count);
       if (reason) return noteFallback('decompile', reason);
     }
   }

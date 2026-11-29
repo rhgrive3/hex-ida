@@ -2163,6 +2163,8 @@ HexStatus try_emit_x86_64_general(
   // Pass 0: Decode all instructions (never fail on unknown/truncated opcodes).
   uint32_t off = 0u;
   uint32_t insn_count = 0u;
+  uint32_t valid_insn_count = 0u;
+  bool saw_truncated = false;
   while (off < byte_len && insn_count < kMaxGeneralX86Insns) {
     GeneralInsn& gi = insns[insn_count];
     const uint64_t cur_pc = base_addr + static_cast<uint64_t>(off);
@@ -2231,7 +2233,14 @@ HexStatus try_emit_x86_64_general(
       }
       off += static_cast<uint32_t>(gi.d.length);
       ++insn_count;
+      ++valid_insn_count;
       continue;
+    }
+    if ((gi.d.flags & HEX_X86_FLAG_TRUNCATED) != 0u) {
+      return HEX_ERR_UNSUPPORTED;
+    }
+    if (st != HEX_OK) {
+      saw_truncated = true;
     }
 
     // Fallback: emit raw byte comment and advance by 1 byte.
@@ -2246,6 +2255,9 @@ HexStatus try_emit_x86_64_general(
     gi.raw_byte = b0;
     off += 1u;
     ++insn_count;
+  }
+  if (valid_insn_count == 0u && saw_truncated) {
+    return HEX_ERR_UNSUPPORTED;
   }
 
   // Pass 1: Analyze targets, callees, globals, register usage, and flags.

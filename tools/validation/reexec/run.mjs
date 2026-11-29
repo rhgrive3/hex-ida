@@ -201,8 +201,11 @@ export async function runOneCase({ task, opt, outDir, toolchain }) {
   receipt.engine = subject.engine ?? null;
   if (subject.state !== 'DECOMPILED') return receipt;
   for (const p of PRESENTATIONS) {
+    const codeText = String(subject[p] ?? '');
     receipt.presentations[p] = await evaluatePresentation({ toolchain, task, text: subject[p], dir, name: `recompiled-${p}` });
-    receipt.presentations[p].registerLevel = /^\s*uint64 x\d+ = /m.test(String(subject[p] ?? ''));
+    receipt.presentations[p].registerLevel = /^\s*uint64 x\d+ = /m.test(codeText);
+    receipt.presentations[p].gotoCount = (codeText.match(/\bgoto\s+[A-Za-z_]/g) || []).length;
+    receipt.presentations[p].nzcvCount = (codeText.match(/\b__hex_nzcv\b/g) || []).length;
   }
   fs.writeFileSync(path.join(dir, 'decompiled-raw.c'), String(subject.raw ?? ''));
   fs.writeFileSync(path.join(dir, 'decompiled-clean.c'), String(subject.clean ?? ''));
@@ -235,13 +238,24 @@ export function summarize({ receipts, denominator, opts }) {
       const wasmPass = rows.filter((r) => r.engine === 'wasm' && r.presentations?.[p]?.state === 'PASS').length;
       const anyPass = rows.filter((r) => r.presentations?.[p]?.state === 'PASS').length;
       const wasmRows = rows.filter((r) => r.engine === 'wasm');
+      const wasmRegisterLevel = wasmRows.filter((r) => r.presentations?.[p]?.registerLevel === true).length;
+      const wasmGotoTotal = wasmRows.reduce((acc, r) => acc + (r.presentations?.[p]?.gotoCount ?? 0), 0);
+      const wasmGotoFunctions = wasmRows.filter((r) => (r.presentations?.[p]?.gotoCount ?? 0) > 0).length;
+      const wasmNzcvTotal = wasmRows.reduce((acc, r) => acc + (r.presentations?.[p]?.nzcvCount ?? 0), 0);
+      const wasmNzcvFunctions = wasmRows.filter((r) => (r.presentations?.[p]?.nzcvCount ?? 0) > 0).length;
       out[p] = {
         states,
         wasmPass,
         wasmReexecRate: rate(wasmPass, den),
         productPass: anyPass,
         productReexecRate: rate(anyPass, den),
-        wasmRegisterLevel: wasmRows.filter((r) => r.presentations?.[p]?.registerLevel === true).length,
+        wasmRegisterLevel,
+        wasmRegisterLevelRate: rate(wasmRegisterLevel, wasmRows.length),
+        wasmStructuredCount: wasmRows.length - wasmRegisterLevel,
+        wasmGotoTotal,
+        wasmGotoFunctions,
+        wasmNzcvTotal,
+        wasmNzcvFunctions,
       };
     }
     return out;
