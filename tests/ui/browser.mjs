@@ -255,6 +255,8 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
   await page.evaluate(() => {
     const app = window.__app;
     app.__explorerOriginalQueries = app.analysisQueries;
+    app.__explorerOriginalFuncs = app.symbols?.funcs;
+    if (app.symbols) app.symbols.funcs = null;
     app.analysisQueries = {
       async snapshot() { return {}; },
       async functions(_snapshot, _filter, { offset, limit }) {
@@ -289,7 +291,9 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
     await page.evaluate(() => {
       const app = window.__app;
       app.analysisQueries = app.__explorerOriginalQueries;
+      if (app.symbols) app.symbols.funcs = app.__explorerOriginalFuncs;
       delete app.__explorerOriginalQueries;
+      delete app.__explorerOriginalFuncs;
       window.__hexUi.router.navigate('/code');
     });
   }
@@ -394,9 +398,9 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
     check(`${browserName}/${viewportName}: explorer route opens`, await page.locator('[data-screen="explorer"]').count() === 1);
     await page.evaluate(() => {
       const viewer = window.__app.viewer;
-      const original = viewer.scrollByRows;
+      const original = viewer.select;
       window.__viewerKeyboardProbe = { original, calls:0 };
-      viewer.scrollByRows = function (...args) {
+      viewer.select = function (...args) {
         window.__viewerKeyboardProbe.calls++;
         return original.apply(this, args);
       };
@@ -410,7 +414,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
       check(`${browserName}/${viewportName}: Code retains its own keyboard row navigation`, await page.evaluate(() => window.__viewerKeyboardProbe.calls === 1));
     } finally {
       await page.evaluate(() => {
-        window.__app.viewer.scrollByRows = window.__viewerKeyboardProbe.original;
+        window.__app.viewer.select = window.__viewerKeyboardProbe.original;
         delete window.__viewerKeyboardProbe;
         window.__hexUi.router.navigate('/explorer/functions');
       });
@@ -469,8 +473,8 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
           check(`${browserName}/${viewportName}: pseudocode evidence actions have 24px targets`, targets.length > 0 && targets.every(r => r.w >= 24 && r.h >= 24), JSON.stringify(targets.slice(0, 3)));
           check(`${browserName}/${viewportName}: pseudocode actions retain separate code lines`, targets.every((r, i) => i === 0 || r.y >= targets[i - 1].y + targets[i - 1].h - 1));
           if (width < 600) {
-            const font = await page.locator('.ui-decompiler-provenance input').evaluate(input => parseFloat(getComputedStyle(input).fontSize));
-            check(`${browserName}/${viewportName}: provenance input avoids small-font iOS zoom`, font >= 16, String(font));
+            const fonts = await page.locator('.ui-decompiler-provenance input').evaluateAll(inputs => inputs.map(input => parseFloat(getComputedStyle(input).fontSize)));
+            check(`${browserName}/${viewportName}: provenance input avoids small-font iOS zoom`, fonts.length > 0 && fonts.every(font => font >= 16), JSON.stringify(fonts));
           }
         }
         if (tab === 'runtime') {

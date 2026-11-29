@@ -95,7 +95,7 @@ assert.equal(count, denominator.encodingCaseCount);
 // LLVM MC is independent of both the bundled Capstone decoder and the
 // MachineEffects implementation. Sample every encoding family, aliases and
 // boundary forms through its AArch64 disassembler.
-const llvmMc = ['/usr/bin/llvm-mc-18','/usr/bin/llvm-mc'].find((candidate) => fs.existsSync(candidate));
+const llvmMc = [process.env.LLVM_MC, '/usr/bin/llvm-mc-18', '/usr/bin/llvm-mc'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
 assert.ok(llvmMc, 'LLVM MC 18 AArch64 oracle is required');
 const oracleWords = [
   0x14000001,0x94000001,0x54000020,0x34000020,0xb5000021,

@@ -140,7 +140,7 @@ try{
 }finally{session.close();}
 assert.equal(count,denominator.encodingCaseCount);
 
-const llvmMc=['/usr/bin/llvm-mc-18','/usr/bin/llvm-mc'].find((candidate)=>fs.existsSync(candidate));
+const llvmMc = [process.env.LLVM_MC, '/usr/bin/llvm-mc-18', '/usr/bin/llvm-mc'].filter(Boolean).find((candidate)=>fs.existsSync(candidate));
 assert.ok(llvmMc,'LLVM MC 18 AArch64 oracle is required');
 const onePerFamily=new Map();for(const item of arm64A64FpEncodingCases())if(!onePerFamily.has(item.familyId))onePerFamily.set(item.familyId,item.word);
 const oracleInput=[...onePerFamily.values()].map((word)=>[...bytes32(word)].map((byte)=>`0x${byte.toString(16).padStart(2,'0')}`).join(' ')).join('\n');

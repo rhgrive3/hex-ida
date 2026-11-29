@@ -122,8 +122,10 @@ function targetOf(bundle) {
 {
   const target = 0xfffffffffffffff0n;
   const signExtended = branch({ rawBytes:[0xf8,0xff,0xff,0x17], explicitTarget:undefined, operandTarget:-16n, address:0x10n });
-  assert.equal(signExtended?.completeness, 'exact', signExtended?.unknownEffects?.reason);
-  assert.equal(targetOf(signExtended), target.toString());
+  assert.equal(signExtended?.completeness, 'partial', 'negative operand target fails closed per #5841');
+  const canonicalUnsigned = branch({ rawBytes:[0xf8,0xff,0xff,0x17], explicitTarget:target, operandTarget:target, address:0x10n });
+  assert.equal(canonicalUnsigned?.completeness, 'exact', canonicalUnsigned?.unknownEffects?.reason);
+  assert.equal(targetOf(canonicalUnsigned), target.toString());
 }
 // PC+4 is architectural 64-bit arithmetic as well. Conditional fallthrough and
 // direct-call continuation must wrap at the top of the address space instead of
