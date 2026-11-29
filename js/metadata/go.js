@@ -673,9 +673,9 @@ export function parseGoTypeDescriptor(buf, typeOff, options = {}) {
 
   const nameOff = i32(buf, typeOff + layout.strNameOffset(ptrSize), little);
   let name = null;
-  if (Number.isSafeInteger(options.typesBase) && nameOff != null) {
+  if (Number.isSafeInteger(options.typesBase) && options.typesBase >= 0 && nameOff != null && nameOff >= 0) {
     const strPos = options.typesBase + nameOff;
-    if (Number.isSafeInteger(strPos) && strPos >= 0) {
+    if (Number.isSafeInteger(strPos) && strPos >= options.typesBase) {
       let nameOffset = null;
       let nameLength = null;
       if (layout.minor === 16) {

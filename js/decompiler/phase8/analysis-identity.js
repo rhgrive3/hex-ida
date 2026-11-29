@@ -780,7 +780,7 @@ function semanticObject(value, seen = new Set(), skip = NO_SKIPPED_KEYS, path = 
           ];
           return [canonicalSortText(entry), entry];
         })
-        .sort((left, right) => left[0].localeCompare(right[0]))
+        .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
         .map((pair) => pair[1]),
     };
     if (ownKeys.length > 0) result.properties = semanticProperties(ownKeys);
@@ -792,7 +792,7 @@ function semanticObject(value, seen = new Set(), skip = NO_SKIPPED_KEYS, path = 
           const projected = semanticObject(item, seen, NO_SKIPPED_KEYS, `${path}.set[${index}]`, memo);
           return [canonicalSortText(projected), projected];
         })
-        .sort((left, right) => left[0].localeCompare(right[0]))
+        .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
         .map((pair) => pair[1]),
     };
     if (ownKeys.length > 0) result.properties = semanticProperties(ownKeys);
@@ -1110,10 +1110,10 @@ function irShape(ir) {
     shape.originDigest = semanticDigest(ir.origin, memo, digests, '$.origin', true);
     shape.blocks = Array.isArray(ir.blocks)
       ? ir.blocks.map((block) => blockShape(block, memo, digests, definitionCache))
-        .sort((left, right) => String(left.index).localeCompare(String(right.index))) : [];
+        .sort((left, right) => { const a = String(left.index), b = String(right.index); return a < b ? -1 : a > b ? 1 : 0; }) : [];
     shape.values = Array.isArray(ir.values)
       ? ir.values.map((value) => valueShape(value, memo, digests, definitionCache))
-        .sort((left, right) => String(left.id).localeCompare(String(right.id))) : [];
+        .sort((left, right) => { const a = String(left.id), b = String(right.id); return a < b ? -1 : a > b ? 1 : 0; }) : [];
     // Some canonical IR producers expose a flat instruction table in addition
     // to block-local `insts`. It is semantic input, not derived bookkeeping:
     // omitting it lets an in-place instruction mutation reuse a stale product.

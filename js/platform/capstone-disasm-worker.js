@@ -67,6 +67,7 @@ async function handleFor(architecture, decodeProfile = null) {
   else if (architecture === 'riscv64') { arch = M.ARCH_RISCV; mode = M.MODE_RISCV64 | (compressedInstructions ? M.MODE_RISCVC : 0) | M.MODE_LITTLE_ENDIAN; }
   else throw new Error(`Unsupported architecture: ${architecture}`);
   const hp = M._malloc(4);
+  if (!hp) throw new Error('Capstone handle allocation failed');
   const rc = M.ccall('cs_open', 'number', ['number', 'number', 'pointer'], [arch, mode, hp]);
   if (rc !== 0) { M._free(hp); throw new Error(`Capstone cannot open ${architecture} (error ${rc})`); }
   const handle = M.getValue(hp, 'i32');
@@ -83,6 +84,7 @@ async function handleFor(architecture, decodeProfile = null) {
       if (detailRc !== 0) throw new Error(`Capstone cannot enable RISC-V detail (error ${detailRc})`);
     }
     out = M._malloc(4);
+    if (!out) throw new Error('Capstone output pointer allocation failed');
     const state = { M, hp, handle, out };
     handles.set(handleKey, state);
     return state;

@@ -118,7 +118,9 @@ function receiverAliasClosure(rec, ir) {
     if (inst?.op !== 'store') continue;
     const loc = inst.loc ?? null;
     const base = loc?.base ?? inst.addr?.base ?? null;
-    if (base?.reg === 'x29' || base?.reg === 'fp' || loc?.kind === 'unknown') {
+    if (base?.reg === 'x29' || base?.reg === 'fp' || loc?.kind === 'unknown'
+        || (loc?.kind === 'stack' && (base?.reg !== 'sp' || inst.addr?.index != null))
+        || (base?.reg === 'sp' && inst.addr?.index != null)) {
       unknownStackStore = true;
       continue;
     }
@@ -130,7 +132,14 @@ function receiverAliasClosure(rec, ir) {
     }
     const width = BigInt(storeBytes(inst));
     const source = inst.args?.[0]?.value ?? inst.args?.[0] ?? null;
-    stackStores.push({ start: disp, end: disp + width, width, sourceId: source?.id == null ? null : String(source.id) });
+    stackStores.push({
+      start: disp,
+      end: disp + width,
+      width,
+      baseId: base?.id == null ? null : String(base.id),
+      frameEpoch: loc?.frameEpoch ?? null,
+      sourceId: source?.id == null ? null : String(source.id),
+    });
   }
 
   // This intentionally mirrors the producer-side receiver closure: stack
@@ -150,13 +159,17 @@ function receiverAliasClosure(rec, ir) {
         if (unknownStackStore) continue;
         const loc = inst.loc ?? null;
         const base = loc?.base ?? inst.addr?.base ?? null;
-        if (base?.reg !== 'sp') continue;
+        if (base?.reg !== 'sp' || inst.addr?.index != null) continue;
         const disp = toOffsetBig(loc?.disp ?? inst.addr?.disp);
         if (disp == null) continue;
         const width = BigInt(loadBytes(inst));
         const end = disp + width;
-        const overlapping = stackStores.filter(st => st.start < end && st.end > disp);
-        if (!overlapping.length || !overlapping.every(st => st.start === disp && st.end === end && st.sourceId !== null && aliasIds.has(st.sourceId))) continue;
+        const loadBaseId = base?.id == null ? null : String(base.id);
+        const loadFrameEpoch = loc?.frameEpoch ?? null;
+        const sameFrame = (st) => st.baseId === loadBaseId && st.frameEpoch === loadFrameEpoch;
+        const overlapping = stackStores.filter(st => st.start < end && st.end > disp && sameFrame(st));
+        const otherFrameOverlap = stackStores.some(st => st.start < end && st.end > disp && !sameFrame(st));
+        if (otherFrameOverlap || !overlapping.length || !overlapping.every(st => st.start === disp && st.end === end && st.sourceId !== null && aliasIds.has(st.sourceId))) continue;
       } else {
         continue;
       }

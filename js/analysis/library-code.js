@@ -132,12 +132,16 @@ function abortError() {
  * Result: { folded:Set<string>, byAddr:Map<string,info>, vendors:Map<string,number>, total, foldedCount }
  */
 export async function libraryIndexFor(app, { signal = null } = {}) {
+  if (signal?.aborted) throw abortError();
   const symbols = app?.symbols;
   const funcs = symbols?.funcs;
   if (!symbols || !funcs || !Number.isSafeInteger(funcs.length)) return emptyIndex();
   const gen = symbols.gen ?? 0;
   const fields = app.fields || null;
   const cxxRtti = app?.v6Workbench?.getCxxRtti?.() || null;
+  const isStale = () => (symbols.gen ?? 0) !== gen
+    || (app.fields || null) !== fields
+    || (app?.v6Workbench?.getCxxRtti?.() || null) !== cxxRtti;
   const cached = cache.get(symbols);
   if (cached && cached.gen === gen && cached.fields === fields && cached.cxxRtti === cxxRtti) return cached.index;
   const learned = learnedOf(app);
@@ -149,7 +153,7 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
       if (signal?.aborted) throw abortError();
       await new Promise((resolve) => setTimeout(resolve, 0));
       if (signal?.aborted) throw abortError();
-      if ((symbols.gen ?? 0) !== gen) return libraryIndexFor(app, { signal });
+      if (isStale()) return libraryIndexFor(app, { signal });
     }
     const addr = toBig(funcs[i]);
     if (addr == null) continue;
@@ -162,6 +166,8 @@ export async function libraryIndexFor(app, { signal = null } = {}) {
       vendors.set(info.vendor, (vendors.get(info.vendor) || 0) + 1);
     }
   }
+  if (signal?.aborted) throw abortError();
+  if (isStale()) return libraryIndexFor(app, { signal });
   const index = { folded, byAddr, vendors, total: funcs.length, foldedCount: folded.size };
   cache.set(symbols, { gen, fields, cxxRtti, index });
   return index;

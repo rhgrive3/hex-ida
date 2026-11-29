@@ -176,7 +176,10 @@ async function fetchJson(url, init = {}) {
   const attempt = createAttemptDeadline(NETWORK_ATTEMPT_DEADLINE_MS);
   try {
     const response = await fetch(url, { ...init, signal: attempt.signal, method: init.method || 'GET', credentials: 'omit', mode: 'cors', cache: 'no-store' });
-    if (response.status !== 200) throw new Error(`Hex runtime bootstrap failed (${response.status}).`);
+    if (response.status !== 200) {
+      try { await response.body?.cancel?.(); } catch {}
+      throw new Error(`Hex runtime bootstrap failed (${response.status}).`);
+    }
     return JSON.parse(await readBoundedText(response, {
       maxBytes: BOOTSTRAP_MAX_JSON_BYTES,
       overBudgetMessage: 'Hex runtime bootstrap response exceeded its byte budget.',
@@ -188,7 +191,10 @@ async function fetchBytes(url, init = {}, expectedBytes = null) {
   const attempt = createAttemptDeadline(NETWORK_ATTEMPT_DEADLINE_MS);
   try {
     const response = await fetch(url, { ...init, signal: attempt.signal, method: init.method || 'GET', credentials: 'omit', mode: 'cors', cache: 'no-store' });
-    if (response.status !== 200) throw new Error(`Hex protected runtime fetch failed (${response.status}).`);
+    if (response.status !== 200) {
+      try { await response.body?.cancel?.(); } catch {}
+      throw new Error(`Hex protected runtime fetch failed (${response.status}).`);
+    }
     return await readBoundedBytes(response, {
       maxBytes: RUNTIME_MAX_CIPHERTEXT_BYTES,
       exactBytes: Number.isSafeInteger(expectedBytes) && expectedBytes > 0 ? expectedBytes : null,

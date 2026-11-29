@@ -2255,13 +2255,18 @@ export function showClass(app, className) {
       const ul = list();
       for (const m of methods.slice(0, 80)) {
         const fnVa = m?.fnVa ?? m?.va ?? m?.addr ?? null;
-        if (fnVa == null) continue;
+        if (fnVa == null || typeof fnVa === 'boolean') continue;
+        if (typeof fnVa === 'string' && !fnVa.trim()) continue;
+        if (typeof fnVa === 'number' && !Number.isSafeInteger(fnVa)) continue;
+        let fnBig = null;
+        try { fnBig = typeof fnVa === 'bigint' ? fnVa : BigInt(typeof fnVa === 'string' ? fnVa.trim() : fnVa); } catch { continue; }
+        if (fnBig < 0n) continue;
         const slotText = Number.isSafeInteger(m?.slotIndex) ? `vslot[${m.slotIndex}]` : 'vmethod';
-        const symName = app.symbols?.nameAt?.(BigInt(fnVa));
+        const symName = app.symbols?.nameAt?.(fnBig);
         ul.append(tapRow(symName || `${resolvedName}::${slotText}`, {
-          sub: `${slotText}  ·  ${addrHex(BigInt(fnVa))}`,
+          sub: `${slotText}  ·  ${addrHex(fnBig)}`,
           right: '›',
-          onTap: () => { sheet.close(); showFunctionReport(app, BigInt(fnVa)); },
+          onTap: () => { sheet.close(); showFunctionReport(app, fnBig); },
         }));
       }
       body.append(ul);

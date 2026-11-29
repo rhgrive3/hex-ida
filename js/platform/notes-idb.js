@@ -183,14 +183,15 @@ export class NotesIdbBackend {
     }
 
     this._closed = false;
-    this._openPromise = new Promise((resolve, reject) => {
+    let syncFailed = false;
+    const openPromise = new Promise((resolve, reject) => {
       let settled = false;
       let req;
       try {
         req = this._idbFactory.open(this._dbName, NOTES_IDB_VERSION);
       } catch (err) {
         settled = true;
-        this._openPromise = null;
+        syncFailed = true;
         reject(normalizeNotesIdbError(err, 'Failed to open IndexedDB'));
         return;
       }
@@ -259,7 +260,8 @@ export class NotesIdbBackend {
       };
     });
 
-    return this._openPromise;
+    if (!syncFailed) this._openPromise = openPromise;
+    return openPromise;
   }
 
   /**

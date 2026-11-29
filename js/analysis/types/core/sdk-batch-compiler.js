@@ -248,7 +248,7 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     name: f.name,
     retHexType: parseTypeStringToHex(f.retHexType ?? f.returnType ?? 'void', typeNameToTid),
     paramHexTypes: (f.paramHexTypes || f.params || []).map((p) =>
-      parseTypeStringToHex(typeof p === 'object' ? p.type : p, typeNameToTid)
+      parseTypeStringToHex(p && typeof p === 'object' ? p.type : p, typeNameToTid)
     ),
     flags: (f.isVariadic ? SIG_FLAG.VARIADIC : 0) | (f.flags || 0),
     fmtArgIdx: f.fmtArgIdx !== undefined ? f.fmtArgIdx : 0xFF,

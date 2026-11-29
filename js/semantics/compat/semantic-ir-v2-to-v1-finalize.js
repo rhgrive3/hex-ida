@@ -642,7 +642,7 @@ function recoverStackSlots(projected) {
     const signs = signsByMagnitude.get(magnitude.toString());
     if (signs?.positive && signs?.negative) slot.name = `var_p${magnitude.toString(16)}`;
   }
-  projected.stackSlots = slots.sort((left, right) => left.offset < right.offset ? -1 : left.offset > right.offset ? 1 : left.key.localeCompare(right.key));
+  projected.stackSlots = slots.sort((left, right) => left.offset < right.offset ? -1 : left.offset > right.offset ? 1 : (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
 }
 
 export function finalizeLegacyProjection(projected, observer = null, stateObserver = null) {

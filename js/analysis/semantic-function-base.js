@@ -807,7 +807,7 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
       // aggregate lane list.  Check it before inspecting pieces so a copied
       // result cannot smuggle direct lanes alongside an invalid pointer proof.
       const hidden = classified.hiddenResultPointer;
-      const hiddenReg = typeof hidden === 'object' ? hidden.input : null;
+      const hiddenReg = hidden && typeof hidden === 'object' ? hidden.input : null;
       if (classified.resultLocation === 'memory' && typeof hiddenReg === 'string'
         && canonicalAbiHiddenResult(classified, hidden)) {
         return [{

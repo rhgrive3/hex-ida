@@ -115,7 +115,7 @@
         while (cur < end && out.length <= maxSelector) {
           if (!budget.takeOperation()) return null;
           const p = await pageFor(r, cur);
-          if (!p) return null;
+          if (!p || !p.bytes || p.offset >= p.bytes.length) return null;
           while (p.offset < p.bytes.length && cur < end && out.length <= maxSelector) {
             const ch = p.bytes[p.offset++];
             if (ch === 0) return out || null;
@@ -168,7 +168,8 @@
           if (kind === Words.KIND.BRANCH || kind === Words.KIND.RET) {
             if (start !== null && selref != null) {
               const rawSelref = await slotOf(selref);
-              const p = rawSelref == null ? null : sanitizePointer(rawSelref, imageBase);
+              const pointerFormat = options?.pointerFormat ?? slice.info?.pointerFormat ?? null;
+              const p = rawSelref == null ? null : sanitizePointer(rawSelref, imageBase, pointerFormat);
               const sel = p == null ? null : await textAt(p);
               if (sel && budget.takeName()) {
                 const via = target == null ? null : gotName.get(target.toString());
