@@ -552,8 +552,18 @@ export function applyWorkspaceProject(app, project){
         // selected (secondary code sections, data regions, ...); invalid
         // addresses stay silently skipped exactly as before (#5944).
         const regions=app.store?.get?.('regions')||[];
-        const target=regions.find((r)=>!r.zerofill&&r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
-        if(target)app.goToAddress(curAddr,{history:false});
+        const matchesAddr=(r)=>Boolean(r&&!r.zerofill&&r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
+        let target=regions.find(matchesAddr)||null;
+        if(!target){
+          const raw=app.store?.get?.('fileInfo')?.raw||null;
+          if(raw&&(regions.length===0||app.store?.get?.('currentRegion')===raw)&&matchesAddr(raw))target=raw;
+        }
+        if(target){
+          if(target.id==='raw'&&app.store?.get?.('currentRegion')!==target&&typeof app.selectRegion==='function'){
+            app.selectRegion(target,{silent:true});
+          }
+          app.goToAddress(curAddr,{history:false});
+        }
       }else{
         const region = (app.regionForAddress ? app.regionForAddress(curAddr) : null) || app.codeRegion?.();
         if(region && curAddr >= region.vmAddr && curAddr < region.vmAddr + region.size){

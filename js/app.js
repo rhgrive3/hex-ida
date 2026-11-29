@@ -2778,6 +2778,7 @@ export class App {
         this.navigation.onChange?.(this.navigation.snapshot());
       }
 
+      let restoredPosition = false;
       if (restoreNavigation && resume.lastAddress != null) {
         let lastAddr = null;
         try {
@@ -2785,12 +2786,30 @@ export class App {
         } catch { lastAddr = null; }
         if (lastAddr != null) {
           const regions = this.store.get('regions') || [];
-          const target = regions.find(
-            (r) => !r.zerofill && r.size > 0n && lastAddr >= r.vmAddr && lastAddr < r.vmAddr + r.size,
-          );
-          if (target) this.goToAddress(lastAddr, { history: false });
+          const raw = this.store.get('fileInfo')?.raw || null;
+          const matchesAddr = (r) => Boolean(r && !r.zerofill && r.size > 0n && lastAddr >= r.vmAddr && lastAddr < r.vmAddr + r.size);
+          let target = null;
+          if (resume.lastRegionId) {
+            if (raw && raw.id === resume.lastRegionId && matchesAddr(raw)) {
+              target = raw;
+            } else {
+              target = regions.find((r) => r.id === resume.lastRegionId && matchesAddr(r)) || null;
+            }
+          }
+          if (!target) {
+            target = regions.find(matchesAddr) || (regions.length === 0 && matchesAddr(raw) ? raw : null);
+          }
+          if (target) {
+            const cur = this.store.get('currentRegion');
+            if (cur !== target && (target === raw || Boolean(resume.lastRegionId) || Boolean(cur))) {
+              this.selectRegion(target, { silent: true });
+            }
+            this.goToAddress(lastAddr, { history: false });
+            restoredPosition = true;
+          }
         }
-      } else if (restoreNavigation && resume.lastRegionId) {
+      }
+      if (!restoredPosition && restoreNavigation && resume.lastRegionId) {
         const regions = this.store.get('regions') || [];
         const raw = this.store.get('fileInfo')?.raw || null;
         const target = regions.find((r) => r.id === resume.lastRegionId && !r.zerofill && r.size > 0n)
