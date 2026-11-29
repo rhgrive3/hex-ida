@@ -28,6 +28,7 @@ import { addrHex } from './format.js';
 import { decompile, decompiledText } from './decompile.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
+import { idaStyleLines } from './decompiler/ida-style.js';
 import { decompilerSourceRows, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
@@ -499,10 +500,9 @@ export async function showDecompiler(app, addr) {
         elideDeadSpills: true,
         foldCalleeSavedSpills: true,
         refineAppleSwift: true,
-        idaStyle: true,
-        hideCompilePrelude: true,
       });
-      cleanLinesCache = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
+      const base = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
+      cleanLinesCache = idaStyleLines(base, { hideCompilePrelude: true }).lines;
     }
     return cleanLinesCache;
   }

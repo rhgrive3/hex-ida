@@ -6,14 +6,11 @@
  *  2. Conservatively and soundly elides dead stack spill assignments (`var_XX = <pure>;`) and unused local declarations.
  *  3. Conservatively folds ARM64 callee-saved register prologue/epilogue stack spill save/restore pairs.
  *  4. Delegates ObjC / Swift / ARC / 4-ABI symbol demangling to `refineAppleSwiftDecompile`.
- *  5. Optional (`idaStyle: true`): IDA-style readability pass from `./ida-style.js`
- *     (hidden compile prelude, folded register copies, `vN // x8` names, `_DWORD` access).
  *
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
 import { refineAppleSwiftDecompile } from './apple-arc-swift-pass.js';
-import { idaStyleLines } from './ida-style.js';
 
 const PRELUDE_TYPEDEF_ALIASES = new Set([
   'uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'uint64', 'int64',
@@ -892,7 +889,6 @@ function createEmptyStats() {
     arcLinesRemoved: 0,
     symbolsDemangled: 0,
     duplicateAsmCollapsed: 0,
-    idaStyleApplied: false,
   };
 }
 
@@ -909,8 +905,6 @@ export function formatCleanViewLines(lines, options = {}) {
     foldCalleeSavedSpills = true,
     refineAppleSwift = true,
     collapseDuplicateAsm = true,
-    idaStyle = false,
-    hideCompilePrelude = true,
   } = options;
 
   const stats = createEmptyStats();
@@ -1033,13 +1027,6 @@ export function formatCleanViewLines(lines, options = {}) {
       i++;
     }
     current = deduped;
-  }
-
-  // 6. IDA-style readability (display-only, meaning-preserving)
-  if (idaStyle) {
-    const ida = idaStyleLines(current, { hideCompilePrelude });
-    current = ida.lines;
-    stats.idaStyleApplied = ida.applied;
   }
 
   return { lines: current, stats };

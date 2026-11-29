@@ -3,6 +3,7 @@ import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
+import { idaStyleLines } from '../decompiler/ida-style.js';
 import { h, uiButton } from './primitives.js';
 
 const EMPTY = Object.freeze([]);
@@ -732,10 +733,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
       hideTypedefPrelude: false,
       elideDeadSpills: true,
       refineAppleSwift: true,
-      idaStyle: options.idaStyle !== false,
-      hideCompilePrelude: false,
     });
-    const cleanLines = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
+    const baseClean = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
+    const cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false }).lines;
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
     // view until the reader decides for themselves.

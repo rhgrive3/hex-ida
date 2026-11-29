@@ -151,11 +151,12 @@ test('IDA style returns the input unchanged when it cannot find a function', () 
   assert.deepEqual(out, lines);
 });
 
-test('Clean View enables the IDA pass only when asked', () => {
+test('IDA style composes with the Clean View passes', () => {
   const lines = FIND.split('\n');
-  assert.equal(formatCleanViewLines(lines).stats.idaStyleApplied, false);
-  const on = formatCleanViewLines(lines, { idaStyle: true });
-  assert.equal(on.stats.idaStyleApplied, true);
+  const base = formatCleanViewLines(lines).lines;
+  assert.ok(!base.join('\n').includes('_DWORD'), 'Clean View itself stays unchanged');
+  const on = idaStyleLines(base);
+  assert.equal(on.applied, true);
   assert.ok(on.lines.join('\n').includes('_DWORD'));
 });
 
