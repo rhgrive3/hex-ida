@@ -125,7 +125,7 @@ function arm64PauthLrFallback(bytes, offset, address) {
     return {
       ...base,
       mnemonic: registerClass === 0xd65f0be0 ? 'retaasppcr' : 'retabsppcr',
-      opStr:`x${rm}`,
+      opStr: rm === 31 ? 'xzr' : `x${rm}`,
     };
   }
   return null;
