@@ -13,6 +13,8 @@ export const SYM_POINTER = 2;   // 外部関数のアドレスを入れる箱 (_
 const DEFAULT_BINARY_SYMBOL_PROVENANCE = Object.freeze({ source: 'binary-symbol', confidence: 1, confirmed: true });
 const DEFAULT_FUNC_STARTS_PROVENANCE = Object.freeze({ source: 'function-starts', confidence: 1, confirmed: true });
 const DEFAULT_FUNC_META_PROVENANCE = Object.freeze({ source: 'metadata', confidence: 0.7, confirmed: false });
+const DEFAULT_GUESSED_FUNC_PROVENANCE = Object.freeze({ source: 'heuristic', confidence: 0.55, confirmed: false });
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 
 function finiteListMax(value, fallback = 50000) {
   if (value == null) return fallback;
@@ -131,19 +133,15 @@ export class SymbolIndex {
       capped: !!r.functionStartsCapped,
       reasons: discoveryComplete ? [] : ['function-discovery-incomplete'],
     };
-    this.nameProvenance = new Map();
-    this.functionProvenance = new Map();
-    const providedNames = Array.isArray(r.nameProvenance) ? r.nameProvenance : [];
-    for (let i = 0; i < this.addrs.length; i++) {
-      const p = providedNames[i];
-      this.nameProvenance.set(this.addrs[i].toString(), p ? { ...p } : DEFAULT_BINARY_SYMBOL_PROVENANCE);
-    }
-    const providedFunctions = Array.isArray(r.functionProvenance) ? r.functionProvenance : [];
-    const defaultFuncProvenance = this.functionStartsExact ? DEFAULT_FUNC_STARTS_PROVENANCE : DEFAULT_FUNC_META_PROVENANCE;
-    for (let i = 0; i < this.funcs.length; i++) {
-      const p = providedFunctions[i];
-      this.functionProvenance.set(this.funcs[i].toString(), p ? { ...p } : defaultFuncProvenance);
-    }
+    const providedNames = Array.isArray(r.nameProvenance) && r.nameProvenance.length > 0 ? r.nameProvenance : null;
+    const providedFunctions = Array.isArray(r.functionProvenance) && r.functionProvenance.length > 0 ? r.functionProvenance : null;
+    this._nameProvenanceMap = null;
+    this._rawNameProvenance = providedNames ? providedNames.slice(0, this.addrs.length) : null;
+    this._nameProvenanceOverrides = null;
+    this._functionProvenanceMap = null;
+    this._rawFunctionProvenance = providedFunctions ? providedFunctions.slice(0, this.funcs.length) : null;
+    this._defaultFuncProvenance = this.functionStartsExact ? DEFAULT_FUNC_STARTS_PROVENANCE : DEFAULT_FUNC_META_PROVENANCE;
+    this._functionProvenanceOverrides = null;
     this.guessed = false;          // 関数一覧が推測によるものか
     /* 自分で付け直した名前。元の名前より優先される（IDA の Rename と同じ）。
        アドレス（10 進の文字列）→ 名前。names.js の NoteStore が中身の持ち主。 */
@@ -273,16 +271,91 @@ export class SymbolIndex {
     return k == null ? null : (this.renames.get(k) || null);
   }
 
+  _materializeNameProvenance() {
+    if (this._nameProvenanceMap !== null) return this._nameProvenanceMap;
+    const map = new Map();
+    const addrs = this.addrs;
+    const raw = this._rawNameProvenance;
+    for (let i = 0, len = addrs.length; i < len; i++) {
+      const p = raw ? raw[i] : null;
+      map.set(addrs[i].toString(), p ? { ...p } : DEFAULT_BINARY_SYMBOL_PROVENANCE);
+    }
+    if (this._nameProvenanceOverrides !== null) {
+      for (const [k, v] of this._nameProvenanceOverrides) map.set(k, v);
+      this._nameProvenanceOverrides = null;
+    }
+    this._rawNameProvenance = null;
+    this._nameProvenanceMap = map;
+    return map;
+  }
+
+  get nameProvenance() {
+    return this._materializeNameProvenance();
+  }
+
+  set nameProvenance(value) {
+    this._nameProvenanceMap = value;
+    this._rawNameProvenance = null;
+    this._nameProvenanceOverrides = null;
+  }
+
+  _materializeFunctionProvenance() {
+    if (this._functionProvenanceMap !== null) return this._functionProvenanceMap;
+    const map = new Map();
+    const funcs = this.funcs;
+    const raw = this._rawFunctionProvenance;
+    const def = this._defaultFuncProvenance;
+    for (let i = 0, len = funcs.length; i < len; i++) {
+      const p = raw ? raw[i] : null;
+      map.set(funcs[i].toString(), p ? { ...p } : def);
+    }
+    if (this._functionProvenanceOverrides !== null) {
+      for (const [k, v] of this._functionProvenanceOverrides) map.set(k, v);
+      this._functionProvenanceOverrides = null;
+    }
+    this._rawFunctionProvenance = null;
+    this._functionProvenanceMap = map;
+    return map;
+  }
+
+  get functionProvenance() {
+    return this._materializeFunctionProvenance();
+  }
+
+  set functionProvenance(value) {
+    this._functionProvenanceMap = value;
+    this._rawFunctionProvenance = null;
+    this._functionProvenanceOverrides = null;
+  }
+
   nameEvidence(addr) {
-    const k = canonicalAddressKey(addr);
-    if (k == null) return null;
-    if (this.renames.has(k)) return { source: 'user', status: 'manual', manual: true, confirmed: false, confidence: null };
-    return this.nameProvenance.get(k) || null;
+    if (!isCanonicalAddress(addr)) return null;
+    const k = addr.toString();
+    if (this.renames.size > 0 && this.renames.has(k)) {
+      return { source: 'user', status: 'manual', manual: true, confirmed: false, confidence: null };
+    }
+    if (this._nameProvenanceMap !== null) return this._nameProvenanceMap.get(k) || null;
+    if (this._nameProvenanceOverrides !== null) {
+      const ov = this._nameProvenanceOverrides.get(k);
+      if (ov !== undefined) return ov || null;
+    }
+    const i = this._floor(this.addrs, addr);
+    if (i < 0 || this.addrs[i] !== addr) return null;
+    const p = this._rawNameProvenance ? this._rawNameProvenance[i] : null;
+    return p ? { ...p } : DEFAULT_BINARY_SYMBOL_PROVENANCE;
   }
 
   functionEvidence(addr) {
-    const k = canonicalAddressKey(addr);
-    return k == null ? null : (this.functionProvenance.get(k) || null);
+    if (!isCanonicalAddress(addr)) return null;
+    if (this._functionProvenanceMap !== null) return this._functionProvenanceMap.get(addr.toString()) || null;
+    if (this._functionProvenanceOverrides !== null) {
+      const ov = this._functionProvenanceOverrides.get(addr.toString());
+      if (ov !== undefined) return ov || null;
+    }
+    const i = this._floorFuncs(addr);
+    if (i < 0 || this.funcs[i] !== addr) return null;
+    const p = this._rawFunctionProvenance ? this._rawFunctionProvenance[i] : null;
+    return p ? { ...p } : this._defaultFuncProvenance;
   }
 
   /** DWARF 等から取得した関数プロトタイプをアドレスで引く。なければ null。 */
@@ -313,6 +386,30 @@ export class SymbolIndex {
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
       if (arr[mid] < addr) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** this.funcs (BigUint64Array) 専用のモノモーフィック _floor。 */
+  _floorFuncs(addr) {
+    const funcs = this.funcs;
+    let lo = 0, hi = funcs.length - 1, best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (funcs[mid] <= addr) { best = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    return best;
+  }
+
+  /** this.funcs (BigUint64Array) 専用のモノモーフィック _lowerBound。 */
+  _lowerBoundFuncs(addr) {
+    const funcs = this.funcs;
+    let lo = 0, hi = funcs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (funcs[mid] < addr) lo = mid + 1;
       else hi = mid;
     }
     return lo;
@@ -366,7 +463,7 @@ export class SymbolIndex {
     /* Do not leak a label from a previous function into an unnamed function.
        Local labels/symbols inside the current function remain valid because their
        address is >= the current function start. */
-    const fi = this._floor(this.funcs, addr);
+    const fi = this._floorFuncs(addr);
     if (fi >= 0) {
       const functionStart = this.funcs[fi];
       if (base < functionStart) return null;
@@ -395,7 +492,7 @@ export class SymbolIndex {
 
   /** そのアドレスが関数の先頭かどうか。 */
   isFunctionStart(addr) {
-    const i = this._floor(this.funcs, addr);
+    const i = this._floorFuncs(addr);
     return i >= 0 && this.funcs[i] === addr;
   }
 
@@ -453,7 +550,7 @@ export class SymbolIndex {
    * Raw declared/source function end, ignoring any effective split overlay.
    * Presentation and provenance read this; ownership reads `_functionEnd`. */
   declaredFunctionEnd(addr) {
-    const i = this._floor(this.funcs, addr);
+    const i = this._floorFuncs(addr);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (!this.funcEnds || i >= this.funcEnds.length) return null;
     const explicit = this.funcEnds[i];
@@ -470,7 +567,7 @@ export class SymbolIndex {
    */
   nextFunctionStart(addr) {
     if (!isCanonicalAddress(addr)) return null;
-    const nextIndex = this._floor(this.funcs, addr) + 1;
+    const nextIndex = this._floorFuncs(addr) + 1;
     if (nextIndex >= this.funcs.length) return null;
     const next = this.funcs[nextIndex];
     if (next <= addr) return null;
@@ -506,10 +603,10 @@ export class SymbolIndex {
    * exact function extent ではないため、exact start 以外の containment には使わない。
    */
   functionAnalysisWindow(addr) {
-    const i = this._floor(this.funcs, addr);
+    const i = this._floorFuncs(addr);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (this._functionEnd(i) != null) return null;
-    const provenance = this.functionProvenance.get(addr.toString());
+    const provenance = this.functionEvidence(addr);
     const contracts = Array.isArray(provenance?.loaderEntryContracts)
       ? provenance.loaderEntryContracts.filter((value) => value === 'DT_INIT' || value === 'DT_FINI')
       : [];
@@ -539,7 +636,7 @@ export class SymbolIndex {
 
   /** addr を含む関数の解析窓の右端（先頭でなくても、floor した関数の窓）。締める境界が無ければ null。 */
   functionWindowBound(addr) {
-    const i = this._floor(this.funcs, addr);
+    const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
     const loaderWindow = addr === start ? this.functionAnalysisWindow(start) : null;
@@ -562,7 +659,7 @@ export class SymbolIndex {
    * exact start は常に自身の所有。
    */
   functionStartAt(addr) {
-    const i = this._floor(this.funcs, addr);
+    const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
     if (start === addr) return start;
@@ -575,7 +672,7 @@ export class SymbolIndex {
 
   /** そのアドレスを含む関数の {start, end}。分からなければ null。 */
   functionAt(addr) {
-    const i = this._floor(this.funcs, addr);
+    const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
     const end = this._functionEnd(i);
@@ -595,7 +692,7 @@ export class SymbolIndex {
     const out = [];
     const lo = region ? BigInt(region.vmAddr) : 0n;
     const hi = region ? lo + BigInt(region.size) : null;
-    const startIdx = region ? this._lowerBound(this.funcs, lo) : 0;
+    const startIdx = region ? this._lowerBoundFuncs(lo) : 0;
     let symIdx = region ? this._lowerBound(this.addrs, lo) : 0;
     const addrs = this.addrs;
     const addrsLen = addrs.length;
@@ -686,8 +783,16 @@ export class SymbolIndex {
       addrs[wi] = fresh[fi].addr; kinds[wi] = SYM_DEFINED; names[wi] = fresh[fi].name; flags[wi] = 0;
       fi++; wi++;
     }
+    if (this._nameProvenanceMap === null && this._rawNameProvenance !== null) {
+      this._materializeNameProvenance();
+    }
     this.addrs = addrs; this.kinds = kinds; this.names = names; this.flags = flags;
-    for (const e of fresh) this.nameProvenance.set(e.addr.toString(), { ...provenance, ...(e.provenance || {}) });
+    if (this._nameProvenanceMap !== null) {
+      for (const e of fresh) this._nameProvenanceMap.set(e.addr.toString(), { ...provenance, ...(e.provenance || {}) });
+    } else {
+      if (this._nameProvenanceOverrides === null) this._nameProvenanceOverrides = new Map();
+      for (const e of fresh) this._nameProvenanceOverrides.set(e.addr.toString(), { ...provenance, ...(e.provenance || {}) });
+    }
     this.gen = ++SymbolIndex.gen;
     return fresh.length;
   }
@@ -725,7 +830,6 @@ export class SymbolIndex {
       const owner = coveredEnds.length ? existingIdx : -1;
       if (owner >= 0 && addr < coveredEnds[owner]) continue;
       freshSet.add(addr); fresh.push(addr);
-      this.functionProvenance.set(addr.toString(), { ...provenance });
     }
     if (!fresh.length) return 0;
     fresh.sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
@@ -758,8 +862,17 @@ export class SymbolIndex {
       out[wi] = fresh[fi];
       fi++; wi++;
     }
+    if (this._functionProvenanceMap === null && this._rawFunctionProvenance !== null) {
+      this._materializeFunctionProvenance();
+    }
     this.funcs = out;
     this.funcEnds = hasExactEnd ? ends : null;
+    if (this._functionProvenanceMap !== null) {
+      for (let i = 0; i < fresh.length; i++) this._functionProvenanceMap.set(fresh[i].toString(), { ...provenance });
+    } else {
+      if (this._functionProvenanceOverrides === null) this._functionProvenanceOverrides = new Map();
+      for (let i = 0; i < fresh.length; i++) this._functionProvenanceOverrides.set(fresh[i].toString(), { ...provenance });
+    }
     this.gen = ++SymbolIndex.gen;
     return fresh.length;
   }
@@ -853,11 +966,22 @@ export class SymbolIndex {
       out[wi] = canonical[ci].start;
       ci++; wi++;
     }
+    if (this._functionProvenanceMap === null && this._rawFunctionProvenance !== null) {
+      this._materializeFunctionProvenance();
+    }
     this.funcs = out;
     this.funcEnds = hasExactEnd ? ends : null;
-    for (const { start, raw } of canonical) {
-      const extra = raw && typeof raw === 'object' ? raw.provenance : null;
-      this.functionProvenance.set(start.toString(), { ...provenance, ...(extra || {}) });
+    if (this._functionProvenanceMap !== null) {
+      for (const { start, raw } of canonical) {
+        const extra = raw && typeof raw === 'object' ? raw.provenance : null;
+        this._functionProvenanceMap.set(start.toString(), { ...provenance, ...(extra || {}) });
+      }
+    } else {
+      if (this._functionProvenanceOverrides === null) this._functionProvenanceOverrides = new Map();
+      for (const { start, raw } of canonical) {
+        const extra = raw && typeof raw === 'object' ? raw.provenance : null;
+        this._functionProvenanceOverrides.set(start.toString(), { ...provenance, ...(extra || {}) });
+      }
     }
     this.gen = ++SymbolIndex.gen;
     this.functionTopologyRevision += 1;
@@ -876,8 +1000,10 @@ export class SymbolIndex {
     this.funcs = SymbolIndex.canonicalizeFunctionStarts(starts);
     this.funcEnds = null;
     this.functionTopologyEnds.clear();
-    this.functionProvenance.clear();
-    for (const addr of this.funcs) this.functionProvenance.set(addr.toString(), { source: 'heuristic', confidence: 0.55, confirmed: false });
+    this._functionProvenanceMap = null;
+    this._rawFunctionProvenance = null;
+    this._functionProvenanceOverrides = null;
+    this._defaultFuncProvenance = DEFAULT_GUESSED_FUNC_PROVENANCE;
     this.allSeedsExact = false;
     this.functionStartsComplete = false;
     this.functionStartsExact = false;

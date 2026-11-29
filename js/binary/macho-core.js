@@ -38,6 +38,9 @@ function containerOffset(value) {
 
 const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const MAX_SAFE_BIGINT = 9007199254740991n;
+const MAX_SAFE_NUM = 9007199254740991;
+const FUNC_STARTS_SEED_OPTS = Object.freeze({ source: 'function_starts', confidence: 0.995 });
+const UNWIND_SEED_OPTS = Object.freeze({ source: 'unwind', confidence: 0.95 });
 
 function addrMapKey(addr) {
   return addr >= 0n && addr <= MAX_SAFE_BIGINT ? Number(addr) : addr;
@@ -622,8 +625,16 @@ function parseThin(bytes, opts) {
   const namesByAddr = new Map();
   const nameIndexEntries = image.symbols.length + image.exports.length;
   if (metadataBudget.take({ objects:nameIndexEntries, operations:nameIndexEntries, estimatedHeapBytes:nameIndexEntries*48 }, 'name-address-index')) {
-    for (const sym of image.symbols) if (sym.defined && sym.address != null) namesByAddr.set(addrMapKey(sym.address), sym.name);
-    for (const ex of image.exports) if (ex.address != null) namesByAddr.set(addrMapKey(ex.address), ex.name);
+    const syms = image.symbols;
+    for (let i = 0, len = syms.length; i < len; i++) {
+      const sym = syms[i];
+      if (sym.defined && sym.address != null) namesByAddr.set(addrMapKey(sym.address), sym.name);
+    }
+    const exps = image.exports;
+    for (let i = 0, len = exps.length; i < len; i++) {
+      const ex = exps[i];
+      if (ex.address != null) namesByAddr.set(addrMapKey(ex.address), ex.name);
+    }
   }
   /* Issue #5275: an LC_FUNCTION_STARTS stream is closed-world exclusion
      evidence only when it was parsed to completion.  A partial/failed stream
@@ -631,21 +642,41 @@ function parseThin(bytes, opts) {
      whose data never got parsed at all — cannot prove that its missing
      suffix contains no functions, so export-derived seeds must be kept. */
   const functionStartsAuthoritative = hadFunctionStarts && image.metadata.functionStarts?.complete === true;
-  if (hadFunctionStarts) {
-    for (const f of image.functions) if (!f.name) f.name = namesByAddr.get(addrMapKey(f.address)) || null;
+  if (hadFunctionStarts && namesByAddr.size > 0) {
+    const funcs = image.functions;
+    for (let i = 0, len = funcs.length; i < len; i++) {
+      const f = funcs[i];
+      if (!f.name) f.name = namesByAddr.get(addrMapKey(f.address)) || null;
+    }
   }
   if (functionStartsAuthoritative) {
-    const provenStarts = new Set();
-    for (let i = 0; i < image.functions.length; i++) {
-      const f = image.functions[i];
-      if (f.source !== 'export') provenStarts.add(addrMapKey(f.address));
+    const funcs = image.functions;
+    const fnLen = funcs.length;
+    let hasExportSeed = false;
+    for (let i = 0; i < fnLen; i++) {
+      if (funcs[i].source === 'export') { hasExportSeed = true; break; }
     }
-    const filtered = [];
-    for (let i = 0; i < image.functions.length; i++) {
-      const f = image.functions[i];
-      if (f.source !== 'export' || provenStarts.has(addrMapKey(f.address))) filtered.push(f);
+    if (hasExportSeed) {
+      const exportAddrs = new Set();
+      for (let i = 0; i < fnLen; i++) {
+        const f = funcs[i];
+        if (f.source === 'export') exportAddrs.add(addrMapKey(f.address));
+      }
+      const provenExports = new Set();
+      for (let i = 0; i < fnLen; i++) {
+        const f = funcs[i];
+        if (f.source !== 'export') {
+          const k = addrMapKey(f.address);
+          if (exportAddrs.has(k)) provenExports.add(k);
+        }
+      }
+      const filtered = [];
+      for (let i = 0; i < fnLen; i++) {
+        const f = funcs[i];
+        if (f.source !== 'export' || provenExports.has(addrMapKey(f.address))) filtered.push(f);
+      }
+      image.functions = filtered;
     }
-    image.functions = filtered;
   } else if (hadFunctionStarts) {
     /* Partial stream: independent symbol evidence still seeds functions, but
        never duplicates a start the stream already recovered. */
@@ -1303,27 +1334,84 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
   let p = dc.offset;
   const end = dc.offset + dc.size;
   let addr = image.imageBase;
-  const maxAddress = image.bits === 32 ? 0xffffffffn : 0xffffffffffffffffn;
+  const is32 = image.bits === 32;
+  const maxAddress = is32 ? 0xffffffffn : 0xffffffffffffffffn;
+  const maxSafeNum = is32 ? 0xffffffff : MAX_SAFE_NUM;
   const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : image.arch === 'arm' ? 2n : 1n;
   const alignMask = alignment > 1n ? alignment - 1n : 0n;
+  const alignMaskNum = Number(alignMask);
   const width = instructionWidthForArch(image.arch);
+  const widthNum = Number(width);
   const canFastPath = image.arch !== 'arm64ec' && typeof image.resolveVirtualMapping === 'function' && (!image.dataInCode || image.dataInCode.length === 0) && !(image.sections || []).some((s) => s?.source === 'unmapped-section');
   let fastRunLo = 0n;
   let fastRunHi = -1n;
+  let fastRunLoNum = 0;
+  let fastRunHiNum = -1;
+  let addrIsSafe = addr >= 0n && addr <= MAX_SAFE_BIGINT;
+  let addrNum = addrIsSafe ? Number(addr) : 0;
   const fnStartCost = { records: 1, operations: 1, estimatedHeapBytes: 32 };
   const fnStartOutCost = { inputBytes: 0, objects: 1, estimatedHeapBytes: 128 };
+  const fnStartBatchCost = { inputBytes: 0, records: 0, objects: 0, operations: 0, estimatedHeapBytes: 0 };
   const isResident = r.view !== null && end <= r.bytes.byteLength;
   const rBytes = isResident ? r.bytes : null;
+  const canBatchBudget = isResident && budget.limits != null && budget.used != null && budget.limits.wallClockMs === Infinity && !budget.stopped;
+  let batchCount = 0;
+  let batchInputBytes = 0;
+  let batchBudgetRemaining = 0;
+  const flushBatch = () => {
+    if (batchCount === 0) return true;
+    fnStartBatchCost.inputBytes = batchInputBytes;
+    fnStartBatchCost.records = batchCount;
+    fnStartBatchCost.objects = batchCount;
+    fnStartBatchCost.operations = batchCount;
+    fnStartBatchCost.estimatedHeapBytes = batchCount * 160;
+    batchCount = 0;
+    batchInputBytes = 0;
+    return budget.take(fnStartBatchCost, 'function-start-output');
+  };
+  const refillBatch = () => {
+    if (!canBatchBudget || budget.stopped || budget.signal?.aborted) return 0;
+    const lim = budget.limits;
+    const u = budget.used;
+    let safe = lim.records - u.records;
+    const remOps = lim.operations - u.operations;
+    if (remOps < safe) safe = remOps;
+    const remObj = lim.objects - u.objects;
+    if (remObj < safe) safe = remObj;
+    const remHeap = Math.floor((lim.estimatedHeapBytes - u.estimatedHeapBytes) / 160);
+    if (remHeap < safe) safe = remHeap;
+    const remIn = Math.floor((lim.inputBytes - u.inputBytes) / 10);
+    if (remIn < safe) safe = remIn;
+    if (safe <= 0) return 0;
+    const cap = budget.signal ? 1024 : 4096;
+    return safe > cap ? cap : safe;
+  };
+  const functions = image.functions;
   let terminated = false;
   while (p < end) {
-    if (!budget.take(fnStartCost, 'function-start-record')) { status.complete=false; status.partialReason='metadata-budget'; break; }
+    let inBatch = false;
+    if (batchBudgetRemaining > 0) {
+      if (budget.signal?.aborted) {
+        flushBatch();
+        if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+      }
+      inBatch = true;
+    } else if (canBatchBudget) {
+      if (batchCount > 0 && !flushBatch()) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+      batchBudgetRemaining = refillBatch();
+      inBatch = batchBudgetRemaining > 0;
+    }
+    if (!inBatch) {
+      if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+    }
+    let ulebSmall = -1;
     let ulebVal = 0n;
     let ulebBytes = 0;
     if (isResident) {
       const startP = p;
       let b = rBytes[p++];
       if (b < 0x80) {
-        ulebVal = BigInt(b);
+        ulebSmall = b;
         ulebBytes = 1;
       } else {
         let small = b & 0x7f;
@@ -1339,7 +1427,7 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
           if (!wide) {
             if (shift < 28) {
               small |= (b & 0x7f) << shift;
-              if (b < 0x80) { ulebVal = BigInt(small); ulebBytes = p - startP; break; }
+              if (b < 0x80) { ulebSmall = small; ulebBytes = p - startP; break; }
               shift += 7;
               continue;
             }
@@ -1354,6 +1442,10 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
           lebError = `ULEB128 is too long @ 0x${(r.base + BigInt(startP)).toString(16)}`;
         }
         if (lebError !== null) {
+          if (inBatch) {
+            flushBatch();
+            if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+          }
           status.complete = false; status.partialReason = 'truncated-leb';
           image.warnings.push(`LC_FUNCTION_STARTS: ${lebError}`); break;
         }
@@ -1370,20 +1462,47 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       ulebVal = x.value;
       ulebBytes = x.bytes;
     }
-    if (ulebVal === 0n) { terminated = true; break; }
-    if (addr < 0n || addr > maxAddress || ulebVal > maxAddress - addr) {
-      status.complete = false; status.partialReason = 'address-overflow';
-      image.warnings.push('LC_FUNCTION_STARTS address overflow'); break;
+    if (ulebSmall === 0 || (ulebSmall < 0 && ulebVal === 0n)) {
+      if (inBatch) {
+        flushBatch();
+        if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+      }
+      terminated = true;
+      break;
     }
-    const next = addr + ulebVal;
-    addr = next;
-    const inFastRun = canFastPath
-      && addr >= fastRunLo
-      && addr + width <= fastRunHi
-      && (alignMask === 0n || (addr & alignMask) === 0n);
+    let inFastRun = false;
+    if (ulebSmall > 0 && addrIsSafe && addrNum <= maxSafeNum - ulebSmall) {
+      addrNum += ulebSmall;
+      inFastRun = canFastPath
+        && addrNum >= fastRunLoNum
+        && addrNum + widthNum <= fastRunHiNum
+        && (alignMaskNum === 0 || (addrNum & alignMaskNum) === 0);
+      addr = BigInt(addrNum);
+    } else {
+      const delta = ulebSmall > 0 ? BigInt(ulebSmall) : ulebVal;
+      if (addr < 0n || addr > maxAddress || delta > maxAddress - addr) {
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
+        status.complete = false; status.partialReason = 'address-overflow';
+        image.warnings.push('LC_FUNCTION_STARTS address overflow'); break;
+      }
+      addr = addr + delta;
+      addrIsSafe = addr >= 0n && addr <= MAX_SAFE_BIGINT;
+      if (addrIsSafe) addrNum = Number(addr);
+      inFastRun = canFastPath
+        && addr >= fastRunLo
+        && addr + width <= fastRunHi
+        && (alignMask === 0n || (addr & alignMask) === 0n);
+    }
     if (!inFastRun) {
       const seg = image.segmentAt(addr);
       if (!seg || !seg.perms.execute || (alignment > 1n && addr % alignment !== 0n) || !image.isInstructionAllowed(addr)) {
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
         status.complete = false; status.partialReason = 'invalid-entry';
         image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)}`);
         break;
@@ -1392,6 +1511,10 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
       // zero-fill. A start without contiguous file-backed instruction bytes is
       // not static evidence and must not become a 0.995-confidence seed (#5551).
       if (!hasContiguousFileBackedInstruction(image, addr)) {
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
         status.complete = false; status.partialReason = 'invalid-entry';
         image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)} (no file-backed instruction bytes)`);
         break;
@@ -1424,16 +1547,33 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
               if (addr >= safeLo && addr + width <= safeHi) {
                 fastRunLo = safeLo;
                 fastRunHi = safeHi;
+                if (safeLo >= 0n && safeHi <= MAX_SAFE_BIGINT) {
+                  fastRunLoNum = Number(safeLo);
+                  fastRunHiNum = Number(safeHi);
+                } else {
+                  fastRunLoNum = 0;
+                  fastRunHiNum = -1;
+                }
               }
             }
           }
         }
       }
     }
-    fnStartOutCost.inputBytes = ulebBytes;
-    if (!budget.take(fnStartOutCost, 'function-start-output')) { status.complete=false; status.partialReason='metadata-budget'; break; }
-    image.functions.push(functionSeed(addr, { source: 'function_starts', confidence: 0.995 }));
+    if (inBatch) {
+      batchCount++;
+      batchInputBytes += ulebBytes;
+      batchBudgetRemaining--;
+    } else {
+      fnStartOutCost.inputBytes = ulebBytes;
+      if (!budget.take(fnStartOutCost, 'function-start-output')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+    }
+    functions.push(functionSeed(addr, FUNC_STARTS_SEED_OPTS));
     status.recovered++;
+  }
+  if (batchCount > 0 && !flushBatch()) {
+    status.complete = false;
+    status.partialReason = 'metadata-budget';
   }
   if (!terminated && p >= end && status.complete) {
     status.complete = false; status.partialReason = 'missing-terminator';
@@ -1766,33 +1906,36 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     candCount = pageBaseIdx + count;
   }
 
-  // Pass 2: validate mappings with fastRunLo/fastRunHi run cache, then emit outputs.
+  // Pass 2: validate mappings with fastOffLo/fastOffHi run cache, then emit outputs.
   const textSeg = image.segments.find((s) => s.name === '__TEXT');
   const imageBase = textSeg ? textSeg.address : (image.segments[0] ? image.segments[0].address : 0n);
   const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : image.arch === 'arm' ? 2n : 1n;
   const alignMask = alignment > 1n ? alignment - 1n : 0n;
+  const alignMaskNum = Number(alignMask);
+  const baseAlignMod = alignMaskNum > 0 ? Number(imageBase & alignMask) : 0;
   const width = instructionWidthForArch(image.arch);
+  const widthNum = Number(width);
   const canFastPath = image.arch !== 'arm64ec'
     && typeof image.resolveVirtualMapping === 'function'
     && (!image.dataInCode || image.dataInCode.length === 0)
     && !(image.sections || []).some((s) => s?.source === 'unmapped-section');
-  let fastRunLo = 0n;
-  let fastRunHi = -1n;
+  let fastOffLo = 0;
+  let fastOffHi = -1;
 
   const ownerIdxByEntry = new Int32Array(candCount);
   let currentOwnerIdx = -1;
   for (let i = 0; i < candCount; i++) {
     const startOff = candStarts[i];
     const endOff = candEnds[i];
-    const start = imageBase + BigInt(startOff);
-    const end = imageBase + BigInt(endOff);
     const inFastRun = canFastPath
-      && start >= fastRunLo
-      && end <= fastRunHi
-      && start + width <= fastRunHi
-      && end > start
-      && (alignMask === 0n || (start & alignMask) === 0n);
+      && startOff >= fastOffLo
+      && endOff <= fastOffHi
+      && startOff + widthNum <= fastOffHi
+      && endOff > startOff
+      && (alignMaskNum === 0 || ((baseAlignMod + startOff) & alignMaskNum) === 0);
     if (!inFastRun) {
+      const start = imageBase + BigInt(startOff);
+      const end = imageBase + BigInt(endOff);
       const seg = image.segmentAt(start);
       if (!seg || seg.perms?.execute !== true || (alignment > 1n && start % alignment !== 0n)) {
         fail('entry-mapping-invalid', `function offset 0x${startOff.toString(16)} is not executable/aligned`, true);
@@ -1854,8 +1997,15 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
                 if (otherEnd > safeLo && otherEnd <= start) safeLo = otherEnd;
               }
               if (start >= safeLo && end <= safeHi && start + width <= safeHi) {
-                fastRunLo = safeLo;
-                fastRunHi = safeHi;
+                const offLoBig = safeLo >= imageBase ? safeLo - imageBase : 0n;
+                const offHiBig = safeHi >= imageBase ? safeHi - imageBase : -1n;
+                if (offLoBig <= MAX_SAFE_BIGINT && offHiBig >= 0n && offHiBig <= MAX_SAFE_BIGINT) {
+                  fastOffLo = Number(offLoBig);
+                  fastOffHi = Number(offHiBig);
+                } else {
+                  fastOffLo = 0;
+                  fastOffHi = -1;
+                }
               }
             }
           }
@@ -1876,29 +2026,35 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
   }
 
   if (!take({ objects:candCount*2, operations:candCount, estimatedHeapBytes:candCount*256 }, 'output')) return;
+  const baseSafe = imageBase >= 0n && imageBase <= MAX_SAFE_BIGINT - 0xffffffffn;
+  const baseNum = baseSafe ? Number(imageBase) : 0;
+  const unwindEntries = image.unwindEntries;
+  const functions = image.functions;
+  let lastPrimaryStart = 0n;
   for (let i = 0; i < candCount; i++) {
     const startOff = candStarts[i];
     const endOff = candEnds[i];
-    const start = imageBase + BigInt(startOff);
-    const end = imageBase + BigInt(endOff);
+    const start = baseSafe ? BigInt(baseNum + startOff) : imageBase + BigInt(startOff);
+    const end = baseSafe ? BigInt(baseNum + endOff) : imageBase + BigInt(endOff);
     const sizeBytes = endOff - startOff;
     const ownerIdx = ownerIdxByEntry[i];
     if (ownerIdx < 0) {
-      image.unwindEntries.push({
+      lastPrimaryStart = start;
+      unwindEntries.push({
         start,
         end,
         sizeBytes,
         primary: true,
         source: 'compact-unwind',
       });
-      image.functions.push(functionSeed(start, { source: 'unwind', confidence: 0.95 }));
+      functions.push(functionSeed(start, UNWIND_SEED_OPTS));
     } else {
-      image.unwindEntries.push({
+      unwindEntries.push({
         start,
         end,
         sizeBytes,
         primary: false,
-        ownerStart: imageBase + BigInt(candStarts[ownerIdx]),
+        ownerStart: lastPrimaryStart,
         source: 'compact-unwind',
       });
     }
