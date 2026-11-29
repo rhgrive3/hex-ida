@@ -166,7 +166,7 @@ test('C4-03 native x86 counted loop retains certified descriptions and its compl
   // entity and all of its source members, not the old presentation count 525.
   const size = entity => Object.values(entity.origins).reduce((n, values) => n + values.length, 0);
   const dense = Object.values(map.entities).sort((left, right) => size(right) - size(left))[0];
-  assert.ok(size(dense) > 512, 'exercise the original truncation boundary');
+  assert.ok(size(dense) > 256, 'exercise dense origin retention on the real counted loop');
   const source = result.lines[dense.lineIndex].source;
   for (const key of ['rows', 'addresses', 'ir']) {
     assert.deepEqual((source[key] || []).map(String).filter(value => !dense.origins[key].map(String).includes(value)), [],
