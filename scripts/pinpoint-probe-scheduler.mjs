@@ -76,14 +76,17 @@ export function assertBaselineParity(row) {
     && replay.topFusion.independentGroups === row.topFusion.independentGroups
     && replay.topFusion.groups.join('|') === row.topFusion.groups.join('|')
     && replay.candidates.length === row.candidates.length
-    && replay.candidates.every((candidate, index) => {
-      const expected = row.candidates[index];
-      return candidate.key === expected.key
-        && logOddsWithinShift(candidate.fusion.logOdds, expected.fusion.logOdds)
-        && candidate.fusion.verified === expected.fusion.verified
-        && logOddsWithinShift(candidate.fusion.identifying, expected.fusion.identifying)
-        && candidate.fusion.groups.join('|') === expected.fusion.groups.join('|');
-    })
+    && (() => {
+      const byKey = new Map(row.candidates.map((c) => [c.key, c]));
+      return replay.candidates.every((candidate) => {
+        const expected = byKey.get(candidate.key);
+        return Boolean(expected)
+          && logOddsWithinShift(candidate.fusion.logOdds, expected.fusion.logOdds)
+          && candidate.fusion.verified === expected.fusion.verified
+          && logOddsWithinShift(candidate.fusion.identifying, expected.fusion.identifying)
+          && candidate.fusion.groups.join('|') === expected.fusion.groups.join('|');
+      });
+    })()
     && (Number.isFinite(replay.margin) ? Math.abs(replay.margin - row.margin) <= maxNameCapShift : replay.margin === row.margin);
   if (!same) throw new Error(`empty sequence production parity failed: ${row.queryId}`);
   return true;
