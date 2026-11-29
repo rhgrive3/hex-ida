@@ -35,14 +35,14 @@ uint64 find(uint64 a1, uint64 a2)
 test('IDA style hides the compile prelude and reads like Hex-Rays', () => {
   assert.equal(body(FIND), `_DWORD *find(_DWORD *a1, unsigned int a2)
 {
-    unsigned __int64 v1; // x8
+    unsigned int v1; // x8
 
     if ( a1 == 0 )
         return a1;
     do
     {
         v1 = *a1;
-        if ( (unsigned int)v1 == a2 )
+        if ( v1 == a2 )
             return a1;
         a1 = (_DWORD *)*((_QWORD *)a1 + 1);
     }

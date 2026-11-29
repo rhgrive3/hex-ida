@@ -1899,6 +1899,72 @@ function idaStyleCore(lines, options) {
     if (!changed) break;
   }
 
+  // 64-bit register locals whose every read only looks at the low 32 bits are
+  // 32-bit locals: `uint64 x8; x8 = (uint32_t)(...); if ((int32_t)x8 > 0)`
+  // -> `unsigned int v1; v1 = ...; if ((int)v1 > 0)`.
+  {
+    const TRUNC32 = /^\((?:uint32_t|uint32|int32_t|int32)\)/;
+    const castedRead = (name) => new RegExp(String.raw`\((?:uint32_t|uint32|int32_t|int32)\)\s*${name}\b`, 'g');
+    /** Low 32 bits of `e` depend only on low 32 bits of its operands. */
+    const truncSafe = (e) => {
+      const t = e.replace(new RegExp(String.raw`\((?:${INT_TYPE_ALT})\)`, 'g'), ' ');
+      if (/>>|\/|%|[<>]=?|==|!=|\?|\[|->|\.|&&|\|\|/.test(t.replace(/<</g, '  '))) return false;
+      if (/(?:^|[(+\-*&|^~=,])\s*\*/.test(t)) return false; // a dereference
+      if (/[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(t)) return false; // a call
+      return /^[\sA-Za-z0-9_()+\-*&|^~<]*$/.test(t);
+    };
+    const rhsTruncated = (rhs) => {
+      const m = TRUNC32.exec(rhs.trim());
+      if (!m) return null;
+      const rest = rhs.trim().slice(m[0].length).trim();
+      return isUnaryExpr(rest) ? rest : null;
+    };
+    for (const [name, d] of decls) {
+      if (d.removed || !/^(?:uint64|uint64_t)$/.test(d.type) || addrTaken(name)) continue;
+      if (d.init != null && !(LITERAL_RE.test(d.init) || sig.params.has(d.init) || isLocal(d.init))) continue;
+      let ok = true;
+      let reads = 0;
+      for (const r of live()) {
+        if (r === d.rec) continue;
+        const total = countIdent(r.code, name);
+        if (!total) continue;
+        const a = parseAssign(r.code);
+        const rm = /^return\s+(.+);$/.exec(r.code);
+        const ownWrite = a && a.lhs === name;
+        const rhs = a ? a.rhs : rm ? rm[1] : null;
+        const inner = rhs != null ? rhsTruncated(rhs) : null;
+        const readsHere = total - (ownWrite ? 1 : 0);
+        reads += readsHere;
+        if (!readsHere) {
+          if (!ownWrite) { ok = false; break; }
+          continue;
+        }
+        const casted = (r.code.match(castedRead(name)) || []).length;
+        if (casted === readsHere) continue;
+        // reads inside a 32-bit truncation of + - * & | ^ ~ << only
+        const truncCtx = inner != null && truncSafe(inner) && (rm ? /^(?:int32_t|int32|int)$|^(?:uint32_t|uint32)$/.test(String(sig.ret)) || intInfo(sig.ret)?.w === 32 : true);
+        if (truncCtx && (!a || intInfo(types.get(a.lhs))?.w >= 32)) continue;
+        ok = false;
+        break;
+      }
+      if (!ok || !reads) continue;
+      // rewrite
+      d.type = 'uint32_t';
+      d.rec.code = d.rec.code.replace(/^(?:uint64|uint64_t)\s+/, 'uint32_t ');
+      types.set(name, 'uint32_t');
+      for (const r of live()) {
+        if (r === d.rec || !countIdent(r.code, name)) continue;
+        let code = r.code.replace(new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*(${name})\b`, 'g'), '$1');
+        const a = parseAssign(code);
+        if (a && a.lhs === name) {
+          const inner = rhsTruncated(a.rhs);
+          if (inner != null && /^\((?:uint32_t|uint32)\)/.test(a.rhs.trim())) code = `${name} = ${inner};`;
+        }
+        r.code = dropRedundantParens(code);
+      }
+    }
+  }
+
   // parameters only ever read through a 32-bit cast are 32-bit parameters (IDA: `int a1`)
   for (const [param, ptype] of sig.params) {
     const info = intInfo(ptype);
