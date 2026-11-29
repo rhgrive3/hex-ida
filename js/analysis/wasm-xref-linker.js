@@ -18,6 +18,10 @@ import {
 
 const DEFAULT_MAX_INSNS = 4_000_000;
 const ADRP_MAX_WINDOW = 8;
+const MAX_SAFE_BIGINT = 0x1fffffffffffffn;
+const ADRP_MAX_SAFE_TEXT_END = 0x1fffefffffffffn; // MAX_SAFE_INTEGER - 4GiB
+
+const NORMALIZED_FNS_META = Symbol.for('hex.normalizedFunctions');
 
 const CONST_KIND_TAG = Object.freeze({
   1: 'const_f32_ref',
@@ -44,6 +48,36 @@ function toBigIntOrNull(value) {
 
 function normalizeName(name) {
   return typeof name === 'string' && name.length > 0 ? name : null;
+}
+
+function attachNormalizedMeta(out, hi) {
+  const len = out.length;
+  let safe53 = false;
+  let startsNum = null;
+  let endsNum = null;
+  if (len > 0 && out[0].start >= 0n && out[len - 1].end <= MAX_SAFE_BIGINT) {
+    safe53 = true;
+    startsNum = new Float64Array(len);
+    endsNum = new Float64Array(len);
+    for (let i = 0; i < len; i++) {
+      const fn = out[i];
+      startsNum[i] = Number(fn.start);
+      endsNum[i] = Number(fn.end);
+    }
+  }
+  Object.defineProperty(out, NORMALIZED_FNS_META, {
+    value: {
+      textHi: hi,
+      length: len,
+      safe53,
+      startsNum,
+      endsNum,
+    },
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  return out;
 }
 
 function addRawFunctionCandidate(map, rawStart, rawEnd, rawSize, rawName) {
@@ -152,6 +186,154 @@ function ingestSymbolIndex(map, sym) {
 }
 
 /**
+ * Fast 1-pass normalization directly from a production `SymbolIndex`
+ * (`funcs: BigUint64Array`, `addrs: BigUint64Array`, `names: string[]`, `renames: Map`),
+ * avoiding `functionList()` materialization and 153k `nameAt()` calls.
+ * Returns `null` if inputs are not strictly ascending or do not match `SymbolIndex` shape.
+ */
+function tryNormalizeFromSymbolIndexFast(sym, hi, programRangeFn) {
+  if (
+    !sym
+    || typeof sym !== 'object'
+    || !(sym.funcs instanceof BigUint64Array)
+    || !(sym.addrs instanceof BigUint64Array)
+    || !Array.isArray(sym.names)
+    || !(sym.renames instanceof Map)
+    || Array.isArray(sym.functions)
+    || typeof sym.functions === 'function'
+  ) {
+    return null;
+  }
+
+  const funcs = sym.funcs;
+  const len = funcs.length;
+  if (len === 0) return null;
+
+  const hasMethodFunctionEnd = typeof sym._functionEnd === 'function';
+  const funcEnds = sym.funcEnds && typeof sym.funcEnds.length === 'number' && sym.funcEnds.length === len
+    ? sym.funcEnds
+    : null;
+  const addrs = sym.addrs;
+  const names = sym.names;
+  const addrsLen = addrs.length === names.length ? addrs.length : 0;
+  const renames = sym.renames;
+  const hasRenames = renames.size > 0;
+
+  // Check if addrs is sorted ascending so we can merge-join in O(N + M); otherwise build a Map.
+  let addrMap = null;
+  let addrIdx = 0;
+  if (addrsLen > 0) {
+    let addrsSorted = true;
+    for (let i = 1; i < addrsLen; i++) {
+      if (addrs[i] < addrs[i - 1]) {
+        addrsSorted = false;
+        break;
+      }
+    }
+    if (!addrsSorted) {
+      addrMap = new Map();
+      for (let i = 0; i < addrsLen; i++) {
+        const a = addrs[i];
+        const nm = normalizeName(names[i]);
+        if (nm != null && !addrMap.has(a)) addrMap.set(a, nm);
+      }
+    }
+  }
+
+  const out = new Array(len);
+  let prevStart = -1n;
+
+  for (let i = 0; i < len; i++) {
+    const start = funcs[i];
+    if (i > 0 && start <= prevStart) {
+      // Unsorted or duplicate starts: fall back to Map + sort path.
+      return null;
+    }
+    prevStart = start;
+
+    let end = null;
+    if (hasMethodFunctionEnd) {
+      const rawEnd = sym._functionEnd(i);
+      if (typeof rawEnd === 'bigint') {
+        if (rawEnd > start) end = rawEnd;
+      } else {
+        const parsedEnd = toBigIntOrNull(rawEnd);
+        if (parsedEnd != null && parsedEnd > start) end = parsedEnd;
+      }
+    } else if (funcEnds) {
+      const rawEnd = funcEnds[i];
+      if (typeof rawEnd === 'bigint') {
+        if (rawEnd > start) end = rawEnd;
+      } else {
+        const parsedEnd = toBigIntOrNull(rawEnd);
+        if (parsedEnd != null && parsedEnd > start) end = parsedEnd;
+      }
+    }
+
+    let name = null;
+    if (hasRenames) {
+      const renamed = renames.get(start.toString());
+      if (renamed) name = normalizeName(renamed);
+    }
+    if (name == null && addrsLen > 0) {
+      if (addrMap !== null) {
+        name = addrMap.get(start) ?? null;
+      } else {
+        while (addrIdx < addrsLen && addrs[addrIdx] < start) addrIdx++;
+        if (addrIdx < addrsLen && addrs[addrIdx] === start) {
+          name = normalizeName(names[addrIdx]);
+        }
+      }
+    }
+
+    out[i] = { start, end, name };
+  }
+
+  if (programRangeFn) {
+    for (let i = 0; i < len; i++) {
+      const fn = out[i];
+      if (fn.end != null && fn.end > fn.start && fn.name != null) continue;
+      try {
+        const range = programRangeFn(fn.start);
+        if (range && typeof range === 'object') {
+          if (fn.end == null || fn.end <= fn.start) {
+            const rangeEnd = toBigIntOrNull(range.end);
+            if (rangeEnd != null && rangeEnd > fn.start) {
+              fn.end = rangeEnd;
+            } else {
+              const rangeSize = toBigIntOrNull(range.size);
+              if (rangeSize != null && rangeSize > 0n) {
+                fn.end = fn.start + rangeSize;
+              }
+            }
+          }
+          if (fn.name == null) {
+            fn.name = normalizeName(range.name);
+          }
+        }
+      } catch {
+        // Ignore failing functionRange lookup and fall back to neighbor boundary.
+      }
+    }
+  }
+
+  for (let i = 0; i < len; i++) {
+    const fn = out[i];
+    if (fn.end == null || fn.end <= fn.start) {
+      if (i + 1 < len) {
+        fn.end = out[i + 1].start;
+      } else if (hi != null && hi > fn.start) {
+        fn.end = hi;
+      } else {
+        fn.end = fn.start + 4n;
+      }
+    }
+  }
+
+  return attachNormalizedMeta(out, hi);
+}
+
+/**
  * Normalize diverse function list / index inputs into a sorted, deduplicated
  * array of `{ start: bigint, end: bigint, name: string | null }`.
  *
@@ -168,17 +350,50 @@ function ingestSymbolIndex(map, sym) {
 export function normalizeFunctions(functions, textHi = null) {
   if (!functions) return [];
 
-  const byStart = new Map();
+  const hi = toBigIntOrNull(textHi);
+
+  // Zero-cost skip when already normalized and tagged with NORMALIZED_FNS_META.
+  if (Array.isArray(functions)) {
+    const meta = functions[NORMALIZED_FNS_META];
+    if (meta && meta.length === functions.length) {
+      if (
+        hi == null
+        || meta.textHi === hi
+        || functions.length === 0
+        || functions[functions.length - 1].end > functions[functions.length - 1].start + 4n
+      ) {
+        return functions;
+      }
+    }
+  }
+
   let programRangeFn = null;
+  if (typeof functions === 'object' && !Array.isArray(functions) && !(functions instanceof BigUint64Array)) {
+    if (typeof functions.functionRange === 'function') {
+      programRangeFn = (va) => functions.functionRange(va);
+      if (
+        functions.symbols
+        && typeof functions.symbols === 'object'
+        && !functions.funcs
+        && !functions.functionList
+        && !functions.functions
+      ) {
+        const fastFromProgram = tryNormalizeFromSymbolIndexFast(functions.symbols, hi, programRangeFn);
+        if (fastFromProgram !== null) return fastFromProgram;
+      }
+    } else {
+      const fastDirect = tryNormalizeFromSymbolIndexFast(functions, hi, null);
+      if (fastDirect !== null) return fastDirect;
+    }
+  }
+
+  const byStart = new Map();
 
   if (Array.isArray(functions) || functions instanceof BigUint64Array) {
     ingestArrayLikeFunctions(byStart, functions);
   } else if (typeof functions === 'object') {
-    if (typeof functions.functionRange === 'function') {
-      programRangeFn = (va) => functions.functionRange(va);
-      if (functions.symbols && typeof functions.symbols === 'object') {
-        ingestSymbolIndex(byStart, functions.symbols);
-      }
+    if (programRangeFn && functions.symbols && typeof functions.symbols === 'object') {
+      ingestSymbolIndex(byStart, functions.symbols);
     }
     ingestSymbolIndex(byStart, functions);
   }
@@ -186,7 +401,16 @@ export function normalizeFunctions(functions, textHi = null) {
   if (byStart.size === 0) return [];
 
   const out = Array.from(byStart.values());
-  out.sort((a, b) => (a.start < b.start ? -1 : (a.start > b.start ? 1 : 0)));
+  let alreadySorted = true;
+  for (let i = 1; i < out.length; i++) {
+    if (out[i].start < out[i - 1].start) {
+      alreadySorted = false;
+      break;
+    }
+  }
+  if (!alreadySorted) {
+    out.sort((a, b) => (a.start < b.start ? -1 : (a.start > b.start ? 1 : 0)));
+  }
 
   if (programRangeFn) {
     for (let i = 0; i < out.length; i++) {
@@ -216,7 +440,6 @@ export function normalizeFunctions(functions, textHi = null) {
     }
   }
 
-  const hi = toBigIntOrNull(textHi);
   for (let i = 0; i < out.length; i++) {
     const fn = out[i];
     if (fn.end == null || fn.end <= fn.start) {
@@ -230,17 +453,45 @@ export function normalizeFunctions(functions, textHi = null) {
     }
   }
 
-  return out;
+  return attachNormalizedMeta(out, hi);
 }
 
-function findContainingFunction(functions, va) {
+function findContainingFunctionNum(functions, startsNum, endsNum, vaNum) {
+  let lo = 0;
+  let hi = functions.length - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const start = startsNum[mid];
+    if (start === vaNum) {
+      return vaNum < endsNum[mid] ? functions[mid] : null;
+    }
+    if (start < vaNum) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidate < 0) return null;
+  return vaNum < endsNum[candidate] ? functions[candidate] : null;
+}
+
+function findContainingFunction(functions, va, meta = null) {
+  if (meta && meta.safe53 && va >= 0n && va <= MAX_SAFE_BIGINT) {
+    return findContainingFunctionNum(functions, meta.startsNum, meta.endsNum, Number(va));
+  }
   let lo = 0;
   let hi = functions.length - 1;
   let candidate = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     const start = functions[mid].start;
-    if (start <= va) {
+    if (start === va) {
+      const fn = functions[mid];
+      return va < fn.end ? fn : null;
+    }
+    if (start < va) {
       candidate = mid;
       lo = mid + 1;
     } else {
@@ -274,9 +525,13 @@ function normalizeConstTables(constTables, dataVaBig) {
     }
     if (va == null) continue;
 
+    const endVa = va + byteLenBig;
     normalized.push({
       va,
-      endVa: va + byteLenBig,
+      endVa,
+      vaNum: va >= 0n && va <= MAX_SAFE_BIGINT ? Number(va) : -1,
+      endVaNum: endVa >= 0n && endVa <= MAX_SAFE_BIGINT ? Number(endVa) : -1,
+      prefixMaxEndNum: -1,
       byteLen: Number(byteLenBig),
       kind: Number(t.kind ?? 0),
       elementCount: t.elementCount ?? null,
@@ -299,6 +554,7 @@ function normalizeConstTables(constTables, dataVaBig) {
   for (let i = 0; i < normalized.length; i++) {
     if (normalized[i].endVa > maxEnd) maxEnd = normalized[i].endVa;
     normalized[i].prefixMaxEnd = maxEnd;
+    normalized[i].prefixMaxEndNum = maxEnd >= 0n && maxEnd <= MAX_SAFE_BIGINT ? Number(maxEnd) : -1;
   }
 
   return normalized;
@@ -325,6 +581,101 @@ function findContainingConstTable(tables, targetVa) {
     if (targetVa >= tables[i].prefixMaxEnd) break;
   }
   return null;
+}
+
+function findContainingConstTableNum(tables, targetVaNum) {
+  let lo = 0;
+  let hi = tables.length - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (tables[mid].vaNum <= targetVaNum) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidate < 0) return null;
+  if (targetVaNum < tables[candidate].endVaNum) return tables[candidate];
+  if (targetVaNum >= tables[candidate].prefixMaxEndNum) return null;
+  for (let i = candidate - 1; i >= 0; i--) {
+    if (targetVaNum < tables[i].endVaNum) return tables[i];
+    if (targetVaNum >= tables[i].prefixMaxEndNum) break;
+  }
+  return null;
+}
+
+/**
+ * Zero-allocation ARM64 GP register write bitmask matching `decodeRegUsage(w).gpWrite`
+ * from `./arm64-insn-bits.js`.
+ */
+function gpWriteMaskArm64(w) {
+  // Ret / BL / BLR / B / BR / B.cond / CBZ / CBNZ / TBZ / TBNZ
+  if (
+    ((w & 0xFC000000) >>> 0) === 0x94000000
+    || ((w & 0xFC000000) >>> 0) === 0x14000000
+    || ((w & 0xFF000010) >>> 0) === 0x54000000
+    || ((w & 0x7E000000) >>> 0) === 0x34000000
+    || ((w & 0x7E000000) >>> 0) === 0x36000000
+    || ((w & 0xFFFFFC1F) >>> 0) === 0xD65F0000
+    || w === 0xD65F0BFF
+    || w === 0xD65F0FFF
+    || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
+    || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800
+    || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+  ) {
+    return 0;
+  }
+
+  // ImmMem (unsigned offset / unscaled offset)
+  if (((w & 0x3B000000) >>> 0) === 0x39000000 || ((w & 0x3B200C00) >>> 0) === 0x38000000) {
+    if (((w >>> 26) & 1) !== 0) return 0; // FP/SIMD
+    const opc = (w >>> 22) & 3;
+    if (opc === 0) return 0; // store
+    const size = (w >>> 30) & 3;
+    if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
+    const rt = w & 31;
+    return rt < 31 ? (1 << rt) : 0;
+  }
+
+  // Reg-offset load
+  if (((w & 0x3B200C00) >>> 0) === 0x38200800 && (w & 0x04000000) === 0) {
+    const opc = (w >>> 22) & 3;
+    const size = (w >>> 30) & 3;
+    if (opc === 0 || (opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
+    const rt = w & 31;
+    return rt < 31 ? (1 << rt) : 0;
+  }
+
+  // LDP / STP
+  if (((w & 0x3A000000) >>> 0) === 0x28000000) {
+    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0) return 0;
+    const rt = w & 31;
+    const rt2 = (w >>> 10) & 31;
+    return (rt < 31 ? (1 << rt) : 0) | (rt2 < 31 ? (1 << rt2) : 0);
+  }
+
+  // MOVZ / MOVN / MOVK, ADR / ADRP, ADD/SUB imm, ADD/SUB/Logic reg, Logic/Bitfield imm, MADD/DIV/CSEL
+  const top1F8 = (w & 0x1F800000) >>> 0;
+  const top1F0 = (w & 0x1F000000) >>> 0;
+  if (
+    top1F8 === 0x12800000
+    || top1F0 === 0x10000000
+    || top1F8 === 0x11000000
+    || top1F0 === 0x0B000000
+    || top1F0 === 0x0A000000
+    || top1F8 === 0x12000000
+    || top1F8 === 0x13000000
+    || top1F0 === 0x1B000000
+    || ((w & 0x7FE0F800) >>> 0) === 0x1AC00800
+    || ((w & 0x1FE00800) >>> 0) === 0x1A800000
+  ) {
+    const rd = w & 31;
+    return rd < 31 ? (1 << rd) : 0;
+  }
+
+  return 0;
 }
 
 /**
@@ -372,7 +723,8 @@ export function linkWasmStructuralHints(opts = {}) {
     : null;
 
   const normalizedFunctions = normalizeFunctions(functions, derivedTextHi);
-  const byFunction = {};
+  const fnMeta = normalizedFunctions[NORMALIZED_FNS_META] || null;
+  const byFnMap = new Map();
   const constDedupeByFn = new Map();
 
   let functionsLinked = 0;
@@ -382,8 +734,7 @@ export function linkWasmStructuralHints(opts = {}) {
   let scannedInsns = 0;
 
   const getOrCreateFnEntry = (fn) => {
-    const key = `0x${fn.start.toString(16)}`;
-    let entry = byFunction[key];
+    let entry = byFnMap.get(fn.start);
     if (!entry) {
       entry = {
         start: fn.start,
@@ -393,10 +744,10 @@ export function linkWasmStructuralHints(opts = {}) {
         constTableRefs: [],
         tags: [],
       };
-      byFunction[key] = entry;
+      byFnMap.set(fn.start, entry);
       functionsLinked++;
     }
-    return { key, entry };
+    return entry;
   };
 
   const addTag = (entry, tag) => {
@@ -416,10 +767,10 @@ export function linkWasmStructuralHints(opts = {}) {
       if (!v || typeof v !== 'object') continue;
       const firstFnVa = toBigIntOrNull(v.firstFnVa);
       if (firstFnVa == null) continue;
-      const fn = findContainingFunction(normalizedFunctions, firstFnVa);
+      const fn = findContainingFunction(normalizedFunctions, firstFnVa, fnMeta);
       if (!fn) continue;
 
-      const { entry } = getOrCreateFnEntry(fn);
+      const entry = getOrCreateFnEntry(fn);
       entry.vtableRefs.push({
         vtableOff: v.vtableOff,
         vtableVa: v.va ?? null,
@@ -436,13 +787,13 @@ export function linkWasmStructuralHints(opts = {}) {
   // 1b. Optional C++ RTTI full-slot linking (injected pure data, zero extra imports).
   if (cxxRtti && typeof cxxRtti === 'object' && normalizedFunctions.length > 0) {
     const rawRttiByFn = cxxRtti.byFunction;
-    const rttiEntries = rawRttiByFn instanceof Map
-      ? Array.from(rawRttiByFn.entries())
-      : (rawRttiByFn && typeof rawRttiByFn === 'object' ? Object.entries(rawRttiByFn) : []);
+    let baseNamesByRtti = null;
+    let baseNamesByClass = null;
 
-    if (rttiEntries.length > 0) {
-      const baseNamesByRtti = new Map();
-      const baseNamesByClass = new Map();
+    const ensureBaseMaps = () => {
+      if (baseNamesByRtti !== null) return;
+      baseNamesByRtti = new Map();
+      baseNamesByClass = new Map();
       if (cxxRtti.byRttiVa instanceof Map) {
         for (const [rttiVa, cls] of cxxRtti.byRttiVa.entries()) {
           if (cls && Array.isArray(cls.baseClassNames)) {
@@ -464,37 +815,87 @@ export function linkWasmStructuralHints(opts = {}) {
           }
         }
       }
+    };
 
+    const linkCxxSlot = (
+      fnVa,
+      rawPrimaryOwner,
+      rawPrimaryRttiVa,
+      slotIndex,
+      isShared,
+      rawSharedOwners,
+      isVtableRef,
+      rawBaseClassNames,
+    ) => {
+      const fn = findContainingFunction(normalizedFunctions, fnVa, fnMeta);
+      if (!fn) return;
+
+      const entry = getOrCreateFnEntry(fn);
+      const primaryOwner = typeof rawPrimaryOwner === 'string' && rawPrimaryOwner ? rawPrimaryOwner : null;
+      let baseClassNames = [];
+      if (Array.isArray(rawBaseClassNames)) {
+        baseClassNames = rawBaseClassNames.length > 0 ? [...rawBaseClassNames] : [];
+      } else if (rawPrimaryRttiVa != null || primaryOwner) {
+        ensureBaseMaps();
+        const primaryRttiVa = toBigIntOrNull(rawPrimaryRttiVa);
+        if (primaryRttiVa != null && baseNamesByRtti.has(primaryRttiVa)) {
+          const b = baseNamesByRtti.get(primaryRttiVa);
+          baseClassNames = b.length > 0 ? [...b] : [];
+        } else if (primaryOwner && baseNamesByClass.has(primaryOwner)) {
+          const b = baseNamesByClass.get(primaryOwner);
+          baseClassNames = b.length > 0 ? [...b] : [];
+        }
+      }
+
+      entry.cxxClass = {
+        primaryOwner,
+        slotIndex: Number.isInteger(slotIndex) ? slotIndex : null,
+        isShared: Boolean(isShared),
+        sharedOwners: Array.isArray(rawSharedOwners) && rawSharedOwners.length > 0 ? [...rawSharedOwners] : [],
+        baseClassNames,
+      };
+      addTag(entry, isVtableRef ? 'vtable_ref' : 'vtable_member');
+      addTag(entry, 'cxx_method');
+      cxxMethodLinks++;
+    };
+
+    if (rawRttiByFn && typeof rawRttiByFn._forEachPrimaryDetailed === 'function') {
+      rawRttiByFn._forEachPrimaryDetailed(linkCxxSlot);
+    } else if (rawRttiByFn instanceof Map) {
+      if (rawRttiByFn.size > 0) {
+        for (const [rawKey, link] of rawRttiByFn.entries()) {
+          if (!link || typeof link !== 'object') continue;
+          const fnVa = toBigIntOrNull(link.fnVa ?? rawKey);
+          if (fnVa == null) continue;
+          linkCxxSlot(
+            fnVa,
+            link.primaryOwner,
+            link.primaryRttiVa,
+            link.slotIndex,
+            link.isShared,
+            link.sharedOwners,
+            Boolean(link.isVtableRef),
+            link.baseClassNames,
+          );
+        }
+      }
+    } else if (rawRttiByFn && typeof rawRttiByFn === 'object') {
+      const rttiEntries = Object.entries(rawRttiByFn);
       for (let i = 0; i < rttiEntries.length; i++) {
         const [rawKey, link] = rttiEntries[i];
         if (!link || typeof link !== 'object') continue;
         const fnVa = toBigIntOrNull(link.fnVa ?? rawKey);
         if (fnVa == null) continue;
-        const fn = findContainingFunction(normalizedFunctions, fnVa);
-        if (!fn) continue;
-
-        const { entry } = getOrCreateFnEntry(fn);
-        const primaryOwner = typeof link.primaryOwner === 'string' && link.primaryOwner ? link.primaryOwner : null;
-        const primaryRttiVa = toBigIntOrNull(link.primaryRttiVa);
-        let baseClassNames = [];
-        if (Array.isArray(link.baseClassNames)) {
-          baseClassNames = [...link.baseClassNames];
-        } else if (primaryRttiVa != null && baseNamesByRtti.has(primaryRttiVa)) {
-          baseClassNames = [...baseNamesByRtti.get(primaryRttiVa)];
-        } else if (primaryOwner && baseNamesByClass.has(primaryOwner)) {
-          baseClassNames = [...baseNamesByClass.get(primaryOwner)];
-        }
-
-        entry.cxxClass = {
-          primaryOwner,
-          slotIndex: Number.isInteger(link.slotIndex) ? link.slotIndex : null,
-          isShared: Boolean(link.isShared),
-          sharedOwners: Array.isArray(link.sharedOwners) ? [...link.sharedOwners] : [],
-          baseClassNames,
-        };
-        addTag(entry, link.isVtableRef ? 'vtable_ref' : 'vtable_member');
-        addTag(entry, 'cxx_method');
-        cxxMethodLinks++;
+        linkCxxSlot(
+          fnVa,
+          link.primaryOwner,
+          link.primaryRttiVa,
+          link.slotIndex,
+          link.isShared,
+          link.sharedOwners,
+          Boolean(link.isVtableRef),
+          link.baseClassNames,
+        );
       }
     }
   }
@@ -513,92 +914,235 @@ export function linkWasmStructuralHints(opts = {}) {
       ? Math.floor(maxInsns)
       : DEFAULT_MAX_INSNS;
     const totalInsns = Math.min(codeBytes.length >>> 2, safeMaxInsns);
-    const regPages = new Map();
+    const hasNormalizedFns = normalizedFunctions.length > 0;
 
-    for (let insnIdx = 0; insnIdx < totalInsns; insnIdx++) {
-      const off = insnIdx * 4;
-      const w = readU32LE(codeBytes, off);
-      const insnVa = textVaBig + BigInt(off);
-
-      if (isCallOrRet(w) || isUncondBranch(w)) {
-        regPages.clear();
-        continue;
+    const recordConstTableHit = (tbl, insnVa, fn) => {
+      const entry = getOrCreateFnEntry(fn);
+      let seen = constDedupeByFn.get(fn.start);
+      if (!seen) {
+        seen = new Set();
+        constDedupeByFn.set(fn.start, seen);
       }
+      const refKey = `${tbl.va.toString(16)}:${tbl.kind}`;
+      if (!seen.has(refKey)) {
+        seen.add(refKey);
+        entry.constTableRefs.push({
+          tableVa: tbl.va,
+          byteLen: tbl.byteLen,
+          kind: tbl.kind,
+          elementCount: tbl.elementCount,
+          elemSize: tbl.elemSize,
+          stride: tbl.stride,
+          insnVa,
+        });
+        const tag = CONST_KIND_TAG[tbl.kind] || null;
+        if (tag) addTag(entry, tag);
+        constTableLinks++;
+      }
+    };
 
-      const adrp = decodeAdrp(w);
-      if (adrp) {
-        if (adrp.rd !== 31) {
-          const pageVa = (insnVa & ~0xFFFn) + BigInt(adrp.pageDelta);
-          regPages.set(adrp.rd, { pageVa, insnIdx });
+    const textEndBig = textVaBig + BigInt(totalInsns * 4);
+    const lastTbl = normConstTables[normConstTables.length - 1];
+    const tablesSafe53 = normConstTables[0].vaNum >= 0 && lastTbl.prefixMaxEndNum >= 0;
+    const scanSafe53 = tablesSafe53 && textVaBig >= 0n && textEndBig <= ADRP_MAX_SAFE_TEXT_END;
+
+    if (scanSafe53) {
+      const textVaNum = Number(textVaBig);
+      const textVaLow12 = Number(textVaBig & 0xfffn);
+      const minVaNum = normConstTables[0].vaNum;
+      const maxVaNum = lastTbl.prefixMaxEndNum;
+      const fnSafe53 = Boolean(fnMeta && fnMeta.safe53);
+      const startsNum = fnSafe53 ? fnMeta.startsNum : null;
+      const endsNum = fnSafe53 ? fnMeta.endsNum : null;
+
+      const regPageVa = new Float64Array(31);
+      const regPageInsn = new Int32Array(31);
+      let activeMask = 0;
+
+      for (let insnIdx = 0; insnIdx < totalInsns; insnIdx++) {
+        const off = insnIdx * 4;
+        const w = readU32LE(codeBytes, off);
+
+        if (isCallOrRet(w) || isUncondBranch(w)) {
+          activeMask = 0;
+          continue;
         }
-        continue;
-      }
 
-      let targetVa = null;
-      const add = decodeAddImm(w);
-      if (add) {
-        // 64-bit ADD Xd, Xn, #imm only (sf === 1, rd !== 31).
-        if (((w >>> 31) & 1) === 1 && add.rd !== 31) {
-          const entry = regPages.get(add.rn);
-          if (entry && (insnIdx - entry.insnIdx) <= ADRP_MAX_WINDOW) {
-            targetVa = entry.pageVa + BigInt(add.imm);
+        // ADRP: (w & 0x9F000000) === 0x90000000
+        if (((w & 0x9F000000) >>> 0) === 0x90000000) {
+          const rd = w & 31;
+          if (rd !== 31) {
+            const immhi = (w >>> 5) & 0x7FFFF;
+            const immlo = (w >>> 29) & 3;
+            let imm = (immhi << 2) | immlo;
+            if (imm & 0x100000) imm -= 0x200000;
+            const insnVaNum = textVaNum + off;
+            const pageBase = insnVaNum - ((textVaLow12 + off) & 0xfff);
+            regPageVa[rd] = pageBase + (imm * 4096);
+            regPageInsn[rd] = insnIdx;
+            activeMask |= (1 << rd);
+          }
+          continue;
+        }
+
+        let targetVaNum = -1;
+        // 64-bit ADD Xd, Xn, #imm: sf === 1 && (w & 0x7F800000) === 0x11000000 -> (w & 0xFF800000) === 0x91000000
+        if (((w & 0xFF800000) >>> 0) === 0x91000000) {
+          const rd = w & 31;
+          if (rd !== 31 && activeMask !== 0) {
+            const rn = (w >>> 5) & 31;
+            if (rn < 31 && (activeMask & (1 << rn)) !== 0 && (insnIdx - regPageInsn[rn]) <= ADRP_MAX_WINDOW) {
+              const imm12 = (w >>> 10) & 0xFFF;
+              const imm = ((w >>> 22) & 1) ? (imm12 << 12) : imm12;
+              targetVaNum = regPageVa[rn] + imm;
+            }
+          }
+        } else if (((w & 0x7F800000) >>> 0) !== 0x11000000) {
+          // ImmMem load (unsigned offset or unscaled offset)
+          const isUnsignedOff = ((w & 0x3B000000) >>> 0) === 0x39000000;
+          const isUnscaledOff = !isUnsignedOff && (((w & 0x3B200C00) >>> 0) === 0x38000000);
+          if (isUnsignedOff || isUnscaledOff) {
+            if (activeMask !== 0) {
+              const rn = (w >>> 5) & 31;
+              if (rn < 31 && (activeMask & (1 << rn)) !== 0 && (insnIdx - regPageInsn[rn]) <= ADRP_MAX_WINDOW) {
+                const size = (w >>> 30) & 3;
+                const v = (w >>> 26) & 1;
+                const opc = (w >>> 22) & 3;
+                let validLoad = false;
+                let width = 0;
+                if (v === 0) {
+                  if (opc === 1) {
+                    validLoad = true;
+                    width = 1 << size;
+                  } else if (opc === 2 && size !== 3) {
+                    validLoad = true;
+                    width = 1 << size;
+                  } else if (opc === 3 && size < 2) {
+                    validLoad = true;
+                    width = 1 << size;
+                  }
+                } else {
+                  const scale = size | ((opc & 2) ? 4 : 0);
+                  if (scale <= 4 && (opc & 1) !== 0) {
+                    validLoad = true;
+                    width = 1 << scale;
+                  }
+                }
+                if (validLoad) {
+                  let disp;
+                  if (isUnsignedOff) {
+                    disp = (((w >>> 10) & 0xFFF) * width) | 0;
+                  } else {
+                    let imm9 = (w >>> 12) & 0x1FF;
+                    if (imm9 & 0x100) imm9 |= ~0x1FF;
+                    disp = imm9 | 0;
+                  }
+                  if (disp >= 0) {
+                    targetVaNum = regPageVa[rn] + disp;
+                  }
+                }
+              }
+            }
+          } else if (((w & 0x9F000000) >>> 0) === 0x10000000) {
+            // ADR
+            const rd = w & 31;
+            if (rd !== 31) {
+              const immhi = (w >>> 5) & 0x7FFFF;
+              const immlo = (w >>> 29) & 3;
+              let imm = (immhi << 2) | immlo;
+              if (imm & 0x100000) imm -= 0x200000;
+              targetVaNum = (textVaNum + off) + imm;
+            }
           }
         }
-      } else {
-        const mem = decodeImmMem(w);
-        if (mem) {
-          if (!mem.isStore && mem.disp >= 0) {
-            const entry = regPages.get(mem.rn);
+
+        if (targetVaNum >= minVaNum && targetVaNum < maxVaNum && hasNormalizedFns) {
+          const tbl = findContainingConstTableNum(normConstTables, targetVaNum);
+          if (tbl) {
+            const insnVa = textVaBig + BigInt(off);
+            const fn = fnSafe53
+              ? findContainingFunctionNum(normalizedFunctions, startsNum, endsNum, textVaNum + off)
+              : findContainingFunction(normalizedFunctions, insnVa, fnMeta);
+            if (fn) {
+              recordConstTableHit(tbl, insnVa, fn);
+            }
+          }
+        }
+
+        if (activeMask !== 0) {
+          const gpWrite = gpWriteMaskArm64(w);
+          if (gpWrite !== 0) {
+            activeMask &= ~gpWrite;
+          }
+        }
+      }
+    } else {
+      const regPages = new Map();
+
+      for (let insnIdx = 0; insnIdx < totalInsns; insnIdx++) {
+        const off = insnIdx * 4;
+        const w = readU32LE(codeBytes, off);
+        const insnVa = textVaBig + BigInt(off);
+
+        if (isCallOrRet(w) || isUncondBranch(w)) {
+          regPages.clear();
+          continue;
+        }
+
+        const adrp = decodeAdrp(w);
+        if (adrp) {
+          if (adrp.rd !== 31) {
+            const pageVa = (insnVa & ~0xFFFn) + BigInt(adrp.pageDelta);
+            regPages.set(adrp.rd, { pageVa, insnIdx });
+          }
+          continue;
+        }
+
+        let targetVa = null;
+        const add = decodeAddImm(w);
+        if (add) {
+          // 64-bit ADD Xd, Xn, #imm only (sf === 1, rd !== 31).
+          if (((w >>> 31) & 1) === 1 && add.rd !== 31) {
+            const entry = regPages.get(add.rn);
             if (entry && (insnIdx - entry.insnIdx) <= ADRP_MAX_WINDOW) {
-              targetVa = entry.pageVa + BigInt(mem.disp);
+              targetVa = entry.pageVa + BigInt(add.imm);
             }
           }
         } else {
-          const adr = decodeAdr(w);
-          if (adr && adr.rd !== 31) {
-            targetVa = insnVa + BigInt(adr.delta);
-          }
-        }
-      }
-
-      if (targetVa != null && normalizedFunctions.length > 0) {
-        const tbl = findContainingConstTable(normConstTables, targetVa);
-        if (tbl) {
-          const fn = findContainingFunction(normalizedFunctions, insnVa);
-          if (fn) {
-            const { key, entry } = getOrCreateFnEntry(fn);
-            let seen = constDedupeByFn.get(key);
-            if (!seen) {
-              seen = new Set();
-              constDedupeByFn.set(key, seen);
+          const mem = decodeImmMem(w);
+          if (mem) {
+            if (!mem.isStore && mem.disp >= 0) {
+              const entry = regPages.get(mem.rn);
+              if (entry && (insnIdx - entry.insnIdx) <= ADRP_MAX_WINDOW) {
+                targetVa = entry.pageVa + BigInt(mem.disp);
+              }
             }
-            const refKey = `${tbl.va.toString(16)}:${tbl.kind}`;
-            if (!seen.has(refKey)) {
-              seen.add(refKey);
-              entry.constTableRefs.push({
-                tableVa: tbl.va,
-                byteLen: tbl.byteLen,
-                kind: tbl.kind,
-                elementCount: tbl.elementCount,
-                elemSize: tbl.elemSize,
-                stride: tbl.stride,
-                insnVa,
-              });
-              const tag = CONST_KIND_TAG[tbl.kind] || null;
-              if (tag) addTag(entry, tag);
-              constTableLinks++;
+          } else {
+            const adr = decodeAdr(w);
+            if (adr && adr.rd !== 31) {
+              targetVa = insnVa + BigInt(adr.delta);
             }
           }
         }
-      }
 
-      if (regPages.size > 0) {
-        const ru = decodeRegUsage(w);
-        const gpWrite = ru.gpWrite >>> 0;
-        if (gpWrite !== 0) {
-          for (const reg of regPages.keys()) {
-            if (((gpWrite >>> reg) & 1) !== 0) {
-              regPages.delete(reg);
+        if (targetVa != null && hasNormalizedFns) {
+          const tbl = findContainingConstTable(normConstTables, targetVa);
+          if (tbl) {
+            const fn = findContainingFunction(normalizedFunctions, insnVa, fnMeta);
+            if (fn) {
+              recordConstTableHit(tbl, insnVa, fn);
+            }
+          }
+        }
+
+        if (regPages.size > 0) {
+          const ru = decodeRegUsage(w);
+          const gpWrite = ru.gpWrite >>> 0;
+          if (gpWrite !== 0) {
+            for (const reg of regPages.keys()) {
+              if (((gpWrite >>> reg) & 1) !== 0) {
+                regPages.delete(reg);
+              }
             }
           }
         }
@@ -606,6 +1150,11 @@ export function linkWasmStructuralHints(opts = {}) {
     }
 
     scannedInsns = totalInsns;
+  }
+
+  const byFunction = {};
+  for (const [start, entry] of byFnMap.entries()) {
+    byFunction[`0x${start.toString(16)}`] = entry;
   }
 
   const stats = {

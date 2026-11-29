@@ -393,12 +393,20 @@ function classContext(cls, goal, categoryOf, classStringHits, vendors) {
 function classesReferencingGoalStrings(goal, o) {
   const out = new Map();
   const { program, fields, strings } = o;
-  if (!program || !fields || !strings || !strings.length) return out;
+  if (!program || !fields) return out;
 
   const matched = [];
-  for (const s of strings) {
-    const m = matchText(goal, s.text);
-    if (m && m.score >= 0.5) matched.push({ s, m });
+  if (Array.isArray(o.matchedStrings)) {
+    for (let i = 0; i < o.matchedStrings.length; i++) {
+      const ms = o.matchedStrings[i];
+      if (ms && ms.score >= 0.5) matched.push({ s: ms, m: ms });
+    }
+  } else {
+    if (!strings || !strings.length) return out;
+    for (const s of strings) {
+      const m = matchText(goal, s.text);
+      if (m && m.score >= 0.5) matched.push({ s, m });
+    }
   }
   matched.sort((a, b) => b.m.score - a.m.score);
 

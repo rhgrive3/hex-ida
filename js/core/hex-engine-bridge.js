@@ -79,7 +79,41 @@ export function isWasmBulkMemorySupported() {
   }
 }
 
+export async function initHexEngineWasmAsync(opts = null) {
+  if (!wasmModuleApi || typeof wasmModuleApi.initHexEngineWasmAsync !== 'function') {
+    return null;
+  }
+  try {
+    return (await wasmModuleApi.initHexEngineWasmAsync(opts)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getHexEngineLastError() {
+  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineLastError !== 'function') {
+    return null;
+  }
+  try {
+    return wasmModuleApi.getHexEngineLastError();
+  } catch {
+    return null;
+  }
+}
+
+export function getHexEngineStatus() {
+  if (!wasmModuleApi || typeof wasmModuleApi.getHexEngineStatus !== 'function') {
+    return { ready: false, failed: false, bulkMemorySupported: false, source: null, error: null };
+  }
+  try {
+    return wasmModuleApi.getHexEngineStatus();
+  } catch {
+    return { ready: false, failed: true, bulkMemorySupported: false, source: null, error: null };
+  }
+}
+
 export function resetHexEngineForTest() {
+  activeProgramScanGeneration = 0;
   if (wasmModuleApi && typeof wasmModuleApi.resetHexEngineForTest === 'function') {
     wasmModuleApi.resetHexEngineForTest();
   }
@@ -4618,5 +4652,149 @@ export function wasmExtractElfSymbols(
     };
   } catch {
     return noteFallback('elf_symbols', 'wasm_exception');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ARM64 Stateful Single-Pass ProgramScan API
+// ---------------------------------------------------------------------------
+let activeProgramScanGeneration = 0;
+let nextProgramScanGeneration = 1;
+
+export function wasmCreateArm64ProgramScanSession(opts = {}) {
+  if (getEngineMode(opts) === 'js') return noteFallback('program_scan', 'wasm_disabled');
+  if (activeProgramScanGeneration !== 0) return noteFallback('program_scan', 'session_busy');
+  const ex = getHexEngineExportsSafe(opts);
+  if (
+    !isWasmBulkMemorySupported()
+    || !ex
+    || !ex.memory
+    || typeof ex.hex_arm64_program_scan_init !== 'function'
+    || typeof ex.hex_arm64_program_scan_add_func_starts !== 'function'
+    || typeof ex.hex_arm64_program_scan_chunk !== 'function'
+    || typeof ex.hex_engine_scratch_alloc !== 'function'
+    || typeof ex.hex_engine_scratch_reset !== 'function'
+  ) {
+    return noteFallback('program_scan', 'wasm_unavailable');
+  }
+
+  const rangeStart = BigInt(opts.rangeStart ?? 0n);
+  const totalWords = (opts.totalWords >>> 0);
+  const flags = (opts.canonicalKinds ? 1 : 0) | (opts.tagMemWriteRefs ? 2 : 0);
+
+  try {
+    const rsLo = Number(rangeStart & 0xffffffffn) >>> 0;
+    const rsHi = Number((rangeStart >> 32n) & 0xffffffffn) >>> 0;
+    const initStatus = ex.hex_arm64_program_scan_init(rsLo, rsHi, totalWords, flags);
+    if (initStatus !== HEX_OK) {
+      return noteFallback('program_scan', `init_status_${initStatus}`);
+    }
+
+    const fnStarts = opts.functionStarts;
+    if (fnStarts && fnStarts.length > 0) {
+      const BATCH = 16384; // 128 KiB
+      for (let off = 0; off < fnStarts.length; off += BATCH) {
+        const cnt = Math.min(BATCH, fnStarts.length - off);
+        ex.hex_engine_scratch_reset();
+        try {
+          const ptr = ex.hex_engine_scratch_alloc(cnt * 8) >>> 0;
+          if (!ptr) return noteFallback('program_scan', 'oom');
+          const view = new BigUint64Array(ex.memory.buffer, ptr, cnt);
+          for (let i = 0; i < cnt; i += 1) {
+            view[i] = BigInt(fnStarts[off + i]);
+          }
+          const st = ex.hex_arm64_program_scan_add_func_starts(ptr, cnt);
+          if (st !== HEX_OK) return noteFallback('program_scan', `starts_status_${st}`);
+        } finally {
+          ex.hex_engine_scratch_reset();
+        }
+      }
+    }
+
+    // 32768 words/sub-chunk: 128K(words) + 32K(kinds) + 512K(calls) + 512K(refs) + 32K(refKind) + 16B = 1216 KiB < 1536 KiB
+    const SUB_CHUNK_WORDS = 32768;
+    const sessionGen = nextProgramScanGeneration++;
+    activeProgramScanGeneration = sessionGen;
+    let disposed = false;
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      if (activeProgramScanGeneration === sessionGen) {
+        activeProgramScanGeneration = 0;
+      }
+    };
+
+    recordWasmCall('program_scan');
+    return {
+      dispose,
+      scanChunk(wordsU32, count, onSubChunk) {
+        if (disposed || activeProgramScanGeneration !== sessionGen) {
+          throw new Error('program_scan:session_disposed');
+        }
+        const total = count >>> 0;
+        let pos = 0;
+        while (pos < total) {
+          const n = Math.min(SUB_CHUNK_WORDS, total - pos);
+          ex.hex_engine_scratch_reset();
+          try {
+            const wordsPtr = ex.hex_engine_scratch_alloc(n * 4) >>> 0;
+            const kindsPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
+            const callFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const callToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const refFromPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const refToPtr = ex.hex_engine_scratch_alloc(n * 8) >>> 0;
+            const refKindPtr = ex.hex_engine_scratch_alloc(n) >>> 0;
+            const countsPtr = ex.hex_engine_scratch_alloc(16) >>> 0;
+            if (
+              !wordsPtr || !kindsPtr || !callFromPtr || !callToPtr
+              || !refFromPtr || !refToPtr || !refKindPtr || !countsPtr
+            ) {
+              throw new Error('program_scan:oom');
+            }
+
+            const memBuf = ex.memory.buffer;
+            const srcWords = new Uint32Array(wordsU32.buffer, wordsU32.byteOffset + pos * 4, n);
+            new Uint32Array(memBuf, wordsPtr, n).set(srcWords);
+
+            const st = ex.hex_arm64_program_scan_chunk(
+              wordsPtr,
+              n,
+              kindsPtr,
+              callFromPtr,
+              callToPtr,
+              n,
+              refFromPtr,
+              refToPtr,
+              refKindPtr,
+              n,
+              countsPtr,
+            );
+            if (st !== HEX_OK) {
+              throw new Error(`program_scan:status_${st}`);
+            }
+
+            const outBuf = ex.memory.buffer;
+            const counts = new Uint32Array(outBuf, countsPtr, 2);
+            const nCalls = counts[0];
+            const nRefs = counts[1];
+            onSubChunk(
+              new Uint8Array(outBuf, kindsPtr, n),
+              nCalls > 0 ? new BigUint64Array(outBuf, callFromPtr, nCalls) : null,
+              nCalls > 0 ? new BigUint64Array(outBuf, callToPtr, nCalls) : null,
+              nCalls,
+              nRefs > 0 ? new BigUint64Array(outBuf, refFromPtr, nRefs) : null,
+              nRefs > 0 ? new BigUint64Array(outBuf, refToPtr, nRefs) : null,
+              nRefs > 0 ? new Uint8Array(outBuf, refKindPtr, nRefs) : null,
+              nRefs,
+            );
+          } finally {
+            ex.hex_engine_scratch_reset();
+          }
+          pos += n;
+        }
+      },
+    };
+  } catch {
+    return noteFallback('program_scan', 'wasm_exception');
   }
 }

@@ -7,6 +7,8 @@
  */
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
+import { initHexEngineWasmAsync } from './core/hex-engine-bridge.js';
+void initHexEngineWasmAsync();
 import { Backend } from './backend.js';
 import { CodeViewer } from './viewer.js';
 import { addrHex, addrText, sizeText } from './format.js';

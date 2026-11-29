@@ -54,7 +54,7 @@ function graphLoaderForPath(file) {
   }
 }
 
-export function boundGraphSourcePlugin({ rootDir = root, rewriteImportMeta = false } = {}) {
+export function boundGraphSourcePlugin({ rootDir = root, rewriteImportMeta = false, stripInlineHexEngineWasm = false } = {}) {
   const resolvedRoot = resolve(rootDir);
   const provenance = new Map();
   // Resolve the root lazily: an eager realpath() that no load ever awaits
@@ -84,10 +84,13 @@ export function boundGraphSourcePlugin({ rootDir = root, rewriteImportMeta = fal
         }
         const loader = graphLoaderForPath(absolute);
         let contents = sourceBytes;
-        if (rewriteImportMeta && loader === 'js') {
+        if (loader === 'js' && (rewriteImportMeta || (stripInlineHexEngineWasm && logical === 'js/core/hex-engine-wasm.js'))) {
           let text = sourceBytes.toString('utf8');
-          if (text.includes('import.meta.url')) {
+          if (rewriteImportMeta && text.includes('import.meta.url')) {
             text = text.replace(/\bimport\.meta\.url\b/g, JSON.stringify(`https://hex.invalid/${logical}`));
+          }
+          if (stripInlineHexEngineWasm && logical === 'js/core/hex-engine-wasm.js') {
+            text = text.replace(/(export\s+)?const\s+HEX_ENGINE_WASM_BASE64\s*=\s*(['"])[^'"]*\2;/, "$1const HEX_ENGINE_WASM_BASE64 = '';");
           }
           contents = text;
         }
@@ -108,8 +111,8 @@ export function boundGraphSourcePlugin({ rootDir = root, rewriteImportMeta = fal
   };
 }
 
-export async function bundle(entry, { format = 'iife', rewriteImportMeta = false, globalName, inventory, graph, rootDir = root, buildImpl = build } = {}) {
-  const graphBinding = graph ? boundGraphSourcePlugin({ rootDir, rewriteImportMeta }) : null;
+export async function bundle(entry, { format = 'iife', rewriteImportMeta = false, stripInlineHexEngineWasm = false, globalName, inventory, graph, rootDir = root, buildImpl = build } = {}) {
+  const graphBinding = graph ? boundGraphSourcePlugin({ rootDir, rewriteImportMeta, stripInlineHexEngineWasm }) : null;
   const plugins = graphBinding
     ? [graphBinding.plugin]
     : (rewriteImportMeta ? [protectedImportMetaPlugin({ rootDir })] : []);
@@ -208,13 +211,14 @@ async function buildWorkerAssets() {
     classic[entry] = (await bundleInlinedClassic(entry, inlineImports(entry, sources))).toString('utf8');
   }
   const modules = {
-    [MODULE_WORKER_ENTRIES[0]]: (await bundle(MODULE_WORKER_ENTRIES[0], { format: 'iife', graph: 'standard', inventory: 'embedded-worker-platform' })).toString('utf8'),
+    [MODULE_WORKER_ENTRIES[0]]: (await bundle(MODULE_WORKER_ENTRIES[0], { format: 'iife', graph: 'standard', stripInlineHexEngineWasm: true, inventory: 'embedded-worker-platform' })).toString('utf8'),
   };
   for (const entry of MODULE_WORKER_ENTRIES.slice(1)) {
-    modules[entry] = (await bundle(entry, { format: 'esm', graph: 'standard', inventory: `embedded-worker-${entry.replace(/[^a-zA-Z0-9]+/g, '-')}` })).toString('utf8');
+    modules[entry] = (await bundle(entry, { format: 'esm', graph: 'standard', stripInlineHexEngineWasm: true, inventory: `embedded-worker-${entry.replace(/[^a-zA-Z0-9]+/g, '-')}` })).toString('utf8');
   }
   const wasm = await readStableRepositoryFile('capstone.wasm', { rootDir: root, normalizePath, sourceLabel: 'Capstone WASM source' });
-  return { classic, modules, wasm: wasm.toString('base64') };
+  const hexEngineWasm = await readStableRepositoryFile('wasm/hex_engine.wasm', { rootDir: root, normalizePath, sourceLabel: 'Hex Engine WASM source' });
+  return { classic, modules, wasm: wasm.toString('base64'), hexEngineWasm: hexEngineWasm.toString('base64') };
 }
 function pathIsWithin(rootPath, targetPath) {
   const rel = relative(rootPath, targetPath);
@@ -523,7 +527,7 @@ export async function buildUserscript() {
   const scopedCss = scopeCss(css);
   await writeGeneratedModule('embedded-assets.js', `export const PROTECTED_HOST=${JSON.stringify({ html: body, css, scopedCss })};\nexport const PROTECTED_WORKER_ASSETS=${JSON.stringify(workerAssets)};\n`);
 
-  const runtime = await bundle('js/userscript/protected-entry.js', { format: 'esm', rewriteImportMeta: true, inventory: 'standard-runtime', graph: 'standard' });
+  const runtime = await bundle('js/userscript/protected-entry.js', { format: 'esm', rewriteImportMeta: true, stripInlineHexEngineWasm: true, inventory: 'standard-runtime', graph: 'standard' });
   // Also prove the real parent entry's transitive input graph separately.
   await bundle('js/userscript/entry.js', { format: 'esm', rewriteImportMeta: true, inventory: 'standard-parent', graph: 'standard' });
   const parent = await bundle('js/auth/privileged/parent-entry.js', { format: 'esm', rewriteImportMeta: true, inventory: 'privileged-parent', graph: 'parent' });

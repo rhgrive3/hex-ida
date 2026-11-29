@@ -23,8 +23,33 @@ const OFFSET_LIMIT = 0x100000n;
 const MAX_SAFE_BASE = 0x1fff0000000000n;
 
 const HEX_VA_RE = /^0[xX][0-9a-fA-F]+$/;
+const HAS_NODE_BUFFER = typeof Buffer !== 'undefined' && typeof Buffer.from === 'function';
 const asciiDecoder = new TextDecoder('ascii');
 const DEC_VA_RE = /^[0-9]+$/;
+
+function decodeAsciiFast(bytes, buf, start, len) {
+  if (buf !== null) {
+    return buf.toString('latin1', start, start + len);
+  }
+  if (len <= 256) {
+    let out = '';
+    let i = start;
+    const end = start + len;
+    const end8 = end - 7;
+    while (i < end8) {
+      out += String.fromCharCode(
+        bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+        bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+      );
+      i += 8;
+    }
+    while (i < end) {
+      out += String.fromCharCode(bytes[i++]);
+    }
+    return out;
+  }
+  return asciiDecoder.decode(bytes.subarray(start, start + len));
+}
 
 function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value >= 0n ? value : null;
@@ -67,6 +92,7 @@ function compareLex(a, b) {
 }
 
 function skipOperatorAngles(str, idx) {
+  if (str.charCodeAt(idx) !== 111) return 0;
   if (str.slice(idx, idx + 8) !== 'operator') return 0;
   if (idx > 0 && /[\w$]/.test(str[idx - 1])) return 0;
   let j = idx + 8;
@@ -240,6 +266,7 @@ function buildSectionReader({ image = null, sections = null, dataBytes = null, d
   const entries = [];
   const sectionVaByName = new Map();
   const dvCache = new WeakMap();
+  const bufCache = HAS_NODE_BUFFER ? new WeakMap() : null;
 
   const getDataView = (u8) => {
     let dv = dvCache.get(u8);
@@ -248,6 +275,16 @@ function buildSectionReader({ image = null, sections = null, dataBytes = null, d
       dvCache.set(u8, dv);
     }
     return dv;
+  };
+
+  const getBuffer = (u8) => {
+    if (!bufCache) return null;
+    let buf = bufCache.get(u8);
+    if (!buf) {
+      buf = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+      bufCache.set(u8, buf);
+    }
+    return buf;
   };
 
   const addEntry = (name, seg, va, bytes, fileOffset, fileSize) => {
@@ -259,6 +296,7 @@ function buildSectionReader({ image = null, sections = null, dataBytes = null, d
 
     const vaEnd = va + BigInt(effectiveSize);
     const dv = getDataView(bytes);
+    const buf = getBuffer(bytes);
     entries.push({
       name: name || '',
       seg: seg || '',
@@ -267,6 +305,7 @@ function buildSectionReader({ image = null, sections = null, dataBytes = null, d
       vaNum: va <= MAX_SAFE_BASE ? Number(va) : -1,
       vaEndNum: vaEnd <= MAX_SAFE_BASE ? Number(vaEnd) : -1,
       bytes,
+      buf,
       dv,
       fileOffset,
       fileSize: effectiveSize,
@@ -358,13 +397,7 @@ function buildSectionReader({ image = null, sections = null, dataBytes = null, d
       len++;
     }
     if (!foundNul || len === 0 || len > maxLen) return null;
-    if (len <= 96) {
-      let s = '';
-      const end = start + len;
-      for (let i = start; i < end; i++) s += String.fromCharCode(bytes[i]);
-      return s;
-    }
-    return asciiDecoder.decode(bytes.subarray(start, start + len));
+    return decodeAsciiFast(bytes, sec.buf, start, len);
   };
 
   const findSectionNum = (vaNum) => {
@@ -703,6 +736,11 @@ export function resolveStrippedCxxRtti(opts = {}) {
   const stripPac = o.stripPac !== false;
   const resolveBindSymbol = typeof o.resolveBindSymbol === 'function' ? o.resolveBindSymbol : null;
   const symbols = o.symbols && typeof o.symbols === 'object' ? o.symbols : null;
+  const hasUsefulSymbols = Boolean(
+    symbols
+    && typeof symbols.nameAt === 'function'
+    && !(symbols.addrs != null && symbols.addrs.length === 0 && !(symbols.renames?.size > 0))
+  );
 
   const imageBase = toBigIntOrNull(o.imageBase ?? o.image?.imageBase) ?? 0n;
   const textLo = toBigIntOrNull(o.textLo) ?? 0n;
@@ -856,13 +894,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
       len++;
     }
     if (!foundNul || len === 0 || len > maxLen) return null;
-    if (len <= 96) {
-      let s = '';
-      const end = start + len;
-      for (let i = start; i < end; i++) s += String.fromCharCode(bytes[i]);
-      return s;
-    }
-    return asciiDecoder.decode(bytes.subarray(start, start + len));
+    return decodeAsciiFast(bytes, sec.buf, start, len);
   };
 
   const canFastChainedHeader = ptrSize === 8
@@ -906,7 +938,7 @@ export function resolveStrippedCxxRtti(opts = {}) {
       typeinfoHeaderCacheNum.set(rttiVaNum, null);
       return null;
     }
-    const header = { rawZts, className };
+    const header = { rawZts, className, sec, baseDelta: delta };
     typeinfoHeaderCacheNum.set(rttiVaNum, header);
     return header;
   };
@@ -990,21 +1022,31 @@ export function resolveStrippedCxxRtti(opts = {}) {
     }
 
     const rttiVa = rttiVaOrNull !== null ? rttiVaOrNull : BigInt(rttiVaNum);
-    const sec = reader.findSectionNum(rttiVaNum);
-    const baseDelta = sec ? (rttiVaNum - sec.vaNum) : -1;
+    const sec = header.sec;
+    const baseDelta = header.baseDelta;
 
     let kind = null;
-    if (resolveBindSymbol || symbols) {
-      const vptrRaw = readWordAt(sec, baseDelta, 0);
-      if (vptrRaw != null && vptrRaw !== 0n) {
-        const vptrDec = decodePtr(vptrRaw, rttiVa, 'chained_offset');
+    if ((resolveBindSymbol || hasUsefulSymbols) && sec && baseDelta >= 0 && baseDelta + 8 <= sec.fileSize) {
+      const vOff = sec.fileOffset + baseDelta;
+      const vLo = sec.dv.getUint32(vOff, true);
+      const vHi = sec.dv.getUint32(vOff + 4, true);
+      if (vLo !== 0 || vHi !== 0) {
         let symName = null;
-        if (vptrDec.isBind && resolveBindSymbol && vptrDec.ordinal != null) {
-          try { symName = resolveBindSymbol(vptrDec.ordinal); } catch { symName = null; }
-        } else if (!vptrDec.isBind && vptrDec.va && symbols && typeof symbols.nameAt === 'function') {
-          try { symName = symbols.nameAt(vptrDec.va); } catch { symName = null; }
+        if ((vHi & 0x80000000) !== 0) {
+          if (resolveBindSymbol) {
+            try { symName = resolveBindSymbol(vLo & 0xffffff); } catch { symName = null; }
+          }
+        } else if (hasUsefulSymbols) {
+          const targetOff = ((vHi & 0xf) * 4294967296) + vLo;
+          if (targetOff !== 0) {
+            const high8 = (vHi >>> 4) & 0xff;
+            const vptrVa = (high8 !== 0 && !stripPac)
+              ? BigInt.asUintN(64, (imageBase + BigInt(targetOff)) | (BigInt(high8) << 56n))
+              : (imageBase + BigInt(targetOff));
+            try { symName = symbols.nameAt(vptrVa); } catch { symName = null; }
+          }
         }
-        kind = classifyTypeinfoSymbol(symName);
+        if (symName) kind = classifyTypeinfoSymbol(symName);
       }
     }
 
@@ -1248,6 +1290,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
   let slotTiIdArr = null;
   let slotOffArr = null;
   let byFunctionRef = null;
+  let probeFastIdxOffRef = null;
+  let htPrimaryTiRef = null;
 
   class FastClassRecord {
     constructor(ti) {
@@ -1287,12 +1331,19 @@ export function resolveStrippedCxxRtti(opts = {}) {
               });
             } else {
               const fnVa = imageBase + BigInt(fOff);
-              const link = byFunctionRef ? byFunctionRef.get(fnVa) : null;
+              let isPrimaryOwner = false;
+              const hIdx = probeFastIdxOffRef ? probeFastIdxOffRef(fOff) : -1;
+              if (hIdx >= 0) {
+                isPrimaryOwner = htPrimaryTiRef[hIdx] === this._tiId;
+              } else if (byFunctionRef) {
+                const link = byFunctionRef.get(fnVa);
+                isPrimaryOwner = Boolean(link && link.primaryRttiVa === clsRttiVa);
+              }
               out.push({
                 fnVa,
                 slotIndex: slotIdxArr[p],
                 vtableVa: vtVa,
-                isPrimaryOwner: Boolean(link && link.primaryRttiVa === clsRttiVa),
+                isPrimaryOwner,
               });
             }
           }
@@ -1763,12 +1814,8 @@ export function resolveStrippedCxxRtti(opts = {}) {
   }
 
   // Tombstone value -1 in htKey distinguishes deleted/migrated slots from empty slot 0.
-  const probeFastIdx = (key) => {
-    if (htCount === 0 || typeof key !== 'bigint') return -1;
-    if (key < textLo || key >= textHi) return -1;
-    // Zero-allocation exact floating-point offset (textHi <= MAX_SAFE_BASE guarantees 53-bit exactness).
-    const off = Number(key) - imageBaseNum;
-    if (off <= 0) return -1;
+  const probeFastIdxOff = (off) => {
+    if (htCount === 0 || off <= 0) return -1;
     let hIdx = ((off >>> 2) * 2654435761) & htMask;
     while (true) {
       const k = htKey[hIdx];
@@ -1777,6 +1824,14 @@ export function resolveStrippedCxxRtti(opts = {}) {
       hIdx = (hIdx + 1) & htMask;
     }
   };
+  const probeFastIdx = (key) => {
+    if (htCount === 0 || typeof key !== 'bigint') return -1;
+    if (key < textLo || key >= textHi) return -1;
+    // Zero-allocation exact floating-point offset (textHi <= MAX_SAFE_BASE guarantees 53-bit exactness).
+    return probeFastIdxOff(Number(key) - imageBaseNum);
+  };
+  probeFastIdxOffRef = probeFastIdxOff;
+  htPrimaryTiRef = htPrimaryTi;
 
   // Merge any fnVa present in BOTH fast (chained_offset) and slow (absolute/relative32) paths into fnCandidates.
   if (htCount > 0 && fnCandidates.size > 0) {
@@ -1899,6 +1954,36 @@ export function resolveStrippedCxxRtti(opts = {}) {
             cb(va, tiById[tiId].className, false, EMPTY_SHARED_OWNERS);
           } else {
             cb(va, null, true, sharedByHIdx.get(i) || EMPTY_SHARED_OWNERS);
+          }
+        }
+      }
+    }
+    _forEachPrimaryDetailed(cb) {
+      for (const [va, link] of super.entries()) {
+        if (!link || typeof link !== 'object') continue;
+        cb(
+          va,
+          link.primaryOwner ?? null,
+          link.primaryRttiVa ?? null,
+          link.slotIndex ?? null,
+          Boolean(link.isShared),
+          link.sharedOwners || EMPTY_SHARED_OWNERS,
+          Boolean(link.isVtableRef),
+          Array.isArray(link.baseClassNames) ? link.baseClassNames : null,
+        );
+      }
+      if (htCount > 0) {
+        for (let i = 0; i < htSize; i++) {
+          const fnOff = htKey[i];
+          if (fnOff <= 0) continue;
+          const tiId = htPrimaryTi[i];
+          const sIdx = htPrimarySlot[i];
+          const va = imageBase + BigInt(fnOff);
+          if (tiId >= 0) {
+            const ti = tiById[tiId];
+            cb(va, ti.className, ti.rttiVa, sIdx, false, EMPTY_SHARED_OWNERS, false, ti.baseClassNames);
+          } else {
+            cb(va, null, null, sIdx, true, sharedByHIdx.get(i) || EMPTY_SHARED_OWNERS, false, null);
           }
         }
       }

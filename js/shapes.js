@@ -6,6 +6,8 @@ const CONTAINER_SPAN = 0x20;
 const BIG_OBJECT = 0x80;
 const BIG_RATIO = 0.25;
 const ROLE_MARGIN = 1.25;
+const EMPTY_ENTRIES = Object.freeze([]);
+const FOLDED_INDEX_CACHE = new WeakMap();
 
 function boundedLimit(value, fallback) {
   const n = Number(value);
@@ -66,6 +68,65 @@ function isPrimaryResourceDrain(e) {
 }
 function isPureClampedDrain(e) {
   return (e?.clamped || 0) > 0 && (e?.decreases || 0) >= 2 && (e?.increases || 0) === 0;
+}
+
+function getShapeIndex(folded) {
+  if (!(folded instanceof Map)) return null;
+  const cacheable = Object.isFrozen(folded);
+  let idx = cacheable ? FOLDED_INDEX_CACHE.get(folded) : null;
+  if (idx && idx.size === folded.size) return idx;
+  const byOffset = new Map();
+  let byNumericOffset = null;
+  for (const e of folded.values()) {
+    if (!e) continue;
+    let list = byOffset.get(e.offset);
+    if (!list) {
+      list = [];
+      byOffset.set(e.offset, list);
+    }
+    list.push(e);
+    if (typeof e.offset !== 'number') {
+      if (!byNumericOffset) {
+        byNumericOffset = new Map();
+        for (const [off, arr] of byOffset.entries()) {
+          const num = Number(off);
+          if (!Number.isFinite(num)) continue;
+          let existing = byNumericOffset.get(num);
+          if (!existing) {
+            existing = arr.slice();
+            byNumericOffset.set(num, existing);
+          } else {
+            for (const item of arr) {
+              if (!existing.includes(item)) existing.push(item);
+            }
+          }
+        }
+      } else {
+        const num = Number(e.offset);
+        if (Number.isFinite(num)) {
+          let existing = byNumericOffset.get(num);
+          if (!existing) { existing = []; byNumericOffset.set(num, existing); }
+          existing.push(e);
+        }
+      }
+    } else if (byNumericOffset) {
+      let existing = byNumericOffset.get(e.offset);
+      if (!existing) { existing = []; byNumericOffset.set(e.offset, existing); }
+      existing.push(e);
+    }
+  }
+  idx = {
+    size: folded.size,
+    byOffset,
+    byNumericOffset,
+    allResources: null,
+    resources24: null,
+    resourceKeys24: null,
+    hasPrimaryDrain24: null,
+    byGoalCache: new Map(),
+  };
+  if (cacheable) FOLDED_INDEX_CACHE.set(folded, idx);
+  return idx;
 }
 
 /**
@@ -206,12 +267,80 @@ function assignRoles(folded) {
 }
 
 function entriesAt(folded, offset) {
+  const idx = getShapeIndex(folded);
+  if (idx) return idx.byOffset.get(offset) || EMPTY_ENTRIES;
   const out = [];
   for (const e of folded?.values?.() || []) if (e.offset === offset) out.push(e);
   return out;
 }
+
+export function entriesAtOffset(folded, offset) {
+  if (!folded || typeof folded.values !== 'function' || offset == null) return [];
+  const wanted = Number(offset);
+  if (!Number.isFinite(wanted)) return [];
+  const idx = getShapeIndex(folded);
+  if (idx) {
+    const found = idx.byNumericOffset ? idx.byNumericOffset.get(wanted) : idx.byOffset.get(wanted);
+    return found ? found.slice() : [];
+  }
+  const out = [];
+  for (const e of folded.values()) {
+    if (e && Number(e.offset) === wanted) out.push(e);
+  }
+  return out;
+}
+
 function bestAt(folded, offset) {
-  return entriesAt(folded, offset).sort((a, b) => (b.events || 0) - (a.events || 0))[0] || null;
+  const entries = entriesAt(folded, offset);
+  if (!entries.length) return null;
+  let best = entries[0];
+  let bestEvents = best.events || 0;
+  for (let i = 1; i < entries.length; i++) {
+    const ev = entries[i].events || 0;
+    if (ev > bestEvents) {
+      best = entries[i];
+      bestEvents = ev;
+    }
+  }
+  return best;
+}
+
+function getAllResources(folded, idx) {
+  if (idx && idx.allResources) return idx.allResources;
+  const roles = assignRoles(folded), out = [];
+  for (const e of folded.values()) {
+    const r = roles.get(e.key);
+    if (r?.role === 'resource' && resourceScore(e) > 0) out.push(Object.assign({}, e, { score: r.resource, role: 'resource', roles: r, complete: folded.complete !== false }));
+  }
+  out.sort((a, b) => b.score - a.score || (b.decreases + b.increases) - (a.decreases + a.increases));
+  if (idx) idx.allResources = out;
+  return out;
+}
+
+function getResources24(folded, idx) {
+  if (idx && idx.resources24) return idx.resources24;
+  const res = getAllResources(folded, idx).slice(0, 24);
+  if (idx) idx.resources24 = res;
+  return res;
+}
+
+function getResourceKeys24(folded, idx) {
+  if (idx && idx.resourceKeys24) return idx.resourceKeys24;
+  const res = getResources24(folded, idx);
+  const resourceKeys = new Set();
+  for (const r of res) {
+    resourceKeys.add(locKey(r.identity, r.offset));
+    if (r.identity == null) resourceKeys.add(String(r.offset));
+  }
+  if (idx) idx.resourceKeys24 = resourceKeys;
+  return resourceKeys;
+}
+
+function getHasPrimaryDrain24(folded, idx) {
+  if (idx && idx.hasPrimaryDrain24 !== null) return idx.hasPrimaryDrain24;
+  const hasPrimary = getResources24(folded, idx).some(isPrimaryResourceDrain);
+  if (idx) idx.hasPrimaryDrain24 = hasPrimary;
+  return hasPrimary;
 }
 
 export function roleOf(folded, offset) {
@@ -236,13 +365,8 @@ export function roleOf(folded, offset) {
 
 export function resources(folded, limit = 12) {
   const safeLimit = boundedLimit(limit, 12);
-  const roles = assignRoles(folded), out = [];
-  for (const e of folded.values()) {
-    const r = roles.get(e.key);
-    if (r?.role === 'resource' && resourceScore(e) > 0) out.push(Object.assign({}, e, { score: r.resource, role: 'resource', roles: r, complete: folded.complete !== false }));
-  }
-  out.sort((a, b) => b.score - a.score || (b.decreases + b.increases) - (a.decreases + a.increases));
-  return out.slice(0, safeLimit);
+  const idx = getShapeIndex(folded);
+  return getAllResources(folded, idx).slice(0, safeLimit);
 }
 
 export function damageSources(folded, res, limit = 12) {
@@ -272,9 +396,7 @@ export function evidenceFor(folded, offset, goalId) {
     codes.push({ code: 'loc-container-head', strength: 1, detail: { offset, events: e.events, objectSpan: e.objectSpan } });
     return { codes, shape: e, complete: folded.complete !== false };
   }
-  const res = resources(folded, 24);
-  const resourceKeys = new Set();
-  for (const r of res) { resourceKeys.add(locKey(r.identity, r.offset)); if (r.identity == null) resourceKeys.add(String(r.offset)); }
+  const idx = getShapeIndex(folded);
   const offsetRole = roleOf(folded, offset);
   if (offsetRole?.role === 'ambiguous') {
     codes.push({
@@ -291,6 +413,7 @@ export function evidenceFor(folded, offset, goalId) {
   }
   const role = assignRoles(folded).get(e.key) || { role: null };
   if (goalId === 'attack' || goalId === 'damage') {
+    const resourceKeys = getResourceKeys24(folded, idx);
     const dmgEntry = e.usedAsAmount > 0 ? e : (peer && peer.usedAsAmount > 0 ? peer : e);
     const dmgPeer = peerEntry(folded, dmgEntry);
     const s = role.role === 'damage-source' ? damageSourceScore(dmgEntry, resourceKeys, dmgPeer) : 0;
@@ -298,7 +421,7 @@ export function evidenceFor(folded, offset, goalId) {
   } else if (goalId === 'hp' || goalId === 'stamina') {
     const resEntry = e.decreases > 0 ? e : (peer && peer.decreases > 0 ? peer : e);
     const decCross = decreaseCrossCount(resEntry);
-    const hasPrimary = res.some(isPrimaryResourceDrain);
+    const hasPrimary = getHasPrimaryDrain24(folded, idx);
     const matchesDrain = isPrimaryResourceDrain(resEntry) || (!hasPrimary && isPureClampedDrain(resEntry));
     if (role.role === 'resource' && matchesDrain) {
       codes.push({ code: 'loc-resource-drain', strength: resourceScore(resEntry), detail: { offset, decreases: resEntry.decreases, increases: resEntry.increases, clamped: resEntry.clamped, crossObject: decCross, identityKnown: resEntry.identityKnown } });
@@ -317,16 +440,24 @@ export function evidenceFor(folded, offset, goalId) {
 
 export function byGoal(folded, goalId, limit = 8) {
   const safeLimit = boundedLimit(limit, 8);
-  const res = resources(folded, 24);
+  const idx = getShapeIndex(folded);
+  if (idx && idx.byGoalCache.has(goalId)) {
+    return idx.byGoalCache.get(goalId).slice(0, safeLimit);
+  }
+  const res = getResources24(folded, idx);
+  let full;
   switch (goalId) {
-    case 'attack': case 'damage': return damageSources(folded, res, safeLimit);
+    case 'attack': case 'damage': full = damageSources(folded, res, Number.MAX_SAFE_INTEGER); break;
     case 'hp': case 'stamina': {
       const primary = res.filter(isPrimaryResourceDrain);
-      return (primary.length ? primary : res.filter(isPureClampedDrain)).slice(0, safeLimit);
+      full = primary.length ? primary : res.filter(isPureClampedDrain);
+      break;
     }
-    case 'cooldown': return res.filter((e) => (e.clamped || 0) > 0 && (e.decreases || 0) > 0).slice(0, safeLimit);
-    case 'money': case 'score': return res.filter((e) => e.crossObject === 0).slice(0, safeLimit);
-    case 'level': case 'item': return res.slice(0, safeLimit);
-    default: return [];
+    case 'cooldown': full = res.filter((e) => (e.clamped || 0) > 0 && (e.decreases || 0) > 0); break;
+    case 'money': case 'score': full = res.filter((e) => e.crossObject === 0); break;
+    case 'level': case 'item': full = res; break;
+    default: full = EMPTY_ENTRIES; break;
   }
+  if (idx) idx.byGoalCache.set(goalId, full);
+  return full.slice(0, safeLimit);
 }

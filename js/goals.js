@@ -1016,15 +1016,58 @@ export function isGarbledBinaryString(text) {
   return false;
 }
 
-export function matchText(goal, text) {
+const CODE_KEYWORD_RE = /\b(?:function|return|if|for|while)\b/;
+const SYMBOL_ONLY_TEXT_RE = /^[\-_./\\%@#$*+0-9]+$/;
+const JA_TEXT_RE = /[ぁ-んァ-ヶ一-龥]/;
+
+function hasFourSpecialPunct(s) {
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (
+      c === 123 || c === 125 || c === 126 || c === 94
+      || c === 96 || c === 36 || c === 124 || c === 38
+    ) {
+      if (++count >= 4) return true;
+    }
+  }
+  return false;
+}
+
+export function isExcludedText(text) {
+  if (typeof text !== 'string' || text.length < 2) return true;
+  if (OBFUSCATED_OR_TABLE_RE.test(text) || isGarbledBinaryString(text)) return true;
+  if (text.length >= 12 && hasFourSpecialPunct(text) && !CODE_KEYWORD_RE.test(text)) return true;
+  return false;
+}
+
+function textQualityMultiplier(s) {
+  let quality = 1;
+  if (s.length > 160) quality -= 0.4;
+  if (SYMBOL_ONLY_TEXT_RE.test(s)) quality -= 0.5;
+  if (DIALOGUE_PROSE_RE.test(s)) quality *= 0.25;
+  else if (ASSET_OR_UI_PATH_RE.test(s)) quality *= 0.35;
+  else if (JA_TEXT_RE.test(s)) quality += 0.1;
+  return Math.max(0.15, Math.min(1.1, quality));
+}
+
+export function matchText(goal, text, precomputed = null) {
   if (!goal || typeof text !== 'string') return null;
   const s = text;
-  if (s.length < 2) return null;
-  if (OBFUSCATED_OR_TABLE_RE.test(s) || isGarbledBinaryString(s)) return null;
-  if (s.length >= 12 && (s.match(/[{}~^`$|&]/g) || []).length >= 4 && !/\b(?:function|return|if|for|while)\b/.test(s)) return null;
+  if (precomputed) {
+    if (precomputed.excluded) return null;
+  } else if (isExcludedText(s)) {
+    return null;
+  }
   const rawBlocked = avoidSpans(goal, s);
   const rawBest = matchTextSingle(goal, s, null, rawBlocked);
-  const norm = normalizeIdentifierBoundaries(s);
+  let norm;
+  if (precomputed) {
+    if (precomputed.norm === undefined) precomputed.norm = normalizeIdentifierBoundaries(s);
+    norm = precomputed.norm;
+  } else {
+    norm = normalizeIdentifierBoundaries(s);
+  }
   const normBest = norm !== s
     ? matchTextSingle(goal, norm, rawBlocked.length ? mapAvoidSpansToNormalized(s, rawBlocked) : null)
     : null;
@@ -1037,13 +1080,14 @@ export function matchText(goal, text) {
    * 手がかりとしての「濃さ」を掛ける。
    * 人が読む文言ほど当たりやすく、記号だらけや極端に長いものは外れやすい。
    */
-  let quality = 1;
-  if (s.length > 160) quality -= 0.4;
-  if (/^[\-_./\\%@#$*+0-9]+$/.test(s)) quality -= 0.5;
-  if (DIALOGUE_PROSE_RE.test(s)) quality *= 0.25;
-  else if (ASSET_OR_UI_PATH_RE.test(s)) quality *= 0.35;
-  else if (/[ぁ-んァ-ヶ一-龥]/.test(s)) quality += 0.1;
-  best.score *= Math.max(0.15, Math.min(1.1, quality));
+  let qualityMult;
+  if (precomputed) {
+    if (precomputed.quality === undefined) precomputed.quality = textQualityMultiplier(s);
+    qualityMult = precomputed.quality;
+  } else {
+    qualityMult = textQualityMultiplier(s);
+  }
+  best.score *= qualityMult;
   return best;
 }
 
@@ -1372,9 +1416,9 @@ export function isDiagnosticString(text) {
 }
 
 /** 名前（シンボル・Objective-C / Itanium C++ メソッド）との当てはまり。 */
-export function matchName(goal, name) {
+export function matchName(goal, name, precomputedNorm = undefined) {
   if (!goal || typeof name !== 'string') return null;
-  const norm = normalizeCallableName(name);
+  const norm = precomputedNorm !== undefined ? precomputedNorm : normalizeCallableName(name);
   const mNorm = norm && norm !== name ? matchText(goal, norm) : null;
   const mRaw = matchText(goal, name);
   if (mNorm && mRaw) return mNorm.score >= mRaw.score ? mNorm : mRaw;
