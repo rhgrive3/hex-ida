@@ -1,0 +1,258 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+import { idaStyleLines, idaStyleText } from '../../js/decompiler/ida-style.js';
+import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
+
+const body = (text) => idaStyleText(text).code;
+
+const FIND = `#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("no-strict-aliasing")
+#endif
+#include <stdbool.h>
+/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */
+typedef __UINT64_TYPE__ uint64;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+uint64 find(uint64 a1, uint64 a2)
+{
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x8 = 0;
+    if (x0 == 0) return x0;
+    do {
+        x8 = *(uint32_t *)(uintptr_t)x0;
+        if ((uint32_t)x8 == (uint32_t)x1) return x0;
+        x0 = *(uint64 *)((uintptr_t)(x0) + 8);
+    } while (x0 != 0);
+    return x0;
+}`;
+
+test('IDA style hides the compile prelude and reads like Hex-Rays', () => {
+  assert.equal(body(FIND), `unsigned __int64 find(unsigned __int64 a1, unsigned int a2)
+{
+    unsigned __int64 v1; // x8
+
+    if ( a1 == 0 )
+        return a1;
+    do
+    {
+        v1 = *(_DWORD *)a1;
+        if ( (unsigned int)v1 == a2 )
+            return a1;
+        a1 = *(_QWORD *)(a1 + 8);
+    }
+    while ( a1 != 0 );
+    return a1;
+}`);
+});
+
+test('IDA style keeps line metadata and the decompiler line kind for provenance', () => {
+  const lines = FIND.split('\n').map((text, i) => ({
+    kind: /^uint64 find/.test(text) ? 'sig' : /^#|typedef|\/\*/.test(text) ? 'decl' : /^\s*(if|do|\}|\{)/.test(text) ? 'ctrl' : 'stmt',
+    indent: Math.floor(/^ */.exec(text)[0].length / 4),
+    text: text.trim(),
+    row: i,
+    _origIdx: i,
+  }));
+  const { lines: out, applied } = idaStyleLines(lines);
+  assert.equal(applied, true);
+  const load = out.find((l) => l.text === 'v1 = *(_DWORD *)a1;');
+  assert.ok(load, 'load line survives');
+  assert.equal(load._origIdx, 15);
+  assert.equal(load.kind, 'stmt');
+  const ret = out.find((l) => l.text === 'return a1;' && l.indent === 2);
+  assert.equal(ret.kind, 'ctrl', 'split one-liner keeps the source line kind');
+  assert.equal(ret._origIdx, 13);
+});
+
+test('IDA style folds return copies, literal casts and sign-bit tests', () => {
+  const out = body(`int classify(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0, x9 = 0;
+    x8 = 1;
+    x9 = 0xFFFFFFFF;
+    x8 = (uint32_t)(((uint32_t)x0 <= 0x64) ? x8 : (x8 + 1ULL));
+    x8 = (uint32_t)(((uint32_t)x0 == 0) ? 0ULL : x8);
+    x0 = (uint32_t)((((uint32_t)x0 & 0x80000000) != 0) ? x9 : x8);
+    return (int32_t)x0;
+}`);
+  // a1 is only read through 32-bit casts, so it is shown as `int a1` (as IDA does)
+  assert.match(out, /^int classify\(int a1\)$/m);
+  assert.match(out, /return a1 < 0 \? 0xFFFFFFFF : /);
+  assert.match(out, /\(unsigned int\)a1 <= 100 \? 1 : 2/);
+  assert.doesNotMatch(out, /\bx[0-9]+\b|uintptr_t/);
+});
+
+test('IDA style removes callee-saved spills and dead register copies', () => {
+  const out = body(`uint64 freeall(uint64 a1)
+{
+    uint64 local_sp_0 = 0;
+    uint64 local_sp_8 = 0;
+    uint64 local_sp_10 = 0;
+    uint64 x0 = a1;
+    uint64 x19 = 0;
+    uint64 x29 = 0, x30 = 0;
+    if (x0 == 0) return x0;
+    local_sp_0 = x29;
+    local_sp_8 = x30;
+    local_sp_10 = x19;
+    do {
+        x19 = *(uint64 *)((uintptr_t)(x0) + 8);
+        free((void *)x0);
+        x0 = x19;
+    } while (x19 != 0);
+    x19 = local_sp_10;
+    x29 = local_sp_0;
+    x30 = local_sp_8;
+    return x0;
+}`);
+  assert.doesNotMatch(out, /local_sp|x29|x30|\/\/ x19\b.*\n.*\/\/ x29/);
+  assert.match(out, /v1 = \*\(_QWORD \*\)\(a1 \+ 8\);\n\s+free\(\(void \*\)a1\);\n\s+a1 = v1;/);
+});
+
+test('IDA style never drops the parentheses that decide precedence', () => {
+  const out = body(`int f(uint64 a1, uint64 a2)
+{
+    uint32_t __hex_nzcv = 0;
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    __hex_nzcv = (uint32_t)a2;
+    x8 = (uint32_t)(((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) ? x0 : (x0 + 1ULL));
+    return (int32_t)x8;
+}`);
+  assert.match(out, /\(\(\w+ >> 3u\) & 1u\) == \(\w+ & 1u\) \?/);
+});
+
+test('IDA style never renames the register inside a hex literal or rewrites an opaque write', () => {
+  const out = body(`int f(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x2 = 0;
+    uint64 x8 = 0;
+    x2 = 7;
+    x8 = x0 + 0x8;
+    if (x8 != 0) { x2 = 1; x0 = x8 + x2; }
+    return (int32_t)x0 + (int32_t)x2;
+}`);
+  assert.match(out, /\+ 0x8\b/);
+  assert.doesNotMatch(out, /^\s*\d+ = /m, 'a literal must never become an assignment target');
+});
+
+test('IDA style returns the input unchanged when it cannot find a function', () => {
+  const lines = ['int x;', 'garbage ( {'];
+  const { lines: out, applied } = idaStyleLines(lines);
+  assert.equal(applied, false);
+  assert.deepEqual(out, lines);
+});
+
+test('IDA style composes with the Clean View passes', () => {
+  const lines = FIND.split('\n');
+  const base = formatCleanViewLines(lines).lines;
+  assert.ok(!base.join('\n').includes('_DWORD'), 'Clean View itself stays unchanged');
+  const on = idaStyleLines(base);
+  assert.equal(on.applied, true);
+  assert.ok(on.lines.join('\n').includes('_DWORD'));
+});
+
+test('IDA style is deterministic', () => {
+  assert.equal(body(FIND), body(FIND));
+});
+
+// Behavioural proof: the IDA-style text, compiled with IDA's type names,
+// computes exactly what the faithful text computes.
+const IDA_DEFS = `#define __int8 char
+#define __int16 short
+#define __int64 long long
+typedef unsigned char _BYTE; typedef unsigned short _WORD; typedef unsigned int _DWORD; typedef unsigned long long _QWORD; typedef unsigned __int128 _OWORD;
+static inline unsigned __int128 vaddq_u32(unsigned __int128 a, unsigned __int128 b) { unsigned __int128 r = 0; for (int k = 0; k < 4; ++k) r |= (unsigned __int128)(unsigned int)((unsigned int)(a >> (k * 32)) + (unsigned int)(b >> (k * 32))) << (k * 32); return r; }
+static inline unsigned int vaddvq_u32(unsigned __int128 a) { unsigned int s = 0; for (int k = 0; k < 4; ++k) s += (unsigned int)(a >> (k * 32)); return s; }
+`;
+const PRELUDE = `#include <stddef.h>
+typedef __UINT64_TYPE__ uint64;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef unsigned __int128 uint128;
+`;
+const SUM = `int sum(uint64 a1, uint64 a2)
+{
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x8 = 0, x9 = 0, x10 = 0, x11 = 0;
+    uint128 q0 = 0;
+    uint128 q1 = 0;
+    uint128 q2 = 0;
+    uint128 q3 = 0;
+    if ((int32_t)x1 < 1) { x8 = (uint32_t)(0ULL); x0 = (uint32_t)(x8); return (int32_t)x0; }
+    x9 = (uint32_t)(x1);
+    if (!((uint32_t)x1 >= 8)) {
+        x10 = 0ULL;
+        x8 = (uint32_t)(0ULL);
+    } else {
+        q0 = 0;
+        q1 = 0;
+        x10 = x9 & 0x7FFFFFF8;
+        x8 = x0 + 16;
+        x11 = x10;
+        do {
+            q2 = *(uint128 *)((uintptr_t)(x8) - 16);
+            q3 = *(uint128 *)(uintptr_t)x8;
+            x11 = x11 - 8;
+            x8 = x8 + 32;
+            { uint128 __vr = 0; for (int __k = 0; __k < 4; ++__k) { uint32_t __a = (uint32_t)(q2 >> (__k * 32)), __b = (uint32_t)(q0 >> (__k * 32)); __vr |= (uint128)(uint32_t)(__a + __b) << (__k * 32); } q0 = __vr; }
+            { uint128 __vr = 0; for (int __k = 0; __k < 4; ++__k) { uint32_t __a = (uint32_t)(q3 >> (__k * 32)), __b = (uint32_t)(q1 >> (__k * 32)); __vr |= (uint128)(uint32_t)(__a + __b) << (__k * 32); } q1 = __vr; }
+        } while (x11 != 0);
+        { uint128 __vr = 0; for (int __k = 0; __k < 4; ++__k) { uint32_t __a = (uint32_t)(q1 >> (__k * 32)), __b = (uint32_t)(q0 >> (__k * 32)); __vr |= (uint128)(uint32_t)(__a + __b) << (__k * 32); } q0 = __vr; }
+        { uint32_t __acc = (uint32_t)q0; for (int __k = 1; __k < 4; ++__k) { uint32_t __v = (uint32_t)(q0 >> (__k * 32)); __acc = (uint32_t)(__acc + __v); } q0 = (uint128)(uint32_t)__acc; }
+        x8 = (uint64)(uint32_t)q0;
+        if (x10 == x9) { x0 = (uint32_t)(x8); return (int32_t)x0; }
+    }
+    x11 = x0 + ((uint64_t)x10 << 2);
+    x9 = x9 - x10;
+    do {
+        x10 = *(uint32_t *)(uintptr_t)x11;
+        x11 = x11 + 4;
+        x9 = x9 - 1;
+        x8 = (uint32_t)(x10 + (uint32_t)x8);
+    } while (x9 != 0);
+    x0 = (uint32_t)(x8);
+    return (int32_t)x0;
+}`;
+
+test('IDA-style text compiles and behaves exactly like the faithful text', { timeout: 60000 }, (t) => {
+  const probe = spawnSync('clang', ['--version'], { encoding: 'utf8' });
+  if (probe.status !== 0) return t.skip('host clang unavailable');
+  const ida = idaStyleText(SUM).code;
+  assert.match(ida, /vaddvq_u32\(vaddq_u32\(/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ida-style-'));
+  try {
+    const driver = `#include <stdio.h>
+int sum(unsigned long long, unsigned long long);
+int main(void) { static int a[64]; for (int i = 0; i < 64; i++) a[i] = i * 7 - 100;
+  for (int n = 0; n <= 40; n++) printf("%d\\n", sum((unsigned long long)a, (unsigned long long)n));
+  printf("%d\\n", sum((unsigned long long)a, 0xFFFFFFFF00000005ULL)); return 0; }
+`;
+    fs.writeFileSync(path.join(dir, 'driver.c'), driver);
+    fs.writeFileSync(path.join(dir, 'raw.c'), PRELUDE + SUM + '\n');
+    fs.writeFileSync(path.join(dir, 'ida.c'), PRELUDE + IDA_DEFS + ida + '\n');
+    const outputs = [];
+    for (const v of ['raw', 'ida']) {
+      const exe = path.join(dir, v);
+      const cc = spawnSync('clang', ['-O0', '-w', '-o', exe, path.join(dir, 'driver.c'), path.join(dir, `${v}.c`)], { encoding: 'utf8' });
+      assert.equal(cc.status, 0, `${v} must compile: ${cc.stderr}`);
+      const run = spawnSync(exe, [], { encoding: 'utf8', timeout: 20000 });
+      assert.equal(run.status, 0, `${v} must run`);
+      outputs.push(run.stdout);
+    }
+    assert.equal(outputs[1], outputs[0]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

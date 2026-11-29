@@ -54,3 +54,7 @@ tests/.accuracy-active-*.mjs
 # OpenCode agent state
 /.opencode/
 
+
+# Python bytecode caches created by test helpers
+__pycache__/
+*.pyc
