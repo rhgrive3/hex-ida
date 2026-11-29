@@ -1122,7 +1122,11 @@ export class App {
       const key=`${String(r.fileOffset??'')}|${String(r.vmAddr??'')}|${String(r.size??'')}`;
       if(seen.has(key))continue; seen.add(key); out.push(r);
     }
-    out.sort((a,b)=>a.vmAddr<b.vmAddr?-1:a.vmAddr>b.vmAddr?1:String(a.id||'').localeCompare(String(b.id||'')));
+    out.sort((a,b)=>{
+      if(a.vmAddr!==b.vmAddr)return a.vmAddr<b.vmAddr?-1:1;
+      const sa=String(a.id||''),sb=String(b.id||'');
+      return sa<sb?-1:sa>sb?1:0;
+    });
     return out;
   }
 

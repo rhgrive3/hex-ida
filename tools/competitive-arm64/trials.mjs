@@ -88,7 +88,8 @@ export async function executeAstraTrialFile(file, { hostPath = null, timeoutMs =
   } finally {
     clearTimeout(timer); worker.unref();
     // A stuck host cannot indefinitely delay the CLI's shutdown path.
-    let stopTimer; await Promise.race([worker.terminate(), new Promise(resolve => { stopTimer = setTimeout(resolve, 2000); })]).finally(() => clearTimeout(stopTimer));
+    const stopping = Promise.resolve(worker.terminate()); stopping.catch(() => {});
+    let stopTimer; await Promise.race([stopping, new Promise(resolve => { stopTimer = setTimeout(resolve, 2000); })]).finally(() => clearTimeout(stopTimer));
   }
 }
 async function main() {

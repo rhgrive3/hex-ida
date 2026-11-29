@@ -25,7 +25,7 @@ export function recoveryRequestBody(query,candidates,arm) {
   const body=requestBody(query,candidates,'C');
   body.questions.pick.instructions=RECOVERY_INSTRUCTION;
   body.questions.pick.criteria=Object.fromEntries(candidates.map((c,i)=>{
-    const contexts=(c.functionContexts??[]).slice().sort((a,b)=>a.address.localeCompare(b.address)).slice(0,8);
+    const contexts=(c.functionContexts??[]).slice().sort((a,b)=>(a.address<b.address?-1:a.address>b.address?1:0)).slice(0,8);
     const parts=[describeCandidate(c,'C'),`reads: ${c.readCount??'unknown'}`,`writes: ${c.writeCount??'unknown'}`];
     for(const ctx of contexts)parts.push(`release method: ${String(ctx.name?(demangleCxx(ctx.name)??ctx.name):`0x${BigInt(ctx.address).toString(16)}`).slice(0,240)}; proven receiver: ${ctx.receiverProven===true}; uses: ${(ctx.accessRoles??[]).filter(r=>ROLES.has(r)).join(', ')||'unclassified'}`);
     return [`c${i}`,parts.join(' | ')];

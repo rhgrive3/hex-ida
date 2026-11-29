@@ -24,6 +24,10 @@ function withCycleGuard(value, seen, build) {
   }
 }
 
+function compareCodeUnit(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function stableValue(value, seen = new WeakSet()) {
   if (typeof value === 'bigint') return { $bigint: value.toString() };
   if (value == null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
@@ -32,12 +36,12 @@ function stableValue(value, seen = new WeakSet()) {
     return withCycleGuard(value, seen, () => ({
       $map: [...value.entries()]
         .map(([key, entryValue]) => [stableValue(key, seen), stableValue(entryValue, seen)])
-        .sort((a, b) => JSON.stringify(a[0]).localeCompare(JSON.stringify(b[0]))),
+        .sort((a, b) => compareCodeUnit(String(JSON.stringify(a[0]) ?? 'undefined'), String(JSON.stringify(b[0]) ?? 'undefined'))),
     }));
   }
   if (value instanceof Set) {
     return withCycleGuard(value, seen, () => ({
-      $set: [...value].map((item) => stableValue(item, seen)).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+      $set: [...value].map((item) => stableValue(item, seen)).sort((a, b) => compareCodeUnit(String(JSON.stringify(a) ?? 'undefined'), String(JSON.stringify(b) ?? 'undefined'))),
     }));
   }
   if (Array.isArray(value)) {

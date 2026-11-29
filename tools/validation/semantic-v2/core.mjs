@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+function compareCodeUnit(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function stableValue(value, seen = new WeakSet()) {
   if (typeof value === 'bigint') return { $bigint: value.toString() };
   if (value == null || typeof value !== 'object') return value;
@@ -11,12 +15,12 @@ export function stableValue(value, seen = new WeakSet()) {
       return {
         $map: [...value.entries()]
           .map(([key, item]) => [stableValue(key, seen), stableValue(item, seen)])
-          .sort((a, b) => JSON.stringify(a[0]).localeCompare(JSON.stringify(b[0]))),
+          .sort((a, b) => compareCodeUnit(String(JSON.stringify(a[0]) ?? 'undefined'), String(JSON.stringify(b[0]) ?? 'undefined'))),
       };
     }
     if (value instanceof Set) {
       return {
-        $set: [...value].map((item) => stableValue(item, seen)).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+        $set: [...value].map((item) => stableValue(item, seen)).sort((a, b) => compareCodeUnit(String(JSON.stringify(a) ?? 'undefined'), String(JSON.stringify(b) ?? 'undefined'))),
       };
     }
     if (Array.isArray(value)) return value.map((item) => stableValue(item, seen));
