@@ -742,7 +742,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
       refineAppleSwift: true,
     });
     const baseClean = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
-    const cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false }).lines;
+    const stringAt = typeof options.stringAt === 'function' ? options.stringAt : null;
+    const cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt }).lines;
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
     // view until the reader decides for themselves.
@@ -790,7 +791,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (line.kind === 'blank' || line.kind === 'sig') return null;
       const key = String(line.text ?? '');
       if (!noteCache.has(key)) {
-        const n = explainDecompiledLine(key);
+        const n = explainDecompiledLine(key, { stringAt });
         noteCache.set(key, n ? text(n.ja, n.en) : null);
       }
       return noteCache.get(key);

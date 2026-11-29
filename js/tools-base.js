@@ -29,6 +29,7 @@ import { decompile, decompiledText } from './decompile.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
 import { explainDecompiledLine } from './decompiler/line-notes.js';
 import { idaStyleLines } from './decompiler/ida-style.js';
+import { loadStringLiteralsForApp, stringLookup } from './decompiler/string-literals.js';
 import { decompilerSourceRows, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
@@ -412,6 +413,10 @@ export async function showDecompiler(app, addr) {
     notes: app.notes,
   });
 
+  /* 文字列の場所を、ファイルの中の本物の文字列に置き換えて見せるため、必要な分だけ読む。 */
+  const stringAt = stringLookup(await loadStringLiteralsForApp(app, out.lines));
+  if (!isAppEpochCurrent(app, snap, sheet)) return;
+
   status.remove();
   sheet.body.classList.add('nogrow');
 
@@ -485,7 +490,7 @@ export async function showDecompiler(app, addr) {
         const insn = byRow.get(sourceRows[i]);
         if (insn) sourceInsns.push(insn);
       }
-      const auto = l.note ? null : explainDecompiledLine(l.text);
+      const auto = l.note ? null : explainDecompiledLine(l.text, { stringAt });
       return { l, blank: false, sourceInsns, primary: primaryDecompilerAddress(l), note: l.note || (auto ? pick(auto.ja, auto.en) : null) };
     });
   }
@@ -502,7 +507,7 @@ export async function showDecompiler(app, addr) {
         refineAppleSwift: true,
       });
       const base = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
-      cleanLinesCache = idaStyleLines(base, { hideCompilePrelude: true }).lines;
+      cleanLinesCache = idaStyleLines(base, { hideCompilePrelude: true, stringAt }).lines;
     }
     return cleanLinesCache;
   }

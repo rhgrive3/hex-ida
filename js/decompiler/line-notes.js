@@ -217,9 +217,22 @@ function assignNote(lhs, rhs) {
 
 /**
  * @param {string} text one line of pseudo-C
+ * @param {{ stringAt?: (literal: string) => string | null }} [options]
  * @returns {{ ja: string, en: string } | null}
  */
-export function explainDecompiledLine(text) {
+export function explainDecompiledLine(text, options = {}) {
+  const base = explainLine(text);
+  if (typeof options?.stringAt !== 'function') return base;
+  const m = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/.exec(stripComment(String(text ?? '')));
+  const str = m ? options.stringAt(m[1]) : null;
+  if (str == null) return base;
+  const shown = str.length > 40 ? str.slice(0, 40) + '…' : str;
+  const lit = JSON.stringify(shown);
+  if (!base) return note(`${m[1]} は文字列 ${lit} の場所`, `${m[1]} is the string ${lit}`);
+  return note(`${base.ja}（${m[1]} は文字列 ${lit}）`, `${base.en} (${m[1]} is the string ${lit})`);
+}
+
+function explainLine(text) {
   const t = stripComment(String(text ?? '').trim());
   if (!t || t === '{' || t === '}' || t === ';' || t === '};') return null;
   if (/^#|^typedef\b|^static\s+inline\b/.test(t)) return null;

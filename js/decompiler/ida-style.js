@@ -21,6 +21,8 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
+import { cStringLiteral } from './string-literals.js';
+
 const IDENT_RE = /(?<![0-9])[A-Za-z_][A-Za-z0-9_]*/g; // never the `x8` inside `0x8`
 const ATOM_SRC = '(?:[A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+(?:[uU]?[lL]{0,2})|\\d+(?:[uU]?[lL]{0,2}))';
 const ATOM_RE = new RegExp(`^${ATOM_SRC}$`);
@@ -645,6 +647,11 @@ function simplifyExpr(code, ctx) {
       }
       if (!hit) break;
     }
+    // (int)21 -> 21: an int-sized literal already has type int
+    s = s.replace(/\((?:int32_t|int32|int)\)\s*(0[xX][0-9A-Fa-f]+|\d+)\b(?![xX.uUlL])/g, (all, lit) => {
+      const v = literalValue(lit);
+      return v != null && v < 0x80000000n ? lit : all;
+    });
     // (T)0 -> 0
     s = s.replace(new RegExp(String.raw`${CAST_RE_SRC}\s*0\b(?![xX.])`, 'g'), '0');
     if (s === before) break;
@@ -1042,6 +1049,49 @@ function idaStyleCore(lines, options) {
     return true;
   };
 
+  // `v = &global_1A2F; f(v, 1); f(v, 2); v = ...;`: a constant reaches every read
+  // until the next write in the same straight-line run.
+  const CONST_RHS_RE = new RegExp(String.raw`^(?:\((?:${INT_TYPE_ALT})\)\s*)?(?:0[xX][0-9A-Fa-f]+|\d+)(?:[uU]?[lL]{0,2})$|^(?:\((?:${INT_TYPE_ALT})\)\s*)?&\s*global_[0-9A-Fa-f]+$`);
+  const propagateConstants = () => {
+    let changed = false;
+    const rs = stmtRecs();
+    for (let i = 0; i < rs.length; i++) {
+      if (overBudget()) break;
+      const r = rs[i];
+      if (r.removed || !isSimpleStmt(r)) continue;
+      if (i > 0 && BRACELESS_HEAD_RE.test(rs[i - 1].code)) continue;
+      const a = parseAssign(r.code);
+      if (!a || !isLocal(a.lhs) || !CONST_RHS_RE.test(a.rhs) || addrTaken(a.lhs)) continue;
+      const v = a.lhs;
+      const map = new Map([[v, paren(a.rhs)]]);
+      let replaced = false;
+      let overwritten = false;
+      let last = i;
+      for (let j = i + 1; j < rs.length; j++) {
+        const n = rs[j];
+        if (n.removed) continue;
+        if (n.indent !== r.indent || !isSimpleStmt(n)) break;
+        const na = parseAssign(n.code);
+        if (na && na.lhs === v) {
+          if (countIdent(na.rhs, v) > 0) { n.code = `${v} = ${replaceIdents(na.rhs, map)};`; replaced = true; }
+          overwritten = true;
+          last = j;
+          break;
+        }
+        if (writesAnywhere(n.code, v)) break;
+        if (countIdent(n.code, v) > 0) {
+          n.code = replaceIdents(n.code, map);
+          replaced = true;
+          last = j;
+        }
+      }
+      if (!replaced) continue;
+      changed = true;
+      if (overwritten || deadAfter(rs, last, v, r)) r.removed = true;
+    }
+    return changed;
+  };
+
   // forward substitution inside straight-line runs: `v = e; ...; use(v);`
   const forwardSubstitute = () => {
     let changed = false;
@@ -1102,6 +1152,7 @@ function idaStyleCore(lines, options) {
     let changed = mergeParameterCopies();
     changed = foldCalleeSaved() || changed;
     changed = forwardSubstitute() || changed;
+    changed = propagateConstants() || changed;
     const rs = live();
     // write-only locals
     for (const [name, d] of decls) {
@@ -1224,6 +1275,44 @@ function idaStyleCore(lines, options) {
   sigRec.code = replaceIdents(sigRec.code, typeMap);
 
   let out = live();
+  // string literals: `(const char *)0x3B8` -> "text"; other string addresses get a comment
+  if (typeof options.stringAt === 'function') {
+    for (const r of out) {
+      if (r.blank) continue;
+      r.code = r.code.replace(/\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g, (all, lit) => {
+        const text = options.stringAt(lit);
+        if (text == null) return all;
+        r.lits = [...r.lits, cStringLiteral(text)];
+        return `__hexlit${r.lits.length - 1}__`;
+      });
+      // call arguments that point at a string are shown as the string (IDA does the same)
+      for (let k = 0; k < r.code.length; k++) {
+        const m = /^[A-Za-z_][A-Za-z0-9_]*\s*\(/.exec(r.code.slice(k));
+        if (!m || (k > 0 && /[A-Za-z0-9_]/.test(r.code[k - 1]))) continue;
+        const name = m[0].replace(/\s*\($/, '');
+        if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
+        const open = k + m[0].length - 1;
+        const close = matchParen(r.code, open);
+        if (close < 0) continue;
+        const args = splitTop(r.code.slice(open + 1, close), ',');
+        let touched = false;
+        const next = args.map((arg) => {
+          const am = /^\s*(?:\((?:(?:const\s+)?char\s*\*|unsigned __int64|uintptr_t)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/.exec(arg);
+          const text = am ? options.stringAt(am[1]) : null;
+          if (text == null) return arg;
+          touched = true;
+          r.lits = [...r.lits, cStringLiteral(text)];
+          return `${/^\s/.test(arg) ? ' ' : ''}__hexlit${r.lits.length - 1}__`;
+        });
+        if (touched) r.code = r.code.slice(0, open + 1) + next.join(',') + r.code.slice(close);
+      }
+      if (!r.cmt) {
+        const m = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b|&\s*(global_[0-9A-Fa-f]+)\b/.exec(r.code);
+        const text = m ? options.stringAt(m[1] ?? m[2]) : null;
+        if (text != null) r.cmt = `// ${cStringLiteral(text)}`;
+      }
+    }
+  }
   // a trailing `return;` in a void function is implicit
   if (out.length && out[out.length - 1].code === 'return;' && out[out.length - 1].indent === bodyIndent) {
     out[out.length - 1].removed = true;
