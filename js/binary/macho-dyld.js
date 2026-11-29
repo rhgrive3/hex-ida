@@ -777,7 +777,9 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
     const warning = `${source}: ${message}`;
     if (!seenWarnings.has(warning)) {
       seenWarnings.add(warning);
-      budget.warn(warning);
+      if (!budget.warn(warning) && budget.stopped && image.warnings && image.warnings.length < (budget.limits?.warnings ?? 512)) {
+        image.warnings.push(warning);
+      }
     }
   };
   const validDylibOrdinal = () => {

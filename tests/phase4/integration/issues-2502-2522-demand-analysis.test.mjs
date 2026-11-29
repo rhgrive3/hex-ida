@@ -66,7 +66,7 @@ function testCanonicalWiring() {
   const service = source('js/analysis/investigation-service.js');
   assert.match(service, /const programP = metadataP\.then\(\(\) => this\.buildProgram\(options\)\)/,
     'Program/function discovery must wait for required metadata');
-  assert.match(service, /Promise\.all\(\[stringsP, programP, shapesP\]\)/,
+  assert.match(service, /Promise\.all\(\[stringsP, programP, shapesP(?:,\s*cryptoScanP)?\]\)/,
     'independent producers must remain parallel after dependency ordering');
   assert.match(service, /discoverFunctions\(options = \{\}\)/, 'Investigation must preserve function-discovery denominator');
   assert.doesNotMatch(service, /backend\.guessFunctions/, 'Investigation must not create a second function-discovery producer');
@@ -85,7 +85,7 @@ function testCanonicalWiring() {
 
   const product = source('js/ui/product.js') + '\n' + source('js/ui/product-base.js');
   assert.doesNotMatch(product, /function functionSource\(app\)/, 'Product Explorer must not keep a direct recognition/symbol function source');
-  assert.match(product, /async function matchingFunctionItems[\s\S]*return queryFunctions\(app, q, options\);/,
+  assert.match(product, /async function matchingFunctionItems[\s\S]*(?:return |explorerIndex\.)queryFunctions\(app, q, options\);/,
     'empty and filtered Product function views must share the canonical query path');
 
   const search = source('js/ui/panels/search.js');
