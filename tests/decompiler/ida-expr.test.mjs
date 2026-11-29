@@ -1,0 +1,244 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { tidyExpressions } from '../../js/decompiler/ida-expr.js';
+
+function runTidy({ sig = 'int f(int a, int b)', params = [], decls = [], stmts = [], ret = 'int', globalTypes = null }) {
+  const sigRec = { kind: 'sig', code: sig, indent: 0 };
+  const declRecs = decls.map((d) => (typeof d === 'string' ? { kind: 'decl', code: d, indent: 1 } : { kind: 'decl', indent: 1, ...d }));
+  const stmtRecs = stmts.map((s) => (typeof s === 'string' ? { kind: 'stmt', code: s, indent: 1 } : { kind: 'stmt', indent: 1, ...s }));
+  const recs = [...declRecs, ...stmtRecs];
+  const paramMap = new Map(params);
+  tidyExpressions({ recs, declRecs, params: paramMap, ret, sigRec, globalTypes });
+  return {
+    sig: sigRec.code,
+    decls: declRecs.filter((r) => !r.removed).map((r) => r.code),
+    stmts: stmtRecs.filter((r) => !r.removed).map((r) => r.code),
+  };
+}
+
+/* ── Rewrites that MUST happen ────────────────────────────────────────────── */
+
+test('removes redundant casts on same-type values, double casts, and outer parens', () => {
+  const out = runTidy({
+    params: [['arr', 'int *'], ['x', 'unsigned int']],
+    decls: ['unsigned __int64 v1 = ((unsigned __int64)(unsigned __int64)arr);'],
+    stmts: [
+      'x = ((unsigned int)x);',
+      'x = ((x + 1));',
+      'return (int)(v1 >> 32) + (int)x;',
+    ],
+  });
+  assert.equal(out.decls[0], 'unsigned __int64 v1 = (unsigned __int64)arr;');
+  assert.equal(out.stmts[0], '++x;');
+});
+
+test('removes sink casts on integer assignments, declarations, returns, and known helper calls', () => {
+  const out = runTidy({
+    params: [['v12', 'unsigned __int128'], ['v13', 'unsigned __int128']],
+    decls: [
+      'unsigned __int64 v1;',
+      'unsigned int v2;',
+      'unsigned int v3 = (unsigned int)v1;',
+    ],
+    stmts: [
+      'v1 = (unsigned __int64)printf(__hexlit0__, 1);',
+      'v2 = (unsigned int)vaddvq_u32(vaddq_u32(v12, v13));',
+      'return (int)v2;',
+    ],
+  });
+  assert.equal(out.decls[2], 'unsigned int v3 = v1;');
+  assert.equal(out.stmts[0], 'v1 = printf(__hexlit0__, 1);');
+  assert.equal(out.stmts[1], 'v2 = vaddvq_u32(vaddq_u32(v12, v13));');
+  assert.equal(out.stmts[2], 'return v2;');
+});
+
+test('removes redundant second cast under usual arithmetic conversions while keeping unsigned ops unsigned', () => {
+  const out = runTidy({
+    params: [['a', 'int'], ['b', 'int'], ['c', 'int'], ['v1', 'unsigned int'], ['v2', 'unsigned int']],
+    decls: ['unsigned __int128 q0;'],
+    stmts: [
+      'q0 = ((unsigned __int128)0x400000004ULL << 64) | (unsigned __int128)0x400000004ULL;',
+      'return (((unsigned int)b + (unsigned int)a) << 1) - c;',
+      'return (((unsigned __int64)v2 * (unsigned __int64)(v1 - 2)) >> 1) + v1 - 1;',
+    ],
+  });
+  assert.equal(out.stmts[0], 'q0 = ((unsigned __int128)0x400000004ULL << 64) | 0x400000004ULL;');
+  assert.equal(out.stmts[1], 'return (((unsigned int)b + a) << 1) - c;');
+  assert.equal(out.stmts[2], 'return (((unsigned __int64)v2 * (v1 - 2)) >> 1) + v1 - 1;');
+});
+
+test('preserves 64-bit width with LL/ULL multipliers for scale shifts and products', () => {
+  const out = runTidy({
+    params: [['v1', 'unsigned int'], ['s1', 'int'], ['u64', 'unsigned __int64']],
+    decls: ['unsigned __int64 p;', '__int64 q;'],
+    stmts: [
+      'p = ((unsigned __int64)v1 << 2);',
+      'q = (__int64)((unsigned __int64)v1 << 32) >> 30;',
+      'q = (__int64)((unsigned __int64)s1 << 32) >> 29;',
+      'q = (__int64)(u64 << 32) >> 30;',
+      'q = (__int64)s1 * 8;',
+      'p = (unsigned __int64)v1 * 8;',
+      'return (int)((p + (unsigned __int64)q) >> 32);',
+    ],
+  });
+  assert.deepEqual(out.stmts.slice(0, 6), [
+    'p = 4ULL * v1;',
+    'q = 4LL * (int)v1;',
+    'q = 8LL * s1;',
+    'q = 4LL * (int)u64;',
+    'q = 8LL * s1;',
+    'p = 8ULL * v1;',
+  ]);
+});
+
+test('simplifies literal casts, helper/variadic fixed args, shift-by-zero, and mask equality', () => {
+  const out = runTidy({
+    params: [['x', 'int'], ['v2', 'unsigned int']],
+    decls: ['double d;', 'unsigned int r;'],
+    stmts: [
+      'r = (unsigned int)x * 10 + 10;',
+      'r = (unsigned int)x - 1;',
+      'd = (double)__hex_u32_to_f32((unsigned int)0x7F7FFFFF);',
+      '__printf_chk((unsigned int)1, __hexlit0__, 1);',
+      'if (((unsigned int)x & 1) == 0) {',
+      'if (((unsigned __int64)v2 & 1) != 0) {',
+      'r = (v2 >> 0) + 1;',
+    ],
+  });
+  assert.deepEqual(out.stmts, [
+    'r = x * 10u + 10;',
+    'r = x - 1u;',
+    'd = (double)__hex_u32_to_f32(0x7F7FFFFF);',
+    '__printf_chk(1, __hexlit0__, 1);',
+    'if ((x & 1) == 0) {',
+    'if ((v2 & 1) != 0) {',
+    'r = v2 + 1;',
+  ]);
+});
+
+test('strips widening cast on switch when all case labels fit in inner type range', () => {
+  const out = runTidy({
+    params: [['v2', 'unsigned int']],
+    stmts: [
+      { code: 'switch ((unsigned __int64)v2) {', indent: 1 },
+      { code: 'case 0: goto loc_1;', indent: 2 },
+      { code: 'case 40: goto loc_2;', indent: 2 },
+      { code: 'default: goto loc_3;', indent: 2 },
+      { code: '}', indent: 1 },
+    ],
+  });
+  assert.equal(out.stmts[0], 'switch (v2) {');
+});
+
+test('strips integer cast around pointer arithmetic and redundant void* casts on pointer args', () => {
+  const out = runTidy({
+    params: [['v2', 'const void *']],
+    decls: ['unsigned __int8 stack_buf[64] = {0};'],
+    stmts: [
+      'memmove((void *)(unsigned __int64)(stack_buf + 49), (const void *)v2, 9);',
+      'return memcmp((const void *)stack_buf, (const void *)(unsigned __int64)(stack_buf + 16), 12);',
+    ],
+  });
+  assert.equal(out.stmts[0], 'memmove(stack_buf + 49, v2, 9);');
+  assert.equal(out.stmts[1], 'return memcmp(stack_buf, stack_buf + 16, 12);');
+});
+
+test('narrows 64-bit local when inline block only reads (unsigned int)v or bit-test reads low 32 bits', () => {
+  const out = runTidy({
+    params: [['n', 'int']],
+    decls: [
+      'unsigned __int64 v1 = n;',
+      'unsigned __int64 v2;',
+      'unsigned __int128 q0 = 0;',
+    ],
+    stmts: [
+      'if (((v1 >> 31) & 1) != 0) {',
+      'return 0;',
+      '}',
+      'v2 = (unsigned int)v1;',
+      '{ unsigned int __el = (unsigned int)v2; unsigned __int128 __vr = 0; for (int __k = 0; __k < 4; ++__k) __vr |= (unsigned __int128)__el << (__k * 32); q0 = __vr; }',
+      'v2 = (unsigned int)(v2 - 1);',
+      'return (int)v2;',
+    ],
+  });
+  assert.equal(out.decls[0], 'unsigned int v1 = n;');
+  assert.equal(out.decls[1], 'unsigned int v2;');
+  assert.ok(out.stmts.includes('--v2;'), `expected --v2; in ${JSON.stringify(out.stmts)}`);
+});
+
+/* ── MUST NOT REWRITE (semantic preservation) ─────────────────────────────── */
+
+test('never breaks signed/unsigned comparisons, divisions, or right shifts', () => {
+  const out = runTidy({
+    sig: 'int f(unsigned int u1, unsigned int u2, int s1)',
+    params: [['u1', 'unsigned int'], ['u2', 'unsigned int'], ['s1', 'int']],
+    stmts: [
+      'if (u1 > 100 || u2 > 100) {',
+      'if ((int)u1 < 1) {',
+      'if ((int)u1 >= (int)u2) {',
+      'if ((unsigned int)s1 < 3) {',
+      'return (int)u1 / (int)u2;',
+      'return (int)u1 >> 1;',
+      'return (unsigned int)s1 >> 1;',
+    ],
+  });
+  assert.deepEqual(out.stmts, [
+    'if (u1 > 100 || u2 > 100) {',
+    'if ((int)u1 < 1) {',
+    'if ((int)u1 >= (int)u2) {',
+    'if ((unsigned int)s1 < 3) {',
+    'return (int)u1 / (int)u2;',
+    'return (int)u1 >> 1;',
+    'return (unsigned int)s1 >> 1;',
+  ]);
+});
+
+test('never drops 32-bit wraparound casts on 64-bit variables or sign-change-then-widen casts', () => {
+  const out = runTidy({
+    params: [['x', 'unsigned __int64'], ['y', 'int'], ['p', 'unsigned __int64']],
+    decls: ['unsigned __int64 v1;'],
+    stmts: [
+      'v1 = p + 16;',
+      'v1 = (unsigned int)(v1 + 1);',
+      'v1 = x + (unsigned int)y;',
+      'v1 = x + (unsigned int)p;',
+      'return (int)(v1 >> 32);',
+    ],
+  });
+  assert.equal(out.decls[0], 'unsigned __int64 v1;');
+  assert.equal(out.stmts[1], 'v1 = (unsigned int)(v1 + 1);');
+  assert.equal(out.stmts[2], 'v1 = x + (unsigned int)y;');
+  assert.equal(out.stmts[3], 'v1 = x + (unsigned int)p;');
+});
+
+test('never drops 128-bit shift cast or pointer-to-integer cast or negative-case switch cast', () => {
+  const out = runTidy({
+    params: [['v1', 'unsigned int']],
+    decls: ['unsigned __int128 q0;', 'unsigned __int64 p;'],
+    stmts: [
+      'q0 = ((unsigned __int128)0x100000001ULL << 64) | (unsigned __int128)0x100000001ULL;',
+      'p = (unsigned __int64)malloc(20);',
+      { code: 'switch ((unsigned __int64)v1) {', indent: 1 },
+      { code: 'case -1: goto loc_1;', indent: 2 },
+      { code: 'case 0: goto loc_2;', indent: 2 },
+      { code: '}', indent: 1 },
+    ],
+  });
+  assert.match(out.stmts[0], /\(unsigned __int128\)0x100000001ULL << 64/);
+  assert.equal(out.stmts[1], 'p = (unsigned __int64)malloc(20);');
+  assert.equal(out.stmts[2], 'switch ((unsigned __int64)v1) {');
+});
+
+test('never rewrites truncating literal cast to suffix and bails cleanly on unparseable statements', () => {
+  const out = runTidy({
+    params: [['x', 'unsigned __int64']],
+    decls: ['unsigned __int64 v1;'],
+    stmts: [
+      'v1 = (unsigned int)0x80000000800000ULL;',
+      '((void (*)(unsigned __int64))x)(v1);',
+    ],
+  });
+  assert.equal(out.stmts[0], 'v1 = (unsigned int)0x80000000800000ULL;');
+  assert.equal(out.stmts[1], '((void (*)(unsigned __int64))x)(v1);');
+});
