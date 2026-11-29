@@ -87,7 +87,7 @@ export function readX86VectorOperand(ctx,operand,widthBits,config={}){
 export function writeX86VectorRegister(ctx,destination,value,encoding,widthBits){
   if(!isVector(destination)||destination.widthBits!==widthBits)return false;const physical=x86RegisterOperand(destination.register.physicalId);if(!physical)return false;
   if(widthBits===256)return encoding.kind==='vex'&&ctx.writeRegister(physical,value);if(widthBits!==128)return false;
-  if(encoding.kind==='legacy'){const old=ctx.readRegister(physical);if(!old)return false;const merged=ctx.valueOp('insert',[old,value],256,{lsb:0,widthBits:128,physicalBits:256,physicalId:physical.id,view:destination.register.id,writePolicy:'legacy-preserve-upper-128'});return ctx.writeRegister(physical,merged);}
+  if(encoding.kind==='legacy'){const old=ctx.readRegister(physical);if(!old)return false;const merged=ctx.valueOp('insert',[old,value],256,{lsb:0,widthBits:128,physicalBits:256,physicalId:physical.register.id,view:destination.register.id,writePolicy:'legacy-preserve-upper-128'});return ctx.writeRegister(physical,merged);}
   if(encoding.kind==='vex')return ctx.writeRegister(physical,ctx.coerce(value,128,256,false));return false;
 }
 

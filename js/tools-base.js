@@ -27,6 +27,9 @@ import {
 import { addrHex } from './format.js';
 import { decompile, decompiledText } from './decompile.js';
 import { formatCleanViewLines } from './decompiler/clean-view.js';
+import { explainDecompiledLine } from './decompiler/line-notes.js';
+import { idaStyleLines } from './decompiler/ida-style.js';
+import { loadStringLiteralsForApp, stringLookup } from './decompiler/string-literals.js';
 import { decompilerSourceRows, formatDecompilerSource, fullDecompilerSourceText, hasSingleDecompilerInstruction, primaryDecompilerAddress } from './decompiler/provenance.js';
 import { showDecompilerProvenanceSheet } from './ui/decompiler-provenance-sheet.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from './graphview.js';
@@ -387,7 +390,11 @@ export async function showDecompiler(app, addr) {
   const map = rowMapper(app);
   let cleanView = true;
   let showAsm = false;
+  /* 行ごとの訳（Clean View を切ったとき）は、説明が付いていないと読みにくい。
+     自分で押すまでは「行ごと → 説明あり / Clean View → 説明なし」に合わせる。 */
   let showNotes = false;
+  let notesTouched = false;
+  let showPrelude = false;
   try { await app.ensureObjc?.(); } catch { /* ObjC metadata is optional */ }
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 
@@ -405,6 +412,10 @@ export async function showDecompiler(app, addr) {
     objcRuntimeIndex: app.objcRuntime || null,
     notes: app.notes,
   });
+
+  /* 文字列の場所を、ファイルの中の本物の文字列に置き換えて見せるため、必要な分だけ読む。 */
+  const stringAt = stringLookup(await loadStringLiteralsForApp(app, out.lines));
+  if (!isAppEpochCurrent(app, snap, sheet)) return;
 
   status.remove();
   sheet.body.classList.add('nogrow');
@@ -427,8 +438,13 @@ export async function showDecompiler(app, addr) {
   const cleanChip = button('Clean View', 'chip on', () => {
     cleanView = !cleanView;
     cleanChip.classList.toggle('on', cleanView);
+    if (!notesTouched) {
+      showNotes = !cleanView;
+      noteChip.classList.toggle('on', showNotes);
+    }
     render();
   });
+  cleanChip.title = 'IDA に近い読みやすい形 ⇄ 命令に 1 行ずつ対応する形';
   const asmChip = button('アセンブリを併記', 'chip', () => {
     showAsm = !showAsm;
     asmChip.classList.toggle('on', showAsm);
@@ -436,6 +452,7 @@ export async function showDecompiler(app, addr) {
   });
   const noteChip = button('日本語の注釈', 'chip', () => {
     showNotes = !showNotes;
+    notesTouched = true;
     noteChip.classList.toggle('on', showNotes);
     render();
   });
@@ -457,16 +474,24 @@ export async function showDecompiler(app, addr) {
   const byRow = new Map();
   for (const i of res.model.instructions) byRow.set(i.row, i);
 
+  /* 関数の見出しより前は、コンパイル用の型定義などの「前置き」。
+     命令とは対応しないので押せないようにし、行ごとの訳では 1 行にたたむ。 */
+  function signatureIndex(lines) {
+    return lines.findIndex((l) => l.kind === 'sig');
+  }
   function prepareLines(lines) {
-    return lines.map((l) => {
+    const sigAt = signatureIndex(lines);
+    return lines.map((l, idx) => {
       if (l.kind === 'blank') return { l, blank: true };
+      if (idx < sigAt) return { l, blank: false, prelude: true, sourceInsns: [], primary: null, note: null };
       const sourceRows = decompilerSourceRows(l);
       const sourceInsns = [];
       for (let i = 0; i < sourceRows.length; i++) {
         const insn = byRow.get(sourceRows[i]);
         if (insn) sourceInsns.push(insn);
       }
-      return { l, blank: false, sourceInsns, primary: primaryDecompilerAddress(l) };
+      const auto = l.note ? null : explainDecompiledLine(l.text, { stringAt });
+      return { l, blank: false, sourceInsns, primary: primaryDecompilerAddress(l), note: l.note || (auto ? pick(auto.ja, auto.en) : null) };
     });
   }
 
@@ -478,9 +503,11 @@ export async function showDecompiler(app, addr) {
       const cleaned = formatCleanViewLines(out.lines, {
         hideTypedefPrelude: true,
         elideDeadSpills: true,
+        foldCalleeSavedSpills: true,
         refineAppleSwift: true,
       });
-      cleanLinesCache = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
+      const base = Array.isArray(cleaned?.lines) ? cleaned.lines : out.lines;
+      cleanLinesCache = idaStyleLines(base, { hideCompilePrelude: true, stringAt }).lines;
     }
     return cleanLinesCache;
   }
@@ -509,13 +536,31 @@ export async function showDecompiler(app, addr) {
     const container = frag || codeWrap;
     if (!frag) codeWrap.replaceChildren();
     const preparedLines = getActivePreparedLines();
+    const preludeCount = preparedLines.filter((e) => e.prelude).length;
+    const foldPrelude = !cleanView && !showPrelude;
+    let preludeShown = false;
     for (let i = 0; i < preparedLines.length; i++) {
       const entry = preparedLines[i];
       const l = entry.l;
-      if (entry.blank) { container.append(el('div', 'cl blank', ' ')); continue; }
+      if (entry.prelude && foldPrelude) {
+        if (!preludeShown) {
+          preludeShown = true;
+          const fold = el('div', 'cl note tappable');
+          fold.append(el('span', 'cl-addr'), el('span', 'cl-text',
+            '// 型の定義など ' + preludeCount + ' 行をたたんでいます（押すと表示。コピーには含まれます）'));
+          fold.addEventListener('click', (event) => { event.stopPropagation(); showPrelude = true; render(); });
+          container.append(fold);
+        }
+        continue;
+      }
+      if (entry.blank) {
+        if (foldPrelude && i > 0 && preparedLines[i - 1].prelude) continue;
+        container.append(el('div', 'cl blank', ' '));
+        continue;
+      }
       const { sourceInsns, primary } = entry;
       const row = el('div', 'cl ' + l.kind);
-      const gutter = el('span', 'cl-addr mono', formatDecompilerSource(l, { maxGroups: 1 }));
+      const gutter = el('span', 'cl-addr mono', entry.prelude ? '' : formatDecompilerSource(l, { maxGroups: 1 }));
       const text = el('span', 'cl-text mono');
       paintCode(text, '    '.repeat(Math.max(0, l.indent)) + l.text);
       row.append(gutter, text);
@@ -525,9 +570,9 @@ export async function showDecompiler(app, addr) {
         rowLineMap.set(row, entry);
       }
       container.append(row);
-      if (showNotes && l.note) {
+      if (showNotes && entry.note) {
         const n = el('div', 'cl note');
-        n.append(el('span', 'cl-addr'), el('span', 'cl-text', '// ' + l.note));
+        n.append(el('span', 'cl-addr'), el('span', 'cl-text', '    '.repeat(Math.max(0, l.indent)) + '// ' + entry.note));
         container.append(n);
       }
       if (showAsm) {

@@ -3188,8 +3188,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         // definitions) are grouped in the provenance view's "View" menu.
         const extraToolbarActions = [copyBtn, findBtn, asmBtn];
 
+        // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
+        let stringAt = null;
+        try {
+          const strings = await import('../decompiler/string-literals.js');
+          stringAt = strings.stringLookup(await strings.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal }));
+        } catch { stringAt = null; }
+        if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const provenanceView = createDecompilerProvenanceView(res, {
-          text, signal:routeSignal,
+          text, signal:routeSignal, stringAt,
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
           currentSnapshot:() => app.analysisQueries.snapshot({ signal:routeSignal }),
           onNavigate:address => router.navigate('/code/' + address.toString()),

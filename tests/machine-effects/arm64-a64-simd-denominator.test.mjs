@@ -29,7 +29,7 @@ function executable(candidates) {
 }
 function assembleWithLlvmMc(source, directory) {
   const objectPath = path.join(directory, 'simd-denominator.o');
-  const llvmMc = executable(['/usr/bin/llvm-mc-18','/usr/bin/llvm-mc','/usr/local/bin/llvm-mc']);
+  const llvmMc = executable([process.env.LLVM_MC, '/usr/bin/llvm-mc-18','/usr/bin/llvm-mc','/usr/local/bin/llvm-mc'].filter(Boolean));
   if (llvmMc) {
     const result = spawnSync(llvmMc, ['--triple=aarch64','--mattr=+fullfp16','--filetype=obj','-o',objectPath], { input:source, encoding:'utf8' });
     assert.equal(result.status, 0, `LLVM MC AArch64 assembly failed:\n${result.stderr}`);
@@ -44,8 +44,8 @@ function assembleWithLlvmMc(source, directory) {
 function objectTextBytes(objectPath, directory) {
   const binaryPath = path.join(directory, 'simd-denominator.bin');
   const objcopy = executable([
-    '/usr/bin/llvm-objcopy-18','/usr/bin/llvm-objcopy','/usr/local/bin/llvm-objcopy','/usr/local/swift/usr/bin/llvm-objcopy',
-  ]);
+    process.env.LLVM_OBJCOPY, '/usr/bin/llvm-objcopy-18','/usr/bin/llvm-objcopy','/usr/local/bin/llvm-objcopy','/usr/local/swift/usr/bin/llvm-objcopy',
+  ].filter(Boolean));
   assert.ok(objcopy, 'llvm-objcopy is required for the SIMD denominator oracle');
   const result = spawnSync(objcopy, ['-O','binary','--only-section=.text',objectPath,binaryPath], { encoding:'utf8' });
   assert.equal(result.status, 0, result.stderr);

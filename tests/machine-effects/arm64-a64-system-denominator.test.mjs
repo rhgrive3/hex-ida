@@ -163,7 +163,7 @@ try {
 assert.equal(count, denominator.encodingCaseCount);
 assert.deepEqual([...observed].sort(), [...ARM64_SYSTEM_EFFECT_MNEMONICS].sort(), 'every system registry mnemonic must be emitted by deployed Capstone');
 
-const llvmMc = ['/usr/bin/llvm-mc-18','/usr/bin/llvm-mc'].find((candidate) => fs.existsSync(candidate));
+const llvmMc = [process.env.LLVM_MC, '/usr/bin/llvm-mc-18', '/usr/bin/llvm-mc'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
 assert.ok(llvmMc, 'LLVM MC 18 AArch64 oracle is required');
 const oracleInput = [...onePerMnemonic.values()].map((word) => (
   [...bytes32(word)].map((byte) => `0x${byte.toString(16).padStart(2, '0')}`).join(' ')
