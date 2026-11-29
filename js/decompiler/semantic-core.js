@@ -4624,7 +4624,7 @@ function loopRender(loop, block, term, ctx, state, indent, stop) {
         const exitCond = renderBranchCondition(term, ctx, !invert);
         lines.push(line('ctrl', indent + 1, `if (${exitCond}) break;`, term.row, term.address, { source: controlSource(term, ctx) }));
         emitPhiCopiesForEdge(loop.header, loop.header, lines, ctx, indent + 1, term);
-        lines.push(line('ctrl', indent, '} while (1);'));
+        lines.push(line('ctrl', indent, '} while (1);', term.row, term.address, { source: controlSource(term, ctx) }));
       } else {
         emitPhiCopiesForEdge(loop.header, loop.header, lines, ctx, indent + 1, term);
         lines.push(line('ctrl', indent, `} while (${cond});`, term.row, term.address, { source: controlSource(term, ctx) }));
@@ -4637,7 +4637,7 @@ function loopRender(loop, block, term, ctx, state, indent, stop) {
       const local = { ...state, activeLoop: loop, loopHeader: loop.header, loopExit: exit,
         loopBreakProof:provenSingleExitLoop(loop, exit, ctx, state), loopEarlyReturnProof:earlyReturnProof };
       emitRegion(bodyStart, loop.header, lines, ctx, local, indent + 1, loop.nodes, term);
-      lines.push(line('ctrl', indent, '} while (1);'));
+      lines.push(line('ctrl', indent, '} while (1);', term.row, term.address, { source: controlSource(term, ctx) }));
       emitPhiCopiesForEdge(loop.header, exit, lines, ctx, indent, term);
     }
     return { lines, next: exit === stop ? stop : exit, emittedHeader: true };
