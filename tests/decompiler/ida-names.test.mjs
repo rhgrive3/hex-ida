@@ -1,0 +1,214 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import * as mod from '../../js/decompiler/ida-names.js';
+import { annotateNames } from '../../js/decompiler/ida-names.js';
+
+function rec(code, extra = {}) {
+  return {
+    src: null,
+    indent: 1,
+    code,
+    lits: [],
+    cmt: '',
+    blank: false,
+    kind: 'stmt',
+    removed: false,
+    ...extra,
+  };
+}
+
+function render(recs) {
+  return recs.map((r) => {
+    if (r.blank) return '';
+    const unmasked = r.code.replace(/__hexlit(\d+)__/g, (_, n) => r.lits[Number(n)] ?? '');
+    return unmasked + (r.cmt ? (unmasked ? ' ' : '') + r.cmt : '');
+  }).join('\n');
+}
+
+test('module contract: exports only annotateNames', () => {
+  assert.deepEqual(Object.keys(mod), ['annotateNames']);
+  assert.equal(typeof annotateNames, 'function');
+});
+
+test('stringAt: rewrites explicit char* casts and pointer call arguments, annotates pointer assignments', () => {
+  const strings = new Map([
+    [0x3B8n, 'hello %d\n'],
+    [0x21B6n, 'HelloWorld'],
+    [0x400n, 'world'],
+  ]);
+  const stringAt = (raw) => {
+    const cleaned = String(raw).trim().replace(/^&\s*global_/, '0x').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+    try { return strings.get(BigInt(cleaned)) ?? null; } catch { return null; }
+  };
+
+  const input = [
+    rec('v1 = (const char *)0x3B8;'),
+    rec('puts((const char *)(uintptr_t)0x400);'),
+    rec('printf(0x3B8, v2);'),
+    rec('v3 = (unsigned __int64)&global_21B6;'),
+    rec('static uint64 global_130A0 = 0x21B6ULL;'),
+    rec('if ( v3 == (unsigned __int64)&global_21B6 )'),
+  ];
+
+  const out = annotateNames(input, { stringAt });
+  assert.ok(Array.isArray(out));
+  const text = render(out);
+  assert.match(text, /v1 = "hello %d\\n";/);
+  assert.match(text, /puts\("world"\);/);
+  assert.match(text, /printf\("hello %d\\n", v2\);/);
+  assert.match(text, /v3 = \(unsigned __int64\)&global_21B6; \/\/ "HelloWorld"/);
+  assert.match(text, /static uint64 global_130A0 = 0x21B6ULL; \/\/ "HelloWorld"/);
+  assert.match(text, /if \( v3 == \(unsigned __int64\)&global_21B6 \) \/\/ "HelloWorld"/);
+
+  // Input records must not be mutated, and second pass must be idempotent (returns null).
+  assert.equal(input[0].code, 'v1 = (const char *)0x3B8;');
+  assert.equal(annotateNames(out, { stringAt }), null);
+});
+
+test('MUST NOT rewrite: size arguments and arithmetic/subscript/ordering contexts are never stringified', () => {
+  const stringAt = (raw) => (String(raw).includes('320') ? 't\\t' : (String(raw).includes('400') ? '%s' : null));
+
+  const input = [
+    rec('v1 = malloc(0x320);'),
+    rec('v2 = malloc((size_t)0x320);'),
+    rec('v3 = calloc(1, 0x320);'),
+    rec('memcpy(dst, src, 0x320);'),
+    rec('memset(dst, 0x20, 0x320);'),
+    rec('v4 = v1 + 0x320;'),
+    rec('v5 = buf[0x320];'),
+    rec('if ( v4 < 0x320 )'),
+  ];
+
+  // None of the above should be modified or commented as a string.
+  const out = annotateNames(input, { stringAt });
+  assert.equal(out, null);
+
+  // Variadic snprintf: size arg (index 1) must stay 0x320 while format arg (index 2) becomes "%s".
+  const mixed = [rec('snprintf(buf, 0x320, 0x400, v1);')];
+  const mixedOut = annotateNames(mixed, { stringAt });
+  assert.ok(mixedOut);
+  assert.equal(render(mixedOut), 'snprintf(buf, 0x320, "%s", v1);');
+});
+
+test('symbolAt: annotates real binary symbols from function, Map, or object without inventing names', () => {
+  const symObj = { '4160': 'init_table', '0x130A0': 'g_counter' };
+  const symMap = new Map([[0x1040n, 'init_table'], [0x130A0n, 'g_counter']]);
+  const symFn = (a) => (BigInt(a) === 0x1040n ? 'init_table' : BigInt(a) === 0x130A0n ? 'g_counter' : null);
+
+  const input = [
+    rec('sub_1040(v1);'),
+    rec('((void (*)(void))0x1040)();'),
+    rec('v2 = global_130A0;'),
+    rec('v3 = *(int *)0x130A0;'),
+  ];
+
+  for (const symbolAt of [symObj, symMap, symFn]) {
+    const out = annotateNames(input, { symbolAt });
+    assert.ok(out);
+    assert.equal(out[0].cmt, '// init_table');
+    assert.equal(out[1].cmt, '// init_table');
+    assert.equal(out[2].cmt, '// g_counter');
+    assert.equal(out[3].cmt, '// g_counter');
+    // Code itself is unchanged (comment-only).
+    for (let i = 0; i < input.length; i++) assert.equal(out[i].code, input[i].code);
+    // Idempotent.
+    assert.equal(annotateNames(out, { symbolAt }), null);
+  }
+});
+
+test('MUST NOT invent names: unknown sub_/global_/raw calls stay untouched when absent from symbolAt', () => {
+  const input = [
+    rec('sub_9999(v1);'),
+    rec('((void (*)(void))0x9999)();'),
+    rec('v2 = global_9999;'),
+    rec('v3 = *(int *)0x9999;'),
+  ];
+
+  assert.equal(annotateNames(input, {}), null);
+  assert.equal(annotateNames(input, { symbolAt: {} }), null);
+  assert.equal(annotateNames(input, { symbolAt: () => null }), null);
+  assert.equal(annotateNames(input, { symbolAt: { '0x9999': '   ' } }), null);
+});
+
+test('readable hex/char constant and limit/mask comments (comment-only)', () => {
+  const input = [
+    rec('if ( v1 == 0x20 )'),
+    rec('if ( v1 >= 0x30 && v1 <= 0x39 )'),
+    rec('case 0x41:'),
+    rec('if ( v1 == 0x27 )'),
+    rec('if ( v1 == 0x5C )'),
+    rec('v2 = v1 & 0x80000000;'),
+    rec('if ( v3 == 0x7FFFFFFF )'),
+    rec('return 0xFFFFFFFF;'),
+  ];
+
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].cmt, "// ' '");
+  assert.equal(out[1].cmt, "// '0', '9'");
+  assert.equal(out[2].cmt, "// 'A'");
+  assert.equal(out[3].cmt, "// '\\''");
+  assert.equal(out[4].cmt, "// '\\\\'");
+  assert.equal(out[5].cmt, '// sign bit');
+  assert.equal(out[6].cmt, '// INT32_MAX');
+  assert.equal(out[7].cmt, '// UINT32_MAX');
+  for (let i = 0; i < input.length; i++) assert.equal(out[i].code, input[i].code);
+});
+
+test('MUST NOT mis-annotate non-printable hex or logical && as char/bitmask', () => {
+  const input = [
+    rec('if ( v1 == 0x0A )'),
+    rec('if ( v1 == 0x7F )'),
+    rec('if ( v1 == 0x00 )'),
+    rec('if ( v1 && 0x80000000 )'),
+  ];
+  assert.equal(annotateNames(input, {}), null);
+});
+
+test('normalizes register and stack-slot comments uniformly and skips already-canonical comments', () => {
+  const input = [
+    rec('unsigned __int64 v1;', { kind: 'decl', cmt: '//   X8  ' }),
+    rec('unsigned int v2;', { kind: 'decl', cmt: '//reg: W0' }),
+    rec('unsigned __int64 v3;', { kind: 'decl', cmt: '// [sp + 0x001c]' }),
+    rec('unsigned __int64 v4;', { kind: 'decl', cmt: '// sp+16' }),
+    rec('unsigned __int64 v5;', { kind: 'decl', cmt: '// local_frame_20' }),
+    rec('unsigned __int64 v6;', { kind: 'decl', cmt: '// [fp - 8]' }),
+    rec('unsigned __int64 v7;', { kind: 'decl', cmt: '// [sp]' }),
+  ];
+
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].cmt, '// x8');
+  assert.equal(out[1].cmt, '// w0');
+  assert.equal(out[2].cmt, '// [sp+0x1C]');
+  assert.equal(out[3].cmt, '// [sp+0x10]');
+  assert.equal(out[4].cmt, '// [sp+0x20]');
+  assert.equal(out[5].cmt, '// [fp-0x8]');
+  assert.equal(out[6].cmt, '// [sp+0x0]');
+
+  // Already-canonical comments produce null.
+  assert.equal(annotateNames(out, {}), null);
+});
+
+test('bails cleanly (returns null) on empty or malformed inputs', () => {
+  assert.equal(annotateNames(null), null);
+  assert.equal(annotateNames([]), null);
+  assert.equal(annotateNames([null]), null);
+  assert.equal(annotateNames([{ code: 123, lits: [], cmt: '' }]), null);
+  assert.equal(annotateNames([{ code: 'v1 = 1;', lits: 'not-an-array', cmt: '' }]), null);
+  assert.equal(annotateNames([rec('v1 = 1;')], {}), null);
+});
+
+test('drops redundant trailing string comment when the same string is materialized in code', () => {
+  const stringAt = (raw) => (String(raw).includes('3177') ? 'BinBench Test Data' : null);
+  const input = [
+    rec('v1 = (unsigned __int64)fwrite((const void *)&global_3177, 1, 18, (FILE *)v3);', {
+      cmt: '// "BinBench Test Data"',
+    }),
+  ];
+  const out = annotateNames(input, { stringAt });
+  assert.ok(out);
+  assert.equal(render(out), 'v1 = (unsigned __int64)fwrite("BinBench Test Data", 1, 18, (FILE *)v3);');
+  assert.equal(annotateNames(out, { stringAt }), null);
+});
