@@ -5308,8 +5308,8 @@ export function decompileSemantic(model, rawOpts = {}) {
   const ctx = {
     ir, model, opts, runtime, types, graph, rmw,
     funcAddr,
-    callerReturnType: sigReturnType,
-    callerIsVoid: /^void\s*$/i.test(sigReturnType),
+    callerReturnType: abiReturnType,
+    callerIsVoid: /^void\s*$/i.test(abiReturnType),
     abiReturnType,
     projectionIrObserver:createProjectionIrObserver({ deterministicTransforms:opts.deterministicTransforms === true }),
     rmwByStore: new Map(rmw.map((r) => [r.store.id, r])),

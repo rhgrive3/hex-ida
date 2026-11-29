@@ -40,7 +40,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'AppLovin', kind: 'ads', re: /applovin|\bmax(mediation|adview|reward)/i },
   /* Meta's FB-prefixed ad classes (FBInterstitialAd, FBAdView …) must not fall into the generic `interstitialad` rule below. */
   { vendor: 'Meta Audience Network', kind: 'ads', re: /^_?FB(?:Ad[A-Z]|NativeAd|NativeBannerAd|InterstitialAd|RewardedVideoAd|RewardedInterstitialAd|MediaView|AudienceNetwork)/ },
-  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad/i, textRe: /admob|googlemobileads|gadmob/i },
+  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob/i },
   { vendor: 'Unity Ads', kind: 'ads', re: /unityads|unityservices|unityanalytics/i },
   { vendor: 'Vungle', kind: 'ads', re: /vungle|liftoff/i },
   { vendor: 'Tapjoy', kind: 'ads', re: /tapjoy/i },

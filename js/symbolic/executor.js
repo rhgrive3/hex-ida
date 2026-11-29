@@ -368,7 +368,7 @@ function evalValue(value, state, ir, opts, memo, active) {
     else if (d.op === OP.PHI) {
       const chosen = phiValue(d, state);
       out = chosen ? evalValue(chosen, state, ir, opts, memo, active) : unknown('ambiguous-phi', { instruction: d.id });
-    } else if (d.op === OP.BIN && d.args.length >= 2 && ['add', 'sub', 'and', 'or', 'xor', 'orr', 'eor', 'shl', 'lshr', 'ashr', 'mul'].includes(d.sub)) {
+    } else if ((d.op === OP.BIN && ['add', 'sub', 'and', 'or', 'xor', 'orr', 'eor', 'shl', 'lshr', 'ashr', 'mul'].includes(d.sub) || (d.op === OP.CMP && ['add', 'sub', 'and'].includes(d.sub))) && d.args.length >= 2) {
       const resolved = resolveWidth([d.dst?.bits, value?.bits]);
       const rejected = unsupportedWidth(resolved);
       if (rejected) out = rejected;

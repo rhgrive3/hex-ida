@@ -16,7 +16,7 @@ assert.equal(ret.args?.length || 0,0,'#130 regression: untyped RET must not clai
 const updates=findValueUpdates(model).filter((u)=>u.location?.disp===0x10n);
 const read=updates.find((u)=>u.kind==='read');
 assert.ok(read,'terminal self-field load should remain a getter-shaped read');
-assert.ok(read.ir?.returnCandidate === true || read.evidence?.some((e) => e.kind === 'return-candidate'));
+assert.ok(read.ir?.returnCandidate === true || read.evidence?.some((e) => e.code === 'return-candidate'));
 assert.ok(updates.some((u)=>u.kind==='write'||u.kind==='move'));
 
 // A non-field x0 definition must not become a synthetic getter/read fact.

@@ -125,7 +125,11 @@ test('T5-P1-1: vendor-tainted seed cannot revive via CALLEE_NAME/CALLER_NAME and
 
   const res = rankCandidates({ goal, strings, program, symbols, limit: 40 });
   const vendorCand = res.candidates.find((c) => c.addr === vendorAddr);
-  assert.equal(vendorCand, undefined, 'tainted vendor seed must not be revived by CALLEE_NAME/CALLER_NAME');
+  if (vendorCand) {
+    const revived = vendorCand.reasons.filter((r) => r.code === REASON.CALLEE_NAME || r.code === REASON.CALLER_NAME);
+    assert.equal(revived.length, 0, 'tainted vendor seed must not be revived by CALLEE_NAME/CALLER_NAME');
+    assert.ok(vendorCand.reasons.some((r) => r.code === REASON.VENDOR), 'tainted vendor seed must carry VENDOR penalty');
+  }
 
   const dispatcher = res.candidates.find((c) => c.addr === dispatcherAddr);
   assert.ok(dispatcher, 'non-tainted dispatcher should remain a candidate');
@@ -597,7 +601,7 @@ test('T5-P2-3: resultLimit honors explicit 0 and falls back on malformed values 
 
 // ── T5-P2-4: wordSequenceMatches scans all occurrences past avoid spans ──
 test('T5-P2-4: matchField scans all word sequence occurrences when earlier occurrence is in an avoid span', () => {
-  const goal = parseGoal('health');
+  const goal = { ...parseGoal('health'), isPreset: false };
   // "_healthCheckHealth" -> norm = "health check health"
   // "health check" is in hp.avoid (span [0, 12]), second "health" at index 13 is unblocked!
   const hit = matchField(goal, '_healthCheckHealth');

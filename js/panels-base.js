@@ -3707,7 +3707,7 @@ export function showCandidates(app, goal) {
   const candEpoch = app.backend?.gen;
   const candSlice = app.sliceIndex;
   const isCandStale = () => !sheet.root.isConnected || app.backend?.gen !== candEpoch || app.sliceIndex !== candSlice;
-  prepare(app, box).then(async ({ strings, program, shapes }) => {
+  prepare(app, box).then(async ({ strings, program, shapes, cryptoScan }) => {
     if (isCandStale()) { box.done(); return; }
     const region = app.codeRegion();
 

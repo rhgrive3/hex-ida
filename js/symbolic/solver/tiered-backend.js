@@ -567,7 +567,7 @@ export class TieredBvBackend extends SolverBackend {
     const captured = safeOptions(options, 'tiered backend options');
     const values = {};
     for (const [name, fallback] of Object.entries(DEFAULTS)) values[name] = requirePositiveSafeInteger(
-      Object.hasOwn(captured, name) ? captured[name] : fallback, name);
+      captured[name] !== undefined ? captured[name] : fallback, name);
     if (values.exhaustiveMaxBvWidth > values.maxBvWidth) throw new TypeError('exhaustiveMaxBvWidth cannot exceed maxBvWidth');
     const id = captured.id !== undefined ? captured.id : TIERED_BACKEND_ID;
     const version = captured.version !== undefined ? captured.version : TIERED_BACKEND_VERSION;
