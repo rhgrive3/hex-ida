@@ -1,0 +1,1312 @@
+/**
+ * IDA-style Clean View presentation pass.
+ *
+ * Pure, deterministic, display-only rewrite of already-produced pseudo-C lines.
+ * It never invents facts: every rewrite below is a meaning-preserving C
+ * transformation (or a hidden compile-only prelude), and anything it cannot
+ * prove safe is left exactly as the decompiler printed it.
+ *
+ *  1. Hides the compile-only prelude (`#if`, `#include`, primitive typedefs,
+ *     `static inline __HEX_UNUSED` helpers, standalone prototypes).
+ *  2. Expands one-line blocks (`if (c) { a; b; }`) into normal structured lines.
+ *  3. Rewrites lane-wise NEON emulation loops into intrinsic-style calls.
+ *  4. Merges parameter register copies (`uint64 x0 = a1;`) into the parameter.
+ *  5. Folds `v = e; return v;`, removes write-only locals and single literal
+ *     constants, and drops `= 0` initializers that are definitely overwritten.
+ *  6. Simplifies casts and parentheses, inverts negated integer comparisons,
+ *     recognises sign-bit tests and compound assignments.
+ *  7. Uses IDA spellings (`unsigned __int64`, `_DWORD`, `vN // x8`) and
+ *     IDA layout (`if ( c )`, brace-less single statements, blank after decls).
+ *
+ * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
+ */
+
+const IDENT_RE = /(?<![0-9])[A-Za-z_][A-Za-z0-9_]*/g; // never the `x8` inside `0x8`
+const ATOM_SRC = '(?:[A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+(?:[uU]?[lL]{0,2})|\\d+(?:[uU]?[lL]{0,2}))';
+const ATOM_RE = new RegExp(`^${ATOM_SRC}$`);
+const LITERAL_RE = /^(?:0[xX][0-9A-Fa-f]+|\d+)(?:[uU]?[lL]{0,2})$/;
+
+/** Canonical integer type facts. Width in bits, signedness, IDA spelling. */
+const INT_TYPES = new Map([
+  ['uint8', { w: 8, s: false, ida: 'unsigned __int8', mem: '_BYTE' }],
+  ['uint8_t', { w: 8, s: false, ida: 'unsigned __int8', mem: '_BYTE' }],
+  ['int8', { w: 8, s: true, ida: '__int8', mem: '__int8' }],
+  ['int8_t', { w: 8, s: true, ida: '__int8', mem: '__int8' }],
+  ['uint16', { w: 16, s: false, ida: 'unsigned __int16', mem: '_WORD' }],
+  ['uint16_t', { w: 16, s: false, ida: 'unsigned __int16', mem: '_WORD' }],
+  ['int16', { w: 16, s: true, ida: '__int16', mem: '__int16' }],
+  ['int16_t', { w: 16, s: true, ida: '__int16', mem: '__int16' }],
+  ['uint32', { w: 32, s: false, ida: 'unsigned int', mem: '_DWORD' }],
+  ['uint32_t', { w: 32, s: false, ida: 'unsigned int', mem: '_DWORD' }],
+  ['int32', { w: 32, s: true, ida: 'int', mem: 'int' }],
+  ['int32_t', { w: 32, s: true, ida: 'int', mem: 'int' }],
+  ['int', { w: 32, s: true, ida: 'int', mem: 'int' }],
+  ['uint64', { w: 64, s: false, ida: 'unsigned __int64', mem: '_QWORD' }],
+  ['uint64_t', { w: 64, s: false, ida: 'unsigned __int64', mem: '_QWORD' }],
+  ['int64', { w: 64, s: true, ida: '__int64', mem: '__int64' }],
+  ['int64_t', { w: 64, s: true, ida: '__int64', mem: '__int64' }],
+  ['uintptr_t', { w: 64, s: false, ida: 'unsigned __int64', mem: '_QWORD' }],
+  ['intptr_t', { w: 64, s: true, ida: '__int64', mem: '__int64' }],
+  ['size_t', { w: 64, s: false, ida: 'size_t', mem: '_QWORD' }],
+  ['uint128', { w: 128, s: false, ida: 'unsigned __int128', mem: '_OWORD' }],
+  ['int128', { w: 128, s: true, ida: '__int128', mem: '_OWORD' }],
+]);
+const INT_TYPE_ALT = [...INT_TYPES.keys()].sort((a, b) => b.length - a.length).join('|');
+const FLOAT_TYPES = new Set(['float', 'double']);
+const TYPE_WORDS = new Set([...INT_TYPES.keys(), '_BYTE', '_WORD', '_DWORD', '_QWORD', '_OWORD', '__int8', '__int16', '__int64', '__int128', 'void', 'char', 'short', 'long', 'unsigned', 'signed', 'float', 'double', 'bool', '_Bool', 'const', 'volatile', 'struct', 'union', 'enum', 'id', 'SEL', 'Class', 'BOOL', 'vector128']);
+const KEYWORDS = new Set(['if', 'else', 'while', 'for', 'do', 'return', 'goto', 'switch', 'case', 'default', 'break', 'continue', 'sizeof']);
+const PURE_HELPERS = new Set(['__hex_u32_to_f32', '__hex_u64_to_f64', '__hex_f32_to_u32', '__hex_f64_to_u64', 'bit_extract', 'sizeof']);
+const REGISTER_NAME_RE = /^(?:[xwqdsbh]\d{1,2}|fp|lr)$/;
+const RENAMEABLE_RE = /^(?:[xwqdsbh]\d{1,2}|v\d+|phi_\d+|load_\d+|call_\d+|tmp_\d+|local_[A-Za-z0-9_]+)$/;
+const CALLEE_SAVED_RE = /^(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5]))$/;
+const NEON_OPS = new Map([['+', 'vadd'], ['-', 'vsub'], ['*', 'vmul'], ['&', 'vand'], ['|', 'vorr'], ['^', 'veor']]);
+
+/* ── small text helpers ─────────────────────────────────────────────── */
+
+function lineText(item) {
+  return typeof item === 'string' ? item : String(item?.text ?? '');
+}
+
+/** Masks string/char literals and comments so rewrites never touch them. */
+function mask(text) {
+  const lits = [];
+  let code = '';
+  let cmt = '';
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      j = Math.min(text.length, j + 1);
+      lits.push(text.slice(i, j));
+      code += `__hexlit${lits.length - 1}__`;
+      i = j;
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '/') { cmt = text.slice(i).trim(); break; }
+    if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      const j = end < 0 ? text.length : end + 2;
+      lits.push(text.slice(i, j));
+      code += `__hexlit${lits.length - 1}__`;
+      i = j;
+      continue;
+    }
+    code += c;
+    i++;
+  }
+  return { code: code.trim(), lits, cmt };
+}
+
+function unmask(code, lits) {
+  return code.replace(/__hexlit(\d+)__/g, (_, n) => lits[Number(n)] ?? '');
+}
+
+/** Index of the `)` matching the `(` at `open`, or -1. */
+function matchParen(s, open) {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(') depth++;
+    else if (c === ')') { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+/** Splits on `sep` at paren/bracket/brace depth 0. */
+function splitTop(s, sep) {
+  const out = [];
+  let depth = 0;
+  let last = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === sep && depth === 0) { out.push(s.slice(last, i)); last = i + 1; }
+  }
+  out.push(s.slice(last));
+  return out;
+}
+
+/** Any write to `name` anywhere in the line, including inside one-line blocks. */
+function writesAnywhere(code, name) {
+  const re = new RegExp(String.raw`(?<![0-9A-Za-z_.>])${name}\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)\s*${name}\b|(?<![0-9A-Za-z_.>])${name}\s*(?:\+\+|--)|&\s*${name}\b(?!\s*[&=])`);
+  return re.test(code.replace(/&&/g, '  '));
+}
+
+function countIdent(code, name) {
+  let n = 0;
+  IDENT_RE.lastIndex = 0;
+  let m;
+  while ((m = IDENT_RE.exec(code)) !== null) if (m[0] === name) n++;
+  return n;
+}
+
+function replaceIdents(code, map) {
+  return code.replace(IDENT_RE, (id, at) => {
+    if (!map.has(id)) return id;
+    // never rename a member name (`p->x0`, `s.x0`)
+    const before = code.slice(Math.max(0, at - 2), at);
+    if (before.endsWith('.') || before.endsWith('->')) return id;
+    return map.get(id);
+  });
+}
+
+function identsOf(code) {
+  IDENT_RE.lastIndex = 0;
+  return code.match(IDENT_RE) || [];
+}
+
+function isAtom(s) { return ATOM_RE.test(String(s).trim()); }
+
+function paren(e) {
+  const t = e.trim();
+  if (isAtom(t) || isPostfixExpr(t)) return t;
+  if (t.startsWith('(') && matchParen(t, 0) === t.length - 1) return t;
+  return `(${t})`;
+}
+
+/** `f(x)`, `a[i]`, `(e)` — expressions that bind tighter than any operator. */
+function isPostfixExpr(e) {
+  const s = e.trim();
+  const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s);
+  if (!m || KEYWORDS.has(m[0]) || TYPE_WORDS.has(m[0])) return false;
+  let rest = s.slice(m[0].length);
+  if (!rest) return true;
+  while (rest) {
+    if (rest[0] === '(') {
+      const close = matchParen(rest, 0);
+      if (close < 0) return false;
+      rest = rest.slice(close + 1);
+    } else if (rest[0] === '[') {
+      let depth = 0;
+      let k = 0;
+      for (; k < rest.length; k++) {
+        if (rest[k] === '[') depth++;
+        else if (rest[k] === ']' && --depth === 0) break;
+      }
+      if (k >= rest.length) return false;
+      rest = rest.slice(k + 1);
+    } else return false;
+  }
+  return true;
+}
+
+/** Removes parentheses that only wrap a primary/postfix expression or another group. */
+function dropRedundantParens(code) {
+  let s = code;
+  for (let guard = 0; guard < 32; guard++) {
+    let changed = false;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] !== '(') continue;
+      const close = matchParen(s, i);
+      if (close < 0) break;
+      const inner = s.slice(i + 1, close).trim();
+      if (!inner || isTypeName(inner)) continue;
+      const wrapsGroup = inner[0] === '(' && matchParen(inner, 0) === inner.length - 1;
+      const before = s.slice(0, i).replace(/\s+$/, '');
+      const prev = before.slice(-1);
+      const afterText = s.slice(close + 1).replace(/^\s+/, '');
+      // `f(a, (e), b)` / `if ((e))`: a group delimited by `(`/`,` and `,`/`)` never needs parens
+      if ((prev === ',' || (prev === '(' && !isTypeName(inner))) && /^[,)]/.test(afterText) && splitTop(inner, ',').length === 1 && !/^\{/.test(inner)) {
+        const prevPrev = before.slice(0, -1).replace(/\s+$/, '');
+        if (prev === ',' || !/\)$/.test(prevPrev) || /(?:^|[^A-Za-z0-9_])(?:if|while|for|switch|return)$/.test(prevPrev) || true) {
+          s = s.slice(0, i) + inner + s.slice(close + 1);
+          changed = true;
+          break;
+        }
+      }
+      // `(cmp) ? a : b`: the conditional operator binds looser than any binary operator
+      if (/^\?/.test(afterText) && !/[?=,]/.test(inner.replace(/[<>!=]=|==/g, '  ')) && (!prev || /[(,:?]/.test(prev) || (prev === '=' && !/[=!<>]=$/.test(before)) || /(?:^|[^A-Za-z0-9_])return$/.test(before))) {
+        s = s.slice(0, i) + inner + s.slice(close + 1);
+        changed = true;
+        break;
+      }
+      const castPrev = prev === ')' && (() => {
+        const open = before.lastIndexOf('(');
+        return open >= 0 && isTypeName(before.slice(open + 1, -1)) && matchParen(before, open) === before.length - 1;
+      })();
+      // `(T)((U)e)` -> `(T)(U)e`: a cast operand may itself be any unary expression
+      if (castPrev && isUnaryExpr(inner) && !/^[-+]/.test(inner)) {
+        s = s.slice(0, i) + inner + s.slice(close + 1);
+        changed = true;
+        break;
+      }
+      // `(T)(x) <op>` / `((T)x) << 1`: a cast/unary operand binds tighter than any binary operator
+      const unaryInner = !isAtom(inner) && !isPostfixExpr(inner) && !wrapsGroup && isUnaryExpr(inner);
+      if (unaryInner) {
+        const prevOk = !prev || (/[=,(!~*+\-/%&|^<>?:\[]/.test(prev) && !(/[-+]/.test(prev) && /^[-+]/.test(inner)) && !(prev === '&' && !/&&$/.test(before)))
+          || /(?:^|[^A-Za-z0-9_])return$/.test(before);
+        const afterOk = !/^(?:[([.]|->|\+\+|--)/.test(afterText);
+        if (prevOk && afterOk) {
+          s = s.slice(0, i) + inner + s.slice(close + 1);
+          changed = true;
+          break;
+        }
+        continue;
+      }
+      if (!(isAtom(inner) || isPostfixExpr(inner) || wrapsGroup)) continue;
+      // `(Name)(x)` / `(Name)y` may be a cast through a typedef we do not know
+      if (/^[A-Za-z_]/.test(inner) && isAtom(inner) && /^[(A-Za-z0-9_]/.test(afterText)) continue;
+      let ok;
+      if (!prev) ok = true;
+      else if (/[A-Za-z0-9_]/.test(prev)) ok = /(?:^|[^A-Za-z0-9_])return$/.test(before);
+      else if (prev === ')') {
+        const open = before.lastIndexOf('(');
+        ok = open >= 0 && isTypeName(before.slice(open + 1, -1)) && matchParen(before, open) === before.length - 1;
+      } else if (prev === ']') ok = false;
+      else ok = true;
+      const after = s.slice(close + 1).replace(/^\s+/, '');
+      if (ok && /^[([]|^->|^\./.test(after) && !(isAtom(inner) || isPostfixExpr(inner) || wrapsGroup)) ok = false;
+      if (ok && wrapsGroup === false && /^[([]/.test(after) && !isAtom(inner) && !isPostfixExpr(inner)) ok = false;
+      if (!ok) continue;
+      s = s.slice(0, i) + inner + s.slice(close + 1);
+      changed = true;
+      break;
+    }
+    if (!changed) break;
+  }
+  return s;
+}
+
+function literalValue(lit) {
+  const m = /^(0[xX][0-9A-Fa-f]+|\d+)/.exec(String(lit).trim());
+  if (!m) return null;
+  try { return BigInt(m[1]); } catch { return null; }
+}
+
+/** True when `e` is one unary/postfix expression (no top-level binary operator). */
+function isUnaryExpr(e) {
+  let s = e.trim();
+  if (!s) return false;
+  for (let guard = 0; guard < 16; guard++) {
+    if (/^[*\-~!&]/.test(s) && !/^(?:--|\+\+)/.test(s)) { s = s.slice(1).trim(); continue; }
+    if (s.startsWith('(')) {
+      const close = matchParen(s, 0);
+      if (close < 0) return false;
+      const inner = s.slice(1, close).trim();
+      const rest = s.slice(close + 1).trim();
+      if (isTypeName(inner) && rest) { s = rest; continue; }
+      if (!rest) return true;
+      return /^(?:\[[^\]]*\])+$/.test(rest);
+    }
+    const m = /^[A-Za-z_][A-Za-z0-9_]*|^(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*/.exec(s);
+    if (!m || TYPE_WORDS.has(m[0]) || (KEYWORDS.has(m[0]) && m[0] !== 'sizeof')) return false;
+    let rest = s.slice(m[0].length).trim();
+    while (rest) {
+      if (rest.startsWith('(') || rest.startsWith('[')) {
+        const close = rest.startsWith('(') ? matchParen(rest, 0) : rest.indexOf(']');
+        if (close < 0) return false;
+        rest = rest.slice(close + 1).trim();
+        continue;
+      }
+      const mm = /^(?:\.|->)\s*[A-Za-z_][A-Za-z0-9_]*/.exec(rest);
+      if (mm) { rest = rest.slice(mm[0].length).trim(); continue; }
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isTypeName(s) {
+  const t = String(s).trim().replace(/\s*\*+$/, '').trim();
+  if (!t) return false;
+  const words = t.split(/\s+/);
+  return words.every((w) => TYPE_WORDS.has(w)) || INT_TYPES.has(t);
+}
+
+function intInfo(type) {
+  return INT_TYPES.get(String(type ?? '').trim()) ?? null;
+}
+
+function normType(type) {
+  return String(type ?? '').replace(/\s+/g, ' ').replace(/\s*\*/g, ' *').trim();
+}
+
+function sameType(a, b) {
+  const x = normType(a);
+  const y = normType(b);
+  if (x === y) return true;
+  const ix = intInfo(x);
+  const iy = intInfo(y);
+  return !!(ix && iy && ix.w === iy.w && ix.s === iy.s);
+}
+
+/* ── statement shapes ───────────────────────────────────────────────── */
+
+function parseAssign(code) {
+  const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
+  if (!m) return null;
+  return { lhs: m[1], rhs: m[2].trim() };
+}
+
+function parseCompound(code) {
+  const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]|<<|>>)=\s*(.+);$/.exec(code);
+  if (m) return { lhs: m[1], rhs: m[2] };
+  const inc = /^(?:(\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*(\+\+|--));$/.exec(code);
+  if (inc) return { lhs: inc[2] || inc[3], rhs: '' };
+  return null;
+}
+
+/** RHS without calls, increments, nested assignment or volatile access. */
+function isPureExpr(e) {
+  if (/\+\+|--|\bvolatile\b/.test(e)) return false;
+  if (/[^=!<>]=(?!=)/.test(e.replace(/[<>!=]=|==/g, '  '))) return false;
+  const callRe = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let m;
+  while ((m = callRe.exec(e)) !== null) {
+    const name = m[1];
+    if (PURE_HELPERS.has(name) || /^v[a-z]+q?_[us]\d+$/.test(name) || TYPE_WORDS.has(name)) continue;
+    return false;
+  }
+  return true;
+}
+
+/** Strips leading whole-expression casts: `(T)(U)f(x)` -> `f(x)` when the rest is a call. */
+function bareCall(e) {
+  let s = e.trim();
+  for (let guard = 0; guard < 8 && s.startsWith('('); guard++) {
+    const close = matchParen(s, 0);
+    if (close < 0 || !isTypeName(s.slice(1, close))) break;
+    s = s.slice(close + 1).trim();
+  }
+  const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(s);
+  if (!m || KEYWORDS.has(m[1]) || TYPE_WORDS.has(m[1])) return null;
+  const open = s.indexOf('(');
+  return matchParen(s, open) === s.length - 1 ? s : null;
+}
+
+const BRACELESS_HEAD_RE = /^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?else$/;
+const LABEL_RE = /^[A-Za-z_][A-Za-z0-9_]*:$/;
+
+/* ── the pass ───────────────────────────────────────────────────────── */
+
+function makeRec(src, indent, code, lits, cmt, extra = {}) {
+  return { src, indent, code, lits, cmt, kind: extra.kind ?? src?.kind ?? 'stmt', blank: false, ...extra };
+}
+
+function recFromLine(item) {
+  const text = lineText(item);
+  const indent = typeof item === 'object' && item && Number.isInteger(item.indent)
+    ? item.indent
+    : Math.floor((/^\s*/.exec(text)[0].replace(/\t/g, '    ').length) / 4);
+  const blank = (typeof item === 'object' && item?.kind === 'blank') || text.trim() === '';
+  const { code, lits, cmt } = mask(text.trim());
+  return { src: item, indent, code, lits, cmt, kind: typeof item === 'object' ? item?.kind ?? null : null, blank };
+}
+
+function recToLine(rec, usesObjects) {
+  const text = rec.blank ? '' : unmask(rec.code, rec.lits) + (rec.cmt ? (rec.code ? ' ' : '') + rec.cmt : '');
+  if (!usesObjects) return rec.blank ? '' : '    '.repeat(Math.max(0, rec.indent)) + text;
+  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null };
+  // Keep the decompiler's own line kind: provenance keys (`L<n>:<kind>`) depend on it.
+  return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
+}
+
+function isCompilePrelude(code, cmt) {
+  const t = code || cmt;
+  if (!t) return true;
+  if (/^#\s*(?:if|ifdef|ifndef|elif|else|endif|pragma|include|define|undef)\b/.test(t)) return true;
+  if (!code && cmt) return /^(?:\/\/|\/\*)\s*hex:/.test(cmt);
+  if (/^__hexlit\d+__$/.test(code)) return true; // stand-alone block comment
+  if (/^typedef\b/.test(code) && !/\b(?:struct|union|enum)\b|[{(]/.test(code)) return true;
+  if (/^static\s+inline\b.*__HEX_UNUSED\b/.test(code) && /\}$/.test(code)) return true;
+  if (/^static\b.*\b__hex_[A-Za-z0-9_]+\b.*;$/.test(code)) return true;
+  if (/^(?:extern\s+)?[A-Za-z_][\w\s*]*\b[A-Za-z_]\w*\s*\([^{}]*\)\s*;$/.test(code) && !/=/.test(code)) return true;
+  return false;
+}
+
+function findSignature(recs) {
+  for (let i = 0; i < recs.length - 1; i++) {
+    const r = recs[i];
+    if (r.blank) continue;
+    const isSig = r.kind === 'sig' || (/^[A-Za-z_][\w\s*]*\b[A-Za-z_]\w*\s*\(.*\)$/.test(r.code) && !KEYWORDS.has(r.code.split(/[\s(]/)[0]));
+    if (!isSig) continue;
+    let j = i + 1;
+    while (j < recs.length && recs[j].blank) j++;
+    if (j < recs.length && recs[j].code === '{') return i;
+    if (r.kind === 'sig') return -1;
+  }
+  return -1;
+}
+
+function parseSignature(code) {
+  const open = code.indexOf('(');
+  const close = code.lastIndexOf(')');
+  if (open < 0 || close < open) return null;
+  const head = code.slice(0, open).trim();
+  const m = /^(.*?)([A-Za-z_][A-Za-z0-9_:~$]*)$/.exec(head);
+  if (!m) return null;
+  const params = new Map();
+  const inner = code.slice(open + 1, close).trim();
+  if (inner && inner !== 'void') {
+    for (const p of splitTop(inner, ',')) {
+      const pm = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)$/.exec(p.trim());
+      if (pm) params.set(pm[2], normType(pm[1]));
+    }
+  }
+  return { ret: normType(m[1]), name: m[2], params };
+}
+
+/** Expands `if (c) { a; b; }`, `if (c) a;` and `else { a; }` one-liners. */
+function expandOneLiners(body) {
+  const out = [];
+  for (const r of body) {
+    if (r.blank) { out.push(r); continue; }
+    const code = r.code;
+    let head = null;
+    let rest = null;
+    const km = /^(else\s+if|if|while)\s*\(/.exec(code);
+    if (km) {
+      const open = km[0].length - 1;
+      const close = matchParen(code, open);
+      if (close > 0) {
+        head = `${km[1]} (${code.slice(open + 1, close).trim()})`;
+        rest = code.slice(close + 1).trim();
+      }
+    } else if (/^else\s*\{.*\}$/.test(code)) {
+      head = 'else';
+      rest = code.slice(4).trim();
+    }
+    if (head == null || !rest) { out.push(r); continue; }
+    let inner;
+    if (rest.startsWith('{') && rest.endsWith('}')) {
+      inner = rest.slice(1, -1).trim();
+      if (/[{}]/.test(inner)) { out.push(r); continue; }
+    } else if (rest.endsWith(';') && !/[{}]/.test(rest) && !/^(?:if|while|for|do|else)\b/.test(rest)) {
+      inner = rest;
+    } else { out.push(r); continue; }
+    const stmts = splitTop(inner, ';').map((s) => s.trim()).filter(Boolean);
+    if (!stmts.length) { out.push(r); continue; }
+    out.push(makeRec(r.src, r.indent, `${head} {`, r.lits, r.cmt, { kind: 'ctrl' }));
+    for (const s of stmts) out.push(makeRec(r.src, r.indent + 1, `${s};`, r.lits, '', { kind: 'stmt' }));
+    out.push(makeRec(r.src, r.indent, '}', r.lits, '', { kind: 'ctrl', synthetic: true }));
+  }
+  return out;
+}
+
+/** Splits `T a = 0, b = 0;` declarations into one record each. */
+function splitDeclarations(body, isDeclRec) {
+  const out = [];
+  for (const r of body) {
+    if (!isDeclRec(r)) { out.push(r); continue; }
+    const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*(?:\s*\*+)?)\s+([^;]+);$/.exec(r.code);
+    if (!m || /[[{]/.test(m[2])) { out.push(r); continue; }
+    const parts = splitTop(m[2], ',').map((p) => p.trim());
+    if (parts.length < 2 || !parts.every((p) => /^[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*.+)?$/.test(p))) { out.push(r); continue; }
+    for (const p of parts) out.push(makeRec(r.src, r.indent, `${m[1]} ${p};`, r.lits, '', { kind: 'decl' }));
+  }
+  return out;
+}
+
+function parseDecl(code) {
+  const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*(?:\s*\*+)?)\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*(.+))?;$/.exec(code);
+  if (!m || KEYWORDS.has(m[1].trim()) || m[1].trim() === 'return') return null;
+  if (!isTypeName(m[1]) && !/\*$/.test(m[1].trim())) return null;
+  return { type: normType(m[1]), name: m[2], init: m[3] != null ? m[3].trim() : null };
+}
+
+/* NEON lane-wise loops emitted for vector instructions. */
+const LANE_BINOP_RE = new RegExp(String.raw`^\{ uint128 __vr = 0; for \(int __k = 0; __k < (\d+); \+\+__k\) \{ (u?int\d+_t) __a = \(\2\)\((\w+) >> \(__k \* (\d+)\)\), __b = \(\2\)\((\w+) >> \(__k \* \4\)\); __vr \|= \(uint128\)\(\2\)\(__a ([-+*&|^]) __b\) << \(__k \* \4\); \} (\w+) = __vr; \}$`);
+const LANE_REDUCE_RE = new RegExp(String.raw`^\{ (u?int\d+_t) __acc = \(\1\)(?:\(u?int\d+_t\))?(\w+); for \(int __k = 1; __k < (\d+); \+\+__k\) \{ \1 __v = \(\1\)(?:\(u?int\d+_t\))?\(\2 >> \(__k \* (\d+)\)\); __acc = \(\1\)\(__acc \+ __v\); \} (\w+) = \(uint128\)\((u?int\d+_t)\)__acc; (.*)\}$`);
+
+function rewriteNeon(code) {
+  let m = LANE_BINOP_RE.exec(code);
+  if (m) {
+    const [, lanes, lt, a, esize, b, op, d] = m;
+    const bits = Number(lanes) * Number(esize);
+    const sign = lt.startsWith('u') ? 'u' : 's';
+    return [`${d} = ${NEON_OPS.get(op)}${bits === 128 ? 'q' : ''}_${sign}${esize}(${a}, ${b});`];
+  }
+  m = LANE_REDUCE_RE.exec(code);
+  if (m) {
+    const [, ct, src, lanes, esize, d, ut, tail] = m;
+    const bits = Number(lanes) * Number(esize);
+    const sign = ct.startsWith('u') ? 'u' : 's';
+    const out = [`${d} = (uint128)(${ut})vaddv${bits === 128 ? 'q' : ''}_${sign}${esize}(${src});`];
+    for (const s of splitTop(tail, ';').map((x) => x.trim()).filter(Boolean)) {
+      out.push(`${s.replace(/\b__acc\b/g, `(${ut})${d}`)};`);
+    }
+    return out;
+  }
+  return null;
+}
+
+/* ── expression cosmetics ───────────────────────────────────────────── */
+
+const CAST_RE_SRC = `\\((${INT_TYPE_ALT})\\)`;
+
+function invertCompare(op) {
+  return { '>=': '<', '<=': '>', '>': '<=', '<': '>=', '==': '!=', '!=': '==' }[op];
+}
+
+/** `!(a >= b)` -> `a < b` for integer comparisons. */
+function simplifyNegations(code, isFloatName) {
+  let s = code;
+  for (let guard = 0; guard < 8; guard++) {
+    let changed = false;
+    for (let i = s.indexOf('!('); i >= 0; i = s.indexOf('!(', i + 1)) {
+      if (i > 0 && s[i - 1] === '!') continue;
+      const close = matchParen(s, i + 1);
+      if (close < 0) continue;
+      const inner = s.slice(i + 2, close);
+      if (/&&|\|\||\?/.test(inner)) continue;
+      const ops = [];
+      let depth = 0;
+      for (let k = 0; k < inner.length; k++) {
+        const c = inner[k];
+        if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if (depth === 0) {
+          const two = inner.slice(k, k + 2);
+          if (['>=', '<=', '==', '!='].includes(two)) { ops.push({ k, op: two }); k++; }
+          else if ((c === '<' || c === '>') && inner[k + 1] !== c && inner[k - 1] !== c) ops.push({ k, op: c });
+        }
+      }
+      if (ops.length !== 1) continue;
+      if (identsOf(inner).some(isFloatName) || /\d\.\d|\bdouble\b|\bfloat\b/.test(inner)) continue;
+      const { k, op } = ops[0];
+      const lhs = inner.slice(0, k).trim();
+      const rhs = inner.slice(k + op.length).trim();
+      const replacement = `${lhs} ${invertCompare(op)} ${rhs}`;
+      const needParen = !(s.slice(0, i).match(/(?:\(|^|&&|\|\|)\s*$/) && /^\s*(?:\)|$|&&|\|\|)/.test(s.slice(close + 1)));
+      s = s.slice(0, i) + (needParen ? `(${replacement})` : replacement) + s.slice(close + 1);
+      changed = true;
+      break;
+    }
+    if (!changed) break;
+  }
+  return s;
+}
+
+function simplifyExpr(code, ctx) {
+  let s = code;
+  s = dropRedundantParens(s);
+  // (uintptr_t)(x) / (uintptr_t)x on integer operands
+  s = s.replace(new RegExp(String.raw`\(uintptr_t\)\s*\(\s*(${ATOM_SRC})\s*\)|\(uintptr_t\)\s*(${ATOM_SRC})\b`, 'g'), (all, a, b) => {
+    const atom = a ?? b;
+    return ctx.isIntegerAtom(atom) ? atom : all;
+  });
+  // *(uint32_t *)p -> *(_DWORD *)p
+  s = s.replace(new RegExp(String.raw`\*\(\s*(${INT_TYPE_ALT})\s*\*\s*\)`, 'g'), (all, t) => `*(${INT_TYPES.get(t).mem} *)`);
+  // literal suffixes
+  s = s.replace(/\b0(?:ULL|ull|LL|ll|UL|ul|U|u)\b/g, '0');
+  if (!new RegExp(String.raw`\((?:u?int(?:8|16|32)(?:_t)?|int)\)`).test(s)) {
+    s = s.replace(/\b(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b/g, (all, v) => {
+      const n = literalValue(v);
+      return n != null && n < 0x80000000n ? v : all;
+    });
+  }
+  for (let guard = 0; guard < 8; guard++) {
+    const before = s;
+    // (T)(atom) -> (T)atom
+    s = s.replace(new RegExp(String.raw`(\((?:${INT_TYPE_ALT}|double|float|_[A-Z]+WORD|_BYTE)(?:\s*\*+)?\)\s*)\((${ATOM_SRC})\)(?!\s*\()`, 'g'), (all, pre, atom) => (isTypeName(atom) ? all : pre + atom));
+    // (T)((U)atom) -> (T)(U)atom
+    s = s.replace(new RegExp(String.raw`(\((?:${INT_TYPE_ALT})\))\((\((?:${INT_TYPE_ALT})\)${ATOM_SRC})\)`, 'g'), '$1$2');
+    s = dropRedundantParens(s);
+    // (LIT op LIT) for small non-negative results
+    s = s.replace(/\((\d+)(ULL|ull)? ([-+]) (\d+)(ULL|ull)?\)/g, (all, a, sa, op, b, sb) => {
+      const v = op === '+' ? BigInt(a) + BigInt(b) : BigInt(a) - BigInt(b);
+      if (v < 0n || v >= 0x80000000n) return all;
+      return `${v}${sa || sb ? 'ULL' : ''}`;
+    });
+    // (0x6667 & 0xFFFF) | 0x66660000 -> 0x66666667 (int-sized, unsuffixed bit operations)
+    s = s.replace(/(^|[=(,?:)]\s*|\breturn\s+)(\()?(0[xX][0-9A-Fa-f]+|\d+) ([&|^]) (0[xX][0-9A-Fa-f]+|\d+)(\))?(?![0-9A-Za-z_])(?=\s*(.?))/g, (all, pre, open, a, op, b, close, next) => {
+      if (!!open !== !!close || (!open && /\)\s*$/.test(pre))) return all;
+      // bare `a op b` must not be the left half of a tighter-binding operator
+      if (!open && !(next === '' || /[;),:?]/.test(next) || (next === '|' && op !== '|' ? true : false) || (next === '^' && op === '&') || next === op)) return all;
+      const x = BigInt(a);
+      const y = BigInt(b);
+      if (x >= 0x80000000n || y >= 0x80000000n) return all;
+      const v = op === '&' ? x & y : op === '|' ? x | y : x ^ y;
+      const hex = /^0[xX]/.test(a) || /^0[xX]/.test(b);
+      return `${pre}${hex ? '0x' + v.toString(16).toUpperCase() : String(v)}`;
+    });
+    // unsigned 64-bit operand makes a ULL suffix redundant
+    s = s.replace(new RegExp(String.raw`\b([A-Za-z_][A-Za-z0-9_]*) ([-+*&|^]) (0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b`, 'g'), (all, id, op, lit) => {
+      const t = intInfo(ctx.types.get(id));
+      return t && t.w === 64 && !t.s ? `${id} ${op} ${lit}` : all;
+    });
+    // small hex constants in comparisons read better in decimal
+    s = s.replace(/([<>]=?|[=!]=) 0[xX]([0-9A-Fa-f]{1,2})\b(?![uUlL])/g, (all, op, hex) => `${op} ${parseInt(hex, 16)}`);
+    // (A)(B)x with width(A) <= width(B) -> (A)x
+    for (let k = 0; k < 8; k++) {
+      const pair = new RegExp(String.raw`${CAST_RE_SRC}\s*${CAST_RE_SRC}`, 'g');
+      let m;
+      let hit = false;
+      while ((m = pair.exec(s)) !== null) {
+        if (INT_TYPES.get(m[1]).w <= INT_TYPES.get(m[2]).w) {
+          s = s.slice(0, m.index) + `(${m[1]})` + s.slice(m.index + m[0].length);
+          hit = true;
+          break;
+        }
+        pair.lastIndex = m.index + 1;
+      }
+      if (!hit) break;
+    }
+    // (T)0 -> 0
+    s = s.replace(new RegExp(String.raw`${CAST_RE_SRC}\s*0\b(?![xX.])`, 'g'), '0');
+    if (s === before) break;
+  }
+  // sign-bit tests
+  s = s.replace(new RegExp(String.raw`\(\((uint32_t|uint32)\)(${ATOM_SRC}) & 0x80000000u?\) (!=|==) 0`, 'g'),
+    (all, t, a, op) => `(int32_t)${a} ${op === '!=' ? '<' : '>='} 0`);
+  s = s.replace(new RegExp(String.raw`\((${ATOM_SRC}) & 0x8000000000000000(?:ULL|ull|uLL)?\) (!=|==) 0`, 'g'),
+    (all, a, op) => (ctx.widthOf(a) === 64 ? `(int64_t)${a} ${op === '!=' ? '<' : '>='} 0` : all));
+  s = simplifyNegations(s, ctx.isFloatName);
+  return s;
+}
+
+/** Statement-level cosmetics that need declared types. */
+function simplifyStatement(code, ctx) {
+  let s = code;
+  const asg = parseAssign(s);
+  if (asg && ctx.types.has(asg.lhs)) {
+    const lhsType = ctx.types.get(asg.lhs);
+    let rhs = asg.rhs;
+    // V = (typeof V)E;  ->  V = E;
+    const cm = /^\(([^()]+)\)/.exec(rhs);
+    if (cm && sameType(cm[1], lhsType) && intInfo(lhsType) && !/^u?intptr_t$/.test(cm[1].trim()) && isUnaryExpr(rhs.slice(cm[0].length)) && isIntegerValued(rhs.slice(cm[0].length), ctx)) {
+      rhs = rhs.slice(cm[0].length).trim();
+    }
+    // V = V op E;  ->  V op= E;  /  ++V
+    const opm = new RegExp(String.raw`^${asg.lhs}\s*(<<|>>|[-+*&|^])\s*(.+)$`).exec(rhs);
+    if (opm && isUnaryExpr(opm[2]) && !/[?:]/.test(opm[2]) && intInfo(lhsType)) {
+      if (opm[2].trim() === '1' && (opm[1] === '+' || opm[1] === '-')) return `${opm[1]}${opm[1]}${asg.lhs};`;
+      return `${asg.lhs} ${opm[1]}= ${opm[2].trim()};`;
+    }
+    s = `${asg.lhs} = ${rhs};`;
+  }
+  const rm = /^return\s+(.+);$/.exec(s);
+  if (rm && ctx.ret) {
+    let e = rm[1].trim();
+    const cm = /^\(([^()]+)\)/.exec(e);
+    if (cm && sameType(cm[1], ctx.ret) && intInfo(ctx.ret) && !/^u?intptr_t$/.test(cm[1].trim()) && isUnaryExpr(e.slice(cm[0].length)) && isIntegerValued(e.slice(cm[0].length), ctx)) {
+      e = e.slice(cm[0].length).trim();
+    }
+    if (e.startsWith('(') && matchParen(e, 0) === e.length - 1) e = e.slice(1, -1).trim();
+    const info = intInfo(ctx.ret);
+    if (info && info.s && info.w === 32 && LITERAL_RE.test(e)) {
+      const v = literalValue(e);
+      if (v != null && v >= 0x80000000n && v <= 0xFFFFFFFFn) e = String(v - 0x100000000n);
+    }
+    s = `return ${e};`;
+  }
+  return s;
+}
+
+/** Conservatively: is the (unary) expression an integer, never a pointer? */
+function isIntegerValued(e, ctx) {
+  const t = e.trim();
+  if (LITERAL_RE.test(t)) return true;
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) return intInfo(ctx.types.get(t)) != null;
+  const cm = /^\(([^()]+)\)/.exec(t);
+  if (cm && intInfo(cm[1]) && !/^u?intptr_t$/.test(cm[1].trim())) return true;
+  if (/^\*\s*\(\s*(?:u?int(?:8|16|32|64|128)(?:_t)?|_[A-Z]*WORD|_BYTE)\s*\*\s*\)/.test(t)) return true;
+  if (t.startsWith('(') && matchParen(t, 0) === t.length - 1) return !/&\s*[A-Za-z_]|\b[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(t.replace(/\((?:[^()]*)\)/g, (g) => (isTypeName(g.slice(1, -1)) ? '' : g)));
+  return /^v[a-z]+q?_[us]\d+\(/.test(t);
+}
+
+/* ── analysis on the body ───────────────────────────────────────────── */
+
+/**
+ * Removes `= init` from declarations whose variable is definitely assigned
+ * before every read. Structured code only (no labels, gotos or switches).
+ */
+function dropDefinitelyAssignedInits(body, decls) {
+  if (body.some((r) => !r.blank && (LABEL_RE.test(r.code) || /^goto\b|\bswitch\s*\(|^case\b|^default\s*:/.test(r.code)))) return;
+  const candidates = new Set();
+  for (const [name, d] of decls) if (d.init != null && !d.removed && LITERAL_RE.test(d.init)) candidates.add(name);
+  if (!candidates.size) return;
+  const failed = new Set();
+  // A frame is one open block. `term` means control cannot fall out of it.
+  const frame = (kind, branches = []) => ({ kind, set: new Set(), term: false, jump: false, branches });
+  const stack = [frame('root')];
+  const top = () => stack[stack.length - 1];
+  const assigned = (v) => stack.some((f) => f.term || f.set.has(v));
+  const reads = (code) => {
+    for (const id of identsOf(code)) if (candidates.has(id) && !assigned(id)) failed.add(id);
+  };
+  const outcome = (f) => (f.term ? null : f.set); // null = every variable (path never falls through)
+  const intersect = (sets) => {
+    const real = sets.filter((x) => x !== null);
+    if (!real.length) return null;
+    return new Set([...real[0]].filter((v) => real.every((x) => x.has(v))));
+  };
+  const close = (f) => {
+    const parent = top();
+    if (!parent) return false;
+    if (f.jump) parent.jump = true;
+    if (f.kind === 'else') {
+      const merged = intersect([...f.branches, outcome(f)]);
+      if (merged === null) parent.term = true;
+      else for (const v of merged) parent.set.add(v);
+    } else if (f.kind === 'do' && !f.jump) {
+      if (f.term) parent.term = true;
+      else for (const v of f.set) parent.set.add(v);
+    }
+    return true;
+  };
+  let afterBraceless = false;
+  for (const r of body) {
+    if (r.blank) continue;
+    const decl = r.kind === 'decl' || r.kind == null ? parseDecl(r.code) : null;
+    if (decl) { if (decl.init != null) reads(decl.init); continue; }
+    const code = r.code;
+    const conditional = afterBraceless;
+    afterBraceless = BRACELESS_HEAD_RE.test(code);
+    if (/^\}\s*while\s*\(/.test(code)) {
+      reads(code);
+      const f = stack.pop();
+      if (!stack.length || f.kind !== 'do' || !close(f)) return;
+      continue;
+    }
+    if (/^\}\s*else\s+if\b.*\{$/.test(code)) {
+      const f = stack.pop();
+      if (!stack.length || (f.kind !== 'if' && f.kind !== 'elseif')) return;
+      if (f.jump) top().jump = true;
+      reads(code);
+      stack.push(frame('elseif', [...f.branches, outcome(f)]));
+      continue;
+    }
+    if (/^\}\s*else\s*\{$/.test(code)) {
+      const f = stack.pop();
+      if (!stack.length || (f.kind !== 'if' && f.kind !== 'elseif')) return;
+      if (f.jump) top().jump = true;
+      stack.push(frame('else', [...f.branches, outcome(f)]));
+      continue;
+    }
+    if (code === '}') {
+      const f = stack.pop();
+      if (!stack.length || !close(f)) return;
+      continue;
+    }
+    if (/\{$/.test(code)) {
+      reads(code);
+      stack.push(frame(/^if\b/.test(code) ? 'if' : /^do\b/.test(code) ? 'do' : 'loop'));
+      continue;
+    }
+    if (/[{}]/.test(code)) { reads(code); continue; }
+    if (/^return\b/.test(code)) { reads(code); if (!conditional) top().term = true; continue; }
+    if (/^(?:break|continue)\s*;$/.test(code)) {
+      for (const f of stack) f.jump = true;
+      if (!conditional) top().term = true;
+      continue;
+    }
+    const asg = parseAssign(code);
+    if (asg) {
+      reads(asg.rhs);
+      if (!conditional && candidates.has(asg.lhs)) top().set.add(asg.lhs);
+      continue;
+    }
+    reads(code);
+  }
+  for (const name of candidates) {
+    if (failed.has(name)) continue;
+    const d = decls.get(name);
+    d.rec.code = `${d.type} ${name};`;
+    d.init = null;
+  }
+}
+
+function idaStyleCore(lines, options) {
+  // The budget counts work, not time, so the same input always gives the same view.
+  // Every rewrite below is meaning-preserving on its own, so stopping early only
+  // leaves a huge function less folded; it keeps the iPad UI responsive.
+  let work = 0;
+  const workLimit = Number.isFinite(options.workBudget) ? options.workBudget : 400000;
+  const overBudget = () => {
+    work += body.length;
+    return work > workLimit;
+  };
+  const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
+  let recs = lines.map(recFromLine);
+  const sigIdx = findSignature(recs);
+  if (sigIdx < 0) return null;
+  let open = sigIdx + 1;
+  while (recs[open]?.blank) open++;
+  let close = -1;
+  for (let i = recs.length - 1; i > open; i--) {
+    if (!recs[i].blank && recs[i].code === '}' && recs[i].indent === recs[sigIdx].indent) { close = i; break; }
+  }
+  if (close < 0) return null;
+  const sig = parseSignature(recs[sigIdx].code);
+  if (!sig) return null;
+
+  let prelude = recs.slice(0, sigIdx);
+  if (options.hideCompilePrelude !== false) {
+    prelude = prelude.filter((r) => !(r.blank || isCompilePrelude(r.code, r.cmt)));
+    if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], blank: true, code: '', cmt: '', kind: 'blank' });
+  }
+  const sigRec = recs[sigIdx];
+  const tail = recs.slice(close + 1);
+  let body = recs.slice(open + 1, close);
+  const bodyIndent = recs[sigIdx].indent + 1;
+
+  // 2. one-liners, declarations and NEON loops
+  body = expandOneLiners(expandOneLiners(body));
+  const isDeclRec = (r) => !r.blank && r.indent === bodyIndent && (r.kind === 'decl' || parseDecl(r.code) != null) && !/^return\b/.test(r.code);
+  body = splitDeclarations(body, isDeclRec);
+  const expanded = [];
+  for (const r of body) {
+    const neon = !r.blank && r.code.startsWith('{') ? rewriteNeon(r.code) : null;
+    if (!neon) { expanded.push(r); continue; }
+    neon.forEach((c, k) => expanded.push(makeRec(r.src, r.indent, c, r.lits, k === 0 ? r.cmt : '', { kind: 'stmt' })));
+  }
+  body = expanded;
+
+  // declarations
+  const decls = new Map();
+  for (const r of body) {
+    if (!isDeclRec(r)) continue;
+    const d = parseDecl(r.code);
+    if (d && !decls.has(d.name)) decls.set(d.name, { ...d, rec: r, removed: false });
+  }
+  const types = new Map([...sig.params]);
+  for (const [n, d] of decls) types.set(n, d.type);
+  const isFloatName = (n) => FLOAT_TYPES.has(types.get(n) ?? '');
+  const isLocal = (n) => decls.has(n) && !decls.get(n).removed;
+  const ctx = {
+    types,
+    ret: sig.ret,
+    isFloatName,
+    isIntegerAtom: (a) => LITERAL_RE.test(a) || intInfo(types.get(a)) != null,
+    widthOf: (a) => intInfo(types.get(a))?.w ?? null,
+  };
+  const live = () => body.filter((r) => !r.removed && !r.blank);
+  const declRecs = new Set([...decls.values()].map((d) => d.rec));
+  const stmtRecs = () => live().filter((r) => !declRecs.has(r));
+  const occurrences = (name, except = null) => {
+    let n = 0;
+    for (const r of live()) if (r !== except) n += countIdent(r.code, name);
+    return n;
+  };
+  const isWritten = (name) => live().some((r) => !declRecs.has(r) && writesAnywhere(r.code, name));
+  const removeDecl = (name) => {
+    const d = decls.get(name);
+    if (!d || d.removed) return;
+    d.removed = true;
+    d.rec.removed = true;
+  };
+
+  const inPrefix = (r) => !(r.indent !== bodyIndent || /[{}]/.test(r.code) || LABEL_RE.test(r.code) || BRACELESS_HEAD_RE.test(r.code) || /^(?:goto|return)\b/.test(r.code));
+  const addrTaken = (name) => live().some((r) => new RegExp(String.raw`&\s*${name}\b(?!\s*[&=])`).test(r.code.replace(/&&/g, '  ')));
+  const isSimpleStmt = (r) => r && !r.blank && !declRecs.has(r) && !/[{}]/.test(r.code) && !LABEL_RE.test(r.code) && !BRACELESS_HEAD_RE.test(r.code) && /;$/.test(r.code) && !/^(?:goto|break|continue|case|default)\b/.test(r.code);
+  const writesOf = (r) => {
+    const a = parseAssign(r.code) || parseCompound(r.code);
+    return a ? a.lhs : null;
+  };
+  const hasMemWrite = (code) => /^\*|^[A-Za-z_][A-Za-z0-9_]*\s*\[|->|\./.test(code) && /=(?!=)/.test(code.replace(/[<>!=]=|==/g, '  '));
+  const readsMemory = (e) => /\*\s*\(|\[|->/.test(e);
+
+  // 4. parameter register copies
+  const mergeParameterCopies = () => {
+    let changed = false;
+    for (const [name, d] of decls) {
+      if (d.removed || d.init == null || !sig.params.has(d.init)) continue;
+      const param = d.init;
+      if (!sameType(sig.params.get(param), d.type) || isWritten(param) || addrTaken(name)) continue;
+      const others = occurrences(param, d.rec);
+      // Reuse the parameter name unless the register later holds an unrelated
+      // fresh value (a literal or a call result), as IDA does for `a1 = a1->next`.
+      const keepsMeaning = stmtRecs().every((r) => {
+        if (writesOf(r) !== name) return true;
+        const a = parseAssign(r.code);
+        return !a || !(LITERAL_RE.test(a.rhs) || bareCall(a.rhs));
+      });
+      if (others === 0 && keepsMeaning) {
+        const map = new Map([[name, param]]);
+        for (const r of live()) if (r !== d.rec) r.code = replaceIdents(r.code, map);
+        removeDecl(name);
+        changed = true;
+        continue;
+      }
+      // Reads before the first write see the parameter. Structured code runs in
+      // text order until a loop or label, so walk until the first write.
+      let written = false;
+      const map = new Map([[name, param]]);
+      for (const r of stmtRecs()) {
+        if (LABEL_RE.test(r.code) || /^(?:\}\s*)?(?:do|while|for|switch)\b|^goto\b/.test(r.code)) break;
+        const a = parseAssign(r.code);
+        if (a) {
+          const next = `${a.lhs} = ${replaceIdents(a.rhs, map)};`;
+          if (next !== r.code) { r.code = next; changed = true; }
+          if (a.lhs === name) { written = r.indent === bodyIndent; break; }
+        } else if (parseCompound(r.code) || /[{}]/.test(r.code.replace(/^\}\s*|\s*\{$/g, ''))) {
+          break;
+        } else {
+          const next = replaceIdents(r.code, map);
+          if (next !== r.code) { r.code = next; changed = true; }
+        }
+      }
+      if (written) { d.init = null; d.rec.code = `${d.type} ${name};`; changed = true; }
+    }
+    return changed;
+  };
+
+  // callee-saved register save/restore pairs through stack locals
+  const foldCalleeSaved = () => {
+    let changed = false;
+    const rs = stmtRecs();
+    for (const [slot, d] of decls) {
+      if (d.removed || !/^local_sp_[0-9A-Fa-f]+$/.test(slot)) continue;
+      const uses = rs.filter((r) => countIdent(r.code, slot) > 0);
+      const saves = uses.filter((r) => { const a = parseAssign(r.code); return a && a.lhs === slot; });
+      if (saves.length !== 1) continue;
+      const reg = parseAssign(saves[0].code).rhs;
+      if (!CALLEE_SAVED_RE.test(reg) || !isLocal(reg)) continue;
+      const restores = uses.filter((r) => r !== saves[0]);
+      if (!restores.every((r) => { const a = parseAssign(r.code); return a && a.lhs === reg && a.rhs === slot; })) continue;
+      // the save must read the entry value: no earlier write to the register
+      const saveIdx = rs.indexOf(saves[0]);
+      if (saves[0].indent !== bodyIndent || rs.some((r) => LABEL_RE.test(r.code))) continue;
+      if (rs.slice(0, saveIdx).some((r) => writesAnywhere(r.code, reg))) continue;
+      // nothing may read the register after a restore before the function returns
+      const safe = restores.every((r) => {
+        for (let j = rs.indexOf(r) + 1; j < rs.length; j++) {
+          const n = rs[j];
+          if (n.indent !== r.indent) return false;
+          if (/^return\b/.test(n.code)) return countIdent(n.code, reg) === 0;
+          if (!isSimpleStmt(n) || countIdent(parseAssign(n.code)?.rhs ?? n.code, reg) > 0) return false;
+        }
+        return false;
+      });
+      if (!safe) continue;
+      saves[0].removed = true;
+      for (const r of restores) r.removed = true;
+      removeDecl(slot);
+      changed = true;
+    }
+    return changed;
+  };
+
+  /** Index just past the block opened by the header at `rs[h]` (including else chains). */
+  const skipBlock = (rs, h) => {
+    const ind = rs[h].indent;
+    let k = h + 1;
+    for (; k < rs.length; k++) {
+      const n = rs[k];
+      if (n.indent > ind) continue;
+      if (n.indent < ind) return -1;
+      if (/^\}\s*else\b.*\{$/.test(n.code)) continue;
+      if (/^\}/.test(n.code)) return k + 1;
+      return -1;
+    }
+    return -1;
+  };
+  const openerOf = (rs, c) => {
+    for (let k = c - 1; k >= 0; k--) if (rs[k].indent === rs[c].indent && /\{$/.test(rs[k].code)) return rs[k];
+    return null;
+  };
+  const mentions = (rs, from, to, name) => rs.slice(from, to).some((x) => countIdent(x.code, name) > 0);
+  /** True when the value `rs[idx]` leaves in `name` is never read afterwards. */
+  const deadAfter = (rs, idx, name, def = null) => {
+    if (!stmtRecs().some((x) => x !== rs[idx] && x !== def && countIdent(x.code, name) > 0)) return true;
+    if (rs.some((x) => LABEL_RE.test(x.code) || /^goto\b|\bswitch\b/.test(x.code))) return false;
+    let ind = rs[idx].indent;
+    let j = idx + 1;
+    while (j < rs.length) {
+      const n = rs[j];
+      if (n.indent < ind) {
+        if (n.code === '}') {
+          const op = openerOf(rs, j);
+          if (!op || !/^(?:\}\s*)?(?:else\b|if\b)/.test(op.code)) return false;
+          ind = n.indent;
+          j++;
+          continue;
+        }
+        if (/^\}\s*else\b.*\{$/.test(n.code)) {
+          const end = skipBlock(rs, j);
+          if (end < 0) return false;
+          ind = n.indent;
+          j = end;
+          continue;
+        }
+        return false;
+      }
+      if (n.indent > ind) return false;
+      if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
+      if (/\{$/.test(n.code)) {
+        const end = skipBlock(rs, j);
+        if (end < 0 || mentions(rs, j, end, name)) return false;
+        j = end;
+        continue;
+      }
+      if (!isSimpleStmt(n)) return false;
+      const a = parseAssign(n.code);
+      if (a && a.lhs === name) return countIdent(a.rhs, name) === 0;
+      if (countIdent(n.code, name) > 0) return false;
+      j++;
+    }
+    return true;
+  };
+
+  // forward substitution inside straight-line runs: `v = e; ...; use(v);`
+  const forwardSubstitute = () => {
+    let changed = false;
+    const rs = stmtRecs();
+    for (let i = 0; i < rs.length; i++) {
+      if (overBudget()) break;
+      const r = rs[i];
+      if (r.removed || !isSimpleStmt(r)) continue;
+      if (i > 0 && BRACELESS_HEAD_RE.test(rs[i - 1].code)) continue;
+      const a = parseAssign(r.code);
+      if (!a || !(isLocal(a.lhs) || sig.params.has(a.lhs)) || addrTaken(a.lhs)) continue;
+      const v = a.lhs;
+      const pure = isPureExpr(a.rhs);
+      const atom = isAtom(a.rhs);
+      if (!pure && !bareCall(a.rhs)) continue;
+      const deps = new Set(identsOf(a.rhs));
+      let j = i + 1;
+      let blocked = false;
+      for (; j < rs.length; j++) {
+        const n = rs[j];
+        if (n.removed) continue;
+        if (n.indent !== r.indent || !isSimpleStmt(n)) {
+          if (/^return\b/.test(n.code) && n.indent === r.indent) break;
+          blocked = true;
+          break;
+        }
+        if (countIdent(n.code, v) > 0) break;
+        if (!pure) { blocked = true; break; }
+        const w = writesOf(n);
+        if (w && deps.has(w)) { blocked = true; break; }
+        if (readsMemory(a.rhs) && (hasMemWrite(n.code) || !isPureExpr(n.code))) { blocked = true; break; }
+      }
+      if (blocked || j >= rs.length) continue;
+      const use = rs[j];
+      const ua = parseAssign(use.code);
+      const target = ua ? ua.rhs : (/^return\s+(.+);$/.exec(use.code)?.[1] ?? (bareCall(use.code.slice(0, -1)) ? use.code.slice(0, -1) : null));
+      if (target == null) continue;
+      const n = countIdent(target, v);
+      if (n === 0 || (n > 1 && !atom)) continue;
+      if (ua && ua.lhs !== v && !deadAfter(rs, j, v, r)) continue;
+      if (!ua && !/^return\b/.test(use.code) && !deadAfter(rs, j, v, r)) continue;
+      if (!pure && !isPureExpr(target.replace(new RegExp(String.raw`\b${v}\b`), '0'))) continue;
+      if (readsMemory(a.rhs) && !isPureExpr(target)) continue;
+      if (!pure && j !== i + 1) continue;
+      const replaced = replaceIdents(target, new Map([[v, paren(a.rhs)]]));
+      if (ua) use.code = `${ua.lhs} = ${replaced};`;
+      else if (/^return\b/.test(use.code)) use.code = `return ${replaced};`;
+      else use.code = `${replaced};`;
+      r.removed = true;
+      changed = true;
+    }
+    return changed;
+  };
+
+  // 5. folding to a fixpoint
+  for (let round = 0; round < 24; round++) {
+    if (overBudget()) break;
+    let changed = mergeParameterCopies();
+    changed = foldCalleeSaved() || changed;
+    changed = forwardSubstitute() || changed;
+    const rs = live();
+    // write-only locals
+    for (const [name, d] of decls) {
+      if (overBudget()) break;
+      if (d.removed || name === 'sp' || name.startsWith('__')) continue;
+      if (d.init != null && !isPureExpr(d.init)) continue;
+      let ok = true;
+      const writes = [];
+      for (const r of live()) {
+        if (r === d.rec) continue;
+        const c = countIdent(r.code, name);
+        if (!c) continue;
+        const a = parseAssign(r.code);
+        if (a && a.lhs === name && c === 1) { writes.push({ r, a }); continue; }
+        ok = false;
+        break;
+      }
+      if (!ok) continue;
+      for (const { r, a } of writes) {
+        const prevIdx = rs.indexOf(r) - 1;
+        if (prevIdx >= 0 && BRACELESS_HEAD_RE.test(rs[prevIdx].code)) { ok = false; break; }
+        if (!isPureExpr(a.rhs) && !bareCall(a.rhs)) { ok = false; break; }
+      }
+      if (!ok) continue;
+      for (const { r, a } of writes) {
+        if (isPureExpr(a.rhs)) r.removed = true;
+        else r.code = `${bareCall(a.rhs)};`;
+      }
+      removeDecl(name);
+      changed = true;
+    }
+    // individual dead stores: `v = e;` whose value nobody reads
+    {
+      const ss = stmtRecs();
+      for (let i = 0; i < ss.length; i++) {
+        if (overBudget()) break;
+        const r = ss[i];
+        if (r.removed || !isSimpleStmt(r)) continue;
+        if (i > 0 && BRACELESS_HEAD_RE.test(ss[i - 1].code)) continue;
+        const a = parseAssign(r.code);
+        if (!a || !isLocal(a.lhs) || addrTaken(a.lhs) || !deadAfter(ss, i, a.lhs)) continue;
+        if (isPureExpr(a.rhs)) r.removed = true;
+        else if (bareCall(a.rhs)) r.code = `${bareCall(a.rhs)};`;
+        else continue;
+        changed = true;
+      }
+    }
+    // single literal assignment that dominates every read (top level, structured code)
+    if (!stmtRecs().some((r) => LABEL_RE.test(r.code) || /^goto\b|\bswitch\b/.test(r.code))) {
+      const ss = stmtRecs();
+      for (let pi = 0; pi < ss.length; pi++) {
+        const rec = ss[pi];
+        if (rec.removed || rec.indent !== bodyIndent || !isSimpleStmt(rec)) continue;
+        if (pi > 0 && BRACELESS_HEAD_RE.test(ss[pi - 1].code)) continue;
+        const a = parseAssign(rec.code);
+        if (!a || !isLocal(a.lhs) || !LITERAL_RE.test(a.rhs)) continue;
+        const name = a.lhs;
+        if (ss.slice(0, pi).some((r) => !r.removed && countIdent(r.code, name) > 0)) continue;
+        const others = ss.slice(pi + 1).filter((r) => !r.removed && countIdent(r.code, name) > 0);
+        if (others.some((r) => writesAnywhere(r.code, name)) || addrTaken(name)) continue;
+        const map = new Map([[name, a.rhs]]);
+        for (const r of others) r.code = replaceIdents(r.code, map);
+        rec.removed = true;
+        removeDecl(name);
+        changed = true;
+      }
+    }
+    // cosmetics
+    for (const r of live()) {
+      if (declRecs.has(r)) continue;
+      const next = simplifyStatement(simplifyExpr(r.code, ctx), ctx);
+      if (next !== r.code) { r.code = next; changed = true; }
+    }
+    if (!changed) break;
+  }
+
+  // parameters only ever read through a 32-bit cast are 32-bit parameters (IDA: `int a1`)
+  for (const [param, ptype] of sig.params) {
+    const info = intInfo(ptype);
+    if (!info || info.w !== 64 || isWritten(param) || addrTaken(param)) continue;
+    let total = 0;
+    let signed = 0;
+    let unsigned = 0;
+    for (const r of live()) {
+      total += countIdent(r.code, param);
+      signed += (r.code.match(new RegExp(String.raw`\((?:int32_t|int32|int)\)\s*${param}\b`, 'g')) || []).length;
+      unsigned += (r.code.match(new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*${param}\b`, 'g')) || []).length;
+    }
+    if (!total || signed + unsigned !== total) continue;
+    const narrow = signed ? 'int32_t' : 'uint32_t';
+    const castRe = signed
+      ? new RegExp(String.raw`\((?:int32_t|int32|int)\)\s*(${param})\b`, 'g')
+      : new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*(${param})\b`, 'g');
+    for (const r of live()) r.code = dropRedundantParens(r.code.replace(castRe, '$1'));
+    sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)[^,()]*?\b${param}\s*(?=[,)])`), `$1${narrow} ${param}`);
+    sig.params.set(param, narrow);
+    types.set(param, narrow);
+  }
+
+  // drop `= 0` initializers that every path overwrites before reading
+  dropDefinitelyAssignedInits(live(), decls);
+
+  // 7. names, types and layout
+  const used = new Set();
+  for (const r of [sigRec, ...live()]) for (const id of identsOf(r.code)) used.add(id);
+  const rename = new Map();
+  let next = 1;
+  for (const [name, d] of decls) {
+    if (d.removed || !RENAMEABLE_RE.test(name) || sig.params.has(name)) continue;
+    let v;
+    do { v = `v${next++}`; } while ((used.has(v) && !decls.has(v)) || sig.params.has(v));
+    rename.set(name, v);
+    if (REGISTER_NAME_RE.test(name)) d.regComment = `// ${name}`;
+    else if (/^local_sp_([0-9A-Fa-f]+)$/.test(name)) d.regComment = `// [sp+0x${/^local_sp_([0-9A-Fa-f]+)$/.exec(name)[1].toUpperCase()}]`;
+  }
+  const typeMap = new Map([...INT_TYPES].filter(([k]) => k !== 'int' && k !== 'size_t').map(([k, v]) => [k, v.ida]));
+  const finish = (code) => replaceIdents(replaceIdents(code, rename), typeMap);
+  for (const r of live()) r.code = finish(r.code);
+  for (const [, d] of decls) if (!d.removed && d.regComment && !d.rec.cmt) d.rec.cmt = d.regComment;
+  sigRec.code = replaceIdents(sigRec.code, typeMap);
+
+  let out = live();
+  // a trailing `return;` in a void function is implicit
+  if (out.length && out[out.length - 1].code === 'return;' && out[out.length - 1].indent === bodyIndent) {
+    out[out.length - 1].removed = true;
+    out = out.filter((r) => !r.removed);
+  }
+  // brace-less single statements
+  for (let guard = 0; guard < 4; guard++) {
+    let changed = false;
+    for (let i = 0; i + 2 < out.length; i++) {
+      const h = out[i];
+      const s = out[i + 1];
+      const c = out[i + 2];
+      if (!/^(?:\}\s*)?(?:(?:else\s+)?if\s*\(.*\)|else|while\s*\(.*\))\s*\{$/.test(h.code)) continue;
+      if (s.indent !== h.indent + 1 || c.indent !== h.indent) continue;
+      if (/[{}]/.test(s.code) || LABEL_RE.test(s.code) || BRACELESS_HEAD_RE.test(s.code) || !/;$/.test(s.code) || s.kind === 'decl') continue;
+      if (!/^\}(?:\s*else\b.*\{)?$/.test(c.code)) continue;
+      if (h.cmt && c.code === '}' && c.cmt) continue;
+      h.code = h.code.replace(/\s*\{$/, '');
+      if (c.code === '}') c.removed = true;
+      else c.code = c.code.replace(/^\}\s*/, '');
+      changed = true;
+    }
+    out = out.filter((r) => !r.removed);
+    if (!changed) break;
+  }
+  // `if ( cond )`
+  for (const r of out) {
+    const km = /^((?:\}\s*)?(?:else\s+if|if|while|for|switch))\s*\(/.exec(r.code);
+    if (!km) continue;
+    const o = km[0].length - 1;
+    const cl = matchParen(r.code, o);
+    if (cl < 0) continue;
+    r.code = `${km[1]} ( ${r.code.slice(o + 1, cl).trim()} )${r.code.slice(cl + 1)}`;
+  }
+  // IDA puts block braces on their own lines
+  if (options.allmanBraces !== false) {
+    const laid = [];
+    for (const r of out) {
+      const clone = (code) => ({ ...r, code, cmt: '' });
+      let code = r.code;
+      if (/^\}\s*(?:else\b|while\b)/.test(code)) {
+        laid.push({ ...clone('}'), synthetic: true });
+        code = code.replace(/^\}\s*/, '');
+      }
+      if (/^(?:(?:else\s+)?if|while|for|switch)\s*\(.*\)\s*\{$|^(?:else|do)\s*\{$/.test(code)) {
+        laid.push({ ...r, code: code.replace(/\s*\{$/, '') });
+        laid.push({ ...clone('{'), synthetic: true });
+        continue;
+      }
+      laid.push(code === r.code ? r : { ...r, code });
+    }
+    out = laid;
+  }
+  // blank line after the declarations
+  let lastDecl = -1;
+  for (let i = 0; i < out.length; i++) {
+    if (declRecs.has(out[i])) lastDecl = i;
+    else break;
+  }
+  if (lastDecl >= 0 && lastDecl + 1 < out.length) {
+    out.splice(lastDecl + 1, 0, { src: null, indent: bodyIndent, code: '', lits: [], cmt: '', kind: 'blank', blank: true });
+  }
+
+  const all = [...prelude, sigRec, recs[open], ...out, recs[close], ...tail];
+  return all.map((r) => recToLine(r, usesObjects));
+}
+
+/**
+ * Applies the IDA-style presentation to decompiler lines (objects or strings).
+ * Returns the input unchanged when the function shape is not recognised.
+ */
+export function idaStyleLines(lines, options = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
+  try {
+    const out = idaStyleCore(lines, options);
+    if (!out) return { lines: lines.slice(), applied: false };
+    return { lines: out, applied: true };
+  } catch {
+    return { lines: lines.slice(), applied: false };
+  }
+}
+
+export function idaStyleText(pseudoC, options = {}) {
+  const { lines, applied } = idaStyleLines(String(pseudoC ?? '').split('\n'), options);
+  return { code: lines.join('\n'), applied };
+}

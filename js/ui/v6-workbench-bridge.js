@@ -516,6 +516,7 @@ export class V6Workbench {
       foldCalleeSavedSpills: safeOpts.foldCalleeSavedSpills ?? cleanViewHints.foldCalleeSavedSpills ?? hints.foldCalleeSavedSpills ?? true,
       refineAppleSwift: safeOpts.refineAppleSwift ?? cleanViewHints.refineAppleSwift ?? hints.refineAppleSwift ?? true,
       collapseDuplicateAsm: safeOpts.collapseDuplicateAsm ?? cleanViewHints.collapseDuplicateAsm ?? hints.collapseDuplicateAsm ?? true,
+      idaStyle: safeOpts.idaStyle ?? cleanViewHints.idaStyle ?? hints.idaStyle ?? true,
       ...safeOpts,
     };
     return formatCleanViewText(pseudoC, mergedOpts);

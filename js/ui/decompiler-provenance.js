@@ -2,6 +2,7 @@ import { validateRenderProvenance, renderRecordWitnesses } from '../decompiler/p
 import { addrHex, parseAddress } from '../format.js';
 import { decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
+import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { h, uiButton } from './primitives.js';
 
 const EMPTY = Object.freeze([]);
@@ -731,9 +732,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
       hideTypedefPrelude: false,
       elideDeadSpills: true,
       refineAppleSwift: true,
+      idaStyle: options.idaStyle !== false,
+      hideCompilePrelude: false,
     });
     const cleanLines = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
     let cleanViewOn = options.cleanView !== false;
+    // The line-by-line view reads best with a short note per line; follow the
+    // view until the reader decides for themselves.
+    let notesOn = options.lineNotes ?? !cleanViewOn;
+    let notesTouched = options.lineNotes != null;
 
     const prelude = preludeLength(rawLines);
     if (prelude > 0) {
@@ -752,10 +759,35 @@ export function createDecompilerProvenanceView(query, options = {}) {
       onClick: () => {
         cleanViewOn = !cleanViewOn;
         cleanToggle.setAttribute('aria-pressed', String(cleanViewOn));
+        if (!notesTouched) {
+          notesOn = !cleanViewOn;
+          notesToggle.setAttribute('aria-pressed', String(notesOn));
+        }
         renderActiveLines();
       },
     });
     addViewToggle(cleanToggle);
+    const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
+      cls: 'ui-secondary-action',
+      pressed: notesOn,
+      onClick: () => {
+        notesOn = !notesOn;
+        notesTouched = true;
+        notesToggle.setAttribute('aria-pressed', String(notesOn));
+        renderActiveLines();
+      },
+    });
+    addViewToggle(notesToggle);
+    const noteCache = new Map();
+    const noteFor = (line) => {
+      if (line.kind === 'blank' || line.kind === 'sig') return null;
+      const key = String(line.text ?? '');
+      if (!noteCache.has(key)) {
+        const n = explainDecompiledLine(key);
+        noteCache.set(key, n ? text(n.ja, n.en) : null);
+      }
+      return noteCache.get(key);
+    };
 
     const fnComment = typeof options.functionComment === 'string' ? options.functionComment.trim() : '';
     const makeCommentRow = () => {
@@ -812,6 +844,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
             ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onBookmarkAddress(address); }
             : null,
         });
+        if (notesOn && index >= activePrelude) {
+          const lineNote = noteFor(line);
+          if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+        }
         if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
         const entity = query.value.renderProvenance?.entities?.[`L${origIdx}:${line.kind ?? 'null'}`];
         if (navigation.available && entity?.role === 'semantic') {
