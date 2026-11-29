@@ -135,6 +135,7 @@ export function decodeImmMem(w) {
 export function decodeRegOffsetLoad(w) {
   w = w >>> 0;
   if (((w & 0x3B200C00) >>> 0) !== 0x38200800) return null;
+  if (((w >>> 14) & 1) === 0) return null;
   if ((w & 0x04000000) !== 0) return null;
   const size = (w >>> 30) & 3;
   const opc = (w >>> 22) & 3;
@@ -296,10 +297,19 @@ export function classifyInsn(w) {
   if (mem) return mem.isStore ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   if (decodeRegOffsetLoad(w)) return INSN_CLASS.LOAD;
   if (((w & 0x3B200C00) >>> 0) === 0x38200800) {
+    if (((w >>> 14) & 1) === 0) return INSN_CLASS.OTHER;
+    const size = (w >>> 30) & 3;
     const v = (w >>> 26) & 1;
     const opc = (w >>> 22) & 3;
-    const isStore = v ? ((opc & 1) === 0) : (opc === 0);
-    return isStore ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+    if (v === 0) {
+      if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) {
+        return INSN_CLASS.OTHER;
+      }
+      return opc === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+    }
+    const scale = size | ((opc & 2) ? 4 : 0);
+    if (scale > 4) return INSN_CLASS.OTHER;
+    return (opc & 1) === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
   if (((w & 0x3B200400) >>> 0) === 0x38000400) {
     const v = (w >>> 26) & 1;

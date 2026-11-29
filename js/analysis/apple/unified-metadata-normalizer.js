@@ -43,7 +43,9 @@ function normalizeNonEmptyString(value) {
   if (typeof value !== 'string') return null;
   const len = value.length;
   if (len === 0) return null;
-  if (value.charCodeAt(0) > 32 && value.charCodeAt(len - 1) > 32) return value;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first > 32 && first < 127 && last > 32 && last < 127) return value;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
@@ -829,10 +831,17 @@ export function normalizeUnifiedMetadata(opts = {}) {
         if (!incompleteBacking) incompleteBacking = new Set();
         incompleteBacking.add(va);
       };
+      const hasNonEmptySharedOwner = (owners) => {
+        if (!Array.isArray(owners)) return false;
+        for (let i = 0; i < owners.length; i++) {
+          if (normalizeNonEmptyString(owners[i]) !== null) return true;
+        }
+        return false;
+      };
       cxxRtti.byFunction._forEachPrimaryDetailed((fnVa, primaryOwner, _rttiVa, slotIndex, isShared, sharedOwners, isVtableRef) => {
         if (!primaryOwner) {
           markIncomplete(fnVa);
-          if (Array.isArray(sharedOwners) && sharedOwners.length > 0) {
+          if (hasNonEmptySharedOwner(sharedOwners)) {
             backingActiveCount++;
           }
           return;
@@ -842,7 +851,7 @@ export function normalizeUnifiedMetadata(opts = {}) {
           const primaryName = normalizeNonEmptyString(primaryOwner);
           if (!primaryName) {
             markIncomplete(fnVa);
-            if (Array.isArray(sharedOwners) && sharedOwners.length > 0) {
+            if (hasNonEmptySharedOwner(sharedOwners)) {
               backingActiveCount++;
             }
             return;

@@ -576,6 +576,7 @@ let cachedSource = null;
 let lastInitError = null;
 let initPromise = null;
 let bulkMemorySupported = null;
+let initGeneration = 0;
 
 function resolveWasmBytes() {
   const injected = readInjectedWasmBytes();
@@ -661,6 +662,7 @@ export async function initHexEngineWasmAsync(opts = null) {
   if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
   if (initPromise) return initPromise;
 
+  const gen = initGeneration;
   initPromise = (async () => {
     try {
       let mod = cachedModule || readInjectedWasmModule();
@@ -672,26 +674,35 @@ export async function initHexEngineWasmAsync(opts = null) {
         const bytes = resolveWasmBytes();
         if (!bytes) return null;
         mod = await WebAssembly.compile(bytes);
+        if (gen !== initGeneration) return null;
+        if (cachedExports !== null) return cachedExports;
         cachedModule = mod;
       }
       const inst = await WebAssembly.instantiate(mod, {});
+      if (gen !== initGeneration) return null;
+      if (cachedExports !== null) return cachedExports;
       cachedExports = finalizeExports(inst);
       cachedBytes = null;
       cachedInitFailed = false;
       lastInitError = null;
       return cachedExports;
     } catch (err) {
-      cachedInitFailed = true;
-      lastInitError = formatInitError(err);
+      if (gen === initGeneration) {
+        cachedInitFailed = true;
+        lastInitError = formatInitError(err);
+      }
       return null;
     } finally {
-      initPromise = null;
+      if (gen === initGeneration) {
+        initPromise = null;
+      }
     }
   })();
   return initPromise;
 }
 
 export function resetHexEngineForTest() {
+  initGeneration += 1;
   cachedBytes = null;
   cachedModule = null;
   cachedExports = null;
