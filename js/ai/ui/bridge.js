@@ -125,9 +125,9 @@ export function createAiEngine(app, options = {}) {
     },
     cancel() { if (core && typeof core.cancel === 'function') core.cancel(); },
     async createAgentJob(input = {}) {
+      const key = canonicalConversationId(input.conversationId);
       const engine = await runtime();
       if (!engine || typeof engine.createJob !== 'function') throw new Error('AI core unavailable.');
-      const key = canonicalConversationId(input.conversationId);
       return engine.createJob({ ...input, conversationId: key, sessionId: input.sessionId || (key ? sessions.get(key) : defaultSessionId) || null });
     },
     async runAgentJobSlice(jobOrId, options = {}) {

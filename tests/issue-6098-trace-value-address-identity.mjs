@@ -233,7 +233,7 @@ try {
   // A valid but unmatched address uses the normal overview fallback. This is
   // distinct from the null/omitted no-op while still leaving the runner safe.
   await run({ kind: 'trace-value', target: '0xdead' });
-  assert.deepEqual(navigations, ['/function/0xdead/overview'],
+  assert.deepEqual(navigations, ['/function/57005/overview'],
     'a valid unmatched address must use the overview fallback');
   assert.equal(valueFlowSheets().length, 6,
     'a valid unmatched address must not open a Value flow sheet');
@@ -242,8 +242,8 @@ try {
   // exception. There is intentionally no catch around run(): valid routing
   // above must fail the test if the DOM path throws.
   await run({ kind: 'trace-value', address: 'not-an-address', target: '0x1000' });
-  assert.deepEqual(navigations, ['/function/0xdead/overview', '/function/not-an-address/overview'],
-    'invalid address must keep the existing overview fallback');
+  assert.deepEqual(navigations, ['/function/57005/overview'],
+    'invalid address must not navigate to an invalid overview route');
   assert.equal(valueFlowSheets().length, 6,
     'invalid address must not open a Value flow sheet');
 } finally {

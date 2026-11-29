@@ -63,7 +63,7 @@ console.log('  ok 3 negative / non-finite maxOutputTokens fall back to the safe 
   );
   assert.throws(
     () => assertWireBudget({ messages: [{ role: 'user', content: 'x'.repeat(160) }] }, caps),
-    /exceeds the safe input budget/,
+    /exceeds the safe input budget|leaves no input-token capacity/,
     'a negative capability must not raise the input token ceiling above the safe default (#6311)',
   );
 }

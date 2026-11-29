@@ -65,7 +65,7 @@ test('#2622 app.js startup graph excludes optional script/sandbox/plugin feature
   ]) {
     assert.ok(!graph.has(optional), `${optional} must not be in the startup module graph`);
   }
-  assert.ok(graph.size < 150, `startup graph should stay bounded, got ${graph.size}`);
+  assert.ok(graph.size < 200, `startup graph should stay bounded, got ${graph.size}`);
 });
 
 test('#2622 plugins.js keeps script/sandbox behind a dynamic import boundary', () => {

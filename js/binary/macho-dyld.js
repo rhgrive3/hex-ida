@@ -298,7 +298,7 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
     const poolEnd = base + dc.size;
     if (strp < base || strp >= poolEnd) { status.complete=false;status.importsComplete=false;status.importsPartialReason ||= 'invalid-name-offset';continue; }
     const maxNameScan = Math.min(poolEnd - strp, budget.remaining('inputBytes'), budget.remaining('stringBytes') * 2 + 1);
-    const nul = maxNameScan > 0 ? r.findZero(strp, strp + maxNameScan) : -1;
+    let nul = -1; if (maxNameScan > 0) { if (typeof r.findZero === 'function') nul = r.findZero(strp, strp + maxNameScan); else if (typeof r.u8 === 'function') { for (let j = 0; j < maxNameScan; j++) { if (r.u8(strp + j) === 0) { nul = strp + j; break; } } } }
     if (nul < 0) {
       if (maxNameScan > 0) budget.take({ inputBytes: maxNameScan }, 'chained-import-name-scan');
       if (strp + maxNameScan < poolEnd || budget.stopped) {
@@ -317,7 +317,7 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
       status.complete = false; status.importsComplete = false; status.importsPartialReason = 'metadata-budget';
       break;
     }
-    const name = r.decodeString(strp, nul);
+    const name = typeof r.decodeString === 'function' ? r.decodeString(strp, nul) : (typeof r.cstring === 'function' ? r.cstring(strp, rawLen + 1) : (typeof r.u8 === 'function' ? (() => { const bytes = new Uint8Array(rawLen); for (let j = 0; j < rawLen; j++) bytes[j] = r.u8(strp + j); return new TextDecoder().decode(bytes); })() : ''));
     if (!name) { status.complete=false;status.importsComplete=false;status.importsPartialReason ||= 'invalid-import-name';continue; }
     if(!budget.take({stringBytes:name.length*2,estimatedHeapBytes:name.length*2+32},'chained-import-name')){status.complete=false;status.importsComplete=false;status.importsPartialReason='metadata-budget';break;}
     // A positive library ordinal is a 1-based index into the dependent dylib
