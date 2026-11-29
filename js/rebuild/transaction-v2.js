@@ -655,7 +655,7 @@ export function createRebuildTransaction(input = {}) {
       address: operation.address == null ? null : String(operation.address),
       provenance: clone(operation.provenance || { source: 'local-patch' }),
     };
-  }).sort((a, b) => BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : a.id.localeCompare(b.id));
+  }).sort((a, b) => BigInt(a.offset) < BigInt(b.offset) ? -1 : BigInt(a.offset) > BigInt(b.offset) ? 1 : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   for (let index = 1; index < operations.length; index++) {
     const previous = operations[index - 1];

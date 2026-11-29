@@ -83,7 +83,7 @@ function validateUsercallLocation(locRaw) {
     const okHi = VALID_ARM64_REG_RE.test(hi) || VALID_X64_REG_RE.test(hi);
     const okLo = VALID_ARM64_REG_RE.test(lo) || VALID_X64_REG_RE.test(lo);
     if (!okHi || !okLo) return { ok: false, error: `Unknown register in pair: ${loc}` };
-    return { ok: true, kind: 'pair', loc };
+    return { ok: true, kind: 'pair', loc, regs: [hi.toLowerCase(), lo.toLowerCase()] };
   }
   if (VALID_ARM64_REG_RE.test(loc) || VALID_X64_REG_RE.test(loc)) {
     return { ok: true, kind: 'reg', loc };
@@ -261,10 +261,14 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
         }
         const cleanedArg = arg.replace(/@LOC_(\d+)/g, (_m, idx) => {
           const info = abiLocations[Number(idx)];
-          if (info?.ok && info.kind === 'reg') {
-            const key = info.loc.toLowerCase();
-            if (seenRegs.has(key)) errors.push(`Duplicate ABI register: ${info.loc}`);
-            seenRegs.add(key);
+          if (info?.ok && (info.kind === 'reg' || info.kind === 'pair')) {
+            const regs = info.kind === 'pair' && Array.isArray(info.regs)
+              ? info.regs
+              : [info.loc.toLowerCase()];
+            for (const key of regs) {
+              if (seenRegs.has(key)) errors.push(`Duplicate ABI register: ${key}`);
+              seenRegs.add(key);
+            }
           }
           return '';
         }).trim();
@@ -545,17 +549,23 @@ export function createTypeEditPopoverController(options = {}) {
     const tx = undoStack.pop();
     redoStack.push(tx);
 
-    const nextTarget = state.target && state.target.ref === tx.target.ref
+    const sameTarget = Boolean(
+      state.target
+      && state.target.kind === tx.target.kind
+      && state.target.ref === tx.target.ref
+      && state.target.va === tx.target.va,
+    );
+    const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.beforeType, pinned: tx.beforePinned }
       : state.target;
 
     state = {
       ...state,
       target: nextTarget,
-      draftText: nextTarget ? nextTarget.currentType : state.draftText,
-      pinned: nextTarget ? nextTarget.pinned : state.pinned,
-      validation: nextTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
-      diffPreview: nextTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : null,
+      draftText: sameTarget ? nextTarget.currentType : state.draftText,
+      pinned: sameTarget ? nextTarget.pinned : state.pinned,
+      validation: sameTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
+      diffPreview: sameTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : state.diffPreview,
       revision: state.revision + 1,
     };
 
@@ -570,23 +580,46 @@ export function createTypeEditPopoverController(options = {}) {
     const tx = redoStack.pop();
     undoStack.push(tx);
 
-    const nextTarget = state.target && state.target.ref === tx.target.ref
+    const sameTarget = Boolean(
+      state.target
+      && state.target.kind === tx.target.kind
+      && state.target.ref === tx.target.ref
+      && state.target.va === tx.target.va,
+    );
+    const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.afterType, pinned: tx.afterPinned }
       : state.target;
 
     state = {
       ...state,
       target: nextTarget,
-      draftText: nextTarget ? nextTarget.currentType : state.draftText,
-      pinned: nextTarget ? nextTarget.pinned : state.pinned,
-      validation: nextTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
-      diffPreview: nextTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : null,
+      draftText: sameTarget ? nextTarget.currentType : state.draftText,
+      pinned: sameTarget ? nextTarget.pinned : state.pinned,
+      validation: sameTarget ? validateCTypeSyntax(nextTarget.currentType, nextTarget.kind) : state.validation,
+      diffPreview: sameTarget ? computeDiffPreview(nextTarget, nextTarget.currentType, nextTarget.pinned) : state.diffPreview,
       revision: state.revision + 1,
     };
 
     if (onRedo) onRedo(tx);
     emit();
     return { ok: true, transaction: tx };
+  }
+
+  function reset() {
+    abortInFlight('reset');
+    undoStack.length = 0;
+    redoStack.length = 0;
+    state = {
+      open: false,
+      target: null,
+      draftText: '',
+      pinned: false,
+      validation: { valid: true, normalized: '', errors: [] },
+      diffPreview: null,
+      revision: state.revision + 1,
+    };
+    emit();
+    return getState();
   }
 
   /**
@@ -596,7 +629,7 @@ export function createTypeEditPopoverController(options = {}) {
    * - `Ctrl/Cmd+Z` undoes; `Ctrl/Cmd+Shift+Z` or `Ctrl+Y` redoes.
    */
   function handleKeyDown(event, tokenTarget = null) {
-    if (!event) return false;
+    if (!event || event.isComposing || event.keyCode === 229) return false;
     const key = String(event.key ?? '');
     const mod = Boolean(event.ctrlKey || event.metaKey);
 
@@ -641,6 +674,7 @@ export function createTypeEditPopoverController(options = {}) {
     commit,
     undo,
     redo,
+    reset,
     handleKeyDown,
     setActiveAbortController,
     getState,
@@ -698,13 +732,30 @@ export function renderTypeEditPopover(controller, options = {}) {
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
   let destroyed = false;
+  let closedNotified = false;
+  let wasOpen = Boolean(controller.getState().open);
   let destroy = () => {};
+  const notifyClosed = () => {
+    if (closedNotified) return;
+    closedNotified = true;
+    destroy();
+    if (typeof options.onClose === 'function') options.onClose();
+  };
   closeBtn.addEventListener('click', () => {
     if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
     pendingDraft = null;
     controller.close();
-    destroy();
-    if (typeof options.onClose === 'function') options.onClose();
+    notifyClosed();
+  }, { signal });
+  root.addEventListener('keydown', (ev) => {
+    if (ev?.isComposing || ev?.keyCode === 229) return;
+    if (ev?.key === 'Escape' && !ev.defaultPrevented) {
+      if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
+      pendingDraft = null;
+      ev.preventDefault?.();
+      controller.close();
+      notifyClosed();
+    }
   }, { signal });
   header.appendChild(titleEl);
   header.appendChild(targetBadge);
@@ -795,7 +846,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     } else {
       targetBadge.textContent = '';
     }
-    input.value = snap.draftText;
+    if (input.value !== snap.draftText) input.value = snap.draftText;
     pinCheckbox.checked = snap.pinned;
     if (snap.validation.valid) {
       statusEl.className = 'hex-validation-status is-valid';
@@ -812,6 +863,12 @@ export function renderTypeEditPopover(controller, options = {}) {
     undoBtn.disabled = !snap.canUndo;
     redoBtn.disabled = !snap.canRedo;
     applyBtn.disabled = !snap.validation.valid;
+    if (wasOpen && !snap.open) {
+      wasOpen = false;
+      notifyClosed();
+    } else {
+      wasOpen = Boolean(snap.open);
+    }
   }
 
   sync(controller.getState());

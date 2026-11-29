@@ -103,7 +103,7 @@ export function summarizeCoverage(records, { integrationState = null } = {}) {
     integrationState: effectiveIntegration,
     total: records.length,
     counts: Object.freeze(counts),
-    byFamily: Object.freeze(Object.fromEntries([...byFamily.entries()].sort(([a], [b]) => a.localeCompare(b)))),
+    byFamily: Object.freeze(Object.fromEntries([...byFamily.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))),
     notIntegrated,
     percentagePolicy: 'not-emitted; unknown and unsupported are always reported as explicit counts',
   });

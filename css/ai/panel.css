@@ -23,6 +23,7 @@
   box-shadow: var(--ui-shadow);
   animation: ai-panel-in 180ms ease;
 }
+.ai-panel[hidden] { display: none; }
 
 @keyframes ai-panel-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
@@ -216,7 +217,7 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
   border: 1px solid var(--ui-accent);
   border-radius: var(--ui-radius-md);
   background: var(--ui-accent);
-  color: #fff;
+  color: var(--ui-surface);
   font-size: 17px;
   cursor: pointer;
 }
@@ -267,7 +268,7 @@ html.ai-docked .ai-launcher { right: calc(var(--ai-panel-width) + var(--ui-space
   color: var(--ui-text);
   cursor: pointer;
 }
-.ai-dialog-confirm { border-color: var(--ui-accent); background: var(--ui-accent); color: #fff; }
+.ai-dialog-confirm { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); }
 .ai-dialog-confirm.danger { border-color: var(--ui-danger); background: var(--ui-danger); }
 
 /* Fingers, not cursors: nothing in the header may be a 28px target. */

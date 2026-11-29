@@ -752,6 +752,14 @@ export function annotateGlossaryTerms(text, { maxInputLength = DEFAULT_MAX_INPUT
     const matchText = match[0];
     const start = match.index ?? 0;
     if (!matchText) continue;
+    if (
+      start + matchText.length === scanText.length
+      && remainder.length > 0
+      && ASCII_WORD_END_RE.test(matchText)
+      && ASCII_WORD_START_RE.test(remainder)
+    ) {
+      continue;
+    }
 
     if (start > cursor) {
       pushSegment(segments, scanText.slice(cursor, start), null);

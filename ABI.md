@@ -1,11 +1,12 @@
 # hex-ida Unified C++/WASM Engine C ABI Specification
 
 - **ABI Version**: `HEX_ENGINE_ABI_VERSION = 0x00010000` (`hex_engine_version()`, `cpp/src/engine_runtime.hpp`)
-- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **1,129,165 bytes**, **61 freestanding C++20 units** (58 core/target/analysis units + 3 demangler units), **214 exports** [1 linear memory + 213 functions], **0 external imports**, **9.3125 MiB [149 pages]** initial linear memory, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
+- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **1,247,993 bytes**, **64 freestanding C++20 units** (61 core/target/analysis units + 3 demangler units), **221 exports** [1 linear memory + 220 functions], **0 external imports**, **9.0625 MiB [145 pages]** initial linear memory, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
 - **Host Boundary**: `js/ui/`, `js/ai/`, `js/auth/`, `js/userscript/` MUST access WASM exclusively through `js/core/hex-engine-bridge.js`. `js/core/hex-engine-wasm.js` is a bridge-internal implementation detail and MUST NOT be imported directly from Host layers (enforced by `tests/performance/wave6-release-gates.test.mjs`).
 
-## 1. Error Codes (`HexStatus`, `int32_t`)
+## 1. Error Codes & Decompiler Loss Flags (`cpp/include/hex_abi.hpp`)
 
+### Error Codes (`HexStatus`, `int32_t`)
 - `0` (`HEX_OK`): Success
 - `1` (`HEX_ERR_INVALID_ARG`): Invalid pointer, size, or argument
 - `2` (`HEX_ERR_OOM`): Fixed arena capacity exhausted (fail-closed)
@@ -13,15 +14,24 @@
 - `4` (`HEX_ERR_UNSUPPORTED`): Unsupported architecture, instruction, or parity gate fallback
 - `5` (`HEX_ERR_INTERNAL`): Internal invariant or unexpected state error (fail-closed)
 
+### Decompiler Loss Flags (`uint32_t`, returned by `hex_engine_decompile_get_loss_flags()`)
+- `0u` (`HEX_DECOMP_LOSS_NONE`): No semantic loss recorded
+- `1u << 0` (`HEX_DECOMP_LOSS_UNRESOLVED_INDIRECT_BRANCH`): Unresolved indirect branch encountered
+- `1u << 1` (`HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS`): Call site with unknown argument arity/types
+- `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`): Tail call could not be preserved
+- `1u << 3` (`HEX_DECOMP_LOSS_UNSUPPORTED_INSN`): Unsupported instruction encountered during lifting
+- `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site encountered
+
 ## 2. Exported C ABI Surface (`HEX_WASM_EXPORT`)
 
-### Unified Runtime & Runtime Profile (`cpp/src/engine_runtime.hpp`, `cpp/include/hex_runtime_profile.hpp`)
+### Unified Runtime & Runtime Profile (`cpp/src/engine_runtime.hpp`, `cpp/src/engine_runtime.cpp`, `cpp/include/hex_runtime_profile.hpp`)
 - `hex_engine_init() -> HexStatus`
 - `hex_engine_version() -> uint32_t` (`0x00010000`)
 - `hex_engine_scratch_alloc(uint32_t bytes) -> void*`
 - `hex_engine_scratch_reset() -> void`
 - `hex_engine_decompile_arm64(const uint32_t* words, uint32_t word_count, uint64_t base_addr, const char* func_name_utf8, uint32_t func_name_len, uint32_t emit_flags) -> HexStatus`
-- `hex_engine_decompile_get_text_ptr`, `hex_engine_decompile_get_text_len`, `hex_engine_decompile_get_linemap_ptr`, `hex_engine_decompile_get_linemap_count`
+- `hex_engine_decompile_get_text_ptr`, `hex_engine_decompile_get_text_len`, `hex_engine_decompile_get_linemap_ptr`, `hex_engine_decompile_get_linemap_count`, `hex_engine_decompile_get_loss_flags`
+- `hex_engine_decompile_set_rodata_slice`, `hex_engine_decompile_clear_rodata_slice`
 - `hex_set_runtime_profile`, `hex_get_runtime_profile`, `hex_get_runtime_limits`
 
 ### Core: Identity, Byte Search & SHA-256 (`cpp/src/core/`)
@@ -50,7 +60,7 @@
 - Region Decompiler / Stack Web / Asm Island / Typed Emit: `hex_region_extract`, `hex_stack_web_split`, `hex_asm_island_classify`, `hex_asm_island_register`, `hex_typed_emit_format`
 
 ### Analysis, Metadata, Type System (TIL), Signatures (HEX-SIG) & 4-ABI Demangler (`cpp/src/analysis/`)
-- Scanners & Metrics: `hex_scan_arm64_rmw_fields`, `hex_scan_x86_64_rmw_fields`, `hex_scan_vtables`, `hex_scan_vtables_ext`, `hex_scan_arm64_jumptables`, `hex_infer_arm64_abi`, `hex_scan_const_tables`, `hex_bitfield_struct_scan`, `hex_sparse_switch_detect`, `hex_lsda_parse`, `hex_scan_objc_ptr_list`, `hex_scan_swift5_rel32_list`, `hex_scan_swift5_fieldmd`
+- Scanners & Metrics: `hex_scan_arm64_rmw_fields`, `hex_scan_x86_64_rmw_fields`, `hex_scan_vtables`, `hex_scan_vtables_ext`, `hex_scan_arm64_vtable_refs`, `hex_arm64_program_scan_init`, `hex_arm64_program_scan_add_func_starts`, `hex_arm64_program_scan_chunk`, `hex_scan_arm64_jumptables`, `hex_infer_arm64_abi`, `hex_scan_const_tables`, `hex_bitfield_struct_scan`, `hex_sparse_switch_detect`, `hex_lsda_parse`, `hex_scan_objc_ptr_list`, `hex_scan_swift5_rel32_list`, `hex_scan_swift5_fieldmd`
 - Fingerprinting, Callgraph & Classification: `hex_fingerprint_arm64_func`, `hex_simhash_hamming64`, `hex_match_fingerprints`, `hex_callgraph_scratch_bytes`, `hex_analyze_callgraph`, `hex_analyze_callgraph_scc_order`, `hex_propagate_sig_window`, `hex_sig_prop_run`, `hex_classify_arm64_behavior`, `hex_classify_x86_64_behavior`
 - Type Arena & TIL Engine: `hex_type_arena_init`, `hex_type_arena_slot_cap`, `hex_type_arena_slot_used`, `hex_type_arena_slot_info`, `hex_type_arena_slot_ptr`, `hex_type_arena_alloc_slot`, `hex_type_arena_bump_alloc`, `hex_type_arena_reset_slot`, `hex_type_arena_reset_volatile`, `hex_type_arena_reset_all`, `hex_til_mount`, `hex_til_load`, `hex_til_mount_pack`, `hex_til_unmount_pack`, `hex_til_purge_packs`, `hex_til_lookup_symbol`, `hex_til_lookup`, `hex_til_lookup_selector`, `hex_til_lookup_type`, `hex_til_get_type`, `hex_til_get_type_name`, `hex_til_stats`
 - HEX-SIG Engine: `hex_hexsig_mount`, `hex_hexsig_normalize_arm64`, `hex_hexsig_normalize_x64`, `hex_hexsig_match_fn`
@@ -64,10 +74,11 @@
 
 ## 3. Memory Ownership & Isolation
 
-- Physically isolated fixed-capacity arenas (`init_fixed()`, `allow_wasm_grow_ = false`) eliminate dynamic heap allocation (`malloc`/`free`) and JS GC churn:
-  - `g_image_arena`: binary image store
-  - `g_ir_arena`: resident IR store
-  - `g_scratch_arena`: transient call inputs and per-pass working buffers (RAII `ArenaScope`)
-  - `g_emit_arena`: dedicated C emitter output and linemap buffer (survives subsequent `hex_engine_scratch_alloc` calls)
+- Physically isolated fixed-capacity arenas (`init_fixed()`, `allow_wasm_grow_ = false`, capacities defined in `cpp/src/engine_runtime.hpp`) eliminate dynamic heap allocation (`malloc`/`free`) and JS GC churn:
+  - `g_image_arena` (`HEX_ENGINE_IMAGE_ARENA_BYTES = 1 MiB` / `1024 KiB`): binary image store
+  - `g_ir_arena` (`HEX_ENGINE_IR_ARENA_BYTES = 768 KiB`): resident IR store
+  - `g_scratch_arena` (`HEX_ENGINE_SCRATCH_ARENA_BYTES = 1.5 MiB` / `1536 KiB`): transient call inputs and per-pass working buffers (RAII `ArenaScope`)
+  - `g_cfg_arena` (`HEX_ENGINE_CFG_ARENA_BYTES = 512 KiB`) & `g_loop_arena` (`HEX_ENGINE_LOOP_ARENA_BYTES = 512 KiB`): CFG and loop analysis arenas
+  - `g_emit_arena`: dedicated C emitter output and linemap buffer (survives subsequent `hex_engine_scratch_alloc` calls; `HEX_ENGINE_MAX_DECOMP_WORDS = 8192`)
   - Dedicated subsystem arenas/buffers for `TypeArena`, `TIL`, `HEX-SIG`, `Recovery`, `Deobf`, and `Demangle`
 - Whenever any WASM call may touch linear memory, JS callers re-acquire `DataView`/`TypedArray` views from `exports.memory.buffer` before reading output pointers.

@@ -819,6 +819,106 @@ export function goalFromPreset(id) {
  * 目的の avoid に当たった範囲を先に取っておき、そこに重なった一致だけを捨てる。
  * 「attack と healthcheck が両方書いてある文字列」の attack までは捨てない。 */
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const PURE_JA_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
+const MANDATORY_JA_OPT_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]{2,}\?$/;
+const MANDATORY_JA_GROUP_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+(?:\(\?:[^()|]+(?:\|[^()|]+)*\)[?]?)+$/;
+const EMPTY_SPANS = Object.freeze([]);
+
+function splitTopLevelAlternation(source) {
+  const parts = [];
+  let depth = 0;
+  let inClass = false;
+  let escaped = false;
+  let start = 0;
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charCodeAt(i);
+    if (escaped) { escaped = false; continue; }
+    if (c === 92) { escaped = true; continue; }
+    if (inClass) {
+      if (c === 93) inClass = false;
+      continue;
+    }
+    if (c === 91) { inClass = true; continue; }
+    if (c === 40) { depth++; continue; }
+    if (c === 41) { if (depth > 0) depth--; continue; }
+    if (c === 124 && depth === 0) {
+      parts.push(source.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(source.slice(start));
+  return parts;
+}
+
+function hasMandatoryNonAscii(source) {
+  if (!NON_ASCII_RE.test(source)) return false;
+  if (PURE_JA_LITERAL_RE.test(source)) return true;
+  if (MANDATORY_JA_OPT_TAIL_RE.test(source)) return true;
+  if (MANDATORY_JA_GROUP_TAIL_RE.test(source)) return true;
+  if (source.startsWith('(?:') && source.endsWith(')')) {
+    const inner = source.slice(3, -1);
+    const subs = splitTopLevelAlternation(inner);
+    if (subs.length > 0 && subs.every((sub) => hasMandatoryNonAscii(sub))) {
+      // Ensure the outer (?:...) actually wraps the entire source (no top-level ) before end)
+      let depth = 0, inClass = false, escaped = false, wrapsAll = true;
+      for (let i = 0; i < source.length - 1; i++) {
+        const c = source.charCodeAt(i);
+        if (escaped) { escaped = false; continue; }
+        if (c === 92) { escaped = true; continue; }
+        if (inClass) { if (c === 93) inClass = false; continue; }
+        if (c === 91) { inClass = true; continue; }
+        if (c === 40) depth++;
+        else if (c === 41) { depth--; if (depth === 0) { wrapsAll = false; break; } }
+      }
+      if (wrapsAll) return true;
+    }
+  }
+  return false;
+}
+
+function buildCombinedOrNull(regexList) {
+  if (!regexList.length) return null;
+  const parts = [];
+  let hasIgnoreCase = false;
+  for (let i = 0; i < regexList.length; i++) {
+    const re = regexList[i];
+    if (re.ignoreCase) hasIgnoreCase = true;
+    parts.push(`(?:${re.source})`);
+  }
+  try {
+    return new RegExp(parts.join('|'), hasIgnoreCase ? 'i' : '');
+  } catch {
+    return null;
+  }
+}
+
+const PRESET_AVOID_META = new Map();
+const PRESET_TERMS_META = new Map();
+for (const g of GOALS) {
+  if (Array.isArray(g.avoid) && g.avoid.length) {
+    const ascii = g.avoid.filter((re) => !hasMandatoryNonAscii(re.source));
+    PRESET_AVOID_META.set(g.avoid, {
+      len: g.avoid.length,
+      ascii,
+      asciiCombined: buildCombinedOrNull(ascii),
+      fullCombined: buildCombinedOrNull(g.avoid),
+    });
+  }
+  if (Array.isArray(g.strong) && g.strong.length) {
+    PRESET_TERMS_META.set(g.strong, {
+      len: g.strong.length,
+      ascii: g.strong.filter((re) => !hasMandatoryNonAscii(re.source)),
+    });
+  }
+  if (Array.isArray(g.weak) && g.weak.length) {
+    PRESET_TERMS_META.set(g.weak, {
+      len: g.weak.length,
+      ascii: g.weak.filter((re) => !hasMandatoryNonAscii(re.source)),
+    });
+  }
+}
+
 const GLOBAL_RE_CACHE = new WeakMap();
 function globalRegExp(re) {
   let g = GLOBAL_RE_CACHE.get(re);
@@ -831,17 +931,28 @@ function globalRegExp(re) {
   return g;
 }
 
-function avoidSpans(goal, s) {
-  const spans = [];
-  for (const re of (goal && goal.avoid) || []) {
-    const g = globalRegExp(re);
+function avoidSpans(goal, s, isNonAscii = undefined) {
+  const avoidList = goal && goal.avoid;
+  if (!avoidList || !avoidList.length) return EMPTY_SPANS;
+  const meta = PRESET_AVOID_META.get(avoidList);
+  let list = avoidList;
+  if (meta && meta.len === avoidList.length) {
+    const nonAscii = isNonAscii !== undefined ? isNonAscii : NON_ASCII_RE.test(s);
+    const pre = nonAscii ? meta.fullCombined : meta.asciiCombined;
+    if (pre && !pre.test(s)) return EMPTY_SPANS;
+    list = nonAscii ? avoidList : meta.ascii;
+  }
+  let spans = null;
+  for (let i = 0; i < list.length; i++) {
+    const g = globalRegExp(list[i]);
     let m;
     while ((m = g.exec(s)) !== null) {
+      if (!spans) spans = [];
       spans.push([m.index, m.index + m[0].length]);
       if (m[0].length === 0) g.lastIndex++;
     }
   }
-  return spans;
+  return spans || EMPTY_SPANS;
 }
 
 function overlaps(spans, at, len) {
@@ -875,13 +986,18 @@ function allMatches(re, s, hasAvoid) {
  *
  * @returns {{score:number, term:string}|null} 当てはまらなければ null
  */
+const IDENT_BOUNDARY_CHECK_RE = /[_]|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/;
+const IDENT_UNDERSCORE_RE = /_/g;
+const IDENT_CAMEL_RE = /([a-z0-9])([A-Z])/g;
+const IDENT_ACRONYM_RE = /([A-Z]+)([A-Z][a-z])/g;
+
 export function normalizeIdentifierBoundaries(text) {
   if (typeof text !== 'string' || text.length < 2) return text;
-  if (!/[_]|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/.test(text)) return text;
+  if (!IDENT_BOUNDARY_CHECK_RE.test(text)) return text;
   return text
-    .replace(/_/g, ' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+    .replace(IDENT_UNDERSCORE_RE, ' ')
+    .replace(IDENT_CAMEL_RE, '$1 $2')
+    .replace(IDENT_ACRONYM_RE, '$1 $2');
 }
 
 function mapAvoidSpansToNormalized(s, rawSpans) {
@@ -910,33 +1026,88 @@ function mapAvoidSpansToNormalized(s, rawSpans) {
   return mapped;
 }
 
-function matchTextSingle(goal, s, extraBlocked = null, precomputedBlocked = null) {
+function matchTextSingle(goal, s, extraBlocked = null, precomputedBlocked = null, isNonAscii = undefined) {
   let best = null;
-  const blocked = precomputedBlocked ? precomputedBlocked : avoidSpans(goal, s);
+  const nonAscii = isNonAscii !== undefined ? isNonAscii : NON_ASCII_RE.test(s);
+  const baseBlocked = precomputedBlocked ? precomputedBlocked : avoidSpans(goal, s, nonAscii);
+  let blocked = baseBlocked;
   if (extraBlocked && extraBlocked.length) {
-    for (const span of extraBlocked) blocked.push(span);
+    blocked = baseBlocked.length ? baseBlocked.concat(extraBlocked) : extraBlocked;
   }
+  const hasAvoid = blocked.length > 0;
+  const hasExtra = !!(goal.extraTerms && goal.extraTerms.length > 0);
   const consider = (score, term, at) => {
-    if (at != null && overlaps(blocked, at, term.length)) return;
+    if (hasAvoid && at != null && overlaps(blocked, at, term.length)) return;
     if (!best || score > best.score) best = { score, term };
   };
-  for (const re of goal.strong || []) {
-    for (const m of allMatches(re, s, blocked.length)) consider(1, m.text, m.at);
+
+  const strongRaw = goal.strong;
+  if (strongRaw && strongRaw.length) {
+    const strongMeta = !nonAscii ? PRESET_TERMS_META.get(strongRaw) : null;
+    const strongList = (strongMeta && strongMeta.len === strongRaw.length) ? strongMeta.ascii : strongRaw;
+    for (let i = 0; i < strongList.length; i++) {
+      const re = strongList[i];
+      if (!hasAvoid) {
+        const m = re.exec(s);
+        if (m) {
+          best = { score: 1, term: m[0] };
+          if (!hasExtra) return best;
+          break;
+        }
+      } else {
+        for (const m of allMatches(re, s, 1)) {
+          consider(1, m.text, m.at);
+          if (best && best.score === 1) break;
+        }
+        if (best && best.score === 1) {
+          if (!hasExtra) return best;
+          break;
+        }
+      }
+    }
   }
-  for (const re of goal.weak || []) {
-    for (const m of allMatches(re, s, blocked.length)) consider(0.5, m.text, m.at);
+
+  if (!best) {
+    const weakRaw = goal.weak;
+    if (weakRaw && weakRaw.length) {
+      const weakMeta = !nonAscii ? PRESET_TERMS_META.get(weakRaw) : null;
+      const weakList = (weakMeta && weakMeta.len === weakRaw.length) ? weakMeta.ascii : weakRaw;
+      for (let i = 0; i < weakList.length; i++) {
+        const re = weakList[i];
+        if (!hasAvoid) {
+          const m = re.exec(s);
+          if (m) {
+            best = { score: 0.5, term: m[0] };
+            break;
+          }
+        } else {
+          for (const m of allMatches(re, s, 1)) {
+            consider(0.5, m.text, m.at);
+            if (best) break;
+          }
+          if (best) break;
+        }
+      }
+    }
   }
-  for (const term of goal.extraTerms || []) {
-    for (const i of findExtraTermMatches(s, term.word)) {
-      consider(0.85 * term.weight, term.word, i);
+
+  if (hasExtra) {
+    for (const term of goal.extraTerms) {
+      for (const i of findExtraTermMatches(s, term.word)) {
+        consider(0.85 * term.weight, term.word, i);
+      }
     }
   }
   return best;
 }
 
-const OBFUSCATED_OR_TABLE_RE = /aAbBcCdDeFgG|\$[^\s$]{8,}\$/;
+const OBFUSCATED_TABLE_LITERAL = 'aAbBcCdDeFgG';
+const OBFUSCATED_DOLLAR_RE = /\$[^\s$]{8,}\$/;
+const SPECIAL_PUNCT_ANY_RE = /[{}~^`$|&]/;
 const ASSET_OR_UI_PATH_RE = /\.(?:png|jpe?g|webp|gif|svg|dat|maanim|mamodel|plist|fnt|ttf|otf|wav|mp3|ogg|m4a|mp4|tsv|csv|prefab|shader)\b|\\(?:レイヤー|digit\b)|(?:win_dialog|win_number|win_percent|win_plus|number_data_|fukidashi|createUI|detailview::|pz_ui_|btn_eff_|all_num_|all_text_)/i;
+const ASSET_OR_UI_PATH_ASCII_RE = /\.(?:png|jpe?g|webp|gif|svg|dat|maanim|mamodel|plist|fnt|ttf|otf|wav|mp3|ogg|m4a|mp4|tsv|csv|prefab|shader)\b|\\digit\b|(?:win_dialog|win_number|win_percent|win_plus|number_data_|fukidashi|createUI|detailview::|pz_ui_|btn_eff_|all_num_|all_text_)/i;
 const DIALOGUE_PROSE_RE = /<[A-Za-z][^>]*>.*<\/[A-Za-z]+>|(?:ですよ|ますよ|ますね|ですか[？?]|ましたね|しましょう|ください[。！!]|んです[。！!])/;
+const DIALOGUE_PROSE_ASCII_RE = /<[A-Za-z][^>]*>.*<\/[A-Za-z]+>/;
 
 /**
  * Detect binary data misdecoded as UTF-16LE/UTF-8 (random multi-script soup within a single token,
@@ -945,7 +1116,7 @@ const DIALOGUE_PROSE_RE = /<[A-Za-z][^>]*>.*<\/[A-Za-z]+>|(?:ですよ|ますよ
  */
 export function isGarbledBinaryString(text) {
   if (typeof text !== 'string' || text.length < 4) return false;
-  if (!/[^\x00-\x7f]/.test(text)) return false; // ASCII fast path
+  if (!NON_ASCII_RE.test(text)) return false; // ASCII fast path
   let broken = 0;
   let nonAscii = 0;
   let tokScripts = 0;
@@ -1016,34 +1187,96 @@ export function isGarbledBinaryString(text) {
   return false;
 }
 
-export function matchText(goal, text) {
+const CODE_KEYWORD_RE = /\b(?:function|return|if|for|while)\b/;
+const SYMBOL_ONLY_TEXT_RE = /^[\-_./\\%@#$*+0-9]+$/;
+const JA_TEXT_RE = /[ぁ-んァ-ヶ一-龥]/;
+
+function hasFourSpecialPunct(s) {
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (
+      c === 123 || c === 125 || c === 126 || c === 94
+      || c === 96 || c === 36 || c === 124 || c === 38
+    ) {
+      if (++count >= 4) return true;
+    }
+  }
+  return false;
+}
+
+export function isExcludedText(text) {
+  if (typeof text !== 'string') return true;
+  const len = text.length;
+  if (len < 2) return true;
+  if (len >= 12 && text.indexOf(OBFUSCATED_TABLE_LITERAL) !== -1) return true;
+  const hasSpecial = SPECIAL_PUNCT_ANY_RE.test(text);
+  if (hasSpecial && len >= 10 && OBFUSCATED_DOLLAR_RE.test(text)) return true;
+  if (len >= 4 && NON_ASCII_RE.test(text) && isGarbledBinaryString(text)) return true;
+  if (hasSpecial && len >= 12 && hasFourSpecialPunct(text) && !CODE_KEYWORD_RE.test(text)) return true;
+  return false;
+}
+
+function textQualityMultiplier(s, isNonAscii = undefined) {
+  let quality = 1;
+  if (s.length > 160) quality -= 0.4;
+  if (SYMBOL_ONLY_TEXT_RE.test(s)) quality -= 0.5;
+  const nonAscii = isNonAscii !== undefined ? isNonAscii : NON_ASCII_RE.test(s);
+  const isDialogue = nonAscii
+    ? DIALOGUE_PROSE_RE.test(s)
+    : (s.indexOf('<') !== -1 && DIALOGUE_PROSE_ASCII_RE.test(s));
+  if (isDialogue) quality *= 0.25;
+  else if (nonAscii ? ASSET_OR_UI_PATH_RE.test(s) : ASSET_OR_UI_PATH_ASCII_RE.test(s)) quality *= 0.35;
+  else if (nonAscii && JA_TEXT_RE.test(s)) quality += 0.1;
+  return Math.max(0.15, Math.min(1.1, quality));
+}
+
+export function matchText(goal, text, precomputed = null) {
   if (!goal || typeof text !== 'string') return null;
   const s = text;
-  if (s.length < 2) return null;
-  if (OBFUSCATED_OR_TABLE_RE.test(s) || isGarbledBinaryString(s)) return null;
-  if (s.length >= 12 && (s.match(/[{}~^`$|&]/g) || []).length >= 4 && !/\b(?:function|return|if|for|while)\b/.test(s)) return null;
-  const rawBlocked = avoidSpans(goal, s);
-  const rawBest = matchTextSingle(goal, s, null, rawBlocked);
-  const norm = normalizeIdentifierBoundaries(s);
-  const normBest = norm !== s
-    ? matchTextSingle(goal, norm, rawBlocked.length ? mapAvoidSpansToNormalized(s, rawBlocked) : null)
-    : null;
-  let best = rawBest && normBest
-    ? (normBest.score > rawBest.score ? normBest : rawBest)
-    : (rawBest || normBest);
+  if (precomputed) {
+    if (precomputed.excluded) return null;
+  } else if (isExcludedText(s)) {
+    return null;
+  }
+  const nonAscii = (precomputed && precomputed.nonAscii !== undefined)
+    ? precomputed.nonAscii
+    : NON_ASCII_RE.test(s);
+  const rawBlocked = avoidSpans(goal, s, nonAscii);
+  const rawBest = matchTextSingle(goal, s, null, rawBlocked, nonAscii);
+  const hasExtra = !!(goal.extraTerms && goal.extraTerms.length > 0);
+  let best;
+  if (rawBest && rawBest.score === 1 && !hasExtra) {
+    best = rawBest;
+  } else {
+    let norm;
+    if (precomputed) {
+      if (precomputed.norm === undefined) precomputed.norm = normalizeIdentifierBoundaries(s);
+      norm = precomputed.norm;
+    } else {
+      norm = normalizeIdentifierBoundaries(s);
+    }
+    const normBest = norm !== s
+      ? matchTextSingle(goal, norm, rawBlocked.length ? mapAvoidSpansToNormalized(s, rawBlocked) : null, null, nonAscii)
+      : null;
+    best = rawBest && normBest
+      ? (normBest.score > rawBest.score ? normBest : rawBest)
+      : (rawBest || normBest);
+  }
   if (!best) return null;
 
   /*
    * 手がかりとしての「濃さ」を掛ける。
    * 人が読む文言ほど当たりやすく、記号だらけや極端に長いものは外れやすい。
    */
-  let quality = 1;
-  if (s.length > 160) quality -= 0.4;
-  if (/^[\-_./\\%@#$*+0-9]+$/.test(s)) quality -= 0.5;
-  if (DIALOGUE_PROSE_RE.test(s)) quality *= 0.25;
-  else if (ASSET_OR_UI_PATH_RE.test(s)) quality *= 0.35;
-  else if (/[ぁ-んァ-ヶ一-龥]/.test(s)) quality += 0.1;
-  best.score *= Math.max(0.15, Math.min(1.1, quality));
+  let qualityMult;
+  if (precomputed) {
+    if (precomputed.quality === undefined) precomputed.quality = textQualityMultiplier(s, nonAscii);
+    qualityMult = precomputed.quality;
+  } else {
+    qualityMult = textQualityMultiplier(s, nonAscii);
+  }
+  best.score *= qualityMult;
   return best;
 }
 
@@ -1361,20 +1594,24 @@ export function numericSymbolRole(goal, name) {
 }
 
 /** 文字列がエラー・アサートログまたは純粋なコード識別子かどうか（汎用判定）。 */
+const DIAG_MATH_SYM_RE = /[×÷]/;
+const DIAG_INDEX_RE = /^[A-Za-z_][\w.]*\[[^\]]+\]$/;
+const DIAG_IDENT_RE = /^[A-Za-z0-9_.:/$+-]+$/;
+
 export function isDiagnosticString(text) {
   if (typeof text !== 'string' || !text) return false;
   const s = text.trim();
   if (!s) return false;
-  if (DIAGNOSTIC_PREFIX_RE.test(s) && !/[×÷]/.test(s)) return true;
-  if (/^[A-Za-z_][\w.]*\[[^\]]+\]$/.test(s)) return true;
-  if (!/[\s%]/.test(s) && !/[ぁ-んァ-ヶ一-龥]/.test(s) && /^[A-Za-z0-9_.:/$+-]+$/.test(s)) return true;
+  if (DIAGNOSTIC_PREFIX_RE.test(s) && !DIAG_MATH_SYM_RE.test(s)) return true;
+  if (DIAG_INDEX_RE.test(s)) return true;
+  if (DIAG_IDENT_RE.test(s)) return true;
   return false;
 }
 
 /** 名前（シンボル・Objective-C / Itanium C++ メソッド）との当てはまり。 */
-export function matchName(goal, name) {
+export function matchName(goal, name, precomputedNorm = undefined) {
   if (!goal || typeof name !== 'string') return null;
-  const norm = normalizeCallableName(name);
+  const norm = precomputedNorm !== undefined ? precomputedNorm : normalizeCallableName(name);
   const mNorm = norm && norm !== name ? matchText(goal, norm) : null;
   const mRaw = matchText(goal, name);
   if (mNorm && mRaw) return mNorm.score >= mRaw.score ? mNorm : mRaw;

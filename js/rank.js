@@ -1,4 +1,4 @@
-import { matchText, matchName, numericSymbolRole, isDiagnosticString, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
+import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
 
 export const REASON = {
@@ -17,6 +17,14 @@ const KIND_OF = {
   [REASON.COMPARE]: 'fact', [REASON.POPULAR]: 'fact', [REASON.SIZE_PENALTY]: 'inference', [REASON.VENDOR]: 'fact', [REASON.CRYPTO_CONST]: 'fact',
 };
 const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+const EMPTY_ARRAY = Object.freeze([]);
+const ASSERT_OR_SOURCE_RE = /(?:\.(?:cc|cpp|cxx|mm|h|hpp|swift)\b|->|\s(?:>=|<=|!=|==)\s)/;
+const SHORT_CMP_EXCL_RE = /[%×÷]/;
+const SHORT_CMP_TAG_RE = /<\/?[A-Za-z]/;
+const SHORT_CMP_ASSERT_RE = /^[A-Za-z_][\w.()\[\]\s]*\s*(?:>=|<=|!=|==|<|>)\s*(?:-?\d+(?:\.\d+)?|[A-Za-z_][\w.()]*)$/;
+const STUB_LIBC_RE = /^_+(?:exp|exp2|exp10|expm1|frexp|ldexp|log|log2|log10|pow|sin|cos|tan|sqrt|floor|ceil|fabs|malloc|calloc|realloc|free|memcpy|memmove|memset|strlen|strcmp|printf|snprintf|abort|exit)$/;
+const STUB_RUNTIME_RE = /^_+(?:objc_|swift_)/;
+const STUB_SWIFT_META_RE = /^_?\$s.*(?:Ma|Md|Mn|Ml|vw|vM|WT|Wl)$/;
 
 export function reasonKind(code) { return Object.hasOwn(KIND_OF, code) ? KIND_OF[code] : 'inference'; }
 export function scoreToConfidence(score) { return score > 0 ? 1 - Math.exp(-score / 45) : 0; }
@@ -44,15 +52,147 @@ function compareAddr(a, b) {
   return a < b ? -1 : 1;
 }
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const PURE_JA_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
+const MANDATORY_JA_OPT_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]{2,}\?$/;
+const MANDATORY_JA_GROUP_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+(?:\(\?:[^()|]+(?:\|[^()|]+)*\)[?]?)+$/;
+
+function splitTopLevelAlternation(source) {
+  const parts = [];
+  let depth = 0;
+  let inClass = false;
+  let escaped = false;
+  let start = 0;
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charCodeAt(i);
+    if (escaped) { escaped = false; continue; }
+    if (c === 92) { escaped = true; continue; }
+    if (inClass) {
+      if (c === 93) inClass = false;
+      continue;
+    }
+    if (c === 91) { inClass = true; continue; }
+    if (c === 40) { depth++; continue; }
+    if (c === 41) { if (depth > 0) depth--; continue; }
+    if (c === 124 && depth === 0) {
+      parts.push(source.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(source.slice(start));
+  return parts;
+}
+
+function hasMandatoryNonAscii(source) {
+  if (!NON_ASCII_RE.test(source)) return false;
+  if (PURE_JA_LITERAL_RE.test(source)) return true;
+  if (MANDATORY_JA_OPT_TAIL_RE.test(source)) return true;
+  if (MANDATORY_JA_GROUP_TAIL_RE.test(source)) return true;
+  if (source.startsWith('(?:') && source.endsWith(')')) {
+    const inner = source.slice(3, -1);
+    const subs = splitTopLevelAlternation(inner);
+    if (subs.length > 0 && subs.every((sub) => hasMandatoryNonAscii(sub))) {
+      let depth = 0, inClass = false, escaped = false, wrapsAll = true;
+      for (let i = 0; i < source.length - 1; i++) {
+        const c = source.charCodeAt(i);
+        if (escaped) { escaped = false; continue; }
+        if (c === 92) { escaped = true; continue; }
+        if (inClass) { if (c === 93) inClass = false; continue; }
+        if (c === 91) { inClass = true; continue; }
+        if (c === 40) depth++;
+        else if (c === 41) { depth--; if (depth === 0) { wrapsAll = false; break; } }
+      }
+      if (wrapsAll) return true;
+    }
+  }
+  return false;
+}
+
+function buildDualMatcher(sources) {
+  if (!sources.length) return null;
+  const asciiParts = [];
+  const fullParts = [];
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i];
+    fullParts.push(`(?:${s})`);
+    const branches = splitTopLevelAlternation(s);
+    for (let j = 0; j < branches.length; j++) {
+      const b = branches[j];
+      if (!hasMandatoryNonAscii(b)) asciiParts.push(`(?:${b})`);
+    }
+  }
+  let full = null;
+  let ascii = null;
+  try { full = new RegExp(fullParts.join('|'), 'i'); } catch { return null; }
+  if (asciiParts.length) {
+    try { ascii = new RegExp(asciiParts.join('|'), 'i'); } catch { ascii = full; }
+  }
+  return { ascii, full };
+}
+
+function testDualMatcher(matcher, text, nonAscii) {
+  if (!matcher) return true;
+  const re = nonAscii ? matcher.full : matcher.ascii;
+  return re ? re.test(text) : false;
+}
+
 function combinedMatcher(goal) {
   const parts = [];
   for (const re of goal.strong || []) parts.push(re.source);
   for (const re of goal.weak || []) parts.push(re.source);
   for (const term of goal.extraTerms || []) parts.push(term.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return buildDualMatcher(parts);
+}
+
+const BOUNDARY_SENSITIVE_SOURCE_RE = /\\[bB]|[\^$]|\[\^/;
+
+function buildBoundaryMatcher(goal) {
+  const parts = [];
+  for (const re of goal.strong || []) {
+    if (BOUNDARY_SENSITIVE_SOURCE_RE.test(re.source)) parts.push(`(?:${re.source})`);
+  }
+  for (const re of goal.weak || []) {
+    if (BOUNDARY_SENSITIVE_SOURCE_RE.test(re.source)) parts.push(`(?:${re.source})`);
+  }
   if (!parts.length) return null;
   try { return new RegExp(parts.join('|'), 'i'); } catch { return null; }
 }
+
+const PRESET_GOAL_BY_ID = new Map();
+const PRESET_COMBINED_MATCHERS = new Map();
+const PRESET_BOUNDARY_MATCHERS = new Map();
+const ALL_PRESET_BOUNDARY_PARTS = [];
+const ALL_PRESET_GOALS_MATCHER = (() => {
+  const allParts = [];
+  for (const g of GOALS) {
+    PRESET_GOAL_BY_ID.set(g.id, g);
+    const cm = combinedMatcher(g);
+    if (cm) PRESET_COMBINED_MATCHERS.set(g.id, cm);
+    const bm = buildBoundaryMatcher(g);
+    if (bm) {
+      PRESET_BOUNDARY_MATCHERS.set(g.id, bm);
+      ALL_PRESET_BOUNDARY_PARTS.push(`(?:${bm.source})`);
+    }
+    for (const re of g.strong || []) allParts.push(re.source);
+    for (const re of g.weak || []) allParts.push(re.source);
+  }
+  return buildDualMatcher(allParts);
+})();
+const ALL_PRESET_BOUNDARY_RE = ALL_PRESET_BOUNDARY_PARTS.length
+  ? new RegExp(ALL_PRESET_BOUNDARY_PARTS.join('|'), 'i')
+  : null;
+
 const CLASS_OWNER_ADDR_RE = /^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/;
+
+function safeBigInt(v) {
+  if (typeof v === 'bigint') return v >= 0n ? v : null;
+  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    return CLASS_OWNER_ADDR_RE.test(s) ? BigInt(s) : null;
+  }
+  return null;
+}
 
 function parseClassOwnerAddr(rawKey) {
   if (typeof rawKey === 'bigint') return rawKey >= 0n ? rawKey : null;
@@ -77,22 +217,34 @@ function normalizeClassOwnerEntry(addr, rawEntry) {
   if (typeof rawEntry === 'string') {
     const trimmed = rawEntry.trim();
     if (!trimmed) return null;
-    return { addr, primaryOwner: trimmed, sharedOwners: [], slotIndex: null, isShared: false };
+    return { addr, primaryOwner: trimmed, sharedOwners: EMPTY_ARRAY, slotIndex: null, isShared: false };
   }
   if (typeof rawEntry !== 'object') return null;
-  const primaryOwner = typeof rawEntry.primaryOwner === 'string' && rawEntry.primaryOwner.trim()
-    ? rawEntry.primaryOwner.trim()
-    : null;
-  const sharedOwners = [];
-  const seen = new Set();
-  if (primaryOwner) seen.add(primaryOwner);
-  if (Array.isArray(rawEntry.sharedOwners)) {
-    for (const item of rawEntry.sharedOwners) {
-      if (typeof item !== 'string') continue;
-      const trimmed = item.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      sharedOwners.push(trimmed);
+  const rawPrimary = typeof rawEntry.primaryOwner === 'string' ? rawEntry.primaryOwner.trim() : '';
+  const primaryOwner = rawPrimary || null;
+  let sharedOwners = EMPTY_ARRAY;
+  const rawShared = rawEntry.sharedOwners;
+  if (Array.isArray(rawShared) && rawShared.length > 0) {
+    if (rawShared.length === 1) {
+      const item = rawShared[0];
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed && trimmed !== primaryOwner) sharedOwners = [trimmed];
+      }
+    } else {
+      const seen = new Set();
+      if (primaryOwner) seen.add(primaryOwner);
+      let list = null;
+      for (let i = 0; i < rawShared.length; i++) {
+        const item = rawShared[i];
+        if (typeof item !== 'string') continue;
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        if (!list) list = [];
+        list.push(trimmed);
+      }
+      if (list) sharedOwners = list;
     }
   }
   if (!primaryOwner && sharedOwners.length === 0) return null;
@@ -121,22 +273,62 @@ function normalizeClassOwners(classOwners) {
     if (addr == null) continue;
     const normalized = normalizeClassOwnerEntry(addr, rawEntry);
     if (!normalized) continue;
-    out.set(addr.toString(), normalized);
+    out.set(addr, normalized);
   }
   const result = out.size > 0 ? out : null;
   if (cacheable) normalizedClassOwnersCache.set(classOwners, result);
   return result;
 }
 
-function vendorOfClassOwners(primaryOwner, sharedOwners, learned) {
+function buildNormalizedRenames(symbols) {
+  if (!(symbols?.renames instanceof Map) || symbols.renames.size === 0) return null;
+  const normalizedRenames = new Map();
+  for (const [rawKey, name] of symbols.renames.entries()) {
+    if (typeof rawKey !== 'string' && typeof rawKey !== 'bigint' && typeof rawKey !== 'number') continue;
+    if (typeof rawKey === 'string' && !rawKey.trim()) continue;
+    if (typeof rawKey === 'number' && (!Number.isSafeInteger(rawKey) || rawKey < 0)) continue;
+    let a;
+    try {
+      a = typeof rawKey === 'bigint' ? rawKey : BigInt(typeof rawKey === 'string' ? rawKey.trim() : rawKey);
+      if (a < 0n) continue;
+    } catch {
+      continue;
+    }
+    normalizedRenames.set(a, { addr: a, name });
+  }
+  return normalizedRenames.size > 0 ? normalizedRenames : null;
+}
+
+function computeRegionBounds(region) {
+  const rawLo = region?.vmAddr != null && region?.size != null ? safeBigInt(region.vmAddr) : null;
+  const rawSize = rawLo != null ? safeBigInt(region.size) : null;
+  const lo = rawLo != null && rawSize != null ? rawLo : null;
+  const hi = lo != null ? lo + rawSize : null;
+  return { lo, hi };
+}
+
+function computeDiagFactor(text) {
+  const trimmedText = text.trim();
+  const isAssertOrSource = ASSERT_OR_SOURCE_RE.test(text);
+  if (isAssertOrSource) return 0.15;
+  const isShortCmpAssert = trimmedText.length <= 48
+    && !SHORT_CMP_EXCL_RE.test(trimmedText)
+    && !SHORT_CMP_TAG_RE.test(trimmedText)
+    && SHORT_CMP_ASSERT_RE.test(trimmedText);
+  if (isShortCmpAssert) return 0.25;
+  return isDiagnosticString(text) ? 0.45 : 1;
+}
+
+function vendorOfClassOwners(primaryOwner, sharedOwners, getVendor) {
   if (primaryOwner) {
-    const v = vendorOf(classFromSymbol(primaryOwner) || primaryOwner, learned);
+    const v = getVendor(primaryOwner);
     if (v) return { ...v, where: 'class-owner', name: primaryOwner };
   }
   if (!primaryOwner && Array.isArray(sharedOwners) && sharedOwners.length > 0) {
     let firstVendor = null;
-    for (const owner of sharedOwners) {
-      const v = vendorOf(classFromSymbol(owner) || owner, learned);
+    for (let i = 0; i < sharedOwners.length; i++) {
+      const owner = sharedOwners[i];
+      const v = getVendor(owner);
       if (!v) return null;
       if (!firstVendor) firstVendor = { ...v, where: 'class-owner', name: owner };
     }
@@ -145,13 +337,13 @@ function vendorOfClassOwners(primaryOwner, sharedOwners, learned) {
   return null;
 }
 
-function vendorOfCandidate(c, learned) {
+function vendorOfCandidate(c, getVendor) {
   if (c.name) {
-    const v = vendorOf(classFromSymbol(c.name) || c.name, learned);
+    const v = getVendor(c.name);
     if (v) return { ...v, where: 'name', name: c.name };
   }
   if (c.classOwner || (Array.isArray(c.sharedOwners) && c.sharedOwners.length > 0)) {
-    const v = vendorOfClassOwners(c.classOwner || null, c.sharedOwners || null, learned);
+    const v = vendorOfClassOwners(c.classOwner || null, c.sharedOwners || null, getVendor);
     if (v) return v;
   }
   for (const s of c.strings || []) {
@@ -180,37 +372,246 @@ function fairPrefix(values, max) {
   return { values: out, complete: false };
 }
 
-export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null }) {
+/**
+ * Precompute shared ranking structures once before running the 19 preset goals.
+ * Callers should drop the returned reference after the goal loop completes.
+ */
+export function prepareRankContext({ strings = null, symbols = null, region = null, vendors = null, classOwners = null, program = null } = {}) {
+  const { lo: regionLo, hi: regionHi } = computeRegionBounds(region);
+  const normalizedClassOwners = normalizeClassOwners(classOwners);
+  const normalizedRenames = buildNormalizedRenames(symbols);
+
+  // Pre-index unique class owner buckets once (~10k unique classes vs ~88k entries x 19 goals).
+  // Only classes matching ALL_PRESET_GOALS_RE allocate a bucket so memory stays minimal.
+  let presetOwnerBuckets = null;
+  if (normalizedClassOwners) {
+    presetOwnerBuckets = new Map();
+    const rejectedOwners = new Set();
+    const getOrCreateBucket = (owner) => {
+      let bucket = presetOwnerBuckets.get(owner);
+      if (bucket !== undefined) return bucket;
+      if (rejectedOwners.has(owner)) return null;
+      const nonAscii = NON_ASCII_RE.test(owner);
+      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, owner, nonAscii)) {
+        bucket = { normName: undefined, nonAscii, rawMatchedAll: true, primaryEntries: [], sharedEntries: [] };
+        presetOwnerBuckets.set(owner, bucket);
+        return bucket;
+      }
+      const normName = normalizeCallableName(owner);
+      if (normName !== '' && testDualMatcher(ALL_PRESET_GOALS_MATCHER, normName, nonAscii)) {
+        bucket = { normName, nonAscii, rawMatchedAll: false, primaryEntries: [], sharedEntries: [] };
+        presetOwnerBuckets.set(owner, bucket);
+        return bucket;
+      }
+      rejectedOwners.add(owner);
+      return null;
+    };
+    for (const entry of normalizedClassOwners.values()) {
+      if (regionLo != null && (entry.addr < regionLo || entry.addr >= regionHi)) continue;
+      if (entry.primaryOwner) {
+        const b = getOrCreateBucket(entry.primaryOwner);
+        if (b) b.primaryEntries.push(entry);
+      }
+      const shared = entry.sharedOwners;
+      if (shared.length > 0) {
+        for (let i = 0; i < shared.length; i++) {
+          const b = getOrCreateBucket(shared[i]);
+          if (b) b.sharedEntries.push(entry);
+        }
+      }
+    }
+    for (const bucket of presetOwnerBuckets.values()) {
+      if (bucket.primaryEntries.length > 1) {
+        bucket.primaryEntries.sort((a, b) => compareAddr(a.addr, b.addr));
+      }
+    }
+  }
+
+  // Single-pass string pre-filter for preset goals
+  const presetStrings = [];
+  if (Array.isArray(strings) && strings.length > 0) {
+    for (let i = 0; i < strings.length; i++) {
+      const s = strings[i];
+      if (!s || typeof s.text !== 'string') continue;
+      const text = s.text;
+      if (isExcludedText(text)) continue;
+      const nonAscii = NON_ASCII_RE.test(text);
+      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, text, nonAscii)) {
+        presetStrings.push({ s, norm: undefined, nonAscii, rawMatchedAll: true, excluded: false, quality: undefined, diagFactor: undefined });
+      } else if (ALL_PRESET_BOUNDARY_RE) {
+        const norm = normalizeIdentifierBoundaries(text);
+        if (norm !== text && ALL_PRESET_BOUNDARY_RE.test(norm)) {
+          presetStrings.push({ s, norm, nonAscii, rawMatchedAll: false, excluded: false, quality: undefined, diagFactor: undefined });
+        }
+      }
+    }
+  }
+
+  // Single-pass symbol pre-filter for preset goals
+  let presetSymbols = null;
+  if (symbols && (symbols.symbolCount > 0 || (symbols.renames?.size > 0))) {
+    presetSymbols = [];
+    const seenRenameKeys = normalizedRenames ? new Set() : null;
+    const symAddrs = symbols.addrs || [];
+    const symNames = symbols.names || [];
+    const pushIfPreset = (a, name) => {
+      if (!name || typeof name !== 'string') return;
+      const nonAscii = NON_ASCII_RE.test(name);
+      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, name, nonAscii)) {
+        presetSymbols.push({ a, name, normName: undefined, nonAscii, rawMatchedAll: true });
+        return;
+      }
+      const normName = normalizeCallableName(name);
+      if (normName && testDualMatcher(ALL_PRESET_GOALS_MATCHER, normName, nonAscii)) {
+        presetSymbols.push({ a, name, normName, nonAscii, rawMatchedAll: false });
+      }
+    };
+    for (let i = 0; i < symAddrs.length; i++) {
+      const a = symAddrs[i];
+      let name = symNames[i];
+      if (normalizedRenames && normalizedRenames.has(a)) {
+        seenRenameKeys.add(a);
+        name = normalizedRenames.get(a).name;
+      }
+      if (regionLo != null && (a < regionLo || a >= regionHi)) continue;
+      pushIfPreset(a, name);
+    }
+    if (normalizedRenames) {
+      for (const [a, { name }] of normalizedRenames.entries()) {
+        if (seenRenameKeys.has(a)) continue;
+        if (regionLo != null && (a < regionLo || a >= regionHi)) continue;
+        pushIfPreset(a, name);
+      }
+    }
+  }
+
+  return {
+    strings,
+    symbols,
+    region,
+    regionLo,
+    regionHi,
+    vendors,
+    classOwners,
+    program,
+    normalizedClassOwners,
+    presetOwnerBuckets,
+    normalizedRenames,
+    presetStrings,
+    presetSymbols,
+    vendorCache: new Map(),
+    strRefsCache: new Map(),
+    rangeCache: new Map(),
+    callCountCache: new Map(),
+    statsCache: new Map(),
+    calleesCache: new Map(),
+    callersCache: new Map(),
+  };
+}
+
+export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null }) {
   const notes = [], byAddr = new Map();
   if (!goal) return { candidates: [], matchedStrings: [], notes: ['no-goal'] };
   const resultLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
   const hasProgram = !!program;
   if (!hasProgram) notes.push('no-program-index');
-  const normalizedClassOwners = normalizeClassOwners(classOwners);
 
-  let normalizedRenames = null;
-  if (symbols?.renames instanceof Map && symbols.renames.size > 0) {
-    normalizedRenames = new Map();
-    for (const [rawKey, name] of symbols.renames.entries()) {
-      if (typeof rawKey !== 'string' && typeof rawKey !== 'bigint' && typeof rawKey !== 'number') continue;
-      if (typeof rawKey === 'string' && !rawKey.trim()) continue;
-      if (typeof rawKey === 'number' && (!Number.isSafeInteger(rawKey) || rawKey < 0)) continue;
-      let a;
-      try {
-        a = typeof rawKey === 'bigint' ? rawKey : BigInt(typeof rawKey === 'string' ? rawKey.trim() : rawKey);
-        if (a < 0n) continue;
-      } catch {
-        continue;
-      }
-      normalizedRenames.set(a.toString(), { addr: a, name });
+  const ctx = sharedContext && typeof sharedContext === 'object' ? sharedContext : null;
+  const presetGoal = PRESET_GOAL_BY_ID.get(goal.id);
+  const isExactPreset = !!(
+    presetGoal
+    && goal.strong === presetGoal.strong
+    && goal.weak === presetGoal.weak
+    && (!goal.extraTerms || goal.extraTerms.length === 0)
+  );
+  const matcher = isExactPreset
+    ? (PRESET_COMBINED_MATCHERS.get(goal.id) || null)
+    : combinedMatcher(goal);
+  const boundaryMatcher = isExactPreset
+    ? (PRESET_BOUNDARY_MATCHERS.get(goal.id) || null)
+    : null;
+
+  const normalizedClassOwners = (ctx && ctx.classOwners === classOwners)
+    ? ctx.normalizedClassOwners
+    : normalizeClassOwners(classOwners);
+
+  const normalizedRenames = (ctx && ctx.symbols === symbols)
+    ? ctx.normalizedRenames
+    : buildNormalizedRenames(symbols);
+
+  const vendorCache = (ctx && ctx.vendors === vendors) ? ctx.vendorCache : new Map();
+  const getVendor = (name) => {
+    let v = vendorCache.get(name);
+    if (v === undefined) {
+      v = vendorOf(classFromSymbol(name) || name, vendors) || null;
+      vendorCache.set(name, v);
     }
-    if (!normalizedRenames.size) normalizedRenames = null;
-  }
+    return v;
+  };
+
+  const strRefsCache = (ctx && ctx.program === program) ? ctx.strRefsCache : null;
+  const rangeCache = (ctx && ctx.program === program) ? ctx.rangeCache : null;
+  const callCountCache = (ctx && ctx.program === program) ? ctx.callCountCache : null;
+  const statsCache = (ctx && ctx.program === program) ? ctx.statsCache : null;
+  const calleesCache = (ctx && ctx.program === program) ? ctx.calleesCache : null;
+  const callersCache = (ctx && ctx.program === program) ? ctx.callersCache : null;
+
+  const getFunctionRange = (addr) => {
+    if (!rangeCache) return program.functionRange(addr);
+    let r = rangeCache.get(addr);
+    if (r === undefined) {
+      r = program.functionRange(addr) || null;
+      rangeCache.set(addr, r);
+    }
+    return r;
+  };
+  const getCallCount = (addr) => {
+    if (!callCountCache) return program.callCountOf(addr);
+    let n = callCountCache.get(addr);
+    if (n === undefined) {
+      n = program.callCountOf(addr);
+      callCountCache.set(addr, n);
+    }
+    return n;
+  };
+  const getStats = (start, end) => {
+    if (!statsCache) return program.statsOf(start, end);
+    const key = `${start}:${end}`;
+    let st = statsCache.get(key);
+    if (st === undefined) {
+      st = program.statsOf(start, end);
+      statsCache.set(key, st);
+    }
+    return st;
+  };
+  const getCallees = (start, end) => {
+    if (!calleesCache) return program.calleesOf(start, end, 40);
+    const key = `${start}:${end}`;
+    let list = calleesCache.get(key);
+    if (list === undefined) {
+      list = program.calleesOf(start, end, 40);
+      calleesCache.set(key, list);
+    }
+    return list;
+  };
+  const getCallers = (addr) => {
+    if (!callersCache) return program.callersOf(addr, 40);
+    let list = callersCache.get(addr);
+    if (list === undefined) {
+      list = program.callersOf(addr, 40);
+      callersCache.set(addr, list);
+    }
+    return list;
+  };
+
   const symbolNameAt = (addr) => {
     if (!symbols || addr == null) return null;
     if (normalizedRenames) {
-      const renamed = normalizedRenames.get(addr.toString());
-      if (renamed && renamed.name) return renamed.name;
+      const a = typeof addr === 'bigint' ? addr : safeBigInt(addr);
+      if (a != null) {
+        const renamed = normalizedRenames.get(a);
+        if (renamed && renamed.name) return renamed.name;
+      }
     }
     return typeof symbols.nameAt === 'function' ? (symbols.nameAt(addr) || null) : null;
   };
@@ -222,7 +623,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     if (!c) {
       c = { addr, name: symbolNameAt(addr), score: 0, reasons: [], strings: [], stats: null, firstSite: site != null ? site : addr };
       if (normalizedClassOwners) {
-        const ownerInfo = normalizedClassOwners.get(key);
+        const a = typeof addr === 'bigint' ? addr : safeBigInt(addr);
+        const ownerInfo = a != null ? normalizedClassOwners.get(a) : null;
         if (ownerInfo) {
           if (ownerInfo.primaryOwner) c.classOwner = ownerInfo.primaryOwner;
           if (ownerInfo.sharedOwners.length > 0) c.sharedOwners = ownerInfo.sharedOwners;
@@ -238,15 +640,6 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     c.score += points;
   };
 
-  const safeBigInt = (v) => {
-    if (typeof v === 'bigint') return v >= 0n ? v : null;
-    if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-    if (typeof v === 'string') {
-      const s = v.trim();
-      return /^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(s) ? BigInt(s) : null;
-    }
-    return null;
-  };
   const CRYPTO_DECAY_WEIGHTS = [1, 0.5, 0.25];
   if (hasProgram && Array.isArray(cryptoConstants) && cryptoConstants.length > 0 && (goal.id === 'crypto' || goal.expects?.crypto)) {
     const seenCryptoIdsByCand = new Map();
@@ -279,37 +672,70 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
   }
 
-  const matcher = combinedMatcher(goal);
   const matchedStrings = [];
   const seenStrings = new Set();
-  for (const s of strings || []) {
-    if (!s || typeof s.text !== 'string') continue;
-    if (matcher && !matcher.test(s.text)) {
-      const normText = normalizeIdentifierBoundaries(s.text);
-      if (normText === s.text || !matcher.test(normText)) continue;
+  if (isExactPreset && ctx && ctx.strings === strings && Array.isArray(ctx.presetStrings)) {
+    const list = ctx.presetStrings;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const s = item.s;
+      const text = s.text;
+      if (matcher) {
+        const nonAscii = item.nonAscii;
+        if (!item.rawMatchedAll || !testDualMatcher(matcher, text, nonAscii)) {
+          if (!boundaryMatcher) continue;
+          if (item.norm === undefined) item.norm = normalizeIdentifierBoundaries(text);
+          if (item.norm === text || !boundaryMatcher.test(item.norm)) continue;
+        }
+      }
+      const dedupKey = `${s.addr}:${text}`;
+      if (seenStrings.has(dedupKey)) continue;
+      const m = matchText(goal, text, item);
+      if (m) {
+        seenStrings.add(dedupKey);
+        if (item.diagFactor === undefined) item.diagFactor = computeDiagFactor(text);
+        const diagFactor = item.diagFactor;
+        matchedStrings.push({
+          addr: s.addr,
+          text,
+          score: m.score,
+          diagFactor,
+          effectiveScore: m.score * diagFactor,
+          byteLength: s.byteLength,
+          term: m.term,
+          region: s.region,
+        });
+      }
     }
-    const dedupKey = `${s.addr}:${s.text}`;
-    if (seenStrings.has(dedupKey)) continue;
-    const m = matchText(goal, s.text);
-    if (m) {
-      seenStrings.add(dedupKey);
-      const trimmedText = s.text.trim();
-      const isAssertOrSource = /(?:\.(?:cc|cpp|cxx|mm|h|hpp|swift)\b|->|\s(?:>=|<=|!=|==)\s)/.test(s.text);
-      const isShortCmpAssert = trimmedText.length <= 48
-        && !/[%×÷]/.test(trimmedText)
-        && !/<\/?[A-Za-z]/.test(trimmedText)
-        && /^[A-Za-z_][\w.()\[\]\s]*\s*(?:>=|<=|!=|==|<|>)\s*(?:-?\d+(?:\.\d+)?|[A-Za-z_][\w.()]*)$/.test(trimmedText);
-      const diagFactor = isAssertOrSource ? 0.15 : (isShortCmpAssert ? 0.25 : (isDiagnosticString(s.text) ? 0.45 : 1));
-      matchedStrings.push({
-        addr: s.addr,
-        text: s.text,
-        score: m.score,
-        diagFactor,
-        effectiveScore: m.score * diagFactor,
-        byteLength: s.byteLength,
-        term: m.term,
-        region: s.region,
-      });
+  } else {
+    for (const s of strings || []) {
+      if (!s || typeof s.text !== 'string') continue;
+      const text = s.text;
+      const nonAscii = NON_ASCII_RE.test(text);
+      let normText;
+      if (matcher && !testDualMatcher(matcher, text, nonAscii)) {
+        normText = normalizeIdentifierBoundaries(text);
+        if (normText === text || !testDualMatcher(matcher, normText, nonAscii)) continue;
+      }
+      const dedupKey = `${s.addr}:${text}`;
+      if (seenStrings.has(dedupKey)) continue;
+      const m = normText !== undefined
+        ? matchText(goal, text, { norm: normText, nonAscii, excluded: isExcludedText(text) })
+        : matchText(goal, text, { nonAscii, excluded: isExcludedText(text) });
+      if (m) {
+        seenStrings.add(dedupKey);
+        const diagFactor = computeDiagFactor(text);
+        matchedStrings.push({
+          addr: s.addr,
+          text,
+          score: m.score,
+          diagFactor,
+          effectiveScore: m.score * diagFactor,
+          byteLength: s.byteLength,
+          term: m.term,
+          region: s.region,
+        });
+      }
     }
   }
   matchedStrings.sort((a, b) => (
@@ -330,7 +756,17 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       ? ms.byteLength
       : utf8ByteLength(ms.text);
     const span = BigInt(Math.max(1, Math.min(bytes, 256)));
-    const users = program.functionsReferencing(ms.addr, span, 60);
+    let users;
+    if (strRefsCache) {
+      const refKey = `${ms.addr}:${span}`;
+      users = strRefsCache.get(refKey);
+      if (users === undefined) {
+        users = program.functionsReferencing(ms.addr, span, 60);
+        strRefsCache.set(refKey, users);
+      }
+    } else {
+      users = program.functionsReferencing(ms.addr, span, 60);
+    }
     if (users.length) referenced++;
     for (const u of users) {
       const c = candidate(u.addr != null ? u.addr : u.site, u.site);
@@ -346,13 +782,13 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   }
   if (hasProgram && matchedStrings.length && !referenced) notes.push('strings-unreferenced');
 
+  const { lo, hi } = (ctx && ctx.region === region)
+    ? { lo: ctx.regionLo, hi: ctx.regionHi }
+    : computeRegionBounds(region);
+
   /* Preserve latest-main behaviour: collect all name matches, sort by match
      quality, then cap. An address-order first-400 cap is biased. */
   if (symbols && (symbols.symbolCount > 0 || (symbols.renames?.size > 0))) {
-    const rawLo = region?.vmAddr != null && region?.size != null ? safeBigInt(region.vmAddr) : null;
-    const rawSize = rawLo != null ? safeBigInt(region.size) : null;
-    const lo = rawLo != null && rawSize != null ? rawLo : null;
-    const hi = lo != null ? lo + rawSize : null;
     const resolveCandAddr = (a) => {
       if (!symbols.functionCount) return a;
       if (typeof symbols.functionStartAt === 'function') {
@@ -385,15 +821,19 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       || compareAddr(a.a, b.a)
     );
     const bestByCand = new Map();
-    const considerSymbol = (a, name) => {
+    const considerSymbol = (a, name, precomputedNorm = undefined, skipMatcher = false) => {
       if (!name || typeof name !== 'string') return;
-      const normName = normalizeCallableName(name);
-      if (matcher && !matcher.test(name) && !(normName && matcher.test(normName))) return;
-      const m = matchName(goal, name);
+      let normName = precomputedNorm;
+      if (!skipMatcher && matcher) {
+        const nonAscii = NON_ASCII_RE.test(name);
+        if (!testDualMatcher(matcher, name, nonAscii)) {
+          if (normName === undefined) normName = normalizeCallableName(name);
+          if (!normName || !testDualMatcher(matcher, normName, nonAscii)) return;
+        }
+      }
+      const m = matchName(goal, name, normName);
       if (!m) return;
-      const isStub = /^_+(?:exp|exp2|exp10|expm1|frexp|ldexp|log|log2|log10|pow|sin|cos|tan|sqrt|floor|ceil|fabs|malloc|calloc|realloc|free|memcpy|memmove|memset|strlen|strcmp|printf|snprintf|abort|exit)$/.test(name)
-        || /^_+(?:objc_|swift_)/.test(name)
-        || /^_?\$s.*(?:Ma|Md|Mn|Ml|vw|vM|WT|Wl)$/.test(name);
+      const isStub = STUB_LIBC_RE.test(name) || STUB_RUNTIME_RE.test(name) || STUB_SWIFT_META_RE.test(name);
       const role = isStub ? 'non-value' : numericSymbolRole(goal, name);
       const roleRank = isStub ? 0 : (role === 'value' ? 2 : role === 'neutral' ? 1 : 0);
       const roleMult = isStub ? 0.2 : (role === 'value' ? 1.6 : role === 'non-value' ? 0.4 : 1);
@@ -403,7 +843,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         ? (mutInfo.kind === 'mutator' ? 1.15 : mutInfo.kind === 'const-getter' ? 0.95 : 1)
         : 1;
       const effScore = m.score * roleMult * mutatorMult;
-      const v = vendorOf(classFromSymbol(name) || name, vendors);
+      const v = getVendor(name);
       const isVendor = !!v;
       const vendorConflict = !!(v && vendorConflicts(goal.id, v));
       const leafLen = mutInfo.leafLen || name.length;
@@ -417,25 +857,39 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       if (!prev || compareNameMatch(entry, prev) < 0) bestByCand.set(candKey, entry);
     };
 
-    const seenRenameKeys = normalizedRenames ? new Set() : null;
-    const symAddrs = symbols.addrs || [];
-    const symNames = symbols.names || [];
-    for (let i = 0; i < symAddrs.length; i++) {
-      const a = symAddrs[i];
-      const key = a.toString();
-      let name = symNames[i];
-      if (normalizedRenames && normalizedRenames.has(key)) {
-        seenRenameKeys.add(key);
-        name = normalizedRenames.get(key).name;
+    if (isExactPreset && ctx && ctx.symbols === symbols && ctx.regionLo === lo && ctx.regionHi === hi && Array.isArray(ctx.presetSymbols)) {
+      const syms = ctx.presetSymbols;
+      for (let i = 0; i < syms.length; i++) {
+        const item = syms[i];
+        if (matcher) {
+          const nonAscii = item.nonAscii;
+          if (!item.rawMatchedAll || !testDualMatcher(matcher, item.name, nonAscii)) {
+            if (item.normName === undefined) item.normName = normalizeCallableName(item.name);
+            if (!item.normName || !testDualMatcher(matcher, item.normName, nonAscii)) continue;
+          }
+        }
+        considerSymbol(item.a, item.name, item.normName, true);
       }
-      if (lo != null && (a < lo || a >= hi)) continue;
-      considerSymbol(a, name);
-    }
-    if (normalizedRenames) {
-      for (const [key, { addr: a, name }] of normalizedRenames.entries()) {
-        if (seenRenameKeys.has(key)) continue;
+    } else {
+      const seenRenameKeys = normalizedRenames ? new Set() : null;
+      const symAddrs = symbols.addrs || [];
+      const symNames = symbols.names || [];
+      for (let i = 0; i < symAddrs.length; i++) {
+        const a = symAddrs[i];
+        let name = symNames[i];
+        if (normalizedRenames && normalizedRenames.has(a)) {
+          seenRenameKeys.add(a);
+          name = normalizedRenames.get(a).name;
+        }
         if (lo != null && (a < lo || a >= hi)) continue;
         considerSymbol(a, name);
+      }
+      if (normalizedRenames) {
+        for (const [a, { name }] of normalizedRenames.entries()) {
+          if (seenRenameKeys.has(a)) continue;
+          if (lo != null && (a < lo || a >= hi)) continue;
+          considerSymbol(a, name);
+        }
       }
     }
 
@@ -472,85 +926,332 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   }
 
   if (normalizedClassOwners) {
-    const rawLo = region?.vmAddr != null && region?.size != null ? safeBigInt(region.vmAddr) : null;
-    const rawSize = rawLo != null ? safeBigInt(region.size) : null;
-    const lo = rawLo != null && rawSize != null ? rawLo : null;
-    const hi = lo != null ? lo + rawSize : null;
-    const ownerMatches = [];
-    for (const [key, entry] of normalizedClassOwners.entries()) {
-      if (lo != null && (entry.addr < lo || entry.addr >= hi)) continue;
-      let bestMatch = null;
-      const evalOwner = (owner, weight, matchKind) => {
-        const normOwner = normalizeCallableName(owner);
-        if (matcher && !matcher.test(owner) && !(normOwner && matcher.test(normOwner))) return;
-        const m = matchName(goal, owner);
-        if (!m) return;
-        const v = vendorOf(classFromSymbol(owner) || owner, vendors);
-        const isVendor = !!v;
-        const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-        const effScore = m.score * weight;
-        const cand = {
-          key,
-          entry,
-          owner,
-          m,
-          matchKind,
-          effScore,
-          isVendor,
-          vendorConflict,
-        };
-        if (
-          !bestMatch
-          || (cand.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
-          || ((cand.vendorConflict === bestMatch.vendorConflict) && (
-            cand.effScore > bestMatch.effScore
-            || (cand.effScore === bestMatch.effScore && cand.owner < bestMatch.owner)
-          ))
-        ) {
-          bestMatch = cand;
-        }
-      };
+    const usePresetOwnerBuckets = !!(
+      isExactPreset
+      && ctx
+      && ctx.classOwners === classOwners
+      && ctx.regionLo === lo
+      && ctx.regionHi === hi
+      && ctx.presetOwnerBuckets instanceof Map
+    );
 
-      let primaryVendorConflict = false;
-      if (entry.primaryOwner) {
-        const pv = vendorOf(classFromSymbol(entry.primaryOwner) || entry.primaryOwner, vendors);
-        primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv));
-        evalOwner(entry.primaryOwner, 1, 'primary');
-      }
-      if (!bestMatch && !primaryVendorConflict && entry.sharedOwners.length > 0) {
-        for (const shared of entry.sharedOwners) {
-          // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
-          if (entry.primaryOwner) {
-            const sv = vendorOf(classFromSymbol(shared) || shared, vendors);
-            if (sv && vendorConflicts(goal.id, sv)) continue;
-          }
-          evalOwner(shared, 0.75, 'shared');
-        }
-      }
-      if (bestMatch) ownerMatches.push(bestMatch);
-    }
-
-    ownerMatches.sort((a, b) => (
-      (a.vendorConflict ? 1 : 0) - (b.vendorConflict ? 1 : 0)
-      || (a.isVendor ? 1 : 0) - (b.isVendor ? 1 : 0)
-      || b.effScore - a.effScore
-      || (a.matchKind === 'primary' ? 0 : 1) - (b.matchKind === 'primary' ? 0 : 1)
-      || a.owner.length - b.owner.length
-      || (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0)
-      || compareAddr(a.entry.addr, b.entry.addr)
-    ));
-
-    let newOwnerMatchCount = 0;
     let ownerCapped = false;
     const keptOwnerMatches = [];
-    for (const match of ownerMatches) {
-      if (byAddr.has(match.key)) {
-        keptOwnerMatches.push(match);
-      } else if (newOwnerMatchCount < 400) {
-        keptOwnerMatches.push(match);
-        newOwnerMatchCount++;
-      } else {
-        ownerCapped = true;
+    if (usePresetOwnerBuckets) {
+      const matchedClassMap = new Map();
+      const primaryGroups = [];
+      for (const [owner, bucket] of ctx.presetOwnerBuckets) {
+        if (matcher) {
+          const nonAscii = bucket.nonAscii;
+          if (!bucket.rawMatchedAll || !testDualMatcher(matcher, owner, nonAscii)) {
+            if (bucket.normName === undefined) bucket.normName = normalizeCallableName(owner);
+            if (!bucket.normName || !testDualMatcher(matcher, bucket.normName, nonAscii)) continue;
+          }
+        }
+        if (bucket.normName === undefined) bucket.normName = normalizeCallableName(owner);
+        const m = matchName(goal, owner, bucket.normName);
+        if (!m) continue;
+        const v = getVendor(owner);
+        const isVendor = !!v;
+        const vendorConflict = !!(v && vendorConflicts(goal.id, v));
+        const hit = { owner, m, vendor: v, isVendor, vendorConflict, effScore: m.score, bucket };
+        matchedClassMap.set(owner, hit);
+        if (bucket.primaryEntries.length > 0) primaryGroups.push(hit);
+      }
+
+      if (matchedClassMap.size > 0) {
+        const evalSharedEntry = (entry) => {
+          let primaryVendorConflict = false;
+          if (entry.primaryOwner) {
+            const pv = getVendor(entry.primaryOwner);
+            primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv));
+          }
+          if (primaryVendorConflict) return null;
+          let bestMatch = null;
+          const shared = entry.sharedOwners;
+          for (let i = 0; i < shared.length; i++) {
+            const owner = shared[i];
+            const ev = matchedClassMap.get(owner);
+            if (!ev) continue;
+            // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
+            if (entry.primaryOwner && ev.vendorConflict) continue;
+            const effScore = ev.m.score * 0.75;
+            if (
+              !bestMatch
+              || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
+              || ((ev.vendorConflict === bestMatch.vendorConflict) && (
+                effScore > bestMatch.effScore
+                || (effScore === bestMatch.effScore && owner < bestMatch.owner)
+              ))
+            ) {
+              bestMatch = {
+                key: entry.addr.toString(),
+                entry,
+                owner,
+                m: ev.m,
+                matchKind: 'shared',
+                effScore,
+                isVendor: ev.isVendor,
+                vendorConflict: ev.vendorConflict,
+              };
+            }
+          }
+          return bestMatch;
+        };
+
+        let sharedTouched = null;
+        for (const hit of matchedClassMap.values()) {
+          const se = hit.bucket.sharedEntries;
+          if (se.length > 0) {
+            if (!sharedTouched) sharedTouched = new Set();
+            for (let i = 0; i < se.length; i++) {
+              const entry = se[i];
+              if (entry.primaryOwner && matchedClassMap.has(entry.primaryOwner)) continue;
+              sharedTouched.add(entry);
+            }
+          }
+        }
+
+        const sharedMatches = [];
+        if (sharedTouched && sharedTouched.size > 0) {
+          for (const entry of sharedTouched) {
+            const bm = evalSharedEntry(entry);
+            if (bm) sharedMatches.push(bm);
+          }
+          if (sharedMatches.length > 1) {
+            sharedMatches.sort((a, b) => (
+              (a.vendorConflict ? 1 : 0) - (b.vendorConflict ? 1 : 0)
+              || (a.isVendor ? 1 : 0) - (b.isVendor ? 1 : 0)
+              || b.effScore - a.effScore
+              || a.owner.length - b.owner.length
+              || (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0)
+              || compareAddr(a.entry.addr, b.entry.addr)
+            ));
+          }
+        }
+
+        if (primaryGroups.length > 1) {
+          primaryGroups.sort((a, b) => (
+            (a.vendorConflict ? 1 : 0) - (b.vendorConflict ? 1 : 0)
+            || (a.isVendor ? 1 : 0) - (b.isVendor ? 1 : 0)
+            || b.effScore - a.effScore
+            || a.owner.length - b.owner.length
+            || (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0)
+          ));
+        }
+
+        const primaryBeforeShared = (pg, sm) => {
+          const vcDiff = (pg.vendorConflict ? 1 : 0) - (sm.vendorConflict ? 1 : 0);
+          if (vcDiff !== 0) return vcDiff < 0;
+          const ivDiff = (pg.isVendor ? 1 : 0) - (sm.isVendor ? 1 : 0);
+          if (ivDiff !== 0) return ivDiff < 0;
+          const scDiff = sm.effScore - pg.effScore;
+          if (scDiff !== 0) return scDiff < 0;
+          return true; // matchKind: 'primary' (0) < 'shared' (1)
+        };
+
+        let pi = 0;
+        let peIdx = 0;
+        let si = 0;
+        let newOwnerMatchCount = 0;
+        const existingMatched = byAddr.size > 0 ? new Set() : null;
+
+        while (newOwnerMatchCount < 400 && (pi < primaryGroups.length || si < sharedMatches.length)) {
+          const hasP = pi < primaryGroups.length;
+          const hasS = si < sharedMatches.length;
+          let takePrimary;
+          if (hasP && hasS) {
+            takePrimary = primaryBeforeShared(primaryGroups[pi], sharedMatches[si]);
+          } else {
+            takePrimary = hasP;
+          }
+          if (takePrimary) {
+            const pg = primaryGroups[pi];
+            const pe = pg.bucket.primaryEntries;
+            const entry = pe[peIdx++];
+            if (peIdx >= pe.length) { pi++; peIdx = 0; }
+            const key = entry.addr.toString();
+            const match = {
+              key,
+              entry,
+              owner: pg.owner,
+              m: pg.m,
+              matchKind: 'primary',
+              effScore: pg.effScore,
+              isVendor: pg.isVendor,
+              vendorConflict: pg.vendorConflict,
+            };
+            if (existingMatched && byAddr.has(key)) {
+              keptOwnerMatches.push(match);
+              existingMatched.add(key);
+            } else {
+              keptOwnerMatches.push(match);
+              newOwnerMatchCount++;
+            }
+          } else {
+            const match = sharedMatches[si++];
+            if (existingMatched && byAddr.has(match.key)) {
+              keptOwnerMatches.push(match);
+              existingMatched.add(match.key);
+            } else {
+              keptOwnerMatches.push(match);
+              newOwnerMatchCount++;
+            }
+          }
+        }
+
+        // After hitting the 400 new-candidate cap, resolve any remaining existing
+        // candidates via O(|byAddr|) lookup instead of expanding/sorting thousands
+        // of capped primaryEntries.
+        if (pi < primaryGroups.length || si < sharedMatches.length) {
+          let remainingTotal = sharedMatches.length - si;
+          if (pi < primaryGroups.length) {
+            remainingTotal += primaryGroups[pi].bucket.primaryEntries.length - peIdx;
+            for (let k = pi + 1; k < primaryGroups.length; k++) {
+              remainingTotal += primaryGroups[k].bucket.primaryEntries.length;
+            }
+          }
+          let extraExisting = 0;
+          if (existingMatched) {
+            for (const [key, c] of byAddr.entries()) {
+              if (existingMatched.has(key)) continue;
+              const a = typeof c.addr === 'bigint' ? c.addr : safeBigInt(c.addr);
+              if (a == null) continue;
+              const entry = normalizedClassOwners.get(a);
+              if (!entry) continue;
+              if (lo != null && (entry.addr < lo || entry.addr >= hi)) continue;
+              if (entry.primaryOwner) {
+                const hit = matchedClassMap.get(entry.primaryOwner);
+                if (hit) {
+                  keptOwnerMatches.push({
+                    key,
+                    entry,
+                    owner: hit.owner,
+                    m: hit.m,
+                    matchKind: 'primary',
+                    effScore: hit.effScore,
+                    isVendor: hit.isVendor,
+                    vendorConflict: hit.vendorConflict,
+                  });
+                  extraExisting++;
+                  continue;
+                }
+              }
+              if (entry.sharedOwners.length > 0) {
+                const bm = evalSharedEntry(entry);
+                if (bm) {
+                  keptOwnerMatches.push(bm);
+                  extraExisting++;
+                }
+              }
+            }
+          }
+          if (remainingTotal > extraExisting) ownerCapped = true;
+        }
+      }
+    } else {
+      const ownerEvalCache = new Map();
+      const evalOwnerCached = (owner) => {
+        let cached = ownerEvalCache.get(owner);
+        if (cached !== undefined) return cached;
+        const normOwner = normalizeCallableName(owner);
+        const nonAscii = NON_ASCII_RE.test(owner);
+        if (matcher && !testDualMatcher(matcher, owner, nonAscii) && !(normOwner && testDualMatcher(matcher, normOwner, nonAscii))) {
+          ownerEvalCache.set(owner, null);
+          return null;
+        }
+        const m = matchName(goal, owner, normOwner);
+        if (!m) {
+          ownerEvalCache.set(owner, null);
+          return null;
+        }
+        const v = getVendor(owner);
+        const isVendor = !!v;
+        const vendorConflict = !!(v && vendorConflicts(goal.id, v));
+        cached = { m, isVendor, vendorConflict };
+        ownerEvalCache.set(owner, cached);
+        return cached;
+      };
+
+      const ownerMatches = [];
+      for (const entry of normalizedClassOwners.values()) {
+        if (lo != null && (entry.addr < lo || entry.addr >= hi)) continue;
+        let bestMatch = null;
+        if (entry.primaryOwner) {
+          const ev = evalOwnerCached(entry.primaryOwner);
+          if (ev) {
+            bestMatch = {
+              key: entry.addr.toString(),
+              entry,
+              owner: entry.primaryOwner,
+              m: ev.m,
+              matchKind: 'primary',
+              effScore: ev.m.score,
+              isVendor: ev.isVendor,
+              vendorConflict: ev.vendorConflict,
+            };
+          }
+        }
+        if (!bestMatch && entry.sharedOwners.length > 0) {
+          let primaryVendorConflict = false;
+          if (entry.primaryOwner) {
+            const pv = getVendor(entry.primaryOwner);
+            primaryVendorConflict = !!(pv && vendorConflicts(goal.id, pv));
+          }
+          if (!primaryVendorConflict) {
+            const shared = entry.sharedOwners;
+            for (let i = 0; i < shared.length; i++) {
+              const owner = shared[i];
+              const ev = evalOwnerCached(owner);
+              if (!ev) continue;
+              // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
+              if (entry.primaryOwner && ev.vendorConflict) continue;
+              const effScore = ev.m.score * 0.75;
+              if (
+                !bestMatch
+                || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
+                || ((ev.vendorConflict === bestMatch.vendorConflict) && (
+                  effScore > bestMatch.effScore
+                  || (effScore === bestMatch.effScore && owner < bestMatch.owner)
+                ))
+              ) {
+                bestMatch = {
+                  key: entry.addr.toString(),
+                  entry,
+                  owner,
+                  m: ev.m,
+                  matchKind: 'shared',
+                  effScore,
+                  isVendor: ev.isVendor,
+                  vendorConflict: ev.vendorConflict,
+                };
+              }
+            }
+          }
+        }
+        if (bestMatch) ownerMatches.push(bestMatch);
+      }
+
+      ownerMatches.sort((a, b) => (
+        (a.vendorConflict ? 1 : 0) - (b.vendorConflict ? 1 : 0)
+        || (a.isVendor ? 1 : 0) - (b.isVendor ? 1 : 0)
+        || b.effScore - a.effScore
+        || (a.matchKind === 'primary' ? 0 : 1) - (b.matchKind === 'primary' ? 0 : 1)
+        || a.owner.length - b.owner.length
+        || (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0)
+        || compareAddr(a.entry.addr, b.entry.addr)
+      ));
+
+      let newOwnerMatchCount = 0;
+      for (const match of ownerMatches) {
+        if (byAddr.has(match.key)) {
+          keptOwnerMatches.push(match);
+        } else if (newOwnerMatchCount < 400) {
+          keptOwnerMatches.push(match);
+          newOwnerMatchCount++;
+        } else {
+          ownerCapped = true;
+        }
       }
     }
     if (ownerCapped) notes.push('class-owner-matches-capped');
@@ -578,7 +1279,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     const key = c.addr.toString();
     if (vendorChecked.has(key)) return;
     vendorChecked.add(key);
-    const vendor = vendorOfCandidate(c, vendors);
+    const vendor = vendorOfCandidate(c, getVendor);
     if (!vendor) return;
     c.vendor = vendor;
     if (vendorConflicts(goal.id, vendor)) {
@@ -593,13 +1294,14 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
 
   const taintedName = (name, addr = null) => {
     if (name) {
-      const v = vendorOf(classFromSymbol(name) || name, vendors);
+      const v = getVendor(name);
       if (v && vendorConflicts(goal.id, v)) return true;
     }
     if (normalizedClassOwners && addr != null) {
-      const ownerInfo = normalizedClassOwners.get(addr.toString());
+      const a = typeof addr === 'bigint' ? addr : safeBigInt(addr);
+      const ownerInfo = a != null ? normalizedClassOwners.get(a) : null;
       if (ownerInfo) {
-        const ov = vendorOfClassOwners(ownerInfo.primaryOwner, ownerInfo.sharedOwners, vendors);
+        const ov = vendorOfClassOwners(ownerInfo.primaryOwner, ownerInfo.sharedOwners, getVendor);
         if (ov && vendorConflicts(goal.id, ov)) return true;
       }
     }
@@ -607,7 +1309,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   };
   const tainted = (c) => {
     if (!c) return false;
-    const v = vendorOfCandidate(c, vendors);
+    const v = vendorChecked.has(c.addr.toString()) ? (c.vendor || null) : vendorOfCandidate(c, getVendor);
     return !!v && vendorConflicts(goal.id, v);
   };
   if (hasProgram) {
@@ -621,11 +1323,11 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       if (seedTainted) continue;
       let calleeNameHits = 0;
       let callerNameHits = 0;
-      const range = program.functionRange(seed.addr);
+      const range = getFunctionRange(seed.addr);
       /* Unknown end means "unknown body", never "from here to EOF". Callee
          evidence is valid only for an exact, bounded containing function. */
       if (range && range.start === seed.addr && range.end != null) {
-        for (const callee of program.calleesOf(range.start, range.end, 40)) {
+        for (const callee of getCallees(range.start, range.end)) {
           if (callee.addr == null || callee.addr === seed.addr) continue;
           const name = symbolNameAt(callee.addr);
           const existingCallee = byAddr.get(callee.addr.toString());
@@ -646,7 +1348,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         }
       } else notes.push('callee-range-unknown:' + seed.addr.toString());
 
-      for (const caller of program.callersOf(seed.addr, 40)) {
+      for (const caller of getCallers(seed.addr)) {
         if (caller.addr == null || caller.addr === seed.addr) continue;
         const name = symbolNameAt(caller.addr);
         const existingCaller = byAddr.get(caller.addr.toString());
@@ -674,7 +1376,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   for (const c of byAddr.values()) {
     if (!hasProgram) break;
     if (c.score <= 10 && c.vendor && vendorConflicts(goal.id, c.vendor)) continue;
-    const called = program.callCountOf(c.addr);
+    const called = getCallCount(c.addr);
     if (called >= 3) {
       const isConstGetter = !!(c.name && symbolMutationKind(c.name).kind === 'const-getter');
       const hasStrong = (c.strings || []).some((s) => s.score >= 0.8) || c.reasons.some((r) => (r.code === REASON.NAME || r.code === REASON.CLASS_OWNER) && r.points >= 18);
@@ -682,9 +1384,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       addReason(c, REASON.POPULAR, popPoints, { n: called, complete: !program.callsCapped });
     }
     c.calledCount = called;
-    const range = program.functionRange(c.addr);
+    const range = getFunctionRange(c.addr);
     if (!range || range.start !== c.addr || range.end == null) continue;
-    const stats = program.statsOf(range.start, range.end);
+    const stats = getStats(range.start, range.end);
     c.stats = stats; c.range = range;
     if (!stats.total) continue;
     if (expects.numeric && stats.numeric > 0) addReason(c, REASON.NUMERIC, Math.min(POINTS[REASON.NUMERIC], 4 * stats.numeric), { mul: stats.mul, div: stats.div, fmul: stats.fmul, farith: stats.farith, complete: stats.covered !== false });

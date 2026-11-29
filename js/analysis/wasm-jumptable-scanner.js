@@ -21,7 +21,7 @@ import {
   decodeAddImm,
 } from './arm64-insn-bits.js';
 
-const SCRATCH_CHUNK_MAX = 1536 * 1024;
+const SCRATCH_CHUNK_MAX = 1280 * 1024;
 const OVERLAP = 128; // 8-byte aligned, 32 ARM64 instructions (> 24 + 4 lookback)
 const SAFE_MAX_OUT = 262144;
 const CHUNK_MAX_OUT = 8192; // 192KB/chunk (8192 * 24B)

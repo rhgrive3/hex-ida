@@ -185,7 +185,7 @@ function normalizeMemory(value, code, { mask = false } = {}) {
       widthBits: entry.widthBits,
     };
   });
-  out.sort((a, b) => a.address.localeCompare(b.address) || a.widthBits - b.widthBits);
+  out.sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : 0) || a.widthBits - b.widthBits);
   const seen = new Set();
   for (const entry of out) {
     const id = `${entry.address}/${entry.widthBits}`;

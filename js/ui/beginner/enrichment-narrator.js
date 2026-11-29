@@ -121,7 +121,6 @@ export function narrateV6Enrichment(v6Enrichment, { rawName = null } = {}) {
 
   const providedRawName = nonEmptyString(rawName);
   const enrichmentRawName = nonEmptyString(v6Enrichment.rawName);
-  const compareRawName = rawName ?? v6Enrichment.rawName;
   const effectiveRawName = providedRawName || enrichmentRawName;
   const demangledName = nonEmptyString(v6Enrichment.demangledName);
   const explicitDisplayName = nonEmptyString(v6Enrichment.displayName);
@@ -154,7 +153,7 @@ export function narrateV6Enrichment(v6Enrichment, { rawName = null } = {}) {
   const displayName = semanticDisplayName || explicitDisplayName || demangledName || hexsigName || effectiveRawName || null;
 
   // 1. Demangled symbol name (guarded so plain C names like main === main do not misfire)
-  const isActuallyDemangled = Boolean(demangledName && demangledName !== compareRawName);
+  const isActuallyDemangled = Boolean(demangledName && demangledName !== effectiveRawName);
   if (isActuallyDemangled) {
     addBadge('demangled', pick('名前を復元済み', 'Demangled Name'), 'info');
     addSummary(pick(

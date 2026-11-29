@@ -7,7 +7,12 @@ import { queryStrings } from "../explorer-index.js";
 export function showJump(app) {
   const region = app.store.get("currentRegion");
   if (!region) return;
-  const sheet = new Sheet(t("jump.title"));
+  let focusTimer = null;
+  const sheet = new Sheet(t("jump.title"), {
+    onClose: () => {
+      if (focusTimer != null) { clearTimeout(focusTimer); focusTimer = null; }
+    },
+  });
 
   const field = el("div", "field");
   const input = el("input");
@@ -33,7 +38,14 @@ export function showJump(app) {
   }));
   quick.append(tapRow(t("jump.sectionEnd"), {
     right: addrHex(region.vmAddr + region.size),
-    onTap: () => { sheet.close(); app.viewer.goToRow(app.viewer.totalRows - 1, "top"); },
+    onTap: () => {
+      sheet.close();
+      if (!app.viewer.totalRows) return;
+      const lastRow = typeof app.viewer.totalRowsBig === "bigint" && app.viewer.totalRowsBig > 0n
+        ? app.viewer.totalRowsBig - 1n
+        : app.viewer.totalRows - 1;
+      app.viewer.goToRow(lastRow, "top");
+    },
   }));
   const slice = app.currentSlice();
   if (slice && slice.info && slice.info.entry != null) {
@@ -70,7 +82,7 @@ export function showJump(app) {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter") go();
   });
-  setTimeout(() => input.focus(), 50);
+  focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50);
 
   function resolveExactSymbolOrBookmark(raw) {
     const q = String(raw || "").trim().toLowerCase();
@@ -164,12 +176,17 @@ export function showJump(app) {
 export function showSearch(app) {
   const region = app.store.get("currentRegion");
   if (!region) return;
+  const initialGen = app?.backend?.gen;
+  const initialFile = app?.store?.get?.("fileInfo");
+  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   let runSeq = 0;
   let closed = false;
+  let focusTimer = null;
   const sheet = new Sheet(t("search.title"), {
     onClose: () => {
       closed = true;
       runSeq++;
+      if (focusTimer != null) { clearTimeout(focusTimer); focusTimer = null; }
       if (running) { app.backend.cancelSearch(running); running = false; }
       app.backend.onSearchProgress = null;
     },
@@ -213,7 +230,7 @@ export function showSearch(app) {
 
   sheet.body.append(chips, field, bar, status, results);
   setKind(kind);
-  setTimeout(() => input.focus(), 50);
+  focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50);
 
   input.addEventListener("keydown", (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === "Enter") run(); });
 
@@ -240,6 +257,21 @@ export function showSearch(app) {
       app.goToAddress(v, { announce: true });
       return;
     }
+    const params = { regionId: region.id, kind, from: 0 };
+    if (kind === "hex") {
+      const pat = parseHexPattern(q);
+      if (!pat) { toast(t("search.badHex")); return; }
+      params.hex = pat;
+    } else if (kind === "num") {
+      const hexText = numberPattern(q);
+      const pat = hexText ? parseHexPattern(hexText) : null;
+      if (!pat) { toast(t("search.badNum")); return; }
+      params.kind = "hex";
+      params.hex = pat;
+    } else {
+      params.query = q;
+    }
+
     const seq = ++runSeq;
     if (running) app.backend.cancelSearch(running);
 
@@ -249,31 +281,25 @@ export function showSearch(app) {
     running = true;
     goBtn.textContent = t("btn.stop");
 
-    const params = { regionId: region.id, kind, from: 0 };
-    if (kind === "hex") {
-      const pat = parseHexPattern(q);
-      if (!pat) { toast(t("search.badHex")); running = false; goBtn.textContent = t("btn.find"); return; }
-      params.hex = pat;
-    } else if (kind === "num") {
-      const hexText = numberPattern(q);
-      const pat = hexText ? parseHexPattern(hexText) : null;
-      if (!pat) { toast(t("search.badNum")); running = false; goBtn.textContent = t("btn.find"); return; }
-      params.kind = "hex";
-      params.hex = pat;
-    } else {
-      params.query = q;
-    }
-
     const progress = (p) => {
-      if (closed || seq !== runSeq || !sheet.root.isConnected || !p.all) return;
+      if (closed || seq !== runSeq || !sheet.root.isConnected || !isCurrentBinary() || !p?.all) return;
       fill.style.width = Math.min(100, Math.round((p.done / p.all) * 100)) + "%";
-      status.textContent = t("search.searchingN", { n: p.hits });
+      status.textContent = t("search.searchingN", { n: p.hits ?? 0 });
     };
 
-    const request = app.backend.search(params, progress);
+    let request;
+    try {
+      request = app.backend.search(params, progress);
+    } catch (err) {
+      running = false;
+      goBtn.textContent = t("btn.find");
+      status.textContent = "";
+      alertDialog(t("search.failed"), userError(err));
+      return;
+    }
     running = request;
-    request.then((res) => {
-      if (closed || seq !== runSeq || !sheet.root.isConnected) return;
+    Promise.resolve(request).then((res) => {
+      if (closed || seq !== runSeq || !sheet.root.isConnected || !isCurrentBinary()) return;
       running = false;
       goBtn.textContent = t("btn.find");
       fill.style.width = "100%";
@@ -285,7 +311,7 @@ export function showSearch(app) {
       }
       render(res.results);
     }).catch((err) => {
-      if (closed || seq !== runSeq || !sheet.root.isConnected) return;
+      if (closed || seq !== runSeq || !sheet.root.isConnected || !isCurrentBinary()) return;
       const cancelled = err?.name === "AbortError" || err?.code === "ABORT_ERR";
       running = false;
       goBtn.textContent = t("btn.find");
@@ -315,8 +341,8 @@ export function showSearch(app) {
       const end = Math.min(items.length, shown + PAGE);
       for (; shown < end; shown++) {
         const it = items[shown];
-        frag.append(tapRow(addrText(it.addr), {
-          sub: it.text,
+        frag.append(tapRow(it?.addr != null ? addrText(it.addr) : "—", {
+          sub: it?.text ?? "",
           onTap: () => {
             sheet.close();
             if (it.addr != null && typeof app.goToAddress === "function") {
@@ -386,6 +412,9 @@ async function awaitConsumer(promise, signal) {
 export function showStrings(app) {
   const info = app.store.get('fileInfo');
   if (!info) { toast(t('err.openFirst')); return; }
+  const initialGen = app?.backend?.gen;
+  const initialFile = info;
+  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   const controller = new AbortController();
   let queryController = null;
   const sheet = new Sheet(t('strings.title'), {
@@ -397,7 +426,7 @@ export function showStrings(app) {
   });
   const regions = app.store.get('regions') || [];
   const candidates = regions.filter((r) => r.size > 0n &&
-    (r.cstrings || /string|cstring|objc_method|objc_class|__const/i.test(r.section || '')));
+    (r.cstrings || /string|cstring|objc_methname|objc_method|objc_classname|objc_class|oslogstring|const|ustring|swift5_reflstr/i.test(r.section || '')));
   const currentRegion = app.store.get('currentRegion');
   const targets = candidates.length ? candidates : (currentRegion ? [currentRegion] : []);
   let active = targets[0] || null;
@@ -422,13 +451,18 @@ export function showStrings(app) {
     const serial = ++renderSerial;
     queryController?.abort('strings-query-superseded');
     queryController = null;
-    if (!collection || !active || controller.signal.aborted) return;
+    if (controller.signal.aborted || !collection) return;
+    if (!active) {
+      status.textContent = t('strings.none');
+      results.replaceChildren(tapRow(t('strings.none'), { disabled:true }));
+      return;
+    }
     const activeQuery = new AbortController();
     queryController = activeQuery;
     const rows = rowsByRegion.get(active.id) || [];
     try {
       const filtered = await queryStrings(rows, input.value, { signal:activeQuery.signal, limit:600 });
-      if (controller.signal.aborted || activeQuery.signal.aborted || serial !== renderSerial || !sheet.root.isConnected) return;
+      if (controller.signal.aborted || activeQuery.signal.aborted || serial !== renderSerial || !sheet.root.isConnected || !isCurrentBinary()) return;
       results.replaceChildren();
       const pageSize = 120;
       let shown = 0;
@@ -480,38 +514,62 @@ export function showStrings(app) {
         updateStatus();
       }
     } catch (error) {
-      if (controller.signal.aborted || activeQuery.signal.aborted || error?.name === 'AbortError') return;
+      if (controller.signal.aborted || activeQuery.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
+      status.textContent = '';
       alertDialog(t('search.failed'), userError(error));
     }
   };
 
-  for (const region of targets) {
+  const targetIds = new Set(targets.map((r) => r.id));
+  const syncChipPressed = () => {
+    for (const child of chips.children) child.setAttribute('aria-pressed', String(child._region === active));
+  };
+  const addRegionChip = (region) => {
     const chip = button(region.section || region.name, 'chip', () => {
       active = region;
-      for (const child of chips.children) child.setAttribute('aria-pressed', String(child._region === region));
+      syncChipPressed();
       void renderRows();
     });
     chip._region = region;
     chip.setAttribute('aria-pressed', String(region === active));
     chips.append(chip);
-  }
-  input.addEventListener('input', () => { void renderRows(); });
+  };
+  for (const region of targets) addRegionChip(region);
+  input.addEventListener('input', (e) => { if (e?.isComposing) return; void renderRows(); });
+  input.addEventListener('compositionend', () => { void renderRows(); });
 
   void (async () => {
     try {
       collection = await awaitConsumer(app.ensureStrings?.(), controller.signal);
       throwIfPanelAborted(controller.signal);
-      if (!Array.isArray(collection) || !sheet.root.isConnected) return;
+      if (!sheet.root.isConnected || !isCurrentBinary()) return;
+      if (!Array.isArray(collection)) {
+        status.textContent = t('strings.none');
+        results.replaceChildren(tapRow(t('strings.none'), { disabled:true }));
+        return;
+      }
       for (const row of collection) {
         const id = row?.region?.id;
         if (id == null) continue;
+        if (!targetIds.has(id) && row.region) {
+          targetIds.add(id);
+          targets.push(row.region);
+          addRegionChip(row.region);
+        }
         const bucket = rowsByRegion.get(id) || [];
         bucket.push(row);
         rowsByRegion.set(id, bucket);
       }
+      if (!active || !(rowsByRegion.get(active.id)?.length)) {
+        const firstWithRows = targets.find((r) => (rowsByRegion.get(r.id)?.length || 0) > 0);
+        if (firstWithRows) {
+          active = firstWithRows;
+          syncChipPressed();
+        }
+      }
       await renderRows();
     } catch (error) {
-      if (controller.signal.aborted || error?.name === 'AbortError') return;
+      if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
       status.textContent = '';
       alertDialog(t('search.failed'), userError(error));
     }
@@ -522,6 +580,9 @@ export function showStrings(app) {
 export function showXrefs(app, target) {
   const api = app?.analysisQueries;
   if (!api) return;
+  const initialGen = app?.backend?.gen;
+  const initialFile = app?.store?.get?.('fileInfo');
+  const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   const controller = new AbortController();
   const sheet = new Sheet(t('xref.title'), { onClose:() => controller.abort('xrefs-sheet-closed') });
   const status = el('div', 'hint', t('xref.scanning'));
@@ -613,7 +674,7 @@ export function showXrefs(app, target) {
         { offset:requestedOffset, limit:pageSize },
         { signal:controller.signal },
       );
-      if (controller.signal.aborted || !sheet.root.isConnected) return;
+      if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
 
       const rowsValid = Array.isArray(page?.value);
       const rows = rowsValid ? page.value : [];
@@ -676,8 +737,13 @@ export function showXrefs(app, target) {
       results.append(more);
       updateStatus();
     } catch (error) {
-      if (controller.signal.aborted || error?.name === 'AbortError') return;
-      status.textContent = '';
+      if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
+      if (loaded > 0) {
+        updateStatus();
+        if (nextOffset != null && sheet.root.isConnected) results.append(more);
+      } else {
+        status.textContent = '';
+      }
       alertDialog(t('search.failed'), userError(error));
     } finally {
       loading = false;
@@ -687,10 +753,10 @@ export function showXrefs(app, target) {
   void (async () => {
     try {
       snapshot = await api.snapshot({ signal:controller.signal });
-      if (controller.signal.aborted || !sheet.root.isConnected) return;
+      if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
       await loadNext();
     } catch (error) {
-      if (controller.signal.aborted || error?.name === 'AbortError') return;
+      if (controller.signal.aborted || error?.name === 'AbortError' || !isCurrentBinary()) return;
       status.textContent = '';
       alertDialog(t('search.failed'), userError(error));
     }

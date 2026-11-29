@@ -486,8 +486,13 @@ export class DynamicTaskGraph {
       onGraphCancel = () => reject(graphError('cancelled', this.cancelReason || 'cancelled'));
       signal.addEventListener('abort', onGraphCancel, { once: true });
     });
+    cancellation.catch(() => {});
     try {
-      if (remaining == null) return await Promise.race([Promise.resolve().then(operation), cancellation]);
+      if (remaining == null) {
+        const op = Promise.resolve().then(operation);
+        op.catch(() => {});
+        return await Promise.race([op, cancellation]);
+      }
       const settled = await Promise.race([settleWithin(operation, remaining), cancellation]);
       if (!settled.settled) throw this.attemptDeadlineFailure(deadlineErrorCode(deadline), task, phase);
       if (settled.error) throw settled.error;

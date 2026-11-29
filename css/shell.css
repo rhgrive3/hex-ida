@@ -69,7 +69,7 @@
   background: var(--ui-bg);
 }
 .product-ui-ready .ui-product-chrome:focus-within {
-  z-index: var(--ui-z-popover);
+  z-index: calc(var(--ui-z-sticky) + 10);
 }
 
 .product-ui-ready .ui-command-center {

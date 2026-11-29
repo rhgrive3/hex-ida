@@ -7,7 +7,7 @@ export function probeWasm(bytes) {
   if (!bytes || bytes.length < 8) return { supported: false, confidence: 0, reason: 'too-small' };
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (u8[0] === 0x00 && u8[1] === 0x61 && u8[2] === 0x73 && u8[3] === 0x6d) {
-    const version = u8[4] | (u8[5] << 8) | (u8[6] << 16) | (u8[7] << 24);
+    const version = (u8[4] | (u8[5] << 8) | (u8[6] << 16) | (u8[7] << 24)) >>> 0;
     if (version === 1) return { supported: true, confidence: 1.0, formatVersion: '1', vmSpecEdition: 'core-3.0' };
     // Only version 1 is openable; the public probe must not claim support
     // for versions openManagedImage would reject (#5384).

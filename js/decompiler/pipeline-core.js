@@ -1138,7 +1138,9 @@ function memoryLocation(inst, state) {
       ? offsetText : off.toString(16).toUpperCase();
     const fallbackName = isReceiver ? `field_${receiverOffsetText}` : `field_${off.toString(16).toUpperCase()}`;
     const name = safeIdent(isReceiver ? fallbackName : (known?.name || fallbackName));
-    const access = expr.field(base, name, off, Number(loc.size || inst?.size || 64), origin(inst));
+    const fieldBytes = Number(loc.size || inst?.size || 0);
+    const fieldBits = fieldBytes > 0 ? fieldBytes * 8 : 64;
+    const access = expr.field(base, name, off, fieldBits, origin(inst));
     const member = isReceiver ? currentCppMember(state.opts, state.ir, baseVal, off) : null;
     const memberType = cppMemberTypeLabel(member);
     const text = `${printExpression(access, 0, exprPrintOpts(state))}${memberType ? ` /* ${memberType} */` : ''}`;

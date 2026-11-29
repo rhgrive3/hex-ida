@@ -1,6 +1,6 @@
 # Decompiler Transform Budgets & Presentation Passes
 
-Last updated: 2026-11-28
+Last updated: 2026-11-29
 
 ## Execution Profiles (`js/decompiler/profiles.js`)
 
@@ -29,7 +29,7 @@ During normal `fast` decompilation, deterministic work limits are the primary st
 - Supplying `deterministicTransforms: true` disables transform wall-clock deadlines while keeping all deterministic work limits active.
 - Results remain structurally valid after either work-limit or deadline truncation.
 
-## Clean View & Post-Emit Presentation (`js/decompiler/clean-view.js`, `js/decompiler/apple-arc-swift-pass.js`)
+## Clean View & Post-Emit Presentation (`js/decompiler/clean-view.js`, `js/decompiler/apple-arc-swift-pass.js`, `js/decompiler/ida-style.js`, `js/decompiler/line-notes.js`, `js/decompiler/string-literals.js`)
 
 After the core decompiler pipeline emits pseudo-C (`js/decompiler/pipeline-core.js`), the UI and workbench apply the pure, deterministic **Clean View** presentation pass (`formatCleanViewLines` / `formatCleanViewText`, enabled by default in the Pseudo-C tab with a toggle to inspect raw output):
 
@@ -39,7 +39,11 @@ After the core decompiler pipeline emits pseudo-C (`js/decompiler/pipeline-core.
 4. **Consecutive duplicate `__asm` collapse**: Collapses consecutive duplicate `semantic-v2` `__asm(...)` lines (`collapseDuplicateAsm: true`).
 5. **Apple ObjC / Swift / ARC & 4-ABI demangling (`refineAppleSwiftDecompile`)**: Rewrites `_objc_msgSend$<sel>` and direct `objc_msgSend` calls to `[recv sel:args...]`, folds ObjC/Swift ARC retain/release boilerplate, and demangles inline Swift (`$s`/`_$s`), Itanium C++ (`_Z`), Rust (`_R`), and MSVC C++ (`?`) symbols via the unified 4-ABI WASM demangler (`js/analysis/types/core/symbol-demangler.js`).
 
-Clean View is strictly a presentation layer: it never mutates canonical IR, SSA, or proof provenance.
+6. **IDA-style Clean View (`js/decompiler/ida-style.js`)**: Applies IDA-style presentation rewrites (`idaStyleLines`), including pointer-type recovery, constant division formatting, call-arity trimming, `switch` structuring, NZCV flag-to-comparison folding, single-function view normalization, and 32-bit local variable presentation.
+7. **Per-line notes (`js/decompiler/line-notes.js`)**: Generates concise per-line explanations (`explainDecompiledLine`) for rendered pseudo-C lines.
+8. **Real string literals (`js/decompiler/string-literals.js`)**: Resolves and formats concrete binary string literals (`cStringLiteral`, `loadStringLiteralsForApp`) for inline display in IDA-style and provenance views.
+
+Clean View and these post-emit presentation modules are strictly presentation layers: they never mutate canonical IR, SSA, or proof provenance.
 
 ## Relationship to Process-Boundary Timeouts
 

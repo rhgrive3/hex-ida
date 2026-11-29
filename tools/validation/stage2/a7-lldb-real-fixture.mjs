@@ -106,7 +106,8 @@ function lldbCommand(pathname, entry, probeWord) {
 
 export function parseLldbOutput(output, { fixturePath = A7_LLDB_FIXTURE_PATH, entry = null, probeWord = null } = {}) {
   const text = String(output || '');
-  if (!new RegExp(`Current executable set to '.*${fixturePath.replaceAll('/', '[\\\\/]')}' \\(x86_64\\)\\.`).test(text)) throw new Error('a7-lldb-target-profile-mismatch');
+  const escapedFixturePath = String(fixturePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('/', '[\\\\/]');
+  if (!new RegExp(`Current executable set to '.*${escapedFixturePath}' \\(x86_64\\)\\.`).test(text)) throw new Error('a7-lldb-target-profile-mismatch');
   const process = /Process (\d+) launched: .* \(x86-64\)/.exec(text) || /Process (\d+) launched: .* \(x86_64\)/.exec(text);
   if (!process) throw new Error('a7-lldb-process-launch-missing');
   if (!new RegExp(`Process ${process[1]} stopped`).test(text)) throw new Error('a7-lldb-stop-observation-missing');

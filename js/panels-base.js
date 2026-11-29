@@ -402,6 +402,15 @@ function blockListSection(app, model, sheet, region) {
   return ul;
 }
 
+function jumpToRegionRow(app, region, row, { select = true } = {}) {
+  if (region && app.store?.get?.('currentRegion') !== region) {
+    app.selectRegion?.(region, { silent: true });
+  }
+  app.viewer.goToRow(row, 'third');
+  if (select) app.viewer.select(row, false);
+  app.viewer.mark(row);
+}
+
 /** ひとつの「処理」の詳細。ここで初めて ARM64 が出てくる。 */
 export function showBlockDetail(app, model, b, region) {
   const sheet = new Sheet(blockTitle(b));
@@ -467,9 +476,7 @@ export function showBlockDetail(app, model, b, region) {
   const actions = el('div', 'detail-actions');
   actions.append(button(pick('この処理の先頭へ移動', 'Go to this step'), 'chip', () => {
     sheet.close();
-    app.viewer.goToRow(b.startRow, 'third');
-    app.viewer.select(b.startRow, false);
-    app.viewer.mark(b.startRow);
+    jumpToRegionRow(app, region, b.startRow);
   }));
   body.append(actions);
 }
@@ -921,9 +928,10 @@ function pickCodeRegion(app) {
 /* ── 命令の詳細（このアプリの主役） ──────────────────────── */
 
 export function showDetail(app, row) {
+  let refreshHandler = null;
   const sheet = new Sheet(t('detail.title'), {
     anchor: 'bottom', dim: 'light',
-    onClose: () => { app.detailRefresh = null; },
+    onClose: () => { if (app.detailRefresh === refreshHandler) app.detailRefresh = null; },
   });
   const body = sheet.body;
   const region = app.store.get('currentRegion');
@@ -940,10 +948,11 @@ export function showDetail(app, row) {
   };
   refresh();
   // チャンクが遅れて届いたら、命令名が埋まった時点で描き直す
-  app.detailRefresh = () => {
+  refreshHandler = () => {
     const d = app.viewer.rowData(row);
     if (d && d.mnemonic != null && !container.dataset.filled) refresh();
   };
+  app.detailRefresh = refreshHandler;
 }
 
 function renderDetail(app, sheet, root, d, row, region) {
@@ -1229,10 +1238,10 @@ function prevRow(app, row) {
 
 /** "FD 7B BF A9" → CPU から見た 1 個の 32 ビット値。 */
 function wordValue(hex) {
-  const parts = String(hex).replace(/\s+/g, '').match(/.{2}/g);
-  if (!parts || parts.length !== 4) return null;
+  const clean = String(hex ?? '').replace(/\s+/g, '');
+  if (!/^[0-9a-fA-F]{8}$/.test(clean)) return null;
   let v = 0;
-  for (let i = 3; i >= 0; i--) v = (v * 256) + parseInt(parts[i], 16);
+  for (let i = 3; i >= 0; i--) v = (v * 256) + parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   return v >>> 0;
 }
 
@@ -1283,7 +1292,10 @@ export function instructionMenu(app, row, x, y) {
   const sel = app.viewer.rangeMode ? app.viewer.selectionRange() : null;
   if (sel) { rangeCopyMenu(app, x, y); return; }
 
-  const d = app.viewer.rowData(row) || {};
+  const raw = app.viewer.rowData(row) || {};
+  const resolvedAddress = raw.address ?? app.viewer.rowAddress?.(row) ?? null;
+  const d = resolvedAddress != null && raw.address == null ? { ...raw, address: resolvedAddress } : raw;
+  const hasAddr = d.address != null;
   const asm = ((d.mnemonic || '') + ' ' + (d.operands || '')).trim();
   const sb = semanticBlockAt(app, row);
   const jumpTarget = instructionJumpTarget(d);
@@ -1293,25 +1305,25 @@ export function instructionMenu(app, row, x, y) {
         return targetSym ? prettyName(targetSym) : addrHex(jumpTarget);
       })()
     : null;
-  const hasBookmark = d.address != null && !!app.bookmarks?.has?.(d.address);
+  const hasBookmark = hasAddr && !!app.bookmarks?.has?.(d.address);
   /* AI は 1 行だけ足す。動詞は「AI に聞く…」の下に置いて、このメニューを太らせない。 */
   const assistant = typeof window !== 'undefined' ? window.__hexAi : null;
   menu([
-    ...(d.address != null ? [{ header: addrHex(d.address), sub: asm || null }] : []),
+    ...(hasAddr ? [{ header: addrHex(d.address), sub: asm || null }] : []),
     ...(assistant ? [askAiMenuItem(assistant, instructionAiItems(assistant, { address: d.address, text: asm }), { x, y })] : []),
     ...(jumpTarget != null ? [{
       label: pick(`${jumpLabel} へジャンプ`, `Jump to ${jumpLabel}`),
       action: () => app.goToAddress(jumpTarget, { announce: true }),
     }] : []),
-    { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'pseudocode') },
-    { label: pick('相互参照 (X)', 'Xrefs (X)'),
-      action: () => showXrefs(app, d.address) },
-    { label: pick('名前を付ける (N)', 'Rename (N)'),
-      action: () => showRename(app, functionStartOf(app, d.address)) },
-    { label: pick('メモを書く (;)', 'Comment (;)'),
-      action: () => showComment(app, d.address) },
-    ...(d.address != null && app.bookmarks ? [
+    { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'pseudocode'); } },
+    { label: pick('相互参照 (X)', 'Xrefs (X)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showXrefs(app, d.address); } },
+    { label: pick('名前を付ける (N)', 'Rename (N)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showRename(app, functionStartOf(app, d.address)); } },
+    { label: pick('メモを書く (;)', 'Comment (;)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showComment(app, d.address); } },
+    ...(hasAddr && app.bookmarks ? [
       {
         label: hasBookmark
           ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)')
@@ -1330,7 +1342,7 @@ export function instructionMenu(app, row, x, y) {
         action: () => editInstructionBookmarkNote(app, d.address),
       }] : []),
     ] : []),
-    { label: t('detail.copyAddress'), action: () => copyText(addrHex(d.address), t('toast.copyAddress')) },
+    { label: t('detail.copyAddress'), disabled: !hasAddr, action: () => { if (hasAddr) copyText(addrHex(d.address), t('toast.copyAddress')); } },
     { label: t('detail.copyHex'), action: () => copyText(d.bytes || '', t('toast.copyHex')) },
     { label: t('detail.copyAsm'), action: () => copyText(asm, t('toast.copyAsm')) },
     '-',
@@ -1339,23 +1351,23 @@ export function instructionMenu(app, row, x, y) {
       label: pick('この処理を見る', 'Show this step') + '（' + blockTitle(sb) + '）',
       action: () => showBlockDetail(app, app.semantic.model, sb, app.store.get('currentRegion')),
     }] : []),
-    { label: pick('この関数を調べる', 'Investigate this function'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'report') },
+    { label: pick('この関数を調べる', 'Investigate this function'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'report'); } },
     ...(sb ? [{
       label: pick('この値の行き先を追う', 'Follow this value'),
       action: () => showValueFlow(app, app.semantic.model, row, app.store.get('currentRegion')),
     }] : []),
-    { label: pick('制御フロー図を見る', 'Show control-flow graph'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'flow') },
-    { label: pick('呼び出し図を見る', 'Show call graph'),
-      action: () => openFunctionSurfaceOrToast(app, d.address, 'calls') },
-    { label: pick('引数と戻り値を調べる', 'Show arguments and return value'),
-      action: () => showTypes(app, functionStartOf(app, d.address)) },
-    { label: pick('アドレスの対応を見る', 'Show address mapping'), action: () => showAddressInfo(app, d.address) },
-    { label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'),
-      action: () => showPatchEditor(app, d.address, { mnemonic: d.mnemonic, operands: d.operands, address: d.address }) },
-    { label: pick('ここから実行してみる', 'Run from here'),
-      action: () => showDebugger(app, functionStartOf(app, d.address)) },
+    { label: pick('制御フロー図を見る', 'Show control-flow graph'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'flow'); } },
+    { label: pick('呼び出し図を見る', 'Show call graph'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'calls'); } },
+    { label: pick('引数と戻り値を調べる', 'Show arguments and return value'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showTypes(app, functionStartOf(app, d.address)); } },
+    { label: pick('アドレスの対応を見る', 'Show address mapping'), disabled: !hasAddr, action: () => { if (hasAddr) showAddressInfo(app, d.address); } },
+    { label: pick('この命令を書き換える（パッチ）', 'Patch this instruction'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showPatchEditor(app, d.address, { mnemonic: d.mnemonic, operands: d.operands, address: d.address }); } },
+    { label: pick('ここから実行してみる', 'Run from here'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showDebugger(app, functionStartOf(app, d.address)); } },
     '-',
     { label: t('detail.selectRows'), action: () => app.startSelection(row) },
   ], x, y);
@@ -1777,39 +1789,46 @@ export function showOverview(app) {
         signal: runController.signal,
       });
       if (isStale()) return;
-      const report = await autoAnalyze({
-        cxxFields,
-        strings, program, symbols: app.symbols, region, fields: app.fields,
-        shapes, cryptoScan, recognition,
-        image: wasmInputs.image ?? app.image ?? app.backend?.image ?? null,
-        dataSections: wasmInputs.dataSections ?? (Array.isArray(app.dataSections) ? app.dataSections : null),
-        objcModel: app.objcModel ?? null,
-        swiftModel: app.swiftModel ?? null,
-        codeBytes: wasmInputs.codeBytes ?? app.codeBytes ?? null,
-        dataBytes: app.dataBytes ?? null,
-        textConstBytes: app.textConstBytes ?? null,
-        textConstVa: app.textConstVa ?? null,
-        dataVa: app.dataVa ?? null,
-        imageBase: wasmInputs.imageBase ?? app.imageBase ?? app.image?.imageBase ?? sliceInfo?.textVM ?? null,
-        textVa: wasmInputs.textVa ?? undefined,
-        textLo: wasmInputs.textLo ?? undefined,
-        textHi: wasmInputs.textHi ?? undefined,
-        apisByFunc: wasmInputs.apisByFunc ?? undefined,
-        architecture: wasmInputs.architecture || app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
-        analyze: makeAnalyzer(app, region, runController.signal),
-        scanAccess: makeAccessScanner(app, region, runController.signal),
-        isCancelled: () => isStale(),
-        onProgress: (p) => {
-          box.set({ done: p.done, all: p.all });
-          /*
-           * 何個目まで進んだかを文にも出す。目的 16 個を 1 つずつ絞る間は
-           * 10 秒ほど同じ文言のままになるので、棒だけだと止まったように見える。
-           */
-          box.say(autoPhaseText(p.phase) +
-            (p.all > 1 ? pick('（' + (p.done + 1) + ' / ' + p.all + '）',
-              ' (' + (p.done + 1) + ' / ' + p.all + ')') : ''));
-        },
-      });
+      const analyze = makeAnalyzer(app, region, runController.signal);
+      let report;
+      try {
+        report = await autoAnalyze({
+          cxxFields,
+          strings, program, symbols: app.symbols, region, fields: app.fields,
+          shapes, cryptoScan, recognition,
+          image: wasmInputs.image ?? app.image ?? app.backend?.image ?? null,
+          dataSections: wasmInputs.dataSections ?? (Array.isArray(app.dataSections) ? app.dataSections : null),
+          objcModel: app.objcModel ?? null,
+          swiftModel: app.swiftModel ?? null,
+          codeBytes: wasmInputs.codeBytes ?? app.codeBytes ?? null,
+          dataBytes: app.dataBytes ?? null,
+          textConstBytes: app.textConstBytes ?? null,
+          textConstVa: app.textConstVa ?? null,
+          dataVa: app.dataVa ?? null,
+          imageBase: wasmInputs.imageBase ?? app.imageBase ?? app.image?.imageBase ?? sliceInfo?.textVM ?? null,
+          textVa: wasmInputs.textVa ?? undefined,
+          textLo: wasmInputs.textLo ?? undefined,
+          textHi: wasmInputs.textHi ?? undefined,
+          apisByFunc: wasmInputs.apisByFunc ?? undefined,
+          pointerFormat: wasmInputs?.pointerFormat ?? undefined,
+          architecture: wasmInputs.architecture || app.store?.get?.('architecture') || app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
+          analyze,
+          scanAccess: makeAccessScanner(app, region, runController.signal),
+          isCancelled: () => isStale(),
+          onProgress: (p) => {
+            box.set({ done: p.done, all: p.all });
+            /*
+             * 何個目まで進んだかを文にも出す。目的 16 個を 1 つずつ絞る間は
+             * 10 秒ほど同じ文言のままになるので、棒だけだと止まったように見える。
+             */
+            box.say(autoPhaseText(p.phase) +
+              (p.all > 1 ? pick('（' + (p.done + 1) + ' / ' + p.all + '）',
+                ' (' + (p.done + 1) + ' / ' + p.all + ')') : ''));
+          },
+        });
+      } finally {
+        analyze?.dispose?.();
+      }
       box.done();
       if (isStale()) return;
       app.autoReport = { report, key: region ? region.id : null, gen: app.symbols.gen, cxxFields, cxxRevision };
@@ -1878,6 +1897,7 @@ async function pinnedFor(app, goal, ctx) {
   if (!entry) {
     if (ctx.box) ctx.box.say(pick('値を 1 つに絞り込んでいます…', 'Narrowing down to one value…'));
     const sharedController = new AbortController();
+    const analyze = makeAnalyzer(app, region, sharedController.signal);
     const common = {
       goal,
       fields: app.fields,
@@ -1890,7 +1910,7 @@ async function pinnedFor(app, goal, ctx) {
       map: report ? report.map : null,
       textAt: stringLookup(ctx.strings || []),
       signal: sharedController.signal,
-      analyze: makeAnalyzer(app, region, sharedController.signal),
+      analyze,
       scanAccess: makeAccessScanner(app, region, sharedController.signal),
       budget: { left: 48 },
       limit: 12,
@@ -1908,21 +1928,25 @@ async function pinnedFor(app, goal, ctx) {
       }
     };
     const promise = (async () => {
-      let pin = null;
-      if (app.fields?.classCount || cxxFields?.fieldCount) {
-        pin = await attempt(() => pinpointField(common));
+      try {
+        let pin = null;
+        if (app.fields?.classCount || cxxFields?.fieldCount) {
+          pin = await attempt(() => pinpointField(common));
+        }
+        const undecided = (p) => !p || !p.top ||
+          verdictRank(p.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
+        if (undecided(pin) && ((ctx.ranked && ctx.ranked.length) || (common.shapes && common.shapes.size))) {
+          const loc = await attempt(() => pinpointLocation(Object.assign({}, common, { ranked: ctx.ranked || [] })));
+          if (beats(loc, pin)) pin = loc;
+        }
+        if (undecided(pin) && ctx.ranked && ctx.ranked.length) {
+          const fn = await attempt(() => pinpointFunction(Object.assign({}, common, { ranked: ctx.ranked })));
+          if (beats(fn, pin)) pin = fn;
+        }
+        return pin;
+      } finally {
+        analyze?.dispose?.();
       }
-      const undecided = (p) => !p || !p.top ||
-        verdictRank(p.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
-      if (undecided(pin) && ((ctx.ranked && ctx.ranked.length) || (common.shapes && common.shapes.size))) {
-        const loc = await attempt(() => pinpointLocation(Object.assign({}, common, { ranked: ctx.ranked || [] })));
-        if (beats(loc, pin)) pin = loc;
-      }
-      if (undecided(pin) && ctx.ranked && ctx.ranked.length) {
-        const fn = await attempt(() => pinpointFunction(Object.assign({}, common, { ranked: ctx.ranked })));
-        if (beats(fn, pin)) pin = fn;
-      }
-      return pin;
     })();
     entry = { promise, controller: sharedController, waiters: 0, settled: false };
     app.pinnedCache.set(key, entry);
@@ -2004,11 +2028,15 @@ const PURPOSE_ROWS = 10;
 /** 答えに選ばれた処理 1 個ぶんの「何をしているか」を、見出しの下に足す。 */
 async function describeAnswer(app, region, program, strings, addr, into, signal = null) {
   const analyze = makeAnalyzer(app, region, signal);
-  if (!analyze || !into) return;
+  if (!analyze || !into) { analyze?.dispose?.(); return; }
   const range = program ? program.functionRange(addr) : null;
   let model = null;
-  try { model = await analyze(addr, range ? range.end : null); } catch { model = null; }
-  if (!model || !into.isConnected) return;
+  try {
+    try { model = await analyze(addr, range ? range.end : null); } catch { model = null; }
+  } finally {
+    analyze?.dispose?.();
+  }
+  if (signal?.aborted || !model || !into.isConnected) return;
   let text = '';
   try {
     text = purposeText(describePurpose({
@@ -2023,38 +2051,42 @@ async function describeAnswer(app, region, program, strings, addr, into, signal 
 
 async function fillPurpose(app, region, program, strings, rows, signal = null) {
   const analyze = makeAnalyzer(app, region, signal);
-  if (!analyze || !rows || !rows.length) return;
-  const lookup = stringLookup(strings || []);
-  const targets = rows.slice(0, PURPOSE_ROWS);
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < targets.length) {
-      const r = targets[cursor++];
-      if (signal?.aborted || !r.row.isConnected) return; // 閉じられた。追いかけない。
-      const range = program ? program.functionRange(r.addr) : null;
-      let model = null;
-      try { model = await analyze(r.addr, range ? range.end : null); } catch { model = null; }
-      if (signal?.aborted || !model || !r.row.isConnected) continue;
-      let text = '';
-      try {
-        const owner = app.fields ? app.fields.ownerOf(r.addr) : null;
-        text = purposeText(describePurpose({
-          model, addr: r.addr, fields: app.fields, owner, textAt: lookup,
-        }));
-      } catch { text = ''; }
-      if (!text) continue;
-      const sub = r.row.querySelector('.sub');
-      if (!sub) continue;
-      /*
-       * 「たぶん 🎒 アイテムに関わる処理（判定）」のような下見は、ここで消す。
-       * 命令から確かめた文と、名前から当てた推測を並べると、読む人は
-       * どちらを信じればいいのか分からなくなる。確かめたほうだけを残す。
-       */
-      sub.textContent = text + '\n' + r.rest;
-    }
-  };
-  const concurrency = Math.min(3, targets.length);
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (!analyze || !rows || !rows.length) { analyze?.dispose?.(); return; }
+  try {
+    const lookup = stringLookup(strings || []);
+    const targets = rows.slice(0, PURPOSE_ROWS);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const r = targets[cursor++];
+        if (signal?.aborted || !r.row.isConnected) return; // 閉じられた。追いかけない。
+        const range = program ? program.functionRange(r.addr) : null;
+        let model = null;
+        try { model = await analyze(r.addr, range ? range.end : null); } catch { model = null; }
+        if (signal?.aborted || !model || !r.row.isConnected) continue;
+        let text = '';
+        try {
+          const owner = app.fields ? app.fields.ownerOf(r.addr) : null;
+          text = purposeText(describePurpose({
+            model, addr: r.addr, fields: app.fields, owner, textAt: lookup,
+          }));
+        } catch { text = ''; }
+        if (!text) continue;
+        const sub = r.row.querySelector('.sub');
+        if (!sub) continue;
+        /*
+         * 「たぶん 🎒 アイテムに関わる処理（判定）」のような下見は、ここで消す。
+         * 命令から確かめた文と、名前から当てた推測を並べると、読む人は
+         * どちらを信じればいいのか分からなくなる。確かめたほうだけを残す。
+         */
+        sub.textContent = text + '\n' + r.rest;
+      }
+    };
+    const concurrency = Math.min(3, targets.length);
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  } finally {
+    analyze?.dispose?.();
+  }
 }
 
 /** 自動解析の深掘り用。関数 1 つを解析してモデルだけ返す。 */
@@ -2659,7 +2691,7 @@ function pickFlowSeed(ir, offset) {
  * 答えの画面（目的から入ったとき）と、根拠の画面の両方で同じものを出す。
  * どちらか一方にしか無いと、「さっき見えていた図がどこへ行った」になる。
  */
-function appendNumberFlow(app, parent, addr, offset, fallback) {
+function appendNumberFlow(app, parent, addr, offset, fallback, { signal = null } = {}) {
   parent.append(el('div', 'sec-title', pick('数の流れ', 'How the number moves')));
   const host = el('div', 'flow-host');
   host.tabIndex = -1;
@@ -2669,10 +2701,14 @@ function appendNumberFlow(app, parent, addr, offset, fallback) {
       '値の流れを組み立てています…', 'Reconstructing the value flow…')));
   }
   parent.append(host);
-  attachIrFlow(app, host, addr, offset)
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrent = () => !signal?.aborted && host.isConnected !== false
+    && app.backend?.gen === epoch && app.store?.get?.('sliceIndex') === sliceIndex;
+  attachIrFlow(app, host, addr, offset, signal)
     .catch(() => { /* 画面は壊さない */ })
     .finally(() => {
-      if (!host.querySelector('.flow-pending')) return;
+      if (!isCurrent() || !host.querySelector('.flow-pending')) return;
       host.replaceChildren();
       beginnerEmpty(host, pick('数の流れ', 'How the number moves'), pick(
         'この関数では値の流れを十分に復元できませんでした。推測で補わず、確認できた情報だけを表示しています。',
@@ -2682,7 +2718,11 @@ function appendNumberFlow(app, parent, addr, offset, fallback) {
 }
 
 async function attachIrFlow(app, host, addr, offset, signal = null) {
-  if (!host || addr == null || !app.store.get('canDisassemble')) return;
+  if (!host || addr == null || !app.store.get('canDisassemble') || signal?.aborted) return;
+  const epoch = app.backend?.gen;
+  const sliceIndex = app.store?.get?.('sliceIndex');
+  const isCurrent = () => !signal?.aborted && host.isConnected !== false
+    && app.backend?.gen === epoch && app.store?.get?.('sliceIndex') === sliceIndex;
   const window = functionAnalysisWindow(app, addr);
   if (!window) return;
   const { region, start, end } = window;
@@ -2691,8 +2731,10 @@ async function attachIrFlow(app, host, addr, offset, signal = null) {
   let model = null;
   try {
     model = await analyze(start, end);
-  } catch { return; }
-  if (!model || !host.isConnected) return;
+  } catch { return; } finally {
+    analyze?.dispose?.();
+  }
+  if (!model || !isCurrent()) return;
   const rowOfAddress = (a) => {
     const rel = BigInt(a) - region.vmAddr;
     if (rel < 0n || rel >= region.size) return null;
@@ -2704,14 +2746,19 @@ async function attachIrFlow(app, host, addr, offset, signal = null) {
   if (!seed) return;
   let view = null;
   try { view = irFlowView(ir, seed); } catch { view = null; }
-  if (!view || !host.isConnected) return;
+  if (!view || !isCurrent()) return;
   host.replaceChildren(view);
 }
 
 export function showPinned(app, pin) {
   if (!pin || !pin.top) return;
   const goal = pin.goal;
-  const sheet = new Sheet(goalLabel(goal));
+  const controller = new AbortController();
+  const sheet = new Sheet(goalLabel(goal), {
+    onClose: () => {
+      if (!controller.signal.aborted) controller.abort('pinned-sheet-closed');
+    },
+  });
   const body = sheet.body;
   const c = pin.top;
 
@@ -2774,7 +2821,7 @@ export function showPinned(app, pin) {
    * 行く道が、材料の有無で消えていた。
    */
   actions.append(button(pick('数の流れを見る', 'Show the number flow'), 'chip', () => {
-    const target = flow || flowHost;
+    const target = (flow && flow.isConnected) ? flow : flowHost;
     if (!target) return;
     target.scrollIntoView({ block: 'center' });
     if (typeof target.focus === 'function') target.focus({ preventScroll: true });
@@ -2806,7 +2853,7 @@ export function showPinned(app, pin) {
    */
   if (update) flow = valueFlowView(update);
   flowHost = appendNumberFlow(app, body, process,
-    c.kind === 'field' || c.kind === 'location' ? c.offset : null, flow);
+    c.kind === 'field' || c.kind === 'location' ? c.offset : null, flow, { signal: controller.signal });
 
   const expert = disclosure(pick('専門家向け詳細', 'Expert details'), {
     build: (into) => {
@@ -3056,35 +3103,49 @@ export function reliabilityClass(level) {
 
 /* 実測してある機能は、その数字をそのまま書く（tests/accuracy.mjs の結果）。 */
 const ACCURACY_NOTES = [
-  { level: RELIABILITY.FACT, name: 'Mach-O の区画を読む', measured: '100%',
-    note: 'ヘッダに書いてあるとおりに読んでいます。' },
-  { level: RELIABILITY.FACT, name: '命令を逆アセンブルする', measured: '100%',
-    note: 'Capstone（IDA と同じ系統の部品）を使っています。' },
-  { level: RELIABILITY.FACT, name: '呼び出し関係をたどる', measured: '100%',
-    note: 'bl 命令の飛び先をそのまま集めています。' },
-  { level: RELIABILITY.FACT, name: '外部 API の名前を出す', measured: '100%',
-    note: 'リンカが残した表を読んでいます。' },
-  { level: RELIABILITY.FACT, name: 'クラスとフィールドの表を読む', measured: '99.2%',
-    note: 'Objective-C の表がある場合のみ。C++ や Unity のアプリには、この表がありません。' },
-  { level: RELIABILITY.FACT, name: 'データの参照先を解く', measured: '99.1%',
-    note: 'adrp + add の組を追っています。' },
-  { level: RELIABILITY.FACT, name: '関数の切れ目を見つける', measured: '100%',
-    note: 'シンボル表がある場合。無い場合は推測になり、再現 83.9% まで落ちます。' },
-  { level: RELIABILITY.INFERRED, name: '関数が何をしているかを言う', measured: '91.3%',
-    note: '命令の並びから読み取っています。名前が残っていない関数では、当たりにくくなります。' },
-  { level: RELIABILITY.INFERRED, name: '引数・戻り値・変数の型', measured: null,
-    note: '使われ方からの推定です。「4 バイトで比較されている」以上のことは言えません。' },
-  { level: RELIABILITY.INFERRED, name: '構造体を組み立てる', measured: null,
-    note: '触っている位置から並びを起こしています。触られていない場所は空白のままです。' },
-  { level: RELIABILITY.INFERRED, name: '逆コンパイル', measured: null,
-    note: '訳であって、元のソースではありません。訳せない命令は __asm や goto のまま残します。' },
-  { level: RELIABILITY.INFERRED, name: '目的から値を 1 個に決める', measured: null,
+  { level: RELIABILITY.FACT, name: 'Mach-O の区画を読む', nameEn: 'Reading Mach-O sections', measured: '100%',
+    note: 'ヘッダに書いてあるとおりに読んでいます。',
+    noteEn: 'Read directly from the binary headers.' },
+  { level: RELIABILITY.FACT, name: '命令を逆アセンブルする', nameEn: 'Disassembling instructions', measured: '100%',
+    note: 'Capstone（IDA と同じ系統の部品）を使っています。',
+    noteEn: 'Decoded with Capstone (the same disassembly engine family used by IDA).' },
+  { level: RELIABILITY.FACT, name: '呼び出し関係をたどる', nameEn: 'Tracing call relationships', measured: '100%',
+    note: 'bl 命令の飛び先をそのまま集めています。',
+    noteEn: 'Collected directly from bl branch targets.' },
+  { level: RELIABILITY.FACT, name: '外部 API の名前を出す', nameEn: 'Listing external API names', measured: '100%',
+    note: 'リンカが残した表を読んでいます。',
+    noteEn: 'Read directly from the linker import tables.' },
+  { level: RELIABILITY.FACT, name: 'クラスとフィールドの表を読む', nameEn: 'Reading class and field tables', measured: '99.2%',
+    note: 'Objective-C の表がある場合のみ。C++ や Unity のアプリには、この表がありません。',
+    noteEn: 'Only when Objective-C metadata is present. C++ and Unity apps do not have this table.' },
+  { level: RELIABILITY.FACT, name: 'データの参照先を解く', nameEn: 'Resolving data references', measured: '99.1%',
+    note: 'adrp + add の組を追っています。',
+    noteEn: 'Resolved from adrp + add instruction pairs.' },
+  { level: RELIABILITY.FACT, name: '関数の切れ目を見つける', nameEn: 'Finding function boundaries', measured: '100%',
+    note: 'シンボル表がある場合。無い場合は推測になり、再現 83.9% まで落ちます。',
+    noteEn: 'With a symbol table; without one it falls back to heuristics (~83.9% recall).' },
+  { level: RELIABILITY.INFERRED, name: '関数が何をしているかを言う', nameEn: 'Describing what a function does', measured: '91.3%',
+    note: '命令の並びから読み取っています。名前が残っていない関数では、当たりにくくなります。',
+    noteEn: 'Inferred from instruction patterns; accuracy drops when symbol names are stripped.' },
+  { level: RELIABILITY.INFERRED, name: '引数・戻り値・変数の型', nameEn: 'Argument, return, and variable types', measured: null,
+    note: '使われ方からの推定です。「4 バイトで比較されている」以上のことは言えません。',
+    noteEn: 'Inferred from usage; cannot prove more than width and comparison patterns.' },
+  { level: RELIABILITY.INFERRED, name: '構造体を組み立てる', nameEn: 'Recovering struct layouts', measured: null,
+    note: '触っている位置から並びを起こしています。触られていない場所は空白のままです。',
+    noteEn: 'Reconstructed from accessed offsets; unaccessed gaps remain unknown.' },
+  { level: RELIABILITY.INFERRED, name: '逆コンパイル', nameEn: 'Decompilation', measured: null,
+    note: '訳であって、元のソースではありません。訳せない命令は __asm や goto のまま残します。',
+    noteEn: 'A translation, not original source. Unliftable instructions remain as __asm or goto.' },
+  { level: RELIABILITY.INFERRED, name: '目的から値を 1 個に決める', nameEn: 'Pinpointing a single value by goal', measured: null,
     note: '名前・型・命令の 3 方向から確かめて、そろったものだけ「確定」と言います。' +
-      'クラス表のないアプリでは、そもそも決まりません。' },
-  { level: RELIABILITY.HINT, name: '目的ごとの候補と ★', measured: null,
-    note: '「今どこから見るべきか」の順番です。★ 4 個でも、外れていることはふつうにあります。' },
-  { level: RELIABILITY.HINT, name: 'アプリの地図・注目すべき処理', measured: null,
-    note: '呼ばれた回数や言葉の集まりで分けたものです。分け方に正解はありません。' },
+      'クラス表のないアプリでは、そもそも決まりません。',
+    noteEn: 'Marked Confirmed only when name, type, and instructions agree. Cannot settle without class metadata.' },
+  { level: RELIABILITY.HINT, name: '目的ごとの候補と ★', nameEn: 'Per-goal candidates and stars', measured: null,
+    note: '「今どこから見るべきか」の順番です。★ 4 個でも、外れていることはふつうにあります。',
+    noteEn: 'A ranking of where to look first. Even 4-star candidates can still be misses.' },
+  { level: RELIABILITY.HINT, name: 'アプリの地図・注目すべき処理', nameEn: 'App map and notable routines', measured: null,
+    note: '呼ばれた回数や言葉の集まりで分けたものです。分け方に正解はありません。',
+    noteEn: 'Grouped by call counts and string clusters; there is no single ground-truth grouping.' },
 ];
 
 export function showAccuracyNotes(app, report) {
@@ -3131,8 +3192,8 @@ export function showAccuracyNotes(app, report) {
       current = item.level;
       ul.append(groupRow(reliabilityWord(item.level)));
     }
-    ul.append(tapRow(item.name, {
-      sub: item.note,
+    ul.append(tapRow(pick(item.name, item.nameEn), {
+      sub: pick(item.note, item.noteEn),
       right: item.measured || '',
       tag: reliabilityWord(item.level),
       tagClass: reliabilityClass(item.level),
@@ -3649,12 +3710,12 @@ export function showDataTable(app, schema) {
   input.placeholder = pick('例: 4（左から 4 番目）', 'e.g. 4 (the 4th column)');
   const go = () => {
     const nth = Number(input.value);
-    if (!(nth >= 1)) {
-      answer.textContent = pick('1 以上の数を入れてください。', 'Enter a number of 1 or more.');
+    if (!Number.isSafeInteger(nth) || nth < 1) {
+      answer.textContent = pick('1 以上の整数を入れてください。', 'Enter a whole number of 1 or more.');
       return;
     }
     const off = columnToOffset(schema, nth - 1);
-    if (off == null) {
+    if (off == null || !Number.isSafeInteger(off)) {
       answer.textContent = pick(
         'この表は ' + (b.columns != null ? b.columns + ' 列までです。' : '列の数が読み取れていません。'),
         b.columns != null ? 'This table only has ' + b.columns + ' columns.' : 'The column count could not be read.');
@@ -3791,7 +3852,7 @@ export function showCandidates(app, goal) {
       const answerNote = el('div', 'pinned-work');
       if (isFn) {
         results.append(answerNote);
-        describeAnswer(app, region, program, strings, pin.top.addr, answerNote);
+        describeAnswer(app, region, program, strings, pin.top.addr, answerNote, controller.signal);
       }
       const top = list();
       top.append(tapRow(pick('なぜこれだと言えるのか、根拠をすべて見る',
@@ -3851,7 +3912,7 @@ export function showCandidates(app, goal) {
       }
       appendNumberFlow(app, results, flowAddr,
         pin.top.kind === 'field' || pin.top.kind === 'location' ? pin.top.offset : null,
-        flowFallback);
+        flowFallback, { signal: controller.signal });
 
       /*
        * 実際に開いて確かめた命令。
@@ -4152,9 +4213,7 @@ function roleHeadline(app, role, sheet, region) {
     wrap.append(button(pick('書き換えている命令へ移動', 'Go to the instruction that changes it'),
       'chip', () => {
         if (sheet) sheet.close();
-        app.viewer.goToRow(role.row, 'third');
-        app.viewer.select(role.row, false);
-        app.viewer.mark(role.row);
+        jumpToRegionRow(app, region, role.row);
       }));
   }
   return wrap;
@@ -4265,9 +4324,7 @@ function comprehensionSection(app, c, sheet, region) {
         onTap: () => {
           sheet.close();
           const row = Number((s.address - region.vmAddr) / 4n);
-          app.viewer.goToRow(row, 'third');
-          app.viewer.select(row, false);
-          app.viewer.mark(row);
+          jumpToRegionRow(app, region, row);
         },
       }));
     }
@@ -4300,9 +4357,7 @@ function comprehensionSection(app, c, sheet, region) {
             onTap: () => {
               sheet.close();
               const row = Number((h.address - region.vmAddr) / 4n);
-              app.viewer.goToRow(row, 'third');
-              app.viewer.select(row, false);
-              app.viewer.mark(row);
+              jumpToRegionRow(app, region, row);
             },
           }));
         }
@@ -4815,6 +4870,8 @@ function renderGeminiMarkdown(target, source) {
   if (inCode) flushCode();
 }
 
+let geminiQuestionSeq = 0;
+
 /** Geminiへ送るのは、この関数に関係する上限付きの根拠だけにする。 */
 function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
   const getReport = typeof reportOrGetter === 'function' ? reportOrGetter : () => reportOrGetter;
@@ -4836,7 +4893,7 @@ function geminiAnalysisSection(reportOrGetter, res, parentSignal = null) {
   question.value = pick(
     'この関数の役割と、値が書き込まれる経路を根拠となるARM64命令とともに説明してください。',
     'Explain this function’s role and the path by which it writes values, citing the relevant ARM64 instructions.');
-  label.htmlFor = 'gemini-question-' + String(initialReport.identity.startAddr);
+  label.htmlFor = 'gemini-question-' + String(initialReport.identity.startAddr) + '-' + (++geminiQuestionSeq);
   question.id = label.htmlFor;
   section.append(label, question);
 
@@ -5021,8 +5078,7 @@ function cfgSection(app, report, region, sheet) {
         sub: node ? addrHex(region.vmAddr + BigInt(node.startRow) * 4n) : null,
         onTap: node ? () => {
           sheet.close();
-          app.viewer.goToRow(node.startRow, 'third');
-          app.viewer.mark(node.startRow);
+          jumpToRegionRow(app, region, node.startRow, { select: false });
         } : null,
       }));
     }
@@ -5174,9 +5230,7 @@ export function showValueFlow(app, model, row, region) {
           sub: addrHex(addrOf(u.row)),
           onTap: () => {
             sheet.close();
-            app.viewer.goToRow(u.row, 'third');
-            app.viewer.select(u.row, false);
-            app.viewer.mark(u.row);
+            jumpToRegionRow(app, region, u.row);
           },
         }));
       }

@@ -25,7 +25,7 @@ export class NavigationHistory {
   visit(entry) {
     if (!entry) return;
     const current = this.current();
-    if (current && current.key === entry.key) {
+    if (current && current.key != null && current.key === entry.key) {
       this.entries[this.index] = entry;
       this.onChange(this.snapshot());
       return;
@@ -41,6 +41,7 @@ export class NavigationHistory {
   forward() { return this.move(1); }
 
   move(delta) {
+    if (!Number.isInteger(delta)) return false;
     const next = this.index + delta;
     if (next < 0 || next >= this.entries.length) return false;
     this.index = next;

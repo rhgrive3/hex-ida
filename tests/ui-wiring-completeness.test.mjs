@@ -519,8 +519,8 @@ test('Req 4: Resilience Product UI saveError badge, remote-sync + calls/flow ref
   assert.match(refreshBody, /tab === 'calls'[\s\S]*renderCalls\(\)/);
   assert.match(refreshBody, /tab === 'flow'[\s\S]*renderFlowTab\(\)/);
 
-  // capture-phase shortcut preventDefault on isFileLoading
-  assert.match(productBaseSrc, /if \(isFileLoading\(app\)\) \{ event\.preventDefault\(\); return; \}/);
+  // capture-phase shortcut guards isFileLoading without blocking browser keys (Tab/F5/Cmd+R)
+  assert.match(productBaseSrc, /if \(isFileLoading\(app\)\) return;/);
 
   // CSS rules for .integrity-banner
   assert.match(appCssSrc, /\.integrity-banner\s*\{[^}]*flex:\s*0 0 auto;/);

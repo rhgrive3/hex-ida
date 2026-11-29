@@ -86,6 +86,23 @@ constexpr uint32_t transfer_scale(uint32_t w) {
   return (vector && opc_high) ? (size + 4U) : size;
 }
 
+constexpr bool single_transfer_size_opc_valid(uint32_t w) {
+  const uint32_t size = (w >> 30) & 3U;
+  const bool vector = ((w >> 26) & 1U) == 1U;
+  const uint32_t opc = (w >> 22) & 3U;
+  if (!vector) {
+    if (opc == 3U && size >= 2U) return false;
+    return true;
+  }
+  return transfer_scale(w) <= 4U;
+}
+
+constexpr bool is_single_transfer_prefetch_bits(uint32_t w) {
+  return ((w >> 26) & 1U) == 0U &&
+         ((w >> 30) & 3U) == 3U &&
+         ((w >> 22) & 3U) == 2U;
+}
+
 constexpr bool transfer_is_load(uint32_t w) {
   if (is_prefetch_immediate(w)) return false;
   if (((w >> 26) & 1U) == 1U) return ((w >> 22) & 1U) == 1U;
@@ -180,11 +197,23 @@ constexpr uint8_t classify_memory_kind(uint32_t w) {
     return ((w >> 22) & 1U) == 1U ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   if (masked(w, 0x3b000000U) == 0x39000000U) {
-    if (is_prefetch_immediate(w)) return HEX_ARM64_KIND_OTHER;
+    if (!single_transfer_size_opc_valid(w) || is_prefetch_immediate(w)) {
+      return HEX_ARM64_KIND_OTHER;
+    }
     return transfer_is_load(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
-  if (masked(w, 0x3b200000U) == 0x38000000U ||
-      masked(w, 0x3b200c00U) == 0x38200800U) {
+  if (masked(w, 0x3b200000U) == 0x38000000U) {
+    if (!single_transfer_size_opc_valid(w) || is_single_transfer_prefetch_bits(w)) {
+      return HEX_ARM64_KIND_OTHER;
+    }
+    return transfer_is_load(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
+  }
+  if (masked(w, 0x3b200c00U) == 0x38200800U) {
+    if (((w >> 14) & 1U) == 0U ||
+        !single_transfer_size_opc_valid(w) ||
+        is_single_transfer_prefetch_bits(w)) {
+      return HEX_ARM64_KIND_OTHER;
+    }
     return transfer_is_load(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   return HEX_ARM64_KIND_OTHER;
@@ -953,6 +982,7 @@ int32_t hex_arm64_paired_offset(uint32_t w, HexArm64PairedOffset* out) {
   }
   // LDR/STR (immediate, unsigned offset)
   if (masked(w, 0x3b000000U) == 0x39000000U) {
+    if (!single_transfer_size_opc_valid(w)) return 0;
     const uint32_t scale = transfer_scale(w);
     const bool is_load = transfer_is_load(w);
     const bool prefetch = is_prefetch_immediate(w);
@@ -1143,6 +1173,7 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
 
   // Unsigned immediate
   if (masked(w, 0x3b000000U) == 0x39000000U) {
+    if (!single_transfer_size_opc_valid(w)) return 0;
     const uint32_t scale = transfer_scale(w);
     const bool prefetch = is_prefetch_immediate(w);
     const bool load = !prefetch && transfer_is_load(w);
@@ -1165,15 +1196,21 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
 
   // Pre / post / unscaled immediate
   if (masked(w, 0x3b200000U) == 0x38000000U) {
-    const bool load = transfer_is_load(w);
+    if (!single_transfer_size_opc_valid(w)) return 0;
     const uint32_t kind = (w >> 10) & 3U;
+    const bool prefetch = is_single_transfer_prefetch_bits(w);
+    if (prefetch && kind != 0U) return 0;
+    const bool load = !prefetch && transfer_is_load(w);
+    const bool vector = ((w >> 26) & 1U) == 1U;
     const int64_t imm9 = sign_extend((w >> 12) & 0x1ffU, 9);
     out->valid = 1U;
     out->load = load ? 1U : 0U;
-    out->store = load ? 0U : 1U;
+    out->store = (!load && !prefetch) ? 1U : 0U;
     out->size = static_cast<uint8_t>(1U << transfer_scale(w));
     out->element_size = out->size;
-    out->vector = (((w >> 26) & 1U) == 1U) ? 1U : 0U;
+    out->vector = vector ? 1U : 0U;
+    out->prefetch = prefetch ? 1U : 0U;
+    out->gp_dest = (!prefetch && !vector) ? 1U : 0U;
     out->base = reg_rn(w);
     out->reg = reg_rd(w);
     out->has_disp = 1U;
@@ -1186,13 +1223,18 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
 
   // Register-indexed
   if (masked(w, 0x3b200c00U) == 0x38200800U) {
-    const bool load = transfer_is_load(w);
+    if (((w >> 14) & 1U) == 0U || !single_transfer_size_opc_valid(w)) return 0;
+    const bool prefetch = is_single_transfer_prefetch_bits(w);
+    const bool load = !prefetch && transfer_is_load(w);
+    const bool vector = ((w >> 26) & 1U) == 1U;
     out->valid = 1U;
     out->load = load ? 1U : 0U;
-    out->store = load ? 0U : 1U;
+    out->store = (!load && !prefetch) ? 1U : 0U;
     out->size = static_cast<uint8_t>(1U << transfer_scale(w));
     out->element_size = out->size;
-    out->vector = (((w >> 26) & 1U) == 1U) ? 1U : 0U;
+    out->vector = vector ? 1U : 0U;
+    out->prefetch = prefetch ? 1U : 0U;
+    out->gp_dest = (!prefetch && !vector) ? 1U : 0U;
     out->base = reg_rn(w);
     out->reg = reg_rd(w);
     out->has_disp = 0U;

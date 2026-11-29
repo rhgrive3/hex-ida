@@ -272,6 +272,7 @@ export class CodeViewer {
     const visible = this.visibleRows();
     const sel = this.selectedRow;
     const selectedAddr = sel >= 0 ? this.rowAddress(sel) : null;
+    const markedAddr = this.markedRow >= 0 ? this.rowAddress(this.markedRow) : null;
     const hadRangeSel = this.selAnchor >= 0 && this.selFocus >= 0 && this.selAnchor !== this.selFocus;
     const rangeAnchorAddr = hadRangeSel ? this.rowAddress(this.selAnchor) : null;
     const rangeFocusAddr = hadRangeSel ? this.rowAddress(this.selFocus) : null;
@@ -340,6 +341,9 @@ export class CodeViewer {
         if (anchor != null) this._navigateVariable(anchor, { trusted:this.variableIndex.knownEntry(anchor) != null, where:'top' });
         else this._navigateVariable(this.region.vmAddr, { trusted:true, where:'top' });
       }
+      const remappedMark = markedAddr != null ? this.rowOfAddress(markedAddr) : null;
+      this.markedRow = remappedMark != null ? remappedMark : -1;
+      let queuedPendingSelect = false;
       if (selectedAddr != null) {
         const remapped = this.rowOfAddress(selectedAddr);
         if (remapped != null) {
@@ -350,6 +354,11 @@ export class CodeViewer {
           this.selAnchor = -1;
           this.selFocus = -1;
           if (this.rangeMode) { this.rangeMode = false; this.onRangeChange?.(); }
+          if (this.isVariableAsm()) {
+            const sameMark = markedAddr != null && BigInt(markedAddr) === BigInt(selectedAddr);
+            this.selectAddressWhenReady(selectedAddr, { select: true, mark: sameMark });
+            queuedPendingSelect = true;
+          }
         }
       } else if (hadRangeSel) {
         const aRow = rangeAnchorAddr != null ? this.rowOfAddress(rangeAnchorAddr) : null;
@@ -363,6 +372,9 @@ export class CodeViewer {
           this.selFocus = -1;
           if (this.rangeMode) { this.rangeMode = false; this.onRangeChange?.(); }
         }
+      }
+      if (!queuedPendingSelect && markedAddr != null && remappedMark == null && this.isVariableAsm()) {
+        this.selectAddressWhenReady(markedAddr, { select: false, mark: true });
       }
     }
     if (mode === 'asm') this.modeAddressAnchor = null;
@@ -638,6 +650,9 @@ export class CodeViewer {
   _syncVariableRows(anchor) {
     if (!this.region || this.mode !== 'asm' || this.fixedInstructionSize() != null) return;
     const oldAddress = this.topAddress();
+    const oldAnchorAddr = this.selAnchor >= 0 ? this.rowAddress(this.selAnchor) : null;
+    const oldFocusAddr = this.selFocus >= 0 ? this.rowAddress(this.selFocus) : null;
+    const oldMarkedAddr = this.markedRow >= 0 ? this.rowAddress(this.markedRow) : null;
     const rows = this.variableIndex.localRows(anchor);
     const errorIsUnresolved = this.variableError
       && !this.variableIndex.knownEntry(this.variableError.address)
@@ -647,6 +662,23 @@ export class CodeViewer {
     this.totalRowsBig = BigInt(this.totalRows);
     this.pageRow = 0n;
     this.baseRow = 0;
+    if (oldAnchorAddr != null || oldFocusAddr != null) {
+      const nextAnchor = oldAnchorAddr != null ? findVariableRow(this.variableRows, oldAnchorAddr) : -1;
+      const nextFocus = oldFocusAddr != null ? findVariableRow(this.variableRows, oldFocusAddr) : -1;
+      if (nextAnchor >= 0 && nextFocus >= 0) {
+        this.selAnchor = nextAnchor;
+        this.selFocus = nextFocus;
+      } else {
+        const wasRange = this.rangeMode;
+        this.selAnchor = -1;
+        this.selFocus = -1;
+        if (wasRange) { this.rangeMode = false; this.onRangeChange?.(); }
+      }
+    }
+    if (oldMarkedAddr != null) {
+      const nextMarked = findVariableRow(this.variableRows, oldMarkedAddr);
+      this.markedRow = nextMarked >= 0 ? nextMarked : -1;
+    }
     this._recomputeWindow(false);
     if (oldAddress != null) this._goToKnownVariableAddress(oldAddress, 'top');
     this.invalidate();
@@ -690,7 +722,7 @@ export class CodeViewer {
   scrollByRows(n) {
     if (this.isVariableAsm() && this.totalRows) {
       const target = this.topRow() + n;
-      if (target >= this.totalRows) { this._requestVariableForward(); return; }
+      if (target >= this.totalRows) { this.goToRow(this.totalRows - 1, 'top'); this._requestVariableForward(); return; }
       if (target < 0 && this.variableRows.length) {
         const first = this.variableRows[0];
         const navGen = this.variableNavigation;
@@ -699,6 +731,7 @@ export class CodeViewer {
         this.variableIndex.previousBoundary(first.address, { signal: controller.signal }).then(async (result) => {
           if (navGen !== this.variableNavigation || controller.signal.aborted || this.disposed || this.region !== region || !this.isVariableAsm()) return;
           if (result.status !== 'proven') {
+            if (this.topRow() > 0) this.goToRow(0, 'top');
             if (typeof this.onVariableBoundaryNotice === 'function') {
               this.onVariableBoundaryNotice({ address: first.address, status: result.status });
             } else if (!this.variableRows.length) {
@@ -729,7 +762,7 @@ export class CodeViewer {
     row = this.clampRow(row);
     const top = this.topRow(), visible = this.visibleRows();
     if (row <= top) this.goToRow(row, 'top');
-    else if (row >= this._rowPlus(top, visible - 1)) this.goToRow(this.clampRow(this._rowPlus(row, 2 - visible)), 'top');
+    else if (row >= this._rowPlus(top, visible - 1)) this.goToRow(this.clampRow(visible <= 1 ? row : this._rowPlus(row, 2 - visible)), 'top');
   }
   mark(row) { this.markedRow = row; this.invalidate(); }
 
@@ -750,6 +783,7 @@ export class CodeViewer {
   }
   get selectedRow() { return this.selAnchor >= 0 && sameRow(this.selAnchor, this.selFocus) ? this.selAnchor : -1; }
   select(row, notify = true) {
+    if (!this.totalRows) return;
     row = this.clampRow(row);
     const wasRange = this.rangeMode; this.rangeMode = false;
     if (!sameRow(row, this.selAnchor) || !sameRow(row, this.selFocus)) { this.selAnchor = row; this.selFocus = row; this.invalidate(); }
@@ -997,12 +1031,16 @@ export class CodeViewer {
     this._scrubberController?.abort();
     this._scrubberController = typeof AbortController === 'function' ? new AbortController() : null;
     const sigOpts = this._scrubberController ? { signal: this._scrubberController.signal } : undefined;
-    this.track=track;this.thumb=thumb;let dragging=false;
+    this.track=track;this.thumb=thumb;let dragging=false;let activePointerId=null;
     const navigate=(clientY)=>{const rect=track.getBoundingClientRect(),thumbH=this._thumbHeight(rect.height),usable=Math.max(1,rect.height-thumbH),y=Math.max(0,Math.min(usable,clientY-rect.top-thumbH/2)),frac=y/usable;
-      if((this.isVariableAsm()||this._bigRows())&&this.region){const span=this.region.size>0n?this.region.size-1n:0n;const scaled=BigInt(Math.floor(frac*1_000_000));const target=this.region.vmAddr+(span*scaled)/1_000_000n;this.goToAddress(target);}
+      if(this.isVariableAsm()&&this.region){const span=this.region.size>0n?this.region.size-1n:0n;const scaled=BigInt(Math.floor(frac*1_000_000));const target=this.region.vmAddr+(span*scaled)/1_000_000n;this.goToAddress(target);}
+      else if(this._bigRows()){const visibleBig=BigInt(this.visibleRows());const span=this.totalRowsBig>visibleBig?this.totalRowsBig-visibleBig:0n;const scaled=BigInt(Math.floor(frac*1_000_000));this.goToRow((span*scaled)/1_000_000n,'top');}
       else {const span=Math.max(0,this.totalRows-this.visibleRows());this.goToRow(Math.round(frac*span),'top');}}
-    track.addEventListener('pointerdown',(e)=>{if(!this.region)return;dragging=true;track.classList.add('dragging');track.setPointerCapture(e.pointerId);navigate(e.clientY);e.preventDefault();},sigOpts);
-    track.addEventListener('pointermove',(e)=>{if(!dragging)return;navigate(e.clientY);e.preventDefault();},sigOpts);const end=()=>{dragging=false;track.classList.remove('dragging');};track.addEventListener('pointerup',end,sigOpts);track.addEventListener('pointercancel',end,sigOpts);
+    const end=(e)=>{if(e&&activePointerId!=null&&e.pointerId!=null&&e.pointerId!==activePointerId)return;const pid=activePointerId;dragging=false;activePointerId=null;track.classList.remove('dragging');if(pid!=null){try{if(track.hasPointerCapture?.(pid))track.releasePointerCapture(pid);}catch{}}};
+    track.addEventListener('pointerdown',(e)=>{if(!this.region)return;if(e.pointerType==='mouse'&&e.button!==0)return;dragging=true;activePointerId=e.pointerId;track.classList.add('dragging');try{track.setPointerCapture?.(e.pointerId);}catch{}navigate(e.clientY);e.preventDefault();},sigOpts);
+    track.addEventListener('pointermove',(e)=>{if(!dragging||(activePointerId!=null&&e.pointerId!==activePointerId))return;navigate(e.clientY);e.preventDefault();},sigOpts);
+    track.addEventListener('pointerup',end,sigOpts);track.addEventListener('pointercancel',end,sigOpts);track.addEventListener('lostpointercapture',end,sigOpts);
+    this._scrubberController?.signal?.addEventListener('abort',()=>end(),{once:true});
   }
   _thumbHeight(trackH, visible = this.visibleRows()) { if(this.isVariableAsm())return Math.max(28,Math.round(trackH*0.08));if(!this.totalRows)return 28;const frac=Math.min(1,visible/this.totalRows);return Math.max(28,Math.round(trackH*frac)); }
   _updateScrubber(measuredTrackH = null, measuredVisible = null, measuredTop = null) {
@@ -1035,9 +1073,10 @@ export class CodeViewer {
       clearTimeout(gesture.timer);
       gesture.timer = 0;
     };
-    const reset = () => {
+    const reset = ({ suppressClick = false } = {}) => {
       clearTimer();
       gesture = null;
+      if (suppressClick) suppressTargetJumpUntil = Date.now() + 450;
     };
     this._resetPointerGesture = reset;
     const focus = (row) => {
@@ -1059,6 +1098,13 @@ export class CodeViewer {
 
     this.vp.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.isPrimary === false) {
+        if (gesture) {
+          gesture.moved = true;
+          clearTimer();
+        }
+        return;
+      }
       const row = rowFrom(e.target);
       if (row < 0) return;
       reset();
@@ -1161,7 +1207,7 @@ export class CodeViewer {
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this._onDocKeyDown = (e) => {
         if (e.key !== 'Escape' || !this.highlightedReg || e.defaultPrevented) return;
-        if (document.querySelector('.sheet, .menu, .dialog')) return;
+        if (document.querySelector('.sheet:not(.parked), .menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])')) return;
         e.preventDefault();
         this.clearHighlightedReg();
       };

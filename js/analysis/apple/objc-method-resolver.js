@@ -6,14 +6,23 @@
  * supporting both modern relative small method lists (`0x80000000`) and 64-bit large
  * method lists under DYLD_CHAINED_PTR_64_OFFSET, arm64e (formats 1/7/9/10/12), PAC, and raw VAs.
  *
- * Zero external static imports (self-contained pure JS).
+ * Zero external static dependencies (self-contained pure JS).
  */
 
 const U32_MASK = 0xffffffffn;
 const U36_MASK = 0xfffffffffn;
 const U43_MASK = 0x7ffffffffffn;
+const U48_MASK = 0x0000ffffffffffffn;
+const U64_MAX = 0xffffffffffffffffn;
+const BIT63 = 1n << 63n;
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const TWO_POW_32 = 4294967296;
 const MAX_METHODS_PER_LIST = 16384;
 const DEFAULT_MAX_CLASSES = 50000;
+const CLASS_NAME_RE = /^[A-Za-z_$.][A-Za-z0-9_$.:+<>-]*$/;
+
+const HAS_NODE_BUFFER = typeof Buffer !== 'undefined' && typeof Buffer.from === 'function';
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 
 function toBigIntSafe(v) {
   if (typeof v === 'bigint') return v >= 0n ? v : null;
@@ -47,11 +56,15 @@ function normalizeSectionList(sections, bytesLen) {
     if (va == null || !Number.isFinite(foff) || foff < 0 || !Number.isFinite(size) || size <= 0) continue;
     const clampedFsize = Math.min(Math.max(0, Number.isFinite(fsize) ? fsize : size), Math.max(0, bytesLen - foff));
     if (clampedFsize <= 0) continue;
+    const vaEnd = va + BigInt(size);
+    const safeNum = vaEnd <= MAX_SAFE_BIG;
     out.push({
       name: String(s.name || s.sectname || ''),
       segment: String(s.segment || s.segname || ''),
       va,
-      vaEnd: va + BigInt(size),
+      vaEnd,
+      vaNum: safeNum ? Number(va) : NaN,
+      vaEndNum: safeNum ? Number(vaEnd) : NaN,
       foff,
       fsize: clampedFsize,
     });
@@ -60,65 +73,194 @@ function normalizeSectionList(sections, bytesLen) {
   return out;
 }
 
+function decodeAsciiUnrolled(bytes, off, end) {
+  let out = '';
+  let i = off;
+  const end8 = end - 7;
+  for (; i < end8; i += 8) {
+    out += String.fromCharCode(
+      bytes[i],
+      bytes[i + 1],
+      bytes[i + 2],
+      bytes[i + 3],
+      bytes[i + 4],
+      bytes[i + 5],
+      bytes[i + 6],
+      bytes[i + 7],
+    );
+  }
+  for (; i < end; i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
 function createImageReader(bytes, sections) {
+  const bytesLen = bytes.length;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const secs = normalizeSectionList(sections, bytes.length);
+  const nodeBuf = HAS_NODE_BUFFER
+    ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : null;
+  const aligned4 = IS_LITTLE_ENDIAN && ((bytes.byteOffset & 3) === 0);
+  const u32 = aligned4 ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2) : null;
+  const i32 = aligned4 ? new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2) : null;
+  const aligned8 = IS_LITTLE_ENDIAN && ((bytes.byteOffset & 7) === 0) && typeof BigUint64Array !== 'undefined';
+  const u64 = aligned8 ? new BigUint64Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 3) : null;
+
+  const secs = normalizeSectionList(sections, bytesLen);
   const n = secs.length;
+  const allSafeNum = n > 0 && secs[n - 1].vaEnd <= MAX_SAFE_BIG;
+
+  // 2-entry MRU section cache (classlist / methodlist / selrefs / methname alternate across 2-3 sections)
+  let lastSec = null;
+  let prevSec = null;
 
   const findSection = (va) => {
+    let s = lastSec;
+    if (s !== null && va >= s.va && va < s.vaEnd) return s;
+    s = prevSec;
+    if (s !== null && va >= s.va && va < s.vaEnd) {
+      prevSec = lastSec;
+      lastSec = s;
+      return s;
+    }
     let lo = 0;
     let hi = n - 1;
     while (lo <= hi) {
       const mid = (lo + hi) >>> 1;
-      const s = secs[mid];
-      if (va < s.va) hi = mid - 1;
-      else if (va >= s.vaEnd) lo = mid + 1;
-      else return s;
+      const cur = secs[mid];
+      if (va < cur.va) hi = mid - 1;
+      else if (va >= cur.vaEnd) lo = mid + 1;
+      else {
+        prevSec = lastSec;
+        lastSec = cur;
+        return cur;
+      }
     }
     return null;
   };
 
   const vaToOffset = (va) => {
     if (va == null || va <= 0n) return -1;
-    const s = findSection(va);
-    if (!s) return -1;
+    let s = lastSec;
+    if (s === null || va < s.va || va >= s.vaEnd) {
+      s = prevSec;
+      if (s !== null && va >= s.va && va < s.vaEnd) {
+        prevSec = lastSec;
+        lastSec = s;
+      } else {
+        let lo = 0;
+        let hi = n - 1;
+        s = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const cur = secs[mid];
+          if (va < cur.va) hi = mid - 1;
+          else if (va >= cur.vaEnd) lo = mid + 1;
+          else {
+            prevSec = lastSec;
+            lastSec = cur;
+            s = cur;
+            break;
+          }
+        }
+        if (s === null) return -1;
+      }
+    }
     const delta = Number(va - s.va);
     if (delta < 0 || delta >= s.fsize) return -1;
     return s.foff + delta;
   };
 
-  const readU32Off = (off) => (off >= 0 && off + 4 <= bytes.length ? dv.getUint32(off, true) : null);
-  const readI32Off = (off) => (off >= 0 && off + 4 <= bytes.length ? dv.getInt32(off, true) : null);
-  const readU64Off = (off) => (off >= 0 && off + 8 <= bytes.length ? dv.getBigUint64(off, true) : null);
+  const vaToOffsetNum = (vaNum) => {
+    if (vaNum <= 0) return -1;
+    let s = lastSec;
+    if (s === null || vaNum < s.vaNum || vaNum >= s.vaEndNum) {
+      s = prevSec;
+      if (s !== null && vaNum >= s.vaNum && vaNum < s.vaEndNum) {
+        prevSec = lastSec;
+        lastSec = s;
+      } else {
+        let lo = 0;
+        let hi = n - 1;
+        s = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const cur = secs[mid];
+          if (vaNum < cur.vaNum) hi = mid - 1;
+          else if (vaNum >= cur.vaEndNum) lo = mid + 1;
+          else {
+            prevSec = lastSec;
+            lastSec = cur;
+            s = cur;
+            break;
+          }
+        }
+        if (s === null) return -1;
+      }
+    }
+    const delta = vaNum - s.vaNum;
+    if (delta < 0 || delta >= s.fsize) return -1;
+    return s.foff + delta;
+  };
+
+  const readU32Off = (off) => {
+    if (off < 0 || off + 4 > bytesLen) return null;
+    if (u32 !== null && (off & 3) === 0) return u32[off >>> 2];
+    return dv.getUint32(off, true);
+  };
+
+  const readI32Off = (off) => {
+    if (off < 0 || off + 4 > bytesLen) return null;
+    if (i32 !== null && (off & 3) === 0) return i32[off >>> 2];
+    return dv.getInt32(off, true);
+  };
+
+  const readU64Off = (off) => {
+    if (off < 0 || off + 8 > bytesLen) return null;
+    if (u64 !== null && (off & 7) === 0) return u64[off >>> 3];
+    return dv.getBigUint64(off, true);
+  };
+
+  const readCStringAtOff = (off, maxLen = 256, noSpace = false) => {
+    if (off < 0) return null;
+    const limit = off + maxLen < bytesLen ? off + maxLen : bytesLen;
+    const minByte = noSpace ? 0x21 : 0x20;
+    let end = off;
+    while (end < limit) {
+      const b = bytes[end];
+      if (b === 0) break;
+      if (b < minByte || b > 0x7e) return null;
+      end++;
+    }
+    if (end === off || end >= bytesLen || bytes[end] !== 0) return null;
+    return nodeBuf !== null ? nodeBuf.toString('latin1', off, end) : decodeAsciiUnrolled(bytes, off, end);
+  };
 
   const readCStringAtVa = (va, maxLen = 256) => {
     const off = vaToOffset(va);
     if (off < 0) return null;
-    const limit = Math.min(bytes.length, off + maxLen);
-    let end = off;
-    while (end < limit && bytes[end] !== 0) {
-      const b = bytes[end];
-      if (b < 0x20 || b > 0x7e) return null;
-      end++;
-    }
-    if (end === off || end >= bytes.length || bytes[end] !== 0) return null;
-    let out = '';
-    for (let i = off; i < end; i++) out += String.fromCharCode(bytes[i]);
-    return out;
+    return readCStringAtOff(off, maxLen, false);
   };
 
   return {
     secs,
+    u32,
+    i32,
+    bytesLen,
+    allSafeNum,
     findSection,
     vaToOffset,
+    vaToOffsetNum,
     readU32Off,
     readI32Off,
     readU64Off,
+    readCStringAtOff,
     readCStringAtVa,
   };
 }
 
-function decodeObjcPointer(raw, { imageBase = 0n, pointerFormat = null, stripPac = true, reader = null } = {}) {
+function decodeObjcPointerFast(raw, imageBase, pointerFormat, stripPac, reader) {
   if (raw == null || raw === 0n) return null;
 
   if (
@@ -132,7 +274,10 @@ function decodeObjcPointer(raw, { imageBase = 0n, pointerFormat = null, stripPac
     const bind = ((raw >> 62n) & 1n) !== 0n;
     if (bind) return null;
     if (auth) {
-      return imageBase + (raw & U32_MASK);
+      const offset = raw & U32_MASK;
+      if (offset === 0n) return null;
+      const target = imageBase + offset;
+      return target <= U64_MAX ? target : null;
     }
     const target = raw & U43_MASK;
     if (target === 0n) return null;
@@ -140,16 +285,16 @@ function decodeObjcPointer(raw, { imageBase = 0n, pointerFormat = null, stripPac
   }
 
   // Mach-O DYLD_CHAINED_PTR_64_OFFSET bind bit (bit 63)
-  if ((raw & (1n << 63n)) !== 0n) {
+  if ((raw & BIT63) !== 0n) {
     if (stripPac && imageBase > 0n) {
-      const stripped = raw & 0x0000ffffffffffffn;
+      const stripped = raw & U48_MASK;
       if (reader && reader.vaToOffset(stripped) >= 0) return stripped;
     }
     return null;
   }
 
   // Raw VA in known section or code
-  if (raw >= imageBase && imageBase > 0n) {
+  if (imageBase > 0n && raw >= imageBase) {
     if (!reader || reader.vaToOffset(raw) >= 0) return raw;
   }
 
@@ -161,17 +306,77 @@ function decodeObjcPointer(raw, { imageBase = 0n, pointerFormat = null, stripPac
 
   // PAC-stripped VA fallback
   if (stripPac) {
-    const stripped = raw & 0x0000ffffffffffffn;
+    const stripped = raw & U48_MASK;
     if (stripped > 0n && (!reader || reader.vaToOffset(stripped) >= 0)) return stripped;
   }
 
   return null;
 }
 
+/**
+ * Zero-BigInt pointer decoder for safe-integer (< 2^53) Mach-O sections when
+ * reading 4-byte aligned little-endian 64-bit pointers via Uint32Array.
+ * Returns decoded VA as Number, or -1 if invalid/unmapped.
+ */
+function decodeObjcPointerNum(lo, hi, imageBaseNum, pointerFormat, stripPac, reader) {
+  if ((lo | hi) === 0) return -1;
+
+  if (
+    pointerFormat === 1
+    || pointerFormat === 7
+    || pointerFormat === 9
+    || pointerFormat === 10
+    || pointerFormat === 12
+  ) {
+    const auth = (hi & 0x80000000) !== 0;
+    const bind = (hi & 0x40000000) !== 0;
+    if (bind) return -1;
+    if (auth) {
+      if (lo === 0) return -1;
+      return imageBaseNum + lo;
+    }
+    const target = ((hi & 0x7ff) * TWO_POW_32) + lo;
+    if (target === 0) return -1;
+    return (pointerFormat === 1 || pointerFormat === 10) ? target : imageBaseNum + target;
+  }
+
+  // Bit 63 set: bind or PAC
+  if ((hi & 0x80000000) !== 0) {
+    if (stripPac && imageBaseNum > 0) {
+      const stripped = ((hi & 0xffff) * TWO_POW_32) + lo;
+      if (reader.vaToOffsetNum(stripped) >= 0) return stripped;
+    }
+    return -1;
+  }
+
+  // Raw VA in known section (only representable accurately in Number when hi <= 0x1fffff)
+  if (imageBaseNum > 0 && hi <= 0x1fffff) {
+    const rawNum = (hi * TWO_POW_32) + lo;
+    if (rawNum >= imageBaseNum && reader.vaToOffsetNum(rawNum) >= 0) return rawNum;
+  }
+
+  // Chained offset rebase (low 36 bits relative to imageBase)
+  if (imageBaseNum > 0) {
+    const low36 = ((hi & 0xf) * TWO_POW_32) + lo;
+    if (low36 > 0) {
+      const cand = imageBaseNum + low36;
+      if (reader.vaToOffsetNum(cand) >= 0) return cand;
+    }
+  }
+
+  // PAC-stripped VA fallback (low 48 bits)
+  if (stripPac) {
+    const stripped = ((hi & 0xffff) * TWO_POW_32) + lo;
+    if (stripped > 0 && reader.vaToOffsetNum(stripped) >= 0) return stripped;
+  }
+
+  return -1;
+}
+
 function isValidClassName(name) {
   if (typeof name !== 'string' || name.length === 0 || name.length > 256) return false;
   if (name === '__proto__' || name === 'constructor' || name === 'prototype') return false;
-  return /^[A-Za-z_$.][A-Za-z0-9_$.:+<>-]*$/.test(name);
+  return CLASS_NAME_RE.test(name);
 }
 
 /**
@@ -221,7 +426,9 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const maxClasses = Number.isInteger(opts.maxClasses) && opts.maxClasses > 0 ? opts.maxClasses : DEFAULT_MAX_CLASSES;
 
   const reader = createImageReader(rawBytes, sections);
-  const ptrOpts = { imageBase, pointerFormat, stripPac, reader };
+  const bytesLen = reader.bytesLen;
+  const u32 = reader.u32;
+  const i32 = reader.i32;
 
   let classListSec = null;
   let catListSec = null;
@@ -239,67 +446,30 @@ export function resolveStrippedObjcMethods(opts = {}) {
   const codeHi = textHi > textLo ? textHi : (textSec ? textSec.vaEnd : 0n);
   if (codeHi <= codeLo) return empty();
 
+  const fastNumMode = reader.allSafeNum && u32 !== null && imageBase <= MAX_SAFE_BIG && codeHi <= MAX_SAFE_BIG;
+  const imageBaseNum = fastNumMode ? Number(imageBase) : NaN;
+  const codeLoNum = fastNumMode ? Number(codeLo) : NaN;
+  const codeHiNum = fastNumMode ? Number(codeHi) : NaN;
+
   const isCodeVa = (va) => va != null && va >= codeLo && va < codeHi;
 
-  const resolveSelectorFromPtrOrText = (va) => {
-    if (va == null || va <= 0n) return null;
-    // In arm64 relative small method lists, name_rel points either to a selref pointer or directly to a cstring.
-    const direct = reader.readCStringAtVa(va, 256);
-    if (direct && /^[\x21-\x7e]+$/.test(direct)) return direct;
-    const off = reader.vaToOffset(va);
+  const resolveSelectorAtOff = (off) => {
     if (off < 0) return null;
+    // In arm64 relative small method lists, name_rel points either to a selref pointer or directly to a cstring.
+    const direct = reader.readCStringAtOff(off, 256, true);
+    if (direct !== null) return direct;
+    if (fastNumMode && (off & 3) === 0 && off + 8 <= bytesLen) {
+      const idx = off >>> 2;
+      const targetNum = decodeObjcPointerNum(u32[idx], u32[idx + 1], imageBaseNum, pointerFormat, stripPac, reader);
+      if (targetNum <= 0) return null;
+      const strOff = reader.vaToOffsetNum(targetNum);
+      return strOff >= 0 ? reader.readCStringAtOff(strOff, 256, false) : null;
+    }
     const rawPtr = reader.readU64Off(off);
     if (rawPtr == null) return null;
-    const targetVa = decodeObjcPointer(rawPtr, ptrOpts);
+    const targetVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
     if (targetVa == null) return null;
     return reader.readCStringAtVa(targetVa, 256);
-  };
-
-  const readMethodList = (mlistVa) => {
-    if (mlistVa == null || mlistVa <= 0n) return [];
-    const mlistOff = reader.vaToOffset(mlistVa);
-    if (mlistOff < 0 || mlistOff + 8 > rawBytes.length) return [];
-    const entsizeAndFlags = reader.readU32Off(mlistOff);
-    const count = reader.readU32Off(mlistOff + 4);
-    if (entsizeAndFlags == null || count == null || count === 0) return [];
-    const isRelative = (entsizeAndFlags & 0x80000000) !== 0;
-    const entsize = entsizeAndFlags & 0xfffc;
-    const safeCount = Math.min(count, MAX_METHODS_PER_LIST);
-    const methods = [];
-
-    if (isRelative) {
-      if (entsize < 12) return [];
-      for (let i = 0; i < safeCount; i++) {
-        const entryOff = mlistOff + 8 + i * entsize;
-        if (entryOff + 12 > rawBytes.length) break;
-        const nameRel = reader.readI32Off(entryOff);
-        const impRel = reader.readI32Off(entryOff + 8);
-        if (nameRel == null || impRel == null || impRel === 0) continue;
-        const entryVa = mlistVa + 8n + BigInt(i * entsize);
-        const impVa = entryVa + 8n + BigInt(impRel);
-        if (!isCodeVa(impVa)) continue;
-        const selVa = entryVa + BigInt(nameRel);
-        const selector = resolveSelectorFromPtrOrText(selVa);
-        methods.push({ imp: impVa, selector });
-      }
-      return methods;
-    }
-
-    if (entsize < 24) return [];
-    for (let i = 0; i < safeCount; i++) {
-      const entryOff = mlistOff + 8 + i * entsize;
-      if (entryOff + 24 > rawBytes.length) break;
-      const rawName = reader.readU64Off(entryOff);
-      const rawImp = reader.readU64Off(entryOff + 16);
-      if (rawName == null || rawImp == null) continue;
-      let impVa = decodeObjcPointer(rawImp, ptrOpts);
-      if (impVa == null && rawImp >= codeLo && rawImp < codeHi) impVa = rawImp;
-      if (!isCodeVa(impVa)) continue;
-      const nameVa = decodeObjcPointer(rawName, ptrOpts);
-      const selector = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
-      methods.push({ imp: impVa, selector });
-    }
-    return methods;
   };
 
   const classMap = new Map(); // className -> record
@@ -319,7 +489,9 @@ export function resolveStrippedObjcMethods(opts = {}) {
         superClass,
         methods: [],
         classMethods: [],
-        _seenImps: new Set(),
+        _seenImps: null,
+        _lastImp: -1n,
+        _seenArr: null,
       };
       classMap.set(className, rec);
     } else if (!rec.superClass && superClass) {
@@ -328,23 +500,146 @@ export function resolveStrippedObjcMethods(opts = {}) {
     return rec;
   };
 
-  const addMethodsToClass = (rec, list, isClassMethod) => {
-    if (!rec || list.length === 0) return;
+  const recordMethodOnClass = (rec, targetArr, imp, selector, isClassMethod) => {
+    let isDup = false;
+    if (rec._seenImps !== null) {
+      if (rec._seenImps.has(imp)) {
+        isDup = true;
+      } else {
+        rec._seenImps.add(imp);
+      }
+    } else if (imp > rec._lastImp) {
+      rec._lastImp = imp;
+      if (rec._seenArr === null) rec._seenArr = [imp];
+      else rec._seenArr.push(imp);
+    } else {
+      // Promote to Set on first out-of-order or duplicate IMP for this class.
+      const s = new Set(rec._seenArr);
+      rec._seenArr = null;
+      rec._seenImps = s;
+      if (s.has(imp)) {
+        isDup = true;
+      } else {
+        s.add(imp);
+      }
+    }
+    if (!isDup) {
+      targetArr.push({ imp, selector });
+    }
+    if (!methodsByIMP.has(imp)) {
+      methodsByIMP.set(imp, {
+        imp,
+        className: rec.className,
+        selector,
+        classMethod: isClassMethod,
+      });
+    }
+  };
+
+  const ingestMethodList = (mlistVa, rec, isClassMethod) => {
+    if (mlistVa == null || mlistVa <= 0n || !rec) return;
+    const mlistOff = reader.vaToOffset(mlistVa);
+    if (mlistOff < 0 || mlistOff + 8 > bytesLen) return;
+    const entsizeAndFlags = reader.readU32Off(mlistOff);
+    const count = reader.readU32Off(mlistOff + 4);
+    if (entsizeAndFlags == null || count == null || count === 0) return;
+    const isRelative = (entsizeAndFlags & 0x80000000) !== 0;
+    const entsize = entsizeAndFlags & 0xfffc;
+    const safeCount = count < MAX_METHODS_PER_LIST ? count : MAX_METHODS_PER_LIST;
     const targetArr = isClassMethod ? rec.classMethods : rec.methods;
-    for (let i = 0; i < list.length; i++) {
-      const m = list[i];
-      if (!rec._seenImps.has(m.imp)) {
-        rec._seenImps.add(m.imp);
-        targetArr.push(m);
+
+    if (isRelative) {
+      if (entsize < 12) return;
+      if (fastNumMode && mlistVa <= MAX_SAFE_BIG && (mlistOff & 3) === 0 && (entsize & 3) === 0) {
+        let entryNum = Number(mlistVa) + 8;
+        let entryOff = mlistOff + 8;
+        const stepU32 = entsize >>> 2;
+        let idx = entryOff >>> 2;
+        for (let i = 0; i < safeCount; i++) {
+          if (entryOff + 12 > bytesLen) break;
+          const nameRel = i32[idx];
+          const impRel = i32[idx + 2];
+          if (impRel !== 0) {
+            const impNum = entryNum + 8 + impRel;
+            if (impNum >= codeLoNum && impNum < codeHiNum) {
+              const selOff = reader.vaToOffsetNum(entryNum + nameRel);
+              const selector = selOff >= 0 ? resolveSelectorAtOff(selOff) : null;
+              recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod);
+            }
+          }
+          entryNum += entsize;
+          entryOff += entsize;
+          idx += stepU32;
+        }
+        return;
       }
-      if (!methodsByIMP.has(m.imp)) {
-        methodsByIMP.set(m.imp, {
-          imp: m.imp,
-          className: rec.className,
-          selector: m.selector,
-          classMethod: isClassMethod,
-        });
+
+      const stepBig = BigInt(entsize);
+      let entryVa = mlistVa + 8n;
+      let entryOff = mlistOff + 8;
+      for (let i = 0; i < safeCount; i++) {
+        if (entryOff + 12 > bytesLen) break;
+        const nameRel = reader.readI32Off(entryOff);
+        const impRel = reader.readI32Off(entryOff + 8);
+        if (nameRel !== null && impRel !== null && impRel !== 0) {
+          const impVa = entryVa + 8n + BigInt(impRel);
+          if (impVa >= codeLo && impVa < codeHi) {
+            const selVa = entryVa + BigInt(nameRel);
+            const selOff = selVa > 0n ? reader.vaToOffset(selVa) : -1;
+            const selector = selOff >= 0 ? resolveSelectorAtOff(selOff) : null;
+            recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod);
+          }
+        }
+        entryVa += stepBig;
+        entryOff += entsize;
       }
+      return;
+    }
+
+    if (entsize < 24) return;
+    if (fastNumMode && (mlistOff & 3) === 0 && (entsize & 3) === 0) {
+      let entryOff = mlistOff + 8;
+      const stepU32 = entsize >>> 2;
+      let idx = entryOff >>> 2;
+      for (let i = 0; i < safeCount; i++) {
+        if (entryOff + 24 > bytesLen) break;
+        const impLo = u32[idx + 4];
+        const impHi = u32[idx + 5];
+        let impNum = decodeObjcPointerNum(impLo, impHi, imageBaseNum, pointerFormat, stripPac, reader);
+        if (impNum < 0 && impHi <= 0x1fffff) {
+          const rawImpNum = (impHi * TWO_POW_32) + impLo;
+          if (rawImpNum >= codeLoNum && rawImpNum < codeHiNum) impNum = rawImpNum;
+        }
+        if (impNum >= codeLoNum && impNum < codeHiNum) {
+          const nameNum = decodeObjcPointerNum(u32[idx], u32[idx + 1], imageBaseNum, pointerFormat, stripPac, reader);
+          let selector = null;
+          if (nameNum > 0) {
+            const strOff = reader.vaToOffsetNum(nameNum);
+            if (strOff >= 0) selector = reader.readCStringAtOff(strOff, 256, false);
+          }
+          recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod);
+        }
+        entryOff += entsize;
+        idx += stepU32;
+      }
+      return;
+    }
+
+    let entryOff = mlistOff + 8;
+    for (let i = 0; i < safeCount; i++) {
+      if (entryOff + 24 > bytesLen) break;
+      const rawName = reader.readU64Off(entryOff);
+      const rawImp = reader.readU64Off(entryOff + 16);
+      if (rawName != null && rawImp != null) {
+        let impVa = decodeObjcPointerFast(rawImp, imageBase, pointerFormat, stripPac, reader);
+        if (impVa == null && rawImp >= codeLo && rawImp < codeHi) impVa = rawImp;
+        if (isCodeVa(impVa)) {
+          const nameVa = decodeObjcPointerFast(rawName, imageBase, pointerFormat, stripPac, reader);
+          const selector = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
+          recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod);
+        }
+      }
+      entryOff += entsize;
     }
   };
 
@@ -353,15 +648,15 @@ export function resolveStrippedObjcMethods(opts = {}) {
     const cached = classVaToName.get(clsVa);
     if (cached !== undefined) return cached;
     const clsOff = reader.vaToOffset(clsVa);
-    if (clsOff < 0 || clsOff + 40 > rawBytes.length) return null;
+    if (clsOff < 0 || clsOff + 40 > bytesLen) return null;
     const rawRo = reader.readU64Off(clsOff + 32);
     if (rawRo == null) return null;
-    const roVa = decodeObjcPointer(rawRo & ~7n, ptrOpts);
+    const roVa = decodeObjcPointerFast(rawRo & ~7n, imageBase, pointerFormat, stripPac, reader);
     if (roVa == null) return null;
     const roOff = reader.vaToOffset(roVa);
-    if (roOff < 0 || roOff + 40 > rawBytes.length) return null;
+    if (roOff < 0 || roOff + 40 > bytesLen) return null;
     const rawName = reader.readU64Off(roOff + 24);
-    const nameVa = decodeObjcPointer(rawName, ptrOpts);
+    const nameVa = decodeObjcPointerFast(rawName, imageBase, pointerFormat, stripPac, reader);
     const className = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
     if (!isValidClassName(className)) return null;
     classVaToName.set(clsVa, className);
@@ -372,51 +667,52 @@ export function resolveStrippedObjcMethods(opts = {}) {
   let classListCount = 0;
   if (classListSec) {
     classListCount = Math.floor(classListSec.fsize / 8);
+    const baseFoff = classListSec.foff;
     for (let i = 0; i < classListCount; i++) {
-      const rawPtr = reader.readU64Off(classListSec.foff + i * 8);
+      const rawPtr = reader.readU64Off(baseFoff + i * 8);
       if (rawPtr == null) continue;
-      const clsVa = decodeObjcPointer(rawPtr, ptrOpts);
+      const clsVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
       if (clsVa == null) continue;
       const clsOff = reader.vaToOffset(clsVa);
-      if (clsOff < 0 || clsOff + 40 > rawBytes.length) continue;
+      if (clsOff < 0 || clsOff + 40 > bytesLen) continue;
 
       const rawMeta = reader.readU64Off(clsOff);
       const rawSuper = reader.readU64Off(clsOff + 8);
       const rawRo = reader.readU64Off(clsOff + 32);
       if (rawRo == null) continue;
-      const roVa = decodeObjcPointer(rawRo & ~7n, ptrOpts);
+      const roVa = decodeObjcPointerFast(rawRo & ~7n, imageBase, pointerFormat, stripPac, reader);
       if (roVa == null) continue;
       const roOff = reader.vaToOffset(roVa);
-      if (roOff < 0 || roOff + 40 > rawBytes.length) continue;
+      if (roOff < 0 || roOff + 40 > bytesLen) continue;
 
-      const nameVa = decodeObjcPointer(reader.readU64Off(roOff + 24), ptrOpts);
+      const nameVa = decodeObjcPointerFast(reader.readU64Off(roOff + 24), imageBase, pointerFormat, stripPac, reader);
       const className = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
       if (!isValidClassName(className)) continue;
       classVaToName.set(clsVa, className);
 
-      const superVa = decodeObjcPointer(rawSuper, ptrOpts);
+      const superVa = decodeObjcPointerFast(rawSuper, imageBase, pointerFormat, stripPac, reader);
       const superClass = superVa ? readClassNameFromClassVa(superVa) : null;
       const rec = getOrCreateClass(className, superClass);
       if (!rec) break;
 
-      const mlistVa = decodeObjcPointer(reader.readU64Off(roOff + 32), ptrOpts);
+      const mlistVa = decodeObjcPointerFast(reader.readU64Off(roOff + 32), imageBase, pointerFormat, stripPac, reader);
       if (mlistVa) {
-        addMethodsToClass(rec, readMethodList(mlistVa), false);
+        ingestMethodList(mlistVa, rec, false);
       }
 
       // MetaClass -> class methods (+[Class selector])
-      const metaVa = decodeObjcPointer(rawMeta, ptrOpts);
+      const metaVa = decodeObjcPointerFast(rawMeta, imageBase, pointerFormat, stripPac, reader);
       if (metaVa != null) {
         const metaOff = reader.vaToOffset(metaVa);
-        if (metaOff >= 0 && metaOff + 40 <= rawBytes.length) {
+        if (metaOff >= 0 && metaOff + 40 <= bytesLen) {
           const rawMetaRo = reader.readU64Off(metaOff + 32);
           if (rawMetaRo != null) {
-            const metaRoVa = decodeObjcPointer(rawMetaRo & ~7n, ptrOpts);
+            const metaRoVa = decodeObjcPointerFast(rawMetaRo & ~7n, imageBase, pointerFormat, stripPac, reader);
             const metaRoOff = metaRoVa != null ? reader.vaToOffset(metaRoVa) : -1;
-            if (metaRoOff >= 0 && metaRoOff + 40 <= rawBytes.length) {
-              const metaMlistVa = decodeObjcPointer(reader.readU64Off(metaRoOff + 32), ptrOpts);
+            if (metaRoOff >= 0 && metaRoOff + 40 <= bytesLen) {
+              const metaMlistVa = decodeObjcPointerFast(reader.readU64Off(metaRoOff + 32), imageBase, pointerFormat, stripPac, reader);
               if (metaMlistVa) {
-                addMethodsToClass(rec, readMethodList(metaMlistVa), true);
+                ingestMethodList(metaMlistVa, rec, true);
               }
             }
           }
@@ -429,15 +725,16 @@ export function resolveStrippedObjcMethods(opts = {}) {
   let catListCount = 0;
   if (catListSec) {
     catListCount = Math.floor(catListSec.fsize / 8);
+    const baseFoff = catListSec.foff;
     for (let i = 0; i < catListCount; i++) {
-      const rawPtr = reader.readU64Off(catListSec.foff + i * 8);
+      const rawPtr = reader.readU64Off(baseFoff + i * 8);
       if (rawPtr == null) continue;
-      const catVa = decodeObjcPointer(rawPtr, ptrOpts);
+      const catVa = decodeObjcPointerFast(rawPtr, imageBase, pointerFormat, stripPac, reader);
       if (catVa == null) continue;
       const catOff = reader.vaToOffset(catVa);
-      if (catOff < 0 || catOff + 32 > rawBytes.length) continue;
+      if (catOff < 0 || catOff + 32 > bytesLen) continue;
 
-      const clsVa = decodeObjcPointer(reader.readU64Off(catOff + 8), ptrOpts);
+      const clsVa = decodeObjcPointerFast(reader.readU64Off(catOff + 8), imageBase, pointerFormat, stripPac, reader);
       if (clsVa == null) continue;
       const className = readClassNameFromClassVa(clsVa);
       if (!className) continue;
@@ -445,22 +742,23 @@ export function resolveStrippedObjcMethods(opts = {}) {
       const rec = getOrCreateClass(className, null);
       if (!rec) break;
 
-      const instMlistVa = decodeObjcPointer(reader.readU64Off(catOff + 16), ptrOpts);
-      if (instMlistVa) addMethodsToClass(rec, readMethodList(instMlistVa), false);
+      const instMlistVa = decodeObjcPointerFast(reader.readU64Off(catOff + 16), imageBase, pointerFormat, stripPac, reader);
+      if (instMlistVa) ingestMethodList(instMlistVa, rec, false);
 
-      const clsMlistVa = decodeObjcPointer(reader.readU64Off(catOff + 24), ptrOpts);
-      if (clsMlistVa) addMethodsToClass(rec, readMethodList(clsMlistVa), true);
+      const clsMlistVa = decodeObjcPointerFast(reader.readU64Off(catOff + 24), imageBase, pointerFormat, stripPac, reader);
+      if (clsMlistVa) ingestMethodList(clsMlistVa, rec, true);
     }
   }
 
-  const classes = [];
+  const classes = new Array(classMap.size);
+  let idx = 0;
   for (const rec of classMap.values()) {
-    classes.push({
+    classes[idx++] = {
       className: rec.className,
       superClass: rec.superClass,
       methods: rec.methods,
       classMethods: rec.classMethods,
-    });
+    };
   }
 
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();

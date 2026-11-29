@@ -64,10 +64,52 @@ struct RmwSummary {
 };
 
 inline uint32_t read_u32_le(const uint8_t* p, uint32_t off) {
-  return static_cast<uint32_t>(p[off]) |
-         (static_cast<uint32_t>(p[off + 1u]) << 8) |
-         (static_cast<uint32_t>(p[off + 2u]) << 16) |
-         (static_cast<uint32_t>(p[off + 3u]) << 24);
+  uint32_t v = 0u;
+  __builtin_memcpy(&v, p + off, sizeof(v));
+  return v;
+}
+
+// Lightweight GP write register mask matching decode_reg_usage(w).gp_write
+// for instructions that reach step 4 of scan_arm64_rmw_core.
+inline uint32_t gp_write_reg_mask(uint32_t w) {
+  // Register-offset Load
+  if ((w & 0x3B200C00u) == 0x38200800u && ((w >> 14) & 1u) != 0u && (w & 0x04000000u) == 0u) {
+    const uint32_t size = (w >> 30) & 3u;
+    const uint32_t opc = (w >> 22) & 3u;
+    if (opc != 0u && !(opc == 2u && size == 3u) && !(opc == 3u && size >= 2u)) {
+      const uint8_t rt = static_cast<uint8_t>(w & 31u);
+      return (rt < 31u) ? (1u << rt) : 0u;
+    }
+    return 0u;
+  }
+  // LDP (integer load pair)
+  if ((w & 0x3A000000u) == 0x28000000u) {
+    if (((w >> 22) & 1u) != 0u && ((w >> 26) & 1u) == 0u) {
+      const uint8_t rt = static_cast<uint8_t>(w & 31u);
+      const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
+      uint32_t mask = 0u;
+      if (rt < 31u) mask |= (1u << rt);
+      if (rt2 < 31u) mask |= (1u << rt2);
+      return mask;
+    }
+    return 0u;
+  }
+  // MOVZ/MOVN/MOVK, ADRP/ADR, ADD/SUB imm/reg, Logical reg/imm, Bitfield, Mul/Div/CSEL
+  const uint32_t op1 = w & 0x1F000000u;
+  if (op1 == 0x10000000u || op1 == 0x0B000000u || op1 == 0x0A000000u || op1 == 0x1B000000u) {
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    return (rd < 31u) ? (1u << rd) : 0u;
+  }
+  const uint32_t op2 = w & 0x1F800000u;
+  if (op2 == 0x12800000u || op2 == 0x11000000u || op2 == 0x12000000u || op2 == 0x13000000u) {
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    return (rd < 31u) ? (1u << rd) : 0u;
+  }
+  if ((w & 0x7FE0F800u) == 0x1AC00800u || (w & 0x1FE00800u) == 0x1A800000u) {
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    return (rd < 31u) ? (1u << rd) : 0u;
+  }
+  return 0u;
 }
 
 inline bool is_hw_crypto(uint32_t w) {
@@ -173,6 +215,7 @@ inline MemOp decode_imm_mem(uint32_t w) {
 
 inline bool is_reg_offset_load(uint32_t w, uint8_t& rt, uint8_t& rn, uint8_t& rm, uint8_t& width) {
   if ((w & 0x3B200C00u) != 0x38200800u) return false;
+  if (((w >> 14) & 1u) == 0u) return false;
   if ((w & 0x04000000u) != 0u) return false; // integer only
   const uint32_t size = (w >> 30) & 3u;
   const uint32_t opc = (w >> 22) & 3u;
@@ -341,10 +384,19 @@ inline InsnClass classify_insn(uint32_t w) {
   }
   // Register-offset store (int or FP) / pre-post-index single load-store / LDP-STP
   if ((w & 0x3B200C00u) == 0x38200800u) {
+    if (((w >> 14) & 1u) == 0u) return InsnClass::OTHER;
+    const uint32_t size = (w >> 30) & 3u;
     const uint32_t v = (w >> 26) & 1u;
     const uint32_t opc = (w >> 22) & 3u;
-    const bool is_store = v ? ((opc & 1u) == 0u) : (opc == 0u);
-    return is_store ? InsnClass::STORE : InsnClass::LOAD;
+    if (v == 0u) {
+      if ((opc == 2u && size == 3u) || (opc == 3u && size >= 2u)) {
+        return InsnClass::OTHER;
+      }
+      return (opc == 0u) ? InsnClass::STORE : InsnClass::LOAD;
+    }
+    const uint32_t scale = size | ((opc & 2u) ? 4u : 0u);
+    if (scale > 4u) return InsnClass::OTHER;
+    return ((opc & 1u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
   if ((w & 0x3B200400u) == 0x38000400u) {
     const uint32_t v = (w >> 26) & 1u;
@@ -621,7 +673,6 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
   if (out_hits && max_out == 0u) return 0u;
 
   struct PendingLoad {
-    bool active;
     bool is_float;
     uint8_t val_reg;
     uint8_t base_reg;
@@ -636,36 +687,109 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
   constexpr uint32_t MAX_PENDING = 16u;
   constexpr uint32_t MAX_WINDOW_BYTES = 64u; // 16 instructions
   PendingLoad pending[MAX_PENDING];
-  for (uint32_t i = 0; i < MAX_PENDING; ++i) pending[i].active = false;
+
+  uint16_t active_mask = 0u;
+  uint16_t modified_mask = 0u;
+  uint32_t active_base_mask = 0u;
 
   const uint32_t limit = code_len & ~3u;
   uint32_t written = 0u;
   uint32_t total = 0u;
 
-  auto clear_all = [&]() {
-    for (uint32_t i = 0; i < MAX_PENDING; ++i) pending[i].active = false;
+  auto rebuild_base_mask = [&]() {
+    uint32_t bm = 0u;
+    uint16_t m = active_mask;
+    while (m) {
+      const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+      m &= static_cast<uint16_t>(m - 1u);
+      bm |= (1u << pending[i].base_reg);
+    }
+    active_base_mask = bm;
+  };
+
+  auto invalidate_base_reg = [&](uint8_t reg) {
+    if (reg >= 31u) return;
+    const uint32_t rbit = 1u << reg;
+    if ((active_base_mask & rbit) == 0u) return;
+    uint16_t m = active_mask;
+    while (m) {
+      const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+      m &= static_cast<uint16_t>(m - 1u);
+      if (pending[i].base_reg == reg) {
+        const uint16_t bit = static_cast<uint16_t>(1u << i);
+        active_mask &= static_cast<uint16_t>(~bit);
+        modified_mask &= static_cast<uint16_t>(~bit);
+      }
+    }
+    active_base_mask &= ~rbit;
   };
 
   for (uint32_t off = 0u; off < limit; off += 4u) {
     const uint32_t w = read_u32_le(code_ptr, off);
 
+    if (active_mask == 0u) {
+      // Fast path when no pending loads: only an immediate load can start a sequence
+      const MemOp mem = decode_imm_mem(w);
+      if (mem.valid && !mem.is_store && mem.rn != 31u && mem.rn != 29u &&
+          (mem.is_float || mem.rt != 31u)) {
+        pending[0] = PendingLoad{
+          mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, mem.disp, off, 0u
+        };
+        active_mask = 1u;
+        modified_mask = 0u;
+        active_base_mask = (1u << mem.rn);
+      }
+      continue;
+    }
+
     // Expire loads older than 16 instructions
-    for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-      if (pending[i].active && (off - pending[i].load_off) > MAX_WINDOW_BYTES) {
-        pending[i].active = false;
+    {
+      uint16_t m = active_mask;
+      bool expired = false;
+      while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= static_cast<uint16_t>(m - 1u);
+        if ((off - pending[i].load_off) > MAX_WINDOW_BYTES) {
+          const uint16_t bit = static_cast<uint16_t>(1u << i);
+          active_mask &= static_cast<uint16_t>(~bit);
+          modified_mask &= static_cast<uint16_t>(~bit);
+          expired = true;
+        }
+      }
+      if (expired) {
+        if (active_mask == 0u) {
+          active_base_mask = 0u;
+          const MemOp mem = decode_imm_mem(w);
+          if (mem.valid && !mem.is_store && mem.rn != 31u && mem.rn != 29u &&
+              (mem.is_float || mem.rt != 31u)) {
+            pending[0] = PendingLoad{
+              mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, mem.disp, off, 0u
+            };
+            active_mask = 1u;
+            modified_mask = 0u;
+            active_base_mask = (1u << mem.rn);
+          }
+          continue;
+        }
+        rebuild_base_mask();
       }
     }
 
     // Control-flow barriers clear all pending loads
     if (is_call_or_ret(w) || is_uncond_branch(w)) {
-      clear_all();
+      active_mask = 0u;
+      modified_mask = 0u;
+      active_base_mask = 0u;
       continue;
     }
 
-    // Mark clamp/cond on all active modified pending loads
+    // Mark clamp/cond on all active pending loads
     if (is_clamp_or_cond(w)) {
-      for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-        if (pending[i].active) pending[i].clamped = true;
+      uint16_t m = active_mask;
+      while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= static_cast<uint16_t>(m - 1u);
+        pending[i].clamped = true;
       }
     }
 
@@ -673,42 +797,56 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
     const MemOp mem = decode_imm_mem(w);
     if (mem.valid) {
       if (!mem.is_store) {
-        // Load into mem.rt
         // If integer load overwrites a pending load's base_reg, invalidate it
         if (!mem.is_float && mem.rt < 31u) {
-          for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-            if (pending[i].active && pending[i].base_reg == mem.rt) {
-              pending[i].active = false;
-            }
-          }
+          invalidate_base_reg(mem.rt);
         }
         // Exclude SP (31) and FP (29), and exclude integer XZR/WZR (31)
         if (mem.rn != 31u && mem.rn != 29u && (mem.is_float || mem.rt != 31u)) {
-          // Overwrite any existing slot tracking the same (is_float, val_reg), or pick free/oldest
           int32_t slot = -1;
-          uint32_t oldest_off = 0xFFFFFFFFu;
-          int32_t oldest_idx = 0;
-          for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-            if (pending[i].active && pending[i].is_float == mem.is_float && pending[i].val_reg == mem.rt) {
+          uint16_t m = active_mask;
+          while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= static_cast<uint16_t>(m - 1u);
+            if (pending[i].is_float == mem.is_float && pending[i].val_reg == mem.rt) {
               slot = static_cast<int32_t>(i);
               break;
             }
-            if (!pending[i].active && slot < 0) slot = static_cast<int32_t>(i);
-            if (pending[i].active && pending[i].load_off < oldest_off) {
-              oldest_off = pending[i].load_off;
-              oldest_idx = static_cast<int32_t>(i);
+          }
+          if (slot < 0) {
+            if (active_mask != 0xFFFFu) {
+              slot = static_cast<int32_t>(__builtin_ctz(static_cast<uint32_t>(~active_mask) & 0xFFFFu));
+            } else {
+              uint32_t oldest_off = 0xFFFFFFFFu;
+              int32_t oldest_idx = 0;
+              for (uint32_t i = 0u; i < MAX_PENDING; ++i) {
+                if (pending[i].load_off < oldest_off) {
+                  oldest_off = pending[i].load_off;
+                  oldest_idx = static_cast<int32_t>(i);
+                }
+              }
+              slot = oldest_idx;
             }
           }
-          if (slot < 0) slot = oldest_idx;
+          const uint16_t sbit = static_cast<uint16_t>(1u << slot);
+          const bool was_active = (active_mask & sbit) != 0u;
           pending[slot] = PendingLoad{
-            true, mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, mem.disp, off, 0u
+            mem.is_float, mem.rt, mem.rn, mem.width, 0u, false, mem.disp, off, 0u
           };
+          active_mask |= sbit;
+          modified_mask &= static_cast<uint16_t>(~sbit);
+          if (was_active) {
+            rebuild_base_mask();
+          } else {
+            active_base_mask |= (1u << mem.rn);
+          }
         }
-      } else {
+      } else if (modified_mask != 0u) {
         // Store from mem.rt to [mem.rn + mem.disp]
-        for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-          if (!pending[i].active) continue;
-          if (pending[i].op_kind == 0u) continue;
+        uint16_t m = modified_mask;
+        while (m) {
+          const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+          m &= static_cast<uint16_t>(m - 1u);
           if (pending[i].is_float != mem.is_float) continue;
           if (pending[i].base_reg != mem.rn || pending[i].disp != mem.disp) continue;
           if (pending[i].val_reg != mem.rt) continue;
@@ -748,7 +886,11 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
               pending[i].arith_off,
             };
           }
-          pending[i].active = false;
+          const uint16_t bit = static_cast<uint16_t>(1u << i);
+          active_mask &= static_cast<uint16_t>(~bit);
+          modified_mask &= static_cast<uint16_t>(~bit);
+          if (active_mask == 0u) active_base_mask = 0u;
+          else rebuild_base_mask();
           break;
         }
       }
@@ -759,39 +901,38 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
     bool is_sub = false, is_float = false, has_rm = false;
     uint8_t rd = 0, rn = 0, rm = 0;
     if (is_arith_add_sub(w, is_sub, is_float, rd, rn, rm, has_rm)) {
-      // Invalidate any pending whose base_reg is overwritten by integer rd
       if (!is_float && rd < 31u) {
-        for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-          if (pending[i].active && pending[i].base_reg == rd) {
-            pending[i].active = false;
-          }
-        }
+        invalidate_base_reg(rd);
       }
-      for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-        if (!pending[i].active || pending[i].is_float != is_float) continue;
+      uint16_t m = active_mask;
+      while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= static_cast<uint16_t>(m - 1u);
+        if (pending[i].is_float != is_float) continue;
         const bool match_rn = (rn == pending[i].val_reg);
         const bool match_rm = has_rm && (rm == pending[i].val_reg);
-        // For SUB: field value must be the minuend (rn == val_reg). For ADD: commutative.
         if ((is_sub && match_rn) || (!is_sub && (match_rn || match_rm))) {
           pending[i].val_reg = rd;
           pending[i].op_kind = is_sub ? 1u : 2u;
           pending[i].arith_off = off;
+          modified_mask |= static_cast<uint16_t>(1u << i);
         }
       }
       continue;
     }
 
-    // 3. Check CSEL / FCSEL / FMAX / FMIN register propagation (e.g. csel w8, wzr, w8, lt)
+    // 3. Check CSEL / FCSEL / FMAX / FMIN register propagation
     if ((w & 0x1FE00800u) == 0x1A800000u) { // CSEL/CSINC/CSINV/CSNEG
       const uint8_t crd = static_cast<uint8_t>(w & 31u);
       const uint8_t crn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t crm = static_cast<uint8_t>((w >> 16) & 31u);
       if (crd < 31u) {
-        for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-          if (pending[i].active && pending[i].base_reg == crd) pending[i].active = false;
-        }
-        for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-          if (pending[i].active && !pending[i].is_float &&
+        invalidate_base_reg(crd);
+        uint16_t m = active_mask;
+        while (m) {
+          const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+          m &= static_cast<uint16_t>(m - 1u);
+          if (!pending[i].is_float &&
               (pending[i].val_reg == crn || pending[i].val_reg == crm)) {
             pending[i].val_reg = crd;
             pending[i].clamped = true;
@@ -805,8 +946,11 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
       const uint8_t crd = static_cast<uint8_t>(w & 31u);
       const uint8_t crn = static_cast<uint8_t>((w >> 5) & 31u);
       const uint8_t crm = static_cast<uint8_t>((w >> 16) & 31u);
-      for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-        if (pending[i].active && pending[i].is_float &&
+      uint16_t m = active_mask;
+      while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= static_cast<uint16_t>(m - 1u);
+        if (pending[i].is_float &&
             (pending[i].val_reg == crn || pending[i].val_reg == crm)) {
           pending[i].val_reg = crd;
           pending[i].clamped = true;
@@ -816,20 +960,25 @@ inline uint32_t scan_arm64_rmw_core(const uint8_t* code_ptr, uint32_t code_len,
     }
 
     // 4. General register overwrite invalidation for base_reg
-    const RegUsage ru = decode_reg_usage(w);
-    if (ru.gp_write != 0u) {
-      for (uint32_t i = 0; i < MAX_PENDING; ++i) {
-        if (pending[i].active && pending[i].base_reg < 31u &&
-            ((ru.gp_write >> pending[i].base_reg) & 1u) != 0u) {
-          pending[i].active = false;
+    const uint32_t gpw = gp_write_reg_mask(w);
+    if ((gpw & active_base_mask) != 0u) {
+      uint16_t m = active_mask;
+      while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= static_cast<uint16_t>(m - 1u);
+        if (pending[i].base_reg < 31u && ((gpw >> pending[i].base_reg) & 1u) != 0u) {
+          const uint16_t bit = static_cast<uint16_t>(1u << i);
+          active_mask &= static_cast<uint16_t>(~bit);
+          modified_mask &= static_cast<uint16_t>(~bit);
         }
       }
+      if (active_mask == 0u) active_base_mask = 0u;
+      else active_base_mask &= ~gpw;
     }
   }
 
   return out_hits ? written : total;
 }
-
 } // namespace hex::arm64
 
 #endif // HEX_ARM64_INSN_BITS_HPP

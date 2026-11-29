@@ -6,8 +6,10 @@ import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engi
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
 export const SCRATCH_CHUNK_MAX = 1536 * 1024;
+const WASM_SAFE_CHUNK_MAX = 1216 * 1024; // inBytes (1216 KiB) + outBytes (256 KiB) = 1472 KiB < 1536 KiB scratch
 export const OVERLAP = 1024; // multiple of 8
 
+const MIN_SCAN_BYTES = 16; // minimum byte length for any f32 (4*4B), f64 (4*8B), or strided_id (6*8B) table
 const SAFE_MAX_OUT = 262144;
 const CHUNK_MAX_OUT = 16384; // 256KB/chunk (16384 * 16B)
 const MAX_BISECT_DEPTH = 12;
@@ -72,7 +74,7 @@ function isAsciiRange(u8, startOff, byteLen) {
 }
 
 function scanChunkJs(u8, chunkStart, chunkLen, maxOut) {
-  if (chunkLen < 16 || maxOut <= 0) return [];
+  if (chunkLen < MIN_SCAN_BYTES || maxOut <= 0) return [];
   const hits = [];
 
   // Pass 1: f32 table (kind=1, elemSize=4, stride=4), 4B aligned
@@ -221,15 +223,25 @@ function allocWasmBuffers(ex, chunkLen, outBytes) {
   return { inPtr, outPtr };
 }
 
-function scanChunkWasm(ex, u8, chunkStart, chunkLen, maxOut) {
-  if (chunkLen < 16 || maxOut <= 0) return [];
-  const outBytes = maxOut * RECORD_BYTES;
-  try {
-  const { inPtr, outPtr } = allocWasmBuffers(ex, chunkLen, outBytes);
-  new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(u8.subarray(chunkStart, chunkStart + chunkLen));
-  const count = ex.hex_scan_const_tables(inPtr, chunkLen, outPtr, maxOut) >>> 0;
-  const view = new DataView(ex.memory.buffer, outPtr, count * RECORD_BYTES);
+function decodeWasmTables(memBuf, outPtr, count, chunkStart) {
+  if (count === 0) return [];
   const hits = new Array(count);
+  if ((outPtr & 3) === 0) {
+    const u32 = new Uint32Array(memBuf, outPtr, count * 4);
+    for (let i = 0, base = 0; i < count; i++, base += 4) {
+      const meta = u32[base + 3];
+      hits[i] = {
+        startOff: chunkStart + u32[base],
+        byteLen: u32[base + 1],
+        elementCount: u32[base + 2],
+        kind: meta & 0xff,
+        elemSize: (meta >>> 8) & 0xff,
+        stride: meta >>> 16,
+      };
+    }
+    return hits;
+  }
+  const view = new DataView(memBuf, outPtr, count * RECORD_BYTES);
   for (let i = 0; i < count; i++) {
     const base = i * RECORD_BYTES;
     hits[i] = {
@@ -242,6 +254,16 @@ function scanChunkWasm(ex, u8, chunkStart, chunkLen, maxOut) {
     };
   }
   return hits;
+}
+
+function scanChunkWasm(ex, u8, chunkStart, chunkLen, maxOut) {
+  if (chunkLen < MIN_SCAN_BYTES || maxOut <= 0) return [];
+  const outBytes = maxOut * RECORD_BYTES;
+  try {
+    const { inPtr, outPtr } = allocWasmBuffers(ex, chunkLen, outBytes);
+    new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(u8.subarray(chunkStart, chunkStart + chunkLen));
+    const count = ex.hex_scan_const_tables(inPtr, chunkLen, outPtr, maxOut) >>> 0;
+    return decodeWasmTables(ex.memory.buffer, outPtr, count, chunkStart);
   } finally {
     if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
   }
@@ -250,12 +272,12 @@ function scanChunkWasm(ex, u8, chunkStart, chunkLen, maxOut) {
 function mergeChunkTables(rawTables) {
   if (rawTables.length <= 1) return rawTables.slice();
 
-  // Group by (kind, stride, phase) where phase = kind === 3 ? startOff % stride : 0
+  // Group by packed integer key (kind, stride, phase) where phase = kind === 3 ? startOff % stride : 0
   const groups = new Map();
   for (let i = 0; i < rawTables.length; i++) {
     const t = rawTables[i];
     const phase = t.kind === 3 ? (t.startOff % t.stride) : 0;
-    const key = `${t.kind}:${t.stride}:${phase}`;
+    const key = (t.kind * 0x100000000) + (t.stride * 0x10000) + phase;
     let list = groups.get(key);
     if (!list) {
       list = [];
@@ -267,7 +289,7 @@ function mergeChunkTables(rawTables) {
   const merged = [];
   for (const list of groups.values()) {
     list.sort((a, b) => (a.startOff - b.startOff) || (a.byteLen - b.byteLen));
-    let cur = { ...list[0] };
+    let cur = list[0];
     let curEnd = cur.startOff + cur.byteLen;
     for (let i = 1; i < list.length; i++) {
       const next = list[i];
@@ -289,7 +311,7 @@ function mergeChunkTables(rawTables) {
         curEnd = maxEnd;
       } else {
         merged.push(cur);
-        cur = { ...next };
+        cur = next;
         curEnd = nextEnd;
       }
     }
@@ -301,10 +323,10 @@ function mergeChunkTables(rawTables) {
 }
 
 function resolveChunkParams(chunkSizeOpt) {
-  const raw = Number.isFinite(chunkSizeOpt) && chunkSizeOpt >= 16
+  const raw = Number.isFinite(chunkSizeOpt) && chunkSizeOpt >= MIN_SCAN_BYTES
     ? Math.floor(chunkSizeOpt)
-    : SCRATCH_CHUNK_MAX;
-  const effChunkSize = Math.max(16, Math.min(SCRATCH_CHUNK_MAX, raw & ~7));
+    : WASM_SAFE_CHUNK_MAX;
+  const effChunkSize = Math.max(MIN_SCAN_BYTES, Math.min(WASM_SAFE_CHUNK_MAX, raw & ~7));
   const effOverlap = effChunkSize > OVERLAP
     ? OVERLAP
     : Math.max(8, Math.min(OVERLAP, (effChunkSize >>> 1) & ~7));
@@ -312,15 +334,67 @@ function resolveChunkParams(chunkSizeOpt) {
 }
 
 function runChunkedScan(u8, maxOut, effChunkSize, effOverlap, scanChunkFn) {
-  const rawTables = [];
   let truncated = false;
   const alignMask = ~7;
   const minBisectLen = Math.max((effOverlap * 4) & alignMask, 256);
   const chunkMaxOut = Math.min(CHUNK_MAX_OUT, maxOut + 1);
 
+  // Single-chunk fast path: avoids redundant grouping/merging when the whole section fits in 1 chunk
+  // without adaptive bisection.
+  if (u8.length <= effChunkSize) {
+    const singleHits = scanChunkFn(u8, 0, u8.length, chunkMaxOut);
+    if (!(chunkMaxOut === CHUNK_MAX_OUT && singleHits.length >= CHUNK_MAX_OUT)) {
+      if (singleHits.length >= chunkMaxOut) {
+        truncated = true;
+      }
+      if (singleHits.length > maxOut) {
+        singleHits.length = maxOut;
+        truncated = true;
+      }
+      return { tables: singleHits, truncated };
+    }
+    // Dense single chunk hit CHUNK_MAX_OUT: fall through to adaptive bisection
+    const rawTables = [];
+    function bisectRange(start, end, depth) {
+      const chunkLen = end - start;
+      if (chunkLen < MIN_SCAN_BYTES) return;
+      const chunkHits = scanChunkFn(u8, start, chunkLen, chunkMaxOut);
+      if (chunkMaxOut === CHUNK_MAX_OUT && chunkHits.length >= CHUNK_MAX_OUT) {
+        const mid = (start + Math.floor(chunkLen / 2)) & alignMask;
+        const leftEnd = Math.min(end, (mid + effOverlap) & alignMask);
+        const rightStart = Math.max(start, (mid - effOverlap) & alignMask);
+        if (depth < MAX_BISECT_DEPTH && chunkLen > minBisectLen && leftEnd < end && rightStart > start) {
+          bisectRange(start, leftEnd, depth + 1);
+          bisectRange(rightStart, end, depth + 1);
+          return;
+        }
+      }
+      if (chunkHits.length >= chunkMaxOut) truncated = true;
+      for (let i = 0; i < chunkHits.length; i++) rawTables.push(chunkHits[i]);
+    }
+    const mid = Math.floor(u8.length / 2) & alignMask;
+    const leftEnd = Math.min(u8.length, (mid + effOverlap) & alignMask);
+    const rightStart = Math.max(0, (mid - effOverlap) & alignMask);
+    if (u8.length > minBisectLen && leftEnd < u8.length && rightStart > 0) {
+      bisectRange(0, leftEnd, 1);
+      bisectRange(rightStart, u8.length, 1);
+    } else {
+      truncated = true;
+      for (let i = 0; i < singleHits.length; i++) rawTables.push(singleHits[i]);
+    }
+    const merged = mergeChunkTables(rawTables);
+    if (merged.length > maxOut) {
+      merged.length = maxOut;
+      truncated = true;
+    }
+    return { tables: merged, truncated };
+  }
+
+  const rawTables = [];
+
   function scanRange(start, end, depth) {
     const chunkLen = end - start;
-    if (chunkLen < 16) return;
+    if (chunkLen < MIN_SCAN_BYTES) return;
 
     const chunkHits = scanChunkFn(u8, start, chunkLen, chunkMaxOut);
     if (chunkMaxOut === CHUNK_MAX_OUT && chunkHits.length >= CHUNK_MAX_OUT) {
@@ -346,7 +420,7 @@ function runChunkedScan(u8, maxOut, effChunkSize, effOverlap, scanChunkFn) {
   while (chunkStart < u8.length) {
     const chunkEnd = Math.min(u8.length, chunkStart + effChunkSize);
     const chunkLen = chunkEnd - chunkStart;
-    if (chunkLen < 16) break;
+    if (chunkLen < MIN_SCAN_BYTES) break;
 
     scanRange(chunkStart, chunkEnd, 0);
     if (chunkEnd >= u8.length) break;
@@ -367,12 +441,14 @@ export function scanConstTables(bytes, opts = {}) {
   const maxOut = (rawMaxOut != null && rawMaxOut !== '' && Number.isFinite(Number(rawMaxOut)))
     ? Math.max(0, Math.min(SAFE_MAX_OUT, Math.floor(Number(rawMaxOut))))
     : DEFAULT_MAX_OUT;
-  const ex = resolveWasmExports(opts);
 
-  if (!u8 || u8.length < 16 || maxOut <= 0) {
+  // Early skip for sections below minimum detectable table size (16B) or zero budget
+  if (!u8 || u8.length < MIN_SCAN_BYTES || maxOut <= 0) {
+    const ex = resolveWasmExports(opts);
     return { tables: [], engine: ex ? 'wasm' : 'js', truncated: false };
   }
 
+  const ex = resolveWasmExports(opts);
   const { effChunkSize, effOverlap } = resolveChunkParams(opts?.chunkSize);
 
   if (ex) {

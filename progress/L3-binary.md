@@ -16,7 +16,7 @@
   - 公開 C ABI: `hex_image_alloc_input`, `hex_image_open`, `hex_image_close`, `hex_image_get_info`, `hex_image_section_count`, `hex_image_get_section`, `hex_image_scratch_alloc`, `hex_image_scratch_reset`。
   - 外部アリーナ注入フック `hex::binary::bind_global_arenas(hex::Arena* image_arena, hex::Arena* scratch_arena)` により統合ランタイムと安全に連携。
 - **メモリ安全性・ゼロコピー・ラップアラウンド防御**:
-  - 固定 1 MiB scratch アリーナ (`init_fixed`) により超過時は `nullptr` で fail-closed。
+  - スタンドアロン時は固定 1 MiB ローカル scratch アリーナ (`kScratchCap`, `init_fixed`)、統合 WASM ビルド時は `bind_global_arenas()` 経由で注入される 1.5 MiB 共有 scratch アリーナ（`HEX_ENGINE_SCRATCH_ARENA_BYTES`、`image_arena` は 1 MiB）により、超過時は `nullptr` で fail-closed。
   - `hex_image_alloc_input(bytes_len)` による 1 MiB 超バイナリのゼロコピー投入（`ptr_in_image_arena` 判定で二重コピー回避）。
   - `range_fits_u64_closed` / `closed_intervals_overlap` で `addr + size == 2^64` ラップアラウンドを防御し、ELF `ET_REL` 合成配置のカーソル枯渇も検証。
 - **フォーマット解析 & fail-closed 検証**:

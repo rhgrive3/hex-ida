@@ -559,6 +559,16 @@ function architectureDecompilerOptions(app, model, resultValue = null, options =
   };
 }
 
+/**
+ * Binary access for a decompile outside the query path (the legacy sheet):
+ * the same file bytes, sections and readers the query route passes, so call
+ * arity and string reads do not depend on which screen asked.
+ */
+export async function imageDecompilerOptionsForApp(app, model, options = {}) {
+  const cachedFileBytes = await ensureFileBytesForApp(app, options);
+  return imageDecompilerOptions(app, model, cachedFileBytes ? { ...options, fileBytes: options.fileBytes ?? cachedFileBytes } : options);
+}
+
 function imageDecompilerOptions(app, model, options = {}) {
   const slice = currentSlice(app);
   const platformSlice = currentPlatformSlice(app);

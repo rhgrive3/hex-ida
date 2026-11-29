@@ -1833,16 +1833,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   let callsCapped = false, refsCapped = false;
   let memoryCapped = false;
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
-  const provenance = AddressProvenance.create({
-    words: Words,
-    pairWindow: PAIR_WINDOW,
-    functionStarts: functionStartsForRegion(region),
-    rangeStart: region.vmAddr,
-    rangeEnd: region.vmAddr + region.size,
-  });
-  let index = 0;
-  let pos = 0;
-
+  const fnStarts = functionStartsForRegion(region);
   const inlineStringRefFilter = typeof __programStringRanges === 'function';
   const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(__programStringRanges()) : null;
   const inlineCanonicalKinds = typeof __crossBinaryExactKind === 'function';
@@ -1850,110 +1841,258 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
 
   const allocatedBytes = () => callFrom.byteLength + callTo.byteLength + refFrom.byteLength + refTo.byteLength + refKind.byteLength + kinds.byteLength;
   const canGrow = (temporaryBytes) => WORKER_BUDGET.withinProgramBudget(allocatedBytes(), temporaryBytes) && allocatedBytes() + temporaryBytes <= PROGRAM_INDEX_BUDGET_BYTES;
+  const isHostLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
   let reusableBlockWords = null;
 
-  while (pos < total) {
-    if (cancelled(requestId, epoch)) return { cancelled: true, __transfer: [] };
-    const want = Math.min(STREAM_SCAN_BLOCK, total - pos);
-    const blk = await readScanBlock(region.fileOffset + BigInt(pos), want);
-    if (blk.length < 4) break;
-    const n = Math.floor(blk.length / 4);
-    const dv = new DataView(blk.buffer, blk.byteOffset, n * 4);
-    let blockWords = null;
-    let blockKinds = null;
-    if (n >= 64 && typeof Words.classifyWordsBatch === 'function') {
-      if (!reusableBlockWords || reusableBlockWords.length < n) {
-        reusableBlockWords = new Uint32Array(n);
+  // Create AddressProvenance synchronously BEFORE any await so overlays like
+  // worker-loop-provenance-fix.js (#1900/#2117) can inject entryKills within the
+  // initial synchronous turn.
+  const provenance = AddressProvenance.create({
+    words: Words,
+    pairWindow: PAIR_WINDOW,
+    functionStarts: fnStarts,
+    rangeStart: region.vmAddr,
+    rangeEnd: region.vmAddr + region.size,
+  });
+  const hasInjectedEntryKills = Boolean(
+    (provenance && provenance.pendingEntries > 0)
+    || (provenance && provenance.entryKills && provenance.entryKills.size > 0)
+  );
+
+  // Attempt C++/WASM single-pass streaming scan (falls back cleanly to JS when
+  // HEX_ENGINE=js, unavailable, or loop-header entryKills are active).
+  let wasmSession = null;
+  if (words > 0 && !hasInjectedEntryKills) {
+    try {
+      const bridge = (typeof globalThis !== 'undefined' && globalThis.__HEX_ENGINE_BRIDGE__)
+        || (typeof Words.initWasmBridge === 'function' ? await Words.initWasmBridge() : null);
+      if (bridge && typeof bridge.wasmCreateArm64ProgramScanSession === 'function') {
+        wasmSession = bridge.wasmCreateArm64ProgramScanSession({
+          rangeStart: region.vmAddr,
+          totalWords: words,
+          functionStarts: fnStarts,
+          canonicalKinds: inlineCanonicalKinds,
+          tagMemWriteRefs: inlineStringRefFilter && stringRanges && stringRanges.length > 0,
+        });
       }
-      blockWords = reusableBlockWords.length === n ? reusableBlockWords : reusableBlockWords.subarray(0, n);
-      for (let i = 0; i < n; i++) blockWords[i] = dv.getUint32(i * 4, true);
-      blockKinds = Words.classifyWordsBatch(blockWords);
+    } catch {
+      wasmSession = null;
+    }
+  }
+
+  let index = 0;
+  let pos = 0;
+  let wasmFailed = false;
+
+  if (wasmSession) {
+    const filterMemWriteStrings = inlineStringRefFilter && stringRanges && stringRanges.length > 0;
+    try {
+      while (pos < total) {
+        if (cancelled(requestId, epoch)) return { cancelled: true, __transfer: [] };
+        const want = Math.min(STREAM_SCAN_BLOCK, total - pos);
+        const blk = await readScanBlock(region.fileOffset + BigInt(pos), want);
+        if (blk.length < 4) break;
+        const n = Math.floor(blk.length / 4);
+        let blockWords;
+        if (isHostLE && (blk.byteOffset & 3) === 0) {
+          blockWords = new Uint32Array(blk.buffer, blk.byteOffset, n);
+        } else {
+          if (!reusableBlockWords || reusableBlockWords.length < n) {
+            reusableBlockWords = new Uint32Array(n);
+          }
+          blockWords = reusableBlockWords.length === n ? reusableBlockWords : reusableBlockWords.subarray(0, n);
+          const dv = new DataView(blk.buffer, blk.byteOffset, n * 4);
+          for (let i = 0; i < n; i++) blockWords[i] = dv.getUint32(i * 4, true);
+        }
+
+        try {
+          wasmSession.scanChunk(
+            blockWords,
+            n,
+            (subKinds, subCallFrom, subCallTo, subCalls, subRefFrom, subRefTo, subRefKind, subRefs) => {
+              const kindAvail = kinds.length - index;
+              if (kindAvail > 0) {
+                const copyKinds = Math.min(kindAvail, subKinds.length);
+                kinds.set(new Uint8Array(subKinds.buffer, subKinds.byteOffset, copyKinds), index);
+              }
+              index += subKinds.length;
+
+              if (subCalls > 0 && !callsCapped) {
+                const needCalls = nCalls + subCalls;
+                while (callFrom.length < needCalls && growCalls()) { /* grow */ }
+                const room = callFrom.length - nCalls;
+                if (room >= subCalls) {
+                  callFrom.set(new BigUint64Array(subCallFrom.buffer, subCallFrom.byteOffset, subCalls), nCalls);
+                  callTo.set(new BigUint64Array(subCallTo.buffer, subCallTo.byteOffset, subCalls), nCalls);
+                  nCalls += subCalls;
+                } else {
+                  if (room > 0) {
+                    callFrom.set(new BigUint64Array(subCallFrom.buffer, subCallFrom.byteOffset, room), nCalls);
+                    callTo.set(new BigUint64Array(subCallTo.buffer, subCallTo.byteOffset, room), nCalls);
+                    nCalls += room;
+                  }
+                  callsCapped = memoryCapped = true;
+                }
+              }
+
+              if (subRefs > 0 && !refsCapped) {
+                if (!filterMemWriteStrings) {
+                  const needRefs = nRefs + subRefs;
+                  while (refFrom.length < needRefs && growRefs()) { /* grow */ }
+                  const room = refFrom.length - nRefs;
+                  if (room >= subRefs) {
+                    refFrom.set(new BigUint64Array(subRefFrom.buffer, subRefFrom.byteOffset, subRefs), nRefs);
+                    refTo.set(new BigUint64Array(subRefTo.buffer, subRefTo.byteOffset, subRefs), nRefs);
+                    refKind.set(new Uint8Array(subRefKind.buffer, subRefKind.byteOffset, subRefs), nRefs);
+                    nRefs += subRefs;
+                  } else {
+                    if (room > 0) {
+                      refFrom.set(new BigUint64Array(subRefFrom.buffer, subRefFrom.byteOffset, room), nRefs);
+                      refTo.set(new BigUint64Array(subRefTo.buffer, subRefTo.byteOffset, room), nRefs);
+                      refKind.set(new Uint8Array(subRefKind.buffer, subRefKind.byteOffset, room), nRefs);
+                      nRefs += room;
+                    }
+                    refsCapped = memoryCapped = true;
+                  }
+                } else {
+                  for (let r = 0; r < subRefs; r++) {
+                    const rawK = subRefKind[r];
+                    const to = subRefTo[r];
+                    if ((rawK & 0x80) !== 0 && inSortedRanges(to, stringRanges)) continue;
+                    addRef(subRefFrom[r], to, rawK & 0x7f);
+                    if (refsCapped) break;
+                  }
+                }
+              }
+            },
+          );
+        } catch {
+          wasmFailed = true;
+          break;
+        }
+
+        pos += n * 4;
+        scanProgress(requestId, epoch, pos, total, nCalls + nRefs);
+        await maybeYield();
+      }
+    } finally {
+      wasmSession.dispose?.();
     }
 
-    for (let i = 0; i < n; i++, index++) {
-      const w = blockWords ? blockWords[i] : dv.getUint32(i * 4, true);
-      const pc = region.vmAddr + BigInt(pos + i * 4);
-      provenance.enter(pc);
-      const kind = blockKinds ? blockKinds[i] : Words.classifyWord(w);
-      if (index < kinds.length) kinds[index] = inlineCanonicalKinds ? canonicalProgramKind(w, kind) : kind;
-
-      if (kind === Words.KIND.CALL || kind === Words.KIND.INDCALL) {
-        if (kind === Words.KIND.CALL) {
-          const t = Words.branchImm26(w, pc);
-          if (t != null && !callsCapped) {
-            if (nCalls === callFrom.length && !growCalls()) callsCapped = memoryCapped = true;
-            if (nCalls < callFrom.length) { callFrom[nCalls] = pc; callTo[nCalls] = t; nCalls++; }
-          }
-        }
-        provenance.control(w, pc, kind);
-        continue;
-      }
-      if (kind === Words.KIND.CONDBR || kind === Words.KIND.BRANCH ||
-          kind === Words.KIND.RET || kind === Words.KIND.TRAP) {
-        provenance.control(w, pc, kind);
-        continue;
-      }
-
-      const rel = Words.pcRelTarget(w, pc);
-      if (rel) {
-        provenance.note(rel.reg, rel.value, index);
-        if (!rel.page) addRef(pc, rel.value, 0);
-        continue;
-      }
-
-      const pair = Words.pairedOffset(w);
-      const base = pair ? provenance.base(pair.rn, index, {
-        allowEntryFallback: pair.load || pair.store,
-      }) : null;
-      if (pair && base != null) {
-        const full = base + pair.imm;
-        addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
-        if (!pair.load && !pair.store) provenance.note(pair.rd, full, index);
-        else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
-        continue;
-      }
-
-      if (kind === Words.KIND.LITERAL) {
-        const t = Words.literalTarget(w, pc);
-        if (t != null) addRef(pc, t, 1);
-        if (!Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
-        continue;
-      }
-
-      const memWrite = Words.memoryAccess(w);
-      if (memWrite) {
-        // ProgramIndex refs are evidence-oriented. Broad scalar accesses from a
-        // propagated base create false xrefs on real binaries; retain only
-        // access shapes whose decoder establishes an exact pair/RMW memory role.
-        const referenceWorthy = memWrite.pair === true || memWrite.rmw === true;
-        const knownBase = referenceWorthy && !memWrite.indexed && memWrite.disp != null
-          ? provenance.base(memWrite.base, index, { allowEntryFallback: true }) : null;
-        if (knownBase != null) {
-          const full = memWrite.mode === 'post' ? knownBase : knownBase + memWrite.disp;
-          if (!inlineStringRefFilter || !inSortedRanges(BigInt.asUintN(64, full), stringRanges)) {
-            addRef(pc, full, memWrite.rmw ? 3 : memWrite.load ? 1 : memWrite.store ? 2 : 0);
-          }
-        }
-        // FP/SIMD register numbers share the low encoding bits with xN/wN, but
-        // writing d8/q8 must not destroy an address held in x8.  Integer pair
-        // loads/RMWs may overwrite two GP results, while exclusive stores also
-        // write a separate status register.
-        if (memWrite.load && !memWrite.vector && !memWrite.prefetch) {
-          provenance.kill(memWrite.reg);
-          if (memWrite.pair && memWrite.reg2 != null) provenance.kill(memWrite.reg2);
-        }
-        if (memWrite.statusReg != null) provenance.kill(memWrite.statusReg);
-        if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
-        continue;
-      }
-      if (kind === Words.KIND.FARITH || kind === Words.KIND.FMUL || kind === Words.KIND.SIMD ||
-          (kind === Words.KIND.CSEL && Words.isFpCondSelect?.(w))) continue;
-      if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
+    if (wasmFailed) {
+      index = 0;
+      pos = 0;
+      nCalls = 0;
+      nRefs = 0;
+      callsCapped = false;
+      refsCapped = false;
+      memoryCapped = false;
+      kinds.fill(0);
     }
+  }
 
-    pos += n * 4;
-    scanProgress(requestId, epoch, pos, total, nCalls + nRefs);
-    await maybeYield();
+  if (!wasmSession || wasmFailed) {
+    while (pos < total) {
+      if (cancelled(requestId, epoch)) return { cancelled: true, __transfer: [] };
+      const want = Math.min(STREAM_SCAN_BLOCK, total - pos);
+      const blk = await readScanBlock(region.fileOffset + BigInt(pos), want);
+      if (blk.length < 4) break;
+      const n = Math.floor(blk.length / 4);
+      const dv = new DataView(blk.buffer, blk.byteOffset, n * 4);
+      let blockWords = null;
+      let blockKinds = null;
+      if (isHostLE && (blk.byteOffset & 3) === 0) {
+        blockWords = new Uint32Array(blk.buffer, blk.byteOffset, n);
+        if (n >= 64 && typeof Words.classifyWordsBatch === 'function') {
+          blockKinds = Words.classifyWordsBatch(blockWords);
+        }
+      } else if (n >= 64 && typeof Words.classifyWordsBatch === 'function') {
+        if (!reusableBlockWords || reusableBlockWords.length < n) {
+          reusableBlockWords = new Uint32Array(n);
+        }
+        blockWords = reusableBlockWords.length === n ? reusableBlockWords : reusableBlockWords.subarray(0, n);
+        for (let i = 0; i < n; i++) blockWords[i] = dv.getUint32(i * 4, true);
+        blockKinds = Words.classifyWordsBatch(blockWords);
+      }
+
+      for (let i = 0; i < n; i++, index++) {
+        const w = blockWords ? blockWords[i] : dv.getUint32(i * 4, true);
+        const pc = region.vmAddr + BigInt(pos + i * 4);
+        provenance.enter(pc);
+        const kind = blockKinds ? blockKinds[i] : Words.classifyWord(w);
+        if (index < kinds.length) kinds[index] = inlineCanonicalKinds ? canonicalProgramKind(w, kind) : kind;
+
+        if (kind === Words.KIND.CALL || kind === Words.KIND.INDCALL) {
+          if (kind === Words.KIND.CALL) {
+            const t = Words.branchImm26(w, pc);
+            if (t != null && !callsCapped) {
+              if (nCalls === callFrom.length && !growCalls()) callsCapped = memoryCapped = true;
+              if (nCalls < callFrom.length) { callFrom[nCalls] = pc; callTo[nCalls] = t; nCalls++; }
+            }
+          }
+          provenance.control(w, pc, kind);
+          continue;
+        }
+        if (kind === Words.KIND.CONDBR || kind === Words.KIND.BRANCH ||
+            kind === Words.KIND.RET || kind === Words.KIND.TRAP) {
+          provenance.control(w, pc, kind);
+          continue;
+        }
+
+        const rel = Words.pcRelTarget(w, pc);
+        if (rel) {
+          provenance.note(rel.reg, rel.value, index);
+          if (!rel.page) addRef(pc, rel.value, 0);
+          continue;
+        }
+
+        const pair = Words.pairedOffset(w);
+        const base = pair ? provenance.base(pair.rn, index, {
+          allowEntryFallback: pair.load || pair.store,
+        }) : null;
+        if (pair && base != null) {
+          const full = base + pair.imm;
+          addRef(pc, full, pair.load ? 1 : pair.store ? 2 : 0);
+          if (!pair.load && !pair.store) provenance.note(pair.rd, full, index);
+          else if (pair.load && pair.gpDest !== false) provenance.kill(pair.rd);
+          continue;
+        }
+
+        if (kind === Words.KIND.LITERAL) {
+          const t = Words.literalTarget(w, pc);
+          if (t != null) addRef(pc, t, 1);
+          if (!Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
+          continue;
+        }
+
+        const memWrite = Words.memoryAccess(w);
+        if (memWrite) {
+          const referenceWorthy = memWrite.pair === true || memWrite.rmw === true;
+          const knownBase = referenceWorthy && !memWrite.indexed && memWrite.disp != null
+            ? provenance.base(memWrite.base, index, { allowEntryFallback: true }) : null;
+          if (knownBase != null) {
+            const full = memWrite.mode === 'post' ? knownBase : knownBase + memWrite.disp;
+            if (!inlineStringRefFilter || !inSortedRanges(BigInt.asUintN(64, full), stringRanges)) {
+              addRef(pc, full, memWrite.rmw ? 3 : memWrite.load ? 1 : memWrite.store ? 2 : 0);
+            }
+          }
+          if (memWrite.load && !memWrite.vector && !memWrite.prefetch) {
+            provenance.kill(memWrite.reg);
+            if (memWrite.pair && memWrite.reg2 != null) provenance.kill(memWrite.reg2);
+          }
+          if (memWrite.statusReg != null) provenance.kill(memWrite.statusReg);
+          if (memWrite.mode === 'pre' || memWrite.mode === 'post') provenance.kill(memWrite.base);
+          continue;
+        }
+        if (kind === Words.KIND.FARITH || kind === Words.KIND.FMUL || kind === Words.KIND.SIMD ||
+            (kind === Words.KIND.CSEL && Words.isFpCondSelect?.(w))) continue;
+        if (WRITES_LOW_REG[kind] && !Words.isPrefetchLiteral(w)) provenance.kill(w & 0x1f);
+      }
+
+      pos += n * 4;
+      scanProgress(requestId, epoch, pos, total, nCalls + nRefs);
+      await maybeYield();
+    }
   }
 
   const truncationReasons = [];
@@ -2013,7 +2152,6 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     return true;
   }
 }
-
 function grow64(arr, size) {
   const out = new BigUint64Array(size);
   out.set(arr);

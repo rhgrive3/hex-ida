@@ -132,7 +132,7 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
   if (sort === 'name') {
     matched.sort((a, b) => {
       if (hasQuery && a.rank !== b.rank) return a.rank - b.rank;
-      return a.nameLower.localeCompare(b.nameLower) || compareAddrBig(a, b);
+      return (a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0) || compareAddrBig(a, b);
     });
   } else if (sort === 'size') {
     matched.sort((a, b) => {
@@ -193,7 +193,7 @@ export async function queryFunctionsFast(
       return {
         items,
         total: matched.length,
-        complete: rows?.completeness ? rows.completeness === 'complete' : true,
+        complete: (rows?.completeness ? rows.completeness === 'complete' : true) && rows?.queryPage?.next == null,
       };
     }
     const items = matched.map(({ addr, name, size }) => ({ addr, name, size }));

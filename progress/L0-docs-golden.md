@@ -28,4 +28,4 @@
    - `identity-outputs.json`: 7 レコード（`fnv64ByteView`, `stableDigestHex`, `stableStringify`）
    - `x86_64-decode-outputs.json`: 76 命令（x86_64 実バイナリ 3 本）
 3. **コードベースマニフェスト (`MANIFEST.json`)**
-   - `scripts/generate-manifest.mjs` により生成（1,028 ファイル / 371,938 行 / 12,422 関数 / 253 クラス / `parseErrors: 0`）。
+   - `scripts/generate-manifest.mjs` により生成（コミット済みスナップショット値: 1,028 ファイル / 371,938 行 / 12,422 関数 / 253 クラス / `parseErrors: 0`。最新 `main` 時点の `js/` 配下 `.js`/`.mjs` 実ファイル数は 1,142 ファイルであり、再生成前はスナップショット時点の数値）。

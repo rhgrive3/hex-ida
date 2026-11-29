@@ -185,7 +185,7 @@ export function analyzeSolverExpressions(expressions, { maxExprNodes = 100000, m
     }
   }
   return Object.freeze({
-    symbols: Object.freeze([...symbols.values()].sort((a, b) => a.key.localeCompare(b.key))),
+    symbols: Object.freeze([...symbols.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))),
     nodeCount,
     maxDepth,
     maxBvWidth,

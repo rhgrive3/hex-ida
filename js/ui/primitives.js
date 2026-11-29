@@ -523,7 +523,15 @@ export class VirtualList {
 
   render(reset = false) {
     const active = document.activeElement;
-    const focusedIndex = active && this.window.contains(active) ? Number(active.dataset.virtualIndex) : null;
+    const inWindow = Boolean(active && typeof this.window.contains === 'function' && this.window.contains(active));
+    const activeRow = inWindow
+      ? (active.closest?.('[data-virtual-index]') || (active.dataset?.virtualIndex != null ? active : null))
+      : null;
+    const focusedIndex = activeRow ? Number(activeRow.dataset.virtualIndex) : null;
+    const focusableSel = 'button, [href], input, select, textarea, [tabindex]';
+    const focusedSubIndex = activeRow && active !== activeRow && active !== activeRow.firstElementChild && typeof activeRow.querySelectorAll === 'function'
+      ? [...activeRow.querySelectorAll(focusableSel)].indexOf(active)
+      : -1;
     if (reset) this.root.scrollTop = 0;
     const height = this.root.clientHeight || 480;
     const length = sourceLength(this.items);
@@ -558,20 +566,32 @@ export class VirtualList {
     const frag = document.createDocumentFragment();
     for (let index = first; index < last; index++) {
       const row = this.renderRow(sourceItem(this.items, index), index);
-      row.classList.add('ui-virtual-row');
-      row.setAttribute('role', 'listitem');
-      row.dataset.virtualIndex = String(index);
-      if (!row.id) row.id = `ui-virtual-row-${index}`;
-      row.style.height = this.rowHeight + 'px'; // virtualization geometry
-      frag.append(row);
+      const item = h('div', 'ui-virtual-row');
+      item.setAttribute('role', 'listitem');
+      item.dataset.virtualIndex = String(index);
+      if (!item.id) item.id = `ui-virtual-row-${index}`;
+      item.style.height = this.rowHeight + 'px'; // virtualization geometry
+      if (row.style) row.style.height = '100%';
+      item.append(row);
+      frag.append(item);
     }
     this.window.replaceChildren(frag);
     this.window.style.transform = `translateY(${translateY}px)`; // virtualization geometry
 
     if (Number.isInteger(focusedIndex)) {
-      const replacement = this.window.querySelector(`[data-virtual-index="${focusedIndex}"]`);
-      if (replacement && typeof replacement.focus === 'function') {
-        replacement.focus({ preventScroll: true });
+      const replacement = this.window.querySelector?.(`[data-virtual-index="${focusedIndex}"]`);
+      if (replacement) {
+        let target = null;
+        if (focusedSubIndex >= 0 && typeof replacement.querySelectorAll === 'function') {
+          const sub = replacement.querySelectorAll(focusableSel)[focusedSubIndex];
+          if (sub && typeof sub.focus === 'function') target = sub;
+        }
+        if (!target) {
+          const inner = replacement.firstElementChild;
+          if (inner && typeof inner.focus === 'function') target = inner;
+          else if (typeof replacement.focus === 'function') target = replacement;
+        }
+        if (target) target.focus({ preventScroll: true });
       } else {
         // Never allow virtualization alone to dump keyboard/VoiceOver focus on
         // document.body. Preserve the logical list as the focus owner.

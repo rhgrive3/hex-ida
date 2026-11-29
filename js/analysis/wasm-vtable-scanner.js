@@ -5,7 +5,7 @@
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
-const SCRATCH_CHUNK_MAX = 1536 * 1024;
+const SCRATCH_CHUNK_MAX = 960 * 1024;
 const OVERLAP = 2048; // multiple of 8
 const RECORD_BYTES = 32;
 const CHUNK_MAX_OUT = 16384; // 512KB/chunk (16384 * 32B)
@@ -318,26 +318,28 @@ function scanChunkJs(
 }
 
 function decodeWasmRecords(memoryBuffer, outPtr, count, chunkStart) {
+  if (count === 0) return [];
   const out = new Array(count);
-  const dv = new DataView(memoryBuffer, outPtr, count * RECORD_BYTES);
+  const u32 = new Uint32Array(memoryBuffer, outPtr, count * 8);
+  const i32 = new Int32Array(memoryBuffer, outPtr, count * 8);
   for (let i = 0; i < count; i += 1) {
-    const base = i * RECORD_BYTES;
-    const vtableOff = chunkStart + dv.getUint32(base, true);
-    const entryCount = dv.getUint32(base + 4, true);
-    const offsetToTop = dv.getInt32(base + 8, true);
-    const flags = dv.getUint32(base + 12, true);
-    const rttiLo = BigInt(dv.getUint32(base + 16, true));
-    const rttiHi = BigInt(dv.getUint32(base + 20, true));
-    const firstFnLo = BigInt(dv.getUint32(base + 24, true));
-    const firstFnHi = BigInt(dv.getUint32(base + 28, true));
+    const b = i * 8;
+    const vtableOff = chunkStart + u32[b];
+    const entryCount = u32[b + 1];
+    const offsetToTop = i32[b + 2];
+    const flags = u32[b + 3];
+    const rttiLo = u32[b + 4];
+    const rttiHi = u32[b + 5];
+    const firstFnLo = u32[b + 6];
+    const firstFnHi = u32[b + 7];
     out[i] = {
       vtableOff,
       entryCount,
       offsetToTop,
       hasRtti: (flags & 1) !== 0,
       pacStripped: (flags & 2) !== 0,
-      rttiVa: (rttiHi << 32n) | rttiLo,
-      firstFnVa: (firstFnHi << 32n) | firstFnLo,
+      rttiVa: (rttiLo === 0 && rttiHi === 0) ? 0n : ((BigInt(rttiHi) << 32n) | BigInt(rttiLo)),
+      firstFnVa: (BigInt(firstFnHi) << 32n) | BigInt(firstFnLo),
       flags,
       encoding: encodingFromFlags(flags),
     };
@@ -422,7 +424,7 @@ function scanChunkWasm(
  * and preserving encoding bits (`bit2`/`bit3`) in `flags`.
  * Adjacent intervals (`next.vtableOff === prevEnd`) are never merged.
  */
-export function mergeVtableRuns(records, ptrSize) {
+export function mergeVtableRuns(records, ptrSize, ownsRecords = false) {
   if (!Array.isArray(records) || records.length === 0) return [];
 
   const groups = new Map();
@@ -440,18 +442,25 @@ export function mergeVtableRuns(records, ptrSize) {
   const merged = [];
   for (const [enc, list] of groups.entries()) {
     const slotSize = enc === 'relative32' ? 4 : ptrSize;
-    const sorted = list.slice().sort((a, b) => a.vtableOff - b.vtableOff);
-    const groupMerged = [];
-
-    for (let i = 0; i < sorted.length; i += 1) {
-      const rec = sorted[i];
-      const recEnd = rec.vtableOff + rec.entryCount * slotSize;
-      if (groupMerged.length === 0) {
-        groupMerged.push({ ...rec });
-        continue;
+    // Check if already sorted by vtableOff to avoid unnecessary O(N log N) sort
+    let isSorted = true;
+    for (let i = 1; i < list.length; i += 1) {
+      if (list[i].vtableOff < list[i - 1].vtableOff) {
+        isSorted = false;
+        break;
       }
-      const prev = groupMerged[groupMerged.length - 1];
-      const prevEnd = prev.vtableOff + prev.entryCount * slotSize;
+    }
+    if (!isSorted) {
+      list.sort((a, b) => a.vtableOff - b.vtableOff);
+    }
+
+    let prev = ownsRecords ? list[0] : { ...list[0] };
+    let prevEnd = prev.vtableOff + prev.entryCount * slotSize;
+    merged.push(prev);
+
+    for (let i = 1; i < list.length; i += 1) {
+      const rec = list[i];
+      const recEnd = rec.vtableOff + rec.entryCount * slotSize;
       if (rec.vtableOff < prevEnd) {
         const minStart = prev.vtableOff;
         const maxEnd = recEnd > prevEnd ? recEnd : prevEnd;
@@ -459,17 +468,18 @@ export function mergeVtableRuns(records, ptrSize) {
         prev.pacStripped = Boolean(prev.pacStripped || rec.pacStripped);
         const encBits = (prev.flags ?? 0) & 12;
         prev.flags = (prev.hasRtti ? 1 : 0) | (prev.pacStripped ? 2 : 0) | encBits;
+        prevEnd = maxEnd;
       } else {
-        groupMerged.push({ ...rec });
+        prev = ownsRecords ? rec : { ...rec };
+        prevEnd = recEnd;
+        merged.push(prev);
       }
-    }
-
-    for (let i = 0; i < groupMerged.length; i += 1) {
-      merged.push(groupMerged[i]);
     }
   }
 
-  merged.sort((a, b) => (a.vtableOff - b.vtableOff) || ((a.flags ?? 0) - (b.flags ?? 0)));
+  if (groups.size > 1) {
+    merged.sort((a, b) => (a.vtableOff - b.vtableOff) || ((a.flags ?? 0) - (b.flags ?? 0)));
+  }
   return merged;
 }
 
@@ -537,7 +547,7 @@ function runChunkedScan(u8, chunkSize, effOverlap, ptrSize, minLen, maxOut, scan
     chunkStart = chunkEnd - effOverlap;
   }
 
-  const merged = mergeVtableRuns(rawRecords, ptrSize);
+  const merged = mergeVtableRuns(rawRecords, ptrSize, true);
   if (merged.length > maxOut) {
     merged.length = maxOut;
     truncated = true;

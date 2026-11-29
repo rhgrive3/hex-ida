@@ -75,7 +75,7 @@ export function loadPrefs() {
     const raw = localStorage.getItem(PREF_KEY);
     if (!raw) return {};
     const p = JSON.parse(raw);
-    return (p && typeof p === 'object') ? p : {};
+    return (p && typeof p === 'object' && !Array.isArray(p)) ? p : {};
   } catch { return {}; }
 }
 

@@ -44,9 +44,11 @@ export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = n
       if (args.some((a) => a == null)) { result = null; break; }
       const bits = Number(n.bits) || 64;
       if (n.name === 'min' && args.length >= 2) {
-        result = n.signed === false ? (args[0] < args[1] ? args[0] : args[1]) : (BigInt.asIntN(bits, args[0]) < BigInt.asIntN(bits, args[1]) ? args[0] : args[1]);
+        const a = u(args[0], bits), b = u(args[1], bits);
+        result = n.signed === false ? (a < b ? a : b) : (BigInt.asIntN(bits, a) < BigInt.asIntN(bits, b) ? a : b);
       } else if (n.name === 'max' && args.length >= 2) {
-        result = n.signed === false ? (args[0] > args[1] ? args[0] : args[1]) : (BigInt.asIntN(bits, args[0]) > BigInt.asIntN(bits, args[1]) ? args[0] : args[1]);
+        const a = u(args[0], bits), b = u(args[1], bits);
+        result = n.signed === false ? (a > b ? a : b) : (BigInt.asIntN(bits, a) > BigInt.asIntN(bits, b) ? a : b);
       } else if (n.name === 'abs' && args.length >= 1) {
         result = evalUnary('abs', args[0], bits);
       } else if (n.name === 'bit_extract' && args.length >= 3) {

@@ -34,7 +34,7 @@ export function stabilityRequestBody(query, candidates, arm) {
       const method = context.name ? (demangleCxx(context.name) ?? context.name).split('(')[0].split('::').at(-1) : '';
       const hits = cxxQueryTokens(method).filter(t => tokens.has(t) && !owner.includes(t)).length;
       return { context, position, priority: hits * (context.accessRoles?.includes('return-input') ? 2 : 1) };
-    }).sort((a, b) => b.priority - a.priority || a.context.address.localeCompare(b.context.address) || a.position - b.position).slice(0, 8);
+    }).sort((a, b) => b.priority - a.priority || (a.context.address < b.context.address ? -1 : a.context.address > b.context.address ? 1 : 0) || a.position - b.position).slice(0, 8);
     const parts = [describeCandidate(candidate, 'C'), `reads: ${candidate.readCount ?? 'unknown'}`, `writes: ${candidate.writeCount ?? 'unknown'}`];
     for (const { context } of contexts) parts.push(`release method: ${String(context.name ? (demangleCxx(context.name) ?? context.name) : `0x${BigInt(context.address).toString(16)}`).slice(0, 240)}; proven receiver: ${context.receiverProven === true}; uses: ${(context.accessRoles ?? []).filter(r => ['return-input', 'comparison-input', 'arithmetic-input', 'address-base'].includes(r)).join(', ') || 'unclassified'}`);
     return [`c${index}`, parts.join(' | ')];

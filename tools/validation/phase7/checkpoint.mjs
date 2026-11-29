@@ -71,7 +71,7 @@ export function recordCheckpoint({
   };
   const ledger = readLedger();
   ledger.checkpoints = [...ledger.checkpoints.filter((item) => item.id !== id), entry]
-    .sort((left, right) => left.id.localeCompare(right.id));
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   fs.mkdirSync(path.dirname(LEDGER), { recursive: true });
   const temporary = `${LEDGER}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, `${JSON.stringify(ledger, null, 2)}\n`);

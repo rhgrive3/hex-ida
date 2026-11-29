@@ -17,6 +17,9 @@ import { findGlobals, importList } from '../linkage.js';
 import { findCxxClasses } from '../rtti.js';
 import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
+import { formatCleanViewLines } from '../decompiler/clean-view.js';
+import { idaStyleLines } from '../decompiler/ida-style.js';
+import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
@@ -115,6 +118,11 @@ function safeBigInt(value) {
   return null;
 }
 
+export function safeNonNegativeBigInt(value) {
+  const big = safeBigInt(value);
+  return big != null && big >= 0n ? big : null;
+}
+
 function addressText(value) {
   const big = safeBigInt(value);
   if (big != null) {
@@ -201,15 +209,18 @@ export function syncRouteNavigation(app, router, route, routeContext = {}) {
   const id = route.route?.id;
   let label = '';
   let navAddr = null;
+  if (!routeContext?.replace && !routeContext?.historyNavigation && route.fullPath !== '/code') {
+    router?._onUserNavigation?.();
+  }
   if (id === 'code') {
     if (route.params?.address) {
-      try { navAddr = BigInt(route.params.address); } catch { navAddr = null; }
+      navAddr = safeNonNegativeBigInt(route.params.address);
     }
     const addr = navAddr ?? currentAddress(app);
     label = addr != null ? bookmarkLabel(app, addr) : text('コード', 'Code');
   } else if (id === 'function') {
     if (route.params?.address) {
-      try { navAddr = BigInt(route.params.address); } catch { navAddr = null; }
+      navAddr = safeNonNegativeBigInt(route.params.address);
     }
     label = navAddr != null ? functionName(app, navAddr) : text('関数', 'Function');
   } else if (id === 'explorer') {
@@ -1321,9 +1332,9 @@ function getClassEntities(app) {
     if (!name || seen.has('cxx:' + name)) continue;
     seen.add('cxx:' + name);
     const metaParts = [text('C++ クラス (RTTI)', 'C++ Class (RTTI)')];
-    const mCount = Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.methodCount) ? c.methodCount : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
+    const mCount = Number.isFinite(c?.methodCount) ? c.methodCount : (Array.isArray(c?.methods) ? c.methods.length : (Number.isFinite(c?.vtableSlotCount) ? c.vtableSlotCount : 0));
     if (mCount) metaParts.push(text(`${mCount} メソッド`, `${mCount} methods`));
-    const vtableAddr = c?.vtableVa ?? c?.vtable ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
+    const vtableAddr = c?.vtableVas?.[0]?.va ?? c?.vtableVa ?? c?.vtable ?? c?.rttiVa ?? c?.typeinfoVa ?? c?.typeinfo ?? null;
     if (vtableAddr != null) metaParts.push('vtable ' + addressText(vtableAddr));
     items.push({
       name: String(name),
@@ -1385,7 +1396,21 @@ function getClassEntities(app) {
     const rawList = Array.isArray(objcMethods)
       ? objcMethods
       : (Array.isArray(objcMethods.methods) ? objcMethods.methods : null);
-    if (rawList) {
+    if (Array.isArray(objcMethods.classes)) {
+      for (const c of objcMethods.classes) {
+        if (!c || typeof c !== 'object') continue;
+        const clsName = c.className || c.name;
+        if (!clsName) continue;
+        const key = String(clsName);
+        const count = (Array.isArray(c.methods) ? c.methods.length : 0)
+          + (Array.isArray(c.classMethods) ? c.classMethods.length : 0);
+        const repAddr = c.methods?.[0]?.imp ?? c.classMethods?.[0]?.imp ?? null;
+        const prev = byClass.get(key) || { count: 0, addr: null };
+        prev.count += count;
+        if (prev.addr == null && repAddr != null) prev.addr = repAddr;
+        byClass.set(key, prev);
+      }
+    } else if (rawList) {
       for (const m of rawList) {
         const clsName = m?.className || m?.owner || m?.class;
         if (!clsName) continue;
@@ -1411,8 +1436,9 @@ function getClassEntities(app) {
       }
     } else if (typeof objcMethods === 'object') {
       const mapObj = (objcMethods.byClass && typeof objcMethods.byClass === 'object') ? objcMethods.byClass : objcMethods;
+      const excludedKeys = new Set(['methods', 'byClass', 'classes', 'methodsByIMP', 'stats', 'completeness', 'truncated']);
       for (const [k, v] of Object.entries(mapObj)) {
-        if (!k || k === 'methods' || k === 'byClass') continue;
+        if (!k || excludedKeys.has(k)) continue;
         const count = Array.isArray(v) ? v.length : (Number.isFinite(v?.count) ? v.count : 0);
         if (count > 0) byClass.set(String(k), { count, addr: v?.[0]?.imp ?? v?.[0]?.addr ?? v?.addr ?? null });
       }
@@ -1879,12 +1905,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
         : rawCodes;
       if (codes.length > 0) {
         const canContinue = codes.some((c) => String(c).includes('function-discovery-incomplete'))
-          && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || scope === 'functions');
+          && (typeof app.discoverMoreFunctions === 'function' || typeof app.resumeDiscovery === 'function' || typeof app.ensureFunctions === 'function' || scope === 'functions');
         content.append(statusNotice(codes, {
           actionLabel: text('続きを調べる', 'Continue scanning'),
           onAction: canContinue ? () => {
             if (typeof app.discoverMoreFunctions === 'function') Promise.resolve(app.discoverMoreFunctions()).finally(() => void update());
             else if (typeof app.resumeDiscovery === 'function') Promise.resolve(app.resumeDiscovery()).finally(() => void update());
+            else if (typeof app.ensureFunctions === 'function') Promise.resolve(app.ensureFunctions()).finally(() => void update());
             else void update();
           } : null,
         }));
@@ -2052,6 +2079,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
         return;
       }
 
+      virtual?.dispose(); virtual = null;
       content.replaceChildren(loadingState(text('索引を検索しています…', 'Searching index…')));
       try {
         let library = null;
@@ -2104,7 +2132,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           if (status) status.after(note); else content.prepend(note);
         }
       } catch (err) {
-        if (err?.name !== 'AbortError' && current()) content.replaceChildren(errorState(text('検索できませんでした', 'Search failed'), String(err?.message || err)));
+        if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('検索できませんでした', 'Search failed'), String(err?.message || err))); }
       }
       return;
     }
@@ -2144,6 +2172,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       return wrap;
     };
     if (scope === 'strings') {
+      virtual?.dispose(); virtual = null;
       content.replaceChildren(loadingState(text('文字列を集めています…', 'Collecting strings…')));
       try {
         const items = await stringItems(app, q, { signal, offset:queryOffset, limit:pageSize });
@@ -2155,7 +2184,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           onClick: () => { app.goToStringAddress(item.region, item.addr); router.navigate('/code/' + BigInt(item.addr).toString()); },
         }), text('文字列が見つかりません。', 'No strings were found.'));
       } catch (err) {
-        if (err?.name !== 'AbortError' && current()) content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err)));
+        if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
       }
       return;
     }
@@ -2381,8 +2410,14 @@ function evidenceSubtitle(item) {
 }
 
 function renderFunctionWorkspace(app, router, route, routeContext = {}) {
-  let addr;
-  try { addr = BigInt(route.params.address); } catch { addr = currentFunctionAddr(app); }
+  const rawAddrParam = route.params?.address;
+  let addr = safeNonNegativeBigInt(rawAddrParam);
+  if (addr == null && rawAddrParam != null && rawAddrParam !== '') {
+    const s = screen(text('関数', 'Function'), { id: 'function' });
+    s.body.append(errorState(text('関数アドレスが不正です', 'Invalid function address'), String(rawAddrParam)));
+    return { root: s.root };
+  }
+  if (addr == null) addr = currentFunctionAddr(app);
   if (!app.store?.get?.('fileInfo')) {
     const s = screen(text('関数', 'Function'), { id: 'function', subtitle: addr != null ? addressText(addr) : '' });
     s.body.append(renderBinaryUnboundCard(app));
@@ -2492,6 +2527,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   let disposed = false;
   let pendingPseudoState = routeContext?.restoredState || null;
   let activeProvenanceView = null;
+  const disposeProvenanceView = () => {
+    if (!activeProvenanceView) return;
+    if (typeof activeProvenanceView.destroy === 'function') activeProvenanceView.destroy();
+    else activeProvenanceView.tokenHighlight?.destroy?.();
+    activeProvenanceView = null;
+  };
   let activeFallbackTokHl = null;
   let activeFindBar = null;
   let activeDecompileCleanup = null;
@@ -2687,18 +2728,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     grid.append(summary.root);
 
     const identity = card(text('コードの分類', 'Code identity'));
+    const recScore = Number(recognition.confidence ?? 0);
     identity.body.append(listRow({
       title: recognition.classification,
       subtitle: (recognition.evidence || []).join(' · ') || text('まだ十分な識別根拠がありません', 'Not enough identity evidence yet'),
-      meta: 'score ' + Number(recognition.confidence || 0).toFixed(2),
+      meta: Number.isFinite(recScore) ? 'score ' + recScore.toFixed(2) : '',
       badge: evidenceBadge(recognition.classification === 'UNKNOWN' ? 'unverified' : 'likely'),
     }));
-    for (const subsystem of subsystems.slice(0, 3)) identity.body.append(listRow({
-      title: subsystem.subsystem,
-      subtitle: (subsystem.evidence || []).join(' · '),
-      meta: 'score ' + Number(subsystem.confidence || 0).toFixed(2),
-      badge: evidenceBadge(subsystem.confidence >= 0.72 ? 'likely' : 'unverified'),
-    }));
+    for (const subsystem of subsystems.slice(0, 3)) {
+      const subScore = Number(subsystem.confidence ?? 0);
+      identity.body.append(listRow({
+        title: subsystem.subsystem,
+        subtitle: (subsystem.evidence || []).join(' · '),
+        meta: Number.isFinite(subScore) ? 'score ' + subScore.toFixed(2) : '',
+        badge: evidenceBadge(subsystem.confidence >= 0.72 ? 'likely' : 'unverified'),
+      }));
+    }
     grid.append(identity.root);
 
     const facts = card(text('基本情報', 'Basic facts'));
@@ -2761,7 +2806,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
             try { parts.push('+0x' + BigInt(f.offset).toString(16)); } catch { parts.push(String(f.offset)); }
           }
           if (f?.name || f?.fieldName) parts.push(String(f.name || f.fieldName));
-          if (f?.type || f?.typeName || f?.inferredType) parts.push(`(${f.type || f.typeName || f.inferredType})`);
+          const fieldType = f?.type || f?.typeName || f?.inferredType || f?.typeHint || '';
+          if (fieldType) {
+            parts.push(`(${fieldType})`);
+          } else {
+            const byteWidth = f?.width ?? f?.size;
+            if (byteWidth != null && Number.isFinite(Number(byteWidth)) && Number(byteWidth) > 0) {
+              parts.push(`(${Number(byteWidth)}B)`);
+            }
+          }
           return parts.join(' ').trim();
         }).filter(Boolean).join(', ');
         recoveredCard.body.append(listRow({
@@ -2877,17 +2930,31 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return banner;
   };
 
+  let pendingFallbackImageOptions = null;
+  let pendingFallbackSignal = null;
+
   const renderPseudocode = (res) => {
     const map = rowMapper();
     if (!map.supported) {
       content.replaceChildren(emptyState(text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'), text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.')));
       return;
     }
+    const imageOptions = pendingFallbackImageOptions && typeof pendingFallbackImageOptions === 'object'
+      ? pendingFallbackImageOptions
+      : {};
+    const fallbackSignal = pendingFallbackSignal || routeSignal;
+    pendingFallbackImageOptions = null;
+    pendingFallbackSignal = null;
+
     const sliceInfo = app.currentSlice?.()?.info || null;
+    const symbolFor = (a) => {
+      try { return app.symbols?.nameAt?.(a) || null; } catch { return null; }
+    };
     const out = decompile(res.model, {
+      ...imageOptions,
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
-      symbolFor: (a) => app.symbols?.nameAt?.(a) || null,
+      symbolFor,
       notes: app.notes,
       relocations: sliceInfo?.relocations || [],
       isRelocatableObject: sliceInfo?.filetype === 1,
@@ -2895,25 +2962,55 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const toolbar = h('div', 'ui-code-toolbar');
     const code = h('pre', 'ui-pseudocode mono');
     code.tabIndex = 0;
-    const rawText = decompiledText(out);
-    const rawLines = rawText.split('\n');
-    const sigIdx = findSignatureLineIndex(rawLines);
-    const prelude = preludeLength(rawLines);
-    const goalCtx = resolveMatchingGoalContext();
-    const highlightLines = goalCtx && rawText ? findGoalHighlightLines(rawText, { ...goalCtx, functionAddr: addr }) : [];
-    const highlightSet = new Set(highlightLines);
-    const goalSummary = goalCtx
-      ? buildGoalCandidateSummary({
-        goal: goalCtx.goal,
-        candidate: goalCtx.candidate,
-        pinpoint: goalCtx.pinpoint,
-        fields: goalCtx.fields,
-        pseudocode: rawText || null,
-        disasm: goalCtx.disasm ?? res?.model?.instructions ?? null,
-        functionAddr: addr,
-      })
-      : null;
-    let firstGoalHighlight = null;
+
+    const structuredRawLines = Array.isArray(out?.lines) ? out.lines : null;
+    const fallbackRawText = decompiledText(out);
+    const fallbackRawLines = fallbackRawText.split('\n');
+
+    let cleanViewOn = true;
+    let notesOn = false;
+    let notesTouched = false;
+    let activeStringAt = null;
+
+    const buildActiveLines = (stringAt) => {
+      if (!structuredRawLines) {
+        return {
+          lines: fallbackRawLines.map((t, i) => ({
+            kind: 'stmt',
+            indent: 0,
+            text: t,
+            addr: Array.isArray(out?.lineAddrs) ? out.lineAddrs[i] : null,
+          })),
+          text: fallbackRawText,
+        };
+      }
+      let active = structuredRawLines;
+      if (cleanViewOn) {
+        try {
+          const cleaned = formatCleanViewLines(structuredRawLines, {
+            hideTypedefPrelude: false,
+            elideDeadSpills: true,
+            refineAppleSwift: true,
+          });
+          const baseClean = Array.isArray(cleaned?.lines) ? cleaned.lines : structuredRawLines;
+          const styled = idaStyleLines(baseClean, {
+            hideCompilePrelude: false,
+            stringAt,
+            symbolFor,
+          });
+          active = Array.isArray(styled?.lines) ? styled.lines : baseClean;
+        } catch {
+          active = structuredRawLines;
+        }
+      }
+      const renderedText = active.map((l) => (
+        typeof l === 'string'
+          ? l
+          : (l?.kind === 'blank' ? '' : '    '.repeat(Math.max(0, l?.indent || 0)) + String(l?.text ?? ''))
+      )).join('\n');
+      return { lines: active, text: renderedText };
+    };
+
     const calleeOpts = {
       resolveCallee: (name) => symbolAddress(app, name),
       onOpenCallee: (targetAddr) => router.navigate('/function/' + BigInt(targetAddr).toString() + '/pseudocode'),
@@ -2923,38 +3020,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     };
     const syncedAddr = syncAddressFor(app, addr);
-    const outLineAddrs = Array.isArray(out?.lineAddrs)
-      ? out.lineAddrs
-      : (Array.isArray(out?.lines) ? out.lines.map((l) => (l && typeof l === 'object' ? (l.addr ?? l.address ?? null) : null)) : null);
-    if (prelude > 0) code.classList.add('fold-prelude');
-    for (let index = 0; index < rawLines.length; index++) {
-      const lineText = rawLines[index];
-      const rowClasses = ['ui-pseudocode-line'];
-      if (index < prelude) rowClasses.push('prelude');
-      const isSig = index === sigIdx;
-      if (isSig) rowClasses.push('is-sig');
-      const row = h('span', rowClasses.join(' '));
-      const rawLineAddr = outLineAddrs ? outLineAddrs[index] : null;
-      const lineAddr = safeBigInt(rawLineAddr);
-      if (lineAddr != null) {
-        row.dataset.addr = lineAddr.toString();
-        if (syncedAddr != null && lineAddr === syncedAddr) {
-          row.classList.add('selected');
-          row.setAttribute('aria-current', 'true');
-        }
-      }
-      row.addEventListener('click', () => {
-        const target = lineAddr ?? addr;
-        setSyncAddress(app, addr, target);
-      });
-      if (highlightSet.has(index)) {
-        applyGoalLineHighlight(row, index);
-        if (!firstGoalHighlight) firstGoalHighlight = row;
-      }
-      appendHighlighted(row, lineText, { ...calleeOpts, isSig });
-      if (index + 1 < rawLines.length) row.append(h('span', null, '\n'));
-      code.append(row);
-    }
     const hlBadge = h('span', 'ui-highlight-nav');
     hlBadge.hidden = true;
     const hlCount = h('span', 'ui-hint ui-highlight-count', '');
@@ -2962,20 +3027,120 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const hlPrev = uiButton('↑', { cls: 'ui-icon-action', ariaLabel: text('前の出現', 'Previous occurrence'), onClick: () => tokHl?.prev?.() });
     const hlNext = uiButton('↓', { cls: 'ui-icon-action', ariaLabel: text('次の出現', 'Next occurrence'), onClick: () => tokHl?.next?.() });
     hlBadge.append(hlCount, hlPrev, hlNext);
-    tokHl = attachTokenHighlight(code, {
-      onHighlightChange: (info) => {
-        const count = Number(info?.count || 0);
-        if (!info || count <= 0) { hlBadge.hidden = true; return; }
-        const idx = Number.isSafeInteger(info.index) ? info.index + 1 : 1;
-        hlCount.textContent = `${idx}/${count}`;
-        hlBadge.hidden = false;
-      },
-    });
-    let wrap = false;
-    activeProvenanceView?.tokenHighlight?.destroy?.();
-    activeProvenanceView = null;
+
+    const goalCtx = resolveMatchingGoalContext();
+    let initialHighlightLines = [];
+    let initialFirstGoalHighlight = null;
+    let initialGoalSummary = null;
+    let activePreludeCount = 0;
+
+    const renderFallbackLines = (isInitial = false) => {
+      tokHl?.destroy?.();
+      tokHl = null;
+      hlBadge.hidden = true;
+      hlCount.textContent = '';
+      code.replaceChildren();
+
+      const { lines: activeLines, text: activeText } = buildActiveLines(activeStringAt);
+      const lineStrings = activeLines.map((l) => (
+        typeof l === 'string'
+          ? l
+          : (l?.kind === 'blank' ? '' : '    '.repeat(Math.max(0, l?.indent || 0)) + String(l?.text ?? ''))
+      ));
+      const sigIdx = findSignatureLineIndex(activeLines);
+      const prelude = preludeLength(activeLines);
+      activePreludeCount = prelude;
+      code.classList.toggle('fold-prelude', prelude > 0);
+
+      const highlightLines = goalCtx && activeText ? findGoalHighlightLines(activeText, { ...goalCtx, functionAddr: addr }) : [];
+      const highlightSet = new Set(highlightLines);
+      let firstGoalHighlight = null;
+      const noteCache = new Map();
+      const noteFor = (lineObj) => {
+        if (!lineObj || lineObj.kind === 'blank' || lineObj.kind === 'sig') return null;
+        const key = String(lineObj.text ?? '');
+        if (!noteCache.has(key)) {
+          try {
+            const n = explainDecompiledLine(key, { stringAt: activeStringAt });
+            noteCache.set(key, n ? text(n.ja, n.en) : null);
+          } catch {
+            noteCache.set(key, null);
+          }
+        }
+        return noteCache.get(key);
+      };
+
+      for (let index = 0; index < activeLines.length; index++) {
+        const lineObj = activeLines[index];
+        const lineText = lineStrings[index];
+        const rowClasses = ['ui-pseudocode-line'];
+        if (index < prelude) rowClasses.push('prelude');
+        const isSig = index === sigIdx || lineObj?.kind === 'sig';
+        if (isSig) rowClasses.push('is-sig');
+        const row = h('span', rowClasses.join(' '));
+        const rawLineAddr = (lineObj && typeof lineObj === 'object')
+          ? (lineObj.addr ?? lineObj.address ?? null)
+          : (Array.isArray(out?.lineAddrs) ? out.lineAddrs[index] : null);
+        const lineAddr = safeBigInt(rawLineAddr);
+        if (lineAddr != null) {
+          row.dataset.addr = lineAddr.toString();
+          if (syncedAddr != null && lineAddr === syncedAddr) {
+            row.classList.add('selected');
+            row.setAttribute('aria-current', 'true');
+          }
+        }
+        row.addEventListener('click', () => {
+          const target = lineAddr ?? addr;
+          setSyncAddress(app, addr, target);
+        });
+        if (highlightSet.has(index)) {
+          applyGoalLineHighlight(row, index);
+          if (!firstGoalHighlight) firstGoalHighlight = row;
+        }
+        appendHighlighted(row, lineText, { ...calleeOpts, isSig });
+        if (notesOn && index >= prelude) {
+          const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
+          if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+        }
+        if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
+        code.append(row);
+      }
+
+      tokHl = attachTokenHighlight(code, {
+        onHighlightChange: (info) => {
+          const count = Number(info?.count || 0);
+          if (!info || count <= 0) { hlBadge.hidden = true; return; }
+          const idx = Number.isSafeInteger(info.index) ? info.index + 1 : 1;
+          hlCount.textContent = `${idx}/${count}`;
+          hlBadge.hidden = false;
+        },
+      });
+      activeFallbackTokHl = tokHl;
+
+      if (isInitial) {
+        initialHighlightLines = highlightLines;
+        initialFirstGoalHighlight = firstGoalHighlight;
+        initialGoalSummary = goalCtx
+          ? buildGoalCandidateSummary({
+            goal: goalCtx.goal,
+            candidate: goalCtx.candidate,
+            pinpoint: goalCtx.pinpoint,
+            fields: goalCtx.fields,
+            pseudocode: activeText || null,
+            disasm: goalCtx.disasm ?? res?.model?.instructions ?? null,
+            functionAddr: addr,
+          })
+          : null;
+      }
+    };
+
+    disposeProvenanceView();
     activeFallbackTokHl?.destroy?.();
-    activeFallbackTokHl = tokHl;
+    activeFallbackTokHl = null;
+
+    renderFallbackLines(true);
+
+    let wrap = false;
     const findBar = createPseudocodeFindBar(code);
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
@@ -2989,35 +3154,74 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     asmBtn.title = text('アセンブリへ切り替え (Space)', 'Switch to assembly (Space)');
+    const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
+      cls: 'ui-secondary-action',
+      pressed: cleanViewOn,
+      onClick: () => {
+        cleanViewOn = !cleanViewOn;
+        cleanToggle.setAttribute('aria-pressed', String(cleanViewOn));
+        if (!notesTouched) {
+          notesOn = !cleanViewOn;
+          notesToggle.setAttribute('aria-pressed', String(notesOn));
+        }
+        renderFallbackLines(false);
+      },
+    });
+    const notesToggle = uiButton(text('行ごとの説明', 'Line notes'), {
+      cls: 'ui-secondary-action',
+      pressed: notesOn,
+      onClick: () => {
+        notesOn = !notesOn;
+        notesTouched = true;
+        notesToggle.setAttribute('aria-pressed', String(notesOn));
+        renderFallbackLines(false);
+      },
+    });
     toolbar.append(
       uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(code.textContent, text('疑似C', 'Pseudocode')) }),
       uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; code.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } }),
+      cleanToggle,
+      notesToggle,
       findBtn,
       asmBtn,
       hlBadge,
     );
-    if (prelude > 0) {
-      const toggle = uiButton(text(`型の定義を表示（${prelude} 行）`, `Show type definitions (${prelude} lines)`), {
+    if (activePreludeCount > 0) {
+      const preludeCount = activePreludeCount;
+      const toggle = uiButton(text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`), {
         cls: 'ui-secondary-action',
         pressed: false,
         onClick: () => {
           const shown = !code.classList.contains('show-prelude');
           code.classList.toggle('show-prelude', shown);
           toggle.setAttribute('aria-pressed', String(shown));
-          toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${prelude} 行）`, `Show type definitions (${prelude} lines)`);
+          toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`);
         },
       });
       toolbar.append(toggle);
     }
     markMission(app, 'read-pseudo');
-    const goalBanner = goalSummary ? buildGoalBanner(goalSummary, highlightLines, firstGoalHighlight) : null;
+    const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines, initialFirstGoalHighlight) : null;
     content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
+
+    if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
+      void import('../decompiler/string-literals.js')
+        .then(async (strings) => {
+          const mapRes = await strings.loadStringLiteralsForApp(app, structuredRawLines, { signal: fallbackSignal });
+          if (!mapRes || mapRes.size === 0) return;
+          if (!viewCurrent() || fallbackSignal?.aborted || routeSignal.aborted) return;
+          activeStringAt = strings.stringLookup(mapRes);
+          renderFallbackLines(false);
+        })
+        .catch(() => { /* string literal hydration is optional */ });
+    }
   };
 
   const renderPseudocodeTab = async () => {
     activeDecompileCleanup?.();
     activeDecompileCleanup = null;
+    disposeProvenanceView();
     if (!viewCurrent() || routeSignal.aborted) return;
 
     if (!app.analysisQueries) {
@@ -3197,6 +3401,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const provenanceView = createDecompilerProvenanceView(res, {
           text, signal:routeSignal, stringAt,
+          symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
           currentSnapshot:() => app.analysisQueries.snapshot({ signal:routeSignal }),
           onNavigate:address => router.navigate('/code/' + address.toString()),
@@ -3218,7 +3423,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
               : text(`☆「${name}」のブックマークを解除しました。`, `☆ Removed bookmark "${name}".`));
           },
         });
-        activeProvenanceView?.tokenHighlight?.destroy?.();
+        disposeProvenanceView();
         activeFallbackTokHl?.destroy?.();
         activeFallbackTokHl = null;
         activeProvenanceView = provenanceView;
@@ -3275,6 +3480,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const res = await app.analyzeFunctionAt(addr, { signal: localSignal });
       if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
       if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }
+      let imageOptions = {};
+      try {
+        const { imageDecompilerOptionsForApp } = await import('../analysis/query/app-adapter.js');
+        imageOptions = await imageDecompilerOptionsForApp(app, res.model, { signal: localSignal });
+      } catch { imageOptions = {}; }
+      if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+      pendingFallbackImageOptions = imageOptions && typeof imageOptions === 'object' ? imageOptions : {};
+      pendingFallbackSignal = localSignal;
       renderPseudocode(res);
     } catch (err) {
       if (cancelledByUser || localSignal.aborted || routeSignal.aborted) return;
@@ -3902,8 +4115,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       tabRenderScope.abort('function-workspace-disposed');
       disposeGraphWraps();
       tabbar.disposeScrollStrip?.();
-      activeProvenanceView?.tokenHighlight?.destroy?.();
-      activeProvenanceView = null;
+      disposeProvenanceView();
       activeFallbackTokHl?.destroy?.();
       activeFallbackTokHl = null;
       activeFindBar = null;
@@ -3959,9 +4171,10 @@ function renderFindingDetail(app, router, findingId) {
   const address = item.addr ?? item.address ?? item.functionAddr ?? item.function;
   const c = card(String(title), { subtitle: address != null ? addressText(address) : '' });
   const verdict = item.verdict || (item.confirmed ? 'confirmed' : item.confidence > 0.7 ? 'likely' : 'unverified');
+  const itemConf = Number(item.confidence);
   c.body.append(listRow({
     title: text('確信度 / 状態', 'Verdict / Status'),
-    meta: item.confidence != null ? `confidence ${Number(item.confidence).toFixed(2)}` : '',
+    meta: item.confidence != null && Number.isFinite(itemConf) ? `confidence ${itemConf.toFixed(2)}` : '',
     badge: evidenceBadge(verdict),
   }));
   if (item.summary || item.description || item.detail) {
@@ -4188,14 +4401,14 @@ function renderDiff(app,router,routeContext = {}) {
         await app.workspace.loadBaseline(file,{signal});
         await app.workspace.diff({signal});
         if(!signal.aborted&&!routeSignal.aborted)renderContent();
-      } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(errorState(text('比較できませんでした','Could not compare'),String(error?.message||error)));}
+      } catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     if(baseline)controls.append(uiButton(text('再比較','Compare again'),{onClick:async()=>{
       const signal=compareScope.spawn('diff-rerun-replaced');
       disposeVirtual();
       host.replaceChildren(loadingState(text('比較しています…','Comparing…')));
       try{await app.workspace.diff({signal});if(!signal.aborted&&!routeSignal.aborted)renderContent();}
-      catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(errorState(text('比較できませんでした','Could not compare'),String(error?.message||error)));}
+      catch(error){if(!signal.aborted&&!routeSignal.aborted)host.replaceChildren(controls,errorState(text('比較できませんでした','Could not compare'),String(error?.message||error),uiButton(text('やり直す','Try again'),{cls:'ui-secondary-action',onClick:renderContent})));}
     }}));
     host.append(controls);
     if(!state){host.append(emptyState(text('比較元を選ぶと変更された関数を抽出します','Choose a baseline to find changed functions'),text('同じ CPU 向けのファイルどうしだけを比べます。比較が途中までのときは「新しい」「削除された」と決めつけません。','Only matching architectures/slices are compared; incomplete matching never invents new/deleted certainty.')));return;}
@@ -4651,6 +4864,7 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
 
   const hideResults = () => {
     clearTimeout(dropdownTimer);
+    dropdownSerial++;
     dropdownController?.abort?.('dropdown-closed');
     dropdownController = null;
     dropdownItems = [];
@@ -4923,7 +5137,19 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
     hint.textContent = intent.kind === 'empty' ? '' : intentLabel(intent.kind, ja());
     form.dataset.intent = intent.kind;
   };
-  input.addEventListener('input', () => { dropdownItems = []; activeIndex = -1; refreshHint(); scheduleDropdown(); });
+  input.addEventListener('input', () => {
+    dropdownSerial++;
+    dropdownController?.abort?.('dropdown-superseded');
+    dropdownController = null;
+    dropdownItems = [];
+    activeIndex = -1;
+    results.hidden = true;
+    results.replaceChildren();
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    refreshHint();
+    scheduleDropdown();
+  });
   input.addEventListener('focus', () => { scheduleDropdown(); });
   input.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
@@ -5270,7 +5496,8 @@ export function installProductUI(app) {
           userNavigatedSinceFileOpen = true;
           routingCodeAddress = true;
           try {
-            const target = BigInt(raw);
+            const target = safeNonNegativeBigInt(raw);
+            if (target == null) throw new RangeError('Invalid code address');
             const region = (app.store.get('regions') || []).find((r) => r.size > 0n && target >= r.vmAddr && target < r.vmAddr + r.size);
             /* Data (a string, a constant) is not code: show its bytes in Hex
                instead of disassembling it into meaningless instructions. */
@@ -5318,6 +5545,7 @@ export function installProductUI(app) {
       };
     },
   });
+  router._onUserNavigation = () => { userNavigatedSinceFileOpen = true; };
   const saveErrorBadge = h('span', 'ui-chrome-save-error status-save-error');
   saveErrorBadge.setAttribute('role', 'status');
   saveErrorBadge.setAttribute('aria-live', 'polite');
@@ -5434,6 +5662,7 @@ export function installProductUI(app) {
   }
   const shortcut = (event) => {
     if (isFileLoading(app)) return;
+    if (event.isComposing || event.keyCode === 229) return;
     const target = event.target;
     const tag = target?.tagName || '';
     const typing = !!(target && (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || target.isContentEditable));
@@ -5451,7 +5680,7 @@ export function installProductUI(app) {
       }
     }
     if (typing) return;
-    const hasOverlay = !!Boolean(document.getElementById('overlays')?.querySelector('.sheet, .menu, .dialog') || document.querySelector('.menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'));
+    const hasOverlay = !!Boolean(document.getElementById('overlays')?.querySelector('.sheet:not(.parked), .menu, .dialog') || document.querySelector('.menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'));
     if (!hasOverlay && (event.metaKey || event.ctrlKey) && !event.altKey) {
       if (key === 'z') {
         if (event.shiftKey) {
@@ -5653,7 +5882,7 @@ export function installProductUI(app) {
     }
   };
   const captureShortcut = (event) => {
-    if (isFileLoading(app)) { event.preventDefault(); return; }
+    if (isFileLoading(app)) return;
     shortcut(event);
   };
   document.addEventListener('keydown', captureShortcut, true);
@@ -5698,7 +5927,8 @@ export function installProductUI(app) {
     }
     commandCenter.refreshLanguage();
     addressBar.refreshLanguage();
-    if (router.current?.route?.id === 'code') { updateScreenTitle(null); syncLandingCard(); }
+    const isUnboundCodeDeepLink = router.current?.route?.id === 'code' && Boolean(router.current?.params?.address) && !app.store?.get?.('fileInfo');
+    if (router.current?.route?.id === 'code' && !isUnboundCodeDeepLink) { updateScreenTitle(null); syncLandingCard(); }
     else if (router.current?.fullPath) router._render(router.current.fullPath, { replace: true, restoredState: null });
   };
   document.addEventListener('hex:language-changed', onLanguageChanged);

@@ -87,10 +87,13 @@ export async function queryDeobfuscationCandidates(options={}) {
     if (submittedInputs.some(pair => typeof pair.before !== 'string' || typeof pair.after !== 'string')) {
       return result('partial', 'invalid-input-correspondence');
     }
-    options = { ...options, preconditions: queryArray(preconditions, guard) };
-    options.correspondence = Object.freeze({ inputs: Object.freeze(submittedInputs.map(pair => Object.freeze({ before: pair.before, after: pair.after }))) });
-    options.memoryObservables = Object.freeze([]);
-    options.effectObservables = Object.freeze([]);
+    const normalizedOptions = Object.freeze({
+      ...options,
+      preconditions: queryArray(preconditions, guard),
+      correspondence: Object.freeze({ inputs: Object.freeze(submittedInputs.map(pair => Object.freeze({ before: pair.before, after: pair.after }))) }),
+      memoryObservables: Object.freeze([]),
+      effectObservables: Object.freeze([]),
+    });
 
     assertMemoryExpr(expression,guard);
     const nodes=uniqueNodes(expression,guard),seen=new Set(),candidates=[];
@@ -108,7 +111,7 @@ export async function queryDeobfuscationCandidates(options={}) {
         const timeoutAllowance = options.timeoutMs ?? 120;
         const remaining = guard.deterministic() ? timeoutAllowance : Math.max(0, Math.floor(timeoutAllowance - guard.metrics().wallClock));
         verificationQueries++;
-        const verification=await verifyDeobfuscationCandidate({...options,
+        const verification=await verifyDeobfuscationCandidate({...normalizedOptions,
           candidateId,beforeValueId:valueId,afterValueId:`${valueId}:candidate:${digest}`,
           before:expression,after,timeoutMs:remaining,identity:guard.identity});
         guard.check();

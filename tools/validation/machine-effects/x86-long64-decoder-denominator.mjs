@@ -219,8 +219,9 @@ export function verifyX86Long64DecoderDenominatorFixture(registryEvidence) {
 }
 
 function assertObjectCounts(actualMap, expected, code) {
-  const actual = Object.fromEntries([...actualMap.entries()].sort(([a],[b]) => a.localeCompare(b)));
-  const normalizedExpected = Object.fromEntries(Object.entries(expected).sort(([a],[b]) => a.localeCompare(b)));
+  const cmp = ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0);
+  const actual = Object.fromEntries([...actualMap.entries()].sort(cmp));
+  const normalizedExpected = Object.fromEntries(Object.entries(expected).sort(cmp));
   if (JSON.stringify(actual) !== JSON.stringify(normalizedExpected)) fail(code, JSON.stringify(actual));
 }
 

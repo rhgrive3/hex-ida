@@ -22,6 +22,7 @@ const MAX_CLASS_STRING_POOL = 24;
 const MAX_API_CALLS = 16;
 const MAX_CRYPTO_TYPES = 12;
 const MAX_CALLER_OWNERS = 8;
+const MAX_CALLERS_PER_CALLEE = 32;
 
 const HEX_VA_RE = /^0[xX][0-9a-fA-F]+$/;
 const DEC_VA_RE = /^[0-9]+$/;
@@ -42,75 +43,130 @@ function binarySearchBigInt(sortedArr, target) {
   return false;
 }
 
+const MAP_PROTO_HAS = Map.prototype.has;
+const MAP_PROTO_SIZE_GET = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+
+function makeTier1HasFn(tier1Map) {
+  if (tier1Map === null) return null;
+  if (
+    tier1Map instanceof Map
+    && tier1Map._backing instanceof Map
+    && tier1Map._deleted === null
+    && tier1Map._initialBackingCount === tier1Map._backing.size
+  ) {
+    const backing = tier1Map._backing;
+    if (MAP_PROTO_SIZE_GET.call(tier1Map) === 0) {
+      return (k) => backing.has(k);
+    }
+    return (k) => MAP_PROTO_HAS.call(tier1Map, k) || backing.has(k);
+  }
+  return (k) => tier1Map.has(k);
+}
+
 class LazySemanticNameMap extends Map {
   constructor(emptyEvidence, defaultLowNaming) {
     super();
     this._emptyEvidence = emptyEvidence;
     this._defaultLowNaming = defaultLowNaming;
     this._unclassifiedAddrs = null;
-    this._rttiByFunc = null;
-    this._rttiCardBuilder = null;
-    this._rttiLazyCount = 0;
+    this._tier1Source = null;
+    this._tier1CardBuilder = null;
+    this._tier1LazyCount = 0;
     this._initialSuperKeys = null;
     this._tombstones = null;
     this._excludedLazy = null;
   }
-  _attachUnclassified(rawAddrs) {
-    if (!Array.isArray(rawAddrs) || rawAddrs.length === 0) {
+  _superHas(key) {
+    return super.has(key);
+  }
+  _superSet(key, value) {
+    return super.set(key, value);
+  }
+  get _superSize() {
+    return super.size;
+  }
+  _attachUnclassified(rawAddrs, maxCount = Infinity) {
+    if (!Array.isArray(rawAddrs) || rawAddrs.length === 0 || maxCount <= 0) {
       this._unclassifiedAddrs = null;
       return 0;
     }
     let strictlyAsc = true;
     let hasOverlap = false;
     let prev = -1n;
-    const rttiMap = this._rttiByFunc;
+    const tier1Has = makeTier1HasFn(this._tier1Source);
+    const hasSuper = super.size > 0;
+    let filtered = null;
     for (let i = 0; i < rawAddrs.length; i++) {
       const va = rawAddrs[i];
-      if (typeof va !== 'bigint' || va < 0n || va <= prev) {
+      if (typeof va !== 'bigint' || va <= prev) {
         strictlyAsc = false;
+        filtered = null;
         break;
       }
-      if (rttiMap !== null && rttiMap.has(va)) {
-        hasOverlap = true;
-        break;
+      const overlaps = (hasSuper && MAP_PROTO_HAS.call(this, va)) || (tier1Has !== null && tier1Has(va));
+      if (overlaps) {
+        if (!hasOverlap) {
+          hasOverlap = true;
+          filtered = i > 0 ? rawAddrs.slice(0, Math.min(i, maxCount)) : [];
+        }
+      } else if (hasOverlap && filtered.length < maxCount) {
+        filtered.push(va);
       }
       prev = va;
     }
-    if (strictlyAsc && !hasOverlap && super.size > 0) {
-      for (const k of super.keys()) {
-        if (binarySearchBigInt(rawAddrs, k)) { hasOverlap = true; break; }
+    if (strictlyAsc && !hasOverlap) {
+      const slice = rawAddrs.length <= maxCount ? rawAddrs : rawAddrs.slice(0, maxCount);
+      this._unclassifiedAddrs = slice.length > 0 ? slice : null;
+      return slice.length;
+    }
+    if (!strictlyAsc) {
+      filtered = [];
+      for (let i = 0; i < rawAddrs.length; i++) {
+        const va = rawAddrs[i];
+        if (typeof va !== 'bigint' || va < 0n) continue;
+        if ((hasSuper && MAP_PROTO_HAS.call(this, va)) || (tier1Has !== null && tier1Has(va))) continue;
+        filtered.push(va);
       }
     }
-    if (strictlyAsc && !hasOverlap) {
-      this._unclassifiedAddrs = rawAddrs;
-      return rawAddrs.length;
+    if (!strictlyAsc) {
+      filtered.sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+      let w = 0;
+      for (let r = 0; r < filtered.length; r++) {
+        if (w === 0 || filtered[r] !== filtered[w - 1]) {
+          filtered[w++] = filtered[r];
+          if (w >= maxCount) break;
+        }
+      }
+      filtered.length = w;
     }
-    const filtered = [];
-    for (let i = 0; i < rawAddrs.length; i++) {
-      const va = rawAddrs[i];
-      if (typeof va !== 'bigint' || va < 0n) continue;
-      if (super.has(va) || (rttiMap !== null && rttiMap.has(va))) continue;
-      filtered.push(va);
+    this._unclassifiedAddrs = filtered.length > 0 ? filtered : null;
+    return filtered.length;
+  }
+  _attachLazyTier1(tier1SourceMap, cardBuilder, lazyCount) {
+    this._tier1Source = tier1SourceMap;
+    this._tier1CardBuilder = cardBuilder;
+    this._tier1LazyCount = lazyCount;
+    if (super.size > 0 && tier1SourceMap !== null) {
+      const tier1Has = makeTier1HasFn(tier1SourceMap);
+      let overlap = null;
+      for (const k of super.keys()) {
+        if (tier1Has(k)) {
+          if (overlap === null) overlap = new Set();
+          overlap.add(k);
+        }
+      }
+      this._initialSuperKeys = overlap;
+    } else {
+      this._initialSuperKeys = null;
     }
-    filtered.sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
-    let w = 0;
-    for (let r = 0; r < filtered.length; r++) {
-      if (w === 0 || filtered[r] !== filtered[w - 1]) filtered[w++] = filtered[r];
-    }
-    filtered.length = w;
-    this._unclassifiedAddrs = w > 0 ? filtered : null;
-    return w;
   }
   _attachLazyRtti(rttiByFunc, cardBuilder, lazyCount) {
-    this._rttiByFunc = rttiByFunc;
-    this._rttiCardBuilder = cardBuilder;
-    this._rttiLazyCount = lazyCount;
-    this._initialSuperKeys = super.size > 0 ? new Set(super.keys()) : null;
+    this._attachLazyTier1(rttiByFunc, cardBuilder, lazyCount);
   }
   _wasCountedInLazy(key) {
     if (
-      this._rttiByFunc !== null
-      && this._rttiByFunc.has(key)
+      this._tier1Source !== null
+      && this._tier1Source.has(key)
       && (this._initialSuperKeys === null || !this._initialSuperKeys.has(key))
     ) {
       return true;
@@ -121,7 +177,7 @@ class LazySemanticNameMap extends Map {
   }
   _isLazyPresent(key) {
     if (this._tombstones !== null && this._tombstones.has(key)) return false;
-    if (this._rttiByFunc !== null && this._rttiByFunc.has(key)) return true;
+    if (this._tier1Source !== null && this._tier1Source.has(key)) return true;
     return this._unclassifiedAddrs !== null
       && typeof key === 'bigint'
       && binarySearchBigInt(this._unclassifiedAddrs, key);
@@ -129,7 +185,7 @@ class LazySemanticNameMap extends Map {
   get size() {
     const excludedCount = this._excludedLazy ? this._excludedLazy.size : 0;
     return super.size
-      + this._rttiLazyCount
+      + this._tier1LazyCount
       + (this._unclassifiedAddrs ? this._unclassifiedAddrs.length : 0)
       - excludedCount;
   }
@@ -139,11 +195,11 @@ class LazySemanticNameMap extends Map {
   }
   get(key) {
     const v = super.get(key);
-    if (v !== undefined) return v;
+    if (v !== undefined || super.has(key)) return v;
     if (this._tombstones !== null && this._tombstones.has(key)) return undefined;
-    if (this._rttiByFunc !== null) {
-      const rRef = this._rttiByFunc.get(key);
-      if (rRef !== undefined) return this._rttiCardBuilder(key, rRef);
+    if (this._tier1Source !== null) {
+      const ref = this._tier1Source.get(key);
+      if (ref !== undefined) return this._tier1CardBuilder(key, ref);
     }
     if (
       this._unclassifiedAddrs !== null
@@ -165,7 +221,7 @@ class LazySemanticNameMap extends Map {
   delete(key) {
     const hadSuper = super.delete(key);
     const countedLazy = this._wasCountedInLazy(key);
-    const inRtti = this._rttiByFunc !== null && this._rttiByFunc.has(key);
+    const inTier1 = this._tier1Source !== null && this._tier1Source.has(key);
     if (countedLazy) {
       const alreadyTombstoned = this._tombstones !== null && this._tombstones.has(key);
       if (!hadSuper && alreadyTombstoned) return false;
@@ -176,7 +232,7 @@ class LazySemanticNameMap extends Map {
       return true;
     }
     if (hadSuper) {
-      if (inRtti) {
+      if (inTier1) {
         if (this._tombstones === null) this._tombstones = new Set();
         this._tombstones.add(key);
       }
@@ -187,38 +243,43 @@ class LazySemanticNameMap extends Map {
   clear() {
     super.clear();
     this._unclassifiedAddrs = null;
-    this._rttiByFunc = null;
-    this._rttiCardBuilder = null;
-    this._rttiLazyCount = 0;
+    this._tier1Source = null;
+    this._tier1CardBuilder = null;
+    this._tier1LazyCount = 0;
     this._initialSuperKeys = null;
     this._tombstones = null;
     this._excludedLazy = null;
   }
   *keys() {
     yield* super.keys();
-    if (this._rttiByFunc !== null) {
-      for (const va of this._rttiByFunc.keys()) {
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) yield va;
+    if (this._tier1Source !== null) {
+      const tombstones = this._tombstones;
+      for (const va of this._tier1Source.keys()) {
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) yield va;
       }
     }
     if (this._unclassifiedAddrs) {
+      const tombstones = this._tombstones;
       for (let i = 0; i < this._unclassifiedAddrs.length; i++) {
         const va = this._unclassifiedAddrs[i];
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) yield va;
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) yield va;
       }
     }
   }
   *values() {
     yield* super.values();
-    if (this._rttiByFunc !== null) {
-      for (const [va, rRef] of this._rttiByFunc.entries()) {
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) yield this._rttiCardBuilder(va, rRef);
+    if (this._tier1Source !== null) {
+      const tombstones = this._tombstones;
+      const builder = this._tier1CardBuilder;
+      for (const [va, ref] of this._tier1Source.entries()) {
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) yield builder(va, ref);
       }
     }
     if (this._unclassifiedAddrs) {
+      const tombstones = this._tombstones;
       for (let i = 0; i < this._unclassifiedAddrs.length; i++) {
         const va = this._unclassifiedAddrs[i];
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) {
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) {
           yield new SemanticCard(va, null, 'Unclassified', null, this._emptyEvidence, this._defaultLowNaming);
         }
       }
@@ -226,15 +287,18 @@ class LazySemanticNameMap extends Map {
   }
   *entries() {
     yield* super.entries();
-    if (this._rttiByFunc !== null) {
-      for (const [va, rRef] of this._rttiByFunc.entries()) {
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) yield [va, this._rttiCardBuilder(va, rRef)];
+    if (this._tier1Source !== null) {
+      const tombstones = this._tombstones;
+      const builder = this._tier1CardBuilder;
+      for (const [va, ref] of this._tier1Source.entries()) {
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) yield [va, builder(va, ref)];
       }
     }
     if (this._unclassifiedAddrs) {
+      const tombstones = this._tombstones;
       for (let i = 0; i < this._unclassifiedAddrs.length; i++) {
         const va = this._unclassifiedAddrs[i];
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) {
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) {
           yield [va, new SemanticCard(va, null, 'Unclassified', null, this._emptyEvidence, this._defaultLowNaming)];
         }
       }
@@ -245,17 +309,20 @@ class LazySemanticNameMap extends Map {
   }
   forEach(cb, thisArg) {
     super.forEach(cb, thisArg);
-    if (this._rttiByFunc !== null) {
-      for (const [va, rRef] of this._rttiByFunc.entries()) {
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) {
-          cb.call(thisArg, this._rttiCardBuilder(va, rRef), va, this);
+    if (this._tier1Source !== null) {
+      const tombstones = this._tombstones;
+      const builder = this._tier1CardBuilder;
+      for (const [va, ref] of this._tier1Source.entries()) {
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) {
+          cb.call(thisArg, builder(va, ref), va, this);
         }
       }
     }
     if (this._unclassifiedAddrs) {
+      const tombstones = this._tombstones;
       for (let i = 0; i < this._unclassifiedAddrs.length; i++) {
         const va = this._unclassifiedAddrs[i];
-        if (!super.has(va) && (this._tombstones === null || !this._tombstones.has(va))) {
+        if (!super.has(va) && (tombstones === null || !tombstones.has(va))) {
           cb.call(thisArg, new SemanticCard(va, null, 'Unclassified', null, this._emptyEvidence, this._defaultLowNaming), va, this);
         }
       }
@@ -359,6 +426,7 @@ const ROLE_FOLDER_SUBJECTS = new Map([
   ['ui', { ja: '画面UI', en: 'UiView' }],
   ['audio', { ja: '音声', en: 'Audio' }],
   ['crypto', { ja: '暗号データ', en: 'CryptoData' }],
+  ['security', { ja: 'セキュリティ', en: 'Security' }],
   ['game', { ja: 'ゲーム状態', en: 'GameState' }],
 ]);
 
@@ -378,6 +446,11 @@ const CRYPTO_PATTERNS = [
   { re: /(?:^|[^A-Za-z0-9])iv1,|cd1,/, label: 'EncryptedValueFormat' },
 ];
 
+const CRYPTO_NS_RE = /\bCrypto::[A-Za-z0-9_<>:]+/;
+const DEFAULT_DATA_SUBJECT = Object.freeze({ ja: 'データ', en: 'Data', raw: null });
+
+const ALL_PURPOSES_RE = /(?:iv1,|cd1,|ne$|verify|valid|check|integrity|tamper|mismatch|corrupt|invalid|signature|hmac|digest|save|store|persist|write|commit|serialize|encode|setobject|userdefaults|sqlite3_(?:exec|step|column)|fwrite|secitem(?:add|update)|keychain|load|read|restore|deserialize|decode|parse|fetch|getobject|objectforkey|fread|fopen|encrypt|decrypt|cipher|cccrypt|evp_|seckey|obfuscate|xor|crypto|https?:\/\/|nsurlsession|cfnetwork|urlrequest|post|socket|connect|recv|send|websocket|graphql|rest|endpoint|skpayment|purchase|receipt|billing|iap|buy|transaction|avaudio|audioqueue|openal|fmod|criatom|playsound|playbgm|volume|soundeffect|uiview|calayer|uibutton|reloaddata|setneedsdisplay|drawrect|render|layoutsubviews|showdialog|presentview|add|sub|spend|consume|deduct|grant|reward|update|modify|setvalue|increment|decrement|clamp)/i;
+
 const VERIFY_RE = /(?:^|[^A-Za-z0-9])(?:iv1,|cd1,|ne$|verify|valid(?:ate|ation)?|check(?:sum)?|integrity|tamper|mismatch|corrupt|invalid|signature|hmac|digest)/i;
 const SAVE_RE = /(?:save|store|persist|write(?:tofile)?|commit|serialize|encode|setobject|userdefaults|nsuserdefaults|sqlite3_(?:exec|step)|fwrite|secitem(?:add|update)|keychain)/i;
 const LOAD_RE = /(?:load|read|restore|deserialize|decode|parse|fetch|getobject|objectforkey|fread|fopen|sqlite3_column)/i;
@@ -387,6 +460,17 @@ const PURCHASE_RE = /(?:skpayment|storekit|purchase|receipt|billing|iap|buy|tran
 const AUDIO_RE = /(?:avaudio|audioqueue|openal|fmod|criatom|playsound|playbgm|volume|soundeffect)/i;
 const UI_RE = /(?:uiview|uiviewcontroller|calayer|uibutton|reloaddata|setneedsdisplay|drawrect|render|layoutsubviews|showdialog|presentview)/i;
 const MUTATE_RE = /(?:add|sub|spend|consume|deduct|grant|reward|update|modify|setvalue|increment|decrement|clamp)/i;
+
+const ACTION_PURCHASE = Object.freeze({ id: 'purchase', ja: '購入処理', enVerb: 'purchase' });
+const ACTION_VERIFY = Object.freeze({ id: 'verify', ja: '検証', enVerb: 'verify' });
+const ACTION_CRYPTO = Object.freeze({ id: 'crypto', ja: '暗号化・復号', enVerb: 'transformCrypto' });
+const ACTION_SAVE = Object.freeze({ id: 'save', ja: '保存', enVerb: 'save' });
+const ACTION_UPDATE_CLAMPED = Object.freeze({ id: 'update', ja: '上限付き更新', enVerb: 'update' });
+const ACTION_UPDATE = Object.freeze({ id: 'update', ja: '値の更新', enVerb: 'update' });
+const ACTION_LOAD = Object.freeze({ id: 'load', ja: '読み込み', enVerb: 'load' });
+const ACTION_NETWORK = Object.freeze({ id: 'network', ja: '通信送受信', enVerb: 'syncNetwork' });
+const ACTION_AUDIO = Object.freeze({ id: 'audio', ja: '音声制御', enVerb: 'controlAudio' });
+const ACTION_UI = Object.freeze({ id: 'ui', ja: '画面表示更新', enVerb: 'updateUi' });
 
 const SINGLETON_WRITE_TAGS = new Set([
   'global_singleton_write',
@@ -433,7 +517,39 @@ function pushUniqueBounded(list, seen, value, maxLen) {
 
 function normalizeStringItems(raw) {
   if (raw == null) return [];
-  const items = Array.isArray(raw) || raw instanceof Set ? raw : [raw];
+  if (Array.isArray(raw)) {
+    const len = raw.length;
+    if (len === 0) return [];
+    if (len === 1 && typeof raw[0] === 'string') {
+      const t = raw[0].trim();
+      return t ? [t] : [];
+    }
+    const out = [];
+    const seen = len > 4 ? new Set() : null;
+    for (let i = 0; i < len && out.length < MAX_OWN_STRINGS; i += 1) {
+      const item = raw[i];
+      let s = null;
+      if (typeof item === 'string') s = item;
+      else if (item && typeof item === 'object') {
+        s = typeof item.text === 'string'
+          ? item.text
+          : (typeof item.value === 'string' ? item.value : (typeof item.str === 'string' ? item.str : null));
+      }
+      if (s != null) {
+        const trimmed = s.trim();
+        if (!trimmed) continue;
+        if (seen !== null) {
+          if (seen.has(trimmed)) continue;
+          seen.add(trimmed);
+          out.push(trimmed);
+        } else if (!out.includes(trimmed)) {
+          out.push(trimmed);
+        }
+      }
+    }
+    return out;
+  }
+  const items = raw instanceof Set ? raw : [raw];
   const out = [];
   const seen = new Set();
   for (const item of items) {
@@ -452,7 +568,39 @@ function normalizeStringItems(raw) {
 
 function normalizeApiItems(raw) {
   if (raw == null) return [];
-  const items = Array.isArray(raw) || raw instanceof Set ? raw : [raw];
+  if (Array.isArray(raw)) {
+    const len = raw.length;
+    if (len === 0) return [];
+    if (len === 1 && typeof raw[0] === 'string') {
+      const t = raw[0].trim();
+      return t ? [t] : [];
+    }
+    const out = [];
+    const seen = len > 4 ? new Set() : null;
+    for (let i = 0; i < len && out.length < MAX_API_CALLS; i += 1) {
+      const item = raw[i];
+      let s = null;
+      if (typeof item === 'string') s = item;
+      else if (item && typeof item === 'object') {
+        s = typeof item.name === 'string'
+          ? item.name
+          : (typeof item.api === 'string' ? item.api : (typeof item.symbol === 'string' ? item.symbol : null));
+      }
+      if (s != null) {
+        const trimmed = s.trim();
+        if (!trimmed) continue;
+        if (seen !== null) {
+          if (seen.has(trimmed)) continue;
+          seen.add(trimmed);
+          out.push(trimmed);
+        } else if (!out.includes(trimmed)) {
+          out.push(trimmed);
+        }
+      }
+    }
+    return out;
+  }
+  const items = raw instanceof Set ? raw : [raw];
   const out = [];
   const seen = new Set();
   for (const item of items) {
@@ -470,6 +618,7 @@ function normalizeApiItems(raw) {
 }
 
 function isFastBigIntMap(input) {
+  if (input instanceof Map && input._isBigIntKeyed === true) return true;
   if (!(input instanceof Map) || input.size === 0) return false;
   const first = input.keys().next();
   return !first.done && typeof first.value === 'bigint';
@@ -483,7 +632,7 @@ function normalizeFuncMap(input, valueTransform, allowDirectBigIntMap = false) {
   const out = new Map();
 
   const ingest = (rawKey, rawVal) => {
-    const va = toBigIntOrNull(rawKey);
+    const va = typeof rawKey === 'bigint' ? (rawKey >= 0n ? rawKey : null) : toBigIntOrNull(rawKey);
     if (va == null) return;
     const val = valueTransform ? valueTransform(rawVal) : rawVal;
     if (val != null) out.set(va, val);
@@ -501,9 +650,91 @@ function normalizeFuncMap(input, valueTransform, allowDirectBigIntMap = false) {
   return out;
 }
 
+function normalizeFilteredXrefMap(rawXrefs, unifiedMethods, rttiByFunc) {
+  const out = new Map();
+  if (!rawXrefs || typeof rawXrefs !== 'object') return out;
+
+  const hasUnified = unifiedMethods.size > 0;
+  const hasRtti = rttiByFunc.size > 0;
+
+  const ingest = (rawKey, val) => {
+    if (!val || typeof val !== 'object') return;
+    const va = typeof rawKey === 'bigint' ? (rawKey >= 0n ? rawKey : null) : toBigIntOrNull(rawKey);
+    if (va == null) return;
+
+    let hasWriteTag = false;
+    if (Array.isArray(val.tags)) {
+      for (let i = 0; i < val.tags.length; i += 1) {
+        if (SINGLETON_WRITE_TAGS.has(val.tags[i])) {
+          hasWriteTag = true;
+          break;
+        }
+      }
+    }
+    if (hasWriteTag) {
+      out.set(va, val);
+      return;
+    }
+
+    const xCxx = val.cxxClass && typeof val.cxxClass === 'object' ? val.cxxClass : null;
+    if (!xCxx) return;
+
+    if (hasUnified && !xCxx.isShared && unifiedMethods._hasCompleteOwnerAndSlot?.(va)) return;
+    const uRef = hasUnified ? unifiedMethods.get(va) : undefined;
+    const rRef = hasRtti ? rttiByFunc.get(va) : undefined;
+    const hasOwnerInTier1 = Boolean(
+      (uRef && typeof uRef.className === 'string' && uRef.className)
+      || (rRef && typeof rRef.primaryOwner === 'string' && rRef.primaryOwner),
+    );
+    const hasSlotInTier1 = Boolean(
+      (typeof uRef?.slotIndex === 'number' && Number.isInteger(uRef.slotIndex))
+      || (typeof rRef?.slotIndex === 'number' && Number.isInteger(rRef.slotIndex)),
+    );
+    const hasUnregisteredCxx = Boolean(
+      (!hasOwnerInTier1 && typeof xCxx.primaryOwner === 'string' && xCxx.primaryOwner)
+      || (!hasSlotInTier1 && typeof xCxx.slotIndex === 'number' && Number.isInteger(xCxx.slotIndex))
+      || (xCxx.isShared && !uRef?.isShared && !rRef?.isShared),
+    );
+    if (hasUnregisteredCxx) {
+      out.set(va, val);
+    }
+  };
+
+  if (rawXrefs instanceof Map) {
+    for (const [k, v] of rawXrefs.entries()) ingest(k, v);
+  } else if (!Array.isArray(rawXrefs)) {
+    const keys = Object.keys(rawXrefs);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      ingest(k, rawXrefs[k]);
+    }
+  }
+  return out;
+}
+
 function normalizeFunctionsToIntervals(functions) {
-  const byStart = new Map();
   if (!functions) return [];
+
+  // Zero-copy validation fast path for already-sorted BigInt `{ start, end }[]`.
+  if (Array.isArray(functions) && functions.length > 0) {
+    let isCleanSorted = true;
+    let prevStart = -1n;
+    for (let i = 0; i < functions.length; i += 1) {
+      const item = functions[i];
+      if (
+        !item || typeof item !== 'object'
+        || typeof item.start !== 'bigint' || item.start < 0n || item.start <= prevStart
+        || typeof item.end !== 'bigint' || item.end <= item.start
+      ) {
+        isCleanSorted = false;
+        break;
+      }
+      prevStart = item.start;
+    }
+    if (isCleanSorted) return functions;
+  }
+
+  const byStart = new Map();
 
   const add = (rawStart, rawEnd, rawSize) => {
     const start = toBigIntOrNull(rawStart);
@@ -691,47 +922,84 @@ function ingestCryptoHints(cryptoHints) {
   return byFunc;
 }
 
-function buildCallerMap(callgraph) {
-  const callersByCallee = new Map();
-  if (!callgraph || typeof callgraph !== 'object') return callersByCallee;
+/**
+ * Aggregate caller owners directly per callee (`Map<bigint, string[]>`, max 8).
+ * For CSR callgraphs, skips all edges where `callerOwner == null` without allocating Sets.
+ */
+function buildCallerOwnersMap(callgraph, resolveOwnerQuick) {
+  const callerOwnersByCallee = new Map();
+  if (!callgraph || typeof callgraph !== 'object') return callerOwnersByCallee;
 
-  const addEdge = (callerVa, calleeVa) => {
-    if (callerVa == null || calleeVa == null || callerVa === calleeVa) return;
-    let set = callersByCallee.get(calleeVa);
-    if (!set) {
-      set = new Set();
-      callersByCallee.set(calleeVa, set);
+  const pushOwner = (calleeVa, owner) => {
+    let owners = callerOwnersByCallee.get(calleeVa);
+    if (!owners) {
+      callerOwnersByCallee.set(calleeVa, [owner]);
+    } else if (owners.length < MAX_CALLER_OWNERS && !owners.includes(owner)) {
+      owners.push(owner);
     }
-    if (set.size < 32) set.add(callerVa);
   };
 
   if (callgraph instanceof Map) {
+    const callerCountByCallee = new Map();
     for (const [rawCaller, callees] of callgraph.entries()) {
-      const callerVa = toBigIntOrNull(rawCaller);
+      const callerVa = typeof rawCaller === 'bigint'
+        ? (rawCaller >= 0n ? rawCaller : null)
+        : toBigIntOrNull(rawCaller);
       if (callerVa == null || !callees) continue;
-      if (Array.isArray(callees) || callees instanceof Set) {
-        for (const rawCallee of callees) {
-          addEdge(callerVa, toBigIntOrNull(rawCallee));
+      if (!(Array.isArray(callees) || callees instanceof Set)) continue;
+      const rawOwner = resolveOwnerQuick(callerVa);
+      const owner = typeof rawOwner === 'string' ? rawOwner.trim() : '';
+      const seenCallees = Array.isArray(callees) && callees.length > 1 ? new Set() : null;
+      for (const rawCallee of callees) {
+        const calleeVa = typeof rawCallee === 'bigint'
+          ? (rawCallee >= 0n ? rawCallee : null)
+          : toBigIntOrNull(rawCallee);
+        if (calleeVa == null || calleeVa === callerVa) continue;
+        if (seenCallees) {
+          if (seenCallees.has(calleeVa)) continue;
+          seenCallees.add(calleeVa);
+        }
+        const count = callerCountByCallee.get(calleeVa) || 0;
+        if (count >= MAX_CALLERS_PER_CALLEE) continue;
+        callerCountByCallee.set(calleeVa, count + 1);
+        if (owner) {
+          pushOwner(calleeVa, owner);
         }
       }
     }
-    return callersByCallee;
+    return callerOwnersByCallee;
   }
 
   const { nodes, edgeSrc, edgeDst } = callgraph;
   if (nodes && typeof nodes.length === 'number' && edgeSrc && edgeDst) {
     const nodeLen = nodes.length;
     const edgeLen = Math.min(edgeSrc.length, edgeDst.length);
+    if (nodeLen === 0 || edgeLen === 0) return callerOwnersByCallee;
+    const callerCount = new Uint8Array(nodeLen);
+    const nodeOwners = new Array(nodeLen);
     for (let i = 0; i < edgeLen; i += 1) {
       const u = edgeSrc[i];
       const v = edgeDst[i];
       if (u < 0 || u >= nodeLen || v < 0 || v >= nodeLen || u === v) continue;
-      const callerVa = toBigIntOrNull(nodes[u]);
-      const calleeVa = toBigIntOrNull(nodes[v]);
-      addEdge(callerVa, calleeVa);
+      if (callerCount[v] >= MAX_CALLERS_PER_CALLEE) continue;
+      callerCount[v] += 1;
+      let owner = nodeOwners[u];
+      if (owner === undefined) {
+        const rawU = nodes[u];
+        const callerVa = typeof rawU === 'bigint' ? (rawU >= 0n ? rawU : null) : toBigIntOrNull(rawU);
+        const resolved = callerVa != null ? resolveOwnerQuick(callerVa) : null;
+        owner = (typeof resolved === 'string' && resolved.trim()) ? resolved.trim() : null;
+        nodeOwners[u] = owner;
+      }
+      if (owner === null) continue;
+      const rawV = nodes[v];
+      const calleeVa = typeof rawV === 'bigint' ? (rawV >= 0n ? rawV : null) : toBigIntOrNull(rawV);
+      if (calleeVa != null) {
+        pushOwner(calleeVa, owner);
+      }
     }
   }
-  return callersByCallee;
+  return callerOwnersByCallee;
 }
 
 function splitTopLevelNamespace(className) {
@@ -822,92 +1090,165 @@ function extractSubject(ownerClass, folderPath, ownStrings, apiCalls) {
   }
 
   // Infer subject from ownStrings / apiCalls if Tier 2 / direct evidence exists.
-  const combined = `${ownStrings.join(' ')} ${apiCalls.join(' ')}`;
-  if (combined.trim()) {
-    const tokenizedCombined = combined
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-      .replace(/[_-]+/g, ' ');
-    for (let i = 0; i < SUBJECT_DICTIONARY.length; i += 1) {
-      if (SUBJECT_DICTIONARY[i].re.test(tokenizedCombined)) {
-        return { ja: SUBJECT_DICTIONARY[i].ja, en: SUBJECT_DICTIONARY[i].en, raw: null };
+  if (ownStrings.length > 0 || apiCalls.length > 0) {
+    const combined = ownStrings.length > 0 && apiCalls.length > 0
+      ? `${ownStrings.join(' ')} ${apiCalls.join(' ')}`
+      : (ownStrings.length > 0 ? ownStrings.join(' ') : apiCalls.join(' '));
+    if (combined.length > 0 && SUBJECT_PREFILTER_RE.test(combined)) {
+      const tokenizedCombined = combined
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .replace(/[_-]+/g, ' ');
+      for (let i = 0; i < SUBJECT_DICTIONARY.length; i += 1) {
+        if (SUBJECT_DICTIONARY[i].re.test(tokenizedCombined)) {
+          return { ja: SUBJECT_DICTIONARY[i].ja, en: SUBJECT_DICTIONARY[i].en, raw: null };
+        }
       }
     }
   }
 
-  return { ja: 'データ', en: 'Data', raw: null };
+  return DEFAULT_DATA_SUBJECT;
 }
 
-function extractCryptoTypes(seedList, ownerClass, ownStrings, siblingStrings, apiCalls) {
-  const out = [];
-  const seen = new Set();
-  if (Array.isArray(seedList)) {
+function extractCryptoTypes(seedList, ownerClassOrCrypto, ownStrings, siblingStrings, apiCalls) {
+  let out = null;
+  let seen = null;
+
+  const pushLabel = (value) => {
+    if (out !== null && out.length >= MAX_CRYPTO_TYPES) return;
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (out === null) {
+      out = [trimmed];
+      return;
+    }
+    if (seen === null) {
+      if (out.includes(trimmed)) return;
+      if (out.length >= 4) {
+        seen = new Set(out);
+        seen.add(trimmed);
+      }
+      out.push(trimmed);
+      return;
+    }
+    if (seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+
+  if (Array.isArray(seedList) && seedList.length > 0) {
     for (let i = 0; i < seedList.length; i += 1) {
-      pushUniqueBounded(out, seen, seedList[i], MAX_CRYPTO_TYPES);
+      pushLabel(seedList[i]);
     }
   }
 
   const scanText = (text) => {
-    if (typeof text !== 'string' || !text || out.length >= MAX_CRYPTO_TYPES) return;
+    if (typeof text !== 'string' || !text || (out !== null && out.length >= MAX_CRYPTO_TYPES)) return;
     if (!CRYPTO_PREFILTER_RE.test(text)) return;
     for (let i = 0; i < CRYPTO_PATTERNS.length; i += 1) {
       const p = CRYPTO_PATTERNS[i];
       const m = p.re.exec(text);
       if (m) {
-        const label = p.extract ? p.extract(m) : p.label;
-        pushUniqueBounded(out, seen, label, MAX_CRYPTO_TYPES);
+        pushLabel(p.extract ? p.extract(m) : p.label);
       }
     }
   };
 
-  if (ownerClass) scanText(ownerClass);
+  if (Array.isArray(ownerClassOrCrypto)) {
+    for (let i = 0; i < ownerClassOrCrypto.length; i += 1) {
+      pushLabel(ownerClassOrCrypto[i]);
+    }
+  } else if (ownerClassOrCrypto) {
+    scanText(ownerClassOrCrypto);
+  }
+
   for (let i = 0; i < ownStrings.length; i += 1) scanText(ownStrings[i]);
   for (let i = 0; i < apiCalls.length; i += 1) scanText(apiCalls[i]);
   // Check sibling strings only for explicit namespace crypto types (e.g. Crypto::Value).
   for (let i = 0; i < siblingStrings.length; i += 1) {
-    const m = /\bCrypto::[A-Za-z0-9_<>:]+/.exec(siblingStrings[i]);
-    if (m) pushUniqueBounded(out, seen, m[0], MAX_CRYPTO_TYPES);
+    const s = siblingStrings[i];
+    if (s.indexOf('Crypto::') !== -1) {
+      const m = CRYPTO_NS_RE.exec(s);
+      if (m) pushLabel(m[0]);
+    }
   }
 
-  return out;
+  return out ?? EMPTY_ARR;
 }
 
-function detectPurposes({ ownStrings, siblingStrings, apiCalls, cryptoTypes, writesGlobalSingleton, rmwInfo, useSiblingFallback }) {
-  const directText = `${ownStrings.join(' ')} ${apiCalls.join(' ')}`;
-  const siblingText = useSiblingFallback ? siblingStrings.join(' ') : '';
-  const text = directText.trim() ? directText : siblingText;
+function detectPurposes(ownStrings, siblingStrings, apiCalls, cryptoTypes, writesGlobalSingleton, rmwInfo, useSiblingFallback) {
+  const ownLen = ownStrings.length;
+  const apiLen = apiCalls.length;
+  let text = '';
+  if (ownLen > 0 || apiLen > 0) {
+    if (ownLen > 0 && apiLen > 0) {
+      text = `${ownStrings.join(' ')} ${apiCalls.join(' ')}`;
+    } else if (ownLen > 0) {
+      text = `${ownStrings.join(' ')} `;
+    } else {
+      text = ` ${apiCalls.join(' ')}`;
+    }
+    if (!text.trim()) {
+      text = (useSiblingFallback && siblingStrings.length > 0)
+        ? (siblingStrings.length === 1 ? siblingStrings[0] : siblingStrings.join(' '))
+        : '';
+    }
+  } else if (useSiblingFallback && siblingStrings.length > 0) {
+    text = siblingStrings.length === 1 ? siblingStrings[0] : siblingStrings.join(' ');
+  }
+
+  // Unified prefilter rejects non-matching strings in a single regex pass.
+  if (text.length === 0 || !ALL_PURPOSES_RE.test(text)) {
+    const hasSave = Boolean(writesGlobalSingleton);
+    const hasEncrypt = cryptoTypes.length > 0 && !hasSave;
+    const hasMutate = !hasSave && Boolean(rmwInfo && rmwInfo.count > 0);
+    if (!hasSave && !hasEncrypt && !hasMutate) return EMPTY_ARR;
+    const actions = [];
+    if (hasEncrypt) actions.push(ACTION_CRYPTO);
+    if (hasSave) actions.push(ACTION_SAVE);
+    else if (hasMutate) actions.push(rmwInfo.clamped ? ACTION_UPDATE_CLAMPED : ACTION_UPDATE);
+    return actions;
+  }
 
   const actions = [];
-  const pushAction = (id, ja, enVerb) => {
-    if (!actions.some((a) => a.id === id)) {
-      actions.push({ id, ja, enVerb });
-    }
-  };
-
-  const hasVerify = VERIFY_RE.test(text);
-  const hasSave = writesGlobalSingleton || SAVE_RE.test(text);
-  const hasLoad = LOAD_RE.test(text);
-  const hasEncrypt = cryptoTypes.length > 0 && (ENCRYPT_RE.test(text) || (!hasVerify && !hasSave));
   const hasPurchase = PURCHASE_RE.test(text);
-  const hasNetwork = NETWORK_RE.test(text);
-  const hasAudio = AUDIO_RE.test(text);
-  const hasUi = UI_RE.test(text);
-  const hasMutate = Boolean(rmwInfo && rmwInfo.count > 0) || MUTATE_RE.test(text);
+  const hasVerify = VERIFY_RE.test(text);
+  const hasSave = Boolean(writesGlobalSingleton) || SAVE_RE.test(text);
+  const hasEncrypt = cryptoTypes.length > 0 && ((!hasVerify && !hasSave) || ENCRYPT_RE.test(text));
 
-  if (hasPurchase) pushAction('purchase', '購入処理', 'purchase');
-  if (hasVerify) pushAction('verify', '検証', 'verify');
-  if (hasEncrypt) pushAction('crypto', '暗号化・復号', 'transformCrypto');
-  if (hasSave) pushAction('save', '保存', 'save');
-  else if (hasMutate) pushAction('update', rmwInfo?.clamped ? '上限付き更新' : '値の更新', 'update');
-  if (hasLoad && !hasSave) pushAction('load', '読み込み', 'load');
-  if (hasNetwork && actions.length < 2) pushAction('network', '通信送受信', 'syncNetwork');
-  if (hasAudio && actions.length < 2) pushAction('audio', '音声制御', 'controlAudio');
-  if (hasUi && actions.length < 2) pushAction('ui', '画面表示更新', 'updateUi');
+  if (hasPurchase) actions.push(ACTION_PURCHASE);
+  if (hasVerify) actions.push(ACTION_VERIFY);
+  if (hasEncrypt) actions.push(ACTION_CRYPTO);
+  if (hasSave) {
+    actions.push(ACTION_SAVE);
+  } else {
+    const hasMutate = Boolean(rmwInfo && rmwInfo.count > 0) || MUTATE_RE.test(text);
+    if (hasMutate) actions.push(rmwInfo?.clamped ? ACTION_UPDATE_CLAMPED : ACTION_UPDATE);
+    if (LOAD_RE.test(text)) actions.push(ACTION_LOAD);
+  }
+  if (actions.length < 2 && NETWORK_RE.test(text)) actions.push(ACTION_NETWORK);
+  if (actions.length < 2 && AUDIO_RE.test(text)) actions.push(ACTION_AUDIO);
+  if (actions.length < 2 && UI_RE.test(text)) actions.push(ACTION_UI);
 
-  return actions;
+  return actions.length > 0 ? actions : EMPTY_ARR;
 }
 
-function formatNaming({
+function formatPlainPreview(arr, max) {
+  const n = arr.length < max ? arr.length : max;
+  if (n === 1) return arr[0];
+  if (n === 2) return `${arr[0]}, ${arr[1]}`;
+  return `${arr[0]}, ${arr[1]}, ${arr[2]}`;
+}
+
+function formatQuotedPreview(arr, max) {
+  const n = arr.length < max ? arr.length : max;
+  if (n === 1) return `"${arr[0]}"`;
+  if (n === 2) return `"${arr[0]}", "${arr[1]}"`;
+  return `"${arr[0]}", "${arr[1]}", "${arr[2]}"`;
+}
+
+function formatNaming(
   subject,
   actions,
   confidence,
@@ -922,24 +1263,24 @@ function formatNaming({
   callerOwners,
   isShared,
   sharedOwners,
-}) {
+) {
   const reasons = [];
 
   if (ownerClass) {
     reasons.push(`所属クラス: ${ownerClass}`);
   } else if (isShared && sharedOwners.length > 0) {
-    reasons.push(`複数クラス共有メソッド: ${sharedOwners.slice(0, 3).join(', ')}`);
+    reasons.push(`複数クラス共有メソッド: ${formatPlainPreview(sharedOwners, 3)}`);
   } else if (folderPath && folderPath !== 'Unclassified') {
     reasons.push(`仮想フォルダ分類: ${folderPath}`);
   }
   if (ownStrings.length > 0) {
-    reasons.push(`参照文字列: ${ownStrings.slice(0, 3).map((s) => `"${s}"`).join(', ')}`);
+    reasons.push(`参照文字列: ${formatQuotedPreview(ownStrings, 3)}`);
   }
   if (apiCalls.length > 0) {
-    reasons.push(`呼び出しAPI: ${apiCalls.slice(0, 3).join(', ')}`);
+    reasons.push(`呼び出しAPI: ${formatPlainPreview(apiCalls, 3)}`);
   }
   if (cryptoTypes.length > 0) {
-    reasons.push(`暗号・検証型: ${cryptoTypes.slice(0, 3).join(', ')}`);
+    reasons.push(`暗号・検証型: ${formatPlainPreview(cryptoTypes, 3)}`);
   }
   if (writesGlobalSingleton) {
     reasons.push(rmwInfo && rmwInfo.count > 0
@@ -947,10 +1288,10 @@ function formatNaming({
       : 'グローバル状態・保存先への書き込み');
   }
   if (siblingStrings.length > 0 && ownStrings.length === 0) {
-    reasons.push(`兄弟メソッド文脈: ${siblingStrings.slice(0, 2).map((s) => `"${s}"`).join(', ')}`);
+    reasons.push(`兄弟メソッド文脈: ${formatQuotedPreview(siblingStrings, 2)}`);
   }
   if (callerOwners.length > 0) {
-    reasons.push(`呼び出し元クラス: ${callerOwners.slice(0, 2).join(', ')}`);
+    reasons.push(`呼び出し元クラス: ${formatPlainPreview(callerOwners, 2)}`);
   }
 
   // Strict anti-fabrication rule for low confidence.
@@ -986,6 +1327,36 @@ function formatNaming({
   const labelJa = `${subject.ja}の処理`;
   const nameEn = `process${subject.en}`;
   return { labelJa, nameEn, confidence, reasons };
+}
+
+// Top-level factory so V8 shared closure Context does not retain build-time temporaries.
+function createLazyTier1CardBuilder(isUnified, ownerMediumNamingCache, fnToFolderId, treeNodes, emptyEvidence, fallbackRttiByFunc) {
+  return function buildLazyTier1Card(va, ref) {
+    const ownerClass = isUnified ? ref.className : ref.primaryOwner;
+    let cachedNaming = ownerMediumNamingCache.get(ownerClass);
+    if (!cachedNaming) {
+      const subject = extractSubject(ownerClass, null, [], []);
+      cachedNaming = Object.freeze({
+        labelJa: `${subject.ja}の処理`,
+        nameEn: `process${subject.en}`,
+        confidence: 'medium',
+        reasons: Object.freeze([`所属クラス: ${ownerClass}`]),
+      });
+      ownerMediumNamingCache.set(ownerClass, cachedNaming);
+    }
+    const fid = fnToFolderId.get(va) ?? null;
+    const folderPath = fid && treeNodes ? (treeNodes.get(fid)?.fullPath ?? null) : null;
+    let slotIndex = (typeof ref.slotIndex === 'number' && Number.isInteger(ref.slotIndex))
+      ? ref.slotIndex
+      : null;
+    if (slotIndex === null && fallbackRttiByFunc !== null) {
+      const rRef = fallbackRttiByFunc.get(va);
+      if (typeof rRef?.slotIndex === 'number' && Number.isInteger(rRef.slotIndex)) {
+        slotIndex = rRef.slotIndex;
+      }
+    }
+    return new SemanticCard(va, ownerClass, folderPath, slotIndex, emptyEvidence, cachedNaming);
+  };
 }
 
 /**
@@ -1035,28 +1406,7 @@ export function buildSemanticNames(opts = {}) {
     ? Math.floor(o.maxFunctions)
     : DEFAULT_MAX_FUNCTIONS;
 
-  // 1. Normalize input maps and function intervals (only sort intervals when RMW hits need containment lookup).
-  const hasRmwInput = Boolean(
-    (Array.isArray(o.rmw) && o.rmw.length > 0)
-    || (Array.isArray(o.rmw?.hits) && o.rmw.hits.length > 0)
-    || (Array.isArray(o.x86Rmw) && o.x86Rmw.length > 0)
-    || (Array.isArray(o.x86Rmw?.hits) && o.x86Rmw.hits.length > 0),
-  );
-  const intervals = hasRmwInput ? normalizeFunctionsToIntervals(o.functions) : [];
-  const stringsMap = normalizeFuncMap(o.stringsByFunc, normalizeStringItems);
-  const apisMap = normalizeFuncMap(o.apisByFunc, normalizeApiItems);
-  const cryptoHintMap = ingestCryptoHints(o.cryptoHints);
-  const xrefByFunc = normalizeFuncMap(xrefLinks?.byFunction ?? null, (v) => (v && typeof v === 'object' ? v : null));
-
-  const rmwByFunc = new Map();
-  if (hasRmwInput) {
-    ingestRmwHits(o.rmw, textVaBig, intervals, rmwByFunc);
-    ingestRmwHits(o.x86Rmw, textVaBig, intervals, rmwByFunc);
-  }
-
-  const callersByCallee = buildCallerMap(o.callgraph);
-
-  // 2. Normalize ownership metadata maps (zero-copy when already Map<bigint, ...>).
+  // 1. Normalize ownership metadata maps first (zero-copy when already Map<bigint, ...>).
   const unifiedMethods = isFastBigIntMap(unifiedMetadata?.methodsByFn)
     ? unifiedMetadata.methodsByFn
     : normalizeFuncMap(unifiedMetadata?.methodsByFn ?? null, (v) => (v && typeof v === 'object' ? v : null));
@@ -1070,27 +1420,56 @@ export function buildSemanticNames(opts = {}) {
     : normalizeFuncMap(virtualTree?.functionToFolderId ?? null, (v) => (typeof v === 'string' ? v : null));
   const treeNodes = virtualTree?.nodes instanceof Map ? virtualTree.nodes : null;
 
+  // 2. Normalize evidence maps (filter xrefLinks to SINGLETON_WRITE_TAGS or unregistered cxxClass).
+  const hasRmwInput = Boolean(
+    (Array.isArray(o.rmw) && o.rmw.length > 0)
+    || (Array.isArray(o.rmw?.hits) && o.rmw.hits.length > 0)
+    || (Array.isArray(o.x86Rmw) && o.x86Rmw.length > 0)
+    || (Array.isArray(o.x86Rmw?.hits) && o.x86Rmw.hits.length > 0),
+  );
+  const intervals = hasRmwInput ? normalizeFunctionsToIntervals(o.functions) : [];
+  const stringsMap = normalizeFuncMap(o.stringsByFunc, normalizeStringItems);
+  const apisMap = normalizeFuncMap(o.apisByFunc, normalizeApiItems);
+  const cryptoHintMap = ingestCryptoHints(o.cryptoHints);
+  const xrefByFunc = normalizeFilteredXrefMap(xrefLinks?.byFunction ?? null, unifiedMethods, rttiByFunc);
+
+  const rmwByFunc = new Map();
+  if (hasRmwInput) {
+    ingestRmwHits(o.rmw, textVaBig, intervals, rmwByFunc);
+    ingestRmwHits(o.x86Rmw, textVaBig, intervals, rmwByFunc);
+  }
+
+  const hasUnifiedMethods = unifiedMethods.size > 0;
+  const hasRttiByFunc = rttiByFunc.size > 0;
+  const hasAnyXrefs = xrefByFunc.size > 0;
+
+  const resolveOwnerQuick = (va) => {
+    if (hasUnifiedMethods) {
+      const uRef = unifiedMethods.get(va);
+      if (uRef && typeof uRef.className === 'string' && uRef.className) return uRef.className;
+    }
+    if (hasRttiByFunc) {
+      const rRef = rttiByFunc.get(va);
+      if (rRef && typeof rRef.primaryOwner === 'string' && rRef.primaryOwner) return rRef.primaryOwner;
+    }
+    if (hasAnyXrefs) {
+      const xRef = xrefByFunc.get(va);
+      const xCxx = xRef && typeof xRef.cxxClass === 'object' ? xRef.cxxClass : null;
+      if (xCxx && typeof xCxx.primaryOwner === 'string' && xCxx.primaryOwner) return xCxx.primaryOwner;
+    }
+    return null;
+  };
+
+  // Aggregate caller owners directly per callee (zero Set allocations on CSR callgraph).
+  const callerOwnersByCallee = buildCallerOwnersMap(o.callgraph, resolveOwnerQuick);
+
   // 3. Pre-aggregate class string pools for siblingStrings (only when stringsMap is non-empty).
   const classStringPool = new Map();
   const hasAnyStrings = stringsMap.size > 0;
   const hasAnyApis = apisMap.size > 0;
   const hasAnyCryptoHints = cryptoHintMap.size > 0;
   const hasAnyRmw = rmwByFunc.size > 0;
-  const hasAnyXrefs = xrefByFunc.size > 0;
-  const hasAnyCallers = callersByCallee.size > 0;
-  const hasUnifiedMethods = unifiedMethods.size > 0;
-  const hasRttiByFunc = rttiByFunc.size > 0;
-
-  const resolveOwnerQuick = (va) => {
-    const uRef = hasUnifiedMethods ? unifiedMethods.get(va) : undefined;
-    const rRef = hasRttiByFunc ? rttiByFunc.get(va) : undefined;
-    const xRef = hasAnyXrefs ? xrefByFunc.get(va) : undefined;
-    const xCxx = xRef && typeof xRef.cxxClass === 'object' ? xRef.cxxClass : null;
-    if (uRef && typeof uRef.className === 'string' && uRef.className) return uRef.className;
-    if (rRef && typeof rRef.primaryOwner === 'string' && rRef.primaryOwner) return rRef.primaryOwner;
-    if (xCxx && typeof xCxx.primaryOwner === 'string' && xCxx.primaryOwner) return xCxx.primaryOwner;
-    return null;
-  };
+  const hasAnyCallers = callerOwnersByCallee.size > 0;
 
   if (hasAnyStrings) {
     for (const [va, ownStrs] of stringsMap.entries()) {
@@ -1099,7 +1478,15 @@ export function buildSemanticNames(opts = {}) {
       if (!ownerClass) continue;
       let pool = classStringPool.get(ownerClass);
       if (!pool) {
-        pool = { list: [], seen: new Set() };
+        pool = {
+          list: [],
+          seen: new Set(),
+          top12: null,
+          siblingCrypto: null,
+          siblingEvidence: null,
+          siblingNaming: null,
+          siblingConfidence: null,
+        };
         classStringPool.set(ownerClass, pool);
       }
       for (let i = 0; i < ownStrs.length && pool.list.length < MAX_CLASS_STRING_POOL; i += 1) {
@@ -1107,6 +1494,7 @@ export function buildSemanticNames(opts = {}) {
       }
     }
   }
+  const hasClassPools = classStringPool.size > 0;
 
   // Per-class caches to avoid redundant regex scans across 10k+ classes / 50k+ methods.
   const ownerSubjectCache = new Map();
@@ -1115,7 +1503,7 @@ export function buildSemanticNames(opts = {}) {
   const getOwnerSubject = (ownerClass) => {
     let cached = ownerSubjectCache.get(ownerClass);
     if (!cached) {
-      cached = extractSubject(ownerClass, null, [], []);
+      cached = extractSubject(ownerClass, null, EMPTY_ARR, EMPTY_ARR);
       ownerSubjectCache.set(ownerClass, cached);
     }
     return cached;
@@ -1124,13 +1512,27 @@ export function buildSemanticNames(opts = {}) {
     if (!CRYPTO_PREFILTER_RE.test(ownerClass)) return EMPTY_ARR;
     let cached = ownerCryptoCache.get(ownerClass);
     if (!cached) {
-      cached = extractCryptoTypes(null, ownerClass, [], [], []);
+      cached = extractCryptoTypes(null, ownerClass, EMPTY_ARR, EMPTY_ARR, EMPTY_ARR);
       ownerCryptoCache.set(ownerClass, cached);
     }
     return cached;
   };
+  const getOwnerMediumNaming = (ownerClass) => {
+    let cachedNaming = ownerMediumNamingCache.get(ownerClass);
+    if (!cachedNaming) {
+      const subject = getOwnerSubject(ownerClass);
+      cachedNaming = Object.freeze({
+        labelJa: `${subject.ja}の処理`,
+        nameEn: `process${subject.en}`,
+        confidence: 'medium',
+        reasons: Object.freeze([`所属クラス: ${ownerClass}`]),
+      });
+      ownerMediumNamingCache.set(ownerClass, cachedNaming);
+    }
+    return cachedNaming;
+  };
 
-  // 5. Score and generate FunctionEvidenceCard for each function.
+  // 4. Score and generate FunctionEvidenceCard using hybrid 3-layer LazySemanticNameMap.
   const EMPTY_EVIDENCE = Object.freeze({
     ownStrings: EMPTY_ARR,
     siblingStrings: EMPTY_ARR,
@@ -1150,8 +1552,9 @@ export function buildSemanticNames(opts = {}) {
   let mediumCount = 0;
   let lowCount = 0;
 
-  const scoreFunction = (va) => {
-    if (va == null || byFunction.size >= maxFunctions || byFunction.has(va)) return;
+  const scoreFunction = (va, skipHasCheck = false) => {
+    if (va == null || byFunction.size >= maxFunctions) return;
+    if (!skipHasCheck && byFunction.has(va)) return;
     const uRef = hasUnifiedMethods ? (unifiedMethods.get(va) ?? null) : null;
     const rRef = hasRttiByFunc ? (rttiByFunc.get(va) ?? null) : null;
     const xRef = hasAnyXrefs ? (xrefByFunc.get(va) ?? null) : null;
@@ -1173,10 +1576,10 @@ export function buildSemanticNames(opts = {}) {
     const ownStrings = hasAnyStrings ? (stringsMap.get(va) ?? EMPTY_ARR) : EMPTY_ARR;
     const apiCalls = hasAnyApis ? (apisMap.get(va) ?? EMPTY_ARR) : EMPTY_ARR;
     const rmwInfo = hasAnyRmw ? (rmwByFunc.get(va) ?? null) : null;
-    const callerVas = hasAnyCallers ? callersByCallee.get(va) : undefined;
+    const callerOwnersHit = hasAnyCallers ? callerOwnersByCallee.get(va) : undefined;
     const cryptoHint = hasAnyCryptoHints ? (cryptoHintMap.get(va) ?? null) : null;
 
-    // Ultra-fast path for zero-evidence unclassified/low functions (common in stripped binaries).
+    // Ultra-fast path for zero-evidence unclassified/low functions.
     if (
       !ownerClass
       && (!treeNode || treeNode.source === 'unclassified')
@@ -1184,20 +1587,13 @@ export function buildSemanticNames(opts = {}) {
       && apiCalls.length === 0
       && !rmwInfo
       && !xRef
-      && !callerVas
+      && !callerOwnersHit
       && !cryptoHint
       && !uRef?.isShared
       && !rRef?.isShared
     ) {
       lowCount += 1;
-      byFunction.set(va, {
-        addr: va,
-        ownerClass: null,
-        folderPath,
-        slotIndex: null,
-        evidence: EMPTY_EVIDENCE,
-        naming: DEFAULT_LOW_NAMING,
-      });
+      byFunction._superSet(va, new SemanticCard(va, null, folderPath, null, EMPTY_EVIDENCE, DEFAULT_LOW_NAMING));
       return;
     }
 
@@ -1217,32 +1613,74 @@ export function buildSemanticNames(opts = {}) {
       && apiCalls.length === 0
       && !rmwInfo
       && !xRef
-      && !callerVas
+      && !callerOwnersHit
       && !cryptoHint
-      && !classStringPool.has(ownerClass)
     ) {
-      const ownerCrypto = getOwnerCrypto(ownerClass);
-      if (ownerCrypto.length === 0) {
-        mediumCount += 1;
-        let cachedNaming = ownerMediumNamingCache.get(ownerClass);
-        if (!cachedNaming) {
-          const subject = getOwnerSubject(ownerClass);
-          cachedNaming = Object.freeze({
-            labelJa: `${subject.ja}の処理`,
-            nameEn: `process${subject.en}`,
-            confidence: 'medium',
-            reasons: Object.freeze([`所属クラス: ${ownerClass}`]),
-          });
-          ownerMediumNamingCache.set(ownerClass, cachedNaming);
+      const pool = hasClassPools ? classStringPool.get(ownerClass) : undefined;
+      if (!pool || pool.list.length === 0) {
+        const ownerCrypto = getOwnerCrypto(ownerClass);
+        if (ownerCrypto.length === 0) {
+          mediumCount += 1;
+          byFunction._superSet(
+            va,
+            new SemanticCard(va, ownerClass, folderPath, slotIndex, EMPTY_EVIDENCE, getOwnerMediumNaming(ownerClass)),
+          );
+          return;
         }
-        byFunction.set(va, {
-          addr: va,
-          ownerClass,
-          folderPath,
-          slotIndex,
-          evidence: EMPTY_EVIDENCE,
-          naming: cachedNaming,
-        });
+      } else {
+        if (pool.siblingNaming === null) {
+          if (pool.top12 === null) {
+            pool.top12 = pool.list.length <= MAX_SIBLING_STRINGS
+              ? pool.list
+              : pool.list.slice(0, MAX_SIBLING_STRINGS);
+          }
+          const ownerCrypto = getOwnerCrypto(ownerClass);
+          const sibCrypto = extractCryptoTypes(null, ownerCrypto, EMPTY_ARR, pool.top12, EMPTY_ARR);
+          pool.siblingCrypto = sibCrypto;
+          const hasDirectSibCrypto = sibCrypto.length > 0;
+          const sibConf = hasDirectSibCrypto ? 'high' : 'medium';
+          pool.siblingConfidence = sibConf;
+          const sibActions = detectPurposes(
+            EMPTY_ARR,
+            pool.top12,
+            EMPTY_ARR,
+            sibCrypto,
+            false,
+            null,
+            !hasDirectSibCrypto,
+          );
+          const sibSubject = getOwnerSubject(ownerClass);
+          pool.siblingNaming = Object.freeze(formatNaming(
+            sibSubject,
+            sibActions,
+            sibConf,
+            ownerClass,
+            null,
+            EMPTY_ARR,
+            pool.top12,
+            EMPTY_ARR,
+            sibCrypto,
+            false,
+            null,
+            EMPTY_ARR,
+            false,
+            EMPTY_ARR,
+          ));
+          pool.siblingEvidence = Object.freeze({
+            ownStrings: EMPTY_ARR,
+            siblingStrings: pool.top12,
+            apiCalls: EMPTY_ARR,
+            cryptoTypes: sibCrypto,
+            writesGlobalSingleton: false,
+            callerOwners: EMPTY_ARR,
+          });
+        }
+        if (pool.siblingConfidence === 'high') highCount += 1;
+        else mediumCount += 1;
+        byFunction._superSet(
+          va,
+          new SemanticCard(va, ownerClass, folderPath, slotIndex, pool.siblingEvidence, pool.siblingNaming),
+        );
         return;
       }
     }
@@ -1252,36 +1690,71 @@ export function buildSemanticNames(opts = {}) {
       ? uRef.sharedOwners
       : (Array.isArray(rRef?.sharedOwners)
         ? rRef.sharedOwners
-        : (Array.isArray(xCxx?.sharedOwners) ? xCxx.sharedOwners : []));
+        : (Array.isArray(xCxx?.sharedOwners) ? xCxx.sharedOwners : EMPTY_ARR));
 
-    // Collect siblingStrings (excluding ownStrings).
-    const siblingStrings = [];
-    if (ownerClass) {
+    // Collect siblingStrings (excluding ownStrings) lazily without allocating unless non-empty.
+    let siblingStrings = EMPTY_ARR;
+    if (ownerClass && hasClassPools) {
       const pool = classStringPool.get(ownerClass);
       if (pool && pool.list.length > 0) {
-        const ownSet = ownStrings.length > 0 ? new Set(ownStrings) : null;
-        for (let i = 0; i < pool.list.length && siblingStrings.length < MAX_SIBLING_STRINGS; i += 1) {
-          const s = pool.list[i];
-          if (!ownSet || !ownSet.has(s)) siblingStrings.push(s);
+        const ownLen = ownStrings.length;
+        if (ownLen === 0) {
+          if (pool.top12 === null) {
+            pool.top12 = pool.list.length <= MAX_SIBLING_STRINGS
+              ? pool.list
+              : pool.list.slice(0, MAX_SIBLING_STRINGS);
+          }
+          siblingStrings = pool.top12;
+        } else {
+          let sibs = null;
+          if (ownLen === 1) {
+            const own0 = ownStrings[0];
+            for (let i = 0; i < pool.list.length; i += 1) {
+              const s = pool.list[i];
+              if (s !== own0) {
+                if (sibs === null) sibs = [s];
+                else {
+                  sibs.push(s);
+                  if (sibs.length >= MAX_SIBLING_STRINGS) break;
+                }
+              }
+            }
+          } else if (ownLen <= 4) {
+            for (let i = 0; i < pool.list.length; i += 1) {
+              const s = pool.list[i];
+              if (!ownStrings.includes(s)) {
+                if (sibs === null) sibs = [s];
+                else {
+                  sibs.push(s);
+                  if (sibs.length >= MAX_SIBLING_STRINGS) break;
+                }
+              }
+            }
+          } else {
+            const ownSet = new Set(ownStrings);
+            for (let i = 0; i < pool.list.length; i += 1) {
+              const s = pool.list[i];
+              if (!ownSet.has(s)) {
+                if (sibs === null) sibs = [s];
+                else {
+                  sibs.push(s);
+                  if (sibs.length >= MAX_SIBLING_STRINGS) break;
+                }
+              }
+            }
+          }
+          if (sibs !== null) siblingStrings = sibs;
         }
       }
     }
 
-    // Collect callerOwners from callgraph.
-    const callerOwners = [];
-    if (callerVas) {
-      const callerOwnerSet = new Set();
-      for (const cVa of callerVas) {
-        if (callerOwners.length >= MAX_CALLER_OWNERS) break;
-        const cOwner = resolveOwnerQuick(cVa);
-        if (cOwner) pushUniqueBounded(callerOwners, callerOwnerSet, cOwner, MAX_CALLER_OWNERS);
-      }
-    }
+    const callerOwners = callerOwnersHit ?? EMPTY_ARR;
 
-    // Extract cryptoTypes.
+    // Extract cryptoTypes (reuse per-class ownerCryptoCache).
+    const ownerCrypto = ownerClass ? getOwnerCrypto(ownerClass) : EMPTY_ARR;
     const cryptoTypes = (cryptoHint || ownStrings.length > 0 || siblingStrings.length > 0 || apiCalls.length > 0)
-      ? extractCryptoTypes(cryptoHint, ownerClass, ownStrings, siblingStrings, apiCalls)
-      : (ownerClass ? getOwnerCrypto(ownerClass).slice() : []);
+      ? extractCryptoTypes(cryptoHint, ownerCrypto, ownStrings, siblingStrings, apiCalls)
+      : (ownerCrypto.length > 0 ? ownerCrypto.slice() : EMPTY_ARR);
 
     // Determine writesGlobalSingleton.
     let writesGlobalSingleton = Boolean(rmwInfo && rmwInfo.count > 0);
@@ -1332,159 +1805,309 @@ export function buildSemanticNames(opts = {}) {
       lowCount += 1;
     }
 
-    const subject = ownerClass
-      ? getOwnerSubject(ownerClass)
-      : extractSubject(ownerClass, folderPath, ownStrings, apiCalls);
     const actions = confidence === 'low'
-      ? []
-      : detectPurposes({
+      ? EMPTY_ARR
+      : detectPurposes(
           ownStrings,
           siblingStrings,
           apiCalls,
           cryptoTypes,
           writesGlobalSingleton,
           rmwInfo,
-          useSiblingFallback: hasTier1Owner && !hasDirectEvidence,
-        });
+          hasTier1Owner && !hasDirectEvidence,
+        );
 
-    const naming = formatNaming({
-      subject,
-      actions,
-      confidence,
-      ownerClass,
-      folderPath,
-      ownStrings,
-      siblingStrings,
-      apiCalls,
-      cryptoTypes,
-      writesGlobalSingleton,
-      rmwInfo,
-      callerOwners,
-      isShared,
-      sharedOwners,
-    });
+    const hasNoEvidence = (
+      ownStrings.length === 0
+      && siblingStrings.length === 0
+      && apiCalls.length === 0
+      && cryptoTypes.length === 0
+      && !writesGlobalSingleton
+      && callerOwners.length === 0
+    );
 
-    byFunction.set(va, {
-      addr: va,
-      ownerClass,
-      folderPath,
-      slotIndex,
-      evidence: {
-        ownStrings: ownStrings === EMPTY_ARR ? [] : ownStrings,
+    let naming;
+    if (confidence === 'medium' && ownerClass && actions.length === 0 && hasNoEvidence) {
+      naming = getOwnerMediumNaming(ownerClass);
+    } else if (
+      confidence === 'low'
+      && hasNoEvidence
+      && !ownerClass
+      && (!isShared || sharedOwners.length === 0)
+      && (!folderPath || folderPath === 'Unclassified')
+    ) {
+      naming = DEFAULT_LOW_NAMING;
+    } else {
+      const subject = ownerClass
+        ? getOwnerSubject(ownerClass)
+        : extractSubject(ownerClass, folderPath, ownStrings, apiCalls);
+      naming = formatNaming(
+        subject,
+        actions,
+        confidence,
+        ownerClass,
+        folderPath,
+        ownStrings,
         siblingStrings,
-        apiCalls: apiCalls === EMPTY_ARR ? [] : apiCalls,
+        apiCalls,
         cryptoTypes,
         writesGlobalSingleton,
+        rmwInfo,
         callerOwners,
-      },
-      naming,
-    });
+        isShared,
+        sharedOwners,
+      );
+    }
+
+    const evidence = hasNoEvidence
+      ? EMPTY_EVIDENCE
+      : {
+          ownStrings: ownStrings === EMPTY_ARR ? EMPTY_ARR : ownStrings,
+          siblingStrings,
+          apiCalls: apiCalls === EMPTY_ARR ? EMPTY_ARR : apiCalls,
+          cryptoTypes,
+          writesGlobalSingleton,
+          callerOwners,
+        };
+
+    byFunction._superSet(va, new SemanticCard(va, ownerClass, folderPath, slotIndex, evidence, naming));
   };
 
-  // Fast single-pass over fnToFolderId when no auxiliary evidence maps exist.
-  const isPureRttiTreePass = fnToFolderId.size > 0
-    && !hasUnifiedMethods
-    && !hasAnyXrefs
-    && !hasAnyStrings
-    && !hasAnyApis
-    && !hasAnyRmw
-    && !hasAnyCallers
-    && !hasAnyCryptoHints;
-
-  if (isPureRttiTreePass) {
-    // 1) Attach RTTI-owned functions lazily (O(N) stats tally without allocating 50k SemanticCards upfront).
-    if (hasRttiByFunc && rttiByFunc.size <= maxFunctions) {
-      const folderPathByOwner = new Map();
-      const ownerIsCrypto = new Map();
-      let lazyRttiCount = 0;
-
-      const classifyPrimary = (va, ownerClass) => {
-        if (typeof ownerClass === 'string' && ownerClass.length > 0) {
-          let isCrypto = ownerIsCrypto.get(ownerClass);
-          if (isCrypto === undefined) {
-            isCrypto = CRYPTO_PREFILTER_RE.test(ownerClass) && getOwnerCrypto(ownerClass).length > 0;
-            ownerIsCrypto.set(ownerClass, isCrypto);
-          }
-          if (!isCrypto) {
-            mediumCount += 1;
-            lazyRttiCount += 1;
-            return;
-          }
-        }
-        scoreFunction(va);
-      };
-      if (typeof rttiByFunc._forEachPrimary === 'function') {
-        rttiByFunc._forEachPrimary(classifyPrimary);
-      } else {
-        for (const [va, rRef] of rttiByFunc.entries()) {
-          classifyPrimary(va, rRef?.primaryOwner ?? null);
-        }
-      }
-
-      if (lazyRttiCount > 0) {
-        const buildLazyRttiCard = (va, rRef) => {
-          const ownerClass = rRef.primaryOwner;
-          let cachedNaming = ownerMediumNamingCache.get(ownerClass);
-          if (!cachedNaming) {
-            const subject = getOwnerSubject(ownerClass);
-            cachedNaming = Object.freeze({
-              labelJa: `${subject.ja}の処理`,
-              nameEn: `process${subject.en}`,
-              confidence: 'medium',
-              reasons: Object.freeze([`所属クラス: ${ownerClass}`]),
-            });
-            ownerMediumNamingCache.set(ownerClass, cachedNaming);
-          }
-          let folderPath = folderPathByOwner.get(ownerClass);
-          if (folderPath === undefined) {
-            const fid = fnToFolderId.get(va) ?? null;
-            folderPath = fid ? (treeNodes?.get(fid)?.fullPath ?? null) : null;
-            folderPathByOwner.set(ownerClass, folderPath);
-          }
-          const slotIndex = (typeof rRef.slotIndex === 'number' && Number.isInteger(rRef.slotIndex))
-            ? rRef.slotIndex
-            : null;
-          return new SemanticCard(va, ownerClass, folderPath, slotIndex, EMPTY_EVIDENCE, cachedNaming);
-        };
-        byFunction._attachLazyRtti(rttiByFunc, buildLazyRttiCard, lazyRttiCount);
-      }
-    } else if (hasRttiByFunc) {
-      for (const va of rttiByFunc.keys()) scoreFunction(va);
+  // --- Layer 1 (eager super Map): Direct evidence & non-trivial Tier 2/3 nodes ---
+  if (hasAnyRmw) {
+    for (const va of rmwByFunc.keys()) {
+      scoreFunction(va, true);
     }
-    // 2) Attach sorted Unclassified functions lazily in O(1) (zero Map inserts/allocs for 100k+ unclassified functions).
-    const unclassNode = treeNodes ? treeNodes.get('Unclassified') : null;
-    if (unclassNode && Array.isArray(unclassNode.functionAddrs) && unclassNode.functionAddrs.length > 0) {
-      const addrs = unclassNode.functionAddrs;
-      const avail = maxFunctions - byFunction.size;
-      if (avail > 0) {
-        const attached = addrs.length <= avail ? addrs : addrs.slice(0, avail);
-        const actualCount = byFunction._attachUnclassified(attached);
-        lowCount += actualCount;
+  }
+  if (hasAnyStrings) {
+    if (byFunction._superSize === 0) {
+      for (const va of stringsMap.keys()) scoreFunction(va, true);
+    } else {
+      for (const va of stringsMap.keys()) {
+        if (!MAP_PROTO_HAS.call(byFunction, va)) scoreFunction(va, true);
       }
     }
-    // 3) Cover any remaining tree entries (e.g. Shared/Role/ObjC/Swift).
-    if (byFunction.size < fnToFolderId.size && byFunction.size < maxFunctions) {
-      for (const va of fnToFolderId.keys()) {
-        if (byFunction.size >= maxFunctions) break;
-        if (!byFunction.has(va)) scoreFunction(va);
+  }
+  if (hasAnyApis) {
+    if (byFunction._superSize === 0) {
+      for (const va of apisMap.keys()) scoreFunction(va, true);
+    } else {
+      for (const va of apisMap.keys()) {
+        if (!MAP_PROTO_HAS.call(byFunction, va)) scoreFunction(va, true);
+      }
+    }
+  }
+  if (hasAnyCryptoHints) {
+    for (const va of cryptoHintMap.keys()) {
+      if (!MAP_PROTO_HAS.call(byFunction, va)) scoreFunction(va, true);
+    }
+  }
+  if (hasAnyXrefs) {
+    for (const va of xrefByFunc.keys()) {
+      if (!MAP_PROTO_HAS.call(byFunction, va)) scoreFunction(va, true);
+    }
+  }
+  if (hasAnyCallers) {
+    for (const va of callerOwnersByCallee.keys()) {
+      if (!MAP_PROTO_HAS.call(byFunction, va)) scoreFunction(va, true);
+    }
+  }
+  if (treeNodes !== null) {
+    for (const node of treeNodes.values()) {
+      if (!node || node.id === 'root' || node.id === 'Unclassified' || node.source === 'unclassified') continue;
+      if (node.source === 'cxx-rtti' || node.source === 'objc' || node.source === 'swift') continue;
+      const addrs = node.functionAddrs;
+      if (!Array.isArray(addrs) || addrs.length === 0) continue;
+      for (let i = 0; i < addrs.length && byFunction._superSize < maxFunctions; i += 1) {
+        const va = addrs[i];
+        if (!byFunction._superHas(va)) scoreFunction(va, true);
       }
     }
   }
 
+  // --- Layer 2 (_attachLazyTier1): Pure Tier 1 class-owned methods ---
+  const tier1Source = hasUnifiedMethods ? unifiedMethods : (hasRttiByFunc ? rttiByFunc : null);
+  if (tier1Source !== null && byFunction._superSize + tier1Source.size <= maxFunctions) {
+    const ownerIsCrypto = new Map();
+    const hasInitialSuper = byFunction._superSize > 0;
+    let lazyTier1Count = 0;
+
+    const classifyTier1 = (va, ownerClass, isShared) => {
+      if (hasInitialSuper && byFunction._superHas(va)) return;
+      if (
+        !isShared
+        && typeof ownerClass === 'string'
+        && ownerClass.length > 0
+        && (!hasClassPools || !classStringPool.has(ownerClass))
+      ) {
+        let isCrypto = ownerIsCrypto.get(ownerClass);
+        if (isCrypto === undefined) {
+          isCrypto = CRYPTO_PREFILTER_RE.test(ownerClass) && getOwnerCrypto(ownerClass).length > 0;
+          ownerIsCrypto.set(ownerClass, isCrypto);
+        }
+        if (!isCrypto) {
+          mediumCount += 1;
+          lazyTier1Count += 1;
+          return;
+        }
+      }
+      scoreFunction(va, true);
+    };
+
+    if (hasUnifiedMethods && typeof tier1Source._forEachUnified === 'function') {
+      tier1Source._forEachUnified((va, _lang, className, _methodName, isShared) => {
+        classifyTier1(va, className ?? null, Boolean(isShared));
+      });
+    } else if (!hasUnifiedMethods && typeof tier1Source._forEachPrimary === 'function') {
+      tier1Source._forEachPrimary((va, primaryOwner, isShared) => {
+        classifyTier1(va, primaryOwner, Boolean(isShared));
+      });
+    } else if (hasUnifiedMethods) {
+      for (const [va, uRef] of tier1Source.entries()) {
+        classifyTier1(va, uRef?.className ?? null, Boolean(uRef?.isShared));
+      }
+    } else {
+      for (const [va, rRef] of tier1Source.entries()) {
+        classifyTier1(va, rRef?.primaryOwner ?? null, Boolean(rRef?.isShared));
+      }
+    }
+
+    if (lazyTier1Count > 0) {
+      const cardBuilder = createLazyTier1CardBuilder(
+        hasUnifiedMethods,
+        ownerMediumNamingCache,
+        fnToFolderId,
+        treeNodes,
+        EMPTY_EVIDENCE,
+        (hasUnifiedMethods && hasRttiByFunc) ? rttiByFunc : null,
+      );
+      byFunction._attachLazyTier1(tier1Source, cardBuilder, lazyTier1Count);
+    }
+
+    const rttiFullyCoveredByUnified = Boolean(
+      hasUnifiedMethods
+      && hasRttiByFunc
+      && unifiedMethods._backing === rttiByFunc
+      && unifiedMethods._deleted === null
+      && unifiedMethods._initialBackingCount === rttiByFunc.size,
+    );
+    if (hasUnifiedMethods && hasRttiByFunc && !rttiFullyCoveredByUnified && byFunction.size < maxFunctions) {
+      const t1Has = makeTier1HasFn(byFunction._tier1Source);
+      let currentSize = byFunction.size;
+      if (typeof rttiByFunc._forEachPrimary === 'function') {
+        rttiByFunc._forEachPrimary((va) => {
+          if (currentSize >= maxFunctions) return;
+          if ((t1Has !== null && t1Has(va)) || byFunction._superHas(va)) return;
+          scoreFunction(va, true);
+          currentSize = byFunction.size;
+        });
+      } else {
+        for (const va of rttiByFunc.keys()) {
+          if (currentSize >= maxFunctions) break;
+          if ((t1Has !== null && t1Has(va)) || byFunction._superHas(va)) continue;
+          scoreFunction(va, true);
+          currentSize = byFunction.size;
+        }
+      }
+    }
+  } else {
+    if (hasUnifiedMethods) {
+      for (const va of unifiedMethods.keys()) {
+        if (!byFunction._superHas(va)) scoreFunction(va, true);
+      }
+    }
+    if (hasRttiByFunc) {
+      for (const va of rttiByFunc.keys()) {
+        if (!byFunction._superHas(va)) scoreFunction(va, true);
+      }
+    }
+  }
+
+  // --- Layer 3 (_attachUnclassified): Pure unclassified functions ---
+  const unclassNode = treeNodes ? treeNodes.get('Unclassified') : null;
+  if (unclassNode && Array.isArray(unclassNode.functionAddrs) && unclassNode.functionAddrs.length > 0) {
+    const avail = maxFunctions - byFunction.size;
+    if (avail > 0) {
+      const actualCount = byFunction._attachUnclassified(unclassNode.functionAddrs, avail);
+      lowCount += actualCount;
+    }
+  }
+
+  // --- Tail coverage: remaining virtualTree entries & disjoint o.functions ---
+  const t1HasTail = makeTier1HasFn(byFunction._tier1Source);
+  if (byFunction.size < fnToFolderId.size && byFunction.size < maxFunctions) {
+    let currentSize = byFunction.size;
+    for (const va of fnToFolderId.keys()) {
+      if (currentSize >= maxFunctions) break;
+      if (byFunction._superHas(va)) continue;
+      if (t1HasTail !== null && t1HasTail(va)) continue;
+      if (byFunction._unclassifiedAddrs !== null && binarySearchBigInt(byFunction._unclassifiedAddrs, va)) continue;
+      scoreFunction(va, true);
+      currentSize = byFunction.size;
+    }
+  }
+
   if (hasRmwInput) {
-    for (let i = 0; i < intervals.length; i += 1) scoreFunction(intervals[i].start);
+    // intervals is sorted ascending: check sorted _unclassifiedAddrs first via O(1) two-pointer.
+    const uAddrs = byFunction._unclassifiedAddrs;
+    const uLen = uAddrs ? uAddrs.length : 0;
+    let uIdx = 0;
+    let currentSize = byFunction.size;
+    let hasSuper = byFunction._superSize > 0;
+    for (let i = 0; i < intervals.length && currentSize < maxFunctions; i += 1) {
+      const va = intervals[i].start;
+      if (uLen > 0) {
+        while (uIdx < uLen && uAddrs[uIdx] < va) uIdx += 1;
+        if (uIdx < uLen && uAddrs[uIdx] === va) continue;
+      }
+      if (hasSuper && byFunction._superHas(va)) continue;
+      if (t1HasTail !== null && t1HasTail(va)) continue;
+      scoreFunction(va, true);
+      currentSize = byFunction.size;
+      hasSuper = true;
+    }
   } else if (o.functions) {
+    const uAddrs = byFunction._unclassifiedAddrs;
+    const uLen = uAddrs ? uAddrs.length : 0;
     const scoreFnList = (list) => {
       if (!list || typeof list.length !== 'number') return;
-      for (let i = 0; i < list.length && byFunction.size < maxFunctions; i += 1) {
+      let uIdx = 0;
+      let prevVa = -1n;
+      let isAsc = true;
+      let currentSize = byFunction.size;
+      let hasSuper = byFunction._superSize > 0;
+      for (let i = 0; i < list.length && currentSize < maxFunctions; i += 1) {
         const item = list[i];
+        let va;
         if (typeof item === 'bigint') {
-          if (item >= 0n) scoreFunction(item);
+          va = item >= 0n ? item : null;
         } else if (item != null && typeof item === 'object') {
-          scoreFunction(toBigIntOrNull(item.start ?? item.va ?? item.addr ?? item.address));
+          va = typeof item.start === 'bigint'
+            ? (item.start >= 0n ? item.start : null)
+            : toBigIntOrNull(item.start ?? item.va ?? item.addr ?? item.address);
         } else {
-          scoreFunction(toBigIntOrNull(item));
+          va = toBigIntOrNull(item);
         }
+        if (va == null) continue;
+        if (uLen > 0) {
+          if (isAsc) {
+            if (va < prevVa) {
+              isAsc = false;
+              if (binarySearchBigInt(uAddrs, va)) continue;
+            } else {
+              prevVa = va;
+              while (uIdx < uLen && uAddrs[uIdx] < va) uIdx += 1;
+              if (uIdx < uLen && uAddrs[uIdx] === va) continue;
+            }
+          } else if (binarySearchBigInt(uAddrs, va)) {
+            continue;
+          }
+        }
+        if (hasSuper && byFunction._superHas(va)) continue;
+        if (t1HasTail !== null && t1HasTail(va)) continue;
+        scoreFunction(va, true);
+        currentSize = byFunction.size;
+        hasSuper = true;
       }
     };
     if (Array.isArray(o.functions) || o.functions instanceof BigUint64Array || o.functions instanceof BigInt64Array) {
@@ -1503,18 +2126,6 @@ export function buildSemanticNames(opts = {}) {
       }
     }
   }
-  if (!isPureRttiTreePass) {
-    for (const va of unifiedMethods.keys()) scoreFunction(va);
-    for (const va of rttiByFunc.keys()) scoreFunction(va);
-    for (const va of fnToFolderId.keys()) scoreFunction(va);
-  } else if (hasRttiByFunc && rttiByFunc.size > byFunction.size) {
-    for (const va of rttiByFunc.keys()) scoreFunction(va);
-  }
-  for (const va of xrefByFunc.keys()) scoreFunction(va);
-  for (const va of stringsMap.keys()) scoreFunction(va);
-  for (const va of apisMap.keys()) scoreFunction(va);
-  for (const va of cryptoHintMap.keys()) scoreFunction(va);
-  for (const va of rmwByFunc.keys()) scoreFunction(va);
 
   return {
     byFunction,
