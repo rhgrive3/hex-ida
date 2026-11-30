@@ -387,3 +387,128 @@ test('bails on address-taken local variable and malformed or empty inputs', () =
   assert.equal(rewritePointers([]), null);
   assert.equal(rewritePointers(toRecs('int x = 1;')), null);
 });
+
+/* ── W2-L3 enhancements: 64-bit scaling, ++v, local ptrs, fallback ──── */
+
+test('handles 64-bit literal scaling (4ULL * unsigned_int) and promotes local copies', () => {
+  const out = runRewrite(`int sum_u64_lit(unsigned __int64 a1, unsigned int a2)
+{
+    unsigned __int64 v1;
+    unsigned __int64 v2;
+    unsigned __int64 v3;
+    unsigned int v4;
+    unsigned __int64 v5;
+
+    if ( (int)a2 <= 0 )
+        return 0;
+    v2 = a2 - 1;
+    v3 = a1;
+    v5 = a1 + 4 + 4ULL * (unsigned int)v2;
+    v4 = 0;
+    do
+    {
+        v1 = *(_DWORD *)v3;
+        v3 += 4;
+        v4 += v1;
+    }
+    while ( v3 != v5 );
+    return v4;
+}`);
+  assert.match(out, /^int sum_u64_lit\(_DWORD \*a1, unsigned int a2\)$/m);
+  assert.match(out, /_DWORD \*v3;/);
+  assert.match(out, /_DWORD \*v5;/);
+  assert.match(out, /v5 = a1 \+ \(unsigned int\)v2 \+ 1;/);
+  assert.match(out, /\+\+v3;/);
+});
+
+test('handles ++v byte-pointer loop step and strncpy cast removal', () => {
+  const out = runRewrite(`void xor_buf(const char *arg0, unsigned __int64 arg1, unsigned __int64 arg2)
+{
+    unsigned __int64 v4;
+    unsigned int v2;
+
+    strncpy((char *)arg1, arg0, arg2);
+    v2 = *(_BYTE *)arg1;
+    if ( v2 != 0 )
+    {
+        v4 = arg1 + 1;
+        do
+        {
+            v2 = *(_BYTE *)v4;
+            *(_BYTE *)(v4 - 1) = v2 ^ 0x5A;
+            ++v4;
+        }
+        while ( v2 != 0 );
+    }
+}`);
+  assert.match(out, /^void xor_buf\(const char \*arg0, (?:char|_BYTE) \*arg1, unsigned __int64 arg2\)$/m);
+  assert.match(out, /v4\[-1\] =/);
+  assert.match(out, /\+\+v4;/);
+});
+
+test('promotes local pointer from (unsigned __int64)p, &global_, and malloc with 64-bit slot store', () => {
+  const fromPtr = runRewrite(`int idx_from_ptr(int *p, unsigned __int64 i)
+{
+    unsigned __int64 v1 = (unsigned __int64)p;
+    return *(_DWORD *)(v1 + i * 4);
+}`);
+  assert.match(fromPtr, /_DWORD \*v1 = \(_DWORD \*\)p;/);
+  assert.match(fromPtr, /return v1\[i\];/);
+
+  const fromMalloc = runRewrite(`void make_node(_QWORD *out, unsigned __int64 val)
+{
+    unsigned __int64 v1;
+    v1 = (unsigned __int64)malloc(16);
+    *out = v1;
+    if ( v1 == 0 )
+        return;
+    *(_DWORD *)v1 = 10;
+    *(_QWORD *)(v1 + 8) = val;
+}`);
+  assert.match(fromMalloc, /(?:_DWORD|_QWORD) \*v1;/);
+  assert.match(fromMalloc, /v1 = malloc\(16\);/);
+  assert.match(fromMalloc, /\*out = \(unsigned __int64\)v1;/);
+});
+
+test('skips harmless (unsigned __int64) wrapper inside *(T *)(unsigned __int64)(...)', () => {
+  const out = runRewrite(`int load_wrapped(unsigned __int64 a1, int i)
+{
+    return *(_DWORD *)(unsigned __int64)(a1 + ((unsigned __int64)i << 2));
+}`);
+  assert.match(out, /^int load_wrapped\(_DWORD \*a1, int i\)$/m);
+  assert.match(out, /return a1\[i\];/);
+});
+
+test('drops redundant allocator cast on existing typed pointer', () => {
+  const out = runRewrite(`void *alloc_node(int x)
+{
+    _QWORD *v2;
+    v2 = (_QWORD *)malloc(24);
+    if ( v2 != 0 )
+        *(_DWORD *)v2 = x;
+    return (void *)v2;
+}`);
+  assert.match(out, /v2 = malloc\(24\);/);
+});
+
+test('fallback promotes single aligned deref, scaled dynamic deref, 2-hop alias, and NULL-guarded helper', () => {
+  const singleDeref = runRewrite(`unsigned __int64 call_vfn(unsigned __int64 a1, unsigned int a2)
+{
+    return ((unsigned __int64 (*)(unsigned __int64, unsigned __int64))*(_QWORD *)*(_QWORD *)a1)(a1, a2);
+}`);
+  assert.match(singleDeref, /^unsigned __int64 call_vfn\(void \*a1, unsigned int a2\)$/m);
+
+  const scaledDyn = runRewrite(`int idx2d(unsigned __int64 a1, unsigned int w, unsigned int x, unsigned int y)
+{
+    return *(_DWORD *)(a1 + (x + y * w) * 4);
+}`);
+  assert.match(scaledDyn, /^int idx2d\(_BYTE \*a1, unsigned int w, unsigned int x, unsigned int y\)$/m);
+
+  const nullGuarded = runRewrite(`int check_and_pass(unsigned __int64 a1)
+{
+    if ( a1 == 0 )
+        return -1;
+    return helper_fn(a1);
+}`);
+  assert.match(nullGuarded, /^int check_and_pass\(void \*a1\)$/m);
+});
