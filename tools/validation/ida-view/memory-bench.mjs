@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 // Measure per-function IDA-style Clean View memory footprint against a baseline checkout (iPad memory budget).
+// Each checkout (base / current) and optimization level (O2 / O0) runs in its own isolated Node child process
+// with --expose-gc and streaming per-file dump loading/release so Peak RSS / Peak HeapUsed reflect true
+// single-process footprint without cross-checkout or all-files-in-memory inflation.
 // Usage:
 //   node tools/validation/ida-view/memory-bench.mjs --dumps <dumpdir> [--base <dir>] [--current <dir>]
 //     [--opts O2,O0] [--top 10] [--warmup 1] [--warmup-fns 10]
@@ -210,6 +213,10 @@ export function formatMemoryMarkdown(report) {
   lines.push(`- Current checkout: \`${report.currentDir}\``);
   lines.push(`- Dumps directory: \`${report.dumpsDir}\``);
   if (report.filter) lines.push(`- Filter: \`${report.filter}\``);
+  if (report.isolated) {
+    const releaseNote = report.streamingRelease ? ', streaming 1 dump file at a time with file-boundary GC' : '';
+    lines.push(`- Process isolation: separate Node child processes per checkout & opt${releaseNote}`);
+  }
   if (Number.isFinite(report.warmup) && report.warmup > 0) {
     const wf = Number.isFinite(report.warmupFns) ? report.warmupFns : DEFAULT_WARMUP_FNS;
     lines.push(`- V8 JIT warm-up: ${report.warmup} round(s) x first ${wf} functions (per checkout)`);
@@ -347,15 +354,15 @@ async function measureSingleCheckout(
   const { stringLookup } = await import(stringLitUrl);
 
   const files = listDumpFiles(dumpsDir, opt, filter, maxFiles);
-  const loaded = [];
-  for (const file of files) {
+  const readDump = (file) => {
     try {
       const data = JSON.parse(fs.readFileSync(path.join(dumpsDir, file), 'utf8'), revive);
-      if (data && Array.isArray(data.functions)) loaded.push({ file, data });
+      if (data && Array.isArray(data.functions)) return data;
     } catch (err) {
       process.stderr.write(`memory-bench: skipping unreadable dump ${file}: ${err.message}\n`);
     }
-  }
+    return null;
+  };
 
   const runOne = (d, fn) => {
     const stringAt = stringLookup(new Map(Object.entries(fn.strings || {}).map(([k, v]) => [BigInt(k), v])));
@@ -372,10 +379,12 @@ async function measureSingleCheckout(
 
   const targetWarmFns = Math.max(0, Number.isFinite(warmupFns) ? warmupFns : DEFAULT_WARMUP_FNS);
   let warmedFunctions = 0;
-  if (warmupRounds > 0 && targetWarmFns > 0 && loaded.length > 0) {
+  if (warmupRounds > 0 && targetWarmFns > 0 && files.length > 0) {
     for (let r = 0; r < warmupRounds; r++) {
       let roundCount = 0;
-      for (const { data } of loaded) {
+      for (const file of files) {
+        let data = readDump(file);
+        if (!data) continue;
         for (const fn of data.functions) {
           if (!fn.lines) continue;
           runOne(data, fn);
@@ -383,20 +392,28 @@ async function measureSingleCheckout(
           warmedFunctions++;
           if (roundCount >= targetWarmFns) break;
         }
+        data = null;
         if (roundCount >= targetWarmFns) break;
       }
     }
   }
 
-  if (typeof globalThis.gc === 'function') {
+  const gcExposed = typeof globalThis.gc === 'function';
+  let gcCollections = 0;
+  if (gcExposed) {
     globalThis.gc();
+    gcCollections++;
   }
   const baseMem = process.memoryUsage();
   let peakRssBytes = baseMem.rss;
   let peakHeapUsedBytes = baseMem.heapUsed;
 
   const records = [];
-  for (const { file, data } of loaded) {
+  let fileCount = 0;
+  for (const file of files) {
+    let data = readDump(file);
+    if (!data) continue;
+    fileCount++;
     for (const fn of data.functions) {
       if (!fn.lines) continue;
       const m0 = process.memoryUsage();
@@ -427,14 +444,24 @@ async function measureSingleCheckout(
         heapUsedBytes: m1.heapUsed,
       });
     }
+    // Release parsed dump at file boundary so multi-file benchmark does not retain all dumps in heap.
+    data = null;
+    if (gcExposed) {
+      globalThis.gc();
+      gcCollections++;
+    }
   }
 
   return {
     opt,
     checkoutDir,
-    fileCount: loaded.length,
+    pid: process.pid,
+    isolated: true,
+    streamingRelease: true,
+    fileCount,
     warmedFunctions,
-    gcExposed: typeof globalThis.gc === 'function',
+    gcExposed,
+    gcCollections,
     processStats: {
       baselineRssBytes: baseMem.rss,
       baselineHeapUsedBytes: baseMem.heapUsed,
@@ -509,9 +536,23 @@ export async function runMemoryBench(options) {
     results.push({
       opt,
       fileCount: curRun.fileCount,
+      basePid: baseRun.pid,
+      currentPid: curRun.pid,
+      isolated: Boolean(
+        baseRun.isolated &&
+        curRun.isolated &&
+        baseRun.pid !== curRun.pid &&
+        baseRun.pid !== process.pid &&
+        curRun.pid !== process.pid,
+      ),
+      streamingRelease: Boolean(baseRun.streamingRelease && curRun.streamingRelease),
       baseWarmupCount: baseRun.warmedFunctions,
       currentWarmupCount: curRun.warmedFunctions,
       gcExposed: Boolean(baseRun.gcExposed && curRun.gcExposed),
+      gcCollections: {
+        base: baseRun.gcCollections || 0,
+        current: curRun.gcCollections || 0,
+      },
       base: baseSummary,
       current: curSummary,
       evaluation,
@@ -522,6 +563,9 @@ export async function runMemoryBench(options) {
   const pass = results.length > 0 && results.every((r) => r.evaluation.pass);
   return {
     pass,
+    isolated: results.length > 0 && results.every((r) => r.isolated),
+    streamingRelease: results.length > 0 && results.every((r) => r.streamingRelease),
+    parentPid: process.pid,
     budgets,
     warmup,
     warmupFns,
