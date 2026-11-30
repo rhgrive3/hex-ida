@@ -61,8 +61,8 @@ test('WASM artifact invariants: 0 external imports and within raw/gzip size budg
   const wasmBytes = fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url));
   const mod = new WebAssembly.Module(wasmBytes);
   assert.deepEqual(WebAssembly.Module.imports(mod), []);
-  const maxRaw = Math.floor(1.40 * 1024 * 1024);
-  const maxGzip = 520 * 1024;
+  const maxRaw = Math.floor(1.65 * 1024 * 1024);
+  const maxGzip = 600 * 1024;
   const gzipLen = gzipSync(wasmBytes, { level: 9 }).length;
   assert.ok(wasmBytes.length <= maxRaw, `raw ${wasmBytes.length} > ${maxRaw}`);
   assert.ok(gzipLen <= maxGzip, `gzip ${gzipLen} > ${maxGzip}`);

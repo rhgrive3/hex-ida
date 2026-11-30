@@ -29,6 +29,7 @@ import {
   HEX_IDA_EXPR_HAS_INDIRECT_CALL,
   HEX_IDA_EXPR_IS_PURE,
   HEX_IDA_EXPR_IS_PTR_NARROW_GUARD,
+  HEX_IDA_EXPR_READS_MEMORY,
   magicDivisorWasm,
   matchMagicDivisionWasm,
   classifyExprWasm,
@@ -36,6 +37,13 @@ import {
   replaceIdentsWasm,
   dropRedundantParensWasm,
   simplifyNegationsWasm,
+  sameTypeWasm,
+  parseAssignWasm,
+  bareCallWasm,
+  maskWasm,
+  unmaskWasm,
+  foldConstTernariesWasm,
+  simplifyStatementWasm,
 } from './ida-passes-wasm-bridge.js';
 import { promoteStackSlots, dropStackProtector } from './ida-frame.js';
 import { splitWebs } from './ida-webs.js';
@@ -159,6 +167,8 @@ function lineText(item) {
 
 /** Masks string/char literals and comments so rewrites never touch them. */
 function mask(text) {
+  const wm = maskWasm(text);
+  if (wm !== null) return wm;
   if (!text.includes('"') && !text.includes("'") && !text.includes('//') && !text.includes('/*')) {
     return { code: text.trim(), lits: [], cmt: '' };
   }
@@ -193,6 +203,8 @@ function mask(text) {
 
 function unmask(code, lits) {
   if (!code.includes('__hexlit')) return code;
+  const wu = unmaskWasm(code, lits);
+  if (wu !== null) return wu;
   return code.replace(/__hexlit(\d+)__/g, (_, n) => lits?.[Number(n)] ?? '');
 }
 
@@ -490,6 +502,8 @@ function normType(type) {
 }
 
 function sameType(a, b) {
+  const ws = sameTypeWasm(a, b);
+  if (ws !== null) return ws;
   const x = normType(a);
   const y = normType(b);
   if (x === y) return true;
@@ -502,6 +516,8 @@ function sameType(a, b) {
 
 function parseAssign(code) {
   if (!code.endsWith(';') || !code.includes('=')) return null;
+  const wp = parseAssignWasm(code);
+  if (wp !== undefined) return wp;
   const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
   if (!m || m[2].includes(';')) return null;
   return { lhs: m[1], rhs: m[2].trim() };
@@ -573,6 +589,8 @@ function isPureExpr(e) {
 
 /** Strips leading whole-expression casts: `(T)(U)f(x)` -> `f(x)` when the rest is a call. */
 function bareCall(e) {
+  const wb = bareCallWasm(e);
+  if (wb !== undefined) return wb;
   let s = e.trim();
   for (let guard = 0; guard < 8 && s.startsWith('('); guard++) {
     const close = matchParen(s, 0);
@@ -939,6 +957,8 @@ function simplifyNegations(code, isFloatName) {
 /** `(10 != 0 ? a : b)` -> `a`: the condition is a literal compared with 0. */
 function foldConstantTernaries(code) {
   if (!code.includes('?')) return code;
+  const wf = foldConstTernariesWasm(code);
+  if (wf !== null) return wf;
   let s = code;
   for (let guard = 0; guard < 16; guard++) {
     let hit = false;
@@ -1164,6 +1184,8 @@ function simplifyExpr(code, ctx) {
 
 /** Statement-level cosmetics that need declared types. */
 function simplifyStatement(code, ctx) {
+  const ws = simplifyStatementWasm(code, ctx);
+  if (ws !== null) return ws;
   let s = code;
   const asg = parseAssign(s);
   if (asg && ctx.types.has(asg.lhs)) {
@@ -2583,7 +2605,11 @@ function idaStyleCore(lines, options) {
     if (isPureExpr(stmtCode) && isGlobalOnlyRead(rhs) && isStackBufStoreOnly(stmtCode)) return false;
     return true;
   };
-  const readsMemory = (e) => /(?:^|\breturn\s+|[({[+\-*&|^~=,!?:]\s*)\*\s*[A-Za-z_(]|\*\s*\(|\[|->/.test(e) || /\bglobal_[0-9A-Fa-f]+\b/.test(e.replace(/&\s*\(*\s*global_[0-9A-Fa-f]+\b/g, ''));
+  const readsMemory = (e) => {
+    const w = classifyExprWasm(e, HEX_IDA_EXPR_READS_MEMORY);
+    if (w !== null) return (w & HEX_IDA_EXPR_READS_MEMORY) !== 0;
+    return /(?:^|\breturn\s+|[({[+\-*&|^~=,!?:]\s*)\*\s*[A-Za-z_(]|\*\s*\(|\[|->/.test(e) || /\bglobal_[0-9A-Fa-f]+\b/.test(e.replace(/&\s*\(*\s*global_[0-9A-Fa-f]+\b/g, ''));
+  };
 
   // 4. parameter register copies
   const mergeParameterCopies = () => {
