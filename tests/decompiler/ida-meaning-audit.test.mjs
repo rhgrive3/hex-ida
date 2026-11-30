@@ -1058,3 +1058,226 @@ test('W2-L8-5: declaration+assignment folding never hoists initializer over inte
   assert.ok(mutatePos >= 0, 'expected mutate_global() call');
   assert.ok(readPos > mutatePos, 'expected mutate_global() to remain before read_global()');
 });
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 12. Wave 2 Real-Bug Regressions — Float->Uint Saturation & Pointer Collisions
+ *     (he-099 / he-133, he-089 / he-143)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W3-REG-1: ARM64 negative float->uint saturation keeps signed cast on ceil/floor (he-099/he-133)', () => {
+  const src = `uint64 w3_reg_ceil_floor(double d0, double d1)
+{
+    uint32_t x8 = (uint32_t)(int64_t)ceil(d0);
+    uint32_t x9 = (uint32_t)(int64_t)floor(d1);
+    return (uint64)x8 + (uint64)x9;
+}`;
+  const out = run(src);
+  // On ARM64, collapsing `(uint32_t)(int64_t)ceil(d0)` to `(unsigned int)ceil(d0)` emits
+  // `fcvtzu`, which saturates negative values to 0 instead of truncating the signed bit pattern.
+  assert.doesNotMatch(out, /\(unsigned int\)\s*ceil\s*\(/);
+  assert.doesNotMatch(out, /\(unsigned int\)\s*floor\s*\(/);
+  assert.match(out, /\(\s*(?:__int64|int64_t|long long)\s*\)\s*ceil\s*\(\s*d0\s*\)/);
+  assert.match(out, /\(\s*(?:__int64|int64_t|long long)\s*\)\s*floor\s*\(\s*d1\s*\)/);
+});
+
+test('W3-REG-2: ARM64 negative float->uint saturation keeps signed cast on double variable (he-099/he-133)', () => {
+  const src = `uint32_t w3_reg_double_to_u32(double d0)
+{
+    return (uint32_t)(int64_t)d0 + 1;
+}`;
+  const out = run(src);
+  // Must NOT collapse `(uint32_t)(int64_t)d0` to `(unsigned int)d0`.
+  assert.doesNotMatch(out, /\(unsigned int\)\s*d0\b/);
+  assert.match(out, /\(\s*(?:__int64|int64_t|long long)\s*\)\s*d0\b/);
+});
+
+test('W3-REG-3: variable used as array subscript v2[a2] is not promoted to pointer (he-089/he-143)', () => {
+  const src = `uint32_t w3_reg_arr_subscript_ptr(uint64 a1, uint64 a2)
+{
+    uint8_t *v2 = (uint8_t *)a1;
+    uint32_t x8 = *(uint32_t *)a2;
+    return v2[a2] + x8;
+}`;
+  const out = run(src);
+  // C forbids `arr[ptr]`; a2 used inside `v2[a2]` must stay an integer type, not a pointer.
+  assert.doesNotMatch(out, /\b(?:void|_BYTE|_DWORD|_QWORD|char|unsigned __int8|unsigned int|int|unsigned __int64)\s*\*\s*a2\b/);
+  assert.match(out, /\[a2\]/);
+});
+
+test('W3-REG-4: variable passed to memcpy and used in array subscript v2[a2] stays integer (he-089/he-143)', () => {
+  const src = `uint8_t w3_reg_arr_subscript_memcpy(uint64 a1, uint64 a2, uint64 a3)
+{
+    uint8_t *v2 = (uint8_t *)a1;
+    memcpy((void *)a2, (void *)a3, 8);
+    return v2[a2];
+}`;
+  const out = run(src);
+  // Even with a memcpy call site, subscript use `v2[a2]` must prevent promoting a2 to `void *` or `_BYTE *`.
+  assert.doesNotMatch(out, /\b(?:void|_BYTE|_DWORD|_QWORD|char|unsigned __int8)\s*\*\s*a2\b/);
+  assert.match(out, /\[a2\]/);
+});
+
+test('W3-REG-5: variable added to pointer v2 + a2 is not promoted to pointer (he-089/he-143)', () => {
+  const src = `uint64 w3_reg_ptr_plus_ptr(uint64 a1, uint64 a2)
+{
+    uint8_t *v2 = (uint8_t *)a1;
+    uint64 x8 = *(uint64 *)a2;
+    uint8_t *p = v2 + a2;
+    return *p + x8;
+}`;
+  const out = run(src);
+  // C forbids `ptr + ptr`; because v2 is a pointer, a2 in `v2 + a2` must NOT be promoted to a pointer.
+  assert.doesNotMatch(out, /\b(?:void|_BYTE|_DWORD|_QWORD|char|unsigned __int8|unsigned __int64)\s*\*\s*a2\b/);
+  assert.match(out, /\+\s*a2\b/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 13. Wave 3 Guards — Recursive Structs, (void)/Barriers, Ternary & Param Copy
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W3-G1: recursive binary_tree pointer mixed with integer bitmask/xor is not mis-promoted', () => {
+  const src = `uint64 w3_btree_tagged_ptr(uint64 a1)
+{
+    uint64 cur = a1;
+    while (cur != 0) {
+        if ((cur & 1) != 0) {
+            return *(uint32_t *)(cur ^ 1);
+        }
+        uint64 left = *(uint64 *)(cur + 8);
+        uint64 right = *(uint64 *)(cur + 16);
+        if (*(uint32_t *)cur > 0) {
+            cur = left;
+        } else {
+            cur = right;
+        }
+    }
+    return 0;
+}`;
+  const out = run(src);
+  // Recursive binary_tree traversal with tagged-pointer integer ops (`& 1`, `^ 1`) must keep a1 integer.
+  assert.doesNotMatch(out, /\b(?:_QWORD|_DWORD|_BYTE|void|struct\s+\w+|unsigned __int64)\s*\*\s*a1\b/);
+  assert.match(out, /&\s*1/);
+  assert.match(out, /\^\s*1/);
+});
+
+test('W3-G2: recursive binary_tree pointer mixed with integer subtraction is not mis-promoted', () => {
+  const src = `uint64 w3_btree_int_sub(uint64 a1, uint64 a2)
+{
+    uint64 cur = a1;
+    uint64 acc = 0;
+    while (cur != 0) {
+        acc = acc + *(uint32_t *)cur;
+        acc = acc + (cur - a2);
+        cur = *(uint64 *)(cur + 8);
+    }
+    return acc;
+}`;
+  const out = run(src);
+  // Mixing pointer-like recursive traversal with `(cur - a2)` must not mis-promote a1 to a typed pointer.
+  assert.doesNotMatch(out, /\b(?:_QWORD|_DWORD|_BYTE|void|struct\s+\w+|unsigned __int64)\s*\*\s*a1\b/);
+  assert.match(out, /a1\s*-\s*a2/);
+});
+
+test('W3-G3: memory-reading (void)(*p + *p); statement is not eliminated', () => {
+  const src = `int w3_void_mem_read(uint32_t *p)
+{
+    (void)(*p + *p);
+    return 1;
+}`;
+  const out = run(src);
+  // Dereferencing `*p` inside a `(void)` expression has observable memory-read semantics and must stay.
+  assert.match(out, /\(void\)\s*\(\s*\*p\s*\+\s*\*p\s*\)\s*;/);
+});
+
+test('W3-G4: ARM64 barrier (void)0; /* arm64 insn 0xD5033BBF */ is not eliminated', () => {
+  const src = `int w3_arm64_dmb_barrier(uint32_t *p)
+{
+    *p = 1;
+    (void)0; /* arm64 insn 0xD5033BBF */
+    return *p;
+}`;
+  const out = run(src);
+  // ARM64 `dmb ish` barrier comment marker must not be stripped as a dead `(void)0;` statement.
+  assert.match(out, /\(void\)\s*0\s*;\s*\/\*\s*arm64 insn 0xD5033BBF\s*\*\//);
+});
+
+test('W3-G5: chained if/else ternary conversion never evaluates side-effectful calls unconditionally', () => {
+  const src = `int w3_chained_if_side_effects(int a1, int a2)
+{
+    int x8 = 0;
+    if (a1 > 0) {
+        x8 = side_a(a2);
+    } else if (a1 < 0) {
+        x8 = side_b(a2);
+    } else {
+        x8 = side_c(a2);
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // Whether kept as if/else or converted to short-circuiting ternary, all three calls must remain
+  // guarded after the first condition test (never hoisted unconditionally before the branch).
+  const condIndices = ['a1 > 0', 'a1 <= 0', 'a1 < 0', 'a1 >= 0']
+    .map((tok) => out.indexOf(tok))
+    .filter((i) => i >= 0);
+  assert.ok(condIndices.length > 0, 'expected condition test on a1 to remain');
+  const firstCond = Math.min(...condIndices);
+  for (const fn of ['side_a(a2)', 'side_b(a2)', 'side_c(a2)']) {
+    const pos = out.indexOf(fn);
+    assert.ok(pos > firstCond, `expected ${fn} to remain guarded after condition`);
+  }
+});
+
+test('W3-G6: if/else with extra side-effect statement is not flattened into unconditional evaluation', () => {
+  const src = `int w3_if_else_side_stmt(int a1, int a2)
+{
+    int x8;
+    if (a1 != 0) {
+        log_branch(a2);
+        x8 = 10;
+    } else {
+        x8 = 20;
+    }
+    return x8;
+}`;
+  const out = run(src);
+  const condPos = out.search(/if\s*\([^)]*a1[^)]*\)/);
+  const logPos = out.indexOf('log_branch(a2)');
+  assert.ok(condPos >= 0, 'expected conditional branch on a1');
+  assert.ok(logPos > condPos, 'expected log_branch(a2) to remain guarded inside branch');
+  assert.match(out, /\b10\b/);
+  assert.match(out, /\b20\b/);
+});
+
+test('W3-G7: parameter copy coalescing preserves copy when parameter is conditionally reassigned', () => {
+  const src = `int w3_param_copy_cond_reassign(int a1, int a2)
+{
+    int x8 = a1;
+    if (a2 != 0) {
+        a1 = compute_next(a1, a2);
+    }
+    log_val(a1);
+    return x8 + a1;
+}`;
+  const out = run(src);
+  // Eliminating `x8 = a1` would turn `return x8 + a1;` into `return a1 + a1;` using the mutated a1!
+  assert.doesNotMatch(out, /return\s+a1\s*\+\s*a1\s*;/);
+  assert.doesNotMatch(out, /return\s+(?:2\s*\*\s*a1|a1\s*\*\s*2)\s*;/);
+  assert.match(out, /return\s+(?:v\d+\s*\+\s*a1|a1\s*\+\s*v\d+)\s*;/);
+});
+
+test('W3-G8: parameter copy coalescing preserves copy when parameter is modified in a loop', () => {
+  const src = `int w3_param_copy_loop_reassign(int a1)
+{
+    int x8 = a1;
+    while (a1 > 0) {
+        step_work(a1);
+        a1 = a1 - 1;
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // Eliminating `x8 = a1` would return the decremented a1 (0) instead of the original parameter value!
+  assert.doesNotMatch(out, /return\s+a1\s*;/);
+  assert.match(out, /return\s+v\d+\s*;/);
+});
