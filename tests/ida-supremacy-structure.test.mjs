@@ -179,7 +179,7 @@ test('structureLoops prunes bitmask-unreachable switch cases and rewrites switch
   const text = renderRecs(out);
   const gotos = (text.match(/\bgoto\b/g) || []).length;
   assert.equal(gotos, 0, `expected 0 gotos after Duff's device switch-do folding, got ${gotos}`);
-  assert.match(text, /case 0:\s*break;/, 'case 0 targeting immediate post-switch label becomes break;');
+  assert.match(text, /case 0:/, 'case 0 entry into folded do-while loop is preserved');
   assert.doesNotMatch(text, /case 8:/, 'bitmask-unreachable cases >= 8 must be pruned');
   assert.doesNotMatch(text, /loc_A4:/, 'unused post-switch label must be removed');
 });

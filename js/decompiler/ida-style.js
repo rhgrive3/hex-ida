@@ -2566,10 +2566,8 @@ function idaStyleCore(lines, options) {
   }
   // stack slots of the emulated frame become locals where nothing else can reach them
   if (options.promoteFrame !== false) {
-    if (!reexecutable) {
-      const unguarded = dropStackProtector(body);
-      if (unguarded) body = unguarded;
-    }
+    const unguarded = dropStackProtector(body);
+    if (unguarded) body = unguarded;
     const promoted = promoteStackSlots(body, bodyIndent);
     if (promoted) body = promoted;
   }
