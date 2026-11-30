@@ -1022,7 +1022,7 @@ async function publishChunkedAnalysisManifest({ store, descriptor, raw, plan, co
       context.budget?.checkCancelled?.();
       if (context.signal?.aborted) throw abortError(context.signal);
       const [start, end] = field.ranges[chunkIndex];
-      const slice = field.kind === 'typed-array' ? source.slice(start, end) : source.slice(start, end);
+      const slice = source.slice(start, end);
       const chunkEnvelope = encodeWorkerAnalysisPayload({ chunk:slice }, { rejectSparseArrays:true });
       const measured = measureWorkerEnvelopeMaterialization(chunkEnvelope);
       if (typeof context.budget?.consume === 'function' && measured.chargeBytes > peakChunkCharge) {

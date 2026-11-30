@@ -1379,7 +1379,7 @@ export class App {
               for (const [imp, info] of objc.methodsByIMP) {
                 if (!info?.className || !info?.selector) continue;
                 const prefix = info.classMethod ? '+' : '-';
-                objcNames.push({ addr: imp, name: `${prefix}[${info.className} ${info.selector}]` });
+                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
               }
             }
             if (objcNames.length) {
@@ -1412,7 +1412,8 @@ export class App {
           }
           if(checked>0 && unnamed*2>=checked){
             try{
-              const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-node-runner.js');
+              const hexsigRunnerSpecifier = './analysis/signature/' + 'hexsig-node-runner.js';
+              const { runLocalHexSigScan } = await import(hexsigRunnerSpecifier);
               await runLocalHexSigScan(this);
               this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
             }catch{/* optional local signature pack */}

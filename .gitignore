@@ -59,3 +59,15 @@ tests/.accuracy-active-*.mjs
 __pycache__/
 *.pyc
 /.cache/
+
+# Temporary, log, and editor artifacts
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*.orig
+*.rej
+.DS_Store
+/claude-handoff.txt
+/claude-session.jsonl

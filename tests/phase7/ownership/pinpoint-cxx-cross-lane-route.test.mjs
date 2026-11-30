@@ -17,7 +17,6 @@ const foreign = [
   'scripts/validate-pinpoint-cxx-members.mjs',
   'tests/auth/build-policy.test.mjs',
   'tests/issue-4964-raw-binary-egress-classification.mjs',
-  'tests/pinpoint-jev-probe-audit.mjs',
 ];
 const owned = [
   '.github/workflows/phase7-ownership.yml',

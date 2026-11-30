@@ -17,7 +17,7 @@ The guardrails are intentionally narrow: they protect proven public seams, modul
 | Runtime evidence | Runtime evidence refines or contradicts static candidates without mutating static truth | `npm run migration:test` + `tests/runtime-evidence-fusion.mjs` |
 | AI mutation | Mutation remains evidence-backed proposal → explicit approval token → approval-gated `CapabilityExecutor` → mutation adapter | `npm run migration:test` + `npm run ai:test` |
 | Source-backed loader | Native loaders continue to support bounded range reads without retaining a whole-file byte array | `npm run binary:source-test` |
-| Multi-arch & ARM64 parity | Semantic, decompiler, compiler-truth, and C++/WASM differential regressions remain mandatory | `npm run semantic:test` + `npm run decompiler:test` + `npm run performance:test` |
+| Multi-arch & ARM64 parity | Semantic, decompiler, compiler-truth, and WASM performance/regression gates remain mandatory | `npm run semantic:test` + `npm run decompiler:test` + `npm run performance:test` |
 
 ## Dependency boundary checks
 

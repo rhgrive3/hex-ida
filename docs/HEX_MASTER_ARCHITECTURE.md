@@ -43,7 +43,7 @@ Host & Orchestration Layer (js/app.js, js/backend.js, js/worker.js, js/ai/, js/u
   │  Strict module boundary -> js/core/hex-engine-bridge.js (internal -> js/core/hex-engine-wasm.js)
   ▼
 Unified Analysis & Execution Engine
-  ├── Freestanding C++20/WASM Engine (wasm/hex_engine.wasm, 1.28 MiB / 1,347,082 bytes, 55 units, 232 exports, 0 imports, 150 initial pages / 9.375 MiB)
+  ├── Freestanding C++20/WASM Engine (wasm/hex_engine.wasm, 1.28 MiB / 1,347,082 bytes, 66 units (63 + 3), 232 exports, 0 imports, 150 initial pages / 9.375 MiB)
   │     ├── Core: Identity (FNV-1a/digest), Byte Search, Streaming SHA-256
   │     ├── Binary & Targets: ImageStore, String/ELF/Crypto Scanners, ARM64/ARM64e, x86_64, RISC-V64
   │     ├── CFG / IR / Decompiler: CFG, Loops, Resident IR/SSA, IR Optimizer, C Emitter, ARM64 Passes
