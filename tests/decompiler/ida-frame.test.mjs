@@ -796,3 +796,148 @@ test('does NOT treat nested call inside __printf_chk or post-incremented loop po
   assert.match(joined, /stack_buf\[0\]/);
   assert.match(joined, /stack_buf\[1\]/);
 });
+
+// ---------------------------------------------------------------------------
+// Wave 5: Register-copy bounded calls, arg-index-aware byte-oriented calls,
+// indirect-only typed stack_buf, two-step/strided dynamic indexing,
+// disjoint bounded sub-region splitting, and pre-shifted post-inc loop ptrs
+// ---------------------------------------------------------------------------
+
+test('promotes scalar slots around bounded call when pointer is copied to another reg (x0 = sp + C; x3 = x0)', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 20) = (uint32_t)x0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 1;',
+    '    x0 = sp + 16;',
+    '    x4 = 4;',
+    '    x3 = x0;',
+    '    x2 = 2;',
+    '    x1 = 1;',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '    x0 = setsockopt(x0, x1, x2, x3, x4);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /local_frame_14/, 'independent scalar above register-copied setsockopt must promote');
+  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
+});
+
+test('does NOT mark stack_buf byte-oriented for sscanf output args (>= 2) or __printf_chk value args (>= 2)', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 32;',
+    '    x2 = sp + 12;',
+    '    x3 = sp + 8;',
+    '    x0 = sscanf(x0, x1, x2, x3);',
+    '    x8 = *(uint32_t *)((uintptr_t)(sp) + 12);',
+    '    x9 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '    x0 = (uint32_t)(x8 + x9);',
+    '    sp = sp + 32;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[6\] = \{0\};/);
+  assert.match(joined, /stack_buf\[1\]/);
+  assert.match(joined, /stack_buf\[0\]/);
+});
+
+test('promotes indirect-only single-width aligned stack_buf to uint64 array and rewrites dynamic indexing', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    x2 = sp + 32;',
+    '    *(uint64 *)(uintptr_t)x2 = x0;',
+    '    *(uint64 *)((uintptr_t)(x2) + 8) = x1;',
+    '    x4 = *(uint64 *)((uintptr_t)(sp + 32) + (x3 << 3));',
+    '    sp = sp + 64;',
+    '    return x4;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint64 stack_buf\[4\] = \{0\};/);
+  assert.match(joined, /x4 = stack_buf\[x3\];/);
+});
+
+test('rewrites two-step pre-shifted dynamic index and strided multiple-of-W dynamic index on typed stack_buf', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 96;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 48) = (uint32_t)x2;',
+    '    x0 = x0 << 2;',
+    '    x1 = sp + 48;',
+    '    *(uint32_t *)((uintptr_t)(x1) + x0) = (uint32_t)x2;',
+    '    x0 = *(uint32_t *)((uintptr_t)((sp + 48)) + (x3 * 12));',
+    '    x1 = *(uint32_t *)((uintptr_t)((sp + 48)) + (x3 * 6));',
+    '    sp = sp + 96;',
+    '    return (int32_t)(x0 + x1);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[12\] = \{0\};/);
+  assert.match(joined, /stack_buf\[x0\] = \(uint32_t\)x2;/);
+  assert.match(joined, /x0 = stack_buf\[x3 \* 3\];/);
+  assert.match(joined, /\*\(uint32_t \*\)\(\(uintptr_t\)\(\(\(uintptr_t\)\(stack_buf\)\)\) \+ \(x3 \* 6\)\)/, 'unaligned stride * 6 must NOT rewrite');
+});
+
+test('splits disjoint bounded pipe(fds) into typed stack_buf_1 alongside byte-oriented read buffer', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 80;',
+    '    x0 = sp + 32;',
+    '    x0 = pipe(x0);',
+    '    x1 = sp + 40;',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 32);',
+    '    x2 = 31;',
+    '    x0 = read(x0, x1, x2);',
+    '    *(uint8_t *)((uintptr_t)(x1) + x0) = 0;',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 36);',
+    '    sp = sp + 80;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf_1\[2\] = \{0\};/);
+  assert.match(joined, /uint8_t stack_buf\[40\] = \{0\};/);
+  assert.match(joined, /stack_buf_1\[0\]/);
+  assert.match(joined, /stack_buf_1\[1\]/);
+});
+
+test('recognizes pre-shifted loop pointer and base+C >= negOff as safe post-inc derefs', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint64 *)((uintptr_t)(sp) + 16) = 0ULL;',
+    '    *(uint64 *)((uintptr_t)(sp) + 24) = 0ULL;',
+    '    x6 = sp + 16;',
+    '    x1 = 1;',
+    '    do {',
+    '        x0 = x1 << 2;',
+    '        x2 = x6 + x0;',
+    '        x1 = x1 + 1;',
+    '        x3 = *(uint32_t *)((uintptr_t)(x2) - 4);',
+    '    } while (x1 != 5);',
+    '    sp = sp + 64;',
+    '    return (int32_t)x3;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint64 stack_buf\[6\] = \{0\};/);
+  assert.match(joined, /stack_buf\[0\] = 0ULL;/);
+});
