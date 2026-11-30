@@ -455,3 +455,104 @@ test('parses function-pointer casts and strips redundant ptr, void*, sub_*, shif
   assert.equal(out.stmts[12], 'off = ((unsigned __int64)p1 - (unsigned __int64)p2) >> 2;');
   assert.equal(out.stmts[14], 'return sub_1D5C(r);');
 });
+
+test('W4-L2: strips case/default return casts, UAC-ordered literal casts, pointer typedef casts, recursive self-call casts, and inline-block casts', () => {
+  const out = runTidy({
+    sig: 'int rec_fn(unsigned __int64 a1, int a2, unsigned int u32, unsigned __int64 u64, unsigned __int64 u64b)',
+    params: [
+      ['a1', 'unsigned __int64'],
+      ['a2', 'int'],
+      ['u32', 'unsigned int'],
+      ['u64', 'unsigned __int64'],
+      ['u64b', 'unsigned __int64'],
+    ],
+    decls: [
+      'unsigned int stack_buf[32] = {0};',
+      '_DWORD *p = (_DWORD *)malloc(16);',
+      'unsigned __int64 v64 = 0;',
+      'unsigned __int128 v128 = 0;',
+      'unsigned int __hex_nzcv = 0;',
+    ],
+    stmts: [
+      'switch (u32) {',
+      'case 0: return (int)((unsigned int)a1 == 1);',
+      'case 1: return (int)0xFFFFFFFF;',
+      'default: return (int)0xFFFFFFFF;',
+      '}',
+      'v64 = u64 == 0 ? 64 : (unsigned __int64)__builtin_clzll(u64);',
+      'v64 |= (unsigned __int64)(u64 != 0);',
+      'if ((unsigned __int64)(u64 + u64b < u64) == 0) {',
+      'v64 = u64 << ((unsigned int)(v64 - 12) & 63);',
+      '}',
+      'if ((unsigned int)_setjmp(&global_1000) == 0) {',
+      'v64 = (((unsigned __int64)u32 >> 1) & 3) + (0 - (unsigned int)a2);',
+      '}',
+      'v128 = (0 & (unsigned __int128)0xFFFFFFFFFFFFFFFFULL) | ((unsigned __int128)u64 << 64);',
+      '{ unsigned int __ca = (unsigned int)a2, __cb = (unsigned int)1; unsigned int __cr = __ca - __cb; __hex_nzcv = ((unsigned int)((__cr >> 63) & 1u) << 3) | (unsigned int)((((__ca ^ __cb) & (__ca ^ __cr)) >> 63) & 1u); }',
+      'printf(__hexlit0__, (int)(__int16)a2);',
+      'sub_1748((_DWORD *)(stack_buf + 4));',
+      'return (unsigned int)(rec_fn((unsigned int)a1, (unsigned int)a2 - (unsigned int)1, u32, u64, u64b) * a2);',
+    ],
+    ret: 'int',
+  });
+  assert.match(out.sig, /unsigned int a1/);
+  assert.equal(out.decls[1], '_DWORD *p = malloc(16);');
+  assert.equal(out.stmts[1], 'case 0: return a1 == 1;');
+  assert.equal(out.stmts[2], 'case 1: return -1;');
+  assert.equal(out.stmts[3], 'default: return -1;');
+  assert.equal(out.stmts[5], 'v64 = u64 == 0 ? 64 : __builtin_clzll(u64);');
+  assert.equal(out.stmts[6], 'v64 |= u64 != 0;');
+  assert.equal(out.stmts[7], 'if (u64 + u64b < u64 == 0) {');
+  assert.equal(out.stmts[8], 'v64 = u64 << ((v64 - 12) & 63);');
+  assert.equal(out.stmts[10], 'if (_setjmp(&global_1000) == 0) {');
+  assert.equal(out.stmts[11], 'v64 = ((u32 >> 1) & 3) + (0u - a2);');
+  assert.equal(out.stmts[13], 'v128 = (unsigned __int128)u64 << 64;');
+  assert.equal(out.stmts[14], '{ unsigned int __ca = a2, __cb = 1; unsigned int __cr = __ca - __cb; __hex_nzcv = (((__cr >> 63) & 1u) << 3) | ((((__ca ^ __cb) & (__ca ^ __cr)) >> 63) & 1u); }');
+  assert.equal(out.stmts[15], 'printf(__hexlit0__, (__int16)a2);');
+  assert.equal(out.stmts[16], 'sub_1748(stack_buf + 4);');
+  assert.equal(out.stmts[17], 'return rec_fn(a1, a2 - 1u, u32, u64, u64b) * a2;');
+});
+
+test('W4-L2 safety: preserves float-to-int-to-uint saturation, signed/unsigned cmp/shift/div, 32-bit truncation in 64-bit exprs, and non-matching pointer casts', () => {
+  const out = runTidy({
+    sig: 'unsigned int safe_fn(double d, int s, unsigned int u, unsigned __int64 x64, unsigned __int64 y64, int *ip, void *vp)',
+    params: [
+      ['d', 'double'],
+      ['s', 'int'],
+      ['u', 'unsigned int'],
+      ['x64', 'unsigned __int64'],
+      ['y64', 'unsigned __int64'],
+      ['ip', 'int *'],
+      ['vp', 'void *'],
+    ],
+    decls: [
+      'unsigned __int8 stack_buf[8] = {0};',
+      'unsigned __int64 r64;',
+      'unsigned int r32;',
+    ],
+    stmts: [
+      'r64 = (x64 >> 32) + (unsigned int)x64 * 4ULL;',
+      'if ((unsigned int)(x64 + y64) == 0) {',
+      'r64 = (unsigned int)s;',
+      '}',
+      'if (u > 100 || (int)u < 0 || (unsigned int)s < 10) {',
+      'r32 = ((int)u >> 1) + ((unsigned int)s >> 1) + ((int)u / (int)u) + ((unsigned int)s % 3);',
+      '}',
+      'r32 = *(_DWORD *)ip + *(_BYTE *)(stack_buf + 1);',
+      '{ unsigned __int64 __ca = (unsigned __int64)vp; }',
+      'if ((r64 >> 32) != 0) {', 'return 1;', '}', 'return (unsigned int)(int)d;',
+    ],
+    ret: 'unsigned int',
+  });
+  assert.equal(out.stmts[0], 'r64 = (x64 >> 32) + (unsigned int)x64 * 4ULL;');
+  assert.equal(out.stmts[1], 'if ((unsigned int)(x64 + y64) == 0) {');
+  assert.equal(out.stmts[2], 'r64 = (unsigned int)s;');
+  assert.equal(out.stmts[4], 'if (u > 100 || (int)u < 0 || (unsigned int)s < 10) {');
+  assert.match(out.stmts[5], /\(int\)u >> 1/);
+  assert.match(out.stmts[5], /\(unsigned int\)s >> 1/);
+  assert.match(out.stmts[5], /\(int\)u \/ \(int\)u/);
+  assert.match(out.stmts[5], /\(unsigned int\)s % 3/);
+  assert.equal(out.stmts[7], 'r32 = *(_DWORD *)ip + *(_BYTE *)(stack_buf + 1);');
+  assert.equal(out.stmts[8], '{ unsigned __int64 __ca = (unsigned __int64)vp; }');
+  assert.equal(out.stmts[12], 'return (int)d;');
+});
