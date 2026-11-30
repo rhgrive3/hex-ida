@@ -212,3 +212,55 @@ test('drops redundant trailing string comment when the same string is materializ
   assert.equal(render(out), 'v1 = (unsigned __int64)fwrite("BinBench Test Data", 1, 18, (FILE *)v3);');
   assert.equal(annotateNames(out, { stringAt }), null);
 });
+
+test('nested calls rewrite pointer string args while keeping non-pointer size args untouched', () => {
+  const stringAt = (raw) => {
+    const s = String(raw);
+    if (s.includes('320')) return 'size-trap';
+    if (s.includes('400')) return 'hello';
+    if (s.includes('500')) return 'world';
+    return null;
+  };
+  const input = [
+    rec('outer(inner(0x400), malloc(0x320));'),
+    rec('foo(0x400, bar(0x500), memcpy(dst, src, 0x320));'),
+  ];
+  const out = annotateNames(input, { stringAt });
+  assert.ok(out);
+  const text = render(out);
+  assert.match(text, /outer\(inner\("hello"\), malloc\(0x320\)\);/);
+  assert.match(text, /foo\("hello", bar\("world"\), memcpy\(dst, src, 0x320\)\);/);
+  assert.equal(annotateNames(out, { stringAt }), null);
+});
+
+test('does not mis-annotate internal __hex_global_XXXX_buf prelude arrays as global_XXXX symbols', () => {
+  const symMap = new Map([[0x1F20n, 'g_secret']]);
+  const stringAt = (raw) => (String(raw).includes('1F20') ? 'secret' : null);
+  const bytes = Array.from({ length: 256 }, () => '0x41').join(', ');
+  const input = [
+    rec(`static _Alignas(16) uint8_t __hex_global_1F20_buf[256] = { ${bytes} };`),
+  ];
+  assert.equal(annotateNames(input, { stringAt, symbolAt: symMap }), null);
+});
+
+test('scales linearly on 1600-line functions with long lines', () => {
+  const stringAt = (raw) => (String(raw).includes('24B0') ? 'entry_fmt' : null);
+  const symbolAt = (a) => (BigInt(a) === 0x1040n ? 'helper_fn' : null);
+  const bytes = Array.from({ length: 256 }, () => '0x43').join(', ');
+  const input = [
+    rec(`static _Alignas(16) uint8_t __hex_global_2BB0_buf[256] = { ${bytes} };`),
+  ];
+  for (let i = 0; i < 1600; i++) {
+    if (i % 40 === 0) input.push(rec('x9 = (x0 >> 0) & 0xFFFFFFFFFFFFULL;'));
+    else if (i % 40 === 1) input.push(rec('v1 = malloc(0x320);'));
+    else if (i % 40 === 2) input.push(rec('sub_1040(v1, 0x24B0);'));
+    else if (i % 40 === 3) input.push(rec('if ( v1 == 0x20 )'));
+    else input.push(rec(`x8 = x9 + ${i};`));
+  }
+  const t0 = performance.now();
+  const out = annotateNames(input, { stringAt, symbolAt });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(out);
+  assert.equal(out.length, input.length);
+  assert.ok(elapsedMs < 250, `expected <250ms for 1600 lines, got ${elapsedMs.toFixed(2)}ms`);
+});
