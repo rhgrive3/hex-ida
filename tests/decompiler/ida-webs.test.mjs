@@ -872,3 +872,145 @@ test('W4-L5: folds read-only arg0 copy in ring-wrapped (uint32_t) arithmetic eve
   assert.ok(!codes.includes('v2 = (uint32)arg0;'), codes.join('\n'));
   assert.ok(codes.includes('x8 = (uint32_t)(arg0 + 1);'), codes.join('\n'));
 });
+
+// ============================================================================
+// Wave 5 L5: O0 stack_buf decl handling, multi-def u32/u64 RMW coalescing,
+//            roundMerged interference soundness, low-32 bitmasks, wHasHighBits
+// ============================================================================
+
+test('W5-L5: top-of-body array declaration not in isDecl does not abort splitWebs', () => {
+  const lines = [
+    '    uint32_t stack_buf[32] = {0};',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    x8 = foo();',
+    '    x9 = x8;',
+    '    stack_buf[0] = (uint32_t)x9;',
+    '    return stack_buf[0];',
+  ];
+  const recs = makeRecs(lines, 3);
+  // Simulate promoteStackSlots inserting stack_buf[32] at index 0 without adding it to declRecs
+  recs[0].kind = 'stmt';
+  const taken = new Set(['x8', 'x9']);
+  const res = splitWebs(recs, {
+    candidates: new Set(['x8', 'x9']),
+    bodyIndent: 1,
+    nameTaken: (n) => taken.has(n),
+    isDecl: (r) => r.kind === 'decl',
+  });
+  assert.ok(res, 'splitWebs must not bail when stack_buf[32] precedes scalar decls');
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x9 = x8;'), codes.join('\n'));
+  assert.ok(codes.includes('stack_buf[0] = (uint32_t)x8;'), codes.join('\n'));
+});
+
+test('W5-L5: coalesces multi-def u64<-u32 read-modify-write chain and keeps u32 owner', () => {
+  const { res, recs } = runSplit([
+    '    uint32_t local_sp_8 = 0;',
+    '    uint64 x8 = 0;',
+    '    local_sp_8 = 0;',
+    '    while (local_sp_8 < 10) {',
+    '        use((int32_t)local_sp_8);',
+    '        x8 = local_sp_8;',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        local_sp_8 = (uint32_t)x8;',
+    '    }',
+    '    return (int32_t)local_sp_8;',
+  ], 2, ['local_sp_8', 'x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x8 = local_sp_8;'), codes.join('\n'));
+  assert.ok(!codes.includes('local_sp_8 = (uint32_t)x8;'), codes.join('\n'));
+  assert.ok(codes.includes('local_sp_8 = (uint32_t)(local_sp_8 + 1);'), codes.join('\n'));
+});
+
+test('W5-L5: coalesces provably-u32 u32<-u64 into multi-def u32 slot without widening', () => {
+  const safe = runSplit([
+    '    uint32_t local_sp_4 = 0;',
+    '    uint64 x8 = 0;',
+    '    if (cond) {',
+    '        local_sp_4 = 0;',
+    '    } else {',
+    '        x8 = 1;',
+    '        local_sp_4 = (uint32_t)x8;',
+    '    }',
+    '    return (int32_t)local_sp_4;',
+  ], 2, ['local_sp_4', 'x8']);
+  assert.ok(safe.res);
+  const sCodes = liveCodes(safe.recs);
+  assert.ok(!sCodes.includes('local_sp_4 = (uint32_t)x8;'), sCodes.join('\n'));
+  assert.ok(sCodes.includes('local_sp_4 = 1;'), sCodes.join('\n'));
+
+  // Negative: when x8 is 64-bit (not provably u32), MUST NOT coalesce into multi-def u32 slot
+  const unsafe = runSplit([
+    '    uint32_t local_sp_4 = 0;',
+    '    uint64 x8 = 0;',
+    '    if (cond) {',
+    '        local_sp_4 = 0;',
+    '    } else {',
+    '        x8 = foo64();',
+    '        use64(x8 + 1);',
+    '        local_sp_4 = (uint32_t)x8;',
+    '    }',
+    '    return (int32_t)local_sp_4;',
+  ], 2, ['local_sp_4', 'x8']);
+  assert.ok(unsafe.res);
+  assert.ok(liveCodes(unsafe.recs).includes('local_sp_4 = (uint32_t)x8;'), liveCodes(unsafe.recs).join('\n'));
+});
+
+test('W5-L5 regression: roundMerged prevents stale liveOut from coalescing interfering sibling copy', () => {
+  const { res, recs } = runSplit([
+    '    uint32_t local_sp_1c = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    local_sp_1c = get_n();',
+    '    x8 = local_sp_1c;',
+    '    x9 = local_sp_1c;',
+    '    x8 = (uint32_t)(x8 << 1);',
+    '    return (uint32_t)(x8 + x9 + 1);',
+  ], 3, ['local_sp_1c', 'x8', 'x9']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  // Must NEVER produce `local_sp_1c = (uint32_t)(local_sp_1c << 1); return (uint32_t)(local_sp_1c + local_sp_1c + 1);`
+  assert.ok(
+    !codes.some((c) => /return \(uint32_t\)\((local_sp_1c|x8|x9) \+ \1 \+ 1\);/.test(c)),
+    `interfering copies coalesced into same var:\n${codes.join('\n')}`,
+  );
+});
+
+test('W5-L5: low-32 masked uses allow coalescing while preserving wHasHighBits on chains', () => {
+  const safe = runSplit([
+    '    uint64 x0 = a1;',
+    '    uint32_t local_sp_8 = 0;',
+    '    local_sp_8 = (uint32_t)x0;',
+    '    if ((local_sp_8 & 1) != 0) {',
+    '        return (int32_t)local_sp_8;',
+    '    }',
+    '    return ((local_sp_8 >> 31) & 1);',
+  ], 2, ['x0', 'local_sp_8']);
+  assert.ok(safe.res);
+  assert.ok(!liveCodes(safe.recs).includes('local_sp_8 = (uint32_t)x0;'), liveCodes(safe.recs).join('\n'));
+
+  // Negative: ((v >> 31) & 3) reads bit 32, so truncating copy MUST survive
+  const readsBit32 = runSplit([
+    '    uint64 x0 = a1;',
+    '    uint32_t local_sp_8 = 0;',
+    '    local_sp_8 = (uint32_t)x0;',
+    '    return ((local_sp_8 >> 31) & 3);',
+  ], 2, ['x0', 'local_sp_8']);
+  assert.ok(readsBit32.res);
+  assert.ok(liveCodes(readsBit32.recs).includes('local_sp_8 = (uint32_t)x0;'), liveCodes(readsBit32.recs).join('\n'));
+
+  // Negative (heap_calloc invariant): u32<-u64 into x0 sets wHasHighBits so subsequent copyLow32Only never widens into 64-bit arithmetic
+  const chain = runSplit([
+    '    uint64 x0 = a1;',
+    '    uint32_t local_sp_8 = 0;',
+    '    uint64 x9 = 0;',
+    '    local_sp_8 = (uint32_t)x0;',
+    '    x9 = (uint32_t)local_sp_8;',
+    '    return x9 * 8;',
+  ], 3, ['x0', 'local_sp_8', 'x9']);
+  assert.ok(chain.res);
+  const cCodes = liveCodes(chain.recs);
+  assert.ok(!cCodes.includes('return x0 * 8;'), `wHasHighBits leaked upper bits into x0 * 8:\n${cCodes.join('\n')}`);
+});
