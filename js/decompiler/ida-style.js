@@ -2157,6 +2157,302 @@ function foldIfReturnReturn(recs) {
   return out;
 }
 
+
+const STACK_SLOT_BYTES = new Map([
+  ['uint8_t', 1], ['int8_t', 1], ['char', 1], ['unsigned char', 1], ['signed char', 1],
+  ['uint16_t', 2], ['int16_t', 2], ['short', 2], ['unsigned short', 2],
+  ['uint32_t', 4], ['int32_t', 4], ['int', 4], ['unsigned int', 4], ['float', 4],
+  ['uint64_t', 8], ['int64_t', 8], ['uint64', 8], ['double', 8],
+  ['uint128', 16], ['unsigned __int128', 16],
+]);
+
+/**
+ * Demote stack-slot locals (`local_sp_<HEX> = 0;`) that are only read and whose
+ * byte range overlaps a raw `sp` memory store (e.g. `*(uint128 *)(uintptr_t)sp = q0;`).
+ * Prevents stale-zero reads when wide/vector stores write into the same stack frame.
+ */
+function demoteAliasedStackSlots(body, bodyIndent) {
+  let hasFrame = false;
+  let hasSp = false;
+  const slots = [];
+  for (let i = 0; i < body.length; i++) {
+    const r = body[i];
+    if (r.blank || r.removed) continue;
+    if (r.code.includes('__hex_stack_frame')) hasFrame = true;
+    if (/^uint64\s+sp\s*=/.test(r.code)) hasSp = true;
+    if (r.indent !== bodyIndent) continue;
+    const m = /^((?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+)?)\s+(local_sp_([0-9A-Fa-f]+))\s*=\s*0\s*;$/.exec(r.code);
+    if (!m) continue;
+    const size = STACK_SLOT_BYTES.get(m[1].trim());
+    if (!size) continue;
+    slots.push({ type: m[1].trim(), name: m[2], offset: parseInt(m[3], 16), size, declIdx: i });
+  }
+  if (!hasFrame || !hasSp || !slots.length) return body;
+
+  const stores = [];
+  const spMods = [];
+  for (let i = 0; i < body.length; i++) {
+    const r = body[i];
+    if (r.blank || r.removed) continue;
+    if (/^sp\s*(?:=|\+=|-=)/.test(r.code) && !/^uint64\s+sp\s*=/.test(r.code)) {
+      spMods.push(i);
+    }
+    const sm0 = /^\*\(\s*((?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+)?)\s*\*\s*\)\s*\(?\s*\(\s*uintptr_t\s*\)\s*\(?\s*sp\s*\)?\s*\)?\s*=/.exec(r.code);
+    if (sm0) {
+      const sz = STACK_SLOT_BYTES.get(sm0[1].trim());
+      if (sz) stores.push({ idx: i, offset: 0, size: sz });
+      continue;
+    }
+    const smOff = /^\*\(\s*((?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+)?)\s*\*\s*\)\s*\(\s*\(\s*uintptr_t\s*\)\s*\(?\s*sp\s*\)?\s*\+\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\)\s*=/.exec(r.code);
+    if (smOff) {
+      const sz = STACK_SLOT_BYTES.get(smOff[1].trim());
+      const off = Number(smOff[2]);
+      if (sz && Number.isSafeInteger(off)) stores.push({ idx: i, offset: off, size: sz });
+    }
+  }
+  if (!stores.length) return body;
+
+  let changed = false;
+  for (const slot of slots) {
+    const overlapping = stores.filter(
+      (st) => st.offset < slot.offset + slot.size && slot.offset < st.offset + st.size,
+    );
+    if (!overlapping.length) continue;
+    const firstStoreIdx = overlapping[0].idx;
+    let written = false;
+    let firstUseIdx = -1;
+    let lastUseIdx = -1;
+    for (let i = 0; i < body.length; i++) {
+      if (i === slot.declIdx) continue;
+      const r = body[i];
+      if (r.blank || r.removed) continue;
+      if (countIdent(r.code, slot.name) === 0) continue;
+      if (writesAnywhere(r.code, slot.name)) { written = true; break; }
+      if (firstUseIdx < 0) firstUseIdx = i;
+      lastUseIdx = i;
+    }
+    if (written || firstUseIdx < 0 || firstUseIdx <= firstStoreIdx) continue;
+    // Ensure `sp` is not adjusted between the overlapping store and the last read of the slot.
+    if (spMods.some((mi) => mi > firstStoreIdx && mi < lastUseIdx)) continue;
+
+    const deref = slot.offset === 0
+      ? `*(${slot.type} *)(uintptr_t)sp`
+      : `*(${slot.type} *)((uintptr_t)sp + ${slot.offset})`;
+    const replMap = new Map([[slot.name, deref]]);
+    body[slot.declIdx].removed = true;
+    for (let i = 0; i < body.length; i++) {
+      if (i === slot.declIdx) continue;
+      const r = body[i];
+      if (r.blank || r.removed || countIdent(r.code, slot.name) === 0) continue;
+      r.code = replaceIdents(r.code, replMap);
+    }
+    changed = true;
+  }
+  return changed ? body.filter((r) => !r.removed) : body;
+}
+
+/**
+ * Restructure guarded post-decrement countdown loops into canonical `for` loops:
+ *   if ((int32_t)x < G) return r;
+ *   v = x + C;
+ *   while (1) { ... v -= S; if ((int32_t)v < B) return r; }
+ * or:
+ *   do { ... v -= S; } while ((int32_t)v >= B);
+ * when `C > 0`, `S > 0`, and `B <= G + C`, into:
+ *   for (v = x + C; (int32_t)v >= B; v -= S) { ... }
+ */
+function structureGuardedCountdownLoops(out) {
+  const parseDec = (code, v) => {
+    const m1 = new RegExp(`^${v}\\s*-=\\s*(\\d+)\\s*;$`).exec(code);
+    if (m1) return Number(m1[1]);
+    const m2 = new RegExp(`^${v}\\s*=\\s*\\(?\\s*${v}\\s*-\\s*(\\d+)\\s*\\)?\\s*;$`).exec(code);
+    if (m2) return Number(m2[1]);
+    return null;
+  };
+
+  for (let w = 3; w < out.length; w++) {
+    const head = out[w];
+    if (head.blank || head.removed) continue;
+    const isWhile1 = head.code === 'while (1) {';
+    const isDo = head.code === 'do {';
+    if (!isWhile1 && !isDo) continue;
+    const ind = head.indent;
+
+    // Find matching closing brace at the same indent
+    let cl = -1;
+    for (let k = w + 1; k < out.length; k++) {
+      if (out[k].blank || out[k].removed) continue;
+      if (out[k].indent < ind) break;
+      if (out[k].indent === ind) {
+        if (isWhile1 && out[k].code === '}') { cl = k; break; }
+        if (isDo && /^\}\s*while\s*\(/.test(out[k].code)) { cl = k; break; }
+      }
+    }
+    if (cl < 0) continue;
+
+    // Preceding init: `v = x + C;` (or `v = (x + C);`)
+    const initRec = out[w - 1];
+    if (!initRec || initRec.blank || initRec.removed || initRec.indent !== ind) continue;
+    const initM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);$/.exec(initRec.code);
+    if (!initM) continue;
+    const V = initM[1];
+    const initRaw = initM[2].trim();
+    let initClean = initRaw; while (initClean.startsWith('(') && initClean.endsWith(')') && matchParen(initClean, 0) === initClean.length - 1) initClean = initClean.slice(1, -1).trim();
+    const addM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(\d+)$/.exec(initClean);
+    if (!addM) continue;
+    const X = addM[1];
+    const C = Number(addM[2]);
+    if (!(C > 0)) continue;
+
+    // Preceding guard: `if ((int32_t)? X < G) return ...;`
+    const guardRet = out[w - 2];
+    const guardIf = out[w - 3];
+    if (!guardIf || !guardRet || guardIf.blank || guardRet.blank) continue;
+    if (guardIf.indent !== ind || guardRet.indent !== ind + 1 || !/^return\b/.test(guardRet.code)) continue;
+    const guardM = /^if\s*\(\s*(?:\(\s*(?:int32_t|int)\s*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(<|<=)\s*(-?\d+)\s*\)$/.exec(guardIf.code);
+    if (!guardM || guardM[1] !== X) continue;
+    const G = guardM[2] === '<' ? Number(guardM[3]) : Number(guardM[3]) + 1;
+
+    let step = null;
+    let castPrefix = '';
+    let B = null;
+    let innerEnd = -1;
+    let exitRetRec = null;
+
+    if (isWhile1) {
+      if (cl - w < 4) continue;
+      const decRec = out[cl - 3];
+      const exitIfRec = out[cl - 2];
+      const retRec = out[cl - 1];
+      if (decRec.indent !== ind + 1 || exitIfRec.indent !== ind + 1 || retRec.indent !== ind + 2) continue;
+      if (!/^return\b/.test(retRec.code)) continue;
+      step = parseDec(decRec.code, V);
+      if (!(step > 0)) continue;
+      const exitM = new RegExp(`^if\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(<|<=)\\s*(-?\\d+)\\s*\\)$`).exec(exitIfRec.code);
+      if (!exitM) continue;
+      castPrefix = exitM[1] ? exitM[1].replace(/\s+/g, '') : '';
+      B = exitM[2] === '<' ? Number(exitM[3]) : Number(exitM[3]) + 1;
+      innerEnd = cl - 3;
+      exitRetRec = retRec;
+    } else {
+      if (cl - w < 2) continue;
+      const decRec = out[cl - 1];
+      if (decRec.indent !== ind + 1) continue;
+      step = parseDec(decRec.code, V);
+      if (!(step > 0)) continue;
+      const whileM = new RegExp(`^\\}\\s*while\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(>=|>)\\s*(-?\\d+)\\s*\\);$`).exec(out[cl].code);
+      if (!whileM) continue;
+      castPrefix = whileM[1] ? whileM[1].replace(/\s+/g, '') : '';
+      B = whileM[2] === '>=' ? Number(whileM[3]) : Number(whileM[3]) + 1;
+      innerEnd = cl - 1;
+    }
+
+    if (B == null || B > G + C) continue;
+
+    // Ensure inner body has no continue/break/goto and never writes V
+    let safe = true;
+    for (let k = w + 1; k < innerEnd; k++) {
+      const r = out[k];
+      if (r.blank || r.removed) continue;
+      if (/\b(?:continue|break|goto)\b/.test(r.code) || writesAnywhere(r.code, V)) {
+        safe = false;
+        break;
+      }
+    }
+    if (!safe) continue;
+
+    initRec.removed = true;
+    head.code = `for (${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step}) {`;
+    if (isWhile1) {
+      out[cl - 3].removed = true;
+      out[cl - 2].removed = true;
+      out[cl - 1].removed = true;
+      out.splice(cl + 1, 0, { ...exitRetRec, indent: ind, removed: false });
+    } else {
+      out[cl - 1].removed = true;
+      out[cl].code = '}';
+    }
+    w = cl;
+  }
+  return out.filter((r) => !r.removed);
+}
+
+/**
+ * Reconcile helper definitions whose header was mistakenly overwritten with the
+ * target function's signature when a translation unit contains `static` helpers
+ * ahead of the main function. Restores the helper's name/types from the matching
+ * unmatched `static` forward declaration while keeping body-referenced parameter names.
+ */
+function repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target) {
+  if (chunks.length <= 1 || target <= 0 || !sigs[target]) return null;
+  const targetSig = parseSignature(sigs[target].code);
+  if (!targetSig?.name) return null;
+  const targetName = targetSig.name;
+
+  const definedNames = new Set();
+  const clobberedChunks = [];
+  for (let c = 0; c < chunks.length; c++) {
+    if (!sigs[c]) continue;
+    const ps = parseSignature(sigs[c].code);
+    if (!ps?.name) continue;
+    definedNames.add(ps.name);
+    if (c < target && ps.name === targetName) clobberedChunks.push(c);
+  }
+  if (!clobberedChunks.length) return null;
+
+  const targetText = lines.slice(chunks[target][0], chunks[target][1]).map(lineText).join('\n');
+  const unmatchedDecls = [];
+  const fwdRe = /^\s*(static\s+[^;()]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;()]*)\)\s*;\s*$/;
+  for (let i = 0; i < chunks[target][0]; i++) {
+    const t = lineText(lines[i]);
+    const m = fwdRe.exec(t);
+    if (!m) continue;
+    const name = m[2];
+    if (definedNames.has(name)) continue;
+    if (!new RegExp(`\\b${name}\\s*\\(`).test(targetText)) continue;
+    unmatchedDecls.push({ retPrefix: m[1].trim(), name, paramsRaw: m[3].trim() });
+  }
+  if (!unmatchedDecls.length) return null;
+
+  const updated = lines.slice();
+  let changed = false;
+  for (let k = 0; k < clobberedChunks.length && k < unmatchedDecls.length; k++) {
+    const c = clobberedChunks[k];
+    const decl = unmatchedDecls[k];
+    const [from, to] = chunks[c];
+    const rel = findSignature(recsAll.slice(from, to));
+    if (rel < 0) continue;
+    const absIdx = from + rel;
+    const clobSig = parseSignature(sigs[c].code);
+    const clobParamNames = clobSig ? [...clobSig.params.keys()] : [];
+    const chunkBodyText = lines.slice(absIdx + 1, to).map(lineText).join('\n');
+
+    let rebuiltParams = 'void';
+    if (decl.paramsRaw && decl.paramsRaw !== 'void') {
+      const declParts = splitTop(decl.paramsRaw, ',').map((s) => s.trim()).filter(Boolean);
+      const outParams = declParts.map((part, idx) => {
+        const pm = /^(.*?)([A-Za-z_][A-Za-z0-9_]*)$/.exec(part);
+        const pType = pm ? pm[1].trim() : part;
+        const origName = pm ? pm[2] : `a${idx + 1}`;
+        const candName = idx < clobParamNames.length ? clobParamNames[idx] : null;
+        const useName = candName && new RegExp(`\\b${candName}\\b`).test(chunkBodyText)
+          ? candName
+          : origName;
+        return pType.endsWith('*') ? `${pType}${useName}` : `${pType} ${useName}`;
+      });
+      rebuiltParams = outParams.join(', ');
+    }
+
+    const newSig = `${decl.retPrefix} ${decl.name}(${rebuiltParams})`;
+    const origLine = updated[absIdx];
+    updated[absIdx] = (origLine !== null && typeof origLine === 'object')
+      ? { ...origLine, text: newSig }
+      : newSig;
+    changed = true;
+  }
+  return changed ? updated : null;
+}
+
 function idaStyleCore(lines, options) {
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
@@ -2218,6 +2514,7 @@ function idaStyleCore(lines, options) {
   body = expandOneLiners(expandOneLiners(body));
   const isDeclRec = (r) => !r.blank && r.indent === bodyIndent && (r.kind === 'decl' || parseDecl(r.code) != null) && !/^return\b/.test(r.code);
   body = splitDeclarations(body, isDeclRec);
+  body = demoteAliasedStackSlots(body, bodyIndent);
   if (!reexecutable) {
     const expanded = [];
     for (const r of body) {
@@ -2229,7 +2526,7 @@ function idaStyleCore(lines, options) {
   }
 
   // the decompiler's state-machine fallback back to if / while / do
-  if (!reexecutable && options.structure !== false) {
+  if (options.structure !== false) {
     const structured = structureStateMachine(body, bodyIndent, {
       makeRec,
       negate: (cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n)),
@@ -2238,7 +2535,7 @@ function idaStyleCore(lines, options) {
     if (structured) body = expandOneLiners(structured);
   }
   // §3 Stage 1 (L1 -> L4): loop structuring hook (bails cleanly on null)
-  if (!reexecutable && options.structure !== false && body.length <= 450 && !overBudget()) {
+  if (options.structure !== false && body.length <= 450 && !overBudget()) {
     const floatsL4 = new Set();
     if (sig?.params) {
       for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsL4.add(pn);
@@ -2260,9 +2557,11 @@ function idaStyleCore(lines, options) {
     if (looped) body = expandOneLiners(looped);
   }
   // stack slots of the emulated frame become locals where nothing else can reach them
-  if (!reexecutable && options.promoteFrame !== false) {
-    const unguarded = dropStackProtector(body);
-    if (unguarded) body = unguarded;
+  if (options.promoteFrame !== false) {
+    if (!reexecutable) {
+      const unguarded = dropStackProtector(body);
+      if (unguarded) body = unguarded;
+    }
     const promoted = promoteStackSlots(body, bodyIndent);
     if (promoted) body = promoted;
   }
@@ -4320,6 +4619,7 @@ function idaStyleCore(lines, options) {
     out = cleaned;
   }
   out = foldIfReturnReturn(out);
+  out = structureGuardedCountdownLoops(out);
   // `if ( cond )`
   for (const r of out) {
     const km = /^((?:\}\s*)?(?:else\s+if|if|while|for|switch))\s*\(/.exec(r.code);
@@ -4593,6 +4893,17 @@ export function idaStyleLines(lines, options = {}) {
     for (let c = 0; c < sigs.length; c++) if (sigs[c]) target = c;
     const reexecutable = options.reexecutable === true;
     const foldHelpers = !reexecutable && options.hideHelpers !== false && chunks.length > 1 && target > 0;
+    const repaired = repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target);
+    if (repaired) {
+      lines = repaired;
+      const recsRep = lines.map(recFromLine);
+      for (let c = 0; c < chunks.length; c++) {
+        const [from, to] = chunks[c];
+        const rel = findSignature(recsRep.slice(from, to));
+        sigs[c] = rel < 0 ? null : recsRep[from + rel];
+      }
+      applied = true;
+    }
     const targetName = target >= 0 ? parseSignature(sigs[target].code)?.name : null;
     const segments = [];
     for (let c = 0; c < chunks.length; c++) {

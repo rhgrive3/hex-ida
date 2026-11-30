@@ -39,7 +39,7 @@ const KNOWN_TYPES = new Set([
   'void', 'char', 'short', 'int', 'long', 'float', 'double', 'bool', '_Bool',
   'size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t',
   'int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t', 'int64_t', 'uint64_t',
-  'uint8', 'uint16', 'uint32', 'uint64', 'int8', 'int16', 'int32', 'int64',
+  'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'int8', 'int16', 'int32', 'int64', 'int128',
   '__int8', '__int16', '__int32', '__int64', '__int128',
   '_BYTE', '_WORD', '_DWORD', '_QWORD', '_OWORD', '_UNKNOWN',
   'BOOL', 'BYTE', 'WORD', 'DWORD', 'QWORD', 'PVOID', 'LPVOID', 'HANDLE',
@@ -405,7 +405,7 @@ function declCategory(info) {
 
 function scalarWidthRank(baseType) {
   if (!baseType) return 0;
-  if (/\b(?:__int128|_OWORD)\b/.test(baseType)) return 16;
+  if (/\b(?:__int128|uint128|int128|_OWORD)\b/.test(baseType)) return 16;
   if (/\b(?:__int64|_QWORD|QWORD|int64_t|uint64_t|int64|uint64|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|double|long)\b/.test(baseType)) return 8;
   if (/\b(?:__int16|_WORD|WORD|int16_t|uint16_t|int16|uint16|short)\b/.test(baseType)) return 2;
   if (/\b(?:__int8|_BYTE|BYTE|int8_t|uint8_t|int8|uint8|char|bool|_Bool)\b/.test(baseType)) return 1;
@@ -1310,7 +1310,7 @@ function isSimpleSingleStmt(r) {
   if (c.includes('{') || c.includes('}')) return false;
   if (NESTED_OR_UNSAFE_STMT_RE.test(c)) return false;
   if (r.kind === 'decl' || parseLocalDecl(r)) return false;
-  return c.endsWith(';');
+  return c.endsWith(';') && c.indexOf(';') === c.length - 1;
 }
 
 function findMatchingBrace(recs, openIdx) {

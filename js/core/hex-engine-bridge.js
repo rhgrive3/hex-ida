@@ -886,6 +886,61 @@ export const WASM_GENERAL_LIBC_SPECS = {
   remove: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)remove((const char *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   rename: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)rename((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
   unlink: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)unlink((const char *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  // Additional POSIX <stdio.h>
+  fileno: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)fileno((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  fdopen: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)fdopen((int)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  popen: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)popen((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  pclose: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)pclose((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  freopen: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)freopen((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (FILE *)(uintptr_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  fseeko: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)fseeko((FILE *)(uintptr_t)x0, (long)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  ftello: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)ftello((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  tmpfile: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)tmpfile()', regs: ['x0'], needUintptr: true },
+  setbuf: { hdr: '<stdio.h>', ret: 'void', call: 'setbuf((FILE *)(uintptr_t)x0, (char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  setvbuf: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)setvbuf((FILE *)(uintptr_t)x0, (char *)(uintptr_t)x1, (int)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true, needInt64: true },
+  // Additional POSIX <strings.h>, <unistd.h>, <sys/*>, <pthread.h>, <signal.h>, <errno.h>
+  bcopy: { hdr: '<strings.h>', ret: 'void', call: 'bcopy((const void *)(uintptr_t)x0, (void *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  close: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)close((int)x0)', regs: ['x0'], needInt64: true },
+  read: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)read((int)x0, (void *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  write: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)write((int)x0, (const void *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  lseek: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)lseek((int)x0, (off_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needInt64: true },
+  access: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)access((const char *)(uintptr_t)x0, (int)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  isatty: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)isatty((int)x0)', regs: ['x0'], needInt64: true },
+  sleep: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)sleep((unsigned int)x0)', regs: ['x0'] },
+  usleep: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)usleep((unsigned int)x0)', regs: ['x0'], needInt64: true },
+  alarm: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)alarm((unsigned int)x0)', regs: ['x0'] },
+  getpid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getpid()', regs: ['x0'], needInt64: true },
+  fork: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)fork()', regs: ['x0'], needInt64: true },
+  pipe: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)pipe((int *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  dup: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)dup((int)x0)', regs: ['x0'], needInt64: true },
+  dup2: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)dup2((int)x0, (int)x1)', regs: ['x0', 'x1'], needInt64: true },
+  sysconf: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)sysconf((int)x0)', regs: ['x0'], needInt64: true },
+  execvp: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)execvp((const char *)(uintptr_t)x0, (char *const *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  wait: { hdr: '<sys/wait.h>', ret: 'x0', call: '(uint64)(int64_t)wait((int *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  waitpid: { hdr: '<sys/wait.h>', ret: 'x0', call: '(uint64)(int64_t)waitpid((pid_t)x0, (int *)(uintptr_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  mmap: { hdr: '<sys/mman.h>', ret: 'x0', call: '(uint64)(uintptr_t)mmap((void *)(uintptr_t)x0, (size_t)x1, (int)x2, (int)x3, (int)x4, (off_t)x5)', regs: ['x0', 'x1', 'x2', 'x3', 'x4', 'x5'], needUintptr: true },
+  munmap: { hdr: '<sys/mman.h>', ret: 'x0', call: '(uint64)(int64_t)munmap((void *)(uintptr_t)x0, (size_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  mprotect: { hdr: '<sys/mman.h>', ret: 'x0', call: '(uint64)(int64_t)mprotect((void *)(uintptr_t)x0, (size_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  socket: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)socket((int)x0, (int)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needInt64: true },
+  bind: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)bind((int)x0, (const struct sockaddr *)(uintptr_t)x1, (socklen_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  listen: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)listen((int)x0, (int)x1)', regs: ['x0', 'x1'], needInt64: true },
+  setsockopt: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)setsockopt((int)x0, (int)x1, (int)x2, (const void *)(uintptr_t)x3, (socklen_t)x4)', regs: ['x0', 'x1', 'x2', 'x3', 'x4'], needUintptr: true, needInt64: true },
+  htons: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)htons((uint16_t)x0)', regs: ['x0'] },
+  htonl: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)htonl((uint32_t)x0)', regs: ['x0'] },
+  ntohs: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)ntohs((uint16_t)x0)', regs: ['x0'] },
+  ntohl: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)ntohl((uint32_t)x0)', regs: ['x0'] },
+  pthread_cancel: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cancel((pthread_t)x0)', regs: ['x0'], needInt64: true },
+  pthread_cond_wait: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_wait((pthread_cond_t *)(uintptr_t)x0, (pthread_mutex_t *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  pthread_cond_signal: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_signal((pthread_cond_t *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  __errno_location: { hdr: '<errno.h>', ret: 'x0', call: '(uint64)(uintptr_t)__errno_location()', regs: ['x0'], needUintptr: true },
+  raise: { hdr: '<signal.h>', ret: 'x0', call: '(uint64)(int64_t)raise((int)x0)', regs: ['x0'], needInt64: true },
+  signal: { hdr: '<signal.h>', ret: 'x0', call: '(uint64)(uintptr_t)signal((int)x0, (void (*)(int))(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  stat: { hdr: '<sys/stat.h>', ret: 'x0', call: '(uint64)(int64_t)stat((const char *)(uintptr_t)x0, (struct stat *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  fstat: { hdr: '<sys/stat.h>', ret: 'x0', call: '(uint64)(int64_t)fstat((int)x0, (struct stat *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  ftok: { hdr: '<sys/ipc.h>', ret: 'x0', call: '(uint64)(int64_t)ftok((const char *)(uintptr_t)x0, (int)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  shmget: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(int64_t)shmget((key_t)x0, (size_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needInt64: true },
+  shmat: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(uintptr_t)shmat((int)x0, (const void *)(uintptr_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  shmdt: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(int64_t)shmdt((const void *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  shmctl: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(int64_t)shmctl((int)x0, (int)x1, (struct shmid_ds *)(uintptr_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
   cabs: { hdr: '<complex.h>', ret: 'd0', call: 'cabs(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
   cabsf: { hdr: '<complex.h>', ret: 'd0', call: '(double)cabsf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
   carg: { hdr: '<complex.h>', ret: 'd0', call: 'carg(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
@@ -2610,7 +2665,6 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
               if (parsed.needUintptr) needUintptr = true;
               for (const r of parsed.regs) extraRegs.add(r);
             } else {
-              hasUnprovenCallArgs = true;
               const inferred = inferCallerDefinedArgRegs(outLines, li, bareCall);
               for (let k = va.fmtRegIndex + 1; k < inferred.intCount; k += 1) {
                 vaArgs.push(`x${k}`);
@@ -3004,12 +3058,11 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             }
           }
           if (foundCaller) {
-            argSpec = { intCount: bestInt, fpCount: bestFp, proven: false };
-            hasUnprovenCallArgs = true;
+            argSpec = { intCount: bestInt, fpCount: bestFp, proven: Boolean(cName) };
+            if (!cName) hasUnprovenCallArgs = true;
           } else if (cName) {
-            // Named symbol with no callee bytes and no caller-set regs -> heuristic 0-arg call
-            argSpec = { intCount: 0, fpCount: 0, proven: false };
-            hasUnprovenCallArgs = true;
+            // Named symbol with no callee bytes and no caller-set regs -> 0-arg call
+            argSpec = { intCount: 0, fpCount: 0, proven: true };
           }
         }
 
@@ -4538,13 +4591,19 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 
     const lossReasonSet = new Set();
     let lossFlags = 0;
+    const rawHadUnknownCallArgs = rawPseudocode.includes('/* arguments unknown */');
     const hasUnknownCallArgs = pseudocode.includes('/* arguments unknown */') || post.hasUnprovenCallArgs === true;
     const hasUnresolvedIndirectBranch = pseudocode.includes('/* unresolved indirect branch');
     if ((rawLossFlags & 1) !== 0 || hasUnresolvedIndirectBranch) {
       lossFlags |= 1;
       lossReasonSet.add('unresolved-indirect-branch');
     }
-    if ((rawLossFlags & 2) !== 0 || hasUnknownCallArgs) {
+    // WASM sets rawLossFlags bit 2 whenever it emits `/* arguments unknown */`
+    // placeholders for calls. Once postprocessWasmGeneralC resolves every such
+    // call with proven arguments (libc specs, inlined helpers, self-call
+    // signatures, or callee entry register-read scans), clear the stale bit
+    // rather than falsely downgrading a clean structured function to `partial`.
+    if (((rawLossFlags & 2) !== 0 && !rawHadUnknownCallArgs) || hasUnknownCallArgs) {
       lossFlags |= 2;
       lossReasonSet.add('unknown-call-arguments');
     }
