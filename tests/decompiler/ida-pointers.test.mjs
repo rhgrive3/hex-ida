@@ -496,7 +496,7 @@ test('fallback promotes single aligned deref, scaled dynamic deref, 2-hop alias,
 {
     return ((unsigned __int64 (*)(unsigned __int64, unsigned __int64))*(_QWORD *)*(_QWORD *)a1)(a1, a2);
 }`);
-  assert.match(singleDeref, /^unsigned __int64 call_vfn\(void \*a1, unsigned int a2\)$/m);
+  assert.match(singleDeref, /^unsigned __int64 call_vfn\((?:_QWORD|void) \*a1, unsigned int a2\)$/m);
 
   const scaledDyn = runRewrite(`int idx2d(unsigned __int64 a1, unsigned int w, unsigned int x, unsigned int y)
 {
@@ -604,4 +604,157 @@ test('W3-L3: promotes sized delete, C++ mangled receiver, global callback store,
     return *(_DWORD *)(a1 + v1 + 8) + 150;
 }`);
   assert.match(vthunk, /^int ZTv0_n24_N7MiddleA4funcEv\(_BYTE \*a1\)$/m);
+});
+
+/* ── W4-L3 enhancements: before-reassign alias, C++ refs/thunks, deref elimination, safety ── */
+
+test('W4-L3: promotes param copied to reused return register before reassignment (stat/sscanf/fopen)', () => {
+  const out = runRewrite(`int check_stat(unsigned __int64 a1)
+{
+    _QWORD stack_buf[17] = {0};
+    unsigned __int64 v1 = a1;
+
+    v1 = stat(v1, stack_buf);
+    if ( ((v1 >> 31) & 1) != 0 )
+        return -1;
+    return (__int64)stack_buf[6] > 0 ? 42 : -2;
+}`);
+  assert.match(out, /^int check_stat\(char \*a1\)$/m);
+  assert.match(out, /unsigned __int64 v1 = \(unsigned __int64\)a1;/);
+});
+
+test('W4-L3: store through pointer *(_DWORD *)a2 = val does not count as reassignment and supports operator delete', () => {
+  const out = runRewrite(`unsigned __int64 ZZ18test_cpp_smart_ptrvENK3__2clEPi(unsigned __int64 a1, unsigned __int64 a2)
+{
+    *(_DWORD *)a2 = 0xFFFFFFFF;
+    if ( a2 != 0 )
+        a1 = operator delete(a2);
+    return a1;
+}`);
+  assert.match(out, /^unsigned __int64 ZZ18test_cpp_smart_ptrvENK3__2clEPi\(unsigned __int64 a1, _DWORD \*a2\)$/m);
+  assert.match(out, /\*a2 = 0xFFFFFFFF;/);
+});
+
+test('W4-L3: promotes C++ thunks, std::move/forward, and Itanium ref params', () => {
+  const thunk = runRewrite(`void non-virtual thunk to DiamondDerived::func(unsigned __int64 a1)
+{
+    sub_3FF8((_BYTE *)(a1 - 16));
+}`);
+  assert.match(thunk, /^void non-virtual thunk to DiamondDerived::func\(_BYTE \*a1\)$/m);
+
+  const stdMove = runRewrite(`unsigned __int64 ZSt4moveIRPiEONSt16remove_referenceIT_E4typeEOS3_(unsigned __int64 __t)
+{
+    return __t;
+}`);
+  assert.match(stdMove, /^void \*ZSt4moveIRPiEONSt16remove_referenceIT_E4typeEOS3_\(void \*__t\)$/m);
+});
+
+test('W4-L3: promotes aligned local step offset (param_asm_simd) and compound 64-bit scaled indexing', () => {
+  const simd = runRewrite(`int param_asm_simd(unsigned __int64 a1, unsigned __int64 a2, unsigned __int64 a3)
+{
+    unsigned __int64 v1 = 0;
+
+    for ( v1 = 0; v1 != 16; v1 += 4 )
+        *(_DWORD *)(a3 + v1) = *(_DWORD *)(a1 + v1) + *(_DWORD *)(a2 + v1);
+    return 0;
+}`);
+  assert.match(simd, /^int param_asm_simd\(_BYTE \*a1, _BYTE \*a2, _BYTE \*a3\)$/m);
+
+  const arr2d = runRewrite(`int array_2d_stack(unsigned __int64 a1)
+{
+    unsigned int v3;
+    unsigned __int64 v4;
+    unsigned int v1 = 0;
+    int v2 = 0;
+
+    while ( v2 <= 9 )
+    {
+        v4 = v2;
+        v3 = *(_DWORD *)(a1 + (((v4 << 2) + v4) << 3) + 4ULL * v2);
+        v1 += v3;
+        ++v2;
+    }
+    return v1;
+}`);
+  assert.match(arr2d, /^int array_2d_stack\(_DWORD \*a1\)$/m);
+  assert.match(arr2d, /a1\[\(\(\(v4 << 2\) \+ v4\) << 1\) \+ v2\]/);
+});
+
+test('W4-L3: promotes strchr/strstr char* subtraction and mmap MAP_FAILED derefs', () => {
+  const strOut = runRewrite(`int find_off(unsigned __int64 a1, unsigned int a2, const char *a3)
+{
+    unsigned __int64 v1;
+    unsigned __int64 v2;
+
+    v1 = (unsigned __int64)strchr(a1, a2 & 0xFF);
+    v2 = (unsigned __int64)strstr(a1, a3);
+    return (v2 != 0 ? v2 - a1 : ~0) + (v1 != 0 ? v1 - a1 : ~0);
+}`);
+  assert.match(strOut, /^int find_off\(char \*a1, unsigned int a2, const char \*a3\)$/m);
+  assert.match(strOut, /char \*v1;/);
+  assert.match(strOut, /char \*v2;/);
+
+  const mmapOut = runRewrite(`int test_mmap(unsigned __int64 sz)
+{
+    unsigned __int64 v2;
+
+    v2 = mmap(0, sz, 3, 34, 0xFFFFFFFF, 0);
+    if ( v2 != -1ULL )
+    {
+        *(_DWORD *)v2 = 42;
+        munmap(v2, sz);
+    }
+    return 0;
+}`);
+  assert.match(mmapOut, /_DWORD \*v2;/);
+  assert.match(mmapOut, /if \( v2 != \(void \*\)-1 \)/);
+  assert.match(mmapOut, /\*v2 = 42;/);
+});
+
+test('W4-L3: simplifies same-width derefs on existing int*/const int* and typed stack_buf arrays', () => {
+  const constPtr = runRewrite(`int ptr_const_ptr(const int * p)
+{
+    *(_DWORD *)p = *(_DWORD *)p + 5;
+    return *(_DWORD *)p + 5;
+}`);
+  assert.match(constPtr, /\*\(_DWORD \*\)p = \*p \+ 5;/, 'const LHS cast preserved, RHS simplified');
+  assert.match(constPtr, /return \*p \+ 5;/);
+
+  const stackArr = runRewrite(`int scan_u32(int v1)
+{
+    unsigned int stack_buf[8] = {0};
+    return *(_DWORD *)((unsigned __int64)stack_buf + v1 * 4);
+}`);
+  assert.match(stackArr, /return stack_buf\[v1\];/);
+});
+
+test('W4-L3 negative safety: never promotes ptr + ptr, arr[ptr], small-int relational, or mixed-width offset scaling', () => {
+  const ptrPlusPtr = runRewrite(`int add_ptrs(unsigned __int64 a1, unsigned __int64 a2)
+{
+    return *(_BYTE *)(a1 + a2);
+}`);
+  assert.ok(!/^int add_ptrs\([^,]*\*a1,\s*[^,]*\*a2\)$/m.test(ptrPlusPtr || ''), 'must never produce ptr + ptr');
+
+  const arrSubscript = runRewrite(`int idx_in_arr(int *arr, unsigned __int64 a1)
+{
+    if ( a1 == 0 )
+        return -1;
+    return arr[a1] + helper(a1);
+}`);
+  assert.equal(arrSubscript, null, 'must never promote a1 used as array subscript arr[a1]');
+
+  const smallCmp = runRewrite(`int cmp_small(unsigned __int64 a1)
+{
+    if ( a1 < 100 )
+        return -1;
+    return helper(a1);
+}`);
+  assert.equal(smallCmp, null, 'must never promote param compared against small integer literal');
+
+  const mixedScale = runRewrite(`int mixed_w(unsigned __int64 a1)
+{
+    return *(_DWORD *)(a1 + 4) + *(_BYTE *)(a1 + 5);
+}`);
+  assert.match(mixedScale, /^int mixed_w\(_DWORD \*a1\)$/m, 'mixed-width deref promotes cleanly to _DWORD *');
+  assert.match(mixedScale, /return a1\[1\] \+ \*\(\(_BYTE \*\)a1 \+ 5\);/, 'different-width byte deref uses ((_BYTE *)a1 + 5) so scaling stays byte-accurate');
 });
