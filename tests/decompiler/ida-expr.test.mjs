@@ -556,3 +556,141 @@ test('W4-L2 safety: preserves float-to-int-to-uint saturation, signed/unsigned c
   assert.equal(out.stmts[8], '{ unsigned __int64 __ca = (unsigned __int64)vp; }');
   assert.equal(out.stmts[12], 'return (int)d;');
 });
+
+test('W5-L2: narrows fitsSigned 64-bit locals, tracks curU32/globalU32/globalI32, and strips compound/float/char/NEON/sub_* casts', () => {
+  const out = runTidy({
+    sig: 'int w5_fn(int n, unsigned int u, unsigned __int64 x64, void *vp, unsigned __int64 cb, double d, float f)',
+    params: [
+      ['n', 'int'],
+      ['u', 'unsigned int'],
+      ['x64', 'unsigned __int64'],
+      ['vp', 'void *'],
+      ['cb', 'unsigned __int64'],
+      ['d', 'double'],
+      ['f', 'float'],
+    ],
+    decls: [
+      'unsigned __int64 s64 = n;',
+      'unsigned __int64 v1 = 0;',
+      'unsigned __int64 v2 = 0;',
+      'unsigned __int64 v3 = 0;',
+      'unsigned __int64 v4 = 0;',
+      'unsigned __int64 i = 0;',
+      'unsigned int r32 = 0;',
+      'double dr = 0.0;',
+      'unsigned __int128 v8 = 0;',
+      'unsigned __int128 v10 = 0;',
+    ],
+    stmts: [
+      'if ((int)s64 >= 1) {',
+      '((void (*)(unsigned __int64))cb)(s64);',
+      '}',
+      'v1 = (x64 >> 48) & 0x7FFF;',
+      'if (u > 0) {',
+      'r32 += (int)u;',
+      '}',
+      'if ((unsigned int)v1 == u) {',
+      'v4 -= (unsigned int)v1;',
+      '}',
+      'v2 = pthread_create((pthread_t *)vp, 0, (void *(*)(void *))cb, vp);',
+      'if ((unsigned int)v2 != 0) {',
+      'return -1;',
+      '}',
+      'do {',
+      'v3 = *(_BYTE *)vp;',
+      '} while ((unsigned int)v3 != 0);',
+      'for (i = 0; i != 10; ++i) {',
+      'v3 = (unsigned int)(u == (unsigned int)i ? i : 0);',
+      '}',
+      'r32 = (int)(u & 0xFF00) >> 8;',
+      'dr = 1.0 / (double)f;',
+      'if (vp == (void *)0) {',
+      'return r32 + (unsigned int)sub_3750(vp, 0);',
+      '}',
+      '{ unsigned __int128 __vr = 0; for (int __k = 0; __k < 8; ++__k) { unsigned __int8 __a = (unsigned __int8)(v10 >> (0 + __k * 8)); __vr |= (unsigned __int128)(unsigned __int16)((unsigned __int16)__a << 0) << (__k * 16); } v10 = __vr; }',
+      '{ unsigned __int128 __vr = 0; for (int __k = 0; __k < 4; ++__k) { unsigned int __a = (v8 >> (__k * 32)), __b = (unsigned int)(unsigned __int16)(v10 >> (0 + __k * 16)); __vr |= (unsigned __int128)(unsigned int)(__a + __b) << (__k * 32); } v8 = __vr; }',
+      'return (int)(v1 + (v4 >> 32));',
+    ],
+    ret: 'int',
+  });
+  assert.equal(out.decls[0], 'int s64 = n;');
+  assert.equal(out.stmts[0], 'if (s64 >= 1) {');
+  assert.equal(out.stmts[5], 'r32 += u;');
+  assert.equal(out.stmts[7], 'if (v1 == u) {');
+  assert.equal(out.stmts[8], 'v4 -= v1;');
+  assert.equal(out.stmts[11], 'if (v2 != 0) {');
+  assert.equal(out.stmts[16], '} while (v3 != 0);');
+  assert.equal(out.stmts[18], 'v3 = u == i ? i : 0;');
+  assert.equal(out.stmts[20], 'r32 = (u & 0xFF00) >> 8;');
+  assert.equal(out.stmts[21], 'dr = 1.0 / f;');
+  assert.equal(out.stmts[22], 'if (vp == 0) {');
+  assert.equal(out.stmts[23], 'return r32 + sub_3750(vp, 0);');
+  assert.doesNotMatch(out.stmts[25], /\(unsigned __int16\)/);
+  assert.doesNotMatch(out.stmts[26], /\(unsigned int\)\(__a \+ __b\)/);
+});
+
+test('W5-L2 return casts: strips redundant float, char, and _Bool return casts', () => {
+  const fOut = runTidy({
+    sig: 'float f_fn(float x)',
+    params: [['x', 'float']],
+    stmts: ['return (float)(0.5 + (double)x * 1.5);'],
+    ret: 'float',
+  });
+  assert.equal(fOut.stmts[0], 'return 0.5 + x * 1.5;');
+
+  const cOut = runTidy({
+    sig: 'char c_fn(char c, unsigned int v)',
+    params: [['c', 'char'], ['v', 'unsigned int']],
+    stmts: ['return v < 26 ? (unsigned int)c + 32 : (unsigned int)c;'],
+    ret: 'char',
+  });
+  assert.equal(cOut.stmts[0], 'return v < 26 ? (unsigned int)c + 32 : c;');
+
+  const bOut = runTidy({
+    sig: '_Bool b_fn(unsigned int v)',
+    params: [['v', 'unsigned int']],
+    stmts: ['return (int)(v & 1);'],
+    ret: '_Bool',
+  });
+  assert.equal(bOut.stmts[0], 'return v & 1;');
+});
+
+test('W5-L2 safety: preserves POSIX extern-uint64 (int) casts, signed cmp on curU32, high-bit mask shift, and addr-taken vars', () => {
+  const out = runTidy({
+    sig: 'int w5_safe(int fd, void *addr, int s, unsigned int u, unsigned __int64 x64)',
+    params: [
+      ['fd', 'int'],
+      ['addr', 'void *'],
+      ['s', 'int'],
+      ['u', 'unsigned int'],
+      ['x64', 'unsigned __int64'],
+    ],
+    decls: [
+      'unsigned __int64 v1 = 0;',
+      'unsigned __int64 v2 = 0;',
+      'unsigned int r32 = 0;',
+    ],
+    stmts: [
+      'if ((int)bind(fd, addr, 16) >= 0 && (int)setsockopt(fd, 1, 2, addr, 4) >= 0 && (int)listen(fd, 5) >= 0) {',
+      'v1 = (x64 >> 48) & 0x7FFF;',
+      'x64 = v1 << 40;',
+      'if ((unsigned int)v1 == s) {',
+      'r32 = (int)(u & 0x80000000) >> 8;',
+      '}',
+      'v2 = (unsigned int)u;',
+      'sub_1000(&v2);',
+      'if ((unsigned int)v2 == u) {',
+      'return r32;',
+      '}',
+      '}',
+      'return -1;',
+    ],
+    ret: 'int',
+  });
+  assert.match(out.stmts[0], /\(int\)bind\(/);
+  assert.match(out.stmts[0], /\(int\)setsockopt\(/);
+  assert.match(out.stmts[0], /\(int\)listen\(/);
+  assert.equal(out.stmts[3], 'if ((unsigned int)v1 == s) {');
+  assert.equal(out.stmts[4], 'r32 = (int)(u & 0x80000000) >> 8;');
+  assert.equal(out.stmts[8], 'if ((unsigned int)v2 == u) {');
+});
