@@ -756,21 +756,25 @@ test('groups same-type uninitialized decls across distinct register comments whi
   assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
 });
 
-test('orders uninitialized declarations as arrays -> pointers -> integers -> floats while preserving initialized order', () => {
+test('orders non-dependent declarations as pointers -> scalars by width -> arrays/buffers while preserving dependent initialized order', () => {
   const input = [
     rec(0, 'double f(int *a1, double a2)', { kind: 'sig' }),
     rec(0, '{'),
-    rec(1, 'double d1;'),
+    rec(1, 'float f1;'),
+    rec(1, 'char c1;'),
     rec(1, 'int v1;'),
+    rec(1, 'unsigned __int64 q1;'),
     rec(1, 'int *p1;'),
     rec(1, 'char buf[16];'),
-    rec(1, 'float f1;'),
+    rec(1, 'double d1;'),
     rec(1, 'int v2 = *a1;'),
     rec(1, 'double d2 = a2 + v2;'),
     blankRec(),
     rec(1, 'p1 = a1;'),
     rec(1, 'v1 = *p1;'),
-    rec(1, 'f1 = (float)v1;'),
+    rec(1, 'q1 = v1;'),
+    rec(1, 'c1 = (char)q1;'),
+    rec(1, 'f1 = (float)c1;'),
     rec(1, 'd1 = d2 + f1 + buf[0];'),
     rec(1, 'return d1;'),
     rec(0, '}'),
@@ -781,17 +785,21 @@ test('orders uninitialized declarations as arrays -> pointers -> integers -> flo
   assert.equal(render(out), [
     'double f(int *a1, double a2)',
     '{',
-    '    char buf[16];',
     '    int *p1;',
+    '    unsigned __int64 q1;',
     '    int v1;',
+    '    char c1;',
     '    double d1;',
     '    float f1;',
+    '    char buf[16];',
     '    int v2 = *a1;',
     '    double d2 = a2 + v2;',
     '',
     '    p1 = a1;',
     '    v1 = *p1;',
-    '    f1 = (float)v1;',
+    '    q1 = v1;',
+    '    c1 = (char)q1;',
+    '    f1 = (float)c1;',
     '    d1 = d2 + f1 + buf[0];',
     '    return d1;',
     '}',
@@ -898,4 +906,131 @@ test('still keeps braces when nested if-else ends with an open if before outer e
   const text = render(out ?? input);
   assert.match(text, /if \( a \)\n    \{/);
   assert.match(text, /\n    \}\n    else/);
+});
+
+// ============================================================================
+// 6. Wave 4: Zero-initialized scalar/pointer grouping, <= 72 char wrapping,
+//    pointer * repetition, width-ordered visual sorting, and init-order safety
+// ============================================================================
+
+test('groups same-type zero-initialized scalar declarations up to 4 per line / <= 72 chars with merged comments', () => {
+  const input = [
+    rec(0, 'double f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned __int64 v1 = 0;', { cmt: '// [sp+0x18]' }),
+    rec(1, 'unsigned int v2 = 0;', { cmt: '// [sp+0x10]' }),
+    rec(1, 'unsigned __int64 v3 = 0;', { cmt: '// [sp+0x20]' }),
+    rec(1, 'unsigned int v4 = 0;', { cmt: '// [sp+0x14]' }),
+    rec(1, 'unsigned int v5 = 0;', { cmt: '// [sp+0x1C]' }),
+    rec(1, 'unsigned int v6 = 0;', { cmt: '// [sp+0x24]' }),
+    rec(1, 'unsigned int v7 = 0;', { cmt: '// [sp+0x28]' }),
+    rec(1, 'double d1 = 0.0;', { cmt: '// d0' }),
+    rec(1, 'double d2 = 0.0;', { cmt: '// d1' }),
+    blankRec(),
+    rec(1, 'return v1 + v2 + v3 + v4 + v5 + v6 + v7 + d1 + d2 + a1;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'double f(int a1)',
+    '{',
+    '    unsigned __int64 v1 = 0, v3 = 0; // [sp+0x18], [sp+0x20]',
+    '    unsigned int v2 = 0, v4 = 0, v5 = 0, v6 = 0; // [sp+0x10], [sp+0x14], [sp+0x1C], [sp+0x24]',
+    '    unsigned int v7 = 0; // [sp+0x28]',
+    '    double d1 = 0.0, d2 = 0.0; // d0, d1',
+    '',
+    '    return v1 + v2 + v3 + v4 + v5 + v6 + v7 + d1 + d2 + a1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('wraps grouped zero-initialized declarations when exceeding 72 characters', () => {
+  const input = [
+    rec(0, 'unsigned __int64 f(void)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned __int64 accumulator_alpha = 0;'),
+    rec(1, 'unsigned __int64 accumulator_beta = 0;'),
+    rec(1, 'unsigned __int64 accumulator_gamma = 0;'),
+    blankRec(),
+    rec(1, 'return accumulator_alpha + accumulator_beta + accumulator_gamma;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false });
+  assert.ok(out);
+  const lines = render(out).split('\n');
+  const declLines = lines.slice(2, 4);
+  assert.deepEqual(declLines, [
+    '    unsigned __int64 accumulator_alpha = 0, accumulator_beta = 0;',
+    '    unsigned __int64 accumulator_gamma = 0;',
+  ]);
+  for (const l of declLines) {
+    assert.ok(l.trim().length <= 72, `expected <= 72 chars, got ${l.trim().length}: ${l.trim()}`);
+  }
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false }), null, 'second pass must be idempotent');
+});
+
+test('repeats * on every declarator when grouping zero-initialized pointers and never mixes pointer depths', () => {
+  const input = [
+    rec(0, 'int f(int *a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, '_DWORD *v1 = 0;', { cmt: '// [sp+0x10]' }),
+    rec(1, '_DWORD *v2 = 0;', { cmt: '// [sp+0x18]' }),
+    rec(1, '_DWORD **pp1 = NULL;'),
+    rec(1, '_DWORD **pp2 = NULL;'),
+    rec(1, '_DWORD scalar1 = 0;'),
+    rec(1, '_DWORD scalar2 = 0;'),
+    blankRec(),
+    rec(1, 'return (v1 == a1) + (v2 == a1) + (pp1 == pp2) + scalar1 + scalar2;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int *a1)',
+    '{',
+    '    _DWORD *v1 = 0, *v2 = 0; // [sp+0x10], [sp+0x18]',
+    '    _DWORD **pp1 = NULL, **pp2 = NULL;',
+    '    _DWORD scalar1 = 0, scalar2 = 0;',
+    '',
+    '    return (v1 == a1) + (v2 == a1) + (pp1 == pp2) + scalar1 + scalar2;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false }), null, 'second pass must be idempotent');
+});
+
+test('never reorders declarations whose initializer depends on another local variable while grouping pure zero-inits', () => {
+  const input = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1 = 0;'),
+    rec(1, 'int dep1 = a1 + v1;'),
+    rec(1, 'int dep2 = dep1 * 2;'),
+    rec(1, 'int v2 = 0;'),
+    rec(1, 'int dep3 = dep2 + v2;'),
+    rec(1, 'unsigned __int64 stack_buf[4] = {0};'),
+    blankRec(),
+    rec(1, 'return dep3 + (int)stack_buf[0];'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int a1)',
+    '{',
+    '    int v1 = 0, v2 = 0;',
+    '    unsigned __int64 stack_buf[4] = {0};',
+    '    int dep1 = a1 + v1;',
+    '    int dep2 = dep1 * 2;',
+    '    int dep3 = dep2 + v2;',
+    '',
+    '    return dep3 + (int)stack_buf[0];',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false }), null, 'second pass must be idempotent');
 });
