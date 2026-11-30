@@ -922,7 +922,7 @@ function planChunkedAnalysisFields(raw) {
       if (typeof value[0] === 'string') {
         totalEstimatedBytes += estimateStringArrayPackedBytes(value);
       } else {
-        totalEstimatedBytes += value.length;
+        totalEstimatedBytes += value.length * 128;
       }
     }
   }
@@ -976,13 +976,13 @@ function planChunkedAnalysisFields(raw) {
       }
       chunkedFields.push({ name:key, kind:'typed-array', ctor:value.constructor.name, length:value.length, ranges });
       chunkedKeySet.add(key);
-    } else if (Array.isArray(value) && value.length >= 100_000) {
+    } else if (Array.isArray(value) && value.length >= 4096) {
       let dense = true;
       for (let i = 0; i < value.length; i += 1) {
         if (!Object.hasOwn(value, i)) { dense = false; break; }
       }
       if (dense) {
-        const maxElems = 1_000_000;
+        const maxElems = 4096;
         const ranges = [];
         for (let start = 0; start < value.length; start += maxElems) {
           ranges.push([start, Math.min(value.length, start + maxElems)]);

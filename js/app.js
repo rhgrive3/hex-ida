@@ -3175,7 +3175,7 @@ export class App {
           binaryId = await this.backend.ensureBinaryId({ priority: 'current' });
         } catch {
           if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
-            clearTimeout(this._v6AutoDeferTimer); this._v6AutoDeferTimer = setTimeout(() => { if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) this._startV6AutoAnalysis(openEpoch, sliceIndex); }, 1500);
+            clearTimeout(this._v6AutoDeferTimer); this._v6AutoDeferTimer = setTimeout(() => { if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) this._startV6AutoAnalysis(openEpoch, sliceIndex); }, 5000);
           }
           return false;
         }

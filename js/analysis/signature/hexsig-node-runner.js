@@ -560,10 +560,19 @@ export async function runGlibcStructuralMatcher(app, { hubDir = DEFAULT_HEXSIG_H
     let effectiveInsns = 0;
     let lastX8Imm = -1, lastX8Age = 99;
     const nInsns = size >>> 2;
+    let seq20 = '', seq12 = '';
     for (let j = 0; j < nInsns; j++) {
       const w = dv.getUint32(j * 4, true);
       const cls = classifyArm64Op(w);
-      if (cls >= 0) { hist[cls]++; effectiveInsns++; }
+      if (cls >= 0) {
+        hist[cls]++;
+        effectiveInsns++;
+        if (seq20.length < 20) {
+          const ch = cls.toString(16);
+          seq20 += ch;
+          if (seq12.length < 12) seq12 += ch;
+        }
+      }
       if ((w & 0x7fe0001f) === 0x52800008) {
         lastX8Imm = (w >>> 5) & 0xffff; lastX8Age = 0;
       } else if (w === 0xd4000001 && lastX8Age <= 10 && lastX8Imm >= 0) {
@@ -603,7 +612,7 @@ export async function runGlibcStructuralMatcher(app, { hubDir = DEFAULT_HEXSIG_H
         adrpPage.delete(w & 0x1f);
       }
     }
-    feats.set(addr, { addr, end: bound, n: effectiveInsns, hist, syscalls: [...syscalls], consts, strings: [...strings] });
+    feats.set(addr, { addr, end: bound, n: effectiveInsns, hist, syscalls: [...syscalls], consts, strings: [...strings], seq20, seq12 });
   }
 
   const newlyNamed = [];
@@ -641,6 +650,38 @@ export async function runGlibcStructuralMatcher(app, { hubDir = DEFAULT_HEXSIG_H
     }
   }
 
+  // Pass 1C: Unique 20-insn register-agnostic opcode-sequence anchors (strict cosine + size verification)
+  if (db.uniqueSeq20) {
+    for (const f of feats.values()) {
+      if (namedByAddr.has(f.addr) || !f.seq20 || f.seq20.length !== 20) continue;
+      const name = db.uniqueSeq20[f.seq20];
+      if (!name) continue;
+      const rec = db.funcs?.[name];
+      if (!rec) continue;
+      const sizeSim = Math.min(f.n, rec.n) / Math.max(f.n, rec.n);
+      const opCos = cosineSim16(f.hist, rec.h);
+      if (sizeSim >= 0.72 && opCos >= 0.95) {
+        assign(f.addr, name, 0.91);
+      }
+    }
+  }
+
+  // Pass 1D: Unique 12-insn opcode-sequence + size-bucket anchors (strict cosine >= 0.97)
+  if (db.uniqueSeq12) {
+    for (const f of feats.values()) {
+      if (namedByAddr.has(f.addr) || !f.seq12 || f.seq12.length !== 12 || f.n > 40) continue;
+      const name = db.uniqueSeq12[`${f.seq12}:${Math.round(f.n / 2)}`];
+      if (!name) continue;
+      const rec = db.funcs?.[name];
+      if (!rec) continue;
+      const sizeSim = Math.min(f.n, rec.n) / Math.max(f.n, rec.n);
+      const opCos = cosineSim16(f.hist, rec.h);
+      if (sizeSim >= 0.85 && opCos >= 0.97) {
+        assign(f.addr, name, 0.89);
+      }
+    }
+  }
+
   // Pass 2: Iterative callgraph-anchored structural propagation (requires app.program)
   const prog = app?.program;
   if (prog && typeof prog.calleesOf === 'function') {
@@ -661,7 +702,7 @@ export async function runGlibcStructuralMatcher(app, { hubDir = DEFAULT_HEXSIG_H
       fnCallees.set(f.addr, cs);
     }
 
-    for (let iter = 0; iter < 6; iter++) {
+    for (let iter = 0; iter < 10; iter++) {
       const proposals = [];
       for (const f of feats.values()) {
         if (namedByAddr.has(f.addr) || f.n < 5) continue;
@@ -708,7 +749,22 @@ export async function runGlibcStructuralMatcher(app, { hubDir = DEFAULT_HEXSIG_H
           }
           const sharedEdges = sharedCallees + sharedCallers;
           if (sharedEdges === 0) continue;
-          if (sharedEdges === 1 && (opCos < 0.94 || sizeSim < 0.72)) continue;
+          if (sharedEdges === 1) {
+            // Only allow 1-edge propagation through a specific/rare neighbor (degree <= 6),
+            // never through ubiquitous hubs like free/malloc/memcpy/abort (eliminates libgcc FPs).
+            let hasRareEdge = false;
+            for (const nc of namedCallees) {
+              if (dbCalleeSet.has(nc) && (db.byCallee.get(nc)?.length ?? 99) <= 6) { hasRareEdge = true; break; }
+            }
+            if (!hasRareEdge) {
+              for (const nCaller of namedCallers) {
+                if (db.byCaller.get(nCaller)?.has(candName) && (db.byCaller.get(nCaller)?.size ?? 99) <= 6) { hasRareEdge = true; break; }
+              }
+            }
+            if (!hasRareEdge || opCos < 0.96 || sizeSim < 0.78) continue;
+          } else if (opCos < 0.91 || sizeSim < 0.55) {
+            continue;
+          }
 
           const unionEdges = Math.max(1, namedCallees.size + dbCalleeSet.size - sharedCallees + namedCallers.size);
           const edgeScore = sharedEdges / unionEdges;

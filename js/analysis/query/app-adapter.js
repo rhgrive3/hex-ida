@@ -589,7 +589,13 @@ function imageDecompilerOptions(app, model, options = {}) {
   const explicitRelocations = options.relocations ?? model?.relocations ?? slice?.relocations ?? slice?.info?.relocations ?? platformSlice?.relocations ?? info?.relocations
     ?? storeValue(app, 'relocations') ?? image?.relocations ?? app?.backend?.relocations ?? app?.relocations ?? null;
   const parsedRelocations = explicitRelocations == null && fileBytes instanceof Uint8Array
-    ? parseElfRelativeRelocations(fileBytes)
+    ? (() => {
+        const cache = (imageDecompilerOptions.__elfRelocCache ||= new WeakMap());
+        if (cache.has(fileBytes)) return cache.get(fileBytes);
+        const parsed = parseElfRelativeRelocations(fileBytes);
+        cache.set(fileBytes, parsed);
+        return parsed;
+      })()
     : null;
   const relocations = explicitRelocations ?? (parsedRelocations?.length ? parsedRelocations : null);
   const readBytes = options.readBytes

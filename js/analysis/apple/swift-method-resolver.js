@@ -209,27 +209,78 @@ export async function extractSwiftSymbolNames(model, opts = {}) {
   // Track vtable method labels by descriptor address so subclass overrides can reuse them.
   const methodLabelByAddr = new Map();
 
+  // Helper: find internal direct BL/B callee inside a short Swift allocating/deallocating wrapper
+  const findWrapperCallee = async (wrapperVa, maxInsns = 12, pickLast = false) => {
+    if (!read || wrapperVa == null || !isExecutableVa(wrapperVa, execRanges)) return null;
+    const base = BigInt(wrapperVa);
+    let buf;
+    try { buf = await read(base, maxInsns * 4); } catch { return null; }
+    if (!buf || buf.length < 4) return null;
+    const n = Math.min(maxInsns, buf.length >>> 2);
+    let picked = null;
+    for (let i = 0; i < n; i++) {
+      const insn = u32le(buf, i * 4);
+      const pc = base + BigInt(i * 4);
+      const op = (insn & 0xfc000000) >>> 0;
+      if (op === 0x94000000 || op === 0x14000000) {
+        const target = pc + signExtend26(insn) * 4n;
+        if (target !== base && isExecutableVa(target, execRanges)) {
+          if (!pickLast) return target;
+          picked = target;
+        }
+      }
+      if (isRetInsn(insn)) break;
+    }
+    return picked;
+  };
+
   // 1. Class deinitializers & ivar destroyers (highest specificity)
   for (const t of types) {
     const qual = qualifiedNameOf(t);
     if (!qual) continue;
-    if (t.destroy != null) emit(t.destroy, `${qual}.__deallocating_deinit`, 'swift-destroy');
+    if (t.destroy != null) {
+      emit(t.destroy, `${qual}.__deallocating_deinit`, 'swift-destroy');
+      const deinitVa = await findWrapperCallee(t.destroy, 10, false);
+      if (deinitVa != null) emit(deinitVa, `${qual}.deinit`, 'swift-deinit');
+    }
     if (t.ivarDestroyer != null) emit(t.ivarDestroyer, `${qual}.__ivar_destroyer`, 'swift-ivar-destroyer');
   }
 
-  // 2. Class vtable methods
+  // 2. Class vtable methods (correlate getter/setter/modify triplets with __swift5_fieldmd stored properties)
   for (const t of types) {
     const qual = qualifiedNameOf(t);
     if (!qual) continue;
     const methods = Array.isArray(t.vtable) && t.vtable.length ? t.vtable : (Array.isArray(t.methods) ? t.methods : []);
+    const fields = Array.isArray(t.fields) ? t.fields.filter((f) => f && f.name) : [];
+    let fieldCursor = 0;
+    let activeField = null;
     let initCount = 0;
     for (const m of methods) {
       if (!m) continue;
-      const isInit = ((Number(m.flags ?? 0) & 0x0f) === 1);
-      const label = formatVTableMethodLabel(m, initCount);
+      const kind = Number(m.flags ?? 0) & 0x0f;
+      const isInit = (kind === 1);
+      let label = formatVTableMethodLabel(m, initCount);
+      if (kind === 2 && fieldCursor < fields.length) {
+        activeField = fields[fieldCursor++].name;
+        label = `${activeField}.getter`;
+      } else if (kind === 3 && activeField) {
+        label = `${activeField}.setter`;
+      } else if (kind === 4 && activeField) {
+        label = `${activeField}.modify`;
+      } else if (kind === 5 && activeField) {
+        label = `${activeField}.read`;
+      } else {
+        activeField = null;
+      }
       if (isInit) initCount++;
       if (m.address != null) methodLabelByAddr.set(BigInt(m.address).toString(), label);
-      if (m.impl != null) emit(m.impl, `${qual}.${label}`, 'swift-vtable');
+      if (m.impl != null) {
+        emit(m.impl, `${qual}.${label}`, 'swift-vtable');
+        if (isInit) {
+          const initVa = await findWrapperCallee(m.impl, 16, true);
+          if (initVa != null) emit(initVa, `${qual}.init`, 'swift-init');
+        }
+      }
     }
   }
 

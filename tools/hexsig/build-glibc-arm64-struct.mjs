@@ -88,7 +88,16 @@ export function extractArm64CodeFeatures(bytes) {
       }
     }
   }
-  return { effectiveInsns, hist, syscalls: [...new Set(syscalls)], consts: [...consts].slice(0, 8) };
+  let seq20 = '', seq12 = '';
+  for (let i = 0; i < nInsns && seq20.length < 20; i++) {
+    const cls = classifyArm64Insn(dv.getUint32(i * 4, true));
+    if (cls >= 0) {
+      const ch = cls.toString(16);
+      seq20 += ch;
+      if (seq12.length < 12) seq12 += ch;
+    }
+  }
+  return { effectiveInsns, hist, syscalls: [...new Set(syscalls)], consts: [...consts].slice(0, 8), seq20, seq12 };
 }
 
 function readCString(buf, off, maxLen = 128) {
@@ -272,6 +281,8 @@ function parseElfObject(buf) {
       hist: feat.hist,
       syscalls: feat.syscalls,
       consts: feat.consts,
+      seq20: feat.seq20,
+      seq12: feat.seq12,
       callees: [...callees].filter((c) => c !== primaryName),
       strings: [...strings],
     });
@@ -342,11 +353,40 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     };
   }
 
+  // 2b. Unique 20-insn opcode-class sequence anchors (register & stack-frame agnostic)
+  const seq20Owners = new Map();
+  for (const fn of byName.values()) {
+    if (fn.seq20 && fn.seq20.length === 20) {
+      if (!seq20Owners.has(fn.seq20)) seq20Owners.set(fn.seq20, []);
+      seq20Owners.get(fn.seq20).push(fn.name);
+    }
+  }
+  const uniqueSeq20 = {};
+  for (const [seq, list] of seq20Owners) {
+    if (list.length === 1) uniqueSeq20[seq] = list[0];
+  }
+
+  // 2c. Unique 12-insn opcode-class sequence + exact-size-bucket anchors for medium funcs
+  const seq12Owners = new Map();
+  for (const fn of byName.values()) {
+    if (fn.seq12 && fn.seq12.length === 12 && fn.effectiveInsns >= 12 && fn.effectiveInsns <= 40) {
+      const key = `${fn.seq12}:${Math.round(fn.effectiveInsns / 2)}`;
+      if (!seq12Owners.has(key)) seq12Owners.set(key, []);
+      seq12Owners.get(key).push(fn.name);
+    }
+  }
+  const uniqueSeq12 = {};
+  for (const [k, list] of seq12Owners) {
+    if (list.length === 1) uniqueSeq12[k] = list[0];
+  }
+
   const db = {
-    version: 1,
+    version: 2,
     source: 'debian-12-glibc-2.36-arm64',
     uniqueStrings,
     uniqueSyscalls,
+    uniqueSeq20,
+    uniqueSeq12,
     funcs,
   };
   const json = JSON.stringify(db);
