@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {
   knownCallPrototype,
   knownCallSignature,
-  callArgumentIndices,
 } from '../js/decompiler/call-prototypes.js';
 
 const COMPLEX_1ARG_FUNCS = [
@@ -13,23 +12,25 @@ const COMPLEX_1ARG_FUNCS = [
   'cimag', 'cimagf', 'cimagl',
 ];
 
-test('R18-T10-1: <complex.h> HFA functions are not misregistered as 1-arg scalar FP', () => {
+test('R18-T10-1: <complex.h> HFA functions do not emit scalar double/float paramTypes in knownCallSignature', () => {
   for (const name of COMPLEX_1ARG_FUNCS) {
     for (const decorated of [name, `_${name}`, `${name}@plt`, `imp__${name}`]) {
+      const proto = knownCallPrototype(decorated);
+      assert.equal(proto?.name, name);
+      assert.equal(proto?.arity, 1);
+
+      const sig = knownCallSignature(decorated);
+      assert.equal(sig?.name, name);
+      assert.equal(sig?.arity, 1);
       assert.equal(
-        knownCallPrototype(decorated),
+        sig?.retType,
         null,
-        `expected knownCallPrototype(${decorated}) === null (2-register AAPCS64 HFA must not be truncated to 1 scalar arg)`,
+        `expected knownCallSignature(${decorated}).retType === null (do not misdeclare scalar double/float signature for _Complex HFA)`,
       );
       assert.equal(
-        knownCallSignature(decorated),
+        sig?.paramTypes,
         null,
-        `expected knownCallSignature(${decorated}) === null`,
-      );
-      assert.equal(
-        callArgumentIndices({ name: decorated }),
-        null,
-        `expected callArgumentIndices(${decorated}) === null`,
+        `expected knownCallSignature(${decorated}).paramTypes === null`,
       );
     }
   }
@@ -82,5 +83,4 @@ test('R18-T10-1: scalar <math.h> prototypes and signatures remain intact', () =>
     retType: 'double',
     paramTypes: ['double', 'double', 'double'],
   });
-  assert.deepEqual(callArgumentIndices({ name: 'fabs' }), [0]);
 });

@@ -595,7 +595,7 @@ function classifyUnsupportedArm64Insn(word, insn, wordCount = 0) {
 }
 
 
-const WASM_GENERAL_LIBC_SPECS = {
+export const WASM_GENERAL_LIBC_SPECS = {
   malloc: { hdr: '<stdlib.h>', ret: 'x0', call: '(uint64)(uintptr_t)malloc((size_t)x0)', regs: ['x0'], needUintptr: true },
   calloc: { hdr: '<stdlib.h>', ret: 'x0', call: '(uint64)(uintptr_t)calloc((size_t)x0, (size_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
   realloc: { hdr: '<stdlib.h>', ret: 'x0', call: '(uint64)(uintptr_t)realloc((void *)(uintptr_t)x0, (size_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
@@ -826,8 +826,8 @@ const WASM_GENERAL_LIBC_SPECS = {
   erfc: { hdr: '<math.h>', ret: 'd0', call: 'erfc(d0)', regs: ['d0'] },
   tgamma: { hdr: '<math.h>', ret: 'd0', call: 'tgamma(d0)', regs: ['d0'] },
   lgamma: { hdr: '<math.h>', ret: 'd0', call: 'lgamma(d0)', regs: ['d0'] },
-  lround: { hdr: '<math.h>', ret: 'x0', call: '(uint64)(int64_t)lround(d0)', regs: ['d0'], needInt64: true },
-  llround: { hdr: '<math.h>', ret: 'x0', call: '(uint64)(int64_t)llround(d0)', regs: ['d0'], needInt64: true },
+  lround: { hdr: '<math.h>', ret: 'x0', call: '(uint64)(int64_t)lround(d0)', regs: ['d0', 'x0'], needInt64: true },
+  llround: { hdr: '<math.h>', ret: 'x0', call: '(uint64)(int64_t)llround(d0)', regs: ['d0', 'x0'], needInt64: true },
   sinf: { hdr: '<math.h>', ret: 'd0', call: '(double)sinf((float)d0)', regs: ['d0'] },
   cosf: { hdr: '<math.h>', ret: 'd0', call: '(double)cosf((float)d0)', regs: ['d0'] },
   tanf: { hdr: '<math.h>', ret: 'd0', call: '(double)tanf((float)d0)', regs: ['d0'] },
@@ -882,6 +882,14 @@ const WASM_GENERAL_LIBC_SPECS = {
   ungetc: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)ungetc((int)x0, (FILE *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
   remove: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)remove((const char *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   rename: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)rename((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  cabs: { hdr: '<complex.h>', ret: 'd0', call: 'cabs(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  cabsf: { hdr: '<complex.h>', ret: 'd0', call: '(double)cabsf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  carg: { hdr: '<complex.h>', ret: 'd0', call: 'carg(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  cargf: { hdr: '<complex.h>', ret: 'd0', call: '(double)cargf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  creal: { hdr: '<complex.h>', ret: 'd0', call: 'creal(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  crealf: { hdr: '<complex.h>', ret: 'd0', call: '(double)crealf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  cimag: { hdr: '<complex.h>', ret: 'd0', call: 'cimag(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  cimagf: { hdr: '<complex.h>', ret: 'd0', call: '(double)cimagf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
 };
 
 const WASM_LIBC_ALIASES = {
@@ -922,7 +930,7 @@ const C_RESERVED_IDENTIFIERS = new Set([
   'uintptr_t', 'intptr_t', 'size_t', 'ssize_t', 'uint128', 'vector128', 'id', 'sp',
 ]);
 
-const STANDARD_C_POSIX_DECLARED = new Set([
+export const STANDARD_C_POSIX_DECLARED = new Set([
   ...Object.entries(WASM_GENERAL_LIBC_SPECS)
     .filter(([, spec]) => spec && spec.hdr && !spec.proto)
     .map(([name]) => name),
@@ -950,6 +958,26 @@ const STANDARD_C_POSIX_DECLARED = new Set([
   'remove', 'rename', 'tmpfile', 'getline', 'getdelim',
   'time', 'clock', 'difftime', 'mktime', 'strftime', 'localtime', 'gmtime',
   'pthread_create', 'pthread_join', 'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_init', 'pthread_mutex_destroy',
+  // <complex.h>
+  'cabs', 'cabsf', 'cabsl', 'carg', 'cargf', 'cargl',
+  'creal', 'crealf', 'creall', 'cimag', 'cimagf', 'cimagl',
+  'conj', 'conjf', 'conjl', 'cproj', 'cprojf', 'cprojl',
+  'csqrt', 'csqrtf', 'csqrtl', 'cexp', 'cexpf', 'cexpl',
+  'clog', 'clogf', 'clogl', 'cpow', 'cpowf', 'cpowl',
+  'csin', 'csinf', 'csinl', 'ccos', 'ccosf', 'ccosl', 'ctan', 'ctanf', 'ctanl',
+  'casin', 'cacos', 'catan', 'csinh', 'ccosh', 'ctanh', 'casinh', 'cacosh', 'catanh',
+  // <netdb.h>
+  'gethostbyname', 'gethostbyaddr', 'getaddrinfo', 'freeaddrinfo',
+  'gai_strerror', 'getservbyname', 'getprotobyname',
+  // <arpa/inet.h>
+  'inet_addr', 'inet_ntoa', 'inet_pton', 'inet_ntop',
+  'htons', 'htonl', 'ntohs', 'ntohl',
+  // <sys/socket.h>
+  'socket', 'bind', 'listen', 'accept', 'connect',
+  'send', 'recv', 'sendto', 'recvfrom',
+  'setsockopt', 'getsockopt', 'shutdown',
+  // <unistd.h> (additional POSIX functions)
+  'access', 'isatty', 'getopt', 'fork', 'execvp', 'pipe', 'dup', 'dup2',
 ]);
 
 const STANDARD_C_VOID_RETURN_FUNCS = new Set([
@@ -958,6 +986,7 @@ const STANDARD_C_VOID_RETURN_FUNCS = new Set([
     .map(([name]) => name),
   '_Exit', 'quick_exit', 'qsort_r', 'srandom', 'setbuf', 'longjmp', 'siglongjmp',
   'tzset', 'openlog', 'closelog', 'syslog', 'assert', '__assert_fail', '__stack_chk_fail',
+  'freeaddrinfo',
 ]);
 
 function sanitizeCallSymbolName(raw, hex, usedNames) {
@@ -2430,7 +2459,7 @@ function applyFunctionPrototypeToC(text, proto) {
   return lines.join('\n');
 }
 
-function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
+export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
   const isObjcContext = (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')))
     || text.includes('typedef void * SEL;');
   let preText = text;
@@ -2572,7 +2601,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
             if (outLines[li].includes(assignCall)) {
               outLines[li] = outLines[li].replaceAll(assignCall, `x0 = ${callExpr};`);
             } else if (outLines[li].includes(retCall)) {
-              outLines[li] = outLines[li].replaceAll(retCall, `return ${callExpr};`);
+              outLines[li] = outLines[li].replaceAll(retCall, outerIsVoid ? `${callExpr}; return;` : `return ${callExpr};`);
             } else {
               outLines[li] = outLines[li].replaceAll(bareCall, `x0 = ${callExpr};`);
             }
@@ -2585,11 +2614,11 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
           out = out.replaceAll(bareCall, `${spec.call};`);
         } else if (spec.ret === 'd0') {
           out = out.replaceAll(assignCall, `d0 = ${spec.call};`);
-          out = out.replaceAll(retCall, `return ${spec.call};`);
+          out = out.replaceAll(retCall, outerIsVoid ? `${spec.call}; return;` : `return ${spec.call};`);
           out = out.replaceAll(bareCall, `d0 = ${spec.call};`);
         } else {
           out = out.replaceAll(assignCall, `x0 = ${spec.call};`);
-          out = out.replaceAll(retCall, `return ${spec.call};`);
+          out = out.replaceAll(retCall, outerIsVoid ? `${spec.call}; return;` : `return ${spec.call};`);
           out = out.replaceAll(bareCall, `x0 = ${spec.call};`);
         }
       }
@@ -2765,7 +2794,9 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       changed = true;
       const outerIsVoid = /^void\s+[A-Za-z_][A-Za-z0-9_]*\(/m.test(out);
       out = rewriteHelperCalls(out, outerIsVoid ? 'void' : 'nonvoid', helperInfo).code;
-      // If helper expects more integer parameters than the outer function declared (tail-call forwarding), widen outer signature
+      // If helper expects more integer parameters than the outer function declared AND the outer
+      // function actually forwards an unassigned x{k} register into sub_${hex} (tail-call forwarding),
+      // widen the outer signature only up to the highest genuinely forwarded parameter.
       if (helperInfo.gi > 0) {
         const outerSigM = out.match(/^(void|int|uint64|float|double) ([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)\n\{/m);
         if (outerSigM) {
@@ -2774,16 +2805,38 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
             : outerSigM[3].split(',').map((s) => s.trim());
           const curIntCnt = outerParams.filter((x) => x.startsWith('uint64 a')).length;
           if (helperInfo.gi > curIntCnt) {
-            const fpParams = outerParams.filter((x) => !x.startsWith('uint64 a'));
-            const newIntParams = [];
-            for (let k = 1; k <= helperInfo.gi; k++) newIntParams.push(`uint64 a${k}`);
-            const allP = [...newIntParams, ...fpParams].join(', ');
-            out = out.replace(outerSigM[0], `${outerSigM[1]} ${outerSigM[2]}(${allP})\n{`);
-            for (let k = curIntCnt; k < helperInfo.gi; k++) {
-              out = out.replace(new RegExp(`^    uint64 x${k} = 0;$`, 'm'), `    uint64 x${k} = a${k + 1};`);
-              if (!out.includes(`uint64 x${k} `)) {
-                const bi = out.indexOf(')\n{\n');
-                if (bi >= 0) out = out.slice(0, bi + 4) + `    uint64 x${k} = a${k + 1};\n` + out.slice(bi + 4);
+            const bodyStartIdx = out.indexOf(outerSigM[0]) + outerSigM[0].length;
+            const bodyLines = out.slice(bodyStartIdx).split('\n');
+            const callNeedle = `sub_${hex}(`;
+            const callLineIndices = [];
+            for (let li = 0; li < bodyLines.length; li += 1) {
+              if (bodyLines[li].includes(callNeedle)) callLineIndices.push(li);
+            }
+            let neededIntCnt = curIntCnt;
+            if (callLineIndices.length > 0) {
+              for (let k = curIntCnt; k < helperInfo.gi; k += 1) {
+                const assignRe = new RegExp(`^\\s*x${k}\\s*=`);
+                const forwardedAtAnyCall = callLineIndices.some((callLi) => {
+                  for (let j = callLi - 1; j >= 0; j -= 1) {
+                    if (assignRe.test(bodyLines[j])) return false;
+                  }
+                  return true;
+                });
+                if (forwardedAtAnyCall) neededIntCnt = k + 1;
+              }
+            }
+            if (neededIntCnt > curIntCnt) {
+              const fpParams = outerParams.filter((x) => !x.startsWith('uint64 a'));
+              const newIntParams = [];
+              for (let k = 1; k <= neededIntCnt; k++) newIntParams.push(`uint64 a${k}`);
+              const allP = [...newIntParams, ...fpParams].join(', ');
+              out = out.replace(outerSigM[0], `${outerSigM[1]} ${outerSigM[2]}(${allP})\n{`);
+              for (let k = curIntCnt; k < neededIntCnt; k++) {
+                out = out.replace(new RegExp(`^    uint64 x${k} = 0;$`, 'm'), `    uint64 x${k} = a${k + 1};`);
+                if (!out.includes(`uint64 x${k} `)) {
+                  const bi = out.indexOf(')\n{\n');
+                  if (bi >= 0) out = out.slice(0, bi + 4) + `    uint64 x${k} = a${k + 1};\n` + out.slice(bi + 4);
+                }
               }
             }
           }
@@ -2906,6 +2959,9 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
           out = out.replaceAll(`return ${bareCall};`, `${callExpr}; ${voidTailRet}`);
           out = out.replaceAll(bareCall, callExpr);
         } else {
+          if (isCurrentFuncVoid) {
+            out = out.replaceAll(`return ${bareCall};`, `${callExpr}; return;`);
+          }
           out = out.replaceAll(bareCall, callExpr);
         }
       }
@@ -3105,7 +3161,19 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     if (r.startsWith('x')) {
       if (!isLocalVarDeclared(out, r)) { const rIdx = Number(r.slice(1)); const hasParam = Number.isInteger(rIdx) && out.includes(`uint64 a${rIdx + 1}`); missingLocals.push(`    uint64 ${r} = ${hasParam ? `a${rIdx + 1}` : '0'};`); }
     } else if (r.startsWith('d')) {
-      if (!isLocalVarDeclared(out, r)) missingLocals.push(`    double ${r} = 0.0;`);
+      if (!isLocalVarDeclared(out, r)) {
+        const dIdx = Number(r.slice(1));
+        const fpSigM = out.match(/^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\(([^)]*)\)\n\{/m);
+        let fpInit = '0.0';
+        if (Number.isInteger(dIdx) && fpSigM) {
+          const fpParams = fpSigM[1].split(',').map((s) => s.trim()).filter((s) => /^(?:double|float)\s+/.test(s));
+          if (dIdx >= 0 && dIdx < fpParams.length) {
+            const pName = extractCParamName(fpParams[dIdx]);
+            if (pName) fpInit = pName;
+          }
+        }
+        missingLocals.push(`    double ${r} = ${fpInit};`);
+      }
     }
   }
   if (missingLocals.length > 0) {
