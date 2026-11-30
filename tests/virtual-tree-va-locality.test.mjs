@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildVirtualFolderTree } from '../js/analysis/virtual-tree.js';
+import { buildSemanticNames } from '../js/analysis/semantic-namer.js';
 
 function assertTreeInvariants(tree) {
   const s = tree.stats;
@@ -408,5 +409,98 @@ describe('virtual-tree VA-locality (sandwich) classification', () => {
     assert.equal(tree.stats.vaLocalityClassCount, 0);
     assert.equal(tree.stats.vaLocalityNamespaceCount, 1);
     assertTreeInvariants(tree);
+  });
+
+  it('merges missing Tier-1 anchors even when Tier-2 functions exist with BigUint64Array functions', () => {
+    const anchorL = 0x109000000n;
+    const mid1 = 0x109000040n;
+    const anchorR = 0x109000080n; // absent from o.functions
+    const tier2InFnList = 0x109000100n; // present in o.functions, assigned to Tier-2 role
+
+    const unifiedMetadata = {
+      methodsByFn: new Map([
+        [anchorL, { fnVa: anchorL, className: 'Game::System::Coin', language: 'cpp' }],
+        [anchorR, { fnVa: anchorR, className: 'Game::System::Coin', language: 'cpp' }],
+      ]),
+    };
+
+    const tree = buildVirtualFolderTree({
+      unifiedMetadata,
+      functions: new BigUint64Array([anchorL, mid1, tier2InFnList]),
+      stringsByFunc: new Map([
+        [tier2InFnList, ['AES-256-GCM', 'SHA256 digest']],
+      ]),
+    });
+
+    assert.equal(tree.functionToFolderId.get(tier2InFnList), 'Roles/Crypto');
+    assert.equal(tree.functionToFolderId.get(anchorR), 'Game/System/Coin');
+    assert.equal(tree.functionToFolderId.get(mid1), 'Game/System/Coin');
+    assert.equal(tree.vaLocalityByAddr.get(mid1), 'va-locality-class');
+    assert.equal(tree.getFunctionSource(mid1), 'va-locality-class');
+
+    assert.equal(tree.stats.tier1Count, 2);
+    assert.equal(tree.stats.tier2Count, 1);
+    assert.equal(tree.stats.tier3Count, 1);
+    assert.equal(tree.stats.tier4Count, 0);
+    assert.equal(tree.stats.vaLocalityCount, 1);
+    assert.equal(tree.stats.vaLocalityClassCount, 1);
+    assert.equal(tree.stats.vaLocalityNamespaceCount, 0);
+    assertTreeInvariants(tree);
+  });
+
+  it('does not inflate semantic-namer confidence for VA-locality-placed functions', () => {
+    const anchorL = 0x10a000000n;
+    const vaLocZero = 0x10a000040n; // zero direct evidence -> must stay low
+    const vaLocWithString = 0x10a000080n; // single direct string -> medium (not high)
+    const anchorR = 0x10a0000c0n; // true Tier-1 anchor with direct string -> high
+
+    const unifiedMetadata = {
+      methodsByFn: new Map([
+        [anchorL, { fnVa: anchorL, className: 'Game::System::Coin', language: 'cpp' }],
+        [anchorR, { fnVa: anchorR, className: 'Game::System::Coin', language: 'cpp' }],
+      ]),
+    };
+    const stringsByFunc = new Map([
+      [vaLocWithString, ['save_coin_balance']],
+      [anchorR, ['save_coin_balance']],
+    ]);
+    const functions = new BigUint64Array([anchorL, vaLocZero, vaLocWithString, anchorR]);
+
+    const virtualTree = buildVirtualFolderTree({
+      unifiedMetadata,
+      functions,
+    });
+
+    assert.equal(virtualTree.functionToFolderId.get(vaLocZero), 'Game/System/Coin');
+    assert.equal(virtualTree.vaLocalityByAddr.get(vaLocZero), 'va-locality-class');
+    assert.equal(virtualTree.vaLocalityByAddr.get(vaLocWithString), 'va-locality-class');
+
+    const semantic = buildSemanticNames({
+      unifiedMetadata,
+      virtualTree,
+      stringsByFunc,
+      functions,
+    });
+
+    const cardZero = semantic.byFunction.get(vaLocZero);
+    assert.ok(cardZero, 'VA-locality zero-evidence function should have a semantic card');
+    assert.equal(cardZero.naming.confidence, 'low');
+    assert.equal(cardZero.naming.nameEn, null);
+    assert.equal(cardZero.folderPath, 'Game/System/Coin');
+
+    const cardWithStr = semantic.byFunction.get(vaLocWithString);
+    assert.ok(cardWithStr, 'VA-locality function with string should have a semantic card');
+    assert.equal(cardWithStr.naming.confidence, 'medium');
+
+    const cardAnchorL = semantic.byFunction.get(anchorL);
+    assert.equal(cardAnchorL.naming.confidence, 'medium');
+
+    const cardAnchorR = semantic.byFunction.get(anchorR);
+    assert.equal(cardAnchorR.naming.confidence, 'high');
+
+    assert.equal(semantic.byFunction.size, virtualTree.functionToFolderId.size);
+    assert.equal(semantic.stats.highCount, 1);
+    assert.equal(semantic.stats.mediumCount, 2);
+    assert.equal(semantic.stats.lowCount, 1);
   });
 });

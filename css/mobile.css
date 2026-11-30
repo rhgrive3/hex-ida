@@ -33,6 +33,12 @@
   .product-ui-ready .ui-command-result {
     min-height: var(--ui-touch);
   }
+  .product-ui-ready .sheet input,
+  .product-ui-ready .sheet select,
+  .product-ui-ready .sheet textarea,
+  .product-ui-ready .class-tree-search-input {
+    font-size: max(16px, var(--ui-font-md));
+  }
 }
 
 @media (max-width: 599px) {
@@ -73,11 +79,7 @@
   .product-ui-ready .ui-global-command { font-size: 16px; }
   .product-ui-ready .ui-route-host input,
   .product-ui-ready .ui-route-host select,
-  .product-ui-ready .ui-route-host textarea,
-  .product-ui-ready .sheet input,
-  .product-ui-ready .sheet select,
-  .product-ui-ready .sheet textarea,
-  .product-ui-ready .class-tree-search-input { font-size: max(16px, var(--ui-font-md)); }
+  .product-ui-ready .ui-route-host textarea { font-size: max(16px, var(--ui-font-md)); }
   .product-ui-ready .ui-pseudocode { line-height: max(24px, 1.55em); }
   .product-ui-ready .ui-route-host { padding-top: var(--ui-space-4); padding-inline: var(--ui-space-3); }
   .product-ui-ready .ui-screen-head { gap: var(--ui-space-2); margin-bottom: var(--ui-space-4); }
@@ -207,6 +209,7 @@
 }
 
 @media (max-width: 599px) {
+  .product-ui-ready.ui-keyboard-open .ui-route-host { padding-bottom: var(--ui-space-4); }
   .ai-panel .ai-panel-head { flex-wrap: nowrap; }
   .ai-panel .ai-seg { padding-inline: 8px; font-size: 12px; }
   .ai-panel .ai-icon-button { min-width: var(--ui-touch); min-height: var(--ui-touch); }

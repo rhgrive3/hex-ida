@@ -45,7 +45,7 @@
   right: 0;
   bottom: 0;
   height: min(72dvh, calc(var(--ui-visual-height) - 56px));
-  max-height: calc(var(--ui-visual-height) - 56px - var(--ui-keyboard-inset));
+  max-height: calc(var(--ui-visual-height) - 56px);
   border-width: 1px 0 0;
   border-radius: var(--ui-radius-lg) var(--ui-radius-lg) 0 0;
   padding-bottom: var(--ui-safe-bottom);

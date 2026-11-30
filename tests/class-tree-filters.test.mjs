@@ -225,24 +225,37 @@ function installMockDom(lang = 'ja') {
 }
 
 function createFilterTestTree(overrides = {}) {
+  const sdkSpecs = [
+    // 3+ class ObjC SDK prefix clusters learned via vendors.js
+    ['cls:GADBannerView', 'GADBannerView', 'class', 'objc', [0x100200000n, 0x100200040n]],
+    ['cls:GADRequest', 'GADRequest', 'class', 'objc', [0x100200100n]],
+    ['cls:GADResponseInfo', 'GADResponseInfo', 'class', 'objc', [0x100200140n]],
+    ['cls:FBAdView', 'FBAdView', 'class', 'objc', [0x100200200n]],
+    ['cls:FBSDKCoreKit', 'FBSDKCoreKit', 'class', 'objc', [0x100200300n]],
+    ['cls:FBSDKLoginManager', 'FBSDKLoginManager', 'class', 'objc', [0x100200340n]],
+    ['cls:FBSDKShareKit', 'FBSDKShareKit', 'class', 'objc', [0x100200380n]],
+    ['cls:ISBannerAdapter', 'ISBannerAdapter', 'class', 'objc', [0x100200400n]],
+    ['cls:ISConfiguration', 'ISConfiguration', 'class', 'objc', [0x100200440n]],
+    ['cls:ISRewardedAd', 'ISRewardedAd', 'class', 'objc', [0x100200480n]],
+    ['cls:UADSWebView', 'UADSWebView', 'class', 'objc', [0x100200500n]],
+    ['cls:UADSLoadModule', 'UADSLoadModule', 'class', 'objc', [0x100200540n]],
+    ['cls:UADSShowModule', 'UADSShowModule', 'class', 'objc', [0x100200580n]],
+    ['cls:OMIDAdSession', 'OMIDAdSession', 'class', 'objc', [0x100200600n]],
+    ['cls:OMIDScriptInjector', 'OMIDScriptInjector', 'class', 'objc', [0x100200640n]],
+    ['cls:OMIDPartner', 'OMIDPartner', 'class', 'objc', [0x100200680n]],
+    // Direct SDK namespaces matched via vendors.js
+    ['ns:cocos2d', 'cocos2d', 'namespace', 'cxx-rtti', [0x100200700n]],
+    ['ns:absl', 'absl', 'namespace', 'cxx-rtti', [0x100200800n]],
+    ['ns:Firebase', 'Firebase', 'namespace', 'objc', [0x100200900n]],
+    ['ns:AppLovin', 'AppLovin', 'namespace', 'objc', [0x100200a00n]],
+    ['ns:UnityAds', 'UnityAds', 'namespace', 'objc', [0x100200b00n]],
+  ];
+
   const nodes = new Map([
     ['root', {
       id: 'root', parentId: null, kind: 'root', label: 'Root', fullPath: '',
-      source: 'cxx-rtti', confidence: 'high', functionCount: 15,
-      childFolderIds: [
-        'ns:Game',
-        'cls:GADBannerView',
-        'cls:GADRequest',
-        'cls:FBAdView',
-        'cls:FBSDKCoreKit',
-        'cls:ISBannerAdapter',
-        'cls:UADSWebView',
-        'cls:OMIDAdSession',
-        'ns:cocos2d',
-        'ns:absl',
-        'ns:spdlog',
-        'ns:Firebase',
-      ],
+      source: 'cxx-rtti', confidence: 'high', functionCount: 28,
+      childFolderIds: ['ns:Game', ...sdkSpecs.map(([id]) => id)],
       functionAddrs: [],
     }],
     ['ns:Game', {
@@ -264,62 +277,14 @@ function createFilterTestTree(overrides = {}) {
         0x100100200n,                                                  // VA-locality via tree hook / map
       ],
     }],
-    ['cls:GADBannerView', {
-      id: 'cls:GADBannerView', parentId: 'root', kind: 'class', label: 'GADBannerView', fullPath: 'GADBannerView',
-      source: 'objc', confidence: 'high', functionCount: 2,
-      childFolderIds: [], functionAddrs: [0x100200000n, 0x100200040n],
-    }],
-    ['cls:GADRequest', {
-      id: 'cls:GADRequest', parentId: 'root', kind: 'class', label: 'GADRequest', fullPath: 'GADRequest',
-      source: 'objc', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200100n],
-    }],
-    ['cls:FBAdView', {
-      id: 'cls:FBAdView', parentId: 'root', kind: 'class', label: 'FBAdView', fullPath: 'FBAdView',
-      source: 'objc', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200200n],
-    }],
-    ['cls:FBSDKCoreKit', {
-      id: 'cls:FBSDKCoreKit', parentId: 'root', kind: 'class', label: 'FBSDKCoreKit', fullPath: 'FBSDKCoreKit',
-      source: 'objc', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200300n],
-    }],
-    ['cls:ISBannerAdapter', {
-      id: 'cls:ISBannerAdapter', parentId: 'root', kind: 'class', label: 'ISBannerAdapter', fullPath: 'ISBannerAdapter',
-      source: 'objc', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200400n],
-    }],
-    ['cls:UADSWebView', {
-      id: 'cls:UADSWebView', parentId: 'root', kind: 'class', label: 'UADSWebView', fullPath: 'UADSWebView',
-      source: 'objc', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200500n],
-    }],
-    ['cls:OMIDAdSession', {
-      id: 'cls:OMIDAdSession', parentId: 'root', kind: 'class', label: 'OMIDAdSession', fullPath: 'OMIDAdSession',
-      source: 'objc', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200600n],
-    }],
-    ['ns:cocos2d', {
-      id: 'ns:cocos2d', parentId: 'root', kind: 'namespace', label: 'cocos2d', fullPath: 'cocos2d',
-      source: 'cxx-rtti', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200700n],
-    }],
-    ['ns:absl', {
-      id: 'ns:absl', parentId: 'root', kind: 'namespace', label: 'absl', fullPath: 'absl',
-      source: 'cxx-rtti', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200800n],
-    }],
-    ['ns:spdlog', {
-      id: 'ns:spdlog', parentId: 'root', kind: 'namespace', label: 'spdlog', fullPath: 'spdlog',
-      source: 'cxx-rtti', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200900n],
-    }],
-    ['ns:Firebase', {
-      id: 'ns:Firebase', parentId: 'root', kind: 'namespace', label: 'Firebase', fullPath: 'Firebase',
-      source: 'objc', confidence: 'high', functionCount: 1,
-      childFolderIds: [], functionAddrs: [0x100200a00n],
-    }],
   ]);
+  for (const [id, label, kind, source, functionAddrs] of sdkSpecs) {
+    nodes.set(id, {
+      id, parentId: 'root', kind, label, fullPath: label,
+      source, confidence: 'high', functionCount: functionAddrs.length,
+      childFolderIds: [], functionAddrs,
+    });
+  }
 
   const base = {
     rootId: 'root',
@@ -409,6 +374,8 @@ function createFilterTestTree(overrides = {}) {
 }
 
 const { showClassTree } = await import('../js/ui/panels/class-tree.js');
+const { buildVirtualFolderTree } = await import('../js/analysis/virtual-tree.js');
+const { classifyTinyFunctions } = await import('../js/analysis/tiny-func-classifier.js');
 const { setLang } = await import('../js/i18n.js');
 
 describe('ui/panels/class-tree filters and badges', () => {
@@ -436,9 +403,9 @@ describe('ui/panels/class-tree filters and badges', () => {
     assert.equal(sdkBtn.getAttribute('aria-pressed'), 'false');
     assert.equal(tinyBtn.getAttribute('aria-pressed'), 'false');
 
-    // All 12 root folders should be visible when toggle is OFF
+    // All 22 root folders should be visible when toggle is OFF
     const folders = handle.treeContainer.querySelectorAll('.class-tree-folder-item');
-    assert.equal(folders.length, 12);
+    assert.equal(folders.length, 22);
     assert.ok(handle.treeContainer.querySelector('[data-folder-id="ns:Game"]'));
     assert.ok(handle.treeContainer.querySelector('[data-folder-id="cls:GADBannerView"]'));
     assert.ok(handle.treeContainer.querySelector('[data-folder-id="cls:FBAdView"]'));
@@ -447,7 +414,7 @@ describe('ui/panels/class-tree filters and badges', () => {
     handle.close();
   });
 
-  it('SDK toggle hides vendor folders (GAD*, FB*, IS*, UADS*, OMID*, cocos2d, absl, spdlog, Firebase) while keeping Game and updates status count', () => {
+  it('SDK toggle hides vendor folders (GAD*, FB*, IS*, UADS*, OMID*, cocos2d, absl, Firebase, AppLovin, UnityAds) while keeping Game and updates status count', () => {
     const tree = createFilterTestTree();
     const app = { v6Workbench: { getVirtualTree: () => tree } };
     const handle = showClassTree(app);
@@ -464,19 +431,20 @@ describe('ui/panels/class-tree filters and badges', () => {
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:GADBannerView"]'), null);
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:GADRequest"]'), null);
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:FBAdView"]'), null);
-    assert.equal(handle.treeContainer.querySelector('[data-folder-id="cls:FBSDKCoreKit"]'), null);
-    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ns:spdlog"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ns:cocos2d"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ns:AppLovin"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ns:UnityAds"]'), null);
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="ns:cocos2d"]'), null);
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="ns:absl"]'), null);
     assert.equal(handle.treeContainer.querySelector('[data-folder-id="ns:Firebase"]'), null);
 
     const status = handle.rootEl.querySelector('.class-tree-status');
-    assert.match(status.textContent, /SDK 11 件非表示|11 SDK hidden/);
+    assert.match(status.textContent, /SDK 21 件非表示|21 SDK hidden/);
 
     // Toggle back OFF -> all folders return
     sdkBtn.click();
     assert.equal(sdkBtn.getAttribute('aria-pressed'), 'false');
-    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-folder-item').length, 12);
+    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-folder-item').length, 22);
 
     handle.close();
   });
@@ -638,7 +606,7 @@ describe('ui/panels/class-tree filters and badges', () => {
     const handle = showClassTree(app);
 
     // Initially all 12 root folders are rendered in tree DOM
-    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-folder-item').length, 12);
+    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-folder-item').length, 22);
 
     // Enter search mode
     handle.searchInput.value = 'view';
@@ -666,7 +634,7 @@ describe('ui/panels/class-tree filters and badges', () => {
     assert.equal(sdkBtn.getAttribute('aria-pressed'), 'false');
 
     handle.searchInput.dispatchEvent({ type: 'keydown', key: 'Escape' });
-    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-folder-item').length, 12);
+    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-folder-item').length, 22);
 
     assert.equal(dom.getInnerHtmlAssignments(), 0);
     handle.close();
@@ -674,26 +642,27 @@ describe('ui/panels/class-tree filters and badges', () => {
 
   it('does not falsely flag common app/game names, nested leaf names, or cluster-only app prefixes as SDKs', () => {
     const appNames = [
+      'ALPlayer', 'ADJMatrix',
       'GAME', 'GAMEPLAY', 'GAME_CORE',
       'FIRE', 'FIREBALL',
       'PAGE', 'PAGER',
       'FBO', 'FBXLoader',
-      'ISPlayer', 'ISManager', 'ISO8601',
+      'ISPlayer', 'ISO8601',
     ];
     const clusterAppNames = Array.from({ length: 12 }, (_, i) => `MYAPController${i}`);
 
     const nodes = new Map([
       ['root', {
         id: 'root', parentId: null, kind: 'root', label: 'Root', fullPath: '',
-        source: 'cxx-rtti', confidence: 'high', functionCount: 30,
+        source: 'cxx-rtti', confidence: 'high', functionCount: 32,
         childFolderIds: [
           ...appNames.map((n) => `cls:${n}`),
           ...clusterAppNames.map((n) => `cls:${n}`),
           'ns:Game',
           'ns:boost',
           'cls:FIRApp',
-          'cls:FBSDKCoreKit',
           'cls:GADBannerView',
+          'ns:cocos2d',
         ],
         functionAddrs: [],
       }],
@@ -723,9 +692,9 @@ describe('ui/panels/class-tree filters and badges', () => {
         source: 'objc', confidence: 'high', functionCount: 1,
         childFolderIds: [], functionAddrs: [0x100600100n],
       }],
-      ['cls:FBSDKCoreKit', {
-        id: 'cls:FBSDKCoreKit', parentId: 'root', kind: 'class', label: 'FBSDKCoreKit', fullPath: 'FBSDKCoreKit',
-        source: 'objc', confidence: 'high', functionCount: 1,
+      ['ns:cocos2d', {
+        id: 'ns:cocos2d', parentId: 'root', kind: 'namespace', label: 'cocos2d', fullPath: 'cocos2d',
+        source: 'cxx-rtti', confidence: 'high', functionCount: 1,
         childFolderIds: [], functionAddrs: [0x100600200n],
       }],
       ['cls:GADBannerView', {
@@ -793,6 +762,55 @@ describe('ui/panels/class-tree filters and badges', () => {
 
     assert.equal(dom.getInnerHtmlAssignments(), 0);
     handle.close();
+
+    // Single-occurrence FBLobby / ALPlayer / ADJMatrix app classes must not be flagged as SDKs
+    const singleNodes = new Map([
+      ['root', {
+        id: 'root', parentId: null, kind: 'root', label: 'Root', fullPath: '',
+        source: 'objc', confidence: 'high', functionCount: 4,
+        childFolderIds: ['cls:ALPlayer', 'cls:FBLobby', 'cls:ADJMatrix', 'cls:GADBannerView'],
+        functionAddrs: [],
+      }],
+      ['cls:ALPlayer', {
+        id: 'cls:ALPlayer', parentId: 'root', kind: 'class', label: 'ALPlayer', fullPath: 'ALPlayer',
+        source: 'objc', confidence: 'high', functionCount: 1, childFolderIds: [], functionAddrs: [0x100710000n],
+      }],
+      ['cls:FBLobby', {
+        id: 'cls:FBLobby', parentId: 'root', kind: 'class', label: 'FBLobby', fullPath: 'FBLobby',
+        source: 'objc', confidence: 'high', functionCount: 1, childFolderIds: [], functionAddrs: [0x100710040n],
+      }],
+      ['cls:ADJMatrix', {
+        id: 'cls:ADJMatrix', parentId: 'root', kind: 'class', label: 'ADJMatrix', fullPath: 'ADJMatrix',
+        source: 'objc', confidence: 'high', functionCount: 1, childFolderIds: [], functionAddrs: [0x100710080n],
+      }],
+      ['cls:GADBannerView', {
+        id: 'cls:GADBannerView', parentId: 'root', kind: 'class', label: 'GADBannerView', fullPath: 'GADBannerView',
+        source: 'objc', confidence: 'high', functionCount: 1, childFolderIds: [], functionAddrs: [0x1007100c0n],
+      }],
+    ]);
+    const singleTree = createFilterTestTree({
+      nodes: singleNodes,
+      getChildren(folderId, { offset = 0, limit = 100 } = {}) {
+        const node = singleNodes.get(folderId);
+        if (!node) return { folders: [], functions: [], totalFolders: 0, totalFunctions: 0, hasMore: false };
+        const allFolders = node.childFolderIds.map((id) => singleNodes.get(id)).filter(Boolean);
+        const slice = allFolders.slice(offset, offset + limit);
+        return {
+          folders: slice,
+          functions: [],
+          totalFolders: allFolders.length,
+          totalFunctions: 0,
+          hasMore: offset + slice.length < allFolders.length,
+        };
+      },
+    });
+    const singleHandle = showClassTree({ v6Workbench: { getVirtualTree: () => singleTree } }, { hideSdk: true });
+    assert.ok(singleHandle.treeContainer.querySelector('[data-folder-id="cls:ALPlayer"]'), 'ALPlayer must NOT be hidden');
+    assert.ok(singleHandle.treeContainer.querySelector('[data-folder-id="cls:FBLobby"]'), 'FBLobby must NOT be hidden');
+    assert.ok(singleHandle.treeContainer.querySelector('[data-folder-id="cls:ADJMatrix"]'), 'ADJMatrix must NOT be hidden');
+    assert.equal(singleHandle.treeContainer.querySelector('[data-folder-id="cls:GADBannerView"]'), null);
+    assert.equal(dom.getInnerHtmlAssignments(), 0);
+    singleHandle.close();
   });
 
   it('does not treat size: 0 as tiny and maps ret-only / const-ret tiny badge kinds', () => {
@@ -934,5 +952,167 @@ describe('ui/panels/class-tree filters and badges', () => {
 
     assert.equal(dom.getInnerHtmlAssignments(), 0);
     handle.close();
+  });
+
+  it('end-to-end integration: real buildVirtualFolderTree() + classifyTinyFunctions() -> showClassTree() (SDK hiding, tiny badges/hiding, VA-locality badges)', () => {
+    // Real BigInt addresses in a contiguous ARM64 __text buffer
+    const textVa = 0x100001000n;
+    const playerNormalL = 0x100001000n;  // size 64, Game::Player (left anchor)
+    const playerTinyRet = 0x100001040n;  // size 4,  ARM64 `ret` -> ret-only
+    const playerTinyConst = 0x100001044n; // size 8, ARM64 `mov w0, #1; ret` -> const-ret
+    const playerVaSandwiched = 0x100001050n; // size 64, unclassified -> VA-locality sandwich in Game::Player
+    const playerNormalR = 0x100001090n;  // size 64, Game::Player (right anchor)
+    const boostFn = 0x100001200n;        // size 64, Game::Boost (leaf name must NOT trigger SDK filter)
+
+    const cocosFn = 0x100002000n;        // cocos2d::Sprite (C++ SDK)
+    const abslFn = 0x100002100n;         // absl::Status (C++ SDK)
+
+    // ObjC SDK 3-class prefix clusters + single-occurrence app classes
+    const gad1 = 0x100003000n;
+    const gad2 = 0x100003040n;
+    const gad3 = 0x100003080n;
+    const uads1 = 0x100003100n;
+    const uads2 = 0x100003140n;
+    const uads3 = 0x100003180n;
+    const appDelFn = 0x100003200n;
+    const alPlayerFn = 0x100003240n;
+    const fbLobbyFn = 0x100003280n;
+    const adjMatrixFn = 0x1000032c0n;
+
+    // Build real ARM64 code buffer for classifyTinyFunctions()
+    const codeBytes = new Uint8Array(0x300);
+    const dv = new DataView(codeBytes.buffer);
+    // 0x100001040: `ret` (0xd65f03c0)
+    dv.setUint32(Number(playerTinyRet - textVa), 0xd65f03c0, true);
+    // 0x100001044: `mov w0, #1` (0x52800020) + `ret` (0xd65f03c0)
+    dv.setUint32(Number(playerTinyConst - textVa), 0x52800020, true);
+    dv.setUint32(Number(playerTinyConst - textVa) + 4, 0xd65f03c0, true);
+
+    const funcRecords = [
+      { addr: playerNormalL, size: 64 },
+      { addr: playerTinyRet, size: 4 },
+      { addr: playerTinyConst, size: 8 },
+      { addr: playerVaSandwiched, size: 64 },
+      { addr: playerNormalR, size: 64 },
+      { addr: boostFn, size: 64 },
+      { addr: cocosFn, size: 64 },
+      { addr: abslFn, size: 64 },
+      { addr: gad1, size: 64 },
+      { addr: gad2, size: 64 },
+      { addr: gad3, size: 64 },
+      { addr: uads1, size: 64 },
+      { addr: uads2, size: 64 },
+      { addr: uads3, size: 64 },
+      { addr: appDelFn, size: 64 },
+      { addr: alPlayerFn, size: 64 },
+      { addr: fbLobbyFn, size: 64 },
+      { addr: adjMatrixFn, size: 64 },
+    ];
+
+    const unifiedMetadata = {
+      methodsByFn: new Map([
+        [playerNormalL, { fnVa: playerNormalL, className: 'Game::Player', language: 'cpp' }],
+        [playerTinyRet, { fnVa: playerTinyRet, className: 'Game::Player', language: 'cpp' }],
+        [playerTinyConst, { fnVa: playerTinyConst, className: 'Game::Player', language: 'cpp' }],
+        [playerNormalR, { fnVa: playerNormalR, className: 'Game::Player', language: 'cpp' }],
+        [boostFn, { fnVa: boostFn, className: 'Game::Boost', language: 'cpp' }],
+        [cocosFn, { fnVa: cocosFn, className: 'cocos2d::Sprite', language: 'cpp' }],
+        [abslFn, { fnVa: abslFn, className: 'absl::Status', language: 'cpp' }],
+        [gad1, { fnVa: gad1, className: 'GADBannerView', language: 'objc' }],
+        [gad2, { fnVa: gad2, className: 'GADRequest', language: 'objc' }],
+        [gad3, { fnVa: gad3, className: 'GADResponseInfo', language: 'objc' }],
+        [uads1, { fnVa: uads1, className: 'UADSWebView', language: 'objc' }],
+        [uads2, { fnVa: uads2, className: 'UADSLoadModule', language: 'objc' }],
+        [uads3, { fnVa: uads3, className: 'UADSShowModule', language: 'objc' }],
+        [appDelFn, { fnVa: appDelFn, className: 'AppDelegate', language: 'objc' }],
+        [alPlayerFn, { fnVa: alPlayerFn, className: 'ALPlayer', language: 'objc' }],
+        [fbLobbyFn, { fnVa: fbLobbyFn, className: 'FBLobby', language: 'objc' }],
+        [adjMatrixFn, { fnVa: adjMatrixFn, className: 'ADJMatrix', language: 'objc' }],
+      ]),
+    };
+
+    const tree = buildVirtualFolderTree({
+      unifiedMetadata,
+      functions: funcRecords.map((f) => f.addr),
+    });
+    const tinyFunctions = classifyTinyFunctions({
+      functions: funcRecords,
+      codeBytes,
+      textVa,
+      arch: 'arm64',
+    });
+
+    // Verify real production outputs before mounting UI
+    assert.equal(tree.getFunctionSource(playerVaSandwiched), 'va-locality-class');
+    assert.equal(tree.stats.vaLocalityClassCount, 1);
+    assert.equal(tinyFunctions.byAddress.get(playerTinyRet)?.kind, 'ret-only');
+    assert.equal(tinyFunctions.byAddress.get(playerTinyConst)?.kind, 'const-ret');
+
+    // 1. Japanese locale check
+    const app = { v6Workbench: { getVirtualTree: () => tree } };
+    const handle = showClassTree(app, { tree, tinyFunctions });
+
+    // Filter bar has .class-tree-filter-row
+    assert.ok(handle.rootEl.querySelector('.class-tree-filter-row'));
+
+    // Expand Game -> Player with filters OFF
+    handle.treeContainer.querySelector('[data-folder-id="Game"]').querySelector('.class-tree-folder-btn').click();
+    handle.treeContainer.querySelector('[data-folder-id="Game/Player"]').querySelector('.class-tree-folder-btn').click();
+
+    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-func-item').length, 5);
+    const tinyBadges = handle.treeContainer.querySelectorAll('.class-tree-badge-tiny');
+    assert.deepEqual(tinyBadges.map((b) => b.textContent), ['ret', 'const']);
+
+    const vaBadgesJa = handle.treeContainer.querySelectorAll('.class-tree-badge-va-locality');
+    assert.equal(vaBadgesJa.length, 1);
+    assert.equal(vaBadgesJa[0].textContent, '隣接推定');
+    assert.equal(vaBadgesJa[0].getAttribute('data-va-locality'), 'va-locality-class');
+
+    // Enable hide-tiny -> 2 tiny stubs hidden, 3 real functions remain (including VA-locality function)
+    handle.rootEl.querySelector('[data-filter="hide-tiny"]').click();
+    handle.treeContainer.querySelector('[data-folder-id="Game"]').querySelector('.class-tree-folder-btn').click();
+    handle.treeContainer.querySelector('[data-folder-id="Game/Player"]').querySelector('.class-tree-folder-btn').click();
+    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-func-item').length, 3);
+    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-badge-tiny').length, 0);
+    assert.equal(handle.treeContainer.querySelectorAll('.class-tree-badge-va-locality').length, 1);
+
+    // Enable hide-sdk -> cocos2d & absl hidden at root; Game & ObjC remain
+    handle.rootEl.querySelector('[data-filter="hide-sdk"]').click();
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="cocos2d"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="absl"]'), null);
+    assert.ok(handle.treeContainer.querySelector('[data-folder-id="Game"]'));
+    assert.ok(handle.treeContainer.querySelector('[data-folder-id="ObjC"]'));
+
+    // Expand Game -> Game::Boost must NOT be hidden as SDK
+    handle.treeContainer.querySelector('[data-folder-id="Game"]').querySelector('.class-tree-folder-btn').click();
+    assert.ok(handle.treeContainer.querySelector('[data-folder-id="Game/Boost"]'));
+
+    // Expand ObjC -> GAD* & UADS* 3-class clusters hidden; AppDelegate, ALPlayer, FBLobby, ADJMatrix visible
+    handle.treeContainer.querySelector('[data-folder-id="ObjC"]').querySelector('.class-tree-folder-btn').click();
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ObjC/GADBannerView"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ObjC/GADRequest"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ObjC/GADResponseInfo"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ObjC/UADSWebView"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ObjC/UADSLoadModule"]'), null);
+    assert.equal(handle.treeContainer.querySelector('[data-folder-id="ObjC/UADSShowModule"]'), null);
+    assert.ok(handle.treeContainer.querySelector('[data-folder-id="ObjC/AppDelegate"]'));
+    assert.ok(handle.treeContainer.querySelector('[data-folder-id="ObjC/ALPlayer"]'));
+    assert.ok(handle.treeContainer.querySelector('[data-folder-id="ObjC/FBLobby"]'));
+    assert.ok(handle.treeContainer.querySelector('[data-folder-id="ObjC/ADJMatrix"]'));
+
+    handle.close();
+
+    // 2. English locale check for 'nearby' VA-locality badge on real tree
+    setLang('en');
+    dom.docEl.lang = 'en';
+    const handleEn = showClassTree(app, { tree, tinyFunctions });
+    handleEn.treeContainer.querySelector('[data-folder-id="Game"]').querySelector('.class-tree-folder-btn').click();
+    handleEn.treeContainer.querySelector('[data-folder-id="Game/Player"]').querySelector('.class-tree-folder-btn').click();
+    const vaBadgesEn = handleEn.treeContainer.querySelectorAll('.class-tree-badge-va-locality');
+    assert.equal(vaBadgesEn.length, 1);
+    assert.equal(vaBadgesEn[0].textContent, 'nearby');
+
+    assert.equal(dom.getInnerHtmlAssignments(), 0);
+    handleEn.close();
   });
 });

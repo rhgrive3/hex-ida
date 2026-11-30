@@ -80,6 +80,12 @@ class LazyFolderMap extends Map {
     }
     return false;
   }
+  _getAssigned(key) {
+    const v = super.get(key);
+    if (v !== undefined || super.has(key)) return v;
+    if (this._deleted !== null && this._deleted.has(key)) return undefined;
+    return this._resolveLazySourceFolderId(key);
+  }
   has(key) {
     if (super.has(key)) return true;
     return this._isLazyPresent(key);
@@ -1924,14 +1930,15 @@ export function buildVirtualFolderTree(opts = {}) {
           break;
         }
         prevVa = va;
-        if (functionToFolderId._hasAssigned(va)) tier1SeenInFnList++;
+        const fid = functionToFolderId._getAssigned(va);
+        if (fid != null && isTier1FolderNode(nodes.get(fid))) tier1SeenInFnList++;
       }
       if (fnSortedUnique && tier1SeenInFnList === tier1Count) {
         runVaLocalityPass(fnList);
       } else if (fnSortedUnique) {
         const missingTier1 = [];
-        for (const va of functionToFolderId.keys()) {
-          if (va >= 0n && !binarySearchBigInt(fnList, va)) {
+        for (const [va, fid] of functionToFolderId.entries()) {
+          if (va >= 0n && isTier1FolderNode(nodes.get(fid)) && !binarySearchBigInt(fnList, va)) {
             missingTier1.push(va);
           }
         }

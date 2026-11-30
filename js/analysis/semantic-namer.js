@@ -1419,6 +1419,13 @@ export function buildSemanticNames(opts = {}) {
     ? virtualTree.functionToFolderId
     : normalizeFuncMap(virtualTree?.functionToFolderId ?? null, (v) => (typeof v === 'string' ? v : null));
   const treeNodes = virtualTree?.nodes instanceof Map ? virtualTree.nodes : null;
+  const vaLocalityByAddr = virtualTree?.vaLocalityByAddr instanceof Map
+    ? virtualTree.vaLocalityByAddr
+    : null;
+  const hasVaLocality = Boolean(vaLocalityByAddr && vaLocalityByAddr.size > 0);
+  const getTreeFunctionSource = typeof virtualTree?.getFunctionSource === 'function'
+    ? virtualTree.getFunctionSource
+    : null;
 
   // 2. Normalize evidence maps (filter xrefLinks to SINGLETON_WRITE_TAGS or unregistered cxxClass).
   const hasRmwInput = Boolean(
@@ -1500,6 +1507,7 @@ export function buildSemanticNames(opts = {}) {
   const ownerSubjectCache = new Map();
   const ownerCryptoCache = new Map();
   const ownerMediumNamingCache = new Map();
+  const folderLowNamingCache = new Map();
   const getOwnerSubject = (ownerClass) => {
     let cached = ownerSubjectCache.get(ownerClass);
     if (!cached) {
@@ -1579,10 +1587,18 @@ export function buildSemanticNames(opts = {}) {
     const callerOwnersHit = hasAnyCallers ? callerOwnersByCallee.get(va) : undefined;
     const cryptoHint = hasAnyCryptoHints ? (cryptoHintMap.get(va) ?? null) : null;
 
-    // Ultra-fast path for zero-evidence unclassified/low functions.
+    let isVaLocality = false;
+    if (vaLocalityByAddr !== null) {
+      isVaLocality = hasVaLocality && vaLocalityByAddr.has(va);
+    } else if (getTreeFunctionSource !== null) {
+      const fnSrc = getTreeFunctionSource(va);
+      isVaLocality = fnSrc === 'va-locality-class' || fnSrc === 'va-locality-ns';
+    }
+
+    // Ultra-fast path for zero-evidence unclassified/VA-locality low functions.
     if (
       !ownerClass
-      && (!treeNode || treeNode.source === 'unclassified')
+      && (!treeNode || treeNode.source === 'unclassified' || (isVaLocality && treeNode.source !== 'api-role' && treeNode.kind !== 'role'))
       && ownStrings.length === 0
       && apiCalls.length === 0
       && !rmwInfo
@@ -1593,7 +1609,20 @@ export function buildSemanticNames(opts = {}) {
       && !rRef?.isShared
     ) {
       lowCount += 1;
-      byFunction._superSet(va, new SemanticCard(va, null, folderPath, null, EMPTY_EVIDENCE, DEFAULT_LOW_NAMING));
+      let lowNaming = DEFAULT_LOW_NAMING;
+      if (folderPath && folderPath !== 'Unclassified') {
+        lowNaming = folderLowNamingCache.get(folderPath);
+        if (!lowNaming) {
+          lowNaming = Object.freeze({
+            labelJa: LOW_CONFIDENCE_LABEL_JA,
+            nameEn: null,
+            confidence: 'low',
+            reasons: Object.freeze([`仮想フォルダ分類: ${folderPath}`]),
+          });
+          folderLowNamingCache.set(folderPath, lowNaming);
+        }
+      }
+      byFunction._superSet(va, new SemanticCard(va, null, folderPath, null, EMPTY_EVIDENCE, lowNaming));
       return;
     }
 
@@ -1777,7 +1806,8 @@ export function buildSemanticNames(opts = {}) {
 
     // Confidence calibration (strictly per Contract 5).
     const isTier1Tree = Boolean(
-      treeNode
+      !isVaLocality
+      && treeNode
       && (treeNode.source === 'cxx-rtti' || treeNode.source === 'objc' || treeNode.source === 'swift'),
     );
     const hasTier1Owner = Boolean(ownerClass || isTier1Tree);
@@ -2020,6 +2050,21 @@ export function buildSemanticNames(opts = {}) {
       for (const va of rttiByFunc.keys()) {
         if (!byFunction._superHas(va)) scoreFunction(va, true);
       }
+    }
+  }
+
+  // --- Layer 2b: VA-locality (Tier 3b) functions placed inside Tier-1 folder nodes ---
+  if (hasVaLocality && byFunction.size < maxFunctions) {
+    const t1HasVaLoc = makeTier1HasFn(byFunction._tier1Source);
+    let currentSize = byFunction.size;
+    for (const rawVa of vaLocalityByAddr.keys()) {
+      if (currentSize >= maxFunctions) break;
+      const va = typeof rawVa === 'bigint' ? rawVa : toBigIntOrNull(rawVa);
+      if (va === null) continue;
+      if (byFunction._superHas(va)) continue;
+      if (t1HasVaLoc !== null && t1HasVaLoc(va)) continue;
+      scoreFunction(va, true);
+      currentSize = byFunction.size;
     }
   }
 
