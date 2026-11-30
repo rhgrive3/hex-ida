@@ -1,4 +1,4 @@
-import { createArtifactDescriptor, createArtifactStore } from '../core/artifacts/index.js';
+import { ARTIFACT_NOT_APPLICABLE_VERSION, createArtifactDescriptor, createArtifactStore } from '../core/artifacts/index.js';
 import { assertWorldScope } from '../core/identity/world.js';
 import { createEntityId, createSliceId } from '../core/identity/index.js';
 import { AnalysisScheduler } from '../core/scheduler/index.js';
@@ -24,6 +24,13 @@ const STREAMED_VIEW_MIN_BYTES = 64 * 1024;
 // scheduler's residentBytes budget, so an oversized result returns a bounded
 // BudgetExceededError before the allocations instead of a V8 heap abort.
 const PAYLOAD_CHARGE_MIN_VIEW_BYTES = 1024 * 1024;
+const PAYLOAD_TEXT_ENCODER = new TextEncoder();
+const PAYLOAD_TEXT_DECODER = new TextDecoder('utf-8', { fatal:true });
+const COMPACT_ARRAY_MIN_LENGTH = 1024;
+const INTERNED_PROVENANCE_MAX_UNIQUE = 4096;
+const WORKER_ANALYSIS_CHUNK_MANIFEST_CODEC = 'hex-worker-analysis-chunk-manifest-v1';
+const SINGLE_ARTIFACT_MAX_RAW_BYTES = 10 * 1024 * 1024;
+const CHUNK_TARGET_RAW_BYTES = 3 * 1024 * 1024;
 
 function bytePayloadField(buffer, byteOffset, byteLength) {
   const bytes = new Uint8Array(buffer, byteOffset, byteLength);
@@ -128,6 +135,30 @@ function canonicalBigInt(value) {
   return BigInt(value);
 }
 
+function canonicalByteArray(value) {
+  if (!Array.isArray(value)) invalidPayloadNode();
+  const len = value.length;
+  if (len <= 4096) {
+    const entries = wireArray(value);
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const entry = entries[i];
+      if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 0 || entry > 255) invalidPayloadNode();
+      out[i] = entry;
+    }
+    return out;
+  }
+  if (Object.getOwnPropertySymbols(value).length !== 0) invalidPayloadNode();
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    if (!Object.hasOwn(value, i)) invalidPayloadNode();
+    const entry = value[i];
+    if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 0 || entry > 255) invalidPayloadNode();
+    out[i] = entry;
+  }
+  return out;
+}
+
 function canonicalBytes(value) {
   if (ArrayBuffer.isView(value)) {
     // #8738: large byte-domain fields may arrive as raw Uint8Array/DataView
@@ -137,11 +168,128 @@ function canonicalBytes(value) {
     const bytes = value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
     return bytes.slice();
   }
-  const entries = wireArray(value);
-  for (const entry of entries) {
-    if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 0 || entry > 255) invalidPayloadNode();
+  return canonicalByteArray(value);
+}
+
+function canonicalBytesView(value) {
+  if (ArrayBuffer.isView(value)) {
+    return value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   }
-  return Uint8Array.from(entries);
+  return canonicalByteArray(value);
+}
+
+function tryEncodePackedStrings(input, i) {
+  const n = input.length;
+  let estBytes = 0;
+  for (let k = 0; k < n; k += 1) {
+    const entry = input[k];
+    if (typeof entry !== 'string') return null;
+    estBytes += entry.length;
+  }
+  let data = new Uint8Array(Math.max(estBytes + 64, 64));
+  const offsetBuf = new ArrayBuffer((n + 1) * 4);
+  const offsetView = new DataView(offsetBuf);
+  let pos = 0;
+  for (let k = 0; k < n; k += 1) {
+    const entry = input[k];
+    offsetView.setUint32(k * 4, pos, true);
+    const maxNeeded = entry.length * 3 + 4;
+    if (pos + maxNeeded > data.byteLength) {
+      let nextCap = data.byteLength * 2;
+      while (nextCap < pos + maxNeeded) nextCap *= 2;
+      if (nextCap > 0xffffffff) return null;
+      const grown = new Uint8Array(nextCap);
+      grown.set(data.subarray(0, pos));
+      data = grown;
+    }
+    if (entry.length > 0) {
+      const { read, written } = PAYLOAD_TEXT_ENCODER.encodeInto(entry, data.subarray(pos));
+      if (read !== entry.length) return null;
+      pos += written;
+      if (pos > 0xffffffff) return null;
+    }
+  }
+  offsetView.setUint32(n * 4, pos, true);
+  return {
+    t:'packed-strings',
+    i,
+    n,
+    d:bytePayloadField(data.buffer, 0, pos),
+    o:bytePayloadField(offsetBuf, 0, offsetBuf.byteLength),
+  };
+}
+
+function provenanceEntryKey(entry, active, references) {
+  if (entry === null) return 'N';
+  if (typeof entry !== 'object' || Array.isArray(entry)) return null;
+  if (active.has(entry) || references.has(entry)) return null;
+  const proto = Object.getPrototypeOf(entry);
+  if (proto !== Object.prototype && proto !== null) return null;
+  let ownKeys;
+  try { ownKeys = Reflect.ownKeys(entry); }
+  catch { return null; }
+  if (ownKeys.length > 16) return null;
+  const stringKeys = [];
+  for (let k = 0; k < ownKeys.length; k += 1) {
+    const key = ownKeys[k];
+    if (typeof key !== 'string') return null;
+    const desc = Object.getOwnPropertyDescriptor(entry, key);
+    if (!desc || !desc.enumerable || !('value' in desc)) return null;
+    const val = desc.value;
+    const valType = typeof val;
+    if (val !== null && valType !== 'undefined' && valType !== 'boolean' && valType !== 'string'
+      && !(valType === 'number' && Number.isFinite(val) && !Object.is(val, -0))) {
+      return null;
+    }
+    stringKeys.push(key);
+  }
+  stringKeys.sort();
+  let keyText = proto === null ? '0:' : '1:';
+  for (let k = 0; k < stringKeys.length; k += 1) {
+    const prop = stringKeys[k];
+    const val = entry[prop];
+    const valTag = val === null ? 'null' : typeof val === 'undefined' ? 'undef' : `${typeof val}:${JSON.stringify(val)}`;
+    keyText += `${JSON.stringify(prop)}=${valTag};`;
+  }
+  return keyText;
+}
+
+function tryEncodeInternedProvenance(input, i, active, references, encode) {
+  const n = input.length;
+  const keyToIndex = new Map();
+  const uniqueValues = [];
+  const rawIndices = new Uint16Array(n);
+  for (let k = 0; k < n; k += 1) {
+    const key = provenanceEntryKey(input[k], active, references);
+    if (key === null) return null;
+    let idx = keyToIndex.get(key);
+    if (idx === undefined) {
+      idx = uniqueValues.length;
+      if (idx >= INTERNED_PROVENANCE_MAX_UNIQUE || (idx + 1) * 4 > n) return null;
+      keyToIndex.set(key, idx);
+      uniqueValues.push(input[k]);
+    }
+    rawIndices[k] = idx;
+  }
+  if (uniqueValues.length === 0) return null;
+  const encodedTable = uniqueValues.map((entry) => encode(entry));
+  const width = uniqueValues.length <= 256 ? 1 : 2;
+  const indexBuf = new ArrayBuffer(n * width);
+  if (width === 1) {
+    const bytes = new Uint8Array(indexBuf);
+    for (let k = 0; k < n; k += 1) bytes[k] = rawIndices[k];
+  } else {
+    const dv = new DataView(indexBuf);
+    for (let k = 0; k < n; k += 1) dv.setUint16(k * 2, rawIndices[k], true);
+  }
+  return {
+    t:'interned-provenance',
+    i,
+    n,
+    w:width,
+    p:encodedTable,
+    x:bytePayloadField(indexBuf, 0, indexBuf.byteLength),
+  };
 }
 
 const INTEGER_TYPED_ARRAY_RANGES = new Map([
@@ -343,6 +491,12 @@ export function encodeWorkerAnalysisPayload(value, { rejectSparseArrays = false 
             if (rejectSparseArrays) throw new TypeError('analysis-artifact-payload-sparse-array-unsupported');
           }
         }
+        if (!sparse && input.length >= COMPACT_ARRAY_MIN_LENGTH) {
+          const packedStrings = tryEncodePackedStrings(input, i);
+          if (packedStrings !== null) return packedStrings;
+          const internedProvenance = tryEncodeInternedProvenance(input, i, active, references, encode);
+          if (internedProvenance !== null) return internedProvenance;
+        }
         const entries = input.map(encode);
         if (sparse) IN_MEMORY_SPARSE_ARRAYS.add(entries);
         return { t:'array', i, v:entries };
@@ -528,6 +682,70 @@ export function decodeWorkerAnalysisPayload(payload, { rejectSparseArrays = fals
         }
         return complete(node, out);
       }
+      case 'packed-strings': {
+        if (!referenceAware) invalidPayloadNode();
+        const n = canonicalNonNegativeSafeInteger(node.n);
+        const dataBytes = canonicalBytesView(node.d);
+        const offsetBytes = canonicalBytesView(node.o);
+        if (offsetBytes.byteLength !== (n + 1) * 4) invalidPayloadNode();
+        const out = register(node, new Array(n), ['t', 'n', 'd', 'o']);
+        const dv = new DataView(offsetBytes.buffer, offsetBytes.byteOffset, offsetBytes.byteLength);
+        if (dv.getUint32(0, true) !== 0) invalidPayloadNode();
+        for (let idx = 0; idx < n; idx += 1) {
+          const start = dv.getUint32(idx * 4, true);
+          const end = dv.getUint32((idx + 1) * 4, true);
+          if (end < start || end > dataBytes.byteLength) invalidPayloadNode();
+          if (start === end) {
+            out[idx] = '';
+          } else {
+            try { out[idx] = PAYLOAD_TEXT_DECODER.decode(dataBytes.subarray(start, end)); }
+            catch { invalidPayloadNode(); }
+          }
+        }
+        if (dv.getUint32(n * 4, true) !== dataBytes.byteLength) invalidPayloadNode();
+        return complete(node, out);
+      }
+      case 'interned-provenance': {
+        if (!referenceAware) invalidPayloadNode();
+        const n = canonicalNonNegativeSafeInteger(node.n);
+        if (node.w !== 1 && node.w !== 2) invalidPayloadNode();
+        const indexBytes = canonicalBytesView(node.x);
+        if (indexBytes.byteLength !== n * node.w) invalidPayloadNode();
+        const out = register(node, new Array(n), ['t', 'n', 'w', 'p', 'x']);
+        const rawTable = wireArray(node.p);
+        const maxEntries = node.w === 1 ? 256 : 65536;
+        if (rawTable.length === 0 || rawTable.length > maxEntries) invalidPayloadNode();
+        const table = rawTable.map((entry) => decode(entry));
+        for (let k = 0; k < table.length; k += 1) {
+          const entry = table[k];
+          if (entry !== null) {
+            if (typeof entry !== 'object' || Array.isArray(entry)) invalidPayloadNode();
+            const proto = Object.getPrototypeOf(entry);
+            if (proto !== Object.prototype && proto !== null) invalidPayloadNode();
+          }
+        }
+        if (node.w === 1) {
+          for (let idx = 0; idx < n; idx += 1) {
+            const tableIdx = indexBytes[idx];
+            if (tableIdx >= table.length) invalidPayloadNode();
+            const template = table[tableIdx];
+            if (template === null) out[idx] = null;
+            else if (Object.getPrototypeOf(template) === null) out[idx] = Object.assign(Object.create(null), template);
+            else out[idx] = { ...template };
+          }
+        } else {
+          const dv = new DataView(indexBytes.buffer, indexBytes.byteOffset, indexBytes.byteLength);
+          for (let idx = 0; idx < n; idx += 1) {
+            const tableIdx = dv.getUint16(idx * 2, true);
+            if (tableIdx >= table.length) invalidPayloadNode();
+            const template = table[tableIdx];
+            if (template === null) out[idx] = null;
+            else if (Object.getPrototypeOf(template) === null) out[idx] = Object.assign(Object.create(null), template);
+            else out[idx] = { ...template };
+          }
+        }
+        return complete(node, out);
+      }
       case 'object': {
         if (typeof node.n !== 'boolean') invalidPayloadNode();
         const out = register(node, node.n ? Object.create(null) : {}, ['t', 'n', 'v']);
@@ -593,17 +811,326 @@ function walkWorkerEnvelopeForCharge(root, state, seen) {
   }
 }
 
-function chargeWorkerPayloadMaterialization(budget, envelope) {
-  if (typeof budget?.consume !== 'function') return;
+function measureWorkerEnvelopeMaterialization(envelope) {
   const state = { viewBytes:0, textBytes:0, nodes:0, stopped:false };
   walkWorkerEnvelopeForCharge(envelope, state, new WeakSet());
   const estimatedBytes = state.viewBytes + state.textBytes * 2 + state.nodes * 32;
-  if (state.viewBytes >= PAYLOAD_CHARGE_MIN_VIEW_BYTES || estimatedBytes >= PAYLOAD_CHARGE_MIN_VIEW_BYTES) {
-    budget.consume('residentBytes', 4096 + state.viewBytes * 4 + state.textBytes * 4 + state.nodes * 32);
+  const chargeBytes = state.viewBytes >= PAYLOAD_CHARGE_MIN_VIEW_BYTES || estimatedBytes >= PAYLOAD_CHARGE_MIN_VIEW_BYTES
+    ? 4096 + state.viewBytes * 4 + state.textBytes * 4 + state.nodes * 32
+    : 0;
+  return { ...state, estimatedBytes, chargeBytes };
+}
+
+function chargeWorkerPayloadMaterialization(budget, envelope) {
+  if (typeof budget?.consume !== 'function') return;
+  const measured = measureWorkerEnvelopeMaterialization(envelope);
+  if (measured.chargeBytes > 0) {
+    budget.consume('residentBytes', measured.chargeBytes);
   }
-  if (state.stopped) {
+  if (measured.stopped) {
     throw new TypeError('analysis-artifact-payload-charge-aborted');
   }
+}
+
+function isChunkedManifestEnvelope(payload) {
+  return payload !== null
+    && typeof payload === 'object'
+    && !Array.isArray(payload)
+    && payload.codec === WORKER_ANALYSIS_CHUNK_MANIFEST_CODEC;
+}
+
+function createChunkArtifactDescriptor(parentDescriptor, { chunkKind, chunkIndex, totalChunks }) {
+  const versions = parentDescriptor.versions || {};
+  const relevant = (value) => value != null && value !== ARTIFACT_NOT_APPLICABLE_VERSION;
+  return createArtifactDescriptor({
+    binaryId:parentDescriptor.binaryId,
+    sliceId:parentDescriptor.sliceId,
+    entityId:parentDescriptor.entityId,
+    artifactKind:`${parentDescriptor.artifactKind}:chunk:${chunkKind}`,
+    producerId:parentDescriptor.producerId,
+    producerVersion:parentDescriptor.producerVersion,
+    versions:{
+      loader:versions.loader,
+      architectureSemantic:versions.architectureSemantic,
+      abiSemantic:versions.abiSemantic,
+      semanticSchema:versions.semanticSchema,
+      platform:versions.platform,
+      runtime:versions.runtime,
+      plugin:versions.plugin,
+      provider:versions.provider,
+    },
+    relevance:{
+      loader:relevant(versions.loader),
+      architectureSemantic:relevant(versions.architectureSemantic),
+      abiSemantic:relevant(versions.abiSemantic),
+      semanticSchema:relevant(versions.semanticSchema),
+      platform:relevant(versions.platform),
+      runtime:relevant(versions.runtime),
+      plugin:relevant(versions.plugin),
+      provider:relevant(versions.provider),
+      runtimeSnapshot:parentDescriptor.runtimeSnapshotId != null,
+    },
+    runtimeSnapshotId:parentDescriptor.runtimeSnapshotId,
+    config:{
+      parentArtifactId:parentDescriptor.artifactId,
+      chunkKind,
+      chunkIndex,
+      totalChunks,
+    },
+    keyExtras:{
+      migrationContract:WORKER_CACHE_MIGRATION_VERSION,
+      payloadCodec:WORKER_ANALYSIS_PAYLOAD_CODEC_VERSION,
+      chunkManifestCodec:WORKER_ANALYSIS_CHUNK_MANIFEST_CODEC,
+    },
+    originRefs:parentDescriptor.originRefs || [],
+  });
+}
+
+function isDenseStringArray(value) {
+  if (!Array.isArray(value) || value.length < COMPACT_ARRAY_MIN_LENGTH) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (!Object.hasOwn(value, i) || typeof value[i] !== 'string') return false;
+  }
+  return true;
+}
+
+function estimateStringArrayPackedBytes(arr) {
+  let bytes = (arr.length + 1) * 4;
+  for (let i = 0; i < arr.length; i += 1) bytes += arr[i].length;
+  return bytes;
+}
+
+function isChunkableAnalysisObject(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return Array.isArray(raw.names) || ArrayBuffer.isView(raw.addrs);
+}
+
+function planChunkedAnalysisFields(raw) {
+  if (!isChunkableAnalysisObject(raw)) return null;
+  const keys = Object.keys(raw).sort();
+  const bufferCounts = new Map();
+  let totalEstimatedBytes = 0;
+
+  for (const key of keys) {
+    const value = raw[key];
+    if (ArrayBuffer.isView(value)) {
+      bufferCounts.set(value.buffer, (bufferCounts.get(value.buffer) || 0) + 1);
+      totalEstimatedBytes += value.byteLength;
+    } else if (Array.isArray(value) && value.length >= COMPACT_ARRAY_MIN_LENGTH) {
+      if (typeof value[0] === 'string') {
+        totalEstimatedBytes += estimateStringArrayPackedBytes(value);
+      } else {
+        totalEstimatedBytes += value.length;
+      }
+    }
+  }
+
+  if (totalEstimatedBytes <= SINGLE_ARTIFACT_MAX_RAW_BYTES) return null;
+
+  const chunkedFields = [];
+  const chunkedKeySet = new Set();
+  for (const key of keys) {
+    const value = raw[key];
+    if (isDenseStringArray(value) && estimateStringArrayPackedBytes(value) > CHUNK_TARGET_RAW_BYTES) {
+      const ranges = [];
+      let start = 0;
+      while (start < value.length) {
+        let end = start;
+        let acc = 4;
+        while (end < value.length) {
+          const str = value[end];
+          let strBytes = 0;
+          for (let ci = 0; ci < str.length; ci += 1) {
+            const c = str.charCodeAt(ci);
+            if (c < 0x80) strBytes += 1;
+            else if (c < 0x800) strBytes += 2;
+            else if (c >= 0xd800 && c <= 0xdbff && ci + 1 < str.length) {
+              const next = str.charCodeAt(ci + 1);
+              if (next >= 0xdc00 && next <= 0xdfff) { strBytes += 4; ci += 1; }
+              else strBytes += 3;
+            } else strBytes += 3;
+          }
+          const nextCost = strBytes + 4;
+          if (end > start && acc + nextCost > CHUNK_TARGET_RAW_BYTES) break;
+          acc += nextCost;
+          end += 1;
+        }
+        ranges.push([start, end]);
+        start = end;
+      }
+      chunkedFields.push({ name:key, kind:'array', length:value.length, ranges });
+      chunkedKeySet.add(key);
+    } else if (ArrayBuffer.isView(value) && !(value instanceof DataView)
+      && TYPED_ARRAYS.has(value.constructor?.name)
+      && value.byteOffset === 0
+      && value.byteLength === value.buffer.byteLength
+      && bufferCounts.get(value.buffer) === 1
+      && value.byteLength >= 256 * 1024) {
+      const bpe = value.BYTES_PER_ELEMENT || 1;
+      const maxElems = Math.max(1, Math.floor(CHUNK_TARGET_RAW_BYTES / bpe));
+      const ranges = [];
+      for (let start = 0; start < value.length; start += maxElems) {
+        ranges.push([start, Math.min(value.length, start + maxElems)]);
+      }
+      chunkedFields.push({ name:key, kind:'typed-array', ctor:value.constructor.name, length:value.length, ranges });
+      chunkedKeySet.add(key);
+    } else if (Array.isArray(value) && value.length >= 100_000) {
+      let dense = true;
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.hasOwn(value, i)) { dense = false; break; }
+      }
+      if (dense) {
+        const maxElems = 1_000_000;
+        const ranges = [];
+        for (let start = 0; start < value.length; start += maxElems) {
+          ranges.push([start, Math.min(value.length, start + maxElems)]);
+        }
+        chunkedFields.push({ name:key, kind:'array', length:value.length, ranges });
+        chunkedKeySet.add(key);
+      }
+    }
+  }
+
+  if (chunkedFields.length === 0) return null;
+  return { chunkedFields, chunkedKeySet };
+}
+
+async function publishChunkedAnalysisManifest({ store, descriptor, raw, plan, context, completeness, creation }) {
+  const { chunkedFields, chunkedKeySet } = plan;
+  const baseObj = Object.getPrototypeOf(raw) === null ? Object.create(null) : {};
+  for (const key of Object.keys(raw).sort()) {
+    if (chunkedKeySet.has(key)) continue;
+    Object.defineProperty(baseObj, key, {
+      value:raw[key],
+      enumerable:true,
+      configurable:true,
+      writable:true,
+    });
+  }
+
+  const baseEnvelope = encodeWorkerAnalysisPayload(baseObj, { rejectSparseArrays:true });
+  const manifestFields = [];
+  let peakChunkCharge = 0;
+
+  for (const field of chunkedFields) {
+    const source = raw[field.name];
+    const totalChunks = field.ranges.length;
+    const chunks = [];
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      context.budget?.checkCancelled?.();
+      if (context.signal?.aborted) throw abortError(context.signal);
+      const [start, end] = field.ranges[chunkIndex];
+      const slice = field.kind === 'typed-array' ? source.slice(start, end) : source.slice(start, end);
+      const chunkEnvelope = encodeWorkerAnalysisPayload({ chunk:slice }, { rejectSparseArrays:true });
+      const measured = measureWorkerEnvelopeMaterialization(chunkEnvelope);
+      if (typeof context.budget?.consume === 'function' && measured.chargeBytes > peakChunkCharge) {
+        context.budget.consume('residentBytes', measured.chargeBytes - peakChunkCharge);
+        peakChunkCharge = measured.chargeBytes;
+      }
+      if (measured.stopped) throw new TypeError('analysis-artifact-payload-charge-aborted');
+
+      const chunkKind = field.name;
+      const childDescriptor = createChunkArtifactDescriptor(descriptor, { chunkKind, chunkIndex, totalChunks });
+      await store.publish(childDescriptor, chunkEnvelope, {
+        signal:context.signal,
+        completeness,
+        creation:{
+          ...(creation || {}),
+          migrationContract:WORKER_CACHE_MIGRATION_VERSION,
+          payloadCodec:WORKER_ANALYSIS_PAYLOAD_CODEC_VERSION,
+          chunkManifestCodec:WORKER_ANALYSIS_CHUNK_MANIFEST_CODEC,
+          parentArtifactId:descriptor.artifactId,
+          chunkKind,
+          chunkIndex,
+          totalChunks,
+        },
+      });
+      chunks.push({ chunkKind, chunkIndex, totalChunks, start, end, artifactId:childDescriptor.artifactId });
+    }
+    manifestFields.push({
+      name:field.name,
+      kind:field.kind,
+      ...(field.ctor ? { ctor:field.ctor } : {}),
+      length:field.length,
+      chunks,
+    });
+  }
+
+  const manifestEnvelope = {
+    codec:WORKER_ANALYSIS_CHUNK_MANIFEST_CODEC,
+    payloadCodec:WORKER_ANALYSIS_PAYLOAD_CODEC_VERSION,
+    nullProto:Object.getPrototypeOf(raw) === null,
+    base:baseEnvelope,
+    fields:manifestFields,
+  };
+  chargeWorkerPayloadMaterialization(context.budget, manifestEnvelope);
+  return manifestEnvelope;
+}
+
+async function hydrateChunkedAnalysisManifest(store, parentDescriptor, manifest) {
+  if (!isChunkedManifestEnvelope(manifest) || !Array.isArray(manifest.fields) || !manifest.base) {
+    throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+  }
+  const baseObj = decodeWorkerAnalysisPayload(manifest.base, { rejectSparseArrays:true });
+  if (baseObj === null || typeof baseObj !== 'object' || Array.isArray(baseObj)) {
+    throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+  }
+  const out = manifest.nullProto ? Object.assign(Object.create(null), baseObj) : { ...baseObj };
+
+  for (const field of manifest.fields) {
+    if (!field || typeof field.name !== 'string' || !Array.isArray(field.chunks)) {
+      throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+    }
+    const length = canonicalNonNegativeSafeInteger(field.length);
+    let target;
+    if (field.kind === 'typed-array') {
+      const ctor = TYPED_ARRAYS.get(field.ctor);
+      if (!ctor) throw new TypeError(`analysis-artifact-typed-array-unsupported:${String(field.ctor)}`);
+      target = new ctor(length);
+    } else if (field.kind === 'array') {
+      target = new Array(length);
+    } else {
+      throw new TypeError('analysis-artifact-chunk-manifest-invalid');
+    }
+
+    for (const chunk of field.chunks) {
+      const childDescriptor = createChunkArtifactDescriptor(parentDescriptor, {
+        chunkKind:chunk.chunkKind,
+        chunkIndex:chunk.chunkIndex,
+        totalChunks:chunk.totalChunks,
+      });
+      if (childDescriptor.artifactId !== chunk.artifactId) {
+        throw new TypeError('analysis-artifact-chunk-id-mismatch');
+      }
+      const hit = await store.get(childDescriptor);
+      if (hit?.status !== 'hit') {
+        throw new TypeError('analysis-artifact-chunk-missing');
+      }
+      const decodedChunk = decodeWorkerAnalysisPayload(hit.payload, { rejectSparseArrays:true });
+      const slice = decodedChunk?.chunk;
+      const expectedLen = chunk.end - chunk.start;
+      if (!slice || slice.length !== expectedLen) {
+        throw new TypeError('analysis-artifact-chunk-length-mismatch');
+      }
+      if (field.kind === 'typed-array') {
+        target.set(slice, chunk.start);
+      } else {
+        for (let i = 0; i < expectedLen; i += 1) {
+          target[chunk.start + i] = slice[i];
+        }
+      }
+    }
+
+    Object.defineProperty(out, field.name, {
+      value:target,
+      enumerable:true,
+      configurable:true,
+      writable:true,
+    });
+  }
+  return out;
 }
 
 /**
@@ -775,7 +1302,13 @@ export class ArtifactAnalysisOrchestrator {
           validatedPayload = undefined;
           validatedRecordId = null;
           validatedCreatedAt = undefined;
-          const decoded = decodeWorkerAnalysisPayload(encodedPayload, { rejectSparseArrays:true });
+          let decoded;
+          if (isChunkedManifestEnvelope(encodedPayload)) {
+            try { decoded = await hydrateChunkedAnalysisManifest(this.store, descriptor, encodedPayload); }
+            catch { return false; }
+          } else {
+            decoded = decodeWorkerAnalysisPayload(encodedPayload, { rejectSparseArrays:true });
+          }
           const verdict = await validate(decoded, record, context);
           if (verdict === true) {
             validatedPayload = decoded;
@@ -799,22 +1332,39 @@ export class ArtifactAnalysisOrchestrator {
         validatedCreatedAt = undefined;
         this.metrics.producerInvocations++;
         const raw = await produce(context);
+        const chunkPlan = typeof this.store?.publish === 'function' && typeof this.store?.get === 'function'
+          ? planChunkedAnalysisFields(raw)
+          : null;
+        if (chunkPlan !== null) {
+          return publishChunkedAnalysisManifest({
+            store:this.store,
+            descriptor,
+            raw,
+            plan:chunkPlan,
+            context,
+            completeness,
+            creation,
+          });
+        }
         const envelope = encodeWorkerAnalysisPayload(raw, { rejectSparseArrays:true });
         chargeWorkerPayloadMaterialization(context.budget, envelope);
         return envelope;
       },
     });
 
-    return request.then((result) => {
+    return request.then(async (result) => {
       if (result.reused) this.metrics.warmReuses++;
       else this.metrics.coldPublishes++;
-      const payload = result.reused === true
+      const useValidated = result.reused === true
         && hasValidated
         && validatedRecordId !== null
         && result.record?.artifactId === validatedRecordId
-        && (validatedCreatedAt === undefined || result.record?.createdAt === validatedCreatedAt)
+        && (validatedCreatedAt === undefined || result.record?.createdAt === validatedCreatedAt);
+      const payload = useValidated
         ? validatedPayload
-        : decodeWorkerAnalysisPayload(result.payload, { rejectSparseArrays:true });
+        : isChunkedManifestEnvelope(result.payload)
+          ? await hydrateChunkedAnalysisManifest(this.store, descriptor, result.payload)
+          : decodeWorkerAnalysisPayload(result.payload, { rejectSparseArrays:true });
       hasValidated = false;
       validatedPayload = undefined;
       validatedRecordId = null;

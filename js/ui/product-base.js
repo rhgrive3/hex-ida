@@ -2269,7 +2269,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       if (filterMode === 'edited' || filterMode === 'all') void update();
     }
   }) || null) : null;
-  search.addEventListener('input', () => { queryOffset = 0; pendingVirtualState = null; clearTimeout(timer); timer = setTimeout(update, 120); });
+  search.addEventListener('input', () => { queryOffset = 0; pendingVirtualState = null; clearTimeout(timer); timer = setTimeout(update, 25); });
   update();
   return {
     root: s.root,
@@ -3396,7 +3396,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         let stringAt = null;
         try {
           const strings = await import('../decompiler/string-literals.js');
-          stringAt = strings.stringLookup(await strings.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal }));
+          const fastMap = await Promise.race([
+            strings.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal }),
+            new Promise((resolve) => setTimeout(() => resolve(null), 20)),
+          ]);
+          if (fastMap) stringAt = strings.stringLookup(fastMap);
         } catch { stringAt = null; }
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const provenanceView = createDecompilerProvenanceView(res, {

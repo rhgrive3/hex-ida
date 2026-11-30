@@ -1357,6 +1357,14 @@ export function createAppAnalysisQueryAdapter(app) {
     if(result?.value?.model&&supportsArm64SemanticAnalysis(architectureOf(app))){
       const entry=ensureCxxEvidenceProviderForApp(app);
       if(entry){
+        if(entry.__settled===undefined){
+          entry.__settled=false;
+          entry.buildPromise.then(()=>{entry.__settled=true;},()=>{entry.__settled=true;});
+        }
+        let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
+        const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (typeof fnSymQuick === 'string' && fnSymQuick.startsWith('_Z'));
+        if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
         if(cxxMemberIndexForApp(app)!==entry.provider.memberIndex())throw new Error('C++ recovery binding changed');
@@ -1851,6 +1859,16 @@ export function createAppAnalysisQueryAdapter(app) {
       );
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
       const functionPrototype = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
+      const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${address}|${requestedObjcSyntax ?? ''}|${functionPrototype ?? ''}`
+        : null;
+      const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
+      if (cacheKey && decCache?.has(cacheKey)) {
+        const cached = decCache.get(cacheKey);
+        decCache.delete(cacheKey);
+        decCache.set(cacheKey, cached);
+        return cached;
+      }
       const projection = decompile(result.value.model, {
         ...imageOptions,
         ...archOptions,
@@ -1865,7 +1883,12 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
       });
-      return publish(projection, result.status?.completeness, functionStatus);
+      const publishedResult = publish(projection, result.status?.completeness, functionStatus);
+      if (cacheKey && decCache) {
+        if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
+        decCache.set(cacheKey, publishedResult);
+      }
+      return publishedResult;
     },
 
     async translationUnit(_snapshot, ids, options = {}) {

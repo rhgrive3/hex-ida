@@ -1,0 +1,45 @@
+{
+  "schema": "hex-hexsig-hub/v1",
+  "format": "HSIG1",
+  "generatedBy": "tools/hexsig/build-glibc-arm64-pack.mjs",
+  "packs": [
+    {
+      "packId": "glibc-arm64",
+      "file": "glibc-arm64.hsig1.gz",
+      "arch": "arm64",
+      "archMask": 1,
+      "format": "elf",
+      "platforms": [
+        "linux"
+      ],
+      "vendor": "GNU",
+      "libKind": "libc",
+      "libName": "glibc-arm64 (Debian 12 libc/libm)",
+      "libId": 0,
+      "entryCount": 2105,
+      "rawBytes": 229099,
+      "gzipBytes": 69788,
+      "rawSha256": "06a5202d780ce93e95c813bed68c2f4404734c28856084247c2dec7c4c9f83e3",
+      "gzipSha256": "0ebc2ec270bafe82f408b74535a7a2b598e243ec2523fe108e8cb4dd03db11a2"
+    },
+    {
+      "packId": "glibc-arm64-part2",
+      "file": "glibc-arm64-part2.hsig1.gz",
+      "arch": "arm64",
+      "archMask": 1,
+      "format": "elf",
+      "platforms": [
+        "linux"
+      ],
+      "vendor": "GNU",
+      "libKind": "libc",
+      "libName": "glibc-arm64 part 2",
+      "libId": 1,
+      "entryCount": 297,
+      "rawBytes": 35425,
+      "gzipBytes": 11696,
+      "rawSha256": "cbc076995dfa4ef79b8642382168e6ce9532ad2a08224f6719545809205760ef",
+      "gzipSha256": "f8656d3e76328f6faf13d15101c5d0621fb6a196db6b313eac0c1a039cf4d0a2"
+    }
+  ]
+}

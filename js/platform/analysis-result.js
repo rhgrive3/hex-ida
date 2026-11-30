@@ -1,6 +1,7 @@
 import { functionSeedConfidence, isExactFunctionSeed } from './worker-validation.js';
 import { elfLoaderEntrySectionAnalysisWindow } from '../binary/elf-mapping.js';
 import { DEBUG_DEFAULT_BUDGET, extractFunctionPrototypes, parseDebugInfo } from '../analysis/debug/dwarf.js';
+import { resolveStrippedObjcMethods } from '../analysis/apple/objc-method-resolver.js';
 
 function provenance(source, confidence = 1) {
   return { source: source || 'binary-metadata', confidence, confirmed: true };
@@ -318,6 +319,49 @@ function extractDwarfPrototypesForImage(image, dwarfSections) {
   }
 }
 
+function hasObjcMetadataSections(image) {
+  if (!image || image.format !== 'macho' || !Array.isArray(image.sections)) return false;
+  if (image.bits && image.bits !== 64) return false;
+  for (let i = 0; i < image.sections.length; i++) {
+    const name = image.sections[i]?.name;
+    if (name === '__objc_classlist' || name === '__objc_catlist') return true;
+  }
+  return false;
+}
+
+function resolveResidentBytes(image) {
+  if (!image || typeof image !== 'object') return null;
+  if (image.bytes instanceof Uint8Array) return image.bytes;
+  let cur = image.source;
+  let offset = 0n;
+  let size = null;
+  for (let depth = 0; depth < 6 && cur && typeof cur === 'object'; depth++) {
+    if (cur.bytes instanceof Uint8Array) {
+      if (offset === 0n && (size == null || size === BigInt(cur.bytes.byteLength))) {
+        return cur.bytes;
+      }
+      const start = Number(offset);
+      const len = size == null ? (cur.bytes.byteLength - start) : Number(size);
+      if (Number.isSafeInteger(start) && Number.isSafeInteger(len) && start >= 0 && len >= 0 && start + len <= cur.bytes.byteLength) {
+        return cur.bytes.subarray(start, start + len);
+      }
+      return null;
+    }
+    if (cur.parent && typeof cur.offset === 'bigint') {
+      offset += cur.offset;
+      if (size == null && typeof cur.size === 'bigint') size = cur.size;
+      cur = cur.parent;
+    } else if (cur.delegate) {
+      cur = cur.delegate;
+    } else if (cur.__rawSource) {
+      cur = cur.__rawSource;
+    } else {
+      break;
+    }
+  }
+  return null;
+}
+
 export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
   if (!image) return emptyAnalysis();
   const entries = new Map();
@@ -347,6 +391,48 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     for (const site of imp.sites || []) {
       if (site?.address == null) continue;
       add(site.address, imp.name, 2, false, provenance(site.kind || imp.source || 'dyld-bind', 1), 30, imp);
+    }
+  }
+
+  if (hasObjcMetadataSections(image)) {
+    const rawBytes = resolveResidentBytes(image);
+    if (rawBytes && rawBytes.byteLength >= 16) {
+      try {
+        const chainedMeta = image.metadata?.chainedFixups;
+        const pointerFormat = chainedMeta && typeof chainedMeta.pointerFormat === 'number'
+          ? chainedMeta.pointerFormat
+          : null;
+        const objc = resolveStrippedObjcMethods({
+          image,
+          bytes: rawBytes,
+          sections: image.sections,
+          imageBase: image.imageBase,
+          pointerFormat,
+          stripPac: true,
+          ptrSize: 8,
+        });
+        const objcRecord = { source: 'objc-metadata' };
+        const objcMethodProv = provenance('objc-metadata', 0.95);
+        for (const [imp, info] of objc.methodsByIMP) {
+          if (!info?.className || !info?.selector) continue;
+          const prefix = info.classMethod ? '+' : '-';
+          add(imp, `${prefix}[${info.className} ${info.selector}]`, 0, false, objcMethodProv, 5, objcRecord);
+        }
+        if (objc.classSymbols?.size) {
+          const objcDataProv = provenance('objc-metadata', 0.9);
+          for (const [va, name] of objc.classSymbols) {
+            add(va, name, 0, false, objcDataProv, 5, objcRecord);
+          }
+        }
+        if (objc.ivarSymbols?.size) {
+          const objcDataProv = provenance('objc-metadata', 0.9);
+          for (const [va, name] of objc.ivarSymbols) {
+            add(va, name, 0, false, objcDataProv, 5, objcRecord);
+          }
+        }
+      } catch {
+        // ObjC metadata recovery is best-effort and must never fail analysis.
+      }
     }
   }
 

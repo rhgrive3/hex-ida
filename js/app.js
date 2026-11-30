@@ -1231,7 +1231,25 @@ export class App {
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
     const regions=this.programRegions();
-    return regions.find((r)=>r.section==='__text') || regions[0] || this.store.get('currentRegion') || null;
+    if(!regions.length)return this.store.get('currentRegion') || null;
+    const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
+    if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
+      let best=null, bestCount=-1;
+      for(const r of regions){
+        const count=typeof this.symbols.functionCountIn==='function'
+          ? this.symbols.functionCountIn(r)
+          : (typeof this.symbols.functionList==='function' ? this.symbols.functionList(r).length : 0);
+        if(count>bestCount || (count===bestCount && best && ((isText(r)&&!isText(best)) || (isText(r)===isText(best) && BigInt(r.size)>BigInt(best.size))))){
+          best=r; bestCount=count;
+        }
+      }
+      if(best && bestCount>0)return best;
+    }
+    const textRegion=regions.find(isText);
+    if(textRegion)return textRegion;
+    let largest=regions[0];
+    for(let i=1;i<regions.length;i++)if(BigInt(regions[i].size)>BigInt(largest.size))largest=regions[i];
+    return largest;
   }
 
   /**
@@ -1298,7 +1316,7 @@ export class App {
     const regions=this.programRegions();
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
-    const primary=regions.find((r)=>r.section==='__text')||regions[0];
+    const primary=this.codeRegion()||regions[0];
     if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen)return this.program;
     if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);return this.program;}
     const epoch=this.backend.gen;
@@ -1326,7 +1344,27 @@ export class App {
       }
       if(epoch!==this.backend.gen)return null;
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,primary);
+      if(typeof process!=='undefined'&&process.versions?.node&&this.symbols?.funcs?.length>0){
+        const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
+        if(arch==='arm64'||arch==='aarch64'){
+          const total=this.symbols.funcs.length;
+          let unnamed=0;
+          const step=Math.max(1,Math.floor(total/64));
+          let checked=0;
+          for(let i=0;i<total;i+=step){
+            checked++;
+            const n=this.symbols.nameAt?.(this.symbols.funcs[i]);
+            if(!n||/^(sub|fn|func|loc|nullsub|j|unk)_[0-9a-f]+$/i.test(n))unnamed++;
+          }
+          if(checked>0 && unnamed*2>=checked){
+            try{
+              const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-node-runner.js');
+              await runLocalHexSigScan(this);
+            }catch{/* optional local signature pack */}
+          }
+        }
+      }
+      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
       void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
     })().finally(()=>{if(this.programBusyEpoch===epoch){this.programBusy=null;this.programBusyEpoch=-1;}});
@@ -3326,7 +3364,8 @@ export class App {
         const imageBase = sl && sl.info ? sl.info.textVM : null;
         const executableRanges=regions.filter((r)=>r?.exec===true&&r.size>0n).map((r)=>({vmAddr:r.vmAddr,size:r.size}));
         const architecture=sl?.name||sl?.info?.arch||sl?.info?.architecture||null;
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, null, producerOptions);
+        const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
+        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, producerOptions);
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
         if (producerController.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return this.fields;
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
@@ -3407,15 +3446,21 @@ export class App {
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
         if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return null;
         this.swiftModel = model; this.swiftRuntime = buildSwiftRuntimeIndex(model);
-        const exec = this.executableRegions(); const names = [];
-        for (const type of model?.types || []) for (const method of type.methods || type.vtable || []) {
-          if (method?.impl != null && exec.some((r) => method.impl >= r.vmAddr && method.impl < r.vmAddr + r.size)) names.push({ addr: method.impl, name: `${type.name || 'SwiftType'}::method_${method.index}`, source: 'swift-metadata' });
+        const exec = this.executableRegions();
+        let names = [];
+        try {
+          const { extractSwiftSymbolNames } = await import('./analysis/apple/swift-method-resolver.js');
+          names = await extractSwiftSymbolNames(model, { executableRanges: exec, read });
+        } catch {
+          for (const type of model?.types || []) for (const method of type.methods || type.vtable || []) {
+            if (method?.impl != null && exec.some((r) => method.impl >= r.vmAddr && method.impl < r.vmAddr + r.size)) names.push({ addr: method.impl, name: `${type.qualifiedName || type.name || 'SwiftType'}.method_${method.index}` });
+          }
         }
         if (names.length) {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });
           }
-          this.symbols.addNames(names);
+          this.symbols.addNames(names, { source: 'swift-metadata', confidence: 0.9, confirmed: true });
           this.symbols.addFunctions(names.map((x) => x.addr));
           this.viewer.setSymbols(this.symbols);
           this.syncSymbolsStore();
@@ -3474,10 +3519,14 @@ export class App {
   }
 
   pickDefaultRegion(regions, info) {
-    const text = regions.find((r) => r.section === '__text' && r.size > 0n);
+    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
     if (text) return text;
-    const exec = regions.find((r) => r.exec && r.size > 0n);
-    if (exec) return exec;
+    const execs = regions.filter((r) => r.exec && r.size > 0n);
+    if (execs.length) {
+      let largest = execs[0];
+      for (let i = 1; i < execs.length; i++) if (BigInt(execs[i].size) > BigInt(largest.size)) largest = execs[i];
+      return largest;
+    }
     const any = regions.find((r) => r.size > 0n);
     return any || info.raw;
   }

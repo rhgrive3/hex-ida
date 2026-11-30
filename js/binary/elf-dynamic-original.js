@@ -154,7 +154,12 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
     if (budget?.stopped) return '';
     const fileWindow = Math.min(strSize - n, strSpan.spanEnd - strOff - n, 1 << 20);
     const window = budget ? Math.min(fileWindow, budget.remainingStringChars) : fileWindow;
-    const nul = r.slice(strOff + n, window).indexOf(0);
+    const start = strOff + n;
+    const hasFindZero = typeof r.findZero === 'function' && typeof r.decodeString === 'function';
+    const nulOffset = hasFindZero ? (window > 0 ? r.findZero(start, start + window) : -1) : -1;
+    const nul = hasFindZero
+      ? (nulOffset < 0 ? -1 : Number(nulOffset) - start)
+      : r.slice(start, window).indexOf(0);
     if (nul < 0) {
       // Either the entry has no terminator inside DT_STRSZ, or the remaining
       // aggregate string budget is smaller than the name. Both must yield no
@@ -175,7 +180,7 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
       dynamicStrings.set(n, { value: '', chars, charged: true });
       return '';
     }
-    const value = r.cstring(strOff + n, window);
+    const value = hasFindZero ? r.decodeString(start, nulOffset) : r.cstring(start, window);
     dynamicStrings.set(n, { value, chars, charged: !!budget });
     return value;
   };
