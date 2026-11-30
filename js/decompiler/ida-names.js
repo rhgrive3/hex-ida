@@ -17,6 +17,12 @@
  *     standard integer limit / sign-bit masks (`0x7FFFFFFF` -> `// INT32_MAX`).
  *  4. Register & stack comment normalization: unifies register and stack-slot
  *     comments into `// x8` and `// [sp+0x1C]`.
+ *  5. Local variable numbering compaction: compacts declared `vN` local gaps
+ *     (e.g. `v2, v4` after dead-var elimination -> `v1, v2`) without colliding
+ *     with any reserved/undeclared `vK` identifiers or member/scope accesses.
+ *  6. Mixed signature parameter normalization: when a function signature mixes
+ *     DWARF/Clean-View `arg0..arg7` with `a1..a8`, normalizes `argK -> a{K+1}`
+ *     consistently across signature and body without inventing domain names.
  *
  * Returns a new record array when at least one record changed, or `null` when
  * nothing changed or the input shape is not recognised.
@@ -123,6 +129,16 @@ const CMP_HEX2_RE = /(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))\s*(0[xX][0-
 const CMP_HEX16_RE = /(?:==|!=)\s*(0[xX][0-9A-Fa-f]{16}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{16}[uUlL]*)\s*(?:==|!=)/g;
 const BITMASK_HEX_RE = /(?<![&|])([&|^])(?![&|=])\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const LIMIT_HEX_RE = /(?:==|!=|<=|>=|<|>|=(?!=)|\breturn)\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
+const DECL_TYPE_PREFIX_RE = /^(?:(?:const|volatile|unsigned|signed|struct|union|enum)\s+)*([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:const|volatile|int|long|short|char|__int8|__int16|__int32|__int64|__int128))*\s*/;
+const DECL_LEAD_QUAL_RE = /^(?:\*+|const\b|volatile\b|restrict\b|\s+)+/;
+const DECL_IDENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\[|=)/;
+const V_LOCAL_RE = /^v([1-9]\d*)$/;
+const V_TOKEN_RE = /\bv([1-9]\d*)\b/g;
+const ARG_PARAM_RE = /^arg([0-7])$/;
+const A_PARAM_RE = /^a([1-8])$/;
+const A_TOKEN_RE = /\ba([1-8])\b/g;
+const PARAM_TAIL_IDENT_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/;
+const STORAGE_SKIP_RE = /^(?:static|extern|typedef|register)\b/;
 
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
@@ -510,6 +526,281 @@ function collectNonPtrSpans(code) {
   return spans;
 }
 
+function commentHasNote(cmt, note) {
+  if (!cmt || !note) return false;
+  const body = cmt.replace(CMT_PREFIX_RE, '');
+  return body.split(CMT_SEP_RE).includes(note);
+}
+
+function isPreludeBufferLine(code) {
+  return code.length > 200 && code.charCodeAt(0) === 115 /* s */
+    && code.startsWith('static _Alignas(') && code.indexOf('__hex_global_') !== -1
+    && code.indexOf('= { 0x') !== -1;
+}
+
+/** True when identifier at `start` is preceded by `.`, `->`, or `::`. O(1). */
+function isMemberOrScopeAccess(code, start) {
+  let p = start - 1;
+  while (p >= 0 && isSpaceCode(code.charCodeAt(p))) p--;
+  if (p < 0) return false;
+  const pc = code.charCodeAt(p);
+  if (pc === 46 /* . */) return true;
+  if (pc === 62 /* > */ && p > 0 && code.charCodeAt(p - 1) === 45 /* - */) return true;
+  if (pc === 58 /* : */ && p > 0 && code.charCodeAt(p - 1) === 58 /* : */) return true;
+  return false;
+}
+
+/**
+ * Extracts declared local variable names from a single- or multi-declarator
+ * C local declaration statement, or returns null if `code` is not a local decl.
+ */
+function extractDeclaredLocals(code, isDeclKind) {
+  const trimmed = code.trim();
+  const len = trimmed.length;
+  if (len < 4 || trimmed.charCodeAt(len - 1) !== 59 /* ; */) return null;
+  const fc = trimmed.charCodeAt(0);
+  if (fc === 123 /* { */ || fc === 125 /* } */ || fc === 42 /* * */
+      || fc === 40 /* ( */ || fc === 47 /* / */ || fc === 35 /* # */) {
+    return null;
+  }
+  if (STORAGE_SKIP_RE.test(trimmed)) return null;
+
+  const pm = DECL_TYPE_PREFIX_RE.exec(trimmed);
+  if (!pm) return null;
+  const firstTokenEnd = trimmed.search(/[\s*]/);
+  const firstWord = firstTokenEnd > 0 ? trimmed.slice(0, firstTokenEnd) : pm[1];
+  if (KEYWORDS.has(firstWord)) return null;
+  if (!isDeclKind && !TYPE_WORDS.has(firstWord) && !TYPE_WORDS.has(pm[1])) return null;
+
+  const restStart = pm[0].length;
+  const restEnd = len - 1; // drop trailing ';'
+  if (restStart >= restEnd) return null;
+
+  const spans = splitTopSpansRange(trimmed, restStart, restEnd, 44 /* , */);
+  const names = [];
+  for (let i = 0; i < spans.length; i++) {
+    const part = spans[i].text.trim().replace(DECL_LEAD_QUAL_RE, '');
+    const im = DECL_IDENT_RE.exec(part);
+    if (!im) return null;
+    if (KEYWORDS.has(im[1]) || TYPE_WORDS.has(im[1])) return null;
+    names.push(im[1]);
+  }
+  return names.length > 0 ? names : null;
+}
+
+/** Finds matching `(` for `)` at `close` by scanning backwards. O(L). */
+function matchParenBackward(s, close) {
+  let depth = 0;
+  for (let i = close; i >= 0; i--) {
+    const c = s.charCodeAt(i);
+    if (c === 41 /* ) */) depth++;
+    else if (c === 40 /* ( */) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Finds the function signature record index in `recs`, if one is present
+ * (either explicitly marked `kind === 'sig'` or immediately preceding the
+ * opening `{` of the function body).
+ */
+function findSignatureRecordIndex(recs) {
+  for (let i = 0; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r || r.blank || r.removed) continue;
+    if (r.kind === 'sig') return i;
+  }
+  let openIdx = -1;
+  for (let i = 0; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r || r.blank || r.removed) continue;
+    if (r.code.trim() === '{') {
+      openIdx = i;
+      break;
+    }
+  }
+  if (openIdx <= 0) return -1;
+  for (let i = openIdx - 1; i >= 0; i--) {
+    const r = recs[i];
+    if (!r || r.blank || r.removed) continue;
+    const t = r.code.trim();
+    if (!t || t.startsWith('//')) continue;
+    if (t.endsWith(';') || !t.endsWith(')')) return -1;
+    if (CTRL_HEAD_RE.test(t) || /^if\b/.test(t)) return -1;
+    return i;
+  }
+  return -1;
+}
+
+/**
+ * When a function signature mixes DWARF/Clean-View `arg0..arg7` with `a1..a8`,
+ * builds a collision-free `argK -> a{K+1}` rename map for signature + body.
+ */
+function buildMixedArgRenamePlan(recs, sigIdx) {
+  if (sigIdx < 0) return null;
+  const sigCode = recs[sigIdx].code;
+  const trimmedEnd = sigCode.trimEnd();
+  if (!trimmedEnd.endsWith(')')) return null;
+  const close = trimmedEnd.length - 1;
+  const open = matchParenBackward(sigCode, close);
+  if (open < 0) return null;
+
+  const paramSpans = splitTopSpansRange(sigCode, open + 1, close, 44 /* , */);
+  const argParams = [];
+  let hasAParam = false;
+  for (let i = 0; i < paramSpans.length; i++) {
+    const text = paramSpans[i].text.trim();
+    if (!text || text === 'void' || text === '...') continue;
+    const pm = PARAM_TAIL_IDENT_RE.exec(text);
+    if (!pm) continue;
+    const name = pm[1];
+    if (TYPE_WORDS.has(name) || KEYWORDS.has(name)) continue;
+    const am = ARG_PARAM_RE.exec(name);
+    if (am) {
+      argParams.push({ name, idx: Number(am[1]) });
+    } else if (A_PARAM_RE.test(name)) {
+      hasAParam = true;
+    }
+  }
+  if (argParams.length === 0 || !hasAParam) return null;
+
+  // Collect all `a1..a8` identifiers present anywhere in `recs` to avoid collisions.
+  const usedA = new Set();
+  for (let i = sigIdx; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r || r.blank || r.removed) continue;
+    const c = r.code;
+    if (c.indexOf('a') === -1 || isPreludeBufferLine(c)) continue;
+    A_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = A_TOKEN_RE.exec(c)) !== null) {
+      usedA.add(m[0]);
+    }
+  }
+
+  const renameMap = new Map();
+  for (let i = 0; i < argParams.length; i++) {
+    const { name, idx } = argParams[i];
+    const target = `a${idx + 1}`;
+    if (usedA.has(target)) continue;
+    renameMap.set(name, target);
+    usedA.add(target);
+  }
+  if (renameMap.size === 0) return null;
+  return { sigIdx, paramOpen: open, paramClose: close, renameMap };
+}
+
+/**
+ * Compacts declared `v1, v2, ...` local variable numbering when dead-var
+ * elimination left gaps, preserving relative order and never colliding with
+ * any undeclared/reserved `vK` identifier in `recs`. O(N).
+ */
+function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
+  const declaredVNums = new Set();
+  const allVNums = new Set();
+
+  if (sigIdx >= 0) {
+    const sigCode = recs[sigIdx].code;
+    if (sigCode.indexOf('v') !== -1) {
+      V_TOKEN_RE.lastIndex = 0;
+      let sm;
+      while ((sm = V_TOKEN_RE.exec(sigCode)) !== null) {
+        allVNums.add(Number(sm[1]));
+      }
+    }
+  }
+
+  for (let i = startIdx; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r || r.blank || r.removed) continue;
+    const code = r.code;
+    if (code.indexOf('v') === -1 || isPreludeBufferLine(code)) continue;
+    const declNames = extractDeclaredLocals(code, r.kind === 'decl');
+    if (declNames) {
+      for (let j = 0; j < declNames.length; j++) {
+        const vm = V_LOCAL_RE.exec(declNames[j]);
+        if (vm) declaredVNums.add(Number(vm[1]));
+      }
+    }
+    V_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = V_TOKEN_RE.exec(code)) !== null) {
+      allVNums.add(Number(m[1]));
+    }
+  }
+
+  if (declaredVNums.size === 0) return null;
+  const sorted = [...declaredVNums].sort((a, b) => a - b);
+  if (sorted[sorted.length - 1] === sorted.length) return null;
+
+  const reserved = new Set();
+  for (const n of allVNums) {
+    if (!declaredVNums.has(n)) reserved.add(n);
+  }
+
+  const renameMap = new Map();
+  let nextSlot = 1;
+  for (let i = 0; i < sorted.length; i++) {
+    while (reserved.has(nextSlot)) nextSlot++;
+    const orig = sorted[i];
+    if (orig !== nextSlot) {
+      renameMap.set(`v${orig}`, `v${nextSlot}`);
+    }
+    nextSlot++;
+  }
+  return renameMap.size > 0 ? renameMap : null;
+}
+
+/**
+ * Single-pass O(L) identifier renamer that skips string/char literals,
+ * line comments, and `.` / `->` / `::` member/scope accesses.
+ */
+function replaceIdentifiers(code, renameMap) {
+  let out = '';
+  let last = 0;
+  const len = code.length;
+  let i = 0;
+  while (i < len) {
+    const c = code.charCodeAt(i);
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      const quote = c;
+      i++;
+      while (i < len) {
+        const ch = code.charCodeAt(i);
+        if (ch === 92 /* \ */) {
+          i += 2;
+          continue;
+        }
+        i++;
+        if (ch === quote) break;
+      }
+      continue;
+    }
+    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) {
+      break;
+    }
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
+      const start = i;
+      i++;
+      while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
+      if (c === 118 /* v */ || c === 97 /* a */) {
+        const tok = code.slice(start, i);
+        const repl = renameMap.get(tok);
+        if (repl !== undefined && !isMemberOrScopeAccess(code, start)) {
+          out += code.slice(last, start) + repl;
+          last = i;
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return last === 0 ? code : out + code.slice(last);
+}
+
 /**
  * Applies string literalization/annotation, real binary symbol annotation,
  * readable hex/char constant comments, and register/stack comment normalization.
@@ -557,6 +848,31 @@ function run(recs, options) {
   const hasLookups = lookupStr !== null || lookupSym !== null;
   const quickRe = hasLookups ? INTERESTING_LINE_RE : INTERESTING_HEX_ONLY_RE;
 
+  // Validate record shapes once up front so pre-scans stay safe and linear.
+  for (let i = 0; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r || typeof r !== 'object') bail();
+    if (r.blank || r.removed) continue;
+    if (typeof r.code !== 'string') bail();
+    if (r.lits != null && !Array.isArray(r.lits)) bail();
+    if (r.cmt != null && typeof r.cmt !== 'string') bail();
+  }
+
+  // 5 & 6. Pre-compute O(N) identifier normalizations (mixed arg0/a1 params + local vN gap compaction).
+  const sigIdx = findSignatureRecordIndex(recs);
+  const argPlan = buildMixedArgRenamePlan(recs, sigIdx);
+  const bodyStartIdx = sigIdx >= 0 ? sigIdx + 1 : 0;
+  const localRenameMap = buildLocalVarRenameMap(recs, bodyStartIdx, sigIdx);
+  let bodyRenameMap = localRenameMap;
+  if (argPlan) {
+    if (localRenameMap) {
+      bodyRenameMap = new Map(localRenameMap);
+      for (const [k, v] of argPlan.renameMap) bodyRenameMap.set(k, v);
+    } else {
+      bodyRenameMap = argPlan.renameMap;
+    }
+  }
+
   let anyChanged = false;
   const out = new Array(recs.length);
   // Straight-line basic-block map from local/param name -> quoted C string literal.
@@ -564,14 +880,10 @@ function run(recs, options) {
 
   for (let idx = 0; idx < recs.length; idx++) {
     const r = recs[idx];
-    if (!r || typeof r !== 'object') bail();
     if (r.blank || r.removed) {
       out[idx] = r;
       continue;
     }
-    if (typeof r.code !== 'string') bail();
-    if (r.lits != null && !Array.isArray(r.lits)) bail();
-    if (r.cmt != null && typeof r.cmt !== 'string') bail();
 
     let code = r.code;
     let lits = Array.isArray(r.lits) ? r.lits : [];
@@ -579,6 +891,24 @@ function run(recs, options) {
     const origCode = code;
     const origLits = lits;
     const origCmt = cmt;
+
+    const isPreludeBuf = isPreludeBufferLine(code);
+
+    // Apply mixed signature param normalization and/or local vN compaction.
+    if (!isPreludeBuf) {
+      if (argPlan && idx === argPlan.sigIdx) {
+        const inner = code.slice(argPlan.paramOpen + 1, argPlan.paramClose);
+        const nextInner = replaceIdentifiers(inner, argPlan.renameMap);
+        if (nextInner !== inner) {
+          code = code.slice(0, argPlan.paramOpen + 1) + nextInner + code.slice(argPlan.paramClose);
+        }
+      } else if (bodyRenameMap && idx >= bodyStartIdx) {
+        const t = code.trimStart();
+        if (!t.startsWith('//') && !STORAGE_SKIP_RE.test(t)) {
+          code = replaceIdentifiers(code, bodyRenameMap);
+        }
+      }
+    }
 
     // 4. Normalize existing register / stack-slot comments.
     if (cmt) {
@@ -589,11 +919,8 @@ function run(recs, options) {
     // unless a tracked straight-line string-pointer variable or string literal assignment is active.
     const hasTrackedStrVars = strVars !== null && strVars.size > 0;
     const hasExistingLit = lits.length > 0 && code.indexOf('__hexlit') !== -1;
-    const isPreludeBuf = code.length > 200 && code.charCodeAt(0) === 115 /* s */
-      && code.startsWith('static _Alignas(') && code.indexOf('__hex_global_') !== -1
-      && code.indexOf('= { 0x') !== -1;
     if (isPreludeBuf || (!quickRe.test(code) && !hasTrackedStrVars && !hasExistingLit)) {
-      if (cmt !== origCmt) {
+      if (code !== origCode || cmt !== origCmt) {
         anyChanged = true;
         out[idx] = { ...r, code, lits, cmt };
       } else {
@@ -826,7 +1153,7 @@ function run(recs, options) {
           const sym = lookupSym(addr);
           if (!sym || sym === existingToken) return;
           if (containsIdentToken(code, sym)) return;
-          if (symNotes.includes(sym) || cmt.includes(sym)) return;
+          if (symNotes.includes(sym) || commentHasNote(cmt, sym)) return;
           symNotes.push(sym);
           if (!annotatedAddresses) annotatedAddresses = new Set();
           annotatedAddresses.add(addr);
