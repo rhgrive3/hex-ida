@@ -209,7 +209,7 @@ test('handles negative pointer dereference alongside escaped buffer by keeping n
   const joined = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(joined, /__hex_stack_frame|\bsp\b/);
   // Because x1 is dereferenced at -4, slot sp+16 MUST NOT be separated from stack_buf
-  assert.match(joined, /uint8_t stack_buf\[48\] = \{0\};/);
+  assert.match(joined, /uint32_t stack_buf\[12\] = \{0\};/);
   assert.doesNotMatch(joined, /local_frame_10/, 'slot below escape must stay in stack_buf when negative deref exists');
   assert.match(joined, /local_frame_0/, 'callee-saved x29 spill may still be promoted');
 });
@@ -1038,4 +1038,84 @@ test('resolves local frame alias when cleanly overwritten inside a following nes
   assert.doesNotMatch(joined, /stack_buf|\bsp\b/);
   assert.match(joined, /local_frame_10 = 10;/);
   assert.match(joined, /local_frame_14 = 20;/);
+});
+
+// ---------------------------------------------------------------------------
+// Wave 7 (W7-L1): Unified 4/8-byte scoring, setsockopt subRegion, neg-deref
+// typed contiguous stack_buf, and const-reg strided dynamic indexing
+// ---------------------------------------------------------------------------
+
+test('unified scoring picks uint64 stack_buf when 64-bit accesses dominate even with a 4-mod-8 dword slot', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint64 *)((uintptr_t)(sp) + 16) = x0;',
+    '    *(uint64 *)((uintptr_t)(sp) + 24) = x1;',
+    '    *(uint64 *)((uintptr_t)(sp) + 32) = x2;',
+    '    *(uint64 *)((uintptr_t)(sp) + 40) = x3;',
+    '    *(uint64 *)((uintptr_t)(sp) + 48) = x4;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 60) = 7;',
+    '    x0 = sp + 16;',
+    '    consume(x0);',
+    '    x0 = *(uint64 *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 64;',
+    '    return x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint64 stack_buf\[6\] = \{0\};/);
+  assert.match(joined, /stack_buf\[0\] = x0;/);
+  assert.match(joined, /\(\(uint32_t \*\)stack_buf\)\[11\] = 7;/);
+});
+
+test('splits bounded setsockopt int option into typed stack_buf_1 alongside byte-oriented bind buffer', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 1;',
+    '    x0 = sp + 16;',
+    '    x4 = 4;',
+    '    x3 = x0;',
+    '    x0 = setsockopt(x5, 1, 2, x3, x4);',
+    '    x0 = sp + 24;',
+    '    x2 = 16;',
+    '    x1 = 0;',
+    '    x0 = (uint64)(uintptr_t)memset((void *)(uintptr_t)x0, (int)x1, (size_t)x2);',
+    '    *(uint16_t *)((uintptr_t)(sp) + 24) = 2;',
+    '    x0 = bind(x5, sp + 24, 16);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf_1\[1\] = \{0\};/);
+  assert.match(joined, /stack_buf_1\[0\] = 1;/);
+  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/);
+});
+
+test('rewrites const-register strided dynamic indexing on typed stack_buf', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 128;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 0;',
+    '    x9 = *(int32_t *)((uintptr_t)(sp) + 16);',
+    '    x10 = 40;',
+    '    x10 = x9 * x10;',
+    '    x9 = sp + 20;',
+    '    *(uint32_t *)((uintptr_t)(x9) + x10) = (uint32_t)x8;',
+    '    x0 = sp + 20;',
+    '    x0 = consume(x0);',
+    '    sp = sp + 128;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[27\] = \{0\};/);
+  assert.match(joined, /stack_buf\[x9 \* 10\] = \(uint32_t\)x8;/);
 });
