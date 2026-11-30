@@ -758,3 +758,150 @@ test('W4-L3 negative safety: never promotes ptr + ptr, arr[ptr], small-int relat
   assert.match(mixedScale, /^int mixed_w\(_DWORD \*a1\)$/m, 'mixed-width deref promotes cleanly to _DWORD *');
   assert.match(mixedScale, /return a1\[1\] \+ \*\(\(_BYTE \*\)a1 \+ 5\);/, 'different-width byte deref uses ((_BYTE *)a1 + 5) so scaling stays byte-accurate');
 });
+
+/* ── W5-L3 enhancements: POSIX/printf-%s, *v2 safety fix, 2-hop alias, sp/stack_buf derefs ── */
+
+test('W5-L3: promotes expanded POSIX/IPC/socket calls and printf %s/%p format args', () => {
+  const posixOut = runRewrite(`int init_ipc(unsigned __int64 a1, unsigned __int64 a2, int fd)
+{
+    if ( setsockopt(fd, 1, 2, a1, 4) < 0 )
+        return -1;
+    return sigprocmask(0, a2, 0);
+}`);
+  assert.match(posixOut, /^int init_ipc\(void \*a1, void \*a2, int fd\)$/m);
+
+  const fmtOut = runRewrite(`void log_item(unsigned int a1, unsigned __int64 a2, unsigned __int64 a3)
+{
+    __printf_chk(1, "id=%d name=%s ptr=%p\\n", a1, a2, a3);
+}`);
+  assert.match(fmtOut, /^void log_item\(unsigned int a1, char \*a2, void \*a3\)$/m);
+});
+
+test('W5-L3: promotes param copied to typed pointer local without flagging *v deref as multiplication', () => {
+  const out = runRewrite(`int infinite_loop(unsigned __int64 a1)
+{
+    unsigned int v1 = a1;
+    _DWORD *v2;
+    unsigned int v3;
+    v2 = (_DWORD *)a1;
+    for (v1 = 0; v1 != 0x3E9; ++v1) {
+        v3 = *v2;
+        if (v3 == 1) {
+            return v1;
+        }
+    }
+    *v2 = 1;
+    return v1;
+}`);
+  assert.match(out, /^int infinite_loop\(void \*a1\)$/m);
+  assert.match(out, /unsigned int v1 = \(unsigned __int64\)a1;/);
+});
+
+test('W5-L3: promotes 2-hop alias before reassignment, braced NULL early return, and indirect global store', () => {
+  const forkOut = runRewrite(`int run_exec(char *a1, unsigned __int64 a2)
+{
+    unsigned __int64 v2 = a2;
+    unsigned __int64 v4 = 0;
+    v4 = v2;
+    v2 = waitpid(1, 0, 0);
+    if ( ((v2 >> 31) & 1) != 0 )
+        return -1;
+    execl(a1, a1, v4, 0);
+    return 0;
+}`);
+  assert.match(forkOut, /^int run_exec\(char \*a1, char \*a2\)$/m);
+  assert.match(forkOut, /unsigned __int64 v2 = \(unsigned __int64\)a2;/);
+
+  const nullBraced = runRewrite(`void memop_barrier(unsigned __int64 arg0)
+{
+    if (arg0 == 0) {
+        return -1;
+    }
+}`);
+  assert.match(nullBraced, /^void memop_barrier\(void \*arg0\)$/m);
+
+  const indGlob = runRewrite(`_QWORD *set_cb(unsigned __int64 a1)
+{
+    _QWORD *v1 = (_QWORD *)&global_140E8;
+    *v1 = a1;
+    return v1;
+}`);
+  assert.match(indGlob, /^_QWORD \*set_cb\(void \*a1\)$/m);
+  assert.match(indGlob, /\*v1 = \(unsigned __int64\)a1;/);
+});
+
+test('W5-L3: promotes stpcpy byte-pointer subtraction, Clang mmap (v + 1 != 0), and shmat', () => {
+  const stpcpyOut = runRewrite(`int copy_len(unsigned __int64 a1, const char *v1)
+{
+    return (unsigned __int64)stpcpy(a1, v1) - a1;
+}`);
+  assert.match(stpcpyOut, /^int copy_len\(char \*a1, const char \*v1\)$/m);
+  assert.match(stpcpyOut, /return stpcpy\(a1, v1\) - a1;/);
+
+  const mmapPlusOne = runRewrite(`int test_mprot(unsigned __int64 sz)
+{
+    unsigned __int64 v1;
+    v1 = mmap(0, sz, 3, 34, 0xFFFFFFFF, 0);
+    if ( v1 + 1 != 0 )
+        *(_DWORD *)v1 = 42;
+    return 0;
+}`);
+  assert.match(mmapPlusOne, /_DWORD \*v1;/);
+  assert.match(mmapPlusOne, /if \( v1 != \(void \*\)-1 \)/);
+  assert.match(mmapPlusOne, /\*v1 = 42;/);
+
+  const shmatOut = runRewrite(`int test_shm(int id)
+{
+    unsigned __int64 v4;
+    v4 = shmat(id, 0, 0);
+    if ( v4 != -1ULL )
+        *(_QWORD *)v4 = 123;
+    return 0;
+}`);
+  assert.match(shmatOut, /_QWORD \*v4;/);
+  assert.match(shmatOut, /\*v4 = 123;/);
+});
+
+test('W5-L3: promotes sp frame-pointer local, fixes return stack_buf[k] decl bug, and scales stack_buf + K call args', () => {
+  const spOut = runRewrite(`int vla_frame(unsigned int a1)
+{
+    unsigned __int64 v2 = 0;
+    unsigned __int64 sp = 0;
+    *(_QWORD *)sp = v2;
+    v2 = sp;
+    *(_DWORD *)(v2 - 8) = a1;
+    return *(_DWORD *)(v2 - 8);
+}`);
+  assert.match(spOut, /_DWORD \*v2 = 0;/);
+  assert.match(spOut, /v2 = \(_DWORD \*\)sp;/);
+  assert.match(spOut, /v2\[-2\] = a1;/);
+  assert.match(spOut, /return v2\[-2\];/);
+
+  const retArrOut = runRewrite(`int loop_ret(unsigned int a1)
+{
+    unsigned int stack_buf[18] = {0};
+    int v1;
+    int v2;
+    unsigned int v3;
+    v3 = *(_DWORD *)((unsigned __int64)stack_buf + 16ULL * v2 + v1 * 4);
+    stack_buf[13] = v3;
+    return stack_buf[13];
+}`);
+  assert.match(retArrOut, /v3 = stack_buf\[v2 \* 4 \+ v1\];/);
+
+  const pipeBufOut = runRewrite(`int pipe_buf(void)
+{
+    _BYTE *v5;
+    unsigned __int8 stack_buf[60] = {0};
+    if ( (int)pipe(stack_buf + 32) < 0 )
+        return -1;
+    *(_DWORD *)(stack_buf + 40) = 42;
+    v5 = stack_buf;
+    v5[0] = 0;
+    return *(_DWORD *)(stack_buf + 40);
+}`);
+  assert.match(pipeBufOut, /_DWORD stack_buf\[15\] = \{0\};/);
+  assert.match(pipeBufOut, /pipe\(stack_buf \+ 8\)/);
+  assert.match(pipeBufOut, /stack_buf\[10\] = 42;/);
+  assert.match(pipeBufOut, /v5 = \(_BYTE \*\)stack_buf;/);
+});
