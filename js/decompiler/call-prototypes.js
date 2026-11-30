@@ -117,7 +117,6 @@ const DOUBLE_1ARG = new Set([
   'asinh', 'acosh', 'atanh',
   'exp', 'exp2', 'expm1', 'log', 'log2', 'log10', 'log1p', 'logb',
   'erf', 'erfc', 'tgamma', 'lgamma',
-  'cabs', 'cabsl', 'carg', 'cargl', 'creal', 'creall', 'cimag', 'cimagl',
 ]);
 const FLOAT_1ARG = new Set([
   'fabsf', 'sqrtf', 'cbrtf', 'floorf', 'ceilf', 'roundf', 'truncf', 'rintf', 'nearbyintf',
@@ -125,7 +124,6 @@ const FLOAT_1ARG = new Set([
   'asinhf', 'acoshf', 'atanhf',
   'expf', 'exp2f', 'expm1f', 'logf', 'log2f', 'log10f', 'log1pf', 'logbf',
   'erff', 'erfcf', 'tgammaf', 'lgammaf',
-  'cabsf', 'cargf', 'crealf', 'cimagf',
 ]);
 const DOUBLE_2ARG = new Set([
   'pow', 'powl', 'fmod', 'remainder', 'atan2', 'hypot', 'fmin', 'fmax', 'fdim', 'nextafter', 'copysign',
