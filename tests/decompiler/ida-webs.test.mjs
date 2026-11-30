@@ -719,3 +719,156 @@ test('W3-L5: removes redundant self-assignments while preserving truncating self
   assert.ok(!codes.includes('x8 = (uint32_t)x8;'), codes.join('\n'));
   assert.ok(codes.includes('x0 = (uint32_t)x0;'), codes.join('\n'));
 });
+
+// ============================================================================
+// Wave 4 L5: tighter sound coalescing, dead self-updates, case return/break, wHasHighBits regression
+// ============================================================================
+
+test('W4-L5 regression: copyLow32Only chain propagates wHasHighBits so 64-bit param upper bits never leak into 64-bit arithmetic', () => {
+  const { res, recs } = runSplit([
+    '    uint64 x0 = a1;',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    x8 = (uint32_t)(x0);',
+    '    x9 = (uint32_t)(x8);',
+    '    return x9 + 1;',
+  ], 3, ['x0', 'x8', 'x9']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  // x8 = (uint32_t)(x0) may coalesce into x0, but x9 = (uint32_t)(x0) MUST survive
+  assert.ok(
+    codes.some((c) => /^x9 = \(uint32_t\)\((?:x0|x8)\);$/.test(c)),
+    `expected truncating copy before 64-bit arithmetic, got:
+${codes.join('\n')}`,
+  );
+  assert.ok(!codes.includes('return x0 + 1;'), `upper 32 bits leaked into return x0 + 1:
+${codes.join('\n')}`);
+
+  // Also verify multi-def low32Only copy from entry param is never coalesced into entry param
+  const multiDef = runSplit([
+    '    uint64 x0 = a1;',
+    '    uint64 x8 = 0;',
+    '    x8 = (uint32_t)(x0);',
+    '    x8 = (uint32_t)(x8 + 1);',
+    '    return x8 + 1;',
+  ], 2, ['x0', 'x8']);
+  assert.ok(multiDef.res);
+  const mCodes = liveCodes(multiDef.recs);
+  assert.ok(mCodes.includes('x8 = (uint32_t)(x0);'), mCodes.join('\n'));
+});
+
+test('W4-L5: supports jump-table switch with case return and case break', () => {
+  const { res, recs } = runSplit([
+    '    uint64 x0 = 0;',
+    '    uint64 x8 = 0;',
+    '    x0 = get_tag();',
+    '    x8 = x0;',
+    '    switch ((uint64_t)x8) {',
+    '        case 0: return 10;',
+    '        case 1: break;',
+    '        case 2: goto L2;',
+    '        default: return 0;',
+    '    }',
+    '    return 1;',
+    'L2:',
+    '    return 20;',
+  ], 2, ['x0', 'x8']);
+  assert.ok(res);
+  assert.ok(!liveCodes(recs).includes('x8 = x0;'), liveCodes(recs).join('\n'));
+});
+
+test('W4-L5: eliminates dead pure self-updates (x8 -= 3) while preserving trapping/side-effecting dead updates', () => {
+  const safe = runSplit([
+    '    uint32_t local_sp_4 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 v9000 = 0;',
+    '    local_sp_4 = 0;',
+    '    while (1) {',
+    '        x8 = local_sp_4;',
+    '        v9000 = x8;',
+    '        x8 -= 3;',
+    '        if ((int32_t)v9000 >= 3) {',
+    '            break;',
+    '        }',
+    '        local_sp_4 = (uint32_t)(local_sp_4 + 1);',
+    '    }',
+    '    return local_sp_4;',
+  ], 3, ['local_sp_4', 'x8']);
+  assert.ok(safe.res);
+  const sCodes = liveCodes(safe.recs);
+  assert.ok(!sCodes.includes('x8 -= 3;'), sCodes.join('\n'));
+  assert.ok(!sCodes.includes('v9000 = x8;'), sCodes.join('\n'));
+  assert.ok(!sCodes.includes('x8 = local_sp_4;'), sCodes.join('\n'));
+
+  // Negative: /= could trap on divide-by-zero, and calls have side effects — MUST survive
+  const unsafe = runSplit([
+    '    uint64 x8 = 0;',
+    '    x8 = get_val();',
+    '    x8 /= y;',
+    '    x8 = side_effect(x8);',
+    '    return 0;',
+  ], 1, ['x8']);
+  assert.ok(unsafe.res);
+  const uCodes = liveCodes(unsafe.recs);
+  assert.ok(uCodes.some((c) => c.includes('/= y;')), uCodes.join('\n'));
+  assert.ok(uCodes.some((c) => c.includes('side_effect(')), uCodes.join('\n'));
+});
+
+test('W4-L5: coalesces cast-wrapped pointer parameter copy with pure self-stepping', () => {
+  const safe = runSplit([
+    '    uint64 x0 = ((uint64)(uintptr_t)arr);',
+    '    uint64 x21 = 0;',
+    '    uint64 x8 = 0;',
+    '    x21 = x0;',
+    '    do {',
+    '        x8 = *(uint32_t *)(uintptr_t)x21;',
+    '        x21 = x21 + 4;',
+    '    } while (x8 != 0);',
+    '    return x8;',
+  ], 3, ['x0', 'x21', 'x8']);
+  assert.ok(safe.res);
+  assert.ok(!liveCodes(safe.recs).includes('x21 = x0;'), liveCodes(safe.recs).join('\n'));
+
+  // Negative: deref-based update is not a pure self-step — MUST NOT coalesce into entry param
+  const unsafe = runSplit([
+    '    uint64 x0 = ((uint64)(uintptr_t)arr);',
+    '    uint64 x21 = 0;',
+    '    x21 = x0;',
+    '    x21 = *(uint64 *)(x21 + 8);',
+    '    return x21;',
+  ], 2, ['x0', 'x21']);
+  assert.ok(unsafe.res);
+  assert.ok(liveCodes(unsafe.recs).includes('x21 = x0;'), liveCodes(unsafe.recs).join('\n'));
+});
+
+test('W4-L5: coalesces (uint32_t) copy from u32 local and nested-paren u32 load', () => {
+  const { res, recs } = runSplit([
+    '    uint32_t local_sp_10 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    local_sp_10 = foo();',
+    '    x8 = (uint32_t)local_sp_10;',
+    '    x9 = *(uint32_t *)((uintptr_t)(p) + 8);',
+    '    x9 = (uint32_t)(x9);',
+    '    return (int32_t)x8 + (int32_t)x9;',
+  ], 3, ['local_sp_10', 'x8', 'x9']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x8 = (uint32_t)local_sp_10;'), codes.join('\n'));
+  assert.ok(!codes.includes('x9 = (uint32_t)(x9);'), codes.join('\n'));
+});
+
+test('W4-L5: folds read-only arg0 copy in ring-wrapped (uint32_t) arithmetic even with calls', () => {
+  const { res, recs } = runSplit([
+    '    uint32 v2;',
+    '    uint64 x8 = 0;',
+    '    v2 = (uint32)arg0;',
+    '    side_effect();',
+    '    x8 = (uint32_t)(v2 + 1);',
+    '    return (int32_t)x8;',
+  ], 2, ['x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('v2 = (uint32)arg0;'), codes.join('\n'));
+  assert.ok(codes.includes('x8 = (uint32_t)(arg0 + 1);'), codes.join('\n'));
+});
