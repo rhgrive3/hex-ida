@@ -508,3 +508,154 @@ test('folds local frame alias across nested if block when dead afterwards', () =
   assert.doesNotMatch(joined, /stack_buf|__hex_stack_frame|\bsp\b/);
   assert.match(joined, /local_frame_8/);
 });
+
+// ---------------------------------------------------------------------------
+// Wave 3: Direct negative-sp frames, goto/tail canary checks, register-sized
+// bounded calls, and dominant-width aligned typed-array promotion
+// ---------------------------------------------------------------------------
+
+test('promotes direct negative-offset sp frame without sp adjustment (including u64 wraparound)', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[65536] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + 4096);',
+    '    *(uint64_t *)(uintptr_t)(sp - 32) = local_x29;',
+    '    *(uint64_t *)(uintptr_t)(sp - 24) = local_x30;',
+    '    *(uint64_t *)(uintptr_t)(sp + 18446744073709551608) = x0;',
+    '    x1 = *(uint64_t *)(uintptr_t)((sp + 0xFFFFFFFFFFFFFFE0) + 24);',
+    '    return x1;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /__hex_stack_frame|\bsp\b|stack_buf/);
+  assert.match(joined, /local_frame_m8/);
+});
+
+test('promotes constant-frame function with inline tail-call return after sp += C', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 12) = (uint32_t)x0;',
+    '    if (x0 == 0) {',
+    '        sp = sp + 48;',
+    '        perror("err"); return 0;',
+    '    }',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 12);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /__hex_stack_frame|\bsp\b|stack_buf/);
+  assert.match(joined, /local_frame_C/);
+});
+
+test('dropStackProtector removes goto-based and if/else tail-fallthrough __stack_chk_fail checks', () => {
+  const gotoBody = makeRecs([
+    '    *(uint64 *)((uintptr_t)(sp) + 40) = x1;',
+    '    x3 = *(uint64 *)((uintptr_t)(sp) + 40);',
+    '    x3 = x3 - x2;',
+    '    if (x3 != 0)',
+    '        goto LABEL_1;',
+    '    return 0;',
+    'LABEL_1:',
+    '    x0 = __stack_chk_fail();',
+    '    goto LABEL_2;',
+  ]);
+  const res1 = dropStackProtector(gotoBody);
+  assert.ok(res1);
+  const j1 = res1.map((r) => r.code).join('\n');
+  assert.doesNotMatch(j1, /__stack_chk_fail|LABEL_1/);
+
+  const tailBody = makeRecs([
+    '    *(uint64 *)((uintptr_t)(sp) + 40) = x1;',
+    '    if (x0 == 0) {',
+    '        x3 = *(uint64 *)((uintptr_t)(sp) + 40);',
+    '        x3 = x3 - x2;',
+    '        if (x3 == 0) {',
+    '            return 1;',
+    '        }',
+    '    } else {',
+    '        x3 = *(uint64 *)((uintptr_t)(sp) + 40);',
+    '        x3 = x3 - x2;',
+    '        if (x3 == 0)',
+    '            return 2;',
+    '    }',
+    '    __stack_chk_fail();',
+  ]);
+  const res2 = dropStackProtector(tailBody);
+  assert.ok(res2);
+  const j2 = res2.map((r) => r.code).join('\n');
+  assert.doesNotMatch(j2, /__stack_chk_fail/);
+  assert.match(j2, /return 1;/);
+  assert.match(j2, /return 2;/);
+});
+
+test('resolves constant size from preceding register assignment in bounded calls', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 1;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 32) = (uint32_t)x0;',
+    '    x3 = sp + 16;',
+    '    x4 = 4;',
+    '    x0 = setsockopt(x0, 1, 2, x3, x4);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 32);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /local_frame_20/, 'scalar above register-sized bounded setsockopt should promote');
+  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
+});
+
+test('promotes aligned {4,8}-byte multi-width stack_buf to dominant typed array while keeping 8-byte accesses intact', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = (uint32_t)x0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 12) = (uint32_t)x1;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 0;',
+    '    *(uint64 *)((uintptr_t)(sp) + 24) = x2;',
+    '    x0 = sp + 8;',
+    '    worker(x0);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    x1 = *(uint64 *)((uintptr_t)(sp) + 24);',
+    '    sp = sp + 48;',
+    '    return x0 + x1;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[10\] = \{0\};/);
+  assert.match(joined, /stack_buf\[0\]/);
+  assert.match(joined, /stack_buf\[2\]/);
+  assert.match(joined, /\*\(uint64 \*\)\(stack_buf \+ 4\)/);
+});
+
+test('does NOT mark stack_buf byte-oriented when holding reg is merely overwritten by printf return value', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 32;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = (uint32_t)x0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 12) = (uint32_t)x1;',
+    '    x0 = sp + 8;',
+    '    consume_ints(x0);',
+    '    x0 = printf("done\\n");',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 12);',
+    '    sp = sp + 32;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[6\] = \{0\};/);
+  assert.match(joined, /stack_buf\[1\]/);
+});

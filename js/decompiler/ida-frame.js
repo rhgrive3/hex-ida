@@ -36,7 +36,12 @@ const TYPE_WIDTH = new Map([
 ]);
 const FLOATS = new Set(['double', 'float']);
 const CALLEE_SAVED_RE = /^(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5]))$/;
-const num = (s) => Number(BigInt(s));
+const U64_MOD = 1n << 64n;
+const U64_NEG_FLOOR = U64_MOD - 65536n;
+const num = (s) => {
+  const v = BigInt(s);
+  return v >= U64_NEG_FLOOR && v < U64_MOD ? Number(v - U64_MOD) : Number(v);
+};
 const hex = (n) => (n < 0 ? `m${(-n).toString(16).toUpperCase()}` : n.toString(16).toUpperCase());
 
 const SP_ADJ_RE = new RegExp(String.raw`^sp\s*=\s*sp\s*([+-])\s*${LIT};$`);
@@ -53,7 +58,7 @@ const CONST_SIZE_RE = new RegExp(String.raw`^${LIT}$`);
 const LEADING_CAST_RE = /^\(\s*(?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\**\s*\)\s*/;
 
 const BYTE_ORIENTED_FNS = new Set([
-  'memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'memchr',
+  'memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'bcopy', 'memchr',
   'strncpy', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr',
   'snprintf', 'sprintf', 'vsnprintf', 'vsprintf', 'sscanf', 'fgets', 'fputs', 'puts',
   'read', 'write', 'pread', 'pwrite', 'fread', 'fwrite',
@@ -102,10 +107,17 @@ function sumOffsetChain(chain) {
   return total;
 }
 
-/** `*(T *)((uintptr_t)(B) + C ...)`, `*(T *)((uintptr_t)(B) - C ...)` and `*(T *)(uintptr_t)B`. */
+/**
+ * Match constant-offset stack dereferences:
+ *   - `*(T *)((uintptr_t)(B) ± C ...)`
+ *   - `*(T *)(uintptr_t)(B ± C ...)`
+ *   - `*(T *)(uintptr_t)((B ± C ...) ± C ...)`
+ *   - `*(T *)(uintptr_t)B`
+ */
+const LIT_NC = String.raw`(?:0[xX][0-9A-Fa-f]+|\d+)(?:[uU]?[lL]{0,2})`;
 function derefRe(base) {
   return new RegExp(
-    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*(?:\(\s*\(uintptr_t\)\s*\(\s*${base}\s*\)\s*((?:\s*[+-]\s*${LIT})+)\s*\)|\(uintptr_t\)\s*${base}\b(?!\s*[-+*/%&|^<>[(.]))`,
+    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*(?:\(\s*\(uintptr_t\)\s*\(\s*${base}\s*\)\s*((?:\s*[+-]\s*${LIT_NC})+)\s*\)|\(uintptr_t\)\s*\(\s*\(\s*${base}\s*((?:\s*[+-]\s*${LIT_NC})+)\s*\)\s*((?:\s*[+-]\s*${LIT_NC})+)\s*\)|\(uintptr_t\)\s*\(\s*${base}\s*((?:\s*[+-]\s*${LIT_NC})+)\s*\)|\(uintptr_t\)\s*${base}\b(?!\s*[-+*/%&|^<>[(.]))`,
     'g',
   );
 }
@@ -178,12 +190,37 @@ function parseConstSize(expr) {
 }
 
 /**
+ * Resolve a positive constant byte size from either a literal expression or a
+ * register assigned a constant earlier in the same basic block.
+ */
+function resolveConstSize(expr, recs, callIdx, stopIndent) {
+  const direct = parseConstSize(expr);
+  if (direct != null) return direct;
+  if (!expr || !recs) return null;
+  const reg = stripCastsAndParens(expr);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(reg)) return null;
+  const defRe = new RegExp(String.raw`^${reg}\s*=\s*(.+);$`);
+  const mutRe = new RegExp(String.raw`\b${reg}\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)`);
+  for (let k = callIdx - 1; k >= 0 && k >= callIdx - 24; k--) {
+    const x = recs[k];
+    if (x.removed) continue;
+    if (x.indent !== stopIndent || CTRL_OR_LABEL_RE.test(x.code)) break;
+    const dm = defRe.exec(x.code);
+    if (dm) return parseConstSize(dm[1]);
+    if (mutRe.test(x.code)) break;
+    // Calls can clobber caller-saved registers
+    if (CALL_STMT_RE.test(x.code) && !CALLEE_SAVED_RE.test(reg)) break;
+  }
+  return null;
+}
+
+/**
  * Return the provably accessed byte size `[ptr, ptr + size)` for argument
  * `argIdx` of a known ABI-fixed / explicit-size C/POSIX function, or `null`
  * if the call may access beyond a statically known bound or retain/return the
  * pointer.
  */
-function getBoundedCallArgSize(fnName, args, argIdx, retDead) {
+function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf) {
   switch (fnName) {
     case 'pthread_join': return argIdx === 1 ? 8 : null;
     case 'pthread_create': return argIdx === 0 ? 8 : null;
@@ -193,34 +230,39 @@ function getBoundedCallArgSize(fnName, args, argIdx, retDead) {
     case 'waitpid': return argIdx === 1 ? 4 : null;
     case 'gettimeofday': return argIdx === 0 ? 16 : argIdx === 1 ? 8 : null;
     case 'clock_gettime': return argIdx === 1 ? 16 : null;
-    case 'bzero': return argIdx === 0 ? parseConstSize(args[1]) : null;
+    case 'bzero': return argIdx === 0 ? sizeOf(args[1]) : null;
+    case 'bcopy': return (argIdx === 0 || argIdx === 1) ? sizeOf(args[2]) : null;
     case 'memcmp':
-    case 'strncmp': return (argIdx === 0 || argIdx === 1) ? parseConstSize(args[2]) : null;
+    case 'strncmp': return (argIdx === 0 || argIdx === 1) ? sizeOf(args[2]) : null;
     case 'read':
     case 'write':
     case 'pread':
-    case 'pwrite': return argIdx === 1 ? parseConstSize(args[2]) : null;
+    case 'pwrite':
+    case 'send':
+    case 'recv':
+    case 'sendto':
+    case 'recvfrom': return argIdx === 1 ? sizeOf(args[2]) : null;
     case 'snprintf':
-    case 'vsnprintf': return argIdx === 0 ? parseConstSize(args[1]) : null;
-    case 'setsockopt': return argIdx === 3 ? parseConstSize(args[4]) : null;
+    case 'vsnprintf': return argIdx === 0 ? sizeOf(args[1]) : null;
+    case 'setsockopt': return argIdx === 3 ? sizeOf(args[4]) : null;
     case 'bind':
-    case 'connect': return argIdx === 1 ? parseConstSize(args[2]) : null;
+    case 'connect': return argIdx === 1 ? sizeOf(args[2]) : null;
     case 'fread':
     case 'fwrite': {
       if (argIdx !== 0) return null;
-      const a = parseConstSize(args[1]);
-      const b = parseConstSize(args[2]);
+      const a = sizeOf(args[1]);
+      const b = sizeOf(args[2]);
       return a && b && a * b <= 65536 ? a * b : null;
     }
     case 'memcpy':
     case 'memmove':
     case 'strncpy': {
-      if (argIdx === 1) return parseConstSize(args[2]);
-      if (argIdx === 0 && retDead) return parseConstSize(args[2]);
+      if (argIdx === 1) return sizeOf(args[2]);
+      if (argIdx === 0 && retDead) return sizeOf(args[2]);
       return null;
     }
-    case 'memset': return argIdx === 0 && retDead ? parseConstSize(args[2]) : null;
-    case 'fgets': return argIdx === 0 && retDead ? parseConstSize(args[1]) : null;
+    case 'memset': return argIdx === 0 && retDead ? sizeOf(args[2]) : null;
+    case 'fgets': return argIdx === 0 && retDead ? sizeOf(args[1]) : null;
     default: return null;
   }
 }
@@ -273,12 +315,13 @@ function matchBoundedCall(callRec, callIdx, recs, bodyIndent, matchArg) {
   const args = splitCallArgs(rawArgs);
   if (!args) return null;
   const retDead = !dst || isRegDeadAfterInBlock(recs, callIdx + 1, dst, callRec.indent, bodyIndent);
+  const sizeOf = (expr) => resolveConstSize(expr, recs, callIdx, callRec.indent);
   let matchedSize = null;
   for (let a = 0; a < args.length; a++) {
     const hit = matchArg(args[a]);
     if (hit === 'partial') return null; // used in an arithmetic/complex sub-expression
     if (hit === 'exact') {
-      const sz = getBoundedCallArgSize(fnName, args, a, retDead);
+      const sz = getBoundedCallArgSize(fnName, args, a, retDead, sizeOf);
       if (!sz) return null;
       matchedSize = matchedSize == null ? sz : Math.max(matchedSize, sz);
     }
@@ -459,6 +502,148 @@ export function dropStackProtector(body) {
     }
   }
 
+  // Pattern D: `if (v != 0) goto L_chk;` where `L_chk:` goes directly to `__stack_chk_fail(...)`
+  const chkFailLabels = new Map(); // label -> { labelIdx, endIdx }
+  for (let i = 0; i < live.length; i++) {
+    const lm = /^([A-Za-z_]\w*):$/.exec(live[i].code);
+    if (!lm) continue;
+    let k = i + 1;
+    const lblBodyIndent = k < live.length && (live[k].indent === live[i].indent || live[k].indent === live[i].indent + 1) ? live[k].indent : -1;
+    if (lblBodyIndent < 0) continue;
+    while (k < live.length && live[k].indent === lblBodyIndent && SPILL_BEFORE_CHK_RE.test(live[k].code)) k++;
+    if (k < live.length && live[k].indent === lblBodyIndent && CHK_FAIL_CALL_RE.test(live[k].code)) {
+      let failEnd = k;
+      while (failEnd + 1 < live.length && live[failEnd + 1].indent === lblBodyIndent && AFTER_CHK_DEAD_RE.test(live[failEnd + 1].code)) {
+        failEnd++;
+      }
+      chkFailLabels.set(lm[1], { labelIdx: i, endIdx: failEnd });
+    }
+  }
+  if (chkFailLabels.size) {
+    for (let i = 0; i < live.length; i++) {
+      const h = live[i];
+      if (drop.has(h) || !h.code.startsWith('if')) continue;
+      // Single-line `if (v != 0) goto L;` or two-line `if (v != 0) / goto L;`
+      const gm1 = /^if\s*\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\s*!=\s*(0|[A-Za-z_][A-Za-z0-9_]*)|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[-^]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*!=\s*0)\s*\)\s*goto\s+([A-Za-z_]\w*)\s*;$/.exec(h.code);
+      if (gm1 && chkFailLabels.has(gm1[5])) {
+        drop.add(h);
+        const cands = [gm1[1], gm1[2], gm1[3], gm1[4]].filter((v) => v && v !== '0');
+        const { found, slotKeys: keys } = collectCanaryPrefix(live, i, cands, i + 1, drop);
+        for (const r of found) drop.add(r);
+        for (const key of keys) slotKeys.add(key);
+        continue;
+      }
+      const gm2 = /^if\s*\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\s*!=\s*(0|[A-Za-z_][A-Za-z0-9_]*)|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[-^]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*!=\s*0)\s*\)$/.exec(h.code);
+      if (gm2 && i + 1 < live.length && live[i + 1].indent === h.indent + 1) {
+        const gt = /^goto\s+([A-Za-z_]\w*)\s*;$/.exec(live[i + 1].code);
+        if (gt && chkFailLabels.has(gt[1])) {
+          drop.add(h);
+          drop.add(live[i + 1]);
+          const cands = [gm2[1], gm2[2], gm2[3], gm2[4]].filter((v) => v && v !== '0');
+          const { found, slotKeys: keys } = collectCanaryPrefix(live, i, cands, i + 2, drop);
+          for (const r of found) drop.add(r);
+          for (const key of keys) slotKeys.add(key);
+          continue;
+        }
+      }
+      // `if (v == 0) return ...;` immediately before `L_chk:`
+      const eqRet = /^if\s*\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\s*==\s*(0|[A-Za-z_][A-Za-z0-9_]*)|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[-^]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*==\s*0)\s*\)$/.exec(h.code);
+      if (eqRet && i + 2 < live.length && live[i + 1].indent === h.indent + 1 && /^return\b/.test(live[i + 1].code)) {
+        const nextLbl = /^([A-Za-z_]\w*):$/.exec(live[i + 2].code);
+        if (nextLbl && chkFailLabels.has(nextLbl[1])) {
+          drop.add(h);
+          dedent.add(live[i + 1]);
+          const cands = [eqRet[1], eqRet[2], eqRet[3], eqRet[4]].filter((v) => v && v !== '0');
+          const { found, slotKeys: keys } = collectCanaryPrefix(live, i, cands, i + 1, drop);
+          for (const r of found) drop.add(r);
+          for (const key of keys) slotKeys.add(key);
+          continue;
+        }
+      }
+    }
+    // Drop any `L_chk:` block that is no longer targeted by any remaining goto and unreachable by fallthrough
+    for (const [lbl, { labelIdx, endIdx }] of chkFailLabels) {
+      const gotoRe = new RegExp(String.raw`\bgoto\s+${lbl}\b`);
+      const stillTargeted = live.some((r) => !drop.has(r) && gotoRe.test(r.code));
+      if (stillTargeted) continue;
+      let prevIdx = labelIdx - 1;
+      while (prevIdx >= 0 && drop.has(live[prevIdx])) prevIdx--;
+      const prevTerminates = prevIdx < 0 || /^(?:return|goto)\b/.test(live[prevIdx].code);
+      if (prevTerminates) {
+        for (let k = labelIdx; k <= endIdx; k++) drop.add(live[k]);
+      }
+    }
+  }
+
+  // Pattern E: `if (v == 0) { ... return ...; }` or `if (v == 0) / return ...;` at the tail of
+  // an `if`/`else` branch whose enclosing `if`/`else` falls directly into `__stack_chk_fail();` at end of function.
+  const tailChkIdx = (() => {
+    for (let k = live.length - 1; k >= 0; k--) {
+      if (drop.has(live[k])) continue;
+      if (AFTER_CHK_DEAD_RE.test(live[k].code)) continue;
+      if (CHK_FAIL_CALL_RE.test(live[k].code)) return k;
+      return -1;
+    }
+    return -1;
+  })();
+  if (tailChkIdx >= 0) {
+    const chkIndent = live[tailChkIdx].indent;
+    const eqMatches = [];
+    for (let i = 0; i < tailChkIdx; i++) {
+      const h = live[i];
+      if (drop.has(h) || h.indent <= chkIndent || !h.code.startsWith('if')) continue;
+      const eqB = /^if\s*\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\s*==\s*(0|[A-Za-z_][A-Za-z0-9_]*)|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[-^]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*==\s*0)\s*\)\s*\{$/.exec(h.code);
+      if (eqB) {
+        const end = findBlockEnd(i);
+        if (end > i + 1 && end < tailChkIdx) {
+          // Verify `end + 1` closes the enclosing branch (`}` at `h.indent - 1`)
+          let nx = end + 1;
+          while (nx < tailChkIdx && drop.has(live[nx])) nx++;
+          if (nx < tailChkIdx && live[nx].indent === h.indent - 1 && live[nx].code === '}') {
+            const cands = [eqB[1], eqB[2], eqB[3], eqB[4]].filter((v) => v && v !== '0');
+            eqMatches.push({ kind: 'block', i, end, cands });
+          }
+        }
+        continue;
+      }
+      const eqS = /^if\s*\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\s*==\s*(0|[A-Za-z_][A-Za-z0-9_]*)|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[-^]\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*==\s*0)\s*\)$/.exec(h.code);
+      if (eqS && i + 1 < tailChkIdx && live[i + 1].indent === h.indent + 1 && /^return\b/.test(live[i + 1].code)) {
+        let nx = i + 2;
+        while (nx < tailChkIdx && drop.has(live[nx])) nx++;
+        if (nx < tailChkIdx && live[nx].indent === h.indent - 1 && live[nx].code === '}') {
+          const cands = [eqS[1], eqS[2], eqS[3], eqS[4]].filter((v) => v && v !== '0');
+          eqMatches.push({ kind: 'single', i, end: i + 1, cands });
+        }
+      }
+    }
+    if (eqMatches.length > 0) {
+      // Only fire if the block immediately before `tailChkIdx` is an `else` block ending in one of our matches
+      let prevB = tailChkIdx - 1;
+      while (prevB >= 0 && (drop.has(live[prevB]) || (live[prevB].indent === chkIndent && SPILL_BEFORE_CHK_RE.test(live[prevB].code)))) prevB--;
+      const lastMatch = eqMatches[eqMatches.length - 1];
+      if (prevB > lastMatch.end && live[prevB].indent === chkIndent && live[prevB].code === '}') {
+        for (const m of eqMatches) {
+          drop.add(live[m.i]);
+          if (m.kind === 'block') {
+            drop.add(live[m.end]);
+            for (let k = m.i + 1; k < m.end; k++) dedent.add(live[k]);
+          } else {
+            dedent.add(live[m.end]);
+          }
+          const { found, slotKeys: keys } = collectCanaryPrefix(live, m.i, m.cands, m.i + 1, drop);
+          for (const r of found) drop.add(r);
+          for (const key of keys) slotKeys.add(key);
+        }
+        // Drop spills + `__stack_chk_fail()` + trailing dead lines
+        for (let k = prevB + 1; k < live.length; k++) {
+          if (live[k].indent === chkIndent && (k === tailChkIdx || SPILL_BEFORE_CHK_RE.test(live[k].code) || AFTER_CHK_DEAD_RE.test(live[k].code))) {
+            drop.add(live[k]);
+          }
+        }
+      }
+    }
+  }
+
   if (!drop.size) return null;
 
   // The prologue store of the canary into its slot
@@ -507,7 +692,12 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn) {
     }
     if (SP_MUT_RE.test(r.code.replace(SP_DEREF_RE, ' ')) && !/^sp\s*=\s*sp\s*[+-]/.test(r.code)) bail();
   }
-  if (!subIndices.length) bail();
+  if (!subIndices.length) {
+    // No sp adjustments at all (e.g. direct `sp - C` frame accesses): constant delta 0 everywhere.
+    const delta = new Map();
+    for (const r of recs) delta.set(r, 0);
+    return { delta, mainD: 0 };
+  }
 
   const firstSub = subIndices[0].i;
   const lastSub = subIndices[subIndices.length - 1].i;
@@ -560,7 +750,7 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn) {
       continue;
     }
     delta.set(r, curD);
-    if (/^return\b/.test(r.code)) {
+    if (/(?:^|;\s*)return\b/.test(r.code)) {
       curD = mainD;
     }
   }
@@ -636,7 +826,7 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent) 
         let badDeref = false;
         let hitCount = 0;
         dre.lastIndex = 0;
-        const rewritten = x.code.replace(dre, (full, amp, type, cChain, ...tail) => {
+        const rewritten = x.code.replace(dre, (full, amp, type, c1, c2a, c2b, c3, ...tail) => {
           const offset = tail[tail.length - 2];
           const str = tail[tail.length - 1];
           if (amp || !TYPE_WIDTH.has(type)) { badDeref = true; return full; }
@@ -645,7 +835,7 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent) 
             badDeref = true;
             return full;
           }
-          const subOff = sumOffsetChain(cChain);
+          const subOff = sumOffsetChain(c1) + sumOffsetChain(c2a) + sumOffsetChain(c2b) + sumOffsetChain(c3);
           if (subOff < 0) { badDeref = true; return full; }
           hitCount++;
           return formatDeref(type, base, baseOff + subOff);
@@ -664,7 +854,7 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent) 
       let badDeref = false;
       let hitCount = 0;
       dre.lastIndex = 0;
-      const rewritten = x.code.replace(dre, (full, amp, type, cChain, ...tail) => {
+      const rewritten = x.code.replace(dre, (full, amp, type, c1, c2a, c2b, c3, ...tail) => {
         const offset = tail[tail.length - 2];
         const str = tail[tail.length - 1];
         if (amp || !TYPE_WIDTH.has(type)) { badDeref = true; return full; }
@@ -673,7 +863,7 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent) 
           badDeref = true;
           return full;
         }
-        const subOff = sumOffsetChain(cChain);
+        const subOff = sumOffsetChain(c1) + sumOffsetChain(c2a) + sumOffsetChain(c2b) + sumOffsetChain(c3);
         if (subOff < 0) { badDeref = true; return full; }
         hitCount++;
         return formatDeref(type, base, baseOff + subOff);
@@ -817,7 +1007,7 @@ function run(body, bodyIndent) {
       if (n.indent !== ind) return false;
       if (/^[A-Za-z_]\w*:$|^case\b|^default:|^goto\b/.test(n.code)) return false;
       if (n.code.includes('sp') && /\bsp\b/.test(n.code) && !RELOAD_RE.test(n.code) && !POP_RE.test(n.code)) return false;
-      if (/^return\b/.test(n.code)) return true;
+      if (/(?:^|;\s*)return\b/.test(n.code)) return true;
       if (/[{}]/.test(n.code)) return false;
     }
     return false;
@@ -898,7 +1088,7 @@ function run(body, bodyIndent) {
           const n = recs[j];
           if (n.indent !== r.indent) { ok = false; break; }
           if (n.code.includes(name) && fpWordRe.test(n.code)) { ok = false; break; }
-          if (/^return\b/.test(n.code)) break;
+          if (/(?:^|;\s*)return\b/.test(n.code)) break;
         }
         continue;
       }
@@ -976,10 +1166,10 @@ function run(body, bodyIndent) {
         b.deref.lastIndex = 0;
         let m;
         while ((m = b.deref.exec(r.code)) !== null) {
-          const [, amp, type, chain] = m;
+          const [, amp, type, c1, c2a, c2b, c3] = m;
           const w = TYPE_WIDTH.get(type);
           if (!w || amp) bail();
-          const c = sumOffsetChain(chain);
+          const c = sumOffsetChain(c1) + sumOffsetChain(c2a) + sumOffsetChain(c2b) + sumOffsetChain(c3);
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
           const after = r.code.slice(m.index + m[0].length);
           const isStore = /^\s*=(?!=)/.test(after);
@@ -1004,7 +1194,8 @@ function run(body, bodyIndent) {
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
 
           // Check for direct byte-oriented cast on this line
-          if (/\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|uint8_t|int8_t|_BYTE)\s*\*\s*\)/.test(r.code)) {
+          const lineHasByteCast = /\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|uint8_t|int8_t|_BYTE)\s*\*\s*\)/.test(r.code);
+          if (lineHasByteCast) {
             hasBytePointerUse = true;
           }
 
@@ -1022,7 +1213,7 @@ function run(body, bodyIndent) {
 
           // Check if `r` is a direct call to a byte-oriented function (even if size is non-constant)
           const anyCallM = CALL_STMT_RE.exec(r.code);
-          if (anyCallM && BYTE_ORIENTED_FNS.has(anyCallM[2])) {
+          if (anyCallM && BYTE_ORIENTED_FNS.has(anyCallM[2]) && b.word.test(anyCallM[3])) {
             hasBytePointerUse = true;
           }
 
@@ -1047,8 +1238,13 @@ function run(body, bodyIndent) {
             const targetReg = target[1];
             const targetUseRe = identRe(targetReg);
             const targetDefRe = new RegExp(String.raw`^${targetReg}\s*=(?!=)`);
-            // Fast path: check if `targetReg` is a single-use bounded call argument in the same basic block
+            // Fast path: check if `targetReg` is used solely as bounded call argument(s) in the same basic block
             let boundedRegCall = null;
+            let maxSz = 0;
+            let anyByteOriented = false;
+            let allBounded = true;
+            let lastUseIdx = -1;
+            let overwrittenByUse = false;
             for (let j = idx + 1; j < recs.length; j++) {
               const x = recs[j];
               if (x.removed) continue;
@@ -1059,13 +1255,25 @@ function run(body, bodyIndent) {
                 return stripCastsAndParens(arg) === targetReg ? 'exact' : 'partial';
               });
               if (matched) {
-                // `targetReg` must be dead after `x` (either overwritten by `x` itself or dead in block)
-                const overwritesSelf = targetDefRe.test(x.code);
-                if (overwritesSelf || isRegDeadAfterInBlock(recs, j + 1, targetReg, r.indent, bodyIndent, idx)) {
-                  boundedRegCall = matched;
+                maxSz = Math.max(maxSz, matched.size);
+                if (matched.byteOriented) anyByteOriented = true;
+                lastUseIdx = j;
+                if (targetDefRe.test(x.code)) {
+                  overwrittenByUse = true;
+                  break;
                 }
+                continue;
               }
+              // Pure overwrite without reading `targetReg` kills it
+              if (targetDefRe.test(x.code) && !targetUseRe.test(x.code.slice(x.code.indexOf('=') + 1))) {
+                overwrittenByUse = true;
+                break;
+              }
+              allBounded = false;
               break;
+            }
+            if (allBounded && lastUseIdx >= 0 && (overwrittenByUse || isRegDeadAfterInBlock(recs, lastUseIdx + 1, targetReg, r.indent, bodyIndent, idx))) {
+              boundedRegCall = { size: maxSz, byteOriented: anyByteOriented };
             }
             if (boundedRegCall) {
               if (boundedRegCall.byteOriented) hasBytePointerUse = true;
@@ -1081,17 +1289,20 @@ function run(body, bodyIndent) {
                 const x = recs[k];
                 if (x.removed) continue;
                 if (x === r) { holding.add(targetReg); continue; }
+                const xAssign = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*);$/.exec(x.code);
+                const xRhs = xAssign ? xAssign[2] : x.code;
                 let hitHolding = false;
                 for (const v of holding) {
-                  if (!x.code.includes(v) || !countName(x.code, v)) continue;
+                  const usedCode = xAssign && xAssign[1] === v ? xRhs : x.code;
+                  if (!usedCode.includes(v) || !countName(usedCode, v)) continue;
                   hitHolding = true;
-                  if (belowRe(v).test(x.code)) bail();
+                  if (belowRe(v).test(usedCode)) bail();
                   if (pass === 0) {
-                    if (/\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|uint8_t|int8_t|_BYTE)\s*\*\s*\)/.test(x.code)) {
+                    if (/\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|uint8_t|int8_t|_BYTE)\s*\*\s*\)/.test(usedCode)) {
                       hasBytePointerUse = true;
                     }
                     const xCall = CALL_STMT_RE.exec(x.code);
-                    if (xCall && BYTE_ORIENTED_FNS.has(xCall[2])) {
+                    if (xCall && BYTE_ORIENTED_FNS.has(xCall[2]) && countName(xCall[3], v)) {
                       hasBytePointerUse = true;
                     }
                     if (x.code.includes('*(')) {
@@ -1245,7 +1456,13 @@ function run(body, bodyIndent) {
   }
   if (!chosen.length && !region) { rollback(); return null; }
 
-  /* 4.5. check whether `stack_buf` can be promoted to a typed array (`uint32_t stack_buf[N]`, etc.) */
+  /* 4.5. check whether `stack_buf` can be promoted to a typed array (`uint32_t stack_buf[N]`, etc.).
+   * Supports:
+   *  (a) Single-width aligned frames (w in {2, 4, 8, 16}) with no byte-pointer use.
+   *  (b) Multi-width aligned frames whose accesses are all >= 4 bytes (only {4, 8, 16},
+   *      never mixing 1-byte/2-byte accesses so W2-L1-3/W2-L1-4 are strictly preserved),
+   *      promoting to the aligned element width (4 or 8) that eliminates the most pointer casts.
+   */
   let typed = null;
   if (region && !hasNegPtrDeref && !hasBytePointerUse && !hasUnscaledDynamicAccess && rest.length > 0) {
     const allWidths = new Set(rest.map((a) => a.w));
@@ -1254,27 +1471,43 @@ function run(body, bodyIndent) {
       allWidths.add(ia.w);
       allTypes.add(ia.type);
     }
+    const pickElemType = (w, typesArr) => {
+      const hasFloat = typesArr.some((t) => FLOATS.has(t));
+      if (hasFloat && typesArr.length > 1) return null;
+      if (hasFloat) return typesArr[0];
+      if (w === 2) return typesArr.every((t) => t === 'int16_t') ? 'int16_t' : 'uint16_t';
+      if (w === 4) return typesArr.every((t) => t === 'int32_t' || t === 'int32') ? 'int32_t' : 'uint32_t';
+      if (w === 8) return typesArr.every((t) => t === 'int64_t' || t === 'int64') ? 'int64_t' : 'uint64';
+      if (w === 16) return 'uint128';
+      return null;
+    };
+    const canAlignTo = (w) =>
+      w >= 2 &&
+      region.size >= w &&
+      region.size % w === 0 &&
+      rest.every((a) => (a.key - region.lo) % w === 0) &&
+      escapes.every((e) => (e.key - region.lo) % w === 0 && !e.byteOriented);
+
     if (allWidths.size === 1) {
       const w = [...allWidths][0];
-      const typesArr = [...allTypes];
-      const hasFloat = typesArr.some((t) => FLOATS.has(t));
-      const floatOk = !hasFloat || typesArr.length === 1;
-      if (
-        w >= 2 &&
-        floatOk &&
-        region.size >= w &&
-        region.size % w === 0 &&
-        rest.every((a) => (a.key - region.lo) % w === 0) &&
-        escapes.every((e) => (e.key - region.lo) % w === 0 && !e.byteOriented)
-      ) {
-        let elemType;
-        if (hasFloat) elemType = typesArr[0];
-        else if (w === 2) elemType = typesArr.every((t) => t === 'int16_t') ? 'int16_t' : 'uint16_t';
-        else if (w === 4) elemType = typesArr.every((t) => t === 'int32_t' || t === 'int32') ? 'int32_t' : 'uint32_t';
-        else if (w === 8) elemType = typesArr.every((t) => t === 'int64_t' || t === 'int64') ? 'int64_t' : 'uint64';
-        else if (w === 16) elemType = 'uint128';
-        if (elemType) typed = { elemType, w, count: region.size / w };
+      if (canAlignTo(w)) {
+        const elemType = pickElemType(w, [...allTypes]);
+        if (elemType) typed = { elemType, w, count: region.size / w, mixed: false };
       }
+    } else if ([...allWidths].every((w) => w >= 4)) {
+      // Multi-width frame with only {4, 8, 16} accesses: pick 4 or 8 if all offsets/escapes align
+      const cands = [];
+      for (const w of [4, 8]) {
+        if (!canAlignTo(w)) continue;
+        const matching = rest.filter((a) => a.w === w);
+        if (matching.length < 2) continue;
+        const typesAtW = [...new Set(matching.map((a) => a.type))];
+        const elemType = pickElemType(w, typesAtW);
+        if (!elemType) continue;
+        cands.push({ elemType, w, count: region.size / w, score: matching.length, mixed: true });
+      }
+      cands.sort((a, b) => b.score - a.score || a.w - b.w);
+      if (cands.length) typed = cands[0];
     }
   }
 
@@ -1315,7 +1548,7 @@ function run(body, bodyIndent) {
     for (const a of rest) {
       if (!byRec.has(a.r)) byRec.set(a.r, []);
       let text;
-      if (typed) {
+      if (typed && a.w === typed.w && FLOATS.has(a.type) === FLOATS.has(typed.elemType)) {
         const idx = (a.key - region.lo) / typed.w;
         const elemExpr = `${bufName}[${idx}]`;
         const same = a.isStore || a.type === typed.elemType || (a.type === 'uint64_t' && typed.elemType === 'uint64');
@@ -1358,7 +1591,9 @@ function run(body, bodyIndent) {
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
           if (key < region.lo || key > regionEnd) { ok = false; return allMatch; }
           if (typed && (key - region.lo) % typed.w !== 0) { ok = false; return allMatch; }
-          return `(uintptr_t)(${region.at(key)})`;
+          const addrExpr = region.at(key);
+          if (!addrExpr) { ok = false; return allMatch; }
+          return `(uintptr_t)(${addrExpr})`;
         });
       }
     }
