@@ -419,3 +419,304 @@ test('bails (returns null) on unknown, malformed, preprocessor, or inline-asm in
     rec(0, '}'),
   ]), null);
 });
+
+// ============================================================================
+// 3. Wave 2: Leading declaration-init folding (宣言＋先頭代入折りたたみ)
+// ============================================================================
+
+test('folds contiguous leading single-variable assignments into declarations in execution order', () => {
+  const input = [
+    rec(0, 'int f(int a1, int *a2)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v2;', { cmt: '// w1' }),
+    rec(1, 'int v1;', { cmt: '// w0' }),
+    rec(1, 'int *p;'),
+    rec(1, 'int v3;'),
+    blankRec(),
+    rec(1, 'v1 = a1 + 1;'),
+    rec(1, 'v2 = v1 * 2;'),
+    rec(1, 'p = a2;'),
+    rec(1, 'if ( v2 > 0 )'),
+    rec(1, '{'),
+    rec(2, 'v3 = *p;'),
+    rec(2, 'return v3 + v2;'),
+    rec(1, '}'),
+    rec(1, 'return 0;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { foldDeclInit: true, alignComments: false });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int a1, int *a2)',
+    '{',
+    '    int v3;',
+    '    int v1 = a1 + 1; // w0',
+    '    int v2 = v1 * 2; // w1',
+    '    int *p = a2;',
+    '',
+    '    if ( v2 > 0 )',
+    '    {',
+    '        v3 = *p;',
+    '        return v3 + v2;',
+    '    }',
+    '    return 0;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { foldDeclInit: true, alignComments: false }), null, 'second pass must be idempotent');
+});
+
+test('preserves masked string literals when folding leading assignment into declaration', () => {
+  const input = [
+    rec(0, 'const char *f(void)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'const char *s;'),
+    blankRec(),
+    rec(1, 's = __hexlit0__;', { lits: ['"hello"'] }),
+    rec(1, 'return s;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { foldDeclInit: true });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'const char *f(void)',
+    '{',
+    '    const char *s = "hello";',
+    '',
+    '    return s;',
+    '}',
+  ].join('\n'));
+});
+
+test('never folds self-dependent, uninit-dependent, address-taken, call, comma, or post-side-effect assignments', () => {
+  // Self-dependent & uninit-dependent
+  const selfDep = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    rec(1, 'int v2;'),
+    blankRec(),
+    rec(1, 'v1 = v2 + 1;'),
+    rec(1, 'v2 = a1;'),
+    rec(1, 'return v1 + v2;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(selfDep, { foldDeclInit: true, maxVarsPerLine: 1 }), null);
+
+  // Address-taken (&v1)
+  const addrTaken = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'v1 = a1;'),
+    rec(1, 'helper(&v1);'),
+    rec(1, 'return v1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(addrTaken, { foldDeclInit: true }), null);
+
+  // Assignment after side-effecting store must not be hoisted past store
+  const afterStore = [
+    rec(0, 'int f(int *p)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, '*p = 42;'),
+    rec(1, 'v1 = *p;'),
+    rec(1, 'return v1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(afterStore, { foldDeclInit: true }), null);
+
+  // Top-level comma expression (`int v1 = a, b;` would declare `b`!)
+  const commaExpr = [
+    rec(0, 'int f(int a, int b)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'v1 = a, b;'),
+    rec(1, 'return v1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(commaExpr, { foldDeclInit: true }), null);
+
+  // Function call in RHS stays in executable body
+  const callRhs = [
+    rec(0, 'int f(int a)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'v1 = compute(a);'),
+    rec(1, 'return v1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(callRhs, { foldDeclInit: true }), null);
+});
+
+test('in functions with goto/labels, folds only pure const/param assignments before labels and never across labels', () => {
+  const withGotoPure = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    rec(1, 'int v2;'),
+    blankRec(),
+    rec(1, 'v1 = a1;'),
+    rec(1, 'LABEL_1:'),
+    rec(1, 'v2 = 1;'),
+    rec(1, 'if ( v1 > 0 )'),
+    rec(2, 'goto LABEL_1;'),
+    rec(1, 'return v2;'),
+    rec(0, '}'),
+  ];
+  const out = polishLayout(withGotoPure, { foldDeclInit: true });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int a1)',
+    '{',
+    '    int v2;',
+    '    int v1 = a1;',
+    '',
+    '    LABEL_1:',
+    '    v2 = 1;',
+    '    if ( v1 > 0 )',
+    '        goto LABEL_1;',
+    '    return v2;',
+    '}',
+  ].join('\n'));
+
+  // Deref expression in goto function must NOT fold
+  const withGotoDeref = [
+    rec(0, 'int f(int *p)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'v1 = *p;'),
+    rec(1, 'if ( v1 > 0 )'),
+    rec(2, 'goto done;'),
+    rec(1, 'done:'),
+    rec(1, 'return v1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(withGotoDeref, { foldDeclInit: true }), null);
+});
+
+// ============================================================================
+// 4. Wave 2: Single-statement brace elision & dangling-else safety
+// ============================================================================
+
+test('elides single-statement braces including safe nested control statements without dangling else', () => {
+  const input = [
+    rec(0, 'int f(int a, int b)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'if ( a > 0 )'),
+    rec(1, '{'),
+    rec(2, 'if ( b > 0 )'),
+    rec(2, '{'),
+    rec(3, 'return a + b;'),
+    rec(2, '}'),
+    rec(1, '}'),
+    rec(1, 'if ( a < 0 )'),
+    rec(1, '{'),
+    rec(2, 'a = -a;'),
+    rec(1, '}'),
+    rec(1, 'else'),
+    rec(1, '{'),
+    rec(2, 'while ( b > 0 )'),
+    rec(2, '{'),
+    rec(3, 'b -= 1;'),
+    rec(2, '}'),
+    rec(1, '}'),
+    rec(1, 'return a;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int a, int b)',
+    '{',
+    '    if ( a > 0 )',
+    '        if ( b > 0 )',
+    '            return a + b;',
+    '    if ( a < 0 )',
+    '        a = -a;',
+    '    else',
+    '        while ( b > 0 )',
+    '            b -= 1;',
+    '    return a;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true }), null, 'second pass must be idempotent');
+});
+
+test('never elides braces that prevent dangling-else, wrap a local declaration, label, or do-while', () => {
+  // Dangling-else hazard: `if (a) { if (b) return 1; } else return 2;`
+  const dangling = [
+    rec(0, 'int f(int a, int b)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'if ( a )'),
+    rec(1, '{'),
+    rec(2, 'if ( b )'),
+    rec(3, 'return 1;'),
+    rec(1, '}'),
+    rec(1, 'else'),
+    rec(2, 'return 2;'),
+    rec(1, 'return 0;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(dangling, { elideBraces: true }), null, 'must keep braces to prevent dangling else');
+
+  // Local declaration inside `if` block must keep braces
+  const declInIf = [
+    rec(0, 'int f(int a)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'if ( a )'),
+    rec(1, '{'),
+    rec(2, 'int x = a + 1;'),
+    rec(1, '}'),
+    rec(1, 'return a;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(declInIf, { elideBraces: true }), null, 'must keep braces around declaration');
+
+  // `do { stmt; } while (cond);` must keep braces
+  const doWhile = [
+    rec(0, 'int f(int a)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'do'),
+    rec(1, '{'),
+    rec(2, 'a -= 1;'),
+    rec(1, '}'),
+    rec(1, 'while ( a > 0 );'),
+    rec(1, 'return a;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(doWhile, { elideBraces: true }), null, 'must keep braces on do-while');
+});
+
+test('removes unused declarations in O(N) time on large functions with many locals', () => {
+  const input = [
+    rec(0, 'int big(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+  ];
+  for (let i = 1; i <= 60; i++) {
+    input.push(rec(1, `int v${i};`, { kind: 'decl' }));
+  }
+  input.push(blankRec());
+  input.push(rec(1, 'v1 = a1;'));
+  for (let i = 0; i < 600; i++) {
+    input.push(rec(1, `v1 = v1 + ${i};`));
+  }
+  input.push(rec(1, 'return v1;'));
+  input.push(rec(0, '}'));
+
+  const out = polishLayout(input, { elideBraces: true });
+  assert.ok(out);
+  const text = render(out);
+  assert.match(text, /int v1 = a1;/);
+  assert.doesNotMatch(text, /\bv2\b/);
+  assert.doesNotMatch(text, /\bv60\b/);
+  assert.equal(polishLayout(out, { elideBraces: true }), null);
+});
