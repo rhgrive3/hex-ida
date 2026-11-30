@@ -16,7 +16,7 @@ import {
   decodeRegUsage,
 } from './arm64-insn-bits.js';
 
-const DEFAULT_MAX_INSNS = 4_000_000;
+export const DEFAULT_MAX_INSNS = 16_000_000;
 const ADRP_MAX_WINDOW = 8;
 const MAX_SAFE_BIGINT = 0x1fffffffffffffn;
 const ADRP_MAX_SAFE_TEXT_END = 0x1fffefffffffffn; // MAX_SAFE_INTEGER - 4GiB
@@ -864,6 +864,7 @@ function gpWriteMaskArm64(w) {
  *     vtableLinks: number,
  *     constTableLinks: number,
  *     scannedInsns: number,
+ *     truncated: boolean,
  *   },
  *   skippedCodeScan: boolean,
  * }}
@@ -908,6 +909,7 @@ export function linkWasmStructuralHints(opts = {}) {
   let constTableLinks = 0;
   let cxxMethodLinks = 0;
   let scannedInsns = 0;
+  let truncated = false;
 
   const getOrCreateFnEntry = (fnIdx) => {
     const slot = entrySlotByIdx[fnIdx];
@@ -1192,7 +1194,9 @@ export function linkWasmStructuralHints(opts = {}) {
     const safeMaxInsns = (typeof maxInsns === 'number' && Number.isFinite(maxInsns) && maxInsns >= 0)
       ? Math.floor(maxInsns)
       : DEFAULT_MAX_INSNS;
-    const totalInsns = Math.min(codeBytes.length >>> 2, safeMaxInsns);
+    const availableInsns = codeBytes.length >>> 2;
+    const totalInsns = Math.min(availableInsns, safeMaxInsns);
+    truncated = availableInsns > safeMaxInsns;
     const hasNormalizedFns = fnLen > 0;
 
     const recordConstTableHit = (tbl, insnVa, fnIdx) => {
@@ -1526,6 +1530,7 @@ export function linkWasmStructuralHints(opts = {}) {
     vtableLinks,
     constTableLinks,
     scannedInsns,
+    truncated,
   };
   if (cxxRtti != null) {
     stats.cxxMethodLinks = cxxMethodLinks;
