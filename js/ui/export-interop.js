@@ -25,6 +25,9 @@ import {
   COMMENT_TYPE,
   MAX_BINEXPORT2_BYTES,
 } from './binexport2-writer.js';
+import { exportHtmlReport } from './html-report-exporter.js';
+
+export { exportHtmlReport };
 
 export const INTEROP_SCHEMA_ID = 'hex-ida-interop/v1';
 export const DWARF_SUMMARY_SCHEMA_ID = 'hex-dwarf-summary/v1';
@@ -1140,7 +1143,56 @@ export const EXPORT_FORMATS = Object.freeze([
   'dwarf-json',
   'hexdb-delta-v2',
   'binexport2',
+  'html-report',
 ]);
+
+export const EXPORT_PREVIEW_CAP_BYTES = 64 * 1024; // 64 KiB DOM <pre> cap
+
+const FORMAT_DOWNLOAD_META = Object.freeze({
+  'c-header': Object.freeze({ ext: '.h', mime: 'text/plain;charset=utf-8', binary: false }),
+  'interop-json': Object.freeze({ ext: '.interop.json', mime: 'application/json;charset=utf-8', binary: false }),
+  'dwarf-json': Object.freeze({ ext: '.dwarf.json', mime: 'application/json;charset=utf-8', binary: false }),
+  'hexdb-delta-v2': Object.freeze({ ext: '.hexdelta.json', mime: 'application/json;charset=utf-8', binary: false }),
+  binexport2: Object.freeze({ ext: '.BinExport', mime: 'application/octet-stream', binary: true }),
+  'html-report': Object.freeze({ ext: '-report.html', mime: 'text/html;charset=utf-8', binary: false }),
+});
+
+function sanitizeDownloadBaseName(model, deltaState) {
+  const raw = String(
+    model?.fileInfo?.name
+    || model?.binaryName
+    || deltaState?.fingerprint?.name
+    || deltaState?.binaryName
+    || 'hex-export',
+  );
+  const leaf = raw.split(/[\\/]/).pop() || '';
+  const cleaned = leaf
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '');
+  return cleaned || 'hex-export';
+}
+
+function capPreviewForDom(text, capBytes = EXPORT_PREVIEW_CAP_BYTES) {
+  const s = String(text ?? '');
+  if (utf8ByteLength(s) <= capBytes) {
+    return { text: s, truncated: false };
+  }
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (utf8ByteLength(s.slice(0, mid)) <= capBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  let end = lo;
+  // Avoid splitting a UTF-16 surrogate pair
+  if (end > 0 && end < s.length) {
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end -= 1;
+  }
+  const suffix = '\n\n/* ... preview truncated at 64 KiB (download exports full content) ... */';
+  return { text: s.slice(0, end) + suffix, truncated: true };
+}
 
 export function createExportInteropController(options = {}) {
   const onImportApplied = typeof options.onImportApplied === 'function' ? options.onImportApplied : null;
@@ -1150,6 +1202,8 @@ export function createExportInteropController(options = {}) {
     model: options.model ?? {},
     deltaState: options.deltaState ?? {},
     previewText: '',
+    previewError: null,
+    downloadBaseName: sanitizeDownloadBaseName(options.model, options.deltaState),
     importText: '',
     importStatus: null,
   };
@@ -1157,15 +1211,16 @@ export function createExportInteropController(options = {}) {
 
   function generatePreview(fmt, model, deltaState) {
     try {
-      if (fmt === 'c-header') return exportCHeader(model);
-      if (fmt === 'interop-json') return JSON.stringify(exportInteropJson(model), null, 2);
-      if (fmt === 'dwarf-json') return JSON.stringify(exportDwarfSummaryJson(model), null, 2);
-      if (fmt === 'hexdb-delta-v2') return exportHexDbDeltaBundle(deltaState).json;
-      if (fmt === 'binexport2') return exportBinExport2(model).base64;
-      return '';
+      if (fmt === 'c-header') return { text: exportCHeader(model), error: null };
+      if (fmt === 'interop-json') return { text: JSON.stringify(exportInteropJson(model), null, 2), error: null };
+      if (fmt === 'dwarf-json') return { text: JSON.stringify(exportDwarfSummaryJson(model), null, 2), error: null };
+      if (fmt === 'hexdb-delta-v2') return { text: exportHexDbDeltaBundle(deltaState).json, error: null };
+      if (fmt === 'binexport2') return { text: exportBinExport2(model).base64, error: null };
+      if (fmt === 'html-report') return { text: exportHtmlReport(model).html, error: null };
+      return { text: '', error: null };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return `/* Export preview failed: ${msg} */`;
+      return { text: `/* Export preview failed: ${msg} */`, error: msg };
     }
   }
 
@@ -1179,6 +1234,8 @@ export function createExportInteropController(options = {}) {
       open: state.open,
       format: state.format,
       previewText: state.previewText,
+      previewError: state.previewError,
+      downloadBaseName: state.downloadBaseName,
       importText: state.importText,
       importStatus: state.importStatus ? Object.freeze({ ...state.importStatus }) : null,
     });
@@ -1188,13 +1245,16 @@ export function createExportInteropController(options = {}) {
     const nextFormat = EXPORT_FORMATS.includes(format) ? format : 'c-header';
     const nextModel = model ?? state.model;
     const nextDelta = deltaState ?? state.deltaState;
+    const preview = generatePreview(nextFormat, nextModel, nextDelta);
     state = {
       ...state,
       open: true,
       format: nextFormat,
       model: nextModel,
       deltaState: nextDelta,
-      previewText: generatePreview(nextFormat, nextModel, nextDelta),
+      previewText: preview.text,
+      previewError: preview.error,
+      downloadBaseName: sanitizeDownloadBaseName(nextModel, nextDelta),
       importStatus: null,
     };
     emit();
@@ -1209,10 +1269,12 @@ export function createExportInteropController(options = {}) {
 
   function setFormat(format) {
     if (!EXPORT_FORMATS.includes(format)) return getState();
+    const preview = generatePreview(format, state.model, state.deltaState);
     state = {
       ...state,
       format,
-      previewText: generatePreview(format, state.model, state.deltaState),
+      previewText: preview.text,
+      previewError: preview.error,
     };
     emit();
     return getState();
@@ -1235,6 +1297,8 @@ export function createExportInteropController(options = {}) {
     } else if (state.format === 'dwarf-json') {
       const v = validateDwarfSummaryJson(raw);
       res = { ok: v.valid, errors: v.errors, data: v.data };
+    } else if (state.format === 'html-report') {
+      res = { ok: false, errors: ['HTML report export is read-only; switch to JSON or BinExport format to import'] };
     } else {
       res = { ok: false, errors: ['C header export is read-only; switch to JSON format to import'] };
     }
@@ -1314,6 +1378,7 @@ export function renderExportInteropModal(controller, options = {}) {
     'dwarf-json': pick('DWARF 要約 JSON', 'DWARF Summary JSON'),
     'hexdb-delta-v2': 'HEX-DB Delta v2',
     binexport2: 'BinExport v2 (.BinExport)',
+    'html-report': pick('HTML 調査レポート (.html)', 'HTML Report (.html)'),
   };
   for (const fmt of EXPORT_FORMATS) {
     const btn = el('button', 'hex-export-tab', labels[fmt]);
@@ -1324,6 +1389,69 @@ export function renderExportInteropModal(controller, options = {}) {
     tabButtons.set(fmt, btn);
   }
 
+  const actions = el('div', 'hex-export-actions');
+  const downloadBtn = el('button', 'hex-export-download', pick('ダウンロード', 'Download'));
+  downloadBtn.type = 'button';
+  downloadBtn.setAttribute('data-role', 'export-download');
+  downloadBtn.addEventListener('click', () => {
+    const snap = controller.getState();
+    if (snap.previewError || !snap.previewText) return;
+    const meta = FORMAT_DOWNLOAD_META[snap.format] ?? FORMAT_DOWNLOAD_META['c-header'];
+    const filename = `${snap.downloadBaseName || 'hex-export'}${meta.ext}`;
+    let content;
+    if (meta.binary) {
+      try {
+        content = base64ToBytes(snap.previewText);
+      } catch {
+        return;
+      }
+    } else {
+      content = snap.previewText;
+    }
+    if (typeof options.downloadImpl === 'function') {
+      options.downloadImpl({
+        format: snap.format,
+        filename,
+        mimeType: meta.mime,
+        content,
+        bytes: meta.binary ? content : null,
+        text: meta.binary ? null : content,
+      });
+      return;
+    }
+    const urlApi = globalThis.URL;
+    if (
+      typeof Blob !== 'function'
+      || !urlApi
+      || typeof urlApi.createObjectURL !== 'function'
+      || typeof doc.createElement !== 'function'
+    ) {
+      return;
+    }
+    const blob = new Blob([content], { type: meta.mime });
+    const objectUrl = urlApi.createObjectURL(blob);
+    const link = doc.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    if (link.style) link.style.display = 'none';
+    if (doc.body && typeof doc.body.appendChild === 'function') {
+      doc.body.appendChild(link);
+    }
+    link.click?.();
+    link.remove?.();
+    if (typeof urlApi.revokeObjectURL === 'function') {
+      const timer = setTimeout(() => {
+        try {
+          urlApi.revokeObjectURL(objectUrl);
+        } catch {
+          // ignore revoke errors in teardown
+        }
+      }, 1000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    }
+  }, { signal });
+  actions.appendChild(downloadBtn);
+
   const previewPre = el('pre', 'hex-export-preview', '');
   previewPre.setAttribute('data-role', 'export-preview');
 
@@ -1332,6 +1460,7 @@ export function renderExportInteropModal(controller, options = {}) {
 
   root.appendChild(header);
   root.appendChild(tabs);
+  root.appendChild(actions);
   root.appendChild(previewPre);
   root.appendChild(importStatusEl);
 
@@ -1341,7 +1470,16 @@ export function renderExportInteropModal(controller, options = {}) {
     for (const [fmt, btn] of tabButtons.entries()) {
       btn.setAttribute('aria-pressed', String(fmt === snap.format));
     }
-    previewPre.textContent = snap.previewText;
+    const isDownloadDisabled = Boolean(snap.previewError) || !snap.previewText;
+    downloadBtn.disabled = isDownloadDisabled;
+    if (isDownloadDisabled) {
+      downloadBtn.setAttribute('disabled', 'disabled');
+    } else {
+      downloadBtn.removeAttribute?.('disabled');
+    }
+    const capped = capPreviewForDom(snap.previewText, EXPORT_PREVIEW_CAP_BYTES);
+    previewPre.textContent = capped.text;
+    previewPre.setAttribute('data-truncated', capped.truncated ? 'true' : 'false');
     if (!snap.importStatus) {
       importStatusEl.textContent = '';
     } else if (snap.importStatus.ok) {
