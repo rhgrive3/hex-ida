@@ -637,6 +637,16 @@ HexStatus try_emit_standard_frame_call(
     param_count = max_arg + 1u;
   }
 
+  // Never silently drop live pre-call argument register writes (x0..x7) before a
+  // call with unknown arity; fail closed so arm64_general_emit preserves them.
+  if (is_direct_call) {
+    if ((defined_mask & 0xFFu) != 0u) return HEX_ERR_UNSUPPORTED;
+  } else {
+    const bool x0_forwarded = (x0_tracks_arg && x0_arg_origin < param_count);
+    if ((defined_mask & 0xFEu) != 0u) return HEX_ERR_UNSUPPORTED;
+    if ((defined_mask & 0x1u) != 0u && !x0_forwarded) return HEX_ERR_UNSUPPORTED;
+  }
+
   const size_t emit_mark = emit_arena.used();
   EmitBuf buf{};
   if (!buf.init(emit_arena)) return HEX_ERR_OOM;

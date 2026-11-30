@@ -500,6 +500,7 @@ struct AnalysisCtx {
   uint32_t fp_double_mask;
   uint32_t fp_param_single_mask;
   uint32_t fp_param_double_mask;
+  uint32_t fp_reg_is_f32;          // bits 0..31: 1 if dN currently holds promoted f32, 0 if raw/f64
   bool uses_nzcv;
   bool uses_sw_idx;
   bool uses_fp_bitcast;
@@ -542,6 +543,8 @@ struct AnalysisCtx {
   uint64_t saved_adrp_page[31];
   bool saved_adrp_valid[31];
   bool adrp_consumed[31];
+  uint32_t adrp_def_idx[31];
+  uint32_t adrp_consume_idx[31];
   GlobalEntry globals[kMaxGlobals];
   uint32_t global_count;
   uint64_t callees[kMaxCallees];
@@ -581,7 +584,7 @@ struct AnalysisCtx {
     r &= 31u;
     fp_used |= (1u << r);
     fp_read |= (1u << r);
-    if ((fp_written & (1u << r)) == 0u) {
+    if (((fp_written | q_written) & (1u << r)) == 0u) {
       fp_read_before_write |= (1u << r);
       if (width == 1) fp_param_single_mask |= (1u << r);
       else if (width == 2) fp_param_double_mask |= (1u << r);
@@ -598,6 +601,12 @@ struct AnalysisCtx {
       d0_read_since_write = false;
       d0_compared = false;
     }
+  }
+
+  void set_fp_is_f32(uint32_t r, bool is_f32) {
+    if (r >= 32u) return;
+    if (is_f32) fp_reg_is_f32 |= (1u << r);
+    else fp_reg_is_f32 &= ~(1u << r);
   }
 
   void mark_q(uint32_t r) {
@@ -1695,7 +1704,8 @@ static const char* neon_stype(uint32_t esize) {
   return "int64_t";
 }
 
-static void emit_sync_d_to_q(TextBuf* tb, const AnalysisCtx& ctx, uint32_t r, bool is_double) {
+static void emit_sync_d_to_q(TextBuf* tb, AnalysisCtx& ctx, uint32_t r, bool is_double) {
+  if (r < 32u) ctx.set_fp_is_f32(r, !is_double);
   if (!tb || r >= 32u || (ctx.q_used & (1u << r)) == 0u) return;
   tb->put_str("    ");
   tb->put_reg_q(r);
@@ -1710,10 +1720,11 @@ static void emit_sync_d_to_q(TextBuf* tb, const AnalysisCtx& ctx, uint32_t r, bo
   }
 }
 
-static void emit_sync_q_to_d(TextBuf* tb, const AnalysisCtx& ctx, uint32_t r, bool prefer_double = false) {
+static void emit_sync_q_to_d(TextBuf* tb, AnalysisCtx& ctx, uint32_t r, bool prefer_double = false) {
+  const bool use_double = prefer_double || (r < 32u && ((ctx.fp_double_mask & (1u << r)) != 0u) && ((ctx.fp_single_mask & (1u << r)) == 0u));
+  if (r < 32u) ctx.set_fp_is_f32(r, !use_double);
   if (!tb || r >= 32u || (ctx.fp_used & (1u << r)) == 0u) return;
   if ((ctx.fp_read & (1u << r)) == 0u && !(r == 0u && (ctx.returns_float || ctx.returns_double))) return;
-  const bool use_double = prefer_double || (((ctx.fp_double_mask & (1u << r)) != 0u) && ((ctx.fp_single_mask & (1u << r)) == 0u));
   tb->put_str("    ");
   tb->put_reg_d(r);
   if (use_double) {
@@ -2242,6 +2253,8 @@ static void process_insn(
           ctx.saved_adrp_page[rd] = val;
           ctx.saved_adrp_valid[rd] = true;
           ctx.adrp_consumed[rd] = false;
+          ctx.adrp_def_idx[rd] = ctx.cur_insn_idx;
+          ctx.adrp_consume_idx[rd] = 0u;
         }
       } else if (tb) {
         if (is_adrp) {
@@ -2250,6 +2263,8 @@ static void process_insn(
           ctx.saved_adrp_page[rd] = val;
           ctx.saved_adrp_valid[rd] = true;
           ctx.adrp_consumed[rd] = false;
+          ctx.adrp_def_idx[rd] = ctx.cur_insn_idx;
+          ctx.adrp_consume_idx[rd] = 0u;
         } else {
           ctx.clear_adrp(rd);
         }
@@ -2400,12 +2415,12 @@ static void process_insn(
         ctx.add_global(gaddr, true);
         ctx.uses_uintptr = true;
         ctx.mark_gpr_write(rd, is64);
-        if (keep_saved) { ctx.saved_adrp_valid[rd] = true; ctx.saved_adrp_page[rd] = keep_page; ctx.adrp_consumed[rd] = true; }
+        if (keep_saved) { ctx.saved_adrp_valid[rd] = true; ctx.saved_adrp_page[rd] = keep_page; ctx.adrp_consumed[rd] = true; ctx.adrp_consume_idx[rd] = ctx.cur_insn_idx; }
       } else if (tb) {
         const bool keep_saved = (rd == rn) && ctx.saved_adrp_valid[rd];
         const uint64_t keep_page = ctx.saved_adrp_page[rd];
         ctx.clear_adrp(rd);
-        if (keep_saved) { ctx.saved_adrp_valid[rd] = true; ctx.saved_adrp_page[rd] = keep_page; ctx.adrp_consumed[rd] = true; }
+        if (keep_saved) { ctx.saved_adrp_valid[rd] = true; ctx.saved_adrp_page[rd] = keep_page; ctx.adrp_consumed[rd] = true; ctx.adrp_consume_idx[rd] = ctx.cur_insn_idx; }
         rec();
         tb->put_str("    ");
         tb->put_reg_x(rd);
@@ -2978,9 +2993,16 @@ static void process_insn(
         if (bits == 128u) {
           if (is_load) { ctx.mark_q_write(rt); ctx.mark_q_write(rt2); }
           else { ctx.mark_q(rt); ctx.mark_q(rt2); }
+        } else if (is_load) {
+          ctx.mark_fp_write(rt); ctx.mark_fp_write(rt2);
+          if (bits == 32u) ctx.fp_single_mask |= (1u << rt) | (1u << rt2);
+          else if (bits == 64u) ctx.fp_double_mask |= (1u << rt) | (1u << rt2);
+        } else {
+          const int fw = (bits == 32u) ? 1 : (bits == 64u ? 2 : 0);
+          ctx.mark_fp_read(rt, fw); ctx.mark_fp_read(rt2, fw);
+          if (bits == 32u) ctx.fp_single_mask |= (1u << rt) | (1u << rt2);
+          else if (bits == 64u) ctx.fp_double_mask |= (1u << rt) | (1u << rt2);
         }
-        else if (is_load) { ctx.mark_fp_write(rt); ctx.mark_fp_write(rt2); }
-        else { ctx.mark_fp_read(rt); ctx.mark_fp_read(rt2); }
       } else {
         if (is_load) { const bool ldp64 = (opc >= 2u || is_ldpsw); ctx.mark_gpr_write(rt, ldp64); ctx.mark_gpr_write(rt2, ldp64); }
         else { ctx.mark_gpr_read(rt); ctx.mark_gpr_read(rt2); }
@@ -3007,14 +3029,15 @@ static void process_insn(
           : 0LL;
       auto emit_one = [&](uint32_t reg, int64_t off) {
         if (!is_fp && is_load && reg == 31u) return;
-        const SpSlot* slot = (has_sp_off && bits <= 64u)
+        const bool raw_q_sub = is_fp && (bits == 32u || bits == 64u) && ((ctx.q_used & (1u << reg)) != 0u);
+        const SpSlot* slot = (has_sp_off && !raw_q_sub && bits <= 64u)
             ? ctx.sp_promo->find_promoted(sp_base + off, static_cast<uint8_t>(bits >> 3u), is_fp)
             : nullptr;
         rec();
         tb->put_str("    ");
         if (is_load) {
           if (is_fp) {
-            if (bits == 128u) tb->put_reg_q(reg);
+            if (bits == 128u || raw_q_sub) tb->put_reg_q(reg);
             else tb->put_reg_d(reg);
           } else {
             tb->put_reg_x(reg);
@@ -3026,20 +3049,27 @@ static void process_insn(
             emit_local_sp_name(*tb, slot->slot_id);
             tb->put_str(";\n");
           } else {
-            tb->put_str(is_ldpsw ? " = (uint64)(int64_t)" : " = ");
-            emit_mem_deref(*tb, bits, is_ldpsw, is_fp, rn, off);
-            tb->put_str(";\n");
+            tb->put_str(raw_q_sub ? " = (uint128)(" : (is_ldpsw ? " = (uint64)(int64_t)" : " = "));
+            emit_mem_deref(*tb, bits, raw_q_sub ? false : is_ldpsw, raw_q_sub ? false : is_fp, rn, off);
+            tb->put_str(raw_q_sub ? ");\n" : ";\n");
+          }
+          if (is_fp) {
+            if (bits == 128u || raw_q_sub) emit_sync_q_to_d(tb, ctx, reg, bits == 64u);
+            else emit_sync_d_to_q(tb, ctx, reg, bits == 64u);
           }
         } else {
           if (slot) {
             emit_local_sp_name(*tb, slot->slot_id);
           } else {
-            emit_mem_deref(*tb, bits, false, is_fp, rn, off);
+            emit_mem_deref(*tb, bits, false, raw_q_sub ? false : is_fp, rn, off);
           }
           tb->put_str(" = ");
           if (is_fp) {
             if (bits == 128u) tb->put_reg_q(reg);
-            else if (bits == 32u) { tb->put_str("(float)"); tb->put_reg_d(reg); }
+            else if (raw_q_sub) {
+              tb->put_str(bits == 32u ? "(uint32_t)" : "(uint64_t)");
+              tb->put_reg_q(reg);
+            } else if (bits == 32u) { tb->put_str("(float)"); tb->put_reg_d(reg); }
             else tb->put_reg_d(reg);
           } else {
             if (bits == 32u) tb->put_str("(uint32_t)");
@@ -3143,7 +3173,10 @@ static void process_insn(
             if (bits == 32u) ctx.fp_single_mask |= (1u << rt);
             else if (bits == 64u) ctx.fp_double_mask |= (1u << rt);
           } else {
-            ctx.mark_fp_read(rt);
+            const int fw = (bits == 32u) ? 1 : (bits == 64u ? 2 : 0);
+            ctx.mark_fp_read(rt, fw);
+            if (bits == 32u) ctx.fp_single_mask |= (1u << rt);
+            else if (bits == 64u) ctx.fp_double_mask |= (1u << rt);
             ctx.uses_fp_bitcast = true;
             ctx.uses_uint32 = true;
             ctx.uses_uint64_t = true;
@@ -3226,7 +3259,8 @@ static void process_insn(
             tb->put_str("global_");
             tb->put_u64_hex(gaddr, true);
             if (bits == 32u) {
-              tb->put_str(" = (uint64)__hex_f32_to_u32((float)");
+              const bool rt_is_f32 = (ctx.fp_reg_is_f32 & (1u << rt)) != 0u;
+              tb->put_str(rt_is_f32 ? " = (uint64)__hex_f32_to_u32((float)" : " = (uint64)(uint32_t)__hex_f64_to_u64(");
               tb->put_reg_d(rt);
               tb->put_str(");\n");
             } else {
@@ -3261,8 +3295,16 @@ static void process_insn(
       if (is_regoff) ctx.mark_gpr_read(rm);
       if (is_fp) {
         if (bits == 128u || is_fp_bh) { if (is_load) ctx.mark_q_write(rt); else ctx.mark_q(rt); }
-        else if (is_load) ctx.mark_fp_write(rt);
-        else ctx.mark_fp_read(rt);
+        else if (is_load) {
+          ctx.mark_fp_write(rt);
+          if (bits == 32u) ctx.fp_single_mask |= (1u << rt);
+          else if (bits == 64u) ctx.fp_double_mask |= (1u << rt);
+        } else {
+          const int fw = (bits == 32u) ? 1 : (bits == 64u ? 2 : 0);
+          ctx.mark_fp_read(rt, fw);
+          if (bits == 32u) ctx.fp_single_mask |= (1u << rt);
+          else if (bits == 64u) ctx.fp_double_mask |= (1u << rt);
+        }
       } else {
         if (is_load) ctx.mark_gpr_write(rt, (((w >> 30u) & 3u) == 3u) || (((w >> 22u) & 3u) == 2u));
         else ctx.mark_gpr_read(rt);
@@ -3706,7 +3748,7 @@ static void process_insn(
           if (rd < 31u) ctx.mark_gpr_write(rd, true);
           ctx.uses_uint64_t = true;
         } else {
-          ctx.mark_fp_read(rn);
+          ctx.mark_fp_read(rn, ftype == 0u ? 1 : (ftype == 1u ? 2 : 0));
           if (rd < 31u) ctx.mark_gpr_write(rd, ftype == 1u);
           ctx.uses_fp_bitcast = true;
           ctx.uses_uint32 = true;
@@ -3726,8 +3768,13 @@ static void process_insn(
           tb->put_str(ftype == 0u ? " = (uint64)(uint32_t)" : " = (uint64_t)");
           tb->put_reg_q(rn);
           tb->put_str(";\n");
+        } else if (ftype == 0u) {
+          const bool rn_is_f32 = (ctx.fp_reg_is_f32 & (1u << rn)) != 0u;
+          tb->put_str(rn_is_f32 ? " = (uint64)__hex_f32_to_u32((float)" : " = (uint64)(uint32_t)__hex_f64_to_u64(");
+          tb->put_reg_d(rn);
+          tb->put_str(");\n");
         } else {
-          tb->put_str(ftype == 0u ? " = (uint64)__hex_f32_to_u32((float)" : " = __hex_f64_to_u64(");
+          tb->put_str(" = __hex_f64_to_u64(");
           tb->put_reg_d(rn);
           tb->put_str(");\n");
         }
@@ -3763,6 +3810,7 @@ static void process_insn(
           tb->put_str(ftype == 0u ? " = (double)__hex_u32_to_f32((uint32_t)" : " = __hex_u64_to_f64((uint64_t)");
           tb->put_reg_x(rn);
           tb->put_str(");\n");
+          ctx.set_fp_is_f32(rd, ftype == 0u);
           if ((ctx.q_used & (1u << rd)) != 0u) {
             tb->put_str("    ");
             tb->put_reg_q(rd);
@@ -3774,7 +3822,10 @@ static void process_insn(
       }
     } else if (to_int) {
       if (!emit) {
-        ctx.mark_fp_read(rn);
+        const int fw = (ftype == 0u) ? 1 : (ftype == 1u ? 2 : 0);
+        ctx.mark_fp_read(rn, fw);
+        if (ftype == 0u) ctx.fp_single_mask |= (1u << rn);
+        else if (ftype == 1u) ctx.fp_double_mask |= (1u << rn);
         if (rd < 31u) ctx.mark_gpr_write(rd, is64_int);
         ctx.uses_int64_t = true;
         ctx.uses_uint32 = true;
@@ -4019,8 +4070,9 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rd = w & 31u;
     if (!emit) {
-      ctx.mark_fp_read(rn);
-      ctx.mark_fp_read(rm);
+      const int fw = is_double ? 2 : 1;
+      ctx.mark_fp_read(rn, fw);
+      ctx.mark_fp_read(rm, fw);
       ctx.mark_fp_write(rd);
       const uint32_t mask = (1u << rn) | (1u << rm) | (1u << rd);
       if (is_double) ctx.fp_double_mask |= mask;
@@ -4057,9 +4109,10 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rd = w & 31u;
     if (!emit) {
-      ctx.mark_fp_read(rn);
-      ctx.mark_fp_read(rm);
-      ctx.mark_fp_read(ra);
+      const int fw = (ftype == 0u) ? 1 : (ftype == 1u ? 2 : 0);
+      ctx.mark_fp_read(rn, fw);
+      ctx.mark_fp_read(rm, fw);
+      ctx.mark_fp_read(ra, fw);
       ctx.mark_fp_write(rd);
       const uint32_t mask = (1u << rn) | (1u << rm) | (1u << ra) | (1u << rd);
       if (ftype == 0u) ctx.fp_single_mask |= mask;
@@ -4090,7 +4143,8 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rd = w & 31u;
     if (!emit) {
-      ctx.mark_fp_read(rn);
+      const int fw = is_double ? 2 : 1;
+      ctx.mark_fp_read(rn, fw);
       ctx.mark_fp_write(rd);
       ctx.uses_fp_bitcast = true;
       ctx.uses_int32 = true;
@@ -4653,7 +4707,15 @@ static void process_insn(
       const uint32_t lanes = is_scalar ? 1u : ((is_128 ? 128u : 64u) / esize);
       if (!emit) {
         if (is_gpr) { if (rn < 31u) ctx.mark_gpr_read(rn); }
-        else ctx.mark_q(rn);
+        else {
+          if (idx == 0u && (esize == 32u || esize == 64u) &&
+              (((ctx.fp_written | ctx.q_written) & (1u << rn)) == 0u)) {
+            ctx.mark_fp_read(rn, esize == 32u ? 1 : 2);
+            if (esize == 32u) ctx.fp_single_mask |= (1u << rn);
+            else ctx.fp_double_mask |= (1u << rn);
+          }
+          ctx.mark_q(rn);
+        }
         ctx.mark_q_write(rd);
         if (is_scalar) {
           ctx.mark_fp_write(rd);
@@ -4678,8 +4740,10 @@ static void process_insn(
           tb->put_str("; "); tb->put_reg_q(rd); tb->put_str(" = (uint128)__el; ");
           if (esize == 32u) {
             tb->put_reg_d(rd); tb->put_str(" = (double)__hex_u32_to_f32(__el); }\n");
+            ctx.set_fp_is_f32(rd, true);
           } else if (esize == 64u) {
             tb->put_reg_d(rd); tb->put_str(" = __hex_u64_to_f64(__el); }\n");
+            ctx.set_fp_is_f32(rd, false);
           } else {
             tb->put_str("}\n");
             emit_sync_q_to_d(tb, ctx, rd);
@@ -4974,6 +5038,7 @@ static void process_insn(
       tb->put_str(" = (uint128)__vs; ");
       tb->put_reg_d(rd);
       tb->put_str(" = __hex_u64_to_f64(__vs); }\n");
+      ctx.set_fp_is_f32(rd, false);
     }
     return;
   }
@@ -5289,6 +5354,19 @@ static void process_insn(
         const uint32_t rd = w & 31u;
         const uint64_t emask = (esize == 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << esize) - 1ULL);
         if (!emit) {
+          if (esize == 32u || esize == 64u) {
+            const int fw = (esize == 32u) ? 1 : 2;
+            if (src_idx == 0u && (((ctx.fp_written | ctx.q_written) & (1u << rn)) == 0u)) {
+              ctx.mark_fp_read(rn, fw);
+              if (esize == 32u) ctx.fp_single_mask |= (1u << rn);
+              else ctx.fp_double_mask |= (1u << rn);
+            }
+            if (dst_idx > 0u && (((ctx.fp_written | ctx.q_written) & (1u << rd)) == 0u)) {
+              ctx.mark_fp_read(rd, fw);
+              if (esize == 32u) ctx.fp_single_mask |= (1u << rd);
+              else ctx.fp_double_mask |= (1u << rd);
+            }
+          }
           ctx.mark_q(rn);
           ctx.mark_q(rd);
           ctx.fp_written |= (1u << rd);
@@ -5427,6 +5505,11 @@ static void process_insn(
           const int fw = is_double ? 2 : 1;
           ctx.mark_fp_read(rn, fw);
           if (opc4 != 9u) ctx.mark_fp_read(rd, fw);
+          if (idx == 0u && (((ctx.fp_written | ctx.q_written) & (1u << rm)) == 0u)) {
+            ctx.mark_fp_read(rm, fw);
+            if (is_double) ctx.fp_double_mask |= (1u << rm);
+            else ctx.fp_single_mask |= (1u << rm);
+          }
           ctx.mark_fp_write(rd);
           ctx.mark_q(rm);
           ctx.uses_fp_bitcast = true;
@@ -5462,6 +5545,11 @@ static void process_insn(
       } else {
         const uint32_t lanes = (is_128 ? 128u : 64u) / esize;
         if (!emit) {
+          if (idx == 0u && (((ctx.fp_written | ctx.q_written) & (1u << rm)) == 0u)) {
+            ctx.mark_fp_read(rm, is_double ? 2 : 1);
+            if (is_double) ctx.fp_double_mask |= (1u << rm);
+            else ctx.fp_single_mask |= (1u << rm);
+          }
           ctx.mark_q(rn);
           ctx.mark_q(rm);
           ctx.mark_q(rd);
@@ -10161,7 +10249,12 @@ static void analyze_sp_promotion(
         else if (opc == 1u && is_load && mode != 0u) { scale = 4u; bits = 32u; }
         else valid = false;
       }
-      if (!valid || bits > 64u) { unpromoted_sp_access = true; continue; }
+      const uint32_t rt = w & 31u;
+      const uint32_t rt2 = (w >> 10u) & 31u;
+      if (!valid || bits > 64u || (is_fp && (((ctx.q_used & (1u << rt)) != 0u) || ((ctx.q_used & (1u << rt2)) != 0u)))) {
+        unpromoted_sp_access = true;
+        continue;
+      }
       const int64_t disp = imm7 * static_cast<int64_t>(scale);
       const int64_t base = sp_off[i] + ((mode == 3u) ? disp : 0LL);
       const int64_t eff0 = (mode == 0u || mode == 2u) ? disp : 0LL;
@@ -11122,6 +11215,8 @@ HexStatus try_emit_arm64_general(
   const size_t work_entry_mark = work_arena.used();
   uint8_t* is_label = work_arena.alloc<uint8_t>(word_count);
   uint8_t* has_back_edge = work_arena.alloc<uint8_t>(word_count);
+  uint32_t* min_pred_idx = work_arena.alloc<uint32_t>(word_count);
+  uint32_t* max_pred_idx = work_arena.alloc<uint32_t>(word_count);
   AnalysisCtx* ctx_ptr = work_arena.alloc<AnalysisCtx>(1u);
   uint32_t text_cap = (word_count <= 512u) ? kMaxTextCap : ((word_count <= 2048u) ? 393216u : 786432u);
   if (word_count > 2048u) {
@@ -11133,10 +11228,15 @@ HexStatus try_emit_arm64_general(
   const uint32_t lm_cap = (word_count <= 2048u) ? 4096u : kMaxLineMapCap;
   char* text_mem = emit_arena.alloc<char>(text_cap);
   HexLineMapEntry* lm_mem = emit_arena.alloc<HexLineMapEntry>(lm_cap);
-  if (!is_label || !has_back_edge || !ctx_ptr || !text_mem || !lm_mem) {
+  if (!is_label || !has_back_edge || !min_pred_idx || !max_pred_idx || !ctx_ptr || !text_mem || !lm_mem) {
     return HEX_ERR_OOM;
   }
-  for (uint32_t i = 0u; i < word_count; ++i) { is_label[i] = 0u; has_back_edge[i] = 0u; }
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    is_label[i] = 0u;
+    has_back_edge[i] = 0u;
+    min_pred_idx[i] = 0xFFFFFFFFu;
+    max_pred_idx[i] = 0u;
+  }
   __builtin_memset(ctx_ptr, 0, sizeof(AnalysisCtx));
   AnalysisCtx& ctx = *ctx_ptr;
   text_mem[0] = '\0';
@@ -11162,6 +11262,8 @@ HexStatus try_emit_arm64_general(
       if (is_internal_target(target, base_addr, word_count, &tidx)) {
         is_label[tidx] = 1u;
         if (tidx <= i) has_back_edge[tidx] = 1u;
+        if (i < min_pred_idx[tidx]) min_pred_idx[tidx] = i;
+        if (i > max_pred_idx[tidx]) max_pred_idx[tidx] = i;
       }
     }
   }
@@ -11171,6 +11273,21 @@ HexStatus try_emit_arm64_general(
   if (!jts) return HEX_ERR_OOM;
   const uint32_t jt_count =
       scan_arm64_jumptables(words, word_count, base_addr, is_label, has_back_edge, work_arena, jts, kMaxJumpTables);
+  for (uint32_t j = 0u; j < jt_count; ++j) {
+    const uint32_t bi = jts[j].br_idx;
+    uint32_t tidx = 0u;
+    for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+      if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) {
+        if (bi < min_pred_idx[tidx]) min_pred_idx[tidx] = bi;
+        if (bi > max_pred_idx[tidx]) max_pred_idx[tidx] = bi;
+      }
+    }
+    if (jts[j].has_default_target &&
+        is_internal_target(jts[j].default_target, base_addr, word_count, &tidx)) {
+      if (bi < min_pred_idx[tidx]) min_pred_idx[tidx] = bi;
+      if (bi > max_pred_idx[tidx]) max_pred_idx[tidx] = bi;
+    }
+  }
   ctx.jts = jts;
   ctx.jt_count = jt_count;
 
@@ -11190,11 +11307,17 @@ HexStatus try_emit_arm64_general(
       const uint32_t pw = (i > 0u) ? words[i - 1u] : 0u;
       const bool after_term = (i > 0u) && (((pw & 0xFFFFFC1Fu) == 0xD65F0000u) || pw == 0xD65F0BFFu || pw == 0xD65F0FFFu || ((pw & 0xFC000000u) == 0x14000000u));
       for (uint32_t r = 0u; r < 31u; ++r) {
-        if (after_term && !has_back_edge[i] && ctx.saved_adrp_valid[r]) {
+        const bool can_restore = after_term && !has_back_edge[i] &&
+            min_pred_idx[i] != 0xFFFFFFFFu &&
+            ctx.saved_adrp_valid[r] &&
+            ctx.adrp_def_idx[r] < min_pred_idx[i] &&
+            (!ctx.adrp_consumed[r] || ctx.adrp_consume_idx[r] > max_pred_idx[i]);
+        if (can_restore) {
           ctx.adrp_valid[r] = true;
           ctx.adrp_page[r] = ctx.saved_adrp_page[r];
           ctx.adrp_consumed[r] = false;
-        } else if (r < 19u || r > 28u) {
+        } else if (r < 19u || r > 28u ||
+                   (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i])) {
           ctx.adrp_valid[r] = false;
         }
       }
@@ -11382,7 +11505,7 @@ HexStatus try_emit_arm64_general(
           b_use_g[b] = bctx.gpr_read_before_write & 0xFFu;
           b_def_g[b] = bctx.gpr_written & 0xFFu;
           b_use_f[b] = bctx.fp_read_before_write & 0xFFu;
-          b_def_f[b] = bctx.fp_written & 0xFFu;
+          b_def_f[b] = (bctx.fp_written | bctx.q_written) & 0xFFu;
           const uint32_t lw = words[last_i];
           const uint64_t lpc = base_addr + static_cast<uint64_t>(last_i) * 4ULL;
           const bool lw_is_trap = ((lw & 0xFFE0001Fu) == 0xD4200000u) ||
@@ -12182,6 +12305,11 @@ HexStatus try_emit_arm64_general(
   ctx.norm_len = norm_len;
   ctx.int_param_count = int_param_count;
   ctx.fp_param_count = fp_param_count;
+  if ((live_in_fp0 & ctx.q_used) != 0u) {
+    ctx.uses_fp_bitcast = true;
+    ctx.uses_uint32 = true;
+    ctx.uses_uint64_t = true;
+  }
 
   // Finalize live argument counts for BLR and indirect tail-call BR instructions.
   if (call_argc && raw_arg_mask && pre_call_flag) {
@@ -12290,6 +12418,17 @@ HexStatus try_emit_arm64_general(
     }
   }
 
+  // Snapshot single-precision FP parameter mask on stack for signature, q0..q7 seeding, and fp_reg_is_f32.
+  uint32_t orig_fp_param_single_mask = 0u;
+  for (uint32_t r = 0u; r < fp_param_count && r < 8u; ++r) {
+    const bool has_p_info = (((ctx.fp_param_single_mask | ctx.fp_param_double_mask) & (1u << r)) != 0u);
+    const bool is_s = has_p_info
+        ? (((ctx.fp_param_single_mask & (1u << r)) != 0u) && ((ctx.fp_param_double_mask & (1u << r)) == 0u))
+        : (((ctx.fp_single_mask & (1u << r)) != 0u) && ((ctx.fp_double_mask & (1u << r)) == 0u));
+    if (is_s) orig_fp_param_single_mask |= (1u << r);
+  }
+  const uint32_t orig_live_in_fp0 = live_in_fp0;
+
   // Function signature.
   tb.record_line(base_addr);
   if (ctx.returns_float) tb.put_str("float ");
@@ -12311,10 +12450,7 @@ HexStatus try_emit_arm64_general(
     }
     for (uint32_t r = 0u; r < fp_param_count; ++r) {
       if (!first) tb.put_str(", ");
-      const bool has_p_info = (((ctx.fp_param_single_mask | ctx.fp_param_double_mask) & (1u << r)) != 0u);
-      const bool is_s = has_p_info
-          ? (((ctx.fp_param_single_mask & (1u << r)) != 0u) && ((ctx.fp_param_double_mask & (1u << r)) == 0u))
-          : (((ctx.fp_single_mask & (1u << r)) != 0u) && ((ctx.fp_double_mask & (1u << r)) == 0u));
+      const bool is_s = ((orig_fp_param_single_mask & (1u << r)) != 0u);
       tb.put_str(is_s ? "float fa" : "double fa");
       tb.put_u64_dec(r + 1u);
       first = false;
@@ -12543,7 +12679,19 @@ HexStatus try_emit_arm64_general(
       if ((q_mask & (1u << r)) != 0u) {
         dst.put_str("    uint128 q");
         dst.put_u64_dec(r);
-        dst.put_str(" = 0;\n");
+        if (r < fp_param_count && ((orig_live_in_fp0 & (1u << r)) != 0u)) {
+          if ((orig_fp_param_single_mask & (1u << r)) != 0u) {
+            dst.put_str(" = (uint128)__hex_f32_to_u32(fa");
+            dst.put_u64_dec(r + 1u);
+            dst.put_str(");\n");
+          } else {
+            dst.put_str(" = (uint128)__hex_f64_to_u64(fa");
+            dst.put_u64_dec(r + 1u);
+            dst.put_str(");\n");
+          }
+        } else {
+          dst.put_str(" = 0;\n");
+        }
       }
     }
   };
@@ -12554,7 +12702,8 @@ HexStatus try_emit_arm64_general(
   // Pass 2: Emit C body statements.
   const uint32_t body_start_off = tb.len;
   const uint32_t body_start_line = tb.line_no;
-  for (uint32_t r = 0u; r < 31u; ++r) { ctx.adrp_valid[r] = false; ctx.saved_adrp_valid[r] = false; ctx.adrp_consumed[r] = false; }
+  for (uint32_t r = 0u; r < 31u; ++r) { ctx.adrp_valid[r] = false; ctx.saved_adrp_valid[r] = false; ctx.adrp_consumed[r] = false; ctx.adrp_def_idx[r] = 0u; ctx.adrp_consume_idx[r] = 0u; }
+  ctx.fp_reg_is_f32 = orig_fp_param_single_mask;
   cmp = ctx.uses_nzcv ? make_nzcv_cmp(false) : CmpState{};
   CmpState pending_cmp{};
   CmpState ccmp_outer_storage[8];
@@ -12570,11 +12719,17 @@ HexStatus try_emit_arm64_general(
       const uint32_t pw = (i > 0u) ? words[i - 1u] : 0u;
       const bool after_term = (i > 0u) && (((pw & 0xFFFFFC1Fu) == 0xD65F0000u) || pw == 0xD65F0BFFu || pw == 0xD65F0FFFu || ((pw & 0xFC000000u) == 0x14000000u));
       for (uint32_t r = 0u; r < 31u; ++r) {
-        if (after_term && !has_back_edge[i] && ctx.saved_adrp_valid[r]) {
+        const bool can_restore = after_term && !has_back_edge[i] &&
+            min_pred_idx[i] != 0xFFFFFFFFu &&
+            ctx.saved_adrp_valid[r] &&
+            ctx.adrp_def_idx[r] < min_pred_idx[i] &&
+            (!ctx.adrp_consumed[r] || ctx.adrp_consume_idx[r] > max_pred_idx[i]);
+        if (can_restore) {
           ctx.adrp_valid[r] = true;
           ctx.adrp_page[r] = ctx.saved_adrp_page[r];
           ctx.adrp_consumed[r] = false;
-        } else if (r < 19u || r > 28u) {
+        } else if (r < 19u || r > 28u ||
+                   (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i])) {
           ctx.adrp_valid[r] = false;
         }
       }

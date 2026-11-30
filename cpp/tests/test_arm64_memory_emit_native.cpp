@@ -271,6 +271,37 @@ static void test_wave9_review_regressions() {
     assert(text == nullptr && len == 0u && lm == nullptr && lm_cnt == 0u);
   }
 
+  // R3b: LDR -> ADD -> non-SP STR -> RET returning pre-store load (thread_xadd pattern) rejected
+  {
+    const uint32_t xadd_seq[5] = {
+        0xaa0003e2u,  // mov x2, x0
+        0xb9400000u,  // ldr w0, [x0]
+        0x0b010001u,  // add w1, w0, w1
+        0xb9000041u,  // str w1, [x2]
+        0xd65f03c0u,  // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_memory(
+               xadd_seq, 5, 0x1000, "thread_xadd", 11, HEX_EMIT_FLAG_NONE,
+               arena, &text, &len, &lm, &lm_cnt) == HEX_ERR_UNSUPPORTED);
+    assert(arena.used() == before_used);
+    assert(text == nullptr && len == 0u && lm == nullptr && lm_cnt == 0u);
+  }
+
+  // R3c: Compound expression containing Load (`ldr w3, [x0]; add w0, w3, #1; str w1, [x2]; ret`) rejected
+  {
+    const uint32_t compound_seq[4] = {
+        0xb9400003u,  // ldr w3, [x0]
+        0x11000460u,  // add w0, w3, #1
+        0xb9000041u,  // str w1, [x2]
+        0xd65f03c0u,  // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_memory(
+               compound_seq, 4, 0x1000, "compound_load_ret", 17, HEX_EMIT_FLAG_NONE,
+               arena, &text, &len, &lm, &lm_cnt) == HEX_ERR_UNSUPPORTED);
+    assert(arena.used() == before_used);
+    assert(text == nullptr && len == 0u && lm == nullptr && lm_cnt == 0u);
+  }
+
   // R4: OOM complete arena.used() rollback + output pointer zero-clear
   {
     std::vector<uint8_t> tiny(128);

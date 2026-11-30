@@ -2526,6 +2526,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   let needUint8 = false;
   let changed = false;
   let hasUnprovenCallArgs = false;
+  let rewroteD0Call = false;
   const elfInfoShared = parseElf64SectionsAndSyms(fileBytes);
   const binaryCtx = { fileBytes, elfInfo: elfInfoShared, sections, readBytes };
 
@@ -2613,6 +2614,9 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           out = out.replaceAll(retCall, `${spec.call}; ${voidTailRet}`);
           out = out.replaceAll(bareCall, `${spec.call};`);
         } else if (spec.ret === 'd0') {
+          if (out.includes(assignCall) || out.includes(retCall) || out.includes(bareCall)) {
+            rewroteD0Call = true;
+          }
           out = out.replaceAll(assignCall, `d0 = ${spec.call};`);
           out = out.replaceAll(retCall, outerIsVoid ? `${spec.call}; return;` : `return ${spec.call};`);
           out = out.replaceAll(bareCall, `d0 = ${spec.call};`);
@@ -2793,7 +2797,11 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       if (!helperInfo) continue;
       changed = true;
       const outerIsVoid = /^void\s+[A-Za-z_][A-Za-z0-9_]*\(/m.test(out);
-      out = rewriteHelperCalls(out, outerIsVoid ? 'void' : 'nonvoid', helperInfo).code;
+      const rwOuterHelper = rewriteHelperCalls(out, outerIsVoid ? 'void' : 'nonvoid', helperInfo);
+      out = rwOuterHelper.code;
+      if (rwOuterHelper.matched && (helperInfo.hRet === 'double' || helperInfo.hRet === 'float')) {
+        rewroteD0Call = true;
+      }
       // If helper expects more integer parameters than the outer function declared AND the outer
       // function actually forwards an unassigned x{k} register into sub_${hex} (tail-call forwarding),
       // widen the outer signature only up to the highest genuinely forwarded parameter.
@@ -2968,6 +2976,51 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
   }
 
+  // 1d. Propagate double return type when a rewritten ret:'d0' call is the sole return producer
+  if (rewroteD0Call) {
+    const d0SigM = out.match(/^(uint64|int)(\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)(?:\s*\/\/[^\n]*)?\n\{)/m);
+    if (d0SigM) {
+      const bodyStart = d0SigM.index + d0SigM[0].length;
+      const body = out.slice(bodyStart);
+      const bodyLines = body.split('\n');
+      const isX0DeclLine = (line) => /^\s*(?:uint64|int64_t|uint32_t|int32_t|int|uintptr_t)\s+x0\b/.test(line);
+      const isX0AssignLine = (line) => !isX0DeclLine(line) && /(?:^|[{;])\s*x0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(line);
+      const isD0AssignLine = (line) => !/^\s*(?:double|float)\s+d0\b/.test(line) && /(?:^|[{;])\s*d0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(line);
+      const returnX0Re = /\breturn\s+(?:\((?:int32_t|int|uint64)\)\s*)?x0\s*;/;
+      const returnLines = [];
+      for (let li = 0; li < bodyLines.length; li += 1) {
+        if (/\breturn\b/.test(bodyLines[li])) returnLines.push(li);
+      }
+      const x0NeverAssigned = !bodyLines.some(isX0AssignLine);
+      const hasReturnX0 = returnLines.some((li) => returnX0Re.test(bodyLines[li]));
+      const allReturnsCompatible = returnLines.length > 0 && returnLines.every((li) => {
+        const line = bodyLines[li];
+        if (returnX0Re.test(line)) {
+          if (x0NeverAssigned) return true;
+          // Check statements before `return ... x0;` on the same line first
+          const beforeRet = line.slice(0, line.search(/\breturn\b/));
+          if (/(?:^|[{;])\s*x0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(beforeRet)) return false;
+          if (/(?:^|[{;])\s*d0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(beforeRet)) return true;
+          for (let j = li - 1; j >= 0; j -= 1) {
+            if (isX0AssignLine(bodyLines[j])) return false;
+            if (isD0AssignLine(bodyLines[j])) return true;
+          }
+          return false;
+        }
+        // Allow tail-call `return <d0_fn>(...);` or `return d0;`
+        return /\breturn\s+(?:d0|[A-Za-z_][A-Za-z0-9_]*\s*\(|\(double\))/.test(line);
+      });
+      if (allReturnsCompatible) {
+        const newBody = hasReturnX0
+          ? body.replace(/\breturn\s+(?:\((?:int32_t|int|uint64)\)\s*)?x0\s*;/g, 'return d0;')
+          : body;
+        out = `${out.slice(0, d0SigM.index)}double${d0SigM[2]}${newBody}`;
+        extraRegs.add('d0');
+        changed = true;
+      }
+    }
+  }
+
   // 2. Resolve .text function-pointer globals and materialize .rodata / __const / .data globals from binary bytes
   if ((readBytes || fileBytes || typeof symbolFor === 'function') && out.includes('global_')) {
     const isCodeSectionAddr = (addr) => {
@@ -3005,7 +3058,55 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     for (let r = 0; r < 32; r += 1) fpUsedNames.add(`d${r}`);
     for (let r = 1; r <= 8; r += 1) fpUsedNames.add(`a${r}`);
     if (outerNameForFp) fpUsedNames.add(outerNameForFp);
+    const isReadOnlyDataSectionAddr = (addr) => {
+      if (elfInfoShared) {
+        for (const sec of elfInfoShared.secs) {
+          if (sec.size > 0n && sec.addr > 0n && addr >= sec.addr && addr < sec.addr + sec.size) {
+            return sec.type !== 8
+              && (sec.flags & 0x1n) === 0n
+              && (sec.flags & 0x4n) === 0n
+              && sec.name !== '.bss'
+              && sec.name !== '.data';
+          }
+        }
+        return false;
+      }
+      if (Array.isArray(sections)) {
+        for (const sec of sections) {
+          if (!sec) continue;
+          let start, size;
+          try {
+            start = BigInt(sec.address ?? sec.vmAddr ?? sec.addr ?? 0);
+            size = BigInt(sec.size ?? 0);
+          } catch { continue; }
+          if (size > 0n && addr >= start && addr < start + size) {
+            const sname = String(sec.name ?? sec.sectname ?? '');
+            if (sec.writable === true || sec.isWritable === true) return false;
+            if (sec.executable === true || sec.isCode === true) return false;
+            if (sec.nobits || sec.type === 'SHT_NOBITS' || sname === '.bss') return false;
+            if (typeof sec.permissions === 'string' && sec.permissions.includes('w')) return false;
+            return sname === '.rodata'
+              || sname.startsWith('.rodata.')
+              || sname === '.rdata'
+              || sname === '__cstring'
+              || sname === '__TEXT,__cstring'
+              || sname === '__const'
+              || sname === '__TEXT,__const';
+          }
+        }
+      }
+      return false;
+    };
+    const isGlobalWrittenInCode = (code, hex) => (
+      new RegExp(`\\bglobal_${hex}\\s*(?:\\[[^\\]]*\\])?\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)`).test(code)
+      || new RegExp(`\\bglobal_${hex}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*global_${hex}\\b`).test(code)
+      || new RegExp(`\\*[^;\\n]*&\\s*global_${hex}\\b[^;\\n]*=(?!=)`).test(code)
+    );
+    const isGlobalMultiByteNumericDerefInCode = (code, hex) => (
+      new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)
+    );
     const resolvedFuncPtrGlobals = [];
+    const resolvedRoStringGlobals = [];
 
     out = out.replace(/^static (?:_Alignas\(\d+\) )?uint64 __hex_global_([0-9A-Fa-f]+)_buf\[512\] = \{0\};$/gm, (full, hex) => {
       const gAddr = BigInt(`0x${hex}`);
@@ -3078,6 +3179,18 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           return `static const char *__hex_global_${hex}_buf[${ptrStrings.length}] = { ${items} };`;
         }
       }
+      if (
+        isReadOnlyDataSectionAddr(gAddr)
+        && !isGlobalWrittenInCode(out, hex)
+        && !isGlobalMultiByteNumericDerefInCode(out, hex)
+      ) {
+        const escapedStr = formatCStringBytes(bytes, 0, bytes.length, true);
+        if (escapedStr !== null && escapedStr.length >= 1) {
+          changed = true;
+          resolvedRoStringGlobals.push({ hex, escapedStr });
+          return '';
+        }
+      }
       changed = true;
       needUint8 = true;
       const hexParts = new Array(bytes.length);
@@ -3114,7 +3227,13 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       out = out.replace(new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)\\n?`, 'gm'), '');
       out = out.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), targetFnIdent);
     }
-    if (resolvedFuncPtrGlobals.length > 0) {
+    for (const { hex, escapedStr } of resolvedRoStringGlobals) {
+      out = out.replace(
+        new RegExp(`(?:^|\\n)\\n?#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
+        (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+      );
+    }
+    if (resolvedFuncPtrGlobals.length > 0 || resolvedRoStringGlobals.length > 0) {
       out = out.replace(/\n{3,}/g, '\n\n');
     }
   }
