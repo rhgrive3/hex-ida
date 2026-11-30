@@ -2301,3 +2301,15 @@ test('W6-L8: pre-call argument snapshot prev = *p across *p = prev + 1 keeps old
   assert.doesNotMatch(out, /consume\(\s*\*p\s*,\s*\*p\s*\)/);
   assert.match(out, /consume\(\s*(?:prev|v\d+)\s*,\s*\*p\s*\)/);
 });
+
+test('W6-R1: dropRedundantParens preserves parens in (T)((U *)buf)[idx] so [] binds to cast pointer, not buf', () => {
+  const src = `unsigned char w6_cast_subscript(unsigned int a1)
+{
+    unsigned int stack_buf[24] = {0};
+    stack_buf[0] = a1;
+    return (unsigned char)((unsigned char *)stack_buf)[55];
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /\(unsigned __int8 \*\)stack_buf\[55\]/);
+  assert.match(out, /\(\(unsigned __int8 \*\)stack_buf\)\[55\]|\*\(_BYTE \*\)/);
+});

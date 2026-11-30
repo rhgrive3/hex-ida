@@ -324,7 +324,7 @@ function dropRedundantParens(code) {
         return open >= 0 && isTypeName(before.slice(open + 1, -1)) && matchParen(before, open) === before.length - 1;
       })();
       // `(T)((U)e)` -> `(T)(U)e`: a cast operand may itself be any unary expression
-      if (castPrev && isUnaryExpr(inner) && !/^[-+]/.test(inner)) {
+      if (castPrev && isUnaryExpr(inner) && !/^[-+]/.test(inner) && !/^(?:[([.]|->|\+\+|--)/.test(afterText)) {
         s = s.slice(0, i) + inner + s.slice(close + 1);
         changed = true;
         break;
