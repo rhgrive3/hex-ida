@@ -822,8 +822,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rows.length = 0;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       const activePrelude = preludeLength(activeLines);
+      const renderEpoch = action;
       let commentInserted = false;
-      for (let index = 0; index < activeLines.length; index++) {
+      const INITIAL_SYNC_LINES = 160;
+      const CHUNK_LINES = 240;
+      const renderChunk = (startIdx, endIdx) => {
+        const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
+          ? document.createDocumentFragment()
+          : null;
+        const container = frag || code;
+        for (let index = startIdx; index < endIdx; index++) {
         const line = activeLines[index];
         const origIdx = Number.isInteger(line._origIdx) ? line._origIdx : index;
         const content = line.kind === 'blank' ? '' : '    '.repeat(Math.max(0, line.indent || 0)) + line.text;
@@ -833,7 +841,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (isSig) {
           rowClasses.push('is-sig');
           if (fnComment && !commentInserted) {
-            code.append(makeCommentRow());
+            container.append(makeCommentRow());
             commentInserted = true;
           }
         }
@@ -893,7 +901,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
           }
           rows[origIdx] = row;
         }
-        code.append(row);
+        container.append(row);
+      }
+        if (frag) code.append(frag);
+      };
+      const firstEnd = Math.min(activeLines.length, INITIAL_SYNC_LINES);
+      renderChunk(0, firstEnd);
+      if (firstEnd < activeLines.length) {
+        let nextIdx = firstEnd;
+        const pump = () => {
+          if (action !== renderEpoch || options.signal?.aborted) return;
+          const batchEnd = Math.min(activeLines.length, nextIdx + CHUNK_LINES);
+          renderChunk(nextIdx, batchEnd);
+          nextIdx = batchEnd;
+          if (nextIdx < activeLines.length) setTimeout(pump, 0);
+        };
+        setTimeout(pump, 0);
       }
       if (fnComment && !commentInserted) {
         code.prepend(makeCommentRow());

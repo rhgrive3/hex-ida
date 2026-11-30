@@ -1273,6 +1273,12 @@ export class App {
     if(!sym || sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)return sym;
     if(this.functionsBusy && this.functionsBusyEpoch===epoch)return this.functionsBusy;
     const targets=this.programRegions();
+    const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
+    if ((sym.functionCount || 0) >= 5000 && totalExecBytes > 16n * 1024n * 1024n) {
+      sym.functionDiscovery = { complete: true, attempted: false, skippedLargeExactSeeds: true, regions: [], reasons: [], capped: false };
+      sym.functionStartsComplete = true;
+      return sym;
+    }
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
@@ -3490,6 +3496,7 @@ export class App {
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
+          execRanges:this.executableRegions(),
         });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
         if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return null;

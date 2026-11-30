@@ -754,15 +754,15 @@ export async function runGlibcStructuralMatcher(app, { hubDir = DEFAULT_HEXSIG_H
             // never through ubiquitous hubs like free/malloc/memcpy/abort (eliminates libgcc FPs).
             let hasRareEdge = false;
             for (const nc of namedCallees) {
-              if (dbCalleeSet.has(nc) && (db.byCallee.get(nc)?.length ?? 99) <= 6) { hasRareEdge = true; break; }
+              if (dbCalleeSet.has(nc) && (db.byCallee.get(nc)?.length ?? 99) <= 10) { hasRareEdge = true; break; }
             }
             if (!hasRareEdge) {
               for (const nCaller of namedCallers) {
-                if (db.byCaller.get(nCaller)?.has(candName) && (db.byCaller.get(nCaller)?.size ?? 99) <= 6) { hasRareEdge = true; break; }
+                if (db.byCaller.get(nCaller)?.has(candName) && (db.byCaller.get(nCaller)?.size ?? 99) <= 10) { hasRareEdge = true; break; }
               }
             }
-            if (!hasRareEdge || opCos < 0.96 || sizeSim < 0.78) continue;
-          } else if (opCos < 0.91 || sizeSim < 0.55) {
+            if (!hasRareEdge || opCos < 0.95 || sizeSim < 0.74) continue;
+          } else if (opCos < 0.90 || sizeSim < 0.50) {
             continue;
           }
 
