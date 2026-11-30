@@ -8,15 +8,18 @@
  * Responsibilities:
  *  1. Remove unused local declarations (uninitialized or pure literal-constant
  *     initialized scalars/pointers; never arrays, side-effecting initializers,
- *     static/extern/volatile, or function pointers).
- *  2. Group homogeneous simple declarations of the same type (and identical
+ *     static/extern/volatile, or function pointers) in O(N) time.
+ *  2. Hoist uninitialized top-level declarations to the function header and
+ *     (when enabled) safely fold leading single-variable assignments
+ *     (`type v; ... v = expr;` -> `type v = expr;`) in exact execution order.
+ *  3. Group homogeneous simple declarations of the same type (and identical
  *     trailing comment, or no comment) up to `maxVarsPerLine` (default 4),
  *     strictly preserving C pointer declarator syntax (`int *p, *q;`).
- *  3. Hoist uninitialized top-level declarations to the function header,
- *     place exactly one blank line between declarations and executable body,
- *     normalize blank lines (collapse multiples, trim after `{` / before `}`),
- *     vertically align trailing comments in the declaration block, and remove
- *     redundant standalone empty `;` statements without breaking loops/labels.
+ *  4. Safely elide single-statement braces (including safe nested single
+ *     control statements while strictly preventing dangling `else`), place
+ *     exactly one blank line between declarations and executable body,
+ *     normalize blank lines, vertically align trailing comments in the
+ *     declaration block, and remove redundant standalone empty `;` statements.
  */
 
 const KEYWORDS = new Set([
@@ -48,7 +51,14 @@ const INLINE_ASM_RE = /\b(?:__asm__|__asm|asm)\b/;
 const LABEL_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*|case\b[^:]*|default)\s*:$/;
 const BRACELESS_CTRL_RE = /^(?:(?:\}\s*)?(?:else\s+if|if|while|for|switch)\s*\(.*\)|(?:\}\s*)?else|do)$/;
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const WORD_RE = /[0-9A-Za-z_]+/g;
+const DECL_TOKEN_RE = /struct\s+[A-Za-z_][A-Za-z0-9_]*|union\s+[A-Za-z_][A-Za-z0-9_]*|enum\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|\*+|[^A-Za-z0-9_\s*]+/g;
 const PURE_LITERAL_RE = /^(?:[+-]?\s*(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)(?:[uUlLfF]{0,3})?|NULL|nullptr|true|false)$/;
+const SIMPLE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*);\s*$/;
+const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]])&\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+const GOTO_RE = /\bgoto\b/;
+const CALL_RE = /[A-Za-z_][A-Za-z0-9_]*\s*\(/;
+const SIDE_EFFECT_OR_DEREF_RE = /\+\+|--|->|\[|\*/;
 
 const cloneRec = (r) => ({
   ...r,
@@ -84,23 +94,49 @@ function normSpaces(s) {
   return s.trim().replace(/\s+/g, ' ');
 }
 
+function codeContainsIdent(code, name) {
+  WORD_RE.lastIndex = 0;
+  let m;
+  while ((m = WORD_RE.exec(code)) !== null) {
+    if (m[0] === name) return true;
+  }
+  return false;
+}
+
 /**
  * Parses a top-level local variable declaration statement.
  * Returns null if the line is not a recognized local declaration.
  */
 function parseLocalDecl(rec) {
-  if (rec.blank) return null;
+  if (!rec || rec.blank) return null;
   const code = rec.code.trim();
-  if (!code.endsWith(';') || code === ';') return null;
+  if (code.length < 3 || code.charCodeAt(code.length - 1) !== 59) return null;
+  const lead = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s+([A-Za-z_*])|(\*))/.exec(code);
+  if (!lead) return null;
+  const firstWord = lead[1];
+  if (KEYWORDS.has(firstWord)) return null;
+  if (
+    !KNOWN_TYPES.has(firstWord) &&
+    !TYPE_SPEC_MODIFIERS.has(firstWord) &&
+    firstWord !== 'struct' && firstWord !== 'union' && firstWord !== 'enum'
+  ) {
+    const nextCh = lead[2] || lead[3];
+    if (nextCh === '*' && rec.kind !== 'decl') return null;
+  }
   if (/[{}]/.test(code) && !/=\s*\{[^;]*\};$/.test(code)) return null;
-  const firstWord = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(code)?.[1];
-  if (!firstWord || KEYWORDS.has(firstWord)) return null;
 
   const withoutSemi = code.slice(0, -1).trim();
 
-  // Tokenize leading type-specifier sequence
-  const tokens = withoutSemi.match(/struct\s+[A-Za-z_][A-Za-z0-9_]*|union\s+[A-Za-z_][A-Za-z0-9_]*|enum\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|\*+|[^A-Za-z0-9_\s*]+/g);
-  if (!tokens || tokens.length < 2) return null;
+  // Tokenize leading type-specifier sequence while tracking exact character end offsets
+  const tokens = [];
+  const ends = [];
+  DECL_TOKEN_RE.lastIndex = 0;
+  let tm;
+  while ((tm = DECL_TOKEN_RE.exec(withoutSemi)) !== null) {
+    tokens.push(tm[0]);
+    ends.push(tm.index + tm[0].length);
+  }
+  if (tokens.length < 2) return null;
 
   let idx = 0;
   const specTokens = [];
@@ -145,15 +181,7 @@ function parseLocalDecl(rec) {
     return null;
   }
 
-  // Reconstruct exact offset in `withoutSemi` after specTokens
-  let pos = 0;
-  for (let i = 0; i < idx; i++) {
-    const t = tokens[i];
-    const re = new RegExp(t.replace(/\s+/g, '\\s+'));
-    const m = re.exec(withoutSemi.slice(pos));
-    if (!m) return null;
-    pos += m.index + m[0].length;
-  }
+  const pos = ends[idx - 1];
   const rest = withoutSemi.slice(pos).trim();
   if (!rest) return null;
 
@@ -227,11 +255,6 @@ function formatDecl(baseType, declarators) {
     return d.init !== null ? `${core} = ${d.init}` : core;
   });
   return `${baseType} ${items.join(', ')};`;
-}
-
-function containsIdent(code, name) {
-  const re = new RegExp(`(?<![0-9A-Za-z_])${name}(?![0-9A-Za-z_])`);
-  return re.test(code);
 }
 
 function countBraces(code) {
@@ -323,6 +346,8 @@ function recordsEqual(a, b) {
  * @param {object} [options]
  * @param {number} [options.maxVarsPerLine=4] - Maximum variables grouped per declaration line.
  * @param {number} [options.bodyIndent] - Expected indentation level of top-level body lines.
+ * @param {boolean} [options.elideBraces=false] - Whether to elide safe single-statement braces.
+ * @param {boolean} [options.foldDeclInit] - Whether to fold leading `type v; ... v = expr;` into `type v = expr;` (defaults to `Boolean(options.elideBraces)`).
  * @returns {Array<object>|null} New record list if modified, or `null` if unchanged / unsupported.
  */
 export function polishLayout(recs, options = {}) {
@@ -340,18 +365,26 @@ export function polishLayout(recs, options = {}) {
   const maxVarsPerLine = Number.isInteger(options.maxVarsPerLine) && options.maxVarsPerLine >= 1
     ? options.maxVarsPerLine
     : 4;
+  const doFoldDeclInit = options?.foldDeclInit !== undefined
+    ? Boolean(options.foldDeclInit)
+    : Boolean(options?.elideBraces);
 
   let body = cloned.slice(openIdx + 1, closeIdx);
 
   // 1. Remove redundant standalone empty `;` statements in body
   body = removeRedundantEmptyStatements(body);
 
-  // 2. Parse top-level declarations and remove unused simple local declarations
+  // 2. Parse top-level declarations and remove unused simple local declarations (O(N))
   body = removeUnusedDeclarations(body, bodyIndent);
 
   // 3. Hoist uninitialized top-level declarations to the top declaration block
   //    and split body into [topDecls, execBody]
-  const { topDecls, execBody } = partitionAndHoistDecls(body, bodyIndent);
+  let { topDecls, execBody } = partitionAndHoistDecls(body, bodyIndent);
+
+  // 3b. Safely fold leading single-variable assignments into their declarations
+  if (doFoldDeclInit && topDecls.length && execBody.length) {
+    ({ topDecls, execBody } = foldLeadingDeclInits(topDecls, execBody, bodyIndent, cloned[sigIdx]));
+  }
 
   // 4. Safely group homogeneous declarations (same type, pointer depth, and comment)
   const groupedDecls = groupDeclarations(topDecls, maxVarsPerLine);
@@ -429,10 +462,27 @@ function removeRedundantEmptyStatements(body) {
 }
 
 function removeUnusedDeclarations(body, bodyIndent) {
-  let current = body.slice();
-  // Fixed-point loop in case removing an unused decl wasn't needed elsewhere
-  for (let pass = 0; pass < 4; pass++) {
-    let changed = false;
+  const current = body;
+  // Single O(N) pass: removing uninit or pure-literal decls can never make
+  // another variable newly unused because pure literals reference no identifiers.
+  {
+    const firstLine = new Map();
+    const multiLine = new Set();
+
+    for (let j = 0; j < current.length; j++) {
+      if (current[j].blank) continue;
+      const code = current[j].code;
+      WORD_RE.lastIndex = 0;
+      let m;
+      while ((m = WORD_RE.exec(code)) !== null) {
+        const tok = m[0];
+        if (tok.charCodeAt(0) < 65) continue; // skip numeric tokens starting with 0-9
+        const prev = firstLine.get(tok);
+        if (prev === undefined) firstLine.set(tok, j);
+        else if (prev !== j) multiLine.add(tok);
+      }
+    }
+
     const nextBody = [];
     for (let i = 0; i < current.length; i++) {
       const r = current[i];
@@ -453,26 +503,22 @@ function removeUnusedDeclarations(body, bodyIndent) {
           continue;
         }
         // Check if referenced in any other non-blank record in the function body
-        let used = false;
-        for (let j = 0; j < current.length; j++) {
-          if (j === i || current[j].blank) continue;
-          if (containsIdent(current[j].code, d.name)) {
-            used = true;
-            break;
-          }
+        let used = multiLine.has(d.name);
+        if (!used) {
+          const fl = firstLine.get(d.name);
+          if (fl !== undefined && fl !== i) used = true;
         }
         // Also check if referenced by another declarator on the SAME line
-        if (!used) {
+        if (!used && info.declarators.length > 1) {
           for (const other of info.declarators) {
             if (other === d) continue;
-            if (other.init && containsIdent(other.init, d.name)) {
+            if (other.init && codeContainsIdent(other.init, d.name)) {
               used = true;
               break;
             }
           }
         }
         if (used) kept.push(d);
-        else changed = true;
       }
 
       if (kept.length === info.declarators.length) {
@@ -482,10 +528,8 @@ function removeUnusedDeclarations(body, bodyIndent) {
       }
       // If kept.length === 0, the entire declaration line is dropped
     }
-    current = nextBody;
-    if (!changed) break;
+    return nextBody;
   }
-  return current;
 }
 
 function partitionAndHoistDecls(body, bodyIndent) {
@@ -500,12 +544,14 @@ function partitionAndHoistDecls(body, bodyIndent) {
       execStart++;
       continue;
     }
-    if (r.indent === bodyIndent && parseLocalDecl(r)) {
+    if (r.indent === bodyIndent) {
       const info = parseLocalDecl(r);
-      topDecls.push(r);
-      for (const d of info.declarators) declaredNames.add(d.name);
-      execStart++;
-      continue;
+      if (info) {
+        topDecls.push(r);
+        for (const d of info.declarators) declaredNames.add(d.name);
+        execStart++;
+        continue;
+      }
     }
     break;
   }
@@ -535,12 +581,215 @@ function partitionAndHoistDecls(body, bodyIndent) {
   return { topDecls, execBody };
 }
 
+function extractParamNames(sigRec) {
+  const params = new Set();
+  const code = sigRec?.code ?? '';
+  const open = code.indexOf('(');
+  const close = code.lastIndexOf(')');
+  if (open < 0 || close <= open) return params;
+  const inner = code.slice(open + 1, close).trim();
+  if (!inner || inner === 'void') return params;
+  for (const part of splitTop(inner, ',')) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === '...') continue;
+    // Strip array suffix if any, then take trailing identifier
+    const base = trimmed.replace(/\s*\[[^\]]*\]\s*$/, '').trim();
+    const m = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(base);
+    if (m && !KEYWORDS.has(m[1]) && !KNOWN_TYPES.has(m[1]) && !TYPE_SPEC_MODIFIERS.has(m[1])) {
+      params.add(m[1]);
+    }
+  }
+  return params;
+}
+
+function isPureConstOrParamExpr(rhs, paramNames) {
+  if (PURE_LITERAL_RE.test(rhs)) return true;
+  if (CALL_RE.test(rhs) || SIDE_EFFECT_OR_DEREF_RE.test(rhs)) return false;
+  if (splitTop(rhs, '=').length > 1) return false;
+  WORD_RE.lastIndex = 0;
+  let m;
+  while ((m = WORD_RE.exec(rhs)) !== null) {
+    const tok = m[0];
+    if (tok.charCodeAt(0) < 65) continue;
+    if (
+      !paramNames.has(tok) &&
+      !KNOWN_TYPES.has(tok) &&
+      !TYPE_SPEC_MODIFIERS.has(tok) &&
+      tok !== 'NULL' && tok !== 'nullptr' && tok !== 'true' && tok !== 'false'
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
+  // Detect any goto or label in the executable body
+  let hasGotoOrLabel = false;
+  const addrTaken = new Set();
+
+  const scanAddrOf = (code) => {
+    if (!code.includes('&')) return;
+    ADDR_OF_RE.lastIndex = 0;
+    let m;
+    while ((m = ADDR_OF_RE.exec(code)) !== null) {
+      addrTaken.add(m[1]);
+    }
+  };
+
+  for (let i = 0; i < topDecls.length; i++) {
+    if (!topDecls[i].blank) scanAddrOf(topDecls[i].code);
+  }
+  for (let i = 0; i < execBody.length; i++) {
+    const r = execBody[i];
+    if (r.blank) continue;
+    const c = r.code.trim();
+    if (!hasGotoOrLabel && ((c.endsWith(':') && LABEL_RE.test(c)) || (c.includes('goto') && GOTO_RE.test(c)))) {
+      hasGotoOrLabel = true;
+    }
+    scanAddrOf(c);
+  }
+
+  const paramNames = hasGotoOrLabel ? extractParamNames(sigRec) : null;
+
+  // Analyze topDecls: track all uninitialized locals, identifiers referenced in
+  // existing initializers, and single-declarator foldable candidates.
+  const uninitLocals = new Set();
+  const declInitUsed = new Set();
+  const foldableByName = new Map();
+
+  for (let i = 0; i < topDecls.length; i++) {
+    const r = topDecls[i];
+    if (r.blank) continue;
+    const info = parseLocalDecl(r);
+    if (!info) continue;
+
+    if (info.isOpaque) {
+      // Collect identifiers from opaque decls conservatively
+      WORD_RE.lastIndex = 0;
+      let m;
+      while ((m = WORD_RE.exec(r.code)) !== null) {
+        if (m[0].charCodeAt(0) >= 65) {
+          if (info.hasInit) declInitUsed.add(m[0]);
+          else uninitLocals.add(m[0]);
+        }
+      }
+      continue;
+    }
+
+    for (const d of info.declarators) {
+      if (d.init !== null) {
+        WORD_RE.lastIndex = 0;
+        let m;
+        while ((m = WORD_RE.exec(d.init)) !== null) {
+          if (m[0].charCodeAt(0) >= 65) declInitUsed.add(m[0]);
+        }
+      } else {
+        uninitLocals.add(d.name);
+      }
+    }
+
+    if (
+      !info.isProtected &&
+      !info.hasInit &&
+      info.declarators.length === 1 &&
+      !info.declarators[0].arraySuffix &&
+      r.lits.length === 0
+    ) {
+      const d = info.declarators[0];
+      if (!addrTaken.has(d.name)) {
+        foldableByName.set(d.name, { idx: i, rec: r, info, decl: d });
+      }
+    }
+  }
+
+  // Exclude any candidate referenced by an existing declaration initializer
+  for (const name of declInitUsed) {
+    foldableByName.delete(name);
+  }
+
+  if (!foldableByName.size) return { topDecls, execBody };
+
+  // Scan strictly contiguous leading simple assignments at top level of execBody
+  const foldedIdxSet = new Set();
+  const foldedDecls = [];
+  let consumedExecEnd = 0;
+
+  for (let i = 0; i < execBody.length; i++) {
+    const r = execBody[i];
+    if (r.blank) {
+      if (foldedDecls.length > 0) consumedExecEnd = i + 1;
+      continue;
+    }
+    if (r.indent !== bodyIndent) break;
+
+    const code = r.code.trim();
+    const am = SIMPLE_ASSIGN_RE.exec(code);
+    if (!am) break;
+
+    const lhs = am[1];
+    const rhs = am[2].trim();
+    if (!rhs || /[;{}]/.test(rhs)) break;
+    // Never fold top-level comma expressions (`v = a, b;` would declare `b`)
+    if (splitTop(rhs, ',').length !== 1) break;
+    // Never fold function calls into the declaration block (keeps side effects in body)
+    if (CALL_RE.test(rhs) || /\(\*[^)]*\)\s*\(/.test(rhs)) break;
+
+    const entry = foldableByName.get(lhs);
+    if (!entry) break;
+
+    // Never fold if rhs depends on lhs itself or any still-uninitialized local
+    let dependsOnUninit = false;
+    WORD_RE.lastIndex = 0;
+    let wm;
+    while ((wm = WORD_RE.exec(rhs)) !== null) {
+      if (wm[0].charCodeAt(0) >= 65 && uninitLocals.has(wm[0])) {
+        dependsOnUninit = true;
+        break;
+      }
+    }
+    if (dependsOnUninit) break;
+
+    // If the function contains goto/labels, restrict to pure const/param expressions
+    if (hasGotoOrLabel && !isPureConstOrParamExpr(rhs, paramNames)) break;
+
+    // Preserve trailing comments without losing either side
+    const declCmt = entry.rec.cmt.trim();
+    const assignCmt = r.cmt.trim();
+    if (declCmt && assignCmt && declCmt !== assignCmt) break;
+    const mergedCmt = declCmt || assignCmt;
+
+    foldedIdxSet.add(entry.idx);
+    foldedDecls.push({
+      ...entry.rec,
+      code: formatDecl(entry.info.baseType, [{ ...entry.decl, init: rhs }]),
+      lits: [...r.lits],
+      cmt: mergedCmt,
+      kind: entry.rec.kind ?? 'decl',
+    });
+
+    uninitLocals.delete(lhs);
+    foldableByName.delete(lhs);
+    consumedExecEnd = i + 1;
+  }
+
+  if (!foldedDecls.length) return { topDecls, execBody };
+
+  // Place folded declarations after remaining topDecls in exact assignment order
+  // so every pre-existing initializer and every folded initializer executes in
+  // the exact same order and scope as the original code.
+  const newTopDecls = topDecls.filter((_, idx) => !foldedIdxSet.has(idx));
+  newTopDecls.push(...foldedDecls);
+  const newExecBody = execBody.slice(consumedExecEnd);
+  return { topDecls: newTopDecls, execBody: newExecBody };
+}
+
 function groupDeclarations(topDecls, maxVarsPerLine) {
   if (topDecls.length < 2) return topDecls;
 
   // Assign each groupable declaration to a bucket keyed by (baseType, stars, cmt)
   // anchored at the FIRST appearance of that bucket so no declaration ever moves later.
-  const buckets = new Map(); // key -> { firstIdx, baseType, stars, cmt, templateRec, decls: [] }
+  const buckets = new Map();
   const slots = [];
 
   for (let i = 0; i < topDecls.length; i++) {
@@ -608,53 +857,207 @@ function alignDeclComments(decls, options = {}) {
   }
 }
 
-
 const CTRL_HEADER_RE = /^(?:if\s*\(.*\)|else\s+if\s*\(.*\)|else|while\s*\(.*\)|for\s*\(.*\))$/;
 const NESTED_OR_UNSAFE_STMT_RE = /^(?:if|else|while|for|do|switch|case|default)\b|^[A-Za-z_][A-Za-z0-9_]*\s*:/;
+const IF_HDR_RE = /^if\s*\(.*\)$/;
+const ELSE_IF_HDR_RE = /^else\s+if\s*\(.*\)$/;
+const LOOP_HDR_RE = /^(?:while|for)\s*\(.*\)$/;
+const SWITCH_HDR_RE = /^switch\s*\(.*\)$/;
+const DO_WHILE_TAIL_RE = /^while\s*\(.*\)\s*;$/;
 
 function isSimpleSingleStmt(r) {
   if (!r || r.blank || r.removed) return false;
   const c = r.code.trim();
-  if (!c || c === '{' || c === '}') return false;
+  if (!c || c === '{' || c === '}' || c === ';') return false;
   if (c.includes('{') || c.includes('}')) return false;
   if (NESTED_OR_UNSAFE_STMT_RE.test(c)) return false;
-  if (r.kind === 'decl' || parseSimpleDecl(c)) return false;
+  if (r.kind === 'decl' || parseLocalDecl(r)) return false;
   return c.endsWith(';');
+}
+
+function findMatchingBrace(recs, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < recs.length; i++) {
+    const r = recs[i];
+    if (r.blank) continue;
+    depth += countBraces(r.code);
+    if (depth === 0) return i;
+    if (depth < 0) return -1;
+  }
+  return -1;
+}
+
+/**
+ * Parses a single complete C statement starting at `pos` in a non-blank record
+ * list `stmts` at `indent`. Returns `{ endPos, endsWithOpenIf, kind }` or `null`.
+ */
+function consumeOneStmt(stmts, pos, indent) {
+  if (pos >= stmts.length) return null;
+  const r = stmts[pos];
+  if (r.indent !== indent) return null;
+  const c = r.code.trim();
+  if (!c || c === '{' || c === '}') return null;
+  if (LABEL_RE.test(c) || /^(?:case\b|default\s*:)/.test(c)) return null;
+  if (r.kind === 'decl' || parseLocalDecl(r)) return null;
+
+  // Simple statement
+  if (isSimpleSingleStmt(r)) {
+    return { endPos: pos + 1, endsWithOpenIf: false, kind: 'simple' };
+  }
+
+  // Helper to consume a control body (Allman `{ ... }`, K&R `{` on header, or braceless single stmt)
+  const consumeBody = (hdrIdx, isKR) => {
+    if (isKR) {
+      const closeIdx = findMatchingBrace(stmts, hdrIdx);
+      if (closeIdx <= hdrIdx || stmts[closeIdx].indent !== indent) return null;
+      return { endPos: closeIdx + 1, endsWithOpenIf: false };
+    }
+    if (hdrIdx + 1 < stmts.length && stmts[hdrIdx + 1].code.trim() === '{' && stmts[hdrIdx + 1].indent === indent) {
+      const closeIdx = findMatchingBrace(stmts, hdrIdx + 1);
+      if (closeIdx <= hdrIdx + 1 || stmts[closeIdx].indent !== indent) return null;
+      return { endPos: closeIdx + 1, endsWithOpenIf: false };
+    }
+    const sub = consumeOneStmt(stmts, hdrIdx + 1, indent + 1);
+    if (!sub) return null;
+    return { endPos: sub.endPos, endsWithOpenIf: sub.endsWithOpenIf };
+  };
+
+  // `do { ... } while (...);`
+  if (c === 'do' || /^do\s*\{$/.test(c)) {
+    const isKR = c.endsWith('{');
+    const openPos = isKR ? pos : pos + 1;
+    if (openPos >= stmts.length) return null;
+    if (!isKR && (stmts[openPos].code.trim() !== '{' || stmts[openPos].indent !== indent)) return null;
+    const closeIdx = findMatchingBrace(stmts, openPos);
+    if (closeIdx <= openPos || stmts[closeIdx].indent !== indent) return null;
+    const closeCode = stmts[closeIdx].code.trim();
+    if (/^\}\s*while\s*\(.*\)\s*;$/.test(closeCode)) {
+      return { endPos: closeIdx + 1, endsWithOpenIf: false, kind: 'do' };
+    }
+    if (closeCode === '}' && closeIdx + 1 < stmts.length && stmts[closeIdx + 1].indent === indent && DO_WHILE_TAIL_RE.test(stmts[closeIdx + 1].code.trim())) {
+      return { endPos: closeIdx + 2, endsWithOpenIf: false, kind: 'do' };
+    }
+    return null;
+  }
+
+  // `switch (...) { ... }`
+  const isKR = c.endsWith('{');
+  const hdr = isKR ? c.slice(0, -1).trim() : c;
+  if (SWITCH_HDR_RE.test(hdr)) {
+    const openPos = isKR ? pos : pos + 1;
+    if (openPos >= stmts.length) return null;
+    if (!isKR && (stmts[openPos].code.trim() !== '{' || stmts[openPos].indent !== indent)) return null;
+    const closeIdx = findMatchingBrace(stmts, openPos);
+    if (closeIdx <= openPos || stmts[closeIdx].indent !== indent) return null;
+    return { endPos: closeIdx + 1, endsWithOpenIf: false, kind: 'switch' };
+  }
+
+  // `while (...)` or `for (...)`
+  if (LOOP_HDR_RE.test(hdr)) {
+    const b = consumeBody(pos, isKR);
+    if (!b) return null;
+    return { endPos: b.endPos, endsWithOpenIf: b.endsWithOpenIf, kind: 'loop' };
+  }
+
+  // `if (...)` with optional `else if (...)` / `else` chain
+  if (IF_HDR_RE.test(hdr)) {
+    const first = consumeBody(pos, isKR);
+    if (!first) return null;
+    let curEnd = first.endPos;
+    let openIf = true;
+
+    while (curEnd < stmts.length && stmts[curEnd].indent === indent) {
+      const nc = stmts[curEnd].code.trim();
+      const nKR = nc.endsWith('{');
+      const nHdr = nKR ? nc.slice(0, -1).trim() : nc;
+      if (ELSE_IF_HDR_RE.test(nHdr)) {
+        const b = consumeBody(curEnd, nKR);
+        if (!b) return null;
+        curEnd = b.endPos;
+        openIf = true;
+      } else if (nHdr === 'else') {
+        const b = consumeBody(curEnd, nKR);
+        if (!b) return null;
+        curEnd = b.endPos;
+        openIf = b.endsWithOpenIf;
+        break;
+      } else {
+        break;
+      }
+    }
+    return { endPos: curEnd, endsWithOpenIf: openIf, kind: 'if' };
+  }
+
+  return null;
 }
 
 function elideSingleStmtBraces(body) {
   let cur = body;
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 4; pass++) {
     const out = [];
     let changed = false;
     for (let i = 0; i < cur.length; i++) {
       const r = cur[i];
       if (!r || r.blank) { out.push(r); continue; }
       const c = r.code.trim();
-      // Allman style: header / { / singleStmt / }
-      if (CTRL_HEADER_RE.test(c) && i + 3 < cur.length
-          && !cur[i + 1].blank && cur[i + 1].code.trim() === '{' && cur[i + 1].indent === r.indent
-          && isSimpleSingleStmt(cur[i + 2]) && cur[i + 2].indent === r.indent + 1
-          && !cur[i + 3].blank && cur[i + 3].code.trim() === '}' && cur[i + 3].indent === r.indent) {
-        out.push(r);
-        out.push(cur[i + 2]);
-        i += 3;
-        changed = true;
-        continue;
-      }
-      // K&R style: header { / singleStmt / }
-      if (c.endsWith('{') && i + 2 < cur.length) {
-        const hdr = c.slice(0, -1).trim();
-        if (CTRL_HEADER_RE.test(hdr)
-            && isSimpleSingleStmt(cur[i + 1]) && cur[i + 1].indent === r.indent + 1
-            && !cur[i + 2].blank && cur[i + 2].code.trim() === '}' && cur[i + 2].indent === r.indent) {
-          out.push({ ...r, code: hdr });
-          out.push(cur[i + 1]);
-          i += 2;
-          changed = true;
-          continue;
+
+      let hdr = null;
+      let openIdx = -1;
+      let isKR = false;
+
+      if (i + 2 < cur.length && !cur[i + 1].blank && cur[i + 1].code.trim() === '{' && cur[i + 1].indent === r.indent && !cur[i + 1].cmt.trim() && CTRL_HEADER_RE.test(c)) {
+        hdr = c;
+        openIdx = i + 1;
+      } else if (c.endsWith('{') && i + 1 < cur.length) {
+        const candidate = c.slice(0, -1).trim();
+        if (CTRL_HEADER_RE.test(candidate)) {
+          hdr = candidate;
+          openIdx = i;
+          isKR = true;
         }
       }
+
+      if (hdr !== null) {
+        const closeIdx = findMatchingBrace(cur, openIdx);
+        if (
+          closeIdx > openIdx + 1 &&
+          cur[closeIdx].code.trim() === '}' &&
+          cur[closeIdx].indent === r.indent &&
+          !cur[closeIdx].cmt.trim()
+        ) {
+          const innerNonBlank = [];
+          for (let k = openIdx + 1; k < closeIdx; k++) {
+            if (!cur[k].blank) innerNonBlank.push(cur[k]);
+          }
+          if (innerNonBlank.length > 0) {
+            const parsed = consumeOneStmt(innerNonBlank, 0, r.indent + 1);
+            if (parsed && parsed.endPos === innerNonBlank.length) {
+              // Check next non-blank record after `}` for dangling-`else` hazards
+              let nextNonBlank = null;
+              for (let n = closeIdx + 1; n < cur.length; n++) {
+                if (!cur[n].blank) { nextNonBlank = cur[n]; break; }
+              }
+              const followedByElse = Boolean(
+                nextNonBlank &&
+                nextNonBlank.indent <= r.indent &&
+                /^else\b/.test(nextNonBlank.code.trim()),
+              );
+
+              const safe = !followedByElse || (parsed.kind !== 'if' && !parsed.endsWithOpenIf);
+              if (safe) {
+                out.push(isKR ? { ...r, code: hdr } : r);
+                for (let k = openIdx + 1; k < closeIdx; k++) {
+                  out.push(cur[k]);
+                }
+                i = closeIdx;
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+      }
+
       out.push(r);
     }
     cur = out;
