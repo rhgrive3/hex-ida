@@ -344,9 +344,9 @@ test('MUST NOT invert if-goto when middle block declares a variable used later',
 test('MUST NOT flatten else when then branch does not terminate with jump', () => {
   const input = recsFrom([
     '    if (a < 0) {',
-    '        x = 1;',
+    '        foo(1);',
     '    } else {',
-    '        x = 2;',
+    '        bar(2);',
     '    }',
     '    return x;',
   ]);
@@ -452,8 +452,7 @@ test('structureStateMachine folds if-goto-label into structured if/else without 
   assert.ok(out);
   const txt = formatRecs(out);
   assert.doesNotMatch(txt, /goto|LABEL_|__hex_state/);
-  assert.match(txt, /res = 10;/);
-  assert.match(txt, /res = 20;/);
+  assert.match(txt, /res = a != 0 \? 10 : 20;/);
 });
 
 test('structureStateMachine preserves NaN safety when negating float comparisons', () => {
@@ -660,4 +659,218 @@ test('structureStateMachine handles 500-case large state machine cleanly and fas
   const txt = formatRecs(out);
   assert.doesNotMatch(txt, /__hex_state|switch/);
   assert.ok(elapsed < 500, `expected fast structuring (<500ms), got ${elapsed.toFixed(1)}ms`);
+});
+
+/* ── W3-L4: final control-flow, label, loop & ternary compression ─────── */
+
+test('W3-L4: structureLoops folds short pure if/else same-var assignment into ternary', () => {
+  const input = recsFrom([
+    '    if (a < 0) {',
+    '        x = 1;',
+    '    } else {',
+    '        x = 2;',
+    '    }',
+    '    return x;',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected assign ternary fold');
+  assert.equal(formatRecs(out), [
+    '    x = a < 0 ? 1 : 2;',
+    '    return x;',
+  ].join('\n'));
+});
+
+test('W3-L4: MUST NOT fold if/else assignment into ternary when RHS has side effect or exceeds 64 chars', () => {
+  const withCall = recsFrom([
+    '    if (a < 0) {',
+    '        x = foo(a);',
+    '    } else {',
+    '        x = 2;',
+    '    }',
+  ]);
+  assert.equal(structureLoops(withCall), null);
+
+  const tooLong = recsFrom([
+    '    if (very_long_condition_variable_name < another_long_bound_name) {',
+    '        result_var = first_value_expression;',
+    '    } else {',
+    '        result_var = second_value_expression;',
+    '    }',
+  ]);
+  assert.equal(structureLoops(tooLong), null);
+});
+
+test('W3-L4: converts proven do-while (constant bound and guarded) to for loop', () => {
+  const constBound = recsFrom([
+    '    v1 = 0;',
+    '    do {',
+    '        work(v1);',
+    '        ++v1;',
+    '    } while (v1 != 10);',
+  ]);
+  const out1 = structureLoops(constBound);
+  assert.ok(out1, 'expected constant-bound do-while -> for');
+  assert.equal(formatRecs(out1), [
+    '    for (v1 = 0; v1 != 10; ++v1) {',
+    '        work(v1);',
+    '    }',
+  ].join('\n'));
+
+  const guarded = recsFrom([
+    '    if (n <= 0) {',
+    '        return 0;',
+    '    }',
+    '    i = 0;',
+    '    do {',
+    '        sum += a[i];',
+    '        ++i;',
+    '    } while (i < n);',
+  ]);
+  const out2 = structureLoops(guarded);
+  assert.ok(out2, 'expected guarded do-while -> for');
+  assert.match(formatRecs(out2), /for \(i = 0; i < n; \+\+i\) \{/);
+});
+
+test('W3-L4: MUST NOT convert unproven do-while or do-while with loop-level continue to for', () => {
+  const unproven = recsFrom([
+    '    i = 0;',
+    '    do {',
+    '        sum += a[i];',
+    '        ++i;',
+    '    } while (i < n);',
+  ]);
+  assert.equal(structureLoops(unproven), null);
+
+  const withCont = recsFrom([
+    '    i = 0;',
+    '    do {',
+    '        if (skip(i)) {',
+    '            continue;',
+    '        }',
+    '        work(i);',
+    '        ++i;',
+    '    } while (i < 10);',
+  ]);
+  assert.equal(structureLoops(withCont), null);
+});
+
+test('W3-L4: converts while (1) with tail/head if-return (no break/continue) into do-while/while + return', () => {
+  const tailRet = recsFrom([
+    '    while (1) {',
+    '        work(x);',
+    '        --x;',
+    '        if (x == 0) {',
+    '            return y;',
+    '        }',
+    '    }',
+  ]);
+  const out1 = structureLoops(tailRet);
+  assert.ok(out1, 'expected tail-return while(1) -> do-while');
+  assert.equal(formatRecs(out1), [
+    '    do {',
+    '        work(x);',
+    '        --x;',
+    '    } while (x != 0);',
+    '    return y;',
+  ].join('\n'));
+
+  const withBreak = recsFrom([
+    '    while (1) {',
+    '        if (stop) {',
+    '            break;',
+    '        }',
+    '        work(x);',
+    '        if (x == 0) {',
+    '            return y;',
+    '        }',
+    '    }',
+  ]);
+  const out2 = structureLoops(withBreak);
+  assert.ok(out2);
+  // Head `if (stop) break;` becomes `while (!stop)`, tail `if (x == 0) return y;` stays inside loop
+  assert.match(formatRecs(out2), /while \(!\(stop\)\) \{/);
+  assert.match(formatRecs(out2), /if \(x == 0\) \{/);
+});
+
+test('W3-L4: folds empty-then else-if (NaN-safe) and strips trailing void return', () => {
+  const input = recsFrom([
+    '    double f;',
+    '    if (f < 1.0) {',
+    '    } else if (a != 0) {',
+    '        work(a);',
+    '    }',
+    '    return;',
+  ]);
+  const out = structureLoops(input, { isVoid: true });
+  assert.ok(out);
+  const txt = formatRecs(out);
+  assert.match(txt, /if \(!\(f < 1\.0\) && a != 0\) \{/);
+  assert.doesNotMatch(txt, /f >= 1\.0/);
+  assert.doesNotMatch(txt, /return;/);
+});
+
+test('W3-L4: inlines epilogue-return goto and case-goto return labels', () => {
+  const epilogue = recsFrom([
+    '    if (a > 0) {',
+    '        x0 = a << 1;',
+    '        goto LABEL_1;',
+    '    }',
+    '    x0 = 0;',
+    'LABEL_1:',
+    '    x19 = local_sp_10;',
+    '    x29 = local_sp_0;',
+    '    x30 = local_sp_8;',
+    '    return (int32_t)x0;',
+  ]);
+  const out1 = structureLoops(epilogue);
+  assert.ok(out1);
+  const txt1 = formatRecs(out1);
+  assert.doesNotMatch(txt1, /goto|LABEL_1/);
+
+  const switchCase = recsFrom([
+    '    switch (x) {',
+    '    case 0: goto loc_1;',
+    '    default: goto loc_2;',
+    '    }',
+    'loc_1:',
+    '    x0 = 1;',
+    '    return (int32_t)x0;',
+    'loc_2:',
+    '    return -1;',
+  ]);
+  const out2 = structureLoops(switchCase);
+  assert.ok(out2);
+  const txt2 = formatRecs(out2);
+  assert.doesNotMatch(txt2, /goto|loc_1|loc_2/);
+  assert.match(txt2, /case 0: return \(int32_t\)\(1\);/);
+  assert.match(txt2, /default: return -1;/);
+});
+
+test('W3-L4: structureStateMachine merges same-target if-goto and moves single-ref blocks', () => {
+  const body = recsFrom([
+    '    unsigned int __hex_state = 0u;',
+    '    while (__hex_state != 0xFFFFFFFFu) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            if (a == 0) {',
+    '                __hex_state = 2u;',
+    '                break;',
+    '            }',
+    '            b = b | 8;',
+    '            __hex_state = 2u;',
+    '            break;',
+    '        case 2u:',
+    '            return b;',
+    '        default:',
+    '            __hex_state = 0xFFFFFFFFu;',
+    '            break;',
+    '        }',
+    '    }',
+  ]);
+  const out = structureStateMachine(body, 1, { isVoid: false });
+  assert.ok(out);
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /goto|LABEL_|__hex_state/);
+  assert.match(txt, /if \(a != 0\)/);
+  assert.match(txt, /b = b \| 8;/);
 });
