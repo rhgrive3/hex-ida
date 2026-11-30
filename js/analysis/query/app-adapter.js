@@ -29,6 +29,8 @@ const DECOMPILER_QUERY_OPTION_KEYS = Object.freeze([
   'phase8WorkBudget',
   'renderProvenanceBudget',
   'renderProvenanceBindingBudget',
+  'dwarfTypes',
+  'functionDwarfTypes',
 ]);
 
 const normalizeObjcSyntax = (v) => (v === 'c' ? 'c' : 'objc');
@@ -1322,6 +1324,8 @@ export function createAppAnalysisQueryAdapter(app) {
     const canonical = await app.backend.analyzeSemanticFunction({
       address:range.start, length, architecture, abiId:abi.abiId, platform:abi.platform, sliceIndex,
       name:name ?? undefined, functionPrototype:symbols?.functionPrototypeAt?.(range.start) ?? null,
+      dwarfTypes:symbols?.dwarfTypes?.size ? symbols.allDwarfTypes() : null,
+      functionDwarfTypes:symbols?.functionDwarfTypesAt?.(range.start) ?? null,
       completeness:requestedCompleteness, signal:options.signal ?? null,
       onIdentityProgress:options.onIdentityProgress ?? options.onProgress,
     });
@@ -1851,6 +1855,8 @@ export function createAppAnalysisQueryAdapter(app) {
       );
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
       const functionPrototype = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
+      const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
+      const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
       const projection = decompile(result.value.model, {
         ...imageOptions,
         ...archOptions,
@@ -1861,6 +1867,8 @@ export function createAppAnalysisQueryAdapter(app) {
         symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null,
         allowGeneralObjcWasm: true,
         ...(functionPrototype ? { functionPrototype } : {}),
+        ...(dwarfTypes ? { dwarfTypes } : {}),
+        ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
         ...(returnsValue ? { returnsValue } : {}),
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
@@ -1955,6 +1963,8 @@ export function createAppAnalysisQueryAdapter(app) {
           );
           const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
           const functionPrototype = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
+          const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
+          const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           producer = decompile(result.value.model, {
             ...imageOptions,
             ...archOptions,
@@ -1965,6 +1975,8 @@ export function createAppAnalysisQueryAdapter(app) {
             symbolFor,
             allowGeneralObjcWasm: true,
             ...(functionPrototype ? { functionPrototype } : {}),
+            ...(dwarfTypes ? { dwarfTypes } : {}),
+            ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(returnsValue ? { returnsValue } : {}),
             ...(projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),

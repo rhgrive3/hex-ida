@@ -1071,6 +1071,48 @@ function sanitizeCallSymbolName(raw, hex, usedNames) {
 }
 
 const ELF64_INFO_CACHE = new WeakMap();
+const MAX_INLINE_HELPER_WORDS = 64;
+const MAX_INLINE_HELPER_LINES_PER_CALLER = 120;
+const MAX_CACHED_HELPERS_PER_BINARY = 512;
+const MAX_CACHED_ARGREGS_PER_BINARY = 2048;
+const CALLEE_HELPER_CACHE = new WeakMap();
+const CALLEE_ARGREG_CACHE = new WeakMap();
+const NO_SYMBOL_FOR_CACHE_KEY = Object.freeze({});
+
+function getCalleeHelperCache(fileBytes, symbolFor) {
+  if (!(fileBytes instanceof Uint8Array)) return null;
+  let bySym = CALLEE_HELPER_CACHE.get(fileBytes);
+  if (!bySym) {
+    bySym = new WeakMap();
+    CALLEE_HELPER_CACHE.set(fileBytes, bySym);
+  }
+  const symKey = typeof symbolFor === 'function' ? symbolFor : NO_SYMBOL_FOR_CACHE_KEY;
+  let map = bySym.get(symKey);
+  if (!map) {
+    map = new Map();
+    bySym.set(symKey, map);
+  }
+  return map;
+}
+
+function getCalleeArgRegCache(fileBytes) {
+  if (!(fileBytes instanceof Uint8Array)) return null;
+  let map = CALLEE_ARGREG_CACHE.get(fileBytes);
+  if (!map) {
+    map = new Map();
+    CALLEE_ARGREG_CACHE.set(fileBytes, map);
+  }
+  return map;
+}
+
+function setBoundedCacheEntry(map, key, value, maxSize) {
+  if (!map) return;
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 function parseElf64SectionsAndSyms(fileBytes) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
@@ -2035,6 +2077,32 @@ function resolveObjcIvarGlobals(text, symbolFor) {
 }
 
 const OUTER_FN_SIG_LINE_RE = /^([A-Za-z_][A-Za-z0-9_\s*]*?)\s+([A-Za-z_][A-Za-z0-9_]*|[-+]\[[^\]]+\])\(([^)]*)\)((?:\s*\/\/.*)?)$/;
+const OUTER_FN_SIG_KNR_RE = /^([A-Za-z_][A-Za-z0-9_\s*]*?)\s+([A-Za-z_][A-Za-z0-9_]*|[-+]\[[^\]]+\])\(([^)]*)\)\s*\{((?:\s*\/\/.*)?)$/;
+const OUTER_FN_NON_SIG_NAMES = new Set(['if', 'for', 'while', 'switch', 'return', 'sizeof', 'else', 'do']);
+
+function matchOuterFnSigAt(lines, idx) {
+  const line = lines[idx];
+  if (typeof line !== 'string') return null;
+  if (idx + 1 < lines.length && lines[idx + 1] === '{') {
+    const m = line.match(OUTER_FN_SIG_LINE_RE);
+    if (m && !OUTER_FN_NON_SIG_NAMES.has(m[2])) {
+      return { sigIdx: idx, bodyStartIdx: idx + 2, isKnr: false, sigMatch: m };
+    }
+  }
+  const km = line.match(OUTER_FN_SIG_KNR_RE);
+  if (km && !OUTER_FN_NON_SIG_NAMES.has(km[2])) {
+    return { sigIdx: idx, bodyStartIdx: idx + 1, isKnr: true, sigMatch: km };
+  }
+  return null;
+}
+
+function findLastOuterFnSig(lines) {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const m = matchOuterFnSigAt(lines, i);
+    if (m) return m;
+  }
+  return null;
+}
 
 function formatGeneralObjcOutput(text, rawName, preserveCustomName = false) {
   if (!rawName || (!rawName.startsWith('-[') && !rawName.startsWith('+['))) return text;
@@ -2358,21 +2426,21 @@ function sanitizeCPrototypeType(rawType, { allowVoid = false } = {}) {
 
 function applyFunctionPrototypeToC(text, proto) {
   if (!proto || typeof proto !== 'object') return text;
-  const retType = sanitizeCPrototypeType(proto.returnType, { allowVoid: true });
-  const isPtrRet = /\*/.test(retType);
   const params = Array.isArray(proto.params) ? proto.params : [];
-  const lines = text.split('\n');
-  let sigIdx = -1;
-  for (let i = 0; i < lines.length - 1; i += 1) {
-    if (lines[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(lines[i])) {
-      sigIdx = i;
-      break;
-    }
-  }
-  if (sigIdx < 0) return text;
-  const sigMatch = lines[sigIdx].match(OUTER_FN_SIG_LINE_RE);
-  if (!sigMatch) return text;
   const rawProtoName = typeof proto.name === 'string' ? proto.name.trim() : '';
+  let retType = sanitizeCPrototypeType(proto.returnType, { allowVoid: true });
+  // Incomplete DWARF concrete DIE (missing DW_AT_name / DW_AT_abstract_origin) defaults
+  // to `{ name: null, returnType: 'void', params: [] }`; never clobber a real signature with it.
+  if (!rawProtoName && params.length === 0 && retType === 'void') return text;
+  const lines = text.split('\n');
+  const outerSig = findLastOuterFnSig(lines);
+  if (!outerSig) return text;
+  const { sigIdx, bodyStartIdx, isKnr, sigMatch } = outerSig;
+  const origRetType = sigMatch[1].trim();
+  if (!rawProtoName && retType === 'void' && origRetType && origRetType !== 'void') {
+    retType = origRetType;
+  }
+  const isPtrRet = /\*/.test(retType);
   const fnName = (rawProtoName && isSafeCIdent(rawProtoName) && sigMatch[2].startsWith('sub_'))
     ? rawProtoName
     : sigMatch[2];
@@ -2384,22 +2452,22 @@ function applyFunctionPrototypeToC(text, proto) {
   const origParamNames = origParamDecls.map((part) => extractCParamName(part));
 
   let closeIdx = -1;
-  for (let i = lines.length - 1; i > sigIdx + 1; i -= 1) {
+  for (let i = lines.length - 1; i >= bodyStartIdx; i -= 1) {
     if (lines[i] === '}') {
       closeIdx = i;
       break;
     }
   }
-  const declaredLocals = closeIdx > sigIdx + 1
-    ? collectDeclaredLocalIdents(lines.slice(sigIdx + 2, closeIdx))
+  const declaredLocals = closeIdx > bodyStartIdx
+    ? collectDeclaredLocalIdents(lines.slice(bodyStartIdx, closeIdx))
     : new Set();
 
   // Pre-collect trailing original parameter names still referenced in body so
   // partial DWARF params cannot collide with them and silently drop them.
   const trailingPreserved = [];
   const reservedTrailingNames = new Set();
-  if (origParamDecls.length > params.length && closeIdx > sigIdx + 1) {
-    const rawBodyStr = lines.slice(sigIdx + 2, closeIdx).join('\n');
+  if (origParamDecls.length > params.length && closeIdx > bodyStartIdx) {
+    const rawBodyStr = lines.slice(bodyStartIdx, closeIdx).join('\n');
     for (let idx = params.length; idx < origParamDecls.length; idx += 1) {
       const origName = origParamNames[idx];
       if (!origName || declaredLocals.has(origName)) continue;
@@ -2432,11 +2500,13 @@ function applyFunctionPrototypeToC(text, proto) {
   const paramListStr = paramEntries.length > 0
     ? paramEntries.map((p) => (p.decl ? p.decl : `${p.type} ${p.name}`)).join(', ')
     : 'void';
-  lines[sigIdx] = `${retType} ${fnName}(${paramListStr})${sigMatch[4] || ''}`;
+  lines[sigIdx] = isKnr
+    ? `${retType} ${fnName}(${paramListStr}) {${sigMatch[4] || ''}`
+    : `${retType} ${fnName}(${paramListStr})${sigMatch[4] || ''}`;
 
   let needsUintptr = false;
-  if (closeIdx > sigIdx + 1) {
-    const rawBodyForRename = lines.slice(sigIdx + 2, closeIdx).join('\n');
+  if (closeIdx > bodyStartIdx) {
+    const rawBodyForRename = lines.slice(bodyStartIdx, closeIdx).join('\n');
     const renameMap = new Map();
     const ptrShadowDecls = [];
     const ptrParamNames = paramEntries
@@ -2471,11 +2541,11 @@ function applyFunctionPrototypeToC(text, proto) {
       const replacedBody = replaceCIdentifiersSafely(rawBodyForRename, renameMap);
       const replacedLines = replacedBody.split('\n');
       if (ptrShadowDecls.length > 0) replacedLines.unshift(...ptrShadowDecls);
-      lines.splice(sigIdx + 2, closeIdx - (sigIdx + 2), ...replacedLines);
-      closeIdx = sigIdx + 2 + replacedLines.length;
+      lines.splice(bodyStartIdx, closeIdx - bodyStartIdx, ...replacedLines);
+      closeIdx = bodyStartIdx + replacedLines.length;
     }
 
-    const bodyLines = lines.slice(sigIdx + 2, closeIdx);
+    const bodyLines = lines.slice(bodyStartIdx, closeIdx);
     const substantive = bodyLines
       .map((l, idx) => ({ idx, trimmed: l.trim() }))
       .filter(({ trimmed }) => trimmed.length > 0 && !trimmed.startsWith('//') && !trimmed.startsWith('/*'));
@@ -2485,7 +2555,7 @@ function applyFunctionPrototypeToC(text, proto) {
       && substantive.length === 1
       && substantive[0].trimmed === 'return;'
     ) {
-      const targetLineIdx = sigIdx + 2 + substantive[0].idx;
+      const targetLineIdx = bodyStartIdx + substantive[0].idx;
       const indent = lines[targetLineIdx].match(/^\s*/)?.[0] || '    ';
       if (paramEntries.length >= 1) {
         const p0 = paramEntries[0];
@@ -2501,7 +2571,7 @@ function applyFunctionPrototypeToC(text, proto) {
       }
     } else if (retType === 'void') {
       // Void DWARF return type: rewrite `return <expr>;` so `-Werror=return-type` passes
-      for (let i = closeIdx - 1; i >= sigIdx + 2; i -= 1) {
+      for (let i = closeIdx - 1; i >= bodyStartIdx; i -= 1) {
         const rm = lines[i].match(/^(\s*)return\s+([^;]+);\s*$/);
         if (rm) {
           lines.splice(i, 1, `${rm[1]}(void)(${rm[2]});`, `${rm[1]}return;`);
@@ -2511,7 +2581,7 @@ function applyFunctionPrototypeToC(text, proto) {
     } else if (isPtrRet) {
       // Pointer DWARF return type: cast integer return expressions via uintptr_t
       const ptrNameSet = new Set(ptrParamNames);
-      for (let i = sigIdx + 2; i < closeIdx; i += 1) {
+      for (let i = bodyStartIdx; i < closeIdx; i += 1) {
         const rm = lines[i].match(/^(\s*)return\s+([^;]+);\s*$/);
         if (rm) {
           const expr = rm[2].trim();
@@ -2583,12 +2653,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
     const rawLinesArr = text.split('\n');
     const finalLinesArr = earlyOut.split('\n');
-    const findSig = (arr) => {
-      for (let i = 0; i < arr.length - 1; i += 1) {
-        if (arr[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(arr[i])) return i;
-      }
-      return -1;
-    };
+    const findSig = (arr) => findLastOuterFnSig(arr)?.sigIdx ?? -1;
     const rawSigLine = findSig(rawLinesArr);
     const finalSigLine = findSig(finalLinesArr);
     const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : Math.max(0, finalLinesArr.length - rawLinesArr.length);
@@ -2779,10 +2844,19 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   }
   const inlinedHelperByHex = new Map();
   let inlinedCount = 0;
+  let inlinedHelperLinesTotal = 0;
+  const helperCache = getCalleeHelperCache(fileBytes, symbolFor);
   const tryInlineTextHelper = (hex, hAddr, { addCallerRegs = true, skipGlobalFuncSyms = false } = {}) => {
     const key = hex.toUpperCase();
     if (inlinedHelperByHex.has(key)) return inlinedHelperByHex.get(key);
-    if (!allowHelperInlining || !(fileBytes instanceof Uint8Array) || inlinedCount >= 32) return null;
+    if (
+      !allowHelperInlining
+      || !(fileBytes instanceof Uint8Array)
+      || inlinedCount >= 32
+      || inlinedHelperLinesTotal >= MAX_INLINE_HELPER_LINES_PER_CALLER
+    ) {
+      return null;
+    }
     if (hAddr === baseAddr) return null;
     const elfInfo = elfInfoShared || parseElf64SectionsAndSyms(fileBytes);
     if (!elfInfo) return null;
@@ -2792,9 +2866,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     const off0 = Number(textSec.offset + (hAddr - textSec.addr));
     if (!Number.isSafeInteger(off0) || off0 < 0 || off0 + 8 > fileBytes.length) return null;
     const symSize = elfInfo.syms.get(hAddr) || 0;
+    if (symSize > MAX_INLINE_HELPER_WORDS * 4) return null;
     let byteLen = symSize;
     if (byteLen < 4) {
-      const maxBytes = Math.min(1024, Number(textSec.addr + textSec.size - hAddr), fileBytes.length - off0);
+      const maxBytes = Math.min((MAX_INLINE_HELPER_WORDS + 1) * 4, Number(textSec.addr + textSec.size - hAddr), fileBytes.length - off0);
       const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
       for (let off = 0; off + 4 <= maxBytes; off += 4) {
         const w = dv.getUint32(off0 + off, true);
@@ -2803,73 +2878,100 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       }
     }
     const wordCnt = Math.floor(byteLen / 4);
-    if (wordCnt < 2 || wordCnt > 4096) return null;
+    if (wordCnt < 2 || wordCnt > MAX_INLINE_HELPER_WORDS) return null;
     if (off0 + wordCnt * 4 > fileBytes.length) return null;
-    inlinedCount += 1;
-    const hWords = new Uint32Array(wordCnt);
-    const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
-    for (let i = 0; i < wordCnt; i++) hWords[i] = dv.getUint32(off0 + i * 4, true);
-    const hRes = wasmDecompileArm64Function({
-      words: hWords,
-      baseAddr: hAddr,
-      funcName: `sub_${hex}`,
-      symbolFor,
-      readBytes,
-      fileBytes,
-      sections,
-      allowHelperInlining: false,
-    });
-    if (!hRes || !hRes.pseudocode) return null;
-    const sigM = hRes.pseudocode.match(/^(void|int|uint64|float|double)\s+(sub_[0-9A-Fa-f]+)\(([^)]*)\)/m);
-    if (!sigM) return null;
-    const hRet = sigM[1];
-    const hParamsStr = sigM[3].trim();
-    const hParams = hParamsStr === 'void' || !hParamsStr ? [] : hParamsStr.split(',').map((s) => s.trim());
-    const callArgs = [];
-    const callRegs = [];
-    let gi = 0, fi = 0;
-    for (const hp of hParams) {
-      if (hp.startsWith('float ') || hp.startsWith('double ')) {
-        callArgs.push(hp.startsWith('float ') ? `(float)d${fi}` : `d${fi}`);
-        if (addCallerRegs) extraRegs.add(`d${fi}`);
-        callRegs.push(`d${fi}`);
-        fi++;
-      } else if (hp.startsWith('const char *')) {
-        callArgs.push(`(const char *)(uintptr_t)x${gi}`);
-        if (addCallerRegs) {
-          needUintptr = true;
-          extraRegs.add(`x${gi}`);
-        }
-        callRegs.push(`x${gi}`);
-        gi++;
-      } else {
-        callArgs.push(`x${gi}`);
-        if (addCallerRegs) extraRegs.add(`x${gi}`);
-        callRegs.push(`x${gi}`);
-        gi++;
+
+    let cached = helperCache && helperCache.has(key) ? helperCache.get(key) : undefined;
+    if (cached === undefined) {
+      const hWords = new Uint32Array(wordCnt);
+      const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+      for (let i = 0; i < wordCnt; i++) hWords[i] = dv.getUint32(off0 + i * 4, true);
+      const hRes = wasmDecompileArm64Function({
+        words: hWords,
+        baseAddr: hAddr,
+        funcName: `sub_${hex}`,
+        symbolFor,
+        readBytes,
+        fileBytes,
+        sections,
+        allowHelperInlining: false,
+      });
+      if (!hRes || !hRes.pseudocode) {
+        setBoundedCacheEntry(helperCache, key, null, MAX_CACHED_HELPERS_PER_BINARY);
+        return null;
       }
+      const sigM = hRes.pseudocode.match(/^(void|int|uint64|float|double)\s+(sub_[0-9A-Fa-f]+)\(([^)]*)\)/m);
+      if (!sigM) {
+        setBoundedCacheEntry(helperCache, key, null, MAX_CACHED_HELPERS_PER_BINARY);
+        return null;
+      }
+      const hRet = sigM[1];
+      const hParamsStr = sigM[3].trim();
+      const hParams = hParamsStr === 'void' || !hParamsStr ? [] : hParamsStr.split(',').map((s) => s.trim());
+      const callArgs = [];
+      const callRegs = [];
+      let gi = 0, fi = 0;
+      let needsUintptr = false;
+      for (const hp of hParams) {
+        if (hp.startsWith('float ') || hp.startsWith('double ')) {
+          callArgs.push(hp.startsWith('float ') ? `(float)d${fi}` : `d${fi}`);
+          callRegs.push(`d${fi}`);
+          fi++;
+        } else if (hp.startsWith('const char *')) {
+          callArgs.push(`(const char *)(uintptr_t)x${gi}`);
+          needsUintptr = true;
+          callRegs.push(`x${gi}`);
+          gi++;
+        } else {
+          callArgs.push(`x${gi}`);
+          callRegs.push(`x${gi}`);
+          gi++;
+        }
+      }
+      cached = {
+        pseudocode: hRes.pseudocode,
+        hRet,
+        hParamsStr,
+        callArgs,
+        callRegs,
+        gi,
+        needsUintptr,
+      };
+      setBoundedCacheEntry(helperCache, key, cached, MAX_CACHED_HELPERS_PER_BINARY);
     }
-    if (addCallerRegs && (hRet === 'float' || hRet === 'double')) extraRegs.add('d0');
-    const callExpr = `sub_${hex}(${callArgs.join(', ')})`;
-    const helperInfo = { hex, hRet, hParamsStr, callExpr, callRegs, gi, def: '' };
+    if (!cached) return null;
+
+    const { pseudocode: cachedPseudo, hRet, hParamsStr, callArgs, callRegs, gi, needsUintptr } = cached;
     // Strip duplicate includes/typedefs/pragmas/preamble blocks from helper body and deduplicate globals by hex address (preferring buffer over scalar)
-    let cleanedHelper = hRes.pseudocode.replaceAll(
+    let nextSeenHexUnusedGuard = seenHexUnusedGuard;
+    let nextSeenHexAnyArgsGuard = seenHexAnyArgsGuard;
+    let cleanedHelper = cachedPseudo.replaceAll(
       '#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize("no-strict-aliasing")\n#endif\n',
       ''
     );
     cleanedHelper = cleanedHelper.replace(HEX_UNUSED_GUARD_RE, (m) => {
-      if (seenHexUnusedGuard) return '';
-      seenHexUnusedGuard = true;
+      if (nextSeenHexUnusedGuard) return '';
+      nextSeenHexUnusedGuard = true;
       return m;
     });
     cleanedHelper = cleanedHelper.replace(HEX_ANY_ARGS_GUARD_RE, (m) => {
-      if (seenHexAnyArgsGuard) return '';
-      seenHexAnyArgsGuard = true;
+      if (nextSeenHexAnyArgsGuard) return '';
+      nextSeenHexAnyArgsGuard = true;
       return m;
     });
+    const pendingHeaders = [];
+    const pendingInlineHelpers = [];
+    const pendingGlobalKinds = [];
+    const pendingGlobalRemoves = [];
+    const pendingHelperGlobals = [];
+    const pendingGlobalDefines = [];
+    const localSeenInline = new Set(seenHexInlineHelpers);
+    const localSeenGlobalKind = new Map(seenGlobalKind);
+    const localSeenGlobalDefines = new Set(seenGlobalDefines);
+
     const hLines = cleanedHelper.split('\n').filter((line) => {
       if (line.startsWith('#include ')) {
-        headers.add(line.slice(9).trim());
+        pendingHeaders.push(line.slice(9).trim());
         return false;
       }
       if (line.startsWith('#define _GNU_SOURCE') || line.startsWith('#pragma GCC optimize')) return false;
@@ -2877,39 +2979,74 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       if (line.startsWith('/* hex: standalone external ')) return false;
       const inlineM = line.match(HEX_INLINE_HELPER_LINE_RE);
       if (inlineM) {
-        if (seenHexInlineHelpers.has(inlineM[1])) return false;
-        seenHexInlineHelpers.add(inlineM[1]);
+        if (localSeenInline.has(inlineM[1])) return false;
+        localSeenInline.add(inlineM[1]);
+        pendingInlineHelpers.push(inlineM[1]);
         return true;
       }
       const gm = line.match(globalDeclRe);
       if (gm) {
         const gHex = gm[1].toUpperCase();
         const isBuf = Boolean(gm[2]);
-        const prevKind = seenGlobalKind.get(gHex);
+        const prevKind = localSeenGlobalKind.get(gHex);
         if (prevKind === 'buf') return false;
         if (prevKind === 'scalar') {
           if (!isBuf) return false;
-          // Prefer buffer over scalar: remove earlier scalar declaration from outer and lifted helper globals
-          out = out.replace(new RegExp(`^static\\s+uint64\\s+global_${gHex}\\s*=[^;]*;\\n`, 'gim'), '');
-          for (let k = helperGlobals.length - 1; k >= 0; k -= 1) {
-            if (helperGlobals[k].gHex === gHex) helperGlobals.splice(k, 1);
-          }
+          pendingGlobalRemoves.push(gHex);
         }
-        seenGlobalKind.set(gHex, isBuf ? 'buf' : 'scalar');
-        helperGlobals.push({ gHex, line });
+        localSeenGlobalKind.set(gHex, isBuf ? 'buf' : 'scalar');
+        pendingGlobalKinds.push([gHex, isBuf ? 'buf' : 'scalar']);
+        pendingHelperGlobals.push({ gHex, line });
         return false;
       }
       const dm = line.match(globalDefineRe);
       if (dm) {
         const gHex = dm[1].toUpperCase();
-        if (seenGlobalDefines.has(gHex)) return false;
-        seenGlobalDefines.add(gHex);
-        helperGlobals.push({ gHex, line });
+        if (localSeenGlobalDefines.has(gHex)) return false;
+        localSeenGlobalDefines.add(gHex);
+        pendingGlobalDefines.push(gHex);
+        pendingHelperGlobals.push({ gHex, line });
         return false;
       }
       return true;
     });
-    helperInfo.def = hLines.join('\n').replace(`${hRet} sub_${hex}(`, `static ${hRet} sub_${hex}(`);
+
+    if (inlinedHelperLinesTotal + hLines.length > MAX_INLINE_HELPER_LINES_PER_CALLER) {
+      return null;
+    }
+
+    // Commit state mutations only after helper fits within the per-caller line budget
+    inlinedCount += 1;
+    inlinedHelperLinesTotal += hLines.length;
+    seenHexUnusedGuard = nextSeenHexUnusedGuard;
+    seenHexAnyArgsGuard = nextSeenHexAnyArgsGuard;
+    for (const h of pendingHeaders) headers.add(h);
+    for (const ih of pendingInlineHelpers) seenHexInlineHelpers.add(ih);
+    for (const gHex of pendingGlobalRemoves) {
+      out = out.replace(new RegExp(`^static\\s+uint64\\s+global_${gHex}\\s*=[^;]*;\\n`, 'gim'), '');
+      for (let k = helperGlobals.length - 1; k >= 0; k -= 1) {
+        if (helperGlobals[k].gHex === gHex) helperGlobals.splice(k, 1);
+      }
+    }
+    for (const [gHex, kind] of pendingGlobalKinds) seenGlobalKind.set(gHex, kind);
+    for (const gHex of pendingGlobalDefines) seenGlobalDefines.add(gHex);
+    for (const hg of pendingHelperGlobals) helperGlobals.push(hg);
+
+    if (addCallerRegs) {
+      for (const r of callRegs) extraRegs.add(r);
+      if (needsUintptr) needUintptr = true;
+      if (hRet === 'float' || hRet === 'double') extraRegs.add('d0');
+    }
+    const callExpr = `sub_${hex}(${callArgs.join(', ')})`;
+    const helperInfo = {
+      hex,
+      hRet,
+      hParamsStr,
+      callExpr,
+      callRegs: callRegs.slice(),
+      gi,
+      def: hLines.join('\n').replace(`${hRet} sub_${hex}(`, `static ${hRet} sub_${hex}(`),
+    };
     inlinedHelpers.push(helperInfo);
     inlinedHelperByHex.set(key, helperInfo);
     return helperInfo;
@@ -3035,8 +3172,14 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           }
           argSpec = { intCount, fpCount, proven: true };
         } else {
-          const calleeBytes = readBinaryBytesAt(callAddr, 128, { readBytes, fileBytes, sections });
-          const scanned = scanArm64EntryArgRegs(calleeBytes);
+          const argRegCache = getCalleeArgRegCache(fileBytes);
+          const argCacheKey = callAddr.toString(16);
+          let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
+          if (scanned === undefined) {
+            const calleeBytes = readBinaryBytesAt(callAddr, 128, { readBytes, fileBytes, sections });
+            scanned = scanArm64EntryArgRegs(calleeBytes);
+            setBoundedCacheEntry(argRegCache, argCacheKey, scanned, MAX_CACHED_ARGREGS_PER_BINARY);
+          }
           if (scanned) {
             argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: true };
           }
@@ -3320,6 +3463,9 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
                 extraProtos.add(`extern uint64 ${symName}();`);
               }
             }
+          } else if (isElfFuncSym || inExecSec) {
+            targetFnIdent = `sub_${hex}`;
+            extraProtos.add(`extern uint64 sub_${hex}();`);
           }
         }
         if (targetFnIdent) {
@@ -3617,12 +3763,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
     const rawLinesArr = text.split('\n');
     const finalLinesArr = earlyOut.split('\n');
-    const findSig = (arr) => {
-      for (let i = 0; i < arr.length - 1; i += 1) {
-        if (arr[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(arr[i])) return i;
-      }
-      return -1;
-    };
+    const findSig = (arr) => findLastOuterFnSig(arr)?.sigIdx ?? -1;
     const rawSigLine = findSig(rawLinesArr);
     const finalSigLine = findSig(finalLinesArr);
     const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : Math.max(0, finalLinesArr.length - rawLinesArr.length);
@@ -3785,11 +3926,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   if (functionPrototype) {
     finalText = applyFunctionPrototypeToC(finalText, functionPrototype);
   }
-  const outerSigRe = /^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)(?:\s*\/\/.*)?$/;
   const rawLinesArr = text.split('\n');
   const finalLinesArr = finalText.split('\n');
-  const rawSigLine = rawLinesArr.findIndex((l) => outerSigRe.test(l) || OUTER_FN_SIG_LINE_RE.test(l));
-  const finalSigLine = finalLinesArr.findIndex((l) => outerSigRe.test(l) || OUTER_FN_SIG_LINE_RE.test(l));
+  const rawSigLine = findLastOuterFnSig(rawLinesArr)?.sigIdx ?? -1;
+  const finalSigLine = findLastOuterFnSig(finalLinesArr)?.sigIdx ?? -1;
   const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : hdrLines.length;
   const bodyAdded = Math.max(0, (finalLinesArr.length - Math.max(0, finalSigLine)) - (rawLinesArr.length - Math.max(0, rawSigLine)));
   return { text: finalText, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, outerSigLine: finalSigLine, hasUnprovenCallArgs };

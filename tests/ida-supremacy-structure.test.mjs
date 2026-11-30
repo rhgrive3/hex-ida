@@ -340,3 +340,160 @@ int main(void) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('structureStateMachine handles inline single-line for/block statements and noreturn calls without bailing', () => {
+  const input = [
+    '    unsigned int __hex_state = 0u;',
+    '    while (__hex_state != 0xFFFFFFFFu) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            for (int __k = 0; __k < 4; ++__k) { dst[__k] = src[__k]; }',
+    '            { uint32_t __t = a + 1; a = __t; }',
+    '            if (a == 0) { __hex_state = 1u; break; }',
+    '            __hex_state = 2u; break;',
+    '        case 1u:',
+    '            __stack_chk_fail();',
+    '        case 2u: return a;',
+    '        default:',
+    '            __hex_state = 0xFFFFFFFFu;',
+    '            break;',
+    '        }',
+    '    }',
+    '    return 0;',
+  ];
+  const out = structureStateMachine(toRecs(input), 1, { isVoid: false });
+  assert.ok(out, 'structureStateMachine must not bail on inline single-line for loops or noreturn cases');
+  const text = renderRecs(out);
+  assert.doesNotMatch(text, /__hex_state/);
+  assert.match(text, /for \(int __k = 0; __k < 4; \+\+__k\)/);
+  assert.match(text, /__stack_chk_fail\(\);/);
+  assert.equal((text.match(/\bgoto\b/g) || []).length, 0);
+});
+
+test('structureLoops drops dead goto after noreturn call and unlocks if/else fold', () => {
+  const input = [
+    '    if (ptr != 0) {',
+    '        res = 42;',
+    '        goto LABEL_1;',
+    '    }',
+    'LABEL_2:',
+    '    res = -1;',
+    'LABEL_1:',
+    '    if (canary != 0) {',
+    '        __stack_chk_fail();',
+    '        goto LABEL_2;',
+    '    }',
+    '    return res;',
+  ];
+  const out = structureLoops(toRecs(input), { isVoid: false });
+  assert.ok(out);
+  const text = renderRecs(out);
+  assert.equal((text.match(/\bgoto\b/g) || []).length, 0, 'dead goto after noreturn and unlocked forward goto must both be eliminated');
+  assert.doesNotMatch(text, /LABEL_2:/);
+  assert.match(text, /__stack_chk_fail\(\);/);
+});
+
+test('structureLoops converts loop-exit goto to break and while-header goto to continue safely', () => {
+  const input = [
+    'L_head:',
+    '    while (i < n) {',
+    '        if (arr[i] < 0) {',
+    '            goto L_after;',
+    '        }',
+    '        if (arr[i] == 0) {',
+    '            i += 1;',
+    '            goto L_head;',
+    '        }',
+    '        sum += arr[i];',
+    '        i += 1;',
+    '    }',
+    'L_after:',
+    '    return sum;',
+  ];
+  const out = structureLoops(toRecs(input), { isVoid: false });
+  assert.ok(out);
+  const text = renderRecs(out);
+  assert.equal((text.match(/\bgoto\b/g) || []).length, 0, 'loop exit and while-header gotos should become break/continue');
+  assert.match(text, /\bbreak;/);
+  assert.match(text, /\bcontinue;/);
+  assert.doesNotMatch(text, /L_head:|L_after:/);
+});
+
+test('structureLoops does not misconvert do-while top label goto into continue or switch goto into loop break', () => {
+  const input = [
+    'L_top:',
+    '    do {',
+    '        switch (x) {',
+    '            case 1: goto L_out;',
+    '            default: break;',
+    '        }',
+    '        if (flag) {',
+    '            goto L_top;',
+    '        }',
+    '        x -= 1;',
+    '    } while (x > 0);',
+    'L_out:',
+    '    finalize_value(x);',
+    '    return x;',
+  ];
+  const out = structureLoops(toRecs(input), { isVoid: false });
+  const text = out ? renderRecs(out) : input.join('\n');
+  assert.match(text, /goto L_top;/, 'do-while top label goto must NOT become continue (which tests condition)');
+  assert.match(text, /case 1:\s*goto L_out;/, 'goto inside nested switch must NOT become break (which would only break switch)');
+});
+
+test('structureLoops eliminates stacked fallthrough gotos, cross-brace if-goto, and short stack-slot return blocks', () => {
+  const input = [
+    '    if (a > 0) {',
+    '        if (b == 0) {',
+    '            r = 1;',
+    '            goto L_done;',
+    '        }',
+    '        r = 2;',
+    '        goto L_done;',
+    '    }',
+    'L_extra:',
+    'L_done:',
+    '    if (r < 0) {',
+    '        goto L_ret;',
+    '    }',
+    '    return r;',
+    'L_ret:',
+    '    x0 = *(uint32_t *)((uintptr_t)sp + 0x1C);',
+    '    sp += 0x20;',
+    '    return x0;',
+  ];
+  const out = structureLoops(toRecs(input), { isVoid: false });
+  assert.ok(out);
+  const text = renderRecs(out);
+  assert.equal((text.match(/\bgoto\b/g) || []).length, 0, 'all gotos should be eliminated');
+  assert.match(text, /sp \+= 0x20;/);
+});
+
+test('structureLoops prunes unsigned CMP+B.HI range-guarded switch cases and moves single-ref block with inline flag expr', () => {
+  const input = [
+    '    { uint32_t __ca = (uint32_t)v2, __cb = (uint32_t)3; uint32_t __cr = __ca - __cb; __hex_nzcv = (__ca >= __cb ? 2u : 0u) | (__cr == 0u ? 4u : 0u); }',
+    '    if (!((__hex_nzcv & 2u) != 0u && (__hex_nzcv & 4u) == 0u)) {',
+    '        v3 = (uint32_t)v2;',
+    '        switch ((uint64_t)v3) {',
+    '            case 0: return 10;',
+    '            case 1: goto loc_1;',
+    '            case 2: return 20;',
+    '            case 3: return 30;',
+    '            case 4: goto loc_1;',
+    '            case 5: return 99;',
+    '            default: return 0;',
+    '        }',
+    '    }',
+    '    return -1;',
+    'loc_1:',
+    '    { uint32_t __ca = (uint32_t)v1, __cb = (uint32_t)2; __hex_nzcv = (__ca == __cb ? 4u : 0u); }',
+    '    return (__hex_nzcv & 4u) != 0u ? 2 : 1;',
+  ];
+  const out = structureLoops(toRecs(input), { isVoid: false });
+  assert.ok(out);
+  const text = renderRecs(out);
+  assert.equal((text.match(/\bgoto\b/g) || []).length, 0, 'unreachable case 4 pruned and loc_1 moved into case 1');
+  assert.doesNotMatch(text, /case 4:|case 5:/, 'cases above unsigned range bound 3 must be pruned');
+  assert.match(text, /case 1:/);
+});

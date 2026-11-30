@@ -52,8 +52,10 @@ function getSpRegexes(spName) {
       adj: new RegExp(String.raw`^${spName}\s*(?:=\s*${spName}\s*([+-])|([+-])=)\s*${LIT};$`),
       mut: new RegExp(String.raw`\b${spName}\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)`),
       fpDef: new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${spName}(?:\s*\+\s*${LIT})?;$`),
-      reload: new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\*\(uint64 \*\)\s*(?:\(\s*(?:\(uintptr_t\)\s*)?(?:\(\s*${spName}\s*\)|${spName})\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+)\s*\)|(?:\(uintptr_t\)\s*)?${spName});$`),
+      reload: new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\*\((?:uint64|uint64_t|int64_t|int64|uint32_t|int32_t|uint32|int32|double|float|uint128) \*\)\s*(?:\(\s*(?:\(uintptr_t\)\s*)?(?:\(\s*${spName}\s*\)|${spName})\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\)|(?:\(uintptr_t\)\s*)?${spName});$`),
       pop: new RegExp(String.raw`^${spName}\s*(?:=\s*${spName}\s*\+|\+=)\s*(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*;$`),
+      saveReg: new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${spName};$`),
+      restoreReg: new RegExp(String.raw`^${spName}\s*=\s*([A-Za-z_][A-Za-z0-9_]*);$`),
       deref: derefRe(spName),
       word: new RegExp(String.raw`\b${spName}\b`),
     };
@@ -329,7 +331,7 @@ function isRegDeadAfterInBlock(recs, fromIdx, reg, stopIndent, bodyIndent, defId
   let killedIndent = Infinity;
   for (let k = fromIdx; k < recs.length; k++) {
     const x = recs[k];
-    if (x.removed) continue;
+    if (x.removed || x._noopSpRestore) continue;
     if (x.indent < stopIndent) {
       if (defIdx >= 0 && stopIndent > bodyIndent) {
         for (let b = defIdx - 1; b >= 0; b--) {
@@ -905,7 +907,7 @@ export function promoteStackSlots(body, bodyIndent) {
  * `case 0u:` in a state machine that is never re-entered, and every `sp += C`
  * immediately precedes a `return`).
  */
-function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, spRe) {
+function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, spRe, fpAliasNames) {
   const subIndices = [];
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
@@ -916,6 +918,8 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
       if (sign === '-') subIndices.push({ i, c: num(adj[3]) });
       continue;
     }
+    const rm = spRe.restoreReg.exec(r.code);
+    if (rm && (rm[1] === 'x29' || fpAliasNames.has(rm[1])) && endsWithReturn(i)) continue;
     if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) bail();
   }
   if (!subIndices.length) {
@@ -930,8 +934,27 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
   let mode = null;
 
   const allTopLevel = subIndices.every(({ i }) => recs[i].indent === bodyIndent);
-  const noCtrlBeforeLastSub = allTopLevel && recs.slice(0, lastSub).every((r) => !CTRL_OR_LABEL_RE.test(r.code));
-  if (noCtrlBeforeLastSub) {
+  const prePrologueOk = allTopLevel && (() => {
+    // Allow loop-free, label-free early-exit if/else guards before firstSub (shrink-wrapping),
+    // with no control flow between firstSub and lastSub.
+    let depth = 0;
+    for (let i = 0; i < lastSub; i++) {
+      const code = recs[i].code;
+      if (i >= firstSub) {
+        if (CTRL_OR_LABEL_RE.test(code)) return false;
+        continue;
+      }
+      if (/^(?:while|for|do|switch|case|default|goto)\b|^[A-Za-z_]\w*:$/.test(code)) return false;
+      if (code.includes(spName) && spRe.word.test(code)) return false;
+      if (code.charCodeAt(0) === 125 /* '}' */) {
+        depth--;
+        if (depth < 0) return false;
+      }
+      if (code.charCodeAt(code.length - 1) === 123 /* '{' */) depth++;
+    }
+    return depth === 0;
+  })();
+  if (prePrologueOk) {
     mode = 'top';
   } else {
     const swIdx = recs.findIndex((r) => /^switch\s*\(\s*__hex_state\s*\)(?:\s*\{)?$/.test(r.code));
@@ -953,6 +976,7 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
   const mainD = subIndices.reduce((s, x) => s + x.c, 0);
 
   const delta = new Map();
+  const fpDelta = new Map();
   let curD = 0;
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
@@ -962,18 +986,37 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
       if (adj && (adj[1] || adj[2]) === '-') {
         curD += num(adj[3]);
         r._frameAdjust = true;
+      } else if (r.code.includes(spName)) {
+        const fm = spRe.fpDef.exec(r.code);
+        if (fm && (fm[1] === 'x29' || fpAliasNames.has(fm[1]))) {
+          fpDelta.set(fm[1], curD - (fm[2] ? num(fm[2]) : 0));
+        }
       }
       continue;
     }
-    const adj = r.code.includes(spName) ? spRe.adj.exec(r.code) : null;
-    if (adj) {
-      const c = num(adj[3]);
-      const tailClean = r.indent === bodyIndent && recs.slice(i + 1).every((x) => !spRe.word.test(x.code));
-      if (!endsWithReturn(i) && !tailClean) bail();
-      delta.set(r, curD);
-      curD -= c;
-      r._frameAdjust = true;
-      continue;
+    if (r.code.includes(spName)) {
+      const adj = spRe.adj.exec(r.code);
+      if (adj) {
+        const c = num(adj[3]);
+        const tailClean = r.indent === bodyIndent && recs.slice(i + 1).every((x) => !spRe.word.test(x.code));
+        if (!endsWithReturn(i) && !tailClean) bail();
+        delta.set(r, curD);
+        curD -= c;
+        r._frameAdjust = true;
+        continue;
+      }
+      const rm = spRe.restoreReg.exec(r.code);
+      if (rm) {
+        if (!fpDelta.has(rm[1]) || !endsWithReturn(i)) bail();
+        delta.set(r, curD);
+        curD = fpDelta.get(rm[1]);
+        r._frameAdjust = true;
+        continue;
+      }
+      const fm = spRe.fpDef.exec(r.code);
+      if (fm && (fm[1] === 'x29' || fpAliasNames.has(fm[1])) && !fpDelta.has(fm[1])) {
+        fpDelta.set(fm[1], curD - (fm[2] ? num(fm[2]) : 0));
+      }
     }
     delta.set(r, curD);
     if (/(?:^|;\s*)return\b/.test(r.code)) {
@@ -1334,17 +1377,18 @@ function run(body, bodyIndent) {
       if (/(?:^|;\s*)return\b/.test(n.code)) return true;
       if (/[{}]/.test(n.code)) return false;
     }
-    return false;
+    return ind === bodyIndent;
   };
 
   let delta;
   let mainD = 0;
   if (hasUnstructured) {
-    ({ delta, mainD } = computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, spRe));
+    ({ delta, mainD } = computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, spRe, fpAliasNames));
   } else {
     delta = new Map();
     let D = 0;
     const stack = [];
+    const spSaveDelta = new Map(); // reg -> { D, depth }
     for (let i = 0; i < recs.length; i++) {
       const r = recs[i];
       if (r.code.charCodeAt(0) === 125 /* '}' */) {
@@ -1352,6 +1396,9 @@ function run(body, bodyIndent) {
         if (!top) bail();
         if (D !== top.D && !top.returned) bail();
         D = top.D;
+        for (const [k, v] of spSaveDelta) {
+          if (v.depth > stack.length) spSaveDelta.delete(k);
+        }
         if (r.code.charCodeAt(r.code.length - 1) === 123 /* '{' */) stack.push({ D, returned: false });
       }
       delta.set(r, D);
@@ -1372,7 +1419,33 @@ function run(body, bodyIndent) {
           r._frameAdjust = true;
           continue;
         }
+        const rm = spRe.restoreReg.exec(r.code);
+        if (rm) {
+          const saved = spSaveDelta.get(rm[1]);
+          if (saved && saved.D === D && saved.depth === stack.length) {
+            r._frameAdjust = true;
+            r._noopSpRestore = true;
+            continue;
+          }
+          if (saved && saved.depth === 0 && (rm[1] === 'x29' || fpAliasNames.has(rm[1])) && endsWithReturn(i)) {
+            D = saved.D;
+            r._frameAdjust = true;
+            if (stack.length) stack[stack.length - 1].returned = true;
+            continue;
+          }
+        }
         if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) bail();
+        const sm = spRe.saveReg.exec(r.code);
+        if (sm && sm[1] !== spName) {
+          spSaveDelta.set(sm[1], { D, depth: stack.length });
+        }
+      }
+      // Invalidate any saved sp alias if that register is modified
+      if (spSaveDelta.size && !isDecl(r)) {
+        const wm = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)/.exec(r.code);
+        if (wm && !(r.code.includes(spName) && spRe.saveReg.test(r.code))) {
+          spSaveDelta.delete(wm[1]);
+        }
       }
       if (r.code.startsWith('return') && /^return\b/.test(r.code) && stack.length) stack[stack.length - 1].returned = true;
       if (r.code.charCodeAt(r.code.length - 1) === 123 /* '{' */ && r.code.charCodeAt(0) !== 125 /* '}' */) stack.push({ D, returned: false });
@@ -1405,7 +1478,7 @@ function run(body, bodyIndent) {
     let ok = true;
     for (let i = 0; i < recs.length && ok; i++) {
       const r = recs[i];
-      if (r === fp.def || isDecl(r)) continue;
+      if (r === fp.def || r._frameAdjust || isDecl(r)) continue;
       if (!r.code.includes(name) || !fpWordRe.test(r.code)) continue;
       if (fpRestoreRe.test(r.code)) {
         if (i < defAt) { ok = false; break; }
@@ -1474,7 +1547,7 @@ function run(body, bodyIndent) {
   const rollback = () => {
     for (const [r, code] of before) r.code = code;
     for (const r of foldedRemoved) r.removed = false;
-    for (const r of recs) delete r._frameAdjust;
+    for (const r of recs) { delete r._frameAdjust; delete r._noopSpRestore; }
   };
 
   /* 3. every use of the frame: direct slot accesses and escaping addresses */
@@ -1482,6 +1555,7 @@ function run(body, bodyIndent) {
   const escapes = []; // { key, hi, bounded, byteOriented }
   const indirectAccesses = []; // { w, type } from pointers derived from frame addresses
   let hasBytePointerUse = false;
+  let hasBitwisePtrOp = false;
   const voidMemSizes = [];
   let hasUnscaledDynamicAccess = false;
   const bases = [[spName, null], ...[...fps].map(([n, fp]) => [n, fp])].map(([base, fp]) => ({
@@ -1536,6 +1610,10 @@ function run(body, bodyIndent) {
           const c = sumOffsetChain(m[1]);
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
 
+          // Check for bitwise alignment arithmetic on this frame base (e.g. `sp | 4`)
+          if (/[|&]/.test(r.code) && new RegExp(String.raw`(?:\b${b.base}\b\s*[|&]|[|&]\s*\b${b.base}\b)`).test(r.code)) {
+            hasBitwisePtrOp = true;
+          }
           // Check for direct byte-oriented cast applied to this frame base
           const lineHasByteCast = hasByteCastOn(r.code, b.base);
           if (lineHasByteCast) {
@@ -1704,6 +1782,9 @@ function run(body, bodyIndent) {
                   hitHolding = true;
                   if (belowRe(v).test(usedCode)) bail();
                   if (pass === 0) {
+                    if (/[|&]/.test(usedCode) && new RegExp(String.raw`(?:\b${v}\b\s*[|&]|[|&]\s*\b${v}\b)`).test(usedCode)) {
+                      hasBitwisePtrOp = true;
+                    }
                     if (hasByteCastOn(usedCode, v)) {
                       hasBytePointerUse = true;
                     }
@@ -1772,9 +1853,8 @@ function run(body, bodyIndent) {
   }
 
   if (!accesses.length && !escapes.length) {
-    return body.filter((r, i) => i !== frameAt && i !== spAt && !r._frameAdjust && !r.removed).map((r) => { delete r._frameAdjust; return r; });
+    return body.filter((r, i) => i !== frameAt && i !== spAt && !r._frameAdjust && !r.removed).map((r) => { delete r._frameAdjust; delete r._noopSpRestore; return r; });
   }
-  if (!accesses.length) { rollback(); return null; }
 
   // an escaped address can come back through memory or a call: if any non-frame
   // pointer is dereferenced below its base, it could reach below `minEscape`,
@@ -1923,8 +2003,9 @@ function run(body, bodyIndent) {
       ...mainEscapes.map((e) => (e.bounded ? e.hi : e.key)),
     );
     if (lo < 0 && hi <= 0) {
-      const size = hasUnbounded ? -lo : hi - lo;
-      if (size > 0) region = { lo, size, hasUnbounded };
+      const alignedLo = hasBitwisePtrOp ? Math.floor(lo / 16) * 16 : lo;
+      const size = hasUnbounded ? -alignedLo : hi - alignedLo;
+      if (size > 0) region = { lo: alignedLo, size, hasUnbounded };
     }
   }
   if (!chosen.length && !region && !subRegions.length) { rollback(); return null; }
@@ -2133,9 +2214,10 @@ function run(body, bodyIndent) {
     }
     const ref = body[spAt];
     if (region) {
+      const alignPrefix = hasBitwisePtrOp ? '_Alignas(16) ' : '';
       const declCode = typed
-        ? `${typed.elemType} ${bufName}[${typed.count}] = {0};`
-        : `uint8_t ${bufName}[${region.size}] = {0};`;
+        ? `${alignPrefix}${typed.elemType} ${bufName}[${typed.count}] = {0};`
+        : `${alignPrefix}uint8_t ${bufName}[${region.size}] = {0};`;
       decls.unshift({ ...ref, code: declCode, lits: [], cmt: `// [sp+0x${hex(region.lo + mainD)}]`, kind: 'decl', indent: bodyIndent, blank: false });
     }
     for (let si = subRegions.length - 1; si >= 0; si--) {
@@ -2170,6 +2252,6 @@ function run(body, bodyIndent) {
     if (r._frameAdjust && !spLeft) return;
     out.push(r);
   });
-  for (const r of out) delete r._frameAdjust;
+  for (const r of out) { delete r._frameAdjust; delete r._noopSpRestore; }
   return out;
 }

@@ -61,8 +61,14 @@ const DEFAULT_STAGE_HOOKS = Object.freeze({
     const full = [state.sigRec, state.openRec, ...state.recs, state.closeRec];
     const res = rewritePointers(full, state.options);
     if (!Array.isArray(res) || res.length < 3) return null;
-    state.sigRec.code = res[0].code;
-    return res.slice(2, -1);
+    let openIdx = res.indexOf(state.openRec);
+    if (openIdx < 1) openIdx = res.findIndex((r, idx) => idx >= 1 && r.indent === 0 && r.code === '{');
+    if (openIdx < 1) openIdx = 1;
+    if (openIdx > 1 && Array.isArray(state.prelude)) {
+      state.prelude.push(...res.slice(0, openIdx - 1));
+    }
+    state.sigRec.code = res[openIdx - 1].code;
+    return res.slice(openIdx + 1, -1);
   },
   annotateNames: (state) => annotateNames(state.recs, state.options),
   polishLayout: (state) => {
@@ -986,6 +992,8 @@ function simplifyExpr(code, ctx) {
       if (!cast && !(t && !t.s)) return all;
       return `${cast ?? ''}${id} ${op} ${lit}`;
     });
+    // (const char *)"..." -> "..." (string literals are already const char * in C)
+    s = s.replace(/\(\s*const\s+char\s*\*\s*\)\s*(?=")/g, '');
     // (T)0 -> 0
     if (!ctx.reexecutable) {
       s = s.replace(new RegExp(String.raw`${CAST_RE_SRC}\s*0\b(?![xX.])`, 'g'), '0');
@@ -2535,7 +2543,7 @@ function idaStyleCore(lines, options) {
     if (structured) body = expandOneLiners(structured);
   }
   // §3 Stage 1 (L1 -> L4): loop structuring hook (bails cleanly on null)
-  if (options.structure !== false && body.length <= 450 && !overBudget()) {
+  if (options.structure !== false && body.length <= 2000 && !overBudget()) {
     const floatsL4 = new Set();
     if (sig?.params) {
       for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsL4.add(pn);
@@ -3591,13 +3599,14 @@ function idaStyleCore(lines, options) {
     }
   }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
-  if (!reexecutable && body.length <= 450 && !overBudget()) {
+  if ((!reexecutable || options.dwarfTypes) && body.length <= 1500 && !overBudget()) {
     const nowSig = parseSignature(sigRec.code) ?? sig;
     const ptrRes = runStageHook(options, 'rewritePointers', {
       recs: live(),
       declRecs: [...decls.values()].filter((d) => !d.removed).map((d) => d.rec),
       sig: nowSig,
       sigRec,
+      prelude,
       openRec: recs[open],
       closeRec: recs[close],
       bodyIndent,

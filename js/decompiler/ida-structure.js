@@ -215,8 +215,30 @@ function ifHead(code) {
   return code.slice(open + 1, close).trim();
 }
 
+const NORETURN_CALL_RE = /^(?:\(void\)\s*)?(?:__stack_chk_fail|abort|exit|_exit|_Exit|quick_exit|thrd_exit|__assert_fail)\s*\([^;{}]*\)\s*;$/;
+
+function isNoreturnStmt(code) {
+  return Boolean(code) && NORETURN_CALL_RE.test(code);
+}
+
 function isReturnStmt(code) {
   return code.startsWith('return') && /^return\b/.test(code) || /;\s*return\b[^;]*;$/.test(code);
+}
+
+function isBalancedSingleLineBlock(code) {
+  if (!code || !code.includes('{')) return false;
+  const last = code.charCodeAt(code.length - 1);
+  if (last !== 125 && last !== 59) return false; // '}' or ';'
+  let braces = 0;
+  let parens = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charCodeAt(i);
+    if (ch === 123) braces++;
+    else if (ch === 125) { if (--braces < 0) return false; }
+    else if (ch === 40) parens++;
+    else if (ch === 41) { if (--parens < 0) return false; }
+  }
+  return braces === 0 && parens === 0;
 }
 
 function hasSideEffectCond(cond) {
@@ -269,7 +291,7 @@ function formatReturnTernary(cond, a, b, isFloat = null, negate = null) {
 }
 
 const SIMPLE_ASSIGN_EXPR_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*);$/;
-const CALLEE_RESTORE_RE = /^(?:(?:[xdqwsv](?:19|2[0-9]|30))\s*=\s*(?:local_sp_[0-9A-Fa-f]+|\*\([^)]+\)\s*\(?\s*\(uintptr_t\)\(?sp\)?(?:\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+))?\)?)|sp\s*=\s*sp\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+))\s*;$/;
+const CALLEE_RESTORE_RE = /^(?:(?:[xdqwsv](?:19|2[0-9]|30))\s*=\s*(?:local_sp_[0-9A-Fa-f]+|\*\([^)]+\)\s*\(?\s*\(uintptr_t\)\(?sp\)?(?:\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+))?\)?)|sp\s*(?:=\s*sp\s*\+|\+=)\s*(?:0[xX][0-9A-Fa-f]+|\d+))\s*;$/;
 const VOID_CAST_STMT_RE = /^\(void\)\s*\([^;{}]+\)\s*;$/;
 
 function isShortPureTernaryVal(expr) {
@@ -421,6 +443,13 @@ function normalizeStateMachineRecords(live) {
         continue;
       }
     }
+    // Split compact single-line `case N: <stmt>` or `default: <stmt>` into label + indented body
+    const oneCaseM = /^(case\s+-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*:|default\s*:)\s+(.+)$/.exec(code);
+    if (oneCaseM && !/^__hexlit\d+__$/.test(oneCaseM[2].trim())) {
+      norm.push({ ...r, code: oneCaseM[1], _orig: r });
+      norm.push({ ...r, indent: r.indent + 1, code: oneCaseM[2].trim(), _orig: r });
+      continue;
+    }
     norm.push({ ...r, _orig: r });
   }
   return norm;
@@ -429,7 +458,7 @@ function normalizeStateMachineRecords(live) {
 function parseNodeTerminates(n) {
   if (!n) return false;
   if (n.t === 'xfer' || n.t === 'pending_xfer') return true;
-  if (n.t === 'stmt') return isReturnStmt(n.rec.code);
+  if (n.t === 'stmt') return isReturnStmt(n.rec.code) || isNoreturnStmt(n.rec.code);
   if (n.t === 'if' && n.then?.length > 0 && n.else?.length > 0) {
     return parseNodeTerminates(n.then[n.then.length - 1]) && parseNodeTerminates(n.else[n.else.length - 1]);
   }
@@ -628,6 +657,12 @@ function parseList(rs, k, level, sm, opts = null) {
       nodes.push({ t: 'group', recs: rs.slice(start, k), hasXfer: false });
       continue;
     }
+    if (/^(?:(?:for|while)\s*\(|do\s*\{|\{)/.test(code) && isBalancedSingleLineBlock(code)
+        && !sm.stateWordRe.test(code) && !/\bgoto\b/.test(code) && !BREAK_OR_CONT_RE.test(code)) {
+      nodes.push({ t: 'group', recs: [r], hasXfer: false });
+      k++;
+      continue;
+    }
     if (DISALLOWED_STMT_RE.test(code)) bail();
     if (code.includes(sv)) {
       const one = sm.xferOneRe.exec(code);
@@ -734,7 +769,7 @@ function lowerAll(cases, exitNodes, exitState) {
       if (n.t === 'xfer') { cur.term = { t: 'goto', to: target(n.to).id }; cur = null; continue; }
       if (n.t === 'stmt') {
         cur.items.push(n);
-        if (isReturnStmt(n.rec.code)) { cur.term = { t: 'ret' }; cur = null; }
+        if (isReturnStmt(n.rec.code) || isNoreturnStmt(n.rec.code)) { cur.term = { t: 'ret' }; cur = null; }
         continue;
       }
       if (n.t === 'group' || !n.hasXfer) {
@@ -1101,7 +1136,7 @@ function gotoForm(blocks, entry, g, isVoid) {
 
 /* ── 5. tidy the structured tree (O(N) passes) ─────────────────────────── */
 
-const isJump = (n) => n && (n.t === 'goto' || n.t === 'break' || n.t === 'continue' || n.t === 'return' || (n.t === 'stmt' && isReturnStmt(n.rec.code)));
+const isJump = (n) => n && (n.t === 'goto' || n.t === 'break' || n.t === 'continue' || n.t === 'return' || (n.t === 'stmt' && (isReturnStmt(n.rec.code) || isNoreturnStmt(n.rec.code))));
 const endsWithJump = (list) => list.length > 0 && isJump(list[list.length - 1]);
 
 function hasLoopLevel(list, kind, endIdx = list.length) {
@@ -1757,22 +1792,43 @@ function dropLabels(list, used) {
       kept.push(n);
     }
   }
-  // O(N) removal of `goto L;` right before `L:`
-  let hasFallthrough = false;
-  for (let i = 0; i + 1 < kept.length; i++) {
-    if (kept[i].t === 'goto' && kept[i + 1].t === 'label' && kept[i + 1].id === kept[i].id) {
-      hasFallthrough = true;
-      break;
+  // O(N) removal of `goto L;` right before stacked `L:` and trailing `goto L;` in `if/else` before `L:`
+  const nextLabelSetAt = (arr, startIdx) => {
+    let set = null;
+    for (let j = startIdx; j < arr.length && arr[j].t === 'label'; j++) {
+      if (!set) set = new Set();
+      set.add(arr[j].id);
     }
-  }
-  if (!hasFallthrough) return { list: kept, changed };
+    return set;
+  };
+  const stripTailGotoTo = (arm, labelSet) => {
+    if (!arm || arm.length === 0) return null;
+    const last = arm[arm.length - 1];
+    if (last.t === 'goto' && labelSet.has(last.id)) {
+      return arm.slice(0, -1);
+    }
+    return null;
+  };
   const out = [];
   for (let i = 0; i < kept.length; i++) {
-    if (i + 1 < kept.length && kept[i].t === 'goto' && kept[i + 1].t === 'label' && kept[i + 1].id === kept[i].id) {
-      changed = true;
-      continue;
+    const cur = kept[i];
+    if (i + 1 < kept.length && kept[i + 1].t === 'label') {
+      const nextLabels = nextLabelSetAt(kept, i + 1);
+      if (cur.t === 'goto' && nextLabels.has(cur.id)) {
+        changed = true;
+        continue;
+      }
+      if (cur.t === 'sif') {
+        const nt = stripTailGotoTo(cur.then, nextLabels);
+        const ne = stripTailGotoTo(cur.else, nextLabels);
+        if (nt || ne) {
+          out.push({ ...cur, then: nt ?? cur.then, else: ne ?? cur.else });
+          changed = true;
+          continue;
+        }
+      }
     }
-    out.push(kept[i]);
+    out.push(cur);
   }
   return { list: out, changed };
 }
@@ -2188,7 +2244,7 @@ function isSimpleDeclCode(code) {
 }
 
 function isJumpCode(code) {
-  return isReturnStmt(code) || BREAK_RE.test(code) || CONTINUE_RE.test(code) || GOTO_RE.test(code);
+  return isReturnStmt(code) || isNoreturnStmt(code) || BREAK_RE.test(code) || CONTINUE_RE.test(code) || GOTO_RE.test(code);
 }
 
 function findBlockClose(rs, openIdx) {
@@ -4055,9 +4111,9 @@ function passFlattenEarlyReturnElse(rs) {
   return null;
 }
 
-/** Pass 5a: inline `goto L;` when `L:` is immediately followed by a simple single-statement `return`. */
-function passInlineReturnGoto(rs) {
-  // Collect all labels immediately followed by a simple `return`
+/** Pass 5a: inline `goto L;` when `L:` is immediately followed by a short (1-3 line) `return` or void tail-exit block. */
+function passInlineReturnGoto(rs, ctx = null) {
+  // Collect all labels immediately followed by a simple `return` (or 1-line void/noreturn tail)
   const retTargets = new Map();
   const innerDecls = new Set();
   const minIndent = rs.reduce((m, r) => (!r.blank && !isLabelCode(r.code) ? Math.min(m, r.indent) : m), Infinity);
@@ -4072,18 +4128,29 @@ function passInlineReturnGoto(rs) {
     let nxt = i + 1;
     const epilogue = [];
     let nonRestore = 0;
+    let lastNonBlankInd = -1;
     while (nxt < rs.length && epilogue.length < 8) {
       if (rs[nxt].blank || isLabelCode(rs[nxt].code)) { nxt++; continue; }
       const nr = rs[nxt];
+      if (lastNonBlankInd < 0) lastNonBlankInd = nr.indent;
+      else if (nr.indent !== lastNonBlankInd) break;
       if (nr.lits && nr.lits.length > 0) break;
       if (/^return(?:\s+[^;]+)?;$/.test(nr.code)) break;
+      if (isNoreturnStmt(nr.code)) {
+        epilogue.push(nr.code);
+        nxt++;
+        break;
+      }
       if (CALLEE_RESTORE_RE.test(nr.code) || (VOID_CAST_STMT_RE.test(nr.code) && !hasSideEffectCond(nr.code))) {
         epilogue.push(nr.code);
         nxt++;
         continue;
       }
       const am = SIMPLE_ASSIGN_EXPR_RE.exec(nr.code);
-      if (am && nonRestore < 2 && !hasSideEffectCond(am[2]) && !/[*[\]]|->/.test(am[2].replace(CAST_STRIP_RE, ''))) {
+      const isSimpleStore = !am && /^\*\([^)]+\)\s*\(?[^;{}]+\)?\s*=\s*[^=][^;{}]*;$/.test(nr.code) && !hasSideEffectCond(nr.code);
+      if ((am || isSimpleStore) && nonRestore < 5 && nr.code.length <= 180
+          && !(am && hasSideEffectCond(am[2]))
+          && !/[{}]/.test(nr.code) && !isSimpleDeclCode(nr.code) && !BREAK_OR_CONT_RE.test(nr.code) && !/\bgoto\b/.test(nr.code)) {
         epilogue.push(nr.code);
         nonRestore++;
         nxt++;
@@ -4091,11 +4158,27 @@ function passInlineReturnGoto(rs) {
       }
       break;
     }
+    if (epilogue.length > 0 && isNoreturnStmt(epilogue[epilogue.length - 1])) {
+      retTargets.set(lb, epilogue);
+      continue;
+    }
     while (nxt < rs.length && (rs[nxt].blank || isLabelCode(rs[nxt].code))) nxt++;
     if (nxt < rs.length) {
       const nr = rs[nxt];
-      if ((!nr.lits || nr.lits.length === 0) && nr.code.length <= 120 && /^return(?:\s+[^;]+)?;$/.test(nr.code)) {
+      if ((!nr.lits || nr.lits.length === 0) && nr.code.length <= 240 && /^return(?:\s+[^;]+)?;$/.test(nr.code)) {
         retTargets.set(lb, [...epilogue, nr.code]);
+        continue;
+      }
+      // 1-line void-function tail statement right at the end of the function (implicit return)
+      if (ctx?.isVoid && epilogue.length === 0 && nr.indent === minIndent && nr.code.length <= 120
+          && (!nr.lits || nr.lits.length === 0) && nr.code.endsWith(';')
+          && !/[{}]/.test(nr.code) && !isSimpleDeclCode(nr.code) && !BREAK_OR_CONT_RE.test(nr.code)
+          && !/^(?:if|else|while|for|do|switch|goto|case|default)\b/.test(nr.code)) {
+        let tail = nxt + 1;
+        while (tail < rs.length && rs[tail].blank) tail++;
+        if (tail >= rs.length) {
+          retTargets.set(lb, [nr.code, 'return;']);
+        }
       }
     }
   }
@@ -4179,17 +4262,59 @@ function passInlineReturnGoto(rs) {
 
 /** Pass 5: `if (c) goto L; <middle>; L:` -> `if (!c) { <middle> } L:` and redundant `goto L; L:`. */
 function passStructureIfGoto(rs, ctx) {
-  // 5a. Drop ALL redundant `goto L;` immediately before `L:` in one O(N) pass
+  // 5a. Drop ALL redundant `goto L;` immediately before `L:` (including stacked labels and across closing `}` of non-else blocks)
   const dropGoto = new Set();
+  const hasLabelAt = (startIdx, target) => {
+    for (let k = startIdx; k < rs.length; k++) {
+      if (rs[k].blank) continue;
+      const lb = isLabelCode(rs[k].code);
+      if (!lb) return false;
+      if (lb === target) return true;
+    }
+    return false;
+  };
+  /** True if reaching the closing `}` at `closeIdx` of an enclosing `if`/`else` falls directly through to `target`. */
+  const blockExitReachesLabel = (closeIdx, target, depth = 0) => {
+    if (depth > 8 || closeIdx < 0 || closeIdx >= rs.length) return false;
+    const cRec = rs[closeIdx];
+    if (cRec.blank || cRec.code.charCodeAt(0) !== 125) return false; // '}'
+    const d = cRec.indent;
+    let open = closeIdx - 1;
+    while (open >= 0 && (rs[open].blank || rs[open].indent > d || isLabelCode(rs[open].code))) open--;
+    if (open < 0 || rs[open].indent !== d) return false;
+    if (!/^(?:if\s*\(|\}?\s*else\b)/.test(rs[open].code)) return false;
+    // Skip any attached `else if` / `else` chain at indent `d`
+    let curClose = closeIdx;
+    while (curClose < rs.length && /^\}\s*else\b/.test(rs[curClose].code)) {
+      if (!rs[curClose].code.endsWith('{')) return false;
+      curClose = findBlockClose(rs, curClose);
+      if (curClose < 0) return false;
+    }
+    if (rs[curClose].code !== '}') return false;
+    let next = curClose + 1;
+    while (next < rs.length && rs[next].blank) next++;
+    if (next >= rs.length) return false;
+    if (hasLabelAt(next, target)) return true;
+    if (rs[next].indent === d - 1 && rs[next].code.charCodeAt(0) === 125) {
+      return blockExitReachesLabel(next, target, depth + 1);
+    }
+    return false;
+  };
   for (let i = 0; i + 1 < rs.length; i++) {
     const r = rs[i];
     if (r.blank || r.code.charCodeAt(0) !== 103) continue; // 'g'
     const gm = GOTO_RE.exec(r.code);
     if (!gm || isPrecededByBracelessParent(rs, i)) continue;
+    if (hasLabelAt(i + 1, gm[1])) {
+      dropGoto.add(i);
+      continue;
+    }
     let next = i + 1;
     while (next < rs.length && rs[next].blank) next++;
-    if (next < rs.length && isLabelCode(rs[next].code) === gm[1]) {
-      dropGoto.add(i);
+    if (next < rs.length && rs[next].indent === r.indent - 1 && rs[next].code.charCodeAt(0) === 125) {
+      if (blockExitReachesLabel(next, gm[1])) {
+        dropGoto.add(i);
+      }
     }
   }
   if (dropGoto.size > 0) {
@@ -4220,8 +4345,16 @@ function passStructureIfGoto(rs, ctx) {
     for (let j = cursor; j < rs.length; j++) {
       if (rs[j].blank) continue;
       const lb = isLabelCode(rs[j].code);
-      if (lb === targetLabel) { labelIdx = j; break; }
-      if (lb != null) { safeMiddle = false; break; }
+      if (lb != null) {
+        if (lb === targetLabel || hasLabelAt(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
+      if (rs[j].indent === ind - 1 && rs[j].code.charCodeAt(0) === 125) {
+        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
       if (rs[j].indent === ind) {
         if (rs[j].code.charCodeAt(0) === 125 || CASE_RE.test(rs[j].code) || DEFAULT_RE.test(rs[j].code)) {
@@ -4284,8 +4417,16 @@ function passStructureIfGoto(rs, ctx) {
     for (let j = close + 1; j < rs.length; j++) {
       if (rs[j].blank) continue;
       const lb = isLabelCode(rs[j].code);
-      if (lb === targetLabel) { labelIdx = j; break; }
-      if (lb != null) { safeMiddle = false; break; }
+      if (lb != null) {
+        if (lb === targetLabel || hasLabelAt(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
+      if (rs[j].indent === ind - 1 && rs[j].code.charCodeAt(0) === 125) {
+        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
       if (rs[j].indent === ind) {
         if (rs[j].code.charCodeAt(0) === 125 || CASE_RE.test(rs[j].code) || DEFAULT_RE.test(rs[j].code) || isSimpleDeclCode(rs[j].code)) {
@@ -4377,6 +4518,113 @@ function passStructureIfGoto(rs, ctx) {
     for (let j = sameGotoIdx; j < rs.length; j++) out.push(rs[j]);
     return out;
   }
+
+  // 5e. Short-middle nested tail-if fold:
+  //     `if (c1) { <pre>; if (c2) { <A>; goto L; } } <short_mid (1-2 simple stmts)>; L:`
+  //     -> `if (c1) { <pre>; if (c2) { <A>; } else { <short_mid>; } } else { <short_mid>; } L:`
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || r.code.charCodeAt(0) !== 105 || !/^if\s*\(/.test(r.code)) continue;
+    if (isPrecededByBracelessParent(rs, i)) continue;
+    if (ifHead(r.code) == null) continue;
+    const ind = r.indent;
+    const close = findBlockClose(rs, i);
+    if (close < 0 || rs[close].code !== '}') continue;
+
+    // Find the last statement inside `if (c1)`; it must be a nested `if (c2)` ending in `goto L;`
+    let innerEnd = close - 1;
+    while (innerEnd > i && rs[innerEnd].blank) innerEnd--;
+    if (innerEnd <= i) continue;
+
+    let innerStart = -1;
+    let targetLabel = null;
+    let innerBodyStart = -1;
+    let innerBodyEnd = -1;
+    let innerCond = null;
+    let innerRec = null;
+
+    if (rs[innerEnd].indent === ind + 1 && rs[innerEnd].code === '}') {
+      // Braced inner `if (c2) { <A>; goto L; }`
+      let open = innerEnd - 1;
+      while (open > i && (rs[open].blank || rs[open].indent > ind + 1 || isLabelCode(rs[open].code))) open--;
+      if (open > i && rs[open].indent === ind + 1 && /^if\s*\(/.test(rs[open].code) && !isPrecededByBracelessParent(rs, open)) {
+        const ic = ifHead(rs[open].code);
+        if (ic != null) {
+          let lastIn = innerEnd - 1;
+          while (lastIn > open && rs[lastIn].blank) lastIn--;
+          const gm = lastIn > open && rs[lastIn].indent === ind + 2 ? GOTO_RE.exec(rs[lastIn].code) : null;
+          let prevIn = lastIn - 1;
+          while (prevIn > open && rs[prevIn].blank) prevIn--;
+          if (gm && !(prevIn > open && (isLabelCode(rs[prevIn].code) || BRACELESS_CTRL_RE.test(rs[prevIn].code)))) {
+            innerStart = open;
+            targetLabel = gm[1];
+            innerBodyStart = open + 1;
+            innerBodyEnd = lastIn; // exclusive of goto L;
+            innerCond = ic;
+            innerRec = rs[open];
+          }
+        }
+      }
+    } else if (rs[innerEnd].indent === ind + 2 && GOTO_RE.test(rs[innerEnd].code)) {
+      // Braceless 2-line `if (c2)\n  goto L;`
+      let prev = innerEnd - 1;
+      while (prev > i && rs[prev].blank) prev--;
+      if (prev > i && rs[prev].indent === ind + 1 && !isPrecededByBracelessParent(rs, prev)) {
+        const mg = matchIfGoto(rs, prev);
+        if (mg && mg.endIdx === innerEnd) {
+          innerStart = prev;
+          targetLabel = mg.label;
+          innerBodyStart = innerEnd;
+          innerBodyEnd = innerEnd; // empty <A>
+          innerCond = mg.cond;
+          innerRec = mg.rec;
+        }
+      }
+    }
+    if (innerStart < 0 || !targetLabel) continue;
+
+    // Collect short middle (1-2 simple statements, no labels/decls/braces/jumps) between close and L:
+    const mid = [];
+    let labelIdx = -1;
+    let ok = true;
+    for (let j = close + 1; j < rs.length; j++) {
+      if (rs[j].blank) continue;
+      const lb = isLabelCode(rs[j].code);
+      if (lb === targetLabel) { labelIdx = j; break; }
+      if (lb != null) { ok = false; break; }
+      if (rs[j].indent !== ind) { ok = false; break; }
+      if (rs[j].code.charCodeAt(0) === 125 || /[{}]/.test(rs[j].code) || isSimpleDeclCode(rs[j].code)
+          || isJumpCode(rs[j].code) || /^(?:if|else|while|for|do|switch|case|default)\b/.test(rs[j].code)) {
+        ok = false;
+        break;
+      }
+      mid.push(rs[j]);
+      if (mid.length > 2) { ok = false; break; }
+    }
+    if (!ok || labelIdx < 0 || mid.length === 0) continue;
+
+    // Check if <A> has any non-blank statements
+    let hasA = false;
+    for (let j = innerBodyStart; j < innerBodyEnd; j++) if (!rs[j].blank) { hasA = true; break; }
+
+    const out = rs.slice(0, innerStart);
+    if (hasA) {
+      out.push(ctx.makeRec(innerRec.src, ind + 1, `if (${innerCond}) {`, innerRec.lits ?? [], '', { kind: 'ctrl' }));
+      for (let j = innerBodyStart; j < innerBodyEnd; j++) out.push(rs[j]);
+      out.push(ctx.makeRec(innerRec.src, ind + 1, '} else {', [], '', { kind: 'ctrl', synthetic: true }));
+      for (let m = 0; m < mid.length; m++) out.push({ ...mid[m], indent: ind + 2 });
+      out.push(ctx.makeRec(innerRec.src, ind + 1, '}', [], '', { kind: 'ctrl', synthetic: true }));
+    } else {
+      out.push(ctx.makeRec(innerRec.src, ind + 1, `if (${ctx.negate(innerCond)}) {`, innerRec.lits ?? [], '', { kind: 'ctrl' }));
+      for (let m = 0; m < mid.length; m++) out.push({ ...mid[m], indent: ind + 2 });
+      out.push(ctx.makeRec(innerRec.src, ind + 1, '}', [], '', { kind: 'ctrl', synthetic: true }));
+    }
+    out.push(ctx.makeRec(r.src, ind, '} else {', [], '', { kind: 'ctrl', synthetic: true }));
+    for (let m = 0; m < mid.length; m++) out.push({ ...mid[m], indent: ind + 1 });
+    out.push(ctx.makeRec(r.src, ind, '}', [], '', { kind: 'ctrl', synthetic: true }));
+    for (let j = labelIdx; j < rs.length; j++) out.push(rs[j]);
+    return out;
+  }
   return null;
 }
 
@@ -4427,14 +4675,32 @@ function passMoveSingleRefReturnBlock(rs) {
       if (cur.indent < blockInd || (cur.indent === blockInd && cur.code.charCodeAt(0) === 125)) break;
       if (cur.indent !== blockInd) { valid = false; break; }
       if (isSimpleDeclCode(cur.code) || BREAK_OR_CONT_RE.test(cur.code)) { valid = false; break; }
-      // Allow simple `if (c) return ...;` (1-line, 2-line braceless, or braced return block)
+      // Allow balanced `if`/`else` sub-blocks (no labels, no decls, no loops/switch, no break/continue)
       if (/^if\s*\(/.test(cur.code)) {
-        const irb = matchIfReturnBlock(rs, end, blockInd);
-        if (irb) {
-          for (let m = end; m <= irb.endIdx; m++) block.push(rs[m]);
-          end = irb.endIdx + 1;
-          if (block.length > 16) { valid = false; break; }
-          continue;
+        if (cur.code.endsWith('{')) {
+          let chainClose = findBlockClose(rs, end);
+          let chainOk = chainClose > end;
+          while (chainOk && /^\}\s*else\b/.test(rs[chainClose].code)) {
+            if (!rs[chainClose].code.endsWith('{')) { chainOk = false; break; }
+            chainClose = findBlockClose(rs, chainClose);
+            if (chainClose < 0) { chainOk = false; break; }
+          }
+          if (chainOk && rs[chainClose].code === '}') {
+            for (let m = end; m <= chainClose; m++) {
+              const mc = rs[m].code;
+              if (!rs[m].blank && (isLabelCode(mc) || isSimpleDeclCode(mc) || BREAK_OR_CONT_RE.test(mc)
+                  || /^(?:while|for|do|switch|case|default)\b/.test(mc))) {
+                chainOk = false;
+                break;
+              }
+            }
+            if (chainOk) {
+              for (let m = end; m <= chainClose; m++) block.push(rs[m]);
+              end = chainClose + 1;
+              if (block.length > 24) { valid = false; break; }
+              continue;
+            }
+          }
         }
         const open = cur.code.indexOf('(');
         const close = open >= 0 ? matchParen(cur.code, open) : -1;
@@ -4446,7 +4712,7 @@ function passMoveSingleRefReturnBlock(rs) {
             if (!afterIf || afterIf.blank || afterIf.indent !== blockInd || !/^else\b/.test(afterIf.code)) {
               block.push(cur, rs[end + 1]);
               end += 2;
-              if (block.length > 16) { valid = false; break; }
+              if (block.length > 24) { valid = false; break; }
               continue;
             }
           } else if (isReturnStmt(rest) && !/[{}]/.test(rest)) {
@@ -4454,7 +4720,7 @@ function passMoveSingleRefReturnBlock(rs) {
             if (!afterIf || afterIf.blank || afterIf.indent !== blockInd || !/^else\b/.test(afterIf.code)) {
               block.push(cur);
               end++;
-              if (block.length > 16) { valid = false; break; }
+              if (block.length > 24) { valid = false; break; }
               continue;
             }
           }
@@ -4462,22 +4728,23 @@ function passMoveSingleRefReturnBlock(rs) {
         valid = false;
         break;
       }
+      if (cur.code.charCodeAt(0) === 123 && isBalancedSingleLineBlock(cur.code) && !/\bgoto\b/.test(cur.code)) {
+        block.push(cur);
+        end++;
+        if (block.length > 24) { valid = false; break; }
+        continue;
+      }
       if (/[{}]/.test(cur.code) || /^(?:else|while|for|do|switch|case|default)\b/.test(cur.code)) { valid = false; break; }
       block.push(cur);
       end++;
-      if (isReturnStmt(cur.code)) break;
-      if (block.length > 16) { valid = false; break; }
+      if (isReturnStmt(cur.code) || isNoreturnStmt(cur.code)) break;
+      if (block.length > 24) { valid = false; break; }
     }
-    if (!valid || block.length === 0 || !isReturnStmt(block[block.length - 1].code)) continue;
+    if (!valid || block.length === 0 || !(isReturnStmt(block[block.length - 1].code) || isNoreturnStmt(block[block.length - 1].code))) continue;
     // Ensure the block does not overlap the goto site
     if (gIdx >= i && gIdx < end) continue;
-    // Ensure no unreachable statements remain before next label or closing brace
-    let afterEnd = end;
-    while (afterEnd < rs.length && rs[afterEnd].blank) afterEnd++;
-    if (afterEnd < rs.length && !isLabelCode(rs[afterEnd].code)
-        && !(rs[afterEnd].indent < blockInd || (rs[afterEnd].indent === blockInd && rs[afterEnd].code.charCodeAt(0) === 125))) {
-      continue;
-    }
+    // Note: since `block` ends in `return` or noreturn, any following unlabelled statements at the same
+    // indent before the next label or `}` are already unreachable and safe to leave behind.
 
     const gInd = rs[gIdx].indent;
     const out = [];
@@ -4543,30 +4810,73 @@ function passSimplifySwitchGotos(rs, ctx) {
     while (afterClose < rs.length && rs[afterClose].blank) afterClose++;
     const exitLabel = afterClose < rs.length ? isLabelCode(rs[afterClose].code) : null;
 
-    // Extract switch variable name (unwrapping optional scalar cast) and check preceding `& mask` assignment
+    // Extract switch variable name (unwrapping optional scalar cast) and check preceding `& mask` or unsigned range guard
     const swExpr = stripOuterParens(sm[1].replace(CAST_STRIP_RE, '').trim());
     let bitMask = null;
+    let maxBound = null;
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(swExpr)) {
-      const maskRe = new RegExp(`^${escapeRe(swExpr)}\\s*=\\s*(?:\\([^)]+\\)\\s*)*(.+?);$`);
-      const assignRe = new RegExp(`^${escapeRe(swExpr)}\\s*(?:[+\\-*/%&|^]|<<|>>)?=`);
-      let looked = 0;
-      for (let p = i - 1; p >= 0 && looked < 4; p--) {
+      let trackedVar = swExpr;
+      let enclosingIfIdx = -1;
+      for (let p = i - 1; p >= 0 && p >= i - 10; p--) {
         const pr = rs[p];
         if (pr.blank) continue;
+        if (pr.indent === ind - 1 && /^if\s*\(/.test(pr.code) && pr.code.endsWith('{')) {
+          enclosingIfIdx = p;
+          break;
+        }
         if (pr.indent !== ind) break;
         if (isLabelCode(pr.code) || /[{}]/.test(pr.code) || /^(?:if|else|while|for|do|switch|return|goto|break|continue)\b/.test(pr.code)) break;
-        looked++;
-        const mm = maskRe.exec(pr.code);
-        if (mm) {
-          const rhs = stripOuterParens(mm[1]);
+        const assignM = new RegExp(`^${escapeRe(trackedVar)}\\s*=\\s*(.+);$`).exec(pr.code);
+        if (assignM) {
+          const rhs = stripOuterParens(assignM[1].replace(CAST_STRIP_RE, '').trim());
           const bm = /\s&\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.exec(rhs);
           if (bm) {
             const mv = num(bm[1]);
             if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) bitMask = mv;
+            break;
+          }
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs)) {
+            trackedVar = rhs;
+            continue;
           }
           break;
         }
-        if (assignRe.test(pr.code)) break;
+        if (new RegExp(`^${escapeRe(trackedVar)}\\s*(?:[+\\-*/%&|^]|<<|>>)?=`).test(pr.code)) break;
+      }
+      // Check enclosing `if (...)` for unsigned upper-bound guard on `trackedVar`
+      if (enclosingIfIdx >= 0) {
+        const ifCond = ifHead(rs[enclosingIfIdx].code);
+        if (ifCond) {
+          const tv = escapeRe(trackedVar);
+          // Direct `(uint32_t)v <= MAX` or `!(v > MAX)` or `v < MAX`
+          const leM = new RegExp(`^(?:\\((?:unsigned|uint32_t|uint64_t|uint64)\\)\\s*)?${tv}\\s*(<=|<)\\s*(0[xX][0-9A-Fa-f]+|\\d+)[uUlL]*$`).exec(stripOuterParens(ifCond));
+          if (leM) {
+            const mv = num(leM[2]) - (leM[1] === '<' ? 1 : 0);
+            if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) maxBound = mv;
+          }
+          // ARM64 CMP + B.HI pattern: `{ uint32_t __ca = (uint32_t)v, __cb = (uint32_t)MAX; ... __hex_nzcv = ...; }`
+          // followed by `if (!((__hex_nzcv & 2u) != 0u && (__hex_nzcv & 4u) == 0u)) {`
+          if (maxBound == null && /^!\(\(__hex_nzcv\s*&\s*2u\)\s*!=\s*0u\s*&&\s*\(__hex_nzcv\s*&\s*4u\)\s*==\s*0u\)$/.test(stripOuterParens(ifCond))) {
+            // Walk up to 4 lines before enclosingIfIdx looking for the __hex_nzcv CMP assignment (allowing simple alias copy)
+            let cmpVar = trackedVar;
+            for (let q = enclosingIfIdx - 1; q >= 0 && q >= enclosingIfIdx - 6; q--) {
+              const qr = rs[q];
+              if (qr.blank) continue;
+              if (qr.indent !== rs[enclosingIfIdx].indent) break;
+              const cmpM = /^\{\s*uint(?:32|64)_t\s+__ca\s*=\s*(?:\([^)]+\)\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*__cb\s*=\s*(?:\([^)]+\)\s*)*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*;/.exec(qr.code);
+              if (cmpM && qr.code.includes('__hex_nzcv')) {
+                if (cmpM[1] === cmpVar) {
+                  const mv = num(cmpM[2]);
+                  if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) maxBound = mv;
+                }
+                break;
+              }
+              const aliasM = new RegExp(`^${escapeRe(cmpVar)}\\s*=\\s*(?:\\([^)]+\\)\\s*)*([A-Za-z_][A-Za-z0-9_]*)\\s*;$`).exec(qr.code);
+              if (aliasM) { cmpVar = aliasM[1]; continue; }
+              if (qr.code.includes('__hex_nzcv')) break;
+            }
+          }
+        }
       }
     }
 
@@ -4634,12 +4944,13 @@ function passSimplifySwitchGotos(rs, ctx) {
       }
     }
 
-    // 2. Prune provably unreachable single-line `case K:` arms under `& bitMask`
+    // 2. Prune provably unreachable single-line `case K:` arms under `& bitMask` or unsigned `<= maxBound`
     let kept = [];
     for (let a = 0; a < arms.length; a++) {
       const arm = arms[a];
-      if (bitMask != null && arm.kind === 'case' && arm.singleLine && !hasFallthroughIn[a] && arm.terminates
-          && (arm.val < 0 || (arm.val & ~bitMask) !== 0)) {
+      const outOfMask = bitMask != null && (arm.val < 0 || (arm.val & ~bitMask) !== 0);
+      const outOfBound = maxBound != null && (arm.val < 0 || arm.val > maxBound);
+      if ((outOfMask || outOfBound) && arm.kind === 'case' && arm.singleLine && !hasFallthroughIn[a] && arm.terminates) {
         changed = true;
         continue;
       }
@@ -4702,6 +5013,112 @@ function passSimplifySwitchGotos(rs, ctx) {
     return out;
   }
   return null;
+}
+
+/** Pass 5g: drop unreachable `goto L;` immediately after a guaranteed noreturn call (e.g. `__stack_chk_fail();`). */
+function passDropDeadAfterNoreturn(rs) {
+  const drop = new Set();
+  for (let i = 0; i + 1 < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || !isNoreturnStmt(r.code) || isPrecededByBracelessParent(rs, i)) continue;
+    let j = i + 1;
+    while (j < rs.length && rs[j].blank) j++;
+    if (j < rs.length && rs[j].indent === r.indent && GOTO_RE.test(rs[j].code)) {
+      drop.add(j);
+    }
+  }
+  return drop.size > 0 ? rs.filter((_, idx) => !drop.has(idx)) : null;
+}
+
+/** Pass 5h: rewrite loop-exit `goto L_after;` -> `break;` and `while` loop-header `goto L_head;` -> `continue;`. */
+function passLoopGotoToBreakContinue(rs) {
+  let out = null;
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || r.code.charCodeAt(r.code.length - 1) !== 123 || !LOOP_OPEN_RE.test(r.code)) continue;
+    const close = findBlockClose(rs, i);
+    if (close < 0) continue;
+    const loopInd = r.indent;
+    const isWhile = /^while\s*\(/.test(r.code);
+    const isWhileOne = WHILE_ONE_RE.test(r.code);
+
+    // Collect exit labels immediately after the loop close
+    const exitLabels = new Set();
+    for (let j = close + 1; j < rs.length; j++) {
+      if (rs[j].blank) continue;
+      const lb = isLabelCode(rs[j].code);
+      if (!lb) break;
+      exitLabels.add(lb);
+    }
+
+    // Collect header labels for `while` loops (never `for` or `do`, because `continue;` skips `for` init and jumps to `do` condition)
+    const headLabels = new Set();
+    if (isWhile) {
+      for (let j = i - 1; j >= 0; j--) {
+        if (rs[j].blank) continue;
+        const lb = isLabelCode(rs[j].code);
+        if (!lb) break;
+        headLabels.add(lb);
+      }
+      if (isWhileOne) {
+        for (let j = i + 1; j < close; j++) {
+          if (rs[j].blank) continue;
+          const lb = isLabelCode(rs[j].code);
+          if (!lb) break;
+          headLabels.add(lb);
+        }
+      }
+    }
+    if (exitLabels.size === 0 && headLabels.size === 0) continue;
+
+    const brkStack = [];
+    const contStack = [];
+    for (let k = i + 1; k < close; k++) {
+      const cur = rs[k];
+      if (cur.blank) continue;
+      const code = cur.code;
+      const ind = cur.indent;
+      while (brkStack.length > 0 && ind <= brkStack[brkStack.length - 1]) {
+        if (ind === brkStack[brkStack.length - 1] && code.charCodeAt(0) === 125) { brkStack.pop(); break; }
+        if (isLabelCode(code)) break;
+        brkStack.pop();
+      }
+      while (contStack.length > 0 && ind <= contStack[contStack.length - 1]) {
+        if (ind === contStack[contStack.length - 1] && code.charCodeAt(0) === 125) { contStack.pop(); break; }
+        if (isLabelCode(code)) break;
+        contStack.pop();
+      }
+      if (code.charCodeAt(code.length - 1) === 123) {
+        if (LOOP_OR_SWITCH_OPEN_RE.test(code)) brkStack.push(ind);
+        if (LOOP_OPEN_RE.test(code)) contStack.push(ind);
+        continue;
+      }
+      if (!code.includes('goto')) continue;
+      const gm = GOTO_RE.exec(code);
+      if (gm) {
+        if (brkStack.length === 0 && exitLabels.has(gm[1])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = 'break;';
+        } else if (contStack.length === 0 && headLabels.has(gm[1])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = 'continue;';
+        }
+        continue;
+      }
+      // Single-line `if (c) goto L;`
+      const igm = /^(if\s*\(.+\)\s*)goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(code);
+      if (igm) {
+        if (brkStack.length === 0 && exitLabels.has(igm[2])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = `${igm[1]}break;`;
+        } else if (contStack.length === 0 && headLabels.has(igm[2])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = `${igm[1]}continue;`;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /** Pass 6: remove unreferenced labels. */
@@ -4785,6 +5202,8 @@ export function structureLoops(recs, options = {}) {
       passFactorCommonIfElseTail,
       (rs) => passCanonicalizeIfElse(rs, ctx),
       (rs) => passMergeNestedIf(rs, ctx),
+      passDropDeadAfterNoreturn,
+      passLoopGotoToBreakContinue,
       (rs) => passSimplifyWhileOne(rs, ctx),
       (rs) => passWhileToFor(rs, ctx),
       (rs) => passDoWhileToFor(rs, ctx),
@@ -4793,14 +5212,14 @@ export function structureLoops(recs, options = {}) {
       (rs) => (options.skipFlattenElse ? null : passFlattenEarlyReturnElse(rs)),
       (rs) => passStructureIfGoto(rs, ctx),
       passMergeConsecutiveIfJump,
-      passInlineReturnGoto,
+      (rs) => passInlineReturnGoto(rs, ctx),
       passMoveSingleRefReturnBlock,
       (rs) => passSimplifySwitchGotos(rs, ctx),
       passRemoveUnusedLabels,
     ];
 
     let anyChanged = false;
-    for (let iter = 0; iter < 8; iter++) {
+    for (let iter = 0; iter < 32; iter++) {
       let stepChanged = false;
       for (let p = 0; p < passes.length; p++) {
         const next = passes[p](cur);

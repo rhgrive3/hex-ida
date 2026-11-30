@@ -204,3 +204,143 @@ test('recognizes renamed frame pointer declarations when rec.kind is stmt (strin
   assert.doesNotMatch(code, /__hex_stack_frame|\bstack_ptr\b|stack_buf/);
   assert.match(code, /local_frame_/);
 });
+
+test('promotes void function with two-stage epilogue and FP callee-saved reloads without explicit return', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 x19 = 0;',
+    '    uint64 x29 = 0;',
+    '    uint64 x30 = 0;',
+    '    double d8 = 0.0;',
+    '    sp = sp - 64;',
+    '    *(uint64 *)(uintptr_t)sp = x29;',
+    '    *(uint64 *)((uintptr_t)(sp) + 8) = x30;',
+    '    *(uint64 *)((uintptr_t)(sp) + 16) = x19;',
+    '    *(double *)((uintptr_t)(sp) + 24) = d8;',
+    '    sp = sp - 0x200;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 42;',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 0x200;',
+    '    d8 = *(double *)((uintptr_t)(sp) + 24);',
+    '    x19 = *(uint64 *)((uintptr_t)(sp) + 16);',
+    '    x29 = *(uint64 *)(uintptr_t)sp;',
+    '    x30 = *(uint64 *)((uintptr_t)(sp) + 8);',
+    '    sp = sp + 64;',
+    '    (void)(x0);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res, 'should promote void function with two-stage epilogue and FP reloads');
+  const code = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(code, /__hex_stack_frame|\bsp\b/);
+  assert.match(code, /local_frame_/);
+});
+
+test('promotes no-op sp save/restore across loop and emits _Alignas(16) for bitwise stack pointer OR', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 x0 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x10 = 0;',
+    '    uint64 x29 = 0;',
+    '    sp = sp - 32;',
+    '    *(uint64 *)(uintptr_t)sp = x29;',
+    '    sp = sp - 0x100;',
+    '    x0 = sp;',
+    '    x10 = sp;',
+    '    x10 = x10 | 4;',
+    '    do {',
+    '        *(uint32_t *)((uintptr_t)(x10) - 4) = (uint32_t)x8;',
+    '        x10 = x10 + 8;',
+    '        x8 = x8 + 4;',
+    '    } while (x8 != 16);',
+    '    x1 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '    sp = x0;',
+    '    sp = sp + 0x100;',
+    '    x29 = *(uint64 *)(uintptr_t)sp;',
+    '    sp = sp + 32;',
+    '    (void)(x1);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res, 'should promote no-op sp save/restore with bitwise | 4 pointer op');
+  const code = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(code, /__hex_stack_frame|\bsp\b/);
+  assert.match(code, /_Alignas\(16\)\s+uint8_t\s+stack_buf\[\d+\]\s*=\s*\{0\};/);
+});
+
+test('promotes shrink-wrapped goto function with epilogue sp = x29 frame-pointer restore', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 x0 = arg0;',
+    '    uint64 x29 = 0;',
+    '    uint64 x30 = 0;',
+    '    if (x0 == 0) {',
+    '        return 0;',
+    '    }',
+    '    sp = sp - 32;',
+    '    *(uint64 *)(uintptr_t)sp = x29;',
+    '    *(uint64 *)((uintptr_t)(sp) + 8) = x30;',
+    '    x29 = sp;',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 12) = (uint32_t)x0;',
+    '    if (x0 > 10) goto L_done;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 12) = 10;',
+    'L_done:',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 12);',
+    '    sp = x29;',
+    '    x29 = *(uint64 *)(uintptr_t)sp;',
+    '    x30 = *(uint64 *)((uintptr_t)(sp) + 8);',
+    '    sp = sp + 32;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res, 'should promote shrink-wrapped goto function with epilogue sp = x29');
+  const code = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(code, /__hex_stack_frame|\bsp\b/);
+  assert.match(code, /local_frame_/);
+});
+
+test('promotes escape-only leaf stack buffer without direct constant-offset accesses', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    sp = sp - 64;',
+    '    x9 = sp;',
+    '    do {',
+    '        *(uint32_t *)((uintptr_t)(x9) + x8) = (uint32_t)x8;',
+    '        x8 = x8 + 4;',
+    '    } while (x8 != 64);',
+    '    sp = sp + 64;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res, 'should promote escape-only leaf stack buffer');
+  const code = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(code, /__hex_stack_frame|\bsp\b/);
+  assert.match(code, /stack_buf/);
+});
+
+test('still bails on genuine dynamic VLA/alloca with sp = x8 followed by sp = x29', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 x0 = arg0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x29 = 0;',
+    '    sp = sp - 16;',
+    '    *(uint64 *)(uintptr_t)sp = x29;',
+    '    x29 = sp;',
+    '    x8 = sp;',
+    '    x8 = x8 - x0;',
+    '    sp = x8;',
+    '    *(uint32_t *)(uintptr_t)x8 = 1;',
+    '    sp = x29;',
+    '    x29 = *(uint64 *)(uintptr_t)sp;',
+    '    sp = sp + 16;',
+    '    return 1;',
+  ]);
+  assert.equal(promoteStackSlots(body, 1), null, 'genuine dynamic VLA/alloca must still bail');
+});

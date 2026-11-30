@@ -171,6 +171,36 @@ export class SymbolIndex {
         }
       }
     }
+    this.dwarfTypes = new Map();
+    if (r.dwarfTypes instanceof Map) {
+      for (const [name, def] of r.dwarfTypes.entries()) {
+        if (typeof name === 'string' && name && def && typeof def === 'object') {
+          this.dwarfTypes.set(name, def);
+        }
+      }
+    } else if (r.dwarfTypes && typeof r.dwarfTypes === 'object') {
+      for (const [name, def] of Object.entries(r.dwarfTypes)) {
+        if (typeof name === 'string' && name && def && typeof def === 'object') {
+          this.dwarfTypes.set(name, def);
+        }
+      }
+    }
+    this.functionDwarfTypes = new Map();
+    if (r.functionDwarfTypes instanceof Map) {
+      for (const [k, info] of r.functionDwarfTypes.entries()) {
+        const big = canonicalMetadataAddress(k);
+        if (big != null && info && typeof info === 'object') {
+          this.functionDwarfTypes.set(big.toString(), info);
+        }
+      }
+    } else if (r.functionDwarfTypes && typeof r.functionDwarfTypes === 'object') {
+      for (const [k, info] of Object.entries(r.functionDwarfTypes)) {
+        const big = canonicalMetadataAddress(k);
+        if (big != null && info && typeof info === 'object') {
+          this.functionDwarfTypes.set(big.toString(), info);
+        }
+      }
+    }
     this.functionTopologyRevision = 0;
     this.functionTopologyEnds = new Map();
     this.gen = ++SymbolIndex.gen;  // 解説のキャッシュ鍵に使う
@@ -363,6 +393,28 @@ export class SymbolIndex {
     const big = canonicalMetadataAddress(addr);
     if (big == null) return null;
     return this.funcPrototypes.get(big.toString()) || null;
+  }
+
+  /** DWARF struct/union 型定義を型名で引く。なければ null。 */
+  dwarfTypeByName(name) {
+    if (typeof name !== 'string' || !name) return null;
+    const direct = this.dwarfTypes.get(name);
+    if (direct) return direct;
+    const stripped = name.replace(/^(?:const|volatile)\s+/g, '').replace(/^(?:struct|union|class)\s+/, '').trim();
+    return stripped ? (this.dwarfTypes.get(stripped) || null) : null;
+  }
+
+  /** すべての DWARF struct/union 型定義を plain object で返す。空なら null。 */
+  allDwarfTypes() {
+    if (this.dwarfTypes.size === 0) return null;
+    return Object.fromEntries(this.dwarfTypes.entries());
+  }
+
+  /** DWARF から取得した関数ごとの struct/union ポインタ型情報をアドレスで引く。なければ null。 */
+  functionDwarfTypesAt(addr) {
+    const big = canonicalMetadataAddress(addr);
+    if (big == null) return null;
+    return this.functionDwarfTypes.get(big.toString()) || null;
   }
 
   get symbolCount() { return this.addrs.length; }
