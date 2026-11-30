@@ -18,6 +18,7 @@
 const IDENT_RE = /(?<![0-9A-Za-z_.])(?<!->)[A-Za-z_][A-Za-z0-9_]*/g;
 const SCALAR_DECL_RE = /^((?:(?:unsigned|signed|const)\s+)*(?:uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64|128)(?:_t)?|__int(?:8|16|32|64|128)|_DWORD|_QWORD|_WORD|_BYTE|_OWORD|float|double|size_t|uintptr_t|intptr_t|bool|_Bool|long\s+long|int|long|short|char)(?:\s*\*+)?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*([^;]+))?;$/;
 const ARRAY_DECL_RE = /^(?:(?:unsigned|signed|const|static|volatile)\s+)*(?:uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64|128)(?:_t)?|__int(?:8|16|32|64|128)|_DWORD|_QWORD|_WORD|_BYTE|_OWORD|float|double|size_t|uintptr_t|intptr_t|bool|_Bool|long\s+long|int|long|short|char)(?:\s*\*+)?\s+[A-Za-z_][A-Za-z0-9_]*\s*\[[^\]]*\]\s*(?:=\s*[^;]+)?;$/;
+const CPP_SCOPED_DECL_RE = /^(?:(?:unsigned|signed|const|static|volatile)\s+)*(?:uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64|128)(?:_t)?|__int(?:8|16|32|64|128)|_DWORD|_QWORD|_WORD|_BYTE|_OWORD|float|double|size_t|uintptr_t|intptr_t|bool|_Bool|long\s+long|int|long|short|char)(?:\s*\*+)?\s+(?:[A-Za-z_][A-Za-z0-9_]*::)+[A-Za-z_][A-Za-z0-9_]*\s*(?:=\s*[^;]+)?;$/;
 const PLAIN_COPY_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*);$/;
 const U32_COPY_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\((?:uint32_t|uint32|unsigned\s+int)\)\s*\(?([A-Za-z_][A-Za-z0-9_]*)\)?;$/;
 const CAST_COPY_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(([^()]+)\)\s*\(?([A-Za-z_][A-Za-z0-9_]*)\)?;$/;
@@ -38,12 +39,33 @@ const STACK_LOCAL_RE = /^local_(?:sp|frame)_([0-9A-Fa-f]+)_*$/;
 const PURE_SIMD_CALL_RE = /^v(?:add|sub|mul|mla|mls|and|orr|eor|bic|orn|neg|abs|min|max|ceq|cgt|cge|clt|cle|tst|shl|shr|ext|dup|zip|uzp|trn|rev|cnt|clz|cls|rbit|bsl|bit|bif|mov|get|set|combine|copy|cvt|recpe|rsqrte|sqrt|div|fma|fms|ld|st)[a-z0-9_]*$/i;
 const CALL_NAME_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
 const CALL_KEYWORDS = new Set(['if', 'while', 'for', 'switch', 'return', 'sizeof']);
-const U32_TYPE_RE = /^(?:uint32_t|uint32|unsigned int|_DWORD)$/;
+const U32_OR_NARROW_U_RE = /^(?:uint32_t|uint32|unsigned int|_DWORD|uint16_t|uint16|unsigned short|_WORD|uint8_t|uint8|unsigned char|_BYTE)$/;
 const LOW32_CAST_BEFORE_RE = /\(\s*(?:uint32_t|int32_t|uint32|int32|unsigned\s+int|int|uint16_t|int16_t|uint16|int16|uint8_t|int8_t|uint8|int8)\s*\)\s*$/;
 const EXPLICIT_INT_CAST_BEFORE_RE = /\(\s*(?:(?:unsigned|signed)\s+)?(?:uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|__int(?:8|16|32|64)|uintptr_t|intptr_t|size_t|int|short|char|long(?:\s+long)?)\s*\)\s*$/;
 const C_NON_VAR_IDENTS = new Set(['true', 'false', 'NULL', 'nullptr', 'sizeof', 'return', 'if', 'else', 'while', 'do', 'for', 'switch', 'case', 'default', 'break', 'continue', 'goto']);
 const NARROW_INT_TYPES = new Set(['u32', 'i32', 'u16', 'i16', 'u8', 'i8', 'bool']);
+const INT_WIDTH = new Map([['u64', 64], ['i64', 64], ['u32', 32], ['i32', 32], ['u16', 16], ['i16', 16], ['u8', 8], ['i8', 8]]);
+const PLAIN_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FOR_HEAD_RE = /^for\s*\((.*)\)\s*\{$/;
+const FOR_DECL_INIT_RE = /^(?:unsigned|signed|const|uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|__int(?:8|16|32|64)|_DWORD|_QWORD|int|long|short|char|size_t|uintptr_t|intptr_t)\b/;
 const MAX_CFG_NODES = 4000;
+
+function splitForHeader(inner) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (ch === ';' && depth === 0) {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  return parts.length === 3 ? parts : null;
+}
 
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
@@ -319,10 +341,9 @@ function isPureDeadDef(n) {
 function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const rs = recs.filter((r) => !r.blank && !r.removed);
   if (!rs.length) return null;
-  if (rs.some((r) => /^for\s*\(/.test(r.code))) return null;
 
   // declarations sit at the top; statements follow
-  const declOnly = (r) => r.indent === bodyIndent && ((isDeclRec ? isDeclRec(r) : r.kind === 'decl') || SCALAR_DECL_RE.test(r.code) || ARRAY_DECL_RE.test(r.code));
+  const declOnly = (r) => r.indent === bodyIndent && ((isDeclRec ? isDeclRec(r) : r.kind === 'decl') || SCALAR_DECL_RE.test(r.code) || ARRAY_DECL_RE.test(r.code) || CPP_SCOPED_DECL_RE.test(r.code));
   const first = rs.findIndex((r) => !declOnly(r));
   const declEnd = first < 0 ? rs.length : first;
 
@@ -331,6 +352,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const declCanon = new Map();
   const declRecOf = new Map();
   const declIsParamInit = new Set();
+  const declParamInit = new Map();
   const paramNames = new Set();
   const tracked = new Set(candidates);
   for (let i = 0; i < declEnd; i++) {
@@ -340,14 +362,19 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     const [, rawType, name, initExpr] = m;
     if (name.startsWith('__')) continue;
     const nt = normType(rawType);
+    const ct = canonType(nt);
     declType.set(name, nt);
-    declCanon.set(name, canonType(nt));
+    declCanon.set(name, ct);
     declRecOf.set(name, r);
     if (initExpr) {
-      const pid = extractParamInitIdent(initExpr);
+      const trimmedInit = initExpr.trim();
+      const pid = extractParamInitIdent(trimmedInit);
       if (pid && !declType.has(pid)) {
         declIsParamInit.add(name);
         paramNames.add(pid);
+        if (PLAIN_IDENT_RE.test(trimmedInit) && INT_WIDTH.has(ct) && !/^(?:a[1-8]|arg\d+|sp|fp|lr)$/.test(pid)) {
+          declParamInit.set(name, pid);
+        }
       }
     }
     tracked.add(name);
@@ -390,105 +417,182 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   let hasAnyCallOrStore = false;
   const externWrites = new Set();
 
+  const seenTracked = new Set();
+  const seenExtern = new Set();
+
   // classify a record's reads and writes
   const classify = (n) => {
     const code = n.r.code;
-    const asg = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
-    const comp = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]|<<|>>)=\s*(.+);$/.exec(code);
-    const inc = /^(?:(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+\+|--));$/.exec(code);
+    const hasEq = code.indexOf('=') >= 0;
+    const hasIncDec = code.indexOf('++') >= 0 || code.indexOf('--') >= 0;
     let defName = null;
     let rhsStart = 0;
     let rhsStr = '';
-    if (asg && tracked.has(asg[1])) {
-      defName = asg[1];
-      rhsStart = code.indexOf('=') + 1;
-      rhsStr = asg[2];
-      n.defKind = 'plain';
-      n.rhs = rhsStr;
-      n.defAt = code.indexOf(defName);
-      const cm = PLAIN_COPY_RE.exec(code);
-      if (cm && cm[1] !== cm[2]) {
-        if (tracked.has(cm[2])) n.copySrc = cm[2];
-        else if (!C_NON_VAR_IDENTS.has(cm[2]) && !cm[2].startsWith('global_') && !cm[2].startsWith('__')) {
-          n.copyExternSrc = cm[2];
-        }
-      } else {
-        const um = U32_COPY_RE.exec(code);
-        if (um) {
-          if (um[1] === um[2]) {
-            if (tracked.has(um[2])) n.copyU32 = true;
-          } else if (tracked.has(um[2])) {
-            n.copySrc = um[2];
-            n.copyU32 = true;
-          } else if (!C_NON_VAR_IDENTS.has(um[2]) && !um[2].startsWith('global_') && !um[2].startsWith('__')) {
-            n.copyExternSrc = um[2];
-            n.copyU32 = true;
+    if (hasEq) {
+      const asg = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
+      if (asg && tracked.has(asg[1])) {
+        defName = asg[1];
+        rhsStart = code.indexOf('=') + 1;
+        rhsStr = asg[2];
+        n.defKind = 'plain';
+        n.rhs = rhsStr;
+        n.defAt = code.indexOf(defName);
+        const cm = PLAIN_COPY_RE.exec(code);
+        if (cm && cm[1] !== cm[2]) {
+          if (tracked.has(cm[2])) n.copySrc = cm[2];
+          else if (!C_NON_VAR_IDENTS.has(cm[2]) && !cm[2].startsWith('global_') && !cm[2].startsWith('__')) {
+            n.copyExternSrc = cm[2];
           }
         } else {
-          const castM = CAST_COPY_RE.exec(code);
-          if (castM && castM[1] !== castM[3] && tracked.has(castM[3])) {
-            const cDst = declCanon.get(castM[1]);
-            const cSrc = declCanon.get(castM[3]);
-            if (cDst && cSrc && cDst === cSrc && canonType(castM[2]) === cDst) {
-              n.copySrc = castM[3];
-              n.copyIdentCast = true;
+          const um = U32_COPY_RE.exec(code);
+          if (um) {
+            if (um[1] === um[2]) {
+              if (tracked.has(um[2])) n.copyU32 = true;
+            } else if (tracked.has(um[2])) {
+              n.copySrc = um[2];
+              n.copyU32 = true;
+            } else if (!C_NON_VAR_IDENTS.has(um[2]) && !um[2].startsWith('global_') && !um[2].startsWith('__')) {
+              n.copyExternSrc = um[2];
+              n.copyU32 = true;
+            }
+          } else {
+            const castM = CAST_COPY_RE.exec(code);
+            if (castM && castM[1] !== castM[3] && tracked.has(castM[3])) {
+              const cDst = declCanon.get(castM[1]);
+              const cSrc = declCanon.get(castM[3]);
+              const cCast = canonType(castM[2]);
+              if (cDst && cSrc && cDst === cSrc && cCast === cDst) {
+                n.copySrc = castM[3];
+                n.copyIdentCast = true;
+              } else if (cDst === 'i32' && cSrc === 'u64' && (cCast === 'i32' || cCast === 'u32')) {
+                n.copySrc = castM[3];
+                n.copyU32 = true;
+              } else if (INT_WIDTH.has(cDst) && INT_WIDTH.has(cSrc) && INT_WIDTH.get(cDst) < INT_WIDTH.get(cSrc) && cCast === cDst) {
+                n.copySrc = castM[3];
+                n.copyLow32Only = true;
+              }
             }
           }
         }
+      } else {
+        const comp = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]|<<|>>)=\s*(.+);$/.exec(code);
+        if (comp && tracked.has(comp[1])) {
+          defName = comp[1];
+          rhsStr = comp[2];
+          n.defKind = 'update';
+          n.rhs = rhsStr;
+          n.defAt = code.indexOf(defName);
+        } else if (code.startsWith('{') && code.endsWith('}')) {
+          const bm = /^(\{[\s\S]*;\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(__[A-Za-z0-9_]+);\s*\}$/.exec(code);
+          if (bm && tracked.has(bm[2])) {
+            defName = bm[2];
+            rhsStr = bm[1];
+            n.defKind = 'block';
+            n.defAt = bm[1].length;
+          }
+        }
       }
-    } else if (comp && tracked.has(comp[1])) {
-      defName = comp[1];
-      rhsStr = comp[2];
-      n.defKind = 'update';
-      n.rhs = rhsStr;
-      n.defAt = code.indexOf(defName);
-    } else if (inc && tracked.has(inc[1] || inc[2])) {
-      defName = inc[1] || inc[2];
-      n.defKind = 'update';
-      n.defAt = code.indexOf(defName);
-    } else if (code.startsWith('{') && code.endsWith('}')) {
-      const bm = /^(\{[\s\S]*;\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(__[A-Za-z0-9_]+);\s*\}$/.exec(code);
-      if (bm && tracked.has(bm[2])) {
-        defName = bm[2];
-        rhsStr = bm[1];
-        n.defKind = 'block';
-        n.defAt = bm[1].length;
+    } else if (hasIncDec) {
+      const inc = /^(?:(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+\+|--));$/.exec(code);
+      if (inc && tracked.has(inc[1] || inc[2])) {
+        defName = inc[1] || inc[2];
+        n.defKind = 'update';
+        n.defAt = code.indexOf(defName);
       }
     }
-    const idents = identsIn(code);
-    const seenTracked = new Set();
-    const seenExtern = new Set();
-    for (const { name, at } of idents) {
+
+    seenTracked.clear();
+    seenExtern.clear();
+    IDENT_RE.lastIndex = 0;
+    let im;
+    while ((im = IDENT_RE.exec(code)) !== null) {
+      const name = im[0];
+      const at = im.index;
       if (tracked.has(name)) {
         seenTracked.add(name);
         if (defName === name && n.defKind === 'plain' && at < rhsStart) continue;
         if (defName === name && (n.defKind === 'update' || n.defKind === 'block') && at === n.defAt) continue;
-        n.uses.push({ name, at });
+        n.uses.push({ name, at, vi: -1 });
       } else if (!C_NON_VAR_IDENTS.has(name) && !name.startsWith('__')) {
         seenExtern.add(name);
       }
     }
     if (defName) n.defs.push(defName);
-    if (n.defKind === 'update') n.uses.push({ name: defName, at: -1, update: true });
+    if (n.defKind === 'update') n.uses.push({ name: defName, at: -1, update: true, vi: -1 });
 
-    if (!hasAnyCallOrStore && (hasGeneralCall(code) || (!defName && /^\*/.test(code)))) {
+    if (!hasAnyCallOrStore && (hasGeneralCall(code) || (!defName && code.charCodeAt(0) === 42))) {
       hasAnyCallOrStore = true;
     }
 
-    const codeNoAnd = code.replace(/&&/g, '  ');
-    const rhsNoAnd = rhsStr ? rhsStr.replace(/&&/g, '  ') : '';
-    const memStore = !defName && /^\*/.test(codeNoAnd) ? /^([^=]+?)\s*(?:<<|>>|[-+*/%&|^])?=(?!=)\s*(.+);$/.exec(codeNoAnd) : null;
+    if (hasEq || hasIncDec || code.indexOf('&') >= 0) {
+      const codeNoAnd = code.indexOf('&&') >= 0 ? code.replace(/&&/g, '  ') : code;
+      const rhsNoAnd = rhsStr ? (rhsStr.indexOf('&&') >= 0 ? rhsStr.replace(/&&/g, '  ') : rhsStr) : '';
+      const memStore = !defName && codeNoAnd.charCodeAt(0) === 42 ? /^([^=]+?)\s*(?:<<|>>|[-+*/%&|^])?=(?!=)\s*(.+);$/.exec(codeNoAnd) : null;
+      for (const v of seenTracked) {
+        const re = opaqueWriteRe(v);
+        let hit = false;
+        if (v === defName) hit = !!(rhsNoAnd && re.test(rhsNoAnd));
+        else if (memStore) hit = nonAssignOpaqueRe(v).test(memStore[1]) || re.test(memStore[2]);
+        else hit = re.test(codeNoAnd);
+        if (hit) {
+          tracked.delete(v);
+          splitVars.delete(v);
+        }
+      }
+      for (const v of seenExtern) {
+        if (externWrites.has(v)) continue;
+        if (opaqueWriteRe(v).test(codeNoAnd)) externWrites.add(v);
+      }
+    }
+  };
+
+  const classifyFor = (n, initStr, condStr, stepStr) => {
+    const code = n.r.code;
+    seenTracked.clear();
+    seenExtern.clear();
+    IDENT_RE.lastIndex = 0;
+    let im;
+    while ((im = IDENT_RE.exec(code)) !== null) {
+      const name = im[0];
+      const at = im.index;
+      if (tracked.has(name)) {
+        seenTracked.add(name);
+        n.uses.push({ name, at, vi: -1 });
+      } else if (!C_NON_VAR_IDENTS.has(name) && !name.startsWith('__')) {
+        seenExtern.add(name);
+      }
+    }
+    if (!hasAnyCallOrStore && hasGeneralCall(code)) hasAnyCallOrStore = true;
+    const initNoAnd = initStr.indexOf('&&') >= 0 ? initStr.replace(/&&/g, '  ') : initStr;
+    const condNoAnd = condStr.indexOf('&&') >= 0 ? condStr.replace(/&&/g, '  ') : condStr;
+    const stepNoAnd = stepStr.indexOf('&&') >= 0 ? stepStr.replace(/&&/g, '  ') : stepStr;
+    const writtenInLoop = [];
     for (const v of seenTracked) {
       const re = opaqueWriteRe(v);
-      let hit = false;
-      if (v === defName) hit = !!(rhsNoAnd && re.test(rhsNoAnd));
-      else if (memStore) hit = nonAssignOpaqueRe(v).test(memStore[1]) || re.test(memStore[2]);
-      else hit = re.test(codeNoAnd);
-      if (hit) {
+      const addrRe = new RegExp(String.raw`&\s*${v}\b(?!\s*[&=])`);
+      if (addrRe.test(initNoAnd) || addrRe.test(condNoAnd) || addrRe.test(stepNoAnd) || re.test(condNoAnd)) {
+        tracked.delete(v);
+        splitVars.delete(v);
+        continue;
+      }
+      if (re.test(initNoAnd) || re.test(stepNoAnd)) {
+        writtenInLoop.push(v);
+        splitVars.delete(v);
+      }
+    }
+    if (writtenInLoop.length === 1) {
+      const lv = writtenInLoop[0];
+      n.defs.push(lv);
+      n.defKind = 'update';
+      n.defAt = -1;
+      n.uses.push({ name: lv, at: -1, update: true, vi: -1 });
+    } else if (writtenInLoop.length > 1) {
+      for (const v of writtenInLoop) {
         tracked.delete(v);
         splitVars.delete(v);
       }
     }
+    const codeNoAnd = code.indexOf('&&') >= 0 ? code.replace(/&&/g, '  ') : code;
     for (const v of seenExtern) {
       if (externWrites.has(v)) continue;
       if (opaqueWriteRe(v).test(codeNoAnd)) externWrites.add(v);
@@ -499,7 +603,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const loops = [];
   const labelNode = new Map();
   const gotos = [];
-  const inBlock = (r, level) => r.indent > level || (r.indent === 0 && LABEL_STMT_RE.test(r.code));
+  const inBlock = (r, level) => r.indent > level || LABEL_STMT_RE.test(r.code);
   const build = (from, to, level) => {
     let entry = null;
     let open = [];
@@ -514,7 +618,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       const r = rs[k];
       const code = r.code;
       const lm = LABEL_STMT_RE.exec(code);
-      if (lm && (r.indent === level || r.indent === 0)) {
+      if (lm && r.indent <= level) {
         if (labelNode.has(lm[1])) bail();
         const n = mk(r, 'label');
         labelNode.set(lm[1], n);
@@ -617,6 +721,29 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         open = [...new Set(ends)];
         continue;
       }
+      const form = FOR_HEAD_RE.exec(code);
+      if (form) {
+        let e = k + 1;
+        while (e < to && inBlock(rs[e], level)) e++;
+        const closer = rs[e];
+        if (!closer || closer.indent !== level || closer.code !== '}' || e === k + 1) bail();
+        const parts = splitForHeader(form[1]);
+        if (!parts || FOR_DECL_INIT_RE.test(parts[0].trim())) bail();
+        const test = mk(r, 'for');
+        classifyFor(test, parts[0], parts[1], parts[2]);
+        const loop = { test, breaks: [], continues: [] };
+        loops.push(loop);
+        const body = build(k + 1, e, level + 1);
+        loops.pop();
+        link(test);
+        test.succ.push(body.entry ?? test);
+        for (const o of body.open) o.succ.push(test);
+        for (const c of loop.continues) c.succ.push(test);
+        const condT = parts[1].trim();
+        open = (!condT || condT === '1') ? [...loop.breaks] : [test, ...loop.breaks];
+        k = e + 1;
+        continue;
+      }
       if (whm || code === 'do {') {
         let e = k + 1;
         while (e < to && inBlock(rs[e], level)) e++;
@@ -704,11 +831,16 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       po.push(u);
     }
   }
-  const rpo = po.slice().reverse();
-  const rpoNoEntry = rpo.filter((n) => n !== ENTRY);
+  const rpoNoEntry = [];
   const preds = Array.from({ length: N }, () => []);
-  for (const n of rpo) {
-    for (const s of n.succ) if (visited[s.id]) preds[s.id].push(n);
+  for (let i = po.length - 1; i >= 0; i--) {
+    const n = po[i];
+    if (n !== ENTRY) rpoNoEntry.push(n);
+    const succs = n.succ;
+    for (let si = 0; si < succs.length; si++) {
+      const s = succs[si];
+      if (visited[s.id]) preds[s.id].push(n);
+    }
   }
 
   /* bitset reaching definitions: def IDs 0..V-1 are E:v; V..D-1 are statement defs */
@@ -721,13 +853,17 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const defNode = [];
   for (let i = 0; i < V; i++) { defVar.push(i); defNode.push(-1); }
   const nodeDefId = new Int32Array(N).fill(-1);
-  for (const n of nodes) {
+  for (let i = 0; i < N; i++) {
+    const n = nodes[i];
     if (n.defs.length === 1) {
       const vi = varIdx.get(n.defs[0]);
       const d = defVar.length;
       defVar.push(vi);
       defNode.push(n.id);
       nodeDefId[n.id] = d;
+    }
+    for (let ui = 0; ui < n.uses.length; ui++) {
+      n.uses[ui].vi = varIdx.get(n.uses[ui].name);
     }
   }
   const D = defVar.length;
@@ -739,10 +875,12 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
 
   const IN = new Uint32Array(N * W);
   const OUT = new Uint32Array(N * W);
+  const rdDirty = new Uint8Array(N);
   const entryOutOff = ENTRY.id * W;
   const runRD = () => {
     IN.fill(0);
     OUT.fill(0);
+    rdDirty.fill(1);
     for (let i = 0; i < V; i++) OUT[entryOutOff + (i >>> 5)] |= (1 << (i & 31));
     let rdChanged = true;
     for (let guard = 0; rdChanged && guard < 250; guard++) {
@@ -750,14 +888,27 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       for (let idx = 0; idx < rpoNoEntry.length; idx++) {
         const n = rpoNoEntry[idx];
         const id = n.id;
+        if (!rdDirty[id]) continue;
+        rdDirty[id] = 0;
         const inOff = id * W;
         const outOff = id * W;
         const ps = preds[id];
-        for (let w = 0; w < W; w++) IN[inOff + w] = 0;
-        for (let pi = 0; pi < ps.length; pi++) {
-          const pOff = ps[pi].id * W;
-          for (let w = 0; w < W; w++) IN[inOff + w] |= OUT[pOff + w];
+        const plen = ps.length;
+        if (plen === 1) {
+          const pOff = ps[0].id * W;
+          for (let w = 0; w < W; w++) IN[inOff + w] = OUT[pOff + w];
+        } else if (plen === 2) {
+          const p0 = ps[0].id * W;
+          const p1 = ps[1].id * W;
+          for (let w = 0; w < W; w++) IN[inOff + w] = (OUT[p0 + w] | OUT[p1 + w]) >>> 0;
+        } else {
+          for (let w = 0; w < W; w++) IN[inOff + w] = 0;
+          for (let pi = 0; pi < plen; pi++) {
+            const pOff = ps[pi].id * W;
+            for (let w = 0; w < W; w++) IN[inOff + w] |= OUT[pOff + w];
+          }
         }
+        let nodeChanged = false;
         const d = nodeDefId[id];
         if (d >= 0) {
           const vi = defVar[d];
@@ -767,31 +918,37 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
           for (let w = 0; w < W; w++) {
             let val = (IN[inOff + w] & ~varMask[mOff + w]) >>> 0;
             if (w === dw) val = (val | dm) >>> 0;
-            if (OUT[outOff + w] !== val) { OUT[outOff + w] = val; rdChanged = true; }
+            if (OUT[outOff + w] !== val) { OUT[outOff + w] = val; nodeChanged = true; }
           }
         } else {
           for (let w = 0; w < W; w++) {
             const val = IN[inOff + w];
-            if (OUT[outOff + w] !== val) { OUT[outOff + w] = val; rdChanged = true; }
+            if (OUT[outOff + w] !== val) { OUT[outOff + w] = val; nodeChanged = true; }
           }
+        }
+        if (nodeChanged) {
+          rdChanged = true;
+          const succs = n.succ;
+          for (let si = 0; si < succs.length; si++) rdDirty[succs[si].id] = 1;
         }
       }
     }
     if (rdChanged) bail();
   };
 
-  const removedCopies = new Set();
+  const removedNode = new Uint8Array(N);
   runRD();
   // Eliminate dead pure writes (e.g. dead flag-setting `x8 -= 3;` or unused copies)
   // before web construction so they never create false interference or phantom splits.
+  const usedDef = new Uint8Array(D);
   for (let dceRound = 0; dceRound < 4; dceRound++) {
-    const usedDef = new Uint8Array(D);
+    usedDef.fill(0);
     for (let idx = 0; idx < rpoNoEntry.length; idx++) {
       const n = rpoNoEntry[idx];
-      if (removedCopies.has(n)) continue;
+      if (removedNode[n.id]) continue;
       const inOff = n.id * W;
       for (let ui = 0; ui < n.uses.length; ui++) {
-        const vi = varIdx.get(n.uses[ui].name);
+        const vi = n.uses[ui].vi;
         const mOff = vi * W;
         for (let w = 0; w < W; w++) {
           let bits = IN[inOff + w] & varMask[mOff + w];
@@ -806,11 +963,11 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     let removedAny = false;
     for (let idx = 0; idx < rpoNoEntry.length; idx++) {
       const n = rpoNoEntry[idx];
-      if (removedCopies.has(n)) continue;
+      if (removedNode[n.id]) continue;
       const d = nodeDefId[n.id];
       if (d < 0 || usedDef[d]) continue;
       if (!isPureDeadDef(n)) continue;
-      removedCopies.add(n);
+      removedNode[n.id] = 1;
       nodeDefId[n.id] = -1;
       n.defs = [];
       n.uses = [];
@@ -830,9 +987,12 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   // Verify whether a `(uint32_t)(src)` copy is provably value-preserving from src defs
   const defIsU32 = (d) => {
     const nid = defNode[d];
-    if (nid < 0) return U32_TYPE_RE.test(declType.get(varList[defVar[d]]) ?? '');
+    if (nid < 0) return U32_OR_NARROW_U_RE.test(declType.get(varList[defVar[d]]) ?? '');
     const m = nodes[nid];
-    return !!(m && m.defKind === 'plain' && m.rhs && isU32Rhs(m.rhs));
+    if (!m || m.defKind !== 'plain') return false;
+    if (m.rhs && isU32Rhs(m.rhs)) return true;
+    if (m.copySrc && !m.copyLow32Only && U32_OR_NARROW_U_RE.test(declType.get(m.copySrc) ?? '')) return true;
+    return false;
   };
   for (const n of nodes) {
     if (!n.copyU32) continue;
@@ -877,7 +1037,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   for (const n of nodes) {
     const inOff = n.id * W;
     for (const u of n.uses) {
-      const vi = varIdx.get(u.name);
+      const vi = u.vi;
       const mOff = vi * W;
       let firstDef = -1;
       for (let w = 0; w < W; w++) {
@@ -1006,7 +1166,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     if (!uses.length) return false;
     for (let i = 0; i < uses.length; i++) {
       const { n, u } = uses[i];
-      if (removedCopies.has(n)) continue;
+      if (removedNode[n.id]) continue;
       if (!isUseWrappedByCast(n.r.code, u.at, u.name.length, castRe)) return false;
     }
     return true;
@@ -1016,7 +1176,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     if (!uses.length) return false;
     for (let i = 0; i < uses.length; i++) {
       const { n, u } = uses[i];
-      if (removedCopies.has(n)) continue;
+      if (removedNode[n.id]) continue;
       if (isUseWrappedByCast(n.r.code, u.at, u.name.length, LOW32_CAST_BEFORE_RE)) continue;
       if (isU32RingWrappedUse(n.r.code, u.at)) continue;
       if (isLow32MaskedUse(n.r.code, u.at, u.name.length)) continue;
@@ -1035,7 +1195,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     let checked = 0;
     for (let i = 0; i < uses.length; i++) {
       const { n, u } = uses[i];
-      if (n === skipNode || removedCopies.has(n)) continue;
+      if (n === skipNode || removedNode[n.id]) continue;
       checked++;
       if (isPlainU32OrU64CopyUse(n, u)) continue;
       if (!isUseSafeAsU32(n.r.code, u.at, u.name.length)) return false;
@@ -1046,7 +1206,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     const defs = webDefNodes[wid];
     for (let i = 0; i < defs.length; i++) {
       const dn = defs[i];
-      if (dn === skipNode || removedCopies.has(dn)) continue;
+      if (dn === skipNode || removedNode[dn.id]) continue;
       if (dn.defKind !== 'plain' || !dn.rhs) return false;
       if (isU32Rhs(dn.rhs)) continue;
       if (dn.copySrc && !dn.copyU32) {
@@ -1064,7 +1224,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     const defs = webDefNodes[wid];
     for (let i = 0; i < defs.length; i++) {
       const dn = defs[i];
-      if (dn === skipCopy || removedCopies.has(dn)) continue;
+      if (dn === skipCopy || removedNode[dn.id]) continue;
       if (dn.defKind === 'update') {
         if (dn.rhs && (hasGeneralCall(dn.rhs) || /\*\s*\(/.test(dn.rhs))) return false;
         continue;
@@ -1087,6 +1247,8 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   if (copyNodes.length && K > 0) {
     const liveIn = new Uint32Array(N * Ww);
     const liveOut = new Uint32Array(N * Ww);
+    const liveDirty = new Uint8Array(N);
+    const tmpIn = new Uint32Array(Ww);
     const adj = new Uint32Array(K * Ww);
     const roundMerged = new Uint8Array(K);
     const nodeDefW = new Int32Array(N);
@@ -1098,77 +1260,106 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       const aMask = 1 << (wA & 31);
       const bWord = wB >>> 5;
       const bMask = 1 << (wB & 31);
-      for (let idx = 0; idx < rpoNoEntry.length; idx++) {
-        const m = rpoNoEntry[idx];
-        if (m === skipNode || removedCopies.has(m)) continue;
-        const md = nodeDefW[m.id];
-        if (md < 0) continue;
-        const mRoot = wFind(md);
-        if (mRoot === wA && (liveOut[m.id * Ww + bWord] & bMask)) return true;
-        if (mRoot === wB && (liveOut[m.id * Ww + aWord] & aMask)) return true;
+      const defsA = webDefNodes[wA];
+      for (let i = 0; i < defsA.length; i++) {
+        const m = defsA[i];
+        if (m === skipNode || removedNode[m.id] || !visited[m.id]) continue;
+        if (liveOut[m.id * Ww + bWord] & bMask) return true;
+        if (m.kind === 'for' && nodeUseWs[m.id].includes(wB)) return true;
+      }
+      const defsB = webDefNodes[wB];
+      for (let i = 0; i < defsB.length; i++) {
+        const m = defsB[i];
+        if (m === skipNode || removedNode[m.id] || !visited[m.id]) continue;
+        if (liveOut[m.id * Ww + aWord] & aMask) return true;
+        if (m.kind === 'for' && nodeUseWs[m.id].includes(wA)) return true;
       }
       return false;
     };
 
     for (let round = 0; round < 8; round++) {
       let remainingCopies = 0;
-      for (let i = 0; i < copyNodes.length; i++) if (!removedCopies.has(copyNodes[i])) remainingCopies++;
+      for (let i = 0; i < copyNodes.length; i++) if (!removedNode[copyNodes[i].id]) remainingCopies++;
       if (!remainingCopies) break;
 
-      for (let i = 0; i < N; i++) {
-        nodeDefW[i] = -1;
-        nodeUseWs[i].length = 0;
-      }
+      nodeDefW.fill(-1);
       for (let idx = 0; idx < rpoNoEntry.length; idx++) {
         const n = rpoNoEntry[idx];
-        if (removedCopies.has(n)) continue;
-        const d = nodeDefId[n.id];
-        if (d >= 0) nodeDefW[n.id] = wFind(rootToWeb[find(d)]);
-        const uws = nodeUseWs[n.id];
+        const id = n.id;
+        const uws = nodeUseWs[id];
+        uws.length = 0;
+        if (removedNode[id]) continue;
+        const d = nodeDefId[id];
+        if (d >= 0) nodeDefW[id] = wFind(rootToWeb[find(d)]);
         for (let ui = 0; ui < n.uses.length; ui++) {
           const uw = wFind(rootToWeb[find(n.uses[ui].defId)]);
           if (!uws.includes(uw)) uws.push(uw);
         }
       }
 
-      // Backward bitset liveness in post-order (po)
+      // Backward bitset liveness in post-order (po) with dirty-node worklist
       liveIn.fill(0);
       liveOut.fill(0);
+      liveDirty.fill(1);
       let lChanged = true;
       for (let guard = 0; lChanged && guard < 250; guard++) {
         lChanged = false;
         for (let idx = 0; idx < po.length; idx++) {
           const n = po[idx];
           const id = n.id;
+          if (!liveDirty[id]) continue;
+          liveDirty[id] = 0;
           const outOff = id * Ww;
           const inOff = id * Ww;
           const succs = n.succ;
-          for (let w = 0; w < Ww; w++) {
-            let outVal = 0;
-            for (let si = 0; si < succs.length; si++) {
-              outVal |= liveIn[succs[si].id * Ww + w];
+          const slen = succs.length;
+          if (slen === 0) {
+            for (let w = 0; w < Ww; w++) {
+              liveOut[outOff + w] = 0;
+              tmpIn[w] = 0;
             }
-            outVal >>>= 0;
-            if (liveOut[outOff + w] !== outVal) {
-              liveOut[outOff + w] = outVal;
-              lChanged = true;
+          } else if (slen === 1) {
+            const s0 = succs[0].id * Ww;
+            for (let w = 0; w < Ww; w++) {
+              const v = liveIn[s0 + w];
+              liveOut[outOff + w] = v;
+              tmpIn[w] = v;
             }
+          } else if (slen === 2) {
+            const s0 = succs[0].id * Ww;
+            const s1 = succs[1].id * Ww;
+            for (let w = 0; w < Ww; w++) {
+              const v = (liveIn[s0 + w] | liveIn[s1 + w]) >>> 0;
+              liveOut[outOff + w] = v;
+              tmpIn[w] = v;
+            }
+          } else {
+            for (let w = 0; w < Ww; w++) tmpIn[w] = 0;
+            for (let si = 0; si < slen; si++) {
+              const sOff = succs[si].id * Ww;
+              for (let w = 0; w < Ww; w++) tmpIn[w] |= liveIn[sOff + w];
+            }
+            for (let w = 0; w < Ww; w++) liveOut[outOff + w] = tmpIn[w];
           }
           const dw = nodeDefW[id];
-          const dWord = dw >= 0 ? (dw >>> 5) : -1;
-          const dMask = dw >= 0 ? (1 << (dw & 31)) : 0;
+          if (dw >= 0) tmpIn[dw >>> 5] &= ~(1 << (dw & 31));
           const uws = nodeUseWs[id];
+          for (let ui = 0; ui < uws.length; ui++) {
+            const uw = uws[ui];
+            tmpIn[uw >>> 5] |= (1 << (uw & 31));
+          }
+          let inChanged = false;
           for (let w = 0; w < Ww; w++) {
-            let inVal = liveOut[outOff + w];
-            if (w === dWord) inVal &= ~dMask;
-            for (let ui = 0; ui < uws.length; ui++) {
-              if ((uws[ui] >>> 5) === w) inVal |= (1 << (uws[ui] & 31));
+            const val = tmpIn[w];
+            if (liveIn[inOff + w] !== val) {
+              liveIn[inOff + w] = val;
+              inChanged = true;
             }
-            inVal >>>= 0;
-            if (liveIn[inOff + w] !== inVal) {
-              liveIn[inOff + w] = inVal;
-              lChanged = true;
-            }
+          }
+          if (inChanged) {
+            lChanged = true;
+            const ps = preds[id];
+            for (let pi = 0; pi < ps.length; pi++) liveDirty[ps[pi].id] = 1;
           }
         }
       }
@@ -1178,7 +1369,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       adj.fill(0);
       for (let idx = 0; idx < rpoNoEntry.length; idx++) {
         const n = rpoNoEntry[idx];
-        if (removedCopies.has(n)) continue;
+        if (removedNode[n.id]) continue;
         const d = nodeDefW[n.id];
         if (d < 0) continue;
         let skipSrc = -1;
@@ -1205,6 +1396,16 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
             bits ^= lsb;
           }
         }
+        if (n.kind === 'for') {
+          const uws = nodeUseWs[n.id];
+          for (let ui = 0; ui < uws.length; ui++) {
+            const u = uws[ui];
+            if (u !== d) {
+              adj[dOff + (u >>> 5)] |= (1 << (u & 31));
+              adj[u * Ww + dWord] |= dMask;
+            }
+          }
+        }
       }
 
       // Single-pass coalescing over copy nodes using incremental interference updates
@@ -1212,7 +1413,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       let coalesced = false;
       for (let ci = 0; ci < copyNodes.length; ci++) {
         const n = copyNodes[ci];
-        if (removedCopies.has(n)) continue;
+        if (removedNode[n.id]) continue;
         const su = n.uses.find((u) => u.name === n.copySrc);
         if (!su) continue;
         const wDst = wFind(rootToWeb[find(nodeDefId[n.id])]);
@@ -1221,7 +1422,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         if (wDst === wSrc) {
           if (!low32Only || allUsesLow32Only(wDst)) {
             if (low32Only) wHasHighBits[wDst] = 1;
-            removedCopies.add(n);
+            removedNode[n.id] = 1;
             wDefCount[wDst]--;
             coalesced = true;
           }
@@ -1258,7 +1459,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
           if (wDefCount[wDst] > 1) {
             if (wEntry[wSrc] || !allOtherDefsAreU32(wDst, n)) continue;
             const writesBack = webUses[wDst].some(({ n: un, u }) => {
-              if (removedCopies.has(un) || un.copySrc !== u.name) return false;
+              if (removedNode[un.id] || un.copySrc !== u.name) return false;
               const ud = nodeDefId[un.id];
               return ud >= 0 && wFind(rootToWeb[find(ud)]) === wSrc;
             });
@@ -1337,7 +1538,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
             bits ^= lsb;
           }
         }
-        removedCopies.add(n);
+        removedNode[n.id] = 1;
         coalesced = true;
       }
       if (!coalesced) break;
@@ -1347,7 +1548,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   // Safe read-only parameter copy folding for `v = (uint32)param;` / `v = param;`
   const externAlias = new Map();
   for (const n of rpoNoEntry) {
-    if (removedCopies.has(n) || n.kind !== 'stmt' || n.defKind !== 'plain' || !n.copyExternSrc) continue;
+    if (removedNode[n.id] || n.kind !== 'stmt' || n.defKind !== 'plain' || !n.copyExternSrc) continue;
     const ext = n.copyExternSrc;
     if (externWrites.has(ext)) continue;
     const isKnownParam = /^(?:a[1-8]|arg\d+)$/.test(ext) || paramNames.has(ext);
@@ -1363,8 +1564,48 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       : allUsesMatchCast(wid, EXPLICIT_INT_CAST_BEFORE_RE);
     if (!usesOk) continue;
     externAlias.set(find(d), ext);
-    removedCopies.add(n);
+    removedNode[n.id] = 1;
     wDefCount[wid]--;
+  }
+
+  // Forward read-only parameter-init register copies (`uint32_t w0 = x; int v = w0;` -> `int v = x;`)
+  // when width(dst) <= width(src) so integer truncation/reinterpretation is preserved identically.
+  const stripCastCopyNodes = new Uint8Array(N);
+  for (const [reg, param] of declParamInit) {
+    if (!varIdx.has(reg) || externWrites.has(param) || declType.has(param)) continue;
+    const vi = varIdx.get(reg);
+    if (!entryRead[vi]) continue;
+    const root = find(vi);
+    if (externAlias.has(root)) continue;
+    const wid = rootToWeb[root] >= 0 ? wFind(rootToWeb[root]) : -1;
+    if (wid < 0 || !wEntry[wid] || wDefCount[wid] !== 0) continue;
+    const tSrc = declCanon.get(reg) ?? '';
+    const srcW = INT_WIDTH.get(tSrc);
+    if (!srcW) continue;
+    const uses = webUses[wid];
+    let liveUseCount = 0;
+    let allForwardable = true;
+    const toStrip = [];
+    for (let i = 0; i < uses.length; i++) {
+      const { n, u } = uses[i];
+      if (removedNode[n.id]) continue;
+      liveUseCount++;
+      if (n.kind !== 'stmt' || n.defKind !== 'plain' || n.copySrc !== u.name || n.defs.length !== 1) {
+        allForwardable = false;
+        break;
+      }
+      const tDst = declCanon.get(n.defs[0]) ?? '';
+      const dstW = INT_WIDTH.get(tDst);
+      if (!dstW || dstW > srcW || tDst === tSrc) {
+        allForwardable = false;
+        break;
+      }
+      if (n.copyU32 && dstW <= 32 && !/^(?:a[1-8]|arg\d+)$/.test(param)) toStrip.push(n.id);
+    }
+    if (liveUseCount > 0 && allForwardable) {
+      externAlias.set(root, param);
+      for (let i = 0; i < toStrip.length; i++) stripCastCopyNodes[toStrip[i]] = 1;
+    }
   }
 
   /* names: assign one name per active web, ordered by first appearance */
@@ -1401,7 +1642,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     recordBase(w, v);
   }
   for (const n of nodes) {
-    if (removedCopies.has(n)) continue;
+    if (removedNode[n.id]) continue;
     const d = nodeDefId[n.id];
     if (d >= 0) {
       const v = n.defs[0];
@@ -1470,13 +1711,13 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   }
   for (let vi = 0; vi < V; vi++) {
     const v = varList[vi];
-    if (!entryRead[vi] && !byBase.has(v)) noEntry.add(v);
+    if ((!entryRead[vi] || externAlias.has(find(vi))) && !byBase.has(v)) noEntry.add(v);
   }
 
   /* rewrite */
   for (const n of nodes) {
     if (!n.r) continue;
-    if (removedCopies.has(n)) {
+    if (removedNode[n.id]) {
       n.r.removed = true;
       continue;
     }
@@ -1498,6 +1739,10 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       edits.sort((a, b) => b.at - a.at);
       let code = n.r.code;
       for (const e of edits) code = code.slice(0, e.at) + e.to + code.slice(e.at + e.from.length);
+      if (stripCastCopyNodes[n.id]) {
+        const cm = CAST_COPY_RE.exec(code);
+        if (cm) code = `${cm[1]} = ${cm[3]};`;
+      }
       n.r.code = code;
     }
     if (n.kind === 'stmt' && n.defKind === 'plain') {
