@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { idaStyleLines, idaStyleText, IDA_STAGE_ORDER } from '../../js/decompiler/ida-style.js';
+import { idaStyleLines, idaStyleText, liftReexecutableText, IDA_STAGE_ORDER } from '../../js/decompiler/ida-style.js';
 
 function style(code, options = {}) {
   return idaStyleText(code, options).code;
@@ -367,7 +367,8 @@ test('W3-L6: store LHS/RHS inlining, consecutive const folding, if-else return f
     (void)0; /* arm64 insn 0xD5033BBF */
     return 0;
 }`);
-  assert.match(safety, /\(void\)/, 'memory-reading (void) and dmb barrier must be preserved');
+  assert.match(safety, /\*arg0 \+ \*arg0;/, 'memory-reading statement must be preserved without (void) cast');
+  assert.doesNotMatch(safety, /\(void\)/, 'redundant (void) cast should be stripped in IDA view');
   assert.match(safety, /0xD5033BBF/, 'ARM64 dmb barrier must never be removed');
 
   // 4. Safety: never hoist unary *p load across a memory write
@@ -381,4 +382,105 @@ test('W3-L6: store LHS/RHS inlining, consecutive const folding, if-else return f
   const loadIdx = lines.findIndex((l) => /=\s*\*/.test(l));
   const storeIdx = lines.findIndex((l) => /=\s*99;/.test(l));
   assert.ok(loadIdx >= 0 && storeIdx > loadIdx, 'memory load must stay before potentially aliasing store');
+});
+
+test('W4-L6: strips redundant (void) casts in IDA view while preserving side effects, barriers, and reexecutable mode', () => {
+  const src = `int f(uint64 arg0)
+{
+    (void)side_effect(1);
+    (void)(*(uint32_t *)(uintptr_t)arg0 + *(uint32_t *)(uintptr_t)arg0);
+    (void)0; /* arm64 insn 0xD5033BBF */
+    return 0;
+}`;
+  const ida = style(src);
+  assert.doesNotMatch(ida, /\(void\)/, 'IDA view should strip standalone (void) casts');
+  assert.match(ida, /side_effect\(1\);/, 'call statement must be preserved');
+  assert.match(ida, /\*arg0 \+ \*arg0;/, 'memory dereference must be preserved');
+  assert.match(ida, /; \/\* arm64 insn 0xD5033BBF \*\//, 'unknown arm64 insn comment must stay valid C');
+
+  const reexec = liftReexecutableText(src).code;
+  assert.match(reexec, /\(void\)/, 'reexecutable mode must preserve (void) casts');
+});
+
+test('W4-L6: folds nested if-else returns, multi-arg call returns, case return casts, and addr+offset deref casts', () => {
+  const nestedRet = style(`int f(int x)
+{
+    unsigned int v1;
+    if (x != 0) {
+        if (x != 1) {
+            v1 = 30;
+        } else {
+            v1 = 20;
+        }
+    } else {
+        v1 = 10;
+    }
+    return v1;
+}`);
+  assert.doesNotMatch(nestedRet, /v1 =/, 'nested if-else return assignments should fold into returns');
+  assert.match(nestedRet, /return 30;|\? 30 : 20/);
+
+  const callRet = style(`int tail_rec(int n, int acc)
+{
+    unsigned int v1;
+    if (n <= 1) {
+        v1 = acc;
+    } else {
+        v1 = tail_rec((unsigned int)n - 1, n * acc);
+    }
+    return v1;
+}`);
+  assert.match(callRet, /return tail_rec\(/, 'multi-arg call with nested cast should fold into return');
+
+  const caseRet = style(`int sw(unsigned int x, unsigned int y)
+{
+    switch (x) {
+    case 0: return (int)y;
+    default: return 0;
+    }
+}`);
+  assert.match(caseRet, /case 0:\s*return y;/, 'redundant (int) cast in case return should be stripped');
+
+  const addrDeref = style(`unsigned int lut(unsigned int idx)
+{
+    unsigned int stack_buf[8] = {0};
+    stack_buf[4] = *(unsigned int *)((unsigned __int64)&global_2B04 + 16);
+    return *(unsigned int *)((unsigned __int64)stack_buf + idx * 4);
+}`);
+  assert.match(addrDeref, /\(\((?:unsigned int|_DWORD) \*\)&global_2B04\)\[4\]/, 'global addr+offset cast should fold to indexed pointer');
+  assert.match(addrDeref, /stack_buf\[idx\]/, 'same-type array addr+offset should fold to direct subscript');
+  assert.doesNotMatch(addrDeref, /\(unsigned __int64\)/, 'redundant (unsigned __int64) address cast should be gone');
+});
+
+test('W4-L6: O0 entry-prefix dead inits, copy propagation with labels, and ternary type-safe inlining', () => {
+  const o0Goto = style(`int f(int a1, int a2)
+{
+    int local_sp_8 = 0;
+    int x8 = a1;
+    local_sp_8 = x8;
+    if (local_sp_8 == 0) goto loc_end;
+    return local_sp_8 + a2;
+loc_end:
+    return 0;
+}`);
+  assert.doesNotMatch(o0Goto, /= 0;/, 'dead = 0 init in entry prefix should be dropped even with goto/label');
+  assert.doesNotMatch(o0Goto, /v\d+ = a1;/, 'entry-prefix copy of unmodified param should fold');
+
+  // Same-type ternary inlines safely; mismatched signedness must NOT relax postSubTypeSafe
+  const ternarySafe = style(`int f(int a1, int a2)
+{
+    int x8 = 0;
+    x8 = a1 > 0 ? a2 : 1;
+    return x8 + 5;
+}`);
+  assert.doesNotMatch(ternarySafe, /v1 =/, 'same-type ternary temp should inline');
+
+  const ternaryUnsafe = style(`int f(int a1, unsigned int a2)
+{
+    int x8 = a1 > 0 ? a2 : 1u;
+    if (x8 < 0) return -1;
+    return x8;
+}`);
+  // x8 is signed int while ternary is unsigned int: must preserve signed interpretation of x8 < 0
+  assert.doesNotMatch(ternaryUnsafe, /if \(\s*\(?a1 > 0 \? a2 : 1u\)? < 0\s*\)/, 'must not inline unsigned ternary into signed comparison');
 });
