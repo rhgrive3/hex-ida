@@ -41,8 +41,16 @@ import { demangleSymbol, detectMangleKind, DEMANGLE_KIND } from '../analysis/typ
 import { demangleSwift } from '../rtti.js';
 import { ManualSegmentMap } from '../analysis/recovery/manual-segment-map.js';
 import { FuncChunkTable } from '../analysis/recovery/func-chunk-table.js';
-import { CustomAbiStore } from '../analysis/recovery/custom-abi-spec.js';
-import { StackSlotOverrideRegistry } from '../analysis/recovery/stack-slot-override.js';
+import {
+  CustomAbiStore,
+  ABI_LOC_KIND,
+  ABI_FLAGS,
+  ABI_LOC_FLAGS,
+} from '../analysis/recovery/custom-abi-spec.js';
+import {
+  StackSlotOverrideRegistry,
+  STACK_SLOT_FLAGS,
+} from '../analysis/recovery/stack-slot-override.js';
 import { ShiftedPtrRegistry } from '../analysis/recovery/shifted-ptr-spec.js';
 import { HexSigIndex } from '../analysis/signature/hex-sig-index.js';
 import { decodeHsig1Pack } from '../analysis/signature/hex-sig-pack.js';
@@ -421,6 +429,169 @@ function pushMapList(map, key, item) {
   list.push(item);
 }
 
+const X64_GPR_IDS = Object.freeze({
+  rax: 0, eax: 0,
+  rcx: 1, ecx: 1,
+  rdx: 2, edx: 2,
+  rbx: 3, ebx: 3,
+  rbp: 5, ebp: 5,
+  rsi: 6, esi: 6,
+  rdi: 7, edi: 7,
+  r8: 8, r9: 9, r10: 10, r11: 11, r12: 12, r13: 13, r14: 14, r15: 15,
+});
+
+function parsePopoverAbiReg(rawTok) {
+  const s = String(rawTok ?? '').trim().toLowerCase();
+  if (!s) return null;
+  const armGp = /^([xw])(\d{1,2})$/.exec(s);
+  if (armGp) {
+    const regId = Number(armGp[2]);
+    if (regId >= 0 && regId <= 30) {
+      return {
+        bank: 'gpr',
+        regId,
+        byteWidth: armGp[1] === 'w' ? 4 : 8,
+        isFpOrLr: regId === 29 || regId === 30,
+      };
+    }
+    return null;
+  }
+  const armFp = /^([bhsdqv])(\d{1,2})$/.exec(s);
+  if (armFp) {
+    const regId = Number(armFp[2]);
+    if (regId >= 0 && regId <= 31) {
+      const widths = { b: 1, h: 2, s: 4, d: 8, q: 16, v: 16 };
+      return { bank: 'fpr', regId, byteWidth: widths[armFp[1]], isFpOrLr: false };
+    }
+    return null;
+  }
+  if (Object.hasOwn(X64_GPR_IDS, s)) {
+    return {
+      bank: 'gpr',
+      regId: X64_GPR_IDS[s],
+      byteWidth: s.startsWith('e') ? 4 : 8,
+      isFpOrLr: s === 'rbp' || s === 'ebp',
+    };
+  }
+  const xmm = /^xmm(\d{1,2})$/.exec(s);
+  if (xmm) {
+    const regId = Number(xmm[1]);
+    if (regId >= 0 && regId <= 15) {
+      return { bank: 'fpr', regId, byteWidth: 16, isFpOrLr: false };
+    }
+  }
+  return null;
+}
+
+function emptyAbiLoc() {
+  return {
+    locKind: ABI_LOC_KIND.NONE,
+    regId: 0xff,
+    regIdHi: 0xff,
+    byteWidth: 0,
+    spOffset: 0,
+    locFlags: 0,
+  };
+}
+
+function parsePopoverAbiLoc(locStr) {
+  const raw = String(locStr ?? '').trim();
+  if (!raw) return emptyAbiLoc();
+  const stackMatch = /^(0x[0-9a-f]+|\d+)\[(?:sp|rsp|esp)\]$/i.exec(raw);
+  if (stackMatch) {
+    const spOffset = Number.parseInt(stackMatch[1], 0);
+    return {
+      locKind: ABI_LOC_KIND.STACK,
+      regId: 0xff,
+      regIdHi: 0xff,
+      byteWidth: 8,
+      spOffset: Number.isSafeInteger(spOffset) ? spOffset : 0,
+      locFlags: 0,
+    };
+  }
+  if (raw.includes(':')) {
+    const parts = raw.split(':').map((part) => part.trim());
+    if (parts.length !== 2) return null;
+    const lo = parsePopoverAbiReg(parts[0]);
+    const hi = parsePopoverAbiReg(parts[1]);
+    if (!lo || !hi || lo.bank !== hi.bank) return null;
+    return {
+      locKind: lo.bank === 'fpr' ? ABI_LOC_KIND.FPR_PAIR : ABI_LOC_KIND.GPR_PAIR,
+      regId: lo.regId,
+      regIdHi: hi.regId,
+      byteWidth: 16,
+      spOffset: 0,
+      locFlags: (lo.isFpOrLr || hi.isFpOrLr) ? ABI_LOC_FLAGS.ALLOW_FP_LR : 0,
+    };
+  }
+  const single = parsePopoverAbiReg(raw);
+  if (!single) return null;
+  return {
+    locKind: single.bank === 'fpr' ? ABI_LOC_KIND.FPR_SIMD : ABI_LOC_KIND.GPR,
+    regId: single.regId,
+    regIdHi: 0xff,
+    byteWidth: single.byteWidth,
+    spOffset: 0,
+    locFlags: single.isFpOrLr ? ABI_LOC_FLAGS.ALLOW_FP_LR : 0,
+  };
+}
+
+function normalizeCustomAbiForStore(abi) {
+  if (!abi || typeof abi !== 'object') return abi;
+  if (Array.isArray(abi.argLocs) && (abi.retLoc == null || typeof abi.retLoc === 'object')) {
+    return abi;
+  }
+  const rawArgs = Array.isArray(abi.args) ? abi.args : [];
+  const argLocs = [];
+  const argTypes = [];
+  for (const arg of rawArgs) {
+    const locToken = typeof arg === 'string' ? arg : arg?.loc;
+    const parsedLoc = parsePopoverAbiLoc(locToken);
+    if (!parsedLoc) return abi;
+    argLocs.push(parsedLoc);
+    argTypes.push(String(arg?.decl ?? arg?.type ?? 'uint64_t'));
+  }
+  let retLoc = emptyAbiLoc();
+  if (abi.retLoc && typeof abi.retLoc === 'object') {
+    retLoc = abi.retLoc;
+  } else if (typeof abi.retLoc === 'string' && abi.retLoc.trim()) {
+    const parsedRet = parsePopoverAbiLoc(abi.retLoc);
+    if (!parsedRet) return abi;
+    retLoc = parsedRet;
+  }
+  const abiFlags = Number.isInteger(abi.abiFlags)
+    ? abi.abiFlags
+    : (abi.cc === '__userpurge' ? ABI_FLAGS.USERPURGE : 0);
+  return {
+    ...abi,
+    abiFlags,
+    retTypeStr: abi.retTypeStr ?? abi.retType ?? 'void',
+    retLoc,
+    argLocs,
+    argCount: argLocs.length,
+    argTypes,
+  };
+}
+
+function normalizeStackSlotOverrideForStore(ov) {
+  if (!ov || typeof ov !== 'object') return ov;
+  let slotFlags = ov.slotFlags ?? ov.slot_flags;
+  if (slotFlags == null) {
+    slotFlags = 0;
+    if (ov.forceSplit) slotFlags |= STACK_SLOT_FLAGS.FORCE_SPLIT;
+    if (ov.forceMerge) slotFlags |= STACK_SLOT_FLAGS.FORCE_MERGE;
+    if (ov.noRegPromote) slotFlags |= STACK_SLOT_FLAGS.NO_REG_PROMOTE;
+    if (ov.fpRel) slotFlags |= STACK_SLOT_FLAGS.FP_REL;
+  }
+  const typeName = ov.typeName
+    ?? (typeof ov.type === 'string' && ov.type.trim() ? ov.type.trim() : null);
+  return {
+    ...ov,
+    slotFlags,
+    typeName,
+  };
+}
+
 export class V6Workbench {
   constructor(app, options = {}) {
     this.app = app || null;
@@ -460,8 +631,10 @@ export class V6Workbench {
     this.displayHints = Object.create(null);
     this.pinnedMasks = Object.create(null);
 
+    this._syncingTypeTx = false;
     this.typeTx = new TypeTransactionManager({
       dirtyCone: this.dirtyCone,
+      dirtyConeIndex: this.dirtyCone,
       captureSnapshot: () => this.exportV2DeltaFields(),
       restoreSnapshot: (snap) => {
         if (snap && typeof snap === 'object') {
@@ -471,12 +644,125 @@ export class V6Workbench {
     });
 
     this.typeEditController = createTypeEditPopoverController({
-      transactionManager: this.typeTx,
+      onCommit: (tx) => {
+        if (this._syncingTypeTx || !tx?.target) return;
+        this._syncingTypeTx = true;
+        let began = false;
+        try {
+          const vaKey = normalizeVaHex(tx.target.va) || String(tx.target.va ?? '0x0');
+          if (!this.typeTx.activeTx) {
+            this.typeTx.begin({
+              label: 'type-edit',
+              requiresPathA2ReDecompile: Boolean(tx.requiresPathA2ReDecompile),
+            });
+            began = true;
+          }
+          if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
+          else delete this.pinnedMasks[vaKey];
+          if (this.app?.notes?.types instanceof Map) {
+            this.app.notes.types.set(vaKey, tx.afterType);
+          }
+          if (began) {
+            this.typeTx.recordDelta('pinMaskDelta', {
+              key: vaKey,
+              before: tx.beforePinned ? 1 : 0,
+              after: tx.afterPinned ? 1 : 0,
+            });
+            this.typeTx.recordDelta('notesDelta', {
+              key: vaKey,
+              before: tx.beforeType,
+              after: tx.afterType,
+            }, { requiresPathA2ReDecompile: Boolean(tx.requiresPathA2ReDecompile) });
+            this.typeTx.commit();
+          }
+        } catch {
+          if (began && this.typeTx.activeTx) {
+            try { this.typeTx.rollback(); } catch { /* ignore */ }
+          }
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
+      onUndo: (tx) => {
+        if (this._syncingTypeTx) return;
+        this._syncingTypeTx = true;
+        try {
+          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          if (vaKey) {
+            if (tx.beforePinned) this.pinnedMasks[vaKey] = 1;
+            else delete this.pinnedMasks[vaKey];
+            if (this.app?.notes?.types instanceof Map) {
+              this.app.notes.types.set(vaKey, tx.beforeType);
+            }
+          }
+          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
+          if (this.typeTx.canUndo() && topUndo?.label === 'type-edit') this.typeTx.undo();
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
+      onRedo: (tx) => {
+        if (this._syncingTypeTx) return;
+        this._syncingTypeTx = true;
+        try {
+          const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          if (vaKey) {
+            if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
+            else delete this.pinnedMasks[vaKey];
+            if (this.app?.notes?.types instanceof Map) {
+              this.app.notes.types.set(vaKey, tx.afterType);
+            }
+          }
+          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
+          if (this.typeTx.canRedo() && topRedo?.label === 'type-edit') this.typeTx.redo();
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
     });
     this.slicePanelController = createSlicePanelController();
-    this.exportInteropController = createExportInteropController();
+    this.exportInteropController = createExportInteropController({
+      onImportApplied: (format, res) => {
+        if (format === 'hexdb-delta-v2' && res?.state && typeof res.state === 'object') {
+          this.importV2DeltaFields(res.state);
+        } else if (format === 'interop-json' && res?.model && typeof res.model === 'object') {
+          const notes = this.app?.notes;
+          if (notes && Array.isArray(res.model.functions)) {
+            for (const fn of res.model.functions) {
+              const vaHex = normalizeVaHex(fn?.va);
+              if (!vaHex) continue;
+              if (fn.name && notes.names instanceof Map) notes.names.set(vaHex, String(fn.name));
+              if (fn.sig && notes.types instanceof Map) notes.types.set(vaHex, String(fn.sig));
+            }
+          }
+        }
+      },
+    });
     this.manualRecoveryController = createManualRecoveryPopoverController({
-      transactionManager: this.typeTx,
+      onChange: (recoveryState, meta = null) => {
+        if (this._syncingTypeTx || !recoveryState || typeof recoveryState !== 'object') return;
+        const isHistoryReplay = meta?.source === 'undo' || meta?.source === 'redo';
+        this._syncingTypeTx = true;
+        let began = false;
+        try {
+          if (!isHistoryReplay && !this.typeTx.activeTx) {
+            this.typeTx.begin({ label: 'manual-recovery' });
+            began = true;
+          }
+          const merged = { ...this.exportV2DeltaFields(), ...recoveryState };
+          this.importV2DeltaFields(merged);
+          if (began) {
+            this.typeTx.recordDelta('manualSegmentsDelta', { key: 'recovery', after: recoveryState });
+            this.typeTx.commit();
+          }
+        } catch {
+          if (began && this.typeTx.activeTx) {
+            try { this.typeTx.rollback(); } catch { /* ignore */ }
+          }
+        } finally {
+          this._syncingTypeTx = false;
+        }
+      },
     });
 
     this._injectedHexSigHubLoader = options.hexsigHubLoader || null;
@@ -1219,18 +1505,37 @@ export class V6Workbench {
       };
       return { kind, controller, mounted: false };
     }
+    const previousFocus = doc.activeElement ?? null;
+    const overlayAc = new AbortController();
     const userOnClose = typeof options.onClose === 'function' ? options.onClose : null;
+    let userOnCloseCalled = false;
+    const invokeUserOnClose = () => {
+      if (userOnCloseCalled) return;
+      userOnCloseCalled = true;
+      safeInvokeCallback(userOnClose);
+    };
+    let focusRestored = false;
+    const teardownOverlay = () => {
+      overlayAc.abort();
+      if (!focusRestored) {
+        focusRestored = true;
+        if (previousFocus && previousFocus.isConnected !== false && typeof previousFocus.focus === 'function') {
+          try { previousFocus.focus(); } catch { /* ignore */ }
+        }
+      }
+    };
     let mounted = null;
     mounted = renderFn(controller, {
       document: doc,
       container,
       ...options,
       onClose: () => {
+        teardownOverlay();
         if (this._activePopoverKind === kind) {
           this._activePopoverCleanup = null;
           this._activePopoverKind = null;
         }
-        safeInvokeCallback(userOnClose);
+        invokeUserOnClose();
       },
     });
     if (
@@ -1241,14 +1546,36 @@ export class V6Workbench {
     ) {
       container.appendChild(mounted.element);
     }
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('keydown', (ev) => {
+        if (ev?.isComposing || ev?.keyCode === 229) return;
+        if (ev?.key !== 'Escape' || ev.defaultPrevented) return;
+        ev.preventDefault?.();
+        this.closeActivePopover();
+      }, { signal: overlayAc.signal, capture: true });
+      doc.addEventListener('pointerdown', (ev) => {
+        const el = mounted?.element;
+        if (!el || !ev?.target) return;
+        if (typeof el.contains === 'function' && el.contains(ev.target)) return;
+        this.closeActivePopover();
+      }, { signal: overlayAc.signal, capture: true });
+    }
+    const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
+      || mounted?.element;
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      try { focusTarget.focus(); } catch { /* ignore */ }
+    }
     this._activePopoverCleanup = () => {
+      teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
+      invokeUserOnClose();
     };
     return { kind, controller, mounted: true, view: mounted };
   }
 
   openTypeEditPopover(target = {}, options = {}) {
+    this.closeActivePopover();
     const vaHex = normalizeVaHex(target.va ?? target.address);
     const kind = target.kind || 'function';
     const name = target.name || (vaHex ? `sub_${vaHex.slice(2)}` : 'fn');
@@ -1264,12 +1591,14 @@ export class V6Workbench {
   }
 
   openManualRecoveryPopover(target = {}, options = {}) {
+    this.closeActivePopover();
     const tab = typeof target === 'string' ? target : (target?.tab || 'segment');
     this.manualRecoveryController.open(tab);
     return this._mountPopover('manual-recovery', renderManualRecoveryPopover, this.manualRecoveryController, options);
   }
 
   openSlicePanel(target = {}, options = {}) {
+    this.closeActivePopover();
     const vaHex = normalizeVaHex(target.va ?? target.address) || '0x0';
     const funcVaHex = normalizeVaHex(target.funcVa ?? target.va ?? target.address) || vaHex;
     this.slicePanelController.openSlice({
@@ -1290,6 +1619,7 @@ export class V6Workbench {
   }
 
   openExportInteropModal(options = {}) {
+    this.closeActivePopover();
     const state = this._buildInteropState();
     this.exportInteropController.open({
       format: options.format || 'c-header',
@@ -1303,14 +1633,58 @@ export class V6Workbench {
     return this._mountPopover('export-interop', renderExportInteropModal, this.exportInteropController, options);
   }
 
+  _applyNotesDelta(tx, direction) {
+    const entries = tx?.deltas?.notesDelta;
+    if (!Array.isArray(entries) || !(this.app?.notes?.types instanceof Map)) return;
+    if (direction === 'undo') {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (!entry?.key) continue;
+        if (entry.before == null || entry.before === '') {
+          this.app.notes.types.delete(entry.key);
+        } else {
+          this.app.notes.types.set(entry.key, entry.before);
+        }
+      }
+    } else {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry?.key) continue;
+        if (entry.after == null || entry.after === '') {
+          this.app.notes.types.delete(entry.key);
+        } else {
+          this.app.notes.types.set(entry.key, entry.after);
+        }
+      }
+    }
+  }
+
   undoTypeEdit() {
     if (!this.typeTx.canUndo()) return { ok: false, reason: 'nothing-to-undo' };
-    return this.typeTx.undo();
+    const topTx = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1] || null;
+    const res = this.typeTx.undo();
+    if (res?.ok && topTx) {
+      this._applyNotesDelta(topTx, 'undo');
+      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canUndo) {
+        this._syncingTypeTx = true;
+        try { this.typeEditController.undo(); } finally { this._syncingTypeTx = false; }
+      }
+    }
+    return res;
   }
 
   redoTypeEdit() {
     if (!this.typeTx.canRedo()) return { ok: false, reason: 'nothing-to-redo' };
-    return this.typeTx.redo();
+    const topTx = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1] || null;
+    const res = this.typeTx.redo();
+    if (res?.ok && topTx) {
+      this._applyNotesDelta(topTx, 'redo');
+      if (topTx.label === 'type-edit' && !this._syncingTypeTx && this.typeEditController?.getState?.()?.canRedo) {
+        this._syncingTypeTx = true;
+        try { this.typeEditController.redo(); } finally { this._syncingTypeTx = false; }
+      }
+    }
+    return res;
   }
 
   _buildInteropState() {
@@ -1319,7 +1693,7 @@ export class V6Workbench {
     if (notes?.names instanceof Map) {
       for (const [va, name] of notes.names.entries()) {
         const vaHex = normalizeVaHex(va);
-        if (vaHex) functions.push({ va: vaHex, name: String(name), sig: notes.types?.get?.(va) || '' });
+        if (vaHex) functions.push({ va: vaHex, name: String(name), sig: notes.types?.get?.(va) ?? notes.types?.get?.(vaHex) ?? '' });
       }
     }
     return {
@@ -1394,7 +1768,7 @@ export class V6Workbench {
     if (typeof this.funcChunks?.list === 'function') {
       for (const c of this.funcChunks.list()) {
         chunks.push({
-          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa) || '0x0',
+          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? c.ownerFuncVa ?? c.funcVa) || '0x0',
           startVa: normalizeVaHex(c.startVa) || '0x0',
           endVa: normalizeVaHex(c.endVa) || '0x0',
           kind: c.kind ?? c.chunkKind ?? 0,
@@ -1406,7 +1780,7 @@ export class V6Workbench {
         const ownerHex = normalizeVaHex(ownerVa) || '0x0';
         for (const c of (Array.isArray(list) ? list : [])) {
           chunks.push({
-            ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? ownerHex) || ownerHex,
+            ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? c.ownerFuncVa ?? c.funcVa ?? ownerHex) || ownerHex,
             startVa: normalizeVaHex(c.startVa) || '0x0',
             endVa: normalizeVaHex(c.endVa) || '0x0',
             kind: c.kind ?? c.chunkKind ?? 0,
@@ -1417,7 +1791,7 @@ export class V6Workbench {
     } else if (Array.isArray(this.funcChunks?.globalIndex)) {
       for (const c of this.funcChunks.globalIndex) {
         chunks.push({
-          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa) || '0x0',
+          ownerVa: normalizeVaHex(c.ownerVa ?? c.ownerFnVa ?? c.ownerFuncVa ?? c.funcVa) || '0x0',
           startVa: normalizeVaHex(c.startVa) || '0x0',
           endVa: normalizeVaHex(c.endVa) || '0x0',
           kind: c.kind ?? c.chunkKind ?? 0,
@@ -1510,7 +1884,7 @@ export class V6Workbench {
         for (const chunk of delta.funcChunks) {
           if (!chunk || typeof chunk !== 'object') continue;
           try {
-            attachFn(chunk.ownerVa ?? chunk.ownerFnVa, chunk);
+            attachFn(chunk.ownerVa ?? chunk.ownerFnVa ?? chunk.ownerFuncVa ?? chunk.funcVa, chunk);
           } catch {
             // Ignore malformed persisted chunk entries.
           }
@@ -1525,7 +1899,18 @@ export class V6Workbench {
       for (const abi of abiItems) {
         if (!abi || typeof abi !== 'object') continue;
         try {
-          this.customAbis.set(abi.fnVa ?? abi.funcVa, abi);
+          const abiVa = abi.fnVa ?? abi.funcVa;
+          if (
+            !Array.isArray(abi.argLocs)
+            && typeof abi.signature === 'string'
+            && abi.signature.trim()
+            && this.customAbis.archAdapter
+            && typeof this.customAbis.setFromSignature === 'function'
+          ) {
+            const sigRes = this.customAbis.setFromSignature(abiVa, abi.signature);
+            if (sigRes?.ok) continue;
+          }
+          this.customAbis.set(abiVa, normalizeCustomAbiForStore(abi));
         } catch {
           // Ignore malformed persisted ABI entries.
         }
@@ -1542,7 +1927,7 @@ export class V6Workbench {
       for (const ov of stackItems) {
         if (!ov || typeof ov !== 'object') continue;
         try {
-          setOverrideFn(ov.fnVa ?? ov.funcVa, ov);
+          setOverrideFn(ov.fnVa ?? ov.funcVa, normalizeStackSlotOverrideForStore(ov));
         } catch {
           // Ignore malformed persisted stack override entries.
         }
@@ -1563,6 +1948,15 @@ export class V6Workbench {
         } catch {
           // Ignore malformed persisted shifted-ptr entries.
         }
+      }
+    }
+
+    if (!this._syncingTypeTx && typeof this.manualRecoveryController?.loadState === 'function') {
+      this._syncingTypeTx = true;
+      try {
+        this.manualRecoveryController.loadState(this.exportV2DeltaFields());
+      } finally {
+        this._syncingTypeTx = false;
       }
     }
   }
@@ -1809,6 +2203,13 @@ export class V6Workbench {
     const hasProviders = Boolean(providers && typeof providers === 'object');
 
     // 4-case matrix: resetState only on binary switch; initial phase status SKIPPED without providers, IDLE with providers.
+    if (isBinarySwitch) {
+      this.closeActivePopover();
+      this.dirtyCone?.clear?.();
+      this.typeTx?.clear?.();
+      this.manualRecoveryController?.loadState?.({});
+      this.typeEditController?.reset?.();
+    }
     this.cancelAutoAnalysis({ resetState: isBinarySwitch });
     this._binaryKey = key;
     const gen = this._autoGen;
@@ -1871,7 +2272,7 @@ export class V6Workbench {
       ? providers.getFunctionAnchors
       : (typeof cfg.hexsigGetFunctionAnchors === 'function' ? cfg.hexsigGetFunctionAnchors : null);
     const applyAutoNamedBatch = (batch) => {
-      if (gen !== this._autoGen || signal.aborted) return;
+      if (!isStillCurrent()) return;
       let accepted = batch;
       if (typeof providers.onAutoNamedBatch === 'function') {
         try {
@@ -2194,7 +2595,7 @@ export class V6Workbench {
             });
             manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
           }
-          if (gen !== this._autoGen || signal.aborted) return;
+          if (!isStillCurrent()) return;
           const derivedBase = hexsigBaseUrl
             || (hexsigManifestUrl ? String(hexsigManifestUrl).replace(/[^/]*$/, '') : '');
           hubLoader = createHexSigHubLoader({
@@ -2204,7 +2605,7 @@ export class V6Workbench {
             verifySha256: cfg.hexsigVerifySha256 ?? true,
           });
         } catch (manifestErr) {
-          if (gen !== this._autoGen || signal.aborted) return;
+          if (!isStillCurrent()) return;
           if (!this.hexsigIndex?.entries?.length) {
             this._autoAnalysisState.hexsig = {
               status: AUTO_ANALYSIS_STATUS.OFFLINE,
@@ -2437,7 +2838,7 @@ export class V6Workbench {
             signal,
             onBatchNamed: applyAutoNamedBatch,
             onProgress: (ev) => {
-              if (gen !== this._autoGen || signal.aborted) return;
+              if (!isStillCurrent()) return;
               this._autoAnalysisState.hexsig = {
                 ...this._autoAnalysisState.hexsig,
                 status: ev.status,
@@ -2506,7 +2907,7 @@ export class V6Workbench {
         generation: gen,
         getCurrentGeneration: () => this._autoGen,
         onResult: ({ vaHex, deobf, stl, deobfHit, stlHit }) => {
-          if (gen !== this._autoGen || signal.aborted || !vaHex) return;
+          if (!isStillCurrent() || !vaHex) return;
           const hasDeobfHit = Boolean(
             deobfHit
             || deobf?.cffRecovered
@@ -2815,7 +3216,13 @@ export class V6Workbench {
       panelHandle.update(buildModel());
     };
 
-    const unsubscribe = this.subscribeAutoAnalysis(() => {
+    let lastBinaryKey = this._binaryKey ?? null;
+    const unsubscribe = this.subscribeAutoAnalysis((snap) => {
+      const nextBinaryKey = snap?.binaryKey ?? null;
+      if (nextBinaryKey !== lastBinaryKey) {
+        lastBinaryKey = nextBinaryKey;
+        activeFuncVa = null;
+      }
       update();
     });
 
@@ -2846,6 +3253,8 @@ export class V6Workbench {
     this._binaryKey = null;
     this.dirtyCone?.clear?.();
     this.typeTx?.clear?.();
+    this.manualRecoveryController?.loadState?.({});
+    this.typeEditController?.reset?.();
     if (this.hexdb) {
       try {
         if (typeof this.hexdb.close === 'function') void Promise.resolve(this.hexdb.close()).catch(() => {});

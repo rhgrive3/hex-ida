@@ -169,7 +169,7 @@ test('CMOVcc uses a conditional physical-register write and preserves false-path
   assert.equal(registerWrites(bundle,'rax').length, 1);
   const select = operations(bundle,'value').find((operation) => operation.opcode === 'select' && operation.metadata.semantic === 'x86-conditional-register-write');
   assert.ok(select);
-  assert.equal(bundle.metadata.falsePathPreservesPhysicalRegister, true);
+  assert.equal(bundle.metadata.falsePathZeroExtendsUpperBits, true);
 });
 
 test('integrated memory INC preserves CF while malformed structured forms remain explicit/non-exact', () => {

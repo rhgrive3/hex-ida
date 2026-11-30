@@ -166,6 +166,7 @@ export function createPinpointWorkerClient({
   let nextId = 1;
   let idleTimer = null;
   let activeEntry = null;
+  let disposed = false;
   const queue = [];
 
   const clearIdleTimer = () => {
@@ -248,12 +249,18 @@ export function createPinpointWorkerClient({
       const msg = event?.message || event?.error?.message || 'Pinpoint worker runtime error.';
       terminateWorker(markWorkerFallbackError(new Error(msg)));
     };
+    const handleMessageError = () => {
+      if (worker !== created) return;
+      terminateWorker(markWorkerFallbackError(new Error('Pinpoint worker message deserialization error.')));
+    };
     if (typeof created.addEventListener === 'function') {
       created.addEventListener('message', handleMessage);
       created.addEventListener('error', handleError);
+      created.addEventListener('messageerror', handleMessageError);
     } else {
       created.onmessage = handleMessage;
       created.onerror = handleError;
+      created.onmessageerror = handleMessageError;
     }
     worker = created;
     return worker;
@@ -298,6 +305,7 @@ export function createPinpointWorkerClient({
 
   return {
     run({ addr, rows, options = {}, signal = null }) {
+      if (disposed) return Promise.reject(abortError({ reason: 'pinpoint-worker-disposed' }));
       if (signal?.aborted) return Promise.reject(abortError(signal));
       clearIdleTimer();
 
@@ -344,6 +352,7 @@ export function createPinpointWorkerClient({
       });
     },
     dispose(reason = 'pinpoint-worker-disposed') {
+      disposed = true;
       const error = new Error(String(reason));
       error.name = 'AbortError';
       error.code = 'ABORT_ERR';
@@ -628,6 +637,10 @@ export function makePinpointAnalyzer(
 export function makePinpointAccessScanner(app, region, parentSignal = null) {
   if (!region) return null;
   return (list, options = {}) => {
+    const abortedSignal = parentSignal?.aborted
+      ? parentSignal
+      : (options?.signal?.aborted ? options.signal : null);
+    if (abortedSignal) return Promise.reject(abortError(abortedSignal));
     const offsets = (list || []).map((item) => ({ offset: item.offset, size: item.size || 0 }));
     if (!offsets.length) return Promise.resolve(new Map());
     const request = app.backend.fieldAccessMany(region.id, offsets);

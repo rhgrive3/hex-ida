@@ -1,0 +1,206 @@
+name: MBPP-Decompile re-executability (WASM decompiler)
+
+# Exact-SHA, on-demand measurement across 10 parallel shards.
+# Builds every frozen MBPP-Decompile C task (974 tasks) for AArch64 at O0-O3
+# (3,896 cases total, or chosen --opts), decompiles via the WASM product path,
+# recompiles raw & Clean View outputs, and runs them under qemu-aarch64.
+# Also evaluates published IDA Pro and Ghidra x86-64 baselines in parallel.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact commit SHA to measure
+        required: true
+      opts:
+        description: Comma-separated optimization levels (default O0,O1,O2,O3)
+        required: false
+        default: O0,O1,O2,O3
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mbpp-reexec-${{ inputs.sha }}-${{ inputs.opts || 'O0,O1,O2,O3' }}
+  cancel-in-progress: false
+
+jobs:
+  reexec-shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - name: Validate SHA input format
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install AArch64 toolchain and user-mode runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: WASM decompiler lane (shard ${{ matrix.shard }}/10)
+        env:
+          OPTS: ${{ inputs.opts || 'O0,O1,O2,O3' }}
+        run: |
+          node tools/validation/reexec/run.mjs \
+            --corpus benchmarks/public/mbpp-decompile/corpus.json \
+            --opts "$OPTS" \
+            --out "$RUNNER_TEMP/reexec" \
+            --jobs 4 \
+            --shard "${{ matrix.shard }}/10"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mbpp-reexec-shard-${{ matrix.shard }}-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec/cases
+          if-no-files-found: error
+          retention-days: 1
+
+  reexec-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate SHA input format
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Download pinned MBPP Arrow shard and build reference corpus
+        run: |
+          python3 -m pip install --quiet pyarrow
+          curl -sSL "https://huggingface.co/datasets/LLM4Binary/decompile-eval/resolve/b9271fae3c556e46948559f4176ffa6f8b4f9491/mbpp/data-00000-of-00001.arrow" -o "$RUNNER_TEMP/mbpp.arrow"
+          python3 tools/validation/reexec/prepare-mbpp.py --arrow "$RUNNER_TEMP/mbpp.arrow" --out "$RUNNER_TEMP/mbpp-ref.json" --include-reference --force
+      - name: Published IDA reference lane
+        env:
+          OPTS: ${{ inputs.opts || 'O0,O1,O2,O3' }}
+        run: node tools/validation/reexec/run-ida.mjs --corpus "$RUNNER_TEMP/mbpp-ref.json" --engine ida --opts "$OPTS" --out "$RUNNER_TEMP/reexec-ida" --jobs 4
+      - name: Published Ghidra reference lane
+        env:
+          OPTS: ${{ inputs.opts || 'O0,O1,O2,O3' }}
+        run: node tools/validation/reexec/run-ida.mjs --corpus "$RUNNER_TEMP/mbpp-ref.json" --engine ghidra --opts "$OPTS" --out "$RUNNER_TEMP/reexec-ghidra" --jobs 4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mbpp-reexec-ida-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec-ida/summary.json
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mbpp-reexec-ghidra-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec-ghidra/summary.json
+          if-no-files-found: error
+          retention-days: 1
+
+  reexec:
+    needs: [reexec-shard, reexec-reference]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Validate SHA input format
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Verify exact SHA
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install AArch64 toolchain for provenance metadata
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Download all 10 shard receipts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: mbpp-reexec-shard-*-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec/cases
+          merge-multiple: true
+      - name: Download IDA reference summary
+        uses: actions/download-artifact@v8
+        with:
+          name: mbpp-reexec-ida-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec-ida
+      - name: Download Ghidra reference summary
+        uses: actions/download-artifact@v8
+        with:
+          name: mbpp-reexec-ghidra-${{ inputs.sha }}
+          path: ${{ runner.temp }}/reexec-ghidra
+      - name: Merge 10 shards into summary.json
+        env:
+          OPTS: ${{ inputs.opts || 'O0,O1,O2,O3' }}
+        run: |
+          node tools/validation/reexec/run.mjs \
+            --corpus benchmarks/public/mbpp-decompile/corpus.json \
+            --opts "$OPTS" \
+            --out "$RUNNER_TEMP/reexec" \
+            --merge
+      - name: Validate and print comparison
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/reexec/summary.json"));
+            const ida = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/reexec-ida/summary.json"));
+            const ghidra = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/reexec-ghidra/summary.json"));
+            if (s.schema !== "hex-reexec-summary/v1" || s.provenance.git.sha !== process.env.SHA) process.exit(1);
+            if (s.harnessErrors.length !== 0) process.exit(1);
+            console.log(JSON.stringify({
+              suite: s.suite,
+              denominator: s.denominator,
+              rawWasmPass: s.metrics.total.raw.wasmPass,
+              cleanWasmPass: s.metrics.total.clean.wasmPass,
+              idaX86_64Pass: ida.total.pass,
+              ghidraX86_64Pass: ghidra.total.pass
+            }));
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mbpp-reexec-${{ inputs.sha }}
+          path: |
+            ${{ runner.temp }}/reexec/summary.json
+            ${{ runner.temp }}/reexec/cases
+            ${{ runner.temp }}/reexec-ida/summary.json
+            ${{ runner.temp }}/reexec-ghidra/summary.json
+          if-no-files-found: error

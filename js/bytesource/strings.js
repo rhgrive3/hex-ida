@@ -8,16 +8,26 @@ const TEXT_DECODERS = {
 
 const EMPTY_BYTES = new Uint8Array(0);
 const HAS_NODE_BUFFER = typeof Buffer === 'function' && typeof Buffer.from === 'function';
-// Max fileOffset such that fileOffset * 4 + 3 <= Number.MAX_SAFE_INTEGER.
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const MAX_SAFE_OFFSET = 2251799813685247n;
-const ENC_ID = { utf8: 0, utf16le: 1, utf16be: 2 };
 
 // 256-byte LUT for UTF-8 byte classification:
-// 0 = non-printable ASCII, 1 = printable ASCII (0x09 or 0x20..0x7e), 2 = non-ASCII (>= 0x80)
+// 0 = cannot start or continue a printable UTF-8 char (0x00..0x08, 0x0a..0x1f, 0x7f..0xc1, 0xf5..0xff)
+// 1 = printable ASCII (0x09 or 0x20..0x7e)
+// 2 = valid UTF-8 multi-byte lead byte (0xc2..0xf4)
 const UTF8_CLASS = new Uint8Array(256);
 UTF8_CLASS[9] = 1;
 for (let c = 0x20; c <= 0x7e; c++) UTF8_CLASS[c] = 1;
-for (let c = 0x80; c <= 0xff; c++) UTF8_CLASS[c] = 2;
+for (let c = 0xc2; c <= 0xf4; c++) UTF8_CLASS[c] = 2;
+
+// 256-byte LUT for UTF-16 code units < 0x100:
+// 0 = non-printable (0x00..0x08, 0x0a..0x1f, 0x7f..0x9f)
+// 1 = printable ASCII (0x09 or 0x20..0x7e)
+// 2 = printable Latin-1 non-ASCII (0xa0..0xff)
+const UTF16_LOW_CLASS = new Uint8Array(256);
+UTF16_LOW_CLASS[9] = 1;
+for (let c = 0x20; c <= 0x7e; c++) UTF16_LOW_CLASS[c] = 1;
+for (let c = 0xa0; c <= 0xff; c++) UTF16_LOW_CLASS[c] = 2;
 
 function printableCodePoint(cp) {
   if (cp === 9) return true;
@@ -156,6 +166,80 @@ function createOffsetToAddressResolver(image) {
   };
 }
 
+function createU32Scratch(initialCap) {
+  return { data: new Uint32Array(initialCap), len: 0 };
+}
+
+function ensureScratchCap(scratch, needed) {
+  let cap = scratch.data.length;
+  if (needed <= cap) return scratch.data;
+  while (cap < needed) cap <<= 1;
+  const next = new Uint32Array(cap);
+  next.set(scratch.data.subarray(0, scratch.len));
+  scratch.data = next;
+  return next;
+}
+
+function toNodeBuffer(bytes) {
+  if (!HAS_NODE_BUFFER) return null;
+  return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+function decodeFallback(bytes, start, end, encoding, isAscii) {
+  if (isAscii && encoding === 'utf8' && end - start <= 16) {
+    let text = '';
+    for (let i = start; i < end; i++) text += String.fromCharCode(bytes[i]);
+    return text;
+  }
+  const raw = bytes.subarray(start, end);
+  try { return (TEXT_DECODERS[encoding] || TEXT_DECODERS.utf8).decode(raw); }
+  catch { return ''; }
+}
+
+function decodeAsciiFast(bytes, nodeBuf, start, end) {
+  const n = end - start;
+  if (n === 4) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]);
+  if (n === 5) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3], bytes[start + 4]);
+  if (n === 6) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3], bytes[start + 4], bytes[start + 5]);
+  if (n === 7) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3], bytes[start + 4], bytes[start + 5], bytes[start + 6]);
+  if (n === 8) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3], bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7]);
+  if (nodeBuf !== null) return nodeBuf.toString('latin1', start, end);
+  return decodeFallback(bytes, start, end, 'utf8', true);
+}
+
+function decodeUtf16leFast(bytes, nodeBuf, start, end) {
+  const n = end - start;
+  if (n === 8) {
+    return String.fromCharCode(
+      bytes[start] | (bytes[start + 1] << 8),
+      bytes[start + 2] | (bytes[start + 3] << 8),
+      bytes[start + 4] | (bytes[start + 5] << 8),
+      bytes[start + 6] | (bytes[start + 7] << 8),
+    );
+  }
+  if (n === 10) {
+    return String.fromCharCode(
+      bytes[start] | (bytes[start + 1] << 8),
+      bytes[start + 2] | (bytes[start + 3] << 8),
+      bytes[start + 4] | (bytes[start + 5] << 8),
+      bytes[start + 6] | (bytes[start + 7] << 8),
+      bytes[start + 8] | (bytes[start + 9] << 8),
+    );
+  }
+  if (n === 12) {
+    return String.fromCharCode(
+      bytes[start] | (bytes[start + 1] << 8),
+      bytes[start + 2] | (bytes[start + 3] << 8),
+      bytes[start + 4] | (bytes[start + 5] << 8),
+      bytes[start + 6] | (bytes[start + 7] << 8),
+      bytes[start + 8] | (bytes[start + 9] << 8),
+      bytes[start + 10] | (bytes[start + 11] << 8),
+    );
+  }
+  if (nodeBuf !== null) return nodeBuf.toString('utf16le', start, end);
+  return decodeFallback(bytes, start, end, 'utf16le', false);
+}
+
 export async function scanSourceStrings(image, input, opts = {}) {
   const source = asByteSource(input);
   const min = Math.max(2, finiteNumberOption(opts.minLength, 4, { zeroUsesDefault: true }));
@@ -167,8 +251,16 @@ export async function scanSourceStrings(image, input, opts = {}) {
   const chunkSize = Math.floor(Math.min(source.maxReadLength, Math.max(64 * 1024, finiteNumberOption(opts.chunkSize, 256 * 1024, { zeroUsesDefault: true }))));
   const ranges = mappedRanges(image, source.size, includeExecutable);
   const out = [];
-  const seen = new Set();
   const resolveAddr = createOffsetToAddressResolver(image);
+  const utf16Scratch = utf16Encodings.length > 0
+    ? {
+        p0Cands: createU32Scratch(4096 * 3),
+        p1Cands: createU32Scratch(4096 * 3),
+        p0Spans: createU32Scratch(1024 * 2),
+      }
+    : null;
+  const lastUtf16Offset = new Map(utf16Encodings.map((enc) => [enc, -1n]));
+  let lastUtf8Offset = -1n;
   let capped = false;
   let workBuf = EMPTY_BYTES;
   const combineWithCarry = (carry, block) => {
@@ -198,10 +290,13 @@ export async function scanSourceStrings(image, input, opts = {}) {
         throw error;
       }
       const isFinalBlock = offset + BigInt(block.length) >= range.end || !block.length;
+      const blockNodeBuf = toNodeBuffer(block);
 
       const utf8Bytes = combineWithCarry(utf8Carry, block);
+      const utf8NodeBuf = utf8Bytes === block ? blockNodeBuf : toNodeBuffer(utf8Bytes);
       const utf8Base = offset - BigInt(utf8Carry.length);
-      const utf8Res = scanUtf8(resolveAddr, utf8Bytes, utf8Base, range, min, max, out, seen, limit, isFinalBlock);
+      const utf8Res = scanUtf8(resolveAddr, utf8Bytes, utf8NodeBuf, utf8Base, range, min, max, out, lastUtf8Offset, limit, isFinalBlock);
+      lastUtf8Offset = utf8Res.lastOffset;
       if (utf8Res.capped) {
         capped = true;
         break;
@@ -211,8 +306,10 @@ export async function scanSourceStrings(image, input, opts = {}) {
       for (const encoding of utf16Encodings) {
         const carry = utf16Carries.get(encoding);
         const utf16Bytes = combineWithCarry(carry, block);
+        const utf16NodeBuf = utf16Bytes === block ? blockNodeBuf : toNodeBuffer(utf16Bytes);
         const utf16Base = offset - BigInt(carry.length);
-        const utf16Res = scanUtf16(resolveAddr, utf16Bytes, utf16Base, range, min, max, out, seen, limit, encoding, isFinalBlock);
+        const utf16Res = scanUtf16(resolveAddr, utf16Bytes, utf16NodeBuf, utf16Base, range, min, max, out, lastUtf16Offset.get(encoding), limit, encoding, isFinalBlock, utf16Scratch);
+        lastUtf16Offset.set(encoding, utf16Res.lastOffset);
         if (utf16Res.capped) {
           capped = true;
           break;
@@ -324,82 +421,156 @@ function mappedRanges(image, sourceSize, includeExecutable) {
   return ranges;
 }
 
-function scanUtf8(resolveAddr, bytes, base, range, min, max, out, seen, limit, isFinalBlock) {
+function scanUtf8MultiByteTail(bytes, q, len, max, chars, state) {
+  while (q < len && chars < max) {
+    const c = UTF8_CLASS[bytes[q]];
+    if (c === 1) {
+      q++;
+      chars++;
+    } else if (c === 0) {
+      break;
+    } else {
+      const x = utf8AtPacked(bytes, q, len);
+      if (x < 0 || !printableCodePoint(x >>> 3)) break;
+      state.isAscii = false;
+      q += x & 7;
+      chars++;
+    }
+  }
+  state.q = q;
+  state.chars = chars;
+}
+
+function emitBigIntOffset(resolveAddr, bytes, nodeBuf, base, start, end, encoding, isAscii, range, out, lastOffset, limit) {
+  const fileOffset = base + BigInt(start);
+  if (fileOffset < range.start || fileOffset >= range.end) return { status: 0, lastOffset };
+  if (fileOffset <= lastOffset) return { status: 2, lastOffset };
+  if (out.length >= limit) return { status: -1, lastOffset };
+  const text = nodeBuf !== null && encoding !== 'utf16be'
+    ? nodeBuf.toString(encoding === 'utf16le' ? 'utf16le' : (isAscii ? 'latin1' : 'utf8'), start, end)
+    : decodeFallback(bytes, start, end, encoding, isAscii);
+  out.push({ text, encoding, fileOffset, address: resolveAddr(fileOffset), byteLength: end - start, section: range.section });
+  return { status: 1, lastOffset: fileOffset };
+}
+
+function scanUtf8(resolveAddr, bytes, nodeBuf, base, range, min, max, out, lastOffset, limit, isFinalBlock) {
   const len = bytes.length;
   const hasMoreInRange = !isFinalBlock && (base + BigInt(len) < range.end);
   const useNumKey = base >= 0n && base + BigInt(len) <= MAX_SAFE_OFFSET;
   const baseNum = useNumKey ? Number(base) : 0;
-  const u32 = (bytes.byteOffset & 3) === 0 && len >= 4
-    ? new Uint32Array(bytes.buffer, bytes.byteOffset, len >>> 2)
+  const rangeStartNum = useNumKey ? Number(range.start) : 0;
+  const rangeEndNum = useNumKey ? Number(range.end) : 0;
+  let lastNum = useNumKey ? (lastOffset >= 0n ? Number(lastOffset) : -1) : -1;
+  const section = range.section;
+  const alignPad = (4 - (bytes.byteOffset & 3)) & 3;
+  const u32 = len - alignPad >= 4
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset + alignPad, (len - alignPad) >>> 2)
     : null;
-  const nodeBuf = HAS_NODE_BUFFER ? Buffer.from(bytes.buffer, bytes.byteOffset, len) : null;
+  const u32End = u32 !== null ? alignPad + (u32.length << 2) : 0;
+  const wEnd = u32 !== null ? u32.length : 0;
+  const tailState = { q: 0, chars: 0, isAscii: true };
   let unfinishedStart = len;
+
   for (let p = 0; p < len;) {
     let cls = UTF8_CLASS[bytes[p]];
     if (cls === 0) {
       p++;
       if (u32 !== null) {
-        while (p < len && (p & 3) !== 0 && UTF8_CLASS[bytes[p]] === 0) p++;
-        while (p + 4 <= len && u32[p >>> 2] === 0) p += 4;
+        while (p < len) {
+          const b = bytes[p];
+          if (UTF8_CLASS[b] !== 0) break;
+          if (b === 0 && p + 4 <= u32End && ((p - alignPad) & 3) === 0) {
+            let wi = (p - alignPad) >>> 2;
+            if (u32[wi] === 0) {
+              wi++;
+              while (wi < wEnd && u32[wi] === 0) wi++;
+              p = alignPad + (wi << 2);
+              continue;
+            }
+          }
+          p++;
+        }
+      } else {
+        while (p < len && UTF8_CLASS[bytes[p]] === 0) p++;
       }
-      while (p + 4 <= len) {
-        if (UTF8_CLASS[bytes[p]] !== 0) break;
-        if (UTF8_CLASS[bytes[p + 1]] !== 0) { p += 1; break; }
-        if (UTF8_CLASS[bytes[p + 2]] !== 0) { p += 2; break; }
-        if (UTF8_CLASS[bytes[p + 3]] !== 0) { p += 3; break; }
-        p += 4;
-      }
-      while (p < len && UTF8_CLASS[bytes[p]] === 0) p++;
       if (p >= len) break;
       cls = UTF8_CLASS[bytes[p]];
     }
-    let isAscii = true;
+
     const start = p;
-    let q = p;
-    let chars = 0;
-    if (cls === 2) {
+    if (cls === 1) {
+      let q = p + 1;
+      const asciiLimit = len < start + max ? len : start + max;
+      while (q < asciiLimit && UTF8_CLASS[bytes[q]] === 1) q++;
+      const chars = q - start;
+      if (q < len && UTF8_CLASS[bytes[q]] === 0) {
+        if (chars >= min) {
+          if (useNumKey) {
+            const foNum = baseNum + start;
+            if (foNum >= rangeStartNum && foNum < rangeEndNum && foNum > lastNum) {
+              if (out.length >= limit) return { unfinishedStart: len, capped: true, lastOffset: BigInt(lastNum) };
+              lastNum = foNum;
+              const fileOffset = BigInt(foNum);
+              const text = decodeAsciiFast(bytes, nodeBuf, start, q);
+              out.push({ text, encoding: 'utf8', fileOffset, address: resolveAddr(fileOffset), byteLength: chars, section });
+            }
+          } else {
+            const em = emitBigIntOffset(resolveAddr, bytes, nodeBuf, base, start, q, 'utf8', true, range, out, lastOffset, limit);
+            lastOffset = em.lastOffset;
+            if (em.status === -1) return { unfinishedStart: len, capped: true, lastOffset };
+          }
+        }
+        p = chars >= max ? q : q + 1;
+        continue;
+      }
+      tailState.isAscii = true;
+      tailState.q = q;
+      tailState.chars = chars;
+      if (q < len && chars < max && UTF8_CLASS[bytes[q]] === 2) {
+        scanUtf8MultiByteTail(bytes, q, len, max, chars, tailState);
+      }
+    } else {
       const first = utf8AtPacked(bytes, p, len);
       if (first < 0 || !printableCodePoint(first >>> 3)) {
-        if (hasMoreInRange && first < 0 && incompleteUtf8Prefix(bytes, p, len)) {
+        if (hasMoreInRange && first < 0 && p + 4 > len && incompleteUtf8Prefix(bytes, p, len)) {
           unfinishedStart = p;
           break;
         }
         p++;
         continue;
       }
-      isAscii = false;
-      q = p + (first & 7);
-      chars = 1;
-    } else {
-      q = p + 1;
-      chars = 1;
+      tailState.isAscii = false;
+      scanUtf8MultiByteTail(bytes, p + (first & 7), len, max, 1, tailState);
     }
-    while (q < len && chars < max) {
-      const c = UTF8_CLASS[bytes[q]];
-      if (c === 1) {
-        q++;
-        chars++;
-      } else if (c === 0) {
-        break;
-      } else {
-        const x = utf8AtPacked(bytes, q, len);
-        if (x < 0 || !printableCodePoint(x >>> 3)) break;
-        isAscii = false;
-        q += x & 7;
-        chars++;
-      }
-    }
-    if (hasMoreInRange && chars < max && (q === len || incompleteUtf8Prefix(bytes, q, len))) {
+
+    const q = tailState.q;
+    const chars = tailState.chars;
+    const isAscii = tailState.isAscii;
+    if (hasMoreInRange && chars < max && (q === len || (q + 4 > len && UTF8_CLASS[bytes[q]] === 2 && incompleteUtf8Prefix(bytes, q, len)))) {
       unfinishedStart = start;
       break;
     }
     if (chars >= min) {
-      const res = tryEmit(resolveAddr, bytes, nodeBuf, base, baseNum, useNumKey, start, q - start, 'utf8', 0, isAscii, range, out, seen, limit);
-      if (res === -1) return { unfinishedStart: len, capped: true };
+      if (useNumKey) {
+        const foNum = baseNum + start;
+        if (foNum >= rangeStartNum && foNum < rangeEndNum && foNum > lastNum) {
+          if (out.length >= limit) return { unfinishedStart: len, capped: true, lastOffset: BigInt(lastNum) };
+          lastNum = foNum;
+          const fileOffset = BigInt(foNum);
+          const text = isAscii
+            ? decodeAsciiFast(bytes, nodeBuf, start, q)
+            : (nodeBuf !== null ? nodeBuf.toString('utf8', start, q) : decodeFallback(bytes, start, q, 'utf8', false));
+          out.push({ text, encoding: 'utf8', fileOffset, address: resolveAddr(fileOffset), byteLength: q - start, section });
+        }
+      } else {
+        const em = emitBigIntOffset(resolveAddr, bytes, nodeBuf, base, start, q, 'utf8', isAscii, range, out, lastOffset, limit);
+        lastOffset = em.lastOffset;
+        if (em.status === -1) return { unfinishedStart: len, capped: true, lastOffset };
+      }
     }
-    p = chars >= max ? q : Math.max(q + (q < len ? 1 : 0), p + 1);
+    p = chars >= max ? q : (q < len ? q + 1 : len);
   }
-  return { unfinishedStart, capped: false };
+  return { unfinishedStart, capped: false, lastOffset: useNumKey && lastNum >= 0 ? BigInt(lastNum) : lastOffset };
 }
 
 function chooseUtf16Encodings(image, option) {
@@ -410,229 +581,475 @@ function chooseUtf16Encodings(image, option) {
   return [image?.endian === 'big' ? 'utf16be' : 'utf16le'];
 }
 
-function scanUtf16(resolveAddr, bytes, base, range, min, max, out, seen, limit, encoding, isFinalBlock) {
+function recordUtf16Candidate(start, end, asciiCount, cands, spans, collectSpans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, checkLimit, state) {
+  let cData = cands.data;
+  const cLen = cands.len;
+  if (cLen + 3 > cData.length) cData = ensureScratchCap(cands, cLen + 3);
+  cData[cLen] = start;
+  cData[cLen + 1] = end;
+  cData[cLen + 2] = asciiCount;
+  cands.len = cLen + 3;
+
+  if (!collectSpans && !checkLimit) return false;
+
+  let inRange;
+  let isNew;
+  if (useNumKey) {
+    const foNum = baseNum + start;
+    inRange = foNum >= rangeStartNum && foNum < rangeEndNum;
+    isNew = foNum > lastNum;
+  } else {
+    const fileOffset = base + BigInt(start);
+    inRange = fileOffset >= range.start && fileOffset < range.end;
+    isNew = fileOffset > lastOffset;
+  }
+  if (inRange) {
+    if (collectSpans && asciiCount > 0) {
+      let sData = spans.data;
+      const sLen = spans.len;
+      if (sLen + 2 > sData.length) sData = ensureScratchCap(spans, sLen + 2);
+      sData[sLen] = start;
+      sData[sLen + 1] = end;
+      spans.len = sLen + 2;
+    }
+    if (checkLimit && isNew) {
+      state.eligibleCount++;
+      if (state.eligibleCount >= state.maxCollect) return true;
+    }
+  }
+  return false;
+}
+
+function scanUtf16Parity0LE(bytes, len, min, max, hasMoreInRange, cands, spans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, maxCollect) {
+  cands.len = 0;
+  spans.len = 0;
+  const u16 = new Uint16Array(bytes.buffer, bytes.byteOffset, len >>> 1);
+  const u16Len = u16.length;
+  const u32 = (bytes.byteOffset & 3) === 0 && u16Len >= 2
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset, u16Len >>> 1)
+    : null;
+  const checkLimit = maxCollect <= (u16Len / min) + 1;
+  const limitState = { eligibleCount: 0, maxCollect };
+  let unfinishedStart = len;
+
+  for (let idx = 0; idx < u16Len;) {
+    const unit0 = u16[idx];
+    let stepUnits = 1;
+    let ascii0 = 0;
+    if (unit0 < 0x100) {
+      const cls = UTF16_LOW_CLASS[unit0];
+      if (cls === 0) {
+        idx++;
+        if (unit0 === 0) {
+          if (u32 !== null) {
+            if ((idx & 1) !== 0 && idx < u16Len && u16[idx] === 0) idx++;
+            while (idx + 2 <= u16Len && u32[idx >>> 1] === 0) idx += 2;
+          }
+          while (idx < u16Len && u16[idx] === 0) idx++;
+        }
+        continue;
+      }
+      if (cls === 1) ascii0 = 1;
+    } else if ((unit0 & 0xf800) === 0xd800) {
+      if (unit0 > 0xdbff) { idx++; continue; }
+      if (idx + 1 >= u16Len) {
+        if (hasMoreInRange) unfinishedStart = idx << 1;
+        return unfinishedStart;
+      }
+      if ((u16[idx + 1] & 0xfc00) !== 0xdc00) { idx++; continue; }
+      stepUnits = 2;
+    }
+
+    const start = idx << 1;
+    let surrogates = stepUnits - 1;
+    let qi = idx + stepUnits;
+    let qiLimit = idx + max + surrogates;
+    if (qiLimit > u16Len) qiLimit = u16Len;
+    let asciiCount = ascii0;
+    while (qi < qiLimit) {
+      const unit = u16[qi];
+      if (unit >= 0x100) {
+        if ((unit & 0xf800) !== 0xd800) {
+          qi++;
+          continue;
+        }
+        if (unit > 0xdbff || qi + 1 >= u16Len || (u16[qi + 1] & 0xfc00) !== 0xdc00) break;
+        qi += 2;
+        surrogates++;
+        if (qiLimit < u16Len) qiLimit++;
+      } else {
+        const cls = UTF16_LOW_CLASS[unit];
+        if (cls === 0) break;
+        if (cls === 1) asciiCount++;
+        qi++;
+      }
+    }
+
+    const chars = (qi - idx) - surrogates;
+    const q = qi << 1;
+    if (hasMoreInRange && chars < max && q + 4 > len && (q === len || incompleteUtf16Prefix(bytes, q, len, false))) {
+      return start;
+    }
+    if (chars >= min) {
+      if (recordUtf16Candidate(start, q, asciiCount, cands, spans, true, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, checkLimit, limitState)) {
+        return unfinishedStart;
+      }
+    }
+    idx = chars >= max ? qi : (q < len ? qi + 1 : u16Len + 1);
+  }
+  if ((u16Len << 1) < len && hasMoreInRange) unfinishedStart = u16Len << 1;
+  return unfinishedStart;
+}
+
+function scanUtf16Parity1FromEvenLE(bytes, len, min, max, hasMoreInRange, cands, skipSpans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, maxCollect) {
+  cands.len = 0;
+  const u16 = new Uint16Array(bytes.buffer, bytes.byteOffset, len >>> 1);
+  const kLimitMax = u16.length - 1;
+  const skipData = skipSpans.data;
+  const skipLen = skipSpans.len;
+  let spanIdx = 0;
+  let nextSkipStart = skipLen > 0 ? skipData[0] : len + 1;
+  let nextSkipEnd = skipLen > 0 ? skipData[1] : 0;
+  const checkLimit = maxCollect <= (u16.length / min) + 1;
+  const limitState = { eligibleCount: 0, maxCollect };
+  let unfinishedStart = len;
+
+  for (let k = 0; ;) {
+    let p = (k << 1) + 1;
+    if (p >= len) break;
+    if (p >= nextSkipStart) {
+      while (spanIdx < skipLen && skipData[spanIdx + 1] <= p) spanIdx += 2;
+      if (spanIdx < skipLen) {
+        nextSkipStart = skipData[spanIdx];
+        nextSkipEnd = skipData[spanIdx + 1];
+        if (p >= nextSkipStart && p < nextSkipEnd) {
+          p = (nextSkipEnd & 1) === 1 ? nextSkipEnd : nextSkipEnd + 1;
+          k = (p - 1) >>> 1;
+          continue;
+        }
+      } else {
+        nextSkipStart = len + 1;
+      }
+    }
+    if (p + 2 > len) {
+      if (hasMoreInRange) unfinishedStart = p;
+      break;
+    }
+
+    let prev = 0;
+    let unit0;
+    if (k < kLimitMax) {
+      prev = u16[k + 1];
+      unit0 = (u16[k] >>> 8) | ((prev & 0xff) << 8);
+    } else {
+      unit0 = bytes[p] | (bytes[p + 1] << 8);
+    }
+
+    let stepUnits = 1;
+    let ascii0 = 0;
+    if (unit0 < 0x100) {
+      const cls = UTF16_LOW_CLASS[unit0];
+      if (cls === 0) {
+        k++;
+        if (unit0 === 0) {
+          while (k < kLimitMax && u16[k] === 0 && (u16[k + 1] & 0xff) === 0) k++;
+        }
+        continue;
+      }
+      if (cls === 1) ascii0 = 1;
+    } else if ((unit0 & 0xf800) === 0xd800) {
+      if (unit0 > 0xdbff) { k++; continue; }
+      if (p + 4 > len) {
+        if (hasMoreInRange) unfinishedStart = p;
+        break;
+      }
+      const lo0 = k + 1 < kLimitMax
+        ? (prev >>> 8) | ((u16[k + 2] & 0xff) << 8)
+        : (bytes[p + 2] | (bytes[p + 3] << 8));
+      if ((lo0 & 0xfc00) !== 0xdc00) { k++; continue; }
+      if (k + 1 < kLimitMax) prev = u16[k + 2];
+      stepUnits = 2;
+    }
+
+    const start = p;
+    let surrogates = stepUnits - 1;
+    let qk = k + stepUnits;
+    let asciiCount = ascii0;
+    if (qk < kLimitMax) {
+      let qkLimit = k + max + surrogates;
+      if (qkLimit > kLimitMax) qkLimit = kLimitMax;
+      while (qk < qkLimit) {
+        const next = u16[qk + 1];
+        const unit = (prev >>> 8) | ((next & 0xff) << 8);
+        if (unit >= 0x100) {
+          if ((unit & 0xf800) !== 0xd800) {
+            prev = next;
+            qk++;
+            continue;
+          }
+          if (unit > 0xdbff || qk + 1 >= kLimitMax) break;
+          const next2 = u16[qk + 2];
+          if ((((next >>> 8) | ((next2 & 0xff) << 8)) & 0xfc00) !== 0xdc00) break;
+          prev = next2;
+          qk += 2;
+          surrogates++;
+          if (qkLimit < kLimitMax) qkLimit++;
+        } else {
+          const cls = UTF16_LOW_CLASS[unit];
+          if (cls === 0) break;
+          if (cls === 1) asciiCount++;
+          prev = next;
+          qk++;
+        }
+      }
+    }
+
+    let chars = (qk - k) - surrogates;
+    let q = (qk << 1) + 1;
+    if (qk >= kLimitMax - 1) {
+      while (q + 2 <= len && chars < max) {
+        const unit = bytes[q] | (bytes[q + 1] << 8);
+        if (unit >= 0x100) {
+          if ((unit & 0xf800) !== 0xd800) {
+            q += 2;
+            chars++;
+            continue;
+          }
+          if (unit > 0xdbff || q + 4 > len) break;
+          const lo = bytes[q + 2] | (bytes[q + 3] << 8);
+          if ((lo & 0xfc00) !== 0xdc00) break;
+          q += 4;
+          chars++;
+        } else {
+          const cls = UTF16_LOW_CLASS[unit];
+          if (cls === 0) break;
+          if (cls === 1) asciiCount++;
+          q += 2;
+          chars++;
+        }
+      }
+    }
+
+    if (hasMoreInRange && chars < max && q + 4 > len && (q === len || incompleteUtf16Prefix(bytes, q, len, false))) {
+      return start;
+    }
+    if (chars >= min) {
+      if (recordUtf16Candidate(start, q, asciiCount, cands, null, false, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, checkLimit, limitState)) {
+        break;
+      }
+    }
+    const nextP = chars >= max ? q : (q < len ? q + 2 : len);
+    if (nextP >= len) break;
+    k = (nextP - 1) >>> 1;
+  }
+  return unfinishedStart;
+}
+
+function scanUtf16ParityGeneric(bytes, len, parity, be, min, max, hasMoreInRange, cands, spans, skipSpans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, maxCollect) {
+  cands.len = 0;
+  if (spans) spans.len = 0;
+  const skipData = skipSpans ? skipSpans.data : null;
+  const skipLen = skipSpans ? skipSpans.len : 0;
+  let spanIdx = 0;
+  let nextSkipStart = skipLen > 0 ? skipData[0] : len + 1;
+  let nextSkipEnd = skipLen > 0 ? skipData[1] : 0;
+  const collectSpans = spans !== null;
+  const checkLimit = maxCollect <= ((len >>> 1) / min) + 1;
+  const limitState = { eligibleCount: 0, maxCollect };
+  let unfinishedStart = len;
+
+  for (let p = parity; p < len;) {
+    if (p >= nextSkipStart) {
+      while (spanIdx < skipLen && skipData[spanIdx + 1] <= p) spanIdx += 2;
+      if (spanIdx < skipLen) {
+        nextSkipStart = skipData[spanIdx];
+        nextSkipEnd = skipData[spanIdx + 1];
+        if (p >= nextSkipStart && p < nextSkipEnd) {
+          p = (nextSkipEnd & 1) === parity ? nextSkipEnd : nextSkipEnd + 1;
+          continue;
+        }
+      } else {
+        nextSkipStart = len + 1;
+      }
+    }
+
+    if (p + 2 > len) {
+      if (hasMoreInRange) unfinishedStart = p;
+      break;
+    }
+
+    const unit0 = be ? (bytes[p] << 8) | bytes[p + 1] : bytes[p] | (bytes[p + 1] << 8);
+    let step0 = 2;
+    let ascii0 = 0;
+    if (unit0 < 0x100) {
+      const cls = UTF16_LOW_CLASS[unit0];
+      if (cls === 0) {
+        p += 2;
+        if (unit0 === 0) {
+          while (p + 4 <= len && (bytes[p] | bytes[p + 1] | bytes[p + 2] | bytes[p + 3]) === 0) p += 4;
+        }
+        continue;
+      }
+      if (cls === 1) ascii0 = 1;
+    } else if ((unit0 & 0xf800) === 0xd800) {
+      if (unit0 > 0xdbff) { p += 2; continue; }
+      if (p + 4 > len) {
+        if (hasMoreInRange) unfinishedStart = p;
+        break;
+      }
+      const lo0 = be ? (bytes[p + 2] << 8) | bytes[p + 3] : bytes[p + 2] | (bytes[p + 3] << 8);
+      if ((lo0 & 0xfc00) !== 0xdc00) { p += 2; continue; }
+      step0 = 4;
+    }
+
+    const start = p;
+    let q = p + step0;
+    let chars = 1;
+    let asciiCount = ascii0;
+    while (q + 2 <= len && chars < max) {
+      const unit = be ? (bytes[q] << 8) | bytes[q + 1] : bytes[q] | (bytes[q + 1] << 8);
+      if (unit >= 0x100) {
+        if ((unit & 0xf800) !== 0xd800) {
+          q += 2;
+          chars++;
+          continue;
+        }
+        if (unit > 0xdbff || q + 4 > len) break;
+        const lo = be ? (bytes[q + 2] << 8) | bytes[q + 3] : bytes[q + 2] | (bytes[q + 3] << 8);
+        if ((lo & 0xfc00) !== 0xdc00) break;
+        q += 4;
+        chars++;
+      } else {
+        const cls = UTF16_LOW_CLASS[unit];
+        if (cls === 0) break;
+        if (cls === 1) asciiCount++;
+        q += 2;
+        chars++;
+      }
+    }
+
+    if (hasMoreInRange && chars < max && q + 4 > len && (q === len || incompleteUtf16Prefix(bytes, q, len, be))) {
+      unfinishedStart = start;
+      break;
+    }
+    if (chars >= min) {
+      if (recordUtf16Candidate(start, q, asciiCount, cands, spans, collectSpans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, checkLimit, limitState)) {
+        break;
+      }
+    }
+    p = chars >= max ? q : (q < len ? q + 2 : len);
+  }
+  return unfinishedStart;
+}
+
+function scanUtf16(resolveAddr, bytes, nodeBuf, base, range, min, max, out, lastOffset, limit, encoding, isFinalBlock, scratch) {
   const be = encoding === 'utf16be';
-  const encId = ENC_ID[encoding] ?? 1;
   const len = bytes.length;
   const hasMoreInRange = !isFinalBlock && (base + BigInt(len) < range.end);
   const useNumKey = base >= 0n && base + BigInt(len) <= MAX_SAFE_OFFSET;
   const baseNum = useNumKey ? Number(base) : 0;
   const rangeStartNum = useNumKey ? Number(range.start) : 0;
   const rangeEndNum = useNumKey ? Number(range.end) : 0;
+  let lastNum = useNumKey ? (lastOffset >= 0n ? Number(lastOffset) : -1) : -1;
+  const section = range.section;
   const maxCollect = Number.isFinite(limit) ? Math.max(0, limit - out.length + 1) : Infinity;
-  const u32 = (bytes.byteOffset & 3) === 0 && len >= 4
-    ? new Uint32Array(bytes.buffer, bytes.byteOffset, len >>> 2)
-    : null;
 
-  const scanParity = (parity, skipSpans) => {
-    const candidates = [];
-    const spans = [];
-    let unfinishedStart = len;
-    let eligibleCount = 0;
-    let spanIdx = 0;
+  const p0Cands = scratch.p0Cands;
+  const p1Cands = scratch.p1Cands;
+  const p0Spans = scratch.p0Spans;
 
-    for (let p = parity; p < len;) {
-      if (skipSpans && skipSpans.length) {
-        while (spanIdx < skipSpans.length && skipSpans[spanIdx].end <= p) spanIdx++;
-        if (spanIdx < skipSpans.length && p >= skipSpans[spanIdx].start && p < skipSpans[spanIdx].end) {
-          const spanEnd = skipSpans[spanIdx].end;
-          p = (spanEnd & 1) === parity ? spanEnd : spanEnd + 1;
-          continue;
-        }
-      }
+  let p0Unfinished;
+  let p1Unfinished;
+  if (!be && IS_LITTLE_ENDIAN && (bytes.byteOffset & 1) === 0 && len >= 4) {
+    p0Unfinished = scanUtf16Parity0LE(bytes, len, min, max, hasMoreInRange, p0Cands, p0Spans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, maxCollect);
+    p1Unfinished = scanUtf16Parity1FromEvenLE(bytes, len, min, max, hasMoreInRange, p1Cands, p0Spans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, maxCollect);
+  } else {
+    p0Unfinished = scanUtf16ParityGeneric(bytes, len, 0, be, min, max, hasMoreInRange, p0Cands, p0Spans, null, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, maxCollect);
+    p1Unfinished = scanUtf16ParityGeneric(bytes, len, 1, be, min, max, hasMoreInRange, p1Cands, null, p0Spans, useNumKey, base, baseNum, rangeStartNum, rangeEndNum, range, lastNum, lastOffset, maxCollect);
+  }
 
-      // Fast zero skip for both parities
-      if (parity === 0) {
-        if (u32 !== null && (p & 3) === 0 && p + 4 <= len && u32[p >>> 2] === 0) {
-          p += 4;
-          continue;
-        }
-      } else if (p + 4 <= len && bytes[p] === 0 && bytes[p + 1] === 0 && bytes[p + 2] === 0 && bytes[p + 3] === 0) {
-        p += 4;
-        continue;
-      }
-
-      if (p + 2 > len) {
-        if (hasMoreInRange) unfinishedStart = p;
-        break;
-      }
-      const unit0 = be ? (bytes[p] << 8) | bytes[p + 1] : bytes[p] | (bytes[p + 1] << 8);
-      let step0 = 2;
-      let ascii0 = 0;
-      if (unit0 <= 0x7e) {
-        if (unit0 < 0x20 && unit0 !== 9) { p += 2; continue; }
-        ascii0 = 1;
-      } else if (unit0 <= 0x9f) {
-        p += 2;
-        continue;
-      } else if (unit0 >= 0xd800 && unit0 <= 0xdfff) {
-        if (unit0 <= 0xdbff) {
-          if (p + 4 > len) {
-            if (hasMoreInRange) unfinishedStart = p;
-            break;
-          }
-          const lo0 = be ? (bytes[p + 2] << 8) | bytes[p + 3] : bytes[p + 2] | (bytes[p + 3] << 8);
-          if (lo0 < 0xdc00 || lo0 > 0xdfff) { p += 2; continue; }
-          step0 = 4;
-        } else {
-          p += 2;
-          continue;
-        }
-      }
-
-      const start = p;
-      let q = p + step0;
-      let chars = 1;
-      let asciiCount = ascii0;
-      while (q < len && chars < max) {
-        if (q + 2 > len) break;
-        const unit = be ? (bytes[q] << 8) | bytes[q + 1] : bytes[q] | (bytes[q + 1] << 8);
-        if (unit <= 0x7e) {
-          if (unit < 0x20 && unit !== 9) break;
-          asciiCount++;
-          q += 2;
-          chars++;
-        } else if (unit <= 0x9f) {
-          break;
-        } else if (unit >= 0xd800 && unit <= 0xdfff) {
-          if (unit > 0xdbff || q + 4 > len) break;
-          const lo = be ? (bytes[q + 2] << 8) | bytes[q + 3] : bytes[q + 2] | (bytes[q + 3] << 8);
-          if (lo < 0xdc00 || lo > 0xdfff) break;
-          q += 4;
-          chars++;
-        } else {
-          q += 2;
-          chars++;
-        }
-      }
-      if (hasMoreInRange && chars < max && (q === len || incompleteUtf16Prefix(bytes, q, len, be))) {
-        unfinishedStart = start;
-        break;
-      }
-      if (chars >= min) {
-        candidates.push({ start, end: q, asciiCount });
-        let inRange;
-        let seenKey;
-        if (useNumKey) {
-          const foNum = baseNum + start;
-          inRange = foNum >= rangeStartNum && foNum < rangeEndNum;
-          seenKey = foNum * 4 + encId;
-        } else {
-          const fileOffset = base + BigInt(start);
-          inRange = fileOffset >= range.start && fileOffset < range.end;
-          seenKey = `${fileOffset}:${encoding}`;
-        }
-        if (inRange) {
-          if (!skipSpans && asciiCount > 0) spans.push({ start, end: q });
-          if (!seen.has(seenKey)) {
-            eligibleCount++;
-            if (eligibleCount >= maxCollect) break;
-          }
-        }
-      }
-      p = chars >= max ? q : Math.max(q + (q < len ? 2 : 0), p + 2);
-      if ((p & 1) !== parity) p += 1;
-    }
-
-    return { candidates, spans, unfinishedStart };
-  };
-
-  const p0 = scanParity(0, null);
-  const p1 = scanParity(1, p0.spans);
-
-  const merged = p0.candidates.length === 0 ? p1.candidates
-    : p1.candidates.length === 0 ? p0.candidates
-      : p0.candidates.concat(p1.candidates).sort((a, b) => a.start - b.start || b.end - a.end);
-
-  const emitCutoff = Math.min(p0.unfinishedStart, p1.unfinishedStart);
+  const d0 = p0Cands.data;
+  const n0 = p0Cands.len;
+  const d1 = p1Cands.data;
+  const n1 = p1Cands.len;
+  const emitCutoff = p0Unfinished < p1Unfinished ? p0Unfinished : p1Unfinished;
+  const useFastUtf16le = !be;
   let lastEmittedEnd = 0;
   let deferredStart = len;
-  for (let i = 0; i < merged.length; i++) {
-    const cand = merged[i];
-    if (cand.start >= emitCutoff) {
-      if (cand.start < deferredStart) deferredStart = cand.start;
+  let i0 = 0;
+  let i1 = 0;
+
+  while (i0 < n0 || i1 < n1) {
+    let cStart;
+    let cEnd;
+    let cAscii;
+    if (i1 >= n1 || (i0 < n0 && d0[i0] < d1[i1])) {
+      cStart = d0[i0];
+      cEnd = d0[i0 + 1];
+      cAscii = d0[i0 + 2];
+      i0 += 3;
+    } else {
+      cStart = d1[i1];
+      cEnd = d1[i1 + 1];
+      cAscii = d1[i1 + 2];
+      i1 += 3;
+    }
+    if (cStart >= emitCutoff) {
+      if (cStart < deferredStart) deferredStart = cStart;
       break;
     }
-    if (cand.end > emitCutoff) {
-      if (cand.start < deferredStart) deferredStart = cand.start;
+    if (cEnd > emitCutoff) {
+      if (cStart < deferredStart) deferredStart = cStart;
       continue;
     }
-    if (cand.start < lastEmittedEnd) continue;
+    if (cStart < lastEmittedEnd) continue;
     // Avoid letting a 1-byte-shifted NUL-prefixed non-ASCII shadow eclipse a true overlapping ASCII UTF-16 string.
-    if (cand.asciiCount === 0 && i + 1 < merged.length) {
-      const next = merged[i + 1];
-      if (next.start < cand.end && next.asciiCount > 0) continue;
+    if (cAscii === 0 && (i0 < n0 || i1 < n1)) {
+      let nextStart;
+      let nextAscii;
+      if (i1 >= n1 || (i0 < n0 && d0[i0] < d1[i1])) {
+        nextStart = d0[i0];
+        nextAscii = d0[i0 + 2];
+      } else {
+        nextStart = d1[i1];
+        nextAscii = d1[i1 + 2];
+      }
+      if (nextStart < cEnd && nextAscii > 0) continue;
     }
-    let inRange;
-    let seenKey;
     if (useNumKey) {
-      const foNum = baseNum + cand.start;
-      inRange = foNum >= rangeStartNum && foNum < rangeEndNum;
-      seenKey = foNum * 4 + encId;
+      const foNum = baseNum + cStart;
+      if (foNum >= rangeStartNum && foNum < rangeEndNum) {
+        if (foNum > lastNum) {
+          if (out.length >= limit) return { unfinishedStart: len, capped: true, lastOffset: BigInt(lastNum) };
+          lastNum = foNum;
+          const fileOffset = BigInt(foNum);
+          const text = useFastUtf16le
+            ? decodeUtf16leFast(bytes, nodeBuf, cStart, cEnd)
+            : decodeFallback(bytes, cStart, cEnd, encoding, false);
+          out.push({ text, encoding, fileOffset, address: resolveAddr(fileOffset), byteLength: cEnd - cStart, section });
+        }
+        if (cEnd > lastEmittedEnd) lastEmittedEnd = cEnd;
+      }
     } else {
-      const fileOffset = base + BigInt(cand.start);
-      inRange = fileOffset >= range.start && fileOffset < range.end;
-      seenKey = `${fileOffset}:${encoding}`;
-    }
-    const alreadySeen = inRange && seen.has(seenKey);
-    const res = tryEmit(resolveAddr, bytes, null, base, baseNum, useNumKey, cand.start, cand.end - cand.start, encoding, encId, false, range, out, seen, limit);
-    if (res === -1) return { unfinishedStart: len, capped: true };
-    if (res === 1 || alreadySeen) {
-      if (cand.end > lastEmittedEnd) lastEmittedEnd = cand.end;
+      const em = emitBigIntOffset(resolveAddr, bytes, nodeBuf, base, cStart, cEnd, encoding, false, range, out, lastOffset, limit);
+      lastOffset = em.lastOffset;
+      if (em.status === -1) return { unfinishedStart: len, capped: true, lastOffset };
+      if (em.status > 0 && cEnd > lastEmittedEnd) lastEmittedEnd = cEnd;
     }
   }
 
   let unfinishedStart = len;
-  if (p0.unfinishedStart < len && p0.unfinishedStart >= lastEmittedEnd && p0.unfinishedStart < unfinishedStart) {
-    unfinishedStart = p0.unfinishedStart;
+  if (p0Unfinished < len && p0Unfinished >= lastEmittedEnd && p0Unfinished < unfinishedStart) {
+    unfinishedStart = p0Unfinished;
   }
-  if (p1.unfinishedStart < len && p1.unfinishedStart >= lastEmittedEnd && p1.unfinishedStart < unfinishedStart) {
-    unfinishedStart = p1.unfinishedStart;
+  if (p1Unfinished < len && p1Unfinished >= lastEmittedEnd && p1Unfinished < unfinishedStart) {
+    unfinishedStart = p1Unfinished;
   }
   if (deferredStart < len && deferredStart >= lastEmittedEnd && deferredStart < unfinishedStart) {
     unfinishedStart = deferredStart;
   }
   if (emitCutoff < len && unfinishedStart === len && lastEmittedEnd < len) {
-    unfinishedStart = Math.max(emitCutoff, lastEmittedEnd);
+    unfinishedStart = emitCutoff > lastEmittedEnd ? emitCutoff : lastEmittedEnd;
   }
-  return { unfinishedStart, capped: false };
-}
-
-// Returns: 1 = emitted, 0 = skipped (out of range or already seen), -1 = capped
-function tryEmit(resolveAddr, bytes, nodeBuf, base, baseNum, useNumKey, localStart, byteLength, encoding, encId, isAscii, range, out, seen, limit) {
-  let fileOffset;
-  let key;
-  if (useNumKey) {
-    const foNum = baseNum + localStart;
-    fileOffset = BigInt(foNum);
-    if (fileOffset < range.start || fileOffset >= range.end) return 0;
-    key = foNum * 4 + encId;
-  } else {
-    fileOffset = base + BigInt(localStart);
-    if (fileOffset < range.start || fileOffset >= range.end) return 0;
-    key = `${fileOffset}:${encoding}`;
-  }
-  if (seen.has(key)) return 0;
-  if (out.length >= limit) return -1;
-  seen.add(key);
-  let text;
-  if (isAscii && encoding === 'utf8') {
-    if (nodeBuf !== null) {
-      text = nodeBuf.toString('latin1', localStart, localStart + byteLength);
-    } else if (byteLength <= 16) {
-      text = '';
-      const end = localStart + byteLength;
-      for (let i = localStart; i < end; i++) text += String.fromCharCode(bytes[i]);
-    } else {
-      const raw = bytes.subarray(localStart, localStart + byteLength);
-      try { text = TEXT_DECODERS.utf8.decode(raw); }
-      catch { text = ''; }
-    }
-  } else {
-    const raw = bytes.subarray(localStart, localStart + byteLength);
-    try { text = (TEXT_DECODERS[encoding] || TEXT_DECODERS.utf8).decode(raw); }
-    catch { text = ''; }
-  }
-  out.push({ text, encoding, fileOffset, address: resolveAddr(fileOffset), byteLength, section: range.section });
-  return 1;
+  return { unfinishedStart, capped: false, lastOffset: useNumKey && lastNum >= 0 ? BigInt(lastNum) : lastOffset };
 }

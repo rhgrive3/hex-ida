@@ -52,29 +52,135 @@ function compareAddr(a, b) {
   return a < b ? -1 : 1;
 }
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const PURE_JA_LITERAL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+$/;
+const MANDATORY_JA_OPT_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]{2,}\?$/;
+const MANDATORY_JA_GROUP_TAIL_RE = /^[ぁ-んァ-ヶ一-龥ー々]+(?:\(\?:[^()|]+(?:\|[^()|]+)*\)[?]?)+$/;
+
+function splitTopLevelAlternation(source) {
+  const parts = [];
+  let depth = 0;
+  let inClass = false;
+  let escaped = false;
+  let start = 0;
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charCodeAt(i);
+    if (escaped) { escaped = false; continue; }
+    if (c === 92) { escaped = true; continue; }
+    if (inClass) {
+      if (c === 93) inClass = false;
+      continue;
+    }
+    if (c === 91) { inClass = true; continue; }
+    if (c === 40) { depth++; continue; }
+    if (c === 41) { if (depth > 0) depth--; continue; }
+    if (c === 124 && depth === 0) {
+      parts.push(source.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(source.slice(start));
+  return parts;
+}
+
+function hasMandatoryNonAscii(source) {
+  if (!NON_ASCII_RE.test(source)) return false;
+  if (PURE_JA_LITERAL_RE.test(source)) return true;
+  if (MANDATORY_JA_OPT_TAIL_RE.test(source)) return true;
+  if (MANDATORY_JA_GROUP_TAIL_RE.test(source)) return true;
+  if (source.startsWith('(?:') && source.endsWith(')')) {
+    const inner = source.slice(3, -1);
+    const subs = splitTopLevelAlternation(inner);
+    if (subs.length > 0 && subs.every((sub) => hasMandatoryNonAscii(sub))) {
+      let depth = 0, inClass = false, escaped = false, wrapsAll = true;
+      for (let i = 0; i < source.length - 1; i++) {
+        const c = source.charCodeAt(i);
+        if (escaped) { escaped = false; continue; }
+        if (c === 92) { escaped = true; continue; }
+        if (inClass) { if (c === 93) inClass = false; continue; }
+        if (c === 91) { inClass = true; continue; }
+        if (c === 40) depth++;
+        else if (c === 41) { depth--; if (depth === 0) { wrapsAll = false; break; } }
+      }
+      if (wrapsAll) return true;
+    }
+  }
+  return false;
+}
+
+function buildDualMatcher(sources) {
+  if (!sources.length) return null;
+  const asciiParts = [];
+  const fullParts = [];
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i];
+    fullParts.push(`(?:${s})`);
+    const branches = splitTopLevelAlternation(s);
+    for (let j = 0; j < branches.length; j++) {
+      const b = branches[j];
+      if (!hasMandatoryNonAscii(b)) asciiParts.push(`(?:${b})`);
+    }
+  }
+  let full = null;
+  let ascii = null;
+  try { full = new RegExp(fullParts.join('|'), 'i'); } catch { return null; }
+  if (asciiParts.length) {
+    try { ascii = new RegExp(asciiParts.join('|'), 'i'); } catch { ascii = full; }
+  }
+  return { ascii, full };
+}
+
+function testDualMatcher(matcher, text, nonAscii) {
+  if (!matcher) return true;
+  const re = nonAscii ? matcher.full : matcher.ascii;
+  return re ? re.test(text) : false;
+}
+
 function combinedMatcher(goal) {
   const parts = [];
   for (const re of goal.strong || []) parts.push(re.source);
   for (const re of goal.weak || []) parts.push(re.source);
   for (const term of goal.extraTerms || []) parts.push(term.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return buildDualMatcher(parts);
+}
+
+const BOUNDARY_SENSITIVE_SOURCE_RE = /\\[bB]|[\^$]|\[\^/;
+
+function buildBoundaryMatcher(goal) {
+  const parts = [];
+  for (const re of goal.strong || []) {
+    if (BOUNDARY_SENSITIVE_SOURCE_RE.test(re.source)) parts.push(`(?:${re.source})`);
+  }
+  for (const re of goal.weak || []) {
+    if (BOUNDARY_SENSITIVE_SOURCE_RE.test(re.source)) parts.push(`(?:${re.source})`);
+  }
   if (!parts.length) return null;
   try { return new RegExp(parts.join('|'), 'i'); } catch { return null; }
 }
 
 const PRESET_GOAL_BY_ID = new Map();
 const PRESET_COMBINED_MATCHERS = new Map();
-const ALL_PRESET_GOALS_RE = (() => {
+const PRESET_BOUNDARY_MATCHERS = new Map();
+const ALL_PRESET_BOUNDARY_PARTS = [];
+const ALL_PRESET_GOALS_MATCHER = (() => {
   const allParts = [];
   for (const g of GOALS) {
     PRESET_GOAL_BY_ID.set(g.id, g);
     const cm = combinedMatcher(g);
     if (cm) PRESET_COMBINED_MATCHERS.set(g.id, cm);
-    for (const re of g.strong || []) allParts.push(`(?:${re.source})`);
-    for (const re of g.weak || []) allParts.push(`(?:${re.source})`);
+    const bm = buildBoundaryMatcher(g);
+    if (bm) {
+      PRESET_BOUNDARY_MATCHERS.set(g.id, bm);
+      ALL_PRESET_BOUNDARY_PARTS.push(`(?:${bm.source})`);
+    }
+    for (const re of g.strong || []) allParts.push(re.source);
+    for (const re of g.weak || []) allParts.push(re.source);
   }
-  if (!allParts.length) return null;
-  try { return new RegExp(allParts.join('|'), 'i'); } catch { return null; }
+  return buildDualMatcher(allParts);
 })();
+const ALL_PRESET_BOUNDARY_RE = ALL_PRESET_BOUNDARY_PARTS.length
+  ? new RegExp(ALL_PRESET_BOUNDARY_PARTS.join('|'), 'i')
+  : null;
 
 const CLASS_OWNER_ADDR_RE = /^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/;
 
@@ -285,14 +391,15 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
       let bucket = presetOwnerBuckets.get(owner);
       if (bucket !== undefined) return bucket;
       if (rejectedOwners.has(owner)) return null;
-      if (!ALL_PRESET_GOALS_RE || ALL_PRESET_GOALS_RE.test(owner)) {
-        bucket = { normName: undefined, primaryEntries: [], sharedEntries: [] };
+      const nonAscii = NON_ASCII_RE.test(owner);
+      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, owner, nonAscii)) {
+        bucket = { normName: undefined, nonAscii, rawMatchedAll: true, primaryEntries: [], sharedEntries: [] };
         presetOwnerBuckets.set(owner, bucket);
         return bucket;
       }
       const normName = normalizeCallableName(owner);
-      if (normName !== '' && ALL_PRESET_GOALS_RE.test(normName)) {
-        bucket = { normName, primaryEntries: [], sharedEntries: [] };
+      if (normName !== '' && testDualMatcher(ALL_PRESET_GOALS_MATCHER, normName, nonAscii)) {
+        bucket = { normName, nonAscii, rawMatchedAll: false, primaryEntries: [], sharedEntries: [] };
         presetOwnerBuckets.set(owner, bucket);
         return bucket;
       }
@@ -328,12 +435,13 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
       if (!s || typeof s.text !== 'string') continue;
       const text = s.text;
       if (isExcludedText(text)) continue;
-      if (!ALL_PRESET_GOALS_RE || ALL_PRESET_GOALS_RE.test(text)) {
-        presetStrings.push({ s, norm: undefined, excluded: false, quality: undefined, diagFactor: undefined });
-      } else {
+      const nonAscii = NON_ASCII_RE.test(text);
+      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, text, nonAscii)) {
+        presetStrings.push({ s, norm: undefined, nonAscii, rawMatchedAll: true, excluded: false, quality: undefined, diagFactor: undefined });
+      } else if (ALL_PRESET_BOUNDARY_RE) {
         const norm = normalizeIdentifierBoundaries(text);
-        if (norm !== text && ALL_PRESET_GOALS_RE.test(norm)) {
-          presetStrings.push({ s, norm, excluded: false, quality: undefined, diagFactor: undefined });
+        if (norm !== text && ALL_PRESET_BOUNDARY_RE.test(norm)) {
+          presetStrings.push({ s, norm, nonAscii, rawMatchedAll: false, excluded: false, quality: undefined, diagFactor: undefined });
         }
       }
     }
@@ -348,13 +456,14 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
     const symNames = symbols.names || [];
     const pushIfPreset = (a, name) => {
       if (!name || typeof name !== 'string') return;
-      if (!ALL_PRESET_GOALS_RE || ALL_PRESET_GOALS_RE.test(name)) {
-        presetSymbols.push({ a, name, normName: undefined });
+      const nonAscii = NON_ASCII_RE.test(name);
+      if (testDualMatcher(ALL_PRESET_GOALS_MATCHER, name, nonAscii)) {
+        presetSymbols.push({ a, name, normName: undefined, nonAscii, rawMatchedAll: true });
         return;
       }
       const normName = normalizeCallableName(name);
-      if (normName && ALL_PRESET_GOALS_RE.test(normName)) {
-        presetSymbols.push({ a, name, normName });
+      if (normName && testDualMatcher(ALL_PRESET_GOALS_MATCHER, normName, nonAscii)) {
+        presetSymbols.push({ a, name, normName, nonAscii, rawMatchedAll: false });
       }
     };
     for (let i = 0; i < symAddrs.length; i++) {
@@ -418,6 +527,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const matcher = isExactPreset
     ? (PRESET_COMBINED_MATCHERS.get(goal.id) || null)
     : combinedMatcher(goal);
+  const boundaryMatcher = isExactPreset
+    ? (PRESET_BOUNDARY_MATCHERS.get(goal.id) || null)
+    : null;
 
   const normalizedClassOwners = (ctx && ctx.classOwners === classOwners)
     ? ctx.normalizedClassOwners
@@ -568,9 +680,13 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const item = list[i];
       const s = item.s;
       const text = s.text;
-      if (matcher && !matcher.test(text)) {
-        if (item.norm === undefined) item.norm = normalizeIdentifierBoundaries(text);
-        if (item.norm === text || !matcher.test(item.norm)) continue;
+      if (matcher) {
+        const nonAscii = item.nonAscii;
+        if (!item.rawMatchedAll || !testDualMatcher(matcher, text, nonAscii)) {
+          if (!boundaryMatcher) continue;
+          if (item.norm === undefined) item.norm = normalizeIdentifierBoundaries(text);
+          if (item.norm === text || !boundaryMatcher.test(item.norm)) continue;
+        }
       }
       const dedupKey = `${s.addr}:${text}`;
       if (seenStrings.has(dedupKey)) continue;
@@ -595,16 +711,17 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     for (const s of strings || []) {
       if (!s || typeof s.text !== 'string') continue;
       const text = s.text;
+      const nonAscii = NON_ASCII_RE.test(text);
       let normText;
-      if (matcher && !matcher.test(text)) {
+      if (matcher && !testDualMatcher(matcher, text, nonAscii)) {
         normText = normalizeIdentifierBoundaries(text);
-        if (normText === text || !matcher.test(normText)) continue;
+        if (normText === text || !testDualMatcher(matcher, normText, nonAscii)) continue;
       }
       const dedupKey = `${s.addr}:${text}`;
       if (seenStrings.has(dedupKey)) continue;
       const m = normText !== undefined
-        ? matchText(goal, text, { norm: normText, excluded: isExcludedText(text) })
-        : matchText(goal, text);
+        ? matchText(goal, text, { norm: normText, nonAscii, excluded: isExcludedText(text) })
+        : matchText(goal, text, { nonAscii, excluded: isExcludedText(text) });
       if (m) {
         seenStrings.add(dedupKey);
         const diagFactor = computeDiagFactor(text);
@@ -704,13 +821,14 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       || compareAddr(a.a, b.a)
     );
     const bestByCand = new Map();
-    const considerSymbol = (a, name, precomputedNorm = undefined) => {
+    const considerSymbol = (a, name, precomputedNorm = undefined, skipMatcher = false) => {
       if (!name || typeof name !== 'string') return;
       let normName = precomputedNorm;
-      if (matcher) {
-        if (!matcher.test(name)) {
+      if (!skipMatcher && matcher) {
+        const nonAscii = NON_ASCII_RE.test(name);
+        if (!testDualMatcher(matcher, name, nonAscii)) {
           if (normName === undefined) normName = normalizeCallableName(name);
-          if (!normName || !matcher.test(normName)) return;
+          if (!normName || !testDualMatcher(matcher, normName, nonAscii)) return;
         }
       }
       const m = matchName(goal, name, normName);
@@ -724,15 +842,17 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const mutatorMult = (wantsMutation && role !== 'non-value')
         ? (mutInfo.kind === 'mutator' ? 1.15 : mutInfo.kind === 'const-getter' ? 0.95 : 1)
         : 1;
-      const effScore = m.score * roleMult * mutatorMult;
       const v = getVendor(name);
       const isVendor = !!v;
       const vendorConflict = !!(v && vendorConflicts(goal.id, v));
+      const effectiveRoleMult = vendorConflict ? Math.min(roleMult, 1) : roleMult;
+      const effectiveMutatorMult = vendorConflict ? 1 : mutatorMult;
+      const effScore = m.score * effectiveRoleMult * effectiveMutatorMult;
       const leafLen = mutInfo.leafLen || name.length;
       const candAddr = resolveCandAddr(a);
       const candKey = candAddr.toString();
       const entry = {
-        a, candAddr, candKey, name, m, role, roleRank, roleMult, mutatorRank, mutatorMult,
+        a, candAddr, candKey, name, m, role, roleRank, roleMult: effectiveRoleMult, mutatorRank, mutatorMult: effectiveMutatorMult,
         effScore, isVendor, vendorConflict, leafLen,
       };
       const prev = bestByCand.get(candKey);
@@ -743,11 +863,14 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const syms = ctx.presetSymbols;
       for (let i = 0; i < syms.length; i++) {
         const item = syms[i];
-        if (matcher && !matcher.test(item.name)) {
-          if (item.normName === undefined) item.normName = normalizeCallableName(item.name);
-          if (!item.normName || !matcher.test(item.normName)) continue;
+        if (matcher) {
+          const nonAscii = item.nonAscii;
+          if (!item.rawMatchedAll || !testDualMatcher(matcher, item.name, nonAscii)) {
+            if (item.normName === undefined) item.normName = normalizeCallableName(item.name);
+            if (!item.normName || !testDualMatcher(matcher, item.normName, nonAscii)) continue;
+          }
         }
-        considerSymbol(item.a, item.name, item.normName);
+        considerSymbol(item.a, item.name, item.normName, true);
       }
     } else {
       const seenRenameKeys = normalizedRenames ? new Set() : null;
@@ -820,9 +943,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const matchedClassMap = new Map();
       const primaryGroups = [];
       for (const [owner, bucket] of ctx.presetOwnerBuckets) {
-        if (matcher && !matcher.test(owner)) {
-          if (bucket.normName === undefined) bucket.normName = normalizeCallableName(owner);
-          if (!bucket.normName || !matcher.test(bucket.normName)) continue;
+        if (matcher) {
+          const nonAscii = bucket.nonAscii;
+          if (!bucket.rawMatchedAll || !testDualMatcher(matcher, owner, nonAscii)) {
+            if (bucket.normName === undefined) bucket.normName = normalizeCallableName(owner);
+            if (!bucket.normName || !testDualMatcher(matcher, bucket.normName, nonAscii)) continue;
+          }
         }
         if (bucket.normName === undefined) bucket.normName = normalizeCallableName(owner);
         const m = matchName(goal, owner, bucket.normName);
@@ -1031,7 +1157,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         let cached = ownerEvalCache.get(owner);
         if (cached !== undefined) return cached;
         const normOwner = normalizeCallableName(owner);
-        if (matcher && !matcher.test(owner) && !(normOwner && matcher.test(normOwner))) {
+        const nonAscii = NON_ASCII_RE.test(owner);
+        if (matcher && !testDualMatcher(matcher, owner, nonAscii) && !(normOwner && testDualMatcher(matcher, normOwner, nonAscii))) {
           ownerEvalCache.set(owner, null);
           return null;
         }

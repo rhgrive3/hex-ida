@@ -41,40 +41,40 @@ function renderSchemas(app, sheet, host, schemas) {
     host.append(noteBox(pick(
       '確認できた範囲では、データファイルを読み込む処理を特定できませんでした。',
       'No data-file loader could be identified in the analysed scope.')));
-    return;
-  }
-  const sure = schemas.filter((schema) => schema?.best?.consistent === true);
-  const rest = schemas.filter((schema) => schema?.best?.consistent !== true);
-  if (sure.length) {
-    const rows = list();
-    rows.append(groupRow(pick('形まで確かめられた表', 'Tables whose shape checks out')));
-    for (const schema of sure) rows.append(schemaRow(app, sheet, schema));
-    host.append(rows);
-  }
-  if (rest.length) {
-    const rows = list();
-    rows.append(groupRow(pick(`追加確認が必要な表（${rest.length}）`, `Tables needing more evidence (${rest.length})`)));
-    const pages = schemaRestPages(schemas);
-    for (const schema of pages[0] || []) rows.append(schemaRow(app, sheet, schema));
-    const remaining = pages.slice(1);
-    if (remaining.length) {
-      const restCount = rest.length - pages[0].length;
-      rows.append(disclosure(
-        pick(`残り ${restCount} 件を表示`, `Show ${restCount} more tables`),
-        {
-          build: (into) => {
-            for (const page of remaining) {
-              const pageRows = list();
-              for (const schema of page) pageRows.append(schemaRow(app, sheet, schema));
-              into.append(pageRows);
-            }
-          },
-        },
-      ));
+  } else {
+    const sure = schemas.filter((schema) => schema?.best?.consistent === true);
+    const rest = schemas.filter((schema) => schema?.best?.consistent !== true);
+    if (sure.length) {
+      const rows = list();
+      rows.append(groupRow(pick('形まで確かめられた表', 'Tables whose shape checks out')));
+      for (const schema of sure) rows.append(schemaRow(app, sheet, schema));
+      host.append(rows);
     }
-    host.append(rows);
+    if (rest.length) {
+      const rows = list();
+      rows.append(groupRow(pick(`追加確認が必要な表（${rest.length}）`, `Tables needing more evidence (${rest.length})`)));
+      const pages = schemaRestPages(schemas);
+      for (const schema of pages[0] || []) rows.append(schemaRow(app, sheet, schema));
+      const remaining = pages.slice(1);
+      if (remaining.length) {
+        const restCount = rest.length - pages[0].length;
+        rows.append(disclosure(
+          pick(`残り ${restCount} 件を表示`, `Show ${restCount} more tables`),
+          {
+            build: (into) => {
+              for (const page of remaining) {
+                const pageRows = list();
+                for (const schema of page) pageRows.append(schemaRow(app, sheet, schema));
+                into.append(pageRows);
+              }
+            },
+          },
+        ));
+      }
+      host.append(rows);
+    }
   }
-  const complete = schemas.complete !== false && schemas.unsupported !== true;
+  const complete = schemas?.complete !== false && schemas?.unsupported !== true;
   if (!complete) {
     host.append(noteBox(pick(
       `解析範囲はpartialです${schemas.incompleteReason ? `（${schemas.incompleteReason}）` : ''}。見つからなかった表を「存在しない」とは扱いません。`,
@@ -117,7 +117,10 @@ export function showDataTables(app) {
     },
   }).then((schemas) => {
     if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-    status.textContent = pick('解析が完了しました。', 'Analysis complete.');
+    const isComplete = schemas?.complete !== false && schemas?.unsupported !== true;
+    status.textContent = isComplete
+      ? pick('解析が完了しました。', 'Analysis complete.')
+      : pick('一部のみ解析が完了しました。', 'Partial analysis complete.');
     renderSchemas(app, sheet, host, schemas);
   }).catch((error) => {
     if (error?.name === 'AbortError' || controller.signal.aborted || !isCurrentBinary()) return;

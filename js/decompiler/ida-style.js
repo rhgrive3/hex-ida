@@ -484,7 +484,7 @@ function recFromLine(item) {
 function recToLine(rec, usesObjects) {
   const text = rec.blank ? '' : unmask(rec.code, rec.lits) + (rec.cmt ? (rec.code ? ' ' : '') + rec.cmt : '');
   if (!usesObjects) return rec.blank ? '' : '    '.repeat(Math.max(0, rec.indent)) + text;
-  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null };
+  const base = rec.src && typeof rec.src === 'object' ? rec.src : { row: null, addr: null, note: null, _origIdx: -1 };
   // Keep the decompiler's own line kind: provenance keys (`L<n>:<kind>`) depend on it.
   return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
 }
@@ -840,23 +840,25 @@ function foldConstantTernaries(code) {
 function simplifyExpr(code, ctx) {
   let s = foldConstantTernaries(code);
   s = dropRedundantParens(s);
-  // (uintptr_t)(x) / (uintptr_t)x on integer operands
-  s = s.replace(new RegExp(String.raw`\(uintptr_t\)\s*\(\s*(${ATOM_SRC})\s*\)|\(uintptr_t\)\s*(${ATOM_SRC})\b`, 'g'), (all, a, b) => {
-    const atom = a ?? b;
-    return ctx.isIntegerAtom(atom) ? atom : all;
-  });
-  // *(uint32_t *)p -> *(_DWORD *)p
-  s = s.replace(new RegExp(String.raw`\*\(\s*(${INT_TYPE_ALT})\s*\*\s*\)`, 'g'), (all, t) => `*(${INT_TYPES.get(t).mem} *)`);
-  // literal suffixes
-  s = s.replace(/\b0(?:ULL|ull|LL|ll|UL|ul|U|u)\b/g, '0');
-  if (!new RegExp(String.raw`\((?:u?int(?:8|16|32)(?:_t)?|int)\)`).test(s)) {
-    s = s.replace(/\b(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b/g, (all, v, offset, full) => {
-      const before = full.slice(0, offset).trimEnd();
-      const after = full.slice(offset + all.length).trimStart();
-      if (/[*<+\/-]$/.test(before) || /^(?:\*|<<|\+|-|\/)/.test(after)) return all;
-      const n = literalValue(v);
-      return n != null && n < 0x80000000n ? v : all;
+  if (!ctx.reexecutable) {
+    // (uintptr_t)(x) / (uintptr_t)x on integer operands
+    s = s.replace(new RegExp(String.raw`\(uintptr_t\)\s*\(\s*(${ATOM_SRC})\s*\)|\(uintptr_t\)\s*(${ATOM_SRC})\b`, 'g'), (all, a, b) => {
+      const atom = a ?? b;
+      return ctx.isIntegerAtom(atom) ? atom : all;
     });
+    // *(uint32_t *)p -> *(_DWORD *)p
+    s = s.replace(new RegExp(String.raw`\*\(\s*(${INT_TYPE_ALT})\s*\*\s*\)`, 'g'), (all, t) => `*(${INT_TYPES.get(t).mem} *)`);
+    // literal suffixes
+    s = s.replace(/\b0(?:ULL|ull|LL|ll|UL|ul|U|u)\b/g, '0');
+    if (!new RegExp(String.raw`\((?:u?int(?:8|16|32)(?:_t)?|int)\)`).test(s)) {
+      s = s.replace(/\b(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b/g, (all, v, offset, full) => {
+        const before = full.slice(0, offset).trimEnd();
+        const after = full.slice(offset + all.length).trimStart();
+        if (/[*<+\/-]$/.test(before) || /^(?:\*|<<|\+|-|\/)/.test(after)) return all;
+        const n = literalValue(v);
+        return n != null && n < 0x80000000n ? v : all;
+      });
+    }
   }
   for (let guard = 0; guard < 8; guard++) {
     const before = s;
@@ -891,11 +893,13 @@ function simplifyExpr(code, ctx) {
       const hex = /^0[xX]/.test(a) || /^0[xX]/.test(b);
       return `${pre}${hex ? '0x' + v.toString(16).toUpperCase() : String(v)}`;
     });
-    // unsigned 64-bit operand makes a ULL suffix redundant
-    s = s.replace(new RegExp(String.raw`\b([A-Za-z_][A-Za-z0-9_]*) ([-+*&|^]) (0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b`, 'g'), (all, id, op, lit) => {
-      const t = intInfo(ctx.types.get(id));
-      return t && t.w === 64 && !t.s ? `${id} ${op} ${lit}` : all;
-    });
+    if (!ctx.reexecutable) {
+      // unsigned 64-bit operand makes a ULL suffix redundant
+      s = s.replace(new RegExp(String.raw`\b([A-Za-z_][A-Za-z0-9_]*) ([-+*&|^]) (0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b`, 'g'), (all, id, op, lit) => {
+        const t = intInfo(ctx.types.get(id));
+        return t && t.w === 64 && !t.s ? `${id} ${op} ${lit}` : all;
+      });
+    }
     // small hex constants in comparisons read better in decimal
     s = s.replace(/([<>]=?|[=!]=) 0[xX]([0-9A-Fa-f]{1,2})\b(?![uUlL])/g, (all, op, hex) => `${op} ${parseInt(hex, 16)}`);
     // (A)(B)x with width(A) <= width(B) -> (A)x
@@ -910,7 +914,22 @@ function simplifyExpr(code, ctx) {
             const after = s.slice(m.index + m[0].length).trimStart();
             const idM = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(after);
             if ((idM && (ctx.isFloatName(idM[1]) || /^(?:floor|ceil|round|trunc|rint|nearbyint|fabs|sqrt|cbrt|sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|exp|exp2|log|log2|log10|pow|fmod|remainder|fma|fmin|fmax|atof|strtod|strtof)[fl]?$/.test(idM[1])))
-                || /^\(?\s*(?:float|double)/.test(after) || /^-?\d+\.\d+/.test(after)) continue;
+                || /^\(?\s*(?:float|double)\b/.test(after) || /^-?\d+\.\d+/.test(after)) {
+              pair.lastIndex = m.index + 1;
+              continue;
+            }
+          }
+          if (ctx.reexecutable) {
+            if (/^u?intptr_t$/.test(m[2])) { pair.lastIndex = m.index + 1; continue; }
+            const after = s.slice(m.index + m[0].length).trim();
+            const fm = /^\(?\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(after);
+            const isFloatCall = fm && /^(?:ceil|floor|trunc|round|rint|nearbyint|sqrt|fabs|sin|cos|tan|exp|log|pow|fmod|atof|strtod|strtof)f?$/.test(fm[1]);
+            const signedToUnsignedNonInt = !t1.s && t2.s
+              && (!fm || !ctx.isIntegerAtom(fm[1]) || after.startsWith(fm[1] + '('));
+            if ((fm && ctx.isFloatName(fm[1])) || isFloatCall || signedToUnsignedNonInt || /^\(\s*(?:float|double)\b/.test(after)) {
+              pair.lastIndex = m.index + 1;
+              continue;
+            }
           }
           s = s.slice(0, m.index) + `(${m[1]})` + s.slice(m.index + m[0].length);
           hit = true;
@@ -939,7 +958,9 @@ function simplifyExpr(code, ctx) {
       return `${cast ?? ''}${id} ${op} ${lit}`;
     });
     // (T)0 -> 0
-    s = s.replace(new RegExp(String.raw`${CAST_RE_SRC}\s*0\b(?![xX.])`, 'g'), '0');
+    if (!ctx.reexecutable) {
+      s = s.replace(new RegExp(String.raw`${CAST_RE_SRC}\s*0\b(?![xX.])`, 'g'), '0');
+    }
     // identity integer arithmetic: `x + 0`, `x - 0`, `x << 0`, `x >> 0`
     s = s.replace(new RegExp(String.raw`\b(${ATOM_SRC})\s*[-+]\s*0\b(?![xX.])(?=\s*(?:[;),?:+\-]|==|!=|<=|>=|<|>|&&|\|\||$))`, 'g'), (all, atom) => (ctx.isIntegerAtom(atom) ? atom : all));
     s = s.replace(new RegExp(String.raw`\b(${ATOM_SRC})\s*(?:<<|>>)\s*0\b(?![xX.])(?=\s*(?:[;),?:+\-&|^]|==|!=|<=|>=|<|>|&&|\|\||$))`, 'g'), (all, atom) => (ctx.isIntegerAtom(atom) ? atom : all));
@@ -1560,7 +1581,7 @@ function flattenElseIf(recs) {
 }
 
 /** `if (x == 1) {..} else if (x == 2) {..} else if (x == 3) {..} else {..}` -> `switch (x)`. */
-function chainsToSwitch(recs) {
+function chainsToSwitch(recs, isFloatName = () => false) {
   let out = recs;
   for (let guard = 0; guard < 64; guard++) {
     let hit = false;
@@ -1582,7 +1603,8 @@ function chainsToSwitch(recs) {
           matched = /^(.+?)\s*==\s*(-?(?:0[xX][0-9A-Fa-f]+|\d+))(?:[uU]?[lL]{0,2})$/.exec(cond.trim());
           if (!matched || /[?&|=<>!]/.test(matched[1].replace(/^\(\s*(?:unsigned\s+)?(?:int|__int\d+)\s*\)/, ''))) { ok = false; break; }
           const subj = matched[1].trim();
-          // one plain value: no call, no memory read, no side effect to repeat or drop
+          // one plain integer value: no float/double, no call, no memory read, no side effect to repeat or drop
+          if (identsOf(subj).some(isFloatName) || /\b(?:float|double)\b/.test(subj)) { ok = false; break; }
           if (!isUnaryExpr(subj) || /[A-Za-z_]\w*\s*\(/.test(subj.replace(/^\(\s*(?:unsigned\s+)?(?:int|__int\d+)\s*\)/, '')) || subj.includes('*') || /\+\+|--/.test(subj)) { ok = false; break; }
           if (subject == null) subject = subj;
           else if (subject !== subj) { ok = false; break; }
@@ -2038,10 +2060,11 @@ function idaStyleCore(lines, options) {
     recs[sigIdx].code = recs[sigIdx].code.replace(/\(\(\s*(?:uint64|uint64_t|unsigned __int64)\s*\)\s*\(\s*uintptr_t\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/g, '$1');
   }
 
+  const reexecutable = options.reexecutable === true;
   let prelude = recs.slice(0, sigIdx);
-  if (options.hideCompilePrelude !== false) {
+  if (!reexecutable && options.hideCompilePrelude !== false) {
     prelude = prelude.filter((r) => !(r.blank || isCompilePrelude(r.code, r.cmt)));
-    if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], blank: true, code: '', cmt: '', kind: 'blank' });
+    if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], src: null, blank: true, code: '', cmt: '', kind: 'blank' });
   }
   const sigRec = recs[sigIdx];
   const tail = recs.slice(close + 1);
@@ -2060,16 +2083,18 @@ function idaStyleCore(lines, options) {
   body = expandOneLiners(expandOneLiners(body));
   const isDeclRec = (r) => !r.blank && r.indent === bodyIndent && (r.kind === 'decl' || parseDecl(r.code) != null) && !/^return\b/.test(r.code);
   body = splitDeclarations(body, isDeclRec);
-  const expanded = [];
-  for (const r of body) {
-    const neon = !r.blank && r.code.startsWith('{') ? rewriteNeon(r.code, options) : null;
-    if (!neon) { expanded.push(r); continue; }
-    neon.forEach((c, k) => expanded.push(makeRec(r.src, r.indent, c, r.lits, k === 0 ? r.cmt : '', { kind: 'stmt' })));
+  if (!reexecutable) {
+    const expanded = [];
+    for (const r of body) {
+      const neon = !r.blank && r.code.startsWith('{') ? rewriteNeon(r.code, options) : null;
+      if (!neon) { expanded.push(r); continue; }
+      neon.forEach((c, k) => expanded.push(makeRec(r.src, r.indent, c, r.lits, k === 0 ? r.cmt : '', { kind: 'stmt' })));
+    }
+    body = expanded;
   }
-  body = expanded;
 
   // the decompiler's state-machine fallback back to if / while / do
-  if (options.structure !== false) {
+  if (!reexecutable && options.structure !== false) {
     const structured = structureStateMachine(body, bodyIndent, {
       makeRec,
       negate: (cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n)),
@@ -2078,7 +2103,7 @@ function idaStyleCore(lines, options) {
     if (structured) body = expandOneLiners(structured);
   }
   // §3 Stage 1 (L1 -> L4): loop structuring hook (bails cleanly on null)
-  if (options.structure !== false && body.length <= 450 && !overBudget()) {
+  if (!reexecutable && options.structure !== false && body.length <= 450 && !overBudget()) {
     const floatsL4 = new Set();
     if (sig?.params) {
       for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsL4.add(pn);
@@ -2100,7 +2125,7 @@ function idaStyleCore(lines, options) {
     if (looped) body = expandOneLiners(looped);
   }
   // stack slots of the emulated frame become locals where nothing else can reach them
-  if (options.promoteFrame !== false) {
+  if (!reexecutable && options.promoteFrame !== false) {
     const unguarded = dropStackProtector(body);
     if (unguarded) body = unguarded;
     const promoted = promoteStackSlots(body, bodyIndent);
@@ -2140,6 +2165,7 @@ function idaStyleCore(lines, options) {
   const ctx = {
     types,
     ret: sig.ret,
+    reexecutable,
     isFloatName,
     isIntegerAtom: (a) => LITERAL_RE.test(a) || intInfo(types.get(a)) != null,
     widthOf: (a) => intInfo(types.get(a))?.w ?? null,
@@ -2449,7 +2475,7 @@ function idaStyleCore(lines, options) {
         const n = rs[j];
         if (n.removed) continue;
         if (n.indent !== r.indent || !isSimpleStmt(n)) {
-          if (n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0 && !writesAnywhere(n.code, v)) {
+          if (!reexecutable && n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0 && !writesAnywhere(n.code, v)) {
             n.code = n.code.replace(/^(if|switch)\s*\((.*)\)\s*\{$/, (all, kw, c) => `${kw} (${replaceIdents(c, map)}) {`);
             replaced = true;
             last = j;
@@ -2506,7 +2532,7 @@ function idaStyleCore(lines, options) {
         const n = rs[j];
         if (n.removed) continue;
         if (n.indent !== r.indent || !isSimpleStmt(n)) {
-          if (n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0 && !writesAnywhere(n.code, v) && !writesAnywhere(n.code, w)) {
+          if (!reexecutable && n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0 && !writesAnywhere(n.code, v) && !writesAnywhere(n.code, w)) {
             const nextCode = n.code.replace(/^(if|switch)\s*\((.*)\)\s*\{$/, (all, kw, c) => `${kw} (${replaceIdents(c, map)}) {`);
             edits.push({ rec: n, code: nextCode });
             last = j;
@@ -2629,8 +2655,8 @@ function idaStyleCore(lines, options) {
         if (n.removed) continue;
         if (n.indent !== r.indent || !isSimpleStmt(n)) {
           if (/^return\b/.test(n.code) && n.indent === r.indent) break;
-          if (n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0) break;
-          if (n.indent === r.indent - 1 && /^\}\s*while\s*\(.*\);$/.test(n.code) && countIdent(n.code, v) > 0) break;
+          if (!reexecutable && n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0) break;
+          if (!reexecutable && n.indent === r.indent - 1 && /^\}\s*while\s*\(.*\);$/.test(n.code) && countIdent(n.code, v) > 0) break;
           blocked = true;
           break;
         }
@@ -2769,7 +2795,7 @@ function idaStyleCore(lines, options) {
 
   // one variable per value: a reused register becomes several variables
   let noEntryVars = new Set();
-  if (options.splitVariables !== false && !overBudget()) {
+  if (!reexecutable && options.splitVariables !== false && !overBudget()) {
     const candidates = new Set();
     for (const [name, d] of decls) {
       if (d.removed || sig.params.has(name) || !/^(?:[xwqdsbh]\d{1,2}|local_(?:sp|frame)_m?[0-9A-Fa-f]+_*)$/.test(name)) continue;
@@ -3011,26 +3037,28 @@ function idaStyleCore(lines, options) {
   }
 
   // parameters only ever read through a 32-bit cast are 32-bit parameters (IDA: `int a1`)
-  for (const [param, ptype] of sig.params) {
-    const info = intInfo(ptype);
-    if (!info || info.w !== 64 || isWritten(param) || addrTaken(param)) continue;
-    let total = 0;
-    let signed = 0;
-    let unsigned = 0;
-    for (const r of live()) {
-      total += countIdent(r.code, param);
-      signed += (r.code.match(new RegExp(String.raw`\((?:int32_t|int32|int)\)\s*${param}\b`, 'g')) || []).length;
-      unsigned += (r.code.match(new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*${param}\b`, 'g')) || []).length;
+  if (!reexecutable) {
+    for (const [param, ptype] of sig.params) {
+      const info = intInfo(ptype);
+      if (!info || info.w !== 64 || isWritten(param) || addrTaken(param)) continue;
+      let total = 0;
+      let signed = 0;
+      let unsigned = 0;
+      for (const r of live()) {
+        total += countIdent(r.code, param);
+        signed += (r.code.match(new RegExp(String.raw`\((?:int32_t|int32|int)\)\s*${param}\b`, 'g')) || []).length;
+        unsigned += (r.code.match(new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*${param}\b`, 'g')) || []).length;
+      }
+      if (!total || signed + unsigned !== total) continue;
+      const narrow = signed ? 'int32_t' : 'uint32_t';
+      const castRe = signed
+        ? new RegExp(String.raw`\((?:int32_t|int32|int)\)\s*(${param})\b`, 'g')
+        : new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*(${param})\b`, 'g');
+      for (const r of live()) r.code = dropRedundantParens(r.code.replace(castRe, '$1'));
+      sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)[^,()]*?\b${param}\s*(?=[,)])`), `$1${narrow} ${param}`);
+      sig.params.set(param, narrow);
+      types.set(param, narrow);
     }
-    if (!total || signed + unsigned !== total) continue;
-    const narrow = signed ? 'int32_t' : 'uint32_t';
-    const castRe = signed
-      ? new RegExp(String.raw`\((?:int32_t|int32|int)\)\s*(${param})\b`, 'g')
-      : new RegExp(String.raw`\((?:uint32_t|uint32)\)\s*(${param})\b`, 'g');
-    for (const r of live()) r.code = dropRedundantParens(r.code.replace(castRe, '$1'));
-    sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)[^,()]*?\b${param}\s*(?=[,)])`), `$1${narrow} ${param}`);
-    sig.params.set(param, narrow);
-    types.set(param, narrow);
   }
 
   // Re-run lightweight copy/forward/DCE folding now that 64->32 narrowing aligned types
@@ -3097,14 +3125,22 @@ function idaStyleCore(lines, options) {
     else if (/^local_(?:sp|frame)_([0-9A-Fa-f]+)_*$/.test(name)) d.regComment = `// [sp+0x${/^local_(?:sp|frame)_([0-9A-Fa-f]+)_*$/.exec(name)[1].toUpperCase()}]`;
   }
   const typeMap = new Map([...INT_TYPES].filter(([k]) => k !== 'int' && k !== 'size_t').map(([k, v]) => [k, v.ida]));
-  const finish = (code) => replaceIdents(replaceIdents(code, rename), typeMap);
+  const finish = reexecutable
+    ? (code) => replaceIdents(code, rename)
+    : (code) => replaceIdents(replaceIdents(code, rename), typeMap);
   for (const r of live()) r.code = finish(r.code);
   for (const [, d] of decls) if (!d.removed && d.regComment && !d.rec.cmt) d.rec.cmt = d.regComment;
-  sigRec.code = replaceIdents(sigRec.code, typeMap);
-  retypePointers(sigRec, live(), [...decls.values()].filter((d) => !d.removed).map((d) => d.rec), sig);
+  if (!reexecutable) {
+    sigRec.code = replaceIdents(sigRec.code, typeMap);
+    retypePointers(sigRec, live(), [...decls.values()].filter((d) => !d.removed).map((d) => d.rec), sig);
+  }
+  const renamedFloatNames = new Set();
+  for (const [orig, t] of types) {
+    if (FLOAT_TYPES.has(t)) renamedFloatNames.add(rename.get(orig) ?? orig);
+  }
 
   // casts that keep the value, and 64-bit locals that only hold 32 bits (typed expression trees)
-  if (options.tidyExpressions !== false && !overBudget()) {
+  if (!reexecutable && options.tidyExpressions !== false && !overBudget()) {
     const now = parseSignature(sigRec.code);
     if (now) {
       tidyExpressions({
@@ -3118,7 +3154,7 @@ function idaStyleCore(lines, options) {
     }
   }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
-  if (body.length <= 450 && !overBudget()) {
+  if (!reexecutable && body.length <= 450 && !overBudget()) {
     const nowSig = parseSignature(sigRec.code) ?? sig;
     const ptrRes = runStageHook(options, 'rewritePointers', {
       recs: live(),
@@ -3141,7 +3177,7 @@ function idaStyleCore(lines, options) {
     }
   }
   // Post-tidyExpressions polish: fold compound assigns, `v = e; return v;`, and newly dead locals
-  {
+  if (!reexecutable) {
     const postSig = parseSignature(sigRec.code);
     const postTypes = new Map([...(postSig ? postSig.params : sig.params)]);
     const postDecls = new Map();
@@ -3718,7 +3754,7 @@ function idaStyleCore(lines, options) {
 
   let out = live();
   // string literals: `(const char *)0x3B8` -> "text"; other string addresses get a comment
-  if (typeof options.stringAt === 'function') {
+  if (!reexecutable && typeof options.stringAt === 'function') {
     for (const r of out) {
       if (r.blank) continue;
       const notText = new Set();
@@ -3776,11 +3812,13 @@ function idaStyleCore(lines, options) {
     out = out.filter((r) => !r.removed);
   }
   // compare chains on one value read like the switch they came from
-  out = chainsToSwitch(flattenElseIf(out));
-  // push trailing `return v;` into exhaustive `if / else if / else` chains
-  out = foldIfElseReturn(out, declRecs);
-  // drop redundant `else` blocks after a terminating `if` branch
-  out = dropElseAfterTerminator(out);
+  out = chainsToSwitch(flattenElseIf(out), (n) => renamedFloatNames.has(n));
+  if (!reexecutable) {
+    // push trailing `return v;` into exhaustive `if / else if / else` chains
+    out = foldIfElseReturn(out, declRecs);
+    // drop redundant `else` blocks after a terminating `if` branch
+    out = dropElseAfterTerminator(out);
+  }
   // brace-less single statements
   for (let guard = 0; guard < 4; guard++) {
     let changed = false;
@@ -3862,7 +3900,7 @@ function idaStyleCore(lines, options) {
   }
 
   // §3 Stage 5 (L8): layout polish hook (bails cleanly on null)
-  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'polishLayout', {
+  if (!reexecutable && out.length <= 600 && !overBudget()) out = runStageHook(options, 'polishLayout', {
     recs: out,
     sigRec,
     openRec: recs[open],
@@ -4060,7 +4098,7 @@ export function idaStyleLines(lines, options = {}) {
     // A translation unit may hold helper functions before the one asked for:
     // each function is rewritten on its own, never as one body.
     // standard POSIX calls get their real argument count first (`fork(x0, x1)` -> `fork()`)
-    {
+    if (options.reexecutable !== true) {
       const usesObj = lines.some((x) => x !== null && typeof x === 'object');
       const all = lines.map(recFromLine);
       if (fixPosixArity(all)) lines = all.map((r, i) => (r.blank ? lines[i] : recToLine(r, usesObj)));
@@ -4094,19 +4132,23 @@ export function idaStyleLines(lines, options = {}) {
     // the function being read comes last; everything before it is a helper
     let target = -1;
     for (let c = 0; c < sigs.length; c++) if (sigs[c]) target = c;
-    const foldHelpers = options.hideHelpers !== false && chunks.length > 1 && target > 0;
+    const reexecutable = options.reexecutable === true;
+    const foldHelpers = !reexecutable && options.hideHelpers !== false && chunks.length > 1 && target > 0;
     const targetName = target >= 0 ? parseSignature(sigs[target].code)?.name : null;
     const segments = [];
     for (let c = 0; c < chunks.length; c++) {
       const [from, to] = chunks[c];
       const part = lines.slice(from, to);
-      // compile-only lines between two functions are always noise
-      const done = idaStyleCore(part, from === 0 ? options : { ...options, hideCompilePrelude: true });
+      const chunkOpts = reexecutable
+        ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
+        : (from === 0 ? options : { ...options, hideCompilePrelude: true });
+      const done = idaStyleCore(part, chunkOpts);
       if (done) applied = true;
       segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
     }
     segments.push({ lines: lines.slice(tail), helper: false, from: tail });
-    const finished = finishTranslationUnit(segments.flatMap((seg) => seg.lines), options);
+    const joined = segments.flatMap((seg) => seg.lines);
+    const finished = reexecutable ? joined : finishTranslationUnit(joined, options);
     if (!foldHelpers) return { lines: finished, applied };
     const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
     const out = [];
@@ -4118,7 +4160,7 @@ export function idaStyleLines(lines, options = {}) {
       if (!seg.helper) {
         if (helperNames.length && !out.some((x) => lineText(x).startsWith('// helper functions'))) {
           const note = `// helper functions shown on their own pages: ${helperNames.join(', ')}`;
-          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null } : note);
+          out.push(usesObjects ? { kind: 'comment', indent: 0, text: note, row: null, addr: null, note: null, _origIdx: -1 } : note);
         }
         out.push(...segLines);
         continue;
@@ -4142,5 +4184,24 @@ export function idaStyleLines(lines, options = {}) {
 
 export function idaStyleText(pseudoC, options = {}) {
   const { lines, applied } = idaStyleLines(String(pseudoC ?? '').split('\n'), options);
+  return { code: lines.join('\n'), applied };
+}
+
+/**
+ * Semantics-preserving, standard-C re-executable local lifter.
+ * Reuses `idaStyleCore` while preserving compile preludes, `static` helpers,
+ * exact ABI signatures, standard C types, and `(uintptr_t)` pointer safety.
+ */
+export function liftReexecutableLines(lines, options = {}) {
+  return idaStyleLines(lines, {
+    ...options,
+    reexecutable: true,
+    hideCompilePrelude: false,
+    hideHelpers: false,
+  });
+}
+
+export function liftReexecutableText(pseudoC, options = {}) {
+  const { lines, applied } = liftReexecutableLines(String(pseudoC ?? '').split('\n'), options);
   return { code: lines.join('\n'), applied };
 }

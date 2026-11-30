@@ -29,7 +29,7 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
       let activeController = null;
       let keyInput;
       const abortActive = () => { activeController?.abort(parentSignal?.reason); };
-      if (typeof parentSignal?.addEventListener === 'function') {
+      if (!parentSignal?.aborted && typeof parentSignal?.addEventListener === 'function') {
         parentSignal.addEventListener('abort', abortActive, { once: true });
       }
       const sheet = new Sheet(pick('Jevで再判定', 'Jev Re-ranking'), { onClose: () => {
@@ -49,6 +49,7 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
       const controls = el('div', 'chips');
       const cancelBtn = button(pick('キャンセル', 'Cancel'), 'chip', () => { activeController?.abort('user-cancelled'); });
       cancelBtn.hidden = true;
+      if (parentSignal?.aborted) cancelBtn.disabled = true;
       const submit = button(pick('候補を比較する', 'Compare candidates'), 'chip strong', async () => {
         if (running || parentSignal?.aborted) return;
         const apiKey = keyInput.value.trim();
@@ -76,6 +77,10 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
               { enabled: true, mode: 'partial', apiKey, symbols: app.symbols, timeoutMs: 5000, signal: controller.signal, isCurrent })
             : await requestJevFunctionAlternative(phrase, rankedFunctions,
               { enabled: true, apiKey, symbols: app.symbols, timeoutMs: 5000, signal: controller.signal, isCurrent });
+          if (controller.signal.aborted && !parentSignal?.aborted && sheet.root.isConnected) {
+            status.textContent = pick('比較をキャンセルしました。ローカル結果は保持されています。', 'Comparison cancelled. Local result is unchanged.');
+            return;
+          }
           if (!isCurrent()) return;
           const candidate = result.advisory.candidate;
           const conf = result.advisory.confidence;
@@ -101,7 +106,11 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
             })); status.append(row);
           }
         } catch (_) {
-          if (isCurrent()) status.textContent = pick('参考候補を取得できませんでした。ローカル結果は保持されています。', 'Suggestion unavailable. Local result is unchanged.');
+          if (controller.signal.aborted && !parentSignal?.aborted && sheet.root.isConnected) {
+            status.textContent = pick('比較をキャンセルしました。ローカル結果は保持されています。', 'Comparison cancelled. Local result is unchanged.');
+          } else if (isCurrent()) {
+            status.textContent = pick('参考候補を取得できませんでした。ローカル結果は保持されています。', 'Suggestion unavailable. Local result is unchanged.');
+          }
         } finally {
           running = false;
           activeController = null;
@@ -109,6 +118,7 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
           submit.disabled = !!parentSignal?.aborted;
         }
       });
+      if (parentSignal?.aborted) submit.disabled = true;
       if (parentSignal?.aborted) submit.disabled = true;
       controls.append(submit, cancelBtn);
       sheet.body.append(controls, status);

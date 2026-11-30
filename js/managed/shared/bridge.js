@@ -83,7 +83,7 @@ function managedRightShiftOperatorForNode(node, frontendId, mnemonic) {
   return node.operator;
 }
 
-const MANAGED_DIV_REM_OPERATORS = new Set(['sdiv', 'udiv', 'smod', 'umod', 'srem', 'urem']);
+const MANAGED_DIV_REM_OPERATORS = new Set(['div', 'rem', 'sdiv', 'udiv', 'smod', 'umod', 'srem', 'urem']);
 
 function managedDivisionRemainderOperator(frontendId, mnemonic) {
   const frontend = typeof frontendId === 'string' ? frontendId.trim().toLowerCase() : '';

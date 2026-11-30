@@ -46,6 +46,6 @@ assertNotProjected({ valueConstant: 1, attributeConstant: 1, nodeConstant: 1 });
 
 assertProjected({ valueConstant: 0, attributeConstant: '0', nodeConstant: 0n });
 assertProjected({ valueConstant: 0 });
-assertProjected({ valueConstant: 0, attributeConstant: 'not-an-integer' });
+assertNotProjected({ valueConstant: 0, attributeConstant: 'not-an-integer' });
 
 console.log('phase7 issue-4073 conflicting constant authority regression: PASS');

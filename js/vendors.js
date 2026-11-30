@@ -30,16 +30,16 @@
  * まず使われない（"vungle" という名前の自作クラスを書く人はいない）。
  */
 const VENDOR_PATTERNS = [
-  { vendor: 'IronSource', kind: 'ads', re: /ironsource|supersonic|levelplay|IS_AD_UNIT_|LPM_AD_FORMAT_|\b(?:IS(?:Prog|Banner|Rewarded|Interstitial|Adapter|Mediation|DemandOnly|Expired)|LPM)[A-Z]/i },
+  { vendor: 'IronSource LevelPlay', kind: 'ads', re: /levelplay|LPM_AD_FORMAT_|\bLPM[A-Z]/i },
+  { vendor: 'IronSource', kind: 'ads', re: /ironsource|supersonic|IS_AD_UNIT_|\bIS(?:Prog|Banner|Rewarded|Interstitial|Adapter|Mediation|DemandOnly|Expired)[A-Z]/i },
   { vendor: 'Apple Swift/Foundation', kind: 'system', re: /^_?\$s(?:10Foundation|7SwiftUI|5UIKit|12CoreGraphics|7Combine|10ObjectiveC|8Dispatch|So\d+|ST|s\d+)/, textRe: /NSFoundation|SwiftUI/i },
-  { vendor: 'Apple System', kind: 'system', re: /^_+(?:nw_|objc_|swift_|SCNetwork|UIScrollView|UIView|UIApplication|NSLocale|NSDate|NSURL|NSTemporary|CFRunLoop|kCF|CGContext|CGRect|CGPoint|CGSize|CGImage|kCG|CAAnimation|CMTime|CMClock|dispatch_|SKAdNetwork)/, textRe: /nw_path_enumerate_interfaces/i },
   { vendor: 'Abseil', kind: 'system', re: /\babsl::|\babsl_|low_level_alloc/i },
   { vendor: 'Apple Security', kind: 'crypto', re: /^_+Sec(?:Key|Trust|Item|Random|Certificate|Policy)/ },
   { vendor: 'Apple StoreKit', kind: 'purchase', re: /^_?\$s8StoreKit|^_+SK(?:Payment|Product|Receipt|Storefront|Store)/ },
   { vendor: 'AppLovin', kind: 'ads', re: /applovin|\bmax(mediation|adview|reward)/i },
   /* Meta's FB-prefixed ad classes (FBInterstitialAd, FBAdView …) must not fall into the generic `interstitialad` rule below. */
   { vendor: 'Meta Audience Network', kind: 'ads', re: /^_?FB(?:Ad[A-Z]|NativeAd|NativeBannerAd|InterstitialAd|RewardedVideoAd|RewardedInterstitialAd|MediaView|AudienceNetwork)/ },
-  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad/i, textRe: /admob|googlemobileads|gadmob/i },
+  { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob/i },
   { vendor: 'Unity Ads', kind: 'ads', re: /unityads|unityservices|unityanalytics/i },
   { vendor: 'Vungle', kind: 'ads', re: /vungle|liftoff/i },
   { vendor: 'Tapjoy', kind: 'ads', re: /tapjoy/i },
@@ -123,6 +123,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'CoreGraphics', kind: 'library', re: /^_?(?:CGContext|CGImage|CGColor|CGPath|CGBitmapContext)\w*/ },
   { vendor: 'AVFoundation', kind: 'library', re: /^_?AVAudio(?:Player|Engine|Session|Node|Format|PCMBuffer|Unit)\w*/ },
   { vendor: 'Darwin Runtime', kind: 'runtime', re: /^_?(?:dispatch_(?:async|sync|once|after|queue|group|semaphore|source|main)|objc_(?:msgSend|retain|release|autorelease|alloc|init|destroyWeak|loadWeak|storeWeak|copyWeak|getClass|lookUpClass|getAssociatedObject|setAssociatedObject)|pthread_(?:create|join|mutex|cond|rwlock|key|once|self|exit|attr))\w*/ },
+  { vendor: 'Apple System', kind: 'system', re: /^_+(?:nw_|objc_|swift_|SCNetwork|UIScrollView|UIView|UIApplication|NSLocale|NSDate|NSURL|NSTemporary|CFRunLoop|kCF|CGContext|CGRect|CGPoint|CGSize|CGImage|kCG|CAAnimation|CMTime|CMClock|dispatch_|SKAdNetwork)/, textRe: /nw_path_enumerate_interfaces/i },
 ];
 
 /*

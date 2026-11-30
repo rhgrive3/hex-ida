@@ -203,7 +203,7 @@ export function attachTokenHighlight(codeEl, { onHighlightChange } = {}) {
   };
   const onKeyDown = (event) => {
     if (event.key !== 'Escape' || activeToken == null || event.defaultPrevented) return;
-    if (typeof document !== 'undefined' && document.querySelector?.('.sheet, .menu, .dialog')) return;
+    if (typeof document !== 'undefined' && document.querySelector?.('.sheet:not(.parked), .menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])')) return;
     event.preventDefault();
     clear();
   };
@@ -239,6 +239,7 @@ function isPreludeLine(line, hasSigAhead) {
   if (typeof line === 'object' && line?.kind === 'sig') return false;
   const text = lineTextOf(line).trim();
   if (!text) return hasSigAhead;
+  if (/^\/\/\s*helper functions\b/i.test(text)) return false;
   if (/^(\/\*.*\*\/|\/\/|#(?:if|ifdef|ifndef|elif|else|endif|pragma|include|define)\b)/.test(text)) return true;
   // A helper definition header (`static T sub_x(...)` without `;`) starts real
   // code; folding it would leave its body's `{` orphaned on screen.
@@ -790,6 +791,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const noteCache = new Map();
     const noteFor = (line) => {
       if (line.kind === 'blank' || line.kind === 'sig') return null;
+      if (typeof line.note === 'string' && line.note.trim()) return line.note.trim();
       const key = String(line.text ?? '');
       if (!noteCache.has(key)) {
         const n = explainDecompiledLine(key, { stringAt });
@@ -858,37 +860,39 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
         }
         if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
-        const entity = query.value.renderProvenance?.entities?.[`L${origIdx}:${line.kind ?? 'null'}`];
-        if (navigation.available && entity?.role === 'semantic') {
-          row.tabIndex = 0;
-          row.setAttribute('role', 'button');
-          row.setAttribute('aria-label', text('行の根拠を見る: ', 'Inspect line origins: ') + content.trim());
-          row.addEventListener('click', (event) => {
-            if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
-            const tokEl = event?.target?.closest?.('[data-tok]');
-            if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
-            select(() => navigation.selectLine(origIdx));
-          });
-          row.addEventListener('keydown', event => {
-            if (event.defaultPrevented) return;
-            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); return select(() => navigation.selectLine(origIdx)); }
-          });
-        } else if (sourceMap && sourceAddrsOf(origIdx).length) {
-          row.tabIndex = 0;
-          row.setAttribute('role', 'button');
-          row.classList.add('has-source');
-          row.addEventListener('click', (event) => {
-            if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
-            const tokEl = event?.target?.closest?.('[data-tok]');
-            if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
-            selectSource(origIdx);
-          });
-          row.addEventListener('keydown', event => {
-            if (event.defaultPrevented) return;
-            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(origIdx); }
-          });
+        if (origIdx >= 0) {
+          const entity = query.value.renderProvenance?.entities?.[`L${origIdx}:${line.kind ?? 'null'}`];
+          if (navigation.available && entity?.role === 'semantic') {
+            row.tabIndex = 0;
+            row.setAttribute('role', 'button');
+            row.setAttribute('aria-label', text('行の根拠を見る: ', 'Inspect line origins: ') + content.trim());
+            row.addEventListener('click', (event) => {
+              if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
+              const tokEl = event?.target?.closest?.('[data-tok]');
+              if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
+              return select(() => navigation.selectLine(origIdx));
+            });
+            row.addEventListener('keydown', event => {
+              if (event.defaultPrevented) return;
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); return select(() => navigation.selectLine(origIdx)); }
+            });
+          } else if (sourceMap && sourceAddrsOf(origIdx).length) {
+            row.tabIndex = 0;
+            row.setAttribute('role', 'button');
+            row.classList.add('has-source');
+            row.addEventListener('click', (event) => {
+              if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
+              const tokEl = event?.target?.closest?.('[data-tok]');
+              if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
+              selectSource(origIdx);
+            });
+            row.addEventListener('keydown', event => {
+              if (event.defaultPrevented) return;
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(origIdx); }
+            });
+          }
+          rows[origIdx] = row;
         }
-        rows[origIdx] = row;
         code.append(row);
       }
       if (fnComment && !commentInserted) {

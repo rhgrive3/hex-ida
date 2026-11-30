@@ -6,8 +6,8 @@ import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engi
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { classifyInsn, readU32LE } from './arm64-insn-bits.js';
 
-export const SCRATCH_CHUNK_MAX = 1536 * 1024; // stay comfortably inside 2.5MB WASM scratch arena
-const DEFAULT_DB_CHUNK = 131072; // 131072 * 8B = 1MB per WASM chunk
+export const SCRATCH_CHUNK_MAX = 768 * 1024; // 768 KiB (inside 1.5 MiB WASM scratch arena with output headroom)
+const DEFAULT_DB_CHUNK = 65536; // 65536 * 8B = 512 KiB per WASM chunk (+ <=512 KiB out <= 1.5 MiB arena)
 const FNV64_OFFSET_BASIS = 0xcbf29ce484222325n;
 const FNV64_PRIME = 0x100000001b3n;
 const MASK64 = 0xffffffffffffffffn;
@@ -342,7 +342,7 @@ export function matchFingerprints(querySimhash, dbSimhashes, opts = {}) {
 
   const q = splitSimhash64(querySimhash);
   const rawChunk = opts?.dbChunk != null ? Math.floor(Number(opts.dbChunk)) : DEFAULT_DB_CHUNK;
-  const maxSafeChunk = Math.floor(SCRATCH_CHUNK_MAX / 8);
+  const maxSafeChunk = Math.floor((SCRATCH_CHUNK_MAX - 64) / 8);
   const chunkSize = Number.isFinite(rawChunk) && rawChunk > 0
     ? Math.min(rawChunk, maxSafeChunk)
     : DEFAULT_DB_CHUNK;

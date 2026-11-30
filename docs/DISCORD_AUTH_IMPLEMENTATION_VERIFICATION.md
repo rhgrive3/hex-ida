@@ -15,7 +15,8 @@ and Admin-only privileged source delivery across:
   `js/auth/privileged/child-entry.js`, `js/auth/admin-app.js`
 - **Database schema (`migrations/auth/`):** `0001_auth.sql` (`users`,
   `sessions`, `oauth_transactions`, append-only `audit_log`),
-  `0002_oauth_transaction_consumed.sql` (`oauth_consumed_at` index)
+  `0002_oauth_transaction_consumed.sql` (`oauth_consumed_at` index),
+  `0003_sessions_revoked_at.sql` (`sessions_revoked_at` index)
 - **Worker & deploy guards:** `worker-entry.js`, `wrangler.jsonc`,
   `scripts/validate-auth-config.mjs`, `scripts/deploy-production.mjs`
 
@@ -75,6 +76,7 @@ Runs `node --test tests/auth/*.test.mjs && node tests/userscript-publication.mjs
 | `tests/auth/issue-9237-storage-write-order.test.mjs` | Storage write ordering invariant |
 | `tests/auth/issue-9273-filesystem-root-graph.test.mjs` | Filesystem root graph boundary |
 | `tests/auth/issue-9644-oauth-reclaim.test.mjs` | OAuth transaction reclaim and consumed-index behavior |
+| `tests/auth/wave1-security-hardening.test.mjs` | `deriveSecret` determinism, multi-tab CSRF, OAuth per-IP rate limiting, `AuthRepository.pruneSessions`, OpenJev proxy bounds/CORS/scheduled isolation |
 | `tests/userscript-publication.mjs` | Committed userscript template and release-version publication contract |
 
 To run the production deploy gate standalone:

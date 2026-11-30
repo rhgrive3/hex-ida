@@ -12,7 +12,7 @@ import {
   decodeRegUsage,
 } from './arm64-insn-bits.js';
 
-export const SCRATCH_CHUNK_MAX = 1536 * 1024; // stay comfortably inside 2.5MB WASM scratch arena
+export const SCRATCH_CHUNK_MAX = 960 * 1024; // 960 KiB (inside 1.5 MiB WASM scratch arena with output headroom)
 
 export const ABI_RET_KIND = Object.freeze({
   VOID: 0,

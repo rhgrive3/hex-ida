@@ -513,10 +513,50 @@ function demangleSymbolsInLine(line, stats, initialInBlockComment = false) {
  * Runs the Apple ObjC / Swift / ARC / 4-ABI Demangle post-decompile pass on pseudo-C text.
  * Deterministic, pure, INV-005 compliant.
  */
+
+const SWIFT_SIG_LINE_RE = /^(\s*(?:[A-Za-z_][\w\s*]*?))(\s+|\*+)([A-Za-z_$][\w.:$<>~-]*)\s*\(([^)]*)\)(\s*\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+
+function annotateSwiftAbiSignatureLine(line, stats, inBlockComment) {
+  if (inBlockComment || !line.includes('swift_')) return line;
+  const trimmed = line.trim();
+  const codeNoTrailComment = trimmed.replace(/\s*(?:\/\/.*|\/\*.*\*\/)$/, '').trimEnd();
+  if (trimmed.startsWith('//') || trimmed.startsWith('/*') || codeNoTrailComment.endsWith(';')) return line;
+  if (!/\bswift_(?:self|error|async)\b/.test(line)) return line;
+  const m = SWIFT_SIG_LINE_RE.exec(line);
+  if (!m) return line;
+  let [, retPrefix, retSep, fnName, paramsStr, trail] = m;
+  if (/^(?:if|while|for|switch|return|else|do|sizeof)$/.test(fnName) || /\belse\b/.test(retPrefix)) return line;
+  let changed = false;
+  let hasThrows = false;
+  const newParams = paramsStr.replace(
+    /(^|,\s*)([A-Za-z_][A-Za-z0-9_\s*:<>]*?)(?:\s+|(\*+))(?!__swift(?:self|error|async)\b)(swift_(?:self|error|async))\b/g,
+    (full, sep, typePart, ptrStars, paramName) => {
+      if (/\b__swift(?:self|error|async)\b/.test(typePart)) return full;
+      changed = true;
+      const typePrefix = ptrStars ? `${typePart.trim()} ${ptrStars} ` : `${typePart.trim()} `;
+      if (paramName === 'swift_self') return `${sep}${typePrefix}__swiftself ${paramName}`;
+      if (paramName === 'swift_error') {
+        hasThrows = true;
+        return `${sep}${typePrefix}__swifterror ${paramName}`;
+      }
+      if (paramName === 'swift_async') return `${sep}${typePrefix}__swiftasync ${paramName}`;
+      return full;
+    }
+  );
+  if (!changed) return line;
+  let cc = '';
+  if (!/\b__swiftcall\b/.test(retPrefix)) cc += '__swiftcall ';
+  if (hasThrows && !/\b__swiftthrows\b/.test(retPrefix)) cc += '__swiftthrows ';
+  if (stats) stats.swiftAbiSignaturesAnnotated = (stats.swiftAbiSignaturesAnnotated || 0) + 1;
+  const sepStr = retSep.includes('*') ? `${retSep} ` : ' ';
+  return `${retPrefix}${sepStr}${cc}${fnName}(${newParams})${trail}`;
+}
+
 export function refineAppleSwiftDecompile(pseudoC, {
   foldArcNoise = true,
   rewriteObjcStubs = true,
   demangleCalls = true,
+  annotateSwiftAbi = true,
   state = null,
 } = {}) {
   const input = String(pseudoC ?? '');
@@ -529,6 +569,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
     arcOpsFolded: 0,
     arcLinesRemoved: 0,
     symbolsDemangled: 0,
+    swiftAbiSignaturesAnnotated: 0,
   };
   if (!input) {
     return {
@@ -605,6 +646,9 @@ export function refineAppleSwiftDecompile(pseudoC, {
     if (rewriteObjcStubs) {
       line = rewriteObjcMsgSendStubsInLine(line, stats, 0, startInBlockComment);
       line = rewriteDirectObjcMsgSendInLine(line, stats, 0, startInBlockComment);
+    }
+    if (annotateSwiftAbi) {
+      line = annotateSwiftAbiSignatureLine(line, stats, startInBlockComment);
     }
     if (demangleCalls) {
       line = demangleSymbolsInLine(line, stats, startInBlockComment);

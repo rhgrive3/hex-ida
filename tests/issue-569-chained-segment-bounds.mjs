@@ -95,9 +95,9 @@ function makeFixture({
   assert.ok(status.bindingSiteReasons.some((x) => /chain start/.test(x)));
 }
 
-// MULTI page_start indexes chain_starts[] after the complete page_start[] table.
+// MULTI page_start indexes chain_starts[] relative to page_start[0] (starting at pageCount).
 {
-  const { status, imports } = makeFixture({ pageStart: 0x8000, overflow: [0x8010] });
+  const { status, imports } = makeFixture({ pageStart: 0x8001, overflow: [0x8010] });
   assert.equal(status.bindingSitesComplete, true);
   assert.equal(imports[0].sites.length, 1);
   assert.equal(imports[0].sites[0].address, 0x2010n);
@@ -105,7 +105,7 @@ function makeFixture({
 
 // MULTI index outside chain_starts[] fails closed and creates no site.
 {
-  const { status, imports } = makeFixture({ pageStart: 0x8001, overflow: [0x8010] });
+  const { status, imports } = makeFixture({ pageStart: 0x8002, overflow: [0x8010] });
   assert.equal(status.bindingSitesComplete, false);
   assert.equal(imports[0].sites.length, 0);
   assert.ok(status.bindingSiteReasons.some((x) => /chain_starts index/.test(x)));
@@ -134,6 +134,6 @@ assert.match(macho, /parseChainedBindingSites\([^;]+segmentOrder(?:,\s*metadataB
 const dyld = fs.readFileSync(new URL('../js/binary/macho-dyld.js', import.meta.url), 'utf8');
 assert.match(dyld, /overflowBase = p \+ 22 \+ pageCount \* 2/);
 assert.match(dyld, /segmentOffset !== segAddress - image\.imageBase/);
-assert.match(dyld, /BigInt\(off\) !== expectedOff/);
+assert.match(dyld, /(?:BigInt\(off\)|\(typeof off === 'bigint' \? off : BigInt\(off\)\)) !== expectedOff/);
 
 console.log('issue #569 chained fixup ownership regressions: PASS');

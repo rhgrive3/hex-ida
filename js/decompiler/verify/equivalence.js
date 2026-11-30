@@ -11,7 +11,9 @@ export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = n
   switch (n.kind) {
     case 'const': result = u(n.value, n.bits); break;
     case 'var': {
-      const val = env && Object.hasOwn(env, n.name) ? env[n.name] : null;
+      const val = env && Object.hasOwn(env, n.name)
+        ? env[n.name]
+        : (typeof n.address === 'bigint' || typeof n.address === 'number' ? n.address : null);
       result = val == null ? null : u(val, n.bits);
       break;
     }

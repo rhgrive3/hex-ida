@@ -241,6 +241,11 @@ function attachPanZoom(wrap, svg, layout) {
     wrap.scrollTop = 0;
   };
 
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  const sigOpts = ac ? { signal: ac.signal } : undefined;
+  const wheelOpts = ac ? { passive: false, signal: ac.signal } : { passive: false };
+  const clickCaptureOpts = ac ? { capture: true, signal: ac.signal } : true;
+
   const bar = document.createElement('div');
   bar.className = 'graph-tools';
   const mk = (label, title, fn) => {
@@ -250,7 +255,7 @@ function attachPanZoom(wrap, svg, layout) {
     b.textContent = label;
     b.title = title;
     b.setAttribute('aria-label', title);
-    b.addEventListener('click', fn);
+    b.addEventListener('click', fn, sigOpts);
     return b;
   };
   const pctBtn = mk('100%', pick('等倍に戻す', 'Reset zoom to 100%'), () => zoomTo(1));
@@ -267,11 +272,15 @@ function attachPanZoom(wrap, svg, layout) {
   let suppressClick = false;
   let multiTouchGesture = false;
   wrap.addEventListener('pointerdown', (e) => {
-    if (e.target.closest && e.target.closest('.graph-tools')) return;
+    if (e.target.closest && e.target.closest('.graph-tools')) {
+      if (points.size === 0) { suppressClick = false; multiTouchGesture = false; }
+      return;
+    }
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (points.size === 0) { suppressClick = false; multiTouchGesture = false; }
     points.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (points.size === 1) {
-      last = { x: e.clientX, y: e.clientY, moved: false, pointerId: e.pointerId };
+      last = { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, moved: false, pointerId: e.pointerId };
       wrap.classList.add('dragging');
       /* No pointer capture yet: capturing on pointerdown retargets the tap's
          click to this wrapper, so tapping a block or function node did
@@ -280,7 +289,7 @@ function attachPanZoom(wrap, svg, layout) {
       multiTouchGesture = true;
       pinch = spread(points);
     }
-  });
+  }, sigOpts);
   wrap.addEventListener('pointermove', (e) => {
     if (!points.has(e.pointerId)) return;
     points.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -297,7 +306,7 @@ function attachPanZoom(wrap, svg, layout) {
     if (!last) return;
     const dx = e.clientX - last.x;
     const dy = e.clientY - last.y;
-    if (!last.moved && Math.abs(dx) + Math.abs(dy) > 3) {
+    if (!last.moved && Math.abs(e.clientX - last.startX) + Math.abs(e.clientY - last.startY) > 3) {
       last.moved = true;
       try { wrap.setPointerCapture(last.pointerId); } catch { /* pointer already released */ }
     }
@@ -305,13 +314,17 @@ function attachPanZoom(wrap, svg, layout) {
     last.x = e.clientX;
     last.y = e.clientY;
     e.preventDefault();
-  });
+  }, sigOpts);
   const release = (e) => {
+    if (!points.has(e.pointerId)) return;
     points.delete(e.pointerId);
+    try {
+      if (wrap.hasPointerCapture?.(e.pointerId)) wrap.releasePointerCapture(e.pointerId);
+    } catch { /* pointer already released */ }
     if (points.size < 2) pinch = 0;
     if (points.size === 1) {
       const [[remainingId, pt]] = points.entries();
-      last = { x: pt.x, y: pt.y, moved: true, pointerId: remainingId };
+      last = { x: pt.x, y: pt.y, startX: pt.x, startY: pt.y, moved: true, pointerId: remainingId };
       return;
     }
     if (!points.size) {
@@ -320,31 +333,43 @@ function attachPanZoom(wrap, svg, layout) {
       last = null;
     }
   };
-  wrap.addEventListener('pointerup', release);
-  wrap.addEventListener('pointercancel', release);
+  wrap.addEventListener('pointerup', release, sigOpts);
+  wrap.addEventListener('pointercancel', release, sigOpts);
+  wrap.addEventListener('lostpointercapture', release, sigOpts);
   wrap.addEventListener('click', (e) => {
+    if (e.target?.closest?.('.graph-tools')) {
+      suppressClick = false;
+      return;
+    }
     if (suppressClick) {
       suppressClick = false;
       e.stopPropagation();
       e.preventDefault();
     }
-  }, true);
+  }, clickCaptureOpts);
 
   wrap.addEventListener('wheel', (e) => {
     if (e.ctrlKey || e.metaKey) {
-      queueZoom(e.deltaY > 0 ? 0.9 : 1.1, e.clientX, e.clientY);
+      if (e.deltaY !== 0) queueZoom(e.deltaY > 0 ? 0.9 : 1.1, e.clientX, e.clientY);
       e.preventDefault();
       return;
     }
     queuePan(e.deltaX, e.deltaY);
     e.preventDefault();
-  }, { passive: false });
+  }, wheelOpts);
 
   fitRafId = requestAnimationFrame(() => {
     fitRafId = 0;
     fit();
   });
   const dispose = () => {
+    ac?.abort();
+    points.clear();
+    pinch = 0;
+    last = null;
+    suppressClick = false;
+    multiTouchGesture = false;
+    wrap.classList.remove('dragging');
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;

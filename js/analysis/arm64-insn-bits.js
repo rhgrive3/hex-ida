@@ -54,11 +54,17 @@ export function decodeBrReg(w) {
   return -1;
 }
 
+export function isPauthBlr(w) {
+  w = w >>> 0;
+  return ((w & 0xFFFFF81F) >>> 0) === 0xD63F081F ||
+    ((w & 0xFFFFF800) >>> 0) === 0xD73F0800;
+}
+
 export function isCallOrRet(w) {
   w = w >>> 0;
   if (((w & 0xFC000000) >>> 0) === 0x94000000) return true;
   if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000) return true;
-  if (((w & 0xFEFFF800) >>> 0) === 0xD63F0800) return true;
+  if (isPauthBlr(w)) return true;
   return isRet(w);
 }
 
@@ -135,6 +141,7 @@ export function decodeImmMem(w) {
 export function decodeRegOffsetLoad(w) {
   w = w >>> 0;
   if (((w & 0x3B200C00) >>> 0) !== 0x38200800) return null;
+  if (((w >>> 14) & 1) === 0) return null;
   if ((w & 0x04000000) !== 0) return null;
   const size = (w >>> 30) & 3;
   const opc = (w >>> 22) & 3;
@@ -286,7 +293,7 @@ export function classifyInsn(w) {
   w = w >>> 0;
   if (isHwCrypto(w)) return INSN_CLASS.CRYPTO_SYS;
   if (((w & 0xFC000000) >>> 0) === 0x94000000) return INSN_CLASS.CALL_DIR;
-  if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800) {
+  if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || isPauthBlr(w)) {
     return INSN_CLASS.CALL_IND;
   }
   if (isCondBranch(w)) return INSN_CLASS.COND_BR;
@@ -296,18 +303,39 @@ export function classifyInsn(w) {
   if (mem) return mem.isStore ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   if (decodeRegOffsetLoad(w)) return INSN_CLASS.LOAD;
   if (((w & 0x3B200C00) >>> 0) === 0x38200800) {
+    if (((w >>> 14) & 1) === 0) return INSN_CLASS.OTHER;
+    const size = (w >>> 30) & 3;
     const v = (w >>> 26) & 1;
     const opc = (w >>> 22) & 3;
-    const isStore = v ? ((opc & 1) === 0) : (opc === 0);
-    return isStore ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+    if (v === 0) {
+      if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) {
+        return INSN_CLASS.OTHER;
+      }
+      return opc === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+    }
+    const scale = size | ((opc & 2) ? 4 : 0);
+    if (scale > 4) return INSN_CLASS.OTHER;
+    return (opc & 1) === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
   if (((w & 0x3B200400) >>> 0) === 0x38000400) {
+    const size = (w >>> 30) & 3;
     const v = (w >>> 26) & 1;
     const opc = (w >>> 22) & 3;
-    const isStore = v ? ((opc & 1) === 0) : (opc === 0);
-    return isStore ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+    if (v === 0) {
+      if ((opc === 2 && size === 3) || (opc === 3 && size >= 2)) {
+        return INSN_CLASS.OTHER;
+      }
+      return opc === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
+    }
+    const scale = size | ((opc & 2) ? 4 : 0);
+    if (scale > 4) return INSN_CLASS.OTHER;
+    return (opc & 1) === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
+    const opc = (w >>> 30) & 3;
+    const isFp = ((w >>> 26) & 1) !== 0;
+    const mode = (w >>> 23) & 3;
+    if (opc === 3 || (!isFp && opc === 1 && mode === 0)) return INSN_CLASS.OTHER;
     return ((w >>> 22) & 1) ? INSN_CLASS.LOAD : INSN_CLASS.STORE;
   }
 
@@ -374,9 +402,12 @@ export function decodeRegUsage(w) {
 
   if (isRet(w)) { u.isRet = true; return u; }
   if (((w & 0xFC000000) >>> 0) === 0x94000000) { u.isCall = true; return u; }
-  if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800) {
+  if (((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000 || isPauthBlr(w)) {
     u.isCall = true;
     addGpR((w >>> 5) & 31);
+    if (isPauthBlr(w) && (w & 0x01000000) !== 0) {
+      addGpR(w & 31);
+    }
     return u;
   }
   if (((w & 0xFC000000) >>> 0) === 0x14000000) { u.isBranch = true; return u; }
@@ -426,6 +457,8 @@ export function decodeRegUsage(w) {
     const isLoad = ((w >>> 22) & 1) !== 0;
     const isFp = ((w >>> 26) & 1) !== 0;
     const opc = (w >>> 30) & 3;
+    const mode = (w >>> 23) & 3;
+    if (opc === 3 || (!isFp && opc === 1 && mode === 0)) return u;
     const is64 = opc !== 0;
     if (rn < 31) {
       u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
@@ -443,8 +476,11 @@ export function decodeRegUsage(w) {
 
   if (((w & 0x1F800000) >>> 0) === 0x12800000) {
     const is64 = ((w >>> 31) & 1) !== 0;
+    const opc = (w >>> 29) & 3;
+    const hw = (w >>> 21) & 3;
+    if (opc === 1 || (!is64 && hw >= 2)) return u;
     const rd = w & 31;
-    if (((w >>> 29) & 3) === 3) addGpR(rd);
+    if (opc === 3) addGpR(rd);
     addGpW(rd, is64);
     return u;
   }

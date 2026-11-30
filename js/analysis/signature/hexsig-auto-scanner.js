@@ -144,15 +144,15 @@ export function isPlausibleArm64Code(codeBytes) {
  * @param {Uint8Array} bytes
  * @returns {boolean}
  */
-function hasArm64PrologueHint(bytes) {
+export function hasArm64PrologueHint(bytes) {
   if (!bytes || bytes.length < 4) return false;
   const w0 = (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
   // PACIBSP (0xd503237f) or BTI (0xd50324xx)
-  if (w0 === 0xd503237f || (w0 & 0xffffff1f) === 0xd503241f) return true;
+  if (w0 === 0xd503237f || ((w0 & 0xffffff1f) >>> 0) === 0xd503241f) return true;
   // STP pre-index/signed-offset involving SP (rn=31 -> bits [9:5]=0x1f)
-  if ((w0 & 0x3a0003e0) === 0x280003e0) return true;
-  // SUB SP, SP, #imm (0xd1xxxxxx with rd=31, rn=31)
-  if ((w0 & 0xff0003ff) === 0xd10003ff) return true;
+  if (((w0 & 0x3a0003e0) >>> 0) === 0x280003e0) return true;
+  // SUB SP, SP, #imm (0xd10xxxxx/0xd14xxxxx with rd=31, rn=31, bit23=0 excluding MTE SUBG)
+  if (((w0 & 0xff8003ff) >>> 0) === 0xd10003ff) return true;
   return false;
 }
 
@@ -1132,6 +1132,34 @@ export function createHexSigAutoScanner({
                         && res?.engine === 'js'
                       ) {
                         sessionPreferWasm = false;
+                      }
+
+                      // Re-evaluate WASM prologue-only matches (HEX_SIG_MATCH_PROLOGUE, status === 1)
+                      // through the JS path only when the matched entry has no tail-CRC16 contract
+                      // (!(matchedEntry?.tailLen > 0)), preserving strict tail-CRC16 enforcement for
+                      // tailLen > 0 entries while restoring JS/WASM parity for tailLen === 0 built-in signatures.
+                      if (
+                        res
+                        && res.engine === 'wasm'
+                        && res.verdict === HEXSIG_VERDICT.VENDOR_FOLD_ONLY
+                        && res.wasmResult?.status === 1
+                      ) {
+                        const matchedEntry = (
+                          typeof res.entryIndex === 'number'
+                          && res.entryIndex >= 0
+                          && Array.isArray(hexSigIndex.entries)
+                        )
+                          ? hexSigIndex.entries[res.entryIndex]
+                          : null;
+                        if (!(matchedEntry?.tailLen > 0)) {
+                          const jsRes = hexSigIndex.match(query, {
+                            ...baseMatchOpts,
+                            preferWasm: false,
+                          });
+                          if (jsRes) {
+                            res = jsRes;
+                          }
+                        }
                       }
 
                       // Promote high-confidence WASM prologue-only matches (VENDOR_FOLD_ONLY) to AUTO_NAME

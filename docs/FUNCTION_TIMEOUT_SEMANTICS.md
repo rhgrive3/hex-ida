@@ -11,7 +11,7 @@ Decision record for `--function-timeout-ms` and in-process decompilation cancell
 | Surface | Mode | Enforced by |
 | --- | --- | --- |
 | `run-fresh.mjs` → `run-fresh-case.mjs` → `fresh-subject.mjs` | **hard** | Parent `SIGKILL` when the `inflight.json` marker is older than `functionTimeoutMs + --watchdog-grace-ms` (default `2000 ms`) |
-| Supervised measurement harness (`measure-functions.mjs` → `case-worker.mjs`) | **hard** | Parent `SIGKILL` when `functionTimeoutMs + --function-timeout-grace-ms` (default `2000 ms`) elapses after `function-start` |
+| Supervised measurement harness (`reports/investigations/current-main-weakness-20260923/harness/measure-functions.mjs` → `reports/investigations/current-main-weakness-20260923/harness/case-worker.mjs`) | **hard** | Parent `SIGKILL` when `functionTimeoutMs + --function-timeout-grace-ms` (default `2000 ms`) elapses after `function-start` |
 | `AnalysisQueryAPI.decompile` / UI cancellable decompile (`signal`, `decompilerTimeBudgetMs`, `phase8TimeBudgetMs`) | **best-effort (cooperative)** | Abort and budget checks at loop, phase, and pass boundaries |
 | `tools/validation/public-benchmark/profile-fresh.mjs` (`--function-timeout-ms`) | **best-effort (cooperative)** | In-process `AbortController` plus elapsed-time `TIMEOUT` coercion (documented in CLI usage) |
 | Bare `fresh-subject.mjs` / `case-worker.mjs` run without a supervisor | **best-effort (cooperative)** | In-process `AbortController` plus the never-`PASS` coercion |

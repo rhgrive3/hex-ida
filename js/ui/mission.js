@@ -26,6 +26,9 @@ function fileKeyOf(info, app = null) {
 }
 
 function stateOf(app) {
+  if (!app || typeof app !== 'object') {
+    return { fileKey: null, openedFunction: null, readPseudo: false, report: false };
+  }
   let s = marks.get(app);
   if (!s) { s = { fileKey: null, openedFunction: null, readPseudo: false, report: false }; marks.set(app, s); }
   const key = fileKeyOf(app?.store?.get?.('fileInfo') || null, app);

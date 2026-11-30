@@ -142,7 +142,7 @@ function consumerObservationBudget(state) {
   const requested = state.opts?.renderProvenanceBindingBudget;
   const cap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
   return state.expressionBindingBudget ??= {
-    consumers:cap(requested?.maxConsumers, 4096), edges:cap(requested?.maxEdges, PROJECTION_LIMITS.edges),
+    consumers:cap(requested?.maxConsumers, 4096), edges:cap(requested?.maxEdges, PROJECTION_LIMITS.edges * 4),
     reasons:new Set(),
   };
 }
@@ -1542,7 +1542,7 @@ function recordPhiCollapse(v, instruction, incoming, expression, state) {
 
 function reserveBuildSelection(state, kind, event = null) {
   const requested = state.opts?.renderProvenanceBudget?.maxTransformRecords;
-  const maximum = Number.isSafeInteger(requested) && requested >= 0 ? Math.min(requested, 1024) : 1024;
+  const maximum = Number.isSafeInteger(requested) && requested >= 0 ? Math.min(requested, 2048) : 2048;
   const requestedWitnesses = state.opts?.renderProvenanceBudget?.maxConsumerWitnesses;
   const witnessLimit = Number.isSafeInteger(requestedWitnesses) && requestedWitnesses >= 0
     ? Math.min(requestedWitnesses, MAX_EXPRESSION_CONSUMER_WITNESSES) : MAX_EXPRESSION_CONSUMER_WITNESSES;

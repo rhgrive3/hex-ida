@@ -15,6 +15,6 @@ const legacy=fs.readFileSync(path.join(root,'js/worker-legacy.js'),'utf8'); asse
 const fixes=fs.readFileSync(path.join(root,'js/worker-fixes.js'),'utf8'); assert.match(fixes,/unwindStarts\.truncated[\s\S]*unwindLsdaEntries\.truncated/); assert.match(fixes,/const evidenceIncomplete = ev\.incomplete === true[\s\S]*complete: !capped/);
 assert.match(fixes,/__functionEvidence\(region, slice, requestId, unwindLimit = 200_000\)/);
 assert.match(fixes,/maxResults: boundedUnwindLimit, maxWork: boundedUnwindLimit/);
-assert.match(fixes,/__functionEvidence\(region, slice, args\.requestId, result\.cap\)/);
+assert.match(fixes,/__functionEvidence\(region, slice, args\.requestId, result\.cap(?:,\s*reqEpoch)?\)/);
 assert.doesNotMatch(fixes,/parseUnwind(?:Starts|LsdaEntries)\(buf, imageBase, \{ maxResults: 200_000/);
 console.log('issues #8789/#8816 caller bounds and incomplete authority: PASS');

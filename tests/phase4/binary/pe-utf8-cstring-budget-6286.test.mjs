@@ -103,7 +103,8 @@ test('#6286 decoded UTF-16 storage accounting remains independent', () => {
 test('#6286 unterminated export strings remain fail-closed', () => {
   const { image, budget } = exportBudget('', { unterminated: true });
   assert.equal(image.metadata.exportName, undefined);
-  assert.equal(budget.used.inputBytes, 0);
+  assert.equal(budget.used.stringBytes, 0);
+  assert.ok(budget.used.inputBytes > 0);
   assert.ok(image.metadata.peMetadata.reasons.some((reason) => reason.includes('unterminated-string')));
 });
 

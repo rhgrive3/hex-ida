@@ -1,0 +1,566 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { ProductRouter } from '../js/ui/router.js';
+import { ROUTES } from '../js/ui/registry.js';
+import { VirtualList, listRow, uiButton } from '../js/ui/primitives.js';
+import { safeNonNegativeBigInt, syncRouteNavigation } from '../js/ui/product-base.js';
+import { renderProductResultsRoute } from '../js/ui/product-results.js';
+import { installCanonicalProductEvidence } from '../js/ui/product-evidence-hardened.js';
+import { createAnalysisSnapshot } from '../js/analysis/query/snapshot.js';
+
+class MiniClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...names) { for (const n of names) if (n) this.set.add(n); this._sync(); }
+  remove(...names) { for (const n of names) this.set.delete(n); this._sync(); }
+  toggle(name, force) {
+    const next = force === undefined ? !this.set.has(name) : Boolean(force);
+    if (next) this.set.add(name); else this.set.delete(name);
+    this._sync();
+    return next;
+  }
+  contains(name) { return this.set.has(name); }
+  _sync() { this.el._className = [...this.set].join(' '); }
+}
+
+class MiniStyle {
+  constructor() { this.props = new Map(); }
+  setProperty(k, v) { this.props.set(k, String(v)); }
+  getPropertyValue(k) { return this.props.get(k) || ''; }
+}
+
+class MiniNode {
+  constructor(tag, doc) {
+    this.tagName = String(tag).toUpperCase();
+    this.ownerDocument = doc;
+    this.parentElement = null;
+    this.childNodes = [];
+    this.attrs = new Map();
+    this.dataset = {};
+    this.style = new MiniStyle();
+    this.classList = new MiniClassList(this);
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.tabIndex = -1;
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.clientHeight = 480;
+    this.clientWidth = 360;
+    this.scrollWidth = 360;
+    this._text = '';
+    this._className = '';
+    this.id = '';
+  }
+  get className() { return this._className; }
+  set className(v) {
+    this.classList.set = new Set(String(v || '').split(/\s+/).filter(Boolean));
+    this._className = [...this.classList.set].join(' ');
+  }
+  get children() { return this.childNodes.filter((n) => n instanceof MiniNode); }
+  get firstElementChild() { return this.children[0] || null; }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument.body || cur === this.ownerDocument.documentElement) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  get textContent() {
+    if (!this.childNodes.length) return this._text;
+    return this.childNodes.map((c) => (typeof c === 'string' ? c : c.textContent)).join('');
+  }
+  set textContent(v) {
+    this.childNodes = [];
+    this._text = String(v ?? '');
+  }
+  setAttribute(k, v) {
+    const val = String(v);
+    this.attrs.set(k, val);
+    if (k === 'id') this.id = val;
+    if (k === 'tabindex') this.tabIndex = Number(val);
+  }
+  getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+  removeAttribute(k) { this.attrs.delete(k); }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node == null) continue;
+      if (typeof node === 'string') { this.childNodes.push(node); continue; }
+      if (node._isFragment) {
+        const kids = [...node.childNodes];
+        node.childNodes = [];
+        for (const k of kids) this.append(k);
+        continue;
+      }
+      if (node.parentElement) {
+        const idx = node.parentElement.childNodes.indexOf(node);
+        if (idx >= 0) node.parentElement.childNodes.splice(idx, 1);
+      }
+      node.parentElement = this;
+      this.childNodes.push(node);
+    }
+  }
+  prepend(...nodes) {
+    const prev = [...this.childNodes];
+    this.childNodes = [];
+    this.append(...nodes);
+    for (const p of prev) {
+      if (p instanceof MiniNode) p.parentElement = this;
+      this.childNodes.push(p);
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.childNodes) {
+      if (c instanceof MiniNode) {
+        if (this.ownerDocument.activeElement && (this.ownerDocument.activeElement === c || c.contains(this.ownerDocument.activeElement))) {
+          this.ownerDocument.activeElement = this.ownerDocument.body;
+        }
+        c.parentElement = null;
+      }
+    }
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+  insertBefore(node, ref) {
+    const idx = this.childNodes.indexOf(ref);
+    if (idx < 0) { this.append(node); return node; }
+    node.parentElement = this;
+    this.childNodes.splice(idx, 0, node);
+    return node;
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  matches(sel) {
+    return sel.split(',').some((part) => {
+      const s = part.trim();
+      if (!s) return false;
+      if (s === 'button') return this.tagName === 'BUTTON';
+      if (s.startsWith('.')) return this.classList.contains(s.slice(1));
+      if (s.startsWith('#')) return this.id === s.slice(1);
+      const attrExact = /^\[([^=\]]+)="([^"]*)"\]$/.exec(s);
+      if (attrExact) {
+        const [, k, v] = attrExact;
+        if (k === 'data-virtual-index') return this.dataset.virtualIndex === v;
+        return this.getAttribute(k) === v;
+      }
+      const attrPres = /^\[([^\]]+)\]$/.exec(s);
+      if (attrPres) {
+        const k = attrPres[1];
+        if (k === 'data-virtual-index') return this.dataset.virtualIndex != null;
+        if (k === 'tabindex') return this.tabIndex >= 0 || this.attrs.has('tabindex');
+        return this.attrs.has(k);
+      }
+      return this.tagName === s.toUpperCase();
+    });
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches(sel)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const c of node.children) {
+        if (c.matches(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  addEventListener(type, fn) {
+    let arr = this.listeners.get(type);
+    if (!arr) { arr = []; this.listeners.set(type, arr); }
+    arr.push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+  dispatchEvent(ev) {
+    const arr = [...(this.listeners.get(ev.type) || [])];
+    for (const fn of arr) fn(ev);
+  }
+  click() {
+    this.dispatchEvent({ type: 'click', target: this, currentTarget: this, stopPropagation() {}, preventDefault() {} });
+  }
+  focus() { this.ownerDocument.activeElement = this; }
+  getBoundingClientRect() { return { top: 0, left: 0, bottom: 40, right: 100, width: 100, height: 40 }; }
+}
+
+function withFakeEnv(fn) {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHistory = globalThis.history;
+  const prevRaf = globalThis.requestAnimationFrame;
+
+  const doc = {
+    title: '',
+    activeElement: null,
+    createElement(tag) { return new MiniNode(tag, doc); },
+    createDocumentFragment() {
+      const f = new MiniNode('#fragment', doc);
+      f._isFragment = true;
+      return f;
+    },
+    getElementById(id) { return doc.body.querySelector(`#${id}`); },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement = new MiniNode('html', doc);
+  doc.body = new MiniNode('body', doc);
+  doc.documentElement.append(doc.body);
+  doc.activeElement = doc.body;
+
+  const winListeners = new Map();
+  const entries = [{ state: null, url: 'https://hex.test/#/code' }];
+  let idx = 0;
+
+  const loc = {
+    get href() { return entries[idx].url; },
+    get hash() {
+      const u = entries[idx].url;
+      const i = u.indexOf('#');
+      return i >= 0 ? u.slice(i) : '';
+    },
+    set hash(v) {
+      const base = entries[idx].url.split('#')[0];
+      const h = String(v).startsWith('#') ? String(v) : '#' + String(v);
+      entries.splice(idx + 1);
+      entries.push({ state: null, url: base + h });
+      idx = entries.length - 1;
+    },
+  };
+
+  const hist = {
+    get state() { return entries[idx].state; },
+    replaceState(state, _title, url) {
+      entries[idx] = { state, url: String(url || entries[idx].url) };
+    },
+    pushState(state, _title, url) {
+      entries.splice(idx + 1);
+      entries.push({ state, url: String(url || entries[idx].url) });
+      idx = entries.length - 1;
+    },
+    back() {
+      if (idx > 0) { idx -= 1; win.dispatch('popstate'); }
+    },
+    forward() {
+      if (idx + 1 < entries.length) { idx += 1; win.dispatch('popstate'); }
+    },
+  };
+
+  const win = {
+    location: loc,
+    history: hist,
+    addEventListener(type, fn) {
+      let arr = winListeners.get(type);
+      if (!arr) { arr = []; winListeners.set(type, arr); }
+      arr.push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (!arr) return;
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    dispatch(type) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn({ type });
+    },
+  };
+
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.history = hist;
+  globalThis.requestAnimationFrame = (cb) => { cb(); return 1; };
+
+  const restore = () => {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.history = prevHistory;
+    globalThis.requestAnimationFrame = prevRaf;
+  };
+
+  try {
+    const res = fn({ doc, win, hist, loc, entries });
+    if (res && typeof res.then === 'function') {
+      return res.finally(restore);
+    }
+    restore();
+    return res;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
+test('[T3-01] external hash navigation updates router depth, canBack, stack, and history.state', () => {
+  withFakeEnv(({ win, hist, loc }) => {
+    const visited = [];
+    const router = new ProductRouter(ROUTES, {
+      defaultPath: '/code',
+      onRoute: (route) => { visited.push(route.fullPath); return {}; },
+    });
+    router.start();
+    assert.equal(router.depth, 0);
+    assert.equal(router.canBack(), false);
+
+    // Simulate user editing address bar hash -> browser pushes null state and fires popstate + hashchange.
+    loc.hash = '#/settings';
+    win.dispatch('popstate');
+    win.dispatch('hashchange');
+
+    assert.equal(router.current.fullPath, '/settings');
+    assert.equal(router.depth, 1);
+    assert.equal(router.canBack(), true);
+    assert.equal(router.backLabel(), '/code');
+    assert.equal(hist.state?.hexUi, true);
+    assert.equal(hist.state?.depth, 1);
+    assert.deepEqual(visited, ['/code', '/settings']);
+    router.stop();
+  });
+});
+
+test('[T3-02] synchronous re-entrant navigate inside onRoute is not overwritten by outer _render', () => {
+  withFakeEnv(() => {
+    let outerDisposed = false;
+    let outerSignal = null;
+    const router = new ProductRouter(ROUTES, {
+      defaultPath: '/code',
+      onRoute: (route, ctx) => {
+        if (route.fullPath === '/investigate') {
+          outerSignal = ctx.signal;
+          router.navigate('/settings', { replace: true });
+          return { dispose: () => { outerDisposed = true; } };
+        }
+        return { id: route.fullPath };
+      },
+    });
+    router.start();
+    router.navigate('/investigate');
+
+    assert.equal(router.current.fullPath, '/settings');
+    assert.equal(router.view.id, '/settings');
+    assert.equal(outerDisposed, true);
+    assert.equal(outerSignal.aborted, true);
+    router.stop();
+  });
+});
+
+test('[T3-03] safeNonNegativeBigInt rejects negative and blank/whitespace addresses', () => {
+  assert.equal(safeNonNegativeBigInt('0'), 0n);
+  assert.equal(safeNonNegativeBigInt('0x1000'), 0x1000n);
+  assert.equal(safeNonNegativeBigInt(4096), 4096n);
+  assert.equal(safeNonNegativeBigInt(0xffffffffffffffffn), 0xffffffffffffffffn);
+  assert.equal(safeNonNegativeBigInt('-1'), null);
+  assert.equal(safeNonNegativeBigInt(-16), null);
+  assert.equal(safeNonNegativeBigInt(-1n), null);
+  assert.equal(safeNonNegativeBigInt(''), null);
+  assert.equal(safeNonNegativeBigInt('   '), null);
+  assert.equal(safeNonNegativeBigInt('not-an-addr'), null);
+});
+
+test('[T3-05 & T3-06] VirtualList preserves button semantics via listitem wrapper and restores child button focus', () => {
+  withFakeEnv(({ doc }) => {
+    const items = Array.from({ length: 100 }, (_, i) => ({ id: i, title: `fn_${i}` }));
+    const vl = new VirtualList({
+      items,
+      rowHeight: 60,
+      overscan: 2,
+      renderRow: (item) => {
+        const star = uiButton('☆', { cls: 'ui-row-star', onClick: () => {} });
+        return listRow({ title: item.title, action: star, onClick: () => {} });
+      },
+    });
+    doc.body.append(vl.root);
+
+    const firstWrapper = vl.window.children[0];
+    assert.equal(firstWrapper.getAttribute('role'), 'listitem');
+    assert.equal(firstWrapper.dataset.virtualIndex, '0');
+    assert.equal(firstWrapper.firstElementChild.getAttribute('role'), 'button', 'inner interactive row must keep role="button"');
+
+    // Focus the child star button inside row 2, then trigger re-render (e.g. slight scroll shifting window).
+    const row2Wrapper = vl.window.querySelector('[data-virtual-index="2"]');
+    const starBtn = row2Wrapper.querySelector('.ui-row-star');
+    starBtn.focus();
+    assert.equal(doc.activeElement, starBtn);
+
+    vl.root.scrollTop = 180; // shifts first/last while keeping index 2 in overscan
+    vl.render();
+
+    assert.notEqual(doc.activeElement, doc.body, 'focus must not fall back to document.body');
+    assert.equal(doc.activeElement.classList.contains('ui-row-star'), true);
+    assert.equal(doc.activeElement.closest('[data-virtual-index]').dataset.virtualIndex, '2');
+    vl.dispose();
+  });
+});
+
+test('[T3-09 & T3-10] product-results avoids NaN confidence and preserves VirtualList scrollTop across Load more & restoreState', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    const allClaims = Array.from({ length: 160 }, (_, i) => ({
+      claimId: `c-${i}`,
+      title: `Claim ${i}`,
+      verdict: 'likely',
+      confidence: i === 0 ? 'high' : 0.85,
+      address: 0x1000 + i * 4,
+      snapshotId: 'snap-1',
+    }));
+
+    const snap = createAnalysisSnapshot({ binaryId: 'bin-1', sliceIndex: 0, generation: 1 });
+    for (const c of allClaims) c.snapshotId = snap.snapshotId;
+    const app = {
+      autoReport: {
+        snapshotId: snap.snapshotId,
+        report: { snapshotId: snap.snapshotId, findings: allClaims },
+      },
+      analysisQueries: {
+        async snapshot() { return snap; },
+      },
+    };
+    const router = { navigate() { return true; } };
+
+    // T3-09: non-numeric confidence must not render "confidence NaN"
+    const detailView = renderProductResultsRoute(app, router, { route: { id: 'finding' }, params: { id: 'c-0' } });
+    doc.body.append(detailView.root);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(detailView.root.textContent.includes('NaN'), false);
+    detailView.dispose();
+
+    // T3-10: Load more preserves scrollTop on VirtualList and getState/restoreState round-trip
+    const listView = renderProductResultsRoute(app, router, { route: { id: 'results' }, params: {} });
+    doc.body.append(listView.root);
+    await new Promise((r) => setTimeout(r, 10));
+    // Click "Load more" to cross >80 items into VirtualList
+    const loadMoreBtn = listView.root.querySelector('.ui-secondary-action');
+    assert.ok(loadMoreBtn);
+    loadMoreBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const vlistEl = listView.root.querySelector('.ui-virtual-list');
+    assert.ok(vlistEl, 'VirtualList should be active for >80 claims');
+    vlistEl.scrollTop = 420;
+    const saved = listView.getState();
+    assert.equal(saved.virtual.scrollTop, 420);
+
+    // Restore state on a fresh list view
+    const listView2 = renderProductResultsRoute(app, router, { route: { id: 'results' }, params: {} }, { restoredState: saved });
+    doc.body.append(listView2.root);
+    await new Promise((r) => setTimeout(r, 10));
+    listView2.root.querySelector('.ui-secondary-action')?.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(listView2.root.querySelector('.ui-virtual-list').scrollTop, 420);
+
+    listView.dispose();
+    listView2.dispose();
+  });
+});
+
+test('[T3-11, T3-12, T3-13] product-evidence-hardened guards unbound binary, invalid pagination, and disposed async writes', async () => {
+  await withFakeEnv(async ({ doc }) => {
+    const appEl = doc.createElement('div');
+    appEl.id = 'app';
+    const routeHost = doc.createElement('main');
+    routeHost.id = 'ui-route-host';
+    appEl.append(routeHost);
+    doc.body.append(appEl);
+
+    let fileLoaded = false;
+    let evidenceCalls = 0;
+    let resolveDeferred = null;
+    const app = {
+      store: { get(k) { return k === 'fileInfo' ? (fileLoaded ? { name: 'bin' } : null) : null; } },
+      analysisQueries: {
+        async snapshot() { return { snapshotId: 's1' }; },
+        async evidence(_snap, _q, page) {
+          evidenceCalls += 1;
+          if (resolveDeferred) {
+            await new Promise((r) => { resolveDeferred = r; });
+          }
+          // Return regressive page.next = 0 to test T3-12 infinite loop guard.
+          return {
+            value: [{ title: `ev-${evidenceCalls}`, verdict: 'confirmed' }],
+            completeness: 'complete',
+            page: { next: page.offset === 0 ? 1 : 0 },
+          };
+        },
+      },
+    };
+    const router = {
+      current: null,
+      onRoute: () => ({ root: doc.createElement('div') }),
+      navigate: () => true,
+    };
+    installCanonicalProductEvidence(app, { router, actions: null });
+
+    // T3-13: unbound binary renders binary-unbound card instead of errorState
+    const unboundView = router.onRoute({ route: { id: 'function' }, params: { address: '4096', tab: 'evidence' }, fullPath: '/function/4096/evidence' }, {});
+    assert.ok(unboundView.root.querySelector('.ui-binary-unbound-card'), 'must render binary unbound card when no file is open');
+    assert.equal(evidenceCalls, 0);
+
+    // T3-03: negative address rejected
+    fileLoaded = true;
+    const negView = router.onRoute({ route: { id: 'function' }, params: { address: '-16', tab: 'evidence' }, fullPath: '/function/-16/evidence' }, {});
+    assert.ok(negView.root.querySelector('.ui-error-state'), 'negative address must render errorState');
+
+    // T3-12: regressive page.next (1 -> 0) terminates after 2 pages instead of looping
+    const evView = router.onRoute({ route: { id: 'function' }, params: { address: '4096', tab: 'evidence' }, fullPath: '/function/4096/evidence' }, {});
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(evidenceCalls, 2, 'regressive page.next must stop pagination loop');
+    evView.dispose();
+  });
+});
+
+test('[T3-14] syncRouteNavigation marks user navigation for all hardened routes', () => {
+  let marked = 0;
+  const router = {
+    setCurrentLabel() {},
+    _onUserNavigation() { marked += 1; },
+  };
+  const app = { store: { get() { return null; } } };
+  syncRouteNavigation(app, router, { route: { id: 'results' }, fullPath: '/results', params: {} }, {});
+  assert.equal(marked, 1);
+  // Replace / history navigation or bare /code should not mark user navigation.
+  syncRouteNavigation(app, router, { route: { id: 'results' }, fullPath: '/results', params: {} }, { replace: true });
+  syncRouteNavigation(app, router, { route: { id: 'results' }, fullPath: '/results', params: {} }, { historyNavigation: true });
+  syncRouteNavigation(app, router, { route: { id: 'code' }, fullPath: '/code', params: {} }, {});
+  assert.equal(marked, 1);
+});
+
+test('[T3-04, T3-07, T3-08, T3-11, T3-15, T3-16, T3-17] targeted source invariants for product-base and product-hardened', () => {
+  const baseSrc = fs.readFileSync('js/ui/product-base.js', 'utf8');
+  const hardenedSrc = fs.readFileSync('js/ui/product-hardened.js', 'utf8');
+
+  // T3-04: captureShortcut must not preventDefault during fileLoading
+  assert.ok(!baseSrc.includes('if (isFileLoading(app)) { event.preventDefault(); return; }'));
+  assert.ok(baseSrc.includes('if (isFileLoading(app)) return;'));
+
+  // T3-07 & T3-08 & T3-11: product-hardened uses safeNonNegativeBigInt and checks overviewDisposed
+  assert.ok(hardenedSrc.includes('const target = safeNonNegativeBigInt(claim.address);'));
+  assert.ok(hardenedSrc.includes('onClick:bigAddr != null ? () => router.navigate(`/code/${bigAddr.toString()}`) : null'));
+  assert.ok(hardenedSrc.includes('if (overviewDisposed || signal?.aborted) return;'));
+  assert.ok(hardenedSrc.includes('if (!overviewDisposed && !signal?.aborted)'));
+
+  // T3-15: omnibox input clears stale DOM and aria-activedescendant
+  assert.ok(baseSrc.includes("input.removeAttribute('aria-activedescendant');\n    refreshHint();"));
+
+  // T3-16: onLanguageChanged re-renders unbound /code/:address deep link
+  assert.ok(baseSrc.includes('const isUnboundCodeDeepLink ='));
+
+  // T3-17: renderExplorer disposes virtual list before loadingState/errorState
+  assert.ok(baseSrc.includes("virtual?.dispose(); virtual = null;\n      content.replaceChildren(loadingState(text('索引を検索しています…'"));
+  assert.ok(baseSrc.includes("virtual?.dispose(); virtual = null;\n      content.replaceChildren(loadingState(text('文字列を集めています…'"));
+});

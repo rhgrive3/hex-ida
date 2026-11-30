@@ -6,7 +6,7 @@
 import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
-export const SCRATCH_CHUNK_MAX = 1536 * 1024;
+export const SCRATCH_CHUNK_MAX = 960 * 1024; // 960 KiB + 320 KiB out <= 1.5 MiB WASM scratch arena
 const OVERLAP = 256;
 const CHUNK_MAX_OUT = 16384;
 const DEFAULT_MAX_OUT = 65536;

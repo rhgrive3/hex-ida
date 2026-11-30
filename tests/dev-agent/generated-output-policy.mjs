@@ -94,9 +94,9 @@ function runResolver(fakeNodeBody = null) {
     environment.PATH = `${fakeBin}${path.delimiter}${environment.PATH || ''}`;
   }
   try {
-    const result = spawnSync('bash', ['-c', resolverScript], {
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-c', resolverScript], {
       cwd: ROOT,
-      env: environment,
+      env: { ...environment, BASH_ENV: '' },
       encoding: 'utf8',
     });
     return {

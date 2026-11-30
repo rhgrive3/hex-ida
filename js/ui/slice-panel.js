@@ -31,7 +31,7 @@ const VALID_STEP_ROLES = new Set([
 ]);
 
 export function formatVaHex(va) {
-  if (typeof va === 'bigint') return `0x${va.toString(16)}`;
+  if (typeof va === 'bigint') return va >= 0n ? `0x${va.toString(16)}` : '0x0';
   if (typeof va === 'number' && Number.isSafeInteger(va) && va >= 0) {
     return `0x${va.toString(16)}`;
   }
@@ -156,12 +156,16 @@ export function createSlicePanelController(options = {}) {
       })
       : null;
 
+    const finiteOr = (val, fallback) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
     const budget = budgetStatus && typeof budgetStatus === 'object'
       ? Object.freeze({
-        visitedNodes: Number(budgetStatus.visitedNodes ?? normalizedSteps.length),
-        maxNodes: Number(budgetStatus.maxNodes ?? 256),
-        depth: Number(budgetStatus.depth ?? 0),
-        maxDepth: Number(budgetStatus.maxDepth ?? 4),
+        visitedNodes: finiteOr(budgetStatus.visitedNodes, normalizedSteps.length),
+        maxNodes: finiteOr(budgetStatus.maxNodes, 256),
+        depth: finiteOr(budgetStatus.depth, 0),
+        maxDepth: finiteOr(budgetStatus.maxDepth, 4),
         truncated: Boolean(budgetStatus.truncated),
       })
       : Object.freeze({
@@ -203,9 +207,18 @@ export function createSlicePanelController(options = {}) {
   }
 
   function setFilter(partial = {}) {
+    let nextMaxDepth = state.filter.maxDepth;
+    if (partial.maxDepth !== undefined) {
+      if (partial.maxDepth == null || (typeof partial.maxDepth === 'string' && partial.maxDepth.trim() === '')) {
+        nextMaxDepth = null;
+      } else {
+        const parsed = Number(partial.maxDepth);
+        nextMaxDepth = Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+      }
+    }
     const nextFilter = Object.freeze({
       onlyDeobfuscated: partial.onlyDeobfuscated != null ? Boolean(partial.onlyDeobfuscated) : state.filter.onlyDeobfuscated,
-      maxDepth: partial.maxDepth !== undefined ? (partial.maxDepth == null ? null : Number(partial.maxDepth)) : state.filter.maxDepth,
+      maxDepth: nextMaxDepth,
       search: partial.search != null ? String(partial.search) : state.filter.search,
     });
     state = { ...state, filter: nextFilter };

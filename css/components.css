@@ -72,7 +72,7 @@
   border: 1px solid var(--ui-border);
   padding: 9px 14px;
 }
-.product-ui-ready .ui-primary-action { border-color: var(--ui-accent); background: var(--ui-accent); color: #fff; font-weight: 700; }
+.product-ui-ready .ui-primary-action { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); font-weight: 700; }
 .product-ui-ready .ui-secondary-action,
 .product-ui-ready .ui-icon-action,
 .product-ui-ready .ui-suggestion { background: var(--ui-surface); color: var(--ui-text); }
@@ -432,7 +432,7 @@
   width: auto;
   height: auto;
   background: none;
-  color: #fff;
+  color: var(--ui-surface);
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
@@ -1126,6 +1126,12 @@
 .class-tree-count { margin-left: auto; font-variant-numeric: tabular-nums; }
 .class-tree-src-cxx-rtti { color: #2f5fa7; border-color: #2f5fa755; }
 .class-tree-src-objc, .class-tree-src-swift { color: #b0581c; border-color: #b0581c55; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .class-tree-src-cxx-rtti { color: #82b4ff; border-color: #82b4ff66; }
+  :root:not([data-theme="light"]) .class-tree-src-objc, :root:not([data-theme="light"]) .class-tree-src-swift { color: #f4a66a; border-color: #f4a66a66; }
+}
+:root[data-theme="dark"] .class-tree-src-cxx-rtti { color: #82b4ff; border-color: #82b4ff66; }
+:root[data-theme="dark"] .class-tree-src-objc, :root[data-theme="dark"] .class-tree-src-swift { color: #f4a66a; border-color: #f4a66a66; }
 .class-tree-conf-high { color: var(--ui-confirmed); border-color: currentColor; }
 .class-tree-conf-medium { color: var(--ui-likely); border-color: currentColor; }
 .class-tree-conf-low { color: var(--ui-unverified); }
@@ -1228,3 +1234,223 @@
 
 /* Low-confidence names are the default state; only medium / high get a badge. */
 .class-tree-conf-low { display: none; }
+/* ── Shared action buttons & analysis progress (investigation / function-analysis) ── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ui-space-1, 4px);
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--ui-border, var(--separator, #33433d));
+  border-radius: var(--ui-radius-sm, 8px);
+  background: var(--ui-surface, var(--surface, #ffffff));
+  color: var(--ui-text, var(--label, #17201d));
+  font: inherit;
+  font-size: var(--ui-font-sm, 0.875rem);
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+.btn:hover:not(:disabled) {
+  background: var(--ui-surface-2, var(--surface-2, #eef1ee));
+  border-color: var(--ui-accent, var(--accent, #1d6954));
+}
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.btn.sm {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: var(--ui-font-xs, 0.75rem);
+}
+
+.analysis-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-2, 8px);
+  padding: var(--ui-space-3, 12px);
+  border: 1px solid var(--ui-border, var(--separator, #d5ddd8));
+  border-radius: var(--ui-radius-md, 12px);
+  background: var(--ui-surface, var(--surface, #ffffff));
+  color: var(--ui-text, var(--label, #17201d));
+}
+.analysis-progress .inv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2, 8px);
+}
+.analysis-progress .progress {
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ui-surface-2, var(--fill, rgba(118, 118, 128, 0.16)));
+}
+.analysis-progress .progress > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ui-accent, var(--accent, #1d6954));
+  transition: width 0.18s ease;
+}
+
+/* ── Beginner Workflow Panel (js/ui/beginner/beginner-workflow-panel.js) ── */
+.beginner-workflow-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-3, 12px);
+  padding: var(--ui-space-4, 16px);
+  border: 1px solid var(--ui-border, var(--separator, #d5ddd8));
+  border-radius: var(--ui-radius-md, 12px);
+  background: var(--ui-surface, var(--surface, #ffffff));
+  color: var(--ui-text, var(--label, #17201d));
+  font-size: var(--ui-font-sm, 0.875rem);
+  line-height: var(--ui-line, 1.55);
+}
+.beginner-workflow-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2, 8px);
+  padding-bottom: var(--ui-space-2, 8px);
+  border-bottom: 1px solid var(--ui-border, var(--separator-2, #d5ddd8));
+}
+.beginner-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-2, 8px);
+  padding: var(--ui-space-3, 12px);
+  border: 1px solid var(--ui-border, var(--separator-2, #d5ddd8));
+  border-radius: var(--ui-radius-sm, 8px);
+  background: var(--ui-surface-2, var(--surface-2, #eef1ee));
+}
+.beginner-section-title {
+  margin: 0;
+  font-size: var(--ui-font-sm, 0.875rem);
+  font-weight: 700;
+  color: var(--ui-text, var(--label, #17201d));
+}
+.beginner-empty {
+  margin: 0;
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2, #5c6863));
+}
+.beginner-progress .beginner-progress-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2, 8px);
+}
+.beginner-status-badge,
+.beginner-risk-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--ui-border, var(--separator, #d5ddd8));
+  border-radius: 999px;
+  background: var(--ui-accent-soft, var(--accent-soft, #e2f1eb));
+  color: var(--ui-accent-strong, var(--accent, #11503f));
+  font-size: var(--ui-font-xs, 0.75rem);
+  font-weight: 700;
+}
+.beginner-progress-percent {
+  font-size: var(--ui-font-xs, 0.75rem);
+  font-weight: 700;
+  color: var(--ui-text-muted, var(--label-2, #5c6863));
+}
+.beginner-progress-headline,
+.beginner-progress-next-action,
+.beginner-card-headline,
+.beginner-card-what-text,
+.beginner-card-text {
+  margin: 0;
+}
+.beginner-progress-next-action,
+.beginner-phase-detail,
+.beginner-starter-reason,
+.beginner-glossary-explanation,
+.beginner-glossary-tip {
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2, #5c6863));
+}
+.beginner-phase-list,
+.beginner-starter-list,
+.beginner-card-what-list,
+.beginner-card-highlight-list,
+.beginner-risk-reasons,
+.beginner-risk-cautions,
+.beginner-glossary-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-1, 4px);
+}
+.beginner-phase-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2, 8px);
+  font-size: var(--ui-font-xs, 0.75rem);
+}
+.beginner-starters .beginner-starter-btn,
+.beginner-glossary .beginner-glossary-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: var(--ui-space-2, 8px) var(--ui-space-3, 12px);
+  border: 1px solid var(--ui-border, var(--separator, #d5ddd8));
+  border-radius: var(--ui-radius-sm, 8px);
+  background: var(--ui-surface, var(--surface, #ffffff));
+  color: var(--ui-text, var(--label, #17201d));
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.beginner-starters .beginner-starter-btn:hover,
+.beginner-glossary .beginner-glossary-btn:hover {
+  border-color: var(--ui-accent, var(--accent, #1d6954));
+  background: var(--ui-accent-soft, var(--accent-soft, #e2f1eb));
+}
+.beginner-starter-name,
+.beginner-glossary-term,
+.beginner-card-label {
+  font-weight: 700;
+}
+.beginner-starter-va {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2, #5c6863));
+}
+.beginner-active-card .beginner-glossary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1, 4px);
+  margin-top: var(--ui-space-1, 4px);
+}
+.beginner-active-card .beginner-glossary-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--ui-border, var(--separator, #d5ddd8));
+  border-radius: 999px;
+  background: var(--ui-surface, var(--surface, #ffffff));
+  color: var(--ui-accent-strong, var(--accent, #11503f));
+  font-size: var(--ui-font-xs, 0.75rem);
+  cursor: pointer;
+}
+.beginner-patch-risk .beginner-risk-score,
+.beginner-patch-risk .beginner-risk-failsafe {
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-warning, #8a661d);
+}

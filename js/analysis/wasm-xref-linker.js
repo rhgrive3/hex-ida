@@ -23,11 +23,101 @@ const ADRP_MAX_SAFE_TEXT_END = 0x1fffefffffffffn; // MAX_SAFE_INTEGER - 4GiB
 
 const NORMALIZED_FNS_META = Symbol.for('hex.normalizedFunctions');
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+const HEX2 = new Array(256);
+for (let i = 0; i < 256; i++) {
+  HEX2[i] = (i < 16 ? '0' : '') + i.toString(16);
+}
+const HEX_CHAR = new Uint8Array([48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]);
+
+function fastHexKey53(v) {
+  if (v >= 0x100000000 && v <= 0xfffffffff) {
+    const hi = (v / 0x100000000) | 0;
+    const lo = v >>> 0;
+    return String.fromCharCode(
+      48, 120, HEX_CHAR[hi],
+      HEX_CHAR[(lo >>> 28) & 15],
+      HEX_CHAR[(lo >>> 24) & 15],
+      HEX_CHAR[(lo >>> 20) & 15],
+      HEX_CHAR[(lo >>> 16) & 15],
+      HEX_CHAR[(lo >>> 12) & 15],
+      HEX_CHAR[(lo >>> 8) & 15],
+      HEX_CHAR[(lo >>> 4) & 15],
+      HEX_CHAR[lo & 15],
+    );
+  }
+  if (v <= 0xffffffff) return '0x' + v.toString(16);
+  const hi = Math.floor(v / 0x100000000);
+  const lo = v >>> 0;
+  return '0x' + hi.toString(16)
+    + HEX2[(lo >>> 24) & 0xff]
+    + HEX2[(lo >>> 16) & 0xff]
+    + HEX2[(lo >>> 8) & 0xff]
+    + HEX2[lo & 0xff];
+}
+
 const CONST_KIND_TAG = Object.freeze({
   1: 'const_f32_ref',
   2: 'const_f64_ref',
   3: 'const_strided_id_ref',
 });
+
+// Known tag bitmask (bits 21..27) & 3-bit order IDs (bits 0..20, 1..7) packed in one Int32.
+const TAG_ORDER_MASK = 0x001FFFFF;
+const TAG_MASK_BITS = 0x0FE00000;
+const TAG_BIT_VTABLE_MEMBER = 1 << 21;
+const TAG_BIT_VTABLE_REF = 1 << 22;
+const TAG_BIT_CXX_METHOD = 1 << 23;
+const TAG_BIT_CONST_F32_REF = 1 << 24;
+const TAG_BIT_CONST_F64_REF = 1 << 25;
+const TAG_BIT_CONST_STRIDED_ID_REF = 1 << 26;
+const TAG_BIT_CONST_TABLE_REF = 1 << 27;
+
+const TAG_ID_VTABLE_MEMBER = 1;
+const TAG_ID_VTABLE_REF = 2;
+const TAG_ID_CXX_METHOD = 3;
+const TAG_ID_CONST_F32_REF = 4;
+const TAG_ID_CONST_F64_REF = 5;
+const TAG_ID_CONST_STRIDED_ID_REF = 6;
+const TAG_ID_CONST_TABLE_REF = 7;
+
+const KNOWN_TAG_NAMES = [
+  null,
+  'vtable_member',
+  'vtable_ref',
+  'cxx_method',
+  'const_f32_ref',
+  'const_f64_ref',
+  'const_strided_id_ref',
+  'const_table_ref',
+];
+
+const KNOWN_TAG_BIT_BY_NAME = Object.freeze({
+  vtable_member: TAG_BIT_VTABLE_MEMBER,
+  vtable_ref: TAG_BIT_VTABLE_REF,
+  cxx_method: TAG_BIT_CXX_METHOD,
+  const_f32_ref: TAG_BIT_CONST_F32_REF,
+  const_f64_ref: TAG_BIT_CONST_F64_REF,
+  const_strided_id_ref: TAG_BIT_CONST_STRIDED_ID_REF,
+  const_table_ref: TAG_BIT_CONST_TABLE_REF,
+});
+
+const KNOWN_TAG_ID_BY_NAME = Object.freeze({
+  vtable_member: TAG_ID_VTABLE_MEMBER,
+  vtable_ref: TAG_ID_VTABLE_REF,
+  cxx_method: TAG_ID_CXX_METHOD,
+  const_f32_ref: TAG_ID_CONST_F32_REF,
+  const_f64_ref: TAG_ID_CONST_F64_REF,
+  const_strided_id_ref: TAG_ID_CONST_STRIDED_ID_REF,
+  const_table_ref: TAG_ID_CONST_TABLE_REF,
+});
+
+const CONST_KIND_TAG_BIT = [0, TAG_BIT_CONST_F32_REF, TAG_BIT_CONST_F64_REF, TAG_BIT_CONST_STRIDED_ID_REF];
+const CONST_KIND_TAG_ID = [0, TAG_ID_CONST_F32_REF, TAG_ID_CONST_F64_REF, TAG_ID_CONST_STRIDED_ID_REF];
+
+const TAG_ORDER_VTABLE_MEMBER_CXX = (TAG_ID_VTABLE_MEMBER << 3) | TAG_ID_CXX_METHOD;
+const TAG_ORDER_VTABLE_REF_CXX = (TAG_ID_VTABLE_REF << 3) | TAG_ID_CXX_METHOD;
 
 function toBigIntOrNull(value) {
   if (typeof value === 'bigint') return value;
@@ -72,6 +162,8 @@ function attachNormalizedMeta(out, hi) {
       safe53,
       startsNum,
       endsNum,
+      startHashSlots: null,
+      startHashMask: 0,
     },
     enumerable: false,
     configurable: true,
@@ -456,15 +548,42 @@ export function normalizeFunctions(functions, textHi = null) {
   return attachNormalizedMeta(out, hi);
 }
 
-function findContainingFunctionNum(functions, startsNum, endsNum, vaNum) {
+function hashStartVaNum(vaNum, mask) {
+  const lo = vaNum >>> 0;
+  const hi = (vaNum / 0x100000000) | 0;
+  let h = Math.imul((lo >>> 2) ^ (lo << 13) ^ hi, 0x9e3779b1);
+  h ^= h >>> 16;
+  return h & mask;
+}
+
+function ensureStartHash(meta) {
+  if (!meta || !meta.safe53 || meta.length === 0) return null;
+  if (meta.startHashSlots !== null) return meta.startHashSlots;
+  const len = meta.length;
+  const startsNum = meta.startsNum;
+  let cap = 16;
+  while (cap < (len << 1)) cap <<= 1;
+  const mask = cap - 1;
+  const slots = new Int32Array(cap);
+  for (let i = 0; i < len; i++) {
+    let slot = hashStartVaNum(startsNum[i], mask);
+    while (slots[slot] !== 0) slot = (slot + 1) & mask;
+    slots[slot] = i + 1;
+  }
+  meta.startHashSlots = slots;
+  meta.startHashMask = mask;
+  return slots;
+}
+
+function findContainingFunctionIdxBinaryNum(startsNum, endsNum, vaNum) {
   let lo = 0;
-  let hi = functions.length - 1;
+  let hi = startsNum.length - 1;
   let candidate = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     const start = startsNum[mid];
     if (start === vaNum) {
-      return vaNum < endsNum[mid] ? functions[mid] : null;
+      return vaNum < endsNum[mid] ? mid : -1;
     }
     if (start < vaNum) {
       candidate = mid;
@@ -473,13 +592,29 @@ function findContainingFunctionNum(functions, startsNum, endsNum, vaNum) {
       hi = mid - 1;
     }
   }
-  if (candidate < 0) return null;
-  return vaNum < endsNum[candidate] ? functions[candidate] : null;
+  if (candidate < 0) return -1;
+  return vaNum < endsNum[candidate] ? candidate : -1;
 }
 
-function findContainingFunction(functions, va, meta = null) {
+function findContainingFunctionIdxNum(startsNum, endsNum, startHashSlots, startHashMask, vaNum) {
+  if (startHashSlots !== null) {
+    let slot = hashStartVaNum(vaNum, startHashMask);
+    while (true) {
+      const idx1 = startHashSlots[slot];
+      if (idx1 === 0) break;
+      const idx = idx1 - 1;
+      if (startsNum[idx] === vaNum && vaNum < endsNum[idx]) {
+        return idx;
+      }
+      slot = (slot + 1) & startHashMask;
+    }
+  }
+  return findContainingFunctionIdxBinaryNum(startsNum, endsNum, vaNum);
+}
+
+function findContainingFunctionIdx(functions, va, meta = null, startHashSlots = null, startHashMask = 0) {
   if (meta && meta.safe53 && va >= 0n && va <= MAX_SAFE_BIGINT) {
-    return findContainingFunctionNum(functions, meta.startsNum, meta.endsNum, Number(va));
+    return findContainingFunctionIdxNum(meta.startsNum, meta.endsNum, startHashSlots, startHashMask, Number(va));
   }
   let lo = 0;
   let hi = functions.length - 1;
@@ -489,7 +624,7 @@ function findContainingFunction(functions, va, meta = null) {
     const start = functions[mid].start;
     if (start === va) {
       const fn = functions[mid];
-      return va < fn.end ? fn : null;
+      return va < fn.end ? mid : -1;
     }
     if (start < va) {
       candidate = mid;
@@ -498,9 +633,9 @@ function findContainingFunction(functions, va, meta = null) {
       hi = mid - 1;
     }
   }
-  if (candidate < 0) return null;
+  if (candidate < 0) return -1;
   const fn = functions[candidate];
-  return va < fn.end ? fn : null;
+  return va < fn.end ? candidate : -1;
 }
 
 function normalizeConstTables(constTables, dataVaBig) {
@@ -541,20 +676,42 @@ function normalizeConstTables(constTables, dataVaBig) {
     });
   }
 
-  normalized.sort((a, b) => {
-    if (a.va < b.va) return -1;
-    if (a.va > b.va) return 1;
-    if (a.endVa > b.endVa) return -1;
-    if (a.endVa < b.endVa) return 1;
-    return 0;
-  });
-
-  // Track running max endVa so interval lookup remains accurate even if tables overlap.
-  let maxEnd = 0n;
+  let allSafe53 = true;
   for (let i = 0; i < normalized.length; i++) {
-    if (normalized[i].endVa > maxEnd) maxEnd = normalized[i].endVa;
-    normalized[i].prefixMaxEnd = maxEnd;
-    normalized[i].prefixMaxEndNum = maxEnd >= 0n && maxEnd <= MAX_SAFE_BIGINT ? Number(maxEnd) : -1;
+    if (normalized[i].vaNum < 0 || normalized[i].endVaNum < 0) {
+      allSafe53 = false;
+      break;
+    }
+  }
+  if (allSafe53) {
+    normalized.sort((a, b) => (a.vaNum - b.vaNum) || (b.endVaNum - a.endVaNum));
+    let maxEndNum = 0;
+    let maxEndBig = 0n;
+    for (let i = 0; i < normalized.length; i++) {
+      const t = normalized[i];
+      if (t.endVaNum > maxEndNum) {
+        maxEndNum = t.endVaNum;
+        maxEndBig = t.endVa;
+      }
+      t.prefixMaxEnd = maxEndBig;
+      t.prefixMaxEndNum = maxEndNum;
+    }
+  } else {
+    normalized.sort((a, b) => {
+      if (a.va < b.va) return -1;
+      if (a.va > b.va) return 1;
+      if (a.endVa > b.endVa) return -1;
+      if (a.endVa < b.endVa) return 1;
+      return 0;
+    });
+
+    // Track running max endVa so interval lookup remains accurate even if tables overlap.
+    let maxEnd = 0n;
+    for (let i = 0; i < normalized.length; i++) {
+      if (normalized[i].endVa > maxEnd) maxEnd = normalized[i].endVa;
+      normalized[i].prefixMaxEnd = maxEnd;
+      normalized[i].prefixMaxEndNum = maxEnd >= 0n && maxEnd <= MAX_SAFE_BIGINT ? Number(maxEnd) : -1;
+    }
   }
 
   return normalized;
@@ -622,7 +779,7 @@ function gpWriteMaskArm64(w) {
     || w === 0xD65F0BFF
     || w === 0xD65F0FFF
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
-    || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800
+    || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
   ) {
     return 0;
@@ -640,7 +797,7 @@ function gpWriteMaskArm64(w) {
   }
 
   // Reg-offset load
-  if (((w & 0x3B200C00) >>> 0) === 0x38200800 && (w & 0x04000000) === 0) {
+  if (((w & 0x3B200C00) >>> 0) === 0x38200800 && ((w >>> 14) & 1) !== 0 && (w & 0x04000000) === 0) {
     const opc = (w >>> 22) & 3;
     const size = (w >>> 30) & 3;
     if (opc === 0 || (opc === 2 && size === 3) || (opc === 3 && size >= 2)) return 0;
@@ -650,7 +807,9 @@ function gpWriteMaskArm64(w) {
 
   // LDP / STP
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
-    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0) return 0;
+    const opc = (w >>> 30) & 3;
+    const mode = (w >>> 23) & 3;
+    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0 || opc === 3 || (opc === 1 && mode === 0)) return 0;
     const rt = w & 31;
     const rt2 = (w >>> 10) & 31;
     return (rt < 31 ? (1 << rt) : 0) | (rt2 < 31 ? (1 << rt2) : 0);
@@ -658,10 +817,17 @@ function gpWriteMaskArm64(w) {
 
   // MOVZ / MOVN / MOVK, ADR / ADRP, ADD/SUB imm, ADD/SUB/Logic reg, Logic/Bitfield imm, MADD/DIV/CSEL
   const top1F8 = (w & 0x1F800000) >>> 0;
+  if (top1F8 === 0x12800000) {
+    const is64 = ((w >>> 31) & 1) !== 0;
+    const opc = (w >>> 29) & 3;
+    const hw = (w >>> 21) & 3;
+    if (opc === 1 || (!is64 && hw >= 2)) return 0;
+    const rd = w & 31;
+    return rd < 31 ? (1 << rd) : 0;
+  }
   const top1F0 = (w & 0x1F000000) >>> 0;
   if (
-    top1F8 === 0x12800000
-    || top1F0 === 0x10000000
+    top1F0 === 0x10000000
     || top1F8 === 0x11000000
     || top1F0 === 0x0B000000
     || top1F0 === 0x0A000000
@@ -723,9 +889,19 @@ export function linkWasmStructuralHints(opts = {}) {
     : null;
 
   const normalizedFunctions = normalizeFunctions(functions, derivedTextHi);
+  const fnLen = normalizedFunctions.length;
   const fnMeta = normalizedFunctions[NORMALIZED_FNS_META] || null;
-  const byFnMap = new Map();
-  const constDedupeByFn = new Map();
+  const fnSafe53 = Boolean(fnMeta && fnMeta.safe53);
+  const fnStartsNum = fnSafe53 ? fnMeta.startsNum : null;
+  const fnEndsNum = fnSafe53 ? fnMeta.endsNum : null;
+
+  // Dense linked storage indexed by 1-based slot in entrySlotByIdx (avoids V8 sparse Array dictionary mode).
+  const entrySlotByIdx = fnLen > 0 ? new Int32Array(fnLen) : null;
+  const linkedEntries = [];
+  const linkedIdxList = fnLen > 0 ? new Int32Array(fnLen) : null;
+  const tagState = fnLen > 0 ? new Int32Array(fnLen) : null;
+  let customTagsByIdx = null;
+  let constDedupeByIdx = null;
 
   let functionsLinked = 0;
   let vtableLinks = 0;
@@ -733,44 +909,88 @@ export function linkWasmStructuralHints(opts = {}) {
   let cxxMethodLinks = 0;
   let scannedInsns = 0;
 
-  const getOrCreateFnEntry = (fn) => {
-    let entry = byFnMap.get(fn.start);
-    if (!entry) {
-      entry = {
-        start: fn.start,
-        end: fn.end,
-        name: fn.name,
-        vtableRefs: [],
-        constTableRefs: [],
-        tags: [],
-      };
-      byFnMap.set(fn.start, entry);
-      functionsLinked++;
-    }
+  const getOrCreateFnEntry = (fnIdx) => {
+    const slot = entrySlotByIdx[fnIdx];
+    if (slot !== 0) return linkedEntries[slot - 1];
+    const fn = normalizedFunctions[fnIdx];
+    const entry = {
+      start: fn.start,
+      end: fn.end,
+      name: fn.name,
+      vtableRefs: [],
+      constTableRefs: [],
+      tags: null,
+    };
+    linkedEntries.push(entry);
+    linkedIdxList[functionsLinked] = fnIdx;
+    functionsLinked++;
+    entrySlotByIdx[fnIdx] = functionsLinked;
     return entry;
   };
 
-  const addTag = (entry, tag) => {
-    if (tag && !entry.tags.includes(tag)) {
-      entry.tags.push(tag);
+  const expandKnownTags = (o) => {
+    if (o === TAG_ORDER_VTABLE_MEMBER_CXX) return ['vtable_member', 'cxx_method'];
+    if (o === TAG_ORDER_VTABLE_REF_CXX) return ['vtable_ref', 'cxx_method'];
+    if (o === TAG_ID_VTABLE_MEMBER) return ['vtable_member'];
+    if (o === 0) return [];
+    let t = o;
+    let len = 0;
+    while (t !== 0) {
+      len++;
+      t >>>= 3;
     }
+    const tags = new Array(len);
+    for (let j = len - 1; j >= 0; j--) {
+      tags[j] = KNOWN_TAG_NAMES[o & 7];
+      o >>>= 3;
+    }
+    return tags;
   };
 
-  // 1. Architecture-independent Vtable linking (runs on non-ARM64 as well).
+  const addTag = (fnIdx, tag) => {
+    if (!tag) return;
+    if (customTagsByIdx !== null && customTagsByIdx.has(fnIdx)) {
+      const arr = customTagsByIdx.get(fnIdx);
+      if (!arr.includes(tag)) arr.push(tag);
+      return;
+    }
+    const bit = KNOWN_TAG_BIT_BY_NAME[tag];
+    if (bit !== undefined) {
+      const st = tagState[fnIdx];
+      if ((st & bit) === 0) {
+        tagState[fnIdx] = ((st & TAG_MASK_BITS) | bit) | (((st & TAG_ORDER_MASK) << 3) | KNOWN_TAG_ID_BY_NAME[tag]);
+      }
+      return;
+    }
+    if (customTagsByIdx === null) customTagsByIdx = new Map();
+    const arr = expandKnownTags(tagState[fnIdx] & TAG_ORDER_MASK);
+    arr.push(tag);
+    customTagsByIdx.set(fnIdx, arr);
+  };
+
+  // Lazily build O(1) function-start open-addressing hash table only if vtable/RTTI linking runs.
   const vtableList = Array.isArray(vtables)
     ? vtables
     : (Array.isArray(vtables?.vtables) ? vtables.vtables : []);
+  const hasCxxRtti = Boolean(cxxRtti && typeof cxxRtti === 'object');
+  const startHashSlots = (fnSafe53 && (vtableList.length > 0 || hasCxxRtti))
+    ? ensureStartHash(fnMeta)
+    : null;
+  const startHashMask = startHashSlots !== null ? fnMeta.startHashMask : 0;
 
-  if (normalizedFunctions.length > 0 && vtableList.length > 0) {
+  // 1. Architecture-independent Vtable linking (runs on non-ARM64 as well).
+  if (fnLen > 0 && vtableList.length > 0) {
     for (let i = 0; i < vtableList.length; i++) {
       const v = vtableList[i];
       if (!v || typeof v !== 'object') continue;
       const firstFnVa = toBigIntOrNull(v.firstFnVa);
       if (firstFnVa == null) continue;
-      const fn = findContainingFunction(normalizedFunctions, firstFnVa, fnMeta);
-      if (!fn) continue;
+      const fnIdx = fnSafe53 && firstFnVa >= 0n && firstFnVa <= MAX_SAFE_BIGINT
+        ? findContainingFunctionIdxNum(fnStartsNum, fnEndsNum, startHashSlots, startHashMask, Number(firstFnVa))
+        : findContainingFunctionIdx(normalizedFunctions, firstFnVa, fnMeta, startHashSlots, startHashMask);
+      if (fnIdx < 0) continue;
 
-      const entry = getOrCreateFnEntry(fn);
+      const entry = getOrCreateFnEntry(fnIdx);
       entry.vtableRefs.push({
         vtableOff: v.vtableOff,
         vtableVa: v.va ?? null,
@@ -779,13 +999,16 @@ export function linkWasmStructuralHints(opts = {}) {
         encoding: v.encoding || 'absolute',
         section: v.section || null,
       });
-      addTag(entry, 'vtable_member');
+      const st = tagState[fnIdx];
+      if ((st & TAG_BIT_VTABLE_MEMBER) === 0) {
+        tagState[fnIdx] = ((st & TAG_MASK_BITS) | TAG_BIT_VTABLE_MEMBER) | (((st & TAG_ORDER_MASK) << 3) | TAG_ID_VTABLE_MEMBER);
+      }
       vtableLinks++;
     }
   }
 
   // 1b. Optional C++ RTTI full-slot linking (injected pure data, zero extra imports).
-  if (cxxRtti && typeof cxxRtti === 'object' && normalizedFunctions.length > 0) {
+  if (hasCxxRtti && fnLen > 0) {
     const rawRttiByFn = cxxRtti.byFunction;
     let baseNamesByRtti = null;
     let baseNamesByClass = null;
@@ -827,35 +1050,91 @@ export function linkWasmStructuralHints(opts = {}) {
       isVtableRef,
       rawBaseClassNames,
     ) => {
-      const fn = findContainingFunction(normalizedFunctions, fnVa, fnMeta);
-      if (!fn) return;
+      let fnIdx = -1;
+      if (fnSafe53 && fnVa >= 0n && fnVa <= MAX_SAFE_BIGINT) {
+        const vaNum = Number(fnVa);
+        if (startHashSlots !== null) {
+          const lo = vaNum >>> 0;
+          const hi = (vaNum / 0x100000000) | 0;
+          let h = Math.imul((lo >>> 2) ^ (lo << 13) ^ hi, 0x9e3779b1);
+          h ^= h >>> 16;
+          let hSlot = h & startHashMask;
+          while (true) {
+            const idx1 = startHashSlots[hSlot];
+            if (idx1 === 0) break;
+            const idx = idx1 - 1;
+            if (fnStartsNum[idx] === vaNum && vaNum < fnEndsNum[idx]) {
+              fnIdx = idx;
+              break;
+            }
+            hSlot = (hSlot + 1) & startHashMask;
+          }
+        }
+        if (fnIdx < 0) {
+          fnIdx = findContainingFunctionIdxBinaryNum(fnStartsNum, fnEndsNum, vaNum);
+        }
+      } else {
+        fnIdx = findContainingFunctionIdx(normalizedFunctions, fnVa, fnMeta, startHashSlots, startHashMask);
+      }
+      if (fnIdx < 0) return;
 
-      const entry = getOrCreateFnEntry(fn);
       const primaryOwner = typeof rawPrimaryOwner === 'string' && rawPrimaryOwner ? rawPrimaryOwner : null;
       let baseClassNames = [];
       if (Array.isArray(rawBaseClassNames)) {
-        baseClassNames = rawBaseClassNames.length > 0 ? [...rawBaseClassNames] : [];
+        if (rawBaseClassNames.length > 0) baseClassNames = rawBaseClassNames.slice();
       } else if (rawPrimaryRttiVa != null || primaryOwner) {
         ensureBaseMaps();
         const primaryRttiVa = toBigIntOrNull(rawPrimaryRttiVa);
         if (primaryRttiVa != null && baseNamesByRtti.has(primaryRttiVa)) {
           const b = baseNamesByRtti.get(primaryRttiVa);
-          baseClassNames = b.length > 0 ? [...b] : [];
+          if (b.length > 0) baseClassNames = b.slice();
         } else if (primaryOwner && baseNamesByClass.has(primaryOwner)) {
           const b = baseNamesByClass.get(primaryOwner);
-          baseClassNames = b.length > 0 ? [...b] : [];
+          if (b.length > 0) baseClassNames = b.slice();
         }
       }
 
-      entry.cxxClass = {
+      const cxxClass = {
         primaryOwner,
         slotIndex: Number.isInteger(slotIndex) ? slotIndex : null,
         isShared: Boolean(isShared),
-        sharedOwners: Array.isArray(rawSharedOwners) && rawSharedOwners.length > 0 ? [...rawSharedOwners] : [],
+        sharedOwners: Array.isArray(rawSharedOwners) && rawSharedOwners.length > 0 ? rawSharedOwners.slice() : [],
         baseClassNames,
       };
-      addTag(entry, isVtableRef ? 'vtable_ref' : 'vtable_member');
-      addTag(entry, 'cxx_method');
+      const slot = entrySlotByIdx[fnIdx];
+      if (slot === 0) {
+        const fn = normalizedFunctions[fnIdx];
+        linkedEntries.push({
+          start: fn.start,
+          end: fn.end,
+          name: fn.name,
+          vtableRefs: [],
+          constTableRefs: [],
+          tags: null,
+          cxxClass,
+        });
+        linkedIdxList[functionsLinked] = fnIdx;
+        functionsLinked++;
+        entrySlotByIdx[fnIdx] = functionsLinked;
+      } else {
+        linkedEntries[slot - 1].cxxClass = cxxClass;
+      }
+      const vBit = isVtableRef ? TAG_BIT_VTABLE_REF : TAG_BIT_VTABLE_MEMBER;
+      const vId = isVtableRef ? TAG_ID_VTABLE_REF : TAG_ID_VTABLE_MEMBER;
+      let st = tagState[fnIdx];
+      if ((st & (vBit | TAG_BIT_CXX_METHOD)) !== (vBit | TAG_BIT_CXX_METHOD)) {
+        let m = st & TAG_MASK_BITS;
+        let o = st & TAG_ORDER_MASK;
+        if ((m & vBit) === 0) {
+          m |= vBit;
+          o = (o << 3) | vId;
+        }
+        if ((m & TAG_BIT_CXX_METHOD) === 0) {
+          m |= TAG_BIT_CXX_METHOD;
+          o = (o << 3) | TAG_ID_CXX_METHOD;
+        }
+        tagState[fnIdx] = m | o;
+      }
       cxxMethodLinks++;
     };
 
@@ -914,16 +1193,19 @@ export function linkWasmStructuralHints(opts = {}) {
       ? Math.floor(maxInsns)
       : DEFAULT_MAX_INSNS;
     const totalInsns = Math.min(codeBytes.length >>> 2, safeMaxInsns);
-    const hasNormalizedFns = normalizedFunctions.length > 0;
+    const hasNormalizedFns = fnLen > 0;
 
-    const recordConstTableHit = (tbl, insnVa, fn) => {
-      const entry = getOrCreateFnEntry(fn);
-      let seen = constDedupeByFn.get(fn.start);
-      if (!seen) {
+    const recordConstTableHit = (tbl, insnVa, fnIdx) => {
+      const entry = getOrCreateFnEntry(fnIdx);
+      if (constDedupeByIdx === null) constDedupeByIdx = new Map();
+      let seen = constDedupeByIdx.get(fnIdx);
+      if (seen === undefined) {
         seen = new Set();
-        constDedupeByFn.set(fn.start, seen);
+        constDedupeByIdx.set(fnIdx, seen);
       }
-      const refKey = `${tbl.va.toString(16)}:${tbl.kind}`;
+      const refKey = (tbl.vaNum >= 0 && tbl.vaNum <= 0x3ffffffffffff && tbl.kind >= 0 && tbl.kind <= 7)
+        ? (tbl.vaNum * 8 + tbl.kind)
+        : `${tbl.va.toString(16)}:${tbl.kind}`;
       if (!seen.has(refKey)) {
         seen.add(refKey);
         entry.constTableRefs.push({
@@ -935,8 +1217,17 @@ export function linkWasmStructuralHints(opts = {}) {
           stride: tbl.stride,
           insnVa,
         });
-        const tag = CONST_KIND_TAG[tbl.kind] || null;
-        if (tag) addTag(entry, tag);
+        const k = tbl.kind;
+        if (k >= 1 && k <= 3) {
+          const bit = CONST_KIND_TAG_BIT[k];
+          const st = tagState[fnIdx];
+          if ((st & bit) === 0) {
+            tagState[fnIdx] = ((st & TAG_MASK_BITS) | bit) | (((st & TAG_ORDER_MASK) << 3) | CONST_KIND_TAG_ID[k]);
+          }
+        } else {
+          const tag = CONST_KIND_TAG[k] || null;
+          if (tag) addTag(fnIdx, tag);
+        }
         constTableLinks++;
       }
     };
@@ -951,19 +1242,79 @@ export function linkWasmStructuralHints(opts = {}) {
       const textVaLow12 = Number(textVaBig & 0xfffn);
       const minVaNum = normConstTables[0].vaNum;
       const maxVaNum = lastTbl.prefixMaxEndNum;
-      const fnSafe53 = Boolean(fnMeta && fnMeta.safe53);
-      const startsNum = fnSafe53 ? fnMeta.startsNum : null;
-      const endsNum = fnSafe53 ? fnMeta.endsNum : null;
+      const words = (IS_LITTLE_ENDIAN && (codeBytes.byteOffset & 3) === 0)
+        ? new Uint32Array(codeBytes.buffer, codeBytes.byteOffset, totalInsns)
+        : null;
 
       const regPageVa = new Float64Array(31);
       const regPageInsn = new Int32Array(31);
       let activeMask = 0;
+      let lastAdrpInsn = -ADRP_MAX_WINDOW - 1;
 
       for (let insnIdx = 0; insnIdx < totalInsns; insnIdx++) {
-        const off = insnIdx * 4;
-        const w = readU32LE(codeBytes, off);
+        if (activeMask !== 0 && (insnIdx - lastAdrpInsn) > ADRP_MAX_WINDOW) {
+          activeMask = 0;
+        }
 
-        if (isCallOrRet(w) || isUncondBranch(w)) {
+        if (activeMask === 0) {
+          // Tight inner scan: skip non-ADRP/non-ADR instructions at maximum speed.
+          let w;
+          if (words !== null) {
+            while (insnIdx < totalInsns && ((w = words[insnIdx]) & 0x1F000000) !== 0x10000000) {
+              insnIdx++;
+            }
+            if (insnIdx >= totalInsns) break;
+          } else {
+            w = readU32LE(codeBytes, insnIdx * 4);
+            if ((w & 0x1F000000) !== 0x10000000) continue;
+          }
+          const rd = w & 31;
+          if (rd === 31) continue;
+          const immhi = (w >>> 5) & 0x7FFFF;
+          const immlo = (w >>> 29) & 3;
+          let imm = (immhi << 2) | immlo;
+          if (imm & 0x100000) imm -= 0x200000;
+          const off = insnIdx * 4;
+          if ((w & 0x80000000) !== 0) {
+            // ADRP
+            const insnVaNum = textVaNum + off;
+            const pageBase = insnVaNum - ((textVaLow12 + off) & 0xfff);
+            regPageVa[rd] = pageBase + (imm * 4096);
+            regPageInsn[rd] = insnIdx;
+            lastAdrpInsn = insnIdx;
+            activeMask = 1 << rd;
+          } else {
+            // ADR
+            const targetVaNum = (textVaNum + off) + imm;
+            if (targetVaNum >= minVaNum && targetVaNum < maxVaNum && hasNormalizedFns) {
+              const tbl = findContainingConstTableNum(normConstTables, targetVaNum);
+              if (tbl) {
+                const insnVa = textVaBig + BigInt(off);
+                const fnIdx = fnSafe53
+                  ? findContainingFunctionIdxBinaryNum(fnStartsNum, fnEndsNum, textVaNum + off)
+                  : findContainingFunctionIdx(normalizedFunctions, insnVa, fnMeta);
+                if (fnIdx >= 0) {
+                  recordConstTableHit(tbl, insnVa, fnIdx);
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        const w = words !== null ? words[insnIdx] : readU32LE(codeBytes, insnIdx * 4);
+
+        if (
+          ((w & 0x7C000000) === 0x14000000)
+          || (((w & 0xFE000000) >>> 0) === 0xD6000000 && (
+            ((w & 0xFFFFFC1F) >>> 0) === 0xD65F0000
+            || w === 0xD65F0BFF
+            || w === 0xD65F0FFF
+            || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
+            || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
+            || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+          ))
+        ) {
           activeMask = 0;
           continue;
         }
@@ -976,10 +1327,12 @@ export function linkWasmStructuralHints(opts = {}) {
             const immlo = (w >>> 29) & 3;
             let imm = (immhi << 2) | immlo;
             if (imm & 0x100000) imm -= 0x200000;
+            const off = insnIdx * 4;
             const insnVaNum = textVaNum + off;
             const pageBase = insnVaNum - ((textVaLow12 + off) & 0xfff);
             regPageVa[rd] = pageBase + (imm * 4096);
             regPageInsn[rd] = insnIdx;
+            lastAdrpInsn = insnIdx;
             activeMask |= (1 << rd);
           }
           continue;
@@ -989,7 +1342,7 @@ export function linkWasmStructuralHints(opts = {}) {
         // 64-bit ADD Xd, Xn, #imm: sf === 1 && (w & 0x7F800000) === 0x11000000 -> (w & 0xFF800000) === 0x91000000
         if (((w & 0xFF800000) >>> 0) === 0x91000000) {
           const rd = w & 31;
-          if (rd !== 31 && activeMask !== 0) {
+          if (rd !== 31) {
             const rn = (w >>> 5) & 31;
             if (rn < 31 && (activeMask & (1 << rn)) !== 0 && (insnIdx - regPageInsn[rn]) <= ADRP_MAX_WINDOW) {
               const imm12 = (w >>> 10) & 0xFFF;
@@ -1002,44 +1355,42 @@ export function linkWasmStructuralHints(opts = {}) {
           const isUnsignedOff = ((w & 0x3B000000) >>> 0) === 0x39000000;
           const isUnscaledOff = !isUnsignedOff && (((w & 0x3B200C00) >>> 0) === 0x38000000);
           if (isUnsignedOff || isUnscaledOff) {
-            if (activeMask !== 0) {
-              const rn = (w >>> 5) & 31;
-              if (rn < 31 && (activeMask & (1 << rn)) !== 0 && (insnIdx - regPageInsn[rn]) <= ADRP_MAX_WINDOW) {
-                const size = (w >>> 30) & 3;
-                const v = (w >>> 26) & 1;
-                const opc = (w >>> 22) & 3;
-                let validLoad = false;
-                let width = 0;
-                if (v === 0) {
-                  if (opc === 1) {
-                    validLoad = true;
-                    width = 1 << size;
-                  } else if (opc === 2 && size !== 3) {
-                    validLoad = true;
-                    width = 1 << size;
-                  } else if (opc === 3 && size < 2) {
-                    validLoad = true;
-                    width = 1 << size;
-                  }
-                } else {
-                  const scale = size | ((opc & 2) ? 4 : 0);
-                  if (scale <= 4 && (opc & 1) !== 0) {
-                    validLoad = true;
-                    width = 1 << scale;
-                  }
+            const rn = (w >>> 5) & 31;
+            if (rn < 31 && (activeMask & (1 << rn)) !== 0 && (insnIdx - regPageInsn[rn]) <= ADRP_MAX_WINDOW) {
+              const size = (w >>> 30) & 3;
+              const v = (w >>> 26) & 1;
+              const opc = (w >>> 22) & 3;
+              let validLoad = false;
+              let width = 0;
+              if (v === 0) {
+                if (opc === 1) {
+                  validLoad = true;
+                  width = 1 << size;
+                } else if (opc === 2 && size !== 3) {
+                  validLoad = true;
+                  width = 1 << size;
+                } else if (opc === 3 && size < 2) {
+                  validLoad = true;
+                  width = 1 << size;
                 }
-                if (validLoad) {
-                  let disp;
-                  if (isUnsignedOff) {
-                    disp = (((w >>> 10) & 0xFFF) * width) | 0;
-                  } else {
-                    let imm9 = (w >>> 12) & 0x1FF;
-                    if (imm9 & 0x100) imm9 |= ~0x1FF;
-                    disp = imm9 | 0;
-                  }
-                  if (disp >= 0) {
-                    targetVaNum = regPageVa[rn] + disp;
-                  }
+              } else {
+                const scale = size | ((opc & 2) ? 4 : 0);
+                if (scale <= 4 && (opc & 1) !== 0) {
+                  validLoad = true;
+                  width = 1 << scale;
+                }
+              }
+              if (validLoad) {
+                let disp;
+                if (isUnsignedOff) {
+                  disp = (((w >>> 10) & 0xFFF) * width) | 0;
+                } else {
+                  let imm9 = (w >>> 12) & 0x1FF;
+                  if (imm9 & 0x100) imm9 |= ~0x1FF;
+                  disp = imm9 | 0;
+                }
+                if (disp >= 0) {
+                  targetVaNum = regPageVa[rn] + disp;
                 }
               }
             }
@@ -1051,7 +1402,7 @@ export function linkWasmStructuralHints(opts = {}) {
               const immlo = (w >>> 29) & 3;
               let imm = (immhi << 2) | immlo;
               if (imm & 0x100000) imm -= 0x200000;
-              targetVaNum = (textVaNum + off) + imm;
+              targetVaNum = (textVaNum + insnIdx * 4) + imm;
             }
           }
         }
@@ -1059,21 +1410,20 @@ export function linkWasmStructuralHints(opts = {}) {
         if (targetVaNum >= minVaNum && targetVaNum < maxVaNum && hasNormalizedFns) {
           const tbl = findContainingConstTableNum(normConstTables, targetVaNum);
           if (tbl) {
+            const off = insnIdx * 4;
             const insnVa = textVaBig + BigInt(off);
-            const fn = fnSafe53
-              ? findContainingFunctionNum(normalizedFunctions, startsNum, endsNum, textVaNum + off)
-              : findContainingFunction(normalizedFunctions, insnVa, fnMeta);
-            if (fn) {
-              recordConstTableHit(tbl, insnVa, fn);
+            const fnIdx = fnSafe53
+              ? findContainingFunctionIdxBinaryNum(fnStartsNum, fnEndsNum, textVaNum + off)
+              : findContainingFunctionIdx(normalizedFunctions, insnVa, fnMeta);
+            if (fnIdx >= 0) {
+              recordConstTableHit(tbl, insnVa, fnIdx);
             }
           }
         }
 
-        if (activeMask !== 0) {
-          const gpWrite = gpWriteMaskArm64(w);
-          if (gpWrite !== 0) {
-            activeMask &= ~gpWrite;
-          }
+        const gpWrite = gpWriteMaskArm64(w);
+        if (gpWrite !== 0) {
+          activeMask &= ~gpWrite;
         }
       }
     } else {
@@ -1128,9 +1478,9 @@ export function linkWasmStructuralHints(opts = {}) {
         if (targetVa != null && hasNormalizedFns) {
           const tbl = findContainingConstTable(normConstTables, targetVa);
           if (tbl) {
-            const fn = findContainingFunction(normalizedFunctions, insnVa, fnMeta);
-            if (fn) {
-              recordConstTableHit(tbl, insnVa, fn);
+            const fnIdx = findContainingFunctionIdx(normalizedFunctions, insnVa, fnMeta);
+            if (fnIdx >= 0) {
+              recordConstTableHit(tbl, insnVa, fnIdx);
             }
           }
         }
@@ -1153,12 +1503,25 @@ export function linkWasmStructuralHints(opts = {}) {
   }
 
   const byFunction = {};
-  for (const [start, entry] of byFnMap.entries()) {
-    byFunction[`0x${start.toString(16)}`] = entry;
+  const linkedCount = functionsLinked;
+  for (let i = 0; i < linkedCount; i++) {
+    const fnIdx = linkedIdxList[i];
+    const entry = linkedEntries[i];
+    if (customTagsByIdx !== null && customTagsByIdx.has(fnIdx)) {
+      entry.tags = customTagsByIdx.get(fnIdx);
+    } else {
+      entry.tags = expandKnownTags(tagState[fnIdx] & TAG_ORDER_MASK);
+    }
+    const key = fnSafe53
+      ? fastHexKey53(fnStartsNum[fnIdx])
+      : (entry.start >= 0n && entry.start <= MAX_SAFE_BIGINT
+        ? fastHexKey53(Number(entry.start))
+        : '0x' + entry.start.toString(16));
+    byFunction[key] = entry;
   }
 
   const stats = {
-    functionsInput: normalizedFunctions.length,
+    functionsInput: fnLen,
     functionsLinked,
     vtableLinks,
     constTableLinks,

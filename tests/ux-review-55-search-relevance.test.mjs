@@ -379,7 +379,7 @@ test('showSearch renders top goal-bridge row and invokes showCandidates when cli
   assert.equal(triggeredGoals[0].id, 'hp');
 });
 
-test('showSearch clicking class navigates to /explorer/types and clicking unaddressed field opens showField instead of null navigateToAddress', () => {
+test('showSearch clicking class navigates to /explorer/classes and clicking unaddressed field opens showField instead of null navigateToAddress', () => {
   const { body } = installFakeDom();
   const navigated = [];
   globalThis.window.__hexUi = {
@@ -416,7 +416,7 @@ test('showSearch clicking class navigates to /explorer/types and clicking unaddr
     },
   };
 
-  // Click class item -> should navigate to /explorer/types?q=HPManager
+  // Click class item -> should navigate to /explorer/classes?q=HPManager
   showSearch(app);
   let input = body.querySelector('input');
   input.value = 'HPManager';
@@ -425,7 +425,7 @@ test('showSearch clicking class navigates to /explorer/types and clicking unaddr
   const classRow = rows.find((r) => r.textContent.includes('HPManager') && r.textContent.includes('クラス'));
   assert.ok(classRow, 'class row should be rendered in unified search');
   classRow.click();
-  assert.deepEqual(navigated, ['/explorer/types?q=HPManager']);
+  assert.deepEqual(navigated, ['/explorer/classes?q=HPManager']);
   assert.equal(goToAddressCalls.length, 0, 'clicking class must not call goToAddress');
 
   // Click unaddressed field item (addr == null) -> should call showField instead of goToAddress(null)

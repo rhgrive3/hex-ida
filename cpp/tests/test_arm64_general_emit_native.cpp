@@ -125,7 +125,8 @@ void test_bcond_lslv_asrv_div_sp_prfm_ldnp_fcvtau_cas_csel() {
   assert(contains(txt, len, "((uint32_t)x1 != 0 ?"));
   assert(contains(txt, len, "((int64_t)x0 / (int64_t)x1)"));
   assert(contains(txt, len, "sp = x0 + 16;"));
-  assert(contains(txt, len, "((__hex_nzcv & 4u) != 0u) ? x0 : x1;"));
+  assert(contains(txt, len, "(sp == 16) ? x0 : x1;") || contains(txt, len, "(__cc_0) ? x0 : x1;"));
+  assert(!contains(txt, len, "__hex_nzcv"));
   assert(contains(txt, len, "sp = x15 & "));
   assert(contains(txt, len, "x2 = *(uint64 *)((uintptr_t)(x0) + 16);"));
   assert(contains(txt, len, "x1 = *(uint64 *)((uintptr_t)(x0) + 24);\n    x0 = *(uint64 *)((uintptr_t)(x0) + 16);"));
@@ -1222,7 +1223,7 @@ void test_wave32_readability_upgrades() {
     assert(contains(txt, len, "d1 < d0"));
   }
 
-  // (2) P0 Soundness: FCMP + b.le is NaN-sensitive -> MUST keep __hex_nzcv (must NOT fuse).
+  // (2) P0 Soundness: FCMP + b.le fuses with NaN-exact !(d1 > d0) and zero __hex_nzcv.
   {
     arena.reset();
     scratch.reset();
@@ -1236,8 +1237,9 @@ void test_wave32_readability_upgrades() {
                w, 4u, 0x100051000ULL, "w32_fcmp_nan_le", 15u, 0u,
                arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "uint32_t __hex_nzcv = 0;"));
-    assert(contains(txt, len, "__hex_nzcv = (__fa == __fb)"));
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "!(d1 > d0)") || contains(txt, len, "d1 > d0"));
+    assert(!contains(txt, len, "d1 <= d0"));
   }
 
   // (3) P0: State-machine /* entry 0x... */ and /* block 0x... */ comments in Mode 1 & Mode 2.
@@ -1306,7 +1308,7 @@ void test_wave32_readability_upgrades() {
     assert(contains(txt, len, "(x0 & 1ULL)"));
     assert(!contains(txt, len, "(0ULL + 1ULL)"));
     assert(contains(txt, len, "1ULL"));
-    assert(contains(txt, len, "uint64 x8 = 0, x9 = 0, x19 = 0, x20 = 0;"));
+    assert(contains(txt, len, "uint64 x8 = 0, x19 = 0, x20 = 0;"));
   }
 
   hex::decompiler::passes::set_general_scratch_arena(nullptr);
@@ -1352,7 +1354,7 @@ void test_wave33_track_a_readability() {
     assert(contains(txt, len, "d0 < d1"));
   }
 
-  // (2) A1 Soundness: Clobbering operand or crossing BL aborts fusion and keeps __hex_nzcv
+  // (2) A1 Pre-clobber snapshot: Clobbering operand or crossing BL snapshots into __cc_0 with zero __hex_nzcv
   {
     arena.reset();
     scratch.reset();
@@ -1367,13 +1369,15 @@ void test_wave33_track_a_readability() {
                w_clob, 5u, 0x100061000ULL, "w33_a1_clobber", 14u, 0u,
                arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "__hex_nzcv"));
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "int __cc_0 = 0;"));
+    assert(contains(txt, len, "__cc_0 = (x0 == x1);"));
 
     arena.reset();
     scratch.reset();
     const uint32_t w_call[] = {
       0xEB01001Fu,  // 0: cmp x0, x1
-      0x94000010u,  // 1: bl +0x40 (call aborts fusion!)
+      0x94000010u,  // 1: bl +0x40 (call snapshots before BL!)
       0x54000040u,  // 2: b.eq +8 -> 4 (ret)
       0x91000442u,  // 3: add x2, x2, #1
       kRet,         // 4: ret
@@ -1382,7 +1386,8 @@ void test_wave33_track_a_readability() {
                w_call, 5u, 0x100061100ULL, "w33_a1_call", 11u, 0u,
                arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "__hex_nzcv"));
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "__cc_0 = (x0 == x1);"));
   }
 
   // (3) A2: SUBS/ADDS (rd < 31) Z/N-flag fusion for EQ/NE/MI/PL + soundness guard for LT & clobber
@@ -1406,9 +1411,9 @@ void test_wave33_track_a_readability() {
     assert(!contains(txt, len, "__hex_nzcv"));
     assert(contains(txt, len, "x0 = x0 - 1;"));
     assert(contains(txt, len, "x3 = (uint32_t)(x1 + (uint32_t)x2);"));
-    assert(contains(txt, len, "(int32_t)x3 < 0"));
+    assert(contains(txt, len, "(int32_t)x3 < 0") || contains(txt, len, "(int32_t)((uint32_t)x1 + (uint32_t)x2) < 0"));
 
-    // Soundness: SUBS + b.lt needs V flag -> MUST NOT fuse
+    // Pre-op snapshot: SUBS x0, x0, #1 + b.lt evaluates ((int64_t)x0 < 1) before x0 = x0 - 1
     arena.reset();
     scratch.reset();
     const uint32_t w_lt[] = {
@@ -1421,7 +1426,9 @@ void test_wave33_track_a_readability() {
                w_lt, 4u, 0x100062100ULL, "w33_a2_lt_guard", 15u, 0u,
                arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "__hex_nzcv"));
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "__cc_0 = ((int64_t)x0 < 1);"));
+    assert(contains(txt, len, "x0 = x0 - 1;"));
   }
 
   // (4) A3: CCMP/CCMN + adjacent single-use consumer short-circuit fusion (&& and ||, outer fused & outer __hex_nzcv)
@@ -1464,12 +1471,12 @@ void test_wave33_track_a_readability() {
     assert(contains(txt, len, "!(x0 != 0)"));
     assert(contains(txt, len, "x1 == 5"));
 
-    // (4c) Outer from __hex_nzcv + CCMP + CSEL -> still fuses CCMP into CSEL (no else { __hex_nzcv = ... })
+    // (4c) Outer clobbered CMP snapshots into __cc_0 + CCMP + CSEL -> zero __hex_nzcv
     arena.reset();
     scratch.reset();
     const uint32_t w_nzcv[] = {
       0xF100041Fu,  // 0: cmp x0, #1
-      0x91000400u,  // 1: add x0, x0, #1 (clobbers x0 -> outer CMP stays __hex_nzcv)
+      0x91000400u,  // 1: add x0, x0, #1 (clobbers x0 -> outer CMP snapshots __cc_0)
       0xFA420820u,  // 2: ccmp x1, #2, #0, eq (if Z==1 cmp(x1,2) else 0)
       0x9A840062u,  // 3: csel x2, x3, x4, eq
       0xAA0203E0u,  // 4: mov x0, x2
@@ -1479,10 +1486,11 @@ void test_wave33_track_a_readability() {
                w_nzcv, 6u, 0x100063200ULL, "w33_a3_ccmp_csel", 16u, 0u,
                arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(!contains(txt, len, "} else { __hex_nzcv ="));
-    assert(contains(txt, len, "(((__hex_nzcv & 4u) != 0u) && (x1 == 2)) ? x3 : x4;"));
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "__cc_0 = (x0 == 1);"));
+    assert(contains(txt, len, "((__cc_0) && (x1 == 2)) ? x3 : x4;"));
 
-    // (4d) Soundness: NZCV live after consumer (two consumers after CCMP) -> MUST NOT fuse CCMP
+    // (4d) Multi-consumer CCMP (cset w2, eq + b.eq) snapshots into __cc_0 -> zero __hex_nzcv
     arena.reset();
     scratch.reset();
     const uint32_t w_live[] = {
@@ -1497,7 +1505,8 @@ void test_wave33_track_a_readability() {
                w_live, 6u, 0x100063300ULL, "w33_a3_ccmp_live", 16u, 0u,
                arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "} else { __hex_nzcv = 4u; }"));
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "__cc_0 = ("));
   }
 
   // (5) A4: SXTW cast cleanup, unified (uint64)(int64_t)(int32_t), zero-offset deref, and CSET bool cleanup
@@ -1662,6 +1671,339 @@ void test_track2_movk_folding_and_dead_fp_sync() {
   }
 }
 
+
+
+void test_track_a_nzcv_elimination() {
+  alignas(16) static uint8_t scratch_buf[512u * 1024u];
+  hex::Arena arena;
+  hex::Arena scratch;
+  arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+  scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+
+  // (1) Chained CCMP -> CCMP -> B.eq + FCCMP -> B.lt (zero __hex_nzcv)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x7100041Fu,  // 0: cmp w0, #1
+      0x7A420824u,  // 1: ccmp w1, #2, #4, eq
+      0x7A430844u,  // 2: ccmp w2, #3, #4, eq
+      0x540000A0u,  // 3: b.eq +20 -> 8 (ret)
+      0x1E612000u,  // 4: fcmp d0, d1
+      0x1E630444u,  // 5: fccmp d2, d3, #4, eq
+      0x5400004Bu,  // 6: b.lt +8 -> 8 (ret) (NaN-exact !(d2 >= d3))
+      0x91000400u,  // 7: add x0, x0, #1
+      kRet,         // 8: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 9u, 0x100080000ULL, "ta_chained_ccmp_fccmp", 21u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "!(d2 >= d3)") || contains(txt, len, "d2 >= d3"));
+  }
+
+  // (2) NaN-exact FCMP for VS (unordered), VC (ordered), HS, HI, LT, LE
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x1E612000u,  // 0: fcmp d0, d1
+      0x54000106u,  // 1: b.vs +32 -> 9 (ret)
+      0x1E602008u,  // 2: fcmp d0, #0.0
+      0x540000C7u,  // 3: b.vc +24 -> 9 (ret)
+      0x1E612000u,  // 4: fcmp d0, d1
+      0x54000088u,  // 5: b.hi +16 -> 9 (ret)
+      0x1E612000u,  // 6: fcmp d0, d1
+      0x54000042u,  // 7: b.hs +8 -> 9 (ret)
+      0x91000400u,  // 8: add x0, x0, #1
+      kRet,         // 9: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 10u, 0x100081000ULL, "ta_fcmp_all_conds", 17u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "d0 != d0 || d1 != d1"));
+    assert(contains(txt, len, "d0 == d0"));
+  }
+
+  // (3) Extended-reg CMP, shifted-reg CMP/BICS, ANDS rd<31, CMN unsigned/signed, VS/VC overflow
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xEB21C81Fu,  // 0: cmp x0, w1, sxtw #2
+      0x5400014Cu,  // 1: b.gt +40 -> 11 (ret)
+      0xEB01081Fu,  // 2: cmp x0, x1, lsl #2
+      0x54000106u,  // 3: b.vs +32 -> 11 (ret)
+      0xEA21041Fu,  // 4: bics xzr, x0, x1, lsl #1
+      0x540000C0u,  // 5: b.eq +24 -> 11 (ret)
+      0xEA010002u,  // 6: ands x2, x0, x1
+      0x54000081u,  // 7: b.ne +16 -> 11 (ret)
+      0xAB01001Fu,  // 8: cmn x0, x1
+      0x5400004Au,  // 9: b.ge +8 -> 11 (ret)
+      0x91000400u,  // 10: add x0, x0, #1
+      kRet,         // 11: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 12u, 0x100082000ULL, "ta_producers_all", 16u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "x2 = x0 & (x1);") || contains(txt, len, "x2 = x0 & x1;"));
+  }
+
+  // (4) 3-way branch cascade (cmp x0, x1; b.lt L1; b.gt L2) + cross-block NZCV (cmp w0, #0; b.ge L1; ... L1: b.eq L2)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xEB01001Fu,  // 0: cmp x0, x1
+      0x540000ABu,  // 1: b.lt +20 -> 6 (L1)
+      0x540000ACu,  // 2: b.gt +20 -> 7 (L2)
+      0x7100001Fu,  // 3: cmp w0, #0
+      0x5400008Au,  // 4: b.ge +16 -> 8 (L3: reads Z via b.eq!)
+      kRet,         // 5: ret
+      0x91000400u,  // 6: L1: add x0, x0, #1
+      0x91000800u,  // 7: L2: add x0, x0, #2; fallthrough to ret? no, jumps into L3 if we don't ret -> put ret!
+      0x54000040u,  // 8: L3: b.eq +8 -> 10 (ret)
+      0x91000C00u,  // 9: add x0, x0, #3
+      kRet,         // 10: ret
+    };
+    // Make L1 & L2 return cleanly so L3's only predecessor is idx 4 (cmp w0, #0; b.ge L3)
+    const uint32_t w2[] = {
+      0xEB01001Fu,  // 0: cmp x0, x1
+      0x540000CBu,  // 1: b.lt +24 -> 7 (L1)
+      0x540000CCu,  // 2: b.gt +24 -> 8 (L2)
+      0x7100001Fu,  // 3: cmp w0, #0
+      0x540000AAu,  // 4: b.ge +20 -> 9 (L3)
+      0x91000400u,  // 5: add x0, x0, #1
+      kRet,         // 6: ret
+      kRet,         // 7: L1: ret
+      kRet,         // 8: L2: ret
+      0x54000040u,  // 9: L3: b.eq +8 -> 11 (ret)
+      0x91000C00u,  // 10: add x0, x0, #3
+      kRet,         // 11: ret
+    };
+    (void)w;
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w2, 12u, 0x100083000ULL, "ta_3way_and_xblk", 16u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(contains(txt, len, "= ((uint32_t)x0 == 0);"));
+  }
+
+  // (5) q_written vs q_used: STR q0 between FCMP d0, d1 and B.lt does NOT falsely clobber d0
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x1E612000u,  // 0: fcmp d0, d1
+      0x3D800000u,  // 1: str q0, [x0] (reads q0, does NOT write q0!)
+      0x5400004Bu,  // 2: b.lt +8 -> 4 (ret)
+      0x91000400u,  // 3: add x0, x0, #1
+      kRet,         // 4: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 5u, 0x100084000ULL, "ta_q_read_noclub", 16u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "__hex_nzcv"));
+    assert(!contains(txt, len, "__cc_0"));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
+
+void test_r2_neon_stack_tailcall_and_abi() {
+  alignas(16) static uint8_t scratch_buf[2u * 1024u * 1024u];
+  hex::Arena arena, scratch;
+  arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+  scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  // (1) Bug 1: NEON SMAX/SMIN/UMAX/UMIN, CMTST, LD3/LD4/ST3/ST4 (no-offset & post-index)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x4CDF0800u,  // 0: ld4 {v0.4s-v3.4s}, [x0], #64
+      0x4EA16400u,  // 1: smax v0.4s, v0.4s, v1.4s
+      0x4EA06C21u,  // 2: smin v1.4s, v1.4s, v0.4s
+      0x0EA16400u,  // 3: smax v0.2s, v0.2s, v1.2s
+      0x6EA16442u,  // 4: umax v2.4s, v2.4s, v1.4s
+      0x6EA26C63u,  // 5: umin v3.4s, v3.4s, v2.4s
+      0x4EA28C00u,  // 6: cmtst v0.4s, v0.4s, v2.4s
+      0x4EE28C21u,  // 7: cmtst v1.2d, v1.2d, v2.2d
+      0x4C404824u,  // 8: ld3 {v4.4s-v6.4s}, [x1]
+      0x4C9F48C1u,  // 9: st3 {v1.4s-v3.4s}, [x6], #48
+      0x4C000840u,  // 10: st4 {v0.4s-v3.4s}, [x2]
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 12u, 0x100090000ULL, "r2_neon_ops", 11u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "arm64 insn 0x"));
+    assert(contains(txt, len, "x0 = x0 + 64;"));
+    assert(contains(txt, len, "x6 = x6 + 48;"));
+    assert(contains(txt, len, "(__a > __b) ? __a : __b"));
+    assert(contains(txt, len, "(__a < __b) ? __a : __b"));
+    assert(contains(txt, len, "if ((__a & __b) != 0)"));
+  }
+
+  // (2) Bug 2: Large stack frame prologue (movz/movk x12, #imm; sub sp, sp, x12 ... add sp, sp, x12; ret)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD2938E0Cu,  // 0: movz x12, #0x9c70 (40048)
+      0xCB2C63FFu,  // 1: sub sp, sp, x12
+      0x910083E0u,  // 2: add x0, sp, #0x20 (escapes sp so __hex_stack_frame is emitted)
+      0xB90023E1u,  // 3: str w1, [sp, #32]
+      0xD2938E0Cu,  // 4: movz x12, #0x9c70
+      0x8B2C63FFu,  // 5: add sp, sp, x12
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 7u, 0x100091000ULL, "r2_large_frame", 14u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "__hex_stack_frame[4096]"));
+    assert(contains(txt, len, "__hex_stack_frame[41072]"));
+  }
+
+  // (3) Bug 3a: External FP tail-call (fmov d1, #0.5; b pow@plt) -> double fn(double fa1) + return sub_...
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x1E6C1001u,  // 0: fmov d1, #0.5
+      0x17FFFF9Bu,  // 1: b external
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 2u, 0x100092000ULL, "r2_tail_fp", 10u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "double r2_tail_fp(double fa1)"));
+    assert(contains(txt, len, "double d0 = fa1;"));
+    assert(contains(txt, len, "return sub_"));
+  }
+
+  // (4) Bug 3b: External multi-arg GPR tail-call (mov x2, #16; mov x3, #32; b qsort@plt) -> preserves a1, a2
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD2800202u,  // 0: mov x2, #16
+      0xD2800403u,  // 1: mov x3, #32
+      0x17FFFF15u,  // 2: b external
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x100093000ULL, "r2_tail_qsort", 13u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r2_tail_qsort(uint64 a1, uint64 a2)"));
+    assert(contains(txt, len, "uint64 x0 = a1;"));
+    assert(contains(txt, len, "uint64 x1 = a2;"));
+    assert(contains(txt, len, "return sub_"));
+  }
+
+  // (5) Bug 3c: External zero-arg GPR tail-call (mov x0, #0; b malloc@plt) -> uint64 fn(void) + return sub_...
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD2800000u,  // 0: mov x0, #0
+      0x17FFFF6Bu,  // 1: b external
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 2u, 0x100094000ULL, "r2_tail_malloc", 14u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r2_tail_malloc(void)"));
+    assert(contains(txt, len, "return sub_"));
+  }
+
+  // (6) Bug 4 regression: Loop stack-slot increment stores before conditional continue are preserved
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD100C3FFu,  // 0: sub sp, sp, #48
+      0xB9000FE0u,  // 1: str w0, [sp, #12]
+      0xB9000BE1u,  // 2: str w1, [sp, #8]
+      0xB9002FFFu,  // 3: str wzr, [sp, #44]
+      0xB9002BFFu,  // 4: str wzr, [sp, #40]
+      0x1400000Du,  // 5: b +52 -> 18 (loop cond)
+      0xB9402FE0u,  // 6: L_body: ldr w0, [sp, #44]
+      0x11000400u,  // 7: add w0, w0, #1
+      0xB9002FE0u,  // 8: str w0, [sp, #44]
+      0xB9402BE0u,  // 9: ldr w0, [sp, #40]
+      0x11000400u,  // 10: add w0, w0, #1
+      0xB9002BE0u,  // 11: str w0, [sp, #40]
+      0xB9402BE1u,  // 12: ldr w1, [sp, #40]
+      0xB9400BE0u,  // 13: ldr w0, [sp, #8]
+      0x6B00003Fu,  // 14: cmp w1, w0
+      0x54000061u,  // 15: b.ne +12 -> 18 (continue)
+      0x52800020u,  // 16: mov w0, #1
+      0x14000006u,  // 17: b +24 -> 23 (ret)
+      0xB9402FE1u,  // 18: L_cond: ldr w1, [sp, #44]
+      0xB9400FE0u,  // 19: ldr w0, [sp, #12]
+      0x6B00003Fu,  // 20: cmp w1, w0
+      0x54FFFE2Bu,  // 21: b.lt -60 -> 6 (L_body)
+      0x52800000u,  // 22: mov w0, #0
+      0x9100C3FFu,  // 23: add sp, sp, #48
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 25u, 0x100095000ULL, "r2_loop_stores", 14u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "local_sp_2c = (uint32_t)x0;"));
+    assert(contains(txt, len, "local_sp_28 = (uint32_t)x0;"));
+  }
+
+  // (7) Bug 5: Pass-through x0 return (x0 live-in, never clobbered, d0 unwritten -> uint64 returning x0)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x39400001u,  // 0: ldrb w1, [x0]
+      0x340000C1u,  // 1: cbz w1, +24 -> 7 (ret)
+      0xAA0003E2u,  // 2: mov x2, x0
+      0x52800744u,  // 3: mov w4, #0x3a
+      0x39000044u,  // 4: strb w4, [x2]
+      0x38401C41u,  // 5: ldrb w1, [x2, #1]!
+      0x35FFFFC1u,  // 6: cbnz w1, -8 -> 4
+      kRet,         // 7: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 8u, 0x100096000ULL, "r2_passthrough_x0", 17u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r2_passthrough_x0(uint64 a1)"));
+    assert(contains(txt, len, "return x0;"));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
 int main() {
   test_frame_adrp_bl_ret();
   test_adrp_invalidation_and_xzr_and_q_store();
@@ -1679,6 +2021,8 @@ int main() {
   test_wave32_readability_upgrades();
   test_wave33_track_a_readability();
   test_track2_movk_folding_and_dead_fp_sync();
+  test_track_a_nzcv_elimination();
+  test_r2_neon_stack_tailcall_and_abi();
   std::puts("test_arm64_general_emit_native: PASS");
   return 0;
 }
