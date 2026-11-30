@@ -1,3 +1,4 @@
+import { frameSlotRefMatchesWasm } from './ida-stages-wasm-bridge.js';
 /**
  * IDA-style view: stack slots of the emulated frame become local variables.
  *
@@ -636,6 +637,8 @@ function collectCanaryPrefix(live, branchIdx, candRegs, afterIdx, drop) {
 
 /** Match a stack-protector guard slot reference `(sp|x29) + off` (normalising hex/dec). */
 function slotRefMatches(code, base, off) {
+  const wasmHit = frameSlotRefMatchesWasm(code, base, off);
+  if (wasmHit !== null) return wasmHit;
   const re = slotRefRe(base);
   re.lastIndex = 0;
   let m;

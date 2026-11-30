@@ -1,3 +1,4 @@
+import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
 /*
  * Standalone pointer retyping and array indexing pass for IDA-style pseudocode.
  *
@@ -1012,6 +1013,8 @@ function decomposeAddrExpr(addrExpr, X) {
 /* ── occurrence scanner for a single record ─────────────────────────── */
 
 function findDerefAndCastSpans(code) {
+  const wasmSpans = ptrScanSpansWasm(code, elemType);
+  if (wasmSpans !== null) return wasmSpans;
   const spans = [];
   // Match `*(TYPE *)` and `(TYPE *)` (not preceded by another identifier char)
   DEREF_CAST_RE.lastIndex = 0;
