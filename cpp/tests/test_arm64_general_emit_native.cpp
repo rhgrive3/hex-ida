@@ -2523,6 +2523,273 @@ static void test_r4_simd_fneg_fcvtn_livein_fp_ret_stack_args_adrp_spill() {
   hex::decompiler::passes::set_general_scratch_arena(nullptr);
 }
 
+
+void test_r5_advsimd_fmla_trn_st1_addl_shrn_shl_and_fp_guard() {
+  static uint8_t buf[1536u * 1024u];
+  static uint8_t scratch_buf[2560u * 1024u];
+  hex::Arena arena;
+  hex::Arena scratch;
+  arena.init_fixed(buf, sizeof(buf));
+  scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  // (1) Include-guard on static inline FP bitcast helpers + Vector FMLA / FMLS (.2s/.4s/.2d)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x4EA5CE40u,  // fmls v0.4s, v18.4s, v5.4s
+      0x4E32CF42u,  // fmla v2.4s, v26.4s, v18.4s
+      0x0E22CC20u,  // fmla v0.2s, v1.2s, v2.2s
+      0x4EE2CC20u,  // fmls v0.2d, v1.2d, v2.2d
+      0x0E62CC20u,  // reserved Q=0, sz=1 -> fallback comment
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x1000C0000ULL, "r5_fmla_fmls", 12u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "#ifndef __HEX_FP_BITCAST_HELPERS\n#define __HEX_FP_BITCAST_HELPERS\n"));
+    assert(contains(txt, len, "static inline __HEX_UNUSED uint64_t __hex_f64_to_u64"));
+    assert(contains(txt, len, "__hex_f32_to_u32(__acc - __a * __b)"));
+    assert(contains(txt, len, "__hex_f32_to_u32(__acc + __a * __b)"));
+    assert(contains(txt, len, "__hex_f64_to_u64(__acc - __a * __b)"));
+    assert(contains(txt, len, "uint128 q18 = 0;"));
+    assert(contains(txt, len, "uint128 q26 = 0;"));
+    assert(contains(txt, len, "/* arm64 insn 0xE62CC20 */"));
+  }
+
+  // (2) Vector TRN1 / TRN2 (.16b/.4s/.2d) + reserved Q=0, sz=3
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x4E012821u,  // trn1 v1.16b, v1.16b, v1.16b
+      0x4E802800u,  // trn1 v0.4s, v0.4s, v0.4s
+      0x4E806801u,  // trn2 v1.4s, v0.4s, v0.4s
+      0x4EC26820u,  // trn2 v0.2d, v1.2d, v2.2d
+      0x0EC22820u,  // reserved Q=0, sz=3 -> fallback comment
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x1000C0100ULL, "r5_trn1_trn2", 12u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "for (int __k = 0; __k < 8; ++__k)"));
+    assert(contains(txt, len, "for (int __k = 0; __k < 2; ++__k)"));
+    assert(contains(txt, len, "((2 * __k + 0) * 32)"));
+    assert(contains(txt, len, "((2 * __k + 1) * 32)"));
+    assert(contains(txt, len, "((2 * __k + 1) * 64)"));
+    assert(contains(txt, len, "/* arm64 insn 0xEC22820 */"));
+  }
+
+  // (3) AdvSIMD ST1 {vt.<T>}[index], [xn] (no-offset & post-index)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x0D0090DAu,  // st1 {v26.s}[1], [x6]
+      0x4D0080BAu,  // st1 {v26.s}[2], [x5]
+      0x4D00909Au,  // st1 {v26.s}[3], [x4]
+      0x0D001420u,  // st1 {v0.b}[5], [x1]
+      0x0D005820u,  // st1 {v0.h}[3], [x1]
+      0x4D008420u,  // st1 {v0.d}[1], [x1]
+      0x0D9F9020u,  // st1 {v0.s}[1], [x1], #4
+      0x0D829020u,  // st1 {v0.s}[1], [x1], x2
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 9u, 0x1000C0200ULL, "r5_st1_single", 13u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "/* arm64 insn"));
+    assert(contains(txt, len, "*(uint32_t *)(uintptr_t)x6 = (uint32_t)(q26 >> 32);"));
+    assert(contains(txt, len, "*(uint32_t *)(uintptr_t)x5 = (uint32_t)(q26 >> 64);"));
+    assert(contains(txt, len, "*(uint32_t *)(uintptr_t)x4 = (uint32_t)(q26 >> 96);"));
+    assert(contains(txt, len, "*(uint8_t *)(uintptr_t)x1 = (uint8_t)(q0 >> 40);"));
+    assert(contains(txt, len, "*(uint16_t *)(uintptr_t)x1 = (uint16_t)(q0 >> 48);"));
+    assert(contains(txt, len, "*(uint64_t *)(uintptr_t)x1 = (uint64_t)(q0 >> 64);"));
+    assert(contains(txt, len, "x1 = x1 + 4;"));
+    assert(contains(txt, len, "x1 = x1 + x2;"));
+    assert(contains(txt, len, "uint128 q26 = 0;"));
+  }
+
+  // (4) AdvSIMD SADDL/SADDL2/SSUBL/UADDL/USUBL2, SHRN/SHRN2, and SSHL/USHL
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x0E660003u,  // saddl v3.4s, v0.4h, v6.4h
+      0x4E660003u,  // saddl2 v3.4s, v0.8h, v6.8h
+      0x0E662000u,  // ssubl v0.4s, v0.4h, v6.4h
+      0x2E660003u,  // uaddl v3.4s, v0.4h, v6.4h
+      0x6EA62003u,  // usubl2 v3.2d, v0.4s, v6.4s
+      0x0F1D8421u,  // shrn v1.4h, v1.4s, #3
+      0x4F1D8421u,  // shrn2 v1.8h, v1.4s, #3
+      0x0EA04420u,  // sshl v0.2s, v1.2s, v0.2s
+      0x2EA24420u,  // ushl v0.2s, v1.2s, v2.2s
+      0x4EE24420u,  // sshl v0.2d, v1.2d, v2.2d
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 11u, 0x1000C0300ULL, "r5_addl_shrn_shl", 16u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "/* arm64 insn"));
+    assert(contains(txt, len, "(int32_t)(int16_t)(uint16_t)(q0 >> (0 + __k * 16))"));
+    assert(contains(txt, len, "(int32_t)(int16_t)(uint16_t)(q0 >> (64 + __k * 16))"));
+    assert(contains(txt, len, "(uint32_t)(__a - __b) << (__k * 32)"));
+    assert(contains(txt, len, "(uint64_t)(__a - __b) << (__k * 64)"));
+    assert(contains(txt, len, "(uint16_t)(((uint32_t)(q1 >> (__k * 32))) >> 3)"));
+    assert(contains(txt, len, "(q1 & (uint128)0xFFFFFFFFFFFFFFFFULL)"));
+    assert(contains(txt, len, "int8_t __sh = (int8_t)(uint8_t)(q0 >> (__k * 32))"));
+    assert(contains(txt, len, "int8_t __sh = (int8_t)(uint8_t)(q2 >> (__k * 32))"));
+    assert(contains(txt, len, "int8_t __sh = (int8_t)(uint8_t)(q2 >> (__k * 64))"));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
+
+void test_r5_fp_bitcast_guard_and_bl_passthrough_args() {
+  alignas(16) static uint8_t sbuf[512u * 1024u];
+  hex::Arena arena;
+  hex::Arena scratch;
+  arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+  scratch.init_fixed(sbuf, sizeof(sbuf));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  // (1) FP bitcast helpers must be wrapped in #ifndef __HEX_FP_BITCAST_HELPERS include guard
+  //     so multiple emitted functions in one C translation unit never hit redefinition errors.
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w1[] = {
+      0x1E270000u,  // fmov s0, w0
+      kRet,         // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w1, 2u, 0x1000C0100ULL, "r5_fp_bitcast_fn1", 17u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "#ifndef __HEX_FP_BITCAST_HELPERS\n#define __HEX_FP_BITCAST_HELPERS\n"));
+    assert(contains(txt, len, "static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u)"));
+    assert(contains(txt, len, "static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d) { union { uint64_t i; double d; } v; v.d = d; return v.i; }\n#endif\n"));
+  }
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w2[] = {
+      0x9E670000u,  // fmov d0, x0
+      kRet,         // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w2, 2u, 0x1000C0200ULL, "r5_fp_bitcast_fn2", 17u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "#ifndef __HEX_FP_BITCAST_HELPERS\n#define __HEX_FP_BITCAST_HELPERS\n"));
+    assert(contains(txt, len, "static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u)"));
+    assert(contains(txt, len, "static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d) { union { uint64_t i; double d; } v; v.d = d; return v.i; }\n#endif\n"));
+  }
+
+  // (2) Wrapper setting x3 before BL (avl-tree__Insert-O2 pattern) must infer live-in passthrough
+  //     parameters x0..x2 (a1, a2, a3) instead of dropping a2/a3.
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xA9BE7BFDu,  // stp x29, x30, [sp, #-32]!
+      0x910003FDu,  // mov x29, sp
+      0x91007BE3u,  // add x3, sp, #0x1e
+      0x79003FFFu,  // strh wzr, [sp, #30]
+      0x97FFFFB3u,  // bl -0x134 (InsertNode)
+      0xA8C27BFDu,  // ldp x29, x30, [sp], #32
+      kRet,         // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 7u, 0x15B4ULL, "r5_bl_passthrough_insert", 24u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r5_bl_passthrough_insert(uint64 a1, uint64 a2, uint64 a3)"));
+    assert(contains(txt, len, "uint64 x0 = a1;"));
+    assert(contains(txt, len, "uint64 x1 = a2;"));
+    assert(contains(txt, len, "uint64 x2 = a3;"));
+  }
+
+  // (3) Scratch register written AND consumed before BL must NOT trigger false passthrough params.
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0xB9400002u,  // ldr w2, [x0]
+      0x11000442u,  // add w2, w2, #1
+      0xB9000402u,  // str w2, [x0, #4] (consumes w2)
+      0x94000010u,  // bl +0x40
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      kRet,         // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 7u, 0x1000C0300ULL, "r5_bl_scratch_not_passthrough", 29u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r5_bl_scratch_not_passthrough(uint64 a1)"));
+    assert(!contains(txt, len, "uint64 a2"));
+  }
+
+  // (4) FP passthrough before BL: writing d1 without writing d0 infers live-in double fa1.
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0x1E6E1001u,  // fmov d1, #1.0
+      0x94000010u,  // bl +0x40
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      kRet,         // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 5u, 0x1000C0400ULL, "r5_bl_fp_passthrough", 20u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "double fa1"));
+    assert(contains(txt, len, "double d0 = fa1;"));
+  }
+
+  // (5) Second BL in same block setting x3 must NOT infer entry passthrough params a2/a3.
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0x94000010u,  // bl +0x40
+      0xD2800043u,  // mov x3, #2
+      0x94000020u,  // bl +0x80
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      kRet,         // ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x1000C0500ULL, "r5_bl_second_call_no_spurious", 29u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r5_bl_second_call_no_spurious(uint64 a1)"));
+    assert(!contains(txt, len, "uint64 a2"));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
 int main() {
   test_frame_adrp_bl_ret();
   test_adrp_invalidation_and_xzr_and_q_store();
@@ -2545,6 +2812,8 @@ int main() {
   test_r3_fmov_adrp_and_fp_ldp();
   test_r3_fp_neon_live_in_and_float_params();
   test_r4_simd_fneg_fcvtn_livein_fp_ret_stack_args_adrp_spill();
+  test_r5_fp_bitcast_guard_and_bl_passthrough_args();
+  test_r5_advsimd_fmla_trn_st1_addl_shrn_shl_and_fp_guard();
   std::puts("test_arm64_general_emit_native: PASS");
   return 0;
 }

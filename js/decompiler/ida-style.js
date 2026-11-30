@@ -2456,6 +2456,7 @@ function idaStyleCore(lines, options) {
   /** True when the value `rs[idx]` leaves in `name` is never read afterwards. */
   /** `name` is dead once the loop that holds `rs[idx]` is left by `break`. */
   const deadAtLoopExit = (rs, idx, name, depth, visiting) => {
+    if (reexecutable) return false;
     if (depth > 8) return false;
     let ind = rs[idx].indent;
     for (let k = idx - 1; k >= 0; k--) {
@@ -2571,6 +2572,7 @@ function idaStyleCore(lines, options) {
   };
   /** A block (rs[j] .. end) that leaves by break / continue / goto skips the code after it. */
   const blockLeavesDead = (rs, j, end, name, depth, visiting) => {
+    if (reexecutable) return !rs.slice(j, end).some((x) => /\b(?:continue|break|goto)\b/.test(x.code));
     {
       {
         // a `break` of the loop around us is fine when `name` is dead after that loop
