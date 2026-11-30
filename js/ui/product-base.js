@@ -4827,7 +4827,7 @@ function symbolAddress(app, name) {
  * they type (js/ai/interaction/omnibox.js) and shown next to the field, so
  * pressing Enter is never a surprise.
  */
-function installCommandCenter(app, router, actions, host, getAssistant) {
+export function installCommandCenter(app, router, actions, host, getAssistant) {
   const form = h('form', 'ui-command-center');
   const input = h('input', 'ui-global-command');
   input.type = 'search';
@@ -4862,18 +4862,24 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
   let dropdownSerial = 0;
   let dropdownController = null;
 
+  const viewport = window.visualViewport;
   const syncOmniboxTop = () => {
     const rect = input.getBoundingClientRect?.();
-    if (rect && rect.bottom > 0) {
-      results.style.setProperty('--ui-omnibox-top', `${Math.ceil(rect.bottom + 4)}px`);
+    if (!rect) return;
+    if (rect.bottom <= 0) {
+      hideResults();
+      return;
     }
+    results.style.setProperty('--ui-omnibox-top', `${Math.ceil(rect.bottom + 4)}px`);
   };
   const onViewportOmniboxSync = () => {
     if (!results.hidden) syncOmniboxTop();
   };
   window.addEventListener('resize', onViewportOmniboxSync, { passive: true });
-  window.visualViewport?.addEventListener?.('resize', onViewportOmniboxSync, { passive: true });
-  window.visualViewport?.addEventListener?.('scroll', onViewportOmniboxSync, { passive: true });
+  window.addEventListener('scroll', onViewportOmniboxSync, { passive: true });
+  window.addEventListener('orientationchange', onViewportOmniboxSync, { passive: true });
+  viewport?.addEventListener?.('resize', onViewportOmniboxSync, { passive: true });
+  viewport?.addEventListener?.('scroll', onViewportOmniboxSync, { passive: true });
 
   const hideResults = () => {
     clearTimeout(dropdownTimer);
@@ -4971,10 +4977,10 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
       });
       results.append(li);
     });
-    syncOmniboxTop();
     results.hidden = false;
     input.setAttribute('aria-expanded', 'true');
-    if (autoSelectFirst && dropdownItems.length > 0) setActiveIndex(0);
+    syncOmniboxTop();
+    if (!results.hidden && autoSelectFirst && dropdownItems.length > 0) setActiveIndex(0);
   };
 
   const recentNavEntries = () => {
@@ -5278,8 +5284,10 @@ function installCommandCenter(app, router, actions, host, getAssistant) {
     hideResults();
     document.removeEventListener('pointerdown', onDocPointerDown);
     window.removeEventListener('resize', onViewportOmniboxSync);
-    window.visualViewport?.removeEventListener?.('resize', onViewportOmniboxSync);
-    window.visualViewport?.removeEventListener?.('scroll', onViewportOmniboxSync);
+    window.removeEventListener('scroll', onViewportOmniboxSync);
+    window.removeEventListener('orientationchange', onViewportOmniboxSync);
+    viewport?.removeEventListener?.('resize', onViewportOmniboxSync);
+    viewport?.removeEventListener?.('scroll', onViewportOmniboxSync);
     narrow?.removeEventListener?.('change', setPlaceholder);
     form.remove();
   };

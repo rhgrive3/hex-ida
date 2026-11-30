@@ -22,20 +22,6 @@ const SEARCH_DEBOUNCE_MS = 140;
 const TINY_MAX_BYTES = 16;
 const MAX_AUTO_ADVANCE_PAGES = 8;
 
-const SDK_FOLDER_PREFIX_RE = /^_?(?:(?:UADS|USRV|UMON|OMID|FBSDK|FIRCLS|GADM|APMP)(?:[A-Z_]|$)|(?:GAD|GMA|APM|FBL|FIR|ADJ|AL|LPM)[A-Z][a-z])/;
-const SDK_FOLDER_NAMES = new Set([
-  'spdlog', 'cocos2d', 'absl', 'firebase', 'crashlytics', 'protobuf',
-  'boringssl', 'openssl', 'sentry', 'applovin', 'ironsource', 'vungle',
-  'unityads', 'admob', 'googlemobileads', 'appsflyer', 'adjust',
-  'mintegral', 'pangle', 'chartboost', 'tapjoy', 'inmobi', 'fyber',
-  'smaato', 'pubmatic', 'moloco', 'bidmachine', 'ogury', 'criteo',
-  'braze', 'onesignal', 'helpshift', 'zendesk', 'amplitude', 'mixpanel',
-  'flurry', 'bugsnag', 'alamofire', 'afnetworking', 'realm', 'sdwebimage',
-  'boost', 'ffmpeg', 'skia', 'freetype', 'sqlite', 'sqlite3', 'libpng',
-  'libcurl', 'grpc', 'flatbuffers', 'rapidjson', 'nlohmann', 'spine',
-  'box2d', 'fmt',
-]);
-
 const VA_LOCALITY_SOURCES = new Set(['va-locality-class', 'va-locality-ns']);
 
 function collectLearnedVendors(tree, opts) {
@@ -49,22 +35,7 @@ function collectLearnedVendors(tree, opts) {
     }
     if (names.length > 0) {
       try {
-        const learned = learnVendors(names);
-        if (learned?.prefixes instanceof Map && learned.prefixes.size > 0) {
-          const confirmedVendors = new Set();
-          for (let i = 0; i < names.length; i++) {
-            const direct = vendorOf(names[i]);
-            if (direct && direct.confidence !== 'low' && direct.vendor) {
-              confirmedVendors.add(direct.vendor);
-            }
-          }
-          for (const [prefix, info] of learned.prefixes) {
-            if (!info || info.via === 'cluster' || info.confidence === 'low' || !confirmedVendors.has(info.vendor)) {
-              learned.prefixes.delete(prefix);
-            }
-          }
-        }
-        return learned;
+        return learnVendors(names);
       } catch {
         return null;
       }
@@ -85,19 +56,6 @@ function isConfidentVendorHit(hit, candidate) {
   return true;
 }
 
-function isVendorNameCandidate(candidate, learned, { isRootSegment = false } = {}) {
-  if (typeof candidate !== 'string') return false;
-  const s = candidate.trim();
-  if (!s) return false;
-  if (isConfidentVendorHit(vendorOf(s, learned), s)) return true;
-  if (isRootSegment && !s.includes('::') && !s.includes('/') && isConfidentVendorHit(vendorOf(`${s}::`, learned), `${s}::`)) {
-    return true;
-  }
-  if (isRootSegment && SDK_FOLDER_NAMES.has(s.toLowerCase())) return true;
-  if (SDK_FOLDER_PREFIX_RE.test(s)) return true;
-  return false;
-}
-
 function isVendorFolder(folderOrMatch, learned) {
   if (!folderOrMatch || typeof folderOrMatch !== 'object') return false;
   const label = typeof folderOrMatch.label === 'string' ? folderOrMatch.label.trim() : '';
@@ -106,32 +64,15 @@ function isVendorFolder(folderOrMatch, learned) {
   const segs = fullPath
     ? fullPath.split(/\/|::/).map((p) => p.trim()).filter(Boolean)
     : [];
-  const rootSeg = segs.length > 0 ? segs[0] : label;
+  const rootSeg = segs.length > 0
+    ? (segs[0] === 'ObjC' && segs.length > 1 ? segs[1] : segs[0])
+    : label;
+  if (!rootSeg) return false;
 
-  if (rootSeg && isVendorNameCandidate(rootSeg, learned, { isRootSegment: true })) {
-    return true;
-  }
-
-  const candidates = [];
-  if (label && label !== rootSeg) candidates.push(label);
-  if (fullPath && fullPath !== rootSeg && !candidates.includes(fullPath)) {
-    candidates.push(fullPath);
-  }
-  if (fullPath && fullPath.includes('/')) {
-    const nsPath = fullPath.split('/').filter(Boolean).join('::');
-    if (nsPath && nsPath !== rootSeg && !candidates.includes(nsPath)) {
-      candidates.push(nsPath);
-    }
-  }
-  for (let i = 1; i < segs.length; i++) {
-    const seg = segs[i];
-    if (seg && seg !== rootSeg && !candidates.includes(seg)) {
-      candidates.push(seg);
-    }
-  }
-
-  for (let i = 0; i < candidates.length; i++) {
-    if (isVendorNameCandidate(candidates[i], learned, { isRootSegment: false })) return true;
+  if (isConfidentVendorHit(vendorOf(rootSeg, learned), rootSeg)) return true;
+  if (!rootSeg.includes('::') && !rootSeg.includes('/')) {
+    const nsCandidate = `${rootSeg}::`;
+    if (isConfidentVendorHit(vendorOf(nsCandidate, learned), nsCandidate)) return true;
   }
   return false;
 }
@@ -619,7 +560,7 @@ export function showClassTree(app, opts = {}) {
   searchRow.append(searchInput, clearBtn, searchBtn);
 
   // Beginner-friendly filter toggles (default OFF unless passed via opts)
-  const filterBar = el('div', 'class-tree-filters');
+  const filterBar = el('div', 'class-tree-filter-row class-tree-filters');
   filterBar.setAttribute('role', 'group');
   filterBar.setAttribute('aria-label', pick('表示フィルタ', 'Display filters'));
   setStyles(filterBar, {

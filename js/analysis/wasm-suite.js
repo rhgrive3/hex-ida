@@ -1231,6 +1231,23 @@ export function runWasmStructuralAnalysis(opts = {}) {
     }
   }
 
+  if (normalizedFns.length > 0 && o.codeBytes instanceof Uint8Array && xrefTextVa != null) {
+    try {
+      const tiny = classifyTinyFunctions({
+        functions: normalizedFns,
+        codeBytes: o.codeBytes,
+        textVa: xrefTextVa,
+        arch: arch || 'arm64',
+      });
+      if (tiny && tiny.byAddress && tiny.byAddress.size > 0) {
+        out.tinyFunctions = tiny;
+      }
+    } catch (err) {
+      out.tinyFunctions = null;
+      if (typeof o.onError === 'function') o.onError('tinyFunctions', err);
+    }
+  }
+
   const hasTreeInputs = Boolean(
     (out.unifiedMetadata && out.unifiedMetadata.classes?.length > 0)
     || (out.cxxRtti && (out.cxxRtti.classes?.length > 0 || out.cxxRtti.byFunction?.size > 0))
@@ -1250,33 +1267,16 @@ export function runWasmStructuralAnalysis(opts = {}) {
         apisByFunc,
         callgraph: cgEdges,
         symbols: o.symbols ?? null,
+        tinyFunctions: out.tinyFunctions,
       });
       if (tree) {
-        out.virtualTree = tree;
+        out.virtualTree = out.tinyFunctions && !tree.tinyFunctions
+          ? { ...tree, tinyFunctions: out.tinyFunctions }
+          : tree;
       }
     } catch (err) {
       out.virtualTree = null;
       if (typeof o.onError === 'function') o.onError('virtualTree', err);
-    }
-  }
-
-  if (normalizedFns.length > 0 && o.codeBytes instanceof Uint8Array && xrefTextVa != null) {
-    try {
-      const tiny = classifyTinyFunctions({
-        functions: normalizedFns,
-        codeBytes: o.codeBytes,
-        textVa: xrefTextVa,
-        arch: arch || 'arm64',
-      });
-      if (tiny && tiny.byAddress && tiny.byAddress.size > 0) {
-        out.tinyFunctions = tiny;
-        if (out.virtualTree && !out.virtualTree.tinyFunctions) {
-          out.virtualTree.tinyFunctions = tiny;
-        }
-      }
-    } catch (err) {
-      out.tinyFunctions = null;
-      if (typeof o.onError === 'function') o.onError('tinyFunctions', err);
     }
   }
 
