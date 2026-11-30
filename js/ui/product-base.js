@@ -3468,8 +3468,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (notice) {
           // Sits inside the toolbar row (an ⓘ summary) so it costs no extra line.
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
-          const moreMenu = innerToolbar?.querySelector?.('.ui-view-menu');
-          if (moreMenu) moreMenu.before(notice);
+          const addrAnchor = innerToolbar?.querySelector?.('.ui-toolbar-addr') || innerToolbar?.querySelector?.('.ui-view-menu');
+          if (addrAnchor) addrAnchor.before(notice);
           else if (innerToolbar) innerToolbar.after(notice);
           else provenanceView.root.prepend(notice);
         }
