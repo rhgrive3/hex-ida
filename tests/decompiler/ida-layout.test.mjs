@@ -1034,3 +1034,243 @@ test('never reorders declarations whose initializer depends on another local var
   ].join('\n'));
   assert.equal(polishLayout(out, { elideBraces: true, alignComments: false }), null, 'second pass must be idempotent');
 });
+
+// ============================================================================
+// 7. Wave 5: Constant-init & adjacent short-init grouping (<= 80 chars),
+//    uninit <= 80 char wrapping, cast-safe goto folding, and strictly
+//    line-reducing non-leading first pure assignment folding
+// ============================================================================
+
+test('groups same-type simple constant-initialized decls (including non-zero constants & pointers) up to 4 per line / <= 80 chars', () => {
+  const input = [
+    rec(0, 'int f(int *a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned int v1 = 0;', { cmt: '// [sp+0x1C]' }),
+    rec(1, 'unsigned int v2 = 0;', { cmt: '// w9' }),
+    rec(1, 'unsigned int v3 = 10;', { cmt: '// w8' }),
+    rec(1, 'unsigned int v4 = 5;', { cmt: '// w8' }),
+    rec(1, 'unsigned int v5 = 99;', { cmt: '// w10' }),
+    rec(1, 'unsigned int v6 = 0xFFFFFFFF;', { cmt: '// UINT32_MAX' }),
+    rec(1, '_DWORD *p1 = 0;', { cmt: '// [sp+0x10]' }),
+    rec(1, '_DWORD *p2 = NULL;', { cmt: '// x1' }),
+    blankRec(),
+    rec(1, 'return (p1 == a1) + (p2 == a1) + v1 + v2 + v3 + v4 + v5 + v6;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int *a1)',
+    '{',
+    '    _DWORD *p1 = 0, *p2 = NULL; // [sp+0x10], x1',
+    '    unsigned int v1 = 0, v2 = 0, v3 = 10, v4 = 5; // [sp+0x1C], w9, w8',
+    '    unsigned int v5 = 99; // w10',
+    '    unsigned int v6 = 0xFFFFFFFF; // UINT32_MAX',
+    '',
+    '    return (p1 == a1) + (p2 == a1) + v1 + v2 + v3 + v4 + v5 + v6;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('wraps grouped uninitialized declarations cleanly at <= 80 chars up to 6 per line', () => {
+  const input = [
+    rec(0, 'unsigned __int64 f(void)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned __int64 counter_alpha_one;'),
+    rec(1, 'unsigned __int64 counter_beta_two;'),
+    rec(1, 'unsigned __int64 counter_gamma_three;'),
+    rec(1, 'unsigned __int64 counter_delta_four;'),
+    blankRec(),
+    rec(1, 'counter_alpha_one = 1;'),
+    rec(1, 'counter_beta_two = 2;'),
+    rec(1, 'counter_gamma_three = 3;'),
+    rec(1, 'counter_delta_four = 4;'),
+    rec(1, 'return counter_alpha_one + counter_beta_two + counter_gamma_three + counter_delta_four;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  const lines = render(out).split('\n');
+  const declLines = lines.slice(2, 4);
+  assert.deepEqual(declLines, [
+    '    unsigned __int64 counter_alpha_one, counter_beta_two, counter_gamma_three;',
+    '    unsigned __int64 counter_delta_four;',
+  ]);
+  for (const l of declLines) {
+    assert.ok(l.trim().length <= 80, `expected <= 80 chars, got ${l.trim().length}: ${l.trim()}`);
+  }
+  assert.equal(polishLayout(out, { elideBraces: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('groups adjacent non-dependent short initialized scalar/pointer decls while keeping dependent initializers separate', () => {
+  const input = [
+    rec(0, 'int f(int *a, int *b, int *c, int x)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, '_DWORD *v4 = (_DWORD *)a;', { cmt: '// x0' }),
+    rec(1, '_DWORD *v5 = (_DWORD *)b;', { cmt: '// x1' }),
+    rec(1, '_DWORD *v6 = (_DWORD *)c;', { cmt: '// x2' }),
+    rec(1, 'int d1 = x + 1;', { cmt: '// w3' }),
+    rec(1, 'int d2 = d1 * 2;', { cmt: '// w4' }),
+    blankRec(),
+    rec(1, 'return *v4 + *v5 + *v6 + d2;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int *a, int *b, int *c, int x)',
+    '{',
+    '    _DWORD *v4 = (_DWORD *)a, *v5 = (_DWORD *)b, *v6 = (_DWORD *)c; // x0, x1, x2',
+    '    int d1 = x + 1; // w3',
+    '    int d2 = d1 * 2; // w4',
+    '',
+    '    return *v4 + *v5 + *v6 + d2;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('in goto/label functions, folds pointer-cast and already-initialized local assignments while still rejecting dereferences', () => {
+  const input = [
+    rec(0, 'int f(int *dst, int n)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, '_DWORD *v3;', { cmt: '// [sp+0x18]' }),
+    rec(1, 'int v1;', { cmt: '// [sp+0xC]' }),
+    rec(1, 'unsigned int v23 = n;', { cmt: '// w2' }),
+    blankRec(),
+    rec(1, 'v3 = (_DWORD *)dst;'),
+    rec(1, 'v1 = v23;'),
+    rec(1, 'if ( v1 <= 0 )'),
+    rec(2, 'goto done;'),
+    rec(1, 'done:'),
+    rec(1, 'return *v3 + v1;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int *dst, int n)',
+    '{',
+    '    unsigned int v23 = n; // w2',
+    '    _DWORD *v3 = (_DWORD *)dst; // [sp+0x18]',
+    '    int v1 = v23; // [sp+0xC]',
+    '',
+    '    if ( v1 <= 0 )',
+    '        goto done;',
+    '    done:',
+    '    return *v3 + v1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+
+  // Dereference with cast (`*(_DWORD *)dst`) must STILL NOT fold in a goto function
+  const derefCast = [
+    rec(0, 'int g(int *dst)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'v1 = *(_DWORD *)dst;'),
+    rec(1, 'if ( v1 <= 0 )'),
+    rec(2, 'goto done;'),
+    rec(1, 'done:'),
+    rec(1, 'return v1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(derefCast, { foldDeclInit: true }), null, 'cast-deref must not fold in goto function');
+});
+
+test('folds non-leading first top-level pure assignment only when it strictly reduces line count and preserves safety', () => {
+  // 1. Solo uninitialized scalar -> folding strictly saves 1 line
+  const soloInput = [
+    rec(0, 'int f(int target)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;', { cmt: '// [sp+0x8]' }),
+    rec(1, 'unsigned int stack_buf[8] = {0};', { cmt: '// [sp+0x10]' }),
+    blankRec(),
+    rec(1, 'stack_buf[6] = target;'),
+    rec(1, 'v1 = 0;'),
+    rec(1, 'return v1 + (int)stack_buf[6];'),
+    rec(0, '}'),
+  ];
+  const soloOut = polishLayout(soloInput, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(soloOut);
+  assert.equal(render(soloOut), [
+    'int f(int target)',
+    '{',
+    '    int v1 = 0; // [sp+0x8]',
+    '    unsigned int stack_buf[8] = {0}; // [sp+0x10]',
+    '',
+    '    stack_buf[6] = target;',
+    '    return v1 + (int)stack_buf[6];',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(soloOut, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+
+  // 2. Grouped uninitialized scalars with no existing const-init bucket -> net delta is 0, must NOT fold
+  const noWinInput = [
+    rec(0, 'int f(int target)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1, v2;'),
+    rec(1, 'unsigned int stack_buf[4] = {0};'),
+    blankRec(),
+    rec(1, 'stack_buf[0] = target;'),
+    rec(1, 'v1 = 0;'),
+    rec(1, 'v2 = stack_buf[0];'),
+    rec(1, 'return v1 + v2;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(noWinInput, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'must not fold when net line count does not strictly decrease');
+
+  // 3. Safety: must NOT fold across modification of RHS dependency or across control flow
+  const modifiedDep = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'a1 = a1 + 1;'),
+    rec(1, 'v1 = a1;'),
+    rec(1, 'return v1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(modifiedDep, { elideBraces: true, alignComments: false }), null, 'must not fold when RHS param was modified earlier');
+
+  const afterBranch = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'if ( a1 < 0 )'),
+    rec(2, 'return -1;'),
+    rec(1, 'v1 = 0;'),
+    rec(1, 'return v1 + a1;'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(afterBranch, { elideBraces: true, alignComments: false }), null, 'must not fold past control flow');
+});
+
+test('omits blank line after { when all declarations are removed and keeps zero double blank lines', () => {
+  const input = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int dead1;'),
+    rec(1, 'int dead2 = 0;'),
+    blankRec(),
+    blankRec(),
+    rec(1, 'return a1 + 1;'),
+    rec(0, '}'),
+  ];
+  const out = polishLayout(input, { elideBraces: true });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int a1)',
+    '{',
+    '    return a1 + 1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true }), null, 'second pass must be idempotent');
+});

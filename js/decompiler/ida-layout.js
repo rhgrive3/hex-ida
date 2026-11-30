@@ -61,13 +61,16 @@ const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORD_RE = /[0-9A-Za-z_]+/g;
 const DECL_TOKEN_RE = /struct\s+[A-Za-z_][A-Za-z0-9_]*|union\s+[A-Za-z_][A-Za-z0-9_]*|enum\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|\*+|[^A-Za-z0-9_\s*]+/g;
 const PURE_LITERAL_RE = /^(?:[+-]?\s*(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)(?:[uUlLfF]{0,3})?|NULL|nullptr|true|false)$/;
-const ZERO_LITERAL_RE = /^(?:0(?:\.0+)?(?:[uUlLfF]{0,3})?|0[xX]0+(?:[uUlL]{0,3})?|NULL|nullptr)$/;
-const ZERO_INIT_MAX_LINE_LEN = 72;
+const DECL_MAX_LINE_LEN = 80;
 const SIMPLE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*);\s*$/;
+const LHS_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/;
 const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]])&\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 const GOTO_RE = /\bgoto\b/;
 const CALL_RE = /[A-Za-z_][A-Za-z0-9_]*\s*\(/;
+const CAST_PREFIX_RE = /\(\s*(?:(?:const|volatile|unsigned|signed|short|long|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)?\s*\)/g;
 const SIDE_EFFECT_OR_DEREF_RE = /\+\+|--|->|\[|\*/;
+const MUTATING_OP_RE = /\+\+|--/;
+const CONTROL_FLOW_START_RE = /^(?:if|else|for|while|do|switch|case|default|goto|return|break|continue)\b/;
 const REG_CMT_RE = /^\/\/\s*(?:[wxqsdhbv]\d+|sp|lr|fp|pc|xzr|wzr)(?:\s*,\s*(?:[wxqsdhbv]\d+|sp|lr|fp|pc|xzr|wzr))*$/i;
 const STACK_CMT_RE = /^\/\/\s*\[sp(?:[+-]0x[0-9a-f]+|[+-]\d+)?\](?:\s*,\s*\[sp(?:[+-]0x[0-9a-f]+|[+-]\d+)?\])*$/i;
 const FLOAT_TYPE_RE = /\b(?:float|double)\b/;
@@ -362,7 +365,7 @@ function isSimpleGroupableDecl(declInfo) {
   return true;
 }
 
-function isSimpleZeroInitDecl(rec, declInfo) {
+function isSimpleConstInitDecl(rec, declInfo) {
   if (!declInfo || declInfo.isProtected || declInfo.isOpaque || !declInfo.hasInit) return false;
   if (!declInfo.declarators.length) return false;
   if (rec && rec.lits && rec.lits.length > 0) return false;
@@ -370,7 +373,7 @@ function isSimpleZeroInitDecl(rec, declInfo) {
   for (const d of declInfo.declarators) {
     if (d.arraySuffix || d.init === null) return false;
     if (d.stars !== firstStars) return false;
-    if (!ZERO_LITERAL_RE.test(d.init.trim())) return false;
+    if (!isPureLiteralInit(d.init)) return false;
   }
   return true;
 }
@@ -386,6 +389,7 @@ function isSimpleShortInitDecl(rec, declInfo) {
     if (d.stars !== firstStars) return false;
     if (d.init.length > 24) return false;
     if (/[?{}]/.test(d.init)) return false;
+    if (MUTATING_OP_RE.test(d.init)) return false;
     if (CALL_RE.test(d.init) || /\(\*[^)]*\)\s*\(/.test(d.init)) return false;
   }
   return true;
@@ -457,7 +461,9 @@ export function polishLayout(recs, options = {}) {
   const doSortDecls = options?.sortDecls !== undefined
     ? Boolean(options.sortDecls)
     : Boolean(options?.elideBraces);
-  const doGroupInitDecls = Boolean(options?.groupInitDecls);
+  const doGroupInitDecls = options?.groupInitDecls !== undefined
+    ? Boolean(options.groupInitDecls)
+    : Boolean(options?.elideBraces);
 
   let body = cloned.slice(openIdx + 1, closeIdx);
 
@@ -475,7 +481,7 @@ export function polishLayout(recs, options = {}) {
   //     BEFORE grouping (and supporting splitting from pre-grouped multi-declarator
   //     lines) so folding and uninitialized grouping minimize total lines cleanly.
   if (doFoldDeclInit && topDecls.length && execBody.length) {
-    ({ topDecls, execBody } = foldLeadingDeclInits(topDecls, execBody, bodyIndent, cloned[sigIdx]));
+    ({ topDecls, execBody } = foldLeadingDeclInits(topDecls, execBody, bodyIndent, cloned[sigIdx], maxVarsPerLine));
   }
 
   // 4. Safely group homogeneous declarations (same type, pointer depth, and
@@ -702,17 +708,20 @@ function extractParamNames(sigRec) {
   return params;
 }
 
-function isPureConstOrParamExpr(rhs, paramNames) {
+function isPureConstOrParamExpr(rhs, allowedIdents, forbiddenIdents = null) {
   if (PURE_LITERAL_RE.test(rhs)) return true;
-  if (CALL_RE.test(rhs) || SIDE_EFFECT_OR_DEREF_RE.test(rhs)) return false;
+  if (CALL_RE.test(rhs)) return false;
+  const stripped = rhs.replace(CAST_PREFIX_RE, ' ');
+  if (SIDE_EFFECT_OR_DEREF_RE.test(stripped)) return false;
   if (splitTop(rhs, '=').length > 1) return false;
   WORD_RE.lastIndex = 0;
   let m;
-  while ((m = WORD_RE.exec(rhs)) !== null) {
+  while ((m = WORD_RE.exec(stripped)) !== null) {
     const tok = m[0];
     if (tok.charCodeAt(0) < 65) continue;
+    if (forbiddenIdents && forbiddenIdents.has(tok)) return false;
     if (
-      !paramNames.has(tok) &&
+      !allowedIdents.has(tok) &&
       !KNOWN_TYPES.has(tok) &&
       !TYPE_SPEC_MODIFIERS.has(tok) &&
       tok !== 'NULL' && tok !== 'nullptr' && tok !== 'true' && tok !== 'false'
@@ -723,7 +732,32 @@ function isPureConstOrParamExpr(rhs, paramNames) {
   return true;
 }
 
-function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
+function uninitBucketKey(info, cmt) {
+  const cmtNorm = (cmt || '').trim();
+  const cmtClass = (!cmtNorm || isRegComment(cmtNorm))
+    ? '__reg__'
+    : (isStackComment(cmtNorm) ? '__stack__' : cmtNorm);
+  const stars = info.declarators.length ? info.declarators[0].stars : '';
+  return `${info.baseType}\0${stars}\0${cmtClass}`;
+}
+
+function constInitBucketKey(baseType, stars, cmt) {
+  const cmtNorm = (cmt || '').trim();
+  const cmtClass = isAutoLocComment(cmtNorm) ? '__auto__' : cmtNorm;
+  return `${baseType}\0${stars}\0${cmtClass}`;
+}
+
+function resolveFoldedComment(entry, assignRec) {
+  const rawDeclCmt = entry.rec.cmt.trim();
+  const declCmt = entry.isMulti && rawDeclCmt.includes(',') ? '' : rawDeclCmt;
+  const assignCmt = assignRec.cmt.trim();
+  if (!declCmt) return assignCmt;
+  if (!assignCmt || declCmt === assignCmt) return declCmt;
+  if (isAutoLocComment(declCmt)) return assignCmt;
+  return null;
+}
+
+function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPerLine = 4) {
   // Detect any goto or label in the executable body
   let hasGotoOrLabel = false;
   const addrTaken = new Set();
@@ -750,12 +784,13 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
     scanAddrOf(c);
   }
 
-  const paramNames = hasGotoOrLabel ? extractParamNames(sigRec) : null;
+  const paramNames = extractParamNames(sigRec);
 
-  // Analyze topDecls: track all uninitialized locals, identifiers referenced in
-  // existing initializers, and foldable uninitialized scalar/pointer candidates
-  // (including declarators inside pre-grouped multi-declarator lines).
+  // Analyze topDecls: track all uninitialized locals, already-initialized
+  // non-address-taken locals, identifiers referenced in existing initializers,
+  // and foldable uninitialized scalar/pointer candidates.
   const uninitLocals = new Set();
+  const initLocals = new Set();
   const declInitUsed = new Set();
   const foldableByName = new Map();
 
@@ -780,6 +815,9 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
 
     for (const d of info.declarators) {
       if (d.init !== null) {
+        if (!d.arraySuffix && !info.isProtected && !addrTaken.has(d.name)) {
+          initLocals.add(d.name);
+        }
         WORD_RE.lastIndex = 0;
         let m;
         while ((m = WORD_RE.exec(d.init)) !== null) {
@@ -812,7 +850,9 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
 
   if (!foldableByName.size) return { topDecls, execBody };
 
-  // Scan strictly contiguous leading simple assignments at top level of execBody
+  const pureAllowed = new Set([...paramNames, ...initLocals]);
+
+  // Phase A: Scan strictly contiguous leading simple assignments at top level
   const foldedNamesByIdx = new Map();
   const foldedDecls = [];
   let consumedExecEnd = 0;
@@ -852,25 +892,11 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
     }
     if (dependsOnUninit) break;
 
-    // If the function contains goto/labels, restrict to pure const/param expressions
-    if (hasGotoOrLabel && !isPureConstOrParamExpr(rhs, paramNames)) break;
+    // If the function contains goto/labels, restrict to pure const/param/init-local expressions
+    if (hasGotoOrLabel && !isPureConstOrParamExpr(rhs, pureAllowed, addrTaken)) break;
 
-    // Preserve trailing comments without losing semantic value comments:
-    // if declCmt is a simple auto register/stack comment and assignCmt is a
-    // semantic comment (e.g. `// UINT32_MAX` or `// "r"`), keep assignCmt.
-    const rawDeclCmt = entry.rec.cmt.trim();
-    const declCmt = entry.isMulti && rawDeclCmt.includes(',') ? '' : rawDeclCmt;
-    const assignCmt = r.cmt.trim();
-    let mergedCmt;
-    if (!declCmt) {
-      mergedCmt = assignCmt;
-    } else if (!assignCmt || declCmt === assignCmt) {
-      mergedCmt = declCmt;
-    } else if (isAutoLocComment(declCmt)) {
-      mergedCmt = assignCmt;
-    } else {
-      break;
-    }
+    const mergedCmt = resolveFoldedComment(entry, r);
+    if (mergedCmt === null) break;
 
     let nameSet = foldedNamesByIdx.get(entry.idx);
     if (!nameSet) {
@@ -888,7 +914,147 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
 
     uninitLocals.delete(lhs);
     foldableByName.delete(lhs);
+    pureAllowed.add(lhs);
     consumedExecEnd = i + 1;
+  }
+
+  // Phase B: Safely fold first top-level pure assignments in the remaining
+  // straight-line prefix (before any control flow, label, or branch) when
+  // folding strictly reduces total line count.
+  const removedExecIndices = new Set();
+  if (foldableByName.size > 0 && consumedExecEnd < execBody.length) {
+    // Compute remaining uninitialized and constant-initialized bucket sizes
+    const uninitBucketCount = new Map();
+    const constInitBucketCount = new Map();
+    const maxConstPerLine = Math.min(4, maxVarsPerLine);
+
+    for (let idx = 0; idx < topDecls.length; idx++) {
+      const r = topDecls[idx];
+      if (r.blank) continue;
+      const info = parseLocalDecl(r);
+      if (!info) continue;
+      const removedHere = foldedNamesByIdx.get(idx);
+      if (isSimpleGroupableDecl(info)) {
+        const remaining = removedHere
+          ? info.declarators.filter((d) => !removedHere.has(d.name)).length
+          : info.declarators.length;
+        if (remaining > 0) {
+          const uKey = uninitBucketKey(info, r.cmt);
+          uninitBucketCount.set(uKey, (uninitBucketCount.get(uKey) || 0) + remaining);
+        }
+      } else if (isSimpleConstInitDecl(r, info)) {
+        const cKey = constInitBucketKey(info.baseType, info.declarators[0].stars, r.cmt);
+        constInitBucketCount.set(cKey, (constInitBucketCount.get(cKey) || 0) + info.declarators.length);
+      }
+    }
+    for (const fd of foldedDecls) {
+      const finfo = parseLocalDecl(fd);
+      if (finfo && isSimpleConstInitDecl(fd, finfo)) {
+        const cKey = constInitBucketKey(finfo.baseType, finfo.declarators[0].stars, fd.cmt);
+        constInitBucketCount.set(cKey, (constInitBucketCount.get(cKey) || 0) + finfo.declarators.length);
+      }
+    }
+
+    const usedInPrefix = new Set();
+    const modifiedInPrefix = new Set();
+
+    for (let i = consumedExecEnd; i < execBody.length; i++) {
+      const r = execBody[i];
+      if (r.blank) continue;
+      if (r.indent !== bodyIndent) break;
+
+      const c = r.code.trim();
+      if (!c || c.includes('{') || c.includes('}')) break;
+      if (CONTROL_FLOW_START_RE.test(c) || (c.endsWith(':') && LABEL_RE.test(c))) break;
+
+      const am = SIMPLE_ASSIGN_RE.exec(c);
+      let foldedThis = false;
+      if (am) {
+        const lhs = am[1];
+        const rhs = am[2].trim();
+        const entry = foldableByName.get(lhs);
+        if (
+          entry &&
+          !usedInPrefix.has(lhs) &&
+          rhs &&
+          !/[;{}]/.test(rhs) &&
+          splitTop(rhs, ',').length === 1 &&
+          !CALL_RE.test(rhs) &&
+          !/\(\*[^)]*\)\s*\(/.test(rhs)
+        ) {
+          let dependsOnUninit = false;
+          WORD_RE.lastIndex = 0;
+          let wm;
+          while ((wm = WORD_RE.exec(rhs)) !== null) {
+            if (wm[0].charCodeAt(0) >= 65 && uninitLocals.has(wm[0])) {
+              dependsOnUninit = true;
+              break;
+            }
+          }
+
+          const isConstRhs = isPureLiteralInit(rhs) && r.lits.length === 0;
+          const isPureInvariant = !dependsOnUninit && (
+            isConstRhs ||
+            (r.lits.length === 0 && isPureConstOrParamExpr(rhs, pureAllowed, new Set([...addrTaken, ...modifiedInPrefix])))
+          );
+
+          if (isPureInvariant) {
+            const mergedCmt = resolveFoldedComment(entry, r);
+            if (mergedCmt !== null) {
+              const uKey = uninitBucketKey(entry.info, entry.rec.cmt);
+              const uk = uninitBucketCount.get(uKey) || 1;
+              const deltaUninit = (uk % maxVarsPerLine === 1) ? -1 : 0;
+              const cKey = isConstRhs ? constInitBucketKey(entry.info.baseType, entry.decl.stars, mergedCmt) : null;
+              const ck = cKey ? (constInitBucketCount.get(cKey) || 0) : 0;
+              const deltaInit = (cKey && ck > 0 && (ck % maxConstPerLine) !== 0) ? 0 : 1;
+              const netDelta = -1 + deltaUninit + deltaInit;
+
+              if (netDelta < 0) {
+                let nameSet = foldedNamesByIdx.get(entry.idx);
+                if (!nameSet) {
+                  nameSet = new Set();
+                  foldedNamesByIdx.set(entry.idx, nameSet);
+                }
+                nameSet.add(lhs);
+                foldedDecls.push({
+                  ...entry.rec,
+                  code: formatDecl(entry.info.baseType, [{ ...entry.decl, init: rhs }]),
+                  lits: [...r.lits],
+                  cmt: mergedCmt,
+                  kind: entry.rec.kind ?? 'decl',
+                });
+                uninitLocals.delete(lhs);
+                foldableByName.delete(lhs);
+                pureAllowed.add(lhs);
+                uninitBucketCount.set(uKey, Math.max(0, uk - 1));
+                if (cKey) constInitBucketCount.set(cKey, ck + 1);
+                removedExecIndices.add(i);
+                foldedThis = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (!foldedThis) {
+        // Record all identifiers referenced in this intervening statement
+        WORD_RE.lastIndex = 0;
+        let wm;
+        while ((wm = WORD_RE.exec(c)) !== null) {
+          if (wm[0].charCodeAt(0) >= 65) usedInPrefix.add(wm[0]);
+        }
+        // Record any modified identifier (LHS of assignment or ++/--)
+        const lm = LHS_ASSIGN_RE.exec(c);
+        if (lm) modifiedInPrefix.add(lm[1]);
+        if (MUTATING_OP_RE.test(c)) {
+          const mutRe = /(?:\+\+|--)[\s(]*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)[\s)]*(?:\+\+|--)/g;
+          let mm;
+          while ((mm = mutRe.exec(c)) !== null) {
+            modifiedInPrefix.add(mm[1] || mm[2]);
+          }
+        }
+      }
+    }
   }
 
   if (!foldedDecls.length) return { topDecls, execBody };
@@ -910,7 +1076,10 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
     }
   }
   newTopDecls.push(...foldedDecls);
-  const newExecBody = execBody.slice(consumedExecEnd);
+  const newExecBody = [];
+  for (let i = consumedExecEnd; i < execBody.length; i++) {
+    if (!removedExecIndices.has(i)) newExecBody.push(execBody[i]);
+  }
   return { topDecls: newTopDecls, execBody: newExecBody };
 }
 
@@ -931,17 +1100,19 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
     const r = topDecls[i];
     const info = parseLocalDecl(r);
     const isUninit = isSimpleGroupableDecl(info);
-    const isZeroInit = !isUninit && isSimpleZeroInitDecl(r, info);
-    if (!isUninit && !isZeroInit) {
+    const isConstInit = !isUninit && isSimpleConstInitDecl(r, info);
+    if (!isUninit && !isConstInit) {
       slots.push({ type: 'single', rec: r, info });
       continue;
     }
     const stars = info.declarators[0].stars;
     const cmtNorm = r.cmt.trim();
-    const cmtClass = (!cmtNorm || isRegComment(cmtNorm))
-      ? '__reg__'
-      : (isStackComment(cmtNorm) ? '__stack__' : cmtNorm);
-    const kindTag = isZeroInit ? 'zero' : 'uninit';
+    const cmtClass = isConstInit
+      ? (isAutoLocComment(cmtNorm) ? '__auto__' : cmtNorm)
+      : ((!cmtNorm || isRegComment(cmtNorm))
+        ? '__reg__'
+        : (isStackComment(cmtNorm) ? '__stack__' : cmtNorm));
+    const kindTag = isConstInit ? 'const' : 'uninit';
     const key = `${kindTag}\0${info.baseType}\0${stars}\0${cmtClass}`;
     let bucket = buckets.get(key);
     if (!bucket) {
@@ -949,7 +1120,7 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
         baseType: info.baseType,
         stars,
         cmtClass,
-        isZeroInit,
+        isConstInit,
         templateRec: r,
         entries: [],
       };
@@ -964,7 +1135,7 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
   const out = [];
   const emitBucketChunk = (baseType, cmtClass, templateRec, chunk) => {
     const decls = chunk.map((e) => e.decl);
-    const cmt = (cmtClass === '__reg__' || cmtClass === '__stack__')
+    const cmt = (cmtClass === '__reg__' || cmtClass === '__stack__' || cmtClass === '__auto__')
       ? mergeAutoComments(chunk.map((e) => e.cmt))
       : cmtClass;
     out.push({
@@ -979,61 +1150,71 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
       out.push(slot.rec);
       continue;
     }
-    const { baseType, cmtClass, isZeroInit, templateRec, entries } = slot.bucket;
-    if (!isZeroInit) {
-      for (let i = 0; i < entries.length; i += maxVarsPerLine) {
-        emitBucketChunk(baseType, cmtClass, templateRec, entries.slice(i, i + maxVarsPerLine));
-      }
-    } else {
-      const maxZeroPerLine = Math.min(4, maxVarsPerLine);
-      let chunk = [];
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i];
-        if (chunk.length > 0) {
-          const candCode = formatDecl(baseType, [...chunk.map((e) => e.decl), entry.decl]);
-          if (chunk.length >= maxZeroPerLine || candCode.length > ZERO_INIT_MAX_LINE_LEN) {
-            emitBucketChunk(baseType, cmtClass, templateRec, chunk);
-            chunk = [];
-          }
-        }
-        chunk.push(entry);
-      }
+    const { baseType, cmtClass, isConstInit, templateRec, entries } = slot.bucket;
+    const maxPerLine = isConstInit ? Math.min(4, maxVarsPerLine) : maxVarsPerLine;
+    let chunk = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
       if (chunk.length > 0) {
-        emitBucketChunk(baseType, cmtClass, templateRec, chunk);
+        const candCode = formatDecl(baseType, [...chunk.map((e) => e.decl), entry.decl]);
+        if (chunk.length >= maxPerLine || candCode.length > DECL_MAX_LINE_LEN) {
+          emitBucketChunk(baseType, cmtClass, templateRec, chunk);
+          chunk = [];
+        }
       }
+      chunk.push(entry);
+    }
+    if (chunk.length > 0) {
+      emitBucketChunk(baseType, cmtClass, templateRec, chunk);
     }
   }
 
   if (!doGroupInit || out.length < 2) return out;
 
-  // Optionally merge strictly adjacent short initialized scalar declarations
-  // of the exact same (baseType, stars) without changing evaluation order.
+  // Merge strictly adjacent short non-dependent initialized scalar/pointer
+  // declarations of the exact same (baseType, stars) without changing order.
   const maxInitPerLine = Math.min(4, maxVarsPerLine);
   const merged = [];
   let idx = 0;
   while (idx < out.length) {
     const r = out[idx];
     const info = parseLocalDecl(r);
-    if (!isSimpleShortInitDecl(r, info)) {
+    if (!isSimpleShortInitDecl(r, info) || isSimpleConstInitDecl(r, info)) {
       merged.push(r);
       idx++;
       continue;
     }
     const stars = info.declarators[0].stars;
     const runDecls = [...info.declarators];
+    const runNames = new Set(runDecls.map((d) => d.name));
     const runCmts = [r.cmt.trim()];
     let curCode = formatDecl(info.baseType, runDecls);
     let j = idx + 1;
     while (j < out.length && runDecls.length < maxInitPerLine) {
       const nr = out[j];
       const ninfo = parseLocalDecl(nr);
-      if (!isSimpleShortInitDecl(nr, ninfo)) break;
+      if (!isSimpleShortInitDecl(nr, ninfo) || isSimpleConstInitDecl(nr, ninfo)) break;
       if (ninfo.baseType !== info.baseType || ninfo.declarators[0].stars !== stars) break;
       if (runDecls.length + ninfo.declarators.length > maxInitPerLine) break;
+      // Never merge dependent initializers onto the same line
+      let hasDep = false;
+      for (const nd of ninfo.declarators) {
+        if (nd.init) {
+          for (const prevName of runNames) {
+            if (codeContainsIdent(nd.init, prevName)) {
+              hasDep = true;
+              break;
+            }
+          }
+        }
+        if (hasDep) break;
+      }
+      if (hasDep) break;
       const candDecls = [...runDecls, ...ninfo.declarators];
       const candCode = formatDecl(info.baseType, candDecls);
-      if (candCode.length > 76) break;
+      if (candCode.length > DECL_MAX_LINE_LEN) break;
       runDecls.push(...ninfo.declarators);
+      for (const nd of ninfo.declarators) runNames.add(nd.name);
       runCmts.push(nr.cmt.trim());
       curCode = candCode;
       j++;
@@ -1068,8 +1249,8 @@ function sortDeclBlock(decls) {
     const isZeroArray = p.info.hasInit &&
       p.info.declarators.length > 0 &&
       p.info.declarators.every((d) => d.arraySuffix && (d.init === '{0}' || d.init === '{ 0 }'));
-    const isZeroScalar = isSimpleZeroInitDecl(p.rec, p.info);
-    if (!p.info.hasInit || isZeroScalar || isZeroArray) {
+    const isConstScalar = isSimpleConstInitDecl(p.rec, p.info);
+    if (!p.info.hasInit || isConstScalar || isZeroArray) {
       const cat = declCategory(p.info);
       const width = (cat === 1 || cat === 2) ? scalarWidthRank(p.info.baseType) : 0;
       sortable.push({
