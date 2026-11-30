@@ -1485,3 +1485,99 @@ test('W6-L4: folds v = A; if (c) { v = B; } into ternary/&& and guards self-refe
   ]);
   assert.equal(structureLoops(selfRef), null);
 });
+
+test('W7-L4: folds O0 local_sp while(1) with self-loop dead __hex_nzcv into for loop and guards raw-reg init', () => {
+  // Positive: O0 local_sp_10 loop whose body has raw regs and no inner __hex_nzcv write
+  const o0Loop = recsFrom([
+    '    uint32_t __hex_nzcv = 0;',
+    '    uint32_t local_sp_10 = 0;',
+    '    uint32_t local_sp_14 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    local_sp_10 = (uint32_t)0ULL;',
+    '    while (1) {',
+    '        x8 = local_sp_10;',
+    '        x9 = local_sp_14;',
+    '        { uint32_t __ca = (uint32_t)x8, __cb = (uint32_t)x9; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) ? 4u : 0u) | ((__ca >= __cb) ? 2u : 0u) | ((((__ca ^ __cb) & (__ca ^ __cr)) >> 31) & 1u); x8 = __cr; }',
+    '        if ((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) {',
+    '            break;',
+    '        }',
+    '        x8 = local_sp_10;',
+    '        work(x8);',
+    '        x8 = local_sp_10;',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        local_sp_10 = (uint32_t)x8;',
+    '    }',
+    '    return 0;',
+  ]);
+  const out = structureLoops(o0Loop);
+  assert.ok(out, 'expected O0 local_sp while(1) to fold into for loop');
+  const txt = formatRecs(out);
+  assert.match(txt, /for \(local_sp_10 = \(uint32_t\)0ULL; \(int32_t\)local_sp_10 < \(int32_t\)local_sp_14; \+\+local_sp_10\) \{/);
+  assert.doesNotMatch(txt, /while \(1\)/);
+
+  // Guard: non-constant scratch-reg init `local_sp_10 = (uint32_t)x0;` must NOT be hoisted into `for` header
+  const regInit = recsFrom([
+    '    uint32_t local_sp_10 = 0;',
+    '    uint64 x0 = a1;',
+    '    uint64 x8 = 0;',
+    '    local_sp_10 = (uint32_t)x0;',
+    '    while ((int32_t)local_sp_10 < 10) {',
+    '        x8 = local_sp_10;',
+    '        work(x8);',
+    '        x8 = local_sp_10;',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        local_sp_10 = (uint32_t)x8;',
+    '    }',
+    '    return 0;',
+  ]);
+  const outReg = structureLoops(regInit);
+  assert.ok(outReg, 'expected step to still fold into for (; cond; ++local_sp_10)');
+  const txtReg = formatRecs(outReg);
+  assert.match(txtReg, /local_sp_10 = \(uint32_t\)x0;\n    for \(; \(int32_t\)local_sp_10 < 10; \+\+local_sp_10\)/);
+});
+
+test('W7-L4: merges consecutive O0 2-line return guards and preserves live loaded register', () => {
+  // Positive: two consecutive O0 2-line return guards with dead x0
+  const guards = recsFrom([
+    '    uint32_t local_sp_f = 0;',
+    '    uint64 x0 = 0;',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 <= 64) {',
+    '        x0 = local_sp_f;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 > 90) {',
+    '        x0 = local_sp_f;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x0 = local_sp_f;',
+    '    return (int32_t)x0;',
+  ]);
+  const out = structureLoops(guards);
+  assert.ok(out, 'expected consecutive O0 2-line return guards to merge');
+  const txt = formatRecs(out);
+  assert.match(txt, /if \(\(uint32_t\)local_sp_f <= 64 \|\| \(uint32_t\)local_sp_f > 90\) \{/);
+
+  // Negative: x0 is live after second `if` -> must NOT drop `x0 = local_sp_f;`
+  const liveReg = recsFrom([
+    '    uint32_t local_sp_f = 0;',
+    '    uint64 x0 = 0;',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 <= 64) {',
+    '        x0 = 1;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 > 90) {',
+    '        x0 = 1;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    return (int32_t)x0;',
+  ]);
+  const outLive = structureLoops(liveReg);
+  if (outLive) {
+    assert.doesNotMatch(formatRecs(outLive), /local_sp_f <= 64 \|\|/);
+  }
+});

@@ -57,7 +57,7 @@ const CALL_STMT_RE = /^(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\([^;()]*\)\s*)*)?([
 const CONST_SIZE_RE = new RegExp(String.raw`^${LIT}$`);
 const LEADING_CAST_RE = /^\(\s*(?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\**\s*\)\s*/;
 
-const VOID_MEM_FNS = new Set(['memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'bcopy']);
+const VOID_MEM_FNS = new Set(['memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'bcopy', 'setsockopt', 'getsockopt']);
 const BYTE_ORIENTED_FNS = new Set([
   ...VOID_MEM_FNS, 'memchr',
   'strncpy', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr',
@@ -1203,6 +1203,165 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
     return baseOff ? `${scaled} + ${baseOff}` : scaled;
   };
 
+  const stripOuterParens = (s) => {
+    let t = s.trim();
+    while (t.startsWith('(') && t.endsWith(')')) {
+      let depth = 0;
+      let wraps = true;
+      for (let i = 0; i < t.length - 1; i++) {
+        if (t[i] === '(') depth++;
+        else if (t[i] === ')') {
+          depth--;
+          if (depth === 0) { wraps = false; break; }
+        }
+      }
+      if (!wraps) break;
+      t = t.slice(1, -1).trim();
+    }
+    return t;
+  };
+  const splitTopPlus = (expr) => {
+    const terms = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < expr.length; i++) {
+      const ch = expr[i];
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') {
+        if (depth === 0) return null;
+        depth--;
+      } else if (ch === '+' && depth === 0) {
+        const part = expr.slice(start, i).trim();
+        if (!part) return null;
+        terms.push(part);
+        start = i + 1;
+      }
+    }
+    if (depth !== 0) return null;
+    const tail = expr.slice(start).trim();
+    if (!tail) return null;
+    terms.push(tail);
+    return terms;
+  };
+  const divideScaledTerm = (rawTerm) => {
+    const t = stripOuterParens(rawTerm);
+    if (/^(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.test(t)) {
+      const v = num(t.replace(/[uUlL]+$/, ''));
+      if (v >= 0 && v % w === 0) return v === 0 ? '' : String(v / w);
+      return null;
+    }
+    let depth = 0;
+    let shiftAt = -1;
+    let mulAt = -1;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth--;
+      else if (depth === 0) {
+        if (ch === '<' && t[i + 1] === '<') { shiftAt = i; i++; }
+        else if (ch === '*') { mulAt = i; }
+      }
+    }
+    if (shiftAt > 0) {
+      const lhs = t.slice(0, shiftAt).trim();
+      const rhs = t.slice(shiftAt + 2).trim();
+      const sm = /^(\d+)[uUlL]*$/.exec(rhs);
+      if (!sm) return null;
+      const k = Number(sm[1]);
+      if (k < shift) return null;
+      const cleanLhs = lhs.replace(/^(?:\(\s*(?:uint64_t|uint64|uintptr_t|size_t)\s*\)\s*)+/, '');
+      if (!cleanLhs || /[;,]/.test(cleanLhs)) return null;
+      return k === shift ? cleanLhs : `(${cleanLhs} << ${k - shift})`;
+    }
+    if (mulAt > 0) {
+      const lhs = t.slice(0, mulAt).trim();
+      const rhs = t.slice(mulAt + 1).trim();
+      const rm = /^(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.exec(rhs);
+      if (rm) {
+        const c = num(rm[1]);
+        if (c >= w && c % w === 0) {
+          const cleanLhs = lhs.replace(/^(?:\(\s*(?:uint64_t|uint64|uintptr_t|size_t)\s*\)\s*)+/, '');
+          if (!cleanLhs || /[;,]/.test(cleanLhs)) return null;
+          return c === w ? cleanLhs : `${cleanLhs} * ${c / w}`;
+        }
+      }
+      const lm = /^(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.exec(lhs);
+      if (lm) {
+        const c = num(lm[1]);
+        if (c >= w && c % w === 0) {
+          const cleanRhs = rhs.replace(/^(?:\(\s*(?:uint64_t|uint64|uintptr_t|size_t)\s*\)\s*)+/, '');
+          if (!cleanRhs || /[;,]/.test(cleanRhs)) return null;
+          return c === w ? cleanRhs : `${cleanRhs} * ${c / w}`;
+        }
+      }
+    }
+    return null;
+  };
+  const basePtrRe = new RegExp(String.raw`^\(uintptr_t\)\s*\(?\s*${bufName}(?:\s*\+\s*(\d+))?\s*\)?$`);
+  const rewriteGeneralDirectScaled = (code) => {
+    const startRe = /(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(/g;
+    let out = '';
+    let cursor = 0;
+    let m;
+    while ((m = startRe.exec(code)) !== null) {
+      const [full, amp, type] = m;
+      if (amp || !isCompat(type)) continue;
+      const openIdx = m.index + full.length - 1;
+      let depth = 1;
+      let closeIdx = -1;
+      for (let k = openIdx + 1; k < code.length; k++) {
+        if (code[k] === '(') depth++;
+        else if (code[k] === ')') {
+          depth--;
+          if (depth === 0) { closeIdx = k; break; }
+        }
+      }
+      if (closeIdx < 0) continue;
+      const after = code.slice(closeIdx + 1);
+      if (COMPOUND_AFTER_RE.test(after) || INC_BEFORE_RE.test(code.slice(0, m.index))) continue;
+      const inner = code.slice(openIdx + 1, closeIdx);
+      if (!inner.includes(bufName) || !inner.includes('(uintptr_t)')) continue;
+      const flatTerms = [];
+      const queue = [inner];
+      let okSplit = true;
+      while (queue.length && okSplit) {
+        const cur = stripOuterParens(queue.shift());
+        const parts = splitTopPlus(cur);
+        if (!parts) { okSplit = false; break; }
+        if (parts.length === 1) {
+          flatTerms.push(parts[0]);
+        } else {
+          const p0 = stripOuterParens(parts[0]);
+          if (p0.includes(bufName) && p0.includes('(uintptr_t)') && p0.includes('+')) {
+            queue.unshift(p0, ...parts.slice(1));
+          } else {
+            flatTerms.push(...parts);
+          }
+        }
+      }
+      if (!okSplit || flatTerms.length < 2) continue;
+      const bm = basePtrRe.exec(stripOuterParens(flatTerms[0]));
+      if (!bm) continue;
+      const baseOff = bm[1] ? Number(bm[1]) : 0;
+      const idxParts = [];
+      let allDiv = true;
+      for (let ti = 1; ti < flatTerms.length; ti++) {
+        const d = divideScaledTerm(flatTerms[ti]);
+        if (d == null) { allDiv = false; break; }
+        if (d) idxParts.push(d);
+      }
+      if (!allDiv || !idxParts.length) continue;
+      if (baseOff) idxParts.push(String(baseOff));
+      const isStore = STORE_AFTER_RE.test(after);
+      const expr = `${bufName}[${idxParts.join(' + ')}]`;
+      const repl = isStore || sameElem(type) ? expr : `((${type})${expr})`;
+      out += code.slice(cursor, m.index) + repl;
+      cursor = closeIdx + 1;
+      startRe.lastIndex = cursor;
+    }
+    return cursor === 0 ? code : out + code.slice(cursor);
+  };
+
   const directScaledRe = makeScaledRe(bufName);
   const aliasAssignRe = new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uintptr_t\)\s*\(\s*${bufName}(?:\s*\+\s*(\d+))?\s*\);$`);
 
@@ -1226,6 +1385,9 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
         const expr = `${bufName}[${idx}]`;
         return isStore || sameElem(type) ? expr : `((${type})${expr})`;
       });
+      if (r.code.includes('*(') && r.code.includes('(uintptr_t)')) {
+        r.code = rewriteGeneralDirectScaled(r.code);
+      }
     }
 
     // 2. Local alias: `reg = (uintptr_t)(stack_buf [+ K]); ... *(T *)((uintptr_t)(reg) + (idx << shift))`
@@ -1263,6 +1425,8 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
       return isStore || sameElem(type) ? expr : `((${type})${expr})`;
     });
     let dropShiftRec = null;
+    let usedSrcIsReg = false;
+    let rw2NoSelf = '';
     if (hits === 0) {
       // 2b. Two-step pre-shifted index: `idx = src << shift; reg = (uintptr_t)(stack_buf); *(T *)((uintptr_t)(reg) + idx)`
       const simpleVarRe = new RegExp(
@@ -1298,6 +1462,16 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
                 shiftRec = x;
                 srcVar = mm[1].trim().replace(/^(?:\(\s*(?:uint64_t|uint64|uintptr_t|size_t)\s*\)\s*)+/, '');
                 scale = Number(mm[2]) / w;
+              } else {
+                const mr = new RegExp(String.raw`^(?:\([^()]*\)\s*)*\(?\s*(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)?$`).exec(rhs);
+                if (mr) {
+                  const csz = resolveConstSize(mr[2], recs, k, r.indent);
+                  if (csz != null && csz >= w && csz % w === 0) {
+                    shiftRec = x;
+                    srcVar = mr[1].trim().replace(/^(?:\(\s*(?:uint64_t|uint64|uintptr_t|size_t)\s*\)\s*)+/, '');
+                    scale = csz / w;
+                  }
+                }
               }
             }
             break;
@@ -1315,21 +1489,29 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
           const srcMutRe = defRe(srcIdent);
           const shiftIdx = recs.indexOf(shiftRec);
           for (let k = shiftIdx + 1; k < nextIdx; k++) {
+            if (recs[k] === r) continue;
             if (!recs[k].removed && srcMutRe.test(recs[k].code)) return full;
           }
         }
+        if (srcIdent === reg) usedSrcIsReg = true;
         const isStore = /^\s*=(?!=)/.test(after);
         const idx = formatIdx(baseOff, srcVar, scale);
         const expr = `${bufName}[${idx}]`;
         hits++;
         return isStore || sameElem(type) ? expr : `((${type})${expr})`;
       });
-      if (hits > 0) rewritten = rw2;
+      if (hits > 0) {
+        rewritten = rw2;
+        if (usedSrcIsReg) {
+          rw2NoSelf = next.code.replace(simpleVarRe, ' ');
+        }
+      }
     }
     if (hits > 0) {
       const lhsM = lhsDefRe.exec(rewritten);
       const overwrittenCleanly = lhsM && !useRe.test(lhsM[1]);
-      if (overwrittenCleanly || (!useRe.test(rewritten) && isRegDeadAfterInBlock(recs, nextIdx + 1, reg, r.indent, bodyIndent))) {
+      const noOtherRegUse = usedSrcIsReg ? !useRe.test(rw2NoSelf) : !useRe.test(rewritten);
+      if (overwrittenCleanly || (noOtherRegUse && isRegDeadAfterInBlock(recs, nextIdx + 1, reg, r.indent, bodyIndent))) {
         next.code = rewritten;
         r.removed = true;
         if (dropShiftRec) dropShiftRec.removed = true;
@@ -1919,7 +2101,8 @@ function run(body, bodyIndent) {
   // into their own typed stack arrays when the remaining frame stays byte-oriented.
   const subRegions = []; // { lo, hi, size, elemType, w, count, accesses, name, at }
   let mainEscapes = escapes;
-  if (!hasNegPtrDeref && boundedEscapes.length > 0 && (hasBytePointerUse || escapes.length > boundedEscapes.length)) {
+  const hasMixedRestWidths = rest.length > 1 && new Set(rest.map((a) => a.w)).size > 1;
+  if (!hasNegPtrDeref && boundedEscapes.length > 0 && (hasBytePointerUse || escapes.length > boundedEscapes.length || hasMixedRestWidths)) {
     // Merge overlapping bounded escapes into disjoint intervals
     const sortedB = [...boundedEscapes].sort((a, b) => a.key - b.key || a.hi - b.hi);
     const intervals = [];
@@ -1991,7 +2174,7 @@ function run(body, bodyIndent) {
    *      unaligned overlaps like sp+16 u32 / sp+18 u16 fail `canAlignTo`).
    */
   let typed = null;
-  if (region && !hasNegPtrDeref && !hasBytePointerUse && !hasUnscaledDynamicAccess && (rest.length > 0 || indirectAccesses.length > 0)) {
+  if (region && !hasBytePointerUse && !hasUnscaledDynamicAccess && (rest.length > 0 || indirectAccesses.length > 0)) {
     const allWidths = new Set(rest.map((a) => a.w));
     const allTypes = new Set(rest.map((a) => a.type));
     for (const ia of indirectAccesses) {
@@ -2045,27 +2228,11 @@ function run(body, bodyIndent) {
         const elemType = pickElemType(w, [...allTypes], rest.length > 0 ? rest : null);
         if (elemType) typed = { elemType, w, count: region.size / w, lo: region.lo, size: region.size, mixed: false };
       }
-    } else {
-      const onlyWide = [...allWidths].every((w) => w >= 4);
-      const strictCands = [];
-      for (const w of [4, 8]) {
-        if (!canAlignTo(w)) continue;
-        const matching = rest.filter((a) => a.w === w);
-        const mismatchedIndirect = indirectAccesses.filter((ia) => ia.w !== w).length;
-        const minNeeded = onlyWide ? ((hasVoidMem || mismatchedIndirect > 0) ? 2 : 1) : Math.max(2, Math.ceil(rest.length / 2));
-        if (matching.length < minNeeded) continue;
-        const typesAtW = [...new Set(matching.map((a) => a.type))];
-        const elemType = pickElemType(w, typesAtW, matching);
-        if (!elemType) continue;
-        const matchScore = matching.filter((a) => FLOATS.has(a.type) === FLOATS.has(elemType)).length;
-        strictCands.push({ elemType, w, count: region.size / w, lo: region.lo, size: region.size, score: matchScore, mixed: true });
-      }
-      strictCands.sort((a, b) => b.score - a.score || a.w - b.w);
-      if (strictCands.length) typed = strictCands[0];
     }
     if (!typed) {
-      // Fallback for frames that would otherwise remain `uint8_t stack_buf[]` solely due to
-      // unaligned base padding or isolated non-overlapping sub-width/unaligned accesses/escapes.
+      // Unified candidate evaluation across w in {4, 8} (both strictly aligned and
+      // padded/non-overlapping-unaligned) so a strict w=4 candidate never shadows a
+      // w=8 candidate that eliminates strictly more casts.
       const onlyWide = [...allWidths].every((w) => w >= 4);
       const regionEnd = region.hasUnbounded ? 0 : region.lo + region.size;
       const cands = [];
@@ -2091,6 +2258,7 @@ function run(body, bodyIndent) {
 
         const unalignedRest = rest.filter((a) => (a.key - loAligned) % w !== 0);
         const unalignedEscapes = mainEscapes.filter((e) => (e.key - loAligned) % w !== 0);
+        const isStrict = loPad === 0 && hiPad === 0 && unalignedRest.length === 0 && unalignedEscapes.length === 0;
         // Never type-promote when an unaligned access overlaps any aligned w-byte access
         let overlapsMatching = false;
         if (unalignedRest.length > 0) {
@@ -2108,9 +2276,9 @@ function run(body, bodyIndent) {
         if (!elemType) continue;
         const matchScore = matching.filter((a) => FLOATS.has(a.type) === FLOATS.has(elemType)).length;
         const hardUnalignedRest = unalignedRest.filter((a) => (a.key - loAligned) % a.w !== 0).length;
-        const penalty = hardUnalignedRest + unalignedEscapes.length * 2 + mismatchedIndirect;
+        const penalty = hardUnalignedRest + (unalignedRest.length > 0 ? 1 : 0) + unalignedEscapes.length * 2 + mismatchedIndirect;
         const netScore = matchScore - penalty;
-        if (netScore < 2) continue;
+        if (!isStrict && netScore < 2) continue;
         cands.push({
           elemType,
           w,
@@ -2118,11 +2286,12 @@ function run(body, bodyIndent) {
           lo: loAligned,
           size: sizeAligned,
           score: netScore,
+          strict: isStrict ? 0 : 1,
           padded: loPad > 0 || hiPad > 0 ? 1 : 0,
           mixed: true,
         });
       }
-      cands.sort((a, b) => b.score - a.score || a.padded - b.padded || a.w - b.w);
+      cands.sort((a, b) => b.score - a.score || a.strict - b.strict || a.padded - b.padded || a.w - b.w);
       if (cands.length) typed = cands[0];
     }
   }

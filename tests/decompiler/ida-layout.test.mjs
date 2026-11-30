@@ -1156,8 +1156,8 @@ test('in goto/label functions, folds pointer-cast and already-initialized local 
   assert.equal(render(out), [
     'int f(int *dst, int n)',
     '{',
-    '    unsigned int v23 = n; // w2',
     '    _DWORD *v3 = (_DWORD *)dst; // [sp+0x18]',
+    '    unsigned int v23 = n; // w2',
     '    int v1 = v23; // [sp+0xC]',
     '',
     '    if ( v1 <= 0 )',
@@ -1433,4 +1433,84 @@ test('batch-folds pure stack-array address assignments in Phase B without hoisti
     '}',
   ].join('\n'));
   assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('normalizes spaced double-pointer decls, strips redundant void*/NULL ptr init casts, and sorts pure-param decls cleanly', () => {
+  const input = [
+    rec(0, 'int f(void *arr, const void *ro, int *raw)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned int v2 = 0;', { cmt: '// w1' }),
+    rec(1, 'unsigned __int8 stack_buf[32] = {0};', { cmt: '// [sp+0x0]' }),
+    rec(1, '_DWORD *v1 = (_DWORD *)arr;', { cmt: '// x0' }),
+    rec(1, '_DWORD *v3 = (_DWORD *)0;'),
+    rec(1, '_DWORD *v4 = (_DWORD *)raw;'),
+    rec(1, 'char *v5 = (char *)ro;'),
+    rec(1, 'const char *v6 = (const char *)ro;'),
+    blankRec(),
+    rec(1, 'void * *v7;', { cmt: '// x26' }),
+    rec(1, 'v7 = (void **)stack_buf;'),
+    rec(1, 'return *v1 + *v4 + *v5 + *v6 + (v3 != 0) + (v7 != 0) + v2;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  const text = render(out);
+  // Spaced `void * *v7;` normalized to `void **v7;` and hoisted into pointer section
+  assert.match(text, /    void \*\*v7 = \(void \*\*\)stack_buf; \/\/ x26/);
+  // Redundant `(T *)` stripped for void*, const void* -> const char*, and 0
+  assert.match(text, /_DWORD \*v1 = arr, \*v3 = 0, \*v4 = \(_DWORD \*\)raw; \/\/ x0/);
+  assert.match(text, /const char \*v6 = ro;/);
+  // Non-redundant cast (const void* -> non-const char*) preserved
+  assert.match(text, /char \*v5 = \(char \*\)ro;/);
+  // Pure-param pointer decl sorted before stack_buf
+  assert.ok(text.indexOf('_DWORD *v1 = arr') < text.indexOf('unsigned __int8 stack_buf[32] = {0};'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('drops redundant else { ... } after terminating if while preserving else blocks with local decls or braceless outer parents', () => {
+  const input = [
+    rec(0, 'int f(int n)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1 = 0;'),
+    blankRec(),
+    rec(1, 'if ( n <= 0 )'),
+    rec(2, 'return -1;'),
+    rec(1, 'else'),
+    rec(1, '{'),
+    rec(2, 'v1 = n + 1;'),
+    rec(2, 'return v1;'),
+    rec(1, '}'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int n)',
+    '{',
+    '    int v1 = 0;',
+    '',
+    '    if ( n <= 0 )',
+    '        return -1;',
+    '    v1 = n + 1;',
+    '    return v1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+
+  // Must NOT drop else { ... } when it contains a top-level local declaration
+  const withDecl = [
+    rec(0, 'int g(int n)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'if ( n <= 0 )'),
+    rec(2, 'return -1;'),
+    rec(1, 'else'),
+    rec(1, '{'),
+    rec(2, 'int x = n;'),
+    rec(2, 'return x;'),
+    rec(1, '}'),
+    rec(0, '}'),
+  ];
+  assert.equal(polishLayout(withDecl, { elideBraces: true, alignComments: false }), null);
 });

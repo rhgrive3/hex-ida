@@ -16,6 +16,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { formatTimingMarkdown, normalizeOptToken, resolveOptsForFilter } from './timing.mjs';
+import { DEFAULT_MEMORY_BUDGETS, formatMemoryMarkdown } from './memory-bench.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -324,11 +325,95 @@ export function evaluateTimingBudgetCheck(timingReport, budget = DEFAULT_TIMING_
   };
 }
 
-export function evaluateGateRegressions({ metrics = [], timing = null, budget = DEFAULT_TIMING_BUDGET } = {}) {
+export function evaluateMemoryBudgetCheck(memoryReport) {
+  if (!memoryReport || !Array.isArray(memoryReport.results) || memoryReport.results.length === 0) {
+    return {
+      pass: false,
+      checkmark: '❌',
+      budgets: memoryReport?.budgets || DEFAULT_MEMORY_BUDGETS,
+      failures: ['missing memory report'],
+      perOpt: [],
+    };
+  }
+  const budgets = {
+    maxRssMb: Number.isFinite(memoryReport.budgets?.maxRssMb)
+      ? memoryReport.budgets.maxRssMb
+      : DEFAULT_MEMORY_BUDGETS.maxRssMb,
+    maxHeapMb: Number.isFinite(memoryReport.budgets?.maxHeapMb)
+      ? memoryReport.budgets.maxHeapMb
+      : DEFAULT_MEMORY_BUDGETS.maxHeapMb,
+    maxRatio: Number.isFinite(memoryReport.budgets?.maxRatio)
+      ? memoryReport.budgets.maxRatio
+      : DEFAULT_MEMORY_BUDGETS.maxRatio,
+  };
+  const failures = [];
+  const perOpt = [];
+  for (const r of memoryReport.results) {
+    const peakRssMb = r.current?.peakRssMb;
+    const peakHeapUsedMb = r.current?.peakHeapUsedMb;
+    const totalAllocMb = r.current?.totalAllocMb;
+    const rssRatio = r.evaluation?.ratios?.peakRss;
+    const heapRatio = r.evaluation?.ratios?.peakHeapUsed;
+    const allocRatio = r.evaluation?.ratios?.totalAlloc;
+    const optFailures = [];
+    if (!Number.isFinite(peakRssMb) || peakRssMb > budgets.maxRssMb) {
+      optFailures.push(
+        `${r.opt} peak RSS ${Number.isFinite(peakRssMb) ? `${peakRssMb.toFixed(1)} MB` : 'N/A'} > ${budgets.maxRssMb.toFixed(1)} MB`,
+      );
+    }
+    if (!Number.isFinite(peakHeapUsedMb) || peakHeapUsedMb > budgets.maxHeapMb) {
+      optFailures.push(
+        `${r.opt} peak HeapUsed ${Number.isFinite(peakHeapUsedMb) ? `${peakHeapUsedMb.toFixed(1)} MB` : 'N/A'} > ${budgets.maxHeapMb.toFixed(1)} MB`,
+      );
+    }
+    if (!Number.isFinite(rssRatio) || rssRatio > budgets.maxRatio) {
+      optFailures.push(
+        `${r.opt} peak RSS ratio ${Number.isFinite(rssRatio) ? `${rssRatio.toFixed(2)}x` : 'N/A'} > ${budgets.maxRatio.toFixed(2)}x`,
+      );
+    }
+    if (!Number.isFinite(heapRatio) || heapRatio > budgets.maxRatio) {
+      optFailures.push(
+        `${r.opt} peak HeapUsed ratio ${Number.isFinite(heapRatio) ? `${heapRatio.toFixed(2)}x` : 'N/A'} > ${budgets.maxRatio.toFixed(2)}x`,
+      );
+    }
+    if (optFailures.length === 0 && r.evaluation?.pass === false) {
+      optFailures.push(`${r.opt} ${r.evaluation?.reason || 'exceeded memory budget'}`);
+    }
+    const pass = optFailures.length === 0;
+    failures.push(...optFailures);
+    perOpt.push({
+      opt: r.opt,
+      functions: r.current?.count ?? 0,
+      peakRssMb,
+      peakHeapUsedMb,
+      totalAllocMb,
+      rssRatio,
+      heapRatio,
+      allocRatio,
+      pass,
+      checkmark: pass ? '✅' : '❌',
+      failures: optFailures,
+    });
+  }
+  if (memoryReport.pass === false && failures.length === 0) {
+    failures.push('memory report marked failed');
+  }
+  const pass = failures.length === 0;
+  return {
+    pass,
+    checkmark: pass ? '✅' : '❌',
+    budgets,
+    failures,
+    perOpt,
+  };
+}
+
+export function evaluateGateRegressions({ metrics = [], timing = null, memory = null, budget = DEFAULT_TIMING_BUDGET } = {}) {
   const metricCheck = Array.isArray(metrics) && metrics.length > 0
     ? evaluateAllMetricRegressions(metrics)
     : { pass: true, regressed: false, checkmark: '✅', regressions: [], missing: [], perOpt: [] };
   const timingCheck = timing ? evaluateTimingBudgetCheck(timing, budget) : null;
+  const memoryCheck = memory ? evaluateMemoryBudgetCheck(memory) : null;
   const failures = [];
   for (const reg of metricCheck.regressions) {
     const sign = reg.delta > 0 ? `+${reg.delta}` : String(reg.delta);
@@ -340,12 +425,16 @@ export function evaluateGateRegressions({ metrics = [], timing = null, budget = 
   if (timingCheck && !timingCheck.pass) {
     failures.push(...timingCheck.failures);
   }
+  if (memoryCheck && !memoryCheck.pass) {
+    failures.push(...memoryCheck.failures);
+  }
   const pass = failures.length === 0;
   return {
     pass,
     checkmark: pass ? '✅' : '❌',
     metrics: metricCheck,
     timing: timingCheck,
+    memory: memoryCheck,
     failures,
   };
 }
@@ -757,9 +846,74 @@ export function evaluateOverallGate(checks) {
   };
 }
 
+export function formatIdaDashboardSummary(summary, options = {}) {
+  const budget = Number.isFinite(options.budget)
+    ? options.budget
+    : Number.isFinite(summary?.timing?.budget)
+      ? summary.timing.budget
+      : DEFAULT_TIMING_BUDGET;
+  const ida = evaluateIdaPassCount(summary?.metrics || []);
+  const timingCheck = summary?.timing ? evaluateTimingBudgetCheck(summary.timing, budget) : null;
+  const memoryCheck = summary?.memory ? evaluateMemoryBudgetCheck(summary.memory) : null;
+
+  const lines = [];
+  lines.push('### 8/8 IDA Achievement & iPad Performance Dashboard');
+  lines.push('');
+
+  if (ida.total > 0) {
+    const optParts = ida.perOpt.map((o) => {
+      const verdict = o.beaten === o.total ? 'BEAT' : 'GAP';
+      return `${o.opt}: ${o.beaten}/${o.total} ${verdict}`;
+    });
+    const remNote = ida.remaining.length > 0
+      ? `; remaining: ${ida.remaining.map((r) => `${r.opt} ${r.metric} ${r.formattedDelta}`).join(', ')}`
+      : '';
+    lines.push(
+      `- **IDA-beating metrics: ${ida.beaten}/${ida.total}** ${ida.allBeaten ? '✅' : '❌'} (${optParts.join(', ')}${remNote})`,
+    );
+  } else {
+    lines.push('- **IDA-beating metrics: 0/0** ⏭️ (metrics not run)');
+  }
+
+  if (timingCheck) {
+    const timingDetails = timingCheck.perOpt
+      .map((r) => `${r.opt} mean ${Number.isFinite(r.meanRatio) ? `${r.meanRatio.toFixed(2)}x` : 'N/A'} / p95 ${Number.isFinite(r.p95Ratio) ? `${r.p95Ratio.toFixed(2)}x` : 'N/A'}`)
+      .join('; ');
+    lines.push(
+      `- **Speed (iPad <= ${budget.toFixed(2)}x)**: ${timingCheck.checkmark} **${timingCheck.pass ? 'PASS' : 'FAIL'}**${timingDetails ? ` (${timingDetails})` : ''}`,
+    );
+  } else {
+    lines.push(`- **Speed (iPad <= ${budget.toFixed(2)}x)**: ⏭️ **SKIP**`);
+  }
+
+  if (memoryCheck) {
+    const b = memoryCheck.budgets;
+    const memDetails = memoryCheck.perOpt
+      .map((r) => {
+        const rss = Number.isFinite(r.peakRssMb) ? `${r.peakRssMb.toFixed(1)} MB` : 'N/A';
+        const heap = Number.isFinite(r.peakHeapUsedMb) ? `${r.peakHeapUsedMb.toFixed(1)} MB` : 'N/A';
+        const rssR = Number.isFinite(r.rssRatio) ? `${r.rssRatio.toFixed(2)}x` : 'N/A';
+        const heapR = Number.isFinite(r.heapRatio) ? `${r.heapRatio.toFixed(2)}x` : 'N/A';
+        return `${r.opt} RSS ${rss} [${rssR}] / Heap ${heap} [${heapR}]`;
+      })
+      .join('; ');
+    lines.push(
+      `- **Memory (iPad <= ${b.maxRssMb.toFixed(0)} MB RSS / <= ${b.maxHeapMb.toFixed(0)} MB Heap / <= ${b.maxRatio.toFixed(2)}x)**: ${memoryCheck.checkmark} **${memoryCheck.pass ? 'PASS' : 'FAIL'}**${memDetails ? ` (${memDetails})` : ''}`,
+    );
+  } else {
+    lines.push(
+      `- **Memory (iPad <= ${DEFAULT_MEMORY_BUDGETS.maxRssMb} MB RSS / <= ${DEFAULT_MEMORY_BUDGETS.maxHeapMb} MB Heap / <= ${DEFAULT_MEMORY_BUDGETS.maxRatio.toFixed(2)}x)**: ⏭️ **SKIP**`,
+    );
+  }
+
+  return lines.join('\n');
+}
+
 export function formatGateMarkdown(summary) {
   const lines = [];
   lines.push(`## IDA-View Validation Gate: **${summary.overall.pass ? 'PASS' : 'FAIL'}**`);
+  lines.push('');
+  lines.push(formatIdaDashboardSummary(summary));
   lines.push('');
   lines.push('| Step | Check | Status | Details |');
   lines.push('| ---: | --- | --- | --- |');
@@ -775,6 +929,11 @@ export function formatGateMarkdown(summary) {
   if (summary.timing) {
     lines.push('');
     lines.push(formatTimingMarkdown(summary.timing));
+  }
+
+  if (summary.memory) {
+    lines.push('');
+    lines.push(formatMemoryMarkdown(summary.memory));
   }
 
   if (summary.meaning) {
@@ -833,11 +992,14 @@ export function formatSummaryMarkdown(summary, options = {}) {
   const regressionAudit = evaluateGateRegressions({
     metrics: metricsList,
     timing: summary.timing || null,
+    memory: summary.memory || null,
     budget,
   });
   const overallPass = (summary.overall ? Boolean(summary.overall.pass) : true) && regressionAudit.pass;
   const lines = [];
   lines.push(`## IDA-View Validation Summary: ${overallPass ? '✅ **PASS**' : '❌ **FAIL**'}`);
+  lines.push('');
+  lines.push(formatIdaDashboardSummary(summary, { budget }));
   lines.push('');
 
   if (metricsList.length > 0) {
@@ -925,6 +1087,29 @@ export function formatSummaryMarkdown(summary, options = {}) {
     lines.push(`- Timing check: ⏭️ SKIP (budget <= ${budget.toFixed(2)}x)`);
   }
 
+  if (summary.memory && regressionAudit.memory) {
+    const mb = regressionAudit.memory.budgets;
+    lines.push('');
+    lines.push(`### Memory Budget (iPad <= ${mb.maxRssMb.toFixed(0)} MB RSS / <= ${mb.maxHeapMb.toFixed(0)} MB Heap / <= ${mb.maxRatio.toFixed(2)}x)`);
+    lines.push('');
+    lines.push('| Opt | Functions | Peak RSS (MB) | RSS Ratio | Peak Heap (MB) | Heap Ratio | Alloc Delta (MB) | Status |');
+    lines.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |');
+    for (const row of regressionAudit.memory.perOpt) {
+      const rssStr = Number.isFinite(row.peakRssMb) ? row.peakRssMb.toFixed(2) : 'N/A';
+      const rssRatioStr = Number.isFinite(row.rssRatio) ? `${row.rssRatio.toFixed(2)}x` : 'N/A';
+      const heapStr = Number.isFinite(row.peakHeapUsedMb) ? row.peakHeapUsedMb.toFixed(2) : 'N/A';
+      const heapRatioStr = Number.isFinite(row.heapRatio) ? `${row.heapRatio.toFixed(2)}x` : 'N/A';
+      const allocStr = Number.isFinite(row.totalAllocMb) ? row.totalAllocMb.toFixed(2) : 'N/A';
+      lines.push(
+        `| **${row.opt}** | ${row.functions} | ${rssStr} | ${rssRatioStr} | ${heapStr} | ${heapRatioStr} | ${allocStr} | ${row.checkmark} ${row.pass ? 'PASS' : 'FAIL'} |`,
+      );
+    }
+    if (!regressionAudit.memory.pass && regressionAudit.memory.failures.length > 0) {
+      lines.push('');
+      lines.push(`- **Memory Budget Violations**: ❌ ${regressionAudit.memory.failures.join('; ')}`);
+    }
+  }
+
   if (Array.isArray(summary.checks) && summary.checks.length > 0) {
     lines.push('');
     const checkBadges = summary.checks.map((c) => `${statusCheckmark(c.status)} ${c.name}`).join(' | ');
@@ -949,6 +1134,11 @@ export function parseGateArgs(argv) {
     filter: '',
     maxFiles: 0,
     meaning: false,
+    memory: false,
+    memoryJson: '',
+    rssBudgetMb: DEFAULT_MEMORY_BUDGETS.maxRssMb,
+    heapBudgetMb: DEFAULT_MEMORY_BUDGETS.maxHeapMb,
+    memoryRatioBudget: DEFAULT_MEMORY_BUDGETS.maxRatio,
     reexecCheck: false,
     idaPassCount: false,
     summaryMd: false,
@@ -987,6 +1177,11 @@ export function parseGateArgs(argv) {
         args.summaryMdOut = argv[++i];
       }
     } else if (a === '--meaning') args.meaning = true;
+    else if (a === '--memory') args.memory = true;
+    else if (a === '--memory-json' && i + 1 < argv.length) args.memoryJson = argv[++i];
+    else if (a === '--rss-budget-mb' && i + 1 < argv.length) args.rssBudgetMb = Number(argv[++i]);
+    else if (a === '--heap-budget-mb' && i + 1 < argv.length) args.heapBudgetMb = Number(argv[++i]);
+    else if (a === '--memory-ratio-budget' && i + 1 < argv.length) args.memoryRatioBudget = Number(argv[++i]);
     else if (a === '--reexec-check') args.reexecCheck = true;
     else if (a === '--ida-pass-count') args.idaPassCount = true;
     else if (a === '--skip-lint') args.skipLint = true;
@@ -1365,6 +1560,9 @@ async function main() {
   if (args.fromJson) {
     const raw = fs.readFileSync(path.resolve(args.fromJson), 'utf8');
     const loaded = JSON.parse(raw);
+    const memoryReport = args.memoryJson
+      ? JSON.parse(fs.readFileSync(path.resolve(args.memoryJson), 'utf8'))
+      : loaded.memory || null;
     const budget = Number.isFinite(args.budget) && args.budget > 0
       ? args.budget
       : Number.isFinite(loaded.timing?.budget)
@@ -1373,11 +1571,13 @@ async function main() {
     const regressionAudit = evaluateGateRegressions({
       metrics: loaded.metrics || [],
       timing: loaded.timing || null,
+      memory: memoryReport,
       budget,
     });
     const overallPass = (loaded.overall ? Boolean(loaded.overall.pass) : true) && regressionAudit.pass;
     const summary = {
       ...loaded,
+      memory: memoryReport,
       baseLabel: args.baseLabel || loaded.baseLabel || DEFAULT_BASE_LABEL,
       overall: {
         ...(loaded.overall || { passed: 0, failed: 0, skipped: 0 }),
@@ -1404,6 +1604,7 @@ async function main() {
   const checks = [];
   const metricsResults = [];
   let timingReport = null;
+  let memoryReport = null;
   let meaningResults = null;
 
   let stableDumpsDir = '';
@@ -1545,6 +1746,68 @@ async function main() {
     });
   }
 
+  // 4b. Optional --memory / --memory-json check (iPad memory budget)
+  if (args.memoryJson) {
+    try {
+      memoryReport = JSON.parse(fs.readFileSync(path.resolve(args.memoryJson), 'utf8'));
+    } catch (err) {
+      memoryReport = null;
+      checks.push({
+        name: 'memory-bench.mjs (iPad budget)',
+        status: 'FAIL',
+        detail: `failed to load --memory-json: ${err.message}`,
+      });
+    }
+    if (memoryReport) {
+      const memCheck = evaluateMemoryBudgetCheck(memoryReport);
+      const detail = memCheck.perOpt
+        .map((r) => `${r.opt}: RSS ${r.peakRssMb.toFixed(1)} MB (${r.rssRatio.toFixed(2)}x), Heap ${r.peakHeapUsedMb.toFixed(1)} MB (${r.heapRatio.toFixed(2)}x)`)
+        .join('; ');
+      checks.push({
+        name: 'memory-bench.mjs (iPad budget)',
+        status: memCheck.pass ? 'PASS' : 'FAIL',
+        detail: detail || (memCheck.failures.join('; ') || 'no results'),
+      });
+    }
+  } else if (args.memory) {
+    if (!stableDumpsDir) {
+      checks.push({ name: 'memory-bench.mjs (iPad budget)', status: 'FAIL', detail: 'missing --dumps directory' });
+    } else {
+      const memOut = path.join(outDir, 'memory.json');
+      const memArgs = [
+        path.join(__dirname, 'memory-bench.mjs'),
+        '--dumps', stableDumpsDir,
+        '--base', path.resolve(args.baseDir),
+        '--opts', args.opts.join(','),
+        '--rss-budget-mb', String(args.rssBudgetMb),
+        '--heap-budget-mb', String(args.heapBudgetMb),
+        '--ratio-budget', String(args.memoryRatioBudget),
+        '--json',
+        '--out', memOut,
+      ];
+      if (args.filter) memArgs.push('--filter', args.filter);
+      if (args.maxFiles > 0) memArgs.push('--max-files', String(args.maxFiles));
+
+      const mRes = runCmd(process.execPath, memArgs);
+      try {
+        memoryReport = JSON.parse(mRes.stdout);
+      } catch {
+        memoryReport = null;
+      }
+      const memCheck = memoryReport ? evaluateMemoryBudgetCheck(memoryReport) : null;
+      const detail = memCheck && memCheck.perOpt.length > 0
+        ? memCheck.perOpt
+          .map((r) => `${r.opt}: RSS ${r.peakRssMb.toFixed(1)} MB (${r.rssRatio.toFixed(2)}x), Heap ${r.peakHeapUsedMb.toFixed(1)} MB (${r.heapRatio.toFixed(2)}x)`)
+          .join('; ')
+        : `exit=${mRes.status} (${(mRes.stderr || '').trim().split('\n').pop() || 'parse error'})`;
+      checks.push({
+        name: 'memory-bench.mjs (iPad budget)',
+        status: mRes.status === 0 && Boolean(memCheck?.pass) ? 'PASS' : 'FAIL',
+        detail,
+      });
+    }
+  }
+
   // 5. Optional --meaning checks
   if (args.meaning) {
     if (!stableDumpsDir) {
@@ -1571,6 +1834,7 @@ async function main() {
     metrics: metricsResults,
     idaPassCount: evaluateIdaPassCount(metricsResults),
     timing: timingReport,
+    memory: memoryReport,
     meaning: meaningResults,
   };
 
