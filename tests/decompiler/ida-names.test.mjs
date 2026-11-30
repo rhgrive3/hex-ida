@@ -337,3 +337,128 @@ test('annotates 8-byte little-endian ASCII comparisons and clear-sign-bit masks 
   assert.equal(out[5].cmt, '// clear sign bit');
   assert.equal(annotateNames(out, {}), null);
 });
+
+test('compacts local variable vN gaps after dead-var elimination while preserving order, comments, and member accesses', () => {
+  const input = [
+    rec('unsigned int v4 = op;', { kind: 'decl', cmt: '// w0' }),
+    rec('unsigned int v3 = v4;', { kind: 'decl', cmt: '// [sp+0xC]' }),
+    rec('unsigned int v2 = 0;', { kind: 'decl', cmt: '// [sp+0x8]' }),
+    rec('v2 += v3 + obj->v4 + s.v2 + ns::v3;'),
+    rec('return v2;'),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].code, 'unsigned int v3 = op;');
+  assert.equal(out[0].cmt, '// w0');
+  assert.equal(out[1].code, 'unsigned int v2 = v3;');
+  assert.equal(out[1].cmt, '// [sp+0xC]');
+  assert.equal(out[2].code, 'unsigned int v1 = 0;');
+  assert.equal(out[2].cmt, '// [sp+0x8]');
+  assert.equal(out[3].code, 'v1 += v2 + obj->v4 + s.v2 + ns::v3;');
+  assert.equal(out[4].code, 'return v1;');
+  // Input is not mutated and second pass is idempotent.
+  assert.equal(input[0].code, 'unsigned int v4 = op;');
+  assert.equal(annotateNames(out, {}), null);
+});
+
+test('compacts multi-declarator vN gaps and reserves undeclared/signature vK identifiers to prevent collisions', () => {
+  const multi = [
+    rec('_DWORD *v1, *v7;', { kind: 'decl' }),
+    rec('unsigned int v2, v4, v6;', { kind: 'decl' }),
+    rec('v7[0] = v1[0] + v2 + v4 + v6;'),
+  ];
+  const multiOut = annotateNames(multi, {});
+  assert.ok(multiOut);
+  assert.equal(multiOut[0].code, '_DWORD *v1, *v5;');
+  assert.equal(multiOut[1].code, 'unsigned int v2, v3, v4;');
+  assert.equal(multiOut[2].code, 'v5[0] = v1[0] + v2 + v3 + v4;');
+  assert.equal(annotateNames(multiOut, {}), null);
+
+  // Signature parameter `v1` must be reserved so local `v2` stays `v2` and `v4` becomes `v3`.
+  const reservedSig = [
+    rec('int foo(int v1)', { indent: 0, kind: 'sig' }),
+    rec('{', { indent: 0 }),
+    rec('int v2;', { kind: 'decl' }),
+    rec('int v4;', { kind: 'decl' }),
+    rec('v2 = v1 + 1;'),
+    rec('v4 = v2 * 2;'),
+    rec('return v4;'),
+    rec('}', { indent: 0 }),
+  ];
+  const resOut = annotateNames(reservedSig, {});
+  assert.ok(resOut);
+  assert.equal(resOut[0].code, 'int foo(int v1)');
+  assert.equal(resOut[2].code, 'int v2;');
+  assert.equal(resOut[3].code, 'int v3;');
+  assert.equal(resOut[4].code, 'v2 = v1 + 1;');
+  assert.equal(resOut[5].code, 'v3 = v2 * 2;');
+  assert.equal(resOut[6].code, 'return v3;');
+  assert.equal(annotateNames(resOut, {}), null);
+
+  // Already-contiguous locals produce null (zero churn).
+  const clean = [
+    rec('int v1;', { kind: 'decl' }),
+    rec('int v2;', { kind: 'decl' }),
+    rec('return v1 + v2;'),
+  ];
+  assert.equal(annotateNames(clean, {}), null);
+});
+
+test('normalizes mixed arg0..arg7 and a1..a8 parameters across complex C++ signatures and body without inventing names', () => {
+  const input = [
+    rec("extern uint64 std::forward<int*&>(uint64);", { indent: 0 }),
+    rec('// helper functions shown on their own pages: sub_2A48, sub_2A5C', { indent: 0 }),
+    rec("unsigned __int64 std::__uniq_ptr_impl<int, test_cpp_smart_ptr()::'lambda'(int*)>::__uniq_ptr_impl<test_cpp_smart_ptr()::'lambda'(int*) const&>(unsigned __int64 arg0, unsigned __int64 a2, unsigned __int64 a3)", { indent: 0 }),
+    rec('{', { indent: 0 }),
+    rec('unsigned __int64 v2;', { kind: 'decl', cmt: '// x19' }),
+    rec('v2 = sub_2A48(arg0, a2, a3);'),
+    rec('return v2;'),
+    rec('}', { indent: 0 }),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].code, input[0].code);
+  assert.equal(out[1].code, input[1].code);
+  assert.equal(
+    out[2].code,
+    "unsigned __int64 std::__uniq_ptr_impl<int, test_cpp_smart_ptr()::'lambda'(int*)>::__uniq_ptr_impl<test_cpp_smart_ptr()::'lambda'(int*) const&>(unsigned __int64 a1, unsigned __int64 a2, unsigned __int64 a3)",
+  );
+  assert.equal(out[4].code, 'unsigned __int64 v1;');
+  assert.equal(out[5].code, 'v1 = sub_2A48(a1, a2, a3);');
+  assert.equal(out[6].code, 'return v1;');
+  assert.equal(annotateNames(out, {}), null);
+});
+
+test('leaves non-mixed arg0..argN signatures untouched and avoids argK -> a{K+1} collisions', () => {
+  const pureArg = [
+    rec('void sequential_ops(unsigned int arg0, unsigned int arg1)', { indent: 0 }),
+    rec('{', { indent: 0 }),
+    rec('return arg0 + arg1;'),
+    rec('}', { indent: 0 }),
+  ];
+  assert.equal(annotateNames(pureArg, {}), null);
+
+  // Collision: `a1` already exists in the signature, so `arg0` must NOT be renamed onto `a1`.
+  const colliding = [
+    rec('int collide(int arg0, int a1, int arg2)', { indent: 0 }),
+    rec('{', { indent: 0 }),
+    rec('return arg0 + a1 + arg2;'),
+    rec('}', { indent: 0 }),
+  ];
+  const out = annotateNames(colliding, {});
+  assert.ok(out);
+  assert.equal(out[0].code, 'int collide(int arg0, int a1, int a3)');
+  assert.equal(out[2].code, 'return arg0 + a1 + a3;');
+  assert.equal(annotateNames(out, {}), null);
+});
+
+test('preserves exact binary symbol annotations even when an existing comment contains a longer superstring', () => {
+  const symbolAt = new Map([[0x1040n, 'init_table']]);
+  const input = [
+    rec('sub_1040(v1);', { cmt: '// init_table_helper' }),
+  ];
+  const out = annotateNames(input, { symbolAt });
+  assert.ok(out);
+  assert.equal(out[0].cmt, '// init_table_helper; init_table');
+  assert.equal(annotateNames(out, { symbolAt }), null);
+});
