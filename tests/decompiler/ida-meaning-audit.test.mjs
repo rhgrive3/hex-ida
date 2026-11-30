@@ -2311,5 +2311,5 @@ test('W6-R1: dropRedundantParens preserves parens in (T)((U *)buf)[idx] so [] bi
 }`;
   const out = run(src);
   assert.doesNotMatch(out, /\(unsigned __int8 \*\)stack_buf\[55\]/);
-  assert.match(out, /\(\(unsigned __int8 \*\)stack_buf\)\[55\]|\*\(_BYTE \*\)/);
+  assert.match(out, /\(\((?:unsigned char|unsigned __int8) \*\)stack_buf\)\[55\]|\*\(_BYTE \*\)/);
 });
