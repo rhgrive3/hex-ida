@@ -1911,8 +1911,11 @@ static void process_insn(
     if (!emit) {
       ctx.has_ret = true;
       const bool fp_w = (ctx.fp_written & 1u) != 0u && (ctx.fp_used & 1u) != 0u && (((ctx.fp_single_mask | ctx.fp_double_mask) & 1u) != 0u);
-      const bool gpr_w = (ctx.gpr_written & 1u) != 0u && (ctx.gpr_used & 1u) != 0u;
-      const bool x0_passthrough = !gpr_w && ((ctx.gpr_read_before_write & 1u) != 0u);
+      const bool gpr_written_any = (ctx.gpr_written & 1u) != 0u && (ctx.gpr_used & 1u) != 0u;
+      const bool x0_is_bare_adrp = ctx.adrp_valid[0] || (ctx.saved_adrp_valid[0] && !ctx.adrp_consumed[0]);
+      const bool x0_adrp_scratch = x0_is_bare_adrp && ctx.x0_read_since_write;
+      const bool gpr_w = gpr_written_any && !x0_adrp_scratch;
+      const bool x0_passthrough = !gpr_written_any && ((ctx.gpr_read_before_write & 1u) != 0u);
       bool voted_gpr = false;
       bool voted_fp = false;
       if (fp_w && ctx.d0_stored_since_write && x0_passthrough) {
@@ -2481,6 +2484,7 @@ static void process_insn(
       if (!emit) {
         const bool keep_saved = (rd == rn) && ctx.saved_adrp_valid[rd];
         const uint64_t keep_page = ctx.saved_adrp_page[rd];
+        if (rn == 0u) ctx.x0_read_since_write = true;
         ctx.add_global(gaddr, true);
         ctx.uses_uintptr = true;
         ctx.mark_gpr_write(rd, is64);
@@ -3284,6 +3288,7 @@ static void process_insn(
     if (is_uoff && rn < 31u && ctx.adrp_valid[rn]) {
       const uint64_t gaddr = ctx.adrp_page[rn] + static_cast<uint64_t>(disp);
       if (!emit) {
+        if (rn == 0u) ctx.x0_read_since_write = true;
         ctx.add_global(gaddr, is_fp && bits == 128u);
         if (is_fp) {
           if (bits == 128u) { if (is_load) ctx.mark_q_write(rt); else ctx.mark_q(rt); ctx.uses_uintptr = true; }
@@ -3638,6 +3643,7 @@ static void process_insn(
     if (is_ordered_only && rn < 31u && ctx.adrp_valid[rn]) {
       const uint64_t gaddr = ctx.adrp_page[rn];
       if (!emit) {
+        if (rn == 0u) ctx.x0_read_since_write = true;
         ctx.add_global(gaddr, false);
         if (is_load) ctx.mark_gpr_write(rt, (((w >> 30u) & 3u) == 3u) || (((w >> 22u) & 3u) == 2u));
         else ctx.mark_gpr_read(rt);
