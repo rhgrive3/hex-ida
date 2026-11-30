@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Measure per-function IDA-style Clean View timing against a baseline checkout (iPad 2.0x budget).
 // Usage:
-//   node tools/validation/ida-view/timing.mjs --dumps <dumpdir> [--base <dir>] [--opts O2,O0] [--budget 2.0] [--top 10] [--warmup 1] [--warmup-fns 10] [--jobs 1] [--filter <substr>] [--max-files N] [--json]
+//   node tools/validation/ida-view/timing.mjs --dumps <dumpdir> [--base <dir>] [--opts O2,O0] [--budget 2.0] [--top 10] [--large-fn-lines 100] [--warmup 1] [--warmup-fns 10] [--jobs 1] [--filter <substr>] [--max-files N] [--json]
 //   HEXR=<dir> node tools/validation/ida-view/timing.mjs --single --dumps <dumpdir> --opt O2 [--shard 0 --nshards 1] [--warmup 1] [--warmup-fns 10]
 
 import fs from 'node:fs';
@@ -15,6 +15,9 @@ const REPO_ROOT = path.resolve(__dirname, '../../..');
 
 export const DEFAULT_WARMUP_ROUNDS = 1;
 export const DEFAULT_WARMUP_FNS = 10;
+export const DEFAULT_LARGE_FN_LINES = 100;
+
+const BYTES_PER_MB = 1024 * 1024;
 
 export function normalizeOptToken(token) {
   const cleaned = String(token || '').trim().replace(/^_+|_+$/g, '');
@@ -148,8 +151,63 @@ export function topSlowest(curRecords, baseRecords = [], limit = 10) {
     });
 }
 
+export function summarizeLargeFunctionWorstRatio(
+  curRecords,
+  baseRecords = [],
+  minLines = DEFAULT_LARGE_FN_LINES,
+) {
+  const threshold = Number.isFinite(minLines) && minLines > 0 ? minLines : DEFAULT_LARGE_FN_LINES;
+  const baseByKey = new Map();
+  for (const r of baseRecords) {
+    baseByKey.set(`${r.file}::${r.address}`, r);
+  }
+  const paired = [];
+  for (const r of curRecords || []) {
+    if (!Number.isFinite(r.lines) || r.lines < threshold) continue;
+    const b = baseByKey.get(`${r.file}::${r.address}`);
+    if (!b || !Number.isFinite(b.ms) || b.ms <= 0) continue;
+    const ratio = safeRatio(r.ms, b.ms);
+    if (!Number.isFinite(ratio)) continue;
+    paired.push({
+      file: r.file,
+      name: r.name,
+      address: r.address,
+      lines: r.lines,
+      baseMs: b.ms,
+      curMs: r.ms,
+      ratio,
+    });
+  }
+  if (paired.length === 0) {
+    return {
+      minLines: threshold,
+      count: 0,
+      worstRatio: null,
+      p95Ratio: null,
+      meanRatio: null,
+      worstFunction: null,
+    };
+  }
+  paired.sort((a, b) => (b.ratio - a.ratio) || (b.curMs - a.curMs));
+  const sortedRatios = paired.map((p) => p.ratio).sort((a, b) => a - b);
+  let sum = 0;
+  for (let i = 0; i < sortedRatios.length; i++) sum += sortedRatios[i];
+  return {
+    minLines: threshold,
+    count: paired.length,
+    worstRatio: paired[0].ratio,
+    p95Ratio: percentile(sortedRatios, 0.95),
+    meanRatio: sum / sortedRatios.length,
+    worstFunction: paired[0],
+  };
+}
+
 function fmtMs(v) {
   return Number.isFinite(v) ? v.toFixed(3) : 'N/A';
+}
+
+function fmtMb(v) {
+  return Number.isFinite(v) ? v.toFixed(2) : 'N/A';
 }
 
 function fmtRatio(v) {
@@ -197,6 +255,27 @@ export function formatTimingMarkdown(report) {
     }
   }
 
+  const hasExtendedSummary = report.results.some(
+    (r) => Number.isFinite(r.currentPeakHeapMb) || Number.isFinite(r.basePeakHeapMb) || r.largeFunctions,
+  );
+  if (hasExtendedSummary) {
+    const minLines = report.results.find((r) => r.largeFunctions)?.largeFunctions?.minLines ?? DEFAULT_LARGE_FN_LINES;
+    lines.push('');
+    lines.push(`#### Peak Heap & Large-Function Worst Ratio Summary (>= ${minLines} lines)`);
+    lines.push('');
+    lines.push('| Opt | Base Peak Heap (MB) | Current Peak Heap (MB) | Heap Ratio | Large Fns | Large Fn P95 Ratio | Large Fn Worst Ratio | Worst Large Function |');
+    lines.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
+    for (const optRes of report.results) {
+      const lf = optRes.largeFunctions;
+      const worstLabel = lf?.worstFunction
+        ? `\`${lf.worstFunction.name}\` (${lf.worstFunction.address}, ${lf.worstFunction.lines}L: ${fmtMs(lf.worstFunction.baseMs)} -> ${fmtMs(lf.worstFunction.curMs)} ms)`
+        : 'N/A';
+      lines.push(
+        `| ${optRes.opt} | ${fmtMb(optRes.basePeakHeapMb)} | ${fmtMb(optRes.currentPeakHeapMb)} | ${fmtRatio(optRes.peakHeapRatio)} | ${lf ? lf.count : 0} | ${fmtRatio(lf?.p95Ratio)} | ${fmtRatio(lf?.worstRatio)} | ${worstLabel} |`,
+      );
+    }
+  }
+
   for (const optRes of report.results) {
     lines.push('');
     lines.push(`#### Slowest Top ${optRes.slowest.length} Functions (${optRes.opt})`);
@@ -225,6 +304,7 @@ export function parseArgs(argv) {
     opts: ['O2', 'O0'],
     budget: 2.0,
     top: 10,
+    largeFnLines: DEFAULT_LARGE_FN_LINES,
     warmup: DEFAULT_WARMUP_ROUNDS,
     warmupFns: DEFAULT_WARMUP_FNS,
     jobs: 1,
@@ -251,6 +331,7 @@ export function parseArgs(argv) {
     } else if (a === '--opt' && i + 1 < argv.length) args.opt = normalizeOptToken(argv[++i]);
     else if (a === '--budget' && i + 1 < argv.length) args.budget = Number(argv[++i]);
     else if (a === '--top' && i + 1 < argv.length) args.top = Number(argv[++i]);
+    else if (a === '--large-fn-lines' && i + 1 < argv.length) args.largeFnLines = Math.max(1, Number(argv[++i]));
     else if (a === '--warmup' && i + 1 < argv.length) args.warmup = Math.max(0, Number(argv[++i]));
     else if (a === '--warmup-fns' && i + 1 < argv.length) args.warmupFns = Math.max(0, Number(argv[++i]));
     else if (a === '--jobs' && i + 1 < argv.length) args.jobs = Math.max(1, Number(argv[++i]));
@@ -355,6 +436,10 @@ async function measureSingleCheckout(
     }
   }
 
+  const initMem = process.memoryUsage();
+  let peakHeapUsedBytes = initMem.heapUsed;
+  let peakRssBytes = initMem.rss;
+
   const records = [];
   for (const { file, data } of loaded) {
     for (const fn of data.functions) {
@@ -362,6 +447,9 @@ async function measureSingleCheckout(
       const t0 = process.hrtime.bigint();
       runOne(data, fn);
       const t1 = process.hrtime.bigint();
+      const mem = process.memoryUsage();
+      if (mem.heapUsed > peakHeapUsedBytes) peakHeapUsedBytes = mem.heapUsed;
+      if (mem.rss > peakRssBytes) peakRssBytes = mem.rss;
       const ms = Number(t1 - t0) / 1e6;
       const addrHex = typeof fn.address === 'number' || typeof fn.address === 'bigint'
         ? `0x${fn.address.toString(16)}`
@@ -381,6 +469,8 @@ async function measureSingleCheckout(
     checkoutDir,
     fileCount: loaded.length,
     warmedFunctions,
+    peakHeapUsedBytes,
+    peakRssBytes,
     records,
   };
 }
@@ -433,9 +523,17 @@ async function runCheckoutMeasurement(checkoutDir, dumpsDir, opt, options) {
   const records = [];
   let fileCount = 0;
   let warmedFunctions = 0;
+  let peakHeapUsedBytes = 0;
+  let peakRssBytes = 0;
   for (const s of shardRuns) {
     fileCount += s.fileCount;
     warmedFunctions += s.warmedFunctions || 0;
+    if (Number.isFinite(s.peakHeapUsedBytes) && s.peakHeapUsedBytes > peakHeapUsedBytes) {
+      peakHeapUsedBytes = s.peakHeapUsedBytes;
+    }
+    if (Number.isFinite(s.peakRssBytes) && s.peakRssBytes > peakRssBytes) {
+      peakRssBytes = s.peakRssBytes;
+    }
     for (const r of s.records) records.push(r);
   }
   return {
@@ -443,6 +541,10 @@ async function runCheckoutMeasurement(checkoutDir, dumpsDir, opt, options) {
     checkoutDir,
     fileCount,
     warmedFunctions,
+    peakHeapUsedBytes,
+    peakHeapMb: peakHeapUsedBytes / BYTES_PER_MB,
+    peakRssBytes,
+    peakRssMb: peakRssBytes / BYTES_PER_MB,
     stats: computeStats(records.map((r) => r.ms)),
     records,
   };
@@ -454,6 +556,9 @@ export async function runTiming(options) {
   const currentDir = path.resolve(options.currentDir);
   const warmup = Number.isFinite(options.warmup) ? options.warmup : DEFAULT_WARMUP_ROUNDS;
   const warmupFns = Number.isFinite(options.warmupFns) ? options.warmupFns : DEFAULT_WARMUP_FNS;
+  const largeFnLines = Number.isFinite(options.largeFnLines) && options.largeFnLines > 0
+    ? options.largeFnLines
+    : DEFAULT_LARGE_FN_LINES;
   const opts = resolveOptsForFilter(options.opts, options.filter, true);
   const results = [];
 
@@ -462,14 +567,21 @@ export async function runTiming(options) {
     const curRun = await runCheckoutMeasurement(currentDir, dumpsDir, opt, { ...options, warmup, warmupFns });
     const evaluation = evaluateBudget(baseRun.stats, curRun.stats, options.budget);
     const slowest = topSlowest(curRun.records, baseRun.records, options.top);
+    const largeFunctions = summarizeLargeFunctionWorstRatio(curRun.records, baseRun.records, largeFnLines);
     results.push({
       opt,
       fileCount: curRun.fileCount,
       baseWarmupCount: baseRun.warmedFunctions,
       currentWarmupCount: curRun.warmedFunctions,
+      basePeakHeapMb: baseRun.peakHeapMb,
+      currentPeakHeapMb: curRun.peakHeapMb,
+      peakHeapRatio: safeRatio(curRun.peakHeapUsedBytes, baseRun.peakHeapUsedBytes),
+      basePeakRssMb: baseRun.peakRssMb,
+      currentPeakRssMb: curRun.peakRssMb,
       base: baseRun.stats,
       current: curRun.stats,
       evaluation,
+      largeFunctions,
       slowest,
     });
   }
@@ -480,6 +592,7 @@ export async function runTiming(options) {
     budget: options.budget,
     warmup,
     warmupFns,
+    largeFnLines,
     filter: options.filter || '',
     maxFiles: options.maxFiles || 0,
     dumpsDir,
@@ -493,7 +606,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.dumpsDir) {
     process.stderr.write(
-      'Usage: node tools/validation/ida-view/timing.mjs --dumps <dumpdir> [--base <dir>] [--opts O2,O0] [--budget 2.0] [--top 10] [--warmup 1] [--warmup-fns 10] [--jobs 1] [--filter <substr>] [--max-files N] [--json]\n',
+      'Usage: node tools/validation/ida-view/timing.mjs --dumps <dumpdir> [--base <dir>] [--opts O2,O0] [--budget 2.0] [--top 10] [--large-fn-lines 100] [--warmup 1] [--warmup-fns 10] [--jobs 1] [--filter <substr>] [--max-files N] [--json]\n',
     );
     process.exit(2);
   }

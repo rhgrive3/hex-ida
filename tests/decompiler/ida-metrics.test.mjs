@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULT_WARMUP_FNS,
+  DEFAULT_LARGE_FN_LINES,
   extractOptFromFilter,
   resolveOptsForFilter,
   listDumpFiles,
@@ -14,9 +15,21 @@ import {
   computeStats,
   evaluateBudget,
   topSlowest,
+  summarizeLargeFunctionWorstRatio,
   formatTimingMarkdown,
   parseArgs as parseTimingArgs,
 } from '../../tools/validation/ida-view/timing.mjs';
+
+import {
+  DEFAULT_MEMORY_BUDGETS,
+  bytesToKb,
+  bytesToMb,
+  computeMemorySummary,
+  evaluateMemoryBudget,
+  topLargeFunctions,
+  formatMemoryMarkdown,
+  parseMemoryArgs,
+} from '../../tools/validation/ida-view/memory-bench.mjs';
 
 import {
   DEFAULT_BASE_LABEL,
@@ -1061,5 +1074,248 @@ test('gate CLI: --reexec-check runs real liftReexecutable tests end-to-end and p
     assert.equal(reexecStep.status, 'PASS');
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('timing: summarizeLargeFunctionWorstRatio and extended formatTimingMarkdown report peak heap and large-fn worst ratio', () => {
+  const baseRecs = [
+    { file: 'a.json', address: '0x10', name: 'small_fn', lines: 20, ms: 1.0 },
+    { file: 'a.json', address: '0x20', name: 'large_a', lines: 120, ms: 4.0 },
+    { file: 'a.json', address: '0x30', name: 'large_b', lines: 300, ms: 10.0 },
+  ];
+  const curRecs = [
+    { file: 'a.json', address: '0x10', name: 'small_fn', lines: 20, ms: 9.0 },
+    { file: 'a.json', address: '0x20', name: 'large_a', lines: 120, ms: 7.0 },
+    { file: 'a.json', address: '0x30', name: 'large_b', lines: 300, ms: 12.0 },
+  ];
+
+  const summary = summarizeLargeFunctionWorstRatio(curRecs, baseRecs, DEFAULT_LARGE_FN_LINES);
+  assert.equal(summary.minLines, 100);
+  assert.equal(summary.count, 2);
+  assert.ok(Math.abs(summary.worstRatio - 1.75) < 1e-9);
+  assert.equal(summary.worstFunction.name, 'large_a');
+  assert.equal(summary.worstFunction.lines, 120);
+
+  const empty = summarizeLargeFunctionWorstRatio(curRecs, baseRecs, 500);
+  assert.equal(empty.count, 0);
+  assert.equal(empty.worstRatio, null);
+  assert.equal(empty.worstFunction, null);
+
+  const args = parseTimingArgs(['--dumps', '/d', '--large-fn-lines', '150']);
+  assert.equal(args.largeFnLines, 150);
+
+  const md = formatTimingMarkdown({
+    pass: true,
+    budget: 2.0,
+    warmup: 1,
+    warmupFns: 10,
+    dumpsDir: '/d',
+    baseDir: '/b',
+    currentDir: '/c',
+    results: [
+      {
+        opt: 'O2',
+        fileCount: 1,
+        basePeakHeapMb: 80.5,
+        currentPeakHeapMb: 92.25,
+        peakHeapRatio: 92.25 / 80.5,
+        base: { count: 3, totalMs: 15, meanMs: 5, p50Ms: 4, p95Ms: 10, p99Ms: 10, maxMs: 10 },
+        current: { count: 3, totalMs: 28, meanMs: 9.333, p50Ms: 9, p95Ms: 12, p99Ms: 12, maxMs: 12 },
+        evaluation: { pass: true, ratios: { mean: 1.87, p50: 2.25, p95: 1.2, p99: 1.2, max: 1.2, total: 1.87 } },
+        largeFunctions: summary,
+        slowest: [{ rank: 1, name: 'large_b', address: '0x30', file: 'a.json', lines: 300, baseMs: 10, curMs: 12, ratio: 1.2 }],
+      },
+    ],
+  });
+  assert.match(md, /Peak Heap & Large-Function Worst Ratio Summary \(>= 100 lines\)/);
+  assert.match(md, /\| O2 \| 80\.50 \| 92\.25 \| 1\.15x \| 2 \| 1\.75x \| 1\.75x \| `large_a`/);
+});
+
+test('memory-bench: computeMemorySummary, evaluateMemoryBudget, topLargeFunctions, parseMemoryArgs, and formatMemoryMarkdown', () => {
+  const MB = 1024 * 1024;
+  const KB = 1024;
+  assert.equal(bytesToKb(2048), 2);
+  assert.equal(bytesToMb(2 * MB), 2);
+
+  const emptySummary = computeMemorySummary([]);
+  assert.equal(emptySummary.count, 0);
+  assert.equal(emptySummary.peakRssMb, 0);
+  assert.equal(emptySummary.totalAllocMb, 0);
+  assert.equal(emptySummary.meanHeapDeltaKb, 0);
+
+  const baseRecords = [
+    { file: 'a.json', address: '0x10', name: 'small', lines: 20, ms: 1.0, heapDeltaBytes: 10 * KB, rssBytes: 100 * MB, heapUsedBytes: 50 * MB },
+    { file: 'a.json', address: '0x20', name: 'huge', lines: 400, ms: 8.0, heapDeltaBytes: 200 * KB, rssBytes: 120 * MB, heapUsedBytes: 60 * MB },
+    { file: 'b.json', address: '0x30', name: 'mid', lines: 150, ms: 3.0, heapDeltaBytes: 90 * KB, rssBytes: 110 * MB, heapUsedBytes: 55 * MB },
+  ];
+  const curRecords = [
+    { file: 'a.json', address: '0x10', name: 'small', lines: 20, ms: 1.2, heapDeltaBytes: 12 * KB, rssBytes: 105 * MB, heapUsedBytes: 52 * MB },
+    { file: 'a.json', address: '0x20', name: 'huge', lines: 400, ms: 9.6, heapDeltaBytes: 240 * KB, rssBytes: 132 * MB, heapUsedBytes: 66 * MB },
+    { file: 'b.json', address: '0x30', name: 'mid', lines: 150, ms: 3.3, heapDeltaBytes: 108 * KB, rssBytes: 118 * MB, heapUsedBytes: 58 * MB },
+  ];
+
+  const baseSum = computeMemorySummary(baseRecords, { peakRssBytes: 120 * MB, peakHeapUsedBytes: 60 * MB });
+  const curSum = computeMemorySummary(curRecords, { peakRssBytes: 132 * MB, peakHeapUsedBytes: 66 * MB });
+
+  assert.equal(baseSum.count, 3);
+  assert.equal(baseSum.peakRssMb, 120);
+  assert.equal(baseSum.peakHeapUsedMb, 60);
+  assert.equal(baseSum.meanHeapDeltaKb, 100);
+  assert.equal(curSum.peakRssMb, 132);
+  assert.equal(curSum.peakHeapUsedMb, 66);
+  assert.equal(curSum.meanHeapDeltaKb, 120);
+
+  const okEval = evaluateMemoryBudget(baseSum, curSum, DEFAULT_MEMORY_BUDGETS);
+  assert.equal(okEval.pass, true);
+  assert.equal(okEval.reason, 'within_budget');
+  assert.ok(Math.abs(okEval.ratios.peakRss - 1.1) < 1e-9);
+  assert.ok(Math.abs(okEval.ratios.peakHeapUsed - 1.1) < 1e-9);
+  assert.ok(Math.abs(okEval.ratios.totalAlloc - 1.2) < 1e-9);
+
+  const rssOver = evaluateMemoryBudget(baseSum, curSum, { maxRssMb: 128, maxHeapMb: 256, maxRatio: 1.5 });
+  assert.equal(rssOver.pass, false);
+  assert.match(rssOver.reason, /peak RSS 132\.0 MB > 128\.0 MB/);
+
+  const heapOver = evaluateMemoryBudget(baseSum, curSum, { maxRssMb: 512, maxHeapMb: 64, maxRatio: 1.5 });
+  assert.equal(heapOver.pass, false);
+  assert.match(heapOver.reason, /peak HeapUsed 66\.0 MB > 64\.0 MB/);
+
+  const ratioOver = evaluateMemoryBudget(baseSum, curSum, { maxRssMb: 512, maxHeapMb: 256, maxRatio: 1.05 });
+  assert.equal(ratioOver.pass, false);
+  assert.match(ratioOver.reason, /peak RSS ratio 1\.10x > 1\.05x/);
+
+  const emptyEval = evaluateMemoryBudget(emptySummary, curSum, DEFAULT_MEMORY_BUDGETS);
+  assert.equal(emptyEval.pass, false);
+  assert.equal(emptyEval.reason, 'no_functions_measured');
+
+  const top2 = topLargeFunctions(curRecords, baseRecords, 2);
+  assert.equal(top2.length, 2);
+  assert.equal(top2[0].name, 'huge');
+  assert.equal(top2[0].lines, 400);
+  assert.ok(Math.abs(top2[0].heapRatio - 1.2) < 1e-9);
+  assert.ok(Math.abs(top2[0].msRatio - 1.2) < 1e-9);
+  assert.equal(top2[1].name, 'mid');
+  assert.equal(top2[1].lines, 150);
+
+  const parsed = parseMemoryArgs([
+    '--dumps', '/d',
+    '--base', '/b',
+    '--opts', 'O2,O0',
+    '--top', '5',
+    '--rss-budget-mb', '400',
+    '--heap-budget-mb', '200',
+    '--ratio-budget', '1.25',
+    '--out', '/tmp/m.json',
+    '--md-out', '/tmp/m.md',
+    '--json',
+  ]);
+  assert.equal(parsed.dumpsDir, '/d');
+  assert.equal(parsed.baseDir, '/b');
+  assert.deepEqual(parsed.opts, ['O2', 'O0']);
+  assert.equal(parsed.top, 5);
+  assert.equal(parsed.rssBudgetMb, 400);
+  assert.equal(parsed.heapBudgetMb, 200);
+  assert.equal(parsed.ratioBudget, 1.25);
+  assert.equal(parsed.outFile, '/tmp/m.json');
+  assert.equal(parsed.mdOutFile, '/tmp/m.md');
+  assert.equal(parsed.json, true);
+
+  const md = formatMemoryMarkdown({
+    pass: true,
+    budgets: DEFAULT_MEMORY_BUDGETS,
+    warmup: 1,
+    warmupFns: 10,
+    filter: '_O2_',
+    dumpsDir: '/d',
+    baseDir: '/b',
+    currentDir: '/c',
+    results: [
+      {
+        opt: 'O2',
+        fileCount: 2,
+        base: baseSum,
+        current: curSum,
+        evaluation: okEval,
+        topLarge: top2,
+      },
+    ],
+  });
+  assert.match(md, /Memory Budget Check \(iPad limits: Peak RSS <= 512 MB, Peak Heap <= 256 MB, Ratio <= 1\.50x\)/);
+  assert.match(md, /Overall: \*\*PASS\*\*/);
+  assert.match(md, /\| O2 \| 2 \| 3 \| Peak RSS \(MB\) \| 120\.00 \| 132\.00 \| 1\.10x \| \*\*PASS\*\* \|/);
+  assert.match(md, /\|  \|  \|  \| Peak HeapUsed \(MB\) \| 60\.00 \| 66\.00 \| 1\.10x \|  \|/);
+  assert.match(md, /Top 2 Largest Functions — Heap Delta & Time \(O2\)/);
+  assert.match(md, /`huge` \(0x20\)/);
+});
+
+test('memory-bench CLI: end-to-end measurement outputs JSON & Markdown and enforces iPad memory budget', () => {
+  const workDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-mem-bench-test-'));
+  try {
+    const sampleDump = {
+      symAt: {},
+      functions: [
+        {
+          address: 4096,
+          name: 'add_two',
+          strings: {},
+          lines: [
+            { kind: 'sig', indent: 0, text: 'uint64 add_two(uint64 a1, uint64 a2)' },
+            { kind: 'ctrl', indent: 0, text: '{' },
+            { kind: 'stmt', indent: 1, text: 'uint64 x0 = a1;' },
+            { kind: 'stmt', indent: 1, text: 'uint64 x1 = a2;' },
+            { kind: 'stmt', indent: 1, text: 'return x0 + x1;' },
+            { kind: 'ctrl', indent: 0, text: '}' },
+          ],
+        },
+        {
+          address: 4160,
+          name: 'bigger_fn',
+          strings: {},
+          lines: [
+            { kind: 'sig', indent: 0, text: 'uint64 bigger_fn(uint64 a1)' },
+            { kind: 'ctrl', indent: 0, text: '{' },
+            ...Array.from({ length: 12 }, (_, i) => ({
+              kind: 'stmt',
+              indent: 1,
+              text: `uint64 v${i} = a1 + ${i};`,
+            })),
+            { kind: 'stmt', indent: 1, text: 'return v11;' },
+            { kind: 'ctrl', indent: 0, text: '}' },
+          ],
+        },
+      ],
+    };
+    fs.writeFileSync(path.join(workDir, '1__1_clang_O2_no_g.json'), JSON.stringify(sampleDump));
+
+    const script = path.join(REPO_ROOT, 'tools/validation/ida-view/memory-bench.mjs');
+    const mdOut = path.join(workDir, 'mem.md');
+    const okRun = spawnSync(
+      process.execPath,
+      [script, '--dumps', workDir, '--base', REPO_ROOT, '--filter', '_O2_', '--top', '2', '--warmup', '1', '--md-out', mdOut, '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(okRun.status, 0, `expected exit 0, got ${okRun.status}: ${okRun.stderr}`);
+    const parsed = JSON.parse(okRun.stdout);
+    assert.equal(parsed.pass, true);
+    assert.equal(parsed.results.length, 1);
+    assert.equal(parsed.results[0].opt, 'O2');
+    assert.equal(parsed.results[0].current.count, 2);
+    assert.ok(parsed.results[0].current.peakRssMb > 0);
+    assert.ok(parsed.results[0].current.peakHeapUsedMb > 0);
+    assert.equal(parsed.results[0].topLarge.length, 2);
+    assert.equal(parsed.results[0].topLarge[0].name, 'bigger_fn');
+    assert.match(fs.readFileSync(mdOut, 'utf8'), /Memory Budget Check/);
+
+    const failRun = spawnSync(
+      process.execPath,
+      [script, '--dumps', workDir, '--base', REPO_ROOT, '--filter', '_O2_', '--heap-budget-mb', '0.01', '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(failRun.status, 1, 'impossible heap budget must exit 1');
+    const parsedFail = JSON.parse(failRun.stdout);
+    assert.equal(parsedFail.pass, false);
+    assert.match(parsedFail.results[0].evaluation.reason, /peak HeapUsed/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
