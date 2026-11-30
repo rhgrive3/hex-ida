@@ -30,6 +30,7 @@ import { normalizeUnifiedMetadata } from './apple/unified-metadata-normalizer.js
 import { buildVirtualFolderTree } from './virtual-tree.js';
 import { buildSemanticNames } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
+import { classifyTinyFunctions } from './tiny-func-classifier.js';
 
 export {
   scanArm64RmwFields,
@@ -61,6 +62,7 @@ export {
   buildVirtualFolderTree,
   buildSemanticNames,
   aggregateClassFields,
+  classifyTinyFunctions,
 };
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -883,6 +885,7 @@ export function runWasmStructuralAnalysis(opts = {}) {
     virtualTree: null,
     semanticNames: null,
     classFields: null,
+    tinyFunctions: null,
     textVa: null,
   };
 
@@ -1228,6 +1231,23 @@ export function runWasmStructuralAnalysis(opts = {}) {
     }
   }
 
+  if (normalizedFns.length > 0 && o.codeBytes instanceof Uint8Array && xrefTextVa != null) {
+    try {
+      const tiny = classifyTinyFunctions({
+        functions: normalizedFns,
+        codeBytes: o.codeBytes,
+        textVa: xrefTextVa,
+        arch: arch || 'arm64',
+      });
+      if (tiny && tiny.byAddress && tiny.byAddress.size > 0) {
+        out.tinyFunctions = tiny;
+      }
+    } catch (err) {
+      out.tinyFunctions = null;
+      if (typeof o.onError === 'function') o.onError('tinyFunctions', err);
+    }
+  }
+
   const hasTreeInputs = Boolean(
     (out.unifiedMetadata && out.unifiedMetadata.classes?.length > 0)
     || (out.cxxRtti && (out.cxxRtti.classes?.length > 0 || out.cxxRtti.byFunction?.size > 0))
@@ -1247,9 +1267,12 @@ export function runWasmStructuralAnalysis(opts = {}) {
         apisByFunc,
         callgraph: cgEdges,
         symbols: o.symbols ?? null,
+        tinyFunctions: out.tinyFunctions,
       });
       if (tree) {
-        out.virtualTree = tree;
+        out.virtualTree = out.tinyFunctions && !tree.tinyFunctions
+          ? { ...tree, tinyFunctions: out.tinyFunctions }
+          : tree;
       }
     } catch (err) {
       out.virtualTree = null;

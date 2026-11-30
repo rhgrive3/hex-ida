@@ -1069,6 +1069,7 @@ export class V6Workbench {
           virtualTreeFolders: 0,
           semanticNames: 0,
           classFieldLayouts: 0,
+          tinyFunctions: 0,
         },
       };
     }
@@ -1180,6 +1181,9 @@ export class V6Workbench {
     const classFields = wasmAnalysis.classFields && typeof wasmAnalysis.classFields === 'object'
       ? wasmAnalysis.classFields
       : null;
+    const tinyFunctions = wasmAnalysis.tinyFunctions && typeof wasmAnalysis.tinyFunctions === 'object'
+      ? wasmAnalysis.tinyFunctions
+      : null;
 
     const cxxClassByFunc = new Map();
     const rawCxxByFunc = cxxRtti?.byFunction;
@@ -1252,6 +1256,7 @@ export class V6Workbench {
       virtualTree,
       semanticNames,
       classFields,
+      tinyFunctions,
       xrefByFunc,
       vtablesByFunc,
       rmwCountByFunc,
@@ -1270,6 +1275,15 @@ export class V6Workbench {
     const virtualTreeFolders = treeNodes instanceof Map
       ? treeNodes.size
       : (treeNodes && typeof treeNodes === 'object' ? Object.keys(treeNodes).length : 0);
+    const tinyFunctionsCount = tinyFunctions?.byAddress instanceof Map
+      ? tinyFunctions.byAddress.size
+      : (tinyFunctions instanceof Map
+        ? tinyFunctions.size
+        : (typeof tinyFunctions?.counts?.total === 'number'
+          ? tinyFunctions.counts.total
+          : (tinyFunctions?.byAddress && typeof tinyFunctions.byAddress === 'object'
+            ? Object.keys(tinyFunctions.byAddress).length
+            : 0)));
     return {
       ok: true,
       counts: {
@@ -1285,6 +1299,7 @@ export class V6Workbench {
         virtualTreeFolders,
         semanticNames: hasLazySemMap ? rawSemByFunc.size : semanticNameByFunc.size,
         classFieldLayouts: classFieldsByName.size,
+        tinyFunctions: tinyFunctionsCount,
       },
     };
   }
@@ -1303,6 +1318,10 @@ export class V6Workbench {
 
   getVirtualTree() {
     return this._wasmIndex?.virtualTree ?? this._wasmAnalysis?.virtualTree ?? null;
+  }
+
+  getTinyFunctions() {
+    return this._wasmIndex?.tinyFunctions ?? this._wasmAnalysis?.tinyFunctions ?? null;
   }
 
   getSemanticName(va) {

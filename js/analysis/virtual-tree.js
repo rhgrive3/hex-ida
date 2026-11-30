@@ -80,6 +80,12 @@ class LazyFolderMap extends Map {
     }
     return false;
   }
+  _getAssigned(key) {
+    const v = super.get(key);
+    if (v !== undefined || super.has(key)) return v;
+    if (this._deleted !== null && this._deleted.has(key)) return undefined;
+    return this._resolveLazySourceFolderId(key);
+  }
   has(key) {
     if (super.has(key)) return true;
     return this._isLazyPresent(key);
@@ -225,6 +231,16 @@ const DEFAULT_MAX_NODES = 250000;
 const DEFAULT_MAX_DEPTH = 32;
 const UTILITY_HUB_CALLER_LIMIT = 16;
 const MAX_CALLGRAPH_HOPS = 2;
+const VA_LOCALITY_MAX_GAP_FUNCS = 64;
+const VA_LOCALITY_MAX_SPAN_BYTES = 262144n; // 256 KB
+const VA_LOCALITY_GENERIC_BUCKETS = new Set([
+  ROOT_ID,
+  UNCLASSIFIED_ID,
+  'ObjC',
+  'Roles',
+  'Modules',
+  'Shared',
+]);
 
 const ROLE_ORDER = Object.freeze([
   'Security',
@@ -737,6 +753,101 @@ function createUnifiedFolderResolver(cppFolderNodeCache, objcFolderNodeCache, sw
   };
 }
 
+function isSyntheticSharedBucket(node) {
+  if (!node) return false;
+  return node.kind === 'namespace'
+    && (node.label === 'Shared' || node.id === 'Shared' || node.id.endsWith('/Shared'));
+}
+
+function isTier1FolderNode(node) {
+  if (!node) return false;
+  if (
+    node.id === ROOT_ID
+    || node.kind === 'root'
+    || node.kind === 'unclassified'
+    || node.kind === 'helpers'
+    || node.kind === 'role'
+  ) {
+    return false;
+  }
+  return node.source === 'cxx-rtti' || node.source === 'objc' || node.source === 'swift';
+}
+
+function isValidSharedNamespaceNode(node) {
+  if (!node) return false;
+  if (
+    node.id === ROOT_ID
+    || node.kind === 'root'
+    || node.kind === 'unclassified'
+    || node.kind === 'role'
+    || node.kind === 'helpers'
+  ) {
+    return false;
+  }
+  if (VA_LOCALITY_GENERIC_BUCKETS.has(node.id)) return false;
+  if (isSyntheticSharedBucket(node)) return false;
+  return true;
+}
+
+function resolveVaLocalityTarget(nodes, folderIdL, folderIdR) {
+  const nodeL = nodes.get(folderIdL);
+  const nodeR = nodes.get(folderIdR);
+  if (!isTier1FolderNode(nodeL) || !isTier1FolderNode(nodeR)) return null;
+
+  // Case A: Exact folder match (same non-root Tier-1 folder)
+  if (folderIdL === folderIdR) {
+    if (VA_LOCALITY_GENERIC_BUCKETS.has(folderIdL)) return null;
+    if (isSyntheticSharedBucket(nodeL)) {
+      let parent = nodeL.parentId ? nodes.get(nodeL.parentId) : null;
+      while (parent && parent.id !== ROOT_ID) {
+        if (isValidSharedNamespaceNode(parent)) {
+          return { folderId: parent.id, reason: 'va-locality-ns' };
+        }
+        parent = parent.parentId ? nodes.get(parent.parentId) : null;
+      }
+      return null;
+    }
+    return {
+      folderId: folderIdL,
+      reason: nodeL.kind === 'class' ? 'va-locality-class' : 'va-locality-ns',
+    };
+  }
+
+  // Case B: Shared Namespace/Parent Sandwich (deepest shared non-root ancestor, excluding generic/Shared buckets)
+  const ancestorsL = new Set();
+  let cur = nodeL;
+  while (cur && cur.id !== ROOT_ID) {
+    ancestorsL.add(cur.id);
+    cur = cur.parentId ? nodes.get(cur.parentId) : null;
+  }
+
+  cur = nodeR;
+  while (cur && cur.id !== ROOT_ID) {
+    if (ancestorsL.has(cur.id)) {
+      if (isValidSharedNamespaceNode(cur)) {
+        return { folderId: cur.id, reason: 'va-locality-ns' };
+      }
+      if (!isSyntheticSharedBucket(cur)) return null;
+    }
+    cur = cur.parentId ? nodes.get(cur.parentId) : null;
+  }
+
+  return null;
+}
+
+function createGetFunctionSource(nodes, functionToFolderId, vaLocalityByAddr) {
+  return function getFunctionSource(va) {
+    const addr = typeof va === 'bigint' ? (va >= 0n ? va : null) : toBigIntOrNull(va);
+    if (addr == null) return null;
+    const vaLoc = vaLocalityByAddr.get(addr);
+    if (vaLoc !== undefined) return vaLoc;
+    const folderId = functionToFolderId.get(addr);
+    if (!folderId) return null;
+    const node = nodes.get(folderId);
+    return node ? node.source : null;
+  };
+}
+
 function createGetChildren(nodes) {
   return function getChildren(folderId, childOpts = {}) {
     const targetId = typeof folderId === 'string' && folderId ? folderId : ROOT_ID;
@@ -874,6 +985,7 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
  *   rootId: string,
  *   nodes: Map<string, object>,
  *   functionToFolderId: Map<bigint, string>,
+ *   vaLocalityByAddr: Map<bigint, 'va-locality-class' | 'va-locality-ns'>,
  *   completeness: 'complete' | 'partial',
  *   truncated: boolean,
  *   stats: {
@@ -883,9 +995,13 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
  *     tier2Count: number,
  *     tier3Count: number,
  *     tier4Count: number,
+ *     vaLocalityCount: number,
+ *     vaLocalityClassCount: number,
+ *     vaLocalityNamespaceCount: number,
  *     elapsedMs: number,
  *   },
  *   getChildren: (folderId: string, opts?: { offset?: number, limit?: number }) => object,
+ *   getFunctionSource: (va: bigint | number | string) => string | null,
  *   search: (query: string, opts?: { limit?: number }) => object,
  * }}
  */
@@ -1208,6 +1324,52 @@ export function buildVirtualFolderTree(opts = {}) {
   let tier2Count = 0;
   let tier3Count = 0;
   let tier4Count = 0;
+  let vaLocalityCount = 0;
+  let vaLocalityClassCount = 0;
+  let vaLocalityNamespaceCount = 0;
+  const vaLocalityByAddr = new Map();
+
+  const runVaLocalityPass = (sortedAddrs) => {
+    const len = sortedAddrs.length;
+    if (tier1Count < 2 || len < 3) return;
+
+    let prevT1Idx = -1;
+    let prevT1FolderId = null;
+
+    for (let i = 0; i < len; i++) {
+      const va = sortedAddrs[i];
+      const folderId = functionToFolderId.get(va);
+      if (folderId === undefined) continue;
+      const folderNode = nodes.get(folderId);
+      if (!isTier1FolderNode(folderNode)) continue;
+
+      if (prevT1Idx >= 0 && i > prevT1Idx + 1) {
+        const gapCount = i - prevT1Idx - 1;
+        const vaSpan = va - sortedAddrs[prevT1Idx];
+        if (gapCount <= VA_LOCALITY_MAX_GAP_FUNCS && vaSpan <= VA_LOCALITY_MAX_SPAN_BYTES) {
+          const target = resolveVaLocalityTarget(nodes, prevT1FolderId, folderId);
+          if (target !== null) {
+            const targetFolderId = target.folderId;
+            const reason = target.reason;
+            for (let k = prevT1Idx + 1; k < i; k++) {
+              const candVa = sortedAddrs[k];
+              if (functionToFolderId._hasAssigned(candVa)) continue;
+              if (assignFunction(candVa, targetFolderId)) {
+                vaLocalityByAddr.set(candVa, reason);
+                tier3Count++;
+                vaLocalityCount++;
+                if (reason === 'va-locality-class') vaLocalityClassCount++;
+                else vaLocalityNamespaceCount++;
+              }
+            }
+          }
+        }
+      }
+
+      prevT1Idx = i;
+      prevT1FolderId = folderId;
+    }
+  };
 
   // Pre-index pre-split C++ class names from cxxRtti.classes (usable in both unifiedMetadata and cxxRtti paths).
   const cppPreSplitByClass = new Map();
@@ -1753,12 +1915,76 @@ export function buildVirtualFolderTree(opts = {}) {
 
   let preSortedUnclassNode = null;
   if (fastBigIntFunctions) {
+    const fnList = o.functions;
+    const fnListLen = fnList.length;
+
+    // --- Tier 3b: Linker VA-locality (sandwich) pass before Tier 4 ---
+    if (tier1Count >= 2 && fnListLen > 0) {
+      let fnSortedUnique = true;
+      let tier1SeenInFnList = 0;
+      let prevVa = -1n;
+      for (let i = 0; i < fnListLen; i++) {
+        const va = fnList[i];
+        if (va < 0n || va <= prevVa) {
+          fnSortedUnique = false;
+          break;
+        }
+        prevVa = va;
+        const fid = functionToFolderId._getAssigned(va);
+        if (fid != null && isTier1FolderNode(nodes.get(fid))) tier1SeenInFnList++;
+      }
+      if (fnSortedUnique && tier1SeenInFnList === tier1Count) {
+        runVaLocalityPass(fnList);
+      } else if (fnSortedUnique) {
+        const missingTier1 = [];
+        for (const [va, fid] of functionToFolderId.entries()) {
+          if (va >= 0n && isTier1FolderNode(nodes.get(fid)) && !binarySearchBigInt(fnList, va)) {
+            missingTier1.push(va);
+          }
+        }
+        const missingLen = missingTier1.length;
+        if (missingLen === 0) {
+          runVaLocalityPass(fnList);
+        } else {
+          if (missingLen > 1) missingTier1.sort(compareBigInt);
+          const merged = new Array(fnListLen + missingLen);
+          let i = 0;
+          let j = 0;
+          let w = 0;
+          while (i < fnListLen && j < missingLen) {
+            const a = fnList[i];
+            const b = missingTier1[j];
+            if (a < b) {
+              merged[w++] = a;
+              i++;
+            } else {
+              merged[w++] = b;
+              j++;
+            }
+          }
+          while (i < fnListLen) merged[w++] = fnList[i++];
+          while (j < missingLen) merged[w++] = missingTier1[j++];
+          runVaLocalityPass(merged);
+        }
+      } else {
+        const allSet = new Set();
+        for (let i = 0; i < fnListLen; i++) {
+          const va = fnList[i];
+          if (va >= 0n) allSet.add(va);
+        }
+        for (const va of functionToFolderId.keys()) {
+          if (va >= 0n) allSet.add(va);
+        }
+        const sortedAll = Array.from(allSet);
+        sortedAll.sort(compareBigInt);
+        runVaLocalityPass(sortedAll);
+      }
+    }
+
     // Fast-path Tier 4 directly without building a 150k+ BigInt Set or re-hashing Unclassified into Map.
     let unclassifiedFolderId = null;
     let unclassifiedNode = null;
     let unclassifiedAddrs = null;
-    const fnList = o.functions;
-    const fnListLen = fnList.length;
     let isStrictlyAsc = true;
     let prevUnclass = -1n;
     const lazySource = functionToFolderId._lazySource;
@@ -2178,6 +2404,9 @@ export function buildVirtualFolderTree(opts = {}) {
       }
     }
 
+    // --- Tier 3b: Linker VA-locality (sandwich) pass before Tier 4 ---
+    runVaLocalityPass(allFuncAddrs);
+
     // --- Tier 4: Unclassified (lazily backed in LazyFolderMap, zero super.set overhead) ---
     let unclassifiedFolderId = null;
     let unclassifiedNode = null;
@@ -2232,12 +2461,14 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const symbolsRef = o.symbols && typeof o.symbols === 'object' ? o.symbols : null;
   const getChildren = createGetChildren(nodes);
+  const getFunctionSource = createGetFunctionSource(nodes, functionToFolderId, vaLocalityByAddr);
   const search = createSearch(nodes, functionToFolderId, symbolsRef, explicitFnNames, searchMethodsByFn);
 
   return {
     rootId: ROOT_ID,
     nodes,
     functionToFolderId,
+    vaLocalityByAddr,
     completeness,
     truncated,
     stats: {
@@ -2247,9 +2478,13 @@ export function buildVirtualFolderTree(opts = {}) {
       tier2Count,
       tier3Count,
       tier4Count,
+      vaLocalityCount,
+      vaLocalityClassCount,
+      vaLocalityNamespaceCount,
       elapsedMs,
     },
     getChildren,
+    getFunctionSource,
     search,
   };
 }

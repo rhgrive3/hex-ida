@@ -2004,6 +2004,525 @@ void test_r2_neon_stack_tailcall_and_abi() {
   hex::decompiler::passes::set_general_scratch_arena(nullptr);
 }
 
+
+void test_r3_fmov_adrp_and_fp_ldp() {
+  hex::Arena arena;
+  arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+  alignas(16) static uint8_t s_scratch[256u * 1024u];
+  hex::Arena scratch;
+  scratch.init_fixed(s_scratch, sizeof(s_scratch));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  // (1) FMOV Wd, Sn after 64-bit LDR d0, [global] / FMOV d0, xM preserves raw low 32 bits
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x90000001u,  // 0: adrp x1, page
+      0xFD442020u,  // 1: ldr d0, [x1, #2112]
+      0x1E260000u,  // 2: fmov w0, s0
+      kRet,         // 3: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 4u, 0x1000A0000ULL, "r3_fmov_raw_d0_global", 21u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "(uint64)(uint32_t)__hex_f64_to_u64(d0)"));
+    assert(!contains(txt, len, "__hex_f32_to_u32((float)d0)"));
+  }
+
+  // (1b) FMOV Wd, Sn after FMOV d0, x0 (raw 64-bit GPR->FP) preserves raw low 32 bits
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x9E670000u,  // 0: fmov d0, x0
+      0x1E260000u,  // 1: fmov w0, s0
+      kRet,         // 2: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000A1000ULL, "r3_fmov_raw_d0_gpr", 18u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "(uint64)(uint32_t)__hex_f64_to_u64(d0)"));
+    assert(!contains(txt, len, "__hex_f32_to_u32((float)d0)"));
+  }
+
+  // (1c) FMOV Wd, Sn after 32-bit s0 write (LDR s0 / FADD s0 / SCVTF s0) still uses __hex_f32_to_u32((float)d0)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x1E220000u,  // 0: scvtf s0, w0
+      0x1E260000u,  // 1: fmov w0, s0
+      kRet,         // 2: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000A2000ULL, "r3_fmov_true_f32", 16u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "__hex_f32_to_u32((float)d0)"));
+    assert(!contains(txt, len, "__hex_f64_to_u64(d0)"));
+  }
+
+  // (2) Pre-BL x2/x3 argument writes are preserved before BL (mbpp-0063_O0 pattern)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xA9BE7BFDu,  // 0: stp x29, x30, [sp, #-32]!
+      0x910003FDu,  // 1: mov x29, sp
+      0xF9000FE0u,  // 2: str x0, [sp, #24]
+      0xB90017E1u,  // 3: str w1, [sp, #20]
+      0x90000000u,  // 4: adrp x0, 0x1000A3000
+      0x91205003u,  // 5: add x3, x0, #0x814
+      0xD2800482u,  // 6: mov x2, #36
+      0xB94017E1u,  // 7: ldr w1, [sp, #20]
+      0xF9400FE0u,  // 8: ldr x0, [sp, #24]
+      0x97FFFF88u,  // 9: bl external
+      0xD503201Fu,  // 10: nop
+      0xA8C27BFDu,  // 11: ldp x29, x30, [sp], #32
+      kRet,         // 12: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 13u, 0x1000A384CULL, "r3_pre_bl_args", 14u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "x3 = (uintptr_t)(&global_1000A3814);"));
+    assert(contains(txt, len, "x2 = 36;"));
+  }
+
+  // (3) Non-dominating ADRP before early-exit RET must not leak across branch target (mbpp-0180_O1 pattern)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x35000081u,  // 0: cbnz w1, +16 -> 4
+      0x90000000u,  // 1: adrp x0, 0
+      0x912F2000u,  // 2: add x0, x0, #0xbc8
+      kRet,         // 3: ret
+      0xF9400000u,  // 4: ldr x0, [x0]
+      kRet,         // 5: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x914ULL, "r3_adrp_no_leak_after_ret", 25u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "x0 = *(uint64 *)(uintptr_t)x0;"));
+    assert(!contains(txt, len, "global_0"));
+  }
+
+  // (4) FP LDP s1, s0 syncs q1/q0 when consumed by NEON vector ops (mbpp-0515_O3 / mbpp-0779_O3 pattern)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x2D400001u,  // 0: ldp s1, s0, [x0]
+      0x0EA08422u,  // 1: add v2.2s, v1.2s, v0.2s
+      0x0E043C40u,  // 2: mov w0, v2.s[0]
+      kRet,         // 3: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 4u, 0x1000A5000ULL, "r3_fp_ldp_neon_sync", 19u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "q1 = (uint128)(*(uint32_t *)(uintptr_t)x0);"));
+    assert(contains(txt, len, "q0 = (uint128)(*(uint32_t *)((uintptr_t)(x0) + 4));"));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
+
+void test_r3_fp_neon_live_in_and_float_params() {
+  hex::Arena arena;
+  arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+  alignas(16) static uint8_t scratch_buf[256u * 1024u];
+  hex::Arena scratch;
+  scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  // (1) Bug 1a: mlVectorScale pattern (fmul v2.2s, v2.2s, v0.s[0]) seeds q0 from float fa1
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xFD400022u,  // 0: ldr d2, [x1]
+      0x0F809042u,  // 1: fmul v2.2s, v2.2s, v0.s[0]
+      0xFD000002u,  // 2: str d2, [x0]
+      kRet,         // 3: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 4u, 0x1000A6000ULL, "r3_neon_livein_fmul_elem", 24u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "r3_neon_livein_fmul_elem(uint64 a1, uint64 a2, float fa1)"));
+    assert(contains(txt, len, "uint128 q0 = (uint128)__hex_f32_to_u32(fa1);"));
+    assert(!contains(txt, len, "uint128 q0 = 0;"));
+  }
+
+  // (2) Bug 1b: INS element (mov v0.s[1], v1.s[0]) and DUP element (dup v2.4s, v2.s[0]) seed q0/q1/q2 from float fa1/fa2/fa3
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x6E0C0420u,  // 0: mov v0.s[1], v1.s[0]
+      0x4E040442u,  // 1: dup v2.4s, v2.s[0]
+      0xFD000000u,  // 2: str d0, [x0]
+      0x3D800402u,  // 3: str q2, [x0, #16]
+      kRet,         // 4: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 5u, 0x1000A6100ULL, "r3_neon_livein_ins_dup", 22u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "r3_neon_livein_ins_dup(uint64 a1, float fa1, float fa2, float fa3)"));
+    assert(contains(txt, len, "uint128 q0 = (uint128)__hex_f32_to_u32(fa1);"));
+    assert(contains(txt, len, "uint128 q1 = (uint128)__hex_f32_to_u32(fa2);"));
+    assert(contains(txt, len, "uint128 q2 = (uint128)__hex_f32_to_u32(fa3);"));
+  }
+
+  // (3) Bug 1c: Double-precision live-in NEON (dup v0.2d, v0.d[0]) seeds q0 from double fa1 via __hex_f64_to_u64
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x4E080400u,  // 0: dup v0.2d, v0.d[0]
+      0x3D800000u,  // 1: str q0, [x0]
+      kRet,         // 2: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000A6200ULL, "r3_neon_livein_dup_f64", 22u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "r3_neon_livein_dup_f64(uint64 a1, double fa1)"));
+    assert(contains(txt, len, "uint128 q0 = (uint128)__hex_f64_to_u64(fa1);"));
+  }
+
+  // (4) Bug 2a: lib3ds_vector_make pattern (str s0/s1/s2, [x0, #off]) emits float params, not double
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xBD000000u,  // 0: str s0, [x0]
+      0xBD000401u,  // 1: str s1, [x0, #4]
+      0xBD000802u,  // 2: str s2, [x0, #8]
+      kRet,         // 3: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 4u, 0x1000A6300ULL, "r3_fp_str_float_params", 22u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "r3_fp_str_float_params(uint64 a1, float fa1, float fa2, float fa3)"));
+    assert(!contains(txt, len, "double fa"));
+  }
+
+  // (5) Bug 2b: setVec4f pattern (stp s0, s1, [x0]; stp s2, s3, [x0, #8]) emits float params
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x2D000400u,  // 0: stp s0, s1, [x0]
+      0x2D010C02u,  // 1: stp s2, s3, [x0, #8]
+      kRet,         // 2: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000A6400ULL, "r3_fp_stp_float_params", 22u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "r3_fp_stp_float_params(uint64 a1, float fa1, float fa2, float fa3, float fa4)"));
+    assert(!contains(txt, len, "double fa"));
+  }
+
+  // (6) Bug 2c: obdRevConvert_4D pattern (fcvtzs w0, s0) emits float param; double stays double
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x1E380000u,  // 0: fcvtzs w0, s0
+      0x11000400u,  // 1: add w0, w0, #1
+      kRet,         // 2: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000A6500ULL, "r3_fp_fcvtzs_float_param", 24u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "int r3_fp_fcvtzs_float_param(float fa1)"));
+    assert(!contains(txt, len, "double fa1"));
+  }
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xFD000000u,  // 0: str d0, [x0]
+      0x9E780020u,  // 1: fcvtzs x0, d1
+      kRet,         // 2: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000A6600ULL, "r3_fp_double_params_preserved", 29u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r3_fp_double_params_preserved(uint64 a1, double fa1, double fa2)"));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
+static void test_r4_simd_fneg_fcvtn_livein_fp_ret_stack_args_adrp_spill() {
+  hex::Arena arena;
+  arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+  hex::Arena scratch;
+  static uint8_t r4_scratch_buf[2 * 1024 * 1024];
+  scratch.init_fixed(r4_scratch_buf, sizeof(r4_scratch_buf));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  const uint32_t kRet = 0xD65F03C0u;
+
+  // (1a) Bug 1: AdvSIMD FNEG (.2s / .4s / .2d) with dN <-> qN sync (eb-0095 / eb-0379)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xFD400001u,  // 0: ldr d1, [x0]
+      0xBD400800u,  // 1: ldr s0, [x0, #8]
+      0x2EA0F821u,  // 2: fneg v1.2s, v1.2s
+      0x1E214000u,  // 3: fneg s0, s0
+      0xFD000001u,  // 4: str d1, [x0]
+      0xBD000800u,  // 5: str s0, [x0, #8]
+      kRet,         // 6: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 7u, 0x1000B0000ULL, "r4_fneg_2s_sync", 15u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r4_fneg_2s_sync(uint64 a1)"));
+    assert(contains(txt, len, "q1 = (uint128)(*(uint64 *)(uintptr_t)x0);"));
+    assert(contains(txt, len, "__hex_f32_to_u32(-__a) << (__k * 32)"));
+    assert(contains(txt, len, "*(uint64 *)(uintptr_t)x0 = (uint64_t)q1;"));
+    assert(!contains(txt, len, "unhandled"));
+  }
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x3DC00000u,  // 0: ldr q0, [x0]
+      0x6EA0F800u,  // 1: fneg v0.4s, v0.4s
+      0x3D800000u,  // 2: str q0, [x0]
+      0x3DC00401u,  // 3: ldr q1, [x0, #16]
+      0x6EE0F821u,  // 4: fneg v1.2d, v1.2d
+      0x3D800401u,  // 5: str q1, [x0, #16]
+      kRet,         // 6: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 7u, 0x1000B0100ULL, "r4_fneg_4s_2d", 13u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "__k < 4;"));
+    assert(contains(txt, len, "__hex_f32_to_u32(-__a) << (__k * 32)"));
+    assert(contains(txt, len, "__hex_f64_to_u64(-__a) << (__k * 64)"));
+    assert(!contains(txt, len, "unhandled"));
+  }
+
+  // (1b) Bug 1: AdvSIMD FCVTN (.2s, .2d) and FCVTN2 (.4s, .2d) (eb-0285)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x3DC00003u,  // 0: ldr q3, [x0]
+      0x3DC00405u,  // 1: ldr q5, [x0, #16]
+      0x0E616863u,  // 2: fcvtn v3.2s, v3.2d
+      0x4E6168A3u,  // 3: fcvtn2 v3.4s, v5.2d
+      0x3D800023u,  // 4: str q3, [x1]
+      kRet,         // 5: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x1000B0200ULL, "r4_fcvtn_fcvtn2", 15u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint128 __vr = 0; for (int __k = 0; __k < 2; ++__k)"));
+    assert(contains(txt, len, "__hex_f32_to_u32((float)__d) << (__k * 32)"));
+    assert(contains(txt, len, "uint128 __vr = (uint128)(uint64_t)q3;"));
+    assert(contains(txt, len, "__hex_f32_to_u32((float)__d) << (64 + __k * 32)"));
+    assert(!contains(txt, len, "unhandled"));
+  }
+
+  // (2) Bug 2: Extended-register ADD x4, x0, w4, sxtw #2 preserves live-in x4 (a5) (eb-0234 sacUdata)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x6B03003Fu,  // 0: cmp w1, w3
+      0x7A49B820u,  // 1: ccmp w1, #9, #0, lt
+      0x5400018Cu,  // 2: b.gt +0x30 (ret)
+      0x11000421u,  // 3: add w1, w1, #1
+      0x8B24C804u,  // 4: add x4, x0, w4, sxtw #2
+      0xD1001084u,  // 5: sub x4, x4, #4
+      0xD1001042u,  // 6: sub x2, x2, #4
+      0x93407C20u,  // 7: sxtw x0, w1
+      0xBC607840u,  // 8: ldr s0, [x2, x0, lsl #2]
+      0x6B00007Fu,  // 9: cmp w3, w0
+      0x7A49C800u,  // 10: ccmp w0, #9, #0, gt
+      0xBC207880u,  // 11: str s0, [x4, x0, lsl #2]
+      0x91000400u,  // 12: add x0, x0, #1
+      0x54FFFF6Du,  // 13: b.le -0x14 (loc 8)
+      kRet,         // 14: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 15u, 0x1000B0300ULL, "r4_sacUdata", 11u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "r4_sacUdata(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5)"));
+    assert(contains(txt, len, "uint64 x4 = a5;"));
+  }
+
+  // (3) Bug 3: Single-precision float return via fcvt s0, d0; ret (eb-0042 tablei / eb-0125 ran3)
+  //     while preserving double return when any return path produces d0.
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xFD400000u,  // 0: ldr d0, [x0]
+      0xFD400401u,  // 1: ldr d1, [x0, #8]
+      0x1E610800u,  // 2: fmul d0, d0, d1
+      0x1E624000u,  // 3: fcvt s0, d0
+      kRet,         // 4: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 5u, 0x1000B0400ULL, "r4_ret_float_fcvt", 17u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "float r4_ret_float_fcvt(uint64 a1)"));
+    assert(contains(txt, len, "return (float)d0;"));
+  }
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xB4000080u,  // 0: cbz x0, +16
+      0xFD400000u,  // 1: ldr d0, [x0]
+      0x1E624000u,  // 2: fcvt s0, d0
+      kRet,         // 3: ret
+      0xFD400020u,  // 4: ldr d0, [x1]
+      kRet,         // 5: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x1000B0500ULL, "r4_ret_double_mixed", 19u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "double r4_ret_double_mixed("));
+    assert(contains(txt, len, "return d0;"));
+  }
+
+  // (4) Bug 4: str s0, [x0, #off]; ret with pass-through x0 returns uint64, not float (eb-0335 Mult16fv4fv)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xBD400020u,  // 0: ldr s0, [x1]
+      0xBD400041u,  // 1: ldr s1, [x2]
+      0x1E210800u,  // 2: fmul s0, s0, s1
+      0xBD000000u,  // 3: str s0, [x0]
+      0xBD400420u,  // 4: ldr s0, [x1, #4]
+      0x1E210800u,  // 5: fmul s0, s0, s1
+      0xBD000400u,  // 6: str s0, [x0, #4]
+      kRet,         // 7: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 8u, 0x1000B0600ULL, "r4_str_s0_passthrough_x0", 24u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 r4_str_s0_passthrough_x0(uint64 a1, uint64 a2, uint64 a3)"));
+    assert(contains(txt, len, "return x0;"));
+    assert(!contains(txt, len, "float r4_str_s0_passthrough_x0"));
+  }
+
+  // (5) Bug 5: AAPCS64 incoming stack arguments a9, a10, ... for live-in positive [sp + off] (eb-0043 merge)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xA9402BEBu,  // 0: ldp x11, x10, [sp]
+      0x6B00009Fu,  // 1: cmp w4, w0
+      0xA94123E9u,  // 2: ldp x9, x8, [sp, #16]
+      0x1A80D084u,  // 3: csel w4, w4, w0, le
+      0xB9000164u,  // 4: str w4, [x11]
+      0xB9000145u,  // 5: str w5, [x10]
+      0xB9000126u,  // 6: str w6, [x9]
+      0xB9000107u,  // 7: str w7, [x8]
+      kRet,         // 8: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 9u, 0x1000B0700ULL, "r4_merge_stack_args", 19u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len,
+                    "r4_merge_stack_args(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7, uint64 a8, uint64 a9, uint64 a10, uint64 a11, uint64 a12)"));
+    assert(contains(txt, len, "local_sp_0 = a9;"));
+    assert(contains(txt, len, "local_sp_8 = a10;"));
+    assert(contains(txt, len, "local_sp_10 = a11;"));
+    assert(contains(txt, len, "local_sp_18 = a12;"));
+  }
+  // Sparse stack arg still aligns a1..a8 before a9
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xF94003E8u,  // 0: ldr x8, [sp]
+      0x8B080000u,  // 1: add x0, x0, x8
+      kRet,         // 2: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000B0800ULL, "r4_sparse_stack_arg", 19u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len,
+                    "r4_sparse_stack_arg(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7, uint64 a8, uint64 a9)"));
+    assert(contains(txt, len, "local_sp_0 = a9;"));
+  }
+
+  // (6) Bug 6: Track ADRP page base across stack spill/reload (mbpp-0116-O3) and invalidate on non-ADRP overwrite
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x90000000u,  // 0: adrp x0, #0 (page = 0x1000B0000)
+      0xF9003FE0u,  // 1: str x0, [sp, #120]
+      0xD2800000u,  // 2: mov x0, #0
+      0xF9403FE0u,  // 3: ldr x0, [sp, #120]
+      0x91396019u,  // 4: add x25, x0, #0xe58
+      0xF9003FE1u,  // 5: str x1, [sp, #120] (non-ADRP overwrite invalidates slot)
+      0xF9403FE2u,  // 6: ldr x2, [sp, #120]
+      0x91396043u,  // 7: add x3, x2, #0xe58 (must NOT fold to &global)
+      0x8B030320u,  // 8: add x0, x25, x3
+      kRet,         // 9: ret
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 10u, 0x1000B0900ULL, "r4_adrp_spill_reload", 20u, HEX_EMIT_FLAG_JS_PARITY,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "x25 = (uintptr_t)(&global_1000B0E58);"));
+    assert(contains(txt, len, "x3 = x2 + 0xE58;"));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
 int main() {
   test_frame_adrp_bl_ret();
   test_adrp_invalidation_and_xzr_and_q_store();
@@ -2023,6 +2542,9 @@ int main() {
   test_track2_movk_folding_and_dead_fp_sync();
   test_track_a_nzcv_elimination();
   test_r2_neon_stack_tailcall_and_abi();
+  test_r3_fmov_adrp_and_fp_ldp();
+  test_r3_fp_neon_live_in_and_float_params();
+  test_r4_simd_fneg_fcvtn_livein_fp_ret_stack_args_adrp_spill();
   std::puts("test_arm64_general_emit_native: PASS");
   return 0;
 }

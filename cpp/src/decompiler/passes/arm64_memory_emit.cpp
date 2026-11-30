@@ -260,6 +260,26 @@ struct ArenaRollback {
   }
 };
 
+// Non-recursive check: true if expression tree rooted at `root_id` contains any Load node.
+bool expr_contains_load(const Vec<ExprNode>& exprs, uint32_t root_id) {
+  if (root_id >= exprs.size()) return false;
+  uint32_t stack[kMaxPrintDepth];
+  uint32_t sp = 0u;
+  stack[sp++] = root_id;
+  while (sp > 0u) {
+    const uint32_t id = stack[--sp];
+    if (id >= exprs.size()) return true;  // conservative fail-closed
+    const ExprNode& e = exprs[id];
+    if (e.kind == ExprKind::Load) return true;
+    if (e.kind == ExprKind::Add) {
+      if (sp + 2u > kMaxPrintDepth) return true;  // conservative fail-closed
+      stack[sp++] = e.lhs;
+      stack[sp++] = e.rhs;
+    }
+  }
+  return false;
+}
+
 bool record_struct_field(StructFieldSet* sets, uint8_t param_idx, uint64_t off) {
   if (param_idx >= 8u) return false;
   StructFieldSet& s = sets[param_idx];
@@ -398,6 +418,7 @@ HexStatus try_emit_arm64_memory(
       reg_expr[rd] = cid;
       reg_bits[rd] = bits;
       reg_written[rd] = true;
+      reg_load_invalidated[rd] = false;
       if (rd == 0u) r0_last_va = va;
       continue;
     }
@@ -413,6 +434,7 @@ HexStatus try_emit_arm64_memory(
       reg_expr[rd] = src_id;
       reg_bits[rd] = bits;
       reg_written[rd] = true;
+      reg_load_invalidated[rd] = false;
       if (rd == 0u) r0_last_va = va;
       continue;
     }
@@ -461,6 +483,7 @@ HexStatus try_emit_arm64_memory(
       reg_expr[rd] = res_id;
       reg_bits[rd] = bits;
       reg_written[rd] = true;
+      reg_load_invalidated[rd] = false;
       if (rd == 0u) r0_last_va = va;
       continue;
     }
@@ -500,6 +523,7 @@ HexStatus try_emit_arm64_memory(
       reg_expr[rd] = res_id;
       reg_bits[rd] = bits;
       reg_written[rd] = true;
+      reg_load_invalidated[rd] = false;
       if (rd == 0u) r0_last_va = va;
       continue;
     }
@@ -543,9 +567,13 @@ HexStatus try_emit_arm64_memory(
           return HEX_ERR_OOM;
         }
         for (uint32_t rr = 0u; rr < 31u; ++rr) {
-          if (reg_written[rr] && reg_expr[rr] < exprs.size() &&
-              exprs[reg_expr[rr]].kind == ExprKind::Load) {
+          if (reg_written[rr] && expr_contains_load(exprs, reg_expr[rr])) {
             reg_load_invalidated[rr] = true;
+          }
+        }
+        for (uint32_t s = 0u; s < slot_count; ++s) {
+          if (slots[s].cur_expr != kNoExpr && expr_contains_load(exprs, slots[s].cur_expr)) {
+            slots[s].cur_expr = kNoExpr;
           }
         }
       }
@@ -576,6 +604,7 @@ HexStatus try_emit_arm64_memory(
         reg_expr[rt] = slots[found].cur_expr;
         reg_bits[rt] = bits;
         reg_written[rt] = true;
+        reg_load_invalidated[rt] = false;
         if (rt == 0u) r0_last_va = va;
       } else {
         uint32_t base_id = kNoExpr;
@@ -645,9 +674,11 @@ HexStatus try_emit_arm64_memory(
       reg_expr[rt] = lid1;
       reg_bits[rt] = bits;
       reg_written[rt] = true;
+      reg_load_invalidated[rt] = false;
       reg_expr[rt2] = lid2;
       reg_bits[rt2] = bits;
       reg_written[rt2] = true;
+      reg_load_invalidated[rt2] = false;
       if (rt == 0u || rt2 == 0u) r0_last_va = va;
       continue;
     }
@@ -657,6 +688,11 @@ HexStatus try_emit_arm64_memory(
 
   // Must contain at least one memory instruction and balanced SP.
   if (!has_mem_op || sp_delta != 0) {
+    return HEX_ERR_UNSUPPORTED;
+  }
+
+  // Never forward a pre-store memory Load expression in x0/w0 past an aliasing MemStore into return.
+  if (reg_load_invalidated[0]) {
     return HEX_ERR_UNSUPPORTED;
   }
 
