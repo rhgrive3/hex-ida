@@ -445,6 +445,7 @@ function buildHexEngineUnified(tmpDir) {
     'cpp/src/decompiler/clean_view_wasm.cpp',
     'cpp/src/decompiler/ida_passes_wasm.cpp',
     'cpp/src/decompiler/ida_structure_wasm.cpp',
+    'cpp/src/decompiler/ida_expr_wasm.cpp',
   ]) {
     const srcAbs = path.join(ROOT, rel);
     if (!fs.existsSync(srcAbs)) continue;
