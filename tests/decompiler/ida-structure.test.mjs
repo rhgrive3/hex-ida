@@ -1116,3 +1116,263 @@ test('W4-L4: converts compound-guarded and phi-copy do-while to for loop, and mo
   assert.doesNotMatch(txt2, /goto|L_RET/);
   assert.match(txt2, /x0 = a \+ 1;/);
 });
+
+test('W5-L4: folds O0 ARM64 load/flag-compare while(1) head break and preserves live reg', () => {
+  const headBreak = recsFrom([
+    '    while (1) {',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '        x9 = *(uint32_t *)((uintptr_t)(sp) + 24);',
+    '        { uint32_t __ca = (uint32_t)x8, __cb = (uint32_t)x9; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) << 2) | ((__ca >= __cb) << 1); }',
+    '        if ((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) {',
+    '            break;',
+    '        }',
+    '        x8 = 0;',
+    '        x9 = 0;',
+    '        { uint32_t __ca = 1u, __cb = 1u; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) << 2) | ((__ca >= __cb) << 1); }',
+    '        work();',
+    '    }',
+    '    return 0;',
+  ]);
+  const out = structureLoops(headBreak);
+  assert.ok(out, 'expected O0 head break to fold into while condition');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /while \(1\)/);
+  assert.match(txt, /while \(\(int32_t\)\(\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 16\)\) < \(int32_t\)\(\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 24\)\)\) \{/ );
+
+  // Negative: loaded register x8 is still live inside the loop body -> must not drop x8 load
+  const liveReg = recsFrom([
+    '    while (1) {',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '        { uint32_t __ca = (uint32_t)x8, __cb = 10u; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) << 2) | ((__ca >= __cb) << 1); }',
+    '        if ((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) {',
+    '            break;',
+    '        }',
+    '        use(x8);',
+    '    }',
+    '    return 0;',
+  ]);
+  assert.equal(structureLoops(liveReg), null);
+});
+
+test('W5-L4: folds O0 ARM64 load/flag-compare while(1) head return and guards break/continue', () => {
+  const headRet = recsFrom([
+    '    while (1) {',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '        { uint32_t __ca = (uint32_t)x8, __cb = 10u; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) << 2) | ((__ca >= __cb) << 1); }',
+    '        if ((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) {',
+    '            x0 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '            sp = sp + 32;',
+    '            return x0;',
+    '        }',
+    '        x8 = 0;',
+    '        { uint32_t __ca = 1u, __cb = 1u; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) << 2) | ((__ca >= __cb) << 1); }',
+    '        work();',
+    '    }',
+  ]);
+  const out = structureLoops(headRet);
+  assert.ok(out, 'expected O0 head return to hoist outside while');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /while \(1\)/);
+  assert.match(txt, /while \(\(int32_t\)\(\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 16\)\) < \(int32_t\)10u\) \{/ );
+  assert.match(txt, /\}\n    x0 = \*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 20\);\n    sp = sp \+ 32;\n    return x0;$/);
+
+  // Negative: loop body contains a break -> must never hoist head return past loop
+  const withBreak = recsFrom([
+    '    while (1) {',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '        { uint32_t __ca = (uint32_t)x8, __cb = 10u; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) << 2) | ((__ca >= __cb) << 1); }',
+    '        if ((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) {',
+    '            return 0;',
+    '        }',
+    '        if (flag) {',
+    '            break;',
+    '        }',
+    '        work();',
+    '    }',
+  ]);
+  assert.equal(structureLoops(withBreak), null);
+});
+
+test('W5-L4: folds O0 3-line load-modify-store step into for loop only when safe', () => {
+  const cleanO0For = recsFrom([
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = 0;',
+    '    while ((int32_t)(*(uint32_t *)((uintptr_t)(sp) + 8)) < n) {',
+    '        work();',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        *(uint32_t *)((uintptr_t)(sp) + 8) = x8;',
+    '    }',
+  ]);
+  const out = structureLoops(cleanO0For);
+  assert.ok(out, 'expected O0 3-line step to fold into for loop');
+  assert.match(formatRecs(out), /for \(\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 8\) = 0; \(int32_t\)\(\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 8\)\) < n; \+\+\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 8\)\) \{/ );
+
+  // Negative: body has continue skipping step -> must NOT fold into for loop
+  const withContinue = recsFrom([
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = 0;',
+    '    while ((int32_t)(*(uint32_t *)((uintptr_t)(sp) + 8)) < n) {',
+    '        if (skip) {',
+    '            continue;',
+    '        }',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        *(uint32_t *)((uintptr_t)(sp) + 8) = x8;',
+    '    }',
+  ]);
+  assert.equal(structureLoops(withContinue), null);
+
+  // Negative: body still uses raw scratch regs (x9) -> defer so downstream scanDead/DCE can run on while
+  const withRawRegs = recsFrom([
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = 0;',
+    '    while ((int32_t)(*(uint32_t *)((uintptr_t)(sp) + 8)) < n) {',
+    '        x9 = *(uint32_t *)((uintptr_t)(sp) + 12);',
+    '        use(x9);',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        *(uint32_t *)((uintptr_t)(sp) + 8) = x8;',
+    '    }',
+  ]);
+  assert.equal(structureLoops(withRawRegs), null);
+});
+
+test('W5-L4: folds __hex_nzcv ternary and 2-line single-use temp assignment arms', () => {
+  const twoLineArm = recsFrom([
+    '    if ((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) {',
+    '        x8 = 1;',
+    '        res = x8;',
+    '    } else {',
+    '        x9 = 2;',
+    '        res = x9;',
+    '    }',
+    '    return res;',
+  ]);
+  const out = structureLoops(twoLineArm);
+  assert.ok(out, 'expected 2-line temp assignment arms to fold into ternary');
+  assert.match(formatRecs(out), /res = \(\(__hex_nzcv >> 3u\) & 1u\) == \(__hex_nzcv & 1u\) \? 1 : 2;/);
+
+  // Negative: temp x8 is read after the if/else -> must NOT drop x8 assignment
+  const liveTemp = recsFrom([
+    '    if (a > 0) {',
+    '        x8 = 1;',
+    '        v = x8;',
+    '    } else {',
+    '        x9 = 2;',
+    '        v = x9;',
+    '    }',
+    '    return x8;',
+  ]);
+  assert.equal(structureLoops(liveTemp), null);
+});
+
+test('W5-L4: canonicalizes closed nested if/else chains while preserving open if/else-if and NaN safety', () => {
+  const closedNested = recsFrom([
+    '    if (a > 0) {',
+    '        if (b > 0) {',
+    '            f1();',
+    '        } else {',
+    '            f2();',
+    '        }',
+    '    } else {',
+    '        f3();',
+    '    }',
+  ]);
+  const out = structureLoops(closedNested);
+  assert.ok(out, 'expected closed nested if/else to canonicalize');
+  const txt = formatRecs(out);
+  assert.match(txt, /if \(a <= 0\) \{/ );
+  assert.match(txt, /\} else if \(b > 0\) \{/ );
+
+  // Negative (W2-L8-2): open inner if/else-if without trailing else must keep outer braces
+  const openNested = recsFrom([
+    '    if (a1 != 0) {',
+    '        if (a2 != 0) {',
+    '            act_one();',
+    '        } else if (a3 != 0) {',
+    '            act_two();',
+    '        }',
+    '    } else {',
+    '        act_three();',
+    '    }',
+  ]);
+  assert.equal(structureLoops(openNested), null);
+
+  // Negative (NaN safety): float relational condition must NOT be inverted
+  const floatNested = recsFrom([
+    '    if (d0 < 1.0) {',
+    '        if (b > 0) {',
+    '            f1();',
+    '        } else {',
+    '            f2();',
+    '        }',
+    '    } else {',
+    '        f3();',
+    '    }',
+  ]);
+  const outFloat = structureLoops(floatNested);
+  if (outFloat) {
+    assert.doesNotMatch(formatRecs(outFloat), /d0 >= 1\.0/);
+  }
+});
+
+test('W5-L4: merges consecutive identical if-jump guards and O0 load/flag nested if', () => {
+  const consecJump = recsFrom([
+    '    if (a == 0) {',
+    '        return -1;',
+    '    }',
+    '    if (b == 0) {',
+    '        return -1;',
+    '    }',
+    '    work();',
+    '    return 0;',
+  ]);
+  const out1 = structureLoops(consecJump);
+  assert.ok(out1, 'expected consecutive identical if-return to merge');
+  assert.match(formatRecs(out1), /if \(a == 0 \|\| b == 0\) \{/ );
+
+  const o0NestedIf = recsFrom([
+    '    if (a > 0) {',
+    '        x8 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '        { uint32_t __ca = (uint32_t)x8, __cb = 5u; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) << 2) | ((__ca >= __cb) << 1); }',
+    '        if ((((__hex_nzcv & 4u) == 0u) && (((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u)))) {',
+    '            work();',
+    '        }',
+    '    }',
+  ]);
+  const out2 = structureLoops(o0NestedIf);
+  assert.ok(out2, 'expected O0 load/flag nested if to merge with &&');
+  assert.match(formatRecs(out2), /if \(a > 0 && \(int32_t\)\(\*\(uint32_t \*\)\(\(uintptr_t\)\(sp\) \+ 8\)\) > \(int32_t\)5u\) \{/ );
+});
+
+test('W5-L4: structureStateMachine merges consecutive identical if-goto and emits direct else-if', () => {
+  const sm = recsFrom([
+    '    unsigned int __hex_state = 0u;',
+    '    while (__hex_state != 0xFFFFFFFFu) {',
+    '        switch (__hex_state) {',
+    '        case 0u:',
+    '            if (a == 0) {',
+    '                __hex_state = 2u;',
+    '                break;',
+    '            }',
+    '            __hex_state = 1u;',
+    '            break;',
+    '        case 1u:',
+    '            if (b == 0) {',
+    '                __hex_state = 2u;',
+    '                break;',
+    '            }',
+    '            work();',
+    '            return 1;',
+    '        case 2u:',
+    '            return 0;',
+    '        default:',
+    '            __hex_state = 0xFFFFFFFFu;',
+    '            break;',
+    '        }',
+    '    }',
+  ]);
+  const out = structureStateMachine(sm, 1, { isVoid: false });
+  assert.ok(out, 'expected state machine to structure');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /switch \(__hex_state\)/);
+  assert.doesNotMatch(txt, /\} else \{\n\s+if \(/);
+});

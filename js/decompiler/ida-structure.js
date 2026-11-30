@@ -236,9 +236,12 @@ function isShortPureReturnExpr(expr) {
 
 function canFoldReturnTernary(cond, a, b, condLitsLen = 0) {
   if (condLitsLen > 0) return false;
-  if (!cond || cond.length > 48 || COND_TERNARY_DISALLOW_RE.test(cond)) return false;
+  const isFlag = cond && cond.includes('__hex_nzcv');
+  const maxCond = isFlag ? 96 : 48;
+  const maxTotal = isFlag ? 128 : 76;
+  if (!cond || cond.length > maxCond || COND_TERNARY_DISALLOW_RE.test(cond)) return false;
   if (!isShortPureReturnExpr(a) || !isShortPureReturnExpr(b)) return false;
-  return (cond.length + a.length + b.length + 14) <= 76;
+  return (cond.length + a.length + b.length + 14) <= maxTotal;
 }
 
 function isPureComparison(cond, isFloat = null) {
@@ -282,12 +285,15 @@ function isShortPureTernaryVal(expr) {
 
 function canFoldAssignTernary(lhs, cond, x, y, litsLen = 0) {
   if (litsLen > 0) return false;
-  if (!lhs || !cond || cond.length > 48 || COND_TERNARY_DISALLOW_RE.test(cond)) return false;
+  const isFlag = cond && cond.includes('__hex_nzcv');
+  const maxCond = isFlag ? 96 : 48;
+  const maxTotal = isFlag ? 128 : 64;
+  if (!lhs || !cond || cond.length > maxCond || COND_TERNARY_DISALLOW_RE.test(cond)) return false;
   if (hasSideEffectCond(cond)) return false;
   if (!isShortPureTernaryVal(x) || !isShortPureTernaryVal(y)) return false;
   const c = stripOuterParens(cond);
   const cStr = (c.includes('||') || c.includes('&&')) ? `(${c})` : c;
-  return (lhs.length + cStr.length + x.length + y.length + 10) <= 64;
+  return (lhs.length + cStr.length + x.length + y.length + 10) <= maxTotal;
 }
 
 function formatAssignTernary(lhs, cond, x, y, isFloat = null, negate = null) {
@@ -1336,6 +1342,53 @@ function tidy(list) {
     out.push(n);
   }
 
+  // O(N) merge consecutive identical single-jump guards:
+  // `if (c1) { goto L; } if (c2) { goto L; }` -> `if (c1 || c2) { goto L; }` (also break / identical return)
+  if (out.length >= 2) {
+    let mergedConsec = false;
+    const merged = [];
+    for (let i = 0; i < out.length; i++) {
+      const a = out[i];
+      if (a.t === 'sif' && !a.neg && !a.else.length && a.then.length === 1 && (!a.rec?.lits?.length)) {
+        const aj = a.then[0];
+        const isMergeJump = aj.t === 'goto' || aj.t === 'break' || aj.t === 'return'
+          || (aj.t === 'stmt' && isReturnStmt(aj.rec.code) && (!aj.rec.lits?.length));
+        if (isMergeJump) {
+          let comb = a.cond;
+          let k = i + 1;
+          while (k < out.length) {
+            const b = out[k];
+            if (b.t !== 'sif' || b.neg || b.else.length || b.then.length !== 1 || (b.rec?.lits?.length)) break;
+            if (hasSideEffectCond(b.cond) || COND_TERNARY_DISALLOW_RE.test(b.cond)) break;
+            const bj = b.then[0];
+            const same = (aj.t === 'goto' && bj.t === 'goto' && aj.id === bj.id)
+              || (aj.t === 'break' && bj.t === 'break')
+              || (aj.t === 'return' && bj.t === 'return')
+              || (aj.t === 'stmt' && bj.t === 'stmt' && aj.rec.code === bj.rec.code && (!bj.rec.lits?.length));
+            if (!same) break;
+            const p1 = comb.includes('&&') ? `(${comb})` : comb;
+            const p2 = b.cond.includes('&&') ? `(${b.cond})` : b.cond;
+            if (p1.length + p2.length + 4 > 104) break;
+            comb = `${p1} || ${p2}`;
+            k++;
+          }
+          if (k > i + 1) {
+            merged.push({ ...a, cond: comb });
+            mergedConsec = true;
+            changed = true;
+            i = k - 1;
+            continue;
+          }
+        }
+      }
+      merged.push(a);
+    }
+    if (mergedConsec) {
+      out.length = 0;
+      appendAll(out, merged);
+    }
+  }
+
   // O(N) fold: `if (c) { ...; goto L; } <tail>; L:` -> `if (c) { ...; } else { <tail>; } L:`
   // and `if (c) { goto L; } <tail>; L:` -> `if (!c) { <tail>; } L:` when `<tail>` has no labels.
   const nOut = out.length;
@@ -1525,9 +1578,29 @@ function toRecords(tree, base, { makeRec, negate, labelName, anchor, isFloat = n
           }
           out.push(makeRec(r.src, ind, `if (${combinedCond}) {`, r.lits, r.cmt && !/^(?:\/\/|\/\*)\s*(?:block|entry)\b/.test(r.cmt) ? r.cmt : '', { kind: 'ctrl' }));
           emit(curNode.then, ind + 1);
-          if (curNode.else.length) {
+          let tailElse = curNode.else;
+          while (tailElse.length === 1 && tailElse[0].t === 'sif') {
+            let elifNode = tailElse[0];
+            const er = ref(elifNode);
+            let elifCond = condText(elifNode);
+            while (!elifNode.else.length && elifNode.then.length === 1 && elifNode.then[0].t === 'sif'
+                   && !elifNode.then[0].else.length && !er.lits?.length && !ref(elifNode.then[0]).lits?.length) {
+              const inner = elifNode.then[0];
+              const bCond = condText(inner);
+              if (!bCond || hasSideEffectCond(bCond) || COND_TERNARY_DISALLOW_RE.test(bCond)) break;
+              const p1 = elifCond.includes('||') ? `(${elifCond})` : elifCond;
+              const p2 = bCond.includes('||') ? `(${bCond})` : bCond;
+              if (p1.length + p2.length + 4 > 104) break;
+              elifCond = `${p1} && ${p2}`;
+              elifNode = inner;
+            }
+            out.push(makeRec(er.src, ind, `} else if (${elifCond}) {`, er.lits, '', { kind: 'ctrl' }));
+            emit(elifNode.then, ind + 1);
+            tailElse = elifNode.else;
+          }
+          if (tailElse.length) {
             out.push(makeRec(r.src, ind, '} else {', r.lits, '', { kind: 'ctrl', synthetic: true }));
-            emit(curNode.else, ind + 1);
+            emit(tailElse, ind + 1);
           }
           out.push(makeRec(r.src, ind, '}', r.lits, '', { kind: 'ctrl', synthetic: true }));
           break;
@@ -1729,7 +1802,7 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
     }
     tree = tree ? tidy(tree).list : gotoForm(blocks, entry, g, helpers.isVoid === true);
 
-    for (let pass = 0; pass < 6; pass++) {
+    for (let pass = 0; pass < 10; pass++) {
       const dropped = dropLabels(tree, collectGotos(tree, new Set()));
       const tidied = tidy(dropped.list);
       const moved = moveSingleRefBlocksTree(tidied.list);
@@ -2129,6 +2202,225 @@ function passStripTrailingVoidReturn(rs, ctx) {
   return rs.slice(0, last).concat(rs.slice(last + 1));
 }
 
+/* ── O0 ARM64 flag-compare & load/step helpers ─────────────────────────── */
+
+const O0_FLAG_SUB_RE = /^\{ (uint32_t|uint64_t) __ca = (.+?), __cb = (.+?); \1 __cr = __ca - __cb; __hex_nzcv = ([^;]+);(?: ([A-Za-z_][A-Za-z0-9_]*) = __cr;)? \}$/;
+const O0_FLAG_TST_RE = /^\{ (uint32_t|uint64_t) __tr = (.+?); __hex_nzcv = ([^;]+);(?: ([A-Za-z_][A-Za-z0-9_]*) = __tr;)? \}$/;
+const O0_FLAG_CONDS = [
+  [/^\(\(\(__hex_nzcv & 4u?\) == 0u?\) && \(\(\(__hex_nzcv >> 3u?\) & 1u?\) == \(__hex_nzcv & 1u?\)\)\)$|^\(\(__hex_nzcv & 4u?\) == 0u?\) && \(\(\(__hex_nzcv >> 3u?\) & 1u?\) == \(__hex_nzcv & 1u?\)\)$/, 'gt'],
+  [/^\(\(\(__hex_nzcv & 4u?\) != 0u?\) \|\| \(\(\(__hex_nzcv >> 3u?\) & 1u?\) != \(__hex_nzcv & 1u?\)\)\)$|^\(\(__hex_nzcv & 4u?\) != 0u?\) \|\| \(\(\(__hex_nzcv >> 3u?\) & 1u?\) != \(__hex_nzcv & 1u?\)\)$/, 'le'],
+  [/^\(\(\(__hex_nzcv & 2u?\) != 0u?\) && \(\(__hex_nzcv & 4u?\) == 0u?\)\)$|^\(\(__hex_nzcv & 2u?\) != 0u?\) && \(\(__hex_nzcv & 4u?\) == 0u?\)$/, 'hi'],
+  [/^\(\(\(__hex_nzcv & 2u?\) == 0u?\) \|\| \(\(__hex_nzcv & 4u?\) != 0u?\)\)$|^\(\(__hex_nzcv & 2u?\) == 0u?\) \|\| \(\(__hex_nzcv & 4u?\) != 0u?\)$/, 'ls'],
+  [/^\(\(\(\(__hex_nzcv >> 3u?\) & 1u?\) == \(__hex_nzcv & 1u?\)\)\)$|^\(\(\(__hex_nzcv >> 3u?\) & 1u?\) == \(__hex_nzcv & 1u?\)\)$|^\(\(__hex_nzcv >> 3u?\) & 1u?\) == \(__hex_nzcv & 1u?\)$/, 'ge'],
+  [/^\(\(\(\(__hex_nzcv >> 3u?\) & 1u?\) != \(__hex_nzcv & 1u?\)\)\)$|^\(\(\(__hex_nzcv >> 3u?\) & 1u?\) != \(__hex_nzcv & 1u?\)\)$|^\(\(__hex_nzcv >> 3u?\) & 1u?\) != \(__hex_nzcv & 1u?\)$/, 'lt'],
+  [/^\(\(__hex_nzcv & 4u?\) != 0u?\)$|^\(__hex_nzcv & 4u?\) != 0u?$/, 'eq'],
+  [/^\(\(__hex_nzcv & 4u?\) == 0u?\)$|^\(__hex_nzcv & 4u?\) == 0u?$/, 'ne'],
+  [/^\(\(__hex_nzcv & 2u?\) != 0u?\)$|^\(__hex_nzcv & 2u?\) != 0u?$/, 'hs'],
+  [/^\(\(__hex_nzcv & 2u?\) == 0u?\)$|^\(__hex_nzcv & 2u?\) == 0u?$/, 'lo'],
+  [/^\(\(__hex_nzcv & 8u?\) != 0u?\)$|^\(__hex_nzcv & 8u?\) != 0u?$/, 'mi'],
+  [/^\(\(__hex_nzcv & 8u?\) == 0u?\)$|^\(__hex_nzcv & 8u?\) == 0u?$/, 'pl'],
+];
+const O0_INV_CC = {
+  eq: 'ne', ne: 'eq', hs: 'lo', lo: 'hs', hi: 'ls', ls: 'hi',
+  ge: 'lt', lt: 'ge', gt: 'le', le: 'gt', mi: 'pl', pl: 'mi',
+};
+const O0_STACK_SLOT_RE = /^\*\((uint32_t|int32_t|uint64|uint64_t|int64_t|int|unsigned int)\s*\*\)\s*(?:\(\(uintptr_t\)\((sp|x29)\)\s*([+-])\s*(0[xX][0-9A-Fa-f]+|\d+)\)|\(uintptr_t\)(sp|x29))$/;
+const O0_SIMPLE_LOAD_RHS_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*|-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*|\*\((?:uint32_t|int32_t|uint64|uint64_t|int64_t|int|unsigned int)\s*\*\)\s*(?:\(\(uintptr_t\)\((?:sp|x29)\)\s*[+-]\s*(?:0[xX][0-9A-Fa-f]+|\d+)\)|\(uintptr_t\)(?:sp|x29)))$/;
+
+function o0Paren(e) {
+  const t = e.trim();
+  if (/^[A-Za-z_][A-Za-z0-9_]*$|^-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.test(t)) return t;
+  if (t.startsWith('(') && t.endsWith(')') && matchParen(t, 0) === t.length - 1) return t;
+  return `(${t})`;
+}
+
+function decodeO0FlagSubCond(prodCode, ifCond) {
+  const sub = O0_FLAG_SUB_RE.exec(prodCode);
+  if (!sub || /__cin/.test(sub[4]) || !sub[4].includes('__ca >= __cb')) return null;
+  let c = stripOuterParens(ifCond);
+  let flipped = false;
+  if (c.startsWith('!')) {
+    const rest = c.slice(1).trim();
+    if (rest.startsWith('(') && rest.endsWith(')') && matchParen(rest, 0) === rest.length - 1) {
+      c = stripOuterParens(rest);
+      flipped = true;
+    }
+  }
+  let cc = null;
+  for (let i = 0; i < O0_FLAG_CONDS.length; i++) {
+    if (O0_FLAG_CONDS[i][0].test(c)) { cc = O0_FLAG_CONDS[i][1]; break; }
+  }
+  if (!cc) return null;
+  if (flipped) cc = O0_INV_CC[cc];
+  if (!cc) return null;
+  const w = sub[1] === 'uint32_t' ? 32 : 64;
+  const s = w === 32 ? 'int32_t' : 'int64_t';
+  const u = w === 32 ? 'uint32_t' : 'uint64_t';
+  const aRaw = stripCastAndParens(sub[2]);
+  const bRaw = stripCastAndParens(sub[3]);
+  const sa = `(${s})${o0Paren(aRaw)}`;
+  const sb = `(${s})${o0Paren(bRaw)}`;
+  const ua = w === 32 ? `(${u})${o0Paren(aRaw)}` : o0Paren(aRaw);
+  const ub = w === 32 ? `(${u})${o0Paren(bRaw)}` : o0Paren(bRaw);
+  const cmp = {
+    eq: `${ua} == ${ub}`, ne: `${ua} != ${ub}`, hs: `${ua} >= ${ub}`, lo: `${ua} < ${ub}`,
+    hi: `${ua} > ${ub}`, ls: `${ua} <= ${ub}`, ge: `${sa} >= ${sb}`, lt: `${sa} < ${sb}`,
+    gt: `${sa} > ${sb}`, le: `${sa} <= ${sb}`,
+  }[cc];
+  if (!cmp) return null;
+  return { cmp, dest: sub[5] ?? null };
+}
+
+function substRegsInExpr(expr, regMap) {
+  if (regMap.size === 0) return expr;
+  return expr.replace(/(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/g, (m) => {
+    const rep = regMap.get(m);
+    if (rep === undefined) return m;
+    return /^[A-Za-z_][A-Za-z0-9_]*$|^-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.test(rep) ? rep : `(${rep})`;
+  });
+}
+
+function isRegDeadFrom(rs, startIdx, targetInd, regName, minBodyInd, depth = 0) {
+  if (depth > 2) return false;
+  let scanned = 0;
+  for (let k = startIdx; k < rs.length && scanned < 28; k++) {
+    const r = rs[k];
+    if (r.blank) continue;
+    if (r.indent < targetInd) {
+      if (r.code === '}' && r.indent < minBodyInd) return true;
+      // Stepping out of a non-loop `}` (e.g. closing an `if` block): only if not `} else` / `} while`
+      if (r.code === '}' && targetInd > minBodyInd) {
+        // Find matching opener for this `}`
+        let open = k - 1;
+        while (open >= 0 && (rs[open].blank || rs[open].indent > r.indent)) open--;
+        if (open >= 0 && rs[open].indent === r.indent && /^(?:\}\s*else\s+)?if\s*\(|^\}\s*else\s*\{$|^else\s*\{$/.test(rs[open].code)) {
+          return isRegDeadFrom(rs, k + 1, r.indent, regName, minBodyInd, depth + 1);
+        }
+      }
+      return false;
+    }
+    if (r.indent > targetInd) return false;
+    scanned++;
+    const code = r.code;
+    if (WHILE_ONE_RE.test(code)) {
+      return isRegDeadFrom(rs, k + 1, targetInd + 1, regName, minBodyInd, depth + 1);
+    }
+    if (isLabelCode(code) || /^(?:if|else|while|for|do|switch|goto|break|continue|case|default)\b/.test(code)) {
+      return false;
+    }
+    if (isReturnStmt(code)) {
+      return !identsOf(code).includes(regName);
+    }
+    if (regName === '__hex_nzcv') {
+      const sub = O0_FLAG_SUB_RE.exec(code);
+      if (sub && !/__cin/.test(sub[4])) return true;
+      const tst = O0_FLAG_TST_RE.exec(code);
+      if (tst && !/__cin/.test(tst[3])) return true;
+      if (code.includes('__hex_nzcv')) return false;
+      continue;
+    }
+    if (code.charCodeAt(0) === 123) { // '{' single-line flag block
+      const sub = O0_FLAG_SUB_RE.exec(code);
+      if (sub) {
+        if (identsOf(sub[2]).includes(regName) || identsOf(sub[3]).includes(regName)) return false;
+        if (sub[5] === regName) return true;
+        continue;
+      }
+      const tst = O0_FLAG_TST_RE.exec(code);
+      if (tst) {
+        if (identsOf(tst[2]).includes(regName)) return false;
+        if (tst[4] === regName) return true;
+        continue;
+      }
+      if (identsOf(code).includes(regName)) return false;
+      continue;
+    }
+    const am = SIMPLE_ASSIGN_EXPR_RE.exec(code);
+    if (am && am[1] === regName) {
+      return !identsOf(am[2]).includes(regName);
+    }
+    if (identsOf(code).includes(regName)) return false;
+  }
+  return startIdx >= rs.length || scanned < 28 && rs.slice(startIdx).every((r) => r.blank);
+}
+
+function isEpilogueRestoreBeforeReturn(rs, idx, end) {
+  const r = rs[idx];
+  if (!CALLEE_RESTORE_RE.test(r.code)) return false;
+  const ind = r.indent;
+  for (let k = idx + 1; k < end && k <= idx + 5; k++) {
+    if (rs[k].blank) continue;
+    if (rs[k].indent !== ind) return false;
+    if (isReturnStmt(rs[k].code)) return true;
+    if (!CALLEE_RESTORE_RE.test(rs[k].code)) return false;
+  }
+  return false;
+}
+
+function isBaseModifiedInRange(rs, start, end, baseName) {
+  const re = new RegExp(`\\b${escapeRe(baseName)}\\s*(?:[-+*/%&|^]?=(?!=)|\\+\\+|--)`);
+  for (let k = start; k < end; k++) {
+    if (!rs[k].blank && re.test(rs[k].code) && !isEpilogueRestoreBeforeReturn(rs, k, end)) return true;
+  }
+  return false;
+}
+
+function parseO0SlotAssign(code) {
+  if (!code.endsWith(';') || /[{}]/.test(code) || code.includes('__hexlit')) return null;
+  if (isSimpleDeclCode(code) || /^(?:return|goto|break|continue|if|while|for|do|switch)\b/.test(code)) return null;
+  if (code.slice(0, -1).includes(';')) return null;
+  const body = code.slice(0, -1).trim();
+  const eqIdx = body.indexOf('=');
+  if (eqIdx < 1 || body[eqIdx + 1] === '=' || /[!=<>+\-*/%&|^]/.test(body[eqIdx - 1])) return null;
+  const lhs = body.slice(0, eqIdx).trim();
+  const rhs = body.slice(eqIdx + 1).trim();
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(lhs)) {
+    return { slot: lhs, isStack: false, base: null, slotType: null, rhs, expr: body };
+  }
+  const sm = O0_STACK_SLOT_RE.exec(lhs);
+  if (sm) {
+    return { slot: lhs, isStack: true, base: sm[2] ?? sm[5], slotType: sm[1], rhs, expr: body };
+  }
+  return null;
+}
+
+function parseO0LoadHead(rs, start, limit, ind) {
+  const regMap = new Map();
+  const writtenRegs = new Set();
+  const stackBases = new Set();
+  let cur = start;
+  let flagProd = null;
+  let loads = 0;
+  while (cur < limit && loads < 3) {
+    if (rs[cur].blank) { cur++; continue; }
+    if (rs[cur].indent !== ind) return null;
+    const c = rs[cur].code;
+    if (c.charCodeAt(0) === 105 && /^if\s*\(/.test(c)) break;
+    if (c.charCodeAt(0) === 123 && O0_FLAG_SUB_RE.test(c)) {
+      flagProd = { idx: cur, code: c };
+      cur++;
+      while (cur < limit && rs[cur].blank) cur++;
+      break;
+    }
+    const am = SIMPLE_ASSIGN_EXPR_RE.exec(c);
+    if (!am || (rs[cur].lits && rs[cur].lits.length > 0)) return null;
+    const reg = am[1];
+    const rhs = am[2].trim();
+    if (!O0_SIMPLE_LOAD_RHS_RE.test(rhs) || regMap.has(reg)) return null;
+    // RHS must not depend on a register we already loaded
+    for (const id of identsOf(rhs)) if (writtenRegs.has(id)) return null;
+    const sm = O0_STACK_SLOT_RE.exec(rhs);
+    if (sm) stackBases.add(sm[2] ?? sm[5]);
+    regMap.set(reg, rhs);
+    writtenRegs.add(reg);
+    loads++;
+    cur++;
+  }
+  if (loads === 0 && !flagProd) return null;
+  if (cur >= limit || rs[cur].indent !== ind || !/^if\s*\(/.test(rs[cur].code)) return null;
+  return { ifIdx: cur, regMap, writtenRegs, stackBases, flagProd };
+}
+
 /** Pass 2: `while (1) { if (c) break; ... }` -> `while (!c)` and tail break -> `do ... while (!c)`. */
 function passSimplifyWhileOne(rs, ctx) {
   const out = rs.map((r) => ({ ...r }));
@@ -2149,6 +2441,71 @@ function passSimplifyWhileOne(rs, ctx) {
       for (let k = first; k <= head.endIdx; k++) drop.add(k);
       changed = true;
       continue;
+    }
+    // O0 load/flag head break or head return:
+    // `while (1) { x8 = slot; [x9 = bound;] [{ __hex_nzcv = ...; }] if (c) { break; | ... return ...; } body; }`
+    const o0Head = parseO0LoadHead(out, first, close, ind + 1);
+    if (o0Head) {
+      const o0Break = matchIfBreak(out, o0Head.ifIdx, ind + 1);
+      const o0Ret = (!o0Break && !isPrecededByBracelessParent(out, i)) ? matchIfReturnBlock(out, o0Head.ifIdx, ind + 1) : null;
+      const hit = o0Break ?? o0Ret;
+      if (hit && hit.lits.length === 0 && hit.endIdx + 1 < close) {
+        let hasBody = false;
+        for (let k = hit.endIdx + 1; k < close; k++) if (!out[k].blank) { hasBody = true; break; }
+        const canHoistRet = !o0Ret || !hasLoopLevelBreak(out, hit.endIdx + 1, close);
+        let basesSafe = true;
+        for (const b of o0Head.stackBases) {
+          if (isBaseModifiedInRange(out, i + 1, close, b)) { basesSafe = false; break; }
+        }
+        if (hasBody && canHoistRet && basesSafe) {
+          let rawCond = hit.cond;
+          const deadCheckRegs = new Set(o0Head.writtenRegs);
+          let condOk = true;
+          if (o0Head.flagProd) {
+            const dec = decodeO0FlagSubCond(o0Head.flagProd.code, rawCond);
+            if (!dec) { condOk = false; }
+            else {
+              rawCond = dec.cmp;
+              deadCheckRegs.add('__hex_nzcv');
+              if (dec.dest) deadCheckRegs.add(dec.dest);
+            }
+          } else if (rawCond.includes('__hex_nzcv')) {
+            condOk = false;
+          }
+          if (condOk) {
+            const substCond = substRegsInExpr(rawCond, o0Head.regMap);
+            // Verify every eliminated register/flag is dead on both continuation (after `if`) and exit paths
+            let allDead = true;
+            for (const reg of deadCheckRegs) {
+              if (!isRegDeadFrom(out, hit.endIdx + 1, ind + 1, reg, ctx.minInd)) { allDead = false; break; }
+              if (o0Ret) {
+                if (!isRegDeadFrom(o0Ret.stmts, 0, ind + 1, reg, ctx.minInd)) { allDead = false; break; }
+              } else {
+                if (!isRegDeadFrom(out, close + 1, ind, reg, ctx.minInd)) { allDead = false; break; }
+              }
+            }
+            if (allDead) {
+              const whileCond = ctx.negate(substCond);
+              if (o0Break) {
+                out[i].code = `while (${whileCond}) {`;
+                out[i].lits = [];
+                for (let k = first; k <= o0Break.endIdx; k++) drop.add(k);
+                changed = true;
+                continue;
+              }
+              const next = [];
+              for (let k = 0; k < i; k++) next.push(out[k]);
+              next.push({ ...out[i], code: `while (${whileCond}) {`, lits: [] });
+              for (let k = o0Ret.endIdx + 1; k <= close; k++) next.push(out[k]);
+              for (let s = 0; s < o0Ret.stmts.length; s++) {
+                next.push({ ...o0Ret.stmts[s], indent: ind });
+              }
+              for (let k = close + 1; k < out.length; k++) next.push(out[k]);
+              return next;
+            }
+          }
+        }
+      }
     }
     // Tail break: `while (1) { body; if (c) break; }` -> `do { body; } while (!c);`
     let last = close - 1;
@@ -2396,55 +2753,141 @@ function passWhileToFor(rs, ctx = null) {
       }
     }
 
+    let stepDropIndices = [stepIdx];
+    let stepStartIdx = stepIdx;
+    let stepIsStack = false;
+    let stepSlot = step ? step.varName : null;
+    let stepCleanOverride = null;
+
+    // Recognize O0 3-line load-modify-store step:
+    //   reg = slot;
+    //   reg = (cast)?(reg (+|-) imm);
+    //   slot = (cast)?reg;
+    if (!step) {
+      let bodyHasRawRegs = false;
+      for (let k = i + 1; k < stepIdx - 2; k++) {
+        if (!out[k].blank && (out[k].code.includes('__hex_nzcv') || /^x(?:[0-9]|1[0-8])\s*=/.test(out[k].code))) {
+          bodyHasRawRegs = true;
+          break;
+        }
+      }
+      const storeA = bodyHasRawRegs ? null : parseO0SlotAssign(out[stepIdx].code);
+      if (storeA && (!out[stepIdx].lits || out[stepIdx].lits.length === 0)) {
+        const regName = stripCastAndParens(storeA.rhs);
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(regName) && regName !== storeA.slot) {
+          let modIdx = stepIdx - 1;
+          while (modIdx > i && out[modIdx].blank) modIdx--;
+          let loadIdx = modIdx - 1;
+          while (loadIdx > i && out[loadIdx].blank) loadIdx--;
+          if (loadIdx > i && out[modIdx].indent === ind + 1 && out[loadIdx].indent === ind + 1
+              && (!out[modIdx].lits?.length) && (!out[loadIdx].lits?.length)) {
+            const loadA = parseSimpleInit(out[loadIdx].code);
+            if (loadA && loadA.varName === regName && loadA.rhs === storeA.slot) {
+              const modStep = parseSimpleStep(out[modIdx].code);
+              if (modStep && modStep.varName === regName) {
+                const slotInCond = storeA.isStack ? cond.includes(storeA.slot) : condIdents.includes(storeA.slot);
+                const baseOk = !storeA.isStack || !isBaseModifiedInRange(out, i + 1, close, storeA.base);
+                const regDead = ctx && isRegDeadFrom(out, i + 1, ind + 1, regName, ctx.minInd)
+                  && isRegDeadFrom(out, close + 1, ind, regName, ctx.minInd);
+                if (slotInCond && baseOk && regDead) {
+                  // Format clean step expression for `storeA.slot`
+                  const mAdd = new RegExp(
+                    '^' + escapeRe(regName) + '\\s*=\\s*(?:\\((?:unsigned\\s+|signed\\s+)?(u?int(?:32|64)(?:_t)?|int|unsigned|__int(?:32|64))\\)\\s*)?\\(?\\s*'
+                    + escapeRe(regName) + '\\s*([+-])\\s*(0[xX][0-9A-Fa-f]+|\\d+)[uUlL]*\\s*\\)?$',
+                  ).exec(modStep.expr);
+                  let formatted = null;
+                  if (mAdd) {
+                    const op = mAdd[2];
+                    const imm = mAdd[3];
+                    if (imm === '1' || imm === '0x1' || imm === '0X1') {
+                      formatted = op === '+' ? `++${storeA.slot}` : `--${storeA.slot}`;
+                    } else {
+                      formatted = `${storeA.slot} ${op}= ${imm}`;
+                    }
+                  }
+                  if (formatted) {
+                    step = { varName: storeA.slot, expr: formatted };
+                    stepSlot = storeA.slot;
+                    stepIsStack = storeA.isStack;
+                    stepCleanOverride = formatted;
+                    stepStartIdx = loadIdx;
+                    stepDropIndices = [loadIdx, modIdx, stepIdx];
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     if (!step) continue;
-    if (!condIdents.includes(step.varName)) continue;
+    if (!stepIsStack && !condIdents.includes(step.varName)) continue;
 
     // Must not be preceded by a label (moving `step` would leave a label before `}`)
-    let beforeStep = stepIdx - 1;
+    let beforeStep = stepStartIdx - 1;
     while (beforeStep > i && out[beforeStep].blank) beforeStep--;
     if (beforeStep > i && isLabelCode(out[beforeStep].code)) continue;
 
     // Strictly verify NO loop-level `continue;` exists in the body before `step`
-    if (hasLoopLevelContinue(out, i + 1, stepIdx)) continue;
+    if (hasLoopLevelContinue(out, i + 1, stepStartIdx)) continue;
 
-    // Look for matching `init` (`v = expr;`) at the same indent immediately before `while`
-    // (allowing up to 3 commuting pure scalar assignments to distinct variables).
+    // Look for matching `init` (`slot = expr;`, or 2-line O0 `reg = imm; slot = (cast)reg;`) before `while`
     let initIdx = -1;
+    let initExtraIdx = -1;
     let initExpr = '';
     const intervening = [];
     for (let k = i - 1; k >= 0 && intervening.length <= 3; k--) {
       if (drop.has(k) || out[k].blank) continue;
       if (out[k].indent !== ind) break;
       if (isLabelCode(out[k].code)) break;
-      const cand = parseSimpleInit(out[k].code);
+      const cand = parseO0SlotAssign(out[k].code);
       if (!cand) break;
-      if (cand.varName === step.varName) {
+      if (cand.slot === stepSlot) {
         if (isPrecededByBracelessParent(out, k)) break;
-        const canHoist = intervening.every((other) => other.varName !== cand.varName
-          && !identsOf(other.rhs).includes(cand.varName)
-          && !identsOf(cand.rhs).includes(other.varName));
-        if (canHoist && (intervening.length === 0 || isPureScalarAssign(cand))) {
+        const canHoist = intervening.every((other) => other.slot !== cand.slot
+          && !other.rhs.includes(cand.slot)
+          && !cand.rhs.includes(other.slot));
+        if (canHoist && (intervening.length === 0 || (!cand.isStack && isPureScalarAssign({ rhs: cand.rhs })))) {
+          const rhsReg = stripCastAndParens(cand.rhs);
+          // Check 2-line O0 init: `reg = imm; slot = (cast)reg;`
+          if (intervening.length === 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rhsReg) && rhsReg !== cand.slot) {
+            let pk = k - 1;
+            while (pk >= 0 && (drop.has(pk) || out[pk].blank)) pk--;
+            if (pk >= 0 && out[pk].indent === ind && !isPrecededByBracelessParent(out, pk)) {
+              const pInit = parseSimpleInit(out[pk].code);
+              if (pInit && pInit.varName === rhsReg && /^-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.test(pInit.rhs)
+                  && ctx && isRegDeadFrom(out, i + 1, ind + 1, rhsReg, ctx.minInd)
+                  && isRegDeadFrom(out, close + 1, ind, rhsReg, ctx.minInd)) {
+                initIdx = k;
+                initExtraIdx = pk;
+                initExpr = `${cand.slot} = ${pInit.rhs}`;
+                break;
+              }
+            }
+          }
           initIdx = k;
           initExpr = cand.expr;
         }
         break;
       }
-      if (!isPureScalarAssign(cand)) break;
+      if (cand.isStack || !isPureScalarAssign({ rhs: cand.rhs })) break;
       intervening.push(cand);
     }
 
     // Require either an `init` OR at least one body statement besides `step`
     let hasOtherBody = false;
-    for (let k = i + 1; k < stepIdx; k++) {
+    for (let k = i + 1; k < stepStartIdx; k++) {
       if (k !== extraDropIdx && !out[k].blank) { hasOtherBody = true; break; }
     }
     if (initIdx < 0 && !hasOtherBody) continue;
 
     if (!identStats) identStats = buildIdentStats(out, ctx?.sig);
-    const cleanStep = simplifyStepExpr(step.varName, step.expr, identStats.varBits);
+    const cleanStep = stepCleanOverride ?? simplifyStepExpr(step.varName, step.expr, identStats.varBits);
     out[i].code = `for (${initExpr}; ${cond}; ${cleanStep}) {`;
     if (initIdx >= 0) drop.add(initIdx);
-    drop.add(stepIdx);
+    if (initExtraIdx >= 0) drop.add(initExtraIdx);
+    for (let d = 0; d < stepDropIndices.length; d++) drop.add(stepDropIndices[d]);
     if (extraDropIdx >= 0) drop.add(extraDropIdx);
     changed = true;
   }
@@ -2762,9 +3205,40 @@ function passDoWhileToFor(rs, ctx) {
 }
 
 /** Pass 3c: fold short pure `if (c) { a = x; } else { a = y; }` (braced or brace-less) into `a = c ? x : y;`. */
+function extractBranchAssign(rs, start, end, ind, getStats) {
+  const nonBlank = [];
+  for (let k = start; k < end; k++) {
+    if (!rs[k].blank) {
+      if (rs[k].indent !== ind + 1 || (rs[k].lits && rs[k].lits.length > 0)) return null;
+      nonBlank.push(rs[k]);
+      if (nonBlank.length > 2) return null;
+    }
+  }
+  if (nonBlank.length === 1) {
+    const am = SIMPLE_ASSIGN_EXPR_RE.exec(nonBlank[0].code);
+    return am ? { lhs: am[1], rhs: am[2].trim() } : null;
+  }
+  if (nonBlank.length === 2) {
+    const a1 = SIMPLE_ASSIGN_EXPR_RE.exec(nonBlank[0].code);
+    const a2 = SIMPLE_ASSIGN_EXPR_RE.exec(nonBlank[1].code);
+    if (a1 && a2 && a2[2].trim() === a1[1] && a1[1] !== a2[1]) {
+      const stats = getStats();
+      if (stats.counts.get(a1[1]) === 2 && !stats.addrTaken.has(a1[1])) {
+        return { lhs: a2[1], rhs: a1[2].trim() };
+      }
+    }
+  }
+  return null;
+}
+
 function passFoldAssignTernary(rs, ctx) {
   const out = [];
   let changed = false;
+  let identStats = null;
+  const getStats = () => {
+    if (!identStats) identStats = buildIdentStats(rs, ctx?.sig);
+    return identStats;
+  };
   for (let i = 0; i < rs.length; i++) {
     const r = rs[i];
     if (!r.blank && r.code.charCodeAt(0) === 105 && !isPrecededByBracelessParent(rs, i) && (!r.lits || r.lits.length === 0)) {
@@ -2776,54 +3250,41 @@ function passFoldAssignTernary(rs, ctx) {
         if (closeParen > open) {
           const cond = r.code.slice(open + 1, closeParen).trim();
           const afterParen = r.code.slice(closeParen + 1).trim();
-          let thenRec = null;
+          let thenAssign = null;
           let elseIdx = -1;
           if (afterParen === '{') {
             const close = findBlockClose(rs, i);
             if (close > i && /^\}\s*else\b/.test(rs[close].code)) {
-              let idx1 = -1;
-              let c1 = 0;
-              for (let k = i + 1; k < close; k++) if (!rs[k].blank) { idx1 = k; c1++; }
-              if (c1 === 1 && rs[idx1].indent === ind + 1) {
-                thenRec = rs[idx1];
-                elseIdx = close;
-              }
+              thenAssign = extractBranchAssign(rs, i + 1, close, ind, getStats);
+              if (thenAssign) elseIdx = close;
             }
           } else if (afterParen === '' && i + 2 < rs.length && !rs[i + 1].blank && rs[i + 1].indent === ind + 1
+                     && (!rs[i + 1].lits || rs[i + 1].lits.length === 0)
                      && !rs[i + 2].blank && rs[i + 2].indent === ind && /^else\b/.test(rs[i + 2].code)) {
-            thenRec = rs[i + 1];
-            elseIdx = i + 2;
+            const am1 = SIMPLE_ASSIGN_EXPR_RE.exec(rs[i + 1].code);
+            if (am1) { thenAssign = { lhs: am1[1], rhs: am1[2].trim() }; elseIdx = i + 2; }
           }
-          if (thenRec && elseIdx > i && (!thenRec.lits || thenRec.lits.length === 0)) {
-            const am1 = SIMPLE_ASSIGN_EXPR_RE.exec(thenRec.code);
-            if (am1) {
-              const elseCode = rs[elseIdx].code.replace(/^\}\s*/, '');
-              let elseRec = null;
-              let endIdx = -1;
-              if (elseCode === 'else {') {
-                const elseClose = findBlockClose(rs, elseIdx);
-                if (elseClose > elseIdx && rs[elseClose].code === '}') {
-                  let idx2 = -1;
-                  let c2 = 0;
-                  for (let k = elseIdx + 1; k < elseClose; k++) if (!rs[k].blank) { idx2 = k; c2++; }
-                  if (c2 === 1 && rs[idx2].indent === ind + 1) {
-                    elseRec = rs[idx2];
-                    endIdx = elseClose;
-                  }
-                }
-              } else if (elseCode === 'else' && elseIdx + 1 < rs.length && !rs[elseIdx + 1].blank && rs[elseIdx + 1].indent === ind + 1) {
-                elseRec = rs[elseIdx + 1];
-                endIdx = elseIdx + 1;
+          if (thenAssign && elseIdx > i) {
+            const elseCode = rs[elseIdx].code.replace(/^\}\s*/, '');
+            let elseAssign = null;
+            let endIdx = -1;
+            if (elseCode === 'else {') {
+              const elseClose = findBlockClose(rs, elseIdx);
+              if (elseClose > elseIdx && rs[elseClose].code === '}') {
+                elseAssign = extractBranchAssign(rs, elseIdx + 1, elseClose, ind, getStats);
+                if (elseAssign) endIdx = elseClose;
               }
-              if (elseRec && endIdx > elseIdx && (!elseRec.lits || elseRec.lits.length === 0)) {
-                const am2 = SIMPLE_ASSIGN_EXPR_RE.exec(elseRec.code);
-                if (am2 && am1[1] === am2[1] && canFoldAssignTernary(am1[1], cond, am1[2].trim(), am2[2].trim(), 0)) {
-                  out.push(ctx.makeRec(r.src, ind, formatAssignTernary(am1[1], cond, am1[2].trim(), am2[2].trim(), ctx.isFloat, ctx.negate), [], '', { kind: 'stmt' }));
-                  changed = true;
-                  i = endIdx;
-                  continue;
-                }
-              }
+            } else if (elseCode === 'else' && elseIdx + 1 < rs.length && !rs[elseIdx + 1].blank && rs[elseIdx + 1].indent === ind + 1
+                       && (!rs[elseIdx + 1].lits || rs[elseIdx + 1].lits.length === 0)) {
+              const am2 = SIMPLE_ASSIGN_EXPR_RE.exec(rs[elseIdx + 1].code);
+              if (am2) { elseAssign = { lhs: am2[1], rhs: am2[2].trim() }; endIdx = elseIdx + 1; }
+            }
+            if (elseAssign && endIdx > elseIdx && thenAssign.lhs === elseAssign.lhs
+                && canFoldAssignTernary(thenAssign.lhs, cond, thenAssign.rhs, elseAssign.rhs, 0)) {
+              out.push(ctx.makeRec(r.src, ind, formatAssignTernary(thenAssign.lhs, cond, thenAssign.rhs, elseAssign.rhs, ctx.isFloat, ctx.negate), [], '', { kind: 'stmt' }));
+              changed = true;
+              i = endIdx;
+              continue;
             }
           }
         }
@@ -2990,8 +3451,135 @@ function passFactorCommonIfElseTail(rs) {
   return null;
 }
 
-/** Pass 3e: merge safe nested `if (a) { if (b) { body; } }` -> `if (a && b) { body; }` when no else and b is pure. */
-function passMergeNestedIf(rs) {
+/** Pass 3e-0: canonicalize `if (c) { <nested if/else> } else { <short> }` -> `if (!c) { <short> } else if (...)`
+ *  and collapse `} else { if (c2) { ... } }` -> `} else if (c2) { ... }`. */
+function passCanonicalizeIfElse(rs, ctx) {
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || (r.lits && r.lits.length > 0)) continue;
+    const isIf = r.code.charCodeAt(0) === 105 && /^if\s*\(/.test(r.code);
+    const isElif = !isIf && r.code.charCodeAt(0) === 125 && /^\}\s*else\s+if\s*\(/.test(r.code);
+    if (!isIf && !isElif) continue;
+    if (isIf && isPrecededByBracelessParent(rs, i)) continue;
+    const cond = ifHead(r.code);
+    if (cond == null) continue;
+    const ind = r.indent;
+    const close = findBlockClose(rs, i);
+    if (close < 0 || !/^\}\s*else\s*\{$/.test(rs[close].code)) continue;
+    const elseClose = findBlockClose(rs, close);
+    if (elseClose < 0 || rs[elseClose].code !== '}') continue;
+
+    // Rule A: flip `[} else ]if (c) { if (...) { ... } else ... } else { <1..2 simple non-ctrl stmts> }`
+    let firstThen = i + 1;
+    while (firstThen < close && rs[firstThen].blank) firstThen++;
+    if (firstThen < close && rs[firstThen].indent === ind + 1 && /^if\s*\(/.test(rs[firstThen].code)) {
+      const innerClose = findBlockClose(rs, firstThen);
+      let innerEnd = innerClose;
+      let innerHasTerminalElse = false;
+      while (innerEnd > firstThen && innerEnd < close && /^\}\s*else\b/.test(rs[innerEnd].code)) {
+        innerHasTerminalElse = /^\}\s*else\s*\{$/.test(rs[innerEnd].code);
+        innerEnd = findBlockClose(rs, innerEnd);
+      }
+      if (innerHasTerminalElse && innerEnd > firstThen && innerEnd < close && rs[innerEnd].code === '}') {
+        let trailingThen = false;
+        for (let k = innerEnd + 1; k < close; k++) if (!rs[k].blank) { trailingThen = true; break; }
+        if (!trailingThen) {
+          const elseStmts = [];
+          let simpleElse = true;
+          for (let k = close + 1; k < elseClose; k++) {
+            if (rs[k].blank) continue;
+            if (rs[k].indent !== ind + 1 || /[{}]/.test(rs[k].code) || isLabelCode(rs[k].code)
+                || /^(?:if|else|while|for|do|switch)\b/.test(rs[k].code)) { simpleElse = false; break; }
+            elseStmts.push(rs[k]);
+          }
+          if (simpleElse && elseStmts.length >= 1 && elseStmts.length <= 2) {
+            const negCond = ctx.negate(cond);
+            if (!negCond.startsWith('!(')) {
+              const out = rs.slice(0, i);
+              out.push({ ...r, code: isElif ? `} else if (${negCond}) {` : `if (${negCond}) {` });
+              for (let k = close + 1; k < elseClose; k++) out.push(rs[k]);
+              out.push({ ...rs[close], code: '} else {' });
+              for (let k = i + 1; k < close; k++) out.push(rs[k]);
+              out.push(rs[elseClose]);
+              for (let k = elseClose + 1; k < rs.length; k++) out.push(rs[k]);
+              return out;
+            }
+          }
+        }
+      }
+    }
+
+    // Rule B: collapse `} else { if (c2) { ... } [else ...] }` -> `} else if (c2) { ... } [else ...]`
+    let firstElse = close + 1;
+    while (firstElse < elseClose && rs[firstElse].blank) firstElse++;
+    if (firstElse < elseClose && rs[firstElse].indent === ind + 1 && /^if\s*\(/.test(rs[firstElse].code) && rs[firstElse].code.endsWith('{')) {
+      let innerEnd = findBlockClose(rs, firstElse);
+      while (innerEnd > firstElse && innerEnd < elseClose && /^\}\s*else\b/.test(rs[innerEnd].code)) {
+        innerEnd = findBlockClose(rs, innerEnd);
+      }
+      if (innerEnd > firstElse && innerEnd < elseClose && rs[innerEnd].code === '}') {
+        let trailingElse = false;
+        for (let k = innerEnd + 1; k < elseClose; k++) if (!rs[k].blank) { trailingElse = true; break; }
+        if (!trailingElse) {
+          const out = rs.slice(0, close);
+          out.push({ ...rs[firstElse], indent: ind, code: `} else ${rs[firstElse].code}` });
+          for (let k = firstElse + 1; k <= innerEnd; k++) {
+            const x = rs[k];
+            out.push(x.blank ? x : { ...x, indent: Math.max(0, x.indent - 1) });
+          }
+          for (let k = elseClose + 1; k < rs.length; k++) out.push(rs[k]);
+          return out;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Pass 3e-1: merge consecutive `if (c1) { J; } if (c2) { J; }` (identical goto/return/break) into `if (c1 || c2) { J; }`. */
+function passMergeConsecutiveIfJump(rs) {
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || r.code.charCodeAt(0) !== 105 || !/^if\s*\(/.test(r.code)) continue;
+    if (isPrecededByBracelessParent(rs, i) || (r.lits && r.lits.length > 0)) continue;
+    const cond1 = ifHead(r.code);
+    if (cond1 == null) continue;
+    const ind = r.indent;
+    const close1 = findBlockClose(rs, i);
+    if (close1 < 0 || rs[close1].code !== '}') continue;
+    let body1 = null;
+    let c1 = 0;
+    for (let k = i + 1; k < close1; k++) if (!rs[k].blank) { body1 = rs[k]; c1++; }
+    if (c1 !== 1 || body1.indent !== ind + 1 || (body1.lits && body1.lits.length > 0)) continue;
+    if (!(GOTO_RE.test(body1.code) || BREAK_RE.test(body1.code) || isReturnStmt(body1.code))) continue;
+
+    let nxt = close1 + 1;
+    while (nxt < rs.length && rs[nxt].blank) nxt++;
+    if (nxt >= rs.length || rs[nxt].indent !== ind || (rs[nxt].lits && rs[nxt].lits.length > 0)) continue;
+    const cond2 = /^if\s*\(/.test(rs[nxt].code) ? ifHead(rs[nxt].code) : null;
+    if (cond2 == null || hasSideEffectCond(cond2) || COND_TERNARY_DISALLOW_RE.test(cond2)) continue;
+    const close2 = findBlockClose(rs, nxt);
+    if (close2 < 0 || rs[close2].code !== '}') continue;
+    let body2 = null;
+    let c2 = 0;
+    for (let k = nxt + 1; k < close2; k++) if (!rs[k].blank) { body2 = rs[k]; c2++; }
+    if (c2 !== 1 || body2.indent !== ind + 1 || body2.code !== body1.code || (body2.lits && body2.lits.length > 0)) continue;
+
+    const p1 = cond1.includes('&&') ? `(${cond1})` : cond1;
+    const p2 = cond2.includes('&&') ? `(${cond2})` : cond2;
+    if (p1.length + p2.length + 4 > 104) continue;
+
+    const out = rs.slice(0, i);
+    out.push({ ...r, code: `if (${p1} || ${p2}) {` });
+    for (let k = i + 1; k <= close1; k++) out.push(rs[k]);
+    for (let k = close2 + 1; k < rs.length; k++) out.push(rs[k]);
+    return out;
+  }
+  return null;
+}
+
+/** Pass 3e: merge safe nested `if (a) { [O0 load/flag setup;] if (b) { body; } }` -> `if (a && b) { body; }` when no else and b is pure. */
+function passMergeNestedIf(rs, ctx) {
   for (let i = 0; i < rs.length; i++) {
     const r = rs[i];
     if (r.blank || r.code.charCodeAt(0) !== 105 || !/^if\s*\(/.test(r.code)) continue;
@@ -3002,16 +3590,56 @@ function passMergeNestedIf(rs) {
     const close = findBlockClose(rs, i);
     if (close < 0 || rs[close].code !== '}') continue;
 
-    // First non-blank inside outer `if` must be an inner `if (...) {`
+    // First non-blank inside outer `if` must be an inner `if (...) {` (optionally preceded by dead O0 load/flag setup)
     let first = i + 1;
     while (first < close && rs[first].blank) first++;
     if (first >= close || rs[first].indent !== ind + 1) continue;
-    const inner = rs[first];
-    if (inner.code.charCodeAt(0) !== 105 || !/^if\s*\(/.test(inner.code)) continue;
-    if (inner.lits && inner.lits.length > 0) continue;
-    const cond2 = ifHead(inner.code);
+    let innerIdx = first;
+    let cond2 = null;
+    if (rs[first].code.charCodeAt(0) === 105 && /^if\s*\(/.test(rs[first].code)) {
+      if (rs[first].lits && rs[first].lits.length > 0) continue;
+      cond2 = ifHead(rs[first].code);
+    } else if (ctx) {
+      const o0 = parseO0LoadHead(rs, first, close, ind + 1);
+      if (o0 && !rs[o0.ifIdx].lits?.length) {
+        const rawC2 = ifHead(rs[o0.ifIdx].code);
+        if (rawC2 != null) {
+          let decC2 = rawC2;
+          const deadRegs = new Set(o0.writtenRegs);
+          let ok = true;
+          if (o0.flagProd) {
+            const dec = decodeO0FlagSubCond(o0.flagProd.code, rawC2);
+            if (!dec) ok = false;
+            else {
+              decC2 = dec.cmp;
+              deadRegs.add('__hex_nzcv');
+              if (dec.dest) deadRegs.add(dec.dest);
+            }
+          } else if (rawC2.includes('__hex_nzcv')) {
+            ok = false;
+          }
+          if (ok) {
+            const ic = findBlockClose(rs, o0.ifIdx);
+            if (ic > o0.ifIdx && ic < close && rs[ic].code === '}') {
+              let allDead = true;
+              for (const reg of deadRegs) {
+                if (!isRegDeadFrom(rs, o0.ifIdx + 1, ind + 2, reg, ctx.minInd)
+                    || !isRegDeadFrom(rs, close + 1, ind, reg, ctx.minInd)) {
+                  allDead = false;
+                  break;
+                }
+              }
+              if (allDead) {
+                innerIdx = o0.ifIdx;
+                cond2 = substRegsInExpr(decC2, o0.regMap);
+              }
+            }
+          }
+        }
+      }
+    }
     if (cond2 == null || hasSideEffectCond(cond2) || COND_TERNARY_DISALLOW_RE.test(cond2)) continue;
-    const innerClose = findBlockClose(rs, first);
+    const innerClose = findBlockClose(rs, innerIdx);
     if (innerClose < 0 || innerClose >= close || rs[innerClose].code !== '}') continue;
 
     // Must be no other non-blank statements between innerClose and close
@@ -3027,7 +3655,7 @@ function passMergeNestedIf(rs) {
 
     const out = rs.slice(0, i);
     out.push({ ...r, code: `if (${p1} && ${p2}) {` });
-    for (let k = first + 1; k < innerClose; k++) {
+    for (let k = innerIdx + 1; k < innerClose; k++) {
       const x = rs[k];
       out.push(x.blank ? x : { ...x, indent: Math.max(0, x.indent - 1) });
     }
@@ -3574,12 +4202,18 @@ export function structureLoops(recs, options = {}) {
 
     const isFloat = collectFloatNames(cur, options);
     const customNegate = typeof options.negate === 'function' ? options.negate : null;
+    let minInd = Infinity;
+    for (let i = 0; i < cur.length; i++) {
+      if (!cur[i].blank && !isLabelCode(cur[i].code) && cur[i].indent < minInd) minInd = cur[i].indent;
+    }
+    if (!Number.isFinite(minInd)) minInd = 0;
     const ctx = {
       negate: makeCachedNegate(isFloat, customNegate),
       makeRec: typeof options.makeRec === 'function' ? options.makeRec : defaultMakeRec,
       isFloat,
       sig: options.sig ?? null,
       isVoid: options.isVoid === true || options.sig?.ret === 'void',
+      minInd,
     };
 
     const passes = [
@@ -3587,7 +4221,8 @@ export function structureLoops(recs, options = {}) {
       (rs) => passStripTrailingVoidReturn(rs, ctx),
       (rs) => passCleanEmptyBranches(rs, ctx),
       passFactorCommonIfElseTail,
-      passMergeNestedIf,
+      (rs) => passCanonicalizeIfElse(rs, ctx),
+      (rs) => passMergeNestedIf(rs, ctx),
       (rs) => passSimplifyWhileOne(rs, ctx),
       (rs) => passWhileToFor(rs, ctx),
       (rs) => passDoWhileToFor(rs, ctx),
@@ -3595,6 +4230,7 @@ export function structureLoops(recs, options = {}) {
       (rs) => passFoldAssignTernary(rs, ctx),
       (rs) => (options.skipFlattenElse ? null : passFlattenEarlyReturnElse(rs)),
       (rs) => passStructureIfGoto(rs, ctx),
+      passMergeConsecutiveIfJump,
       passInlineReturnGoto,
       passMoveSingleRefReturnBlock,
       passRemoveUnusedLabels,
