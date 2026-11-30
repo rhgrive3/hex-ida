@@ -5,7 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  externalizeFuncDef,
+  extractFuncHead,
   rewriteWrapperInclude,
+  rewriteWrapperWithDecl,
   buildIoInputJson,
   normalizeExpectedJson,
 } from '../../tools/validation/reexec/run-exebench.mjs';
@@ -28,10 +31,27 @@ test('frozen MBPP-Decompile corpus matches pinned schema and 974 C tasks', () =>
   }
 });
 
-test('run-exebench helpers rewrite wrapper include and parse I/O pairs cleanly', () => {
+test('run-exebench helpers externalize static defs, build separate-link decls, and parse I/O pairs', () => {
   const rewritten = rewriteWrapperInclude('extern "C" {\n#include "/tmp/pytmpfile_xyz.c"\n}', 'func.c');
   assert.ok(rewritten.includes('#include "func.c"'));
   assert.ok(!rewritten.includes('/tmp/pytmpfile_xyz.c'));
+
+  const staticDef = 'static inline int add_one(int a[static 1]) {\n  static int c = 1;\n  return a[0] + c;\n}';
+  const extDef = externalizeFuncDef(staticDef);
+  assert.ok(extDef.startsWith('int add_one(int a[static 1]) {'));
+  assert.ok(extDef.includes('static int c = 1;'));
+  assert.equal(extractFuncHead(staticDef), 'int add_one(int a[static 1])');
+
+  const commentedDef = '/* { ignore brace } */\nstatic int static_helper(int x)\n{\n  return x;\n}';
+  assert.equal(extractFuncHead(commentedDef), '/* { ignore brace } */\nint static_helper(int x)');
+
+  const declWrapper = rewriteWrapperWithDecl(
+    'extern "C" {\n#include "/tmp/pytmpfile_xyz.c"\n}\nint main() { return add_one(0); }',
+    '/* cost $1 */\ntypedef int my_int;',
+    'int add_one(int a[static 1])',
+  );
+  assert.ok(!declWrapper.includes('/tmp/pytmpfile_xyz.c'));
+  assert.ok(declWrapper.includes('extern "C" {\n/* cost $1 */\ntypedef int my_int;\nint add_one(int a[static 1]);\n}'));
 
   const inputObj = buildIoInputJson({
     var: ['value', 'arr'],
@@ -44,6 +64,15 @@ test('run-exebench helpers rewrite wrapper include and parse I/O pairs cleanly',
     value: ['[10, 20]'],
   });
   assert.deepEqual(expectedObj, { returnv: [10, 20] });
+});
+
+test('run-exebench passes linked driver.elf to subject, links func.o separately, and records diagnostic logs', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'tools/validation/reexec/run-exebench.mjs'), 'utf8');
+  assert.match(src, /\[SUBJECT,\s*orig\.exePath,\s*task\.funcName\]/);
+  assert.doesNotMatch(src, /\[SUBJECT,\s*orig\.objPath,/);
+  assert.match(src, /cppPath,\s*objPath,/);
+  assert.match(src, /rawLog:\s*logs\.raw/);
+  assert.match(src, /cleanLog:\s*logs\.clean/);
 });
 
 test('both 10-shard benchmark workflows define 0..9 matrix and exact-SHA checks', () => {

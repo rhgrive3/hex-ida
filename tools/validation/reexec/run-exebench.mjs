@@ -2,15 +2,17 @@
 /**
  * ExeBench-FHD ARM64 re-executability runner (10-shard capable).
  *
- * Compiles each real-world C function (`realDeps` + `funcDef`) to an AArch64
- * object/executable, runs the shipped WASM decompiler (`subject.mjs`), then
- * links the decompiled output with `realExeWrapper` (aarch64-linux-gnu-g++)
- * and executes all `realIoPairs` under qemu-aarch64 to verify identical JSON output.
+ * Compiles each real-world C function (`realDeps` + externalized `funcDef`) to
+ * an AArch64 object (`func.o`) at `-O<opt>` with C compiler (`CC`), links it
+ * with `realExeWrapper` (`driver.cpp` declaring `funcHead;` inside `extern "C"`)
+ * into a linked AArch64 ELF (`driver.elf`) via `CXX`, runs the shipped WASM
+ * decompiler (`subject.mjs`) on `driver.elf`, then compiles each decompiled C
+ * output (`raw`/`clean`) at `-O0` with `CC`, links with `driver.cpp`, and
+ * executes all `realIoPairs` under qemu-aarch64 to verify identical JSON output.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitIdentity } from './run.mjs';
@@ -67,8 +69,143 @@ function runProc(cmd, args, { cwd, timeoutMs = 60_000 } = {}) {
   });
 }
 
+function findBodyBraceIndex(src) {
+  const s = String(src ?? '');
+  let inLineComment = false;
+  let inBlockComment = false;
+  let inString = false;
+  let inChar = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') { inBlockComment = false; i++; }
+      continue;
+    }
+    if (inString) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (inChar) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === "'") inChar = false;
+      continue;
+    }
+    if (ch === '/' && next === '/') { inLineComment = true; i++; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === "'") { inChar = true; continue; }
+    if (ch === '{') return i;
+  }
+  return -1;
+}
+
+/**
+ * Strips leading `static` / `inline` storage-class specifiers from the function
+ * header (at top-level paren/bracket depth before `{`) so the compiled object
+ * exposes an external symbol for separate linking.
+ */
+export function externalizeFuncDef(funcDef) {
+  const s = String(funcDef ?? '');
+  const braceIdx = findBodyBraceIndex(s);
+  const head = braceIdx >= 0 ? s.slice(0, braceIdx) : s;
+  const body = braceIdx >= 0 ? s.slice(braceIdx) : '';
+  let out = '';
+  let inLineComment = false;
+  let inBlockComment = false;
+  let inString = false;
+  let inChar = false;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  const keywords = new Set(['static', 'inline', '__inline__', '__inline']);
+  for (let i = 0; i < head.length; ) {
+    const ch = head[i];
+    const next = head[i + 1];
+    if (inLineComment) {
+      out += ch;
+      if (ch === '\n') inLineComment = false;
+      i++;
+      continue;
+    }
+    if (inBlockComment) {
+      out += ch;
+      if (ch === '*' && next === '/') {
+        out += next;
+        inBlockComment = false;
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < head.length) { out += next; i += 2; continue; }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (inChar) {
+      out += ch;
+      if (ch === '\\' && i + 1 < head.length) { out += next; i += 2; continue; }
+      if (ch === "'") inChar = false;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '/') { out += '//'; inLineComment = true; i += 2; continue; }
+    if (ch === '/' && next === '*') { out += '/*'; inBlockComment = true; i += 2; continue; }
+    if (ch === '"') { out += ch; inString = true; i++; continue; }
+    if (ch === "'") { out += ch; inChar = true; i++; continue; }
+    if (ch === '(') { parenDepth++; out += ch; i++; continue; }
+    if (ch === ')') { parenDepth = Math.max(0, parenDepth - 1); out += ch; i++; continue; }
+    if (ch === '[') { bracketDepth++; out += ch; i++; continue; }
+    if (ch === ']') { bracketDepth = Math.max(0, bracketDepth - 1); out += ch; i++; continue; }
+    if (parenDepth === 0 && bracketDepth === 0 && /[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < head.length && /[A-Za-z0-9_]/.test(head[j])) j++;
+      const word = head.slice(i, j);
+      if (keywords.has(word)) {
+        while (j < head.length && (head[j] === ' ' || head[j] === '\t')) j++;
+        i = j;
+        continue;
+      }
+      out += word;
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out + body;
+}
+
+/** Extracts the externalized C function prototype (without trailing semicolon). */
+export function extractFuncHead(funcDef) {
+  const ext = externalizeFuncDef(funcDef);
+  const braceIdx = findBodyBraceIndex(ext);
+  const raw = braceIdx >= 0 ? ext.slice(0, braceIdx) : ext;
+  return raw.trim().replace(/;+$/, '').trim();
+}
+
 export function rewriteWrapperInclude(wrapper, cFileName) {
-  return String(wrapper).replace(/#include\s+"[^"]+\.c"/, `#include "${cFileName}"`);
+  return String(wrapper).replace(/#include\s+"[^"]+\.c"/, () => `#include "${cFileName}"`);
+}
+
+/**
+ * Replaces `#include "...c"` in the C++ ExeBench wrapper with an `extern "C"`
+ * declaration block containing `realDeps` and the original function prototype
+ * (`funcHead;`) so `func.c` can be compiled separately as C and linked via AAPCS64.
+ */
+export function rewriteWrapperWithDecl(wrapper, realDeps, funcHead) {
+  const deps = String(realDeps ?? '').trim();
+  const head = String(funcHead ?? '').trim().replace(/;+$/, '');
+  const declBlock = `extern "C" {\n${deps ? `${deps}\n` : ''}${head};\n}`;
+  return String(wrapper).replace(/#include\s+"[^"]+\.c"/, () => declBlock);
 }
 
 export function buildIoInputJson(ioEntry) {
@@ -116,7 +253,7 @@ function ensureSynthesizerStub(dir) {
   );
 }
 
-async function compileAndRunWrapper({ workDir, cCode, wrapper, ioPairs, opt }) {
+async function compileAndRunWrapper({ workDir, cCode, realDeps, funcHead, wrapper, ioPairs, opt }) {
   ensureSynthesizerStub(workDir);
   const cPath = path.join(workDir, 'func.c');
   const objPath = path.join(workDir, 'func.o');
@@ -125,40 +262,63 @@ async function compileAndRunWrapper({ workDir, cCode, wrapper, ioPairs, opt }) {
   fs.writeFileSync(cPath, cCode);
   const ccRes = await runProc(CC, [`-${opt}`, '-c', '-U_FORTIFY_SOURCE', cPath, '-o', objPath], { cwd: workDir });
   if (ccRes.code !== 0 || ccRes.timedOut) {
-    return { state: 'COMPILE_FAIL', log: ccRes.stderr.slice(-1000), objPath: null };
+    return {
+      state: 'COMPILE_FAIL',
+      log: `${ccRes.timedOut ? 'cc timeout\n' : ''}${ccRes.stderr}`.slice(-1000),
+      objPath: null,
+      exePath: null,
+    };
   }
-  const patchedWrapper = rewriteWrapperInclude(wrapper, 'func.c');
+  const patchedWrapper = rewriteWrapperWithDecl(wrapper, realDeps, funcHead);
   fs.writeFileSync(cppPath, patchedWrapper);
   const cxxRes = await runProc(
     CXX,
-    ['-std=c++17', '-O0', '-I', workDir, '-I', '/usr/include', cppPath, '-o', exePath, '-lm'],
+    [
+      '-std=c++17', '-O0',
+      '-I', workDir, '-I', '/usr/include',
+      '-Wl,--allow-multiple-definition',
+      cppPath, objPath,
+      '-o', exePath, '-lm',
+    ],
     { cwd: workDir },
   );
   if (cxxRes.code !== 0 || cxxRes.timedOut) {
-    return { state: 'COMPILE_FAIL', log: cxxRes.stderr.slice(-1000), objPath };
+    return {
+      state: 'COMPILE_FAIL',
+      log: `${cxxRes.timedOut ? 'cxx timeout\n' : ''}${cxxRes.stderr}`.slice(-1000),
+      objPath,
+      exePath: null,
+    };
   }
   const inputs = ioPairs?.input || [];
   const outputs = ioPairs?.output || [];
   const count = Math.min(inputs.length, outputs.length);
-  if (count === 0) return { state: 'NO_IO', objPath };
+  if (count === 0) return { state: 'NO_IO', log: 'no io pairs', objPath, exePath };
   for (let i = 0; i < count; i++) {
     const inFile = path.join(workDir, `in_${i}.json`);
     const outFile = path.join(workDir, `out_${i}.json`);
     fs.writeFileSync(inFile, JSON.stringify(buildIoInputJson(inputs[i])));
     const runRes = await runProc(RUNNER, ['-L', SYSROOT, exePath, inFile, outFile], { cwd: workDir, timeoutMs: 10_000 });
-    if (runRes.timedOut) return { state: 'RUN_TIMEOUT', objPath };
+    if (runRes.timedOut) return { state: 'RUN_TIMEOUT', log: `io[${i}] timeout`, objPath, exePath };
     if (runRes.code !== 0 || !fs.existsSync(outFile)) {
-      return { state: 'RUN_FAIL', log: runRes.stderr.slice(-800), objPath };
+      return { state: 'RUN_FAIL', log: `io[${i}] exit=${runRes.code} ${runRes.stderr}`.slice(-800), objPath, exePath };
     }
     try {
       const actual = JSON.parse(fs.readFileSync(outFile, 'utf8'));
       const expected = normalizeExpectedJson(outputs[i]);
-      if (!jsonEqual(actual, expected)) return { state: 'RUN_FAIL', log: 'output mismatch', objPath };
+      if (!jsonEqual(actual, expected)) return { state: 'RUN_FAIL', log: `io[${i}] output mismatch`, objPath, exePath };
     } catch {
-      return { state: 'RUN_FAIL', log: 'invalid output json', objPath };
+      return { state: 'RUN_FAIL', log: `io[${i}] invalid output json`, objPath, exePath };
     }
   }
-  return { state: 'PASS', objPath };
+  return { state: 'PASS', log: null, objPath, exePath };
+}
+
+function tailLog(log, limit = 600) {
+  if (log == null) return null;
+  const s = String(log).trim();
+  if (!s) return null;
+  return s.slice(-limit);
 }
 
 async function runOneCase({ task, opt, outDir }) {
@@ -166,30 +326,58 @@ async function runOneCase({ task, opt, outDir }) {
   const origDir = path.join(workRoot, 'orig');
   fs.rmSync(workRoot, { recursive: true, force: true });
   fs.mkdirSync(origDir, { recursive: true });
-  const origCode = `${task.realDeps}\n${task.funcDef}\n`;
+  const extOrigFunc = externalizeFuncDef(task.funcDef);
+  const funcHead = task.funcHead ? extractFuncHead(task.funcHead) : extractFuncHead(extOrigFunc);
+  const origCode = `${task.realDeps}\n${extOrigFunc}\n`;
   const orig = await compileAndRunWrapper({
     workDir: origDir,
     cCode: origCode,
+    realDeps: task.realDeps,
+    funcHead,
     wrapper: task.realExeWrapper,
     ioPairs: task.realIoPairs,
     opt,
   });
-  if (orig.state !== 'PASS' || !orig.objPath) {
-    return { id: `${task.id}-${opt}`, opt, original: orig.state, engine: null, raw: 'NOT_RUN', clean: 'NOT_RUN' };
+  if (orig.state !== 'PASS' || !orig.exePath) {
+    return {
+      id: `${task.id}-${opt}`,
+      opt,
+      original: orig.state,
+      originalLog: tailLog(orig.log),
+      engine: null,
+      raw: 'NOT_RUN',
+      clean: 'NOT_RUN',
+      rawLog: null,
+      cleanLog: null,
+    };
   }
-  // Link standalone ELF from object for WASM subject (or pass object directly)
-  const sub = await runProc(process.execPath, [SUBJECT, orig.objPath, task.funcName], { cwd: ROOT, timeoutMs: 180_000 });
+  // Pass the linked AArch64 ELF executable (`driver.elf`) whose `func.o` was compiled at `-O<opt>`.
+  const sub = await runProc(process.execPath, [SUBJECT, orig.exePath, task.funcName], { cwd: ROOT, timeoutMs: 180_000 });
   const line = String(sub.stdout).trim().split('\n').filter(Boolean).pop();
   let parsed = null;
   try { parsed = JSON.parse(line); } catch { parsed = null; }
   if (!parsed || parsed.schema !== 'hex-reexec-subject/v1') {
-    return { id: `${task.id}-${opt}`, opt, original: 'PASS', engine: null, raw: 'NO_OUTPUT', clean: 'NO_OUTPUT' };
+    const subLog = tailLog(`${sub.stdout}\n${sub.stderr}`);
+    return {
+      id: `${task.id}-${opt}`,
+      opt,
+      original: 'PASS',
+      engine: null,
+      raw: 'NO_OUTPUT',
+      clean: 'NO_OUTPUT',
+      rawLog: subLog,
+      cleanLog: subLog,
+    };
   }
   const results = {};
+  const logs = {};
   for (const pres of ['raw', 'clean']) {
     const text = parsed?.[pres];
     if (typeof text !== 'string' || !text.trim()) {
       results[pres] = 'NO_OUTPUT';
+      logs[pres] = tailLog(
+        parsed.reason || (parsed.state && parsed.state !== 'DECOMPILED' ? `subject:${parsed.state}` : null),
+      );
       continue;
     }
     const pDir = path.join(workRoot, pres);
@@ -197,11 +385,14 @@ async function runOneCase({ task, opt, outDir }) {
     const r = await compileAndRunWrapper({
       workDir: pDir,
       cCode: `${task.realDeps}\n${text}\n`,
+      realDeps: task.realDeps,
+      funcHead,
       wrapper: task.realExeWrapper,
       ioPairs: task.realIoPairs,
       opt: 'O0',
     });
     results[pres] = r.state;
+    logs[pres] = r.state === 'PASS' ? null : tailLog(r.log);
   }
   return {
     id: `${task.id}-${opt}`,
@@ -210,6 +401,8 @@ async function runOneCase({ task, opt, outDir }) {
     engine: parsed.engine ?? null,
     raw: results.raw,
     clean: results.clean,
+    rawLog: logs.raw,
+    cleanLog: logs.clean,
   };
 }
 
