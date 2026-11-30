@@ -67,11 +67,6 @@ const FIXED = new Map([
   ['tgamma', 1], ['tgammaf', 1], ['lgamma', 1], ['lgammaf', 1],
   ['isnan', 1], ['isinf', 1], ['isfinite', 1],
   ['isnanf', 1], ['isinff', 1], ['isfinitef', 1],
-  // complex (<complex.h> 1-arg complex -> real FP)
-  ['cabs', 1], ['cabsf', 1], ['cabsl', 1],
-  ['carg', 1], ['cargf', 1], ['cargl', 1],
-  ['creal', 1], ['crealf', 1], ['creall', 1],
-  ['cimag', 1], ['cimagf', 1], ['cimagl', 1],
   // math (2-arg)
   ['pow', 2], ['powf', 2], ['powl', 2],
   ['fmod', 2], ['fmodf', 2], ['remainder', 2], ['remainderf', 2],
@@ -100,7 +95,6 @@ const DOUBLE_1ARG = new Set([
   'asinh', 'acosh', 'atanh',
   'exp', 'exp2', 'expm1', 'log', 'log2', 'log10', 'log1p', 'logb',
   'erf', 'erfc', 'tgamma', 'lgamma',
-  'cabs', 'cabsl', 'carg', 'cargl', 'creal', 'creall', 'cimag', 'cimagl',
 ]);
 const FLOAT_1ARG = new Set([
   'fabsf', 'sqrtf', 'cbrtf', 'floorf', 'ceilf', 'roundf', 'truncf', 'rintf', 'nearbyintf',
@@ -108,7 +102,6 @@ const FLOAT_1ARG = new Set([
   'asinhf', 'acoshf', 'atanhf',
   'expf', 'exp2f', 'expm1f', 'logf', 'log2f', 'log10f', 'log1pf', 'logbf',
   'erff', 'erfcf', 'tgammaf', 'lgammaf',
-  'cabsf', 'cargf', 'crealf', 'cimagf',
 ]);
 const DOUBLE_2ARG = new Set([
   'pow', 'powl', 'fmod', 'remainder', 'atan2', 'hypot', 'fmin', 'fmax', 'fdim', 'nextafter', 'copysign',
