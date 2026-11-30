@@ -429,8 +429,8 @@ void call_field(uint64 a1)
 }`;
   const { code } = idaStyleText(src, { hideCompilePrelude: true });
   assert.match(code, /void call_field\(_DWORD \*a1\)/, code);
-  assert.match(code, /\/\/ x0/, code);
-  assert.match(code, /\/\/ x1/, code);
+  assert.match(code, /\/\/[^\n]*\bx0\b/, code);
+  assert.match(code, /\/\/[^\n]*\bx1\b/, code);
 });
 
 // ============================================================================

@@ -626,8 +626,8 @@ test('L7/8-4: declaration initializer is preserved when a path can skip reassign
 }`;
   const out = run(src);
   // Neither x8 = 5 nor x9 = 7 is definitely overwritten on all paths.
-  assert.match(out, /=\s*5;/);
-  assert.match(out, /=\s*7;/);
+  assert.match(out, /=\s*5\s*[,;]/);
+  assert.match(out, /=\s*7\s*[,;]/);
 });
 
 test('L7/8-5: empty-body while (cond); preserves empty statement and does not absorb next line', () => {

@@ -2267,7 +2267,7 @@ export function rewritePointers(recs, options = {}) {
     const curSig = parseSignature(outRecs[sigIdx].code);
     if (curSig) {
       const bodyText = bodyIndices.map((idx) => outRecs[idx].code).join('\n');
-      const nonDeclBodyText = bodyIndices.filter((idx) => !declIdxSet.has(idx)).map((idx) => outRecs[idx].code).join('\n');
+      const nonDeclBodyText = bodyIndices.map((idx) => { const c = outRecs[idx].code; if (!declIdxSet.has(idx)) return c; const eq = c.indexOf('='); return eq >= 0 ? c.slice(eq + 1) : ''; }).join('\n');
       const allBodyLibc = [];
       for (const idx of bodyIndices) {
         const c = outRecs[idx].code;
