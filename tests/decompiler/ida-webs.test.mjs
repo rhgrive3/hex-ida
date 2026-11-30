@@ -1014,3 +1014,115 @@ test('W5-L5: low-32 masked uses allow coalescing while preserving wHasHighBits o
   const cCodes = liveCodes(chain.recs);
   assert.ok(!cCodes.includes('return x0 * 8;'), `wHasHighBits leaked upper bits into x0 * 8:\n${cCodes.join('\n')}`);
 });
+
+// ============================================================================
+// Wave 6 L5: for-loop CFGs, indented labels, C++ scoped decls,
+//            named-param copy forwarding, narrow-u32 defIsU32, worklist RD/liveness
+// ============================================================================
+
+test('W6-L5: supports for-loop CFGs and coalesces non-interfering copies across nested for loops', () => {
+  const { res, recs } = runSplit([
+    '    unsigned int v1;',
+    '    unsigned int v2 = 0;',
+    '    int v3;',
+    '    int v4;',
+    '    v2 = 0;',
+    '    for (v3 = 0; v3 < m; ++v3) {',
+    '        v1 = v2;',
+    '        for (v4 = 0; v4 < n; ++v4) {',
+    '            ++v1;',
+    '        }',
+    '        v2 = v1;',
+    '    }',
+    '    return v2;',
+  ], 4, []);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('v1 = v2;'), codes.join('\n'));
+  assert.ok(!codes.includes('v2 = v1;'), codes.join('\n'));
+
+  // Negative: for-loop without back-edge where init overwrites loopVar before cond reads copy MUST NOT coalesce
+  const noBackEdge = runSplit([
+    '    int x = 0;',
+    '    int v2 = 0;',
+    '    v2 = get_limit();',
+    '    x = v2;',
+    '    for (v2 = 0; v2 < x; ++v2) {',
+    '        return 1;',
+    '    }',
+    '    return 0;',
+  ], 2, []);
+  assert.ok(noBackEdge.res);
+  assert.ok(liveCodes(noBackEdge.recs).includes('x = v2;'), liveCodes(noBackEdge.recs).join('\n'));
+});
+
+test('W6-L5: supports indented labels inside blocks and C++ scoped static declarations', () => {
+  const { res, recs } = runSplit([
+    '    uint64 LifecycleClass::instance_count;',
+    '    uint64 phi_1;',
+    '    uint64 phi_2;',
+    '    if (cond) {',
+    '        phi_2 = 10;',
+    '    loc_1:',
+    '        use(phi_2);',
+    '        phi_1 = phi_2;',
+    '    } else {',
+    '        phi_1 = 20;',
+    '    }',
+    '    if (phi_1 > 0) {',
+    '        phi_2 = phi_1;',
+    '        goto loc_1;',
+    '    }',
+    '    return phi_1;',
+  ], 3, []);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('phi_1 = phi_2;'), codes.join('\n'));
+  assert.ok(!codes.includes('phi_2 = phi_1;'), codes.join('\n'));
+});
+
+test('W6-L5: forwards read-only named-parameter copies into narrower/opposite-sign locals without widening u32->u64', () => {
+  const safe = runSplit([
+    '    uint32_t local_sp_c = 0;',
+    '    uint8_t local_sp_f = 0;',
+    '    uint64 x0 = x;',
+    '    uint64 x1 = c;',
+    '    local_sp_c = (uint32_t)x0;',
+    '    local_sp_f = (uint8_t)x1;',
+    '    if ((int32_t)local_sp_c > 0) {',
+    '        local_sp_c = (uint32_t)(local_sp_c << 1);',
+    '    }',
+    '    return (int32_t)local_sp_c + local_sp_f;',
+  ], 4, ['local_sp_c', 'local_sp_f', 'x0', 'x1']);
+  assert.ok(safe.res);
+  const sCodes = liveCodes(safe.recs);
+  assert.ok(sCodes.includes('local_sp_c = x;'), sCodes.join('\n'));
+  assert.ok(sCodes.includes('local_sp_f = (uint8_t)c;'), sCodes.join('\n'));
+  assert.ok(safe.res.noEntry.has('x0'));
+  assert.ok(safe.res.noEntry.has('x1'));
+
+  // Negative: u32 -> u64 MUST NOT forward signed int param directly (would sign-extend instead of zero-extend)
+  const widening = runSplit([
+    '    uint32_t w0 = op;',
+    '    uint64 x8 = 0;',
+    '    x8 = w0;',
+    '    return x8 + 1;',
+  ], 2, ['w0', 'x8']);
+  assert.ok(widening.res);
+  assert.ok(liveCodes(widening.recs).includes('x8 = w0;'), liveCodes(widening.recs).join('\n'));
+});
+
+test('W6-L5: defIsU32 recognizes copies from uint32_t/uint8_t locals so redundant (uint32_t) self-cast is dropped', () => {
+  const { res, recs } = runSplit([
+    '    uint32_t local_sp_c = 0;',
+    '    uint64 x8 = 0;',
+    '    local_sp_c = foo();',
+    '    x8 = local_sp_c;',
+    '    x8 = (uint32_t)(x8);',
+    '    return x8 + 1;',
+  ], 2, ['local_sp_c', 'x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x8 = (uint32_t)(x8);'), codes.join('\n'));
+  assert.ok(codes.includes('x8 = local_sp_c;'), codes.join('\n'));
+});

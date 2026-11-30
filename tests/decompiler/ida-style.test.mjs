@@ -374,9 +374,9 @@ test('a compare chain on one value becomes a switch, but never around a break', 
     return (int32_t)v1;
 }`;
   const out = body(chain(''));
-  assert.match(out, /switch \( (?:a1|v2) \)\n\s+\{\n\s+case 1:\n\s+v1 = 100;\n\s+break;\n\s+case 2:/);
+  assert.match(out, /switch \( (?:a1|v2) \)\n\s+\{\n\s+case 1:\n\s+(?:return 100;|v1 = 100;\n\s+break;)\n\s+case 2:/);
   assert.match(out, /case 3:\n\s+return 7;\n\s+default:/, 'no break after a return');
-  assert.match(out, /default:\n\s+v1 = 0;\n\s+break;/);
+  assert.match(out, /default:\n\s+(?:return 0;|v1 = 0;\n\s+break;)/);
   // a `break` inside an arm would bind to the switch instead of the loop: keep the ifs
   const looped = body(`int g(uint64 a1)
 {
@@ -444,8 +444,9 @@ test('nested one-line blocks expand into structured lines', () => {
     if ((uint32_t)x0 > 3) { x8 = 1; if ((uint32_t)x0 > 9) { x8 = 2; } { x0 = x8; return (int32_t)x0; } }
     return 0;
 }`);
-  assert.match(out, /if \( a1 > 3 \)\n\s+\{/);
-  assert.match(out, /if \( a1 > 9 \)\n\s+v1 = 2;/);
+  assert.doesNotMatch(out, /\{.*\{/, 'no nested one-line braces remain');
+  assert.match(out, /if \( a1 (?:>|<=) 3 \)/);
+  assert.match(out, /(?:if \( a1 > 9 \)\n\s+v1 = 2;|return a1 > 9 \? 2 : 1;)/);
   assert.equal((out.match(/\{$/gm) || []).length, (out.match(/^\s*\}$/gm) || []).length);
 });
 

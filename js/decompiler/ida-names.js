@@ -95,8 +95,6 @@ const HEX_LIMIT_CAND = 8;
 const HEX_16_ASCII = 16;
 
 // Pre-compiled module-level RegExps (linear-time, no per-line compilation).
-const INTERESTING_LINE_RE = /0[xX]|\b(?:global|sub)_/;
-const INTERESTING_HEX_ONLY_RE = /0[xX]/;
 const HEX_STRICT_RE = /^0[xX][0-9A-Fa-f]+$/;
 const HEX_CLEAN_PREFIX_RE = /^(?:&\s*global_|global_|sub_)/i;
 const HEX_SUFFIX_RE = /[uUlL]+$/;
@@ -140,6 +138,8 @@ const A_PARAM_RE = /^a([1-8])$/;
 const PARAM_TAIL_IDENT_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/;
 const PARAM_FN_PTR_IDENT_RE = /\(\s*\*+\s*(?:(?:const|volatile|restrict)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)\s*\([^()]*\)\s*$/;
 const STORAGE_SKIP_RE = /^(?:static|extern|typedef|register)\b/;
+const FIRST_TOK_SEP_RE = /[\s*]/;
+const IF_HEAD_RE = /^if\b/;
 
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
@@ -159,6 +159,18 @@ function isHexDigitCode(c) {
 
 function isSpaceCode(c) {
   return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+}
+
+function firstNonSpaceIndex(s) {
+  let i = 0;
+  const len = s.length;
+  while (i < len && isSpaceCode(s.charCodeAt(i))) i++;
+  return i;
+}
+
+function startsWithLineComment(s) {
+  const i = firstNonSpaceIndex(s);
+  return i + 1 < s.length && s.charCodeAt(i) === 47 /* / */ && s.charCodeAt(i + 1) === 47 /* / */;
 }
 
 function hasWordPrefix(code, prefix) {
@@ -272,7 +284,9 @@ function splitTopSpansRange(s, start, end, sepCode) {
 
 function parseHexBigInt(raw) {
   if (typeof raw !== 'string') return null;
-  let cleaned = raw.trim();
+  const rawLen = raw.length;
+  if (rawLen < 3) return null;
+  let cleaned = (isSpaceCode(raw.charCodeAt(0)) || isSpaceCode(raw.charCodeAt(rawLen - 1))) ? raw.trim() : raw;
   if (cleaned.length < 3) return null;
   if (cleaned.charCodeAt(0) !== 48 /* 0 */) {
     cleaned = cleaned.replace(HEX_CLEAN_PREFIX_RE, '0x');
@@ -400,6 +414,7 @@ function decodeLittleEndianAscii8(raw) {
 function appendComment(cmt, note) {
   if (!note) return cmt;
   if (!cmt) return `// ${note}`;
+  if (cmt.indexOf(note) === -1) return `${cmt}; ${note}`;
   const body = cmt.replace(CMT_PREFIX_RE, '');
   const parts = body.split(CMT_SEP_RE);
   if (parts.includes(note)) return cmt;
@@ -550,7 +565,7 @@ function collectNonPtrSpans(code) {
 }
 
 function commentHasNote(cmt, note) {
-  if (!cmt || !note) return false;
+  if (!cmt || !note || cmt.indexOf(note) === -1) return false;
   const body = cmt.replace(CMT_PREFIX_RE, '');
   return body.split(CMT_SEP_RE).includes(note);
 }
@@ -590,7 +605,7 @@ function extractDeclaredLocals(code, isDeclKind) {
 
   const pm = DECL_TYPE_PREFIX_RE.exec(trimmed);
   if (!pm) return null;
-  const firstTokenEnd = trimmed.search(/[\s*]/);
+  const firstTokenEnd = trimmed.search(FIRST_TOK_SEP_RE);
   const firstWord = firstTokenEnd > 0 ? trimmed.slice(0, firstTokenEnd) : pm[1];
   if (KEYWORDS.has(firstWord)) return null;
   if (!isDeclKind && !TYPE_WORDS.has(firstWord) && !TYPE_WORDS.has(pm[1])) return null;
@@ -630,21 +645,26 @@ function matchParenBackward(s, close) {
  * (either explicitly marked `kind === 'sig'` or immediately preceding the
  * opening `{` of the function body).
  */
-function findSignatureRecordIndex(recs) {
-  for (let i = 0; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    if (r.kind === 'sig') return i;
-  }
+/**
+ * Validates record shapes AND locates the function signature record index in a single O(N) pass.
+ */
+function validateAndFindSignatureIndex(recs) {
+  let sigIdx = -1;
   let openIdx = -1;
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    if (r.code.trim() === '{') {
+    if (!r || typeof r !== 'object') bail();
+    if (r.blank || r.removed) continue;
+    if (typeof r.code !== 'string') bail();
+    if (r.lits != null && !Array.isArray(r.lits)) bail();
+    if (r.cmt != null && typeof r.cmt !== 'string') bail();
+    if (sigIdx < 0 && r.kind === 'sig') {
+      sigIdx = i;
+    } else if (sigIdx < 0 && openIdx < 0 && r.code.trim() === '{') {
       openIdx = i;
-      break;
     }
   }
+  if (sigIdx >= 0) return sigIdx;
   if (openIdx <= 0) return -1;
   for (let i = openIdx - 1; i >= 0; i--) {
     const r = recs[i];
@@ -652,17 +672,17 @@ function findSignatureRecordIndex(recs) {
     const t = r.code.trim();
     if (!t || t.startsWith('//')) continue;
     if (t.endsWith(';') || !t.endsWith(')')) return -1;
-    if (CTRL_HEAD_RE.test(t) || /^if\b/.test(t)) return -1;
+    if (CTRL_HEAD_RE.test(t) || IF_HEAD_RE.test(t)) return -1;
     return i;
   }
   return -1;
 }
 
 /**
- * When a function signature mixes DWARF/Clean-View `arg0..arg7` with `a1..a8`,
- * builds a collision-free `argK -> a{K+1}` rename map for signature + body.
+ * Inspects the function signature for mixed `arg0..arg7` + `a1..a8` parameters
+ * without scanning the body (the body scan is fused with local vN compaction).
  */
-function buildMixedArgRenamePlan(recs, sigIdx) {
+function parseMixedArgSignature(recs, sigIdx) {
   if (sigIdx < 0) return null;
   const sigCode = recs[sigIdx].code;
   const trimmedEnd = sigCode.trimEnd();
@@ -690,7 +710,6 @@ function buildMixedArgRenamePlan(recs, sigIdx) {
   }
   if (argParams.length === 0 || !hasAParam) return null;
 
-  // Collect all standalone `a1..a8` identifiers in signature params + body to avoid collisions.
   const usedA = new Set();
   const sigParamsSlice = sigCode.slice(open + 1, close);
   if (sigParamsSlice.indexOf('a') !== -1) {
@@ -698,27 +717,7 @@ function buildMixedArgRenamePlan(recs, sigIdx) {
       if (A_PARAM_RE.test(tok)) usedA.add(tok);
     });
   }
-  for (let i = sigIdx + 1; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    const c = r.code;
-    if (c.indexOf('a') === -1 || isPreludeBufferLine(c)) continue;
-    if (c.trimStart().startsWith('//')) continue;
-    collectIdentMatches(c, 97 /* a */, (tok) => {
-      if (A_PARAM_RE.test(tok)) usedA.add(tok);
-    });
-  }
-
-  const renameMap = new Map();
-  for (let i = 0; i < argParams.length; i++) {
-    const { name, idx } = argParams[i];
-    const target = `a${idx + 1}`;
-    if (usedA.has(target)) continue;
-    renameMap.set(name, target);
-    usedA.add(target);
-  }
-  if (renameMap.size === 0) return null;
-  return { sigIdx, paramOpen: open, paramClose: close, renameMap };
+  return { sigIdx, paramOpen: open, paramClose: close, argParams, usedA };
 }
 
 /**
@@ -786,13 +785,20 @@ function annotateHelperPageComment(code, lookupSym) {
   return last === 0 ? code : out + code.slice(last);
 }
 
-function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
+function buildIdentifierRenamePlans(recs, startIdx, sigIdx) {
+  const argSig = parseMixedArgSignature(recs, sigIdx);
+  const usedA = argSig ? argSig.usedA : null;
   const declaredVNums = new Set();
   const allVNums = new Set();
   const addVToken = (tok) => {
     const vm = V_LOCAL_RE.exec(tok);
     if (vm) allVNums.add(Number(vm[1]));
   };
+  const addAToken = usedA
+    ? (tok) => {
+      if (A_PARAM_RE.test(tok)) usedA.add(tok);
+    }
+    : null;
 
   if (sigIdx >= 0) {
     const sigCode = recs[sigIdx].code;
@@ -814,38 +820,73 @@ function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
     const r = recs[i];
     if (!r || r.blank || r.removed) continue;
     const code = r.code;
-    if (code.indexOf('v') === -1 || isPreludeBufferLine(code)) continue;
-    if (code.trimStart().startsWith('//')) continue;
-    const declNames = extractDeclaredLocals(code, r.kind === 'decl');
-    if (declNames) {
-      for (let j = 0; j < declNames.length; j++) {
-        const vm = V_LOCAL_RE.exec(declNames[j]);
-        if (vm) declaredVNums.add(Number(vm[1]));
+    if (isPreludeBufferLine(code)) continue;
+    const hasV = code.indexOf('v') !== -1;
+    const hasA = usedA !== null && code.indexOf('a') !== -1;
+    if (!hasV && !hasA) continue;
+    if (startsWithLineComment(code)) continue;
+    if (hasV) {
+      const declNames = extractDeclaredLocals(code, r.kind === 'decl');
+      if (declNames) {
+        for (let j = 0; j < declNames.length; j++) {
+          const vm = V_LOCAL_RE.exec(declNames[j]);
+          if (vm) declaredVNums.add(Number(vm[1]));
+        }
       }
+      collectIdentMatches(code, 118 /* v */, addVToken);
     }
-    collectIdentMatches(code, 118 /* v */, addVToken);
-  }
-
-  if (declaredVNums.size === 0) return null;
-  const sorted = [...declaredVNums].sort((a, b) => a - b);
-  if (sorted[sorted.length - 1] === sorted.length) return null;
-
-  const reserved = new Set();
-  for (const n of allVNums) {
-    if (!declaredVNums.has(n)) reserved.add(n);
-  }
-
-  const renameMap = new Map();
-  let nextSlot = 1;
-  for (let i = 0; i < sorted.length; i++) {
-    while (reserved.has(nextSlot)) nextSlot++;
-    const orig = sorted[i];
-    if (orig !== nextSlot) {
-      renameMap.set(`v${orig}`, `v${nextSlot}`);
+    if (hasA) {
+      collectIdentMatches(code, 97 /* a */, addAToken);
     }
-    nextSlot++;
   }
-  return renameMap.size > 0 ? renameMap : null;
+
+  let argPlan = null;
+  if (argSig) {
+    const argRenameMap = new Map();
+    for (let i = 0; i < argSig.argParams.length; i++) {
+      const { name, idx } = argSig.argParams[i];
+      const target = `a${idx + 1}`;
+      if (usedA.has(target)) continue;
+      argRenameMap.set(name, target);
+      usedA.add(target);
+    }
+    if (argRenameMap.size > 0) {
+      argPlan = { sigIdx: argSig.sigIdx, paramOpen: argSig.paramOpen, paramClose: argSig.paramClose, renameMap: argRenameMap };
+    }
+  }
+
+  let localRenameMap = null;
+  if (declaredVNums.size > 0) {
+    const sorted = [...declaredVNums].sort((a, b) => a - b);
+    if (sorted[sorted.length - 1] !== sorted.length) {
+      const reserved = new Set();
+      for (const n of allVNums) {
+        if (!declaredVNums.has(n)) reserved.add(n);
+      }
+      const renameMap = new Map();
+      let nextSlot = 1;
+      for (let i = 0; i < sorted.length; i++) {
+        while (reserved.has(nextSlot)) nextSlot++;
+        const orig = sorted[i];
+        if (orig !== nextSlot) {
+          renameMap.set(`v${orig}`, `v${nextSlot}`);
+        }
+        nextSlot++;
+      }
+      if (renameMap.size > 0) localRenameMap = renameMap;
+    }
+  }
+
+  let bodyRenameMap = localRenameMap;
+  if (argPlan) {
+    if (localRenameMap) {
+      bodyRenameMap = new Map(localRenameMap);
+      for (const [k, v] of argPlan.renameMap) bodyRenameMap.set(k, v);
+    } else {
+      bodyRenameMap = argPlan.renameMap;
+    }
+  }
+  return { argPlan, bodyRenameMap };
 }
 
 /**
@@ -940,42 +981,25 @@ function run(recs, options) {
     : null;
 
   const hasLookups = lookupStr !== null || lookupSym !== null;
-  const quickRe = hasLookups ? INTERESTING_LINE_RE : INTERESTING_HEX_ONLY_RE;
 
-  // Validate record shapes once up front so pre-scans stay safe and linear.
-  for (let i = 0; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || typeof r !== 'object') bail();
-    if (r.blank || r.removed) continue;
-    if (typeof r.code !== 'string') bail();
-    if (r.lits != null && !Array.isArray(r.lits)) bail();
-    if (r.cmt != null && typeof r.cmt !== 'string') bail();
-  }
-
-  // 5 & 6. Pre-compute O(N) identifier normalizations (mixed arg0/a1 params + local vN gap compaction).
-  const sigIdx = findSignatureRecordIndex(recs);
-  const argPlan = buildMixedArgRenamePlan(recs, sigIdx);
+  // Single-pass validation + signature lookup, followed by single-pass identifier pre-scan.
+  const sigIdx = validateAndFindSignatureIndex(recs);
   const bodyStartIdx = sigIdx >= 0 ? sigIdx + 1 : 0;
-  const localRenameMap = buildLocalVarRenameMap(recs, bodyStartIdx, sigIdx);
-  let bodyRenameMap = localRenameMap;
-  if (argPlan) {
-    if (localRenameMap) {
-      bodyRenameMap = new Map(localRenameMap);
-      for (const [k, v] of argPlan.renameMap) bodyRenameMap.set(k, v);
-    } else {
-      bodyRenameMap = argPlan.renameMap;
-    }
-  }
+  const { argPlan, bodyRenameMap } = buildIdentifierRenamePlans(recs, bodyStartIdx, sigIdx);
 
-  let anyChanged = false;
-  const out = new Array(recs.length);
+  let out = null;
+  const writeChanged = (idx, nextRec) => {
+    if (out === null) {
+      out = recs.slice();
+    }
+    out[idx] = nextRec;
+  };
   // Straight-line basic-block map from local/param name -> quoted C string literal.
   let strVars = null;
 
   for (let idx = 0; idx < recs.length; idx++) {
     const r = recs[idx];
     if (r.blank || r.removed) {
-      out[idx] = r;
       continue;
     }
 
@@ -1010,15 +1034,12 @@ function run(recs, options) {
     }
 
     // Standalone comment lines: only annotate helper-page `sub_XXXX` listings inline, never attach duplicate `//`.
-    if (!isPreludeBuf && code.trimStart().startsWith('//')) {
+    if (!isPreludeBuf && startsWithLineComment(code)) {
       if (lookupSym) {
         code = annotateHelperPageComment(code, lookupSym);
       }
       if (code !== origCode || cmt !== origCmt) {
-        anyChanged = true;
-        out[idx] = { ...r, code, lits, cmt };
-      } else {
-        out[idx] = r;
+        writeChanged(idx, { ...r, code, lits, cmt });
       }
       continue;
     }
@@ -1027,12 +1048,12 @@ function run(recs, options) {
     // unless a tracked straight-line string-pointer variable or string literal assignment is active.
     const hasTrackedStrVars = strVars !== null && strVars.size > 0;
     const hasExistingLit = lits.length > 0 && code.indexOf('__hexlit') !== -1;
-    if (isPreludeBuf || (!quickRe.test(code) && !hasTrackedStrVars && !hasExistingLit)) {
+    const hasInteresting = hasLookups
+      ? (code.indexOf('0x') !== -1 || code.indexOf('0X') !== -1 || code.indexOf('global_') !== -1 || code.indexOf('sub_') !== -1)
+      : (code.indexOf('0x') !== -1 || code.indexOf('0X') !== -1);
+    if (isPreludeBuf || (!hasInteresting && !hasTrackedStrVars && !hasExistingLit)) {
       if (code !== origCode || cmt !== origCmt) {
-        anyChanged = true;
-        out[idx] = { ...r, code, lits, cmt };
-      } else {
-        out[idx] = r;
+        writeChanged(idx, { ...r, code, lits, cmt });
       }
       continue;
     }
@@ -1399,12 +1420,9 @@ function run(recs, options) {
     }
 
     if (code !== origCode || lits !== origLits || cmt !== origCmt) {
-      anyChanged = true;
-      out[idx] = { ...r, code, lits, cmt };
-    } else {
-      out[idx] = r;
+      writeChanged(idx, { ...r, code, lits, cmt });
     }
   }
 
-  return anyChanged ? out : null;
+  return out;
 }

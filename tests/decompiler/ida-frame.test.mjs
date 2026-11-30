@@ -941,3 +941,101 @@ test('recognizes pre-shifted loop pointer and base+C >= negOff as safe post-inc 
   assert.match(joined, /uint64 stack_buf\[6\] = \{0\};/);
   assert.match(joined, /stack_buf\[0\] = 0ULL;/);
 });
+
+// ---------------------------------------------------------------------------
+// Wave 6: Padded/unaligned typed stack_buf fallback & nested-kill local alias
+// ---------------------------------------------------------------------------
+
+test('pads unaligned region base to promote dominant 32-bit stack_buf while preserving byte-offset access and escape', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint8_t *)((uintptr_t)(sp) + 31) = 65;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 32) = 5;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 36) = 10;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 40) = 15;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 44) = 20;',
+    '    x0 = sp + 31;',
+    '    x1 = inspect(x0);',
+    '    x2 = *(uint32_t *)((uintptr_t)(sp) + 32);',
+    '    sp = sp + 64;',
+    '    return (int32_t)(x1 + x2);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[9\] = \{0\};/);
+  assert.match(joined, /\(\(uint8_t \*\)stack_buf\)\[3\] = 65;/);
+  assert.match(joined, /stack_buf\[1\] = 5;/);
+  assert.match(joined, /x0 = \(uintptr_t\)\(\(uint8_t \*\)stack_buf \+ 3\);/);
+});
+
+test('promotes aligned frame with isolated non-overlapping unaligned dword access', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 1;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 20) = 2;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 24) = 3;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 28) = 4;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 43) = 99;',
+    '    x0 = sp + 16;',
+    '    consume(x0);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '    sp = sp + 64;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[12\] = \{0\};/);
+  assert.match(joined, /stack_buf\[0\] = 1;/);
+  assert.match(joined, /\*\(uint32_t \*\)\(\(uint8_t \*\)stack_buf \+ 27\) = 99;/);
+});
+
+test('does NOT type-promote stack_buf when an unaligned access overlaps an aligned w-byte access', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = 1;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 20) = 2;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 24) = 3;',
+    '    *(uint16_t *)((uintptr_t)(sp) + 18) = 9;',
+    '    x0 = sp + 16;',
+    '    consume(x0);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint8_t stack_buf\[32\] = \{0\};/);
+});
+
+test('resolves local frame alias when cleanly overwritten inside a following nested loop and dead afterwards', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    x0 = sp + 16;',
+    '    *(uint32_t *)(uintptr_t)x0 = 10;',
+    '    *(uint32_t *)((uintptr_t)(x0) + 4) = 20;',
+    '    while (x1 != 0) {',
+    '        x0 = helper(x1);',
+    '        x1 = x1 - 1;',
+    '    }',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /stack_buf|\bsp\b/);
+  assert.match(joined, /local_frame_10 = 10;/);
+  assert.match(joined, /local_frame_14 = 20;/);
+});

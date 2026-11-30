@@ -109,7 +109,7 @@ test('simplifies literal casts, helper/variadic fixed args, shift-by-zero, and m
   assert.deepEqual(out.stmts, [
     'r = x * 10u + 10;',
     'r = x - 1u;',
-    'd = (double)__hex_u32_to_f32(0x7F7FFFFF);',
+    'd = __hex_u32_to_f32(0x7F7FFFFF);',
     '__printf_chk(1, __hexlit0__, 1);',
     'if ((x & 1) == 0) {',
     'if ((v2 & 1) != 0) {',
@@ -693,4 +693,110 @@ test('W5-L2 safety: preserves POSIX extern-uint64 (int) casts, signed cmp on cur
   assert.equal(out.stmts[3], 'if ((unsigned int)v1 == s) {');
   assert.equal(out.stmts[4], 'r32 = (int)(u & 0x80000000) >> 8;');
   assert.equal(out.stmts[8], 'if ((unsigned int)v2 == u) {');
+});
+
+test('W6-L2: fixes return stack_buf[N] array tracking and strips safe O0 casts (int promotion, float, u128, div2, 1b shifts, varargs, void*, tern ptr)', () => {
+  const out = runTidy({
+    sig: 'int w6_o0(unsigned int a1, unsigned __int64 a2, int s, unsigned int u, char *p, unsigned __int64 u64)',
+    params: [
+      ['a1', 'unsigned int'],
+      ['a2', 'unsigned __int64'],
+      ['s', 'int'],
+      ['u', 'unsigned int'],
+      ['p', 'char *'],
+      ['u64', 'unsigned __int64'],
+    ],
+    decls: [
+      'unsigned int stack_buf[16] = {0};',
+      'unsigned __int8 bbuf[32] = {0};',
+      'unsigned __int64 v2 = s;',
+      'unsigned __int64 v7 = 0;',
+      'unsigned __int128 q = 0;',
+      'unsigned int acc = 0;',
+      'double d = 0.0;',
+      'float f = 0.0f;',
+    ],
+    stmts: [
+      'stack_buf[9] = (unsigned int)v2;',
+      'if (((a1 >> 31) & 1ULL) == 0 && (int)a1 < 10) {',
+      'if (bit_extract(a2, 31, 1) == 0 && (int)a2 < 10) {',
+      'v7 = u64 >> (v7 & 63);',
+      'if ((__int64)v7 > 5) {',
+      'q = ((unsigned __int128)u64 & 0xFFFFFFFFFFFFFFFFULL) | ((unsigned __int128)v2 << 64);',
+      'acc = (int)(__int8)(s & 0x7F) >> 1;',
+      'acc = ((unsigned __int8)(s & 1) & 1) != 0 ? 1 : 0;',
+      'acc = ((int)(((unsigned int)s >> 31) + s) >> 1);',
+      'acc = (unsigned int)(acc + (unsigned int)fastcall_func(5, 6, 7));',
+      'acc += (unsigned int)stdcall_func(3, 4);',
+      'acc = ((unsigned int)__getauxval(16) >> 8) & 1;',
+      'd = (double)__hex_u32_to_f32(0x3F800000);',
+      'f = (float)(double)__hex_u32_to_f32(0x3F800000);',
+      'f = sub_914((float)2.0);',
+      'printf(__hexlit0__, (unsigned __int64)sub_8E0(0x64));',
+      'sub_14E8((_BYTE *)(bbuf + 20), 0);',
+      'fread((void *)u64, 1, 16, (FILE *)p);',
+      'acc = *(p + (unsigned __int64)u);',
+      '}',
+      '}',
+      '}',
+      'return stack_buf[9];',
+    ],
+    ret: 'int',
+  });
+  assert.match(out.sig, /\bint a1\b/);
+  assert.match(out.sig, /\bint a2\b/);
+  assert.equal(out.decls[3], '__int64 v7 = 0;');
+  assert.equal(out.stmts[0], 'stack_buf[9] = v2;');
+  assert.equal(out.stmts[1], 'if (((a1 >> 31) & 1ULL) == 0 && a1 < 10) {');
+  assert.equal(out.stmts[2], 'if (bit_extract(a2, 31, 1) == 0 && a2 < 10) {');
+  assert.equal(out.stmts[4], 'if (v7 > 5) {');
+  assert.equal(out.stmts[5], 'q = u64 | ((unsigned __int128)v2 << 64);');
+  assert.equal(out.stmts[6], 'acc = (__int8)(s & 0x7F) >> 1;');
+  assert.equal(out.stmts[7], 'acc = (s & 1 & 1) != 0 ? 1 : 0;');
+  assert.equal(out.stmts[8], 'acc = s / 2;');
+  assert.equal(out.stmts[9], 'acc = acc + fastcall_func(5, 6, 7);');
+  assert.equal(out.stmts[10], 'acc += stdcall_func(3, 4);');
+  assert.equal(out.stmts[11], 'acc = (__getauxval(16) >> 8) & 1;');
+  assert.equal(out.stmts[12], 'd = __hex_u32_to_f32(0x3F800000);');
+  assert.equal(out.stmts[13], 'f = __hex_u32_to_f32(0x3F800000);');
+  assert.equal(out.stmts[14], 'f = sub_914(2.0f);');
+  assert.equal(out.stmts[15], 'printf(__hexlit0__, sub_8E0(0x64));');
+  assert.equal(out.stmts[16], 'sub_14E8(bbuf + 20, 0);');
+  assert.equal(out.stmts[17], 'fread(u64, 1, 16, (FILE *)p);');
+  assert.equal(out.stmts[18], 'acc = *(p + u);');
+
+  const retPtr = runTidy({
+    sig: 'void *ret_opaque(int v1)',
+    params: [['v1', 'int']],
+    stmts: ['return (void *)(v1 == 0 ? &global_13050 : &global_13058);'],
+    ret: 'void *',
+  });
+  assert.equal(retPtr.stmts[0], 'return v1 == 0 ? &global_13050 : &global_13058;');
+});
+
+test('W6-L2 safety: preserves double-precision promotion, non-exact float literals, POSIX casts, and high-bit shift sign', () => {
+  const out = runTidy({
+    sig: 'int w6_safe(unsigned int a1, int s, unsigned int u)',
+    params: [['a1', 'unsigned int'], ['s', 'int'], ['u', 'unsigned int']],
+    decls: ['double d = 0.0;', 'float f = 0.0f;'],
+    stmts: [
+      'd = __hex_u32_to_f32(0x7F7FFFFF) + (double)__hex_u32_to_f32(0x749DC5AE);',
+      'f = sub_914((float)0.1);',
+      'if (((a1 >> 31) & 3) == 0 && (int)a1 < 10) {',
+      'if ((int)socket(2, 1, 0) >= 0 && (int)connect(s, 0, 16) >= 0 && (int)accept(s, 0, 0) >= 0) {',
+      'if (u > 100) {', 'return (int)u < 0 ? (unsigned int)s < 3 : (uint8_t)s;', '}',
+      '}',
+      '}',
+      'return -1;',
+    ],
+    ret: 'int',
+  });
+  assert.match(out.sig, /\bunsigned int a1\b/);
+  assert.equal(out.stmts[0], 'd = __hex_u32_to_f32(0x7F7FFFFF) + (double)__hex_u32_to_f32(0x749DC5AE);');
+  assert.equal(out.stmts[1], 'f = sub_914((float)0.1);');
+  assert.equal(out.stmts[2], 'if (((a1 >> 31) & 3) == 0 && (int)a1 < 10) {');
+  assert.match(out.stmts[3], /\(int\)socket\(/);
+  assert.match(out.stmts[3], /\(int\)connect\(/);
+  assert.match(out.stmts[3], /\(int\)accept\(/);
+  assert.equal(out.stmts[5], 'return (int)u < 0 ? (unsigned int)s < 3 : (uint8_t)s;');
 });

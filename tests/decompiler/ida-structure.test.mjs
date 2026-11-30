@@ -1376,3 +1376,112 @@ test('W5-L4: structureStateMachine merges consecutive identical if-goto and emit
   assert.doesNotMatch(txt, /switch \(__hex_state\)/);
   assert.doesNotMatch(txt, /\} else \{\n\s+if \(/);
 });
+
+test('W6-L4: collapses O0 3-4 line local_sp return epilogue and preserves addr-taken slots', () => {
+  const o0Ret = recsFrom([
+    '    uint32_t local_sp_1c = 0;',
+    '    uint64 x0 = 0;',
+    '    uint64 x8 = 0;',
+    '    if (a == 0) {',
+    '        x8 = 10;',
+    '        local_sp_1c = (uint32_t)x8;',
+    '        x0 = local_sp_1c;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x8 = 20;',
+    '    local_sp_1c = (uint32_t)x8;',
+    '    x0 = local_sp_1c;',
+    '    return (int32_t)x0;',
+  ]);
+  const out = structureLoops(o0Ret);
+  assert.ok(out, 'expected O0 return epilogue to collapse and fold into ternary');
+  const txt = formatRecs(out);
+  assert.match(txt, /return a == 0 \? \(int32_t\)10 : \(int32_t\)20;/);
+
+  // Negative: address-taken local_sp slot must not be elided
+  const addrTaken = recsFrom([
+    '    uint32_t local_sp_1c = 0;',
+    '    uint64 x0 = 0;',
+    '    take(&local_sp_1c);',
+    '    local_sp_1c = (uint32_t)a;',
+    '    x0 = local_sp_1c;',
+    '    return (int32_t)x0;',
+  ]);
+  assert.equal(structureLoops(addrTaken), null);
+});
+
+test('W6-L4: pushes trailing return into closed if/else-if chain and folds 1-level nested ternary', () => {
+  const chain = recsFrom([
+    '    int v1 = 0;',
+    '    if (a == 0) {',
+    '        v1 = 10;',
+    '    } else if (a == 1) {',
+    '        v1 = 20;',
+    '    } else {',
+    '        v1 = 30;',
+    '    }',
+    '    return v1;',
+  ]);
+  const out = structureLoops(chain);
+  assert.ok(out, 'expected closed if/else-if + return v1 to push return and fold');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /v1 = 10;/);
+  assert.match(txt, /return a == 0 \? 10 : \(a == 1 \? 20 : 30\);/);
+});
+
+test('W6-L4: inverts multi-stmt jump-terminated if followed by short exit (NaN-safe)', () => {
+  const earlyExit = recsFrom([
+    '    if (a > 0) {',
+    '        work(a);',
+    '        if (b > 0) {',
+    '            return 1;',
+    '        }',
+    '        return 2;',
+    '    }',
+    '    return 0;',
+  ]);
+  const out = structureLoops(earlyExit);
+  assert.ok(out, 'expected early-exit inversion');
+  const txt = formatRecs(out);
+  assert.match(txt, /if \(a <= 0\) \{\n        return 0;\n    \}/);
+
+  // Negative: NaN-sensitive float relational comparison must NOT invert to >=
+  const floatEarly = recsFrom([
+    '    double d = a;',
+    '    if (d < 1.0) {',
+    '        work();',
+    '        work2();',
+    '        return 1;',
+    '    }',
+    '    return 0;',
+  ]);
+  const outF = structureLoops(floatEarly);
+  if (outF) {
+    assert.doesNotMatch(formatRecs(outF), /d >= 1\.0/);
+  }
+});
+
+test('W6-L4: folds v = A; if (c) { v = B; } into ternary/&& and guards self-reference', () => {
+  const shortCircuit = recsFrom([
+    '    int v1 = 0;',
+    '    v1 = 0;',
+    '    if (a < b) {',
+    '        v1 = c > 0;',
+    '    }',
+    '    return v1;',
+  ]);
+  const out = structureLoops(shortCircuit);
+  assert.ok(out, 'expected v = 0; if (a < b) v = c > 0; to fold');
+  assert.match(formatRecs(out), /v1 = a < b && c > 0;/);
+
+  // Negative: condition references v1 -> must NOT fold
+  const selfRef = recsFrom([
+    '    int v1 = 0;',
+    '    v1 = a;',
+    '    if (v1 > 0) {',
+    '        v1 = 10;',
+    '    }',
+    '    return v1;',
+  ]);
+  assert.equal(structureLoops(selfRef), null);
+});
