@@ -351,7 +351,7 @@ async function main() {
   const wasmBytes = fs.readFileSync(path.join(REPOSITORY_ROOT, 'wasm/hex_engine.wasm'));
   const summary = {
     schema: REEXEC_SUMMARY_SCHEMA,
-    suite: 'humaneval-decompile-c-aarch64',
+    suite: optionValue(args, '--suite', null) || corpus.suite || 'humaneval-decompile-c-aarch64',
     measuredAt: new Date().toISOString(),
     denominatorFrozen: fullDenominator,
     denominator: items.length,

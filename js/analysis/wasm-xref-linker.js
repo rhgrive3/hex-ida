@@ -779,7 +779,7 @@ function gpWriteMaskArm64(w) {
     || w === 0xD65F0BFF
     || w === 0xD65F0FFF
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
-    || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800
+    || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
     || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
   ) {
     return 0;
@@ -807,7 +807,7 @@ function gpWriteMaskArm64(w) {
 
   // LDP / STP
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
-    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0) return 0;
+    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0 || ((w >>> 30) & 3) === 3) return 0;
     const rt = w & 31;
     const rt2 = (w >>> 10) & 31;
     return (rt < 31 ? (1 << rt) : 0) | (rt2 < 31 ? (1 << rt2) : 0);
@@ -1302,7 +1302,7 @@ export function linkWasmStructuralHints(opts = {}) {
             || w === 0xD65F0BFF
             || w === 0xD65F0FFF
             || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
-            || ((w & 0xFEFFF800) >>> 0) === 0xD63F0800
+            || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
             || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
           ))
         ) {

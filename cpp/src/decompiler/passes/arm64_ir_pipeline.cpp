@@ -311,7 +311,7 @@ static bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint3
   }
 
   // UDIV / SDIV
-  if ((w & 0x7FE0FC00u) == 0x1AC00800u) {
+  if ((w & 0x7FE0F800u) == 0x1AC00800u) {
     const uint32_t sf = (w >> 31u) & 1u;
     const uint32_t o1 = (w >> 10u) & 1u;
     d->kind = o1 ? DK_SDIV : DK_UDIV;

@@ -69,13 +69,13 @@ constexpr bool is_ret(uint32_t w) {
 constexpr bool is_br(uint32_t w) {
   return masked(w, 0xfffffc1fU) == 0xd61f0000U ||
          masked(w, 0xfffff81fU) == 0xd61f081fU ||
-         masked(w, 0xffe0f800U) == 0xd7000800U;
+         masked(w, 0xfffff800U) == 0xd71f0800U;
 }
 
 constexpr bool is_indirect_call(uint32_t w) {
   if (masked(w, 0xfffffc1fU) == 0xd63f0000U) return true;  // blr
-  if (masked(w, 0xfffff800U) == 0xd63f0800U) return true;  // blraaz / blrabz
-  if (masked(w, 0xffe0f800U) == 0xd7200800U) return true;  // blraa / blrab
+  if (masked(w, 0xfffff81fU) == 0xd63f081fU) return true;  // blraaz / blrabz
+  if (masked(w, 0xfffff800U) == 0xd73f0800U) return true;  // blraa / blrab
   return false;
 }
 

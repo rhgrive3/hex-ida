@@ -1227,7 +1227,7 @@ function declaredNamesFromLines(lines) {
       } else if (braceDepth <= 1) {
         const labelColon = findLeadingLabelColonIndex(cleaned);
         const declCandidate = labelColon >= 0 ? cleaned.slice(labelColon + 1).replace(/^\s*;\s*/, '').trim() : cleaned;
-        const match = /^((?:(?:const|volatile|static|extern|register|unsigned|signed|short|long|struct|union|enum)\s+)*)([A-Za-z_][A-Za-z0-9_]*)(\s+(?:\*+\s*)*|\s*\*+\s*)([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[|,)/.exec(declCandidate);
+        const match = /^((?:(?:const|volatile|static|extern|register|unsigned|signed|short|long|struct|union|enum)\s+)*)([A-Za-z_][A-Za-z0-9_]*)(\s+(?:\*\s*)*|\s*\*+\s*)([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[|,)/.exec(declCandidate);
         if (match && !NON_DECL_STMT_HEADS.has(match[2]) && !KEYWORDS.has(match[4])) {
           const hasQualifier = match[1].trim().length > 0;
           const typeTok = match[2];
@@ -3005,7 +3005,7 @@ function stripLeadingControlOrLabel(stmt) {
 
 function classifyLhsDeclType(lhsText) {
   const cleaned = declarationBearingSource(lhsText).trim();
-  const match = /^((?:(?:const|volatile|static|extern|register|unsigned|signed|short|long|struct|union|enum)\s+)*)([A-Za-z_][A-Za-z0-9_]*)(\s+(?:\*+\s*)*|\s*\*+\s*)([A-Za-z_][A-Za-z0-9_]*)$/.exec(cleaned);
+  const match = /^((?:(?:const|volatile|static|extern|register|unsigned|signed|short|long|struct|union|enum)\s+)*)([A-Za-z_][A-Za-z0-9_]*)(\s+(?:\*\s*)*|\s*\*+\s*)([A-Za-z_][A-Za-z0-9_]*)$/.exec(cleaned);
   if (!match || NON_DECL_STMT_HEADS.has(match[2]) || KEYWORDS.has(match[4])) return null;
   const typeTok = match[2];
   if (match[3].includes('*') || typeTok === 'id') return 'ptr';
@@ -4132,7 +4132,7 @@ function isLocalVarDeclarationLine(item, cleaned, existingTypes) {
   const rest = headMatch[2].trim();
   if (!rest) return false;
   if (LABEL_HYGIENE_DECL_MODIFIERS.has(head)) {
-    return /^(?:(?:static|const|volatile|register|restrict|unsigned|signed|long|short)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:\*+\s*(?:const\s+|volatile\s+|restrict\s+)*)*(?:\(\s*\*+\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[|,)/.test(cleaned);
+    return /^(?:(?:static|const|volatile|register|restrict|unsigned|signed|long|short)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:\*\s*(?:const\s+|volatile\s+|restrict\s+)*)*(?:\(\s*\*+\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[|,)/.test(cleaned);
   }
   const isKnownType = FIXED_WIDTH_TYPES.has(head)
     || STANDARD_KNOWN_TYPES.has(head)
@@ -4141,7 +4141,7 @@ function isLocalVarDeclarationLine(item, cleaned, existingTypes) {
     || /^hex_struct_/.test(head)
     || Boolean(existingTypes?.has(head));
   if (isKnownType) {
-    return /^(?:\*+\s*(?:const\s+|volatile\s+|restrict\s+)*)*(?:\(\s*\*+\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[|,)/.test(rest);
+    return /^(?:\*\s*(?:const\s+|volatile\s+|restrict\s+)*)*(?:\(\s*\*+\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[|,)/.test(rest);
   }
   return false;
 }
@@ -4420,7 +4420,7 @@ export function closeFunctionOutput(result, options = {}) {
           s = s.slice(1, -1).trim();
           changed = true;
         }
-        const castMatch = /^\(\s*(?:(?:const|volatile|restrict|unsigned|signed|long|short|struct|enum|union)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)*\s*\)\s*(.+)$/s.exec(s);
+        const castMatch = /^\(\s*(?:(?:const|volatile|restrict|unsigned|signed|long|short|struct|enum|union)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*\s*\)\s*(.+)$/s.exec(s);
         if (castMatch) {
           s = castMatch[1].trim();
           changed = true;

@@ -84,6 +84,7 @@ inline uint32_t gp_write_reg_mask(uint32_t w) {
   }
   // LDP (integer load pair)
   if ((w & 0x3A000000u) == 0x28000000u) {
+    if (((w >> 30) & 3u) == 3u) return 0u;
     if (((w >> 22) & 1u) != 0u && ((w >> 26) & 1u) == 0u) {
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
@@ -138,10 +139,15 @@ inline bool is_br_reg(uint32_t w, uint8_t& rn) {
   return false;
 }
 
+inline bool is_pauth_blr(uint32_t w) {
+  return (w & 0xFFFFF81Fu) == 0xD63F081Fu ||  // BLRAAZ / BLRABZ (Z=0, Rm=31)
+         (w & 0xFFFFF800u) == 0xD73F0800u;    // BLRAA / BLRAB (Z=1, op2=0x1F)
+}
+
 inline bool is_call_or_ret(uint32_t w) {
   if ((w & 0xFC000000u) == 0x94000000u) return true; // BL
   if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) return true; // BLR
-  if ((w & 0xFEFFF800u) == 0xD63F0800u) return true; // BLRAA/BLRAB
+  if (is_pauth_blr(w)) return true;                  // BLRAAZ/BLRABZ/BLRAA/BLRAB
   return is_ret(w);
 }
 
@@ -371,7 +377,7 @@ inline InsnClass classify_insn(uint32_t w) {
 
   // 2. Calls & Branches
   if ((w & 0xFC000000u) == 0x94000000u) return InsnClass::CALL_DIR;
-  if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || (w & 0xFEFFF800u) == 0xD63F0800u) return InsnClass::CALL_IND;
+  if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || is_pauth_blr(w)) return InsnClass::CALL_IND;
   if (is_cond_branch(w)) return InsnClass::COND_BR;
   if (is_uncond_branch(w) || is_ret(w)) return InsnClass::UNCOND_BR;
 
@@ -399,12 +405,21 @@ inline InsnClass classify_insn(uint32_t w) {
     return ((opc & 1u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
   if ((w & 0x3B200400u) == 0x38000400u) {
+    const uint32_t size = (w >> 30) & 3u;
     const uint32_t v = (w >> 26) & 1u;
     const uint32_t opc = (w >> 22) & 3u;
-    const bool is_store = v ? ((opc & 1u) == 0u) : (opc == 0u);
-    return is_store ? InsnClass::STORE : InsnClass::LOAD;
+    if (v == 0u) {
+      if ((opc == 2u && size == 3u) || (opc == 3u && size >= 2u)) {
+        return InsnClass::OTHER;
+      }
+      return (opc == 0u) ? InsnClass::STORE : InsnClass::LOAD;
+    }
+    const uint32_t scale = size | ((opc & 2u) ? 4u : 0u);
+    if (scale > 4u) return InsnClass::OTHER;
+    return ((opc & 1u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
   if ((w & 0x3A000000u) == 0x28000000u) {
+    if (((w >> 30) & 3u) == 3u) return InsnClass::OTHER;
     return ((w >> 22) & 1u) ? InsnClass::LOAD : InsnClass::STORE; // LDP / STP
   }
 
@@ -475,9 +490,12 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     u.is_call = true;
     return u;
   }
-  if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || (w & 0xFEFFF800u) == 0xD63F0800u) { // BLR
+  if ((w & 0xFFFFFC1Fu) == 0xD63F0000u || is_pauth_blr(w)) { // BLR / BLRAA*
     u.is_call = true;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
+    if (is_pauth_blr(w) && (w & 0x01000000u) != 0u) {
+      add_gp_r(static_cast<uint8_t>(w & 31u));
+    }
     return u;
   }
   if ((w & 0xFC000000u) == 0x14000000u) { // B
@@ -538,6 +556,7 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     const bool is_load = ((w >> 22) & 1u) != 0u;
     const bool is_fp = ((w >> 26) & 1u) != 0u;
     const uint32_t opc = (w >> 30) & 3u;
+    if (opc == 3u) return u;
     const bool is64 = (opc != 0u);
     if (rn < 31u) {
       u.gp_read |= (1u << rn);
