@@ -733,3 +733,302 @@ test('postprocessWasmGeneralC clusters nearby writable .bss/.data globals into a
   const mixedCheck = clangSyntaxOkHost(mixedOut.text);
   assert.equal(mixedCheck.ok, true, `mixed cluster syntax check failed: ${errorTail(mixedCheck.stderr)}`);
 });
+
+function makeArm64Elf64WithSyms(textAddr, insnWords, symEntries = []) {
+  const shstr = new TextEncoder().encode('\0.text\0.symtab\0.strtab\0.shstrtab\0');
+  const strParts = [0];
+  const symNameOffsets = [];
+  for (const sym of symEntries) {
+    symNameOffsets.push(strParts.length);
+    const enc = new TextEncoder().encode(sym.name);
+    for (const b of enc) strParts.push(b);
+    strParts.push(0);
+  }
+  const strtab = new Uint8Array(strParts);
+  const symCount = 1 + symEntries.length;
+  const symtabSize = symCount * 24;
+
+  const textOffset = 0x100;
+  const textSize = insnWords.length * 4;
+  const symtabOffset = textOffset + ((textSize + 15) & ~15);
+  const strtabOffset = symtabOffset + ((symtabSize + 15) & ~15);
+  const shstrOffset = strtabOffset + ((strtab.length + 15) & ~15);
+  const shoff = shstrOffset + ((shstr.length + 15) & ~15);
+  const totalSize = shoff + 5 * 64;
+  const buf = new Uint8Array(totalSize);
+  const dv = new DataView(buf.buffer);
+
+  // ELF64 little-endian AArch64 header
+  buf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  dv.setUint16(16, 2, true); // ET_EXEC
+  dv.setUint16(18, 183, true); // EM_AARCH64
+  dv.setUint32(20, 1, true);
+  dv.setBigUint64(40, BigInt(shoff), true);
+  dv.setUint16(52, 64, true);
+  dv.setUint16(58, 64, true);
+  dv.setUint16(60, 5, true); // 5 sections: null, .text, .symtab, .strtab, .shstrtab
+  dv.setUint16(62, 4, true); // .shstrtab index = 4
+
+  for (let i = 0; i < insnWords.length; i += 1) {
+    dv.setUint32(textOffset + i * 4, insnWords[i] >>> 0, true);
+  }
+  for (let i = 0; i < symEntries.length; i += 1) {
+    const sym = symEntries[i];
+    const ep = symtabOffset + (i + 1) * 24;
+    dv.setUint32(ep, symNameOffsets[i], true);
+    buf[ep + 4] = ((sym.bind & 0xf) << 4) | (sym.type & 0xf);
+    buf[ep + 5] = 0;
+    dv.setUint16(ep + 6, sym.shndx ?? 1, true);
+    dv.setBigUint64(ep + 8, sym.addr, true);
+    dv.setBigUint64(ep + 16, BigInt(sym.size), true);
+  }
+  buf.set(strtab, strtabOffset);
+  buf.set(shstr, shstrOffset);
+
+  // Section 1: .text (name off 1)
+  const s1 = shoff + 64;
+  dv.setUint32(s1, 1, true);
+  dv.setUint32(s1 + 4, 1, true); // SHT_PROGBITS
+  dv.setBigUint64(s1 + 8, 6n, true);
+  dv.setBigUint64(s1 + 16, textAddr, true);
+  dv.setBigUint64(s1 + 24, BigInt(textOffset), true);
+  dv.setBigUint64(s1 + 32, BigInt(textSize), true);
+
+  // Section 2: .symtab (name off 7, link -> 3 .strtab)
+  const s2 = shoff + 128;
+  dv.setUint32(s2, 7, true);
+  dv.setUint32(s2 + 4, 2, true); // SHT_SYMTAB
+  dv.setBigUint64(s2 + 24, BigInt(symtabOffset), true);
+  dv.setBigUint64(s2 + 32, BigInt(symtabSize), true);
+  dv.setUint32(s2 + 40, 3, true); // sh_link = .strtab
+  dv.setBigUint64(s2 + 56, 24n, true); // sh_entsize = 24
+
+  // Section 3: .strtab (name off 15)
+  const s3 = shoff + 192;
+  dv.setUint32(s3, 15, true);
+  dv.setUint32(s3 + 4, 3, true); // SHT_STRTAB
+  dv.setBigUint64(s3 + 24, BigInt(strtabOffset), true);
+  dv.setBigUint64(s3 + 32, BigInt(strtab.length), true);
+
+  // Section 4: .shstrtab (name off 23)
+  const s4 = shoff + 256;
+  dv.setUint32(s4, 23, true);
+  dv.setUint32(s4 + 4, 3, true); // SHT_STRTAB
+  dv.setBigUint64(s4 + 24, BigInt(shstrOffset), true);
+  dv.setBigUint64(s4 + 32, BigInt(shstr.length), true);
+
+  return buf;
+}
+
+test('postprocessWasmGeneralC resolves __stack_chk_fail as void 0-arg extern without conflicting with GCC built-in', () => {
+  assert.equal(WASM_GENERAL_LIBC_SPECS.__stack_chk_fail?.ret, 'void');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.__stack_chk_fail?.proto, 'extern void __stack_chk_fail(void);');
+  assert.deepEqual(WASM_GENERAL_LIBC_SPECS.__stack_chk_fail?.regs, []);
+
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_700 (__HEX_ANY_ARGS);',
+    'int func_chk(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    if (x0 == 0) {',
+    '        x0 = sub_700(/* arguments unknown */);',
+    '        return 0;',
+    '    }',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x1000n,
+    symbolFor: (addr) => (addr === 0x700n ? '__stack_chk_fail@plt' : null),
+  });
+  assert.match(out.text, /^extern void __stack_chk_fail\(void\);$/m);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+__stack_chk_fail/);
+  assert.match(out.text, /^\s*__stack_chk_fail\(\);$/m);
+  assert.doesNotMatch(out.text, /x0\s*=\s*__stack_chk_fail/);
+  const checked = clangSyntaxOkHost(out.text);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('postprocessWasmGeneralC resolves named global ELF BL targets via extern instead of inlining static sub_XXXX, while still inlining local and unnamed helpers', async () => {
+  await initHexEngineWasmAsync();
+  // 0x1000 (12 bytes): global_fn — add x0, x0, x1; add x0, x0, #1; ret
+  // 0x1010 (12 bytes): helper.part.0 (STB_LOCAL) — add x0, x0, #2; nop; ret
+  // 0x1020 (12 bytes): unnamed helper — add x0, x0, #3; nop; ret
+  const insns = [
+    0x8b010000, 0x91000400, 0xd65f03c0, 0xd503201f, // 0x1000..0x100c
+    0x91000800, 0xd503201f, 0xd65f03c0, 0xd503201f, // 0x1010..0x101c
+    0x91000c00, 0xd503201f, 0xd65f03c0, 0xd503201f, // 0x1020..0x102c
+  ];
+  const elf = makeArm64Elf64WithSyms(0x1000n, insns, [
+    { name: 'ext_global_fn', bind: 1, type: 2, addr: 0x1000n, size: 12 }, // STB_GLOBAL, STT_FUNC
+    { name: 'helper.part.0', bind: 0, type: 2, addr: 0x1010n, size: 12 }, // STB_LOCAL, STT_FUNC
+  ]);
+
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'uint64 sub_1010 (__HEX_ANY_ARGS);',
+    'uint64 sub_1020 (__HEX_ANY_ARGS);',
+    'uint64 caller_fn(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    x0 = sub_1000(/* arguments unknown */);',
+    '    x0 = sub_1010(/* arguments unknown */);',
+    '    x0 = sub_1020(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x2000n,
+    fileBytes: elf,
+    symbolFor: (addr) => {
+      if (addr === 0x1000n) return 'ext_global_fn';
+      if (addr === 0x1010n) return 'helper.part.0';
+      return null;
+    },
+  });
+  // Global named ELF function is called via extern, NOT re-decompiled as static sub_1000
+  assert.match(out.text, /^extern uint64 ext_global_fn\(uint64, uint64\);$/m);
+  assert.match(out.text, /ext_global_fn\(x0, x1\)/);
+  assert.doesNotMatch(out.text, /static [^\n]+ sub_1000\(/);
+  // Local clone and unnamed helper ARE inlined as static sub_1010 / sub_1020
+  assert.match(out.text, /static [^\n]+ sub_1010\(/);
+  assert.match(out.text, /static [^\n]+ sub_1020\(/);
+  const checked = clangSyntaxOkHost(out.text);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('postprocessWasmGeneralC deduplicates __HEX_UNUSED, __HEX_ANY_ARGS, and static inline __hex_* helper preambles when prepending sub_XXXX helpers', async () => {
+  await initHexEngineWasmAsync();
+  // Unnamed FP-bitcast helper at 0x1000: fmov s0, w0; fadd s0, s0, s0; ret
+  const elf = makeMinimalArm64Elf64(0x1000n, [0x1e270000, 0x1e202800, 0xd65f03c0]);
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'typedef __UINT64_TYPE__ uint64_t;',
+    '#ifndef __HEX_UNUSED',
+    '#if defined(__GNUC__) || defined(__clang__)',
+    '#define __HEX_UNUSED __attribute__((unused))',
+    '#else',
+    '#define __HEX_UNUSED',
+    '#endif',
+    '#endif',
+    'static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u) { union { uint32_t i; float f; } v; v.i = u; return v.f; }',
+    'static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u) { union { uint64_t i; double d; } v; v.i = u; return v.d; }',
+    'static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f) { union { uint32_t i; float f; } v; v.f = f; return v.i; }',
+    'static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d) { union { uint64_t i; double d; } v; v.d = d; return v.i; }',
+    '#ifndef __HEX_ANY_ARGS',
+    '#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L',
+    '#define __HEX_ANY_ARGS ...',
+    '#else',
+    '#define __HEX_ANY_ARGS',
+    '#endif',
+    '#endif',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'double outer_fp(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    double d0 = (double)__hex_u32_to_f32((uint32_t)x0);',
+    '    x0 = sub_1000(/* arguments unknown */);',
+    '    return d0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, { baseAddr: 0x2000n, fileBytes: elf });
+  assert.match(out.text, /static [^\n]+ sub_1000\(/);
+  assert.equal((out.text.match(/#ifndef __HEX_UNUSED/g) || []).length, 1);
+  assert.equal((out.text.match(/#ifndef __HEX_ANY_ARGS/g) || []).length, 1);
+  assert.equal((out.text.match(/__hex_u32_to_f32\s*\(uint32_t u\)/g) || []).length, 1);
+  assert.equal((out.text.match(/__hex_u64_to_f64\s*\(uint64_t u\)/g) || []).length, 1);
+  assert.equal((out.text.match(/__hex_f32_to_u32\s*\(float f\)/g) || []).length, 1);
+  assert.equal((out.text.match(/__hex_f64_to_u64\s*\(double d\)/g) || []).length, 1);
+  const checked = clangSyntaxOkHost(out.text);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('postprocessWasmGeneralC resolves getc, __uflow, and unlink with exact 1-arg pointer casts and prototypes', () => {
+  assert.equal(WASM_GENERAL_LIBC_SPECS.getc?.hdr, '<stdio.h>');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.getc?.ret, 'x0');
+  assert.deepEqual(WASM_GENERAL_LIBC_SPECS.getc?.regs, ['x0']);
+
+  assert.equal(WASM_GENERAL_LIBC_SPECS.__uflow?.hdr, '<stdio.h>');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.__uflow?.proto, 'extern int __uflow(FILE *);');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.__uflow?.ret, 'x0');
+  assert.deepEqual(WASM_GENERAL_LIBC_SPECS.__uflow?.regs, ['x0']);
+
+  assert.equal(WASM_GENERAL_LIBC_SPECS.unlink?.hdr, '<unistd.h>');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.unlink?.ret, 'x0');
+  assert.deepEqual(WASM_GENERAL_LIBC_SPECS.unlink?.regs, ['x0']);
+
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_710 (__HEX_ANY_ARGS);',
+    'uint64 sub_720 (__HEX_ANY_ARGS);',
+    'uint64 sub_730 (__HEX_ANY_ARGS);',
+    'int func_io_unlink(uint64 a1, uint64 a2, uint64 a3)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    uint64 x2 = a3;',
+    '    uint64 c1 = 0;',
+    '    uint64 c2 = 0;',
+    '    x0 = sub_710(/* arguments unknown */);',
+    '    c1 = x0;',
+    '    x0 = a1;',
+    '    x0 = sub_720(/* arguments unknown */);',
+    '    c2 = x0;',
+    '    x0 = x1;',
+    '    x0 = sub_730(/* arguments unknown */);',
+    '    return (int)(c1 + c2 + x0 + x2);',
+    '}',
+  ].join('\n');
+
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x1000n,
+    symbolFor: (addr) => {
+      if (addr === 0x710n) return 'getc@plt';
+      if (addr === 0x720n) return '__uflow@plt';
+      if (addr === 0x730n) return 'unlink@plt';
+      return null;
+    },
+  });
+
+  assert.match(out.text, /^#include <stdio\.h>$/m);
+  assert.match(out.text, /^#include <unistd\.h>$/m);
+  assert.match(out.text, /^extern int __uflow\(FILE \*\);$/m);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+(?:getc|__uflow|unlink)\b/);
+  assert.match(out.text, /x0 = \(uint64\)\(int64_t\)getc\(\(FILE \*\)\(uintptr_t\)x0\);/);
+  assert.match(out.text, /x0 = \(uint64\)\(int64_t\)__uflow\(\(FILE \*\)\(uintptr_t\)x0\);/);
+  assert.match(out.text, /x0 = \(uint64\)\(int64_t\)unlink\(\(const char \*\)\(uintptr_t\)x0\);/);
+
+  const checked = clangSyntax(out.text, ['-Werror=int-conversion']);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('munmap/mmap/mprotect register <sys/mman.h> without conflicting uint64 externs', () => {
+  assert.equal(WASM_GENERAL_LIBC_SPECS.munmap?.hdr, '<sys/mman.h>');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.mmap?.hdr, '<sys/mman.h>');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.mprotect?.hdr, '<sys/mman.h>');
+
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_740 (__HEX_ANY_ARGS);',
+    'int mmapClose(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    x0 = sub_740(/* arguments unknown */);',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x1000n,
+    symbolFor: (addr) => (addr === 0x740n ? 'munmap@plt' : null),
+  });
+  assert.match(out.text, /^#include <sys\/mman\.h>$/m);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+munmap\b/);
+  assert.match(out.text, /munmap\(\(void \*\)\(uintptr_t\)x0, \(size_t\)x1\);/);
+  const checked = clangSyntax(out.text, ['-Werror=int-conversion']);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});

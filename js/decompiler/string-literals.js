@@ -16,72 +16,168 @@
 export const MAX_STRING_BYTES = 256;
 const MIN_ADDRESS = 0x100n;
 const MAX_LITERALS = 512;
+const MAX_LOOKUP_PARSE_CACHE = 512;
+
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const HAS_LETTER_DIGIT_PCT_RE = /[\p{L}\p{N}%]/u;
+const LITERAL_ADDR_RE = /\b(?:0[xX]|global_)([0-9A-Fa-f]{3,16})(?:[uU]?[lL]{0,2})\b/g;
+const C_ESCAPE_NEEDED_RE = /[\\"\n\r\t]/;
+const C_ESCAPE_GLOBAL_RE = /[\\"\n\r\t]/g;
+const C_ESCAPE_MAP = {
+  '\\': '\\\\',
+  '"': '\\"',
+  '\n': '\\n',
+  '\r': '\\r',
+  '\t': '\\t',
+};
+const GLOBAL_PREFIX_RE = /^&?\s*global_/;
+const INT_SUFFIX_RE = /[uUlL]+$/;
+
+/** WeakMap cache from regions array -> pre-parsed read-only region index (GC-safe, zero leak). */
+const REGION_INDEX_CACHE = new WeakMap();
 
 /** Decodes a NUL-terminated printable string, or null when the bytes are not text. */
 export function decodeCString(bytes, maxLen = MAX_STRING_BYTES) {
   if (!(bytes instanceof Uint8Array)) return null;
   const end = Math.min(bytes.length, maxLen);
   let nul = -1;
-  for (let i = 0; i < end; i++) if (bytes[i] === 0) { nul = i; break; }
-  if (nul <= 0) return null;
-  const body = bytes.subarray(0, nul);
-  for (const b of body) {
-    if (b === 0x09 || b === 0x0a || b === 0x0d) continue;
-    if (b < 0x20 || b === 0x7f) return null;
+  let hasNonAscii = false;
+  let hasAsciiWordOrPct = false;
+  for (let i = 0; i < end; i++) {
+    const b = bytes[i];
+    if (b === 0) {
+      nul = i;
+      break;
+    }
+    if (b < 0x20) {
+      if (b !== 0x09 && b !== 0x0a && b !== 0x0d) return null;
+      continue;
+    }
+    if (b === 0x7f) return null;
+    if (b >= 0x80) {
+      hasNonAscii = true;
+    } else if (
+      !hasAsciiWordOrPct &&
+      ((b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39) || b === 0x25)
+    ) {
+      hasAsciiWordOrPct = true;
+    }
   }
+  if (nul <= 0) return null;
+  // Fast reject pure-ASCII strings that have no letter, digit, or '%'.
+  if (!hasNonAscii && !hasAsciiWordOrPct) return null;
+  const body = bytes.subarray(0, nul);
   let text;
   try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(body);
+    text = UTF8_DECODER.decode(body);
   } catch {
     return null;
   }
   // A real string has at least one letter, digit or format directive.
-  if (!/[\p{L}\p{N}%]/u.test(text)) return null;
+  if (!hasAsciiWordOrPct && !HAS_LETTER_DIGIT_PCT_RE.test(text)) return null;
   return text;
 }
 
 /** C source spelling of a string value. */
 export function cStringLiteral(text) {
-  let out = '"';
-  for (const ch of String(text)) {
-    if (ch === '\\') out += '\\\\';
-    else if (ch === '"') out += '\\"';
-    else if (ch === '\n') out += '\\n';
-    else if (ch === '\r') out += '\\r';
-    else if (ch === '\t') out += '\\t';
-    else out += ch;
-  }
-  return out + '"';
+  const s = String(text);
+  if (!C_ESCAPE_NEEDED_RE.test(s)) return `"${s}"`;
+  return `"${s.replace(C_ESCAPE_GLOBAL_RE, (ch) => C_ESCAPE_MAP[ch])}"`;
 }
 
 /** Hex literals in decompiled lines that could be data addresses. */
 export function literalAddresses(lines) {
   const found = new Set();
-  for (const line of Array.isArray(lines) ? lines : []) {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const text = typeof line === 'string' ? line : String(line?.text ?? '');
-    for (const m of text.matchAll(/\b(?:0[xX]|global_)([0-9A-Fa-f]{3,16})(?:[uU]?[lL]{0,2})\b/g)) {
+    if (text.length < 5) continue;
+    if (!text.includes('0x') && !text.includes('0X') && !text.includes('global_')) continue;
+    LITERAL_ADDR_RE.lastIndex = 0;
+    let m;
+    while ((m = LITERAL_ADDR_RE.exec(text)) !== null) {
       let v;
       try { v = BigInt('0x' + m[1]); } catch { continue; }
-      if (v >= MIN_ADDRESS) found.add(v);
-      if (found.size >= MAX_LITERALS) return [...found];
+      if (v >= MIN_ADDRESS) {
+        found.add(v);
+        if (found.size >= MAX_LITERALS) return Array.from(found);
+      }
     }
   }
-  return [...found];
+  return Array.from(found);
 }
 
 function toBig(v) {
-  try { return typeof v === 'bigint' ? v : BigInt(v); } catch { return null; }
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number') {
+    if (!Number.isInteger(v)) return null;
+    try { return BigInt(v); } catch { return null; }
+  }
+  try { return BigInt(v); } catch { return null; }
 }
 
-/** Read-only, non-executable, file-backed region holding `addr`, if any. */
-export function stringRegionFor(regions, addr) {
-  for (const r of Array.isArray(regions) ? regions : []) {
+function getRegionIndex(regions) {
+  if (!Array.isArray(regions) || regions.length === 0) return null;
+  const cached = REGION_INDEX_CACHE.get(regions);
+  if (cached && cached.length === regions.length) return cached;
+
+  const entries = [];
+  for (let i = 0; i < regions.length; i++) {
+    const r = regions[i];
     if (!r || r.exec || r.write || r.zerofill || r.truncated) continue;
     const start = toBig(r.vmAddr ?? r.addr ?? r.vaddr);
     const size = toBig(r.size);
     const off = toBig(r.fileOffset ?? r.offset);
     if (start == null || size == null || off == null || size <= 0n) continue;
-    if (addr >= start && addr < start + size) return { start, size, off };
+    entries.push({ start, end: start + size, size, off });
+  }
+
+  let sorted = entries;
+  let overlapping = false;
+  if (entries.length > 1) {
+    sorted = entries.slice().sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].start < sorted[i - 1].end) {
+        overlapping = true;
+        break;
+      }
+    }
+  }
+
+  const idx = { length: regions.length, entries, sorted, overlapping };
+  REGION_INDEX_CACHE.set(regions, idx);
+  return idx;
+}
+
+/** Read-only, non-executable, file-backed region holding `addr`, if any. */
+export function stringRegionFor(regions, addr) {
+  const idx = getRegionIndex(regions);
+  if (!idx || idx.entries.length === 0) return null;
+
+  if (!idx.overlapping) {
+    const sorted = idx.sorted;
+    let lo = 0;
+    let hi = sorted.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const e = sorted[mid];
+      if (addr < e.start) {
+        hi = mid - 1;
+      } else if (addr >= e.end) {
+        lo = mid + 1;
+      } else {
+        return { start: e.start, size: e.size, off: e.off };
+      }
+    }
+    return null;
+  }
+
+  // Fallback preserving first-match semantics when regions overlap.
+  const entries = idx.entries;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (addr >= e.start && addr < e.end) return { start: e.start, size: e.size, off: e.off };
   }
   return null;
 }
@@ -95,17 +191,24 @@ export function stringRegionFor(regions, addr) {
 export async function loadStringLiterals(file, regions, lines, { signal } = {}) {
   const out = new Map();
   if (!file) return out;
-  for (const addr of literalAddresses(lines)) {
+  const addrs = literalAddresses(lines);
+  if (addrs.length === 0) return out;
+  const maxBytesBig = BigInt(MAX_STRING_BYTES);
+  const isUint8 = file instanceof Uint8Array;
+  const canSlice = !isUint8 && typeof file.slice === 'function';
+
+  for (let i = 0; i < addrs.length; i++) {
     if (signal?.aborted) break;
+    const addr = addrs[i];
     const reg = stringRegionFor(regions, addr);
     if (!reg) continue;
-    const from = reg.off + (addr - reg.start);
+    const from = Number(reg.off + (addr - reg.start));
     const regionLeft = reg.start + reg.size - addr;
-    const len = Number(regionLeft < BigInt(MAX_STRING_BYTES) ? regionLeft : BigInt(MAX_STRING_BYTES));
+    const len = Number(regionLeft < maxBytesBig ? regionLeft : maxBytesBig);
     let bytes = null;
     try {
-      if (file instanceof Uint8Array) bytes = file.subarray(Number(from), Number(from) + len);
-      else if (typeof file.slice === 'function') bytes = new Uint8Array(await file.slice(Number(from), Number(from) + len).arrayBuffer());
+      if (isUint8) bytes = file.subarray(from, from + len);
+      else if (canSlice) bytes = new Uint8Array(await file.slice(from, from + len).arrayBuffer());
     } catch {
       bytes = null;
     }
@@ -118,10 +221,22 @@ export async function loadStringLiterals(file, regions, lines, { signal } = {}) 
 /** Sync lookup function over a loaded map (accepts bigint, number or literal text). */
 export function stringLookup(map) {
   if (!(map instanceof Map) || map.size === 0) return null;
+  const parseCache = new Map();
   return (addr) => {
-    const v = typeof addr === 'string'
-      ? toBig(addr.replace(/^&?\s*global_/, '0x').replace(/[uUlL]+$/, ''))
-      : toBig(addr);
+    if (typeof addr === 'bigint') return map.get(addr) ?? null;
+    let v;
+    if (typeof addr === 'string') {
+      if (parseCache.has(addr)) {
+        v = parseCache.get(addr);
+      } else {
+        const cleaned = addr.replace(GLOBAL_PREFIX_RE, '0x').replace(INT_SUFFIX_RE, '');
+        v = toBig(cleaned);
+        if (parseCache.size >= MAX_LOOKUP_PARSE_CACHE) parseCache.clear();
+        parseCache.set(addr, v);
+      }
+    } else {
+      v = toBig(addr);
+    }
     return v == null ? null : map.get(v) ?? null;
   };
 }

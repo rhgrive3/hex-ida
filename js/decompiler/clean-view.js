@@ -23,10 +23,13 @@ const PRELUDE_TYPEDEF_ALIASES = new Set([
 ]);
 
 const PRIMITIVE_TYPEDEF_RHS_RE = /^(?:(?:signed|unsigned)\s+)?(?:char|short(?:\s+int)?|int|long(?:\s+int)?|long\s+long(?:\s+int)?|__int128|float|double|long\s+double|__[A-Za-z0-9_]+__)$|^void\s*\*$/;
+const TYPEDEF_COMPOUND_RE = /\b(?:struct|union|enum)\b/;
+const TYPEDEF_VOID_ID_RE = /^typedef\s+void\s*\*\s*id\s*;$/;
+const TYPEDEF_ALIAS_RE = /^typedef\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/;
+const MULTI_WS_RE = /\s+/g;
 
 const VAR_NAME_RE = /^var_[0-9A-Za-z_]+$/;
 const VAR_TOKEN_RE = /\b(var_[0-9A-Za-z_]+)\b/g;
-const ADDR_OF_VAR_RE = /&\s*(var_[0-9A-Za-z_]+)\b/g;
 
 const LOCAL_DECL_RE = /^\s*(?!return\b|goto\b|break\b|continue\b|case\b|else\b|typedef\b|delete\b|struct\b|union\b|enum\b)(?:(?:const|register|static|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)(var_[0-9A-Za-z_]+)\s*;\s*$/;
 const ANY_LOCAL_DECL_RE = /^\s*(?!return\b|goto\b|break\b|continue\b|case\b|else\b|typedef\b|delete\b|struct\b|union\b|enum\b)(?:(?:const|register|static|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\]]*\])?\s*;\s*$/;
@@ -72,10 +75,27 @@ const RETURN_STMT_RE = /^\s*return(?:\s+[^;]+)?;\s*$/;
 const SSA_CALLEE_SAVE_RE = /^\s*(local_[mp][0-9A-Fa-f]+)\s*=(?!=)\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5])))\s*;\s*$/;
 const SSA_CALLEE_RESTORE_RE = /^\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5])))\s*=(?!=)\s*(local_[mp][0-9A-Fa-f]+)\s*;\s*$/;
 const SIMPLE_LOCAL_DECL_NAME_RE = /^\s*(?!return\b|goto\b|break\b|continue\b|case\b|else\b|typedef\b|delete\b|struct\b|union\b|enum\b)(?:(?:const|register|static|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$/;
+const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*:$/;
+const BLOCK_COMMENT_ONLY_RE = /^\/\*[\s\S]*\*\/$/;
+const ADDR_PREFIX_RE = /&\s*(?:\(\s*)*$/;
+const LEADING_WS_RE = /^(\s*)/;
+const X_W_REG_RE = /^[xw](19|2[0-8])$/;
+const SIMD_REG_RE = /^[dsvqhb](8|9|1[0-5])$/;
+const APPLE_LABEL_LINE_RE = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:|case\b[^:]*:|default\s*:)\s*$/;
+// Zero false-negative pre-filter for refineAppleSwiftDecompile:
+// matches any line that could trigger ARC fold, ObjC msgSend rewrite, Swift ABI annotation, or 4-ABI demangle.
+const APPLE_SWIFT_OR_MANGLE_HINT_RE = /(?:objc_|swift_|\$[sSe]|_T0|_[ZR][A-Za-z0-9_$]|\?[A-Za-z0-9_@$?]|(?:^|[^A-Za-z0-9_$])Z(?:[NLT1-9]|GV|nw|na|dl|da))/;
 
+const MAX_CACHE_ENTRIES = 256;
 const REG_ALIAS_CACHE = new Map();
 const REG_WRITE_RE_CACHE = new Map();
 const REG_READ_MATCHER_CACHE = new Map();
+const SSA_VAR_RE_CACHE = new Map();
+
+function setBoundedCache(cache, key, value) {
+  if (cache.size >= MAX_CACHE_ENTRIES) cache.clear();
+  cache.set(key, value);
+}
 
 function getLineText(item) {
   return typeof item === 'string' ? item : String(item?.text ?? '');
@@ -83,10 +103,14 @@ function getLineText(item) {
 
 function setLineText(item, newText) {
   if (typeof item === 'string') return newText;
+  if (item.text === newText) return item;
   return { ...item, text: newText };
 }
 
 function stripCommentsPreservingStrings(line) {
+  const slashIdx = line.indexOf('//');
+  const blockIdx = line.indexOf('/*');
+  if (slashIdx === -1 && blockIdx === -1) return line;
   let out = '';
   let inQuote = null;
   for (let i = 0; i < line.length; i++) {
@@ -125,15 +149,38 @@ function stripCommentsPreservingStrings(line) {
  * contents across all lines so brace-depth and identifier scans ignore comments/strings.
  */
 function sanitizeLinesForAnalysis(lines) {
-  const sanitized = new Array(lines.length);
+  const len = lines.length;
+  const sanitized = new Array(len);
   let inBlockComment = false;
 
-  for (let idx = 0; idx < lines.length; idx++) {
+  for (let idx = 0; idx < len; idx++) {
     const line = getLineText(lines[idx]);
+    if (!inBlockComment) {
+      const hasSlash = line.includes('/');
+      const hasDq = line.includes('"');
+      const hasSq = line.includes("'");
+      if (!hasDq && !hasSq) {
+        if (!hasSlash) {
+          sanitized[idx] = line;
+          continue;
+        }
+        const lineCommentIdx = line.indexOf('//');
+        const blockCommentIdx = line.indexOf('/*');
+        if (lineCommentIdx === -1 && blockCommentIdx === -1) {
+          sanitized[idx] = line;
+          continue;
+        }
+        if (blockCommentIdx === -1) {
+          sanitized[idx] = line.slice(0, lineCommentIdx);
+          continue;
+        }
+      }
+    }
+
     let out = '';
     let inQuote = null;
-
-    for (let i = 0; i < line.length; i++) {
+    const lineLen = line.length;
+    for (let i = 0; i < lineLen; i++) {
       const ch = line[i];
       if (inBlockComment) {
         if (ch === '*' && line[i + 1] === '/') {
@@ -144,7 +191,7 @@ function sanitizeLinesForAnalysis(lines) {
         continue;
       }
       if (inQuote) {
-        if (ch === '\\' && i + 1 < line.length) {
+        if (ch === '\\' && i + 1 < lineLen) {
           i++;
         } else if (ch === inQuote) {
           out += ch;
@@ -186,7 +233,7 @@ function isPureSpillRhs(rhs) {
 
 function parseStackOffset(sign, rawNum) {
   if (!rawNum) return 0;
-  const parsed = rawNum.toLowerCase().startsWith('0x')
+  const parsed = (rawNum.charCodeAt(0) === 48 && (rawNum.charCodeAt(1) === 120 || rawNum.charCodeAt(1) === 88))
     ? parseInt(rawNum, 16)
     : parseInt(rawNum, 10);
   if (!Number.isSafeInteger(parsed)) return null;
@@ -202,17 +249,17 @@ function getRegAliases(reg) {
     aliases = ['x29', 'w29', 'fp'];
   } else if (reg === 'x30' || reg === 'w30' || reg === 'lr') {
     aliases = ['x30', 'w30', 'lr'];
-  } else if (/^[xw](19|2[0-8])$/.test(reg)) {
+  } else if (X_W_REG_RE.test(reg)) {
     const num = reg.slice(1);
     aliases = [`x${num}`, `w${num}`];
-  } else if (/^[dsvqhb](8|9|1[0-5])$/.test(reg)) {
+  } else if (SIMD_REG_RE.test(reg)) {
     const num = reg.slice(1);
     aliases = [`d${num}`, `s${num}`, `v${num}`, `q${num}`, `h${num}`, `b${num}`];
   } else {
     aliases = [reg];
   }
 
-  REG_ALIAS_CACHE.set(reg, aliases);
+  setBoundedCache(REG_ALIAS_CACHE, reg, aliases);
   return aliases;
 }
 
@@ -223,7 +270,7 @@ function lineWritesReg(cleanCode, reg) {
     writeRe = new RegExp(
       `(?:\\b(?:${alt})\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|(?:\\+\\+|--)\\s*\\b(?:${alt})\\b|\\b(?:${alt})\\b\\s*(?:\\+\\+|--)|&\\s*\\b(?:${alt})\\b)`
     );
-    REG_WRITE_RE_CACHE.set(reg, writeRe);
+    setBoundedCache(REG_WRITE_RE_CACHE, reg, writeRe);
   }
   return writeRe.test(cleanCode);
 }
@@ -236,13 +283,25 @@ function lineReadsReg(cleanCode, reg) {
       tokenRe: new RegExp(`\\b(?:${alt})\\b`),
       plainAssignRe: new RegExp(`^\\s*(?:${alt})\\s*=(?!=)\\s*([\\s\\S]*)$`),
     };
-    REG_READ_MATCHER_CACHE.set(reg, matchers);
+    setBoundedCache(REG_READ_MATCHER_CACHE, reg, matchers);
   }
   const assignMatch = matchers.plainAssignRe.exec(cleanCode);
   if (assignMatch) {
     return matchers.tokenRe.test(assignMatch[1]);
   }
   return matchers.tokenRe.test(cleanCode);
+}
+
+function getSsaVarMatchers(varName) {
+  let matchers = SSA_VAR_RE_CACHE.get(varName);
+  if (!matchers) {
+    matchers = {
+      tokenRe: new RegExp(`\\b${varName}\\b`),
+      addrRe: new RegExp(`&\\s*${varName}\\b`),
+    };
+    setBoundedCache(SSA_VAR_RE_CACHE, varName, matchers);
+  }
+  return matchers;
 }
 
 function isRecognizedSpAdjustmentOrDecl(cleanCode) {
@@ -290,19 +349,22 @@ function isEarlyReturnRestore(sanitizedLines, restoreIdx) {
  * Does NOT hide `typedef struct ...` (or union/enum/function-pointer) definitions.
  */
 export function isTypedefPreludeLine(text) {
-  const trimmed = String(text ?? '').trim();
+  const raw = String(text ?? '');
+  if (!raw.includes('typedef')) return false;
+  const trimmed = raw.trim();
   if (!trimmed.startsWith('typedef ')) return false;
-  if (/\b(?:struct|union|enum)\b/.test(trimmed) || trimmed.includes('{') || trimmed.includes('(')) {
+  if (TYPEDEF_COMPOUND_RE.test(trimmed) || trimmed.includes('{') || trimmed.includes('(')) {
     return false;
   }
-  if (/^typedef\s+void\s*\*\s*id\s*;$/.test(trimmed)) {
+  if (TYPEDEF_VOID_ID_RE.test(trimmed)) {
     return true;
   }
-  const match = /^typedef\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(trimmed);
+  const match = TYPEDEF_ALIAS_RE.exec(trimmed);
   if (!match) return false;
-  const underlying = match[1].replace(/\s+/g, ' ').trim();
   const alias = match[2];
-  return PRELUDE_TYPEDEF_ALIASES.has(alias) && PRIMITIVE_TYPEDEF_RHS_RE.test(underlying);
+  if (!PRELUDE_TYPEDEF_ALIASES.has(alias)) return false;
+  const underlying = match[1].replace(MULTI_WS_RE, ' ').trim();
+  return PRIMITIVE_TYPEDEF_RHS_RE.test(underlying);
 }
 
 /**
@@ -313,29 +375,51 @@ export function isTypedefPreludeLine(text) {
  * @returns {{ lines: Array, stats: { deadSpillsElided: number, deadDeclsElided: number } }}
  */
 function preserveLabelBeforeClosingBrace(lines, usesLineObjects) {
-  const out = [];
-  for (let i = 0; i < lines.length; i++) {
-    out.push(lines[i]);
-    const cur = getLineText(lines[i]).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*:$/.test(cur)) continue;
+  const len = lines.length;
+  let out = null;
+  for (let i = 0; i < len; i++) {
+    const item = lines[i];
+    if (out) out.push(item);
+    const raw = getLineText(item);
+    if (!raw.includes(':')) continue;
+    const cur = raw.trim();
+    if (cur.charCodeAt(cur.length - 1) !== 58 /* ':' */ || !LABEL_LINE_RE.test(cur)) continue;
     let nextIdx = i + 1;
-    while (nextIdx < lines.length) {
+    while (nextIdx < len) {
       const nt = getLineText(lines[nextIdx]).trim();
-      if (nt === '' || nt.startsWith('//') || (/^\/\*[\s\S]*\*\/$/.test(nt))) { nextIdx++; continue; }
+      if (nt === '' || nt.startsWith('//') || BLOCK_COMMENT_ONLY_RE.test(nt)) { nextIdx++; continue; }
       break;
     }
-    if (nextIdx < lines.length && getLineText(lines[nextIdx]).trim() === '}') {
-      const indent = typeof lines[i]?.indent === 'number' ? lines[i].indent + 1 : 1;
+    if (nextIdx < len && getLineText(lines[nextIdx]).trim() === '}') {
+      if (!out) out = lines.slice(0, i + 1);
+      const indent = typeof item?.indent === 'number' ? item.indent + 1 : 1;
       out.push(usesLineObjects ? { kind: 'stmt', indent, text: ';', row: null, addr: null, note: null } : `${'  '.repeat(indent)};`);
     }
   }
-  return out;
+  return out ?? lines;
 }
 
 export function elideDeadStackSpills(lines) {
   if (!Array.isArray(lines) || lines.length === 0) {
     return {
-      lines: Array.isArray(lines) ? [] : [],
+      lines: [],
+      stats: { deadSpillsElided: 0, deadDeclsElided: 0 },
+    };
+  }
+
+  let usesLineObjects = false;
+  let hasVarPrefix = false;
+  const len = lines.length;
+  for (let i = 0; i < len; i++) {
+    const item = lines[i];
+    if (!usesLineObjects && item !== null && typeof item === 'object') usesLineObjects = true;
+    if (!hasVarPrefix && getLineText(item).includes('var_')) hasVarPrefix = true;
+    if (usesLineObjects && hasVarPrefix) break;
+  }
+
+  if (!hasVarPrefix) {
+    return {
+      lines: preserveLabelBeforeClosingBrace(lines.slice(), usesLineObjects),
       stats: { deadSpillsElided: 0, deadDeclsElided: 0 },
     };
   }
@@ -345,13 +429,10 @@ export function elideDeadStackSpills(lines) {
   const readOrAddrTaken = new Set();
 
   const markReads = (code) => {
+    if (!code.includes('var_')) return;
     VAR_TOKEN_RE.lastIndex = 0;
     let m;
     while ((m = VAR_TOKEN_RE.exec(code)) !== null) {
-      readOrAddrTaken.add(m[1]);
-    }
-    ADDR_OF_VAR_RE.lastIndex = 0;
-    while ((m = ADDR_OF_VAR_RE.exec(code)) !== null) {
       readOrAddrTaken.add(m[1]);
     }
   };
@@ -359,7 +440,7 @@ export function elideDeadStackSpills(lines) {
   const sanitizedLines = sanitizeLinesForAnalysis(lines);
   let prevLineBracelessCtrl = false;
 
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = 0; i < len; i++) {
     const clean = sanitizedLines[i];
     const trimmed = clean.trim();
     if (!trimmed) continue;
@@ -367,12 +448,15 @@ export function elideDeadStackSpills(lines) {
     const isAfterBraceless = prevLineBracelessCtrl;
     prevLineBracelessCtrl = BRACELESS_CTRL_RE.test(trimmed);
 
+    if (!clean.includes('var_')) continue;
+
     const declMatch = LOCAL_DECL_RE.exec(clean);
     if (declMatch) {
       const varName = declMatch[1];
       if (VAR_NAME_RE.test(varName)) {
-        if (!declIndices.has(varName)) declIndices.set(varName, []);
-        declIndices.get(varName).push(i);
+        let arr = declIndices.get(varName);
+        if (!arr) { arr = []; declIndices.set(varName, arr); }
+        arr.push(i);
         continue;
       }
     }
@@ -387,8 +471,9 @@ export function elideDeadStackSpills(lines) {
           markReads(rhs);
           continue;
         }
-        if (!assignEntries.has(varName)) assignEntries.set(varName, []);
-        assignEntries.get(varName).push({ index: i, rhs });
+        let arr = assignEntries.get(varName);
+        if (!arr) { arr = []; assignEntries.set(varName, arr); }
+        arr.push({ index: i, rhs });
         markReads(rhs);
         continue;
       }
@@ -397,7 +482,10 @@ export function elideDeadStackSpills(lines) {
     markReads(clean);
   }
 
-  const candidates = new Set([...declIndices.keys(), ...assignEntries.keys()]);
+  const candidates = new Set();
+  for (const k of declIndices.keys()) candidates.add(k);
+  for (const k of assignEntries.keys()) candidates.add(k);
+
   const elideIndices = new Set();
   let deadSpillsElided = 0;
   let deadDeclsElided = 0;
@@ -405,24 +493,39 @@ export function elideDeadStackSpills(lines) {
   for (const varName of candidates) {
     if (readOrAddrTaken.has(varName)) continue;
 
-    const assigns = assignEntries.get(varName) || [];
-    const decls = declIndices.get(varName) || [];
+    const assigns = assignEntries.get(varName);
+    const decls = declIndices.get(varName);
 
-    const allAssignsPure = assigns.every((entry) => isPureSpillRhs(entry.rhs));
-    if (!allAssignsPure) continue;
+    if (assigns) {
+      let allAssignsPure = true;
+      for (let j = 0; j < assigns.length; j++) {
+        if (!isPureSpillRhs(assigns[j].rhs)) { allAssignsPure = false; break; }
+      }
+      if (!allAssignsPure) continue;
 
-    for (const entry of assigns) {
-      elideIndices.add(entry.index);
-      deadSpillsElided++;
+      for (let j = 0; j < assigns.length; j++) {
+        elideIndices.add(assigns[j].index);
+        deadSpillsElided++;
+      }
     }
-    for (const idx of decls) {
-      elideIndices.add(idx);
-      deadDeclsElided++;
+    if (decls) {
+      for (let j = 0; j < decls.length; j++) {
+        elideIndices.add(decls[j]);
+        deadDeclsElided++;
+      }
     }
   }
 
-  const usesLineObjects = lines.some((item) => item && typeof item === 'object');
-  const outLines = preserveLabelBeforeClosingBrace(lines.filter((_, idx) => !elideIndices.has(idx)), usesLineObjects);
+  let filtered;
+  if (elideIndices.size === 0) {
+    filtered = lines.slice();
+  } else {
+    filtered = [];
+    for (let i = 0; i < len; i++) {
+      if (!elideIndices.has(i)) filtered.push(lines[i]);
+    }
+  }
+  const outLines = preserveLabelBeforeClosingBrace(filtered, usesLineObjects);
   return {
     lines: outLines,
     stats: { deadSpillsElided, deadDeclsElided },
@@ -449,24 +552,44 @@ export function elideDeadStackSpills(lines) {
 export function foldCalleeSavedStackSpills(lines) {
   if (!Array.isArray(lines) || lines.length === 0) {
     return {
-      lines: Array.isArray(lines) ? [] : [],
+      lines: [],
       stats: { calleeSavedSpillsFolded: 0, deadDeclsElided: 0 },
     };
   }
 
-  const usesLineObjects = lines.some((item) => item !== null && typeof item === 'object');
+  const len = lines.length;
+  let usesLineObjects = false;
+  let hasSp = false;
+  let hasLocal = false;
+  for (let i = 0; i < len; i++) {
+    const item = lines[i];
+    if (!usesLineObjects && item !== null && typeof item === 'object') usesLineObjects = true;
+    const t = getLineText(item);
+    if (!hasSp && t.includes('sp')) hasSp = true;
+    if (!hasLocal && t.includes('local_')) hasLocal = true;
+    if (usesLineObjects && hasSp && hasLocal) break;
+  }
+
+  if (!hasSp && !hasLocal) {
+    return {
+      lines: lines.slice(),
+      stats: { calleeSavedSpillsFolded: 0, deadDeclsElided: 0 },
+    };
+  }
+
   const sanitizedLines = sanitizeLinesForAnalysis(lines);
 
-  const lineDepth = new Array(sanitizedLines.length).fill(0);
-  const lineFuncOpenBrace = new Array(sanitizedLines.length).fill(-1);
-  const lineAfterBracelessCtrl = new Array(sanitizedLines.length).fill(false);
+  const lineDepth = new Int32Array(len);
+  const lineFuncOpenBrace = new Int32Array(len);
+  lineFuncOpenBrace.fill(-1);
+  const lineAfterBracelessCtrl = new Uint8Array(len);
 
   let depth = 0;
   let inTypeBlock = false;
   let currentFuncOpenBraceIdx = -1;
-  let prevNonEmptyBracelessCtrl = false;
+  let prevNonEmptyBracelessCtrl = 0;
 
-  for (let i = 0; i < sanitizedLines.length; i++) {
+  for (let i = 0; i < len; i++) {
     const s = sanitizedLines[i];
     lineDepth[i] = depth;
     lineFuncOpenBrace[i] = currentFuncOpenBraceIdx;
@@ -476,16 +599,19 @@ export function foldCalleeSavedStackSpills(lines) {
       inTypeBlock = true;
     }
 
-    for (let c = 0; c < s.length; c++) {
-      if (s[c] === '{') {
-        if (depth === 0 && !inTypeBlock) {
-          currentFuncOpenBraceIdx = i;
-        }
-        depth++;
-      } else if (s[c] === '}') {
-        if (depth > 0) depth--;
-        if (depth === 0) {
-          inTypeBlock = false;
+    if (s.includes('{') || s.includes('}')) {
+      for (let c = 0; c < s.length; c++) {
+        const cc = s.charCodeAt(c);
+        if (cc === 123 /* '{' */) {
+          if (depth === 0 && !inTypeBlock) {
+            currentFuncOpenBraceIdx = i;
+          }
+          depth++;
+        } else if (cc === 125 /* '}' */) {
+          if (depth > 0) depth--;
+          if (depth === 0) {
+            inTypeBlock = false;
+          }
         }
       }
     }
@@ -496,20 +622,22 @@ export function foldCalleeSavedStackSpills(lines) {
 
     const trimmed = s.trim();
     if (trimmed) {
-      prevNonEmptyBracelessCtrl = BRACELESS_CTRL_RE.test(trimmed);
+      prevNonEmptyBracelessCtrl = BRACELESS_CTRL_RE.test(trimmed) ? 1 : 0;
     }
   }
 
   const funcOpenBraces = [];
   const funcLineIndices = new Map();
-  for (let i = 0; i < lineFuncOpenBrace.length; i++) {
+  for (let i = 0; i < len; i++) {
     const ob = lineFuncOpenBrace[i];
     if (ob === -1) continue;
-    if (!funcLineIndices.has(ob)) {
-      funcLineIndices.set(ob, []);
+    let arr = funcLineIndices.get(ob);
+    if (!arr) {
+      arr = [];
+      funcLineIndices.set(ob, arr);
       funcOpenBraces.push(ob);
     }
-    funcLineIndices.get(ob).push(i);
+    arr.push(i);
   }
 
   const foldIndices = new Set();
@@ -517,290 +645,314 @@ export function foldCalleeSavedStackSpills(lines) {
   const foldedByFunc = new Map();
   const recordFold = (funcOpenBrace, idx) => {
     foldIndices.add(idx);
-    if (!foldedByFunc.has(funcOpenBrace)) foldedByFunc.set(funcOpenBrace, new Set());
-    foldedByFunc.get(funcOpenBrace).add(idx);
+    let set = foldedByFunc.get(funcOpenBrace);
+    if (!set) { set = new Set(); foldedByFunc.set(funcOpenBrace, set); }
+    set.add(idx);
   };
 
-  for (const funcOpenBrace of funcOpenBraces) {
-    const indices = funcLineIndices.get(funcOpenBrace) || [];
-    const funcEndIdx = indices.length > 0 ? indices[indices.length - 1] : funcOpenBrace;
-    const slotOps = new Map(); // numeric byte offset -> Array<{ index, kind: 'save'|'restore', reg }>
-    const externalAccessOffsets = new Set(); // numeric byte offsets
-    const spWriteIndices = [];
-    let spEscaped = false;
+  if (hasSp) {
+    for (let f = 0; f < funcOpenBraces.length; f++) {
+      const funcOpenBrace = funcOpenBraces[f];
+      const indices = funcLineIndices.get(funcOpenBrace) || [];
+      const funcEndIdx = indices.length > 0 ? indices[indices.length - 1] : funcOpenBrace;
+      const slotOps = new Map(); // numeric byte offset -> Array<{ index, kind: 'save'|'restore', reg }>
+      const externalAccessOffsets = new Set(); // numeric byte offsets
+      const spWriteIndices = [];
+      let spEscaped = false;
 
-    const recordSlotOp = (offset, op) => {
-      if (!slotOps.has(offset)) slotOps.set(offset, []);
-      slotOps.get(offset).push(op);
-    };
-
-    for (const i of indices) {
-      const clean = sanitizedLines[i];
-      if (!clean.trim()) continue;
-
-      if (lineWritesReg(clean, 'sp')) {
-        spWriteIndices.push(i);
-      }
-
-      const saveMatch = CALLEE_SAVE_RE.exec(clean);
-      if (saveMatch) {
-        const offset = parseStackOffset(saveMatch[1], saveMatch[2]);
-        const reg = saveMatch[3];
-        if (offset !== null) {
-          if (reg === 'sp') {
-            spEscaped = true;
-          } else if (CALLEE_SAVED_REGS.has(reg)) {
-            recordSlotOp(offset, { index: i, kind: 'save', reg });
-          } else {
-            externalAccessOffsets.add(offset);
-          }
-          continue;
-        }
-      }
-
-      const restoreMatch = CALLEE_RESTORE_RE.exec(clean);
-      if (restoreMatch) {
-        const reg = restoreMatch[1];
-        const offset = parseStackOffset(restoreMatch[2], restoreMatch[3]);
-        if (offset !== null) {
-          if (reg === 'sp') {
-            spEscaped = true;
-          } else if (CALLEE_SAVED_REGS.has(reg)) {
-            recordSlotOp(offset, { index: i, kind: 'restore', reg });
-          } else {
-            externalAccessOffsets.add(offset);
-          }
-          continue;
-        }
-      }
-
-      if (!SP_TOKEN_RE.test(clean)) {
-        continue;
-      }
-
-      if (isRecognizedSpAdjustmentOrDecl(clean)) {
-        continue;
-      }
-
-      STACK_SLOT_REF_RE.lastIndex = 0;
-      let m;
-      let stripped = '';
-      let lastPos = 0;
-      while ((m = STACK_SLOT_REF_RE.exec(clean)) !== null) {
-        const prefix = clean.slice(0, m.index);
-        if (/&\s*(?:\(\s*)*$/.test(prefix)) {
-          spEscaped = true;
-        }
-        const offset = parseStackOffset(m[1], m[2]);
-        if (offset !== null) {
-          externalAccessOffsets.add(offset);
-        } else {
-          spEscaped = true;
-        }
-        stripped += clean.slice(lastPos, m.index) + ' ';
-        lastPos = m.index + m[0].length;
-      }
-      stripped += clean.slice(lastPos);
-
-      if (SP_TOKEN_RE.test(stripped)) {
-        spEscaped = true;
-      }
-    }
-
-    if (!spEscaped && slotOps.size > 0) {
-      const allSlotOffsets = Array.from(slotOps.keys());
-      const allExternalOffsets = Array.from(externalAccessOffsets);
-
-      const hasOverlappingAccess = (off) => {
-        for (const extOff of allExternalOffsets) {
-          if (extOff >= off - 15 && extOff <= off + 7) {
-            return true;
-          }
-        }
-        for (const otherOff of allSlotOffsets) {
-          if (otherOff !== off && otherOff >= off - 7 && otherOff <= off + 7) {
-            return true;
-          }
-        }
-        return false;
+      const recordSlotOp = (offset, op) => {
+        let arr = slotOps.get(offset);
+        if (!arr) { arr = []; slotOps.set(offset, arr); }
+        arr.push(op);
       };
 
-      for (const [offset, ops] of slotOps.entries()) {
-        if (hasOverlappingAccess(offset)) continue;
+      for (let idxPos = 0; idxPos < indices.length; idxPos++) {
+        const i = indices[idxPos];
+        const clean = sanitizedLines[i];
+        if (!clean.includes('sp')) continue;
+        if (!clean.trim()) continue;
 
-        const regs = new Set(ops.map((op) => op.reg));
-        if (regs.size !== 1) continue;
-        const reg = ops[0].reg;
-        if (!CALLEE_SAVED_REGS.has(reg)) continue;
+        if (lineWritesReg(clean, 'sp')) {
+          spWriteIndices.push(i);
+        }
 
-        const saves = ops.filter((op) => op.kind === 'save');
-        const restores = ops.filter((op) => op.kind === 'restore');
-        if (saves.length !== 1) continue;
+        const saveMatch = CALLEE_SAVE_RE.exec(clean);
+        if (saveMatch) {
+          const offset = parseStackOffset(saveMatch[1], saveMatch[2]);
+          const reg = saveMatch[3];
+          if (offset !== null) {
+            if (reg === 'sp') {
+              spEscaped = true;
+            } else if (CALLEE_SAVED_REGS.has(reg)) {
+              recordSlotOp(offset, { index: i, kind: 'save', reg });
+            } else {
+              externalAccessOffsets.add(offset);
+            }
+            continue;
+          }
+        }
 
-        const saveIdx = saves[0].index;
-        if (
-          lineDepth[saveIdx] !== 1 ||
-          lineFuncOpenBrace[saveIdx] !== funcOpenBrace ||
-          lineAfterBracelessCtrl[saveIdx]
-        ) {
+        const restoreMatch = CALLEE_RESTORE_RE.exec(clean);
+        if (restoreMatch) {
+          const reg = restoreMatch[1];
+          const offset = parseStackOffset(restoreMatch[2], restoreMatch[3]);
+          if (offset !== null) {
+            if (reg === 'sp') {
+              spEscaped = true;
+            } else if (CALLEE_SAVED_REGS.has(reg)) {
+              recordSlotOp(offset, { index: i, kind: 'restore', reg });
+            } else {
+              externalAccessOffsets.add(offset);
+            }
+            continue;
+          }
+        }
+
+        if (!SP_TOKEN_RE.test(clean)) {
           continue;
         }
 
-        let writtenBeforeSave = false;
-        for (let j = funcOpenBrace + 1; j < saveIdx; j++) {
-          if (lineFuncOpenBrace[j] !== funcOpenBrace) continue;
-          if (lineWritesReg(sanitizedLines[j], reg)) {
-            writtenBeforeSave = true;
-            break;
-          }
+        if (isRecognizedSpAdjustmentOrDecl(clean)) {
+          continue;
         }
-        if (writtenBeforeSave) continue;
 
-        if (restores.length > 0) {
-          const firstRestoreIdx = restores[0].index;
-          const lastRestoreIdx = restores[restores.length - 1].index;
-          if (saveIdx >= firstRestoreIdx) continue;
-          if (spWriteIndices.some((spIdx) => spIdx > saveIdx && spIdx < lastRestoreIdx)) {
+        STACK_SLOT_REF_RE.lastIndex = 0;
+        let m;
+        let stripped = '';
+        let lastPos = 0;
+        while ((m = STACK_SLOT_REF_RE.exec(clean)) !== null) {
+          const prefix = clean.slice(0, m.index);
+          if (ADDR_PREFIX_RE.test(prefix)) {
+            spEscaped = true;
+          }
+          const offset = parseStackOffset(m[1], m[2]);
+          if (offset !== null) {
+            externalAccessOffsets.add(offset);
+          } else {
+            spEscaped = true;
+          }
+          stripped += clean.slice(lastPos, m.index) + ' ';
+          lastPos = m.index + m[0].length;
+        }
+        stripped += clean.slice(lastPos);
+
+        if (SP_TOKEN_RE.test(stripped)) {
+          spEscaped = true;
+        }
+      }
+
+      if (!spEscaped && slotOps.size > 0) {
+        const allSlotOffsets = Array.from(slotOps.keys());
+        const allExternalOffsets = Array.from(externalAccessOffsets);
+
+        const hasOverlappingAccess = (off) => {
+          for (let j = 0; j < allExternalOffsets.length; j++) {
+            const extOff = allExternalOffsets[j];
+            if (extOff >= off - 15 && extOff <= off + 7) {
+              return true;
+            }
+          }
+          for (let j = 0; j < allSlotOffsets.length; j++) {
+            const otherOff = allSlotOffsets[j];
+            if (otherOff !== off && otherOff >= off - 7 && otherOff <= off + 7) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        for (const [offset, ops] of slotOps.entries()) {
+          if (hasOverlappingAccess(offset)) continue;
+
+          const reg = ops[0].reg;
+          let singleReg = true;
+          const saves = [];
+          const restores = [];
+          for (let j = 0; j < ops.length; j++) {
+            const op = ops[j];
+            if (op.reg !== reg) { singleReg = false; break; }
+            if (op.kind === 'save') saves.push(op);
+            else restores.push(op);
+          }
+          if (!singleReg) continue;
+          if (!CALLEE_SAVED_REGS.has(reg)) continue;
+          if (saves.length !== 1) continue;
+
+          const saveIdx = saves[0].index;
+          if (
+            lineDepth[saveIdx] !== 1 ||
+            lineFuncOpenBrace[saveIdx] !== funcOpenBrace ||
+            lineAfterBracelessCtrl[saveIdx]
+          ) {
             continue;
           }
 
-          let allRestoresSound = true;
-          for (const r of restores) {
-            const rIdx = r.index;
-            const isTopLevel =
-              lineDepth[rIdx] === 1 &&
-              lineFuncOpenBrace[rIdx] === funcOpenBrace &&
-              !lineAfterBracelessCtrl[rIdx];
-
-            const isEarlyReturn =
-              !isTopLevel &&
-              lineDepth[rIdx] >= 2 &&
-              lineFuncOpenBrace[rIdx] === funcOpenBrace &&
-              !lineAfterBracelessCtrl[rIdx] &&
-              isEarlyReturnRestore(sanitizedLines, rIdx);
-            if (!isTopLevel && !isEarlyReturn) {
-              allRestoresSound = false;
+          let writtenBeforeSave = false;
+          for (let j = funcOpenBrace + 1; j < saveIdx; j++) {
+            if (lineFuncOpenBrace[j] !== funcOpenBrace) continue;
+            if (lineWritesReg(sanitizedLines[j], reg)) {
+              writtenBeforeSave = true;
               break;
             }
+          }
+          if (writtenBeforeSave) continue;
 
-            for (let k = rIdx + 1; k <= funcEndIdx; k++) {
-              if (lineFuncOpenBrace[k] !== funcOpenBrace) continue;
-              if (lineReadsReg(sanitizedLines[k], reg)) {
+          if (restores.length > 0) {
+            const firstRestoreIdx = restores[0].index;
+            const lastRestoreIdx = restores[restores.length - 1].index;
+            if (saveIdx >= firstRestoreIdx) continue;
+            let spMutatedBetween = false;
+            for (let j = 0; j < spWriteIndices.length; j++) {
+              const spIdx = spWriteIndices[j];
+              if (spIdx > saveIdx && spIdx < lastRestoreIdx) { spMutatedBetween = true; break; }
+            }
+            if (spMutatedBetween) continue;
+
+            let allRestoresSound = true;
+            for (let rPos = 0; rPos < restores.length; rPos++) {
+              const rIdx = restores[rPos].index;
+              const isTopLevel =
+                lineDepth[rIdx] === 1 &&
+                lineFuncOpenBrace[rIdx] === funcOpenBrace &&
+                !lineAfterBracelessCtrl[rIdx];
+
+              const isEarlyReturn =
+                !isTopLevel &&
+                lineDepth[rIdx] >= 2 &&
+                lineFuncOpenBrace[rIdx] === funcOpenBrace &&
+                !lineAfterBracelessCtrl[rIdx] &&
+                isEarlyReturnRestore(sanitizedLines, rIdx);
+              if (!isTopLevel && !isEarlyReturn) {
                 allRestoresSound = false;
                 break;
               }
+
+              for (let k = rIdx + 1; k <= funcEndIdx; k++) {
+                if (lineFuncOpenBrace[k] !== funcOpenBrace) continue;
+                if (lineReadsReg(sanitizedLines[k], reg)) {
+                  allRestoresSound = false;
+                  break;
+                }
+              }
+              if (!allRestoresSound) break;
             }
-            if (!allRestoresSound) break;
-          }
 
-          if (!allRestoresSound) continue;
+            if (!allRestoresSound) continue;
 
-          for (const op of ops) {
-            recordFold(funcOpenBrace, op.index);
+            for (let j = 0; j < ops.length; j++) {
+              recordFold(funcOpenBrace, ops[j].index);
+            }
+          } else if (PROLOGUE_ONLY_CALLEE_SAVED_REGS.has(reg)) {
+            let spMutatedAfter = false;
+            for (let j = 0; j < spWriteIndices.length; j++) {
+              if (spWriteIndices[j] > saveIdx) { spMutatedAfter = true; break; }
+            }
+            if (spMutatedAfter) continue;
+            recordFold(funcOpenBrace, saveIdx);
           }
-        } else if (PROLOGUE_ONLY_CALLEE_SAVED_REGS.has(reg)) {
-          if (spWriteIndices.some((spIdx) => spIdx > saveIdx)) {
-            continue;
-          }
-          recordFold(funcOpenBrace, saveIdx);
         }
       }
     }
   }
 
   // Independent SSA callee-saved spill folding (`local_[mp]<hex> = local_<reg>;`)
+  if (hasLocal) {
+    const ssaSaveCandidates = [];
+    for (let f = 0; f < funcOpenBraces.length; f++) {
+      const funcOpenBrace = funcOpenBraces[f];
+      for (let i = funcOpenBrace + 1; i < len; i++) {
+        if (lineFuncOpenBrace[i] !== funcOpenBrace || lineDepth[i] === 0) break;
+        if (lineDepth[i] !== 1 || lineAfterBracelessCtrl[i]) break;
+        const clean = sanitizedLines[i];
+        const trimmed = clean.trim();
+        if (!trimmed) continue;
+        if (clean.includes('sp') && (isRecognizedSpAdjustmentOrDecl(clean) || CALLEE_SAVE_RE.test(clean))) continue;
 
-  const ssaSaveCandidates = [];
-  for (const funcOpenBrace of funcOpenBraces) {
-    for (let i = funcOpenBrace + 1; i < sanitizedLines.length; i++) {
-      if (lineFuncOpenBrace[i] !== funcOpenBrace || lineDepth[i] === 0) break;
-      if (lineDepth[i] !== 1 || lineAfterBracelessCtrl[i]) break;
-      const clean = sanitizedLines[i];
-      const trimmed = clean.trim();
-      if (!trimmed) continue;
-      if (isRecognizedSpAdjustmentOrDecl(clean)) continue;
-      if (CALLEE_SAVE_RE.test(clean)) continue;
-
-      const ssaSaveMatch = SSA_CALLEE_SAVE_RE.exec(clean);
-      if (ssaSaveMatch) {
-        ssaSaveCandidates.push({
-          saveIdx: i,
-          slotVar: ssaSaveMatch[1],
-          regVar: ssaSaveMatch[2],
-          funcOpenBrace,
-        });
-        continue;
-      }
-
-      const item = lines[i];
-      const isDeclObj = usesLineObjects && item !== null && typeof item === 'object' && item.kind === 'decl';
-      if (isDeclObj || ANY_LOCAL_DECL_RE.test(clean)) continue;
-      break;
-    }
-  }
-
-  for (const { saveIdx, slotVar, regVar, funcOpenBrace } of ssaSaveCandidates) {
-    const matchedRestores = new Set();
-    for (let rIdx = saveIdx + 1; rIdx < sanitizedLines.length; rIdx++) {
-      if (lineFuncOpenBrace[rIdx] !== funcOpenBrace) continue;
-      if (lineAfterBracelessCtrl[rIdx]) continue;
-      const rm = SSA_CALLEE_RESTORE_RE.exec(sanitizedLines[rIdx]);
-      if (!rm || rm[1] !== regVar || rm[2] !== slotVar) continue;
-      const isTopLevel = lineDepth[rIdx] === 1;
-      const isEarlyReturn =
-        !isTopLevel &&
-        lineDepth[rIdx] >= 2 &&
-        isEarlyReturnRestore(sanitizedLines, rIdx);
-      if (isTopLevel || isEarlyReturn) {
-        matchedRestores.add(rIdx);
-      }
-    }
-
-    const verifySsaVarSound = (varName) => {
-      const tokenRe = new RegExp(`\\b${varName}\\b`);
-      const addrRe = new RegExp(`&\\s*${varName}\\b`);
-      let declIdx = -1;
-      let declCount = 0;
-
-      for (let k = 0; k < sanitizedLines.length; k++) {
-        const clean = sanitizedLines[k];
-        if (!tokenRe.test(clean)) continue;
-        if (addrRe.test(clean)) return { ok: false, declIdx: -1 };
-        if (k === saveIdx || matchedRestores.has(k)) continue;
-
-        const dm = SIMPLE_LOCAL_DECL_NAME_RE.exec(clean);
-        if (
-          dm &&
-          dm[1] === varName &&
-          lineDepth[k] === 1 &&
-          lineFuncOpenBrace[k] === funcOpenBrace &&
-          !lineAfterBracelessCtrl[k]
-        ) {
-          declCount++;
-          declIdx = k;
-          if (declCount > 1) return { ok: false, declIdx: -1 };
-          continue;
+        if (clean.includes('local_')) {
+          const ssaSaveMatch = SSA_CALLEE_SAVE_RE.exec(clean);
+          if (ssaSaveMatch) {
+            ssaSaveCandidates.push({
+              saveIdx: i,
+              slotVar: ssaSaveMatch[1],
+              regVar: ssaSaveMatch[2],
+              funcOpenBrace,
+            });
+            continue;
+          }
         }
-        return { ok: false, declIdx: -1 };
+
+        const item = lines[i];
+        const isDeclObj = usesLineObjects && item !== null && typeof item === 'object' && item.kind === 'decl';
+        if (isDeclObj || ANY_LOCAL_DECL_RE.test(clean)) continue;
+        break;
+      }
+    }
+
+    for (let c = 0; c < ssaSaveCandidates.length; c++) {
+      const { saveIdx, slotVar, regVar, funcOpenBrace } = ssaSaveCandidates[c];
+      const matchedRestores = new Set();
+      for (let rIdx = saveIdx + 1; rIdx < len; rIdx++) {
+        if (lineFuncOpenBrace[rIdx] !== funcOpenBrace) continue;
+        if (lineAfterBracelessCtrl[rIdx]) continue;
+        const clean = sanitizedLines[rIdx];
+        if (!clean.includes(regVar) || !clean.includes(slotVar)) continue;
+        const rm = SSA_CALLEE_RESTORE_RE.exec(clean);
+        if (!rm || rm[1] !== regVar || rm[2] !== slotVar) continue;
+        const isTopLevel = lineDepth[rIdx] === 1;
+        const isEarlyReturn =
+          !isTopLevel &&
+          lineDepth[rIdx] >= 2 &&
+          isEarlyReturnRestore(sanitizedLines, rIdx);
+        if (isTopLevel || isEarlyReturn) {
+          matchedRestores.add(rIdx);
+        }
       }
 
-      return { ok: true, declIdx };
-    };
+      const verifySsaVarSound = (varName) => {
+        const { tokenRe, addrRe } = getSsaVarMatchers(varName);
+        let declIdx = -1;
+        let declCount = 0;
 
-    const slotCheck = verifySsaVarSound(slotVar);
-    if (!slotCheck.ok) continue;
-    const regCheck = verifySsaVarSound(regVar);
-    if (!regCheck.ok) continue;
+        for (let k = 0; k < len; k++) {
+          const clean = sanitizedLines[k];
+          if (!clean.includes(varName) || !tokenRe.test(clean)) continue;
+          if (addrRe.test(clean)) return { ok: false, declIdx: -1 };
+          if (k === saveIdx || matchedRestores.has(k)) continue;
 
-    recordFold(funcOpenBrace, saveIdx);
-    for (const rIdx of matchedRestores) {
-      recordFold(funcOpenBrace, rIdx);
-    }
-    if (slotCheck.declIdx !== -1) {
-      elideDeclIndices.add(slotCheck.declIdx);
-    }
-    if (regCheck.declIdx !== -1) {
-      elideDeclIndices.add(regCheck.declIdx);
+          const dm = SIMPLE_LOCAL_DECL_NAME_RE.exec(clean);
+          if (
+            dm &&
+            dm[1] === varName &&
+            lineDepth[k] === 1 &&
+            lineFuncOpenBrace[k] === funcOpenBrace &&
+            !lineAfterBracelessCtrl[k]
+          ) {
+            declCount++;
+            declIdx = k;
+            if (declCount > 1) return { ok: false, declIdx: -1 };
+            continue;
+          }
+          return { ok: false, declIdx: -1 };
+        }
+
+        return { ok: true, declIdx };
+      };
+
+      const slotCheck = verifySsaVarSound(slotVar);
+      if (!slotCheck.ok) continue;
+      const regCheck = verifySsaVarSound(regVar);
+      if (!regCheck.ok) continue;
+
+      recordFold(funcOpenBrace, saveIdx);
+      for (const rIdx of matchedRestores) {
+        recordFold(funcOpenBrace, rIdx);
+      }
+      if (slotCheck.declIdx !== -1) {
+        elideDeclIndices.add(slotCheck.declIdx);
+      }
+      if (regCheck.declIdx !== -1) {
+        elideDeclIndices.add(regCheck.declIdx);
+      }
     }
   }
 
@@ -814,7 +966,7 @@ export function foldCalleeSavedStackSpills(lines) {
 
   const outLines = [];
   const openBraceOutIdxByFunc = new Map();
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = 0; i < len; i++) {
     if (foldIndices.has(i) || elideDeclIndices.has(i)) continue;
     if (foldedByFunc.has(i)) {
       openBraceOutIdxByFunc.set(i, outLines.length);
@@ -824,10 +976,12 @@ export function foldCalleeSavedStackSpills(lines) {
 
   // Insert one summary comment per function that had folded spills (reverse order preserves indices)
   const funcEntries = Array.from(foldedByFunc.entries()).sort((a, b) => b[0] - a[0]);
-  for (const [funcOpenBrace, funcFolds] of funcEntries) {
+  for (let e = 0; e < funcEntries.length; e++) {
+    const [funcOpenBrace, funcFolds] = funcEntries[e];
     const funcCount = funcFolds.size;
     if (funcCount === 0) continue;
-    const firstFoldedIdx = Math.min(...funcFolds);
+    let firstFoldedIdx = Infinity;
+    for (const idx of funcFolds) if (idx < firstFoldedIdx) firstFoldedIdx = idx;
     const firstFoldedItem = lines[firstFoldedIdx];
     const summaryText = `/* [Clean View: folded ${funcCount} callee-saved prologue/epilogue spill ops] */`;
     let summaryLine;
@@ -843,7 +997,7 @@ export function foldCalleeSavedStackSpills(lines) {
         _origIdx: -1,
       };
     } else {
-      const leadingWsMatch = /^(\s*)/.exec(getLineText(firstFoldedItem));
+      const leadingWsMatch = LEADING_WS_RE.exec(getLineText(firstFoldedItem));
       const indentStr = leadingWsMatch && leadingWsMatch[1] ? leadingWsMatch[1] : '  ';
       summaryLine = `${indentStr}${summaryText}`;
     }
@@ -892,6 +1046,28 @@ function createEmptyStats() {
   };
 }
 
+function stripLineCommentForState(line) {
+  const slashIdx = line.indexOf('//');
+  if (slashIdx === -1) return line.trim();
+  const dq = line.indexOf('"');
+  const sq = line.indexOf("'");
+  if ((dq === -1 || dq > slashIdx) && (sq === -1 || sq > slashIdx)) {
+    return line.slice(0, slashIdx).trim();
+  }
+  const len = line.length;
+  for (let i = 0; i < len; i++) {
+    const ch = line[i];
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < len && line[j] !== ch) j += line[j] === '\\' ? 2 : 1;
+      i = j;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') return line.slice(0, i).trim();
+  }
+  return line.trim();
+}
+
 /**
  * Formats an array of decompiler line objects (or strings) using the Clean View pipeline.
  * Preserves line metadata (`indent`, `kind`, `row`, `addr`, `note`, `_origIdx`, etc.).
@@ -912,38 +1088,46 @@ export function formatCleanViewLines(lines, options = {}) {
     return { lines: [], stats };
   }
 
-  const usesLineObjects = lines.some((item) => item !== null && typeof item === 'object');
+  let usesLineObjects = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] !== null && typeof lines[i] === 'object') { usesLineObjects = true; break; }
+  }
   let current = lines.slice();
 
   // 1. Hide fixed-width / id typedef prelude lines and collapse blank lines left at the top
   if (hideTypedefPrelude) {
-    const filtered = [];
-    for (const item of current) {
+    let filtered = null;
+    for (let i = 0; i < current.length; i++) {
+      const item = current[i];
       if (isTypedefPreludeLine(getLineText(item))) {
+        if (!filtered) filtered = current.slice(0, i);
         stats.typedefsHidden++;
         continue;
       }
-      filtered.push(item);
+      if (filtered) filtered.push(item);
     }
 
-    if (stats.typedefsHidden > 0) {
-      while (filtered.length > 0 && getLineText(filtered[0]).trim() === '') {
-        filtered.shift();
+    if (stats.typedefsHidden > 0 && filtered) {
+      let startIdx = 0;
+      while (startIdx < filtered.length && getLineText(filtered[startIdx]).trim() === '') {
+        startIdx++;
       }
       // Collapse any consecutive blank lines remaining in the top prelude before the first block `{`
       const collapsed = [];
       let seenBodyBrace = false;
-      for (const item of filtered) {
+      let prevWasBlank = false;
+      for (let i = startIdx; i < filtered.length; i++) {
+        const item = filtered[i];
         const trimmed = getLineText(item).trim();
-        if (trimmed.includes('{')) seenBodyBrace = true;
-        if (!seenBodyBrace && trimmed === '' && collapsed.length > 0 && getLineText(collapsed[collapsed.length - 1]).trim() === '') {
+        if (!seenBodyBrace && trimmed.includes('{')) seenBodyBrace = true;
+        const isBlank = trimmed === '';
+        if (!seenBodyBrace && isBlank && prevWasBlank) {
           continue;
         }
         collapsed.push(item);
+        prevWasBlank = isBlank;
       }
       current = collapsed;
-    } else {
-      current = filtered;
     }
   }
 
@@ -965,14 +1149,28 @@ export function formatCleanViewLines(lines, options = {}) {
 
   // 4. Apple ObjC / Swift / ARC / 4-ABI demangle pass (preserving line metadata)
   if (refineAppleSwift) {
+    const curLen = current.length;
     const refined = [];
-    let appleState = { inBlockComment: false, prevLineBracelessCtrl: false };
-    for (const item of current) {
+    let appleState = { inBlockComment: false, prevLineBracelessCtrl: false, prevLineLabel: false };
+    for (let i = 0; i < curLen; i++) {
+      const item = current[i];
       const text = getLineText(item);
       if (text.trim() === '') {
         refined.push(item);
         continue;
       }
+      // Fast path: skip refineAppleSwiftDecompile when line has no block comment and no ObjC/Swift/mangled hint.
+      if (!appleState.inBlockComment && !text.includes('/*') && !APPLE_SWIFT_OR_MANGLE_HINT_RE.test(text)) {
+        const trimmedCode = stripLineCommentForState(text);
+        if (trimmedCode !== '') {
+          appleState.prevLineBracelessCtrl = BRACELESS_CTRL_RE.test(trimmedCode);
+          appleState.prevLineLabel = trimmedCode.charCodeAt(trimmedCode.length - 1) === 58 /* ':' */
+            && APPLE_LABEL_LINE_RE.test(trimmedCode);
+        }
+        refined.push(item);
+        continue;
+      }
+
       const res = refineAppleSwiftDecompile(text, { state: appleState });
       appleState = res.state;
       stats.objcStubsRewritten += res.stats.objcStubsRewritten;
@@ -992,7 +1190,10 @@ export function formatCleanViewLines(lines, options = {}) {
       const summaryLine = usesLineObjects
         ? { kind: 'comment', indent: 1, text: summaryText, row: null, addr: null, note: null, _origIdx: -1 }
         : `  ${summaryText}`;
-      const lastBrace = refined.findLastIndex((item) => getLineText(item).trim() === '}');
+      let lastBrace = -1;
+      for (let i = refined.length - 1; i >= 0; i--) {
+        if (getLineText(refined[i]).trim() === '}') { lastBrace = i; break; }
+      }
       if (lastBrace > 0) {
         refined.splice(lastBrace, 0, summaryLine);
       } else {
@@ -1004,29 +1205,33 @@ export function formatCleanViewLines(lines, options = {}) {
 
   // 5. Collapse consecutive identical __asm("semantic-v2 ...") placeholder lines
   if (collapseDuplicateAsm && current.length > 1) {
-    const deduped = [];
+    const curLen = current.length;
+    let deduped = null;
     let i = 0;
-    while (i < current.length) {
+    while (i < curLen) {
       const item = current[i];
       const rawText = getLineText(item);
-      const trimmed = rawText.trim();
-      if (SEMANTIC_V2_ASM_RE.test(trimmed)) {
-        let j = i + 1;
-        while (j < current.length && getLineText(current[j]).trim() === trimmed) {
-          j++;
-        }
-        const count = j - i;
-        if (count > 1) {
-          stats.duplicateAsmCollapsed += count - 1;
-          deduped.push(setLineText(item, `${rawText} /* ×${count} */`));
-          i = j;
-          continue;
+      if (rawText.includes('__asm("semantic-v2')) {
+        const trimmed = rawText.trim();
+        if (SEMANTIC_V2_ASM_RE.test(trimmed)) {
+          let j = i + 1;
+          while (j < curLen && getLineText(current[j]).trim() === trimmed) {
+            j++;
+          }
+          const count = j - i;
+          if (count > 1) {
+            if (!deduped) deduped = current.slice(0, i);
+            stats.duplicateAsmCollapsed += count - 1;
+            deduped.push(setLineText(item, `${rawText} /* ×${count} */`));
+            i = j;
+            continue;
+          }
         }
       }
-      deduped.push(item);
+      if (deduped) deduped.push(item);
       i++;
     }
-    current = deduped;
+    if (deduped) current = deduped;
   }
 
   return { lines: current, stats };

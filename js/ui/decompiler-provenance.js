@@ -444,6 +444,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
   const details = h('div', 'ui-code-toolbar ui-provenance-details');
+  const toolbarAddr = h('span', 'ui-toolbar-addr');
+  toolbarAddr.hidden = true;
   let currentSelectedAddr = null;
   const history = h('div', 'ui-provenance-history');
   const controls = h('div', 'ui-code-toolbar');
@@ -462,9 +464,39 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const entry = REASON_TEXT[reason];
     return entry ? text(entry[0], entry[1]) : text('対応表を利用できません。', 'Mapping unavailable.');
   };
+  const setToolbarAddresses = (addrs, onOpen) => {
+    toolbarAddr.replaceChildren();
+    if (!Array.isArray(addrs) || !addrs.length) {
+      toolbarAddr.hidden = true;
+      return;
+    }
+    const primary = addrs[0];
+    const primaryLabel = label(primary);
+    const chip = h('button', 'ui-toolbar-addr-chip mono');
+    chip.type = 'button';
+    chip.setAttribute('data-addr', primaryLabel);
+    chip.setAttribute('aria-label', text(`${primaryLabel} のアセンブリへ移動`, `Jump to assembly at ${primaryLabel}`));
+    chip.title = addrs.length > 1
+      ? text(`${primaryLabel} ほか ${addrs.length - 1} 件の命令へ移動`, `Jump to ${primaryLabel} (+${addrs.length - 1} more)`)
+      : text(`${primaryLabel} のアセンブリへ移動`, `Jump to assembly at ${primaryLabel}`);
+    const dot = h('span', 'ui-toolbar-addr-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    const addrText = h('span', 'ui-toolbar-addr-text', primaryLabel);
+    const arrow = h('span', 'ui-toolbar-addr-arrow', '↗');
+    arrow.setAttribute('aria-hidden', 'true');
+    chip.append(dot, addrText);
+    if (addrs.length > 1) {
+      chip.append(h('span', 'ui-toolbar-addr-more', `+${addrs.length - 1}`));
+    }
+    chip.append(arrow);
+    chip.addEventListener('click', () => { onOpen?.(primary); });
+    toolbarAddr.append(chip);
+    toolbarAddr.hidden = false;
+  };
   const show = outcome => {
     details.replaceChildren();
     history.replaceChildren();
+    setToolbarAddresses([], null);
     const active = new Set(outcome.entities.map(entity => entity.lineIndex));
     for (let index = 0; index < rows.length; index++) {
       const row = rows[index];
@@ -534,6 +566,18 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const addresses = [...new Set(outcome.entities.flatMap(entity => entity.origins.addresses).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
     if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { /* observer only */ } }
+    setToolbarAddresses(addresses, async (value) => {
+      const serial = ++action;
+      const addrBig = safeBigInt(value);
+      if (addrBig == null) {
+        show({ state:'unavailable', reason:'invalid-address', entities:EMPTY });
+        return;
+      }
+      const opened = await navigation.openAddress(addrBig, address => {
+        if (serial === action && !options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(address);
+      });
+      if (serial === action && opened.state !== 'ready') show(opened);
+    });
     const records = [...new Set(outcome.entities.flatMap(entity => entity.recordRefs))];
     const kinds = [...new Set(records.map(index => query.value.renderProvenance.ledger[index]?.kind).filter(Boolean))];
     const changeAddressPage = async nextOffset => {
@@ -597,6 +641,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     action++;
     details.replaceChildren();
     history.replaceChildren();
+    setToolbarAddresses([], null);
     const addrs = sourceAddrsOf(idx);
     for (let index = 0; index < rows.length; index++) {
       rows[index]?.classList.toggle('selected', index === idx);
@@ -605,6 +650,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (!addrs.length) return;
     currentSelectedAddr = addrs[0];
     try { options.onSelectAddress?.(currentSelectedAddr); } catch { /* observer only */ }
+    setToolbarAddresses(addrs, (value) => {
+      if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
+    });
     status.textContent = (addrs.length > 1 ? `${label(addrs[0])} +${addrs.length - 1}` : label(addrs[0])) + ` (${navigation.reason})`;
     for (const value of addrs.slice(0, 64)) {
       details.append(uiButton(label(value), { cls:'ui-secondary-action', onClick:() => {
@@ -653,6 +701,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         action++;
         details.replaceChildren();
         history.replaceChildren();
+        setToolbarAddresses([], null);
         for (let index = 0; index < rows.length; index++) {
           rows[index]?.classList.remove('selected');
           rows[index]?.setAttribute('aria-current', 'false');
@@ -813,6 +862,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       currentSelectedAddr = null;
       details.replaceChildren();
       history.replaceChildren();
+      setToolbarAddresses([], null);
       tokenHighlight?.destroy?.();
       tokenHighlight = null;
       tokNav.hidden = true;
@@ -926,7 +976,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     ? text('行を選ぶと元の命令を表示します。命令アドレスから逆引きもできます。', 'Select a line to inspect its instructions, or look up an instruction address.')
     : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.') + ` (${navigation.reason})`
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.') + ` (${navigation.reason})`;
-  controls.append(viewMenu);
+  controls.append(toolbarAddr, viewMenu);
   root.append(controls, code, status, details, history);
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     let initAddr = null;

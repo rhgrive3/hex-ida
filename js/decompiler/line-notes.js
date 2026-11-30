@@ -20,46 +20,114 @@ const NOT_CALLS = new Set(['if', 'while', 'for', 'switch', 'return', 'sizeof', '
 const MAX_EXPR = 36;
 const CALLEE_SAVED = /^(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5]))$/;
 
+// Hoisted module-level regexes (zero per-line RegExp compilation)
+const PLAIN_CAST_RE = /\(\s*(?:(?:unsigned|signed|const|volatile)\s+)*(?:u?int(?:8|16|32|64|128)(?:_t)?|u?intptr_t|size_t|__int(?:8|16|32|64|128)|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|long|double|float|bool|void)(?:\s*\*+)?\s*\)\s*/g;
+const PLAIN_SUFFIX_RE = /\b(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull|uLL|LL|ll|UL|ul|U|u)\b/g;
+const PLAIN_PAREN_ATOM_RE = /\(\s*([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+|\d+)\s*\)/g;
+const MULTI_WS_RE = /\s+/g;
+const TRAILING_PTR_RE = /\s*\*+\s*$/;
+const MEM_ACCESS_RE = /^\*\s*\(\s*([A-Za-z_][\w ]*?)\s*\*\s*\)\s*(.+)$/;
+const CALLEE_RE = /([A-Za-z_][A-Za-z0-9_:.$]*)\s*\(/g;
+const CAST_PREFIX_TYPE_RE = /^(?:unsigned|signed|u?int|_|double|float|char|short|long|void|bool)/;
+const TRAILING_CLOSE_PAREN_RE = /\)\s*$/;
+const TYPE_NAME_RE = /^(?:u?int(?:8|16|32|64|128)(?:_t)?|uintptr_t|size_t|_[A-Z]+|double|float|char|short|long|void|bool|unsigned|signed)$/;
+const NEGATED_PAREN_RE = /^!\(.*\)$/;
+const LOGIC_OR_TERNARY_RE = /&&|\|\||\?/;
+const IDENT_ONLY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const NEG_IDENT_RE = /^![A-Za-z_][A-Za-z0-9_]*$/;
+const HEX_VIEW_RE = /^__hex_|^\(double\)__hex_/;
+const VEC_CALL_RE = /^v[a-z]+q?_[us]\d+\(/;
+const VEC_VAR_RE = /__vr|__acc/;
+const SELF_OP_TAIL_RE = /^\s*([-+*&|^]|<<|>>)\s*(.+)$/;
+const TERNARY_CHARS_RE = /[?:]/;
+const NUM_LITERAL_RE = /^(?:0[xX][0-9A-Fa-f]+|-?\d+)$/;
+const LOCAL_SP_RE = /^local_sp_[0-9A-Fa-f]+$/;
+const NARROW_32_RE = /\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/;
+const LEADING_NARROW_32_RE = /^\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/;
+const STRING_ADDR_RE = /\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*|global_[0-9A-Fa-f]{3,})\b/g;
+
+const PRELUDE_SKIP_RE = /^#|^typedef\b|^static\s+inline\b/;
+const ASM_RE = /^__asm\b/;
+const VEC_BLOCK_RE = /^\{\s*(?:uint128|u?int\d+_t)\s+__(?:vr|acc)\b/;
+const LABEL_ONLY_RE = /^[A-Za-z_][A-Za-z0-9_]*:$/;
+const CASE_RE = /^case\b.*:$/;
+const CASE_STRIP_RE = /^case\s+|:$/g;
+const DEFAULT_RE = /^default\s*:$/;
+const BREAK_RE = /^break\s*;$/;
+const CONTINUE_RE = /^continue\s*;$/;
+const GOTO_RE = /^goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/;
+const DO_OPEN_RE = /^do\s*\{$/;
+const DO_WHILE_RE = /^\}\s*while\s*\((.*)\)\s*;$/;
+const RETURN_RE = /^return\b\s*(.*?)\s*;$/;
+const CTRL_HEAD_RE = /^(\}\s*)?(else\s+if|if|while|for|switch)\s*\(/;
+const REST_RETURN_RE = /^(?:\{\s*)?(?:[^{};]*;)*\s*return\b/;
+const REST_RETURN_VAL_RE = /return\b\s*([^;]*);/;
+const ELSE_RE = /^(?:\}\s*)?else\b/;
+const DECL_RE = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*(?:\s*\*+)?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*([^,;]+))?(,[^;]*)?;$/;
+const DECL_NOT_TYPE_RE = /^(?:return|goto|else|case)$/;
+const ARG_INIT_RE = /^a(\d+)$/;
+const ZERO_INIT_RE = /^0(?:\.0)?$/;
+const STORE_RE = /^(\*\s*\(\s*[A-Za-z_][\w ]*?\s*\*\s*\)\s*.+?)\s*=(?!=)\s*(.+);$/;
+const INC_RE = /^(?:(\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*(\+\+|--))\s*;$/;
+const COMP_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(<<|>>|[-+*&|^])=\s*(.+);$/;
+const ASG_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/;
+const CALL_START_RE = /^\(*[A-Za-z_(]/;
+const TOKI_END_RE = /とき$/;
+const WHEN_START_RE = /^when/;
+
 function note(ja, en) { return { ja, en }; }
 
 function matchParen(s, open) {
   let depth = 0;
   for (let i = open; i < s.length; i++) {
-    if (s[i] === '(') depth++;
-    else if (s[i] === ')' && --depth === 0) return i;
+    const ch = s.charCodeAt(i);
+    if (ch === 40 /* '(' */) depth++;
+    else if (ch === 41 /* ')' */ && --depth === 0) return i;
   }
   return -1;
 }
 
 function stripComment(text) {
-  let out = '';
-  for (let i = 0; i < text.length; i++) {
+  const slashIdx = text.indexOf('//');
+  if (slashIdx === -1) return text.trim();
+  const dq = text.indexOf('"');
+  const sq = text.indexOf("'");
+  if ((dq === -1 || dq > slashIdx) && (sq === -1 || sq > slashIdx)) {
+    return text.slice(0, slashIdx).trim();
+  }
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
     const c = text[i];
     if (c === '"' || c === "'") {
       let j = i + 1;
-      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
-      out += text.slice(i, j + 1);
+      while (j < len && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
       i = j;
       continue;
     }
-    if (c === '/' && text[i + 1] === '/') break;
-    out += c;
+    if (c === '/' && text[i + 1] === '/') return text.slice(0, i).trim();
   }
-  return out.trim();
+  return text.trim();
 }
 
 /** Drops casts and address plumbing so the note shows the values, not the C typing. */
 function plain(expr) {
   let s = String(expr).trim();
-  s = s.replace(/\(\s*(?:(?:unsigned|signed|const|volatile)\s+)*(?:u?int(?:8|16|32|64|128)(?:_t)?|u?intptr_t|size_t|__int(?:8|16|32|64|128)|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|long|double|float|bool|void)(?:\s*\*+)?\s*\)\s*/g, '');
-  s = s.replace(/\b(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull|uLL|LL|ll|UL|ul|U|u)\b/g, '$1');
-  for (let guard = 0; guard < 8; guard++) {
-    const next = s.replace(/\(\s*([A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+|\d+)\s*\)/g, '$1');
-    if (next === s) break;
-    s = next;
+  if (!s) return s;
+  if (s.includes('(')) {
+    s = s.replace(PLAIN_CAST_RE, '');
   }
-  s = s.replace(/\s+/g, ' ').trim();
-  while (s.startsWith('(') && matchParen(s, 0) === s.length - 1) s = s.slice(1, -1).trim();
+  s = s.replace(PLAIN_SUFFIX_RE, '$1');
+  if (s.includes('(')) {
+    for (let guard = 0; guard < 8; guard++) {
+      const next = s.replace(PLAIN_PAREN_ATOM_RE, '$1');
+      if (next === s) break;
+      s = next;
+    }
+  }
+  s = s.replace(MULTI_WS_RE, ' ').trim();
+  while (s.charCodeAt(0) === 40 /* '(' */ && matchParen(s, 0) === s.length - 1) {
+    s = s.slice(1, -1).trim();
+  }
   return s;
 }
 
@@ -69,12 +137,17 @@ function short(expr) {
 }
 
 function sizeOfType(t) {
-  return SIZE_OF.get(String(t).replace(/\s*\*+\s*$/, '').replace(/\s+/g, ' ').trim()) ?? null;
+  const str = String(t);
+  const direct = SIZE_OF.get(str);
+  if (direct !== undefined) return direct;
+  return SIZE_OF.get(str.replace(TRAILING_PTR_RE, '').replace(MULTI_WS_RE, ' ').trim()) ?? null;
 }
 
 /** `*(T *)addr` when the whole expression is one memory access. */
 function memAccess(expr) {
-  const m = /^\*\s*\(\s*([A-Za-z_][\w ]*?)\s*\*\s*\)\s*(.+)$/.exec(String(expr).trim());
+  const s = String(expr).trim();
+  if (s.charCodeAt(0) !== 42 /* '*' */) return null;
+  const m = MEM_ACCESS_RE.exec(s);
   if (!m) return null;
   const size = sizeOfType(m[1]);
   if (size == null) return null;
@@ -82,15 +155,16 @@ function memAccess(expr) {
 }
 
 function calleeOf(expr) {
-  const re = /([A-Za-z_][A-Za-z0-9_:.$]*)\s*\(/g;
+  if (!expr.includes('(')) return null;
+  CALLEE_RE.lastIndex = 0;
   let m;
-  while ((m = re.exec(expr)) !== null) {
+  while ((m = CALLEE_RE.exec(expr)) !== null) {
     const name = m[1];
     if (NOT_CALLS.has(name)) continue;
     // a cast like `(uint32_t)(x)` is `)(`, not `name(`
     const before = expr.slice(0, m.index).trimEnd();
-    if (before.endsWith('(') && /^(?:unsigned|signed|u?int|_|double|float|char|short|long|void|bool)/.test(name) && expr[m.index + m[0].length - 1] === '(' && /\)\s*$/.test(expr.slice(m.index, m.index + m[0].length - 1))) continue;
-    if (/^(?:u?int(?:8|16|32|64|128)(?:_t)?|uintptr_t|size_t|_[A-Z]+|double|float|char|short|long|void|bool|unsigned|signed)$/.test(name)) continue;
+    if (before.endsWith('(') && CAST_PREFIX_TYPE_RE.test(name) && expr[m.index + m[0].length - 1] === '(' && TRAILING_CLOSE_PAREN_RE.test(expr.slice(m.index, m.index + m[0].length - 1))) continue;
+    if (TYPE_NAME_RE.test(name)) continue;
     return name;
   }
   return null;
@@ -108,6 +182,7 @@ const CMP_WORDS = [
   ['<', 'が', 'より小さい', 'is less than'],
   ['>', 'が', 'より大きい', 'is greater than'],
 ];
+const CMP_BY_OP = Object.fromEntries(CMP_WORDS.map((entry) => [entry[0], entry]));
 
 /** `x0 == 0` -> "x0 が 0 のとき". Only simple single comparisons are put in words. */
 const INVERSE = { '<=': '>', '>=': '<', '==': '!=', '!=': '==', '<': '>=', '>': '<=' };
@@ -115,13 +190,15 @@ const INVERSE = { '<=': '>', '>=': '<', '==': '!=', '!=': '==', '<': '>=', '>': 
 function conditionWords(cond) {
   let c = plain(cond);
   let negate = false;
-  if (/^!\(.*\)$/.test(c) && matchParen(c, 1) === c.length - 1) { negate = true; c = c.slice(2, -1).trim(); }
-  if (/&&|\|\||\?/.test(c)) return null;
-  for (const [op0] of CMP_WORDS) {
+  if (NEGATED_PAREN_RE.test(c) && matchParen(c, 1) === c.length - 1) { negate = true; c = c.slice(2, -1).trim(); }
+  if (LOGIC_OR_TERNARY_RE.test(c)) return null;
+  for (let i = 0; i < CMP_WORDS.length; i++) {
+    const op0 = CMP_WORDS[i][0];
+    if (!c.includes(op0)) continue;
     const parts = splitOnce(c, op0);
     if (!parts) continue;
     const op = negate ? INVERSE[op0] : op0;
-    const [, , ja, en] = CMP_WORDS.find((x) => x[0] === op);
+    const [, , ja, en] = CMP_BY_OP[op];
     const [lhs, rhs] = parts;
     if (lhs.length > 24 || rhs.length > 24) return null;
     if (op === '==' && rhs === '0') return note(`${lhs} が 0 のとき`, `when ${lhs} is 0`);
@@ -129,8 +206,8 @@ function conditionWords(cond) {
     return note(`${lhs} が ${rhs} ${ja}とき`, `when ${lhs} ${en} ${rhs}`);
   }
   if (negate) c = `!${c}`;
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(c)) return note(`${c} が 0 でないとき`, `when ${c} is not 0`);
-  if (/^![A-Za-z_][A-Za-z0-9_]*$/.test(c)) return note(`${c.slice(1)} が 0 のとき`, `when ${c.slice(1)} is 0`);
+  if (IDENT_ONLY_RE.test(c)) return note(`${c} が 0 でないとき`, `when ${c} is not 0`);
+  if (NEG_IDENT_RE.test(c)) return note(`${c.slice(1)} が 0 のとき`, `when ${c.slice(1)} is 0`);
   return null;
 }
 
@@ -167,6 +244,20 @@ function returnNote(value) {
     : note('計算した値を返して関数を終える', 'return the computed value and leave');
 }
 
+function selfOpNote(lhs, op, k) {
+  switch (op) {
+    case '+': return note(`${lhs} に ${k} を足す`, `add ${k} to ${lhs}`);
+    case '-': return note(`${lhs} から ${k} を引く`, `subtract ${k} from ${lhs}`);
+    case '*': return note(`${lhs} に ${k} を掛ける`, `multiply ${lhs} by ${k}`);
+    case '&': return note(`${lhs} を ${k} でマスクする（ビットを残す）`, `mask ${lhs} with ${k}`);
+    case '|': return note(`${lhs} に ${k} のビットを立てる`, `set the bits of ${k} in ${lhs}`);
+    case '^': return note(`${lhs} と ${k} の排他的論理和をとる`, `xor ${lhs} with ${k}`);
+    case '<<': return note(`${lhs} を ${k} ビット左へずらす`, `shift ${lhs} left by ${k}`);
+    case '>>': return note(`${lhs} を ${k} ビット右へずらす`, `shift ${lhs} right by ${k}`);
+    default: return null;
+  }
+}
+
 function assignNote(lhs, rhs) {
   const r = rhs.trim();
   const mem = memAccess(r);
@@ -177,38 +268,30 @@ function assignNote(lhs, rhs) {
       ? note(`${a} の場所から ${b.ja}読み、${lhs} に入れる`, `read ${b.en} at ${a} into ${lhs}`)
       : note(`メモリから ${b.ja}読み、${lhs} に入れる`, `read ${b.en} from memory into ${lhs}`);
   }
-  if (/^__hex_|^\(double\)__hex_/.test(r)) return note(`${lhs} は同じレジスタの別の見え方（浮動小数点）`, `${lhs} is another view of the same register`);
-  if (/^v[a-z]+q?_[us]\d+\(/.test(r) || /__vr|__acc/.test(r)) return note(`ベクトル計算（複数の値をまとめて計算）の結果を ${lhs} に入れる`, `vector (multi-lane) result into ${lhs}`);
+  if (HEX_VIEW_RE.test(r)) return note(`${lhs} は同じレジスタの別の見え方（浮動小数点）`, `${lhs} is another view of the same register`);
+  if (VEC_CALL_RE.test(r) || VEC_VAR_RE.test(r)) return note(`ベクトル計算（複数の値をまとめて計算）の結果を ${lhs} に入れる`, `vector (multi-lane) result into ${lhs}`);
   const callee = calleeOf(r);
   if (callee) return note(`${callee} を呼び、戻り値を ${lhs} に入れる`, `call ${callee}; keep its result in ${lhs}`);
   const p = plain(r);
-  const self = new RegExp(String.raw`^${lhs.replace(/[$]/g, '\\$')}\s*([-+*&|^]|<<|>>)\s*(.+)$`).exec(p);
-  if (self && !/[?:]/.test(self[2])) {
-    const k = self[2].length <= MAX_EXPR ? self[2] : '値';
-    const ops = {
-      '+': [`${lhs} に ${k} を足す`, `add ${k} to ${lhs}`],
-      '-': [`${lhs} から ${k} を引く`, `subtract ${k} from ${lhs}`],
-      '*': [`${lhs} に ${k} を掛ける`, `multiply ${lhs} by ${k}`],
-      '&': [`${lhs} を ${k} でマスクする（ビットを残す）`, `mask ${lhs} with ${k}`],
-      '|': [`${lhs} に ${k} のビットを立てる`, `set the bits of ${k} in ${lhs}`],
-      '^': [`${lhs} と ${k} の排他的論理和をとる`, `xor ${lhs} with ${k}`],
-      '<<': [`${lhs} を ${k} ビット左へずらす`, `shift ${lhs} left by ${k}`],
-      '>>': [`${lhs} を ${k} ビット右へずらす`, `shift ${lhs} right by ${k}`],
-    }[self[1]];
-    return note(ops[0], ops[1]);
+  if (p.startsWith(lhs)) {
+    const self = SELF_OP_TAIL_RE.exec(p.slice(lhs.length));
+    if (self && !TERNARY_CHARS_RE.test(self[2])) {
+      const k = self[2].length <= MAX_EXPR ? self[2] : '値';
+      return selfOpNote(lhs, self[1], k);
+    }
   }
-  if (/^(?:0[xX][0-9A-Fa-f]+|-?\d+)$/.test(p)) return note(`${lhs} に ${p} を入れる`, `set ${lhs} to ${p}`);
-  if (/^local_sp_[0-9A-Fa-f]+$/.test(lhs) && CALLEE_SAVED.test(p)) return note(`${p} を退避する（関数の終わりで元に戻す）`, `save ${p} (restored before returning)`);
-  if (CALLEE_SAVED.test(lhs) && /^local_sp_[0-9A-Fa-f]+$/.test(p)) return note(`退避しておいた ${lhs} を元に戻す`, `restore the saved ${lhs}`);
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(p)) {
-    const narrow = /\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/.test(r);
+  if (NUM_LITERAL_RE.test(p)) return note(`${lhs} に ${p} を入れる`, `set ${lhs} to ${p}`);
+  if (LOCAL_SP_RE.test(lhs) && CALLEE_SAVED.test(p)) return note(`${p} を退避する（関数の終わりで元に戻す）`, `save ${p} (restored before returning)`);
+  if (CALLEE_SAVED.test(lhs) && LOCAL_SP_RE.test(p)) return note(`退避しておいた ${lhs} を元に戻す`, `restore the saved ${lhs}`);
+  if (IDENT_ONLY_RE.test(p)) {
+    const narrow = NARROW_32_RE.test(r);
     return narrow
       ? note(`${p} の下位 32 ビットを ${lhs} に入れる`, `copy the low 32 bits of ${p} into ${lhs}`)
       : note(`${p} の値を ${lhs} に写す`, `copy ${p} into ${lhs}`);
   }
-  if (/\?/.test(p) && /:/.test(p)) return note(`条件で値を選び、${lhs} に入れる`, `choose a value by condition into ${lhs}`);
+  if (p.includes('?') && p.includes(':')) return note(`条件で値を選び、${lhs} に入れる`, `choose a value by condition into ${lhs}`);
   const s = p.length <= MAX_EXPR ? p : null;
-  const w32 = /^\(\s*(?:u?int32(?:_t)?|uint32|unsigned int|int)\s*\)/.test(r);
+  const w32 = LEADING_NARROW_32_RE.test(r);
   if (s && w32) return note(`${s} を計算し、下位 32 ビットを ${lhs} に入れる`, `compute ${s}; keep the low 32 bits in ${lhs}`);
   return s
     ? note(`${s} を計算して ${lhs} に入れる`, `compute ${s} into ${lhs}`)
@@ -221,11 +304,15 @@ function assignNote(lhs, rhs) {
  * @returns {{ ja: string, en: string } | null}
  */
 export function explainDecompiledLine(text, options = {}) {
-  const base = explainLine(text);
+  const stripped = stripComment(String(text ?? ''));
+  const base = explainLineStripped(stripped);
   if (typeof options?.stringAt !== 'function') return base;
+  if (!stripped.includes('0x') && !stripped.includes('0X') && !stripped.includes('global_')) return base;
   let hitLit = null;
   let str = null;
-  for (const m of stripComment(String(text ?? '')).matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*|global_[0-9A-Fa-f]{3,})\b/g)) {
+  STRING_ADDR_RE.lastIndex = 0;
+  let m;
+  while ((m = STRING_ADDR_RE.exec(stripped)) !== null) {
     const found = options.stringAt(m[1]);
     if (found != null) { hitLit = m[1]; str = found; break; }
   }
@@ -236,101 +323,138 @@ export function explainDecompiledLine(text, options = {}) {
   return note(`${base.ja}（${hitLit} は文字列 ${lit}）`, `${base.en} (${hitLit} is the string ${lit})`);
 }
 
-function explainLine(text) {
-  const t = stripComment(String(text ?? '').trim());
+function explainLineStripped(t) {
   if (!t || t === '{' || t === '}' || t === ';' || t === '};') return null;
-  if (/^#|^typedef\b|^static\s+inline\b/.test(t)) return null;
+  const c0 = t.charCodeAt(0);
+  if (c0 === 35 /* '#' */ || PRELUDE_SKIP_RE.test(t)) return null;
 
-  if (/^__asm\b/.test(t)) return note('C に直せなかった命令（そのまま残しています）', 'an instruction that could not be written as C');
-  if (/^\{\s*(?:uint128|u?int\d+_t)\s+__(?:vr|acc)\b/.test(t)) return note('ベクトル命令（複数の値をまとめて計算）', 'a vector instruction (several lanes at once)');
-  if (/^[A-Za-z_][A-Za-z0-9_]*:$/.test(t)) return note(`飛び先 ${t.slice(0, -1)}（goto でここへ来る）`, `jump target ${t.slice(0, -1)}`);
-  if (/^case\b.*:$/.test(t)) return note(`値が ${plain(t.replace(/^case\s+|:$/g, ''))} のとき`, `when the value is ${plain(t.replace(/^case\s+|:$/g, ''))}`);
-  if (/^default\s*:$/.test(t)) return note('どの case にも当たらないとき', 'when no case matches');
-  if (/^break\s*;$/.test(t)) return note('ここで抜ける', 'leave the switch or loop');
-  if (/^continue\s*;$/.test(t)) return note('次の繰り返しへ進む', 'go to the next iteration');
-  const gm = /^goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(t);
-  if (gm) return note(`${gm[1]} へ飛ぶ`, `jump to ${gm[1]}`);
-  if (/^do\s*\{$/.test(t)) return note('ここから繰り返す（最低 1 回は実行）', 'start of a loop (runs at least once)');
-  const dw = /^\}\s*while\s*\((.*)\)\s*;$/.exec(t);
-  if (dw) {
-    const w = conditionWords(dw[1]);
-    return w ? note(`${w.ja.replace(/とき$/, '間')}、do へ戻って繰り返す`, `repeat from do ${w.en.replace(/^when/, 'while')}`) : note('条件が成り立つ間、do へ戻って繰り返す', 'repeat from do while the condition holds');
-  }
-  const rm = /^return\b\s*(.*?)\s*;$/.exec(t);
-  if (rm) return returnNote(rm[1]);
+  if (c0 === 95 /* '_' */ && ASM_RE.test(t)) return note('C に直せなかった命令（そのまま残しています）', 'an instruction that could not be written as C');
+  if (c0 === 123 /* '{' */ && VEC_BLOCK_RE.test(t)) return note('ベクトル命令（複数の値をまとめて計算）', 'a vector instruction (several lanes at once)');
 
-  const head = /^(\}\s*)?(else\s+if|if|while|for|switch)\s*\(/.exec(t);
-  if (head) {
-    const open = head[0].length - 1;
-    const close = matchParen(t, open);
-    if (close < 0) return null;
-    const cond = t.slice(open + 1, close);
-    const rest = t.slice(close + 1).trim();
-    const kw = head[2];
-    if (kw === 'switch') {
-      const v = short(cond);
-      return note(`${v ?? '値'} によって行き先を分ける`, `branch on ${v ?? 'a value'}`);
+  const lastCh = t.charCodeAt(t.length - 1);
+  if (lastCh === 58 /* ':' */) {
+    if (LABEL_ONLY_RE.test(t)) return note(`飛び先 ${t.slice(0, -1)}（goto でここへ来る）`, `jump target ${t.slice(0, -1)}`);
+    if (c0 === 99 /* 'c' */ && CASE_RE.test(t)) {
+      const val = plain(t.replace(CASE_STRIP_RE, ''));
+      return note(`値が ${val} のとき`, `when the value is ${val}`);
     }
-    if (kw === 'for') return note('決まった回数だけ繰り返す', 'a counted loop');
-    const w = whenPrefix(cond);
-    if (kw === 'while') return note(`${w.ja.replace(/とき$/, '間')}、繰り返す`, `repeat ${w.en.replace(/^when/, 'while')}`);
-    const pre = kw === 'else if' ? note('そうでなく、', 'otherwise, ') : note('', '');
-    if (!rest || rest === '{') return note(`${pre.ja}${w.ja}だけ、次の { } を実行する`, `${pre.en}${w.en}: run the next block`);
-    if (/^(?:\{\s*)?(?:[^{};]*;)*\s*return\b/.test(rest)) {
-      const rv = /return\b\s*([^;]*);/.exec(rest);
-      const r = returnNote(rv ? rv[1] : '');
-      return note(`${pre.ja}${w.ja}、${r.ja}`, `${pre.en}${w.en}: ${r.en}`);
-    }
-    const g = /^goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(rest);
-    if (g) return note(`${pre.ja}${w.ja}、${g[1]} へ飛ぶ`, `${pre.en}${w.en}: jump to ${g[1]}`);
-    return note(`${pre.ja}${w.ja}だけ実行する`, `${pre.en}${w.en}: run it`);
+    if (c0 === 100 /* 'd' */ && DEFAULT_RE.test(t)) return note('どの case にも当たらないとき', 'when no case matches');
   }
-  if (/^(?:\}\s*)?else\b/.test(t)) return note('上の条件が成り立たないとき', 'when the condition above does not hold');
+
+  if (lastCh === 59 /* ';' */) {
+    if (c0 === 98 /* 'b' */ && BREAK_RE.test(t)) return note('ここで抜ける', 'leave the switch or loop');
+    if (c0 === 99 /* 'c' */ && CONTINUE_RE.test(t)) return note('次の繰り返しへ進む', 'go to the next iteration');
+    if (c0 === 103 /* 'g' */) {
+      const gm = GOTO_RE.exec(t);
+      if (gm) return note(`${gm[1]} へ飛ぶ`, `jump to ${gm[1]}`);
+    }
+    if (c0 === 125 /* '}' */) {
+      const dw = DO_WHILE_RE.exec(t);
+      if (dw) {
+        const w = conditionWords(dw[1]);
+        return w ? note(`${w.ja.replace(TOKI_END_RE, '間')}、do へ戻って繰り返す`, `repeat from do ${w.en.replace(WHEN_START_RE, 'while')}`) : note('条件が成り立つ間、do へ戻って繰り返す', 'repeat from do while the condition holds');
+      }
+    }
+    if (c0 === 114 /* 'r' */) {
+      const rm = RETURN_RE.exec(t);
+      if (rm) return returnNote(rm[1]);
+    }
+  } else if (c0 === 100 /* 'd' */ && DO_OPEN_RE.test(t)) {
+    return note('ここから繰り返す（最低 1 回は実行）', 'start of a loop (runs at least once)');
+  }
+
+  if (c0 === 105 /* 'i' */ || c0 === 101 /* 'e' */ || c0 === 119 /* 'w' */ || c0 === 102 /* 'f' */ || c0 === 115 /* 's' */ || c0 === 125 /* '}' */) {
+    const head = CTRL_HEAD_RE.exec(t);
+    if (head) {
+      const open = head[0].length - 1;
+      const close = matchParen(t, open);
+      if (close < 0) return null;
+      const cond = t.slice(open + 1, close);
+      const rest = t.slice(close + 1).trim();
+      const kw = head[2];
+      if (kw === 'switch') {
+        const v = short(cond);
+        return note(`${v ?? '値'} によって行き先を分ける`, `branch on ${v ?? 'a value'}`);
+      }
+      if (kw === 'for') return note('決まった回数だけ繰り返す', 'a counted loop');
+      const w = whenPrefix(cond);
+      if (kw === 'while') return note(`${w.ja.replace(TOKI_END_RE, '間')}、繰り返す`, `repeat ${w.en.replace(WHEN_START_RE, 'while')}`);
+      const pre = kw === 'else if' ? note('そうでなく、', 'otherwise, ') : note('', '');
+      if (!rest || rest === '{') return note(`${pre.ja}${w.ja}だけ、次の { } を実行する`, `${pre.en}${w.en}: run the next block`);
+      if (REST_RETURN_RE.test(rest)) {
+        const rv = REST_RETURN_VAL_RE.exec(rest);
+        const r = returnNote(rv ? rv[1] : '');
+        return note(`${pre.ja}${w.ja}、${r.ja}`, `${pre.en}${w.en}: ${r.en}`);
+      }
+      const g = GOTO_RE.exec(rest);
+      if (g) return note(`${pre.ja}${w.ja}、${g[1]} へ飛ぶ`, `${pre.en}${w.en}: jump to ${g[1]}`);
+      return note(`${pre.ja}${w.ja}だけ実行する`, `${pre.en}${w.en}: run it`);
+    }
+    if ((c0 === 101 /* 'e' */ || c0 === 125 /* '}' */) && ELSE_RE.test(t)) {
+      return note('上の条件が成り立たないとき', 'when the condition above does not hold');
+    }
+  }
+
+  if (lastCh !== 59 /* ';' */) return null;
 
   // declarations: `T a = a1;`, `T a = 0, b = 0;`, `T a;`
-  const decl = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*(?:\s*\*+)?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*([^,;]+))?(,[^;]*)?;$/.exec(t);
-  if (decl && !/^(?:return|goto|else|case)$/.test(decl[1].trim())) {
-    const [, , name, init, more] = decl;
-    const arg = init && /^a(\d+)$/.exec(init.trim());
-    if (arg && !more) return note(`${arg[1]} 番目の引数を ${name} に置く`, `argument ${arg[1]} goes into ${name}`);
-    if (more || init == null) return note('作業用の変数を用意する', 'declare working variables');
-    if (/^0(?:\.0)?$/.test(plain(init))) return note(`作業用の変数 ${name} を用意する（最初は 0）`, `declare ${name} (starts at 0)`);
-    return note(`${name} を用意して最初の値を入れる`, `declare ${name} with a first value`);
+  if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95) {
+    const decl = DECL_RE.exec(t);
+    if (decl && !DECL_NOT_TYPE_RE.test(decl[1].trim())) {
+      const [, , name, init, more] = decl;
+      const arg = init && ARG_INIT_RE.exec(init.trim());
+      if (arg && !more) return note(`${arg[1]} 番目の引数を ${name} に置く`, `argument ${arg[1]} goes into ${name}`);
+      if (more || init == null) return note('作業用の変数を用意する', 'declare working variables');
+      if (ZERO_INIT_RE.test(plain(init))) return note(`作業用の変数 ${name} を用意する（最初は 0）`, `declare ${name} (starts at 0)`);
+      return note(`${name} を用意して最初の値を入れる`, `declare ${name} with a first value`);
+    }
   }
 
   // memory store
-  const store = /^(\*\s*\(\s*[A-Za-z_][\w ]*?\s*\*\s*\)\s*.+?)\s*=(?!=)\s*(.+);$/.exec(t);
-  if (store) {
-    const mem = memAccess(store[1]);
-    if (mem) {
-      const a = short(mem.addr);
-      const b = bytes(mem.size);
-      const v = short(store[2]);
-      if (a && v) return note(`${a} の場所へ ${v} を ${b.ja}書き込む`, `write ${v} (${b.en}) to ${a}`);
-      if (a) return note(`${a} の場所へ ${b.ja}書き込む`, `write ${b.en} to ${a}`);
-      return note(`メモリへ ${b.ja}書き込む`, `write ${b.en} to memory`);
+  if (c0 === 42 /* '*' */) {
+    const store = STORE_RE.exec(t);
+    if (store) {
+      const mem = memAccess(store[1]);
+      if (mem) {
+        const a = short(mem.addr);
+        const b = bytes(mem.size);
+        const v = short(store[2]);
+        if (a && v) return note(`${a} の場所へ ${v} を ${b.ja}書き込む`, `write ${v} (${b.en}) to ${a}`);
+        if (a) return note(`${a} の場所へ ${b.ja}書き込む`, `write ${b.en} to ${a}`);
+        return note(`メモリへ ${b.ja}書き込む`, `write ${b.en} to memory`);
+      }
     }
   }
-  const inc = /^(?:(\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*(\+\+|--))\s*;$/.exec(t);
+  const inc = INC_RE.exec(t);
   if (inc) {
     const name = inc[2] || inc[3];
     return (inc[1] || inc[4]) === '++' ? note(`${name} を 1 増やす`, `add 1 to ${name}`) : note(`${name} を 1 減らす`, `subtract 1 from ${name}`);
   }
-  const comp = /^([A-Za-z_][A-Za-z0-9_]*)\s*(<<|>>|[-+*&|^])=\s*(.+);$/.exec(t);
-  if (comp) return assignNote(comp[1], `${comp[1]} ${comp[2]} ${comp[3]}`);
-  const asg = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(t);
-  if (asg) return assignNote(asg[1], asg[2]);
-  const call = /;$/.test(t) ? calleeOf(t) : null;
-  if (call && /^\(*[A-Za-z_(]/.test(t)) return note(`${call} を呼ぶ`, `call ${call}`);
+  if (t.includes('=')) {
+    const comp = COMP_RE.exec(t);
+    if (comp) return assignNote(comp[1], `${comp[1]} ${comp[2]} ${comp[3]}`);
+    const asg = ASG_RE.exec(t);
+    if (asg) return assignNote(asg[1], asg[2]);
+  }
+  const call = calleeOf(t);
+  if (call && CALL_START_RE.test(t)) return note(`${call} を呼ぶ`, `call ${call}`);
   return null;
 }
 
 /** Adds a `note` to line objects that have none. Never overwrites an existing note. */
 export function withLineNotes(lines, lang = 'ja', options = {}) {
   if (!Array.isArray(lines)) return [];
-  return lines.map((line) => {
-    if (!line || typeof line !== 'object' || line.note || line.kind === 'blank' || line.kind === 'sig') return line;
+  const isEn = lang === 'en';
+  const len = lines.length;
+  const out = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const line = lines[i];
+    if (!line || typeof line !== 'object' || line.note || line.kind === 'blank' || line.kind === 'sig') {
+      out[i] = line;
+      continue;
+    }
     const n = explainDecompiledLine(line.text, options);
-    return n ? { ...line, note: lang === 'en' ? n.en : n.ja } : line;
-  });
+    out[i] = n ? { ...line, note: isEn ? n.en : n.ja } : line;
+  }
+  return out;
 }
