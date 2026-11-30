@@ -12510,6 +12510,11 @@ HexStatus try_emit_arm64_general(
         }
         continue;
       }
+      constexpr uint64_t kMaxFrame = 16ULL * 1024ULL * 1024ULL;
+      auto sat_add_alloc = [&](uint64_t d) {
+        cur_alloc = (d >= kMaxFrame || cur_alloc >= kMaxFrame - d) ? kMaxFrame : (cur_alloc + d);
+        if (cur_alloc > max_alloc) max_alloc = cur_alloc;
+      };
       // SUB / ADD (extended register): sub sp, sp, xM / add sp, sp, xM
       if ((w & 0xBFE003FFu) == 0x8B2003FFu) {
         const bool is_sub = ((w >> 30u) & 1u) != 0u;
@@ -12518,10 +12523,9 @@ HexStatus try_emit_arm64_general(
         const uint32_t imm3 = (w >> 10u) & 7u;
         if (rm < 31u && reg_valid[rm] && imm3 <= 4u && (opt == 2u || opt == 3u)) {
           const uint64_t base_v = (opt == 2u) ? (reg_val[rm] & 0xFFFFFFFFULL) : reg_val[rm];
-          const uint64_t delta = base_v << imm3;
+          const uint64_t delta = (base_v >= (kMaxFrame >> imm3)) ? kMaxFrame : (base_v << imm3);
           if (is_sub) {
-            cur_alloc += delta;
-            if (cur_alloc > max_alloc) max_alloc = cur_alloc;
+            sat_add_alloc(delta);
           } else {
             cur_alloc = (cur_alloc > delta) ? (cur_alloc - delta) : 0ULL;
           }
@@ -12534,8 +12538,7 @@ HexStatus try_emit_arm64_general(
         const uint32_t sh = (w >> 22u) & 1u;
         const uint64_t imm = static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u);
         if (is_sub) {
-          cur_alloc += imm;
-          if (cur_alloc > max_alloc) max_alloc = cur_alloc;
+          sat_add_alloc(imm);
         } else {
           cur_alloc = (cur_alloc > imm) ? (cur_alloc - imm) : 0ULL;
         }
@@ -12551,8 +12554,7 @@ HexStatus try_emit_arm64_general(
           const int64_t scale = is_fp ? static_cast<int64_t>(4u << opc) : ((opc == 2u) ? 8LL : 4LL);
           const int64_t disp = imm7 * scale;
           if (disp < 0LL) {
-            cur_alloc += static_cast<uint64_t>(-disp);
-            if (cur_alloc > max_alloc) max_alloc = cur_alloc;
+            sat_add_alloc(static_cast<uint64_t>(-disp));
           } else if (disp > 0LL) {
             const uint64_t d = static_cast<uint64_t>(disp);
             cur_alloc = (cur_alloc > d) ? (cur_alloc - d) : 0ULL;
@@ -12569,9 +12571,13 @@ HexStatus try_emit_arm64_general(
       if (rd < 31u) reg_valid[rd] = false;
     }
     if (max_alloc > 3072ULL) {
-      const uint64_t padded = (max_alloc + 1024ULL + 15ULL) & ~15ULL;
-      const uint64_t kMaxFrame = 16ULL * 1024ULL * 1024ULL;
-      stack_frame_size = (padded < kMaxFrame) ? padded : kMaxFrame;
+      constexpr uint64_t kMaxFrame = 16ULL * 1024ULL * 1024ULL;
+      if (max_alloc >= kMaxFrame - 1039ULL) {
+        stack_frame_size = kMaxFrame;
+      } else {
+        const uint64_t padded = (max_alloc + 1024ULL + 15ULL) & ~15ULL;
+        stack_frame_size = (padded < kMaxFrame) ? padded : kMaxFrame;
+      }
     }
   }
   const uint32_t orig_gpr_used = ctx.gpr_used;

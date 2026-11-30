@@ -260,7 +260,10 @@
       if (((w >>> 12) & 0xf) < LSE_OP_NAMES.length) return KIND.ATOMIC;
     }
     if (masked(w, 0x3a000000) === 0x28000000) {
-      if (((w >>> 30) & 3) === 3) return KIND.OTHER;
+      const opc = (w >>> 30) & 3;
+      const vector = ((w >>> 26) & 1) === 1;
+      const index = (w >>> 23) & 3;
+      if (opc === 3 || (index === 0 && !vector && opc === 1)) return KIND.OTHER;
       return ((w >>> 22) & 1) === 1 ? KIND.LOAD : KIND.STORE;
     }
     if (masked(w, 0x3b000000) === 0x39000000) {
@@ -268,7 +271,11 @@
       return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
     }
     if (masked(w, 0x3b200000) === 0x38000000) {
-      if (!singleTransferSizeOpcValid(w) || isSingleTransferPrefetchBits(w)) return KIND.OTHER;
+      if (!singleTransferSizeOpcValid(w)
+        || isSingleTransferPrefetchBits(w)
+        || (((w >>> 26) & 1) === 1 && ((w >>> 10) & 3) === 2)) {
+        return KIND.OTHER;
+      }
       return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
     }
     if (masked(w, 0x3b200c00) === 0x38200800) {
@@ -377,7 +384,7 @@ acquire, release,
       const vector = ((w >>> 26) & 1) === 1;
       const index = (w >>> 23) & 3;
       const mode = index === 1 ? 'post' : index === 3 ? 'pre' : 'offset';
-      if (opc === 3) return null;
+      if (opc === 3 || (index === 0 && !vector && opc === 1)) return null;
       // FEAT_MTE STGP: opc=01, VR=0, L=0. It stores two 64-bit registers plus
       // the allocation tag and scales its signed offset by the 16-byte tag
       // granule, not by 4 like an integer W pair (#3975).
@@ -419,6 +426,8 @@ acquire, release,
       const kind = (w >>> 10) & 3;
       const prefetch = isSingleTransferPrefetchBits(w);
       if (prefetch && kind !== 0) return null;
+      const vector = ((w >>> 26) & 1) === 1;
+      if (vector && kind === 2) return null;
       const load = !prefetch && transferIsLoad(w);
       const imm9 = signExtend32((w >>> 12) & 0x1ff, 9);
       return {
@@ -451,7 +460,14 @@ acquire, release,
     return isLogicImm(w) && ((w >>> 29) & 3) === 1 && rn(w) === 31;
   }
   function isLogicShifted(w) { return masked(w, 0x1f000000) === 0x0a000000; }
-  function isMoveWide(w) { return masked(w, 0x1f800000) === 0x12800000; }
+  function isMoveWide(w) {
+    if (masked(w, 0x1f800000) !== 0x12800000) return false;
+    const opc = (w >>> 29) & 3;
+    if (opc === 1) return false;
+    const is64 = ((w >>> 31) & 1) === 1;
+    const hw = (w >>> 21) & 3;
+    return is64 || hw < 2;
+  }
   function isBitfield(w) { return masked(w, 0x1f800000) === 0x13000000; }
   function isDp3(w) { return masked(w, 0x1f000000) === 0x1b000000; }      // madd / msub / smull …
   function isDp2(w) { return masked(w, 0x5fe00000) === 0x1ac00000; }      // udiv / sdiv / lslv …

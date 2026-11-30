@@ -114,7 +114,9 @@ inline uint8_t classify_memory_kind_inline(uint32_t w) {
     return transfer_is_load_inline(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   if ((w & 0x3b200000u) == 0x38000000u) {
-    if (!single_transfer_size_opc_valid_inline(w) || is_single_transfer_prefetch_bits_inline(w)) {
+    if (!single_transfer_size_opc_valid_inline(w) ||
+        is_single_transfer_prefetch_bits_inline(w) ||
+        (((w >> 26) & 1u) != 0u && ((w >> 10) & 3u) == 2u)) {
       return HEX_ARM64_KIND_OTHER;
     }
     return transfer_is_load_inline(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
@@ -205,7 +207,7 @@ inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
     case 8:
       if ((w & 0x1f000000u) == 0x10000000u) {
         fk = HEX_ARM64_KIND_ADRP;
-      } else if ((w & 0x1f000000u) == 0x11000000u) {
+      } else if ((w & 0x1f800000u) == 0x11000000u) {
         const uint32_t s_bit = (w >> 29) & 1u;
         if (s_bit == 1u && (w & 31u) == 31u) {
           fk = HEX_ARM64_KIND_CMP;
@@ -229,7 +231,10 @@ inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
           fk = HEX_ARM64_KIND_LOGIC;
         }
       } else if ((w & 0x1f800000u) == 0x12800000u) {
-        fk = HEX_ARM64_KIND_MOVIMM;
+        const uint32_t opc = (w >> 29) & 3u;
+        const bool is64 = ((w >> 31) & 1u) != 0u;
+        const uint32_t hw = (w >> 21) & 3u;
+        if (opc != 1u && (is64 || hw < 2u)) fk = HEX_ARM64_KIND_MOVIMM;
       } else if ((w & 0x1f800000u) == 0x13000000u) {
         fk = HEX_ARM64_KIND_SHIFT;
       }

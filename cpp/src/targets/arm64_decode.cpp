@@ -109,12 +109,19 @@ constexpr bool transfer_is_load(uint32_t w) {
   return ((w >> 22) & 3U) != 0U;
 }
 
-constexpr bool is_add_sub_imm(uint32_t w) { return masked(w, 0x1f000000U) == 0x11000000U; }
+constexpr bool is_add_sub_imm(uint32_t w) { return masked(w, 0x1f800000U) == 0x11000000U; }
 constexpr bool is_add_sub_shifted(uint32_t w) { return masked(w, 0x1f200000U) == 0x0b000000U; }
 constexpr bool is_add_sub_extended(uint32_t w) { return masked(w, 0x1f200000U) == 0x0b200000U; }
 constexpr bool is_logic_imm(uint32_t w) { return masked(w, 0x1f800000U) == 0x12000000U; }
 constexpr bool is_logic_shifted(uint32_t w) { return masked(w, 0x1f000000U) == 0x0a000000U; }
-constexpr bool is_move_wide(uint32_t w) { return masked(w, 0x1f800000U) == 0x12800000U; }
+constexpr bool is_move_wide(uint32_t w) {
+  if (masked(w, 0x1f800000U) != 0x12800000U) return false;
+  const uint32_t opc = (w >> 29) & 3U;
+  if (opc == 1U) return false;
+  const bool is64 = ((w >> 31) & 1U) != 0U;
+  const uint32_t hw = (w >> 21) & 3U;
+  return is64 || hw < 2U;
+}
 constexpr bool is_bitfield(uint32_t w) { return masked(w, 0x1f800000U) == 0x13000000U; }
 constexpr bool is_dp3(uint32_t w) { return masked(w, 0x1f000000U) == 0x1b000000U; }
 constexpr bool is_dp2(uint32_t w) { return masked(w, 0x5fe00000U) == 0x1ac00000U; }
@@ -193,7 +200,10 @@ constexpr uint8_t classify_memory_kind(uint32_t w) {
     if (((w >> 12) & 0xfU) < 9U) return HEX_ARM64_KIND_ATOMIC;
   }
   if (masked(w, 0x3a000000U) == 0x28000000U) {
-    if (((w >> 30) & 3U) == 3U) return HEX_ARM64_KIND_OTHER;
+    const uint32_t opc = (w >> 30) & 3U;
+    const bool vector = ((w >> 26) & 1U) == 1U;
+    const uint32_t index = (w >> 23) & 3U;
+    if (opc == 3U || (index == 0U && !vector && opc == 1U)) return HEX_ARM64_KIND_OTHER;
     return ((w >> 22) & 1U) == 1U ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   if (masked(w, 0x3b000000U) == 0x39000000U) {
@@ -203,7 +213,9 @@ constexpr uint8_t classify_memory_kind(uint32_t w) {
     return transfer_is_load(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   if (masked(w, 0x3b200000U) == 0x38000000U) {
-    if (!single_transfer_size_opc_valid(w) || is_single_transfer_prefetch_bits(w)) {
+    if (!single_transfer_size_opc_valid(w) ||
+        is_single_transfer_prefetch_bits(w) ||
+        (((w >> 26) & 1U) == 1U && ((w >> 10) & 3U) == 2U)) {
       return HEX_ARM64_KIND_OTHER;
     }
     return transfer_is_load(w) ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
@@ -1164,7 +1176,7 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
     const uint8_t mode = index == 1U ? HEX_ARM64_MEM_MODE_POST
                        : index == 3U ? HEX_ARM64_MEM_MODE_PRE
                                      : HEX_ARM64_MEM_MODE_OFFSET;
-    if (opc == 3U) return 0;
+    if (opc == 3U || (index == 0U && !vector && opc == 1U)) return 0;
     const int64_t imm7 = sign_extend((w >> 15) & 0x7fU, 7);
     if (opc == 1U && !vector && !load) {
       // FEAT_MTE STGP (#3975)
@@ -1237,8 +1249,9 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
     const uint32_t kind = (w >> 10) & 3U;
     const bool prefetch = is_single_transfer_prefetch_bits(w);
     if (prefetch && kind != 0U) return 0;
-    const bool load = !prefetch && transfer_is_load(w);
     const bool vector = ((w >> 26) & 1U) == 1U;
+    if (vector && kind == 2U) return 0;
+    const bool load = !prefetch && transfer_is_load(w);
     const int64_t imm9 = sign_extend((w >> 12) & 0x1ffU, 9);
     out->valid = 1U;
     out->load = load ? 1U : 0U;
