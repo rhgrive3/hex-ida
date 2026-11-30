@@ -8,11 +8,11 @@ Hex-IDA の統合 WASM エンジン (`wasm/hex_engine.wasm`) では、Emscripten
 
 1. **ランタイムオーバーヘッドと外部インポートの排除**
    - Emscripten の標準グルー（`embind` / `cwrap` / 仮想 FS / `libc` / `libcxx`）は初期化コストとバンドルサイズを増大させ、Web Worker や Userscript の保護ランタイムに不要な依存を持ち込む。
-   - Freestanding C++20（`cpp/include/hex_core/` の自作 `Arena` / `Vec` / `OrderedMap` / `StringView` / `stable_sort`）により、動的ヒープ・C++ 例外・RTTI・外部インポート（0 imports）を完全に排除し、決定的な単一 `.wasm`（64 ユニット [本体 61 + デマングラ 3]・221 エクスポート・1,247,993 bytes）として配信できる。
+   - Freestanding C++20（`cpp/include/hex_core/` の自作 `Arena` / `Vec` / `OrderedMap` / `StringView` / `stable_sort`）により、動的ヒープ・C++ 例外・RTTI・外部インポート（0 imports）を完全に排除し、決定的な単一 `.wasm`（55 ユニット [本体 52 + デマングラ 3]・232 エクスポート・`1,347,082 bytes` [`1.28 MiB`]）として配信できる。
    - LLVM Itanium/Rust/MSVC Demangle や Apple Swift 5 Demangle のような大規模上流 C++ コードも、最小の freestanding スタブヘッダと `-Os` / `-ffunction-sections` / `--gc-sections` により外部ランタイムなしで統合できる。
 2. **JS ⇄ WASM 境界往復の最小化とメモリ所有権の明確化**
    - 細粒度オブジェクト変換による V8 GC 圧迫を避け、物理分離された固定容量 Arena（Image / IR / Scratch / Emit 等）とフラットな POD 構造体・CSR 配列でデータをやり取りする。
-   - `bulk-memory`（`memory.copy` / `memory.fill`）のみを必須機能とし、未対応環境では `WebAssembly.validate` で即座に検出して構造化テレメトリ付きで JS へフォールバックする。
+   - `bulk-memory`（`memory.copy` / `memory.fill`）のみを必須機能とし、未対応環境では `WebAssembly.validate` で即座に検出して fail-closed で拒否する（WASM-first・JS フォールバックなし）。
 3. **ネイティブ ASan/UBSan による厳格な安全性検証**
    - 同一の C++20 ソースをホスト上で `clang++ -fsanitize=address,undefined` で直接コンパイル・ファズ検証（`cpp/tests/`）できるため、線形メモリ境界外アクセスや未定義動作をブラウザ実行前に確実に検出できる。
 

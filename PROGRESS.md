@@ -1,13 +1,13 @@
-# Hex-IDA 現在の開発進捗・到達ステータス（2026-11-29）
+# Hex-IDA 現在の開発進捗・到達ステータス（2026-12-01）
 
-本ドキュメントは、過去のフェーズ別作業ログではなく、**2026-11-29 時点の `main` / 最新コードベースにおける稼働状態と到達点**のみを記録します。能力の正確な機械可読定義は `js/platform/capability-maturity.js` および [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) を参照してください。
+本ドキュメントは、過去のフェーズ別作業ログではなく、**2026-12-01 時点の最新コードベースにおける稼働状態と到達点**のみを記録します。能力の正確な機械可読定義は `js/platform/capability-maturity.js` および [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) を参照してください。
 
 ## 1. 統合 C++20/WASM エンジン (`wasm/hex_engine.wasm`)
 
-- **成果物**: `wasm/hex_engine.wasm`（1,247,993 bytes）および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
-- **ビルド構成**: Freestanding C++20（64 ユニット [本体 61 + デマングラ 3]・221 エクスポート [1 memory + 220 functions]・0 外部インポート・初期線形メモリ 9.0625 MiB [145 pages]・Emscripten 不使用）
+- **成果物**: `wasm/hex_engine.wasm`（1,347,082 bytes / 1.28 MiB、gzip 408,582 bytes）および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
+- **ビルド構成**: Freestanding C++20（55 ユニット [本体 52 + デマングラ 3]・232 エクスポート [1 memory + 231 functions]・0 外部インポート・初期線形メモリ 9.375 MiB [150 pages]・Emscripten 不使用）
 - **ABI バージョン**: `0x00010000`（[`ABI.md`](ABI.md)）
-- **ロールバック**: `HEX_ENGINE=js` / `globalThis.HEX_ENGINE = 'js'` / `{ _engine: 'js' }` で即時 JS フォールバック可能（[`ROLLBACK.md`](ROLLBACK.md)）
+- **実行方針**: C++20/WASM エンジン（`wasm/hex_engine.wasm`）を唯一のプライマリ実行エンジン（WASM-first）とし、JS フォールバックおよび 0-diff パリティ制約を持たない
 
 ## 2. アーキテクチャ・フォーマット・マネージド対応状況
 
@@ -19,17 +19,24 @@
 
 ## 3. 主要機能・最新到達点
 
+- **ARM64 非デコンパイル・大規模バイナリ到達点（2026-12-01 / `reports/ida-supremacy-nondecompile/round-6.md`）**:
+  - **stripped iOS ObjC (`arm64` / `arm64e`)**: メソッド名復元 `99.5%`（`420/422`, wrg `0`、2 連続検証 PASS）
+  - **stripped static glibc 関数境界**: recall `0.995` / precision `1.000`（2 連続検証 PASS）
+  - **呼び出し関係 (callgraph)**: 全 fixture で recall `0.997–1.000` / precision `1.000`（2 連続検証 PASS）
+  - **大規模バイナリ（全 PASS: ≤ 120s / ≤ 6 GB RSS / 200 関数デコンパイル crash 0・timeout 0）**: `libarrow` (57 MB: open `30.0–33.7s`, RSS `1.72–1.76 GB`, p95 `117–189ms`)、`libllvmlite` (132 MB: open `45.6–53.8s`, RSS `2.05–2.25 GB`, p95 `255–397ms`)、`swift-frontend` (170 MB: open `36.3–48.3s`, RSS `2.58–2.62 GB`, p95 `92–113ms`)
+  - **10 MB `.so` (`zstd`)**: セットアップ `1.9s` (`1905ms` Run 6-A / `2231ms` Run 6-B)、p50 `19–22ms`、p95 `161–191ms`、RSS `738–766 MiB`
+  - **初期セクション選択 & UI**: `zstd` `.text` (`787/790`), `small` `.text` (`72/75`), `objc` `__objc_stubs` (`422/843`); `objc` UI ジャンプ p95 `85–92ms`, 検索 `28–72ms`, リネーム `23–55ms`, error `0`
 - **iOS / Apple & Beyond-IDA 機能群**:
   - **ARM64e PAC & `LDUR`/`STUR` 対応**: PAC 命令デコード・エミュレーション・ObjC エミッタ対応。
-  - **ObjC / Swift 5 & C++ RTTI 解析**: `objc_msgSend$` 解決、ObjC / Swift ARC 畳み込みパス（`js/decompiler/apple-arc-swift-pass.js`）、`__objc_classlist` / Swift 5 メタデータスキャン、stripped C++ RTTI リゾルバ・仮想クラスツリー・意味命名・クラス所有者ランキング（#9764）、stripped ObjC メソッドおよび非仮想 C++ ctor/dtor 復元（#9768）、決定的 `__FILE__` モジュール分類・Security ロール分類（#9779）。
+  - **ObjC / Swift 5 & C++ RTTI 解析**: `objc_msgSend$` 解決、ObjC / Swift ARC 畳み込みパス（`js/decompiler/apple-arc-swift-pass.js`）、`__objc_classlist` / Swift 5 メタデータスキャン、stripped C++ RTTI リゾルバ・仮想クラスツリー・意味命名・クラス所有者ランキング、stripped ObjC メソッドおよび非仮想 C++ ctor/dtor 復元、決定的 `__FILE__` モジュール分類・Security ロール分類。
   - **4-ABI ネイティブ WASM デマングラ**: LLVM Itanium C++ / Rust、Apple Swift 5、LLVM Microsoft MSVC デマングラを `wasm/hex_engine.wasm` に統合。
-  - **TIL & HEX-SIG**: Ghidra GDT（macOS / Win32 13,176 定義）および iOS フレームワーク TIL、Rizin sigdb / iOS ARM64・ARM64e Mach-O HEX-SIG（6,022 シグネチャ）を統合。
-  - **バックグラウンド自動解析 & V6 Workbench 配線**: 段階的バックグラウンド自動解析・専用 Pinpoint Worker・初心者向けガイド群（#9751/#9754/#9756）、および `js/ui/v6-workbench-bridge.js` を通じた本番ブラウザ UI 配線（#9777/#9794）。
+  - **TIL & HEX-SIG**: Ghidra GDT（macOS / Win32 13,176 定義）および iOS フレームワーク TIL、`HSIG1` パック（`js/analysis/signature/packs/manifest.json`: `glibc-arm64` 2,104 件 + `glibc-arm64-part2` 284 件 = 計 2,388 シグネチャ、および `glibc-arm64-struct.json.gz`）と Rizin sigdb / iOS Mach-O HEX-SIG ツール群を統合。
+  - **バックグラウンド自動解析 & V6 Workbench 配線**: 段階的バックグラウンド自動解析・専用 Pinpoint Worker・初心者向けガイド群、および `js/ui/v6-workbench-bridge.js` を通じた本番ブラウザ UI 配線。
 - **デコンパイラ & UX**:
-  - **IDA-style Clean View & 行ごとの説明**: callee-saved 退避/復元畳み込み、連続重複 `semantic-v2` `__asm` 行の集約、安全な不要スタックスピル除去（`js/decompiler/clean-view.js`）に加え、IDA-style 表示（実文字列リテラル展開・ポインタ型推定・定数除算復元・`switch` 構造化・NZCV フラグ比較化・one-function view・32-bit ローカル変数）および行ごとの日本語/英語解説（#9783/#9784/#9787）。
-  - **調査ワークフロー UX**: ライブラリ折りたたみ、HTML/Markdown 調査レポート出力、I/O テーブル、疑似C/フロー/アセンブリ間のビュー同期、入口パス探索、ミッションガイド（#9762）、および GraphView i18n・Omnibox 厳密ジャンプ・キャンセル可能なデコンパイル。
-  - **レジリエンス & 永続化**: データ整合性バナー、IndexedDB ノート永続化・マルチタブ同期、一括シンボルリネーム、厳格 CSP、`MH_OBJECT` リロケーション対応（#9761/#9763/#9771）。
-  - **高速化**: >1 MiB SHA-256 ストリーミング、ARM64 プログラムスキャン / vtable 参照スキャンの WASM 化と自動解析パイプライン高速化（#9791/#9795）、Userscript Worker 間での `hex_engine.wasm` 重複排除と非同期プレウォーム（#9792）。
+  - **IDA-style Clean View & 行ごとの説明**: callee-saved 退避/復元畳み込み、連続重複 `semantic-v2` `__asm` 行の集約、安全な不要スタックスピル除去（`js/decompiler/clean-view.js`）に加え、IDA-style 表示（実文字列リテラル展開・ポインタ型推定・定数除算復元・`switch` 構造化・NZCV フラグ比較化・one-function view・32-bit ローカル変数）および行ごとの日本語/英語解説。
+  - **調査ワークフロー UX**: ライブラリ折りたたみ、HTML/Markdown 調査レポート出力、I/O テーブル、疑似C/フロー/アセンブリ間のビュー同期、入口パス探索、ミッションガイド、および GraphView i18n・Omnibox 厳密ジャンプ・キャンセル可能なデコンパイル。
+  - **レジリエンス & 永続化**: データ整合性バナー、IndexedDB ノート永続化・マルチタブ同期、一括シンボルリネーム、厳格 CSP、`MH_OBJECT` リロケーション対応。
+  - **高速化**: >1 MiB SHA-256 ストリーミング、ARM64 プログラムスキャン / vtable 参照スキャンの WASM 化と自動解析パイプライン高速化、Userscript Worker 間での `hex_engine.wasm` 重複排除と非同期プレウォーム。
 - **MiniArm64Emu**:
   - 整数命令・ARM64e PAC に加え、**SIMD & FP（`LDR`/`STR` B/H/S/D/Q、`LDUR`/`STUR`、リテラルロード、NEON `EOR`）** をサポート。
 - **AI・Userscript・認証**:
@@ -40,6 +47,6 @@
 
 - 統合フルゲート: `node scripts/run-quiet-command.mjs --label check -- npm run check`
 - 能力真実性・事前検証: `NODE_OPTIONS=--experimental-global-webcrypto node --test tests/phase6/foundation/capability-truth.test.mjs tests/phase9/foundation/preflight.test.mjs`
-- C++/WASM 差分・パリティ: `npm run performance:test`
-- 配線・レジリエンス・RTTI・Wave/Full-Review ゲート: `npm run wiring:test` / `npm run resilience:test` / `npm run rtti:test` / `npm run wave1:test`〜`npm run wave5:test` / `npm run full-review:test`
+- C++/WASM 差分・パフォーマンス: `npm run performance:test`
+- モジュール境界・リント・フェーズ6: `npm run lint` / `npm run module-boundaries:test` / `npm run phase6:test`
 - Userscript / 認証: `npm run userscript:test` / `npm run auth:test`

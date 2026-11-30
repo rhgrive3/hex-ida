@@ -12,9 +12,9 @@
    - 未解決のシンボル名や型を捏造せず、不確定な事実には `partial` / `unknown` を明示する。
 3. **C++ / iOS (ARM64e / ObjC / Swift 5) メタデータ投影**
    - stripped C++ RTTI / non-virtual vtable 参照 / クラス・フィールド集約、stripped ObjC メソッド / Swift 5 メタデータ、Virtual Tree（`__FILE__` モジュール・Security ロール含む）・Semantic Namer・CFG 関数終端証明（`function-end-proof.js`）、および TIL・HEX-SIG 解決をバイナリ根拠のみで接続し、根拠のない事実生成を 0 に保つ。
-4. **C++20/WASM エンジンの 0-diff パリティと即時ロールバック**
-   - `wasm/hex_engine.wasm` は JS 実装との 0-diff パリティとネイティブ ASan/UBSan 0-UB を維持し、未対応経路は必ず `js/core/wasm-telemetry.js` に構造化理由コードを記録して JS へ安全にフォールバックする。
-   - `HEX_ENGINE=js` / `globalThis.HEX_ENGINE = 'js'` による即時ロールバックを常時保証する（[`../ROLLBACK.md`](../ROLLBACK.md)）。
+4. **C++20/WASM エンジンファーストとネイティブ品質**
+   - 重い解析・スキャン・照合・デコード・デコンパイル処理は `wasm/hex_engine.wasm`（C++20/WASM）を唯一の正規エンジンとして実装し、JS 側での重複再実装や `HEX_ENGINE=js` による JS フォールバック前提・0-diff パリティ制約は課さない。
+   - C++ 実装はネイティブ ASan/UBSan 0-UB を維持し、未対応命令や境界外条件は `partial` / `unknown` または構造化理由コードで明示的に fail-closed する。
 5. **Pinpoint / AI 統合の証拠規律**
    - Pinpoint スコアを確率として誤用せず、根拠付きの候補ランキングを維持する。
    - AI によるバイナリ変更・注釈操作は必ず承認ゲート（evidence-backed proposal → 承認トークン → `CapabilityExecutor`）を経由させ、根拠のない事実生成を禁止する。

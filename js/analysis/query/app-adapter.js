@@ -905,7 +905,13 @@ function imageDecompilerOptions(app, model, options = {}) {
   const explicitRelocations = options.relocations ?? model?.relocations ?? slice?.relocations ?? slice?.info?.relocations ?? platformSlice?.relocations ?? info?.relocations
     ?? storeValue(app, 'relocations') ?? image?.relocations ?? app?.backend?.relocations ?? app?.relocations ?? null;
   const parsedRelocations = explicitRelocations == null && fileBytes instanceof Uint8Array
-    ? parseElfRelativeRelocations(fileBytes)
+    ? (() => {
+        const cache = (imageDecompilerOptions.__elfRelocCache ||= new WeakMap());
+        if (cache.has(fileBytes)) return cache.get(fileBytes);
+        const parsed = parseElfRelativeRelocations(fileBytes);
+        cache.set(fileBytes, parsed);
+        return parsed;
+      })()
     : null;
   const relocations = explicitRelocations ?? (parsedRelocations?.length ? parsedRelocations : null);
   const readBytes = options.readBytes
@@ -1673,6 +1679,15 @@ export function createAppAnalysisQueryAdapter(app) {
     if(result?.value?.model&&supportsArm64SemanticAnalysis(architectureOf(app))){
       const entry=ensureCxxEvidenceProviderForApp(app);
       if(entry){
+        if(entry.__settled===undefined){
+          entry.__settled=false;
+          entry.buildPromise.then(()=>{entry.__settled=true;},()=>{entry.__settled=true;});
+        }
+        let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
+        const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
+        const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && typeof fnSymQuick === 'string' && fnSymQuick.startsWith('_Z'));
+        if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
         if(cxxMemberIndexForApp(app)!==entry.provider.memberIndex())throw new Error('C++ recovery binding changed');
@@ -2187,6 +2202,16 @@ export function createAppAnalysisQueryAdapter(app) {
         cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
       );
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
+      const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}`
+        : null;
+      const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
+      if (cacheKey && decCache?.has(cacheKey)) {
+        const cached = decCache.get(cacheKey);
+        decCache.delete(cacheKey);
+        decCache.set(cacheKey, cached);
+        return cached;
+      }
       const projection = decompile(result.value.model, {
         ...imageOptions,
         ...archOptions,
@@ -2204,7 +2229,12 @@ export function createAppAnalysisQueryAdapter(app) {
       if (cachedDecompiler && rebuildCacheMeta) {
         rebuiltDecompilerByCached.set(cachedDecompiler, { ...rebuildCacheMeta, projection });
       }
-      return publish(projection, result.status?.completeness, functionStatus);
+      const publishedResult = publish(projection, result.status?.completeness, functionStatus);
+      if (cacheKey && decCache) {
+        if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
+        decCache.set(cacheKey, publishedResult);
+      }
+      return publishedResult;
     },
 
     async translationUnit(_snapshot, ids, options = {}) {

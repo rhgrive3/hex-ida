@@ -14,7 +14,6 @@ const foreign = [
   'js/pinpoint-fields.js',
   'js/pinpoint-legacy.js',
   'js/pinpoint.js',
-  'reports/investigations/pinpoint-cxx-member-candidates/README.md',
   'scripts/validate-pinpoint-cxx-members.mjs',
   'tests/auth/build-policy.test.mjs',
   'tests/issue-4964-raw-binary-egress-classification.mjs',
@@ -57,7 +56,7 @@ test('real-game integration declares evaluation paths exactly and rejects unrela
   const integration = 'integration/jev-realgame-final';
   const actual = [...owned, ...CROSS_LANE_ROUTES[integration]];
   assert.ok(validateCrossLaneInventory(integration, actual).length > 0);
-  for (const path of ['js/decompiler/semantic-core.js','reports/investigations/jev-realgame-final/unreviewed.json','scripts/unreviewed.mjs']) {
+  for (const path of ['js/decompiler/semantic-core.js','reports/unrelated/unreviewed.json','scripts/unreviewed.mjs']) {
     assert.throws(() => validateCrossLaneInventory(integration,[...actual,path]), /unexpected foreign paths/);
   }
   assert.throws(() => validateCrossLaneInventory(`${integration}-extra`,actual),/no exact Phase 7/);

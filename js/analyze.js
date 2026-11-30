@@ -260,9 +260,18 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
   const pageOf = new Map();
   const stringRefCandidates = [];
 
+  const prefetched = new Map();
+  const PREFETCH_WINDOW = 4;
+  for (let pIdx = first; pIdx <= Math.min(last, first + PREFETCH_WINDOW - 1); pIdx++) {
+    prefetched.set(pIdx, backend.fetchChunk(region.id, pIdx, true, { signal }));
+  }
   for (let c = first; c <= last; c++) {
     throwIfAborted(signal);
-    const entry = await awaitAbortable(backend.fetchChunk(region.id, c, true, { signal }), signal);
+    const nextPrefetch = c + PREFETCH_WINDOW;
+    if (nextPrefetch <= last) prefetched.set(nextPrefetch, backend.fetchChunk(region.id, nextPrefetch, true, { signal }));
+    const req = prefetched.get(c) ?? backend.fetchChunk(region.id, c, true, { signal });
+    prefetched.delete(c);
+    const entry = await awaitAbortable(req, signal);
     throwIfAborted(signal);
     const base = c * CHUNK_ROWS;
     const from = Math.max(startRow, base);

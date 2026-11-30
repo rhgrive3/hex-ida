@@ -583,19 +583,28 @@ export class SymbolIndex {
    * 別領域・非実行域・0x40000 超の彼方は境界とみなさない）。無ければ null。
    * extent の主張ではなく解析窓の境界だけの話。
    */
-  _containmentBound(index) {
+  _containmentBound(index, { allowRegionEnd = true } = {}) {
     if (index < 0 || index >= this.funcs.length) return null;
     const start = this.funcs[index];
     const end = this._functionEnd(index);
     if (end != null) return end;
-    if (index + 1 >= this.funcs.length) return null;
-    const next = this.funcs[index + 1];
-    if (next <= start || next - start > 0x40000n) return null;
-    if (this.functionRegions.length) {
-      const region = this._functionRegion(start);
-      if (!region || this._functionRegion(next) !== region) return null;
+    const region = this.functionRegions.length ? this._functionRegion(start) : null;
+    const next = index + 1 < this.funcs.length ? this.funcs[index + 1] : null;
+    if (next != null) {
+      if (this.functionRegions.length) {
+        if (!region) return null;
+        if (this._functionRegion(next) === region) {
+          return (next > start && next - start <= 0x40000n) ? next : null;
+        }
+      } else {
+        return (next > start && next - start <= 0x40000n) ? next : null;
+      }
     }
-    return next;
+    if (allowRegionEnd && region && region.end > start) {
+      const cap = start + 0x40000n;
+      return region.end < cap ? region.end : cap;
+    }
+    return null;
   }
 
   /**
@@ -663,7 +672,7 @@ export class SymbolIndex {
     if (i < 0) return null;
     const start = this.funcs[i];
     if (start === addr) return start;
-    const bound = this._containmentBound(i);
+    const bound = this._containmentBound(i, { allowRegionEnd: false });
     if (bound == null || addr >= bound) return null;
     if (this.functionRegions.length
       && this._functionRegion(addr) !== this._functionRegion(start)) return null;
@@ -684,6 +693,17 @@ export class SymbolIndex {
       if (!startRegion || !addrRegion || startRegion !== addrRegion) return null;
     }
     return { start, end, index: i };
+  }
+
+  /** region 内の関数数を O(log N) で返す。region が null/undefined なら全関数数。 */
+  functionCountIn(region) {
+    if (!region) return this.funcs.length;
+    if (region.vmAddr == null || region.size == null) return 0;
+    const lo = BigInt(region.vmAddr);
+    const size = BigInt(region.size);
+    if (size <= 0n) return 0;
+    const hi = lo + size;
+    return this._lowerBoundFuncs(hi) - this._lowerBoundFuncs(lo);
   }
 
   /** 関数の一覧を作る。名前があれば付ける。region で範囲を絞る。 */
