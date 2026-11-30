@@ -31,7 +31,7 @@ Use the following order when documents disagree:
 9. **Graded capability rather than boolean support**: Maturity levels (`A0–A7`, `F0–F6`, `M0–M6`) are cumulative; no target skips an incomplete prerequisite.
 10. **Demand-driven, cancellable, and budgeted execution**: Heavy analysis, decompilation, and scanning honor cancellation signals and resource budgets to keep browser and iPad Safari responsive.
 11. **Separation of user/project facts from derived artifacts**: `.hexproj` exchange data (`js/project/`) stays distinct from rebuildable caches and derived artifacts (`js/cache/`).
-12. **Performance work must not trade correctness for confidence**: C++/WASM acceleration (`wasm/hex_engine.wasm`) must maintain 0-diff parity with JS or fail closed with structured fallback telemetry (`js/core/wasm-telemetry.js`).
+12. **Performance work must not trade correctness for confidence**: C++/WASM (`wasm/hex_engine.wasm`) is the primary compute engine for heavy binary scanning, decoding, signature matching, and decompilation; JS parity fallbacks are not required, and unsupported paths fail closed with explicit `unknown` / `partial` status.
 
 ## 3. System architecture overview
 
@@ -69,7 +69,7 @@ Exact support truth always comes from `js/platform/capability-maturity.js` and a
 1. **Semantic IR v2 is the production default**: `js/ir-core.js` is a compatibility facade; the legacy ARM64/AAPCS64 implementation remains only as an explicit compatibility/oracle path (`js/architecture/compat/ir-core-arm64-aapcs64-v1.js`).
 2. **Multi-architecture vertical coverage**: `arm64`, `arm64e`, `x86_64`, and `riscv64` (RV64IMC/LP64) all reach implemented depth **A6** through the shared Semantic IR / CFG / SSA / Decompiler pipeline. Because full-ISA exact `MachineEffects` coverage is still partial, cumulative maturity in the base matrix remains **A1** (with evidence-gated Stage 2 promotion modeled in `js/platform/stage2-capability-maturity.js`).
 3. **Multi-format & Managed coverage**: Native loaders cover Mach-O (F2 cumulative / F5 implemented), ELF (F2 / F4), and PE/PE32+ (F2 / F4). Managed frontends (`wasm`, `dex`, `cil`, `jvm`) reach **M5** (detect, metadata, VMEffects, CFG/SSA, types/interprocedural, decompiler), with M6 runtime debugging deferred.
-4. **Unified C++20/WASM acceleration**: `wasm/hex_engine.wasm` accelerates identity hashing, binary/string/byte/SHA-256 scanning, multi-arch decoding, CFG/loops, ARM64 & x86_64 decompilation, TIL, HEX-SIG, 4-ABI demangling (Itanium/Rust/Swift5/MSVC), and `MiniArm64Emu` (including SIMD&FP and ARM64e PAC), with instant JS rollback via `HEX_ENGINE=js`.
+4. **Unified C++20/WASM primary engine**: `wasm/hex_engine.wasm` executes identity hashing, binary/string/byte/SHA-256 scanning, multi-arch decoding, CFG/loops, ARM64 & x86_64 decompilation, TIL, HEX-SIG, 4-ABI demangling (Itanium/Rust/Swift5/MSVC), and `MiniArm64Emu` (including SIMD&FP and ARM64e PAC) directly in native-speed WASM.
 5. **UI & Plugin contracts**: The canonical default route is **Code** (`/code`), paired with IDA-style Clean View (per-line notes & real string literals), i18n GraphView, Omnibox exact jump, cancellable decompile, Class Tree / Virtual Tree, library folding, investigation report, I/O probe table, view sync, entry paths, mission guide, and V6 Workbench wiring. Plugin contribution categories are defined in `js/platform/plugin-api.js`.
 
 ## 5. Maintenance rule

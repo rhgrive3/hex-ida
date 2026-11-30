@@ -7,7 +7,7 @@
 - **成果物**: `wasm/hex_engine.wasm`（1,247,993 bytes）および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
 - **ビルド構成**: Freestanding C++20（64 ユニット [本体 61 + デマングラ 3]・221 エクスポート [1 memory + 220 functions]・0 外部インポート・初期線形メモリ 9.0625 MiB [145 pages]・Emscripten 不使用）
 - **ABI バージョン**: `0x00010000`（[`ABI.md`](ABI.md)）
-- **ロールバック**: `HEX_ENGINE=js` / `globalThis.HEX_ENGINE = 'js'` / `{ _engine: 'js' }` で即時 JS フォールバック可能（[`ROLLBACK.md`](ROLLBACK.md)）
+- **実行方針**: C++20/WASM エンジン（`wasm/hex_engine.wasm`）を唯一のプライマリ実行エンジンとし、JS フォールバック・0-diff パリティ制約を廃止
 
 ## 2. アーキテクチャ・フォーマット・マネージド対応状況
 

@@ -31,4 +31,4 @@ Hex-IDA は、ブラウザおよび iPad Safari 上でネイティブ解析ツ�
 1. **Exact MachineEffects 網羅率の継続拡大**: ARM64 / ARM64e / x86_64 / RISC-V64 における未対応命令・拡張命令（RISC-V A/F/D/V 等）の正確なセマンティックカバレッジ拡充（`docs/SUPPORT_MATRIX.md` と同期）。
 2. **デコンパイラ可読性と Clean View の深化**: ObjC / Swift 5 ARC 畳み込み・callee-saved 畳み込み・型伝播精度のさらなる向上（completeness と provenance を犠牲にしない範囲）。
 3. **iOS / Safari 制約下での低メモリ・高応答性維持**: 初期線形メモリ（現在 9.0625 MiB [145 pages]）とピークヒープの抑制、キャンセル可能な解析パイプラインの徹底。
-4. **ネイティブ ASan/UBSan と JS/WASM 差分テストの継続**: すべての C++ 変更に対しネイティブ ASan/UBSan テストおよび Node 差分テストで 0-diff・0-UB を維持する。
+4. **ネイティブ ASan/UBSan と単体・回帰テストの継続**: すべての C++20/WASM 変更に対しネイティブ ASan/UBSan テストで 0-UB を維持し、JS 側への重複実装や 0-diff パリティ制約は求めない。

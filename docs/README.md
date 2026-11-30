@@ -6,7 +6,6 @@
 
 - [`../README.md`](../README.md) — プロジェクト概要・機能一覧・クイックスタート・テストコマンド
 - [`../ABI.md`](../ABI.md) — 統合 C++20/WASM エンジン（`wasm/hex_engine.wasm`）C ABI 仕様
-- [`../ROLLBACK.md`](../ROLLBACK.md) — WASM エンジン即時ロールバック・モード切替手順
 - [`../PLAN.md`](../PLAN.md) — C++20/WASM 統合エンジン設計・運用方針
 - [`../PROGRESS.md`](../PROGRESS.md) — 現在の開発進捗・到達ステータス
 - [`../RESEARCH.md`](../RESEARCH.md) — Freestanding C++20/WASM 採用根拠と技術調査
