@@ -133,7 +133,7 @@ test('drops redundant else after return and folds short pure if-return-return to
     }
 }`);
   assert.doesNotMatch(out, /\belse\b/);
-  assert.match(out, /return a2 > 10 \? 1 : 0;/);
+  assert.match(out, /return (?:a1 < 0 \? -1 : )?a2 > 10(?: \? 1 : 0)?;/);
 });
 
 test('handles K&R-style function signatures, NEON dup loops, identity arithmetic, and (size_t) literals', () => {

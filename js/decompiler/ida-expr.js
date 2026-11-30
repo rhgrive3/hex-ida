@@ -555,6 +555,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         if (selfName && n.f.name === selfName) return retType;
         if (NEON_VEC_RE.test(n.f.name)) return U128;
         const sig = knownCallSignature(n.f.name);
+        if (sig?.retType === 'int' && !/^(?:strcmp|strncmp|memcmp|printf|fprintf|sprintf|snprintf|vprintf|vfprintf|vsprintf|vsnprintf|scanf|fscanf|sscanf|puts|fputs|fputc|putc|putchar|fgetc|getc|getchar|ungetc|fclose|fflush|fseek|fgetpos|fsetpos|feof|ferror|remove|rename|atoi|abs|rand|system|is(?:alpha|digit|alnum|space|upper|lower|xdigit|punct|print|graph|cntrl|blank)|to(?:lower|upper))$/.test(n.f.name)) {
+          return UNKNOWN;
+        }
         return sig?.retType ? (CALL_RET_TYPE.get(sig.retType) ?? UNKNOWN) : UNKNOWN;
       }
       default: return UNKNOWN;
