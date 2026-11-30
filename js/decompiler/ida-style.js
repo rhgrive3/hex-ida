@@ -2071,17 +2071,34 @@ function eliminateDeadAndNops(rs, { stripVoid = false } = {}) {
       let j = i + 1;
       const dead = [];
       let hasJumpTarget = false;
+      let depth = 0;
+      let lastBalancedLen = 0;
       while (j < rs.length) {
         const n = rs[j];
         if (n.removed || n.blank) { j++; continue; }
-        if (n.indent < r.indent) break;
-        if (n.indent === r.indent && (/^\}/.test(n.code) || LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code))) break;
+        if (depth === 0) {
+          if (n.indent < r.indent) break;
+          if (n.indent === r.indent && (/^\}/.test(n.code) || LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code))) break;
+        }
         if (LABEL_RE.test(n.code) || /^(?:case\b|default\s*:)/.test(n.code)) { hasJumpTarget = true; break; }
+        let d = depth;
+        let dippedBelowZero = false;
+        for (let k = 0; k < n.code.length; k++) {
+          const ch = n.code.charCodeAt(k);
+          if (ch === 123) d++;
+          else if (ch === 125) {
+            d--;
+            if (d < 0) { dippedBelowZero = true; break; }
+          }
+        }
+        if (dippedBelowZero) break;
+        depth = d;
         dead.push(n);
+        if (depth === 0) lastBalancedLen = dead.length;
         j++;
       }
-      if (dead.length && !hasJumpTarget) {
-        for (const d of dead) d.removed = true;
+      if (lastBalancedLen > 0 && !hasJumpTarget) {
+        for (let k = 0; k < lastBalancedLen; k++) dead[k].removed = true;
         changed = true;
       }
     }
