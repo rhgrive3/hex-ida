@@ -1,0 +1,96 @@
+name: Bainary-Test 10-Way Parallel Semantic Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: Total random functions to audit across 10 shards
+        required: false
+        default: '500'
+      seed:
+        description: PRNG seed (number or 'random')
+        required: false
+        default: '20261130'
+      strict:
+        description: Fail job if any invariant finding is detected
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bainary-test-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Restore or download bainary-test fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/bainary-test
+          gh release download fixtures-bainary-test --repo "${{ github.repository }}" -D /tmp/bainary-test --clobber
+          ls -lh /tmp/bainary-test/bainary-test
+      - name: Run semantic audit shard ${{ matrix.shard }}/10
+        run: |
+          STRICT_FLAG=""
+          if [ "${{ inputs.strict }}" = "true" ]; then STRICT_FLAG="--strict"; fi
+          node scripts/bainary-test-audit.mjs \
+            --binary=/tmp/bainary-test/bainary-test \
+            --count="${{ inputs.count || '500' }}" \
+            --seed="${{ inputs.seed || '20261130' }}" \
+            --shard="${{ matrix.shard }}/10" \
+            --json-out="$RUNNER_TEMP/audit/shard-${{ matrix.shard }}.json" \
+            $STRICT_FLAG
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bainary-test-audit-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/audit/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  audit-summary:
+    needs: [audit-shard]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: bainary-test-audit-shard-*
+          path: ${{ runner.temp }}/audit-merged
+          merge-multiple: true
+      - name: Merge 10-shard audit results
+        run: |
+          STRICT_FLAG=""
+          if [ "${{ inputs.strict }}" = "true" ]; then STRICT_FLAG="--strict"; fi
+          node scripts/bainary-test-audit.mjs \
+            --merge="$RUNNER_TEMP/audit-merged" \
+            --summary-md="$RUNNER_TEMP/summary.md" \
+            --json-out="$RUNNER_TEMP/summary.json" \
+            $STRICT_FLAG
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bainary-test-audit-summary
+          path: |
+            ${{ runner.temp }}/summary.md
+            ${{ runner.temp }}/summary.json
+          retention-days: 14
