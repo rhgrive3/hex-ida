@@ -245,24 +245,6 @@ static bool decode_bitmask_imm(uint32_t N, uint32_t imms, uint32_t immr, bool is
 }
 
 
-// ARM64 VFPExpandImm(imm8) -> double (sign:1, exp:11, frac:52)
-static double decode_fmov_imm8(uint32_t imm8) {
-  const uint64_t sign = static_cast<uint64_t>((imm8 >> 7u) & 1u);
-  const uint64_t b6 = static_cast<uint64_t>((imm8 >> 6u) & 1u);
-  const uint64_t b54 = static_cast<uint64_t>((imm8 >> 4u) & 3u);
-  const uint64_t frac4 = static_cast<uint64_t>(imm8 & 0xFu);
-  const uint64_t exp = ((b6 ^ 1ULL) << 10u) | (b6 ? 0x3FCULL : 0x000ULL) | b54;
-  // Reconstruct without memcpy/std::bit_cast using exact power-of-2 math:
-  // value = (-1)^sign * (1 + frac4/16) * 2^(exp - 1023)
-  const int32_t e = static_cast<int32_t>(exp) - 1023;
-  double val = 1.0 + static_cast<double>(frac4) / 16.0;
-  if (e > 0) {
-    for (int32_t k = 0; k < e; ++k) val *= 2.0;
-  } else if (e < 0) {
-    for (int32_t k = 0; k < -e; ++k) val *= 0.5;
-  }
-  return sign ? -val : val;
-}
 
 struct TextBuf {
   char* data;
@@ -339,16 +321,37 @@ struct TextBuf {
       put_char('-');
       v = -v;
     }
-    const uint64_t scaled = static_cast<uint64_t>(v * 1000000.0 + 0.5);
-    put_u64_dec(scaled / 1000000ULL);
+    const uint64_t scaled = static_cast<uint64_t>(v * 10000000.0 + 0.5);
+    put_u64_dec(scaled / 10000000ULL);
     put_char('.');
-    uint64_t frac = scaled % 1000000ULL;
-    char digits[6];
-    for (int i = 5; i >= 0; --i) {
+    uint64_t frac = scaled % 10000000ULL;
+    char digits[7];
+    for (int i = 6; i >= 0; --i) {
       digits[i] = static_cast<char>('0' + (frac % 10ULL));
       frac /= 10ULL;
     }
-    int last = 5;
+    int last = 6;
+    while (last > 0 && digits[last] == '0') --last;
+    for (int i = 0; i <= last; ++i) put_char(digits[i]);
+  }
+
+  // Exact integer formatting of ARM64 VFPExpandImm(imm8) for all 256 encodings (0 rounding error).
+  void put_fmov_imm8(uint32_t imm8) {
+    if (((imm8 >> 7u) & 1u) != 0u) put_char('-');
+    const uint32_t b6 = (imm8 >> 6u) & 1u;
+    const uint32_t b54 = (imm8 >> 4u) & 3u;
+    const uint32_t frac4 = imm8 & 0xFu;
+    const uint32_t shift = (b6 == 0u) ? (4u + b54) : b54;  // e + 3 in [0, 7]
+    const uint64_t num = static_cast<uint64_t>(16u + frac4) << shift;
+    put_u64_dec(num >> 7u);
+    put_char('.');
+    uint64_t frac = (num & 127ULL) * 78125ULL;
+    char digits[7];
+    for (int i = 6; i >= 0; --i) {
+      digits[i] = static_cast<char>('0' + (frac % 10ULL));
+      frac /= 10ULL;
+    }
+    int last = 6;
     while (last > 0 && digits[last] == '0') --last;
     for (int i = 0; i <= last; ++i) put_char(digits[i]);
   }
@@ -529,6 +532,7 @@ struct AnalysisCtx {
   const JumpTableInfo* jts;
   uint32_t jt_count;
   const uint8_t* call_argc;
+  const uint8_t* call_ret_dead;
   const SpPromoState* sp_promo;
   uint32_t cur_insn_idx;
   uint64_t adrp_page[31];
@@ -1842,7 +1846,7 @@ static void process_insn(
       const bool fp_w = (ctx.fp_written & 1u) != 0u && (ctx.fp_used & 1u) != 0u && (((ctx.fp_single_mask | ctx.fp_double_mask) & 1u) != 0u);
       const bool gpr_w = (ctx.gpr_written & 1u) != 0u && (ctx.gpr_used & 1u) != 0u;
       bool voted_gpr = false;
-      if (fp_w && !ctx.d0_compared && (!gpr_w || ctx.x0_read_since_write || (ctx.last_ret_is_fp && !ctx.d0_read_since_write))) {
+      if (fp_w && !ctx.d0_compared && (!gpr_w || (!ctx.d0_read_since_write && (ctx.x0_read_since_write || ctx.last_ret_is_fp)))) {
         ctx.ret_fp_count += 3u;
       } else if (fp_w && ctx.d0_compared && gpr_w && !ctx.x0_read_since_write) {
         ctx.ret_gpr_count += 3u;
@@ -1853,7 +1857,11 @@ static void process_insn(
       } else if (gpr_w && !ctx.x0_read_since_write && (!fp_w || ctx.d0_read_since_write || !ctx.last_ret_is_fp)) {
         ctx.ret_gpr_count += 2u;
         voted_gpr = true;
-      } else if (ctx.last_ret_is_fp && fp_w && !ctx.d0_compared) {
+      } else if (gpr_w && fp_w && ctx.d0_read_since_write && !ctx.d0_compared) {
+        // x0 was defined and survives to ret, while d0/s0 was consumed by another op after its last def.
+        ctx.ret_gpr_count += 2u;
+        voted_gpr = true;
+      } else if (ctx.last_ret_is_fp && fp_w && !ctx.d0_compared && !ctx.d0_read_since_write) {
         ctx.ret_fp_count += 1u;
       } else if (gpr_w) {
         ctx.ret_gpr_count += 1u;
@@ -1974,7 +1982,8 @@ static void process_insn(
         tb->put_str(");\n");
       } else {
         g_general_loss_flags |= kLossUnknownCallArgs;
-        tb->put_str("    x0 = sub_");
+        const bool omit_ret_assign = (ctx.call_ret_dead && ctx.call_ret_dead[ctx.cur_insn_idx] != 0u);
+        tb->put_str(omit_ret_assign ? "    sub_" : "    x0 = sub_");
         tb->put_u64_hex(target, true);
         tb->put_str("(/* arguments unknown */);\n");
       }
@@ -3479,22 +3488,24 @@ static void process_insn(
   // FMOV (immediate): sf=0, 00 11110 ftype(2) 1 imm8(8) 100 00000 Rd(5)
   if ((w & 0xFF201FE0u) == 0x1E201000u) {
     const uint32_t ftype = (w >> 22u) & 3u;
-    const uint32_t imm8 = (w >> 13u) & 0xFFu;
-    const uint32_t rd = w & 31u;
-    if (!emit) {
-      ctx.mark_fp_write(rd);
-      if (ftype == 0u) ctx.fp_single_mask |= (1u << rd);
-      else if (ftype == 1u) ctx.fp_double_mask |= (1u << rd);
-    } else if (tb) {
-      rec();
-      tb->put_str("    ");
-      tb->put_reg_d(rd);
-      tb->put_str(" = ");
-      tb->put_fmov_imm(decode_fmov_imm8(imm8));
-      tb->put_str(";\n");
-      emit_sync_d_to_q(tb, ctx, rd, ftype == 1u);
+    if (ftype != 2u) {
+      const uint32_t imm8 = (w >> 13u) & 0xFFu;
+      const uint32_t rd = w & 31u;
+      if (!emit) {
+        ctx.mark_fp_write(rd);
+        if (ftype == 0u || ftype == 3u) ctx.fp_single_mask |= (1u << rd);
+        else if (ftype == 1u) ctx.fp_double_mask |= (1u << rd);
+      } else if (tb) {
+        rec();
+        tb->put_str("    ");
+        tb->put_reg_d(rd);
+        tb->put_str(" = ");
+        tb->put_fmov_imm8(imm8);
+        tb->put_str(";\n");
+        emit_sync_d_to_q(tb, ctx, rd, ftype == 1u);
+      }
+      return;
     }
-    return;
   }
 
   // FP Data-Processing (1-source): FMOV / FABS / FNEG / FSQRT / FCVT / FRINT*
@@ -11122,16 +11133,28 @@ HexStatus try_emit_arm64_general(
   __builtin_memset(xblk_cons_cond, 0xFF, word_count);
   __builtin_memset(xblk_cons_id, 0, word_count * sizeof(uint16_t));
   uint32_t cc_snap_count = 0u;
+  uint32_t cfg_num_blks = 0u;
+  uint32_t* cfg_b_use_g = nullptr;
+  uint32_t* cfg_b_def_g = nullptr;
+  uint32_t* cfg_b_use_f = nullptr;
+  uint32_t* cfg_b_def_f = nullptr;
+  int32_t* cfg_b_s0 = nullptr;
+  int32_t* cfg_b_s1 = nullptr;
+  AnalysisCtx* cfg_bctx_ptr = nullptr;
   {
     uint32_t num_blks = 0u;
     {
       for (uint32_t i = 0u; i < word_count; ++i) {
         if (i == 0u || is_label[i] != 0u) ++num_blks;
         blk_id[i] = num_blks - 1u;
-        // Start a new block after any branch or ret if another insn follows.
+        // Start a new block after any branch, ret, or trap if another insn follows.
         const uint32_t wi = words[i];
+        const bool is_trap_insn = ((wi & 0xFFE0001Fu) == 0xD4200000u) ||
+                                  ((wi & 0xFFE0001Fu) == 0xD4400000u) ||
+                                  (((wi & 0xFFFF0000u) == 0x00000000u) && wi != 0u);
         if (i + 1u < word_count && is_label[i + 1u] == 0u &&
-            ((wi & 0xFFFFFC1Fu) == 0xD65F0000u || wi == 0xD65F0BFFu || wi == 0xD65F0FFFu ||
+            (is_trap_insn ||
+             (wi & 0xFFFFFC1Fu) == 0xD65F0000u || wi == 0xD65F0BFFu || wi == 0xD65F0FFFu ||
              (wi & 0xFC000000u) == 0x14000000u ||
              (wi & 0xFFFFFC1Fu) == 0xD61F0000u || ((wi & 0xFFFFF800u) == 0xD71F0800u || (wi & 0xFFFFF81Fu) == 0xD61F081Fu) ||
              (wi & 0x7E000000u) == 0x34000000u ||
@@ -11139,6 +11162,7 @@ HexStatus try_emit_arm64_general(
           is_label[i + 1u] = 2u;  // internal CFG split marker (not emitted as C label)
         }
       }
+      cfg_num_blks = num_blks;
       uint32_t* b_use_g = work_arena.alloc<uint32_t>(num_blks);
       uint32_t* b_def_g = work_arena.alloc<uint32_t>(num_blks);
       uint32_t* b_def_nc_g = work_arena.alloc<uint32_t>(num_blks);
@@ -11152,6 +11176,13 @@ HexStatus try_emit_arm64_general(
       int32_t* b_s0 = work_arena.alloc<int32_t>(num_blks);
       int32_t* b_s1 = work_arena.alloc<int32_t>(num_blks);
       AnalysisCtx* bctx_ptr = work_arena.alloc<AnalysisCtx>(1u);
+      cfg_b_use_g = b_use_g;
+      cfg_b_def_g = b_def_g;
+      cfg_b_use_f = b_use_f;
+      cfg_b_def_f = b_def_f;
+      cfg_b_s0 = b_s0;
+      cfg_b_s1 = b_s1;
+      cfg_bctx_ptr = bctx_ptr;
       if (b_use_g && b_def_g && b_def_nc_g && b_use_f && b_def_f && b_in_g && b_in_f &&
           b_use_nzcv && b_def_nzcv && b_in_nzcv && b_s0 && b_s1 && bctx_ptr) {
         for (uint32_t b = 0u; b < num_blks; ++b) {
@@ -11201,9 +11232,13 @@ HexStatus try_emit_arm64_general(
           b_def_f[b] = bctx.fp_written & 0xFFu;
           const uint32_t lw = words[last_i];
           const uint64_t lpc = base_addr + static_cast<uint64_t>(last_i) * 4ULL;
-          if ((lw & 0xFFFFFC1Fu) == 0xD65F0000u || lw == 0xD65F0BFFu || lw == 0xD65F0FFFu ||
+          const bool lw_is_trap = ((lw & 0xFFE0001Fu) == 0xD4200000u) ||
+                                  ((lw & 0xFFE0001Fu) == 0xD4400000u) ||
+                                  (((lw & 0xFFFF0000u) == 0x00000000u) && lw != 0u);
+          if (lw_is_trap ||
+              (lw & 0xFFFFFC1Fu) == 0xD65F0000u || lw == 0xD65F0BFFu || lw == 0xD65F0FFFu ||
               (lw & 0xFFFFFC1Fu) == 0xD61F0000u || (lw & 0xFFFFF81Fu) == 0xD61F081Fu || (lw & 0xFFFFF800u) == 0xD71F0800u) {
-            // RET / RETAA / RETAB / BR / BRAA / BRAB: no internal successors
+            // TRAP / RET / RETAA / RETAB / BR / BRAA / BRAB: no internal successors
           } else if ((lw & 0xFC000000u) == 0x14000000u) {
             const uint64_t tgt = lpc + static_cast<uint64_t>(sign_extend(lw & 0x03FFFFFFu, 26u) * 4LL);
             uint32_t tidx = 0u;
@@ -11271,6 +11306,27 @@ HexStatus try_emit_arm64_general(
               }
               if (b_s1[b] >= 0 && (b_reach_def[b_s1[b]] | cur_d) != b_reach_def[b_s1[b]]) {
                 b_reach_def[b_s1[b]] |= cur_d; ch2 = true;
+              }
+              for (uint32_t j = 0u; j < jt_count; ++j) {
+                if (!jts[j].resolved || blk_id[jts[j].br_idx] != b) continue;
+                for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+                  uint32_t tidx = 0u;
+                  if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) {
+                    const uint32_t tb_id = blk_id[tidx];
+                    if ((b_reach_def[tb_id] | cur_d) != b_reach_def[tb_id]) {
+                      b_reach_def[tb_id] |= cur_d; ch2 = true;
+                    }
+                  }
+                }
+                if (jts[j].has_default_target) {
+                  uint32_t didx = 0u;
+                  if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) {
+                    const uint32_t db_id = blk_id[didx];
+                    if ((b_reach_def[db_id] | cur_d) != b_reach_def[db_id]) {
+                      b_reach_def[db_id] |= cur_d; ch2 = true;
+                    }
+                  }
+                }
               }
             }
             if (!ch2) break;
@@ -11617,6 +11673,156 @@ HexStatus try_emit_arm64_general(
     if (ctx.ret_int32_count > 0u && ctx.ret_int64_count == 0u) {
       ctx.returns_int32 = true;
       ctx.uses_int32 = true;
+    }
+  }
+  // Dead call-result liveness for external BL: omit `x0 = ` when neither x0 nor d0 is live after BL
+  // (avoids invalid C assignments to void-returning functions such as regfree/qsort/free).
+  if (ctx.callee_count > 0u && cfg_num_blks > 0u && cfg_b_use_g && cfg_b_def_g &&
+      cfg_b_use_f && cfg_b_def_f && cfg_b_s0 && cfg_b_s1 && cfg_bctx_ptr) {
+    uint8_t* call_ret_dead = work_arena.alloc<uint8_t>(word_count);
+    uint8_t* r_in_g = work_arena.alloc<uint8_t>(cfg_num_blks);
+    uint8_t* r_in_f = work_arena.alloc<uint8_t>(cfg_num_blks);
+    uint8_t* r_end_g = work_arena.alloc<uint8_t>(cfg_num_blks);
+    uint8_t* r_end_f = work_arena.alloc<uint8_t>(cfg_num_blks);
+    if (call_ret_dead && r_in_g && r_in_f && r_end_g && r_end_f) {
+      __builtin_memset(call_ret_dead, 0, word_count);
+      __builtin_memset(r_in_g, 0, cfg_num_blks);
+      __builtin_memset(r_in_f, 0, cfg_num_blks);
+      __builtin_memset(r_end_g, 0, cfg_num_blks);
+      __builtin_memset(r_end_f, 0, cfg_num_blks);
+      const bool ret_uses_x0 = ctx.returns_value && !ctx.returns_double && !ctx.returns_float;
+      const bool ret_uses_d0 = ctx.returns_double || ctx.returns_float;
+      // Record terminator uses of x0/d0 per block (RET uses return reg; external tail-call B may use both).
+      for (uint32_t i = 0u; i < word_count; ++i) {
+        if (i + 1u < word_count && blk_id[i + 1u] == blk_id[i]) continue;
+        const uint32_t b = blk_id[i];
+        const uint32_t lw = words[i];
+        const uint64_t lpc = base_addr + static_cast<uint64_t>(i) * 4ULL;
+        if ((lw & 0xFFFFFC1Fu) == 0xD65F0000u || lw == 0xD65F0BFFu || lw == 0xD65F0FFFu) {
+          if (ret_uses_x0) r_end_g[b] = 1u;
+          if (ret_uses_d0) r_end_f[b] = 1u;
+        } else if ((lw & 0xFC000000u) == 0x14000000u) {
+          const uint64_t tgt = lpc + static_cast<uint64_t>(sign_extend(lw & 0x03FFFFFFu, 26u) * 4LL);
+          uint32_t tidx = 0u;
+          if (!is_internal_target(tgt, base_addr, word_count, &tidx)) {
+            r_end_g[b] = 1u;
+            r_end_f[b] = 1u;
+          }
+        } else if ((lw & 0xFFFFFC1Fu) == 0xD61F0000u || (lw & 0xFFFFF81Fu) == 0xD61F081Fu || (lw & 0xFFFFF800u) == 0xD71F0800u) {
+          const JumpTableInfo* jt = find_jump_table(ctx, i);
+          if (!jt || !jt->resolved || jt->is_func_table) {
+            r_end_g[b] = 1u;
+            r_end_f[b] = 1u;
+          }
+        }
+      }
+      for (uint32_t iter = 0u; iter < 64u; ++iter) {
+        bool ch = false;
+        for (int32_t b = static_cast<int32_t>(cfg_num_blks) - 1; b >= 0; --b) {
+          uint8_t og = r_end_g[b];
+          uint8_t of = r_end_f[b];
+          if (cfg_b_s0[b] >= 0) { og |= r_in_g[cfg_b_s0[b]]; of |= r_in_f[cfg_b_s0[b]]; }
+          if (cfg_b_s1[b] >= 0) { og |= r_in_g[cfg_b_s1[b]]; of |= r_in_f[cfg_b_s1[b]]; }
+          for (uint32_t j = 0u; j < jt_count; ++j) {
+            if (!jts[j].resolved || blk_id[jts[j].br_idx] != static_cast<uint32_t>(b)) continue;
+            for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+              uint32_t tidx = 0u;
+              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) {
+                og |= r_in_g[blk_id[tidx]];
+                of |= r_in_f[blk_id[tidx]];
+              }
+            }
+            if (jts[j].has_default_target) {
+              uint32_t didx = 0u;
+              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) {
+                og |= r_in_g[blk_id[didx]];
+                of |= r_in_f[blk_id[didx]];
+              }
+            }
+          }
+          const uint8_t ng = static_cast<uint8_t>(((cfg_b_use_g[b] & 1u) != 0u ? 1u : 0u) | (og & ((cfg_b_def_g[b] & 1u) != 0u ? 0u : 1u)));
+          const uint8_t nf = static_cast<uint8_t>(((cfg_b_use_f[b] & 1u) != 0u ? 1u : 0u) | (of & ((cfg_b_def_f[b] & 1u) != 0u ? 0u : 1u)));
+          if (ng != r_in_g[b] || nf != r_in_f[b]) {
+            r_in_g[b] = ng;
+            r_in_f[b] = nf;
+            ch = true;
+          }
+        }
+        if (!ch) break;
+      }
+      // Check liveness of x0 and d0 immediately after each external BL instruction.
+      for (uint32_t i = 0u; i < word_count; ++i) {
+        const uint32_t wi = words[i];
+        if ((wi & 0xFC000000u) != 0x94000000u) continue;
+        const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
+        const uint64_t tgt = pc + static_cast<uint64_t>(sign_extend(wi & 0x03FFFFFFu, 26u) * 4LL);
+        if (tgt == base_addr) continue;
+        const uint32_t b = blk_id[i];
+        __builtin_memset(cfg_bctx_ptr, 0, offsetof(AnalysisCtx, globals));
+        cfg_bctx_ptr->global_count = 0u;
+        cfg_bctx_ptr->callee_count = 0u;
+        AnalysisCtx& sctx = *cfg_bctx_ptr;
+        CmpState scmp{};
+        bool x0_live = false;
+        bool d0_live = false;
+        bool x0_killed = false;
+        bool d0_killed = false;
+        for (uint32_t k = i + 1u; k < word_count && blk_id[k] == b; ++k) {
+          const uint32_t wk = words[k];
+          const uint64_t kpc = base_addr + static_cast<uint64_t>(k) * 4ULL;
+          // Another call before kill may conservatively read x0/d0 as argument.
+          if ((wk & 0xFC000000u) == 0x94000000u || (wk & 0xFFFFFC1Fu) == 0xD63F0000u ||
+              (wk & 0xFFFFF81Fu) == 0xD63F081Fu || (wk & 0xFFFFF800u) == 0xD73F0800u) {
+            if (!x0_killed) x0_live = true;
+            if (!d0_killed) d0_live = true;
+            break;
+          }
+          process_insn(wk, kpc, base_addr, word_count, sctx, scmp, false, nullptr);
+          if (!x0_killed && (sctx.gpr_read_before_write & 1u) != 0u) x0_live = true;
+          if (!x0_killed && (sctx.gpr_written & 1u) != 0u) x0_killed = true;
+          if (!d0_killed && (sctx.fp_read_before_write & 1u) != 0u) d0_live = true;
+          if (!d0_killed && (sctx.fp_written & 1u) != 0u) d0_killed = true;
+          if ((x0_live || x0_killed) && (d0_live || d0_killed)) break;
+        }
+        if (!x0_live && !x0_killed) {
+          uint8_t og = r_end_g[b];
+          if (cfg_b_s0[b] >= 0) og |= r_in_g[cfg_b_s0[b]];
+          if (cfg_b_s1[b] >= 0) og |= r_in_g[cfg_b_s1[b]];
+          for (uint32_t j = 0u; j < jt_count; ++j) {
+            if (!jts[j].resolved || blk_id[jts[j].br_idx] != b) continue;
+            for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+              uint32_t tidx = 0u;
+              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) og |= r_in_g[blk_id[tidx]];
+            }
+            if (jts[j].has_default_target) {
+              uint32_t didx = 0u;
+              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) og |= r_in_g[blk_id[didx]];
+            }
+          }
+          if (og != 0u) x0_live = true;
+        }
+        if (!d0_live && !d0_killed) {
+          uint8_t of = r_end_f[b];
+          if (cfg_b_s0[b] >= 0) of |= r_in_f[cfg_b_s0[b]];
+          if (cfg_b_s1[b] >= 0) of |= r_in_f[cfg_b_s1[b]];
+          for (uint32_t j = 0u; j < jt_count; ++j) {
+            if (!jts[j].resolved || blk_id[jts[j].br_idx] != b) continue;
+            for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+              uint32_t tidx = 0u;
+              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) of |= r_in_f[blk_id[tidx]];
+            }
+            if (jts[j].has_default_target) {
+              uint32_t didx = 0u;
+              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) of |= r_in_f[blk_id[didx]];
+            }
+          }
+          if (of != 0u) d0_live = true;
+        }
+        if (!x0_live && !d0_live) {
+          call_ret_dead[i] = 1u;
+        }
+      }
+      ctx.call_ret_dead = call_ret_dead;
     }
   }
   const bool swift_name =

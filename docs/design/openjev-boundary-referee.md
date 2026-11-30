@@ -1,6 +1,10 @@
 # OpenJev Advisory & Boundary Referee Architecture
 
-Last updated: 2026-11-29
+Last updated: 2026-11-30
+
+> **Status: Inactive / Not Used (`現在使用停止中`)**
+>
+> OpenJev (`api.openjev.sh` / Jev advisory & recovery integration) is currently **not used** in production workflows. Hex runs solely on its deterministic local analysis pipeline (`Zero Impact When Unconfigured`), and retained Jev evaluation suites (`tests/jev-realgame-holdout.test.mjs`, `tests/jev-realgame-final.test.mjs`) serve strictly as historical evidence/boundary checks.
 
 ## Overview
 
