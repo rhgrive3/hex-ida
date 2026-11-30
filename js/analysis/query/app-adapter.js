@@ -1369,7 +1369,8 @@ export function createAppAnalysisQueryAdapter(app) {
         }
         let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
         const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
-        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (typeof fnSymQuick === 'string' && fnSymQuick.startsWith('_Z'));
+        const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && typeof fnSymQuick === 'string' && fnSymQuick.startsWith('_Z'));
         if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
