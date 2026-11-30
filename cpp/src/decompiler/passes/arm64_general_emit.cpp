@@ -11118,17 +11118,19 @@ HexStatus try_emit_arm64_general(
   uint8_t* fuse_snap_cond = work_arena.alloc<uint8_t>(word_count);
   uint16_t* fuse_snap_id = work_arena.alloc<uint16_t>(word_count);
   uint8_t* xblk_prod_cond = work_arena.alloc<uint8_t>(word_count);
+  uint8_t* xblk_prod_keep_nzcv = work_arena.alloc<uint8_t>(word_count);
   uint16_t* xblk_prod_id = work_arena.alloc<uint16_t>(word_count);
   uint8_t* xblk_cons_cond = work_arena.alloc<uint8_t>(word_count);
   uint16_t* xblk_cons_id = work_arena.alloc<uint16_t>(word_count);
   uint32_t* blk_id = work_arena.alloc<uint32_t>(word_count);
   if (!fuse_cmp_dist || !fuse_ccmp || !fuse_snap_cond || !fuse_snap_id ||
-      !xblk_prod_cond || !xblk_prod_id || !xblk_cons_cond || !xblk_cons_id || !blk_id) return HEX_ERR_OOM;
+      !xblk_prod_cond || !xblk_prod_keep_nzcv || !xblk_prod_id || !xblk_cons_cond || !xblk_cons_id || !blk_id) return HEX_ERR_OOM;
   __builtin_memset(fuse_cmp_dist, 0, word_count);
   __builtin_memset(fuse_ccmp, 0, word_count);
   __builtin_memset(fuse_snap_cond, 0xFF, word_count);
   __builtin_memset(fuse_snap_id, 0, word_count * sizeof(uint16_t));
   __builtin_memset(xblk_prod_cond, 0xFF, word_count);
+  __builtin_memset(xblk_prod_keep_nzcv, 0, word_count);
   __builtin_memset(xblk_prod_id, 0, word_count * sizeof(uint16_t));
   __builtin_memset(xblk_cons_cond, 0xFF, word_count);
   __builtin_memset(xblk_cons_id, 0, word_count * sizeof(uint16_t));
@@ -11640,6 +11642,25 @@ HexStatus try_emit_arm64_general(
               if (is_control_flow_or_call(wk)) break;
               if (!clobbered && clobbers_cmp(wk, pc_k, fcmp)) clobbered = true;
             }
+          }
+          // Preserve __hex_nzcv emission for A4 cross-block producers that were NOT intra-block fused
+          // yet still have live unfused NZCV readers in the same block or on a remaining live successor.
+          for (uint32_t idx = 0u; idx < word_count; ++idx) {
+            if (xblk_prod_cond[idx] == 0xFFu || fuse_cmp_dist[idx] != 0u) continue;
+            const uint32_t b = blk_id[idx];
+            bool keep = false;
+            bool killed_in_blk = false;
+            for (uint32_t j = idx + 1u; j < word_count && blk_id[j] == b; ++j) {
+              if (insn_reads_nzcv(words[j])) { keep = true; break; }
+              if (insn_writes_nzcv(words[j])) { killed_in_blk = true; break; }
+            }
+            if (!keep && !killed_in_blk) {
+              if ((b_s0[b] >= 0 && b_in_nzcv[b_s0[b]] != 0u) ||
+                  (b_s1[b] >= 0 && b_in_nzcv[b_s1[b]] != 0u)) {
+                keep = true;
+              }
+            }
+            if (keep) xblk_prod_keep_nzcv[idx] = 1u;
           }
         }
       }
@@ -12357,6 +12378,8 @@ HexStatus try_emit_arm64_general(
       }
     }
     if ((fuse_cmp_dist && fuse_cmp_dist[i] != 0u) || (xblk_prod_cond && xblk_prod_cond[i] != 0xFFu)) {
+      const bool keep_nzcv = (!fuse_cmp_dist || fuse_cmp_dist[i] == 0u) &&
+          xblk_prod_keep_nzcv && xblk_prod_keep_nzcv[i] != 0u;
       CmpState fcmp{};
       CmpState pre_cmp{};
       if (try_decode_fusable_cmp(words[i], &fcmp)) {
@@ -12389,41 +12412,47 @@ HexStatus try_emit_arm64_general(
           has_pending_cmp = true;
         }
         if (tb.overflow) return HEX_ERR_OOM;
-        continue;
-      }
-      bool addsub_zn_only = false;
-      if (try_decode_fusable_addsub(words[i], &fcmp, &addsub_zn_only, &pre_cmp)) {
-        ccmp_depth = 0u;
-        const uint32_t before_len = tb.len;
-        if (xblk_prod_cond && xblk_prod_cond[i] != 0xFFu) {
-          tb.record_line(pc);
-          tb.put_str("    __cc_");
-          tb.put_u64_dec(xblk_prod_id[i]);
-          tb.put_str(" = ");
-          emit_cond_expr(tb, xblk_prod_cond[i], pre_cmp);
-          tb.put_str(";\n");
-        }
-        if (fuse_cmp_dist && fuse_cmp_dist[i] != 0u) {
-          if (fuse_snap_cond[i] != 0xFFu) {
-            const uint32_t sc = static_cast<uint32_t>(fuse_snap_cond[i]);
-            const uint32_t sid = static_cast<uint32_t>(fuse_snap_id[i]);
+        if (!keep_nzcv) continue;
+      } else {
+        bool addsub_zn_only = false;
+        if (try_decode_fusable_addsub(words[i], &fcmp, &addsub_zn_only, &pre_cmp)) {
+          ccmp_depth = 0u;
+          const uint32_t before_len = tb.len;
+          if (xblk_prod_cond && xblk_prod_cond[i] != 0xFFu) {
             tb.record_line(pc);
             tb.put_str("    __cc_");
-            tb.put_u64_dec(sid);
+            tb.put_u64_dec(xblk_prod_id[i]);
             tb.put_str(" = ");
-            emit_cond_expr(tb, sc, pre_cmp);
+            emit_cond_expr(tb, xblk_prod_cond[i], pre_cmp);
             tb.put_str(";\n");
-            pending_cmp = make_snap_cmp(sid, sc);
-          } else {
-            pending_cmp = fcmp;
+            pending_label = false;
           }
-          pending_consumer = i + static_cast<uint32_t>(fuse_cmp_dist[i]);
-          has_pending_cmp = true;
+          if (fuse_cmp_dist && fuse_cmp_dist[i] != 0u) {
+            if (fuse_snap_cond[i] != 0xFFu) {
+              const uint32_t sc = static_cast<uint32_t>(fuse_snap_cond[i]);
+              const uint32_t sid = static_cast<uint32_t>(fuse_snap_id[i]);
+              tb.record_line(pc);
+              tb.put_str("    __cc_");
+              tb.put_u64_dec(sid);
+              tb.put_str(" = ");
+              emit_cond_expr(tb, sc, pre_cmp);
+              tb.put_str(";\n");
+              pending_label = false;
+              pending_cmp = make_snap_cmp(sid, sc);
+            } else {
+              pending_cmp = fcmp;
+            }
+            pending_consumer = i + static_cast<uint32_t>(fuse_cmp_dist[i]);
+            has_pending_cmp = true;
+          }
+          if (!keep_nzcv) {
+            emit_fused_addsub_clean(words[i], pc, ctx, tb);
+            if (tb.len > before_len) pending_label = false;
+            if (tb.overflow) return HEX_ERR_OOM;
+            continue;
+          }
+          if (tb.overflow) return HEX_ERR_OOM;
         }
-        emit_fused_addsub_clean(words[i], pc, ctx, tb);
-        if (tb.len > before_len) pending_label = false;
-        if (tb.overflow) return HEX_ERR_OOM;
-        continue;
       }
     }
     // Strict magic constant division recovery (32/64-bit signed/unsigned, with exact verification).

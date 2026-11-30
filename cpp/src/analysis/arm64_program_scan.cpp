@@ -101,7 +101,10 @@ inline uint8_t classify_memory_kind_inline(uint32_t w) {
     if (((w >> 12) & 0xfu) < 9u) return HEX_ARM64_KIND_ATOMIC;
   }
   if ((w & 0x3a000000u) == 0x28000000u) {
-    if (((w >> 30) & 3u) == 3u) return HEX_ARM64_KIND_OTHER;
+    const uint32_t opc = (w >> 30) & 3u;
+    const bool is_fp = ((w >> 26) & 1u) != 0u;
+    const uint32_t mode = (w >> 23) & 3u;
+    if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return HEX_ARM64_KIND_OTHER;
     return ((w >> 22) & 1u) != 0u ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
   }
   if ((w & 0x3b000000u) == 0x39000000u) {

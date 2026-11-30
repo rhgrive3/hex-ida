@@ -84,8 +84,11 @@ inline uint32_t gp_write_reg_mask(uint32_t w) {
   }
   // LDP (integer load pair)
   if ((w & 0x3A000000u) == 0x28000000u) {
-    if (((w >> 30) & 3u) == 3u) return 0u;
-    if (((w >> 22) & 1u) != 0u && ((w >> 26) & 1u) == 0u) {
+    const uint32_t opc = (w >> 30) & 3u;
+    const bool is_fp = ((w >> 26) & 1u) != 0u;
+    const uint32_t mode = (w >> 23) & 3u;
+    if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return 0u;
+    if (((w >> 22) & 1u) != 0u && !is_fp) {
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
       uint32_t mask = 0u;
@@ -102,7 +105,15 @@ inline uint32_t gp_write_reg_mask(uint32_t w) {
     return (rd < 31u) ? (1u << rd) : 0u;
   }
   const uint32_t op2 = w & 0x1F800000u;
-  if (op2 == 0x12800000u || op2 == 0x11000000u || op2 == 0x12000000u || op2 == 0x13000000u) {
+  if (op2 == 0x12800000u) {
+    const bool is64 = ((w >> 31) & 1u) != 0u;
+    const uint32_t opc = (w >> 29) & 3u;
+    const uint32_t hw = (w >> 21) & 3u;
+    if (opc == 1u || (!is64 && hw >= 2u)) return 0u;
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    return (rd < 31u) ? (1u << rd) : 0u;
+  }
+  if (op2 == 0x11000000u || op2 == 0x12000000u || op2 == 0x13000000u) {
     const uint8_t rd = static_cast<uint8_t>(w & 31u);
     return (rd < 31u) ? (1u << rd) : 0u;
   }
@@ -419,7 +430,10 @@ inline InsnClass classify_insn(uint32_t w) {
     return ((opc & 1u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
   if ((w & 0x3A000000u) == 0x28000000u) {
-    if (((w >> 30) & 3u) == 3u) return InsnClass::OTHER;
+    const uint32_t opc = (w >> 30) & 3u;
+    const bool is_fp = ((w >> 26) & 1u) != 0u;
+    const uint32_t mode = (w >> 23) & 3u;
+    if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return InsnClass::OTHER;
     return ((w >> 22) & 1u) ? InsnClass::LOAD : InsnClass::STORE; // LDP / STP
   }
 
@@ -556,7 +570,8 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     const bool is_load = ((w >> 22) & 1u) != 0u;
     const bool is_fp = ((w >> 26) & 1u) != 0u;
     const uint32_t opc = (w >> 30) & 3u;
-    if (opc == 3u) return u;
+    const uint32_t mode = (w >> 23) & 3u;
+    if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return u;
     const bool is64 = (opc != 0u);
     if (rn < 31u) {
       u.gp_read |= (1u << rn);
@@ -575,8 +590,11 @@ inline RegUsage decode_reg_usage(uint32_t w) {
   // MOVZ / MOVN / MOVK
   if ((w & 0x1F800000u) == 0x12800000u) {
     const bool is64 = ((w >> 31) & 1u) != 0u;
+    const uint32_t opc = (w >> 29) & 3u;
+    const uint32_t hw = (w >> 21) & 3u;
+    if (opc == 1u || (!is64 && hw >= 2u)) return u;
     const uint8_t rd = static_cast<uint8_t>(w & 31u);
-    if (((w >> 29) & 3u) == 3u) add_gp_r(rd); // MOVK reads rd
+    if (opc == 3u) add_gp_r(rd); // MOVK reads rd
     add_gp_w(rd, is64);
     return u;
   }
