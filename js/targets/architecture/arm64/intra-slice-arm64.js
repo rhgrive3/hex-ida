@@ -35,8 +35,11 @@ function decodeInsnDefUse(w, insnVa) {
 
   // MOVZ/MOVN (defines Rd with constant — no register source, kills previous Rd!)
   if ((w & 0x1f800000) === 0x12800000) {
+    const is64 = Boolean((w >>> 31) & 1);
     const opc = (w >>> 29) & 3;
+    const hw = (w >>> 21) & 3;
     const rd = w & 0x1f;
+    if (!is64 && hw >= 2) return edges;
     if (rd !== 31 && (opc === 0 || opc === 2)) {
       edges.push({
         insnVa,
@@ -70,10 +73,15 @@ function decodeInsnDefUse(w, insnVa) {
 
   // ADD/SUB/AND/ORR/EOR shifted register: Rd = op(Rn, Rm)
   if ((w & 0x1f200000) === 0x0b000000 || (w & 0x1f000000) === 0x0a000000) {
+    const isAddSubShifted = (w & 0x1f200000) === 0x0b000000;
+    const is64 = Boolean((w >>> 31) & 1);
+    const shiftType = (w >>> 22) & 3;
+    const imm6 = (w >>> 10) & 0x3f;
+    if ((isAddSubShifted && shiftType === 3) || (!is64 && imm6 >= 32)) return edges;
     const rd = w & 0x1f;
     const rn = (w >>> 5) & 0x1f;
     const rm = (w >>> 16) & 0x1f;
-    const width = ((w >>> 31) & 1) ? 8 : 4;
+    const width = is64 ? 8 : 4;
     if (rd !== 31) {
       if (rn !== 31) {
         edges.push({ insnVa, srcPort: `x${rn}`, dstPort: `x${rd}`, role: SLICE_EDGE_ROLE.REG_DEF_USE, accessWidth: width, fieldOff: 0 });

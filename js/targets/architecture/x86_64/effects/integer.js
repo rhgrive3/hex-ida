@@ -273,7 +273,7 @@ export function liftX86IntegerEffects(instruction, context = {}) {
     if (!count) return ctx.partial(`x86-${family}-count-source-unmodelled`, ['registers','flags']);
     const knownFlagCount = rotate ? (count.knownFlagCount ?? count.knownCount) : count.knownCount;
     const flagCountValue = rotate ? (count.flagValue ?? count.value) : count.value;
-    if (knownFlagCount === 0 || count.knownCount === 0) {
+    if (knownFlagCount === 0) {
       return ctx.finish({
         family:'integer',
         statePreservation:{ proven:true, reason:`x86-${family}-zero-effective-count-preserves-physical-destination-and-flags` },
