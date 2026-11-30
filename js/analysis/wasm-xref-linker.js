@@ -807,7 +807,9 @@ function gpWriteMaskArm64(w) {
 
   // LDP / STP
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
-    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0 || ((w >>> 30) & 3) === 3) return 0;
+    const opc = (w >>> 30) & 3;
+    const mode = (w >>> 23) & 3;
+    if (((w >>> 22) & 1) === 0 || ((w >>> 26) & 1) !== 0 || opc === 3 || (opc === 1 && mode === 0)) return 0;
     const rt = w & 31;
     const rt2 = (w >>> 10) & 31;
     return (rt < 31 ? (1 << rt) : 0) | (rt2 < 31 ? (1 << rt2) : 0);
@@ -815,10 +817,17 @@ function gpWriteMaskArm64(w) {
 
   // MOVZ / MOVN / MOVK, ADR / ADRP, ADD/SUB imm, ADD/SUB/Logic reg, Logic/Bitfield imm, MADD/DIV/CSEL
   const top1F8 = (w & 0x1F800000) >>> 0;
+  if (top1F8 === 0x12800000) {
+    const is64 = ((w >>> 31) & 1) !== 0;
+    const opc = (w >>> 29) & 3;
+    const hw = (w >>> 21) & 3;
+    if (opc === 1 || (!is64 && hw >= 2)) return 0;
+    const rd = w & 31;
+    return rd < 31 ? (1 << rd) : 0;
+  }
   const top1F0 = (w & 0x1F000000) >>> 0;
   if (
-    top1F8 === 0x12800000
-    || top1F0 === 0x10000000
+    top1F0 === 0x10000000
     || top1F8 === 0x11000000
     || top1F0 === 0x0B000000
     || top1F0 === 0x0A000000

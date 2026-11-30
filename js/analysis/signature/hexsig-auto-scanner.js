@@ -144,15 +144,15 @@ export function isPlausibleArm64Code(codeBytes) {
  * @param {Uint8Array} bytes
  * @returns {boolean}
  */
-function hasArm64PrologueHint(bytes) {
+export function hasArm64PrologueHint(bytes) {
   if (!bytes || bytes.length < 4) return false;
   const w0 = (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
   // PACIBSP (0xd503237f) or BTI (0xd50324xx)
-  if (w0 === 0xd503237f || (w0 & 0xffffff1f) === 0xd503241f) return true;
+  if (w0 === 0xd503237f || ((w0 & 0xffffff1f) >>> 0) === 0xd503241f) return true;
   // STP pre-index/signed-offset involving SP (rn=31 -> bits [9:5]=0x1f)
-  if ((w0 & 0x3a0003e0) === 0x280003e0) return true;
-  // SUB SP, SP, #imm (0xd1xxxxxx with rd=31, rn=31)
-  if ((w0 & 0xff0003ff) === 0xd10003ff) return true;
+  if (((w0 & 0x3a0003e0) >>> 0) === 0x280003e0) return true;
+  // SUB SP, SP, #imm (0xd10xxxxx/0xd14xxxxx with rd=31, rn=31, bit23=0 excluding MTE SUBG)
+  if (((w0 & 0xff8003ff) >>> 0) === 0xd10003ff) return true;
   return false;
 }
 
