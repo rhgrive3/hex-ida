@@ -484,3 +484,95 @@ loc_end:
   // x8 is signed int while ternary is unsigned int: must preserve signed interpretation of x8 < 0
   assert.doesNotMatch(ternaryUnsafe, /if \(\s*\(?a1 > 0 \? a2 : 1u\)? < 0\s*\)/, 'must not inline unsigned ternary into signed comparison');
 });
+
+test('W5-L6: pointer deref/subscript type inference, 2D addr-deref cast folding, and cast/signedness guards', () => {
+  // Pointer subscript `v = arr[i]; if (v == 0)` folds when types match
+  const ptrSub = style(`int check_elem(int *arr, int i)
+{
+    int v1;
+    v1 = arr[i];
+    if (v1 == 0) {
+        return -1;
+    }
+    return 1;
+}`);
+  assert.match(ptrSub, /arr\[i\] == 0/, 'same-type pointer subscript temp should fold into condition');
+  assert.doesNotMatch(ptrSub, /v1 =/, 'folded temp assignment should be removed');
+
+  // 2D/multi-term byte-offset deref casts fold to clean subscript without redundant casts
+  const addr2d = style(`unsigned int mat(int r, int c)
+{
+    unsigned int stack_buf[16] = {0};
+    return *(unsigned int *)((unsigned __int64)stack_buf + 16ULL * r + c * 4);
+}`);
+  assert.match(addr2d, /stack_buf\[(?:4 \* r|r \* 4) \+ c\]/, '2D byte-offset deref should fold to clean array subscript');
+  assert.doesNotMatch(addr2d, /\(unsigned __int64\)/, 'redundant (unsigned __int64) cast should be eliminated');
+
+  // Pointer parameter with matching element type folds directly to p[idx] without extra ((T *)p) cast
+  const ptrIdx = style(`unsigned int load_u32(unsigned int *p, unsigned int idx)
+{
+    return *(unsigned int *)((unsigned __int64)p + idx * 4);
+}`);
+  assert.match(ptrIdx, /return p\[idx\];/, 'same-type pointer deref should fold directly to p[idx]');
+  assert.doesNotMatch(ptrIdx, /\(unsigned int \*\)/, 'must not emit redundant pointer cast when base is already unsigned int *');
+
+  // Safety guard: leading (int) cast in `(int)x + 1LL` must NOT be mis-inferred as 32-bit int
+  const truncGuard = style(`int wrap_check(unsigned __int64 x)
+{
+    int v1 = (int)x + 1LL;
+    if (v1 < 0) {
+        return -1;
+    }
+    return v1;
+}`);
+  assert.doesNotMatch(truncGuard, /if \(\s*\(?\(int\)x \+ 1LL\)? < 0\s*\)/, '64-bit arithmetic narrowed into 32-bit int must not be unsafely substituted into signed < 0');
+});
+
+test('W5-L6: O0 param-copy folding, dead v = 0 init elimination, return-type matching, and reexecutable safety', () => {
+  // O0 uncommented vN = a1 read-only param copy folds cleanly when types match
+  const paramCopy = style(`unsigned int dispatch(unsigned int a1)
+{
+    unsigned int v2;
+    v2 = a1;
+    if (v2 == 1) return 10;
+    if (v2 == 2) return 20;
+    return v2 == 3 ? 30 : 0;
+}`);
+  assert.doesNotMatch(paramCopy, /v2 = a1;/, 'uncommented read-only vN = a1 copy should fold');
+  assert.match(paramCopy, /if \(\s*a1 == 1\s*\)/);
+
+  // Dead `= 0` init after an early-exit guard in a goto/label function is dropped
+  const earlyExitInit = style(`int f(int n)
+{
+    int v1 = 0;
+    if (n <= 0) {
+        return -1;
+    }
+    v1 = n & 7;
+    if (v1 == 1) goto loc_done;
+    return v1 + 1;
+loc_done:
+    return v1;
+}`);
+  assert.doesNotMatch(earlyExitInit, /int v1 = 0;/, 'dead = 0 init overwritten after early-exit guard should be dropped');
+
+  // Straight-line dead `v = 0;` overwritten before any read is eliminated
+  const deadZeroStmt = style(`int g(int x)
+{
+    int v1;
+    v1 = 0;
+    v1 = x + 2;
+    return v1 * 3;
+}`);
+  assert.doesNotMatch(deadZeroStmt, /v1 = 0;/, 'dead v1 = 0 store overwritten before any read should be removed');
+
+  // Reexecutable mode must remain untouched (preserves (uintptr_t) casts and standard C)
+  const reexecSrc = `uint64_t h(uint64_t x0) {
+  uint32_t *p = (uint32_t *)(uintptr_t)x0;
+  (void)foo(p);
+  return x0;
+}`;
+  const reexec = liftReexecutableText(reexecSrc).code;
+  assert.match(reexec, /\(void\)foo\(/, 'liftReexecutableText must preserve (void) call casts');
+  assert.match(reexec, /\(uintptr_t\)/, 'liftReexecutableText must preserve (uintptr_t) casts');
+});
