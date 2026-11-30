@@ -18,11 +18,11 @@
 
 import { knownCallSignature } from './call-prototypes.js';
 
-const TOKEN_RE = /\s*(?:(0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*(?![.eE\w]))|(\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?|\d+[eE][-+]?\d+[fFlL]?)|([A-Za-z_][A-Za-z0-9_]*(?:::~?[A-Za-z_][A-Za-z0-9_]*)*)|(->|\+\+|--|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:,.()[\]]))/y;
+const TOKEN_RE = /\s*(?:(0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*(?![.eE\w]))|(\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?|\d+[eE][-+]?\d+[fFlL]?)|("(?:\\.|[^"\\])*")|([A-Za-z_][A-Za-z0-9_]*(?:::~?[A-Za-z_][A-Za-z0-9_]*)*)|(->|\+\+|--|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:,.()[\]]))/y;
 
 const INT_SPELL = new Map([
   ['unsigned __int64', [64, false]], ['unsigned long long', [64, false]], ['unsigned long', [64, false]],
-  ['uint64', [64, false]], ['uint64_t', [64, false]], ['size_t', [64, false]], ['uintptr_t', [64, false]], ['_QWORD', [64, false]],
+  ['uint64', [64, false]], ['uint64_t', [64, false]], ['size_t', [64, false]], ['uintptr_t', [64, false]], ['_QWORD', [64, false]], ['pthread_t', [64, false]],
   ['__int64', [64, true]], ['long long', [64, true]], ['long', [64, true]], ['int64_t', [64, true]], ['int64', [64, true]],
   ['ssize_t', [64, true]], ['intptr_t', [64, true]], ['ptrdiff_t', [64, true]],
   ['unsigned int', [32, false]], ['unsigned', [32, false]], ['uint32_t', [32, false]], ['uint32', [32, false]], ['_DWORD', [32, false]],
@@ -70,6 +70,8 @@ const HELPER_SIGS = new Map([
   ['__builtin_popcount', { ret: I32, params: [U32] }],
   ['__builtin_bswap32', { ret: U32, params: [U32] }],
   ['__builtin_bswap64', { ret: U64, params: [U64] }],
+  ['pthread_create', { ret: I32, params: [{ k: 'ptr', to: 'pthread_t' }, { k: 'ptr', to: 'pthread_attr_t' }, { k: 'ptr', to: 'fn' }, { k: 'ptr', to: 'void' }] }],
+  ['pthread_join', { ret: I32, params: [U64, { k: 'ptr', to: 'void*' }] }],
 ]);
 const NEON_VEC_RE = /^v(?:add|sub|mul|and|orr|eor|bic|min|max|abs|neg|shl|shr|mov|dup|zip|uzp|trn|ext|rev|tbl|cnt|clz|cls)q?_[su](?:8|16|32|64)$/;
 const FIXED_VARIADIC_PARAMS = new Map([
@@ -90,6 +92,7 @@ const CALL_RET_TYPE = new Map([
 /** Type from its spelling: `unsigned int`, `_DWORD *`, `char`. */
 export function parseType(text) {
   const t = String(text).replace(/\bconst\b|\bvolatile\b/g, ' ').replace(/\s+/g, ' ').replace(/\s*\*/g, '*').trim();
+  if (/\(\s*\*\s*\)\s*\(/.test(t)) return { k: 'ptr', to: 'fn' };
   if (t.endsWith('*')) return { k: 'ptr', to: t.slice(0, -1).trim() };
   if (t === 'float' || t === 'double') return { k: 'float', w: t === 'float' ? 32 : 64 };
   const s = INT_SPELL.get(t);
@@ -142,8 +145,9 @@ function tokenize(s) {
     at = TOKEN_RE.lastIndex;
     if (m[1]) out.push({ t: 'num', v: m[1] });
     else if (m[2]) out.push({ t: 'fnum', v: m[2] });
-    else if (m[3]) out.push({ t: 'id', v: m[3] });
-    else out.push({ t: 'op', v: m[4] });
+    else if (m[3]) out.push({ t: 'str', v: m[3] });
+    else if (m[4]) out.push({ t: 'id', v: m[4] });
+    else out.push({ t: 'op', v: m[5] });
   }
   return out;
 }
@@ -176,6 +180,22 @@ function parseExpr(text, isVar) {
     if (!words && !plain) return -1;
     let stars = 0;
     while (toks[j]?.t === 'op' && toks[j].v === '*') { j++; stars++; }
+    // Function-pointer cast: `(ret (*)(args...))`
+    if (toks[j]?.t === 'op' && toks[j].v === '(' && toks[j + 1]?.t === 'op' && toks[j + 1].v === '*') {
+      let k = j + 2;
+      while (toks[k]?.t === 'op' && toks[k].v === '*') k++;
+      if (toks[k]?.t === 'op' && toks[k].v === ')' && toks[k + 1]?.t === 'op' && toks[k + 1].v === '(') {
+        k += 2;
+        let depth = 1;
+        while (k < toks.length && depth > 0) {
+          if (toks[k].t === 'op' && toks[k].v === '(') depth++;
+          else if (toks[k].t === 'op' && toks[k].v === ')') depth--;
+          k++;
+        }
+        if (depth === 0 && toks[k]?.t === 'op' && toks[k].v === ')') return k;
+      }
+      return -1;
+    }
     if (plain && (!stars || plain + words > 3)) return -1;
     return toks[j]?.t === 'op' && toks[j].v === ')' ? j : -1;
   };
@@ -184,6 +204,7 @@ function parseExpr(text, isVar) {
     if (!tk) fail();
     if (tk.t === 'num') { i++; return { k: 'num', text: tk.v }; }
     if (tk.t === 'fnum') { i++; return { k: 'fnum', text: tk.v }; }
+    if (tk.t === 'str') { i++; return { k: 'str', text: tk.v }; }
     if (tk.t === 'id') {
       if (TYPE_TOKENS.has(tk.v) && tk.v !== 'id') fail();
       i++;
@@ -230,9 +251,13 @@ function parseExpr(text, isVar) {
     if (isOp('(')) {
       const close = typeAhead();
       if (close > 0) {
-        const typeText = toks.slice(i + 1, close).map((t) => t.v).join(' ').replace(/ \*/g, ' *').replace(/\* \*/g, '**');
+        const rawType = toks.slice(i + 1, close).map((t) => t.v).join(' ');
+        const isFnPtr = /\( \*/.test(rawType);
+        const typeText = isFnPtr
+          ? rawType.replace(/\(\s*\*\s*\)\s*\(/g, '(*)(').replace(/\s*,\s*/g, ', ').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/\s+\*/g, ' *').replace(/\* \*/g, '**').replace(/\* \(\*\)/g, '*(*)').trim()
+          : rawType.replace(/\s*\*\s*/g, ' *').replace(/\* \*/g, '**').replace(/\s+\*/g, ' *').trim();
         i = close + 1;
-        return { k: 'cast', type: typeText.replace(/\s*\*\s*/g, ' *').replace(/\* \*/g, '**').replace(/\s+\*/g, ' *').trim(), e: unary() };
+        return { k: 'cast', type: typeText, e: unary() };
       }
     }
     for (const op of ['-', '+', '~', '!', '*', '&', '++', '--']) {
@@ -294,7 +319,7 @@ const FAMILY = (op) => (['<<', '>>'].includes(op) ? 'shift' : ['&', '|', '^'].in
 function print(n) {
   const wrap = (child, need) => (need ? `(${print(child)})` : print(child));
   switch (n.k) {
-    case 'num': case 'fnum': return n.text;
+    case 'num': case 'fnum': case 'str': return n.text;
     case 'id': return n.name;
     case 'cast': return `(${n.type})${wrap(n.e, prec(n.e) < 15)}`;
     case 'un': {
@@ -343,6 +368,13 @@ const NO_EXPR_RE = /^(?:\{|\}|\}\s*else\s*\{|else\s*\{|do\s*\{|break;|continue;|
 
 function parseStatement(code, isVar) {
   if (NO_EXPR_RE.test(code)) return { kind: 'none' };
+  const fm = /^for\s*\(([^;]*);([^;]*);([^;]*)\)\s*\{$/.exec(code);
+  if (fm) {
+    const init = fm[1].trim() ? parseExpr(fm[1].trim(), isVar) : null;
+    const cond = fm[2].trim() ? parseExpr(fm[2].trim(), isVar) : null;
+    const step = fm[3].trim() ? parseExpr(fm[3].trim(), isVar) : null;
+    return { kind: 'for', init, cond, step };
+  }
   for (const s of SHAPES) {
     const m = s.re.exec(code);
     if (!m) continue;
@@ -358,6 +390,12 @@ function parseStatement(code, isVar) {
 }
 
 function printStatement(st) {
+  if (st.kind === 'for') {
+    const a = st.init ? print(st.init) : '';
+    const b = st.cond ? print(st.cond) : '';
+    const c = st.step ? print(st.step) : '';
+    return `for (${a}; ${b}; ${c}) {`;
+  }
   const e = st.e ? print(st.e) : '';
   switch (st.kind) {
     case 'return': return `return ${e};`;
@@ -452,6 +490,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     switch (n.k) {
       case 'num': return literalType(n.text);
       case 'fnum': return { k: 'float', w: /[fF]$/.test(n.text) ? 32 : 64 };
+      case 'str': return { k: 'ptr', to: 'char' };
       case 'id': {
         if (/^__hexlit\d+__$/.test(n.name)) return { k: 'ptr', to: 'char' };
         return env.get(n.name) ?? arrays.get(n.name) ?? (globalTypes?.get(n.name) ? parseType(globalTypes.get(n.name)) : UNKNOWN);
@@ -483,6 +522,10 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         return t.k === 'ptr' ? parseType(t.to) : UNKNOWN;
       }
       case 'call': {
+        if (n.f.k === 'cast') {
+          const fm = /^(.+?)\s*\(\s*\*\s*\)\s*\(/.exec(n.f.type);
+          if (fm) return parseType(fm[1].trim());
+        }
         if (n.f.k !== 'id' || vars.has(n.f.name)) return UNKNOWN;
         const h = HELPER_SIGS.get(n.f.name);
         if (h) return h.ret;
@@ -518,22 +561,30 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     return null;
   };
 
-  /* uses of each variable: [{ path: [root..node], it }] */
+  /* uses of each variable: [{ path: [root..node], it, part }] */
   const usesOf = () => {
     const uses = new Map();
     for (const it of items) {
-      const walk = (n, path) => {
+      const walk = (n, path, part) => {
+        if (!n) return;
         const p = [...path, n];
         if (n.k === 'id' && vars.has(n.name)) {
           if (!uses.has(n.name)) uses.set(n.name, []);
-          uses.get(n.name).push({ path: p, it });
+          uses.get(n.name).push({ path: p, it, part });
         }
-        for (const c of kids(n)) walk(c, p);
+        for (const c of kids(n)) walk(c, p, part);
       };
-      walk(it.st.e, []);
+      if (it.st.kind === 'for') {
+        walk(it.st.init, [], 'init');
+        walk(it.st.cond, [], 'cond');
+        walk(it.st.step, [], 'step');
+      } else {
+        walk(it.st.e, [], null);
+      }
     }
     return uses;
   };
+  const allUses = usesOf();
 
   // the width the value at path[k] is cut to by its ancestors, through modular ops only
   const cutWidth = (path, k, env, it) => {
@@ -593,7 +644,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (node.k === 'asg') {
         if (node.l === child) return false;
-        const t = typeOf(node.l, before);
+        const t = typeOf(node.l, mode === 'low' ? after : before);
         if (mode === 'fits') return isInt(t) || t.k === 'ptr';
         return isInt(t) && t.w <= 32 && node.op !== '/=' && node.op !== '%=' && node.op !== '>>=';
       }
@@ -601,7 +652,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         if (node.f === child) return false;
         if (mode !== 'fits') return false;
         const callee = node.f.k === 'id' ? node.f.name : null;
-        return !!callee && !VARARGS.has(callee) && !vars.has(callee);
+        return !!callee && (!VARARGS.has(callee) || PRINTF_VARARGS.has(callee)) && !vars.has(callee);
       }
       if (node.k === 'idx') return mode === 'fits' && node.i === child;
       if (node.k === 'un' && node.op === '!') return mode === 'fits' ? true : false;
@@ -656,7 +707,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     }
     // the read is the whole statement value
     const kind = it.st.kind;
-    if (kind === 'if' || kind === 'while' || kind === 'dowhile') return mode === 'fits';
+    if (kind === 'if' || kind === 'while' || kind === 'dowhile' || kind === 'for') return mode === 'fits';
     if (kind === 'return') {
       if (mode === 'fits') return isInt(retType) || retType.k === 'ptr';
       return isInt(retType) && retType.w <= 32;
@@ -682,10 +733,39 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     const t = typeOf(e, env);
     return isInt(t) && !t.s && t.w <= 32;
   };
+  const hasId = (node, name) => {
+    if (!node) return false;
+    if (node.k === 'id') return node.name === name;
+    return kids(node).some((c) => hasId(c, name));
+  };
+  const deadInit = (name) => {
+    const v = vars.get(name);
+    if (!v || v.param || v.init == null) return false;
+    const declIdx = recs.indexOf(v.rec);
+    if (declIdx < 0) return false;
+    const baseIndent = v.rec.indent ?? 0;
+    for (let k = declIdx + 1; k < recs.length; k++) {
+      const r = recs[k];
+      if (r.blank || r.removed) continue;
+      if ((r.indent ?? 0) !== baseIndent) return false;
+      const code = r.code ?? '';
+      if (/^(?:if|while|for|do|switch|goto|return)|^[A-Za-z_]\w*:/.test(code)) return false;
+      const it = items.find((x) => x.r === r);
+      if (!it) {
+        if (new RegExp(`\\b${name}\\b`).test(code)) return false;
+        continue;
+      }
+      if (it.st.kind === 'expr' && it.st.e.k === 'asg' && it.st.e.op === '=' && it.st.e.l.k === 'id' && it.st.e.l.name === name) {
+        return !hasId(it.st.e.r, name);
+      }
+      if (hasId(it.st.e, name)) return false;
+    }
+    return false;
+  };
   const tryNarrow = (name, type, mode) => {
     const v = vars.get(name);
     if (!v || opaque.has(name)) return false;
-    const uses = usesOf();
+    const uses = allUses;
     if (addrTaken(uses, name)) return false;
     const before = envWith([]);
     const after = envWith([[name, type]]);
@@ -708,7 +788,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         }
         if (!readSafe(u.path, u.it, before, after, m)) return false;
       }
-      if (m === 'fits' && n === name && v.init != null) {
+      if (m === 'fits' && n === name && v.init != null && !deadInit(n)) {
         const it = items.find((x) => x.decl === v);
         if (it && !fits32(it.st.e, after)) return false;
         if (!it && !/^(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.test(v.init)) return false;
@@ -731,15 +811,80 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         narrowedMode.set(name, mode);
       }
     }
+    // Optimistic fixed-point narrowing for mutual copy cycles (`v1 = v2; ... v2 = v1;`)
+    const cand = new Set();
+    for (const [name, v] of vars) {
+      if (narrowed.has(name) || opaque.has(name) || addrTaken(allUses, name)) continue;
+      if (!isInt(v.type) || v.type.w !== 64 || v.type.s) continue;
+      if (/^(?:sp|__)/.test(name)) continue;
+      if (mode === 'fits' && v.param) continue;
+      cand.add(name);
+    }
+    if (cand.size >= 2) {
+      const t = intT(32, false);
+      for (;;) {
+        let dropped = false;
+        const before = envWith([]);
+        const after = envWith([...cand].map((n) => [n, t]));
+        for (const n of [...cand]) {
+          const v = vars.get(n);
+          let ok = true;
+          for (const u of allUses.get(n) ?? []) {
+            if (isLhs(u.path)) {
+              const parent = u.path[u.path.length - 2];
+              if (mode === 'fits') {
+                if (parent.k !== 'asg' || parent.op !== '=' || u.path.length !== 2 || !fits32(parent.r, after)) { ok = false; break; }
+              } else if (parent.k === 'asg' && !['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent.op)) {
+                ok = false; break;
+              }
+              continue;
+            }
+            if (!readSafe(u.path, u.it, before, after, mode)) { ok = false; break; }
+          }
+          if (ok && mode === 'fits' && v.init != null && !deadInit(n)) {
+            const it = items.find((x) => x.decl === v);
+            if (it && !fits32(it.st.e, after)) ok = false;
+            else if (!it && !/^(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.test(v.init)) ok = false;
+          }
+          if (!ok) { cand.delete(n); dropped = true; }
+        }
+        if (!dropped) break;
+      }
+      // Re-verify existing narrowed variables against the newly added set
+      if (cand.size > 0) {
+        const before = envWith([]);
+        const after = envWith([...cand].map((n) => [n, t]));
+        let safeWithPrev = true;
+        for (const [prevName, prevMode] of narrowedMode) {
+          for (const u of allUses.get(prevName) ?? []) {
+            if (isLhs(u.path)) {
+              if (prevMode === 'fits') {
+                const parent = u.path[u.path.length - 2];
+                if (parent.k !== 'asg' || parent.op !== '=' || u.path.length !== 2 || !fits32(parent.r, after)) { safeWithPrev = false; break; }
+              }
+              continue;
+            }
+            if (!readSafe(u.path, u.it, before, after, prevMode)) { safeWithPrev = false; break; }
+          }
+          if (!safeWithPrev) break;
+        }
+        if (safeWithPrev) {
+          for (const n of cand) {
+            narrowed.set(n, t);
+            narrowedMode.set(n, mode);
+          }
+        }
+      }
+    }
   }
 
-  /* 1b. 32/64-bit non-parameter locals read as signed become `int` / `__int64` when no unsigned-dependent use exists */
+  /* 1b. 32/64-bit locals and parameters read as signed become `int` / `__int64` when no unsigned-dependent use exists */
   {
-    const uses = usesOf();
+    const uses = allUses;
     for (let pass = 0; pass < 3; pass++) {
       let promoted = false;
       for (const [name, v] of vars) {
-        if (v.param || /^(?:sp|__)/.test(name)) continue;
+        if (/^(?:sp|__)/.test(name)) continue;
         const cur = narrowed.get(name) ?? v.type;
         if (!isInt(cur) || (cur.w !== 32 && cur.w !== 64) || cur.s || opaque.has(name) || opaquePtr.has(name) || addrTaken(uses, name)) continue;
         const W = cur.w;
@@ -763,7 +908,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             if (node.k === 'cast') {
               const ct = parseType(node.type);
               if (isInt(ct) && ct.w <= W) {
-                if (ct.w === W && ct.s) signedReads++;
+                if (ct.w === W && ct.s && j === path.length - 2) signedReads++;
                 safe = true;
               }
               break;
@@ -831,7 +976,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           }
           if (!safe && !parent0) {
             const k = it.st.kind;
-            if (k === 'if' || k === 'while' || k === 'dowhile' || k === 'expr') safe = true;
+            if (k === 'if' || k === 'while' || k === 'dowhile' || k === 'for' || k === 'expr') safe = true;
             else if (k === 'return' && isInt(retType) && retType.w <= W) safe = true;
             else if (k === 'decl') {
               const dt = env0.get(it.st.name);
@@ -860,7 +1005,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             }
             if (reachedRoot) {
               const k = it.st.kind;
-              if (k === 'if' || k === 'while' || k === 'dowhile' || k === 'expr') safe = true;
+              if (k === 'if' || k === 'while' || k === 'dowhile' || k === 'for' || k === 'expr') safe = true;
               else if (k === 'return' && isInt(retType) && retType.w <= W) safe = true;
               else if (k === 'decl') {
                 const dt = env0.get(it.st.name);
@@ -882,7 +1027,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
   /* 1c. a 64-bit parameter only ever used as one pointer type is that pointer */
   const ptrText = new Map();
   {
-    const uses = usesOf();
+    const uses = allUses;
     for (const [name, v] of vars) {
       if (narrowed.has(name) || opaquePtr.has(name) || !isInt(v.type) || v.type.w !== 64 || v.type.s) continue;
       if (addrTaken(uses, name) || /^(?:sp|__)/.test(name)) continue;
@@ -908,7 +1053,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           ok = false;
           break;
         }
-        if (parent.k === 'cast' && parseType(parent.type).k === 'ptr') {
+        if (parent.k === 'cast' && parseType(parent.type).k === 'ptr' && parseType(parent.type).to !== 'fn') {
           const raw = parent.type.replace(/\s+/g, ' ').replace(/\s*\*/g, ' *').trim();
           const t = raw === 'const void *' ? 'void *' : raw;
           if (text != null && text !== t) {
@@ -957,13 +1102,15 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     const v = BigInt(m[1]);
     return v < 2n ** BigInt(Math.min(w, t.s ? t.w - 1 : t.w) - 1);
   };
+  const isSubCall = (n) => n?.k === 'call' && n.f?.k === 'id' && /^sub_[0-9A-Fa-f]+$/.test(n.f.name);
   const stripSinkCast = (e, targetType) => {
     if (e.k !== 'cast') return e;
     const t = parseType(e.type);
     const et = typeOf(e.e, env);
     if (targetType.k === 'ptr' && targetType.to === 'void' && t.k === 'ptr' && t.to === 'void' && et.k === 'ptr') return e.e;
     if (!isInt(targetType)) return e;
-    if (isInt(t) && sameType(t, targetType) && isInt(et) && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env)))) return e.e;
+    if (isInt(t) && sameType(t, targetType) && (isInt(et) || (et.k === 'unknown' && e.e.k === 'call')) && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env)))) return e.e;
+    if (isInt(t) && isSubCall(e.e) && t.w >= targetType.w && (targetType.w === 32 || (targetType.w === 64 && t.w === 64))) return e.e;
     if (isInt(t) && t.w === 32 && !t.s && targetType.w >= 32 && fits32(e.e, env)) return e.e;
     return e;
   };
@@ -1009,8 +1156,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           }
         }
       }
-      // `(unsigned __int64)e << k` (k in 1..3, 32-bit e) -> `(2^k)ULL * e` (and `__int64` -> `LL`)
-      if (op === '<<' && rv && rv.val >= 1n && rv.val <= 3n && l.k === 'cast') {
+      // `(unsigned __int64)e << k` (k in 1..6, 32-bit e) -> `(2^k)ULL * e` (and `__int64` -> `LL`)
+      if (op === '<<' && rv && rv.val >= 1n && rv.val <= 6n && l.k === 'cast') {
         const ct = parseType(l.type);
         const et = typeOf(l.e, env);
         if (isInt(ct) && ct.w === 64 && isInt(et) && et.w <= 32) {
@@ -1071,6 +1218,21 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         }
       }
     }
+    // Small unsigned (`unsigned __int8`/`unsigned __int16`) cast to `(unsigned int)` in comparison with non-negative literal < 2^31
+    if (['==', '!=', '<', '>', '<=', '>='].includes(op)) {
+      const stripSmallU = (side, other) => {
+        if (side.k !== 'cast') return side;
+        const ct = parseType(side.type);
+        const et = typeOf(side.e, env);
+        if (!isInt(ct) || ct.w !== 32 || ct.s || !isInt(et) || et.s || et.w >= 32) return side;
+        const ov = numVal(other);
+        const ot = typeOf(other, env);
+        if ((ov && ov.val < 2n ** 31n) || (isInt(ot) && !ot.s && ot.w < 32)) return side.e;
+        return side;
+      };
+      l = stripSmallU(l, r);
+      r = stripSmallU(r, l);
+    }
     // Usual arithmetic conversions: drop a non-narrowing cast when the other operand already sets the same common type
     if (UAC_OPS.has(op)) {
       const stripUac = (side, other, isLeft) => {
@@ -1097,15 +1259,24 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     const t = typeOf(n, env);
     if (t.k !== 'ptr') return false;
     const elem = parseType(t.to);
-    return (isInt(elem) && elem.w === 8) || t.to === 'char';
+    return (isInt(elem) && elem.w === 8) || t.to === 'char' || t.to === 'void';
   };
   const isByteArrayBase = (n) => {
-    if (n?.k === 'id' && arrays.has(n.name) && isBytePtr(n)) return true;
+    if (n?.k === 'id' && isBytePtr(n)) return true;
     if (n?.k === 'bin' && (n.op === '+' || n.op === '-')) {
       if (isByteArrayBase(n.l) && isInt(typeOf(n.r, env))) return true;
       if (n.op === '+' && isInt(typeOf(n.l, env)) && isByteArrayBase(n.r)) return true;
     }
     return false;
+  };
+  // Strip `(unsigned __int64)p` for ANY pointer `p` in direct sink/eq/arg positions (never inside arithmetic)
+  const stripDirectPtrU64 = (n) => {
+    if (!n) return n;
+    if (n.k === 'cast') {
+      const ct = parseType(n.type);
+      if (isInt(ct) && ct.w === 64 && !ct.s && typeOf(n.e, env).k === 'ptr') return n.e;
+    }
+    return stripSafePtrU64(n);
   };
   // Strip `(unsigned __int64)` on `&global_XXXX` or 1-byte `stack_buf` (and `stack_buf + int`) in pointer/64-bit-int contexts
   // where no pointer subtraction or non-byte-scaled pointer arithmetic is introduced.
@@ -1163,12 +1334,26 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         if (isInt(t) && isInt(t2) && isInt(et2) && t2.w >= t.w) return tidy({ ...n, e: inner.e }, w);
       }
       const innerW = isInt(t) ? Math.min(t.w, w ?? t.w) : null;
-      const e = tidy(inner, isInt(t) && isInt(typeOf(inner, env)) ? innerW : null);
+      let e = tidy(inner, isInt(t) && isInt(typeOf(inner, env)) ? innerW : null);
+      if (t.k === 'ptr') {
+        if (e.k === 'cast' && isInt(parseType(e.type)) && parseType(e.type).w === 64 && typeOf(e.e, env).k === 'ptr') {
+          e = e.e;
+        } else {
+          const stripped = stripSafePtrU64(e);
+          if (stripped !== e) e = stripped;
+        }
+      }
+      if (e.k === 'cast') {
+        const t2 = parseType(e.type);
+        if (sameType(t, t2)) return e;
+        const et2 = typeOf(e.e, env);
+        if (isInt(t) && isInt(t2) && isInt(et2) && t2.w >= t.w && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env)))) {
+          e = e.e;
+        }
+      }
       const out = { ...n, e };
       if (sameValueCast(out, w)) {
-        // never let a signed operation appear where an unsigned one was (overflow)
-        const et = typeOf(e, env);
-        if (!(isInt(et) && et.s && isInt(t) && !t.s && isModular(e))) return e;
+        return e;
       }
       return out;
     }
@@ -1218,10 +1403,12 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       const r = tidy(n.r, null);
       let l2 = strip(l, r);
       let r2 = l2 === l ? strip(r, l) : r;
+      const isZero = (x) => x.k === 'num' && /^0[uUlL]*$/.test(x.text);
+      const stripVoidPtrCast = (x) => (x.k === 'cast' && parseType(x.type).k === 'ptr' && parseType(x.type).to === 'void' && typeOf(x.e, env).k === 'ptr') ? x.e : x;
       const lt2 = typeOf(l2, env);
       const rt2 = typeOf(r2, env);
-      if ((isInt(rt2) && rt2.w === 64) || rt2.k === 'ptr') l2 = stripSafePtrU64(l2);
-      if ((isInt(lt2) && lt2.w === 64) || lt2.k === 'ptr') r2 = stripSafePtrU64(r2);
+      if ((isInt(rt2) && rt2.w === 64) || rt2.k === 'ptr' || isZero(r2)) l2 = stripVoidPtrCast(stripDirectPtrU64(l2));
+      if ((isInt(lt2) && lt2.w === 64) || lt2.k === 'ptr' || isZero(l2)) r2 = stripVoidPtrCast(stripDirectPtrU64(r2));
       return tidyBin(n.op, l2, r2);
     }
     if (n.k === 'asg' && n.op === '=' && n.l.k === 'id' && ptrText.has(n.l.name) && n.r.k === 'cast' && isInt(parseType(n.r.type)) && parseType(n.r.type).w === 64) {
@@ -1234,7 +1421,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       let rhs = tidy(n.r, cut);
       if (n.op === '=') {
         rhs = stripSinkCast(rhs, lt);
-        if ((isInt(lt) && lt.w === 64) || lt.k === 'ptr') rhs = stripSafePtrU64(rhs);
+        if (lt.k === 'ptr') rhs = stripDirectPtrU64(rhs);
+        else if (isInt(lt) && lt.w === 64) rhs = stripSafePtrU64(rhs);
       }
       return { ...n, l: tidy(n.l, null), r: rhs };
     }
@@ -1243,7 +1431,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       case 'post': return { ...n, e: tidy(n.e, null) };
       case 'bin': return tidyBin(n.op, tidy(n.l, null), tidy(n.r, null));
       case 'call': {
-        const args = n.args.map((a) => stripSafePtrU64(tidy(a, null)));
+        const args = n.args.map((a) => stripDirectPtrU64(tidy(a, null)));
         // a known, fixed-arity C library or helper call converts each argument to its parameter type
         const fname = n.f.k === 'id' && !vars.has(n.f.name) ? n.f.name : null;
         const callee = fname ? knownCallSignature(fname) : null;
@@ -1268,12 +1456,29 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           if (hs.params && hs.params.length === args.length) {
             args.forEach((a, k) => {
               const want = hs.params[k];
-              if (!want || a.k !== 'cast' || !isInt(want)) return;
+              if (!want || a.k !== 'cast') return;
               const t = parseType(a.type);
               const et = typeOf(a.e, env);
+              if (want.k === 'ptr' && t.k === 'ptr') {
+                if (a.e.k === 'num' && /^0[uUlL]*$/.test(a.e.text)) { args[k] = a.e; return; }
+                if (want.to === 'void' && t.to === 'void' && et.k === 'ptr') { args[k] = a.e; return; }
+                return;
+              }
+              if (!isInt(want)) return;
               if (isInt(t) && t.w === want.w && t.s === want.s && (isInt(et) || a.e.k === 'num')) args[k] = a.e;
             });
           }
+        }
+        // Non-variadic calls: `(void *)p` when `p` is already a pointer, and `(T *)0` null pointer cast
+        if (!fname || !VARARGS.has(fname)) {
+          args.forEach((a, k) => {
+            if (a.k !== 'cast') return;
+            const ct = parseType(a.type);
+            if (ct.k !== 'ptr') return;
+            const et = typeOf(a.e, env);
+            if (ct.to === 'void' && et.k === 'ptr') { args[k] = a.e; return; }
+            if (a.e.k === 'num' && /^0[uUlL]*$/.test(a.e.text) && !/^void\s*\*\s*\(\*\)/.test(a.type)) { args[k] = a.e; }
+          });
         } else if (fname && FIXED_VARIADIC_PARAMS.has(fname)) {
           const fp = FIXED_VARIADIC_PARAMS.get(fname);
           for (let k = 0; k < Math.min(fp.length, args.length); k++) {
@@ -1312,9 +1517,108 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     }
   };
 
+  const rewriteLitCasts = (node) => {
+    if (!node) return node;
+    if (node.k === 'cast') {
+      const inner = rewriteLitCasts(node.e);
+      return literalCastToSuffix({ ...node, e: inner });
+    }
+    switch (node.k) {
+      case 'un': case 'post': case 'mem': return { ...node, e: rewriteLitCasts(node.e) };
+      case 'bin': case 'asg': return { ...node, l: rewriteLitCasts(node.l), r: rewriteLitCasts(node.r) };
+      case 'tern': return { ...node, c: rewriteLitCasts(node.c), a: rewriteLitCasts(node.a), b: rewriteLitCasts(node.b) };
+      case 'call': return { ...node, f: rewriteLitCasts(node.f), args: node.args.map(rewriteLitCasts) };
+      case 'idx': return { ...node, e: rewriteLitCasts(node.e), i: rewriteLitCasts(node.i) };
+      default: return node;
+    }
+  };
+  const stripSameWidthEqCasts = (node) => {
+    if (!node || typeof node !== 'object') return node;
+    if (node.k === 'bin') {
+      const l = stripSameWidthEqCasts(node.l);
+      const r = stripSameWidthEqCasts(node.r);
+      let nl = l, nr = r;
+      if (node.op === '==' || node.op === '!=') {
+        if (nl.k === 'cast') {
+          const ct = parseType(nl.type), it = typeOf(nl.e, env), rt = typeOf(nr, env);
+          if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(rt) || rt.w <= ct.w)) nl = nl.e;
+        }
+        if (nr.k === 'cast') {
+          const ct = parseType(nr.type), it = typeOf(nr.e, env), lt = typeOf(nl, env);
+          if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(lt) || lt.w <= ct.w)) nr = nr.e;
+        }
+      }
+      return (nl === node.l && nr === node.r) ? node : { ...node, l: nl, r: nr };
+    }
+    if (node.k === 'tern') {
+      const c = stripSameWidthEqCasts(node.c);
+      const a = stripSameWidthEqCasts(node.a);
+      const b = stripSameWidthEqCasts(node.b);
+      return (c === node.c && a === node.a && b === node.b) ? node : { ...node, c, a, b };
+    }
+    if (node.k === 'asg') {
+      const r = stripSameWidthEqCasts(node.r);
+      return r === node.r ? node : { ...node, r };
+    }
+    if (node.k === 'un') {
+      const inner = stripSameWidthEqCasts(node.e);
+      return inner === node.e ? node : { ...node, e: inner };
+    }
+    if (node.k === 'cast') {
+      const inner = stripSameWidthEqCasts(node.e);
+      return inner === node.e ? node : { ...node, e: inner };
+    }
+    if (node.k === 'call') {
+      const args = node.args.map(stripSameWidthEqCasts);
+      return args.every((a, i) => a === node.args[i]) ? node : { ...node, args };
+    }
+    return node;
+  };
+  const polishExpr = (node) => {
+    if (!node) return node;
+    let x = tidy(node, null);
+    if (x.k === 'asg' && x.op === '=' && literalCastAtRoot(x.r, isInt(typeOf(x.l, env)) ? typeOf(x.l, env).w : null)) x = { ...x, r: x.r.e };
+    x = stripSameWidthEqCasts(rewriteLitCasts(x));
+    if (x.k === 'asg' && x.op === '=' && x.r.k === 'cast') {
+      const lt = typeOf(x.l, env);
+      const ct = parseType(x.r.type);
+      const rt = typeOf(x.r.e, env);
+      if (isInt(lt) && isInt(ct) && (isInt(rt) || (rt.k === 'unknown' && x.r.e.k === 'call' && (sameType(lt, ct) || isSubCall(x.r.e)))) && !(x.r.e.k === 'cast' && !isInt(typeOf(x.r.e.e, env))) && (lt.w === ct.w || (isSubCall(x.r.e) && ct.w >= lt.w)) && (lt.w === 32 || (lt.w === 64 && (rt.w === 64 || rt.k === 'unknown')))) {
+        x = { ...x, r: x.r.e };
+      }
+    }
+    if (x.k === 'asg' && x.op === '=' && x.l.k === 'id' && vars.has(x.l.name) && x.r.k === 'bin') {
+      const { l, r: rhs } = x;
+      const op = rhs.op;
+      const same = (n) => n.k === 'id' && n.name === l.name;
+      const lt = typeOf(l, env);
+      const keep = isInt(lt) && sameType(typeOf(rhs, env), lt);
+      if (keep && ['+', '-', '*', '&', '|', '^', '<<', '>>', '/', '%'].includes(op)) {
+        let other = null;
+        if (same(rhs.l)) other = rhs.r;
+        else if (same(rhs.r) && ['+', '*', '&', '|', '^'].includes(op)) other = rhs.l;
+        if (other) {
+          if ((op === '+' || op === '-') && other.k === 'num' && /^1(?:[uUlL]*)$/.test(other.text)) x = { k: 'un', op: op === '+' ? '++' : '--', e: l };
+          else x = { k: 'asg', op: `${op}=`, l, r: other };
+        }
+      }
+    }
+    return x;
+  };
   let changed = 0;
   for (const it of items) {
     const { st, r } = it;
+    if (st.kind === 'for') {
+      const nextSt = { kind: 'for', init: polishExpr(st.init), cond: polishExpr(st.cond), step: polishExpr(st.step) };
+      const text = printStatement(nextSt);
+      if (text != null && text !== r.code) {
+        try {
+          const again = parseStatement(text, isVar);
+          if (again && printStatement(again) === text) { r.code = text; changed++; }
+        } catch { /* keep the original text */ }
+      }
+      continue;
+    }
     const root = st.e;
     let w = null;
     if (st.kind === 'return' && isInt(retType)) w = retType.w;
@@ -1328,11 +1632,13 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (st.kind === 'decl') {
       const dt = env.get(st.name);
       e = stripSinkCast(e, dt);
-      if (dt && ((isInt(dt) && dt.w === 64) || dt.k === 'ptr')) e = stripSafePtrU64(e);
+      if (dt && dt.k === 'ptr') e = stripDirectPtrU64(e);
+      else if (dt && isInt(dt) && dt.w === 64) e = stripSafePtrU64(e);
     }
     if (st.kind === 'return') {
       e = stripSinkCast(e, retType);
-      if ((isInt(retType) && retType.w === 64) || retType.k === 'ptr') e = stripSafePtrU64(e);
+      if (retType.k === 'ptr') e = stripDirectPtrU64(e);
+      else if (isInt(retType) && retType.w === 64) e = stripSafePtrU64(e);
     }
     // `switch ((unsigned __int64)v)` -> `switch (v)` when all case labels fit in v's range
     if (st.kind === 'switch' && e.k === 'cast') {
@@ -1360,72 +1666,15 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
     }
     // replace remaining safe literal casts like `(unsigned int)1` with `1u`
-    const rewriteLitCasts = (node) => {
-      if (!node) return node;
-      if (node.k === 'cast') {
-        const inner = rewriteLitCasts(node.e);
-        return literalCastToSuffix({ ...node, e: inner });
-      }
-      switch (node.k) {
-        case 'un': case 'post': case 'mem': return { ...node, e: rewriteLitCasts(node.e) };
-        case 'bin': case 'asg': return { ...node, l: rewriteLitCasts(node.l), r: rewriteLitCasts(node.r) };
-        case 'tern': return { ...node, c: rewriteLitCasts(node.c), a: rewriteLitCasts(node.a), b: rewriteLitCasts(node.b) };
-        case 'call': return { ...node, f: rewriteLitCasts(node.f), args: node.args.map(rewriteLitCasts) };
-        case 'idx': return { ...node, e: rewriteLitCasts(node.e), i: rewriteLitCasts(node.i) };
-        default: return node;
-      }
-    };
     e = rewriteLitCasts(e);
-    // Recursively strip same-width sign-only casts in ==/!= and redundant same-width casts in 32-bit bitwise/add/sub/mul
-    const stripSameWidthEqCasts = (node) => {
-      if (!node || typeof node !== 'object') return node;
-      if (node.k === 'bin') {
-        const l = stripSameWidthEqCasts(node.l);
-        const r = stripSameWidthEqCasts(node.r);
-        let nl = l, nr = r;
-        if (node.op === '==' || node.op === '!=') {
-          if (nl.k === 'cast') {
-            const ct = parseType(nl.type), it = typeOf(nl.e, env), rt = typeOf(nr, env);
-            if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(rt) || rt.w <= ct.w)) nl = nl.e;
-          }
-          if (nr.k === 'cast') {
-            const ct = parseType(nr.type), it = typeOf(nr.e, env), lt = typeOf(nl, env);
-            if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(lt) || lt.w <= ct.w)) nr = nr.e;
-          }
-        }
-        return (nl === node.l && nr === node.r) ? node : { ...node, l: nl, r: nr };
-      }
-      if (node.k === 'tern') {
-        const c = stripSameWidthEqCasts(node.c);
-        const a = stripSameWidthEqCasts(node.a);
-        const b = stripSameWidthEqCasts(node.b);
-        return (c === node.c && a === node.a && b === node.b) ? node : { ...node, c, a, b };
-      }
-      if (node.k === 'asg') {
-        const r = stripSameWidthEqCasts(node.r);
-        return r === node.r ? node : { ...node, r };
-      }
-      if (node.k === 'un') {
-        const inner = stripSameWidthEqCasts(node.e);
-        return inner === node.e ? node : { ...node, e: inner };
-      }
-      if (node.k === 'cast') {
-        const inner = stripSameWidthEqCasts(node.e);
-        return inner === node.e ? node : { ...node, e: inner };
-      }
-      if (node.k === 'call') {
-        const args = node.args.map(stripSameWidthEqCasts);
-        return args.every((a, i) => a === node.args[i]) ? node : { ...node, args };
-      }
-      return node;
-    };
+    // Recursively strip same-width sign-only casts in ==/!=
     e = stripSameWidthEqCasts(e);
     // Outermost redundant integer cast on assignment to same-width 32/64-bit integer variable
     if (st.kind === 'expr' && e.k === 'asg' && e.op === '=' && e.r.k === 'cast') {
       const lt = typeOf(e.l, env);
       const ct = parseType(e.r.type);
       const rt = typeOf(e.r.e, env);
-      if (isInt(lt) && isInt(ct) && isInt(rt) && !(e.r.e.k === 'cast' && !isInt(typeOf(e.r.e.e, env))) && lt.w === ct.w && (lt.w === 32 || (lt.w === 64 && rt.w === 64))) {
+      if (isInt(lt) && isInt(ct) && (isInt(rt) || (rt.k === 'unknown' && e.r.e.k === 'call' && (sameType(lt, ct) || isSubCall(e.r.e)))) && !(e.r.e.k === 'cast' && !isInt(typeOf(e.r.e.e, env))) && (lt.w === ct.w || (isSubCall(e.r.e) && ct.w >= lt.w)) && (lt.w === 32 || (lt.w === 64 && (rt.w === 64 || rt.k === 'unknown')))) {
         e = { ...e, r: e.r.e };
       }
     }
@@ -1433,7 +1682,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (st.kind === 'return' && e.k === 'cast' && retType && isInt(retType)) {
       const ct = parseType(e.type);
       const rt = typeOf(e.e, env);
-      if (isInt(ct) && isInt(rt) && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env))) && retType.w === ct.w && (retType.w === 32 || (retType.w === 64 && rt.w === 64))) {
+      if (isInt(ct) && (isInt(rt) || (rt.k === 'unknown' && e.e.k === 'call' && (sameType(retType, ct) || isSubCall(e.e)))) && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env))) && (retType.w === ct.w || (isSubCall(e.e) && ct.w >= retType.w)) && (retType.w === 32 || (retType.w === 64 && (rt.w === 64 || rt.k === 'unknown')))) {
         e = e.e;
       }
     }
@@ -1540,5 +1789,6 @@ function pure(n) {
 const VOID_PTR_CALLS = new Set(['free', 'memcpy', 'memmove', 'memset', 'memcmp', 'memchr', 'bzero', 'bcopy', 'realloc', 'qsort', 'bsearch']);
 const CHAR_PTR_CALLS = new Set(['puts', 'fputs', 'perror', 'strlen', 'strnlen', 'strcmp', 'strncmp', 'strcasecmp', 'strncasecmp', 'strcoll', 'strcpy', 'stpcpy', 'strncpy', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr', 'strpbrk', 'strspn', 'strcspn', 'strtok', 'strtok_r', 'strdup', 'strndup', 'strxfrm', 'fopen', 'remove', 'rename', 'getenv', 'system', 'atoi', 'atol', 'atoll', 'atof', 'strtol', 'strtoll', 'strtoul', 'strtoull', 'strtod', 'strtof', 'strtold']);
 const VARARGS = new Set(['printf', 'fprintf', 'sprintf', 'snprintf', 'dprintf', 'scanf', 'fscanf', 'sscanf', 'syslog', 'open', 'openat', 'fcntl', 'ioctl', 'execl', 'execlp', 'execle', 'prctl', 'syscall', 'err', 'errx', 'warn', 'warnx', 'NSLog', 'objc_msgSend', '__printf_chk', '__fprintf_chk', '__sprintf_chk', '__snprintf_chk']);
+const PRINTF_VARARGS = new Set(['printf', 'fprintf', 'sprintf', 'snprintf', 'dprintf', 'syslog', 'err', 'errx', 'warn', 'warnx', 'NSLog', '__printf_chk', '__fprintf_chk', '__sprintf_chk', '__snprintf_chk']);
 
 export const __test = { parseExpr, print, parseType };
