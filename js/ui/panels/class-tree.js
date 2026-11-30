@@ -13,11 +13,237 @@
 import { Sheet, el, button, noteBox } from '../../ui.js';
 import { addrText } from '../../format.js';
 import { pick } from '../../i18n.js';
+import { vendorOf, learnVendors } from '../../vendors.js';
 
 const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_SEARCH_LIMIT = 50;
 const MAX_RENDER_DEPTH = 32;
 const SEARCH_DEBOUNCE_MS = 140;
+const TINY_MAX_BYTES = 16;
+const MAX_AUTO_ADVANCE_PAGES = 8;
+
+const SDK_FOLDER_PREFIX_RE = /^_?(?:(?:UADS|USRV|UMON|OMID|FBSDK|FIRCLS|GADM|APMP)(?:[A-Z_]|$)|(?:GAD|GMA|APM|FBL|FIR|ADJ|AL|LPM)[A-Z][a-z])/;
+const SDK_FOLDER_NAMES = new Set([
+  'spdlog', 'cocos2d', 'absl', 'firebase', 'crashlytics', 'protobuf',
+  'boringssl', 'openssl', 'sentry', 'applovin', 'ironsource', 'vungle',
+  'unityads', 'admob', 'googlemobileads', 'appsflyer', 'adjust',
+  'mintegral', 'pangle', 'chartboost', 'tapjoy', 'inmobi', 'fyber',
+  'smaato', 'pubmatic', 'moloco', 'bidmachine', 'ogury', 'criteo',
+  'braze', 'onesignal', 'helpshift', 'zendesk', 'amplitude', 'mixpanel',
+  'flurry', 'bugsnag', 'alamofire', 'afnetworking', 'realm', 'sdwebimage',
+  'boost', 'ffmpeg', 'skia', 'freetype', 'sqlite', 'sqlite3', 'libpng',
+  'libcurl', 'grpc', 'flatbuffers', 'rapidjson', 'nlohmann', 'spine',
+  'box2d', 'fmt',
+]);
+
+const VA_LOCALITY_SOURCES = new Set(['va-locality-class', 'va-locality-ns']);
+
+function collectLearnedVendors(tree, opts) {
+  if (opts?.learnedVendors) return opts.learnedVendors;
+  if (tree?.nodes && typeof tree.nodes.values === 'function') {
+    const names = [];
+    for (const node of tree.nodes.values()) {
+      if (node && typeof node.label === 'string' && node.label && node.id !== (tree.rootId || 'root')) {
+        names.push(node.label);
+      }
+    }
+    if (names.length > 0) {
+      try {
+        const learned = learnVendors(names);
+        if (learned?.prefixes instanceof Map && learned.prefixes.size > 0) {
+          const confirmedVendors = new Set();
+          for (let i = 0; i < names.length; i++) {
+            const direct = vendorOf(names[i]);
+            if (direct && direct.confidence !== 'low' && direct.vendor) {
+              confirmedVendors.add(direct.vendor);
+            }
+          }
+          for (const [prefix, info] of learned.prefixes) {
+            if (!info || info.via === 'cluster' || info.confidence === 'low' || !confirmedVendors.has(info.vendor)) {
+              learned.prefixes.delete(prefix);
+            }
+          }
+        }
+        return learned;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function isConfidentVendorHit(hit, candidate) {
+  if (!hit || hit.via === 'cluster' || hit.confidence === 'low') return false;
+  if (hit.via === 'prefix' && typeof hit.prefix === 'string' && typeof candidate === 'string') {
+    const stripped = candidate.replace(/^_+/, '');
+    if (stripped.startsWith(hit.prefix)) {
+      const rest = stripped.slice(hit.prefix.length);
+      if (!/^[A-Z][a-z]/.test(rest)) return false;
+    }
+  }
+  return true;
+}
+
+function isVendorNameCandidate(candidate, learned, { isRootSegment = false } = {}) {
+  if (typeof candidate !== 'string') return false;
+  const s = candidate.trim();
+  if (!s) return false;
+  if (isConfidentVendorHit(vendorOf(s, learned), s)) return true;
+  if (isRootSegment && !s.includes('::') && !s.includes('/') && isConfidentVendorHit(vendorOf(`${s}::`, learned), `${s}::`)) {
+    return true;
+  }
+  if (isRootSegment && SDK_FOLDER_NAMES.has(s.toLowerCase())) return true;
+  if (SDK_FOLDER_PREFIX_RE.test(s)) return true;
+  return false;
+}
+
+function isVendorFolder(folderOrMatch, learned) {
+  if (!folderOrMatch || typeof folderOrMatch !== 'object') return false;
+  const label = typeof folderOrMatch.label === 'string' ? folderOrMatch.label.trim() : '';
+  const fullPath = typeof folderOrMatch.fullPath === 'string' ? folderOrMatch.fullPath.trim() : '';
+
+  const segs = fullPath
+    ? fullPath.split(/\/|::/).map((p) => p.trim()).filter(Boolean)
+    : [];
+  const rootSeg = segs.length > 0 ? segs[0] : label;
+
+  if (rootSeg && isVendorNameCandidate(rootSeg, learned, { isRootSegment: true })) {
+    return true;
+  }
+
+  const candidates = [];
+  if (label && label !== rootSeg) candidates.push(label);
+  if (fullPath && fullPath !== rootSeg && !candidates.includes(fullPath)) {
+    candidates.push(fullPath);
+  }
+  if (fullPath && fullPath.includes('/')) {
+    const nsPath = fullPath.split('/').filter(Boolean).join('::');
+    if (nsPath && nsPath !== rootSeg && !candidates.includes(nsPath)) {
+      candidates.push(nsPath);
+    }
+  }
+  for (let i = 1; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg && seg !== rootSeg && !candidates.includes(seg)) {
+      candidates.push(seg);
+    }
+  }
+
+  for (let i = 0; i < candidates.length; i++) {
+    if (isVendorNameCandidate(candidates[i], learned, { isRootSegment: false })) return true;
+  }
+  return false;
+}
+
+function extractTinyMap(opts, tree) {
+  const raw = opts?.tinyFunctions ?? tree?.tinyFunctions ?? null;
+  if (!raw) return null;
+  if (raw instanceof Map) return raw;
+  if (raw.byAddress instanceof Map) return raw.byAddress;
+  if (typeof raw.get === 'function') return raw;
+  if (raw.byAddress && typeof raw.byAddress.get === 'function') return raw.byAddress;
+  return null;
+}
+
+function lookupByAddr(map, addr) {
+  if (!map || typeof map.get !== 'function' || addr == null) return null;
+  const direct = map.get(addr);
+  if (direct !== undefined) return direct;
+  if (typeof addr === 'bigint') {
+    const hexLower = `0x${addr.toString(16)}`;
+    const v1 = map.get(hexLower);
+    if (v1 !== undefined) return v1;
+    const hexUpper = `0x${addr.toString(16).toUpperCase()}`;
+    const v2 = map.get(hexUpper);
+    if (v2 !== undefined) return v2;
+    const dec = addr.toString();
+    const v3 = map.get(dec);
+    if (v3 !== undefined) return v3;
+    const fmt = formatAddrSafe(addr);
+    if (fmt && fmt !== hexLower && fmt !== hexUpper) {
+      const v4 = map.get(fmt);
+      if (v4 !== undefined) return v4;
+    }
+  } else {
+    const s = String(addr);
+    const v = map.get(s);
+    if (v !== undefined) return v;
+  }
+  return null;
+}
+
+function resolveTinyInfo(tinyMap, rawEntry, addr) {
+  const fromMap = lookupByAddr(tinyMap, addr);
+  if (fromMap && typeof fromMap === 'object') {
+    return {
+      kind: typeof fromMap.kind === 'string' && fromMap.kind.trim() ? fromMap.kind.trim() : 'tiny',
+      label: typeof fromMap.label === 'string' && fromMap.label.trim() ? fromMap.label.trim() : null,
+      size: fromMap.size != null && Number.isFinite(Number(fromMap.size)) ? Number(fromMap.size) : null,
+    };
+  }
+  if (fromMap === true) {
+    return { kind: 'tiny', label: null, size: null };
+  }
+  if (rawEntry && typeof rawEntry === 'object' && rawEntry.size != null) {
+    const sz = Number(rawEntry.size);
+    if (Number.isFinite(sz) && sz > 0 && sz <= TINY_MAX_BYTES) {
+      return {
+        kind: typeof rawEntry.tinyKind === 'string' && rawEntry.tinyKind.trim() ? rawEntry.tinyKind.trim() : 'tiny',
+        label: typeof rawEntry.tinyLabel === 'string' && rawEntry.tinyLabel.trim() ? rawEntry.tinyLabel.trim() : null,
+        size: sz,
+      };
+    }
+  }
+  return null;
+}
+
+function tinyBadgeText(tinyInfo) {
+  if (!tinyInfo) return '';
+  const kind = String(tinyInfo.kind || '').toLowerCase();
+  switch (kind) {
+    case 'thunk': return 'thunk';
+    case 'getter': return 'getter';
+    case 'setter': return 'setter';
+    case 'ret':
+    case 'ret-only':
+    case 'nop':
+    case 'empty': return 'ret';
+    case 'const':
+    case 'const-ret':
+    case 'constant': return 'const';
+    case 'tiny': return tinyInfo.label || 'tiny';
+    default: return tinyInfo.label || (kind && kind.length <= 12 ? kind : 'tiny');
+  }
+}
+
+function resolveVaLocalitySource(tree, rawEntry, addr) {
+  if (addr != null && typeof tree?.getFunctionSource === 'function') {
+    try {
+      const res = tree.getFunctionSource(addr);
+      const src = typeof res === 'string' ? res : (res && typeof res === 'object' ? res.source : null);
+      if (VA_LOCALITY_SOURCES.has(src)) return src;
+    } catch {
+      // Ignore lookup failures.
+    }
+  }
+  if (addr != null && tree?.vaLocalityByAddr) {
+    const hit = lookupByAddr(tree.vaLocalityByAddr, addr);
+    if (typeof hit === 'string' && VA_LOCALITY_SOURCES.has(hit)) return hit;
+    if (hit === true) return 'va-locality-class';
+    if (hit && typeof hit === 'object') {
+      if (typeof hit.source === 'string') {
+        if (VA_LOCALITY_SOURCES.has(hit.source)) return hit.source;
+      } else {
+        return 'va-locality-class';
+      }
+    }
+  }
+  if (rawEntry && typeof rawEntry === 'object' && VA_LOCALITY_SOURCES.has(rawEntry.source)) {
+    return rawEntry.source;
+  }
+  return null;
+}
 
 function showCodeRoute() {
   const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;
@@ -244,7 +470,7 @@ function navigateToAddress(app, sheet, addr) {
  * Show the lazy-expanding Explorer-style Virtual Class / Folder Tree sheet.
  *
  * @param {object} app
- * @param {{ tree?: object|null, pageSize?: number, searchLimit?: number }} [opts]
+ * @param {{ tree?: object|null, pageSize?: number, searchLimit?: number, hideSdk?: boolean, hideTiny?: boolean, tinyFunctions?: Map|object|null, learnedVendors?: object|null }} [opts]
  * @returns {{ sheet: Sheet, rootEl: HTMLElement, searchInput: HTMLInputElement|null, treeContainer: HTMLElement|null, close: () => void, isEmpty: boolean }}
  */
 export function showClassTree(app, opts = {}) {
@@ -258,8 +484,15 @@ export function showClassTree(app, opts = {}) {
 
   let closed = false;
   let searchTimer = null;
+  let treeFilterDirty = false;
+  let hideSdk = Boolean(opts?.hideSdk);
+  let hideTiny = Boolean(opts?.hideTiny);
+  const learnedVendors = collectLearnedVendors(tree, opts);
+  const tinyFunctionsMap = extractTinyMap(opts, tree);
   const expandedFolders = new Set();
   const folderOffsets = new Map();
+  const hiddenSdkByFolder = new Map();
+  const hiddenTinyByFolder = new Map();
 
   const cleanup = () => {
     closed = true;
@@ -269,6 +502,8 @@ export function showClassTree(app, opts = {}) {
     }
     expandedFolders.clear();
     folderOffsets.clear();
+    hiddenSdkByFolder.clear();
+    hiddenTinyByFolder.clear();
   };
 
   const sheet = new Sheet(pick('クラスツリー', 'Class Tree'), {
@@ -383,6 +618,69 @@ export function showClassTree(app, opts = {}) {
 
   searchRow.append(searchInput, clearBtn, searchBtn);
 
+  // Beginner-friendly filter toggles (default OFF unless passed via opts)
+  const filterBar = el('div', 'class-tree-filters');
+  filterBar.setAttribute('role', 'group');
+  filterBar.setAttribute('aria-label', pick('表示フィルタ', 'Display filters'));
+  setStyles(filterBar, {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '6px',
+    borderRadius: '0px',
+  });
+
+  function syncToggleBtn(btn, active) {
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    if (active) btn.classList.add('is-active');
+    else btn.classList.remove('is-active');
+  }
+
+  function applyFilterChange() {
+    if (closed) return;
+    const q = (searchInput.value || '').trim();
+    if (searchResultsEl.style.display !== 'none') {
+      treeFilterDirty = true;
+      if (q) {
+        runSearch();
+      } else {
+        renderTreeMode();
+      }
+    } else if (isFocusedFolderView && focusedFolderInfo) {
+      treeFilterDirty = false;
+      renderFocusedFolder(focusedFolderInfo);
+    } else {
+      treeFilterDirty = false;
+      resetToRootTree();
+    }
+  }
+
+  const hideSdkBtn = button(
+    pick('App本体のみ（SDK非表示）', 'App only (hide SDKs)'),
+    'chip class-tree-filter-btn class-tree-filter-sdk',
+    () => {
+      hideSdk = !hideSdk;
+      syncToggleBtn(hideSdkBtn, hideSdk);
+      applyFilterChange();
+    },
+  );
+  hideSdkBtn.setAttribute('data-filter', 'hide-sdk');
+  syncToggleBtn(hideSdkBtn, hideSdk);
+
+  const hideTinyBtn = button(
+    pick('極小ノイズ非表示', 'Hide tiny stubs (<=16B)'),
+    'chip class-tree-filter-btn class-tree-filter-tiny',
+    () => {
+      hideTiny = !hideTiny;
+      syncToggleBtn(hideTinyBtn, hideTiny);
+      applyFilterChange();
+    },
+  );
+  hideTinyBtn.setAttribute('data-filter', 'hide-tiny');
+  syncToggleBtn(hideTinyBtn, hideTiny);
+
+  filterBar.append(hideSdkBtn, hideTinyBtn);
+
   const statusLine = el('div', 'hint class-tree-status', '');
   const treeContainer = el('div', 'class-tree-view');
   treeContainer.setAttribute('role', 'tree');
@@ -397,7 +695,7 @@ export function showClassTree(app, opts = {}) {
     borderRadius: '0px',
   });
 
-  rootEl.append(summaryBar, searchRow, statusLine, treeContainer, searchResultsEl);
+  rootEl.append(summaryBar, searchRow, filterBar, statusLine, treeContainer, searchResultsEl);
   sheet.body.append(rootEl);
 
   function buildFunctionRow(rawEntry, depth) {
@@ -475,6 +773,21 @@ export function showClassTree(app, opts = {}) {
     }
 
     rowBtn.append(leftCol);
+    const tinyInfo = resolveTinyInfo(tinyFunctionsMap, rawEntry, addr);
+    if (tinyInfo && !hideTiny) {
+      const tText = tinyBadgeText(tinyInfo);
+      if (tText) {
+        const tinyBadge = createBadge(tText, `class-tree-badge-tiny class-tree-tiny-${String(tinyInfo.kind || 'tiny').toLowerCase()}`);
+        tinyBadge.setAttribute('data-tiny-kind', String(tinyInfo.kind || 'tiny'));
+        rowBtn.append(tinyBadge);
+      }
+    }
+    const vaLocalitySource = resolveVaLocalitySource(tree, rawEntry, addr);
+    if (vaLocalitySource) {
+      const vaBadge = createBadge(pick('隣接推定', 'nearby'), 'class-tree-badge-va-locality');
+      vaBadge.setAttribute('data-va-locality', vaLocalitySource);
+      rowBtn.append(vaBadge);
+    }
     if (naming?.confidence) {
       const confText = confidenceLabel(naming.confidence);
       if (confText) {
@@ -529,6 +842,8 @@ export function showClassTree(app, opts = {}) {
       if (isExpanded) {
         expandedFolders.delete(folderId);
         folderOffsets.delete(folderId);
+        hiddenSdkByFolder.delete(folderId);
+        hiddenTinyByFolder.delete(folderId);
         if (typeof childList.querySelectorAll === 'function') {
           const descendants = childList.querySelectorAll('[data-folder-id]');
           for (let d = 0; d < descendants.length; d++) {
@@ -536,6 +851,8 @@ export function showClassTree(app, opts = {}) {
             if (descId != null) {
               expandedFolders.delete(descId);
               folderOffsets.delete(descId);
+              hiddenSdkByFolder.delete(descId);
+              hiddenTinyByFolder.delete(descId);
             }
           }
         }
@@ -543,6 +860,7 @@ export function showClassTree(app, opts = {}) {
         chevron.textContent = '▸';
         childList.style.display = 'none';
         childList.replaceChildren();
+        updateTreeStatusLine();
       } else {
         expandedFolders.add(folderId);
         li.setAttribute('aria-expanded', 'true');
@@ -590,7 +908,7 @@ export function showClassTree(app, opts = {}) {
 
   function renderFolderPage(folderId, container, depth, append, folderLabel = null, folderFullPath = null) {
     if (closed || depth > MAX_RENDER_DEPTH) return;
-    const offset = append ? (folderOffsets.get(folderId) ?? 0) : 0;
+    let offset = append ? (folderOffsets.get(folderId) ?? 0) : 0;
     if (!append) {
       container.replaceChildren();
       folderOffsets.set(folderId, 0);
@@ -609,27 +927,57 @@ export function showClassTree(app, opts = {}) {
       }
     }
 
-    let page;
-    try {
-      page = tree.getChildren(folderId, { offset, limit: pageSize }) || {};
-    } catch {
-      page = { folders: [], functions: [], totalFolders: 0, totalFunctions: 0, hasMore: false };
-    }
+    let sdkHiddenHere = append ? (hiddenSdkByFolder.get(folderId) ?? 0) : 0;
+    let tinyHiddenHere = append ? (hiddenTinyByFolder.get(folderId) ?? 0) : 0;
+    let visibleAdded = 0;
+    let pagesFetched = 0;
+    let page = { folders: [], functions: [], totalFolders: 0, totalFunctions: 0, hasMore: false };
+    let returnedCount = 0;
 
-    const folders = Array.isArray(page.folders) ? page.folders : [];
-    const functions = Array.isArray(page.functions) ? page.functions : [];
-    const returnedCount = folders.length + functions.length;
-    folderOffsets.set(folderId, offset + returnedCount);
+    do {
+      try {
+        page = tree.getChildren(folderId, { offset, limit: pageSize }) || {};
+      } catch {
+        page = { folders: [], functions: [], totalFolders: 0, totalFunctions: 0, hasMore: false };
+      }
 
-    for (let i = 0; i < folders.length; i++) {
-      const folder = folders[i];
-      if (!folder || typeof folder !== 'object') continue;
-      container.append(buildFolderRow(folder, depth));
-    }
+      const folders = Array.isArray(page.folders) ? page.folders : [];
+      const functions = Array.isArray(page.functions) ? page.functions : [];
+      returnedCount = folders.length + functions.length;
+      offset += returnedCount;
+      folderOffsets.set(folderId, offset);
+      pagesFetched++;
 
-    for (let i = 0; i < functions.length; i++) {
-      container.append(buildFunctionRow(functions[i], depth));
-    }
+      for (let i = 0; i < folders.length; i++) {
+        const folder = folders[i];
+        if (!folder || typeof folder !== 'object') continue;
+        if (hideSdk && isVendorFolder(folder, learnedVendors)) {
+          sdkHiddenHere++;
+          continue;
+        }
+        container.append(buildFolderRow(folder, depth));
+        visibleAdded++;
+      }
+
+      for (let i = 0; i < functions.length; i++) {
+        const fnEntry = functions[i];
+        if (hideTiny) {
+          const fnAddr = normalizeFuncAddr(fnEntry);
+          if (resolveTinyInfo(tinyFunctionsMap, fnEntry, fnAddr)) {
+            tinyHiddenHere++;
+            continue;
+          }
+        }
+        container.append(buildFunctionRow(fnEntry, depth));
+        visibleAdded++;
+      }
+    } while (visibleAdded === 0 && page.hasMore && returnedCount > 0 && pagesFetched < MAX_AUTO_ADVANCE_PAGES);
+
+    if (sdkHiddenHere > 0) hiddenSdkByFolder.set(folderId, sdkHiddenHere);
+    else hiddenSdkByFolder.delete(folderId);
+    if (tinyHiddenHere > 0) hiddenTinyByFolder.set(folderId, tinyHiddenHere);
+    else hiddenTinyByFolder.delete(folderId);
+    updateTreeStatusLine();
 
     if (page.hasMore && returnedCount > 0) {
       const moreLi = el('li', 'class-tree-load-more-item');
@@ -655,11 +1003,78 @@ export function showClassTree(app, opts = {}) {
   }
 
   let isFocusedFolderView = false;
+  let focusedFolderInfo = null;
+
+  function formatFilterSuffix(sdkHidden, tinyHidden) {
+    const parts = [];
+    if (hideSdk) {
+      parts.push(pick(`SDK ${sdkHidden} 件非表示`, `${sdkHidden} SDK hidden`));
+    }
+    if (hideTiny) {
+      parts.push(pick(`極小 ${tinyHidden} 件非表示`, `${tinyHidden} tiny hidden`));
+    }
+    return parts.join(' / ');
+  }
+
+  function sumMapValues(map) {
+    let total = 0;
+    for (const v of map.values()) total += v;
+    return total;
+  }
+
+  function updateTreeStatusLine() {
+    if (closed || searchResultsEl.style.display !== 'none') return;
+    const baseText = isFocusedFolderView && focusedFolderInfo
+      ? pick(
+          `フォルダ表示中: ${String(focusedFolderInfo.fullPath || focusedFolderInfo.label || focusedFolderInfo.id)}`,
+          `Viewing folder: ${String(focusedFolderInfo.fullPath || focusedFolderInfo.label || focusedFolderInfo.id)}`,
+        )
+      : pick(
+          'フォルダを押すと開きます。関数（ƒ）を押すと、その関数の画面を開きます。',
+          'Tap a folder to expand it. Tap a function (ƒ) to open it.',
+        );
+    const suffix = formatFilterSuffix(sumMapValues(hiddenSdkByFolder), sumMapValues(hiddenTinyByFolder));
+    statusLine.textContent = suffix ? `${baseText} · ${suffix}` : baseText;
+  }
+
+  function renderFocusedFolder(info) {
+    focusedFolderInfo = info;
+    const backBtn = button(
+      pick('← ルートへ戻る', '← Back to Root'),
+      'class-tree-back-root-btn',
+      () => {
+        isFocusedFolderView = false;
+        focusedFolderInfo = null;
+        resetToRootTree();
+      },
+    );
+    backBtn.setAttribute('data-back-to-root', 'true');
+    setStyles(backBtn, {
+      minHeight: '36px',
+      marginBottom: '6px',
+      borderRadius: '0px',
+      cursor: 'pointer',
+    });
+    const folderUl = el('ul', 'class-tree-root-list');
+    setStyles(folderUl, { margin: '0', padding: '0', listStyle: 'none', borderRadius: '0px' });
+    treeContainer.replaceChildren(backBtn, folderUl);
+    isFocusedFolderView = true;
+    expandedFolders.clear();
+    folderOffsets.clear();
+    hiddenSdkByFolder.clear();
+    hiddenTinyByFolder.clear();
+    expandedFolders.add(String(info.id));
+    updateTreeStatusLine();
+    renderFolderPage(String(info.id), folderUl, 0, false, info.label || info.fullPath || null, info.fullPath || null);
+  }
 
   function resetToRootTree() {
     isFocusedFolderView = false;
+    focusedFolderInfo = null;
     expandedFolders.clear();
     folderOffsets.clear();
+    hiddenSdkByFolder.clear();
+    hiddenTinyByFolder.clear();
     expandedFolders.add(rootId);
     const freshRootUl = el('ul', 'class-tree-root-list');
     setStyles(freshRootUl, { margin: '0', padding: '0', listStyle: 'none', borderRadius: '0px' });
@@ -674,10 +1089,16 @@ export function showClassTree(app, opts = {}) {
     searchResultsEl.style.display = 'none';
     searchResultsEl.replaceChildren();
     treeContainer.style.display = '';
-    statusLine.textContent = pick(
-      'フォルダを押すと開きます。関数（ƒ）を押すと、その関数の画面を開きます。',
-      'Tap a folder to expand it. Tap a function (ƒ) to open it.',
-    );
+    if (treeFilterDirty) {
+      treeFilterDirty = false;
+      if (isFocusedFolderView && focusedFolderInfo) {
+        renderFocusedFolder(focusedFolderInfo);
+      } else {
+        resetToRootTree();
+      }
+      return;
+    }
+    updateTreeStatusLine();
   }
 
   function runSearch() {
@@ -696,17 +1117,45 @@ export function showClassTree(app, opts = {}) {
     let matches = [];
     if (typeof tree.search === 'function') {
       try {
-        const res = tree.search(q, { limit: searchLimit });
+        const fetchLimit = (hideSdk || hideTiny) ? Math.min(searchLimit * 4, 400) : searchLimit;
+        const res = tree.search(q, { limit: fetchLimit });
         matches = Array.isArray(res?.matches) ? res.matches : [];
       } catch {
         matches = [];
       }
     }
 
-    statusLine.textContent = pick(
+    let searchHiddenSdk = 0;
+    let searchHiddenTiny = 0;
+    if (hideSdk || hideTiny) {
+      const filtered = [];
+      for (let i = 0; i < matches.length; i++) {
+        const m = matches[i];
+        if (!m || typeof m !== 'object') continue;
+        if (hideSdk && isVendorFolder(m, learnedVendors)) {
+          searchHiddenSdk++;
+          continue;
+        }
+        if (hideTiny && m.kind === 'function') {
+          const mAddr = normalizeFuncAddr(m.addr ?? m);
+          if (resolveTinyInfo(tinyFunctionsMap, m, mAddr)) {
+            searchHiddenTiny++;
+            continue;
+          }
+        }
+        filtered.push(m);
+      }
+      matches = filtered.slice(0, searchLimit);
+    }
+
+    const searchFilterSuffix = formatFilterSuffix(searchHiddenSdk, searchHiddenTiny);
+    const searchBaseStatus = pick(
       `「${q}」の検索結果: ${matches.length} 件`,
       `${matches.length} matches for "${q}"`,
     );
+    statusLine.textContent = searchFilterSuffix
+      ? `${searchBaseStatus} · ${searchFilterSuffix}`
+      : searchBaseStatus;
 
     if (matches.length === 0) {
       const empty = el(
@@ -753,33 +1202,11 @@ export function showClassTree(app, opts = {}) {
           // Return to tree view and focus matched folder with a Back-to-Root control
           searchInput.value = '';
           renderTreeMode();
-          const backBtn = button(
-            pick('← ルートへ戻る', '← Back to Root'),
-            'class-tree-back-root-btn',
-            () => {
-              isFocusedFolderView = false;
-              resetToRootTree();
-            },
-          );
-          backBtn.setAttribute('data-back-to-root', 'true');
-          setStyles(backBtn, {
-            minHeight: '36px',
-            marginBottom: '6px',
-            borderRadius: '0px',
-            cursor: 'pointer',
+          renderFocusedFolder({
+            id: String(m.nodeId),
+            label: m.label || null,
+            fullPath: m.fullPath || null,
           });
-          const folderUl = el('ul', 'class-tree-root-list');
-          setStyles(folderUl, { margin: '0', padding: '0', listStyle: 'none', borderRadius: '0px' });
-          treeContainer.replaceChildren(backBtn, folderUl);
-          isFocusedFolderView = true;
-          expandedFolders.clear();
-          folderOffsets.clear();
-          expandedFolders.add(String(m.nodeId));
-          statusLine.textContent = pick(
-            `フォルダ表示中: ${String(m.fullPath || m.label || m.nodeId)}`,
-            `Viewing folder: ${String(m.fullPath || m.label || m.nodeId)}`,
-          );
-          renderFolderPage(String(m.nodeId), folderUl, 0, false, m.label || m.fullPath || null, m.fullPath || null);
         }
       });
       setStyles(rowBtn, {
@@ -812,6 +1239,23 @@ export function showClassTree(app, opts = {}) {
       }
 
       rowBtn.append(leftCol);
+      if (m.kind === 'function') {
+        const tinyInfo = resolveTinyInfo(tinyFunctionsMap, m, addr);
+        if (tinyInfo && !hideTiny) {
+          const tText = tinyBadgeText(tinyInfo);
+          if (tText) {
+            const tinyBadge = createBadge(tText, `class-tree-badge-tiny class-tree-tiny-${String(tinyInfo.kind || 'tiny').toLowerCase()}`);
+            tinyBadge.setAttribute('data-tiny-kind', String(tinyInfo.kind || 'tiny'));
+            rowBtn.append(tinyBadge);
+          }
+        }
+        const vaLocalitySource = resolveVaLocalitySource(tree, m, addr);
+        if (vaLocalitySource) {
+          const vaBadge = createBadge(pick('隣接推定', 'nearby'), 'class-tree-badge-va-locality');
+          vaBadge.setAttribute('data-va-locality', vaLocalitySource);
+          rowBtn.append(vaBadge);
+        }
+      }
       rowBtn.append(
         createBadge(
           m.kind === 'function' ? pick('関数', 'Fn') : pick('フォルダ', 'Dir'),
@@ -854,6 +1298,7 @@ export function showClassTree(app, opts = {}) {
   });
 
   searchInput.addEventListener('input', (event) => {
+    if (closed) return;
     if (event?.isComposing) return;
     if (searchTimer != null) clearTimeout(searchTimer);
     const val = (searchInput.value || '').trim();
@@ -868,6 +1313,7 @@ export function showClassTree(app, opts = {}) {
     }, SEARCH_DEBOUNCE_MS);
   });
   searchInput.addEventListener('compositionend', () => {
+    if (closed) return;
     if (searchTimer != null) clearTimeout(searchTimer);
     const val = (searchInput.value || '').trim();
     if (!val) {
@@ -900,6 +1346,7 @@ export function showClassTree(app, opts = {}) {
     rootEl,
     searchInput,
     treeContainer,
+    filters: { hideSdkBtn, hideTinyBtn },
     close: () => sheet.close(),
     isEmpty: false,
   };
