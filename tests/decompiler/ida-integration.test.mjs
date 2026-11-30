@@ -246,3 +246,89 @@ test('idaStyleLines is deterministic across repeated runs', () => {
   assert.deepEqual(r1, r2);
   assert.equal(r1.applied, true);
 });
+
+test('C++ demangled signatures (templates, operators, thunks, wrapped this) do not bail out', () => {
+  const cppTemplate = style(`void template_swap<int>(uint64 a, uint64 b)
+{
+    uint32_t local_sp_c = 0;
+    uint64 x8 = 0, x9 = 0;
+    x8 = *(uint32_t *)(uintptr_t)a;
+    local_sp_c = (uint32_t)x8;
+    x8 = *(uint32_t *)(uintptr_t)b;
+    *(uint32_t *)(uintptr_t)a = (uint32_t)x8;
+    x8 = local_sp_c;
+    *(uint32_t *)(uintptr_t)b = (uint32_t)x8;
+    return;
+}`);
+  assert.doesNotMatch(cppTemplate, /\(uintptr_t\)/, 'template_swap<int> must not bail out');
+
+  const cppMethod = style(`uint64 std::unique_ptr<int, test_cpp_smart_ptr()::__2>::operator*(uint64 ((uint64)(uintptr_t)this))
+{
+    uint64 x0 = ((uint64)(uintptr_t)this);
+    x0 = *(uint64 *)(uintptr_t)x0;
+    return x0;
+}`);
+  assert.doesNotMatch(cppMethod, /\(uintptr_t\)/, 'C++ template operator* with wrapped this must not bail out');
+  assert.match(cppMethod, /operator\*\(/);
+
+  const cppThunk = style(`void virtual thunk to DiamondDerived::func(uint64 a1)
+{
+    uint64 x8 = a1;
+    uint64 x9 = *(uint64 *)(uintptr_t)x8;
+    x9 = *(uint64 *)((uintptr_t)(x9) - 24);
+    sub_3FF8(x8 + x9);
+    return;
+}`);
+  assert.doesNotMatch(cppThunk, /\(uintptr_t\)/, 'virtual thunk signature must not bail out');
+});
+
+test('per-producer __hex_nzcv folding handles goto functions, adds carry, and CCMP blocks', () => {
+  const ccmp = style(`int f(uint64 a1, uint64 a2, uint64 a3)
+{
+    uint32_t __hex_nzcv = 0;
+    if (a2 != 0) {
+        { uint64_t __ca = (uint64_t)a3, __cb = 0; uint64_t __cr = __ca - __cb; __hex_nzcv = ((uint32_t)((__cr >> 63) & 1u) << 3) | (__cr == 0 ? 4u : 0) | (__ca >= __cb ? 2u : 0) | (uint32_t)((((__ca ^ __cb) & (__ca ^ __cr)) >> 63) & 1u); }
+    } else {
+        __hex_nzcv = 4u;
+    }
+    if (((__hex_nzcv & 4u) != 0u) || a1 == 0) {
+        return -1;
+    }
+    return 0;
+}`);
+  assert.doesNotMatch(ccmp, /__hex_nzcv/, 'CCMP block should fold completely');
+
+  const addsCarry = style(`int f(uint32_t a1)
+{
+    uint32_t __hex_nzcv = 0;
+    { uint32_t __ca = (uint32_t)a1, __cb = (uint32_t)1000; uint32_t __cr = __ca + __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | (__cr == 0 ? 4u : 0) | (__cr < __ca ? 2u : 0) | (((~(__ca ^ __cb) & (__ca ^ __cr)) >> 31) & 1u); }
+    if (((__hex_nzcv & 2u) == 0u)) {
+        goto loc_fail;
+    }
+    return 1;
+loc_fail:
+    return -1;
+}`);
+  assert.doesNotMatch(addsCarry, /__hex_nzcv/, 'adds carry flag check in goto function should fold');
+});
+
+test('straight-line copy and constant propagation fold into switch/if headers safely', () => {
+  const out = style(`int f(int a1)
+{
+    int x8 = 0;
+    int x9 = 0;
+    x9 = 42;
+    if (a1 == x9) {
+        return 1;
+    }
+    x8 = a1;
+    switch (x8) {
+    case 1:
+        return 2;
+    default:
+        return 0;
+    }
+}`);
+  assert.match(out, /if\s*\(\s*a1 == 42\s*\)/);
+  assert.match(out, /switch\s*\(\s*a1\s*\)/);
+});
