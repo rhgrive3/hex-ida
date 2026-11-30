@@ -5,6 +5,7 @@ import { formatCleanViewLines } from '../js/decompiler/clean-view.js';
 import { createGlobalDataResolver } from '../js/decompiler/c-output-closure.js';
 import { signatureOf } from '../js/types-legacy.js';
 import { knownCallPrototype } from '../js/decompiler/call-prototypes.js';
+import { replaceVoidTailReturn } from '../js/core/hex-engine-bridge.js';
 
 test('idaStyleLines does not narrow unused 64-bit parameters to unsigned int', () => {
   const raw = [
@@ -66,4 +67,10 @@ test('call-prototypes registers ObjC ARC fixed-arity runtime functions and signa
     args: [{ index: 0, type: 'int64' }, { index: 2, type: 'int64' }],
   });
   assert.equal(sig, 'uint64 PionPRUIAttributes_setMarginRight(int64 a1, int64 a2, int64 a3)');
+});
+
+test('replaceVoidTailReturn wraps braceless if/else void tail-returns in braces so trailing code is not orphaned', () => {
+  const src = '    if (x8 == 0) return sub_101AC2620(x0);\n    return sub_101AC2620(x0);';
+  const out = replaceVoidTailReturn(src, 'sub_101AC2620(x0)', '__ZdlPv(x0)', 'return 0;');
+  assert.equal(out, '    if (x8 == 0) { __ZdlPv(x0); return 0; }\n    __ZdlPv(x0); return 0;');
 });

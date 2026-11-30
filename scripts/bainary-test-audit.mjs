@@ -24,7 +24,7 @@ function parseArgs(argv) {
     binary: null,
     count: 200,
     workers: 10,
-    seed: 20261130,
+    seed: ((Date.now() ^ (process.pid * 2654435761)) >>> 0),
     shard: null,
     jsonOut: null,
     merge: null,

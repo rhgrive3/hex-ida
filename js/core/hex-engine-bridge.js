@@ -2519,7 +2519,25 @@ function applyFunctionPrototypeToC(text, proto) {
   return lines.join('\n');
 }
 
-export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
+export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
+  const target = `return ${oldCall};`;
+  if (!text.includes(target)) return text;
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(`(^|[^A-Za-z0-9_])(${escaped})`, 'gm'), (full, prefix, _m, offset, str) => {
+    const lineStart = str.lastIndexOf('\n', offset) + 1;
+    const beforeOnLine = str.slice(lineStart, offset + prefix.length).trim();
+    const needsBraces = beforeOnLine.length > 0 && (
+      /^(?:if|else\s+if|while|for)\s*\(.*\)$/.test(beforeOnLine)
+      || /^else$/.test(beforeOnLine)
+      || /^case\b[^:]*:$/.test(beforeOnLine)
+      || /^default:$/.test(beforeOnLine)
+    );
+    if (needsBraces) return `${prefix}{ ${newCall}; ${tailRetStmt} }`;
+    return `${prefix}${newCall}; ${tailRetStmt}`;
+  });
+}
+
+function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
   const isObjcContext = (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')))
     || text.includes('typedef void * SEL;');
   let preText = text;
@@ -2662,7 +2680,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             if (outLines[li].includes(assignCall)) {
               outLines[li] = outLines[li].replaceAll(assignCall, `x0 = ${callExpr};`);
             } else if (outLines[li].includes(retCall)) {
-              outLines[li] = outLines[li].replaceAll(retCall, outerIsVoid ? `${callExpr}; return;` : `return ${callExpr};`);
+              outLines[li] = outerIsVoid ? replaceVoidTailReturn(outLines[li], bareCall, callExpr, 'return;') : outLines[li].replaceAll(retCall, `return ${callExpr};`);
             } else {
               outLines[li] = outLines[li].replaceAll(bareCall, `x0 = ${callExpr};`);
             }
@@ -2671,18 +2689,18 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         } else if (spec.ret === 'void') {
           out = out.replaceAll(assignCall, `${spec.call};`);
           out = out.replace(new RegExp(`\\b(call_\\d+)\\s*=\\s*sub_${hex}\\(\\/\\* arguments unknown \\*\\/\\);`, 'g'), `${spec.call}; $1 = 0;`);
-          out = out.replaceAll(retCall, `${spec.call}; ${voidTailRet}`);
+          out = replaceVoidTailReturn(out, bareCall, spec.call, voidTailRet);
           out = out.replaceAll(bareCall, `${spec.call};`);
         } else if (spec.ret === 'd0') {
           if (out.includes(assignCall) || out.includes(retCall) || out.includes(bareCall)) {
             rewroteD0Call = true;
           }
           out = out.replaceAll(assignCall, `d0 = ${spec.call};`);
-          out = out.replaceAll(retCall, outerIsVoid ? `${spec.call}; return;` : `return ${spec.call};`);
+          out = outerIsVoid ? replaceVoidTailReturn(out, bareCall, spec.call, 'return;') : out.replaceAll(retCall, `return ${spec.call};`);
           out = out.replaceAll(bareCall, `d0 = ${spec.call};`);
         } else {
           out = out.replaceAll(assignCall, `x0 = ${spec.call};`);
-          out = out.replaceAll(retCall, outerIsVoid ? `${spec.call}; return;` : `return ${spec.call};`);
+          out = outerIsVoid ? replaceVoidTailReturn(out, bareCall, spec.call, 'return;') : out.replaceAll(retCall, `return ${spec.call};`);
           out = out.replaceAll(bareCall, `x0 = ${spec.call};`);
         }
       }
@@ -2711,7 +2729,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     if (helperInfo.hRet === 'void') {
       const voidTailRet = callerRet === 'void' ? 'return;' : 'return 0;';
       res = res.replaceAll(`x0 = ${unknownCall};`, `${helperInfo.callExpr};`);
-      res = res.replaceAll(`return ${unknownCall};`, `${helperInfo.callExpr}; ${voidTailRet}`);
+      res = replaceVoidTailReturn(res, unknownCall, helperInfo.callExpr, voidTailRet);
       res = res.replaceAll(`${unknownCall};`, `${helperInfo.callExpr};`);
     } else if (helperInfo.hRet === 'float' || helperInfo.hRet === 'double') {
       const tailRet = callerRet === 'void' ? `${helperInfo.callExpr}; return;` : `return ${helperInfo.callExpr};`;
@@ -3080,11 +3098,11 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         if (isVoidCallee) {
           const voidTailRet = isCurrentFuncVoid ? 'return;' : 'return 0;';
           out = out.replaceAll(`x0 = ${bareCall};`, `${callExpr};`);
-          out = out.replaceAll(`return ${bareCall};`, `${callExpr}; ${voidTailRet}`);
+          out = replaceVoidTailReturn(out, bareCall, callExpr, voidTailRet);
           out = out.replaceAll(bareCall, callExpr);
         } else {
           if (isCurrentFuncVoid) {
-            out = out.replaceAll(`return ${bareCall};`, `${callExpr}; return;`);
+            out = replaceVoidTailReturn(out, bareCall, callExpr, 'return;');
           }
           out = out.replaceAll(bareCall, callExpr);
         }

@@ -8,9 +8,9 @@ on:
         required: false
         default: '500'
       seed:
-        description: PRNG seed (number or 'random')
+        description: PRNG seed ('random' for fresh sample each run, or integer)
         required: false
-        default: '20261130'
+        default: 'random'
       strict:
         description: Fail job if any invariant finding is detected
         required: false
@@ -25,7 +25,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare-seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      seed: ${{ steps.gen.outputs.seed }}
+    steps:
+      - id: gen
+        run: |
+          RAW="${{ inputs.seed }}"
+          if [ -z "$RAW" ] || [ "$RAW" = "random" ]; then
+            SEED=$(od -An -tu4 -N4 /dev/urandom | tr -d ' ')
+          else
+            SEED="$RAW"
+          fi
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
+          echo "Using audit seed: $SEED"
+
   audit-shard:
+    needs: [prepare-seed]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -51,7 +69,7 @@ jobs:
           node scripts/bainary-test-audit.mjs \
             --binary=/tmp/bainary-test/bainary-test \
             --count="${{ inputs.count || '500' }}" \
-            --seed="${{ inputs.seed || '20261130' }}" \
+            --seed="${{ needs.prepare-seed.outputs.seed }}" \
             --shard="${{ matrix.shard }}/10" \
             --json-out="$RUNNER_TEMP/audit/shard-${{ matrix.shard }}.json" \
             $STRICT_FLAG
@@ -63,7 +81,7 @@ jobs:
           retention-days: 7
 
   audit-summary:
-    needs: [audit-shard]
+    needs: [prepare-seed, audit-shard]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -86,6 +104,7 @@ jobs:
             --summary-md="$RUNNER_TEMP/summary.md" \
             --json-out="$RUNNER_TEMP/summary.json" \
             $STRICT_FLAG
+          echo "Seed used: \`${{ needs.prepare-seed.outputs.seed }}\`" >> "$RUNNER_TEMP/summary.md"
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
