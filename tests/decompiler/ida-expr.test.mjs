@@ -342,3 +342,116 @@ test('strips redundant pointer, global, stack_buf, fits32, zero-offset, and buil
   assert.equal(out.stmts[10], 'v2 = (unsigned __int64)&global_13050 - (unsigned __int64)&global_13058;');
   assert.equal(out.stmts[11], 'return a5 > 0 ? (a5 > 1) + 4 : 3;');
 });
+
+test('parses for loops, narrows mutual copy cycles, and promotes loop vars to signed int', () => {
+  const out = runTidy({
+    params: [['m', 'int'], ['n', 'int']],
+    decls: [
+      'unsigned __int64 v1;',
+      'unsigned __int64 v2 = 0;',
+      'unsigned int v3;',
+      'unsigned int v4;',
+      'unsigned int v5 = m;',
+      'unsigned int v6 = n;',
+    ],
+    stmts: [
+      'for (v3 = 0; (int)v3 < (int)v5; ++v3) {',
+      'v1 = v2;',
+      'for (v4 = 0; (int)v4 < (int)v6; ++v4) {',
+      'v1 = (unsigned int)(v1 + 1);',
+      '}',
+      'v2 = v1;',
+      '}',
+      'return v2;',
+    ],
+  });
+  assert.equal(out.decls[0], 'unsigned int v1;');
+  assert.equal(out.decls[1], 'unsigned int v2 = 0;');
+  assert.equal(out.decls[2], 'int v3;');
+  assert.equal(out.decls[3], 'int v4;');
+  assert.equal(out.decls[4], 'int v5 = m;');
+  assert.equal(out.decls[5], 'int v6 = n;');
+  assert.equal(out.stmts[0], 'for (v3 = 0; v3 < v5; ++v3) {');
+  assert.equal(out.stmts[2], 'for (v4 = 0; v4 < v6; ++v4) {');
+  assert.equal(out.stmts[3], '++v1;');
+});
+
+test('narrows fits32 locals passed to printf and with dead initializers, and promotes signed-only params', () => {
+  const out = runTidy({
+    sig: 'int f(unsigned int a1, unsigned int a2, unsigned __int64 a3)',
+    params: [['a1', 'unsigned int'], ['a2', 'unsigned int'], ['a3', 'unsigned __int64']],
+    decls: ['unsigned __int64 v2 = a3;'],
+    stmts: [
+      'v2 = 0;',
+      'while ((int)a1 > 0) {',
+      'v2 = (unsigned int)(v2 + 1);',
+      'if ((unsigned int)v2 == 5) {',
+      'v2 = 0xFFFFFFFF;',
+      'break;',
+      '}',
+      'a1 = a1 - 1;',
+      '}',
+      '__printf_chk(1, __hexlit0__, v2);',
+      'return (int)a2 < 0 ? 0 : (int)a2;',
+    ],
+  });
+  assert.equal(out.decls[0], 'unsigned int v2 = a3;');
+  assert.match(out.sig, /\bint a1\b/);
+  assert.match(out.sig, /\bint a2\b/);
+  assert.equal(out.stmts[1], 'while (a1 > 0) {');
+  assert.equal(out.stmts[2], '++v2;');
+  assert.equal(out.stmts[3], 'if (v2 == 5) {');
+  assert.equal(out.stmts[10], 'return a2 < 0 ? 0 : a2;');
+});
+
+test('parses function-pointer casts and strips redundant ptr, void*, sub_*, shift, and small-uint casts while protecting float and ptr-sub', () => {
+  const out = runTidy({
+    params: [
+      ['p', 'const int *'],
+      ['vp', 'void *'],
+      ['buf', 'const char *'],
+      ['p1', 'int *'],
+      ['p2', 'int *'],
+      ['fn', 'unsigned __int64'],
+      ['f', 'double'],
+      ['c', 'unsigned __int8'],
+      ['idx', 'unsigned int'],
+    ],
+    decls: [
+      'unsigned __int8 stack_buf[64] = {0};',
+      'unsigned __int64 tid;',
+      'int r;',
+      'unsigned int u;',
+      'unsigned __int64 off;',
+    ],
+    stmts: [
+      'r = *(_DWORD *)((unsigned __int64)p + 0) + *(_DWORD *)((unsigned __int64)vp + 4);',
+      'if ((unsigned __int64)buf == 0) {',
+      'return 0;',
+      '}',
+      'r = pthread_create((pthread_t *)(unsigned __int64)(stack_buf + 40), (const pthread_attr_t *)0, (void *(*)(void *))(unsigned __int64)&global_1000, (void *)stack_buf);',
+      'pthread_join((pthread_t)tid, (void **)0);',
+      'r = (unsigned int)((unsigned __int64 (*)(unsigned __int64))fn)(tid);',
+      'r = (unsigned int)sub_17AC(5);',
+      'off = (unsigned __int64)idx << 4;',
+      'if ((unsigned int)c <= 64) {',
+      'u = (unsigned int)(int)f;',
+      '}',
+      'off = ((unsigned __int64)p1 - (unsigned __int64)p2) >> 2;',
+      'r = *(_DWORD *)(vp + off);',
+      'return (unsigned __int64)sub_1D5C(r);',
+    ],
+  });
+  assert.equal(out.stmts[0], 'r = *(_DWORD *)p + *(_DWORD *)(vp + 4);');
+  assert.equal(out.stmts[1], 'if (buf == 0) {');
+  assert.equal(out.stmts[4], 'r = pthread_create((pthread_t *)(stack_buf + 40), 0, (void *(*)(void *))&global_1000, stack_buf);');
+  assert.equal(out.stmts[5], 'pthread_join(tid, 0);');
+  assert.equal(out.stmts[6], 'r = ((unsigned __int64 (*)(unsigned __int64))fn)(tid);');
+  assert.equal(out.stmts[7], 'r = sub_17AC(5);');
+  assert.equal(out.stmts[8], 'off = 16ULL * idx;');
+  assert.equal(out.stmts[9], 'if (c <= 64) {');
+  assert.equal(out.stmts[10], 'u = (int)f;');
+  assert.doesNotMatch(out.stmts[10], /=\s*(?:\(unsigned int\)\s*)?f;/);
+  assert.equal(out.stmts[12], 'off = ((unsigned __int64)p1 - (unsigned __int64)p2) >> 2;');
+  assert.equal(out.stmts[14], 'return sub_1D5C(r);');
+});
