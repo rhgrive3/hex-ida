@@ -4447,6 +4447,18 @@ function emitBlockStatements(block, out, ctx, indent) {
     } else if (inst.op === OP.CALL) {
       const c = callRecord(inst, ctx);
       if (shouldFoldRuntimeCall(c.name, { expert: ctx.opts.expert })) {
+        const foldedDst = callResultValue(inst, ctx);
+        const foldedDstName = foldedDst ? ctx.materialNames.get(foldedDst.id) : null;
+        if (foldedDstName && /^_?objc_(?:retain|retainAutoreleasedReturnValue|autoreleaseReturnValue|retainAutorelease|retainAutoreleaseReturnValue|unsafeClaimAutoreleasedReturnValue)$/.test(c.name)) {
+          const arg0Val = c.args && c.args.length > 0 ? c.args[0] : null;
+          if (arg0Val) {
+            const arg0Text = renderValue(arg0Val, ctx, { preferExpr: true });
+            const extra = { source: callSource(inst, c, ctx) };
+            const copyNode = line('stmt', indent, `${foldedDstName} = ${arg0Text};`, inst.row, inst.address, extra);
+            out.push(copyNode);
+            continue;
+          }
+        }
         recordSuppression(ctx, inst, `folded runtime noise: ${c.name}`, 'omit-runtime-noise-call'); continue;
       }
       const call = renderCall(inst, ctx);

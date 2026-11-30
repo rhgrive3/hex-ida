@@ -956,6 +956,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (!v || opaque.has(name)) return false;
     const uses = allUses;
     if (addrTaken(uses, name)) return false;
+    if ((mode === 'low' || v.param) && !(uses.get(name) ?? []).some((u) => !isLhs(u.path))) return false;
     const before = envWith([]);
     const after = envWith([[name, type]]);
     // every narrowed name is checked again: one narrowing can change another's context
@@ -1006,6 +1007,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       if (!isInt(v.type) || v.type.w !== 64 || v.type.s) continue;
       if (/^(?:sp|__)/.test(name)) continue;
       if (mode === 'fits' && v.param) continue;
+      if ((mode === 'low' || v.param) && !(allUses.get(name) ?? []).some((u) => !isLhs(u.path))) continue;
       cand.add(name);
     }
     if (cand.size >= 2) {

@@ -3463,6 +3463,10 @@ function idaStyleCore(lines, options) {
         reads += readsHere;
         if (!readsHere) {
           if (!ownWrite) { ok = false; break; }
+          if (rhs != null && /(?:&global_|^\s*\(uintptr_t\)|^\s*\((?:_QWORD|uint64|void)\s*\*\))/.test(rhs)) {
+            ok = false;
+            break;
+          }
           continue;
         }
         const casted = (r.code.match(castedReadRe) || []).length;

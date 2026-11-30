@@ -727,6 +727,18 @@ export const WASM_GENERAL_LIBC_SPECS = {
   objc_msgSend: { hdr: null, proto: 'extern uint64 objc_msgSend(uint64, uint64, ...);', ret: 'x0', call: 'objc_msgSend(x0, x1)', regs: ['x0', 'x1'] },
   objc_retain: { hdr: null, proto: 'extern uint64 objc_retain(uint64);', ret: 'x0', call: 'objc_retain(x0)', regs: ['x0'] },
   objc_release: { hdr: null, proto: 'extern void objc_release(uint64);', ret: 'void', call: 'objc_release(x0)', regs: ['x0'] },
+  objc_storeStrong: { hdr: null, proto: 'extern void objc_storeStrong(uint64, uint64);', ret: 'void', call: 'objc_storeStrong(x0, x1)', regs: ['x0', 'x1'] },
+  objc_storeWeak: { hdr: null, proto: 'extern uint64 objc_storeWeak(uint64, uint64);', ret: 'x0', call: 'objc_storeWeak(x0, x1)', regs: ['x0', 'x1'] },
+  objc_loadWeakRetained: { hdr: null, proto: 'extern uint64 objc_loadWeakRetained(uint64);', ret: 'x0', call: 'objc_loadWeakRetained(x0)', regs: ['x0'] },
+  objc_destroyWeak: { hdr: null, proto: 'extern void objc_destroyWeak(uint64);', ret: 'void', call: 'objc_destroyWeak(x0)', regs: ['x0'] },
+  _ZdlPv: { hdr: null, proto: 'extern void _ZdlPv(uint64);', ret: 'void', call: '_ZdlPv(x0)', regs: ['x0'] },
+  __ZdlPv: { hdr: null, proto: 'extern void __ZdlPv(uint64);', ret: 'void', call: '__ZdlPv(x0)', regs: ['x0'] },
+  _ZdaPv: { hdr: null, proto: 'extern void _ZdaPv(uint64);', ret: 'void', call: '_ZdaPv(x0)', regs: ['x0'] },
+  __ZdaPv: { hdr: null, proto: 'extern void __ZdaPv(uint64);', ret: 'void', call: '__ZdaPv(x0)', regs: ['x0'] },
+  _Znwm: { hdr: null, proto: 'extern uint64 _Znwm(uint64);', ret: 'x0', call: '_Znwm(x0)', regs: ['x0'] },
+  __Znwm: { hdr: null, proto: 'extern uint64 __Znwm(uint64);', ret: 'x0', call: '__Znwm(x0)', regs: ['x0'] },
+  _Znam: { hdr: null, proto: 'extern uint64 _Znam(uint64);', ret: 'x0', call: '_Znam(x0)', regs: ['x0'] },
+  __Znam: { hdr: null, proto: 'extern uint64 __Znam(uint64);', ret: 'x0', call: '__Znam(x0)', regs: ['x0'] },
   __ctype_b_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_b_loc()', regs: ['x0'], needUintptr: true },
   __ctype_tolower_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_tolower_loc()', regs: ['x0'], needUintptr: true },
   __ctype_toupper_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_toupper_loc()', regs: ['x0'], needUintptr: true },
@@ -1498,12 +1510,19 @@ function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
       || trimmed === '}'
       || trimmed.startsWith('return ')
       || trimmed.startsWith('goto ')
-      || /^[A-Za-z_][A-Za-z0-9_]*:\s*$/.test(trimmed)
+      || trimmed === 'break;'
+      || /^(?:case\b[^:]*|default|[A-Za-z_][A-Za-z0-9_]*):\s*$/.test(trimmed)
     ) {
       return true;
     }
-    // Stop at a prior call statement
-    if (/\b(?:sub_[0-9A-Fa-f]+|[A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*;$/.test(trimmed) && !trimmed.includes('__hex_')) {
+    // Stop at a prior call statement (direct or indirect), but preserve its return register (x0/d0) as defined
+    const isPriorCall = (
+      (/\b(?:sub_[0-9A-Fa-f]+|[A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*;$/.test(trimmed) && !trimmed.includes('__hex_'))
+      || /\)\s*\([^;]*\)\s*;$/.test(trimmed)
+    );
+    if (isPriorCall) {
+      if (/^x0\s*=/.test(trimmed) && maxInt < 0) maxInt = 0;
+      if (/^d0\s*=/.test(trimmed) && maxFp < 0) maxFp = 0;
       return true;
     }
     const xm = trimmed.match(/^x([0-7])\s*=/);
@@ -1546,6 +1565,7 @@ function scanArm64EntryArgRegs(bytes) {
   let writtenFp = 0;
   let readFp = 0;
   let decoded = 0;
+  let isTailThunk = false;
 
   const markReadInt = (r) => {
     if (r >= 0 && r <= 7 && (writtenInt & (1 << r)) === 0) readInt |= (1 << r);
@@ -1581,16 +1601,18 @@ function scanArm64EntryArgRegs(bytes) {
       || ((w & 0xFC000000) >>> 0) === 0x14000000
     ) {
       if (readInt === 0 && readFp === 0) return null;
+      isTailThunk = true;
       decoded += 1;
       break;
     }
-    // RET / RETAA / RETAB / BL
-    if (
-      w === 0xD65F03C0
-      || w === 0xD65F0BFF
-      || w === 0xD65F0FFF
-      || ((w & 0xFC000000) >>> 0) === 0x94000000
-    ) {
+    // BL: if reached with no arg reads/writes yet (e.g. prologue -> base ctor call), do not falsely claim 0 args
+    if (((w & 0xFC000000) >>> 0) === 0x94000000) {
+      if (readInt === 0 && readFp === 0 && (writtenInt & 0xFF) === 0 && (writtenFp & 0xFF) === 0) return null;
+      decoded += 1;
+      break;
+    }
+    // RET / RETAA / RETAB
+    if (w === 0xD65F03C0 || w === 0xD65F0BFF || w === 0xD65F0FFF) {
       decoded += 1;
       break;
     }
@@ -1706,6 +1728,17 @@ function scanArm64EntryArgRegs(bytes) {
       decoded += 1;
       continue;
     }
+    // 5b. AdvSIMD modified immediate (MOVI / MVNI / FMOV vector imm) & self-EOR (zeroing Vd)
+    if (((w & 0x9F000400) >>> 0) === 0x0F000400) {
+      markWriteFp(rd);
+      decoded += 1;
+      continue;
+    }
+    if (((w & 0xBFE0FC00) >>> 0) === 0x2E201C00 && rn === rm) {
+      markWriteFp(rd);
+      decoded += 1;
+      continue;
+    }
     // 6. Scalar FP data processing
     if ((op0 & 0x07) === 0x07 && ((w >>> 24) & 0x1F) === 0x1E) {
       const bit21 = (w >>> 21) & 1;
@@ -1752,7 +1785,7 @@ function scanArm64EntryArgRegs(bytes) {
   for (let r = 0; r < 8; r += 1) {
     if ((readFp & (1 << r)) !== 0) fpCount = r + 1;
   }
-  return { intCount, fpCount };
+  return { intCount, fpCount, isTailThunk };
 }
 
 function extractIndirectBranchTableVas(words, baseAddr) {
@@ -2987,15 +3020,17 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
           const scanned = scanArm64EntryArgRegs(calleeBytes);
           if (scanned) {
-            argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: true };
+            argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: !scanned.isTailThunk, isTailThunk: !!scanned.isTailThunk };
           }
         }
 
+        const isObjcMsgSendStub = typeof rawSym === 'string' && /^_?objc_msgSend(?:Super2?)?\$/.test(rawSym);
+
         // Priority 3: Caller-side defined argument registers before call site
-        if (!argSpec) {
+        if (!argSpec || argSpec.isTailThunk) {
           const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
-          let bestInt = 0;
-          let bestFp = 0;
+          let bestInt = argSpec ? argSpec.intCount : 0;
+          let bestFp = argSpec ? argSpec.fpCount : 0;
           let foundCaller = false;
           for (let li = 0; li < outLines.length; li += 1) {
             if (!outLines[li].includes(bareNeedle)) continue;
@@ -3009,7 +3044,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           if (foundCaller) {
             argSpec = { intCount: bestInt, fpCount: bestFp, proven: false };
             hasUnprovenCallArgs = true;
-          } else if (cName) {
+          } else if (!argSpec && cName) {
             // Named symbol with no callee bytes and no caller-set regs -> heuristic 0-arg call
             argSpec = { intCount: 0, fpCount: 0, proven: false };
             hasUnprovenCallArgs = true;
@@ -3022,6 +3057,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         const callArgs = [];
         const paramTypes = [];
         for (let k = 0; k < argSpec.intCount; k += 1) {
+          if (isObjcMsgSendStub && k === 1) continue;
           callArgs.push(`x${k}`);
           paramTypes.push('uint64');
           extraRegs.add(`x${k}`);
@@ -3509,7 +3545,11 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         for (const m of cluster) {
           const delta = Number(m.addr - base.addr);
           if (delta === 0) {
-            blockLines.push(`#define global_${m.hex} (__hex_global_${base.hex}_buf[0])`);
+            if (lastNonZero >= 0) {
+              blockLines.push(`#define global_${m.hex} (*(uint64 *)((uint8_t *)__hex_global_${base.hex}_buf))`);
+            } else {
+              blockLines.push(`#define global_${m.hex} (__hex_global_${base.hex}_buf[0])`);
+            }
           } else {
             needUint8 = true;
             blockLines.push(`#define global_${m.hex} (*(uint64 *)((uint8_t *)__hex_global_${base.hex}_buf + ${delta}))`);

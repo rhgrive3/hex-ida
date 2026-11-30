@@ -321,11 +321,19 @@ export function inferTypes(model) {
  */
 export function signatureOf(name, types, notes, funcAddr) {
   const rt = (notes && notes.typeOf(funcAddr, 'ret')) || (types.ret ? types.ret.type : 'void');
-  const args = types.args.map((a) => {
-    const t = (notes && notes.typeOf(funcAddr, 'a' + a.index)) || (a.type === 'unknown' ? 'int64' : a.type);
-    const n = (notes && notes.varName(funcAddr, 'a' + a.index)) || ('a' + (a.index + 1));
-    return t + ' ' + n;
-  });
+  const byIdx = new Map();
+  let maxIdx = -1;
+  for (const a of types.args) {
+    byIdx.set(a.index, a);
+    if (a.index > maxIdx) maxIdx = a.index;
+  }
+  const args = [];
+  for (let i = 0; i <= maxIdx; i++) {
+    const a = byIdx.get(i);
+    const t = (notes && notes.typeOf(funcAddr, 'a' + i)) || (!a || a.type === 'unknown' ? 'int64' : a.type);
+    const n = (notes && notes.varName(funcAddr, 'a' + i)) || ('a' + (i + 1));
+    args.push(t + ' ' + n);
+  }
   return (rt === 'unknown' ? 'int64' : rt) + ' ' + (name || 'sub') + '(' + (args.length ? args.join(', ') : 'void') + ')';
 }
 

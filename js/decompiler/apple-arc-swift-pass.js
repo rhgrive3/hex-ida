@@ -286,6 +286,7 @@ function rewriteDirectObjcMsgSendInLine(line, stats, depth = 0, initialInBlockCo
 }
 
 function foldArcPassthroughInLine(line, stats, initialInBlockComment = false) {
+  if (/^\s*extern\b/.test(line)) return line;
   let cur = line;
   let changed = true;
   let guard = 0;

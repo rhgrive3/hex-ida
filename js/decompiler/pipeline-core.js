@@ -1026,11 +1026,11 @@ function stackFrameOffset(loc, addr) {
   const key = typeof loc?.key === 'string' ? loc.key : '';
   const canonical = /^stack:([+-]?\d+)$/.exec(key);
   if (canonical) {
-    try { return BigInt(canonical[1]); } catch { /* fall through */ }
+    try { return BigInt.asIntN(64, BigInt(canonical[1])); } catch { /* fall through */ }
   }
   const raw = loc?.disp ?? addr?.disp;
   if (raw != null) {
-    try { return BigInt(raw); } catch { /* fall through */ }
+    try { return BigInt.asIntN(64, BigInt(raw)); } catch { /* fall through */ }
   }
   return null;
 }
