@@ -71,11 +71,13 @@ const LABEL_RE = /^\s*(loc_[0-9a-fA-F]+)\s*:\s*$/;
 const UNCOND_GOTO_RE = /^\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/;
 const COND_GOTO_RE = /^(\s*)if\s*\((.*)\)\s*goto\s+(loc_[0-9a-fA-F]+)\s*;\s*$/;
 const ANY_GOTO_RE = /\bgoto\s+(loc_[0-9a-fA-F]+)\s*;/g;
+const GOTO_WORD_RE = /\bgoto\b/g;
 const CASE_PREFIX_RE = /^\s*(?:case\b|default\b)/;
 const COMMENT_RE = /^\s*\/\*.*\*\/\s*$/;
 const LOOP_OPENER_RE = /^\s*(?:while|for)\s*\(|^\s*do\b/;
 const KEYWORD_STATEMENT_RE = /^(?:break|continue)\s*;\s*$/;
 const EDGE_WARNING_RE = /^(\d+) control-flow edge\(s\) remain explicit because a safe source structure was not proven\.$/;
+const LEADING_WS_LEN_RE = /^\s*/;
 const SIDE_EFFECT_OPS = new Set([OP.CALL, OP.STORE, OP.CLOBBER, OP.UNKNOWN, OP.RET, OP.BR, OP.CBR]);
 // Dropping a redundant branch also drops the evaluation that produced the
 // condition, so the proof must cover every way that evaluation can be observed.
@@ -99,6 +101,12 @@ const MAX_LOOP_WRAP_ROUNDS = 512;
 // this revision removed.  A region larger than this is refused, not guessed.
 const MAX_REGION_WALK = 256;
 const EMPTY_GOTO_TARGETS = Object.freeze([]);
+const INDENT_CACHE = Array.from({ length: 16 }, (_, i) => '    '.repeat(i));
+
+function indentSpaces(n) {
+  const clamped = n > 0 ? n : 0;
+  return clamped < INDENT_CACHE.length ? INDENT_CACHE[clamped] : '    '.repeat(clamped);
+}
 
 function textOf(line) {
   return typeof line?.text === 'string' ? line.text : '';
@@ -121,72 +129,83 @@ function labelNameOf(line) {
  */
 function indentOf(line) {
   if (Number.isFinite(line?.indent)) return Math.max(0, Math.trunc(line.indent));
-  return /^\s*/.exec(textOf(line))[0].length;
-}
-
-/** Braces are counted on code only: comments and string bodies never open a block. */
-function stripNonCode(text) {
-  let out = '';
-  let inQuote = null;
-  let inBlockComment = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        inBlockComment = false;
-        out += ' ';
-        i += 1;
-      }
-      continue;
-    }
-    if (inQuote !== null) {
-      if (ch === '\\' && i + 1 < text.length) {
-        i += 1;
-      } else if (ch === inQuote) {
-        out += inQuote + inQuote;
-        inQuote = null;
-      }
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      break;
-    }
-    if (ch === '/' && next === '*') {
-      inBlockComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-      continue;
-    }
-    out += ch;
-  }
-  return out;
+  return LEADING_WS_LEN_RE.exec(textOf(line))[0].length;
 }
 
 /**
- * Braces can only be lost by `stripNonCode` when the line actually carries a
- * brace character, so a line without one never needs the two replacement passes.
- * Most rendered lines are in that class, which is what keeps the per-pass brace
- * scans from paying a regex per line.
+ * Scans code-only braces in `text` without allocating an intermediate stripped
+ * string, updating `braceStack` and returning `{ seq, opener, hasOpenBrace }`.
+ */
+function scanLineBraces(text, braceStack) {
+  let seq = null;
+  let opener = null;
+  let hasOpenBrace = false;
+  const len = text.length;
+
+  // Fast path: no quotes and no comments on this line.
+  if (!text.includes('"') && !text.includes("'") && !text.includes('/')) {
+    for (let i = 0; i < len; i += 1) {
+      const ch = text.charCodeAt(i);
+      if (ch === 123 /* '{' */) {
+        braceStack.push(text);
+        hasOpenBrace = true;
+        (seq ??= []).push(1);
+      } else if (ch === 125 /* '}' */) {
+        opener = braceStack.pop() ?? null;
+        (seq ??= []).push(-1);
+      }
+    }
+    return { seq, opener, hasOpenBrace };
+  }
+
+  let inQuote = 0;
+  let inBlockComment = false;
+  for (let i = 0; i < len; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (inBlockComment) {
+      if (ch === 42 /* '*' */ && text.charCodeAt(i + 1) === 47 /* '/' */) {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inQuote !== 0) {
+      if (ch === 92 /* '\\' */ && i + 1 < len) {
+        i += 1;
+      } else if (ch === inQuote) {
+        inQuote = 0;
+      }
+      continue;
+    }
+    if (ch === 47 /* '/' */) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 47 /* '/' */) break;
+      if (next === 42 /* '*' */) {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+    } else if (ch === 34 /* '"' */ || ch === 39 /* "'" */) {
+      inQuote = ch;
+      continue;
+    } else if (ch === 123 /* '{' */) {
+      braceStack.push(text);
+      hasOpenBrace = true;
+      (seq ??= []).push(1);
+    } else if (ch === 125 /* '}' */) {
+      opener = braceStack.pop() ?? null;
+      (seq ??= []).push(-1);
+    }
+  }
+  return { seq, opener, hasOpenBrace };
+}
+
+/**
+ * Braces can only be lost by comment/string stripping when the line actually
+ * carries a brace character, so a line without one never pays any brace scan.
  */
 function mayCarryBraces(text) {
   return text.includes('{') || text.includes('}');
-}
-
-function isCloserText(text) {
-  return text.trim() === '}';
-}
-
-/**
- * A line that closes a compound statement, including `} else {` and the
- * `} while (...);` of a `do` loop.  A label may only introduce a statement, so
- * placing one of these directly after a label is not C.
- */
-function startsWithCloseBrace(value) {
-  return /^\s*\}/.test(typeof value === 'string' ? value : textOf(value));
 }
 
 function gotoTargetsIn(text) {
@@ -223,7 +242,7 @@ function analyzeLines(lines) {
   const count = lines.length;
   const info = {
     lines, count, steps: 0,
-    raw: new Array(count), trim: new Array(count), indent: new Array(count),
+    raw: new Array(count), trim: new Array(count), indent: new Int32Array(count),
     labelRaw: new Array(count), labelLower: new Array(count),
     uncond: new Array(count), cond: new Array(count),
     gotoTargets: new Array(count),
@@ -247,20 +266,10 @@ function analyzeLines(lines) {
     let opener = null;
     let hasOpenBrace = false;
     if (mayCarryBraces(text)) {
-      const code = stripNonCode(text);
-      let seq = null;
-      for (let ci = 0; ci < code.length; ci += 1) {
-        const ch = code.charCodeAt(ci);
-        if (ch === 123 /* '{' */) {
-          braceStack.push(text);
-          hasOpenBrace = true;
-          (seq ??= []).push(1);
-        } else if (ch === 125 /* '}' */) {
-          opener = braceStack.pop() ?? null;
-          (seq ??= []).push(-1);
-        }
-      }
-      info.braceCache[index] = seq;
+      const scanned = scanLineBraces(text, braceStack);
+      opener = scanned.opener;
+      hasOpenBrace = scanned.hasOpenBrace;
+      info.braceCache[index] = scanned.seq;
     } else {
       info.braceCache[index] = null;
     }
@@ -280,18 +289,20 @@ function analyzeLines(lines) {
     const label = trimmed.length >= 5 && trimmed.charCodeAt(trimmed.length - 1) === 58 /* ':' */
       && trimmed.startsWith('loc_') ? LABEL_RE.exec(text) : null;
     if (label) {
+      const lower = label[1].toLowerCase();
       info.labelRaw[index] = label[1];
-      info.labelLower[index] = label[1].toLowerCase();
-      info.occurrences.set(info.labelLower[index], (info.occurrences.get(info.labelLower[index]) ?? 0) + 1);
-      const at = info.labelAt.get(info.labelLower[index]);
-      if (at) at.push(index); else info.labelAt.set(info.labelLower[index], [index]);
+      info.labelLower[index] = lower;
+      info.occurrences.set(lower, (info.occurrences.get(lower) ?? 0) + 1);
+      const at = info.labelAt.get(lower);
+      if (at) at.push(index); else info.labelAt.set(lower, [index]);
     }
     info.labelKind[index] = line?.kind === 'label' ? 1 : 0;
     info.closer[index] = trimmed === '}' ? 1 : 0;
     const targets = gotoTargetsIn(text);
     info.gotoTargets[index] = targets;
     if (targets.length > 0) {
-      for (const target of targets) {
+      for (let t = 0; t < targets.length; t += 1) {
+        const target = targets[t];
         const at = info.jumpsTo.get(target);
         if (at) at.push(index); else info.jumpsTo.set(target, [index]);
       }
@@ -335,20 +346,6 @@ function analyzeLines(lines) {
   return info;
 }
 
-/** Cached brace delta sequence of a line, in text order.  Null when it has none. */
-function braceSeqOf(info, index) {
-  const cached = info.braceCache[index];
-  if (cached !== undefined) return cached;
-  let seq = null;
-  if (mayCarryBraces(info.raw[index])) {
-    for (const character of stripNonCode(info.raw[index])) {
-      if (character === '{' || character === '}') (seq ??= []).push(character === '{' ? 1 : -1);
-    }
-  }
-  info.braceCache[index] = seq;
-  return seq;
-}
-
 /**
  * The label-introduces-a-statement invariant: every `loc_` label must be
  * followed, through other labels, blank lines and comments, by an actual
@@ -370,7 +367,7 @@ function labelAtEndOfBlock(lines, info = null) {
     const trivial = state.blank[index] === 1 || state.comment[index] === 1
       || state.labelLower[index] != null || state.caseLine[index] === 1;
     violationFrom[index] = trivial ? violationFrom[index + 1]
-      : (startsWithCloseBrace(state.raw[index]) ? 1 : 0);
+      : (state.trim[index].charCodeAt(0) === 125 /* '}' */ ? 1 : 0);
   }
   for (let index = 0; index < count; index += 1) {
     state.steps += 1;
@@ -383,8 +380,8 @@ function labelAtEndOfBlock(lines, info = null) {
 }
 
 /** The last line of a plain line list is a label, so closing a block after it is not C. */
-function regionEndsWithLabel(regionLines) {
-  for (let index = regionLines.length - 1; index >= 0; index -= 1) {
+function regionEndsWithLabel(regionLines, limit = regionLines.length) {
+  for (let index = limit - 1; index >= 0; index -= 1) {
     const text = textOf(regionLines[index]).trim();
     if (!text || COMMENT_RE.test(text)) continue;
     return labelNameOf(regionLines[index]) != null;
@@ -433,10 +430,10 @@ function guardRegionIndex(info, from, target) {
     if (info.comment[index]) continue;
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < base) return null;
-    const seq = braceSeqOf(info, index);
+    const seq = info.braceCache[index];
     if (seq) {
-      for (const delta of seq) {
-        depth += delta;
+      for (let s = 0; s < seq.length; s += 1) {
+        depth += seq[s];
         if (depth < 0) return null;
       }
     }
@@ -471,7 +468,7 @@ function conditionIsProvenPure(line, ir) {
   if (!ir || !instruction || instruction.op !== OP.CBR) return false;
   const operands = Array.isArray(instruction.args) ? instruction.args : null;
   if (!operands?.length) return false;
-  const pending = [...operands];
+  const pending = operands.slice();
   const seen = new Set();
   let steps = 0;
   while (pending.length > 0) {
@@ -487,14 +484,23 @@ function conditionIsProvenPure(line, ir) {
       || definition.extra?.volatile === true || definition.extra?.atomic === true) return false;
     if (SIDE_EFFECT_OPS.has(definition.op) || MAY_FAULT_OPS.has(definition.op)) return false;
     if (definition.op === OP.BIN && MAY_FAULT_BIN_SUBS.has(String(definition.sub ?? '').toLowerCase())) return false;
-    for (const argument of definition.args || []) pending.push(argument);
-    for (const incoming of definition.incoming || []) pending.push(incoming?.value ?? null);
+    const args = definition.args;
+    if (args) for (let i = 0; i < args.length; i += 1) pending.push(args[i]);
+    const incoming = definition.incoming;
+    if (incoming) for (let i = 0; i < incoming.length; i += 1) pending.push(incoming[i]?.value ?? null);
   }
   return true;
 }
 
-function shiftLines(lines, delta) {
-  return lines.map((line) => (textOf(line).trim() ? { ...line, indent: Math.max(0, (line.indent ?? indentOf(line)) + delta) } : line));
+function pushShiftedLines(out, lines, start, end, delta) {
+  for (let i = start; i < end; i += 1) {
+    const line = lines[i];
+    if (textOf(line).trim()) {
+      out.push({ ...line, indent: Math.max(0, (line.indent ?? indentOf(line)) + delta) });
+    } else {
+      out.push(line);
+    }
+  }
 }
 
 function structuralLine(indent, kind, text, source) {
@@ -511,28 +517,24 @@ function closurePass(result, precomputedInfo = null) {
   const ir = result.ir;
   const info = precomputedInfo ?? analyzeLines(lines);
   const startSteps = precomputedInfo ? precomputedInfo.steps : 0;
-  const raw = info.raw;
   const out = [];
   const stats = { removedGotos: 0, removedLabels: 0, guardBlocks: 0, ifElseRegions: 0, loopWraps: 0 };
   let index = 0;
 
-  const push = (...added) => { for (const line of added) out.push(line); };
-  const drop = () => { stats.removedGotos += 1; };
-
   while (index < lines.length) {
     info.steps += 1;
-    const text = raw[index];
     const uncond = info.uncond[index];
     const cond = info.cond[index];
     const isJump = (uncond || (cond && !info.caseLine[index])) && info.gotoTargets[index].length === 1;
-    if (!isJump) { push(lines[index]); index += 1; continue; }
+    if (!isJump) { out.push(lines[index]); index += 1; continue; }
 
     const target = (uncond ? uncond[1] : cond[3]).toLowerCase();
 
     // --- if/else: two-sided region pair sharing one join -------------------
     const ifElse = buildIfElse({ lines, info, index, cond, target });
     if (ifElse) {
-      push(...ifElse.lines);
+      const added = ifElse.lines;
+      for (let a = 0; a < added.length; a += 1) out.push(added[a]);
       stats.removedGotos += ifElse.gotos;
       stats.ifElseRegions += 1;
       index = ifElse.next;
@@ -543,11 +545,13 @@ function closurePass(result, precomputedInfo = null) {
     if (cond) {
       const end = guardRegionIndex(info, index, target);
       if (end != null) {
-        const header = structuralLine(info.indent[index], 'ctrl', `if (!(${cond[2]})) {`,
-          mergeSource(lines[index].source, lines[end].source));
-        const footer = structuralLine(info.indent[index], 'ctrl', '}', mergeSource(lines[index].source, lines[end].source));
-        push(header, ...shiftLines(lines.slice(index + 1, end), 1), footer, lines[end]);
-        drop(); stats.guardBlocks += 1;
+        const merged = mergeSource(lines[index].source, lines[end].source);
+        out.push(structuralLine(info.indent[index], 'ctrl', `if (!(${cond[2]})) {`, merged));
+        pushShiftedLines(out, lines, index + 1, end, 1);
+        out.push(structuralLine(info.indent[index], 'ctrl', '}', merged));
+        out.push(lines[end]);
+        stats.removedGotos += 1;
+        stats.guardBlocks += 1;
         index = end + 1;
         continue;
       }
@@ -558,38 +562,49 @@ function closurePass(result, precomputedInfo = null) {
     if (end != null) {
       // Only the jump is dropped here; the label is re-examined by the orphan
       // sweep below so a jump from elsewhere keeps it.
-      if (cond && !conditionIsProvenPure(lines[index], ir)) { push(lines[index]); index += 1; continue; }
+      if (cond && !conditionIsProvenPure(lines[index], ir)) { out.push(lines[index]); index += 1; continue; }
       // A label introduces a statement.  When the jump is the only statement
       // its own block gave its label, removing the jump would leave `L: }`,
       // which is not C: the honest explicit jump stays instead.
-      const before = info.prevSig[index - 1] ?? -1;
+      const before = index > 0 ? info.prevSig[index - 1] : -1;
       const after = info.nextSig[index + 1] ?? lines.length;
-      if (after < end && startsWithCloseBrace(info.raw[after]) && before >= 0 && info.labelLower[before] != null) {
-        push(lines[index]); index += 1; continue;
+      if (after < end && info.trim[after].charCodeAt(0) === 125 /* '}' */ && before >= 0 && info.labelLower[before] != null) {
+        out.push(lines[index]); index += 1; continue;
       }
       // Only the jump line goes away: the transparent lines it skips over are
       // labels, comments and construct closers that still have to be there.
-      drop();
-      push(...lines.slice(index + 1, end));
+      stats.removedGotos += 1;
+      for (let k = index + 1; k < end; k += 1) out.push(lines[k]);
       index = end;
       continue;
     }
 
-    push(lines[index]);
+    out.push(lines[index]);
     index += 1;
   }
 
   // --- orphan labels: nothing addresses them any more -----------------------
-  const remaining = new Set();
-  for (const line of out) for (const target of gotoTargetsIn(textOf(line))) remaining.add(target);
+  let kept = out;
   info.steps += out.length;
-  const kept = out.filter((line) => {
-    const name = labelNameOf(line);
-    const lower = name == null ? null : name.toLowerCase();
-    if (lower == null || remaining.has(lower)) return true;
-    stats.removedLabels += 1;
-    return false;
-  });
+  if (info.occurrences.size > 0) {
+    const remaining = new Set();
+    for (let i = 0; i < out.length; i += 1) {
+      const targets = gotoTargetsIn(textOf(out[i]));
+      for (let t = 0; t < targets.length; t += 1) remaining.add(targets[t]);
+    }
+    let filtered = null;
+    for (let i = 0; i < out.length; i += 1) {
+      const line = out[i];
+      const name = labelNameOf(line);
+      if (name != null && !remaining.has(name.toLowerCase())) {
+        if (!filtered) filtered = out.slice(0, i);
+        stats.removedLabels += 1;
+        continue;
+      }
+      if (filtered) filtered.push(line);
+    }
+    if (filtered) kept = filtered;
+  }
 
   const progress = stats.removedGotos > 0 || stats.removedLabels > 0
     || stats.guardBlocks > 0 || stats.ifElseRegions > 0;
@@ -624,10 +639,10 @@ function buildIfElse({ lines, info, index, cond, target }) {
     if (info.blank[end]) continue;
     if (info.labelLower[end] != null) break;
     if (info.caseLine[end] || info.indent[end] < base) return null;
-    const seq = braceSeqOf(info, end);
+    const seq = info.braceCache[end];
     if (seq) {
-      for (const delta of seq) {
-        depth += delta;
+      for (let s = 0; s < seq.length; s += 1) {
+        depth += seq[s];
         if (depth < 0) return null;
       }
     }
@@ -662,10 +677,10 @@ function buildIfElse({ lines, info, index, cond, target }) {
       return null;
     }
     if (info.caseLine[close] || info.indent[close] < base) return null;
-    const seq = braceSeqOf(info, close);
+    const seq = info.braceCache[close];
     if (seq) {
-      for (const delta of seq) {
-        depth += delta;
+      for (let s = 0; s < seq.length; s += 1) {
+        depth += seq[s];
         if (depth < 0) return null;
       }
     }
@@ -677,7 +692,7 @@ function buildIfElse({ lines, info, index, cond, target }) {
   if (endLabel == null || endLabel !== join || !elseLines.length || !thenLines.length) return null;
   // Each region becomes the tail of a new compound statement, so neither may end
   // on a label: the canonical two-sided form would otherwise emit `L: }`.
-  if (regionEndsWithLabel(elseLines) || regionEndsWithLabel(thenLines.slice(0, -1))) return null;
+  if (regionEndsWithLabel(elseLines) || regionEndsWithLabel(thenLines, thenLines.length - 1)) return null;
 
   // Both labels must be private to this pair: a jump from outside would land
   // inside a branch that no longer matches the original ordering.  The pair's
@@ -686,17 +701,14 @@ function buildIfElse({ lines, info, index, cond, target }) {
   if (addressesOf(info, join) !== tailIndex) return null;
 
   const source = mergeSource(lines[index].source, lines[close].source);
-  const header = { kind: 'ctrl', indent: base, text: `if (${cond[2]}) {`, row: null, addr: null, note: null, source };
-  const separator = { kind: 'ctrl', indent: base, text: '} else {', row: null, addr: null, note: null, source };
-  const footer = { kind: 'ctrl', indent: base, text: '}', row: null, addr: null, note: null, source };
+  const built = [];
+  built.push({ kind: 'ctrl', indent: base, text: `if (${cond[2]}) {`, row: null, addr: null, note: null, source });
+  pushShiftedLines(built, elseLines, 0, elseLines.length, 1);
+  built.push({ kind: 'ctrl', indent: base, text: '} else {', row: null, addr: null, note: null, source });
+  pushShiftedLines(built, thenLines, 0, thenLines.length - 1, 1);
+  built.push({ kind: 'ctrl', indent: base, text: '}', row: null, addr: null, note: null, source });
   return {
-    lines: [
-      header,
-      ...shiftLines(elseLines, 1),
-      separator,
-      ...shiftLines(thenLines.slice(0, -1), 1),
-      footer,
-    ],
+    lines: built,
     gotos: 2,
     next: close + 1,
   };
@@ -740,7 +752,7 @@ function backwardLoopProof(ir, info, labelIndex, jumpIndex) {
   try {
     // The published spelling is `loc_<hex address>`; the address hex is the
     // only part that identifies the block.
-    spelled = BigInt(`0x${info.labelRaw[labelIndex].replace(/^loc_/i, '')}`);
+    spelled = BigInt(`0x${info.labelRaw[labelIndex].slice(4)}`);
   } catch { return false; }
   let address;
   try {
@@ -756,7 +768,8 @@ function backwardLoopProof(ir, info, labelIndex, jumpIndex) {
   const loops = ir.loops;
   let proven = false;
   if (Array.isArray(loops)) {
-    for (const loop of loops) {
+    for (let i = 0; i < loops.length; i += 1) {
+      const loop = loops[i];
       if (!loop || loop.header !== header) continue;
       const latches = loop.latches;
       if (latches instanceof Set ? latches.has(latch)
@@ -764,7 +777,10 @@ function backwardLoopProof(ir, info, labelIndex, jumpIndex) {
     }
   }
   if (!proven && Array.isArray(ir.backEdges)) {
-    proven = ir.backEdges.some((edge) => edge?.from === latch && edge?.to === header);
+    for (let i = 0; i < ir.backEdges.length; i += 1) {
+      const edge = ir.backEdges[i];
+      if (edge?.from === latch && edge?.to === header) { proven = true; break; }
+    }
   }
   if (!proven) return false;
   const dominators = ir.dominators;
@@ -798,7 +814,8 @@ function loopWrapCandidate(info, labelIndex) {
   const base = info.indent[labelIndex];
   let jumpIndex = -1;
   let shift = 0;
-  for (const at of jumps) {
+  for (let i = 0; i < jumps.length; i += 1) {
+    const at = jumps[i];
     if (at <= labelIndex) continue;
     if (jumpIndex >= 0) return null;
     jumpIndex = at;
@@ -821,10 +838,10 @@ function loopWrapCandidate(info, labelIndex) {
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < body) return null;
     if (info.keywordLine[index]) return null;
-    const seq = braceSeqOf(info, index);
+    const seq = info.braceCache[index];
     if (seq) {
-      for (const delta of seq) {
-        depth += delta;
+      for (let s = 0; s < seq.length; s += 1) {
+        depth += seq[s];
         if (depth < 0) return null;
       }
     }
@@ -836,22 +853,11 @@ function loopWrapCandidate(info, labelIndex) {
   // above as well, and a jump into the top of the new block means exactly what
   // the jump to the label meant.  A label nothing else addresses is dropped with
   // the jump it existed for.
-  const keepLabel = jumps.some((at) => at !== jumpIndex);
+  let keepLabel = false;
+  for (let i = 0; i < jumps.length; i += 1) {
+    if (jumps[i] !== jumpIndex) { keepLabel = true; break; }
+  }
   return { name, labelIndex, jumpIndex, base, shift, keepLabel };
-}
-
-function wrapLoop(lines, candidate) {
-  const source = mergeSource(lines[candidate.labelIndex].source, lines[candidate.jumpIndex].source);
-  const header = structuralLine(candidate.base, 'ctrl', 'while (1) {', source);
-  const footer = structuralLine(candidate.base, 'ctrl', '}', source);
-  return [
-    ...lines.slice(0, candidate.labelIndex),
-    ...(candidate.keepLabel ? [lines[candidate.labelIndex]] : []),
-    header,
-    ...shiftLines(lines.slice(candidate.labelIndex + 1, candidate.jumpIndex), candidate.shift),
-    footer,
-    ...lines.slice(candidate.jumpIndex + 1),
-  ];
 }
 
 /**
@@ -863,7 +869,6 @@ function wrapLoop(lines, candidate) {
  * that contains it.
  */
 function applyLoopWave(lines, descendingCandidates) {
-  if (descendingCandidates.length === 1) return wrapLoop(lines, descendingCandidates[0]);
   const out = [];
   let pos = 0;
   for (let i = descendingCandidates.length - 1; i >= 0; i -= 1) {
@@ -872,8 +877,7 @@ function applyLoopWave(lines, descendingCandidates) {
     if (candidate.keepLabel) out.push(lines[candidate.labelIndex]);
     const source = mergeSource(lines[candidate.labelIndex].source, lines[candidate.jumpIndex].source);
     out.push(structuralLine(candidate.base, 'ctrl', 'while (1) {', source));
-    const shifted = shiftLines(lines.slice(candidate.labelIndex + 1, candidate.jumpIndex), candidate.shift);
-    for (let j = 0; j < shifted.length; j += 1) out.push(shifted[j]);
+    pushShiftedLines(out, lines, candidate.labelIndex + 1, candidate.jumpIndex, candidate.shift);
     out.push(structuralLine(candidate.base, 'ctrl', '}', source));
     pos = candidate.jumpIndex + 1;
   }
@@ -881,12 +885,15 @@ function applyLoopWave(lines, descendingCandidates) {
   return out;
 }
 
-function wrapBackwardLoops(lines, ir, shouldAbort) {
+function wrapBackwardLoops(lines, ir, shouldAbort, initialInfo = null) {
   const stats = { loopWraps: 0, loopCandidates: 0, refusedLoopProof: 0, scanSteps: 0, rounds: 0 };
   let current = lines;
+  let reusedInfo = initialInfo;
   for (let round = 0; round < MAX_LOOP_WRAP_ROUNDS && stats.loopWraps < MAX_LOOP_WRAP_ROUNDS; round += 1) {
     if (shouldAbort?.()) break;
-    const info = analyzeLines(current);
+    const info = reusedInfo ?? analyzeLines(current);
+    const startSteps = reusedInfo ? reusedInfo.steps : 0;
+    reusedInfo = null;
     const wave = [];
     let minAdoptedStart = current.length;
     for (let index = current.length - 1; index >= 0; index -= 1) {
@@ -904,7 +911,7 @@ function wrapBackwardLoops(lines, ir, shouldAbort) {
       minAdoptedStart = candidate.labelIndex;
       if (stats.loopWraps + wave.length >= MAX_LOOP_WRAP_ROUNDS) break;
     }
-    stats.scanSteps += info.steps;
+    stats.scanSteps += info.steps - startSteps;
     stats.rounds += 1;
     if (!wave.length) break;
     current = applyLoopWave(current, wave);
@@ -944,6 +951,18 @@ export function eliminateAvoidableGotos(result, opts = {}, stats = null) {
   // map would be stale, and a stale map is worse than an honest goto.
   if (result.renderProvenance && typeof opts.onLinesChanged !== 'function') return finish(result);
 
+  // Fast exit: when no line mentions `goto` or `loc_`, no label can strand and
+  // no rule can fire, so skip allocating the full line-analysis tables.
+  let hasGotoOrLabel = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const t = textOf(lines[index]);
+    if (t.includes('goto') || t.includes('loc_')) { hasGotoOrLabel = true; break; }
+  }
+  if (!hasGotoOrLabel) {
+    totals.scanSteps += lines.length;
+    return finish(result);
+  }
+
   // The published text already renders a label with no statement under one
   // compound statement somewhere.  That is the producer's own defect, out of
   // this closure's scope, and nothing here may be published on top of it: the
@@ -953,12 +972,10 @@ export function eliminateAvoidableGotos(result, opts = {}, stats = null) {
   if (labelAtEndOfBlock(lines, entryInfo)) return finish(result);
   // No jump and no label means no rule in this file can change a line; most
   // published functions are in that class, so the pass is skipped outright.
-  let hasRuleInput = false;
-  for (let index = 0; index < lines.length; index += 1) {
-    if (entryInfo.gotoTargets[index].length || entryInfo.labelLower[index] != null) { hasRuleInput = true; break; }
-  }
+  let hasRuleInput = entryInfo.occurrences.size > 0 || entryInfo.jumpsTo.size > 0;
   if (!hasRuleInput) return finish(result);
   let current = lines;
+  let lastValidInfo = entryInfo;
 
   const runTextFixpoint = (initialInfo = null) => {
     let nextInfo = initialInfo;
@@ -967,7 +984,10 @@ export function eliminateAvoidableGotos(result, opts = {}, stats = null) {
       const outcome = closurePass({ ...result, lines: current }, nextInfo);
       totals.passes += 1;
       totals.scanSteps += outcome.steps;
-      if (!outcome.progress && nextInfo != null) return;
+      if (!outcome.progress && nextInfo != null) {
+        lastValidInfo = nextInfo;
+        return;
+      }
       const afterInfo = analyzeLines(outcome.lines);
       // A rewrite that would publish a label without a statement is a bug in the
       // rule that produced it, not a licence to emit the label.  The whole pass
@@ -979,6 +999,7 @@ export function eliminateAvoidableGotos(result, opts = {}, stats = null) {
       totals.ifElseRegions += outcome.stats.ifElseRegions;
       totals.loopWraps += outcome.stats.loopWraps;
       current = outcome.lines;
+      lastValidInfo = afterInfo;
       if (!outcome.progress) return;
       totals.scanSteps += afterInfo.steps;
       nextInfo = afterInfo;
@@ -989,7 +1010,7 @@ export function eliminateAvoidableGotos(result, opts = {}, stats = null) {
   // branch) still see the original line objects; then the IR-proven loop wraps;
   // then one more text fixpoint for the text the wraps rewrote.
   runTextFixpoint(entryInfo);
-  const wrap = wrapBackwardLoops(current, result.ir, opts.shouldAbort);
+  const wrap = wrapBackwardLoops(current, result.ir, opts.shouldAbort, lastValidInfo);
   totals.loopCandidates += wrap.stats.loopCandidates;
   totals.refusedLoopProof += wrap.stats.refusedLoopProof;
   totals.scanSteps += wrap.stats.scanSteps;
@@ -1008,12 +1029,34 @@ export function eliminateAvoidableGotos(result, opts = {}, stats = null) {
   if (current === lines || (totals.removedGotos === 0 && totals.removedLabels === 0
       && totals.guardBlocks === 0 && totals.ifElseRegions === 0 && totals.loopWraps === 0)) return finish(result);
 
-  const text = current.map((line) => textOf(line)).join('\n');
-  const residualGotos = (text.match(/\bgoto\b/g) ?? []).length;
+  const srcWarnings = result.warnings || [];
+  let hasEdgeWarning = false;
+  for (let i = 0; i < srcWarnings.length; i += 1) {
+    if (EDGE_WARNING_RE.test(srcWarnings[i])) { hasEdgeWarning = true; break; }
+  }
+
+  const pseudoLines = new Array(current.length);
+  const wantLabels = result.labels instanceof Set;
+  const labels = wantLabels ? new Set() : null;
+  let residualGotos = 0;
+
+  for (let i = 0; i < current.length; i += 1) {
+    const line = current[i];
+    const t = textOf(line);
+    pseudoLines[i] = `${indentSpaces(line.indent || 0)}${t}`;
+    if (wantLabels && line?.kind === 'label') {
+      labels.add(t.endsWith(':') ? t.slice(0, -1) : t);
+    }
+    if (hasEdgeWarning && t.includes('goto')) {
+      GOTO_WORD_RE.lastIndex = 0;
+      while (GOTO_WORD_RE.exec(t) !== null) residualGotos += 1;
+    }
+  }
+
   const warnings = [];
-  for (const warning of result.warnings || []) {
-    const edge = EDGE_WARNING_RE.exec(warning);
-    if (!edge) { warnings.push(warning); continue; }
+  for (let i = 0; i < srcWarnings.length; i += 1) {
+    const warning = srcWarnings[i];
+    if (!hasEdgeWarning || !EDGE_WARNING_RE.test(warning)) { warnings.push(warning); continue; }
     // The claim is only true while something is still explicit: republish the
     // counted residual, or drop the warning when the closure emptied it.
     if (residualGotos === 0) continue;
@@ -1023,12 +1066,10 @@ export function eliminateAvoidableGotos(result, opts = {}, stats = null) {
   const updated = {
     ...result,
     lines: current,
-    pseudocode: current.map((line) => `${'    '.repeat(Math.max(0, line.indent || 0))}${textOf(line)}`).join('\n'),
+    pseudocode: pseudoLines.join('\n'),
     warnings,
   };
-  if (result.labels instanceof Set) {
-    updated.labels = new Set(current.filter((line) => line?.kind === 'label').map((line) => textOf(line).replace(/:$/, '')));
-  }
+  if (wantLabels) updated.labels = labels;
   // The line array changed, so any derived artifact the caller holds — an
   // index-keyed render-provenance map in particular — is refreshed by the
   // caller's own hook, exactly as closeFunctionOutput does it.
