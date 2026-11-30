@@ -125,11 +125,7 @@ test('T5-P1-1: vendor-tainted seed cannot revive via CALLEE_NAME/CALLER_NAME and
 
   const res = rankCandidates({ goal, strings, program, symbols, limit: 40 });
   const vendorCand = res.candidates.find((c) => c.addr === vendorAddr);
-  if (vendorCand) {
-    const revived = vendorCand.reasons.filter((r) => r.code === REASON.CALLEE_NAME || r.code === REASON.CALLER_NAME);
-    assert.equal(revived.length, 0, 'tainted vendor seed must not be revived by CALLEE_NAME/CALLER_NAME');
-    assert.ok(vendorCand.reasons.some((r) => r.code === REASON.VENDOR), 'tainted vendor seed must carry VENDOR penalty');
-  }
+  assert.equal(vendorCand, undefined, 'tainted vendor seed must not be revived by CALLEE_NAME/CALLER_NAME');
 
   const dispatcher = res.candidates.find((c) => c.addr === dispatcherAddr);
   assert.ok(dispatcher, 'non-tainted dispatcher should remain a candidate');

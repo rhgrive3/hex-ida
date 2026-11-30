@@ -842,15 +842,17 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const mutatorMult = (wantsMutation && role !== 'non-value')
         ? (mutInfo.kind === 'mutator' ? 1.15 : mutInfo.kind === 'const-getter' ? 0.95 : 1)
         : 1;
-      const effScore = m.score * roleMult * mutatorMult;
       const v = getVendor(name);
       const isVendor = !!v;
       const vendorConflict = !!(v && vendorConflicts(goal.id, v));
+      const effectiveRoleMult = vendorConflict ? Math.min(roleMult, 1) : roleMult;
+      const effectiveMutatorMult = vendorConflict ? 1 : mutatorMult;
+      const effScore = m.score * effectiveRoleMult * effectiveMutatorMult;
       const leafLen = mutInfo.leafLen || name.length;
       const candAddr = resolveCandAddr(a);
       const candKey = candAddr.toString();
       const entry = {
-        a, candAddr, candKey, name, m, role, roleRank, roleMult, mutatorRank, mutatorMult,
+        a, candAddr, candKey, name, m, role, roleRank, roleMult: effectiveRoleMult, mutatorRank, mutatorMult: effectiveMutatorMult,
         effScore, isVendor, vendorConflict, leafLen,
       };
       const prev = bestByCand.get(candKey);
