@@ -576,3 +576,53 @@ loc_done:
   assert.match(reexec, /\(void\)foo\(/, 'liftReexecutableText must preserve (void) call casts');
   assert.match(reexec, /\(uintptr_t\)/, 'liftReexecutableText must preserve (uintptr_t) casts');
 });
+
+test('W6-L6: O0 register-spill chain, equality-only copy, store RHS cast strip, and signedness/reexecutable guards', () => {
+  // O0 width-preserving register-spill chain (`unsigned int v2 = x; int v1 = v2;`) folds and merges into `x`
+  const spillChain = style(`int single_if_w6(int x)
+{
+    uint32_t local_sp_c = 0;
+    uint64 x0 = x;
+    local_sp_c = (uint32_t)x0;
+    x0 = local_sp_c;
+    if (!((int32_t)x0 <= 0)) {
+        x0 = local_sp_c;
+        x0 = (uint32_t)(x0 << 1);
+        local_sp_c = (uint32_t)x0;
+    }
+    x0 = local_sp_c;
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(spillChain, /unsigned int v\d+ = x;/, 'O0 intermediate unsigned int register spill should collapse');
+  assert.match(spillChain, /if \(\s*x > 0\s*\)/, 'collapsed O0 parameter copy should merge into parameter x');
+
+  // Same-width equality-only copy (`unsigned int v2 = x;` only used in `==`/`!=` with small non-negative literals) folds
+  const eqOnly = style(`int eq_chain(int x)
+{
+    unsigned int v2 = x;
+    if (v2 == 0) return 10;
+    if (v2 != 1) return v2 != 2 ? -1 : 30;
+    return 20;
+}`);
+  assert.doesNotMatch(eqOnly, /unsigned int v2 = x;/, 'equality-only same-width copy should fold into x');
+  assert.match(eqOnly, /if \(\s*x == 0\s*\)/);
+
+  // Negative guard: unsigned relational comparison must NOT fold into signed int param
+  const relGuard = style(`int rel_guard(int x)
+{
+    unsigned int v2 = x;
+    if (v2 < 10u) return 1;
+    return 0;
+}`);
+  assert.match(relGuard, /v2 < 10|unsigned int/, 'unsigned relational compare must preserve unsignedness');
+
+  // Redundant same-type store RHS cast (`stack_buf[9] = (unsigned int)v2;` -> `stack_buf[9] = v2;`)
+  const storeCast = style(`void store_cast(int a1)
+{
+    unsigned int buf[16];
+    int v2 = a1 + 1;
+    buf[9] = (unsigned int)v2;
+    sink(buf);
+}`);
+  assert.doesNotMatch(storeCast, /buf\[9\] = \(unsigned int\)/, 'redundant same-type store RHS cast should be stripped');
+});
