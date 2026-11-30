@@ -1232,6 +1232,7 @@ function tidy(list) {
       }
       if (head?.t === 'sif' && !head.else.length && head.then.length >= 1 && head.then.length <= 6
           && !listHasLabel(head.then)
+          && !hasLoopLevel(head.then, 'break') && !hasLoopLevel(head.then, 'continue') && !listHasBareGroupLoopJump(head.then)
           && (head.then[head.then.length - 1].t === 'return' || (head.then[head.then.length - 1].t === 'stmt' && isReturnStmt(head.then[head.then.length - 1].rec.code)))
           && body.length > 1
           && !hasLoopLevel(body.slice(1), 'break') && !listHasBareGroupLoopJump(body.slice(1))) {
@@ -1251,6 +1252,7 @@ function tidy(list) {
       }
       if (last?.t === 'sif' && !last.else.length && last.then.length >= 1 && last.then.length <= 6
           && !listHasLabel(last.then)
+          && !hasLoopLevel(last.then, 'break') && !hasLoopLevel(last.then, 'continue') && !listHasBareGroupLoopJump(last.then)
           && (last.then[last.then.length - 1].t === 'return' || (last.then[last.then.length - 1].t === 'stmt' && isReturnStmt(last.then[last.then.length - 1].rec.code)))
           && body.length > 1
           && !hasLoopLevel(body, 'continue', body.length - 1)
@@ -1827,7 +1829,7 @@ function matchIfReturnBlock(rs, idx, ind) {
     const cur = rs[k];
     if (cur.blank) continue;
     if (cur.indent !== ind + 1) return null;
-    if (isLabelCode(cur.code) || isSimpleDeclCode(cur.code) || /[{}]/.test(cur.code)) return null;
+    if (isLabelCode(cur.code) || isSimpleDeclCode(cur.code) || /[{}]/.test(cur.code) || BREAK_OR_CONT_RE.test(cur.code) || /^(?:if|else|while|for|do|switch)\b/.test(cur.code)) return null;
     stmts.push(cur);
     if (stmts.length > 6) return null;
   }

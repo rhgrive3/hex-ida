@@ -301,7 +301,7 @@ test('IDA style folds a multi-statement division and a constant-guarded quotient
     } while ((uint32_t)x11 > 18);
     return (int32_t)x0;
 }`);
-  assert.match(out, /(?:\(int\))?v\d+ \/ 10/);
+  assert.match(out, /(?:\(int\))?v\d+ \/=? 10/);
   assert.doesNotMatch(out, /0x66666667|>> 34|>> 63/);
   assert.match(body(`int g(uint64 a1)
 {
@@ -591,7 +591,7 @@ int buf_demo(uint64 a1)
     return (int32_t)x8;
 }`);
   assert.match(out, /(?:unsigned __int8 stack_buf\[32\]|unsigned int stack_buf\[8\]) = \{0\}; \/\/ \[sp\+0x10\]/);
-  assert.match(out, /stack_buf \+ 4/);
+  assert.match(out, /stack_buf(?:\[1\]| \+ 4)/);
   assert.doesNotMatch(out, /__hex_stack_frame/);
 });
 

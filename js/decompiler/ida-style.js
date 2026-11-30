@@ -2673,6 +2673,7 @@ function idaStyleCore(lines, options) {
         const wm = /^\}\s*while\s*\((.*)\);$/.exec(use.code);
         const cond = wm ? wm[1] : '';
         const cnt = countIdent(cond, v);
+        if (countIdent(a.rhs, v) > 0) continue;
         if (!pure || (cnt !== 1 && !(atom && cnt > 1)) || (!atom && a.rhs.length > 80)) continue;
         if (readsMemory(a.rhs) && !isPureExpr(cond)) continue;
         if (occurrences(v, r) !== cnt + (decls.has(v) && !decls.get(v).removed ? 1 : 0)) continue;
@@ -3190,6 +3191,139 @@ function idaStyleCore(lines, options) {
         }
         return ind === bodyIndent;
       };
+      const matchBracket = (s, open) => {
+        let depth = 0;
+        for (let k = open; k < s.length; k++) {
+          const ch = s[k];
+          if (ch === '[') depth++;
+          else if (ch === ']') { depth--; if (depth === 0) return k; }
+        }
+        return -1;
+      };
+      const inferPostExprType = (expr) => {
+        let s = String(expr ?? '').trim();
+        while (s.startsWith('(') && s.endsWith(')') && matchParen(s, 0) === s.length - 1) {
+          s = s.slice(1, -1).trim();
+        }
+        if (!s) return null;
+        if (s.startsWith('(')) {
+          const close = matchParen(s, 0);
+          if (close > 1 && close < s.length - 1) {
+            const castT = s.slice(1, close).trim();
+            if (isTypeName(castT) || /\*$/.test(castT)) return normType(castT);
+          }
+        }
+        const derefCast = /^\*\s*\(([^()]+)\*\)\s*/.exec(s);
+        if (derefCast) {
+          const baseT = derefCast[1].trim();
+          if (isTypeName(baseT) || /\*$/.test(baseT)) return normType(baseT);
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+          return postTypes.has(s) ? normType(postTypes.get(s)) : null;
+        }
+        if (/^-?(?:0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*)$/.test(s)) {
+          const suf = /[uUlL]+$/.exec(s)?.[0]?.toUpperCase() ?? '';
+          const isU = suf.includes('U');
+          const isL = suf.includes('L');
+          if (isL) return isU ? 'unsigned __int64' : '__int64';
+          if (isU) return 'unsigned int';
+          try {
+            const val = BigInt(s.replace(/[uUlL]+$/, ''));
+            if (val >= -2147483648n && val <= 2147483647n) return 'int';
+            if (val >= 0n && val <= 0xFFFFFFFFn) return 'unsigned int';
+            return val < 0n ? '__int64' : 'unsigned __int64';
+          } catch { return null; }
+        }
+        if (/^-?\d+\.\d*(?:[eE][+-]?\d+)?[fF]?$/.test(s)) {
+          return /[fF]$/.test(s) ? 'float' : 'double';
+        }
+        const starId = /^\*\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(s);
+        if (starId) {
+          const pt = postTypes.get(starId[1]);
+          return pt && pt.includes('*') ? normType(elemType(pt)) : null;
+        }
+        const subM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\[/.exec(s);
+        if (subM) {
+          const openB = s.indexOf('[');
+          if (matchBracket(s, openB) === s.length - 1) {
+            const pt = postTypes.get(subM[1]);
+            return pt && pt.includes('*') ? normType(elemType(pt)) : null;
+          }
+        }
+        if (/^!(?!=)/.test(s)) return 'int';
+        if (/^[-+~]/.test(s) && !/^[-+]{2}/.test(s)) {
+          const inner = inferPostExprType(s.slice(1));
+          if (!inner) return null;
+          const ii = intInfo(inner);
+          return ii && ii.w < 32 ? 'int' : inner;
+        }
+        const callM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(s);
+        if (callM && matchParen(s, callM[0].length - 1) === s.length - 1) {
+          const fn = callM[1];
+          if (/^(?:strcmp|strncmp|memcmp|strcasecmp|strncasecmp|abs|isalpha|isdigit|isalnum|isspace|isupper|islower|tolower|toupper|atoi)$/.test(fn)) return 'int';
+          if (/^(?:strlen|strnlen|strspn|strcspn)$/.test(fn)) return 'unsigned __int64';
+          if (/^(?:fabs|sqrt|sin|cos|tan|exp|log|log10|pow|floor|ceil|round|fmod|atof)$/.test(fn)) return 'double';
+          if (/^(?:fabsf|sqrtf|sinf|cosf|tanf|expf|logf|powf|floorf|ceilf|roundf|fmodf)$/.test(fn)) return 'float';
+          if (/^(?:strchr|strrchr|strstr|strdup)$/.test(fn)) return 'char *';
+          return null;
+        }
+        let depth = 0;
+        let bestIdx = -1, bestOp = '', bestPrec = 999;
+        for (let k = 0; k < s.length; k++) {
+          const ch = s[k];
+          if (ch === '(' || ch === '[') { depth++; continue; }
+          if (ch === ')' || ch === ']') { depth--; continue; }
+          if (depth !== 0) continue;
+          if (ch === '?') return null;
+          const two = s.slice(k, k + 2);
+          let op = '', prec = 999;
+          if (two === '||' || two === '&&') { op = two; prec = two === '||' ? 1 : 2; }
+          else if (two === '==' || two === '!=' || two === '<=' || two === '>=') { op = two; prec = (two === '==' || two === '!=') ? 6 : 7; }
+          else if (two === '<<' || two === '>>') { op = two; prec = 8; }
+          else if (ch === '|' && s[k + 1] !== '|') { op = '|'; prec = 3; }
+          else if (ch === '^') { op = '^'; prec = 4; }
+          else if (ch === '&' && s[k + 1] !== '&') { op = '&'; prec = 5; }
+          else if ((ch === '<' || ch === '>') && s[k + 1] !== '=' && s[k + 1] !== ch) { op = ch; prec = 7; }
+          else if ((ch === '+' || ch === '-') && k > 0 && s[k + 1] !== ch && !/[+\-*/%&|^<>=(,?!]/.test(s.slice(0, k).trim().slice(-1) || ' ')) { op = ch; prec = 9; }
+          else if (ch === '*' || ch === '/' || ch === '%') { op = ch; prec = 10; }
+          if (op && prec <= bestPrec) {
+            bestPrec = prec; bestIdx = k; bestOp = op;
+            if (op.length === 2) k++;
+          }
+        }
+        if (bestIdx > 0) {
+          if (bestPrec <= 2 || bestPrec === 6 || bestPrec === 7) return 'int';
+          const lt = inferPostExprType(s.slice(0, bestIdx));
+          const rt = inferPostExprType(s.slice(bestIdx + bestOp.length));
+          if (!lt || !rt) return null;
+          if (bestOp === '<<' || bestOp === '>>') {
+            const li = intInfo(lt);
+            return li && li.w < 32 ? 'int' : lt;
+          }
+          if ((bestOp === '+' || bestOp === '-') && lt.includes('*') && !rt.includes('*')) return lt;
+          if (bestOp === '+' && rt.includes('*') && !lt.includes('*')) return rt;
+          if (bestOp === '-' && lt.includes('*') && rt.includes('*')) return '__int64';
+          if (FLOAT_TYPES.has(lt) || FLOAT_TYPES.has(rt)) {
+            return (lt === 'double' || rt === 'double') ? 'double' : 'float';
+          }
+          const li = intInfo(lt), ri = intInfo(rt);
+          if (!li || !ri) return null;
+          const lb = Math.max(32, li.w), ls = li.w < 32 ? true : li.s;
+          const rb = Math.max(32, ri.w), rs = ri.w < 32 ? true : ri.s;
+          if (lb > rb) return ls ? '__int64' : 'unsigned __int64';
+          if (rb > lb) return rs ? '__int64' : 'unsigned __int64';
+          const signed = ls && rs;
+          return lb === 64 ? (signed ? '__int64' : 'unsigned __int64') : (signed ? 'int' : 'unsigned int');
+        }
+        return null;
+      };
+      const postSubTypeSafe = (v, rhs) => {
+        const vt = postTypes.get(v);
+        if (!vt) return false;
+        const rt = inferPostExprType(rhs);
+        if (!rt) return false;
+        return sameType(vt, rt);
+      };
       if (eliminateDeadAndNops(cur)) touched = true;
       for (let i = 0; i < cur.length; i++) {
         const r = cur[i];
@@ -3233,6 +3367,7 @@ function idaStyleCore(lines, options) {
         const a = parseAssign(r.code);
         if (a && (postDecls.has(a.lhs) || postSig?.params.has(a.lhs)) && !postAddrTaken(a.lhs)) {
           const v = a.lhs;
+          const typeSafe = postSubTypeSafe(v, a.rhs);
           const pure = isPureExpr(a.rhs);
           const atom = isAtom(a.rhs);
           if (pure || bareCall(a.rhs)) {
@@ -3260,7 +3395,7 @@ function idaStyleCore(lines, options) {
               if (/^(?:if|switch)\s*\(.*\)\s*\{$/.test(use.code)) {
                 const cond = use.code.slice(use.code.indexOf('(') + 1, use.code.lastIndexOf(')'));
                 const cnt = countIdent(cond, v);
-                let okIf = cnt === 1 || (atom && cnt > 1);
+                let okIf = typeSafe && (cnt === 1 || (atom && cnt > 1));
                 if (okIf && !pure) {
                   const rhsCall = bareCall(a.rhs);
                   const rhsCallee = rhsCall ? /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhsCall)?.[1] : null;
@@ -3293,7 +3428,7 @@ function idaStyleCore(lines, options) {
                 const ustoreRhsCnt = ustore ? countIdent(ustore[2], v) : 0;
                 if (ustore && ustoreLhsCnt > 0) {
                   const total = ustoreLhsCnt + ustoreRhsCnt;
-                  if (pure && (total === 1 || atom) && (atom || a.rhs.length <= 90)
+                  if (typeSafe && pure && (total === 1 || atom) && (atom || a.rhs.length <= 90)
                     && postDeadAfter(cur, j, v, r)
                     && (!readsMemory(a.rhs) || (isPureExpr(ustore[1]) && isPureExpr(ustore[2])))) {
                     const repl = atom ? a.rhs : paren(a.rhs);
@@ -3355,7 +3490,8 @@ function idaStyleCore(lines, options) {
                         }
                       }
                     }
-                    if (n > 0 && (n === 1 || atom) && lenOk && deadOk && memOk && callOk) {
+                    const pureCopySameType = !!(ua && target.trim() === v && postTypes.has(ua.lhs) && postTypes.has(v) && sameType(postTypes.get(ua.lhs), postTypes.get(v)));
+                    if ((typeSafe || pureCopySameType) && n > 0 && (n === 1 || atom) && lenOk && deadOk && memOk && callOk) {
                       const repl = atom ? a.rhs : paren(a.rhs);
                       if (n > 1) for (const id of identsOf(a.rhs)) mentionCounts.set(id, (mentionCounts.get(id) ?? 0) + n - 1);
                       const replaced = replaceIdents(target, new Map([[v, repl]]));

@@ -800,6 +800,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   };
 
   const wEntry = new Uint8Array(K);
+  const wHasHighBits = new Uint8Array(K);
   const wParamEntry = new Uint8Array(K);
   const wDefCount = new Int32Array(K);
   const wIsCand = new Uint8Array(K);
@@ -1022,8 +1023,10 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         if (!su) continue;
         const wDst = wFind(rootToWeb[find(nodeDefId[n.id])]);
         const wSrc = wFind(rootToWeb[find(su.defId)]);
+        const low32Only = !!(n.copyLow32Only || (n.copyU32 && wHasHighBits[wSrc]));
         if (wDst === wSrc) {
-          if (!n.copyLow32Only || allUsesLow32Only(wDst)) {
+          if (!low32Only || allUsesLow32Only(wDst)) {
+            if (low32Only) wHasHighBits[wDst] = 1;
             removedCopies.add(n);
             wDefCount[wDst]--;
             coalesced = true;
@@ -1034,17 +1037,17 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         const tSrc = wCanonType[wSrc];
         if (!tDst || !tSrc) continue;
         if (wEntry[wDst]) continue;
-        if (wParamEntry[wSrc] && wDefCount[wDst] > 1) {
+        if (wEntry[wSrc] && wDefCount[wDst] > 1) {
           // Allow coalescing into an entry-live parameter web only when every subsequent write to wDst
           // is a pure in-place arithmetic/stepping update (interference graph guarantees wSrc is dead
           // before any modification of wDst).
-          if (!allOtherDefsArePureSelfStep(wDst, n)) continue;
+          if (!wParamEntry[wSrc] || !allOtherDefsArePureSelfStep(wDst, n)) continue;
         }
 
         let forceKeepSrc = false;
         if (tDst === tSrc) {
-          if (n.copyLow32Only) {
-            if (!allUsesLow32Only(wDst)) continue;
+          if (low32Only) {
+            if (wDefCount[wDst] !== 1 || !allUsesLow32Only(wDst)) continue;
             if (interferesDirectly(n, wDst, wSrc)) continue;
             forceKeepSrc = true;
           } else {
@@ -1059,7 +1062,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
           // Single-def copy `u32_dst = (uint32_t)u64_src;` / `u32_dst = u64_src;`:
           // if u64_src is provably u32 (!copyLow32Only && copyU32), any u32-safe use is preserved;
           // otherwise every use of wDst must be wrapped in a <=32-bit cast.
-          const u32SafeOk = n.copyU32 && !n.copyLow32Only
+          const u32SafeOk = n.copyU32 && !low32Only
             ? allUsesSafeAsU32(wDst)
             : allUsesLow32Only(wDst);
           if (wDefCount[wDst] !== 1 || !u32SafeOk) continue;
@@ -1080,6 +1083,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         wParent[drop] = keep;
         union(webToRoot[keep], webToRoot[drop]);
         wEntry[keep] |= wEntry[drop];
+        wHasHighBits[keep] |= wHasHighBits[drop] | (low32Only ? 1 : 0);
         wParamEntry[keep] |= wParamEntry[drop];
         wIsCand[keep] |= wIsCand[drop];
         wDefCount[keep] += wDefCount[drop] - 1;
