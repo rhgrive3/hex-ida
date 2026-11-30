@@ -1344,9 +1344,57 @@ export class App {
       }
       if(epoch!==this.backend.gen)return null;
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
+      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+      const allRegions = this.store.get('regions') || [];
+      const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
+      if (hasObjc && this.symbols?.funcs?.length > 0) {
+        try {
+          const file = this.store.get('file');
+          if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+            const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const sl = this.currentSlice?.() || null;
+            const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
+            const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
+            const sections = allRegions.map((r) => ({
+              name: r.section || r.name || '',
+              segname: r.segment || '',
+              addr: BigInt(r.vmAddr ?? 0n),
+              size: BigInt(r.size ?? 0n),
+              offset: Number(r.fileOffset ?? 0),
+            }));
+            const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
+            const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
+            const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
+            const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
+            const objc = resolveStrippedObjcMethods({ bytes, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true });
+            const objcNames = [];
+            if (objc?.methodsByIMP?.size) {
+              for (const [imp, info] of objc.methodsByIMP) {
+                if (!info?.className || !info?.selector) continue;
+                const prefix = info.classMethod ? '+' : '-';
+                objcNames.push({ addr: imp, name: `${prefix}[${info.className} ${info.selector}]` });
+              }
+            }
+            if (objcNames.length) {
+              this.symbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
+              this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
+              this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+            }
+          }
+        } catch { /* best effort */ }
+      }
+      const hasSwift = allRegions.some((r) => /^__swift5_/.test(r.section || ''));
+      if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
+        try {
+          await this.ensureSwift();
+          this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+        } catch { /* best effort */ }
+      }
       if(typeof process!=='undefined'&&process.versions?.node&&this.symbols?.funcs?.length>0){
+        const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
         const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
-        if(arch==='arm64'||arch==='aarch64'){
+        if(fmt==='elf'&&(arch==='arm64'||arch==='aarch64')){
           const total=this.symbols.funcs.length;
           let unnamed=0;
           const step=Math.max(1,Math.floor(total/64));
@@ -1360,11 +1408,11 @@ export class App {
             try{
               const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-node-runner.js');
               await runLocalHexSigScan(this);
+              this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
             }catch{/* optional local signature pack */}
           }
         }
       }
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
       void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
     })().finally(()=>{if(this.programBusyEpoch===epoch){this.programBusy=null;this.programBusyEpoch=-1;}});
@@ -3127,7 +3175,7 @@ export class App {
           binaryId = await this.backend.ensureBinaryId({ priority: 'current' });
         } catch {
           if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
-            this._startV6AutoAnalysis(openEpoch, sliceIndex);
+            clearTimeout(this._v6AutoDeferTimer); this._v6AutoDeferTimer = setTimeout(() => { if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) this._startV6AutoAnalysis(openEpoch, sliceIndex); }, 1500);
           }
           return false;
         }
@@ -3450,7 +3498,7 @@ export class App {
         let names = [];
         try {
           const { extractSwiftSymbolNames } = await import('./analysis/apple/swift-method-resolver.js');
-          names = await extractSwiftSymbolNames(model, { executableRanges: exec, read });
+          names = await extractSwiftSymbolNames(model, { execRanges: exec, read });
         } catch {
           for (const type of model?.types || []) for (const method of type.methods || type.vtable || []) {
             if (method?.impl != null && exec.some((r) => method.impl >= r.vmAddr && method.impl < r.vmAddr + r.size)) names.push({ addr: method.impl, name: `${type.qualifiedName || type.name || 'SwiftType'}.method_${method.index}` });

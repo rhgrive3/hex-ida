@@ -52,7 +52,10 @@ test('AnalysisQueryAPI freezes nested objects returned by adapter', async () => 
   const app = Object.create(App.prototype);
   app.store = new Store();
   app.store.set({ regions, architecture: 'arm64' });
-  app.backend = { gen: 1 };
+  app.backend = { gen: 1, binaryId: 'bin_sha256_' + '0'.repeat(64) };
+  app.viewer = { setSymbols() {} };
+  app.syncSymbolsStore = () => {};
+  app.persistAnalysisSession = () => {};
   app.symbols = new SymbolIndex({
     regions,
     funcs: new BigUint64Array([0x2000n]),
@@ -61,6 +64,7 @@ test('AnalysisQueryAPI freezes nested objects returned by adapter', async () => 
     kinds: new Uint8Array([0]),
     flags: new Uint8Array([0]),
   });
+  app.symbols.functionStartsComplete = true;
   const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
   const snap = await api.snapshot();
   const res = await api.functions(snap, {}, { offset: 0, limit: 10 });

@@ -74,6 +74,15 @@ export function normalizeArm64Instruction(word, adrpRegs) {
   if ((w & 0x7c000000) === 0x14000000) {
     // B / BL: wildcard imm26 [25:0]
     mask = 0xfc000000;
+  } else if ((w & 0xff000010) === 0x54000000) {
+    // B.cond: wildcard imm19 [23:5]
+    mask = 0xff00001f;
+  } else if ((w & 0x7e000000) === 0x34000000) {
+    // CBZ / CBNZ: wildcard imm19 [23:5]
+    mask = 0xff00001f;
+  } else if ((w & 0x7e000000) === 0x36000000) {
+    // TBZ / TBNZ: wildcard imm14 [18:5]
+    mask = 0xfff8001f;
   } else if ((w & 0x1f000000) === 0x10000000) {
     // ADR / ADRP: wildcard immlo [30:29] and immhi [23:5], keep op + opcode + Rd
     mask = 0x9f00001f;
@@ -409,13 +418,327 @@ export async function runLocalHexSigScan(app, options = {}) {
     applied = symbols.addNames(toAdd, { source: 'hexsig', confidence: 0.9, confirmed: false });
   }
 
+  let structApplied = 0;
+  if (options.enableStructural !== false) {
+    try {
+      structApplied = await runGlibcStructuralMatcher(app, { hubDir, maxFunctions: Math.min(8000, maxFunctions) });
+      applied += structApplied;
+    } catch { /* optional structural DB */ }
+  }
+
   return {
     scanned,
-    matched: matches.length,
+    matched: matches.length + structApplied,
     applied,
     skippedNamed,
     ambiguous,
     matches,
     packs: packIndex.packs,
   };
+}
+
+const _structDbCache = new Map();
+const STRUCT_LANDING_OR_NOP = new Set([
+  0xd503201f, 0xd503241f, 0xd503245f, 0xd503249f, 0xd50324df,
+  0xd503233f, 0xd503237f, 0xd50323bf, 0xd50323ff,
+]);
+
+function classifyArm64Op(w) {
+  w = w >>> 0;
+  if (STRUCT_LANDING_OR_NOP.has(w)) return -1;
+  if (w === 0xd65f03c0 || (w & 0xfffffc1f) === 0xd65f0000) return 0;
+  if (w === 0xd4000001) return 1;
+  if ((w & 0xfc000000) === 0x94000000) return 2;
+  if ((w & 0xfc000000) === 0x14000000) return 3;
+  if ((w & 0xff000010) === 0x54000000 || (w & 0x7e000000) === 0x34000000 || (w & 0x7e000000) === 0x36000000) return 4;
+  if ((w & 0xfffffc1f) === 0xd63f0000 || (w & 0xfffffc1f) === 0xd61f0000) return 5;
+  if ((w & 0x1f000000) === 0x10000000) return 6;
+  if ((w & 0x3a000000) === 0x28000000) return 7;
+  if ((w & 0x3b000000) === 0x39000000 || (w & 0x3b200c00) === 0x38000000 || (w & 0x3b000000) === 0x18000000) {
+    return ((w >>> 22) & 3) === 0 ? 8 : 9;
+  }
+  if ((w & 0x1f800000) === 0x12800000) return 10;
+  if ((w & 0x1f000000) === 0x11000000 || (w & 0x1f000000) === 0x0b000000) {
+    return (w & 0x20000000) ? 11 : 12;
+  }
+  if ((w & 0x1f000000) === 0x12000000 || (w & 0x1f000000) === 0x0a000000 || (w & 0x1f800000) === 0x13000000) return 13;
+  if ((w & 0x1f000000) === 0x1b000000 || (w & 0x1fe00000) === 0x1ac00000) return 14;
+  return 15;
+}
+
+function loadGlibcStructDb(hubDir = DEFAULT_HEXSIG_HUB_DIR) {
+  if (_structDbCache.has(hubDir)) return _structDbCache.get(hubDir);
+  const gzPath = path.join(hubDir, 'glibc-arm64-struct.json.gz');
+  if (!fs.existsSync(gzPath)) return null;
+  const db = JSON.parse(gunzipSync(fs.readFileSync(gzPath)).toString('utf8'));
+  const byCallee = new Map();
+  const byCaller = new Map();
+  for (const [name, rec] of Object.entries(db.funcs || {})) {
+    byCaller.set(name, new Set(rec.c || []));
+    for (const callee of (rec.c || [])) {
+      let s = byCallee.get(callee);
+      if (!s) { s = []; byCallee.set(callee, s); }
+      s.push(name);
+    }
+  }
+  const indexed = { ...db, byCallee, byCaller };
+  _structDbCache.set(hubDir, indexed);
+  return indexed;
+}
+
+function cosineSim16(a, b) {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < 16; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  if (na === 0 || nb === 0) return 0;
+  return dot / Math.sqrt(na * nb);
+}
+
+function readAsciiCStringAt(buf, off, maxLen = 128) {
+  if (off < 0 || off >= buf.length) return null;
+  let end = off;
+  const lim = Math.min(buf.length, off + maxLen);
+  while (end < lim && buf[end] !== 0) {
+    const c = buf[end];
+    if (c < 0x09 || (c > 0x0d && c < 0x20) || c > 0x7e) return null;
+    end++;
+  }
+  if (end === lim || end - off < 5) return null;
+  return Buffer.from(buf.buffer, buf.byteOffset + off, end - off).toString('utf8');
+}
+
+export async function runGlibcStructuralMatcher(app, { hubDir = DEFAULT_HEXSIG_HUB_DIR, maxFunctions = 8000 } = {}) {
+  const db = loadGlibcStructDb(hubDir);
+  if (!db) return 0;
+  const symbols = app?.symbols;
+  const file = app?.store?.get?.('file');
+  const regions = app?.store?.get?.('regions') || [];
+  if (!symbols?.funcs?.length || !file || typeof file.arrayBuffer !== 'function' || Number(file.size) > 32 * 1024 * 1024) return 0;
+
+  const fileBytes = new Uint8Array(await file.arrayBuffer());
+  const mappedRegions = regions
+    .filter((r) => r && r.vmAddr != null && r.size > 0n && r.fileOffset != null && !r.zerofill)
+    .map((r) => ({ lo: BigInt(r.vmAddr), hi: BigInt(r.vmAddr) + BigInt(r.size), off: Number(r.fileOffset), exec: !!r.exec }));
+
+  const vaToOff = (va) => {
+    for (let i = 0; i < mappedRegions.length; i++) {
+      const r = mappedRegions[i];
+      if (va >= r.lo && va < r.hi) return r.off + Number(va - r.lo);
+    }
+    return -1;
+  };
+
+  const total = Math.min(symbols.funcs.length, maxFunctions);
+  const feats = new Map();
+  const namedByAddr = new Map();
+  const assignedNames = new Set();
+
+  for (let i = 0; i < total; i++) {
+    const addr = symbols.funcs[i];
+    const existing = symbols.nameAt?.(addr) || null;
+    if (existing && !isStrippedFunctionName(existing)) {
+      namedByAddr.set(addr, existing);
+      assignedNames.add(existing);
+    }
+    const fnInfo = symbols.functionAt?.(addr);
+    const bound = fnInfo?.end ?? symbols.functionWindowBound?.(addr) ?? null;
+    if (bound == null || bound <= addr) continue;
+    const size = Math.min(16384, Number(bound - addr));
+    if (size < 16) continue;
+    const fOff = vaToOff(addr);
+    if (fOff < 0 || fOff + size > fileBytes.length) continue;
+
+    const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset + fOff, size);
+    const hist = new Array(16).fill(0);
+    const syscalls = new Set();
+    const consts = new Set();
+    const strings = new Set();
+    const adrpPage = new Map();
+    let effectiveInsns = 0;
+    let lastX8Imm = -1, lastX8Age = 99;
+    const nInsns = size >>> 2;
+    for (let j = 0; j < nInsns; j++) {
+      const w = dv.getUint32(j * 4, true);
+      const cls = classifyArm64Op(w);
+      if (cls >= 0) { hist[cls]++; effectiveInsns++; }
+      if ((w & 0x7fe0001f) === 0x52800008) {
+        lastX8Imm = (w >>> 5) & 0xffff; lastX8Age = 0;
+      } else if (w === 0xd4000001 && lastX8Age <= 10 && lastX8Imm >= 0) {
+        syscalls.add(lastX8Imm);
+      } else {
+        lastX8Age++;
+      }
+      if ((w & 0x7f800000) === 0x52800000 || (w & 0x7f800000) === 0x72800000) {
+        const imm16 = (w >>> 5) & 0xffff;
+        if (imm16 >= 0x100 && imm16 !== 0xffff && imm16 !== 0x1000 && imm16 !== 0x2000 && imm16 !== 0x4000 && imm16 !== 0x8000) consts.add(imm16);
+      }
+      // Track ADRP + ADD -> .rodata string
+      if ((w & 0x9f000000) === 0x90000000) {
+        const rd = w & 0x1f;
+        const immlo = (w >>> 29) & 3;
+        const immhi = (w >>> 5) & 0x7ffff;
+        let imm = (immhi << 2) | immlo;
+        if (imm & 0x100000) imm -= 0x200000;
+        const pc = addr + BigInt(j * 4);
+        adrpPage.set(rd, (pc & ~0xfffn) + (BigInt(imm) << 12n));
+      } else if ((w & 0x7f800000) === 0x11000000) {
+        const rn = (w >>> 5) & 0x1f;
+        const rd = w & 0x1f;
+        const page = adrpPage.get(rn);
+        if (page != null) {
+          const imm12 = (w >>> 10) & 0xfff;
+          const shift = ((w >>> 22) & 1) ? 12 : 0;
+          const targetVa = page + BigInt(imm12 << shift);
+          const sOff = vaToOff(targetVa);
+          if (sOff >= 0) {
+            const st = readAsciiCStringAt(fileBytes, sOff);
+            if (st) strings.add(st);
+          }
+        }
+        adrpPage.delete(rd);
+      } else if ((w & 0x1f000000) === 0x0a000000 || (w & 0x1f000000) === 0x0b000000 || (w & 0x1f800000) === 0x12800000) {
+        adrpPage.delete(w & 0x1f);
+      }
+    }
+    feats.set(addr, { addr, end: bound, n: effectiveInsns, hist, syscalls: [...syscalls], consts, strings: [...strings] });
+  }
+
+  const newlyNamed = [];
+  const assign = (addr, name, confidence) => {
+    if (namedByAddr.has(addr) || assignedNames.has(name)) return false;
+    namedByAddr.set(addr, name);
+    assignedNames.add(name);
+    newlyNamed.push({ addr, name, provenance: { source: 'hexsig-struct', confidence, confirmed: false } });
+    return true;
+  };
+
+  // Pass 1A: Unique .rodata string anchors
+  for (const f of feats.values()) {
+    if (namedByAddr.has(f.addr) || f.n < 4) continue;
+    const hits = new Set();
+    for (const st of f.strings) {
+      const owner = db.uniqueStrings?.[st];
+      if (owner) hits.add(owner);
+    }
+    if (hits.size === 1) {
+      const name = [...hits][0];
+      const rec = db.funcs?.[name];
+      if (!rec || Math.min(f.n, rec.n) / Math.max(f.n, rec.n) >= 0.30 || Math.abs(f.n - rec.n) <= 10) {
+        assign(f.addr, name, 0.92);
+      }
+    }
+  }
+
+  // Pass 1B: Unique Linux aarch64 syscall anchors
+  for (const f of feats.values()) {
+    if (namedByAddr.has(f.addr) || f.syscalls.length !== 1) continue;
+    const rec = db.uniqueSyscalls?.[String(f.syscalls[0])];
+    if (rec && (Math.min(f.n, rec.n) / Math.max(f.n, rec.n) >= 0.30 || Math.abs(f.n - rec.n) <= 12)) {
+      assign(f.addr, rec.name, 0.90);
+    }
+  }
+
+  // Pass 2: Iterative callgraph-anchored structural propagation (requires app.program)
+  const prog = app?.program;
+  if (prog && typeof prog.calleesOf === 'function') {
+    const fnCallees = new Map();
+    const fnCallers = new Map();
+    for (const f of feats.values()) {
+      const edges = prog.calleesOf(f.addr, f.end) || [];
+      const cs = new Set();
+      for (const e of edges) {
+        const t = BigInt(e.target ?? e.addr ?? 0n);
+        if (t !== f.addr && feats.has(t)) {
+          cs.add(t);
+          let set = fnCallers.get(t);
+          if (!set) { set = new Set(); fnCallers.set(t, set); }
+          set.add(f.addr);
+        }
+      }
+      fnCallees.set(f.addr, cs);
+    }
+
+    for (let iter = 0; iter < 6; iter++) {
+      const proposals = [];
+      for (const f of feats.values()) {
+        if (namedByAddr.has(f.addr) || f.n < 5) continue;
+        const namedCallees = new Set();
+        for (const t of (fnCallees.get(f.addr) || [])) {
+          const n = namedByAddr.get(t);
+          if (n) namedCallees.add(n);
+        }
+        const namedCallers = new Set();
+        for (const c of (fnCallers.get(f.addr) || [])) {
+          const n = namedByAddr.get(c);
+          if (n) namedCallers.add(n);
+        }
+        if (namedCallees.size === 0 && namedCallers.size === 0) continue;
+
+        const cands = new Set();
+        for (const nc of namedCallees) {
+          for (const dbFn of (db.byCallee.get(nc) || [])) {
+            if (!assignedNames.has(dbFn)) cands.add(dbFn);
+          }
+        }
+        for (const nCaller of namedCallers) {
+          for (const dbCallee of (db.byCaller.get(nCaller) || [])) {
+            if (!assignedNames.has(dbCallee) && db.funcs[dbCallee]) cands.add(dbCallee);
+          }
+        }
+        if (cands.size === 0) continue;
+
+        let best = null, second = null;
+        for (const candName of cands) {
+          const rec = db.funcs[candName];
+          if (!rec) continue;
+          const sizeSim = Math.min(f.n, rec.n) / Math.max(f.n, rec.n);
+          if (sizeSim < 0.45 && Math.abs(f.n - rec.n) > 8) continue;
+          const opCos = cosineSim16(f.hist, rec.h);
+          if (opCos < 0.88) continue;
+
+          const dbCalleeSet = db.byCaller.get(candName) || new Set();
+          let sharedCallees = 0;
+          for (const nc of namedCallees) if (dbCalleeSet.has(nc)) sharedCallees++;
+          let sharedCallers = 0;
+          for (const nCaller of namedCallers) {
+            if (db.byCaller.get(nCaller)?.has(candName)) sharedCallers++;
+          }
+          const sharedEdges = sharedCallees + sharedCallers;
+          if (sharedEdges === 0) continue;
+          if (sharedEdges === 1 && (opCos < 0.94 || sizeSim < 0.72)) continue;
+
+          const unionEdges = Math.max(1, namedCallees.size + dbCalleeSet.size - sharedCallees + namedCallers.size);
+          const edgeScore = sharedEdges / unionEdges;
+          let constHits = 0;
+          for (const k of (rec.k || [])) if (f.consts.has(k)) constHits++;
+          const constBonus = constHits > 0 ? Math.min(0.15, constHits * 0.06) : 0;
+          const sysBonus = (f.syscalls.length && rec.s?.length && f.syscalls.some((x) => rec.s.includes(x))) ? 0.20 : 0;
+          const score = 0.42 * opCos + 0.16 * sizeSim + 0.32 * edgeScore + constBonus + sysBonus + (sharedEdges >= 2 ? 0.08 : 0);
+
+          if (!best || score > best.score) { second = best; best = { name: candName, score, sharedEdges, opCos, sizeSim }; }
+          else if (!second || score > second.score) { second = { name: candName, score }; }
+        }
+        if (!best) continue;
+        const margin = second ? (best.score - second.score) : 0.5;
+        if (margin >= 0.09) {
+          proposals.push({ addr: f.addr, name: best.name, score: best.score, margin });
+        }
+      }
+      if (!proposals.length) break;
+      proposals.sort((a, b) => (b.margin - a.margin) || (b.score - a.score));
+      let addedThisIter = 0;
+      for (const prop of proposals) {
+        if (assign(prop.addr, prop.name, Math.min(0.89, 0.75 + prop.margin * 0.3))) addedThisIter++;
+      }
+      if (addedThisIter === 0) break;
+    }
+  }
+
+  if (newlyNamed.length > 0 && typeof symbols.addNames === 'function') {
+    return symbols.addNames(newlyNamed, { source: 'hexsig-struct', confidence: 0.85, confirmed: false });
+  }
+  return 0;
 }

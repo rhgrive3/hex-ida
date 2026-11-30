@@ -16,11 +16,11 @@
       "libKind": "libc",
       "libName": "glibc-arm64 (Debian 12 libc/libm)",
       "libId": 0,
-      "entryCount": 2105,
-      "rawBytes": 229099,
-      "gzipBytes": 69788,
-      "rawSha256": "06a5202d780ce93e95c813bed68c2f4404734c28856084247c2dec7c4c9f83e3",
-      "gzipSha256": "0ebc2ec270bafe82f408b74535a7a2b598e243ec2523fe108e8cb4dd03db11a2"
+      "entryCount": 2104,
+      "rawBytes": 229075,
+      "gzipBytes": 69695,
+      "rawSha256": "8480493c7a61f9bff2f92ac65ae9e5ec78c02c090d617684fec251d9d91bb17e",
+      "gzipSha256": "0e01673357236a04a633293eab9d62f6b9d38546385bd23b864050b0ac9b192f"
     },
     {
       "packId": "glibc-arm64-part2",
@@ -35,11 +35,11 @@
       "libKind": "libc",
       "libName": "glibc-arm64 part 2",
       "libId": 1,
-      "entryCount": 297,
-      "rawBytes": 35425,
-      "gzipBytes": 11696,
-      "rawSha256": "cbc076995dfa4ef79b8642382168e6ce9532ad2a08224f6719545809205760ef",
-      "gzipSha256": "f8656d3e76328f6faf13d15101c5d0621fb6a196db6b313eac0c1a039cf4d0a2"
+      "entryCount": 284,
+      "rawBytes": 33930,
+      "gzipBytes": 11316,
+      "rawSha256": "74b805503898a53e1194f57742ed2589271801def6bfbd088eff28bb7dd596f9",
+      "gzipSha256": "7b52753f88be47252f38a018bc3b581f60a7e3a314c8a7635f5a9257f95dafb3"
     }
   ]
 }

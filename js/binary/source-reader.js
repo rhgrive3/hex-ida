@@ -221,6 +221,8 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   let parserPasses = 0;
   let cachedBytes = 0;
   let evictedBytes = 0;
+  let evictionCount = 0;
+  const MAX_EVICTION_EVENTS = 8;
   let totalRequestedBytes = 0;
   let largestRead = 0;
   let cacheBudgetExhausted = false;
@@ -294,7 +296,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           const sourceMaxRead = Number.isFinite(source.maxReadLength) && source.maxReadLength > 0 ? source.maxReadLength : maxPageSize;
           const desiredRead = Math.min(requested, maxPageSize, sourceMaxRead);
           let budgetRemaining = maxCachedBytes - cachedBytes;
-          if (budgetRemaining < Math.min(desiredRead, Math.max(1, wantedByParser))) {
+          if (budgetRemaining < Math.min(desiredRead, Math.max(1, wantedByParser)) && evictionCount < MAX_EVICTION_EVENTS) {
             const needToFree = Math.min(desiredRead, maxCachedBytes) - budgetRemaining;
             const freed = sparse.evictLRU(needToFree, {
               protectedStart: error.offset,
@@ -302,6 +304,7 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
               maxLastAccess: passStartSeq,
             });
             if (freed > 0) {
+              evictionCount++;
               evictedBytes += freed;
               cachedBytes = sparse.cachedByteCount();
               budgetRemaining = maxCachedBytes - cachedBytes;
