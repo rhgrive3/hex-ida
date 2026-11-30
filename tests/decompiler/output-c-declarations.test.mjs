@@ -427,3 +427,141 @@ test('postprocessWasmGeneralC does not spuriously widen outer params when local 
   assert.match(fwdOut.text, /^int func_fwd\(uint64 a1, uint64 a2, uint64 a3\)$/m);
   assert.match(fwdOut.text, /uint64 x2 = a3;/);
 });
+
+test('postprocessWasmGeneralC emits read-only NUL-terminated ASCII strings as C string literals and keeps writable/binary globals as byte arrays', () => {
+  const roBytes = new TextEncoder().encode('Found a match!\0Line 1\n"quoted"\0\0\x01\x02\x03\0');
+  const dataBytes = new TextEncoder().encode('Mutable\0');
+  const sections = [
+    { name: '.rodata', address: 0x2000n, size: BigInt(roBytes.length), offset: 0, writable: false },
+    { name: '.data', address: 0x3000n, size: BigInt(dataBytes.length), offset: roBytes.length, writable: true },
+  ];
+  const fileBytes = new Uint8Array(roBytes.length + dataBytes.length);
+  fileBytes.set(roBytes, 0);
+  fileBytes.set(dataBytes, roBytes.length);
+
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_2000_buf[512] = {0};',
+    '#define global_2000 (__hex_global_2000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_200F_buf[512] = {0};',
+    '#define global_200F (__hex_global_200F_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_201F_buf[512] = {0};',
+    '#define global_201F (__hex_global_201F_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_3000_buf[512] = {0};',
+    '#define global_3000 (__hex_global_3000_buf[0])',
+    'uint64 func0(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    if (x0 == 1) { x0 = (uintptr_t)(&global_2000); return x0; }',
+    '    if (x0 == 2) { x0 = (uintptr_t)(&global_200F); return x0; }',
+    '    if (x0 == 3) { x0 = (uintptr_t)(&global_201F); return x0; }',
+    '    x0 = (uintptr_t)(&global_3000);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+
+  const res = postprocessWasmGeneralC(raw, { fileBytes, sections });
+  assert.match(res.text, /#define global_2000 \("Found a match!"\[0\]\)/);
+  assert.match(res.text, /#define global_200F \("Line 1\\n\\"quoted\\""\[0\]\)/);
+  assert.doesNotMatch(res.text, /__hex_global_2000_buf/);
+  assert.doesNotMatch(res.text, /__hex_global_200F_buf/);
+  // Leading NUL (len === 0) and writable .data must stay byte arrays
+  assert.match(res.text, /static _Alignas\(16\) uint8_t __hex_global_201F_buf\[/);
+  assert.match(res.text, /static _Alignas\(16\) uint8_t __hex_global_3000_buf\[/);
+  assert.doesNotMatch(res.text, /#define global_3000 \("Mutable"\[0\]\)/);
+
+  const check = clangSyntaxOkHost(res.text);
+  assert.equal(check.ok, true, `host syntax check failed: ${errorTail(check.stderr)}`);
+
+  // A .rodata global that is written to or dereferenced as uint32_t must stay a byte array
+  const writtenRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'static _Alignas(16) uint64 __hex_global_2000_buf[512] = {0};',
+    '#define global_2000 (__hex_global_2000_buf[0])',
+    'uint64 func_w(void)',
+    '{',
+    '    uint64 x0 = 0;',
+    '    *(uint32_t *)(uintptr_t)&global_2000 = 1;',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const writtenRes = postprocessWasmGeneralC(writtenRaw, { fileBytes, sections });
+  assert.match(writtenRes.text, /static _Alignas\(16\) uint8_t __hex_global_2000_buf\[/);
+  assert.doesNotMatch(writtenRes.text, /#define global_2000 \("Found a match!"\[0\]\)/);
+});
+
+test('postprocessWasmGeneralC propagates double return type when a ret:d0 libc call is the sole return producer', () => {
+  const symbolFor = (addr) => {
+    if (addr === 0x650n) return 'pow@plt';
+    if (addr === 0x660n) return 'sqrt@plt';
+    if (addr === 0x670n) return 'floor@plt';
+    return null;
+  };
+
+  // Case 1: x0 is never assigned; pow(d0, d1) produces d0, outer return type must become double with `return d0;`
+  const powRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_650 (__HEX_ANY_ARGS);',
+    'uint64 func0(double fa1)',
+    '{',
+    '    double local_sp_28 = 0.0;',
+    '    uint64 x0 = 0;',
+    '    double d0 = fa1;',
+    '    double d1 = 0.5;',
+    '    x0 = sub_650(/* arguments unknown */);',
+    '    local_sp_28 = d0;',
+    '    d0 = local_sp_28;',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const powOut = postprocessWasmGeneralC(powRaw, { symbolFor });
+  assert.match(powOut.text, /^double func0\(double fa1\)$/m);
+  assert.match(powOut.text, /d0 = pow\(d0, d1\);/);
+  assert.match(powOut.text, /\breturn d0;/);
+  assert.doesNotMatch(powOut.text, /\breturn x0;/);
+  const powCheck = clangSyntaxOkHost(powOut.text);
+  assert.equal(powCheck.ok, true, `pow syntax check failed: ${errorTail(powCheck.stderr)}`);
+
+  // Case 2: x0 is used earlier for address calc, then d0 = sqrt(d0) directly precedes return x0 without modifying x0
+  const sqrtRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'uint64 sub_660 (__HEX_ANY_ARGS);',
+    'uint64 func1(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    double d0 = 0.0;',
+    '    x0 = x0 + 8;',
+    '    d0 = *(double *)(uintptr_t)x0;',
+    '    x0 = sub_660(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const sqrtOut = postprocessWasmGeneralC(sqrtRaw, { symbolFor });
+  assert.match(sqrtOut.text, /^double func1\(uint64 a1\)$/m);
+  assert.match(sqrtOut.text, /d0 = sqrt\(d0\);/);
+  assert.match(sqrtOut.text, /\breturn d0;/);
+
+  // Case 3 (negative): x0 IS explicitly assigned after floor(d0) -> must keep int return type and return (int32_t)x0
+  const floorIntRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __INT32_TYPE__ int32_t;',
+    'typedef __INT64_TYPE__ int64_t;',
+    'uint64 sub_670 (__HEX_ANY_ARGS);',
+    'int func2(double fa1)',
+    '{',
+    '    uint64 x0 = 0;',
+    '    double d0 = fa1;',
+    '    x0 = sub_670(/* arguments unknown */);',
+    '    x0 = (uint64)(int64_t)d0;',
+    '    return (int32_t)x0;',
+    '}',
+  ].join('\n');
+  const floorOut = postprocessWasmGeneralC(floorIntRaw, { symbolFor });
+  assert.match(floorOut.text, /^int func2\(double fa1\)$/m);
+  assert.match(floorOut.text, /return \(int32_t\)x0;/);
+  assert.doesNotMatch(floorOut.text, /^double func2/m);
+});

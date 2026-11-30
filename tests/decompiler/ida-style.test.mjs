@@ -588,3 +588,89 @@ test('deadAfter preserves loop-counter updates before if-continue followed by re
   const updates = eqBlock.match(/(?:v\d+\s*=\s*|\+\+v\d+)/g) || [];
   assert.ok(updates.length >= 2, `expected both loop counter updates preserved before continue, got: ${eqBlock}`);
 });
+
+test('liftReexecutableText preserves multi-statement lines in dead-store, constant-prop, and parameter-copy passes', () => {
+  // 1. Dead store on a multi-statement line must not delete the trailing return
+  const deadMulti = `uint64 f_dead_multi(uint64 a1)
+{
+    uint64 x1 = 0;
+    x1 = 1; return 42;
+}`;
+  const out1 = liftReexecutableText(deadMulti).code;
+  assert.match(out1, /return 42;/, `trailing return on multi-statement line must be preserved, got:
+${out1}`);
+
+  // 2. Constant propagation must not substitute an old constant into the second statement of a multi-statement line
+  const propMulti = `uint64 f_prop_multi(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x2 = 0;
+    x2 = 36;
+    x2 = 0; foo(x2);
+    return x0;
+}`;
+  const out2 = liftReexecutableText(propMulti).code;
+  assert.doesNotMatch(out2, /foo\(36\)/, `constant propagation must not corrupt foo(x2) after x2 = 0 on same line, got:
+${out2}`);
+  assert.match(out2, /foo\(v\d+\)/, `foo() must still read the overwritten local, got:
+${out2}`);
+
+  // 3. mergeParameterCopies must not clobber a1 when a multi-statement void-call line writes x0 = 0
+  const paramMulti = `uint64 f_param_multi(uint64 a1)
+{
+    uint64 x0 = a1;
+    qsort((void *)(uintptr_t)x0, 4, 8, 0); x0 = 0;
+    return a1 + x0;
+}`;
+  const out3 = liftReexecutableText(paramMulti).code;
+  assert.doesNotMatch(out3, /;\s*a1\s*=\s*0;/, `parameter a1 must not be overwritten by x0 = 0 on multi-statement line, got:
+${out3}`);
+  assert.match(out3, /return a1 \+ v\d+;/, `return must still add original a1 and zeroed local, got:
+${out3}`);
+});
+
+test('liftReexecutableText does not hoist global_XXXX reads across calls or memory writes', () => {
+  const src = `uint64 f_global_read(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x1 = 0;
+    x1 = global_20040;
+    mutate_global();
+    return x1;
+}`;
+  const { code: out } = liftReexecutableText(src);
+  assert.match(out, /v\d+\s*=\s*global_20040;/, `global read before call must stay before call, got:
+${out}`);
+  assert.match(out, /return v\d+;/, `return must use saved local rather than post-call global_20040, got:
+${out}`);
+});
+
+test('liftReexecutableText preserves qsort size and comparator arguments when emitted before qsort', () => {
+  const src = `uint64 func0(uint64 a1, uint64 a2)
+{
+    uint64 local_sp_0 = 0;
+    uint64 local_sp_8 = 0;
+    uint32_t local_sp_14 = 0;
+    uint64 local_sp_18 = 0;
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x2 = 0;
+    uint64 x3 = 0;
+    uint64 x29 = 0, x30 = 0;
+    local_sp_0 = x29;
+    local_sp_8 = x30;
+    local_sp_18 = x0;
+    local_sp_14 = (uint32_t)x1;
+    x3 = (uintptr_t)(&sub_814);
+    x2 = 36;
+    x1 = local_sp_14;
+    x0 = local_sp_18;
+    qsort((void *)(uintptr_t)x0, (size_t)x1, (size_t)x2, (int (*)(const void *, const void *))(uintptr_t)x3);
+    x29 = local_sp_0;
+    x30 = local_sp_8;
+    return x0;
+}`;
+  const { code: out } = liftReexecutableText(src);
+  assert.match(out, /qsort\(.*36.*&sub_814/, `qsort must preserve size 36 and comparator &sub_814, got:
+${out}`);
+});

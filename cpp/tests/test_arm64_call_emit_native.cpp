@@ -167,62 +167,64 @@ void test_standard_frame_calls_parity_and_non_parity() {
              thing_interact, 10u, 0x2102bcULL, "_ZNK5Thing8interactEP4Base", 26u, HEX_EMIT_FLAG_JS_PARITY,
              arena, &text, &len, &lm, &lm_count) == HEX_ERR_UNSUPPORTED);
 
-  // Under HEX_EMIT_FLAG_NONE: all 5 lift cleanly with exact targets, params, and linemaps.
+  // Under HEX_EMIT_FLAG_NONE: all 5 write pre-call argument registers (x0..x7) that
+  // would be dropped by unknown-arity call emission, so they must fail closed to
+  // let arm64_general_emit preserve all live argument register definitions.
   arena.reset();
   assert(hex::decompiler::passes::try_emit_arm64_calls(
              direct_call, 8u, 0x103cULL, "direct_call", 11u, HEX_EMIT_FLAG_NONE,
-             arena, &text, &len, &lm, &lm_count) == HEX_OK);
-  {
-    const std::string s(text, len);
-    assert(s.find("uint64 sub_105C (__HEX_ANY_ARGS);") != std::string::npos);
-    assert(s.find("uint64 direct_call(uint64 a1, uint64 a2, uint64 a3)") != std::string::npos);
-    assert(s.find("call_0 = sub_105C(/* arguments unknown */);") != std::string::npos);
-    assert(s.find("return call_0 + 1;") != std::string::npos);
-    assert(lm_count >= 5u);
-  }
-
-  arena.reset();
+             arena, &text, &len, &lm, &lm_count) == HEX_ERR_UNSUPPORTED);
   assert(hex::decompiler::passes::try_emit_arm64_calls(
              greet, 7u, 0x100000474ULL, "_greet", 6u, HEX_EMIT_FLAG_NONE,
-             arena, &text, &len, &lm, &lm_count) == HEX_OK);
-  {
-    const std::string s(text, len);
-    assert(s.find("uint64 sub_10000053C (__HEX_ANY_ARGS);") != std::string::npos);
-    assert(s.find("uint64 greet(void)") != std::string::npos);
-    assert(s.find("return call_0;") != std::string::npos);
-  }
-
-  arena.reset();
+             arena, &text, &len, &lm, &lm_count) == HEX_ERR_UNSUPPORTED);
   assert(hex::decompiler::passes::try_emit_arm64_calls(
              threaded_mem, 11u, 0x1000ULL, "entry", 5u, HEX_EMIT_FLAG_NONE,
-             arena, &text, &len, &lm, &lm_count) == HEX_OK);
-  {
-    const std::string s(text, len);
-    assert(s.find("uint64 sub_102C (__HEX_ANY_ARGS);") != std::string::npos);
-    assert(s.find("local_m20 = local_x29;") != std::string::npos);
-    assert(s.find("local_m18 = local_x30;") != std::string::npos);
-    assert(s.find("return call_0;") != std::string::npos);
-  }
-
-  arena.reset();
+             arena, &text, &len, &lm, &lm_count) == HEX_ERR_UNSUPPORTED);
   assert(hex::decompiler::passes::try_emit_arm64_calls(
              virtual_call, 8u, 0x21027cULL, "virtual_call", 12u, HEX_EMIT_FLAG_NONE,
-             arena, &text, &len, &lm, &lm_count) == HEX_OK);
-  {
-    const std::string s(text, len);
-    assert(s.find("uint64 unknown_call (__HEX_ANY_ARGS);") != std::string::npos);
-    assert(s.find("uint64 virtual_call(uint64 a1)") != std::string::npos);
-    assert(s.find("call_0 = unknown_call(a1);") != std::string::npos);
-  }
-
-  arena.reset();
+             arena, &text, &len, &lm, &lm_count) == HEX_ERR_UNSUPPORTED);
   assert(hex::decompiler::passes::try_emit_arm64_calls(
              thing_interact, 10u, 0x2102bcULL, "_ZNK5Thing8interactEP4Base", 26u, HEX_EMIT_FLAG_NONE,
+             arena, &text, &len, &lm, &lm_count) == HEX_ERR_UNSUPPORTED);
+
+  // Regression: mbpp-0063-O0 qsort wrapper sets x0..x3 before bl qsort@plt -> must fail closed.
+  const uint32_t qsort_wrapper[13] = {
+      0xa9be7bfdu, 0x910003fdu, 0xf9000fe0u, 0xb90017e1u,
+      0x90000000u, 0x91205003u, 0xd2800482u, 0xb94017e1u,
+      0xf9400fe0u, 0x97ffff88u, 0xd503201fu, 0xa8c27bfdu,
+      0xd65f03c0u,
+  };
+  assert(hex::decompiler::passes::try_emit_arm64_calls(
+             qsort_wrapper, 13u, 0x84cULL, "func0", 5u, HEX_EMIT_FLAG_NONE,
+             arena, &text, &len, &lm, &lm_count) == HEX_ERR_UNSUPPORTED);
+
+  // A 0-arg-write direct call wrapper (no pre-call writes to x0..x7) still lifts cleanly.
+  const uint32_t zero_arg_bl[6] = {
+      0xa9bf7bfdu, 0x910003fdu, 0x94000004u, 0x91000400u, 0xa8c17bfdu, 0xd65f03c0u,
+  };
+  arena.reset();
+  assert(hex::decompiler::passes::try_emit_arm64_calls(
+             zero_arg_bl, 6u, 0x103cULL, "zero_arg_bl", 11u, HEX_EMIT_FLAG_NONE,
              arena, &text, &len, &lm, &lm_count) == HEX_OK);
   {
     const std::string s(text, len);
-    assert(s.find("uint64 ZNK5Thing8interactEP4Base(uint64 a1, uint64 a2)") != std::string::npos);
-    assert(s.find("call_0 = unknown_call(a2);") != std::string::npos);
+    assert(s.find("uint64 sub_1054 (__HEX_ANY_ARGS);") != std::string::npos);
+    assert(s.find("return call_0 + 1;") != std::string::npos);
+  }
+
+  // An indirect call forwarding only passthrough a1 (no writes to x0..x7) still lifts cleanly.
+  const uint32_t pure_vcall[7] = {
+      0xa9bf7bfdu, 0x910003fdu, 0xf9400008u, 0xf9400108u,
+      0xd63f0100u, 0xa8c17bfdu, 0xd65f03c0u,
+  };
+  arena.reset();
+  assert(hex::decompiler::passes::try_emit_arm64_calls(
+             pure_vcall, 7u, 0x21027cULL, "pure_vcall", 10u, HEX_EMIT_FLAG_NONE,
+             arena, &text, &len, &lm, &lm_count) == HEX_OK);
+  {
+    const std::string s(text, len);
+    assert(s.find("uint64 pure_vcall(uint64 a1)") != std::string::npos);
+    assert(s.find("call_0 = unknown_call(a1);") != std::string::npos);
   }
 
   std::printf("  [PASS] standard frame+call fail-closed under JS_PARITY & generic lifting under NONE\n");

@@ -339,13 +339,13 @@ function sameType(a, b) {
 
 function parseAssign(code) {
   const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
-  if (!m) return null;
+  if (!m || m[2].includes(';')) return null;
   return { lhs: m[1], rhs: m[2].trim() };
 }
 
 function parseCompound(code) {
   const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]|<<|>>)=\s*(.+);$/.exec(code);
-  if (m) return { lhs: m[1], rhs: m[2] };
+  if (m) return m[2].includes(';') ? null : { lhs: m[1], rhs: m[2] };
   const inc = /^(?:(\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*(\+\+|--));$/.exec(code);
   if (inc) return { lhs: inc[2] || inc[3], rhs: '' };
   return null;
@@ -1530,13 +1530,13 @@ function idaStyleCore(lines, options) {
 
   const inPrefix = (r) => !(r.indent !== bodyIndent || /[{}]/.test(r.code) || LABEL_RE.test(r.code) || BRACELESS_HEAD_RE.test(r.code) || /^(?:goto|return)\b/.test(r.code));
   const addrTaken = (name) => live().some((r) => new RegExp(String.raw`&\s*${name}\b(?!\s*[&=])`).test(r.code.replace(/&&/g, '  ')));
-  const isSimpleStmt = (r) => r && !r.blank && !declRecs.has(r) && !/[{}]/.test(r.code) && !LABEL_RE.test(r.code) && !BRACELESS_HEAD_RE.test(r.code) && /;$/.test(r.code) && !/^(?:goto|break|continue|case|default)\b/.test(r.code);
+  const isSimpleStmt = (r) => r && !r.blank && !declRecs.has(r) && !/[{}]/.test(r.code) && !LABEL_RE.test(r.code) && !BRACELESS_HEAD_RE.test(r.code) && /;$/.test(r.code) && !r.code.slice(0, -1).includes(';') && !/^(?:goto|break|continue|case|default)\b/.test(r.code);
   const writesOf = (r) => {
     const a = parseAssign(r.code) || parseCompound(r.code);
     return a ? a.lhs : null;
   };
   const hasMemWrite = (code) => /^\*|^[A-Za-z_][A-Za-z0-9_]*\s*\[|->|\./.test(code) && /=(?!=)/.test(code.replace(/[<>!=]=|==/g, '  '));
-  const readsMemory = (e) => /\*\s*\(|\[|->/.test(e);
+  const readsMemory = (e) => /\*\s*\(|\[|->/.test(e) || /\bglobal_[0-9A-Fa-f]+\b/.test(e.replace(/&\s*\(*\s*global_[0-9A-Fa-f]+\b/g, ''));
 
   // 4. parameter register copies
   const mergeParameterCopies = () => {
@@ -1549,7 +1549,8 @@ function idaStyleCore(lines, options) {
       // Reuse the parameter name unless the register later holds an unrelated
       // fresh value (a literal or a call result), as IDA does for `a1 = a1->next`.
       const keepsMeaning = stmtRecs().every((r) => {
-        if (writesOf(r) !== name) return true;
+        if (!writesAnywhere(r.code, name)) return true;
+        if (writesOf(r) !== name) return false;
         const a = parseAssign(r.code);
         return !a || !(LITERAL_RE.test(a.rhs) || bareCall(a.rhs));
       });
@@ -1571,7 +1572,7 @@ function idaStyleCore(lines, options) {
           const next = `${a.lhs} = ${replaceIdents(a.rhs, map)};`;
           if (next !== r.code) { r.code = next; changed = true; }
           if (a.lhs === name) { written = r.indent === bodyIndent; break; }
-        } else if (parseCompound(r.code) || /[{}]/.test(r.code.replace(/^\}\s*|\s*\{$/g, ''))) {
+        } else if (parseCompound(r.code) || writesAnywhere(r.code, name) || /[{}]/.test(r.code.replace(/^\}\s*|\s*\{$/g, ''))) {
           break;
         } else {
           const next = replaceIdents(r.code, map);
