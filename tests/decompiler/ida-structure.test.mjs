@@ -874,3 +874,245 @@ test('W3-L4: structureStateMachine merges same-target if-goto and moves single-r
   assert.match(txt, /if \(a != 0\)/);
   assert.match(txt, /b = b \| 8;/);
 });
+
+/* ── W4-L4: boolean comparison folding, nested-if merge, common-tail, mid-head return & safety ── */
+
+test('W4-L4: folds pure comparison if/else 1/0 assignment and return into direct boolean expression', () => {
+  const assign10 = recsFrom([
+    '    if (x > 0) {',
+    '        flag = 1;',
+    '    } else {',
+    '        flag = 0;',
+    '    }',
+  ]);
+  const out1 = structureLoops(assign10);
+  assert.ok(out1);
+  assert.equal(formatRecs(out1), '    flag = x > 0;');
+
+  const assign01 = recsFrom([
+    '    if (x <= 0) {',
+    '        flag = 0;',
+    '    } else {',
+    '        flag = 1;',
+    '    }',
+  ]);
+  const out2 = structureLoops(assign01);
+  assert.ok(out2);
+  assert.equal(formatRecs(out2), '    flag = x > 0;');
+
+  const ret10 = recsFrom([
+    '    if (a == b) {',
+    '        return 1;',
+    '    }',
+    '    return 0;',
+  ]);
+  const out3 = structureLoops(ret10);
+  assert.ok(out3);
+  assert.equal(formatRecs(out3), '    return a == b;');
+
+  const existingTernary = recsFrom([
+    '    return ((((uint32)event) != 1 ? 0 : 1));',
+  ]);
+  const out4 = structureLoops(existingTernary);
+  assert.ok(out4);
+  assert.equal(formatRecs(out4), '    return ((uint32)event) == 1;');
+});
+
+test('W4-L4: MUST NOT fold float NaN-sensitive relational comparison or non-comparison 1/0 return', () => {
+  const floatRel = recsFrom([
+    '    double f;',
+    '    if (f < 1.0) {',
+    '        return 0;',
+    '    }',
+    '    return 1;',
+  ]);
+  const out1 = structureLoops(floatRel);
+  assert.ok(out1);
+  // Must stay ternary (not inverted to `return f >= 1.0;` which differs on NaN)
+  assert.equal(formatRecs(out1), [
+    '    double f;',
+    '    return f < 1.0 ? 0 : 1;',
+  ].join('\n'));
+
+  const nonCmp = recsFrom([
+    '    if (x) {',
+    '        return 1;',
+    '    }',
+    '    return 0;',
+  ]);
+  const out2 = structureLoops(nonCmp);
+  assert.ok(out2);
+  assert.equal(formatRecs(out2), '    return x ? 1 : 0;');
+});
+
+test('W4-L4: merges safe nested if (a) { if (b) { body; } } into if (a && b) { body; }', () => {
+  const input = recsFrom([
+    '    if (a != 0) {',
+    '        if (b < 10) {',
+    '            work(a, b);',
+    '        }',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out);
+  assert.equal(formatRecs(out), [
+    '    if (a != 0 && b < 10) {',
+    '        work(a, b);',
+    '    }',
+  ].join('\n'));
+});
+
+test('W4-L4: MUST NOT merge nested if when inner condition has side effects or either if has else', () => {
+  const sideEffect = recsFrom([
+    '    if (a != 0) {',
+    '        if (check(b) != 0) {',
+    '            work(a, b);',
+    '        }',
+    '    }',
+  ]);
+  assert.equal(structureLoops(sideEffect), null);
+
+  const innerElse = recsFrom([
+    '    if (a != 0) {',
+    '        if (b < 10) {',
+    '            work(a);',
+    '        } else {',
+    '            other(a);',
+    '        }',
+    '    }',
+  ]);
+  assert.equal(structureLoops(innerElse), null);
+
+  const outerElse = recsFrom([
+    '    if (a != 0) {',
+    '        if (b < 10) {',
+    '            work(a);',
+    '        }',
+    '    } else {',
+    '        fallback();',
+    '    }',
+  ]);
+  assert.equal(structureLoops(outerElse), null);
+});
+
+test('W4-L4: factors common non-jump tail out of if/else and cascades into ternary', () => {
+  const input = recsFrom([
+    '    if (x > 0) {',
+    '        x8 = local_sp_8;',
+    '        local_sp_4 = (uint32_t)x8;',
+    '    } else {',
+    '        x8 = 1;',
+    '        local_sp_4 = (uint32_t)x8;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out);
+  assert.equal(formatRecs(out), [
+    '    x8 = x > 0 ? local_sp_8 : 1;',
+    '    local_sp_4 = (uint32_t)x8;',
+  ].join('\n'));
+});
+
+test('W4-L4: hoists mid-head flag-guarded return in while (1) when no loop-level break exists', () => {
+  const input = recsFrom([
+    '    while (1) {',
+    '        x8 = local_sp_4;',
+    '        { uint32_t __ca = x8; __hex_nzcv = (__ca == 0u) ? 4u : 0u; }',
+    '        if ((__hex_nzcv & 4u) != 0u) {',
+    '            x0 = local_sp_8;',
+    '            return (int32_t)x0;',
+    '        }',
+    '        work(x8);',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out);
+  const txt = formatRecs(out);
+  assert.match(txt, /break;/);
+  assert.match(txt, /\n    x0 = local_sp_8;\n    return \(int32_t\)x0;$/);
+});
+
+test('W4-L4: MUST NOT hoist block containing break or continue outside enclosing loop', () => {
+  const withBreak = recsFrom([
+    '    while (1) {',
+    '        x8 = local_sp_4;',
+    '        { uint32_t __ca = x8; __hex_nzcv = (__ca == 0u) ? 4u : 0u; }',
+    '        if ((__hex_nzcv & 4u) != 0u) {',
+    '            x0 = local_sp_8;',
+    '            return (int32_t)x0;',
+    '        }',
+    '        if (stop) {',
+    '            break;',
+    '        }',
+    '        work(x8);',
+    '    }',
+  ]);
+  assert.equal(structureLoops(withBreak), null);
+
+  const labelWithBreak = recsFrom([
+    '    while (1) {',
+    '        if (a) {',
+    '            goto L_DONE;',
+    '        }',
+    '        work();',
+    '        continue;',
+    'L_DONE:',
+    '        if (b) {',
+    '            break;',
+    '        }',
+    '        return 1;',
+    '    }',
+  ]);
+  const out = structureLoops(labelWithBreak);
+  // `break;` and `continue;` must stay inside the enclosing `while (1)` loop, never hoisted out
+  const txt = formatRecs(out ?? labelWithBreak);
+  assert.match(txt, /while \(1\)/);
+  assert.match(txt, /\n        if \(b\) \{\n            break;\n        \}\n        return 1;\n    \}$/);
+
+  const nestedContInHead = recsFrom([
+    '    while (1) {',
+    '        if (a) {',
+    '            if (b) {',
+    '                continue;',
+    '            }',
+    '            return 1;',
+    '        }',
+    '        work();',
+    '    }',
+  ]);
+  assert.equal(structureLoops(nestedContInHead), null);
+});
+
+test('W4-L4: converts compound-guarded and phi-copy do-while to for loop, and moves single-ref return label', () => {
+  const guardedDo = recsFrom([
+    '    if (p == 0 || n <= 0) {',
+    '        return 0;',
+    '    }',
+    '    i = 0;',
+    '    do {',
+    '        sum += p[i];',
+    '        t = i + 1;',
+    '        i = t;',
+    '    } while (i < n);',
+  ]);
+  const out1 = structureLoops(guardedDo, {
+    negate: (c) => (c === 'p == 0 || n <= 0' ? 'p != 0 && n > 0' : `!(${c})`),
+  });
+  assert.ok(out1);
+  assert.match(formatRecs(out1), /for \(i = 0; i < n; \+\+i\) \{/);
+
+  const singleRef = recsFrom([
+    '    if (a > 0) {',
+    '        goto L_RET;',
+    '    }',
+    '    return 0;',
+    'L_RET:',
+    '    x0 = a + 1;',
+    '    return x0;',
+  ]);
+  const out2 = structureLoops(singleRef);
+  assert.ok(out2);
+  const txt2 = formatRecs(out2);
+  assert.doesNotMatch(txt2, /goto|L_RET/);
+  assert.match(txt2, /x0 = a \+ 1;/);
+});
