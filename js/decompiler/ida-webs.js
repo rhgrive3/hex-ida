@@ -167,6 +167,30 @@ function isUseWrappedByCast(code, at, len, castBeforeRe) {
   return true;
 }
 
+function isU32RingWrappedUse(code, at) {
+  const m = /^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*\((?:uint32_t|uint32|unsigned\s+int)\)\s*\(/.exec(code);
+  if (!m) return false;
+  const openIdx = m[0].length - 1;
+  const semiIdx = code.lastIndexOf(';');
+  if (semiIdx <= openIdx) return false;
+  const rhs = code.slice(code.indexOf('=') + 1, semiIdx).trim();
+  const relOpen = rhs.indexOf('(');
+  const castEnd = rhs.indexOf(')', relOpen);
+  if (castEnd < 0) return false;
+  const exprOpen = rhs.indexOf('(', castEnd + 1);
+  if (exprOpen < 0 || !isClosedParen(rhs, exprOpen)) return false;
+  if (at <= openIdx || at >= semiIdx) return false;
+  const inner = rhs.slice(exprOpen + 1, -1);
+  if (/[\/%<>?~]|>>/.test(inner) || hasGeneralCall(inner)) return false;
+  // Reject shifts >= 32 or non-constant shifts
+  const shRe = /<<\s*([^\s)&|^+,;]+)/g;
+  let sm;
+  while ((sm = shRe.exec(inner)) !== null) {
+    if (!/^\d+[uUlL]*$/.test(sm[1]) || Number(sm[1].replace(/[uUlL]+$/, '')) >= 32) return false;
+  }
+  return true;
+}
+
 function isUseSafeAsU32(code, at, len) {
   if (isUseWrappedByCast(code, at, len, EXPLICIT_INT_CAST_BEFORE_RE)) return true;
   // Safe right-shift of a zero-extended u32 value by 0..31 bits: `((v >> 31) & 1)`
@@ -174,6 +198,10 @@ function isUseSafeAsU32(code, at, len) {
   const after = code.slice(at + len).trimStart();
   const shM = /^>>\s*(\d+)[uUlL]*(?:\s*[)&|^,;]|$)/.exec(after);
   if (shM && Number(shM[1]) < 32 && (before === '' || /[(=,&|^?:!]\s*$/.test(before))) return true;
+  // Zero comparison `v == 0` / `v != 0` is identical for u32 and zero-extended u64
+  if ((before === '' || /[(?&|!]\s*$/.test(before)) && /^[!=]=\s*0[uUlL]*(?:\s*[)&|?:,;]|$)/.test(after)) return true;
+  // Mod-2^32 ring arithmetic directly inside `dst = (uint32_t)(...)`
+  if (isU32RingWrappedUse(code, at)) return true;
   return false;
 }
 
@@ -191,17 +219,24 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const declType = new Map();
   const declCanon = new Map();
   const declRecOf = new Map();
+  const declIsParamInit = new Set();
   const tracked = new Set(candidates);
   for (let i = 0; i < declEnd; i++) {
     const r = rs[i];
     const m = SCALAR_DECL_RE.exec(r.code);
     if (!m) continue;
-    const [, rawType, name] = m;
+    const [, rawType, name, initExpr] = m;
     if (name.startsWith('__')) continue;
     const nt = normType(rawType);
     declType.set(name, nt);
     declCanon.set(name, canonType(nt));
     declRecOf.set(name, r);
+    if (initExpr) {
+      const it = initExpr.trim();
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(it) && !C_NON_VAR_IDENTS.has(it)) {
+        declIsParamInit.add(name);
+      }
+    }
     tracked.add(name);
   }
   if (!tracked.size) return null;
@@ -266,8 +301,10 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         }
       } else {
         const um = U32_COPY_RE.exec(code);
-        if (um && um[1] !== um[2]) {
-          if (tracked.has(um[2])) {
+        if (um) {
+          if (um[1] === um[2]) {
+            if (tracked.has(um[2])) n.copyU32 = true;
+          } else if (tracked.has(um[2])) {
             n.copySrc = um[2];
             n.copyU32 = true;
           } else if (!C_NON_VAR_IDENTS.has(um[2]) && !um[2].startsWith('global_') && !um[2].startsWith('__')) {
@@ -296,6 +333,14 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       defName = inc[1] || inc[2];
       n.defKind = 'update';
       n.defAt = code.indexOf(defName);
+    } else if (code.startsWith('{') && code.endsWith('}')) {
+      const bm = /^(\{[\s\S]*;\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(__[A-Za-z0-9_]+);\s*\}$/.exec(code);
+      if (bm && tracked.has(bm[2])) {
+        defName = bm[2];
+        rhsStr = bm[1];
+        n.defKind = 'block';
+        n.defAt = bm[1].length;
+      }
     }
     const idents = identsIn(code);
     const seenTracked = new Set();
@@ -304,7 +349,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       if (tracked.has(name)) {
         seenTracked.add(name);
         if (defName === name && n.defKind === 'plain' && at < rhsStart) continue;
-        if (defName === name && n.defKind === 'update' && at === n.defAt) continue;
+        if (defName === name && (n.defKind === 'update' || n.defKind === 'block') && at === n.defAt) continue;
         n.uses.push({ name, at });
       } else if (!C_NON_VAR_IDENTS.has(name) && !name.startsWith('__')) {
         seenExtern.add(name);
@@ -619,8 +664,10 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     return !!(m && m.defKind === 'plain' && m.rhs && isU32Rhs(m.rhs));
   };
   for (const n of nodes) {
-    if (!n.copyU32 || !n.copySrc) continue;
-    const vi = varIdx.get(n.copySrc);
+    if (!n.copyU32) continue;
+    const srcName = n.copySrc ?? (n.defs.length === 1 ? n.defs[0] : null);
+    if (!srcName || !varIdx.has(srcName)) continue;
+    const vi = varIdx.get(srcName);
     const inOff = n.id * W;
     const mOff = vi * W;
     let any = false;
@@ -655,6 +702,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   };
 
   const entryRead = new Uint8Array(V);
+  const defReachedUse = new Uint8Array(D);
   for (const n of nodes) {
     const inOff = n.id * W;
     for (const u of n.uses) {
@@ -666,6 +714,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         while (bits) {
           const lsb = bits & -bits;
           const d = (w << 5) + 31 - Math.clz32(lsb);
+          defReachedUse[d] = 1;
           if (d < V) entryRead[vi] = 1;
           if (firstDef < 0) firstDef = d;
           else union(firstDef, d);
@@ -682,8 +731,11 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   }
 
   // Keep non-entry in-place self-updates (`v = expr(v)` without general calls) in the same web
+  // Skip 0-use dead defs so dead flag-setting updates don't interfere with live copies of `v`.
   for (const n of nodes) {
     if (n.defKind !== 'plain' || n.defs.length !== 1) continue;
+    const defId = nodeDefId[n.id];
+    if (defId < 0 || !defReachedUse[defId]) continue;
     const v = n.defs[0];
     if (!splitVars.has(v)) continue;
     const selfUse = n.uses.find((u) => u.name === v);
@@ -748,19 +800,23 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   };
 
   const wEntry = new Uint8Array(K);
+  const wParamEntry = new Uint8Array(K);
   const wDefCount = new Int32Array(K);
   const wIsCand = new Uint8Array(K);
   const wCanonType = new Array(K).fill('');
+  const webDefNodes = Array.from({ length: K }, () => []);
   for (let vi = 0; vi < V; vi++) {
     if (!entryRead[vi]) continue;
     const wid = getWebId(vi);
     wEntry[wid] = 1;
+    if (declIsParamInit.has(varList[vi])) wParamEntry[wid] = 1;
     if (splitVars.has(varList[vi])) wIsCand[wid] = 1;
     if (!wCanonType[wid]) wCanonType[wid] = declCanon.get(varList[vi]) ?? '';
   }
   for (let d = V; d < D; d++) {
     const wid = getWebId(d);
     wDefCount[wid]++;
+    if (defNode[d] >= 0) webDefNodes[wid].push(nodes[defNode[d]]);
     const v = varList[defVar[d]];
     if (splitVars.has(v)) wIsCand[wid] = 1;
     if (!wCanonType[wid]) wCanonType[wid] = declCanon.get(v) ?? '';
@@ -784,13 +840,46 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     }
     return true;
   };
+  const allUsesLow32Only = (wid) => {
+    const uses = webUses[wid];
+    if (!uses.length) return false;
+    for (let i = 0; i < uses.length; i++) {
+      const { n, u } = uses[i];
+      if (removedCopies.has(n)) continue;
+      if (isUseWrappedByCast(n.r.code, u.at, u.name.length, LOW32_CAST_BEFORE_RE)) continue;
+      if (isU32RingWrappedUse(n.r.code, u.at)) continue;
+      return false;
+    }
+    return true;
+  };
+  const isPlainU32OrU64CopyUse = (n, u) => {
+    if (n.kind !== 'stmt' || n.defKind !== 'plain' || n.copySrc !== u.name || n.copyU32) return false;
+    const dt = declCanon.get(n.defs[0]);
+    return dt === 'u64' || dt === 'u32';
+  };
   const allUsesSafeAsU32 = (wid) => {
     const uses = webUses[wid];
     if (!uses.length) return false;
     for (let i = 0; i < uses.length; i++) {
       const { n, u } = uses[i];
       if (removedCopies.has(n)) continue;
+      if (isPlainU32OrU64CopyUse(n, u)) continue;
       if (!isUseSafeAsU32(n.r.code, u.at, u.name.length)) return false;
+    }
+    return true;
+  };
+  const allOtherDefsArePureSelfStep = (wid, skipCopy) => {
+    const defs = webDefNodes[wid];
+    for (let i = 0; i < defs.length; i++) {
+      const dn = defs[i];
+      if (dn === skipCopy || removedCopies.has(dn)) continue;
+      if (dn.defKind === 'update') {
+        if (dn.rhs && (hasGeneralCall(dn.rhs) || /\*\s*\(/.test(dn.rhs))) return false;
+        continue;
+      }
+      if (dn.defKind !== 'plain' || !dn.rhs) return false;
+      if (hasGeneralCall(dn.rhs) || /\*\s*\(/.test(dn.rhs)) return false;
+      if (!dn.uses.some((u) => wFind(rootToWeb[find(u.defId)]) === wid)) return false;
     }
     return true;
   };
@@ -934,7 +1023,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         const wDst = wFind(rootToWeb[find(nodeDefId[n.id])]);
         const wSrc = wFind(rootToWeb[find(su.defId)]);
         if (wDst === wSrc) {
-          if (!n.copyLow32Only || allUsesMatchCast(wDst, LOW32_CAST_BEFORE_RE)) {
+          if (!n.copyLow32Only || allUsesLow32Only(wDst)) {
             removedCopies.add(n);
             wDefCount[wDst]--;
             coalesced = true;
@@ -945,12 +1034,17 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         const tSrc = wCanonType[wSrc];
         if (!tDst || !tSrc) continue;
         if (wEntry[wDst]) continue;
-        if (wEntry[wSrc] && wDefCount[wDst] > 1) continue;
+        if (wParamEntry[wSrc] && wDefCount[wDst] > 1) {
+          // Allow coalescing into an entry-live parameter web only when every subsequent write to wDst
+          // is a pure in-place arithmetic/stepping update (interference graph guarantees wSrc is dead
+          // before any modification of wDst).
+          if (!allOtherDefsArePureSelfStep(wDst, n)) continue;
+        }
 
         let forceKeepSrc = false;
         if (tDst === tSrc) {
           if (n.copyLow32Only) {
-            if (wDefCount[wDst] !== 1 || !allUsesMatchCast(wDst, LOW32_CAST_BEFORE_RE)) continue;
+            if (!allUsesLow32Only(wDst)) continue;
             if (interferesDirectly(n, wDst, wSrc)) continue;
             forceKeepSrc = true;
           } else {
@@ -962,9 +1056,13 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
           if (interferesDirectly(n, wDst, wSrc)) continue;
           forceKeepSrc = true;
         } else if (tDst === 'u32' && tSrc === 'u64') {
-          // Truncating single-def copy `u32_dst = (uint32_t)u64_src;` / `u32_dst = u64_src;`:
-          // safe when every use of wDst is wrapped in a <=32-bit cast.
-          if (wDefCount[wDst] !== 1 || !allUsesMatchCast(wDst, LOW32_CAST_BEFORE_RE)) continue;
+          // Single-def copy `u32_dst = (uint32_t)u64_src;` / `u32_dst = u64_src;`:
+          // if u64_src is provably u32 (!copyLow32Only && copyU32), any u32-safe use is preserved;
+          // otherwise every use of wDst must be wrapped in a <=32-bit cast.
+          const u32SafeOk = n.copyU32 && !n.copyLow32Only
+            ? allUsesSafeAsU32(wDst)
+            : allUsesLow32Only(wDst);
+          if (wDefCount[wDst] !== 1 || !u32SafeOk) continue;
           if (interferesDirectly(n, wDst, wSrc)) continue;
           forceKeepSrc = true;
         } else {
@@ -982,8 +1080,14 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         wParent[drop] = keep;
         union(webToRoot[keep], webToRoot[drop]);
         wEntry[keep] |= wEntry[drop];
+        wParamEntry[keep] |= wParamEntry[drop];
         wIsCand[keep] |= wIsCand[drop];
         wDefCount[keep] += wDefCount[drop] - 1;
+        if (webDefNodes[drop].length) {
+          const kd = webDefNodes[keep];
+          for (let di = 0; di < webDefNodes[drop].length; di++) kd.push(webDefNodes[drop][di]);
+          webDefNodes[drop].length = 0;
+        }
         if (webUses[drop].length) {
           const ku = webUses[keep];
           for (let ui = 0; ui < webUses[drop].length; ui++) ku.push(webUses[drop][ui]);
@@ -1013,23 +1117,23 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
 
   // Safe read-only parameter copy folding for `v = (uint32)param;` / `v = param;`
   const externAlias = new Map();
-  if (!hasAnyCallOrStore) {
-    for (const n of rpoNoEntry) {
-      if (removedCopies.has(n) || n.kind !== 'stmt' || n.defKind !== 'plain' || !n.copyExternSrc) continue;
-      const ext = n.copyExternSrc;
-      if (externWrites.has(ext)) continue;
-      const d = nodeDefId[n.id];
-      if (d < 0) continue;
-      const wid = wFind(rootToWeb[find(d)]);
-      if (wEntry[wid] || wDefCount[wid] !== 1) continue;
-      const tDst = declType.get(n.defs[0]) ?? '';
-      if (tDst.includes('*')) continue;
-      const castRe = n.copyU32 ? LOW32_CAST_BEFORE_RE : EXPLICIT_INT_CAST_BEFORE_RE;
-      if (!allUsesMatchCast(wid, castRe)) continue;
-      externAlias.set(find(d), ext);
-      removedCopies.add(n);
-      wDefCount[wid]--;
-    }
+  for (const n of rpoNoEntry) {
+    if (removedCopies.has(n) || n.kind !== 'stmt' || n.defKind !== 'plain' || !n.copyExternSrc) continue;
+    const ext = n.copyExternSrc;
+    if (externWrites.has(ext)) continue;
+    const isSyntheticParam = /^a[1-8]$/.test(ext);
+    if (hasAnyCallOrStore && !isSyntheticParam) continue;
+    const d = nodeDefId[n.id];
+    if (d < 0) continue;
+    const wid = wFind(rootToWeb[find(d)]);
+    if (wEntry[wid] || wDefCount[wid] !== 1) continue;
+    const tDst = declType.get(n.defs[0]) ?? '';
+    if (tDst.includes('*')) continue;
+    const castRe = n.copyU32 ? LOW32_CAST_BEFORE_RE : EXPLICIT_INT_CAST_BEFORE_RE;
+    if (!allUsesMatchCast(wid, castRe)) continue;
+    externAlias.set(find(d), ext);
+    removedCopies.add(n);
+    wDefCount[wid]--;
   }
 
   /* names: assign one name per active web, ordered by first appearance */
@@ -1146,11 +1250,33 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         edits.push({ at: n.defAt, from: v, to });
       }
     }
-    if (!edits.length) continue;
-    edits.sort((a, b) => b.at - a.at);
-    let code = n.r.code;
-    for (const e of edits) code = code.slice(0, e.at) + e.to + code.slice(e.at + e.from.length);
-    n.r.code = code;
+    if (edits.length) {
+      edits.sort((a, b) => b.at - a.at);
+      let code = n.r.code;
+      for (const e of edits) code = code.slice(0, e.at) + e.to + code.slice(e.at + e.from.length);
+      n.r.code = code;
+    }
+    if (n.kind === 'stmt' && n.defKind === 'plain') {
+      const pm = PLAIN_COPY_RE.exec(n.r.code);
+      if (pm && pm[1] === pm[2]) {
+        n.r.removed = true;
+        continue;
+      }
+      const um = U32_COPY_RE.exec(n.r.code);
+      if (um && um[1] === um[2] && n.copyU32 && !n.copyLow32Only) {
+        n.r.removed = true;
+        continue;
+      }
+      const cm = CAST_COPY_RE.exec(n.r.code);
+      if (cm && cm[1] === cm[3]) {
+        const base = n.defs[0];
+        const ct = base ? declCanon.get(base) : '';
+        if (ct && canonType(cm[2]) === ct) {
+          n.r.removed = true;
+          continue;
+        }
+      }
+    }
   }
   return { added: newDecls, noEntry };
 }

@@ -588,3 +588,134 @@ test('handles large 600-line CFG with >32 definitions cleanly and quickly via bi
   assert.ok(!liveCodes(recs).includes('x2 = x1;'), 'must coalesce chained copies in large CFG');
   assert.ok(elapsed < 500, `expected <500ms on 600-line CFG, got ${elapsed.toFixed(1)}ms`);
 });
+
+// ============================================================================
+// Wave 3 L5: copy-web coalescing (dead self-updates, param stepping, one-line blocks, u32 ring uses, self-assign cleanup)
+// ============================================================================
+
+test('W3-L5: dead self-update does not create false interference with live copy', () => {
+  const { res, recs } = runSplit([
+    '    uint32_t local_sp_8 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 v9000 = 0;',
+    '    local_sp_8 = 0;',
+    '    while (1) {',
+    '        x8 = local_sp_8;',
+    '        v9000 = x8;',
+    '        x8 = (uint32_t)(x8 - 5);',
+    '        if ((int32_t)v9000 >= 5) {',
+    '            break;',
+    '        }',
+    '        local_sp_8 = (uint32_t)(local_sp_8 + 1);',
+    '    }',
+    '    return local_sp_8;',
+  ], 3, ['local_sp_8', 'x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('v9000 = x8;'), codes.join('\n'));
+  assert.ok(!codes.includes('x8 = local_sp_8;'), codes.join('\n'));
+});
+
+test('W3-L5: coalesces parameter-initialized copy with pure in-place stepping when parameter does not interfere', () => {
+  const safe = runSplit([
+    '    uint64 x0 = a1;',
+    '    uint64 x21 = 0;',
+    '    uint64 x8 = 0;',
+    '    x21 = x0;',
+    '    do {',
+    '        x8 = *(uint32_t *)(uintptr_t)x21;',
+    '        x21 = x21 + 4;',
+    '    } while (x8 != 0);',
+    '    return x8;',
+  ], 3, ['x0', 'x21', 'x8']);
+  assert.ok(safe.res);
+  assert.ok(!liveCodes(safe.recs).includes('x21 = x0;'), liveCodes(safe.recs).join('\n'));
+
+  // Negative: when x0 is still read after x21 is stepped, they interfere and MUST NOT coalesce
+  const interfering = runSplit([
+    '    uint64 x0 = a1;',
+    '    uint64 x21 = 0;',
+    '    x21 = x0;',
+    '    x21 = x21 + 4;',
+    '    return x0 + x21;',
+  ], 2, ['x0', 'x21']);
+  assert.ok(interfering.res);
+  assert.ok(liveCodes(interfering.recs).includes('x21 = x0;'), liveCodes(interfering.recs).join('\n'));
+});
+
+test('W3-L5: tracks one-line flag/SIMD block definitions and coalesces subsequent copies', () => {
+  const { res, recs } = runSplit([
+    '    uint64 x1 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    x8 = foo();',
+    '    x9 = bar();',
+    '    { uint64_t __ca = x8, __cb = x9; uint64_t __cr = __ca + __cb; x1 = __cr; }',
+    '    x8 = x1;',
+    '    return x8;',
+  ], 3, ['x1', 'x8', 'x9']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x8 = x1;'), codes.join('\n'));
+  assert.ok(codes.some((c) => c.includes('x1 = __cr;')), codes.join('\n'));
+});
+
+test('W3-L5: coalesces u64<-u32 and provably-u32 u32<-u64 copies in ring-wrapped (uint32_t) arithmetic, rejects >=32 shift', () => {
+  const safe = runSplit([
+    '    uint32_t local_sp_10 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    x8 = (uint32_t)(a + 1);',
+    '    local_sp_10 = (uint32_t)x8;',
+    '    x9 = local_sp_10;',
+    '    x8 = (uint32_t)(x9 << 1);',
+    '    return (int32_t)x8;',
+  ], 3, ['local_sp_10', 'x8', 'x9']);
+  assert.ok(safe.res);
+  const codes = liveCodes(safe.recs);
+  assert.ok(!codes.includes('local_sp_10 = (uint32_t)x8;'), codes.join('\n'));
+  assert.ok(!codes.includes('x9 = local_sp_10;'), codes.join('\n'));
+
+  const unsafeShift = runSplit([
+    '    uint32_t local_sp_10 = 0;',
+    '    uint64 x9 = 0;',
+    '    uint64 x8 = 0;',
+    '    local_sp_10 = foo();',
+    '    x9 = local_sp_10;',
+    '    x8 = (uint32_t)(x9 << 32);',
+    '    return x8;',
+  ], 3, ['local_sp_10', 'x9', 'x8']);
+  assert.ok(unsafeShift.res);
+  assert.ok(liveCodes(unsafeShift.recs).includes('x9 = local_sp_10;'), liveCodes(unsafeShift.recs).join('\n'));
+});
+
+test('W3-L5: folds read-only synthetic parameter a1 copy even when calls exist', () => {
+  const { res, recs } = runSplit([
+    '    uint32 v2;',
+    '    v2 = (uint32)a1;',
+    '    side_effect();',
+    '    return (int32_t)v2;',
+  ], 1, []);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('v2 = (uint32)a1;'), codes.join('\n'));
+  assert.ok(codes.includes('return (int32_t)a1;'), codes.join('\n'));
+});
+
+test('W3-L5: removes redundant self-assignments while preserving truncating self-casts', () => {
+  const { res, recs } = runSplit([
+    '    uint64 x0 = 0;',
+    '    uint64 x8 = 0;',
+    '    x0 = foo64();',
+    '    x0 = x0;',
+    '    x0 = (uint32_t)x0;',
+    '    x8 = (uint32_t)(a + 1);',
+    '    x8 = (uint32_t)x8;',
+    '    return x0 + x8;',
+  ], 2, ['x0', 'x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x0 = x0;'), codes.join('\n'));
+  assert.ok(!codes.includes('x8 = (uint32_t)x8;'), codes.join('\n'));
+  assert.ok(codes.includes('x0 = (uint32_t)x0;'), codes.join('\n'));
+});
