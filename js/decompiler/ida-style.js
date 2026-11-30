@@ -760,11 +760,16 @@ function simplifyExpr(code, ctx) {
       while ((m = pair.exec(s)) !== null) {
         if (INT_TYPES.get(m[1]).w <= INT_TYPES.get(m[2]).w) {
           if (ctx.reexecutable) {
-            // Keep (uintptr_t)/(intptr_t) casts and float->int64->int32 conversions intact.
+            // Keep (uintptr_t)/(intptr_t) casts and float->signed->unsigned conversions intact;
+            // on AArch64, collapsing (uint32_t)(int32_t)ceil(d) to (uint32_t)ceil(d) lowers to
+            // FCVTZU which clamps negative floats to 0.
             if (/^u?intptr_t$/.test(m[2])) { pair.lastIndex = m.index + 1; continue; }
             const after = s.slice(m.index + m[0].length).trim();
             const fm = /^\(?\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(after);
-            if ((fm && ctx.isFloatName(fm[1])) || /^\(\s*(?:float|double)\b/.test(after)) {
+            const isFloatCall = fm && /^(?:ceil|floor|trunc|round|rint|nearbyint|sqrt|fabs|sin|cos|tan|exp|log|pow|fmod|atof|strtod|strtof)f?$/.test(fm[1]);
+            const signedToUnsignedNonInt = !INT_TYPES.get(m[1]).s && INT_TYPES.get(m[2]).s
+              && (!fm || !ctx.isIntegerAtom(fm[1]) || after.startsWith(fm[1] + '('));
+            if ((fm && ctx.isFloatName(fm[1])) || isFloatCall || signedToUnsignedNonInt || /^\(\s*(?:float|double)\b/.test(after)) {
               pair.lastIndex = m.index + 1;
               continue;
             }

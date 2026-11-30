@@ -1039,6 +1039,11 @@ static bool try_get_fusable_consumer_cond(
     *out_cond = (w >> 12u) & 0xFu;
     return true;
   }
+  if ((w & 0x3FE0FC00u) == 0x1A000000u) {
+    // ADC / SBC (S == 0) reads Carry flag C (HS/CS == 0x2u).
+    *out_cond = 0x2u;
+    return true;
+  }
   return false;
 }
 
@@ -4099,12 +4104,19 @@ static void process_insn(
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
     } else if (tb) {
       rec();
+      const bool fused_cin = !sets_flags && cmp.valid && !cmp.is_nzcv_var;
       if (is64) {
         tb->put_str("    { uint64_t __ca = (uint64_t)");
         tb->put_reg_x(rn);
         tb->put_str(", __cb = (uint64_t)");
         tb->put_reg_x(rm);
-        tb->put_str(", __cin = (uint64_t)((__hex_nzcv >> 1u) & 1u); uint64_t __cr = ");
+        if (fused_cin) {
+          tb->put_str(", __cin = (uint64_t)(");
+          emit_cond_expr(*tb, 0x2u, cmp);
+          tb->put_str("); uint64_t __cr = ");
+        } else {
+          tb->put_str(", __cin = (uint64_t)((__hex_nzcv >> 1u) & 1u); uint64_t __cr = ");
+        }
         tb->put_str(is_sub ? "__ca - __cb - (1ULL - __cin);" : "__ca + __cb + __cin;");
         if (sets_flags) {
           if (is_sub) {
@@ -4118,7 +4130,13 @@ static void process_insn(
         tb->put_reg_x(rn);
         tb->put_str(", __cb = (uint32_t)");
         tb->put_reg_x(rm);
-        tb->put_str(", __cin = ((__hex_nzcv >> 1u) & 1u); uint32_t __cr = ");
+        if (fused_cin) {
+          tb->put_str(", __cin = (uint32_t)(");
+          emit_cond_expr(*tb, 0x2u, cmp);
+          tb->put_str("); uint32_t __cr = ");
+        } else {
+          tb->put_str(", __cin = ((__hex_nzcv >> 1u) & 1u); uint32_t __cr = ");
+        }
         tb->put_str(is_sub ? "__ca - __cb - (1u - __cin);" : "__ca + __cb + __cin;");
         if (sets_flags) {
           if (is_sub) {
