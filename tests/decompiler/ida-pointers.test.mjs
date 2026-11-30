@@ -905,3 +905,94 @@ test('W5-L3: promotes sp frame-pointer local, fixes return stack_buf[k] decl bug
   assert.match(pipeBufOut, /stack_buf\[10\] = 42;/);
   assert.match(pipeBufOut, /v5 = \(_BYTE \*\)stack_buf;/);
 });
+
+test('W6-L3: promotes C++ std:: member methods, ZNKSt const methods, operator(), ZdlPv, and unused this', () => {
+  const stdGet = runRewrite(`unsigned __int64 std::unique_ptr<int, test_cpp_smart_ptr()::'lambda'(int*)>::get(unsigned __int64 a1)
+{
+    return sub_2F20(a1);
+}`);
+  assert.match(stdGet, /std::unique_ptr<int, test_cpp_smart_ptr\(\)::'lambda'\(int\*\)>::get\(void \*a1\)/);
+
+  const znkst = runRewrite(`unsigned __int64 ZNKSt10unique_ptrIiZ18test_cpp_smart_ptrvE3__2E3getEv(unsigned __int64 a1)
+{
+    return sub_2F20(a1);
+}`);
+  assert.match(znkst, /ZNKSt10unique_ptrIiZ18test_cpp_smart_ptrvE3__2E3getEv\(void \*a1\)/);
+
+  const delOp = runRewrite(`unsigned __int64 std::default_delete<int>::operator()(std_default_delete_int *this, unsigned __int64 a2)
+{
+    if ( a2 != 0 )
+        return ZdlPv(a2);
+    return (unsigned __int64)this;
+}`);
+  assert.match(delOp, /std::default_delete<int>::operator\(\)\(std_default_delete_int \*this, void \*a2\)/);
+
+  const unusedDtor = runRewrite(`void RTTIDerivedB::~RTTIDerivedB(unsigned int a1)
+{
+    operator delete();
+}`);
+  assert.match(unusedDtor, /RTTIDerivedB::~RTTIDerivedB\(void \*a1\)/);
+
+  // Negative: free std:: function must NOT promote arg0 as `this`
+  const stdMin = runRewrite(`unsigned __int64 std::min(unsigned __int64 a1, unsigned __int64 a2)
+{
+    return a1 < a2 ? a1 : a2;
+}`);
+  assert.equal(stdMin, null);
+});
+
+test('W6-L3: promotes O0 stack_buf/global spilled params (sscanf/fopen/stat/global_heap_store) and strchr compound subtraction', () => {
+  const scanfOut = runRewrite(`int param_scanf(unsigned __int64 a1)
+{
+    unsigned int stack_buf[10] = {0};
+    unsigned int v1;
+    *(_QWORD *)(stack_buf + 2) = a1;
+    v1 = sscanf(*(_QWORD *)(stack_buf + 2), "%d,%d", stack_buf + 1, stack_buf);
+    return v1;
+}`);
+  assert.match(scanfOut, /int param_scanf\(const char \*a1\)/);
+  assert.match(scanfOut, /\*\(_QWORD \*\)\(stack_buf \+ 2\) = \(unsigned __int64\)a1;/);
+
+  const statOut = runRewrite(`int param_win32_api(unsigned __int64 a1)
+{
+    unsigned __int8 stack_buf[160] = {0};
+    unsigned __int64 v1;
+    *(_QWORD *)(stack_buf + 128) = a1;
+    v1 = *(_QWORD *)(stack_buf + 128);
+    if ( (int)stat(v1, stack_buf) < 0 )
+        return -1;
+    return 42;
+}`);
+  assert.match(statOut, /int param_win32_api\((?:void|const char) \*a1\)/);
+  assert.match(statOut, /stack_buf\[16\] = \(unsigned __int64\)a1;/);
+
+  const globOut = runRewrite(`int global_heap_store(unsigned __int64 a1)
+{
+    *(_QWORD *)&global_140F0 = a1;
+    if ( *(_QWORD *)&global_140F0 == 0 )
+        return -1;
+    return *(_DWORD *)*(_QWORD *)&global_140F0;
+}`);
+  assert.match(globOut, /int global_heap_store\(void \*a1\)/);
+  assert.match(globOut, /\*\(_QWORD \*\)&global_140F0 = \(unsigned __int64\)a1;/);
+
+  const strchrOut = runRewrite(`int param_strchr_strstr(unsigned __int64 a1, unsigned int a2, const char *a3)
+{
+    unsigned __int64 v1;
+    unsigned __int64 v2;
+    v1 = (unsigned __int64)strchr(a1, (unsigned __int8)a2);
+    if ( v1 != 0 )
+        v1 -= a1;
+    else
+        v1 = 0xFFFFFFFFFFFFFFFFULL;
+    v2 = (unsigned __int64)strstr(a1, a3);
+    if ( v2 != 0 )
+        v2 -= a1;
+    else
+        v2 = 0xFFFFFFFFFFFFFFFFULL;
+    return v1 + v2;
+}`);
+  assert.match(strchrOut, /int param_strchr_strstr\(const char \*a1, unsigned int a2, const char \*a3\)/);
+  assert.match(strchrOut, /v1 -= \(unsigned __int64\)a1;/);
+  assert.match(strchrOut, /v2 -= \(unsigned __int64\)a1;/);
+});
