@@ -566,7 +566,7 @@ function findFunctionSpan(recs) {
     if (!r || r.removed || r.blank) continue;
     const code = r.code ?? '';
     const isSig = r.kind === 'sig'
-      || (/^[A-Za-z_][\w\s*:<>,~()-]*\b[A-Za-z_][\w:~<>]*\s*\(.*\)$/.test(code)
+      || (/^[A-Za-z_][\w\s*:<>,~()&'\[\]-]*\s*\(.*\)$/.test(code)
           && !KEYWORDS.has(code.split(/[\s(]/)[0])
           && !code.endsWith(';'));
     if (!isSig) continue;
@@ -1071,10 +1071,17 @@ function findDerefAndCastSpans(code) {
   return spans;
 }
 
-function parseFormatPtrSpecs(fmtText, lits) {
+function parseFormatPtrSpecs(fmtText, lits, stringAt = null) {
   let raw = fmtText.trim();
   const litM = /^__hexlit(\d+)__$/.exec(raw);
   if (litM && Array.isArray(lits)) raw = lits[Number(litM[1])] || '';
+  if (typeof stringAt === 'function') {
+    const globM = /^&global_([0-9A-Fa-f]+)$/.exec(raw);
+    if (globM) {
+      const resolved = stringAt(BigInt(`0x${globM[1]}`));
+      if (typeof resolved === 'string') raw = JSON.stringify(resolved);
+    }
+  }
   if (!raw.startsWith('"') || !raw.endsWith('"')) return null;
   const body = raw.slice(1, -1);
   const out = [];
@@ -1106,7 +1113,7 @@ function parseFormatPtrSpecs(fmtText, lits) {
   return out.length > 0 ? out : null;
 }
 
-function findLibcCalls(code, lits = null) {
+function findLibcCalls(code, lits = null, stringAt = null) {
   const calls = [];
   const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   let m;
@@ -1144,7 +1151,7 @@ function findLibcCalls(code, lits = null) {
     let spec = baseSpec;
     const fmtIdx = PRINTF_FMT_ARG.get(fn);
     if (fmtIdx !== undefined && fmtIdx < args.length) {
-      const fmtSpecs = parseFormatPtrSpecs(args[fmtIdx].text, lits);
+      const fmtSpecs = parseFormatPtrSpecs(args[fmtIdx].text, lits, stringAt);
       if (fmtSpecs) {
         spec = { ...baseSpec };
         for (const fs of fmtSpecs) {
@@ -1227,7 +1234,11 @@ export function rewritePointers(recs, options = {}) {
     if (!r || r.removed || r.blank) continue;
     bodyIndices.push(i);
   }
-  if (bodyIndices.length === 0) return null;
+  const isEmptyCxxSig = bodyIndices.length === 0
+    && (/^(?:non-)?virtual\s+thunk\s+to\s+/.test(sig.name)
+      || /^_?Z(?:N(?:K)?(?:\d+|St)|Thn\d+_N|Tv\d+_n\d+_N|Z\d+.*ENK)/.test(sig.name)
+      || (sig.name.includes('::') && (!sig.name.startsWith('std::') || isStdMemberName(sig.name))));
+  if (bodyIndices.length === 0 && !isEmptyCxxSig) return null;
 
   // Collect variable types, candidates, and existing pointers
   const varTypes = new Map();
@@ -1304,7 +1315,7 @@ export function rewritePointers(recs, options = {}) {
   const recLibc = new Map();
   for (const idx of bodyIndices) {
     recSpans.set(idx, findDerefAndCastSpans(recs[idx].code));
-    recLibc.set(idx, findLibcCalls(recs[idx].code, recs[idx].lits));
+    recLibc.set(idx, findLibcCalls(recs[idx].code, recs[idx].lits, options?.stringAt));
   }
 
   // Analyze every candidate's occurrences across the function
@@ -2251,23 +2262,30 @@ export function rewritePointers(recs, options = {}) {
     if (wideArrElems.length === 0) continue;
     if (hasWordDeref && wideArrElems.reduce((s, [, c]) => s + c, 0) < 4) continue;
     const sortedArrElems = wideArrElems.sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
       const sa = ELEM_SIZE.get(a[0]) ?? 99;
       const sb = ELEM_SIZE.get(b[0]) ?? 99;
-      if (sa !== sb) return sa - sb;
-      return b[1] - a[1];
+      return sa - sb;
     });
-    const uniformElem = sortedArrElems[0][0];
-    const candSz = BigInt(ELEM_SIZE.get(uniformElem));
-    // Verify all cast offsets are cleanly divisible by candSz
-    let castsOk = true;
-    for (const ao of arrOffsets) {
-      if (!ao.isDeref && ao.offsetTerms.length > 0 && !divideOffsetsBySize(ao.offsetTerms, candSz, varTypes)) {
-        castsOk = false; break;
+    let uniformElem = null;
+    let elemSz = 0;
+    for (const [candElem] of sortedArrElems) {
+      const sz = ELEM_SIZE.get(candElem);
+      if (!sz || byteLen % sz !== 0) continue;
+      const candSz = BigInt(sz);
+      let castsOk = true;
+      for (const ao of arrOffsets) {
+        if (!ao.isDeref && ao.offsetTerms.length > 0 && !divideOffsetsBySize(ao.offsetTerms, candSz, varTypes)) {
+          castsOk = false; break;
+        }
+      }
+      if (castsOk) {
+        uniformElem = candElem;
+        elemSz = sz;
+        break;
       }
     }
-    if (!castsOk) continue;
-    const elemSz = ELEM_SIZE.get(uniformElem);
-    if (!elemSz || byteLen % elemSz !== 0) continue;
+    if (!uniformElem) continue;
     const S = BigInt(elemSz);
     const elemCount = byteLen / elemSz;
     const initSuffix = arrM[4] || '';
@@ -2330,7 +2348,7 @@ export function rewritePointers(recs, options = {}) {
       const allBodyLibc = [];
       for (const idx of bodyIndices) {
         const c = outRecs[idx].code;
-        if (c.includes('(')) allBodyLibc.push(...findLibcCalls(c, outRecs[idx].lits));
+        if (c.includes('(')) allBodyLibc.push(...findLibcCalls(c, outRecs[idx].lits, options?.stringAt));
       }
       const isLibcPtrArg = (vName) => {
         for (const call of allBodyLibc) {
@@ -2459,7 +2477,7 @@ export function rewritePointers(recs, options = {}) {
           const scanText = asg ? asg[1] : line;
           if (scanText.includes(al)) {
             if (alUnsafeRe.test(scanText)) return null;
-            for (const call of findLibcCalls(scanText, outRecs[bodyIndices[k]].lits)) {
+            for (const call of findLibcCalls(scanText, outRecs[bodyIndices[k]].lits, options?.stringAt)) {
               for (const arg of call.args) {
                 const ak = call.spec[arg.index];
                 if (!ak) continue;
@@ -2499,6 +2517,7 @@ export function rewritePointers(recs, options = {}) {
       const isItaniumRefOrPtrParam1 = (fnName) => (
         /(?:C[123]|aS|cl)E(?:R|O|P)/.test(fnName)
         || /C[123]I[^E]+EE(?:R|O|P)/.test(fnName)
+        || /<[^<>]*&>$/.test(fnName)
       );
 
       let sigChanged = false;
@@ -2787,7 +2806,7 @@ export function rewritePointers(recs, options = {}) {
           const hasNullCheck = new RegExp(`(?:\\b${esc}\\s*[!=]=\\s*0\\b|\\b0\\s*[!=]=\\s*${esc}\\b|!\\s*${esc}\\b|\\b(?:if|while)\\s*\\(\\s*${esc}\\s*\\))`).test(bodyText);
           const hasCallArg = new RegExp(`\\b(?!if\\b|while\\b|for\\b|switch\\b|return\\b)[A-Za-z_][A-Za-z0-9_]*\\s*\\([^;]*\\b${esc}\\b`).test(bodyText);
           const isMemSizeArg = new RegExp(`\\b(?:memcpy|memmove|memset|memcmp|bcopy|strncpy|strncmp|strncat|read|write|fread|fwrite)\\s*\\([^;]*,\\s*${esc}\\s*[),]`).test(bodyText);
-          const hasNullEarlyRet = new RegExp(`if\\s*\\(\\s*(?:${esc}\\s*==\\s*0|0\\s*==\\s*${esc}|!\\s*${esc})\\s*\\)\\s*(?:\\{?\\s*\\n\\s*)?return\\s+(?:-1|0)\\s*;`).test(bodyText);
+          const hasNullEarlyRet = new RegExp(`if\\s*\\(\\s*(?:${esc}\\s*==\\s*0|0\\s*==\\s*${esc}|!\\s*${esc})\\s*\\)\\s*(?:\\{?\\s*\\n\\s*)?return\\s+(?:-1(?:U?LL)?|0|0xFFFFFFFF(?:U?LL|U)?)\\s*;`).test(bodyText);
           if (hasNullCheck && !isMemSizeArg && (hasCallArg || hasNullEarlyRet)) {
             sigChanged = true;
             return { ...p, type: 'void *' };
@@ -2828,6 +2847,27 @@ export function rewritePointers(recs, options = {}) {
 
         return p;
       });
+      // Standard C/POSIX main(int argc, const char **argv, const char **envp) when unused int param
+      if (!sigChanged && curSig.name === 'main' && INT_RET_RE.test(curSig.ret) && curSig.params.length <= 1) {
+        const paramUnused = curSig.params.length === 0
+          || (INT_RET_RE.test(curSig.params[0].type) && !containsIdent(bodyText, curSig.params[0].name));
+        if (paramUnused && !containsIdent(bodyText, 'argc') && !containsIdent(bodyText, 'argv') && !containsIdent(bodyText, 'envp')) {
+          const nextSig = outRecs[sigIdx].code;
+          const sigParens = findSigParamParens(nextSig);
+          if (sigParens && sigParens.open >= 0 && sigParens.close > sigParens.open) {
+            setRecCode(sigIdx, `${nextSig.slice(0, sigParens.open + 1)}int argc, const char **argv, const char **envp${nextSig.slice(sigParens.close)}`);
+          }
+        }
+      }
+      // C++ non-static member method / destructor / thunk with `(void)` -> `(void *this)`
+      if (!sigChanged && isCxxMethod && curSig.params.length === 0
+          && !/^static\b/.test(outRecs[sigIdx].code) && !containsIdent(bodyText, 'this')) {
+        const nextSig = outRecs[sigIdx].code;
+        const sigParens = findSigParamParens(nextSig);
+        if (sigParens && sigParens.open >= 0 && sigParens.close > sigParens.open) {
+          setRecCode(sigIdx, `${nextSig.slice(0, sigParens.open + 1)}void *this${nextSig.slice(sigParens.close)}`);
+        }
+      }
       if (sigChanged) {
         for (const fx of fnPtrSelfAssignFixups) {
           const c = outRecs[fx.idx].code;
@@ -2900,6 +2940,87 @@ export function rewritePointers(recs, options = {}) {
         if (sigOpen >= 0 && sigClose > sigOpen) {
           const paramStr = newParams.map((p) => (p.type.endsWith('*') ? `${p.type}${p.name}` : `${p.type} ${p.name}`)).join(', ');
           setRecCode(sigIdx, nextSig.slice(0, sigOpen + 1) + paramStr + nextSig.slice(sigClose));
+        }
+      }
+    }
+  }
+  // Safe retyping of non-const `void *p` parameters that are exclusively dereferenced
+  // at aligned offsets with a single exact element type `T` (e.g. `SimpleClass::setValue(void *this, int v) { *(_DWORD *)this = v; }`).
+  {
+    const curSig2 = parseSignature(outRecs[sigIdx].code);
+    if (curSig2 && bodyIndices.length > 0) {
+      const voidRetyped = new Map(); // name -> { elem, size, isVoid: false }
+      for (const p of curSig2.params) {
+        if (p.type !== 'void *') continue;
+        const X = p.name;
+        const esc = escapeRe(X);
+        if (new RegExp(`&\\s*${esc}\\b`).test(bodyIndices.map((i) => outRecs[i].code).join('\n'))) continue;
+        const derefElems = new Set();
+        const derefOffsets = [];
+        let ok = true;
+        let derefCount = 0;
+        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||return\s)\s*)${e}\s*[!=]=\s*0(?![xX.])`, 'g'));
+        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0(?![xX.])\s*[!=]=\s*)${e}(?![\s]*[+\-*/%&|^<>=])`, 'g'));
+        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
+        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`((?:if|while)\s*\(\s*)${e}(?=\s*\))`, 'g'));
+        for (const bi of bodyIndices) {
+          const code = outRecs[bi].code;
+          if (!code.includes(X)) continue;
+          const pos = findIdentPositions(code, X);
+          if (pos.length === 0) continue;
+          if (declIdxSet.has(bi)) { ok = false; break; }
+          const covered = new Set();
+          for (const sp of findDerefAndCastSpans(code)) {
+            if (sp.kind !== 'deref') continue;
+            const inner = pos.filter((at) => at >= sp.opStart && at < sp.opEnd && !covered.has(at));
+            if (inner.length === 0) continue;
+            if (inner.length !== 1 || !ELEM_SIZE.has(sp.elem)) { ok = false; break; }
+            const dec = (!sp.parenthesized && sp.operand === X)
+              ? { offsetTerms: [] }
+              : decomposeAddrExpr(sp.operand, X);
+            if (!dec) { ok = false; break; }
+            derefElems.add(sp.elem);
+            derefOffsets.push(dec.offsetTerms);
+            derefCount++;
+            covered.add(inner[0]);
+          }
+          if (!ok) break;
+          if (code.includes('0')) {
+            for (const m of code.matchAll(nullCmp1)) covered.add(m.index + m[1].length);
+            for (const m of code.matchAll(nullCmp2)) covered.add(m.index + m[1].length);
+          }
+          if (code.includes('!')) {
+            for (const m of code.matchAll(boolNot)) covered.add(m.index + m[1].length);
+          }
+          if (code.includes('if') || code.includes('while')) {
+            for (const m of code.matchAll(condBare)) covered.add(m.index + m[1].length);
+          }
+          if (covered.size !== pos.length) { ok = false; break; }
+        }
+        if (!ok || derefCount === 0 || derefElems.size !== 1) continue;
+        const onlyElem = [...derefElems][0];
+        const sz = BigInt(ELEM_SIZE.get(onlyElem));
+        if (derefOffsets.every((ot) => ot.length === 0 || divideOffsetsBySize(ot, sz, varTypes) !== null)) {
+          voidRetyped.set(X, { elem: onlyElem, size: sz, isVoid: false });
+        }
+      }
+      if (voidRetyped.size > 0) {
+        for (const bi of bodyIndices) {
+          if (declIdxSet.has(bi)) continue;
+          const c = outRecs[bi].code;
+          if (!c.includes('*')) continue;
+          const next = rewriteDerefsAndCastsInLine(c, voidRetyped, varTypes);
+          if (next !== c) setRecCode(bi, next);
+        }
+        const nextSig = outRecs[sigIdx].code;
+        const sigParens = findSigParamParens(nextSig);
+        if (sigParens && sigParens.open >= 0 && sigParens.close > sigParens.open) {
+          const paramStr = curSig2.params.map((p) => {
+            const rt = voidRetyped.get(p.name);
+            if (rt) return `${rt.elem} *${p.name}`;
+            return p.type.endsWith('*') ? `${p.type}${p.name}` : `${p.type} ${p.name}`;
+          }).join(', ');
+          setRecCode(sigIdx, nextSig.slice(0, sigParens.open + 1) + paramStr + nextSig.slice(sigParens.close));
         }
       }
     }
