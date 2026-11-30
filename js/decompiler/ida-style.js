@@ -4999,6 +4999,37 @@ function inlineRoStringGlobalDefines(lines) {
   });
 }
 
+function foldDeadParamAliasDecls(lines) {
+  const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
+  const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
+  const declRe = /^(\s+)(?:(?:unsigned|signed)\s+)?(?:int|uint32_t|int32_t|uint64|uint64_t|int64_t|uint32|int32)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*);(?:\s*\/\/.*)?$/;
+  const out = [...lines];
+  // Fold consecutive single-use alias: `T tmp = src;` immediately followed by `U dst = tmp;` where tmp is dead afterwards.
+  for (let i = 0; i + 1 < out.length; i += 1) {
+    const m1 = declRe.exec(getText(out[i]));
+    if (!m1) continue;
+    const [, ind, tmp, src] = m1;
+    if (tmp === src) continue;
+    const t2 = getText(out[i + 1]);
+    const nextRe = new RegExp(`^(${ind.replace(/\s/g, '\\s')}(?:(?:unsigned|signed)\\s+)?(?:int|uint32_t|int32_t|uint64|uint64_t|int64_t|uint32|int32)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*=\\s*)${tmp}(;(?:\\s*\\/\\/.*)?)$`);
+    const m2 = nextRe.exec(t2);
+    if (!m2) continue;
+    // Check tmp is not referenced anywhere else in the function after i+1 (until end or next function).
+    const tmpWordRe = new RegExp(`\\b${tmp}\\b`);
+    let usedLater = false;
+    for (let j = i + 2; j < out.length; j += 1) {
+      const tj = getText(out[j]);
+      if (/^\}/.test(tj)) break;
+      if (tmpWordRe.test(tj)) { usedLater = true; break; }
+    }
+    if (usedLater) continue;
+    out[i + 1] = setText(out[i + 1], `${m2[1]}${src}${m2[2]}`);
+    out.splice(i, 1);
+    i -= 1;
+  }
+  return out;
+}
+
 export function liftReexecutableLines(lines, options = {}) {
   const res = idaStyleLines(lines, {
     ...options,
@@ -5007,7 +5038,7 @@ export function liftReexecutableLines(lines, options = {}) {
     hideCompilePrelude: false,
     hideHelpers: false,
   });
-  return { ...res, lines: inlineRoStringGlobalDefines(res.lines) };
+  return { ...res, lines: foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines)) };
 }
 
 export function liftReexecutableText(pseudoC, options = {}) {

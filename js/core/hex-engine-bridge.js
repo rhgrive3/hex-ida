@@ -3414,11 +3414,26 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       || new RegExp(`\\bglobal_${hex}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*global_${hex}\\b`).test(code)
       || new RegExp(`\\*[^;\\n]*&\\s*global_${hex}\\b[^;\\n]*=(?!=)`).test(code)
     );
-    const isGlobalMultiByteNumericDerefInCode = (code, hex) => (
-      new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)
-    );
+    const isGlobalMultiByteNumericDerefInCode = (code, hex) => {
+      if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)) {
+        return true;
+      }
+      if (new RegExp(`&\\s*global_${hex}\\b\\s*\\)?\\s*[+-]\\s*(?:0x[0-9A-Fa-f]+|[1-9]\\d*)`).test(code)) {
+        return true;
+      }
+      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`, 'g');
+      let m;
+      while ((m = assignRe.exec(code)) !== null) {
+        const reg = m[1];
+        if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*${reg}\\b`).test(code)) {
+          return true;
+        }
+      }
+      return false;
+    };
     const resolvedFuncPtrGlobals = [];
     const resolvedRoStringGlobals = [];
+    const byteBufGlobals = [];
 
     out = out.replace(/^static (?:_Alignas\(\d+\) )?uint64 __hex_global_([0-9A-Fa-f]+)_buf\[512\] = \{0\};$/gm, (full, hex) => {
       const gAddr = BigInt(`0x${hex}`);
@@ -3511,6 +3526,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const hexParts = new Array(bytes.length);
       for (let bi = 0; bi < bytes.length; bi += 1) hexParts[bi] = HEX_BYTE_LUT[bytes[bi]];
       const arr = hexParts.join(', ');
+      if (bytes.length >= 8) byteBufGlobals.push(hex);
       return `static _Alignas(16) uint8_t __hex_global_${hex}_buf[${bytes.length}] = { ${arr} };`;
     });
     out = out.replace(/^static uint64 global_([0-9A-Fa-f]+) = 0;$/gm, (full, hex) => {
@@ -3541,6 +3557,12 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     for (const { hex, targetFnIdent } of resolvedFuncPtrGlobals) {
       out = out.replace(new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)\\n?`, 'gm'), '');
       out = out.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), targetFnIdent);
+    }
+    for (const hex of byteBufGlobals) {
+      out = out.replace(
+        new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
+        `#define global_${hex} (*(uint64 *)__hex_global_${hex}_buf)`,
+      );
     }
     for (const { hex, escapedStr } of resolvedRoStringGlobals) {
       // Inline (const char *)&global_XXXX / (char *)&global_XXXX directly as C string literals.

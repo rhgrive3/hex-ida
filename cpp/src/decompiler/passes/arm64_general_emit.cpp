@@ -551,6 +551,7 @@ struct AnalysisCtx {
   const uint8_t* call_ret_dead;
   const SpPromoState* sp_promo;
   uint32_t cur_insn_idx;
+  const uint32_t* words;
   uint64_t adrp_page[31];
   bool adrp_valid[31];
   uint64_t saved_adrp_page[31];
@@ -1677,6 +1678,51 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp) {
   tb.put_char(')');
 }
 
+static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32_t reg, uint64_t* out_val) {
+  if (!words || idx == 0u || reg >= 31u) return false;
+  uint64_t val = 0ULL;
+  uint32_t movk_mask = 0u;
+  uint64_t movk_bits = 0ULL;
+  const uint32_t lo = (idx > 6u) ? (idx - 6u) : 0u;
+  for (uint32_t k = idx; k > lo; --k) {
+    const uint32_t pw = words[k - 1u];
+    // Stop on any branch/call/ret
+    if ((pw & 0x7C000000u) == 0x14000000u || (pw & 0xFE000000u) == 0xD6000000u ||
+        (pw & 0x7E000000u) == 0x34000000u || (pw & 0x7E000000u) == 0x36000000u ||
+        (pw & 0xFF000010u) == 0x54000000u) {
+      return false;
+    }
+    // MOVZ / MOVK / MOVN: sf opc(2) 100101 hw(2) imm16 Rd
+    if ((pw & 0x1F800000u) == 0x12800000u && (pw & 31u) == reg) {
+      const uint32_t opc = (pw >> 29u) & 3u;
+      const uint32_t hw = (pw >> 21u) & 3u;
+      const uint64_t imm16 = (pw >> 5u) & 0xFFFFULL;
+      const uint32_t sh = hw * 16u;
+      if (opc == 2u) {  // MOVZ
+        val = imm16 << sh;
+        for (uint32_t h = 0u; h < 4u; ++h) {
+          if (movk_mask & (1u << h)) {
+            val = (val & ~(0xFFFFULL << (h * 16u))) | (movk_bits & (0xFFFFULL << (h * 16u)));
+          }
+        }
+        *out_val = val;
+        return true;
+      } else if (opc == 3u) {  // MOVK
+        if ((movk_mask & (1u << hw)) == 0u) {
+          movk_mask |= (1u << hw);
+          movk_bits |= (imm16 << sh);
+        }
+        continue;
+      } else {
+        return false;
+      }
+    }
+    // Any other write to reg -> abort
+    if ((pw & 31u) == reg) return false;
+  }
+  return false;
+}
+
 static void emit_mem_addr(TextBuf& tb, uint32_t rn, int64_t disp) {
   if (rn == 31u || rn == 29u) {
     tb.put_str("(uintptr_t)(");
@@ -2664,6 +2710,18 @@ static void process_insn(
         emit_nzcv_addsub_tail(*tb, is64, is_sub, rd);
         if (rd < 31u) ctx.clear_adrp(rd);
         return;
+      }
+      if (is64 && rn == 31u && rd == 31u && (option == 2u || option == 3u) && imm3 == 0u) {
+        if (ctx.sp_promo && ctx.sp_promo->all_sp_promoted) return;
+        uint64_t cval = 0ULL;
+        if (resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &cval) && cval <= 0x100000ULL) {
+          rec();
+          tb->put_str("    sp = sp");
+          tb->put_str(is_sub ? " - " : " + ");
+          tb->put_imm(cval);
+          tb->put_str(";\n");
+          return;
+        }
       }
       rec();
       tb->put_str("    ");
@@ -10577,7 +10635,20 @@ static void analyze_sp_promotion(
       } else if ((w & 0x1F800000u) == 0x12000000u && ((w >> 29u) & 3u) != 3u && (w & 31u) == 31u) {
         return;  // logical imm writing sp
       } else if ((w & 0x1FE00000u) == 0x0B200000u && (((w >> 5u) & 31u) == 31u || (((w >> 29u) & 1u) == 0u && (w & 31u) == 31u))) {
-        return;  // extended reg add/sub touching sp
+        const bool is_sub = ((w >> 30u) & 1u) != 0u;
+        const bool sets_flags = ((w >> 29u) & 1u) != 0u;
+        const uint32_t rm = (w >> 16u) & 31u;
+        const uint32_t option = (w >> 13u) & 7u;
+        const uint32_t imm3 = (w >> 10u) & 7u;
+        const uint32_t rn = (w >> 5u) & 31u;
+        const uint32_t rd = w & 31u;
+        uint64_t cval = 0ULL;
+        if (!sets_flags && rn == 31u && rd == 31u && (option == 2u || option == 3u) && imm3 == 0u &&
+            resolve_const_reg_before(words, i, rm, &cval) && cval <= 0x100000ULL) {
+          next_off += is_sub ? -static_cast<int64_t>(cval) : static_cast<int64_t>(cval);
+        } else {
+          return;  // extended reg add/sub touching sp
+        }
       } else if ((w & 0x3A000000u) == 0x28000000u) {
         const uint32_t mode = (w >> 23u) & 3u;
         const uint32_t rn = (w >> 5u) & 31u;
@@ -12967,6 +13038,7 @@ HexStatus try_emit_arm64_general(
   // Analyze non-escaping [sp, #const] stack slots for local variable promotion.
   SpPromoState sp_promo{};
   analyze_sp_promotion(words, word_count, base_addr, jts, jt_count, ctx, work_arena, &sp_promo);
+  ctx.words = words;
   ctx.sp_promo = sp_promo.active ? &sp_promo : nullptr;
   const uint32_t stack_arg_count = sp_promo.stack_arg_count;
   if (stack_arg_count > 0u) {
