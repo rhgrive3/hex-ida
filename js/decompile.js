@@ -13,6 +13,7 @@ import {
   wasmDecompileX86_64Function,
 } from './core/hex-engine-bridge.js';
 import { recordWasmCall } from './core/wasm-telemetry.js';
+import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
@@ -302,14 +303,67 @@ function tryWasmDecompile(model, opts) {
       aborted: true,
     };
   }
+  let finalPseudocode = wasmRes.pseudocode;
+  let finalLines = wasmRes.lines;
+  let finalSourceMap = wasmRes.sourceMap;
+  if (
+    opts?.preserveRegisterLevel !== true
+    && typeof wasmRes.pseudocode === 'string'
+    && /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(wasmRes.pseudocode)
+  ) {
+    try {
+      const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
+        ? wasmRes.lines
+        : wasmRes.pseudocode.split('\n');
+      const lifted = liftReexecutableLines(inputLines);
+      if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
+        const rendered = lifted.lines.map((line) => {
+          if (typeof line === 'string') return line;
+          if (!line || line.kind === 'blank') return '';
+          return '    '.repeat(Math.max(0, line.indent || 0)) + String(line.text ?? '');
+        }).join('\n');
+        if (rendered.trim()) {
+          finalPseudocode = rendered;
+          finalLines = lifted.lines;
+          if (Array.isArray(wasmRes.sourceMap)) {
+            const rebuilt = [];
+            let seenSig = false;
+            let lineNo = 0;
+            for (const line of lifted.lines) {
+              if (!line || typeof line !== 'object') continue;
+              const kind = line.kind || 'stmt';
+              if (kind === 'sig') seenSig = true;
+              if (!seenSig) continue;
+              lineNo += 1;
+              const addresses = Array.isArray(line.source?.addresses)
+                ? line.source.addresses.slice()
+                : (line.addr != null ? [line.addr] : []);
+              const rows = Array.isArray(line.source?.rows)
+                ? line.source.rows.slice()
+                : (line.row != null ? [line.row] : []);
+              rebuilt.push({
+                outputStartLine: lineNo,
+                outputEndLine: lineNo,
+                source: { addresses, rows, ir: [], ssaDefs: [], ssaUses: [], evidence: [] },
+                kind,
+              });
+            }
+            if (rebuilt.length > 0) finalSourceMap = rebuilt;
+          }
+        }
+      }
+    } catch {
+      // Fail-closed: keep original WASM result untouched.
+    }
+  }
   const lossReasons = Array.isArray(wasmRes.lossReasons) ? wasmRes.lossReasons.slice() : [];
   const partial = Boolean(wasmRes.partial);
   const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
   const baseOut = {
-    pseudocode: wasmRes.pseudocode,
-    lines: wasmRes.lines,
-    sourceMap: wasmRes.sourceMap,
+    pseudocode: finalPseudocode,
+    lines: finalLines,
+    sourceMap: finalSourceMap,
     warnings: lossReasons.length > 0 ? lossReasons.slice() : [],
     evidence: [],
     semantic: false,
