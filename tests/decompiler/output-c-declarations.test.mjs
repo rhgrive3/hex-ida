@@ -6,6 +6,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { closeFunctionOutput, fixedWidthPreludeLines } from '../../js/decompiler/c-output-closure.js';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
+import {
+  STANDARD_C_POSIX_DECLARED,
+  WASM_GENERAL_LIBC_SPECS,
+  initHexEngineWasmAsync,
+  postprocessWasmGeneralC,
+} from '../../js/core/hex-engine-bridge.js';
+import { knownCallPrototype, knownCallSignature } from '../../js/decompiler/call-prototypes.js';
 
 function linesOf(text, declared = []) {
   return String(text).split('\n').map((textLine, index) => {
@@ -190,4 +197,233 @@ test('translation unit keeps unresolved entries and adds syntax-only fallbacks',
   assert.ok(unit.fallbackDeclarations.some((line) => line.startsWith('extern uint8_t global_5000[];')));
   assert.ok(unit.fallbackDeclarations.some((line) => line.startsWith('uint64_t mystery();')));
   assert.equal(unit.completeness, 'partial');
+});
+
+test('STANDARD_C_POSIX_DECLARED covers <complex.h>, <netdb.h>, <arpa/inet.h>, <sys/socket.h>, and <unistd.h>', () => {
+  const required = [
+    // <complex.h>
+    'cabs', 'cabsf', 'cabsl', 'carg', 'cargf', 'cargl',
+    'creal', 'crealf', 'creall', 'cimag', 'cimagf', 'cimagl',
+    'conj', 'conjf', 'conjl', 'cproj', 'cprojf', 'cprojl',
+    'csqrt', 'cexp', 'clog', 'cpow', 'csin', 'ccos', 'ctan',
+    // <netdb.h>
+    'gethostbyname', 'gethostbyaddr', 'getaddrinfo', 'freeaddrinfo',
+    'gai_strerror', 'getservbyname', 'getprotobyname',
+    // <arpa/inet.h>
+    'inet_addr', 'inet_ntoa', 'inet_pton', 'inet_ntop',
+    'htons', 'htonl', 'ntohs', 'ntohl',
+    // <sys/socket.h>
+    'socket', 'bind', 'listen', 'accept', 'connect',
+    'send', 'recv', 'sendto', 'recvfrom', 'setsockopt', 'getsockopt', 'shutdown',
+    // <unistd.h>
+    'close', 'read', 'write', 'lseek', 'access', 'unlink', 'isatty', 'getopt',
+    'usleep', 'sleep', 'getpid', 'fork', 'execvp', 'pipe', 'dup', 'dup2',
+  ];
+  for (const name of required) {
+    assert.equal(STANDARD_C_POSIX_DECLARED.has(name), true, `STANDARD_C_POSIX_DECLARED missing ${name}`);
+  }
+});
+
+test('postprocessWasmGeneralC resolves cabs via <complex.h> without conflicting extern declaration', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'double func0(double a1, double a2)',
+    '{',
+    '    double d0 = a1;',
+    '    double d1 = a2;',
+    '    x0 = sub_1000(/* arguments unknown */);',
+    '    return d0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x400n,
+    symbolFor: (addr) => (addr === 0x1000n ? 'cabs' : null),
+  });
+  assert.match(out.text, /#include <complex\.h>/);
+  assert.match(out.text, /d0 = cabs\(d0 \+ d1 \* _Complex_I\);/);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+cabs\s*\(/);
+  const checked = clangSyntaxOkHost(out.text);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('postprocessWasmGeneralC omits conflicting extern for POSIX gethostbyname and handles void freeaddrinfo', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_2000 (__HEX_ANY_ARGS);',
+    'uint64 sub_2010 (__HEX_ANY_ARGS);',
+    'uint64 lookup_host(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    x0 = sub_2000(/* arguments unknown */);',
+    '    x0 = sub_2010(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x400n,
+    symbolFor: (addr) => (addr === 0x2000n ? 'gethostbyname' : addr === 0x2010n ? 'freeaddrinfo' : null),
+  });
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+gethostbyname\s*\(/);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+freeaddrinfo\s*\(/);
+  assert.doesNotMatch(out.text, /x0\s*=\s*freeaddrinfo\s*\(/);
+  const withNetdb = `#include <netdb.h>\n${out.text}`;
+  const checked = clangSyntaxOkHost(withNetdb);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('WASM_GENERAL_LIBC_SPECS has accurate arg registers and return kinds for core C/math libc functions', () => {
+  const expected = {
+    pow: { ret: 'd0', regs: ['d0', 'd1'] },
+    qsort: { ret: 'void', regs: ['x0', 'x1', 'x2', 'x3'] },
+    malloc: { ret: 'x0', regs: ['x0'] },
+    calloc: { ret: 'x0', regs: ['x0', 'x1'] },
+    realloc: { ret: 'x0', regs: ['x0', 'x1'] },
+    free: { ret: 'void', regs: ['x0'] },
+    memset: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    memcpy: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    memmove: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    strlen: { ret: 'x0', regs: ['x0'] },
+    strcmp: { ret: 'x0', regs: ['x0', 'x1'] },
+    strncmp: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    strcpy: { ret: 'x0', regs: ['x0', 'x1'] },
+    strncpy: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    strchr: { ret: 'x0', regs: ['x0', 'x1'] },
+    strstr: { ret: 'x0', regs: ['x0', 'x1'] },
+    sqrt: { ret: 'd0', regs: ['d0'] },
+    sin: { ret: 'd0', regs: ['d0'] },
+    cos: { ret: 'd0', regs: ['d0'] },
+    tan: { ret: 'd0', regs: ['d0'] },
+    log: { ret: 'd0', regs: ['d0'] },
+    log2: { ret: 'd0', regs: ['d0'] },
+    log10: { ret: 'd0', regs: ['d0'] },
+    exp: { ret: 'd0', regs: ['d0'] },
+    atan2: { ret: 'd0', regs: ['d0', 'd1'] },
+    floor: { ret: 'd0', regs: ['d0'] },
+    ceil: { ret: 'd0', regs: ['d0'] },
+    round: { ret: 'd0', regs: ['d0'] },
+    fabs: { ret: 'd0', regs: ['d0'] },
+    fmod: { ret: 'd0', regs: ['d0', 'd1'] },
+    lround: { ret: 'x0', regs: ['d0', 'x0'] },
+    llround: { ret: 'x0', regs: ['d0', 'x0'] },
+  };
+  for (const [name, exp] of Object.entries(expected)) {
+    const spec = WASM_GENERAL_LIBC_SPECS[name];
+    assert.ok(spec, `WASM_GENERAL_LIBC_SPECS missing ${name}`);
+    assert.equal(spec.ret, exp.ret, `${name} ret mismatch`);
+    assert.deepEqual(spec.regs, exp.regs, `${name} regs mismatch`);
+  }
+});
+
+test('postprocessWasmGeneralC rewrites void-caller tail-calls to non-void libc callees cleanly', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_3000 (__HEX_ANY_ARGS);',
+    'void clear_buf(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = 0;',
+    '    uint64 x2 = a2;',
+    '    return sub_3000(/* arguments unknown */);',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x400n,
+    symbolFor: (addr) => (addr === 0x3000n ? 'memset' : null),
+  });
+  assert.doesNotMatch(out.text, /return\s+\(uint64\)\(uintptr_t\)memset\(/);
+  assert.match(out.text, /memset\(\(void \*\)\(uintptr_t\)x0, \(int\)x1, \(size_t\)x2\); return;/);
+  const checked = clangSyntaxOkHost(out.text);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('call-prototypes recognizes <complex.h> and POSIX <netdb.h>/<arpa/inet.h>/<sys/socket.h>/<unistd.h>', () => {
+  assert.equal(knownCallPrototype('cabs')?.arity, 1);
+  assert.equal(knownCallPrototype('cpow')?.arity, 2);
+  assert.equal(knownCallPrototype('conj')?.arity, 1);
+  assert.equal(knownCallPrototype('gethostbyname')?.arity, 1);
+  assert.equal(knownCallSignature('gethostbyname')?.retType, 'ptr');
+  assert.equal(knownCallSignature('freeaddrinfo')?.retType, 'void');
+  assert.equal(knownCallPrototype('inet_pton')?.arity, 3);
+  assert.equal(knownCallPrototype('sendto')?.arity, 6);
+  assert.equal(knownCallPrototype('dup2')?.arity, 2);
+  assert.equal(knownCallPrototype('getpid')?.arity, 0);
+});
+
+function makeMinimalArm64Elf64(textAddr, insnWords) {
+  const shstr = new TextEncoder().encode('\0.text\0.shstrtab\0');
+  const textOffset = 0x100;
+  const textSize = insnWords.length * 4;
+  const shstrOffset = textOffset + ((textSize + 15) & ~15);
+  const shoff = shstrOffset + ((shstr.length + 15) & ~15);
+  const totalSize = shoff + 3 * 64;
+  const buf = new Uint8Array(totalSize);
+  const dv = new DataView(buf.buffer);
+  // ELF64 little-endian AArch64 header
+  buf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  dv.setUint16(16, 2, true); // ET_EXEC
+  dv.setUint16(18, 183, true); // EM_AARCH64
+  dv.setUint32(20, 1, true);
+  dv.setBigUint64(40, BigInt(shoff), true);
+  dv.setUint16(52, 64, true);
+  dv.setUint16(58, 64, true);
+  dv.setUint16(60, 3, true);
+  dv.setUint16(62, 2, true);
+  for (let i = 0; i < insnWords.length; i += 1) {
+    dv.setUint32(textOffset + i * 4, insnWords[i] >>> 0, true);
+  }
+  buf.set(shstr, shstrOffset);
+  // Section 1: .text
+  const s1 = shoff + 64;
+  dv.setUint32(s1, 1, true);
+  dv.setUint32(s1 + 4, 1, true); // SHT_PROGBITS
+  dv.setBigUint64(s1 + 8, 6n, true); // SHF_ALLOC | SHF_EXECINSTR
+  dv.setBigUint64(s1 + 16, textAddr, true);
+  dv.setBigUint64(s1 + 24, BigInt(textOffset), true);
+  dv.setBigUint64(s1 + 32, BigInt(textSize), true);
+  // Section 2: .shstrtab
+  const s2 = shoff + 128;
+  dv.setUint32(s2, 7, true);
+  dv.setUint32(s2 + 4, 3, true); // SHT_STRTAB
+  dv.setBigUint64(s2 + 24, BigInt(shstrOffset), true);
+  dv.setBigUint64(s2 + 32, BigInt(shstr.length), true);
+  return buf;
+}
+
+test('postprocessWasmGeneralC does not spuriously widen outer params when local x2 is set before calling 3-arg helper', async () => {
+  await initHexEngineWasmAsync();
+  // Helper at 0x1000: add x0, x0, x1; add x0, x0, x2; ret
+  const elf = makeMinimalArm64Elf64(0x1000n, [0x8b010000, 0x8b020000, 0xd65f03c0]);
+
+  const localSetupRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'int func0(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    uint64 x2 = 0;',
+    '    x2 = 7;',
+    '    x0 = sub_1000(/* arguments unknown */);',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+  const localOut = postprocessWasmGeneralC(localSetupRaw, { baseAddr: 0x2000n, fileBytes: elf });
+  assert.match(localOut.text, /^int func0\(uint64 a1, uint64 a2\)$/m);
+  assert.doesNotMatch(localOut.text, /int func0\(uint64 a1, uint64 a2, uint64 a3\)/);
+
+  const tailForwardRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'int func_fwd(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    uint64 x2 = 0;',
+    '    return sub_1000(/* arguments unknown */);',
+    '}',
+  ].join('\n');
+  const fwdOut = postprocessWasmGeneralC(tailForwardRaw, { baseAddr: 0x2000n, fileBytes: elf });
+  assert.match(fwdOut.text, /^int func_fwd\(uint64 a1, uint64 a2, uint64 a3\)$/m);
+  assert.match(fwdOut.text, /uint64 x2 = a3;/);
 });

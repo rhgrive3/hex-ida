@@ -548,3 +548,43 @@ test('liftReexecutableLines preserves line object metadata (row, addr, kind, ind
   assert.equal(typeof load.row, 'number');
   assert.equal(typeof load.addr, 'bigint');
 });
+
+test('deadAfter preserves loop-counter updates before if-continue followed by return', () => {
+  const src = `int loop_scan(uint64 a1, uint64 a2, uint64 a3, uint64 a4)
+{
+    uint32_t local_sp_28 = 0;
+    uint32_t local_sp_2c = 0;
+    uint64 x0 = 0;
+    uint64 x1 = 0;
+    while ( 1 )
+    {
+        if ( (int32_t)local_sp_2c >= (int32_t)a3 )
+            break;
+        if ( (int32_t)local_sp_28 >= (int32_t)a4 )
+            break;
+        x1 = *(uint32_t *)((uintptr_t)a1 + ((int64_t)(int32_t)local_sp_2c << 2));
+        x0 = *(uint32_t *)((uintptr_t)a2 + ((int64_t)(int32_t)local_sp_28 << 2));
+        if ( (uint32_t)x1 == (uint32_t)x0 )
+        {
+            x0 = (uint32_t)(local_sp_2c + 1);
+            local_sp_2c = (uint32_t)x0;
+            x0 = (uint32_t)(local_sp_28 + 1);
+            local_sp_28 = (uint32_t)x0;
+            if ( (uint32_t)local_sp_28 != (uint32_t)a4 )
+            {
+                continue;
+            }
+            return 1;
+        }
+        local_sp_2c = (uint32_t)((local_sp_2c - local_sp_28) + 1);
+        local_sp_28 = 0;
+    }
+    return 0;
+}`;
+  const { code: out } = liftReexecutableText(src);
+  assert.match(out, /v\d+\s*=\s*(?:\(uint32_t\))?\(v\d+\s*\+\s*1\);|\+\+v\d+;/, 'loop counter increment must not be elided before if-continue');
+  // Both counters must be updated in the equality branch before continue
+  const eqBlock = out.slice(out.indexOf('=='), out.indexOf('return 1;'));
+  const updates = eqBlock.match(/(?:v\d+\s*=\s*|\+\+v\d+)/g) || [];
+  assert.ok(updates.length >= 2, `expected both loop counter updates preserved before continue, got: ${eqBlock}`);
+});

@@ -332,7 +332,10 @@ export function classifyInsn(w) {
     return (opc & 1) === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
-    if (((w >>> 30) & 3) === 3) return INSN_CLASS.OTHER;
+    const opc = (w >>> 30) & 3;
+    const isFp = ((w >>> 26) & 1) !== 0;
+    const mode = (w >>> 23) & 3;
+    if (opc === 3 || (!isFp && opc === 1 && mode === 0)) return INSN_CLASS.OTHER;
     return ((w >>> 22) & 1) ? INSN_CLASS.LOAD : INSN_CLASS.STORE;
   }
 
@@ -454,7 +457,8 @@ export function decodeRegUsage(w) {
     const isLoad = ((w >>> 22) & 1) !== 0;
     const isFp = ((w >>> 26) & 1) !== 0;
     const opc = (w >>> 30) & 3;
-    if (opc === 3) return u;
+    const mode = (w >>> 23) & 3;
+    if (opc === 3 || (!isFp && opc === 1 && mode === 0)) return u;
     const is64 = opc !== 0;
     if (rn < 31) {
       u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
@@ -472,8 +476,11 @@ export function decodeRegUsage(w) {
 
   if (((w & 0x1F800000) >>> 0) === 0x12800000) {
     const is64 = ((w >>> 31) & 1) !== 0;
+    const opc = (w >>> 29) & 3;
+    const hw = (w >>> 21) & 3;
+    if (opc === 1 || (!is64 && hw >= 2)) return u;
     const rd = w & 31;
-    if (((w >>> 29) & 3) === 3) addGpR(rd);
+    if (opc === 3) addGpR(rd);
     addGpW(rd, is64);
     return u;
   }

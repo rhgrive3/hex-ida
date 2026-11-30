@@ -245,24 +245,6 @@ static bool decode_bitmask_imm(uint32_t N, uint32_t imms, uint32_t immr, bool is
 }
 
 
-// ARM64 VFPExpandImm(imm8) -> double (sign:1, exp:11, frac:52)
-static double decode_fmov_imm8(uint32_t imm8) {
-  const uint64_t sign = static_cast<uint64_t>((imm8 >> 7u) & 1u);
-  const uint64_t b6 = static_cast<uint64_t>((imm8 >> 6u) & 1u);
-  const uint64_t b54 = static_cast<uint64_t>((imm8 >> 4u) & 3u);
-  const uint64_t frac4 = static_cast<uint64_t>(imm8 & 0xFu);
-  const uint64_t exp = ((b6 ^ 1ULL) << 10u) | (b6 ? 0x3FCULL : 0x000ULL) | b54;
-  // Reconstruct without memcpy/std::bit_cast using exact power-of-2 math:
-  // value = (-1)^sign * (1 + frac4/16) * 2^(exp - 1023)
-  const int32_t e = static_cast<int32_t>(exp) - 1023;
-  double val = 1.0 + static_cast<double>(frac4) / 16.0;
-  if (e > 0) {
-    for (int32_t k = 0; k < e; ++k) val *= 2.0;
-  } else if (e < 0) {
-    for (int32_t k = 0; k < -e; ++k) val *= 0.5;
-  }
-  return sign ? -val : val;
-}
 
 struct TextBuf {
   char* data;
@@ -339,16 +321,37 @@ struct TextBuf {
       put_char('-');
       v = -v;
     }
-    const uint64_t scaled = static_cast<uint64_t>(v * 1000000.0 + 0.5);
-    put_u64_dec(scaled / 1000000ULL);
+    const uint64_t scaled = static_cast<uint64_t>(v * 10000000.0 + 0.5);
+    put_u64_dec(scaled / 10000000ULL);
     put_char('.');
-    uint64_t frac = scaled % 1000000ULL;
-    char digits[6];
-    for (int i = 5; i >= 0; --i) {
+    uint64_t frac = scaled % 10000000ULL;
+    char digits[7];
+    for (int i = 6; i >= 0; --i) {
       digits[i] = static_cast<char>('0' + (frac % 10ULL));
       frac /= 10ULL;
     }
-    int last = 5;
+    int last = 6;
+    while (last > 0 && digits[last] == '0') --last;
+    for (int i = 0; i <= last; ++i) put_char(digits[i]);
+  }
+
+  // Exact integer formatting of ARM64 VFPExpandImm(imm8) for all 256 encodings (0 rounding error).
+  void put_fmov_imm8(uint32_t imm8) {
+    if (((imm8 >> 7u) & 1u) != 0u) put_char('-');
+    const uint32_t b6 = (imm8 >> 6u) & 1u;
+    const uint32_t b54 = (imm8 >> 4u) & 3u;
+    const uint32_t frac4 = imm8 & 0xFu;
+    const uint32_t shift = (b6 == 0u) ? (4u + b54) : b54;  // e + 3 in [0, 7]
+    const uint64_t num = static_cast<uint64_t>(16u + frac4) << shift;
+    put_u64_dec(num >> 7u);
+    put_char('.');
+    uint64_t frac = (num & 127ULL) * 78125ULL;
+    char digits[7];
+    for (int i = 6; i >= 0; --i) {
+      digits[i] = static_cast<char>('0' + (frac % 10ULL));
+      frac /= 10ULL;
+    }
+    int last = 6;
     while (last > 0 && digits[last] == '0') --last;
     for (int i = 0; i <= last; ++i) put_char(digits[i]);
   }
@@ -502,6 +505,8 @@ struct AnalysisCtx {
   bool uses_fp_bitcast;
   bool uses_math;
   bool has_unknown_call;
+  bool has_ret;
+  bool has_ext_tail_call;
   bool returns_double;
   bool returns_float;
   bool returns_int32;
@@ -529,6 +534,7 @@ struct AnalysisCtx {
   const JumpTableInfo* jts;
   uint32_t jt_count;
   const uint8_t* call_argc;
+  const uint8_t* call_ret_dead;
   const SpPromoState* sp_promo;
   uint32_t cur_insn_idx;
   uint64_t adrp_page[31];
@@ -1839,10 +1845,11 @@ static void process_insn(
   // RET (x30 or reg) / RETAA (0xD65F0BFF) / RETAB (0xD65F0FFF)
   if ((w & 0xFFFFFC1Fu) == 0xD65F0000u || w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
     if (!emit) {
+      ctx.has_ret = true;
       const bool fp_w = (ctx.fp_written & 1u) != 0u && (ctx.fp_used & 1u) != 0u && (((ctx.fp_single_mask | ctx.fp_double_mask) & 1u) != 0u);
       const bool gpr_w = (ctx.gpr_written & 1u) != 0u && (ctx.gpr_used & 1u) != 0u;
       bool voted_gpr = false;
-      if (fp_w && !ctx.d0_compared && (!gpr_w || ctx.x0_read_since_write || (ctx.last_ret_is_fp && !ctx.d0_read_since_write))) {
+      if (fp_w && !ctx.d0_compared && (!gpr_w || (!ctx.d0_read_since_write && (ctx.x0_read_since_write || ctx.last_ret_is_fp)))) {
         ctx.ret_fp_count += 3u;
       } else if (fp_w && ctx.d0_compared && gpr_w && !ctx.x0_read_since_write) {
         ctx.ret_gpr_count += 3u;
@@ -1853,7 +1860,11 @@ static void process_insn(
       } else if (gpr_w && !ctx.x0_read_since_write && (!fp_w || ctx.d0_read_since_write || !ctx.last_ret_is_fp)) {
         ctx.ret_gpr_count += 2u;
         voted_gpr = true;
-      } else if (ctx.last_ret_is_fp && fp_w && !ctx.d0_compared) {
+      } else if (gpr_w && fp_w && ctx.d0_read_since_write && !ctx.d0_compared) {
+        // x0 was defined and survives to ret, while d0/s0 was consumed by another op after its last def.
+        ctx.ret_gpr_count += 2u;
+        voted_gpr = true;
+      } else if (ctx.last_ret_is_fp && fp_w && !ctx.d0_compared && !ctx.d0_read_since_write) {
         ctx.ret_fp_count += 1u;
       } else if (gpr_w) {
         ctx.ret_gpr_count += 1u;
@@ -1897,10 +1908,11 @@ static void process_insn(
     } else {
       if (!emit) {
         ctx.add_callee(target);
+        ctx.has_ext_tail_call = true;
       } else if (tb) {
         rec();
         g_general_loss_flags |= kLossUnknownCallArgs;
-        if (ctx.returns_value && !ctx.returns_double) {
+        if (ctx.returns_value) {
           tb->put_str("    return sub_");
           tb->put_u64_hex(target, true);
           tb->put_str("(/* arguments unknown */);\n");
@@ -1909,8 +1921,7 @@ static void process_insn(
           tb->put_u64_hex(target, true);
           tb->put_str("(/* arguments unknown */);\n");
           rec();
-          if (ctx.returns_double) tb->put_str("    return d0;\n");
-          else tb->put_str("    return;\n");
+          tb->put_str("    return;\n");
         }
       }
     }
@@ -1974,7 +1985,8 @@ static void process_insn(
         tb->put_str(");\n");
       } else {
         g_general_loss_flags |= kLossUnknownCallArgs;
-        tb->put_str("    x0 = sub_");
+        const bool omit_ret_assign = (ctx.call_ret_dead && ctx.call_ret_dead[ctx.cur_insn_idx] != 0u);
+        tb->put_str(omit_ret_assign ? "    sub_" : "    x0 = sub_");
         tb->put_u64_hex(target, true);
         tb->put_str("(/* arguments unknown */);\n");
       }
@@ -2948,7 +2960,7 @@ static void process_insn(
     } else {
       if (opc == 2u) { scale = 8u; bits = 64u; }
       else if (opc == 0u) { scale = 4u; bits = 32u; }
-      else if (opc == 1u && is_load) { scale = 4u; bits = 32u; is_ldpsw = true; }
+      else if (opc == 1u && is_load && mode != 0u) { scale = 4u; bits = 32u; is_ldpsw = true; }
       else valid_pair = false;
     }
 
@@ -3071,31 +3083,41 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rt = w & 31u;
 
+    const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
+    const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
+    const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;  // 0=unscaled, 1=post, 2=unpriv, 3=pre
+
     bool is_load = false;
     bool is_signed = false;
     uint32_t bits = 64u;
     uint32_t scale = 8u;
-    bool valid_ldst = true;
-    if (is_fp) {
-      if (size_f == 0u && (opc & 2u) != 0u) { bits = 128u; scale = 16u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 0u && (opc & 2u) == 0u) { bits = 8u; scale = 1u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 1u && (opc & 2u) == 0u) { bits = 16u; scale = 2u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 2u && (opc & 2u) == 0u) { bits = 32u; scale = 4u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 3u && (opc & 2u) == 0u) { bits = 64u; scale = 8u; is_load = (opc & 1u) != 0u; }
-      else valid_ldst = false;
-    } else {
-      // PRFM (prefetch memory): size=3, opc=2 -> hardware hint, does not write rt.
-      if (size_f == 3u && opc == 2u) return;
-      is_load = (opc != 0u);
-      is_signed = (opc >= 2u);
-      bits = 8u << size_f;
-      scale = 1u << size_f;
+    bool valid_ldst = !(is_regoff && ((w >> 14u) & 1u) == 0u);
+    if (valid_ldst) {
+      if (is_fp) {
+        if (!is_uoff && !is_regoff && idx_mode == 2u) valid_ldst = false;  // no SIMD/FP unprivileged LDTR/STTR
+        else if (size_f == 0u && (opc & 2u) != 0u) { bits = 128u; scale = 16u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 0u && (opc & 2u) == 0u) { bits = 8u; scale = 1u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 1u && (opc & 2u) == 0u) { bits = 16u; scale = 2u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 2u && (opc & 2u) == 0u) { bits = 32u; scale = 4u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 3u && (opc & 2u) == 0u) { bits = 64u; scale = 8u; is_load = (opc & 1u) != 0u; }
+        else valid_ldst = false;
+      } else {
+        if (size_f >= 2u && opc == 3u) {
+          valid_ldst = false;  // ARMv8-A unallocated GPR Load/Store (size=2/3, V=0, opc=3)
+        } else if (size_f == 3u && opc == 2u) {
+          // PRFM (unsigned offset, unscaled PRFUM idx_mode==0, or register offset with bit14==1).
+          // Pre-index (idx_mode==3), post-index (idx_mode==1), and unprivileged (idx_mode==2) are unallocated.
+          if (is_uoff || is_regoff || idx_mode == 0u) return;
+          valid_ldst = false;
+        } else {
+          is_load = (opc != 0u);
+          is_signed = (opc >= 2u);
+          bits = 8u << size_f;
+          scale = 1u << size_f;
+        }
+      }
     }
     if (valid_ldst) {
-
-    const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
-    const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
-    const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;  // 0=unscaled, 1=post, 3=pre
     const int64_t disp = is_uoff
         ? static_cast<int64_t>(((w >> 10u) & 0xFFFu) * scale)
         : (is_regoff ? 0LL : sign_extend((w >> 12u) & 0x1FFu, 9u));
@@ -3469,22 +3491,24 @@ static void process_insn(
   // FMOV (immediate): sf=0, 00 11110 ftype(2) 1 imm8(8) 100 00000 Rd(5)
   if ((w & 0xFF201FE0u) == 0x1E201000u) {
     const uint32_t ftype = (w >> 22u) & 3u;
-    const uint32_t imm8 = (w >> 13u) & 0xFFu;
-    const uint32_t rd = w & 31u;
-    if (!emit) {
-      ctx.mark_fp_write(rd);
-      if (ftype == 0u) ctx.fp_single_mask |= (1u << rd);
-      else if (ftype == 1u) ctx.fp_double_mask |= (1u << rd);
-    } else if (tb) {
-      rec();
-      tb->put_str("    ");
-      tb->put_reg_d(rd);
-      tb->put_str(" = ");
-      tb->put_fmov_imm(decode_fmov_imm8(imm8));
-      tb->put_str(";\n");
-      emit_sync_d_to_q(tb, ctx, rd, ftype == 1u);
+    if (ftype != 2u) {
+      const uint32_t imm8 = (w >> 13u) & 0xFFu;
+      const uint32_t rd = w & 31u;
+      if (!emit) {
+        ctx.mark_fp_write(rd);
+        if (ftype == 0u || ftype == 3u) ctx.fp_single_mask |= (1u << rd);
+        else if (ftype == 1u) ctx.fp_double_mask |= (1u << rd);
+      } else if (tb) {
+        rec();
+        tb->put_str("    ");
+        tb->put_reg_d(rd);
+        tb->put_str(" = ");
+        tb->put_fmov_imm8(imm8);
+        tb->put_str(";\n");
+        emit_sync_d_to_q(tb, ctx, rd, ftype == 1u);
+      }
+      return;
     }
-    return;
   }
 
   // FP Data-Processing (1-source): FMOV / FABS / FNEG / FSQRT / FCVT / FRINT*
@@ -4422,6 +4446,73 @@ static void process_insn(
         tb->put_str(ut); tb->put_str(")0) << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
         tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
         emit_sync_q_to_d(tb, ctx, rd);
+      }
+      return;
+    }
+  }
+
+  // Vector Integer SMAX / SMIN / UMAX / UMIN (.8b/.16b/.4h/.8h/.2s/.4s)
+  if ((w & 0x9F20F400u) == 0x0E206400u) {
+    const bool is_128 = ((w >> 30u) & 1u) != 0u;
+    const bool is_unsigned = ((w >> 29u) & 1u) != 0u;
+    const uint32_t sz = (w >> 22u) & 3u;
+    const uint32_t rm = (w >> 16u) & 31u;
+    const bool is_min = ((w >> 11u) & 1u) != 0u;
+    const uint32_t rn = (w >> 5u) & 31u;
+    const uint32_t rd = w & 31u;
+    if (sz < 3u) {
+      const uint32_t esize = 8u << sz;
+      const uint32_t lanes = (is_128 ? 128u : 64u) / esize;
+      if (!emit) {
+        ctx.mark_q(rn); ctx.mark_q(rm); ctx.mark_q(rd);
+        ctx.fp_written |= (1u << rd);
+        mark_neon_types(ctx, esize, !is_unsigned);
+      } else if (tb) {
+        rec();
+        const char* ut = neon_utype(esize);
+        const char* ct = is_unsigned ? ut : neon_stype(esize);
+        const char* cmp_op = is_min ? " < " : " > ";
+        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
+        tb->put_u64_dec(lanes);
+        tb->put_str("; ++__k) { "); tb->put_str(ct); tb->put_str(" __a = ("); tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
+        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")), __b = (");
+        tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
+        tb->put_reg_q(rm); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); ");
+        tb->put_str(ct); tb->put_str(" __r = (__a"); tb->put_str(cmp_op); tb->put_str("__b) ? __a : __b; __vr |= (uint128)(");
+        tb->put_str(ut); tb->put_str(")__r << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
+        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        emit_sync_q_to_d(tb, ctx, rd);
+      }
+      return;
+    }
+  }
+
+  // Vector Integer CMTST (.8b/.16b/.4h/.8h/.2s/.4s/.2d): all-1s if (a & b) != 0 else 0
+  if ((w & 0xBF20FC00u) == 0x0E208C00u) {
+    const bool is_128 = ((w >> 30u) & 1u) != 0u;
+    const uint32_t sz = (w >> 22u) & 3u;
+    const uint32_t rm = (w >> 16u) & 31u;
+    const uint32_t rn = (w >> 5u) & 31u;
+    const uint32_t rd = w & 31u;
+    if (is_128 || sz < 3u) {
+      const uint32_t esize = 8u << sz;
+      const uint32_t lanes = (is_128 ? 128u : 64u) / esize;
+      if (!emit) {
+        ctx.mark_q(rn); ctx.mark_q(rm); ctx.mark_q(rd);
+        ctx.fp_written |= (1u << rd);
+        mark_neon_types(ctx, esize, false);
+      } else if (tb) {
+        rec();
+        const char* ut = neon_utype(esize);
+        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
+        tb->put_u64_dec(lanes);
+        tb->put_str("; ++__k) { "); tb->put_str(ut); tb->put_str(" __a = ("); tb->put_str(ut); tb->put_str(")(");
+        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")), __b = (");
+        tb->put_str(ut); tb->put_str(")(");
+        tb->put_reg_q(rm); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); if ((__a & __b) != 0) __vr |= (uint128)(");
+        tb->put_str(ut); tb->put_str(")(~("); tb->put_str(ut); tb->put_str(")0) << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
+        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        emit_sync_q_to_d(tb, ctx, rd, sz == 3u);
       }
       return;
     }
@@ -5694,7 +5785,7 @@ static void process_insn(
     }
   }
 
-  // Part 3.9: LD1 / ST1 (1..4 regs) & ST2 (2 regs interleaved)
+  // Part 3.9: LD1 / ST1 (1..4 regs) & multi-structure LD2/LD3/LD4/ST2/ST3/ST4 (interleaved)
   if ((w & 0xBFBF0000u) == 0x0C000000u || (w & 0xBFA00000u) == 0x0C800000u) {
     const bool is_128 = ((w >> 30u) & 1u) != 0u;
     const bool is_post = ((w >> 23u) & 1u) != 0u;
@@ -5705,12 +5796,15 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rt = w & 31u;
     uint32_t nregs = 0u;
-    const bool is_st2 = (!is_load && opc == 8u);
+    uint32_t struct_n = 0u;
     if (opc == 7u) nregs = 1u;
     else if (opc == 10u) nregs = 2u;
     else if (opc == 6u) nregs = 3u;
     else if (opc == 2u) nregs = 4u;
-    if (nregs > 0u || (is_st2 && (is_128 || sz < 3u))) {
+    else if (opc == 8u) struct_n = 2u;
+    else if (opc == 4u) struct_n = 3u;
+    else if (opc == 0u) struct_n = 4u;
+    if (nregs > 0u || (struct_n > 0u && (is_128 || sz < 3u))) {
       const uint32_t rbytes = is_128 ? 16u : 8u;
       if (!emit) {
         ctx.uses_uintptr = true;
@@ -5720,9 +5814,12 @@ static void process_insn(
           if (is_post) ctx.mark_gpr_write(rn);
         }
         if (is_post && rm < 31u) ctx.mark_gpr_read(rm);
-        if (is_st2) {
-          ctx.mark_q(rt);
-          ctx.mark_q((rt + 1u) & 31u);
+        if (struct_n > 0u) {
+          for (uint32_t r = 0u; r < struct_n; ++r) {
+            const uint32_t rg = (rt + r) & 31u;
+            ctx.mark_q(rg);
+            if (is_load) ctx.fp_written |= (1u << rg);
+          }
           mark_neon_types(ctx, 8u << sz, false);
         } else {
           if (!is_128) ctx.uses_uint64_t = true;
@@ -5733,39 +5830,80 @@ static void process_insn(
           }
         }
       } else if (tb) {
-        if (is_st2) {
+        if (struct_n > 0u) {
           const uint32_t esize = 8u << sz;
           const uint32_t ebytes = esize / 8u;
           const uint32_t lanes = (is_128 ? 128u : 64u) / esize;
           const char* ut = neon_utype(esize);
           rec();
-          tb->put_str("    for (int __k = 0; __k < ");
-          tb->put_u64_dec(lanes);
-          tb->put_str("; ++__k) { *(");
-          tb->put_str(ut);
-          tb->put_str(" *)((uintptr_t)(");
-          tb->put_reg_x_or_sp(rn);
-          tb->put_str(") + (__k * 2) * ");
-          tb->put_u64_dec(ebytes);
-          tb->put_str(") = (");
-          tb->put_str(ut);
-          tb->put_str(")(");
-          tb->put_reg_q(rt);
-          tb->put_str(" >> (__k * ");
-          tb->put_u64_dec(esize);
-          tb->put_str(")); *(");
-          tb->put_str(ut);
-          tb->put_str(" *)((uintptr_t)(");
-          tb->put_reg_x_or_sp(rn);
-          tb->put_str(") + (__k * 2 + 1) * ");
-          tb->put_u64_dec(ebytes);
-          tb->put_str(") = (");
-          tb->put_str(ut);
-          tb->put_str(")(");
-          tb->put_reg_q((rt + 1u) & 31u);
-          tb->put_str(" >> (__k * ");
-          tb->put_u64_dec(esize);
-          tb->put_str(")); }\n");
+          if (is_load) {
+            tb->put_str("    { uint128 ");
+            for (uint32_t r = 0u; r < struct_n; ++r) {
+              if (r > 0u) tb->put_str(", ");
+              tb->put_str("__v");
+              tb->put_u64_dec(r);
+              tb->put_str(" = 0");
+            }
+            tb->put_str("; for (int __k = 0; __k < ");
+            tb->put_u64_dec(lanes);
+            tb->put_str("; ++__k) { ");
+            for (uint32_t r = 0u; r < struct_n; ++r) {
+              tb->put_str("__v");
+              tb->put_u64_dec(r);
+              tb->put_str(" |= (uint128)(*(");
+              tb->put_str(ut);
+              tb->put_str(" *)((uintptr_t)(");
+              tb->put_reg_x_or_sp(rn);
+              tb->put_str(") + (__k * ");
+              tb->put_u64_dec(struct_n);
+              if (r > 0u) {
+                tb->put_str(" + ");
+                tb->put_u64_dec(r);
+              }
+              tb->put_str(") * ");
+              tb->put_u64_dec(ebytes);
+              tb->put_str(")) << (__k * ");
+              tb->put_u64_dec(esize);
+              tb->put_str("); ");
+            }
+            tb->put_str("} ");
+            for (uint32_t r = 0u; r < struct_n; ++r) {
+              tb->put_reg_q((rt + r) & 31u);
+              tb->put_str(" = __v");
+              tb->put_u64_dec(r);
+              tb->put_str("; ");
+            }
+            tb->put_str("}\n");
+            for (uint32_t r = 0u; r < struct_n; ++r) {
+              emit_sync_q_to_d(tb, ctx, (rt + r) & 31u, sz == 3u);
+            }
+          } else {
+            tb->put_str("    for (int __k = 0; __k < ");
+            tb->put_u64_dec(lanes);
+            tb->put_str("; ++__k) { ");
+            for (uint32_t r = 0u; r < struct_n; ++r) {
+              tb->put_str("*(");
+              tb->put_str(ut);
+              tb->put_str(" *)((uintptr_t)(");
+              tb->put_reg_x_or_sp(rn);
+              tb->put_str(") + (__k * ");
+              tb->put_u64_dec(struct_n);
+              if (r > 0u) {
+                tb->put_str(" + ");
+                tb->put_u64_dec(r);
+              }
+              tb->put_str(") * ");
+              tb->put_u64_dec(ebytes);
+              tb->put_str(") = (");
+              tb->put_str(ut);
+              tb->put_str(")(");
+              tb->put_reg_q((rt + r) & 31u);
+              tb->put_str(" >> (__k * ");
+              tb->put_u64_dec(esize);
+              tb->put_str(")); ");
+            }
+            tb->put_str("}\n");
+          }
         } else {
           for (uint32_t r = 0u; r < nregs; ++r) {
             const uint32_t rg = (rt + r) & 31u;
@@ -5787,7 +5925,7 @@ static void process_insn(
           }
         }
         if (is_post) {
-          const uint32_t total_bytes = (is_st2 ? 2u : nregs) * rbytes;
+          const uint32_t total_bytes = ((struct_n > 0u) ? struct_n : nregs) * rbytes;
           rec();
           tb->put_str("    ");
           tb->put_reg_x_or_sp(rn);
@@ -9855,15 +9993,27 @@ static void analyze_sp_promotion(
         if (rn == 31u && (mode == 1u || mode == 3u)) {
           const uint32_t opc = (w >> 30u) & 3u;
           const bool is_fp = ((w >> 26u) & 1u) != 0u;
-          const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
-          uint32_t scale = is_fp ? (4u << opc) : ((opc == 2u) ? 8u : 4u);
-          next_off += imm7 * static_cast<int64_t>(scale);
+          const bool is_load = ((w >> 22u) & 1u) != 0u;
+          const bool valid_pair = (opc != 3u) && (is_fp || opc != 1u || is_load);
+          if (valid_pair) {
+            const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
+            uint32_t scale = is_fp ? (4u << opc) : ((opc == 2u) ? 8u : 4u);
+            next_off += imm7 * static_cast<int64_t>(scale);
+          }
         }
       } else if ((w & 0x3B200000u) == 0x38000000u && (w & 0x3B200C00u) != 0x38200800u) {
         const uint32_t idx_mode = (w >> 10u) & 3u;
         const uint32_t rn = (w >> 5u) & 31u;
         if (rn == 31u && (idx_mode == 1u || idx_mode == 3u)) {
-          next_off += sign_extend((w >> 12u) & 0x1FFu, 9u);
+          const uint32_t size_f = (w >> 30u) & 3u;
+          const bool is_fp = ((w >> 26u) & 1u) != 0u;
+          const uint32_t opc = (w >> 22u) & 3u;
+          const bool valid_ldst = is_fp
+              ? !(size_f != 0u && (opc & 2u) != 0u)
+              : (!(size_f >= 2u && opc == 3u) && !(size_f == 3u && opc == 2u));
+          if (valid_ldst) {
+            next_off += sign_extend((w >> 12u) & 0x1FFu, 9u);
+          }
         }
       }
 
@@ -10008,7 +10158,7 @@ static void analyze_sp_promotion(
       } else {
         if (opc == 2u) { scale = 8u; bits = 64u; }
         else if (opc == 0u) { scale = 4u; bits = 32u; }
-        else if (opc == 1u && is_load) { scale = 4u; bits = 32u; }
+        else if (opc == 1u && is_load && mode != 0u) { scale = 4u; bits = 32u; }
         else valid = false;
       }
       if (!valid || bits > 64u) { unpromoted_sp_access = true; continue; }
@@ -10028,12 +10178,23 @@ static void analyze_sp_promotion(
       const bool is_fp = ((w >> 26u) & 1u) != 0u;
       const uint32_t opc = (w >> 22u) & 3u;
       const uint32_t rt = w & 31u;
-      if (!is_fp && size_f == 3u && opc == 2u) continue;  // PRFM
       const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
       const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
+      const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;
+      if (is_regoff && ((w >> 14u) & 1u) == 0u) { unpromoted_sp_access = true; continue; }
+      if (!is_fp && size_f >= 2u && opc == 3u) { unpromoted_sp_access = true; continue; }
+      if (!is_fp && size_f == 3u && opc == 2u) {
+        if (is_uoff || is_regoff || idx_mode == 0u) continue;  // valid PRFM / PRFUM
+        unpromoted_sp_access = true;
+        continue;
+      }
       if (is_regoff) return;  // dynamic [sp, xM] escapes SP
       uint32_t bits = 64u, scale = 8u;
       if (is_fp) {
+        if ((!is_uoff && idx_mode == 2u) || (size_f != 0u && (opc & 2u) != 0u)) {
+          unpromoted_sp_access = true;
+          continue;
+        }
         if (size_f == 0u && (opc & 2u) != 0u) { unpromoted_sp_access = true; continue; }
         if (size_f == 0u || size_f == 1u) { unpromoted_sp_access = true; continue; }
         bits = (size_f == 2u) ? 32u : 64u;
@@ -10043,7 +10204,6 @@ static void analyze_sp_promotion(
         bits = 8u << size_f;
         scale = 1u << size_f;
       }
-      const uint32_t idx_mode = (!is_uoff) ? ((w >> 10u) & 3u) : 0u;
       const int64_t disp = is_uoff
           ? static_cast<int64_t>(((w >> 10u) & 0xFFFu) * scale)
           : sign_extend((w >> 12u) & 0x1FFu, 9u);
@@ -11075,31 +11235,45 @@ HexStatus try_emit_arm64_general(
   uint8_t* fuse_snap_cond = work_arena.alloc<uint8_t>(word_count);
   uint16_t* fuse_snap_id = work_arena.alloc<uint16_t>(word_count);
   uint8_t* xblk_prod_cond = work_arena.alloc<uint8_t>(word_count);
+  uint8_t* xblk_prod_keep_nzcv = work_arena.alloc<uint8_t>(word_count);
   uint16_t* xblk_prod_id = work_arena.alloc<uint16_t>(word_count);
   uint8_t* xblk_cons_cond = work_arena.alloc<uint8_t>(word_count);
   uint16_t* xblk_cons_id = work_arena.alloc<uint16_t>(word_count);
   uint32_t* blk_id = work_arena.alloc<uint32_t>(word_count);
   if (!fuse_cmp_dist || !fuse_ccmp || !fuse_snap_cond || !fuse_snap_id ||
-      !xblk_prod_cond || !xblk_prod_id || !xblk_cons_cond || !xblk_cons_id || !blk_id) return HEX_ERR_OOM;
+      !xblk_prod_cond || !xblk_prod_keep_nzcv || !xblk_prod_id || !xblk_cons_cond || !xblk_cons_id || !blk_id) return HEX_ERR_OOM;
   __builtin_memset(fuse_cmp_dist, 0, word_count);
   __builtin_memset(fuse_ccmp, 0, word_count);
   __builtin_memset(fuse_snap_cond, 0xFF, word_count);
   __builtin_memset(fuse_snap_id, 0, word_count * sizeof(uint16_t));
   __builtin_memset(xblk_prod_cond, 0xFF, word_count);
+  __builtin_memset(xblk_prod_keep_nzcv, 0, word_count);
   __builtin_memset(xblk_prod_id, 0, word_count * sizeof(uint16_t));
   __builtin_memset(xblk_cons_cond, 0xFF, word_count);
   __builtin_memset(xblk_cons_id, 0, word_count * sizeof(uint16_t));
   uint32_t cc_snap_count = 0u;
+  uint32_t cfg_num_blks = 0u;
+  uint32_t* cfg_b_use_g = nullptr;
+  uint32_t* cfg_b_def_g = nullptr;
+  uint32_t* cfg_b_use_f = nullptr;
+  uint32_t* cfg_b_def_f = nullptr;
+  int32_t* cfg_b_s0 = nullptr;
+  int32_t* cfg_b_s1 = nullptr;
+  AnalysisCtx* cfg_bctx_ptr = nullptr;
   {
     uint32_t num_blks = 0u;
     {
       for (uint32_t i = 0u; i < word_count; ++i) {
         if (i == 0u || is_label[i] != 0u) ++num_blks;
         blk_id[i] = num_blks - 1u;
-        // Start a new block after any branch or ret if another insn follows.
+        // Start a new block after any branch, ret, or trap if another insn follows.
         const uint32_t wi = words[i];
+        const bool is_trap_insn = ((wi & 0xFFE0001Fu) == 0xD4200000u) ||
+                                  ((wi & 0xFFE0001Fu) == 0xD4400000u) ||
+                                  (((wi & 0xFFFF0000u) == 0x00000000u) && wi != 0u);
         if (i + 1u < word_count && is_label[i + 1u] == 0u &&
-            ((wi & 0xFFFFFC1Fu) == 0xD65F0000u || wi == 0xD65F0BFFu || wi == 0xD65F0FFFu ||
+            (is_trap_insn ||
+             (wi & 0xFFFFFC1Fu) == 0xD65F0000u || wi == 0xD65F0BFFu || wi == 0xD65F0FFFu ||
              (wi & 0xFC000000u) == 0x14000000u ||
              (wi & 0xFFFFFC1Fu) == 0xD61F0000u || ((wi & 0xFFFFF800u) == 0xD71F0800u || (wi & 0xFFFFF81Fu) == 0xD61F081Fu) ||
              (wi & 0x7E000000u) == 0x34000000u ||
@@ -11107,6 +11281,7 @@ HexStatus try_emit_arm64_general(
           is_label[i + 1u] = 2u;  // internal CFG split marker (not emitted as C label)
         }
       }
+      cfg_num_blks = num_blks;
       uint32_t* b_use_g = work_arena.alloc<uint32_t>(num_blks);
       uint32_t* b_def_g = work_arena.alloc<uint32_t>(num_blks);
       uint32_t* b_def_nc_g = work_arena.alloc<uint32_t>(num_blks);
@@ -11120,6 +11295,13 @@ HexStatus try_emit_arm64_general(
       int32_t* b_s0 = work_arena.alloc<int32_t>(num_blks);
       int32_t* b_s1 = work_arena.alloc<int32_t>(num_blks);
       AnalysisCtx* bctx_ptr = work_arena.alloc<AnalysisCtx>(1u);
+      cfg_b_use_g = b_use_g;
+      cfg_b_def_g = b_def_g;
+      cfg_b_use_f = b_use_f;
+      cfg_b_def_f = b_def_f;
+      cfg_b_s0 = b_s0;
+      cfg_b_s1 = b_s1;
+      cfg_bctx_ptr = bctx_ptr;
       if (b_use_g && b_def_g && b_def_nc_g && b_use_f && b_def_f && b_in_g && b_in_f &&
           b_use_nzcv && b_def_nzcv && b_in_nzcv && b_s0 && b_s1 && bctx_ptr) {
         for (uint32_t b = 0u; b < num_blks; ++b) {
@@ -11145,8 +11327,42 @@ HexStatus try_emit_arm64_general(
             } else if ((wi & 0xFC000000u) == 0x14000000u) {
               const uint64_t tgt = pc + static_cast<uint64_t>(sign_extend(wi & 0x03FFFFFFu, 26u) * 4LL);
               uint32_t tidx = 0u;
-              if (!is_internal_target(tgt, base_addr, word_count, &tidx) && bctx.fp_used == 0u && (ctx.fp_read_before_write & 0xFFu) == 0u) {
-                bctx.mark_gpr_read(0u);
+              if (!is_internal_target(tgt, base_addr, word_count, &tidx)) {
+                const uint32_t g_w = bctx.gpr_written & 0xFFu;
+                const uint32_t f_w = bctx.fp_written & 0xFFu;
+                if (g_w != 0u) {
+                  uint32_t max_g = 0u;
+                  for (uint32_t r = 0u; r < 8u; ++r) {
+                    if ((g_w & (1u << r)) != 0u) max_g = r;
+                  }
+                  for (uint32_t r = 0u; r < max_g; ++r) {
+                    bctx.mark_gpr_read(r);
+                    ctx.gpr_used |= (1u << r);
+                  }
+                }
+                if (f_w != 0u) {
+                  uint32_t max_f = 0u;
+                  for (uint32_t r = 0u; r < 8u; ++r) {
+                    if ((f_w & (1u << r)) != 0u) max_f = r;
+                  }
+                  const bool is_dbl_hint = (bctx.fp_double_mask & 0xFFu) != 0u;
+                  const bool is_sng_hint = !is_dbl_hint && ((bctx.fp_single_mask & 0xFFu) != 0u);
+                  for (uint32_t r = 0u; r < max_f; ++r) {
+                    bctx.mark_fp_read(r);
+                    ctx.fp_used |= (1u << r);
+                    if (is_dbl_hint) {
+                      ctx.fp_double_mask |= (1u << r);
+                      ctx.fp_param_double_mask |= (1u << r);
+                    } else if (is_sng_hint) {
+                      ctx.fp_single_mask |= (1u << r);
+                      ctx.fp_param_single_mask |= (1u << r);
+                    }
+                  }
+                }
+                if (g_w == 0u && f_w == 0u && bctx.fp_used == 0u && (ctx.fp_read_before_write & 0xFFu) == 0u) {
+                  bctx.mark_gpr_read(0u);
+                  ctx.gpr_used |= 1u;
+                }
               }
             }
             if (insn_reads_nzcv(wi) && b_def_nzcv[b] == 0u) b_use_nzcv[b] = 1u;
@@ -11169,9 +11385,13 @@ HexStatus try_emit_arm64_general(
           b_def_f[b] = bctx.fp_written & 0xFFu;
           const uint32_t lw = words[last_i];
           const uint64_t lpc = base_addr + static_cast<uint64_t>(last_i) * 4ULL;
-          if ((lw & 0xFFFFFC1Fu) == 0xD65F0000u || lw == 0xD65F0BFFu || lw == 0xD65F0FFFu ||
+          const bool lw_is_trap = ((lw & 0xFFE0001Fu) == 0xD4200000u) ||
+                                  ((lw & 0xFFE0001Fu) == 0xD4400000u) ||
+                                  (((lw & 0xFFFF0000u) == 0x00000000u) && lw != 0u);
+          if (lw_is_trap ||
+              (lw & 0xFFFFFC1Fu) == 0xD65F0000u || lw == 0xD65F0BFFu || lw == 0xD65F0FFFu ||
               (lw & 0xFFFFFC1Fu) == 0xD61F0000u || (lw & 0xFFFFF81Fu) == 0xD61F081Fu || (lw & 0xFFFFF800u) == 0xD71F0800u) {
-            // RET / RETAA / RETAB / BR / BRAA / BRAB: no internal successors
+            // TRAP / RET / RETAA / RETAB / BR / BRAA / BRAB: no internal successors
           } else if ((lw & 0xFC000000u) == 0x14000000u) {
             const uint64_t tgt = lpc + static_cast<uint64_t>(sign_extend(lw & 0x03FFFFFFu, 26u) * 4LL);
             uint32_t tidx = 0u;
@@ -11239,6 +11459,27 @@ HexStatus try_emit_arm64_general(
               }
               if (b_s1[b] >= 0 && (b_reach_def[b_s1[b]] | cur_d) != b_reach_def[b_s1[b]]) {
                 b_reach_def[b_s1[b]] |= cur_d; ch2 = true;
+              }
+              for (uint32_t j = 0u; j < jt_count; ++j) {
+                if (!jts[j].resolved || blk_id[jts[j].br_idx] != b) continue;
+                for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+                  uint32_t tidx = 0u;
+                  if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) {
+                    const uint32_t tb_id = blk_id[tidx];
+                    if ((b_reach_def[tb_id] | cur_d) != b_reach_def[tb_id]) {
+                      b_reach_def[tb_id] |= cur_d; ch2 = true;
+                    }
+                  }
+                }
+                if (jts[j].has_default_target) {
+                  uint32_t didx = 0u;
+                  if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) {
+                    const uint32_t db_id = blk_id[didx];
+                    if ((b_reach_def[db_id] | cur_d) != b_reach_def[db_id]) {
+                      b_reach_def[db_id] |= cur_d; ch2 = true;
+                    }
+                  }
+                }
               }
             }
             if (!ch2) break;
@@ -11553,6 +11794,25 @@ HexStatus try_emit_arm64_general(
               if (!clobbered && clobbers_cmp(wk, pc_k, fcmp)) clobbered = true;
             }
           }
+          // Preserve __hex_nzcv emission for A4 cross-block producers that were NOT intra-block fused
+          // yet still have live unfused NZCV readers in the same block or on a remaining live successor.
+          for (uint32_t idx = 0u; idx < word_count; ++idx) {
+            if (xblk_prod_cond[idx] == 0xFFu || fuse_cmp_dist[idx] != 0u) continue;
+            const uint32_t b = blk_id[idx];
+            bool keep = false;
+            bool killed_in_blk = false;
+            for (uint32_t j = idx + 1u; j < word_count && blk_id[j] == b; ++j) {
+              if (insn_reads_nzcv(words[j])) { keep = true; break; }
+              if (insn_writes_nzcv(words[j])) { killed_in_blk = true; break; }
+            }
+            if (!keep && !killed_in_blk) {
+              if ((b_s0[b] >= 0 && b_in_nzcv[b_s0[b]] != 0u) ||
+                  (b_s1[b] >= 0 && b_in_nzcv[b_s1[b]] != 0u)) {
+                keep = true;
+              }
+            }
+            if (keep) xblk_prod_keep_nzcv[idx] = 1u;
+          }
         }
       }
       // Restore is_label so only real branch targets (== 1) emit C labels
@@ -11585,6 +11845,172 @@ HexStatus try_emit_arm64_general(
     if (ctx.ret_int32_count > 0u && ctx.ret_int64_count == 0u) {
       ctx.returns_int32 = true;
       ctx.uses_int32 = true;
+    }
+  } else if (ctx.has_ext_tail_call) {
+    ctx.returns_value = true;
+    if ((ctx.fp_used & 0xFFu) != 0u && (ctx.gpr_used & 0xFFu) == 0u) {
+      ctx.returns_double = true;
+      if ((ctx.fp_single_mask & 0xFFu) != 0u && (ctx.fp_double_mask & 0xFFu) == 0u) {
+        ctx.returns_float = true;
+      }
+    } else {
+      ctx.returns_double = false;
+      ctx.returns_float = false;
+    }
+  } else if (ctx.has_ret && (live_in_gpr0 & 1u) != 0u &&
+             (ctx.gpr_written & 1u) == 0u && (ctx.fp_written & 1u) == 0u) {
+    ctx.returns_value = true;
+    ctx.returns_double = false;
+    ctx.returns_float = false;
+  }
+  // Dead call-result liveness for external BL: omit `x0 = ` when neither x0 nor d0 is live after BL
+  // (avoids invalid C assignments to void-returning functions such as regfree/qsort/free).
+  if (ctx.callee_count > 0u && cfg_num_blks > 0u && cfg_b_use_g && cfg_b_def_g &&
+      cfg_b_use_f && cfg_b_def_f && cfg_b_s0 && cfg_b_s1 && cfg_bctx_ptr) {
+    uint8_t* call_ret_dead = work_arena.alloc<uint8_t>(word_count);
+    uint8_t* r_in_g = work_arena.alloc<uint8_t>(cfg_num_blks);
+    uint8_t* r_in_f = work_arena.alloc<uint8_t>(cfg_num_blks);
+    uint8_t* r_end_g = work_arena.alloc<uint8_t>(cfg_num_blks);
+    uint8_t* r_end_f = work_arena.alloc<uint8_t>(cfg_num_blks);
+    if (call_ret_dead && r_in_g && r_in_f && r_end_g && r_end_f) {
+      __builtin_memset(call_ret_dead, 0, word_count);
+      __builtin_memset(r_in_g, 0, cfg_num_blks);
+      __builtin_memset(r_in_f, 0, cfg_num_blks);
+      __builtin_memset(r_end_g, 0, cfg_num_blks);
+      __builtin_memset(r_end_f, 0, cfg_num_blks);
+      const bool ret_uses_x0 = ctx.returns_value && !ctx.returns_double && !ctx.returns_float;
+      const bool ret_uses_d0 = ctx.returns_double || ctx.returns_float;
+      // Record terminator uses of x0/d0 per block (RET uses return reg; external tail-call B may use both).
+      for (uint32_t i = 0u; i < word_count; ++i) {
+        if (i + 1u < word_count && blk_id[i + 1u] == blk_id[i]) continue;
+        const uint32_t b = blk_id[i];
+        const uint32_t lw = words[i];
+        const uint64_t lpc = base_addr + static_cast<uint64_t>(i) * 4ULL;
+        if ((lw & 0xFFFFFC1Fu) == 0xD65F0000u || lw == 0xD65F0BFFu || lw == 0xD65F0FFFu) {
+          if (ret_uses_x0) r_end_g[b] = 1u;
+          if (ret_uses_d0) r_end_f[b] = 1u;
+        } else if ((lw & 0xFC000000u) == 0x14000000u) {
+          const uint64_t tgt = lpc + static_cast<uint64_t>(sign_extend(lw & 0x03FFFFFFu, 26u) * 4LL);
+          uint32_t tidx = 0u;
+          if (!is_internal_target(tgt, base_addr, word_count, &tidx)) {
+            r_end_g[b] = 1u;
+            r_end_f[b] = 1u;
+          }
+        } else if ((lw & 0xFFFFFC1Fu) == 0xD61F0000u || (lw & 0xFFFFF81Fu) == 0xD61F081Fu || (lw & 0xFFFFF800u) == 0xD71F0800u) {
+          const JumpTableInfo* jt = find_jump_table(ctx, i);
+          if (!jt || !jt->resolved || jt->is_func_table) {
+            r_end_g[b] = 1u;
+            r_end_f[b] = 1u;
+          }
+        }
+      }
+      for (uint32_t iter = 0u; iter < 64u; ++iter) {
+        bool ch = false;
+        for (int32_t b = static_cast<int32_t>(cfg_num_blks) - 1; b >= 0; --b) {
+          uint8_t og = r_end_g[b];
+          uint8_t of = r_end_f[b];
+          if (cfg_b_s0[b] >= 0) { og |= r_in_g[cfg_b_s0[b]]; of |= r_in_f[cfg_b_s0[b]]; }
+          if (cfg_b_s1[b] >= 0) { og |= r_in_g[cfg_b_s1[b]]; of |= r_in_f[cfg_b_s1[b]]; }
+          for (uint32_t j = 0u; j < jt_count; ++j) {
+            if (!jts[j].resolved || blk_id[jts[j].br_idx] != static_cast<uint32_t>(b)) continue;
+            for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+              uint32_t tidx = 0u;
+              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) {
+                og |= r_in_g[blk_id[tidx]];
+                of |= r_in_f[blk_id[tidx]];
+              }
+            }
+            if (jts[j].has_default_target) {
+              uint32_t didx = 0u;
+              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) {
+                og |= r_in_g[blk_id[didx]];
+                of |= r_in_f[blk_id[didx]];
+              }
+            }
+          }
+          const uint8_t ng = static_cast<uint8_t>(((cfg_b_use_g[b] & 1u) != 0u ? 1u : 0u) | (og & ((cfg_b_def_g[b] & 1u) != 0u ? 0u : 1u)));
+          const uint8_t nf = static_cast<uint8_t>(((cfg_b_use_f[b] & 1u) != 0u ? 1u : 0u) | (of & ((cfg_b_def_f[b] & 1u) != 0u ? 0u : 1u)));
+          if (ng != r_in_g[b] || nf != r_in_f[b]) {
+            r_in_g[b] = ng;
+            r_in_f[b] = nf;
+            ch = true;
+          }
+        }
+        if (!ch) break;
+      }
+      // Check liveness of x0 and d0 immediately after each external BL instruction.
+      for (uint32_t i = 0u; i < word_count; ++i) {
+        const uint32_t wi = words[i];
+        if ((wi & 0xFC000000u) != 0x94000000u) continue;
+        const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
+        const uint64_t tgt = pc + static_cast<uint64_t>(sign_extend(wi & 0x03FFFFFFu, 26u) * 4LL);
+        if (tgt == base_addr) continue;
+        const uint32_t b = blk_id[i];
+        __builtin_memset(cfg_bctx_ptr, 0, offsetof(AnalysisCtx, globals));
+        cfg_bctx_ptr->global_count = 0u;
+        cfg_bctx_ptr->callee_count = 0u;
+        AnalysisCtx& sctx = *cfg_bctx_ptr;
+        CmpState scmp{};
+        bool x0_live = false;
+        bool d0_live = false;
+        bool x0_killed = false;
+        bool d0_killed = false;
+        for (uint32_t k = i + 1u; k < word_count && blk_id[k] == b; ++k) {
+          const uint32_t wk = words[k];
+          const uint64_t kpc = base_addr + static_cast<uint64_t>(k) * 4ULL;
+          // Another call before kill may conservatively read x0/d0 as argument.
+          if ((wk & 0xFC000000u) == 0x94000000u || (wk & 0xFFFFFC1Fu) == 0xD63F0000u ||
+              (wk & 0xFFFFF81Fu) == 0xD63F081Fu || (wk & 0xFFFFF800u) == 0xD73F0800u) {
+            if (!x0_killed) x0_live = true;
+            if (!d0_killed) d0_live = true;
+            break;
+          }
+          process_insn(wk, kpc, base_addr, word_count, sctx, scmp, false, nullptr);
+          if (!x0_killed && (sctx.gpr_read_before_write & 1u) != 0u) x0_live = true;
+          if (!x0_killed && (sctx.gpr_written & 1u) != 0u) x0_killed = true;
+          if (!d0_killed && (sctx.fp_read_before_write & 1u) != 0u) d0_live = true;
+          if (!d0_killed && (sctx.fp_written & 1u) != 0u) d0_killed = true;
+          if ((x0_live || x0_killed) && (d0_live || d0_killed)) break;
+        }
+        if (!x0_live && !x0_killed) {
+          uint8_t og = r_end_g[b];
+          if (cfg_b_s0[b] >= 0) og |= r_in_g[cfg_b_s0[b]];
+          if (cfg_b_s1[b] >= 0) og |= r_in_g[cfg_b_s1[b]];
+          for (uint32_t j = 0u; j < jt_count; ++j) {
+            if (!jts[j].resolved || blk_id[jts[j].br_idx] != b) continue;
+            for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+              uint32_t tidx = 0u;
+              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) og |= r_in_g[blk_id[tidx]];
+            }
+            if (jts[j].has_default_target) {
+              uint32_t didx = 0u;
+              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) og |= r_in_g[blk_id[didx]];
+            }
+          }
+          if (og != 0u) x0_live = true;
+        }
+        if (!d0_live && !d0_killed) {
+          uint8_t of = r_end_f[b];
+          if (cfg_b_s0[b] >= 0) of |= r_in_f[cfg_b_s0[b]];
+          if (cfg_b_s1[b] >= 0) of |= r_in_f[cfg_b_s1[b]];
+          for (uint32_t j = 0u; j < jt_count; ++j) {
+            if (!jts[j].resolved || blk_id[jts[j].br_idx] != b) continue;
+            for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
+              uint32_t tidx = 0u;
+              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx)) of |= r_in_f[blk_id[tidx]];
+            }
+            if (jts[j].has_default_target) {
+              uint32_t didx = 0u;
+              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx)) of |= r_in_f[blk_id[didx]];
+            }
+          }
+          if (of != 0u) d0_live = true;
+        }
+        if (!x0_live && !d0_live) {
+          call_ret_dead[i] = 1u;
+        }
+      }
+      ctx.call_ret_dead = call_ret_dead;
     }
   }
   const bool swift_name =
@@ -11915,6 +12341,103 @@ HexStatus try_emit_arm64_general(
   const bool orig_uses_nzcv = ctx.uses_nzcv;
   const bool orig_uses_sw_idx = ctx.uses_sw_idx;
   const bool orig_uses_sp = ctx.uses_sp;
+  uint64_t stack_frame_size = 4096ULL;
+  if (orig_uses_sp) {
+    uint64_t reg_val[31] = {};
+    bool reg_valid[31] = {};
+    uint64_t cur_alloc = 0ULL;
+    uint64_t max_alloc = 0ULL;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      if (is_label && is_label[i] != 0u) {
+        for (uint32_t r = 0u; r < 31u; ++r) reg_valid[r] = false;
+      }
+      const uint32_t w = words[i];
+      // MOVZ / MOVK into scratch register
+      if ((w & 0x7F800000u) == 0x52800000u) {
+        const bool is64 = ((w >> 31u) & 1u) != 0u;
+        const uint32_t hw = (w >> 21u) & 3u;
+        const uint32_t rd = w & 31u;
+        if (rd < 31u && (is64 || hw < 2u)) {
+          reg_val[rd] = static_cast<uint64_t>((w >> 5u) & 0xFFFFu) << (hw * 16u);
+          reg_valid[rd] = true;
+        }
+        continue;
+      }
+      if ((w & 0x7F800000u) == 0x72800000u) {
+        const bool is64 = ((w >> 31u) & 1u) != 0u;
+        const uint32_t hw = (w >> 21u) & 3u;
+        const uint32_t rd = w & 31u;
+        if (rd < 31u && reg_valid[rd] && (is64 || hw < 2u)) {
+          const uint32_t shift = hw * 16u;
+          reg_val[rd] = (reg_val[rd] & ~(0xFFFFULL << shift)) | (static_cast<uint64_t>((w >> 5u) & 0xFFFFu) << shift);
+          if (!is64) reg_val[rd] &= 0xFFFFFFFFULL;
+        }
+        continue;
+      }
+      // SUB / ADD (extended register): sub sp, sp, xM / add sp, sp, xM
+      if ((w & 0xBFE003FFu) == 0x8B2003FFu) {
+        const bool is_sub = ((w >> 30u) & 1u) != 0u;
+        const uint32_t rm = (w >> 16u) & 31u;
+        const uint32_t opt = (w >> 13u) & 7u;
+        const uint32_t imm3 = (w >> 10u) & 7u;
+        if (rm < 31u && reg_valid[rm] && imm3 <= 4u && (opt == 2u || opt == 3u)) {
+          const uint64_t base_v = (opt == 2u) ? (reg_val[rm] & 0xFFFFFFFFULL) : reg_val[rm];
+          const uint64_t delta = base_v << imm3;
+          if (is_sub) {
+            cur_alloc += delta;
+            if (cur_alloc > max_alloc) max_alloc = cur_alloc;
+          } else {
+            cur_alloc = (cur_alloc > delta) ? (cur_alloc - delta) : 0ULL;
+          }
+        }
+        continue;
+      }
+      // SUB / ADD (immediate): sub sp, sp, #imm / add sp, sp, #imm
+      if ((w & 0xBF8003FFu) == 0x910003FFu) {
+        const bool is_sub = ((w >> 30u) & 1u) != 0u;
+        const uint32_t sh = (w >> 22u) & 1u;
+        const uint64_t imm = static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u);
+        if (is_sub) {
+          cur_alloc += imm;
+          if (cur_alloc > max_alloc) max_alloc = cur_alloc;
+        } else {
+          cur_alloc = (cur_alloc > imm) ? (cur_alloc - imm) : 0ULL;
+        }
+        continue;
+      }
+      // Pre-indexed STP / post-indexed LDP on SP
+      if ((w & 0x3A000000u) == 0x28000000u && (((w >> 5u) & 31u) == 31u)) {
+        const uint32_t mode = (w >> 23u) & 3u;
+        if (mode == 1u || mode == 3u) {
+          const uint32_t opc = (w >> 30u) & 3u;
+          const bool is_fp = ((w >> 26u) & 1u) != 0u;
+          const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
+          const int64_t scale = is_fp ? static_cast<int64_t>(4u << opc) : ((opc == 2u) ? 8LL : 4LL);
+          const int64_t disp = imm7 * scale;
+          if (disp < 0LL) {
+            cur_alloc += static_cast<uint64_t>(-disp);
+            if (cur_alloc > max_alloc) max_alloc = cur_alloc;
+          } else if (disp > 0LL) {
+            const uint64_t d = static_cast<uint64_t>(disp);
+            cur_alloc = (cur_alloc > d) ? (cur_alloc - d) : 0ULL;
+          }
+        }
+        continue;
+      }
+      // Calls clobber caller-saved x0..x18
+      if ((w & 0xFC000000u) == 0x94000000u || (w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+        for (uint32_t r = 0u; r < 19u; ++r) reg_valid[r] = false;
+        continue;
+      }
+      const uint32_t rd = w & 31u;
+      if (rd < 31u) reg_valid[rd] = false;
+    }
+    if (max_alloc > 3072ULL) {
+      const uint64_t padded = (max_alloc + 1024ULL + 15ULL) & ~15ULL;
+      const uint64_t kMaxFrame = 16ULL * 1024ULL * 1024ULL;
+      stack_frame_size = (padded < kMaxFrame) ? padded : kMaxFrame;
+    }
+  }
   const uint32_t orig_gpr_used = ctx.gpr_used;
   const uint32_t orig_fp_used = ctx.fp_used;
   const uint32_t orig_q_used = ctx.q_used;
@@ -11945,7 +12468,9 @@ HexStatus try_emit_arm64_general(
       dst.put_str("    uint64_t __hex_sw_idx = 0;\n");
     }
     if (orig_uses_sp) {
-      dst.put_str("    uint8_t __hex_stack_frame[4096] = {0};\n");
+      dst.put_str("    uint8_t __hex_stack_frame[");
+      dst.put_u64_dec(stack_frame_size);
+      dst.put_str("] = {0};\n");
       dst.put_str("    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n");
     }
     if (sp_promo.active) {
@@ -12119,6 +12644,8 @@ HexStatus try_emit_arm64_general(
       }
     }
     if ((fuse_cmp_dist && fuse_cmp_dist[i] != 0u) || (xblk_prod_cond && xblk_prod_cond[i] != 0xFFu)) {
+      const bool keep_nzcv = (!fuse_cmp_dist || fuse_cmp_dist[i] == 0u) &&
+          xblk_prod_keep_nzcv && xblk_prod_keep_nzcv[i] != 0u;
       CmpState fcmp{};
       CmpState pre_cmp{};
       if (try_decode_fusable_cmp(words[i], &fcmp)) {
@@ -12151,41 +12678,47 @@ HexStatus try_emit_arm64_general(
           has_pending_cmp = true;
         }
         if (tb.overflow) return HEX_ERR_OOM;
-        continue;
-      }
-      bool addsub_zn_only = false;
-      if (try_decode_fusable_addsub(words[i], &fcmp, &addsub_zn_only, &pre_cmp)) {
-        ccmp_depth = 0u;
-        const uint32_t before_len = tb.len;
-        if (xblk_prod_cond && xblk_prod_cond[i] != 0xFFu) {
-          tb.record_line(pc);
-          tb.put_str("    __cc_");
-          tb.put_u64_dec(xblk_prod_id[i]);
-          tb.put_str(" = ");
-          emit_cond_expr(tb, xblk_prod_cond[i], pre_cmp);
-          tb.put_str(";\n");
-        }
-        if (fuse_cmp_dist && fuse_cmp_dist[i] != 0u) {
-          if (fuse_snap_cond[i] != 0xFFu) {
-            const uint32_t sc = static_cast<uint32_t>(fuse_snap_cond[i]);
-            const uint32_t sid = static_cast<uint32_t>(fuse_snap_id[i]);
+        if (!keep_nzcv) continue;
+      } else {
+        bool addsub_zn_only = false;
+        if (try_decode_fusable_addsub(words[i], &fcmp, &addsub_zn_only, &pre_cmp)) {
+          ccmp_depth = 0u;
+          const uint32_t before_len = tb.len;
+          if (xblk_prod_cond && xblk_prod_cond[i] != 0xFFu) {
             tb.record_line(pc);
             tb.put_str("    __cc_");
-            tb.put_u64_dec(sid);
+            tb.put_u64_dec(xblk_prod_id[i]);
             tb.put_str(" = ");
-            emit_cond_expr(tb, sc, pre_cmp);
+            emit_cond_expr(tb, xblk_prod_cond[i], pre_cmp);
             tb.put_str(";\n");
-            pending_cmp = make_snap_cmp(sid, sc);
-          } else {
-            pending_cmp = fcmp;
+            pending_label = false;
           }
-          pending_consumer = i + static_cast<uint32_t>(fuse_cmp_dist[i]);
-          has_pending_cmp = true;
+          if (fuse_cmp_dist && fuse_cmp_dist[i] != 0u) {
+            if (fuse_snap_cond[i] != 0xFFu) {
+              const uint32_t sc = static_cast<uint32_t>(fuse_snap_cond[i]);
+              const uint32_t sid = static_cast<uint32_t>(fuse_snap_id[i]);
+              tb.record_line(pc);
+              tb.put_str("    __cc_");
+              tb.put_u64_dec(sid);
+              tb.put_str(" = ");
+              emit_cond_expr(tb, sc, pre_cmp);
+              tb.put_str(";\n");
+              pending_label = false;
+              pending_cmp = make_snap_cmp(sid, sc);
+            } else {
+              pending_cmp = fcmp;
+            }
+            pending_consumer = i + static_cast<uint32_t>(fuse_cmp_dist[i]);
+            has_pending_cmp = true;
+          }
+          if (!keep_nzcv) {
+            emit_fused_addsub_clean(words[i], pc, ctx, tb);
+            if (tb.len > before_len) pending_label = false;
+            if (tb.overflow) return HEX_ERR_OOM;
+            continue;
+          }
+          if (tb.overflow) return HEX_ERR_OOM;
         }
-        emit_fused_addsub_clean(words[i], pc, ctx, tb);
-        if (tb.len > before_len) pending_label = false;
-        if (tb.overflow) return HEX_ERR_OOM;
-        continue;
       }
     }
     // Strict magic constant division recovery (32/64-bit signed/unsigned, with exact verification).
