@@ -504,3 +504,160 @@ test('structureStateMachine bails and returns null on unknown/unsafe shape (case
   const out = structureStateMachine(body, 1, { isVoid: true });
   assert.equal(out, null);
 });
+
+/* ── W2-L4: expanded control-flow compression & large-CFG performance ──── */
+
+test('structureLoops folds SSA phi-copy tail while loop into for with clean ++v step', () => {
+  const input = recsFrom([
+    '    uint32 v1;',
+    '    uint32 v2;',
+    '    uint32 v3;',
+    '    uint32 v4;',
+    '    uint32 v5;',
+    '    v3 = (uint32)n;',
+    '    v1 = 0;',
+    '    v2 = 0;',
+    '    while ((int32_t)v2 < (int32_t)v3) {',
+    '        v4 = (uint32)(v1 + v2);',
+    '        v5 = (uint32)(v2 + 1);',
+    '        v1 = v4;',
+    '        v2 = v5;',
+    '    }',
+    '    return v1;',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected phi-copy while to become for');
+  const txt = formatRecs(out);
+  assert.match(txt, /for \(v2 = 0; \(int32_t\)v2 < \(int32_t\)v3; \+\+v2\) \{/);
+  assert.doesNotMatch(txt, /v5 =/);
+});
+
+test('MUST NOT fold SSA phi-copy tail when temp variable is used after the loop', () => {
+  const input = recsFrom([
+    '    uint32 v2;',
+    '    uint32 v5;',
+    '    v2 = 0;',
+    '    while (v2 < n) {',
+    '        work(v2);',
+    '        v5 = v2 + 1;',
+    '        v2 = v5;',
+    '    }',
+    '    return v5;',
+  ]);
+  const out = structureLoops(input);
+  assert.equal(out, null);
+});
+
+test('structureLoops folds short pure if-return-else-return into return ternary', () => {
+  const input = recsFrom([
+    '    if (a < b) {',
+    '        return a;',
+    '    } else {',
+    '        return b;',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected ternary return fold');
+  assert.equal(formatRecs(out), '    return a < b ? a : b;');
+});
+
+test('structureLoops folds short pure if-return followed by return into return ternary', () => {
+  const input = recsFrom([
+    '    if (x == 0) {',
+    '        return 1;',
+    '    }',
+    '    return x;',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected ternary return fold');
+  assert.equal(formatRecs(out), '    return x == 0 ? 1 : x;');
+});
+
+test('MUST NOT fold if-return-else-return into ternary when branches contain function calls', () => {
+  const input = recsFrom([
+    '    if (a < b) {',
+    '        return foo(a);',
+    '    } else {',
+    '        return bar(b);',
+    '    }',
+  ]);
+  const out = structureLoops(input, { skipFlattenElse: true });
+  assert.equal(out, null);
+});
+
+test('structureLoops removes empty else block and inverts empty then block (NaN-safe)', () => {
+  const input = recsFrom([
+    '    double f;',
+    '    if (a == 0) {',
+    '        work(a);',
+    '    } else {',
+    '    }',
+    '    if (f < 1.0) {',
+    '    } else {',
+    '        work(f);',
+    '    }',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected empty branch cleanup');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /\belse\b/);
+  assert.match(txt, /if \(!\(f < 1\.0\)\) \{/);
+  assert.doesNotMatch(txt, /f >= 1\.0/);
+});
+
+test('structureLoops inlines goto to single-statement return label and drops unused label', () => {
+  const input = recsFrom([
+    '    if (a > 0) {',
+    '        v1 = a << 1;',
+    '        goto LABEL_1;',
+    '    }',
+    '    v1 = 0;',
+    'LABEL_1:',
+    '    return v1;',
+  ]);
+  const out = structureLoops(input);
+  assert.ok(out, 'expected return-label goto inlining');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /goto|LABEL_1/);
+  assert.match(txt, /return v1;/);
+});
+
+test('structureStateMachine handles 500-case large state machine cleanly and fast', () => {
+  const lines = [
+    '    unsigned int __hex_state = 0u;',
+    '    while (__hex_state != 0xFFFFFFFFu) {',
+    '        switch (__hex_state) {',
+  ];
+  for (let i = 0; i < 500; i++) {
+    lines.push(`        case ${i}u:`);
+    lines.push(`            v1 = v1 + ${i};`);
+    if (i === 499) {
+      lines.push('            __hex_state = 0xFFFFFFFFu;');
+      lines.push('            break;');
+    } else if (i % 4 === 0) {
+      lines.push(`            if (v1 == ${i}) {`);
+      lines.push(`                __hex_state = ${Math.min(499, i + 2)}u;`);
+      lines.push('                break;');
+      lines.push('            }');
+      lines.push(`            __hex_state = ${i + 1}u;`);
+      lines.push('            break;');
+    } else {
+      lines.push(`            __hex_state = ${i + 1}u;`);
+      lines.push('            break;');
+    }
+  }
+  lines.push('        default:');
+  lines.push('            __hex_state = 0xFFFFFFFFu;');
+  lines.push('            break;');
+  lines.push('        }');
+  lines.push('    }');
+  lines.push('    return v1;');
+  const recs = recsFrom(lines);
+  const t0 = performance.now();
+  const out = structureStateMachine(recs, 1, { isVoid: false });
+  const elapsed = performance.now() - t0;
+  assert.ok(out, 'expected large state machine to structure');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /__hex_state|switch/);
+  assert.ok(elapsed < 500, `expected fast structuring (<500ms), got ${elapsed.toFixed(1)}ms`);
+});
