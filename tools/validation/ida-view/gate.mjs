@@ -9,7 +9,7 @@
 //      cf-compile, he-eval sequentially per phase (<=4 concurrent, ulimit -c 0)
 //
 // Usage:
-//   node tools/validation/ida-view/gate.mjs --dumps <dumpdir> --base <basedir> --out <outdir> [--he <hedir>] [--meaning] [--shards 4] [--jobs 4] [--meaning-jobs 4] [--budget 2.0]
+//   node tools/validation/ida-view/gate.mjs --dumps <dumpdir> --base <basedir> --out <outdir> [--he <hedir>] [--meaning] [--summary-md [path]] [--from-json <summary.json>] [--shards 4] [--jobs 4] [--meaning-jobs 4] [--budget 2.0]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,6 +23,7 @@ const REPO_ROOT = path.resolve(__dirname, '../../..');
 
 export const DEFAULT_MEANING_CONCURRENCY = 4;
 export const DEFAULT_BASE_LABEL = '906a65d';
+export const DEFAULT_TIMING_BUDGET = 2.0;
 
 const IDA_METRIC_RULES = {
   Lines: { cmp: 'le', target: '<= IDA', passLabel: 'BEAT', failLabel: 'GAP' },
@@ -31,27 +32,54 @@ const IDA_METRIC_RULES = {
   PtrParams: { cmp: 'ge', target: '>= IDA', passLabel: 'BEAT', failLabel: 'GAP' },
 };
 
-const IDA_METRIC_KEYS = ['Lines', 'Casts', 'Strings', 'PtrParams'];
+export const IDA_METRIC_KEYS = ['Lines', 'Casts', 'Strings', 'PtrParams'];
+
+export function formatIdaGap(curVal, idaVal) {
+  if (!Number.isFinite(curVal) || !Number.isFinite(idaVal)) return 'N/A';
+  const delta = curVal - idaVal;
+  const signed = delta > 0 ? `+${delta}` : String(delta);
+  if (idaVal === 0) return signed;
+  const pct = (delta / idaVal) * 100;
+  const pctStr = pct > 0 ? `+${pct.toFixed(1)}%` : `${pct.toFixed(1)}%`;
+  return `${signed} (${pctStr})`;
+}
 
 export function evaluateIdaMetric(metricName, curVal, idaVal) {
   const rule = IDA_METRIC_RULES[metricName];
   if (!rule || !Number.isFinite(curVal) || !Number.isFinite(idaVal)) {
     return {
       metric: metricName,
+      current: curVal,
+      ida: idaVal,
+      delta: NaN,
+      gap: NaN,
+      gapPct: NaN,
+      formattedGap: 'N/A',
       pass: false,
       verdict: 'N/A',
       label: 'N/A',
+      checkmark: '❌',
       target: rule?.target || 'N/A',
       rule: rule?.cmp || 'unknown',
     };
   }
   const pass = rule.cmp === 'le' ? curVal <= idaVal : curVal >= idaVal;
+  const delta = curVal - idaVal;
+  const gap = pass ? 0 : (rule.cmp === 'le' ? curVal - idaVal : idaVal - curVal);
+  const gapPct = idaVal !== 0 ? (delta / idaVal) * 100 : null;
   const verdict = pass ? rule.passLabel : rule.failLabel;
   return {
     metric: metricName,
+    current: curVal,
+    ida: idaVal,
+    delta,
+    gap,
+    gapPct,
+    formattedGap: formatIdaGap(curVal, idaVal),
     pass,
     verdict,
     label: verdict,
+    checkmark: pass ? '✅' : '❌',
     target: rule.target,
     rule: rule.cmp,
   };
@@ -59,12 +87,14 @@ export function evaluateIdaMetric(metricName, curVal, idaVal) {
 
 export function evaluateIdaMetrics(metricsMap) {
   const perMetric = {};
+  const gaps = {};
   const failedMetrics = [];
   let passed = 0;
   for (const k of IDA_METRIC_KEYS) {
     const entry = metricsMap?.[k];
     const res = evaluateIdaMetric(k, entry ? entry.hex : NaN, entry ? entry.ida : NaN);
     perMetric[k] = res;
+    gaps[k] = res.gap;
     if (res.pass) passed++;
     else failedMetrics.push(k);
   }
@@ -72,10 +102,177 @@ export function evaluateIdaMetrics(metricsMap) {
   return {
     pass,
     verdict: pass ? 'BEAT' : 'GAP',
+    checkmark: pass ? '✅' : '❌',
     passed,
     total: IDA_METRIC_KEYS.length,
     failedMetrics,
+    gaps,
     perMetric,
+  };
+}
+
+export function evaluateMetricRegression(metricName, baseVal, curVal) {
+  const rule = IDA_METRIC_RULES[metricName];
+  if (!rule || !Number.isFinite(baseVal) || !Number.isFinite(curVal)) {
+    return {
+      metric: metricName,
+      base: baseVal,
+      current: curVal,
+      delta: NaN,
+      regressed: false,
+      missing: true,
+      pass: false,
+      checkmark: '❌',
+      rule: rule?.cmp || 'unknown',
+    };
+  }
+  const delta = curVal - baseVal;
+  const regressed = rule.cmp === 'le' ? curVal > baseVal : curVal < baseVal;
+  const pass = !regressed;
+  return {
+    metric: metricName,
+    base: baseVal,
+    current: curVal,
+    delta,
+    regressed,
+    missing: false,
+    pass,
+    checkmark: pass ? '✅' : '❌',
+    rule: rule.cmp,
+  };
+}
+
+export function evaluateMetricRegressions(baseMetrics, curMetrics) {
+  const perMetric = {};
+  const regressedMetrics = [];
+  const missingMetrics = [];
+  for (const k of IDA_METRIC_KEYS) {
+    const b = baseMetrics?.[k];
+    const c = curMetrics?.[k];
+    const res = evaluateMetricRegression(k, b ? b.hex : NaN, c ? c.hex : NaN);
+    perMetric[k] = res;
+    if (res.regressed) regressedMetrics.push(k);
+    if (res.missing) missingMetrics.push(k);
+  }
+  const pass = regressedMetrics.length === 0 && missingMetrics.length === 0;
+  return {
+    pass,
+    regressed: regressedMetrics.length > 0,
+    checkmark: pass ? '✅' : '❌',
+    regressedMetrics,
+    missingMetrics,
+    perMetric,
+  };
+}
+
+export function evaluateAllMetricRegressions(metricsResults) {
+  const list = Array.isArray(metricsResults) ? metricsResults : [];
+  const regressions = [];
+  const missing = [];
+  const perOpt = [];
+  for (const item of list) {
+    const check = evaluateMetricRegressions(item.base?.metrics, item.current?.metrics);
+    perOpt.push({ opt: item.opt, ...check });
+    for (const metric of check.regressedMetrics) {
+      const m = check.perMetric[metric];
+      regressions.push({ opt: item.opt, metric, base: m.base, current: m.current, delta: m.delta });
+    }
+    for (const metric of check.missingMetrics) {
+      missing.push({ opt: item.opt, metric });
+    }
+  }
+  const pass = regressions.length === 0 && missing.length === 0;
+  return {
+    pass,
+    regressed: regressions.length > 0,
+    checkmark: pass ? '✅' : '❌',
+    regressions,
+    missing,
+    perOpt,
+  };
+}
+
+export function evaluateTimingBudgetCheck(timingReport, budget = DEFAULT_TIMING_BUDGET) {
+  const limit = Number.isFinite(budget) && budget > 0 ? budget : DEFAULT_TIMING_BUDGET;
+  if (!timingReport || !Array.isArray(timingReport.results) || timingReport.results.length === 0) {
+    return {
+      pass: false,
+      budget: limit,
+      checkmark: '❌',
+      failures: ['missing timing report'],
+      perOpt: [],
+    };
+  }
+  const failures = [];
+  const perOpt = [];
+  for (const r of timingReport.results) {
+    const meanRatio = r.evaluation?.ratios?.mean;
+    const p95Ratio = r.evaluation?.ratios?.p95;
+    const meanPass = Number.isFinite(meanRatio) && meanRatio <= limit;
+    const p95Pass = Number.isFinite(p95Ratio) && p95Ratio <= limit;
+    const evalPass = r.evaluation?.pass !== false;
+    const optFailures = [];
+    if (!meanPass) {
+      optFailures.push(
+        `${r.opt} mean ratio ${Number.isFinite(meanRatio) ? `${meanRatio.toFixed(2)}x` : 'N/A'} > ${limit.toFixed(2)}x`,
+      );
+    }
+    if (!p95Pass) {
+      optFailures.push(
+        `${r.opt} p95 ratio ${Number.isFinite(p95Ratio) ? `${p95Ratio.toFixed(2)}x` : 'N/A'} > ${limit.toFixed(2)}x`,
+      );
+    }
+    if (optFailures.length === 0 && !evalPass) {
+      optFailures.push(`${r.opt} ${r.evaluation?.reason || 'exceeded timing budget'}`);
+    }
+    const pass = optFailures.length === 0;
+    failures.push(...optFailures);
+    perOpt.push({
+      opt: r.opt,
+      functions: r.current?.count ?? 0,
+      meanRatio,
+      p95Ratio,
+      pass,
+      checkmark: pass ? '✅' : '❌',
+      failures: optFailures,
+    });
+  }
+  if (timingReport.pass === false && failures.length === 0) {
+    failures.push('timing report marked failed');
+  }
+  const pass = failures.length === 0;
+  return {
+    pass,
+    budget: limit,
+    checkmark: pass ? '✅' : '❌',
+    failures,
+    perOpt,
+  };
+}
+
+export function evaluateGateRegressions({ metrics = [], timing = null, budget = DEFAULT_TIMING_BUDGET } = {}) {
+  const metricCheck = Array.isArray(metrics) && metrics.length > 0
+    ? evaluateAllMetricRegressions(metrics)
+    : { pass: true, regressed: false, checkmark: '✅', regressions: [], missing: [], perOpt: [] };
+  const timingCheck = timing ? evaluateTimingBudgetCheck(timing, budget) : null;
+  const failures = [];
+  for (const reg of metricCheck.regressions) {
+    const sign = reg.delta > 0 ? `+${reg.delta}` : String(reg.delta);
+    failures.push(`${reg.opt} ${reg.metric} regressed (${reg.base} -> ${reg.current}, ${sign})`);
+  }
+  for (const miss of metricCheck.missing) {
+    failures.push(`${miss.opt} ${miss.metric} missing`);
+  }
+  if (timingCheck && !timingCheck.pass) {
+    failures.push(...timingCheck.failures);
+  }
+  const pass = failures.length === 0;
+  return {
+    pass,
+    checkmark: pass ? '✅' : '❌',
+    metrics: metricCheck,
+    timing: timingCheck,
+    failures,
   };
 }
 
@@ -452,6 +649,16 @@ export function formatMetricsComparisonTable(metricsResults, options = {}) {
     lines.push(
       `**IDA Achievement Summary**: ${optSummaries.join(' | ')} | Total **${totalPassed}/${totalMetrics} BEAT**`,
     );
+    lines.push('');
+    lines.push('**Exact IDA Gaps**:');
+    for (const item of metricsResults) {
+      const idaSummary = evaluateIdaMetrics(item.current?.metrics);
+      const metricParts = IDA_METRIC_KEYS.map((k) => {
+        const m = idaSummary.perMetric[k];
+        return `${k} ${m.formattedGap} ${m.checkmark}`;
+      });
+      lines.push(`- **${item.opt}**: ${metricParts.join(' | ')}`);
+    }
   }
 
   const missingNotes = metricsResults
@@ -533,6 +740,124 @@ export function formatGateMarkdown(summary) {
   return lines.join('\n');
 }
 
+function statusCheckmark(status) {
+  if (status === 'PASS') return '✅';
+  if (status === 'FAIL') return '❌';
+  if (status === 'SKIP') return '⏭️';
+  return '•';
+}
+
+export function formatSummaryMarkdown(summary, options = {}) {
+  const baseLabel = options.baseLabel || summary.baseLabel || DEFAULT_BASE_LABEL;
+  const budget = Number.isFinite(options.budget)
+    ? options.budget
+    : Number.isFinite(summary.timing?.budget)
+      ? summary.timing.budget
+      : DEFAULT_TIMING_BUDGET;
+  const metricsList = Array.isArray(summary.metrics) ? summary.metrics : [];
+  const regressionAudit = evaluateGateRegressions({
+    metrics: metricsList,
+    timing: summary.timing || null,
+    budget,
+  });
+  const overallPass = (summary.overall ? Boolean(summary.overall.pass) : true) && regressionAudit.pass;
+  const lines = [];
+  lines.push(`## IDA-View Validation Summary: ${overallPass ? '✅ **PASS**' : '❌ **FAIL**'}`);
+  lines.push('');
+
+  if (metricsList.length > 0) {
+    lines.push(`### Base (\`${baseLabel}\`) vs Current vs IDA Pro 9.1`);
+    lines.push('');
+    lines.push(`| Opt | Fns | Metric | Target | Base (\`${baseLabel}\`) | Current | vs Base | IDA Pro 9.1 | IDA Gap | Status |`);
+    lines.push('| --- | ---: | --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |');
+
+    const optGapLines = [];
+    let totalBeat = 0;
+    let totalCount = 0;
+
+    for (const item of metricsList) {
+      const idaSummary = evaluateIdaMetrics(item.current?.metrics);
+      const regSummary = evaluateMetricRegressions(item.base?.metrics, item.current?.metrics);
+      totalBeat += idaSummary.passed;
+      totalCount += idaSummary.total;
+
+      for (let i = 0; i < IDA_METRIC_KEYS.length; i++) {
+        const k = IDA_METRIC_KEYS[i];
+        const b = item.base?.metrics?.[k];
+        const c = item.current?.metrics?.[k];
+        const baseVal = b ? b.hex : NaN;
+        const curVal = c ? c.hex : NaN;
+        const idaVal = c ? c.ida : b ? b.ida : NaN;
+        const idaCheck = idaSummary.perMetric[k];
+        const regCheck = regSummary.perMetric[k];
+        const vsBaseStr = fmtDeltaWithPct(curVal, baseVal);
+        const vsBaseCell = regCheck.regressed ? `${vsBaseStr} ❌` : vsBaseStr;
+        const statusCell = regCheck.regressed
+          ? `${idaCheck.checkmark} ${idaCheck.verdict} (❌ REGRESS)`
+          : `${idaCheck.checkmark} ${idaCheck.verdict}`;
+        lines.push(
+          `| ${i === 0 ? `**${item.opt}**` : ''} | ${i === 0 ? String(item.current?.functions ?? 0) : ''} | ${k} | ${idaCheck.target} | ${Number.isFinite(baseVal) ? baseVal : 'N/A'} | ${Number.isFinite(curVal) ? curVal : 'N/A'} | ${vsBaseCell} | ${Number.isFinite(idaVal) ? idaVal : 'N/A'} | ${idaCheck.formattedGap} | ${statusCell} |`,
+        );
+      }
+
+      const metricGapParts = IDA_METRIC_KEYS.map((k) => {
+        const m = idaSummary.perMetric[k];
+        return `${k}: ${m.formattedGap} ${m.checkmark}`;
+      });
+      optGapLines.push(
+        `- **${item.opt}** (${idaSummary.passed}/${idaSummary.total} ${idaSummary.verdict} ${idaSummary.checkmark}): ${metricGapParts.join(' | ')}`,
+      );
+    }
+
+    lines.push('');
+    lines.push(`**Exact IDA Gap Summary** (Total ${totalBeat}/${totalCount} BEAT):`);
+    lines.push(...optGapLines);
+
+    if (regressionAudit.metrics.regressed) {
+      const regText = regressionAudit.metrics.regressions
+        .map((r) => `${r.opt} ${r.metric} (${r.base} -> ${r.current}, ${fmtSigned(r.delta)})`)
+        .join('; ');
+      lines.push(`- **Metric Regressions vs Base**: ❌ ${regText}`);
+    } else if (regressionAudit.metrics.missing.length > 0) {
+      const missText = regressionAudit.metrics.missing.map((m) => `${m.opt} ${m.metric}`).join(', ');
+      lines.push(`- **Metric Regressions vs Base**: ❌ missing metrics (${missText})`);
+    } else {
+      lines.push('- **Metric Regressions vs Base**: ✅ None');
+    }
+  } else {
+    lines.push('_No metrics data available._');
+  }
+
+  lines.push('');
+  lines.push(`### Timing Budget (<= ${budget.toFixed(2)}x)`);
+  lines.push('');
+  if (summary.timing && regressionAudit.timing) {
+    lines.push('| Opt | Functions | Mean Ratio | P95 Ratio | Budget | Status |');
+    lines.push('| --- | ---: | ---: | ---: | :---: | :---: |');
+    for (const row of regressionAudit.timing.perOpt) {
+      const meanStr = Number.isFinite(row.meanRatio) ? `${row.meanRatio.toFixed(2)}x` : 'N/A';
+      const p95Str = Number.isFinite(row.p95Ratio) ? `${row.p95Ratio.toFixed(2)}x` : 'N/A';
+      lines.push(
+        `| **${row.opt}** | ${row.functions} | ${meanStr} | ${p95Str} | <= ${budget.toFixed(2)}x | ${row.checkmark} ${row.pass ? 'PASS' : 'FAIL'} |`,
+      );
+    }
+    if (!regressionAudit.timing.pass && regressionAudit.timing.failures.length > 0) {
+      lines.push('');
+      lines.push(`- **Timing Budget Violations**: ❌ ${regressionAudit.timing.failures.join('; ')}`);
+    }
+  } else {
+    lines.push(`- Timing check: ⏭️ SKIP (budget <= ${budget.toFixed(2)}x)`);
+  }
+
+  if (Array.isArray(summary.checks) && summary.checks.length > 0) {
+    lines.push('');
+    const checkBadges = summary.checks.map((c) => `${statusCheckmark(c.status)} ${c.name}`).join(' | ');
+    lines.push(`**Gate Checks**: ${checkBadges}`);
+  }
+
+  return lines.join('\n');
+}
+
 export function parseGateArgs(argv) {
   const args = {
     dumpsDir: process.env.DUMPS || '',
@@ -541,13 +866,16 @@ export function parseGateArgs(argv) {
     heDir: process.env.HE_DIR || '',
     outDir: process.env.GATE_OUT || path.join(REPO_ROOT, '.ida-gate-out'),
     opts: ['O2', 'O0'],
-    budget: 2.0,
+    budget: DEFAULT_TIMING_BUDGET,
     shards: 4,
     jobs: 4,
     meaningJobs: DEFAULT_MEANING_CONCURRENCY,
     filter: '',
     maxFiles: 0,
     meaning: false,
+    summaryMd: false,
+    summaryMdOut: '',
+    fromJson: '',
     jsonOut: '',
     skipLint: false,
     skipTests: false,
@@ -574,7 +902,13 @@ export function parseGateArgs(argv) {
     } else if (a === '--filter' && i + 1 < argv.length) args.filter = argv[++i];
     else if (a === '--max-files' && i + 1 < argv.length) args.maxFiles = Math.max(0, Number(argv[++i]));
     else if (a === '--json' && i + 1 < argv.length) args.jsonOut = argv[++i];
-    else if (a === '--meaning') args.meaning = true;
+    else if (a === '--from-json' && i + 1 < argv.length) args.fromJson = argv[++i];
+    else if (a === '--summary-md') {
+      args.summaryMd = true;
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+        args.summaryMdOut = argv[++i];
+      }
+    } else if (a === '--meaning') args.meaning = true;
     else if (a === '--skip-lint') args.skipLint = true;
     else if (a === '--skip-tests') args.skipTests = true;
     else if (a === '--skip-metrics') args.skipMetrics = true;
@@ -878,6 +1212,40 @@ async function runMeaningChecks(args, dumpsDir, outDir) {
 
 async function main() {
   const args = parseGateArgs(process.argv.slice(2));
+
+  if (args.fromJson) {
+    const raw = fs.readFileSync(path.resolve(args.fromJson), 'utf8');
+    const loaded = JSON.parse(raw);
+    const budget = Number.isFinite(args.budget) && args.budget > 0
+      ? args.budget
+      : Number.isFinite(loaded.timing?.budget)
+        ? loaded.timing.budget
+        : DEFAULT_TIMING_BUDGET;
+    const regressionAudit = evaluateGateRegressions({
+      metrics: loaded.metrics || [],
+      timing: loaded.timing || null,
+      budget,
+    });
+    const overallPass = (loaded.overall ? Boolean(loaded.overall.pass) : true) && regressionAudit.pass;
+    const summary = {
+      ...loaded,
+      baseLabel: args.baseLabel || loaded.baseLabel || DEFAULT_BASE_LABEL,
+      overall: {
+        ...(loaded.overall || { passed: 0, failed: 0, skipped: 0 }),
+        pass: overallPass,
+      },
+    };
+    const outText = args.summaryMd
+      ? formatSummaryMarkdown(summary, { baseLabel: summary.baseLabel, budget })
+      : formatGateMarkdown(summary);
+    if (args.summaryMdOut) {
+      fs.mkdirSync(path.dirname(path.resolve(args.summaryMdOut)), { recursive: true });
+      fs.writeFileSync(args.summaryMdOut, outText + '\n');
+    }
+    process.stdout.write(outText + '\n');
+    process.exit(overallPass ? 0 : 1);
+  }
+
   const outDir = path.resolve(args.outDir);
   const baseLabel = resolveBaseLabel(path.resolve(args.baseDir), args.baseLabel);
   fs.mkdirSync(outDir, { recursive: true });
@@ -955,10 +1323,20 @@ async function main() {
       const parsedBase = parseMetricsOutput(mBase.stdout);
       const parsedCur = parseMetricsOutput(mCur.stdout);
       const idaCheck = evaluateIdaMetrics(parsedCur.metrics);
-      const ok = rBase.status === 0 && rCur.status === 0 && mBase.status === 0 && mCur.status === 0 && parsedCur.functions > 0;
+      const regressionCheck = evaluateMetricRegressions(parsedBase.metrics, parsedCur.metrics);
+      const ok =
+        rBase.status === 0 &&
+        rCur.status === 0 &&
+        mBase.status === 0 &&
+        mCur.status === 0 &&
+        parsedCur.functions > 0 &&
+        regressionCheck.pass;
       if (!ok) metricsOk = false;
-      metricsResults.push({ opt, base: parsedBase, current: parsedCur, idaCheck, ok });
-      parts.push(`${opt}: ${parsedCur.functions} fns (IDA ${idaCheck.passed}/${idaCheck.total} ${idaCheck.verdict})`);
+      metricsResults.push({ opt, base: parsedBase, current: parsedCur, idaCheck, regressionCheck, ok });
+      const regressNote = regressionCheck.regressedMetrics.length > 0
+        ? `; REGRESS: ${regressionCheck.regressedMetrics.map((m) => `${m}(${fmtSigned(regressionCheck.perMetric[m].delta)})`).join(', ')}`
+        : '';
+      parts.push(`${opt}: ${parsedCur.functions} fns (IDA ${idaCheck.passed}/${idaCheck.total} ${idaCheck.verdict}${regressNote})`);
     }
     checks.push({
       name: `metrics.py (${args.opts.join(' & ')})`,
@@ -993,14 +1371,15 @@ async function main() {
     } catch {
       timingReport = null;
     }
+    const timingBudgetCheck = timingReport ? evaluateTimingBudgetCheck(timingReport, args.budget) : null;
     const detail = timingReport
       ? timingReport.results
         .map((r) => `${r.opt}: mean ${r.evaluation.ratios.mean.toFixed(2)}x, p95 ${r.evaluation.ratios.p95.toFixed(2)}x`)
         .join('; ')
       : `exit=${tRes.status} (${(tRes.stderr || '').trim().split('\n').pop() || 'parse error'})`;
     checks.push({
-      name: `timing.mjs (<=${args.budget.toFixed(1)}x budget)`,
-      status: tRes.status === 0 && timingReport?.pass ? 'PASS' : 'FAIL',
+      name: `timing.mjs (<=${args.budget.toFixed(2)}x budget)`,
+      status: tRes.status === 0 && Boolean(timingBudgetCheck?.pass) ? 'PASS' : 'FAIL',
       detail,
     });
   }
@@ -1034,7 +1413,13 @@ async function main() {
   };
 
   const md = formatGateMarkdown(summary);
+  const summaryMd = formatSummaryMarkdown(summary, { baseLabel, budget: args.budget });
   fs.writeFileSync(path.join(outDir, 'gate-report.md'), md + '\n');
+  fs.writeFileSync(path.join(outDir, 'gate-summary.md'), summaryMd + '\n');
+  if (args.summaryMdOut) {
+    fs.mkdirSync(path.dirname(path.resolve(args.summaryMdOut)), { recursive: true });
+    fs.writeFileSync(args.summaryMdOut, summaryMd + '\n');
+  }
   if (args.jsonOut) {
     fs.mkdirSync(path.dirname(path.resolve(args.jsonOut)), { recursive: true });
     fs.writeFileSync(args.jsonOut, JSON.stringify(summary, null, 2));
@@ -1042,7 +1427,7 @@ async function main() {
     fs.writeFileSync(path.join(outDir, 'gate-summary.json'), JSON.stringify(summary, null, 2));
   }
 
-  process.stdout.write(md + '\n');
+  process.stdout.write((args.summaryMd ? summaryMd : md) + '\n');
   process.exit(overall.pass ? 0 : 1);
 }
 

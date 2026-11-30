@@ -21,8 +21,16 @@ import {
 import {
   DEFAULT_BASE_LABEL,
   DEFAULT_MEANING_CONCURRENCY,
+  DEFAULT_TIMING_BUDGET,
+  IDA_METRIC_KEYS,
+  formatIdaGap,
   evaluateIdaMetric,
   evaluateIdaMetrics,
+  evaluateMetricRegression,
+  evaluateMetricRegressions,
+  evaluateAllMetricRegressions,
+  evaluateTimingBudgetCheck,
+  evaluateGateRegressions,
   wrapWithNoCoreDump,
   runShardsBounded,
   parseMetricsOutput,
@@ -35,6 +43,7 @@ import {
   formatMetricsComparisonTable,
   evaluateOverallGate,
   formatGateMarkdown,
+  formatSummaryMarkdown,
   parseGateArgs,
 } from '../../tools/validation/ida-view/gate.mjs';
 
@@ -551,5 +560,292 @@ test('timing CLI: end-to-end measurement with --filter _O2_ measures only O2, wa
     assert.equal(parsedFail.pass, false);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('gate: exact IDA gap calculation and checkmarks for Lines, Casts, Strings, PtrParams', () => {
+  assert.deepEqual(IDA_METRIC_KEYS, ['Lines', 'Casts', 'Strings', 'PtrParams']);
+  assert.equal(DEFAULT_TIMING_BUDGET, 2.0);
+  assert.equal(formatIdaGap(190, 180), '+10 (+5.6%)');
+  assert.equal(formatIdaGap(170, 180), '-10 (-5.6%)');
+  assert.equal(formatIdaGap(180, 180), '0 (0.0%)');
+  assert.equal(formatIdaGap(5, 0), '+5');
+  assert.equal(formatIdaGap(NaN, 10), 'N/A');
+
+  const linesGap = evaluateIdaMetric('Lines', 190, 180);
+  assert.equal(linesGap.pass, false);
+  assert.equal(linesGap.delta, 10);
+  assert.equal(linesGap.gap, 10);
+  assert.equal(linesGap.formattedGap, '+10 (+5.6%)');
+  assert.equal(linesGap.checkmark, '❌');
+
+  const linesBeat = evaluateIdaMetric('Lines', 175, 180);
+  assert.equal(linesBeat.pass, true);
+  assert.equal(linesBeat.delta, -5);
+  assert.equal(linesBeat.gap, 0);
+  assert.equal(linesBeat.checkmark, '✅');
+
+  const stringsGap = evaluateIdaMetric('Strings', 4, 5);
+  assert.equal(stringsGap.pass, false);
+  assert.equal(stringsGap.delta, -1);
+  assert.equal(stringsGap.gap, 1);
+  assert.equal(stringsGap.formattedGap, '-1 (-20.0%)');
+  assert.equal(stringsGap.checkmark, '❌');
+
+  const ptrBeat = evaluateIdaMetric('PtrParams', 7, 5);
+  assert.equal(ptrBeat.pass, true);
+  assert.equal(ptrBeat.delta, 2);
+  assert.equal(ptrBeat.gap, 0);
+  assert.equal(ptrBeat.formattedGap, '+2 (+40.0%)');
+  assert.equal(ptrBeat.checkmark, '✅');
+
+  const combined = evaluateIdaMetrics({
+    Lines: { hex: 190, ida: 180 },
+    Casts: { hex: 14, ida: 10 },
+    Strings: { hex: 4, ida: 5 },
+    PtrParams: { hex: 5, ida: 5 },
+  });
+  assert.equal(combined.pass, false);
+  assert.equal(combined.checkmark, '❌');
+  assert.deepEqual(combined.gaps, { Lines: 10, Casts: 4, Strings: 1, PtrParams: 0 });
+});
+
+test('gate: regression checks flag any regression in Lines, Casts, Strings, PtrParams, or timing > 2.00x', () => {
+  const baseMetrics = {
+    Lines: { hex: 1000, ida: 950 },
+    Casts: { hex: 100, ida: 80 },
+    Strings: { hex: 50, ida: 50 },
+    PtrParams: { hex: 40, ida: 40 },
+  };
+
+  // Identical to base passes
+  const same = evaluateMetricRegressions(baseMetrics, baseMetrics);
+  assert.equal(same.pass, true);
+  assert.equal(same.regressed, false);
+  assert.equal(same.checkmark, '✅');
+  assert.deepEqual(same.regressedMetrics, []);
+
+  // Improvement passes
+  const improved = evaluateMetricRegressions(baseMetrics, {
+    Lines: { hex: 940, ida: 950 },
+    Casts: { hex: 75, ida: 80 },
+    Strings: { hex: 52, ida: 50 },
+    PtrParams: { hex: 43, ida: 40 },
+  });
+  assert.equal(improved.pass, true);
+  assert.equal(improved.regressed, false);
+
+  // Individual regressions for each of the 4 metrics must be flagged
+  assert.equal(evaluateMetricRegression('Lines', 1000, 1001).regressed, true);
+  assert.equal(evaluateMetricRegression('Lines', 1000, 1001).checkmark, '❌');
+  assert.equal(evaluateMetricRegression('Casts', 100, 101).regressed, true);
+  assert.equal(evaluateMetricRegression('Strings', 50, 49).regressed, true);
+  assert.equal(evaluateMetricRegression('PtrParams', 40, 39).regressed, true);
+
+  for (const [metric, badVal] of [
+    ['Lines', 1005],
+    ['Casts', 102],
+    ['Strings', 49],
+    ['PtrParams', 38],
+  ]) {
+    const curMetrics = { ...baseMetrics, [metric]: { ...baseMetrics[metric], hex: badVal } };
+    const check = evaluateMetricRegressions(baseMetrics, curMetrics);
+    assert.equal(check.pass, false, `${metric} regression must fail`);
+    assert.equal(check.regressed, true, `${metric} regression must set regressed=true`);
+    assert.deepEqual(check.regressedMetrics, [metric]);
+
+    const allCheck = evaluateAllMetricRegressions([
+      { opt: 'O2', base: { functions: 10, metrics: baseMetrics }, current: { functions: 10, metrics: curMetrics } },
+    ]);
+    assert.equal(allCheck.pass, false, `evaluateAllMetricRegressions must fail on ${metric}`);
+    assert.equal(allCheck.regressions[0].metric, metric);
+
+    const gateAudit = evaluateGateRegressions({
+      metrics: [{ opt: 'O2', base: { functions: 10, metrics: baseMetrics }, current: { functions: 10, metrics: curMetrics } }],
+      timing: null,
+    });
+    assert.equal(gateAudit.pass, false, `evaluateGateRegressions must fail on ${metric} regression`);
+    assert.ok(gateAudit.failures.some((f) => f.includes(`O2 ${metric} regressed`)));
+  }
+
+  // Timing budget checks (<= 2.00x passes, > 2.00x fails)
+  const mkTiming = (o2Mean, o2P95, o0Mean = 1.1, o0P95 = 1.2) => ({
+    pass: o2Mean <= 2.0 && o2P95 <= 2.0 && o0Mean <= 2.0 && o0P95 <= 2.0,
+    budget: 2.0,
+    results: [
+      {
+        opt: 'O2',
+        current: { count: 20 },
+        evaluation: { pass: o2Mean <= 2.0 && o2P95 <= 2.0, ratios: { mean: o2Mean, p95: o2P95 } },
+      },
+      {
+        opt: 'O0',
+        current: { count: 20 },
+        evaluation: { pass: o0Mean <= 2.0 && o0P95 <= 2.0, ratios: { mean: o0Mean, p95: o0P95 } },
+      },
+    ],
+  });
+
+  const boundaryOk = evaluateTimingBudgetCheck(mkTiming(2.0, 2.0, 1.99, 2.0), 2.0);
+  assert.equal(boundaryOk.pass, true);
+  assert.equal(boundaryOk.checkmark, '✅');
+
+  const meanFail = evaluateTimingBudgetCheck(mkTiming(2.01, 1.5), 2.0);
+  assert.equal(meanFail.pass, false);
+  assert.equal(meanFail.checkmark, '❌');
+  assert.match(meanFail.failures[0], /O2 mean ratio 2\.01x > 2\.00x/);
+
+  const p95Fail = evaluateTimingBudgetCheck(mkTiming(1.2, 1.3, 1.4, 2.15), 2.0);
+  assert.equal(p95Fail.pass, false);
+  assert.match(p95Fail.failures[0], /O0 p95 ratio 2\.15x > 2\.00x/);
+
+  // Even if timingReport.pass were optimistically true, evaluateTimingBudgetCheck enforces > 2.00x
+  const staleTiming = mkTiming(2.25, 1.1);
+  staleTiming.pass = true;
+  staleTiming.results[0].evaluation.pass = true;
+  const gateTimingFail = evaluateGateRegressions({ metrics: [], timing: staleTiming, budget: 2.0 });
+  assert.equal(gateTimingFail.pass, false);
+  assert.match(gateTimingFail.failures[0], /O2 mean ratio 2\.25x > 2\.00x/);
+});
+
+test('gate: --summary-md arg parsing and formatSummaryMarkdown render Base vs Current vs IDA Pro 9.1 for O2 & O0', () => {
+  const argsFlagOnly = parseGateArgs(['--dumps', '/d', '--summary-md', '--skip-lint']);
+  assert.equal(argsFlagOnly.summaryMd, true);
+  assert.equal(argsFlagOnly.summaryMdOut, '');
+  assert.equal(argsFlagOnly.skipLint, true);
+
+  const argsWithOut = parseGateArgs(['--from-json', '/tmp/s.json', '--summary-md', '/tmp/out.md']);
+  assert.equal(argsWithOut.fromJson, '/tmp/s.json');
+  assert.equal(argsWithOut.summaryMd, true);
+  assert.equal(argsWithOut.summaryMdOut, '/tmp/out.md');
+
+  const summary = {
+    overall: { pass: true, passed: 4, failed: 0, skipped: 1 },
+    baseLabel: '2436cd8',
+    checks: [
+      { name: 'npm run lint', status: 'PASS', detail: 'ok' },
+      { name: 'metrics.py (O2 & O0)', status: 'PASS', detail: 'ok' },
+      { name: 'timing.mjs (<=2.00x budget)', status: 'PASS', detail: 'ok' },
+    ],
+    metrics: [
+      {
+        opt: 'O2',
+        base: {
+          functions: 50,
+          missing: [],
+          metrics: { Lines: { hex: 200, ida: 180 }, Casts: { hex: 20, ida: 10 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 4, ida: 5 } },
+        },
+        current: {
+          functions: 50,
+          missing: [],
+          metrics: { Lines: { hex: 190, ida: 180 }, Casts: { hex: 15, ida: 10 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 5, ida: 5 } },
+        },
+      },
+      {
+        opt: 'O0',
+        base: {
+          functions: 50,
+          missing: [],
+          metrics: { Lines: { hex: 220, ida: 200 }, Casts: { hex: 15, ida: 10 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 5, ida: 5 } },
+        },
+        current: {
+          functions: 50,
+          missing: [],
+          metrics: { Lines: { hex: 195, ida: 200 }, Casts: { hex: 9, ida: 10 }, Strings: { hex: 6, ida: 5 }, PtrParams: { hex: 5, ida: 5 } },
+        },
+      },
+    ],
+    timing: {
+      pass: true,
+      budget: 2.0,
+      results: [
+        { opt: 'O2', current: { count: 50 }, evaluation: { pass: true, ratios: { mean: 1.25, p95: 1.4 } } },
+        { opt: 'O0', current: { count: 50 }, evaluation: { pass: true, ratios: { mean: 1.1, p95: 1.35 } } },
+      ],
+    },
+  };
+
+  const md = formatSummaryMarkdown(summary);
+  assert.match(md, /## IDA-View Validation Summary: ✅ \*\*PASS\*\*/);
+  assert.match(md, /### Base \(`2436cd8`\) vs Current vs IDA Pro 9\.1/);
+  assert.match(md, /\| Opt \| Fns \| Metric \| Target \| Base \(`2436cd8`\) \| Current \| vs Base \| IDA Pro 9\.1 \| IDA Gap \| Status \|/);
+  assert.match(md, /\| \*\*O2\*\* \| 50 \| Lines \| <= IDA \| 200 \| 190 \| -10 \(-5\.0%\) \| 180 \| \+10 \(\+5\.6%\) \| ❌ GAP \|/);
+  assert.match(md, /\| \*\*O0\*\* \| 50 \| Lines \| <= IDA \| 220 \| 195 \| -25 \(-11\.4%\) \| 200 \| -5 \(-2\.5%\) \| ✅ BEAT \|/);
+  assert.match(md, /\*\*Exact IDA Gap Summary\*\* \(Total 6\/8 BEAT\):/);
+  assert.match(md, /- \*\*Metric Regressions vs Base\*\*: ✅ None/);
+  assert.match(md, /### Timing Budget \(<= 2\.00x\)/);
+  assert.match(md, /\| \*\*O2\*\* \| 50 \| 1\.25x \| 1\.40x \| <= 2\.00x \| ✅ PASS \|/);
+  assert.match(md, /\| \*\*O0\*\* \| 50 \| 1\.10x \| 1\.35x \| <= 2\.00x \| ✅ PASS \|/);
+
+  // Also confirm formatMetricsComparisonTable includes Exact IDA Gaps
+  const fullTable = formatMetricsComparisonTable(summary.metrics, { baseLabel: '2436cd8' });
+  assert.match(fullTable, /\*\*Exact IDA Gaps\*\*:/);
+  assert.match(fullTable, /- \*\*O2\*\*: Lines \+10 \(\+5\.6%\) ❌ \| Casts \+5 \(\+50\.0%\) ❌ \| Strings 0 \(0\.0%\) ✅ \| PtrParams 0 \(0\.0%\) ✅/);
+});
+
+test('gate CLI: --from-json --summary-md exits 0 on pass and exits 1 on metric or timing regression', () => {
+  const tmpDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-gate-summary-test-'));
+  try {
+    const script = path.join(REPO_ROOT, 'tools/validation/ida-view/gate.mjs');
+    const makeSummary = (overrides = {}) => ({
+      overall: { pass: true, passed: 2, failed: 0, skipped: 0 },
+      baseLabel: '2436cd8',
+      checks: [
+        { name: 'metrics.py (O2 & O0)', status: 'PASS', detail: 'ok' },
+        { name: 'timing.mjs (<=2.00x budget)', status: 'PASS', detail: 'ok' },
+      ],
+      metrics: [
+        {
+          opt: 'O2',
+          base: { functions: 10, metrics: { Lines: { hex: 100, ida: 95 }, Casts: { hex: 10, ida: 8 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 4, ida: 4 } } },
+          current: { functions: 10, metrics: { Lines: { hex: 95, ida: 95 }, Casts: { hex: 8, ida: 8 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 4, ida: 4 } } },
+        },
+        {
+          opt: 'O0',
+          base: { functions: 10, metrics: { Lines: { hex: 120, ida: 110 }, Casts: { hex: 12, ida: 10 }, Strings: { hex: 6, ida: 6 }, PtrParams: { hex: 5, ida: 5 } } },
+          current: { functions: 10, metrics: { Lines: { hex: 110, ida: 110 }, Casts: { hex: 10, ida: 10 }, Strings: { hex: 6, ida: 6 }, PtrParams: { hex: 5, ida: 5 } } },
+        },
+      ],
+      timing: {
+        pass: true,
+        budget: 2.0,
+        results: [
+          { opt: 'O2', current: { count: 10 }, evaluation: { pass: true, ratios: { mean: 1.15, p95: 1.3 } } },
+          { opt: 'O0', current: { count: 10 }, evaluation: { pass: true, ratios: { mean: 1.05, p95: 1.2 } } },
+        ],
+      },
+      ...overrides,
+    });
+
+    // 1. Passing summary
+    const passJson = path.join(tmpDir, 'pass.json');
+    const passMdOut = path.join(tmpDir, 'pass-summary.md');
+    fs.writeFileSync(passJson, JSON.stringify(makeSummary()));
+    const passRun = spawnSync(process.execPath, [script, '--from-json', passJson, '--summary-md', passMdOut], { encoding: 'utf8' });
+    assert.equal(passRun.status, 0, `expected exit 0, got ${passRun.status}: ${passRun.stderr}`);
+    assert.match(passRun.stdout, /## IDA-View Validation Summary: ✅ \*\*PASS\*\*/);
+    assert.match(passRun.stdout, /### Base \(`2436cd8`\) vs Current vs IDA Pro 9\.1/);
+    assert.equal(fs.readFileSync(passMdOut, 'utf8').trim(), passRun.stdout.trim());
+
+    // 2. Regression in each metric (Lines, Casts, Strings, PtrParams) and timing > 2.00x exits 1
+    const cases = [
+      { name: 'Lines', mutate: (s) => { s.metrics[0].current.metrics.Lines.hex = 105; }, expected: /O2 Lines \(100 -> 105, \+5\)/ },
+      { name: 'Casts', mutate: (s) => { s.metrics[0].current.metrics.Casts.hex = 11; }, expected: /O2 Casts \(10 -> 11, \+1\)/ },
+      { name: 'Strings', mutate: (s) => { s.metrics[1].current.metrics.Strings.hex = 5; }, expected: /O0 Strings \(6 -> 5, -1\)/ },
+      { name: 'PtrParams', mutate: (s) => { s.metrics[1].current.metrics.PtrParams.hex = 4; }, expected: /O0 PtrParams \(5 -> 4, -1\)/ },
+      { name: 'Timing', mutate: (s) => { s.timing.results[0].evaluation.ratios.p95 = 2.15; }, expected: /O2 p95 ratio 2\.15x > 2\.00x/ },
+    ];
+    for (const c of cases) {
+      const s = makeSummary();
+      c.mutate(s);
+      const p = path.join(tmpDir, `fail-${c.name}.json`);
+      fs.writeFileSync(p, JSON.stringify(s));
+      const r = spawnSync(process.execPath, [script, '--from-json', p, '--summary-md'], { encoding: 'utf8' });
+      assert.equal(r.status, 1, `${c.name} regression must exit 1`);
+      assert.match(r.stdout, /## IDA-View Validation Summary: ❌ \*\*FAIL\*\*/);
+      assert.match(r.stdout, c.expected);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
