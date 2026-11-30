@@ -57,8 +57,9 @@ const CALL_STMT_RE = /^(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\([^;()]*\)\s*)*)?([
 const CONST_SIZE_RE = new RegExp(String.raw`^${LIT}$`);
 const LEADING_CAST_RE = /^\(\s*(?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\**\s*\)\s*/;
 
+const VOID_MEM_FNS = new Set(['memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'bcopy']);
 const BYTE_ORIENTED_FNS = new Set([
-  'memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'bcopy', 'memchr',
+  ...VOID_MEM_FNS, 'memchr',
   'strncpy', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr',
   'snprintf', 'sprintf', 'vsnprintf', 'vsprintf', 'sscanf', 'fgets', 'fputs', 'puts',
   'read', 'write', 'pread', 'pwrite', 'fread', 'fwrite',
@@ -275,6 +276,7 @@ function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf) {
 function isRegDeadAfterInBlock(recs, fromIdx, reg, stopIndent, bodyIndent, defIdx = -1) {
   const useRe = identRe(reg);
   const defRe = new RegExp(String.raw`^${reg}\s*=(?!=)`);
+  let killedIndent = Infinity;
   for (let k = fromIdx; k < recs.length; k++) {
     const x = recs[k];
     if (x.removed) continue;
@@ -289,18 +291,173 @@ function isRegDeadAfterInBlock(recs, fromIdx, reg, stopIndent, bodyIndent, defId
       }
       return !isRegLiveAfter(recs, k, reg, null);
     }
+    if (x.indent < killedIndent) killedIndent = Infinity;
     if (/^(?:goto|switch|case|default)\b|^[A-Za-z_]\w*:$/.test(x.code)) return false;
+    if (x.indent >= killedIndent) continue;
     if (x.indent === stopIndent && /^return\b/.test(x.code)) {
       return !useRe.test(x.code);
     }
     if (!useRe.test(x.code)) continue;
-    if (x.indent === stopIndent && defRe.test(x.code)) {
+    if (defRe.test(x.code)) {
       const rhs = x.code.slice(x.code.indexOf('=') + 1);
-      return !useRe.test(rhs);
+      if (!useRe.test(rhs)) {
+        if (x.indent === stopIndent) return true;
+        killedIndent = Math.min(killedIndent, x.indent);
+        continue;
+      }
     }
     return false;
   }
   return stopIndent === bodyIndent || !isRegLiveAfter(recs, recs.length, reg, null);
+}
+
+/**
+ * True if `code` casts `ident` (or `ident ± C`) directly to a byte pointer
+ * (`char *`, `uint8_t *`, `int8_t *`, `_BYTE *`).
+ */
+function hasByteCastOn(code, ident) {
+  if (!code.includes('*') || !identRe(ident).test(code)) return false;
+  const re = new RegExp(
+    String.raw`\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|uint8_t|int8_t|_BYTE)\s*\*\s*\)\s*(?:\([^()]*\)\s*)*\(?\s*${ident}(?![A-Za-z0-9_])`,
+  );
+  return re.test(code);
+}
+
+/**
+ * Classify a call statement where `ident` is passed as a direct top-level
+ * argument (not merely nested inside an inner call like `printf("%d", helper(ident))`).
+ * Returns `{ kind: 'strict' }`, `{ kind: 'voidMem', sizeExpr }`, or `null`.
+ */
+function classifyDirectByteCallArg(code, ident) {
+  const cm = CALL_STMT_RE.exec(code);
+  if (!cm || !BYTE_ORIENTED_FNS.has(cm[2])) return null;
+  const fnName = cm[2];
+  const useRe = identRe(ident);
+  if (!useRe.test(cm[3])) return null;
+  const args = splitCallArgs(cm[3]);
+  const isVoidMem = VOID_MEM_FNS.has(fnName);
+  const sizeExpr = isVoidMem && args ? (fnName === 'bzero' ? args[1] : args[2]) : null;
+  if (!args) return isVoidMem ? { kind: 'voidMem', sizeExpr: null } : { kind: 'strict' };
+  const directRe = new RegExp(String.raw`^${ident}(?![A-Za-z0-9_])(?:\s*[+-]\s*${LIT_NC})*$`);
+  for (const arg of args) {
+    if (!useRe.test(arg)) continue;
+    const stripped = stripCastsAndParens(arg);
+    if (directRe.test(stripped) || !/[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(stripped)) {
+      return isVoidMem ? { kind: 'voidMem', sizeExpr } : { kind: 'strict' };
+    }
+  }
+  return null;
+}
+
+/**
+ * True if a negative-offset dereference `(uintptr_t)(reg) - negOff` at `recIdx`
+ * is provably an ARM64 post-incremented loop pointer (e.g. `i = 1; do { p = base + (i << 2); *(p - 4); i = i + 1; }`
+ * or `p = p + 4; *(p - 4);`) that never accesses below the base pointer.
+ */
+function isSafePostIncNegDeref(recs, recIdx, reg, negOff) {
+  if (!(negOff > 0 && negOff <= 64)) return false;
+  const r = recs[recIdx];
+  const regMutRe = new RegExp(String.raw`^${reg}\s*=(?!=)(.*)$`);
+  const regUseRe = identRe(reg);
+  // Look back within the same basic block (at most 6 records) for definition of `reg`
+  let defIdx = -1;
+  let defRhs = null;
+  for (let k = recIdx - 1; k >= 0 && k >= recIdx - 6; k--) {
+    const x = recs[k];
+    if (x.removed) continue;
+    if (x.indent !== r.indent || CTRL_OR_LABEL_RE.test(x.code)) break;
+    const dm = regMutRe.exec(x.code);
+    if (dm) {
+      defIdx = k;
+      defRhs = dm[1].trim().replace(/;$/, '').trim();
+      break;
+    }
+    if (regUseRe.test(x.code)) break;
+  }
+  if (defIdx < 0 || !defRhs) return false;
+
+  // Case 1: `reg = reg + negOff`
+  const selfInc = new RegExp(String.raw`^${reg}\s*\+\s*${LIT}$`).exec(defRhs);
+  if (selfInc && num(selfInc[1]) === negOff) return true;
+
+  // Case 2: `reg = base + ((cast)idx << shift)` or `reg = base + idx * W` or `reg = base + idx`
+  let idxVar = null;
+  let minInit = 0;
+  const shiftM = /^[A-Za-z_][A-Za-z0-9_]*\s*\+\s*\(?\s*(?:\([^()]*\)\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*<<\s*(\d+)[uUlL]*\s*\)?$/.exec(defRhs);
+  if (shiftM && (1 << Number(shiftM[2])) === negOff) {
+    idxVar = shiftM[1];
+    minInit = 1;
+  } else {
+    const mulM = /^[A-Za-z_][A-Za-z0-9_]*\s*\+\s*\(?\s*(?:\([^()]*\)\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*\s*\)?$/.exec(defRhs);
+    if (mulM && Number(mulM[2]) === negOff) {
+      idxVar = mulM[1];
+      minInit = 1;
+    } else {
+      const addM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(defRhs);
+      if (addM) {
+        // Either operand could be the loop counter initialized >= negOff
+        for (const cand of [addM[1], addM[2]]) {
+          if (isLoopCounterAtLeast(recs, defIdx, r.indent, cand, negOff)) return true;
+        }
+        return false;
+      }
+    }
+  }
+  if (!idxVar) return false;
+  return isLoopCounterAtLeast(recs, defIdx, r.indent, idxVar, minInit);
+}
+
+/**
+ * True if `idxVar` is initialized to a constant `>= minVal` immediately before
+ * the enclosing `do {` / `while` loop at `loopBodyIndent - 1` and is only
+ * incremented by a positive constant inside the loop body.
+ */
+function isLoopCounterAtLeast(recs, refIdx, loopBodyIndent, idxVar, minVal) {
+  if (loopBodyIndent <= 0) return false;
+  const loopHeadIndent = loopBodyIndent - 1;
+  let loopStart = -1;
+  for (let k = refIdx - 1; k >= 0 && k >= refIdx - 24; k--) {
+    const x = recs[k];
+    if (x.removed) continue;
+    if (x.indent < loopHeadIndent) return false;
+    if (x.indent === loopHeadIndent) {
+      if (/^(?:do\s*\{|while\s*\()/.test(x.code)) {
+        loopStart = k;
+        break;
+      }
+      return false;
+    }
+  }
+  if (loopStart < 0) return false;
+
+  // Check initialization before `loopStart` at `loopHeadIndent`
+  const initRe = new RegExp(String.raw`^${idxVar}\s*=\s*(?:\([^()]*\)\s*)*${LIT};$`);
+  const mutRe = new RegExp(String.raw`\b${idxVar}\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)`);
+  let initOk = false;
+  for (let k = loopStart - 1; k >= 0 && k >= loopStart - 12; k--) {
+    const x = recs[k];
+    if (x.removed) continue;
+    if (x.indent !== loopHeadIndent || CTRL_OR_LABEL_RE.test(x.code)) break;
+    const im = initRe.exec(x.code);
+    if (im) {
+      initOk = num(im[1]) >= minVal;
+      break;
+    }
+    if (mutRe.test(x.code)) break;
+  }
+  if (!initOk) return false;
+
+  // Verify inside the loop body `idxVar` is only modified by positive constant increments
+  const incRe = new RegExp(String.raw`^${idxVar}\s*=\s*(?:\([^()]*\)\s*)*${idxVar}\s*\+\s*${LIT};$`);
+  for (let k = loopStart + 1; k < recs.length && k <= loopStart + 40; k++) {
+    const x = recs[k];
+    if (x.removed) continue;
+    if (x.indent <= loopHeadIndent) break;
+    if (!mutRe.test(x.code)) continue;
+    const incM = incRe.exec(x.code);
+    if (!incM || num(incM[1]) <= 0) return false;
+  }
+  return true;
 }
 
 /**
@@ -327,7 +484,7 @@ function matchBoundedCall(callRec, callIdx, recs, bodyIndent, matchArg) {
     }
   }
   if (matchedSize == null) return null;
-  return { size: matchedSize, byteOriented: BYTE_ORIENTED_FNS.has(fnName), fnName };
+  return { size: matchedSize, byteOriented: BYTE_ORIENTED_FNS.has(fnName), voidMem: VOID_MEM_FNS.has(fnName), fnName };
 }
 
 const CHK_FAIL_CALL_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*|return\s+(?:\([^;()]*\)\s*)?))?__stack_chk_fail\s*\([^;]*\);$/;
@@ -928,64 +1085,81 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
     return FLOATS.has(type) === FLOATS.has(elemType);
   };
   const sameElem = (type) => type === elemType || (type === 'uint64_t' && elemType === 'uint64');
+  const castPat = String.raw`(?:\(\s*(?:uint64_t|uint64|int64_t|int64|uint32_t|int32_t|size_t|uintptr_t)\s*\)\s*)*`;
 
   const makeScaledRe = (ptrPat) => new RegExp(
-    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*\(uintptr_t\)\s*\(\s*(?:\(uintptr_t\)\s*\(\s*)?${ptrPat}(?:\s*\))?\s*\)\s*\+\s*\(\s*(?:([A-Za-z_][A-Za-z0-9_]*)\s*<<\s*${shift}[uUlL]*|([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*${w}[uUlL]*|${w}[uUlL]*\s*\*\s*([A-Za-z_][A-Za-z0-9_]*))\s*\)\s*\)`,
+    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*\(uintptr_t\)\s*\(\s*(?:\(uintptr_t\)\s*\(\s*)?${ptrPat}(?:\s*\+\s*(\d+))?(?:\s*\))?\s*\)\s*\+\s*\(?\s*(?:(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*<<\s*${shift}[uUlL]*|(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*${w}[uUlL]*|${w}[uUlL]*\s*\*\s*(${castPat}[A-Za-z_][A-Za-z0-9_]*))\s*\)?\s*\)`,
     'g',
   );
 
+  const formatIdx = (baseOff, rawIdx) => {
+    const cleanIdx = rawIdx.trim().replace(/^(?:\(\s*(?:uint64_t|uint64|uintptr_t|size_t)\s*\)\s*)+/, '');
+    return baseOff ? `${cleanIdx} + ${baseOff}` : cleanIdx;
+  };
+
   const directScaledRe = makeScaledRe(bufName);
-  const aliasAssignRe = new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uintptr_t\)\s*\(\s*${bufName}\s*\);$`);
+  const aliasAssignRe = new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uintptr_t\)\s*\(\s*${bufName}(?:\s*\+\s*(\d+))?\s*\);$`);
 
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
     if (r.removed || !r.code.includes(bufName)) continue;
 
-    // 1. Direct scaled dereference on `stack_buf`
+    // 1. Direct scaled dereference on `stack_buf` (with optional constant element offset)
     directScaledRe.lastIndex = 0;
     if (directScaledRe.test(r.code)) {
       directScaledRe.lastIndex = 0;
-      r.code = r.code.replace(directScaledRe, (full, amp, type, iShift, iMulL, iMulR, ...tail) => {
+      r.code = r.code.replace(directScaledRe, (full, amp, type, offStr, iShift, iMulL, iMulR, ...tail) => {
         if (amp || !isCompat(type)) return full;
         const offset = tail[tail.length - 2];
         const str = tail[tail.length - 1];
         const after = str.slice(offset + full.length);
         if (/^\s*(?:[-+*/%&|^]=|\+\+|--)/.test(after) || /(?:\+\+|--)\s*$/.test(str.slice(0, offset))) return full;
         const isStore = /^\s*=(?!=)/.test(after);
-        const idx = iShift || iMulL || iMulR;
+        const idx = formatIdx(offStr ? Number(offStr) : 0, iShift || iMulL || iMulR);
         const expr = `${bufName}[${idx}]`;
         return isStore || sameElem(type) ? expr : `((${type})${expr})`;
       });
     }
 
-    // 2. Immediately-followed single-use local alias: `reg = (uintptr_t)(stack_buf); *(T *)((uintptr_t)(reg) + (idx << shift))`
+    // 2. Local alias: `reg = (uintptr_t)(stack_buf [+ K]); ... *(T *)((uintptr_t)(reg) + (idx << shift))`
     const am = aliasAssignRe.exec(r.code);
     if (!am) continue;
     const reg = am[1];
+    const baseOff = am[2] ? Number(am[2]) : 0;
+    const useRe = identRe(reg);
+    const lhsDefRe = new RegExp(String.raw`^${reg}\s*=(?!=)(.*)$`);
+    const regScaledRe = makeScaledRe(reg);
+
     let nextIdx = -1;
-    for (let j = i + 1; j < recs.length; j++) {
-      if (!recs[j].removed) { nextIdx = j; break; }
+    for (let j = i + 1; j < recs.length && j <= i + 4; j++) {
+      const cand = recs[j];
+      if (cand.removed) continue;
+      if (cand.indent !== r.indent || CTRL_OR_LABEL_RE.test(cand.code)) break;
+      if (useRe.test(cand.code)) { nextIdx = j; break; }
     }
     if (nextIdx < 0) continue;
     const next = recs[nextIdx];
-    if (next.indent !== r.indent || !identRe(reg).test(next.code)) continue;
-    const regScaledRe = makeScaledRe(reg);
     let hits = 0;
-    const rewritten = next.code.replace(regScaledRe, (full, amp, type, iShift, iMulL, iMulR, ...tail) => {
+    const rewritten = next.code.replace(regScaledRe, (full, amp, type, offStr, iShift, iMulL, iMulR, ...tail) => {
       if (amp || !isCompat(type)) return full;
       const offset = tail[tail.length - 2];
       const str = tail[tail.length - 1];
       const after = str.slice(offset + full.length);
       if (/^\s*(?:[-+*/%&|^]=|\+\+|--)/.test(after) || /(?:\+\+|--)\s*$/.test(str.slice(0, offset))) return full;
       const isStore = /^\s*=(?!=)/.test(after);
-      const idx = iShift || iMulL || iMulR;
+      const totalOff = baseOff + (offStr ? Number(offStr) : 0);
+      const idx = formatIdx(totalOff, iShift || iMulL || iMulR);
       const expr = `${bufName}[${idx}]`;
       hits++;
       return isStore || sameElem(type) ? expr : `((${type})${expr})`;
     });
-    if (hits > 0 && !identRe(reg).test(rewritten) && isRegDeadAfterInBlock(recs, nextIdx + 1, reg, r.indent, bodyIndent)) {
-      next.code = rewritten;
-      r.removed = true;
+    if (hits > 0) {
+      const lhsM = lhsDefRe.exec(rewritten);
+      const overwrittenCleanly = lhsM && !useRe.test(lhsM[1]);
+      if (overwrittenCleanly || (!useRe.test(rewritten) && isRegDeadAfterInBlock(recs, nextIdx + 1, reg, r.indent, bodyIndent))) {
+        next.code = rewritten;
+        r.removed = true;
+      }
     }
   }
 }
@@ -1101,11 +1275,28 @@ function run(body, bodyIndent) {
     if (!ok) bail();
   }
 
-  /* 2.5. fold adjacent constant base offset pairs: `r = sp + 88; r = r - 48;` -> `r = sp + 40;` */
+  /* 2.4. normalize nested constant base offset chains: `(((sp - 64) + 48) - 8)` -> `(sp - 24)` */
   const before = new Map(recs.map((r) => [r, r.code]));
   const foldedRemoved = new Set();
   const baseNames = ['sp', ...fps.keys()];
   const basePat = baseNames.join('|');
+  const offChainNC = String.raw`(?:\s*[+-]\s*${LIT_NC})+`;
+  const nestedBaseOffRe = new RegExp(String.raw`\(\s*(${basePat})(${offChainNC})\s*\)(${offChainNC})`, 'g');
+  for (const r of recs) {
+    if (isDecl(r) || r._frameAdjust || r.removed) continue;
+    if (!baseNames.some((bn) => r.code.includes(bn))) continue;
+    for (let pass = 0; pass < 3; pass++) {
+      nestedBaseOffRe.lastIndex = 0;
+      const next = r.code.replace(nestedBaseOffRe, (_, b, c1, c2) => {
+        const tot = sumOffsetChain(c1) + sumOffsetChain(c2);
+        return tot === 0 ? b : tot > 0 ? `${b} + ${tot}` : `${b} - ${-tot}`;
+      });
+      if (next === r.code) break;
+      r.code = next;
+    }
+  }
+
+  /* 2.5. fold adjacent constant base offset pairs: `r = sp + 88; r = r - 48;` -> `r = sp + 40;` */
   const baseDefRe = new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(${basePat})(${OFF_CHAIN})?;$`);
   for (let i = 0; i + 1 < recs.length; i++) {
     const r1 = recs[i];
@@ -1140,6 +1331,7 @@ function run(body, bodyIndent) {
   const escapes = []; // { key, hi, bounded, byteOriented }
   const indirectAccesses = []; // { w, type } from pointers derived from frame addresses
   let hasBytePointerUse = false;
+  const voidMemSizes = [];
   let hasUnscaledDynamicAccess = false;
   const bases = [['sp', null], ...[...fps].map(([n, fp]) => [n, fp])].map(([base, fp]) => ({
     base,
@@ -1193,8 +1385,8 @@ function run(body, bodyIndent) {
           const c = sumOffsetChain(m[1]);
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
 
-          // Check for direct byte-oriented cast on this line
-          const lineHasByteCast = /\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|uint8_t|int8_t|_BYTE)\s*\*\s*\)/.test(r.code);
+          // Check for direct byte-oriented cast applied to this frame base
+          const lineHasByteCast = hasByteCastOn(r.code, b.base);
           if (lineHasByteCast) {
             hasBytePointerUse = true;
           }
@@ -1206,19 +1398,35 @@ function run(body, bodyIndent) {
             return exactBaseArgRe.test(stripCastsAndParens(arg)) ? 'exact' : 'partial';
           });
           if (directCall) {
-            if (directCall.byteOriented) hasBytePointerUse = true;
-            escapes.push({ key, hi: key + directCall.size, bounded: true, byteOriented: directCall.byteOriented });
+            if (directCall.voidMem) {
+              voidMemSizes.push(directCall.size);
+            } else if (directCall.byteOriented) {
+              hasBytePointerUse = true;
+            }
+            escapes.push({
+              key,
+              hi: key + directCall.size,
+              bounded: true,
+              byteOriented: directCall.byteOriented && !directCall.voidMem,
+              voidMemSize: directCall.voidMem ? directCall.size : 0,
+            });
             continue;
           }
 
-          // Check if `r` is a direct call to a byte-oriented function (even if size is non-constant)
-          const anyCallM = CALL_STMT_RE.exec(r.code);
-          if (anyCallM && BYTE_ORIENTED_FNS.has(anyCallM[2]) && b.word.test(anyCallM[3])) {
-            hasBytePointerUse = true;
+          // Check if `r` is a direct call to a byte-oriented function passing `base` directly
+          const directByteKind = classifyDirectByteCallArg(r.code, b.base);
+          if (directByteKind) {
+            if (directByteKind.kind === 'voidMem') {
+              const vsz = resolveConstSize(directByteKind.sizeExpr, recs, idx, r.indent);
+              if (vsz != null) voidMemSizes.push(vsz);
+              else hasBytePointerUse = true;
+            } else {
+              hasBytePointerUse = true;
+            }
           }
 
           // Check if `r` is a direct dynamic dereference on `base` (e.g. `*(uint32_t *)((uintptr_t)(sp) + a2)`)
-          const dynDerefRe = new RegExp(String.raw`\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*\(uintptr_t\)\s*\(\s*${b.base}\s*\)\s*\+\s*([^)]+)\)`);
+          const dynDerefRe = new RegExp(String.raw`\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*\(uintptr_t\)\s*\(\s*${b.base}\s*\)\s*\+\s*([^;]+)\)`);
           const dynM = dynDerefRe.exec(r.code);
           if (dynM) {
             const dw = TYPE_WIDTH.get(dynM[1]);
@@ -1226,7 +1434,8 @@ function run(body, bodyIndent) {
               indirectAccesses.push({ w: dw, type: dynM[1] });
               const shift = dw === 2 ? 1 : dw === 4 ? 2 : dw === 8 ? 3 : dw === 16 ? 4 : 0;
               const idxExpr = dynM[2].trim();
-              const scaled = shift > 0 && new RegExp(String.raw`^\(?\s*(?:[A-Za-z_]\w*\s*<<\s*${shift}[uUlL]*|[A-Za-z_]\w*\s*\*\s*${dw}[uUlL]*|${dw}[uUlL]*\s*\*\s*[A-Za-z_]\w*)\s*\)?$`).test(idxExpr);
+              const castOpt = String.raw`(?:\([^()]*\)\s*)*`;
+              const scaled = shift > 0 && new RegExp(String.raw`^\(?\s*(?:${castOpt}[A-Za-z_]\w*\s*<<\s*${shift}[uUlL]*|${castOpt}[A-Za-z_]\w*\s*\*\s*${dw}[uUlL]*|${dw}[uUlL]*\s*\*\s*${castOpt}[A-Za-z_]\w*)\s*\)?$`).test(idxExpr);
               if (!scaled) hasUnscaledDynamicAccess = true;
             } else {
               hasBytePointerUse = true;
@@ -1238,10 +1447,18 @@ function run(body, bodyIndent) {
             const targetReg = target[1];
             const targetUseRe = identRe(targetReg);
             const targetDefRe = new RegExp(String.raw`^${targetReg}\s*=(?!=)`);
+            // Dead pure address assignment (e.g. dead SSA phi `phi_304 = sp - 64;`): drop without escaping
+            const pureAddrRe = new RegExp(String.raw`^${targetReg}\s*=\s*(?:\([^()]*\)\s*)*\(?\s*${b.base}(?:${OFF_CHAIN})?\s*\)?;$`);
+            if (pureAddrRe.test(r.code) && isRegDeadAfterInBlock(recs, idx + 1, targetReg, r.indent, bodyIndent, idx)) {
+              r.removed = true;
+              foldedRemoved.add(r);
+              continue;
+            }
             // Fast path: check if `targetReg` is used solely as bounded call argument(s) in the same basic block
             let boundedRegCall = null;
             let maxSz = 0;
-            let anyByteOriented = false;
+            let anyStrictByte = false;
+            const localVoidMemSizes = [];
             let allBounded = true;
             let lastUseIdx = -1;
             let overwrittenByUse = false;
@@ -1256,7 +1473,8 @@ function run(body, bodyIndent) {
               });
               if (matched) {
                 maxSz = Math.max(maxSz, matched.size);
-                if (matched.byteOriented) anyByteOriented = true;
+                if (matched.voidMem) localVoidMemSizes.push(matched.size);
+                else if (matched.byteOriented) anyStrictByte = true;
                 lastUseIdx = j;
                 if (targetDefRe.test(x.code)) {
                   overwrittenByUse = true;
@@ -1273,10 +1491,11 @@ function run(body, bodyIndent) {
               break;
             }
             if (allBounded && lastUseIdx >= 0 && (overwrittenByUse || isRegDeadAfterInBlock(recs, lastUseIdx + 1, targetReg, r.indent, bodyIndent, idx))) {
-              boundedRegCall = { size: maxSz, byteOriented: anyByteOriented };
+              boundedRegCall = { size: maxSz, byteOriented: anyStrictByte, voidMemSizes: localVoidMemSizes };
             }
             if (boundedRegCall) {
               if (boundedRegCall.byteOriented) hasBytePointerUse = true;
+              for (const vsz of boundedRegCall.voidMemSizes) voidMemSizes.push(vsz);
               escapes.push({ key, hi: key + boundedRegCall.size, bounded: true, byteOriented: boundedRegCall.byteOriented });
               continue;
             }
@@ -1298,12 +1517,18 @@ function run(body, bodyIndent) {
                   hitHolding = true;
                   if (belowRe(v).test(usedCode)) bail();
                   if (pass === 0) {
-                    if (/\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|uint8_t|int8_t|_BYTE)\s*\*\s*\)/.test(usedCode)) {
+                    if (hasByteCastOn(usedCode, v)) {
                       hasBytePointerUse = true;
                     }
-                    const xCall = CALL_STMT_RE.exec(x.code);
-                    if (xCall && BYTE_ORIENTED_FNS.has(xCall[2]) && countName(xCall[3], v)) {
-                      hasBytePointerUse = true;
+                    const xByteKind = classifyDirectByteCallArg(x.code, v);
+                    if (xByteKind) {
+                      if (xByteKind.kind === 'voidMem') {
+                        const vsz = resolveConstSize(xByteKind.sizeExpr, recs, k, x.indent);
+                        if (vsz != null) voidMemSizes.push(vsz);
+                        else hasBytePointerUse = true;
+                      } else {
+                        hasBytePointerUse = true;
+                      }
                     }
                     if (x.code.includes('*(')) {
                       for (const dm of x.code.matchAll(/\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(?([^;]*)/g)) {
@@ -1370,12 +1595,18 @@ function run(body, bodyIndent) {
   let hasNegPtrDeref = false;
   if (escapes.length) {
     const fpNames = new Set(fps.keys());
-    for (const r of recs) {
+    const negConstRe = new RegExp(String.raw`\(uintptr_t\)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*-\s*${LIT}?`, 'g');
+    for (let ri = 0; ri < recs.length; ri++) {
+      const r = recs[ri];
       if (r.removed || !r.code.includes('(uintptr_t)')) continue;
-      NEG_PTR_DEREF_RE.lastIndex = 0;
+      negConstRe.lastIndex = 0;
       let nm;
-      while ((nm = NEG_PTR_DEREF_RE.exec(r.code)) !== null) {
-        if (nm[1] !== 'sp' && !fpNames.has(nm[1])) { hasNegPtrDeref = true; break; }
+      while ((nm = negConstRe.exec(r.code)) !== null) {
+        if (nm[1] === 'sp' || fpNames.has(nm[1])) continue;
+        const negOff = nm[2] ? num(nm[2]) : -1;
+        if (negOff > 0 && isSafePostIncNegDeref(recs, ri, nm[1], negOff)) continue;
+        hasNegPtrDeref = true;
+        break;
       }
       if (hasNegPtrDeref) break;
     }
@@ -1459,9 +1690,9 @@ function run(body, bodyIndent) {
   /* 4.5. check whether `stack_buf` can be promoted to a typed array (`uint32_t stack_buf[N]`, etc.).
    * Supports:
    *  (a) Single-width aligned frames (w in {2, 4, 8, 16}) with no byte-pointer use.
-   *  (b) Multi-width aligned frames whose accesses are all >= 4 bytes (only {4, 8, 16},
-   *      never mixing 1-byte/2-byte accesses so W2-L1-3/W2-L1-4 are strictly preserved),
-   *      promoting to the aligned element width (4 or 8) that eliminates the most pointer casts.
+   *  (b) Multi-width aligned frames whose accesses and escapes all align to w in {4, 8}
+   *      (promoting to the aligned element width that eliminates the most pointer casts;
+   *      unaligned overlaps like sp+16 u32 / sp+18 u16 fail `canAlignTo`).
    */
   let typed = null;
   if (region && !hasNegPtrDeref && !hasBytePointerUse && !hasUnscaledDynamicAccess && rest.length > 0) {
@@ -1471,9 +1702,31 @@ function run(body, bodyIndent) {
       allWidths.add(ia.w);
       allTypes.add(ia.type);
     }
-    const pickElemType = (w, typesArr) => {
+    const pickElemType = (w, typesArr, matchingList = null) => {
       const hasFloat = typesArr.some((t) => FLOATS.has(t));
-      if (hasFloat && typesArr.length > 1) return null;
+      if (hasFloat && typesArr.length > 1) {
+        // Never bit-pun a single-element slot; for multi-element arrays with disjoint
+        // float/int slots, pick whichever category has more accesses at width `w`.
+        if (region.size <= w || !matchingList) return null;
+        const byKey = new Map();
+        let floatCnt = 0;
+        let intCnt = 0;
+        for (const a of matchingList) {
+          const isF = FLOATS.has(a.type);
+          const prev = byKey.get(a.key);
+          if (prev !== undefined && prev !== isF) return null;
+          byKey.set(a.key, isF);
+          if (isF) floatCnt++;
+          else intCnt++;
+        }
+        if (floatCnt > intCnt) {
+          return matchingList.find((a) => FLOATS.has(a.type)).type;
+        }
+        const intTypes = typesArr.filter((t) => !FLOATS.has(t));
+        if (w === 4) return intTypes.every((t) => t === 'int32_t' || t === 'int32') ? 'int32_t' : 'uint32_t';
+        if (w === 8) return intTypes.every((t) => t === 'int64_t' || t === 'int64') ? 'int64_t' : 'uint64';
+        return null;
+      }
       if (hasFloat) return typesArr[0];
       if (w === 2) return typesArr.every((t) => t === 'int16_t') ? 'int16_t' : 'uint16_t';
       if (w === 4) return typesArr.every((t) => t === 'int32_t' || t === 'int32') ? 'int32_t' : 'uint32_t';
@@ -1481,30 +1734,37 @@ function run(body, bodyIndent) {
       if (w === 16) return 'uint128';
       return null;
     };
+    const hasVoidMem = voidMemSizes.length > 0;
     const canAlignTo = (w) =>
       w >= 2 &&
       region.size >= w &&
       region.size % w === 0 &&
+      voidMemSizes.every((sz) => sz % w === 0) &&
       rest.every((a) => (a.key - region.lo) % w === 0) &&
       escapes.every((e) => (e.key - region.lo) % w === 0 && !e.byteOriented);
 
     if (allWidths.size === 1) {
       const w = [...allWidths][0];
-      if (canAlignTo(w)) {
-        const elemType = pickElemType(w, [...allTypes]);
+      if (canAlignTo(w) && (!hasVoidMem || rest.length >= 2)) {
+        const elemType = pickElemType(w, [...allTypes], rest);
         if (elemType) typed = { elemType, w, count: region.size / w, mixed: false };
       }
-    } else if ([...allWidths].every((w) => w >= 4)) {
-      // Multi-width frame with only {4, 8, 16} accesses: pick 4 or 8 if all offsets/escapes align
+    } else {
+      const onlyWide = [...allWidths].every((w) => w >= 4);
+      // Multi-width aligned frame: pick 4 or 8 if all offsets/escapes align.
+      // When 1/2-byte accesses are also present (at aligned offsets), require w-byte
+      // accesses to be genuinely dominant (>= 2 and >= half of all accesses).
       const cands = [];
       for (const w of [4, 8]) {
         if (!canAlignTo(w)) continue;
         const matching = rest.filter((a) => a.w === w);
-        if (matching.length < 2) continue;
+        const minNeeded = onlyWide ? (hasVoidMem ? 2 : 1) : Math.max(2, Math.ceil(rest.length / 2));
+        if (matching.length < minNeeded) continue;
         const typesAtW = [...new Set(matching.map((a) => a.type))];
-        const elemType = pickElemType(w, typesAtW);
+        const elemType = pickElemType(w, typesAtW, matching);
         if (!elemType) continue;
-        cands.push({ elemType, w, count: region.size / w, score: matching.length, mixed: true });
+        const matchScore = matching.filter((a) => FLOATS.has(a.type) === FLOATS.has(elemType)).length;
+        cands.push({ elemType, w, count: region.size / w, score: matchScore, mixed: true });
       }
       cands.sort((a, b) => b.score - a.score || a.w - b.w);
       if (cands.length) typed = cands[0];

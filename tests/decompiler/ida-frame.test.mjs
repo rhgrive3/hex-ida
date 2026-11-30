@@ -659,3 +659,140 @@ test('does NOT mark stack_buf byte-oriented when holding reg is merely overwritt
   assert.match(joined, /uint32_t stack_buf\[6\] = \{0\};/);
   assert.match(joined, /stack_buf\[1\]/);
 });
+
+// ---------------------------------------------------------------------------
+// Wave 4: Aligned void* mem-init typed stack_buf, self-overwriting scaled
+// dynamic indexing, nested-block kill liveness, nested offset chains & dead
+// address phis, and safe post-incremented loop pointer derefs
+// ---------------------------------------------------------------------------
+
+test('promotes aligned stack_buf to typed array when initialized via aligned-size memcpy/memset', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    x0 = sp + 16;',
+    '    x1 = (uintptr_t)(&global_src);',
+    '    x2 = 16;',
+    '    x0 = (uint64)(uintptr_t)memcpy((void *)(uintptr_t)x0, (const void *)(uintptr_t)x1, (size_t)x2);',
+    '    x8 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    x9 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '    *(uint32_t *)((uintptr_t)(sp) + 24) = (uint32_t)(x8 + x9);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 24);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[4\] = \{0\};/);
+  assert.match(joined, /stack_buf\[0\]/);
+  assert.match(joined, /stack_buf\[1\]/);
+});
+
+test('does NOT type-promote stack_buf when memcpy size is unaligned', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    x0 = sp + 16;',
+    '    x1 = (uintptr_t)(&global_src);',
+    '    x2 = 13;',
+    '    x0 = (uint64)(uintptr_t)memcpy((void *)(uintptr_t)x0, (const void *)(uintptr_t)x1, (size_t)x2);',
+    '    x8 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    x9 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '    sp = sp + 48;',
+    '    return (int32_t)(x8 + x9);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint8_t stack_buf\[13\] = \{0\};/);
+});
+
+test('rewrites self-overwriting scaled dynamic load alias into typed array indexing', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 20) = (uint32_t)x1;',
+    '    x8 = sp + 16;',
+    '    x8 = *(uint32_t *)((uintptr_t)(x8) + (x9 * 4));',
+    '    sp = sp + 48;',
+    '    return (int32_t)x8;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[8\] = \{0\};/);
+  assert.match(joined, /x8 = stack_buf\[x9\];/);
+  assert.doesNotMatch(joined, /x8 = \(uintptr_t\)\(stack_buf\);/);
+});
+
+test('promotes scalar slots around bounded waitpid when pointer reg is overwritten inside nested if', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 20) = (uint32_t)x0;',
+    '    x1 = sp + 12;',
+    '    x0 = waitpid(x0, x1, 0);',
+    '    if ((uint32_t)x0 != 0) {',
+    '        x1 = 7;',
+    '        x0 = printf("%d", x1);',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x1 = 9;',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '    sp = sp + 48;',
+    '    return (int32_t)(x0 + x1);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /local_frame_14/, 'independent scalar above bounded waitpid should promote');
+  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
+});
+
+test('normalizes 3-level nested sp offset chains and drops dead phi address assignments', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    *(uint64_t *)(uintptr_t)(sp - 24) = x0;',
+    '    x1 = *(uint64_t *)(uintptr_t)(((sp - 64) + 48) - 8);',
+    '    phi_304 = sp - 64;',
+    '    return x1;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /stack_buf|\bsp\b|phi_304/);
+  assert.match(joined, /local_frame_m18/);
+});
+
+test('does NOT treat nested call inside __printf_chk or post-incremented loop pointer as blocking typed stack_buf', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 16) = (uint32_t)x0;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 20) = (uint32_t)x1;',
+    '    x3 = sp + 16;',
+    '    x0 = __printf_chk(1, "%d", helper(x3, 2));',
+    '    x0 = 1;',
+    '    do {',
+    '        x1 = x3 + ((uint64_t)x0 << 2);',
+    '        x0 = x0 + 1;',
+    '        x2 = *(uint32_t *)((uintptr_t)(x1) - 4);',
+    '    } while (x0 != 3);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x2;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[8\] = \{0\};/);
+  assert.match(joined, /stack_buf\[0\]/);
+  assert.match(joined, /stack_buf\[1\]/);
+});
