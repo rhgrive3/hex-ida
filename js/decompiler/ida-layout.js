@@ -13,12 +13,14 @@
  *     (when enabled) safely fold leading single-variable assignments
  *     (`type v; ... v = expr;` -> `type v = expr;`) in exact execution order,
  *     including splitting from multi-declarator lines when safe.
- *  3. Group homogeneous simple declarations of the same type (merging simple
- *     register comments or stack-slot comments within their own class, and
- *     optionally grouping adjacent short initialized scalars) up to
- *     `maxVarsPerLine` (default 4), strictly preserving C pointer declarator
- *     syntax (`int *p, *q;`), and cleanly ordering uninitialized declarations
- *     (arrays -> pointers -> integers -> floating-point).
+ *  3. Group homogeneous simple uninitialized and zero-initialized scalar/pointer
+ *     declarations of the same type (merging simple register comments or
+ *     stack-slot comments within their own class, up to `maxVarsPerLine` for
+ *     uninitialized and up to 4 per line / <= 72 chars for zero-initialized,
+ *     and optionally grouping adjacent short initialized scalars), strictly
+ *     preserving C pointer declarator syntax (`int *p, *q;`, `_DWORD *v1 = 0, *v2 = 0;`),
+ *     and cleanly ordering non-dependent declarations (pointers -> scalars
+ *     ordered by width -> arrays/buffers) without reordering dependent initializers.
  *  4. Safely elide single-statement braces (including safe nested single
  *     control statements while strictly preventing dangling `else`), drop
  *     redundant empty `else {}` blocks, fold `else` + `if` into `else if`,
@@ -59,6 +61,8 @@ const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORD_RE = /[0-9A-Za-z_]+/g;
 const DECL_TOKEN_RE = /struct\s+[A-Za-z_][A-Za-z0-9_]*|union\s+[A-Za-z_][A-Za-z0-9_]*|enum\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|\*+|[^A-Za-z0-9_\s*]+/g;
 const PURE_LITERAL_RE = /^(?:[+-]?\s*(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)(?:[uUlLfF]{0,3})?|NULL|nullptr|true|false)$/;
+const ZERO_LITERAL_RE = /^(?:0(?:\.0+)?(?:[uUlLfF]{0,3})?|0[xX]0+(?:[uUlL]{0,3})?|NULL|nullptr)$/;
+const ZERO_INIT_MAX_LINE_LEN = 72;
 const SIMPLE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*);\s*$/;
 const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]])&\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 const GOTO_RE = /\bgoto\b/;
@@ -358,6 +362,19 @@ function isSimpleGroupableDecl(declInfo) {
   return true;
 }
 
+function isSimpleZeroInitDecl(rec, declInfo) {
+  if (!declInfo || declInfo.isProtected || declInfo.isOpaque || !declInfo.hasInit) return false;
+  if (!declInfo.declarators.length) return false;
+  if (rec && rec.lits && rec.lits.length > 0) return false;
+  const firstStars = declInfo.declarators[0].stars;
+  for (const d of declInfo.declarators) {
+    if (d.arraySuffix || d.init === null) return false;
+    if (d.stars !== firstStars) return false;
+    if (!ZERO_LITERAL_RE.test(d.init.trim())) return false;
+  }
+  return true;
+}
+
 function isSimpleShortInitDecl(rec, declInfo) {
   if (!declInfo || declInfo.isProtected || declInfo.isOpaque || !declInfo.hasInit) return false;
   if (!declInfo.declarators.length) return false;
@@ -376,10 +393,20 @@ function isSimpleShortInitDecl(rec, declInfo) {
 
 function declCategory(info) {
   if (!info || info.isOpaque || !info.declarators.length) return 4;
-  if (info.declarators.some((d) => d.arraySuffix)) return 0; // arrays
-  if (info.declarators.some((d) => d.stars.length > 0)) return 1; // pointers
-  if (FLOAT_TYPE_RE.test(info.baseType)) return 3; // floating-point
-  return 2; // integers / other scalars
+  if (info.declarators.some((d) => d.arraySuffix)) return 3; // arrays / buffers
+  if (info.declarators.some((d) => d.stars.length > 0)) return 0; // pointers first
+  if (FLOAT_TYPE_RE.test(info.baseType)) return 2; // floating-point scalars
+  return 1; // integer / other scalars
+}
+
+function scalarWidthRank(baseType) {
+  if (!baseType) return 0;
+  if (/\b(?:__int128|_OWORD)\b/.test(baseType)) return 16;
+  if (/\b(?:__int64|_QWORD|QWORD|int64_t|uint64_t|int64|uint64|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|double|long)\b/.test(baseType)) return 8;
+  if (/\b(?:__int16|_WORD|WORD|int16_t|uint16_t|int16|uint16|short)\b/.test(baseType)) return 2;
+  if (/\b(?:__int8|_BYTE|BYTE|int8_t|uint8_t|int8|uint8|char|bool|_Bool)\b/.test(baseType)) return 1;
+  if (/\b(?:__int32|_DWORD|DWORD|int32_t|uint32_t|int32|uint32|int|BOOL|float|unsigned|signed)\b/.test(baseType)) return 4;
+  return 0;
 }
 
 function recordsEqual(a, b) {
@@ -405,7 +432,7 @@ function recordsEqual(a, b) {
  * @param {number} [options.bodyIndent] - Expected indentation level of top-level body lines.
  * @param {boolean} [options.elideBraces=false] - Whether to elide safe single-statement braces.
  * @param {boolean} [options.foldDeclInit] - Whether to fold leading `type v; ... v = expr;` into `type v = expr;` (defaults to `Boolean(options.elideBraces)`).
- * @param {boolean} [options.sortDecls] - Whether to order uninitialized declarations by category: arrays -> pointers -> integers -> floats (defaults to `Boolean(options.elideBraces)`).
+ * @param {boolean} [options.sortDecls] - Whether to order non-dependent declarations by category: pointers -> scalars ordered by width -> arrays/buffers (defaults to `Boolean(options.elideBraces)`).
  * @param {boolean} [options.groupInitDecls] - Whether to group adjacent short same-type initialized scalar declarations (defaults to `Boolean(options.elideBraces)`).
  * @returns {Array<object>|null} New record list if modified, or `null` if unchanged / unsupported.
  */
@@ -903,7 +930,9 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
   for (let i = 0; i < topDecls.length; i++) {
     const r = topDecls[i];
     const info = parseLocalDecl(r);
-    if (!isSimpleGroupableDecl(info)) {
+    const isUninit = isSimpleGroupableDecl(info);
+    const isZeroInit = !isUninit && isSimpleZeroInitDecl(r, info);
+    if (!isUninit && !isZeroInit) {
       slots.push({ type: 'single', rec: r, info });
       continue;
     }
@@ -912,13 +941,15 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
     const cmtClass = (!cmtNorm || isRegComment(cmtNorm))
       ? '__reg__'
       : (isStackComment(cmtNorm) ? '__stack__' : cmtNorm);
-    const key = `${info.baseType}\0${stars}\0${cmtClass}`;
+    const kindTag = isZeroInit ? 'zero' : 'uninit';
+    const key = `${kindTag}\0${info.baseType}\0${stars}\0${cmtClass}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = {
         baseType: info.baseType,
         stars,
         cmtClass,
+        isZeroInit,
         templateRec: r,
         entries: [],
       };
@@ -931,24 +962,45 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
   }
 
   const out = [];
+  const emitBucketChunk = (baseType, cmtClass, templateRec, chunk) => {
+    const decls = chunk.map((e) => e.decl);
+    const cmt = (cmtClass === '__reg__' || cmtClass === '__stack__')
+      ? mergeAutoComments(chunk.map((e) => e.cmt))
+      : cmtClass;
+    out.push({
+      ...templateRec,
+      code: formatDecl(baseType, decls),
+      cmt,
+      kind: templateRec.kind ?? 'decl',
+    });
+  };
   for (const slot of slots) {
     if (slot.type === 'single') {
       out.push(slot.rec);
       continue;
     }
-    const { baseType, cmtClass, templateRec, entries } = slot.bucket;
-    for (let i = 0; i < entries.length; i += maxVarsPerLine) {
-      const chunk = entries.slice(i, i + maxVarsPerLine);
-      const decls = chunk.map((e) => e.decl);
-      const cmt = (cmtClass === '__reg__' || cmtClass === '__stack__')
-        ? mergeAutoComments(chunk.map((e) => e.cmt))
-        : cmtClass;
-      out.push({
-        ...templateRec,
-        code: formatDecl(baseType, decls),
-        cmt,
-        kind: templateRec.kind ?? 'decl',
-      });
+    const { baseType, cmtClass, isZeroInit, templateRec, entries } = slot.bucket;
+    if (!isZeroInit) {
+      for (let i = 0; i < entries.length; i += maxVarsPerLine) {
+        emitBucketChunk(baseType, cmtClass, templateRec, entries.slice(i, i + maxVarsPerLine));
+      }
+    } else {
+      const maxZeroPerLine = Math.min(4, maxVarsPerLine);
+      let chunk = [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (chunk.length > 0) {
+          const candCode = formatDecl(baseType, [...chunk.map((e) => e.decl), entry.decl]);
+          if (chunk.length >= maxZeroPerLine || candCode.length > ZERO_INIT_MAX_LINE_LEN) {
+            emitBucketChunk(baseType, cmtClass, templateRec, chunk);
+            chunk = [];
+          }
+        }
+        chunk.push(entry);
+      }
+      if (chunk.length > 0) {
+        emitBucketChunk(baseType, cmtClass, templateRec, chunk);
+      }
     }
   }
 
@@ -1008,8 +1060,7 @@ function sortDeclBlock(decls) {
     return decls;
   }
 
-  const zeroArrays = [];
-  const uninit = [];
+  const sortable = [];
   const inits = [];
 
   for (let i = 0; i < parsed.length; i++) {
@@ -1017,17 +1068,30 @@ function sortDeclBlock(decls) {
     const isZeroArray = p.info.hasInit &&
       p.info.declarators.length > 0 &&
       p.info.declarators.every((d) => d.arraySuffix && (d.init === '{0}' || d.init === '{ 0 }'));
-    if (isZeroArray) {
-      zeroArrays.push(p.rec);
-    } else if (!p.info.hasInit) {
-      uninit.push({ rec: p.rec, cat: declCategory(p.info), origIdx: i });
+    const isZeroScalar = isSimpleZeroInitDecl(p.rec, p.info);
+    if (!p.info.hasInit || isZeroScalar || isZeroArray) {
+      const cat = declCategory(p.info);
+      const width = (cat === 1 || cat === 2) ? scalarWidthRank(p.info.baseType) : 0;
+      sortable.push({
+        rec: p.rec,
+        cat,
+        width,
+        initRank: p.info.hasInit ? 1 : 0,
+        origIdx: i,
+      });
     } else {
+      // Dependent / non-zero initializers keep exact original evaluation order
       inits.push(p.rec);
     }
   }
 
-  uninit.sort((a, b) => (a.cat - b.cat) || (a.origIdx - b.origIdx));
-  return [...zeroArrays, ...uninit.map((u) => u.rec), ...inits];
+  sortable.sort((a, b) => (
+    (a.cat - b.cat) ||
+    (b.width - a.width) ||
+    (a.initRank - b.initRank) ||
+    (a.origIdx - b.origIdx)
+  ));
+  return [...sortable.map((u) => u.rec), ...inits];
 }
 
 function alignDeclComments(decls, options = {}) {
