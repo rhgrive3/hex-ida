@@ -2976,7 +2976,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
   }
 
-  // 1d. Propagate double return type when a rewritten ret:'d0' call is the sole return producer
+  // 1d. Propagate double return type when a rewritten ret:'d0' call genuinely flows to return
   if (rewroteD0Call) {
     const d0SigM = out.match(/^(uint64|int)(\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)(?:\s*\/\/[^\n]*)?\n\{)/m);
     if (d0SigM) {
@@ -2984,26 +2984,65 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const body = out.slice(bodyStart);
       const bodyLines = body.split('\n');
       const isX0DeclLine = (line) => /^\s*(?:uint64|int64_t|uint32_t|int32_t|int|uintptr_t)\s+x0\b/.test(line);
+      const isD0DeclLine = (line) => /^\s*(?:double|float)\s+d0\b/.test(line);
       const isX0AssignLine = (line) => !isX0DeclLine(line) && /(?:^|[{;])\s*x0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(line);
-      const isD0AssignLine = (line) => !/^\s*(?:double|float)\s+d0\b/.test(line) && /(?:^|[{;])\s*d0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(line);
+      const isD0AssignLine = (line) => !isD0DeclLine(line) && /(?:^|[{;])\s*d0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(line);
+      const isD0ConsumedAsNonReturn = (stmt) => (
+        /\(\s*(?:(?:unsigned|signed)\s+)?(?:char|short|int|long(?:\s+long)?|u?int(?:8|16|32|64)(?:_t)?|intptr_t|uintptr_t|size_t|ssize_t|bool|_Bool)\s*\)\s*\(?\s*d0\b/.test(stmt)
+        || /\bd0\b\s*(?:==|!=|<=|>=|<|>)|(?:==|!=|<=|>=|<|>)\s*\(?\s*d0\b/.test(stmt)
+        || /(?:^|[{;])\s*x\d+\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)[^;]*\bd0\b/.test(stmt)
+      );
       const returnX0Re = /\breturn\s+(?:\((?:int32_t|int|uint64)\)\s*)?x0\s*;/;
       const returnLines = [];
       for (let li = 0; li < bodyLines.length; li += 1) {
         if (/\breturn\b/.test(bodyLines[li])) returnLines.push(li);
       }
-      const x0NeverAssigned = !bodyLines.some(isX0AssignLine);
       const hasReturnX0 = returnLines.some((li) => returnX0Re.test(bodyLines[li]));
       const allReturnsCompatible = returnLines.length > 0 && returnLines.every((li) => {
         const line = bodyLines[li];
         if (returnX0Re.test(line)) {
-          if (x0NeverAssigned) return true;
-          // Check statements before `return ... x0;` on the same line first
+          // Check statements before `return ... x0;` on the same line in reverse order
           const beforeRet = line.slice(0, line.search(/\breturn\b/));
-          if (/(?:^|[{;])\s*x0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(beforeRet)) return false;
-          if (/(?:^|[{;])\s*d0\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.test(beforeRet)) return true;
+          const sameLineStmts = beforeRet.split(';').reverse();
+          for (const seg of sameLineStmts) {
+            if (!seg.trim()) continue;
+            if (isX0AssignLine(seg)) return false;
+            if (isD0AssignLine(seg)) return true;
+            if (isD0ConsumedAsNonReturn(seg)) return false;
+          }
+          // Scan backward; reject if x0 is assigned or d0 is consumed (int cast / cmp / int-reg assign)
+          // before a dominating d0 assignment. When stepping into a closed sub-block (e.g. if/else),
+          // keep scanning across sibling branches so an x0 restore in a sibling branch is not missed.
+          let subBlockDepth = 0;
+          let foundD0InSubblock = false;
+          let branchSawD0 = false;
           for (let j = li - 1; j >= 0; j -= 1) {
-            if (isX0AssignLine(bodyLines[j])) return false;
-            if (isD0AssignLine(bodyLines[j])) return true;
+            const cur = bodyLines[j];
+            const isElsePivot = /^\s*\}\s*else\b/.test(cur);
+            if (isElsePivot) {
+              if (subBlockDepth > 0) branchSawD0 = false;
+              continue;
+            }
+            const closeCount = (cur.match(/\}/g) || []).length;
+            const openCount = (cur.match(/\{/g) || []).length;
+            if (closeCount > 0) {
+              if (subBlockDepth === 0) branchSawD0 = false;
+              subBlockDepth += closeCount;
+            }
+            if (subBlockDepth === 0 || !branchSawD0) {
+              if (isX0AssignLine(cur)) return false;
+              if (isD0AssignLine(cur)) {
+                if (subBlockDepth === 0) return true;
+                foundD0InSubblock = true;
+                branchSawD0 = true;
+              } else if (isD0ConsumedAsNonReturn(cur)) {
+                return false;
+              }
+            }
+            if (openCount > 0 && subBlockDepth > 0) {
+              subBlockDepth = Math.max(0, subBlockDepth - openCount);
+              if (subBlockDepth === 0 && foundD0InSubblock) return true;
+            }
           }
           return false;
         }
@@ -3235,6 +3274,195 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
     if (resolvedFuncPtrGlobals.length > 0 || resolvedRoStringGlobals.length > 0) {
       out = out.replace(/\n{3,}/g, '\n\n');
+    }
+  }
+
+  // 2b. Cluster nearby writable .data/.bss standalone global buffers into a single contiguous backing buffer
+  if (out.includes('__hex_global_')) {
+    const getWritableDataSectionInfo = (addr) => {
+      if (elfInfoShared) {
+        for (const sec of elfInfoShared.secs) {
+          if (sec.size > 0n && sec.addr > 0n && addr >= sec.addr && addr < sec.addr + sec.size) {
+            if ((sec.flags & 0x4n) !== 0n) return null;
+            const isWritable = (sec.flags & 0x1n) !== 0n
+              || sec.type === 8
+              || sec.name === '.bss'
+              || sec.name.startsWith('.bss.')
+              || sec.name === '.data'
+              || sec.name.startsWith('.data.');
+            if (!isWritable) return null;
+            return {
+              key: sec.name || String(sec.addr),
+              start: sec.addr,
+              size: sec.size,
+              end: sec.addr + sec.size,
+            };
+          }
+        }
+        return null;
+      }
+      if (Array.isArray(sections)) {
+        for (const sec of sections) {
+          if (!sec) continue;
+          let start, size;
+          try {
+            start = BigInt(sec.address ?? sec.vmAddr ?? sec.addr ?? 0);
+            size = BigInt(sec.size ?? 0);
+          } catch { continue; }
+          if (size > 0n && addr >= start && addr < start + size) {
+            if (sec.executable === true || sec.isCode === true) return null;
+            const sname = String(sec.name ?? sec.sectname ?? '');
+            const isExplicitRo = sec.writable === false || sec.isWritable === false;
+            const isWritable = !isExplicitRo && (
+              sec.writable === true
+              || sec.isWritable === true
+              || Boolean(sec.nobits)
+              || sec.type === 'SHT_NOBITS'
+              || (typeof sec.permissions === 'string' && sec.permissions.includes('w'))
+              || sname === '.data'
+              || sname.startsWith('.data.')
+              || sname === '.bss'
+              || sname.startsWith('.bss.')
+              || sname === '__data'
+              || sname === '__DATA,__data'
+              || sname === '__bss'
+              || sname === '__DATA,__bss'
+              || sname === '__common'
+              || sname === '__DATA,__common'
+            );
+            if (!isWritable) return null;
+            return {
+              key: sname || String(start),
+              start,
+              size,
+              end: start + size,
+            };
+          }
+        }
+        return null;
+      }
+      return null;
+    };
+
+    const hasSectionMeta = Boolean(elfInfoShared || Array.isArray(sections));
+    const clusterBufDeclRe = /^static\s+(?:_Alignas\(\d+\)\s+)?(uint64|uint8_t)\s+__hex_global_([0-9A-Fa-f]+)_buf\[(\d+)\]\s*=\s*\{[^\n]*\};$/gm;
+    const seenHex = new Set();
+    const eligible = [];
+    let cm;
+    while ((cm = clusterBufDeclRe.exec(out)) !== null) {
+      const elemType = cm[1];
+      const hex = cm[2];
+      const count = Number(cm[3]);
+      if (seenHex.has(hex)) continue;
+      if (!new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'm').test(out)) {
+        continue;
+      }
+      const addr = BigInt(`0x${hex}`);
+      const secInfo = getWritableDataSectionInfo(addr);
+      if (hasSectionMeta) {
+        if (!secInfo) continue;
+      } else if (elemType !== 'uint64') {
+        continue;
+      }
+      seenHex.add(hex);
+      eligible.push({ hex, addr, elemType, count, secInfo, declIndex: cm.index });
+    }
+
+    if (eligible.length > 0) {
+      eligible.sort((a, b) => (a.addr < b.addr ? -1 : (a.addr > b.addr ? 1 : 0)));
+      const MAX_CLUSTER_SPAN = 65536n;
+      const MAX_CLUSTER_BUF = 262144;
+      const clusters = [];
+      for (const entry of eligible) {
+        const prev = clusters.length > 0 ? clusters[clusters.length - 1] : null;
+        const sameSec = prev
+          && (prev[0].secInfo && entry.secInfo
+            ? prev[0].secInfo.key === entry.secInfo.key
+            : (!prev[0].secInfo && !entry.secInfo));
+        if (sameSec && (entry.addr - prev[0].addr) <= MAX_CLUSTER_SPAN) {
+          prev.push(entry);
+        } else {
+          clusters.push([entry]);
+        }
+      }
+
+      let clusteredAny = false;
+      for (const cluster of clusters) {
+        const base = cluster[0];
+        const last = cluster[cluster.length - 1];
+        const span = Number(last.addr - base.addr);
+        const secRemaining = base.secInfo ? Number(base.secInfo.end - base.addr) : 0;
+        const needsResizeSingle = cluster.length === 1
+          && base.elemType === 'uint64'
+          && secRemaining > base.count * 8;
+        if (cluster.length < 2 && !needsResizeSingle) continue;
+
+        const rawBytes = Math.max(16384, span + 8192, secRemaining);
+        const bufBytes = Math.min(MAX_CLUSTER_BUF, Math.ceil(rawBytes / 16) * 16);
+
+        let initBytes = null;
+        let lastNonZero = -1;
+        if (readBytes || fileBytes) {
+          const readLen = Math.min(bufBytes, secRemaining > 0 ? secRemaining : (span + 256));
+          if (readLen > 0) {
+            initBytes = readBinaryBytesAt(base.addr, readLen, { readBytes, fileBytes, sections });
+            if (initBytes && initBytes.length > 0) {
+              for (let bi = initBytes.length - 1; bi >= 0; bi -= 1) {
+                if (initBytes[bi] !== 0) {
+                  lastNonZero = bi;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        const blockLines = [];
+        if (lastNonZero >= 0) {
+          needUint8 = true;
+          const hexParts = new Array(lastNonZero + 1);
+          for (let bi = 0; bi <= lastNonZero; bi += 1) hexParts[bi] = HEX_BYTE_LUT[initBytes[bi]];
+          blockLines.push(`static _Alignas(16) uint8_t __hex_global_${base.hex}_buf[${bufBytes}] = { ${hexParts.join(', ')} };`);
+        } else {
+          blockLines.push(`static _Alignas(16) uint64 __hex_global_${base.hex}_buf[${bufBytes / 8}] = {0};`);
+        }
+        for (const m of cluster) {
+          const delta = Number(m.addr - base.addr);
+          if (delta === 0) {
+            blockLines.push(`#define global_${m.hex} (__hex_global_${base.hex}_buf[0])`);
+          } else {
+            needUint8 = true;
+            blockLines.push(`#define global_${m.hex} (*(uint64 *)((uint8_t *)__hex_global_${base.hex}_buf + ${delta}))`);
+          }
+        }
+        const clusterBlock = blockLines.join('\n');
+
+        let anchor = cluster[0];
+        for (const m of cluster) {
+          if (m.declIndex < anchor.declIndex) anchor = m;
+        }
+        for (const m of cluster) {
+          out = out.replace(
+            new RegExp(`^#define\\s+global_${m.hex}\\s+\\(__hex_global_${m.hex}_buf\\[0\\]\\)\\n?`, 'gm'),
+            '',
+          );
+          if (m !== anchor) {
+            out = out.replace(
+              new RegExp(`^static\\s+(?:_Alignas\\(\\d+\\)\\s+)?(?:uint64|uint8_t)\\s+__hex_global_${m.hex}_buf\\[\\d+\\]\\s*=\\s*\\{[^\\n]*\\};\\n?`, 'gm'),
+              '',
+            );
+          }
+        }
+        out = out.replace(
+          new RegExp(`^static\\s+(?:_Alignas\\(\\d+\\)\\s+)?(?:uint64|uint8_t)\\s+__hex_global_${anchor.hex}_buf\\[\\d+\\]\\s*=\\s*\\{[^\\n]*\\};$`, 'm'),
+          () => clusterBlock,
+        );
+        clusteredAny = true;
+        changed = true;
+      }
+      if (clusteredAny) {
+        out = out.replace(/\n{3,}/g, '\n\n');
+      }
     }
   }
 

@@ -565,3 +565,171 @@ test('postprocessWasmGeneralC propagates double return type when a ret:d0 libc c
   assert.match(floorOut.text, /return \(int32_t\)x0;/);
   assert.doesNotMatch(floorOut.text, /^double func2/m);
 });
+
+test('postprocessWasmGeneralC does not promote to double when ret:d0 result is consumed by int cast, comparison, or sibling x0 restore', () => {
+  const symbolFor = (addr) => {
+    if (addr === 0x660n) return 'sqrt@plt';
+    if (addr === 0x680n) return 'sin@plt';
+    if (addr === 0x690n) return 'cos@plt';
+    return null;
+  };
+
+  // Case 1: sqrt(d0) only computes loop bound `(uint32_t)(int64_t)d0` while x0 holds integer result
+  const loopBoundRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'typedef __INT32_TYPE__ int32_t;',
+    'typedef __INT64_TYPE__ int64_t;',
+    'uint64 sub_660 (__HEX_ANY_ARGS);',
+    'int func_loop(uint64 a1)',
+    '{',
+    '    uint32_t local_sp_3c = 0;',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = 0;',
+    '    uint64 x19 = 2;',
+    '    double d0 = 0.0;',
+    '    double d8 = (double)(int32_t)x0;',
+    '    x0 = 0;',
+    '    while (1) {',
+    '        if (d8 < 0.0) {',
+    '            d0 = d8;',
+    '            local_sp_3c = (uint32_t)x0;',
+    '            x0 = sub_660(/* arguments unknown */);',
+    '            x0 = local_sp_3c;',
+    '        } else {',
+    '            d0 = sqrt(d8);',
+    '        }',
+    '        x1 = (uint32_t)(int64_t)d0;',
+    '        if ((int32_t)x1 < (int32_t)x19) { return (int32_t)x0; }',
+    '        x19 = (uint32_t)(x19 + 1);',
+    '        x0 = 1;',
+    '    }',
+    '}',
+  ].join('\n');
+  const loopOut = postprocessWasmGeneralC(loopBoundRaw, { symbolFor });
+  assert.match(loopOut.text, /^int func_loop\(uint64 a1\)$/m);
+  assert.match(loopOut.text, /return \(int32_t\)x0;/);
+  assert.doesNotMatch(loopOut.text, /^double func_loop/m);
+  assert.doesNotMatch(loopOut.text, /\breturn d0;/);
+  const loopCheck = clangSyntaxOkHost(loopOut.text);
+  assert.equal(loopCheck.ok, true, `loop syntax check failed: ${errorTail(loopCheck.stderr)}`);
+
+  // Case 2: d0 is consumed by a comparison before returning x0 -> must NOT promote
+  const cmpRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_660 (__HEX_ANY_ARGS);',
+    'uint64 func_cmp(uint64 a1, double fa1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    double d0 = fa1;',
+    '    x0 = sub_660(/* arguments unknown */);',
+    '    if (d0 < 1.0) { return x0; }',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const cmpOut = postprocessWasmGeneralC(cmpRaw, { symbolFor });
+  assert.match(cmpOut.text, /^uint64 func_cmp\(uint64 a1, double fa1\)$/m);
+  assert.doesNotMatch(cmpOut.text, /^double func_cmp/m);
+
+  // Case 3: both if/else branches produce d0 and flow directly to return x0 -> SHOULD promote
+  const branchD0Raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_680 (__HEX_ANY_ARGS);',
+    'uint64 sub_690 (__HEX_ANY_ARGS);',
+    'uint64 func_branch(uint64 a1, double fa1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    double d0 = fa1;',
+    '    if (x0 != 0) {',
+    '        x0 = sub_680(/* arguments unknown */);',
+    '    } else {',
+    '        x0 = sub_690(/* arguments unknown */);',
+    '    }',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const branchOut = postprocessWasmGeneralC(branchD0Raw, { symbolFor });
+  assert.match(branchOut.text, /^double func_branch\(uint64 a1, double fa1\)$/m);
+  assert.match(branchOut.text, /\breturn d0;/);
+  const branchCheck = clangSyntaxOkHost(branchOut.text);
+  assert.equal(branchCheck.ok, true, `branch syntax check failed: ${errorTail(branchCheck.stderr)}`);
+});
+
+test('postprocessWasmGeneralC clusters nearby writable .bss/.data globals into a single contiguous backing buffer', () => {
+  // Case 1: nearby .bss globals (declared in reverse order) share one contiguous buffer with exact byte delta
+  const bssSections = [
+    { name: '.bss', address: 0x20098n, size: 0x15e8n, nobits: true, writable: true },
+  ];
+  const bssRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_200D4_buf[512] = {0};',
+    '#define global_200D4 (__hex_global_200D4_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_200A0_buf[512] = {0};',
+    '#define global_200A0 (__hex_global_200A0_buf[0])',
+    'uint64 func_bss(void)',
+    '{',
+    '    uintptr_t p0 = (uintptr_t)&global_200A0;',
+    '    uintptr_t p1 = (uintptr_t)&global_200D4;',
+    '    return (uint64)(p1 - p0);',
+    '}',
+  ].join('\n');
+  const bssOut = postprocessWasmGeneralC(bssRaw, { sections: bssSections });
+  assert.match(bssOut.text, /static _Alignas\(16\) uint64 __hex_global_200A0_buf\[2048\] = \{0\};/);
+  assert.match(bssOut.text, /#define global_200A0 \(__hex_global_200A0_buf\[0\]\)/);
+  assert.match(bssOut.text, /#define global_200D4 \(\*\(uint64 \*\)\(\(uint8_t \*\)__hex_global_200A0_buf \+ 52\)\)/);
+  assert.doesNotMatch(bssOut.text, /__hex_global_200D4_buf/);
+  assert.match(bssOut.text, /typedef __UINT8_TYPE__ uint8_t;/);
+  const bssCheck = clangSyntaxOkHost(bssOut.text);
+  assert.equal(bssCheck.ok, true, `bss cluster syntax check failed: ${errorTail(bssCheck.stderr)}`);
+
+  // Case 2: nearby initialized .data globals preserve exact initial bytes while .rodata strings and distant .bss stay separate
+  const roBytes = new TextEncoder().encode('Hello\0');
+  const dataBytes = new Uint8Array(64);
+  dataBytes.set(new TextEncoder().encode('Hi\0'), 0);
+  dataBytes[32] = 0x2a;
+  const fileBytes = new Uint8Array(roBytes.length + dataBytes.length);
+  fileBytes.set(roBytes, 0);
+  fileBytes.set(dataBytes, roBytes.length);
+  const mixedSections = [
+    { name: '.rodata', address: 0x2000n, size: BigInt(roBytes.length), offset: 0, writable: false },
+    { name: '.data', address: 0x3000n, size: BigInt(dataBytes.length), offset: roBytes.length, writable: true },
+    { name: '.bss', address: 0x20000n, size: 0x30000n, nobits: true, writable: true },
+  ];
+  const mixedRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_2000_buf[512] = {0};',
+    '#define global_2000 (__hex_global_2000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_3000_buf[512] = {0};',
+    '#define global_3000 (__hex_global_3000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_3020_buf[512] = {0};',
+    '#define global_3020 (__hex_global_3020_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_20000_buf[512] = {0};',
+    '#define global_20000 (__hex_global_20000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_40000_buf[512] = {0};',
+    '#define global_40000 (__hex_global_40000_buf[0])',
+    'uint64 func_mixed(void)',
+    '{',
+    '    uintptr_t a = (uintptr_t)&global_2000;',
+    '    uintptr_t b = (uintptr_t)&global_3000;',
+    '    uintptr_t c = (uintptr_t)&global_3020;',
+    '    uintptr_t d = (uintptr_t)&global_20000;',
+    '    uintptr_t e = (uintptr_t)&global_40000;',
+    '    return (uint64)(a + b + c + d + e);',
+    '}',
+  ].join('\n');
+  const mixedOut = postprocessWasmGeneralC(mixedRaw, { fileBytes, sections: mixedSections });
+  // .rodata string remains a C string literal
+  assert.match(mixedOut.text, /#define global_2000 \("Hello"\[0\]\)/);
+  // .data globals 0x3000 and 0x3020 clustered with exact initial bytes (0x48='H', 0x69='i', ..., 0x2A at offset 32)
+  assert.match(mixedOut.text, /static _Alignas\(16\) uint8_t __hex_global_3000_buf\[16384\] = \{ 0x48, 0x69, (?:0x00, ){30}0x2a \};/);
+  assert.match(mixedOut.text, /#define global_3000 \(__hex_global_3000_buf\[0\]\)/);
+  assert.match(mixedOut.text, /#define global_3020 \(\*\(uint64 \*\)\(\(uint8_t \*\)__hex_global_3000_buf \+ 32\)\)/);
+  assert.doesNotMatch(mixedOut.text, /__hex_global_3020_buf/);
+  // Far-apart .bss globals (> 65536 bytes apart) stay separate
+  assert.match(mixedOut.text, /__hex_global_20000_buf/);
+  assert.match(mixedOut.text, /__hex_global_40000_buf/);
+  const mixedCheck = clangSyntaxOkHost(mixedOut.text);
+  assert.equal(mixedCheck.ok, true, `mixed cluster syntax check failed: ${errorTail(mixedCheck.stderr)}`);
+});
