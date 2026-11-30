@@ -25,7 +25,7 @@
  */
 
 import { cStringLiteral } from './string-literals.js';
-import { knownCallSignature } from './call-prototypes.js';
+import { knownCallSignature, normalizeExternalSymbol } from './call-prototypes.js';
 
 const KEYWORDS = new Set([
   'if', 'else', 'while', 'for', 'do', 'return', 'goto', 'switch', 'case',
@@ -56,11 +56,29 @@ const LIMIT_CONSTANTS = new Map([
   [0xFFFFFFFFFFFFFFFFn, 'UINT64_MAX'],
 ]);
 
+const EXTRA_PARAM_TYPES = new Map([
+  ['printf_chk', ['int', 'ptr']],
+  ['fprintf_chk', ['ptr', 'int', 'ptr']],
+  ['sprintf_chk', ['ptr', 'int', 'size', 'ptr']],
+  ['snprintf_chk', ['ptr', 'size', 'int', 'size', 'ptr']],
+  ['vprintf_chk', ['int', 'ptr', 'ptr']],
+  ['vfprintf_chk', ['ptr', 'int', 'ptr', 'ptr']],
+  ['vsprintf_chk', ['ptr', 'int', 'size', 'ptr', 'ptr']],
+  ['vsnprintf_chk', ['ptr', 'size', 'int', 'size', 'ptr', 'ptr']],
+  ['memcpy_chk', ['ptr', 'ptr', 'size', 'size']],
+  ['memmove_chk', ['ptr', 'ptr', 'size', 'size']],
+  ['memset_chk', ['ptr', 'int', 'size', 'size']],
+  ['strcpy_chk', ['ptr', 'ptr', 'size']],
+  ['strncpy_chk', ['ptr', 'ptr', 'size', 'size']],
+  ['strcat_chk', ['ptr', 'ptr', 'size']],
+  ['strncat_chk', ['ptr', 'ptr', 'size', 'size']],
+]);
+
 const BITMASK_CONSTANTS = new Map([
   [0x80000000n, 'sign bit'],
   [0x8000000000000000n, 'sign bit'],
-  [0x7FFFFFFFn, 'INT32_MAX'],
-  [0x7FFFFFFFFFFFFFFFn, 'INT64_MAX'],
+  [0x7FFFFFFFn, 'clear sign bit'],
+  [0x7FFFFFFFFFFFFFFFn, 'clear sign bit'],
 ]);
 
 // Bitmask flags returned by `scanHexFlags`.
@@ -68,6 +86,7 @@ const HEX_ANY = 1;
 const HEX_2_PRINTABLE = 2;
 const HEX_3_PLUS = 4;
 const HEX_LIMIT_CAND = 8;
+const HEX_16_ASCII = 16;
 
 // Pre-compiled module-level RegExps (linear-time, no per-line compilation).
 const INTERESTING_LINE_RE = /0[xX]|\b(?:global|sub)_/;
@@ -86,7 +105,13 @@ const BARE_SP_CMT_RE = /^\/\/\s*\[\s*(sp|fp)\s*\]\s*$/i;
 
 const CALL_HEAD_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
 const HEX_TOKEN_RE = /\b0[xX][0-9A-Fa-f]+[uUlL]*\b/g;
-const CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?char\s*\*|(?:const\s+)?void\s*\*|unsigned\s+__int64|uintptr_t|uint64_t|uint64)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/;
+const CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}(?:(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)|\(\s*(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*\))\s*$/;
+const CALL_ARG_IDENT_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}([A-Za-z_][A-Za-z0-9_]*)\s*$/;
+const STR_VAR_ASSIGN_RE = /^(?:(?:const\s+)?(?:char\s*\*|void\s*\*|unsigned\s+__int64|__int64|uintptr_t|uint64_t|uint64)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+?)\s*;$/;
+const SIMPLE_ASSIGN_LHS_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/;
+const CTRL_HEAD_RE = /^(?:else|while|for|do|switch|case|default|goto)\b/;
+const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*\s*:$/;
+const HEUR_LIT_ONLY_RE = /^__hexlit(\d+)__$/;
 const CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned\s+__int64|uint64_t|uint64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g;
 const REMAINING_ADDR_RE = /&\s*(global_[0-9A-Fa-f]+)\b|\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/g;
 const SUB_REF_RE = /\b(sub_([0-9A-Fa-f]+))\b/g;
@@ -94,7 +119,8 @@ const FN_PTR_CALL_RE = /\(\s*\*?\s*\([^()]*\(\s*\*[^()]*\)\s*\([^()]*\)\s*\)\s*(
 const GLOBAL_REF_RE = /\b(global_([0-9A-Fa-f]+))\b/g;
 const RAW_DEREF_RE = /\*\s*\(\s*[^()]*\*\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\b/g;
 const CASE_HEX2_RE = /^case\s+(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*:/;
-const CMP_HEX2_RE = /(?:==|!=|<=|>=|<|>)\s*(0[xX][0-9A-Fa-f]{2}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*(?:==|!=|<=|>=|<|>)/g;
+const CMP_HEX2_RE = /(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))\s*(0[xX][0-9A-Fa-f]{2}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))/g;
+const CMP_HEX16_RE = /(?:==|!=)\s*(0[xX][0-9A-Fa-f]{16}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{16}[uUlL]*)\s*(?:==|!=)/g;
 const BITMASK_HEX_RE = /(?<![&|])([&|^])(?![&|=])\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const LIMIT_HEX_RE = /(?:==|!=|<=|>=|<|>|=(?!=)|\breturn)\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 
@@ -166,6 +192,7 @@ function scanHexFlags(code) {
       flags |= HEX_3_PLUS;
       // Only 8- or 16-digit 7F..F / 80..0 / FF..F can match LIMIT_CONSTANTS or BITMASK_CONSTANTS.
       if (digits === 8 || digits === 16) {
+        if (digits === 16) flags |= HEX_16_ASCII;
         const d0 = code.charCodeAt(idx + 2);
         const dLast = code.charCodeAt(j - 1);
         if ((d0 === 56 /* '8' */ && dLast === 48 /* '0' */)
@@ -175,7 +202,7 @@ function scanHexFlags(code) {
         }
       }
     }
-    if (flags === 15) break;
+    if (flags === 31) break;
   }
   return flags;
 }
@@ -311,12 +338,45 @@ function makeSymbolLookup(symbolAt) {
   return null;
 }
 
+/** Resolves parameter types for libc and fortified `*_chk` calls. */
+function callParamTypes(name) {
+  const known = knownCallSignature(name);
+  if (known && Array.isArray(known.paramTypes)) return known.paramTypes;
+  const norm = known ? known.name : normalizeExternalSymbol(name);
+  return EXTRA_PARAM_TYPES.get(norm) ?? null;
+}
+
 /** Formats an ASCII printable byte (0x20..0x7E) as a C char literal. */
 function asciiCharLiteral(byte) {
   if (byte < 0x20 || byte > 0x7E) return null;
   if (byte === 0x27) return "'\\''";
   if (byte === 0x5C) return "'\\\\'";
   return `'${String.fromCharCode(byte)}'`;
+}
+
+/**
+ * Decodes an 8-byte (16 hex digit) little-endian constant into a C string literal
+ * when every byte is printable ASCII (0x20..0x7E) and at least 4 bytes are letters
+ * (e.g. GCC O2 inlined 8-byte `memcmp` chunks like `"BinBench"`).
+ */
+function decodeLittleEndianAscii8(raw) {
+  let end = raw.length;
+  while (end > 2) {
+    const c = raw.charCodeAt(end - 1);
+    if (c === 117 || c === 85 || c === 108 || c === 76) end--;
+    else break;
+  }
+  if (end - 2 !== 16) return null;
+  let out = '';
+  let letters = 0;
+  for (let i = end - 2; i >= 2; i -= 2) {
+    const byte = parseInt(raw.slice(i, i + 2), 16);
+    if (byte < 0x20 || byte > 0x7E) return null;
+    if ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)) letters++;
+    out += String.fromCharCode(byte);
+  }
+  if (letters < 4) return null;
+  return cStringLiteral(out);
 }
 
 /** Appends a factual note to an existing `// ...` comment without duplicating it. */
@@ -435,8 +495,7 @@ function collectNonPtrSpans(code) {
     const name = m[1];
     if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
     const isPureNonPtr = PURE_NON_PTR_CALLS.has(name);
-    const known = isPureNonPtr ? null : knownCallSignature(name);
-    const paramTypes = known && Array.isArray(known.paramTypes) ? known.paramTypes : null;
+    const paramTypes = isPureNonPtr ? null : callParamTypes(name);
     if (!isPureNonPtr && !paramTypes) continue;
     const open = m.index + m[0].length - 1;
     const close = matchParen(code, open);
@@ -500,6 +559,8 @@ function run(recs, options) {
 
   let anyChanged = false;
   const out = new Array(recs.length);
+  // Straight-line basic-block map from local/param name -> quoted C string literal.
+  let strVars = null;
 
   for (let idx = 0; idx < recs.length; idx++) {
     const r = recs[idx];
@@ -524,10 +585,14 @@ function run(recs, options) {
       cmt = normalizeRegStackComment(cmt);
     }
 
-    // Fast path: skip compiler prelude byte-array buffers and lines with no hex/`global_`/`sub_` tokens.
-    if ((code.length > 200 && code.charCodeAt(0) === 115 /* s */ && code.startsWith('static _Alignas(')
-         && code.indexOf('__hex_global_') !== -1 && code.indexOf('= { 0x') !== -1)
-        || !quickRe.test(code)) {
+    // Fast path: skip compiler prelude byte-array buffers and lines with no hex/`global_`/`sub_` tokens
+    // unless a tracked straight-line string-pointer variable or string literal assignment is active.
+    const hasTrackedStrVars = strVars !== null && strVars.size > 0;
+    const hasExistingLit = lits.length > 0 && code.indexOf('__hexlit') !== -1;
+    const isPreludeBuf = code.length > 200 && code.charCodeAt(0) === 115 /* s */
+      && code.startsWith('static _Alignas(') && code.indexOf('__hex_global_') !== -1
+      && code.indexOf('= { 0x') !== -1;
+    if (isPreludeBuf || (!quickRe.test(code) && !hasTrackedStrVars && !hasExistingLit)) {
       if (cmt !== origCmt) {
         anyChanged = true;
         out[idx] = { ...r, code, lits, cmt };
@@ -535,6 +600,15 @@ function run(recs, options) {
         out[idx] = r;
       }
       continue;
+    }
+
+    let isBlockBoundary = false;
+    if (hasTrackedStrVars) {
+      const t0 = code.trimStart();
+      const fc = t0.length > 0 ? t0.charCodeAt(0) : 0;
+      isBlockBoundary = fc === 123 /* { */ || fc === 125 /* } */
+        || CTRL_HEAD_RE.test(t0) || LABEL_LINE_RE.test(t0);
+      if (isBlockBoundary) strVars.clear();
     }
 
     const hexFlags = scanHexFlags(code);
@@ -559,8 +633,7 @@ function run(recs, options) {
           if (close < 0) continue;
 
           const isPureNonPtr = PURE_NON_PTR_CALLS.has(name);
-          const known = isPureNonPtr ? null : knownCallSignature(name);
-          const paramTypes = known && Array.isArray(known.paramTypes) ? known.paramTypes : null;
+          const paramTypes = isPureNonPtr ? null : callParamTypes(name);
           const argSpans = splitTopSpansRange(code, open + 1, close, 44 /* , */);
 
           let touched = false;
@@ -590,7 +663,7 @@ function run(recs, options) {
               nextArgs[argIdx] = arg.text;
               continue;
             }
-            const text = lookupStr(am[1]);
+            const text = lookupStr(am[1] ?? am[2]);
             if (text == null) {
               nextArgs[argIdx] = arg.text;
               continue;
@@ -659,6 +732,85 @@ function run(recs, options) {
             annotatedAddresses.add(addrVal);
           }
           break;
+        }
+      }
+    }
+
+    // 1b. Straight-line string-pointer variable tracking: annotate pointer-context calls
+    // using a local/param that was just bound to a resolved string literal in this block.
+    const mayBindStrVar = code.indexOf('=') !== -1 && (hasExistingLit || lits !== origLits || annotatedAddresses !== null || (cmt.length > 0 && cmt.indexOf('"') !== -1));
+    if (!isBlockBoundary && ((strVars !== null && strVars.size > 0) || mayBindStrVar)) {
+      const trimmedStart = code.trimStart();
+      // Check pointer-context call uses of currently tracked string-pointer variables.
+      if (strVars && strVars.size > 0 && !cmt && lits.length === 0 && code.indexOf('(') !== -1) {
+        CALL_HEAD_RE.lastIndex = 0;
+        let cm;
+        let foundStrVar = null;
+        while ((cm = CALL_HEAD_RE.exec(code)) !== null && !foundStrVar) {
+          const name = cm[1];
+          if (KEYWORDS.has(name) || TYPE_WORDS.has(name) || PURE_NON_PTR_CALLS.has(name)) continue;
+          const open = cm.index + cm[0].length - 1;
+          const close = matchParen(code, open);
+          if (close < 0) continue;
+          const paramTypes = callParamTypes(name);
+          const argSpans = splitTopSpansRange(code, open + 1, close, 44 /* , */);
+          for (let argIdx = 0; argIdx < argSpans.length; argIdx++) {
+            if (paramTypes && argIdx < paramTypes.length && paramTypes[argIdx] && paramTypes[argIdx] !== 'ptr') {
+              continue;
+            }
+            const idMatch = CALL_ARG_IDENT_RE.exec(argSpans[argIdx].text);
+            if (idMatch && strVars.has(idMatch[1])) {
+              foundStrVar = strVars.get(idMatch[1]);
+              break;
+            }
+          }
+        }
+        if (foundStrVar) {
+          cmt = appendComment(cmt, foundStrVar);
+        }
+      }
+
+      // Update tracked string-pointer variables for assignments / invalidations on this line.
+      if (trimmedStart.startsWith('if') && (trimmedStart.length === 2 || !isIdentCharCode(trimmedStart.charCodeAt(2)))) {
+        if (strVars && strVars.size > 0) strVars.clear();
+      } else if (trimmedStart.startsWith('return') && (trimmedStart.length === 6 || !isIdentCharCode(trimmedStart.charCodeAt(6)))) {
+        if (strVars && strVars.size > 0) strVars.clear();
+      } else {
+        const assignMatch = STR_VAR_ASSIGN_RE.exec(trimmedStart);
+        if (assignMatch) {
+          const lhs = assignMatch[1];
+          const rhs = assignMatch[2].trim();
+          let boundQuoted = null;
+          const litOnly = HEUR_LIT_ONLY_RE.exec(rhs);
+          if (litOnly) {
+            const li = Number(litOnly[1]);
+            if (li >= 0 && li < lits.length && typeof lits[li] === 'string' && lits[li].startsWith('"')) {
+              boundQuoted = lits[li];
+            }
+          } else if (lookupStr) {
+            const rhsAddr = CALL_ARG_ADDR_RE.exec(rhs);
+            if (rhsAddr) {
+              const t = lookupStr(rhsAddr[1] ?? rhsAddr[2]);
+              if (t != null) boundQuoted = cStringLiteral(t);
+            }
+          }
+          if (boundQuoted) {
+            if (!strVars) strVars = new Map();
+            strVars.set(lhs, boundQuoted);
+          } else if (strVars) {
+            strVars.delete(lhs);
+          }
+        } else if (strVars && strVars.size > 0) {
+          const simpleLhs = SIMPLE_ASSIGN_LHS_RE.exec(trimmedStart);
+          if (simpleLhs) strVars.delete(simpleLhs[1]);
+          if (code.indexOf('&') !== -1 || code.indexOf('++') !== -1 || code.indexOf('--') !== -1) {
+            for (const v of strVars.keys()) {
+              if (code.indexOf(`&${v}`) !== -1 || code.indexOf(`${v}++`) !== -1 || code.indexOf(`${v}--`) !== -1
+                  || code.indexOf(`++${v}`) !== -1 || code.indexOf(`--${v}`) !== -1) {
+                strVars.delete(v);
+              }
+            }
+          }
         }
       }
     }
@@ -767,7 +919,12 @@ function run(recs, options) {
         while ((m = BITMASK_HEX_RE.exec(code)) !== null) {
           const v = parseHexBigInt(m[2]);
           if (v != null && (!annotatedAddresses || !annotatedAddresses.has(v)) && BITMASK_CONSTANTS.has(v)) {
-            constNote = BITMASK_CONSTANTS.get(v);
+            const op = m[1];
+            if (op !== '&' && (v === 0x7FFFFFFFn || v === 0x7FFFFFFFFFFFFFFFn)) {
+              constNote = v === 0x7FFFFFFFn ? 'INT32_MAX' : 'INT64_MAX';
+            } else {
+              constNote = BITMASK_CONSTANTS.get(v);
+            }
             break;
           }
         }
@@ -785,6 +942,21 @@ function run(recs, options) {
       }
       if (constNote) {
         cmt = `// ${constNote}`;
+      }
+    }
+
+    if (!cmt && (hexFlags & HEX_16_ASCII) !== 0 && (code.indexOf('==') !== -1 || code.indexOf('!=') !== -1)) {
+      CMP_HEX16_RE.lastIndex = 0;
+      let m;
+      while ((m = CMP_HEX16_RE.exec(code)) !== null) {
+        const raw = m[1] ?? m[2];
+        const v = parseHexBigInt(raw);
+        if (v != null && annotatedAddresses && annotatedAddresses.has(v)) continue;
+        const decoded = decodeLittleEndianAscii8(raw);
+        if (decoded) {
+          cmt = `// ${decoded}`;
+          break;
+        }
       }
     }
 
