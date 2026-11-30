@@ -5,8 +5,7 @@ on:
     paths:
       - 'js/sandbox.js'
       - 'js/plugin*.js'
-      - 'js/plugins/**'
-      - 'js/**/script*.js'
+      - 'js/script.js'
       - 'tests/sandbox.mjs'
       - 'package.json'
       - '.github/workflows/sandbox-security.yml'

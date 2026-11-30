@@ -24,3 +24,5 @@ Single source of truth for the latest ARM64 non-decompile benchmark results, der
 | 9 | 10MB `.so` (`zstd`) regression check | 2.6s, p95 413ms | 1905ms, p50 19ms, p95 161ms, RSS 738MiB | 2231ms, p50 22ms, p95 191ms, RSS 766MiB | ≤ 2.6s, p95 ≤ 413ms | **PASS** (2 consecutive) |
 | 10 | Initial section selection (`.so` / executable) | `.init` (1/790) | `zstd` `.text` (787/790), `small` `.text` (72/75), `objc` `__objc_stubs` (422/843) | `zstd` `.text` (787/790), `small` `.text` (72/75), `objc` `__objc_stubs` (422/843) | Most-populated executable section | **PASS** (2 consecutive) |
 | 11 | UI jump / search / rename / errors | p95 2586ms | `objc` p95 92ms, search 29–59ms, rename 24–53ms, err 0; `zstd` p95 1267ms | `objc` p95 85ms, search 28–72ms, rename 23–55ms, err 0; `zstd` p95 1129ms | p95 ≤ 500ms, search ≤ 200ms, err 0 | **PARTIAL / SKIPPED** (`zstd` p95 stalled 4R: max-fn decompile in `js/decompiler/**` takes ~950–1100ms) |
+
+> 注: Baseline (`b7f57b6` / R0) 列は、条件 4/7/9/11 に測定開始前の旧基準値 (`b7f57b6`, `0/1297`・`BudgetExceeded`・`2.6s / p95 413ms`・`p95 2586ms`) を、条件 5/6/10 に `round-0.md` 実測値を記載しています。

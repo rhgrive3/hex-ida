@@ -25,6 +25,8 @@ CI Runs: Run 6-A `46453542322` (12/12 jobs passed, 10 lanes completed) and Run 6
 | Initial section selection | `.init` (1/790) | `zstd` `.text` (787/790), `small` `.text` (72/75), `objc` `__objc_stubs` (422/843) | Same | Most-populated executable section | PASS (2 consecutive) |
 | UI jump / search / rename / errors | p95 2586ms | `objc` p95 92ms, search 29–59ms, rename 24–53ms, err 0 (`zstd` jump p95 1267ms) | `objc` p95 85ms, search 28–72ms, rename 23–55ms, err 0 (`zstd` jump p95 1129ms) | p95 <= 500ms, search <= 200ms, err 0 | PARTIAL (`zstd` jump p95 skipped) |
 
+> Note: The Baseline (`b7f57b6` / R0) column lists the pre-loop `b7f57b6` reference for large-binary/`zstd`/UI latency (`BudgetExceeded`, `2.6s / p95 413ms`, `p95 2586ms`) and `round-0.md` measurements for glibc boundaries/callgraph/section selection.
+
 ### Invariants & Skipped Lanes
 
 - **Constraints preserved**: 0 files modified in `js/decompiler/**`, 64 MiB `residentBytes` / 64 MiB ELF cache cap retained, and 0 fixture-specific branches or test-binary signature extractions (glibc signatures generated independently from Debian 12 glibc 2.36 static archives).
