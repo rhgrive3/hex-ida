@@ -125,7 +125,8 @@ const GLOBAL_REF_RE = /\b(global_([0-9A-Fa-f]+))\b/g;
 const RAW_DEREF_RE = /\*\s*\(\s*[^()]*\*\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\b/g;
 const CASE_HEX2_RE = /^case\s+(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*:/;
 const CMP_HEX2_RE = /(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))\s*(0[xX][0-9A-Fa-f]{2}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))/g;
-const CMP_HEX16_RE = /(?:==|!=)\s*(0[xX][0-9A-Fa-f]{16}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{16}[uUlL]*)\s*(?:==|!=)/g;
+const CMP_HEX16_RE = /(?:==|!=|\^)\s*(0[xX][0-9A-Fa-f]{14,16}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{14,16}[uUlL]*)\s*(?:==|!=|\^)/g;
+const OR_FOLD_HEX_RE = /\b(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\s*\|\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const BITMASK_HEX_RE = /(?<![&|])([&|^])(?![&|=])\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const LIMIT_HEX_RE = /(?:==|!=|<=|>=|<|>|=(?!=)|\breturn)\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const DECL_TYPE_PREFIX_RE = /^(?:(?:const|volatile|unsigned|signed|struct|union|enum)\s+)*([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:const|volatile|int|long|short|char|double|__int8|__int16|__int32|__int64|__int128))*\s*/;
@@ -219,9 +220,10 @@ function scanHexFlags(code) {
       }
     } else if (digits >= 3) {
       flags |= HEX_3_PLUS;
+      // 12..16-digit hex constants can match 7/8-byte or OR-folded ASCII memcmp chunks.
+      if (digits >= 12 && digits <= 16) flags |= HEX_16_ASCII;
       // Only 8- or 16-digit 7F..F / 80..0 / FF..F can match LIMIT_CONSTANTS or BITMASK_CONSTANTS.
       if (digits === 8 || digits === 16) {
-        if (digits === 16) flags |= HEX_16_ASCII;
         const d0 = code.charCodeAt(idx + 2);
         const dLast = code.charCodeAt(j - 1);
         if ((d0 === 56 /* '8' */ && dLast === 48 /* '0' */)
@@ -390,6 +392,21 @@ function asciiCharLiteral(byte) {
  * when every byte is printable ASCII (0x20..0x7E) and at least 4 bytes are letters
  * (e.g. GCC O2 inlined 8-byte `memcmp` chunks like `"BinBench"`).
  */
+function decodeLittleEndianAsciiBigInt(val, byteCount) {
+  let out = '';
+  let letters = 0;
+  let cur = val;
+  for (let i = 0; i < byteCount; i++) {
+    const byte = Number(cur & 0xFFn);
+    cur >>= 8n;
+    if (byte < 0x20 || byte > 0x7E) return null;
+    if ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)) letters++;
+    out += String.fromCharCode(byte);
+  }
+  if (cur !== 0n || letters < 4) return null;
+  return cStringLiteral(out);
+}
+
 function decodeLittleEndianAscii8(raw) {
   let end = raw.length;
   while (end > 2) {
@@ -397,7 +414,8 @@ function decodeLittleEndianAscii8(raw) {
     if (c === 117 || c === 85 || c === 108 || c === 76) end--;
     else break;
   }
-  if (end - 2 !== 16) return null;
+  const digits = end - 2;
+  if (digits !== 16 && digits !== 14) return null;
   let out = '';
   let letters = 0;
   for (let i = end - 2; i >= 2; i -= 2) {
@@ -408,6 +426,44 @@ function decodeLittleEndianAscii8(raw) {
   }
   if (letters < 4) return null;
   return cStringLiteral(out);
+}
+
+/**
+ * Checks if any variable in `strVars` is mutated or address-taken inside the
+ * `{ ... }` block starting at `openIdx`, removing mutated variables while
+ * preserving loop-invariant string-pointer bindings across `do { ... }`.
+ */
+function pruneMutatedStrVarsInBlock(recs, openIdx, strVars) {
+  let depth = 0;
+  let closed = false;
+  for (let k = openIdx; k < recs.length; k++) {
+    const rk = recs[k];
+    if (!rk || rk.blank || rk.removed) continue;
+    const ck = rk.code;
+    for (let j = 0; j < ck.length; j++) {
+      const ch = ck.charCodeAt(j);
+      if (ch === 123 /* { */) depth++;
+      else if (ch === 125 /* } */) depth--;
+    }
+    if (k > openIdx && strVars.size > 0) {
+      const ts = ck.trimStart();
+      const lm = SIMPLE_ASSIGN_LHS_RE.exec(ts);
+      if (lm) strVars.delete(lm[1]);
+      if (ck.indexOf('&') !== -1 || ck.indexOf('++') !== -1 || ck.indexOf('--') !== -1) {
+        for (const v of strVars.keys()) {
+          if (ck.indexOf(`&${v}`) !== -1 || ck.indexOf(`${v}++`) !== -1 || ck.indexOf(`${v}--`) !== -1
+              || ck.indexOf(`++${v}`) !== -1 || ck.indexOf(`--${v}`) !== -1) {
+            strVars.delete(v);
+          }
+        }
+      }
+    }
+    if (depth <= 0) {
+      closed = depth === 0;
+      break;
+    }
+  }
+  if (!closed) strVars.clear();
 }
 
 /** Appends a factual note to an existing `// ...` comment without duplicating it. */
@@ -1062,9 +1118,39 @@ function run(recs, options) {
     if (hasTrackedStrVars) {
       const t0 = code.trimStart();
       const fc = t0.length > 0 ? t0.charCodeAt(0) : 0;
-      isBlockBoundary = fc === 123 /* { */ || fc === 125 /* } */
-        || CTRL_HEAD_RE.test(t0) || LABEL_LINE_RE.test(t0);
-      if (isBlockBoundary) strVars.clear();
+      const isDoHead = t0 === 'do' || t0 === 'do {';
+      if (isDoHead) {
+        let openIdx = t0 === 'do {' ? idx : -1;
+        if (openIdx < 0) {
+          for (let n = idx + 1; n < recs.length; n++) {
+            const rn = recs[n];
+            if (!rn || rn.blank || rn.removed) continue;
+            if (rn.code.trim() === '{') openIdx = n;
+            break;
+          }
+        }
+        if (openIdx >= 0) {
+          pruneMutatedStrVarsInBlock(recs, openIdx, strVars);
+        } else {
+          strVars.clear();
+        }
+        isBlockBoundary = true;
+      } else if (fc === 123 /* { */ && t0 === '{') {
+        // Opening `{` immediately after `do` already pruned strVars above; keep surviving invariant vars.
+        let prevNonBlank = null;
+        for (let p = idx - 1; p >= 0; p--) {
+          const rp = recs[p];
+          if (!rp || rp.blank || rp.removed) continue;
+          prevNonBlank = rp.code.trim();
+          break;
+        }
+        isBlockBoundary = true;
+        if (prevNonBlank !== 'do') strVars.clear();
+      } else {
+        isBlockBoundary = fc === 123 /* { */ || fc === 125 /* } */
+          || CTRL_HEAD_RE.test(t0) || LABEL_LINE_RE.test(t0);
+        if (isBlockBoundary) strVars.clear();
+      }
     }
 
     const hexFlags = scanHexFlags(code);
@@ -1404,7 +1490,23 @@ function run(recs, options) {
       }
     }
 
-    if (!cmt && (hexFlags & HEX_16_ASCII) !== 0 && (code.indexOf('==') !== -1 || code.indexOf('!=') !== -1)) {
+    if (!cmt && (hexFlags & HEX_16_ASCII) !== 0
+        && (code.indexOf('==') !== -1 || code.indexOf('!=') !== -1 || code.indexOf('^') !== -1)) {
+      const decodedHits = [];
+      if (code.indexOf('|') !== -1 && code.indexOf('^') !== -1) {
+        OR_FOLD_HEX_RE.lastIndex = 0;
+        let m;
+        while ((m = OR_FOLD_HEX_RE.exec(code)) !== null) {
+          const va = parseHexBigInt(m[1]);
+          const vb = parseHexBigInt(m[2]);
+          if (va == null || vb == null || (va & vb) !== 0n) continue;
+          const comb = va | vb;
+          if (comb <= 0xFFFFFFFFFFFFn || comb > 0xFFFFFFFFFFFFFFFFn) continue;
+          if (annotatedAddresses && annotatedAddresses.has(comb)) continue;
+          const decoded = decodeLittleEndianAsciiBigInt(comb, 8);
+          if (decoded) decodedHits.push({ pos: m.index, text: decoded });
+        }
+      }
       CMP_HEX16_RE.lastIndex = 0;
       let m;
       while ((m = CMP_HEX16_RE.exec(code)) !== null) {
@@ -1412,10 +1514,15 @@ function run(recs, options) {
         const v = parseHexBigInt(raw);
         if (v != null && annotatedAddresses && annotatedAddresses.has(v)) continue;
         const decoded = decodeLittleEndianAscii8(raw);
-        if (decoded) {
-          cmt = `// ${decoded}`;
-          break;
+        if (decoded) decodedHits.push({ pos: m.index, text: decoded });
+      }
+      if (decodedHits.length > 0) {
+        decodedHits.sort((a, b) => a.pos - b.pos);
+        const unique = [];
+        for (let di = 0; di < decodedHits.length && unique.length < 3; di++) {
+          if (!unique.includes(decodedHits[di].text)) unique.push(decodedHits[di].text);
         }
+        cmt = `// ${unique.join(', ')}`;
       }
     }
 

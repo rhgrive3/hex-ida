@@ -82,7 +82,9 @@ const BRACE_CHAR_RE = /[{}]/;
 const BRACE_INIT_END_RE = /=\s*\{[^;]*\};$/;
 const TAG_TOK_RE = /^(?:struct|union|enum)\s+/;
 const FN_PTR_REST_RE = /^\*?\s*\(\s*\*/;
-const DECL_LHS_RE = /^(\*+)?\s*([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\](?:\s*\[[^\]]*\])*)?$/;
+const DECL_LHS_RE = /^(\*(?:\s*\*)*)?\s*([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\](?:\s*\[[^\]]*\])*)?$/;
+const PTR_INIT_CAST_RE = /^\(\s*([^()]+?)\s*\)\s*([A-Za-z_][A-Za-z0-9_]*|0|NULL|nullptr)$/;
+const TERM_STMT_RE = /^(?:return\b|goto\b|break\s*;|continue\s*;)/;
 const POST_STAR_QUAL_RE = /\b(?:const|volatile|restrict)\b/;
 const SIG_END_PAREN_RE = /\)\s*$/;
 const BAD_SHORT_INIT_RE = /[{}]/;
@@ -307,7 +309,7 @@ function parseLocalDeclUncached(rec) {
       return null;
     }
 
-    const stars = dm[1] || '';
+    const stars = dm[1] ? dm[1].replace(WS_RUN_RE, '') : '';
     const name = dm[2];
     const arraySuffix = dm[3] ? dm[3].replace(WS_RUN_RE, '') : '';
     if (KEYWORDS.has(name)) return null;
@@ -540,6 +542,9 @@ function polishLayoutInner(recs, options) {
   if (doFoldDeclInit && topDecls.length && execBody.length) {
     ({ topDecls, execBody } = foldLeadingDeclInits(topDecls, execBody, bodyIndent, cloned[sigIdx], maxVarsPerLine));
   }
+  if (doFoldDeclInit && topDecls.length) {
+    topDecls = stripRedundantDeclInitCasts(topDecls, cloned[sigIdx]);
+  }
 
   // 4. Safely group homogeneous declarations (same type, pointer depth, and
   //    compatible comment class), optionally merge adjacent short initialized
@@ -558,7 +563,7 @@ function polishLayoutInner(recs, options) {
   // 6. Normalize blank lines inside execBody and assemble with exact 1 blank line
   //    between declaration block and executable body
   const polishedExec = options?.elideBraces
-    ? foldElseIfChains(elideSingleStmtBraces(removeEmptyElseBlocks(execBody)))
+    ? dropRedundantElseAfterTerminator(foldElseIfChains(elideSingleStmtBraces(removeEmptyElseBlocks(execBody))))
     : execBody;
   const cleanExec = normalizeBlankLines(polishedExec);
   const finalBody = [];
@@ -775,6 +780,83 @@ function extractParamNames(sigRec) {
     }
   }
   return params;
+}
+
+function parseTypeSpecAndStars(typeStr) {
+  const s = normSpaces(typeStr);
+  const m = /^(.*?)(\*(?:\s*\*)*)$/.exec(s);
+  if (!m) return { baseType: s, stars: '', isConst: false };
+  const baseType = normSpaces(m[1]);
+  const stars = m[2].replace(WS_RUN_RE, '');
+  return { baseType, stars, isConst: /^const|const$/.test(baseType) };
+}
+
+function extractParamTypes(sigRec) {
+  const map = new Map();
+  const code = sigRec?.code ?? '';
+  const open = code.indexOf('(');
+  const close = code.lastIndexOf(')');
+  if (open < 0 || close <= open) return map;
+  const inner = code.slice(open + 1, close).trim();
+  if (!inner || inner === 'void') return map;
+  for (const part of splitTop(inner, ',')) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === '...') continue;
+    const base = trimmed.replace(PARAM_ARR_SUFFIX_RE, '').trim();
+    const m = PARAM_TAIL_RE.exec(base);
+    if (!m) continue;
+    const name = m[1];
+    if (KEYWORDS.has(name) || KNOWN_TYPES.has(name) || TYPE_SPEC_MODIFIERS.has(name)) continue;
+    const rawType = base.slice(0, m.index).trim();
+    if (!rawType) continue;
+    map.set(name, parseTypeSpecAndStars(rawType));
+  }
+  return map;
+}
+
+/**
+ * Strips semantically redundant `(T *)` casts from pointer declaration initializers
+ * when initializing from `0`/`NULL`/`nullptr`, an identical-type `T *` parameter,
+ * or a `void *` parameter (implicit conversion in C).
+ */
+function stripRedundantDeclInitCasts(decls, sigRec) {
+  if (!decls.length) return decls;
+  const paramTypes = extractParamTypes(sigRec);
+  let changed = false;
+  const out = decls.map((r) => {
+    if (r.blank || !r.code.includes('(')) return r;
+    const info = parseLocalDecl(r);
+    if (!info || info.isProtected || info.isOpaque || !info.hasInit) return r;
+    let recChanged = false;
+    const nextDecls = info.declarators.map((d) => {
+      if (!d.stars || d.arraySuffix || d.init === null) return d;
+      const cm = PTR_INIT_CAST_RE.exec(d.init.trim());
+      if (!cm) return d;
+      const castSpec = parseTypeSpecAndStars(cm[1]);
+      if (castSpec.baseType !== info.baseType || castSpec.stars !== d.stars) return d;
+      const rhs = cm[2];
+      let canStrip = rhs === '0' || rhs === 'NULL' || rhs === 'nullptr';
+      if (!canStrip) {
+        const pt = paramTypes.get(rhs);
+        if (pt) {
+          if (pt.baseType === info.baseType && pt.stars === d.stars) {
+            canStrip = true;
+          } else if (pt.stars === '*' && pt.baseType === 'void') {
+            canStrip = true;
+          } else if (pt.stars === '*' && pt.baseType === 'const void' && info.baseType.startsWith('const ')) {
+            canStrip = true;
+          }
+        }
+      }
+      if (!canStrip) return d;
+      recChanged = true;
+      return { ...d, init: rhs };
+    });
+    if (!recChanged) return r;
+    changed = true;
+    return { ...r, code: formatDecl(info.baseType, nextDecls) };
+  });
+  return changed ? out : decls;
 }
 
 function isPureConstOrParamExpr(rhs, allowedIdents, forbiddenIdents = null) {
@@ -1484,15 +1566,16 @@ function sortDeclBlock(decls, sigRec = null) {
       p.info.declarators.length > 0 &&
       p.info.declarators.every((d) => d.arraySuffix && (d.init === '{0}' || d.init === '{ 0 }'));
     const isConstScalar = isSimpleConstInitDecl(p.rec, p.info);
+    const isPureParam = !isConstScalar && Boolean(paramNames && isPureParamInitLine(p.rec, p.info, paramNames, forbiddenParams));
     // Keep mixed lines containing uninit/const + pure-param declarators sortable for idempotency.
-    const isMixedPureSortable = !isConstScalar && p.info.hasInit && p.rec.lits.length === 0 &&
+    const isMixedPureSortable = !isConstScalar && !isPureParam && p.info.hasInit && p.rec.lits.length === 0 &&
       p.info.declarators.length > 1 &&
       p.info.declarators.some((d) => !d.arraySuffix && (d.init === null || isPureLiteralInit(d.init))) &&
       p.info.declarators.every((d) => !d.arraySuffix && (
         d.init === null || isPureLiteralInit(d.init) ||
         (paramNames && isPureConstOrParamExpr(d.init, paramNames, forbiddenParams))
       ));
-    if (!p.info.hasInit || isConstScalar || isZeroArray || isMixedPureSortable) {
+    if (!p.info.hasInit || isConstScalar || isPureParam || isZeroArray || isMixedPureSortable) {
       const cat = declCategory(p.info);
       const width = (cat === 1 || cat === 2) ? scalarWidthRank(p.info.baseType) : 0;
       sortable.push({
@@ -2073,6 +2156,93 @@ function foldElseIfChains(body) {
           nbPos = parsed.endPos;
           changed = true;
           continue;
+        }
+      }
+      out.push(r);
+    }
+    cur = out;
+    if (!changed) break;
+  }
+  return cur;
+}
+
+/**
+ * Drops a redundant `else { ... }` wrapper immediately following a braceless
+ * terminating `if (...) return/goto/break/continue;` at the same indent when
+ * the `else` block has no top-level local declarations and the `if` is not the
+ * direct body of an unbraced enclosing control statement.
+ */
+function dropRedundantElseAfterTerminator(body) {
+  let cur = body;
+  for (let pass = 0; pass < 8; pass++) {
+    const out = [];
+    let changed = false;
+    for (let i = 0; i < cur.length; i++) {
+      const r = cur[i];
+      if (!r || r.blank || r.code.trim() !== 'else' || r.cmt.trim()) {
+        out.push(r);
+        continue;
+      }
+      // Look back in `out` for: `if (...)` at r.indent followed by a terminating stmt at r.indent + 1
+      let prev1Idx = -1;
+      for (let p = out.length - 1; p >= 0; p--) {
+        if (!out[p].blank) { prev1Idx = p; break; }
+      }
+      let prev2Idx = -1;
+      for (let p = prev1Idx - 1; p >= 0; p--) {
+        if (!out[p].blank) { prev2Idx = p; break; }
+      }
+      let prev3Idx = -1;
+      for (let p = prev2Idx - 1; p >= 0; p--) {
+        if (!out[p].blank) { prev3Idx = p; break; }
+      }
+      const prev1 = prev1Idx >= 0 ? out[prev1Idx] : null;
+      const prev2 = prev2Idx >= 0 ? out[prev2Idx] : null;
+      const prev3 = prev3Idx >= 0 ? out[prev3Idx] : null;
+      const enclosedByBraceless = Boolean(
+        prev3 && prev3.indent === r.indent - 1 && BRACELESS_CTRL_RE.test(prev3.code.trim()),
+      );
+      if (
+        !enclosedByBraceless &&
+        prev1 && prev1.indent === r.indent + 1 && TERM_STMT_RE.test(prev1.code.trim()) &&
+        prev2 && prev2.indent === r.indent && IF_HDR_RE.test(prev2.code.trim())
+      ) {
+        // Find opening `{` of `else`
+        let openIdx = -1;
+        for (let k = i + 1; k < cur.length; k++) {
+          if (cur[k].blank) continue;
+          if (cur[k].code.trim() === '{' && cur[k].indent === r.indent && !cur[k].cmt.trim()) {
+            openIdx = k;
+          }
+          break;
+        }
+        if (openIdx > i) {
+          const closeIdx = findMatchingBrace(cur, openIdx);
+          if (
+            closeIdx > openIdx &&
+            cur[closeIdx].code.trim() === '}' &&
+            cur[closeIdx].indent === r.indent &&
+            !cur[closeIdx].cmt.trim()
+          ) {
+            // Ensure no top-level local declaration inside the else block that could shadow outer scope
+            let hasLocalDecl = false;
+            for (let k = openIdx + 1; k < closeIdx; k++) {
+              const rk = cur[k];
+              if (!rk.blank && rk.indent === r.indent + 1 && (rk.kind === 'decl' || parseLocalDecl(rk))) {
+                hasLocalDecl = true;
+                break;
+              }
+            }
+            if (!hasLocalDecl) {
+              for (let k = openIdx + 1; k < closeIdx; k++) {
+                const rk = cur[k];
+                out.push(rk.blank ? rk : { ...rk, indent: Math.max(0, rk.indent - 1) });
+              }
+              i = closeIdx;
+              changed = true;
+              continue;
+            }
+          }
         }
       }
       out.push(r);
