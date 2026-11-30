@@ -11,13 +11,18 @@
  *     static/extern/volatile, or function pointers) in O(N) time.
  *  2. Hoist uninitialized top-level declarations to the function header and
  *     (when enabled) safely fold leading single-variable assignments
- *     (`type v; ... v = expr;` -> `type v = expr;`) in exact execution order.
- *  3. Group homogeneous simple declarations of the same type (and identical
- *     trailing comment, or no comment) up to `maxVarsPerLine` (default 4),
- *     strictly preserving C pointer declarator syntax (`int *p, *q;`).
+ *     (`type v; ... v = expr;` -> `type v = expr;`) in exact execution order,
+ *     including splitting from multi-declarator lines when safe.
+ *  3. Group homogeneous simple declarations of the same type (merging simple
+ *     register comments or stack-slot comments within their own class, and
+ *     optionally grouping adjacent short initialized scalars) up to
+ *     `maxVarsPerLine` (default 4), strictly preserving C pointer declarator
+ *     syntax (`int *p, *q;`), and cleanly ordering uninitialized declarations
+ *     (arrays -> pointers -> integers -> floating-point).
  *  4. Safely elide single-statement braces (including safe nested single
- *     control statements while strictly preventing dangling `else`), place
- *     exactly one blank line between declarations and executable body,
+ *     control statements while strictly preventing dangling `else`), drop
+ *     redundant empty `else {}` blocks, fold `else` + `if` into `else if`,
+ *     place exactly one blank line between declarations and executable body,
  *     normalize blank lines, vertically align trailing comments in the
  *     declaration block, and remove redundant standalone empty `;` statements.
  */
@@ -59,6 +64,34 @@ const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]])&\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 const GOTO_RE = /\bgoto\b/;
 const CALL_RE = /[A-Za-z_][A-Za-z0-9_]*\s*\(/;
 const SIDE_EFFECT_OR_DEREF_RE = /\+\+|--|->|\[|\*/;
+const REG_CMT_RE = /^\/\/\s*(?:[wxqsdhbv]\d+|sp|lr|fp|pc|xzr|wzr)(?:\s*,\s*(?:[wxqsdhbv]\d+|sp|lr|fp|pc|xzr|wzr))*$/i;
+const STACK_CMT_RE = /^\/\/\s*\[sp(?:[+-]0x[0-9a-f]+|[+-]\d+)?\](?:\s*,\s*\[sp(?:[+-]0x[0-9a-f]+|[+-]\d+)?\])*$/i;
+const FLOAT_TYPE_RE = /\b(?:float|double)\b/;
+
+const isRegComment = (cmt) => REG_CMT_RE.test((cmt || '').trim());
+const isStackComment = (cmt) => STACK_CMT_RE.test((cmt || '').trim());
+const isAutoLocComment = (cmt) => {
+  const s = (cmt || '').trim();
+  return !s || REG_CMT_RE.test(s) || STACK_CMT_RE.test(s);
+};
+
+function mergeAutoComments(cmts) {
+  const seen = new Set();
+  const parts = [];
+  for (const raw of cmts) {
+    const s = (raw || '').trim();
+    if (!s) continue;
+    const body = s.startsWith('//') ? s.slice(2).trim() : s;
+    for (const piece of body.split(',')) {
+      const p = piece.trim();
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        parts.push(p);
+      }
+    }
+  }
+  return parts.length ? `// ${parts.join(', ')}` : '';
+}
 
 const cloneRec = (r) => ({
   ...r,
@@ -325,6 +358,30 @@ function isSimpleGroupableDecl(declInfo) {
   return true;
 }
 
+function isSimpleShortInitDecl(rec, declInfo) {
+  if (!declInfo || declInfo.isProtected || declInfo.isOpaque || !declInfo.hasInit) return false;
+  if (!declInfo.declarators.length) return false;
+  if (rec.lits && rec.lits.length > 0) return false;
+  if (!isAutoLocComment(rec.cmt)) return false;
+  const firstStars = declInfo.declarators[0].stars;
+  for (const d of declInfo.declarators) {
+    if (d.arraySuffix || d.init === null) return false;
+    if (d.stars !== firstStars) return false;
+    if (d.init.length > 24) return false;
+    if (/[?{}]/.test(d.init)) return false;
+    if (CALL_RE.test(d.init) || /\(\*[^)]*\)\s*\(/.test(d.init)) return false;
+  }
+  return true;
+}
+
+function declCategory(info) {
+  if (!info || info.isOpaque || !info.declarators.length) return 4;
+  if (info.declarators.some((d) => d.arraySuffix)) return 0; // arrays
+  if (info.declarators.some((d) => d.stars.length > 0)) return 1; // pointers
+  if (FLOAT_TYPE_RE.test(info.baseType)) return 3; // floating-point
+  return 2; // integers / other scalars
+}
+
 function recordsEqual(a, b) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -348,6 +405,8 @@ function recordsEqual(a, b) {
  * @param {number} [options.bodyIndent] - Expected indentation level of top-level body lines.
  * @param {boolean} [options.elideBraces=false] - Whether to elide safe single-statement braces.
  * @param {boolean} [options.foldDeclInit] - Whether to fold leading `type v; ... v = expr;` into `type v = expr;` (defaults to `Boolean(options.elideBraces)`).
+ * @param {boolean} [options.sortDecls] - Whether to order uninitialized declarations by category: arrays -> pointers -> integers -> floats (defaults to `Boolean(options.elideBraces)`).
+ * @param {boolean} [options.groupInitDecls] - Whether to group adjacent short same-type initialized scalar declarations (defaults to `Boolean(options.elideBraces)`).
  * @returns {Array<object>|null} New record list if modified, or `null` if unchanged / unsupported.
  */
 export function polishLayout(recs, options = {}) {
@@ -368,6 +427,10 @@ export function polishLayout(recs, options = {}) {
   const doFoldDeclInit = options?.foldDeclInit !== undefined
     ? Boolean(options.foldDeclInit)
     : Boolean(options?.elideBraces);
+  const doSortDecls = options?.sortDecls !== undefined
+    ? Boolean(options.sortDecls)
+    : Boolean(options?.elideBraces);
+  const doGroupInitDecls = Boolean(options?.groupInitDecls);
 
   let body = cloned.slice(openIdx + 1, closeIdx);
 
@@ -382,19 +445,29 @@ export function polishLayout(recs, options = {}) {
   let { topDecls, execBody } = partitionAndHoistDecls(body, bodyIndent);
 
   // 3b. Safely fold leading single-variable assignments into their declarations
+  //     BEFORE grouping (and supporting splitting from pre-grouped multi-declarator
+  //     lines) so folding and uninitialized grouping minimize total lines cleanly.
   if (doFoldDeclInit && topDecls.length && execBody.length) {
     ({ topDecls, execBody } = foldLeadingDeclInits(topDecls, execBody, bodyIndent, cloned[sigIdx]));
   }
 
-  // 4. Safely group homogeneous declarations (same type, pointer depth, and comment)
-  const groupedDecls = groupDeclarations(topDecls, maxVarsPerLine);
+  // 4. Safely group homogeneous declarations (same type, pointer depth, and
+  //    compatible comment class), optionally merge adjacent short initialized
+  //    scalars, and cleanly order uninitialized declarations by type category.
+  let groupedDecls = groupDeclarations(topDecls, maxVarsPerLine, { groupInitDecls: doGroupInitDecls });
+  if (doSortDecls && groupedDecls.length > 1) {
+    groupedDecls = sortDeclBlock(groupedDecls);
+  }
 
   // 5. Vertically align trailing comments within the declaration block
   alignDeclComments(groupedDecls, options);
 
   // 6. Normalize blank lines inside execBody and assemble with exact 1 blank line
   //    between declaration block and executable body
-  const cleanExec = normalizeBlankLines(options?.elideBraces ? elideSingleStmtBraces(execBody) : execBody);
+  const polishedExec = options?.elideBraces
+    ? foldElseIfChains(elideSingleStmtBraces(removeEmptyElseBlocks(execBody)))
+    : execBody;
+  const cleanExec = normalizeBlankLines(polishedExec);
   const finalBody = [];
   if (groupedDecls.length) {
     finalBody.push(...groupedDecls);
@@ -653,7 +726,8 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
   const paramNames = hasGotoOrLabel ? extractParamNames(sigRec) : null;
 
   // Analyze topDecls: track all uninitialized locals, identifiers referenced in
-  // existing initializers, and single-declarator foldable candidates.
+  // existing initializers, and foldable uninitialized scalar/pointer candidates
+  // (including declarators inside pre-grouped multi-declarator lines).
   const uninitLocals = new Set();
   const declInitUsed = new Set();
   const foldableByName = new Map();
@@ -692,13 +766,14 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
     if (
       !info.isProtected &&
       !info.hasInit &&
-      info.declarators.length === 1 &&
-      !info.declarators[0].arraySuffix &&
+      info.declarators.length > 0 &&
       r.lits.length === 0
     ) {
-      const d = info.declarators[0];
-      if (!addrTaken.has(d.name)) {
-        foldableByName.set(d.name, { idx: i, rec: r, info, decl: d });
+      const isMulti = info.declarators.length > 1;
+      for (const d of info.declarators) {
+        if (!d.arraySuffix && !addrTaken.has(d.name)) {
+          foldableByName.set(d.name, { idx: i, rec: r, info, decl: d, isMulti });
+        }
       }
     }
   }
@@ -711,7 +786,7 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
   if (!foldableByName.size) return { topDecls, execBody };
 
   // Scan strictly contiguous leading simple assignments at top level of execBody
-  const foldedIdxSet = new Set();
+  const foldedNamesByIdx = new Map();
   const foldedDecls = [];
   let consumedExecEnd = 0;
 
@@ -753,13 +828,29 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
     // If the function contains goto/labels, restrict to pure const/param expressions
     if (hasGotoOrLabel && !isPureConstOrParamExpr(rhs, paramNames)) break;
 
-    // Preserve trailing comments without losing either side
-    const declCmt = entry.rec.cmt.trim();
+    // Preserve trailing comments without losing semantic value comments:
+    // if declCmt is a simple auto register/stack comment and assignCmt is a
+    // semantic comment (e.g. `// UINT32_MAX` or `// "r"`), keep assignCmt.
+    const rawDeclCmt = entry.rec.cmt.trim();
+    const declCmt = entry.isMulti && rawDeclCmt.includes(',') ? '' : rawDeclCmt;
     const assignCmt = r.cmt.trim();
-    if (declCmt && assignCmt && declCmt !== assignCmt) break;
-    const mergedCmt = declCmt || assignCmt;
+    let mergedCmt;
+    if (!declCmt) {
+      mergedCmt = assignCmt;
+    } else if (!assignCmt || declCmt === assignCmt) {
+      mergedCmt = declCmt;
+    } else if (isAutoLocComment(declCmt)) {
+      mergedCmt = assignCmt;
+    } else {
+      break;
+    }
 
-    foldedIdxSet.add(entry.idx);
+    let nameSet = foldedNamesByIdx.get(entry.idx);
+    if (!nameSet) {
+      nameSet = new Set();
+      foldedNamesByIdx.set(entry.idx, nameSet);
+    }
+    nameSet.add(lhs);
     foldedDecls.push({
       ...entry.rec,
       code: formatDecl(entry.info.baseType, [{ ...entry.decl, init: rhs }]),
@@ -778,17 +869,34 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec) {
   // Place folded declarations after remaining topDecls in exact assignment order
   // so every pre-existing initializer and every folded initializer executes in
   // the exact same order and scope as the original code.
-  const newTopDecls = topDecls.filter((_, idx) => !foldedIdxSet.has(idx));
+  const newTopDecls = [];
+  for (let idx = 0; idx < topDecls.length; idx++) {
+    const removedNames = foldedNamesByIdx.get(idx);
+    if (!removedNames) {
+      newTopDecls.push(topDecls[idx]);
+      continue;
+    }
+    const info = parseLocalDecl(topDecls[idx]);
+    const kept = info ? info.declarators.filter((d) => !removedNames.has(d.name)) : [];
+    if (kept.length > 0) {
+      newTopDecls.push({ ...topDecls[idx], code: formatDecl(info.baseType, kept) });
+    }
+  }
   newTopDecls.push(...foldedDecls);
   const newExecBody = execBody.slice(consumedExecEnd);
   return { topDecls: newTopDecls, execBody: newExecBody };
 }
 
-function groupDeclarations(topDecls, maxVarsPerLine) {
+function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
   if (topDecls.length < 2) return topDecls;
+  const doGroupInit = Boolean(options?.groupInitDecls);
 
-  // Assign each groupable declaration to a bucket keyed by (baseType, stars, cmt)
-  // anchored at the FIRST appearance of that bucket so no declaration ever moves later.
+  // Assign each groupable uninitialized declaration to a bucket keyed by
+  // (baseType, stars, commentClass) anchored at the FIRST appearance of that
+  // bucket so no declaration ever moves later.
+  // Simple register comments (`// w8`, `// x10`) group with each other and
+  // uncommented decls; stack-slot comments (`// [sp+0x10]`) group within their
+  // own stack class; semantic comments stay in exact-match buckets.
   const buckets = new Map();
   const slots = [];
 
@@ -796,25 +904,30 @@ function groupDeclarations(topDecls, maxVarsPerLine) {
     const r = topDecls[i];
     const info = parseLocalDecl(r);
     if (!isSimpleGroupableDecl(info)) {
-      slots.push({ type: 'single', rec: r });
+      slots.push({ type: 'single', rec: r, info });
       continue;
     }
     const stars = info.declarators[0].stars;
     const cmtNorm = r.cmt.trim();
-    const key = `${info.baseType}\0${stars}\0${cmtNorm}`;
+    const cmtClass = (!cmtNorm || isRegComment(cmtNorm))
+      ? '__reg__'
+      : (isStackComment(cmtNorm) ? '__stack__' : cmtNorm);
+    const key = `${info.baseType}\0${stars}\0${cmtClass}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = {
         baseType: info.baseType,
         stars,
-        cmt: cmtNorm,
+        cmtClass,
         templateRec: r,
-        declarators: [],
+        entries: [],
       };
       buckets.set(key, bucket);
       slots.push({ type: 'bucket', bucket });
     }
-    bucket.declarators.push(...info.declarators);
+    for (const d of info.declarators) {
+      bucket.entries.push({ decl: d, cmt: cmtNorm });
+    }
   }
 
   const out = [];
@@ -823,18 +936,98 @@ function groupDeclarations(topDecls, maxVarsPerLine) {
       out.push(slot.rec);
       continue;
     }
-    const { baseType, cmt, templateRec, declarators } = slot.bucket;
-    for (let i = 0; i < declarators.length; i += maxVarsPerLine) {
-      const chunk = declarators.slice(i, i + maxVarsPerLine);
+    const { baseType, cmtClass, templateRec, entries } = slot.bucket;
+    for (let i = 0; i < entries.length; i += maxVarsPerLine) {
+      const chunk = entries.slice(i, i + maxVarsPerLine);
+      const decls = chunk.map((e) => e.decl);
+      const cmt = (cmtClass === '__reg__' || cmtClass === '__stack__')
+        ? mergeAutoComments(chunk.map((e) => e.cmt))
+        : cmtClass;
       out.push({
         ...templateRec,
-        code: formatDecl(baseType, chunk),
+        code: formatDecl(baseType, decls),
         cmt,
         kind: templateRec.kind ?? 'decl',
       });
     }
   }
-  return out;
+
+  if (!doGroupInit || out.length < 2) return out;
+
+  // Optionally merge strictly adjacent short initialized scalar declarations
+  // of the exact same (baseType, stars) without changing evaluation order.
+  const maxInitPerLine = Math.min(4, maxVarsPerLine);
+  const merged = [];
+  let idx = 0;
+  while (idx < out.length) {
+    const r = out[idx];
+    const info = parseLocalDecl(r);
+    if (!isSimpleShortInitDecl(r, info)) {
+      merged.push(r);
+      idx++;
+      continue;
+    }
+    const stars = info.declarators[0].stars;
+    const runDecls = [...info.declarators];
+    const runCmts = [r.cmt.trim()];
+    let curCode = formatDecl(info.baseType, runDecls);
+    let j = idx + 1;
+    while (j < out.length && runDecls.length < maxInitPerLine) {
+      const nr = out[j];
+      const ninfo = parseLocalDecl(nr);
+      if (!isSimpleShortInitDecl(nr, ninfo)) break;
+      if (ninfo.baseType !== info.baseType || ninfo.declarators[0].stars !== stars) break;
+      if (runDecls.length + ninfo.declarators.length > maxInitPerLine) break;
+      const candDecls = [...runDecls, ...ninfo.declarators];
+      const candCode = formatDecl(info.baseType, candDecls);
+      if (candCode.length > 76) break;
+      runDecls.push(...ninfo.declarators);
+      runCmts.push(nr.cmt.trim());
+      curCode = candCode;
+      j++;
+    }
+    if (j === idx + 1) {
+      merged.push(r);
+    } else {
+      merged.push({
+        ...r,
+        code: curCode,
+        cmt: mergeAutoComments(runCmts),
+        kind: r.kind ?? 'decl',
+      });
+    }
+    idx = j;
+  }
+  return merged;
+}
+
+function sortDeclBlock(decls) {
+  const parsed = decls.map((r) => ({ rec: r, info: parseLocalDecl(r) }));
+  // Never reorder around protected/opaque/unparsed declarations
+  if (parsed.some((p) => !p.info || p.info.isProtected || p.info.isOpaque)) {
+    return decls;
+  }
+
+  const zeroArrays = [];
+  const uninit = [];
+  const inits = [];
+
+  for (let i = 0; i < parsed.length; i++) {
+    const p = parsed[i];
+    const isZeroArray = p.info.hasInit &&
+      p.info.declarators.length > 0 &&
+      p.info.declarators.every((d) => d.arraySuffix && (d.init === '{0}' || d.init === '{ 0 }'));
+    if (isZeroArray) {
+      zeroArrays.push(p.rec);
+    } else if (!p.info.hasInit) {
+      uninit.push({ rec: p.rec, cat: declCategory(p.info), origIdx: i });
+    } else {
+      inits.push(p.rec);
+    }
+  }
+
+  uninit.sort((a, b) => (a.cat - b.cat) || (a.origIdx - b.origIdx));
+  return [...zeroArrays, ...uninit.map((u) => u.rec), ...inits];
 }
 
 function alignDeclComments(decls, options = {}) {
@@ -991,9 +1184,59 @@ function consumeOneStmt(stmts, pos, indent) {
   return null;
 }
 
+function removeEmptyElseBlocks(body) {
+  const out = [];
+  for (let i = 0; i < body.length; i++) {
+    const r = body[i];
+    if (!r || r.blank) { out.push(r); continue; }
+    const c = r.code.trim();
+    if (!r.cmt.trim() && (c === 'else' || /^else\s*\{$/.test(c))) {
+      const isKR = c.endsWith('{');
+      let openIdx = isKR ? i : -1;
+      if (!isKR) {
+        for (let k = i + 1; k < body.length; k++) {
+          if (body[k].blank) continue;
+          if (body[k].code.trim() === '{' && body[k].indent === r.indent && !body[k].cmt.trim()) {
+            openIdx = k;
+          }
+          break;
+        }
+      }
+      if (openIdx >= 0) {
+        let closeIdx = -1;
+        for (let k = openIdx + 1; k < body.length; k++) {
+          if (body[k].blank) continue;
+          if (body[k].code.trim() === '}' && body[k].indent === r.indent && !body[k].cmt.trim()) {
+            closeIdx = k;
+          }
+          break;
+        }
+        if (closeIdx > openIdx) {
+          // Ensure no following `else` at <= r.indent (dangling-else safety)
+          let nextNonBlank = null;
+          for (let n = closeIdx + 1; n < body.length; n++) {
+            if (!body[n].blank) { nextNonBlank = body[n]; break; }
+          }
+          const followedByElse = Boolean(
+            nextNonBlank &&
+            nextNonBlank.indent <= r.indent &&
+            /^else\b/.test(nextNonBlank.code.trim()),
+          );
+          if (!followedByElse) {
+            i = closeIdx;
+            continue;
+          }
+        }
+      }
+    }
+    out.push(r);
+  }
+  return out;
+}
+
 function elideSingleStmtBraces(body) {
   let cur = body;
-  for (let pass = 0; pass < 4; pass++) {
+  for (let pass = 0; pass < 12; pass++) {
     const out = [];
     let changed = false;
     for (let i = 0; i < cur.length; i++) {
@@ -1032,7 +1275,9 @@ function elideSingleStmtBraces(body) {
           if (innerNonBlank.length > 0) {
             const parsed = consumeOneStmt(innerNonBlank, 0, r.indent + 1);
             if (parsed && parsed.endPos === innerNonBlank.length) {
-              // Check next non-blank record after `}` for dangling-`else` hazards
+              // Check next non-blank record after `}` for dangling-`else` hazards.
+              // A closed `if (...) S1; else S2;` (endsWithOpenIf === false) has
+              // no unmatched `if` and cannot hijack a following `else`.
               let nextNonBlank = null;
               for (let n = closeIdx + 1; n < cur.length; n++) {
                 if (!cur[n].blank) { nextNonBlank = cur[n]; break; }
@@ -1043,7 +1288,7 @@ function elideSingleStmtBraces(body) {
                 /^else\b/.test(nextNonBlank.code.trim()),
               );
 
-              const safe = !followedByElse || (parsed.kind !== 'if' && !parsed.endsWithOpenIf);
+              const safe = !followedByElse || !parsed.endsWithOpenIf;
               if (safe) {
                 out.push(isKR ? { ...r, code: hdr } : r);
                 for (let k = openIdx + 1; k < closeIdx; k++) {
@@ -1058,6 +1303,65 @@ function elideSingleStmtBraces(body) {
         }
       }
 
+      out.push(r);
+    }
+    cur = out;
+    if (!changed) break;
+  }
+  return cur;
+}
+
+function foldElseIfChains(body) {
+  let cur = body;
+  for (let pass = 0; pass < 12; pass++) {
+    // Build index map of non-blank records for O(N) statement parsing
+    const nonBlank = [];
+    const origIdx = [];
+    for (let i = 0; i < cur.length; i++) {
+      if (!cur[i].blank) {
+        nonBlank.push(cur[i]);
+        origIdx.push(i);
+      }
+    }
+
+    const out = [];
+    let changed = false;
+    let nbPos = 0;
+
+    for (let i = 0; i < cur.length; i++) {
+      const r = cur[i];
+      if (r.blank) {
+        out.push(r);
+        continue;
+      }
+      const myNb = nbPos++;
+      if (
+        r.code.trim() === 'else' &&
+        !r.cmt.trim() &&
+        myNb + 1 < nonBlank.length &&
+        nonBlank[myNb + 1].indent === r.indent + 1 &&
+        IF_HDR_RE.test(nonBlank[myNb + 1].code.trim().replace(/\{$/, '').trim())
+      ) {
+        const parsed = consumeOneStmt(nonBlank, myNb + 1, r.indent + 1);
+        if (parsed && parsed.kind === 'if') {
+          const ifStartOrig = origIdx[myNb + 1];
+          const ifEndOrig = origIdx[parsed.endPos - 1];
+          const ifRec = cur[ifStartOrig];
+          out.push({
+            ...ifRec,
+            indent: r.indent,
+            code: `else ${ifRec.code.trim()}`,
+          });
+          for (let k = ifStartOrig + 1; k <= ifEndOrig; k++) {
+            const kr = cur[k];
+            out.push(kr.blank ? kr : { ...kr, indent: Math.max(0, kr.indent - 1) });
+          }
+          i = ifEndOrig;
+          nbPos = parsed.endPos;
+          changed = true;
+          continue;
+        }
+      }
       out.push(r);
     }
     cur = out;
