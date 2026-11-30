@@ -205,13 +205,21 @@ function splitTop(s, sep) {
   return out;
 }
 
+const WRITES_RE_CACHE = new Map();
 /** Any write to `name` anywhere in the line, including inside one-line blocks. */
 function writesAnywhere(code, name) {
-  const re = new RegExp(String.raw`(?<![0-9A-Za-z_.>])${name}\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)\s*${name}\b|(?<![0-9A-Za-z_.>])${name}\s*(?:\+\+|--)|&\s*${name}\b(?!\s*[&=])`);
-  return re.test(code.replace(/&&/g, '  '));
+  if (!code.includes(name)) return false;
+  let re = WRITES_RE_CACHE.get(name);
+  if (!re) {
+    if (WRITES_RE_CACHE.size > 512) WRITES_RE_CACHE.clear();
+    re = new RegExp(String.raw`(?<![0-9A-Za-z_.>])${name}\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)\s*${name}\b|(?<![0-9A-Za-z_.>])${name}\s*(?:\+\+|--)|&\s*${name}\b(?!\s*[&=])`);
+    WRITES_RE_CACHE.set(name, re);
+  }
+  return re.test(code.includes('&&') ? code.replace(/&&/g, '  ') : code);
 }
 
 function countIdent(code, name) {
+  if (!code.includes(name)) return 0;
   let n = 0;
   IDENT_RE.lastIndex = 0;
   let m;
@@ -496,6 +504,18 @@ function isCompilePrelude(code, cmt) {
   return false;
 }
 
+function matchParenBackward(s, close) {
+  let depth = 0;
+  for (let i = close; i >= 0; i--) {
+    if (s[i] === ')') depth++;
+    else if (s[i] === '(' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+const CPP_RET_PREFIX_RE = /^((?:const\s+|volatile\s+|struct\s+|union\s+|enum\s+|unsigned\s+|signed\s+|long\s+|short\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int64))?(?:\s*\*+\s*(?:const\s*)?|\s+))(.+)$/;
+const WRAPPED_PARAM_RE = /^(.*?[\s*])\(\(\s*(?:uint64|uint64_t|unsigned __int64)\s*\)\s*\(\s*uintptr_t\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/;
+
 function findSignature(recs) {
   for (let i = 0; i < recs.length - 1; i++) {
     const r = recs[i];
@@ -504,7 +524,11 @@ function findSignature(recs) {
       ? r.code.slice(0, -1).trim()
       : null;
     const sigText = knr ?? r.code;
-    const isSig = r.kind === 'sig' || (/^[A-Za-z_][\w\s*]*\b[A-Za-z_]\w*\s*\(.*\)$/.test(sigText) && !KEYWORDS.has(sigText.split(/[\s(]/)[0]));
+    const firstWord = sigText.split(/[\s(]/)[0];
+    const isSig = r.kind === 'sig'
+      || (!KEYWORDS.has(firstWord) && firstWord !== 'typedef' && !sigText.startsWith('#')
+        && sigText.endsWith(')') && !sigText.includes(';')
+        && parseSignature(sigText) != null);
     if (!isSig) continue;
     if (knr != null) {
       // K&R opening brace on the signature line: verify a matching `}` exists at the same indent
@@ -522,22 +546,49 @@ function findSignature(recs) {
 }
 
 function parseSignature(code) {
-  const open = code.indexOf('(');
-  const close = code.lastIndexOf(')');
-  if (open < 0 || close < open) return null;
-  const head = code.slice(0, open).trim();
-  const m = /^(.*?)([A-Za-z_][A-Za-z0-9_:~$]*)$/.exec(head);
-  if (!m) return null;
+  const trimmed = code.trim();
+  const close = trimmed.lastIndexOf(')');
+  if (close < 0 || close !== trimmed.length - 1) return null;
+  const open = matchParenBackward(trimmed, close);
+  if (open <= 0) return null;
+  const head = trimmed.slice(0, open).trim();
+  if (!head || /[;{}]/.test(head)) return null;
+  let retRaw = null;
+  let name = null;
+  const thunk = /^(.+?)\s+((?:non-)?virtual\s+thunk\s+to\s+.+)$/.exec(head);
+  if (thunk) {
+    retRaw = thunk[1];
+    name = thunk[2].trim();
+  } else if (!head.includes('<') && !/\boperator\b/.test(head)) {
+    const m = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_:~$]*)$/.exec(head);
+    if (!m) return null;
+    retRaw = m[1];
+    name = m[2];
+  } else {
+    const stripped = head.replace(/^(?:(?:static|inline|extern|__attribute__\(\([^)]*\)\))\s+)+/, '');
+    const cm = CPP_RET_PREFIX_RE.exec(stripped);
+    if (!cm) return null;
+    retRaw = cm[1];
+    name = cm[2].trim();
+  }
+  if (!name || !/^[A-Za-z_~]/.test(name)) return null;
+  const ret = normType(retRaw.replace(/\b(?:static|inline|extern|__attribute__\(\([^)]*\)\))\s*/g, ''));
+  if (!ret) return null;
   const params = new Map();
-  const inner = code.slice(open + 1, close).trim();
+  const inner = trimmed.slice(open + 1, close).trim();
   if (inner && inner !== 'void') {
     for (const p of splitTop(inner, ',')) {
-      const pm = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)$/.exec(p.trim());
-      if (pm) params.set(pm[2], normType(pm[1]));
+      const pt = p.trim();
+      const pm = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)$/.exec(pt);
+      if (pm) {
+        params.set(pm[2], normType(pm[1]));
+      } else {
+        const wm = WRAPPED_PARAM_RE.exec(pt);
+        if (wm) params.set(wm[2], normType(wm[1]));
+      }
     }
   }
-  // storage class words do not change the value type
-  return { ret: normType(m[1].replace(/\b(?:static|inline|extern|__attribute__\(\([^)]*\)\))\s*/g, '')), name: m[2], params };
+  return { ret, name, params };
 }
 
 /** Expands `if (c) { a; b; }`, `if (c) a;` and `else { a; }` one-liners. */
@@ -1179,7 +1230,16 @@ function flagComparison(kind, cc, w, a, b, { isExactA = false, isExactB = false 
     }[cc] ?? null;
   }
   if (kind === 'add') {
-    return { eq: `(${u})(${ua} + ${ub}) == 0`, ne: `(${u})(${ua} + ${ub}) != 0`, mi: `(${s})(${u})(${ua} + ${ub}) < 0`, pl: `(${s})(${u})(${ua} + ${ub}) >= 0` }[cc] ?? null;
+    return {
+      eq: `(${u})(${ua} + ${ub}) == 0`,
+      ne: `(${u})(${ua} + ${ub}) != 0`,
+      mi: `(${s})(${u})(${ua} + ${ub}) < 0`,
+      pl: `(${s})(${u})(${ua} + ${ub}) >= 0`,
+      hs: `(${u})(${ua} + ${ub}) < ${ua}`,
+      lo: `(${u})(${ua} + ${ub}) >= ${ua}`,
+      hi: `(${u})(${ua} + ${ub}) < ${ua} && (${u})(${ua} + ${ub}) != 0`,
+      ls: `(${u})(${ua} + ${ub}) >= ${ua} || (${u})(${ua} + ${ub}) == 0`,
+    }[cc] ?? null;
   }
   // TST/ANDS: C = V = 0
   return {
@@ -1190,24 +1250,96 @@ function flagComparison(kind, cc, w, a, b, { isExactA = false, isExactB = false 
 
 /**
  * Rewrites `{ ... __hex_nzcv = ...; }` producers and their condition readers as
- * plain comparisons. All-or-nothing per function: every read of the flags must
- * come from exactly one producer on every path, otherwise nothing changes.
+ * plain comparisons. Operates per-producer when safe: a producer and its
+ * dominated readers are folded whenever every reader of that producer comes
+ * strictly from it (no intervening labels/loops/branches) and the producer's
+ * flags cannot reach any remaining unfolded reader or opaque consumer.
  * Operands that change before the reader are captured in a fresh local first.
  */
+function evalFlagImm(cc, imm) {
+  const N = (imm >> 3) & 1;
+  const Z = (imm >> 2) & 1;
+  const C = (imm >> 1) & 1;
+  const V = imm & 1;
+  switch (cc) {
+    case 'eq': return Z === 1;
+    case 'ne': return Z === 0;
+    case 'hs': return C === 1;
+    case 'lo': return C === 0;
+    case 'mi': return N === 1;
+    case 'pl': return N === 0;
+    case 'vs': return V === 1;
+    case 'vc': return V === 0;
+    case 'hi': return C === 1 && Z === 0;
+    case 'ls': return C === 0 || Z === 1;
+    case 'ge': return N === V;
+    case 'lt': return N !== V;
+    case 'gt': return Z === 0 && N === V;
+    case 'le': return Z === 1 || N !== V;
+    default: return null;
+  }
+}
+
 function foldConditionFlags(body, { bodyIndent, addTemp }) {
   const recs = body.filter((r) => !r.blank && !r.removed);
   if (!recs.some((r) => r.code.includes('__hex_nzcv'))) return false;
-  if (recs.some((r) => LABEL_RE.test(r.code) || /^goto\b/.test(r.code))) return false;
   const producers = new Map();
+  const opaqueWriters = new Set();
+  const opaqueConsumers = new Set();
   const readers = [];
+  const ccmpSkip = new Set();
+
+  // Pre-pass: recognize ARM64 CCMP blocks:
+  //   if (COND) { <sub/add/tst producer without dest> } else { __hex_nzcv = IMM; }
+  for (let i = 0; i + 4 < recs.length; i++) {
+    const r0 = recs[i];
+    const ifm = /^if\s*\((.+)\)\s*\{$/.exec(r0.code);
+    if (!ifm) continue;
+    const cond = ifm[1].trim();
+    if (cond.includes('__hex_nzcv') || !isPureExpr(cond) || /\*\s*\(|\[|->/.test(cond)) continue;
+    const r1 = recs[i + 1];
+    if (r1.indent !== r0.indent + 1) continue;
+    let prod = null;
+    const sub = FLAG_SUB_RE.exec(r1.code);
+    if (sub && !sub[6] && !/__cin/.test(sub[5]) && (sub[4] === '-' ? sub[5].includes('__ca >= __cb') : sub[5].includes('__cr < __ca'))) {
+      const isSub = sub[4] === '-';
+      prod = { kind: isSub ? 'sub' : 'add', w: sub[1] === 'uint32_t' ? 32 : 64, a: sub[2].trim(), b: sub[3].trim(), dest: null, op: sub[4] };
+    } else {
+      const tst = FLAG_TST_RE.exec(r1.code);
+      if (tst && !tst[4]) prod = { kind: 'tst', w: tst[1] === 'uint32_t' ? 32 : 64, a: tst[2].trim(), b: null, dest: null };
+    }
+    if (!prod) continue;
+    // Match `} else { __hex_nzcv = IMM; }` or `}` followed by `else { __hex_nzcv = IMM; }`
+    let elseBodyIdx = -1;
+    let endIdx = -1;
+    if (recs[i + 2].indent === r0.indent && recs[i + 2].code === '} else {' && i + 4 < recs.length
+      && recs[i + 3].indent === r0.indent + 1 && recs[i + 4].indent === r0.indent && recs[i + 4].code === '}') {
+      elseBodyIdx = i + 3;
+      endIdx = i + 4;
+    } else if (recs[i + 2].indent === r0.indent && recs[i + 2].code === '}' && i + 5 < recs.length
+      && recs[i + 3].indent === r0.indent && recs[i + 3].code === 'else {'
+      && recs[i + 4].indent === r0.indent + 1 && recs[i + 5].indent === r0.indent && recs[i + 5].code === '}') {
+      elseBodyIdx = i + 4;
+      endIdx = i + 5;
+    }
+    if (elseBodyIdx < 0) continue;
+    const immM = /^__hex_nzcv\s*=\s*(0[xX][0-9A-Fa-f]+|\d+)u?;$/.exec(recs[elseBodyIdx].code);
+    if (!immM) continue;
+    const imm = Number(immM[1]);
+    // Register the CCMP block as a single producer anchored at `endIdx` (with indent = r0.indent)
+    producers.set(endIdx, { ...prod, ccmp: { cond, imm, start: i, end: endIdx } });
+    for (let k = i; k <= endIdx; k++) ccmpSkip.add(k);
+    i = endIdx;
+  }
+
   for (let i = 0; i < recs.length; i++) {
+    if (ccmpSkip.has(i)) continue;
     const r = recs[i];
     if (!r.code.includes('__hex_nzcv')) continue;
     if (/^(?:uint32_t|uint32)\s+__hex_nzcv\s*=\s*0u?;$/.test(r.code)) continue; // the declaration
     const sub = FLAG_SUB_RE.exec(r.code);
-    if (sub) {
+    if (sub && !/__cin/.test(sub[5]) && (sub[4] === '-' ? sub[5].includes('__ca >= __cb') : sub[5].includes('__cr < __ca'))) {
       const isSub = sub[4] === '-';
-      if (/__cin/.test(sub[5]) || (isSub ? !sub[5].includes('__ca >= __cb') : !sub[5].includes('__cr < __ca'))) return false;
       producers.set(i, { kind: isSub ? 'sub' : 'add', w: sub[1] === 'uint32_t' ? 32 : 64, a: sub[2].trim(), b: sub[3].trim(), dest: sub[6] ?? null, op: sub[4] });
       continue;
     }
@@ -1216,75 +1348,166 @@ function foldConditionFlags(body, { bodyIndent, addTemp }) {
       producers.set(i, { kind: 'tst', w: tst[1] === 'uint32_t' ? 32 : 64, a: tst[2].trim(), b: null, dest: tst[4] ?? null });
       continue;
     }
-    // a reader: only the known condition texts may mention the flags
-    let rest = r.code;
-    for (const [text] of FLAG_CONDS) rest = rest.split(text).join('');
-    if (rest.includes('__hex_nzcv')) return false;
-    readers.push(i);
+    const writesNzcv = /__hex_nzcv\s*(?:<<|>>|[-+*/%&|^])?=(?!=)/.test(r.code);
+    if (!writesNzcv) {
+      let rest = r.code;
+      for (const [text] of FLAG_CONDS) rest = rest.split(text).join('');
+      if (!rest.includes('__hex_nzcv')) {
+        readers.push(i);
+        continue;
+      }
+      opaqueConsumers.add(i);
+      continue;
+    }
+    opaqueWriters.add(i);
+    const withoutLhs = r.code.replace(/__hex_nzcv\s*=(?!=)/g, '');
+    if (withoutLhs.includes('__hex_nzcv')) opaqueConsumers.add(i);
   }
   if (!producers.size) return false;
-  const plan = [];
-  for (const ri of readers) {
-    let pi = ri - 1;
-    while (pi >= 0 && !producers.has(pi)) pi--;
-    if (pi < 0) return false;
+
+  // Check whether writer `pi` strictly dominates consumer `ri`
+  const dominates = (pi, ri) => {
     const p = recs[pi];
     const r = recs[ri];
-    // the producer must reach the reader on every path
     const between = recs.slice(pi + 1, ri);
     const loopCloser = /^\}\s*while\s*\(/.test(r.code) && r.indent === p.indent - 1 && between.every((x) => x.indent >= p.indent);
-    if (between.some((x) => /^(?:\}\s*)?(?:do|while|for)\b/.test(x.code))) return false;
-    if (!loopCloser && /^(?:while|for)\b/.test(r.code)) return false;
-    if (!loopCloser && (r.indent < p.indent || between.some((x) => x.indent < p.indent))) return false;
-    if (/^(?:\}\s*)?else\b/.test(r.code) && !loopCloser) return false;
-    plan.push({ pi, ri });
-  }
-  // operands: capture when a variable they read is written on the way to a reader
-  const info = new Map();
-  for (const [pi, p] of producers) {
-    const readersOf = plan.filter((x) => x.pi === pi);
-    const lastReader = readersOf.length ? Math.max(...readersOf.map((x) => x.ri)) : pi;
-    const writes = (expr) => identsOf(expr).some((id) => (p.dest === id) || recs.slice(pi + 1, lastReader).some((x) => writesAnywhere(x.code, id)));
-    info.set(pi, { ...p, captureA: readersOf.length > 0 && writes(p.a), captureB: readersOf.length > 0 && p.b != null && writes(p.b) });
-  }
-  // rewrite readers first (they need the producer facts), then producers
-  for (const { pi, ri } of plan) {
-    const p = info.get(pi);
-    p.tempA ??= p.captureA ? addTemp(p.w) : null;
-    p.tempB ??= p.captureB ? addTemp(p.w) : null;
-    const a = p.tempA ?? p.a;
-    const b = p.tempB ?? p.b;
-    let code = recs[ri].code;
-    for (const [text, cc] of FLAG_CONDS) {
-      if (!code.includes(text)) continue;
-      const cmp = flagComparison(p.kind, cc, p.w, a, b, { isExactA: p.tempA != null, isExactB: p.tempB != null });
-      if (cmp == null) return false;
-      code = code.split(text).join(`(${cmp})`);
+    if (LABEL_RE.test(r.code) || between.some((x) => LABEL_RE.test(x.code) || /^(?:\}\s*)?(?:do|while|for|switch)\b/.test(x.code))) return false;
+    if (loopCloser) {
+      let k = pi - 1;
+      while (k >= 0 && !(recs[k].indent === r.indent && /^do\s*\{$/.test(recs[k].code))) k--;
+      if (k < 0 || recs.slice(k + 1, ri).some((x) => /^continue\s*;$/.test(x.code) || LABEL_RE.test(x.code))) return false;
     }
-    recs[ri].pending = code;
+    if (!loopCloser && (/^(?:while|for|switch)\b/.test(r.code) || r.indent < p.indent || between.some((x) => x.indent < p.indent) || /^(?:\}\s*)?else\b/.test(r.code))) return false;
+    return true;
+  };
+
+  const readersByProducer = new Map();
+  for (const pi of producers.keys()) readersByProducer.set(pi, []);
+  const unfoldedReaders = new Set();
+
+  for (const ri of readers) {
+    let pi = ri - 1;
+    while (pi >= 0 && !producers.has(pi) && !opaqueWriters.has(pi)) pi--;
+    if (pi < 0 || !producers.has(pi) || !dominates(pi, ri)) { unfoldedReaders.add(ri); continue; }
+    const prod = producers.get(pi);
+    const r = recs[ri];
+    // For CCMP, bail if any identifier in `cond` is written between `pi` and `ri`
+    if (prod.ccmp) {
+      const condWritten = identsOf(prod.ccmp.cond).some((id) => recs.slice(pi + 1, ri).some((x) => writesAnywhere(x.code, id)));
+      if (condWritten) { unfoldedReaders.add(ri); continue; }
+    }
+    let supported = true;
+    for (const [text, cc] of FLAG_CONDS) {
+      if (!r.code.includes(text)) continue;
+      if (flagComparison(prod.kind, cc, prod.w, prod.a, prod.b) == null) { supported = false; break; }
+      if (prod.ccmp && evalFlagImm(cc, prod.ccmp.imm) == null) { supported = false; break; }
+    }
+    if (!supported) { unfoldedReaders.add(ri); continue; }
+    readersByProducer.get(pi).push(ri);
   }
-  for (const [pi, p] of info) {
+
+  // Determine which writers are pinned by remaining unfolded readers or opaque consumers.
+  // If every remaining consumer `u` is strictly dominated by a single preceding writer `w`,
+  // then only `w` is pinned — all other producers cannot possibly reach `u`!
+  const pinnedWriters = new Set();
+  let hasWildConsumer = false;
+  for (const u of new Set([...unfoldedReaders, ...opaqueConsumers])) {
+    let w = u - 1;
+    while (w >= 0 && !producers.has(w) && !opaqueWriters.has(w)) w--;
+    if (w >= 0 && dominates(w, u)) {
+      pinnedWriters.add(w);
+    } else {
+      hasWildConsumer = true;
+    }
+  }
+
+  const producerDeadAfter = (pi, readersOf) => {
+    if (pinnedWriters.has(pi)) return false;
+    if (!hasWildConsumer) return true;
+    const lastRi = readersOf.length ? Math.max(...readersOf) : pi;
+    const pIndent = recs[pi].indent;
+    const lastIndent = recs[lastRi].indent;
+    const baseIndent = Math.min(pIndent, lastIndent);
+    if (lastIndent < pIndent) {
+      let k = pi - 1;
+      while (k >= 0 && !(recs[k].indent === lastIndent && /^do\s*\{$/.test(recs[k].code))) k--;
+      if (k < 0) return false;
+      for (let b = k + 1; b < pi; b++) {
+        if (unfoldedReaders.has(b) || opaqueConsumers.has(b)) return false;
+      }
+    }
+    for (let k = lastRi + 1; k < recs.length; k++) {
+      const x = recs[k];
+      if (x.indent < baseIndent) return false;
+      if (x.indent > baseIndent) {
+        if (unfoldedReaders.has(k) || opaqueConsumers.has(k)) return false;
+        if (/^(?:goto\b|break\s*;$|continue\s*;$)/.test(x.code)) return false;
+        continue;
+      }
+      if (unfoldedReaders.has(k) || opaqueConsumers.has(k)) return false;
+      if (producers.has(k) || (opaqueWriters.has(k) && !opaqueConsumers.has(k))) return true;
+      if (/^return\b/.test(x.code)) return true;
+      if (LABEL_RE.test(x.code) || /^(?:goto\b|break\s*;$|continue\s*;$|\}\s*while\b)/.test(x.code)) return false;
+    }
+    return true;
+  };
+
+  // Select committable producers
+  const commitProducers = new Map();
+  for (const [pi, p] of producers) {
+    const readersOf = readersByProducer.get(pi);
+    if (!producerDeadAfter(pi, readersOf)) continue;
+    const lastReader = readersOf.length ? Math.max(...readersOf) : pi;
+    const writes = (expr) => identsOf(expr).some((id) => (p.dest === id) || recs.slice(pi + 1, lastReader).some((x) => writesAnywhere(x.code, id)));
+    const captureA = readersOf.length > 0 && writes(p.a);
+    const captureB = readersOf.length > 0 && p.b != null && writes(p.b);
+    if (p.ccmp && (captureA || captureB)) continue; // keep CCMP simple: skip if operands mutate before reader
+    commitProducers.set(pi, { ...p, readersOf, captureA, captureB });
+  }
+  if (!commitProducers.size) return false;
+
+  // Rewrite readers first, then producers
+  for (const [, p] of commitProducers) {
+    for (const ri of p.readersOf) {
+      p.tempA ??= p.captureA ? addTemp(p.w) : null;
+      p.tempB ??= p.captureB ? addTemp(p.w) : null;
+      const a = p.tempA ?? p.a;
+      const b = p.tempB ?? p.b;
+      let code = recs[ri].code;
+      for (const [text, cc] of FLAG_CONDS) {
+        if (!code.includes(text)) continue;
+        let cmp = flagComparison(p.kind, cc, p.w, a, b, { isExactA: p.tempA != null, isExactB: p.tempB != null });
+        if (p.ccmp) {
+          const immVal = evalFlagImm(cc, p.ccmp.imm);
+          cmp = immVal ? `!(${p.ccmp.cond}) || (${cmp})` : `(${p.ccmp.cond}) && (${cmp})`;
+        }
+        code = code.split(text).join(`(${cmp})`);
+      }
+      recs[ri].code = code;
+    }
+  }
+  for (const [pi, p] of commitProducers) {
+    if (p.ccmp) {
+      for (let k = p.ccmp.start; k <= p.ccmp.end; k++) recs[k].removed = true;
+      continue;
+    }
     const r = recs[pi];
     const parts = [];
     const u = p.w === 32 ? 'uint32_t' : 'uint64_t';
     if (p.tempA) parts.push(`${p.tempA} = ${p.a};`);
     if (p.tempB) parts.push(`${p.tempB} = ${p.b};`);
     if (p.dest) parts.push(p.kind === 'tst' ? `${p.dest} = ${p.a};` : `${p.dest} = (${u})(${p.a} ${p.op} ${p.b});`);
-    r.pendingProducer = parts;
-  }
-  // commit
-  for (const { ri } of plan) { recs[ri].code = recs[ri].pending; delete recs[ri].pending; }
-  for (const [pi] of info) {
-    const r = recs[pi];
-    const parts = r.pendingProducer;
-    delete r.pendingProducer;
     if (!parts.length) { r.removed = true; continue; }
     r.code = parts[0];
     r.kind = r.kind === 'ctrl' ? 'stmt' : r.kind;
     let at = body.indexOf(r);
     for (const extra of parts.slice(1)) body.splice(++at, 0, makeRec(r.src, r.indent, extra, r.lits, '', { kind: 'stmt' }));
   }
-  for (const r of body) if (/^(?:uint32_t|uint32)\s+__hex_nzcv\s*=\s*0u?;$/.test(r.code) && r.indent === bodyIndent) r.removed = true;
+  // Only drop the `__hex_nzcv` declaration if no other live line still mentions it
+  const stillUsed = body.some((r) => !r.blank && !r.removed && r.code.includes('__hex_nzcv') && !/^(?:uint32_t|uint32)\s+__hex_nzcv\s*=\s*0u?;$/.test(r.code));
+  if (!stillUsed) {
+    for (const r of body) if (/^(?:uint32_t|uint32)\s+__hex_nzcv\s*=\s*0u?;$/.test(r.code) && r.indent === bodyIndent) r.removed = true;
+  }
   return true;
 }
 
@@ -1430,7 +1653,7 @@ function retypePointers(sigRec, recs, declRecs, sig) {
     let total = 0;
     let ok = true;
     for (const r of recs) {
-      if (r === decl) continue;
+      if (r === decl || !r.code.includes(X)) continue;
       const n = countIdent(r.code, X);
       if (!n) continue;
       total += n;
@@ -1465,7 +1688,7 @@ function retypePointers(sigRec, recs, declRecs, sig) {
       && returns.every((r) => r.code === `return ${X};` || r.code === 'return 0;');
     if (recs.some((r) => { const m = stepRe.exec(r.code); return m && literalValue(m[2]) % size !== 0n; })) continue;
     for (const r of recs) {
-      if (r === decl || !countIdent(r.code, X)) continue;
+      if (r === decl || !r.code.includes(X) || !countIdent(r.code, X)) continue;
       let code = r.code.replace(derefOff, (all, t0, sign, lit) => {
         const t = elemType(t0);
         const ts = BigInt(ELEM_SIZE.get(t));
@@ -1705,6 +1928,9 @@ function idaStyleCore(lines, options) {
   if (close < 0) return null;
   const sig = parseSignature(recs[sigIdx].code);
   if (!sig) return null;
+  if (recs[sigIdx].code.includes('(uintptr_t)')) {
+    recs[sigIdx].code = recs[sigIdx].code.replace(/\(\(\s*(?:uint64|uint64_t|unsigned __int64)\s*\)\s*\(\s*uintptr_t\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/g, '$1');
+  }
 
   let prelude = recs.slice(0, sigIdx);
   if (options.hideCompilePrelude !== false) {
@@ -1714,6 +1940,14 @@ function idaStyleCore(lines, options) {
   const sigRec = recs[sigIdx];
   const tail = recs.slice(close + 1);
   let body = recs.slice(open + 1, close);
+  for (const [pname, ptype] of sig.params) {
+    if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(ptype)) {
+      const wrapRe = new RegExp(String.raw`\(\(\s*(?:uint64|uint64_t|unsigned __int64)\s*\)\s*\(\s*uintptr_t\s*\)\s*${pname}\s*\)`, 'g');
+      for (const r of body) {
+        if (!r.blank && r.code.includes('(uintptr_t)') && r.code.includes(pname)) r.code = r.code.replace(wrapRe, pname);
+      }
+    }
+  }
   const bodyIndent = recs[sigIdx].indent + 1;
 
   // 2. one-liners, declarations and NEON loops
@@ -1821,7 +2055,21 @@ function idaStyleCore(lines, options) {
   };
 
   const inPrefix = (r) => !(r.indent !== bodyIndent || /[{}]/.test(r.code) || LABEL_RE.test(r.code) || BRACELESS_HEAD_RE.test(r.code) || /^(?:goto|return)\b/.test(r.code));
-  const addrTaken = (name) => live().some((r) => new RegExp(String.raw`&\s*${name}\b(?!\s*[&=])`).test(r.code.replace(/&&/g, '  ')));
+  const addrTakenCache = new Map();
+  const addrTaken = (name) => {
+    let re = addrTakenCache.get(name);
+    if (!re) {
+      re = new RegExp(String.raw`&\s*${name}\b(?!\s*[&=])`);
+      addrTakenCache.set(name, re);
+    }
+    for (let i = 0; i < body.length; i++) {
+      const r = body[i];
+      if (r.removed || r.blank || !r.code.includes('&') || !r.code.includes(name)) continue;
+      const c = r.code.includes('&&') ? r.code.replace(/&&/g, '  ') : r.code;
+      if (re.test(c)) return true;
+    }
+    return false;
+  };
   const isSimpleStmt = (r) => r && !r.blank && !declRecs.has(r) && !/[{}]/.test(r.code) && !LABEL_RE.test(r.code) && !BRACELESS_HEAD_RE.test(r.code) && /;$/.test(r.code) && !/^(?:goto|break|continue|case|default)\b/.test(r.code);
   const writesOf = (r) => {
     const a = parseAssign(r.code) || parseCompound(r.code);
@@ -2062,7 +2310,7 @@ function idaStyleCore(lines, options) {
 
   // `v = &global_1A2F; f(v, 1); f(v, 2); v = ...;`: a constant reaches every read
   // until the next write in the same straight-line run.
-  const CONST_RHS_RE = new RegExp(String.raw`^(?:\((?:${INT_TYPE_ALT})\)\s*)?(?:0[xX][0-9A-Fa-f]+|\d+)(?:[uU]?[lL]{0,2})$|^(?:\((?:${INT_TYPE_ALT})\)\s*)?&\s*global_[0-9A-Fa-f]+$`);
+  const CONST_RHS_RE = new RegExp(String.raw`^(?:\((?:${INT_TYPE_ALT})\)\s*)?-?(?:0[xX][0-9A-Fa-f]+|\d+)(?:[uU]?[lL]{0,2})$|^(?:\((?:${INT_TYPE_ALT})\)\s*)?&\s*global_[0-9A-Fa-f]+$`);
   const propagateConstants = () => {
     let changed = false;
     const rs = stmtRecs();
@@ -2081,7 +2329,18 @@ function idaStyleCore(lines, options) {
       for (let j = i + 1; j < rs.length; j++) {
         const n = rs[j];
         if (n.removed) continue;
-        if (n.indent !== r.indent || !isSimpleStmt(n)) break;
+        if (n.indent !== r.indent || !isSimpleStmt(n)) {
+          if (n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0 && !writesAnywhere(n.code, v)) {
+            n.code = n.code.replace(/^(if|switch)\s*\((.*)\)\s*\{$/, (all, kw, c) => `${kw} (${replaceIdents(c, map)}) {`);
+            replaced = true;
+            last = j;
+            const end = skipBlock(rs, j);
+            if (end >= 0 && !mentions(rs, j + 1, end, v) && blockLeavesDead(rs, j, end, v, 0, new Set()) && scanDead(rs, end, n.indent, v, 0, new Set())) {
+              overwritten = true;
+            }
+          }
+          break;
+        }
         const na = parseAssign(n.code);
         if (na && na.lhs === v) {
           if (countIdent(na.rhs, v) > 0) { n.code = `${v} = ${replaceIdents(na.rhs, map)};`; replaced = true; }
@@ -2099,6 +2358,73 @@ function idaStyleCore(lines, options) {
       if (!replaced) continue;
       changed = true;
       if (overwritten || deadAfter(rs, last, v, r)) r.removed = true;
+    }
+    return changed;
+  };
+
+  // Straight-line copy propagation: `v = w; ... use(v); ...` inside one basic block
+  // when `w` is not rewritten before the uses and `v` is dead afterwards (safe even
+  // in functions that contain labels, gotos, or switches elsewhere).
+  const propagateStraightLineCopies = () => {
+    if (overBudget()) return false;
+    let changed = false;
+    const rs = stmtRecs();
+    for (let i = 0; i < rs.length; i++) {
+      const r = rs[i];
+      if (r.removed || !isSimpleStmt(r)) continue;
+      if (i > 0 && BRACELESS_HEAD_RE.test(rs[i - 1].code)) continue;
+      const a = parseAssign(r.code);
+      if (!a || !isLocal(a.lhs) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(a.rhs)) continue;
+      const v = a.lhs;
+      const w = a.rhs;
+      if (v === w || !(isLocal(w) || sig.params.has(w)) || addrTaken(v) || addrTaken(w)) continue;
+      if (!sameType(types.get(w) ?? '', types.get(v) ?? '')) continue;
+      const map = new Map([[v, w]]);
+      const edits = [];
+      let overwritten = false;
+      let last = i;
+      for (let j = i + 1; j < rs.length; j++) {
+        const n = rs[j];
+        if (n.removed) continue;
+        if (n.indent !== r.indent || !isSimpleStmt(n)) {
+          if (n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0 && !writesAnywhere(n.code, v) && !writesAnywhere(n.code, w)) {
+            const nextCode = n.code.replace(/^(if|switch)\s*\((.*)\)\s*\{$/, (all, kw, c) => `${kw} (${replaceIdents(c, map)}) {`);
+            edits.push({ rec: n, code: nextCode });
+            last = j;
+            const end = skipBlock(rs, j);
+            if (end >= 0 && !mentions(rs, j + 1, end, v) && blockLeavesDead(rs, j, end, v, 0, new Set()) && scanDead(rs, end, n.indent, v, 0, new Set())) {
+              overwritten = true;
+            }
+          }
+          break;
+        }
+        const na = parseAssign(n.code);
+        if (na && na.lhs === v) {
+          if (countIdent(na.rhs, v) > 0) edits.push({ rec: n, code: `${v} = ${replaceIdents(na.rhs, map)};` });
+          overwritten = true;
+          last = j;
+          break;
+        }
+        if (writesAnywhere(n.code, v)) break;
+        const writesW = writesAnywhere(n.code, w);
+        if (countIdent(n.code, v) > 0) {
+          if (writesW) {
+            if (na && na.lhs === w && !writesAnywhere(na.rhs, w)) {
+              edits.push({ rec: n, code: `${w} = ${replaceIdents(na.rhs, map)};` });
+              last = j;
+            }
+            break;
+          }
+          edits.push({ rec: n, code: replaceIdents(n.code, map) });
+          last = j;
+        }
+        if (writesW) break;
+      }
+      if (!edits.length) continue;
+      if (!(overwritten || deadAfter(rs, last, v, r))) continue;
+      for (const e of edits) e.rec.code = e.code;
+      r.removed = true;
+      changed = true;
     }
     return changed;
   };
@@ -2184,7 +2510,7 @@ function idaStyleCore(lines, options) {
         if (n.removed) continue;
         if (n.indent !== r.indent || !isSimpleStmt(n)) {
           if (/^return\b/.test(n.code) && n.indent === r.indent) break;
-          if (n.indent === r.indent && /^if\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0) break;
+          if (n.indent === r.indent && /^(?:if|switch)\s*\(.*\)\s*\{$/.test(n.code) && countIdent(n.code, v) > 0) break;
           if (n.indent === r.indent - 1 && /^\}\s*while\s*\(.*\);$/.test(n.code) && countIdent(n.code, v) > 0) break;
           blocked = true;
           break;
@@ -2197,8 +2523,8 @@ function idaStyleCore(lines, options) {
       }
       if (blocked || j >= rs.length) continue;
       const use = rs[j];
-      if (/^if\s*\(.*\)\s*\{$/.test(use.code)) {
-        // `v = e; if (v == 0) {`: v is read once, in the test, and nowhere after it
+      if (/^(?:if|switch)\s*\(.*\)\s*\{$/.test(use.code)) {
+        // `v = e; if (v == 0) {` / `switch (v) {`: v is read once, in the test, and nowhere after it
         const cond = use.code.slice(use.code.indexOf('(') + 1, use.code.lastIndexOf(')'));
         const cnt = countIdent(cond, v);
         if (cnt !== 1 && !(atom && cnt > 1)) continue;
@@ -2210,7 +2536,7 @@ function idaStyleCore(lines, options) {
         const after = rs[end - 1];
         if (!scanDead(rs, end, use.indent, v, 0, new Set()) && !(after && deadAfter(rs, end - 1, v, r))) continue;
         const repl = atom ? a.rhs : paren(a.rhs);
-        use.code = use.code.replace(/^if\s*\((.*)\)\s*\{$/, (all, c) => `if (${replaceIdents(c, new Map([[v, repl]]))}) {`);
+        use.code = use.code.replace(/^(if|switch)\s*\((.*)\)\s*\{$/, (all, kw, c) => `${kw} (${replaceIdents(c, new Map([[v, repl]]))}) {`);
         r.removed = true;
         changed = true;
         continue;
@@ -2364,6 +2690,7 @@ function idaStyleCore(lines, options) {
     if (overBudget()) break;
     let changed = eliminateDeadAndNops(stmtRecs());
     changed = propagateCopies() || changed;
+    changed = propagateStraightLineCopies() || changed;
     changed = mergeParameterCopies() || changed;
     changed = foldCalleeSaved() || changed;
     changed = forwardSubstitute() || changed;
@@ -2377,8 +2704,9 @@ function idaStyleCore(lines, options) {
       if (d.init != null && !isPureExpr(d.init)) continue;
       let ok = true;
       const writes = [];
-      for (const r of live()) {
-        if (r === d.rec) continue;
+      for (let ri = 0; ri < rs.length; ri++) {
+        const r = rs[ri];
+        if (r.removed || r === d.rec) continue;
         const c = countIdent(r.code, name);
         if (!c) continue;
         const a = parseAssign(r.code);
@@ -2544,15 +2872,18 @@ function idaStyleCore(lines, options) {
     if (overBudget()) break;
     let changed = eliminateDeadAndNops(stmtRecs());
     changed = propagateCopies() || changed;
+    changed = propagateStraightLineCopies() || changed;
     changed = forwardSubstitute() || changed;
+    changed = propagateConstants() || changed;
+    const curLive = live();
     for (const [name, d] of decls) {
       if (d.removed || name === 'sp' || name.startsWith('__')) continue;
       if (d.init != null && !isPureExpr(d.init)) continue;
       let ok = true;
       const writes = [];
-      const curLive = live();
-      for (const r of curLive) {
-        if (r === d.rec) continue;
+      for (let ri = 0; ri < curLive.length; ri++) {
+        const r = curLive[ri];
+        if (r.removed || r === d.rec) continue;
         const c = countIdent(r.code, name);
         if (!c) continue;
         const a = parseAssign(r.code);
