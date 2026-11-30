@@ -19,6 +19,7 @@ import {
 } from '../../tools/validation/ida-view/timing.mjs';
 
 import {
+  DEFAULT_BASE_LABEL,
   DEFAULT_MEANING_CONCURRENCY,
   evaluateIdaMetric,
   evaluateIdaMetrics,
@@ -27,6 +28,8 @@ import {
   parseMetricsOutput,
   parseNodeTestOutput,
   parseCfdCmpOutput,
+  classifyCfdRegressions,
+  retryCfdTimeoutFiles,
   parseCfCmpOutput,
   parseHeCmpOutput,
   formatMetricsComparisonTable,
@@ -193,9 +196,34 @@ PtrParams   25       28
 
   assert.deepEqual(
     parseCfdCmpOutput("55 ('base same', 'new same')\nREGRESSIONS 0\n"),
-    { regressions: 0, baseSameNewSame: 55, pass: true },
+    {
+      regressions: 0,
+      baseSameNewSame: 55,
+      pass: true,
+      breakdown: { valueMismatch: 0, compileFail: 0, timeout: 0, nosig: 0 },
+      timeoutFiles: [],
+    },
   );
-  assert.equal(parseCfdCmpOutput('REGRESSIONS 2\n').pass, false);
+
+  const cfdMixed = parseCfdCmpOutput([
+    "1 ('base same', 'new diff:COMPILE_FAIL')",
+    "2 ('base same', 'new diff:RAN')",
+    "2868 ('base same', 'new same')",
+    'REGRESSIONS 3',
+    "('6__6_clang_O0_no_g.json', 'param_pthread_create', [('null|SIGSEGV|', 'TIMEOUT')])",
+    "('3__3_gcc_O2_no_g.json', 'calc', [('0|null|1\\n', '0|null|2\\n')])",
+    "('4__4_gcc_O2_no_g.json', 'broken_fn', [])",
+  ].join('\n'));
+  assert.equal(cfdMixed.pass, false);
+  assert.equal(cfdMixed.regressions, 3);
+  assert.equal(cfdMixed.baseSameNewSame, 2868);
+  assert.deepEqual(cfdMixed.breakdown, {
+    valueMismatch: 1,
+    compileFail: 1,
+    timeout: 1,
+    nosig: 0,
+  });
+  assert.deepEqual(cfdMixed.timeoutFiles, ['6__6_clang_O0_no_g.json']);
 
   assert.deepEqual(
     parseCfCmpOutput("100 ('raw ok', 'base ok', 'new ok')\n0\n"),
@@ -213,9 +241,97 @@ PtrParams   25       28
   assert.equal(heFail.regressions, 1);
 });
 
-test('gate: evaluateIdaMetric and evaluateIdaMetrics verify all 4 IDA targets', () => {
+test('gate: classifyCfdRegressions separates TIMEOUT, VALUE_MISMATCH, COMPILE_FAIL, and NOSIG', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-cfd-cls-test-'));
+  try {
+    const baseDir = path.join(tmpRoot, 'base');
+    const curDir = path.join(tmpRoot, 'cur');
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.mkdirSync(curDir, { recursive: true });
+
+    const okOuts = ['0|null|1\n', '0|null|2\n', '0|null|3\n', '0|null|4\n', '0|null|5\n'];
+    fs.writeFileSync(
+      path.join(baseDir, 'a_no_g.json'),
+      JSON.stringify({
+        '100': { name: 'same_fn', raw: { state: 'RAN', outs: okOuts }, ida: { state: 'RAN', outs: okOuts } },
+        '200': { name: 'timeout_fn', raw: { state: 'RAN', outs: okOuts }, ida: { state: 'RAN', outs: okOuts } },
+        '300': { name: 'mismatch_fn', raw: { state: 'RAN', outs: okOuts }, ida: { state: 'RAN', outs: okOuts } },
+        '400': { name: 'compile_fail_fn', raw: { state: 'RAN', outs: okOuts }, ida: { state: 'RAN', outs: okOuts } },
+        '500': { name: 'nosig_fn', raw: { state: 'RAN', outs: okOuts }, ida: { state: 'RAN', outs: okOuts } },
+        '600': { name: 'raw_fail_fn', raw: { state: 'COMPILE_FAIL' }, ida: { state: 'COMPILE_FAIL' } },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(curDir, 'a_no_g.json'),
+      JSON.stringify({
+        '100': { name: 'same_fn', ida: { state: 'RAN', outs: okOuts } },
+        '200': { name: 'timeout_fn', ida: { state: 'RAN', outs: ['0|null|1\n', 'TIMEOUT', '0|null|3\n', '0|null|4\n', '0|null|5\n'] } },
+        '300': { name: 'mismatch_fn', ida: { state: 'RAN', outs: ['0|null|1\n', '0|null|999\n', 'TIMEOUT', '0|null|4\n', '0|null|5\n'] } },
+        '400': { name: 'compile_fail_fn', ida: { state: 'COMPILE_FAIL' } },
+        '500': { name: 'nosig_fn', ida: { state: 'NOSIG' } },
+        '600': { name: 'raw_fail_fn', ida: { state: 'COMPILE_FAIL' } },
+      }),
+    );
+
+    const cls = classifyCfdRegressions(baseDir, curDir);
+    assert.equal(cls.pass, false);
+    assert.equal(cls.rawNotRan, 1);
+    assert.equal(cls.baseSameNewSame, 1);
+    assert.deepEqual(cls.counts, {
+      total: 4,
+      timeout: 1,
+      valueMismatch: 1,
+      compileFail: 1,
+      nosig: 1,
+      other: 0,
+    });
+    assert.deepEqual(cls.timeoutFiles, ['a_no_g.json']);
+    assert.equal(cls.categories.timeout[0].name, 'timeout_fn');
+    assert.equal(cls.categories.valueMismatch[0].name, 'mismatch_fn');
+    assert.equal(cls.categories.compileFail[0].name, 'compile_fail_fn');
+    assert.equal(cls.categories.nosig[0].name, 'nosig_fn');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('gate: retryCfdTimeoutFiles retries each timed-out file strictly 1-parallel with ulimit -c 0', async () => {
+  let active = 0;
+  let peak = 0;
+  const calls = [];
+  const res = await retryCfdTimeoutFiles({
+    timeoutFiles: ['b_no_g.json', 'a_no_g.json', 'a_no_g.json'],
+    dumpsDir: '/dumps',
+    cfdCurDir: '/out/cfd-cur',
+    curCheckoutDir: '/repo',
+    runner: async (cmd, args, opts) => {
+      active++;
+      if (active > peak) peak = active;
+      await new Promise((r) => setTimeout(r, 5));
+      calls.push({ cmd, args, hexr: opts.env.HEXR });
+      active--;
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(peak, 1, 'timeout retry must run strictly 1-parallel');
+  assert.deepEqual(res.retriedFiles, ['a_no_g.json', 'b_no_g.json']);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].cmd, '/bin/sh');
+  assert.match(calls[0].args[1], /ulimit -c 0/);
+  assert.equal(calls[0].args[calls[0].args.length - 4], '0');
+  assert.equal(calls[0].args[calls[0].args.length - 3], '1');
+  assert.equal(calls[0].args[calls[0].args.length - 2], 'a_no_g.json');
+  assert.equal(calls[0].args[calls[0].args.length - 1], 'noraw');
+  assert.equal(calls[0].hexr, '/repo');
+});
+
+test('gate: evaluateIdaMetric and evaluateIdaMetrics verify all 4 IDA targets with BEAT/GAP verdicts', () => {
   assert.equal(evaluateIdaMetric('Lines', 180, 180).pass, true);
+  assert.equal(evaluateIdaMetric('Lines', 180, 180).verdict, 'BEAT');
   assert.equal(evaluateIdaMetric('Lines', 181, 180).pass, false);
+  assert.equal(evaluateIdaMetric('Lines', 181, 180).verdict, 'GAP');
   assert.equal(evaluateIdaMetric('Casts', 9, 10).pass, true);
   assert.equal(evaluateIdaMetric('Casts', 11, 10).pass, false);
   assert.equal(evaluateIdaMetric('Strings', 5, 5).pass, true);
@@ -230,6 +346,7 @@ test('gate: evaluateIdaMetric and evaluateIdaMetrics verify all 4 IDA targets', 
     PtrParams: { hex: 5, ida: 5 },
   });
   assert.equal(allPass.pass, true);
+  assert.equal(allPass.verdict, 'BEAT');
   assert.equal(allPass.passed, 4);
   assert.deepEqual(allPass.failedMetrics, []);
 
@@ -240,6 +357,7 @@ test('gate: evaluateIdaMetric and evaluateIdaMetrics verify all 4 IDA targets', 
     PtrParams: { hex: 5, ida: 5 },
   });
   assert.equal(partial.pass, false);
+  assert.equal(partial.verdict, 'GAP');
   assert.equal(partial.passed, 2);
   assert.deepEqual(partial.failedMetrics, ['Lines', 'Casts']);
 });
@@ -277,10 +395,11 @@ test('gate: runShardsBounded caps concurrency at 4 even when shards > 4', async 
   assert.deepEqual(seen.sort((a, b) => a - b), Array.from({ length: 12 }, (_, i) => i));
 });
 
-test('gate: evaluateOverallGate, formatMetricsComparisonTable, formatGateMarkdown, parseGateArgs', () => {
+test('gate: evaluateOverallGate, IDA achievement dashboard table, formatGateMarkdown, parseGateArgs', () => {
   const args = parseGateArgs([
     '--dumps', '/d',
     '--base', '/b',
+    '--base-label', '906a65d',
     '--he', '/h',
     '--out', '/o',
     '--meaning',
@@ -289,6 +408,7 @@ test('gate: evaluateOverallGate, formatMetricsComparisonTable, formatGateMarkdow
     '--budget', '1.8',
   ]);
   assert.equal(args.meaning, true);
+  assert.equal(args.baseLabel, '906a65d');
   assert.equal(args.shards, 8);
   assert.equal(args.meaningJobs, 4, 'meaningJobs must be safely capped at 4');
   assert.equal(args.budget, 1.8);
@@ -323,20 +443,45 @@ test('gate: evaluateOverallGate, formatMetricsComparisonTable, formatGateMarkdow
       current: { functions: 10, missing: [], metrics: { Lines: { hex: 195, ida: 200 }, Casts: { hex: 9, ida: 10 }, Strings: { hex: 6, ida: 5 }, PtrParams: { hex: 5, ida: 5 } } },
     },
   ]);
-  assert.match(metricsTable, /\| Opt \| Functions \| Metric \| Base \| Current \| Delta \(Cur-Base\) \| IDA \| Gap \(Cur-IDA\) \| vs IDA \|/);
-  assert.match(metricsTable, /\| O2 \| 10 \| Lines \| 200 \| 190 \| -10 \| 180 \| \+10 \| FAIL \(> IDA\) \|/);
-  assert.match(metricsTable, /\| O0 \| 10 \| Lines \| 220 \| 195 \| -25 \| 200 \| -5 \| PASS \(<= IDA\) \|/);
-  assert.match(metricsTable, /IDA Baseline Check.*O2 \*\*FAIL\*\* \(2\/4: Lines, Casts\); O0 \*\*PASS\*\* \(4\/4\)/);
+  assert.equal(DEFAULT_BASE_LABEL, '906a65d');
+  assert.match(metricsTable, /### IDA Achievement Dashboard \(Base `906a65d` vs Current vs IDA Pro 9\.1\)/);
+  assert.match(metricsTable, /\| Opt \| Fns \| Metric \| Target \| Base \(`906a65d`\) \| Current \| vs Base \| IDA \| vs IDA \| IDA Verdict \|/);
+  assert.match(metricsTable, /\| \*\*O2\*\* \| 10 \| Lines \| <= IDA \| 200 \| 190 \| -10 \(-5\.0%\) \| 180 \| \+10 \| \*\*GAP\*\* \|/);
+  assert.match(metricsTable, /\| \*\*O0\*\* \| 10 \| Lines \| <= IDA \| 220 \| 195 \| -25 \(-11\.4%\) \| 200 \| -5 \| \*\*BEAT\*\* \|/);
+  assert.match(metricsTable, /\*\*IDA Achievement Summary\*\*: O2 \*\*GAP\*\* \(2\/4 BEAT; gap: Lines, Casts\) \| O0 \*\*BEAT\*\* \(4\/4 BEAT\) \| Total \*\*6\/8 BEAT\*\*/);
 
   const gateMd = formatGateMarkdown({
     overall: overallPass,
+    baseLabel: '906a65d',
     checks: [{ name: 'npm run lint', status: 'PASS', detail: 'ok' }],
     metrics: [],
     timing: null,
-    meaning: [{ name: 'cf-compile', status: 'PASS', regressions: 0, detail: 'regressions=0' }],
+    meaning: [
+      {
+        name: 'cf-diff (_no_g)',
+        status: 'PASS',
+        regressions: 0,
+        breakdown: {
+          valueMismatch: 0,
+          compileFail: 0,
+          timeout: 0,
+          nosig: 0,
+          other: 0,
+          retriedTimeoutFiles: ['6__6_clang_O0_no_g.json'],
+          initialTimeouts: 1,
+          resolvedTimeouts: 1,
+        },
+        detail: 'base-same/new-same=2868, regressions=0 (value-mismatch=0, compile-fail=0, timeout=0; retried 1 timeout file(s) @1-parallel -> 1 resolved)',
+      },
+      { name: 'cf-compile', status: 'PASS', regressions: 0, detail: 'regressions=0' },
+    ],
   });
   assert.match(gateMd, /IDA-View Validation Gate: \*\*PASS\*\*/);
   assert.match(gateMd, /ulimit -c 0/);
+  assert.match(gateMd, /#### cf-diff Regression Breakdown/);
+  assert.match(gateMd, /\| Value Mismatch \| 0 \|/);
+  assert.match(gateMd, /\| Compile Fail \| 0 \|/);
+  assert.match(gateMd, /\| QEMU Timeout \| 0 \| 1-parallel retried 1 file\(s\): 1 initial -> 1 resolved, 0 remaining \|/);
   assert.match(gateMd, /cf-compile/);
 });
 

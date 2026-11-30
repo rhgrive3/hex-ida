@@ -3,9 +3,10 @@
 // Runs:
 //   1. npm run lint
 //   2. node --test tests/decompiler/ida-*.test.mjs
-//   3. O2 & O0 metrics.py comparison (Base vs Current vs IDA + IDA baseline check)
+//   3. O2 & O0 metrics.py comparison (Base vs Current vs IDA + IDA achievement dashboard)
 //   4. timing.mjs (iPad 2.0x budget check + slowest top 10)
-//   5. Optional --meaning: cf-diff, cf-compile, he-eval sequentially per phase (<=4 concurrent, ulimit -c 0)
+//   5. Optional --meaning: cf-diff (with 1-parallel TIMEOUT auto-retry & separated breakdown),
+//      cf-compile, he-eval sequentially per phase (<=4 concurrent, ulimit -c 0)
 //
 // Usage:
 //   node tools/validation/ida-view/gate.mjs --dumps <dumpdir> --base <basedir> --out <outdir> [--he <hedir>] [--meaning] [--shards 4] [--jobs 4] [--meaning-jobs 4] [--budget 2.0]
@@ -21,12 +22,13 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
 export const DEFAULT_MEANING_CONCURRENCY = 4;
+export const DEFAULT_BASE_LABEL = '906a65d';
 
 const IDA_METRIC_RULES = {
-  Lines: { cmp: 'le', passLabel: 'PASS (<= IDA)', failLabel: 'FAIL (> IDA)' },
-  Casts: { cmp: 'le', passLabel: 'PASS (<= IDA)', failLabel: 'FAIL (> IDA)' },
-  Strings: { cmp: 'ge', passLabel: 'PASS (>= IDA)', failLabel: 'FAIL (< IDA)' },
-  PtrParams: { cmp: 'ge', passLabel: 'PASS (>= IDA)', failLabel: 'FAIL (< IDA)' },
+  Lines: { cmp: 'le', target: '<= IDA', passLabel: 'BEAT', failLabel: 'GAP' },
+  Casts: { cmp: 'le', target: '<= IDA', passLabel: 'BEAT', failLabel: 'GAP' },
+  Strings: { cmp: 'ge', target: '>= IDA', passLabel: 'BEAT', failLabel: 'GAP' },
+  PtrParams: { cmp: 'ge', target: '>= IDA', passLabel: 'BEAT', failLabel: 'GAP' },
 };
 
 const IDA_METRIC_KEYS = ['Lines', 'Casts', 'Strings', 'PtrParams'];
@@ -34,13 +36,23 @@ const IDA_METRIC_KEYS = ['Lines', 'Casts', 'Strings', 'PtrParams'];
 export function evaluateIdaMetric(metricName, curVal, idaVal) {
   const rule = IDA_METRIC_RULES[metricName];
   if (!rule || !Number.isFinite(curVal) || !Number.isFinite(idaVal)) {
-    return { metric: metricName, pass: false, label: 'N/A', rule: rule?.cmp || 'unknown' };
+    return {
+      metric: metricName,
+      pass: false,
+      verdict: 'N/A',
+      label: 'N/A',
+      target: rule?.target || 'N/A',
+      rule: rule?.cmp || 'unknown',
+    };
   }
   const pass = rule.cmp === 'le' ? curVal <= idaVal : curVal >= idaVal;
+  const verdict = pass ? rule.passLabel : rule.failLabel;
   return {
     metric: metricName,
     pass,
-    label: pass ? rule.passLabel : rule.failLabel,
+    verdict,
+    label: verdict,
+    target: rule.target,
     rule: rule.cmp,
   };
 }
@@ -56,8 +68,10 @@ export function evaluateIdaMetrics(metricsMap) {
     if (res.pass) passed++;
     else failedMetrics.push(k);
   }
+  const pass = failedMetrics.length === 0;
   return {
-    pass: failedMetrics.length === 0,
+    pass,
+    verdict: pass ? 'BEAT' : 'GAP',
     passed,
     total: IDA_METRIC_KEYS.length,
     failedMetrics,
@@ -121,10 +135,217 @@ export function parseCfdCmpOutput(stdout) {
   const regressions = m ? Number(m[1]) : null;
   const sameMatch = /(\d+)\s+\('base same',\s*'new same'\)/.exec(text);
   const baseSameNewSame = sameMatch ? Number(sameMatch[1]) : 0;
+
+  const cfMatch = /(\d+)\s+\('base same',\s*'new diff:COMPILE_FAIL'\)/.exec(text);
+  const nosigMatch = /(\d+)\s+\('base same',\s*'new diff:NOSIG'\)/.exec(text);
+  const ranDiffMatch = /(\d+)\s+\('base same',\s*'new diff:RAN'\)/.exec(text);
+
+  const compileFail = cfMatch ? Number(cfMatch[1]) : 0;
+  const nosig = nosigMatch ? Number(nosigMatch[1]) : 0;
+  const ranDiff = ranDiffMatch ? Number(ranDiffMatch[1]) : 0;
+
+  let timeout = 0;
+  let valueMismatch = 0;
+  const timeoutFileSet = new Set();
+
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim();
+    const tupleMatch = /^\('([^']+)'\s*,\s*'([^']*)'\s*,\s*\[(.*)\]\)$/.exec(line);
+    if (!tupleMatch) continue;
+    const file = tupleMatch[1];
+    const diffsBody = tupleMatch[3];
+    const pairs = [];
+    const pairRe = /\(\s*'((?:\\.|[^'\\])*)'\s*,\s*'((?:\\.|[^'\\])*)'\s*\)/g;
+    let pm;
+    while ((pm = pairRe.exec(diffsBody)) !== null) {
+      pairs.push([pm[1], pm[2]]);
+    }
+    if (pairs.length > 0 && pairs.every(([rawOut, curOut]) => curOut === 'TIMEOUT' && rawOut !== 'TIMEOUT')) {
+      timeout++;
+      timeoutFileSet.add(file);
+    } else if (pairs.length > 0) {
+      valueMismatch++;
+    }
+  }
+
+  if (ranDiff > timeout + valueMismatch) {
+    valueMismatch = ranDiff - timeout;
+  }
+
   return {
     regressions,
     baseSameNewSame,
     pass: regressions === 0,
+    breakdown: {
+      valueMismatch,
+      compileFail,
+      timeout,
+      nosig,
+    },
+    timeoutFiles: [...timeoutFileSet].sort(),
+  };
+}
+
+function outsEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function classifyCfdRegressions(baseDir, curDir) {
+  const categories = {
+    timeout: [],
+    valueMismatch: [],
+    compileFail: [],
+    nosig: [],
+    other: [],
+  };
+  let rawNotRan = 0;
+  let baseSameNewSame = 0;
+  let baseDiffNewSame = 0;
+
+  if (!fs.existsSync(baseDir) || !fs.existsSync(curDir)) {
+    return {
+      rawNotRan,
+      baseSameNewSame,
+      baseDiffNewSame,
+      regressions: 0,
+      counts: { total: 0, timeout: 0, valueMismatch: 0, compileFail: 0, nosig: 0, other: 0 },
+      categories,
+      timeoutFiles: [],
+      pass: true,
+    };
+  }
+
+  const baseFiles = fs.readdirSync(baseDir).filter((f) => f.endsWith('.json')).sort();
+  for (const file of baseFiles) {
+    const basePath = path.join(baseDir, file);
+    const curPath = path.join(curDir, file);
+    if (!fs.existsSync(curPath)) continue;
+
+    let baseJson;
+    let curJson;
+    try {
+      baseJson = JSON.parse(fs.readFileSync(basePath, 'utf8'));
+      curJson = JSON.parse(fs.readFileSync(curPath, 'utf8'));
+    } catch {
+      continue;
+    }
+
+    for (const [address, baseEntry] of Object.entries(baseJson)) {
+      const curEntry = curJson[address];
+      if (!curEntry || !baseEntry || !baseEntry.raw) continue;
+      const raw = baseEntry.raw;
+      if (raw.state !== 'RAN') {
+        rawNotRan++;
+        continue;
+      }
+      const same = (x) => Boolean(x && x.state === 'RAN' && outsEqual(x.outs, raw.outs));
+      const bs = same(baseEntry.ida);
+      const ns = same(curEntry.ida);
+      if (bs && ns) {
+        baseSameNewSame++;
+      } else if (!bs && ns) {
+        baseDiffNewSame++;
+      } else if (bs && !ns) {
+        const curIda = curEntry.ida || {};
+        const state = curIda.state || 'UNKNOWN';
+        const record = {
+          file,
+          address,
+          name: curEntry.name || baseEntry.name || address,
+          state,
+          diffs: [],
+        };
+        if (state === 'COMPILE_FAIL') {
+          categories.compileFail.push(record);
+        } else if (state === 'NOSIG') {
+          categories.nosig.push(record);
+        } else if (state === 'RAN') {
+          const rawOuts = Array.isArray(raw.outs) ? raw.outs : [];
+          const curOuts = Array.isArray(curIda.outs) ? curIda.outs : [];
+          const len = Math.max(rawOuts.length, curOuts.length);
+          for (let i = 0; i < len; i++) {
+            if (rawOuts[i] !== curOuts[i]) {
+              record.diffs.push({
+                inputIdx: i,
+                raw: String(rawOuts[i] ?? '').slice(0, 80),
+                cur: String(curOuts[i] ?? '').slice(0, 80),
+              });
+            }
+          }
+          const isTimeoutOnly =
+            record.diffs.length > 0 &&
+            record.diffs.every((d) => d.cur === 'TIMEOUT' && d.raw !== 'TIMEOUT');
+          if (isTimeoutOnly) {
+            categories.timeout.push(record);
+          } else {
+            categories.valueMismatch.push(record);
+          }
+        } else {
+          categories.other.push(record);
+        }
+      }
+    }
+  }
+
+  const total =
+    categories.timeout.length +
+    categories.valueMismatch.length +
+    categories.compileFail.length +
+    categories.nosig.length +
+    categories.other.length;
+
+  return {
+    rawNotRan,
+    baseSameNewSame,
+    baseDiffNewSame,
+    regressions: total,
+    counts: {
+      total,
+      timeout: categories.timeout.length,
+      valueMismatch: categories.valueMismatch.length,
+      compileFail: categories.compileFail.length,
+      nosig: categories.nosig.length,
+      other: categories.other.length,
+    },
+    categories,
+    timeoutFiles: [...new Set(categories.timeout.map((r) => r.file))].sort(),
+    pass: total === 0,
+  };
+}
+
+export async function retryCfdTimeoutFiles({
+  timeoutFiles,
+  dumpsDir,
+  cfdCurDir,
+  curCheckoutDir = REPO_ROOT,
+  runner = runCmdAsync,
+}) {
+  const uniqueFiles = [...new Set(Array.isArray(timeoutFiles) ? timeoutFiles : [])].filter(Boolean).sort();
+  const runs = [];
+  // Strictly 1-parallel sequential retry to eliminate QEMU CPU contention.
+  for (const file of uniqueFiles) {
+    const spec = wrapWithNoCoreDump(process.execPath, [
+      path.join(__dirname, 'cf-diff.mjs'),
+      dumpsDir,
+      cfdCurDir,
+      '0',
+      '1',
+      file,
+      'noraw',
+    ]);
+    const r = await runner(spec.cmd, spec.args, {
+      env: { ...process.env, HEXR: curCheckoutDir },
+    });
+    runs.push({ file, ...r });
+  }
+  return {
+    retriedFiles: uniqueFiles,
+    runs,
+    ok: runs.every((r) => r.status === 0),
   };
 }
 
@@ -165,16 +386,47 @@ function fmtSigned(n) {
   return String(n);
 }
 
-export function formatMetricsComparisonTable(metricsResults) {
+function fmtDeltaWithPct(curVal, baseVal) {
+  if (!Number.isFinite(curVal) || !Number.isFinite(baseVal)) return 'N/A';
+  const delta = curVal - baseVal;
+  const signed = fmtSigned(delta);
+  if (baseVal === 0) return signed;
+  const pct = (delta / baseVal) * 100;
+  const pctStr = pct > 0 ? `+${pct.toFixed(1)}%` : `${pct.toFixed(1)}%`;
+  return `${signed} (${pctStr})`;
+}
+
+export function resolveBaseLabel(baseDir, explicitLabel = '') {
+  if (explicitLabel) return explicitLabel;
+  if (baseDir && fs.existsSync(baseDir)) {
+    const res = spawnSync('git', ['-C', baseDir, 'rev-parse', '--short=7', 'HEAD'], {
+      encoding: 'utf8',
+    });
+    if (res.status === 0) {
+      const sha = String(res.stdout || '').trim();
+      if (sha) return sha;
+    }
+  }
+  return DEFAULT_BASE_LABEL;
+}
+
+export function formatMetricsComparisonTable(metricsResults, options = {}) {
+  const baseLabel = options.baseLabel || DEFAULT_BASE_LABEL;
   const lines = [];
-  lines.push('### Readability Metrics (Base vs Current vs IDA Pro 9.1)');
+  lines.push(`### IDA Achievement Dashboard (Base \`${baseLabel}\` vs Current vs IDA Pro 9.1)`);
   lines.push('');
-  lines.push('| Opt | Functions | Metric | Base | Current | Delta (Cur-Base) | IDA | Gap (Cur-IDA) | vs IDA |');
-  lines.push('| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |');
+  lines.push(`| Opt | Fns | Metric | Target | Base (\`${baseLabel}\`) | Current | vs Base | IDA | vs IDA | IDA Verdict |`);
+  lines.push('| --- | ---: | --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |');
 
   const optSummaries = [];
+  let totalPassed = 0;
+  let totalMetrics = 0;
+
   for (const item of metricsResults) {
     const idaSummary = evaluateIdaMetrics(item.current?.metrics);
+    totalPassed += idaSummary.passed;
+    totalMetrics += idaSummary.total;
+
     for (let i = 0; i < IDA_METRIC_KEYS.length; i++) {
       const k = IDA_METRIC_KEYS[i];
       const b = item.base?.metrics?.[k];
@@ -182,21 +434,23 @@ export function formatMetricsComparisonTable(metricsResults) {
       const baseVal = b ? b.hex : NaN;
       const curVal = c ? c.hex : NaN;
       const idaVal = c ? c.ida : b ? b.ida : NaN;
-      const delta = Number.isFinite(curVal) && Number.isFinite(baseVal) ? curVal - baseVal : NaN;
       const gap = Number.isFinite(curVal) && Number.isFinite(idaVal) ? curVal - idaVal : NaN;
       const check = evaluateIdaMetric(k, curVal, idaVal);
+      const verdictCell = check.verdict === 'N/A' ? 'N/A' : `**${check.verdict}**`;
       lines.push(
-        `| ${i === 0 ? item.opt : ''} | ${i === 0 ? String(item.current?.functions ?? 0) : ''} | ${k} | ${Number.isFinite(baseVal) ? baseVal : 'N/A'} | ${Number.isFinite(curVal) ? curVal : 'N/A'} | ${fmtSigned(delta)} | ${Number.isFinite(idaVal) ? idaVal : 'N/A'} | ${fmtSigned(gap)} | ${check.label} |`,
+        `| ${i === 0 ? `**${item.opt}**` : ''} | ${i === 0 ? String(item.current?.functions ?? 0) : ''} | ${k} | ${check.target} | ${Number.isFinite(baseVal) ? baseVal : 'N/A'} | ${Number.isFinite(curVal) ? curVal : 'N/A'} | ${fmtDeltaWithPct(curVal, baseVal)} | ${Number.isFinite(idaVal) ? idaVal : 'N/A'} | ${fmtSigned(gap)} | ${verdictCell} |`,
       );
     }
-    const failNote = idaSummary.failedMetrics.length > 0 ? `: ${idaSummary.failedMetrics.join(', ')}` : '';
-    optSummaries.push(`${item.opt} **${idaSummary.pass ? 'PASS' : 'FAIL'}** (${idaSummary.passed}/${idaSummary.total}${failNote})`);
+    const gapNote = idaSummary.failedMetrics.length > 0 ? `; gap: ${idaSummary.failedMetrics.join(', ')}` : '';
+    optSummaries.push(
+      `${item.opt} **${idaSummary.verdict}** (${idaSummary.passed}/${idaSummary.total} BEAT${gapNote})`,
+    );
   }
 
   if (optSummaries.length > 0) {
     lines.push('');
     lines.push(
-      `IDA Baseline Check (Lines <= IDA, Casts <= IDA, Strings >= IDA, PtrParams >= IDA): ${optSummaries.join('; ')}`,
+      `**IDA Achievement Summary**: ${optSummaries.join(' | ')} | Total **${totalPassed}/${totalMetrics} BEAT**`,
     );
   }
 
@@ -233,7 +487,7 @@ export function formatGateMarkdown(summary) {
 
   if (summary.metrics && summary.metrics.length > 0) {
     lines.push('');
-    lines.push(formatMetricsComparisonTable(summary.metrics));
+    lines.push(formatMetricsComparisonTable(summary.metrics, { baseLabel: summary.baseLabel }));
   }
 
   if (summary.timing) {
@@ -250,6 +504,30 @@ export function formatGateMarkdown(summary) {
     for (const m of summary.meaning) {
       lines.push(`| ${m.name} | **${m.status}** | ${m.regressions ?? 'N/A'} | ${m.detail} |`);
     }
+
+    const cfdEntry = summary.meaning.find((m) => m.breakdown);
+    if (cfdEntry?.breakdown) {
+      const b = cfdEntry.breakdown;
+      const retried = Array.isArray(b.retriedTimeoutFiles) ? b.retriedTimeoutFiles.length : 0;
+      const timeoutNote =
+        retried > 0
+          ? `1-parallel retried ${retried} file(s): ${b.initialTimeouts ?? 0} initial -> ${b.resolvedTimeouts ?? 0} resolved, ${b.timeout} remaining`
+          : 'no transient timeouts detected';
+      lines.push('');
+      lines.push('#### cf-diff Regression Breakdown');
+      lines.push('');
+      lines.push('| Category | Count | Notes |');
+      lines.push('| --- | ---: | --- |');
+      lines.push(`| Value Mismatch | ${b.valueMismatch ?? 0} | actual output/status divergence vs raw |`);
+      lines.push(`| Compile Fail | ${b.compileFail ?? 0} | aarch64-linux-gnu-gcc compilation failure |`);
+      lines.push(`| QEMU Timeout | ${b.timeout ?? 0} | ${timeoutNote} |`);
+      if ((b.nosig ?? 0) > 0) {
+        lines.push(`| No Signature (NOSIG) | ${b.nosig} | function signature not parsed |`);
+      }
+      if ((b.other ?? 0) > 0) {
+        lines.push(`| Other | ${b.other} | unclassified state |`);
+      }
+    }
   }
 
   return lines.join('\n');
@@ -259,6 +537,7 @@ export function parseGateArgs(argv) {
   const args = {
     dumpsDir: process.env.DUMPS || '',
     baseDir: process.env.HEXR || process.env.HEX_BASE || '',
+    baseLabel: '',
     heDir: process.env.HE_DIR || '',
     outDir: process.env.GATE_OUT || path.join(REPO_ROOT, '.ida-gate-out'),
     opts: ['O2', 'O0'],
@@ -281,6 +560,7 @@ export function parseGateArgs(argv) {
     const a = argv[i];
     if (a === '--dumps' && i + 1 < argv.length) args.dumpsDir = argv[++i];
     else if (a === '--base' && i + 1 < argv.length) args.baseDir = argv[++i];
+    else if (a === '--base-label' && i + 1 < argv.length) args.baseLabel = argv[++i];
     else if (a === '--he' && i + 1 < argv.length) args.heDir = argv[++i];
     else if (a === '--out' && i + 1 < argv.length) args.outDir = argv[++i];
     else if (a === '--opts' && i + 1 < argv.length) {
@@ -434,7 +714,7 @@ async function runMeaningChecks(args, dumpsDir, outDir) {
   // and `ulimit -c 0` enabled to prevent GCC overload and QEMU SIGSEGV core dumps.
   const maxConcurrency = Math.max(1, Math.min(DEFAULT_MEANING_CONCURRENCY, args.meaningJobs || DEFAULT_MEANING_CONCURRENCY));
 
-  // Phase 1) cf-diff (_no_g)
+  // Phase 1) cf-diff (_no_g) with 1-parallel auto-retry for transient QEMU TIMEOUTs
   const cfdBase = path.join(outDir, 'cfd-base');
   const cfdCur = path.join(outDir, 'cfd-cur');
   fs.rmSync(cfdBase, { recursive: true, force: true });
@@ -463,15 +743,47 @@ async function runMeaningChecks(args, dumpsDir, outDir) {
     env: { ...process.env, HEXR: REPO_ROOT },
   }));
   const cfdExecOk = [...cfdBaseRuns, ...cfdCurRuns].every((r) => r.status === 0);
+
+  const initialClassified = classifyCfdRegressions(cfdBase, cfdCur);
+  let retryInfo = { retriedFiles: [], runs: [], ok: true };
+  if (cfdExecOk && initialClassified.timeoutFiles.length > 0) {
+    retryInfo = await retryCfdTimeoutFiles({
+      timeoutFiles: initialClassified.timeoutFiles,
+      dumpsDir,
+      cfdCurDir: cfdCur,
+      curCheckoutDir: REPO_ROOT,
+    });
+  }
+  const finalClassified =
+    retryInfo.retriedFiles.length > 0 ? classifyCfdRegressions(cfdBase, cfdCur) : initialClassified;
+
   const cfdCmp = runCmd('python3', [path.join(__dirname, 'cfd-cmp.py'), cfdBase, cfdCur]);
   const cfdParsed = parseCfdCmpOutput(cfdCmp.stdout);
+  const resolvedTimeouts = Math.max(0, initialClassified.counts.timeout - finalClassified.counts.timeout);
+  const breakdown = {
+    valueMismatch: finalClassified.counts.valueMismatch,
+    compileFail: finalClassified.counts.compileFail,
+    timeout: finalClassified.counts.timeout,
+    nosig: finalClassified.counts.nosig,
+    other: finalClassified.counts.other,
+    retriedTimeoutFiles: retryInfo.retriedFiles,
+    initialTimeouts: initialClassified.counts.timeout,
+    resolvedTimeouts,
+  };
+  const retryNote =
+    retryInfo.retriedFiles.length > 0
+      ? `; retried ${retryInfo.retriedFiles.length} timeout file(s) @1-parallel -> ${resolvedTimeouts} resolved`
+      : '';
+  const nosigNote = breakdown.nosig > 0 ? `, nosig=${breakdown.nosig}` : '';
+  const cfdOk = cfdExecOk && retryInfo.ok && cfdCmp.status === 0;
   results.push({
     name: 'cf-diff (_no_g)',
-    status: cfdExecOk && cfdCmp.status === 0 && cfdParsed.pass ? 'PASS' : 'FAIL',
-    regressions: cfdParsed.regressions,
-    detail: cfdExecOk && cfdCmp.status === 0
-      ? `base-same/new-same=${cfdParsed.baseSameNewSame}, regressions=${cfdParsed.regressions}`
-      : `execution failed (cmp status=${cfdCmp.status})`,
+    status: cfdOk && finalClassified.pass && cfdParsed.pass ? 'PASS' : 'FAIL',
+    regressions: finalClassified.counts.total,
+    breakdown,
+    detail: cfdOk
+      ? `base-same/new-same=${finalClassified.baseSameNewSame}, regressions=${finalClassified.counts.total} (value-mismatch=${breakdown.valueMismatch}, compile-fail=${breakdown.compileFail}, timeout=${breakdown.timeout}${nosigNote}${retryNote})`
+      : `execution failed (cmp status=${cfdCmp.status}, retry ok=${retryInfo.ok})`,
     rawOutput: cfdCmp.stdout.trim(),
   });
 
@@ -567,6 +879,7 @@ async function runMeaningChecks(args, dumpsDir, outDir) {
 async function main() {
   const args = parseGateArgs(process.argv.slice(2));
   const outDir = path.resolve(args.outDir);
+  const baseLabel = resolveBaseLabel(path.resolve(args.baseDir), args.baseLabel);
   fs.mkdirSync(outDir, { recursive: true });
 
   const checks = [];
@@ -645,7 +958,7 @@ async function main() {
       const ok = rBase.status === 0 && rCur.status === 0 && mBase.status === 0 && mCur.status === 0 && parsedCur.functions > 0;
       if (!ok) metricsOk = false;
       metricsResults.push({ opt, base: parsedBase, current: parsedCur, idaCheck, ok });
-      parts.push(`${opt}: ${parsedCur.functions} fns (IDA ${idaCheck.passed}/${idaCheck.total} ${idaCheck.pass ? 'PASS' : 'FAIL'})`);
+      parts.push(`${opt}: ${parsedCur.functions} fns (IDA ${idaCheck.passed}/${idaCheck.total} ${idaCheck.verdict})`);
     }
     checks.push({
       name: `metrics.py (${args.opts.join(' & ')})`,
@@ -713,6 +1026,7 @@ async function main() {
   const overall = evaluateOverallGate(checks);
   const summary = {
     overall,
+    baseLabel,
     checks,
     metrics: metricsResults,
     timing: timingReport,
