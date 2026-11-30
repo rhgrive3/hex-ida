@@ -332,3 +332,53 @@ test('straight-line copy and constant propagation fold into switch/if headers sa
   assert.match(out, /if\s*\(\s*a1 == 42\s*\)/);
   assert.match(out, /switch\s*\(\s*a1\s*\)/);
 });
+
+test('W3-L6: store LHS/RHS inlining, consecutive const folding, if-else return folding, and safety guards', () => {
+  // 1. Store LHS index inlining and deref store RHS inlining
+  const storeInline = style(`void f(uint64 a1, uint64 a2, int a3)
+{
+    uint64 x8 = 0;
+    uint32_t w9 = 0;
+    x8 = a2;
+    *(uint32_t *)(uintptr_t)(a1 + x8 * 4) = a3;
+    w9 = *(uint32_t *)(uintptr_t)a1;
+    *(uint32_t *)(uintptr_t)(a1 + 8) = w9;
+    return;
+}`);
+  assert.doesNotMatch(storeInline, /v1\s*=\s*a2;/, 'single-use store index temp should inline');
+
+  // 2. Exhaustive if/else return folding -> ternary
+  const ifElseRet = style(`int f(int a1)
+{
+    int x8 = 0;
+    if (a1 > 0) {
+        x8 = 10;
+    } else {
+        x8 = 20;
+    }
+    return x8;
+}`);
+  assert.match(ifElseRet, /return\s+a1\s*>\s*0\s*\?\s*10\s*:\s*20;/, 'if-else assigning return var should fold to ternary');
+
+  // 3. Safety: never drop (void)(*arg0 + *arg0) or ARM64 dmb barrier (0xD5033BBF)
+  const safety = style(`int f(uint64 arg0)
+{
+    (void)(*(uint32_t *)(uintptr_t)arg0 + *(uint32_t *)(uintptr_t)arg0);
+    (void)0; /* arm64 insn 0xD5033BBF */
+    return 0;
+}`);
+  assert.match(safety, /\(void\)/, 'memory-reading (void) and dmb barrier must be preserved');
+  assert.match(safety, /0xD5033BBF/, 'ARM64 dmb barrier must never be removed');
+
+  // 4. Safety: never hoist unary *p load across a memory write
+  const aliasGuard = style(`int f(uint64 a1, uint64 a2)
+{
+    uint32_t x8 = *(uint32_t *)(uintptr_t)a1;
+    *(uint32_t *)(uintptr_t)a2 = 99;
+    return x8;
+}`);
+  const lines = aliasGuard.split('\n').map((l) => l.trim());
+  const loadIdx = lines.findIndex((l) => /=\s*\*/.test(l));
+  const storeIdx = lines.findIndex((l) => /=\s*99;/.test(l));
+  assert.ok(loadIdx >= 0 && storeIdx > loadIdx, 'memory load must stay before potentially aliasing store');
+});
