@@ -1497,6 +1497,74 @@ function run(recs, options) {
     }
   }
 
+  // Semantic naming for reexecutable output: give loop counters (i/j/k),
+  // accumulators (sum/acc), return values (res/ret), and secondary v2..v31 temps
+  // clean C names that do not collide with ARM64 NEON register names v0..v31.
+  if (opts.reexecutable === true && out.length > 0 && out.length <= 1200) {
+    const usedIds = new Set(KEYWORDS);
+    for (const tw of TYPE_WORDS) usedIds.add(tw);
+    for (const r of out) {
+      if (!r || r.blank || !r.code) continue;
+      for (const m of r.code.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) usedIds.add(m[1]);
+    }
+    const declaredV = [];
+    const seenV = new Set();
+    for (const r of out) {
+      if (!r || r.blank || !r.code) continue;
+      const dm = /^(?:(?:unsigned|signed|const|volatile|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*\s+\*?\s*(.+);$/.exec(r.code.trim());
+      if (!dm) continue;
+      for (const vm of dm[1].matchAll(/\b(v(?:[1-9]|[12][0-9]|3[01]))\b/g)) {
+        const name = vm[1];
+        if (!seenV.has(name)) {
+          seenV.add(name);
+          declaredV.push(name);
+        }
+      }
+    }
+    if (declaredV.length >= 3) {
+      const allCode = out.filter((r) => r && !r.blank && r.code).map((r) => r.code).join('\n');
+      const alloc = (candidates, prefix) => {
+        for (const c of candidates) {
+          if (!usedIds.has(c)) { usedIds.add(c); return c; }
+        }
+        let idx = 1;
+        while (usedIds.has(`${prefix}${idx}`)) idx++;
+        const chosen = `${prefix}${idx}`;
+        usedIds.add(chosen);
+        return chosen;
+      };
+      const semRename = new Map();
+      for (const name of declaredV) {
+        const num = Number(name.slice(1));
+        if (num <= 2) continue;
+        const esc = name;
+        const isLoop = new RegExp(`\\bfor\\s*\\(\\s*${esc}\\b|(?:\\+\\+|--)\\s*${esc}\\b|\\b${esc}\\s*(?:\\+\\+|--)`).test(allCode);
+        const isAcc = new RegExp(`\\b${esc}\\s*(?:\\+=|-=|\\*=|\\|=|&=|\\^=)`).test(allCode);
+        const isRet = new RegExp(`\\breturn\\s+(?:\\([^()]+\\)\\s*)*${esc}\\s*;`).test(allCode);
+        if (isLoop) {
+          semRename.set(name, alloc(['i', 'j', 'k', 'idx', 'cnt'], 'idx'));
+        } else if (isAcc) {
+          semRename.set(name, alloc(['sum', 'acc', 'total'], 'acc'));
+        } else if (isRet) {
+          semRename.set(name, alloc(['res', 'ret', 'ans'], 'res'));
+        } else {
+          semRename.set(name, alloc([], 't'));
+        }
+      }
+      if (semRename.size > 0) {
+        for (let idx = 0; idx < out.length; idx++) {
+          const r = out[idx];
+          if (!r || r.blank || !r.code) continue;
+          const nextCode = replaceIdentifiers(r.code, semRename);
+          if (nextCode !== r.code) {
+            out[idx] = { ...r, code: nextCode };
+            anyChanged = true;
+          }
+        }
+      }
+    }
+  }
+
   if (opts.reexecutable === true && out.length > 0 && out.length <= 600) {
     const work = out.map((r) => (r ? { ...r, lits: Array.isArray(r.lits) ? r.lits.slice() : [] } : r));
     const hasSig = sigIdx >= 0;

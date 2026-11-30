@@ -170,7 +170,7 @@ test('structureGuardedCountdownLoops converts guarded while(1) countdown into ca
 
   const { code, applied } = liftReexecutableText(input);
   assert.equal(applied, true);
-  assert.match(code, /for \( v3 = \(?v2 \+ 2\)?; (?:\(int32_t\))?v3 >= 3; v3 -= 2 \)/);
+  assert.match(code, /for \( ([A-Za-z_][A-Za-z0-9_]*) = \(?[A-Za-z_][A-Za-z0-9_]* \+ 2\)?; (?:\(int32_t\))?\1 >= 3; \1 -= 2 \)/);
   assert.doesNotMatch(code, /while \( 1 \)/);
 });
 

@@ -71,8 +71,8 @@ test('tidyExpressions in reexecutable mode removes redundant casts while preserv
   assert.match(decl1.code, /^(?:unsigned )?int v1 = 0;$/);
   assert.doesNotMatch(text, /__int64|_DWORD|_QWORD/);
   // Redundant casts removed
-  assert.match(text, /v1 = \*\(uint32_t \*\)\(a1 \+ 8\);/);
-  assert.match(text, /\*\(uint32_t \*\)\(a1 \+ 12\) = 0(?:ULL)?;/);
+  assert.match(text, /v1 = \*\(uint32_t \*\)\(\(uintptr_t\)a1 \+ 8\);/);
+  assert.match(text, /\*\(uint32_t \*\)\(\(uintptr_t\)a1 \+ 12\) = 0(?:ULL)?;/);
   assert.match(text, /printf\(\(const char \*\)&global_1000, v1\);/);
   // (uint64)(uintptr_t)malloc(...) preserved
   assert.match(text, /v2 = \(uint64\)\(uintptr_t\)malloc\((?:\(size_t\))?a2\);/);

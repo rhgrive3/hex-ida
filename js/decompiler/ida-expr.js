@@ -1338,7 +1338,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     // (T)e -> e when C converts e to T anyway or nothing can change
     const t = parseType(n.type);
     const et = typeOf(n.e, env);
-    if (reexecutable && n.type.trim() === 'uintptr_t' && et.k !== 'ptr') return false;
+    if (reexecutable && (n.type.trim() === 'uintptr_t' || n.type.trim() === 'size_t')) return false;
     if (reexecutable && n.e.k === 'cast' && n.e.type.trim() === 'uintptr_t' && n.type.trim() !== 'uintptr_t') return false;
     if (sameType(t, et)) return true;
     if (t.k === 'ptr' && et.k === 'ptr' && (et.to === t.to)) return true;
@@ -1386,7 +1386,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     }
     if (!isInt(targetType)) return e;
     if (isFloatWrap(e.e)) return e;
-    if (reexecutable && e.e.k === 'cast' && e.e.type.trim() === 'uintptr_t') return e;
+    if (reexecutable && (e.type.trim() === 'uintptr_t' || e.type.trim() === 'size_t' || (e.e.k === 'cast' && e.e.type.trim() === 'uintptr_t'))) return e;
     if (isInt(t) && t.w === 32 && t.s && e.e.k === 'num') {
       const nv = numVal(e.e);
       if (nv && nv.val > 2n ** 31n && nv.val < 2n ** 32n) return e;
@@ -1523,6 +1523,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (UAC_OPS.has(op)) {
       const stripUac = (side, other, isLeft) => {
         if (side.k !== 'cast') return side;
+        if (reexecutable && (side.type.trim() === 'uintptr_t' || side.type.trim() === 'size_t')) return side;
         if (isLeft && op === '*' && other.k === 'num' && /^0x[0-9A-Fa-f]+ull$/i.test(other.text)) return side;
         const t = parseType(side.type);
         const et = typeOf(side.e, env);
@@ -1695,7 +1696,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         return tidy({ ...n, e: inner.e }, w);
       }
       // (T *)((unsigned __int64)stack_buf + off) -> (T *)(stack_buf + off)
-      if (t.k === 'ptr') {
+      if (!reexecutable && t.k === 'ptr') {
         const stripped = stripSafePtrU64(inner);
         if (stripped !== inner) return tidy({ ...n, e: stripped }, w);
       }
@@ -1842,6 +1843,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               if (CHAR_PTR_CALLS.has(fname) && ct.to === 'char' && ((et.k === 'ptr' && (!reexecutable || et.to === 'char')) || (!reexecutable && isInt(et) && et.w === 64))) { args[k] = a.e; return; }
             }
             if (a.k !== 'cast' || !(pt === 'int' || pt === 'size')) return;
+            if (reexecutable && a.type.trim() === 'size_t') return;
             const t = parseType(a.type);
             const et = typeOf(a.e, env);
             const want = pt === 'int' ? I32 : U64;

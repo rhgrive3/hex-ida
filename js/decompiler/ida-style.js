@@ -3585,7 +3585,7 @@ function idaStyleCore(lines, options) {
   }
 
   // casts that keep the value, and 64-bit locals that only hold 32 bits (typed expression trees)
-  if (!reexecutable && options.tidyExpressions !== false && !overBudget()) {
+  if (options.tidyExpressions !== false && !overBudget()) {
     const now = parseSignature(sigRec.code);
     if (now) {
       tidyExpressions({
@@ -3595,6 +3595,7 @@ function idaStyleCore(lines, options) {
         params: now.params,
         ret: now.ret,
         sigRec,
+        reexecutable,
       });
     }
   }
