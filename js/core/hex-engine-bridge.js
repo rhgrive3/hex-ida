@@ -3543,10 +3543,21 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       out = out.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), targetFnIdent);
     }
     for (const { hex, escapedStr } of resolvedRoStringGlobals) {
+      // Inline (const char *)&global_XXXX / (char *)&global_XXXX directly as C string literals.
       out = out.replace(
-        new RegExp(`(?:^|\\n)\\n?#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
-        (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+        new RegExp(`\\(\\s*(?:const\\s+)?char\\s*\\*\\s*\\)\\s*&global_${hex}\\b`, 'g'),
+        () => `"${escapedStr}"`,
       );
+      const defRe = new RegExp(`(?:^|\\n)\\n?#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm');
+      const withoutDef = out.replace(defRe, '');
+      if (!new RegExp(`\\bglobal_${hex}\\b`).test(withoutDef)) {
+        out = withoutDef;
+      } else {
+        out = out.replace(
+          defRe,
+          (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+        );
+      }
     }
     if (resolvedFuncPtrGlobals.length > 0 || resolvedRoStringGlobals.length > 0) {
       out = out.replace(/\n{3,}/g, '\n\n');

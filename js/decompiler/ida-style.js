@@ -4968,14 +4968,46 @@ export function idaStyleText(pseudoC, options = {}) {
  * Reuses `idaStyleCore` while preserving compile preludes, `static` helpers,
  * exact ABI signatures, standard C types, and `(uintptr_t)` pointer safety.
  */
+function inlineRoStringGlobalDefines(lines) {
+  const defs = new Map();
+  const defRe = /^#define\s+(global_[0-9A-Fa-f]+)\s+\(("([^"\\]|\\.)*")\[0\]\)$/;
+  const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = defRe.exec(getText(lines[i]));
+    if (m) defs.set(m[1], m[2]);
+  }
+  if (defs.size === 0) return lines;
+  const out = lines.map((line) => {
+    const t = getText(line);
+    if (defRe.test(t)) return line;
+    let s = t;
+    for (const [name, lit] of defs) {
+      if (!s.includes(name)) continue;
+      s = s.replace(
+        new RegExp(`\\(\\s*(?:const\\s+)?(?:char|void)\\s*\\*\\s*\\)\\s*&\\s*${name}\\b`, 'g'),
+        () => lit,
+      );
+    }
+    if (s === t) return line;
+    return typeof line === 'string' ? s : { ...line, text: s };
+  });
+  const bodyText = out.filter((l) => !defRe.test(getText(l))).map(getText).join('\n');
+  return out.filter((line) => {
+    const m = defRe.exec(getText(line));
+    if (!m) return true;
+    return new RegExp(`\\b${m[1]}\\b`).test(bodyText);
+  });
+}
+
 export function liftReexecutableLines(lines, options = {}) {
-  return idaStyleLines(lines, {
+  const res = idaStyleLines(lines, {
     ...options,
     reexecutable: true,
     allmanBraces: options.allmanBraces ?? false,
     hideCompilePrelude: false,
     hideHelpers: false,
   });
+  return { ...res, lines: inlineRoStringGlobalDefines(res.lines) };
 }
 
 export function liftReexecutableText(pseudoC, options = {}) {
