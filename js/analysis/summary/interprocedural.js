@@ -1034,7 +1034,7 @@ function composeSummary({ functionId, locals, models, solved, component, compone
   // example, because its own callee or memory evidence is unresolved). Such a
   // summary is not enough to replace this caller's conservative fallback: only
   // a complete callee proves that the call boundary is closed.
-  const isCompleteSolved = (target) => { const entry = solved.get(target); return entry ? entry.status?.completeness === 'complete' : (!unconverged && !groundUnresolved && componentSet.has(target)); };
+  const isCompleteSolved = (target) => { const entry = solved.get(target); return entry ? entry.status?.completeness === 'complete' : (target !== functionId && !unconverged && !groundUnresolved && componentSet.has(target)); };
   for (const call of local.directCalls) {
     if (call.targetEntityIds.length > 0 && call.targetEntityIds.every(isCompleteSolved)) {
       resolvedCallSites.add(call.callSiteId);

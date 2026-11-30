@@ -7,9 +7,9 @@ import { decide, VERDICT } from '../../../js/evidence.js';
 function candidate(fusion) {
   return { fusion: {
     items: [
-      { applied: 1, family: 'name' },
-      { applied: 1, family: 'usage' },
-      { applied: 1, family: 'naming' },
+      { code: 'field-name-exact', applied: 1, family: 'name' },
+      { code: 'getter-verified', applied: 1, family: 'usage' },
+      { code: 'size-fits', applied: 1, family: 'struct' },
     ],
     ...fusion,
   } };

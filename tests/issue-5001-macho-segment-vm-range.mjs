@@ -67,7 +67,7 @@ function attempt(source, size) {
   const source = buildSource({ segmentVmSize: 0x8, nextAddr: 0x2000 });
   const result = attempt(source, 0x18);
   assert.equal(result.thrown, true, 'a source already past the segment VM range rejects extension');
-  assert.equal(result.reason, 'format-safe-macho-layout-size-invalid');
+  assert.equal(result.reason, 'format-safe-macho-layout-source-vm-range-invalid');
 }
 
 // When the segment VM range is generous it must not bind: the file gap still

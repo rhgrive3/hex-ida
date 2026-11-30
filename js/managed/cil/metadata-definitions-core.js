@@ -373,8 +373,8 @@ export function readCilDefinitions(bytes, view, layout, stringsStream, blobStrea
       || paramSlots.some(rid => rid < 1 || rid > params.length))) fail('cil-param-pointer-table-invalid');
   const paramOwners = new Map();
   for (let i = 0; i < methods.length; i++) {
-    const first = methods[i].paramList ?? (paramSlots.length + 1);
-    const last = methods[i + 1]?.paramList ?? (paramSlots.length + 1);
+    const first = methods[i].paramList || (paramSlots.length + 1);
+    const last = methods[i + 1]?.paramList || (paramSlots.length + 1);
     if (first < 1 || last < first || last > paramSlots.length + 1 || (i === 0 && first !== 1)) {
       fail('cil-param-list-invalid');
     }

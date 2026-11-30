@@ -7,7 +7,7 @@ const waitEnd = source.indexOf('function mergeMapCounts', waitStart);
 const wait = source.slice(waitStart, waitEnd);
 assert.match(wait, /addEventListener\('abort', onAbort, \{ once: true \}\);\n    entry\.promise\.then/);
 assert.match(wait, /if \(signal\?\.aborted && !settled\) onAbort\(\);/);
-assert.match(wait, /if \(!entry\.settled && entry\.waiters === 0\) \{\n        entry\.cancelled = true;\n        entry\.cancel\?\.\(\);/);
+assert.match(wait, /if \(!entry\.settled && entry\.waiters === 0\) \{\n        entry\.cancelled = true;[\s\S]{0,160}entry\.cancel\?\.\(\);/);
 
 const scheduleStart = source.indexOf('function scheduleBackgroundIdentity(signal)');
 const scheduleEnd = source.indexOf('function installWorkerBackedIdentity', scheduleStart);

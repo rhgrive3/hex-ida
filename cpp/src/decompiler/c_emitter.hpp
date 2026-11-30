@@ -16,6 +16,7 @@ static const uint32_t CEMIT_IR_NO_VAL = 0xFFFFFFFFu;
 static const uint32_t HEX_EMIT_FLAG_NONE = 0u;
 static const uint32_t HEX_EMIT_FLAG_JS_PARITY = 1u;
 static const uint32_t HEX_EMIT_FLAG_DISABLE_IR_PIPELINE = 2u;
+static const uint32_t HEX_EMIT_FLAG_SWIFT_ABI = 16u;
 
 // C-Emitter POD IR opcodes (namespaced to avoid collision with resident_ir.hpp).
 typedef enum CEmitIrOp {

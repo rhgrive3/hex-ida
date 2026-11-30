@@ -87,7 +87,7 @@ test('#6166 preserves the fully-scanned absent-bit and unknown policies', () => 
   assert.equal(incomplete.pacRequested, null);
   assert.equal(incomplete.gcsRequested, null);
 
-  const unavailable = parseAarch64GnuProperty(new Uint8Array(32));
+  const unavailable = parseAarch64GnuProperty(new Uint8Array(8));
   assert.equal(unavailable.loaderPolicy, 'unavailable');
   assert.equal(unavailable.gcsRequested, null);
 });

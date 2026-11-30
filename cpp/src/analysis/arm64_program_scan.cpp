@@ -262,12 +262,12 @@ inline uint8_t classify_word_inline(uint32_t w, uint8_t* out_kind) {
       } else if ((w & 0xfffffc1fu) == 0xd65f0000u || (w & 0xfffffbffu) == 0xd65f0bffu) {
         fk = HEX_ARM64_KIND_RET;
       } else if ((w & 0xfffffc1fu) == 0xd63f0000u ||
-                 (w & 0xfffff800u) == 0xd63f0800u ||
-                 (w & 0xffe0f800u) == 0xd7200800u) {
+                 (w & 0xfffff81fu) == 0xd63f081fu ||
+                 (w & 0xfffff800u) == 0xd73f0800u) {
         fk = HEX_ARM64_KIND_INDCALL;
       } else if ((w & 0xfffffc1fu) == 0xd61f0000u ||
                  (w & 0xfffff81fu) == 0xd61f081fu ||
-                 (w & 0xffe0f800u) == 0xd7000800u) {
+                 (w & 0xfffff800u) == 0xd71f0800u) {
         fk = HEX_ARM64_KIND_BRANCH;
       }
       *out_kind = fk;

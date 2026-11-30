@@ -31,6 +31,18 @@ static constexpr uint32_t kMaxNormNameLen = 128u;
 // Bit helpers & ARM64 decoding
 // -----------------------------------------------------------------------------
 
+
+static inline bool is_swift_abi_symbol_name(const char* name, uint32_t len) {
+  if (!name || len < 2u) return false;
+  if (name[0] == '$' && (name[1] == 's' || name[1] == 'S' || name[1] == 'e')) return true;
+  if (len >= 3u && name[0] == '_' && name[1] == '$' && (name[2] == 's' || name[2] == 'S' || name[2] == 'e')) return true;
+  if (len >= 3u && name[0] == '_' && name[1] == 'T' && name[2] == '0') return true;
+  if (len >= 4u && name[0] == '_' && name[1] == '_' && name[2] == 'T' && name[3] == '0') return true;
+  if (len >= 7u && name[0] == '_' && name[1] == '_' && name[2] == 's' &&
+      name[3] == 'w' && name[4] == 'i' && name[5] == 'f' && name[6] == 't') return true;
+  return false;
+}
+
 static inline int64_t sign_extend(uint32_t val, uint32_t bits) {
   const uint64_t mask = (1ULL << bits) - 1ULL;
   const uint64_t sign = 1ULL << (bits - 1u);
@@ -938,6 +950,10 @@ struct PipelineCtx {
   uint8_t ret_width;
   bool has_ret_val;
   uint32_t num_locals;
+  bool is_swift_abi;
+  bool uses_swift_self;
+  bool uses_swift_error;
+  bool uses_swift_async;
 
   uint32_t add_inst(const IrInst& ins) {
     if (num_insts >= kMaxInsts) return kNoVal;
@@ -1382,7 +1398,8 @@ static bool build_ssa(PipelineCtx& ctx) {
   }
   for (uint32_t r = 19u; r <= 30u; ++r) {
     IrInst cs{};
-    cs.op = OP_CALLEE_SAVED;
+    const bool swift_reg = ctx.is_swift_abi && (r == 20u || r == 21u || r == 22u);
+    cs.op = swift_reg ? OP_PARAM : OP_CALLEE_SAVED;
     cs.width = 64u;
     cs.block = 0u;
     cs.slot = r;
@@ -2332,8 +2349,16 @@ static bool optimize_ssa(PipelineCtx& ctx) {
     if (ins.dead) continue;
     if (ins.op == OP_CALLEE_SAVED) return false;
     if (ins.op == OP_PARAM) {
-      any_param = true;
-      if (ins.imm + 1ULL > max_param) max_param = static_cast<uint32_t>(ins.imm + 1ULL);
+      if (ins.imm == 20ULL) {
+        ctx.uses_swift_self = true;
+      } else if (ins.imm == 21ULL) {
+        ctx.uses_swift_error = true;
+      } else if (ins.imm == 22ULL) {
+        ctx.uses_swift_async = true;
+      } else {
+        any_param = true;
+        if (ins.imm + 1ULL > max_param) max_param = static_cast<uint32_t>(ins.imm + 1ULL);
+      }
     }
     if (ins.op == OP_PHI) {
       if (ins.slot == kSlotFlags) return false;
@@ -2657,8 +2682,16 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
   }
   const IrInst& ins = ctx.insts[id];
   if (ins.op == OP_PARAM) {
-    w.putc('a');
-    w.put_u64_dec(ins.imm + 1ULL);
+    if (ins.imm == 20ULL) {
+      w.puts("swift_self");
+    } else if (ins.imm == 21ULL) {
+      w.puts("swift_error");
+    } else if (ins.imm == 22ULL) {
+      w.puts("swift_async");
+    } else {
+      w.putc('a');
+      w.put_u64_dec(ins.imm + 1ULL);
+    }
     return;
   }
   if (ins.op == OP_CONST) {
@@ -3380,7 +3413,8 @@ HexStatus try_emit_arm64_ir_pipeline(
     return HEX_ERR_UNSUPPORTED;
   }
   if ((emit_flags & HEX_EMIT_FLAG_DISABLE_IR_PIPELINE) != 0u ||
-      (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u) {
+      ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
+       (emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) == 0u)) {
     return HEX_ERR_UNSUPPORTED;
   }
 
@@ -3505,7 +3539,8 @@ HexStatus try_emit_arm64_ir_pipeline(
                   nullptr, 0u, nullptr, 0u, nullptr,
                   nullptr, nullptr, nullptr, 0u,
                   nullptr, nullptr,
-                  0u, nullptr, false, 0u, 0u, false, 0u};
+                  0u, nullptr, false, 0u, 0u, false, 0u,
+                  (((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) || is_swift_abi_symbol_name(func_name_utf8, func_name_len)), false, false, false};
 
   // Call hex_cfg_analyze_arena for dominators, post-dominators, reachability
   if (hex_cfg_analyze_arena(scratch, num_blocks, succ_off, edge_cnt ? succ_dst : nullptr,
@@ -3552,7 +3587,7 @@ HexStatus try_emit_arm64_ir_pipeline(
   if (ctx.has_ret_val) {
     ctx.used_types |= (ctx.ret_width == 32u) ? kTypeU32 : kTypeU64;
   }
-  if (ctx.max_param_count > 0u) {
+  if (ctx.max_param_count > 0u || ctx.uses_swift_self || ctx.uses_swift_error || ctx.uses_swift_async) {
     ctx.used_types |= kTypeU64;
   }
   for (uint32_t i = 0u; i < ctx.num_insts; ++i) {
@@ -3594,13 +3629,30 @@ HexStatus try_emit_arm64_ir_pipeline(
   }
   fw.put_bytes(norm_name, norm_name_len);
   fw.putc('(');
-  if (ctx.max_param_count == 0u) {
+  if (ctx.max_param_count == 0u && !ctx.uses_swift_self && !ctx.uses_swift_error && !ctx.uses_swift_async) {
     fw.puts("void");
   } else {
+    bool first_p = true;
     for (uint32_t p = 0u; p < ctx.max_param_count; ++p) {
-      if (p > 0u) fw.puts(", ");
+      if (!first_p) fw.puts(", ");
       fw.puts("uint64 a");
       fw.put_u64_dec(p + 1u);
+      first_p = false;
+    }
+    if (ctx.uses_swift_self) {
+      if (!first_p) fw.puts(", ");
+      fw.puts("uint64 swift_self");
+      first_p = false;
+    }
+    if (ctx.uses_swift_error) {
+      if (!first_p) fw.puts(", ");
+      fw.puts("uint64 swift_error");
+      first_p = false;
+    }
+    if (ctx.uses_swift_async) {
+      if (!first_p) fw.puts(", ");
+      fw.puts("uint64 swift_async");
+      first_p = false;
     }
   }
   fw.puts(")\n{\n");

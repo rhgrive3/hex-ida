@@ -69,6 +69,9 @@ const HexLineMapEntry* hex_engine_decompile_get_linemap_ptr(void);
 HEX_WASM_EXPORT("hex_engine_decompile_get_linemap_count")
 uint32_t hex_engine_decompile_get_linemap_count(void);
 
+HEX_WASM_EXPORT("hex_engine_decompile_was_user_ctx_applied")
+uint32_t hex_engine_decompile_was_user_ctx_applied(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 

@@ -31,6 +31,7 @@ test('issue 3703: Rust metadata provider does not promote trailing-garbage legac
   const invalid = new RustMetadataProvider({
     symbols: [{ name: '_ZN3fooEX', address: 0x1000n }],
     sections: [],
+    binaryIdentity: 'sha256:issue-3703-invalid',
   }).probe();
   assert.equal(invalid.completeness.present, true);
   assert.equal(invalid.completeness.parsed, 0);

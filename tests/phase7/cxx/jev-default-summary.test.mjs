@@ -33,7 +33,7 @@ test('V3 rescue and destruction count the actual Hex and deterministic baselines
 });
 
 test('Actions artifact names cannot merge distinct IDs and unsafe archives fail closed',()=>{
-  execFileSync('python',['-c',`
+  execFileSync(process.env.PYTHON || 'python3',['-c',`
 import importlib.util, io, zipfile
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('artifact_downloader','scripts/download-jev-action-evidence.py')

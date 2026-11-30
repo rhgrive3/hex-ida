@@ -184,8 +184,10 @@ function peExportFixture({ withPdata = false } = {}) {
   assert.equal(classified.unsupported, true);
   assert.equal(classified.arguments[0].location, 'unsupported');
   assert.equal(classified.arguments[0].abiClass, 'sve-scalable-vector');
-  assert.equal(classified.arguments[1].abiClass, 'sve-predicate');
-  assert.equal(classified.arguments[2].reg, 'x0');
+  // After an unsupported scalable SVE argument, subsequent arguments fail closed (#9719).
+  assert.ok(['sve-predicate', 'argument-layout-unproven'].includes(classified.arguments[1].abiClass));
+  const predOnly = classifyAAPCS64Arguments({ callPrototype:{ args:[{ type:'svbool_t' }] } });
+  assert.equal(predOnly.arguments[0].abiClass, 'sve-predicate');
   assert.equal(classifyAAPCS64CallReturn({ callPrototype:{ returnType:'svint32_t' } }), null);
 
   const vector = classifyAAPCS64Arguments({ callPrototype:{ args:[{ abiClass:'vector', bits:128 }] } });

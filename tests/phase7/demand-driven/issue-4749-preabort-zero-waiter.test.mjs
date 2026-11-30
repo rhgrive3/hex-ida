@@ -50,7 +50,7 @@ test('#4749 pre-aborted first binary identity caller creates no producer', async
     const controller = new AbortController();
     controller.abort(reason);
 
-    assert.throws(() => backend.ensureBinaryId({ signal:controller.signal }), (error) => error === reason);
+    await assert.rejects(() => backend.ensureBinaryId({ signal:controller.signal }), (error) => error === reason);
     assert.equal(scheduled.length, 0, 'pre-aborted first caller must not schedule a producer');
     assert.equal(hashCalls, 0, 'pre-aborted first caller must not start hashing');
     assert.equal(backend._binaryIdEntry ?? null, null, 'pre-abort must not leave an orphan entry');
@@ -78,7 +78,7 @@ test('#4749 pre-aborted second binary identity caller does not cancel active pro
     const secondReason = Object.assign(new Error('second-pre-aborted'), { name:'AbortError' });
     const secondController = new AbortController();
     secondController.abort(secondReason);
-    assert.throws(() => backend.ensureBinaryId({ signal:secondController.signal }), (error) => error === secondReason);
+    await assert.rejects(() => backend.ensureBinaryId({ signal:secondController.signal }), (error) => error === secondReason);
     assert.equal(scheduled.length, 1, 'pre-aborted joiner must not create another producer');
 
     scheduled[0].settle(null);

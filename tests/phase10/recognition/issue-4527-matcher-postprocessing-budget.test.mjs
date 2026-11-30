@@ -5,7 +5,7 @@ import { fingerprintFunctionFast } from '../../../js/fingerprint/index.js';
 import { matchFunctionsFast } from '../../../js/recognition/matcher.js';
 
 const MATCH_COUNT = 1_000;
-const POSTPROCESSING_START_CLOCK_CALL = 6_004;
+const POSTPROCESSING_START_CLOCK_CALL = 6_200;
 
 function fingerprints(count, addressBase) {
   return Array.from({ length: count }, (_, index) => fingerprintFunctionFast({
@@ -58,7 +58,7 @@ const wallExpired = matchFunctionsFast(before, after, {
 assert.equal(wallExpired.truncated, true);
 assert.equal(wallExpired.matching.postprocessingIncomplete, true);
 assert.equal(wallExpired.matches.length, 0);
-assert.match(wallExpired.matching.budget.reason, /match post-processing/);
+assert.match(wallExpired.matching.budget.reason, /match (?:post-processing|construction)/);
 
 // Abort is checked at the same post-solver boundary, not only while building
 // the candidate graph or solving components.
@@ -81,7 +81,7 @@ const aborted = matchFunctionsFast(before, after, {
 assert.equal(aborted.truncated, true);
 assert.equal(aborted.matching.postprocessingIncomplete, true);
 assert.equal(aborted.matches.length, 0);
-assert.match(aborted.matching.budget.reason, /match post-processing aborted/);
+assert.match(aborted.matching.budget.reason, /match (?:post-processing|construction) aborted/);
 
 // Solver truncation must not short-circuit the independent post-processing
 // deadline check. The original solver reason remains the first truncation

@@ -147,36 +147,40 @@ function parseSingleYamlTbd(docText) {
     activeArrayBuf = '';
   }
 
+  function appendAll(target, items) {
+    for (let i = 0; i < items.length; i++) target.push(items[i]);
+  }
+
   function assignKeyValue(key, items) {
     if (section === 'exports' && currentSlice) {
-      if (key === 'archs') currentSlice.archs.push(...items);
+      if (key === 'archs') appendAll(currentSlice.archs, items);
       else if (key === 'targets') {
-        currentSlice.targets.push(...items);
+        appendAll(currentSlice.targets, items);
         for (const t of items) {
           const a = t.split('-')[0];
           if (a && !currentSlice.archs.includes(a)) currentSlice.archs.push(a);
         }
       }
-      else if (key === 'symbols') currentSlice.symbols.push(...items);
-      else if (key === 'objc-classes') currentSlice.objcClasses.push(...items);
-      else if (key === 'objc-ivars') currentSlice.objcIvars.push(...items);
-      else if (key === 'objc-eh-types') currentSlice.objcEhTypes.push(...items);
-      else if (key === 'weak-def-symbols' || key === 'weak-symbols') currentSlice.weakDefSymbols.push(...items);
-      else if (key === 'thread-local-symbols') currentSlice.threadLocalSymbols.push(...items);
-      else if (key === 're-exports') reExports.push(...items);
+      else if (key === 'symbols') appendAll(currentSlice.symbols, items);
+      else if (key === 'objc-classes') appendAll(currentSlice.objcClasses, items);
+      else if (key === 'objc-ivars') appendAll(currentSlice.objcIvars, items);
+      else if (key === 'objc-eh-types') appendAll(currentSlice.objcEhTypes, items);
+      else if (key === 'weak-def-symbols' || key === 'weak-symbols') appendAll(currentSlice.weakDefSymbols, items);
+      else if (key === 'thread-local-symbols') appendAll(currentSlice.threadLocalSymbols, items);
+      else if (key === 're-exports') appendAll(reExports, items);
     } else if (section === 'reexports') {
-      if (key === 'libraries' || key === 're-exports') reExports.push(...items);
+      if (key === 'libraries' || key === 're-exports') appendAll(reExports, items);
     } else {
-      if (key === 'archs') archs.push(...items);
+      if (key === 'archs') appendAll(archs, items);
       else if (key === 'targets') {
-        targets.push(...items);
+        appendAll(targets, items);
         for (const t of items) {
           const a = t.split('-')[0];
           if (a && !archs.includes(a)) archs.push(a);
         }
       }
-      else if (key === 'flags') flags.push(...items);
-      else if (key === 're-exports') reExports.push(...items);
+      else if (key === 'flags') appendAll(flags, items);
+      else if (key === 're-exports') appendAll(reExports, items);
     }
   }
 

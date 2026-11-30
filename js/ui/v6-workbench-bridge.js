@@ -1693,7 +1693,7 @@ export class V6Workbench {
     if (notes?.names instanceof Map) {
       for (const [va, name] of notes.names.entries()) {
         const vaHex = normalizeVaHex(va);
-        if (vaHex) functions.push({ va: vaHex, name: String(name), sig: notes.types?.get?.(va) || '' });
+        if (vaHex) functions.push({ va: vaHex, name: String(name), sig: notes.types?.get?.(va) ?? notes.types?.get?.(vaHex) ?? '' });
       }
     }
     return {
@@ -1948,6 +1948,15 @@ export class V6Workbench {
         } catch {
           // Ignore malformed persisted shifted-ptr entries.
         }
+      }
+    }
+
+    if (!this._syncingTypeTx && typeof this.manualRecoveryController?.loadState === 'function') {
+      this._syncingTypeTx = true;
+      try {
+        this.manualRecoveryController.loadState(this.exportV2DeltaFields());
+      } finally {
+        this._syncingTypeTx = false;
       }
     }
   }
@@ -3207,7 +3216,13 @@ export class V6Workbench {
       panelHandle.update(buildModel());
     };
 
-    const unsubscribe = this.subscribeAutoAnalysis(() => {
+    let lastBinaryKey = this._binaryKey ?? null;
+    const unsubscribe = this.subscribeAutoAnalysis((snap) => {
+      const nextBinaryKey = snap?.binaryKey ?? null;
+      if (nextBinaryKey !== lastBinaryKey) {
+        lastBinaryKey = nextBinaryKey;
+        activeFuncVa = null;
+      }
       update();
     });
 

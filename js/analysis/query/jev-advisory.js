@@ -287,8 +287,9 @@ export function createJevMemberClient({apiKey,symbols,fetchImpl=fetch,representa
     if(!Array.isArray(candidates)||candidates.length<2||candidates.length>255)return null;
     const contexts=cxxSemanticViews(candidates,symbols);
     if(!contexts||contexts.some(context=>!context))return null;
-    const cKey = jevCacheKey(query, representation, candidates);
-    const cached = readJevCache(cKey);
+    const useCache = fetchImpl === fetch;
+    const cKey = useCache ? jevCacheKey(query, representation, candidates) : null;
+    const cached = useCache ? readJevCache(cKey) : null;
     if (cached) return cached;
     const views=memberRequestViews(candidates,contexts);
     const response=await fetchImpl(endpoint,{
@@ -297,7 +298,7 @@ export function createJevMemberClient({apiKey,symbols,fetchImpl=fetch,representa
     if(!response.ok)return null;
     const payload = await readBoundedJevJson(response);
     const parsed = validateJevChoicePayload(payload, candidates);
-    if (parsed) writeJevCache(cKey, parsed);
+    if (useCache && parsed) writeJevCache(cKey, parsed);
     return parsed;
   }});
 }
@@ -349,8 +350,9 @@ export async function requestJevAlternative(query, local, options = {}) {
   const client = { async call({ query: phrase, candidates, signal }) {
     const contexts = cxxSemanticViews(candidates, options.symbols);
     if (!contexts || contexts.some(c => !c)) return null;
-    const cKey = jevCacheKey(phrase, 'advisory-v2', candidates);
-    const cached = readJevCache(cKey);
+    const useCache = !options.fetchImpl || options.fetchImpl === fetch;
+    const cKey = useCache ? jevCacheKey(phrase, 'advisory-v2', candidates) : null;
+    const cached = useCache ? readJevCache(cKey) : null;
     if (cached) return cached;
     const views = candidates.map((c, i) => ({ ...contexts[i], offset: c.offset, size: c.size,
       recoveredType: c.recoveredType, type: c.type ?? c.field.type,
@@ -362,7 +364,7 @@ export async function requestJevAlternative(query, local, options = {}) {
     if (!response.ok) return null;
     const payload = await readBoundedJevJson(response);
     const parsed = validateJevChoicePayload(payload, candidates);
-    if (parsed) writeJevCache(cKey, parsed);
+    if (useCache && parsed) writeJevCache(cKey, parsed);
     return parsed;
   } };
   return adviseWithJev(query, eligible, { enabled: true, mode: 'partial', maxChoices: 255,
@@ -410,7 +412,7 @@ export async function requestJevFunctionAlternative(query, candidates, options =
   const timeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0 ? Math.min(options.timeoutMs, 15000) : 5000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort('jev-timeout'), timeoutMs);
-  const onParentAbort = () => controller.abort(options.signal?.reason || 'jev-cancelled');
+  const onParentAbort = () => controller.abort(options.signal?.reason ?? 'jev-cancelled');
   options.signal?.addEventListener?.('abort', onParentAbort, { once: true });
   try {
     const endpoint = resolveJevEndpoint(options.endpoint);

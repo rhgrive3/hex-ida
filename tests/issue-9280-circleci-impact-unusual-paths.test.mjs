@@ -13,10 +13,10 @@ function git(cwd, ...args) {
 
 function route(repo, head, branch, mode = 'main-and-branch', pattern = '^js/ui/') {
   git(repo, 'checkout', '--detach', head);
-  const result = spawnSync('bash', [router, mode, pattern], {
+  const result = spawnSync('bash', ['--noprofile', '--norc', router, mode, pattern], {
     cwd: repo,
     encoding: 'utf8',
-    env: { ...process.env, CIRCLE_BRANCH: branch },
+    env: { ...process.env, BASH_ENV: '', CIRCLE_BRANCH: branch },
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return result.stdout.trim();

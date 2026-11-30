@@ -253,8 +253,8 @@ for (const {
       { name: '_R?', address: '0x2000' },
     ],
   }).probe();
-  assert.equal(unboundPartial.identity.verdict, 'matched-partial', 'unbound incomplete model keeps matched-partial');
-  assert.equal(unboundPartial.authoritative, true, 'matched-partial coverage semantics are unchanged');
+  assert.equal(unboundPartial.identity.verdict, 'identity-unavailable', 'unbound incomplete model fails closed to identity-unavailable');
+  assert.equal(unboundPartial.authoritative, false, 'unbound incomplete model is not authoritative');
 }
 
 console.log('#4846 tests passed successfully.');

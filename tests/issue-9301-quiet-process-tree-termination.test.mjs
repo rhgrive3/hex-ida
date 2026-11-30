@@ -14,7 +14,16 @@ class MockLog extends EventEmitter {
 }
 function sink() { return { write() {} }; }
 function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error?.code !== 'ESRCH'; }
+  try {
+    process.kill(pid, 0);
+    if (process.platform === 'linux') {
+      try {
+        const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+        if (/^State:\s*Z\b/m.test(status)) return false;
+      } catch {}
+    }
+    return true;
+  } catch (error) { return error?.code !== 'ESRCH'; }
 }
 async function waitUntil(predicate, timeoutMs = 2000) {
   const end = Date.now() + timeoutMs;

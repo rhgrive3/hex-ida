@@ -20,8 +20,9 @@ function extractCheckScript() {
 function runCheckScript(cwd) {
   const script = extractCheckScript();
   try {
-    const stdout = execFileSync('bash', ['-c', script], {
+    const stdout = execFileSync('bash', ['--noprofile', '--norc', '-c', script], {
       cwd,
+      env: { ...process.env, BASH_ENV: '' },
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });

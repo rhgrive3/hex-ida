@@ -1,0 +1,1477 @@
+/**
+ * WASM User Overlay & C++/ObjC/Beginner Post-Emit Engine.
+ *
+ * Pure, deterministic, string/comment-aware transformation of WASM decompiler
+ * results `{ pseudocode, lines, sourceMap, ... }`, preserving `lines` metadata
+ * and 1:1 `sourceMap` alignment.
+ *
+ * Supports:
+ *  - User Notes (`opts.notes`): both standard Map/Array store (`names`,
+ *    `comments`, `vars`, `types`, `structs`) and method-based store
+ *    (`nameOf`, `typeOf`, `varName`, `comment`).
+ *  - C++ Evidence (`opts.cxxEvidence`): `this` receiver naming/typing and
+ *    member field offset rewriting (`this->field`).
+ *  - ObjC C Syntax (`opts.objcSyntax === 'c'`): bracket message send rewrite
+ *    back to `objc_msgSend(recv, "sel:...", args...)`.
+ *  - Beginner Mode (`opts.beginner === true`): concise, non-intrusive Japanese
+ *    explanatory comments on function entry, pointer dereferences, loops, and
+ *    returns without breaking C syntax.
+ *
+ * INV-005 compliant: ZERO imports from js/targets/architecture/.
+ */
+
+const IDENT_START_RE = /[A-Za-z_$]/;
+const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
+const VALID_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const VALID_SYMBOL_RE = /^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/;
+
+const C_KEYWORDS = new Set([
+  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
+  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
+  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
+  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
+  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
+  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
+]);
+
+const SIG_LINE_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(([^)]*)\)\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+const CALLING_CONV_RE = /\b(__fastcall|__cdecl|__stdcall|__thiscall|__swiftcall|__swiftthrows|__usercall)\b/g;
+
+const MAX_OBJC_DEPTH = 12;
+
+/* ── Address & Value Normalization ──────────────────────────────────────── */
+
+function toBigIntSafe(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) return null;
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^-?0x[0-9a-f]+$/i.test(trimmed) || /^-?\d+$/.test(trimmed)) {
+      try { return BigInt(trimmed); } catch { return null; }
+    }
+    return null;
+  }
+  return null;
+}
+
+function sanitizeIdentifier(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/')) {
+    return null;
+  }
+  return VALID_IDENT_RE.test(trimmed) ? trimmed : null;
+}
+
+const VALID_OBJC_METHOD_RE = /^[-+]\[[A-Za-z_$][A-Za-z0-9_$.]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\s+[A-Za-z_$][A-Za-z0-9_$:]*\]$/;
+
+function hasBalancedAngleBrackets(str) {
+  let depth = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === '<') depth += 1;
+    else if (str[i] === '>') {
+      if (depth === 0) return false;
+      depth -= 1;
+    }
+  }
+  return depth === 0;
+}
+
+function sanitizeCxxSymbolName(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0;{}]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/') || trimmed.includes('//')) {
+    return null;
+  }
+  return VALID_SYMBOL_RE.test(trimmed) && hasBalancedAngleBrackets(trimmed) ? trimmed : null;
+}
+
+function sanitizeSymbolName(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0;{}]/.test(trimmed) || trimmed.includes('/*') || trimmed.includes('*/') || trimmed.includes('//')) {
+    return null;
+  }
+  if (VALID_OBJC_METHOD_RE.test(trimmed)) return trimmed;
+  return VALID_SYMBOL_RE.test(trimmed) && hasBalancedAngleBrackets(trimmed) ? trimmed : null;
+}
+
+function sanitizeTypeString(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^[A-Za-z_$]/.test(trimmed) || !/^[A-Za-z0-9_$:*&<>, \t]+$/.test(trimmed)) {
+    return null;
+  }
+  let depth = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '<') depth += 1;
+    else if (ch === '>') {
+      if (depth === 0) return null;
+      depth -= 1;
+    } else if (ch === ',' && depth === 0) {
+      return null;
+    }
+  }
+  return depth === 0 ? trimmed : null;
+}
+
+function sanitizeCommentText(raw) {
+  if (typeof raw !== 'string') return null;
+  const singleLine = raw.replace(/\0/g, '').replace(/[\r\n]+/g, ' ').trim();
+  return singleLine || null;
+}
+
+function normalizeStructTypeName(typeStr) {
+  if (typeof typeStr !== 'string') return null;
+  let s = typeStr.replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '');
+  s = s.replace(/\*+/g, '').replace(/\s+/g, ' ').trim();
+  return s || null;
+}
+
+/* ── Overlay Work Detection ─────────────────────────────────────────────── */
+
+function hasEntries(collection) {
+  if (!collection) return false;
+  if (collection instanceof Map) return collection.size > 0;
+  if (Array.isArray(collection)) return collection.length > 0;
+  if (typeof collection === 'object') return Object.keys(collection).length > 0;
+  return false;
+}
+
+function hasActiveUserNotes(notes) {
+  if (!notes || typeof notes !== 'object') return false;
+  if (
+    hasEntries(notes.names)
+    || hasEntries(notes.comments)
+    || hasEntries(notes.vars)
+    || hasEntries(notes.types)
+    || (Array.isArray(notes.structs) && notes.structs.length > 0)
+  ) {
+    return true;
+  }
+  const isStandardStore = notes.names instanceof Map
+    || notes.comments instanceof Map
+    || notes.vars instanceof Map
+    || notes.types instanceof Map;
+  if (isStandardStore) return false;
+  return typeof notes.nameOf === 'function'
+    || typeof notes.typeOf === 'function'
+    || typeof notes.varName === 'function'
+    || typeof notes.comment === 'function';
+}
+
+function hasActiveCxxEvidence(cxxEvidence) {
+  if (!cxxEvidence || typeof cxxEvidence !== 'object') return false;
+  if (typeof cxxEvidence.className === 'string' && cxxEvidence.className.trim().length > 0) {
+    return true;
+  }
+  if (cxxEvidence.receiver || cxxEvidence.receiverReg) return true;
+  if (hasEntries(cxxEvidence.members) || hasEntries(cxxEvidence.fields)) return true;
+  return false;
+}
+
+/**
+ * Returns true if any overlay transformation is active for `opts`.
+ */
+export function hasOverlayWork(opts = {}) {
+  if (!opts || typeof opts !== 'object') return false;
+  if (hasActiveUserNotes(opts.notes)) return true;
+  if (hasActiveCxxEvidence(opts.cxxEvidence)) return true;
+  if (opts.objcSyntax === 'c') return true;
+  if (opts.beginner === true) return true;
+  return false;
+}
+
+/* ── Note Store Indexing & Lookups ──────────────────────────────────────── */
+
+function iterateKeyValue(collection) {
+  if (!collection) return [];
+  if (collection instanceof Map) return [...collection.entries()];
+  if (typeof collection === 'object' && !Array.isArray(collection)) {
+    return Object.entries(collection);
+  }
+  return [];
+}
+
+function buildNotesIndex(notes) {
+  const namesByAddr = new Map();
+  const commentsByAddr = new Map();
+  const varsByFuncSlot = new Map();
+  const varsUnscoped = new Map();
+  const typesByFuncSlot = new Map();
+  const typesUnscoped = new Map();
+  const structsByName = new Map();
+
+  if (!notes || typeof notes !== 'object') {
+    return {
+      notes: null,
+      namesByAddr,
+      commentsByAddr,
+      varsByFuncSlot,
+      varsUnscoped,
+      typesByFuncSlot,
+      typesUnscoped,
+      structsByName,
+    };
+  }
+
+  for (const [k, v] of iterateKeyValue(notes.names)) {
+    const addr = toBigIntSafe(k);
+    const val = sanitizeSymbolName(v);
+    if (addr !== null && val) namesByAddr.set(addr, val);
+  }
+
+  for (const [k, v] of iterateKeyValue(notes.comments)) {
+    const addr = toBigIntSafe(k);
+    const val = sanitizeCommentText(v);
+    if (addr !== null && val) commentsByAddr.set(addr, val);
+  }
+
+  const indexScoped = (collection, scopedMap, unscopedMap, sanitizer) => {
+    for (const [k, v] of iterateKeyValue(collection)) {
+      const val = sanitizer(v);
+      if (!val) continue;
+      const keyStr = String(k);
+      const colonIdx = keyStr.indexOf(':');
+      if (colonIdx > 0) {
+        const addrPart = keyStr.slice(0, colonIdx);
+        const slotPart = keyStr.slice(colonIdx + 1).trim();
+        const addr = toBigIntSafe(addrPart);
+        if (addr !== null && slotPart) {
+          scopedMap.set(`${addr.toString(16)}:${slotPart}`, val);
+          continue;
+        }
+      }
+      if (keyStr.trim()) {
+        unscopedMap.set(keyStr.trim(), val);
+      }
+    }
+  };
+
+  indexScoped(notes.vars, varsByFuncSlot, varsUnscoped, sanitizeIdentifier);
+  indexScoped(notes.types, typesByFuncSlot, typesUnscoped, sanitizeTypeString);
+
+  if (Array.isArray(notes.structs)) {
+    for (const st of notes.structs) {
+      if (!st || typeof st !== 'object' || typeof st.name !== 'string') continue;
+      const normName = normalizeStructTypeName(st.name);
+      if (!normName) continue;
+      const fieldList = (Array.isArray(st.members) && st.members.length > 0)
+        ? st.members
+        : (Array.isArray(st.fields) ? st.fields : []);
+      const offsetMap = new Map();
+      for (const f of fieldList) {
+        if (!f || typeof f !== 'object') continue;
+        const off = toBigIntSafe(f.offset ?? f.off ?? f.offsetBytes ?? f.byteOffset);
+        const fname = sanitizeIdentifier(f.name ?? f.fieldName ?? f.label);
+        if (off !== null && fname) {
+          offsetMap.set(off, { name: fname, type: sanitizeTypeString(f.type) });
+        }
+      }
+      if (offsetMap.size > 0) {
+        structsByName.set(normName, offsetMap);
+      }
+    }
+  }
+
+  return {
+    notes,
+    namesByAddr,
+    commentsByAddr,
+    varsByFuncSlot,
+    varsUnscoped,
+    typesByFuncSlot,
+    typesUnscoped,
+    structsByName,
+  };
+}
+
+function callStoreMethod(fn, addrBig, rawAddr, extraArg, hasExtra) {
+  if (typeof fn !== 'function') return null;
+  const candidates = [];
+  if (addrBig !== null) candidates.push(addrBig);
+  if (rawAddr !== undefined && rawAddr !== null && rawAddr !== addrBig) {
+    candidates.push(rawAddr);
+  }
+  if (addrBig !== null) {
+    const hex = `0x${addrBig.toString(16)}`;
+    if (!candidates.includes(hex)) candidates.push(hex);
+  }
+  for (const arg of candidates) {
+    try {
+      const res = hasExtra ? fn(arg, extraArg) : fn(arg);
+      if (res != null && res !== '') return res;
+    } catch {
+      // Ignore failing custom note store callbacks
+    }
+  }
+  return null;
+}
+
+function lookupName(index, addrBig, rawAddr) {
+  if (addrBig !== null && index.namesByAddr.has(addrBig)) {
+    return index.namesByAddr.get(addrBig);
+  }
+  if (typeof index.notes?.nameOf === 'function') {
+    const res = callStoreMethod(
+      index.notes.nameOf.bind(index.notes),
+      addrBig,
+      rawAddr,
+      undefined,
+      false,
+    );
+    return sanitizeSymbolName(res);
+  }
+  return null;
+}
+
+function lookupComment(index, addrBig, rawAddr) {
+  if (addrBig !== null && index.commentsByAddr.has(addrBig)) {
+    return index.commentsByAddr.get(addrBig);
+  }
+  if (typeof index.notes?.comment === 'function') {
+    const res = callStoreMethod(
+      index.notes.comment.bind(index.notes),
+      addrBig,
+      rawAddr,
+      undefined,
+      false,
+    );
+    return sanitizeCommentText(res);
+  }
+  return null;
+}
+
+function lookupVarName(index, funcAddrBig, rawFuncAddr, slot) {
+  if (!slot) return null;
+  if (funcAddrBig !== null) {
+    const key = `${funcAddrBig.toString(16)}:${slot}`;
+    if (index.varsByFuncSlot.has(key)) return index.varsByFuncSlot.get(key);
+  }
+  if (index.varsUnscoped.has(slot)) return index.varsUnscoped.get(slot);
+  if (typeof index.notes?.varName === 'function') {
+    const res = callStoreMethod(
+      index.notes.varName.bind(index.notes),
+      funcAddrBig,
+      rawFuncAddr,
+      slot,
+      true,
+    );
+    return sanitizeIdentifier(res);
+  }
+  return null;
+}
+
+function lookupType(index, funcAddrBig, rawFuncAddr, slot) {
+  if (!slot) return null;
+  if (funcAddrBig !== null) {
+    const key = `${funcAddrBig.toString(16)}:${slot}`;
+    if (index.typesByFuncSlot.has(key)) return index.typesByFuncSlot.get(key);
+  }
+  if (index.typesUnscoped.has(slot)) return index.typesUnscoped.get(slot);
+  if (typeof index.notes?.typeOf === 'function') {
+    const res = callStoreMethod(
+      index.notes.typeOf.bind(index.notes),
+      funcAddrBig,
+      rawFuncAddr,
+      slot,
+      true,
+    );
+    return sanitizeTypeString(res);
+  }
+  return null;
+}
+
+/* ── String / Comment / Hex-Literal Safe Scanner ────────────────────────── */
+
+function scanLineCodeState(str, initialInBlockComment = false) {
+  const mask = new Uint8Array(str.length);
+  let codeOnly = '';
+  let inBlockComment = initialInBlockComment;
+  let inQuote = null;
+  let lineCommentStart = -1;
+
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (inBlockComment) {
+      if (ch === '*' && str[i + 1] === '/') {
+        inBlockComment = false;
+        codeOnly += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (inQuote) {
+      codeOnly += ' ';
+      if (ch === '\\' && i + 1 < str.length) {
+        codeOnly += ' ';
+        i += 1;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      codeOnly += ' ';
+      continue;
+    }
+    if (ch === '/' && str[i + 1] === '/') {
+      lineCommentStart = i;
+      break;
+    }
+    if (ch === '/' && str[i + 1] === '*') {
+      inBlockComment = true;
+      codeOnly += ' ';
+      i += 1;
+      continue;
+    }
+    mask[i] = 1;
+    codeOnly += ch;
+  }
+
+  return { mask, codeOnly, nextInBlockComment: inBlockComment, lineCommentStart };
+}
+
+function isMemberAccessPrefix(str, identStart) {
+  let j = identStart - 1;
+  while (j >= 0 && (str[j] === ' ' || str[j] === '\t')) j -= 1;
+  if (j < 0) return false;
+  if (str[j] === '.') return true;
+  if (str[j] === '>' && j > 0 && str[j - 1] === '-') return true;
+  return false;
+}
+
+function replaceIdentifiersSafe(line, renameMap, initialInBlockComment = false) {
+  if (!renameMap || renameMap.size === 0 || !line) return line;
+  let out = '';
+  let i = 0;
+  const len = line.length;
+
+  if (initialInBlockComment) {
+    const end = line.indexOf('*/');
+    if (end === -1) return line;
+    out += line.slice(0, end + 2);
+    i = end + 2;
+  }
+
+  while (i < len) {
+    const ch = line[i];
+
+    // String or char literal
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      while (j < len) {
+        if (line[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === quote) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += line.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Line comment
+    if (ch === '/' && line[i + 1] === '/') {
+      out += line.slice(i);
+      break;
+    }
+
+    // Block comment
+    if (ch === '/' && line[i + 1] === '*') {
+      const end = line.indexOf('*/', i + 2);
+      if (end === -1) {
+        out += line.slice(i);
+        break;
+      }
+      out += line.slice(i, end + 2);
+      i = end + 2;
+      continue;
+    }
+
+    // Numeric / hex / binary literal — consume whole token so hex digits are never renamed
+    if (ch >= '0' && ch <= '9') {
+      let j = i + 1;
+      while (j < len && /[0-9A-Za-z_.]/.test(line[j])) j += 1;
+      out += line.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Identifier token
+    if (IDENT_START_RE.test(ch)) {
+      let j = i + 1;
+      while (j < len && IDENT_CHAR_RE.test(line[j])) j += 1;
+      const ident = line.slice(i, j);
+      if (renameMap.has(ident) && !isMemberAccessPrefix(line, i)) {
+        out += renameMap.get(ident);
+      } else {
+        out += ident;
+      }
+      i = j;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function collectCodeIdentifiers(rawLines) {
+  const idents = new Set();
+  let inBlockComment = false;
+  for (const line of rawLines) {
+    const { mask, nextInBlockComment } = scanLineCodeState(line, inBlockComment);
+    inBlockComment = nextInBlockComment;
+    let i = 0;
+    while (i < line.length) {
+      if (mask[i] !== 1) {
+        i += 1;
+        continue;
+      }
+      const ch = line[i];
+      if (ch >= '0' && ch <= '9') {
+        while (i < line.length && mask[i] === 1 && /[0-9A-Za-z_.]/.test(line[i])) i += 1;
+        continue;
+      }
+      if (IDENT_START_RE.test(ch)) {
+        let j = i + 1;
+        while (j < line.length && mask[j] === 1 && IDENT_CHAR_RE.test(line[j])) j += 1;
+        const tok = line.slice(i, j);
+        if (!C_KEYWORDS.has(tok) && !isMemberAccessPrefix(line, i)) {
+          idents.add(tok);
+        }
+        i = j;
+        continue;
+      }
+      i += 1;
+    }
+  }
+  return idents;
+}
+
+/* ── Signature & Declaration Helpers ────────────────────────────────────── */
+
+function findSignatureLineIndex(rawLines, metaLines) {
+  if (Array.isArray(metaLines) && metaLines.length === rawLines.length) {
+    const sigIdx = metaLines.findIndex((l, idx) => l && l.kind === 'sig' && SIG_LINE_RE.test(rawLines[idx]));
+    if (sigIdx >= 0) return sigIdx;
+  }
+  let inBlockComment = false;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const { codeOnly, nextInBlockComment } = scanLineCodeState(rawLines[i], inBlockComment);
+    inBlockComment = nextInBlockComment;
+    const trimmed = codeOnly.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('typedef ')) continue;
+    if (trimmed.endsWith(';')) continue;
+    if (SIG_LINE_RE.test(rawLines[i])) return i;
+  }
+  return -1;
+}
+
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let cur = '';
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthAngle = 0;
+  let inQuote = null;
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (inQuote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < str.length) cur += str[++i];
+      else if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '<') depthAngle += 1;
+    else if (ch === '>') depthAngle = Math.max(0, depthAngle - 1);
+    else if (ch === ',' && depthParen === 0 && depthBracket === 0 && depthAngle === 0) {
+      parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function parseParamEntry(paramStr) {
+  const trimmed = paramStr.trim();
+  if (!trimmed || trimmed === 'void' || trimmed === '...') {
+    return { raw: trimmed, type: trimmed, name: null };
+  }
+  const m = /^(.*?)([A-Za-z_$][A-Za-z0-9_$]*)\s*(\[[^\]]*\])?$/.exec(trimmed);
+  if (!m) return { raw: trimmed, type: trimmed, name: null };
+  const typePart = m[1].trim();
+  const namePart = m[2];
+  const arrSuffix = m[3] || '';
+  if (!typePart) return { raw: trimmed, type: '', name: namePart };
+  return { raw: trimmed, type: typePart, name: namePart, arrSuffix };
+}
+
+function formatTypedDecl(typeStr, name, arrSuffix = '') {
+  const t = typeStr.trim();
+  if (t.endsWith('*')) return `${t}${name}${arrSuffix}`;
+  return `${t} ${name}${arrSuffix}`;
+}
+
+function rewriteSignatureLine(line, { funcNameOverride, retTypeOverride, paramTypeResolver }) {
+  const m = SIG_LINE_RE.exec(line);
+  if (!m) return { line, paramTypes: new Map(), paramNames: [] };
+  const [, leadWs, retPrefixRaw, origFnName, paramsRaw, trail] = m;
+  let retPrefix = retPrefixRaw.trim();
+  if (retTypeOverride) {
+    const ccMatches = retPrefix.match(CALLING_CONV_RE) || [];
+    const ccSuffix = ccMatches.length > 0 ? ` ${ccMatches.join(' ')}` : '';
+    retPrefix = `${retTypeOverride.trim()}${ccSuffix}`;
+  }
+  const fnName = funcNameOverride || origFnName;
+
+  const paramTypes = new Map();
+  const paramNames = [];
+  let paramsOut = paramsRaw;
+  if (paramsRaw.trim() && paramsRaw.trim() !== 'void') {
+    const parsed = splitTopLevelCommas(paramsRaw).map(parseParamEntry);
+    const rebuilt = parsed.map((p) => {
+      if (!p.name) return p.raw;
+      paramNames.push(p.name);
+      const overrideType = paramTypeResolver ? paramTypeResolver(p.name, p.type) : null;
+      const finalType = overrideType || p.type;
+      if (finalType) paramTypes.set(p.name, finalType);
+      if (overrideType) {
+        return formatTypedDecl(overrideType, p.name, p.arrSuffix || '');
+      }
+      return p.raw;
+    });
+    paramsOut = rebuilt.join(', ');
+  }
+
+  const sep = retPrefix.endsWith('*') ? '' : ' ';
+  return {
+    line: `${leadWs}${retPrefix}${sep}${fnName}(${paramsOut})${trail}`,
+    paramTypes,
+    paramNames,
+  };
+}
+
+function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBlockComment = false) {
+  const { codeOnly, lineCommentStart } = scanLineCodeState(line, initialInBlockComment);
+  const trimmedCode = codeOnly.trim();
+  if (!trimmedCode || !trimmedCode.endsWith(';')) return line;
+  if (/^(?:return|goto|if|while|for|switch|else|case|default|break|continue|typedef)\b/.test(trimmedCode)) {
+    return line;
+  }
+
+  const commentSuffix = lineCommentStart >= 0 ? line.slice(lineCommentStart) : '';
+  const codePart = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  const leadWs = /^(\s*)/.exec(codePart)?.[1] ?? '';
+  const body = codePart.trim();
+
+  // Multi-variable declaration (with or without initializers): `<type> d1 [= init], d2 [= init];`
+  const multiRe = /^((?:(?:const|volatile|static|register|unsigned|signed|long|short|struct|union|enum|class)\s+)*[A-Za-z_][A-Za-z0-9_]*)(?:\s+|(?=\*))([*A-Za-z_$].*);$/;
+  const mm = multiRe.exec(body);
+  if (mm) {
+    const baseWordM = mm[1].trim().split(/\s+/)[0];
+    const allowedBaseM = !C_KEYWORDS.has(baseWordM)
+      || ['const', 'volatile', 'static', 'register', 'unsigned', 'signed', 'struct', 'union', 'enum', 'class', 'int', 'long', 'short', 'char', 'float', 'double', 'void', 'bool'].includes(baseWordM);
+    const items = allowedBaseM ? splitTopLevelCommas(mm[2]) : [];
+    if (items.length > 1) {
+      const baseType = mm[1].trim();
+      const parsedItems = [];
+      let anyOverride = false;
+      let validMulti = true;
+      for (const item of items) {
+        const im = /^(\*+)\s*([A-Za-z_$][A-Za-z0-9_$]*)(\s*\[[^\]]*\])?(?:\s*=\s*(.+))?$|^()([A-Za-z_$][A-Za-z0-9_$]*)(\s*\[[^\]]*\])?(?:\s*=\s*(.+))?$/.exec(item.trim());
+        if (!im) {
+          validMulti = false;
+          break;
+        }
+        const stars = im[1] || '';
+        const name = im[2] || im[6];
+        const arr = (im[3] || im[7] || '').trim();
+        const initExpr = im[4] !== undefined ? im[4] : im[8];
+        const existingType = stars ? `${baseType} ${stars}` : baseType;
+        const override = typeResolver(name);
+        if (override) {
+          varTypeMap.set(name, override);
+        } else if (!varTypeMap.has(name)) {
+          const initIdent = initExpr ? initExpr.trim() : '';
+          const initType = initIdent && VALID_IDENT_RE.test(initIdent) ? varTypeMap.get(initIdent) : null;
+          varTypeMap.set(name, initType || existingType);
+        }
+        if (override) anyOverride = true;
+        parsedItems.push({ name, stars, arr, initExpr, override });
+      }
+      if (validMulti) {
+        if (!anyOverride) return line;
+        const overriddenDecls = [];
+        const remaining = [];
+        for (const it of parsedItems) {
+          const initPart = it.initExpr !== undefined ? ` = ${it.initExpr}` : '';
+          if (it.override) {
+            overriddenDecls.push(`${formatTypedDecl(it.override, it.name, it.arr)}${initPart};`);
+          } else {
+            remaining.push(`${it.stars}${it.name}${it.arr}${initPart}`);
+          }
+        }
+        const segments = [...overriddenDecls];
+        if (remaining.length > 0) {
+          segments.push(`${baseType} ${remaining.join(', ')};`);
+        }
+        const trailingSpace = commentSuffix ? ' ' : '';
+        return `${leadWs}${segments.join(' ')}${trailingSpace}${commentSuffix}`;
+      }
+    }
+  }
+
+  // Single declaration with optional initializer: `<type> [*]<name>[arr] [= <init>];`
+  const singleRe = /^((?:(?:const|volatile|static|register|unsigned|signed|long|short|struct|union|enum|class)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)?)(?:\s+(\*?)|(\*+))([A-Za-z_$][A-Za-z0-9_$]*)(\s*\[[^\]]*\])?(?:\s*=\s*(.+))?;$/;
+  const sm = splitTopLevelCommas(body).length === 1 ? singleRe.exec(body) : null;
+  if (sm) {
+    const [, baseType, ptrStarsSpaced = '', ptrStarsTight = '', varName, arrSuffix = '', initExpr] = sm;
+    const ptrStars = ptrStarsSpaced || ptrStarsTight;
+    const baseWord = baseType.trim().split(/\s+/)[0];
+    if (
+      C_KEYWORDS.has(baseWord)
+      && !['const', 'volatile', 'static', 'register', 'unsigned', 'signed', 'struct', 'union', 'enum', 'class', 'int', 'long', 'short', 'char', 'float', 'double', 'void', 'bool'].includes(baseWord)
+    ) {
+      return line;
+    }
+    const existingType = ptrStars ? `${baseType.trim()} ${ptrStars}` : baseType.trim();
+    const override = typeResolver(varName);
+    if (override) {
+      varTypeMap.set(varName, override);
+    } else if (!varTypeMap.has(varName)) {
+      const initIdent = initExpr ? initExpr.trim() : '';
+      const initType = initIdent && VALID_IDENT_RE.test(initIdent) ? varTypeMap.get(initIdent) : null;
+      varTypeMap.set(varName, initType || existingType);
+    }
+    if (!override) return line;
+    const decl = formatTypedDecl(override, varName, arrSuffix.trim());
+    const initPart = initExpr !== undefined ? ` = ${initExpr}` : '';
+    const trailingSpace = commentSuffix ? ' ' : '';
+    return `${leadWs}${decl}${initPart};${trailingSpace}${commentSuffix}`;
+  }
+
+  return line;
+}
+
+/* ── C++ Evidence Extraction ────────────────────────────────────────────── */
+
+function extractCxxOverlayInfo(cxxEvidence) {
+  if (!cxxEvidence || typeof cxxEvidence !== 'object') {
+    return { active: false, className: null, receiverRegs: [], memberFields: new Map() };
+  }
+  const rec = cxxEvidence.receiver;
+  const className = sanitizeCxxSymbolName(
+    cxxEvidence.className
+    ?? rec?.className
+    ?? rec?.typeName
+    ?? null,
+  );
+  const ABI_RECEIVER_TO_PARAM = {
+    x0: 'a1', rdi: 'a1', rcx: 'a1',
+    x1: 'a2', rsi: 'a2', rdx: 'a2',
+    x2: 'a3', r8: 'a3',
+    x3: 'a4', r9: 'a4',
+    x20: 'swift_self',
+  };
+  const regFromRec = typeof rec === 'string'
+    ? rec
+    : (rec?.abiBinding?.register ?? rec?.register ?? rec?.reg ?? cxxEvidence.receiverReg ?? null);
+  const active = Boolean(className || rec || regFromRec);
+
+  const memberFields = new Map();
+  const rawMembers = hasEntries(cxxEvidence.members) ? cxxEvidence.members : cxxEvidence.fields;
+  if (Array.isArray(rawMembers)) {
+    for (const m of rawMembers) {
+      if (!m || typeof m !== 'object') continue;
+      const off = toBigIntSafe(m.offset ?? m.off ?? m.offsetBytes ?? m.byteOffset);
+      const fname = sanitizeIdentifier(m.name ?? m.fieldName ?? m.label);
+      if (off !== null && fname) memberFields.set(off, fname);
+    }
+  } else if (rawMembers instanceof Map) {
+    for (const [k, v] of rawMembers.entries()) {
+      if (v && typeof v === 'object') {
+        const off = toBigIntSafe(v.offset ?? v.off ?? v.offsetBytes ?? v.byteOffset ?? k);
+        const fname = sanitizeIdentifier(v.name ?? v.fieldName ?? v.label);
+        if (off !== null && fname) memberFields.set(off, fname);
+      } else {
+        const off = toBigIntSafe(k);
+        const fname = sanitizeIdentifier(v);
+        if (off !== null && fname) memberFields.set(off, fname);
+      }
+    }
+  } else if (rawMembers && typeof rawMembers === 'object') {
+    for (const [k, v] of Object.entries(rawMembers)) {
+      if (v && typeof v === 'object') {
+        const off = toBigIntSafe(v.offset ?? v.off ?? v.offsetBytes ?? v.byteOffset ?? k);
+        const fname = sanitizeIdentifier(v.name ?? v.fieldName ?? v.label);
+        if (off !== null && fname) memberFields.set(off, fname);
+      } else {
+        const off = toBigIntSafe(k);
+        const fname = sanitizeIdentifier(v);
+        if (off !== null && fname) memberFields.set(off, fname);
+      }
+    }
+  }
+
+  const receiverRegs = [];
+  const hasExplicitReg = typeof regFromRec === 'string' && regFromRec.trim().length > 0;
+  if (hasExplicitReg && VALID_IDENT_RE.test(regFromRec.trim())) {
+    const trimmed = regFromRec.trim();
+    receiverRegs.push(trimmed);
+    const mapped = ABI_RECEIVER_TO_PARAM[trimmed.toLowerCase()];
+    if (mapped && !receiverRegs.includes(mapped)) receiverRegs.push(mapped);
+  } else if (!hasExplicitReg && (active || memberFields.size > 0)) {
+    receiverRegs.push('a1', 'x0');
+  }
+
+  return {
+    active: active || memberFields.size > 0,
+    className,
+    receiverRegs,
+    memberFields,
+  };
+}
+
+/* ── Struct Field Dereference Rewriting ─────────────────────────────────── */
+
+const INNER_CAST_RE_SRC = '(?:\\(\\s*(?:(?:const|volatile|restrict)\\s+)*(?:uintptr_t|intptr_t|uint64_t|uint64|int64_t|size_t|unsigned\\s+char\\s*\\*|char\\s*\\*|uint8_t\\s*\\*|int8_t\\s*\\*|void\\s*\\*|BYTE\\s*\\*)\\s*\\)\\s*)';
+const DEREF_OFFSET_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*\\(\\s*${INNER_CAST_RE_SRC}*\\(?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)?\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)[uUlL]*\\s*\\)`, 'g');
+const DEREF_ZERO_RE = new RegExp(`\\*\\s*\\(\\s*[^()]+?\\*+\\s*\\)\\s*${INNER_CAST_RE_SRC}*(?:\\(\\s*${INNER_CAST_RE_SRC}*\\(?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\)?\\s*\\)|([A-Za-z_$][A-Za-z0-9_$]*)\\b(?!\\s*(?:[+\\-*/%&|^\\[(.]|->)))`, 'g');
+
+function resolveStructField(varName, offsetBig, varTypeMap, structsByName, cxxReceiverVars, cxxMemberFields) {
+  if (offsetBig === null) return null;
+  if (cxxReceiverVars && cxxReceiverVars.has(varName) && cxxMemberFields.has(offsetBig)) {
+    return cxxMemberFields.get(offsetBig);
+  }
+  const varType = varTypeMap.get(varName);
+  if (varType) {
+    const structName = normalizeStructTypeName(varType);
+    if (structName && structsByName.has(structName)) {
+      const fieldEntry = structsByName.get(structName).get(offsetBig);
+      if (fieldEntry) return fieldEntry.name;
+    }
+  }
+  return null;
+}
+
+function rewriteStructDerefsInLine(
+  line,
+  varTypeMap,
+  structsByName,
+  cxxReceiverVar,
+  cxxMemberFields,
+  initialInBlockComment = false,
+) {
+  if (structsByName.size === 0 && cxxMemberFields.size === 0) return line;
+  if (!line.includes('*')) return line;
+
+  let cur = line;
+  const applyPattern = (regex, hasOffset) => {
+    const { mask } = scanLineCodeState(cur, initialInBlockComment);
+    regex.lastIndex = 0;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = regex.exec(cur)) !== null) {
+      if (mask[m.index] !== 1) continue;
+      const varName = m[1] || m[2];
+      const offsetBig = hasOffset ? toBigIntSafe(m[2]) : 0n;
+      const fieldName = resolveStructField(
+        varName,
+        offsetBig,
+        varTypeMap,
+        structsByName,
+        cxxReceiverVar,
+        cxxMemberFields,
+      );
+      if (!fieldName) continue;
+      out += cur.slice(last, m.index) + `${varName}->${fieldName}`;
+      last = m.index + m[0].length;
+    }
+    if (last > 0) {
+      cur = out + cur.slice(last);
+    }
+  };
+
+  applyPattern(DEREF_OFFSET_RE, true);
+  applyPattern(DEREF_ZERO_RE, false);
+  return cur;
+}
+
+/* ── ObjC Bracket -> objc_msgSend C Syntax Rewriting ────────────────────── */
+
+function findMatchingBracket(str, openIdx) {
+  let depth = 0;
+  let inQuote = null;
+  for (let i = openIdx; i < str.length; i += 1) {
+    const ch = str[i];
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < str.length) i += 1;
+      else if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '/' && str[i + 1] === '/') break;
+    if (ch === '/' && str[i + 1] === '*') {
+      const end = str.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isSubscriptPrefix(str, bracketIdx) {
+  let j = bracketIdx - 1;
+  while (j >= 0 && (str[j] === ' ' || str[j] === '\t')) j -= 1;
+  if (j < 0) return false;
+  const prev = str[j];
+  if (prev === ')' || prev === ']') return true;
+  if (IDENT_CHAR_RE.test(prev)) {
+    let k = j;
+    while (k >= 0 && IDENT_CHAR_RE.test(str[k])) k -= 1;
+    const word = str.slice(k + 1, j + 1);
+    if (word === 'return' || word === 'else' || word === 'case' || word === 'typeof') {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function splitObjcReceiverAndMessage(inner) {
+  const s = inner.trim();
+  if (!s) return null;
+  let i = 0;
+  const len = s.length;
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let inQuote = null;
+
+  while (i < len) {
+    const ch = s[i];
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < len) i += 2;
+      else {
+        if (ch === inQuote) inQuote = null;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '{') depthBrace += 1;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if ((ch === ' ' || ch === '\t') && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      const receiver = s.slice(0, i).trim();
+      const rest = s.slice(i).trim();
+      if (!receiver || !rest) return null;
+      return { receiver, rest };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function parseObjcSelectorAndArgs(msgPart) {
+  const s = msgPart.trim();
+  if (!s) return null;
+
+  // Zero-argument selector: `[recv sel]`
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+    return { selector: s, args: [] };
+  }
+
+  // Keyword selector: `sel1:arg1 sel2:arg2`
+  const kwPositions = [];
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let ternaryDepth = 0;
+  let inQuote = null;
+
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < s.length) i += 1;
+      else if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '{') depthBrace += 1;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      if (ch === '?') {
+        ternaryDepth += 1;
+      } else if (ch === ':') {
+        if (ternaryDepth > 0) {
+          ternaryDepth -= 1;
+          continue;
+        }
+        // Ignore C++ scope resolution `::`
+        if (s[i + 1] === ':' || (i > 0 && s[i - 1] === ':')) continue;
+        let j = i - 1;
+        while (j >= 0 && /[A-Za-z0-9_]/.test(s[j])) j -= 1;
+        const kwStart = j + 1;
+        const kw = s.slice(kwStart, i);
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(kw)) continue;
+        if (kwStart === 0 || s[kwStart - 1] === ' ' || s[kwStart - 1] === '\t') {
+          kwPositions.push({ kw, start: kwStart, colonIdx: i });
+        }
+      }
+    }
+  }
+
+  if (kwPositions.length === 0 || kwPositions[0].start !== 0) {
+    return null;
+  }
+
+  const args = [];
+  for (let idx = 0; idx < kwPositions.length; idx += 1) {
+    const argStart = kwPositions[idx].colonIdx + 1;
+    const argEnd = idx + 1 < kwPositions.length ? kwPositions[idx + 1].start : s.length;
+    const arg = s.slice(argStart, argEnd).trim();
+    if (!arg) return null;
+    args.push(arg);
+  }
+
+  const selector = kwPositions.map((k) => `${k.kw}:`).join('');
+  return { selector, args };
+}
+
+function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
+  if (depth >= MAX_OBJC_DEPTH || !line.includes('[')) return line;
+  const { mask } = scanLineCodeState(line, initialInBlockComment);
+  let out = '';
+  let last = 0;
+
+  for (let i = 0; i < line.length; i += 1) {
+    if (line[i] !== '[' || mask[i] !== 1) continue;
+    if (isSubscriptPrefix(line, i)) continue;
+    const closeIdx = findMatchingBracket(line, i);
+    if (closeIdx === -1) continue;
+    const inner = line.slice(i + 1, closeIdx);
+    const split = splitObjcReceiverAndMessage(inner);
+    if (!split) continue;
+    const parsed = parseObjcSelectorAndArgs(split.rest);
+    if (!parsed) continue;
+
+    const rwReceiver = rewriteObjcToCInLine(split.receiver, depth + 1, false);
+    const rwArgs = parsed.args.map((a) => rewriteObjcToCInLine(a, depth + 1, false));
+    const callArgs = [rwReceiver, `"${parsed.selector}"`, ...rwArgs].join(', ');
+    out += line.slice(last, i) + `objc_msgSend(${callArgs})`;
+    last = closeIdx + 1;
+    i = closeIdx;
+  }
+
+  return last > 0 ? out + line.slice(last) : line;
+}
+
+/* ── Inline Comment & Beginner Mode Helpers ─────────────────────────────── */
+
+function appendInlineCommentSafe(line, commentText, initialInBlockComment = false) {
+  const clean = sanitizeCommentText(commentText);
+  if (!clean) return line;
+  const { nextInBlockComment, lineCommentStart } = scanLineCodeState(line, initialInBlockComment);
+  if (nextInBlockComment || line.trimEnd().endsWith('\\')) return line;
+  if (lineCommentStart >= 0) {
+    const existing = line.slice(lineCommentStart);
+    if (existing.includes(clean)) return line;
+    return `${line} | ${clean}`;
+  }
+  return `${line} // ${clean}`;
+}
+
+function detectBeginnerCategory(trimmedCode, isEntryLine) {
+  if (isEntryLine) {
+    return { key: 'entry', text: '関数の開始: ここから処理が始まります' };
+  }
+  if (/^(?:while|for)\s*\(/.test(trimmedCode) || /^do\s*\{?$/.test(trimmedCode)) {
+    return { key: 'loop', text: 'ループ: 条件を満たすあいだ処理を繰り返します' };
+  }
+  if (/^return\b/.test(trimmedCode)) {
+    return { key: 'return', text: '呼び出し元へ結果を返して関数を終了します' };
+  }
+  if (
+    /\*\s*\([^)]*\*[^)]*\)/.test(trimmedCode)
+    || /->/.test(trimmedCode)
+    || /(?:^|[=(,!&|?:+\-]\s*)\*[A-Za-z_$][A-Za-z0-9_$]*/.test(trimmedCode)
+  ) {
+    return { key: 'deref', text: 'メモリの参照: ポインタ経由で値を読み書きします' };
+  }
+  return null;
+}
+
+/* ── Address Mapping Helpers ────────────────────────────────────────────── */
+
+function extractLineAddresses(lineIdx, metaLines, sourceMap, sigIdx) {
+  const out = [];
+  const seen = new Set();
+  const pushAddr = (raw) => {
+    const big = toBigIntSafe(raw);
+    if (big !== null && !seen.has(big)) {
+      seen.add(big);
+      out.push({ big, raw });
+    }
+  };
+
+  const isPrelude = sigIdx > 0 && lineIdx < sigIdx;
+  if (isPrelude) return out;
+
+  if (Array.isArray(metaLines) && metaLines[lineIdx]) {
+    const meta = metaLines[lineIdx];
+    pushAddr(meta.addr);
+    pushAddr(meta.address);
+    if (Array.isArray(meta.source?.addresses)) {
+      for (const a of meta.source.addresses) pushAddr(a);
+    }
+  }
+
+  if (Array.isArray(sourceMap)) {
+    const bodyLineNo = sigIdx > 0 ? (lineIdx - sigIdx + 1) : (lineIdx + 1);
+    for (const entry of sourceMap) {
+      if (!entry || typeof entry !== 'object') continue;
+      const start = entry.outputStartLine;
+      const end = entry.outputEndLine ?? start;
+      if (typeof start === 'number' && bodyLineNo >= start && bodyLineNo <= end) {
+        if (Array.isArray(entry.source?.addresses)) {
+          for (const a of entry.source.addresses) pushAddr(a);
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+function resolveFunctionAddress(opts, metaLines, sourceMap, sigIdx) {
+  if (opts?.addr != null) {
+    const big = toBigIntSafe(opts.addr);
+    if (big !== null) return { big, raw: opts.addr };
+  }
+  if (Array.isArray(metaLines)) {
+    if (sigIdx >= 0 && metaLines[sigIdx]) {
+      const a = metaLines[sigIdx].addr ?? metaLines[sigIdx].address ?? metaLines[sigIdx].source?.addresses?.[0];
+      const big = toBigIntSafe(a);
+      if (big !== null) return { big, raw: a };
+    }
+    for (const meta of metaLines) {
+      if (!meta) continue;
+      const a = meta.addr ?? meta.address ?? meta.source?.addresses?.[0];
+      const big = toBigIntSafe(a);
+      if (big !== null) return { big, raw: a };
+    }
+  }
+  if (Array.isArray(sourceMap)) {
+    for (const entry of sourceMap) {
+      const a = entry?.source?.addresses?.[0];
+      const big = toBigIntSafe(a);
+      if (big !== null) return { big, raw: a };
+    }
+  }
+  return { big: null, raw: opts?.addr ?? null };
+}
+
+/* ── Main Entry Point ───────────────────────────────────────────────────── */
+
+/**
+ * Applies user notes, C++ evidence, ObjC C-syntax conversion, and beginner
+ * Japanese annotations to a WASM decompiler result without mutating inputs.
+ *
+ * @param {object} wasmResult `{ pseudocode, lines, sourceMap, ... }`
+ * @param {object} [opts] `{ addr, notes, cxxEvidence, objcSyntax, beginner }`
+ * @returns {object}
+ */
+export function applyWasmUserOverlay(wasmResult, opts = {}) {
+  if (!wasmResult || typeof wasmResult !== 'object') return wasmResult;
+  if (!hasOverlayWork(opts)) return wasmResult;
+
+  const hasPseudocode = typeof wasmResult.pseudocode === 'string';
+  const hasMetaLines = Array.isArray(wasmResult.lines);
+  if (!hasPseudocode && !hasMetaLines) return wasmResult;
+
+  const rawLines = hasPseudocode
+    ? wasmResult.pseudocode.split('\n')
+    : wasmResult.lines.map((l) => '    '.repeat(Math.max(0, l?.indent ?? 0)) + String(l?.text ?? ''));
+
+  const metaLines = hasMetaLines ? wasmResult.lines : null;
+  const sourceMap = Array.isArray(wasmResult.sourceMap) ? wasmResult.sourceMap : null;
+
+  const sigIdx = findSignatureLineIndex(rawLines, metaLines);
+  const { big: funcAddrBig, raw: rawFuncAddr } = resolveFunctionAddress(opts, metaLines, sourceMap, sigIdx);
+
+  const notesIndex = buildNotesIndex(opts.notes);
+  const cxxInfo = extractCxxOverlayInfo(opts.cxxEvidence);
+  const wantObjcC = opts.objcSyntax === 'c';
+  const wantBeginner = opts.beginner === true;
+
+  const codeIdents = collectCodeIdentifiers(rawLines);
+  const varRenameMap = new Map();
+  const reverseVarMap = new Map();
+
+  // 1. C++ receiver naming (`a1` / `x0` -> `this`) unless overridden by user vars
+  const PARAM_TO_ABI_REGS = {
+    a1: ['x0', 'rdi', 'rcx'],
+    a2: ['x1', 'rsi', 'rdx'],
+    a3: ['x2', 'rdx', 'r8'],
+    a4: ['x3', 'rcx', 'r9'],
+    swift_self: ['x20'],
+    swift_error: ['x21'],
+    swift_async: ['x22'],
+  };
+  let cxxReceiverVar = null;
+  let cxxPrimaryOrigReg = null;
+  if (cxxInfo.active) {
+    const sigParamNames = new Set();
+    if (sigIdx >= 0) {
+      const m = SIG_LINE_RE.exec(rawLines[sigIdx]);
+      if (m && m[4]) {
+        for (const p of splitTopLevelCommas(m[4])) {
+          const parsed = parseParamEntry(p);
+          if (parsed.name) sigParamNames.add(parsed.name);
+        }
+      }
+    }
+    const preferredRegs = cxxInfo.receiverRegs.filter((r) => sigParamNames.has(r));
+    const targetRegs = preferredRegs.length > 0
+      ? preferredRegs
+      : cxxInfo.receiverRegs.filter((r) => codeIdents.has(r));
+
+    if (targetRegs.length > 0) {
+      const primaryReg = targetRegs[0];
+      cxxPrimaryOrigReg = primaryReg;
+      const userOverride = lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, primaryReg);
+      if (userOverride) {
+        cxxReceiverVar = userOverride;
+      } else {
+        varRenameMap.set(primaryReg, 'this');
+        reverseVarMap.set('this', primaryReg);
+        cxxReceiverVar = 'this';
+      }
+    } else if (codeIdents.has('this')) {
+      cxxReceiverVar = 'this';
+    }
+  }
+
+  // 2. User variable/register renames (`notes.vars` / `varName`)
+  for (const ident of codeIdents) {
+    const renamed = lookupVarName(notesIndex, funcAddrBig, rawFuncAddr, ident);
+    if (renamed && renamed !== ident) {
+      varRenameMap.set(ident, renamed);
+      reverseVarMap.set(renamed, ident);
+    }
+  }
+
+  // 3. Callee symbol renames (`sub_<hex>` -> renamed symbol)
+  const calleeRenameMap = new Map();
+  for (const ident of codeIdents) {
+    const sm = /^sub_([0-9a-fA-F]+)$/.exec(ident);
+    if (!sm) continue;
+    const calleeAddr = toBigIntSafe(`0x${sm[1]}`);
+    const renamed = lookupName(notesIndex, calleeAddr, `0x${sm[1]}`);
+    if (renamed && renamed !== ident) {
+      calleeRenameMap.set(ident, renamed);
+    }
+  }
+
+  const combinedRenameMap = new Map([...calleeRenameMap, ...varRenameMap]);
+
+  const funcNameOverride = lookupName(notesIndex, funcAddrBig, rawFuncAddr);
+  const retTypeOverride = lookupType(notesIndex, funcAddrBig, rawFuncAddr, 'ret');
+
+  const varTypeMap = new Map();
+  if (cxxReceiverVar && cxxInfo.className) {
+    varTypeMap.set(cxxReceiverVar, `${cxxInfo.className} *`);
+  }
+
+  const resolveVarType = (currentName) => {
+    const origName = reverseVarMap.get(currentName);
+    const direct = lookupType(notesIndex, funcAddrBig, rawFuncAddr, currentName);
+    if (direct) return direct;
+    if (origName && origName !== currentName) {
+      const fromOrig = lookupType(notesIndex, funcAddrBig, rawFuncAddr, origName);
+      if (fromOrig) return fromOrig;
+    }
+    if (cxxReceiverVar && currentName === cxxReceiverVar && cxxInfo.className) {
+      return `${cxxInfo.className} *`;
+    }
+    return null;
+  };
+
+  const cxxReceiverVars = new Set();
+  if (cxxReceiverVar) {
+    cxxReceiverVars.add(cxxReceiverVar);
+    const aliases = cxxPrimaryOrigReg ? PARAM_TO_ABI_REGS[cxxPrimaryOrigReg] : null;
+    if (aliases) {
+      for (const alias of aliases) {
+        const renamedAlias = varRenameMap.get(alias) || alias;
+        cxxReceiverVars.add(renamedAlias);
+        if (cxxInfo.className && !varTypeMap.has(renamedAlias)) {
+          varTypeMap.set(renamedAlias, `${cxxInfo.className} *`);
+        }
+      }
+    }
+  }
+
+  for (const ident of codeIdents) {
+    const current = varRenameMap.get(ident) || ident;
+    const t = resolveVarType(current);
+    if (t) {
+      varTypeMap.set(current, t);
+      const aliases = PARAM_TO_ABI_REGS[ident];
+      if (aliases) {
+        for (const alias of aliases) {
+          const renamedAlias = varRenameMap.get(alias) || alias;
+          if (!varTypeMap.has(renamedAlias) && !resolveVarType(renamedAlias)) {
+            varTypeMap.set(renamedAlias, t);
+          }
+        }
+      }
+    }
+  }
+
+  const outRawLines = new Array(rawLines.length);
+  const outMetaLines = metaLines ? metaLines.map((l) => (l ? { ...l } : l)) : null;
+
+  let entryLineIdx = sigIdx;
+  if (sigIdx >= 0 && sigIdx + 1 < rawLines.length && rawLines[sigIdx + 1].trim() === '{') {
+    entryLineIdx = sigIdx + 1;
+  }
+
+  const emittedCommentAddrs = new Set();
+  const emittedBeginnerKeys = new Set();
+  let inBlockComment = false;
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const startInBlockComment = inBlockComment;
+    let line = rawLines[i];
+    const initialScan = scanLineCodeState(line, startInBlockComment);
+    const isSigLine = i === sigIdx;
+
+    if (isSigLine) {
+      const sigMatch = SIG_LINE_RE.exec(line);
+      if (sigMatch) {
+        const [, leadWs, retPrefix, origFnName, paramsRaw, trail] = sigMatch;
+        const renamedParams = replaceIdentifiersSafe(paramsRaw, varRenameMap, false);
+        const sep = retPrefix.trimEnd().endsWith('*') ? '' : ' ';
+        line = `${leadWs}${retPrefix.trimEnd()}${sep}${origFnName}(${renamedParams})${trail}`;
+      }
+      const sigRes = rewriteSignatureLine(line, {
+        funcNameOverride,
+        retTypeOverride,
+        paramTypeResolver: (paramName) => resolveVarType(paramName),
+      });
+      line = sigRes.line;
+      for (const [pName, pType] of sigRes.paramTypes) {
+        varTypeMap.set(pName, pType);
+      }
+    } else {
+      if (combinedRenameMap.size > 0) {
+        line = replaceIdentifiersSafe(line, combinedRenameMap, startInBlockComment);
+      }
+      line = rewriteLocalDeclarationLine(line, resolveVarType, varTypeMap, startInBlockComment);
+      line = rewriteStructDerefsInLine(
+        line,
+        varTypeMap,
+        notesIndex.structsByName,
+        cxxReceiverVars,
+        cxxInfo.memberFields,
+        startInBlockComment,
+      );
+      if (wantObjcC) {
+        line = rewriteObjcToCInLine(line, 0, startInBlockComment);
+      }
+    }
+
+    const lineAddrs = extractLineAddresses(i, metaLines, sourceMap, sigIdx);
+    for (const { big, raw } of lineAddrs) {
+      if (emittedCommentAddrs.has(big)) continue;
+      const commentText = lookupComment(notesIndex, big, raw);
+      if (commentText) {
+        line = appendInlineCommentSafe(line, commentText, startInBlockComment);
+        emittedCommentAddrs.add(big);
+      }
+    }
+
+    let beginnerNote = null;
+    if (wantBeginner && !startInBlockComment) {
+      const curScan = scanLineCodeState(line, startInBlockComment);
+      const trimmedCode = curScan.codeOnly.trim();
+      const cat = detectBeginnerCategory(trimmedCode, i === entryLineIdx);
+      if (cat && !emittedBeginnerKeys.has(cat.key)) {
+        emittedBeginnerKeys.add(cat.key);
+        beginnerNote = cat.text;
+        line = appendInlineCommentSafe(line, cat.text, startInBlockComment);
+      }
+    }
+
+    outRawLines[i] = line;
+    if (outMetaLines && outMetaLines[i]) {
+      outMetaLines[i].text = line.trimStart();
+      if (beginnerNote && !outMetaLines[i].note) {
+        outMetaLines[i].note = beginnerNote;
+      }
+    }
+
+    inBlockComment = initialScan.nextInBlockComment;
+  }
+
+  return {
+    ...wasmResult,
+    pseudocode: outRawLines.join('\n'),
+    ...(outMetaLines ? { lines: outMetaLines } : {}),
+    ...(sourceMap ? { sourceMap: sourceMap.map((entry) => (entry ? { ...entry } : entry)) } : {}),
+  };
+}

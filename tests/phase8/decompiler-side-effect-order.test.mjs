@@ -19,10 +19,15 @@ const acrossCall = render([
   { mn: 'str', ops: 'x19, [x1]' },
   { mn: 'ret', ops: '' },
 ], { symbolFor: (addr) => BigInt(addr) === 0x2000n ? 'mutate' : null });
-assert.match(acrossCall, /load_\d+\s*=\s*a1->field_0;/);
+const deref = (base) => `(?:${base}->field_0|\\*\\(uint64(?:_t)? \\*\\)\\(\\(uintptr_t\\)\\(${base}\\) \\+ 0x0\\))`;
+const A1 = deref('a1');
+const A2 = deref('a2');
+const A3 = deref('a3');
+
+assert.match(acrossCall, new RegExp(`load_\\d+\\s*=\\s*${A1};`));
 assert.ok(acrossCall.search(/load_\d+ =/) < acrossCall.indexOf('mutate('), acrossCall);
 assert.match(acrossCall, /mutate[^]*\n\s*[^=]+\s*=\s*load_\d+;/);
-assert.doesNotMatch(acrossCall, /mutate[^]*a2->field_0\s*=\s*a1->field_0;/);
+assert.doesNotMatch(acrossCall, new RegExp(`mutate[^]*${A2}\\s*=\\s*${A1};`));
 
 // Same aliasing hazard for an intervening store: the first load observes the old value.
 const acrossStore = render([
@@ -31,10 +36,10 @@ const acrossStore = render([
   { mn: 'str', ops: 'x19, [x1]' },
   { mn: 'ret', ops: '' },
 ]);
-assert.match(acrossStore, /load_\d+\s*=\s*a1->field_0;/);
-assert.ok(acrossStore.search(/load_\d+ =/) < acrossStore.indexOf('a1->field_0 = a3'), acrossStore);
-assert.match(acrossStore, /a2->field_0\s*=\s*load_\d+;/);
-assert.doesNotMatch(acrossStore, /a2->field_0\s*=\s*a1->field_0;/);
+assert.match(acrossStore, new RegExp(`load_\\d+\\s*=\\s*${A1};`));
+assert.ok(acrossStore.search(/load_\d+ =/) < acrossStore.search(new RegExp(`${A1}\\s*=\\s*a3`)), acrossStore);
+assert.match(acrossStore, new RegExp(`${A2}\\s*=\\s*load_\\d+;`));
+assert.doesNotMatch(acrossStore, new RegExp(`${A2}\\s*=\\s*${A1};`));
 
 // A read-modify-write is still a memory-order barrier. Re-rendering the
 // pre-store load after writing the derived value would turn old+1 into new+1
@@ -46,10 +51,10 @@ const rmwAcrossStore = render([
   { mn: 'str', ops: 'x19, [x1]' },
   { mn: 'ret', ops: '' },
 ]);
-assert.match(rmwAcrossStore, /load_\d+\s*=\s*a1->field_0;/);
-assert.match(rmwAcrossStore, /a1->field_0\s*=\s*load_\d+ \+ 1;/);
-assert.match(rmwAcrossStore, /a2->field_0\s*=\s*load_\d+ \+ 1;/);
-assert.doesNotMatch(rmwAcrossStore, /a2->field_0\s*=\s*a1->field_0 \+ 1;/);
+assert.match(rmwAcrossStore, new RegExp(`load_\\d+\\s*=\\s*${A1};`));
+assert.match(rmwAcrossStore, new RegExp(`${A1}\\s*=\\s*load_\\d+ \\+ 1;`));
+assert.match(rmwAcrossStore, new RegExp(`${A2}\\s*=\\s*load_\\d+ \\+ 1;`));
+assert.doesNotMatch(rmwAcrossStore, new RegExp(`${A2}\\s*=\\s*${A1} \\+ 1;`));
 
 // Do not pessimize pure values: constants/arithmetic can still move across a call safely.
 const pureAcrossCall = render([
@@ -69,10 +74,10 @@ const derivedAcrossCall = render([
   { mn: 'str', ops: 'x19, [x1]' },
   { mn: 'ret', ops: '' },
 ], { symbolFor: (addr) => BigInt(addr) === 0x2000n ? 'mutate' : null });
-assert.match(derivedAcrossCall, /load_\d+\s*=\s*a1->field_0;/);
+assert.match(derivedAcrossCall, new RegExp(`load_\\d+\\s*=\\s*${A1};`));
 assert.ok(derivedAcrossCall.search(/load_\d+ =/) < derivedAcrossCall.indexOf('mutate('), derivedAcrossCall);
 assert.match(derivedAcrossCall, /mutate[^]*\n\s*[^=]+\s*=\s*load_\d+ \+ 1;/);
-assert.doesNotMatch(derivedAcrossCall, /mutate[^]*=\s*a1->field_0 \+ 1;/);
+assert.doesNotMatch(derivedAcrossCall, new RegExp(`mutate[^]*=\\s*${A1} \\+ 1;`));
 
 // A compare may consume the load before the barrier while the branch consumes
 // the derived flags after it. The transitive dependency must still pin the load.
@@ -86,10 +91,10 @@ const branchAcrossStore = render([
   { mn: 'mov', ops: 'x0, #2' },
   { mn: 'ret', ops: '' },
 ], { returnType: 'uint64' });
-assert.match(branchAcrossStore, /load_\d+\s*=\s*a1->field_0;/);
-assert.ok(branchAcrossStore.search(/load_\d+ =/) < branchAcrossStore.indexOf('a1->field_0 = a3'), branchAcrossStore);
+assert.match(branchAcrossStore, new RegExp(`load_\\d+\\s*=\\s*${A1};`));
+assert.ok(branchAcrossStore.search(/load_\d+ =/) < branchAcrossStore.search(new RegExp(`${A1}\\s*=\\s*a3`)), branchAcrossStore);
 assert.match(branchAcrossStore, /if \([^\n]*load_\d+[^\n]*== 0\)/);
-assert.doesNotMatch(branchAcrossStore, /if \([^\n]*a1->field_0[^\n]*== 0\)/);
+assert.doesNotMatch(branchAcrossStore, new RegExp(`if \\([^\\n]*${A1}[^\\n]*== 0\\)`));
 
 // A pre-call memory observation that becomes the function return value must
 // remain captured before the call rather than being re-read at ret.
@@ -99,10 +104,10 @@ const returnAcrossCall = render([
   { mn: 'mov', ops: 'x0, x19' },
   { mn: 'ret', ops: '' },
 ], { symbolFor: (addr) => BigInt(addr) === 0x2000n ? 'mutate' : null, returnType: 'uint64' });
-assert.match(returnAcrossCall, /load_\d+\s*=\s*a1->field_0;/);
+assert.match(returnAcrossCall, new RegExp(`load_\\d+\\s*=\\s*${A1};`));
 assert.ok(returnAcrossCall.search(/load_\d+ =/) < returnAcrossCall.indexOf('mutate('), returnAcrossCall);
 assert.match(returnAcrossCall, /return load_\d+;/);
-assert.doesNotMatch(returnAcrossCall, /return a1->field_0;/);
+assert.doesNotMatch(returnAcrossCall, new RegExp(`return ${A1};`));
 
 // Even without an explicit call/store barrier, delaying a load into a successor
 // block changes whether that memory observation happens (fault/MMIO semantics).
@@ -114,8 +119,8 @@ const acrossBlock = render([
   { mn: 'ret', ops: '' },
   { mn: 'ret', ops: '' },
 ]);
-assert.match(acrossBlock, /load_\d+\s*=\s*a1->field_0;/);
-assert.match(acrossBlock, /a3->field_0\s*=\s*load_\d+;/);
-assert.doesNotMatch(acrossBlock, /a3->field_0\s*=\s*a1->field_0;/);
+assert.match(acrossBlock, new RegExp(`load_\\d+\\s*=\\s*${A1};`));
+assert.match(acrossBlock, new RegExp(`${A3}\\s*=\\s*load_\\d+;`));
+assert.doesNotMatch(acrossBlock, new RegExp(`${A3}\\s*=\\s*${A1};`));
 
 console.log('decompiler-side-effect-order: ok');

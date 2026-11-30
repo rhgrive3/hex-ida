@@ -45,7 +45,7 @@ test('issue #4503: compatible array facts merge without changing the descriptor 
   assert.equal(result.contradictions.length, 0);
   assert.equal(result.confidence, 'certain');
   assert.deepEqual(result.selected.descriptor, {
-    kind: 'array', strideBytes: 4, length: 4, sizeBytes: 16, alignBytes: 4,
+    kind: 'array', strideBytes: 4, length: 4, sizeBytes: 16, totalSizeBytes: 16, alignBytes: 4,
   });
 });
 

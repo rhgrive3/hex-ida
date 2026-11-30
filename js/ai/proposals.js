@@ -132,6 +132,9 @@ export class ProposalStore {
     const after = input.after;
     // #8973: bound the caller-controlled state at admission without invoking
     // user accessors, then validate stability on all three inputs before cloning.
+    if (containsSharedMemory(target) || containsSharedMemory(before) || containsSharedMemory(after)) {
+      throw new AIError('invalid_tool_call', 'Proposal execution payload must not contain shared memory.');
+    }
     admitBoundedProposalState([target, before, after]);
     rejectUnstableProposalState(target);
     rejectUnstableProposalState(before);
