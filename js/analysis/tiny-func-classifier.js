@@ -179,10 +179,10 @@ function isArm64ConstLoad(w, targetReg) {
   const rd = w & 31;
   if (rd !== targetReg) return false;
   const op7 = (w & 0x7f800000) >>> 0;
-  // MOVZ / MOVN
-  if (op7 === 0x52800000 || op7 === 0x12800000) return true;
-  // ORR (immediate) with Rn == WZR/XZR (canonical `mov w0/x0, #bitmask`)
-  if (op7 === 0x32000000 && (((w >>> 5) & 31) === 31)) return true;
+  // MOVZ / MOVN (32-bit requires hw < 2)
+  if ((op7 === 0x52800000 || op7 === 0x12800000) && (((w >>> 31) & 1) === 1 || ((w >>> 21) & 3) < 2)) return true;
+  // ORR (immediate) with Rn == WZR/XZR (canonical `mov w0/x0, #bitmask`; 32-bit requires N == 0)
+  if (op7 === 0x32000000 && (((w >>> 5) & 31) === 31) && (((w >>> 31) & 1) === 1 || ((w >>> 22) & 1) === 0)) return true;
   // ORR (shifted reg) `mov w0/x0, wzr/xzr`
   if (((w & 0x7fffffe0) >>> 0) === 0x2a1f03e0) return true;
   if (targetReg === 0) {
@@ -196,7 +196,11 @@ function isArm64ConstLoad(w, targetReg) {
 
 function isArm64Movk(w, targetReg) {
   w = w >>> 0;
-  return (w & 31) === targetReg && ((w & 0x7f800000) >>> 0) === 0x72800000;
+  return (
+    (w & 31) === targetReg
+    && ((w & 0x7f800000) >>> 0) === 0x72800000
+    && (((w >>> 31) & 1) === 1 || ((w >>> 21) & 3) < 2)
+  );
 }
 
 /**
