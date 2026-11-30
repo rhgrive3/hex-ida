@@ -23,9 +23,14 @@ import {
   DEFAULT_MEANING_CONCURRENCY,
   DEFAULT_TIMING_BUDGET,
   IDA_METRIC_KEYS,
+  REEXEC_TEST_NAME_PATTERN,
   formatIdaGap,
   evaluateIdaMetric,
   evaluateIdaMetrics,
+  evaluateIdaPassCount,
+  formatIdaPassCountLine,
+  discoverReexecTestFiles,
+  runReexecCheck,
   evaluateMetricRegression,
   evaluateMetricRegressions,
   evaluateAllMetricRegressions,
@@ -847,5 +852,214 @@ test('gate CLI: --from-json --summary-md exits 0 on pass and exits 1 on metric o
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('gate: evaluateIdaPassCount and formatIdaPassCountLine report X/8 IDA targets beaten and exact remaining deltas', () => {
+  const partialMetrics = [
+    {
+      opt: 'O2',
+      current: {
+        functions: 50,
+        metrics: {
+          Lines: { hex: 190, ida: 180 },
+          Casts: { hex: 15, ida: 10 },
+          Strings: { hex: 4, ida: 5 },
+          PtrParams: { hex: 5, ida: 5 },
+        },
+      },
+    },
+    {
+      opt: 'O0',
+      current: {
+        functions: 50,
+        metrics: {
+          Lines: { hex: 195, ida: 200 },
+          Casts: { hex: 9, ida: 10 },
+          Strings: { hex: 6, ida: 5 },
+          PtrParams: { hex: 5, ida: 5 },
+        },
+      },
+    },
+  ];
+
+  const partial = evaluateIdaPassCount(partialMetrics);
+  assert.equal(partial.beaten, 5);
+  assert.equal(partial.total, 8);
+  assert.equal(partial.allBeaten, false);
+  assert.equal(partial.summaryLabel, '5/8 IDA targets beaten');
+  assert.equal(partial.remaining.length, 3);
+  assert.deepEqual(
+    partial.remaining.map((r) => ({ opt: r.opt, metric: r.metric, delta: r.delta, remaining: r.remaining })),
+    [
+      { opt: 'O2', metric: 'Lines', delta: 10, remaining: 10 },
+      { opt: 'O2', metric: 'Casts', delta: 5, remaining: 5 },
+      { opt: 'O2', metric: 'Strings', delta: -1, remaining: 1 },
+    ],
+  );
+
+  const partialLine = formatIdaPassCountLine(partialMetrics);
+  assert.equal(
+    partialLine,
+    '5/8 IDA targets beaten | O2: Lines +10 (GAP), Casts +5 (GAP), Strings -1 (GAP), PtrParams 0 (BEAT) | O0: Lines -5 (BEAT), Casts -1 (BEAT), Strings +1 (BEAT), PtrParams 0 (BEAT)',
+  );
+
+  const allBeatenMetrics = [
+    {
+      opt: 'O2',
+      current: {
+        functions: 50,
+        metrics: {
+          Lines: { hex: 170, ida: 180 },
+          Casts: { hex: 8, ida: 10 },
+          Strings: { hex: 6, ida: 5 },
+          PtrParams: { hex: 6, ida: 5 },
+        },
+      },
+    },
+    {
+      opt: 'O0',
+      current: {
+        functions: 50,
+        metrics: {
+          Lines: { hex: 195, ida: 200 },
+          Casts: { hex: 9, ida: 10 },
+          Strings: { hex: 6, ida: 5 },
+          PtrParams: { hex: 5, ida: 5 },
+        },
+      },
+    },
+  ];
+  const allBeaten = evaluateIdaPassCount(allBeatenMetrics);
+  assert.equal(allBeaten.beaten, 8);
+  assert.equal(allBeaten.total, 8);
+  assert.equal(allBeaten.allBeaten, true);
+  assert.deepEqual(allBeaten.remaining, []);
+  assert.match(formatIdaPassCountLine(allBeatenMetrics), /^8\/8 IDA targets beaten \| O2: Lines -10 \(BEAT\), Casts -2 \(BEAT\), Strings \+1 \(BEAT\), PtrParams \+1 \(BEAT\) \| O0: Lines -5 \(BEAT\), Casts -1 \(BEAT\), Strings \+1 \(BEAT\), PtrParams 0 \(BEAT\)$/);
+
+  assert.equal(formatIdaPassCountLine([]), '0/0 IDA targets beaten (no metrics available)');
+
+  const tableMd = formatMetricsComparisonTable(partialMetrics);
+  assert.match(tableMd, /\*\*IDA Pass Count\*\*: 5\/8 IDA targets beaten/);
+
+  const summaryMd = formatSummaryMarkdown({
+    overall: { pass: true, passed: 1, failed: 0, skipped: 0 },
+    metrics: partialMetrics.map((m) => ({ ...m, base: m.current })),
+    checks: [],
+  });
+  assert.match(summaryMd, /\*\*IDA Pass Count\*\*: 5\/8 IDA targets beaten/);
+});
+
+test('gate: parseGateArgs parses --ida-pass-count and --reexec-check flags', () => {
+  const defaults = parseGateArgs([]);
+  assert.equal(defaults.idaPassCount, false);
+  assert.equal(defaults.reexecCheck, false);
+
+  const enabled = parseGateArgs(['--ida-pass-count', '--reexec-check']);
+  assert.equal(enabled.idaPassCount, true);
+  assert.equal(enabled.reexecCheck, true);
+});
+
+test('gate CLI: --from-json --ida-pass-count prints X/8 summary line and respects regression exit codes', () => {
+  const tmpDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-pass-count-test-'));
+  try {
+    const script = path.join(REPO_ROOT, 'tools/validation/ida-view/gate.mjs');
+    const summaryObj = {
+      overall: { pass: true, passed: 2, failed: 0, skipped: 0 },
+      baseLabel: '955650e',
+      checks: [{ name: 'metrics.py (O2 & O0)', status: 'PASS', detail: 'ok' }],
+      metrics: [
+        {
+          opt: 'O2',
+          base: { functions: 10, metrics: { Lines: { hex: 110, ida: 95 }, Casts: { hex: 12, ida: 8 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 4, ida: 4 } } },
+          current: { functions: 10, metrics: { Lines: { hex: 100, ida: 95 }, Casts: { hex: 8, ida: 8 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 4, ida: 4 } } },
+        },
+        {
+          opt: 'O0',
+          base: { functions: 10, metrics: { Lines: { hex: 120, ida: 110 }, Casts: { hex: 12, ida: 10 }, Strings: { hex: 6, ida: 6 }, PtrParams: { hex: 5, ida: 5 } } },
+          current: { functions: 10, metrics: { Lines: { hex: 108, ida: 110 }, Casts: { hex: 9, ida: 10 }, Strings: { hex: 6, ida: 6 }, PtrParams: { hex: 5, ida: 5 } } },
+        },
+      ],
+    };
+    const jsonPath = path.join(tmpDir, 'summary.json');
+    fs.writeFileSync(jsonPath, JSON.stringify(summaryObj));
+
+    const res = spawnSync(process.execPath, [script, '--from-json', jsonPath, '--ida-pass-count'], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+    assert.equal(
+      res.stdout.trim(),
+      '7/8 IDA targets beaten | O2: Lines +5 (GAP), Casts 0 (BEAT), Strings 0 (BEAT), PtrParams 0 (BEAT) | O0: Lines -2 (BEAT), Casts -1 (BEAT), Strings 0 (BEAT), PtrParams 0 (BEAT)',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('gate: discoverReexecTestFiles and runReexecCheck verify liftReexecutable tests', () => {
+  const discovered = discoverReexecTestFiles();
+  assert.ok(discovered.includes('tests/decompiler/ida-style.test.mjs'));
+  assert.ok(discovered.includes('tests/decompiler/ida-meaning-audit.test.mjs'));
+  assert.ok(discovered.includes('tests/decompiler/ida-integration.test.mjs'));
+  assert.ok(!discovered.includes('tests/decompiler/ida-metrics.test.mjs'));
+
+  // Mocked PASS run
+  const calls = [];
+  const passRes = runReexecCheck({
+    runner: (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { status: 0, stdout: '# tests 150\n# pass 9\n# fail 0\n# skipped 141\n', stderr: '' };
+    },
+  });
+  assert.equal(passRes.status, 'PASS');
+  assert.equal(passRes.pass, 9);
+  assert.equal(passRes.fail, 0);
+  assert.match(passRes.detail, /3 files, pass=9, fail=0, skipped=141/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args[0], '--test');
+  assert.equal(calls[0].args[1], `--test-name-pattern=${REEXEC_TEST_NAME_PATTERN}`);
+
+  // Mocked FAIL when a liftReexecutable test fails
+  const failRes = runReexecCheck({
+    runner: () => ({ status: 1, stdout: '# tests 150\n# pass 8\n# fail 1\n# skipped 141\n', stderr: '' }),
+  });
+  assert.equal(failRes.status, 'FAIL');
+  assert.equal(failRes.fail, 1);
+
+  // Mocked FAIL when 0 tests matched the pattern
+  const zeroRes = runReexecCheck({
+    runner: () => ({ status: 0, stdout: '# tests 150\n# pass 0\n# fail 0\n# skipped 150\n', stderr: '' }),
+  });
+  assert.equal(zeroRes.status, 'FAIL');
+  assert.match(zeroRes.detail, /0 liftReexecutable tests matched/);
+
+  // Empty directory fails cleanly
+  const emptyDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-reexec-empty-'));
+  try {
+    const emptyRes = runReexecCheck({ testDir: emptyDir, rootDir: emptyDir });
+    assert.equal(emptyRes.status, 'FAIL');
+    assert.match(emptyRes.detail, /no liftReexecutable test files found/);
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+  }
+});
+
+test('gate CLI: --reexec-check runs real liftReexecutable tests end-to-end and passes', () => {
+  const outDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-reexec-cli-'));
+  try {
+    const script = path.join(REPO_ROOT, 'tools/validation/ida-view/gate.mjs');
+    const res = spawnSync(
+      process.execPath,
+      [script, '--skip-lint', '--skip-tests', '--skip-metrics', '--skip-timing', '--reexec-check', '--out', outDir],
+      { encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}\n${res.stdout}`);
+    assert.match(res.stdout, /reexec check \(liftReexecutable\) \| \*\*PASS\*\*/);
+    const saved = JSON.parse(fs.readFileSync(path.join(outDir, 'gate-summary.json'), 'utf8'));
+    assert.equal(saved.overall.pass, true);
+    const reexecStep = saved.checks.find((c) => c.name === 'reexec check (liftReexecutable)');
+    assert.ok(reexecStep, 'reexec check step must be recorded in gate-summary.json');
+    assert.equal(reexecStep.status, 'PASS');
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
   }
 });

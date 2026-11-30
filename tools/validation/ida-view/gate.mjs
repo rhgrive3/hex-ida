@@ -9,7 +9,7 @@
 //      cf-compile, he-eval sequentially per phase (<=4 concurrent, ulimit -c 0)
 //
 // Usage:
-//   node tools/validation/ida-view/gate.mjs --dumps <dumpdir> --base <basedir> --out <outdir> [--he <hedir>] [--meaning] [--summary-md [path]] [--from-json <summary.json>] [--shards 4] [--jobs 4] [--meaning-jobs 4] [--budget 2.0]
+//   node tools/validation/ida-view/gate.mjs --dumps <dumpdir> --base <basedir> --out <outdir> [--he <hedir>] [--meaning] [--reexec-check] [--ida-pass-count] [--summary-md [path]] [--from-json <summary.json>] [--shards 4] [--jobs 4] [--meaning-jobs 4] [--budget 2.0]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,6 +33,7 @@ const IDA_METRIC_RULES = {
 };
 
 export const IDA_METRIC_KEYS = ['Lines', 'Casts', 'Strings', 'PtrParams'];
+export const REEXEC_TEST_NAME_PATTERN = 'liftReexecutable|reexecutable';
 
 export function formatIdaGap(curVal, idaVal) {
   if (!Number.isFinite(curVal) || !Number.isFinite(idaVal)) return 'N/A';
@@ -109,6 +110,79 @@ export function evaluateIdaMetrics(metricsMap) {
     gaps,
     perMetric,
   };
+}
+
+export function evaluateIdaPassCount(metricsResults) {
+  const list = Array.isArray(metricsResults) ? metricsResults : [];
+  const perOpt = [];
+  const remaining = [];
+  let beaten = 0;
+  let total = 0;
+
+  for (const item of list) {
+    const idaSummary = evaluateIdaMetrics(item.current?.metrics);
+    beaten += idaSummary.passed;
+    total += idaSummary.total;
+    const metrics = {};
+    for (const k of IDA_METRIC_KEYS) {
+      const m = idaSummary.perMetric[k];
+      const formattedDelta = Number.isFinite(m.delta)
+        ? (m.delta > 0 ? `+${m.delta}` : String(m.delta))
+        : 'N/A';
+      metrics[k] = {
+        current: m.current,
+        ida: m.ida,
+        delta: m.delta,
+        remaining: m.gap,
+        pass: m.pass,
+        verdict: m.verdict,
+        target: m.target,
+        formattedDelta,
+      };
+      if (!m.pass) {
+        remaining.push({
+          opt: item.opt,
+          metric: k,
+          current: m.current,
+          ida: m.ida,
+          delta: m.delta,
+          remaining: m.gap,
+          target: m.target,
+          formattedDelta,
+        });
+      }
+    }
+    perOpt.push({
+      opt: item.opt,
+      beaten: idaSummary.passed,
+      total: idaSummary.total,
+      metrics,
+    });
+  }
+
+  return {
+    beaten,
+    total,
+    allBeaten: total > 0 && beaten === total,
+    summaryLabel: `${beaten}/${total} IDA targets beaten`,
+    perOpt,
+    remaining,
+  };
+}
+
+export function formatIdaPassCountLine(metricsResults) {
+  const res = evaluateIdaPassCount(metricsResults);
+  if (res.total === 0) {
+    return `${res.summaryLabel} (no metrics available)`;
+  }
+  const optSegments = res.perOpt.map((entry) => {
+    const metricParts = IDA_METRIC_KEYS.map((k) => {
+      const m = entry.metrics[k];
+      return `${k} ${m.formattedDelta} (${m.verdict})`;
+    });
+    return `${entry.opt}: ${metricParts.join(', ')}`;
+  });
+  return `${res.summaryLabel} | ${optSegments.join(' | ')}`;
 }
 
 export function evaluateMetricRegression(metricName, baseVal, curVal) {
@@ -649,6 +723,7 @@ export function formatMetricsComparisonTable(metricsResults, options = {}) {
     lines.push(
       `**IDA Achievement Summary**: ${optSummaries.join(' | ')} | Total **${totalPassed}/${totalMetrics} BEAT**`,
     );
+    lines.push(`**IDA Pass Count**: ${formatIdaPassCountLine(metricsResults)}`);
     lines.push('');
     lines.push('**Exact IDA Gaps**:');
     for (const item of metricsResults) {
@@ -810,6 +885,7 @@ export function formatSummaryMarkdown(summary, options = {}) {
     }
 
     lines.push('');
+    lines.push(`**IDA Pass Count**: ${formatIdaPassCountLine(metricsList)}`);
     lines.push(`**Exact IDA Gap Summary** (Total ${totalBeat}/${totalCount} BEAT):`);
     lines.push(...optGapLines);
 
@@ -873,6 +949,8 @@ export function parseGateArgs(argv) {
     filter: '',
     maxFiles: 0,
     meaning: false,
+    reexecCheck: false,
+    idaPassCount: false,
     summaryMd: false,
     summaryMdOut: '',
     fromJson: '',
@@ -909,6 +987,8 @@ export function parseGateArgs(argv) {
         args.summaryMdOut = argv[++i];
       }
     } else if (a === '--meaning') args.meaning = true;
+    else if (a === '--reexec-check') args.reexecCheck = true;
+    else if (a === '--ida-pass-count') args.idaPassCount = true;
     else if (a === '--skip-lint') args.skipLint = true;
     else if (a === '--skip-tests') args.skipTests = true;
     else if (a === '--skip-metrics') args.skipMetrics = true;
@@ -927,6 +1007,75 @@ function runCmd(cmd, cmdArgs, options = {}) {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
   });
+}
+
+export function discoverReexecTestFiles(
+  testDir = path.join(REPO_ROOT, 'tests/decompiler'),
+  rootDir = REPO_ROOT,
+) {
+  if (!testDir || !fs.existsSync(testDir)) return [];
+  const files = [];
+  for (const f of fs.readdirSync(testDir).filter((name) => name.endsWith('.test.mjs') && name !== 'ida-metrics.test.mjs').sort()) {
+    const fullPath = path.join(testDir, f);
+    try {
+      const content = fs.readFileSync(fullPath, 'utf8');
+      if (/\bliftReexecutable(?:Text|Lines)\b/.test(content)) {
+        files.push(rootDir ? path.relative(rootDir, fullPath) : fullPath);
+      }
+    } catch {
+      // Ignore unreadable files during test discovery.
+    }
+  }
+  return files;
+}
+
+export function runReexecCheck({
+  testDir = path.join(REPO_ROOT, 'tests/decompiler'),
+  rootDir = REPO_ROOT,
+  pattern = REEXEC_TEST_NAME_PATTERN,
+  runner = runCmd,
+} = {}) {
+  const files = discoverReexecTestFiles(testDir, rootDir);
+  if (files.length === 0) {
+    return {
+      name: 'reexec check (liftReexecutable)',
+      status: 'FAIL',
+      files: [],
+      tests: 0,
+      pass: 0,
+      fail: 0,
+      skipped: 0,
+      detail: 'no liftReexecutable test files found',
+    };
+  }
+  const res = runner(
+    process.execPath,
+    ['--test', `--test-name-pattern=${pattern}`, ...files],
+    { cwd: rootDir },
+  );
+  const parsed = parseNodeTestOutput(res.stdout, res.stderr);
+  const matchedPass = parsed.pass !== null ? parsed.pass : 0;
+  const matchedFail = parsed.fail !== null ? parsed.fail : 0;
+  const hasMatchedTests = parsed.pass === null ? res.status === 0 : matchedPass > 0;
+  const ok = res.status === 0 && matchedFail === 0 && hasMatchedTests;
+  let detail;
+  if (parsed.pass !== null) {
+    detail = matchedPass > 0
+      ? `${files.length} files, pass=${matchedPass}, fail=${matchedFail}, skipped=${parsed.skipped ?? 0}`
+      : `${files.length} files, 0 liftReexecutable tests matched (skipped=${parsed.skipped ?? 0})`;
+  } else {
+    detail = `${files.length} files, exit=${res.status}`;
+  }
+  return {
+    name: 'reexec check (liftReexecutable)',
+    status: ok ? 'PASS' : 'FAIL',
+    files,
+    tests: parsed.tests,
+    pass: parsed.pass,
+    fail: parsed.fail,
+    skipped: parsed.skipped,
+    detail,
+  };
 }
 
 function runCmdAsync(cmd, cmdArgs, options = {}) {
@@ -1235,9 +1384,11 @@ async function main() {
         pass: overallPass,
       },
     };
-    const outText = args.summaryMd
-      ? formatSummaryMarkdown(summary, { baseLabel: summary.baseLabel, budget })
-      : formatGateMarkdown(summary);
+    const outText = args.idaPassCount && !args.summaryMd
+      ? formatIdaPassCountLine(summary.metrics || [])
+      : args.summaryMd
+        ? formatSummaryMarkdown(summary, { baseLabel: summary.baseLabel, budget })
+        : formatGateMarkdown(summary);
     if (args.summaryMdOut) {
       fs.mkdirSync(path.dirname(path.resolve(args.summaryMdOut)), { recursive: true });
       fs.writeFileSync(args.summaryMdOut, outText + '\n');
@@ -1302,6 +1453,16 @@ async function main() {
         detail: summaryDetail,
       });
     }
+  }
+
+  // 2b. Optional --reexec-check (liftReexecutable tests alongside ida-*.test.mjs)
+  if (args.reexecCheck) {
+    const reexecRes = runReexecCheck();
+    checks.push({
+      name: reexecRes.name,
+      status: reexecRes.status,
+      detail: reexecRes.detail,
+    });
   }
 
   // 3. O2 & O0 metrics.py (Base vs Current vs IDA)
@@ -1408,6 +1569,7 @@ async function main() {
     baseLabel,
     checks,
     metrics: metricsResults,
+    idaPassCount: evaluateIdaPassCount(metricsResults),
     timing: timingReport,
     meaning: meaningResults,
   };
@@ -1427,7 +1589,12 @@ async function main() {
     fs.writeFileSync(path.join(outDir, 'gate-summary.json'), JSON.stringify(summary, null, 2));
   }
 
-  process.stdout.write((args.summaryMd ? summaryMd : md) + '\n');
+  const stdoutText = args.idaPassCount && !args.summaryMd
+    ? formatIdaPassCountLine(metricsResults)
+    : args.summaryMd
+      ? summaryMd
+      : md;
+  process.stdout.write(stdoutText + '\n');
   process.exit(overall.pass ? 0 : 1);
 }
 
