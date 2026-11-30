@@ -720,3 +720,182 @@ test('removes unused declarations in O(N) time on large functions with many loca
   assert.doesNotMatch(text, /\bv60\b/);
   assert.equal(polishLayout(out, { elideBraces: true }), null);
 });
+
+// ============================================================================
+// 5. Wave 3: Reg/stack comment grouping, type-category ordering, pre-grouped
+//    init folding, closed if-else brace elision, empty else & else-if folding
+// ============================================================================
+
+test('groups same-type uninitialized decls across distinct register comments while separating stack and semantic comments', () => {
+  const input = [
+    rec(0, 'int f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned int v2;', { cmt: '// w8' }),
+    rec(1, 'unsigned int v3;', { cmt: '// x8' }),
+    rec(1, 'unsigned int v4;', { cmt: '// [sp+0x10]' }),
+    rec(1, 'unsigned int v5;', { cmt: '// w10' }),
+    rec(1, 'unsigned int v6;', { cmt: '// [sp+0x14]' }),
+    rec(1, 'unsigned int v7;', { cmt: '// custom tag' }),
+    blankRec(),
+    rec(1, 'return v2 + v3 + v4 + v5 + v6 + v7 + a1;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int a1)',
+    '{',
+    '    unsigned int v2, v3, v5; // w8, x8, w10',
+    '    unsigned int v4, v6; // [sp+0x10], [sp+0x14]',
+    '    unsigned int v7; // custom tag',
+    '',
+    '    return v2 + v3 + v4 + v5 + v6 + v7 + a1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('orders uninitialized declarations as arrays -> pointers -> integers -> floats while preserving initialized order', () => {
+  const input = [
+    rec(0, 'double f(int *a1, double a2)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'double d1;'),
+    rec(1, 'int v1;'),
+    rec(1, 'int *p1;'),
+    rec(1, 'char buf[16];'),
+    rec(1, 'float f1;'),
+    rec(1, 'int v2 = *a1;'),
+    rec(1, 'double d2 = a2 + v2;'),
+    blankRec(),
+    rec(1, 'p1 = a1;'),
+    rec(1, 'v1 = *p1;'),
+    rec(1, 'f1 = (float)v1;'),
+    rec(1, 'd1 = d2 + f1 + buf[0];'),
+    rec(1, 'return d1;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { sortDecls: true, foldDeclInit: false });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'double f(int *a1, double a2)',
+    '{',
+    '    char buf[16];',
+    '    int *p1;',
+    '    int v1;',
+    '    double d1;',
+    '    float f1;',
+    '    int v2 = *a1;',
+    '    double d2 = a2 + v2;',
+    '',
+    '    p1 = a1;',
+    '    v1 = *p1;',
+    '    f1 = (float)v1;',
+    '    d1 = d2 + f1 + buf[0];',
+    '    return d1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { sortDecls: true, foldDeclInit: false }), null, 'second pass must be idempotent');
+});
+
+test('folds leading assignments out of pre-grouped multi-declarator lines and preserves semantic value comments', () => {
+  const input = [
+    rec(0, 'unsigned int f(unsigned int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned int v1, v2;', { cmt: '// w8, w9' }),
+    rec(1, 'unsigned int v3;', { cmt: '// w0' }),
+    blankRec(),
+    rec(1, 'v1 = a1 + 1;'),
+    rec(1, 'v3 = 0xFFFFFFFF;', { cmt: '// UINT32_MAX' }),
+    rec(1, 'if ( v1 > 0 )'),
+    rec(2, 'v2 = v3;'),
+    rec(1, 'return v1 + v2 + v3;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { foldDeclInit: true, alignComments: false });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'unsigned int f(unsigned int a1)',
+    '{',
+    '    unsigned int v2; // w8, w9',
+    '    unsigned int v1 = a1 + 1;',
+    '    unsigned int v3 = 0xFFFFFFFF; // UINT32_MAX',
+    '',
+    '    if ( v1 > 0 )',
+    '        v2 = v3;',
+    '    return v1 + v2 + v3;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { foldDeclInit: true, alignComments: false }), null, 'second pass must be idempotent');
+});
+
+test('elides braces around closed nested if-else before outer else, drops empty else {}, and folds else + if into else if', () => {
+  const input = [
+    rec(0, 'int f(int x)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'if ( x != 0 )'),
+    rec(1, '{'),
+    rec(2, 'if ( x != 1 )'),
+    rec(3, 'return 2;'),
+    rec(2, 'else'),
+    rec(3, 'return 1;'),
+    rec(1, '}'),
+    rec(1, 'else'),
+    rec(1, '{'),
+    rec(2, 'if ( x < 0 )'),
+    rec(2, '{'),
+    rec(3, 'return -1;'),
+    rec(2, '}'),
+    rec(2, 'else'),
+    rec(2, '{'),
+    rec(2, '}'),
+    rec(1, '}'),
+    rec(1, 'return 0;'),
+    rec(0, '}'),
+  ];
+
+  const out = polishLayout(input, { elideBraces: true });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int x)',
+    '{',
+    '    if ( x != 0 )',
+    '        if ( x != 1 )',
+    '            return 2;',
+    '        else',
+    '            return 1;',
+    '    else if ( x < 0 )',
+    '        return -1;',
+    '    return 0;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true }), null, 'second pass must be idempotent');
+});
+
+test('still keeps braces when nested if-else ends with an open if before outer else', () => {
+  const input = [
+    rec(0, 'int f(int a, int b, int c)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'if ( a )'),
+    rec(1, '{'),
+    rec(2, 'if ( b )'),
+    rec(3, 'return 1;'),
+    rec(2, 'else'),
+    rec(3, 'if ( c )'),
+    rec(4, 'return 2;'),
+    rec(1, '}'),
+    rec(1, 'else'),
+    rec(2, 'return 3;'),
+    rec(1, 'return 0;'),
+    rec(0, '}'),
+  ];
+
+  // Outer braces MUST stay because `else if (c)` is an open `if`
+  const out = polishLayout(input, { elideBraces: true });
+  // Even if inner `else` + `if (c)` folds to `else if (c)`, outer `{` and `}` must remain!
+  const text = render(out ?? input);
+  assert.match(text, /if \( a \)\n    \{/);
+  assert.match(text, /\n    \}\n    else/);
+});
