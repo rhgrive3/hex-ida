@@ -353,6 +353,7 @@ function mappedCStringAtRva(r, image, rva, budget, label) {
   // ByteView.cstring() tolerates a missing NUL and returns the whole span, so
   // it would accept unterminated bytes as canonical metadata (#2187).
   let value;
+  let rawBytes;
   if (typeof r.check === 'function' && typeof r.findZero === 'function' && typeof r.decodeString === 'function') {
     r.check(range.start, max);
     const nulPos = r.findZero(range.start, range.start + max);
@@ -366,6 +367,7 @@ function mappedCStringAtRva(r, image, rva, budget, label) {
       }
       return '';
     }
+    rawBytes = (nulPos - range.start) + 1;
     value = r.decodeString(range.start, nulPos);
   } else {
     const nulAt = r.slice(range.start, max).indexOf(0);
@@ -379,9 +381,10 @@ function mappedCStringAtRva(r, image, rva, budget, label) {
       }
       return '';
     }
+    rawBytes = nulAt + 1;
     value = r.cstring(range.start, max);
   }
-  const inputBytes = Math.min(max, value.length + 1);
+  const inputBytes = Math.min(max, rawBytes);
   if (!budget.take({ inputBytes, stringBytes:value.length*2, operations:1, estimatedHeapBytes:value.length*2+32 }, `${label}-string`)) return '';
   return value;
 }
@@ -400,6 +403,7 @@ function mappedCStringAtOffset(r, start, end, budget, label) {
   }
   // Same contract as mappedCStringAtRva: no NUL inside the span -> not a string.
   let value;
+  let rawBytes;
   if (typeof r.check === 'function' && typeof r.findZero === 'function' && typeof r.decodeString === 'function') {
     r.check(start, max);
     const nulPos = r.findZero(start, start + max);
@@ -413,6 +417,7 @@ function mappedCStringAtOffset(r, start, end, budget, label) {
       }
       return '';
     }
+    rawBytes = (nulPos - start) + 1;
     value = r.decodeString(start, nulPos);
   } else {
     const nulAt = r.slice(start, max).indexOf(0);
@@ -426,9 +431,10 @@ function mappedCStringAtOffset(r, start, end, budget, label) {
       }
       return '';
     }
+    rawBytes = nulAt + 1;
     value = r.cstring(start, max);
   }
-  if (!budget.take({ inputBytes:Math.min(max,value.length+1), stringBytes:value.length*2, operations:1, estimatedHeapBytes:value.length*2+32 }, `${label}-string`)) return '';
+  if (!budget.take({ inputBytes:Math.min(max,rawBytes), stringBytes:value.length*2, operations:1, estimatedHeapBytes:value.length*2+32 }, `${label}-string`)) return '';
   return value;
 }
 

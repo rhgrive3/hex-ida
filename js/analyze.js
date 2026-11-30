@@ -176,8 +176,8 @@ function destIndex(mn) {
 
 function destinationIsRead(mn, index) {
   const b = mn.toLowerCase();
-  if (arm64ReadsDestination(b)) return index === 0;
   if (ATOMIC_PAIR_READ_WRITE_DEST_RE.test(b)) return index === 0 || index === 1;
+  if (arm64ReadsDestination(b)) return index === 0;
   return index === 0 && arm64ReadsDestination(mn);
 }
 

@@ -119,12 +119,12 @@ test('#5698 a forged byteLength below the proven UTF-8 extent gets no authority 
 test('#5698 malformed byteLength spellings get no xref authority', () => {
   const program = indexWithRefs([0x1000n]);
   const out = findings([
-    { addr: 0x1000n, text: 'https://example.com/login', byteLength: '25' },
-    { addr: 0x1000n, text: 'https://example.com/login', byteLength: [25] },
-    { addr: 0x1000n, text: 'https://example.com/login', byteLength: true },
-    { addr: 0x1000n, text: 'https://example.com/login', byteLength: 0 },
-    { addr: 0x1000n, text: 'https://example.com/login', byteLength: -25 },
-    { addr: 0x1000n, text: 'https://example.com/login', byteLength: 25.5 },
+    { addr: 0x1000n, text: 'https://example.com/login-1', byteLength: '27' },
+    { addr: 0x1000n, text: 'https://example.com/login-2', byteLength: [27] },
+    { addr: 0x1000n, text: 'https://example.com/login-3', byteLength: true },
+    { addr: 0x1000n, text: 'https://example.com/login-4', byteLength: 0 },
+    { addr: 0x1000n, text: 'https://example.com/login-5', byteLength: -27 },
+    { addr: 0x1000n, text: 'https://example.com/login-6', byteLength: 27.5 },
   ], program, null, 40);
   assert.equal(out.length, 6, 'the strings stay visible as data');
   for (const entry of out) {

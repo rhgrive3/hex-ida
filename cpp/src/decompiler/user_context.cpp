@@ -1,0 +1,725 @@
+#include "user_context.hpp"
+
+namespace hex {
+namespace decompiler {
+
+namespace {
+
+// Zero-initialized static BSS storage (no dynamic constructor, freestanding safe).
+UserDecompileContext g_user_ctx;
+
+inline uint32_t cstr_len(const char* s) {
+  if (s == nullptr) return 0u;
+  uint32_t n = 0u;
+  while (s[n] != '\0') {
+    ++n;
+  }
+  return n;
+}
+
+inline bool has_disallowed_control_char(const char* src, uint32_t len) {
+  for (uint32_t i = 0u; i < len; ++i) {
+    const char c = src[i];
+    if (c == '\0' || c == '\n' || c == '\r') return true;
+  }
+  return false;
+}
+
+inline bool has_comment_or_stmt_hazard(const char* src, uint32_t len, bool reject_semi_and_braces) {
+  for (uint32_t i = 0u; i < len; ++i) {
+    const char c = src[i];
+    if (reject_semi_and_braces && (c == ';' || c == '{' || c == '}')) return true;
+    if (i + 1u < len) {
+      if ((c == '/' && (src[i + 1u] == '*' || src[i + 1u] == '/')) ||
+          (c == '*' && src[i + 1u] == '/')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline bool is_ident_start_ch(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+}
+
+inline bool is_ident_cont_ch(char c) {
+  return is_ident_start_ch(c) || (c >= '0' && c <= '9');
+}
+
+inline bool is_valid_ident_slice(const char* src, uint32_t len) {
+  if (len == 0u || !is_ident_start_ch(src[0])) return false;
+  for (uint32_t i = 1u; i < len; ++i) {
+    if (!is_ident_cont_ch(src[i])) return false;
+  }
+  return true;
+}
+
+inline bool is_valid_cxx_symbol_slice(const char* src, uint32_t len) {
+  if (len == 0u) return false;
+  if (has_comment_or_stmt_hazard(src, len, true)) return false;
+  const char c0 = src[0];
+  if (!is_ident_start_ch(c0) && c0 != '~') return false;
+  uint32_t angle_depth = 0u;
+  for (uint32_t i = 1u; i < len; ++i) {
+    const char c = src[i];
+    if (c == '<') {
+      ++angle_depth;
+      continue;
+    }
+    if (c == '>') {
+      if (angle_depth == 0u) return false;
+      --angle_depth;
+      continue;
+    }
+    if (!is_ident_cont_ch(c) && c != ':' && c != '~') {
+      return false;
+    }
+  }
+  return angle_depth == 0u;
+}
+
+inline bool is_valid_objc_method_slice(const char* src, uint32_t len) {
+  // Strictly match `[-+][ClassName(Cat)? selector:with:]` with no arbitrary C tokens.
+  if (len < 6u || (src[0] != '-' && src[0] != '+') || src[1] != '[' || src[len - 1u] != ']') {
+    return false;
+  }
+  uint32_t i = 2u;
+  const uint32_t end = len - 1u;
+  if (i >= end || !is_ident_start_ch(src[i])) return false;
+  while (i < end && (is_ident_cont_ch(src[i]) || src[i] == '.')) ++i;
+  if (i < end && src[i] == '(') {
+    ++i;
+    if (i >= end || !is_ident_start_ch(src[i])) return false;
+    while (i < end && is_ident_cont_ch(src[i])) ++i;
+    if (i >= end || src[i] != ')') return false;
+    ++i;
+  }
+  if (i >= end || src[i] != ' ') return false;
+  while (i < end && src[i] == ' ') ++i;
+  if (i >= end || !is_ident_start_ch(src[i])) return false;
+  while (i < end) {
+    if (!is_ident_cont_ch(src[i]) && src[i] != ':') return false;
+    ++i;
+  }
+  return true;
+}
+
+inline bool is_valid_symbol_slice(const char* src, uint32_t len) {
+  if (len == 0u) return false;
+  if (has_comment_or_stmt_hazard(src, len, true)) return false;
+  if (src[0] == '-' || src[0] == '+') return is_valid_objc_method_slice(src, len);
+  return is_valid_cxx_symbol_slice(src, len);
+}
+
+inline bool is_valid_type_slice(const char* src, uint32_t len) {
+  if (len == 0u) return false;
+  if (has_comment_or_stmt_hazard(src, len, true)) return false;
+  if (!is_ident_start_ch(src[0])) return false;
+  uint32_t angle_depth = 0u;
+  for (uint32_t i = 0u; i < len; ++i) {
+    const char c = src[i];
+    if (c == '<') {
+      ++angle_depth;
+      continue;
+    }
+    if (c == '>') {
+      if (angle_depth == 0u) return false;
+      --angle_depth;
+      continue;
+    }
+    if (c == ',') {
+      if (angle_depth == 0u) return false;
+      continue;
+    }
+    if (!is_ident_cont_ch(c) && c != ' ' && c != '\t' && c != '*' && c != '&' && c != ':') {
+      return false;
+    }
+  }
+  return angle_depth == 0u;
+}
+
+inline HexStatus validate_slice(
+    const char* src, uint32_t len, uint32_t dst_cap, bool allow_empty) {
+  if (len == 0u) {
+    return allow_empty ? HEX_OK : HEX_ERR_INVALID_ARG;
+  }
+  if (src == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  if (dst_cap == 0u || len >= dst_cap) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+  if (has_disallowed_control_char(src, len)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  return HEX_OK;
+}
+
+inline void copy_slice(char* dst, uint16_t* out_len, const char* src, uint32_t len) {
+  for (uint32_t i = 0u; i < len; ++i) {
+    dst[i] = src[i];
+  }
+  dst[len] = '\0';
+  *out_len = static_cast<uint16_t>(len);
+}
+
+inline bool slice_equals(
+    const char* a, uint32_t a_len, const char* b, uint32_t b_len) {
+  if (a_len != b_len) return false;
+  if (a_len == 0u) return true;
+  if (a == nullptr || b == nullptr) return false;
+  for (uint32_t i = 0u; i < a_len; ++i) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+void UserDecompileContext::reset() {
+  func_name_len = 0u;
+  ret_type_len = 0u;
+  func_name[0] = '\0';
+  ret_type[0] = '\0';
+
+  flags = HEX_USER_CTX_FLAG_NONE;
+  objc_c_syntax = false;
+  beginner_mode = false;
+  cxx_this_class_len = 0u;
+  cxx_this_class[0] = '\0';
+
+  name_count = 0u;
+  var_rename_count = 0u;
+  var_type_count = 0u;
+  struct_field_count = 0u;
+  var_struct_count = 0u;
+  comment_count = 0u;
+}
+
+HexStatus UserDecompileContext::set_flags(
+    uint32_t new_flags,
+    const char* this_class,
+    uint32_t this_class_len) {
+  const HexStatus st =
+      validate_slice(this_class, this_class_len, HEX_USER_CTX_SYMBOL_CAP, true);
+  if (st != HEX_OK) return st;
+  if (this_class_len > 0u && !is_valid_cxx_symbol_slice(this_class, this_class_len)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  flags = new_flags;
+  objc_c_syntax = (new_flags & HEX_USER_CTX_FLAG_OBJC_C_SYNTAX) != 0u;
+  beginner_mode = (new_flags & HEX_USER_CTX_FLAG_BEGINNER_MODE) != 0u;
+  copy_slice(cxx_this_class, &cxx_this_class_len, this_class, this_class_len);
+  return HEX_OK;
+}
+
+HexStatus UserDecompileContext::set_func(
+    const char* fn_name,
+    uint32_t fn_name_len,
+    const char* fn_ret_type,
+    uint32_t fn_ret_type_len) {
+  const HexStatus st_name =
+      validate_slice(fn_name, fn_name_len, HEX_USER_CTX_SYMBOL_CAP, true);
+  if (st_name != HEX_OK) return st_name;
+  if (fn_name_len > 0u && !is_valid_symbol_slice(fn_name, fn_name_len)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  const HexStatus st_ret =
+      validate_slice(fn_ret_type, fn_ret_type_len, HEX_USER_CTX_TYPE_CAP, true);
+  if (st_ret != HEX_OK) return st_ret;
+  if (fn_ret_type_len > 0u && !is_valid_type_slice(fn_ret_type, fn_ret_type_len)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  copy_slice(func_name, &func_name_len, fn_name, fn_name_len);
+  copy_slice(ret_type, &ret_type_len, fn_ret_type, fn_ret_type_len);
+  return HEX_OK;
+}
+
+HexStatus UserDecompileContext::add_name(
+    uint64_t addr, const char* name, uint32_t name_len) {
+  const HexStatus st =
+      validate_slice(name, name_len, HEX_USER_CTX_SYMBOL_CAP, false);
+  if (st != HEX_OK) return st;
+  if (!is_valid_symbol_slice(name, name_len)) return HEX_ERR_INVALID_ARG;
+
+  for (uint32_t i = 0u; i < name_count; ++i) {
+    if (names[i].addr == addr) {
+      copy_slice(names[i].name, &names[i].name_len, name, name_len);
+      return HEX_OK;
+    }
+  }
+
+  if (name_count >= HEX_USER_CTX_MAX_NAMES) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  CallNameEntry& dst = names[name_count++];
+  dst.addr = addr;
+  copy_slice(dst.name, &dst.name_len, name, name_len);
+  return HEX_OK;
+}
+
+HexStatus UserDecompileContext::add_var_rename(
+    const char* orig_name,
+    uint32_t orig_len,
+    const char* new_name,
+    uint32_t new_len) {
+  const HexStatus st_orig =
+      validate_slice(orig_name, orig_len, HEX_USER_CTX_IDENT_CAP, false);
+  if (st_orig != HEX_OK) return st_orig;
+
+  const HexStatus st_new =
+      validate_slice(new_name, new_len, HEX_USER_CTX_IDENT_CAP, false);
+  if (st_new != HEX_OK) return st_new;
+  if (!is_valid_ident_slice(orig_name, orig_len) || !is_valid_ident_slice(new_name, new_len)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  for (uint32_t i = 0u; i < var_rename_count; ++i) {
+    if (slice_equals(
+            var_renames[i].orig_name, var_renames[i].orig_len, orig_name, orig_len)) {
+      copy_slice(var_renames[i].new_name, &var_renames[i].new_len, new_name, new_len);
+      return HEX_OK;
+    }
+  }
+
+  if (var_rename_count >= HEX_USER_CTX_MAX_VAR_RENAMES) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  VarRenameEntry& dst = var_renames[var_rename_count++];
+  copy_slice(dst.orig_name, &dst.orig_len, orig_name, orig_len);
+  copy_slice(dst.new_name, &dst.new_len, new_name, new_len);
+  return HEX_OK;
+}
+
+HexStatus UserDecompileContext::add_var_type(
+    const char* var_name,
+    uint32_t var_len,
+    const char* type_str,
+    uint32_t type_len) {
+  const HexStatus st_var =
+      validate_slice(var_name, var_len, HEX_USER_CTX_IDENT_CAP, false);
+  if (st_var != HEX_OK) return st_var;
+
+  const HexStatus st_type =
+      validate_slice(type_str, type_len, HEX_USER_CTX_TYPE_CAP, false);
+  if (st_type != HEX_OK) return st_type;
+  if (!is_valid_ident_slice(var_name, var_len) || !is_valid_type_slice(type_str, type_len)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  for (uint32_t i = 0u; i < var_type_count; ++i) {
+    if (slice_equals(
+            var_types[i].var_name, var_types[i].var_len, var_name, var_len)) {
+      copy_slice(var_types[i].type_str, &var_types[i].type_len, type_str, type_len);
+      return HEX_OK;
+    }
+  }
+
+  if (var_type_count >= HEX_USER_CTX_MAX_VAR_TYPES) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  VarTypeEntry& dst = var_types[var_type_count++];
+  copy_slice(dst.var_name, &dst.var_len, var_name, var_len);
+  copy_slice(dst.type_str, &dst.type_len, type_str, type_len);
+  return HEX_OK;
+}
+
+HexStatus UserDecompileContext::add_struct_field(
+    const char* struct_name,
+    uint32_t struct_len,
+    uint32_t offset,
+    const char* field_name,
+    uint32_t field_len,
+    const char* field_type,
+    uint32_t field_type_len,
+    uint32_t size_bytes) {
+  const HexStatus st_struct =
+      validate_slice(struct_name, struct_len, HEX_USER_CTX_SYMBOL_CAP, false);
+  if (st_struct != HEX_OK) return st_struct;
+
+  const HexStatus st_field =
+      validate_slice(field_name, field_len, HEX_USER_CTX_IDENT_CAP, false);
+  if (st_field != HEX_OK) return st_field;
+
+  const HexStatus st_type =
+      validate_slice(field_type, field_type_len, HEX_USER_CTX_TYPE_CAP, true);
+  if (st_type != HEX_OK) return st_type;
+  if (!is_valid_symbol_slice(struct_name, struct_len) ||
+      !is_valid_ident_slice(field_name, field_len) ||
+      (field_type_len > 0u && !is_valid_type_slice(field_type, field_type_len))) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  for (uint32_t i = 0u; i < struct_field_count; ++i) {
+    if (struct_fields[i].offset == offset &&
+        slice_equals(
+            struct_fields[i].struct_name,
+            struct_fields[i].struct_len,
+            struct_name,
+            struct_len)) {
+      struct_fields[i].size_bytes = size_bytes;
+      copy_slice(
+          struct_fields[i].field_name,
+          &struct_fields[i].field_len,
+          field_name,
+          field_len);
+      copy_slice(
+          struct_fields[i].field_type,
+          &struct_fields[i].type_len,
+          field_type,
+          field_type_len);
+      return HEX_OK;
+    }
+  }
+
+  if (struct_field_count >= HEX_USER_CTX_MAX_STRUCT_FIELDS) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  StructFieldEntry& dst = struct_fields[struct_field_count++];
+  dst.offset = offset;
+  dst.size_bytes = size_bytes;
+  copy_slice(dst.struct_name, &dst.struct_len, struct_name, struct_len);
+  copy_slice(dst.field_name, &dst.field_len, field_name, field_len);
+  copy_slice(dst.field_type, &dst.type_len, field_type, field_type_len);
+  return HEX_OK;
+}
+
+HexStatus UserDecompileContext::bind_var_struct(
+    const char* var_name,
+    uint32_t var_len,
+    const char* struct_name,
+    uint32_t struct_len) {
+  const HexStatus st_var =
+      validate_slice(var_name, var_len, HEX_USER_CTX_IDENT_CAP, false);
+  if (st_var != HEX_OK) return st_var;
+
+  const HexStatus st_struct =
+      validate_slice(struct_name, struct_len, HEX_USER_CTX_SYMBOL_CAP, false);
+  if (st_struct != HEX_OK) return st_struct;
+  if (!is_valid_ident_slice(var_name, var_len) || !is_valid_symbol_slice(struct_name, struct_len)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  for (uint32_t i = 0u; i < var_struct_count; ++i) {
+    if (slice_equals(
+            var_structs[i].var_name, var_structs[i].var_len, var_name, var_len)) {
+      copy_slice(
+          var_structs[i].struct_name,
+          &var_structs[i].struct_len,
+          struct_name,
+          struct_len);
+      return HEX_OK;
+    }
+  }
+
+  if (var_struct_count >= HEX_USER_CTX_MAX_VAR_STRUCTS) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  VarStructBinding& dst = var_structs[var_struct_count++];
+  copy_slice(dst.var_name, &dst.var_len, var_name, var_len);
+  copy_slice(dst.struct_name, &dst.struct_len, struct_name, struct_len);
+  return HEX_OK;
+}
+
+HexStatus UserDecompileContext::add_comment(
+    uint64_t addr, const char* comment, uint32_t comment_len) {
+  const HexStatus st =
+      validate_slice(comment, comment_len, HEX_USER_CTX_COMMENT_CAP, false);
+  if (st != HEX_OK) return st;
+
+  for (uint32_t i = 0u; i < comment_count; ++i) {
+    if (comments[i].addr == addr) {
+      copy_slice(
+          comments[i].comment, &comments[i].comment_len, comment, comment_len);
+      return HEX_OK;
+    }
+  }
+
+  if (comment_count >= HEX_USER_CTX_MAX_COMMENTS) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  CommentEntry& dst = comments[comment_count++];
+  dst.addr = addr;
+  copy_slice(dst.comment, &dst.comment_len, comment, comment_len);
+  return HEX_OK;
+}
+
+const char* UserDecompileContext::lookup_name(uint64_t addr) const {
+  for (uint32_t i = 0u; i < name_count; ++i) {
+    if (names[i].addr == addr) {
+      return names[i].name;
+    }
+  }
+  return nullptr;
+}
+
+const char* UserDecompileContext::lookup_var_rename(const char* orig_name) const {
+  if (orig_name == nullptr) return nullptr;
+  return lookup_var_rename(orig_name, cstr_len(orig_name));
+}
+
+const char* UserDecompileContext::lookup_var_rename(
+    const char* orig_name, uint32_t orig_len) const {
+  if (orig_name == nullptr || orig_len == 0u) return nullptr;
+  for (uint32_t i = 0u; i < var_rename_count; ++i) {
+    if (slice_equals(
+            var_renames[i].orig_name, var_renames[i].orig_len, orig_name, orig_len)) {
+      return var_renames[i].new_name;
+    }
+  }
+  return nullptr;
+}
+
+const char* UserDecompileContext::lookup_var_type(const char* var_name) const {
+  if (var_name == nullptr) return nullptr;
+  return lookup_var_type(var_name, cstr_len(var_name));
+}
+
+const char* UserDecompileContext::lookup_var_type(
+    const char* var_name, uint32_t var_len) const {
+  if (var_name == nullptr || var_len == 0u) return nullptr;
+  for (uint32_t i = 0u; i < var_type_count; ++i) {
+    if (slice_equals(
+            var_types[i].var_name, var_types[i].var_len, var_name, var_len)) {
+      return var_types[i].type_str;
+    }
+  }
+  return nullptr;
+}
+
+const char* UserDecompileContext::lookup_var_struct(const char* var_name) const {
+  if (var_name == nullptr) return nullptr;
+  return lookup_var_struct(var_name, cstr_len(var_name));
+}
+
+const char* UserDecompileContext::lookup_var_struct(
+    const char* var_name, uint32_t var_len) const {
+  if (var_name == nullptr || var_len == 0u) return nullptr;
+  for (uint32_t i = 0u; i < var_struct_count; ++i) {
+    if (slice_equals(
+            var_structs[i].var_name, var_structs[i].var_len, var_name, var_len)) {
+      return var_structs[i].struct_name;
+    }
+  }
+  return nullptr;
+}
+
+const StructFieldEntry* UserDecompileContext::lookup_struct_field(
+    const char* var_name, uint32_t offset) const {
+  if (var_name == nullptr) return nullptr;
+  return lookup_struct_field(var_name, cstr_len(var_name), offset);
+}
+
+const StructFieldEntry* UserDecompileContext::lookup_struct_field(
+    const char* var_name, uint32_t var_len, uint32_t offset) const {
+  if (var_name == nullptr || var_len == 0u) return nullptr;
+  for (uint32_t i = 0u; i < var_struct_count; ++i) {
+    if (slice_equals(
+            var_structs[i].var_name, var_structs[i].var_len, var_name, var_len)) {
+      return lookup_struct_field_by_struct(
+          var_structs[i].struct_name, var_structs[i].struct_len, offset);
+    }
+  }
+  return nullptr;
+}
+
+const StructFieldEntry* UserDecompileContext::lookup_struct_field_by_struct(
+    const char* struct_name, uint32_t offset) const {
+  if (struct_name == nullptr) return nullptr;
+  return lookup_struct_field_by_struct(
+      struct_name, cstr_len(struct_name), offset);
+}
+
+const StructFieldEntry* UserDecompileContext::lookup_struct_field_by_struct(
+    const char* struct_name, uint32_t struct_len, uint32_t offset) const {
+  if (struct_name == nullptr || struct_len == 0u) return nullptr;
+  for (uint32_t i = 0u; i < struct_field_count; ++i) {
+    if (struct_fields[i].offset == offset &&
+        slice_equals(
+            struct_fields[i].struct_name,
+            struct_fields[i].struct_len,
+            struct_name,
+            struct_len)) {
+      return &struct_fields[i];
+    }
+  }
+  return nullptr;
+}
+
+const char* UserDecompileContext::lookup_comment(uint64_t addr) const {
+  for (uint32_t i = 0u; i < comment_count; ++i) {
+    if (comments[i].addr == addr) {
+      return comments[i].comment;
+    }
+  }
+  return nullptr;
+}
+
+UserDecompileContext& get_user_decompile_context() {
+  return g_user_ctx;
+}
+
+const UserDecompileContext& active_user_decompile_context() {
+  return g_user_ctx;
+}
+
+const char* lookup_name(uint64_t addr) {
+  return g_user_ctx.lookup_name(addr);
+}
+
+const char* lookup_var_rename(const char* orig_name) {
+  return g_user_ctx.lookup_var_rename(orig_name);
+}
+
+const char* lookup_var_rename(const char* orig_name, uint32_t orig_len) {
+  return g_user_ctx.lookup_var_rename(orig_name, orig_len);
+}
+
+const char* lookup_var_type(const char* var_name) {
+  return g_user_ctx.lookup_var_type(var_name);
+}
+
+const char* lookup_var_type(const char* var_name, uint32_t var_len) {
+  return g_user_ctx.lookup_var_type(var_name, var_len);
+}
+
+const char* lookup_var_struct(const char* var_name) {
+  return g_user_ctx.lookup_var_struct(var_name);
+}
+
+const char* lookup_var_struct(const char* var_name, uint32_t var_len) {
+  return g_user_ctx.lookup_var_struct(var_name, var_len);
+}
+
+const StructFieldEntry* lookup_struct_field(const char* var_name, uint32_t offset) {
+  return g_user_ctx.lookup_struct_field(var_name, offset);
+}
+
+const StructFieldEntry* lookup_struct_field(
+    const char* var_name, uint32_t var_len, uint32_t offset) {
+  return g_user_ctx.lookup_struct_field(var_name, var_len, offset);
+}
+
+const StructFieldEntry* lookup_struct_field_by_struct(
+    const char* struct_name, uint32_t offset) {
+  return g_user_ctx.lookup_struct_field_by_struct(struct_name, offset);
+}
+
+const StructFieldEntry* lookup_struct_field_by_struct(
+    const char* struct_name, uint32_t struct_len, uint32_t offset) {
+  return g_user_ctx.lookup_struct_field_by_struct(struct_name, struct_len, offset);
+}
+
+const char* lookup_comment(uint64_t addr) {
+  return g_user_ctx.lookup_comment(addr);
+}
+
+}  // namespace decompiler
+}  // namespace hex
+
+extern "C" {
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_reset")
+void hex_engine_user_ctx_reset(void) {
+  hex::decompiler::get_user_decompile_context().reset();
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_set_flags")
+HexStatus hex_engine_user_ctx_set_flags(
+    uint32_t flags,
+    const char* cxx_this_class,
+    uint32_t cxx_this_class_len) {
+  return hex::decompiler::get_user_decompile_context().set_flags(
+      flags, cxx_this_class, cxx_this_class_len);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_set_func")
+HexStatus hex_engine_user_ctx_set_func(
+    const char* func_name,
+    uint32_t func_name_len,
+    const char* ret_type,
+    uint32_t ret_type_len) {
+  return hex::decompiler::get_user_decompile_context().set_func(
+      func_name, func_name_len, ret_type, ret_type_len);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_add_name")
+HexStatus hex_engine_user_ctx_add_name(
+    uint64_t addr,
+    const char* name,
+    uint32_t name_len) {
+  return hex::decompiler::get_user_decompile_context().add_name(
+      addr, name, name_len);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_add_var_rename")
+HexStatus hex_engine_user_ctx_add_var_rename(
+    const char* orig_name,
+    uint32_t orig_name_len,
+    const char* new_name,
+    uint32_t new_name_len) {
+  return hex::decompiler::get_user_decompile_context().add_var_rename(
+      orig_name, orig_name_len, new_name, new_name_len);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_add_var_type")
+HexStatus hex_engine_user_ctx_add_var_type(
+    const char* var_name,
+    uint32_t var_name_len,
+    const char* type_str,
+    uint32_t type_str_len) {
+  return hex::decompiler::get_user_decompile_context().add_var_type(
+      var_name, var_name_len, type_str, type_str_len);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_add_struct_field")
+HexStatus hex_engine_user_ctx_add_struct_field(
+    const char* struct_name,
+    uint32_t struct_name_len,
+    uint32_t offset,
+    const char* field_name,
+    uint32_t field_name_len,
+    const char* field_type,
+    uint32_t field_type_len,
+    uint32_t size_bytes) {
+  return hex::decompiler::get_user_decompile_context().add_struct_field(
+      struct_name,
+      struct_name_len,
+      offset,
+      field_name,
+      field_name_len,
+      field_type,
+      field_type_len,
+      size_bytes);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_bind_var_struct")
+HexStatus hex_engine_user_ctx_bind_var_struct(
+    const char* var_name,
+    uint32_t var_name_len,
+    const char* struct_name,
+    uint32_t struct_name_len) {
+  return hex::decompiler::get_user_decompile_context().bind_var_struct(
+      var_name, var_name_len, struct_name, struct_name_len);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_add_comment")
+HexStatus hex_engine_user_ctx_add_comment(
+    uint64_t addr,
+    const char* comment,
+    uint32_t comment_len) {
+  return hex::decompiler::get_user_decompile_context().add_comment(
+      addr, comment, comment_len);
+}
+
+}  // extern "C"

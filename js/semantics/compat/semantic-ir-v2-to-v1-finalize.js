@@ -344,6 +344,20 @@ function foldInstruction(inst) {
   if (!dst) return null;
   const args = (inst.args || []).map((arg) => arg?.value?.const ?? null);
   const bits = Math.max(1, Number(dst.bits || 64));
+  if (inst.op === V1_OP.LOAD && Object.hasOwn(inst, 'memoryForwarding')) {
+    const forwarding = inst.memoryForwarding;
+    if (isCanonicalExactMemoryForwarding(forwarding, canonicalMemoryForwardingContext(forwarding, {
+      ...inst.memoryForwardingContext,
+      consumerId: CANONICAL_MEMORY_FORWARDING_CONSUMER,
+      purpose: CANONICAL_MEMORY_FORWARDING_PURPOSE,
+    })) && forwarding.value != null) {
+      return uint(forwarding.value, bits);
+    }
+    // The legacy reachingStore field is structural compatibility metadata, not
+    // an independent MemorySSA proof.  Once canonical forwarding ran, any
+    // non-exact result must remain unknown all the way to the public value.
+    return null;
+  }
   if (bits > 64) return null;
   if (inst.op === V1_OP.CONST) {
     const raw = inst.extra?.value;
@@ -418,20 +432,6 @@ function foldInstruction(inst) {
       if (inst.extra?.signed === true) return uint(BigInt.asIntN(width, field), bits);
       return uint(field, bits);
     }
-  }
-  if (inst.op === V1_OP.LOAD && Object.hasOwn(inst, 'memoryForwarding')) {
-    const forwarding = inst.memoryForwarding;
-    if (isCanonicalExactMemoryForwarding(forwarding, canonicalMemoryForwardingContext(forwarding, {
-      ...inst.memoryForwardingContext,
-      consumerId: CANONICAL_MEMORY_FORWARDING_CONSUMER,
-      purpose: CANONICAL_MEMORY_FORWARDING_PURPOSE,
-    })) && forwarding.value != null) {
-      return uint(forwarding.value, bits);
-    }
-    // The legacy reachingStore field is structural compatibility metadata, not
-    // an independent MemorySSA proof.  Once canonical forwarding ran, any
-    // non-exact result must remain unknown all the way to the public value.
-    return null;
   }
   return null;
 }

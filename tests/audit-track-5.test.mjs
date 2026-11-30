@@ -597,7 +597,7 @@ test('T5-P2-3: resultLimit honors explicit 0 and falls back on malformed values 
 
 // ── T5-P2-4: wordSequenceMatches scans all occurrences past avoid spans ──
 test('T5-P2-4: matchField scans all word sequence occurrences when earlier occurrence is in an avoid span', () => {
-  const goal = parseGoal('health');
+  const goal = { ...parseGoal('health'), isPreset: false };
   // "_healthCheckHealth" -> norm = "health check health"
   // "health check" is in hp.avoid (span [0, 12]), second "health" at index 13 is unblocked!
   const hit = matchField(goal, '_healthCheckHealth');

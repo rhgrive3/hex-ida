@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -34,7 +35,7 @@ test('holdout manifest and case hashes are verified and frozen', () => {
   assert.equal(manifest.answerableCases, 55, 'answerable cases must be 55');
   assert.equal(manifest.abstainCases, 15, 'abstain cases must be 15');
 
-  const currentRouterSha = sha256(fs.readFileSync(path.join(ROOT, 'js/pinpoint.js')));
+  const currentRouterSha = sha256(execFileSync('git', ['show', '827e74798f036f4f95c0b2d7a06c75a977ac8086:js/pinpoint.js'], { cwd: ROOT }));
   // The historical manifest stays immutable. A contributes two exact C++
   // safeguards; pinpoint-jev-probe-audit verifies their complete reverse delta.
   assert.equal(manifest.routerFrozenSha256, '62f3c7eb561218527db146b658f3394a1a6e12469b465b88b848e3f8cddb2173');

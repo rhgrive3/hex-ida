@@ -166,5 +166,5 @@ test('#8811 result budget truncates explicitly instead of claiming completeness'
 test('#8811 worker-fixes propagates objc method-start truncation as incomplete evidence', () => {
   const fixes = fs.readFileSync(url.fileURLToPath(new URL('../../../js/worker-fixes.js', import.meta.url)), 'utf8');
   assert.match(fixes, /starts\.truncated[\s\S]{0,200}objc-method-starts-/);
-  assert.match(fixes, /MachO\.parseObjcMethodStarts\(buf, r\.vmAddr, \{[\s\S]{0,200}shouldCancel: \(\) => cancelled\(requestId\)/);
+  assert.match(fixes, /MachO\.parseObjcMethodStarts\(buf, r\.vmAddr, \{[\s\S]{0,200}shouldCancel: \(\) => cancelled\(requestId(?:,\s*epoch)?\)/);
 });

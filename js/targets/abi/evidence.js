@@ -109,7 +109,7 @@ export function canonicalAbiEvidence(raw) {
   // Darwin arm64 is a platform/profile ABI, not an architecture synonym.
   // A copied identity with only `arm64` must never authorize Apple aggregate
   // placement or hidden sret publication.
-  if (raw.abiId === 'darwin-arm64'
+  if ((raw.abiId === 'darwin-arm64' || raw.abiId === 'darwin-swift-arm64')
     && (typeof identity.platform !== 'string' || !identity.platform.trim()
       || typeof profile.platform !== 'string' || !profile.platform.trim()
       || !sameScalar(identity.platform, profile.platform)
@@ -132,7 +132,7 @@ export function canonicalAbiEvidence(raw) {
   // identities (Darwin arm64e uses the arm64 ABI). Only the canonical registry
   // may authorize that mapping; preserve both identities and every mirror.
   if (!sameScalar(identity.architectureId, profile.architectureId)) {
-    const registered = findABIPlugin({ architecture:profile.architecture, platform:profile.platform });
+    const registered = findABIPlugin({ id:raw.abiId, architecture:profile.architecture, platform:profile.platform });
     if (!registered?.supported || registered.id !== raw.abiId
       || registered.architectureId !== identity.architectureId
       || registered.semanticVersion !== raw.abiSemanticVersion

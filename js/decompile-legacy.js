@@ -3482,6 +3482,9 @@ function memoryStatement(insn, ctx, mk, base) {
   const place = accessMem ? memText(accessMem, ctx, placeInsn, 0n, baseOverride) : '*(uint64 *)(uintptr_t)0 /* unknown */';
   const place2 = pair && accessMem ? memText(accessMem, ctx, placeInsn, BigInt(elemSize), baseOverride) : null;
 
+  /* 排他ペア命令 (ldxp/ldaxp/stxp/stlxp) は2レジスタ排他アクセスであり汎用ロード/ストアへ落とせないため fail-closed */
+  if (/^(?:ldxp|ldaxp|stxp|stlxp)$/.test(base)) return null;
+
   /* 排他アクセス（スレッドどうしがぶつからないようにする読み書き） */
   if (/^(ldxr|ldaxr|ldxrb|ldaxrb|ldxrh|ldaxrh)/.test(base)) {
     const d = insn.ops[0] ? nameForDef(ctx, insn.row, regOf(insn.ops[0])) : 'unknown_val';

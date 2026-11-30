@@ -191,7 +191,7 @@ export function installDyldRuntimeNavigation(app) {
       alertDialog(pick('実行時アドレスを開けません', 'Could not open runtime address'), String(error?.message || error));
     } finally {
       if (activeController === controller) activeController = null;
-      if (!disposed) {
+      if (!disposed && !activeController) {
         button.disabled = false;
         updateLabels();
       }

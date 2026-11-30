@@ -146,7 +146,7 @@ inline bool is_signed_imm_load(uint32_t w) {
 inline bool is_arm64_call(uint32_t w) {
   if ((w & 0xFC000000u) == 0x94000000u) return true;  // BL
   if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) return true;  // BLR
-  if ((w & 0xFEFFF800u) == 0xD63F0800u) return true;  // BLRAA/BLRAB
+  if ((w & 0xFFFFF81Fu) == 0xD63F081Fu || (w & 0xFFFFF800u) == 0xD73F0800u) return true;  // BLRAAZ/BLRABZ/BLRAA/BLRAB
   return false;
 }
 

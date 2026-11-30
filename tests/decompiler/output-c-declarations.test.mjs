@@ -6,6 +6,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { closeFunctionOutput, fixedWidthPreludeLines } from '../../js/decompiler/c-output-closure.js';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
+import {
+  STANDARD_C_POSIX_DECLARED,
+  WASM_GENERAL_LIBC_SPECS,
+  initHexEngineWasmAsync,
+  postprocessWasmGeneralC,
+} from '../../js/core/hex-engine-bridge.js';
+import { knownCallPrototype, knownCallSignature } from '../../js/decompiler/call-prototypes.js';
 
 function linesOf(text, declared = []) {
   return String(text).split('\n').map((textLine, index) => {
@@ -190,4 +197,539 @@ test('translation unit keeps unresolved entries and adds syntax-only fallbacks',
   assert.ok(unit.fallbackDeclarations.some((line) => line.startsWith('extern uint8_t global_5000[];')));
   assert.ok(unit.fallbackDeclarations.some((line) => line.startsWith('uint64_t mystery();')));
   assert.equal(unit.completeness, 'partial');
+});
+
+test('STANDARD_C_POSIX_DECLARED covers <complex.h>, <netdb.h>, <arpa/inet.h>, <sys/socket.h>, and <unistd.h>', () => {
+  const required = [
+    // <complex.h>
+    'cabs', 'cabsf', 'cabsl', 'carg', 'cargf', 'cargl',
+    'creal', 'crealf', 'creall', 'cimag', 'cimagf', 'cimagl',
+    'conj', 'conjf', 'conjl', 'cproj', 'cprojf', 'cprojl',
+    'csqrt', 'cexp', 'clog', 'cpow', 'csin', 'ccos', 'ctan',
+    // <netdb.h>
+    'gethostbyname', 'gethostbyaddr', 'getaddrinfo', 'freeaddrinfo',
+    'gai_strerror', 'getservbyname', 'getprotobyname',
+    // <arpa/inet.h>
+    'inet_addr', 'inet_ntoa', 'inet_pton', 'inet_ntop',
+    'htons', 'htonl', 'ntohs', 'ntohl',
+    // <sys/socket.h>
+    'socket', 'bind', 'listen', 'accept', 'connect',
+    'send', 'recv', 'sendto', 'recvfrom', 'setsockopt', 'getsockopt', 'shutdown',
+    // <unistd.h>
+    'close', 'read', 'write', 'lseek', 'access', 'unlink', 'isatty', 'getopt',
+    'usleep', 'sleep', 'getpid', 'fork', 'execvp', 'pipe', 'dup', 'dup2',
+  ];
+  for (const name of required) {
+    assert.equal(STANDARD_C_POSIX_DECLARED.has(name), true, `STANDARD_C_POSIX_DECLARED missing ${name}`);
+  }
+});
+
+test('postprocessWasmGeneralC resolves cabs via <complex.h> without conflicting extern declaration', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'double func0(double a1, double a2)',
+    '{',
+    '    double d0 = a1;',
+    '    double d1 = a2;',
+    '    x0 = sub_1000(/* arguments unknown */);',
+    '    return d0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x400n,
+    symbolFor: (addr) => (addr === 0x1000n ? 'cabs' : null),
+  });
+  assert.match(out.text, /#include <complex\.h>/);
+  assert.match(out.text, /d0 = cabs\(d0 \+ d1 \* _Complex_I\);/);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+cabs\s*\(/);
+  const checked = clangSyntaxOkHost(out.text);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('postprocessWasmGeneralC omits conflicting extern for POSIX gethostbyname and handles void freeaddrinfo', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_2000 (__HEX_ANY_ARGS);',
+    'uint64 sub_2010 (__HEX_ANY_ARGS);',
+    'uint64 lookup_host(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    x0 = sub_2000(/* arguments unknown */);',
+    '    x0 = sub_2010(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x400n,
+    symbolFor: (addr) => (addr === 0x2000n ? 'gethostbyname' : addr === 0x2010n ? 'freeaddrinfo' : null),
+  });
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+gethostbyname\s*\(/);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+freeaddrinfo\s*\(/);
+  assert.doesNotMatch(out.text, /x0\s*=\s*freeaddrinfo\s*\(/);
+  const withNetdb = `#include <netdb.h>\n${out.text}`;
+  const checked = clangSyntaxOkHost(withNetdb);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('WASM_GENERAL_LIBC_SPECS has accurate arg registers and return kinds for core C/math libc functions', () => {
+  const expected = {
+    pow: { ret: 'd0', regs: ['d0', 'd1'] },
+    qsort: { ret: 'void', regs: ['x0', 'x1', 'x2', 'x3'] },
+    malloc: { ret: 'x0', regs: ['x0'] },
+    calloc: { ret: 'x0', regs: ['x0', 'x1'] },
+    realloc: { ret: 'x0', regs: ['x0', 'x1'] },
+    free: { ret: 'void', regs: ['x0'] },
+    memset: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    memcpy: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    memmove: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    strlen: { ret: 'x0', regs: ['x0'] },
+    strcmp: { ret: 'x0', regs: ['x0', 'x1'] },
+    strncmp: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    strcpy: { ret: 'x0', regs: ['x0', 'x1'] },
+    strncpy: { ret: 'x0', regs: ['x0', 'x1', 'x2'] },
+    strchr: { ret: 'x0', regs: ['x0', 'x1'] },
+    strstr: { ret: 'x0', regs: ['x0', 'x1'] },
+    sqrt: { ret: 'd0', regs: ['d0'] },
+    sin: { ret: 'd0', regs: ['d0'] },
+    cos: { ret: 'd0', regs: ['d0'] },
+    tan: { ret: 'd0', regs: ['d0'] },
+    log: { ret: 'd0', regs: ['d0'] },
+    log2: { ret: 'd0', regs: ['d0'] },
+    log10: { ret: 'd0', regs: ['d0'] },
+    exp: { ret: 'd0', regs: ['d0'] },
+    atan2: { ret: 'd0', regs: ['d0', 'd1'] },
+    floor: { ret: 'd0', regs: ['d0'] },
+    ceil: { ret: 'd0', regs: ['d0'] },
+    round: { ret: 'd0', regs: ['d0'] },
+    fabs: { ret: 'd0', regs: ['d0'] },
+    fmod: { ret: 'd0', regs: ['d0', 'd1'] },
+    lround: { ret: 'x0', regs: ['d0', 'x0'] },
+    llround: { ret: 'x0', regs: ['d0', 'x0'] },
+  };
+  for (const [name, exp] of Object.entries(expected)) {
+    const spec = WASM_GENERAL_LIBC_SPECS[name];
+    assert.ok(spec, `WASM_GENERAL_LIBC_SPECS missing ${name}`);
+    assert.equal(spec.ret, exp.ret, `${name} ret mismatch`);
+    assert.deepEqual(spec.regs, exp.regs, `${name} regs mismatch`);
+  }
+});
+
+test('postprocessWasmGeneralC rewrites void-caller tail-calls to non-void libc callees cleanly', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_3000 (__HEX_ANY_ARGS);',
+    'void clear_buf(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = 0;',
+    '    uint64 x2 = a2;',
+    '    return sub_3000(/* arguments unknown */);',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x400n,
+    symbolFor: (addr) => (addr === 0x3000n ? 'memset' : null),
+  });
+  assert.doesNotMatch(out.text, /return\s+\(uint64\)\(uintptr_t\)memset\(/);
+  assert.match(out.text, /memset\(\(void \*\)\(uintptr_t\)x0, \(int\)x1, \(size_t\)x2\); return;/);
+  const checked = clangSyntaxOkHost(out.text);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
+
+test('call-prototypes recognizes <complex.h> and POSIX <netdb.h>/<arpa/inet.h>/<sys/socket.h>/<unistd.h>', () => {
+  assert.equal(knownCallPrototype('cabs')?.arity, 1);
+  assert.equal(knownCallPrototype('cpow')?.arity, 2);
+  assert.equal(knownCallPrototype('conj')?.arity, 1);
+  assert.equal(knownCallPrototype('gethostbyname')?.arity, 1);
+  assert.equal(knownCallSignature('gethostbyname')?.retType, 'ptr');
+  assert.equal(knownCallSignature('freeaddrinfo')?.retType, 'void');
+  assert.equal(knownCallPrototype('inet_pton')?.arity, 3);
+  assert.equal(knownCallPrototype('sendto')?.arity, 6);
+  assert.equal(knownCallPrototype('dup2')?.arity, 2);
+  assert.equal(knownCallPrototype('getpid')?.arity, 0);
+});
+
+function makeMinimalArm64Elf64(textAddr, insnWords) {
+  const shstr = new TextEncoder().encode('\0.text\0.shstrtab\0');
+  const textOffset = 0x100;
+  const textSize = insnWords.length * 4;
+  const shstrOffset = textOffset + ((textSize + 15) & ~15);
+  const shoff = shstrOffset + ((shstr.length + 15) & ~15);
+  const totalSize = shoff + 3 * 64;
+  const buf = new Uint8Array(totalSize);
+  const dv = new DataView(buf.buffer);
+  // ELF64 little-endian AArch64 header
+  buf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  dv.setUint16(16, 2, true); // ET_EXEC
+  dv.setUint16(18, 183, true); // EM_AARCH64
+  dv.setUint32(20, 1, true);
+  dv.setBigUint64(40, BigInt(shoff), true);
+  dv.setUint16(52, 64, true);
+  dv.setUint16(58, 64, true);
+  dv.setUint16(60, 3, true);
+  dv.setUint16(62, 2, true);
+  for (let i = 0; i < insnWords.length; i += 1) {
+    dv.setUint32(textOffset + i * 4, insnWords[i] >>> 0, true);
+  }
+  buf.set(shstr, shstrOffset);
+  // Section 1: .text
+  const s1 = shoff + 64;
+  dv.setUint32(s1, 1, true);
+  dv.setUint32(s1 + 4, 1, true); // SHT_PROGBITS
+  dv.setBigUint64(s1 + 8, 6n, true); // SHF_ALLOC | SHF_EXECINSTR
+  dv.setBigUint64(s1 + 16, textAddr, true);
+  dv.setBigUint64(s1 + 24, BigInt(textOffset), true);
+  dv.setBigUint64(s1 + 32, BigInt(textSize), true);
+  // Section 2: .shstrtab
+  const s2 = shoff + 128;
+  dv.setUint32(s2, 7, true);
+  dv.setUint32(s2 + 4, 3, true); // SHT_STRTAB
+  dv.setBigUint64(s2 + 24, BigInt(shstrOffset), true);
+  dv.setBigUint64(s2 + 32, BigInt(shstr.length), true);
+  return buf;
+}
+
+test('postprocessWasmGeneralC does not spuriously widen outer params when local x2 is set before calling 3-arg helper', async () => {
+  await initHexEngineWasmAsync();
+  // Helper at 0x1000: add x0, x0, x1; add x0, x0, x2; ret
+  const elf = makeMinimalArm64Elf64(0x1000n, [0x8b010000, 0x8b020000, 0xd65f03c0]);
+
+  const localSetupRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'int func0(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    uint64 x2 = 0;',
+    '    x2 = 7;',
+    '    x0 = sub_1000(/* arguments unknown */);',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+  const localOut = postprocessWasmGeneralC(localSetupRaw, { baseAddr: 0x2000n, fileBytes: elf });
+  assert.match(localOut.text, /^int func0\(uint64 a1, uint64 a2\)$/m);
+  assert.doesNotMatch(localOut.text, /int func0\(uint64 a1, uint64 a2, uint64 a3\)/);
+
+  const tailForwardRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_1000 (__HEX_ANY_ARGS);',
+    'int func_fwd(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    uint64 x2 = 0;',
+    '    return sub_1000(/* arguments unknown */);',
+    '}',
+  ].join('\n');
+  const fwdOut = postprocessWasmGeneralC(tailForwardRaw, { baseAddr: 0x2000n, fileBytes: elf });
+  assert.match(fwdOut.text, /^int func_fwd\(uint64 a1, uint64 a2, uint64 a3\)$/m);
+  assert.match(fwdOut.text, /uint64 x2 = a3;/);
+});
+
+test('postprocessWasmGeneralC emits read-only NUL-terminated ASCII strings as C string literals and keeps writable/binary globals as byte arrays', () => {
+  const roBytes = new TextEncoder().encode('Found a match!\0Line 1\n"quoted"\0\0\x01\x02\x03\0');
+  const dataBytes = new TextEncoder().encode('Mutable\0');
+  const sections = [
+    { name: '.rodata', address: 0x2000n, size: BigInt(roBytes.length), offset: 0, writable: false },
+    { name: '.data', address: 0x3000n, size: BigInt(dataBytes.length), offset: roBytes.length, writable: true },
+  ];
+  const fileBytes = new Uint8Array(roBytes.length + dataBytes.length);
+  fileBytes.set(roBytes, 0);
+  fileBytes.set(dataBytes, roBytes.length);
+
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_2000_buf[512] = {0};',
+    '#define global_2000 (__hex_global_2000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_200F_buf[512] = {0};',
+    '#define global_200F (__hex_global_200F_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_201F_buf[512] = {0};',
+    '#define global_201F (__hex_global_201F_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_3000_buf[512] = {0};',
+    '#define global_3000 (__hex_global_3000_buf[0])',
+    'uint64 func0(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    if (x0 == 1) { x0 = (uintptr_t)(&global_2000); return x0; }',
+    '    if (x0 == 2) { x0 = (uintptr_t)(&global_200F); return x0; }',
+    '    if (x0 == 3) { x0 = (uintptr_t)(&global_201F); return x0; }',
+    '    x0 = (uintptr_t)(&global_3000);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+
+  const res = postprocessWasmGeneralC(raw, { fileBytes, sections });
+  assert.match(res.text, /#define global_2000 \("Found a match!"\[0\]\)/);
+  assert.match(res.text, /#define global_200F \("Line 1\\n\\"quoted\\""\[0\]\)/);
+  assert.doesNotMatch(res.text, /__hex_global_2000_buf/);
+  assert.doesNotMatch(res.text, /__hex_global_200F_buf/);
+  // Leading NUL (len === 0) and writable .data must stay byte arrays
+  assert.match(res.text, /static _Alignas\(16\) uint8_t __hex_global_201F_buf\[/);
+  assert.match(res.text, /static _Alignas\(16\) uint8_t __hex_global_3000_buf\[/);
+  assert.doesNotMatch(res.text, /#define global_3000 \("Mutable"\[0\]\)/);
+
+  const check = clangSyntaxOkHost(res.text);
+  assert.equal(check.ok, true, `host syntax check failed: ${errorTail(check.stderr)}`);
+
+  // A .rodata global that is written to or dereferenced as uint32_t must stay a byte array
+  const writtenRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'static _Alignas(16) uint64 __hex_global_2000_buf[512] = {0};',
+    '#define global_2000 (__hex_global_2000_buf[0])',
+    'uint64 func_w(void)',
+    '{',
+    '    uint64 x0 = 0;',
+    '    *(uint32_t *)(uintptr_t)&global_2000 = 1;',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const writtenRes = postprocessWasmGeneralC(writtenRaw, { fileBytes, sections });
+  assert.match(writtenRes.text, /static _Alignas\(16\) uint8_t __hex_global_2000_buf\[/);
+  assert.doesNotMatch(writtenRes.text, /#define global_2000 \("Found a match!"\[0\]\)/);
+});
+
+test('postprocessWasmGeneralC propagates double return type when a ret:d0 libc call is the sole return producer', () => {
+  const symbolFor = (addr) => {
+    if (addr === 0x650n) return 'pow@plt';
+    if (addr === 0x660n) return 'sqrt@plt';
+    if (addr === 0x670n) return 'floor@plt';
+    return null;
+  };
+
+  // Case 1: x0 is never assigned; pow(d0, d1) produces d0, outer return type must become double with `return d0;`
+  const powRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_650 (__HEX_ANY_ARGS);',
+    'uint64 func0(double fa1)',
+    '{',
+    '    double local_sp_28 = 0.0;',
+    '    uint64 x0 = 0;',
+    '    double d0 = fa1;',
+    '    double d1 = 0.5;',
+    '    x0 = sub_650(/* arguments unknown */);',
+    '    local_sp_28 = d0;',
+    '    d0 = local_sp_28;',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const powOut = postprocessWasmGeneralC(powRaw, { symbolFor });
+  assert.match(powOut.text, /^double func0\(double fa1\)$/m);
+  assert.match(powOut.text, /d0 = pow\(d0, d1\);/);
+  assert.match(powOut.text, /\breturn d0;/);
+  assert.doesNotMatch(powOut.text, /\breturn x0;/);
+  const powCheck = clangSyntaxOkHost(powOut.text);
+  assert.equal(powCheck.ok, true, `pow syntax check failed: ${errorTail(powCheck.stderr)}`);
+
+  // Case 2: x0 is used earlier for address calc, then d0 = sqrt(d0) directly precedes return x0 without modifying x0
+  const sqrtRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'uint64 sub_660 (__HEX_ANY_ARGS);',
+    'uint64 func1(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    double d0 = 0.0;',
+    '    x0 = x0 + 8;',
+    '    d0 = *(double *)(uintptr_t)x0;',
+    '    x0 = sub_660(/* arguments unknown */);',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const sqrtOut = postprocessWasmGeneralC(sqrtRaw, { symbolFor });
+  assert.match(sqrtOut.text, /^double func1\(uint64 a1\)$/m);
+  assert.match(sqrtOut.text, /d0 = sqrt\(d0\);/);
+  assert.match(sqrtOut.text, /\breturn d0;/);
+
+  // Case 3 (negative): x0 IS explicitly assigned after floor(d0) -> must keep int return type and return (int32_t)x0
+  const floorIntRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __INT32_TYPE__ int32_t;',
+    'typedef __INT64_TYPE__ int64_t;',
+    'uint64 sub_670 (__HEX_ANY_ARGS);',
+    'int func2(double fa1)',
+    '{',
+    '    uint64 x0 = 0;',
+    '    double d0 = fa1;',
+    '    x0 = sub_670(/* arguments unknown */);',
+    '    x0 = (uint64)(int64_t)d0;',
+    '    return (int32_t)x0;',
+    '}',
+  ].join('\n');
+  const floorOut = postprocessWasmGeneralC(floorIntRaw, { symbolFor });
+  assert.match(floorOut.text, /^int func2\(double fa1\)$/m);
+  assert.match(floorOut.text, /return \(int32_t\)x0;/);
+  assert.doesNotMatch(floorOut.text, /^double func2/m);
+});
+
+test('postprocessWasmGeneralC does not promote to double when ret:d0 result is consumed by int cast, comparison, or sibling x0 restore', () => {
+  const symbolFor = (addr) => {
+    if (addr === 0x660n) return 'sqrt@plt';
+    if (addr === 0x680n) return 'sin@plt';
+    if (addr === 0x690n) return 'cos@plt';
+    return null;
+  };
+
+  // Case 1: sqrt(d0) only computes loop bound `(uint32_t)(int64_t)d0` while x0 holds integer result
+  const loopBoundRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'typedef __INT32_TYPE__ int32_t;',
+    'typedef __INT64_TYPE__ int64_t;',
+    'uint64 sub_660 (__HEX_ANY_ARGS);',
+    'int func_loop(uint64 a1)',
+    '{',
+    '    uint32_t local_sp_3c = 0;',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = 0;',
+    '    uint64 x19 = 2;',
+    '    double d0 = 0.0;',
+    '    double d8 = (double)(int32_t)x0;',
+    '    x0 = 0;',
+    '    while (1) {',
+    '        if (d8 < 0.0) {',
+    '            d0 = d8;',
+    '            local_sp_3c = (uint32_t)x0;',
+    '            x0 = sub_660(/* arguments unknown */);',
+    '            x0 = local_sp_3c;',
+    '        } else {',
+    '            d0 = sqrt(d8);',
+    '        }',
+    '        x1 = (uint32_t)(int64_t)d0;',
+    '        if ((int32_t)x1 < (int32_t)x19) { return (int32_t)x0; }',
+    '        x19 = (uint32_t)(x19 + 1);',
+    '        x0 = 1;',
+    '    }',
+    '}',
+  ].join('\n');
+  const loopOut = postprocessWasmGeneralC(loopBoundRaw, { symbolFor });
+  assert.match(loopOut.text, /^int func_loop\(uint64 a1\)$/m);
+  assert.match(loopOut.text, /return \(int32_t\)x0;/);
+  assert.doesNotMatch(loopOut.text, /^double func_loop/m);
+  assert.doesNotMatch(loopOut.text, /\breturn d0;/);
+  const loopCheck = clangSyntaxOkHost(loopOut.text);
+  assert.equal(loopCheck.ok, true, `loop syntax check failed: ${errorTail(loopCheck.stderr)}`);
+
+  // Case 2: d0 is consumed by a comparison before returning x0 -> must NOT promote
+  const cmpRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_660 (__HEX_ANY_ARGS);',
+    'uint64 func_cmp(uint64 a1, double fa1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    double d0 = fa1;',
+    '    x0 = sub_660(/* arguments unknown */);',
+    '    if (d0 < 1.0) { return x0; }',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const cmpOut = postprocessWasmGeneralC(cmpRaw, { symbolFor });
+  assert.match(cmpOut.text, /^uint64 func_cmp\(uint64 a1, double fa1\)$/m);
+  assert.doesNotMatch(cmpOut.text, /^double func_cmp/m);
+
+  // Case 3: both if/else branches produce d0 and flow directly to return x0 -> SHOULD promote
+  const branchD0Raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_680 (__HEX_ANY_ARGS);',
+    'uint64 sub_690 (__HEX_ANY_ARGS);',
+    'uint64 func_branch(uint64 a1, double fa1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    double d0 = fa1;',
+    '    if (x0 != 0) {',
+    '        x0 = sub_680(/* arguments unknown */);',
+    '    } else {',
+    '        x0 = sub_690(/* arguments unknown */);',
+    '    }',
+    '    return x0;',
+    '}',
+  ].join('\n');
+  const branchOut = postprocessWasmGeneralC(branchD0Raw, { symbolFor });
+  assert.match(branchOut.text, /^double func_branch\(uint64 a1, double fa1\)$/m);
+  assert.match(branchOut.text, /\breturn d0;/);
+  const branchCheck = clangSyntaxOkHost(branchOut.text);
+  assert.equal(branchCheck.ok, true, `branch syntax check failed: ${errorTail(branchCheck.stderr)}`);
+});
+
+test('postprocessWasmGeneralC clusters nearby writable .bss/.data globals into a single contiguous backing buffer', () => {
+  // Case 1: nearby .bss globals (declared in reverse order) share one contiguous buffer with exact byte delta
+  const bssSections = [
+    { name: '.bss', address: 0x20098n, size: 0x15e8n, nobits: true, writable: true },
+  ];
+  const bssRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_200D4_buf[512] = {0};',
+    '#define global_200D4 (__hex_global_200D4_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_200A0_buf[512] = {0};',
+    '#define global_200A0 (__hex_global_200A0_buf[0])',
+    'uint64 func_bss(void)',
+    '{',
+    '    uintptr_t p0 = (uintptr_t)&global_200A0;',
+    '    uintptr_t p1 = (uintptr_t)&global_200D4;',
+    '    return (uint64)(p1 - p0);',
+    '}',
+  ].join('\n');
+  const bssOut = postprocessWasmGeneralC(bssRaw, { sections: bssSections });
+  assert.match(bssOut.text, /static _Alignas\(16\) uint64 __hex_global_200A0_buf\[2048\] = \{0\};/);
+  assert.match(bssOut.text, /#define global_200A0 \(__hex_global_200A0_buf\[0\]\)/);
+  assert.match(bssOut.text, /#define global_200D4 \(\*\(uint64 \*\)\(\(uint8_t \*\)__hex_global_200A0_buf \+ 52\)\)/);
+  assert.doesNotMatch(bssOut.text, /__hex_global_200D4_buf/);
+  assert.match(bssOut.text, /typedef __UINT8_TYPE__ uint8_t;/);
+  const bssCheck = clangSyntaxOkHost(bssOut.text);
+  assert.equal(bssCheck.ok, true, `bss cluster syntax check failed: ${errorTail(bssCheck.stderr)}`);
+
+  // Case 2: nearby initialized .data globals preserve exact initial bytes while .rodata strings and distant .bss stay separate
+  const roBytes = new TextEncoder().encode('Hello\0');
+  const dataBytes = new Uint8Array(64);
+  dataBytes.set(new TextEncoder().encode('Hi\0'), 0);
+  dataBytes[32] = 0x2a;
+  const fileBytes = new Uint8Array(roBytes.length + dataBytes.length);
+  fileBytes.set(roBytes, 0);
+  fileBytes.set(dataBytes, roBytes.length);
+  const mixedSections = [
+    { name: '.rodata', address: 0x2000n, size: BigInt(roBytes.length), offset: 0, writable: false },
+    { name: '.data', address: 0x3000n, size: BigInt(dataBytes.length), offset: roBytes.length, writable: true },
+    { name: '.bss', address: 0x20000n, size: 0x30000n, nobits: true, writable: true },
+  ];
+  const mixedRaw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef __UINTPTR_TYPE__ uintptr_t;',
+    'static _Alignas(16) uint64 __hex_global_2000_buf[512] = {0};',
+    '#define global_2000 (__hex_global_2000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_3000_buf[512] = {0};',
+    '#define global_3000 (__hex_global_3000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_3020_buf[512] = {0};',
+    '#define global_3020 (__hex_global_3020_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_20000_buf[512] = {0};',
+    '#define global_20000 (__hex_global_20000_buf[0])',
+    'static _Alignas(16) uint64 __hex_global_40000_buf[512] = {0};',
+    '#define global_40000 (__hex_global_40000_buf[0])',
+    'uint64 func_mixed(void)',
+    '{',
+    '    uintptr_t a = (uintptr_t)&global_2000;',
+    '    uintptr_t b = (uintptr_t)&global_3000;',
+    '    uintptr_t c = (uintptr_t)&global_3020;',
+    '    uintptr_t d = (uintptr_t)&global_20000;',
+    '    uintptr_t e = (uintptr_t)&global_40000;',
+    '    return (uint64)(a + b + c + d + e);',
+    '}',
+  ].join('\n');
+  const mixedOut = postprocessWasmGeneralC(mixedRaw, { fileBytes, sections: mixedSections });
+  // .rodata string remains a C string literal
+  assert.match(mixedOut.text, /#define global_2000 \("Hello"\[0\]\)/);
+  // .data globals 0x3000 and 0x3020 clustered with exact initial bytes (0x48='H', 0x69='i', ..., 0x2A at offset 32)
+  assert.match(mixedOut.text, /static _Alignas\(16\) uint8_t __hex_global_3000_buf\[16384\] = \{ 0x48, 0x69, (?:0x00, ){30}0x2a \};/);
+  assert.match(mixedOut.text, /#define global_3000 \(__hex_global_3000_buf\[0\]\)/);
+  assert.match(mixedOut.text, /#define global_3020 \(\*\(uint64 \*\)\(\(uint8_t \*\)__hex_global_3000_buf \+ 32\)\)/);
+  assert.doesNotMatch(mixedOut.text, /__hex_global_3020_buf/);
+  // Far-apart .bss globals (> 65536 bytes apart) stay separate
+  assert.match(mixedOut.text, /__hex_global_20000_buf/);
+  assert.match(mixedOut.text, /__hex_global_40000_buf/);
+  const mixedCheck = clangSyntaxOkHost(mixedOut.text);
+  assert.equal(mixedCheck.ok, true, `mixed cluster syntax check failed: ${errorTail(mixedCheck.stderr)}`);
 });

@@ -15,7 +15,7 @@ import {
   scanArm64RmwCore,
 } from './arm64-insn-bits.js';
 
-export const SCRATCH_CHUNK_MAX = 1536 * 1024; // 1.5 MiB (4-byte aligned, inside 2.5 MiB WASM scratch arena)
+export const SCRATCH_CHUNK_MAX = 960 * 1024; // 960 KiB (4-byte aligned, inside 1.5 MiB WASM scratch arena with output headroom)
 const OUT_STRUCT_BYTES = 32;
 
 export const BEHAVIOR_CATEGORY = Object.freeze({

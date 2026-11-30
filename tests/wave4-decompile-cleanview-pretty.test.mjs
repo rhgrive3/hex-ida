@@ -89,24 +89,26 @@ test('decompile.js: tryWasmDecompile respects forceLegacyDecompiler, semanticIR=
   const defaultRes = decompile(model, opts);
   assert.equal(withEmptyNotes.wasmAccelerated, defaultRes.wasmAccelerated, 'EMPTY_NOTES must preserve WASM routing');
 
-  // Active NoteStore must fall back to JS
+  // Active NoteStore stays on WASM-first path and applies user renames
   const activeStore = new NoteStore(null);
   activeStore.names.set('65536', 'custom_add');
   const withActiveNotes = decompile(model, { ...opts, notes: activeStore });
-  assert.notEqual(withActiveNotes.wasmAccelerated, true, 'populated NoteStore must fall back to JS');
+  assert.equal(withActiveNotes.wasmAccelerated, true, 'populated NoteStore must stay on WASM-first path');
+  assert.match(withActiveNotes.pseudocode, /\bcustom_add\b/);
 
-  // Custom note provider object must fall back to JS
+  // Custom note provider object stays on WASM-first path and applies renames
   const customProvider = { nameOf: () => 'provider_fn' };
   const withCustomProvider = decompile(model, { ...opts, notes: customProvider });
-  assert.notEqual(withCustomProvider.wasmAccelerated, true, 'custom notes provider must fall back to JS');
+  assert.equal(withCustomProvider.wasmAccelerated, true, 'custom notes provider must stay on WASM-first path');
+  assert.match(withCustomProvider.pseudocode, /\bprovider_fn\b/);
 
-  // objcSyntax === 'c' must fall back to JS
+  // objcSyntax === 'c' stays on WASM-first path
   const withObjcC = decompile(model, { ...opts, objcSyntax: 'c' });
-  assert.notEqual(withObjcC.wasmAccelerated, true, 'objcSyntax:c must fall back to JS');
+  assert.equal(withObjcC.wasmAccelerated, true, 'objcSyntax:c must stay on WASM-first path');
 
-  // shouldAbort function must fall back to JS and honor AbortError
+  // shouldAbort function stays on WASM-first path and honors AbortError
   const withAbort = decompile(model, { ...opts, shouldAbort: () => false });
-  assert.notEqual(withAbort.wasmAccelerated, true, 'shouldAbort must fall back to JS');
+  assert.equal(withAbort.wasmAccelerated, true, 'shouldAbort must stay on WASM-first path');
   assert.throws(
     () => decompile(model, {
       ...opts,

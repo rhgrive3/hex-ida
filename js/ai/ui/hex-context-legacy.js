@@ -21,7 +21,11 @@ const MAX_SELECTION_ROWS = 80;
 function toBigInt(value) {
   if (value == null) return null;
   if (typeof value === 'bigint') return value;
-  try { return BigInt(typeof value === 'string' && /^0x/i.test(value) ? value : String(value)); } catch { return null; }
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || !/^(?:0x[0-9a-f]+|-?[0-9]+)$/i.test(trimmed)) return null;
+  try { return BigInt(trimmed); } catch { return null; }
 }
 
 function nonNegativeOffset(value) {
@@ -101,10 +105,22 @@ function selectionContext(app) {
   const rows = [];
   if (selection.kind === 'range') {
     const range = viewer.selectionRange();
-    const end = Math.min(range.end, range.start + MAX_SELECTION_ROWS - 1);
-    for (let row = range.start; row <= end; row++) {
-      const data = viewer.rowData(row);
-      if (data && data.address != null) rows.push({ address: data.address, mnemonic: data.mnemonic, operands: data.operands });
+    if (!range) return null;
+    if (typeof range.start === 'bigint' || typeof range.end === 'bigint') {
+      const start = typeof range.start === 'bigint' ? range.start : BigInt(range.start);
+      const rangeEnd = typeof range.end === 'bigint' ? range.end : BigInt(range.end);
+      const maxEnd = start + BigInt(MAX_SELECTION_ROWS - 1);
+      const end = rangeEnd < maxEnd ? rangeEnd : maxEnd;
+      for (let row = start; row <= end; row += 1n) {
+        const data = viewer.rowData(row);
+        if (data && data.address != null) rows.push({ address: data.address, mnemonic: data.mnemonic, operands: data.operands });
+      }
+    } else {
+      const end = Math.min(range.end, range.start + MAX_SELECTION_ROWS - 1);
+      for (let row = range.start; row <= end; row++) {
+        const data = viewer.rowData(row);
+        if (data && data.address != null) rows.push({ address: data.address, mnemonic: data.mnemonic, operands: data.operands });
+      }
     }
   } else if (selection.row != null) {
     const data = viewer.rowData(selection.row);

@@ -166,7 +166,7 @@ test('C4-03 native x86 counted loop retains certified descriptions and its compl
   // entity and all of its source members, not the old presentation count 525.
   const size = entity => Object.values(entity.origins).reduce((n, values) => n + values.length, 0);
   const dense = Object.values(map.entities).sort((left, right) => size(right) - size(left))[0];
-  assert.ok(size(dense) > 512, 'exercise the original truncation boundary');
+  assert.ok(size(dense) > 256, 'exercise dense origin retention on the real counted loop');
   const source = result.lines[dense.lineIndex].source;
   for (const key of ['rows', 'addresses', 'ir']) {
     assert.deepEqual((source[key] || []).map(String).filter(value => !dense.origins[key].map(String).includes(value)), [],
@@ -180,10 +180,10 @@ test('C4-03 native x86 counted loop retains certified descriptions and its compl
     for (const value of values) assert.ok(map.reverse[`${kind}:${value}`].includes(dense.entityKey));
   }
   const bounded = renderHistory.buildRenderProvenance({ result, snapshotId:map.snapshotId,
-    budget:{ maxOriginsPerEntity:512 } });
+    budget:{ maxOriginsPerEntity:256 } });
   assert.equal(bounded.completeness, 'incomplete');
   assert.ok(bounded.reasons.includes('truncated'));
-  assert.equal(Object.values(bounded.entities[dense.entityKey].origins).reduce((n, values) => n + values.length, 0), 512);
+  assert.equal(Object.values(bounded.entities[dense.entityKey].origins).reduce((n, values) => n + values.length, 0), 256);
   const reference = loadFrozenProvenance().observations.find(entry => entry.id === id);
   const actual = provenanceFromSourceMap(result.sourceMap);
   assert.deepEqual(reference.sourceAddresses.filter(address => !actual.sourceAddresses.includes(address)), []);

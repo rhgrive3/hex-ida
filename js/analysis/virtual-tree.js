@@ -69,6 +69,7 @@ class LazyFolderMap extends Map {
       - deletedCount;
   }
   _superHas(key) { return super.has(key); }
+  _superSize() { return super.size; }
   _hasAssigned(key) {
     if (super.has(key)) return true;
     if (this._deleted !== null && this._deleted.has(key)) return false;
@@ -78,6 +79,12 @@ class LazyFolderMap extends Map {
         : (this._resolveLazySourceFolderId(key) !== undefined);
     }
     return false;
+  }
+  _getAssigned(key) {
+    const v = super.get(key);
+    if (v !== undefined || super.has(key)) return v;
+    if (this._deleted !== null && this._deleted.has(key)) return undefined;
+    return this._resolveLazySourceFolderId(key);
   }
   has(key) {
     if (super.has(key)) return true;
@@ -224,6 +231,16 @@ const DEFAULT_MAX_NODES = 250000;
 const DEFAULT_MAX_DEPTH = 32;
 const UTILITY_HUB_CALLER_LIMIT = 16;
 const MAX_CALLGRAPH_HOPS = 2;
+const VA_LOCALITY_MAX_GAP_FUNCS = 64;
+const VA_LOCALITY_MAX_SPAN_BYTES = 262144n; // 256 KB
+const VA_LOCALITY_GENERIC_BUCKETS = new Set([
+  ROOT_ID,
+  UNCLASSIFIED_ID,
+  'ObjC',
+  'Roles',
+  'Modules',
+  'Shared',
+]);
 
 const ROLE_ORDER = Object.freeze([
   'Security',
@@ -351,9 +368,8 @@ export function splitCppSegments(name, maxDepth = DEFAULT_MAX_DEPTH) {
   if (!trimmed) return [];
 
   const limit = normalizePositiveInt(maxDepth, DEFAULT_MAX_DEPTH, 1);
-  const hasAngle = trimmed.indexOf('<') >= 0;
-  const hasOp = trimmed.indexOf('operator') >= 0;
-  if (!hasAngle && !hasOp) {
+  if (trimmed.indexOf('<') === -1) {
+    if (trimmed.indexOf('::') === -1) return [trimmed];
     const rawParts = trimmed.split('::');
     const parts = [];
     for (let k = 0; k < rawParts.length; k++) {
@@ -367,6 +383,7 @@ export function splitCppSegments(name, maxDepth = DEFAULT_MAX_DEPTH) {
     }
     return parts;
   }
+  const hasOp = trimmed.indexOf('operator') >= 0;
 
   const segments = [];
   let depth = 0;
@@ -423,6 +440,21 @@ export function splitSwiftSegments(name, maxDepth = DEFAULT_MAX_DEPTH) {
   if (!trimmed) return [];
 
   const limit = normalizePositiveInt(maxDepth, DEFAULT_MAX_DEPTH, 1);
+  if (trimmed.indexOf('<') === -1) {
+    if (trimmed.indexOf('.') === -1) return [trimmed];
+    const rawParts = trimmed.split('.');
+    const parts = [];
+    for (let k = 0; k < rawParts.length; k++) {
+      const seg = rawParts[k].trim();
+      if (seg) parts.push(seg);
+    }
+    if (parts.length > limit) {
+      const head = parts.slice(0, limit - 1);
+      head.push(parts.slice(limit - 1).join('.'));
+      return head;
+    }
+    return parts;
+  }
   const segments = [];
   let depth = 0;
   let start = 0;
@@ -614,7 +646,7 @@ function extractDeterministicSourceModule(text) {
   if (!text.includes('/') && !text.includes('\\')) return null;
   if (!SOURCE_FILE_PATH_EXT_RE.test(text)) return null;
 
-  const rawParts = text.split(/[\/]+/).filter(Boolean);
+  const rawParts = text.split(/[\/\\]+/).filter(Boolean);
   if (rawParts.length < 2) return null;
 
   // Walk from immediate parent directory upward to pick the first non-generic module directory.
@@ -718,6 +750,101 @@ function createUnifiedFolderResolver(cppFolderNodeCache, objcFolderNodeCache, sw
       else node = cppFolderNodeCache.get(cn);
     }
     return node ? node.id : undefined;
+  };
+}
+
+function isSyntheticSharedBucket(node) {
+  if (!node) return false;
+  return node.kind === 'namespace'
+    && (node.label === 'Shared' || node.id === 'Shared' || node.id.endsWith('/Shared'));
+}
+
+function isTier1FolderNode(node) {
+  if (!node) return false;
+  if (
+    node.id === ROOT_ID
+    || node.kind === 'root'
+    || node.kind === 'unclassified'
+    || node.kind === 'helpers'
+    || node.kind === 'role'
+  ) {
+    return false;
+  }
+  return node.source === 'cxx-rtti' || node.source === 'objc' || node.source === 'swift';
+}
+
+function isValidSharedNamespaceNode(node) {
+  if (!node) return false;
+  if (
+    node.id === ROOT_ID
+    || node.kind === 'root'
+    || node.kind === 'unclassified'
+    || node.kind === 'role'
+    || node.kind === 'helpers'
+  ) {
+    return false;
+  }
+  if (VA_LOCALITY_GENERIC_BUCKETS.has(node.id)) return false;
+  if (isSyntheticSharedBucket(node)) return false;
+  return true;
+}
+
+function resolveVaLocalityTarget(nodes, folderIdL, folderIdR) {
+  const nodeL = nodes.get(folderIdL);
+  const nodeR = nodes.get(folderIdR);
+  if (!isTier1FolderNode(nodeL) || !isTier1FolderNode(nodeR)) return null;
+
+  // Case A: Exact folder match (same non-root Tier-1 folder)
+  if (folderIdL === folderIdR) {
+    if (VA_LOCALITY_GENERIC_BUCKETS.has(folderIdL)) return null;
+    if (isSyntheticSharedBucket(nodeL)) {
+      let parent = nodeL.parentId ? nodes.get(nodeL.parentId) : null;
+      while (parent && parent.id !== ROOT_ID) {
+        if (isValidSharedNamespaceNode(parent)) {
+          return { folderId: parent.id, reason: 'va-locality-ns' };
+        }
+        parent = parent.parentId ? nodes.get(parent.parentId) : null;
+      }
+      return null;
+    }
+    return {
+      folderId: folderIdL,
+      reason: nodeL.kind === 'class' ? 'va-locality-class' : 'va-locality-ns',
+    };
+  }
+
+  // Case B: Shared Namespace/Parent Sandwich (deepest shared non-root ancestor, excluding generic/Shared buckets)
+  const ancestorsL = new Set();
+  let cur = nodeL;
+  while (cur && cur.id !== ROOT_ID) {
+    ancestorsL.add(cur.id);
+    cur = cur.parentId ? nodes.get(cur.parentId) : null;
+  }
+
+  cur = nodeR;
+  while (cur && cur.id !== ROOT_ID) {
+    if (ancestorsL.has(cur.id)) {
+      if (isValidSharedNamespaceNode(cur)) {
+        return { folderId: cur.id, reason: 'va-locality-ns' };
+      }
+      if (!isSyntheticSharedBucket(cur)) return null;
+    }
+    cur = cur.parentId ? nodes.get(cur.parentId) : null;
+  }
+
+  return null;
+}
+
+function createGetFunctionSource(nodes, functionToFolderId, vaLocalityByAddr) {
+  return function getFunctionSource(va) {
+    const addr = typeof va === 'bigint' ? (va >= 0n ? va : null) : toBigIntOrNull(va);
+    if (addr == null) return null;
+    const vaLoc = vaLocalityByAddr.get(addr);
+    if (vaLoc !== undefined) return vaLoc;
+    const folderId = functionToFolderId.get(addr);
+    if (!folderId) return null;
+    const node = nodes.get(folderId);
+    return node ? node.source : null;
   };
 }
 
@@ -858,6 +985,7 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
  *   rootId: string,
  *   nodes: Map<string, object>,
  *   functionToFolderId: Map<bigint, string>,
+ *   vaLocalityByAddr: Map<bigint, 'va-locality-class' | 'va-locality-ns'>,
  *   completeness: 'complete' | 'partial',
  *   truncated: boolean,
  *   stats: {
@@ -867,12 +995,246 @@ function createSearch(nodes, functionToFolderId, symbols, explicitFnNames, metho
  *     tier2Count: number,
  *     tier3Count: number,
  *     tier4Count: number,
+ *     vaLocalityCount: number,
+ *     vaLocalityClassCount: number,
+ *     vaLocalityNamespaceCount: number,
  *     elapsedMs: number,
  *   },
  *   getChildren: (folderId: string, opts?: { offset?: number, limit?: number }) => object,
+ *   getFunctionSource: (va: bigint | number | string) => string | null,
  *   search: (query: string, opts?: { limit?: number }) => object,
  * }}
  */
+class FolderNode {
+  constructor(id, parentId, kind, label, fullPath, source, confidence) {
+    this.id = id;
+    this.parentId = parentId;
+    this.kind = kind;
+    this.label = label;
+    this.fullPath = fullPath;
+    this.source = source;
+    this.confidence = confidence;
+    this.functionCount = 0;
+    this.childFolderIds = [];
+    this.functionAddrs = [];
+  }
+}
+
+const MAX_SAFE_BIGINT = 9007199254740991n;
+
+function isAllBigIntArray(arr) {
+  for (let i = 0; i < arr.length; i++) {
+    if (typeof arr[i] !== 'bigint') return false;
+  }
+  return true;
+}
+
+function ensureChildSegmentIdx(state, pIdx, seg, isLeaf, leafKind, source, confidence) {
+  const childKey = (pIdx === 0 && seg === UNCLASSIFIED_ID && leafKind === 'unclassified')
+    ? '__reserved:Unclassified'
+    : seg;
+  const { nodes, allNodes, allParents, childMaps, firstSeg, firstIdx } = state;
+  const cMap = childMaps[pIdx];
+  let cIdx = -1;
+  if (cMap !== undefined) {
+    const hit = cMap.get(childKey);
+    if (hit !== undefined) cIdx = hit;
+  } else if (firstIdx[pIdx] >= 0 && firstSeg[pIdx] === childKey) {
+    cIdx = firstIdx[pIdx];
+  }
+
+  if (cIdx >= 0) {
+    if (isLeaf && leafKind === 'class') {
+      const existing = allNodes[cIdx];
+      if (existing.kind === 'namespace') existing.kind = 'class';
+    }
+    return cIdx;
+  }
+
+  if (nodes.size >= state.maxNodes) {
+    state.truncated = true;
+    return -1;
+  }
+  const parentNode = allNodes[pIdx];
+  const basePath = parentNode.fullPath ? `${parentNode.fullPath}/${seg}` : seg;
+  let nextId = basePath;
+  if (!state.hasSlashSeg && seg.indexOf('/') !== -1) {
+    state.hasSlashSeg = true;
+  }
+  const isReservedCollision = nextId === ROOT_ID
+    || (nextId === UNCLASSIFIED_ID && leafKind !== 'unclassified');
+  if (isReservedCollision || ((state.hasSlashSeg || state.hasIdCollision) && nodes.has(nextId))) {
+    state.hasIdCollision = true;
+    let suffix = 1;
+    while (nodes.has(`${basePath}#${suffix}`)) suffix++;
+    nextId = `${basePath}#${suffix}`;
+  }
+  const kind = isLeaf
+    ? leafKind
+    : (leafKind === 'role' ? 'role' : 'namespace');
+  const nextNode = new FolderNode(nextId, parentNode.id, kind, seg, basePath, source, confidence);
+  cIdx = allNodes.length;
+  allNodes.push(nextNode);
+  allParents.push(parentNode);
+  childMaps.push(undefined);
+  firstSeg.push(null);
+  firstIdx.push(-1);
+  if (cMap !== undefined) {
+    cMap.set(childKey, cIdx);
+  } else if (firstIdx[pIdx] < 0) {
+    firstSeg[pIdx] = childKey;
+    firstIdx[pIdx] = cIdx;
+  } else {
+    const m = new Map();
+    m.set(firstSeg[pIdx], firstIdx[pIdx]);
+    m.set(childKey, cIdx);
+    childMaps[pIdx] = m;
+  }
+  nodes.set(nextId, nextNode);
+  parentNode.childFolderIds.push(nextId);
+  return cIdx;
+}
+
+function ensureFolderPathNodeTop(state, segments, leafKind, source, confidence) {
+  let pIdx = 0;
+  const lastIdx = segments.length - 1;
+  const { allNodes, childMaps, firstSeg, firstIdx } = state;
+  const isNotUnclass = leafKind !== 'unclassified';
+  for (let i = 0; i <= lastIdx; i++) {
+    const seg = segments[i];
+    if (!seg) continue;
+    if (i < lastIdx && isNotUnclass) {
+      const cMap = childMaps[pIdx];
+      if (cMap !== undefined) {
+        const hit = cMap.get(seg);
+        if (hit !== undefined) {
+          pIdx = hit;
+          continue;
+        }
+      } else if (firstIdx[pIdx] >= 0 && firstSeg[pIdx] === seg) {
+        pIdx = firstIdx[pIdx];
+        continue;
+      }
+    }
+    const nextIdx = ensureChildSegmentIdx(state, pIdx, seg, i === lastIdx, leafKind, source, confidence);
+    if (nextIdx < 0) return pIdx === 0 ? null : allNodes[pIdx];
+    pIdx = nextIdx;
+  }
+  return pIdx === 0 ? null : allNodes[pIdx];
+}
+
+function ensureFolderPathWithLeafTop(state, prefixSegs, leafSeg, leafKind, source, confidence) {
+  let pIdx = 0;
+  const pLen = prefixSegs.length;
+  const { allNodes, childMaps, firstSeg, firstIdx } = state;
+  for (let i = 0; i < pLen; i++) {
+    const seg = prefixSegs[i];
+    if (!seg) continue;
+    const cMap = childMaps[pIdx];
+    if (cMap !== undefined) {
+      const hit = cMap.get(seg);
+      if (hit !== undefined) {
+        pIdx = hit;
+        continue;
+      }
+    } else if (firstIdx[pIdx] >= 0 && firstSeg[pIdx] === seg) {
+      pIdx = firstIdx[pIdx];
+      continue;
+    }
+    const nextIdx = ensureChildSegmentIdx(state, pIdx, seg, false, leafKind, source, confidence);
+    if (nextIdx < 0) return pIdx === 0 ? null : allNodes[pIdx];
+    pIdx = nextIdx;
+  }
+  if (leafSeg) {
+    const nextIdx = ensureChildSegmentIdx(state, pIdx, leafSeg, true, leafKind, source, confidence);
+    if (nextIdx < 0) return pIdx === 0 ? null : allNodes[pIdx];
+    pIdx = nextIdx;
+  }
+  return pIdx === 0 ? null : allNodes[pIdx];
+}
+
+function mergeUnclassifiedFromSortedF64(fnList, sortedAssigned, assignedLen, outAddrs) {
+  const fnListLen = fnList.length;
+  let p = 0;
+  let prevSeen = -1;
+  let prevUnclassNum = -1;
+  let isStrictlyAsc = true;
+  let fallbackIdx = -1;
+  for (let i = 0; i < fnListLen; i++) {
+    const fnVa = fnList[i];
+    const numVa = Number(fnVa);
+    if (numVa < 0) continue;
+    if (numVa > 9007199254740991 || numVa < prevSeen) {
+      fallbackIdx = i;
+      break;
+    }
+    prevSeen = numVa;
+    while (p < assignedLen && sortedAssigned[p] < numVa) p++;
+    if (p < assignedLen && sortedAssigned[p] === numVa) continue;
+    if (numVa <= prevUnclassNum) isStrictlyAsc = false;
+    prevUnclassNum = numVa;
+    outAddrs.push(fnVa);
+  }
+  return { isStrictlyAsc, fallbackIdx };
+}
+
+function finalizeTreeNodes(allNodes, allParents, preSortedUnclassNode) {
+  for (let i = allNodes.length - 1; i >= 0; i--) {
+    const node = allNodes[i];
+    const arr = node.functionAddrs;
+    const fnLen = arr.length;
+    if (fnLen > 1 && node !== preSortedUnclassNode) {
+      if (fnLen <= 16) {
+        for (let j = 1; j < fnLen; j++) {
+          const key = arr[j];
+          if (arr[j - 1] > key) {
+            let k = j - 1;
+            do {
+              arr[k + 1] = arr[k];
+              k--;
+            } while (k >= 0 && arr[k] > key);
+            arr[k + 1] = key;
+          }
+        }
+      } else {
+        let fnSorted = true;
+        for (let j = 1; j < fnLen; j++) {
+          if (arr[j - 1] > arr[j]) {
+            fnSorted = false;
+            break;
+          }
+        }
+        if (!fnSorted) arr.sort(compareBigInt);
+      }
+    }
+
+    const kids = node.childFolderIds;
+    const kidLen = kids.length;
+    if (kidLen === 2) {
+      if (kids[0] > kids[1]) {
+        const tmp = kids[0];
+        kids[0] = kids[1];
+        kids[1] = tmp;
+      }
+    } else if (kidLen > 2) {
+      let kidsSorted = true;
+      for (let j = 1; j < kidLen; j++) {
+        if (kids[j - 1] > kids[j]) {
+          kidsSorted = false;
+          break;
+        }
+      }
+      if (!kidsSorted) kids.sort();
+    }
+
+    const total = node.functionCount + fnLen;
+    node.functionCount = total;
+    if (i > 0) {
+      allParents[i].functionCount += total;
+    }
+  }
+}
+
 export function buildVirtualFolderTree(opts = {}) {
   const t0 = typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
@@ -885,94 +1247,33 @@ export function buildVirtualFolderTree(opts = {}) {
   const nodes = new Map();
   const functionToFolderId = new LazyFolderMap();
 
-  let truncated = false;
   let inputPartial = false;
 
-  const rootNode = {
-    id: ROOT_ID,
-    parentId: null,
-    kind: 'root',
-    label: ROOT_ID,
-    fullPath: '',
-    source: 'unclassified',
-    confidence: 'low',
-    functionCount: 0,
-    childFolderIds: [],
-    functionAddrs: [],
+  const rootNode = new FolderNode(ROOT_ID, null, 'root', ROOT_ID, '', 'unclassified', 'low');
+  const allNodes = [rootNode];
+  const allParents = [null];
+  const treeState = {
+    nodes,
+    allNodes,
+    allParents,
+    childMaps: [new Map()],
+    firstSeg: [null],
+    firstIdx: [-1],
+    maxNodes,
+    truncated: false,
+    hasSlashSeg: false,
+    hasIdCollision: false,
   };
-  const nodeChildMaps = new Map();
-  const nodeChildLists = new Map();
-  nodeChildMaps.set(rootNode, new Map());
-  nodeChildLists.set(rootNode, []);
   nodes.set(ROOT_ID, rootNode);
 
-  const ensureFolderPathNode = (segments, leafKind, source, confidence) => {
-    let parentNode = rootNode;
-    let currentPath = '';
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
-      if (!seg) continue;
-      const isLeaf = i === segments.length - 1;
-      let childrenMap = nodeChildMaps.get(parentNode);
-      if (!childrenMap) {
-        childrenMap = new Map();
-        nodeChildMaps.set(parentNode, childrenMap);
-      }
-      const childKey = (parentNode === rootNode && seg === UNCLASSIFIED_ID && leafKind === 'unclassified')
-        ? '__reserved:Unclassified'
-        : seg;
-      let nextNode = childrenMap.get(childKey);
-      if (!nextNode) {
-        if (nodes.size >= maxNodes) {
-          truncated = true;
-          return parentNode === rootNode ? null : parentNode;
-        }
-        let nextId = currentPath ? `${currentPath}/${seg}` : seg;
-        const isReservedCollision = nextId === ROOT_ID
-          || (nextId === UNCLASSIFIED_ID && leafKind !== 'unclassified');
-        if (isReservedCollision || nodes.has(nextId)) {
-          let suffix = 1;
-          while (nodes.has(`${nextId}#${suffix}`)) suffix++;
-          nextId = `${nextId}#${suffix}`;
-        }
-        const kind = isLeaf
-          ? leafKind
-          : (leafKind === 'role' ? 'role' : 'namespace');
-        nextNode = {
-          id: nextId,
-          parentId: parentNode.id,
-          kind,
-          label: seg,
-          fullPath: currentPath ? `${currentPath}/${seg}` : seg,
-          source,
-          confidence,
-          functionCount: 0,
-          childFolderIds: [],
-          functionAddrs: [],
-        };
-        nodes.set(nextId, nextNode);
-        if (!isLeaf) nodeChildMaps.set(nextNode, new Map());
-        childrenMap.set(childKey, nextNode);
-        parentNode.childFolderIds.push(nextId);
-        let childList = nodeChildLists.get(parentNode);
-        if (!childList) {
-          childList = [];
-          nodeChildLists.set(parentNode, childList);
-        }
-        childList.push(nextNode);
-      } else if (isLeaf) {
-        if (nextNode.kind === 'namespace' && leafKind === 'class') {
-          nextNode.kind = 'class';
-        }
-      }
-      currentPath = nextNode.fullPath;
-      parentNode = nextNode;
-    }
-    return parentNode === rootNode ? null : parentNode;
-  };
+  const ensureFolderPathNode = (segments, leafKind, source, confidence) =>
+    ensureFolderPathNodeTop(treeState, segments, leafKind, source, confidence);
+
+  const ensureFolderPathWithLeaf = (prefixSegs, leafSeg, leafKind, source, confidence) =>
+    ensureFolderPathWithLeafTop(treeState, prefixSegs, leafSeg, leafKind, source, confidence);
 
   const ensureFolderPath = (segments, leafKind, source, confidence) => {
-    const node = ensureFolderPathNode(segments, leafKind, source, confidence);
+    const node = ensureFolderPathNodeTop(treeState, segments, leafKind, source, confidence);
     return node ? node.id : null;
   };
 
@@ -1011,13 +1312,7 @@ export function buildVirtualFolderTree(opts = {}) {
     ) {
       fastBigIntFunctions = true;
     } else if (Array.isArray(o.functions) && o.functions.length > 0) {
-      fastBigIntFunctions = true;
-      for (let i = 0; i < o.functions.length; i++) {
-        if (typeof o.functions[i] !== 'bigint') {
-          fastBigIntFunctions = false;
-          break;
-        }
-      }
+      fastBigIntFunctions = isAllBigIntArray(o.functions);
     }
   }
 
@@ -1029,6 +1324,52 @@ export function buildVirtualFolderTree(opts = {}) {
   let tier2Count = 0;
   let tier3Count = 0;
   let tier4Count = 0;
+  let vaLocalityCount = 0;
+  let vaLocalityClassCount = 0;
+  let vaLocalityNamespaceCount = 0;
+  const vaLocalityByAddr = new Map();
+
+  const runVaLocalityPass = (sortedAddrs) => {
+    const len = sortedAddrs.length;
+    if (tier1Count < 2 || len < 3) return;
+
+    let prevT1Idx = -1;
+    let prevT1FolderId = null;
+
+    for (let i = 0; i < len; i++) {
+      const va = sortedAddrs[i];
+      const folderId = functionToFolderId.get(va);
+      if (folderId === undefined) continue;
+      const folderNode = nodes.get(folderId);
+      if (!isTier1FolderNode(folderNode)) continue;
+
+      if (prevT1Idx >= 0 && i > prevT1Idx + 1) {
+        const gapCount = i - prevT1Idx - 1;
+        const vaSpan = va - sortedAddrs[prevT1Idx];
+        if (gapCount <= VA_LOCALITY_MAX_GAP_FUNCS && vaSpan <= VA_LOCALITY_MAX_SPAN_BYTES) {
+          const target = resolveVaLocalityTarget(nodes, prevT1FolderId, folderId);
+          if (target !== null) {
+            const targetFolderId = target.folderId;
+            const reason = target.reason;
+            for (let k = prevT1Idx + 1; k < i; k++) {
+              const candVa = sortedAddrs[k];
+              if (functionToFolderId._hasAssigned(candVa)) continue;
+              if (assignFunction(candVa, targetFolderId)) {
+                vaLocalityByAddr.set(candVa, reason);
+                tier3Count++;
+                vaLocalityCount++;
+                if (reason === 'va-locality-class') vaLocalityClassCount++;
+                else vaLocalityNamespaceCount++;
+              }
+            }
+          }
+        }
+      }
+
+      prevT1Idx = i;
+      prevT1FolderId = folderId;
+    }
+  };
 
   // Pre-index pre-split C++ class names from cxxRtti.classes (usable in both unifiedMetadata and cxxRtti paths).
   const cppPreSplitByClass = new Map();
@@ -1055,31 +1396,42 @@ export function buildVirtualFolderTree(opts = {}) {
     const cached = cppFolderNodeCache.get(className);
     if (cached !== undefined) return cached;
     const pre = cppPreSplitByClass.size > 0 ? cppPreSplitByClass.get(className) : undefined;
-    let segs;
+    let node;
     if (pre) {
       const ns = pre.namespacePath;
-      segs = ns.length > 0 ? [...ns, pre.shortClassName] : [pre.shortClassName];
-      if (segs.length > maxDepth) {
+      if (ns.length + 1 <= maxDepth) {
+        node = ensureFolderPathWithLeaf(ns, pre.shortClassName, 'class', 'cxx-rtti', 'high');
+      } else {
+        let segs = ns.length > 0 ? [...ns, pre.shortClassName] : [pre.shortClassName];
         segs = [...segs.slice(0, maxDepth - 1), segs.slice(maxDepth - 1).join('::')];
+        node = ensureFolderPathNode(segs, 'class', 'cxx-rtti', 'high');
       }
     } else {
-      segs = splitCppSegments(className, maxDepth);
+      const segs = splitCppSegments(className, maxDepth);
+      node = segs.length > 0
+        ? ensureFolderPathNode(segs, 'class', 'cxx-rtti', 'high')
+        : null;
     }
-    const node = segs.length > 0
-      ? ensureFolderPathNode(segs, 'class', 'cxx-rtti', 'high')
-      : null;
     cppFolderNodeCache.set(className, node);
     return node;
   };
 
   const objcFolderNodeCache = new Map();
+  let objcRootIdx = -1;
   const resolveObjcClassFolderNode = (className) => {
     const cached = objcFolderNodeCache.get(className);
     if (cached !== undefined) return cached;
     const trimmed = className.trim();
-    const node = trimmed
-      ? ensureFolderPathNode(['ObjC', trimmed], 'class', 'objc', 'high')
-      : null;
+    let node = null;
+    if (trimmed) {
+      if (objcRootIdx < 0) {
+        objcRootIdx = ensureChildSegmentIdx(treeState, 0, 'ObjC', false, 'class', 'objc', 'high');
+      }
+      if (objcRootIdx >= 0) {
+        const childIdx = ensureChildSegmentIdx(treeState, objcRootIdx, trimmed, true, 'class', 'objc', 'high');
+        node = childIdx >= 0 ? allNodes[childIdx] : allNodes[objcRootIdx];
+      }
+    }
     objcFolderNodeCache.set(className, node);
     return node;
   };
@@ -1146,6 +1498,10 @@ export function buildVirtualFolderTree(opts = {}) {
   // --- Tier 1: Metadata-backed placement ---
   // Precedence: unifiedMetadata is canonical; cxxRtti / objcSwift are fallbacks only when unifiedMetadata is absent.
   let searchMethodsByFn = null;
+  let lazySourceAllAssigned = false;
+  let lazySourceSuperCount = 0;
+  let assignedBuf = null;
+  let assignedBufLen = 0;
   const hasUnified = Boolean(o.unifiedMetadata && typeof o.unifiedMetadata === 'object');
   if (hasUnified) {
     const um = o.unifiedMetadata;
@@ -1157,12 +1513,79 @@ export function buildVirtualFolderTree(opts = {}) {
     if (methodsByFn.size > 0) searchMethodsByFn = methodsByFn;
 
     let lazyUnifiedCount = 0;
+    let unifiedSuperCount = 0;
     const useLazyUnified = methodsByFn.size > 0 && functionToFolderId.size === 0;
+    if (fastBigIntFunctions && useLazyUnified) {
+      assignedBuf = new Float64Array(methodsByFn.size);
+    }
+    const recordAssignedVa = (fnVa) => {
+      if (assignedBuf !== null) {
+        if (assignedBufLen < assignedBuf.length && fnVa >= 0n && fnVa <= MAX_SAFE_BIGINT) {
+          assignedBuf[assignedBufLen++] = Number(fnVa);
+        } else {
+          assignedBuf = null;
+        }
+      }
+    };
     const processUnifiedEntry = (fnVa, rawLang, cn, isShared, sharedOwners) => {
       if (addrSet) addrSet.add(fnVa);
-      const lang = (rawLang === 'cpp' || rawLang === 'objc' || rawLang === 'swift')
-        ? rawLang
-        : (typeof rawLang === 'string' ? rawLang.toLowerCase() : '');
+      if (rawLang === 'cpp' || rawLang === undefined || rawLang === null || rawLang === '') {
+        let node = cn ? cppFolderNodeCache.get(cn) : undefined;
+        if (node === undefined && typeof cn === 'string' && cn.length > 0 && cn.trim()) {
+          node = resolveCppClassFolderNode(cn);
+        }
+        if (node) {
+          if (useLazyUnified) lazyUnifiedCount++;
+          else functionToFolderId.set(fnVa, node.id);
+          node.functionAddrs.push(fnVa);
+          tier1Count++;
+          recordAssignedVa(fnVa);
+          return;
+        }
+        if (isShared) {
+          const owners = sharedOwners !== undefined ? sharedOwners : methodsByFn.get(fnVa)?.sharedOwners;
+          if (Array.isArray(owners) && owners.length > 0) {
+            const prefix = commonNamespacePrefix(owners, maxDepth - 1);
+            const segs = prefix.length > 0 ? [...prefix, 'Shared'] : ['Shared'];
+            const folderId = ensureFolderPath(segs, 'namespace', 'cxx-rtti', 'medium');
+            if (assignFunction(fnVa, folderId)) {
+              tier1Count++;
+              unifiedSuperCount++;
+              recordAssignedVa(fnVa);
+            }
+          }
+        }
+        return;
+      }
+      if (rawLang === 'objc') {
+        let node = cn ? objcFolderNodeCache.get(cn) : undefined;
+        if (node === undefined && typeof cn === 'string' && cn.length > 0 && cn.trim()) {
+          node = resolveObjcClassFolderNode(cn);
+        }
+        if (node) {
+          if (useLazyUnified) lazyUnifiedCount++;
+          else functionToFolderId.set(fnVa, node.id);
+          node.functionAddrs.push(fnVa);
+          tier1Count++;
+          recordAssignedVa(fnVa);
+        }
+        return;
+      }
+      if (rawLang === 'swift') {
+        let node = cn ? swiftFolderNodeCache.get(cn) : undefined;
+        if (node === undefined && typeof cn === 'string' && cn.length > 0 && cn.trim()) {
+          node = resolveSwiftClassFolderNode(cn);
+        }
+        if (node) {
+          if (useLazyUnified) lazyUnifiedCount++;
+          else functionToFolderId.set(fnVa, node.id);
+          node.functionAddrs.push(fnVa);
+          tier1Count++;
+          recordAssignedVa(fnVa);
+        }
+        return;
+      }
+      const lang = typeof rawLang === 'string' ? rawLang.toLowerCase() : '';
       if (lang === 'objc') {
         if (typeof cn === 'string' && cn.length > 0 && cn.trim()) {
           const node = resolveObjcClassFolderNode(cn);
@@ -1171,6 +1594,7 @@ export function buildVirtualFolderTree(opts = {}) {
             else functionToFolderId.set(fnVa, node.id);
             node.functionAddrs.push(fnVa);
             tier1Count++;
+            recordAssignedVa(fnVa);
           }
         }
       } else if (lang === 'swift') {
@@ -1181,6 +1605,7 @@ export function buildVirtualFolderTree(opts = {}) {
             else functionToFolderId.set(fnVa, node.id);
             node.functionAddrs.push(fnVa);
             tier1Count++;
+            recordAssignedVa(fnVa);
           }
         }
       } else {
@@ -1191,6 +1616,7 @@ export function buildVirtualFolderTree(opts = {}) {
             else functionToFolderId.set(fnVa, node.id);
             node.functionAddrs.push(fnVa);
             tier1Count++;
+            recordAssignedVa(fnVa);
             return;
           }
         }
@@ -1200,15 +1626,82 @@ export function buildVirtualFolderTree(opts = {}) {
             const prefix = commonNamespacePrefix(owners, maxDepth - 1);
             const segs = prefix.length > 0 ? [...prefix, 'Shared'] : ['Shared'];
             const folderId = ensureFolderPath(segs, 'namespace', 'cxx-rtti', 'medium');
-            if (assignFunction(fnVa, folderId)) tier1Count++;
+            if (assignFunction(fnVa, folderId)) {
+              tier1Count++;
+              unifiedSuperCount++;
+              recordAssignedVa(fnVa);
+            }
           }
         }
       }
     };
 
     if (typeof methodsByFn._forEachUnified === 'function') {
-      methodsByFn._forEachUnified((fnVa, lang, className, _methodName, isShared) => {
-        processUnifiedEntry(fnVa, lang, className, Boolean(isShared), undefined);
+      let lastCppCn = '';
+      let lastCppNode = null;
+      let lastObjcCn = '';
+      let lastObjcNode = null;
+      const buf = assignedBuf;
+      const bufCap = buf !== null ? buf.length : 0;
+      methodsByFn._forEachUnified((fnVa, lang, cn, _methodName, isShared) => {
+        if (addrSet) addrSet.add(fnVa);
+        if (lang === 'cpp') {
+          let node;
+          if (cn && cn === lastCppCn) {
+            node = lastCppNode;
+          } else {
+            node = cn ? cppFolderNodeCache.get(cn) : undefined;
+            if (node === undefined && typeof cn === 'string' && cn.length > 0 && cn.trim()) {
+              node = resolveCppClassFolderNode(cn);
+            }
+            if (node) {
+              lastCppCn = cn;
+              lastCppNode = node;
+            }
+          }
+          if (node) {
+            if (useLazyUnified) lazyUnifiedCount++;
+            else functionToFolderId.set(fnVa, node.id);
+            node.functionAddrs.push(fnVa);
+            tier1Count++;
+            if (assignedBuf !== null) {
+              const numVa = Number(fnVa);
+              if (assignedBufLen < bufCap && numVa >= 0 && numVa <= 9007199254740991) assignedBuf[assignedBufLen++] = numVa;
+              else assignedBuf = null;
+            }
+            return;
+          }
+          if (isShared) processUnifiedEntry(fnVa, lang, cn, true, undefined);
+          return;
+        }
+        if (lang === 'objc') {
+          let node;
+          if (cn && cn === lastObjcCn) {
+            node = lastObjcNode;
+          } else {
+            node = cn ? objcFolderNodeCache.get(cn) : undefined;
+            if (node === undefined && typeof cn === 'string' && cn.length > 0 && cn.trim()) {
+              node = resolveObjcClassFolderNode(cn);
+            }
+            if (node) {
+              lastObjcCn = cn;
+              lastObjcNode = node;
+            }
+          }
+          if (node) {
+            if (useLazyUnified) lazyUnifiedCount++;
+            else functionToFolderId.set(fnVa, node.id);
+            node.functionAddrs.push(fnVa);
+            tier1Count++;
+            if (assignedBuf !== null) {
+              const numVa = Number(fnVa);
+              if (assignedBufLen < bufCap && numVa >= 0 && numVa <= 9007199254740991) assignedBuf[assignedBufLen++] = numVa;
+              else assignedBuf = null;
+            }
+          }
+          return;
+        }
+        processUnifiedEntry(fnVa, lang, cn, Boolean(isShared), undefined);
       });
     } else {
       for (const [fnVa, ref] of methodsByFn.entries()) {
@@ -1222,8 +1715,12 @@ export function buildVirtualFolderTree(opts = {}) {
         methodsByFn,
         createUnifiedFolderResolver(cppFolderNodeCache, objcFolderNodeCache, swiftFolderNodeCache),
         lazyUnifiedCount,
-        lazyUnifiedCount === methodsByFn.size && !truncated,
+        lazyUnifiedCount === methodsByFn.size && !treeState.truncated,
       );
+      if (lazyUnifiedCount + unifiedSuperCount === methodsByFn.size && !treeState.truncated) {
+        lazySourceAllAssigned = true;
+        lazySourceSuperCount = unifiedSuperCount;
+      }
     }
 
     if (Array.isArray(um.classes)) {
@@ -1278,19 +1775,36 @@ export function buildVirtualFolderTree(opts = {}) {
 
       if (functionToFolderId.size === 0 && byFn.size > 0) {
         let lazyRttiCount = 0;
+        let rttiSuperCount = 0;
+        if (fastBigIntFunctions) {
+          assignedBuf = new Float64Array(byFn.size);
+        }
         const useLazyMap = typeof byFn._forEachPrimary === 'function';
         const placeFast = (fnVa, className, isShared, sharedOwners) => {
           if (addrSet) addrSet.add(fnVa);
-          if (typeof className === 'string' && className.length > 0 && className.trim()) {
-            const node = resolveCppClassFolderNode(className);
-            if (node) {
-              lazyRttiCount++;
-              node.functionAddrs.push(fnVa);
-              tier1Count++;
-              return;
+          let node = className ? cppFolderNodeCache.get(className) : undefined;
+          if (node === undefined && typeof className === 'string' && className.length > 0 && className.trim()) {
+            node = resolveCppClassFolderNode(className);
+          }
+          if (node) {
+            lazyRttiCount++;
+            node.functionAddrs.push(fnVa);
+            tier1Count++;
+            if (assignedBuf !== null) {
+              const numVa = Number(fnVa); if (assignedBufLen < assignedBuf.length && numVa >= 0 && numVa <= 9007199254740991) assignedBuf[assignedBufLen++] = numVa;
+              else assignedBuf = null;
+            }
+            return;
+          }
+          const prevTier1 = tier1Count;
+          placeCppClass(fnVa, className, isShared, sharedOwners);
+          if (tier1Count > prevTier1) {
+            rttiSuperCount++;
+            if (assignedBuf !== null) {
+              const numVa = Number(fnVa); if (assignedBufLen < assignedBuf.length && numVa >= 0 && numVa <= 9007199254740991) assignedBuf[assignedBufLen++] = numVa;
+              else assignedBuf = null;
             }
           }
-          placeCppClass(fnVa, className, isShared, sharedOwners);
         };
         if (useLazyMap) {
           byFn._forEachPrimary(placeFast);
@@ -1305,8 +1819,12 @@ export function buildVirtualFolderTree(opts = {}) {
             byFn,
             createRttiFolderResolver(cppFolderNodeCache),
             lazyRttiCount,
-            lazyRttiCount === byFn.size && !truncated,
+            lazyRttiCount === byFn.size && !treeState.truncated,
           );
+          if (lazyRttiCount + rttiSuperCount === byFn.size && !treeState.truncated) {
+            lazySourceAllAssigned = true;
+            lazySourceSuperCount = rttiSuperCount;
+          }
         }
       } else {
         for (const [fnVa, link] of byFn.entries()) {
@@ -1395,25 +1913,152 @@ export function buildVirtualFolderTree(opts = {}) {
     }
   }
 
+  let preSortedUnclassNode = null;
   if (fastBigIntFunctions) {
+    const fnList = o.functions;
+    const fnListLen = fnList.length;
+
+    // --- Tier 3b: Linker VA-locality (sandwich) pass before Tier 4 ---
+    if (tier1Count >= 2 && fnListLen > 0) {
+      let fnSortedUnique = true;
+      let tier1SeenInFnList = 0;
+      let prevVa = -1n;
+      for (let i = 0; i < fnListLen; i++) {
+        const va = fnList[i];
+        if (va < 0n || va <= prevVa) {
+          fnSortedUnique = false;
+          break;
+        }
+        prevVa = va;
+        const fid = functionToFolderId._getAssigned(va);
+        if (fid != null && isTier1FolderNode(nodes.get(fid))) tier1SeenInFnList++;
+      }
+      if (fnSortedUnique && tier1SeenInFnList === tier1Count) {
+        runVaLocalityPass(fnList);
+      } else if (fnSortedUnique) {
+        const missingTier1 = [];
+        for (const [va, fid] of functionToFolderId.entries()) {
+          if (va >= 0n && isTier1FolderNode(nodes.get(fid)) && !binarySearchBigInt(fnList, va)) {
+            missingTier1.push(va);
+          }
+        }
+        const missingLen = missingTier1.length;
+        if (missingLen === 0) {
+          runVaLocalityPass(fnList);
+        } else {
+          if (missingLen > 1) missingTier1.sort(compareBigInt);
+          const merged = new Array(fnListLen + missingLen);
+          let i = 0;
+          let j = 0;
+          let w = 0;
+          while (i < fnListLen && j < missingLen) {
+            const a = fnList[i];
+            const b = missingTier1[j];
+            if (a < b) {
+              merged[w++] = a;
+              i++;
+            } else {
+              merged[w++] = b;
+              j++;
+            }
+          }
+          while (i < fnListLen) merged[w++] = fnList[i++];
+          while (j < missingLen) merged[w++] = missingTier1[j++];
+          runVaLocalityPass(merged);
+        }
+      } else {
+        const allSet = new Set();
+        for (let i = 0; i < fnListLen; i++) {
+          const va = fnList[i];
+          if (va >= 0n) allSet.add(va);
+        }
+        for (const va of functionToFolderId.keys()) {
+          if (va >= 0n) allSet.add(va);
+        }
+        const sortedAll = Array.from(allSet);
+        sortedAll.sort(compareBigInt);
+        runVaLocalityPass(sortedAll);
+      }
+    }
+
     // Fast-path Tier 4 directly without building a 150k+ BigInt Set or re-hashing Unclassified into Map.
     let unclassifiedFolderId = null;
     let unclassifiedNode = null;
-    const fnList = o.functions;
+    let unclassifiedAddrs = null;
     let isStrictlyAsc = true;
     let prevUnclass = -1n;
-    for (let i = 0; i < fnList.length; i++) {
-      const fnVa = fnList[i];
-      if (typeof fnVa !== 'bigint' || fnVa < 0n || functionToFolderId._hasAssigned(fnVa)) continue;
-      if (!unclassifiedFolderId) {
-        unclassifiedFolderId = ensureFolderPath([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
-        if (!unclassifiedFolderId) break;
-        unclassifiedNode = nodes.get(unclassifiedFolderId);
+    const lazySource = functionToFolderId._lazySource;
+    const hasExtraSuper = functionToFolderId._superSize() > lazySourceSuperCount;
+    const useDirectLazyHas = lazySource !== null && lazySourceAllAssigned && functionToFolderId._deleted === null;
+
+    if (useDirectLazyHas && !hasExtraSuper && assignedBuf !== null && assignedBufLen > 0) {
+      const sortedAssigned = assignedBufLen === assignedBuf.length
+        ? assignedBuf.sort()
+        : assignedBuf.subarray(0, assignedBufLen).sort();
+      const tempAddrs = [];
+      const res = mergeUnclassifiedFromSortedF64(fnList, sortedAssigned, assignedBufLen, tempAddrs);
+      isStrictlyAsc = res.isStrictlyAsc;
+      if (res.fallbackIdx >= 0) {
+        isStrictlyAsc = false;
+        for (let i = res.fallbackIdx; i < fnListLen; i++) {
+          const fnVa = fnList[i];
+          if (fnVa < 0n || lazySource.has(fnVa)) continue;
+          tempAddrs.push(fnVa);
+        }
       }
-      if (fnVa <= prevUnclass) isStrictlyAsc = false;
-      prevUnclass = fnVa;
-      unclassifiedNode.functionAddrs.push(fnVa);
-      tier4Count++;
+      if (tempAddrs.length > 0) {
+        unclassifiedFolderId = ensureFolderPath([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
+        if (unclassifiedFolderId) {
+          unclassifiedNode = nodes.get(unclassifiedFolderId);
+          unclassifiedNode.functionAddrs = tempAddrs;
+          tier4Count = tempAddrs.length;
+        }
+      }
+    } else if (useDirectLazyHas && !hasExtraSuper) {
+      for (let i = 0; i < fnListLen; i++) {
+        const fnVa = fnList[i];
+        if (fnVa < 0n || lazySource.has(fnVa)) continue;
+        if (unclassifiedAddrs === null) {
+          unclassifiedFolderId = ensureFolderPath([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
+          if (!unclassifiedFolderId) break;
+          unclassifiedNode = nodes.get(unclassifiedFolderId);
+          unclassifiedAddrs = unclassifiedNode.functionAddrs;
+        }
+        if (fnVa <= prevUnclass) isStrictlyAsc = false;
+        prevUnclass = fnVa;
+        unclassifiedAddrs.push(fnVa);
+        tier4Count++;
+      }
+    } else if (useDirectLazyHas) {
+      for (let i = 0; i < fnListLen; i++) {
+        const fnVa = fnList[i];
+        if (fnVa < 0n || functionToFolderId._superHas(fnVa) || lazySource.has(fnVa)) continue;
+        if (unclassifiedAddrs === null) {
+          unclassifiedFolderId = ensureFolderPath([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
+          if (!unclassifiedFolderId) break;
+          unclassifiedNode = nodes.get(unclassifiedFolderId);
+          unclassifiedAddrs = unclassifiedNode.functionAddrs;
+        }
+        if (fnVa <= prevUnclass) isStrictlyAsc = false;
+        prevUnclass = fnVa;
+        unclassifiedAddrs.push(fnVa);
+        tier4Count++;
+      }
+    } else {
+      for (let i = 0; i < fnListLen; i++) {
+        const fnVa = fnList[i];
+        if (fnVa < 0n || functionToFolderId._hasAssigned(fnVa)) continue;
+        if (unclassifiedAddrs === null) {
+          unclassifiedFolderId = ensureFolderPath([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
+          if (!unclassifiedFolderId) break;
+          unclassifiedNode = nodes.get(unclassifiedFolderId);
+          unclassifiedAddrs = unclassifiedNode.functionAddrs;
+        }
+        if (fnVa <= prevUnclass) isStrictlyAsc = false;
+        prevUnclass = fnVa;
+        unclassifiedAddrs.push(fnVa);
+        tier4Count++;
+      }
     }
     if (unclassifiedNode && unclassifiedNode.functionAddrs.length > 0) {
       if (!isStrictlyAsc) {
@@ -1428,6 +2073,7 @@ export function buildVirtualFolderTree(opts = {}) {
         tier4Count = w;
       }
       functionToFolderId._attachUnclassified(unclassifiedNode.functionAddrs, unclassifiedFolderId);
+      preSortedUnclassNode = unclassifiedNode;
     }
   } else {
     // Deterministic sorted list of all candidate functions (O(N) check before sort).
@@ -1477,50 +2123,23 @@ export function buildVirtualFolderTree(opts = {}) {
     }
 
     // Helper for Tier 3 <Parent>/helpers node creation
+    let nodeIdxById = null;
     const ensureHelpersNode = (parentId) => {
-      const parentNode = nodes.get(parentId);
-      if (!parentNode) return null;
-      let childrenMap = nodeChildMaps.get(parentNode);
-      if (!childrenMap) {
-        childrenMap = new Map();
-        nodeChildMaps.set(parentNode, childrenMap);
+      if (nodeIdxById === null) {
+        nodeIdxById = new Map();
+        for (let i = 0; i < allNodes.length; i++) {
+          nodeIdxById.set(allNodes[i].id, i);
+        }
       }
-      let helpersNode = childrenMap.get('helpers');
-      if (!helpersNode) {
-        if (nodes.size >= maxNodes) {
-          truncated = true;
-          return null;
-        }
-        let helpersId = `${parentNode.fullPath}/helpers`;
-        if (nodes.has(helpersId)) {
-          let suffix = 1;
-          while (nodes.has(`${helpersId}#${suffix}`)) suffix++;
-          helpersId = `${helpersId}#${suffix}`;
-        }
-        helpersNode = {
-          id: helpersId,
-          parentId,
-          kind: 'helpers',
-          label: 'helpers',
-          fullPath: `${parentNode.fullPath}/helpers`,
-          source: 'callgraph',
-          confidence: 'medium',
-          functionCount: 0,
-          childFolderIds: [],
-          functionAddrs: [],
-        };
-        nodes.set(helpersId, helpersNode);
-        nodeChildMaps.set(helpersNode, new Map());
-        childrenMap.set('helpers', helpersNode);
-        parentNode.childFolderIds.push(helpersId);
-        let childList = nodeChildLists.get(parentNode);
-        if (!childList) {
-          childList = [];
-          nodeChildLists.set(parentNode, childList);
-        }
-        childList.push(helpersNode);
+      const pIdx = nodeIdxById.get(parentId);
+      if (pIdx === undefined) return null;
+      const prevLen = allNodes.length;
+      const hIdx = ensureChildSegmentIdx(treeState, pIdx, 'helpers', true, 'helpers', 'callgraph', 'medium');
+      if (hIdx < 0) return null;
+      if (allNodes.length > prevLen) {
+        nodeIdxById.set(allNodes[hIdx].id, hIdx);
       }
-      return helpersNode;
+      return allNodes[hIdx];
     };
 
     // --- Tier 3: Callgraph propagation (up to 2 hops) ---
@@ -1785,12 +2404,19 @@ export function buildVirtualFolderTree(opts = {}) {
       }
     }
 
+    // --- Tier 3b: Linker VA-locality (sandwich) pass before Tier 4 ---
+    runVaLocalityPass(allFuncAddrs);
+
     // --- Tier 4: Unclassified (lazily backed in LazyFolderMap, zero super.set overhead) ---
     let unclassifiedFolderId = null;
     let unclassifiedNode = null;
+    const lazySourceT4 = functionToFolderId._lazySource;
+    const useDirectLazyT4 = lazySourceT4 !== null && lazySourceAllAssigned && functionToFolderId._deleted === null;
     for (let i = 0; i < allFuncAddrs.length; i++) {
       const fnVa = allFuncAddrs[i];
-      if (functionToFolderId._hasAssigned(fnVa)) continue;
+      if (useDirectLazyT4
+        ? (functionToFolderId._superHas(fnVa) || lazySourceT4.has(fnVa))
+        : functionToFolderId._hasAssigned(fnVa)) continue;
       if (!unclassifiedFolderId) {
         unclassifiedFolderId = ensureFolderPath([UNCLASSIFIED_ID], 'unclassified', 'unclassified', 'low');
         if (!unclassifiedFolderId) break;
@@ -1802,65 +2428,15 @@ export function buildVirtualFolderTree(opts = {}) {
     if (unclassifiedNode && unclassifiedNode.functionAddrs.length > 0) {
       // allFuncAddrs is strictly ascending and unique (derived from addrSet).
       functionToFolderId._attachUnclassified(unclassifiedNode.functionAddrs, unclassifiedFolderId);
+      preSortedUnclassNode = unclassifiedNode;
     }
   }
 
-  // Sort childFolderIds and functionAddrs deterministically, and compute recursive functionCount bottom-up.
-  for (const node of nodes.values()) {
-    const arr = node.functionAddrs;
-    const fnLen = arr.length;
-    if (fnLen === 2) {
-      if (arr[0] > arr[1]) {
-        const tmp = arr[0];
-        arr[0] = arr[1];
-        arr[1] = tmp;
-      }
-    } else if (fnLen > 2) {
-      let fnSorted = true;
-      for (let j = 1; j < fnLen; j++) {
-        if (arr[j - 1] > arr[j]) {
-          fnSorted = false;
-          break;
-        }
-      }
-      if (!fnSorted) arr.sort(compareBigInt);
-    }
-    const kids = node.childFolderIds;
-    if (kids.length === 2) {
-      if (kids[0] > kids[1]) {
-        const tmp = kids[0];
-        kids[0] = kids[1];
-        kids[1] = tmp;
-      }
-    } else if (kids.length > 2) {
-      kids.sort(compareLex);
-    }
-  }
-
-  // Post-order traversal (iterative) on strict tree to compute recursive functionCount (zero nodes.get!).
-  const order = [];
-  const stack = [rootNode];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    order.push(node);
-    const childList = nodeChildLists.get(node);
-    if (childList) {
-      for (let i = 0; i < childList.length; i++) {
-        stack.push(childList[i]);
-      }
-    }
-  }
-  for (let i = order.length - 1; i >= 0; i--) {
-    const node = order[i];
-    let total = node.functionAddrs.length;
-    const childList = nodeChildLists.get(node);
-    if (childList) {
-      for (let j = 0; j < childList.length; j++) {
-        total += childList[j].functionCount;
-      }
-    }
-    node.functionCount = total;
-  }
+  // Single-pass reverse topological finalization:
+  // Because parents are always created before children in allNodes, iterating backwards
+  // sorts functionAddrs & childFolderIds (skipping already-sorted arrays) and rolls up
+  // recursive functionCount in O(N) with zero auxiliary DFS structures.
+  finalizeTreeNodes(allNodes, allParents, preSortedUnclassNode);
 
   if (tier1Count > 0) {
     rootNode.source = 'cxx-rtti';
@@ -1875,6 +2451,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const totalFunctions = tier1Count + tier2Count + tier3Count + tier4Count;
   const totalFolders = Math.max(0, nodes.size - 1);
+  const truncated = treeState.truncated;
   const completeness = (truncated || inputPartial) ? 'partial' : 'complete';
 
   const t1 = typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -1884,12 +2461,14 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const symbolsRef = o.symbols && typeof o.symbols === 'object' ? o.symbols : null;
   const getChildren = createGetChildren(nodes);
+  const getFunctionSource = createGetFunctionSource(nodes, functionToFolderId, vaLocalityByAddr);
   const search = createSearch(nodes, functionToFolderId, symbolsRef, explicitFnNames, searchMethodsByFn);
 
   return {
     rootId: ROOT_ID,
     nodes,
     functionToFolderId,
+    vaLocalityByAddr,
     completeness,
     truncated,
     stats: {
@@ -1899,9 +2478,13 @@ export function buildVirtualFolderTree(opts = {}) {
       tier2Count,
       tier3Count,
       tier4Count,
+      vaLocalityCount,
+      vaLocalityClassCount,
+      vaLocalityNamespaceCount,
       elapsedMs,
     },
     getChildren,
+    getFunctionSource,
     search,
   };
 }

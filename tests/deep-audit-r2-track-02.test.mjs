@@ -111,7 +111,7 @@ test('R2-T2-2: createDecompilerProvenanceView skips listener when pre-aborted an
 // R2-T2-3: product-evidence-hardened disposes scrollStrip on teardown
 test('R2-T2-3: product-evidence-hardened renderCanonicalEvidence returns dispose calling tabbar.disposeScrollStrip', () => {
   const src = fs.readFileSync('js/ui/product-evidence-hardened.js', 'utf8');
-  assert.match(src, /return \{ root:s\.root, dispose:\(\) => \{ tabbar\.disposeScrollStrip\?\.\(\); \} \};/);
+  assert.match(src, /return \{ root:s\.root, dispose:\(\) => \{[^}]*tabbar\.disposeScrollStrip\?\.\(\);[^}]*\} \};/);
 });
 
 // R2-T2-4: panels-base showClass safely rejects empty/boolean/NaN/negative/invalid fnVa

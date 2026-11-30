@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-import { idaStyleLines, idaStyleText } from '../../js/decompiler/ida-style.js';
+import { idaStyleLines, idaStyleText, liftReexecutableLines, liftReexecutableText } from '../../js/decompiler/ida-style.js';
 import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
 
 const body = (text) => idaStyleText(text).code;
@@ -711,4 +711,210 @@ int first(uint64 a1)
 }`);
   assert.match(out, /FILE \*v\d+; \/\/ x/);
   assert.match(out, /fclose\(v\d+\);/);
+});
+
+test('liftReexecutableText merges parameter copies, renames locals, and preserves standard C and prelude', () => {
+  const { code, applied } = liftReexecutableText(FIND);
+  assert.equal(applied, true);
+  // Compile prelude preserved verbatim
+  assert.match(code, /^#if defined\(__GNUC__\) && !defined\(__clang__\)$/m);
+  assert.match(code, /^#pragma GCC optimize\("no-strict-aliasing"\)$/m);
+  assert.match(code, /^#include <stdbool\.h>$/m);
+  assert.match(code, /^typedef __UINT64_TYPE__ uint64;$/m);
+  // Exact ABI signature preserved (no pointer retyping, no parameter narrowing)
+  assert.match(code, /^uint64 find\(uint64 a1, uint64 a2\)$/m);
+  // Parameter copies merged and locals renamed to v1..vN with standard C types
+  assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
+  assert.match(code, /^\s*uint32_t v1; \/\/ x8$/m);
+  // Standard C pointer casts and (uintptr_t) preserved; no IDA-only types
+  assert.match(code, /\*\(uint32_t \*\)\(uintptr_t\)a1/);
+  assert.match(code, /\*\(uint64 \*\)\(\(uintptr_t\)a1 \+ 8\)/);
+  assert.doesNotMatch(code, /_DWORD|_QWORD|__int64|unsigned __int8/);
+});
+
+test('liftReexecutableText preserves static helpers, inter-function prelude, (uintptr_t) casts, and avoids NEON intrinsics', () => {
+  const unit = `#include <stdlib.h>
+typedef __UINT64_TYPE__ uint64;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef unsigned __int128 uint128;
+static uint64 helper_add(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    x8 = *(uint32_t *)(uintptr_t)x0;
+    return (uint32_t)(x8 + 1);
+}
+#ifndef __HEX_UNUSED
+#define __HEX_UNUSED
+#endif
+static uint64 global_flag = 0ULL;
+uint64 main_fn(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    uint128 q0 = 0;
+    uint128 q1 = 0;
+    x8 = (uint64)(uintptr_t)malloc((size_t)x0);
+    { uint128 __vr = 0; for (int __k = 0; __k < 4; ++__k) { uint32_t __a = (uint32_t)(q0 >> (__k * 32)), __b = (uint32_t)(q1 >> (__k * 32)); __vr |= (uint128)(uint32_t)(__a + __b) << (__k * 32); } q0 = __vr; }
+    x0 = helper_add(x8) + (uint64)(uint32_t)q0 + global_flag;
+    return x0;
+}`;
+  const { code, applied } = liftReexecutableText(unit);
+  assert.equal(applied, true);
+  assert.match(code, /^static uint64 helper_add\(uint64 a1\)$/m);
+  assert.match(code, /^#ifndef __HEX_UNUSED$/m);
+  assert.match(code, /^static uint64 global_flag = 0ULL;$/m);
+  assert.match(code, /^uint64 main_fn\(uint64 a1\)$/m);
+  assert.match(code, /\(uint64\)\(uintptr_t\)malloc\(\(size_t\)a1\)/);
+  assert.doesNotMatch(code, /helper functions shown on their own pages/);
+  assert.doesNotMatch(code, /vaddq_u32|vaddvq_u32/);
+  assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
+});
+
+test('liftReexecutableLines preserves line object metadata (row, addr, kind, indent)', () => {
+  const lines = FIND.split('\n').map((text, i) => ({
+    kind: /^uint64 find/.test(text) ? 'sig' : /^#|typedef|\/\*/.test(text) ? 'decl' : /^\s*(if|do|\}|\{)/.test(text) ? 'ctrl' : 'stmt',
+    indent: Math.floor(/^ */.exec(text)[0].length / 4),
+    text: text.trim(),
+    row: i,
+    addr: 0x1000n + BigInt(i * 4),
+    _origIdx: i,
+  }));
+  const { lines: out, applied } = liftReexecutableLines(lines);
+  assert.equal(applied, true);
+  const sig = out.find((l) => l.text === 'uint64 find(uint64 a1, uint64 a2)');
+  assert.ok(sig, 'signature line survives with exact ABI');
+  assert.equal(sig.kind, 'sig');
+  const load = out.find((l) => l.text.includes('*(uint32_t *)(uintptr_t)a1'));
+  assert.ok(load, 'dereference line keeps standard C cast and uintptr_t');
+  assert.equal(load.kind, 'stmt');
+  assert.equal(typeof load.row, 'number');
+  assert.equal(typeof load.addr, 'bigint');
+});
+
+test('deadAfter preserves loop-counter updates before if-continue followed by return', () => {
+  const src = `int loop_scan(uint64 a1, uint64 a2, uint64 a3, uint64 a4)
+{
+    uint32_t local_sp_28 = 0;
+    uint32_t local_sp_2c = 0;
+    uint64 x0 = 0;
+    uint64 x1 = 0;
+    while ( 1 )
+    {
+        if ( (int32_t)local_sp_2c >= (int32_t)a3 )
+            break;
+        if ( (int32_t)local_sp_28 >= (int32_t)a4 )
+            break;
+        x1 = *(uint32_t *)((uintptr_t)a1 + ((int64_t)(int32_t)local_sp_2c << 2));
+        x0 = *(uint32_t *)((uintptr_t)a2 + ((int64_t)(int32_t)local_sp_28 << 2));
+        if ( (uint32_t)x1 == (uint32_t)x0 )
+        {
+            x0 = (uint32_t)(local_sp_2c + 1);
+            local_sp_2c = (uint32_t)x0;
+            x0 = (uint32_t)(local_sp_28 + 1);
+            local_sp_28 = (uint32_t)x0;
+            if ( (uint32_t)local_sp_28 != (uint32_t)a4 )
+            {
+                continue;
+            }
+            return 1;
+        }
+        local_sp_2c = (uint32_t)((local_sp_2c - local_sp_28) + 1);
+        local_sp_28 = 0;
+    }
+    return 0;
+}`;
+  const { code: out } = liftReexecutableText(src);
+  assert.match(out, /v\d+\s*=\s*(?:\(uint32_t\))?\(v\d+\s*\+\s*1\);|\+\+v\d+;/, 'loop counter increment must not be elided before if-continue');
+  // Both counters must be updated in the equality branch before continue
+  const eqBlock = out.slice(out.indexOf('=='), out.indexOf('return 1;'));
+  const updates = eqBlock.match(/(?:v\d+\s*=\s*|\+\+v\d+)/g) || [];
+  assert.ok(updates.length >= 2, `expected both loop counter updates preserved before continue, got: ${eqBlock}`);
+});
+
+test('liftReexecutableText preserves multi-statement lines in dead-store, constant-prop, and parameter-copy passes', () => {
+  // 1. Dead store on a multi-statement line must not delete the trailing return
+  const deadMulti = `uint64 f_dead_multi(uint64 a1)
+{
+    uint64 x1 = 0;
+    x1 = 1; return 42;
+}`;
+  const out1 = liftReexecutableText(deadMulti).code;
+  assert.match(out1, /return 42;/, `trailing return on multi-statement line must be preserved, got:
+${out1}`);
+
+  // 2. Constant propagation must not substitute an old constant into the second statement of a multi-statement line
+  const propMulti = `uint64 f_prop_multi(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x2 = 0;
+    x2 = 36;
+    x2 = 0; foo(x2);
+    return x0;
+}`;
+  const out2 = liftReexecutableText(propMulti).code;
+  assert.doesNotMatch(out2, /foo\(36\)/, `constant propagation must not corrupt foo(x2) after x2 = 0 on same line, got:
+${out2}`);
+  assert.match(out2, /foo\(v\d+\)/, `foo() must still read the overwritten local, got:
+${out2}`);
+
+  // 3. mergeParameterCopies must not clobber a1 when a multi-statement void-call line writes x0 = 0
+  const paramMulti = `uint64 f_param_multi(uint64 a1)
+{
+    uint64 x0 = a1;
+    qsort((void *)(uintptr_t)x0, 4, 8, 0); x0 = 0;
+    return a1 + x0;
+}`;
+  const out3 = liftReexecutableText(paramMulti).code;
+  assert.doesNotMatch(out3, /;\s*a1\s*=\s*0;/, `parameter a1 must not be overwritten by x0 = 0 on multi-statement line, got:
+${out3}`);
+  assert.match(out3, /return a1 \+ v\d+;/, `return must still add original a1 and zeroed local, got:
+${out3}`);
+});
+
+test('liftReexecutableText does not hoist global_XXXX reads across calls or memory writes', () => {
+  const src = `uint64 f_global_read(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x1 = 0;
+    x1 = global_20040;
+    mutate_global();
+    return x1;
+}`;
+  const { code: out } = liftReexecutableText(src);
+  assert.match(out, /v\d+\s*=\s*global_20040;/, `global read before call must stay before call, got:
+${out}`);
+  assert.match(out, /return v\d+;/, `return must use saved local rather than post-call global_20040, got:
+${out}`);
+});
+
+test('liftReexecutableText preserves qsort size and comparator arguments when emitted before qsort', () => {
+  const src = `uint64 func0(uint64 a1, uint64 a2)
+{
+    uint64 local_sp_0 = 0;
+    uint64 local_sp_8 = 0;
+    uint32_t local_sp_14 = 0;
+    uint64 local_sp_18 = 0;
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x2 = 0;
+    uint64 x3 = 0;
+    uint64 x29 = 0, x30 = 0;
+    local_sp_0 = x29;
+    local_sp_8 = x30;
+    local_sp_18 = x0;
+    local_sp_14 = (uint32_t)x1;
+    x3 = (uintptr_t)(&sub_814);
+    x2 = 36;
+    x1 = local_sp_14;
+    x0 = local_sp_18;
+    qsort((void *)(uintptr_t)x0, (size_t)x1, (size_t)x2, (int (*)(const void *, const void *))(uintptr_t)x3);
+    x29 = local_sp_0;
+    x30 = local_sp_8;
+    return x0;
+}`;
+  const { code: out } = liftReexecutableText(src);
+  assert.match(out, /qsort\(.*36.*&sub_814/, `qsort must preserve size 36 and comparator &sub_814, got:
+${out}`);
 });

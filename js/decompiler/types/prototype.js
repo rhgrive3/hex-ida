@@ -179,10 +179,10 @@ function validateABIIdentity(adapter, plugin, opts = {}) {
   // only with an explicit Apple platform/profile identity; architecture text
   // alone must never select Darwin or AAPCS64 placement.
   if (normalized(targetArchitecture) === 'arm64e'
-    && (!platform || !['apple', 'darwin', 'macos', 'macosx', 'ios', 'ios-simulator', 'ipados', 'tvos', 'watchos', 'visionos'].includes(normalized(platform)))) {
+    && (!platform || !['apple', 'darwin', 'macos', 'macosx', 'ios', 'ios-simulator', 'ipados', 'ipados-simulator', 'tvos', 'tvos-simulator', 'watchos', 'watchos-simulator', 'visionos', 'visionos-simulator', 'maccatalyst'].includes(normalized(platform)))) {
     return { supported:false, status:'profile-mismatch', reason:'abi-arm64e-platform-profile-required' };
   }
-  if (normalized(targetArchitecture) === 'arm64e' && normalized(plugin.id) !== 'darwin-arm64') {
+  if (normalized(targetArchitecture) === 'arm64e' && normalized(plugin.id) !== 'darwin-arm64' && normalized(plugin.id) !== 'darwin-swift-arm64') {
     return { supported:false, status:'profile-mismatch', reason:'abi-arm64e-darwin-profile-required' };
   }
 
@@ -308,9 +308,17 @@ function validateABIIdentity(adapter, plugin, opts = {}) {
   if (expectedProfile != null && !sameIdentity(canonicalProfileIdentity, expectedProfile)) {
     return { supported:false, status:'stale', reason:'abi-profile-identity-mismatch' };
   }
-  const expectedAbi = firstDefined(opts, ['abiId', 'abi', 'callingConvention', 'convention']);
-  if (typeof expectedAbi === 'string' && !sameIdentity(plugin.id, expectedAbi)) {
+  const expectedAbiId = firstDefined(opts, ['abiId', 'abi']);
+  if (typeof expectedAbiId === 'string' && !sameIdentity(plugin.id, expectedAbiId)) {
     return { supported:false, status:'stale', reason:'abi-id-identity-mismatch' };
+  }
+  const expectedCc = firstDefined(opts, ['callingConvention', 'convention']);
+  if (typeof expectedCc === 'string' && normalized(plugin.id) !== normalized(expectedCc)) {
+    const claimed = typeof plugin.callingConventions === 'function' ? plugin.callingConventions() : [];
+    const claimedMatch = Array.isArray(claimed) && claimed.some((cc) => typeof cc === 'string' && normalized(cc) === normalized(expectedCc));
+    if (!claimedMatch) {
+      return { supported:false, status:'stale', reason:'abi-id-identity-mismatch' };
+    }
   }
   const expectedVersion = firstDefined(opts, ['semanticVersion', 'abiSemanticVersion']);
   if (expectedVersion != null && !sameIdentity(plugin.semanticVersion, expectedVersion)) {
@@ -612,13 +620,14 @@ function registerArguments(ir, types, opts, ctx) {
         pieces:explicit.pieces,
         canonicalParameterIndex:explicit.index ?? null,
         canonicalLocation:explicit.location ?? null,
+        ...(explicit.swiftRole ? { swiftRole:explicit.swiftRole } : {}),
       }
       : canonicalEntries
         ? null
         : ctx.classifierState
         ? null
         : classified?.kind === 'argument'
-        ? { reg, bankIndex:Number.isInteger(Number(classified.index)) ? Number(classified.index) : null, abiClass:classified.abiClass ?? null }
+        ? { reg, bankIndex:Number.isInteger(Number(classified.index)) ? Number(classified.index) : null, abiClass:classified.abiClass ?? null, ...(classified.swiftRole ? { swiftRole:classified.swiftRole, pointer:classified.pointer === true } : {}) }
         : candidates.get(reg) || null;
     if (!candidate || seen.has(reg)) continue;
     seen.add(reg);
@@ -632,7 +641,8 @@ function registerArguments(ir, types, opts, ctx) {
       ...(candidate.canonicalLocation ? { canonicalLocation:candidate.canonicalLocation } : {}),
       ...(candidate.pointer != null ? { pointer:candidate.pointer } : {}),
       ...(candidate.bits != null ? { bits:candidate.bits } : {}),
-      name:(opts.argNames && Object.hasOwn(opts.argNames, reg) ? opts.argNames[reg] : null) || (opts.argNames && Object.hasOwn(opts.argNames, fallbackIndex) ? opts.argNames[fallbackIndex] : null) || `${bank === 'fp' ? 'fpArg' : 'arg'}${fallbackIndex + 1}`,
+      ...(candidate.swiftRole ? { swiftRole:candidate.swiftRole } : {}),
+      name:(opts.argNames && Object.hasOwn(opts.argNames, reg) ? opts.argNames[reg] : null) || (opts.argNames && Object.hasOwn(opts.argNames, fallbackIndex) ? opts.argNames[fallbackIndex] : null) || (candidate.swiftRole === 'swiftself' ? 'swiftSelf' : candidate.swiftRole === 'swifterror' ? 'swiftError' : candidate.swiftRole === 'swiftasync' ? 'swiftAsync' : `${bank === 'fp' ? 'fpArg' : 'arg'}${fallbackIndex + 1}`),
       type:tname(recovered), confidence:recovered?.confidence || 0.45,
       valueId:value.id ?? null, used:true, sourceOrderKnown:false,
       ...(!canonicalEntries ? {
@@ -842,7 +852,7 @@ function returnPrototype(ret, opts = {}) {
   const returnBits = bitsOf(ret) || Number(opts.returnBits || 0);
   const prototype = {
     returnType, returnClass, returnBits,
-    aggregate:ret?.aggregate === true || /aggregate|struct|union|record|array|composite/.test(`${returnType} ${returnClass}`.toLowerCase()),
+    aggregate:ret?.aggregate === true || /aggregate|struct|union|record|array|composite|tuple/.test(`${returnType} ${returnClass}`.toLowerCase()),
     hfaCount:Number(ret?.hfaCount || ret?.hvaCount || opts.hfaCount || 0),
     returnsValue:returnType !== 'void' && returnClass !== 'void',
   };
@@ -853,8 +863,9 @@ function returnPrototype(ret, opts = {}) {
     'eightbyteClasses', 'abiClasses', 'returnEightbyteClasses', 'members',
     'elements', 'count', 'elementBits', 'memberBits', 'hfa', 'hva', 'vector',
     'alignment', 'alignmentBytes', 'align', 'size', 'sizeBits', 'bits',
+    'returnBytes', 'swiftThrows', 'throws',
     'returnAggregate', 'returnVector', 'vectorReturn', 'trivialForCalls',
-    'returnTrivialForCalls', 'nonTrivialForCalls', 'returnNonTrivialForCalls',
+    'returnTrivialForCalls', 'nonTrivialForCalls', 'returnNonTrivialForCalls', 'nonTrivial',
     'pod', 'indirectResult', 'callingConvention', 'convention',
   ]) {
     if (ret?.[field] != null) prototype[field] = ret[field];
@@ -866,13 +877,16 @@ function returnPrototype(ret, opts = {}) {
 function classifyReturn(ctx, ret, opts = {}) {
   if (!ctx.supported) return null;
   const functionPrototype = returnPrototype(ret, opts);
-  if (!ret && !opts.returnType && !opts.returnClass && !opts.returnBits) return null;
+  if (!ret && !opts.returnType && !opts.returnClass && !opts.returnBits && !opts.returnBytes && !opts.returnAggregate) return null;
   try {
     const classified = ctx.adapter.classifyFunctionReturn({
       functionPrototype, prototype:functionPrototype,
       returnType:functionPrototype.returnType,
       returnClass:functionPrototype.returnClass,
       returnBits:functionPrototype.returnBits,
+      ...(functionPrototype.returnBytes != null ? { returnBytes:functionPrototype.returnBytes } : {}),
+      ...(functionPrototype.swiftThrows != null ? { swiftThrows:functionPrototype.swiftThrows } : {}),
+      ...(functionPrototype.throws != null ? { throws:functionPrototype.throws } : {}),
       returnsValue:functionPrototype.returnsValue,
     }) || null;
     const state = abiResultInvalidState(classified);

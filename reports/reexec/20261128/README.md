@@ -1,5 +1,7 @@
 # HumanEval-Decompile re-executability — 2026-11-28
 
+> **Historical baseline snapshot (prior to PR #9781)**: The numbers below record the 2026-11-28 measurement at `f71cfaddf954e2972a51ba22a8ae3a94485ce931` (`wasm-summary.json` / `ida-reference-summary.json`). For current re-executability and Gate E measurements on `main`, run `tools/validation/reexec/run.mjs` and `tools/validation/public-benchmark/run-gate-e-live.mjs`.
+
 Measured commit: `f71cfaddf954e2972a51ba22a8ae3a94485ce931` (clean tree). WASM: `wasm/hex_engine.wasm` (SHA-256 in `wasm-summary.json`).
 Toolchain: aarch64-linux-gnu-gcc 13.3.0, qemu-aarch64 8.2.2, Node v22.23.5.
 

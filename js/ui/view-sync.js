@@ -6,7 +6,9 @@ const state = new WeakMap();
 
 function toBig(value) {
   if (typeof value === 'bigint') return value;
-  try { return value == null ? null : BigInt(value); } catch { return null; }
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  try { return BigInt(value); } catch { return null; }
 }
 
 export function setSyncAddress(app, functionAddr, addr) {
@@ -47,13 +49,14 @@ export function nodeIndexForAddress(nodes, addr) {
 
 /** Mark the graph node that holds `addr` and bring it into view. */
 export function highlightGraphNode(graphRoot, nodes, addr) {
-  const index = nodeIndexForAddress(nodes, addr);
-  if (index < 0 || !graphRoot?.querySelectorAll) return null;
-  const id = String(nodes[index].id);
+  if (!graphRoot?.querySelectorAll) return null;
   for (const g of graphRoot.querySelectorAll('.g-node.g-sync')) {
     g.classList.remove('g-sync');
     g.removeAttribute?.('aria-current');
   }
+  const index = nodeIndexForAddress(nodes, addr);
+  if (index < 0) return null;
+  const id = String(nodes[index].id);
   const target = [...graphRoot.querySelectorAll('.g-node')].find((g) => g.getAttribute('data-node-id') === id) || null;
   if (target) {
     target.classList.add('g-sync');

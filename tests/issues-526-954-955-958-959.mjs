@@ -101,7 +101,7 @@ import { resolveABIPlugin } from '../js/targets/abi/index.js';
     args:[{ type:'uint64_t', bits:64 }, { type:'__int128', bits:128, alignmentBytes:16 }],
   } });
   assert.equal(result.arguments[0].reg, 'x0');
-  assert.deepEqual(result.arguments[1].regs, ['x1','x2']);
+  assert.deepEqual(result.arguments[1].regs, ['x2','x3']);
 }
 
 // #959: Apple anonymous variadic arguments are stack-only; do not inherit the
@@ -172,7 +172,7 @@ import { resolveABIPlugin } from '../js/targets/abi/index.js';
   const defaultInteger = classifyMicrosoftVectorcallCallReturn({ callPrototype:{
     callingConvention:'__vectorcall', returnType:'int', returnsValue:true,
   } });
-  assert.deepEqual(defaultInteger, { reg:'rax', bits:64 });
+  assert.deepEqual(defaultInteger, { reg:'rax', bits:32 });
 }
 
 // #955: ABI derives mandatory hidden sret from authoritative aggregate layout;

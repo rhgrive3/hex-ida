@@ -23,10 +23,10 @@ function executableLine(raw) {
   return line && !line.startsWith('*') && !line.startsWith('/*') ? line : '';
 }
 
-const x86Register = /['"](?:r(?:ax|bx|cx|dx|si|di|bp|sp|8|9|10|11|12|13|14|15)|e(?:ax|bx|cx|dx|si|di|bp|sp)|[bcd][lh]|xmm\d+|ymm\d+|mxcsr|rflags|cf|zf|sf|of|pf|af)['"]/i;
+const x86Register = /['"](?:r(?:ax|bx|cx|dx|si|di|bp|sp|8|9|10|11|12|13|14|15)|e(?:ax|bx|cx|dx|si|di|bp|sp)|[cd][lh]|bh|xmm\d+|ymm\d+|mxcsr|rflags|cf|zf|sf|of|pf|af)['"]/i;
 const x86ConditionSuffix = '(?:o|no|b|nae|c|nb|ae|nc|e|z|ne|nz|be|na|nbe|a|s|ns|p|pe|np|po|l|nge|nl|ge|le|ng|nle|g|cc)';
 const x86Mnemonic = new RegExp(`['"](?:adc|sbb|cmpxchg|xadd|movzx|movsx|movsxd|set${x86ConditionSuffix}|cmov${x86ConditionSuffix}|ucomiss|ucomisd|addss|addsd|movaps|movups|vxorps|vzeroupper)['"]`, 'i');
-const x86AlRegister = /(?:\b(?:register|reg)(?:Name|Id)?\b[^\n]*['"]al['"]|['"]al['"][^\n]*\b(?:register|reg)(?:Name|Id)?\b)/i;
+const x86AlRegister = /(?:\b(?:register|reg)(?:Name|Id)?\b[^\n]*['"](?:al|bl)['"]|['"](?:al|bl)['"][^\n]*\b(?:register|reg)(?:Name|Id)?\b)/i;
 const branchContext = /(?:===|!==|==|!=|\bcase\b|\bswitch\b|\.includes\s*\(|\.has\s*\(|\.get\s*\()/;
 
 function isX86SpecificBranch(line) {

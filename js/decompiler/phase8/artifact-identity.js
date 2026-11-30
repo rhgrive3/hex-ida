@@ -235,9 +235,13 @@ function snapshotArtifactOptions(value, active = new WeakSet(), done = new WeakM
       done.set(value, out);
       return out;
     }
-    if (value instanceof RegExp || Object.prototype.toString.call(value) === '[object RegExp]') {
+    const isRegExpValue = (() => {
+      if (value instanceof RegExp) return true;
+      try { Object.getOwnPropertyDescriptor(RegExp.prototype, 'dotAll').get.call(value); return value !== RegExp.prototype; } catch { return false; }
+    })();
+    if (isRegExpValue) {
       failOnEnumerableOwnProperties(descriptors, 'regexp');
-      const out = Object.freeze({ $type: 'RegExp', source: RegExp.prototype.source ? Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(value) : String(value.source), flags: Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(value) });
+      const out = Object.freeze({ $type: 'RegExp', source: Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(value), flags: Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(value) });
       done.set(value, out);
       return out;
     }
@@ -247,7 +251,8 @@ function snapshotArtifactOptions(value, active = new WeakSet(), done = new WeakM
       done.set(value, out);
       return out;
     }
-    if (value instanceof Error || Object.prototype.toString.call(value) === '[object Error]') {
+    const isErrorValue = value instanceof Error || (typeof Error.isError === 'function' && Error.isError(value));
+    if (isErrorValue) {
       failOnEnumerableOwnProperties(descriptors, 'error');
       const out = Object.freeze({ $type: 'Error', name: String(value.name), message: String(value.message) });
       done.set(value, out);

@@ -924,6 +924,7 @@ export class InvestigationService {
         textLo:wasmInputs.textLo ?? undefined,
         textHi:wasmInputs.textHi ?? undefined,
         apisByFunc:wasmInputs.apisByFunc ?? undefined,
+        pointerFormat:wasmInputs?.pointerFormat ?? undefined,
         architecture:wasmInputs.architecture || storeValue(this.app, 'architecture') || this.app.currentSlice?.()?.capability?.architecture || sliceInfo?.architecture || null,
         analyze:overviewAnalyzer,
         scanAccess:this.#globalAccessScanner(options.signal || null),

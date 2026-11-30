@@ -58,7 +58,7 @@ function portableProjectWith(sessions) {
   return createHexProject({ binary: { hash: BINARY_HASH, metadata: null }, investigationSessions: sessions });
 }
 
-function makeApp({ contentHash = null, sessionStore = new InvestigationSessionStore() } = {}) {
+function makeApp({ contentHash = BINARY_HASH, sessionStore = new InvestigationSessionStore() } = {}) {
   return {
     sessionStore,
     app: {

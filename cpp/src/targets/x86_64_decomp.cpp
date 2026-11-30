@@ -1,4 +1,5 @@
 #include "x86_64_decomp.hpp"
+#include "decompiler/user_context_apply.hpp"
 #include "../cfg/loop_engine.hpp"
 
 #if defined(HEX_UNIFIED_WASM)
@@ -61,12 +62,14 @@ const char* g_x86_last_text = nullptr;
 uint32_t g_x86_last_text_len = 0u;
 const HexLineMapEntry* g_x86_last_linemap = nullptr;
 uint32_t g_x86_last_linemap_count = 0u;
+bool g_x86_last_user_ctx_applied = false;
 
 void clear_x86_last_output() {
   g_x86_last_text = nullptr;
   g_x86_last_text_len = 0u;
   g_x86_last_linemap = nullptr;
   g_x86_last_linemap_count = 0u;
+  g_x86_last_user_ctx_applied = false;
 }
 
 // x86_64 GPR indices:
@@ -4167,17 +4170,39 @@ HexStatus hex_engine_decompile_x86_64(
         func_name_utf8, func_name_len, base_addr, local_name, sizeof(local_name));
   }
 
+  auto apply_x86_user_ctx = [&]() {
+    g_x86_last_user_ctx_applied = false;
+    if (!g_x86_last_text || g_x86_last_text_len == 0u) return;
+    const auto& uctx = hex::decompiler::active_user_decompile_context();
+    if (!hex::decompiler::user_context_is_active(uctx)) return;
+    char* shared_buf = hex::decompiler::user_context_shared_out_buf();
+    uint32_t applied_len = 0u;
+    if (hex::decompiler::apply_user_context_to_text(
+            uctx, g_x86_last_text, g_x86_last_text_len, g_x86_last_linemap, g_x86_last_linemap_count,
+            shared_buf, hex::decompiler::kUserContextOutBufCap,
+            &applied_len) == HEX_OK) {
+      g_x86_last_text = shared_buf;
+      g_x86_last_text_len = applied_len;
+      g_x86_last_user_ctx_applied = true;
+    }
+  };
+
   // Fast path: strict structured C emitter for small clean functions (preserves 100% compatibility).
   if (byte_len <= kMaxX86Bytes) {
     const HexStatus strict_st = try_emit_x86_64_strict(
         bytes, byte_len, base_addr, local_name, local_name_len, abi_id, emit_flags);
-    if (strict_st == HEX_OK) return HEX_OK;
+    if (strict_st == HEX_OK) {
+      apply_x86_user_ctx();
+      return HEX_OK;
+    }
   }
 
   // General fallback: handles 100% of real-world x86-64 functions up to 32 KiB / 4,096 insns.
   clear_x86_last_output();
-  return try_emit_x86_64_general(
+  const HexStatus gen_st = try_emit_x86_64_general(
       bytes, byte_len, base_addr, local_name, local_name_len, abi_id);
+  if (gen_st == HEX_OK) apply_x86_user_ctx();
+  return gen_st;
 }
 
 HEX_WASM_EXPORT("hex_x86_64_decomp_get_text_ptr")
@@ -4198,6 +4223,11 @@ const HexLineMapEntry* hex_x86_64_decomp_get_linemap_ptr(void) {
 HEX_WASM_EXPORT("hex_x86_64_decomp_get_linemap_count")
 uint32_t hex_x86_64_decomp_get_linemap_count(void) {
   return g_x86_last_linemap_count;
+}
+
+HEX_WASM_EXPORT("hex_x86_64_decomp_was_user_ctx_applied")
+uint32_t hex_x86_64_decomp_was_user_ctx_applied(void) {
+  return g_x86_last_user_ctx_applied ? 1u : 0u;
 }
 
 }  // extern "C"

@@ -91,7 +91,7 @@
 
   const isPrefetchImmediate = (w) => masked(w, 0xffc00000) === 0xf9800000;
   const isPrefetchUnscaled = (w) => masked(w, 0xffe00c00) === 0xf8800000;
-  const isPrefetchRegister = (w) => masked(w, 0xffe00c00) === 0xf8a00800;
+  const isPrefetchRegister = (w) => masked(w, 0xffe00c00) === 0xf8a00800 && ((w >>> 14) & 1) === 1;
   const isPrefetchLiteral = (w) => masked(w, 0x3b000000) === 0x18000000
     && ((w >>> 30) & 3) === 3 && ((w >>> 26) & 1) === 0;
 
@@ -106,13 +106,13 @@
   function isCallImm(w) { return masked(w, 0xfc000000) === 0x94000000; }
   function isBranchImm(w) { return masked(w, 0xfc000000) === 0x14000000; }
   function isRet(w) { return masked(w, 0xfffffc1f) === 0xd65f0000 || masked(w, 0xfffffbff) === 0xd65f0bff; }
-  function isBr(w) { return masked(w, 0xfffffc1f) === 0xd61f0000 || masked(w, 0xfffff81f) === 0xd61f081f || masked(w, 0xffe0f800) === 0xd7000800; }
+  function isBr(w) { return masked(w, 0xfffffc1f) === 0xd61f0000 || masked(w, 0xfffff81f) === 0xd61f081f || masked(w, 0xfffff800) === 0xd71f0800; }
 
   /** blr / blraa / blrab — 行き先が実行時に決まる呼び出し。 */
   function isIndirectCall(w) {
     if (masked(w, 0xfffffc1f) === 0xd63f0000) return true;         // blr
-    if (masked(w, 0xfffff800) === 0xd63f0800) return true;         // blraaz / blrabz
-    if (masked(w, 0xffe0f800) === 0xd7200800) return true;         // blraa / blrab
+    if (masked(w, 0xfffff81f) === 0xd63f081f) return true;         // blraaz / blrabz
+    if (masked(w, 0xfffff800) === 0xd73f0800) return true;         // blraa / blrab
     return false;
   }
 
@@ -178,6 +178,7 @@
     }
     // LDR/LDRB/LDRH/STR… (immediate, unsigned offset) — 倍率は転送サイズで決まる
     if (masked(w, 0x3b000000) === 0x39000000) {
+      if (!singleTransferSizeOpcValid(w)) return null;
       const scale = transferScale(w);
       const isLoad = transferIsLoad(w);
       const prefetch = isPrefetchImmediate(w);
@@ -207,6 +208,23 @@
     const vector = ((w >>> 26) & 1) === 1;
     const opcHigh = (w >>> 23) & 1;
     return vector && opcHigh ? size + 4 : size;
+  }
+
+  function singleTransferSizeOpcValid(w) {
+    const size = (w >>> 30) & 3;
+    const vector = ((w >>> 26) & 1) === 1;
+    const opc = (w >>> 22) & 3;
+    if (!vector) {
+      if (opc === 3 && size >= 2) return false;
+      return true;
+    }
+    return transferScale(w) <= 4;
+  }
+
+  function isSingleTransferPrefetchBits(w) {
+    return ((w >>> 26) & 1) === 0
+      && ((w >>> 30) & 3) === 3
+      && ((w >>> 22) & 3) === 2;
   }
 
   /**
@@ -242,19 +260,28 @@
       if (((w >>> 12) & 0xf) < LSE_OP_NAMES.length) return KIND.ATOMIC;
     }
     if (masked(w, 0x3a000000) === 0x28000000) {
-      if (((w >>> 30) & 3) === 3) return KIND.OTHER;
+      const opc = (w >>> 30) & 3;
+      const vector = ((w >>> 26) & 1) === 1;
+      const index = (w >>> 23) & 3;
+      if (opc === 3 || (index === 0 && !vector && opc === 1)) return KIND.OTHER;
       return ((w >>> 22) & 1) === 1 ? KIND.LOAD : KIND.STORE;
     }
     if (masked(w, 0x3b000000) === 0x39000000) {
-      if (isPrefetchImmediate(w)) return KIND.OTHER;
+      if (!singleTransferSizeOpcValid(w) || isPrefetchImmediate(w)) return KIND.OTHER;
       return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
     }
     if (masked(w, 0x3b200000) === 0x38000000) {
-      if (isPrefetchUnscaled(w)) return KIND.OTHER;
+      if (!singleTransferSizeOpcValid(w)
+        || isSingleTransferPrefetchBits(w)
+        || (((w >>> 26) & 1) === 1 && ((w >>> 10) & 3) === 2)) {
+        return KIND.OTHER;
+      }
       return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
     }
     if (masked(w, 0x3b200c00) === 0x38200800) {
-      if (isPrefetchRegister(w)) return KIND.OTHER;
+      if (((w >>> 14) & 1) === 0 || !singleTransferSizeOpcValid(w) || isSingleTransferPrefetchBits(w)) {
+        return KIND.OTHER;
+      }
       return transferIsLoad(w) ? KIND.LOAD : KIND.STORE;
     }
     return KIND.OTHER;
@@ -357,7 +384,7 @@ acquire, release,
       const vector = ((w >>> 26) & 1) === 1;
       const index = (w >>> 23) & 3;
       const mode = index === 1 ? 'post' : index === 3 ? 'pre' : 'offset';
-      if (opc === 3) return null;
+      if (opc === 3 || (index === 0 && !vector && opc === 1)) return null;
       // FEAT_MTE STGP: opc=01, VR=0, L=0. It stores two 64-bit registers plus
       // the allocation tag and scales its signed offset by the 16-byte tag
       // granule, not by 4 like an integer W pair (#3975).
@@ -383,6 +410,7 @@ acquire, release,
     }
     // Unsigned immediate (the most common scalar/SIMD form).
     if (masked(w, 0x3b000000) === 0x39000000) {
+      if (!singleTransferSizeOpcValid(w)) return null;
       const scale = transferScale(w);
       const prefetch = isPrefetchImmediate(w);
       const load = !prefetch && transferIsLoad(w);
@@ -394,9 +422,13 @@ acquire, release,
     }
     // Pre/post/unscaled immediate.
     if (masked(w, 0x3b200000) === 0x38000000) {
-      const prefetch = isPrefetchUnscaled(w);
-      const load = !prefetch && transferIsLoad(w);
+      if (!singleTransferSizeOpcValid(w)) return null;
       const kind = (w >>> 10) & 3;
+      const prefetch = isSingleTransferPrefetchBits(w);
+      if (prefetch && kind !== 0) return null;
+      const vector = ((w >>> 26) & 1) === 1;
+      if (vector && kind === 2) return null;
+      const load = !prefetch && transferIsLoad(w);
       const imm9 = signExtend32((w >>> 12) & 0x1ff, 9);
       return {
         load, store: !load && !prefetch, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1,
@@ -405,7 +437,8 @@ acquire, release,
       };
     }
     if (masked(w, 0x3b200c00) === 0x38200800) {
-      const prefetch = isPrefetchRegister(w);
+      if (((w >>> 14) & 1) === 0 || !singleTransferSizeOpcValid(w)) return null;
+      const prefetch = isSingleTransferPrefetchBits(w);
       const load = !prefetch && transferIsLoad(w);
       return {
         load, store: !load && !prefetch, size: 1 << transferScale(w), vector: ((w >>> 26) & 1) === 1,
@@ -427,7 +460,14 @@ acquire, release,
     return isLogicImm(w) && ((w >>> 29) & 3) === 1 && rn(w) === 31;
   }
   function isLogicShifted(w) { return masked(w, 0x1f000000) === 0x0a000000; }
-  function isMoveWide(w) { return masked(w, 0x1f800000) === 0x12800000; }
+  function isMoveWide(w) {
+    if (masked(w, 0x1f800000) !== 0x12800000) return false;
+    const opc = (w >>> 29) & 3;
+    if (opc === 1) return false;
+    const is64 = ((w >>> 31) & 1) === 1;
+    const hw = (w >>> 21) & 3;
+    return is64 || hw < 2;
+  }
   function isBitfield(w) { return masked(w, 0x1f800000) === 0x13000000; }
   function isDp3(w) { return masked(w, 0x1f000000) === 0x1b000000; }      // madd / msub / smull …
   function isDp2(w) { return masked(w, 0x5fe00000) === 0x1ac00000; }      // udiv / sdiv / lslv …

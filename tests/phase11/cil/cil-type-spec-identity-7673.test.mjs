@@ -158,7 +158,7 @@ assert.deepEqual(decodeTypeSpec([0x0f, 0x01]), {
   stackType: 'native-int', pointee: { stackType: 'void' },
 });
 // ARRAY rank/size/lower-bound identity.
-assert.deepEqual(decodeTypeSpec([0x14, 0x08, 0x02, 0x00, 0x02, 0x01, 0x01]), {
+assert.deepEqual(decodeTypeSpec([0x14, 0x08, 0x02, 0x00, 0x02, 0x02, 0x02]), {
   stackType: 'object-ref',
   arrayShape: { rank: 2, sizes: [], lowerBounds: [1, 1] },
   elementType: { stackType: 'int32', bits: 32, primitive: 'i4' },

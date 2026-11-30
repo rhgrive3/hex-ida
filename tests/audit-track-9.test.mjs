@@ -301,7 +301,7 @@ test('[T9-P1-1] showPatches & showPatchEditor enforce capability.supported === t
   assert.match(toolsSrc, /export function showPatches\(app,\s*targetAddr\s*=\s*null\)/);
   assert.match(toolsSrc, /if \(capability\.supported === true\)/);
   assert.match(toolsSrc, /if \(capability\.supported !== true\)/);
-  assert.match(toolsSrc, /showPatchEditor\(app,\s*addr,\s*insn,\s*\{\s*onChange:\s*render\s*\}\)/);
+  assert.match(toolsSrc, /showPatchEditor\(app,\s*(?:addr|targetAddr),\s*(?:insn|null),\s*\{\s*onChange:\s*render\s*\}\)/);
   assert.match(productSrc, /showPatches\(app,\s*addr\)/);
 
   await withMiniDom(async () => {

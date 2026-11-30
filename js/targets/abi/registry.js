@@ -15,17 +15,17 @@ const APPLE_ARM64E_PLATFORMS = new Set([
 const RISCV_PROFILE_SELECTORS = new Set(['lp64', 'lp64f', 'lp64d']);
 
 const STRICT_PROTOTYPE_METADATA_ABIS = new Set([
-  'sysv-amd64', 'sysv-amd64-ilp32', 'microsoft-x64', 'microsoft-vectorcall', 'darwin-arm64',
+  'sysv-amd64', 'sysv-amd64-ilp32', 'microsoft-x64', 'microsoft-vectorcall', 'darwin-arm64', 'darwin-swift-arm64',
   'lp64', 'lp64f', 'lp64d', 'aapcs64-ilp32',
 ]);
 const ABI_STRING_METADATA_FIELDS = new Set([
   'type', 'name', 'kind', 'abiClass', 'class',
   'callingConvention', 'convention', 'cc',
   'returnType', 'resultType', 'ret', 'result',
-  'returnClass', 'resultClass',
+  'returnClass', 'resultClass', 'swiftRole',
 ]);
 const ABI_INTEGER_METADATA_FIELDS = new Set([
-  'bits', 'sizeBits', 'returnBits', 'elementBits', 'memberBits',
+  'bits', 'sizeBits', 'returnBits', 'returnBytes', 'elementBits', 'memberBits',
   'alignmentBytes', 'alignBytes', 'alignment',
   'lmul', 'LMUL', 'tupleCount', 'nf',
   'byteOffset', 'offsetBytes', 'offset',
@@ -39,6 +39,8 @@ const ABI_BOOLEAN_METADATA_FIELDS = new Set([
   'fixedLengthVector', 'signed', 'returnsValue', 'void', 'indirectResult',
   'variadic', 'varargs', 'named', 'unnamed', 'mayContainPointers',
   'containsPointers', 'returnTrivialForCalls', 'returnNonTrivialForCalls',
+  'swiftSelf', 'swiftself', 'swiftError', 'swifterror', 'swiftAsync', 'swiftasync',
+  'swiftThrows', 'throws', 'async',
 ]);
 const ABI_STRING_ARRAY_METADATA_FIELDS = new Set([
   'eightbyteClasses', 'abiClasses', 'returnEightbyteClasses',
@@ -664,6 +666,10 @@ export function findABIPlugin({ id = null, architecture = null, platform = null,
       return abiPlugin('unknown');
     }
     const platformId = canonicalId(platform);
+    if (arch === 'arm64e' && (!APPLE_ARM64E_PLATFORMS.has(platformId)
+      || (explicit.id !== 'darwin-arm64' && explicit.id !== 'darwin-swift-arm64'))) {
+      return abiPlugin('unknown');
+    }
     if (platformId) {
       let matches = false;
       try {

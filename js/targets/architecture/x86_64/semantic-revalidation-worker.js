@@ -63,25 +63,32 @@ async function decoder() {
       printErr:() => {},
     });
     globalThis.HexX86CapstoneStructured.verifyVersion(M);
-    const handlePointer = M._malloc(4);
+    let handlePointer = 0;
     let outputPointer = 0;
+    let opened = false;
     try {
+      handlePointer = M._malloc(4);
+      if (!handlePointer) throw new Error('x86-semantic-revalidation-alloc-failed');
       const rc = M.ccall('cs_open', 'number', ['number','number','pointer'], [
         M.ARCH_X86,
         M.MODE_64 | M.MODE_LITTLE_ENDIAN,
         handlePointer,
       ]);
       if (rc !== 0) throw new Error(`x86-semantic-function-capstone-open:${rc}`);
+      opened = true;
       const handle = M.getValue(handlePointer, 'i32');
       M.ccall('cs_option', 'number', ['number','number','number'], [handle, M.OPT_SKIPDATA, M.OPT_OFF]);
       const detailRc = M.ccall('cs_option', 'number', ['number','number','number'], [handle, M.OPT_DETAIL, M.OPT_ON]);
       if (detailRc !== 0) throw new Error(`x86-semantic-function-capstone-detail:${detailRc}`);
       outputPointer = M._malloc(4);
+      if (!outputPointer) throw new Error('x86-semantic-revalidation-alloc-failed');
       return Object.freeze({ M, handle, handlePointer, outputPointer });
     } catch (error) {
       if (outputPointer) M._free(outputPointer);
-      try { M.ccall('cs_close', 'number', ['pointer'], [handlePointer]); } catch { /* preserve initialization failure */ }
-      M._free(handlePointer);
+      if (opened && handlePointer) {
+        try { M.ccall('cs_close', 'number', ['pointer'], [handlePointer]); } catch { /* preserve initialization failure */ }
+      }
+      if (handlePointer) M._free(handlePointer);
       throw error;
     }
   })().catch((error) => { decoderPromise = null; throw error; });
@@ -105,6 +112,7 @@ async function revalidateAndAnalyze(message) {
   const { markReceiverRevalidatedX86Row } = await provenanceModulePromise;
   if (cancelledIds.has(message.id)) return null;
   const buffer = M._malloc(15);
+  if (!buffer) throw new Error('x86-semantic-revalidation-alloc-failed');
   const instructions = [];
   try {
     for (const expected of serialized.rows) {
@@ -136,7 +144,7 @@ async function revalidateAndAnalyze(message) {
       }
     }
   } finally {
-    M._free(buffer);
+    if (buffer) M._free(buffer);
   }
   if (instructions.length !== serialized.rows.length) {
     throw new Error('x86-semantic-function-decoder-revalidation-incomplete');

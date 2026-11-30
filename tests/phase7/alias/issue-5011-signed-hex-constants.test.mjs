@@ -39,7 +39,7 @@ function canonicalProofFor(constantValue) {
 test('signed hex and signed decimal spellings agree exactly in A2 points-to (#5011)', () => {
   const decimal = pointsToWithConstant('-16');
   assert.ok(decimal?.exact, 'decimal negative constant must stay exact');
-  assert.equal(decimal.min, 2n ** 64n - 16n);
+  assert.equal(decimal.min, -16n);
   const positive = pointsToWithConstant('16');
   assert.ok(positive?.exact, 'positive decimal constant must stay exact');
   assert.equal(positive.min, 16n);

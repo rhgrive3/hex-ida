@@ -114,7 +114,7 @@
     "wave3:test": "node --test tests/wave3-arm64-emu-effects-deobf.test.mjs tests/wave3-cff-mba-deobf.test.mjs tests/wave3-hexsig-til-analyze.test.mjs tests/wave3-wasm-engine-bridge.test.mjs",
     "wave4:test": "node --test tests/wave4-decompile-cleanview-pretty.test.mjs tests/wave4-pipeline-idioms-dce-dataflow.test.mjs tests/wave4-rebuild-shifted-diff-alias.test.mjs tests/wave4-symbolic-interproc-egraph-memory.test.mjs",
     "wave5:test": "node --test tests/wave5-ai-context-local-window.test.mjs tests/wave5-ai-provider-registry.test.mjs tests/wave5-app-panels-provenance.test.mjs tests/wave5-ui-workbench-css.test.mjs",
-    "wiring:test": "node --test tests/browser-rtti-wiring.test.mjs tests/ui-wiring-completeness.test.mjs tests/dwarf-and-rename-wiring.test.mjs",
+    "wiring:test": "node --test tests/browser-rtti-wiring.test.mjs tests/ui-wiring-completeness.test.mjs tests/dwarf-and-rename-wiring.test.mjs tests/cross-pr-wiring-consistency.test.mjs",
     "full-review:test": "node --test tests/full-review-track-01.test.mjs tests/full-review-track-02.test.mjs tests/full-review-track-03.test.mjs tests/full-review-track-04.test.mjs tests/full-review-track-05.test.mjs tests/full-review-track-06.test.mjs tests/full-review-track-07.test.mjs tests/full-review-track-08.test.mjs tests/full-review-track-09.test.mjs tests/full-review-track-10.test.mjs"
   },
   "devDependencies": {

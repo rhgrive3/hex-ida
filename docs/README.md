@@ -1,6 +1,6 @@
 # Hex ドキュメント目次
 
-本ディレクトリには、**Hex ユニバーサルバイナリ解析プラットフォーム**の現行仕様・アーキテクチャ・サポート真実性・開発ガードレール・運用ガイドを格納しています。すべてのドキュメントは 2026-11-28 時点の実装および機械可読契約に合わせて維持されます。
+本ディレクトリには、**Hex ユニバーサルバイナリ解析プラットフォーム**の現行仕様・アーキテクチャ・サポート真実性・開発ガードレール・運用ガイドを格納しています。すべてのドキュメントは 2026-11-29 時点の実装および機械可読契約に合わせて維持されます。
 
 ## ルートドキュメント
 
@@ -36,7 +36,7 @@
 - [`PHASE9_SOLVER_BACKED_VERIFICATION_IMPLEMENTATION_GUIDE.ja.md`](PHASE9_SOLVER_BACKED_VERIFICATION_IMPLEMENTATION_GUIDE.ja.md) — ソルバー検証（Solver-backed Verification）実装ガイド
 - [`PHASE9_SOLVER_BACKEND_ADR.md`](PHASE9_SOLVER_BACKEND_ADR.md) — ADR-0009: ソルバーバックエンド構成・プロバイダ選定
 - [`PHASE9_WORKER_PROMPTS.ja.md`](PHASE9_WORKER_PROMPTS.ja.md) — ソルバー検証モジュール・検証コマンド リファレンス
-- [`design/openjev-boundary-referee.md`](design/openjev-boundary-referee.md) — OpenJev アドバイザリ・境界レフェリー設計
+- [`design/openjev-boundary-referee.md`](design/openjev-boundary-referee.md) — OpenJev アドバイザリ・境界レフェリー設計（現在使用停止中）
 - [`PUBLIC_COMPETITOR_BENCHMARK.md`](PUBLIC_COMPETITOR_BENCHMARK.md) — 公開ベンチマーク仕様
 
 ## 開発プロセス・互換性ガードレール・CI

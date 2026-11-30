@@ -334,6 +334,6 @@ test('T3-P2-3: needsParens checks balanced outer parens for (a + b) * (c + d)', 
 
   const out = decompileLegacy(model, { rowOfAddress, addrOfRow, symbolFor });
   const text = decompiledText(out);
-  assert.match(text, /sin\(\(double\)\(\([^)]+\)\s*\*\s*\([^)]+\)\)\)/,
+  assert.match(text, /sin\(\(double\)\((?:\([^)]+\)|v\d+)\s*\*\s*\([^)]+\)\)\)/,
     `(a + b) * (c + d) must be wrapped in outer parens for (double) cast; got:\n${text}`);
 });

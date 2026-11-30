@@ -116,15 +116,11 @@ else
   fi
 fi
 
-set +e
-grep -zEq "$pattern" "$changed_file"
-match_status=$?
-set -e
-case "$match_status" in
-  0) printf 'true\n' ;;
-  1) printf 'false\n' ;;
-  *)
-    echo 'impact path matching failed' >&2
-    exit 2
-    ;;
-esac
+matched='false'
+while IFS= read -r -d '' changed_path; do
+  if [[ "$changed_path" =~ $pattern ]]; then
+    matched='true'
+    break
+  fi
+done < "$changed_file"
+printf '%s\n' "$matched" 

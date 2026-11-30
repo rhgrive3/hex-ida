@@ -188,10 +188,17 @@ class FakeElement {
   dispatchEvent(event) {
     const evt = typeof event === 'string' ? { type:event } : { ...event };
     evt.target = evt.target || this;
-    evt.currentTarget = this;
+    let stopped = false;
     evt.preventDefault = evt.preventDefault || (() => {});
-    evt.stopPropagation = evt.stopPropagation || (() => {});
-    for (const fn of [...(this._listeners.get(evt.type) || [])]) fn(evt);
+    const origStop = evt.stopPropagation;
+    evt.stopPropagation = () => { stopped = true; origStop?.(); };
+    let cur = this;
+    while (cur && !stopped) {
+      evt.currentTarget = cur;
+      for (const fn of [...(cur._listeners.get(evt.type) || [])]) fn(evt);
+      if (evt.bubbles === false) break;
+      cur = cur.parentElement;
+    }
     return true;
   }
   click() {

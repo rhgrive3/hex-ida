@@ -19,8 +19,23 @@ const MODRM_OPS = new Set([
   0x88, 0x89, 0x8a, 0x8b, 0x8d,
   0x81, 0x83, 0x85, 0x01, 0x03,
   0x29, 0x2b, 0x31, 0x33, 0x39,
-  0x3b, 0xc7, 0xff,
+  0x3b, 0xc1, 0xc7, 0xff,
 ]);
+
+function x64TwoByteHasModrm(op2) {
+  // CMOVcc (40..4F), SETcc (90..9F), MOVZX (B6/B7), MOVSX (BE/BF), IMUL (AF),
+  // multi-byte NOP (1F), BT*/BSF/BSR (A3/AB/B3/BB/BC/BD), SSE mov/arith (10..17, 28..2F)
+  if (op2 >= 0x40 && op2 <= 0x4f) return true;
+  if (op2 >= 0x90 && op2 <= 0x9f) return true;
+  if (op2 === 0xb6 || op2 === 0xb7 || op2 === 0xbe || op2 === 0xbf || op2 === 0xaf || op2 === 0x1f) {
+    return true;
+  }
+  if (op2 === 0xa3 || op2 === 0xab || op2 === 0xb3 || op2 === 0xbb || op2 === 0xbc || op2 === 0xbd) {
+    return true;
+  }
+  if ((op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2f)) return true;
+  return false;
+}
 
 /**
  * Normalize an x86-64 function slice matching C++ `normalize_x64_slice` byte-for-byte:
@@ -44,6 +59,32 @@ export function normalizeX8664Prologue(codeBytes, opts = {}) {
       pattern[start + k] = 0;
       mask[start + k] = 0;
     }
+  }
+
+  function consumeX64Modrm(p) {
+    if (p >= normLen) return normLen;
+    const modrm = bytes[p++];
+    const mod = (modrm >>> 6) & 3;
+    const rm = modrm & 7;
+
+    let sibDisp32 = false;
+    if (mod !== 3 && rm === 4) {
+      if (p >= normLen) return normLen;
+      const sib = bytes[p++];
+      if (mod === 0 && (sib & 7) === 5) {
+        sibDisp32 = true; // Mandatory 4-byte disp32 with no base register
+      }
+    }
+
+    if (mod === 0 && rm === 5) {
+      maskRange(p, 4); // RIP-relative disp32
+      p = (p + 4 <= normLen) ? (p + 4) : normLen;
+    } else if (sibDisp32 || mod === 2) {
+      p = (p + 4 <= normLen) ? (p + 4) : normLen;
+    } else if (mod === 1) {
+      p = (p + 1 <= normLen) ? (p + 1) : normLen;
+    }
+    return p;
   }
 
   const tokens = [];
@@ -122,6 +163,22 @@ export function normalizeX8664Prologue(codeBytes, opts = {}) {
         pos = (p + 4 <= normLen) ? (p + 4) : normLen;
         continue;
       }
+      if (op2 === 0xba) {
+        // BT/BTS/BTR/BTC r/m, imm8
+        p = consumeX64Modrm(p);
+        p = (p + 1 <= normLen) ? (p + 1) : normLen;
+        tokens.push(TOK_ARITH | op2);
+        cArith++;
+        pos = p;
+        continue;
+      }
+      if (x64TwoByteHasModrm(op2)) {
+        p = consumeX64Modrm(p);
+        tokens.push(TOK_ARITH | op2);
+        cArith++;
+        pos = p;
+        continue;
+      }
       tokens.push(TOK_ARITH | op2);
       cArith++;
       pos = p;
@@ -153,24 +210,12 @@ export function normalizeX8664Prologue(codeBytes, opts = {}) {
 
     // Common ModRM instructions
     if (MODRM_OPS.has(op) && p < normLen) {
-      const modrm = bytes[p++];
-      const mod = (modrm >>> 6) & 3;
-      const rm = modrm & 7;
-      if (mod !== 3 && rm === 4 && p < normLen) {
-        p++; // SIB byte
-      }
-      if (mod === 0 && rm === 5) {
-        maskRange(p, 4); // RIP-relative disp32
-        p += 4;
-      } else if (mod === 1) {
-        p += 1;
-      } else if (mod === 2) {
-        p += 4;
-      }
-      if (op === 0x83) {
-        p += 1;
+      p = consumeX64Modrm(p);
+      if (op === 0x83 || op === 0xc1) {
+        p = (p + 1 <= normLen) ? (p + 1) : normLen;
       } else if (op === 0x81 || op === 0xc7) {
-        p += (has66 ? 2 : 4);
+        const ilen = has66 ? 2 : 4;
+        p = (p + ilen <= normLen) ? (p + ilen) : normLen;
       }
       if (op === 0x31 || op === 0x33) {
         tokens.push(TOK_BIT | op);
@@ -185,7 +230,7 @@ export function normalizeX8664Prologue(codeBytes, opts = {}) {
         tokens.push(TOK_ARITH | op);
         cArith++;
       }
-      pos = p <= normLen ? p : normLen;
+      pos = p;
       continue;
     }
 

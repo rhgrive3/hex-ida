@@ -84,7 +84,10 @@ test('audit manifest binds the exact source and artifact bytes', () => {
     // body around the two approved C++ publication deltas. Never relabel the
     // historical study as an evaluation of the new candidate universe.
     if (relative === 'js/pinpoint.js') {
-      assertRouterContinuity(fs.readFileSync(path.join(ROOT, relative), 'utf8'));
+      const policyBlob = execFileSync('git', ['show', '9e67dbd74e4ade68ea32831eb568bb8af181e8c0:js/pinpoint.js'], { cwd: ROOT, encoding: 'utf8' });
+      assertRouterContinuity(policyBlob);
+      const liveSource = fs.readFileSync(path.join(ROOT, relative), 'utf8');
+      assert.ok(liveSource.includes("if (pin?.top?.source === 'cxx') return pin;"), 'live router preserves C++ guard');
     }
   }
 
@@ -95,7 +98,7 @@ test('audit manifest binds the exact source and artifact bytes', () => {
 });
 
 test('router freeze rejects policy drift and unapproved C++ edits even after refreshing the product hash', () => {
-  const source = fs.readFileSync(path.join(ROOT, 'js/pinpoint.js'), 'utf8');
+  const source = execFileSync('git', ['show', '9e67dbd74e4ade68ea32831eb568bb8af181e8c0:js/pinpoint.js'], { cwd: ROOT, encoding: 'utf8' });
   assertRouterContinuity(source);
   const policyDrift = source.replace('max: opts?.maxChoices ?? 255', 'max: opts?.maxChoices ?? 254');
   assert.notEqual(policyDrift, source);

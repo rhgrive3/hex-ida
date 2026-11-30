@@ -71,9 +71,9 @@ function assertWidthInvariants(bundle) {
 
 // 3. Conditional branches @ 0xfffffffffffffffcn
 for (const condInst of [
-  { mnemonic: 'b.eq', address: LAST_WORD_ADDR, branchTarget: 0x0n, ops: [{ k: 'imm', value: 0x0n }], rawBytes: [0x20, 0x00, 0x00, 0x54] },
-  { mnemonic: 'cbz', address: LAST_WORD_ADDR, branchTarget: 0x0n, ops: [{ k: 'reg', cls: 'gp', num: 0, bits: 64, text: 'x0' }, { k: 'imm', value: 0x0n }], rawBytes: [0x20, 0x00, 0x00, 0xb4] },
-  { mnemonic: 'tbz', address: LAST_WORD_ADDR, branchTarget: 0x0n, ops: [{ k: 'reg', cls: 'gp', num: 0, bits: 64, text: 'x0' }, { k: 'imm', value: 0n }, { k: 'imm', value: 0x0n }], rawBytes: [0x20, 0x00, 0x00, 0x36] },
+  { mnemonic: 'b.eq', address: LAST_WORD_ADDR, branchTarget: 0x4n, ops: [{ k: 'imm', value: 0x4n }], rawBytes: [0x40, 0x00, 0x00, 0x54] },
+  { mnemonic: 'cbz', address: LAST_WORD_ADDR, branchTarget: 0x4n, ops: [{ k: 'reg', cls: 'gp', num: 0, bits: 64, text: 'x0' }, { k: 'imm', value: 0x4n }], rawBytes: [0x40, 0x00, 0x00, 0xb4] },
+  { mnemonic: 'tbz', address: LAST_WORD_ADDR, branchTarget: 0x4n, ops: [{ k: 'reg', cls: 'gp', num: 0, bits: 64, text: 'x0' }, { k: 'imm', value: 0n }, { k: 'imm', value: 0x4n }], rawBytes: [0x40, 0x00, 0x00, 0x36] },
 ]) {
   const bundle = liftArm64MachineEffects({
     instructionId: `repro:${condInst.mnemonic}`,

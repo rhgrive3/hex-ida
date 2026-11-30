@@ -226,8 +226,8 @@ HexAsmIslandEntry classify_arm64_word(uint64_t insn_va, uint32_t w) {
     e.flags = HEX_ASM_FLAG_SIDE_EFFECT | (is_eret ? HEX_ASM_FLAG_MAY_TRAP : 0u);
     return e;
   }
-  if ((w & 0xFFFFFB1Fu) == 0xD61F081Fu ||  // BRAAZ / BRABZ
-      (w & 0xFFFFFB1Fu) == 0xD63F081Fu) {  // BLRAAZ / BLRABZ
+  if ((w & 0xFFFFF81Fu) == 0xD61F081Fu ||  // BRAAZ / BRABZ
+      (w & 0xFFFFF81Fu) == 0xD63F081Fu) {  // BLRAAZ / BLRABZ
     const bool is_link = ((w & 0x00200000u) != 0u);
     const uint32_t rn = (w >> 5u) & 0x1Fu;
     e.kind = HEX_ASM_ISLAND_PAC;
@@ -236,8 +236,8 @@ HexAsmIslandEntry classify_arm64_word(uint64_t insn_va, uint32_t w) {
     e.flags = HEX_ASM_FLAG_SIDE_EFFECT | (is_link ? HEX_ASM_FLAG_CLOBBERS_MEM : 0u);
     return e;
   }
-  if ((w & 0xFFFFFB00u) == 0xD71F0800u ||  // BRAA / BRAB
-      (w & 0xFFFFFB00u) == 0xD73F0800u) {  // BLRAA / BLRAB
+  if ((w & 0xFFFFF800u) == 0xD71F0800u ||  // BRAA / BRAB
+      (w & 0xFFFFF800u) == 0xD73F0800u) {  // BLRAA / BLRAB
     const bool is_link = ((w & 0x00200000u) != 0u);
     const uint32_t rn = (w >> 5u) & 0x1Fu;
     const uint32_t rm = w & 0x1Fu;

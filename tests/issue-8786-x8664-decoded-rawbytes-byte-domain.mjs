@@ -43,8 +43,7 @@ for (const { label, value } of OUT_OF_DOMAIN) {
 }
 
 test('#8786 rejects a rawBytes hole and non-array-like object', () => {
-  const holey = [144];
-  holey.length = 2;
+  const holey = new Array(1);
   assert.throws(() => createX86DecodedInstruction(nopInput(holey)), (err) => (
     err instanceof TypeError && err.message === 'x86-decoded-instruction-invalid-raw-bytes'
   ));

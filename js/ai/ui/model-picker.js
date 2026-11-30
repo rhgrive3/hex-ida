@@ -32,8 +32,12 @@ function normalizeProviderId(value) {
 
 function normalizeEntry(raw, fallbackLabel) {
   if (raw == null) return null;
-  if (typeof raw === 'string') return { id: raw, label: fallbackLabel || raw, available: true };
-  const id = text(raw.id || raw.value || raw.name || raw.model || raw.slug);
+  if (typeof raw === 'string') {
+    const id = raw.trim();
+    if (!id) return null;
+    return { id, label: fallbackLabel || id, available: true };
+  }
+  const id = text(raw.id || raw.value || raw.name || raw.model || raw.slug).trim();
   if (!id) return null;
   return {
     id,

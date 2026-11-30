@@ -1,4 +1,5 @@
 #include "engine_runtime.hpp"
+#include "decompiler/user_context_apply.hpp"
 
 #if defined(HEX_HAS_DECOMP_PASSES)
 #include "decompiler/passes/arm64_simple_emit.hpp"
@@ -69,6 +70,24 @@ uint32_t g_last_text_len = 0u;
 const HexLineMapEntry* g_last_linemap = nullptr;
 uint32_t g_last_linemap_count = 0u;
 static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
+static bool g_last_user_ctx_applied = false;
+
+static void maybe_apply_user_ctx_to_arm64_output() {
+  g_last_user_ctx_applied = false;
+  if (!g_last_text || g_last_text_len == 0u) return;
+  const auto& uctx = hex::decompiler::active_user_decompile_context();
+  if (!hex::decompiler::user_context_is_active(uctx)) return;
+  char* shared_buf = hex::decompiler::user_context_shared_out_buf();
+  uint32_t applied_len = 0u;
+  if (hex::decompiler::apply_user_context_to_text(
+          uctx, g_last_text, g_last_text_len, g_last_linemap, g_last_linemap_count,
+          shared_buf, hex::decompiler::kUserContextOutBufCap,
+          &applied_len) == HEX_OK) {
+    g_last_text = shared_buf;
+    g_last_text_len = applied_len;
+    g_last_user_ctx_applied = true;
+  }
+}
 
 constexpr uint32_t kFlagVarId = 32u;
 constexpr uint32_t kTempVarBase = 64u;
@@ -114,7 +133,8 @@ HexStatus try_specialized_arm64_passes(
     }
     if (kPasses[i].fn == &hex::decompiler::passes::try_emit_arm64_ir_pipeline &&
         ((emit_flags & HEX_EMIT_FLAG_DISABLE_IR_PIPELINE) != 0u ||
-         (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u)) {
+         ((emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u &&
+          (emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) == 0u))) {
       continue;
     }
     g_emit_arena.reset();
@@ -132,6 +152,7 @@ HexStatus try_specialized_arm64_passes(
       g_last_linemap = lm;
       g_last_linemap_count = lm_cnt;
       g_last_loss_flags = hex::decompiler::passes::get_general_loss_flags();
+      maybe_apply_user_ctx_to_arm64_output();
       return HEX_OK;
     }
   }
@@ -145,6 +166,7 @@ void clear_last_output() {
   g_last_linemap = nullptr;
   g_last_linemap_count = 0u;
   g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
+  g_last_user_ctx_applied = false;
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::reset_general_loss_flags();
 #endif
@@ -1088,6 +1110,7 @@ HexStatus hex_engine_decompile_arm64(
   g_last_text_len = hex_decomp_get_text_len();
   g_last_linemap = hex_decomp_get_linemap_ptr();
   g_last_linemap_count = hex_decomp_get_linemap_count();
+  maybe_apply_user_ctx_to_arm64_output();
   return HEX_OK;
 }
 
@@ -1099,6 +1122,11 @@ const char* hex_engine_decompile_get_text_ptr(void) {
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_len")
 uint32_t hex_engine_decompile_get_text_len(void) {
   return g_last_text_len;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_was_user_ctx_applied")
+uint32_t hex_engine_decompile_was_user_ctx_applied(void) {
+  return g_last_user_ctx_applied ? 1u : 0u;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_linemap_ptr")

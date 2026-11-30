@@ -1,6 +1,10 @@
 # OpenJev Advisory & Boundary Referee Architecture
 
-Last updated: 2026-11-28
+Last updated: 2026-11-30
+
+> **Status: Inactive / Not Used (`現在使用停止中`)**
+>
+> OpenJev (`api.openjev.sh` / Jev advisory & recovery integration) is currently **not used** in production workflows. Hex runs solely on its deterministic local analysis pipeline (`Zero Impact When Unconfigured`), and retained Jev evaluation suites (`tests/jev-realgame-holdout.test.mjs`, `tests/jev-realgame-final.test.mjs`) serve strictly as historical evidence/boundary checks.
 
 ## Overview
 
@@ -20,7 +24,7 @@ OpenJev integration in Hex is strictly an **optional, non-authoritative ranking/
 
 ### 2. Worker Proxy & Network Boundary
 
-- **`worker-entry.js`**: Exposes `/api/jev/systemone` (`handleOpenJevSystemOne`), forwarding validated JSON POST bodies (`<= 512 KiB`, returning `413 payload_too_large` above the cap) to `https://api.openjev.sh/v1/systemone` with CORS and security headers.
+- **`worker-entry.js`**: Exposes `/api/jev/systemone` (`handleOpenJevSystemOne`), forwarding validated JSON POST bodies (`<= 512 KiB`, returning `413 payload_too_large` above the cap) to `https://api.openjev.sh/v1/systemone`. Enforces `isAllowedOpenJevOrigin` from `js/userscript/request-origin-policy.js` (allowing `Origin: null` for sandboxed iframes), sets `vary: Origin` and `cache-control: no-store` on responses and preflights, caps upstream responses at `512 KiB` (`502 upstream_payload_too_large`), and handles `204`/`205`/`304` null-body responses safely.
 - **`js/userscript/network.js`**: Restricts external runtime origins via `ALLOWED_EXTERNAL_ORIGINS` (`https://api.openjev.sh`).
 
 ## Core Invariants & Failure Semantics
@@ -36,3 +40,4 @@ OpenJev integration in Hex is strictly an **optional, non-authoritative ranking/
 - `node tests/pinpoint-jev-eligibility.mjs`
 - `node tests/pinpoint-jev-probe-audit.mjs`
 - `node jev-context/tests/run.mjs`
+- `node --test tests/openjev-relay-cors.test.mjs` (also included in `npm run resilience:test`)

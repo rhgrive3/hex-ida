@@ -12,7 +12,7 @@
 
 - **型定義 & 公開 C/WASM ABI (`HEX_WASM_EXPORT`)**:
   - `HexArm64Cap` (`HEX_ARM64_CAP_DECOMP` / `HEX_ARM64_CAP_FALLBACK`)、`HexArm64Kind` (0..26)、`HexArm64MemAccess`、`HexArm64PcRel`、`HexArm64PairedOffset`、`HexArm64Decoded`。
-  - `js/words.js` 互換の 23 公開 C ABI 関数（`hex_arm64_classify_word`, `hex_arm64_kind_capability`, `hex_arm64_is_decompiler_supported`, `hex_arm64_kind_name`, `hex_arm64_atomic_op_name`, `hex_arm64_ordering_name`, `hex_arm64_mem_mode_name`, `hex_arm64_decode_word`, `hex_arm64_decode_batch`, `hex_arm64_decode_batch_pcs`, `hex_arm64_classify_batch`, `hex_arm64_branch_imm26`, `hex_arm64_cond_branch_target`, `hex_arm64_literal_target` 等）。
+  - `js/words.js` 互換の 24 公開 C ABI 関数（`hex_arm64_classify_word`, `hex_arm64_kind_capability`, `hex_arm64_is_decompiler_supported`, `hex_arm64_is_pac_word`, `hex_arm64_kind_name`, `hex_arm64_atomic_op_name`, `hex_arm64_ordering_name`, `hex_arm64_mem_mode_name`, `hex_arm64_decode_word`, `hex_arm64_decode_batch`, `hex_arm64_decode_batch_pcs`, `hex_arm64_classify_batch`, `hex_arm64_branch_imm26`, `hex_arm64_cond_branch_target`, `hex_arm64_literal_target` 等）。
 - **命令クラス対応表と厳密ゲート**:
   - `hex_arm64_kind_capability` および `hex_arm64_is_decompiler_supported` により、厳密な `MOVZ`/`MOVN`、2 オペランド `MUL`、非シフト GPR `ADD/SUB`、`ORR` レジスタ移動、標準 `RET` のみをネイティブ経路で許可し、`ORR imm`/`FMOV`/`MOVK`/`MNEG`/`SMULL`/`MADD`/`MOV sp`/`RETAA` 等は確実にフォールバック (`0`) する。
 - **テキストフォーマッタ**:

@@ -6,9 +6,10 @@
  * contrast mode, and in a screenshot pasted into a bug report.
  */
 import { h } from '../../ui/primitives.js';
+import { isJa } from '../../i18n.js';
 import { statusMark, statusText } from './normalize.js';
 
-export function statusPill(status, { ja = true, detail } = {}) {
+export function statusPill(status, { ja = isJa(), detail } = {}) {
   const node = h('span', 'ai-status ai-status-' + status);
   node.dataset.status = status;
   const mark = h('span', 'ai-status-mark', statusMark(status));
@@ -19,7 +20,7 @@ export function statusPill(status, { ja = true, detail } = {}) {
 }
 
 /** Stars for a model/rank score; a percentage only for a fused probability. */
-export function confidencePill(display, { ja = true } = {}) {
+export function confidencePill(display, { ja = isJa() } = {}) {
   if (!display) return null;
   const node = h('span', 'ai-confidence');
   const stars = h('span', 'ai-confidence-stars', '★'.repeat(display.stars) + '☆'.repeat(Math.max(0, 5 - display.stars)));

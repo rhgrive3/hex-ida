@@ -9,8 +9,18 @@ import { pick } from './i18n.js';
 export * from './graphview-base.js';
 
 function bigint(value) {
-  if (value == null) return null;
-  try { return BigInt(value); } catch { return null; }
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+      const big = BigInt(trimmed);
+      return big >= 0n ? big : null;
+    } catch { return null; }
+  }
+  return null;
 }
 
 function originAddress(origin) {

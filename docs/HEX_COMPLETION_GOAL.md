@@ -8,10 +8,10 @@
    - 実バイナリ（Mach-O / ELF / PE / Fat / `MH_OBJECT` およびマネージド `wasm` / `dex` / `cil` / `jvm`）に対してクラッシュ 0・無言のスキップ 0 を維持する。
    - すべての解析・デコンパイル・スキャンはキャンセル可能かつバジェット境界内で動作し、境界超過時は明示的に fail-closed する。
 2. **デコンパイラ出力と Clean View の品質**
-   - Completeness と未知命令の明示を維持しつつ、Clean View（callee-saved 畳み込み、重複 `__asm` 集約、安全な不要スタックスピル除去）および ObjC / Swift 5 ARC パスにより可読性の高い擬似 C を提供する。
+   - Completeness と未知命令の明示を維持しつつ、IDA-style Clean View（`clean-view.js` / `ida-style.js` による callee-saved 畳み込み、重複 `__asm` 集約、不要スタックスピル除去、ポインタ型・定数除算・call arity・switch・NZCV 比較・32bit ローカル・単一関数ビュー）、行ごとの説明注釈（`line-notes.js`）、実文字列リテラル復元（`string-literals.js`）、および ObjC / Swift 5 ARC パスにより可読性の高い擬似 C を提供する。
    - 未解決のシンボル名や型を捏造せず、不確定な事実には `partial` / `unknown` を明示する。
 3. **C++ / iOS (ARM64e / ObjC / Swift 5) メタデータ投影**
-   - RTTI / クラス / vtable / 仮想呼び出し / フィールドアクセスおよび ObjC / Swift 5 メタデータ・TIL・HEX-SIG 解決をバイナリ根拠のみで接続し、根拠のない事実生成を 0 に保つ。
+   - stripped C++ RTTI / non-virtual vtable 参照 / クラス・フィールド集約、stripped ObjC メソッド / Swift 5 メタデータ、Virtual Tree（`__FILE__` モジュール・Security ロール含む）・Semantic Namer・CFG 関数終端証明（`function-end-proof.js`）、および TIL・HEX-SIG 解決をバイナリ根拠のみで接続し、根拠のない事実生成を 0 に保つ。
 4. **C++20/WASM エンジンの 0-diff パリティと即時ロールバック**
    - `wasm/hex_engine.wasm` は JS 実装との 0-diff パリティとネイティブ ASan/UBSan 0-UB を維持し、未対応経路は必ず `js/core/wasm-telemetry.js` に構造化理由コードを記録して JS へ安全にフォールバックする。
    - `HEX_ENGINE=js` / `globalThis.HEX_ENGINE = 'js'` による即時ロールバックを常時保証する（[`../ROLLBACK.md`](../ROLLBACK.md)）。

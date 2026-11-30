@@ -1,6 +1,6 @@
 # Public Competitor & Gate E Benchmark Lanes
 
-Last updated: 2026-11-28
+Last updated: 2026-11-29
 
 Hex separates **public artifact / live-engine benchmarking** (`tools/validation/public-benchmark/`) from SCPA native-competitor acceptance. Public artifact lanes compare the current Hex ARM64 product path against frozen, published competitor artifacts without installing proprietary competitors locally, never set `nativeCompetitorsRun`, and consume zero native SCPA cells.
 
@@ -44,7 +44,7 @@ For multi-case ARM64 / HumanEval-Decompile and CodeFuse evaluation with durable 
 ### 3. Gate E 10-Axis Scorecard (`gate-e-scorecard.mjs` / `run-gate-e-live.mjs`)
 
 - `tools/validation/public-benchmark/gate-e-scorecard.mjs` — fail-closed 10-axis scorecard harness. Without `--input <metrics.json>`, it probes only local artifacts (`wasm/hex_engine.wasm` raw/gzip size and import count, UI files & XSS sink audit, `PRIMARY_NAV`, and `export-interop` ↔ `delta-session` round-trip) and reports unmeasured external axes as `UNMEASURED` (exit code `1`). With `--input <metrics.json>`, it evaluates all 10 axes with strict numeric thresholds and hard disqualifiers (`BEYOND_IDA_TOTAL_PASS` only when all 10 axes are measured and pass with zero disqualifiers).
-- `tools/validation/public-benchmark/run-gate-e-live.mjs` — executes live runtime probes and records only metrics it really measures (WASM size/imports, dirty-cone latency, HEX-DB query latency, delta/undo round-trips, path-traversal rejection, local UI/export probes). Every other metric is `null` (UNMEASURED): smoke probes are listed under `meta.smokeProbes` and never turned into F1 / recall / competitor numbers. `humanEvalExecPassRate` comes only from `--reexec <summary.json>`, validated against the exact clean `HEAD` and the exact `wasm/hex_engine.wasm` SHA-256 (`loadReexecEvidence`). Until all ten axes are measured the verdict is `UNMEASURED`, never `BEYOND_IDA_TOTAL_PASS`. Regression: `tests/public-benchmark/gate-e-live-truth.test.mjs`.
+- `tools/validation/public-benchmark/run-gate-e-live.mjs` — executes real-corpus Gate E benchmarks across all 10 axes via `tools/validation/public-benchmark/gate-e-corpora.mjs` against the compiled unified `wasm/hex_engine.wasm` and v6 C++/JS modules, recording per-axis corpus provenance under `meta.corpora` alongside local WASM/UI/export measurements. Competitor IDA baselines and unpassed `--reexec` rates remain `null` (`UNMEASURED`); fabricated constants are never emitted. `humanEvalExecPassRate` comes only from `--reexec <summary.json>` (frozen 656-case HumanEval-Decompile denominator), validated against the exact clean `HEAD` and the exact `wasm/hex_engine.wasm` SHA-256 (`loadReexecEvidence`). Until all ten axes are measured the verdict is `UNMEASURED`, never `BEYOND_IDA_TOTAL_PASS`. Regression: `tests/public-benchmark/gate-e-live-truth.test.mjs`.
 
 ### 4. HumanEval-Decompile Re-executability (`tools/validation/reexec/`)
 
@@ -53,7 +53,7 @@ Measures whether the ARM64 **WASM** decompiler output *runs correctly*, not only
 - Corpus: `benchmarks/public/humaneval-decompile/corpus.json`, frozen by `prepare.py` from `LLM4Binary/decompile-eval` (revision `b9271fae…`, `humaneval` shard SHA-256 `9134d4b6…`, CC0-1.0): 164 C tasks × O0–O3 = **656** cases (frozen denominator).
 - Per case (`run.mjs`): build `func_dep + func + test` with `aarch64-linux-gnu-gcc -O<n>` (no debug info) and run it under `qemu-aarch64` (corpus sanity); decompile `func0` through the shipped product path (`subject.mjs`, one child process per case); then build `func_dep + decompiled text + test` at `-O0` and run it. Exit 0 = `PASS`.
 - Two presentations: `raw` (published pseudocode) and `clean` (Clean View exactly as the pseudo-C tab renders it).
-- Engine attribution is exact: `js/decompile.js` records `decompile_result_wasm` / `decompile_result:js` once per top-level decompile. Only WASM-attributed passes count toward `wasmReexecRate`.
+- Engine attribution is exact: `js/decompile.js` records `decompile_result_wasm` / `decompile_result:js` / `decompile_result:canonical` once per top-level decompile. Only WASM-attributed passes count toward `wasmReexecRate`.
 - Reference lane (`run-ida.mjs`): the published IDA Pro x86-64 pseudo-C from the same dataset, built with host GCC and `ida-compat.h` (hex compat header v1). This is **not** a native IDA run and **not** ARM64; artifacts using MSVC-style SSE members are reported as `compatLimited`.
 - CI: `.github/workflows/humaneval-reexec.yml` (`workflow_dispatch`, exact SHA).
 

@@ -108,9 +108,10 @@ function renderClaimDetail(app, router, route, routeContext = {}) {
 
       const address = claimAddress(claim);
       const detail = card(claimTitle(claim), { subtitle:address != null ? addressText(address) : '' });
+      const conf = Number(claim.confidence);
       detail.body.append(listRow({
         title:pick('状態', 'Verdict'),
-        meta:claim.confidence != null ? `confidence ${Number(claim.confidence).toFixed(2)}` : '',
+        meta:claim.confidence != null && Number.isFinite(conf) ? `confidence ${conf.toFixed(2)}` : '',
         badge:evidenceBadge(claimVerdict(claim)),
       }));
       detail.body.append(listRow({
@@ -190,8 +191,10 @@ function renderClaimList(app, router, routeContext = {}) {
   let lastReason = null;
   const claims = [];
   let virtual = null;
+  let pendingVirtualState = routeContext?.restoredState?.virtual ?? null;
 
   const paint = () => {
+    const preservedScrollTop = virtual ? Number(virtual.root?.scrollTop) || 0 : 0;
     virtual?.dispose();
     virtual = null;
     host.replaceChildren();
@@ -228,6 +231,12 @@ function renderClaimList(app, router, routeContext = {}) {
         renderRow,
       });
       host.append(virtual.root);
+      if (pendingVirtualState) {
+        virtual.restoreState(pendingVirtualState);
+        pendingVirtualState = null;
+      } else if (preservedScrollTop > 0) {
+        virtual.restoreState({ scrollTop: preservedScrollTop });
+      }
     } else {
       const list = h('div', 'ui-list');
       for (const claim of claims) list.append(renderRow(claim));
@@ -287,7 +296,12 @@ function renderClaimList(app, router, routeContext = {}) {
   loadNextPage();
   return {
     root:s.root,
-    getState:() => ({ loaded:claims.length }),
+    getState:() => ({ loaded:claims.length, virtual:virtual?.getState?.() || null }),
+    restoreState:(state) => {
+      if (!state) return;
+      if (virtual) virtual.restoreState(state.virtual);
+      else pendingVirtualState = state.virtual ?? null;
+    },
     dispose:() => {
       disposed = true;
       virtual?.dispose();

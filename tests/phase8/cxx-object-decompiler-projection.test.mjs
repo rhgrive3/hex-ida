@@ -236,7 +236,7 @@ test('negative gate: ordinary C function without cxxEvidence renders a1->field_3
   assert.ok(result);
   const code = result.pseudocode;
 
-  assert.match(code, /a1->field_38/);
+  assert.match(code, /(?:a1->field_38|\*\(uint32_t \*\)\(\(uintptr_t\)\(a1\) \+ (?:56|0x38)\))/);
   assert.doesNotMatch(code, /\bthis\b/);
 });
 
@@ -263,7 +263,7 @@ test('negative gate: partial completeness fails closed and preserves a1', () => 
   assert.ok(result);
   const code = result.pseudocode;
 
-  assert.match(code, /a1->field_38/);
+  assert.match(code, /(?:a1->field_38|\*\(uint32_t \*\)\(\(uintptr_t\)\(a1\) \+ (?:56|0x38)\))/);
   assert.doesNotMatch(code, /\bthis->/);
 });
 
@@ -290,7 +290,7 @@ test('negative gate: uncertainty flag fails closed and preserves a1', () => {
   assert.ok(result);
   const code = result.pseudocode;
 
-  assert.match(code, /a1->field_38/);
+  assert.match(code, /(?:a1->field_38|\*\(uint32_t \*\)\(\(uintptr_t\)\(a1\) \+ (?:56|0x38)\))/);
   assert.doesNotMatch(code, /\bthis->/);
 });
 
@@ -763,7 +763,7 @@ test('adversarial: plain forged receiver evidence cannot rename argument 0 to th
   };
   const result = decompileSemantic(model, opts);
   assert.ok(result);
-  assert.match(result.pseudocode, /a1->field_38/);
+  assert.match(result.pseudocode, /(?:a1->field_38|\*\(uint32_t \*\)\(\(uintptr_t\)\(a1\) \+ (?:56|0x38)\))/);
   assert.doesNotMatch(result.pseudocode, /this->field_38/);
 });
 
@@ -784,7 +784,7 @@ test('adversarial: producer-issued receiver for a different canonical value fail
   opts.cxxEvidence = { receiver: stale };
   const result = decompileSemantic(model, opts);
   assert.ok(result);
-  assert.match(result.pseudocode, /a1->field_38/);
+  assert.match(result.pseudocode, /(?:a1->field_38|\*\(uint32_t \*\)\(\(uintptr_t\)\(a1\) \+ (?:56|0x38)\))/);
   assert.doesNotMatch(result.pseudocode, /this->field_38/);
 });
 
@@ -805,7 +805,7 @@ test('adversarial: canonical receiver from a different function address fails cl
   opts.cxxEvidence = { receiver };
   const result = decompileSemantic(model, opts);
   assert.ok(result);
-  assert.match(result.pseudocode, /a1->field_38/);
+  assert.match(result.pseudocode, /(?:a1->field_38|\*\(uint32_t \*\)\(\(uintptr_t\)\(a1\) \+ (?:56|0x38)\))/);
   assert.doesNotMatch(result.pseudocode, /this->field_38/);
 });
 
