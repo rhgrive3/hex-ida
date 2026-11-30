@@ -103,22 +103,23 @@ const HEX_SUFFIX_RE = /[uUlL]+$/;
 const NEWLINE_RE = /[\r\n]/;
 const CMT_PREFIX_RE = /^\/\/\s*/;
 const CMT_SEP_RE = /\s*;\s*/;
-const REG_CMT_RE = /^\/\/\s*(?:reg(?:ister)?\s*[:=]\s*)?([xwqdsbh]\d{1,2}|fp|lr)\s*$/i;
-const SP_HEX_CMT_RE = /^\/\/\s*\[?\s*(sp|fp|frame)\s*([+-])\s*0[xX]([0-9A-Fa-f]+)\s*\]?\s*$/i;
-const SP_DEC_CMT_RE = /^\/\/\s*\[?\s*(sp|fp|frame)\s*([+-])\s*(\d+)\s*\]?\s*$/i;
-const LOC_SP_CMT_RE = /^\/\/\s*local_(?:sp|frame)_([0-9A-Fa-f]+)_*\s*$/i;
-const BARE_SP_CMT_RE = /^\/\/\s*\[\s*(sp|fp)\s*\]\s*$/i;
+const REG_TOK_RE = /^(?:reg(?:ister)?\s*[:=]\s*)?([xwqdsbh]\d{1,2}|fp|lr)$/i;
+const SP_HEX_TOK_RE = /^\[?\s*(sp|fp|frame)\s*([+-])\s*0[xX]([0-9A-Fa-f]+)\s*\]?$/i;
+const SP_DEC_TOK_RE = /^\[?\s*(sp|fp|frame)\s*([+-])\s*(\d+)\s*\]?$/i;
+const LOC_SP_TOK_RE = /^local_(?:sp|frame)_([0-9A-Fa-f]+)_*$/i;
+const BARE_SP_TOK_RE = /^\[\s*(sp|fp)\s*\]$/i;
+const HELPER_PAGE_CMT_RE = /^\/\/\s*helper functions shown on their own pages:\s*/;
 
 const CALL_HEAD_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
 const HEX_TOKEN_RE = /\b0[xX][0-9A-Fa-f]+[uUlL]*\b/g;
 const CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}(?:(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)|\(\s*(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*\))\s*$/;
 const CALL_ARG_IDENT_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}([A-Za-z_][A-Za-z0-9_]*)\s*$/;
-const STR_VAR_ASSIGN_RE = /^(?:(?:const\s+)?(?:char\s*\*|void\s*\*|unsigned\s+__int64|__int64|uintptr_t|uint64_t|uint64)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+?)\s*;$/;
+const STR_VAR_ASSIGN_RE = /^(?:(?:const\s+)?(?:(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*\s*|(?:unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\s+))?([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+?)\s*;$/;
 const SIMPLE_ASSIGN_LHS_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/;
 const CTRL_HEAD_RE = /^(?:else|while|for|do|switch|case|default|goto)\b/;
 const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*\s*:$/;
 const HEUR_LIT_ONLY_RE = /^__hexlit(\d+)__$/;
-const CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned\s+__int64|uint64_t|uint64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g;
+const CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|intptr_t|unsigned\s+__int64|__int64|uint64_t|uint64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g;
 const REMAINING_ADDR_RE = /&\s*(global_[0-9A-Fa-f]+)\b|\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/g;
 const SUB_REF_RE = /\b(sub_([0-9A-Fa-f]+))\b/g;
 const FN_PTR_CALL_RE = /\(\s*\*?\s*\([^()]*\(\s*\*[^()]*\)\s*\([^()]*\)\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\s*\)\s*\(/g;
@@ -129,15 +130,15 @@ const CMP_HEX2_RE = /(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))\s*(0[xX][0-
 const CMP_HEX16_RE = /(?:==|!=)\s*(0[xX][0-9A-Fa-f]{16}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{16}[uUlL]*)\s*(?:==|!=)/g;
 const BITMASK_HEX_RE = /(?<![&|])([&|^])(?![&|=])\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const LIMIT_HEX_RE = /(?:==|!=|<=|>=|<|>|=(?!=)|\breturn)\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
-const DECL_TYPE_PREFIX_RE = /^(?:(?:const|volatile|unsigned|signed|struct|union|enum)\s+)*([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:const|volatile|int|long|short|char|__int8|__int16|__int32|__int64|__int128))*\s*/;
+const DECL_TYPE_PREFIX_RE = /^(?:(?:const|volatile|unsigned|signed|struct|union|enum)\s+)*([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:const|volatile|int|long|short|char|double|__int8|__int16|__int32|__int64|__int128))*\s*/;
 const DECL_LEAD_QUAL_RE = /^(?:\*+|const\b|volatile\b|restrict\b|\s+)+/;
 const DECL_IDENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\[|=)/;
+const DECL_FN_PTR_IDENT_RE = /^\(\s*\*+\s*(?:(?:const|volatile|restrict)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)\s*\(/;
 const V_LOCAL_RE = /^v([1-9]\d*)$/;
-const V_TOKEN_RE = /\bv([1-9]\d*)\b/g;
 const ARG_PARAM_RE = /^arg([0-7])$/;
 const A_PARAM_RE = /^a([1-8])$/;
-const A_TOKEN_RE = /\ba([1-8])\b/g;
 const PARAM_TAIL_IDENT_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/;
+const PARAM_FN_PTR_IDENT_RE = /\(\s*\*+\s*(?:(?:const|volatile|restrict)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)\s*\([^()]*\)\s*$/;
 const STORAGE_SKIP_RE = /^(?:static|extern|typedef|register)\b/;
 
 class Bail extends Error {}
@@ -405,43 +406,65 @@ function appendComment(cmt, note) {
   return `${cmt}; ${note}`;
 }
 
-/** Normalizes register and stack-slot comments into `// x8` or `// [sp+0x1C]`. */
-function normalizeRegStackComment(cmt) {
-  if (!cmt || cmt.length > 48 || cmt.charCodeAt(0) !== 47 || cmt.charCodeAt(1) !== 47) return cmt;
-  if (cmt.indexOf('"') !== -1) return cmt;
+function normalizeSingleRegStackToken(token) {
+  // Register token: `X8`, `reg: w0`, `register: fp`
+  const reg = REG_TOK_RE.exec(token);
+  if (reg) return reg[1].toLowerCase();
 
-  // Register comment: `//   X8  `, `//reg: w0`, `// register: fp`
-  const reg = REG_CMT_RE.exec(cmt);
-  if (reg) return `// ${reg[1].toLowerCase()}`;
-
-  // Stack / frame offset in hex: `// [sp + 0x1c]`, `// sp+0x001c`, `// [frame+0x10]`, `// [fp-0x8]`
-  const spHex = SP_HEX_CMT_RE.exec(cmt);
+  // Stack / frame offset in hex: `[sp + 0x1c]`, `sp+0x001c`, `[frame+0x10]`, `[fp-0x8]`
+  const spHex = SP_HEX_TOK_RE.exec(token);
   if (spHex) {
     const base = spHex[1].toLowerCase() === 'frame' ? 'sp' : spHex[1].toLowerCase();
     const hex = BigInt('0x' + spHex[3]).toString(16).toUpperCase();
-    return `// [${base}${spHex[2]}0x${hex}]`;
+    return `[${base}${spHex[2]}0x${hex}]`;
   }
 
-  // Stack / frame offset in decimal: `// [sp+16]`, `// [fp - 8]`
-  const spDec = SP_DEC_CMT_RE.exec(cmt);
+  // Stack / frame offset in decimal: `[sp+16]`, `[fp - 8]`
+  const spDec = SP_DEC_TOK_RE.exec(token);
   if (spDec) {
     const base = spDec[1].toLowerCase() === 'frame' ? 'sp' : spDec[1].toLowerCase();
     const hex = BigInt(spDec[3]).toString(16).toUpperCase();
-    return `// [${base}${spDec[2]}0x${hex}]`;
+    return `[${base}${spDec[2]}0x${hex}]`;
   }
 
-  // Legacy local_sp_XX / local_frame_XX comment
-  const locSp = LOC_SP_CMT_RE.exec(cmt);
+  // Legacy local_sp_XX / local_frame_XX token
+  const locSp = LOC_SP_TOK_RE.exec(token);
   if (locSp) {
     const hex = BigInt('0x' + locSp[1]).toString(16).toUpperCase();
-    return `// [sp+0x${hex}]`;
+    return `[sp+0x${hex}]`;
   }
 
   // Bare bracketed `[sp]` or `[fp]`
-  const bareSp = BARE_SP_CMT_RE.exec(cmt);
-  if (bareSp) return `// [${bareSp[1].toLowerCase()}+0x0]`;
+  const bareSp = BARE_SP_TOK_RE.exec(token);
+  if (bareSp) return `[${bareSp[1].toLowerCase()}+0x0]`;
 
-  return cmt;
+  return null;
+}
+
+/** Normalizes register and stack-slot comments into `// x8`, `// [sp+0x1C]`, or comma-separated multi-slot forms. */
+function normalizeRegStackComment(cmt) {
+  if (!cmt || cmt.length > 160 || cmt.charCodeAt(0) !== 47 || cmt.charCodeAt(1) !== 47) return cmt;
+  if (cmt.indexOf('"') !== -1 || cmt.indexOf(';') !== -1) return cmt;
+
+  const body = cmt.slice(2).trim();
+  if (!body) return cmt;
+
+  if (body.indexOf(',') === -1) {
+    const norm = normalizeSingleRegStackToken(body);
+    return norm ? `// ${norm}` : cmt;
+  }
+
+  const rawParts = body.split(',');
+  const normParts = new Array(rawParts.length);
+  for (let i = 0; i < rawParts.length; i++) {
+    const part = rawParts[i].trim();
+    if (!part) return cmt;
+    const norm = normalizeSingleRegStackToken(part);
+    if (!norm) return cmt;
+    normParts[i] = norm;
+  }
+  const rebuilt = `// ${normParts.join(', ')}`;
+  return rebuilt === cmt ? cmt : rebuilt;
 }
 
 /** True when a bare hex literal at `[start, end)` sits in a safe pointer context. O(1). */
@@ -580,7 +603,7 @@ function extractDeclaredLocals(code, isDeclKind) {
   const names = [];
   for (let i = 0; i < spans.length; i++) {
     const part = spans[i].text.trim().replace(DECL_LEAD_QUAL_RE, '');
-    const im = DECL_IDENT_RE.exec(part);
+    const im = DECL_IDENT_RE.exec(part) ?? (part.charCodeAt(0) === 40 /* ( */ ? DECL_FN_PTR_IDENT_RE.exec(part) : null);
     if (!im) return null;
     if (KEYWORDS.has(im[1]) || TYPE_WORDS.has(im[1])) return null;
     names.push(im[1]);
@@ -654,7 +677,7 @@ function buildMixedArgRenamePlan(recs, sigIdx) {
   for (let i = 0; i < paramSpans.length; i++) {
     const text = paramSpans[i].text.trim();
     if (!text || text === 'void' || text === '...') continue;
-    const pm = PARAM_TAIL_IDENT_RE.exec(text);
+    const pm = PARAM_TAIL_IDENT_RE.exec(text) ?? PARAM_FN_PTR_IDENT_RE.exec(text);
     if (!pm) continue;
     const name = pm[1];
     if (TYPE_WORDS.has(name) || KEYWORDS.has(name)) continue;
@@ -667,18 +690,23 @@ function buildMixedArgRenamePlan(recs, sigIdx) {
   }
   if (argParams.length === 0 || !hasAParam) return null;
 
-  // Collect all `a1..a8` identifiers present anywhere in `recs` to avoid collisions.
+  // Collect all standalone `a1..a8` identifiers in signature params + body to avoid collisions.
   const usedA = new Set();
-  for (let i = sigIdx; i < recs.length; i++) {
+  const sigParamsSlice = sigCode.slice(open + 1, close);
+  if (sigParamsSlice.indexOf('a') !== -1) {
+    collectIdentMatches(sigParamsSlice, 97 /* a */, (tok) => {
+      if (A_PARAM_RE.test(tok)) usedA.add(tok);
+    });
+  }
+  for (let i = sigIdx + 1; i < recs.length; i++) {
     const r = recs[i];
     if (!r || r.blank || r.removed) continue;
     const c = r.code;
     if (c.indexOf('a') === -1 || isPreludeBufferLine(c)) continue;
-    A_TOKEN_RE.lastIndex = 0;
-    let m;
-    while ((m = A_TOKEN_RE.exec(c)) !== null) {
-      usedA.add(m[0]);
-    }
+    if (c.trimStart().startsWith('//')) continue;
+    collectIdentMatches(c, 97 /* a */, (tok) => {
+      if (A_PARAM_RE.test(tok)) usedA.add(tok);
+    });
   }
 
   const renameMap = new Map();
@@ -698,17 +726,86 @@ function buildMixedArgRenamePlan(recs, sigIdx) {
  * elimination left gaps, preserving relative order and never colliding with
  * any undeclared/reserved `vK` identifier in `recs`. O(N).
  */
+/**
+ * Single-pass O(L) identifier scanner for tokens starting with `leadCharCode`
+ * that skips string/char literals, `//` line comments, and `.` / `->` / `::` member/scope accesses.
+ */
+function collectIdentMatches(code, leadCharCode, onToken) {
+  const len = code.length;
+  let i = 0;
+  while (i < len) {
+    const c = code.charCodeAt(i);
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      const quote = c;
+      i++;
+      while (i < len) {
+        const ch = code.charCodeAt(i);
+        if (ch === 92 /* \ */) {
+          i += 2;
+          continue;
+        }
+        i++;
+        if (ch === quote) break;
+      }
+      continue;
+    }
+    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) {
+      break;
+    }
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
+      const start = i;
+      i++;
+      while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
+      if (c === leadCharCode && !isMemberOrScopeAccess(code, start)) {
+        onToken(code.slice(start, i));
+      }
+      continue;
+    }
+    i++;
+  }
+}
+
+/**
+ * Annotates `// helper functions shown on their own pages: sub_XXXX, ...` lines
+ * inline with real binary symbols from `lookupSym` without creating duplicate `//` comments.
+ */
+function annotateHelperPageComment(code, lookupSym) {
+  if (!lookupSym || !HELPER_PAGE_CMT_RE.test(code) || !hasWordPrefix(code, 'sub_')) return code;
+  SUB_REF_RE.lastIndex = 0;
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = SUB_REF_RE.exec(code)) !== null) {
+    const full = m[1];
+    const sym = lookupSym(BigInt('0x' + m[2]));
+    if (!sym || sym === full || containsIdentToken(code, sym)) continue;
+    const end = m.index + m[0].length;
+    out += code.slice(last, end) + ` (${sym})`;
+    last = end;
+  }
+  return last === 0 ? code : out + code.slice(last);
+}
+
 function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
   const declaredVNums = new Set();
   const allVNums = new Set();
+  const addVToken = (tok) => {
+    const vm = V_LOCAL_RE.exec(tok);
+    if (vm) allVNums.add(Number(vm[1]));
+  };
 
   if (sigIdx >= 0) {
     const sigCode = recs[sigIdx].code;
     if (sigCode.indexOf('v') !== -1) {
-      V_TOKEN_RE.lastIndex = 0;
-      let sm;
-      while ((sm = V_TOKEN_RE.exec(sigCode)) !== null) {
-        allVNums.add(Number(sm[1]));
+      const trimmedEnd = sigCode.trimEnd();
+      let scanSlice = sigCode;
+      if (trimmedEnd.endsWith(')')) {
+        const close = trimmedEnd.length - 1;
+        const open = matchParenBackward(sigCode, close);
+        if (open >= 0) scanSlice = sigCode.slice(open + 1, close);
+      }
+      if (scanSlice.indexOf('v') !== -1) {
+        collectIdentMatches(scanSlice, 118 /* v */, addVToken);
       }
     }
   }
@@ -718,6 +815,7 @@ function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
     if (!r || r.blank || r.removed) continue;
     const code = r.code;
     if (code.indexOf('v') === -1 || isPreludeBufferLine(code)) continue;
+    if (code.trimStart().startsWith('//')) continue;
     const declNames = extractDeclaredLocals(code, r.kind === 'decl');
     if (declNames) {
       for (let j = 0; j < declNames.length; j++) {
@@ -725,11 +823,7 @@ function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
         if (vm) declaredVNums.add(Number(vm[1]));
       }
     }
-    V_TOKEN_RE.lastIndex = 0;
-    let m;
-    while ((m = V_TOKEN_RE.exec(code)) !== null) {
-      allVNums.add(Number(m[1]));
-    }
+    collectIdentMatches(code, 118 /* v */, addVToken);
   }
 
   if (declaredVNums.size === 0) return null;
@@ -915,6 +1009,20 @@ function run(recs, options) {
       cmt = normalizeRegStackComment(cmt);
     }
 
+    // Standalone comment lines: only annotate helper-page `sub_XXXX` listings inline, never attach duplicate `//`.
+    if (!isPreludeBuf && code.trimStart().startsWith('//')) {
+      if (lookupSym) {
+        code = annotateHelperPageComment(code, lookupSym);
+      }
+      if (code !== origCode || cmt !== origCmt) {
+        anyChanged = true;
+        out[idx] = { ...r, code, lits, cmt };
+      } else {
+        out[idx] = r;
+      }
+      continue;
+    }
+
     // Fast path: skip compiler prelude byte-array buffers and lines with no hex/`global_`/`sub_` tokens
     // unless a tracked straight-line string-pointer variable or string literal assignment is active.
     const hasTrackedStrVars = strVars !== null && strVars.size > 0;
@@ -1026,10 +1134,13 @@ function run(recs, options) {
         });
       }
 
-      // Drop a now-redundant trailing `// "text"` comment if that exact string was materialized in code.
+      // Drop any now-redundant `"text"` note from `cmt` if that exact string was materialized in code.
       if (materializedStrings && materializedStrings.size > 0 && cmt) {
-        const body = cmt.replace(CMT_PREFIX_RE, '').trim();
-        if (materializedStrings.has(body)) cmt = '';
+        const parts = cmt.replace(CMT_PREFIX_RE, '').split(CMT_SEP_RE);
+        const kept = parts.filter((p) => p && !materializedStrings.has(p.trim()));
+        if (kept.length !== parts.length) {
+          cmt = kept.length > 0 ? `// ${kept.join('; ')}` : '';
+        }
       }
 
       // Remaining `&global_XXXX` or safe pointer-context hex addresses get `// "text"`.
@@ -1069,7 +1180,7 @@ function run(recs, options) {
     if (!isBlockBoundary && ((strVars !== null && strVars.size > 0) || mayBindStrVar)) {
       const trimmedStart = code.trimStart();
       // Check pointer-context call uses of currently tracked string-pointer variables.
-      if (strVars && strVars.size > 0 && !cmt && lits.length === 0 && code.indexOf('(') !== -1) {
+      if (strVars && strVars.size > 0 && !cmt && code.indexOf('(') !== -1) {
         CALL_HEAD_RE.lastIndex = 0;
         let cm;
         let foundStrVar = null;
@@ -1092,7 +1203,7 @@ function run(recs, options) {
             }
           }
         }
-        if (foundStrVar) {
+        if (foundStrVar && !lits.includes(foundStrVar)) {
           cmt = appendComment(cmt, foundStrVar);
         }
       }
