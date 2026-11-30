@@ -3421,12 +3421,16 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       if (new RegExp(`&\\s*global_${hex}\\b\\s*\\)?\\s*[+-]\\s*(?:0x[0-9A-Fa-f]+|[1-9]\\d*)`).test(code)) {
         return true;
       }
-      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`, 'g');
+      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\\(\\s*(?:uint64|uintptr_t)\\s*\\)\\s*)*\\(?\\s*&\\s*global_${hex}\\b`, 'g');
       let m;
       while ((m = assignRe.exec(code)) !== null) {
         const reg = m[1];
-        if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*${reg}\\b`).test(code)) {
-          return true;
+        const derefRe = new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*${reg}\\b`);
+        const reassRe = new RegExp(`^\\s*${reg}\\s*=(?!=)`);
+        const afterLines = code.slice(assignRe.lastIndex).split('\n').slice(1, 12);
+        for (const ln of afterLines) {
+          if (derefRe.test(ln)) return true;
+          if (reassRe.test(ln) || /^\s*\}/.test(ln)) break;
         }
       }
       return false;
@@ -3559,10 +3563,13 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       out = out.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), targetFnIdent);
     }
     for (const hex of byteBufGlobals) {
-      out = out.replace(
-        new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
-        `#define global_${hex} (*(uint64 *)__hex_global_${hex}_buf)`,
-      );
+      const bodyOnly = out.replace(new RegExp(`^#define\\s+global_${hex}\\b.*$`, 'gm'), '');
+      if (new RegExp(`(?<!&\\s*)\\bglobal_${hex}\\b`).test(bodyOnly)) {
+        out = out.replace(
+          new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
+          `#define global_${hex} (*(uint64 *)__hex_global_${hex}_buf)`,
+        );
+      }
     }
     for (const { hex, escapedStr } of resolvedRoStringGlobals) {
       // Inline (const char *)&global_XXXX / (char *)&global_XXXX directly as C string literals.
@@ -3663,7 +3670,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const hex = cm[2];
       const count = Number(cm[3]);
       if (seenHex.has(hex)) continue;
-      if (!new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'm').test(out)) {
+      if (!new RegExp(`^#define\\s+global_${hex}\\s+\\((?:__hex_global_${hex}_buf\\[0\\]|\\*\\(uint64 \\*\\)__hex_global_${hex}_buf)\\)$`, 'm').test(out)) {
         continue;
       }
       const addr = BigInt(`0x${hex}`);
@@ -3752,7 +3759,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         }
         for (const m of cluster) {
           out = out.replace(
-            new RegExp(`^#define\\s+global_${m.hex}\\s+\\(__hex_global_${m.hex}_buf\\[0\\]\\)\\n?`, 'gm'),
+            new RegExp(`^#define\\s+global_${m.hex}\\s+\\((?:__hex_global_${m.hex}_buf\\[0\\]|\\*\\(uint64 \\*\\)__hex_global_${m.hex}_buf)\\)\\n?`, 'gm'),
             '',
           );
           if (m !== anchor) {

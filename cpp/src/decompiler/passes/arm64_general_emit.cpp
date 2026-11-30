@@ -1683,7 +1683,7 @@ static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32
   uint64_t val = 0ULL;
   uint32_t movk_mask = 0u;
   uint64_t movk_bits = 0ULL;
-  const uint32_t lo = (idx > 6u) ? (idx - 6u) : 0u;
+  const uint32_t lo = (idx > 16u) ? (idx - 16u) : 0u;
   for (uint32_t k = idx; k > lo; --k) {
     const uint32_t pw = words[k - 1u];
     // Stop on any branch/call/ret
@@ -1717,8 +1717,20 @@ static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32
         return false;
       }
     }
-    // Any other write to reg -> abort
-    if ((pw & 31u) == reg) return false;
+    // ORR (immediate) with Rn == XZR/WZR: mov xR, #bitmask_imm
+    if ((pw & 0x7F8003E0u) == 0x320003E0u && (pw & 31u) == reg) {
+      const bool is64 = ((pw >> 31u) & 1u) != 0u;
+      uint64_t imm = 0ULL;
+      if (decode_bitmask_imm(is64, (pw >> 22u) & 1u, (pw >> 16u) & 63u, (pw >> 10u) & 63u, &imm)) {
+        *out_val = imm;
+        return true;
+      }
+      return false;
+    }
+    // Any other write to reg -> abort (ignore stores where Rt is bit 0..4!)
+    const bool is_store = ((pw & 0x3A400000u) == 0x28000000u) ||
+                          (((pw & 0x3B000000u) == 0x39000000u || (pw & 0x3B200000u) == 0x38000000u) && (((pw >> 22u) & 3u) == 0u));
+    if (!is_store && (pw & 31u) == reg) return false;
   }
   return false;
 }
