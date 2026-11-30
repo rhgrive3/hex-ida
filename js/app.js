@@ -1274,7 +1274,7 @@ export class App {
     if(this.functionsBusy && this.functionsBusyEpoch===epoch)return this.functionsBusy;
     const targets=this.programRegions();
     const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
-    if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 1n * 1024n * 1024n) {
+    if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
       sym.functionDiscovery = { complete: true, attempted: false, skippedLargeExactSeeds: true, regions: [], reasons: [], capped: false };
       sym.functionStartsComplete = true;
       return sym;
