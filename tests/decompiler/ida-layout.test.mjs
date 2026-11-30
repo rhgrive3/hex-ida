@@ -1211,8 +1211,8 @@ test('folds non-leading first top-level pure assignment only when it strictly re
   ].join('\n'));
   assert.equal(polishLayout(soloOut, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
 
-  // 2. Grouped uninitialized scalars with no existing const-init bucket -> net delta is 0, must NOT fold
-  const noWinInput = [
+  // 2. Grouped uninitialized scalars that can share one line with the folded init strictly save 1 line
+  const shareWinInput = [
     rec(0, 'int f(int target)', { kind: 'sig' }),
     rec(0, '{'),
     rec(1, 'int v1, v2;'),
@@ -1220,6 +1220,34 @@ test('folds non-leading first top-level pure assignment only when it strictly re
     blankRec(),
     rec(1, 'stack_buf[0] = target;'),
     rec(1, 'v1 = 0;'),
+    rec(1, 'v2 = stack_buf[0];'),
+    rec(1, 'return v1 + v2;'),
+    rec(0, '}'),
+  ];
+  const shareOut = polishLayout(shareWinInput, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(shareOut);
+  assert.equal(render(shareOut), [
+    'int f(int target)',
+    '{',
+    '    int v2, v1 = 0;',
+    '    unsigned int stack_buf[4] = {0};',
+    '',
+    '    stack_buf[0] = target;',
+    '    v2 = stack_buf[0];',
+    '    return v1 + v2;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(shareOut, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+
+  // 2b. When the folded init has a semantic comment and cannot share the uninit line, net delta is 0 -> must NOT fold
+  const noWinInput = [
+    rec(0, 'int f(int target)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1, v2;'),
+    rec(1, 'unsigned int stack_buf[4] = {0};'),
+    blankRec(),
+    rec(1, 'stack_buf[0] = target;'),
+    rec(1, 'v1 = 0;', { cmt: '// semantic tag' }),
     rec(1, 'v2 = stack_buf[0];'),
     rec(1, 'return v1 + v2;'),
     rec(0, '}'),
@@ -1273,4 +1301,136 @@ test('omits blank line after { when all declarations are removed and keeps zero 
     '}',
   ].join('\n'));
   assert.equal(polishLayout(out, { elideBraces: true }), null, 'second pass must be idempotent');
+});
+
+// ============================================================================
+// 8. Wave 6: Logical && addrTaken fix, empty {} control block collapse,
+//    cross-kind same-type decl merging, and pure stack-array address batch fold
+// ============================================================================
+
+test('logical && does not falsely mark a local variable as address-taken when folding leading assignments', () => {
+  const input = [
+    rec(0, 'int process_char(unsigned int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned __int8 v1;', { cmt: '// [sp+0xE]' }),
+    blankRec(),
+    rec(1, 'v1 = a1;'),
+    rec(1, 'return v1 >= 65 && v1 <= 90 ? (unsigned __int8)(v1 + 32) : v1;'),
+    rec(0, '}'),
+  ];
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int process_char(unsigned int a1)',
+    '{',
+    '    unsigned __int8 v1 = a1; // [sp+0xE]',
+    '',
+    '    return v1 >= 65 && v1 <= 90 ? (unsigned __int8)(v1 + 32) : v1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('collapses empty control blocks { } into ; while preserving else-if chains', () => {
+  const input = [
+    rec(0, 'int f(int a, int b, char *s)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1;'),
+    blankRec(),
+    rec(1, 'for ( v1 = 0; s[v1] != 0; ++v1 )'),
+    rec(1, '{'),
+    rec(1, '}'),
+    rec(1, 'if ( a <= 0 )'),
+    rec(2, 'a = 0;'),
+    rec(1, 'else if ( b <= 0 )'),
+    rec(1, '{'),
+    rec(1, '}'),
+    rec(1, 'else'),
+    rec(2, 'a += b;'),
+    rec(1, 'return a + v1;'),
+    rec(0, '}'),
+  ];
+  const out = polishLayout(input, { elideBraces: true, alignComments: false });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int a, int b, char *s)',
+    '{',
+    '    int v1;',
+    '',
+    '    for ( v1 = 0; s[v1] != 0; ++v1 );',
+    '    if ( a <= 0 )',
+    '        a = 0;',
+    '    else if ( b <= 0 );',
+    '    else',
+    '        a += b;',
+    '    return a + v1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false }), null, 'second pass must be idempotent');
+});
+
+test('merges same-type uninit, const-init, and pure-param/short-init decls cleanly while repeating * on pointers', () => {
+  const input = [
+    rec(0, 'int f(int *dst, int x)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'int v1 = 0;', { cmt: '// [sp+0x8]' }),
+    rec(1, 'unsigned int v3 = x;', { cmt: '// w0' }),
+    rec(1, 'int v2 = v3;', { cmt: '// [sp+0xC]' }),
+    rec(1, '_DWORD *p1;', { cmt: '// x0' }),
+    rec(1, '_DWORD *p2 = (_DWORD *)dst;', { cmt: '// [sp+0x10]' }),
+    blankRec(),
+    rec(1, 'if ( x > 0 )'),
+    rec(2, 'p1 = p2;'),
+    rec(1, 'else'),
+    rec(2, 'p1 = p2 + 1;'),
+    rec(1, 'return v1 + v2 + *p1;'),
+    rec(0, '}'),
+  ];
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'int f(int *dst, int x)',
+    '{',
+    '    _DWORD *p1, *p2 = (_DWORD *)dst; // x0, [sp+0x10]',
+    '    unsigned int v3 = x; // w0',
+    '    int v1 = 0, v2 = v3; // [sp+0x8], [sp+0xC]',
+    '',
+    '    if ( x > 0 )',
+    '        p1 = p2;',
+    '    else',
+    '        p1 = p2 + 1;',
+    '    return v1 + v2 + *p1;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
+});
+
+test('batch-folds pure stack-array address assignments in Phase B without hoisting dereferences', () => {
+  const input = [
+    rec(0, 'unsigned __int64 f(int a1)', { kind: 'sig' }),
+    rec(0, '{'),
+    rec(1, 'unsigned __int64 v1, v2, v3;', { cmt: '// x0' }),
+    rec(1, 'unsigned int stack_buf[32] = {0};', { cmt: '// [sp+0x10]' }),
+    blankRec(),
+    rec(1, 'stack_buf[0] = a1;'),
+    rec(1, 'v1 = stack_buf + 8;'),
+    rec(1, 'v2 = stack_buf + 16;'),
+    rec(1, 'v3 = stack_buf[0];'),
+    rec(1, 'return v1 + v2 + v3;'),
+    rec(0, '}'),
+  ];
+  const out = polishLayout(input, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 });
+  assert.ok(out);
+  assert.equal(render(out), [
+    'unsigned __int64 f(int a1)',
+    '{',
+    '    unsigned int stack_buf[32] = {0}; // [sp+0x10]',
+    '    unsigned __int64 v3, v1 = stack_buf + 8, v2 = stack_buf + 16; // x0',
+    '',
+    '    stack_buf[0] = a1;',
+    '    v3 = stack_buf[0];',
+    '    return v1 + v2 + v3;',
+    '}',
+  ].join('\n'));
+  assert.equal(polishLayout(out, { elideBraces: true, alignComments: false, maxVarsPerLine: 6 }), null, 'second pass must be idempotent');
 });

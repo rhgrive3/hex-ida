@@ -560,3 +560,19 @@ test('normalizes multi-slot comma-separated register and stack-slot comments whi
   assert.equal(out[3], input[3]);
   assert.equal(annotateNames(out, {}), null);
 });
+
+test('single-pass mixed arg0/a1 + vN compaction handles combined renames and returns null with zero churn on clean functions', () => {
+  const input = [
+    rec('int combine(int arg0, int a2)', { indent: 0, kind: 'sig' }),
+    rec('{', { indent: 0 }),
+    rec('int v3 = arg0 + a2;', { kind: 'decl', cmt: '// w8' }),
+    rec('return v3;'),
+    rec('}', { indent: 0 }),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].code, 'int combine(int a1, int a2)');
+  assert.equal(out[2].code, 'int v1 = a1 + a2;');
+  assert.equal(out[3].code, 'return v1;');
+  assert.equal(annotateNames(out, {}), null);
+});
