@@ -432,3 +432,159 @@ void call_field(uint64 a1)
   assert.match(code, /\/\/ x0/, code);
   assert.match(code, /\/\/ x1/, code);
 });
+
+// ============================================================================
+// Wave 2 L5: expanded safe copy coalescing, jump-table switch, and performance
+// ============================================================================
+
+test('coalesces non-candidate local copies even when candidates set is empty', () => {
+  const { res, recs } = runSplit([
+    '    unsigned int v1;',
+    '    unsigned int v2;',
+    '    if (a > 0) {',
+    '        v1 = 1;',
+    '        v2 = v1;',
+    '    } else {',
+    '        v2 = 2;',
+    '    }',
+    '    return v2;',
+  ], 2, []);
+  assert.ok(res);
+  assert.deepEqual(res.added, []);
+  assert.ok(!liveCodes(recs).includes('v2 = v1;'), liveCodes(recs).join('\n'));
+});
+
+test('coalesces (uint32_t)(src) when destination is single-def and all uses are 32-bit cast', () => {
+  const { res, recs } = runSplit([
+    '    uint64 x0 = a;',
+    '    uint64 x1 = b;',
+    '    uint64 x2 = 0;',
+    '    x2 = (uint32_t)(x0);',
+    '    if ((uint32_t)x1 == 0) {',
+    '        return (int32_t)x1;',
+    '    }',
+    '    return (int32_t)x2 / (int32_t)x1;',
+  ], 3, ['x0', 'x1', 'x2']);
+  assert.ok(res);
+  assert.ok(!liveCodes(recs).includes('x2 = (uint32_t)(x0);'), liveCodes(recs).join('\n'));
+  assert.ok(liveCodes(recs).includes('return (int32_t)x0 / (int32_t)x1;'), liveCodes(recs).join('\n'));
+});
+
+test('coalesces zero-extending u32->u64 single-def copy when all uses are u32-safe, and rejects 64-bit arithmetic', () => {
+  const safe = runSplit([
+    '    uint32_t local_sp_c = 0;',
+    '    uint64 x8 = 0;',
+    '    local_sp_c = foo();',
+    '    x8 = local_sp_c;',
+    '    if (((x8 >> 31) & 1) == 0) {',
+    '        return (int32_t)x8;',
+    '    }',
+    '    return 0;',
+  ], 2, ['local_sp_c', 'x8']);
+  assert.ok(safe.res);
+  assert.ok(!liveCodes(safe.recs).includes('x8 = local_sp_c;'), liveCodes(safe.recs).join('\n'));
+
+  const unsafe = runSplit([
+    '    uint32_t local_sp_c = 0;',
+    '    uint64 x8 = 0;',
+    '    local_sp_c = foo();',
+    '    x8 = local_sp_c;',
+    '    return x8 + 1;',
+  ], 2, ['local_sp_c', 'x8']);
+  assert.ok(unsafe.res);
+  assert.ok(liveCodes(unsafe.recs).includes('x8 = local_sp_c;'), liveCodes(unsafe.recs).join('\n'));
+});
+
+test('coalesces truncating u64->u32 single-def copy only when all uses are <=32-bit cast', () => {
+  const safe = runSplit([
+    '    uint64 x0 = a;',
+    '    uint32_t local_sp_c = 0;',
+    '    local_sp_c = (uint32_t)x0;',
+    '    if ((int32_t)local_sp_c > 0) {',
+    '        return (uint32_t)local_sp_c;',
+    '    }',
+    '    return 0;',
+  ], 2, ['x0', 'local_sp_c']);
+  assert.ok(safe.res);
+  assert.ok(!liveCodes(safe.recs).includes('local_sp_c = (uint32_t)x0;'), liveCodes(safe.recs).join('\n'));
+});
+
+test('folds read-only parameter copy with explicit cast uses when no calls or stores exist', () => {
+  const safe = runSplit([
+    '    uint32 v1;',
+    '    uint32 v2;',
+    '    v2 = (uint32)b;',
+    '    if ((int32_t)v2 <= 0) {',
+    '        v1 = 1;',
+    '    } else {',
+    '        v1 = 2;',
+    '    }',
+    '    return v1;',
+  ], 2, []);
+  assert.ok(safe.res);
+  assert.ok(!liveCodes(safe.recs).includes('v2 = (uint32)b;'), liveCodes(safe.recs).join('\n'));
+  assert.ok(liveCodes(safe.recs).includes('if ((int32_t)b <= 0) {'), liveCodes(safe.recs).join('\n'));
+
+  const withCall = runSplit([
+    '    uint32 v2;',
+    '    v2 = (uint32)g;',
+    '    mutate_global();',
+    '    return (int32_t)v2;',
+  ], 1, []);
+  assert.ok(withCall.res);
+  assert.ok(liveCodes(withCall.recs).includes('v2 = (uint32)g;'), liveCodes(withCall.recs).join('\n'));
+});
+
+test('supports jump-table switch CFGs and coalesces copies across labels', () => {
+  const { res, recs } = runSplit([
+    '    uint64 x0 = 0;',
+    '    uint64 x8 = 0;',
+    '    x0 = get_tag();',
+    '    x8 = x0;',
+    '    switch ((uint64_t)x8) {',
+    '        case 0: goto L0;',
+    '        case 1: goto L1;',
+    '        default: return 0;',
+    '    }',
+    'L0:',
+    '    return 10;',
+    'L1:',
+    '    return 20;',
+  ], 2, ['x0', 'x8']);
+  assert.ok(res);
+  assert.ok(!liveCodes(recs).includes('x8 = x0;'), liveCodes(recs).join('\n'));
+});
+
+test('merges 0-use dead defs of the same variable without spawning extra declarations', () => {
+  const { res } = runSplit([
+    '    uint64 x0 = 0;',
+    '    x0 = log_a();',
+    '    x0 = log_b();',
+    '    x0 = log_c();',
+    '    return;',
+  ], 1, ['x0']);
+  assert.ok(res);
+  assert.deepEqual(res.added, []);
+});
+
+test('handles large 600-line CFG with >32 definitions cleanly and quickly via bitsets', () => {
+  const lines = [
+    '    uint64 x0 = 0;',
+    '    uint64 x1 = 0;',
+    '    uint64 x2 = 0;',
+  ];
+  for (let i = 0; i < 150; i++) {
+    lines.push(`    x0 = step_${i}();`);
+    lines.push('    x1 = x0;');
+    lines.push('    x2 = x1;');
+    lines.push('    sink(x2);');
+  }
+  lines.push('    return x2;');
+  const t0 = performance.now();
+  const { res, recs } = runSplit(lines, 3, ['x0', 'x1', 'x2']);
+  const elapsed = performance.now() - t0;
+  assert.ok(res, 'must not bail on >32 defs');
+  assert.ok(!liveCodes(recs).includes('x1 = x0;'), 'must coalesce copies in large CFG');
+  assert.ok(!liveCodes(recs).includes('x2 = x1;'), 'must coalesce chained copies in large CFG');
+  assert.ok(elapsed < 500, `expected <500ms on 600-line CFG, got ${elapsed.toFixed(1)}ms`);
+});
