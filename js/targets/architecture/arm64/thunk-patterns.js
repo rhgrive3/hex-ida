@@ -55,7 +55,7 @@ function decodeLoadVtablePtr(w) {
   if (((w & 0xfffffc00) >>> 0) !== 0xf9400000) return null;
   const rn = (w >>> 5) & 0x1f;
   const rt = w & 0x1f;
-  if (rn !== 0) return null;
+  if (rn !== 0 || rt === 0 || rt === 31) return null;
   return rt;
 }
 
@@ -67,7 +67,7 @@ function decodeLoadVcallOffset(w, expectedBaseReg) {
   if (((w & 0xffe00c00) >>> 0) === 0xf8400000) {
     const rn = (w >>> 5) & 0x1f;
     const rt = w & 0x1f;
-    if (rn !== expectedBaseReg) return null;
+    if (rn !== expectedBaseReg || rt === 0 || rt === 31) return null;
     const simm9 = signExtend((w >>> 12) & 0x1ff, 9);
     return { rt, vcallOffset: simm9 };
   }
@@ -75,7 +75,7 @@ function decodeLoadVcallOffset(w, expectedBaseReg) {
   if (((w & 0xffc00000) >>> 0) === 0xf9400000) {
     const rn = (w >>> 5) & 0x1f;
     const rt = w & 0x1f;
-    if (rn !== expectedBaseReg) return null;
+    if (rn !== expectedBaseReg || rt === 0 || rt === 31) return null;
     const uimm = ((w >>> 10) & 0xfff) * 8;
     return { rt, vcallOffset: uimm };
   }
