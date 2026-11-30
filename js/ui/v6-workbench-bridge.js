@@ -9,6 +9,7 @@
 import { detectRuntimeProfile } from '../core/budgets/runtime-profile.js';
 import { MemoryBudget } from '../core/budgets/memory-budget.js';
 import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
+import { HexDbSessionPersistence } from '../cache/hexdb/session-persistence.js';
 import {
   STAGED_AUTO_ANALYSIS_STAGES,
   normalizeStagedAutoAnalysis,
@@ -600,9 +601,18 @@ export class V6Workbench {
       profile: this.runtimeProfile,
     });
     this.hexdb = options.hexdb || null;
+    this._ownsHexdb = !options.hexdb;
+    this._disposed = false;
+    this._hexdbOpenedKey = null;
+    this._hexdbLifecycleChain = Promise.resolve();
+    this._hexdbOpGen = 0;
+    this._restoredSessionMeta = null;
     this._hexdbFactory = options.hexdbFactory || (() => new HexDbClient({
-      profile: this.runtimeProfile,
-      memoryBudget: this.memoryBudget,
+      hostOptions: {
+        runtimeProfile: this.runtimeProfile,
+        memoryBudget: this.memoryBudget,
+      },
+      ...(options?.hexdbWorkerFactory ? { workerFactory: options.hexdbWorkerFactory } : {}),
     }));
 
     this.tilResolver = new TilLiteResolver();
@@ -631,6 +641,7 @@ export class V6Workbench {
     this.displayHints = Object.create(null);
     this.pinnedMasks = Object.create(null);
 
+    this._dispatchEvent = typeof options.dispatchEvent === 'function' ? options.dispatchEvent : null;
     this._syncingTypeTx = false;
     this.typeTx = new TypeTransactionManager({
       dirtyCone: this.dirtyCone,
@@ -648,8 +659,11 @@ export class V6Workbench {
         if (this._syncingTypeTx || !tx?.target) return;
         this._syncingTypeTx = true;
         let began = false;
+        let pendingEvent = null;
+        const vaKey = normalizeVaHex(tx?.target?.va) || String(tx?.target?.va ?? '0x0');
+        const hasBeforeType = tx?.beforeType != null && tx.beforeType !== '';
+        const afterType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
         try {
-          const vaKey = normalizeVaHex(tx.target.va) || String(tx.target.va ?? '0x0');
           if (!this.typeTx.activeTx) {
             this.typeTx.begin({
               label: 'type-edit',
@@ -660,7 +674,8 @@ export class V6Workbench {
           if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
           else delete this.pinnedMasks[vaKey];
           if (this.app?.notes?.types instanceof Map) {
-            this.app.notes.types.set(vaKey, tx.afterType);
+            if (afterType == null) this.app.notes.types.delete(vaKey);
+            else this.app.notes.types.set(vaKey, afterType);
           }
           if (began) {
             this.typeTx.recordDelta('pinMaskDelta', {
@@ -671,52 +686,109 @@ export class V6Workbench {
             this.typeTx.recordDelta('notesDelta', {
               key: vaKey,
               before: tx.beforeType,
-              after: tx.afterType,
+              after: afterType,
             }, { requiresPathA2ReDecompile: Boolean(tx.requiresPathA2ReDecompile) });
             this.typeTx.commit();
           }
+          pendingEvent = {
+            addr: vaKey,
+            action: 'commit',
+            targetKind: tx?.target?.kind ?? null,
+            afterType,
+            afterPinned: Boolean(tx.afterPinned),
+            signature: tx?.signature ?? afterType ?? null,
+            deletedKeys: afterType ? [] : [vaKey],
+            bulk: false,
+          };
         } catch {
+          pendingEvent = null;
+          if (tx?.beforePinned) this.pinnedMasks[vaKey] = 1;
+          else delete this.pinnedMasks[vaKey];
+          if (this.app?.notes?.types instanceof Map) {
+            if (hasBeforeType) this.app.notes.types.set(vaKey, tx.beforeType);
+            else this.app.notes.types.delete(vaKey);
+          }
           if (began && this.typeTx.activeTx) {
             try { this.typeTx.rollback(); } catch { /* ignore */ }
           }
         } finally {
           this._syncingTypeTx = false;
         }
+        if (pendingEvent) {
+          this._emitTypeChanged(pendingEvent);
+          this.sessionPersistence?.notifyDeltaChanged?.();
+        }
       },
       onUndo: (tx) => {
         if (this._syncingTypeTx) return;
         this._syncingTypeTx = true;
+        let pendingEvent = null;
         try {
           const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          const restoredType = tx?.beforeType != null && tx.beforeType !== '' ? String(tx.beforeType) : null;
           if (vaKey) {
             if (tx.beforePinned) this.pinnedMasks[vaKey] = 1;
             else delete this.pinnedMasks[vaKey];
             if (this.app?.notes?.types instanceof Map) {
-              this.app.notes.types.set(vaKey, tx.beforeType);
+              if (restoredType == null) this.app.notes.types.delete(vaKey);
+              else this.app.notes.types.set(vaKey, restoredType);
             }
           }
           const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
           if (this.typeTx.canUndo() && topUndo?.label === 'type-edit') this.typeTx.undo();
+          if (vaKey) {
+            pendingEvent = {
+              addr: vaKey,
+              action: 'undo',
+              targetKind: tx?.target?.kind ?? null,
+              afterType: restoredType,
+              afterPinned: Boolean(tx.beforePinned),
+              deletedKeys: restoredType ? [] : [vaKey],
+              bulk: false,
+            };
+          }
         } finally {
           this._syncingTypeTx = false;
+        }
+        if (pendingEvent) {
+          this._emitTypeChanged(pendingEvent);
+          this.sessionPersistence?.notifyDeltaChanged?.();
         }
       },
       onRedo: (tx) => {
         if (this._syncingTypeTx) return;
         this._syncingTypeTx = true;
+        let pendingEvent = null;
         try {
           const vaKey = normalizeVaHex(tx?.target?.va) || (tx?.target?.va != null ? String(tx.target.va) : null);
+          const reappliedType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
           if (vaKey) {
             if (tx.afterPinned) this.pinnedMasks[vaKey] = 1;
             else delete this.pinnedMasks[vaKey];
             if (this.app?.notes?.types instanceof Map) {
-              this.app.notes.types.set(vaKey, tx.afterType);
+              if (reappliedType == null) this.app.notes.types.delete(vaKey);
+              else this.app.notes.types.set(vaKey, reappliedType);
             }
           }
           const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
           if (this.typeTx.canRedo() && topRedo?.label === 'type-edit') this.typeTx.redo();
+          if (vaKey) {
+            pendingEvent = {
+              addr: vaKey,
+              action: 'redo',
+              targetKind: tx?.target?.kind ?? null,
+              afterType: reappliedType,
+              afterPinned: Boolean(tx.afterPinned),
+              deletedKeys: reappliedType ? [] : [vaKey],
+              bulk: false,
+            };
+          }
         } finally {
           this._syncingTypeTx = false;
+        }
+        if (pendingEvent) {
+          this._emitTypeChanged(pendingEvent);
+          this.sessionPersistence?.notifyDeltaChanged?.();
         }
       },
     });
@@ -727,12 +799,41 @@ export class V6Workbench {
           this.importV2DeltaFields(res.state);
         } else if (format === 'interop-json' && res?.model && typeof res.model === 'object') {
           const notes = this.app?.notes;
+          let anyNameUpdated = false;
+          let anyTypeUpdated = false;
+          const updatedTypeKeys = [];
           if (notes && Array.isArray(res.model.functions)) {
             for (const fn of res.model.functions) {
               const vaHex = normalizeVaHex(fn?.va);
               if (!vaHex) continue;
-              if (fn.name && notes.names instanceof Map) notes.names.set(vaHex, String(fn.name));
-              if (fn.sig && notes.types instanceof Map) notes.types.set(vaHex, String(fn.sig));
+              const vaBig = toBigIntVa(vaHex);
+              if (fn.name) {
+                const nextName = String(fn.name);
+                if (typeof notes.setName === 'function' && vaBig != null) {
+                  notes.setName(vaBig, nextName);
+                } else if (notes.names instanceof Map) {
+                  notes.names.set(vaHex, nextName);
+                }
+                if (vaBig != null) {
+                  this.app?.symbols?.rename?.(vaBig, nextName);
+                }
+                anyNameUpdated = true;
+              }
+              if (fn.sig && notes.types instanceof Map) {
+                notes.types.set(vaHex, String(fn.sig));
+                updatedTypeKeys.push(vaHex);
+                anyTypeUpdated = true;
+              }
+            }
+            if (anyNameUpdated) {
+              this.app?.viewer?.setSymbols?.(this.app?.symbols);
+            }
+          }
+          if (anyNameUpdated || anyTypeUpdated) {
+            this.sessionPersistence?.notifyDeltaChanged?.();
+            this._emitWorkbenchEvent('hex:symbol-renamed', { bulk: true });
+            if (anyTypeUpdated) {
+              this._emitTypeChanged({ addr: null, action: 'commit', updatedKeys: updatedTypeKeys, bulk: true });
             }
           }
         }
@@ -778,6 +879,19 @@ export class V6Workbench {
     this._activePopoverKind = null;
     this._binaryKey = null;
     this._idleTimer = null;
+    this.sessionPersistence = new HexDbSessionPersistence({
+      app: this.app,
+      getHexdb: () => this.hexdb,
+      exportV2Delta: () => this.exportV2DeltaFields(),
+      importV2Delta: (delta) => this.importV2DeltaFields(delta, { silent: true }),
+      exportMeta: () => this._exportSessionMeta(),
+      onRestoreMeta: (meta) => this._restoreSessionMeta(meta),
+      debounceMs: options.sessionPersistDebounceMs,
+      maxBytes: options.sessionPersistMaxBytes,
+      eventTarget: options.sessionEventTarget,
+      dispatchEvent: options.sessionDispatchEvent,
+      enqueueHexdbOp: (fn) => this._enqueueHexdbLifecycle(fn),
+    });
 
     this._autoAnalysisConfig = options.autoAnalysis && typeof options.autoAnalysis === 'object'
       ? { ...options.autoAnalysis }
@@ -1304,6 +1418,29 @@ export class V6Workbench {
     };
   }
 
+  getWasmAnalysis() {
+    return this._wasmAnalysis ?? null;
+  }
+
+  _emitWorkbenchEvent(name, detail) {
+    if (typeof this._dispatchEvent === 'function') {
+      try { this._dispatchEvent(name, detail); } catch { /* ignore */ }
+      return;
+    }
+    const doc = globalThis.document;
+    if (!doc || typeof doc.dispatchEvent !== 'function') return;
+    try {
+      const ev = typeof CustomEvent === 'function'
+        ? new CustomEvent(name, { detail })
+        : { type: name, detail };
+      doc.dispatchEvent(ev);
+    } catch { /* ignore */ }
+  }
+
+  _emitTypeChanged(detail) {
+    this._emitWorkbenchEvent('hex:type-changed', detail);
+  }
+
   getCxxRtti() {
     return this._wasmIndex?.cxxRtti ?? this._wasmAnalysis?.cxxRtti ?? null;
   }
@@ -1646,6 +1783,13 @@ export class V6Workbench {
         functions: state.functions,
         structs: state.structs,
         globals: state.globals,
+        fileInfo: state.fileInfo,
+        summary: state.summary,
+        analysisFunctions: state.analysisFunctions,
+        classes: state.classes,
+        fields: state.fields,
+        notes: state.notes,
+        pseudocodeByAddr: state.pseudocodeByAddr,
       },
       deltaState: state.delta,
     });
@@ -1678,6 +1822,52 @@ export class V6Workbench {
     }
   }
 
+  _emitNotesDeltaTypeChange(tx, action) {
+    const entries = tx?.deltas?.notesDelta;
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    const valid = entries.filter((entry) => entry && entry.key);
+    if (valid.length === 0) return;
+    // Aggregate final value per unique key in exact _applyNotesDelta order (undo: reverse, redo: forward).
+    const finalByKey = new Map();
+    if (action === 'undo') {
+      for (let i = valid.length - 1; i >= 0; i--) {
+        const entry = valid[i];
+        finalByKey.set(String(entry.key), entry.before);
+      }
+    } else {
+      for (const entry of valid) {
+        finalByKey.set(String(entry.key), entry.after);
+      }
+    }
+    const deletedKeys = [];
+    const updatedKeys = [];
+    for (const [k, nextVal] of finalByKey.entries()) {
+      if (nextVal == null || nextVal === '') deletedKeys.push(k);
+      else updatedKeys.push(k);
+    }
+    if (finalByKey.size === 1) {
+      const [[onlyKey, nextVal]] = finalByKey.entries();
+      const afterType = nextVal != null && nextVal !== '' ? String(nextVal) : null;
+      this._emitTypeChanged({
+        addr: onlyKey,
+        action,
+        afterType,
+        deletedKeys,
+        updatedKeys,
+        bulk: false,
+      });
+    } else {
+      this._emitTypeChanged({
+        addr: null,
+        action,
+        deletedKeys,
+        updatedKeys,
+        bulk: true,
+      });
+    }
+    this.sessionPersistence?.notifyDeltaChanged?.();
+  }
+
   undoTypeEdit() {
     if (!this.typeTx.canUndo()) return { ok: false, reason: 'nothing-to-undo' };
     const topTx = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1] || null;
@@ -1688,6 +1878,7 @@ export class V6Workbench {
         this._syncingTypeTx = true;
         try { this.typeEditController.undo(); } finally { this._syncingTypeTx = false; }
       }
+      this._emitNotesDeltaTypeChange(topTx, 'undo');
     }
     return res;
   }
@@ -1702,6 +1893,7 @@ export class V6Workbench {
         this._syncingTypeTx = true;
         try { this.typeEditController.redo(); } finally { this._syncingTypeTx = false; }
       }
+      this._emitNotesDeltaTypeChange(topTx, 'redo');
     }
     return res;
   }
@@ -1715,11 +1907,253 @@ export class V6Workbench {
         if (vaHex) functions.push({ va: vaHex, name: String(name), sig: notes.types?.get?.(va) ?? notes.types?.get?.(vaHex) ?? '' });
       }
     }
+
+    const storeFileInfo = this.app?.store?.get?.('fileInfo') || null;
+    const storeFile = this.app?.store?.get?.('file') || null;
+    const arch = this.app?.store?.get?.('architecture') ?? storeFileInfo?.arch ?? storeFileInfo?.architecture ?? undefined;
+    const resolvedSha256 = this._binarySha256 || storeFileInfo?.sha256 || null;
+    const fileInfo = {
+      name: String(storeFile?.name ?? storeFileInfo?.name ?? storeFileInfo?.fileName ?? 'binary'),
+      ...(storeFileInfo?.format || storeFileInfo?.formatId ? { format: String(storeFileInfo.format ?? storeFileInfo.formatId) } : {}),
+      ...(arch ? { arch: String(arch) } : {}),
+      ...(storeFileInfo?.bits != null ? { bits: Number(storeFileInfo.bits) } : {}),
+      ...(resolvedSha256 ? { sha256: String(resolvedSha256) } : {}),
+    };
+
+    const callgraphByFunc = this._wasmIndex?.callgraphByFunc instanceof Map ? this._wasmIndex.callgraphByFunc : null;
+    const cgInDegByHex = new Map();
+    const cgOutDegByHex = new Map();
+    const rawCg = this._wasmAnalysis?.callgraph;
+    if (rawCg && typeof rawCg === 'object' && (Array.isArray(rawCg.nodes) || ArrayBuffer.isView(rawCg.nodes))) {
+      const cgNodeHex = Array.from(rawCg.nodes, (n) => normalizeVaHex(n));
+      if ((Array.isArray(rawCg.edgeSrc) || ArrayBuffer.isView(rawCg.edgeSrc)) && (Array.isArray(rawCg.edgeDst) || ArrayBuffer.isView(rawCg.edgeDst))) {
+        const edgeLen = Math.min(rawCg.edgeSrc.length, rawCg.edgeDst.length);
+        for (let i = 0; i < edgeLen; i++) {
+          const s = Number(rawCg.edgeSrc[i]);
+          const d = Number(rawCg.edgeDst[i]);
+          if (Number.isInteger(s) && s >= 0 && s < cgNodeHex.length && Number.isInteger(d) && d >= 0 && d < cgNodeHex.length) {
+            const srcHex = cgNodeHex[s];
+            const dstHex = cgNodeHex[d];
+            if (srcHex) cgOutDegByHex.set(srcHex, (cgOutDegByHex.get(srcHex) || 0) + 1);
+            if (dstHex) cgInDegByHex.set(dstHex, (cgInDegByHex.get(dstHex) || 0) + 1);
+          }
+        }
+      } else if (Array.isArray(rawCg.edges)) {
+        for (const edge of rawCg.edges) {
+          if (!edge) continue;
+          const rawFrom = Array.isArray(edge) ? edge[0] : (edge.from ?? edge.caller ?? edge.source ?? null);
+          const rawTo = Array.isArray(edge) ? edge[1] : (edge.to ?? edge.callee ?? edge.target ?? null);
+          const srcHex = (typeof rawFrom === 'number' && Number.isInteger(rawFrom) && rawFrom >= 0 && rawFrom < cgNodeHex.length)
+            ? cgNodeHex[rawFrom] : normalizeVaHex(rawFrom);
+          const dstHex = (typeof rawTo === 'number' && Number.isInteger(rawTo) && rawTo >= 0 && rawTo < cgNodeHex.length)
+            ? cgNodeHex[rawTo] : normalizeVaHex(rawTo);
+          if (srcHex) cgOutDegByHex.set(srcHex, (cgOutDegByHex.get(srcHex) || 0) + 1);
+          if (dstHex) cgInDegByHex.set(dstHex, (cgInDegByHex.get(dstHex) || 0) + 1);
+        }
+      }
+    }
+    const tinyRaw = this.getTinyFunctions?.() ?? this._wasmAnalysis?.tinyFunctions ?? null;
+    const tinyMap = tinyRaw?.byAddress instanceof Map ? tinyRaw.byAddress : (tinyRaw instanceof Map ? tinyRaw : null);
+    const analysisFunctions = [];
+    const seenFnAddrs = new Set();
+    const rawFnSources = [];
+    if (Array.isArray(this.app?.program?.funcs)) rawFnSources.push(...this.app.program.funcs);
+    else if (this.app?.program?.funcs instanceof Map) rawFnSources.push(...this.app.program.funcs.values());
+    if (Array.isArray(this.app?.symbols?.funcs)) rawFnSources.push(...this.app.symbols.funcs);
+    else if (Array.isArray(this.app?.symbols?.functions)) rawFnSources.push(...this.app.symbols.functions);
+    for (const fn of rawFnSources) {
+      const rawAddr = fn?.addr ?? fn?.address ?? fn?.start ?? fn?.va;
+      const vaHex = normalizeVaHex(rawAddr);
+      if (!vaHex || seenFnAddrs.has(vaHex)) continue;
+      seenFnAddrs.add(vaHex);
+      const vaBig = toBigIntVa(vaHex);
+      const cgEntry = callgraphByFunc?.get(vaHex) || null;
+      const tinyEntry = tinyMap?.get(vaBig) ?? tinyMap?.get(vaHex) ?? (tinyRaw?.byAddress && typeof tinyRaw.byAddress === 'object' ? tinyRaw.byAddress[vaHex] : null);
+      const resolvedName = (vaBig != null ? this.app?.symbols?.nameAt?.(vaBig) : null)
+        ?? fn?.name ?? fn?.label ?? `sub_${vaHex.slice(2)}`;
+      analysisFunctions.push({
+        address: vaHex,
+        name: String(resolvedName),
+        ...(fn?.size != null ? { size: Number(fn.size) } : {}),
+        ...(cgEntry || cgInDegByHex.has(vaHex) || cgOutDegByHex.has(vaHex) ? {
+          callerCount: cgInDegByHex.has(vaHex)
+            ? cgInDegByHex.get(vaHex)
+            : (Array.isArray(cgEntry?.callers) ? cgEntry.callers.length : Number(cgEntry?.callerCount ?? 0)),
+          calleeCount: cgOutDegByHex.has(vaHex)
+            ? cgOutDegByHex.get(vaHex)
+            : (Array.isArray(cgEntry?.callees) ? cgEntry.callees.length : Number(cgEntry?.calleeCount ?? 0)),
+        } : {}),
+        ...(typeof fn?.isSdk === 'boolean' ? { isSdk: fn.isSdk } : {}),
+        ...(tinyEntry ? { isTiny: true } : {}),
+      });
+    }
+    if (analysisFunctions.length === 0 && callgraphByFunc && callgraphByFunc.size > 0) {
+      for (const [vaHex, cgEntry] of callgraphByFunc.entries()) {
+        if (seenFnAddrs.has(vaHex)) continue;
+        seenFnAddrs.add(vaHex);
+        const vaBig = toBigIntVa(vaHex);
+        const resolvedName = (vaBig != null ? this.app?.symbols?.nameAt?.(vaBig) : null) ?? `sub_${vaHex.slice(2)}`;
+        analysisFunctions.push({
+          address: vaHex,
+          name: String(resolvedName),
+          callerCount: cgInDegByHex.has(vaHex)
+            ? cgInDegByHex.get(vaHex)
+            : (Array.isArray(cgEntry?.callers) ? cgEntry.callers.length : Number(cgEntry?.callerCount ?? 0)),
+          calleeCount: cgOutDegByHex.has(vaHex)
+            ? cgOutDegByHex.get(vaHex)
+            : (Array.isArray(cgEntry?.callees) ? cgEntry.callees.length : Number(cgEntry?.calleeCount ?? 0)),
+        });
+      }
+    }
+
+    const classes = [];
+    const seenClasses = new Set();
+    const pushClass = (entry) => {
+      const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+      if (!name || seenClasses.has(name)) return;
+      seenClasses.add(name);
+      classes.push({
+        name,
+        ...(entry.kind ? { kind: String(entry.kind) } : {}),
+        ...(entry.vendor !== undefined ? { vendor: entry.vendor } : {}),
+        ...(typeof entry.isSdk === 'boolean' ? { isSdk: entry.isSdk } : {}),
+        ...(entry.methodCount != null ? { methodCount: Number(entry.methodCount) } : {}),
+        ...(entry.address ? { address: normalizeVaHex(entry.address) || String(entry.address) } : {}),
+      });
+    };
+    const cxxRtti = this.getCxxRtti?.();
+    if (Array.isArray(cxxRtti?.classes)) {
+      for (const cls of cxxRtti.classes) {
+        pushClass({
+          name: cls?.name ?? cls?.demangled ?? cls?.className,
+          kind: cls?.kind || 'cpp',
+          vendor: cls?.vendor ?? null,
+          isSdk: Boolean(cls?.isSdk || cls?.vendor),
+          methodCount: Array.isArray(cls?.methods) ? cls.methods.length : (cls?.methodCount ?? cls?.vtableSize),
+          address: cls?.vtableAddr ?? cls?.typeinfoAddr ?? cls?.address ?? cls?.va,
+        });
+      }
+    }
+    const unified = this.getUnifiedMetadata?.();
+    const unifiedClasses = Array.isArray(unified?.classes) ? unified.classes : (Array.isArray(unified) ? unified : []);
+    for (const cls of unifiedClasses) {
+      pushClass({
+        name: cls?.name ?? cls?.className,
+        kind: cls?.kind ?? cls?.language,
+        vendor: cls?.vendor ?? null,
+        isSdk: Boolean(cls?.isSdk || cls?.vendor),
+        methodCount: Array.isArray(cls?.methods) ? cls.methods.length : cls?.methodCount,
+        address: cls?.address ?? cls?.va,
+      });
+    }
+    const objc = this.getObjcMethods?.();
+    if (Array.isArray(objc?.classes)) {
+      for (const cls of objc.classes) {
+        pushClass({
+          name: cls?.name ?? cls?.className,
+          kind: 'objc',
+          vendor: cls?.vendor ?? null,
+          isSdk: Boolean(cls?.isSdk),
+          methodCount: Array.isArray(cls?.methods) ? cls.methods.length : cls?.methodCount,
+          address: cls?.address ?? cls?.va,
+        });
+      }
+    }
+    const vtree = this.getVirtualTree?.() ?? this._wasmAnalysis?.virtualTree ?? null;
+    const vtreeNodes = vtree?.nodes instanceof Map
+      ? [...vtree.nodes.values()]
+      : (vtree?.nodes && typeof vtree.nodes === 'object' ? Object.values(vtree.nodes) : []);
+    for (const node of vtreeNodes) {
+      if (!node || typeof node !== 'object') continue;
+      const isClassNode = node.kind === 'class' || node.type === 'class' || node.nodeKind === 'class' || Boolean(node.className);
+      if (!isClassNode) continue;
+      pushClass({
+        name: node.className ?? node.label ?? node.name,
+        kind: node.language ?? node.kind ?? 'class',
+        vendor: node.vendor ?? null,
+        isSdk: Boolean(node.isSdk || node.vendor),
+        methodCount: Array.isArray(node.functions) ? node.functions.length : (node.methodCount ?? node.count),
+        address: node.address ?? node.va,
+      });
+    }
+
+    const fields = [];
+    const seenFields = new Set();
+    const pushFieldsFromLayout = (className, layout) => {
+      const list = Array.isArray(layout?.fields) ? layout.fields : (Array.isArray(layout) ? layout : []);
+      for (const f of list) {
+        if (!f) continue;
+        const fName = String(f.name ?? f.fieldName ?? `field_${f.offset ?? fields.length}`);
+        const key = `${className || ''}::${f.offset ?? ''}::${fName}`;
+        if (seenFields.has(key)) continue;
+        seenFields.add(key);
+        fields.push({
+          ...(className ? { className: String(className) } : {}),
+          name: fName,
+          ...(f.offset != null ? { offset: f.offset } : {}),
+          ...(f.type ? { type: String(f.type) } : {}),
+        });
+      }
+    };
+    if (this._wasmIndex?.classFieldsByName instanceof Map) {
+      for (const [clsName, layout] of this._wasmIndex.classFieldsByName.entries()) {
+        pushFieldsFromLayout(clsName, layout);
+      }
+    }
+    const rawLayouts = this._wasmAnalysis?.classFields?.layouts;
+    if (Array.isArray(rawLayouts)) {
+      for (const layout of rawLayouts) {
+        pushFieldsFromLayout(layout?.className ?? layout?.name ?? '', layout);
+      }
+    } else if (rawLayouts instanceof Map) {
+      for (const [clsName, layout] of rawLayouts.entries()) {
+        pushFieldsFromLayout(clsName, layout);
+      }
+    }
+
+    const serializedNotes = {
+      names: notes?.names instanceof Map ? Array.from(notes.names.entries()).map(([k, v]) => [String(k), String(v)]) : [],
+      comments: notes?.comments instanceof Map ? Array.from(notes.comments.entries()).map(([k, v]) => [String(k), String(v)]) : [],
+      types: notes?.types instanceof Map
+        ? Array.from(notes.types.entries()).filter(([, v]) => v != null && v !== '').map(([k, v]) => [String(k), String(v)])
+        : [],
+    };
+
+    const pseudocodeByAddr = {};
+    const pcMap = this.app?._pseudocodeCache?.map;
+    if (pcMap instanceof Map) {
+      for (const [k, v] of pcMap.entries()) {
+        if (typeof v === 'string' && v.length > 0) {
+          pseudocodeByAddr[String(k)] = v;
+        }
+      }
+    }
+
+    const bookmarkCount = typeof this.app?.bookmarks?.list === 'function'
+      ? this.app.bookmarks.list().length
+      : (this.app?.bookmarks?.size ?? 0);
+    const stringCount = Array.isArray(this.app?.strings) ? this.app.strings.length : 0;
+    const summary = {
+      functionCount: analysisFunctions.length || functions.length,
+      classCount: classes.length,
+      stringCount,
+      renameCount: serializedNotes.names.length,
+      commentCount: serializedNotes.comments.length,
+      bookmarkCount: Number(bookmarkCount) || 0,
+    };
+
     return {
       functions,
       structs: Array.isArray(notes?.structs) ? notes.structs.slice() : [],
       globals: this.globalTypeMap.list ? this.globalTypeMap.list() : [],
       delta: this.exportV2DeltaFields(),
+      fileInfo,
+      summary,
+      analysisFunctions,
+      classes,
+      fields,
+      notes: serializedNotes,
+      pseudocodeByAddr,
     };
   }
 
@@ -1863,7 +2297,7 @@ export class V6Workbench {
     };
   }
 
-  importV2DeltaFields(delta) {
+  importV2DeltaFields(delta, options = null) {
     if (!delta || typeof delta !== 'object') return;
 
     this.displayHints = Object.create(null);
@@ -1977,6 +2411,9 @@ export class V6Workbench {
       } finally {
         this._syncingTypeTx = false;
       }
+    }
+    if (!options?.silent) {
+      this.sessionPersistence?.notifyDeltaChanged?.();
     }
   }
 
@@ -2211,7 +2648,39 @@ export class V6Workbench {
     return true;
   }
 
+  _enqueueHexdbLifecycle(fn) {
+    const next = this._hexdbLifecycleChain.then(fn, fn);
+    this._hexdbLifecycleChain = next.then(() => {}, () => {});
+    return next;
+  }
+
+  _exportSessionMeta() {
+    return {
+      autoNamedCount: this._autoNamedFunctions?.size ?? 0,
+      mountedTilPacks: Array.from(this._autoMountedTilSlots?.keys?.() || []).slice(0, 32),
+      mountedHexSigPacks: Array.from(this._mountedHexSigPacks?.keys?.() || []).slice(0, 32),
+      stagedStatus: this._autoAnalysisState?.staged?.status ?? null,
+      savedAt: Date.now(),
+    };
+  }
+
+  _restoreSessionMeta(meta) {
+    this._restoredSessionMeta = meta && typeof meta === 'object' ? { ...meta } : null;
+  }
+
+  getRestoredSessionMeta() {
+    return this._restoredSessionMeta ? { ...this._restoredSessionMeta } : null;
+  }
+
+  async flushSessionPersistence() {
+    if (this._disposed || !this.sessionPersistence) {
+      return { ok: false, reason: 'disposed' };
+    }
+    return this.sessionPersistence.flush();
+  }
+
   onBinaryReady(fingerprint, providers = null) {
+    if (this._disposed) return;
     if (!fingerprint || typeof fingerprint !== 'object') return;
     const key = [
       String(fingerprint.sha256 || fingerprint.prefix || fingerprint.name || 'unknown'),
@@ -2223,6 +2692,21 @@ export class V6Workbench {
 
     // 4-case matrix: resetState only on binary switch; initial phase status SKIPPED without providers, IDLE with providers.
     if (isBinarySwitch) {
+      const pendingSave = this.sessionPersistence?.takePendingSavePayload?.() || null;
+      this.sessionPersistence?.detachBinary?.();
+      this._restoredSessionMeta = null;
+      if (pendingSave && this.hexdb && typeof this.hexdb.put === 'function') {
+        const prevClient = this.hexdb;
+        void this._enqueueHexdbLifecycle(async () => {
+          try {
+            if (this._hexdbOpenedKey === pendingSave.binaryKey) {
+              await prevClient.put(pendingSave.shard, pendingSave.key, pendingSave.bytes);
+            }
+          } catch {
+            // Non-fatal flush failure on binary switch.
+          }
+        });
+      }
       this.closeActivePopover();
       this.dirtyCone?.clear?.();
       this.typeTx?.clear?.();
@@ -2231,7 +2715,11 @@ export class V6Workbench {
     }
     this.cancelAutoAnalysis({ resetState: isBinarySwitch });
     this._binaryKey = key;
+    this._binarySha256 = fingerprint.sha256 ? String(fingerprint.sha256) : null;
     const gen = this._autoGen;
+    const hexdbGen = ++this._hexdbOpGen;
+    this.sessionPersistence?.attachBinary?.(key);
+
     const initialStatus = hasProviders ? AUTO_ANALYSIS_STATUS.IDLE : AUTO_ANALYSIS_STATUS.SKIPPED;
     this._autoAnalysisState = makeInitialAutoAnalysisState(initialStatus, key);
     this._autoAnalysisState.generation = gen;
@@ -2243,15 +2731,39 @@ export class V6Workbench {
     // Deferred idle activation so loaderOpenLatency overhead is strictly +0 ms.
     this._idleTimer = setTimeout(() => {
       this._idleTimer = null;
-      if (gen !== this._autoGen || this._binaryKey !== key) return;
-      try {
-        if (!this.hexdb) this.hexdb = this._hexdbFactory();
-        if (typeof this.hexdb.open === 'function') {
-          void Promise.resolve(this.hexdb.open(key)).catch(() => {});
+      if (this._disposed || gen !== this._autoGen || this._binaryKey !== key) return;
+      void this._enqueueHexdbLifecycle(async () => {
+        if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
+        try {
+          if (!this.hexdb) {
+            this.hexdb = this._hexdbFactory();
+            this._ownsHexdb = true;
+          }
+          const client = this.hexdb;
+          if (!client) return;
+          const needOpen = this._hexdbOpenedKey !== key;
+          if (needOpen) {
+            if (this._hexdbOpenedKey !== null && typeof client.close === 'function') {
+              try { await client.close(); } catch { /* ignore */ }
+              this._hexdbOpenedKey = null;
+            }
+            if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
+            if (typeof client.open === 'function') {
+              await client.open({ binaryKey: key });
+              this._hexdbOpenedKey = key;
+            }
+          }
+          if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
+          if (needOpen && typeof client.get === 'function' && this.sessionPersistence) {
+            await this.sessionPersistence.restoreForBinary(key, {
+              hexdb: client,
+              generationCheck: () => !this._disposed && hexdbGen === this._hexdbOpGen && this._binaryKey === key,
+            });
+          }
+        } catch {
+          // Non-fatal fallback to in-memory analysis.
         }
-      } catch {
-        // Non-fatal fallback to in-memory analysis.
-      }
+      });
       if (hasProviders) {
         void this._runAutoAnalysisPipeline(gen, providers).catch(() => {});
       }
@@ -3266,20 +3778,41 @@ export class V6Workbench {
   }
 
   detach() {
+    const pendingSave = this.sessionPersistence?.takePendingSavePayload?.() || null;
+    this.sessionPersistence?.detachBinary?.();
+    this._restoredSessionMeta = null;
+    this._hexdbOpGen++;
     this.closeActivePopover();
     this.cancelAutoAnalysis({ resetState: true });
     this._hexsigHubLoader = null;
     this._binaryKey = null;
+    this._binarySha256 = null;
     this.dirtyCone?.clear?.();
     this.typeTx?.clear?.();
     this.manualRecoveryController?.loadState?.({});
     this.typeEditController?.reset?.();
-    if (this.hexdb) {
-      try {
-        if (typeof this.hexdb.close === 'function') void Promise.resolve(this.hexdb.close()).catch(() => {});
-      } catch {
-        // Ignore close errors during detach.
-      }
+    const client = this.hexdb;
+    if (client) {
+      void this._enqueueHexdbLifecycle(async () => {
+        try {
+          if (pendingSave && this._hexdbOpenedKey === pendingSave.binaryKey && typeof client.put === 'function') {
+            await client.put(pendingSave.shard, pendingSave.key, pendingSave.bytes);
+          }
+        } catch {
+          // Ignore flush errors during detach.
+        }
+        try {
+          if (typeof client.close === 'function') {
+            await client.close();
+          }
+        } catch {
+          // Ignore close errors during detach.
+        } finally {
+          this._hexdbOpenedKey = null;
+        }
+      });
+    } else {
+      this._hexdbOpenedKey = null;
     }
     this._autoAnalysisState = makeInitialAutoAnalysisState(AUTO_ANALYSIS_STATUS.IDLE);
     this._autoAnalysisState.generation = this._autoGen;
@@ -3287,7 +3820,24 @@ export class V6Workbench {
   }
 
   dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    const ownsHexdb = this._ownsHexdb;
+    const client = this.hexdb;
     this.detach();
+    this.sessionPersistence?.dispose?.();
+    if (ownsHexdb && client) {
+      this.hexdb = null;
+      void this._enqueueHexdbLifecycle(async () => {
+        try {
+          if (typeof client.dispose === 'function') {
+            await client.dispose();
+          }
+        } catch {
+          // Ignore dispose errors.
+        }
+      });
+    }
     for (const handle of [...this._mountedWorkflowPanels]) {
       try { handle.destroy(); } catch { /* ignore */ }
     }

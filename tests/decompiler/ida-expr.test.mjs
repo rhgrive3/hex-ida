@@ -29,7 +29,7 @@ test('removes redundant casts on same-type values, double casts, and outer paren
       'return (int)(v1 >> 32) + (int)x;',
     ],
   });
-  assert.equal(out.decls[0], 'unsigned __int64 v1 = (unsigned __int64)arr;');
+  assert.equal(out.decls[0], 'unsigned __int64 v1 = arr;');
   assert.equal(out.stmts[0], '++x;');
 });
 
@@ -799,4 +799,87 @@ test('W6-L2 safety: preserves double-precision promotion, non-exact float litera
   assert.match(out.stmts[3], /\(int\)connect\(/);
   assert.match(out.stmts[3], /\(int\)accept\(/);
   assert.equal(out.stmts[5], 'return (int)u < 0 ? (unsigned int)s < 3 : (uint8_t)s;');
+});
+
+test('W7-L2: strips redundant O0 casts (sizeof, same-addr sub, zeroVars, 1b-array, 1c ptr/FILE*, ptr sink, double ptr(u64), mprotect == 0, folded lit)', () => {
+  const out = runTidy({
+    sig: 'int w7_fn(int *arr, void *buf, int size, const char *path)',
+    params: [['arr', 'int *'], ['buf', 'void *'], ['size', 'int'], ['path', 'const char *']],
+    decls: [
+      'unsigned __int8 __hex_stack_frame[4096] = {0};',
+      'unsigned __int64 sp = (unsigned __int64)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+      'unsigned __int64 v_zero = (unsigned __int64)&global_14050 - (unsigned __int64)&global_14050;',
+      'unsigned int stack_buf[32] = {0};',
+      'unsigned __int64 fp;',
+      'unsigned __int64 bp = ((unsigned __int64)(unsigned __int64)buf);',
+      '_DWORD *dp = (_DWORD *)arr;',
+      'unsigned __int64 p64;',
+      'void *vp;',
+    ],
+    stmts: [
+      'v_zero = (__int64)((v_zero >> 63) + ((__int64)v_zero >> 3)) >> 1;',
+      'while ((int)stack_buf[1] < 10) {',
+      'stack_buf[1] = stack_buf[1] + 1;',
+      '}',
+      'fp = (unsigned __int64)fopen(path, "r");',
+      'if (fp != 0) {',
+      'fileno(fp);',
+      'fclose((FILE *)fp);',
+      '}',
+      'if (bp != 0) {',
+      'memset(bp, 0, 8);',
+      'stack_buf[0] = *(_BYTE *)bp;',
+      '}',
+      'p64 = (unsigned __int64)(stack_buf + 4);',
+      'vp = (void *)(unsigned __int64)size;',
+      'if ((unsigned int)mprotect() == 0) {',
+      'return (unsigned int)(5 * 10) + ((unsigned __int8)0xFF >= 0 ? size : 0);',
+      '}',
+      'return (int)(p64 >> 32) + (int)dp[0];',
+    ],
+    ret: 'int',
+  });
+  assert.equal(out.decls[1], 'unsigned __int64 sp = __hex_stack_frame + sizeof(__hex_stack_frame);');
+  assert.equal(out.decls[2], 'unsigned __int64 v_zero = 0ULL;');
+  assert.equal(out.decls[3], 'int stack_buf[32] = {0};');
+  assert.equal(out.decls[4], 'FILE *fp;');
+  assert.equal(out.decls[5], '_BYTE *bp = buf;');
+  assert.equal(out.decls[6], '_DWORD *dp = arr;');
+  assert.equal(out.stmts[0], 'v_zero = 0LL;');
+  assert.equal(out.stmts[1], 'while (stack_buf[1] < 10) {');
+  assert.equal(out.stmts[4], 'fp = fopen(path, "r");');
+  assert.equal(out.stmts[7], 'fclose(fp);');
+  assert.equal(out.stmts[11], 'stack_buf[0] = *bp;');
+  assert.equal(out.stmts[13], 'p64 = stack_buf + 4;');
+  assert.equal(out.stmts[14], 'vp = (void *)size;');
+  assert.equal(out.stmts[15], 'if (mprotect() == 0) {');
+  assert.equal(out.stmts[16], 'return 50u + (0xFF >= 0 ? size : 0);');
+});
+
+test('W7-L2 safety: preserves POSIX < 0 / >= 0 casts, unsigned array reads, and pointer-arithmetic stride casts', () => {
+  const out = runTidy({
+    sig: 'int w7_safe(int fd, unsigned __int64 u64)',
+    params: [['fd', 'int'], ['u64', 'unsigned __int64']],
+    decls: [
+      'unsigned int stack_buf[16] = {0};',
+      'unsigned __int64 v;',
+    ],
+    stmts: [
+      'u64 = stack_buf[10];',
+      'if (((u64 >> 32) & 1ULL) == 0 && (int)stack_buf[10] < 3) {',
+      'if ((int)bind(fd, 0, 16) >= 0 && (int)setsockopt(fd, 1, 2, 0, 4) >= 0 && (int)listen(fd, 5) >= 0) {',
+      'return *(_DWORD *)((unsigned __int64)stack_buf + (int)stack_buf[10] * 4);',
+      '}',
+      '}',
+      'return (int)recv(fd, 0, 8, 0) < 0 ? -1 : 0;',
+    ],
+    ret: 'int',
+  });
+  assert.equal(out.decls[0], 'unsigned int stack_buf[16] = {0};');
+  assert.match(out.stmts[1], /\(int\)stack_buf\[10\] < 3/);
+  assert.match(out.stmts[2], /\(int\)bind\(/);
+  assert.match(out.stmts[2], /\(int\)setsockopt\(/);
+  assert.match(out.stmts[2], /\(int\)listen\(/);
+  assert.match(out.stmts[3], /\(unsigned __int64\)stack_buf/);
+  assert.match(out.stmts[6], /\(int\)recv\(/);
 });

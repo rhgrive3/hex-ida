@@ -1,0 +1,1971 @@
+#!/usr/bin/env node
+/*
+ * Hex-IDA Local Stdio MCP Server (JSON-RPC 2.0 over stdio).
+ *
+ * Pure additive companion for PC/CLI AI agents (Claude Code, Cursor, Gemini CLI).
+ * Existing in-browser AI agent (js/agent/*) remains completely untouched for iOS/mobile.
+ * Uses only Node 18.20+ / 22 standard APIs and Hex-IDA core modules under js/.
+ */
+
+import fs from 'node:fs';
+import { readFile, stat as fsStat, realpath as fsRealpath } from 'node:fs/promises';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Worker as Thread } from 'node:worker_threads';
+import { File as NodeBufferFile } from 'node:buffer';
+
+import { openBinary } from '../js/binary/index.js';
+import { runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
+import { idaStyleText } from '../js/decompiler/ida-style.js';
+import { vendorOf, learnVendors } from '../js/vendors.js';
+import { Backend } from '../js/backend.js';
+import { ArtifactStore } from '../js/core/artifacts/store.js';
+import { MemoryArtifactBackend } from '../js/core/artifacts/backends.js';
+import { ArtifactAnalysisOrchestrator } from '../js/cache/artifact-orchestration.js';
+import { App } from '../js/app.js';
+import { Store } from '../js/state.js';
+import { SymbolIndex } from '../js/symbols.js';
+import { EMPTY_NOTES } from '../js/names.js';
+import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../js/analysis/query/index.js';
+
+export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+export const MAX_HEADER_BYTES = 16 * 1024;
+export const MAX_BINARY_BYTES = 128 * 1024 * 1024;
+export const MAX_SESSIONS = 2;
+export const DEFAULT_MAX_EXPANDED_NODES = 10_000;
+const SERVER_NAME = 'hex-ida-mcp';
+const SERVER_VERSION = '1.0.0';
+const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+const ARM64_ARCH_RE = /^(arm64|arm64e|arm64_32|arm64ec|aarch64|aarch64_be)$/i;
+
+/* ── Self-contained CJS worker bootstrap (eval: true) ───────── */
+
+export const INLINE_WORKER_BOOTSTRAP = `'use strict';
+(async () => {
+  const { parentPort, workerData } = require('node:worker_threads');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const { fileURLToPath } = require('node:url');
+
+  const entryUrl = new URL(workerData.url);
+  globalThis.self = globalThis;
+  globalThis.location = entryUrl;
+
+  globalThis.postMessage = (message, transfer) => {
+    parentPort.postMessage({ kind: 'message', message }, transfer);
+  };
+
+  const listeners = new Map();
+  globalThis.addEventListener = (type, fn) => {
+    if (typeof fn !== 'function') return;
+    let set = listeners.get(type);
+    if (!set) {
+      set = new Set();
+      listeners.set(type, set);
+    }
+    set.add(fn);
+  };
+  globalThis.removeEventListener = (type, fn) => {
+    const set = listeners.get(type);
+    if (set) set.delete(fn);
+  };
+
+  globalThis.fetch = async () => {
+    throw new Error('hex-ida-mcp: network fetch disabled in worker');
+  };
+
+  globalThis.importScripts = (...urls) => {
+    for (const rawUrl of urls) {
+      const resolved = new URL(rawUrl, entryUrl);
+      const file = fileURLToPath(resolved);
+      const source = fs.readFileSync(file, 'utf8');
+      if (path.basename(file) === 'capstone.js') {
+        const wrapped = '(function(require,__dirname,__filename,module,exports){'
+          + source
+          + '\\nreturn typeof MCapstone !== "undefined" ? MCapstone : (module.exports && (module.exports.default || module.exports));})';
+        const factory = vm.runInThisContext(wrapped, { filename: file });
+        const mod = { exports: {} };
+        globalThis.MCapstone = factory(require, path.dirname(file), file, mod, mod.exports);
+      } else {
+        vm.runInThisContext(source, { filename: file });
+      }
+    }
+  };
+
+  if (workerData.type === 'module') {
+    await import(entryUrl.href);
+  } else {
+    globalThis.importScripts(entryUrl.href);
+  }
+
+  parentPort.on('message', (message) => {
+    const event = { data: message };
+    Promise.resolve().then(async () => {
+      if (typeof globalThis.onmessage === 'function') {
+        await globalThis.onmessage(event);
+      }
+      const set = listeners.get('message');
+      if (set) {
+        for (const fn of [...set]) {
+          await fn(event);
+        }
+      }
+    }).catch((err) => {
+      parentPort.postMessage({ kind: 'error', message: String(err?.stack ?? err) });
+    });
+  });
+
+  parentPort.postMessage({ kind: 'ready' });
+})().catch((err) => {
+  try {
+    const { parentPort } = require('node:worker_threads');
+    if (parentPort) {
+      parentPort.postMessage({ kind: 'error', message: String(err?.stack ?? err) });
+    }
+  } catch {
+    /* ignore */
+  }
+  process.exitCode = 1;
+});
+`;
+
+/* ── Session-scoped Node Worker transport ───────────────────── */
+
+const allLiveWorkers = new Set();
+const workerOwnerStorage = new AsyncLocalStorage();
+
+export class McpNodeWorker {
+  constructor(url, options = {}) {
+    this.ready = false;
+    this.queue = [];
+    this.listeners = new Map();
+    this.closed = false;
+    this.termination = null;
+    this.ownerBucket = workerOwnerStorage.getStore() || null;
+    if (this.ownerBucket) this.ownerBucket.add(this);
+    allLiveWorkers.add(this);
+
+    this.thread = new Thread(INLINE_WORKER_BOOTSTRAP, {
+      eval: true,
+      workerData: { url: String(url), type: options.type ?? 'classic' },
+      stdout: true,
+      stderr: true,
+      resourceLimits: { maxOldGenerationSizeMb: 512 },
+    });
+
+    if (this.thread.stdout) {
+      this.thread.stdout.on('data', (chunk) => {
+        try { process.stderr.write(chunk); } catch { /* ignore */ }
+      });
+    }
+    if (this.thread.stderr) {
+      this.thread.stderr.on('data', (chunk) => {
+        try { process.stderr.write(chunk); } catch { /* ignore */ }
+      });
+    }
+
+    this.timer = setTimeout(() => {
+      this.emit('error', { message: 'worker-boot-timeout' });
+      void this.terminate();
+    }, 15_000);
+    if (typeof this.timer.unref === 'function') this.timer.unref();
+
+    this.thread.on('message', (packet) => {
+      if (!packet || typeof packet !== 'object') return;
+      if (packet.kind === 'ready') {
+        clearTimeout(this.timer);
+        this.ready = true;
+        const pending = this.queue;
+        this.queue = [];
+        for (const [message, transfer] of pending) {
+          this.thread.postMessage(message, transfer);
+        }
+      } else if (packet.kind === 'message') {
+        this.emit('message', { data: packet.message });
+      } else {
+        this.emit('error', { message: packet.message || 'worker-error' });
+      }
+    });
+
+    this.thread.on('error', (error) => {
+      this.emit('error', { message: error?.message || String(error), error });
+    });
+
+    this.thread.on('exit', (code) => {
+      clearTimeout(this.timer);
+      allLiveWorkers.delete(this);
+      if (this.ownerBucket) this.ownerBucket.delete(this);
+      if (!this.closed) {
+        this.emit('error', { message: `worker-exited:${code}` });
+      }
+    });
+  }
+
+  emit(type, event) {
+    const handler = this[`on${type}`];
+    if (typeof handler === 'function') handler(event);
+    const set = this.listeners.get(type);
+    if (set) {
+      for (const fn of [...set]) fn(event);
+    }
+  }
+
+  addEventListener(type, fn) {
+    if (typeof fn !== 'function') return;
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(fn);
+  }
+
+  removeEventListener(type, fn) {
+    this.listeners.get(type)?.delete(fn);
+  }
+
+  postMessage(message, transfer) {
+    if (this.closed) throw new Error('worker-closed');
+    if (this.ready) this.thread.postMessage(message, transfer);
+    else this.queue.push([message, transfer]);
+  }
+
+  terminate() {
+    if (this.termination) return this.termination;
+    this.closed = true;
+    clearTimeout(this.timer);
+    this.queue = [];
+    this.termination = Promise.resolve(this.thread.terminate()).finally(() => {
+      allLiveWorkers.delete(this);
+      if (this.ownerBucket) this.ownerBucket.delete(this);
+    });
+    return this.termination;
+  }
+}
+
+function installMcpWorkerGlobal() {
+  if (globalThis.Worker !== McpNodeWorker) {
+    globalThis.Worker = McpNodeWorker;
+  }
+}
+
+function withWorkerOwner(bucket, fn) {
+  return workerOwnerStorage.run(bucket, fn);
+}
+
+/* ── Tool Definitions (MCP tools/list) ──────────────────────── */
+
+export const TOOL_DEFINITIONS = Object.freeze([
+  {
+    name: 'open_binary',
+    description: 'Open and structurally analyze a local Mach-O, ELF, or PE binary (symbols, functions, strings, callgraph, RTTI/ObjC class tree).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the local binary file.' },
+        arch: { type: 'string', description: 'Optional preferred architecture slice for Universal/Fat Mach-O binaries.' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'search_symbols',
+    description: 'Search functions, symbols, strings, or classes in an opened binary.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Substring or regex pattern to match.' },
+        path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
+        kind: { type: 'string', enum: ['all', 'function', 'symbol', 'string', 'class'], description: 'Filter by entity kind (default: all).' },
+        regex: { type: 'boolean', description: 'Interpret query as a case-insensitive regular expression (default: false).' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum results to return (default: 50).' },
+        offset: { type: 'integer', minimum: 0, description: 'Pagination offset (default: 0).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'get_class_tree',
+    description: 'Return the recovered C++/ObjC/Swift virtual class & folder tree with optional SDK and noise filtering.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
+        query: { type: 'string', description: 'Optional substring filter for folder/class names.' },
+        hideSdk: { type: 'boolean', description: 'Hide known SDK/vendor namespaces and classes (default: true).' },
+        hideNoise: { type: 'boolean', description: 'Hide unclassified/tiny noise folders (default: true).' },
+        maxDepth: { type: 'integer', minimum: 1, maximum: 16, description: 'Maximum tree depth (default: 4).' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum nodes to return (default: 100).' },
+      },
+    },
+  },
+  {
+    name: 'decompile_function',
+    description: 'Decompile an ARM64 function to Wave 5 IDA-style or raw pseudo-C using Hex-IDA\'s headless decompiler.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        address: { type: 'string', description: 'Function start address (hex like "0x100004000" or decimal).' },
+        name: { type: 'string', description: 'Function symbol name (used when address is omitted).' },
+        path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
+        style: { type: 'string', enum: ['ida', 'raw'], description: 'Output style: "ida" (Wave 5 IDA-style, default) or "raw".' },
+        maxLines: { type: 'integer', minimum: 1, maximum: 4000, description: 'Maximum output lines (default: 400).' },
+      },
+    },
+  },
+  {
+    name: 'get_xrefs',
+    description: 'Get incoming/outgoing callgraph xrefs and structural hints for a function or address.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        address: { type: 'string', description: 'Target address (hex or decimal).' },
+        name: { type: 'string', description: 'Target symbol/function name (used when address is omitted).' },
+        path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
+        direction: { type: 'string', enum: ['both', 'to', 'from'], description: 'Xref direction (default: both).' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum xrefs per direction (default: 100).' },
+      },
+    },
+  },
+  {
+    name: 'find_paths',
+    description: 'Find shortest simple callgraph paths between two functions with bounded node expansion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'Source function address (hex/decimal) or symbol name.' },
+        to: { type: 'string', description: 'Destination function address (hex/decimal) or symbol name.' },
+        path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
+        maxDepth: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum call hops (default: 8).' },
+        maxPaths: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum simple paths to return (default: 5).' },
+        maxExpandedNodes: { type: 'integer', minimum: 1, maximum: 10000, description: 'Maximum BFS node expansions (default: 10000).' },
+      },
+      required: ['from', 'to'],
+    },
+  },
+]);
+
+/* ── Address & Formatting Helpers ───────────────────────────── */
+
+function toBigIntOrNull(value) {
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^0x[0-9a-f]+$/i.test(trimmed)) {
+      try { return BigInt(trimmed); } catch { return null; }
+    }
+    if (/^\d+$/.test(trimmed)) {
+      try { return BigInt(trimmed); } catch { return null; }
+    }
+  }
+  return null;
+}
+
+function formatHex(addr) {
+  if (addr == null) return null;
+  const bi = typeof addr === 'bigint' ? addr : toBigIntOrNull(addr);
+  if (bi == null) return null;
+  return `0x${bi.toString(16)}`;
+}
+
+function clampInt(val, fallback, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function safeFileSlice(bytes, fileOffset, fileSize) {
+  const off = Number(fileOffset ?? 0);
+  const sz = Number(fileSize ?? 0);
+  if (!Number.isSafeInteger(off) || !Number.isSafeInteger(sz) || off < 0 || sz <= 0 || off >= bytes.length) {
+    return null;
+  }
+  const end = Math.min(bytes.length, off + sz);
+  if (end <= off) return null;
+  return bytes.subarray(off, end);
+}
+
+function createBinaryFileObject(bytes, fileName) {
+  const FileCtor = typeof NodeBufferFile === 'function'
+    ? NodeBufferFile
+    : (typeof globalThis.File === 'function' ? globalThis.File : null);
+  if (FileCtor) {
+    return new FileCtor([bytes], fileName);
+  }
+  return Object.assign(new Blob([bytes]), {
+    name: fileName,
+    lastModified: Date.now(),
+  });
+}
+
+/* ── Unwrap decompiler result into plain pseudo-C text ──────── */
+
+export function unwrapDecompileValue(decValue) {
+  if (decValue == null) return null;
+  if (typeof decValue === 'string') return decValue;
+  if (typeof decValue !== 'object') return String(decValue);
+  if (typeof decValue.code === 'string') return decValue.code;
+  if (typeof decValue.text === 'string') return decValue.text;
+  if (typeof decValue.pseudoC === 'string') return decValue.pseudoC;
+  if (Array.isArray(decValue.lines)) {
+    const out = [];
+    for (const line of decValue.lines) {
+      if (typeof line === 'string') {
+        out.push(line);
+      } else if (line && typeof line === 'object') {
+        const indent = Number.isFinite(line.indent) ? Math.max(0, Math.trunc(line.indent)) : 0;
+        const body = typeof line.text === 'string'
+          ? line.text
+          : (typeof line.code === 'string' ? line.code : '');
+        out.push(`${'    '.repeat(indent)}${body}`);
+      }
+    }
+    return out.join('\n');
+  }
+  return null;
+}
+
+/* ── Lightweight ARM64 direct callgraph builder ─────────────── */
+
+function buildArm64DirectCallgraph(codeBytes, textVa, functions) {
+  if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4 || textVa == null || !functions.length) {
+    return null;
+  }
+  const nodeIndexByAddr = new Map();
+  const nodes = [];
+  for (let i = 0; i < functions.length; i++) {
+    const start = functions[i].start;
+    if (!nodeIndexByAddr.has(start)) {
+      nodeIndexByAddr.set(start, nodes.length);
+      nodes.push(start);
+    }
+  }
+  if (nodes.length === 0) return null;
+
+  const dv = new DataView(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength);
+  const codeEnd = textVa + BigInt(codeBytes.length);
+  const edgeSrcList = [];
+  const edgeDstList = [];
+  const seenEdges = new Set();
+
+  for (let fi = 0; fi < functions.length; fi++) {
+    const fn = functions[fi];
+    const srcIdx = nodeIndexByAddr.get(fn.start);
+    if (srcIdx === undefined) continue;
+    if (fn.start < textVa || fn.start >= codeEnd) continue;
+    const fnEnd = fn.end > fn.start ? (fn.end < codeEnd ? fn.end : codeEnd) : codeEnd;
+    const startOff = Number(fn.start - textVa);
+    const endOff = Number(fnEnd - textVa);
+    if (!Number.isSafeInteger(startOff) || !Number.isSafeInteger(endOff) || endOff <= startOff) continue;
+
+    for (let off = startOff; off + 4 <= endOff; off += 4) {
+      const word = dv.getUint32(off, true);
+      const op = (word >>> 26) & 0x3f;
+      if (op !== 0x25 && op !== 0x05) continue; // 0x25 = BL, 0x05 = B
+      const signedImm26 = (word << 6) >> 6;
+      const pc = textVa + BigInt(off);
+      const target = pc + BigInt(signedImm26) * 4n;
+      const dstIdx = nodeIndexByAddr.get(target);
+      if (dstIdx === undefined) continue;
+      if (op === 0x05 && target >= fn.start && target < fnEnd) continue; // intra-function B
+      const edgeKey = `${srcIdx}:${dstIdx}`;
+      if (!seenEdges.has(edgeKey)) {
+        seenEdges.add(edgeKey);
+        edgeSrcList.push(srcIdx);
+        edgeDstList.push(dstIdx);
+      }
+    }
+  }
+
+  return {
+    numNodes: nodes.length,
+    nodes,
+    edgeSrc: Uint32Array.from(edgeSrcList),
+    edgeDst: Uint32Array.from(edgeDstList),
+  };
+}
+
+/* ── SDK / Noise Filtering for Class Tree ───────────────────── */
+
+function isConfidentVendorHit(hit, candidate) {
+  if (!hit || hit.via === 'cluster' || hit.confidence === 'low') return false;
+  if (hit.via === 'prefix' && typeof hit.prefix === 'string' && typeof candidate === 'string') {
+    const stripped = candidate.replace(/^_+/, '');
+    if (stripped.startsWith(hit.prefix)) {
+      const rest = stripped.slice(hit.prefix.length);
+      if (!/^[A-Z][a-z]/.test(rest)) return false;
+    }
+  }
+  return true;
+}
+
+function isVendorFolderNode(node, learned) {
+  if (!node || typeof node !== 'object') return false;
+  const label = typeof node.label === 'string' ? node.label.trim() : '';
+  const fullPath = typeof node.fullPath === 'string' ? node.fullPath.trim() : '';
+  const segs = fullPath ? fullPath.split(/\/|::/).map((s) => s.trim()).filter(Boolean) : [];
+  const rootSeg = segs.length > 0
+    ? (segs[0] === 'ObjC' && segs.length > 1 ? segs[1] : segs[0])
+    : label;
+  if (!rootSeg) return false;
+  if (isConfidentVendorHit(vendorOf(rootSeg, learned), rootSeg)) return true;
+  if (!rootSeg.includes('::') && !rootSeg.includes('/')) {
+    const nsCandidate = `${rootSeg}::`;
+    if (isConfidentVendorHit(vendorOf(nsCandidate, learned), nsCandidate)) return true;
+  }
+  return false;
+}
+
+function isNoiseFolderNode(node) {
+  if (!node) return true;
+  const id = String(node.id || '').toLowerCase();
+  const label = String(node.label || '').toLowerCase();
+  const kind = String(node.kind || '').toLowerCase();
+  return kind === 'unclassified'
+    || id === 'unclassified'
+    || id === '__unclassified__'
+    || label === 'unclassified'
+    || label === '__unclassified__';
+}
+
+/* ── Stdio Frame Decoder (Content-Length + NDJSON, 4 MiB cap) ─ */
+
+export class StdioFrameDecoder {
+  constructor({ maxFrameBytes = MAX_FRAME_BYTES, onMessage, onError } = {}) {
+    this.maxFrameBytes = maxFrameBytes;
+    this.onMessage = onMessage || (() => {});
+    this.onError = onError || (() => {});
+    this.buffer = Buffer.alloc(0);
+    this.mode = null; // 'content-length' | 'ndjson'
+    this.skipBytes = 0;
+    this.skipUntilNewline = false;
+  }
+
+  push(chunk) {
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    if (incoming.length === 0) return;
+
+    let work = incoming;
+
+    // Drain oversized Content-Length body bytes without allocating them
+    if (this.skipBytes > 0) {
+      if (work.length < this.skipBytes) {
+        this.skipBytes -= work.length;
+        return;
+      }
+      work = work.subarray(this.skipBytes);
+      this.skipBytes = 0;
+      if (work.length === 0) return;
+    }
+
+    // Drain oversized NDJSON line until newline
+    if (this.skipUntilNewline) {
+      const nl = work.indexOf(0x0a);
+      if (nl < 0) return;
+      work = work.subarray(nl + 1);
+      this.skipUntilNewline = false;
+      if (work.length === 0) return;
+    }
+
+    this.buffer = this.buffer.length > 0 ? Buffer.concat([this.buffer, work]) : work;
+    this._drain();
+  }
+
+  _drain() {
+    while (this.buffer.length > 0) {
+      // Skip leading blank CR/LF before a new frame
+      let trimStart = 0;
+      while (trimStart < this.buffer.length && (this.buffer[trimStart] === 0x0d || this.buffer[trimStart] === 0x0a)) {
+        trimStart++;
+      }
+      if (trimStart > 0) {
+        this.buffer = this.buffer.subarray(trimStart);
+        if (this.buffer.length === 0) return;
+      }
+
+      const firstByte = this.buffer[0];
+      if (firstByte === 0x7b || firstByte === 0x5b) {
+        // NDJSON line-delimited JSON
+        const nl = this.buffer.indexOf(0x0a);
+        if (nl < 0) {
+          if (this.buffer.length > this.maxFrameBytes) {
+            this.buffer = Buffer.alloc(0);
+            this.skipUntilNewline = true;
+            this.mode = this.mode || 'ndjson';
+            this.onError({
+              code: -32600,
+              message: `Frame exceeds maximum size of ${this.maxFrameBytes} bytes`,
+              mode: 'ndjson',
+            });
+          }
+          return;
+        }
+        const lineBuf = this.buffer.subarray(0, nl);
+        this.buffer = this.buffer.subarray(nl + 1);
+        this.mode = 'ndjson';
+        if (lineBuf.length > this.maxFrameBytes) {
+          this.onError({
+            code: -32600,
+            message: `Frame exceeds maximum size of ${this.maxFrameBytes} bytes`,
+            mode: 'ndjson',
+          });
+          continue;
+        }
+        const text = lineBuf.toString('utf8').trim();
+        if (!text) continue;
+        try {
+          const parsed = JSON.parse(text);
+          this.onMessage(parsed, 'ndjson');
+        } catch {
+          this.onError({ code: -32700, message: 'Parse error: invalid JSON', mode: 'ndjson' });
+        }
+        continue;
+      }
+
+      // Content-Length framed JSON-RPC
+      let sepIdx = this.buffer.indexOf('\r\n\r\n');
+      let sepLen = 4;
+      if (sepIdx < 0) {
+        sepIdx = this.buffer.indexOf('\n\n');
+        sepLen = 2;
+      }
+      if (sepIdx < 0) {
+        if (this.buffer.length > MAX_HEADER_BYTES) {
+          // Resync past corrupt header
+          const nl = this.buffer.indexOf(0x0a);
+          this.buffer = nl >= 0 ? this.buffer.subarray(nl + 1) : Buffer.alloc(0);
+          this.onError({
+            code: -32600,
+            message: 'Invalid or oversized header block',
+            mode: this.mode || 'content-length',
+          });
+          continue;
+        }
+        return;
+      }
+
+      const headerText = this.buffer.subarray(0, sepIdx).toString('ascii');
+      const bodyStart = sepIdx + sepLen;
+      const match = /^Content-Length:\s*(\d+)\s*$/im.exec(headerText);
+      if (!match) {
+        this.buffer = this.buffer.subarray(bodyStart);
+        this.onError({
+          code: -32600,
+          message: 'Missing or invalid Content-Length header',
+          mode: this.mode || 'content-length',
+        });
+        continue;
+      }
+
+      const contentLength = Number(match[1]);
+      this.mode = 'content-length';
+      if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
+        this.buffer = this.buffer.subarray(bodyStart);
+        this.onError({
+          code: -32600,
+          message: 'Invalid Content-Length value',
+          mode: 'content-length',
+        });
+        continue;
+      }
+
+      if (contentLength > this.maxFrameBytes) {
+        const remainingInBuf = this.buffer.length - bodyStart;
+        if (remainingInBuf >= contentLength) {
+          this.buffer = this.buffer.subarray(bodyStart + contentLength);
+        } else {
+          this.skipBytes = contentLength - remainingInBuf;
+          this.buffer = Buffer.alloc(0);
+        }
+        this.onError({
+          code: -32600,
+          message: `Frame exceeds maximum size of ${this.maxFrameBytes} bytes`,
+          mode: 'content-length',
+        });
+        if (this.skipBytes > 0) return;
+        continue;
+      }
+
+      if (this.buffer.length < bodyStart + contentLength) {
+        return;
+      }
+
+      const bodyBuf = this.buffer.subarray(bodyStart, bodyStart + contentLength);
+      this.buffer = this.buffer.subarray(bodyStart + contentLength);
+      try {
+        const parsed = JSON.parse(bodyBuf.toString('utf8'));
+        this.onMessage(parsed, 'content-length');
+      } catch {
+        this.onError({ code: -32700, message: 'Parse error: invalid JSON', mode: 'content-length' });
+      }
+    }
+  }
+}
+
+export function encodeFrame(payload, mode = 'content-length') {
+  const json = JSON.stringify(payload);
+  if (mode === 'ndjson') {
+    return Buffer.from(`${json}\n`, 'utf8');
+  }
+  const byteLen = Buffer.byteLength(json, 'utf8');
+  return Buffer.from(`Content-Length: ${byteLen}\r\n\r\n${json}`, 'utf8');
+}
+
+/* ── Core MCP Server Factory ────────────────────────────────── */
+
+export function createMcpServer(options = {}) {
+  const maxBinaryBytes = clampInt(options.maxBinaryBytes, MAX_BINARY_BYTES, 1024, 512 * 1024 * 1024);
+  const maxSessions = clampInt(options.maxSessions, MAX_SESSIONS, 1, 16);
+  const rootDirRaw = options.rootDir ? String(options.rootDir) : null;
+  let rootDirReal = null;
+  if (rootDirRaw) {
+    try {
+      rootDirReal = fs.realpathSync(path.resolve(rootDirRaw));
+    } catch {
+      rootDirReal = path.resolve(rootDirRaw);
+    }
+  }
+
+  /** @type {Map<string, object>} LRU map: oldest entry first, MRU last */
+  const sessions = new Map();
+  /** @type {Set<Set<McpNodeWorker>>} Worker buckets owned by this server instance */
+  const serverWorkerBuckets = new Set();
+  let activeSessionKey = null;
+
+  async function resolveAndCheckPath(rawPath) {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) {
+      throw new Error('path must be a non-empty string');
+    }
+    const base = rootDirReal || process.cwd();
+    const candidate = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(base, rawPath);
+
+    if (rootDirReal) {
+      const relBefore = path.relative(rootDirReal, candidate);
+      if (relBefore.startsWith('..') || path.isAbsolute(relBefore)) {
+        throw new Error(`Access denied: path escapes configured --root (${rootDirReal})`);
+      }
+    }
+
+    let real;
+    try {
+      real = await fsRealpath(candidate);
+    } catch (err) {
+      throw new Error(`File not found or inaccessible: ${rawPath} (${err?.code || err?.message || err})`);
+    }
+
+    if (rootDirReal) {
+      const relAfter = path.relative(rootDirReal, real);
+      if (relAfter.startsWith('..') || path.isAbsolute(relAfter)) {
+        throw new Error(`Access denied: resolved symlink escapes configured --root (${rootDirReal})`);
+      }
+    }
+    return real;
+  }
+
+  function touchSession(key) {
+    const session = sessions.get(key);
+    if (!session) return null;
+    sessions.delete(key);
+    sessions.set(key, session);
+    activeSessionKey = key;
+    return session;
+  }
+
+  async function evictIfNeeded(incomingKey) {
+    while (sessions.size >= maxSessions && !sessions.has(incomingKey)) {
+      const oldestKey = sessions.keys().next().value;
+      const oldest = sessions.get(oldestKey);
+      sessions.delete(oldestKey);
+      if (activeSessionKey === oldestKey) {
+        const remaining = [...sessions.keys()];
+        activeSessionKey = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+      }
+      if (oldest) {
+        await oldest.close();
+      }
+    }
+  }
+
+  async function resolveSession(requestedPath) {
+    if (requestedPath != null && String(requestedPath).trim() !== '') {
+      const real = await resolveAndCheckPath(String(requestedPath));
+      const existing = touchSession(real);
+      if (!existing) {
+        throw new Error(`Binary is not open: ${requestedPath}. Call open_binary first.`);
+      }
+      return existing;
+    }
+    if (!activeSessionKey || !sessions.has(activeSessionKey)) {
+      throw new Error('No binary is currently open. Call open_binary first.');
+    }
+    return touchSession(activeSessionKey);
+  }
+
+  function resolveAddressInSession(session, addressArg, nameArg) {
+    if (addressArg != null && String(addressArg).trim() !== '') {
+      const parsed = toBigIntOrNull(addressArg);
+      if (parsed == null) {
+        throw new Error(`Invalid address: ${addressArg}`);
+      }
+      return parsed;
+    }
+    if (typeof nameArg === 'string' && nameArg.trim() !== '') {
+      const needle = nameArg.trim();
+      const needleLower = needle.toLowerCase();
+      // Exact match first (raw or demangled)
+      for (const fn of session.functions) {
+        if (fn.name === needle || fn.demangled === needle) return fn.start;
+      }
+      for (const sym of session.symbols) {
+        if (sym.name === needle || sym.demangled === needle) return sym.address;
+      }
+      // Case-insensitive exact match
+      for (const fn of session.functions) {
+        if ((fn.name && fn.name.toLowerCase() === needleLower) || (fn.demangled && fn.demangled.toLowerCase() === needleLower)) {
+          return fn.start;
+        }
+      }
+      for (const sym of session.symbols) {
+        if ((sym.name && sym.name.toLowerCase() === needleLower) || (sym.demangled && sym.demangled.toLowerCase() === needleLower)) {
+          return sym.address;
+        }
+      }
+      // Substring match fallback
+      for (const fn of session.functions) {
+        if ((fn.name && fn.name.toLowerCase().includes(needleLower)) || (fn.demangled && fn.demangled.toLowerCase().includes(needleLower))) {
+          return fn.start;
+        }
+      }
+      throw new Error(`Symbol or function not found: ${needle}`);
+    }
+    throw new Error('Either address or name must be provided');
+  }
+
+  function nameForAddr(session, addr) {
+    if (addr == null) return null;
+    return session.nameByAddr.get(addr)
+      ?? session.runtime?.app?.symbols?.nameAt?.(addr)
+      ?? `sub_${addr.toString(16)}`;
+  }
+
+  async function ensureDecompilerRuntime(session) {
+    if (session.runtime) return session.runtime;
+    if (session.runtimePromise) return session.runtimePromise;
+
+    session.runtimePromise = (async () => {
+      installMcpWorkerGlobal();
+      const workers = session.workers;
+      const fileName = path.basename(session.realPath) || `${session.sha256.slice(0, 12)}.bin`;
+      const file = createBinaryFileObject(session.bytes, fileName);
+
+      const runtimeStore = new ArtifactStore({ backend: new MemoryArtifactBackend() });
+      const orchestrator = new ArtifactAnalysisOrchestrator({ store: runtimeStore });
+      const backend = new Backend({ artifactOrchestrator: orchestrator });
+
+      try {
+        const info = await withWorkerOwner(workers, () => backend.open(file));
+        await withWorkerOwner(workers, () => backend.ensureBinaryId());
+        backend.formatId = info.formatId ?? info.format;
+
+        const sliceIndex = (info.slices || []).findIndex(
+          (s) => s?.info?.isArm64 || ARM64_ARCH_RE.test(String(s?.capability?.architecture ?? '')),
+        );
+        if (sliceIndex < 0) {
+          throw new Error(`ARM64 slice unavailable for decompilation (format=${info.formatId ?? info.format ?? 'unknown'})`);
+        }
+        const slice = info.slices[sliceIndex];
+
+        const app = Object.create(App.prototype);
+        app.store = new Store();
+        app.backend = backend;
+        app.viewer = { setSymbols() {}, clearBlockOverlay() {} };
+        app.notes = EMPTY_NOTES;
+        app.projectRevision = 0;
+        app.sampleOpen = true;
+        app.persistAnalysisSession = async () => false;
+
+        app.store.set({
+          file,
+          fileInfo: info,
+          sliceIndex,
+          regions: slice.regions,
+          architecture: 'arm64',
+          capability: slice.capability,
+          canDisassemble: slice.capability?.canDisassemble !== false,
+          instructionAlignment: 4,
+        });
+
+        const analysis = await withWorkerOwner(workers, () => backend.analyze(sliceIndex));
+        app.symbols = new SymbolIndex({ ...analysis, regions: slice.regions });
+        app.store.set({ currentRegion: app.codeRegion() });
+        await withWorkerOwner(workers, () => app.ensureFunctions(app.codeRegion()));
+        await withWorkerOwner(workers, () => app.ensureProgram());
+        app.analysisQueries = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+
+        const rt = { app, backend, orchestrator, info, sliceIndex, query: app.analysisQueries };
+        session.runtime = rt;
+        return rt;
+      } catch (err) {
+        const owned = new Set(workers);
+        for (const w of [backend._legacyWorker, backend._platformWorker, backend._disasmWorker]) {
+          if (w) owned.add(w);
+        }
+        try { backend.dispose(); } catch { /* ignore */ }
+        try { await orchestrator.close(); } catch { /* ignore */ }
+        await Promise.allSettled([...owned].map((w) => w.terminate?.()));
+        workers.clear();
+        session.runtimePromise = null;
+        throw err;
+      }
+    })();
+
+    return session.runtimePromise;
+  }
+
+  /* ── Tool 1: open_binary ──────────────────────────────────── */
+
+  async function handleOpenBinary(args = {}) {
+    const realPath = await resolveAndCheckPath(args.path);
+    const st = await fsStat(realPath);
+    if (!st.isFile()) {
+      throw new Error(`Not a regular file: ${args.path}`);
+    }
+    if (st.size <= 0) {
+      throw new Error(`Binary file is empty: ${args.path}`);
+    }
+    if (st.size > maxBinaryBytes) {
+      throw new Error(`Binary file exceeds maximum size limit (${st.size} > ${maxBinaryBytes} bytes)`);
+    }
+
+    const requestedArch = typeof args.arch === 'string' && args.arch.trim() ? args.arch.trim() : null;
+    const existing = sessions.get(realPath);
+    if (
+      existing
+      && existing.fileSize === st.size
+      && existing.mtimeMs === st.mtimeMs
+      && existing.requestedArch === requestedArch
+    ) {
+      touchSession(realPath);
+      return { ...existing.summary, cached: true };
+    }
+    if (existing) {
+      sessions.delete(realPath);
+      await existing.close();
+    }
+
+    await evictIfNeeded(realPath);
+
+    const rawBuf = await readFile(realPath);
+    const bytes = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+
+    const parseOpts = { strings: true, _engine: 'js' };
+    if (requestedArch) {
+      parseOpts.arch = requestedArch;
+    }
+    const image = openBinary(bytes, parseOpts);
+
+    const bits = Number(image.bits) || 64;
+    const ptrSize = bits === 32 ? 4 : 8;
+    const sections = Array.isArray(image.sections) ? image.sections : [];
+    const segments = Array.isArray(image.segments) ? image.segments : [];
+
+    // Locate primary executable code section using BinaryImage real fields
+    const execSections = sections.filter((s) => s?.perms?.execute === true);
+    let primaryCodeSec = execSections.find((s) => /^(?:__text|\.text)$/i.test(String(s.name || '')))
+      || execSections.reduce((best, s) => (!best || (s.fileSize ?? 0n) > (best.fileSize ?? 0n) ? s : best), null);
+    if (!primaryCodeSec) {
+      const execSegs = segments.filter((s) => s?.perms?.execute === true);
+      primaryCodeSec = execSegs[0] || null;
+    }
+
+    const codeBytes = primaryCodeSec
+      ? safeFileSlice(bytes, primaryCodeSec.fileOffset, primaryCodeSec.fileSize ?? primaryCodeSec.size)
+      : null;
+    const textVa = primaryCodeSec ? toBigIntOrNull(primaryCodeSec.address) : null;
+    let textLo = null;
+    let textHi = null;
+    for (const s of (execSections.length ? execSections : (primaryCodeSec ? [primaryCodeSec] : []))) {
+      const lo = toBigIntOrNull(s.address);
+      const sz = toBigIntOrNull(s.size ?? s.fileSize);
+      if (lo != null && sz != null && sz > 0n) {
+        const hi = lo + sz;
+        if (textLo == null || lo < textLo) textLo = lo;
+        if (textHi == null || hi > textHi) textHi = hi;
+      }
+    }
+    if (textLo == null && textVa != null && codeBytes) {
+      textLo = textVa;
+      textHi = textVa + BigInt(codeBytes.length);
+    }
+
+    // Collect non-executable data sections for vtable/const-table/RTTI scans
+    const dataSections = [];
+    for (const s of sections) {
+      if (s?.perms?.execute === true) continue;
+      const sliceBytes = safeFileSlice(bytes, s.fileOffset, s.fileSize ?? s.size);
+      if (sliceBytes && sliceBytes.length >= 12) {
+        dataSections.push({
+          name: s.name || s.segment || 'data',
+          bytes: sliceBytes,
+          va: toBigIntOrNull(s.address),
+        });
+      }
+    }
+
+    // Merge symbols, exports, imports, and function seeds from BinaryImage
+    const nameByAddr = new Map();
+    const symbolMap = new Map();
+    const addSymbolRecord = (raw, defaultKind) => {
+      const addr = toBigIntOrNull(raw?.address ?? raw?.addr ?? raw?.start);
+      if (addr == null) return;
+      const name = typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim() : null;
+      const demangled = typeof raw?.demangled === 'string' && raw.demangled.trim() ? raw.demangled.trim() : null;
+      const kind = String(raw?.kind || raw?.type || defaultKind || 'symbol');
+      const size = raw?.size != null && Number.isFinite(Number(raw.size)) ? Number(raw.size) : null;
+      if (name && !nameByAddr.has(addr)) {
+        nameByAddr.set(addr, demangled || name);
+      }
+      const key = `${addr.toString(16)}:${name || ''}`;
+      if (!symbolMap.has(key)) {
+        symbolMap.set(key, {
+          address: addr,
+          addrHex: formatHex(addr),
+          name: name || `sym_${addr.toString(16)}`,
+          ...(demangled ? { demangled } : {}),
+          kind,
+          ...(size != null ? { size } : {}),
+        });
+      }
+    };
+
+    for (const sym of (image.symbols || [])) addSymbolRecord(sym, 'symbol');
+    for (const exp of (image.exports || [])) addSymbolRecord(exp, 'export');
+    for (const imp of (image.imports || [])) addSymbolRecord(imp, 'import');
+
+    const funcByStart = new Map();
+    const addFunctionSeed = (raw) => {
+      const start = toBigIntOrNull(raw?.address ?? raw?.start ?? raw?.addr);
+      if (start == null) return;
+      const size = raw?.size != null && Number.isFinite(Number(raw.size)) && Number(raw.size) > 0
+        ? BigInt(Math.trunc(Number(raw.size)))
+        : 0n;
+      const rawName = typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim() : null;
+      const name = rawName || nameByAddr.get(start) || `sub_${start.toString(16)}`;
+      if (rawName && !nameByAddr.has(start)) nameByAddr.set(start, rawName);
+      const prev = funcByStart.get(start);
+      if (!prev) {
+        funcByStart.set(start, { start, end: size > 0n ? start + size : 0n, name, size: Number(size) });
+      } else {
+        if (prev.name.startsWith('sub_') && !name.startsWith('sub_')) prev.name = name;
+        if (prev.end === 0n && size > 0n) {
+          prev.end = start + size;
+          prev.size = Number(size);
+        }
+      }
+    };
+
+    for (const fn of (image.functions || [])) addFunctionSeed(fn);
+    for (const sym of (image.symbols || [])) {
+      const symAddr = toBigIntOrNull(sym?.address);
+      const isFuncSym = sym?.isFunction === true
+        || /func/i.test(String(sym?.kind || sym?.type || ''))
+        || (textLo != null && textHi != null && symAddr != null && symAddr >= textLo && symAddr < textHi);
+      if (isFuncSym) addFunctionSeed(sym);
+    }
+    if (image.entrypoint != null && !funcByStart.has(image.entrypoint)) {
+      addFunctionSeed({ address: image.entrypoint, name: nameByAddr.get(image.entrypoint) || '_start' });
+    }
+
+    const functions = [...funcByStart.values()].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+    for (let i = 0; i < functions.length; i++) {
+      const fn = functions[i];
+      if (fn.end <= fn.start) {
+        const nextStart = i + 1 < functions.length ? functions[i + 1].start : textHi;
+        if (nextStart != null && nextStart > fn.start) {
+          fn.end = nextStart;
+          fn.size = Number(fn.end - fn.start);
+        } else {
+          fn.end = fn.start + 4n;
+          fn.size = 4;
+        }
+      }
+    }
+
+    const symbols = [...symbolMap.values()];
+
+    // Normalize image.strings
+    const rawStrings = Array.isArray(image.strings) ? image.strings : [];
+    const strings = [];
+    for (const item of rawStrings) {
+      if (!item || typeof item !== 'object') continue;
+      const text = typeof item.text === 'string'
+        ? item.text
+        : (typeof item.value === 'string' ? item.value : (typeof item.str === 'string' ? item.str : ''));
+      if (!text) continue;
+      const addr = toBigIntOrNull(item.address ?? item.addr);
+      strings.push({
+        address: addr,
+        addrHex: formatHex(addr),
+        text,
+        encoding: item.encoding || 'utf8',
+        section: item.section ?? null,
+      });
+    }
+
+    // Build lightweight ARM64 direct callgraph for immediate structural/path queries
+    const callgraph = ARM64_ARCH_RE.test(String(image.arch || ''))
+      ? buildArm64DirectCallgraph(codeBytes, textVa, functions)
+      : null;
+
+    const symbolsAdapter = {
+      funcs: functions.map((f) => ({ addr: f.start, start: f.start, end: f.end, name: f.name, size: f.size })),
+      nameAt: (addr) => {
+        const bi = toBigIntOrNull(addr);
+        return bi != null ? (nameByAddr.get(bi) ?? null) : null;
+      },
+      label: (addr) => {
+        const bi = toBigIntOrNull(addr);
+        return bi != null ? (nameByAddr.get(bi) ?? `sub_${bi.toString(16)}`) : null;
+      },
+    };
+
+    const analysis = runWasmStructuralAnalysis({
+      arch: image.arch || 'arm64',
+      codeBytes,
+      textVa,
+      textLo,
+      textHi,
+      dataSections,
+      imageBase: image.imageBase,
+      ptrSize,
+      image,
+      functions,
+      symbols: symbolsAdapter,
+      callgraph,
+      engine: 'js',
+    });
+
+    // Build adjacency maps from callgraph
+    const callersByAddr = new Map();
+    const calleesByAddr = new Map();
+    const cgSource = analysis?.callgraph || callgraph;
+    if (cgSource && cgSource.nodes && cgSource.edgeSrc && cgSource.edgeDst) {
+      const edgeLen = Math.min(cgSource.edgeSrc.length, cgSource.edgeDst.length);
+      for (let i = 0; i < edgeLen; i++) {
+        const srcAddr = toBigIntOrNull(cgSource.nodes[cgSource.edgeSrc[i]]);
+        const dstAddr = toBigIntOrNull(cgSource.nodes[cgSource.edgeDst[i]]);
+        if (srcAddr == null || dstAddr == null) continue;
+        let outSet = calleesByAddr.get(srcAddr);
+        if (!outSet) { outSet = new Set(); calleesByAddr.set(srcAddr, outSet); }
+        outSet.add(dstAddr);
+        let inSet = callersByAddr.get(dstAddr);
+        if (!inSet) { inSet = new Set(); callersByAddr.set(dstAddr, inSet); }
+        inSet.add(srcAddr);
+      }
+    }
+
+    const workers = new Set();
+    serverWorkerBuckets.add(workers);
+    const classCount = analysis?.unifiedMetadata?.classes?.length
+      ?? analysis?.cxxRtti?.classes?.length
+      ?? Math.max(0, (analysis?.virtualTree?.nodes?.size ?? 1) - 1);
+
+    const summary = {
+      path: realPath,
+      sha256,
+      format: image.format,
+      arch: image.arch,
+      bits,
+      endian: image.endian || 'little',
+      imageBase: formatHex(image.imageBase),
+      entrypoint: formatHex(image.entrypoint),
+      fileSize: bytes.length,
+      sectionCount: sections.length,
+      functionCount: functions.length,
+      symbolCount: symbols.length,
+      stringCount: strings.length,
+      classCount,
+      callgraphEdges: cgSource?.edgeSrc?.length ?? 0,
+      sections: sections.slice(0, 64).map((s) => ({
+        name: s.name || '',
+        segment: s.segment || null,
+        address: formatHex(s.address),
+        size: Number(s.size ?? 0n),
+        execute: Boolean(s.perms?.execute),
+      })),
+      cached: false,
+    };
+
+    const session = {
+      realPath,
+      fileSize: st.size,
+      mtimeMs: st.mtimeMs,
+      requestedArch,
+      bytes,
+      sha256,
+      image,
+      functions,
+      symbols,
+      strings,
+      nameByAddr,
+      analysis,
+      callersByAddr,
+      calleesByAddr,
+      workers,
+      runtime: null,
+      runtimePromise: null,
+      summary,
+      async close() {
+        const rt = session.runtime;
+        session.runtime = null;
+        session.runtimePromise = null;
+        const toTerminate = new Set(workers);
+        if (rt?.backend) {
+          for (const w of [rt.backend._legacyWorker, rt.backend._platformWorker, rt.backend._disasmWorker]) {
+            if (w) toTerminate.add(w);
+          }
+          try { rt.backend.dispose(); } catch { /* ignore */ }
+        }
+        if (rt?.orchestrator) {
+          try { await rt.orchestrator.close(); } catch { /* ignore */ }
+        }
+        await Promise.allSettled([...toTerminate].map((w) => w.terminate?.()));
+        workers.clear();
+        serverWorkerBuckets.delete(workers);
+      },
+    };
+
+    sessions.set(realPath, session);
+    activeSessionKey = realPath;
+    return summary;
+  }
+
+  /* ── Tool 2: search_symbols ───────────────────────────────── */
+
+  async function handleSearchSymbols(args = {}) {
+    const session = await resolveSession(args.path);
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    if (!query) throw new Error('query must be a non-empty string');
+
+    const kind = typeof args.kind === 'string' ? args.kind : 'all';
+    const useRegex = Boolean(args.regex);
+    const limit = clampInt(args.limit, 50, 1, 500);
+    const offset = clampInt(args.offset, 0, 0, 1_000_000);
+
+    let matcher;
+    if (useRegex) {
+      let re;
+      try {
+        re = new RegExp(query, 'i');
+      } catch (err) {
+        throw new Error(`Invalid regex pattern: ${err?.message || err}`);
+      }
+      matcher = (text) => typeof text === 'string' && re.test(text);
+    } else {
+      const lower = query.toLowerCase();
+      matcher = (text) => typeof text === 'string' && text.toLowerCase().includes(lower);
+    }
+
+    const matches = [];
+    const seen = new Set();
+    const pushMatch = (entry, dedupeKey) => {
+      if (dedupeKey && seen.has(dedupeKey)) return;
+      if (dedupeKey) seen.add(dedupeKey);
+      matches.push(entry);
+    };
+
+    if (kind === 'all' || kind === 'function') {
+      for (const fn of session.functions) {
+        if (matcher(fn.name) || matcher(formatHex(fn.start))) {
+          pushMatch({
+            kind: 'function',
+            address: formatHex(fn.start),
+            name: fn.name,
+            size: fn.size,
+          }, `fn:${fn.start.toString(16)}`);
+        }
+      }
+    }
+
+    if (kind === 'all' || kind === 'symbol') {
+      for (const sym of session.symbols) {
+        if (matcher(sym.name) || matcher(sym.demangled) || matcher(sym.addrHex)) {
+          pushMatch({
+            kind: sym.kind || 'symbol',
+            address: sym.addrHex,
+            name: sym.name,
+            ...(sym.demangled ? { demangled: sym.demangled } : {}),
+            ...(sym.size != null ? { size: sym.size } : {}),
+          }, `sym:${sym.addrHex}:${sym.name}`);
+        }
+      }
+    }
+
+    if (kind === 'all' || kind === 'string') {
+      for (const str of session.strings) {
+        if (matcher(str.text)) {
+          pushMatch({
+            kind: 'string',
+            address: str.addrHex,
+            text: str.text.length > 240 ? `${str.text.slice(0, 240)}...` : str.text,
+            encoding: str.encoding,
+            section: str.section,
+          }, `str:${str.addrHex || ''}:${str.text.slice(0, 64)}`);
+        }
+      }
+    }
+
+    if (kind === 'all' || kind === 'class') {
+      const classes = session.analysis?.unifiedMetadata?.classes
+        || session.analysis?.cxxRtti?.classes
+        || [];
+      for (const cls of classes) {
+        const clsName = cls?.name || cls?.demangled || '';
+        if (matcher(clsName)) {
+          pushMatch({
+            kind: 'class',
+            address: formatHex(cls.vtableAddr ?? cls.address ?? null),
+            name: clsName,
+            methodCount: Array.isArray(cls.methods) ? cls.methods.length : (cls.methodCount ?? 0),
+          }, `cls:${clsName}`);
+        }
+      }
+    }
+
+    const total = matches.length;
+    const page = matches.slice(offset, offset + limit);
+    return {
+      path: session.realPath,
+      query,
+      kind,
+      total,
+      offset,
+      limit,
+      matches: page,
+    };
+  }
+
+  /* ── Tool 3: get_class_tree ───────────────────────────────── */
+
+  async function handleGetClassTree(args = {}) {
+    const session = await resolveSession(args.path);
+    const hideSdk = args.hideSdk !== false;
+    const hideNoise = args.hideNoise !== false;
+    const maxDepth = clampInt(args.maxDepth, 4, 1, 16);
+    const limit = clampInt(args.limit, 100, 1, 500);
+    const queryLower = typeof args.query === 'string' && args.query.trim()
+      ? args.query.trim().toLowerCase()
+      : null;
+
+    const tree = session.analysis?.virtualTree || null;
+    if (!tree || !tree.nodes || typeof tree.nodes.values !== 'function') {
+      return {
+        path: session.realPath,
+        rootId: 'root',
+        hideSdk,
+        hideNoise,
+        totalFiltered: 0,
+        stats: null,
+        nodes: [],
+      };
+    }
+
+    const allLabels = [];
+    for (const node of tree.nodes.values()) {
+      if (node && node.id !== (tree.rootId || 'root') && typeof node.label === 'string' && node.label) {
+        allLabels.push(node.label);
+      }
+    }
+    let learned = null;
+    if (allLabels.length > 0) {
+      try { learned = learnVendors(allLabels); } catch { learned = null; }
+    }
+
+    const tinyMap = session.analysis?.tinyFunctions?.byAddress instanceof Map
+      ? session.analysis.tinyFunctions.byAddress
+      : null;
+
+    const rootId = tree.rootId || 'root';
+    const rootNode = tree.nodes.get(rootId);
+    const results = [];
+    let skippedSdk = 0;
+    let skippedNoise = 0;
+
+    const walk = (node, depth) => {
+      if (!node || depth > maxDepth) return;
+      const children = Array.isArray(node.childFolderIds) ? node.childFolderIds : [];
+      for (const childId of children) {
+        const child = tree.nodes.get(childId);
+        if (!child) continue;
+        const isSdk = isVendorFolderNode(child, learned);
+        if (hideSdk && isSdk) {
+          skippedSdk++;
+          continue;
+        }
+        const isNoise = isNoiseFolderNode(child);
+        if (hideNoise && isNoise) {
+          skippedNoise++;
+          continue;
+        }
+
+        const fnAddrs = Array.isArray(child.functionAddrs) ? child.functionAddrs : [];
+        const visibleFns = hideNoise && tinyMap
+          ? fnAddrs.filter((a) => !tinyMap.has(a))
+          : fnAddrs;
+
+        const matchesQuery = !queryLower
+          || String(child.label || '').toLowerCase().includes(queryLower)
+          || String(child.fullPath || '').toLowerCase().includes(queryLower);
+
+        if (matchesQuery && results.length < limit) {
+          results.push({
+            id: child.id,
+            label: child.label,
+            fullPath: child.fullPath || child.label,
+            depth,
+            kind: child.kind || 'folder',
+            source: child.source || null,
+            confidence: child.confidence || null,
+            isSdk,
+            functionCount: child.functionCount ?? visibleFns.length,
+            directFunctionCount: visibleFns.length,
+            childCount: Array.isArray(child.childFolderIds) ? child.childFolderIds.length : 0,
+            sampleFunctions: visibleFns.slice(0, 8).map((va) => ({
+              address: formatHex(va),
+              name: nameForAddr(session, va),
+            })),
+          });
+        }
+        if (depth < maxDepth) {
+          walk(child, depth + 1);
+        }
+      }
+    };
+
+    if (rootNode) walk(rootNode, 1);
+
+    return {
+      path: session.realPath,
+      rootId,
+      hideSdk,
+      hideNoise,
+      skippedSdk,
+      skippedNoise,
+      totalFiltered: results.length,
+      stats: tree.stats || null,
+      nodes: results,
+    };
+  }
+
+  /* ── Tool 4: decompile_function ───────────────────────────── */
+
+  async function handleDecompileFunction(args = {}) {
+    const session = await resolveSession(args.path);
+    const addr = resolveAddressInSession(session, args.address, args.name);
+
+    // Non-ARM64 short-circuit before spawning any worker
+    const arch = String(session.image?.arch || 'unknown');
+    if (!ARM64_ARCH_RE.test(arch)) {
+      throw new Error(`decompile_function currently supports ARM64/AArch64 binaries only (binary arch is "${arch}")`);
+    }
+
+    const style = args.style === 'raw' ? 'raw' : 'ida';
+    const maxLines = clampInt(args.maxLines, 400, 1, 4000);
+
+    const rt = await ensureDecompilerRuntime(session);
+    const query = rt.query;
+    const snapshot = await query.snapshot();
+    const dec = await withWorkerOwner(session.workers, () => query.decompile(snapshot, addr));
+
+    if (!dec || dec.status?.completeness === 'unsupported' || dec.value == null) {
+      throw new Error(`Decompilation failed at ${formatHex(addr)}: ${dec?.status?.reason || 'decompiler-unavailable'}`);
+    }
+
+    const rawCode = unwrapDecompileValue(dec.value);
+    if (rawCode == null) {
+      throw new Error(`Decompiler returned empty output at ${formatHex(addr)}`);
+    }
+
+    let finalCode = rawCode;
+    let idaStyleApplied = false;
+    if (style === 'ida') {
+      const styled = idaStyleText(rawCode);
+      finalCode = styled.code;
+      idaStyleApplied = Boolean(styled.applied);
+    }
+
+    const allLines = finalCode.split('\n');
+    const truncated = allLines.length > maxLines;
+    const outputCode = truncated ? allLines.slice(0, maxLines).join('\n') : finalCode;
+
+    return {
+      path: session.realPath,
+      address: formatHex(addr),
+      name: nameForAddr(session, addr),
+      style,
+      idaStyleApplied,
+      completeness: dec.status?.completeness ?? 'complete',
+      totalLines: allLines.length,
+      returnedLines: truncated ? maxLines : allLines.length,
+      truncated,
+      code: outputCode,
+    };
+  }
+
+  /* ── Tool 5: get_xrefs ────────────────────────────────────── */
+
+  async function handleGetXrefs(args = {}) {
+    const session = await resolveSession(args.path);
+    const addr = resolveAddressInSession(session, args.address, args.name);
+    const direction = ['both', 'to', 'from'].includes(args.direction) ? args.direction : 'both';
+    const limit = clampInt(args.limit, 100, 1, 500);
+
+    const toSet = new Set();
+    const fromSet = new Set();
+
+    if (direction === 'both' || direction === 'to') {
+      const callers = session.callersByAddr.get(addr);
+      if (callers) {
+        for (const c of callers) toSet.add(c);
+      }
+      const progCallers = session.runtime?.app?.program?.callersOf?.(addr, limit);
+      if (Array.isArray(progCallers)) {
+        for (const c of progCallers) {
+          const bi = toBigIntOrNull(c?.addr ?? c?.address ?? c);
+          if (bi != null) toSet.add(bi);
+        }
+      }
+    }
+
+    if (direction === 'both' || direction === 'from') {
+      const callees = session.calleesByAddr.get(addr);
+      if (callees) {
+        for (const c of callees) fromSet.add(c);
+      }
+      const progCallees = session.runtime?.app?.program?.calleesOf?.(addr, limit);
+      if (Array.isArray(progCallees)) {
+        for (const c of progCallees) {
+          const bi = toBigIntOrNull(c?.addr ?? c?.address ?? c);
+          if (bi != null) fromSet.add(bi);
+        }
+      }
+    }
+
+    const toList = [...toSet].slice(0, limit).map((va) => ({
+      address: formatHex(va),
+      name: nameForAddr(session, va),
+      kind: 'call',
+    }));
+    const fromList = [...fromSet].slice(0, limit).map((va) => ({
+      address: formatHex(va),
+      name: nameForAddr(session, va),
+      kind: 'call',
+    }));
+
+    const structuralHints = [];
+    const xrefByFn = session.analysis?.xrefLinks?.byFunction;
+    if (xrefByFn instanceof Map) {
+      const linkInfo = xrefByFn.get(addr) || xrefByFn.get(formatHex(addr));
+      if (linkInfo) {
+        if (Array.isArray(linkInfo.vtables)) {
+          for (const vt of linkInfo.vtables.slice(0, 16)) {
+            structuralHints.push({ kind: 'vtable', address: formatHex(vt?.va ?? vt?.address ?? vt) });
+          }
+        }
+        if (Array.isArray(linkInfo.constTables)) {
+          for (const ct of linkInfo.constTables.slice(0, 16)) {
+            structuralHints.push({ kind: 'constTable', address: formatHex(ct?.va ?? ct?.address ?? ct) });
+          }
+        }
+      }
+    }
+
+    return {
+      path: session.realPath,
+      address: formatHex(addr),
+      name: nameForAddr(session, addr),
+      direction,
+      toCount: toSet.size,
+      fromCount: fromSet.size,
+      to: toList,
+      from: fromList,
+      structuralHints,
+    };
+  }
+
+  /* ── Tool 6: find_paths ───────────────────────────────────── */
+
+  async function handleFindPaths(args = {}) {
+    const session = await resolveSession(args.path);
+    const fromAddr = resolveAddressInSession(session, toBigIntOrNull(args.from) != null ? args.from : null, toBigIntOrNull(args.from) == null ? args.from : null);
+    const toAddr = resolveAddressInSession(session, toBigIntOrNull(args.to) != null ? args.to : null, toBigIntOrNull(args.to) == null ? args.to : null);
+
+    const maxDepth = clampInt(args.maxDepth, 8, 1, 20);
+    const maxPaths = clampInt(args.maxPaths, 5, 1, 20);
+    const maxExpandedNodes = clampInt(args.maxExpandedNodes, DEFAULT_MAX_EXPANDED_NODES, 1, DEFAULT_MAX_EXPANDED_NODES);
+
+    const getNeighbors = (va) => {
+      const set = new Set();
+      const cg = session.calleesByAddr.get(va);
+      if (cg) {
+        for (const dst of cg) set.add(dst);
+      }
+      const prog = session.runtime?.app?.program?.calleesOf?.(va, 256);
+      if (Array.isArray(prog)) {
+        for (const dst of prog) {
+          const bi = toBigIntOrNull(dst?.addr ?? dst?.address ?? dst);
+          if (bi != null) set.add(bi);
+        }
+      }
+      return [...set];
+    };
+
+    const formatPath = (addrs) => addrs.map((va) => ({
+      address: formatHex(va),
+      name: nameForAddr(session, va),
+    }));
+
+    if (fromAddr === toAddr) {
+      return {
+        path: session.realPath,
+        from: { address: formatHex(fromAddr), name: nameForAddr(session, fromAddr) },
+        to: { address: formatHex(toAddr), name: nameForAddr(session, toAddr) },
+        found: true,
+        expandedNodes: 1,
+        budgetExhausted: false,
+        paths: [formatPath([fromAddr])],
+      };
+    }
+
+    const foundPaths = [];
+    let expandedNodes = 0;
+    let budgetExhausted = false;
+
+    // BFS over simple paths (no repeated vertices in any path)
+    const queue = [[fromAddr]];
+    let qHead = 0;
+
+    while (qHead < queue.length && foundPaths.length < maxPaths) {
+      if (expandedNodes >= maxExpandedNodes) {
+        budgetExhausted = true;
+        break;
+      }
+      const currentPath = queue[qHead++];
+      expandedNodes++;
+      const depth = currentPath.length - 1;
+      if (depth >= maxDepth) continue;
+
+      const last = currentPath[currentPath.length - 1];
+      const neighbors = getNeighbors(last);
+      for (let i = 0; i < neighbors.length; i++) {
+        const next = neighbors[i];
+        // Simple-path check: reject any cycle
+        if (currentPath.includes(next)) continue;
+        const nextPath = [...currentPath, next];
+        if (next === toAddr) {
+          foundPaths.push(formatPath(nextPath));
+          if (foundPaths.length >= maxPaths) break;
+        } else if (depth + 1 < maxDepth) {
+          queue.push(nextPath);
+        }
+      }
+    }
+
+    return {
+      path: session.realPath,
+      from: { address: formatHex(fromAddr), name: nameForAddr(session, fromAddr) },
+      to: { address: formatHex(toAddr), name: nameForAddr(session, toAddr) },
+      found: foundPaths.length > 0,
+      expandedNodes,
+      budgetExhausted,
+      paths: foundPaths,
+    };
+  }
+
+  /* ── JSON-RPC Request Router ──────────────────────────────── */
+
+  const toolHandlers = Object.assign(Object.create(null), {
+    open_binary: handleOpenBinary,
+    search_symbols: handleSearchSymbols,
+    get_class_tree: handleGetClassTree,
+    decompile_function: handleDecompileFunction,
+    get_xrefs: handleGetXrefs,
+    find_paths: handleFindPaths,
+  });
+
+  async function handleJsonRpc(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      };
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+    const id = hasId ? msg.id : null;
+    const method = msg.method;
+
+    if (typeof method !== 'string') {
+      if (!hasId) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request: missing method' },
+      };
+    }
+
+    // Notifications have no id and must not receive a response
+    if (!hasId) {
+      return null;
+    }
+
+    if (method === 'initialize') {
+      const requestedVersion = typeof msg.params?.protocolVersion === 'string'
+        ? msg.params.protocolVersion
+        : DEFAULT_PROTOCOL_VERSION;
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: requestedVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+        },
+      };
+    }
+
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { tools: TOOL_DEFINITIONS },
+      };
+    }
+
+    if (method === 'tools/call') {
+      const toolName = msg.params?.name;
+      const toolArgs = msg.params?.arguments ?? {};
+      const handler = typeof toolName === 'string' && Object.prototype.hasOwnProperty.call(toolHandlers, toolName) ? toolHandlers[toolName] : null;
+      if (!handler) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: `Unknown tool: ${String(toolName)}` }],
+            isError: true,
+          },
+        };
+      }
+      try {
+        const output = await handler(toolArgs);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
+            isError: false,
+          },
+        };
+      } catch (err) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: String(err?.message || err) }],
+            isError: true,
+          },
+        };
+      }
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  }
+
+  function countServerLiveWorkers() {
+    let count = 0;
+    for (const bucket of serverWorkerBuckets) {
+      count += bucket.size;
+    }
+    return count;
+  }
+
+  async function close() {
+    const openSessions = [...sessions.values()];
+    sessions.clear();
+    activeSessionKey = null;
+    await Promise.allSettled(openSessions.map((s) => s.close()));
+    const remaining = [];
+    for (const bucket of serverWorkerBuckets) {
+      for (const w of bucket) remaining.push(w);
+    }
+    if (remaining.length > 0) {
+      await Promise.allSettled(remaining.map((w) => w.terminate?.()));
+    }
+    serverWorkerBuckets.clear();
+  }
+
+  return {
+    handleJsonRpc,
+    close,
+    getSessionKeys: () => [...sessions.keys()],
+    getActiveSessionKey: () => activeSessionKey,
+    getSession: (key) => sessions.get(key) || null,
+    getLiveWorkerCount: () => countServerLiveWorkers(),
+  };
+}
+
+/* ── CLI Argument Parser & Stdio Runner ─────────────────────── */
+
+function parseCliArgs(argv) {
+  let rootDir = null;
+  let maxBinaryBytes = MAX_BINARY_BYTES;
+  let showHelp = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      showHelp = true;
+    } else if (arg === '--root' && i + 1 < argv.length) {
+      rootDir = argv[++i];
+    } else if (arg.startsWith('--root=')) {
+      rootDir = arg.slice('--root='.length);
+    } else if (arg === '--max-bytes' && i + 1 < argv.length) {
+      maxBinaryBytes = Number(argv[++i]);
+    } else if (arg.startsWith('--max-bytes=')) {
+      maxBinaryBytes = Number(arg.slice('--max-bytes='.length));
+    }
+  }
+
+  return { rootDir, maxBinaryBytes, showHelp };
+}
+
+function redirectConsoleToStderr() {
+  const writeStderr = (...args) => {
+    const text = args.map((a) => (typeof a === 'string' ? a : String(a))).join(' ');
+    try { process.stderr.write(`${text}\n`); } catch { /* ignore */ }
+  };
+  console.log = writeStderr;
+  console.info = writeStderr;
+  console.debug = writeStderr;
+  console.warn = writeStderr;
+  console.error = writeStderr;
+}
+
+async function runCli() {
+  const { rootDir, maxBinaryBytes, showHelp } = parseCliArgs(process.argv.slice(2));
+  if (showHelp) {
+    process.stderr.write(
+      `Usage: node scripts/hex-ida-mcp.mjs [--root <dir>] [--max-bytes <bytes>]\n`
+      + `Local JSON-RPC 2.0 over stdio MCP server for Hex-IDA.\n`,
+    );
+    process.exit(0);
+  }
+
+  redirectConsoleToStderr();
+
+  const server = createMcpServer({ rootDir, maxBinaryBytes });
+  let chain = Promise.resolve();
+  let shuttingDown = false;
+
+  const writeResponse = (response, mode) => {
+    if (!response) return;
+    try {
+      process.stdout.write(encodeFrame(response, mode));
+    } catch {
+      /* ignore broken pipe */
+    }
+  };
+
+  const decoder = new StdioFrameDecoder({
+    maxFrameBytes: MAX_FRAME_BYTES,
+    onMessage: (msg, mode) => {
+      chain = chain
+        .then(async () => {
+          const response = await server.handleJsonRpc(msg);
+          writeResponse(response, mode);
+        })
+        .catch((err) => {
+          writeResponse(
+            {
+              jsonrpc: '2.0',
+              id: msg?.id ?? null,
+              error: { code: -32603, message: String(err?.message || err) },
+            },
+            mode,
+          );
+        });
+    },
+    onError: ({ code, message, mode }) => {
+      chain = chain.then(() => {
+        writeResponse(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code, message },
+          },
+          mode,
+        );
+      });
+    },
+  });
+
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try { await chain; } catch { /* ignore */ }
+    try { await server.close(); } catch { /* ignore */ }
+  };
+
+  process.stdin.on('data', (chunk) => {
+    decoder.push(chunk);
+  });
+
+  process.stdin.on('end', () => {
+    void shutdown();
+  });
+
+  process.stdin.on('close', () => {
+    void shutdown();
+  });
+
+  process.on('SIGINT', () => {
+    void shutdown().finally(() => process.exit(0));
+  });
+
+  process.on('SIGTERM', () => {
+    void shutdown().finally(() => process.exit(0));
+  });
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  void runCli();
+}
