@@ -13021,10 +13021,7 @@ HexStatus try_emit_arm64_general(
         "#endif\n"
         "#ifndef __HEX_FP_BITCAST_HELPERS\n"
         "#define __HEX_FP_BITCAST_HELPERS\n"
-        "static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u) { union { uint32_t i; float f; } v; v.i = u; return v.f; }\n"
-        "static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u) { union { uint64_t i; double d; } v; v.i = u; return v.d; }\n"
-        "static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f) { union { uint32_t i; float f; } v; v.f = f; return v.i; }\n"
-        "static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d) { union { uint64_t i; double d; } v; v.d = d; return v.i; }\n"
+        "static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;} static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u){union{uint64_t i;double d;}v;v.i=u;return v.d;} static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f){union{uint32_t i;float f;}v;v.f=f;return v.i;} static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}\n"
         "#endif\n");
   }
   if (ctx.neon_helper_mask != 0u) {

@@ -2734,6 +2734,10 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
     case OP_SHL:
     case OP_LSR: {
       if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+      if (ins.op == OP_LSR) {
+        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+        else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
+      }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
       w.puts(ins.op == OP_SHL ? " << " : " >> ");
       const IrInst& s1 = ctx.insts[ins.src1];
