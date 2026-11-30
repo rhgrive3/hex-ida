@@ -137,7 +137,7 @@ test('drops redundant else after return and folds short pure if-return-return to
 });
 
 test('handles K&R-style function signatures, NEON dup loops, identity arithmetic, and (size_t) literals', () => {
-  const out = style(`/* hex: fixed-width integer types */
+  const out = idaStyleText(`/* hex: fixed-width integer types */
 int32 add_kr(uint64 a1, uint64 a2) {
     uint64 x0 = (uint64)malloc((size_t)40);
     uint128 q0 = 0;
@@ -145,7 +145,7 @@ int32 add_kr(uint64 a1, uint64 a2) {
     use_vec(q0);
     free((void *)x0);
     return (int32_t)(a1 + 0 + (a2 << 0));
-}`);
+}`, { neonDup: true }).code;
   assert.doesNotMatch(out, /hex: fixed-width/);
   assert.match(out, /malloc\(40\)/);
   assert.match(out, /vdupq_n_u32\(/);
@@ -167,13 +167,13 @@ test('never removes unknown unlifted arm64 insn comments, memory reads, or side-
 });
 
 test('never deletes labeled code after a return as unreachable', () => {
-  const out = style(`int f(int a1)
+  const out = idaStyleText(`int f(int a1)
 {
     if (a1 == 0) goto loc_target;
     return 1;
 loc_target:
     return 2;
-}`);
+}`, { structure: false }).code;
   assert.match(out, /loc_target:/);
   assert.match(out, /return 2;/);
 });

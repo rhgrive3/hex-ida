@@ -1160,6 +1160,81 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
     };
     e = rewriteLitCasts(e);
+    // Recursively strip same-width sign-only casts in ==/!= and redundant same-width casts in 32-bit bitwise/add/sub/mul
+    const stripSameWidthEqCasts = (node) => {
+      if (!node || typeof node !== 'object') return node;
+      if (node.k === 'bin') {
+        const l = stripSameWidthEqCasts(node.l);
+        const r = stripSameWidthEqCasts(node.r);
+        let nl = l, nr = r;
+        if (node.op === '==' || node.op === '!=') {
+          if (nl.k === 'cast') {
+            const ct = parseType(nl.type), it = typeOf(nl.e, env), rt = typeOf(nr, env);
+            if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(rt) || rt.w <= ct.w)) nl = nl.e;
+          }
+          if (nr.k === 'cast') {
+            const ct = parseType(nr.type), it = typeOf(nr.e, env), lt = typeOf(nl, env);
+            if (isInt(ct) && isInt(it) && ct.w === it.w && (!isInt(lt) || lt.w <= ct.w)) nr = nr.e;
+          }
+        }
+        return (nl === node.l && nr === node.r) ? node : { ...node, l: nl, r: nr };
+      }
+      if (node.k === 'tern') {
+        const c = stripSameWidthEqCasts(node.c);
+        const a = stripSameWidthEqCasts(node.a);
+        const b = stripSameWidthEqCasts(node.b);
+        return (c === node.c && a === node.a && b === node.b) ? node : { ...node, c, a, b };
+      }
+      if (node.k === 'asg') {
+        const r = stripSameWidthEqCasts(node.r);
+        return r === node.r ? node : { ...node, r };
+      }
+      if (node.k === 'un') {
+        const inner = stripSameWidthEqCasts(node.e);
+        return inner === node.e ? node : { ...node, e: inner };
+      }
+      if (node.k === 'cast') {
+        const inner = stripSameWidthEqCasts(node.e);
+        return inner === node.e ? node : { ...node, e: inner };
+      }
+      if (node.k === 'call') {
+        const args = node.args.map(stripSameWidthEqCasts);
+        return args.every((a, i) => a === node.args[i]) ? node : { ...node, args };
+      }
+      return node;
+    };
+    e = stripSameWidthEqCasts(e);
+    // Outermost redundant integer cast on assignment to same-width 32/64-bit integer variable
+    if (st.kind === 'expr' && e.k === 'asg' && e.op === '=' && e.r.k === 'cast') {
+      const lt = typeOf(e.l, env);
+      const ct = parseType(e.r.type);
+      const rt = typeOf(e.r.e, env);
+      if (isInt(lt) && isInt(ct) && isInt(rt) && lt.w === ct.w && (lt.w === 32 || (lt.w === 64 && rt.w === 64))) {
+        e = { ...e, r: e.r.e };
+      }
+    }
+    // Outermost redundant integer cast on return matching 32-bit or 64-bit integer return type
+    if (st.kind === 'return' && e.k === 'cast' && retType && isInt(retType)) {
+      const ct = parseType(e.type);
+      const rt = typeOf(e.e, env);
+      if (isInt(ct) && isInt(rt) && retType.w === ct.w && (retType.w === 32 || (retType.w === 64 && rt.w === 64))) {
+        e = e.e;
+      }
+    }
+    // In varargs (printf/etc.), (unsigned int)x or (int)x when x is already 32-bit int is identical on AArch64
+    if (e.k === 'call' && e.f?.k === 'id' && VARARGS.has(e.f.name)) {
+      e = {
+        ...e,
+        args: e.args.map((a) => {
+          if (a.k === 'cast') {
+            const ct = parseType(a.type);
+            const at = typeOf(a.e, env);
+            if (isInt(ct) && isInt(at) && ct.w === 32 && at.w === 32) return a.e;
+          }
+          return a;
+        }),
+      };
+    }
     // `x = x;` and `(void)x;` do nothing
     if (st.kind === 'expr' && ((e.k === 'asg' && e.op === '=' && e.l.k === 'id' && e.r.k === 'id' && e.l.name === e.r.name && vars.has(e.l.name))
         || (e.k === 'cast' && e.type === 'void' && pure(e.e)))) {
@@ -1211,6 +1286,27 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       changed++;
     }
   }
+  // Safe strip of (unsigned __int64) before &global_XXXX when global_XXXX is 1-byte uint8_t
+  if (globalTypes && globalTypes.size) {
+    for (const r of recs) {
+      if (r.blank || r.removed || !r.code.includes('&global_')) continue;
+      let next = r.code.replace(
+        /(\*\(\s*(?:_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|unsigned int|__int64|unsigned __int64|char|unsigned char|short|float|double)\s*\*\)\s*\()\(unsigned __int64\)\s*(&\s*(global_[0-9A-Fa-f]+))\b/g,
+        (all, pre, addr, gname) => {
+          const gt = globalTypes.get(gname);
+          return gt === 'unsigned __int8' || gt === 'uint8_t' ? `${pre}${addr}` : all;
+        },
+      );
+      next = next.replace(
+        /([(,]\s*)\(unsigned __int64\)\s*(&\s*(global_[0-9A-Fa-f]+))\s*(?=[,)])/g,
+        (all, pre, addr, gname) => {
+          const gt = globalTypes.get(gname);
+          return gt === 'unsigned __int8' || gt === 'uint8_t' ? `${pre}${addr}` : all;
+        },
+      );
+      if (next !== r.code) { r.code = next; changed++; }
+    }
+  }
   return changed;
 }
 
@@ -1221,7 +1317,7 @@ function pure(n) {
   return parts.every((p) => p && pure(p));
 }
 
-const VOID_PTR_CALLS = new Set(['memcpy', 'memmove', 'memset', 'memcmp', 'memchr', 'bzero', 'bcopy', 'realloc', 'qsort', 'bsearch']);
+const VOID_PTR_CALLS = new Set(['free', 'memcpy', 'memmove', 'memset', 'memcmp', 'memchr', 'bzero', 'bcopy', 'realloc', 'qsort', 'bsearch']);
 const VARARGS = new Set(['printf', 'fprintf', 'sprintf', 'snprintf', 'dprintf', 'scanf', 'fscanf', 'sscanf', 'syslog', 'open', 'openat', 'fcntl', 'ioctl', 'execl', 'execlp', 'execle', 'prctl', 'syscall', 'err', 'errx', 'warn', 'warnx', 'NSLog', 'objc_msgSend', '__printf_chk', '__fprintf_chk', '__sprintf_chk', '__snprintf_chk']);
 
 export const __test = { parseExpr, print, parseType };

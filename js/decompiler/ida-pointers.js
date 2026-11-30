@@ -1507,6 +1507,86 @@ export function rewritePointers(recs, options = {}) {
     }
   }
 
+  // Fallback safe pointer-parameter promotion for:
+  //  (a) function pointer params called via `((... (*)(...))p)(...)` -> `void *p`
+  //  (b) aligned multi-field struct pointer params (every deref offset aligned, no bare numeric use) -> `_BYTE *p`
+  //  (c) params passed only to known pointer-taking libc/POSIX calls (no arithmetic use) -> `void *p`
+  if (options?.fallbackStructPtrs !== false) {
+    const curSig = parseSignature(outRecs[sigIdx].code);
+    if (curSig) {
+      const bodyText = bodyIndices.map((idx) => outRecs[idx].code).join('\n');
+      let sigChanged = false;
+      const newParams = curSig.params.map((p) => {
+        if (!INT64_TYPE_RE.test(p.type)) return p;
+        const name = p.name;
+        const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        // Never promote if used in non-pointer integer arithmetic, bitwise ops, shifts, address-taken, or returned directly
+        const badIntRe = new RegExp(
+          `(?:\\b${esc}\\s*(?:[*\\/%&|^]|<<|>>|\\*=|\\/=|%=|&=|\\|=|\\^=|<<=|>>=)|(?:[*\\/%&|^]|<<|>>)\\s*${esc}\\b|&\\s*${esc}\\b|\\breturn\\s+${esc}\\s*;)`,
+        );
+        if (badIntRe.test(bodyText)) return p;
+        // Never promote if reassigned inside body or subtracted from another identifier (`a2 - a1`)
+        if (new RegExp(`\\b${esc}\\s*=\\s*[^=]`).test(bodyText)) return p;
+        if (new RegExp(`(?:-=?\\s*\\(?\\s*${esc}\\b|\\b${esc}\\s*-\\s*[A-Za-z_(])`).test(bodyText)) return p;
+        // Never promote if used in relational comparison with non-zero
+        if (new RegExp(`\\b${esc}\\s*(?:<=|>=|<|>)\\s*(?!0\\b)|(?<!\\b0)\\s*(?:<=|>=|<|>)\\s*${esc}\\b`).test(bodyText)) return p;
+        // Never promote if used as a bare addend outside a dereference: `... + name;` or `... + name )` without `*(...)`
+        if (new RegExp(`[+-]\\s*${esc}\\s*[;,)]`).test(bodyText)) return p;
+
+        // (a) Function pointer call: `((... (*)(...))name)(`
+        const fnPtrRe = new RegExp(`\\(\\*\\)\\s*\\([^)]*\\)\\s*\\)\\s*\\(?\\s*${esc}\\b`);
+        if (fnPtrRe.test(bodyText) && !new RegExp(`\\b${esc}\\s*[+-]|[+-]\\s*${esc}\\b`).test(bodyText)) {
+          sigChanged = true;
+          return { ...p, type: 'void *' };
+        }
+        // (b) Aligned struct pointer: has multiple distinct aligned derefs (e.g. `_DWORD` at +0 and `_QWORD` at +8),
+        //     and NO unaligned constant offsets like `*(int *)(p + 3)` or unscaled dynamic offsets
+        const derefMatches = [...bodyText.matchAll(
+          new RegExp(`\\*\\(\\s*(_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|unsigned int|__int64|unsigned __int64|char|short|float|double)\\s*\\*\\)\\s*(?:\\(\\s*(?:\\([^)]*\\)\\s*)?${esc}(?:\\s*\\+\\s*([^)]+))?\\s*\\)|${esc}\\b)`, 'g'),
+        )];
+        if (derefMatches.length >= 2) {
+          let allAligned = true;
+          const sizes = new Set();
+          for (const m of derefMatches) {
+            const sz = ELEM_SIZE.get(m[1]) ?? 0;
+            if (!sz) { allAligned = false; break; }
+            sizes.add(sz);
+            if (m[2]) {
+              const offStr = m[2].trim();
+              if (/^(?:0[xX][0-9A-Fa-f]+|\d+)$/.test(offStr)) {
+                const off = Number(offStr);
+                if (off % sz !== 0) { allAligned = false; break; }
+              } else {
+                allAligned = false; break;
+              }
+            }
+          }
+          // Only trigger fallback for genuinely mixed-width aligned structs (uniform-width already handled by main pass)
+          if (allAligned && sizes.size >= 2) {
+            sigChanged = true;
+            return { ...p, type: '_BYTE *' };
+          }
+        }
+        // (c) Direct libc/POSIX pointer call argument with NO arithmetic/deref uses
+        const libcPtrRe = new RegExp(
+          `\\b(?:free|memcpy|memmove|memset|memcmp|strlen|strcmp|strncmp|strcpy|strncpy|strcat|puts|fopen|fclose|fread|fwrite|qsort|bsearch|strchr|strstr|atoi|atol|strtol|pthread_mutex_lock|pthread_mutex_unlock|pthread_join|pthread_create)\\s*\\([^;]*\\b${esc}\\b`,
+        );
+        if (libcPtrRe.test(bodyText) && !new RegExp(`\\b${esc}\\s*[+-]|[+-]\\s*${esc}\\b`).test(bodyText)) {
+          sigChanged = true;
+          return { ...p, type: 'void *' };
+        }
+        return p;
+      });
+      if (sigChanged) {
+        const sigOpen = outRecs[sigIdx].code.indexOf('(');
+        const sigClose = outRecs[sigIdx].code.lastIndexOf(')');
+        if (sigOpen >= 0 && sigClose > sigOpen) {
+          const paramStr = newParams.map((p) => (p.type.endsWith('*') ? `${p.type}${p.name}` : `${p.type} ${p.name}`)).join(', ');
+          setRecCode(sigIdx, outRecs[sigIdx].code.slice(0, sigOpen + 1) + paramStr + outRecs[sigIdx].code.slice(sigClose));
+        }
+      }
+    }
+  }
   return anyChange ? outRecs : null;
 }
 

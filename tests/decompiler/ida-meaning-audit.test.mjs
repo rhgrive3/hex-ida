@@ -540,7 +540,7 @@ test('L5-3: live range crossing a loop back-edge stays a single variable', () =>
 }`;
   const out = run(src);
   // x8 carries values across iterations; must not split pre-loop def from in-loop def.
-  assert.match(out, /while\s*\(/);
+  assert.match(out, /(?:while|for)\s*\(/);
   assert.doesNotMatch(out, /v1_2|x8_2/);
 });
 

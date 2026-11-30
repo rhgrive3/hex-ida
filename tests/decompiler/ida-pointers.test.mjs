@@ -276,7 +276,7 @@ test('works cleanly on idaStyleText output records and preserves record metadata
     }
     return (int32_t)x3;
 }`;
-  const styled = idaStyleText(raw).code;
+  const styled = idaStyleText(raw, { stages: { rewritePointers: () => null } }).code;
   const recs = toRecs(styled);
   const origSig = recs[0].code;
   const rewritten = rewritePointers(recs);

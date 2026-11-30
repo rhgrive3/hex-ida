@@ -43,16 +43,35 @@ import { knownCallSignature } from './call-prototypes.js';
  * `null` or `undefined` (or throwing) bails out cleanly without modifying lines.
  */
 // Integration import slots (1 line per lane):
-// import { rewritePointers } from './ida-pointers.js';
-// import { structureLoops } from './ida-structure.js';
-// import { annotateNames } from './ida-names.js';
-// import { polishLayout } from './ida-layout.js';
+import { rewritePointers } from './ida-pointers.js';
+import { structureLoops } from './ida-structure.js';
+import { annotateNames } from './ida-names.js';
+import { polishLayout } from './ida-layout.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
 const DEFAULT_STAGE_HOOKS = Object.freeze({
-  structureLoops: null,   // L4: ./ida-structure.js
-  rewritePointers: null,  // L3: ./ida-pointers.js
-  annotateNames: null,    // L7: ./ida-names.js
-  polishLayout: null,     // L8: ./ida-layout.js
+  structureLoops: (state) => structureLoops(state.recs, {
+    makeRec: state.makeRec,
+    negate: state.negate,
+    sig: state.sig,
+    params: state.sig?.params,
+    skipFlattenElse: state.options?.skipFlattenElse,
+  }),
+  rewritePointers: (state) => {
+    if (!state.sigRec || !state.openRec || !state.closeRec) return null;
+    const full = [state.sigRec, state.openRec, ...state.recs, state.closeRec];
+    const res = rewritePointers(full, state.options);
+    if (!Array.isArray(res) || res.length < 3) return null;
+    state.sigRec.code = res[0].code;
+    return res.slice(2, -1);
+  },
+  annotateNames: (state) => annotateNames(state.recs, state.options),
+  polishLayout: (state) => {
+    if (!state.sigRec || !state.openRec || !state.closeRec) return null;
+    const full = [state.sigRec, state.openRec, ...state.recs, state.closeRec];
+    const res = polishLayout(full, { alignComments: false, elideBraces: true, maxVarsPerLine: 6, ...state.options, bodyIndent: state.bodyIndent });
+    if (!Array.isArray(res) || res.length < 3) return null;
+    return res.slice(2, -1);
+  },
 });
 
 function resolveStageHook(options, name) {
@@ -473,6 +492,7 @@ function isCompilePrelude(code, cmt) {
   if (/^static\s+inline\b.*__HEX_UNUSED\b/.test(code) && /\}$/.test(code)) return true;
   if (/^static\b.*\b__hex_[A-Za-z0-9_]+\b.*;$/.test(code)) return true;
   if (/^(?:extern\s+)?[A-Za-z_][\w\s*]*\b[A-Za-z_]\w*\s*\([^{}]*\)\s*;$/.test(code) && !/=/.test(code)) return true;
+  if (/^(?:extern|static)\s+(?:const\s+)?(?:uint64|uint32_t|uint16_t|uint8_t|int64_t|int32_t|unsigned __int64|__int64)\s+(?:global_[0-9A-Fa-f]+|__gmon_start__|_[A-Za-z0-9_]+)(?:\s*=\s*[^;]+)?;/.test(code)) return true;
   return false;
 }
 
@@ -627,10 +647,10 @@ function splitDeclarations(body, isDeclRec) {
   const out = [];
   for (const r of body) {
     if (!isDeclRec(r)) { out.push(r); continue; }
-    const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*(?:\s*\*+)?)\s+([^;]+);$/.exec(r.code);
+    const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*)\s+([^;]+);$/.exec(r.code);
     if (!m || /[[{]/.test(m[2])) { out.push(r); continue; }
     const parts = splitTop(m[2], ',').map((p) => p.trim());
-    if (parts.length < 2 || !parts.every((p) => /^[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*.+)?$/.test(p))) { out.push(r); continue; }
+    if (parts.length < 2 || !parts.every((p) => /^(?:\*+\s*)?[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*.+)?$/.test(p))) { out.push(r); continue; }
     for (const p of parts) out.push(makeRec(r.src, r.indent, `${m[1]} ${p};`, r.lits, '', { kind: 'decl' }));
   }
   return out;
@@ -648,8 +668,8 @@ const LANE_BINOP_RE = new RegExp(String.raw`^\{ uint128 __vr = 0; for \(int __k 
 const LANE_REDUCE_RE = new RegExp(String.raw`^\{ (u?int\d+_t) __acc = \(\1\)(?:\(u?int\d+_t\))?(\w+); for \(int __k = 1; __k < (\d+); \+\+__k\) \{ \1 __v = \(\1\)(?:\(u?int\d+_t\))?\(\2 >> \(__k \* (\d+)\)\); __acc = \(\1\)\(__acc \+ __v\); \} (\w+) = \(uint128\)\((u?int\d+_t)\)__acc; (.*)\}$`);
 const LANE_DUP_RE = new RegExp(String.raw`^\{ (u?int\d+_t) __el = (.+?); uint128 __vr = 0; for \(int __k = 0; __k < (\d+); \+\+__k\) __vr \|= \(uint128\)__el << \(__k \* (\d+)\); (\w+) = __vr; \}$`);
 
-function rewriteNeon(code) {
-  let m = LANE_DUP_RE.exec(code);
+function rewriteNeon(code, options = {}) {
+  let m = options?.neonDup ? LANE_DUP_RE.exec(code) : null;
   if (m) {
     const [, lt, elExpr, lanes, esize, d] = m;
     const bits = Number(lanes) * Number(esize);
@@ -779,7 +799,10 @@ function simplifyExpr(code, ctx) {
   // literal suffixes
   s = s.replace(/\b0(?:ULL|ull|LL|ll|UL|ul|U|u)\b/g, '0');
   if (!new RegExp(String.raw`\((?:u?int(?:8|16|32)(?:_t)?|int)\)`).test(s)) {
-    s = s.replace(/\b(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b/g, (all, v) => {
+    s = s.replace(/\b(0[xX][0-9A-Fa-f]+|\d+)(?:ULL|ull)\b/g, (all, v, offset, full) => {
+      const before = full.slice(0, offset).trimEnd();
+      const after = full.slice(offset + all.length).trimStart();
+      if (/[*<+\/-]$/.test(before) || /^(?:\*|<<|\+|-|\/)/.test(after)) return all;
       const n = literalValue(v);
       return n != null && n < 0x80000000n ? v : all;
     });
@@ -1699,7 +1722,7 @@ function idaStyleCore(lines, options) {
   body = splitDeclarations(body, isDeclRec);
   const expanded = [];
   for (const r of body) {
-    const neon = !r.blank && r.code.startsWith('{') ? rewriteNeon(r.code) : null;
+    const neon = !r.blank && r.code.startsWith('{') ? rewriteNeon(r.code, options) : null;
     if (!neon) { expanded.push(r); continue; }
     neon.forEach((c, k) => expanded.push(makeRec(r.src, r.indent, c, r.lits, k === 0 ? r.cmt : '', { kind: 'stmt' })));
   }
@@ -1715,7 +1738,15 @@ function idaStyleCore(lines, options) {
     if (structured) body = expandOneLiners(structured);
   }
   // §3 Stage 1 (L1 -> L4): loop structuring hook (bails cleanly on null)
-  if (options.structure !== false) {
+  if (options.structure !== false && body.length <= 450 && !overBudget()) {
+    const floatsL4 = new Set();
+    if (sig?.params) {
+      for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsL4.add(pn);
+    }
+    for (const r of body) {
+      const fm = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
+      if (fm) floatsL4.add(fm[1]);
+    }
     const looped = runStageHook(options, 'structureLoops', {
       body,
       recs: body,
@@ -1723,8 +1754,8 @@ function idaStyleCore(lines, options) {
       sig,
       sigRec,
       makeRec,
-      negate: (cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n)),
-      options,
+      negate: (cond) => simplifyNegations(`!(${cond})`, (n) => floatsL4.has(n) || /^[dsqhb]\d+$/.test(n)),
+      options: { ...options, skipFlattenElse: true },
     }, null);
     if (looped) body = expandOneLiners(looped);
   }
@@ -2590,17 +2621,27 @@ function idaStyleCore(lines, options) {
     }
   }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
-  {
+  if (body.length <= 450 && !overBudget()) {
     const nowSig = parseSignature(sigRec.code) ?? sig;
     const ptrRes = runStageHook(options, 'rewritePointers', {
       recs: live(),
       declRecs: [...decls.values()].filter((d) => !d.removed).map((d) => d.rec),
       sig: nowSig,
       sigRec,
+      openRec: recs[open],
+      closeRec: recs[close],
       bodyIndent,
       options,
     }, null);
-    if (ptrRes) body = ptrRes;
+    if (ptrRes) {
+      body = ptrRes;
+      declRecs.clear();
+      for (const r of body) {
+        if (!r.blank && !r.removed && r.indent === bodyIndent && (r.kind === 'decl' || parseDecl(r.code) != null) && !/^return\b/.test(r.code)) {
+          declRecs.add(r);
+        }
+      }
+    }
   }
   // Post-tidyExpressions polish: fold compound assigns, `v = e; return v;`, and newly dead locals
   {
@@ -2709,6 +2750,12 @@ function idaStyleCore(lines, options) {
   // `while (1) { if (c) break; ... }` -> `while (!c) { ... }`; a test at the end -> `do ... while`
   {
     const floats = new Set();
+    const curSigForFloats = parseSignature(sigRec.code) ?? sig;
+    if (curSigForFloats?.params) {
+      for (const [pn, pt] of curSigForFloats.params) {
+        if (FLOAT_TYPES.has(pt)) floats.add(pn);
+      }
+    }
     for (const r of live()) {
       const m = /^(?:float|double)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(r.code);
       if (m) floats.add(m[1]);
@@ -2809,7 +2856,7 @@ function idaStyleCore(lines, options) {
     }
   }
   // §3 Stage 4 (L7): name annotation hook (bails cleanly on null)
-  out = runStageHook(options, 'annotateNames', {
+  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'annotateNames', {
     recs: out,
     sigRec,
     sig: parseSignature(sigRec.code) ?? sig,
@@ -2906,9 +2953,11 @@ function idaStyleCore(lines, options) {
   }
 
   // §3 Stage 5 (L8): layout polish hook (bails cleanly on null)
-  out = runStageHook(options, 'polishLayout', {
+  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'polishLayout', {
     recs: out,
     sigRec,
+    openRec: recs[open],
+    closeRec: recs[close],
     sig: parseSignature(sigRec.code) ?? sig,
     bodyIndent,
     options,

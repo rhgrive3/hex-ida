@@ -111,7 +111,7 @@ test('IDA style removes callee-saved spills and dead register copies', () => {
 }`);
   assert.doesNotMatch(out, /local_sp|x29|x30|\/\/ x19\b.*\n.*\/\/ x29/);
   assert.match(out, /^_QWORD \*freeall\(_QWORD \*a1\)$/m);
-  assert.match(out, /v1 = a1\[1\];\n\s+free\(\(void \*\)a1\);\n\s+a1 = \(_QWORD \*\)v1;/);
+  assert.match(out, /v1 = a1\[1\];\n\s+free\((?:\(void \*\))?a1\);\n\s+a1 = \(_QWORD \*\)v1;/);
 });
 
 test('IDA style never drops the parentheses that decide precedence', () => {

@@ -357,11 +357,11 @@ export function polishLayout(recs, options = {}) {
   const groupedDecls = groupDeclarations(topDecls, maxVarsPerLine);
 
   // 5. Vertically align trailing comments within the declaration block
-  alignDeclComments(groupedDecls);
+  alignDeclComments(groupedDecls, options);
 
   // 6. Normalize blank lines inside execBody and assemble with exact 1 blank line
   //    between declaration block and executable body
-  const cleanExec = normalizeBlankLines(execBody);
+  const cleanExec = normalizeBlankLines(options?.elideBraces ? elideSingleStmtBraces(execBody) : execBody);
   const finalBody = [];
   if (groupedDecls.length) {
     finalBody.push(...groupedDecls);
@@ -588,7 +588,8 @@ function groupDeclarations(topDecls, maxVarsPerLine) {
   return out;
 }
 
-function alignDeclComments(decls) {
+function alignDeclComments(decls, options = {}) {
+  if (options?.alignComments === false) return;
   const commented = decls.filter((r) => !r.blank && r.code.trim() && r.cmt.trim());
   if (commented.length < 2) return;
 
@@ -605,6 +606,61 @@ function alignDeclComments(decls) {
     // recToLine adds 1 space between code and cmt, so pad cmt with (gap - 1) leading spaces
     r.cmt = `${' '.repeat(gap - 1)}${r.cmt.trim()}`;
   }
+}
+
+
+const CTRL_HEADER_RE = /^(?:if\s*\(.*\)|else\s+if\s*\(.*\)|else|while\s*\(.*\)|for\s*\(.*\))$/;
+const NESTED_OR_UNSAFE_STMT_RE = /^(?:if|else|while|for|do|switch|case|default)\b|^[A-Za-z_][A-Za-z0-9_]*\s*:/;
+
+function isSimpleSingleStmt(r) {
+  if (!r || r.blank || r.removed) return false;
+  const c = r.code.trim();
+  if (!c || c === '{' || c === '}') return false;
+  if (c.includes('{') || c.includes('}')) return false;
+  if (NESTED_OR_UNSAFE_STMT_RE.test(c)) return false;
+  if (r.kind === 'decl' || parseSimpleDecl(c)) return false;
+  return c.endsWith(';');
+}
+
+function elideSingleStmtBraces(body) {
+  let cur = body;
+  for (let pass = 0; pass < 3; pass++) {
+    const out = [];
+    let changed = false;
+    for (let i = 0; i < cur.length; i++) {
+      const r = cur[i];
+      if (!r || r.blank) { out.push(r); continue; }
+      const c = r.code.trim();
+      // Allman style: header / { / singleStmt / }
+      if (CTRL_HEADER_RE.test(c) && i + 3 < cur.length
+          && !cur[i + 1].blank && cur[i + 1].code.trim() === '{' && cur[i + 1].indent === r.indent
+          && isSimpleSingleStmt(cur[i + 2]) && cur[i + 2].indent === r.indent + 1
+          && !cur[i + 3].blank && cur[i + 3].code.trim() === '}' && cur[i + 3].indent === r.indent) {
+        out.push(r);
+        out.push(cur[i + 2]);
+        i += 3;
+        changed = true;
+        continue;
+      }
+      // K&R style: header { / singleStmt / }
+      if (c.endsWith('{') && i + 2 < cur.length) {
+        const hdr = c.slice(0, -1).trim();
+        if (CTRL_HEADER_RE.test(hdr)
+            && isSimpleSingleStmt(cur[i + 1]) && cur[i + 1].indent === r.indent + 1
+            && !cur[i + 2].blank && cur[i + 2].code.trim() === '}' && cur[i + 2].indent === r.indent) {
+          out.push({ ...r, code: hdr });
+          out.push(cur[i + 1]);
+          i += 2;
+          changed = true;
+          continue;
+        }
+      }
+      out.push(r);
+    }
+    cur = out;
+    if (!changed) break;
+  }
+  return cur;
 }
 
 function normalizeBlankLines(body) {

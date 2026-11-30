@@ -77,6 +77,7 @@ function isFloatDecl(code) {
 
 function collectFloatNames(recs, options = {}) {
   const set = new Set();
+  if (options.sig?.params instanceof Map) { for (const [k, v] of options.sig.params) if (v === 'float' || v === 'double') set.add(k); }
   if (options.floatNames) {
     for (const n of options.floatNames) set.add(n);
   }
@@ -1428,7 +1429,7 @@ export function structureLoops(recs, options = {}) {
         passStripTrailingContinue,
         (rs) => passSimplifyWhileOne(rs, ctx),
         passWhileToFor,
-        passFlattenEarlyReturnElse,
+        (rs) => (options.skipFlattenElse ? null : passFlattenEarlyReturnElse(rs)),
         (rs) => passStructureIfGoto(rs, ctx),
         passRemoveUnusedLabels,
       ]) {
