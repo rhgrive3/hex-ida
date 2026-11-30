@@ -400,6 +400,13 @@ export function showSearch(app) {
     });
     classTreeBtn.dataset.action = 'open-class-tree';
     chips.append(classTreeBtn);
+  } else if (typeof app?.openOverview === 'function') {
+    const analyzeTreeBtn = button(pick('クラスツリー（要解析）', 'Class Tree (Analyze)'), 'chip', () => {
+      sheet.close();
+      app.openOverview();
+    });
+    analyzeTreeBtn.dataset.action = 'analyze-class-tree';
+    chips.append(analyzeTreeBtn);
   }
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
