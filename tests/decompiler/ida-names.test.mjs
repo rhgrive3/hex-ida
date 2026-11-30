@@ -462,3 +462,101 @@ test('preserves exact binary symbol annotations even when an existing comment co
   assert.equal(out[0].cmt, '// init_table_helper; init_table');
   assert.equal(annotateNames(out, { symbolAt }), null);
 });
+
+test('v1..vN compaction ignores member/scope accesses, strings, and comments when computing reserved slots', () => {
+  const input = [
+    rec('int foo(int a1)', { indent: 0, kind: 'sig' }),
+    rec('{', { indent: 0 }),
+    rec('int v2;', { kind: 'decl' }),
+    rec('long double v5;', { kind: 'decl' }),
+    rec('// note mentioning v1 and v3'),
+    rec('v2 = obj->v1 + s.v3 + ns::v4 + strlen("v1");'),
+    rec('v5 = (long double)v2;'),
+    rec('return (int)v5;'),
+    rec('}', { indent: 0 }),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[2].code, 'int v1;');
+  assert.equal(out[3].code, 'long double v2;');
+  assert.equal(out[4].code, '// note mentioning v1 and v3');
+  assert.equal(out[5].code, 'v1 = obj->v1 + s.v3 + ns::v4 + strlen("v1");');
+  assert.equal(out[6].code, 'v2 = (long double)v1;');
+  assert.equal(out[7].code, 'return (int)v2;');
+  assert.equal(annotateNames(out, {}), null);
+});
+
+test('compacts function-pointer local declarations and normalizes mixed function-pointer signature parameters', () => {
+  const input = [
+    rec('int apply(int (*arg0)(int), int a2)', { indent: 0, kind: 'sig' }),
+    rec('{', { indent: 0 }),
+    rec('int (*v2)(int) = arg0;', { kind: 'decl' }),
+    rec('int v4 = obj->a1 + a2;', { kind: 'decl' }),
+    rec('return v2(v4);'),
+    rec('}', { indent: 0 }),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].code, 'int apply(int (*a1)(int), int a2)');
+  assert.equal(out[2].code, 'int (*v1)(int) = a1;');
+  assert.equal(out[3].code, 'int v2 = obj->a1 + a2;');
+  assert.equal(out[4].code, 'return v1(v2);');
+  assert.equal(annotateNames(out, {}), null);
+});
+
+test('annotates helper-page sub_XXXX comments inline without duplicate // and skips generic comment-only lines', () => {
+  const symbolAt = new Map([[0x166Cn, 'handle_case_a'], [0x130A0n, 'g_table']]);
+  const stringAt = (raw) => (String(raw).includes('3B8') ? 'hello' : null);
+  const input = [
+    rec('// helper functions shown on their own pages: sub_166C, sub_16A4', { indent: 0 }),
+    rec('// unrelated note: global_130A0 == 0x20 and 0x3B8', { indent: 0 }),
+    rec('sub_166C(v1);'),
+  ];
+  const out = annotateNames(input, { symbolAt, stringAt });
+  assert.ok(out);
+  assert.equal(out[0].code, '// helper functions shown on their own pages: sub_166C (handle_case_a), sub_16A4');
+  assert.equal(out[0].cmt, '');
+  assert.equal(out[1].code, input[1].code);
+  assert.equal(out[1].cmt, '');
+  assert.equal(out[2].cmt, '// handle_case_a');
+  assert.equal(annotateNames(out, { symbolAt, stringAt }), null);
+});
+
+test('tracks typed pointer string declarations without space after *, handles intptr_t casts, and prunes redundant string notes from multi-part comments', () => {
+  const strings = new Map([
+    [0x3B8n, 'fmt=%d\n'],
+    [0x3177n, 'BinBench Test Data'],
+  ]);
+  const stringAt = (raw) => {
+    const cleaned = String(raw).trim().replace(/^&\s*global_/, '0x').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+    try { return strings.get(BigInt(cleaned)) ?? null; } catch { return null; }
+  };
+  const input = [
+    rec('const char *v1 = (const char *)(intptr_t)0x3B8;'),
+    rec('log_pair(__hexlit0__, v1);', { lits: ['"prefix"'] }),
+    rec('fwrite((const void *)&global_3177, 1, 18, (FILE *)v3);', { cmt: '// write_helper; "BinBench Test Data"' }),
+  ];
+  const out = annotateNames(input, { stringAt });
+  assert.ok(out);
+  assert.equal(render([out[0]]), 'const char *v1 = "fmt=%d\\n";');
+  assert.equal(out[1].cmt, '// "fmt=%d\\n"');
+  assert.equal(out[2].cmt, '// write_helper');
+  assert.equal(render([out[2]]), 'fwrite("BinBench Test Data", 1, 18, (FILE *)v3); // write_helper');
+  assert.equal(annotateNames(out, { stringAt }), null);
+});
+
+test('normalizes multi-slot comma-separated register and stack-slot comments while preserving canonical and prose comments', () => {
+  const input = [
+    rec('unsigned int v1, v2;', { kind: 'decl', cmt: '// X8, [sp + 0x001c]' }),
+    rec('unsigned int v3, v4;', { kind: 'decl', cmt: '// reg: W0, sp+16' }),
+    rec('unsigned int v5, v6;', { kind: 'decl', cmt: '// [sp+0x0], [sp+0x8]' }),
+    rec('unsigned int v7;', { kind: 'decl', cmt: '// loop counter, updated below' }),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].cmt, '// x8, [sp+0x1C]');
+  assert.equal(out[1].cmt, '// w0, [sp+0x10]');
+  assert.equal(out[2], input[2]);
+  assert.equal(out[3], input[3]);
+  assert.equal(annotateNames(out, {}), null);
+});
