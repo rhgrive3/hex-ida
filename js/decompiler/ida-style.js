@@ -24,6 +24,19 @@
 import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
 import { tidyExpressions } from './ida-expr.js';
+import {
+  HEX_IDA_EXPR_IS_FUNC_PTR_TYPE,
+  HEX_IDA_EXPR_HAS_INDIRECT_CALL,
+  HEX_IDA_EXPR_IS_PURE,
+  HEX_IDA_EXPR_IS_PTR_NARROW_GUARD,
+  magicDivisorWasm,
+  matchMagicDivisionWasm,
+  classifyExprWasm,
+  writesAnywhereWasm,
+  replaceIdentsWasm,
+  dropRedundantParensWasm,
+  simplifyNegationsWasm,
+} from './ida-passes-wasm-bridge.js';
 import { promoteStackSlots, dropStackProtector } from './ida-frame.js';
 import { splitWebs } from './ida-webs.js';
 import { knownCallSignature } from './call-prototypes.js';
@@ -214,6 +227,8 @@ const WRITES_RE_CACHE = new Map();
 function writesAnywhere(code, name) {
   if (!code.includes(name)) return false;
   if (!code.includes('=') && !code.includes('++') && !code.includes('--') && !code.includes('&')) return false;
+  const wasmRes = writesAnywhereWasm(code, name);
+  if (wasmRes !== null) return wasmRes;
   let re = WRITES_RE_CACHE.get(name);
   if (!re) {
     if (WRITES_RE_CACHE.size > 512) WRITES_RE_CACHE.clear();
@@ -243,6 +258,8 @@ function countIdent(code, name) {
 }
 
 function replaceIdents(code, map) {
+  const wasmRes = replaceIdentsWasm(code, map);
+  if (wasmRes !== null) return wasmRes;
   return code.replace(IDENT_RE, (id, at) => {
     if (!map.has(id)) return id;
     // never rename a member name (`p->x0`, `s.x0`)
@@ -295,6 +312,8 @@ function isPostfixExpr(e) {
 /** Removes parentheses that only wrap a primary/postfix expression or another group. */
 function dropRedundantParens(code) {
   if (!code.includes('(')) return code;
+  const wasmRes = dropRedundantParensWasm(code);
+  if (wasmRes !== null) return wasmRes;
   let s = code;
   for (let guard = 0; guard < 32; guard++) {
     let changed = false;
@@ -498,11 +517,16 @@ function parseCompound(code) {
 
 /** True when `s` is a C function-pointer type such as `uint64 (*)(uint64)`. */
 function isFuncPtrType(s) {
+  const wasmRes = classifyExprWasm(s, HEX_IDA_EXPR_IS_FUNC_PTR_TYPE);
+  if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_IS_FUNC_PTR_TYPE) !== 0;
   return /^[A-Za-z_][\w\s*]*\(\s*\*+\s*\)\s*\([^()]*\)$/.test(String(s).trim());
 }
 
 /** True when `e` contains an indirect call such as `((T (*)(...))fn)(args)` or `tbl[i](args)`. */
 function hasIndirectCall(e) {
+  if (!e.includes('(')) return false;
+  const wasmRes = classifyExprWasm(e, HEX_IDA_EXPR_HAS_INDIRECT_CALL);
+  if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_HAS_INDIRECT_CALL) !== 0;
   for (let i = 0; i < e.length; i++) {
     if (e.charCodeAt(i) !== 40) continue; // '('
     let p = i - 1;
@@ -532,6 +556,8 @@ function hasIndirectCall(e) {
 
 /** RHS without calls, increments, nested assignment or volatile access. */
 function isPureExpr(e) {
+  const wasmRes = classifyExprWasm(e, HEX_IDA_EXPR_IS_PURE);
+  if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_IS_PURE) !== 0;
   if (/\+\+|--|\bvolatile\b/.test(e)) return false;
   if (/[^=!<>]=(?!=)/.test(e.replace(/[<>!=]=|==/g, '  '))) return false;
   if (hasIndirectCall(e)) return false;
@@ -869,6 +895,10 @@ function invertCompare(op) {
 /** `!(a >= b)` -> `a < b` for integer comparisons. */
 function simplifyNegations(code, isFloatName) {
   if (!code.includes('!(')) return code;
+  if (!identsOf(code).some(isFloatName)) {
+    const wasmRes = simplifyNegationsWasm(code, false);
+    if (wasmRes !== null) return wasmRes;
+  }
   let s = code;
   for (let guard = 0; guard < 8; guard++) {
     let changed = false;
@@ -1396,6 +1426,8 @@ const truncDiv = (a, b) => (a < 0n ? -((-a) / b) : a / b);
  * random inputs and the magic constant satisfies the error bound.
  */
 export function magicDivisor(M, S, kind) {
+  const wasmRes = magicDivisorWasm(M, S, kind);
+  if (wasmRes !== undefined) return wasmRes;
   if (S < 32n || S > 63n || M <= 1n) return null;
   const pow = 1n << S;
   const base = pow / M;
@@ -1418,6 +1450,8 @@ export function magicDivisor(M, S, kind) {
 
 /** `(int)X * M >> S + (X*M >> 63)` / `... - (X >> 31)` / unsigned `X * M >> S` -> `X / D`. */
 export function matchMagicDivision(expanded) {
+  const wasmRes = matchMagicDivisionWasm(expanded);
+  if (wasmRes !== undefined) return wasmRes;
   const flat = stripForDivision(expanded);
   const id = '([A-Za-z_][A-Za-z0-9_]*)';
   const lit = '(0[xX][0-9A-Fa-f]+|\\d+)';
@@ -3476,9 +3510,15 @@ function idaStyleCore(lines, options) {
         reads += readsHere;
         if (!readsHere) {
           if (!ownWrite) { ok = false; break; }
-          if (rhs != null && /(?:&global_|^\s*\(uintptr_t\)|^\s*\((?:_QWORD|uint64|void)\s*\*\))/.test(rhs)) {
-            ok = false;
-            break;
+          if (rhs != null) {
+            const g3Wasm = classifyExprWasm(rhs, HEX_IDA_EXPR_IS_PTR_NARROW_GUARD);
+            const g3Hit = g3Wasm !== null
+              ? (g3Wasm & HEX_IDA_EXPR_IS_PTR_NARROW_GUARD) !== 0
+              : /(?:&global_|^\s*\(uintptr_t\)|^\s*\((?:_QWORD|uint64|void)\s*\*\))/.test(rhs);
+            if (g3Hit) {
+              ok = false;
+              break;
+            }
           }
           continue;
         }

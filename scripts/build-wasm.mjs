@@ -438,11 +438,12 @@ function buildHexEngineUnified(tmpDir) {
     extraObjs.push(msvcObj);
   }
 
-  // Compile Phase 1 bridge migration TUs with -Os and section GC for minimal WASM footprint.
+  // Compile Phases 1-3 migration TUs with -Oz and section GC for minimal WASM footprint.
   for (const rel of [
     'cpp/src/analysis/bridge_phase1_wasm.cpp',
     'cpp/src/analysis/call_abi_table_wasm.cpp',
     'cpp/src/decompiler/clean_view_wasm.cpp',
+    'cpp/src/decompiler/ida_passes_wasm.cpp',
   ]) {
     const srcAbs = path.join(ROOT, rel);
     if (!fs.existsSync(srcAbs)) continue;
