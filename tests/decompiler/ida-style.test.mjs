@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-import { idaStyleLines, idaStyleText } from '../../js/decompiler/ida-style.js';
+import { idaStyleLines, idaStyleText, liftReexecutableLines, liftReexecutableText } from '../../js/decompiler/ida-style.js';
 import { formatCleanViewLines } from '../../js/decompiler/clean-view.js';
 
 const body = (text) => idaStyleText(text).code;
@@ -467,4 +467,84 @@ int start(uint64 a1)
   assert.match(out, /^\/\/ helper functions shown on their own pages: push$/m);
   assert.doesNotMatch(out, /^static/m);
   assert.match(out, /return \(int\)push\(a1\);/);
+});
+
+test('liftReexecutableText merges parameter copies, renames locals, and preserves standard C and prelude', () => {
+  const { code, applied } = liftReexecutableText(FIND);
+  assert.equal(applied, true);
+  // Compile prelude preserved verbatim
+  assert.match(code, /^#if defined\(__GNUC__\) && !defined\(__clang__\)$/m);
+  assert.match(code, /^#pragma GCC optimize\("no-strict-aliasing"\)$/m);
+  assert.match(code, /^#include <stdbool\.h>$/m);
+  assert.match(code, /^typedef __UINT64_TYPE__ uint64;$/m);
+  // Exact ABI signature preserved (no pointer retyping, no parameter narrowing)
+  assert.match(code, /^uint64 find\(uint64 a1, uint64 a2\)$/m);
+  // Parameter copies merged and locals renamed to v1..vN with standard C types
+  assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
+  assert.match(code, /^\s*uint32_t v1; \/\/ x8$/m);
+  // Standard C pointer casts and (uintptr_t) preserved; no IDA-only types
+  assert.match(code, /\*\(uint32_t \*\)\(uintptr_t\)a1/);
+  assert.match(code, /\*\(uint64 \*\)\(\(uintptr_t\)a1 \+ 8\)/);
+  assert.doesNotMatch(code, /_DWORD|_QWORD|__int64|unsigned __int8/);
+});
+
+test('liftReexecutableText preserves static helpers, inter-function prelude, (uintptr_t) casts, and avoids NEON intrinsics', () => {
+  const unit = `#include <stdlib.h>
+typedef __UINT64_TYPE__ uint64;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef unsigned __int128 uint128;
+static uint64 helper_add(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    x8 = *(uint32_t *)(uintptr_t)x0;
+    return (uint32_t)(x8 + 1);
+}
+#ifndef __HEX_UNUSED
+#define __HEX_UNUSED
+#endif
+static uint64 global_flag = 0ULL;
+uint64 main_fn(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    uint128 q0 = 0;
+    uint128 q1 = 0;
+    x8 = (uint64)(uintptr_t)malloc((size_t)x0);
+    { uint128 __vr = 0; for (int __k = 0; __k < 4; ++__k) { uint32_t __a = (uint32_t)(q0 >> (__k * 32)), __b = (uint32_t)(q1 >> (__k * 32)); __vr |= (uint128)(uint32_t)(__a + __b) << (__k * 32); } q0 = __vr; }
+    x0 = helper_add(x8) + (uint64)(uint32_t)q0 + global_flag;
+    return x0;
+}`;
+  const { code, applied } = liftReexecutableText(unit);
+  assert.equal(applied, true);
+  assert.match(code, /^static uint64 helper_add\(uint64 a1\)$/m);
+  assert.match(code, /^#ifndef __HEX_UNUSED$/m);
+  assert.match(code, /^static uint64 global_flag = 0ULL;$/m);
+  assert.match(code, /^uint64 main_fn\(uint64 a1\)$/m);
+  assert.match(code, /\(uint64\)\(uintptr_t\)malloc\(\(size_t\)a1\)/);
+  assert.doesNotMatch(code, /helper functions shown on their own pages/);
+  assert.doesNotMatch(code, /vaddq_u32|vaddvq_u32/);
+  assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
+});
+
+test('liftReexecutableLines preserves line object metadata (row, addr, kind, indent)', () => {
+  const lines = FIND.split('\n').map((text, i) => ({
+    kind: /^uint64 find/.test(text) ? 'sig' : /^#|typedef|\/\*/.test(text) ? 'decl' : /^\s*(if|do|\}|\{)/.test(text) ? 'ctrl' : 'stmt',
+    indent: Math.floor(/^ */.exec(text)[0].length / 4),
+    text: text.trim(),
+    row: i,
+    addr: 0x1000n + BigInt(i * 4),
+    _origIdx: i,
+  }));
+  const { lines: out, applied } = liftReexecutableLines(lines);
+  assert.equal(applied, true);
+  const sig = out.find((l) => l.text === 'uint64 find(uint64 a1, uint64 a2)');
+  assert.ok(sig, 'signature line survives with exact ABI');
+  assert.equal(sig.kind, 'sig');
+  const load = out.find((l) => l.text.includes('*(uint32_t *)(uintptr_t)a1'));
+  assert.ok(load, 'dereference line keeps standard C cast and uintptr_t');
+  assert.equal(load.kind, 'stmt');
+  assert.equal(typeof load.row, 'number');
+  assert.equal(typeof load.addr, 'bigint');
 });

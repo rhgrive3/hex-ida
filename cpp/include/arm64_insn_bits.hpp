@@ -84,6 +84,7 @@ inline uint32_t gp_write_reg_mask(uint32_t w) {
   }
   // LDP (integer load pair)
   if ((w & 0x3A000000u) == 0x28000000u) {
+    if (((w >> 30) & 3u) == 3u) return 0u;
     if (((w >> 22) & 1u) != 0u && ((w >> 26) & 1u) == 0u) {
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
@@ -418,6 +419,7 @@ inline InsnClass classify_insn(uint32_t w) {
     return ((opc & 1u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
   if ((w & 0x3A000000u) == 0x28000000u) {
+    if (((w >> 30) & 3u) == 3u) return InsnClass::OTHER;
     return ((w >> 22) & 1u) ? InsnClass::LOAD : InsnClass::STORE; // LDP / STP
   }
 
@@ -554,6 +556,7 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     const bool is_load = ((w >> 22) & 1u) != 0u;
     const bool is_fp = ((w >> 26) & 1u) != 0u;
     const uint32_t opc = (w >> 30) & 3u;
+    if (opc == 3u) return u;
     const bool is64 = (opc != 0u);
     if (rn < 31u) {
       u.gp_read |= (1u << rn);
