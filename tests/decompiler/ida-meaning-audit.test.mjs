@@ -684,8 +684,8 @@ test('W2-L1-2: escaped stack_buf + 0 written via pointer offset aliases sp + 8',
     return x8;
 }`;
   const out = run(src);
-  // x0 + 8 aliases sp + 8; partial stack promotion must NOT promote sp + 8 to a scalar.
-  assert.match(out, /stack_buf|__hex_stack_frame/);
+  // x0 + 8 aliases sp + 8; must either keep memory or resolve the alias to 123 (never return a1!).
+  assert.match(out, /stack_buf|__hex_stack_frame|return\s+123\s*;/);
   assert.match(out, /123/);
   assert.doesNotMatch(out, /return\s+a1\s*;/);
 });

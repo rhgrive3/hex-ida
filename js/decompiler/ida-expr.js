@@ -963,7 +963,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     const et = typeOf(e.e, env);
     if (targetType.k === 'ptr' && targetType.to === 'void' && t.k === 'ptr' && t.to === 'void' && et.k === 'ptr') return e.e;
     if (!isInt(targetType)) return e;
-    if (isInt(t) && sameType(t, targetType) && (isInt(et) || (et.k === 'unknown' && e.e.k === 'call'))) return e.e;
+    if (isInt(t) && sameType(t, targetType) && isInt(et) && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env)))) return e.e;
     if (isInt(t) && t.w === 32 && !t.s && targetType.w >= 32 && fits32(e.e, env)) return e.e;
     return e;
   };
@@ -1425,7 +1425,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       const lt = typeOf(e.l, env);
       const ct = parseType(e.r.type);
       const rt = typeOf(e.r.e, env);
-      if (isInt(lt) && isInt(ct) && isInt(rt) && lt.w === ct.w && (lt.w === 32 || (lt.w === 64 && rt.w === 64))) {
+      if (isInt(lt) && isInt(ct) && isInt(rt) && !(e.r.e.k === 'cast' && !isInt(typeOf(e.r.e.e, env))) && lt.w === ct.w && (lt.w === 32 || (lt.w === 64 && rt.w === 64))) {
         e = { ...e, r: e.r.e };
       }
     }
@@ -1433,7 +1433,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (st.kind === 'return' && e.k === 'cast' && retType && isInt(retType)) {
       const ct = parseType(e.type);
       const rt = typeOf(e.e, env);
-      if (isInt(ct) && isInt(rt) && retType.w === ct.w && (retType.w === 32 || (retType.w === 64 && rt.w === 64))) {
+      if (isInt(ct) && isInt(rt) && !(e.e.k === 'cast' && !isInt(typeOf(e.e.e, env))) && retType.w === ct.w && (retType.w === 32 || (retType.w === 64 && rt.w === 64))) {
         e = e.e;
       }
     }

@@ -904,7 +904,14 @@ function simplifyExpr(code, ctx) {
       let m;
       let hit = false;
       while ((m = pair.exec(s)) !== null) {
-        if (INT_TYPES.get(m[1]).w <= INT_TYPES.get(m[2]).w) {
+        const t1 = INT_TYPES.get(m[1]), t2 = INT_TYPES.get(m[2]);
+        if (t1.w <= t2.w) {
+          if (!t1.s && t2.s) {
+            const after = s.slice(m.index + m[0].length).trimStart();
+            const idM = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(after);
+            if ((idM && (ctx.isFloatName(idM[1]) || /^(?:floor|ceil|round|trunc|rint|nearbyint|fabs|sqrt|cbrt|sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|exp|exp2|log|log2|log10|pow|fmod|remainder|fma|fmin|fmax|atof|strtod|strtof)[fl]?$/.test(idM[1])))
+                || /^\(?\s*(?:float|double)/.test(after) || /^-?\d+\.\d+/.test(after)) continue;
+          }
           s = s.slice(0, m.index) + `(${m[1]})` + s.slice(m.index + m[0].length);
           hit = true;
           break;

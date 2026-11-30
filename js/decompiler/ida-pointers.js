@@ -1539,6 +1539,36 @@ export function rewritePointers(recs, options = {}) {
     }
   }
 
+  // Pairwise pointer-addition and array-subscript collision guard:
+  // C forbids `ptr + ptr` and `arr[ptr]`. If two pointer variables appear in `A + B`
+  // or a candidate appears inside `[...]`, demote the non-param (or second) candidate.
+  if (promoted.size > 0) {
+    const allPtrNames = new Set([...promoted.keys(), ...existingPtrs.keys()]);
+    const joinedBody = bodyIndices.map((idx) => outRecs[idx].code).join('\n');
+    for (const name of [...promoted.keys()]) {
+      if (!promoted.has(name)) continue;
+      const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\[[^\\]]*\\b${esc}\\b[^\\]]*\\]`).test(joinedBody)) {
+        promoted.delete(name);
+        continue;
+      }
+      for (const other of allPtrNames) {
+        if (other === name) continue;
+        if (!promoted.has(other) && !existingPtrs.has(other)) continue;
+        const oEsc = other.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`\\b${esc}\\s*\\+\\s*${oEsc}\\b|\\b${oEsc}\\s*\\+\\s*${esc}\\b`).test(joinedBody)) {
+          const nIsParam = candidates.get(name)?.isParam;
+          const oIsParam = existingPtrs.has(other) || candidates.get(other)?.isParam;
+          if (!nIsParam || oIsParam) {
+            promoted.delete(name);
+            break;
+          } else {
+            promoted.delete(other);
+          }
+        }
+      }
+    }
+  }
   // Rewrite body records for all promoted variables
   if (promoted.size > 0) {
     const promotedStepRe = new Map();
@@ -1734,6 +1764,13 @@ export function rewritePointers(recs, options = {}) {
         ).test(bodyText)) return true;
         // Narrowing/integer cast like `(int)v`, `(unsigned int)v`, `(_DWORD)v`
         if (new RegExp(`\\(\\s*(?:(?:unsigned|signed)\\s+)?(?:int|short|char|_DWORD|_WORD|_BYTE|__int32|__int16|__int8|uint32_t|int32_t)\\s*\\)\\s*${vEsc}\\b`).test(bodyText)) return true;
+        // Used as an array subscript (`arr[v]`) or added to another pointer variable (`ptr + v` / `v + ptr`)
+        if (new RegExp(`\\[[^\\]]*\\b${vEsc}\\b[^\\]]*\\]`).test(bodyText)) return true;
+        for (const pn of allPtrs.keys()) {
+          const pEsc = pn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (pEsc === vEsc) continue;
+          if (new RegExp(`\\b${vEsc}\\s*\\+\\s*${pEsc}\\b|\\b${pEsc}\\s*\\+\\s*${vEsc}\\b`).test(bodyText)) return true;
+        }
         return false;
       };
       const allBodySpans = [];
