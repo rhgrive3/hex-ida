@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { idaStyleText } from '../../js/decompiler/ida-style.js';
+import { idaStyleText, liftReexecutableLines, liftReexecutableText } from '../../js/decompiler/ida-style.js';
 import { splitWebs } from '../../js/decompiler/ida-webs.js';
+import { polishLayout } from '../../js/decompiler/ida-layout.js';
 
 const run = (text, options = {}) => idaStyleText(text, options).code;
 
@@ -1280,4 +1281,437 @@ test('W3-G8: parameter copy coalescing preserves copy when parameter is modified
   // Eliminating `x8 = a1` would return the decremented a1 (0) instead of the original parameter value!
   assert.doesNotMatch(out, /return\s+a1\s*;/);
   assert.match(out, /return\s+v\d+\s*;/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 14. Wave 4 — Wave 3 Bug-Class Adversarial Regressions
+ *     (ida-structure.js, ida-style.js, ida-webs.js)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W4-S1: while(1) head if-return with nested break is not hoisted outside loop (he-094-O1)', () => {
+  const src = `int w4_head_nested_break(int a1, int a2)
+{
+    int x8 = 0;
+    while (1) {
+        if (a1 <= 0) {
+            if (a2 > 0) {
+                x8 = x8 + 1;
+                break;
+            }
+            return x8;
+        }
+        x8 = x8 + a1;
+        a1 = a1 - 1;
+    }
+    return x8 + 10;
+}`;
+  const out = run(src);
+  // Hoisting the head if-return block after the loop leaves `break;` outside any loop!
+  assert.match(out, /\bwhile\s*\(\s*1\s*\)/);
+  assert.match(out, /\bbreak\s*;/);
+  const whilePos = out.indexOf('while');
+  const breakPos = out.indexOf('break;');
+  const lastReturnPos = out.lastIndexOf('return');
+  assert.ok(whilePos >= 0 && breakPos > whilePos && breakPos < lastReturnPos,
+    'break; must remain inside the while(1) loop body');
+});
+
+test('W4-S2: while(1) head if-return with nested continue is not hoisted outside loop (he-032-O3)', () => {
+  const src = `int w4_head_nested_continue(int a1, int a2)
+{
+    int x8 = 0;
+    while (1) {
+        if (a1 <= 0) {
+            if (a2 > 0) {
+                a1 = a2;
+                a2 = 0;
+                continue;
+            }
+            return x8;
+        }
+        x8 = x8 + a1;
+        a1 = a1 - 1;
+    }
+}`;
+  const out = run(src);
+  // Hoisting the head if-return block after the loop leaves `continue;` outside any loop!
+  assert.match(out, /\bwhile\s*\(\s*1\s*\)/);
+  assert.match(out, /\bcontinue\s*;/);
+  const whilePos = out.indexOf('while');
+  const contPos = out.indexOf('continue;');
+  assert.ok(whilePos >= 0 && contPos > whilePos, 'continue; must remain inside while(1)');
+});
+
+test('W4-S3: while(1) head if-return with direct break or continue is not hoisted', () => {
+  const src = `int w4_head_direct_jump(int a1, int a2)
+{
+    int x8 = 0;
+    while (1) {
+        if (a1 == 0) {
+            if (a2 == 0)
+                continue;
+            x8 = x8 + 1;
+            return x8;
+        }
+        x8 = x8 + a1;
+        a1 = a1 - 1;
+    }
+}`;
+  const out = run(src);
+  assert.match(out, /\bwhile\s*\(\s*1\s*\)/);
+  assert.match(out, /\bcontinue\s*;/);
+});
+
+test('W4-S4: while(1) tail if-return with nested break or continue is not hoisted (he-116-O2)', () => {
+  const srcBreak = `int w4_tail_nested_break(int a1, int a2)
+{
+    int x8 = 0;
+    while (1) {
+        x8 = x8 + a1;
+        a1 = a1 - 1;
+        if (a1 <= 0) {
+            if (a2 != 0) {
+                x8 = x8 + 5;
+                break;
+            }
+            return x8;
+        }
+    }
+    return x8 + 100;
+}`;
+  const outBreak = run(srcBreak);
+  assert.match(outBreak, /\bwhile\s*\(\s*1\s*\)/);
+  assert.doesNotMatch(outBreak, /\bdo\b/);
+  assert.match(outBreak, /\bbreak\s*;/);
+
+  const srcCont = `int w4_tail_nested_continue(int a1, int a2)
+{
+    int x8 = 0;
+    while (1) {
+        x8 = x8 + a1;
+        a1 = a1 - 1;
+        if (a1 <= 0) {
+            if (a2 > 0) {
+                a1 = a2;
+                a2 = 0;
+                continue;
+            }
+            return x8;
+        }
+    }
+}`;
+  const outCont = run(srcCont);
+  assert.match(outCont, /\bwhile\s*\(\s*1\s*\)/);
+  assert.doesNotMatch(outCont, /\bdo\b/);
+  assert.match(outCont, /\bcontinue\s*;/);
+});
+
+test('W4-S5: state-machine while(1) head/tail if-return containing break or continue stays inside loop', () => {
+  const src = `int w4_sm_if_return_with_continue(int a1, int a2)
+{
+    unsigned int __hex_state = 0u;
+    int x8 = 0;
+    while (__hex_state != 0xFFFFFFFFu) {
+        switch (__hex_state) {
+        case 0u:
+            if (a1 <= 0) {
+                if (a2 > 0) {
+                    a1 = a2;
+                    a2 = 0;
+                    __hex_state = 0u;
+                    break;
+                }
+                return x8;
+            }
+            x8 = x8 + a1;
+            a1 = a1 - 1;
+            __hex_state = 0u;
+            break;
+        default:
+            __hex_state = 0xFFFFFFFFu;
+            break;
+        }
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // Every `continue;` or `break;` emitted must stay enclosed within a loop.
+  assert.match(out, /\bwhile\s*\(/);
+  if (/\bcontinue\s*;/.test(out)) {
+    const loopPos = out.search(/\b(?:while|for|do)\b/);
+    const contPos = out.indexOf('continue;');
+    assert.ok(loopPos >= 0 && contPos > loopPos, 'continue; must remain inside loop');
+  }
+});
+
+test('W4-T1: post-tidyExpressions forward sub preserves signed int conversion from *(_DWORD *) (he-070/120/122-O0)', () => {
+  const src = `int w4_signed_from_dword_deref(uint64 a1, int a2)
+{
+    int x8 = 0;
+    int x9 = *(uint32_t *)(a1 + 4 * (uint64)a2);
+    if (x9 < 0) {
+        x8 = -x9;
+    } else {
+        x8 = x9;
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // Substituting unsigned `*(_DWORD *)(...)` or `a1[a2]` directly into `if (... < 0)`
+  // turns the signed comparison into an always-false unsigned comparison!
+  assert.doesNotMatch(out, /if\s*\(\s*\*\s*\(\s*_DWORD\s*\*\s*\)[^)]*<\s*0/);
+  assert.doesNotMatch(out, /if\s*\(\s*a1\s*\[[^\]]+\]\s*<\s*0/);
+  assert.match(out, /<\s*0/);
+});
+
+test('W4-T2: post-tidyExpressions forward sub preserves signed int conversion from unsigned a1[i] (he-070/120/122-O0)', () => {
+  const src = `int w4_signed_from_u32_index(unsigned int *a1, int a2)
+{
+    int x8 = a1[a2];
+    if (x8 < 0) {
+        return x8 / 2;
+    }
+    return x8 + 1;
+}`;
+  const out = run(src);
+  // `a1[a2]` has type `unsigned int`; direct substitution into `a1[a2] < 0` or `a1[a2] / 2`
+  // silently changes signed < 0 and signed division into unsigned operations.
+  assert.doesNotMatch(out, /if\s*\(\s*a1\[a2\]\s*<\s*0\s*\)/);
+  assert.doesNotMatch(out, /return\s+a1\[a2\]\s*\/\s*2\s*;/);
+});
+
+test('W4-T3: post-tidyExpressions forward sub preserves signed int conversion from unsigned u1 - u2 (he-108/149-O0)', () => {
+  const src = `int w4_signed_from_unsigned_sub(unsigned int a1, unsigned int a2)
+{
+    int x8 = a1 - a2;
+    if (x8 < 0) {
+        return -x8;
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // In C, `a1 - a2` has type `unsigned int`, so `(a1 - a2) < 0` is ALWAYS false!
+  assert.doesNotMatch(out, /if\s*\(\s*\(?\s*a1\s*-\s*a2\s*\)?\s*<\s*0\s*\)/);
+  assert.doesNotMatch(out, /\(?\s*a1\s*-\s*a2\s*\)?\s*<\s*0\s*\?/);
+});
+
+test('W4-T4: post-tidyExpressions forward sub preserves 32-bit truncation of 0xAAAAAAABULL * x (he-033/142-O2)', () => {
+  const src = `int w4_mul_u64_trunc_u32(unsigned int a1)
+{
+    unsigned int x8 = 0xAAAAAAABULL * a1;
+    if (x8 <= 0x55555555u) {
+        return 1;
+    }
+    return 0;
+}`;
+  const out = run(src);
+  // Substituting `0xAAAAAAABULL * a1` directly into `<= 0x55555555u` keeps the product 64-bit
+  // and skips the modulo-2^32 truncation required by the multiplicative-inverse divisibility test!
+  assert.doesNotMatch(out, /0xAAAAAAABULL\s*\*\s*a1\s*<=\s*0x55555555/);
+  assert.match(out, /unsigned int\s+v\d+\s*=\s*0xAAAAAAABULL\s*\*\s*a1\s*;|\(unsigned int\)\s*\(\s*0xAAAAAAABULL\s*\*\s*a1\s*\)/);
+});
+
+test('W4-T5: do-while self-update a1 = a1 / 10 is never folded into while condition (loop_dowhile bug)', () => {
+  const src = `int w4_dowhile_param_self_update(int a1)
+{
+    int x8 = 0;
+    do {
+        x8 = x8 + (a1 % 10);
+        a1 = a1 / 10;
+    } while (a1 != 0);
+    return x8;
+}`;
+  const out = run(src);
+  // Folding `a1 = a1 / 10;` into `while (a1 / 10 != 0);` deletes the update and causes an infinite loop!
+  assert.doesNotMatch(out, /while\s*\(\s*a1\s*\/\s*10\s*!=\s*0\s*\)/);
+  assert.match(out, /a1\s*(?:\/=\s*10|=\s*a1\s*\/\s*10)\s*;/);
+});
+
+test('W4-T6: do-while local self-update x8 = x8 >> 1 is never folded into while condition', () => {
+  const src = `unsigned int w4_dowhile_local_self_update(unsigned int a1)
+{
+    unsigned int x8 = a1;
+    unsigned int x9 = 0;
+    do {
+        x9 = x9 + (x8 & 1);
+        x8 = x8 >> 1;
+    } while (x8 != 0);
+    return x9;
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /while\s*\(\s*\w+\s*>>\s*1\s*!=\s*0\s*\)/);
+  assert.match(out, /(?:a1|v\d+|x8)\s*(?:>>=\s*1|=\s*(?:a1|v\d+|x8)\s*>>\s*1)\s*;/);
+});
+
+test('W4-W1: splitWebs chained (uint32_t) zero-extension from 64-bit param keeps truncation (heap_calloc bug)', () => {
+  const recs = [
+    { indent: 1, code: 'uint64 x19 = 0;', kind: 'decl', blank: false, removed: false },
+    { indent: 1, code: 'uint64 x8 = 0;', kind: 'decl', blank: false, removed: false },
+    { indent: 1, code: 'uint64 x10 = 0;', kind: 'decl', blank: false, removed: false },
+    { indent: 1, code: 'x19 = (uint32_t)x0;', kind: 'stmt', blank: false, removed: false },
+    { indent: 1, code: 'x8 = (uint32_t)x19;', kind: 'stmt', blank: false, removed: false },
+    { indent: 1, code: 'x10 = x8 - 1;', kind: 'stmt', blank: false, removed: false },
+    { indent: 1, code: 'return x10;', kind: 'stmt', blank: false, removed: false },
+  ];
+  splitWebs(recs, {
+    candidates: new Set(['x19', 'x8', 'x10']),
+    bodyIndent: 1,
+    nameTaken: () => false,
+  });
+  const live = recs.filter((r) => !r.removed).map((r) => r.code).join('\n');
+  // At least one (uint32_t) zero-extension from 64-bit x0 MUST survive before subtracting 1;
+  // dropping both leaks the upper 32 bits of x0 into `x10 = x0 - 1;`!
+  assert.match(live, /\(uint32_t\)\s*x0/);
+  assert.doesNotMatch(live, /x10\s*=\s*x0\s*-\s*1\s*;/);
+});
+
+test('W4-W2: end-to-end chained (uint32_t) zero-extension from uint64 param preserves low-32 truncation (heap_calloc)', () => {
+  const src = `uint64 w4_heap_calloc_zext(uint64 a1)
+{
+    uint64 x19 = (uint32_t)a1;
+    uint64 x8 = (uint32_t)x19;
+    uint64 x10 = x8 - 1;
+    uint64 hi = a1 >> 32;
+    return calloc_helper(x10, hi);
+}`;
+  const out = run(src);
+  // a1 stays 64-bit because of `a1 >> 32`; `x10` must NOT become `a1 - 1` (leaking upper 32 bits).
+  assert.doesNotMatch(out, /calloc_helper\(\s*a1\s*-\s*1\s*,/);
+  assert.doesNotMatch(out, /=\s*a1\s*-\s*1\s*;/);
+  assert.match(out, /unsigned int|\(uint32_t\)/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 15. Wave 4 — Re-executable Lifter & Wave 4 Safety Checks
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W4-R1: liftReexecutableText preserves compile prelude, static helpers, ABI signatures, and (uintptr_t) casts', () => {
+  const src = `#include <stdint.h>
+typedef unsigned long long uint64;
+static uint32_t helper_load(uint64 a1)
+{
+    return *(uint32_t *)((uintptr_t)(a1) + 4);
+}
+uint64 target_abi(uint64 a1, uint64 a2)
+{
+    uint32_t x8 = helper_load(a1);
+    return (uint64)x8 + *(uint32_t *)((uintptr_t)(a2) + 8);
+}`;
+  const { code, applied } = liftReexecutableText(src);
+  assert.equal(applied, true);
+  assert.match(code, /#include <stdint\.h>/);
+  assert.match(code, /typedef unsigned long long uint64;/);
+  assert.match(code, /static uint32_t helper_load\(uint64 a1\)/);
+  assert.match(code, /uint64 target_abi\(uint64 a1, uint64 a2\)/);
+  assert.match(code, /\(uintptr_t\)\s*\(?a1\)?\s*\+\s*4/);
+  assert.match(code, /\(uintptr_t\)\s*\(?a2\)?\s*\+\s*8/);
+  assert.doesNotMatch(code, /_DWORD\s*\*\s*a[12]/);
+});
+
+test('W4-R2: liftReexecutableLines preserves line metadata (kind, row, addr) and (uintptr_t) casts', () => {
+  const lineObjs = [
+    { kind: 'sig', indent: 0, text: 'uint64 meta_abi(uint64 a1)', row: 1, addr: 0x1000, note: null },
+    { kind: 'brace', indent: 0, text: '{', row: 2, addr: null, note: null },
+    { kind: 'decl', indent: 1, text: '    uint32_t x8 = 0;', row: 3, addr: 0x1004, note: null },
+    { kind: 'stmt', indent: 1, text: '    x8 = *(uint32_t *)((uintptr_t)(a1) + 4);', row: 4, addr: 0x1008, note: null },
+    { kind: 'stmt', indent: 1, text: '    return (uint64)x8 + 1;', row: 5, addr: 0x100c, note: null },
+    { kind: 'brace', indent: 0, text: '}', row: 6, addr: null, note: null },
+  ];
+  const { lines, applied } = liftReexecutableLines(lineObjs);
+  assert.equal(applied, true);
+  assert.ok(lines.every((l) => l && typeof l === 'object'), 'expected line objects to stay objects');
+  const sigLine = lines.find((l) => l.kind === 'sig');
+  assert.ok(sigLine, 'expected signature line with kind === "sig"');
+  assert.equal(sigLine.text, 'uint64 meta_abi(uint64 a1)');
+  assert.equal(sigLine.row, 1);
+  assert.equal(sigLine.addr, 0x1000);
+  const retLine = lines.find((l) => /\breturn\b/.test(l.text));
+  assert.ok(retLine, 'expected return statement line');
+  assert.equal(retLine.kind, 'stmt');
+  assert.equal(retLine.row, 5);
+  assert.equal(retLine.addr, 0x100c);
+  assert.match(retLine.text, /\(uintptr_t\)/);
+});
+
+test('W4-G1: (void) cast stripping preserves memory-deref traps while stripping pure (void)0;', () => {
+  const src = `int w4_void_deref_traps(uint32_t *a1, struct node *a2)
+{
+    (void)0;
+    (void)(*(uint32_t *)a1);
+    (void)(a1[0]);
+    (void)(a2->val);
+    return 1;
+}`;
+  const out = run(src);
+  // Pure `(void)0;` is stripped, while all memory-deref traps (*a1, a1[0], a2->val) MUST survive.
+  assert.doesNotMatch(out, /\(void\)\s*0\s*;/);
+  assert.match(out, /\(void\)\s*\(?\s*\*a1\s*\)?\s*;/);
+  assert.match(out, /\(void\)\s*\(?\s*a1\[0\]\s*\)?\s*;/);
+  assert.match(out, /\(void\)\s*\(?\s*a2->val\s*\)?\s*;/);
+});
+
+test('W4-G2: pointer promotion never creates ptr + ptr when dereferenced param is added to a pointer', () => {
+  const src = `uint64 w4_no_ptr_plus_ptr(uint32_t *a1, uint64 a2)
+{
+    uint32_t x8 = *(uint32_t *)a2;
+    uint32_t *p = a1 + a2;
+    return *p + x8;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w4_no_ptr_plus_ptr\s*\(/.test(l)) ?? '';
+  // C forbids `ptr + ptr`; because a1 is a pointer in `a1 + a2`, a2 MUST stay an integer.
+  assert.doesNotMatch(sig, /\*\s*a2\b/);
+  assert.match(out, /a1\s*\+\s*a2/);
+});
+
+test('W4-G3: pointer promotion never creates arr[ptr] when a dereferenced param is used as subscript', () => {
+  const src = `uint32_t w4_no_arr_of_ptr(uint64 a1, uint64 a2)
+{
+    uint32_t x8 = *(uint32_t *)a2;
+    uint32_t x9 = *(uint32_t *)(a1 + 4 * a2);
+    return x8 + x9;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w4_no_arr_of_ptr\s*\(/.test(l)) ?? '';
+  // a2 is used as an index scaling factor (`a1 + 4 * a2` -> `a1[a2]`); a2 must NEVER become a pointer.
+  assert.doesNotMatch(sig, /\*\s*a2\b/);
+});
+
+test('W4-G4: polishLayout grouped zero-init pointer declarations repeat * on every declarator', () => {
+  const recs = [
+    { indent: 0, code: 'int w4_grouped_ptrs(int a1)', cmt: '', lits: [], kind: 'sig', blank: false },
+    { indent: 0, code: '{', cmt: '', lits: [], kind: 'brace', blank: false },
+    { indent: 1, code: 'int *p1 = 0;', cmt: '', lits: [], kind: 'decl', blank: false },
+    { indent: 1, code: 'int *p2 = 0;', cmt: '', lits: [], kind: 'decl', blank: false },
+    { indent: 1, code: 'int *p3 = 0;', cmt: '', lits: [], kind: 'decl', blank: false },
+    { indent: 1, code: 'char **q1 = 0;', cmt: '', lits: [], kind: 'decl', blank: false },
+    { indent: 1, code: 'char **q2 = 0;', cmt: '', lits: [], kind: 'decl', blank: false },
+    { indent: 1, code: 'if (a1) { p1 = mk_p(); p2 = mk_p(); p3 = mk_p(); q1 = mk_q(); q2 = mk_q(); }', cmt: '', lits: [], kind: 'stmt', blank: false },
+    { indent: 1, code: 'return (p1 == p2) + (p2 == p3) + (q1 == q2);', cmt: '', lits: [], kind: 'stmt', blank: false },
+    { indent: 0, code: '}', cmt: '', lits: [], kind: 'brace', blank: false },
+  ];
+  const outRecs = polishLayout(recs, { bodyIndent: 1, groupInitDecls: true });
+  const text = outRecs.map((r) => r.code).join('\n');
+  assert.match(text, /int \*p1 = 0, \*p2 = 0, \*p3 = 0;/);
+  assert.match(text, /char \*\*q1 = 0, \*\*q2 = 0;/);
+  assert.doesNotMatch(text, /int \*p1 = 0,\s*p2\b/);
+  assert.doesNotMatch(text, /char \*\*q1 = 0,\s*q2\b/);
+});
+
+test('W4-G5: idaStyleText grouped zero-init pointer declarations repeat * on every declarator', () => {
+  const src = `int w4_style_grouped_ptrs(int a1)
+{
+    int *p1 = 0;
+    int *p2 = 0;
+    if (a1 != 0) {
+        p1 = mk_p();
+        p2 = mk_p();
+    }
+    return (p1 != 0) + (p2 != 0);
+}`;
+  const out = run(src, { groupInitDecls: true });
+  // Whether grouped or separate, every pointer declarator MUST carry `*` (never `int *v1 = 0, v2 = 0;`).
+  assert.doesNotMatch(out, /\*\s*(?:p1|v\d+)\s*=\s*0\s*,\s*(?!\*)(?:p2|v\d+)\b/);
+  assert.match(out, /\*\s*(?:p1|v\d+)\s*=\s*0/);
+  assert.match(out, /\*\s*(?:p2|v\d+)\s*=\s*0/);
 });
