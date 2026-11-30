@@ -225,8 +225,24 @@ export async function buildLibcHexSigIndex(workDir, archives = DEFAULT_ARCHIVE_P
     { libId: 1, libName: 'glibc-aarch64-libm.a' },
   ];
 
-  for (let aIdx = 0; aIdx < archives.length; aIdx++) {
-    const arPath = archives[aIdx];
+  const expandedArchives = [];
+  for (const arPath of archives) {
+    try {
+      await access(arPath);
+      const head = (await readFile(arPath)).subarray(0, 256).toString('utf8');
+      if (head.startsWith('!<arch>')) {
+        expandedArchives.push(arPath);
+      } else {
+        const matches = head.match(/\/[^\s)]+\.a/g) || [];
+        for (const m of matches) expandedArchives.push(m);
+      }
+    } catch {
+      // ignore missing archive
+    }
+  }
+
+  for (let aIdx = 0; aIdx < expandedArchives.length; aIdx++) {
+    const arPath = expandedArchives[aIdx];
     try {
       await access(arPath);
     } catch {
@@ -234,7 +250,11 @@ export async function buildLibcHexSigIndex(workDir, archives = DEFAULT_ARCHIVE_P
     }
     const subDir = path.join(extractDir, `ar_${aIdx}`);
     await mkdir(subDir, { recursive: true });
-    await execFileAsync('aarch64-linux-gnu-ar', ['x', arPath], { cwd: subDir });
+    try {
+      await execFileAsync('aarch64-linux-gnu-ar', ['x', arPath], { cwd: subDir });
+    } catch {
+      continue;
+    }
     const files = (await readdir(subDir)).filter((f) => f.endsWith('.o')).sort();
     for (const f of files) {
       const buf = await readFile(path.join(subDir, f));
