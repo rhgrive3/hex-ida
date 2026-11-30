@@ -1005,3 +1005,30 @@ test('postprocessWasmGeneralC resolves getc, __uflow, and unlink with exact 1-ar
   const checked = clangSyntax(out.text, ['-Werror=int-conversion']);
   assert.equal(checked.ok, true, errorTail(checked.stderr));
 });
+
+test('munmap/mmap/mprotect register <sys/mman.h> without conflicting uint64 externs', () => {
+  assert.equal(WASM_GENERAL_LIBC_SPECS.munmap?.hdr, '<sys/mman.h>');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.mmap?.hdr, '<sys/mman.h>');
+  assert.equal(WASM_GENERAL_LIBC_SPECS.mprotect?.hdr, '<sys/mman.h>');
+
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_740 (__HEX_ANY_ARGS);',
+    'int mmapClose(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    x0 = sub_740(/* arguments unknown */);',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x1000n,
+    symbolFor: (addr) => (addr === 0x740n ? 'munmap@plt' : null),
+  });
+  assert.match(out.text, /^#include <sys\/mman\.h>$/m);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+munmap\b/);
+  assert.match(out.text, /munmap\(\(void \*\)\(uintptr_t\)x0, \(size_t\)x1\);/);
+  const checked = clangSyntax(out.text, ['-Werror=int-conversion']);
+  assert.equal(checked.ok, true, errorTail(checked.stderr));
+});
