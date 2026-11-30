@@ -50,8 +50,8 @@ jobs:
         with: { name: fx-linux, path: fx/linux, retention-days: 7 }
 
   fixtures-apple:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: macos-15
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Build iOS arm64 / arm64e ObjC and Swift fixtures
@@ -75,7 +75,41 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: fx-apple, path: fx/apple, retention-days: 7 }
 
-  measure:
+  measure-linux:
+    needs: [fixtures-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        lane: [names-glibc-static, names-codefuse-stripped, scale-zstd, scale-arrow, scale-llvmlite, ui-zstd]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: fx-linux, path: fx/linux }
+      - name: Tools
+        run: sudo apt-get install -y -qq llvm time > /dev/null
+      - name: Playwright (UI lanes only)
+        if: startsWith(matrix.lane, 'ui-')
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium
+      - name: Run lane
+        env:
+          FX: fx
+          OUT: out/${{ matrix.lane }}
+        run: bash tools/measure-arm64/run-lane.sh ${{ matrix.lane }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: res-${{ matrix.lane }}
+          path: out
+          retention-days: 7
+
+  measure-apple:
     needs: [fixtures-linux, fixtures-apple]
     runs-on: ubuntu-latest
     timeout-minutes: 110
@@ -83,7 +117,7 @@ jobs:
       fail-fast: false
       max-parallel: 10
       matrix:
-        lane: [names-glibc-static, names-codefuse-stripped, names-objc, names-arm64e-swift, scale-zstd, scale-arrow, scale-llvmlite, scale-swift-frontend, ui-zstd, ui-objc]
+        lane: [names-objc, names-arm64e-swift, scale-swift-frontend, ui-objc]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
