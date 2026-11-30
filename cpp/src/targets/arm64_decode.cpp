@@ -318,6 +318,29 @@ struct StrBuf {
     push(p);
     append_u64_dec(r);
   }
+
+  // Exact integer formatting of ARM64 VFPExpandImm(imm8) for all 256 encodings.
+  // Value = (-1)^sign * (16 + frac4) * 2^(e - 4) = (-1)^sign * ((16 + frac4) << (e + 3)) / 128,
+  // where e in [-3, 4], so 10^7 / 128 = 78125 gives exact 7-decimal-place expansion.
+  void append_fmov_imm8(uint32_t imm8) {
+    if (((imm8 >> 7) & 1U) != 0U) push('-');
+    const uint32_t b6 = (imm8 >> 6) & 1U;
+    const uint32_t b54 = (imm8 >> 4) & 3U;
+    const uint32_t frac4 = imm8 & 0xfU;
+    const uint32_t shift = (b6 == 0U) ? (4U + b54) : b54;  // e + 3 in [0, 7]
+    const uint64_t num = static_cast<uint64_t>(16U + frac4) << shift;
+    append_u64_dec(num >> 7);
+    push('.');
+    uint64_t frac = (num & 127ULL) * 78125ULL;
+    char digits[7];
+    for (int i = 6; i >= 0; --i) {
+      digits[i] = static_cast<char>('0' + (frac % 10ULL));
+      frac /= 10ULL;
+    }
+    int last = 6;
+    while (last > 0 && digits[last] == '0') --last;
+    for (int i = 0; i <= last; ++i) push(digits[i]);
+  }
 };
 
 constexpr const char* kCondNames[16] = {
@@ -685,6 +708,20 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
       }
       ops.append(", ");
       format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
+      return;
+    }
+  }
+
+  // FMOV (scalar, immediate): 000 11110 ftype(2) 1 imm8(8) 100 00000 Rd(5)
+  if (masked(w, 0xff201fe0U) == 0x1e201000U) {
+    const uint32_t ftype = (w >> 22) & 3U;
+    if (ftype == 0U || ftype == 1U || ftype == 3U) {
+      const uint32_t imm8 = (w >> 13) & 0xffU;
+      const uint8_t size_bytes = (ftype == 0U) ? 4U : ((ftype == 1U) ? 8U : 2U);
+      mn.append("fmov");
+      ops.append_fp_reg(reg_rd(w), size_bytes);
+      ops.append(", #");
+      ops.append_fmov_imm8(imm8);
       return;
     }
   }
