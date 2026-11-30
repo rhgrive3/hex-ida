@@ -7,6 +7,10 @@ on:
       - '.github/workflows/arm64-non-decompile-measure.yml'
       - 'tools/measure-arm64/**'
   workflow_dispatch:
+    inputs:
+      apple_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,6 +81,7 @@ jobs:
 
   measure-linux:
     needs: [fixtures-linux]
+    if: ${{ !inputs.apple_only && !contains(github.event.head_commit.message, '[apple-only]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 110
     strategy:

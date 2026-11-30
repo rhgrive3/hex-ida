@@ -10,7 +10,7 @@ class Dog: Animal { override func speak() -> String { "woof \(name)" } }
 class Cat: Animal { override func speak() -> String { "meow \(name)" } }
 struct Stack<T> { var items: [T] = []; mutating func push(_ x: T) { items.append(x) }; mutating func pop() -> T? { items.popLast() } }
 func totalArea(_ shapes: [Shape]) -> Double { shapes.reduce(0) { $0 + $1.area() } }
-func parse(_ s: String) -> [Int] { s.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) } }
+func parse(_ s: String) -> [Int] { s.split(separator: ",").compactMap { Int(String($0.filter { $0 != " " })) } }
 @inline(never) func fib(_ n: Int) -> Int { n < 2 ? n : fib(n - 1) + fib(n - 2) }
 let acc = Accumulator()
 for v in parse(CommandLine.arguments.dropFirst().joined(separator: ",")) { acc.apply(.add(v)) }
