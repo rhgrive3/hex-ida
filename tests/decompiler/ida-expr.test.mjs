@@ -242,3 +242,103 @@ test('never rewrites truncating literal cast to suffix and bails cleanly on unpa
   assert.equal(out.stmts[0], 'v1 = (unsigned int)0x80000000800000ULL;');
   assert.equal(out.stmts[1], '((void (*)(unsigned __int64))x)(v1);');
 });
+
+test('infers signed int and __int64 locals when used as signed with no unsigned-dependent ops', () => {
+  const out = runTidy({
+    params: [['n', 'int'], ['depth', 'int'], ['lim', '__int64']],
+    decls: [
+      'unsigned __int64 v1 = n;',
+      'unsigned int v2 = depth;',
+      'unsigned __int64 v3;',
+    ],
+    stmts: [
+      'if ((int)v2 < 1) {',
+      'return v1;',
+      '}',
+      'v2 = v2 + 2;',
+      'if ((v1 & 1) == 0) {',
+      'v1 = (unsigned int)((int)((int)v1 >= 0 ? v1 : v1 + 1) >> 1);',
+      'v1 = (unsigned int)(v1 + 1);',
+      '}',
+      'v2 -= 2;',
+      'v3 = lim;',
+      'if ((__int64)v3 > 10) {',
+      'v3 = (__int64)v3 - 1;',
+      '}',
+      'return (int)v1 + (int)v2;',
+    ],
+  });
+  assert.equal(out.decls[0], 'int v1 = n;');
+  assert.equal(out.decls[1], 'int v2 = depth;');
+  assert.equal(out.decls[2], '__int64 v3;');
+  assert.equal(out.stmts[0], 'if (v2 < 1) {');
+  assert.equal(out.stmts[5], 'v1 = (v1 >= 0 ? v1 : v1 + 1) >> 1;');
+  assert.equal(out.stmts[6], '++v1;');
+  assert.equal(out.stmts[10], 'if (v3 > 10) {');
+});
+
+test('never promotes unsigned local to signed when unsigned op or zero-extending 64-bit use exists', () => {
+  const out = runTidy({
+    params: [['x', 'int']],
+    decls: [
+      'unsigned int v1 = x;',
+      'unsigned int v2 = x;',
+      'unsigned __int64 wide;',
+    ],
+    stmts: [
+      'if ((int)v1 < 1) {',
+      'return 1;',
+      '}',
+      'if (v1 < 8) {',
+      'return 2;',
+      '}',
+      'if ((int)v2 < 1) {',
+      'return 3;',
+      '}',
+      'wide = v2;',
+      'return (int)(wide >> 32);',
+    ],
+  });
+  assert.equal(out.decls[0], 'unsigned int v1 = x;');
+  assert.equal(out.decls[1], 'unsigned int v2 = x;');
+  assert.equal(out.stmts[0], 'if ((int)v1 < 1) {');
+  assert.equal(out.stmts[3], 'if (v1 < 8) {');
+  assert.equal(out.stmts[6], 'if ((int)v2 < 1) {');
+});
+
+test('strips redundant pointer, global, stack_buf, fits32, zero-offset, and builtin casts safely', () => {
+  const out = runTidy({
+    params: [['p', 'unsigned __int64'], ['a5', 'int'], ['x', 'unsigned __int64']],
+    decls: [
+      'unsigned __int8 stack_buf[64] = {0};',
+      'unsigned __int64 v1;',
+      'unsigned __int64 v2;',
+      'unsigned __int64 v3;',
+    ],
+    stmts: [
+      'v1 = (unsigned __int64)&global_13050;',
+      'if ((unsigned __int64)&global_13050 == v1) {',
+      'puts((const char *)&global_1F20);',
+      'free((void *)p);',
+      'v2 = (unsigned int)(x & 0xFF);',
+      'v3 = *(_DWORD *)((unsigned __int64)stack_buf + 16);',
+      'v3 = *(_DWORD *)((unsigned __int64)p + 0);',
+      'v3 = __builtin_clzll((unsigned __int64)x);',
+      'v1 = (int)0xFFFFFFFF;',
+      '}',
+      'v2 = (unsigned __int64)&global_13050 - (unsigned __int64)&global_13058;',
+      'return a5 > 0 ? (unsigned __int64)(a5 > 1) + 4 : 3;',
+    ],
+  });
+  assert.equal(out.stmts[0], 'v1 = &global_13050;');
+  assert.equal(out.stmts[1], 'if (&global_13050 == v1) {');
+  assert.equal(out.stmts[2], 'puts(&global_1F20);');
+  assert.equal(out.stmts[3], 'free(p);');
+  assert.equal(out.stmts[4], 'v2 = x & 0xFF;');
+  assert.equal(out.stmts[5], 'v3 = *(_DWORD *)(stack_buf + 16);');
+  assert.equal(out.stmts[6], 'v3 = *(_DWORD *)p;');
+  assert.equal(out.stmts[7], 'v3 = __builtin_clzll(x);');
+  assert.equal(out.stmts[8], 'v1 = -1;');
+  assert.equal(out.stmts[10], 'v2 = (unsigned __int64)&global_13050 - (unsigned __int64)&global_13058;');
+  assert.equal(out.stmts[11], 'return a5 > 0 ? (a5 > 1) + 4 : 3;');
+});
