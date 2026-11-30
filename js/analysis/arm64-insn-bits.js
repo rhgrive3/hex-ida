@@ -332,6 +332,7 @@ export function classifyInsn(w) {
     return (opc & 1) === 0 ? INSN_CLASS.STORE : INSN_CLASS.LOAD;
   }
   if (((w & 0x3A000000) >>> 0) === 0x28000000) {
+    if (((w >>> 30) & 3) === 3) return INSN_CLASS.OTHER;
     return ((w >>> 22) & 1) ? INSN_CLASS.LOAD : INSN_CLASS.STORE;
   }
 
@@ -453,6 +454,7 @@ export function decodeRegUsage(w) {
     const isLoad = ((w >>> 22) & 1) !== 0;
     const isFp = ((w >>> 26) & 1) !== 0;
     const opc = (w >>> 30) & 3;
+    if (opc === 3) return u;
     const is64 = opc !== 0;
     if (rn < 31) {
       u.gpRead = (u.gpRead | (1 << rn)) >>> 0;
