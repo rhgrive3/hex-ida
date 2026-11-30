@@ -29,7 +29,7 @@ import { knownCallSignature } from './call-prototypes.js';
 
 const KEYWORDS = new Set([
   'if', 'else', 'while', 'for', 'do', 'return', 'goto', 'switch', 'case',
-  'default', 'break', 'continue', 'sizeof',
+  'default', 'break', 'continue', 'sizeof', '_Alignas',
 ]);
 
 const TYPE_WORDS = new Set([
@@ -63,16 +63,144 @@ const BITMASK_CONSTANTS = new Map([
   [0x7FFFFFFFFFFFFFFFn, 'INT64_MAX'],
 ]);
 
+// Bitmask flags returned by `scanHexFlags`.
+const HEX_ANY = 1;
+const HEX_2_PRINTABLE = 2;
+const HEX_3_PLUS = 4;
+const HEX_LIMIT_CAND = 8;
+
+// Pre-compiled module-level RegExps (linear-time, no per-line compilation).
+const INTERESTING_LINE_RE = /0[xX]|\b(?:global|sub)_/;
+const INTERESTING_HEX_ONLY_RE = /0[xX]/;
+const HEX_STRICT_RE = /^0[xX][0-9A-Fa-f]+$/;
+const HEX_CLEAN_PREFIX_RE = /^(?:&\s*global_|global_|sub_)/i;
+const HEX_SUFFIX_RE = /[uUlL]+$/;
+const NEWLINE_RE = /[\r\n]/;
+const CMT_PREFIX_RE = /^\/\/\s*/;
+const CMT_SEP_RE = /\s*;\s*/;
+const REG_CMT_RE = /^\/\/\s*(?:reg(?:ister)?\s*[:=]\s*)?([xwqdsbh]\d{1,2}|fp|lr)\s*$/i;
+const SP_HEX_CMT_RE = /^\/\/\s*\[?\s*(sp|fp|frame)\s*([+-])\s*0[xX]([0-9A-Fa-f]+)\s*\]?\s*$/i;
+const SP_DEC_CMT_RE = /^\/\/\s*\[?\s*(sp|fp|frame)\s*([+-])\s*(\d+)\s*\]?\s*$/i;
+const LOC_SP_CMT_RE = /^\/\/\s*local_(?:sp|frame)_([0-9A-Fa-f]+)_*\s*$/i;
+const BARE_SP_CMT_RE = /^\/\/\s*\[\s*(sp|fp)\s*\]\s*$/i;
+
+const CALL_HEAD_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+const HEX_TOKEN_RE = /\b0[xX][0-9A-Fa-f]+[uUlL]*\b/g;
+const CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?char\s*\*|(?:const\s+)?void\s*\*|unsigned\s+__int64|uintptr_t|uint64_t|uint64)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/;
+const CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned\s+__int64|uint64_t|uint64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g;
+const REMAINING_ADDR_RE = /&\s*(global_[0-9A-Fa-f]+)\b|\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/g;
+const SUB_REF_RE = /\b(sub_([0-9A-Fa-f]+))\b/g;
+const FN_PTR_CALL_RE = /\(\s*\*?\s*\([^()]*\(\s*\*[^()]*\)\s*\([^()]*\)\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\s*\)\s*\(/g;
+const GLOBAL_REF_RE = /\b(global_([0-9A-Fa-f]+))\b/g;
+const RAW_DEREF_RE = /\*\s*\(\s*[^()]*\*\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\b/g;
+const CASE_HEX2_RE = /^case\s+(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*:/;
+const CMP_HEX2_RE = /(?:==|!=|<=|>=|<|>)\s*(0[xX][0-9A-Fa-f]{2}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*(?:==|!=|<=|>=|<|>)/g;
+const BITMASK_HEX_RE = /(?<![&|])([&|^])(?![&|=])\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
+const LIMIT_HEX_RE = /(?:==|!=|<=|>=|<|>|=(?!=)|\breturn)\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
+
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
+
+function isIdentCharCode(c) {
+  return (c >= 48 && c <= 57) // 0-9
+    || (c >= 65 && c <= 90)   // A-Z
+    || (c >= 97 && c <= 122)  // a-z
+    || c === 95;              // _
+}
+
+function isHexDigitCode(c) {
+  return (c >= 48 && c <= 57) // 0-9
+    || (c >= 65 && c <= 70)   // A-F
+    || (c >= 97 && c <= 102); // a-f
+}
+
+function isSpaceCode(c) {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+}
+
+function hasWordPrefix(code, prefix) {
+  let pos = code.indexOf(prefix);
+  while (pos !== -1) {
+    if (pos === 0 || !isIdentCharCode(code.charCodeAt(pos - 1))) return true;
+    pos = code.indexOf(prefix, pos + prefix.length);
+  }
+  return false;
+}
+
+/**
+ * Classifies hex literals (`0x...` / `0X...`) in `code` in a single O(L) pass
+ * with zero allocations so downstream regexes only run when a matching width exists.
+ */
+function scanHexFlags(code) {
+  let pos = code.indexOf('0x');
+  let upperPos = code.indexOf('0X');
+  if (pos === -1 && upperPos === -1) return 0;
+
+  let flags = 0;
+  const len = code.length;
+  while (pos !== -1 || upperPos !== -1) {
+    let idx;
+    if (pos !== -1 && (upperPos === -1 || pos < upperPos)) {
+      idx = pos;
+      pos = code.indexOf('0x', idx + 2);
+    } else {
+      idx = upperPos;
+      upperPos = code.indexOf('0X', idx + 2);
+    }
+    if (idx > 0 && isIdentCharCode(code.charCodeAt(idx - 1))) continue;
+    let j = idx + 2;
+    while (j < len && isHexDigitCode(code.charCodeAt(j))) j++;
+    const digits = j - (idx + 2);
+    if (digits === 0) continue;
+    flags |= HEX_ANY;
+    if (digits === 2) {
+      const hi = code.charCodeAt(idx + 2);
+      // Printable ASCII is 0x20..0x7E: high nibble in '2'..'7' (and not 0x7F).
+      if (hi >= 50 /* '2' */ && hi <= 55 /* '7' */) {
+        const lo = code.charCodeAt(idx + 3);
+        if (!(hi === 55 && (lo === 70 /* 'F' */ || lo === 102 /* 'f' */))) {
+          flags |= HEX_2_PRINTABLE;
+        }
+      }
+    } else if (digits >= 3) {
+      flags |= HEX_3_PLUS;
+      // Only 8- or 16-digit 7F..F / 80..0 / FF..F can match LIMIT_CONSTANTS or BITMASK_CONSTANTS.
+      if (digits === 8 || digits === 16) {
+        const d0 = code.charCodeAt(idx + 2);
+        const dLast = code.charCodeAt(j - 1);
+        if ((d0 === 56 /* '8' */ && dLast === 48 /* '0' */)
+            || ((d0 === 55 /* '7' */ || d0 === 70 /* 'F' */ || d0 === 102 /* 'f' */)
+                && (dLast === 70 /* 'F' */ || dLast === 102 /* 'f' */))) {
+          flags |= HEX_LIMIT_CAND;
+        }
+      }
+    }
+    if (flags === 15) break;
+  }
+  return flags;
+}
+
+function containsIdentToken(code, token) {
+  const len = token.length;
+  if (len === 0) return false;
+  let pos = code.indexOf(token);
+  while (pos !== -1) {
+    const leftOk = pos === 0 || !isIdentCharCode(code.charCodeAt(pos - 1));
+    const rightPos = pos + len;
+    const rightOk = rightPos === code.length || !isIdentCharCode(code.charCodeAt(rightPos));
+    if (leftOk && rightOk) return true;
+    pos = code.indexOf(token, pos + 1);
+  }
+  return false;
+}
 
 /** Index of the `)` matching the `(` at `open`, or -1. */
 function matchParen(s, open) {
   let depth = 0;
   for (let i = open; i < s.length; i++) {
-    const c = s[i];
-    if (c === '(') depth++;
-    else if (c === ')') {
+    const c = s.charCodeAt(i);
+    if (c === 40 /* ( */) depth++;
+    else if (c === 41 /* ) */) {
       depth--;
       if (depth === 0) return i;
     }
@@ -80,28 +208,36 @@ function matchParen(s, open) {
   return -1;
 }
 
-/** Splits `s` on `sep` at paren/bracket/brace depth 0, returning `{ text, start, end }` spans. */
-function splitTopSpans(s, sep, baseOffset = 0) {
+/** Splits `s[start..end)` on `sepCode` at paren/bracket/brace depth 0, returning `{ text, start, end }` spans. */
+function splitTopSpansRange(s, start, end, sepCode) {
   const out = [];
   let depth = 0;
-  let last = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (c === sep && depth === 0) {
-      out.push({ text: s.slice(last, i), start: baseOffset + last, end: baseOffset + i });
+  let last = start;
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 40 /* ( */ || c === 91 /* [ */ || c === 123 /* { */) depth++;
+    else if (c === 41 /* ) */ || c === 93 /* ] */ || c === 125 /* } */) depth--;
+    else if (c === sepCode && depth === 0) {
+      out.push({ text: s.slice(last, i), start: last, end: i });
       last = i + 1;
     }
   }
-  out.push({ text: s.slice(last), start: baseOffset + last, end: baseOffset + s.length });
+  out.push({ text: s.slice(last, end), start: last, end });
   return out;
 }
 
 function parseHexBigInt(raw) {
   if (typeof raw !== 'string') return null;
-  const cleaned = raw.trim().replace(/^&\s*global_/i, '0x').replace(/^(?:global_|sub_)/i, '0x').replace(/[uUlL]+$/, '');
-  if (!/^0[xX][0-9A-Fa-f]+$/.test(cleaned)) return null;
+  let cleaned = raw.trim();
+  if (cleaned.length < 3) return null;
+  if (cleaned.charCodeAt(0) !== 48 /* 0 */) {
+    cleaned = cleaned.replace(HEX_CLEAN_PREFIX_RE, '0x');
+  }
+  const last = cleaned.charCodeAt(cleaned.length - 1);
+  if (last === 117 || last === 85 || last === 108 || last === 76) {
+    cleaned = cleaned.replace(HEX_SUFFIX_RE, '');
+  }
+  if (!HEX_STRICT_RE.test(cleaned)) return null;
   try {
     return BigInt(cleaned);
   } catch {
@@ -128,7 +264,7 @@ function makeSymbolLookup(symbolAt) {
   const sanitize = (val) => {
     if (typeof val !== 'string') return null;
     const trimmed = val.trim();
-    if (!trimmed || /[\r\n]/.test(trimmed)) return null;
+    if (!trimmed || NEWLINE_RE.test(trimmed)) return null;
     return trimmed;
   };
   if (typeof symbolAt === 'function') {
@@ -187,21 +323,23 @@ function asciiCharLiteral(byte) {
 function appendComment(cmt, note) {
   if (!note) return cmt;
   if (!cmt) return `// ${note}`;
-  const body = cmt.replace(/^\/\/\s*/, '');
-  const parts = body.split(/\s*;\s*/);
+  const body = cmt.replace(CMT_PREFIX_RE, '');
+  const parts = body.split(CMT_SEP_RE);
   if (parts.includes(note)) return cmt;
   return `${cmt}; ${note}`;
 }
 
 /** Normalizes register and stack-slot comments into `// x8` or `// [sp+0x1C]`. */
 function normalizeRegStackComment(cmt) {
-  if (!cmt || !cmt.startsWith('//')) return cmt;
+  if (!cmt || cmt.length > 48 || cmt.charCodeAt(0) !== 47 || cmt.charCodeAt(1) !== 47) return cmt;
+  if (cmt.indexOf('"') !== -1) return cmt;
+
   // Register comment: `//   X8  `, `//reg: w0`, `// register: fp`
-  const reg = /^\/\/\s*(?:reg(?:ister)?\s*[:=]\s*)?([xwqdsbh]\d{1,2}|fp|lr)\s*$/i.exec(cmt);
+  const reg = REG_CMT_RE.exec(cmt);
   if (reg) return `// ${reg[1].toLowerCase()}`;
 
   // Stack / frame offset in hex: `// [sp + 0x1c]`, `// sp+0x001c`, `// [frame+0x10]`, `// [fp-0x8]`
-  const spHex = /^\/\/\s*\[?\s*(sp|fp|frame)\s*([+-])\s*0[xX]([0-9A-Fa-f]+)\s*\]?\s*$/i.exec(cmt);
+  const spHex = SP_HEX_CMT_RE.exec(cmt);
   if (spHex) {
     const base = spHex[1].toLowerCase() === 'frame' ? 'sp' : spHex[1].toLowerCase();
     const hex = BigInt('0x' + spHex[3]).toString(16).toUpperCase();
@@ -209,7 +347,7 @@ function normalizeRegStackComment(cmt) {
   }
 
   // Stack / frame offset in decimal: `// [sp+16]`, `// [fp - 8]`
-  const spDec = /^\/\/\s*\[?\s*(sp|fp|frame)\s*([+-])\s*(\d+)\s*\]?\s*$/i.exec(cmt);
+  const spDec = SP_DEC_CMT_RE.exec(cmt);
   if (spDec) {
     const base = spDec[1].toLowerCase() === 'frame' ? 'sp' : spDec[1].toLowerCase();
     const hex = BigInt(spDec[3]).toString(16).toUpperCase();
@@ -217,50 +355,100 @@ function normalizeRegStackComment(cmt) {
   }
 
   // Legacy local_sp_XX / local_frame_XX comment
-  const locSp = /^\/\/\s*local_(?:sp|frame)_([0-9A-Fa-f]+)_*\s*$/i.exec(cmt);
+  const locSp = LOC_SP_CMT_RE.exec(cmt);
   if (locSp) {
     const hex = BigInt('0x' + locSp[1]).toString(16).toUpperCase();
     return `// [sp+0x${hex}]`;
   }
 
   // Bare bracketed `[sp]` or `[fp]`
-  const bareSp = /^\/\/\s*\[\s*(sp|fp)\s*\]\s*$/i.exec(cmt);
+  const bareSp = BARE_SP_CMT_RE.exec(cmt);
   if (bareSp) return `// [${bareSp[1].toLowerCase()}+0x0]`;
 
   return cmt;
 }
 
-/** True when a bare hex literal at `[start, end)` sits in a safe pointer context. */
+/** True when a bare hex literal at `[start, end)` sits in a safe pointer context. O(1). */
 function isSafePointerHexContext(code, start, end) {
-  const before = code.slice(0, start).trimEnd();
-  const after = code.slice(end).trimStart();
+  let li = start - 1;
+  while (li >= 0 && isSpaceCode(code.charCodeAt(li))) li--;
+  let ri = end;
+  while (ri < code.length && isSpaceCode(code.charCodeAt(ri))) ri++;
 
-  // Reject arithmetic, bitwise, shift, subscript, or ordering-comparison contexts.
-  if (/(?:<<|>>|[+\-*/%&|^<>]|\[)$/.test(before) && !/(?:==|!=)$/.test(before)) {
-    if (!/(?:^|[^+\-*/%&|^<>!=])=$/.test(before)) return false;
+  // Require a clean delimiter on the right (and reject arithmetic/bitwise/shift/subscript/ordering ops).
+  if (ri < code.length) {
+    const rc = code.charCodeAt(ri);
+    const rightDelim = rc === 59 /* ; */ || rc === 44 /* , */ || rc === 41 /* ) */
+      || rc === 58 /* : */ || rc === 63 /* ? */;
+    if (!rightDelim) {
+      const rc2 = ri + 1 < code.length ? code.charCodeAt(ri + 1) : 0;
+      if (!((rc === 61 /* = */ || rc === 33 /* ! */) && rc2 === 61 /* = */)) {
+        return false;
+      }
+    }
   }
-  if (/^(?:<<|>>|[+\-*/%&|^[\]]|<(?!=)|>(?!=)|<=|>=)/.test(after)) return false;
 
   // Require a clear pointer-compatible boundary on the left.
-  const leftOk = !before
-    || /(?:^|[^+\-*/%&|^<>!=])=$/.test(before)
-    || /(?:==|!=)$/.test(before)
-    || /[(),?:]$/.test(before)
-    || /\breturn$/.test(before);
-  if (!leftOk) return false;
-
-  // Require a clean delimiter on the right.
-  const rightOk = !after
-    || /^[;,):?]/.test(after)
-    || /^(?:==|!=|&&|\|\|)/.test(after);
-  return rightOk;
+  if (li < 0) return true;
+  const lc = code.charCodeAt(li);
+  if (lc === 40 /* ( */ || lc === 41 /* ) */ || lc === 44 /* , */
+      || lc === 63 /* ? */ || lc === 58 /* : */) {
+    return true;
+  }
+  if (lc === 61 /* = */) {
+    if (li === 0) return true;
+    const prev = code.charCodeAt(li - 1);
+    if (prev === 61 /* = */ || prev === 33 /* ! */) return true;
+    if (prev === 43 || prev === 45 || prev === 42 || prev === 47 || prev === 37
+        || prev === 38 || prev === 124 || prev === 94 || prev === 60 || prev === 62) {
+      return false;
+    }
+    return true;
+  }
+  if (lc === 110 /* n */ && li >= 5
+      && code.charCodeAt(li - 1) === 114 /* r */
+      && code.charCodeAt(li - 2) === 117 /* u */
+      && code.charCodeAt(li - 3) === 116 /* t */
+      && code.charCodeAt(li - 4) === 101 /* e */
+      && code.charCodeAt(li - 5) === 114 /* r */
+      && (li === 5 || !isIdentCharCode(code.charCodeAt(li - 6)))) {
+    return true;
+  }
+  return false;
 }
 
 function insideAnySpan(pos, spans) {
-  for (const s of spans) {
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i];
     if (pos >= s.start && pos < s.end) return true;
   }
   return false;
+}
+
+/** Collects non-pointer call argument spans in `code` in a single O(L) scan. */
+function collectNonPtrSpans(code) {
+  const spans = [];
+  if (code.indexOf('(') === -1) return spans;
+  CALL_HEAD_RE.lastIndex = 0;
+  let m;
+  while ((m = CALL_HEAD_RE.exec(code)) !== null) {
+    const name = m[1];
+    if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
+    const isPureNonPtr = PURE_NON_PTR_CALLS.has(name);
+    const known = isPureNonPtr ? null : knownCallSignature(name);
+    const paramTypes = known && Array.isArray(known.paramTypes) ? known.paramTypes : null;
+    if (!isPureNonPtr && !paramTypes) continue;
+    const open = m.index + m[0].length - 1;
+    const close = matchParen(code, open);
+    if (close < 0) continue;
+    const argSpans = splitTopSpansRange(code, open + 1, close, 44 /* , */);
+    for (let argIdx = 0; argIdx < argSpans.length; argIdx++) {
+      if (isPureNonPtr || (argIdx < paramTypes.length && paramTypes[argIdx] && paramTypes[argIdx] !== 'ptr')) {
+        spans.push({ start: argSpans[argIdx].start, end: argSpans[argIdx].end });
+      }
+    }
+  }
+  return spans;
 }
 
 /**
@@ -286,25 +474,43 @@ function run(recs, options) {
   const stringAt = typeof opts.stringAt === 'function' ? opts.stringAt : null;
   const symbolAt = makeSymbolLookup(opts.symbolAt);
 
-  // Validate record shapes before producing any output.
-  for (const r of recs) {
-    if (!r || typeof r !== 'object') bail();
-    if (!r.blank && !r.removed) {
-      if (typeof r.code !== 'string') bail();
-      if (r.lits != null && !Array.isArray(r.lits)) bail();
-      if (r.cmt != null && typeof r.cmt !== 'string') bail();
+  // Per-invocation memoization for string and symbol lookups.
+  const stringCache = stringAt ? new Map() : null;
+  const lookupStr = stringAt
+    ? (raw) => {
+      if (stringCache.has(raw)) return stringCache.get(raw);
+      const val = lookupString(stringAt, raw);
+      stringCache.set(raw, val);
+      return val;
     }
-  }
+    : null;
+
+  const symbolCache = symbolAt ? new Map() : null;
+  const lookupSym = symbolAt
+    ? (addr) => {
+      if (symbolCache.has(addr)) return symbolCache.get(addr);
+      const val = symbolAt(addr);
+      symbolCache.set(addr, val);
+      return val;
+    }
+    : null;
+
+  const hasLookups = lookupStr !== null || lookupSym !== null;
+  const quickRe = hasLookups ? INTERESTING_LINE_RE : INTERESTING_HEX_ONLY_RE;
 
   let anyChanged = false;
   const out = new Array(recs.length);
 
   for (let idx = 0; idx < recs.length; idx++) {
     const r = recs[idx];
+    if (!r || typeof r !== 'object') bail();
     if (r.blank || r.removed) {
       out[idx] = r;
       continue;
     }
+    if (typeof r.code !== 'string') bail();
+    if (r.lits != null && !Array.isArray(r.lits)) bail();
+    if (r.cmt != null && typeof r.cmt !== 'string') bail();
 
     let code = r.code;
     let lits = Array.isArray(r.lits) ? r.lits : [];
@@ -318,197 +524,260 @@ function run(recs, options) {
       cmt = normalizeRegStackComment(cmt);
     }
 
-    // Track non-pointer argument spans and literals (e.g. `malloc(0x320)`).
-    const nonPtrSpans = [];
-    const notText = new Set();
-    const materializedStrings = new Set();
-
-    // Inspect all calls for non-pointer parameters and string pointer arguments.
-    for (let k = 0; k < code.length; k++) {
-      const m = /^[A-Za-z_][A-Za-z0-9_]*\s*\(/.exec(code.slice(k));
-      if (!m || (k > 0 && /[A-Za-z0-9_]/.test(code[k - 1]))) continue;
-      const name = m[0].replace(/\s*\($/, '');
-      if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
-      const open = k + m[0].length - 1;
-      const close = matchParen(code, open);
-      if (close < 0) continue;
-
-      const known = knownCallSignature(name);
-      const paramTypes = known && Array.isArray(known.paramTypes) ? known.paramTypes : null;
-      const isPureNonPtr = PURE_NON_PTR_CALLS.has(name);
-      const argSpans = splitTopSpans(code.slice(open + 1, close), ',', open + 1);
-
-      let touched = false;
-      const nextArgs = argSpans.map((arg, argIdx) => {
-        const isNonPtr = isPureNonPtr
-          || (paramTypes && argIdx < paramTypes.length && paramTypes[argIdx] && paramTypes[argIdx] !== 'ptr');
-        if (isNonPtr) {
-          nonPtrSpans.push({ start: arg.start, end: arg.end });
-          notText.add(arg.text.trim());
-          for (const hm of arg.text.matchAll(/\b0[xX][0-9A-Fa-f]+[uUlL]*\b/g)) notText.add(hm[0]);
-          return arg.text;
-        }
-        if (!stringAt) return arg.text;
-        const am = /^\s*(?:\((?:(?:const\s+)?char\s*\*|(?:const\s+)?void\s*\*|unsigned\s+__int64|uintptr_t|uint64_t|uint64)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/.exec(arg.text);
-        if (!am) return arg.text;
-        const text = lookupString(stringAt, am[1]);
-        if (text == null) return arg.text;
-        touched = true;
-        const quoted = cStringLiteral(text);
-        materializedStrings.add(quoted);
-        lits = [...lits, quoted];
-        return `${/^\s/.test(arg.text) ? ' ' : ''}__hexlit${lits.length - 1}__`;
-      });
-
-      if (touched) {
-        code = code.slice(0, open + 1) + nextArgs.join(',') + code.slice(close);
+    // Fast path: skip compiler prelude byte-array buffers and lines with no hex/`global_`/`sub_` tokens.
+    if ((code.length > 200 && code.charCodeAt(0) === 115 /* s */ && code.startsWith('static _Alignas(')
+         && code.indexOf('__hex_global_') !== -1 && code.indexOf('= { 0x') !== -1)
+        || !quickRe.test(code)) {
+      if (cmt !== origCmt) {
+        anyChanged = true;
+        out[idx] = { ...r, code, lits, cmt };
+      } else {
+        out[idx] = r;
       }
+      continue;
     }
 
-    // 1. String literalization for explicit `(const char *)` casts and comment annotations.
-    const annotatedAddresses = new Set();
-    if (stringAt) {
-      code = code.replace(
-        /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned\s+__int64|uint64_t|uint64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g,
-        (all, lit) => {
-          const text = lookupString(stringAt, lit);
+    const hexFlags = scanHexFlags(code);
+    const hasHex3Plus = (hexFlags & HEX_3_PLUS) !== 0;
+    const hasGlobal = hasLookups && hasWordPrefix(code, 'global_');
+    let annotatedAddresses = null;
+
+    // 1. String literalization for pointer-context call args, explicit `(const char *)` casts, and comments.
+    if (lookupStr && (hexFlags !== 0 || hasGlobal)) {
+      const nonPtrSpans = [];
+      let notText = null;
+      let materializedStrings = null;
+
+      if ((hasHex3Plus || hasGlobal) && code.indexOf('(') !== -1) {
+        CALL_HEAD_RE.lastIndex = 0;
+        let m;
+        while ((m = CALL_HEAD_RE.exec(code)) !== null) {
+          const name = m[1];
+          if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
+          const open = m.index + m[0].length - 1;
+          const close = matchParen(code, open);
+          if (close < 0) continue;
+
+          const isPureNonPtr = PURE_NON_PTR_CALLS.has(name);
+          const known = isPureNonPtr ? null : knownCallSignature(name);
+          const paramTypes = known && Array.isArray(known.paramTypes) ? known.paramTypes : null;
+          const argSpans = splitTopSpansRange(code, open + 1, close, 44 /* , */);
+
+          let touched = false;
+          const nextArgs = new Array(argSpans.length);
+          for (let argIdx = 0; argIdx < argSpans.length; argIdx++) {
+            const arg = argSpans[argIdx];
+            const isNonPtr = isPureNonPtr
+              || (paramTypes && argIdx < paramTypes.length && paramTypes[argIdx] && paramTypes[argIdx] !== 'ptr');
+            if (isNonPtr) {
+              nonPtrSpans.push({ start: arg.start, end: arg.end });
+              if (!notText) notText = new Set();
+              notText.add(arg.text.trim());
+              if (arg.text.indexOf('0x') !== -1 || arg.text.indexOf('0X') !== -1) {
+                HEX_TOKEN_RE.lastIndex = 0;
+                let hm;
+                while ((hm = HEX_TOKEN_RE.exec(arg.text)) !== null) notText.add(hm[0]);
+              }
+              nextArgs[argIdx] = arg.text;
+              continue;
+            }
+            if (arg.text.indexOf('0x') === -1 && arg.text.indexOf('0X') === -1 && arg.text.indexOf('global_') === -1) {
+              nextArgs[argIdx] = arg.text;
+              continue;
+            }
+            const am = CALL_ARG_ADDR_RE.exec(arg.text);
+            if (!am) {
+              nextArgs[argIdx] = arg.text;
+              continue;
+            }
+            const text = lookupStr(am[1]);
+            if (text == null) {
+              nextArgs[argIdx] = arg.text;
+              continue;
+            }
+            touched = true;
+            const quoted = cStringLiteral(text);
+            if (!materializedStrings) materializedStrings = new Set();
+            materializedStrings.add(quoted);
+            if (lits === origLits) lits = lits.slice();
+            lits.push(quoted);
+            const leadSpace = arg.text.length > 0 && isSpaceCode(arg.text.charCodeAt(0)) ? ' ' : '';
+            nextArgs[argIdx] = `${leadSpace}__hexlit${lits.length - 1}__`;
+          }
+
+          if (touched) {
+            code = code.slice(0, open + 1) + nextArgs.join(',') + code.slice(close);
+            CALL_HEAD_RE.lastIndex = open + 1;
+          }
+        }
+      }
+
+      if (code.indexOf('char') !== -1) {
+        CHAR_CAST_RE.lastIndex = 0;
+        code = code.replace(CHAR_CAST_RE, (all, lit) => {
+          const text = lookupStr(lit);
           if (text == null) return all;
           const quoted = cStringLiteral(text);
+          if (!materializedStrings) materializedStrings = new Set();
           materializedStrings.add(quoted);
-          lits = [...lits, quoted];
+          if (lits === origLits) lits = lits.slice();
+          lits.push(quoted);
           return `__hexlit${lits.length - 1}__`;
-        },
-      );
+        });
+      }
 
       // Drop a now-redundant trailing `// "text"` comment if that exact string was materialized in code.
-      if (materializedStrings.size > 0 && cmt) {
-        const body = cmt.replace(/^\/\/\s*/, '').trim();
+      if (materializedStrings && materializedStrings.size > 0 && cmt) {
+        const body = cmt.replace(CMT_PREFIX_RE, '').trim();
         if (materializedStrings.has(body)) cmt = '';
       }
 
-      // Recompute non-pointer call argument spans if `code` changed length.
-      const curNonPtrSpans = code === origCode ? nonPtrSpans : [];
-      if (code !== origCode) {
-        for (let k = 0; k < code.length; k++) {
-          const m = /^[A-Za-z_][A-Za-z0-9_]*\s*\(/.exec(code.slice(k));
-          if (!m || (k > 0 && /[A-Za-z0-9_]/.test(code[k - 1]))) continue;
-          const name = m[0].replace(/\s*\($/, '');
-          if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
-          const open = k + m[0].length - 1;
-          const close = matchParen(code, open);
-          if (close < 0) continue;
-          const known = knownCallSignature(name);
-          const paramTypes = known && Array.isArray(known.paramTypes) ? known.paramTypes : null;
-          const isPureNonPtr = PURE_NON_PTR_CALLS.has(name);
-          const argSpans = splitTopSpans(code.slice(open + 1, close), ',', open + 1);
-          argSpans.forEach((arg, argIdx) => {
-            if (isPureNonPtr || (paramTypes && argIdx < paramTypes.length && paramTypes[argIdx] && paramTypes[argIdx] !== 'ptr')) {
-              curNonPtrSpans.push({ start: arg.start, end: arg.end });
-            }
-          });
-        }
-      }
-
       // Remaining `&global_XXXX` or safe pointer-context hex addresses get `// "text"`.
-      for (const m of code.matchAll(/&\s*(global_[0-9A-Fa-f]+)\b|\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/g)) {
-        const isGlobalAddr = m[1] != null;
-        const raw = isGlobalAddr ? m[1] : m[2];
-        const pos = m.index;
-        const end = pos + m[0].length;
-        if (!isGlobalAddr) {
-          if (insideAnySpan(pos, curNonPtrSpans) || notText.has(raw)) continue;
-          if (!isSafePointerHexContext(code, pos, end)) continue;
+      if (hasHex3Plus || hasGlobal) {
+        let curNonPtrSpans = code === origCode ? nonPtrSpans : null;
+        REMAINING_ADDR_RE.lastIndex = 0;
+        let m;
+        while ((m = REMAINING_ADDR_RE.exec(code)) !== null) {
+          const isGlobalAddr = m[1] != null;
+          const raw = isGlobalAddr ? m[1] : m[2];
+          const pos = m.index;
+          const end = pos + m[0].length;
+          if (!isGlobalAddr) {
+            if (notText && notText.has(raw)) continue;
+            if (curNonPtrSpans === null) curNonPtrSpans = collectNonPtrSpans(code);
+            if (insideAnySpan(pos, curNonPtrSpans)) continue;
+            if (!isSafePointerHexContext(code, pos, end)) continue;
+          }
+          const text = lookupStr(raw);
+          if (text == null) continue;
+          const quoted = cStringLiteral(text);
+          if (lits.includes(quoted) || cmt.includes(quoted)) continue;
+          cmt = appendComment(cmt, quoted);
+          const addrVal = parseHexBigInt(raw);
+          if (addrVal != null) {
+            if (!annotatedAddresses) annotatedAddresses = new Set();
+            annotatedAddresses.add(addrVal);
+          }
+          break;
         }
-        const text = lookupString(stringAt, raw);
-        if (text == null) continue;
-        const quoted = cStringLiteral(text);
-        if (lits.includes(quoted) || cmt.includes(quoted)) continue;
-        cmt = appendComment(cmt, quoted);
-        const addrVal = parseHexBigInt(raw);
-        if (addrVal != null) annotatedAddresses.add(addrVal);
-        break;
       }
     }
 
     // 2. Real binary symbol annotations (`options.symbolAt`) — comment-only, never invented.
-    if (symbolAt) {
-      const symNotes = [];
-      const addSym = (addr, existingToken) => {
-        if (addr == null) return;
-        const sym = symbolAt(addr);
-        if (!sym || sym === existingToken) return;
-        const escaped = sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(code)) return;
-        if (symNotes.includes(sym) || cmt.includes(sym)) return;
-        symNotes.push(sym);
-        annotatedAddresses.add(addr);
-      };
+    if (lookupSym) {
+      const hasSub = hasWordPrefix(code, 'sub_');
+      const hasStar = hasHex3Plus && code.indexOf('*') !== -1;
+      if (hasSub || hasGlobal || hasStar) {
+        const symNotes = [];
+        const addSym = (addr, existingToken) => {
+          if (addr == null) return;
+          const sym = lookupSym(addr);
+          if (!sym || sym === existingToken) return;
+          if (containsIdentToken(code, sym)) return;
+          if (symNotes.includes(sym) || cmt.includes(sym)) return;
+          symNotes.push(sym);
+          if (!annotatedAddresses) annotatedAddresses = new Set();
+          annotatedAddresses.add(addr);
+        };
 
-      // `sub_XXXX` calls or references
-      for (const m of code.matchAll(/\b(sub_([0-9A-Fa-f]+))\b/g)) {
-        addSym(parseHexBigInt('0x' + m[2]), m[1]);
-      }
+        // `sub_XXXX` calls or references
+        if (hasSub) {
+          SUB_REF_RE.lastIndex = 0;
+          let m;
+          while ((m = SUB_REF_RE.exec(code)) !== null) {
+            addSym(BigInt('0x' + m[2]), m[1]);
+          }
+        }
 
-      // Raw function-pointer calls: `((void (*)(void))0x1040)(...)` or `(*(int (*)(int))0x1040)(...)`
-      for (const m of code.matchAll(/\(\s*\*?\s*\([^()]*\(\s*\*[^()]*\)\s*\([^()]*\)\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\s*\)\s*\(/g)) {
-        addSym(parseHexBigInt(m[1]), null);
-      }
+        // Raw function-pointer calls: `((void (*)(void))0x1040)(...)` or `(*(int (*)(int))0x1040)(...)`
+        if (hasStar && code.indexOf('(') !== -1) {
+          FN_PTR_CALL_RE.lastIndex = 0;
+          let m;
+          while ((m = FN_PTR_CALL_RE.exec(code)) !== null) {
+            addSym(parseHexBigInt(m[1]), null);
+          }
+        }
 
-      // Known `global_XXXX` references
-      for (const m of code.matchAll(/\b(global_([0-9A-Fa-f]+))\b/g)) {
-        addSym(parseHexBigInt('0x' + m[2]), m[1]);
-      }
+        // Known `global_XXXX` references
+        if (hasGlobal) {
+          GLOBAL_REF_RE.lastIndex = 0;
+          let m;
+          while ((m = GLOBAL_REF_RE.exec(code)) !== null) {
+            addSym(BigInt('0x' + m[2]), m[1]);
+          }
+        }
 
-      // Direct raw-address memory dereference: `*(T *)0x130A0`
-      for (const m of code.matchAll(/\*\s*\(\s*[^()]*\*\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\b/g)) {
-        addSym(parseHexBigInt(m[1]), null);
-      }
+        // Direct raw-address memory dereference: `*(T *)0x130A0`
+        if (hasStar) {
+          RAW_DEREF_RE.lastIndex = 0;
+          let m;
+          while ((m = RAW_DEREF_RE.exec(code)) !== null) {
+            addSym(parseHexBigInt(m[1]), null);
+          }
+        }
 
-      for (const sym of symNotes.slice(0, 2)) {
-        cmt = appendComment(cmt, sym);
+        const limit = symNotes.length < 2 ? symNotes.length : 2;
+        for (let si = 0; si < limit; si++) {
+          cmt = appendComment(cmt, symNotes[si]);
+        }
       }
     }
 
     // 3. Readable hex / character constant annotations (comment-only, only when no comment yet).
-    if (!cmt) {
-      const charNotes = [];
+    if (!cmt && (hexFlags & HEX_2_PRINTABLE) !== 0) {
+      let charNote1 = null;
+      let charNote2 = null;
+      let charOverflow = false;
       const pushChar = (raw) => {
-        const v = parseHexBigInt(raw);
-        if (v == null || v < 0x20n || v > 0x7En) return;
-        const lit = asciiCharLiteral(Number(v));
-        if (lit && !charNotes.includes(lit)) charNotes.push(lit);
+        const byte = parseInt(raw.slice(2, 4), 16);
+        if (byte < 0x20 || byte > 0x7E) return;
+        const lit = asciiCharLiteral(byte);
+        if (!lit || lit === charNote1 || lit === charNote2) return;
+        if (charNote1 === null) charNote1 = lit;
+        else if (charNote2 === null) charNote2 = lit;
+        else charOverflow = true;
       };
 
       // `switch` case with 2-digit hex printable ASCII: `case 0x20:`
-      const caseMatch = /^case\s+(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*:/.exec(code);
-      if (caseMatch) {
-        pushChar(caseMatch[1]);
-      } else {
+      if (code.charCodeAt(0) === 99 /* c */) {
+        const caseMatch = CASE_HEX2_RE.exec(code);
+        if (caseMatch) pushChar(caseMatch[1]);
+      } else if (code.indexOf('==') !== -1 || code.indexOf('!=') !== -1
+                 || code.indexOf('<') !== -1 || code.indexOf('>') !== -1) {
         // Comparisons with 2-digit hex printable ASCII: `== 0x20`, `>= 0x30`, `0x41 == x`
-        for (const m of code.matchAll(/(?:==|!=|<=|>=|<|>)\s*(0[xX][0-9A-Fa-f]{2}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*(?:==|!=|<=|>=|<|>)/g)) {
+        CMP_HEX2_RE.lastIndex = 0;
+        let m;
+        while ((m = CMP_HEX2_RE.exec(code)) !== null) {
           pushChar(m[1] ?? m[2]);
+          if (charOverflow) break;
         }
       }
 
-      if (charNotes.length > 0 && charNotes.length <= 2) {
-        cmt = `// ${charNotes.join(', ')}`;
+      if (charNote1 !== null && !charOverflow) {
+        cmt = charNote2 !== null ? `// ${charNote1}, ${charNote2}` : `// ${charNote1}`;
       }
     }
 
-    if (!cmt) {
+    if (!cmt && (hexFlags & HEX_LIMIT_CAND) !== 0) {
       // Standard integer limit & sign-bit mask annotations (comment-only).
       let constNote = null;
-      for (const m of code.matchAll(/(?<![&|])([&|^])(?![&|=])\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g)) {
-        const v = parseHexBigInt(m[2]);
-        if (v != null && !annotatedAddresses.has(v) && BITMASK_CONSTANTS.has(v)) {
-          constNote = BITMASK_CONSTANTS.get(v);
-          break;
+      if (code.indexOf('&') !== -1 || code.indexOf('|') !== -1 || code.indexOf('^') !== -1) {
+        BITMASK_HEX_RE.lastIndex = 0;
+        let m;
+        while ((m = BITMASK_HEX_RE.exec(code)) !== null) {
+          const v = parseHexBigInt(m[2]);
+          if (v != null && (!annotatedAddresses || !annotatedAddresses.has(v)) && BITMASK_CONSTANTS.has(v)) {
+            constNote = BITMASK_CONSTANTS.get(v);
+            break;
+          }
         }
       }
       if (!constNote) {
-        for (const m of code.matchAll(/(?:==|!=|<=|>=|<|>|=(?!=)|\breturn)\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g)) {
+        LIMIT_HEX_RE.lastIndex = 0;
+        let m;
+        while ((m = LIMIT_HEX_RE.exec(code)) !== null) {
           const v = parseHexBigInt(m[1]);
-          if (v != null && !annotatedAddresses.has(v) && LIMIT_CONSTANTS.has(v)) {
+          if (v != null && (!annotatedAddresses || !annotatedAddresses.has(v)) && LIMIT_CONSTANTS.has(v)) {
             constNote = LIMIT_CONSTANTS.get(v);
             break;
           }
