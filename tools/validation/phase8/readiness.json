@@ -406,7 +406,7 @@
       "state": "NOT_REQUIRED_FOR_P8_EXIT",
       "owner": null,
       "evidence": [
-        "docs/PHASE9_SOLVER_BACKED_VERIFICATION_IMPLEMENTATION_GUIDE.ja.md"
+        "docs/symbolic-proof-optimizer-v8.md"
       ],
       "finding": "Explicitly Phase 9 scope. Phase 8 records transform proofs in a shape a future solver can consume, and does not implement one."
     }

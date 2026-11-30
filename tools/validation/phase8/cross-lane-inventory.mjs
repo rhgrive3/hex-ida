@@ -100,8 +100,6 @@ export const CROSS_LANE_ROUTES = Object.freeze({
     "tests/decompiler/run.mjs",
     "tests/decompiler/value-dependency.test.mjs",
     "tests/issue-4964-raw-binary-egress-classification.mjs",
-    "tests/jev-realgame-final.test.mjs",
-    "tests/jev-realgame-holdout.test.mjs",
     "tests/phase7/cxx/member-evidence.test.mjs",
     "tests/phase7/cxx/member-types.test.mjs",
     "tests/phase7/cxx/pinpoint-member-index.test.mjs",
@@ -110,7 +108,6 @@ export const CROSS_LANE_ROUTES = Object.freeze({
     "tests/phase7/cxx/query-recovery.test.mjs",
     "tests/phase7/ownership/pinpoint-cxx-cross-lane-route.test.mjs",
     "tests/pinpoint-cxx-query-recovery-browser.mjs",
-    "tests/pinpoint-jev-probe-audit.mjs",
     "tools/validation/phase7/cross-lane-inventory.mjs",
   ]),
   "perf/index-repeated-semantic-lookups": Object.freeze([

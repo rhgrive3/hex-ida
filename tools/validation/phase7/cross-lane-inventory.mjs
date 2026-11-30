@@ -92,9 +92,6 @@ export const CROSS_LANE_ROUTES = Object.freeze({
     "tests/issue-4964-raw-binary-egress-classification.mjs",
     "tests/decompiler/run.mjs",
     "tests/decompiler/value-dependency.test.mjs",
-    "tests/jev-realgame-final.test.mjs",
-    "tests/jev-realgame-holdout.test.mjs",
-    "tests/pinpoint-jev-probe-audit.mjs",
     "tests/pinpoint-cxx-query-recovery-browser.mjs"
 ]),
   "fix/pinpoint-cxx-member-candidates": Object.freeze([
@@ -108,7 +105,6 @@ export const CROSS_LANE_ROUTES = Object.freeze({
     "scripts/validate-pinpoint-cxx-members.mjs",
     "tests/auth/build-policy.test.mjs",
     "tests/issue-4964-raw-binary-egress-classification.mjs",
-    "tests/pinpoint-jev-probe-audit.mjs",
   ]),
   "perf/index-repeated-semantic-lookups": Object.freeze([
     ".circleci/config.yml",

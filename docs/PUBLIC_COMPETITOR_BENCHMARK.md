@@ -55,8 +55,8 @@ npm run benchmark:public:prepare -- --source /path/to/CodeFuse-DeBench --out ben
 Run and summarize:
 
 ```bash
-npm run benchmark:public -- --manifest benchmarks/public/codefuse-arm64/manifest.json --output reports/public-benchmark --timeout-ms 120000
-node tools/validation/public-benchmark/report.mjs reports/public-benchmark/summary.json
+npm run benchmark:public -- --manifest benchmarks/public/codefuse-arm64/manifest.json --output /tmp/hex-public-benchmark --timeout-ms 120000
+node tools/validation/public-benchmark/report.mjs /tmp/hex-public-benchmark/summary.json
 ```
 
 ### 2. Fresh Resumable Runner & Per-Function Hard Watchdog (`run-fresh.mjs`)

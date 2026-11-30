@@ -557,7 +557,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
     return rec;
   };
 
-  const recordMethodOnClass = (rec, targetArr, imp, selector, isClassMethod) => {
+  const recordMethodOnClass = (rec, targetArr, imp, selector, isClassMethod, categoryName = null) => {
     let isDup = false;
     if (rec._seenImps !== null) {
       if (rec._seenImps.has(imp)) {
@@ -589,11 +589,12 @@ export function resolveStrippedObjcMethods(opts = {}) {
         className: rec.className,
         selector,
         classMethod: isClassMethod,
+        ...(categoryName ? { categoryName } : {}),
       });
     }
   };
 
-  const ingestMethodList = (mlistVa, rec, isClassMethod) => {
+  const ingestMethodList = (mlistVa, rec, isClassMethod, categoryName = null) => {
     if (mlistVa == null || mlistVa <= 0n || !rec) return;
     const mlistOff = reader.vaToOffset(mlistVa);
     if (mlistOff < 0 || mlistOff + 8 > bytesLen) return;
@@ -622,7 +623,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
             if (impNum >= codeLoNum && impNum < codeHiNum) {
               const selOff = reader.vaToOffsetNum(entryNum + nameRel);
               const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
-              recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod);
+              recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName);
             }
           }
           entryNum += entsize;
@@ -645,7 +646,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
             const selVa = entryVa + BigInt(nameRel);
             const selOff = selVa > 0n ? reader.vaToOffset(selVa) : -1;
             const selector = selOff >= 0 ? resolveSelectorAtOff(selOff, isDirectSelector) : null;
-            recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod);
+            recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName);
           }
         }
         entryVa += stepBig;
@@ -675,7 +676,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
             const strOff = reader.vaToOffsetNum(nameNum);
             if (strOff >= 0) selector = reader.readCStringAtOff(strOff, 256, false);
           }
-          recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod);
+          recordMethodOnClass(rec, targetArr, BigInt(impNum), selector, isClassMethod, categoryName);
         }
         entryOff += entsize;
         idx += stepU32;
@@ -694,7 +695,7 @@ export function resolveStrippedObjcMethods(opts = {}) {
         if (isCodeVa(impVa)) {
           const nameVa = decodeObjcPointerFast(rawName, imageBase, pointerFormat, stripPac, reader);
           const selector = nameVa ? reader.readCStringAtVa(nameVa, 256) : null;
-          recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod);
+          recordMethodOnClass(rec, targetArr, impVa, selector, isClassMethod, categoryName);
         }
       }
       entryOff += entsize;
@@ -829,6 +830,10 @@ export function resolveStrippedObjcMethods(opts = {}) {
       const catOff = reader.vaToOffset(catVa);
       if (catOff < 0 || catOff + 32 > bytesLen) continue;
 
+      const catNameVa = decodeObjcPointerFast(reader.readU64Off(catOff), imageBase, pointerFormat, stripPac, reader);
+      const rawCatName = catNameVa ? reader.readCStringAtVa(catNameVa, 256) : null;
+      const categoryName = isValidClassName(rawCatName) ? rawCatName : null;
+
       const clsVa = decodeObjcPointerFast(reader.readU64Off(catOff + 8), imageBase, pointerFormat, stripPac, reader);
       if (clsVa == null) continue;
       const className = readClassNameFromClassVa(clsVa);
@@ -839,10 +844,10 @@ export function resolveStrippedObjcMethods(opts = {}) {
       if (!rec) break;
 
       const instMlistVa = decodeObjcPointerFast(reader.readU64Off(catOff + 16), imageBase, pointerFormat, stripPac, reader);
-      if (instMlistVa) ingestMethodList(instMlistVa, rec, false);
+      if (instMlistVa) ingestMethodList(instMlistVa, rec, false, categoryName);
 
       const clsMlistVa = decodeObjcPointerFast(reader.readU64Off(catOff + 24), imageBase, pointerFormat, stripPac, reader);
-      if (clsMlistVa) ingestMethodList(clsMlistVa, rec, true);
+      if (clsMlistVa) ingestMethodList(clsMlistVa, rec, true, categoryName);
     }
   }
 

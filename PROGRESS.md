@@ -4,7 +4,7 @@
 
 ## 1. 統合 C++20/WASM エンジン (`wasm/hex_engine.wasm`)
 
-- **成果物**: `wasm/hex_engine.wasm`（1,347,082 bytes / 1.28 MiB、gzip 408,582 bytes）および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
+- **成果物**: `wasm/hex_engine.wasm`（1,347,082 bytes / 1.28 MiB、gzip 407,480 bytes（約 398 KiB））および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
 - **ビルド構成**: Freestanding C++20（55 ユニット [本体 52 + デマングラ 3]・232 エクスポート [1 memory + 231 functions]・0 外部インポート・初期線形メモリ 9.375 MiB [150 pages]・Emscripten 不使用）
 - **ABI バージョン**: `0x00010000`（[`ABI.md`](ABI.md)）
 - **実行方針**: C++20/WASM エンジン（`wasm/hex_engine.wasm`）を唯一のプライマリ実行エンジン（WASM-first）とし、JS フォールバックおよび 0-diff パリティ制約を持たない
@@ -47,6 +47,6 @@
 
 - 統合フルゲート: `node scripts/run-quiet-command.mjs --label check -- npm run check`
 - 能力真実性・事前検証: `NODE_OPTIONS=--experimental-global-webcrypto node --test tests/phase6/foundation/capability-truth.test.mjs tests/phase9/foundation/preflight.test.mjs`
-- C++/WASM 差分・パフォーマンス: `npm run performance:test`
+- パフォーマンス・WASM ゲート: `npm run performance:test`
 - モジュール境界・リント・フェーズ6: `npm run lint` / `npm run module-boundaries:test` / `npm run phase6:test`
 - Userscript / 認証: `npm run userscript:test` / `npm run auth:test`

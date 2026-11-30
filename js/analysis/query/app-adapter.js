@@ -951,6 +951,21 @@ export function decompilerOptionsFromQuery(options = {}) {
   return forwarded;
 }
 
+function decompilerQueryOptionsKey(options = {}) {
+  const opts = decompilerOptionsFromQuery(options);
+  const keys = Object.keys(opts).sort();
+  if (!keys.length) return '';
+  return keys.map((k) => `${k}:${String(opts[k])}`).join(',');
+}
+
+function cxxIndexCacheKey(app, options = {}) {
+  if (!supportsArm64SemanticAnalysis(architectureOf(app))) return 'none';
+  const entry = ensureCxxEvidenceProviderForApp(app);
+  const settled = entry?.__settled === true ? '1' : '0';
+  const awaitCxx = options?.awaitCxxIndex === true ? '1' : '0';
+  return `${settled}:${awaitCxx}`;
+}
+
 function storeValue(app, key) {
   try { return typeof app?.store?.get === 'function' ? app.store.get(key) : (app?.store?.[key] ?? null); }
   catch { return null; }
@@ -2171,19 +2186,25 @@ export function createAppAnalysisQueryAdapter(app) {
         }
         const liveEpoch = app?._livePropagationEpoch ?? 0;
         const symGen = app?.symbols?.gen ?? 0;
+        const projRev = app?.projectRevision ?? 0;
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
+        const queryOptsKey = decompilerQueryOptionsKey(options);
+        const cxxKey = cxxIndexCacheKey(app, options);
         const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
         if (
           cachedRebuild
           && cachedRebuild.epoch === liveEpoch
           && cachedRebuild.symGen === symGen
+          && cachedRebuild.projRev === projRev
           && cachedRebuild.protoSig === protoSig
           && cachedRebuild.objcSyntax === objcSyntaxKey
+          && cachedRebuild.queryOptsKey === queryOptsKey
+          && cachedRebuild.cxxKey === cxxKey
         ) {
           return publish(cachedRebuild.projection, result.status?.completeness, functionStatus);
         }
-        rebuildCacheMeta = { epoch: liveEpoch, symGen, protoSig, objcSyntax: objcSyntaxKey };
+        rebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: objcSyntaxKey, queryOptsKey, cxxKey };
       }
       if (!result?.value?.model) return unsupported(id, result?.status?.reason || 'decompiler-projection-unavailable');
       // Only positive return evidence is forwarded: `false` would force a void
@@ -2202,8 +2223,10 @@ export function createAppAnalysisQueryAdapter(app) {
         cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
       );
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
+      const postCxxKey = cxxIndexCacheKey(app, options);
+      if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
         : null;
       const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
@@ -2289,18 +2312,22 @@ export function createAppAnalysisQueryAdapter(app) {
           } else {
             const liveEpoch = app?._livePropagationEpoch ?? 0;
             const symGen = app?.symbols?.gen ?? 0;
+            const projRev = app?.projectRevision ?? 0;
             const protoSig = prototypeSignatureKey(functionPrototype);
+            const queryOptsKey = decompilerQueryOptionsKey(options);
             const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
             if (
               cachedRebuild
               && cachedRebuild.epoch === liveEpoch
               && cachedRebuild.symGen === symGen
+              && cachedRebuild.projRev === projRev
               && cachedRebuild.protoSig === protoSig
               && cachedRebuild.objcSyntax === requestedObjcSyntax
+              && cachedRebuild.queryOptsKey === queryOptsKey
             ) {
               producer = cachedRebuild.projection;
             } else {
-              tuRebuildCacheMeta = { epoch: liveEpoch, symGen, protoSig, objcSyntax: requestedObjcSyntax };
+              tuRebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: requestedObjcSyntax, queryOptsKey };
             }
           }
         }
