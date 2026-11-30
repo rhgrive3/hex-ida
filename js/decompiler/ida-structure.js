@@ -27,6 +27,8 @@
  * cmt, kind, blank }); `code` has string literals and block comments masked.
  */
 
+import { findTopComparisonWasm, negateConditionWasm, analyseCfgWasm } from './ida-structure-wasm-bridge.js';
+
 const CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:(?:\s*__hexlit\d+__)*$/;
 const DEFAULT_RE = /^default\s*:(?:\s*__hexlit\d+__)*$/;
 const STATE_VAR_SRC = '__(?:hex_)?state\\d*';
@@ -125,6 +127,8 @@ function couldBeFloatExpr(expr, isFloat) {
 }
 
 function findTopComparison(expr) {
+  const wasmRes = findTopComparisonWasm(expr);
+  if (wasmRes !== undefined) return wasmRes;
   let found = null;
   let depth = 0;
   const len = expr.length;
@@ -162,6 +166,8 @@ const INVERT_REL = { '<': '>=', '<=': '>', '>': '<=', '>=': '<' };
  * floating-point (because `!(NaN < x)` is true while `NaN >= x` is false).
  */
 function negateCondition(cond, isFloat, customNegate = null) {
+  const wasmRes = negateConditionWasm(cond, isFloat, customNegate);
+  if (wasmRes != null) return wasmRes;
   const s = stripOuterParens(cond);
   if (!s) return cond;
   if (s.charCodeAt(0) === 33) { // '!'
@@ -1895,8 +1901,17 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
     if (!seenStates.has(init)) return null;
 
     const { blocks, caseBlock } = lowerAll(cases, exitPart.nodes, exitState);
-    const entry = threadJumps(blocks, caseBlock.get(init).id);
-    const g = analyse(blocks, entry);
+    const initId = caseBlock.get(init).id;
+    const wasmCfg = analyseCfgWasm(blocks, initId, hasSideEffectCond);
+    let entry;
+    let g;
+    if (wasmCfg) {
+      entry = wasmCfg.entry;
+      g = wasmCfg.graph;
+    } else {
+      entry = threadJumps(blocks, initId);
+      g = analyse(blocks, entry);
+    }
     let tree;
     try {
       tree = structure(blocks, entry, g, helpers.isVoid === true);
