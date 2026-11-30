@@ -2538,7 +2538,7 @@ static void process_insn(
     } else {
       if (opc == 2u) { scale = 8u; bits = 64u; }
       else if (opc == 0u) { scale = 4u; bits = 32u; }
-      else if (opc == 1u && is_load) { scale = 4u; bits = 32u; is_ldpsw = true; }
+      else if (opc == 1u && is_load && mode != 0u) { scale = 4u; bits = 32u; is_ldpsw = true; }
       else valid_pair = false;
     }
 
@@ -2658,31 +2658,41 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rt = w & 31u;
 
+    const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
+    const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
+    const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;  // 0=unscaled, 1=post, 2=unpriv, 3=pre
+
     bool is_load = false;
     bool is_signed = false;
     uint32_t bits = 64u;
     uint32_t scale = 8u;
-    bool valid_ldst = true;
-    if (is_fp) {
-      if (size_f == 0u && (opc & 2u) != 0u) { bits = 128u; scale = 16u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 0u && (opc & 2u) == 0u) { bits = 8u; scale = 1u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 1u && (opc & 2u) == 0u) { bits = 16u; scale = 2u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 2u && (opc & 2u) == 0u) { bits = 32u; scale = 4u; is_load = (opc & 1u) != 0u; }
-      else if (size_f == 3u && (opc & 2u) == 0u) { bits = 64u; scale = 8u; is_load = (opc & 1u) != 0u; }
-      else valid_ldst = false;
-    } else {
-      // PRFM (prefetch memory): size=3, opc=2 -> hardware hint, does not write rt.
-      if (size_f == 3u && opc == 2u) return;
-      is_load = (opc != 0u);
-      is_signed = (opc >= 2u);
-      bits = 8u << size_f;
-      scale = 1u << size_f;
+    bool valid_ldst = !(is_regoff && ((w >> 14u) & 1u) == 0u);
+    if (valid_ldst) {
+      if (is_fp) {
+        if (!is_uoff && !is_regoff && idx_mode == 2u) valid_ldst = false;  // no SIMD/FP unprivileged LDTR/STTR
+        else if (size_f == 0u && (opc & 2u) != 0u) { bits = 128u; scale = 16u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 0u && (opc & 2u) == 0u) { bits = 8u; scale = 1u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 1u && (opc & 2u) == 0u) { bits = 16u; scale = 2u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 2u && (opc & 2u) == 0u) { bits = 32u; scale = 4u; is_load = (opc & 1u) != 0u; }
+        else if (size_f == 3u && (opc & 2u) == 0u) { bits = 64u; scale = 8u; is_load = (opc & 1u) != 0u; }
+        else valid_ldst = false;
+      } else {
+        if (size_f >= 2u && opc == 3u) {
+          valid_ldst = false;  // ARMv8-A unallocated GPR Load/Store (size=2/3, V=0, opc=3)
+        } else if (size_f == 3u && opc == 2u) {
+          // PRFM (unsigned offset, unscaled PRFUM idx_mode==0, or register offset with bit14==1).
+          // Pre-index (idx_mode==3), post-index (idx_mode==1), and unprivileged (idx_mode==2) are unallocated.
+          if (is_uoff || is_regoff || idx_mode == 0u) return;
+          valid_ldst = false;
+        } else {
+          is_load = (opc != 0u);
+          is_signed = (opc >= 2u);
+          bits = 8u << size_f;
+          scale = 1u << size_f;
+        }
+      }
     }
     if (valid_ldst) {
-
-    const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
-    const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
-    const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;  // 0=unscaled, 1=post, 3=pre
     const int64_t disp = is_uoff
         ? static_cast<int64_t>(((w >> 10u) & 0xFFFu) * scale)
         : (is_regoff ? 0LL : sign_extend((w >> 12u) & 0x1FFu, 9u));
@@ -9429,15 +9439,27 @@ static void analyze_sp_promotion(
         if (rn == 31u && (mode == 1u || mode == 3u)) {
           const uint32_t opc = (w >> 30u) & 3u;
           const bool is_fp = ((w >> 26u) & 1u) != 0u;
-          const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
-          uint32_t scale = is_fp ? (4u << opc) : ((opc == 2u) ? 8u : 4u);
-          next_off += imm7 * static_cast<int64_t>(scale);
+          const bool is_load = ((w >> 22u) & 1u) != 0u;
+          const bool valid_pair = (opc != 3u) && (is_fp || opc != 1u || is_load);
+          if (valid_pair) {
+            const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
+            uint32_t scale = is_fp ? (4u << opc) : ((opc == 2u) ? 8u : 4u);
+            next_off += imm7 * static_cast<int64_t>(scale);
+          }
         }
       } else if ((w & 0x3B200000u) == 0x38000000u && (w & 0x3B200C00u) != 0x38200800u) {
         const uint32_t idx_mode = (w >> 10u) & 3u;
         const uint32_t rn = (w >> 5u) & 31u;
         if (rn == 31u && (idx_mode == 1u || idx_mode == 3u)) {
-          next_off += sign_extend((w >> 12u) & 0x1FFu, 9u);
+          const uint32_t size_f = (w >> 30u) & 3u;
+          const bool is_fp = ((w >> 26u) & 1u) != 0u;
+          const uint32_t opc = (w >> 22u) & 3u;
+          const bool valid_ldst = is_fp
+              ? !(size_f != 0u && (opc & 2u) != 0u)
+              : (!(size_f >= 2u && opc == 3u) && !(size_f == 3u && opc == 2u));
+          if (valid_ldst) {
+            next_off += sign_extend((w >> 12u) & 0x1FFu, 9u);
+          }
         }
       }
 
@@ -9582,7 +9604,7 @@ static void analyze_sp_promotion(
       } else {
         if (opc == 2u) { scale = 8u; bits = 64u; }
         else if (opc == 0u) { scale = 4u; bits = 32u; }
-        else if (opc == 1u && is_load) { scale = 4u; bits = 32u; }
+        else if (opc == 1u && is_load && mode != 0u) { scale = 4u; bits = 32u; }
         else valid = false;
       }
       if (!valid || bits > 64u) { unpromoted_sp_access = true; continue; }
@@ -9602,12 +9624,23 @@ static void analyze_sp_promotion(
       const bool is_fp = ((w >> 26u) & 1u) != 0u;
       const uint32_t opc = (w >> 22u) & 3u;
       const uint32_t rt = w & 31u;
-      if (!is_fp && size_f == 3u && opc == 2u) continue;  // PRFM
       const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
       const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
+      const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;
+      if (is_regoff && ((w >> 14u) & 1u) == 0u) { unpromoted_sp_access = true; continue; }
+      if (!is_fp && size_f >= 2u && opc == 3u) { unpromoted_sp_access = true; continue; }
+      if (!is_fp && size_f == 3u && opc == 2u) {
+        if (is_uoff || is_regoff || idx_mode == 0u) continue;  // valid PRFM / PRFUM
+        unpromoted_sp_access = true;
+        continue;
+      }
       if (is_regoff) return;  // dynamic [sp, xM] escapes SP
       uint32_t bits = 64u, scale = 8u;
       if (is_fp) {
+        if ((!is_uoff && idx_mode == 2u) || (size_f != 0u && (opc & 2u) != 0u)) {
+          unpromoted_sp_access = true;
+          continue;
+        }
         if (size_f == 0u && (opc & 2u) != 0u) { unpromoted_sp_access = true; continue; }
         if (size_f == 0u || size_f == 1u) { unpromoted_sp_access = true; continue; }
         bits = (size_f == 2u) ? 32u : 64u;
@@ -9617,7 +9650,6 @@ static void analyze_sp_promotion(
         bits = 8u << size_f;
         scale = 1u << size_f;
       }
-      const uint32_t idx_mode = (!is_uoff) ? ((w >> 10u) & 3u) : 0u;
       const int64_t disp = is_uoff
           ? static_cast<int64_t>(((w >> 10u) & 0xFFFu) * scale)
           : sign_extend((w >> 12u) & 0x1FFu, 9u);
