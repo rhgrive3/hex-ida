@@ -1715,3 +1715,160 @@ test('W4-G5: idaStyleText grouped zero-init pointer declarations repeat * on eve
   assert.match(out, /\*\s*(?:p1|v\d+)\s*=\s*0/);
   assert.match(out, /\*\s*(?:p2|v\d+)\s*=\s*0/);
 });
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 16. Wave 5 — POSIX Extern-uint64 Casts, Array Index Casts & Statement Guards
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W5-P1: POSIX setsockopt/bind/listen preserve (int) cast so -1 is not compared as unsigned uint64 >= 0 (param_socket_create)', () => {
+  const src = `int param_socket_create(int a1, void *a2, unsigned int a3)
+{
+    int opt = 1;
+    if ((int)setsockopt(a1, 1, 2, &opt, 4) < 0) {
+        return -1;
+    }
+    if ((int)bind(a1, a2, a3) >= 0) {
+        if ((int)listen(a1, 16) < 0) {
+            return -1;
+        }
+        return a1;
+    }
+    return -1;
+}`;
+  const out = run(src);
+  // Stripping (int) turns `(int)bind(...) >= 0` on an `extern uint64 bind();` into always-true `bind(...) >= 0`
+  // and `(int)setsockopt(...) < 0` / `(int)listen(...) < 0` into always-false unsigned comparisons!
+  assert.match(out, /\(int\)\s*setsockopt\(/);
+  assert.match(out, /\(int\)\s*bind\(/);
+  assert.match(out, /\(int\)\s*listen\(/);
+  assert.doesNotMatch(out, /if\s*\(\s*bind\([^)]*\)\s*>=\s*0\s*\)/);
+  assert.doesNotMatch(out, /if\s*\(\s*setsockopt\([^)]*\)\s*<\s*0\s*\)/);
+  assert.doesNotMatch(out, /(?:return|if\s*\()\s*listen\([^)]*\)\s*<\s*0/);
+});
+
+test('W5-P2: liftReexecutableText preserves (int) cast on extern uint64 bind/setsockopt/listen (call_socket_create)', () => {
+  const src = `extern uint64 setsockopt();
+extern uint64 bind();
+extern uint64 listen();
+uint64 call_socket_create(uint64 a1, uint64 a2, uint64 a3)
+{
+    int opt = 1;
+    if ((int)setsockopt(a1, 1, 2, &opt, 4) < 0) {
+        return (uint64)-1;
+    }
+    if ((int)bind(a1, a2, a3) >= 0) {
+        if ((int)listen(a1, 16) < 0) {
+            return (uint64)-1;
+        }
+        return a1;
+    }
+    return (uint64)-1;
+}`;
+  const { code, applied } = liftReexecutableText(src);
+  assert.equal(applied, true);
+  assert.match(code, /extern uint64 bind\(\);/);
+  assert.match(code, /\(int\)\s*setsockopt\(/);
+  assert.match(code, /\(int\)\s*bind\(/);
+  assert.match(code, /\(int\)\s*listen\(/);
+  assert.doesNotMatch(code, /if\s*\(\s*bind\([^)]*\)\s*>=\s*0\s*\)/);
+});
+
+test('W5-I1: signed-to-unsigned array index cast arr[(unsigned int)i] keeps (unsigned int) when i is signed int', () => {
+  const src = `int w5_idx_u32_cast(int *arr, int i)
+{
+    return arr[(unsigned int)i];
+}`;
+  const out = run(src);
+  // For negative signed `int i = -1`, `arr[(unsigned int)i]` indexes `0xFFFFFFFFu`, NOT `arr[-1]`.
+  assert.match(out, /arr\[\(unsigned int\)\s*i\]/);
+  assert.doesNotMatch(out, /arr\[\s*i\s*\]/);
+});
+
+test('W5-I2: signed widening array index cast arr[(__int64)i] on signed int i is safe to simplify to arr[i]', () => {
+  const src = `int w5_idx_i64_cast(int *arr, int i)
+{
+    return arr[(__int64)i];
+}`;
+  const out = run(src);
+  // Sign-extending signed `int i` to `__int64` preserves the exact index value for all int inputs.
+  assert.match(out, /arr\[\s*i\s*\]/);
+  assert.doesNotMatch(out, /arr\[\(__int64\)\s*i\]/);
+});
+
+test('W5-G1: readsMemory global guard prevents forwarding v = global_1234 past a mutating call', () => {
+  const srcStmt = `int w5_global_stmt_across_call(void)
+{
+    int v = 0;
+    v = global_1234;
+    mutate_globals();
+    return v + global_1234;
+}`;
+  const outStmt = run(srcStmt);
+  assert.match(outStmt, /mutate_globals\(\)/);
+  assert.doesNotMatch(outStmt, /return\s+global_1234\s*\+\s*global_1234\s*;/);
+  assert.doesNotMatch(outStmt, /return\s+2\s*\*\s*global_1234\s*;/);
+
+  const srcDecl = `int w5_global_decl_across_call(void)
+{
+    int v = global_1234;
+    mutate_globals();
+    return v + global_1234;
+}`;
+  const outDecl = run(srcDecl);
+  assert.match(outDecl, /mutate_globals\(\)/);
+  assert.doesNotMatch(outDecl, /return\s+global_1234\s*\+\s*global_1234\s*;/);
+  assert.doesNotMatch(outDecl, /return\s+2\s*\*\s*global_1234\s*;/);
+});
+
+test('W5-G2: readsMemory global guard prevents forwarding v = global_1234 past a pointer or direct store', () => {
+  const srcPtrStore = `int w5_global_across_ptr_store(int *a1)
+{
+    int v = 0;
+    v = global_1234;
+    *a1 = 99;
+    return v;
+}`;
+  const outPtrStore = run(srcPtrStore);
+  // `*a1 = 99` may alias `global_1234`; forwarding `v` into `return global_1234;` would read 99 instead of old value.
+  assert.match(outPtrStore, /\*a1\s*=\s*99;/);
+  assert.doesNotMatch(outPtrStore, /return\s+global_1234\s*;/);
+
+  const srcDirectStore = `int w5_global_across_direct_store(void)
+{
+    int v = global_1234;
+    global_1234 = 99;
+    return v;
+}`;
+  const outDirectStore = run(srcDirectStore);
+  assert.match(outDirectStore, /global_1234\s*=\s*99;/);
+  assert.doesNotMatch(outDirectStore, /return\s+global_1234\s*;/);
+});
+
+test('W5-S1: isSimpleStmt semicolon guard prevents treating multi-statement line a = 1; b = 2; as one simple assignment', () => {
+  const src = `int w5_multi_stmt_assign(int a1)
+{
+    int a = 0;
+    int b = 0;
+    a = 1; b = 2;
+    return a + b + a1;
+}`;
+  const out = run(src);
+  // Must NOT treat `a = 1; b = 2;` as `a = (1; b = 2)` and substitute a malformed RHS into `return`.
+  assert.match(out, /a\s*=\s*1;\s*b\s*=\s*2;/);
+  assert.doesNotMatch(out, /return\s+[^;]*;[^;]*;/);
+  assert.match(out, /return\s+a\s*\+\s*b\s*\+\s*a1\s*;/);
+});
+
+test('W5-S2: isSimpleStmt semicolon guard prevents dead-store elimination of multi-statement line with side effect', () => {
+  const src = `int w5_multi_stmt_dse_guard(int a1)
+{
+    int a = 0;
+    a = 1; side_effect(a);
+    a = a1 + 2;
+    return a;
+}`;
+  const out = run(src);
+  // `a = 1; side_effect(a);` must NOT be treated as a simple dead assignment to `a` and deleted.
+  assert.match(out, /a\s*=\s*1;\s*side_effect\(a\);/);
+  assert.match(out, /side_effect\(a\)/);
+});
