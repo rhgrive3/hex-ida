@@ -179,8 +179,8 @@ function mask(text) {
 }
 
 function unmask(code, lits) {
-  if (!lits || !lits.length) return code;
-  return code.replace(/__hexlit(\d+)__/g, (_, n) => lits[Number(n)] ?? '');
+  if (!code.includes('__hexlit')) return code;
+  return code.replace(/__hexlit(\d+)__/g, (_, n) => lits?.[Number(n)] ?? '');
 }
 
 /** Index of the `)` matching the `(` at `open`, or -1. */
@@ -906,7 +906,7 @@ const RE_W7_ADDR_DEREF_HEAD = /(^|[^A-Za-z0-9_&])\*\(\s*((?:(?:const|unsigned|si
 const RE_W7_SAME_TYPE_DEREF = /(^|[^A-Za-z0-9_&])\*\(\s*((?:(?:const|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+|\s+int|\s+short|\s+char)?)\s*\*\s*\)\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*([^()]+?)\s*\)|([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[([.]))/g;
 const RE_W7_BYTE_PTR_DEREF = /(^|[^A-Za-z0-9_&])\*\(\s*((?:(?:const|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+|\s+int|\s+short|\s+char)?)\s*\*\s*\)\s*\(\s*\(\s*(?:const\s+)?(?:unsigned __int8|_BYTE|char)\s*\*\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(\d+)\s*\)/g;
 const RE_W7_DEREF_CAST_ADD = /(^|[^A-Za-z0-9_&])\*\(\s*\(\s*((?:(?:const|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+|\s+int|\s+short|\s+char)?)\s*\*\s*\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*([^()]+?)\s*\)/g;
-const RE_W7_CHAINED_PTR_U64 = /(\([^()]*\*\s*\))\s*\(unsigned __int64\)\s*/g;
+const RE_W7_CHAINED_PTR_U64 = /(\(\s*(?:(?:const|unsigned|signed|struct|union|volatile)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*\s*\*+\s*\))\s*\(unsigned __int64\)\s*/g;
 const RE_W7_U8_MASK = /\(unsigned __int8\)\s*(\([^()]+&\s*(?:0[xX][0-9A-Fa-f]{1,2}|\d{1,3})\s*\))/g;
 const RE_W7_U64_CMP_BINOP = /\(unsigned __int64\)\s*(\([^()]+(?:==|!=|<=|>=|<|>)[^()]+\))\s*([|^&+])\s*([A-Za-z_][A-Za-z0-9_]*)\b/g;
 const RE_W7_STORE_CAST = /^(\*\([^;]+?\)\s*[^;=]+?|\*[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*\s*\[[^;]+\]|[A-Za-z_][A-Za-z0-9_]*(?:->|\.)[A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*\(([^()]+)\)(.+);$/;
@@ -4345,7 +4345,7 @@ function idaStyleCore(lines, options) {
               const rhsIsPtr = !!(rhsT && rhsT.includes('*'));
               const rhsIs64 = !!(rhsT && !FLOAT_TYPES.has(rhsT) && intInfo(rhsT)?.w === 64);
               const rhsIsSubCall = /^sub_[0-9A-Fa-f]+\s*\(/.test(unwP) && matchParen(unwP, unwP.indexOf('(')) === unwP.length - 1;
-              if ((lhsT.includes('*') && sameType(castT, lhsT) && (rhsIsPtr || rhsIs64 || rhsIsSubCall))
+              if ((lhsT.includes('*') && sameType(castT, lhsT) && (rhsIsPtr || rhsIsSubCall))
                 || (sameType(lhsT, 'unsigned __int64') && sameType(castT, 'unsigned __int64') && rhsIsPtr)) {
                 next = `${asgP.lhs} = ${unwP};`;
               }

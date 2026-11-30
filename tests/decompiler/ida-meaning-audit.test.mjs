@@ -2611,3 +2611,27 @@ test('W7-P6: O0 stack-spilled integer flag/counter parameter with only `!x` and 
   assert.doesNotMatch(sig, /\*\s*a1\b/);
   assert.match(out, /\ba1\s*\+\s*1\b/);
 });
+
+test('W7-R1: folding unknown_call(/* arguments unknown */) into return never leaks __hexlit token', () => {
+  const src = `uint64 unknown_call ();
+uint64 call_func_ptr(uint64 a1, uint64 a2)
+{
+    uint64 call_0;
+    call_0 = unknown_call(/* arguments unknown */);
+    return call_0;
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /__hexlit\d+__/);
+  assert.match(out, /return unknown_call\(\s*\);/);
+});
+
+test('W7-R2: chained pointer cast polish never strips parameter list from function-pointer casts', () => {
+  const src = `int call_cb(uint64 a1)
+{
+    uint64 v2 = a1;
+    return v2 == 0 ? -1 : ((uint64 (*)(uint64))(uintptr_t)v2)(0);
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /\(\*\)\)\s*v2/);
+  assert.match(out, /\(\*\)\(unsigned __int64\)/);
+});
