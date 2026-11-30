@@ -208,6 +208,49 @@ export function rewriteWrapperWithDecl(wrapper, realDeps, funcHead) {
   return String(wrapper).replace(/#include\s+"[^"]+\.c"/, () => declBlock);
 }
 
+const C_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripCComments(src) {
+  return String(src ?? '').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
+}
+
+function definesCFunction(source, name) {
+  if (!C_IDENT_RE.test(name)) return false;
+  const cleaned = stripCComments(source);
+  const re = new RegExp(`(?:^|\\n)[^\\n;#]*\\b${escapeRegExp(name)}\\s*\\([^;{}]*\\)\\s*\\{`);
+  return re.test(cleaned);
+}
+
+/**
+ * Builds the C translation unit for decompiled output:
+ *  1. Includes `<stdint.h>`, `<stddef.h>`, and `<stdbool.h>` after `realDeps`
+ *     so fixed-width integer types used by emitted bitcast helpers (such as
+ *     `uint32_t` / `uint64_t`) are always defined even when `realDeps` omits
+ *     `<stdint.h>`.
+ *  2. When the original symbol `funcName` starts with `_` and the decompiler
+ *     stripped leading underscore(s) from the emitted C function name, appends
+ *     an ELF symbol alias so `driver.cpp` links cleanly against `funcName`.
+ */
+export function buildDecompiledSource(realDeps, decompiledCode, funcName) {
+  const deps = String(realDeps ?? '');
+  const code = String(decompiledCode ?? '');
+  const stdHeaders = '#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>';
+  let alias = '';
+  const target = String(funcName ?? '').trim();
+  if (C_IDENT_RE.test(target) && target.startsWith('_') && !definesCFunction(code, target)) {
+    const candidates = [target.slice(1), target.replace(/^_+/, '')];
+    const emitted = candidates.find((c, i) => c && candidates.indexOf(c) === i && definesCFunction(code, c));
+    if (emitted) {
+      alias = `\n__asm__(".globl ${target}\\n.set ${target}, ${emitted}\\n");`;
+    }
+  }
+  return `${deps}\n${stdHeaders}\n${code}${alias}\n`;
+}
+
 export function buildIoInputJson(ioEntry) {
   const obj = {};
   const vars = ioEntry?.var || [];
@@ -384,7 +427,7 @@ async function runOneCase({ task, opt, outDir }) {
     fs.mkdirSync(pDir, { recursive: true });
     const r = await compileAndRunWrapper({
       workDir: pDir,
-      cCode: `${task.realDeps}\n${text}\n`,
+      cCode: buildDecompiledSource(task.realDeps, text, task.funcName),
       realDeps: task.realDeps,
       funcHead,
       wrapper: task.realExeWrapper,

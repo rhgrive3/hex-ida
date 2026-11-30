@@ -1684,9 +1684,11 @@ function idaStyleCore(lines, options) {
       }
       if (n.indent > ind) return false;
       if (/^return\b/.test(n.code)) return countIdent(n.code, name) === 0;
+      if (/^(?:continue|break|goto)\b/.test(n.code)) return false;
       if (/\{$/.test(n.code)) {
         const end = skipBlock(rs, j);
         if (end < 0 || mentions(rs, j, end, name)) return false;
+        if (rs.slice(j, end).some((x) => /\b(?:continue|break|goto)\b/.test(x.code))) return false;
         j = end;
         continue;
       }

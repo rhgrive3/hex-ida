@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  buildDecompiledSource,
   externalizeFuncDef,
   extractFuncHead,
   rewriteWrapperInclude,
@@ -66,11 +67,56 @@ test('run-exebench helpers externalize static defs, build separate-link decls, a
   assert.deepEqual(expectedObj, { returnv: [10, 20] });
 });
 
+test('buildDecompiledSource injects stdint/stddef/stdbool headers and aliases stripped leading-underscore symbols', () => {
+  const withFloatHelpers = buildDecompiledSource(
+    '#include <math.h>\n#include <string.h>\n# 1 ',
+    'static inline uint32_t __hex_f32_to_u32(float f) { return 0; }\nvoid vec4MulMtx(void) {}',
+    'vec4MulMtx',
+  );
+  const stdintIdx = withFloatHelpers.indexOf('#include <stdint.h>');
+  const stddefIdx = withFloatHelpers.indexOf('#include <stddef.h>');
+  const stdboolIdx = withFloatHelpers.indexOf('#include <stdbool.h>');
+  const helperIdx = withFloatHelpers.indexOf('__hex_f32_to_u32');
+  assert.ok(stdintIdx > 0 && stdintIdx < helperIdx);
+  assert.ok(stddefIdx > 0 && stddefIdx < helperIdx);
+  assert.ok(stdboolIdx > 0 && stdboolIdx < helperIdx);
+  assert.ok(!withFloatHelpers.includes('__asm__('));
+
+  const strippedSingle = buildDecompiledSource(
+    '#include <stdarg.h>\n',
+    'typedef __UINT64_TYPE__ uint64;\nuint64 prtl10(uint64 a1, uint64 a2)\n{\n  return a1;\n}',
+    '_prtl10',
+  );
+  assert.ok(strippedSingle.includes('__asm__(".globl _prtl10\\n.set _prtl10, prtl10\\n");'));
+
+  const strippedDouble = buildDecompiledSource(
+    '',
+    'int inverse_scale(int a)\n{\n  return a;\n}',
+    '__inverse_scale',
+  );
+  assert.ok(strippedDouble.includes('__asm__(".globl __inverse_scale\\n.set __inverse_scale, inverse_scale\\n");'));
+
+  const alreadyDefined = buildDecompiledSource(
+    '',
+    'double _vect(double x)\n{\n  return x;\n}',
+    '_vect',
+  );
+  assert.ok(!alreadyDefined.includes('__asm__('));
+
+  const commentOnlyMention = buildDecompiledSource(
+    '',
+    '// vect(a) {\nint sub_400800(int a)\n{\n  return a;\n}',
+    '_vect',
+  );
+  assert.ok(!commentOnlyMention.includes('__asm__('));
+});
+
 test('run-exebench passes linked driver.elf to subject, links func.o separately, and records diagnostic logs', () => {
   const src = fs.readFileSync(path.join(ROOT, 'tools/validation/reexec/run-exebench.mjs'), 'utf8');
   assert.match(src, /\[SUBJECT,\s*orig\.exePath,\s*task\.funcName\]/);
   assert.doesNotMatch(src, /\[SUBJECT,\s*orig\.objPath,/);
   assert.match(src, /cppPath,\s*objPath,/);
+  assert.match(src, /buildDecompiledSource\(task\.realDeps,\s*text,\s*task\.funcName\)/);
   assert.match(src, /rawLog:\s*logs\.raw/);
   assert.match(src, /cleanLog:\s*logs\.clean/);
 });
