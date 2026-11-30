@@ -264,3 +264,76 @@ test('scales linearly on 1600-line functions with long lines', () => {
   assert.equal(out.length, input.length);
   assert.ok(elapsedMs < 250, `expected <250ms for 1600 lines, got ${elapsedMs.toFixed(2)}ms`);
 });
+
+test('fortified *_chk calls stringify format/ptr args while protecting flag and size args', () => {
+  const stringAt = (raw) => {
+    const s = String(raw);
+    if (s.includes('320')) return 'size-trap';
+    if (s.includes('3B8')) return 'count=%d\n';
+    if (s.includes('400')) return '%s';
+    return null;
+  };
+  const input = [
+    rec('__printf_chk(1, 0x3B8, v1);'),
+    rec('__printf_chk(0x320, 0x3B8, v1);'),
+    rec('__snprintf_chk(buf, 0x320, 1, 0x320, 0x400, v1);'),
+    rec('__memcpy_chk(dst, src, 0x320, 0x320);'),
+  ];
+  const out = annotateNames(input, { stringAt });
+  assert.ok(out);
+  const lines = render(out).split('\n');
+  assert.equal(lines[0], '__printf_chk(1, "count=%d\\n", v1);');
+  assert.equal(lines[1], '__printf_chk(0x320, "count=%d\\n", v1);');
+  assert.equal(lines[2], '__snprintf_chk(buf, 0x320, 1, 0x320, "%s", v1);');
+  assert.equal(lines[3], '__memcpy_chk(dst, src, 0x320, 0x320);');
+  assert.equal(annotateNames(out, { stringAt }), null);
+});
+
+test('straight-line string-pointer variable tracking annotates pointer call uses and resets on control flow/reassignment', () => {
+  const strings = new Map([
+    [0x2E2Dn, 'CF-L2-03: %d\n'],
+    [0x2E4An, 'CF-L2-04: %d\n'],
+  ]);
+  const stringAt = (raw) => {
+    const cleaned = String(raw).trim().replace(/^&\s*global_/, '0x').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+    try { return strings.get(BigInt(cleaned)) ?? null; } catch { return null; }
+  };
+  const input = [
+    rec('a1 = &global_2E2D;'),
+    rec('printf(a1, v2);'),
+    rec('__printf_chk(1, a1, 18);'),
+    rec('a1 = v9;'),
+    rec('printf(a1, v2);'),
+    rec('v1 = (const char *)0x2E4A;'),
+    rec('if ( cond )'),
+    rec('printf(v1, v2);'),
+  ];
+  const out = annotateNames(input, { stringAt });
+  assert.ok(out);
+  assert.equal(out[0].cmt, '// "CF-L2-03: %d\\n"');
+  assert.equal(out[1].cmt, '// "CF-L2-03: %d\\n"');
+  assert.equal(out[2].cmt, '// "CF-L2-03: %d\\n"');
+  assert.equal(out[4].cmt, '');
+  assert.equal(out[7].cmt, '');
+  assert.equal(annotateNames(out, { stringAt }), null);
+});
+
+test('annotates 8-byte little-endian ASCII comparisons and clear-sign-bit masks without shift false positives', () => {
+  const input = [
+    rec('if ( *(_QWORD *)stack_buf == 0x68636E65426E6942ULL )'),
+    rec('if ( *(_QWORD *)(stack_buf + 8) != 0x6144207473655420ULL )'),
+    rec('if ( v1 == 0x123456789ABCDEF0ULL )'),
+    rec('*(_DWORD *)stack_buf = (a1 & ~0xFFC0ULL) | (0x64ULL << 6);'),
+    rec('v2 = v1 >> 0x20;'),
+    rec('v3 = v1 & 0x7FFFFFFF;'),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].cmt, '// "BinBench"');
+  assert.equal(out[1].cmt, '// " Test Da"');
+  assert.equal(out[2].cmt, '');
+  assert.equal(out[3].cmt, '');
+  assert.equal(out[4].cmt, '');
+  assert.equal(out[5].cmt, '// clear sign bit');
+  assert.equal(annotateNames(out, {}), null);
+});
