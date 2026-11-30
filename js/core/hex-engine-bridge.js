@@ -730,6 +730,7 @@ export const WASM_GENERAL_LIBC_SPECS = {
   __ctype_b_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_b_loc()', regs: ['x0'], needUintptr: true },
   __ctype_tolower_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_tolower_loc()', regs: ['x0'], needUintptr: true },
   __ctype_toupper_loc: { hdr: '<ctype.h>', ret: 'x0', call: '(uint64)(uintptr_t)__ctype_toupper_loc()', regs: ['x0'], needUintptr: true },
+  __stack_chk_fail: { hdr: null, proto: 'extern void __stack_chk_fail(void);', ret: 'void', call: '__stack_chk_fail()', regs: [] },
   __strcpy_chk: { hdr: '<string.h>', proto: 'extern char *__strcpy_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strcpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
   __stpcpy_chk: { hdr: '<string.h>', proto: 'extern char *__stpcpy_chk(char *, const char *, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__stpcpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
   __strncpy_chk: { hdr: '<string.h>', proto: 'extern char *__strncpy_chk(char *, const char *, size_t, size_t);', ret: 'x0', call: '(uint64)(uintptr_t)__strncpy_chk((char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (size_t)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true },
@@ -879,9 +880,12 @@ export const WASM_GENERAL_LIBC_SPECS = {
   feof: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)feof((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   ferror: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)ferror((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   fgetc: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)fgetc((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  getc: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)getc((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  __uflow: { hdr: '<stdio.h>', proto: 'extern int __uflow(FILE *);', ret: 'x0', call: '(uint64)(int64_t)__uflow((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   ungetc: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)ungetc((int)x0, (FILE *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
   remove: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)remove((const char *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   rename: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)rename((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  unlink: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)unlink((const char *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   cabs: { hdr: '<complex.h>', ret: 'd0', call: 'cabs(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
   cabsf: { hdr: '<complex.h>', ret: 'd0', call: '(double)cabsf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
   carg: { hdr: '<complex.h>', ret: 'd0', call: 'carg(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
@@ -1026,6 +1030,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
   const shstrndx = dv.getUint16(62, true);
   const secs = [];
   const syms = new Map();
+  const globalFuncSyms = new Map();
   if (shoff > 0 && shentsize >= 64 && shoff + shnum * shentsize <= fileBytes.length) {
     let strOff = 0, strSize = 0;
     if (shstrndx < shnum) {
@@ -1057,17 +1062,36 @@ function parseElf64SectionsAndSyms(fileBytes) {
     }
     for (const sec of secs) {
       if ((sec.type === 2 || sec.type === 11) && sec.entsize >= 24 && sec.link < secs.length) {
+        const strSec = secs[sec.link];
+        const symStrOff = strSec ? Number(strSec.offset) : 0;
+        const symStrSize = strSec ? Number(strSec.size) : 0;
         const count = Math.floor(Number(sec.size) / sec.entsize);
         const base = Number(sec.offset);
         for (let i = 0; i < count; i++) {
           const ep = base + i * sec.entsize;
           if (ep + 24 > fileBytes.length) break;
+          const stName = dv.getUint32(ep, true);
           const stInfo = fileBytes[ep + 4];
+          const stBind = stInfo >> 4;
           const stType = stInfo & 0xf;
+          const stShndx = dv.getUint16(ep + 6, true);
           const stValue = dv.getBigUint64(ep + 8, true);
           const stSize = Number(dv.getBigUint64(ep + 16, true));
           if (stType === 2 && stValue > 0n && stSize >= 4) {
             syms.set(stValue, stSize);
+          }
+          if (stType === 2 && stShndx !== 0 && stValue > 0n && (stBind === 1 || stBind === 2) && symStrSize > 0) {
+            const rawSymName = readStr(symStrOff, symStrSize, stName);
+            const cleanSymName = rawSymName.split('@')[0];
+            if (
+              /^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanSymName)
+              && !/^sub_[0-9A-Fa-f]+$/.test(cleanSymName)
+              && !C_RESERVED_IDENTIFIERS.has(cleanSymName)
+            ) {
+              if (stBind === 1 || !globalFuncSyms.has(stValue)) {
+                globalFuncSyms.set(stValue, cleanSymName);
+              }
+            }
           }
         }
       }
@@ -1124,7 +1148,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
       }
     }
   }
-  const info = { secs, syms, relativeRelocs, symbolRelocs };
+  const info = { secs, syms, globalFuncSyms, relativeRelocs, symbolRelocs };
   ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
@@ -2666,15 +2690,49 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     }
     return { code: res, matched: true };
   };
+  const HEX_UNUSED_GUARD_RE = /#ifndef __HEX_UNUSED\n#if defined\(__GNUC__\) \|\| defined\(__clang__\)\n#define __HEX_UNUSED __attribute__\(\(unused\)\)\n#else\n#define __HEX_UNUSED\n#endif\n#endif\n?/g;
+  const HEX_ANY_ARGS_GUARD_RE = /#ifndef __HEX_ANY_ARGS\n#if defined\(__STDC_VERSION__\) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS \.\.\.\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\n?/g;
+  const HEX_INLINE_HELPER_LINE_RE = /^static inline (?:__HEX_UNUSED\s+)?(?:float|double|uint32_t|uint64_t|int32_t|int64_t|uint64|int)\s+(__hex_[A-Za-z0-9_]+)\s*\(/;
+  const dedupeHexPreambleBlocks = (codeStr) => {
+    let seenUnused = false;
+    let seenAnyArgs = false;
+    let res = codeStr.replace(HEX_UNUSED_GUARD_RE, (m) => {
+      if (seenUnused) return '';
+      seenUnused = true;
+      return m;
+    });
+    res = res.replace(HEX_ANY_ARGS_GUARD_RE, (m) => {
+      if (seenAnyArgs) return '';
+      seenAnyArgs = true;
+      return m;
+    });
+    const seenInlineFns = new Set();
+    res = res.split('\n').filter((line) => {
+      const m = line.match(HEX_INLINE_HELPER_LINE_RE);
+      if (!m) return true;
+      if (seenInlineFns.has(m[1])) return false;
+      seenInlineFns.add(m[1]);
+      return true;
+    }).join('\n');
+    return res;
+  };
+  let seenHexUnusedGuard = out.includes('#ifndef __HEX_UNUSED');
+  let seenHexAnyArgsGuard = out.includes('#ifndef __HEX_ANY_ARGS');
+  const seenHexInlineHelpers = new Set();
+  for (const line of out.split('\n')) {
+    const hm = line.match(HEX_INLINE_HELPER_LINE_RE);
+    if (hm) seenHexInlineHelpers.add(hm[1]);
+  }
   const inlinedHelperByHex = new Map();
   let inlinedCount = 0;
-  const tryInlineTextHelper = (hex, hAddr, { addCallerRegs = true } = {}) => {
+  const tryInlineTextHelper = (hex, hAddr, { addCallerRegs = true, skipGlobalFuncSyms = false } = {}) => {
     const key = hex.toUpperCase();
     if (inlinedHelperByHex.has(key)) return inlinedHelperByHex.get(key);
     if (!allowHelperInlining || !(fileBytes instanceof Uint8Array) || inlinedCount >= 32) return null;
     if (hAddr === baseAddr) return null;
     const elfInfo = elfInfoShared || parseElf64SectionsAndSyms(fileBytes);
     if (!elfInfo) return null;
+    if (skipGlobalFuncSyms && elfInfo.globalFuncSyms?.has(hAddr)) return null;
     const textSec = elfInfo.secs.find((s) => s.name === '.text');
     if (!textSec || hAddr < textSec.addr || hAddr >= textSec.addr + textSec.size) return null;
     const off0 = Number(textSec.offset + (hAddr - textSec.addr));
@@ -2740,11 +2798,21 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     if (addCallerRegs && (hRet === 'float' || hRet === 'double')) extraRegs.add('d0');
     const callExpr = `sub_${hex}(${callArgs.join(', ')})`;
     const helperInfo = { hex, hRet, hParamsStr, callExpr, callRegs, gi, def: '' };
-    // Strip duplicate includes/typedefs/pragmas from helper body and deduplicate globals by hex address (preferring buffer over scalar)
-    const cleanedHelper = hRes.pseudocode.replaceAll(
+    // Strip duplicate includes/typedefs/pragmas/preamble blocks from helper body and deduplicate globals by hex address (preferring buffer over scalar)
+    let cleanedHelper = hRes.pseudocode.replaceAll(
       '#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize("no-strict-aliasing")\n#endif\n',
       ''
     );
+    cleanedHelper = cleanedHelper.replace(HEX_UNUSED_GUARD_RE, (m) => {
+      if (seenHexUnusedGuard) return '';
+      seenHexUnusedGuard = true;
+      return m;
+    });
+    cleanedHelper = cleanedHelper.replace(HEX_ANY_ARGS_GUARD_RE, (m) => {
+      if (seenHexAnyArgsGuard) return '';
+      seenHexAnyArgsGuard = true;
+      return m;
+    });
     const hLines = cleanedHelper.split('\n').filter((line) => {
       if (line.startsWith('#include ')) {
         headers.add(line.slice(9).trim());
@@ -2752,7 +2820,13 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       }
       if (line.startsWith('#define _GNU_SOURCE') || line.startsWith('#pragma GCC optimize')) return false;
       if (line.startsWith('typedef ') || line.startsWith('/* hex: fixed-width')) return false;
-      if (line.startsWith('static inline float __hex_u32_to_f32') || line.startsWith('static inline double __hex_u64_to_f64') || line.startsWith('static inline uint32_t __hex_f32_to_u32') || line.startsWith('static inline uint64_t __hex_f64_to_u64')) return false;
+      if (line.startsWith('/* hex: standalone external ')) return false;
+      const inlineM = line.match(HEX_INLINE_HELPER_LINE_RE);
+      if (inlineM) {
+        if (seenHexInlineHelpers.has(inlineM[1])) return false;
+        seenHexInlineHelpers.add(inlineM[1]);
+        return true;
+      }
       const gm = line.match(globalDeclRe);
       if (gm) {
         const gHex = gm[1].toUpperCase();
@@ -2793,7 +2867,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     while ((um = unresRe.exec(out)) !== null) unresolvedHexes.add(um[1]);
     for (const hex of unresolvedHexes) {
       const hAddr = BigInt(`0x${hex}`);
-      const helperInfo = tryInlineTextHelper(hex, hAddr, { addCallerRegs: true });
+      const helperInfo = tryInlineTextHelper(hex, hAddr, { addCallerRegs: true, skipGlobalFuncSyms: true });
       if (!helperInfo) continue;
       changed = true;
       const outerIsVoid = /^void\s+[A-Za-z_][A-Za-z0-9_]*\(/m.test(out);
@@ -2886,6 +2960,9 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         let rawSym = null;
         if (!isSelfCall && typeof symbolFor === 'function') {
           try { rawSym = symbolFor(callAddr); } catch {}
+        }
+        if (!isSelfCall && !rawSym && elfInfoShared?.globalFuncSyms?.has(callAddr)) {
+          rawSym = elfInfoShared.globalFuncSyms.get(callAddr);
         }
         const cName = isSelfCall
           ? outerName
@@ -3643,6 +3720,9 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     if (fnSigIdx >= 0) {
       out = out.slice(0, fnSigIdx) + hBlock + out.slice(fnSigIdx);
     }
+  }
+  if (inlinedHelpers.length > 0 || out.includes('#ifndef __HEX_') || out.includes('__hex_u32_to_f32')) {
+    out = dedupeHexPreambleBlocks(out);
   }
   let finalText = prefix + out;
   if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
