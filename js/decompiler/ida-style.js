@@ -4581,12 +4581,10 @@ function idaStyleCore(lines, options) {
   }
   // compare chains on one value read like the switch they came from
   out = chainsToSwitch(flattenElseIf(out), (n) => renamedFloatNames.has(n));
-  if (!reexecutable) {
-    // push trailing `return v;` into exhaustive `if / else if / else` chains
-    out = foldIfElseReturn(out, declRecs);
-    // drop redundant `else` blocks after a terminating `if` branch
-    out = dropElseAfterTerminator(out);
-  }
+  // push trailing `return v;` into exhaustive `if / else if / else` chains
+  out = foldIfElseReturn(out, declRecs);
+  // drop redundant `else` blocks after a terminating `if` branch
+  out = dropElseAfterTerminator(out);
   // brace-less single statements
   for (let guard = 0; guard < 4; guard++) {
     let changed = false;
@@ -4976,6 +4974,7 @@ export function liftReexecutableLines(lines, options = {}) {
   return idaStyleLines(lines, {
     ...options,
     reexecutable: true,
+    allmanBraces: options.allmanBraces ?? false,
     hideCompilePrelude: false,
     hideHelpers: false,
   });

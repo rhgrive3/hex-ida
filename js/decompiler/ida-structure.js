@@ -4777,6 +4777,139 @@ function passMoveSingleRefReturnBlock(rs) {
  *  - Drops redundant single-line `case K:` arms whose terminating body is identical to `default:`.
  *  - Stacks duplicate single-line `case` labels sharing the same `goto L;` (2+) or `return`/`break` (3+).
  */
+
+/**
+ * Folds a Duff's-device pattern where a `switch (expr)` immediately precedes
+ * a `do { ... } while (...);` loop and its `case K: goto L;` arms jump into
+ * single-referenced labels inside that `do` loop, replacing the `goto`/label
+ * pairs with standard C interleaved `case K:` labels inside the `do` loop.
+ */
+function passFoldSwitchIntoDoLoop(rs) {
+  const SWITCH_OPEN_RE = /^switch\s*\((.+)\)\s*\{?$/;
+  const ONE_LINE_CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:\s*(.+)$/;
+  const ONE_LINE_DEFAULT_RE = /^default\s*:\s*(.+)$/;
+
+  // Count total goto references per label across the entire function
+  const refCounts = new Map();
+  for (const r of rs) {
+    if (!r || r.blank || r.removed) continue;
+    for (const m of r.code.matchAll(/\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g)) {
+      refCounts.set(m[1], (refCounts.get(m[1]) || 0) + 1);
+    }
+  }
+
+  for (let i = 0; i < rs.length; i++) {
+    const hdr = rs[i];
+    if (!hdr || hdr.blank || hdr.removed) continue;
+    if (!SWITCH_OPEN_RE.test(hdr.code)) continue;
+    const ind = hdr.indent;
+    let bodyStart = i + 1;
+    let allmanSwitch = false;
+    if (!hdr.code.endsWith('{')) {
+      if (bodyStart >= rs.length || rs[bodyStart].code !== '{' || rs[bodyStart].indent !== ind) continue;
+      allmanSwitch = true;
+      bodyStart++;
+    }
+    // Find matching switch closing `}`
+    let swEnd = -1;
+    let depth = 1;
+    for (let k = bodyStart; k < rs.length; k++) {
+      const c = rs[k].code;
+      if (rs[k].indent === ind && c === '}') { swEnd = k; break; }
+      if (c === '{' || c.endsWith('{')) depth++;
+      if (c === '}' || c.startsWith('}')) depth--;
+    }
+    if (swEnd < 0) continue;
+
+    // Parse switch arms: must all be single-line case break / case goto / default terminating
+    const breakCases = [];
+    const gotoCases = new Map(); // label -> [caseLabelStr, ...]
+    const defaultArms = [];
+    let validSwitch = true;
+    for (let k = bodyStart; k < swEnd; k++) {
+      const r = rs[k];
+      if (r.blank || r.removed) continue;
+      const cm = ONE_LINE_CASE_RE.exec(r.code);
+      if (cm) {
+        const caseLbl = `case ${cm[1]}:`;
+        const stmt = cm[2].trim();
+        if (stmt === 'break;') {
+          breakCases.push(caseLbl);
+          continue;
+        }
+        const gm = /^goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(stmt);
+        if (gm && refCounts.get(gm[1]) === 1) {
+          if (!gotoCases.has(gm[1])) gotoCases.set(gm[1], []);
+          gotoCases.get(gm[1]).push(caseLbl);
+          continue;
+        }
+        validSwitch = false;
+        break;
+      }
+      const dm = ONE_LINE_DEFAULT_RE.exec(r.code);
+      if (dm && /^(?:return\b|abort\s*\(|exit\s*\(|__stack_chk_fail\s*\()/.test(dm[1].trim())) {
+        defaultArms.push(r);
+        continue;
+      }
+      validSwitch = false;
+      break;
+    }
+    if (!validSwitch || gotoCases.size < 2) continue;
+
+    // Immediately after swEnd must be `do {` (or Allman `do` + `{`) at same indent
+    let doStart = swEnd + 1;
+    while (doStart < rs.length && (rs[doStart].blank || rs[doStart].removed)) doStart++;
+    if (doStart >= rs.length) continue;
+    const doHdr = rs[doStart];
+    if (doHdr.indent !== ind) continue;
+    let doBodyStart = doStart + 1;
+    if (doHdr.code === 'do') {
+      if (doBodyStart >= rs.length || rs[doBodyStart].code !== '{' || rs[doBodyStart].indent !== ind) continue;
+      doBodyStart++;
+    } else if (doHdr.code !== 'do {') {
+      continue;
+    }
+
+    // Find matching `} while (...);` at indent `ind`
+    let doEnd = -1;
+    for (let k = doBodyStart; k < rs.length; k++) {
+      if (rs[k].indent === ind && /^}\s*while\s*\(/.test(rs[k].code)) { doEnd = k; break; }
+    }
+    if (doEnd < 0) continue;
+
+    // Verify EVERY target label in gotoCases appears as a top-level label inside the do body
+    const labelPos = new Map();
+    for (let k = doBodyStart; k < doEnd; k++) {
+      const lm = /^([A-Za-z_][A-Za-z0-9_]*):$/.exec(rs[k].code);
+      if (lm && gotoCases.has(lm[1])) labelPos.set(lm[1], k);
+    }
+    if (labelPos.size !== gotoCases.size) continue;
+
+    // Build folded switch wrapping the do-while loop
+    const out = [];
+    out.push(hdr);
+    if (allmanSwitch) out.push(rs[i + 1]);
+    for (const da of defaultArms) out.push(da);
+    for (const bc of breakCases) {
+      out.push({ src: hdr.src, indent: ind + 1, code: bc, lits: [], cmt: '', kind: 'ctrl' });
+    }
+    for (let k = doStart; k <= doEnd; k++) {
+      const r = rs[k];
+      const lm = /^([A-Za-z_][A-Za-z0-9_]*):$/.exec(r.code);
+      if (lm && gotoCases.has(lm[1])) {
+        for (const cl of gotoCases.get(lm[1])) {
+          out.push({ src: r.src, indent: ind + 1, code: cl, lits: [], cmt: '', kind: 'ctrl' });
+        }
+        continue;
+      }
+      out.push({ ...r, indent: r.indent + 1 });
+    }
+    out.push(rs[swEnd]);
+    return [...rs.slice(0, i), ...out, ...rs.slice(doEnd + 1)];
+  }
+  return null;
+}
+
 function passSimplifySwitchGotos(rs, ctx) {
   const SWITCH_OPEN_RE = /^switch\s*\((.+)\)\s*\{?$/;
   const ONE_LINE_CASE_RE = /^(case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:)\s*(.+)$/;
@@ -5215,6 +5348,7 @@ export function structureLoops(recs, options = {}) {
       (rs) => passInlineReturnGoto(rs, ctx),
       passMoveSingleRefReturnBlock,
       (rs) => passSimplifySwitchGotos(rs, ctx),
+      passFoldSwitchIntoDoLoop,
       passRemoveUnusedLabels,
     ];
 

@@ -4755,7 +4755,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       lossFlags |= 8;
       lossReasonSet.add('unsupported-instruction');
     }
-    if ((rawLossFlags & 16) !== 0) {
+    if ((rawLossFlags & 16) !== 0 && /\/\*\s*(?:unresolved\s+indirect|indirect\s+call|blr\b)/i.test(pseudocode)) {
       lossFlags |= 16;
       lossReasonSet.add('unresolved-indirect-call');
     }

@@ -1536,9 +1536,9 @@ function run(recs, options) {
       const semRename = new Map();
       for (const name of declaredV) {
         const num = Number(name.slice(1));
-        if (num <= 2) continue;
         const esc = name;
         const isLoop = new RegExp(`\\bfor\\s*\\(\\s*${esc}\\b|(?:\\+\\+|--)\\s*${esc}\\b|\\b${esc}\\s*(?:\\+\\+|--)`).test(allCode);
+        if (num === 1 || (num === 2 && isLoop)) continue;
         const isAcc = new RegExp(`\\b${esc}\\s*(?:\\+=|-=|\\*=|\\|=|&=|\\^=)`).test(allCode);
         const isRet = new RegExp(`\\breturn\\s+(?:\\([^()]+\\)\\s*)*${esc}\\s*;`).test(allCode);
         if (isLoop) {
