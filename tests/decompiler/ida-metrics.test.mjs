@@ -48,7 +48,9 @@ import {
   evaluateMetricRegressions,
   evaluateAllMetricRegressions,
   evaluateTimingBudgetCheck,
+  evaluateMemoryBudgetCheck,
   evaluateGateRegressions,
+  formatIdaDashboardSummary,
   wrapWithNoCoreDump,
   runShardsBounded,
   parseMetricsOutput,
@@ -1317,5 +1319,188 @@ test('memory-bench CLI: end-to-end measurement outputs JSON & Markdown and enfor
     assert.match(parsedFail.results[0].evaluation.reason, /peak HeapUsed/);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('memory-bench CLI: isolates base & current in separate child processes with streaming file-boundary GC', () => {
+  const workDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-mem-iso-test-'));
+  try {
+    const sampleDump = {
+      symAt: {},
+      functions: [
+        {
+          address: 4096,
+          name: 'iso_fn',
+          strings: {},
+          lines: [
+            { kind: 'sig', indent: 0, text: 'uint64 iso_fn(uint64 a1)' },
+            { kind: 'ctrl', indent: 0, text: '{' },
+            { kind: 'stmt', indent: 1, text: 'return a1 + 1;' },
+            { kind: 'ctrl', indent: 0, text: '}' },
+          ],
+        },
+      ],
+    };
+    fs.writeFileSync(path.join(workDir, '1__1_clang_O2_no_g.json'), JSON.stringify(sampleDump));
+    fs.writeFileSync(path.join(workDir, '2__2_clang_O2_no_g.json'), JSON.stringify(sampleDump));
+
+    const script = path.join(REPO_ROOT, 'tools/validation/ida-view/memory-bench.mjs');
+    const run = spawnSync(
+      process.execPath,
+      [script, '--dumps', workDir, '--base', REPO_ROOT, '--filter', '_O2_', '--warmup', '1', '--json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(run.status, 0, `expected exit 0, got ${run.status}: ${run.stderr}`);
+    const report = JSON.parse(run.stdout);
+    assert.equal(report.isolated, true);
+    assert.equal(report.streamingRelease, true);
+    assert.equal(report.results.length, 1);
+    const r = report.results[0];
+    assert.equal(r.fileCount, 2);
+    assert.equal(r.isolated, true);
+    assert.equal(r.streamingRelease, true);
+    assert.equal(r.gcExposed, true);
+    assert.notEqual(r.basePid, r.currentPid, 'base and current must run in distinct child PIDs');
+    assert.notEqual(r.basePid, report.parentPid, 'base must run in a child process');
+    assert.notEqual(r.currentPid, report.parentPid, 'current must run in a child process');
+    assert.ok(r.gcCollections.base >= 3, 'base must run initial GC plus file-boundary GC per file');
+    assert.ok(r.gcCollections.current >= 3, 'current must run initial GC plus file-boundary GC per file');
+
+    const md = formatMemoryMarkdown(report);
+    assert.match(md, /Process isolation: separate Node child processes per checkout & opt, streaming 1 dump file at a time with file-boundary GC/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('gate: 8/8 IDA dashboard, evaluateMemoryBudgetCheck, and --memory / --memory-json integration', () => {
+  const args = parseGateArgs([
+    '--dumps', '/d',
+    '--memory',
+    '--memory-json', '/tmp/mem.json',
+    '--rss-budget-mb', '480',
+    '--heap-budget-mb', '240',
+    '--memory-ratio-budget', '1.4',
+  ]);
+  assert.equal(args.memory, true);
+  assert.equal(args.memoryJson, '/tmp/mem.json');
+  assert.equal(args.rssBudgetMb, 480);
+  assert.equal(args.heapBudgetMb, 240);
+  assert.equal(args.memoryRatioBudget, 1.4);
+
+  const okMemory = {
+    pass: true,
+    budgets: { maxRssMb: 512, maxHeapMb: 256, maxRatio: 1.5 },
+    results: [
+      {
+        opt: 'O2',
+        fileCount: 32,
+        current: { count: 2050, peakRssMb: 290.25, peakHeapUsedMb: 68.69, totalAllocMb: 2018.96, meanHeapDeltaKb: 1008.49 },
+        base: { count: 2050, peakRssMb: 258.75, peakHeapUsedMb: 45.91, totalAllocMb: 2822.25, meanHeapDeltaKb: 1409.75 },
+        evaluation: { pass: true, ratios: { peakRss: 1.12, peakHeapUsed: 1.5, totalAlloc: 0.72, meanHeapDelta: 0.72 } },
+        topLarge: [],
+      },
+      {
+        opt: 'O0',
+        fileCount: 32,
+        current: { count: 2702, peakRssMb: 330.96, peakHeapUsedMb: 75.0, totalAllocMb: 3043.87, meanHeapDeltaKb: 1153.56 },
+        base: { count: 2702, peakRssMb: 232.02, peakHeapUsedMb: 51.33, totalAllocMb: 4653.67, meanHeapDeltaKb: 1763.64 },
+        evaluation: { pass: true, ratios: { peakRss: 1.43, peakHeapUsed: 1.46, totalAlloc: 0.65, meanHeapDelta: 0.65 } },
+        topLarge: [],
+      },
+    ],
+  };
+
+  const memPass = evaluateMemoryBudgetCheck(okMemory);
+  assert.equal(memPass.pass, true);
+  assert.equal(memPass.checkmark, '✅');
+  assert.equal(memPass.perOpt.length, 2);
+
+  const badMemory = {
+    ...okMemory,
+    pass: false,
+    results: [
+      okMemory.results[0],
+      {
+        ...okMemory.results[1],
+        current: { ...okMemory.results[1].current, peakRssMb: 540.0 },
+        evaluation: { pass: false, ratios: { peakRss: 1.6, peakHeapUsed: 1.46, totalAlloc: 0.65 } },
+      },
+    ],
+  };
+  const memFail = evaluateMemoryBudgetCheck(badMemory);
+  assert.equal(memFail.pass, false);
+  assert.equal(memFail.checkmark, '❌');
+  assert.ok(memFail.failures.some((f) => f.includes('O0 peak RSS 540.0 MB > 512.0 MB')));
+  assert.ok(memFail.failures.some((f) => f.includes('O0 peak RSS ratio 1.60x > 1.50x')));
+
+  const fullSummary = {
+    overall: { pass: true, passed: 4, failed: 0, skipped: 0 },
+    baseLabel: '4c70f53',
+    checks: [{ name: 'npm run lint', status: 'PASS', detail: 'ok' }],
+    metrics: [
+      {
+        opt: 'O2',
+        base: { functions: 100, metrics: { Lines: { hex: 1100, ida: 1000 }, Casts: { hex: 120, ida: 100 }, Strings: { hex: 40, ida: 50 }, PtrParams: { hex: 45, ida: 50 } } },
+        current: { functions: 100, metrics: { Lines: { hex: 950, ida: 1000 }, Casts: { hex: 90, ida: 100 }, Strings: { hex: 55, ida: 50 }, PtrParams: { hex: 52, ida: 50 } } },
+      },
+      {
+        opt: 'O0',
+        base: { functions: 100, metrics: { Lines: { hex: 1200, ida: 1100 }, Casts: { hex: 130, ida: 110 }, Strings: { hex: 45, ida: 50 }, PtrParams: { hex: 48, ida: 50 } } },
+        current: { functions: 100, metrics: { Lines: { hex: 1050, ida: 1100 }, Casts: { hex: 100, ida: 110 }, Strings: { hex: 55, ida: 50 }, PtrParams: { hex: 51, ida: 50 } } },
+      },
+    ],
+    timing: {
+      pass: true,
+      budget: 2.0,
+      results: [
+        { opt: 'O2', current: { count: 100 }, evaluation: { pass: true, ratios: { mean: 1.15, p95: 1.3 } } },
+        { opt: 'O0', current: { count: 100 }, evaluation: { pass: true, ratios: { mean: 1.05, p95: 1.2 } } },
+      ],
+    },
+    memory: okMemory,
+  };
+
+  const dash = formatIdaDashboardSummary(fullSummary);
+  assert.match(dash, /### 8\/8 IDA Achievement & iPad Performance Dashboard/);
+  assert.match(dash, /IDA-beating metrics: 8\/8\*\* ✅ \(O2: 4\/4 BEAT, O0: 4\/4 BEAT\)/);
+  assert.match(dash, /Speed \(iPad <= 2\.00x\)\*\*: ✅ \*\*PASS\*\*/);
+  assert.match(dash, /Memory \(iPad <= 512 MB RSS \/ <= 256 MB Heap \/ <= 1\.50x\)\*\*: ✅ \*\*PASS\*\*/);
+
+  const summaryMd = formatSummaryMarkdown(fullSummary);
+  assert.match(summaryMd, /IDA-beating metrics: 8\/8/);
+  assert.match(summaryMd, /### Memory Budget \(iPad <= 512 MB RSS \/ <= 256 MB Heap \/ <= 1\.50x\)/);
+  assert.match(summaryMd, /\| \*\*O2\*\* \| 2050 \| 290\.25 \| 1\.12x \| 68\.69 \| 1\.50x \| 2018\.96 \| ✅ PASS \|/);
+
+  const tmpDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-gate-mem-cli-'));
+  try {
+    const script = path.join(REPO_ROOT, 'tools/validation/ida-view/gate.mjs');
+    const sumPath = path.join(tmpDir, 'summary.json');
+    const okMemPath = path.join(tmpDir, 'mem-ok.json');
+    const badMemPath = path.join(tmpDir, 'mem-bad.json');
+    const { memory: _omit, ...summaryWithoutMem } = fullSummary;
+    fs.writeFileSync(sumPath, JSON.stringify(summaryWithoutMem));
+    fs.writeFileSync(okMemPath, JSON.stringify(okMemory));
+    fs.writeFileSync(badMemPath, JSON.stringify(badMemory));
+
+    const okCli = spawnSync(
+      process.execPath,
+      [script, '--from-json', sumPath, '--memory-json', okMemPath, '--summary-md'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(okCli.status, 0, `expected exit 0, got ${okCli.status}: ${okCli.stderr}`);
+    assert.match(okCli.stdout, /IDA-beating metrics: 8\/8/);
+    assert.match(okCli.stdout, /Memory \(iPad <= 512 MB RSS \/ <= 256 MB Heap \/ <= 1\.50x\)\*\*: ✅ \*\*PASS\*\*/);
+
+    const failCli = spawnSync(
+      process.execPath,
+      [script, '--from-json', sumPath, '--memory-json', badMemPath, '--summary-md'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(failCli.status, 1, 'memory budget violation must exit 1');
+    assert.match(failCli.stdout, /## IDA-View Validation Summary: ❌ \*\*FAIL\*\*/);
+    assert.match(failCli.stdout, /Memory Budget Violations/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
