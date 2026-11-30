@@ -237,7 +237,8 @@ test('does NOT separate slots at or above an escaped buffer address', () => {
   const joined = res.map((r) => r.code).join('\n');
   assert.match(joined, /local_frame_8/, 'slot strictly below escape is safe to promote');
   assert.doesNotMatch(joined, /local_frame_18/, 'slot above escaped sp+16 must stay inside stack_buf');
-  assert.match(joined, /\*\(uint32_t \*\)\(stack_buf \+ 8\)/);
+  assert.match(joined, /uint32_t stack_buf\[8\] = \{0\};/);
+  assert.match(joined, /stack_buf\[2\]/);
 });
 
 test('does NOT promote partially overlapping stack accesses to separate locals', () => {
@@ -254,7 +255,7 @@ test('does NOT promote partially overlapping stack accesses to separate locals',
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(joined, /local_frame_10|local_frame_12/, 'overlapping slots must remain contiguous memory');
-  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/);
+  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
 });
 
 test('does NOT promote mixed int/float accesses at the same offset', () => {
@@ -271,7 +272,7 @@ test('does NOT promote mixed int/float accesses at the same offset', () => {
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(joined, /local_frame_10/, 'bit-punning int/float slot must stay in stack_buf');
-  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/);
+  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
 });
 
 test('bails when an escaped frame pointer is stepped downwards', () => {
@@ -380,4 +381,130 @@ test('dropStackProtector leaves non-canary checks and live tested registers inta
   const joined = res.map((r) => r.code).join('\n');
   assert.doesNotMatch(joined, /__stack_chk_fail/);
   assert.match(joined, /x3 = \*\(uint64 \*\)\(\(uintptr_t\)\(sp\) \+ 24\);/, 'load must remain when x3 is still read later');
+});
+
+// ============================================================================
+// Wave 2: Partial stack slot promotion (bounded escapes) & typed stack_buf
+// ============================================================================
+
+test('partially promotes independent scalar slots above a bounded pthread_join escape', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 48) = (uint32_t)x0;',
+    '    x1 = sp + 16;',
+    '    x0 = pthread_join(x2, x1);',
+    '    x8 = *(uint64 *)((uintptr_t)(sp) + 16);',
+    '    x9 = *(uint32_t *)((uintptr_t)(sp) + 48);',
+    '    sp = sp + 64;',
+    '    return (int32_t)(x8 + x9);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /local_frame_30/, 'scalar above bounded 8-byte pthread_join slot must be promoted');
+  assert.doesNotMatch(joined, /local_frame_10/, 'escaped pthread_join slot must stay in stack_buf');
+  assert.match(joined, /uint64 stack_buf\[1\] = \{0\};/, 'remaining single-width 8-byte slot becomes typed stack_buf[1]');
+});
+
+test('partially promotes scalars around bounded pipe(fds) and constant-size memcpy with dead return', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 40) = (uint32_t)x0;',
+    '    x0 = sp + 16;',
+    '    x0 = pipe(x0);',
+    '    x8 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    x9 = *(uint32_t *)((uintptr_t)(sp) + 20);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 40);',
+    '    sp = sp + 64;',
+    '    return (int32_t)(x0 + x8 + x9);',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /local_frame_28/, 'scalar above 8-byte pipe(fds) must be promoted');
+  assert.match(joined, /uint32_t stack_buf\[2\] = \{0\};/, 'pipe fds[2] becomes uint32_t stack_buf[2]');
+  assert.match(joined, /stack_buf\[0\]/);
+  assert.match(joined, /stack_buf\[1\]/);
+});
+
+test('does NOT treat pthread_create arg 3 (thread payload) as bounded', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 64;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 40) = (uint32_t)x0;',
+    '    x3 = sp + 16;',
+    '    x0 = pthread_create(x1, 0, x2, x3);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 40);',
+    '    sp = sp + 64;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /local_frame_28/, 'slot above unbounded pthread_create payload must NOT be promoted');
+});
+
+test('promotes single-width aligned stack_buf to typed array and rewrites scaled dynamic indexing', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 44) = (uint32_t)x0;',
+    '    x9 = sp + 4;',
+    '    *(uint32_t *)((uintptr_t)(x9) + (x10 << 2)) = (uint32_t)x8;',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 24);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint32_t stack_buf\[11\] = \{0\};/);
+  assert.match(joined, /stack_buf\[x10\] = \(uint32_t\)x8;/);
+  assert.match(joined, /stack_buf\[5\]/);
+  assert.match(joined, /stack_buf\[10\]/);
+});
+
+test('does NOT type-promote stack_buf when used with memcpy/memset/char*', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 48;',
+    '    x0 = sp + 16;',
+    '    memset(x0, 0, 16);',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 16);',
+    '    sp = sp + 48;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/, 'byte-oriented memset must keep uint8_t stack_buf');
+});
+
+test('folds local frame alias across nested if block when dead afterwards', () => {
+  const body = makeRecs([
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    sp = sp - 32;',
+    '    *(uint32_t *)((uintptr_t)(sp) + 8) = (uint32_t)x0;',
+    '    x19 = sp + 8;',
+    '    x8 = *(uint32_t *)(uintptr_t)x19;',
+    '    if (x8 != 0) {',
+    '        *(uint32_t *)(uintptr_t)x19 = (uint32_t)x1;',
+    '    }',
+    '    x0 = *(uint32_t *)((uintptr_t)(sp) + 8);',
+    '    sp = sp + 32;',
+    '    return (int32_t)x0;',
+  ]);
+  const res = promoteStackSlots(body, 1);
+  assert.ok(res);
+  const joined = res.map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /stack_buf|__hex_stack_frame|\bsp\b/);
+  assert.match(joined, /local_frame_8/);
 });
