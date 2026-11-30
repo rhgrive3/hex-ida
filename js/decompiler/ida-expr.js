@@ -1,0 +1,935 @@
+/**
+ * IDA-style view: a small, exact C expression layer for the last tidy-up.
+ *
+ * The earlier IDA-style rewrites work on text. This module parses each
+ * statement into an expression tree with C types, so a cast can be removed
+ * only when C says the value stays the same:
+ *
+ *   - a cast to the type the operand already has;
+ *   - a cast inside `+ - * & | ^ ~ <<` whose result is cut to 32 bits anyway
+ *     (`v = (unsigned int)(a + (unsigned int)b);` with an `unsigned int v`);
+ *   - `(T *)(unsigned __int64)p` with a pointer `p`;
+ *   - a 64-bit local that only ever holds a 32-bit value, or whose reads only
+ *     look at the low 32 bits, becomes a 32-bit local (IDA: `int v1; // w8`).
+ *
+ * A statement that does not parse is left exactly as it is, and every name in
+ * it is then treated as "used in an unknown way".
+ */
+
+import { knownCallSignature } from './call-prototypes.js';
+
+const TOKEN_RE = /\s*(?:(0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*(?![.eE\w]))|(\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?|\d+[eE][-+]?\d+[fFlL]?)|([A-Za-z_][A-Za-z0-9_]*(?:::~?[A-Za-z_][A-Za-z0-9_]*)*)|(->|\+\+|--|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:,.()[\]]))/y;
+
+const INT_SPELL = new Map([
+  ['unsigned __int64', [64, false]], ['unsigned long long', [64, false]], ['unsigned long', [64, false]],
+  ['uint64', [64, false]], ['uint64_t', [64, false]], ['size_t', [64, false]], ['uintptr_t', [64, false]], ['_QWORD', [64, false]],
+  ['__int64', [64, true]], ['long long', [64, true]], ['long', [64, true]], ['int64_t', [64, true]], ['int64', [64, true]],
+  ['ssize_t', [64, true]], ['intptr_t', [64, true]], ['ptrdiff_t', [64, true]],
+  ['unsigned int', [32, false]], ['unsigned', [32, false]], ['uint32_t', [32, false]], ['uint32', [32, false]], ['_DWORD', [32, false]],
+  ['int', [32, true]], ['signed int', [32, true]], ['int32_t', [32, true]], ['int32', [32, true]],
+  ['unsigned __int16', [16, false]], ['unsigned short', [16, false]], ['uint16_t', [16, false]], ['uint16', [16, false]], ['_WORD', [16, false]],
+  ['__int16', [16, true]], ['short', [16, true]], ['int16_t', [16, true]], ['int16', [16, true]],
+  ['unsigned __int8', [8, false]], ['unsigned char', [8, false]], ['uint8_t', [8, false]], ['uint8', [8, false]], ['_BYTE', [8, false]],
+  ['__int8', [8, true]], ['signed char', [8, true]], ['int8_t', [8, true]], ['int8', [8, true]],
+  ['unsigned __int128', [128, false]], ['uint128', [128, false]], ['_OWORD', [128, false]], ['__int128', [128, true]],
+]);
+const TYPE_TOKENS = new Set(['unsigned', 'signed', 'const', 'volatile', 'struct', 'union', 'enum', 'void', 'char', 'short', 'int', 'long', 'float', 'double', 'bool', '_Bool',
+  '__int8', '__int16', '__int32', '__int64', '__int128', '_BYTE', '_WORD', '_DWORD', '_QWORD', '_OWORD', 'uint64', 'uint32', 'uint16', 'uint8', 'uint128', 'int64', 'int32', 'int16', 'int8', 'int128',
+  'id', 'SEL', 'Class', 'BOOL', '__fastcall', '__cdecl']);
+
+/* ── types ─────────────────────────────────────────────────────────────── */
+
+const UNKNOWN = Object.freeze({ k: 'unknown' });
+const intT = (w, s) => ({ k: 'int', w, s });
+const I32 = intT(32, true);
+
+/** Type from its spelling: `unsigned int`, `_DWORD *`, `char`. */
+export function parseType(text) {
+  const t = String(text).replace(/\bconst\b|\bvolatile\b/g, ' ').replace(/\s+/g, ' ').replace(/\s*\*/g, '*').trim();
+  if (t.endsWith('*')) return { k: 'ptr', to: t.slice(0, -1).trim() };
+  if (t === 'float' || t === 'double') return { k: 'float', w: t === 'float' ? 32 : 64 };
+  const s = INT_SPELL.get(t);
+  if (s) return intT(s[0], s[1]);
+  return { k: 'other', name: t }; // char (signedness by target), bool, structs, typedef names
+}
+
+const sameType = (a, b) => a.k === b.k && (a.k === 'int' ? a.w === b.w && a.s === b.s : a.k === 'ptr' ? a.to === b.to : a.k === 'float' ? a.w === b.w : false);
+const isInt = (t) => t.k === 'int';
+const promote = (t) => (isInt(t) && t.w < 32 ? I32 : t);
+
+function arith(a, b) {
+  if (!isInt(a) || !isInt(b)) return UNKNOWN;
+  const x = promote(a);
+  const y = promote(b);
+  if (x.s === y.s) return intT(Math.max(x.w, y.w), x.s);
+  const [u, s] = x.s ? [y, x] : [x, y];
+  if (u.w >= s.w) return intT(u.w, false);
+  return intT(s.w, true);
+}
+
+function literalType(text) {
+  const m = /^(0[xX][0-9A-Fa-f]+|\d+)([uUlL]*)$/.exec(text);
+  if (!m) return UNKNOWN;
+  const v = BigInt(m[1]);
+  const suf = m[2].toLowerCase();
+  const hex = /^0x/i.test(m[1]);
+  const u = suf.includes('u');
+  const l = suf.includes('l');
+  if (!l && !u && v < 2n ** 31n) return I32;
+  if (!l && (u || hex) && v < 2n ** 32n) return intT(32, false);
+  if (!u && v < 2n ** 63n) return intT(64, true);
+  return intT(64, false);
+}
+
+/* ── parser ────────────────────────────────────────────────────────────── */
+
+class ParseError extends Error {}
+const fail = () => { throw new ParseError(); };
+
+function tokenize(s) {
+  const out = [];
+  TOKEN_RE.lastIndex = 0;
+  let at = 0;
+  while (at < s.length) {
+    if (/^\s*$/.test(s.slice(at))) break;
+    TOKEN_RE.lastIndex = at;
+    const m = TOKEN_RE.exec(s);
+    if (!m || m.index !== at) fail();
+    at = TOKEN_RE.lastIndex;
+    if (m[1]) out.push({ t: 'num', v: m[1] });
+    else if (m[2]) out.push({ t: 'fnum', v: m[2] });
+    else if (m[3]) out.push({ t: 'id', v: m[3] });
+    else out.push({ t: 'op', v: m[4] });
+  }
+  return out;
+}
+
+const BIN_PREC = new Map([
+  ['||', 4], ['&&', 5], ['|', 6], ['^', 7], ['&', 8], ['==', 9], ['!=', 9],
+  ['<', 10], ['>', 10], ['<=', 10], ['>=', 10], ['<<', 11], ['>>', 11],
+  ['+', 12], ['-', 12], ['*', 13], ['/', 13], ['%', 13],
+]);
+const ASSIGN_OPS = new Set(['=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=']);
+
+function parseExpr(text, isVar) {
+  const toks = tokenize(text);
+  let i = 0;
+  const peek = (o = 0) => toks[i + o];
+  const isOp = (v, o = 0) => peek(o)?.t === 'op' && peek(o).v === v;
+  const take = (v) => { if (!isOp(v)) fail(); i++; };
+  const typeAhead = () => {
+    // `(` type-name `)`
+    let j = i + 1;
+    let words = 0;
+    let plain = 0; // other names: a type only when a `*` follows (`(FILE *)`)
+    while (toks[j]?.t === 'id' && !isVar(toks[j].v)) {
+      const v = toks[j].v;
+      if (TYPE_TOKENS.has(v) || /_t$|^_[A-Z]+WORD$|^_BOOL\d$/.test(v) || toks[j - 1]?.v === 'struct') words++;
+      else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(v) && !/^__hexlit\d+__$/.test(v)) plain++;
+      else break;
+      j++;
+    }
+    if (!words && !plain) return -1;
+    let stars = 0;
+    while (toks[j]?.t === 'op' && toks[j].v === '*') { j++; stars++; }
+    if (plain && (!stars || plain + words > 3)) return -1;
+    return toks[j]?.t === 'op' && toks[j].v === ')' ? j : -1;
+  };
+  const primary = () => {
+    const tk = peek();
+    if (!tk) fail();
+    if (tk.t === 'num') { i++; return { k: 'num', text: tk.v }; }
+    if (tk.t === 'fnum') { i++; return { k: 'fnum', text: tk.v }; }
+    if (tk.t === 'id') {
+      if (TYPE_TOKENS.has(tk.v) && tk.v !== 'id') fail();
+      i++;
+      return { k: 'id', name: tk.v };
+    }
+    if (isOp('(')) {
+      i++;
+      const e = expr();
+      take(')');
+      return e;
+    }
+    return fail();
+  };
+  const postfix = () => {
+    let e = primary();
+    for (;;) {
+      if (isOp('(')) {
+        i++;
+        const args = [];
+        if (!isOp(')')) {
+          for (;;) { args.push(assign()); if (isOp(',')) { i++; continue; } break; }
+        }
+        take(')');
+        e = { k: 'call', f: e, args };
+      } else if (isOp('[')) {
+        i++;
+        const ix = expr();
+        take(']');
+        e = { k: 'idx', e, i: ix };
+      } else if (isOp('.') || isOp('->')) {
+        const op = peek().v;
+        i++;
+        if (peek()?.t !== 'id') fail();
+        e = { k: 'mem', op, e, name: peek().v };
+        i++;
+      } else if (isOp('++') || isOp('--')) {
+        e = { k: 'post', op: peek().v, e };
+        i++;
+      } else break;
+    }
+    return e;
+  };
+  const unary = () => {
+    if (isOp('(')) {
+      const close = typeAhead();
+      if (close > 0) {
+        const typeText = toks.slice(i + 1, close).map((t) => t.v).join(' ').replace(/ \*/g, ' *').replace(/\* \*/g, '**');
+        i = close + 1;
+        return { k: 'cast', type: typeText.replace(/\s*\*\s*/g, ' *').replace(/\* \*/g, '**').replace(/\s+\*/g, ' *').trim(), e: unary() };
+      }
+    }
+    for (const op of ['-', '+', '~', '!', '*', '&', '++', '--']) {
+      if (isOp(op)) { i++; return { k: 'un', op, e: unary() }; }
+    }
+    if (peek()?.t === 'id' && peek().v === 'sizeof') fail();
+    return postfix();
+  };
+  const binary = (minPrec) => {
+    let l = unary();
+    for (;;) {
+      const tk = peek();
+      if (tk?.t !== 'op') break;
+      const p = BIN_PREC.get(tk.v);
+      if (p == null || p < minPrec) break;
+      i++;
+      const r = binary(p + 1);
+      l = { k: 'bin', op: tk.v, l, r };
+    }
+    return l;
+  };
+  const ternary = () => {
+    const c = binary(4);
+    if (!isOp('?')) return c;
+    i++;
+    const a = assign();
+    take(':');
+    const b = ternary();
+    return { k: 'tern', c, a, b };
+  };
+  const assign = () => {
+    const l = ternary();
+    const tk = peek();
+    if (tk?.t === 'op' && ASSIGN_OPS.has(tk.v)) {
+      i++;
+      return { k: 'asg', op: tk.v, l, r: assign() };
+    }
+    return l;
+  };
+  const expr = () => assign();
+  const e = expr();
+  if (i !== toks.length) fail();
+  return e;
+}
+
+/* ── printer ───────────────────────────────────────────────────────────── */
+
+const prec = (n) => {
+  switch (n.k) {
+    case 'asg': return 2;
+    case 'tern': return 3;
+    case 'bin': return BIN_PREC.get(n.op);
+    case 'cast': case 'un': return 15;
+    default: return 16;
+  }
+};
+const FAMILY = (op) => (['<<', '>>'].includes(op) ? 'shift' : ['&', '|', '^'].includes(op) ? 'bit' : ['&&', '||'].includes(op) ? 'logic' : 'other');
+
+function print(n) {
+  const wrap = (child, need) => (need ? `(${print(child)})` : print(child));
+  switch (n.k) {
+    case 'num': case 'fnum': return n.text;
+    case 'id': return n.name;
+    case 'cast': return `(${n.type})${wrap(n.e, prec(n.e) < 15)}`;
+    case 'un': {
+      const inner = wrap(n.e, prec(n.e) < 15);
+      // `- -x`, `& &x`: keep the tokens apart
+      return `${n.op}${(n.op === '-' || n.op === '+' || n.op === '&') && inner.startsWith(n.op) ? ' ' : ''}${inner}`;
+    }
+    case 'post': return `${wrap(n.e, prec(n.e) < 16)}${n.op}`;
+    case 'call': return `${wrap(n.f, prec(n.f) < 16)}(${n.args.map(print).join(', ')})`;
+    case 'idx': return `${wrap(n.e, prec(n.e) < 16)}[${print(n.i)}]`;
+    case 'mem': return `${wrap(n.e, prec(n.e) < 16)}${n.op}${n.name}`;
+    case 'tern': return `${wrap(n.c, prec(n.c) <= 3)} ? ${wrap(n.a, prec(n.a) <= 2)} : ${wrap(n.b, prec(n.b) < 3)}`;
+    case 'asg': return `${wrap(n.l, prec(n.l) < 15)} ${n.op} ${wrap(n.r, prec(n.r) < 2)}`;
+    case 'bin': {
+      const p = BIN_PREC.get(n.op);
+      const fam = FAMILY(n.op);
+      // C precedence, plus parentheses where readers often misread it:
+      // arithmetic inside a shift or bit operation (and the reverse), mixed && / ||
+      const needs = (c, right) => {
+        const cp = prec(c);
+        if (cp < p || (right && cp === p)) return true;
+        if (c.k !== 'bin') return false;
+        const cf = FAMILY(c.op);
+        if (fam === 'logic' || cf === 'logic') return fam === 'logic' && cf === 'logic' && c.op !== n.op;
+        if (cf !== fam && (cf === 'shift' || cf === 'bit' || fam === 'shift' || fam === 'bit')) return true;
+        if (fam === 'bit' && cf === 'bit' && c.op !== n.op) return true;
+        return false;
+      };
+      return `${wrap(n.l, needs(n.l, false))} ${n.op} ${wrap(n.r, needs(n.r, true))}`;
+    }
+    default: return fail();
+  }
+}
+
+/* ── statements ────────────────────────────────────────────────────────── */
+
+// Statement shapes the layer understands; everything else is opaque.
+const SHAPES = [
+  { re: /^return\s+(.+);$/, kind: 'return' },
+  { re: /^((?:\}\s*else\s+)?if)\s*\((.+)\)\s*\{$/, kind: 'if' },
+  { re: /^while\s*\((.+)\)\s*\{$/, kind: 'while' },
+  { re: /^\}\s*while\s*\((.+)\);$/, kind: 'dowhile' },
+  { re: /^switch\s*\((.+)\)\s*\{$/, kind: 'switch' },
+];
+const NO_EXPR_RE = /^(?:\{|\}|\}\s*else\s*\{|else\s*\{|do\s*\{|break;|continue;|return;|goto\s+\w+;|[A-Za-z_]\w*:|case\s+[-\w]+:|default:)$/;
+
+function parseStatement(code, isVar) {
+  if (NO_EXPR_RE.test(code)) return { kind: 'none' };
+  for (const s of SHAPES) {
+    const m = s.re.exec(code);
+    if (!m) continue;
+    const text = s.kind === 'if' ? m[2] : m[1];
+    // the regex is greedy; the expression must still be one balanced unit
+    const e = parseExpr(text, isVar);
+    return { kind: s.kind, head: s.kind === 'if' ? m[1] : null, e };
+  }
+  if (/;$/.test(code) && !/^(?:if|while|for|do|switch|else|case|default)\b/.test(code)) {
+    return { kind: 'expr', e: parseExpr(code.slice(0, -1), isVar) };
+  }
+  return null;
+}
+
+function printStatement(st) {
+  const e = st.e ? print(st.e) : '';
+  switch (st.kind) {
+    case 'return': return `return ${e};`;
+    case 'if': return `${st.head} (${e}) {`;
+    case 'while': return `while (${e}) {`;
+    case 'dowhile': return `} while (${e});`;
+    case 'switch': return `switch (${e}) {`;
+    case 'expr': return `${e};`;
+    default: return null;
+  }
+}
+
+const DECL_RE = /^((?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:__int64|int|long|char|short|__int8|__int16|__int128))*)\s*(\**)\s*([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(?:\s*=\s*(.+))?;$/;
+
+/* ── the pass ──────────────────────────────────────────────────────────── */
+
+const isModular = (n) => (n.k === 'bin' && ['+', '-', '*', '&', '|', '^', '<<'].includes(n.op)) || (n.k === 'un' && (n.op === '-' || n.op === '~'));
+
+/**
+ * Tidies casts and local widths over the function-body records `recs`.
+ * `decls` are declaration records, `params` maps parameter names to type text,
+ * `ret` is the return type text. Records are changed in place; returns the
+ * number of changed statements.
+ */
+export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTypes = null }) {
+  // declared types
+  const vars = new Map();
+  for (const [name, t] of params) vars.set(name, { name, type: parseType(t), param: true, rec: null });
+  const declOf = new Map();
+  const arrays = new Map();
+  for (const r of recs) {
+    // `unsigned __int8 stack_buf[40] = {0};`: in an expression the array is a pointer
+    const am = /^((?:unsigned |signed )?[A-Za-z_][A-Za-z0-9_ ]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\[\d+\](?:\s*=\s*\{[^}]*\})?;$/.exec(r.code ?? '');
+    if (am && r.kind === 'decl') arrays.set(am[2], { k: 'ptr', to: am[1].trim() });
+  }
+  for (const r of declRecs) {
+    const m = DECL_RE.exec(r.code);
+    if (!m || m[4]) continue;
+    vars.set(m[3], { name: m[3], type: parseType(`${m[1]} ${m[2]}`), param: false, rec: r, init: m[5] ?? null, typeText: `${m[1]}${m[2] ? ' ' + m[2] : ''}` });
+    declOf.set(r, m[3]);
+  }
+  const isVar = (n) => vars.has(n);
+  const retType = parseType(ret ?? 'void');
+
+  // parse every statement once
+  const items = [];
+  const opaque = new Set(); // names used where the layer cannot see
+  for (const r of recs) {
+    if (r.blank || r.removed) continue;
+    if (declOf.has(r)) {
+      const v = vars.get(declOf.get(r));
+      if (v.init != null) {
+        try { items.push({ r, st: { kind: 'decl', name: v.name, e: parseExpr(v.init, isVar) }, decl: v }); }
+        catch { opaque.add(v.name); }
+      }
+      continue;
+    }
+    let st = null;
+    try { st = parseStatement(r.code, isVar); } catch { st = null; }
+    if (!st) {
+      for (const m of r.code.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) opaque.add(m[0]);
+      continue;
+    }
+    if (st.kind === 'none') continue;
+    items.push({ r, st });
+  }
+
+  // typing under an environment (name -> type)
+  const typeOf = (n, env) => {
+    switch (n.k) {
+      case 'num': return literalType(n.text);
+      case 'fnum': return { k: 'float', w: /[fF]$/.test(n.text) ? 32 : 64 };
+      case 'id': {
+        if (/^__hexlit\d+__$/.test(n.name)) return { k: 'ptr', to: 'char' };
+        return env.get(n.name) ?? arrays.get(n.name) ?? (globalTypes?.get(n.name) ? parseType(globalTypes.get(n.name)) : UNKNOWN);
+      }
+      case 'cast': return parseType(n.type);
+      case 'un': {
+        const t = typeOf(n.e, env);
+        if (n.op === '!') return I32;
+        if (n.op === '*') return t.k === 'ptr' ? parseType(t.to) : UNKNOWN;
+        if (n.op === '&') return { k: 'ptr', to: '?' };
+        if (n.op === '++' || n.op === '--') return t;
+        return isInt(t) ? promote(t) : t.k === 'float' ? t : UNKNOWN;
+      }
+      case 'post': return typeOf(n.e, env);
+      case 'bin': {
+        if (['==', '!=', '<', '>', '<=', '>=', '&&', '||'].includes(n.op)) return I32;
+        const a = typeOf(n.l, env);
+        const b = typeOf(n.r, env);
+        if (n.op === '<<' || n.op === '>>') return isInt(a) ? promote(a) : UNKNOWN;
+        if (a.k === 'float' || b.k === 'float') return UNKNOWN;
+        return arith(a, b);
+      }
+      case 'tern': return arith(typeOf(n.a, env), typeOf(n.b, env));
+      case 'asg': return typeOf(n.l, env);
+      case 'idx': {
+        const t = typeOf(n.e, env);
+        return t.k === 'ptr' ? parseType(t.to) : UNKNOWN;
+      }
+      default: return UNKNOWN;
+    }
+  };
+  const baseEnv = new Map([...vars].map(([k, v]) => [k, v.type]));
+
+  // children of a node, for walking
+  const kids = (n) => {
+    switch (n.k) {
+      case 'cast': case 'un': case 'post': return [n.e];
+      case 'bin': case 'asg': return [n.l, n.r];
+      case 'tern': return [n.c, n.a, n.b];
+      case 'call': return [n.f, ...n.args];
+      case 'idx': return [n.e, n.i];
+      case 'mem': return [n.e];
+      default: return [];
+    }
+  };
+  // statement roots with the width that their value is cut to (null: whole value)
+  const sinkWidth = (it, env) => {
+    const { st } = it;
+    if (st.kind === 'decl') {
+      const t = env.get(st.name);
+      return isInt(t) ? t.w : null;
+    }
+    if (st.kind === 'return') return isInt(retType) ? retType.w : null;
+    return null;
+  };
+
+  /* uses of each variable: [{ path: [root..node], it }] */
+  const usesOf = () => {
+    const uses = new Map();
+    for (const it of items) {
+      const walk = (n, path) => {
+        const p = [...path, n];
+        if (n.k === 'id' && vars.has(n.name)) {
+          if (!uses.has(n.name)) uses.set(n.name, []);
+          uses.get(n.name).push({ path: p, it });
+        }
+        for (const c of kids(n)) walk(c, p);
+      };
+      walk(it.st.e, []);
+    }
+    return uses;
+  };
+
+  // the width the value at path[k] is cut to by its ancestors, through modular ops only
+  const cutWidth = (path, k, env, it) => {
+    for (let j = k; j >= 0; j--) {
+      const node = path[j];
+      const parent = path[j - 1];
+      if (!parent) {
+        const w = sinkWidth(it, env);
+        return w;
+      }
+      if (parent.k === 'cast') {
+        const t = parseType(parent.type);
+        return isInt(t) ? t.w : null;
+      }
+      if (parent.k === 'asg' && parent.r === node) {
+        const t = typeOf(parent.l, env);
+        if (!isInt(t)) return null;
+        if (parent.op === '=') return t.w;
+        if (['+=', '-=', '*=', '&=', '|=', '^='].includes(parent.op)) return t.w;
+        return null;
+      }
+      if (parent.k === 'bin' && parent.op === '<<' && parent.r === node) return null;
+      if (parent.k === 'tern' && parent.c === node) return null;
+      if (!(isModular(parent) || parent.k === 'tern')) return null;
+    }
+    return null;
+  };
+
+  /* 1. narrow 64-bit locals and parameters to 32 bits */
+  const narrowed = new Map(); // name -> new type
+  const envWith = (extra) => {
+    const env = new Map(baseEnv);
+    for (const [k, t] of narrowed) env.set(k, t);
+    for (const [k, t] of extra) env.set(k, t);
+    return env;
+  };
+  const addrTaken = (uses, name) => (uses.get(name) ?? []).some(({ path }) => {
+    const parent = path[path.length - 2];
+    return parent && parent.k === 'un' && parent.op === '&';
+  });
+  const isLhs = (path) => {
+    const node = path[path.length - 1];
+    const parent = path[path.length - 2];
+    return parent && ((parent.k === 'asg' && parent.l === node) || ((parent.k === 'un' || parent.k === 'post') && (parent.op === '++' || parent.op === '--')));
+  };
+  /** Does the value computed at the ancestors of a read stay the same under `after`? */
+  const readSafe = (path, it, before, after, mode) => {
+    // mode 'fits': the variable's value is the same number in both widths
+    // mode 'low': only the low 32 bits of the variable are the same
+    for (let j = path.length - 2; j >= 0; j--) {
+      const node = path[j];
+      const child = path[j + 1];
+      if (node.k === 'cast') {
+        const t = parseType(node.type);
+        if (mode === 'fits') return true;
+        return isInt(t) && t.w <= 32;
+      }
+      if (node.k === 'asg') {
+        if (node.l === child) return false;
+        const t = typeOf(node.l, before);
+        if (mode === 'fits') return isInt(t) || t.k === 'ptr';
+        return isInt(t) && t.w <= 32 && node.op !== '/=' && node.op !== '%=' && node.op !== '>>=';
+      }
+      if (node.k === 'call') {
+        if (node.f === child) return false;
+        if (mode !== 'fits') return false;
+        const callee = node.f.k === 'id' ? node.f.name : null;
+        return !!callee && !VARARGS.has(callee) && !vars.has(callee);
+      }
+      if (node.k === 'idx') return mode === 'fits' && node.i === child;
+      if (node.k === 'un' && node.op === '!') return mode === 'fits' ? true : false;
+      if (node.k === 'bin' && (node.op === '&&' || node.op === '||')) return mode === 'fits';
+      const tb = typeOf(node, before);
+      const ta = typeOf(node, after);
+      if (node.k === 'bin' && ['==', '!=', '<', '>', '<=', '>='].includes(node.op)) {
+        const ob = arith(typeOf(node.l, before), typeOf(node.r, before));
+        const oa = arith(typeOf(node.l, after), typeOf(node.r, after));
+        if (!isInt(ob) || !isInt(oa)) return false;
+        if (mode === 'fits') {
+          // same comparison type, or both sides unsigned and fitting
+          if (sameType(ob, oa)) return true;
+          const other = node.l === child ? node.r : node.l;
+          const ot = typeOf(other, after);
+          return !oa.s && isInt(ot) && !ot.s;
+        }
+        return false;
+      }
+      if (sameType(tb, ta) && mode === 'fits') return true;
+      if (isModular(node) || (node.k === 'tern' && node.c !== child)) {
+        if (node.k === 'bin' && node.op === '<<' && node.r === child) return false;
+        // the ancestors must cut the value to 32 bits or less
+        const w = cutWidth(path, j, before, it);
+        if (w != null && w <= 32) return true;
+        if (mode === 'fits') {
+          // a 64-bit result: only safe if the operation keeps its 64-bit type
+          return sameType(tb, ta);
+        }
+        return false;
+      }
+      if (node.k === 'tern' && node.c === child) return mode === 'fits';
+      return mode === 'fits' && sameType(tb, ta);
+    }
+    // the read is the whole statement value
+    const kind = it.st.kind;
+    if (kind === 'if' || kind === 'while' || kind === 'dowhile') return mode === 'fits';
+    if (kind === 'return') {
+      if (mode === 'fits') return isInt(retType) || retType.k === 'ptr';
+      return isInt(retType) && retType.w <= 32;
+    }
+    if (kind === 'decl') {
+      const t = before.get(it.st.name);
+      if (mode === 'fits') return isInt(t) || t?.k === 'ptr';
+      return isInt(t) && t.w <= 32;
+    }
+    return kind === 'expr' && mode === 'fits';
+  };
+  const fits32 = (e, env) => {
+    if (e.k === 'num') {
+      const m = /^(0[xX][0-9A-Fa-f]+|\d+)/.exec(e.text);
+      return m && BigInt(m[1]) < 2n ** 32n;
+    }
+    if (e.k === 'bin' && e.op === '&') return fits32(e.l, env) || fits32(e.r, env);
+    if (e.k === 'bin' && (e.op === '>>' || e.op === '/' || e.op === '%') && fits32(e.l, env)) return !typeOf(e.l, env).s;
+    if (e.k === 'bin' && (e.op === '|' || e.op === '^')) return fits32(e.l, env) && fits32(e.r, env);
+    if (e.k === 'tern') return fits32(e.a, env) && fits32(e.b, env);
+    if (e.k === 'bin' && ['==', '!=', '<', '>', '<=', '>=', '&&', '||'].includes(e.op)) return true;
+    if (e.k === 'un' && e.op === '!') return true;
+    const t = typeOf(e, env);
+    return isInt(t) && !t.s && t.w <= 32;
+  };
+  const tryNarrow = (name, type, mode) => {
+    const v = vars.get(name);
+    if (!v || opaque.has(name)) return false;
+    const uses = usesOf();
+    if (addrTaken(uses, name)) return false;
+    const before = envWith([]);
+    const after = envWith([[name, type]]);
+    // every narrowed name is checked again: one narrowing can change another's context
+    const names = [...narrowed.keys(), name];
+    for (const n of names) {
+      const m = n === name ? mode : narrowedMode.get(n);
+      for (const u of uses.get(n) ?? []) {
+        if (isLhs(u.path)) {
+          if (m === 'fits') {
+            const parent = u.path[u.path.length - 2];
+            if (parent.k !== 'asg' || parent.op !== '=' || u.path.length !== 2) return false;
+            if (!fits32(parent.r, after)) return false;
+          } else {
+            // `v op= e` also reads v: only operations whose low bits need only low bits
+            const parent = u.path[u.path.length - 2];
+            if (parent.k === 'asg' && !['=', '+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent.op)) return false;
+          }
+          continue;
+        }
+        if (!readSafe(u.path, u.it, before, after, m)) return false;
+      }
+      if (m === 'fits' && n === name && v.init != null) {
+        const it = items.find((x) => x.decl === v);
+        if (it && !fits32(it.st.e, after)) return false;
+        if (!it && !/^(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.test(v.init)) return false;
+      }
+    }
+    // a parameter keeps its caller's 64-bit value: only reads of the low half are allowed
+    if (v.param && mode !== 'low') return false;
+    return true;
+  };
+  const narrowedMode = new Map();
+  for (const mode of ['fits', 'low']) {
+    for (const [name, v] of vars) {
+      if (narrowed.has(name)) continue;
+      if (!isInt(v.type) || v.type.w !== 64 || v.type.s) continue;
+      if (/^(?:sp|__)/.test(name)) continue;
+      if (mode === 'fits' && v.param) continue;
+      const t = intT(32, false);
+      if (tryNarrow(name, t, mode)) {
+        narrowed.set(name, t);
+        narrowedMode.set(name, mode);
+      }
+    }
+  }
+
+  /* 1b. 32-bit variables read as signed become `int` (only where no read can tell) */
+  {
+    const uses = usesOf();
+    for (const [name, v] of vars) {
+      const cur = narrowed.get(name) ?? v.type;
+      if (!isInt(cur) || cur.w !== 32 || cur.s || opaque.has(name) || addrTaken(uses, name)) continue;
+      const list = uses.get(name) ?? [];
+      const env0 = envWith([]);
+      let signedReads = 0;
+      let ok = list.length > 0;
+      for (const { path, it } of list) {
+        const node = path[path.length - 1];
+        const parent = path[path.length - 2];
+        if (isLhs(path)) {
+          // `v = e` keeps the bits; `v += e` could overflow an int
+          if (!(parent.k === 'asg' && ['=', '&=', '|=', '^='].includes(parent.op))) { ok = false; break; }
+          continue;
+        }
+        if (!parent) {
+          const k = it.st.kind;
+          if (k === 'if' || k === 'while' || k === 'dowhile') continue;
+          if (k === 'return' && isInt(retType) && retType.w === 32) continue;
+          if (k === 'decl' && isInt(env0.get(it.st.name)) && env0.get(it.st.name).w === 32) continue;
+          ok = false;
+          break;
+        }
+        if (parent.k === 'cast') {
+          const t = parseType(parent.type);
+          if (isInt(t) && t.w === 32) { if (t.s) signedReads++; continue; }
+          ok = false;
+          break;
+        }
+        if (parent.k === 'asg' && parent.r === node && parent.op === '=') {
+          const t = typeOf(parent.l, env0);
+          if (isInt(t) && t.w === 32) continue;
+        }
+        if (parent.k === 'bin' && (parent.op === '==' || parent.op === '!=')) {
+          const other = parent.l === node ? parent.r : parent.l;
+          const ot = typeOf(other, env0);
+          if (isInt(ot) && ot.w === 32) continue;
+          if (other.k === 'num' && literalType(other.text).w === 32 && !literalType(other.text).s === false) continue;
+          if (other.k === 'num' && /^\d+$/.test(other.text) && BigInt(other.text) < 2n ** 31n) continue;
+        }
+        if (parent.k === 'un' && parent.op === '!') continue;
+        if (parent.k === 'bin' && (parent.op === '&&' || parent.op === '||')) continue;
+        ok = false;
+        break;
+      }
+      if (!ok || !signedReads) continue;
+      narrowed.set(name, intT(32, true));
+      narrowedMode.set(name, 'sign');
+    }
+  }
+
+  /* 1c. a 64-bit parameter only ever used as one pointer type is that pointer */
+  const ptrText = new Map();
+  {
+    const uses = usesOf();
+    for (const [name, v] of vars) {
+      if (narrowed.has(name) || opaque.has(name) || !isInt(v.type) || v.type.w !== 64 || v.type.s) continue;
+      if (addrTaken(uses, name) || /^(?:sp|__)/.test(name)) continue;
+      if (!v.param && v.init != null && !/^0[uUlL]*$/.test(v.init)) continue;
+      let text = null;
+      let ok = true;
+      const defs = [];
+      for (const { path, it } of uses.get(name) ?? []) {
+        const node = path[path.length - 1];
+        const parent = path[path.length - 2];
+        if (isLhs(path)) {
+          // a local takes pointers only: `v = (unsigned __int64)fopen(...)`, `v = 0`
+          if (v.param || parent.k !== 'asg' || parent.op !== '=' || path.length !== 2) { ok = false; break; }
+          const r = parent.r;
+          const ptrCall = (e) => e.k === 'call' && e.f.k === 'id' && !vars.has(e.f.name) && knownCallSignature(e.f.name)?.retType === 'ptr';
+          if (r.k === 'num' && /^0[uUlL]*$/.test(r.text)) { defs.push({ it, kind: 'zero' }); continue; }
+          if (r.k === 'cast' && isInt(parseType(r.type)) && parseType(r.type).w === 64 && (ptrCall(r.e) || typeOf(r.e, baseEnv).k === 'ptr')) { defs.push({ it, kind: 'ptr' }); continue; }
+          ok = false;
+          break;
+        }
+        if (!parent) {
+          if (['if', 'while', 'dowhile'].includes(it.st.kind)) continue;
+          ok = false;
+          break;
+        }
+        if (parent.k === 'cast' && parseType(parent.type).k === 'ptr') {
+          const t = parent.type.replace(/\s+/g, ' ').replace(/\s*\*/g, ' *').trim();
+          if (text != null && text !== t) { ok = false; break; }
+          text = t;
+          continue;
+        }
+        if (parent.k === 'bin' && (parent.op === '==' || parent.op === '!=')) {
+          const other = parent.l === node ? parent.r : parent.l;
+          if (other.k === 'num' && /^0[uUlL]*$/.test(other.text)) continue;
+        }
+        if (parent.k === 'un' && parent.op === '!') continue;
+        if (parent.k === 'bin' && (parent.op === '&&' || parent.op === '||')) continue;
+        ok = false;
+        break;
+      }
+      if (!ok || text == null || /\(\*\)|\[/.test(text)) continue;
+      if (!v.param && !defs.some((d) => d.kind === 'ptr')) continue;
+      narrowed.set(name, parseType(text));
+      narrowedMode.set(name, 'ptr');
+      ptrText.set(name, text);
+    }
+  }
+
+  /* 2. casts that keep the value */
+  const env = envWith([]);
+  const sameValueCast = (n, outerWidth) => {
+    // (T)e -> e when C converts e to T anyway or nothing can change
+    const t = parseType(n.type);
+    const et = typeOf(n.e, env);
+    if (sameType(t, et)) return true;
+    if (t.k === 'ptr' && et.k === 'ptr' && (et.to === t.to)) return true;
+    if (isInt(t) && isInt(et) && outerWidth != null && t.w >= outerWidth && et.w >= outerWidth) return true;
+    return false;
+  };
+  // `x = (unsigned __int64)10;`: the whole value is a literal that fits; the sink converts it
+  const literalCastAtRoot = (n, w) => {
+    if (n.k !== 'cast' || n.e.k !== 'num' || w == null) return false;
+    const t = parseType(n.type);
+    const m = /^(0[xX][0-9A-Fa-f]+|\d+)/.exec(n.e.text);
+    if (!isInt(t) || !m || t.w < w) return false;
+    const v = BigInt(m[1]);
+    return v < 2n ** BigInt(Math.min(w, t.s ? t.w - 1 : t.w) - 1);
+  };
+  // under a cut of `w` bits only the low bits of these operands matter
+  const tidy = (n, w) => {
+    if (!n) return n;
+    if (n.k === 'cast') {
+      const t = parseType(n.type);
+      const inner = n.e;
+      // (T *)(unsigned __int64)p  ->  (T *)p
+      if (t.k === 'ptr' && inner.k === 'cast' && isInt(parseType(inner.type)) && parseType(inner.type).w === 64 && typeOf(inner.e, env).k === 'ptr') {
+        return tidy({ ...n, e: inner.e }, w);
+      }
+      const innerW = isInt(t) ? Math.min(t.w, w ?? t.w) : null;
+      const e = tidy(inner, isInt(t) && isInt(typeOf(inner, env)) ? innerW : null);
+      const out = { ...n, e };
+      if (sameValueCast(out, w)) {
+        // never let a signed operation appear where an unsigned one was (overflow)
+        const et = typeOf(e, env);
+        if (!(isInt(et) && et.s && isInt(t) && !t.s && isModular(e))) return e;
+      }
+      return out;
+    }
+    if (isModular(n) && w != null) {
+      const out = n.k === 'bin'
+        ? { ...n, l: tidy(n.l, w), r: n.op === '<<' ? tidy(n.r, null) : tidy(n.r, w) }
+        : { ...n, e: tidy(n.e, w) };
+      const tb = typeOf(n, env);
+      const ta = typeOf(out, env);
+      // keep the operation unsigned when it was (signed overflow is undefined)
+      if (isInt(tb) && !tb.s && isInt(ta) && ta.s && n.op !== '&' && n.op !== '|' && n.op !== '^') return { ...n, l: n.l && tidy(n.l, null), r: n.r && tidy(n.r, null), e: n.e && tidy(n.e, null) };
+      return out;
+    }
+    if (n.k === 'tern') return { ...n, c: tidy(n.c, null), a: tidy(n.a, w), b: tidy(n.b, w) };
+    if (n.k === 'bin' && (n.op === '==' || n.op === '!=')) {
+      // `(unsigned int)x == 0` with a 32-bit x: equality only compares the bits
+      const strip = (side, other) => {
+        if (side.k !== 'cast') return side;
+        const t = parseType(side.type);
+        const et = typeOf(side.e, env);
+        if (!isInt(t) || !isInt(et) || t.w !== et.w || t.w < 32) return side;
+        const ot = typeOf(other, env);
+        const lit = other.k === 'num' && /^\d+$/.test(other.text) && BigInt(other.text) < 2n ** 31n;
+        if (!lit && !(isInt(ot) && ot.w === t.w)) return side;
+        return side.e;
+      };
+      const l = tidy(n.l, null);
+      const r = tidy(n.r, null);
+      const l2 = strip(l, r);
+      return { ...n, l: l2, r: l2 === l ? strip(r, l) : r };
+    }
+    if (n.k === 'asg' && n.op === '=' && n.l.k === 'id' && ptrText.has(n.l.name) && n.r.k === 'cast' && isInt(parseType(n.r.type)) && parseType(n.r.type).w === 64) {
+      // the variable is a pointer now: it takes the pointer itself
+      return { ...n, r: tidy(n.r.e, null) };
+    }
+    if (n.k === 'asg') {
+      const lt = typeOf(n.l, env);
+      const cut = isInt(lt) && ['=', '+=', '-=', '*=', '&=', '|=', '^='].includes(n.op) ? lt.w : null;
+      return { ...n, l: tidy(n.l, null), r: tidy(n.r, cut) };
+    }
+    switch (n.k) {
+      case 'un': return { ...n, e: tidy(n.e, null) };
+      case 'post': return { ...n, e: tidy(n.e, null) };
+      case 'bin': return { ...n, l: tidy(n.l, null), r: tidy(n.r, null) };
+      case 'call': {
+        const args = n.args.map((a) => tidy(a, null));
+        // a known, fixed-arity C library call converts each argument to its parameter type
+        const callee = n.f.k === 'id' && !vars.has(n.f.name) ? knownCallSignature(n.f.name) : null;
+        if (callee && !callee.variadic && Array.isArray(callee.paramTypes) && callee.paramTypes.length === args.length) {
+          args.forEach((a, k) => {
+            const pt = callee.paramTypes[k];
+            if (a.k === 'cast' && pt === 'ptr' && parseType(a.type).k === 'ptr' && a.e.k === 'num' && /^0[uUlL]*$/.test(a.e.text)) { args[k] = a.e; return; }
+            if (a.k !== 'cast' || !(pt === 'int' || pt === 'size')) return;
+            const t = parseType(a.type);
+            const et = typeOf(a.e, env);
+            const want = pt === 'int' ? I32 : intT(64, false);
+            if (isInt(t) && t.w === want.w && t.s === want.s && (isInt(et) || a.e.k === 'num')) args[k] = a.e;
+          });
+        }
+        return { ...n, f: tidy(n.f, null), args };
+      }
+      case 'idx': {
+        // `p[(unsigned __int64)i]`: the index converts the same way without the cast
+        let i = tidy(n.i, null);
+        while (i.k === 'cast' && isInt(parseType(i.type)) && parseType(i.type).w === 64 && isInt(typeOf(i.e, env)) && typeOf(i.e, env).w <= 64) i = i.e;
+        return { ...n, e: tidy(n.e, null), i };
+      }
+      case 'mem': return { ...n, e: tidy(n.e, null) };
+      default: return n;
+    }
+  };
+
+  let changed = 0;
+  for (const it of items) {
+    const { st, r } = it;
+    const root = st.e;
+    let w = null;
+    if (st.kind === 'return' && isInt(retType)) w = retType.w;
+    if (st.kind === 'decl') {
+      const t = env.get(st.name);
+      w = isInt(t) ? t.w : null;
+    }
+    let e = tidy(root, w);
+    if (literalCastAtRoot(e, w)) e = e.e;
+    if (e.k === 'asg' && e.op === '=' && literalCastAtRoot(e.r, isInt(typeOf(e.l, env)) ? typeOf(e.l, env).w : null)) e = { ...e, r: e.r.e };
+    // `x = x;` and `(void)x;` do nothing
+    if (st.kind === 'expr' && ((e.k === 'asg' && e.op === '=' && e.l.k === 'id' && e.r.k === 'id' && e.l.name === e.r.name && vars.has(e.l.name))
+        || (e.k === 'cast' && e.type === 'void' && pure(e.e)))) {
+      r.removed = true;
+      changed++;
+      continue;
+    }
+    // `return (int)x;`: the function's return type converts it
+    if (st.kind === 'return' && e.k === 'cast' && isInt(parseType(e.type)) && isInt(retType) && sameType(parseType(e.type), retType) && isInt(typeOf(e.e, env))) e = e.e;
+    // `x = x + 1;` -> `++x;`, `x = x op e;` -> `x op= e;` (x is a plain variable)
+    if (st.kind === 'expr' && e.k === 'asg' && e.op === '=' && e.l.k === 'id' && vars.has(e.l.name) && e.r.k === 'bin') {
+      const { l, r: rhs } = e;
+      const op = rhs.op;
+      const same = (n) => n.k === 'id' && n.name === l.name;
+      const lt = typeOf(l, env);
+      const keep = isInt(lt) && sameType(typeOf(rhs, env), lt);
+      if (keep && ['+', '-', '*', '&', '|', '^', '<<', '>>', '/', '%'].includes(op)) {
+        let other = null;
+        if (same(rhs.l)) other = rhs.r;
+        else if (same(rhs.r) && ['+', '*', '&', '|', '^'].includes(op)) other = rhs.l;
+        if (other) {
+          if ((op === '+' || op === '-') && other.k === 'num' && /^1(?:[uUlL]*)$/.test(other.text)) e = { k: 'un', op: op === '+' ? '++' : '--', e: l };
+          else e = { k: 'asg', op: `${op}=`, l, r: other };
+        }
+      }
+    }
+    if (st.kind === 'decl') {
+      const text = print(e);
+      if (text !== it.decl.init) { r.code = r.code.replace(/=\s*.+;$/, `= ${text};`); changed++; }
+      continue;
+    }
+    const text = printStatement({ ...st, e });
+    if (text != null && text !== r.code) {
+      // the printed text must read back as the same tree
+      try {
+        const again = parseStatement(text, isVar);
+        if (again && print(again.e) === print(e)) { r.code = text; changed++; }
+      } catch { /* keep the original text */ }
+    }
+  }
+
+  // narrowed declarations
+  for (const [name, t] of narrowed) {
+    const v = vars.get(name);
+    const spelled = ptrText.has(name) ? ptrText.get(name).replace(/\s*\*$/, ' *') : t.s ? 'int' : 'unsigned int';
+    if (v.param) {
+      sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)[^,()]*?\b${name}\s*(?=[,)])`), ptrText.has(name) ? `$1${spelled}${name}` : `$1${spelled} ${name}`);
+    } else {
+      v.rec.code = v.rec.code.replace(/^.*?(?=\b[A-Za-z_][A-Za-z0-9_]*(?:\s*=.*)?;$)/, ptrText.has(name) ? spelled : `${spelled} `);
+      if (!ptrText.has(name) && /^\/\/ x\d+$/.test(v.rec.cmt ?? '')) v.rec.cmt = v.rec.cmt.replace('// x', '// w');
+      changed++;
+    }
+  }
+  return changed;
+}
+
+function pure(n) {
+  if (n.k === 'call' || n.k === 'asg' || n.k === 'post' || (n.k === 'un' && (n.op === '++' || n.op === '--'))) return false;
+  if (n.k === 'un' && n.op === '*') return false; // a load may fault or be volatile
+  const parts = n.k === 'cast' || n.k === 'un' ? [n.e] : n.k === 'bin' ? [n.l, n.r] : n.k === 'tern' ? [n.c, n.a, n.b] : n.k === 'idx' || n.k === 'mem' ? [null] : [];
+  return parts.every((p) => p && pure(p));
+}
+
+const VARARGS = new Set(['printf', 'fprintf', 'sprintf', 'snprintf', 'dprintf', 'scanf', 'fscanf', 'sscanf', 'syslog', 'open', 'openat', 'fcntl', 'ioctl', 'execl', 'execlp', 'execle', 'prctl', 'syscall', 'err', 'errx', 'warn', 'warnx', 'NSLog', 'objc_msgSend', '__printf_chk', '__fprintf_chk', '__sprintf_chk', '__snprintf_chk']);
+
+export const __test = { parseExpr, print, parseType };

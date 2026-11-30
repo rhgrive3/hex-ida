@@ -35,14 +35,11 @@ uint64 find(uint64 a1, uint64 a2)
 test('IDA style hides the compile prelude and reads like Hex-Rays', () => {
   assert.equal(body(FIND), `_DWORD *find(_DWORD *a1, unsigned int a2)
 {
-    unsigned int v1; // x8
-
     if ( a1 == 0 )
         return a1;
     do
     {
-        v1 = *a1;
-        if ( v1 == a2 )
+        if ( *a1 == a2 )
             return a1;
         a1 = (_DWORD *)*((_QWORD *)a1 + 1);
     }
@@ -61,9 +58,9 @@ test('IDA style keeps line metadata and the decompiler line kind for provenance'
   }));
   const { lines: out, applied } = idaStyleLines(lines);
   assert.equal(applied, true);
-  const load = out.find((l) => l.text === 'v1 = *a1;');
+  const load = out.find((l) => l.text === 'a1 = (_DWORD *)*((_QWORD *)a1 + 1);');
   assert.ok(load, 'load line survives');
-  assert.equal(load._origIdx, 15);
+  assert.equal(load._origIdx, 17);
   assert.equal(load.kind, 'stmt');
   const ret = out.find((l) => l.text === 'return a1;' && l.indent === 2);
   assert.equal(ret.kind, 'ctrl', 'split one-liner keeps the source line kind');
@@ -420,7 +417,7 @@ test('condition flags become comparisons, capturing operands that change before 
     return (int32_t)x0;
 }`);
   assert.doesNotMatch(out, /__hex_nzcv|__ca|__cr/);
-  assert.match(out, /(v\d+) = v\d+;[\s\S]*\/ 10\);[\s\S]*while \( \1 > 99 \);/, 'the compared value is captured before x8 changes');
+  assert.match(out, /(v\d+) = v\d+;[\s\S]*(?:\/ 10\);|\/= 10;)[\s\S]*while \( \1 > 99 \);/, 'the compared value is captured before x8 changes');
 });
 
 test('flags stay untouched when a reader can be reached from two producers', () => {
@@ -467,6 +464,253 @@ int start(uint64 a1)
   assert.match(out, /^\/\/ helper functions shown on their own pages: push$/m);
   assert.doesNotMatch(out, /^static/m);
   assert.match(out, /return \(int\)push\(a1\);/);
+});
+
+/* ── structured state machines, stack slots, typed casts, one variable per value ── */
+
+const SM_PRELUDE = `typedef __UINT64_TYPE__ uint64;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+`;
+const SM_SUM = `int sum_to(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x1 = 0;
+    uint64 x8 = 0;
+    unsigned int __hex_state = 0u;
+    while (__hex_state != 0xFFFFFFFFu) {
+        switch (__hex_state) {
+        case 0u: /* entry 0x100 */
+            x8 = 0;
+            x1 = 0;
+            if ((int32_t)x0 <= 0) { __hex_state = 2u; break; }
+            __hex_state = 1u; break;
+        case 1u: /* block 0x110 */
+            x8 = (uint32_t)(x8 + x1);
+            x1 = x1 + 1;
+            if ((uint32_t)x1 != (uint32_t)x0) { __hex_state = 1u; break; }
+            __hex_state = 2u; break;
+        case 2u: /* block 0x120 */
+            x0 = (uint32_t)(x8);
+            return (int32_t)x0;
+        default:
+            __hex_state = 0xFFFFFFFFu;
+            break;
+        }
+    }
+    return (int32_t)x0;
+}`;
+
+test('the state-machine fallback reads as if / do-while, and behaves the same', (t) => {
+  const out = body(SM_PRELUDE + SM_SUM);
+  assert.doesNotMatch(out, /__hex_state|switch|case/);
+  assert.match(out, /do\n\s*\{[\s\S]*\}\n\s*while \( /);
+  const probe = spawnSync('clang', ['--version'], { encoding: 'utf8' });
+  if (probe.status !== 0) return t.skip('host clang unavailable');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ida-sm-'));
+  try {
+    const driver = `#include <stdio.h>\nint sum_to(unsigned long long);\nint main(void) { for (int n = -3; n < 40; n++) printf("%d\\n", sum_to((unsigned long long)(long long)n)); return 0; }\n`;
+    fs.writeFileSync(path.join(dir, 'driver.c'), driver);
+    fs.writeFileSync(path.join(dir, 'raw.c'), SM_PRELUDE + SM_SUM + '\n');
+    fs.writeFileSync(path.join(dir, 'ida.c'), SM_PRELUDE + IDA_DEFS + idaStyleText(SM_PRELUDE + SM_SUM, { hideCompilePrelude: false }).code + '\n');
+    const outputs = [];
+    for (const v of ['raw', 'ida']) {
+      const exe = path.join(dir, v);
+      const cc = spawnSync('clang', ['-O0', '-w', '-o', exe, path.join(dir, 'driver.c'), path.join(dir, `${v}.c`)], { encoding: 'utf8' });
+      assert.equal(cc.status, 0, `${v} must compile: ${cc.stderr}`);
+      outputs.push(spawnSync(exe, [], { encoding: 'utf8', timeout: 20000 }).stdout);
+    }
+    assert.equal(outputs[1], outputs[0]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a store that a break skips past is never treated as dead', () => {
+  const out = body(`${SM_PRELUDE}int f(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x1 = 0;
+    uint64 x2 = 0;
+    while (1) {
+        x2 = x1;
+        x1 = 0;
+        if ((uint32_t)x0 > 11) { break; }
+        x1 = x2 + 1;
+        if ((uint32_t)x1 > 5) { break; }
+    }
+    return (int32_t)x1;
+}`);
+  // the `x1 = 0` before the first break is what f returns on that path
+  assert.match(out, /= 0;\n\s*if \( [^)]*> 11 \)\n\s*break;/);
+});
+
+const FRAME = `${SM_PRELUDE}int frame_demo(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    uint64 x29 = 0, x30 = 0;
+    sp = sp - 32;
+    *(uint64 *)((uintptr_t)(sp) + 16) = x29;
+    *(uint64 *)((uintptr_t)(sp) + 24) = x30;
+    x29 = sp + 16;
+    *(uint32_t *)((uintptr_t)(x29) - 4) = (uint32_t)x0;
+    x8 = *(uint32_t *)((uintptr_t)(x29) - 4);
+    x8 = (uint32_t)(x8 + 1);
+    *(uint32_t *)((uintptr_t)(sp) + 8) = (uint32_t)x8;
+    x0 = *(uint32_t *)((uintptr_t)(sp) + 8);
+    x29 = *(uint64 *)((uintptr_t)(sp) + 16);
+    x30 = *(uint64 *)((uintptr_t)(sp) + 24);
+    sp = sp + 32;
+    return (int32_t)x0;
+}`;
+
+test('stack slots become locals and the emulated frame goes away', () => {
+  const out = body(FRAME);
+  assert.doesNotMatch(out, /__hex_stack_frame|\bsp\b/);
+  assert.match(out, /return a1 \+ 1;|return \(int\)\(a1 \+ 1\);|= a1 \+ 1;/);
+});
+
+test('a buffer whose address leaves the function stays memory, as one local array', () => {
+  const out = body(`${SM_PRELUDE}extern uint64 fill(uint64);
+int buf_demo(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = a1;
+    uint64 x8 = 0;
+    sp = sp - 48;
+    x0 = sp + 16;
+    x0 = fill(x0);
+    x8 = *(uint32_t *)((uintptr_t)(sp) + 20);
+    sp = sp + 48;
+    return (int32_t)x8;
+}`);
+  assert.match(out, /unsigned __int8 stack_buf\[32\] = \{0\}; \/\/ \[sp\+0x10\]/);
+  assert.match(out, /stack_buf \+ 4/);
+  assert.doesNotMatch(out, /__hex_stack_frame/);
+});
+
+test('a stack-protector check is not shown', () => {
+  const out = body(`${SM_PRELUDE}extern uint64 __stack_chk_guard;
+extern uint64 __stack_chk_fail(uint64);
+#define global_1FE8 ((uint64)(uintptr_t)&__stack_chk_guard)
+int guarded(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = a1;
+    uint64 x1 = 0, x2 = 0, x3 = 0;
+    sp = sp - 32;
+    x2 = global_1FE8;
+    x3 = *(uint64 *)(uintptr_t)x2;
+    *(uint64 *)((uintptr_t)(sp) + 24) = x3;
+    x0 = (uint32_t)(x0 + 7);
+    x1 = global_1FE8;
+    x3 = *(uint64 *)((uintptr_t)(sp) + 24);
+    x2 = *(uint64 *)(uintptr_t)x1;
+    x3 = x3 - x2;
+    if (x3 != 0) { x0 = __stack_chk_fail(x0); }
+    sp = sp + 32;
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(out, /__stack_chk|global_1FE8|\bsp\b/);
+});
+
+test('typed casts: only casts that keep the value go, a 128-bit shift keeps its width', () => {
+  const out = body(`${SM_PRELUDE}typedef unsigned __int128 uint128;
+int mix(uint64 a1, uint64 a2)
+{
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    uint64 x2 = 0;
+    uint128 q0 = 0;
+    x2 = (uint32_t)(x0 + (uint32_t)x1);
+    x2 = x2 * 3;
+    q0 = ((uint128)0x100000001ULL << 64) | (uint128)0x100000001ULL;
+    *(uint128 *)(uintptr_t)x1 = q0;
+    x1 = (uint64_t)(uint32_t)x0 * (uint64_t)(uint32_t)0xCCCCCCCDULL;
+    x1 = x1 >> 35;
+    return (int32_t)(x2 + x1);
+}`);
+  assert.match(out, /\(unsigned __int128\)0x100000001ULL << 64/, 'the shift must stay 128 bits wide');
+  // the 64-bit product is shifted before it is cut to 32 bits
+  assert.match(out, /\(\(unsigned __int64\)a1 \* [^;]*\) >> 35/);
+});
+
+test('a reused register becomes one variable per value', () => {
+  const out = body(`${SM_PRELUDE}extern uint64 open_it(uint64);
+extern uint64 count_it(uint64);
+int reuse(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x19 = 0;
+    x0 = open_it(x0);
+    x19 = x0;
+    x0 = count_it(x19);
+    x0 = (uint32_t)(x0 + 1);
+    x0 = (uint32_t)(x0 + (uint32_t)x19);
+    return (int32_t)x0;
+}`);
+  // the opened handle keeps its own variable; the count is another value
+  const handle = /(v\d+) = open_it\(a1\);/.exec(out)?.[1];
+  assert.ok(handle, out);
+  assert.match(out, new RegExp(String.raw`count_it\(${handle}\)`));
+  assert.match(out, new RegExp(String.raw`unsigned __int64 ${handle}; // x`));
+  assert.notEqual(handle, /(v\d+) = \(unsigned int\)\(count_it/.exec(out)?.[1]);
+});
+
+test('a size argument of a library call is never read as a string', () => {
+  const out = idaStyleText(`${SM_PRELUDE}#include <stdlib.h>
+uint64 alloc(void)
+{
+    uint64 x0 = 0;
+    x0 = (uint64)(uintptr_t)malloc((size_t)0x320);
+    return x0;
+}`, { stringAt: (a) => (String(a).includes('320') ? 't\\t' : null) }).code;
+  assert.match(out, /malloc\((?:\(size_t\))?0x320\)/);
+  assert.doesNotMatch(out, /"t/);
+});
+
+test('a standard POSIX call gets its real argument count, with its declaration', () => {
+  const src = `${SM_PRELUDE}extern uint64 fork(uint64, uint64);
+extern uint64 unlink(uint64, uint64, uint64);
+int spawn(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x1 = 2;
+    uint64 x2 = 0;
+    x0 = unlink(x0, x1, x2);
+    x0 = fork(x0, x1);
+    return (int32_t)x0;
+}`;
+  const full = idaStyleText(src, { hideCompilePrelude: false }).code;
+  assert.match(full, /extern uint64 fork\(void\);/);
+  assert.match(full, /extern uint64 unlink\(uint64\);/);
+  assert.match(body(src), /unlink\(a1\);[\s\S]*return (?:\(int\))?fork\(\);/);
+});
+
+test('a local that only holds a FILE pointer is a FILE pointer', () => {
+  const out = body(`${SM_PRELUDE}#include <stdio.h>
+int first(uint64 a1)
+{
+    uint64 x0 = a1;
+    uint64 x19 = 0;
+    x0 = (uint64)(uintptr_t)fopen((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x0);
+    if (x0 == 0) {
+        return -1;
+    }
+    x19 = x0;
+    x0 = (uint64)(int64_t)fgetc((FILE *)(uintptr_t)x19);
+    fclose((FILE *)(uintptr_t)x19);
+    return (int32_t)x0;
+}`);
+  assert.match(out, /FILE \*v\d+; \/\/ x/);
+  assert.match(out, /fclose\(v\d+\);/);
 });
 
 test('liftReexecutableText merges parameter copies, renames locals, and preserves standard C and prelude', () => {
