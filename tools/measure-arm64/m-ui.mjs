@@ -13,9 +13,9 @@ await run(async ({ browser }) => {
     await page.waitForFunction(() => !!window.__app.store.get('fileInfo'), null, { timeout: 600000 });
     await page.evaluate(async () => { const a = window.__app; if (a.symbolsReady) { try { await a.symbolsReady; } catch {} } await a.ensureFunctions(a.codeRegion()); });
     await closeSheets(page);
-    return { functions: await page.evaluate(() => window.__app.symbols.functionList(window.__app.codeRegion()).length) };
+    return await page.evaluate(() => { const a = window.__app; const d = a.codeRegion(); return { defaultRegion: d?.name, defaultRegionFunctions: a.symbols.functionList(d).length, allFunctions: a.symbols.functionList(null).length }; });
   });
-  const fns = await page.evaluate(() => { const l = window.__app.symbols.functionList(window.__app.codeRegion()); const step = Math.max(1, Math.floor(l.length / 20)); return l.filter((_, i) => i % step === 0).slice(0, 20).map((f) => ({ addr: f.addr.toString(), name: f.name })); });
+  const fns = await page.evaluate(() => { const l = window.__app.symbols.functionList(null); const step = Math.max(1, Math.floor(l.length / 20)); return l.filter((_, i) => i % step === 0).slice(0, 20).map((f) => ({ addr: f.addr.toString(), name: f.name })); });
   const lat = []; let fail = 0;
   for (const f of fns) {
     const t = performance.now();

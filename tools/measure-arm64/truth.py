@@ -12,7 +12,7 @@ def run(*a): return subprocess.run(a, capture_output=True, text=True, check=True
 names = {}
 for line in run('llvm-nm', '--defined-only', '-n', binary).splitlines():
     p = line.split(None, 2)
-    if len(p) != 3 or p[1] not in 'tT': continue
+    if len(p) != 3 or p[1] not in 'tTWw': continue
     name = p[2]
     if name.startswith(('$x', '$d', 'ltmp', 'l_')): continue
     names.setdefault(int(p[0], 16), set()).add(name)

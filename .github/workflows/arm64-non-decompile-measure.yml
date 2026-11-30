@@ -106,6 +106,7 @@ jobs:
         env:
           FX: fx
           OUT: out/${{ matrix.lane }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: bash tools/measure-arm64/run-lane.sh ${{ matrix.lane }}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -142,6 +143,7 @@ jobs:
         env:
           FX: fx
           OUT: out/${{ matrix.lane }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: bash tools/measure-arm64/run-lane.sh ${{ matrix.lane }}
       - uses: actions/upload-artifact@v4
         if: always()

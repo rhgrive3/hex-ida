@@ -2,6 +2,8 @@
 # One measurement lane. Inputs in $FX (fixtures), results in $OUT. Usage: run-lane.sh <lane>
 set -uo pipefail
 lane=$1; M=tools/measure-arm64; mkdir -p "$OUT"
+sel=$(printf "%s" "${COMMIT_MSG:-}" | grep -o "\[lanes:[^]]*\]" || true)
+if [ -n "$sel" ] && ! printf "%s" "$sel" | grep -q "$lane"; then echo "lane $lane not selected"; exit 0; fi
 NODE="node --max-old-space-size=12288"
 timed() { local tag=$1; shift; /usr/bin/time -v -o "$OUT/$tag.time" timeout 5400 "$@" > "$OUT/$tag.log" 2>&1; echo "$tag exit=$?" | tee -a "$OUT/exits.txt"; tail -c 1500 "$OUT/$tag.log"; grep -E 'Maximum resident|Elapsed' "$OUT/$tag.time" || true; }
 names() { local tag=$1 full=$2 strip=$3 tsv=${4:-}; python3 -I $M/truth.py "$full" "$OUT/$tag.truth.json" $tsv;
