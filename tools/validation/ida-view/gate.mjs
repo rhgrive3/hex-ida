@@ -3,22 +3,74 @@
 // Runs:
 //   1. npm run lint
 //   2. node --test tests/decompiler/ida-*.test.mjs
-//   3. O2 & O0 metrics.py comparison (Base vs Current vs IDA)
+//   3. O2 & O0 metrics.py comparison (Base vs Current vs IDA + IDA baseline check)
 //   4. timing.mjs (iPad 2.0x budget check + slowest top 10)
-//   5. Optional --meaning: cf-diff, cf-compile, he-eval (0 regressions vs base)
+//   5. Optional --meaning: cf-diff, cf-compile, he-eval sequentially per phase (<=4 concurrent, ulimit -c 0)
 //
 // Usage:
-//   node tools/validation/ida-view/gate.mjs --dumps <dumpdir> --base <basedir> --out <outdir> [--he <hedir>] [--meaning] [--shards 4] [--jobs 4] [--budget 2.0]
+//   node tools/validation/ida-view/gate.mjs --dumps <dumpdir> --base <basedir> --out <outdir> [--he <hedir>] [--meaning] [--shards 4] [--jobs 4] [--meaning-jobs 4] [--budget 2.0]
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { formatTimingMarkdown } from './timing.mjs';
+import { formatTimingMarkdown, normalizeOptToken, resolveOptsForFilter } from './timing.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../../..');
+
+export const DEFAULT_MEANING_CONCURRENCY = 4;
+
+const IDA_METRIC_RULES = {
+  Lines: { cmp: 'le', passLabel: 'PASS (<= IDA)', failLabel: 'FAIL (> IDA)' },
+  Casts: { cmp: 'le', passLabel: 'PASS (<= IDA)', failLabel: 'FAIL (> IDA)' },
+  Strings: { cmp: 'ge', passLabel: 'PASS (>= IDA)', failLabel: 'FAIL (< IDA)' },
+  PtrParams: { cmp: 'ge', passLabel: 'PASS (>= IDA)', failLabel: 'FAIL (< IDA)' },
+};
+
+const IDA_METRIC_KEYS = ['Lines', 'Casts', 'Strings', 'PtrParams'];
+
+export function evaluateIdaMetric(metricName, curVal, idaVal) {
+  const rule = IDA_METRIC_RULES[metricName];
+  if (!rule || !Number.isFinite(curVal) || !Number.isFinite(idaVal)) {
+    return { metric: metricName, pass: false, label: 'N/A', rule: rule?.cmp || 'unknown' };
+  }
+  const pass = rule.cmp === 'le' ? curVal <= idaVal : curVal >= idaVal;
+  return {
+    metric: metricName,
+    pass,
+    label: pass ? rule.passLabel : rule.failLabel,
+    rule: rule.cmp,
+  };
+}
+
+export function evaluateIdaMetrics(metricsMap) {
+  const perMetric = {};
+  const failedMetrics = [];
+  let passed = 0;
+  for (const k of IDA_METRIC_KEYS) {
+    const entry = metricsMap?.[k];
+    const res = evaluateIdaMetric(k, entry ? entry.hex : NaN, entry ? entry.ida : NaN);
+    perMetric[k] = res;
+    if (res.pass) passed++;
+    else failedMetrics.push(k);
+  }
+  return {
+    pass: failedMetrics.length === 0,
+    passed,
+    total: IDA_METRIC_KEYS.length,
+    failedMetrics,
+    perMetric,
+  };
+}
+
+export function wrapWithNoCoreDump(cmd, cmdArgs = []) {
+  return {
+    cmd: '/bin/sh',
+    args: ['-c', 'ulimit -c 0 2>/dev/null || true; exec "$@"', '_', cmd, ...cmdArgs],
+  };
+}
 
 export function parseMetricsOutput(stdout) {
   const result = {
@@ -117,13 +169,14 @@ export function formatMetricsComparisonTable(metricsResults) {
   const lines = [];
   lines.push('### Readability Metrics (Base vs Current vs IDA Pro 9.1)');
   lines.push('');
-  lines.push('| Opt | Functions | Metric | Base | Current | Delta (Cur-Base) | IDA | Gap (Cur-IDA) |');
-  lines.push('| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |');
+  lines.push('| Opt | Functions | Metric | Base | Current | Delta (Cur-Base) | IDA | Gap (Cur-IDA) | vs IDA |');
+  lines.push('| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |');
 
-  const keys = ['Lines', 'Casts', 'Strings', 'PtrParams'];
+  const optSummaries = [];
   for (const item of metricsResults) {
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
+    const idaSummary = evaluateIdaMetrics(item.current?.metrics);
+    for (let i = 0; i < IDA_METRIC_KEYS.length; i++) {
+      const k = IDA_METRIC_KEYS[i];
       const b = item.base?.metrics?.[k];
       const c = item.current?.metrics?.[k];
       const baseVal = b ? b.hex : NaN;
@@ -131,11 +184,22 @@ export function formatMetricsComparisonTable(metricsResults) {
       const idaVal = c ? c.ida : b ? b.ida : NaN;
       const delta = Number.isFinite(curVal) && Number.isFinite(baseVal) ? curVal - baseVal : NaN;
       const gap = Number.isFinite(curVal) && Number.isFinite(idaVal) ? curVal - idaVal : NaN;
+      const check = evaluateIdaMetric(k, curVal, idaVal);
       lines.push(
-        `| ${i === 0 ? item.opt : ''} | ${i === 0 ? String(item.current?.functions ?? 0) : ''} | ${k} | ${Number.isFinite(baseVal) ? baseVal : 'N/A'} | ${Number.isFinite(curVal) ? curVal : 'N/A'} | ${fmtSigned(delta)} | ${Number.isFinite(idaVal) ? idaVal : 'N/A'} | ${fmtSigned(gap)} |`,
+        `| ${i === 0 ? item.opt : ''} | ${i === 0 ? String(item.current?.functions ?? 0) : ''} | ${k} | ${Number.isFinite(baseVal) ? baseVal : 'N/A'} | ${Number.isFinite(curVal) ? curVal : 'N/A'} | ${fmtSigned(delta)} | ${Number.isFinite(idaVal) ? idaVal : 'N/A'} | ${fmtSigned(gap)} | ${check.label} |`,
       );
     }
+    const failNote = idaSummary.failedMetrics.length > 0 ? `: ${idaSummary.failedMetrics.join(', ')}` : '';
+    optSummaries.push(`${item.opt} **${idaSummary.pass ? 'PASS' : 'FAIL'}** (${idaSummary.passed}/${idaSummary.total}${failNote})`);
   }
+
+  if (optSummaries.length > 0) {
+    lines.push('');
+    lines.push(
+      `IDA Baseline Check (Lines <= IDA, Casts <= IDA, Strings >= IDA, PtrParams >= IDA): ${optSummaries.join('; ')}`,
+    );
+  }
+
   const missingNotes = metricsResults
     .filter((item) => (item.current?.missing?.length || 0) > 0)
     .map((item) => `${item.opt}: ${item.current.missing.length} manifest cases missing dumps`);
@@ -179,7 +243,7 @@ export function formatGateMarkdown(summary) {
 
   if (summary.meaning) {
     lines.push('');
-    lines.push('### Meaning Checks (--meaning)');
+    lines.push('### Meaning Checks (--meaning, sequential phases, ulimit -c 0)');
     lines.push('');
     lines.push('| Check | Status | Regressions | Details |');
     lines.push('| --- | --- | ---: | --- |');
@@ -201,6 +265,7 @@ export function parseGateArgs(argv) {
     budget: 2.0,
     shards: 4,
     jobs: 4,
+    meaningJobs: DEFAULT_MEANING_CONCURRENCY,
     filter: '',
     maxFiles: 0,
     meaning: false,
@@ -211,17 +276,22 @@ export function parseGateArgs(argv) {
     skipTiming: false,
   };
 
+  let optsExplicit = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dumps' && i + 1 < argv.length) args.dumpsDir = argv[++i];
     else if (a === '--base' && i + 1 < argv.length) args.baseDir = argv[++i];
     else if (a === '--he' && i + 1 < argv.length) args.heDir = argv[++i];
     else if (a === '--out' && i + 1 < argv.length) args.outDir = argv[++i];
-    else if (a === '--opts' && i + 1 < argv.length) args.opts = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    else if (a === '--budget' && i + 1 < argv.length) args.budget = Number(argv[++i]);
+    else if (a === '--opts' && i + 1 < argv.length) {
+      optsExplicit = true;
+      args.opts = argv[++i].split(',').map((s) => normalizeOptToken(s)).filter(Boolean);
+    } else if (a === '--budget' && i + 1 < argv.length) args.budget = Number(argv[++i]);
     else if (a === '--shards' && i + 1 < argv.length) args.shards = Math.max(1, Number(argv[++i]));
     else if (a === '--jobs' && i + 1 < argv.length) args.jobs = Math.max(1, Number(argv[++i]));
-    else if (a === '--filter' && i + 1 < argv.length) args.filter = argv[++i];
+    else if (a === '--meaning-jobs' && i + 1 < argv.length) {
+      args.meaningJobs = Math.max(1, Math.min(DEFAULT_MEANING_CONCURRENCY, Number(argv[++i])));
+    } else if (a === '--filter' && i + 1 < argv.length) args.filter = argv[++i];
     else if (a === '--max-files' && i + 1 < argv.length) args.maxFiles = Math.max(0, Number(argv[++i]));
     else if (a === '--json' && i + 1 < argv.length) args.jsonOut = argv[++i];
     else if (a === '--meaning') args.meaning = true;
@@ -232,6 +302,7 @@ export function parseGateArgs(argv) {
   }
 
   if (!args.baseDir) args.baseDir = REPO_ROOT;
+  args.opts = resolveOptsForFilter(args.opts, args.filter, optsExplicit);
   return args;
 }
 
@@ -260,13 +331,28 @@ function runCmdAsync(cmd, cmdArgs, options = {}) {
   });
 }
 
-function runShardsParallel(shards, buildSpec) {
-  const tasks = [];
-  for (let i = 0; i < shards; i++) {
-    const { cmd, args, env, cwd } = buildSpec(i, shards);
-    tasks.push(runCmdAsync(cmd, args, { env, cwd }).then((r) => ({ shard: i, ...r })));
+export async function runShardsBounded(
+  shards,
+  maxConcurrency = DEFAULT_MEANING_CONCURRENCY,
+  buildSpec,
+  runner = runCmdAsync,
+) {
+  const total = Math.max(0, shards);
+  const limit = Math.max(1, Math.min(total || 1, maxConcurrency || DEFAULT_MEANING_CONCURRENCY));
+  const results = new Array(total);
+  let nextShard = 0;
+
+  async function worker() {
+    while (nextShard < total) {
+      const shard = nextShard++;
+      const { cmd, args, env, cwd } = buildSpec(shard, total);
+      const r = await runner(cmd, args, { env, cwd });
+      results[shard] = { shard, ...r };
+    }
   }
-  return Promise.all(tasks);
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
 }
 
 function prepareValidDumpsSnapshot(srcDumpsDir, snapDir) {
@@ -344,20 +430,36 @@ function prepareReadOnlyHeOverlay(srcHeDir, workHeDir) {
 async function runMeaningChecks(args, dumpsDir, outDir) {
   const results = [];
   const baseDir = path.resolve(args.baseDir);
+  // Strictly run each meaning phase sequentially with at most 4 concurrent workers
+  // and `ulimit -c 0` enabled to prevent GCC overload and QEMU SIGSEGV core dumps.
+  const maxConcurrency = Math.max(1, Math.min(DEFAULT_MEANING_CONCURRENCY, args.meaningJobs || DEFAULT_MEANING_CONCURRENCY));
 
-  // 1) cf-diff (_no_g)
+  // Phase 1) cf-diff (_no_g)
   const cfdBase = path.join(outDir, 'cfd-base');
   const cfdCur = path.join(outDir, 'cfd-cur');
   fs.rmSync(cfdBase, { recursive: true, force: true });
   fs.rmSync(cfdCur, { recursive: true, force: true });
-  const cfdBaseRuns = await runShardsParallel(args.shards, (i, n) => ({
-    cmd: process.execPath,
-    args: [path.join(__dirname, 'cf-diff.mjs'), dumpsDir, cfdBase, String(i), String(n), '_no_g'],
+  const cfdBaseRuns = await runShardsBounded(args.shards, maxConcurrency, (i, n) => ({
+    ...wrapWithNoCoreDump(process.execPath, [
+      path.join(__dirname, 'cf-diff.mjs'),
+      dumpsDir,
+      cfdBase,
+      String(i),
+      String(n),
+      '_no_g',
+    ]),
     env: { ...process.env, HEXR: baseDir },
   }));
-  const cfdCurRuns = await runShardsParallel(args.shards, (i, n) => ({
-    cmd: process.execPath,
-    args: [path.join(__dirname, 'cf-diff.mjs'), dumpsDir, cfdCur, String(i), String(n), '_no_g', 'noraw'],
+  const cfdCurRuns = await runShardsBounded(args.shards, maxConcurrency, (i, n) => ({
+    ...wrapWithNoCoreDump(process.execPath, [
+      path.join(__dirname, 'cf-diff.mjs'),
+      dumpsDir,
+      cfdCur,
+      String(i),
+      String(n),
+      '_no_g',
+      'noraw',
+    ]),
     env: { ...process.env, HEXR: REPO_ROOT },
   }));
   const cfdExecOk = [...cfdBaseRuns, ...cfdCurRuns].every((r) => r.status === 0);
@@ -373,19 +475,30 @@ async function runMeaningChecks(args, dumpsDir, outDir) {
     rawOutput: cfdCmp.stdout.trim(),
   });
 
-  // 2) cf-compile
+  // Phase 2) cf-compile
   const cfBase = path.join(outDir, 'cf-base');
   const cfCur = path.join(outDir, 'cf-cur');
   fs.rmSync(cfBase, { recursive: true, force: true });
   fs.rmSync(cfCur, { recursive: true, force: true });
-  const cfBaseRuns = await runShardsParallel(args.shards, (i, n) => ({
-    cmd: process.execPath,
-    args: [path.join(__dirname, 'cf-compile.mjs'), dumpsDir, cfBase, String(i), String(n)],
+  const cfBaseRuns = await runShardsBounded(args.shards, maxConcurrency, (i, n) => ({
+    ...wrapWithNoCoreDump(process.execPath, [
+      path.join(__dirname, 'cf-compile.mjs'),
+      dumpsDir,
+      cfBase,
+      String(i),
+      String(n),
+    ]),
     env: { ...process.env, HEXR: baseDir },
   }));
-  const cfCurRuns = await runShardsParallel(args.shards, (i, n) => ({
-    cmd: process.execPath,
-    args: [path.join(__dirname, 'cf-compile.mjs'), dumpsDir, cfCur, String(i), String(n), 'noraw'],
+  const cfCurRuns = await runShardsBounded(args.shards, maxConcurrency, (i, n) => ({
+    ...wrapWithNoCoreDump(process.execPath, [
+      path.join(__dirname, 'cf-compile.mjs'),
+      dumpsDir,
+      cfCur,
+      String(i),
+      String(n),
+      'noraw',
+    ]),
     env: { ...process.env, HEXR: REPO_ROOT },
   }));
   const cfExecOk = [...cfBaseRuns, ...cfCurRuns].every((r) => r.status === 0);
@@ -401,7 +514,7 @@ async function runMeaningChecks(args, dumpsDir, outDir) {
     rawOutput: cfCmp.stdout.trim(),
   });
 
-  // 3) he-eval (uses symlink overlay in outDir so shared W/he stays strictly read-only)
+  // Phase 3) he-eval (uses symlink overlay in outDir so shared W/he stays strictly read-only)
   if (!args.heDir || !fs.existsSync(args.heDir)) {
     results.push({
       name: 'he-eval',
@@ -413,14 +526,25 @@ async function runMeaningChecks(args, dumpsDir, outDir) {
   } else {
     const heWork = path.join(outDir, 'he-work');
     const caseCount = prepareReadOnlyHeOverlay(path.resolve(args.heDir), heWork);
-    const heBaseRuns = await runShardsParallel(args.shards, (i, n) => ({
-      cmd: process.execPath,
-      args: [path.join(__dirname, 'he-eval.mjs'), String(i), String(n), heWork, 'base'],
+    const heBaseRuns = await runShardsBounded(args.shards, maxConcurrency, (i, n) => ({
+      ...wrapWithNoCoreDump(process.execPath, [
+        path.join(__dirname, 'he-eval.mjs'),
+        String(i),
+        String(n),
+        heWork,
+        'base',
+      ]),
       env: { ...process.env, HEXR: baseDir },
     }));
-    const heCurRuns = await runShardsParallel(args.shards, (i, n) => ({
-      cmd: process.execPath,
-      args: [path.join(__dirname, 'he-eval.mjs'), String(i), String(n), heWork, 'cur', '1'],
+    const heCurRuns = await runShardsBounded(args.shards, maxConcurrency, (i, n) => ({
+      ...wrapWithNoCoreDump(process.execPath, [
+        path.join(__dirname, 'he-eval.mjs'),
+        String(i),
+        String(n),
+        heWork,
+        'cur',
+        '1',
+      ]),
       env: { ...process.env, HEXR: REPO_ROOT },
     }));
     const heExecOk = [...heBaseRuns, ...heCurRuns].every((r) => r.status === 0);
@@ -517,10 +641,11 @@ async function main() {
       const mCur = runCmd('python3', [path.join(__dirname, 'metrics.py'), curRenderDir, opt]);
       const parsedBase = parseMetricsOutput(mBase.stdout);
       const parsedCur = parseMetricsOutput(mCur.stdout);
+      const idaCheck = evaluateIdaMetrics(parsedCur.metrics);
       const ok = rBase.status === 0 && rCur.status === 0 && mBase.status === 0 && mCur.status === 0 && parsedCur.functions > 0;
       if (!ok) metricsOk = false;
-      metricsResults.push({ opt, base: parsedBase, current: parsedCur, ok });
-      parts.push(`${opt}: ${parsedCur.functions} fns`);
+      metricsResults.push({ opt, base: parsedBase, current: parsedCur, idaCheck, ok });
+      parts.push(`${opt}: ${parsedCur.functions} fns (IDA ${idaCheck.passed}/${idaCheck.total} ${idaCheck.pass ? 'PASS' : 'FAIL'})`);
     }
     checks.push({
       name: `metrics.py (${args.opts.join(' & ')})`,

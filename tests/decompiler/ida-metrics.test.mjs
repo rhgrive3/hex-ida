@@ -6,6 +6,10 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
+  DEFAULT_WARMUP_FNS,
+  extractOptFromFilter,
+  resolveOptsForFilter,
+  listDumpFiles,
   percentile,
   computeStats,
   evaluateBudget,
@@ -15,6 +19,11 @@ import {
 } from '../../tools/validation/ida-view/timing.mjs';
 
 import {
+  DEFAULT_MEANING_CONCURRENCY,
+  evaluateIdaMetric,
+  evaluateIdaMetrics,
+  wrapWithNoCoreDump,
+  runShardsBounded,
   parseMetricsOutput,
   parseNodeTestOutput,
   parseCfdCmpOutput,
@@ -101,6 +110,35 @@ test('timing: topSlowest ranks descending and pairs baseline durations', () => {
   assert.equal(top2[1].ratio, null);
 });
 
+test('timing: filter argument narrows optimization levels accurately', () => {
+  assert.equal(extractOptFromFilter('_O2_'), 'O2');
+  assert.equal(extractOptFromFilter('_O0_'), 'O0');
+  assert.equal(extractOptFromFilter('_Os_'), 'Os');
+  assert.equal(extractOptFromFilter('clang_O2_no_g'), 'O2');
+  assert.equal(extractOptFromFilter('clang'), '');
+
+  assert.deepEqual(resolveOptsForFilter(['O2', 'O0'], '_O2_', false), ['O2']);
+  assert.deepEqual(resolveOptsForFilter(['O2', 'O0'], '_O0_', false), ['O0']);
+  assert.deepEqual(resolveOptsForFilter(['O2', 'O0'], '_O2_', true), ['O2']);
+  assert.deepEqual(resolveOptsForFilter(['O2', 'O0'], 'clang', false), ['O2', 'O0']);
+
+  const f1 = parseTimingArgs(['--dumps', '/d', '--base', '/b', '--filter', '_O2_']);
+  assert.deepEqual(f1.opts, ['O2']);
+  assert.equal(f1.filter, '_O2_');
+  assert.equal(f1.warmupFns, DEFAULT_WARMUP_FNS);
+
+  const f2 = parseTimingArgs(['--dumps', '/d', '--base', '/b', '_O0_']);
+  assert.deepEqual(f2.opts, ['O0']);
+  assert.equal(f2.filter, '_O0_');
+
+  const f3 = parseTimingArgs(['/d', '/b', '_O2_', '--warmup', '2', '--warmup-fns', '12']);
+  assert.equal(f3.dumpsDir, '/d');
+  assert.equal(f3.baseDir, '/b');
+  assert.deepEqual(f3.opts, ['O2']);
+  assert.equal(f3.warmup, 2);
+  assert.equal(f3.warmupFns, 12);
+});
+
 test('timing: formatTimingMarkdown and parseTimingArgs work cleanly', () => {
   const args = parseTimingArgs(['--dumps', '/d', '--base', '/b', '--opts', 'O2,O0', '--budget', '1.5', '--top', '5', '--json']);
   assert.equal(args.dumpsDir, '/d');
@@ -113,6 +151,9 @@ test('timing: formatTimingMarkdown and parseTimingArgs work cleanly', () => {
   const md = formatTimingMarkdown({
     pass: true,
     budget: 2.0,
+    warmup: 1,
+    warmupFns: 10,
+    filter: '_O2_',
     dumpsDir: '/d',
     baseDir: '/b',
     currentDir: '/c',
@@ -128,6 +169,7 @@ test('timing: formatTimingMarkdown and parseTimingArgs work cleanly', () => {
     ],
   });
   assert.match(md, /Overall: \*\*PASS\*\*/);
+  assert.match(md, /V8 JIT warm-up: 1 round\(s\) x first 10 functions/);
   assert.match(md, /Slowest Top 1 Functions \(O2\)/);
   assert.match(md, /`foo` \(0x100\)/);
 });
@@ -171,11 +213,88 @@ PtrParams   25       28
   assert.equal(heFail.regressions, 1);
 });
 
+test('gate: evaluateIdaMetric and evaluateIdaMetrics verify all 4 IDA targets', () => {
+  assert.equal(evaluateIdaMetric('Lines', 180, 180).pass, true);
+  assert.equal(evaluateIdaMetric('Lines', 181, 180).pass, false);
+  assert.equal(evaluateIdaMetric('Casts', 9, 10).pass, true);
+  assert.equal(evaluateIdaMetric('Casts', 11, 10).pass, false);
+  assert.equal(evaluateIdaMetric('Strings', 5, 5).pass, true);
+  assert.equal(evaluateIdaMetric('Strings', 4, 5).pass, false);
+  assert.equal(evaluateIdaMetric('PtrParams', 6, 5).pass, true);
+  assert.equal(evaluateIdaMetric('PtrParams', 4, 5).pass, false);
+
+  const allPass = evaluateIdaMetrics({
+    Lines: { hex: 170, ida: 180 },
+    Casts: { hex: 10, ida: 10 },
+    Strings: { hex: 6, ida: 5 },
+    PtrParams: { hex: 5, ida: 5 },
+  });
+  assert.equal(allPass.pass, true);
+  assert.equal(allPass.passed, 4);
+  assert.deepEqual(allPass.failedMetrics, []);
+
+  const partial = evaluateIdaMetrics({
+    Lines: { hex: 190, ida: 180 },
+    Casts: { hex: 12, ida: 10 },
+    Strings: { hex: 5, ida: 5 },
+    PtrParams: { hex: 5, ida: 5 },
+  });
+  assert.equal(partial.pass, false);
+  assert.equal(partial.passed, 2);
+  assert.deepEqual(partial.failedMetrics, ['Lines', 'Casts']);
+});
+
+test('gate: wrapWithNoCoreDump enforces ulimit -c 0 in spawned subprocesses', () => {
+  const wrapped = wrapWithNoCoreDump('/bin/sh', ['-c', 'ulimit -c']);
+  assert.equal(wrapped.cmd, '/bin/sh');
+  assert.match(wrapped.args[1], /ulimit -c 0/);
+
+  const res = spawnSync(wrapped.cmd, wrapped.args, { encoding: 'utf8' });
+  assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
+  assert.equal(res.stdout.trim(), '0');
+});
+
+test('gate: runShardsBounded caps concurrency at 4 even when shards > 4', async () => {
+  let active = 0;
+  let peak = 0;
+  const seen = [];
+  const results = await runShardsBounded(
+    12,
+    DEFAULT_MEANING_CONCURRENCY,
+    (i, n) => ({ cmd: 'mock', args: [String(i), String(n)] }),
+    async (_cmd, args) => {
+      active++;
+      if (active > peak) peak = active;
+      await new Promise((r) => setTimeout(r, 5));
+      seen.push(Number(args[0]));
+      active--;
+      return { status: 0, stdout: args[0], stderr: '' };
+    },
+  );
+  assert.equal(results.length, 12);
+  assert.ok(peak <= 4, `peak concurrency ${peak} must not exceed 4`);
+  assert.equal(peak, 4, `expected full 4-way concurrency, got ${peak}`);
+  assert.deepEqual(seen.sort((a, b) => a - b), Array.from({ length: 12 }, (_, i) => i));
+});
+
 test('gate: evaluateOverallGate, formatMetricsComparisonTable, formatGateMarkdown, parseGateArgs', () => {
-  const args = parseGateArgs(['--dumps', '/d', '--base', '/b', '--he', '/h', '--out', '/o', '--meaning', '--shards', '2', '--budget', '1.8']);
+  const args = parseGateArgs([
+    '--dumps', '/d',
+    '--base', '/b',
+    '--he', '/h',
+    '--out', '/o',
+    '--meaning',
+    '--shards', '8',
+    '--meaning-jobs', '12',
+    '--budget', '1.8',
+  ]);
   assert.equal(args.meaning, true);
-  assert.equal(args.shards, 2);
+  assert.equal(args.shards, 8);
+  assert.equal(args.meaningJobs, 4, 'meaningJobs must be safely capped at 4');
   assert.equal(args.budget, 1.8);
+
+  const filteredArgs = parseGateArgs(['--dumps', '/d', '--filter', '_O2_']);
+  assert.deepEqual(filteredArgs.opts, ['O2']);
 
   const overallPass = evaluateOverallGate([
     { name: 'lint', status: 'PASS', detail: 'ok' },
@@ -198,8 +317,16 @@ test('gate: evaluateOverallGate, formatMetricsComparisonTable, formatGateMarkdow
       base: { functions: 10, missing: [], metrics: { Lines: { hex: 200, ida: 180 }, Casts: { hex: 20, ida: 10 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 4, ida: 5 } } },
       current: { functions: 10, missing: [], metrics: { Lines: { hex: 190, ida: 180 }, Casts: { hex: 18, ida: 10 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 5, ida: 5 } } },
     },
+    {
+      opt: 'O0',
+      base: { functions: 10, missing: [], metrics: { Lines: { hex: 220, ida: 200 }, Casts: { hex: 15, ida: 10 }, Strings: { hex: 5, ida: 5 }, PtrParams: { hex: 5, ida: 5 } } },
+      current: { functions: 10, missing: [], metrics: { Lines: { hex: 195, ida: 200 }, Casts: { hex: 9, ida: 10 }, Strings: { hex: 6, ida: 5 }, PtrParams: { hex: 5, ida: 5 } } },
+    },
   ]);
-  assert.match(metricsTable, /\| O2 \| 10 \| Lines \| 200 \| 190 \| -10 \| 180 \| \+10 \|/);
+  assert.match(metricsTable, /\| Opt \| Functions \| Metric \| Base \| Current \| Delta \(Cur-Base\) \| IDA \| Gap \(Cur-IDA\) \| vs IDA \|/);
+  assert.match(metricsTable, /\| O2 \| 10 \| Lines \| 200 \| 190 \| -10 \| 180 \| \+10 \| FAIL \(> IDA\) \|/);
+  assert.match(metricsTable, /\| O0 \| 10 \| Lines \| 220 \| 195 \| -25 \| 200 \| -5 \| PASS \(<= IDA\) \|/);
+  assert.match(metricsTable, /IDA Baseline Check.*O2 \*\*FAIL\*\* \(2\/4: Lines, Casts\); O0 \*\*PASS\*\* \(4\/4\)/);
 
   const gateMd = formatGateMarkdown({
     overall: overallPass,
@@ -209,10 +336,11 @@ test('gate: evaluateOverallGate, formatMetricsComparisonTable, formatGateMarkdow
     meaning: [{ name: 'cf-compile', status: 'PASS', regressions: 0, detail: 'regressions=0' }],
   });
   assert.match(gateMd, /IDA-View Validation Gate: \*\*PASS\*\*/);
+  assert.match(gateMd, /ulimit -c 0/);
   assert.match(gateMd, /cf-compile/);
 });
 
-test('timing CLI: end-to-end measurement on synthetic dump passes 2.0x budget and fails impossible budget', () => {
+test('timing CLI: end-to-end measurement with --filter _O2_ measures only O2, warms up, and checks budget', () => {
   const workDir = fs.mkdtempSync(path.join(REPO_ROOT, '.ida-metrics-test-'));
   try {
     const sampleDump = {
@@ -247,23 +375,30 @@ test('timing CLI: end-to-end measurement on synthetic dump passes 2.0x budget an
       ],
     };
     fs.writeFileSync(path.join(workDir, '1__1_clang_O2_no_g.json'), JSON.stringify(sampleDump));
+    fs.writeFileSync(path.join(workDir, '1__1_clang_O0_no_g.json'), JSON.stringify(sampleDump));
+
+    assert.deepEqual(listDumpFiles(workDir, 'O2', '_O2_'), ['1__1_clang_O2_no_g.json']);
+    assert.deepEqual(listDumpFiles(workDir, 'O0', '_O0_'), ['1__1_clang_O0_no_g.json']);
 
     const script = path.join(REPO_ROOT, 'tools/validation/ida-view/timing.mjs');
     const okRun = spawnSync(
       process.execPath,
-      [script, '--dumps', workDir, '--base', REPO_ROOT, '--opts', 'O2', '--budget', '5.0', '--top', '2', '--warmup', '1', '--json'],
+      [script, '--dumps', workDir, '--base', REPO_ROOT, '--filter', '_O2_', '--budget', '5.0', '--top', '2', '--warmup', '1', '--json'],
       { encoding: 'utf8' },
     );
     assert.equal(okRun.status, 0, `expected exit 0, got ${okRun.status}: ${okRun.stderr}`);
     const parsed = JSON.parse(okRun.stdout);
     assert.equal(parsed.pass, true);
-    assert.equal(parsed.results.length, 1);
+    assert.equal(parsed.results.length, 1, '--filter _O2_ must measure only O2');
+    assert.equal(parsed.results[0].opt, 'O2');
     assert.equal(parsed.results[0].current.count, 2);
+    assert.equal(parsed.results[0].baseWarmupCount, 2);
+    assert.equal(parsed.results[0].currentWarmupCount, 2);
     assert.equal(parsed.results[0].slowest.length, 2);
 
     const failRun = spawnSync(
       process.execPath,
-      [script, '--dumps', workDir, '--base', REPO_ROOT, '--opts', 'O2', '--budget', '0.0001', '--top', '2', '--warmup', '1', '--json'],
+      [script, '--dumps', workDir, '--base', REPO_ROOT, '--filter', '_O2_', '--budget', '0.0001', '--top', '2', '--warmup', '1', '--json'],
       { encoding: 'utf8' },
     );
     assert.equal(failRun.status, 1, 'impossible budget must exit 1');
