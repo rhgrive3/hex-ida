@@ -492,10 +492,45 @@ function parseCompound(code) {
   return null;
 }
 
+/** True when `s` is a C function-pointer type such as `uint64 (*)(uint64)`. */
+function isFuncPtrType(s) {
+  return /^[A-Za-z_][\w\s*]*\(\s*\*+\s*\)\s*\([^()]*\)$/.test(String(s).trim());
+}
+
+/** True when `e` contains an indirect call such as `((T (*)(...))fn)(args)` or `tbl[i](args)`. */
+function hasIndirectCall(e) {
+  for (let i = 0; i < e.length; i++) {
+    if (e.charCodeAt(i) !== 40) continue; // '('
+    let p = i - 1;
+    while (p >= 0 && /\s/.test(e[p])) p--;
+    if (p < 0) continue;
+    const prevCh = e.charCodeAt(p);
+    if (prevCh === 93) return true; // ']' followed by '(' -> e.g. tbl[i](args)
+    if (prevCh === 41) { // ')' followed by '('
+      let depth = 0;
+      let open = -1;
+      for (let k = p; k >= 0; k--) {
+        const ch = e.charCodeAt(k);
+        if (ch === 41) depth++;
+        else if (ch === 40) {
+          depth--;
+          if (depth === 0) { open = k; break; }
+        }
+      }
+      if (open >= 0) {
+        const inner = e.slice(open + 1, p).trim();
+        if (!isTypeName(inner) && !isFuncPtrType(inner)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** RHS without calls, increments, nested assignment or volatile access. */
 function isPureExpr(e) {
   if (/\+\+|--|\bvolatile\b/.test(e)) return false;
   if (/[^=!<>]=(?!=)/.test(e.replace(/[<>!=]=|==/g, '  '))) return false;
+  if (hasIndirectCall(e)) return false;
   const callRe = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   let m;
   while ((m = callRe.exec(e)) !== null) {
@@ -515,9 +550,21 @@ function bareCall(e) {
     s = s.slice(close + 1).trim();
   }
   const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(s);
-  if (!m || KEYWORDS.has(m[1]) || TYPE_WORDS.has(m[1])) return null;
-  const open = s.indexOf('(');
-  return matchParen(s, open) === s.length - 1 ? s : null;
+  if (m && !KEYWORDS.has(m[1]) && !TYPE_WORDS.has(m[1])) {
+    const open = s.indexOf('(');
+    return matchParen(s, open) === s.length - 1 ? s : null;
+  }
+  if (s.startsWith('(')) {
+    const close = matchParen(s, 0);
+    if (close > 0 && close + 1 < s.length) {
+      const callee = s.slice(1, close).trim();
+      if (!isTypeName(callee) && !isFuncPtrType(callee)) {
+        const rest = s.slice(close + 1).trimStart();
+        if (rest.startsWith('(') && matchParen(rest, 0) === rest.length - 1) return s;
+      }
+    }
+  }
+  return null;
 }
 
 const BRACELESS_HEAD_RE = /^(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)$|^(?:\}\s*)?else$/;

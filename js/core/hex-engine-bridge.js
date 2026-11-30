@@ -1539,7 +1539,7 @@ function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
 
 function scanArm64EntryArgRegs(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
-  const wordCount = Math.min(32, Math.floor(bytes.length / 4));
+  const wordCount = Math.min(64, Math.floor(bytes.length / 4));
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let writtenInt = 0;
   let readInt = 0;
@@ -2984,7 +2984,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           }
           argSpec = { intCount, fpCount, proven: true };
         } else {
-          const calleeBytes = readBinaryBytesAt(callAddr, 128, { readBytes, fileBytes, sections });
+          const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
           const scanned = scanArm64EntryArgRegs(calleeBytes);
           if (scanned) {
             argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: true };
