@@ -482,8 +482,12 @@
 /* The phone toolbar rule (nowrap + fixed-size children) squeezed the address
    field to a sliver; this row wraps and lets the field take a full line. */
 .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--ui-surface, #ffffff);
   border-radius: var(--ui-radius-md) var(--ui-radius-md) 0 0;
-  border-bottom: 0;
+  border-bottom: 1px solid var(--ui-border);
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
@@ -1194,6 +1198,77 @@
 }
 .product-ui-ready .ui-code-toolbar > .ui-decompile-notice:has(details[open]) { flex-basis: 100%; order: 10; }
 .product-ui-ready .ui-code-toolbar > .ui-decompile-notice + .ui-view-menu { margin-left: 0; }
+.product-ui-ready .ui-code-toolbar > .ui-toolbar-addr {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  min-width: 0;
+}
+.product-ui-ready .ui-code-toolbar > .ui-toolbar-addr[hidden] { display: none; }
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice + .ui-toolbar-addr:not([hidden]) { margin-left: 0; }
+.product-ui-ready .ui-code-toolbar > .ui-toolbar-addr:not([hidden]) + .ui-view-menu { margin-left: 0; }
+.product-ui-ready .ui-code-toolbar > .ui-decompile-notice + .ui-toolbar-addr[hidden] + .ui-view-menu { margin-left: 0; }
+.product-ui-ready .ui-toolbar-addr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid color-mix(in srgb, var(--ui-accent, #1d6954) 38%, var(--ui-border, #33433d));
+  border-radius: 999px;
+  background: linear-gradient(135deg,
+    color-mix(in srgb, var(--ui-accent, #1d6954) 16%, var(--ui-surface-2, #eef1ee)),
+    color-mix(in srgb, var(--ui-accent, #1d6954) 6%, var(--ui-surface, #ffffff)));
+  color: var(--ui-text);
+  font-size: var(--ui-font-sm, 0.8125rem);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+  animation: ui-addr-chip-in 0.16s ease-out;
+}
+.product-ui-ready .ui-toolbar-addr-chip:hover {
+  border-color: var(--ui-accent, #1d6954);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent, #1d6954) 18%, transparent);
+}
+.product-ui-ready .ui-toolbar-addr-chip:active { transform: scale(0.97); }
+.product-ui-ready .ui-toolbar-addr-chip:focus-visible {
+  outline: 2px solid var(--ui-accent, #1d6954);
+  outline-offset: 2px;
+}
+.product-ui-ready .ui-toolbar-addr-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ui-accent, #1d6954);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ui-accent, #1d6954) 70%, transparent);
+  flex: 0 0 auto;
+}
+.product-ui-ready .ui-toolbar-addr-more {
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-accent, #1d6954) 18%, transparent);
+  color: var(--ui-accent, #1d6954);
+  font-size: 0.72em;
+  font-weight: 700;
+}
+.product-ui-ready .ui-toolbar-addr-arrow {
+  opacity: 0.65;
+  font-size: 0.85em;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+.product-ui-ready .ui-toolbar-addr-chip:hover .ui-toolbar-addr-arrow {
+  opacity: 1;
+  transform: translate(1px, -1px);
+}
+@keyframes ui-addr-chip-in {
+  from { opacity: 0; transform: translateY(-2px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
 .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary {
   min-height: var(--ui-touch); padding: 0 10px; border-radius: 999px; white-space: nowrap;
 }

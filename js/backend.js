@@ -934,6 +934,7 @@ export class Backend {
         platform:String(options.platform || 'unknown'),
         decoderSemanticVersion:target.decoderSemanticVersion,
         analysisVersion:target.analysisVersion,
+        name:options.name ?? null,
         functionPrototype:options.functionPrototype ?? null,
         dataEndianness:String(options.dataEndianness || 'unknown'),
         instructionEndianness:String(options.instructionEndianness || 'unknown'),

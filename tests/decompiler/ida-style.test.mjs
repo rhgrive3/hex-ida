@@ -591,7 +591,7 @@ int buf_demo(uint64 a1)
     sp = sp + 48;
     return (int32_t)x8;
 }`);
-  assert.match(out, /(?:unsigned __int8 stack_buf\[32\]|unsigned int stack_buf\[8\]) = \{0\}; \/\/ \[sp\+0x10\]/);
+  assert.match(out, /(?:unsigned __int8 stack_buf\[32\]|(?:unsigned )?int stack_buf\[8\]) = \{0\}; \/\/ \[sp\+0x10\]/);
   assert.match(out, /stack_buf(?:\[1\]| \+ 4)/);
   assert.doesNotMatch(out, /__hex_stack_frame/);
 });

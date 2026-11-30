@@ -30,6 +30,10 @@ import {
 } from '../ai/interaction/omnibox.js';
 import { buildGoalCandidateSummary, findGoalHighlightLines } from './function-analysis-presentation.js';
 import { invalidateScopedAnalysis } from '../analysis/query/scoped-host.js';
+import { LRU } from '../lru.js';
+import { invalidateAnalysisCacheAt, clearAnalysisCache } from '../analyze.js';
+import { createLivePropagationController } from '../analysis/live-propagation.js';
+import { resolveUserFunctionPrototype } from '../analysis/query/app-adapter.js';
 import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 import { productDescriptor } from '../platform/product-descriptor.js';
 import * as explorerIndex from './explorer-index.js';
@@ -46,6 +50,137 @@ import {
   preludeLength, findSignatureLineIndex,
 } from './decompiler-provenance.js';
 
+
+function normalizeNodeAddr(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'object') {
+    return normalizeNodeAddr(raw.va ?? raw.addr ?? raw.address ?? raw.start ?? null);
+  }
+  if (typeof raw === 'bigint') return raw >= 0n ? raw : null;
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return null;
+    try {
+      const v = BigInt(s);
+      return v >= 0n ? v : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function getCallersForApp(app, targetAddr, maxCallers = 256) {
+  const va = normalizeNodeAddr(targetAddr);
+  if (va == null || maxCallers <= 0) return [];
+  const out = new Set();
+  const addCaller = (raw) => {
+    if (out.size >= maxCallers) return;
+    const c = normalizeNodeAddr(raw);
+    if (c != null && c !== va) out.add(c);
+  };
+
+  try {
+    const progCallers = app?.program?.callersOf?.(va, maxCallers);
+    if (progCallers && typeof progCallers[Symbol.iterator] === 'function') {
+      for (const c of progCallers) {
+        addCaller(c);
+        if (out.size >= maxCallers) return Array.from(out);
+      }
+    }
+  } catch { /* ignore program caller errors */ }
+
+  try {
+    const cg = (app?.v6Workbench ?? app?.v6)?.getWasmAnalysis?.()?.callgraph;
+    if (cg && typeof cg === 'object') {
+      const hasNodeList = Array.isArray(cg.nodes) || ArrayBuffer.isView(cg.nodes);
+      const nodeAddrs = hasNodeList ? Array.from(cg.nodes, (n) => normalizeNodeAddr(n)) : null;
+      if (nodeAddrs && (Array.isArray(cg.edgeSrc) || ArrayBuffer.isView(cg.edgeSrc)) && (Array.isArray(cg.edgeDst) || ArrayBuffer.isView(cg.edgeDst))) {
+        const edgeCount = Math.min(cg.edgeSrc.length, cg.edgeDst.length);
+        for (let i = 0; i < edgeCount; i++) {
+          if (out.size >= maxCallers) break;
+          const srcIdx = Number(cg.edgeSrc[i]);
+          const dstIdx = Number(cg.edgeDst[i]);
+          if (
+            Number.isInteger(srcIdx) && srcIdx >= 0 && srcIdx < nodeAddrs.length
+            && Number.isInteger(dstIdx) && dstIdx >= 0 && dstIdx < nodeAddrs.length
+            && nodeAddrs[dstIdx] === va && nodeAddrs[srcIdx] != null
+          ) {
+            addCaller(nodeAddrs[srcIdx]);
+          }
+        }
+      }
+      if (nodeAddrs && Array.isArray(cg.edges) && out.size < maxCallers) {
+        for (const edge of cg.edges) {
+          if (out.size >= maxCallers) break;
+          if (!edge) continue;
+          const rawFrom = Array.isArray(edge)
+            ? edge[0]
+            : (edge.from ?? edge.caller ?? edge.source ?? null);
+          const rawTo = Array.isArray(edge)
+            ? edge[1]
+            : (edge.to ?? edge.callee ?? edge.target ?? null);
+          if (rawFrom == null || rawTo == null) continue;
+          let toAddr = null;
+          let fromAddr = null;
+          if (
+            typeof rawTo === 'number' && Number.isInteger(rawTo)
+            && rawTo >= 0 && rawTo < nodeAddrs.length
+            && typeof rawFrom === 'number' && Number.isInteger(rawFrom)
+            && rawFrom >= 0 && rawFrom < nodeAddrs.length
+          ) {
+            toAddr = nodeAddrs[rawTo];
+            fromAddr = nodeAddrs[rawFrom];
+          } else {
+            toAddr = normalizeNodeAddr(rawTo);
+            fromAddr = normalizeNodeAddr(rawFrom);
+          }
+          if (toAddr === va && fromAddr != null) addCaller(fromAddr);
+        }
+      }
+      if (cg.callersByFunc && out.size < maxCallers) {
+        const hexKey = '0x' + va.toString(16);
+        const list = typeof cg.callersByFunc.get === 'function'
+          ? (cg.callersByFunc.get(hexKey) ?? cg.callersByFunc.get(va))
+          : cg.callersByFunc[hexKey];
+        if (list && typeof list[Symbol.iterator] === 'function') {
+          for (const c of list) {
+            addCaller(c);
+            if (out.size >= maxCallers) break;
+          }
+        }
+      }
+    }
+  } catch { /* ignore wasm callgraph errors */ }
+
+  return Array.from(out);
+}
+
+function cachePseudocodeForApp(app, addr, text) {
+  if (!app?._pseudocodeCache || typeof app._pseudocodeCache.set !== 'function') return;
+  if (addr == null || typeof text !== 'string' || !text.length) return;
+  const va = normalizeNodeAddr(addr);
+  if (va == null) return;
+  try {
+    app._pseudocodeCache.set('0x' + va.toString(16), text);
+  } catch { /* ignore cache write errors */ }
+}
+
+export function parseNoteEventAddr(ev) {
+  if (!ev) return null;
+  const rawAddr = ev.addr ?? ev.detail?.addr;
+  if (rawAddr != null) return normalizeNodeAddr(rawAddr);
+  const rawKey = typeof ev.key === 'string' && ev.key.length > 0
+    ? ev.key
+    : (typeof ev.detail?.key === 'string' && ev.detail.key.length > 0 ? ev.detail.key : null);
+  if (rawKey) {
+    const colon = rawKey.indexOf(':');
+    const addrPart = colon >= 0 ? rawKey.slice(0, colon) : rawKey;
+    return normalizeNodeAddr(addrPart);
+  }
+  return null;
+}
 
 let _productPanelsPromise = null;
 let _classTreePanelPromise = null;
@@ -2548,7 +2683,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (wrap && typeof wrap.dispose === 'function') activeGraphWraps.push(wrap);
     return wrap;
   };
-  const syncLiveName = (forceRefresh = false) => {
+  const syncLiveName = (forceRefresh = false, { skipTabRefresh = false, skipScopedInvalidation = false } = {}) => {
     if (disposed) return;
     const liveName = functionName(app, addr);
     const nameChanged = liveName !== lastSyncedName;
@@ -2556,8 +2691,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (s.heading) s.heading.textContent = liveName;
     updateScreenTitle(s.root);
     router.setCurrentLabel?.(liveName);
-    if (forceRefresh || nameChanged) {
-      try { invalidateScopedAnalysis(app, null); } catch { /* ignore */ }
+    if ((forceRefresh || nameChanged) && !skipTabRefresh) {
+      if (!skipScopedInvalidation) {
+        try { invalidateScopedAnalysis(app, null); } catch { /* ignore */ }
+      }
       refreshActiveTabOnRename?.();
     }
   };
@@ -2572,14 +2709,38 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         || ev?.kind === 'type'
         || ev?.kind === 'struct'
       );
+      const handledByLivePropagation = Boolean(
+        app._livePropagationActive
+        && (ev?.kind === 'name' || ev?.kind === 'type' || ev?.remote || ev?.kind === 'remote-sync')
+      );
+      if (handledByLivePropagation) {
+        syncLiveName(false, { skipTabRefresh: true, skipScopedInvalidation: true });
+        return;
+      }
       syncLiveName(force);
     }) || null;
   };
   bindNotesSub();
   const onNotesAttached = () => { if (!disposed) { bindNotesSub(); syncLiveName(false); } };
-  const onSymbolRenamed = () => { if (!disposed) syncLiveName(true); };
+  const onSymbolRenamed = () => {
+    if (disposed) return;
+    if (app._livePropagationActive) {
+      syncLiveName(false, { skipTabRefresh: true, skipScopedInvalidation: true });
+      return;
+    }
+    syncLiveName(true);
+  };
+  const onAnalysisPropagated = (e) => {
+    if (disposed) return;
+    const detail = e?.detail || {};
+    const affected = Boolean(detail.bulk)
+      || (Array.isArray(detail.affectedAddrs) && detail.affectedAddrs.some((a) => normalizeNodeAddr(a) === addr));
+    if (!affected) return;
+    syncLiveName(true, { skipScopedInvalidation: true });
+  };
   document.addEventListener('hex:notes-attached', onNotesAttached);
   document.addEventListener('hex:symbol-renamed', onSymbolRenamed);
+  document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
   const viewEpoch = app.backend?.gen;
   const viewSlice = app.store.get('sliceIndex');
   const viewCurrent = () => !disposed && app.backend?.gen === viewEpoch && app.store.get('sliceIndex') === viewSlice;
@@ -2950,12 +3111,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const symbolFor = (a) => {
       try { return app.symbols?.nameAt?.(a) || null; } catch { return null; }
     };
+    const fallbackProto = app.symbols?.functionPrototypeAt?.(addr) ?? null;
+    const functionPrototype = resolveUserFunctionPrototype(app.notes?.types, addr, fallbackProto);
     const out = decompile(res.model, {
       ...imageOptions,
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
       symbolFor,
       notes: app.notes,
+      ...(functionPrototype ? { functionPrototype } : {}),
       relocations: sliceInfo?.relocations || [],
       isRelocatableObject: sliceInfo?.filetype === 1,
     });
@@ -2965,6 +3129,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     const structuredRawLines = Array.isArray(out?.lines) ? out.lines : null;
     const fallbackRawText = decompiledText(out);
+    cachePseudocodeForApp(app, addr, fallbackRawText);
     const fallbackRawLines = fallbackRawText.split('\n');
 
     let cleanViewOn = true;
@@ -3434,6 +3599,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         markMission(app, 'read-pseudo');
         const code = provenanceView.code;
         codeRef = code;
+        const cachedPseudoText = (typeof res.value?.text === 'string' && res.value.text)
+          || (typeof res.value?.pseudocode === 'string' && res.value.pseudocode)
+          || (Array.isArray(res.value?.lines) ? decompiledText(res.value) : '')
+          || String(code?.textContent || '');
+        cachePseudocodeForApp(app, addr, cachedPseudoText);
         const findBar = createPseudocodeFindBar(code, { lookupAddress: provenanceView.lookupAddress });
         findBarRef = findBar;
         activeFindBar = findBar;
@@ -3472,8 +3642,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (notice) {
           // Sits inside the toolbar row (an ⓘ summary) so it costs no extra line.
           const innerToolbar = provenanceView.root.querySelector('.ui-code-toolbar');
-          const moreMenu = innerToolbar?.querySelector?.('.ui-view-menu');
-          if (moreMenu) moreMenu.before(notice);
+          const addrAnchor = innerToolbar?.querySelector?.('.ui-toolbar-addr') || innerToolbar?.querySelector?.('.ui-view-menu');
+          if (addrAnchor) addrAnchor.before(notice);
           else if (innerToolbar) innerToolbar.after(notice);
           else provenanceView.root.prepend(notice);
         }
@@ -4127,6 +4297,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       activeDecompileCleanup = null;
       document.removeEventListener('hex:notes-attached', onNotesAttached);
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
+      document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
       if (typeof unsubNotes === 'function') unsubNotes();
       fallbackRouteController?.abort('function-workspace-disposed');
@@ -5303,6 +5474,71 @@ export function installProductUI(app) {
   const appRoot = document.getElementById('app');
   if (!appRoot) return null;
   const actions = createActionRegistry();
+  app._pseudocodeCache = new LRU(200);
+  app._livePropagationEpoch = 0;
+  app._livePropagationActive = true;
+  const livePropagation = createLivePropagationController({
+    getCallers: (va, limit) => getCallersForApp(app, va, limit),
+    invalidateDecompileCache: (va) => {
+      invalidateAnalysisCacheAt(va);
+      app._pseudocodeCache?.delete?.('0x' + va.toString(16));
+    },
+    clearAllCaches: () => {
+      clearAnalysisCache();
+      app._pseudocodeCache?.clear?.();
+    },
+    invalidateScoped: () => {
+      try { invalidateScopedAnalysis(app, null); } catch { /* ignore */ }
+    },
+    onFlushed: (epoch) => {
+      app._livePropagationEpoch = epoch;
+    },
+    dispatchEvent: (ev) => {
+      document.dispatchEvent(ev);
+    },
+  });
+  app._livePropagation = livePropagation;
+  const onAppSymbolRenamed = (e) => livePropagation.notifySymbolRenamed(e?.detail || {});
+  const onAppTypeChanged = (e) => livePropagation.notifyTypeChanged(e?.detail || {});
+  const onAppSessionRestored = () => livePropagation.notifySessionRestored();
+  document.addEventListener('hex:symbol-renamed', onAppSymbolRenamed);
+  document.addEventListener('hex:type-changed', onAppTypeChanged);
+  document.addEventListener('hex:session-restored', onAppSessionRestored);
+
+  let unsubAppNotes = null;
+  const onAppNotesChange = (ev) => {
+    if (!ev) return;
+    const rawVal = ev.value !== undefined ? ev.value : ev.detail?.value;
+    if (ev.kind === 'name') {
+      const va = parseNoteEventAddr(ev);
+      if (va == null) return;
+      const nextName = rawVal ?? null;
+      const curName = app.symbols?.nameAt?.(va) ?? null;
+      if (nextName !== curName) {
+        try { app.symbols?.rename?.(va, nextName); } catch { /* ignore */ }
+        try { app.viewer?.setSymbols?.(app.symbols); } catch { /* ignore */ }
+      }
+      livePropagation.notifySymbolRenamed({ addr: va, newName: nextName });
+      return;
+    }
+    if (ev.kind === 'type') {
+      const va = parseNoteEventAddr(ev);
+      if (va == null) return;
+      livePropagation.notifyTypeChanged({ addr: va, action: 'commit', afterType: rawVal ?? null });
+      return;
+    }
+    if (ev.remote || ev.kind === 'remote-sync') {
+      livePropagation.notifyBulk('bulk');
+    }
+  };
+  const bindAppNotesSub = () => {
+    if (typeof unsubAppNotes === 'function') { unsubAppNotes(); unsubAppNotes = null; }
+    unsubAppNotes = app.notes?.subscribe?.(onAppNotesChange) || null;
+  };
+  bindAppNotesSub();
+  const onAppNotesAttached = () => bindAppNotesSub();
+  document.addEventListener('hex:notes-attached', onAppNotesAttached);
+
   const routeHost = h('main', 'ui-route-host');
   routeHost.id = 'ui-route-host'; routeHost.tabIndex = -1;
   const chrome = h('div', 'ui-product-chrome');
@@ -5605,6 +5841,7 @@ export function installProductUI(app) {
       const beforeEpoch = app.backend?.gen;
       const result = await originalSelectSlice(...args);
       if (app.backend?.gen !== beforeEpoch) {
+        app._pseudocodeCache?.clear?.();
         userNavigatedSinceFileOpen = false;
         landingDismissed = false;
         appliedDeltaRouteToken = null;
@@ -5921,6 +6158,7 @@ export function installProductUI(app) {
    * and the assistant is the thing you call when you have a question about it.
    */
   const onFileOpened = () => {
+    app._pseudocodeCache?.clear?.();
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
     appliedDeltaRouteToken = null;
@@ -5969,6 +6207,14 @@ export function installProductUI(app) {
     router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
     document.removeEventListener('keydown', captureShortcut, true);
     app?.v6?.closeActivePopover?.();
+    livePropagation.dispose();
+    app._livePropagationActive = false;
+    app._pseudocodeCache?.clear?.();
+    document.removeEventListener('hex:symbol-renamed', onAppSymbolRenamed);
+    document.removeEventListener('hex:type-changed', onAppTypeChanged);
+    document.removeEventListener('hex:session-restored', onAppSessionRestored);
+    document.removeEventListener('hex:notes-attached', onAppNotesAttached);
+    if (typeof unsubAppNotes === 'function') { unsubAppNotes(); unsubAppNotes = null; }
     document.removeEventListener('hex:file-opened', onFileOpened);
     document.removeEventListener('hex:language-changed', onLanguageChanged);
     window.removeEventListener('pagehide', onPageHide);

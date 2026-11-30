@@ -996,3 +996,89 @@ test('W6-L3: promotes O0 stack_buf/global spilled params (sscanf/fopen/stat/glob
   assert.match(strchrOut, /v1 -= \(unsigned __int64\)a1;/);
   assert.match(strchrOut, /v2 -= \(unsigned __int64\)a1;/);
 });
+
+/* ── W7-L3 enhancements: main ABI, C++ void/empty/template this, stringAt fmt, 0xFFFFFFFF guard, void*->T* ── */
+
+test('W7-L3: normalizes unused-arg main to standard ABI and leaves used-arg main untouched', () => {
+  const unusedMain = runRewrite(`int main(unsigned int a1)
+{
+    sub_E0C();
+    return 0;
+}`);
+  assert.match(unusedMain, /^int main\(int argc, const char \*\*argv, const char \*\*envp\)$/m);
+
+  const usedMain = runRewrite(`int main(unsigned int a1)
+{
+    return a1 + 1;
+}`);
+  assert.equal(usedMain, null, 'must not alter main when a1 is used in body');
+});
+
+test('W7-L3: promotes empty-body C++ methods, (void) C++ destructors/thunks, and C++ template []/& signatures', () => {
+  const emptyVirt = runRewrite(`void Base::virtual_func(unsigned int arg0, unsigned int arg1)
+{
+}`);
+  assert.match(emptyVirt, /^void Base::virtual_func\(void \*arg0, unsigned int arg1\)$/m);
+
+  const voidDtor = runRewrite(`void RTTIBase::~RTTIBase(void)
+{
+    return;
+}`);
+  assert.match(voidDtor, /^void RTTIBase::~RTTIBase\(void \*this\)$/m);
+
+  const staticMethod = runRewrite(`static int Helper::count(void)
+{
+    return 1;
+}`);
+  assert.equal(staticMethod, null, 'must not add this to static C++ method');
+
+  const tmplRecs = toRecs(`unsigned __int64 std::unique_ptr<int [], std::default_delete<int []>>::get_deleter(unsigned __int64 this)
+{
+    return sub_49EC(this);
+}`);
+  tmplRecs[0].kind = 'stmt';
+  const tmplOut = fromRecs(rewritePointers(tmplRecs));
+  assert.match(tmplOut, /std::unique_ptr<int \[\], std::default_delete<int \[\]>>::get_deleter\(void \*this\)/);
+
+  const refRecs = toRecs(`unsigned __int64 std::_Head_base<0ul, int*, false>::_Head_base<int*&>(unsigned __int64 this, unsigned __int64 a2)
+{
+    unsigned __int64 v1 = this;
+    unsigned __int64 v2;
+    v2 = *(_QWORD *)(unsigned __int64)sub_4B58(a2);
+    *(_QWORD *)v1 = v2;
+}`);
+  refRecs[0].kind = 'stmt';
+  const refOut = fromRecs(rewritePointers(refRecs));
+  assert.match(refOut, /_Head_base<int\*&>\((?:_QWORD|void) \*this, void \*a2\)/);
+});
+
+test('W7-L3: resolves &global_XXXX printf format via stringAt, promotes 0xFFFFFFFF NULL guard, and retypes uniform void* derefs', () => {
+  const fmtRecs = toRecs(`void param_printf(unsigned int a1, unsigned __int64 a2)
+{
+    __printf_chk(1, &global_3680, a1, a2);
+}`);
+  const fmtOut = fromRecs(rewritePointers(fmtRecs, {
+    stringAt: (addr) => (addr === 0x3680n ? 'Value: %d, Name: %s\n' : null),
+  }));
+  assert.match(fmtOut, /^void param_printf\(unsigned int a1, char \*a2\)$/m);
+
+  const barrier = runRewrite(`void memop_memory_barrier(unsigned __int64 arg0)
+{
+    if ( arg0 == 0 )
+        return 0xFFFFFFFF;
+}`);
+  assert.match(barrier, /^void memop_memory_barrier\(void \*arg0\)$/m);
+
+  const voidDeref = runRewrite(`void SimpleClass::setValue(void *this, int v)
+{
+    *(_DWORD *)this = v;
+}`);
+  assert.match(voidDeref, /^void SimpleClass::setValue\(_DWORD \*this, int v\)$/m);
+  assert.match(voidDeref, /\*this = v;/);
+
+  const mixedVoid = runRewrite(`int mixed_void(void *p)
+{
+    return *(_DWORD *)p + *(_BYTE *)(p + 4);
+}`);
+  assert.equal(mixedVoid, null, 'must not retype void* with mixed-width derefs');
+});
