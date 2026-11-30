@@ -640,3 +640,421 @@ test('L7/8-5: empty-body while (cond); preserves empty statement and does not ab
   assert.match(out, /while\s*\(\s*poll_ready\(a1\)\s*!=\s*0\s*\)\s*(?:\{\s*;\s*\}|;\s*\n|\n\s*;\s*\n|\n\s*\{\s*\n\s*;\s*\n\s*\})/);
   assert.match(out, /return\s+1;/);
 });
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 7. Wave 2 — W2-L1 Partial Stack Promotion & Typed stack_buf (ida-frame.js)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W2-L1-1: escaped stack_buf + 0 prevents promoting adjacent slot sp + 4 to scalar', () => {
+  const src = `uint32_t w2_l1_escaped_adjacent(uint32_t a1, uint32_t a2)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = 0;
+    uint32_t x8 = 0;
+    sp = sp - 32;
+    *(uint32_t *)((uintptr_t)(sp) + 0) = a1;
+    *(uint32_t *)((uintptr_t)(sp) + 4) = a2;
+    x0 = sp + 0;
+    mutate_pair(x0);
+    x8 = *(uint32_t *)((uintptr_t)(sp) + 4);
+    sp = sp + 32;
+    return x8;
+}`;
+  const out = run(src);
+  // mutate_pair(stack_buf) can write ((uint32_t *)p)[1] at offset +4; sp + 4 must NOT
+  // be promoted to an independent scalar or folded to `return a2;`.
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.match(out, /mutate_pair\(/);
+  assert.doesNotMatch(out, /return\s+a2\s*;/);
+});
+
+test('W2-L1-2: escaped stack_buf + 0 written via pointer offset aliases sp + 8', () => {
+  const src = `uint32_t w2_l1_ptr_write_adjacent(uint32_t a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = 0;
+    uint32_t x8 = 0;
+    sp = sp - 32;
+    *(uint32_t *)((uintptr_t)(sp) + 8) = a1;
+    x0 = sp + 0;
+    *(uint32_t *)((uintptr_t)(x0) + 8) = 123;
+    x8 = *(uint32_t *)((uintptr_t)(sp) + 8);
+    sp = sp + 32;
+    return x8;
+}`;
+  const out = run(src);
+  // x0 + 8 aliases sp + 8; partial stack promotion must NOT promote sp + 8 to a scalar.
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.match(out, /123/);
+  assert.doesNotMatch(out, /return\s+a1\s*;/);
+});
+
+test('W2-L1-3: mixed byte and dword accesses forbid promoting stack_buf to _DWORD array', () => {
+  const src = `uint8_t w2_l1_mixed_byte_dword(uint32_t a1, uint8_t a2)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = 0;
+    uint8_t x8 = 0;
+    sp = sp - 32;
+    *(uint32_t *)((uintptr_t)(sp) + 0) = a1;
+    *(uint8_t *)((uintptr_t)(sp) + 4) = a2;
+    x0 = sp + 0;
+    inspect_raw(x0);
+    x8 = *(uint8_t *)((uintptr_t)(sp) + 4);
+    sp = sp + 32;
+    return x8;
+}`;
+  const out = run(src);
+  // Byte accesses coexist with 32-bit accesses; stack_buf must NOT be typed as `_DWORD stack_buf[]`.
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.doesNotMatch(out, /\b(?:_DWORD|uint32_t|unsigned int|int)\s+stack_buf\s*\[/);
+  assert.doesNotMatch(out, /return\s+a2\s*;/);
+});
+
+test('W2-L1-4: mixed 16-bit and 32-bit overlapping accesses forbid _DWORD stack_buf array', () => {
+  const src = `uint32_t w2_l1_mixed_word_dword(uint32_t a1, uint16_t a2)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x0 = 0;
+    uint32_t x8 = 0;
+    sp = sp - 32;
+    *(uint32_t *)((uintptr_t)(sp) + 0) = a1;
+    *(uint16_t *)((uintptr_t)(sp) + 2) = a2;
+    x0 = sp + 0;
+    inspect_raw(x0);
+    x8 = *(uint32_t *)((uintptr_t)(sp) + 0);
+    sp = sp + 32;
+    return x8;
+}`;
+  const out = run(src);
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.doesNotMatch(out, /\b(?:_DWORD|uint32_t|unsigned int|int)\s+stack_buf\s*\[/);
+  assert.doesNotMatch(out, /return\s+a1\s*;/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 8. Wave 2 — W2-L2 Signed Local Promotion & Cast Removal (ida-expr.js)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W2-L2-1: unsigned local used in even one unsigned compare (v < 10u) is not mis-promoted to int', () => {
+  const src = `int w2_l2_unsigned_cmp_small(int a1)
+{
+    unsigned int x8 = (unsigned int)a1;
+    int x9 = (int)x8 + 1;
+    if (x8 < 10u) {
+        return x9;
+    }
+    return -1;
+}`;
+  const out = run(src);
+  // For a1 = -1, `x8 < 10u` is false; promoting x8 to `int v1` and dropping `u` makes `v1 < 10` true!
+  const signedDecl = out.match(/^\s*int\s+(v\d+|x8)\s*[=;]/m);
+  if (signedDecl) {
+    const v = signedDecl[1];
+    assert.doesNotMatch(out, new RegExp(`if\\s*\\(\\s*${v}\\s*<\\s*10\\s*\\)`));
+  } else {
+    assert.match(out, /unsigned int|_DWORD|10u|\(unsigned int\)/);
+  }
+});
+
+test('W2-L2-2: unsigned local compared against 0x80000000u is not mis-promoted to signed int', () => {
+  const src = `int w2_l2_unsigned_cmp_highbit(int a1)
+{
+    unsigned int x8 = (unsigned int)(a1 - 1);
+    if ((int)x8 < 0 && x8 > 0x80000000u) {
+        return 1;
+    }
+    return 0;
+}`;
+  const out = run(src);
+  // Must preserve unsigned comparison semantics against 0x80000000u and never rewrite to signed -2147483648.
+  assert.doesNotMatch(out, />\s*-2147483648\b/);
+  const signedDecl = out.match(/^\s*int\s+(v\d+|x8)\s*[=;]/m);
+  if (signedDecl) {
+    const v = signedDecl[1];
+    assert.match(out, new RegExp(`\\(unsigned int\\)\\s*${v}\\s*>|0x80000000u`));
+  } else {
+    assert.match(out, /unsigned int|_DWORD|0x80000000/);
+  }
+});
+
+test('W2-L2-3: unsigned local used in logical right shift (v >> 1) is not mis-promoted to signed int', () => {
+  const src = `unsigned int w2_l2_logical_shr(int a1)
+{
+    unsigned int x8 = (unsigned int)a1;
+    int x9 = (int)x8 + 3;
+    if (x9 < 0) {
+        return x8 >> 1;
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // For a1 = -2, `(unsigned int)a1 >> 1` is 0x7FFFFFFFu (logical), whereas `int >> 1` is -1 (arithmetic).
+  const signedDecl = out.match(/^\s*int\s+(v\d+|x8)\s*[=;]/m);
+  if (signedDecl) {
+    const v = signedDecl[1];
+    // If promoted to signed int, bare `v >> 1` without `(unsigned int)` cast is a semantic bug.
+    assert.doesNotMatch(out, new RegExp(`return\\s+${v}\\s*>>\\s*1\\s*;`));
+  } else {
+    assert.match(out, />>\s*1/);
+  }
+});
+
+test('W2-L2-4: signed-vs-unsigned comparison with RHS cast preserves unsigned comparison', () => {
+  const src = `int w2_l2_rhs_unsigned_cast(int a1, int a2)
+{
+    int x8 = 0;
+    if (a1 < (uint32_t)10) {
+        x8 = 1;
+    }
+    if (a1 >= (uint32_t)a2) {
+        x8 = x8 + 2;
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // Stripping `(uint32_t)` turns unsigned comparisons into signed comparisons (`a1 < 10`, `a1 >= a2`).
+  // Note: `a1 < (uint32_t)0` / `a1 < 0u` currently hits a pre-existing `(T)0 -> 0` bug in ida-style.js:884
+  // (masked in L2-3 by ternary folding); once W2-L2 fixes that, tighten L2-3 to forbid `a1 < 0` anywhere.
+  assert.doesNotMatch(out, /if\s*\(\s*a1\s*<\s*10\s*\)/);
+  assert.doesNotMatch(out, /if\s*\(\s*a1\s*>=\s*a2\s*\)/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 9. Wave 2 — W2-L3 Pointer Arguments (void * / _BYTE *) (ida-pointers.js)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W2-L3-1: parameter on RHS of compound subtraction (v -= a1) is not promoted to void* or _BYTE*', () => {
+  const src = `uint64 w2_l3_sub_assign_param(uint64 a1, uint64 a2)
+{
+    uint64 x8 = a2;
+    uint32_t x9 = *(uint32_t *)a1;
+    x8 -= a1;
+    return x8 + x9;
+}`;
+  const out = run(src);
+  // `x8 -= a1` is invalid C if a1 is retyped to `void *`, `_BYTE *`, or `_DWORD *`.
+  assert.doesNotMatch(out, /\b(?:void|_BYTE|_DWORD|char|unsigned __int8)\s*\*\s*a1\b/);
+});
+
+test('W2-L3-2: parameter in subtraction expression (expr - a1) is not promoted to void* or _BYTE*', () => {
+  const src = `uint64 w2_l3_expr_minus_param(uint64 a1, uint64 a2)
+{
+    uint8_t x8 = *(uint8_t *)a1;
+    uint64 x9 = (a2 + 16) - a1;
+    return x9 + x8;
+}`;
+  const out = run(src);
+  // `(a2 + 16) - a1` is invalid pointer arithmetic if a1 is `void *` or `_BYTE *`.
+  assert.doesNotMatch(out, /\b(?:void|_BYTE|_DWORD|char|unsigned __int8)\s*\*\s*a1\b/);
+});
+
+test('W2-L3-3: parameter copied to variable used in bitmask/shift arithmetic is not promoted to pointer', () => {
+  const src = `uint64 w2_l3_copy_bitmask_arith(uint64 a1)
+{
+    uint64 x8 = a1;
+    uint8_t x9 = *(uint8_t *)a1;
+    if ((x8 & 7) != 0) {
+        return x8 >> 3;
+    }
+    return x9;
+}`;
+  const out = run(src);
+  // x8 is a copy of a1 used in integer bitwise/shift operations; a1 must stay an integer type.
+  assert.doesNotMatch(out, /\b(?:void|_BYTE|_DWORD|char|unsigned __int8)\s*\*\s*a1\b/);
+});
+
+test('W2-L3-4: parameter passed to memcpy whose copy is used in integer arithmetic stays integer', () => {
+  const src = `uint64 w2_l3_memcpy_and_int_copy(uint64 a1, uint64 a2)
+{
+    uint64 x8 = a1;
+    memcpy((void *)a1, (void *)a2, 16);
+    return (x8 ^ 0xFF) + 1;
+}`;
+  const out = run(src);
+  // Copy x8 is XORed with 0xFF; promoting a1 to `void *` or `_BYTE *` breaks integer semantics.
+  assert.doesNotMatch(out, /\b(?:void|_BYTE|_DWORD|char|unsigned __int8)\s*\*\s*a1\b/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 10. Wave 2 — W2-L4 for-Loop Conversion & else Flattening (ida-structure.js)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W2-L4-1: while loop with continue and alternate step is not mis-converted to for loop', () => {
+  const src = `int w2_l4_while_continue_step(int a1)
+{
+    int x8 = 0;
+    int x9 = 0;
+    while (x8 < a1) {
+        if (check_skip(x8) != 0) {
+            x8 = x8 + 2;
+            continue;
+        }
+        x9 = x9 + x8;
+        x8 = x8 + 1;
+    }
+    return x9;
+}`;
+  const out = run(src);
+  // Converting to `for (v1 = 0; v1 < a1; ++v1)` would run `++v1` after `v1 += 2; continue;` (step 3 instead of 2!).
+  assert.doesNotMatch(out, /\bfor\s*\([^;]*;[^;]*;\s*(?:\+\+\w+|\w+\+\+|\w+\s*\+=\s*1|\w+\s*=\s*\w+\s*\+\s*1)\s*\)/);
+  assert.match(out, /\bwhile\b/);
+  assert.match(out, /\bcontinue\s*;/);
+});
+
+test('W2-L4-2: while loop with retry continue skipping update is not mis-converted to for loop', () => {
+  const src = `int w2_l4_while_continue_retry(int a1)
+{
+    int x8 = 0;
+    int x9 = 0;
+    while (x8 < a1) {
+        if (retry_needed(x8) != 0) {
+            retry_wait();
+            continue;
+        }
+        x9 = x9 + process_item(x8);
+        x8 = x8 + 1;
+    }
+    return x9;
+}`;
+  const out = run(src);
+  // Converting to `for (...; ...; ++v1)` would wrongly advance v1 when `continue;` retries the same item.
+  assert.doesNotMatch(out, /\bfor\s*\([^;]*;[^;]*;\s*(?:\+\+\w+|\w+\+\+|\w+\s*\+=\s*1|\w+\s*=\s*\w+\s*\+\s*1)\s*\)/);
+  assert.match(out, /\bwhile\b/);
+  assert.match(out, /\bcontinue\s*;/);
+});
+
+test('W2-L4-3: NaN-sensitive double comparison in if/else flattening is never inverted to >=', () => {
+  const src = `int w2_l4_fp_else_flatten(double a1, double a2)
+{
+    if (a1 < a2) {
+        log_lt(a1);
+        return 1;
+    } else {
+        log_ge_or_nan(a1);
+        return 2;
+    }
+}`;
+  const out = run(src);
+  // For a1 = NaN, `a1 < a2` is false (runs log_ge_or_nan), whereas `a1 >= a2` is ALSO false (would run log_lt!).
+  assert.doesNotMatch(out, /a1\s*>=\s*a2/);
+  assert.match(out, /log_lt\(/);
+  assert.match(out, /log_ge_or_nan\(/);
+});
+
+test('W2-L4-4: NaN-sensitive float <= comparison in if/else is never inverted to >', () => {
+  const src = `int w2_l4_fp_float_no_invert(float a1, float a2)
+{
+    int x8 = 0;
+    if (a1 <= a2) {
+        x8 = step_a(a1);
+    } else {
+        x8 = step_b(a1);
+        return x8;
+    }
+    return x8 + 1;
+}`;
+  const out = run(src);
+  // For a1 = NaN, `a1 <= a2` is false (takes else -> step_b), whereas `a1 > a2` is false (would run step_a!).
+  assert.doesNotMatch(out, /a1\s*>\s*a2/);
+  assert.match(out, /step_a\(/);
+  assert.match(out, /step_b\(/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 11. Wave 2 — W2-L8 Decl+Assign Folding & Brace Elision (ida-layout.js)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W2-L8-1: nested if inside if-else keeps outer braces to prevent dangling else', () => {
+  const src = `int w2_l8_dangling_else(int a1, int a2)
+{
+    int x8 = 0;
+    if (a1 != 0) {
+        if (a2 != 0) {
+            x8 = 1;
+        }
+    } else {
+        x8 = 2;
+    }
+    return x8;
+}`;
+  const out = run(src);
+  // Stripping the braces of `if (a1)` binds `else` to `if (a2)` instead of `if (a1)`!
+  assert.match(out, /if\s*\([^)]*a1[^)]*\)\s*\{[\s\S]*?if\s*\([^)]*a2[^)]*\)[\s\S]*?\}\s*else\b/);
+});
+
+test('W2-L8-2: nested if-else-if without trailing else inside if-else keeps outer braces', () => {
+  const src = `void w2_l8_dangling_else_chain(int a1, int a2, int a3)
+{
+    if (a1 != 0) {
+        if (a2 != 0) {
+            act_one();
+        } else if (a3 != 0) {
+            act_two();
+        }
+    } else {
+        act_three();
+    }
+}`;
+  const out = run(src);
+  // Dropping outer braces binds `else { act_three(); }` to `if (a3 != 0)` instead of `if (a1 != 0)`!
+  assert.match(out, /if\s*\([^)]*a1[^)]*\)\s*\{[\s\S]*?act_two\(\)[\s\S]*?\}\s*else\b/);
+});
+
+test('W2-L8-3: declaration and assignment across goto label are never folded above the label', () => {
+  const src = `int w2_l8_no_fold_across_label(int a1)
+{
+    int x8;
+    int x9 = 0;
+L1:
+    x8 = step_val(a1);
+    x9 = x9 + x8;
+    a1 = a1 - 1;
+    if (a1 > 0) {
+        goto L1;
+    }
+    return x9;
+}`;
+  const out = run(src);
+  // Folding `x8 = step_val(a1)` into `int x8 = step_val(a1);` above `L1:` skips step_val on `goto L1`.
+  const labelPos = out.indexOf('L1:');
+  const callPos = out.indexOf('step_val(');
+  assert.ok(labelPos >= 0, 'expected label L1: to remain');
+  assert.ok(callPos > labelPos, 'expected step_val() to remain after label L1:');
+});
+
+test('W2-L8-4: declaration+assignment folding never reorders side-effectful initializers', () => {
+  const src = `int w2_l8_no_reorder_side_effects(int a1)
+{
+    int x8;
+    int x9;
+    x9 = first_effect(a1);
+    x8 = second_effect(a1);
+    return x8 + x9;
+}`;
+  const out = run(src);
+  // Folding `x8 = second_effect(a1)` up into `int x8;` would execute second_effect before first_effect!
+  const firstPos = out.indexOf('first_effect(');
+  const secondPos = out.indexOf('second_effect(');
+  assert.ok(firstPos >= 0, 'expected first_effect() call');
+  assert.ok(secondPos > firstPos, 'expected first_effect() to remain before second_effect()');
+});
+
+test('W2-L8-5: declaration+assignment folding never hoists initializer over intervening side effect', () => {
+  const src = `int w2_l8_no_hoist_over_effect(int a1)
+{
+    int x8;
+    mutate_global(a1);
+    x8 = read_global();
+    return x8 + 1;
+}`;
+  const out = run(src);
+  // Hoisting `read_global()` above `mutate_global(a1)` reads stale state!
+  const mutatePos = out.indexOf('mutate_global(');
+  const readPos = out.indexOf('read_global(');
+  assert.ok(mutatePos >= 0, 'expected mutate_global() call');
+  assert.ok(readPos > mutatePos, 'expected mutate_global() to remain before read_global()');
+});
