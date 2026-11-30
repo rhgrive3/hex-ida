@@ -512,3 +512,96 @@ test('fallback promotes single aligned deref, scaled dynamic deref, 2-hop alias,
 }`);
   assert.match(nullGuarded, /^int check_and_pass\(void \*a1\)$/m);
 });
+
+/* ── W3-L3 enhancements: parseLocalDecl fix, recursive tree, stack_buf, C++/callbacks ── */
+
+test('W3-L3: assignment to multi-letter variable does not misparse as decl or disqualify local ptr', () => {
+  const out = runRewrite(`void dispatch(unsigned __int64 arg1)
+{
+    unsigned __int64 v4;
+    v4 = (unsigned __int64)&global_100;
+    *(_OWORD *)v4 = 0;
+    *(_OWORD *)(v4 + 16) = 0;
+    arg1 = *(_QWORD *)(v4 + arg1 * 8);
+}`);
+  assert.match(out, /_OWORD \*v4;/);
+  assert.match(out, /\*v4 = 0;/);
+  assert.match(out, /v4\[1\] = 0;/);
+  assert.match(out, /arg1 = \*\(\(_QWORD \*\)v4 \+ arg1\);/);
+});
+
+test('W3-L3: promotes recursive tree/linked-list pointer and casts recursive call arguments', () => {
+  const out = runRewrite(`int tree_sum(unsigned __int64 a1)
+{
+    unsigned __int64 v1;
+    if ( a1 == 0 )
+        return 0;
+    v1 = *(_QWORD *)(a1 + 8);
+    return *(_DWORD *)a1 + tree_sum(v1) + tree_sum(*(_QWORD *)(a1 + 16));
+}`);
+  assert.match(out, /^int tree_sum\(_QWORD \*a1\)$/m);
+  assert.match(out, /v1 = a1\[1\];/);
+  assert.match(out, /tree_sum\(\(_QWORD \*\)v1\)/);
+  assert.match(out, /tree_sum\(\(_QWORD \*\)a1\[2\]\)/);
+});
+
+test('W3-L3: promotes aligned uniform/4-8-16 stack_buf while bailing on mixed byte/dword', () => {
+  const promoted = runRewrite(`int scan_buf(int target)
+{
+    unsigned __int8 stack_buf[32] = {0};
+    int v1;
+    *(_DWORD *)(stack_buf + 24) = target;
+    *(_OWORD *)stack_buf = *(_OWORD *)&global_2B04;
+    *(_DWORD *)(stack_buf + 16) = *(_DWORD *)((unsigned __int64)&global_2B04 + 16);
+    v1 = 0;
+    while ( v1 < 5 )
+    {
+        if ( *(_DWORD *)(stack_buf + v1 * 4) == *(_DWORD *)(stack_buf + 24) )
+            return v1;
+        ++v1;
+    }
+    return -1;
+}`);
+  assert.match(promoted, /_DWORD stack_buf\[8\] = \{0\};/);
+  assert.match(promoted, /stack_buf\[6\] = target;/);
+  assert.match(promoted, /stack_buf\[4\] =/);
+  assert.match(promoted, /stack_buf\[v1\] == stack_buf\[6\]/);
+
+  const mixedByte = runRewrite(`int mixed_stack(int a1)
+{
+    unsigned __int8 stack_buf[32] = {0};
+    *(_DWORD *)stack_buf = a1;
+    *(_BYTE *)(stack_buf + 4) = 1;
+    return *(_BYTE *)(stack_buf + 4);
+}`);
+  assert.equal(mixedByte, null);
+});
+
+test('W3-L3: promotes sized delete, C++ mangled receiver, global callback store, and self-assign fnptr', () => {
+  const sizedDel = runRewrite(`void ZN4BaseD0Ev(unsigned __int64 arg0)
+{
+    _ZdlPvm(arg0, 8);
+}`);
+  assert.match(sizedDel, /^void ZN4BaseD0Ev\(void \*arg0\)$/m);
+
+  const globCb = runRewrite(`void set_global_callback(unsigned __int64 arg0)
+{
+    global_130C0 = arg0;
+}`);
+  assert.match(globCb, /^void set_global_callback\(void \*arg0\)$/m);
+  assert.match(globCb, /global_130C0 = \(unsigned __int64\)arg0;/);
+
+  const selfFn = runRewrite(`void ptr_func_complex(unsigned __int64 arg0, unsigned __int64 arg1)
+{
+    arg0 = ((unsigned __int64 (*)(unsigned __int64))arg0)(arg1);
+}`);
+  assert.match(selfFn, /^void ptr_func_complex\(void \*arg0, unsigned __int64 arg1\)$/m);
+  assert.match(selfFn, /arg0 = \(void \*\)\(\(unsigned __int64 \(\*\)\(unsigned __int64\)\)arg0\)\(arg1\);/);
+
+  const vthunk = runRewrite(`int ZTv0_n24_N7MiddleA4funcEv(unsigned __int64 a1)
+{
+    unsigned __int64 v1 = *(_QWORD *)(*(_QWORD *)a1 - 24);
+    return *(_DWORD *)(a1 + v1 + 8) + 150;
+}`);
+  assert.match(vthunk, /^int ZTv0_n24_N7MiddleA4funcEv\(_BYTE \*a1\)$/m);
+});
