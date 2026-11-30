@@ -11,6 +11,21 @@
  */
 
 import { refineAppleSwiftDecompile } from './apple-arc-swift-pass.js';
+import {
+  HEX_CV_FLAG_HIDE_TYPEDEF_PRELUDE,
+  HEX_CV_FLAG_ELIDE_DEAD_SPILLS,
+  HEX_CV_FLAG_FOLD_CALLEE_SAVED,
+  HEX_CV_FLAG_REFINE_APPLE_SWIFT,
+  HEX_CV_FLAG_COLLAPSE_DUP_ASM,
+  HEX_CV_FLAG_USES_LINE_OBJECTS,
+  HEX_CV_FLAG_APPLE_FOLD_ARC,
+  HEX_CV_FLAG_APPLE_REWRITE_OBJC,
+  HEX_CV_FLAG_APPLE_DEMANGLE,
+  HEX_CV_FLAG_APPLE_ANNOTATE_SWIFT,
+  HEX_CV_FLAG_APPLE_LINE_BY_LINE,
+  isTypedefPreludeLineWasm,
+  runCleanViewWasm,
+} from './clean-view-wasm-bridge.js';
 
 const PRELUDE_TYPEDEF_ALIASES = new Set([
   'uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'uint64', 'int64',
@@ -349,6 +364,8 @@ function isEarlyReturnRestore(sanitizedLines, restoreIdx) {
  * Does NOT hide `typedef struct ...` (or union/enum/function-pointer) definitions.
  */
 export function isTypedefPreludeLine(text) {
+  const wasmRes = isTypedefPreludeLineWasm(text);
+  if (wasmRes !== null) return wasmRes;
   const raw = String(text ?? '');
   if (!raw.includes('typedef')) return false;
   const trimmed = raw.trim();
@@ -415,6 +432,20 @@ export function elideDeadStackSpills(lines) {
     if (!usesLineObjects && item !== null && typeof item === 'object') usesLineObjects = true;
     if (!hasVarPrefix && getLineText(item).includes('var_')) hasVarPrefix = true;
     if (usesLineObjects && hasVarPrefix) break;
+  }
+
+  const wasmRes = runCleanViewWasm(
+    lines,
+    HEX_CV_FLAG_ELIDE_DEAD_SPILLS | (usesLineObjects ? HEX_CV_FLAG_USES_LINE_OBJECTS : 0),
+  );
+  if (wasmRes !== null) {
+    return {
+      lines: wasmRes.lines,
+      stats: {
+        deadSpillsElided: wasmRes.stats.deadSpillsElided,
+        deadDeclsElided: wasmRes.stats.deadDeclsElided,
+      },
+    };
   }
 
   if (!hasVarPrefix) {
@@ -568,6 +599,20 @@ export function foldCalleeSavedStackSpills(lines) {
     if (!hasSp && t.includes('sp')) hasSp = true;
     if (!hasLocal && t.includes('local_')) hasLocal = true;
     if (usesLineObjects && hasSp && hasLocal) break;
+  }
+
+  const wasmRes = runCleanViewWasm(
+    lines,
+    HEX_CV_FLAG_FOLD_CALLEE_SAVED | (usesLineObjects ? HEX_CV_FLAG_USES_LINE_OBJECTS : 0),
+  );
+  if (wasmRes !== null) {
+    return {
+      lines: wasmRes.lines,
+      stats: {
+        calleeSavedSpillsFolded: wasmRes.stats.calleeSavedSpillsFolded,
+        deadDeclsElided: wasmRes.stats.deadDeclsElided,
+      },
+    };
   }
 
   if (!hasSp && !hasLocal) {
@@ -1092,6 +1137,37 @@ export function formatCleanViewLines(lines, options = {}) {
   for (let i = 0; i < lines.length; i++) {
     if (lines[i] !== null && typeof lines[i] === 'object') { usesLineObjects = true; break; }
   }
+  let wasmFlags = usesLineObjects ? HEX_CV_FLAG_USES_LINE_OBJECTS : 0;
+  if (hideTypedefPrelude) wasmFlags |= HEX_CV_FLAG_HIDE_TYPEDEF_PRELUDE;
+  if (elideDeadSpills) wasmFlags |= HEX_CV_FLAG_ELIDE_DEAD_SPILLS;
+  if (foldCalleeSavedSpills) wasmFlags |= HEX_CV_FLAG_FOLD_CALLEE_SAVED;
+  if (refineAppleSwift) {
+    wasmFlags |= HEX_CV_FLAG_REFINE_APPLE_SWIFT |
+      HEX_CV_FLAG_APPLE_FOLD_ARC |
+      HEX_CV_FLAG_APPLE_REWRITE_OBJC |
+      HEX_CV_FLAG_APPLE_DEMANGLE |
+      HEX_CV_FLAG_APPLE_ANNOTATE_SWIFT |
+      HEX_CV_FLAG_APPLE_LINE_BY_LINE;
+  }
+  if (collapseDuplicateAsm) wasmFlags |= HEX_CV_FLAG_COLLAPSE_DUP_ASM;
+  const wasmRes = runCleanViewWasm(lines, wasmFlags, null, options);
+  if (wasmRes !== null) {
+    return {
+      lines: wasmRes.lines,
+      stats: {
+        typedefsHidden: wasmRes.stats.typedefsHidden,
+        deadSpillsElided: wasmRes.stats.deadSpillsElided,
+        deadDeclsElided: wasmRes.stats.deadDeclsElided,
+        calleeSavedSpillsFolded: wasmRes.stats.calleeSavedSpillsFolded,
+        objcStubsRewritten: wasmRes.stats.objcStubsRewritten,
+        objcDirectRewritten: wasmRes.stats.objcDirectRewritten,
+        arcOpsFolded: wasmRes.stats.arcOpsFolded,
+        arcLinesRemoved: wasmRes.stats.arcLinesRemoved,
+        symbolsDemangled: wasmRes.stats.symbolsDemangled,
+        duplicateAsmCollapsed: wasmRes.stats.duplicateAsmCollapsed,
+      },
+    };
+  }
   let current = lines.slice();
 
   // 1. Hide fixed-width / id typedef prelude lines and collapse blank lines left at the top
@@ -1171,7 +1247,7 @@ export function formatCleanViewLines(lines, options = {}) {
         continue;
       }
 
-      const res = refineAppleSwiftDecompile(text, { state: appleState });
+      const res = refineAppleSwiftDecompile(text, { state: appleState, emitSummary: false, _engine: options._engine ?? null });
       appleState = res.state;
       stats.objcStubsRewritten += res.stats.objcStubsRewritten;
       stats.objcDirectRewritten += res.stats.objcDirectRewritten;

@@ -442,6 +442,7 @@ function buildHexEngineUnified(tmpDir) {
   for (const rel of [
     'cpp/src/analysis/bridge_phase1_wasm.cpp',
     'cpp/src/analysis/call_abi_table_wasm.cpp',
+    'cpp/src/decompiler/clean_view_wasm.cpp',
   ]) {
     const srcAbs = path.join(ROOT, rel);
     if (!fs.existsSync(srcAbs)) continue;
@@ -449,7 +450,7 @@ function buildHexEngineUnified(tmpDir) {
     execFileSync(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
-      '-Os',
+      '-Oz',
       '-nostdlib',
       '-fno-exceptions',
       '-fno-rtti',
