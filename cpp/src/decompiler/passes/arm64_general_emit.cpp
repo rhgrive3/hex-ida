@@ -165,6 +165,10 @@ struct SpSlot {
   bool conflicted;
   bool written;
   bool live_in_arg;
+  bool is_callee_save_spill;
+  bool spill_bad;
+  uint8_t spill_reg;
+  uint8_t spill_store_count;
 };
 
 struct SpPromoState {
@@ -3281,6 +3285,7 @@ static void process_insn(
         const SpSlot* slot = (has_sp_off && !raw_q_sub && (bits <= 64u || (is_fp && bits == 128u)))
             ? ctx.sp_promo->find_promoted(sp_base + off, static_cast<uint8_t>(bits >> 3u), is_fp)
             : nullptr;
+        if (slot && slot->is_callee_save_spill) return;
         rec();
         tb->put_str("    ");
         if (is_load) {
@@ -3631,7 +3636,9 @@ static void process_insn(
         const int64_t eff_disp = (idx_mode == 1u || idx_mode == 3u) ? 0LL : disp;
         sp_slot = ctx.sp_promo->find_promoted(sp_base + eff_disp, static_cast<uint8_t>(bits >> 3u), is_fp);
       }
-      if (!is_fp && is_load && rt == 31u) {
+      if (sp_slot && sp_slot->is_callee_save_spill) {
+        // Pure callee-saved prologue save / epilogue restore: omit dead spill.
+      } else if (!is_fp && is_load && rt == 31u) {
         // Discard load to XZR.
       } else {
         rec();
@@ -11092,10 +11099,81 @@ static void analyze_sp_promotion(
     }
   }
 
-  auto record_slot = [&](int64_t canon_off, uint8_t width, bool is_fp, bool is_load) {
+  auto is_callee_saved_reg = [&](uint32_t reg, bool is_fp) -> bool {
+    if (is_fp) return reg >= 8u && reg <= 15u;
+    if (ctx.is_swift_abi && (reg == 20u || reg == 21u || reg == 22u)) return false;
+    return reg >= 19u && reg <= 30u;
+  };
+  // Straight-line prologue prefix: instructions [0..prologue_end) contain only SP-adjust /
+  // stack saves / mov x29, sp / pac / nop with no branches and no writes to callee-saved regs.
+  uint32_t prologue_end = 0u;
+  while (prologue_end < word_count) {
+    const uint32_t pw = words[prologue_end];
+    const bool is_sp_addsub = ((pw & 0x1F800000u) == 0x11000000u) && (((pw >> 29u) & 1u) == 0u) &&
+                              ((((pw >> 5u) & 31u) == 31u && (pw & 31u) == 31u) ||
+                               (((pw >> 5u) & 31u) == 31u && (pw & 31u) == 29u && ((pw >> 30u) & 1u) == 0u));
+    const bool is_sp_stp = ((pw & 0x3A000000u) == 0x28000000u) && (((pw >> 5u) & 31u) == 31u) && (((pw >> 22u) & 1u) == 0u);
+    const bool is_sp_str = (((pw & 0x3B000000u) == 0x39000000u) || ((pw & 0x3B200000u) == 0x38000000u)) &&
+                           (((pw >> 5u) & 31u) == 31u) &&
+                           ((((pw >> 26u) & 1u) != 0u) ? (((pw >> 22u) & 1u) == 0u) : (((pw >> 22u) & 3u) == 0u));
+    const bool is_hint_nop = ((pw & 0xFFFFF01Fu) == 0xD503201Fu);
+    if (!is_sp_addsub && !is_sp_stp && !is_sp_str && !is_hint_nop) break;
+    ++prologue_end;
+  }
+  auto is_epilogue_reload = [&](uint32_t insn_idx) -> bool {
+    const uint32_t limit = (insn_idx + 24u < word_count) ? (insn_idx + 24u) : word_count;
+    for (uint32_t k = insn_idx + 1u; k < limit; ++k) {
+      const uint32_t kw = words[k];
+      const bool is_ret = ((kw & 0xFFFFFC1Fu) == 0xD65F0000u || kw == 0xD65F0BFFu || kw == 0xD65F0FFFu);
+      if (is_ret) return true;
+      const bool is_b = ((kw & 0xFC000000u) == 0x14000000u);
+      if (is_b) {
+        const uint64_t kpc = base_addr + static_cast<uint64_t>(k) * 4ULL;
+        const uint64_t tgt = kpc + static_cast<uint64_t>(sign_extend(kw & 0x03FFFFFFu, 26u) * 4LL);
+        uint32_t tidx = 0u;
+        return !is_internal_target(tgt, base_addr, word_count, &tidx);
+      }
+      const bool is_sp_pop = ((kw & 0x1F800000u) == 0x11000000u) && (((kw >> 29u) & 1u) == 0u) &&
+                             (((kw >> 5u) & 31u) == 31u) && ((kw & 31u) == 31u);
+      const bool is_sp_ldp = ((kw & 0x3A000000u) == 0x28000000u) && (((kw >> 5u) & 31u) == 31u) && (((kw >> 22u) & 1u) != 0u);
+      const bool is_sp_ldr = (((kw & 0x3B000000u) == 0x39000000u) || ((kw & 0x3B200000u) == 0x38000000u)) &&
+                             (((kw >> 5u) & 31u) == 31u) &&
+                             ((((kw >> 26u) & 1u) != 0u) ? (((kw >> 22u) & 1u) != 0u) : (((kw >> 22u) & 3u) != 0u));
+      const bool is_hint_nop = ((kw & 0xFFFFF01Fu) == 0xD503201Fu);
+      if (!is_sp_pop && !is_sp_ldp && !is_sp_ldr && !is_hint_nop) return false;
+    }
+    return false;
+  };
+
+  auto record_slot = [&](int64_t canon_off, uint8_t width, bool is_fp, bool is_load, uint32_t rt_reg, uint32_t insn_idx) {
     if (canon_off < min_off) min_off = canon_off;
     const bool eligible_arg = (canon_off >= 0LL && (canon_off & 7LL) == 0LL &&
                                canon_off < static_cast<int64_t>(SpPromoState::kMaxStackArgs * 8u));
+    auto update_spill = [&](SpSlot& sl) {
+      if (sl.spill_bad) return;
+      if (canon_off >= 0LL || width != 8u || !is_callee_saved_reg(rt_reg, is_fp)) {
+        sl.spill_bad = true;
+        return;
+      }
+      if (sl.spill_reg != 0xFFu && sl.spill_reg != static_cast<uint8_t>(rt_reg)) {
+        sl.spill_bad = true;
+        return;
+      }
+      if (!is_load) {
+        if (insn_idx >= prologue_end || sl.spill_store_count >= 1u) {
+          sl.spill_bad = true;
+          return;
+        }
+        sl.spill_reg = static_cast<uint8_t>(rt_reg);
+        sl.spill_store_count = static_cast<uint8_t>(sl.spill_store_count + 1u);
+      } else {
+        if (!is_epilogue_reload(insn_idx)) {
+          sl.spill_bad = true;
+          return;
+        }
+        sl.spill_reg = static_cast<uint8_t>(rt_reg);
+      }
+    };
     for (uint32_t s = 0u; s < out->slot_count; ++s) {
       if (out->slots[s].canon_off == canon_off) {
         if (out->slots[s].width != width || out->slots[s].is_fp != is_fp) {
@@ -11103,12 +11181,15 @@ static void analyze_sp_promotion(
         }
         if (!is_load) out->slots[s].written = true;
         else if (eligible_arg && !out->slots[s].written) out->slots[s].live_in_arg = true;
+        update_spill(out->slots[s]);
         return;
       }
     }
     if (out->slot_count < kMaxSpSlots) {
       const bool live_arg = is_load && eligible_arg;
-      out->slots[out->slot_count++] = SpSlot{canon_off, 0u, width, is_fp, false, !is_load, live_arg};
+      SpSlot& sl = out->slots[out->slot_count++];
+      sl = SpSlot{canon_off, 0u, width, is_fp, false, !is_load, live_arg, false, false, 0xFFu, 0u};
+      update_spill(sl);
     } else {
       unpromoted_sp_access = true;
     }
@@ -11189,8 +11270,8 @@ static void analyze_sp_promotion(
       const int64_t base = sp_off[i] + ((mode == 3u) ? disp : 0LL);
       const int64_t eff0 = (mode == 0u || mode == 2u) ? disp : 0LL;
       const int64_t eff1 = eff0 + static_cast<int64_t>(scale);
-      record_slot(base + eff0, static_cast<uint8_t>(bits >> 3u), is_fp, is_load);
-      record_slot(base + eff1, static_cast<uint8_t>(bits >> 3u), is_fp, is_load);
+      record_slot(base + eff0, static_cast<uint8_t>(bits >> 3u), is_fp, is_load, rt, i);
+      record_slot(base + eff1, static_cast<uint8_t>(bits >> 3u), is_fp, is_load, rt2, i);
       continue;
     }
     // LDR / STR
@@ -11237,7 +11318,7 @@ static void analyze_sp_promotion(
       const int64_t base = sp_off[i] + ((idx_mode == 3u) ? disp : 0LL);
       const int64_t eff = (idx_mode == 1u || idx_mode == 3u) ? 0LL : disp;
       const bool is_load = is_fp ? ((opc & 1u) != 0u) : (opc != 0u);
-      record_slot(base + eff, static_cast<uint8_t>(bits >> 3u), is_fp, is_load);
+      record_slot(base + eff, static_cast<uint8_t>(bits >> 3u), is_fp, is_load, rt, i);
       continue;
     }
     // Atomics or SIMD LD/ST touching SP -> SP escapes
@@ -11298,6 +11379,11 @@ static void analyze_sp_promotion(
       }
     }
     out->slots[i].slot_id = static_cast<uint32_t>(out->slots[i].canon_off - min_off);
+    if (!out->slots[i].conflicted && !out->slots[i].live_in_arg &&
+        out->slots[i].written && !out->slots[i].spill_bad &&
+        out->slots[i].spill_store_count == 1u && out->slots[i].spill_reg != 0xFFu) {
+      out->slots[i].is_callee_save_spill = true;
+    }
     if (out->slots[i].conflicted) {
       ++conflicted_count;
     } else {
@@ -13766,8 +13852,8 @@ HexStatus try_emit_arm64_general(
       const uint64_t stack_arg_bytes = (stack_arg_count > 0u)
           ? (((static_cast<uint64_t>(stack_arg_count) * 8ULL) + 15ULL) & ~15ULL)
           : 0ULL;
-      const char* frame_buf_name = sp_promo.has_dynamic_sp ? "__hex_stack_frame" : "local_buf";
-      dst.put_str(sp_promo.has_dynamic_sp ? "    uint8_t " : "    _Alignas(16) uint8_t ");
+      const char* frame_buf_name = "local_buf";
+      dst.put_str("    _Alignas(16) uint8_t ");
       dst.put_str(frame_buf_name);
       dst.put_char('[');
       dst.put_u64_dec(stack_frame_size + stack_arg_bytes);
@@ -13811,7 +13897,7 @@ HexStatus try_emit_arm64_general(
     }
     if (sp_promo.active) {
       for (uint32_t s = 0u; s < sp_promo.slot_count; ++s) {
-        if (sp_promo.slots[s].conflicted) continue;
+        if (sp_promo.slots[s].conflicted || sp_promo.slots[s].is_callee_save_spill) continue;
         if (sp_promo.slots[s].is_fp) {
           if (sp_promo.slots[s].width == 16u) {
             dst.put_str("    uint128 ");
