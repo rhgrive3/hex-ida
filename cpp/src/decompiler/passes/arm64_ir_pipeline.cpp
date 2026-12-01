@@ -954,6 +954,8 @@ struct PipelineCtx {
   bool uses_swift_self;
   bool uses_swift_error;
   bool uses_swift_async;
+  bool readable_view;
+  uint8_t param_width_mask_32;
 
   uint32_t add_inst(const IrInst& ins) {
     if (num_insts >= kMaxInsts) return kNoVal;
@@ -2404,6 +2406,63 @@ static bool optimize_ssa(PipelineCtx& ctx) {
     if (!found_ret) ctx.has_ret_val = false;
   }
 
+  // Infer 32-bit-only parameters (a1..a8) whose every live use is 32-bit
+  // and never a pointer base, avoiding noisy `(uint32)aN` casts on 32-bit
+  // modulo-invariant arithmetic/shifts.
+  ctx.param_width_mask_32 = 0u;
+  if (ctx.max_param_count > 0u) {
+    uint8_t used32 = 0u;
+    uint8_t used64 = 0u;
+    auto mark_param_use = [&](uint32_t v, bool is_64) {
+      if (v == kNoVal || v >= ni) return;
+      const IrInst& pi = ctx.insts[v];
+      if (pi.op != OP_PARAM || pi.imm >= 8ULL) return;
+      const uint8_t bit = static_cast<uint8_t>(1u << pi.imm);
+      if (is_64) used64 |= bit;
+      else used32 |= bit;
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& ins = ctx.insts[i];
+      if (ins.dead || ins.op == OP_PARAM) continue;
+      if (ins.op == OP_LOAD) {
+        mark_param_use(ins.src0, true);
+      } else if (ins.op == OP_PHI) {
+        for (uint32_t a = 0u; a < ins.phi_cnt; ++a) {
+          mark_param_use(ctx.phi_args[ins.phi_off + a].val, ins.width != 32u);
+        }
+      } else if (ins.op == OP_SELECT) {
+        mark_param_use(ins.src1, ins.width != 32u);
+        mark_param_use(ins.src2, ins.width != 32u);
+      } else {
+        const bool is64 = (ins.width != 32u);
+        mark_param_use(ins.src0, is64);
+        mark_param_use(ins.src1, is64);
+        mark_param_use(ins.src2, is64);
+      }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!ctx.cfg.reachable_mask[b]) continue;
+      const BlockTerm& tm = ctx.terms[b];
+      if (tm.op == TERM_RET && ctx.has_ret_val) {
+        mark_param_use(tm.val, ctx.ret_width != 32u);
+      } else if (tm.op == TERM_COND_ZERO) {
+        mark_param_use(tm.val, tm.width != 32u);
+      } else if (tm.op == TERM_COND_BIT) {
+        mark_param_use(tm.val, tm.bit_pos >= 32u);
+      }
+    }
+    ctx.param_width_mask_32 = static_cast<uint8_t>(used32 & static_cast<uint8_t>(~used64));
+    if (ctx.param_width_mask_32 != 0u) {
+      for (uint32_t i = 0u; i < ni; ++i) {
+        IrInst& ins = ctx.insts[i];
+        if (!ins.dead && ins.op == OP_PARAM && ins.imm < 8ULL &&
+            (ctx.param_width_mask_32 & (1u << ins.imm)) != 0u) {
+          ins.width = 32u;
+        }
+      }
+    }
+  }
+
   // 4. Compute use counts & mark single-use expression tree inlining
   for (uint32_t i = 0u; i < ni; ++i) {
     ctx.insts[i].use_count = 0u;
@@ -2517,8 +2576,108 @@ static constexpr uint8_t kTypeU16 = 1u << 5u;
 static constexpr uint8_t kTypeI8  = 1u << 6u;
 static constexpr uint8_t kTypeI16 = 1u << 7u;
 
-static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t depth_guard);
-static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins, uint32_t dg);
+static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t depth_guard, bool omit_outer_cast = false);
+static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins, uint32_t dg, bool omit_outer_cast = false);
+
+// Returns true when `emit_typed_operand(ctx, w, id, 32u, false, dg)` is
+// guaranteed to produce a C expression of type `uint32` (32-bit unsigned).
+static bool typed_operand_is_u32(const PipelineCtx& ctx, uint32_t id) {
+  if (id == kNoVal) return false;
+  const IrInst& ins = ctx.insts[id];
+  if (ins.op == OP_CONST) return (ins.imm & 0xFFFFFFFFULL) > 999ULL;
+  if (ins.op == OP_PARAM) return !ctx.readable_view; // uint32 aN or (uint32)aN in recompilable mode
+  if (!ins.inlined && ins.var_idx > 0) return true;  // uint32 vN or (uint32)vN
+  if (ins.width != 32u) return true;                 // emit_typed_operand inserts (uint32)
+  if (ins.op == OP_LOAD) {
+    const uint8_t log2b = static_cast<uint8_t>((ins.subop >> 1u) & 3u);
+    const bool is_signed = (ins.subop & 1u) != 0u;
+    return is_signed || log2b == 2u;
+  }
+  if (ins.op == OP_SELECT) {
+    return typed_operand_is_u32(ctx, ins.src1) || typed_operand_is_u32(ctx, ins.src2);
+  }
+  return true;
+}
+
+// Returns true when `emit_typed_operand(ctx, w, id, width, false, dg)` is
+// strictly unsigned even if downstream prototype rewriting retypes OP_PARAM
+// (e.g. uint32 -> int or uint64 -> int64_t), so logical >> / udiv stays sound.
+static bool typed_operand_is_strict_unsigned(const PipelineCtx& ctx, uint32_t id, uint8_t width) {
+  if (id == kNoVal) return false;
+  const IrInst& ins = ctx.insts[id];
+  // Never omit explicit unsigned cast on OP_PARAM for LSR/UDIV/ROR because
+  // DWARF prototype application may retype a parameter to signed int/long.
+  if (ins.op == OP_PARAM) return ins.width != width;
+  if (width == 32u) return typed_operand_is_u32(ctx, id);
+  if (ins.op == OP_CONST) return ins.imm > 999ULL;
+  if (!ins.inlined && ins.var_idx > 0) return true;
+  if (ins.width != 64u) return true;
+  if (ins.op == OP_LOAD) {
+    const bool is_signed = (ins.subop & 1u) != 0u;
+    const uint8_t log2b = static_cast<uint8_t>((ins.subop >> 1u) & 3u);
+    return !is_signed && log2b == 3u;
+  }
+  return true;
+}
+
+// Returns true when `emit_expr(ctx, w, id, ...)` emits an atomic or unary-deref
+// expression that binds tightly to a prefix cast/deref without extra parens.
+static bool is_atomic_load_base(const PipelineCtx& ctx, uint32_t id) {
+  if (id == kNoVal) return false;
+  const IrInst& ins = ctx.insts[id];
+  if (ins.op == OP_PARAM) return true;
+  if (!ins.inlined && ins.var_idx > 0) return true;
+  if (ins.inlined && ins.op == OP_LOAD) {
+    const bool is_signed = (ins.subop & 1u) != 0u;
+    return !is_signed;
+  }
+  return false;
+}
+
+// Matches 64-bit scaled index terms: OP_SHL(idx, log2b) or OP_MUL(idx, 1<<log2b).
+// Restricted to 64-bit width so 32-bit wraparound semantics are never altered.
+static bool extract_scaled_index_term(
+    const PipelineCtx& ctx, uint32_t term_id, uint8_t log2b, uint64_t load_bytes, uint32_t* out_idx) {
+  if (term_id == kNoVal) return false;
+  const IrInst& t = ctx.insts[term_id];
+  if (!t.inlined || t.width != 64u) return false;
+  if (t.op == OP_SHL) {
+    const IrInst& s1 = ctx.insts[t.src1];
+    if (s1.op == OP_CONST && (s1.imm & 63u) == log2b) {
+      *out_idx = t.src0;
+      return true;
+    }
+  } else if (t.op == OP_MUL) {
+    const IrInst& s0 = ctx.insts[t.src0];
+    const IrInst& s1 = ctx.insts[t.src1];
+    if (s1.op == OP_CONST && s1.imm == load_bytes) {
+      *out_idx = t.src0;
+      return true;
+    }
+    if (s0.op == OP_CONST && s0.imm == load_bytes) {
+      *out_idx = t.src1;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool match_scaled_load_addr(
+    const PipelineCtx& ctx, uint32_t addr_id, uint8_t log2b, uint32_t* out_base, uint32_t* out_idx) {
+  if (log2b == 0u || addr_id == kNoVal) return false;
+  const IrInst& addr = ctx.insts[addr_id];
+  if (!addr.inlined || addr.op != OP_ADD || addr.width != 64u) return false;
+  const uint64_t load_bytes = 1ULL << log2b;
+  if (extract_scaled_index_term(ctx, addr.src1, log2b, load_bytes, out_idx)) {
+    *out_base = addr.src0;
+    return true;
+  }
+  if (extract_scaled_index_term(ctx, addr.src0, log2b, load_bytes, out_idx)) {
+    *out_base = addr.src1;
+    return true;
+  }
+  return false;
+}
 
 static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint8_t width, bool as_signed, uint32_t dg) {
   const IrInst& ins = ctx.insts[id];
@@ -2540,6 +2699,10 @@ static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uin
     return;
   }
   if (as_signed) {
+    if (ctx.readable_view && ins.op == OP_PARAM && ins.width == width) {
+      emit_expr(ctx, w, id, dg + 1u);
+      return;
+    }
     if (width == 32u) {
       ctx.used_types |= kTypeI32;
       w.puts("(int32_t)");
@@ -2547,7 +2710,7 @@ static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uin
       ctx.used_types |= kTypeI64;
       w.puts("(int64_t)");
     }
-    const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM);
+    const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM && ins.op != OP_LOAD);
     if (need_paren) w.putc('(');
     emit_expr(ctx, w, id, dg + 1u);
     if (need_paren) w.putc(')');
@@ -2557,22 +2720,25 @@ static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uin
   if (width == 32u && ins.width != 32u) {
     ctx.used_types |= kTypeU32;
     w.puts("(uint32)");
-    const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM);
+    const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM && ins.op != OP_LOAD);
     if (need_paren) w.putc('(');
     emit_expr(ctx, w, id, dg + 1u);
     if (need_paren) w.putc(')');
     return;
   }
   if (width == 64u && ins.width != 64u) {
-    ctx.used_types |= kTypeU64;
-    w.puts("(uint64)");
-    const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM);
+    const bool is_u64_load = (ins.op == OP_LOAD && ((ins.subop >> 1u) & 3u) == 3u && (ins.subop & 1u) == 0u);
+    if (!is_u64_load) {
+      ctx.used_types |= kTypeU64;
+      w.puts("(uint64)");
+    }
+    const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM && ins.op != OP_LOAD);
     if (need_paren) w.putc('(');
     emit_expr(ctx, w, id, dg + 1u);
     if (need_paren) w.putc(')');
     return;
   }
-  if (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM) {
+  if (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM && ins.op != OP_LOAD) {
     w.putc('(');
     emit_expr(ctx, w, id, dg + 1u);
     w.putc(')');
@@ -2653,6 +2819,16 @@ static void emit_flag_cond(PipelineCtx& ctx, TextWriter& w, uint32_t flag_id, ui
   }
   // OP_FLAG_TST
   if (c == 0x0u || c == 0x1u) {
+    const IrInst& s1 = ctx.insts[fl.src1];
+    if (s1.op == OP_CONST) {
+      const uint64_t m = mask_width(s1.imm, fl.width);
+      if ((fl.width == 32u && m == 0x80000000ULL) ||
+          (fl.width == 64u && m == (1ULL << 63u))) {
+        emit_typed_operand(ctx, w, fl.src0, fl.width, true, dg);
+        w.puts(c == 0x0u ? " >= 0" : " < 0");
+        return;
+      }
+    }
     w.putc('(');
     emit_typed_operand(ctx, w, fl.src0, fl.width, false, dg);
     w.puts(" & ");
@@ -2671,7 +2847,7 @@ static void emit_flag_cond(PipelineCtx& ctx, TextWriter& w, uint32_t flag_id, ui
   else w.puts(") <= 0");
 }
 
-static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg) {
+static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg, bool omit_outer_cast) {
   if (id == kNoVal) {
     w.putc('0');
     return;
@@ -2716,7 +2892,9 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
     case OP_AND:
     case OP_OR:
     case OP_XOR: {
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+      const bool need_u32 = w32 && !omit_outer_cast &&
+          !typed_operand_is_u32(ctx, ins.src0) && !typed_operand_is_u32(ctx, ins.src1);
+      if (need_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
       switch (ins.op) {
         case OP_ADD: w.puts(" + "); break;
@@ -2728,7 +2906,7 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
         default: break;
       }
       emit_typed_operand(ctx, w, ins.src1, ins.width, false, dg);
-      if (w32) w.putc(')');
+      if (need_u32) w.putc(')');
       return;
     }
     case OP_SHL:
@@ -2736,14 +2914,17 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
       const IrInst& s1 = ctx.insts[ins.src1];
       const uint32_t sh_mask = w32 ? 31u : 63u;
       if (ins.op == OP_SHL && s1.op == OP_CONST && (s1.imm & sh_mask) == 1u) {
-        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+        const bool need_u32 = w32 && !omit_outer_cast && !typed_operand_is_u32(ctx, ins.src0);
+        if (need_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
         w.puts("2 * ");
         emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
-        if (w32) w.putc(')');
+        if (need_u32) w.putc(')');
         return;
       }
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
-      if (ins.op == OP_LSR) {
+      const bool s0_strict_u = typed_operand_is_strict_unsigned(ctx, ins.src0, ins.width);
+      const bool need_u32 = w32 && !omit_outer_cast && !typed_operand_is_u32(ctx, ins.src0);
+      if (need_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+      if (ins.op == OP_LSR && !s0_strict_u) {
         if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
         else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
       }
@@ -2756,12 +2937,14 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
         emit_typed_operand(ctx, w, ins.src1, ins.width, false, dg);
         w.puts(w32 ? " & 31u)" : " & 63u)");
       }
-      if (w32) w.putc(')');
+      if (need_u32) w.putc(')');
       return;
     }
     case OP_ASR: {
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
-      else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+      if (!omit_outer_cast) {
+        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+        else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+      }
       emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
       w.puts(" >> ");
       const IrInst& s1 = ctx.insts[ins.src1];
@@ -2773,15 +2956,21 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
         emit_typed_operand(ctx, w, ins.src1, ins.width, false, dg);
         w.puts(w32 ? " & 31u)" : " & 63u)");
       }
-      w.putc(')');
+      if (!omit_outer_cast) w.putc(')');
       return;
     }
     case OP_ROR: {
       const uint32_t bits = w32 ? 32u : 64u;
       const uint32_t sh_mask = bits - 1u;
       const IrInst& s1 = ctx.insts[ins.src1];
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)(("); }
+      const bool s0_strict_u = typed_operand_is_strict_unsigned(ctx, ins.src0, ins.width);
+      const bool need_u32 = w32 && !omit_outer_cast && !typed_operand_is_u32(ctx, ins.src0);
+      if (need_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)(("); }
       else { w.puts("(("); }
+      if (!s0_strict_u) {
+        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+        else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
+      }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
       w.puts(" >> ");
       if (s1.op == OP_CONST) {
@@ -2805,63 +2994,86 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
     }
     case OP_UDIV: {
       const IrInst& s1 = ctx.insts[ins.src1];
+      const bool s0_strict_u = typed_operand_is_strict_unsigned(ctx, ins.src0, ins.width);
       if (s1.op == OP_CONST && mask_width(s1.imm, ins.width) != 0ULL) {
-        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+        const bool need_u32 = w32 && !omit_outer_cast &&
+            !typed_operand_is_u32(ctx, ins.src0) && !typed_operand_is_u32(ctx, ins.src1);
+        if (need_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+        if (!s0_strict_u) {
+          if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+          else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
+        }
         emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
         w.puts(" / ");
         w.put_const(s1.imm, ins.width);
-        if (w32) w.putc(')');
+        if (need_u32) w.putc(')');
       } else {
+        const bool s1_strict_u = typed_operand_is_strict_unsigned(ctx, ins.src1, ins.width);
         w.putc('(');
         emit_typed_operand(ctx, w, ins.src1, ins.width, false, dg);
         w.puts(" ? (");
+        if (!s0_strict_u) {
+          if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+          else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
+        }
         emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
         w.puts(" / ");
+        if (!s1_strict_u) {
+          if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+          else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
+        }
         emit_typed_operand(ctx, w, ins.src1, ins.width, false, dg);
         w.puts(w32 ? ") : 0u)" : ") : 0ULL)");
       }
       return;
     }
     case OP_SDIV:
-      emit_sdiv_guarded(ctx, w, ins, dg);
+      emit_sdiv_guarded(ctx, w, ins, dg, omit_outer_cast);
       return;
-    case OP_NEG:
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)(-"); }
-      else { w.puts("(-"); }
+    case OP_NEG: {
+      const bool need_u32 = w32 && !omit_outer_cast && !typed_operand_is_u32(ctx, ins.src0);
+      if (need_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)(-"); }
+      else if (!omit_outer_cast) { w.puts("(-"); }
+      else { w.putc('-'); }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
-      w.putc(')');
+      if (need_u32 || !omit_outer_cast) w.putc(')');
       return;
-    case OP_NOT:
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)(~"); }
-      else { w.puts("(~"); }
+    }
+    case OP_NOT: {
+      const bool need_u32 = w32 && !omit_outer_cast && !typed_operand_is_u32(ctx, ins.src0);
+      if (need_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)(~"); }
+      else if (!omit_outer_cast) { w.puts("(~"); }
+      else { w.putc('~'); }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
-      w.putc(')');
+      if (need_u32 || !omit_outer_cast) w.putc(')');
       return;
+    }
     case OP_SEXT:
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
-      else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+      if (!omit_outer_cast) {
+        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+        else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+      }
       if (ins.imm == 8ULL) {
         ctx.used_types |= kTypeI8;
-        if (w32) { ctx.used_types |= kTypeI32; w.puts("(int32_t)(int8_t)"); }
+        if (w32) { w.puts("(int8_t)"); }
         else { ctx.used_types |= kTypeI64; w.puts("(int64_t)(int8_t)"); }
       } else if (ins.imm == 16ULL) {
         ctx.used_types |= kTypeI16;
-        if (w32) { ctx.used_types |= kTypeI32; w.puts("(int32_t)(int16_t)"); }
+        if (w32) { w.puts("(int16_t)"); }
         else { ctx.used_types |= kTypeI64; w.puts("(int64_t)(int16_t)"); }
       } else {
         ctx.used_types |= kTypeI32 | kTypeI64;
         w.puts("(int64_t)(int32_t)");
       }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
-      w.putc(')');
+      if (!omit_outer_cast) w.putc(')');
       return;
     case OP_ZEXT:
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+      // Mask literals (0xFFu / 0xFFFFu / 0xFFFFFFFFu) already promote to uint32.
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
       if (ins.imm == 8ULL) w.puts(" & 0xFFu");
       else if (ins.imm == 16ULL) w.puts(" & 0xFFFFu");
       else w.puts(" & 0xFFFFFFFFu");
-      if (w32) w.putc(')');
       return;
     case OP_SELECT:
       w.putc('(');
@@ -2876,38 +3088,111 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
       const uint8_t log2b = static_cast<uint8_t>((ins.subop >> 1u) & 3u);
       const bool is_signed = (ins.subop & 1u) != 0u;
       const int64_t disp = static_cast<int64_t>(ins.imm);
-      ctx.used_types |= kTypeU8;
-      if (is_signed) {
-        if (w32) { ctx.used_types |= kTypeU32 | kTypeI32; w.puts("(uint32)(int32_t)"); }
-        else { ctx.used_types |= kTypeU64 | kTypeI64; w.puts("(uint64)(int64_t)"); }
-      }
-      if (log2b == 0u) {
-        if (is_signed) { ctx.used_types |= kTypeI8; w.puts("*(const int8_t*)("); }
-        else { w.puts("*(const uint8_t*)("); }
-      } else if (log2b == 1u) {
-        if (is_signed) { ctx.used_types |= kTypeI16; w.puts("*(const int16_t*)("); }
-        else { ctx.used_types |= kTypeU16; w.puts("*(const uint16_t*)("); }
-      } else if (log2b == 2u) {
-        if (is_signed) { ctx.used_types |= kTypeI32; w.puts("*(const int32_t*)("); }
-        else { ctx.used_types |= kTypeU32; w.puts("*(const uint32*)("); }
-      } else {
-        ctx.used_types |= kTypeU64;
-        w.puts("*(const uint64*)(");
-      }
-      if (disp == 0LL) {
-        emit_expr(ctx, w, ins.src0, dg + 1u);
-      } else {
-        w.puts("(const uint8_t*)(");
-        emit_expr(ctx, w, ins.src0, dg + 1u);
-        if (disp > 0LL) {
-          w.puts(") + ");
-          w.put_i64_dec(disp);
+
+      // 1. Scaled array indexing: OP_ADD(base, OP_SHL(idx, log2b)) or OP_ADD(base, OP_MUL(idx, load_bytes))
+      uint32_t idx_base = kNoVal;
+      uint32_t idx_val = kNoVal;
+      if (log2b >= 1u && disp == 0LL &&
+          match_scaled_load_addr(ctx, ins.src0, log2b, &idx_base, &idx_val)) {
+        if (!ctx.readable_view && is_signed) {
+          if (w32) {
+            if (!omit_outer_cast) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+          } else {
+            // Preserve PR #9857: signed 64-bit load must stay (uint64)(int64_t) when nested
+            if (!omit_outer_cast) { ctx.used_types |= kTypeU64 | kTypeI64; w.puts("(uint64)(int64_t)"); }
+            else { ctx.used_types |= kTypeI64; w.puts("(int64_t)"); }
+          }
+        }
+        if (ctx.readable_view && ctx.insts[idx_base].op == OP_PARAM) {
+          emit_expr(ctx, w, idx_base, dg + 1u);
         } else {
-          w.puts(") - ");
-          w.put_i64_dec(-disp);
+          if (log2b == 1u) {
+            if (is_signed) { ctx.used_types |= kTypeI16; w.puts("((const int16_t *)"); }
+            else { ctx.used_types |= kTypeU16; w.puts("((const uint16_t *)"); }
+          } else if (log2b == 2u) {
+            if (is_signed) { ctx.used_types |= kTypeI32; w.puts("((const int32_t *)"); }
+            else { ctx.used_types |= kTypeU32; w.puts("((const uint32 *)"); }
+          } else {
+            ctx.used_types |= kTypeU64;
+            w.puts("((const uint64 *)");
+          }
+          const bool ab = is_atomic_load_base(ctx, idx_base);
+          if (!ab) w.putc('(');
+          emit_expr(ctx, w, idx_base, dg + 1u);
+          if (!ab) w.putc(')');
+          w.putc(')');
+        }
+        w.putc('[');
+        emit_expr(ctx, w, idx_val, dg + 1u, true);
+        w.putc(']');
+        return;
+      }
+
+      // 2. Readable nested pointer dereference: *p / **p / ***p
+      if (ctx.readable_view && disp == 0LL) {
+        uint32_t deref_depth = 1u;
+        uint32_t cur_id = ins.src0;
+        while (deref_depth < 8u && cur_id != kNoVal) {
+          const IrInst& ci = ctx.insts[cur_id];
+          if (!ci.inlined || ci.op != OP_LOAD || ci.imm != 0ULL) break;
+          if (((ci.subop >> 1u) & 3u) != 3u || (ci.subop & 1u) != 0u) break;
+          ++deref_depth;
+          cur_id = ci.src0;
+        }
+        const bool cur_atomic = is_atomic_load_base(ctx, cur_id);
+        if (deref_depth >= 2u || (deref_depth == 1u && cur_id != kNoVal && ctx.insts[cur_id].op == OP_PARAM && (!is_signed || log2b >= 2u))) {
+          for (uint32_t d = 0u; d < deref_depth; ++d) w.putc('*');
+          if (!cur_atomic) w.putc('(');
+          emit_expr(ctx, w, cur_id, dg + 1u);
+          if (!cur_atomic) w.putc(')');
+          return;
         }
       }
-      w.putc(')');
+
+      const bool atomic_base = is_atomic_load_base(ctx, ins.src0);
+      if (disp != 0LL || (log2b == 0u && !is_signed)) {
+        ctx.used_types |= kTypeU8;
+      }
+      if (is_signed) {
+        if (w32) {
+          if (!omit_outer_cast) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+        } else {
+          // Preserve PR #9857: signed 64-bit load uses (uint64)(int64_t) when nested
+          if (!omit_outer_cast) { ctx.used_types |= kTypeU64 | kTypeI64; w.puts("(uint64)(int64_t)"); }
+          else { ctx.used_types |= kTypeI64; w.puts("(int64_t)"); }
+        }
+      }
+      if (log2b == 0u) {
+        if (is_signed) { ctx.used_types |= kTypeI8; w.puts("*(const int8_t*)"); }
+        else { w.puts("*(const uint8_t*)"); }
+      } else if (log2b == 1u) {
+        if (is_signed) { ctx.used_types |= kTypeI16; w.puts("*(const int16_t*)"); }
+        else { ctx.used_types |= kTypeU16; w.puts("*(const uint16_t*)"); }
+      } else if (log2b == 2u) {
+        if (is_signed) { ctx.used_types |= kTypeI32; w.puts("*(const int32_t*)"); }
+        else { ctx.used_types |= kTypeU32; w.puts("*(const uint32*)"); }
+      } else {
+        ctx.used_types |= kTypeU64;
+        w.puts("*(const uint64*)");
+      }
+      if (disp == 0LL) {
+        if (!atomic_base) w.putc('(');
+        emit_expr(ctx, w, ins.src0, dg + 1u);
+        if (!atomic_base) w.putc(')');
+      } else {
+        w.puts("((const uint8_t*)");
+        if (!atomic_base) w.putc('(');
+        emit_expr(ctx, w, ins.src0, dg + 1u);
+        if (!atomic_base) w.putc(')');
+        if (disp > 0LL) {
+          w.puts(" + ");
+          w.put_i64_dec(disp);
+        } else {
+          w.puts(" - ");
+          w.put_i64_dec(-disp);
+        }
+        w.putc(')');
+      }
       return;
     }
     default:
@@ -2917,7 +3202,7 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
 }
 
 // Fix OP_SDIV 64-bit INT64_MIN literal cleanly in a small helper
-static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins, uint32_t dg) {
+static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins, uint32_t dg, bool omit_outer_cast) {
   const bool w32 = (ins.width == 32u);
   const IrInst& s1 = ctx.insts[ins.src1];
   const int64_t sb = s1.op == OP_CONST
@@ -2925,16 +3210,21 @@ static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins
              : static_cast<int64_t>(s1.imm))
       : 0LL;
   if (s1.op == OP_CONST && sb != 0LL && sb != -1LL) {
-    if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
-    else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+    if (!omit_outer_cast) {
+      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+      else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+    }
     emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
     w.puts(" / ");
+    // Preserve PR #9857: emit const divisor via emit_typed_operand so INT32_MIN/INT64_MIN stay valid
     emit_typed_operand(ctx, w, ins.src1, ins.width, true, dg);
-    w.putc(')');
+    if (!omit_outer_cast) w.putc(')');
     return;
   }
-  if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
-  else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+  if (!omit_outer_cast) {
+    if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+    else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
+  }
   emit_typed_operand(ctx, w, ins.src1, ins.width, true, dg);
   w.puts(" == 0 ? 0 : ((");
   emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
@@ -2944,7 +3234,7 @@ static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins
   emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
   w.puts(" / ");
   emit_typed_operand(ctx, w, ins.src1, ins.width, true, dg);
-  w.puts(")))");
+  w.puts(omit_outer_cast ? "))" : ")))");
 }
 
 static void emit_term_cond(PipelineCtx& ctx, TextWriter& w, const BlockTerm& tm, bool negate) {
@@ -2955,12 +3245,31 @@ static void emit_term_cond(PipelineCtx& ctx, TextWriter& w, const BlockTerm& tm,
   }
   if (tm.op == TERM_COND_ZERO) {
     const bool is_nz = (tm.cond != 0u) ^ negate;
+    const IrInst& tv = ctx.insts[tm.val];
+    if (tv.inlined && tv.op == OP_LSR && ctx.insts[tv.src1].op == OP_CONST) {
+      const uint64_t sh = ctx.insts[tv.src1].imm & (tv.width == 32u ? 31u : 63u);
+      if ((tv.width == 32u && sh == 31u) || (tv.width == 64u && sh == 63u)) {
+        emit_typed_operand(ctx, w, tv.src0, tv.width, true, 0u);
+        w.puts(is_nz ? " < 0" : " >= 0");
+        return;
+      }
+    }
     emit_typed_operand(ctx, w, tm.val, tm.width, false, 0u);
     w.puts(is_nz ? " != 0" : " == 0");
     return;
   }
   if (tm.op == TERM_COND_BIT) {
     const bool is_nz = (tm.cond != 0u) ^ negate;
+    if (tm.bit_pos == 31u) {
+      emit_typed_operand(ctx, w, tm.val, 32u, true, 0u);
+      w.puts(is_nz ? " < 0" : " >= 0");
+      return;
+    }
+    if (tm.bit_pos == 63u) {
+      emit_typed_operand(ctx, w, tm.val, 64u, true, 0u);
+      w.puts(is_nz ? " < 0" : " >= 0");
+      return;
+    }
     w.puts("((");
     emit_typed_operand(ctx, w, tm.val, tm.width, false, 0u);
     if (tm.bit_pos != 0u) {
@@ -2988,9 +3297,9 @@ static void emit_block_stmts(PipelineCtx& ctx, TextWriter& w, uint32_t blk, uint
     IrInst& mut_ins = ctx.insts[id];
     mut_ins.inlined = 1u;
     if (mut_ins.op == OP_SDIV) {
-      emit_sdiv_guarded(ctx, w, mut_ins, 0u);
+      emit_sdiv_guarded(ctx, w, mut_ins, 0u, true);
     } else {
-      emit_expr(ctx, w, id, 0u);
+      emit_expr(ctx, w, id, 0u, true);
     }
     mut_ins.inlined = 0u;
     w.puts(";\n");
@@ -3094,7 +3403,7 @@ static void emit_phi_copies(PipelineCtx& ctx, TextWriter& w, uint32_t from_blk, 
       const IrInst& dst_ins = ctx.insts[copies[pick].dst_id];
       ctx.used_types |= kTypeU64;
       w.put_indent(indent);
-      w.puts("{ uint64 __t = (uint64)v");
+      w.puts(dst_ins.width == 64u ? "{ uint64 __t = v" : "{ uint64 __t = (uint64)v");
       w.put_u64_dec(static_cast<uint64_t>(dst_ins.var_idx));
       w.puts("; ");
       // Emit chain starting at pick
@@ -3216,7 +3525,28 @@ static void emit_region(
       w.put_indent(indent);
       if (ctx.has_ret_val && tm.val != kNoVal) {
         w.puts("return ");
-        emit_typed_operand(ctx, w, tm.val, ctx.ret_width, false, 0u);
+        const IrInst& rv = ctx.insts[tm.val];
+        if (rv.op == OP_CONST && ctx.ret_width == 32u) {
+          const uint32_t v32 = static_cast<uint32_t>(rv.imm & 0xFFFFFFFFULL);
+          if (v32 == 0xFFFFFFFFu) {
+            w.puts("-1;\n");
+            w.mark_line(ub, tm.pc);
+            return;
+          }
+          if (v32 == 0xFFFFFFFEu) {
+            w.puts("-2;\n");
+            w.mark_line(ub, tm.pc);
+            return;
+          }
+        }
+        if ((rv.op == OP_PARAM || (!rv.inlined && rv.var_idx > 0)) &&
+            (ctx.ret_width == 32u || rv.width == ctx.ret_width)) {
+          emit_expr(ctx, w, tm.val, 0u, true);
+        } else if (rv.inlined != 0u && rv.width == ctx.ret_width) {
+          emit_expr(ctx, w, tm.val, 0u, true);
+        } else {
+          emit_typed_operand(ctx, w, tm.val, ctx.ret_width, false, 0u);
+        }
         w.puts(";\n");
       } else {
         w.puts("return;\n");
@@ -3551,7 +3881,8 @@ HexStatus try_emit_arm64_ir_pipeline(
                   nullptr, nullptr, nullptr, 0u,
                   nullptr, nullptr,
                   0u, nullptr, false, 0u, 0u, false, 0u,
-                  (((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) || is_swift_abi_symbol_name(func_name_utf8, func_name_len)), false, false, false};
+                  (((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) || is_swift_abi_symbol_name(func_name_utf8, func_name_len)), false, false, false,
+                  ((emit_flags & ((1u << 2u) | (1u << 5u))) != 0u), 0u};
 
   // Call hex_cfg_analyze_arena for dominators, post-dominators, reachability
   if (hex_cfg_analyze_arena(scratch, num_blocks, succ_off, edge_cnt ? succ_dst : nullptr,
@@ -3598,7 +3929,11 @@ HexStatus try_emit_arm64_ir_pipeline(
   if (ctx.has_ret_val) {
     ctx.used_types |= (ctx.ret_width == 32u) ? kTypeU32 : kTypeU64;
   }
-  if (ctx.max_param_count > 0u || ctx.uses_swift_self || ctx.uses_swift_error || ctx.uses_swift_async) {
+  for (uint32_t p = 0u; p < ctx.max_param_count; ++p) {
+    const bool p32 = (p < 8u) && ((ctx.param_width_mask_32 & (1u << p)) != 0u);
+    ctx.used_types |= p32 ? kTypeU32 : kTypeU64;
+  }
+  if (ctx.uses_swift_self || ctx.uses_swift_error || ctx.uses_swift_async) {
     ctx.used_types |= kTypeU64;
   }
   for (uint32_t i = 0u; i < ctx.num_insts; ++i) {
@@ -3619,24 +3954,26 @@ HexStatus try_emit_arm64_ir_pipeline(
 
   TextWriter fw{out_buf, kMaxTextBytes, 0u, 1u, false, out_lm, kMaxLineMap, 0u};
 
-  // Emit ONLY the minimal typedefs actually referenced
-  if ((ctx.used_types & kTypeU64) != 0u) fw.puts("typedef __UINT64_TYPE__ uint64;\n");
-  if ((ctx.used_types & kTypeU32) != 0u) fw.puts("typedef __UINT32_TYPE__ uint32;\n");
-  if ((ctx.used_types & kTypeI32) != 0u) fw.puts("typedef __INT32_TYPE__ int32_t;\n");
-  if ((ctx.used_types & kTypeI64) != 0u) fw.puts("typedef __INT64_TYPE__ int64_t;\n");
-  if ((ctx.used_types & kTypeU8)  != 0u) fw.puts("typedef __UINT8_TYPE__ uint8_t;\n");
-  if ((ctx.used_types & kTypeU16) != 0u) fw.puts("typedef __UINT16_TYPE__ uint16_t;\n");
-  if ((ctx.used_types & kTypeI8)  != 0u) fw.puts("typedef __INT8_TYPE__ int8_t;\n");
-  if ((ctx.used_types & kTypeI16) != 0u) fw.puts("typedef __INT16_TYPE__ int16_t;\n");
-  if (ctx.used_types != 0u) fw.putc('\n');
+  // Emit ONLY the minimal typedefs actually referenced (recompilable C11 view only)
+  if (!ctx.readable_view) {
+    if ((ctx.used_types & kTypeU64) != 0u) fw.puts("typedef __UINT64_TYPE__ uint64;\n");
+    if ((ctx.used_types & kTypeU32) != 0u) fw.puts("typedef __UINT32_TYPE__ uint32;\n");
+    if ((ctx.used_types & kTypeI32) != 0u) fw.puts("typedef __INT32_TYPE__ int32_t;\n");
+    if ((ctx.used_types & kTypeI64) != 0u) fw.puts("typedef __INT64_TYPE__ int64_t;\n");
+    if ((ctx.used_types & kTypeU8)  != 0u) fw.puts("typedef __UINT8_TYPE__ uint8_t;\n");
+    if ((ctx.used_types & kTypeU16) != 0u) fw.puts("typedef __UINT16_TYPE__ uint16_t;\n");
+    if ((ctx.used_types & kTypeI8)  != 0u) fw.puts("typedef __INT8_TYPE__ int8_t;\n");
+    if ((ctx.used_types & kTypeI16) != 0u) fw.puts("typedef __INT16_TYPE__ int16_t;\n");
+    if (ctx.used_types != 0u) fw.putc('\n');
+  }
 
   // Function signature
   if (!ctx.has_ret_val) {
     fw.puts("void ");
   } else if (ctx.ret_width == 32u) {
-    fw.puts("uint32 ");
+    fw.puts(ctx.readable_view ? "int " : "uint32 ");
   } else {
-    fw.puts("uint64 ");
+    fw.puts(ctx.readable_view ? "int64_t " : "uint64 ");
   }
   fw.put_bytes(norm_name, norm_name_len);
   fw.putc('(');
@@ -3646,7 +3983,12 @@ HexStatus try_emit_arm64_ir_pipeline(
     bool first_p = true;
     for (uint32_t p = 0u; p < ctx.max_param_count; ++p) {
       if (!first_p) fw.puts(", ");
-      fw.puts("uint64 a");
+      const bool p32 = (p < 8u) && ((ctx.param_width_mask_32 & (1u << p)) != 0u);
+      if (p32) {
+        fw.puts(ctx.readable_view ? "int a" : "uint32 a");
+      } else {
+        fw.puts(ctx.readable_view ? "int64_t a" : "uint64 a");
+      }
       fw.put_u64_dec(p + 1u);
       first_p = false;
     }
