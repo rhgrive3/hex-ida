@@ -12,6 +12,7 @@ struct StackWebScratch {
   int64_t slot_max_end[kMaxSlots];
   uint32_t slot_uf[kMaxSlots];
   uint8_t slot_processed[kMaxSlots];
+  uint8_t slot_unbounded_buf[kMaxSlots];
 
   uint32_t group_access_idx[kMaxAccesses];
 
@@ -87,6 +88,11 @@ inline int64_t effective_width(uint16_t width_bytes) {
   return (width_bytes > 0u) ? static_cast<int64_t>(width_bytes) : 1ll;
 }
 
+inline bool is_scalar_width(uint16_t width_bytes) {
+  return width_bytes == 1u || width_bytes == 2u || width_bytes == 4u ||
+         width_bytes == 8u || width_bytes == 16u;
+}
+
 }  // namespace
 
 extern "C" {
@@ -142,14 +148,21 @@ int32_t hex_stack_web_split(
     s.slot_max_end[u] = static_cast<int64_t>(off) + 1ll;
     s.slot_uf[u] = u;
     s.slot_processed[u] = 0u;
+    s.slot_unbounded_buf[u] = 0u;
   }
   for (uint32_t i = 0u; i < access_count; ++i) {
     const int32_t off = accesses[i].stack_offset;
     const int64_t end = static_cast<int64_t>(off) + effective_width(accesses[i].width_bytes);
+    const bool is_unbounded_buf =
+        accesses[i].width_bytes == 0u &&
+        (accesses[i].flags & (HEX_STACK_ACCESS_FLAG_INDEXED | HEX_STACK_ACCESS_FLAG_RANGE_BUFFER)) != 0u;
     for (uint32_t u = 0u; u < unique_count; ++u) {
       if (s.unique_offsets[u] == off) {
         if (end > s.slot_max_end[u]) {
           s.slot_max_end[u] = end;
+        }
+        if (is_unbounded_buf) {
+          s.slot_unbounded_buf[u] = 1u;
         }
         break;
       }
@@ -157,10 +170,12 @@ int32_t hex_stack_web_split(
   }
 
   // 3. Union distinct offsets whose byte ranges [start, end) intersect (partial overlap)
+  //    or where an unbounded indexed/range buffer at offset u can reach higher offsets v > u.
   for (uint32_t u = 0u; u < unique_count; ++u) {
     for (uint32_t v = u + 1u; v < unique_count; ++v) {
-      if (s.slot_min_start[u] < s.slot_max_end[v] &&
-          s.slot_min_start[v] < s.slot_max_end[u]) {
+      if (s.slot_unbounded_buf[u] ||
+          (s.slot_min_start[u] < s.slot_max_end[v] &&
+           s.slot_min_start[v] < s.slot_max_end[u])) {
         uf_union(s.slot_uf, u, v);
       }
     }
@@ -188,6 +203,10 @@ int32_t hex_stack_web_split(
 
     // Gather all accesses belonging to this offset component
     uint32_t n = 0u;
+    bool has_addr_of = false;
+    bool has_unbounded_escape = false;
+    bool has_indexed = false;
+    bool has_range_buffer = false;
     bool escaped = false;
     bool width_mismatch = false;
     bool multi_block = false;
@@ -212,8 +231,19 @@ int32_t hex_stack_web_split(
 
       s.group_access_idx[n++] = i;
       const HexStackAccessIn& acc = accesses[i];
-      if (acc.kind == HEX_STACK_ACCESS_ADDR_OF ||
-          (acc.flags & HEX_STACK_ACCESS_FLAG_ESCAPED) != 0u) {
+      if (acc.kind == HEX_STACK_ACCESS_ADDR_OF) {
+        has_addr_of = true;
+      }
+      if ((acc.flags & HEX_STACK_ACCESS_FLAG_ESCAPED) != 0u) {
+        has_unbounded_escape = true;
+      }
+      if ((acc.flags & HEX_STACK_ACCESS_FLAG_INDEXED) != 0u) {
+        has_indexed = true;
+      }
+      if ((acc.flags & HEX_STACK_ACCESS_FLAG_RANGE_BUFFER) != 0u) {
+        has_range_buffer = true;
+      }
+      if (has_addr_of || has_unbounded_escape || has_indexed || has_range_buffer) {
         escaped = true;
       }
       if (acc.kind == HEX_STACK_ACCESS_STORE) {
@@ -251,6 +281,8 @@ int32_t hex_stack_web_split(
       }
       uint32_t def_idx = accesses[s.group_access_idx[0]].inst_idx;
       bool found_store = false;
+      bool found_addr_of = false;
+      uint32_t addr_of_idx = def_idx;
       uint32_t first_idx = accesses[s.group_access_idx[0]].inst_idx;
       uint32_t last_idx = first_idx;
       uint32_t voted_type = 0u;
@@ -261,6 +293,10 @@ int32_t hex_stack_web_split(
           def_idx = acc.inst_idx;
           found_store = true;
         }
+        if (!found_addr_of && acc.kind == HEX_STACK_ACCESS_ADDR_OF) {
+          addr_of_idx = acc.inst_idx;
+          found_addr_of = true;
+        }
         if (acc.inst_idx < first_idx) first_idx = acc.inst_idx;
         if (acc.inst_idx > last_idx) last_idx = acc.inst_idx;
         if (voted_type == 0u && acc.type_id != 0u) {
@@ -270,9 +306,30 @@ int32_t hex_stack_web_split(
           out_access_web_map[s.group_access_idx[k]] = total_webs;
         }
       }
+      if (!found_store && found_addr_of) {
+        def_idx = addr_of_idx;
+      }
+
+      // Classify non-overlapping, constant-offset, uniform-scalar-width address-taken
+      // slots (e.g., `&v1`, `&counter`, `&tid` passed to a call with no indexed or
+      // range-buffer arithmetic) as individual BYREF scalars rather than stack_buf arrays.
+      const bool is_byref_scalar =
+          has_addr_of &&
+          !has_partial_overlap &&
+          !width_mismatch &&
+          !has_indexed &&
+          !has_range_buffer &&
+          !has_unbounded_escape &&
+          is_scalar_width(max_width);
+      const bool is_array_buffer =
+          has_indexed ||
+          has_range_buffer ||
+          (escaped && !is_byref_scalar);
 
       uint16_t wflags = HEX_STACK_WEB_FLAG_NONE;
       if (escaped) wflags |= HEX_STACK_WEB_FLAG_ESCAPED;
+      if (is_byref_scalar) wflags |= HEX_STACK_WEB_FLAG_BYREF_SCALAR;
+      if (is_array_buffer) wflags |= HEX_STACK_WEB_FLAG_ARRAY_BUFFER;
       if (width_mismatch) wflags |= HEX_STACK_WEB_FLAG_WIDTH_MISMATCH;
       if (store_count > 1u) wflags |= HEX_STACK_WEB_FLAG_MULTI_DEF;
       if (multi_block) {
