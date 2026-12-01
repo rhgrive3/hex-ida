@@ -320,6 +320,10 @@ export class App {
       if (patch && 'patches' in patch && !this._applyingDelta && this._isDeltaReady()) {
         this.scheduleDeltaSave();
       }
+      // 関数探し（自動解析の前段）が始まった・終わったら、左下の表示も合わせる。
+      if (patch && ('symbolsReady' in patch || 'fileInfo' in patch || 'fileLoading' in patch) && this.dom?.stAuto) {
+        try { this._renderAutoAnalysisStatus(); } catch { /* non-fatal */ }
+      }
     });
     /* 命令の書き換え（patch.js）。保存を選ぶまでファイルには触らない。 */
     this.patches = this._createPatchSet();
@@ -371,6 +375,7 @@ export class App {
       empty: $('empty'),
       loading: $('loading'),
       loadingText: $('loading-text'),
+      loadingMeta: $('loading-meta'),
       stLeft: $('st-left'),
       stRight: $('st-right'),
       navHistory: $('nav-history'),
@@ -683,6 +688,15 @@ export class App {
     this._welcomeTimer = null;
     clearTimeout(this._resizeTimer);
     this._resizeTimer = null;
+    if (this._busyTimer) clearInterval(this._busyTimer);
+    this._busyTimer = null;
+    clearTimeout(this._autoHudHideTimer);
+    this._autoHudHideTimer = null;
+    clearTimeout(this._autoHudPrepareTimer);
+    this._autoHudPrepareTimer = null;
+    this._autoHudMaxFraction = 0;
+    this._autoHudProgressKey = null;
+    if (this.dom?.stAuto?.classList?.contains?.('auto-hud')) this.dom.stAuto.remove?.();
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
     this._unsubAutoAnalysisStatus?.();
@@ -797,8 +811,30 @@ export class App {
   }
 
   setBusy(on, text) {
-    this.dom.loading.hidden = !on;
-    if (text) this.dom.loadingText.textContent = text;
+    const dom = this.dom || {};
+    if (dom.loading) dom.loading.hidden = !on;
+    if (text && dom.loadingText) dom.loadingText.textContent = text;
+    dom.app?.setAttribute?.('aria-busy', on ? 'true' : 'false');
+    if (on) {
+      if (!this._busyStartedAt) this._busyStartedAt = Date.now();
+      // 長い読み込みでも「止まっていない」と分かるように、経過秒数を出す。
+      if (!this._busyTimer && dom.loadingMeta && typeof setInterval === 'function') {
+        const tick = () => {
+          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000);
+          if (sec < 2) { dom.loadingMeta.textContent = ''; return; }
+          const elapsed = t('status.elapsed', { s:sec });
+          dom.loadingMeta.textContent = sec >= 6 ? elapsed + ' · ' + t('status.slowHint') : elapsed;
+        };
+        tick();
+        this._busyTimer = setInterval(tick, 1000);
+        this._busyTimer?.unref?.();
+      }
+      return;
+    }
+    if (this._busyTimer) clearInterval(this._busyTimer);
+    this._busyTimer = null;
+    this._busyStartedAt = 0;
+    if (dom.loadingMeta) dom.loadingMeta.textContent = '';
   }
 
   _applySymbolRenames(entries, { replace = false } = {}) {
@@ -896,7 +932,7 @@ export class App {
         const text = String(item || '').trim();
         if (!text || seen.has(text)) continue;
         seen.add(text);
-        warnings.push(text);
+        warnings.push(plainWarningText(text));
       }
     }
     if (!info || (!truncated && warnings.length === 0)) {
@@ -1770,19 +1806,46 @@ export class App {
     if (this.dom.stAuto && this.dom.stAutoText && this.dom.stAutoCancel) {
       return this.dom.stAuto;
     }
+    // 自動解析の表示は、画面の左下に浮かぶ小さなカードにする。
+    // 以前は下の状態バーの中にあり、新しい画面では画面の外に出て見えなかった。
+    // body が無い（テスト用の偽 DOM など）ときだけ、従来どおり状態バーに入れる。
+    const body = document.body && typeof document.body.appendChild === 'function' ? document.body : null;
     const footer = this.dom.stLeft?.parentElement || document.querySelector?.('.statusbar') || null;
-    if (!footer || typeof document.createElement !== 'function') return null;
+    if ((!body && !footer) || typeof document.createElement !== 'function') return null;
 
-    const wrap = document.createElement('span');
+    const wrap = document.createElement('div');
     wrap.id = 'st-auto';
-    wrap.className = 'st-auto mono';
+    wrap.className = body ? 'st-auto auto-hud' : 'st-auto mono';
     wrap.setAttribute('role', 'status');
     wrap.setAttribute('aria-live', 'polite');
     wrap.hidden = true;
 
+    const icon = document.createElement('span');
+    icon.className = 'auto-hud-icon';
+    icon.setAttribute('aria-hidden', 'true');
+
+    const main = document.createElement('div');
+    main.className = 'auto-hud-main';
+
+    const kicker = document.createElement('span');
+    kicker.className = 'auto-hud-kicker';
+    kicker.textContent = pick('自動解析', 'Auto-analysis');
+
     const textEl = document.createElement('span');
     textEl.id = 'st-auto-text';
     textEl.className = 'st-auto-text';
+
+    const steps = document.createElement('ol');
+    steps.className = 'auto-hud-steps';
+    steps.setAttribute('aria-hidden', 'true');
+
+    const bar = document.createElement('div');
+    bar.className = 'auto-hud-bar';
+    bar.setAttribute('aria-hidden', 'true');
+    const fill = document.createElement('i');
+    bar.append(fill);
+
+    main.append(kicker, textEl, steps, bar);
 
     const cancelBtn = document.createElement('button');
     cancelBtn.id = 'st-auto-cancel';
@@ -1791,21 +1854,14 @@ export class App {
     cancelBtn.hidden = true;
     cancelBtn.textContent = pick('停止', 'Stop');
     cancelBtn.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
-    if (cancelBtn.style) {
-      cancelBtn.style.fontSize = '11px';
-      cancelBtn.style.padding = '1px 6px';
-      cancelBtn.style.borderRadius = '4px';
-      cancelBtn.style.border = '1px solid currentColor';
-      cancelBtn.style.background = 'transparent';
-      cancelBtn.style.color = 'inherit';
-      cancelBtn.style.cursor = 'pointer';
-    }
     cancelBtn.addEventListener?.('click', () => {
       this.cancelBackgroundAutoAnalysis();
     });
 
-    wrap.append(textEl, cancelBtn);
-    if (this.dom.stRight && this.dom.stRight.parentElement === footer && typeof footer.insertBefore === 'function') {
+    wrap.append(icon, main, cancelBtn);
+    if (body) {
+      body.appendChild(wrap);
+    } else if (this.dom.stRight && this.dom.stRight.parentElement === footer && typeof footer.insertBefore === 'function') {
       footer.insertBefore(wrap, this.dom.stRight);
     } else if (typeof footer.appendChild === 'function') {
       footer.appendChild(wrap);
@@ -1814,7 +1870,48 @@ export class App {
     this.dom.stAuto = wrap;
     this.dom.stAutoText = textEl;
     this.dom.stAutoCancel = cancelBtn;
+    this.dom.stAutoSteps = steps;
+    this.dom.stAutoFill = fill;
     return wrap;
+  }
+
+  /** 4 つの段階（名前・文字列・呼び出し・目的）の状態と、全体の進み具合（0〜1）。 */
+  _autoAnalysisStageView(state) {
+    const stages = state?.staged?.stages || {};
+    const order = [
+      ['names', pick('名前', 'Names')],
+      ['strings', pick('文字列', 'Strings')],
+      ['callgraph', pick('呼び出し', 'Calls')],
+      ['goals', pick('目的', 'Goals')],
+    ];
+    let sum = 0;
+    const items = order.map(([id, label]) => {
+      const st = String(stages[id]?.status || 'idle');
+      let part = 0;
+      if (st === 'running') {
+        const done = Number(stages[id]?.completed || 0);
+        const total = Number(stages[id]?.total || 0);
+        part = total > 0 ? Math.max(0.05, Math.min(0.95, done / total)) : 0.05;
+      } else if (st !== 'idle') {
+        part = 1;
+      }
+      sum += part;
+      return { id, label, status: st };
+    });
+    return { items, fraction: Math.max(0, Math.min(1, sum / order.length)) };
+  }
+
+  _renderAutoHudSteps(items) {
+    const steps = this.dom?.stAutoSteps;
+    if (!steps || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    const nodes = items.map((item) => {
+      const li = document.createElement('li');
+      li.className = 'auto-hud-step';
+      if (li.dataset) li.dataset.status = item.status;
+      li.textContent = item.label;
+      return li;
+    });
+    if (typeof steps.replaceChildren === 'function') steps.replaceChildren(...nodes);
   }
 
   _renderAutoAnalysisStatus(state = this.getAutoAnalysisState()) {
@@ -1823,7 +1920,57 @@ export class App {
     const wrap = this._ensureAutoAnalysisStatusDom();
     if (!wrap) return model;
     const hasFile = Boolean(this.store?.get?.('fileInfo'));
-    if (!hasFile || !model.visible) {
+    const finishedKey = (model.done || model.cancelled)
+      ? `${state?.binaryKey ?? ''}:${state?.generation ?? ''}:${model.done ? 'done' : 'cancelled'}`
+      : null;
+    if (!finishedKey) {
+      clearTimeout(this._autoHudHideTimer);
+      this._autoHudHideTimer = null;
+      this._autoHudHiddenKey = null;
+    }
+    // 自動解析が始まる前の「関数を探している」間も、止まって見えないように出しておく。
+    // 関数探しのあと、自動解析が始まるまでの短いすき間も「準備中」として埋める（最大 12 秒）。
+    const fileInfo = this.store?.get?.('fileInfo') || null;
+    if (fileInfo !== this._autoHudFileInfo) {
+      this._autoHudFileInfo = fileInfo;
+      this._autoHudOpenedAt = Date.now();
+      this._autoHudMaxFraction = 0;
+      this._autoHudProgressKey = null;
+    }
+    const progressKey = `${state?.binaryKey ?? ''}:${state?.generation ?? ''}`;
+    if (!hasFile || progressKey !== this._autoHudProgressKey) {
+      this._autoHudProgressKey = hasFile ? progressKey : null;
+      this._autoHudMaxFraction = 0;
+    }
+    const findingFunctions = this.store?.get?.('symbolsReady') === false;
+    const stagedIdle = !state?.staged?.status || state.staged.status === 'idle';
+    const PREPARE_WINDOW_MS = 12000;
+    const waitingToStart = stagedIdle && (Date.now() - (this._autoHudOpenedAt || 0)) < PREPARE_WINDOW_MS;
+    const preparing = hasFile && !model.visible && !finishedKey
+      && (findingFunctions || waitingToStart)
+      && !this.store?.get?.('fileLoading');
+    if (preparing) {
+      wrap.hidden = false;
+      if (wrap.dataset) { wrap.dataset.state = 'running'; wrap.dataset.stage = 'prepare'; }
+      if (!findingFunctions && typeof setTimeout === 'function') {
+        clearTimeout(this._autoHudPrepareTimer);
+        this._autoHudPrepareTimer = setTimeout(() => {
+          this._autoHudPrepareTimer = null;
+          try { this._renderAutoAnalysisStatus(); } catch { /* non-fatal */ }
+        }, PREPARE_WINDOW_MS - (Date.now() - this._autoHudOpenedAt) + 50);
+        this._autoHudPrepareTimer?.unref?.();
+      }
+      if (this.dom.stAutoText) {
+        this.dom.stAutoText.textContent = findingFunctions
+          ? pick('関数を探しています…', 'Finding functions…')
+          : pick('自動解析を準備しています…', 'Preparing auto-analysis…');
+      }
+      if (this.dom.stAutoCancel) this.dom.stAutoCancel.hidden = true;
+      if (this.dom.stAutoFill?.style) this.dom.stAutoFill.style.width = '';
+      this._renderAutoHudSteps(this._autoAnalysisStageView(state).items);
+      return model;
+    }
+    if (!hasFile || !model.visible || (finishedKey && this._autoHudHiddenKey === finishedKey)) {
       wrap.hidden = true;
       if (this.dom.stAutoText) this.dom.stAutoText.textContent = '';
       if (this.dom.stAutoCancel) this.dom.stAutoCancel.hidden = true;
@@ -1839,6 +1986,22 @@ export class App {
       this.dom.stAutoCancel.hidden = !model.canCancel;
       this.dom.stAutoCancel.textContent = model.cancelLabel;
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
+    }
+    const view = this._autoAnalysisStageView(state);
+    const fraction = Math.max(this._autoHudMaxFraction || 0, model.done ? 1 : view.fraction);
+    this._autoHudMaxFraction = fraction;
+    if (this.dom.stAutoFill?.style) {
+      this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
+    }
+    this._renderAutoHudSteps(view.items);
+    // 終わったら少し見せてから、自動で引っ込める（同じ結果では二度と出さない）。
+    if (finishedKey && !this._autoHudHideTimer && typeof setTimeout === 'function') {
+      this._autoHudHideTimer = setTimeout(() => {
+        this._autoHudHideTimer = null;
+        this._autoHudHiddenKey = finishedKey;
+        if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
+      }, model.done ? 5000 : 3500);
+      this._autoHudHideTimer?.unref?.();
     }
     return model;
   }
@@ -3204,7 +3367,7 @@ export class App {
       if (restored && restoredOpen) toast(pick('前回の解析結果を復元しました', 'Restored the previous analysis results'));
       return restored;
     }).catch(() => false);
-    if (info.warnings && info.warnings.length) toast(info.warnings[0]);
+    if (info.warnings && info.warnings.length) toast(friendlyWarning(info.warnings[0]));
     const slice=this.currentSlice();
     if (slice && slice.info && slice.info.encrypted) alertDialog(t('err.encryptedTitle'),t('err.encryptedText'));
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
@@ -3960,6 +4123,31 @@ function friendly(message) {
     return t('err.unknown');
   }
   return m || t('err.unknown');
+}
+
+/** バナー用の短い言い換え。知っている形だけ訳し、知らないものは原文のまま出す。 */
+function plainWarningText(message) {
+  const m = String(message || '');
+  const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
+  if (sig) return pick(`コード署名は一部だけ読めました（${sig[1]}）・署名の正しさは未確認`, m);
+  if (/^chained-fixups: chained import table is incomplete/.test(m)) {
+    return pick('外部関数の結び付け表が一部欠けています（chained-fixups）', m);
+  }
+  return m;
+}
+
+/** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。 */
+function friendlyWarning(message) {
+  const m = String(message || '');
+  const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
+  if (sig) {
+    return pick(
+      `コード署名の構造が一部しか読めません（${sig[1]}）。署名が正しいかは確認していません。解析は続けられます。`,
+      `The code signature is only partly readable (${sig[1]}). Its validity was not checked. Analysis continues.`,
+    );
+  }
+  if (!m) return m;
+  return pick(`ファイルの一部に注意があります（解析は続けられます）: ${m}`, `Note about this file (analysis continues): ${m}`);
 }
 
 /* ── 起動 ───────────────────────────────────────────────────── */

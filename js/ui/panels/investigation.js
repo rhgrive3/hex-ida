@@ -225,20 +225,75 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
     || (answerField ? pick(`${fieldLabel(answerField)} のフィールド参照`, `Field access on ${fieldLabel(answerField)}`) : '');
   return { address, title: String(title), addrText, strongestReason, answerField };
 }
-function progressView(body, onCancel = null) {
+// 全体解析の段階。worker から届く phase 名を、利用者に見せる 6 つの段階へまとめる。
+const ANALYSIS_STEPS = Object.freeze([
+  { id:'strings', phases:['strings'], ja:'文字列', en:'Text' },
+  { id:'program', phases:['program'], ja:'呼び出し', en:'Calls' },
+  { id:'shapes', phases:['shapes', 'features', 'map'], ja:'値', en:'Values' },
+  { id:'goals', phases:['goals'], ja:'目的', en:'Goals' },
+  { id:'pinpoint', phases:['pinpoint'], ja:'候補', en:'Candidates' },
+  { id:'deep', phases:['notable', 'deep'], ja:'詳しく', en:'Details' },
+]);
+export function analysisStepIndex(phase) {
+  if (phase === 'done') return ANALYSIS_STEPS.length;
+  return ANALYSIS_STEPS.findIndex((step) => step.phases.includes(phase));
+}
+
+export function progressView(body, onCancel = null, { note = '' } = {}) {
   const wrap = el('div', 'analysis-progress');
   const head = el('div', 'inv-row');
+  const spinner = el('span', 'analysis-progress-spinner');
+  spinner.setAttribute('aria-hidden', 'true');
   const label = el('div', 'hint', pick('解析の準備をしています…', 'Preparing analysis…'));
-  head.append(label);
+  head.append(spinner, label);
+  label.setAttribute('role', 'status');
+  label.setAttribute('aria-live', 'polite');
+  const pct = el('span', 'progress-pct', '');
+  pct.setAttribute('aria-hidden', 'true');
+  head.append(pct);
   if (typeof onCancel === 'function') {
     const cancelBtn = el('button', 'btn sm', pick('キャンセル', 'Cancel'));
     cancelBtn.type = 'button';
     cancelBtn.addEventListener('click', () => onCancel());
     head.append(cancelBtn);
   }
-  const bar = el('div', 'progress');
+  // 割合が届くまでは流れる帯を出し、止まって見えないようにする。
+  // 帯は「全体」の進み具合。段階が変わっても 0% に戻らない。
+  const bar = el('div', 'progress is-indeterminate');
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-valuemin', '0');
+  bar.setAttribute('aria-valuemax', '100');
+  bar.setAttribute('aria-label', label.textContent);
   const fill = el('i');
-  bar.append(fill); wrap.append(head, bar); body.append(wrap);
+  bar.append(fill);
+  const steps = el('ol', 'analysis-steps');
+  steps.setAttribute('aria-hidden', 'true');
+  const stepEls = ANALYSIS_STEPS.map((step) => {
+    const li = el('li', 'analysis-step', pick(step.ja, step.en));
+    li.dataset.status = 'todo';
+    steps.append(li);
+    return li;
+  });
+  const foot = el('div', 'analysis-progress-foot');
+  const elapsed = el('span', 'analysis-progress-elapsed', '');
+  foot.append(el('span', 'analysis-progress-note', note || pick(
+    '大きなアプリでは数十秒かかります。閉じると止まります。',
+    'Large apps take tens of seconds. Closing this stops the analysis.',
+  )), elapsed);
+  wrap.append(head, bar, steps, foot); body.append(wrap);
+
+  const startedAt = Date.now();
+  let best = 0;
+  let bestIndex = -1;
+  const tick = () => {
+    // シートを閉じて表示が消えたら、時計も止める。
+    if (wrap.isConnected === false && Date.now() - startedAt > 1500) { clearInterval(timer); return; }
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    elapsed.textContent = sec >= 1 ? pick(`${sec} 秒経過`, `${sec}s elapsed`) : '';
+  };
+  const timer = setInterval(tick, 1000);
+  timer?.unref?.();
+
   return {
     update(value = {}) {
       const phase = String(value.phase || 'analysis');
@@ -246,14 +301,38 @@ function progressView(body, onCancel = null) {
         strings:pick('アプリ内の言葉を集めています…', 'Collecting text…'),
         program:pick('呼び出しと参照を索引しています…', 'Indexing calls and references…'),
         shapes:pick('値のふるまいを調べています…', 'Analysing value behaviour…'),
+        features:pick('値のふるまいを調べています…', 'Analysing value behaviour…'),
+        map:pick('値の読み書きをまとめています…', 'Mapping value reads and writes…'),
         pinpoint:pick('候補を命令まで確認しています…', 'Verifying candidates…'),
         goals:pick('目的ごとに候補を比較しています…', 'Comparing candidates…'),
+        notable:pick('目立つ処理をまとめています…', 'Collecting notable routines…'),
         deep:pick('有力な関数を詳しく読んでいます…', 'Reading strong candidates…'),
+        done:pick('結果をまとめています…', 'Summarising results…'),
       };
-      label.textContent = names[phase] || pick('解析しています…', 'Analysing…');
-      if (Number(value.all) > 0) fill.style.width = `${Math.min(100, Math.round(Number(value.done || 0) / Number(value.all) * 100))}%`;
+      const nextLabel = names[phase] || pick('解析しています…', 'Analysing…');
+      const index = analysisStepIndex(phase);
+      if (index >= 0 && index >= bestIndex) {
+        bestIndex = index;
+        label.textContent = nextLabel;
+        bar.setAttribute('aria-label', nextLabel);
+        stepEls.forEach((li, i) => { li.dataset.status = i < index ? 'done' : (i === index ? 'current' : 'todo'); });
+      } else if (bestIndex < 0) {
+        label.textContent = nextLabel;
+        bar.setAttribute('aria-label', nextLabel);
+      }
+      let frac = 0;
+      if (Number(value.all) > 0) frac = Math.max(0, Math.min(1, Number(value.done || 0) / Number(value.all)));
+      if (index >= 0 && Number.isFinite(frac)) {
+        const overall = Math.round(((Math.min(index, ANALYSIS_STEPS.length) + (index < ANALYSIS_STEPS.length ? frac : 0)) / ANALYSIS_STEPS.length) * 100);
+        // 段階の順番が前後しても、帯は後ろに戻さない。
+        best = Math.max(best, Math.min(100, overall));
+        bar.classList.remove('is-indeterminate');
+        fill.style.width = `${best}%`;
+        bar.setAttribute('aria-valuenow', String(best));
+        pct.textContent = `${best}%`;
+      }
     },
-    done() { wrap.remove(); },
+    done() { clearInterval(timer); wrap.remove(); },
   };
 }
 function isAutoDiscoveryComplete(app) {
@@ -451,7 +530,12 @@ export function showOverview(app) {
   const isCurrentBinary = () => app?.backend?.gen === initialGen && app?.store?.get?.('fileInfo') === initialFile;
   const controller = new AbortController();
   const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), { onClose:() => controller.abort('overview-sheet-closed') });
-  const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); });
+  const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); }, {
+    note:pick(
+      '終わると、目的ごとの結果とクラスツリーが見られます。大きなアプリでは数十秒かかります。閉じると止まります。',
+      'When it finishes you get goal results and the class tree. Large apps take tens of seconds. Closing this stops it.',
+    ),
+  });
   const host = el('div'); sheet.body.append(host);
 
   investigationServiceFor(app).overview({

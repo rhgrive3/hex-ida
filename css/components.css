@@ -210,17 +210,49 @@
 }
 .product-ui-ready .ui-state-title { font-size: var(--ui-font-lg); }
 .product-ui-ready .ui-state-text { max-width: 58ch; }
-.product-ui-ready .ui-loading-state { flex-direction: row; min-height: 100px; }
+/* 解析中の表示。「空っぽ」の点線枠と見分けがつくよう、実線の落ち着いた枠にする。
+   下端の細い帯が流れ続けるので、時間がかかっても止まって見えない。 */
+.product-ui-ready .ui-loading-state {
+  position: relative;
+  overflow: hidden;
+  flex-direction: row;
+  flex-wrap: wrap;
+  min-height: 120px;
+  gap: var(--ui-space-3);
+  border: 1px solid var(--ui-border);
+  background: linear-gradient(180deg, var(--ui-surface), var(--ui-surface-2));
+  color: var(--ui-text-muted);
+  font-size: var(--ui-font-sm);
+  font-variant-numeric: tabular-nums;
+  animation: ui-loading-in .2s ease-out .1s both;
+}
+.product-ui-ready .ui-loading-state > span:not(.ui-spinner) { font-weight: 600; color: var(--ui-text); }
+.product-ui-ready .ui-loading-state::after {
+  content: "";
+  position: absolute;
+  left: 0; bottom: 0;
+  width: 36%; height: 3px;
+  border-radius: 999px;
+  background: var(--ui-accent);
+  opacity: .75;
+  animation: ui-loading-bar 1.4s cubic-bezier(.45,.05,.55,.95) infinite;
+}
+.product-ui-ready .ui-loading-state .ui-secondary-action { min-height: 36px; }
 .product-ui-ready .ui-spinner {
-  width: 20px; height: 20px;
-  border: 2px solid var(--ui-border);
+  flex: 0 0 auto;
+  width: 22px; height: 22px;
+  border: 2.5px solid var(--ui-surface-3);
   border-top-color: var(--ui-accent);
   border-radius: 50%;
   animation: ui-spin .8s linear infinite;
 }
 @keyframes ui-spin { to { transform: rotate(1turn); } }
+@keyframes ui-loading-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ui-loading-bar { 0% { transform: translateX(-110%); } 100% { transform: translateX(290%); } }
 @media (prefers-reduced-motion: reduce) {
   .product-ui-ready .ui-spinner { animation: none; }
+  .product-ui-ready .ui-loading-state { animation: none; }
+  .product-ui-ready .ui-loading-state::after { animation: none; width: 100%; opacity: .25; }
 }
 
 .product-ui-ready .ui-code-toolbar {
@@ -1391,8 +1423,16 @@
   justify-content: space-between;
   gap: var(--ui-space-2, 8px);
 }
+.analysis-progress .inv-row > .hint { flex: 1 1 auto; min-width: 0; }
+.analysis-progress .progress-pct {
+  flex: 0 0 auto;
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2));
+  font-variant-numeric: tabular-nums;
+}
 .analysis-progress .progress {
   width: 100%;
+  margin: 0;
   height: 6px;
   overflow: hidden;
   border-radius: 999px;
@@ -1404,6 +1444,61 @@
   border-radius: inherit;
   background: var(--ui-accent, var(--accent, #1d6954));
   transition: width 0.18s ease;
+}
+.analysis-progress .progress.is-indeterminate > i { width: 38%; transition: none; }
+.analysis-progress { gap: 10px; padding: 14px 16px; }
+.analysis-progress .inv-row > .hint {
+  font-size: var(--ui-font-sm, 0.875rem);
+  font-weight: 600;
+  color: var(--ui-text, var(--label));
+}
+.analysis-progress .progress-pct { font-size: var(--ui-font-sm, 0.875rem); font-weight: 700; color: var(--ui-accent-strong, var(--accent)); }
+.analysis-progress-spinner {
+  flex: 0 0 auto;
+  width: 18px; height: 18px;
+  border-radius: 50%;
+  border: 2.5px solid var(--ui-surface-3, var(--fill));
+  border-top-color: var(--ui-accent, var(--accent));
+  animation: spin .8s linear infinite;
+}
+/* 6 つの段階。済んだもの・今のもの・これからのものを点と文字で示す。 */
+.analysis-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2));
+}
+.analysis-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.analysis-step::before {
+  content: "";
+  box-sizing: border-box;
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--ui-border, var(--separator));
+}
+.analysis-step[data-status="done"]::before { border-color: var(--ui-accent, var(--accent)); background: var(--ui-accent, var(--accent)); }
+.analysis-step[data-status="current"] { color: var(--ui-text, var(--label)); font-weight: 700; }
+.analysis-step[data-status="current"]::before {
+  border-color: var(--ui-accent, var(--accent));
+  background: var(--ui-accent-soft, transparent);
+  animation: auto-hud-pulse 1.2s ease-in-out infinite;
+}
+.analysis-progress-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2));
+}
+.analysis-progress-elapsed { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) {
+  .analysis-progress-spinner { animation-duration: 2s; }
+  .analysis-step[data-status="current"]::before { animation: none; }
 }
 
 /* ── Beginner Workflow Panel (js/ui/beginner/beginner-workflow-panel.js) ── */
@@ -1557,4 +1652,29 @@
 .beginner-patch-risk .beginner-risk-failsafe {
   font-size: var(--ui-font-xs, 0.75rem);
   color: var(--ui-warning, #8a661d);
+}
+
+/* 疑似Cの下の注記に付く理由コード。本文と混ざらないよう小さく、控えめに出す。 */
+.product-ui-ready .ui-reason-code {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--ui-border);
+  border-radius: 999px;
+  background: var(--ui-surface-2);
+  color: var(--ui-text-muted);
+  font-size: var(--ui-font-xs);
+  line-height: 1.6;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
+/* 解析中カード：シートの端から少し離し、狭い画面でも「キャンセル」を同じ行に置く。 */
+.sheet .analysis-progress { margin: 12px 16px; }
+.analysis-progress .inv-row { flex-wrap: nowrap; }
+.analysis-progress .inv-row > .hint { flex: 1 1 0; min-width: 0; line-height: 1.35; }
+.analysis-progress .inv-row > .btn { flex: 0 0 auto; }
+@media (max-width: 599px) {
+  .sheet .analysis-progress { margin: 10px 12px; padding: 12px; }
+  .analysis-steps { gap: 6px 10px; }
+  .analysis-progress-foot { flex-direction: column; gap: 4px; }
 }

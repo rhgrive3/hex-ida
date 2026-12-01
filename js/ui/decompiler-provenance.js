@@ -456,6 +456,30 @@ export function createDecompilerProvenanceView(query, options = {}) {
   input.classList.add('ui-addr-lookup');
   const rows = [];
   let action = 0;
+  let renderSeq = 0;
+  let activeOrigIndices = null;
+  let ensureRenderedThrough = null;
+  const scrollRowIntoView = (row) => {
+    if (!row || typeof row.scrollIntoView !== 'function') return;
+    const doScroll = () => {
+      if (options.signal?.aborted || options.isCurrent?.() === false) return;
+      row.scrollIntoView({ block: 'center' });
+    };
+    if (row.isConnected === false) {
+      const schedule = typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame
+        : (fn) => setTimeout(fn, 0);
+      schedule(() => {
+        if (row.isConnected === false) {
+          setTimeout(doScroll, 0);
+        } else {
+          doScroll();
+        }
+      });
+      return;
+    }
+    doScroll();
+  };
   const label = value => {
     const addr = safeBigInt(value);
     return addr != null ? addrHex(addr) : String(value);
@@ -616,11 +640,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const serial = ++action;
     const outcome = await operation();
     if (serial !== action) return;
+    if (outcome.state === 'ready' && outcome.entities.length) {
+      ensureRenderedThrough?.(outcome.entities.map((e) => e.lineIndex));
+    }
     show(outcome);
     if (outcome.state === 'ready' && outcome.entities.length) {
       const targetEntity = outcome.entities.find((e) => rows[e.lineIndex]);
       const row = targetEntity ? rows[targetEntity.lineIndex] : null;
-      row?.scrollIntoView?.({ block:'nearest' });
+      scrollRowIntoView(row);
       row?.focus?.({ preventScroll:true });
     }
   };
@@ -639,6 +666,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const sourceMap = !navigation.available && Array.isArray(sourceLines) && sourceLines.some((_line, i) => sourceAddrsOf(i).length > 0);
   const selectSource = (idx) => {
     action++;
+    ensureRenderedThrough?.([idx]);
     details.replaceChildren();
     history.replaceChildren();
     setToolbarAddresses([], null);
@@ -660,13 +688,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
       } }));
     }
-    rows[idx]?.scrollIntoView?.({ block:'nearest' });
+    scrollRowIntoView(rows[idx]);
   };
   const sourceLineFor = (address) => {
     let visibleExact = -1, visibleNearest = -1, visibleNearestAddr = null;
     let hiddenExact = -1, hiddenNearest = -1, hiddenNearestAddr = null;
     for (let i = 0; sourceLines && i < sourceLines.length; i++) {
-      const visible = Boolean(rows[i]);
+      const visible = activeOrigIndices ? activeOrigIndices.has(i) : Boolean(rows[i]);
       for (const value of sourceAddrsOf(i)) {
         if (value === address) {
           if (visible) { visibleExact = i; break; }
@@ -684,8 +712,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (visibleExact >= 0) break;
     }
     if (visibleExact >= 0) return visibleExact;
-    if (visibleNearest >= 0) return visibleNearest;
-    return hiddenExact >= 0 ? hiddenExact : hiddenNearest;
+    if (hiddenExact >= 0) return hiddenExact;
+    if (visibleNearest >= 0 && hiddenNearest >= 0) {
+      return visibleNearestAddr >= hiddenNearestAddr ? visibleNearest : hiddenNearest;
+    }
+    return visibleNearest >= 0 ? visibleNearest : hiddenNearest;
   };
   const find = uiButton(text('行へ', 'Go to line'), { cls:'ui-secondary-action ui-addr-lookup-go', ariaLabel:text('命令アドレスの行へ移動', 'Go to the line for this instruction address'), onClick:() => {
     const address = parseAddress(input.value);
@@ -873,7 +904,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rows.length = 0;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       const activePrelude = preludeLength(activeLines);
-      const renderEpoch = action;
+      const renderEpoch = ++renderSeq;
+      activeOrigIndices = new Set();
+      const origToActivePos = new Map();
+      for (let i = 0; i < activeLines.length; i++) {
+        const oi = Number.isInteger(activeLines[i]?._origIdx) ? activeLines[i]._origIdx : i;
+        if (oi >= 0) {
+          activeOrigIndices.add(oi);
+          if (!origToActivePos.has(oi)) origToActivePos.set(oi, i);
+        }
+      }
       let commentInserted = false;
       const INITIAL_SYNC_LINES = 160;
       const CHUNK_LINES = 240;
@@ -956,12 +996,24 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
         if (frag) code.append(frag);
       };
-      const firstEnd = Math.min(activeLines.length, INITIAL_SYNC_LINES);
-      renderChunk(0, firstEnd);
-      if (firstEnd < activeLines.length) {
-        let nextIdx = firstEnd;
+      let nextIdx = Math.min(activeLines.length, INITIAL_SYNC_LINES);
+      renderChunk(0, nextIdx);
+      ensureRenderedThrough = (origIndices) => {
+        if (renderEpoch !== renderSeq || !Array.isArray(origIndices) || nextIdx >= activeLines.length) return;
+        let maxPos = -1;
+        for (const oi of origIndices) {
+          const pos = origToActivePos.get(oi);
+          if (pos != null && pos > maxPos) maxPos = pos;
+        }
+        if (maxPos >= nextIdx) {
+          const targetEnd = Math.min(activeLines.length, maxPos + 1);
+          renderChunk(nextIdx, targetEnd);
+          nextIdx = targetEnd;
+        }
+      };
+      if (nextIdx < activeLines.length) {
         const pump = () => {
-          if (action !== renderEpoch || options.signal?.aborted) return;
+          if (renderEpoch !== renderSeq || options.signal?.aborted) return;
           const batchEnd = Math.min(activeLines.length, nextIdx + CHUNK_LINES);
           renderChunk(nextIdx, batchEnd);
           nextIdx = batchEnd;
@@ -996,10 +1048,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const content = typeof value === 'string' ? value : value?.code;
     code.textContent = typeof content === 'string' ? content : decompiledText(content);
   }
-  status.textContent = navigation.available
+  const statusMessage = navigation.available
     ? text('行を選ぶと元の命令を表示します。命令アドレスから逆引きもできます。', 'Select a line to inspect its instructions, or look up an instruction address.')
     : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.')
     : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
+  status.textContent = statusMessage;
   if (!navigation.available && navigation.reason) {
     status.setAttribute('data-reason', navigation.reason);
     status.title = navigation.reason;
