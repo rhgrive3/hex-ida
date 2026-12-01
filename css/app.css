@@ -566,22 +566,62 @@ button { font: inherit; color: inherit; }
 .loading {
   position: absolute; left: 50%; top: 50%;
   transform: translate(-50%,-50%);
-  display: flex; align-items: center; gap: 10px;
-  padding: 12px 18px;
-  background: var(--surface);
-  border: 0.5px solid var(--separator);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
-  font-size: 14px;
+  z-index: var(--ui-z-toast, 100);
+  display: flex; align-items: center; justify-content: center;
+  pointer-events: none;
 }
 .loading[hidden] { display: none; }
+/* 読み込み中のカード。文字は必ずカードの上に置き、背景の色に左右されないようにする。 */
+.loading-card {
+  display: flex; align-items: center; gap: 14px;
+  min-width: min(300px, calc(100vw - 32px));
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 16px 20px;
+  background: var(--ui-surface, var(--surface));
+  color: var(--ui-text, var(--label));
+  border: 1px solid var(--ui-border, var(--separator));
+  border-radius: var(--ui-radius-lg, 18px);
+  box-shadow: 0 18px 48px rgb(10 26 20 / 0.22), 0 2px 6px rgb(10 26 20 / 0.08);
+  pointer-events: auto;
+  /* 一瞬で終わる読み込みでチラつかないよう、少し待ってから出す。 */
+  animation: loading-in .22s ease-out .12s both;
+}
+.loading-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.loading-title {
+  font-size: 15px; font-weight: 600; line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.loading-meta {
+  font-size: 12px; line-height: 1.4;
+  color: var(--ui-text-muted, var(--label-2));
+  font-variant-numeric: tabular-nums;
+}
+.loading-meta:empty { display: none; }
+.loading-track {
+  position: relative; height: 4px; margin-top: 2px;
+  overflow: hidden; border-radius: 999px;
+  background: var(--ui-surface-3, var(--fill));
+}
+.loading-track > i {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 38%;
+  border-radius: inherit;
+  background: var(--ui-accent, var(--accent));
+  animation: indeterminate 1.3s cubic-bezier(.45,.05,.55,.95) infinite;
+}
 .spinner {
-  width: 16px; height: 16px; border-radius: 50%;
-  border: 2px solid var(--label-3); border-top-color: var(--accent);
+  flex: 0 0 auto;
+  width: 22px; height: 22px; border-radius: 50%;
+  border: 2.5px solid var(--ui-surface-3, var(--label-3)); border-top-color: var(--ui-accent, var(--accent));
   animation: spin .8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
+@keyframes loading-in { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(270%); } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation-duration: 2s; }
+  .loading-card { animation: none; }
+  .loading-track > i { animation: none; width: 100%; opacity: .45; }
+}
 
 /* ── Selection bar ─────────────────────────────────────────── */
 
@@ -740,8 +780,38 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 }
 .chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 
-.progress { height: 2px; background: var(--fill); overflow: hidden; }
-.progress > i { display: block; height: 100%; width: 0; background: var(--accent); }
+.progress {
+  position: relative;
+  height: 4px; margin: 4px 0 2px;
+  background: var(--ui-surface-3, var(--fill));
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress > i {
+  display: block; height: 100%; width: 0;
+  border-radius: inherit;
+  background: var(--ui-accent, var(--accent));
+  transition: width .2s ease;
+}
+/* まだ割合が分からない間は、流れる帯で「動いている」ことだけを示す。 */
+.progress.is-indeterminate > i {
+  position: absolute; top: 0; bottom: 0; left: 0;
+  width: 38%;
+  transition: none;
+  animation: indeterminate 1.3s cubic-bezier(.45,.05,.55,.95) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress.is-indeterminate > i { animation: none; width: 100%; opacity: .4; }
+}
+.progress-meta {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+}
+.progress-meta .progress-pct {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--ui-text-muted, var(--label-2));
+  font-variant-numeric: tabular-nums;
+}
 
 .menu {
   position: fixed; z-index: var(--z-menu);
@@ -1784,13 +1854,20 @@ body.is-file-loading .loading,
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  background: rgba(0, 0, 0, 0.35);
-  color: #fff;
+  padding: 16px;
+  background: rgb(8 14 12 / 0.38);
+  -webkit-backdrop-filter: blur(3px) saturate(.9);
+  backdrop-filter: blur(3px) saturate(.9);
   border: none;
   border-radius: 0;
   box-shadow: none;
   pointer-events: all;
+  animation: loading-scrim .18s ease-out both;
+}
+@keyframes loading-scrim { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  body.is-file-loading .loading,
+  .is-file-loading .loading { animation: none; }
 }
 body.is-file-loading .loading[hidden],
 .is-file-loading .loading[hidden] {
@@ -1916,4 +1993,193 @@ body.is-file-loading #overlays {
 .st-auto[hidden],
 .st-auto-cancel[hidden] {
   display: none;
+}
+
+/* ── 自動解析の進み具合（左下に浮かぶカード） ─────────────────
+   どの画面にいても見える位置に置く。下のタブバーと AI ボタンは避ける。 */
+.auto-hud {
+  --auto-hud-bottom: 16px;
+  position: fixed;
+  left: calc(12px + var(--ui-safe-left, 0px));
+  bottom: calc(var(--auto-hud-bottom) + var(--ui-safe-bottom, 0px));
+  /* シートの暗い背景（--z-backdrop）より下、本文より上。 */
+  z-index: calc(var(--z-backdrop, 50) - 5);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+  min-width: 240px;
+  max-width: min(380px, calc(100vw - 96px));
+  margin: 0;
+  padding: 10px 12px 10px 14px;
+  background: var(--ui-surface, var(--surface));
+  color: var(--ui-text, var(--label));
+  border: 1px solid var(--ui-border, var(--separator));
+  border-radius: var(--ui-radius-md, 12px);
+  box-shadow: 0 10px 30px rgb(10 26 20 / 0.16), 0 1px 3px rgb(10 26 20 / 0.08);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  animation: auto-hud-in .22s ease-out both;
+}
+.auto-hud[hidden] { display: none; }
+@keyframes auto-hud-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+.auto-hud-icon {
+  position: relative;
+  flex: 0 0 auto;
+  width: 20px; height: 20px;
+  border-radius: 50%;
+}
+.auto-hud[data-state="running"] .auto-hud-icon {
+  border: 2.5px solid var(--ui-surface-3, var(--fill));
+  border-top-color: var(--ui-accent, var(--accent));
+  animation: spin .8s linear infinite;
+}
+.auto-hud[data-state="done"] .auto-hud-icon {
+  background: var(--ui-confirmed, var(--accent));
+}
+.auto-hud[data-state="done"] .auto-hud-icon::after {
+  content: "";
+  position: absolute; left: 7px; top: 3.5px;
+  width: 4px; height: 9px;
+  border: solid var(--ui-surface, #fff);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.auto-hud[data-state="cancelled"] .auto-hud-icon {
+  border: 2px solid var(--ui-unverified, var(--label-2));
+}
+.auto-hud[data-state="cancelled"] .auto-hud-icon::after {
+  content: "";
+  position: absolute; inset: 5px;
+  border-radius: 1.5px;
+  background: var(--ui-unverified, var(--label-2));
+}
+
+.auto-hud-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.auto-hud-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  color: var(--ui-accent-strong, var(--accent));
+}
+.auto-hud .st-auto-text {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.auto-hud-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+  color: var(--ui-text-muted, var(--label-2));
+}
+.auto-hud-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.auto-hud-step::before {
+  content: "";
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--ui-border, var(--separator));
+  box-sizing: border-box;
+}
+.auto-hud-step[data-status="running"] { color: var(--ui-text, var(--label)); font-weight: 600; }
+.auto-hud-step[data-status="running"]::before {
+  border-color: var(--ui-accent, var(--accent));
+  background: var(--ui-accent-soft, transparent);
+  animation: auto-hud-pulse 1.2s ease-in-out infinite;
+}
+.auto-hud-step[data-status="done"]::before,
+.auto-hud-step[data-status="skipped"]::before {
+  border-color: var(--ui-accent, var(--accent));
+  background: var(--ui-accent, var(--accent));
+}
+.auto-hud-step[data-status="aborted"]::before,
+.auto-hud-step[data-status="error"]::before { border-style: dashed; }
+@keyframes auto-hud-pulse { 50% { transform: scale(1.35); } }
+
+.auto-hud-bar {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ui-surface-3, var(--fill));
+}
+.auto-hud-bar > i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: var(--ui-accent, var(--accent));
+  transition: width .35s ease;
+}
+.auto-hud[data-state="cancelled"] .auto-hud-bar > i { background: var(--ui-unverified, var(--label-2)); }
+
+.auto-hud .st-auto-cancel {
+  flex: 0 0 auto;
+  align-self: center;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--ui-border, var(--separator));
+  border-radius: 999px;
+  background: var(--ui-surface-2, transparent);
+  color: var(--ui-text, inherit);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.auto-hud .st-auto-cancel:hover { border-color: var(--ui-danger, currentColor); color: var(--ui-danger, inherit); }
+.auto-hud .st-auto-cancel:focus-visible { outline: 2px solid var(--ui-accent, var(--accent)); outline-offset: 2px; }
+
+/* 関数を探している間（割合がまだ無い）は、帯を流しておく。 */
+.auto-hud[data-stage="prepare"] .auto-hud-bar { position: relative; }
+.auto-hud[data-stage="prepare"] .auto-hud-bar > i {
+  position: absolute; top: 0; bottom: 0; left: 0;
+  width: 38%;
+  transition: none;
+  animation: indeterminate 1.3s cubic-bezier(.45,.05,.55,.95) infinite;
+}
+/* 下にタブバーがある幅では、その上に出す。 */
+@media (max-width: 899px) {
+  .auto-hud { --auto-hud-bottom: 76px; max-width: calc(100vw - 84px); gap: 10px; padding-right: 10px; }
+  .auto-hud-steps { flex-wrap: nowrap; gap: 8px; font-size: 10.5px; }
+  .auto-hud-step { white-space: nowrap; }
+}
+/* 横向きのスマホ：タブバーは右側に移るので、下は詰めてよい。 */
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
+  .auto-hud { --auto-hud-bottom: 10px; max-width: min(340px, calc(100vw - 160px)); }
+}
+/* 入力中（キーボードが出ている）とファイル読み込み中は隠す。 */
+body:has(.ui-keyboard-open) .auto-hud,
+body.is-file-loading .auto-hud { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .auto-hud { animation: none; }
+  .auto-hud[data-state="running"] .auto-hud-icon { animation-duration: 2s; }
+  .auto-hud-step[data-status="running"]::before { animation: none; }
+  .auto-hud-bar > i { transition: none; }
+  .auto-hud[data-stage="prepare"] .auto-hud-bar > i { animation: none; width: 100%; opacity: .4; }
+}
+@media print { .auto-hud { display: none; } }
+/* 自動解析のカードが出ている間は、通知（トースト）をその上に出して重ならないようにする。 */
+body:has(.auto-hud:not([hidden])) .toast { bottom: calc(110px + env(safe-area-inset-bottom)); }
+@media (max-width: 899px) {
+  body:has(.auto-hud:not([hidden])) .toast { bottom: calc(170px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
+  body:has(.auto-hud:not([hidden])) .toast { bottom: calc(100px + env(safe-area-inset-bottom)); }
 }
