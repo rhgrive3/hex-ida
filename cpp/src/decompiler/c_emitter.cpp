@@ -585,6 +585,53 @@ struct EmitterCtx {
     return side_vid;
   }
 
+  // In readable mode, strip matching redundant casts from BOTH sides of a comparison
+  // when both underlying operands have the same width/signedness and no truncation occurs.
+  void strip_readable_cmp_pair_casts(uint32_t* lhs_vid, uint32_t* rhs_vid, uint8_t cmp_subop) const {
+    if (!readable || !lhs_vid || !rhs_vid) return;
+    const uint32_t lv = *lhs_vid;
+    const uint32_t rv = *rhs_vid;
+    if (lv == CEMIT_IR_NO_VAL || rv == CEMIT_IR_NO_VAL || lv >= max_val_id || rv >= max_val_id) return;
+    const int32_t lidx = def_inst[lv];
+    const int32_t ridx = def_inst[rv];
+    if (lidx < 0 || ridx < 0 || static_cast<uint32_t>(lidx) >= view.num_insts || static_cast<uint32_t>(ridx) >= view.num_insts) return;
+    auto extract_cast = [](const CEmitInst& ci, uint8_t* out_w, bool* out_s, uint32_t* out_src) -> bool {
+      if (ci.op == CEMIT_IR_CAST) {
+        *out_w = normalize_width(ci.width);
+        *out_s = (ci.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+        *out_src = ci.src0;
+        return true;
+      }
+      if (ci.op == CEMIT_IR_UNOP && (ci.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT) {
+        *out_w = normalize_width(ci.width);
+        *out_s = false;
+        *out_src = ci.src0;
+        return true;
+      }
+      return false;
+    };
+    uint8_t lcw = 0u, rcw = 0u;
+    bool lcs = false, rcs = false;
+    uint32_t lsrc = CEMIT_IR_NO_VAL, rsrc = CEMIT_IR_NO_VAL;
+    if (!extract_cast(view.insts[lidx], &lcw, &lcs, &lsrc) ||
+        !extract_cast(view.insts[ridx], &rcw, &rcs, &rsrc)) return;
+    if (lcw != rcw || lcs != rcs) return;
+    uint8_t lsw = 0u, rsw = 0u;
+    bool lss = false, rss = false;
+    if (!get_value_type(lsrc, &lsw, &lss) || !get_value_type(rsrc, &rsw, &rss)) return;
+    if (lsw != rsw || lss != rss || lsw > lcw) return;
+    const bool is_eq = (cmp_subop == CEMIT_CMP_EQ || cmp_subop == CEMIT_CMP_NE);
+    if (is_eq) {
+      if (lsw == lcw || !lss) {
+        *lhs_vid = lsrc;
+        *rhs_vid = rsrc;
+      }
+    } else if (lss == lcs) {
+      *lhs_vid = lsrc;
+      *rhs_vid = rsrc;
+    }
+  }
+
   // Iterative expression emission (zero recursion).
   void emit_expr(uint32_t val_id,
                  uint8_t min_prec = 0u,
@@ -699,8 +746,9 @@ struct EmitterCtx {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
-        const uint32_t cmp_lhs = strip_readable_cmp_cast(inst.src0, inst.src1, subop);
-        const uint32_t cmp_rhs = strip_readable_cmp_cast(inst.src1, cmp_lhs, subop);
+        uint32_t cmp_lhs = strip_readable_cmp_cast(inst.src0, inst.src1, subop);
+        uint32_t cmp_rhs = strip_readable_cmp_cast(inst.src1, cmp_lhs, subop);
+        strip_readable_cmp_pair_casts(&cmp_lhs, &cmp_rhs, subop);
         ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = my_prec + 1u; rhs.is_signed = cmp_signed ? 1u : 0u; rhs.width = cmp_w; rhs.val_id = cmp_rhs;
         ExprTok op{}; op.kind = ExprTok::TOK_STR; op.str = cmp_symbol(subop);
         ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL; lhs.parent_prec = js_parity ? static_cast<uint8_t>(my_prec + 1u) : my_prec; lhs.is_signed = cmp_signed ? 1u : 0u; lhs.width = cmp_w; lhs.val_id = cmp_lhs;
@@ -779,7 +827,9 @@ struct EmitterCtx {
           const uint8_t w = normalize_width(inst.width);
           uint8_t src_w = 0u;
           bool src_s = false;
-          if (get_value_type(inst.src0, &src_w, &src_s) && src_w == w && !src_s) {
+          uint64_t cimm = 0u;
+          if ((get_value_type(inst.src0, &src_w, &src_s) && src_w == w && !src_s) ||
+              ((w == 32u || w == 64u) && is_const_imm(inst.src0, &cimm) && cimm < 0x80000000ULL)) {
             ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = tok.parent_prec; inner.invert = tok.invert; inner.val_id = inst.src0;
             if (!expr_stack.push_back(inner)) out.oom = true;
             continue;
@@ -879,6 +929,16 @@ struct EmitterCtx {
                 }
                 continue;
               }
+            } else if (!is_s && (w == 32u || w == 64u) && cimm < 0x80000000ULL) {
+              ExprTok imm_tok{}; imm_tok.kind = ExprTok::TOK_IMM; imm_tok.width = w; imm_tok.is_signed = 0u; imm_tok.imm = cimm;
+              if (tok.invert) {
+                ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
+                ExprTok lp{}; lp.kind = ExprTok::TOK_STR; lp.str = "!(";
+                if (!expr_stack.push_back(rp) || !expr_stack.push_back(imm_tok) || !expr_stack.push_back(lp)) { out.oom = true; break; }
+              } else {
+                if (!expr_stack.push_back(imm_tok)) { out.oom = true; break; }
+              }
+              continue;
             }
           }
         }
@@ -893,6 +953,32 @@ struct EmitterCtx {
         ExprTok lp_cast{}; lp_cast.kind = ExprTok::TOK_LPAREN;
         if (!expr_stack.push_back(inner) || !expr_stack.push_back(rp_cast) ||
             !expr_stack.push_back(tname) || !expr_stack.push_back(lp_cast)) {
+          out.oom = true;
+          break;
+        }
+        if (tok.invert) {
+          ExprTok lp{}; lp.kind = ExprTok::TOK_STR; lp.str = "!(";
+          if (!expr_stack.push_back(lp)) { out.oom = true; break; }
+        }
+        continue;
+      }
+
+      if (inst.op == CEMIT_IR_LOAD) {
+        const uint8_t w = normalize_width(inst.width);
+        const bool is_s = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+        note_type(w, is_s);
+        if (tok.invert) {
+          ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
+          if (!expr_stack.push_back(rp)) { out.oom = true; break; }
+        }
+        ExprTok rp_addr{}; rp_addr.kind = ExprTok::TOK_RPAREN;
+        ExprTok addr{}; addr.kind = ExprTok::TOK_VAL; addr.parent_prec = 0u; addr.val_id = inst.src0;
+        ExprTok mid{}; mid.kind = ExprTok::TOK_STR; mid.str = "*)(";
+        ExprTok tname{}; tname.kind = ExprTok::TOK_STR; tname.str = type_name_for(w, is_s);
+        ExprTok star{}; star.kind = ExprTok::TOK_STR; star.str = "*(";
+        if (!expr_stack.push_back(rp_addr) || !expr_stack.push_back(addr) ||
+            !expr_stack.push_back(mid) || !expr_stack.push_back(tname) ||
+            !expr_stack.push_back(star)) {
           out.oom = true;
           break;
         }
@@ -1094,6 +1180,40 @@ struct EmitterCtx {
             out.put_str(";\n");
             continue;
           }
+          const bool comm_self = (subop == CEMIT_BIN_MUL || subop == CEMIT_BIN_AND ||
+                                  subop == CEMIT_BIN_OR || subop == CEMIT_BIN_XOR) &&
+                                 (inst.src0 == inst.dst || inst.src1 == inst.dst);
+          const bool shift_self = (subop == CEMIT_BIN_SHL || subop == CEMIT_BIN_SHR) &&
+                                  inst.src0 == inst.dst;
+          if (comm_self || shift_self) {
+            const uint32_t other = (inst.src0 == inst.dst) ? inst.src1 : inst.src0;
+            uint64_t sh_imm = 0u;
+            if (readable && subop == CEMIT_BIN_SHL && is_const_imm(other, &sh_imm) &&
+                (sh_imm & (w == 32u ? 31u : 63u)) == 1u) {
+              out.put_char('v');
+              out.put_u64_dec(inst.dst);
+              out.put_str(" *= 2;\n");
+              continue;
+            }
+            const char* cop = nullptr;
+            switch (subop) {
+              case CEMIT_BIN_MUL: cop = " *= "; break;
+              case CEMIT_BIN_AND: cop = " &= "; break;
+              case CEMIT_BIN_OR:  cop = " |= "; break;
+              case CEMIT_BIN_XOR: cop = " ^= "; break;
+              case CEMIT_BIN_SHL: cop = " <<= "; break;
+              case CEMIT_BIN_SHR: cop = " >>= "; break;
+              default: break;
+            }
+            if (cop != nullptr) {
+              out.put_char('v');
+              out.put_u64_dec(inst.dst);
+              out.put_str(cop);
+              emit_expr(other, 0u, false, readable && is_s && subop == CEMIT_BIN_MUL, w);
+              out.put_str(";\n");
+              continue;
+            }
+          }
         }
         if (inst.dst < max_val_id && declared[inst.dst] == 0u) {
           note_type(w, is_s);
@@ -1153,8 +1273,9 @@ struct EmitterCtx {
         } else if (inst.op == CEMIT_IR_CMP) {
           const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
           const bool cmp_signed = readable && (is_signed_cmp_subop(subop) || is_s);
-          const uint32_t cmp_lhs = strip_readable_cmp_cast(inst.src0, inst.src1, subop);
-          const uint32_t cmp_rhs = strip_readable_cmp_cast(inst.src1, cmp_lhs, subop);
+          uint32_t cmp_lhs = strip_readable_cmp_cast(inst.src0, inst.src1, subop);
+          uint32_t cmp_rhs = strip_readable_cmp_cast(inst.src1, cmp_lhs, subop);
+          strip_readable_cmp_pair_casts(&cmp_lhs, &cmp_rhs, subop);
           emit_expr(cmp_lhs, 8u, false, cmp_signed, w);
           out.put_str(cmp_symbol(inst.flags));
           emit_expr(cmp_rhs, 9u, false, cmp_signed, w);
@@ -1169,7 +1290,9 @@ struct EmitterCtx {
           if (readable) {
             uint8_t src_w = 0u;
             bool src_s = false;
-            if (get_value_type(inst.src0, &src_w, &src_s) && src_w == w && src_s == is_s) {
+            uint64_t cimm = 0u;
+            if ((get_value_type(inst.src0, &src_w, &src_s) && src_w == w && src_s == is_s) ||
+                (!is_s && (w == 32u || w == 64u) && is_const_imm(inst.src0, &cimm) && cimm < 0x80000000ULL)) {
               elided = true;
             }
           }
@@ -1775,13 +1898,14 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
 
   int32_t* def_inst = arena->alloc<int32_t>(max_val);
   int32_t* def_block = arena->alloc<int32_t>(max_val);
+  uint32_t* def_count = hex::arena_alloc_zeroed<uint32_t>(*arena, max_val);
   uint32_t* use_count = hex::arena_alloc_zeroed<uint32_t>(*arena, max_val);
   uint8_t* inlined = hex::arena_alloc_zeroed<uint8_t>(*arena, max_val);
   uint8_t* declared = hex::arena_alloc_zeroed<uint8_t>(*arena, max_val);
   uint8_t* block_emitted = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
   uint8_t* block_needs_label = hex::arena_alloc_zeroed<uint8_t>(*arena, view->num_blocks);
 
-  if (!def_inst || !def_block || !use_count || !inlined || !declared ||
+  if (!def_inst || !def_block || !def_count || !use_count || !inlined || !declared ||
       !block_emitted || !block_needs_label) {
     return HEX_ERR_OOM;
   }
@@ -1791,16 +1915,19 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     def_block[v] = -1;
   }
 
-  // Record definitions and use counts.
+  // Record definitions, definition counts, and use counts.
   for (uint32_t bb = 0; bb < view->num_blocks; ++bb) {
     const InstRange r = get_block_inst_range(*view, bb);
     if (!r.valid) continue;
     for (uint32_t i = r.start; i < r.end; ++i) {
       const CEmitInst& inst = view->insts[i];
       if (is_dead_inst(inst)) continue;
-      if (inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val && def_inst[inst.dst] < 0) {
-        def_inst[inst.dst] = static_cast<int32_t>(i);
-        def_block[inst.dst] = static_cast<int32_t>(bb);
+      if (inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val) {
+        ++def_count[inst.dst];
+        if (def_inst[inst.dst] < 0) {
+          def_inst[inst.dst] = static_cast<int32_t>(i);
+          def_block[inst.dst] = static_cast<int32_t>(bb);
+        }
       }
       if (inst.src0 != CEMIT_IR_NO_VAL && inst.src0 < max_val) ++use_count[inst.src0];
       if (inst.src1 != CEMIT_IR_NO_VAL && inst.src1 < max_val) ++use_count[inst.src1];
@@ -1808,7 +1935,10 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     }
   }
 
-  // Mark single-use pure expressions within the same block for folding (enables `return a1 + a2;`).
+  const bool readable_mode = (emit_flags & HEX_EMIT_FLAG_READABLE) != 0u;
+
+  // Mark single-def, single-use expressions within the same block for folding
+  // (enables `return a1 + a2;`, `return *(uint32*)(a1);`, and `v = expr;` without dead temporaries).
   for (uint32_t bb = 0; bb < view->num_blocks; ++bb) {
     const InstRange r = get_block_inst_range(*view, bb);
     if (!r.valid) continue;
@@ -1819,8 +1949,29 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
       for (uint32_t k = 0; k < 3u; ++k) {
         const uint32_t sv = srcs[k];
         if (sv == CEMIT_IR_NO_VAL || sv >= max_val) continue;
-        if (def_inst[sv] >= 0 && def_block[sv] == static_cast<int32_t>(bb) &&
-            use_count[sv] == 1u && is_pure_inlineable(view->insts[def_inst[sv]])) {
+        if (def_inst[sv] < 0 || def_count[sv] != 1u || use_count[sv] != 1u) continue;
+        const uint32_t def_idx = static_cast<uint32_t>(def_inst[sv]);
+        const CEmitInst& dinst = view->insts[def_idx];
+        if (def_block[sv] == static_cast<int32_t>(bb)) {
+          if (is_pure_inlineable(dinst)) {
+            inlined[sv] = 1u;
+          } else if (readable_mode && dinst.op == CEMIT_IR_LOAD && def_idx < i) {
+            // Safe to fold single-use LOAD into its consumer if no intervening STORE or CALL can alias.
+            bool mem_hazard = false;
+            for (uint32_t mid = def_idx + 1u; mid < i; ++mid) {
+              const CEmitInst& mins = view->insts[mid];
+              if (is_dead_inst(mins)) continue;
+              if (mins.op == CEMIT_IR_STORE || mins.op == CEMIT_IR_CALL) {
+                mem_hazard = true;
+                break;
+              }
+            }
+            if (!mem_hazard) inlined[sv] = 1u;
+          }
+        } else if (readable_mode && dinst.op == CEMIT_IR_COPY &&
+                   dinst.src0 != CEMIT_IR_NO_VAL && dinst.src0 < max_val &&
+                   def_count[dinst.src0] <= 1u) {
+          // Cross-block single-def single-use copy of an immutable value (`t = a1; ... use(t)`).
           inlined[sv] = 1u;
         }
       }

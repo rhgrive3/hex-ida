@@ -1033,9 +1033,71 @@ HexStatus optimize_ir(
         return work_vals.push_back(v);
       };
 
-      // Seed roots: all side-effecting instructions (STORE, LOAD, CALL, BR, CBR, RET, STATE_WRITE, UNKNOWN).
+      // Eliminate intra-block dead stores unconditionally overwritten before any observable read/call.
+      for (uint32_t b = 0; b < n; ++b) {
+        if (!fn.reachable_mask[b]) continue;
+        const uint32_t ib = fn.block_inst_off[b];
+        const uint32_t ie = fn.block_inst_off[b + 1u];
+        for (uint32_t idx = ib; idx < ie; ++idx) {
+          const uint32_t id = fn.block_inst_ids[idx];
+          const IrInst& ins = fn.insts[id];
+          if (ins.op == HEX_IR_OP_STATE_WRITE) {
+            const uint64_t slot = ins.imm64_or_sym;
+            bool overwritten = false;
+            for (uint32_t nxt = idx + 1u; nxt < ie; ++nxt) {
+              const uint32_t nid = fn.block_inst_ids[nxt];
+              const IrInst& nins = fn.insts[nid];
+              if (nins.op == HEX_IR_OP_NOP) continue;
+              if (nins.op == HEX_IR_OP_STATE_WRITE && nins.imm64_or_sym == slot) {
+                overwritten = true;
+                break;
+              }
+              if ((nins.op == HEX_IR_OP_STATE_READ && nins.imm64_or_sym == slot) ||
+                  nins.op == HEX_IR_OP_CALL || nins.op == HEX_IR_OP_UNKNOWN ||
+                  nins.op == HEX_IR_OP_BR || nins.op == HEX_IR_OP_CBR || nins.op == HEX_IR_OP_RET) {
+                break;
+              }
+            }
+            if (overwritten) {
+              rewrite_to_nop(fn, id);
+              ++iter_changes;
+              ++stats.dce_eliminations;
+            }
+          } else if (ins.op == HEX_IR_OP_STORE && fn.inst_ssa_arg0[id] != kNone) {
+            const uint32_t addr_val = fn.inst_ssa_arg0[id];
+            const uint16_t st_flags = ins.flags;
+            const uint64_t st_imm = ins.imm64_or_sym;
+            bool overwritten = false;
+            for (uint32_t nxt = idx + 1u; nxt < ie; ++nxt) {
+              const uint32_t nid = fn.block_inst_ids[nxt];
+              const IrInst& nins = fn.insts[nid];
+              if (nins.op == HEX_IR_OP_NOP) continue;
+              if (nins.op == HEX_IR_OP_STORE) {
+                if (fn.inst_ssa_arg0[nid] == addr_val && nins.flags == st_flags && nins.imm64_or_sym == st_imm) {
+                  overwritten = true;
+                }
+                break;
+              }
+              if (nins.op == HEX_IR_OP_LOAD || nins.op == HEX_IR_OP_CALL || nins.op == HEX_IR_OP_UNKNOWN ||
+                  nins.op == HEX_IR_OP_BR || nins.op == HEX_IR_OP_CBR || nins.op == HEX_IR_OP_RET) {
+                break;
+              }
+            }
+            if (overwritten) {
+              rewrite_to_nop(fn, id);
+              ++iter_changes;
+              ++stats.dce_eliminations;
+            }
+          }
+        }
+      }
+
+      // Seed roots: all side-effecting instructions in REACHABLE blocks only
+      // (unreachable blocks are swept cleanly by DCE).
       for (uint32_t i = 0; i < inst_count; ++i) {
         if (fn.insts[i].op == HEX_IR_OP_NOP) continue;
+        const uint32_t blk_id = fn.inst_block[i];
+        if (blk_id < n && !fn.reachable_mask[blk_id]) continue;
         if (!has_side_effects(fn.insts[i].op)) continue;
         live_inst[i] = 1u;
         if (!push_live_val(fn.inst_ssa_arg0[i])) return HEX_ERR_OOM;
