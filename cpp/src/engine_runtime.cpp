@@ -1,5 +1,7 @@
 #include "engine_runtime.hpp"
 #include "decompiler/user_context_apply.hpp"
+#include "decompiler/arm64_ptr_array_pass.hpp"
+#include "decompiler/arm64_readable_emitter.hpp"
 
 #if defined(HEX_HAS_DECOMP_PASSES)
 #include "decompiler/passes/arm64_simple_emit.hpp"
@@ -72,6 +74,31 @@ uint32_t g_last_linemap_count = 0u;
 static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
 static bool g_last_user_ctx_applied = false;
 static uint32_t g_readable_mode = 0u;
+
+static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
+  if (!g_last_text || g_last_text_len == 0u) return;
+  const bool readable = ((emit_flags & HEX_DECOMP_FLAG_READABLE) != 0u) || (g_readable_mode != 0u);
+  const uint32_t cap = g_last_text_len + 4096u;
+  char* dst1 = g_emit_arena.alloc<char>(cap);
+  if (dst1) {
+    uint32_t out1 = 0u;
+    if (hex::decompiler::rewrite_typed_pointers_c(g_last_text, g_last_text_len, dst1, cap, &out1, readable) && out1 > 0u) {
+      g_last_text = dst1;
+      g_last_text_len = out1;
+    }
+  }
+  if (readable) {
+    const uint32_t cap2 = g_last_text_len + 4096u;
+    char* dst2 = g_emit_arena.alloc<char>(cap2);
+    if (dst2) {
+      uint32_t out2 = 0u;
+      if (hex::decompiler::polish_readable_c(g_last_text, g_last_text_len, dst2, cap2, &out2) == HEX_OK && out2 > 0u) {
+        g_last_text = dst2;
+        g_last_text_len = out2;
+      }
+    }
+  }
+}
 
 static void maybe_apply_user_ctx_to_arm64_output() {
   g_last_user_ctx_applied = false;
@@ -154,6 +181,7 @@ HexStatus try_specialized_arm64_passes(
       g_last_linemap_count = lm_cnt;
       g_last_loss_flags = hex::decompiler::passes::get_general_loss_flags();
       maybe_apply_user_ctx_to_arm64_output();
+      maybe_apply_wasm_post_passes(emit_flags);
       return HEX_OK;
     }
   }

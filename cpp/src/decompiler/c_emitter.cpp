@@ -1731,7 +1731,7 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     sig_types |= TYPE_UINT64;
   }
 
-  if (ctx.js_parity && !ctx.readable_view) {
+  if (ctx.js_parity && !ctx.readable) {
     emit_js_parity_prelude(final_buf, sig_types);
   }
   emit_signature(final_buf, *view, inferred_params, nullptr, ctx.js_parity);
