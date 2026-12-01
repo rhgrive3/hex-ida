@@ -1205,6 +1205,74 @@ static const char* resolve_var_struct_name(
   return nullptr;
 }
 
+// Parse a parenthesized constant/scaled-index sum like `(i * 4 + 16)` or `(16 + 4)`
+// so `((uintptr_t)p + (i * 4 + 16))` is flattened cleanly in try_rewrite_struct_deref.
+static bool try_parse_const_or_scaled_sum(
+    const char* s,
+    uint32_t a,
+    uint32_t b,
+    int64_t* io_signed_off,
+    bool* io_has_scaled,
+    uint32_t* out_idx_a,
+    uint32_t* out_idx_b,
+    uint32_t* out_stride) {
+  strip_outer_parens(s, &a, &b);
+  if (a >= b) return false;
+  uint32_t term_s[8], term_e[8];
+  bool term_neg[8];
+  uint32_t tcnt = 0u;
+  uint32_t d = 0u;
+  uint32_t ts = a;
+  bool cur_neg = false;
+  for (uint32_t k = a; k < b; ++k) {
+    if (s[k] == '(') ++d;
+    else if (s[k] == ')' && d > 0u) --d;
+    else if (d == 0u && (s[k] == '+' || s[k] == '-')) {
+      if (s[k] == '-' && k + 1u < b && s[k + 1u] == '>') return false;
+      uint32_t non_ws = ts;
+      while (non_ws < k && is_space(s[non_ws])) ++non_ws;
+      if (non_ws >= k) continue;
+      if (tcnt >= 7u) return false;
+      term_s[tcnt] = ts;
+      term_e[tcnt] = k;
+      term_neg[tcnt] = cur_neg;
+      ++tcnt;
+      cur_neg = (s[k] == '-');
+      ts = k + 1u;
+    }
+  }
+  term_s[tcnt] = ts;
+  term_e[tcnt] = b;
+  term_neg[tcnt] = cur_neg;
+  ++tcnt;
+  if (tcnt <= 1u) return false;
+
+  int64_t add_off = 0;
+  bool local_scaled = false;
+  uint32_t sia = 0u, sib = 0u, sst = 0u;
+  for (uint32_t ti = 0u; ti < tcnt; ++ti) {
+    uint32_t cval = 0u;
+    if (parse_u32_lit_with_suffix(s, term_s[ti], term_e[ti], &cval)) {
+      add_off += term_neg[ti] ? -static_cast<int64_t>(cval) : static_cast<int64_t>(cval);
+      continue;
+    }
+    if (!term_neg[ti] && !*io_has_scaled && !local_scaled &&
+        parse_scaled_index_term(s, term_s[ti], term_e[ti], &sia, &sib, &sst)) {
+      local_scaled = true;
+      continue;
+    }
+    return false;
+  }
+  *io_signed_off += add_off;
+  if (local_scaled) {
+    *io_has_scaled = true;
+    *out_idx_a = sia;
+    *out_idx_b = sib;
+    *out_stride = sst;
+  }
+  return true;
+}
+
 // Try to parse a struct field dereference starting at `line[pos] == '*'`:
 //   *(type *)((uintptr_t)(var) + offset)
 //   *(const type *)((const uint8_t *)(var) + offset)
@@ -1397,6 +1465,11 @@ static uint32_t try_rewrite_struct_deref(
           continue;
         }
       }
+      if (!term_neg[ti] &&
+          try_parse_const_or_scaled_sum(
+              line, ta, tb, &signed_offset, &has_scaled, &idx_a, &idx_b, &stride)) {
+        continue;
+      }
       if (term_neg[ti] || rem_idx < 8u) return 0u;
       rem_idx = ti;
     }
@@ -1409,6 +1482,12 @@ static uint32_t try_rewrite_struct_deref(
   uint32_t vb = base_b;
   if (!strip_casts_and_parens(line, &va, &vb, has_addition)) return 0u;
 
+  bool is_addr_of = false;
+  if (va < vb && line[va] == '&') {
+    is_addr_of = true;
+    ++va;
+    strip_outer_parens(line, &va, &vb);
+  }
   if (va >= vb || !is_alpha(line[va])) return 0u;
   for (uint32_t k = va; k < vb; ++k) {
     if (!is_ident_char(line[k])) return 0u;
@@ -1441,20 +1520,23 @@ static uint32_t try_rewrite_struct_deref(
   char path_buf[256];
   OutBuf path_out{path_buf, static_cast<uint32_t>(sizeof(path_buf)), 0u, false};
 
+  const char* op_acc = is_addr_of ? "." : "->";
+  const uint32_t op_acc_len = is_addr_of ? 1u : 2u;
+
   if (has_scaled) {
     // Try embedded array member `p->arr[idx]` / `p->items[idx].field` first.
     if (resolve_dynamic_embedded_array(
             ctx, st, slen, offset, stride, line + idx_a, idx_b - idx_a, deref_w, deref_fp, path_out)) {
       if (renamed) out.put_cstr(renamed);
       else out.put_bytes(emit_var_ptr, emit_var_len);
-      out.put_bytes("->", 2u);
+      out.put_bytes(op_acc, op_acc_len);
       out.put_bytes(path_buf, path_out.len);
       return q - pos;
     }
     // Otherwise try array-of-struct indexing `arr[idx].field` when stride matches struct size.
     const uint32_t max_end = struct_max_field_end(ctx, st, slen);
     const uint32_t aligned_end = (max_end + 7u) & ~7u;
-    if (max_end > 0u && offset < stride && stride >= max_end && stride <= aligned_end &&
+    if (!is_addr_of && max_end > 0u && offset < stride && stride >= max_end && stride <= aligned_end &&
         resolve_struct_field_path(ctx, st, slen, offset, deref_w, deref_fp, 0u, path_out)) {
       if (renamed) out.put_cstr(renamed);
       else out.put_bytes(emit_var_ptr, emit_var_len);
@@ -1476,7 +1558,7 @@ static uint32_t try_rewrite_struct_deref(
   } else {
     out.put_bytes(emit_var_ptr, emit_var_len);
   }
-  out.put_bytes("->", 2u);
+  out.put_bytes(op_acc, op_acc_len);
   out.put_bytes(path_buf, path_out.len);
   return q - pos;
 }
@@ -2134,9 +2216,49 @@ static bool try_transform_local_decl_type(
     }
 
     if (!ty_ov) return false;
+    const uint32_t tl = cstr_len(ty_ov);
+    if (init_ptr && init_len > 0u && type_has_pointer_star(ty_ov, tl)) {
+      // Guard against GCC 14 -Wint-conversion when overriding `uint64 v = (uint64)...` to `FILE *` / `T *`.
+      uint32_t ia = 0u, ib = init_len;
+      while (ia < ib && is_space(init_ptr[ia])) ++ia;
+      while (ib > ia && is_space(init_ptr[ib - 1u])) --ib;
+      if (ia < ib && !str_eq(init_ptr + ia, ib - ia, "0") &&
+          !str_eq(init_ptr + ia, ib - ia, "0U") &&
+          !str_eq(init_ptr + ia, ib - ia, "0ULL") &&
+          !str_eq(init_ptr + ia, ib - ia, "NULL") &&
+          !str_eq(init_ptr + ia, ib - ia, "nullptr")) {
+        if (init_ptr[ia] == '(') {
+          uint32_t d = 1u, cl = ia + 1u;
+          while (cl < ib && d > 0u) {
+            if (init_ptr[cl] == '(') ++d;
+            else if (init_ptr[cl] == ')') --d;
+            ++cl;
+          }
+          if (d == 0u && cl < ib) {
+            bool c_fp = false, c_ptr = false;
+            const uint32_t cw = parse_scalar_type_width(init_ptr + ia + 1u, (cl - 1u) - (ia + 1u), &c_fp, &c_ptr);
+            if (cw > 0u && !c_ptr) {
+              out.put_bytes(line, i);
+              out.put_cstr(ty_ov);
+              if (tl > 0u && ty_ov[tl - 1u] != '*') out.put_ch(' ');
+              if (renamed) out.put_cstr(renamed);
+              else out.put_bytes(vname, vlen);
+              out.put_bytes(line + name_end, (eq_pos + 1u) - name_end);
+              out.put_bytes(" (", 2u);
+              out.put_cstr(ty_ov);
+              out.put_bytes(")(", 2u);
+              transform_code_line_depth(
+                  ctx, local_structs, init_ptr + ia, ib - ia, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+              out.put_ch(')');
+              out.put_bytes(line + semi, len - semi);
+              return true;
+            }
+          }
+        }
+      }
+    }
     out.put_bytes(line, i);
     out.put_cstr(ty_ov);
-    const uint32_t tl = cstr_len(ty_ov);
     if (tl > 0u && ty_ov[tl - 1u] != '*') out.put_ch(' ');
     if (renamed) out.put_cstr(renamed);
     else out.put_bytes(vname, vlen);
@@ -2348,7 +2470,7 @@ static void try_propagate_assign_struct_binding(
   if (in_block_comment || !local_structs || ctx.struct_field_count == 0u) return;
   uint32_t i = 0u;
   while (i < len && is_space(line[i])) ++i;
-  if (i >= len || !is_alpha(line[i])) return;
+  if (i >= len || (!is_alpha(line[i]) && line[i] != '*')) return;
 
   // Locate first top-level `=` (not `==`, `!=`, `<=`, `>=`) before `;`.
   uint32_t semi = i;
@@ -2373,6 +2495,78 @@ static void try_propagate_assign_struct_binding(
     }
   }
   if (eq >= semi) return;
+
+  // Case S: Store-to-pointer-field inference: `*(uint64 *)((uint8_t *)v4 + 8) = v1;`
+  // When `v4` is a known struct and offset 8 is a single-level pointer `Node *`, bind `v1` -> `Node`.
+  if (line[i] == '*') {
+    uint32_t p = i + 1u;
+    while (p < eq && is_space(line[p])) ++p;
+    if (p < eq && line[p] == '(') {
+      uint32_t d = 1u, q = p + 1u;
+      bool has_star = false;
+      while (q < eq && d > 0u) {
+        if (line[q] == '(') ++d;
+        else if (line[q] == ')') --d;
+        else if (line[q] == '*') has_star = true;
+        ++q;
+      }
+      if (d == 0u && has_star) {
+        uint32_t ea = q, eb = eq;
+        strip_outer_parens(line, &ea, &eb);
+        uint32_t deref_off = 0u, plus_pos = eb;
+        uint32_t pd = 0u;
+        for (uint32_t k = ea; k < eb; ++k) {
+          if (line[k] == '(') ++pd;
+          else if (line[k] == ')' && pd > 0u) --pd;
+          else if (pd == 0u && line[k] == '+') { plus_pos = k; break; }
+        }
+        bool ok_l = true;
+        if (plus_pos < eb) {
+          if (!parse_u32_lit_with_suffix(line, plus_pos + 1u, eb, &deref_off)) ok_l = false;
+          eb = plus_pos;
+          if (ok_l && !strip_casts_and_parens(line, &ea, &eb, true)) ok_l = false;
+        } else {
+          if (!strip_casts_and_parens(line, &ea, &eb, false)) ok_l = false;
+        }
+        if (ok_l && ea < eb && is_alpha(line[ea])) {
+          bool all_id = true;
+          for (uint32_t k = ea; k < eb; ++k) {
+            if (!is_ident_char(line[k])) { all_id = false; break; }
+          }
+          if (all_id) {
+            const char* bren = resolve_var_rename_with_cxx(ctx, line + ea, eb - ea, cxx_rename_a1, cxx_rename_x0);
+            uint32_t bslen = 0u;
+            const char* bst = resolve_var_struct_name(ctx, local_structs, line + ea, eb - ea, bren, &bslen);
+            if (bst && bslen > 0u) {
+              const StructFieldEntry* f = ctx.lookup_struct_field_by_struct(bst, bslen, deref_off);
+              if (f && count_pointer_stars(f->field_type, f->type_len) == 1u) {
+                const char* target_st = nullptr;
+                uint32_t target_len = 0u;
+                if (extract_struct_name_from_type(f->field_type, f->type_len, &target_st, &target_len) &&
+                    ctx_has_struct_name(ctx, target_st, target_len)) {
+                  uint32_t ra = eq + 1u, rb = semi;
+                  if (strip_casts_and_parens(line, &ra, &rb, false) && ra < rb && is_alpha(line[ra])) {
+                    bool rhs_id = true;
+                    for (uint32_t k = ra; k < rb; ++k) {
+                      if (!is_ident_char(line[k])) { rhs_id = false; break; }
+                    }
+                    if (rhs_id) {
+                      const char* rren = resolve_var_rename_with_cxx(ctx, line + ra, rb - ra, cxx_rename_a1, cxx_rename_x0);
+                      uint32_t existing_len = 0u;
+                      if (!resolve_var_struct_name(ctx, local_structs, line + ra, rb - ra, rren, &existing_len)) {
+                        local_structs->bind(line + ra, rb - ra, target_st, target_len);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
 
   // Extract LHS identifier immediately before `=`.
   // Supports both bare `lhs = rhs;` and typed decl `uint64 this_val = (uint64)this;`.
@@ -2502,7 +2696,24 @@ static void try_propagate_assign_struct_binding(
   const char* src_ren = resolve_var_rename_with_cxx(ctx, line + ra, rb - ra, cxx_rename_a1, cxx_rename_x0);
   uint32_t slen = 0u;
   const char* st = resolve_var_struct_name(ctx, local_structs, line + ra, rb - ra, src_ren, &slen);
-  if (!st || slen == 0u) return;
+  if (!st || slen == 0u) {
+    // Support shifted-pointer chaining: `v7 = (uintptr_t)v6 - 16;` where `v6` is `p + 48`.
+    const LocalStructBinding* sh = local_structs->lookup_entry(line + ra, rb - ra);
+    if (!sh && src_ren) sh = local_structs->lookup_entry(src_ren, cstr_len(src_ren));
+    if (sh && sh->base_var_len > 0u) {
+      const int64_t chained_off = static_cast<int64_t>(sh->base_offset) + static_cast<int64_t>(add_off);
+      if (chained_off >= -0x7FFFFFFFll && chained_off <= 0x7FFFFFFFll) {
+        if (chained_off == 0) {
+          local_structs->bind(lhs_ptr, lhs_len, sh->struct_name, sh->struct_len);
+        } else {
+          local_structs->bind_shifted(
+              lhs_ptr, lhs_len, sh->struct_name, sh->struct_len,
+              sh->base_var, sh->base_var_len, static_cast<int32_t>(chained_off));
+        }
+      }
+    }
+    return;
+  }
 
   if (add_off == 0) {
     local_structs->bind(lhs_ptr, lhs_len, st, slen);
