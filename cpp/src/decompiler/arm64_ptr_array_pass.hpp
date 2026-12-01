@@ -9,14 +9,16 @@ namespace decompiler {
 // Freestanding, zero-heap, linear O(N) C++20 buffer-to-buffer pass that rewrites
 // raw pointer dereferences and scaled byte-offset indexing into idiomatic C
 // dereference and array-subscript expressions:
-//   - *(T *)p, *(T *)(uintptr_t)p           -> *p
-//   - *(T *)(p + C)       (C % sizeof(T)==0) -> p[C / sizeof(T)]
-//   - *(T *)(p + idx * S) (S == sizeof(T))   -> p[idx]
-//   - *(T *)(p + (idx << k)) (1<<k==sizeof)  -> p[idx]
+//   - *(T *)p, *(T *)(uintptr_t)p             -> *p
+//   - *(T *)(p + C)         (C % sizeof(T)==0) -> p[C / sizeof(T)]
+//   - *(T *)(p + idx * S)   (S == sizeof(T))   -> p[idx]
+//   - *(T *)(p + (idx << k))(1<<k==sizeof(T))  -> p[idx]
+//   - Casted indices: (int32_t)idx, (int64_t)idx, (uint64_t)idx
+//   - Typed arrays `T arr[N]`: *(T *)(&arr + C), *(T *)((uintptr_t)&arr + C) -> arr[C / sizeof(T)]
 //
 // When `readable_mode` is true, also promotes uniform-width `uint64` parameters
-// (e.g. `uint64 a1`) and `uint64` locals (e.g. `uint64 v1` / `uint64 x1`) whose
-// only body uses are uniform-width dereferences or null checks to `T *`.
+// (e.g. `uint64 a1`) and `uint64` locals (including `malloc`/`calloc`/`realloc`
+// locals with null checks or `free((void *)v)`) to `T *`.
 //
 // Returns true iff at least one rewrite was applied and written to `dst`
 // (with `*out_len` set to the written byte count, NUL-terminated).
