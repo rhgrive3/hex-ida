@@ -2007,10 +2007,56 @@ static bool parse_format_ptr_specs(VolatileArena& a, Str fmt_text,
       }
     }
   }
-  // ^&global_([0-9A-Fa-f]+)$
-  if (args && args->global_str_count > 0 && raw.starts_with_c("&global_") && raw.n > 8) {
+  // Unwrap optional outer parens and leading pointer/int64 casts before matching &global_HEX or 0xHEX
+  if (args && args->global_str_count > 0 && raw.n > 2 && raw.p[0] != '"') {
+    Str cand = raw.trim();
+    for (int step = 0; step < 3; ++step) {
+      while (cand.n >= 2 && cand.p[0] == '(' && cand.p[cand.n - 1] == ')') {
+        int32_t depth = 0;
+        bool wraps = true;
+        for (uint32_t ci = 0; ci < cand.n - 1; ++ci) {
+          if (cand.p[ci] == '(') ++depth;
+          else if (cand.p[ci] == ')') { --depth; if (depth == 0) { wraps = false; break; } }
+        }
+        if (!wraps) break;
+        cand = cand.slice(1, cand.n - 1).trim();
+      }
+      if (cand.n > 2 && cand.p[0] == '(') {
+        int32_t cl = -1;
+        bool valid_cast = true;
+        for (uint32_t ci = 1; ci < cand.n; ++ci) {
+          char ch = cand.p[ci];
+          if (ch == ')') { cl = static_cast<int32_t>(ci); break; }
+          if (!(is_word(ch) || ch == ' ' || ch == '\t' || ch == '*')) {
+            valid_cast = false;
+            break;
+          }
+        }
+        if (valid_cast && cl > 1) {
+          cand = cand.slice(static_cast<uint32_t>(cl) + 1, cand.n).trim();
+          continue;
+        }
+      }
+      break;
+    }
     uint64_t addr = 0;
-    if (parse_hex_u64(raw.slice(8, raw.n), addr)) {
+    bool has_addr = false;
+    if (cand.n > 1 && cand.p[0] == '&') {
+      Str after_amp = cand.slice(1, cand.n).trim();
+      if (after_amp.starts_with_c("global_") && after_amp.n > 7) {
+        has_addr = parse_hex_u64(after_amp.slice(7, after_amp.n), addr);
+      }
+    } else if (cand.starts_with_c("global_") && cand.n > 7) {
+      has_addr = parse_hex_u64(cand.slice(7, cand.n), addr);
+    } else if (cand.n >= 3 && cand.p[0] == '0' && (cand.p[1] == 'x' || cand.p[1] == 'X')) {
+      uint32_t end = cand.n;
+      while (end > 2 && (cand.p[end - 1] == 'u' || cand.p[end - 1] == 'U' ||
+                         cand.p[end - 1] == 'l' || cand.p[end - 1] == 'L')) --end;
+      if (end - 2u >= 3u) {
+        has_addr = parse_hex_u64(cand.slice(2, end), addr);
+      }
+    }
+    if (has_addr) {
       for (uint32_t g = 0; g < args->global_str_count; ++g) {
         if (args->global_strs[g].addr == addr) {
           const HexPtrGlobalStr& gs = args->global_strs[g];

@@ -550,6 +550,11 @@ export function makeInstruction(raw) {
     // Fixed-width A64 encoding, when the producer had the bytes. Effect lifters
     // read decoder-lossy fields from it; nothing here interprets it.
     word: typeof raw.word === 'number' && Number.isSafeInteger(raw.word) ? raw.word >>> 0 : null,
+    rawBytes: raw.rawBytes instanceof Uint8Array
+      ? raw.rawBytes
+      : (raw.bytes instanceof Uint8Array
+        ? raw.bytes
+        : (Array.isArray(raw.bytes) ? Uint8Array.from(raw.bytes) : null)),
     parseError,
     category: categoryOf(base),
     reads: [],

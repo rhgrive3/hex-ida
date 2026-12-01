@@ -3570,14 +3570,23 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
         // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
         let stringAt = null;
+        let pendingStringLoad = null;
+        let stringsMod = null;
         try {
-          const strings = await import('../decompiler/string-literals.js');
+          stringsMod = await import('../decompiler/string-literals.js');
+          let timerId = null;
+          pendingStringLoad = stringsMod.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal })
+            .catch(() => null);
           const fastMap = await Promise.race([
-            strings.loadStringLiteralsForApp(app, res.value?.lines, { signal: localSignal }),
-            new Promise((resolve) => setTimeout(() => resolve(null), 20)),
+            pendingStringLoad,
+            new Promise((resolve) => { timerId = setTimeout(() => resolve(null), 20); }),
           ]);
-          if (fastMap) stringAt = strings.stringLookup(fastMap);
-        } catch { stringAt = null; }
+          if (timerId != null) clearTimeout(timerId);
+          if (fastMap) {
+            stringAt = stringsMod.stringLookup(fastMap);
+            pendingStringLoad = null;
+          }
+        } catch { stringAt = null; pendingStringLoad = null; }
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         const provenanceView = createDecompilerProvenanceView(res, {
           text, signal:routeSignal, stringAt,
@@ -3607,6 +3616,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         activeFallbackTokHl?.destroy?.();
         activeFallbackTokHl = null;
         activeProvenanceView = provenanceView;
+        if (pendingStringLoad && stringsMod && typeof provenanceView?.setStringAt === 'function') {
+          const loadRef = pendingStringLoad;
+          pendingStringLoad = null;
+          loadRef.then((lateMap) => {
+            if (!lateMap || activeProvenanceView !== provenanceView || !viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+            provenanceView.setStringAt(stringsMod.stringLookup(lateMap));
+          }).catch(() => {});
+        }
         markMission(app, 'read-pseudo');
         const code = provenanceView.code;
         codeRef = code;

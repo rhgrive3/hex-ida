@@ -1099,7 +1099,7 @@ static int32_t simplify_negations_impl(Str code, bool has_float_var, char* out_b
             op_k = k; op_len = 2; ++op_count;
             inv_op = (c == '>') ? "<" : (c == '<') ? ">" : (c == '=') ? "!=" : "==";
             ++k;
-          } else if ((c == '<' || c == '>') && (k + 1 >= inner.n || inner.p[k + 1] != c) && (k == 0 || inner.p[k - 1] != c)) {
+          } else if ((c == '<' || c == '>') && (k + 1 >= inner.n || inner.p[k + 1] != c) && (k == 0 || inner.p[k - 1] != c) && !(c == '>' && k > 0 && inner.p[k - 1] == '-')) {
             op_k = k; op_len = 1; ++op_count;
             inv_op = (c == '>') ? "<=" : ">=";
           }

@@ -1929,7 +1929,8 @@ struct OptState {
           dead_ok = dead_after(rs, static_cast<uint32_t>(end - 1), v, r.rec_id, 0u, cf_cache);
         }
         if (!dead_ok) continue;
-        Str repl = atom ? a.rhs : paren_expr(ctx.a, a.rhs);
+        Str rhs_shifted = (r.lit_count > 0u) ? shift_hexlit_indices(ctx.a, a.rhs, use.lit_count) : a.rhs;
+        Str repl = atom ? rhs_shifted : paren_expr(ctx.a, rhs_shifted);
         if (ctx.check_oom()) return changed;
         Str ncond = c_replace_ident_one(ctx.a, cond, v, repl);
         if (ctx.check_oom()) return changed;
@@ -1937,6 +1938,7 @@ struct OptState {
         if (sb.push_str(ctx.a, kw) && sb.push_c(ctx.a, " (") &&
             sb.push_str(ctx.a, ncond) && sb.push_c(ctx.a, ") {")) {
           if (ctx.check_oom()) return changed;
+          if (!ctx.append_rec_lits_from(use, r, true)) return changed;
           use.code = sb.view();
           r.set_removed(true);
           changed = true;
@@ -1953,13 +1955,15 @@ struct OptState {
         if (c_reads_memory(a.rhs) && !c_is_pure_expr(dw_cond)) continue;
         uint32_t decl_occ = is_local(v) ? 1u : 0u;
         if (occurrences(v, r.rec_id) != cnt + decl_occ) continue;
-        Str repl = atom ? a.rhs : paren_expr(ctx.a, a.rhs);
+        Str rhs_shifted = (r.lit_count > 0u) ? shift_hexlit_indices(ctx.a, a.rhs, use.lit_count) : a.rhs;
+        Str repl = atom ? rhs_shifted : paren_expr(ctx.a, rhs_shifted);
         if (ctx.check_oom()) return changed;
         Str ncond = c_replace_ident_one(ctx.a, dw_cond, v, repl);
         if (ctx.check_oom()) return changed;
         StrBuf sb{};
         if (sb.push_c(ctx.a, "} while (") && sb.push_str(ctx.a, ncond) && sb.push_c(ctx.a, ");")) {
           if (ctx.check_oom()) return changed;
+          if (!ctx.append_rec_lits_from(use, r, true)) return changed;
           use.code = sb.view();
           r.set_removed(true);
           changed = true;
@@ -1982,7 +1986,8 @@ struct OptState {
           if (!pure || (total > 1u && !atom) || (!atom && a.rhs.n > 90u)) continue;
           if (!dead_after(rs, j, v, r.rec_id, 0u, cf_cache)) continue;
           if (c_reads_memory(a.rhs) && (!c_is_pure_expr(ustore_lhs) || !c_is_pure_expr(ustore_rhs))) continue;
-          Str repl = atom ? a.rhs : paren_expr(ctx.a, a.rhs);
+          Str rhs_shifted = (r.lit_count > 0u) ? shift_hexlit_indices(ctx.a, a.rhs, use.lit_count) : a.rhs;
+          Str repl = atom ? rhs_shifted : paren_expr(ctx.a, rhs_shifted);
           if (ctx.check_oom()) return changed;
           Str nlhs = c_replace_ident_one(ctx.a, ustore_lhs.trim(), v, repl);
           if (ctx.check_oom()) return changed;
@@ -1991,6 +1996,7 @@ struct OptState {
           Str nc = build_assign(ctx.a, nlhs, nrhs);
           if (ctx.check_oom()) return changed;
           if (nc.n > 0u) {
+            if (!ctx.append_rec_lits_from(use, r, true)) return changed;
             use.code = nc;
             r.set_removed(true);
             changed = true;
@@ -2083,7 +2089,8 @@ struct OptState {
         }
       }
 
-      Str repl = paren_expr(ctx.a, a.rhs);
+      Str rhs_shifted = (r.lit_count > 0u) ? shift_hexlit_indices(ctx.a, a.rhs, use.lit_count) : a.rhs;
+      Str repl = paren_expr(ctx.a, rhs_shifted);
       if (ctx.check_oom()) return changed;
       Str replaced = c_replace_ident_one(ctx.a, target, v, repl);
       if (ctx.check_oom()) return changed;
@@ -2106,6 +2113,7 @@ struct OptState {
       }
       if (ctx.check_oom()) return changed;
       if (nc.n > 0u) {
+        if (!ctx.append_rec_lits_from(use, r, true)) return changed;
         use.code = nc;
         r.set_removed(true);
         changed = true;

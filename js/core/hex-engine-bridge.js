@@ -921,8 +921,8 @@ export const WASM_GENERAL_LIBC_SPECS = {
   sleep: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)sleep((unsigned int)x0)', regs: ['x0'] },
   usleep: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)usleep((unsigned int)x0)', regs: ['x0'], needInt64: true },
   alarm: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)alarm((unsigned int)x0)', regs: ['x0'] },
-  getpid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getpid()', regs: [], needInt64: true },
-  fork: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)fork()', regs: [], needInt64: true },
+  getpid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getpid()', regs: ['x0'], needInt64: true },
+  fork: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)fork()', regs: ['x0'], needInt64: true },
   pipe: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)pipe((int *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   dup: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)dup((int)x0)', regs: ['x0'], needInt64: true },
   dup2: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)dup2((int)x0, (int)x1)', regs: ['x0', 'x1'], needInt64: true },
@@ -976,11 +976,11 @@ export const WASM_GENERAL_LIBC_SPECS = {
   pthread_cond_init: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_init((pthread_cond_t *)(uintptr_t)x0, (const pthread_condattr_t *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
   pthread_cond_broadcast: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_broadcast((pthread_cond_t *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   pthread_cond_destroy: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_destroy((pthread_cond_t *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
-  getppid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getppid()', regs: [], needInt64: true },
-  getuid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getuid()', regs: [], needInt64: true },
-  geteuid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)geteuid()', regs: [], needInt64: true },
-  getgid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getgid()', regs: [], needInt64: true },
-  getegid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getegid()', regs: [], needInt64: true },
+  getppid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getppid()', regs: ['x0'], needInt64: true },
+  getuid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getuid()', regs: ['x0'], needInt64: true },
+  geteuid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)geteuid()', regs: ['x0'], needInt64: true },
+  getgid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getgid()', regs: ['x0'], needInt64: true },
+  getegid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getegid()', regs: ['x0'], needInt64: true },
   execv: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)execv((const char *)(uintptr_t)x0, (char * const *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
   execve: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)execve((const char *)(uintptr_t)x0, (char * const *)(uintptr_t)x1, (char * const *)(uintptr_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
 };
@@ -1412,7 +1412,8 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
     cls |= HEX_SEC_CLASS_STRING_DATA;
   }
   const nameIsRo = secName === '.rodata' || secName.startsWith('.rodata.') || low.startsWith('.rodata$') || low === '.rdata' || low.startsWith('.rdata.') || low.startsWith('.rdata$') || secName === '__cstring' || secName === '__const' || secName === '__ustring' || secName === '__oslog';
-  if (!isZerofill && !isExec) {
+  const machoRoOverride = !hasElfMeta && !isZerofill && (hints & HEX_SEC_HINT_WRITABLE_TRUE) === 0 && (secName === '__cstring' || secName === '__const' || secName === '__ustring' || secName === '__oslog');
+  if (!isZerofill && (!isExec || machoRoOverride)) {
     if (hasElfMeta) {
       const elfAlloc = elfFlags === 0n || (elfFlags & 0x2n) !== 0n;
       if ((elfFlags & 0x1n) === 0n && elfAlloc && secName !== '.data' && !secName.startsWith('.data.')) cls |= HEX_SEC_CLASS_RODATA;
@@ -1669,14 +1670,17 @@ function formatCStringBytes(bytes, startOff, maxEnd, escape = true) {
 
 function isStringDataSectionName(name) {
   if (typeof name !== 'string' || !name) return false;
+  const bare = name.includes(',') ? name.slice(name.indexOf(',') + 1) : name;
   return (
-    name === '.rodata'
-    || name.startsWith('.rodata.')
-    || name === '__cstring'
-    || name === '__const'
-    || name === '__data'
-    || name === '__cfstring'
-    || name === '.rdata'
+    bare === '.rodata'
+    || bare.startsWith('.rodata.')
+    || bare === '__cstring'
+    || bare === '__const'
+    || bare === '__data'
+    || bare === '__cfstring'
+    || bare === '__ustring'
+    || bare === '__oslog'
+    || bare === '.rdata'
   );
 }
 
@@ -1699,7 +1703,7 @@ function readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, 
   if (fileBytes instanceof Uint8Array && Array.isArray(sections)) {
     for (let i = 0; i < sections.length; i += 1) {
       const sec = sections[i];
-      if (!sec || !isStringDataSectionName(sec.name)) continue;
+      if (!sec || !isStringDataSectionName(sec.name ?? sec.sectname)) continue;
       let start, size, foff;
       try {
         start = BigInt(sec.address ?? sec.vmAddr ?? sec.addr ?? 0);
@@ -2044,7 +2048,18 @@ function inferCallerDefinedArgRegsJs(lines, lineIdx, callMarker = null) {
       if (depth !== 0) return false;
       while (p > 0 && /\s/.test(trimmed[p - 1])) p -= 1;
       if (p === 0) return false;
-      if (trimmed[p - 1] === ')') return true;
+      if (trimmed[p - 1] === ')') {
+        let q = p - 1;
+        let pd = 1;
+        let hasFnPtr = false;
+        while (q > 0 && pd > 0) {
+          q -= 1;
+          if (trimmed[q] === ')') pd += 1;
+          else if (trimmed[q] === '(') pd -= 1;
+          if (q + 2 < p && trimmed[q] === '(' && trimmed[q + 1] === '*') hasFnPtr = true;
+        }
+        return hasFnPtr;
+      }
       if (trimmed.includes('__hex_')) return false;
       return /[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed.slice(0, p));
     })();
@@ -2569,9 +2584,14 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
       }
     }
 
-    const priorityNames = ['.rodata', '.data.rel.ro', '__const', '__text'];
+    const priorityNames = ['.rodata', '.data.rel.ro', '__cstring', '__const', '__text'];
     for (const targetName of priorityNames) {
-      const sec = sections.find((s) => s && (s.name === targetName || (targetName === '.rodata' && typeof s.name === 'string' && s.name.startsWith('.rodata.'))));
+      const sec = sections.find((s) => {
+        if (!s) return false;
+        const raw = String(s.name ?? s.sectname ?? '');
+        const bare = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+        return bare === targetName || (targetName === '.rodata' && bare.startsWith('.rodata.'));
+      });
       const res = readGenericSec(sec, null);
       if (res) return res;
     }
@@ -3413,6 +3433,8 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
               } else {
                 outLines[li] = outLines[li].replaceAll(retCall, `return ${callExpr};`);
               }
+            } else if (new RegExp(`\\bcall_\\d+\\s*=\\s*sub_${hex}\\(\\/\\* arguments unknown \\*\\/\\);`).test(outLines[li])) {
+              outLines[li] = outLines[li].replace(new RegExp(`\\b(call_\\d+)\\s*=\\s*sub_${hex}\\(\\/\\* arguments unknown \\*\\/\\);`, 'g'), (_, v) => `${v} = ${callExpr};`);
             } else {
               outLines[li] = outLines[li].replaceAll(bareCall, `x0 = ${callExpr};`);
             }
@@ -3463,10 +3485,12 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     if (helperInfo.hRet === 'void') {
       const voidTailRet = callerRet === 'void' ? 'return;' : 'return 0;';
       res = res.replaceAll(`x0 = ${unknownCall};`, `${helperInfo.callExpr};`);
+      res = res.replace(new RegExp(`\\b(call_\\d+)\\s*=\\s*sub_${helperInfo.hex}\\(\\/\\* arguments unknown \\*\\/\\);`, 'g'), (_, v) => `${helperInfo.callExpr}; ${v} = 0;`);
       res = replaceVoidTailReturn(res, unknownCall, helperInfo.callExpr, voidTailRet);
       res = res.replaceAll(`${unknownCall};`, `${helperInfo.callExpr};`);
     } else if (helperInfo.hRet === 'float' || helperInfo.hRet === 'double') {
       res = res.replaceAll(`x0 = ${unknownCall};`, `d0 = ${helperInfo.callExpr};`);
+      res = res.replace(new RegExp(`\\b(call_\\d+)\\s*=\\s*sub_${helperInfo.hex}\\(\\/\\* arguments unknown \\*\\/\\);`, 'g'), (_, v) => `${v} = ${helperInfo.callExpr};`);
       res = callerRet === 'void'
         ? replaceVoidTailReturn(res, unknownCall, helperInfo.callExpr, 'return;')
         : res.replaceAll(`return ${unknownCall};`, `return ${helperInfo.callExpr};`);
@@ -3950,6 +3974,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         if (isVoidCallee) {
           const voidTailRet = isCurrentFuncVoid ? 'return;' : 'return 0;';
           out = out.replaceAll(`x0 = ${bareCall};`, `${callExpr};`);
+          out = out.replace(new RegExp(`\\b(call_\\d+)\\s*=\\s*sub_${hex}\\(\\/\\* arguments unknown \\*\\/\\);`, 'g'), (_, v) => `${callExpr}; ${v} = 0;`);
           out = replaceVoidTailReturn(out, bareCall, callExpr, voidTailRet);
           out = out.replaceAll(bareCall, callExpr);
         } else {
@@ -4105,18 +4130,17 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             size = BigInt(sec.size ?? 0);
           } catch { continue; }
           if (size > 0n && addr >= start && addr < start + size) {
-            const sname = String(sec.name ?? sec.sectname ?? '');
-            if (sec.writable === true || sec.isWritable === true) return false;
-            if (sec.executable === true || sec.isCode === true) return false;
+            const rawName = String(sec.name ?? sec.sectname ?? '');
+            const sname = rawName.includes(',') ? rawName.slice(rawName.indexOf(',') + 1) : rawName;
+            if (sec.writable === true || sec.isWritable === true || sec.perms?.write === true) return false;
+            const isMachoRoData = sname === '__cstring' || sname === '__const' || sname === '__ustring' || sname === '__oslog';
+            if (!isMachoRoData && (sec.executable === true || sec.isCode === true)) return false;
             if (sec.nobits || sec.type === 'SHT_NOBITS' || sname === '.bss') return false;
             if (typeof sec.permissions === 'string' && sec.permissions.includes('w')) return false;
             return sname === '.rodata'
               || sname.startsWith('.rodata.')
               || sname === '.rdata'
-              || sname === '__cstring'
-              || sname === '__TEXT,__cstring'
-              || sname === '__const'
-              || sname === '__TEXT,__const';
+              || isMachoRoData;
           }
         }
       }
@@ -4544,7 +4568,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
 
   // Inject any missing local reg declarations inside function body `{`
   const isLocalVarDeclared = (code, regName) =>
-    new RegExp(`(?:^|\\n)[ \\t]+(?!(?:return|goto|case|else|do|sizeof)\\b)(?:[A-Za-z_][A-Za-z0-9_:* \\t]*?)\\b${regName}\\b\\s*(?:=|;|,|\\[)`).test(code);
+    new RegExp(`(?:^|\\n)[ \\t]+(?!(?:return|goto|case|else|do|sizeof)\\b)(?:[A-Za-z_][A-Za-z0-9_* \\t]*?)\\b${regName}\\b\\s*(?:=|;|,|\\[)`).test(code);
   const missingLocals = [];
   for (const r of extraRegs) {
     if (r.startsWith('x')) {

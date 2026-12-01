@@ -1008,7 +1008,11 @@ function parseSegment64(r, p, cmdsize, image, order, sharedBudget = null) {
     const zeroFill = (sflags & 0xff) === 1 || (sflags & 0xff) === 0x0c || (sflags & 0xff) === 0x12;
     const sectionFileOffset = BigInt(offset), sectionFileSize = zeroFill ? 0n : ssize;
     validateSectionRange(`section ${sectname}`, saddr, ssize, sectionFileOffset, sectionFileSize, seg, image, zeroFill, sflags);
-    const sec = image.addSection({ name: sectname, segment: segname, address: saddr, size: ssize, fileOffset: sectionFileOffset, fileSize: sectionFileSize, perms: vmPerms(initprot), flags: sflags, index: image.sections.length + 1 });
+    const secType = sflags & 0xff;
+    const isCodeSection = Boolean(sflags & (0x80000000 | 0x400)) || secType === 0x8;
+    const basePerms = vmPerms(initprot);
+    const secPerms = { ...basePerms, execute: basePerms.execute && isCodeSection };
+    const sec = image.addSection({ name: sectname, segment: segname, address: saddr, size: ssize, fileOffset: sectionFileOffset, fileSize: sectionFileSize, perms: secPerms, flags: sflags, index: image.sections.length + 1 });
     if (sec && nreloc > 0) { sec.reloff = reloff; sec.nreloc = nreloc; }
   }
 }
@@ -1049,7 +1053,11 @@ function parseSegment32(r, p, cmdsize, image, order, sharedBudget = null) {
     const zeroFill = (sflags & 0xff) === 1 || (sflags & 0xff) === 0x0c || (sflags & 0xff) === 0x12;
     const sectionFileOffset = BigInt(offset), sectionFileSize = zeroFill ? 0n : ssize;
     validateSectionRange(`section ${sectname}`, saddr, ssize, sectionFileOffset, sectionFileSize, seg, image, zeroFill, sflags);
-    const sec = image.addSection({ name: sectname, segment: segname, address: saddr, size: ssize, fileOffset: sectionFileOffset, fileSize: sectionFileSize, perms: vmPerms(initprot), flags: sflags, index: image.sections.length + 1 });
+    const secType = sflags & 0xff;
+    const isCodeSection = Boolean(sflags & (0x80000000 | 0x400)) || secType === 0x8;
+    const basePerms = vmPerms(initprot);
+    const secPerms = { ...basePerms, execute: basePerms.execute && isCodeSection };
+    const sec = image.addSection({ name: sectname, segment: segname, address: saddr, size: ssize, fileOffset: sectionFileOffset, fileSize: sectionFileSize, perms: secPerms, flags: sflags, index: image.sections.length + 1 });
     if (sec && nreloc > 0) { sec.reloff = reloff; sec.nreloc = nreloc; }
   }
 }
