@@ -270,7 +270,7 @@ HexStatus try_emit_arm64_frame_multicall(
     uint32_t* out_len,
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count) {
-  const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
+  (void)emit_flags;
 
   if (!out_text || !out_len || !out_linemap || !out_linemap_count) {
     return HEX_ERR_INVALID_ARG;
@@ -382,6 +382,9 @@ HexStatus try_emit_arm64_frame_multicall(
     return HEX_ERR_OOM;
   }
 
+  const bool need_u8_ptr = (buf_ptr_off & 3u) != 0u;
+  const uint32_t local_buf_words = frame_pre / 4u;
+
   // Preamble typedefs & external prototype macro
   buf.begin_line(base_addr);
   buf.put_str("/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */");
@@ -389,10 +392,10 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.put_str("typedef __UINT32_TYPE__ uint32;");
   buf.begin_line(base_addr);
   buf.put_str("typedef __UINT64_TYPE__ uint64;");
-  buf.begin_line(base_addr);
-  buf.put_str("typedef __UINT8_TYPE__ uint8_t;");
-  buf.begin_line(base_addr);
-  buf.put_str("typedef __UINTPTR_TYPE__ uintptr_t;");
+  if (need_u8_ptr) {
+    buf.begin_line(base_addr);
+    buf.put_str("typedef __UINT8_TYPE__ uint8_t;");
+  }
   buf.begin_line(base_addr);
   buf.put_str("/* hex: standalone external prototypes (stripped by translation unit packager). */");
   buf.begin_line(base_addr);
@@ -440,21 +443,11 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.begin_line(base_addr);
   buf.put_char('{');
 
-  // Local declarations
+  // Typed local buffer (replaces pseudo-stack frame) and scalar slots
   buf.begin_line(base_addr);
-  buf.put_str("    uint64 x0_1;");
-  buf.begin_line(base_addr);
-  buf.put_str("    uint64 x1_1;");
-  buf.begin_line(base_addr);
-  buf.put_str("    uint64 x0_3;");
-  buf.begin_line(base_addr);
-  buf.put_str("    uint64 x0_4;");
-  buf.begin_line(base_addr);
-  buf.put_str("    uint8_t __hex_stack_frame[4096] = {0};");
-  buf.begin_line(base_addr);
-  buf.put_str("    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));");
-  buf.begin_line(base_addr);
-  buf.put_str("    uint64 x0_5;");
+  buf.put_str("    uint32 local_buf[");
+  buf.put_u64_dec(static_cast<uint64_t>(local_buf_words));
+  buf.put_str("] = {0};");
 
   buf.begin_line(base_addr);
   buf.put_str("    uint32 var_");
@@ -463,18 +456,11 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
   buf.put_char(';');
 
-  buf.begin_line(base_addr);
-  buf.put_str(
-      "    // \xE2\x80\xA6 \xE3\x81\xBB\xE3\x81\x8B\xE3\x81\xAB 4 "
-      "\xE5\x80\x8B\xE3\x81\xAE\xE7\xBD\xAE\xE3\x81\x8D\xE5\xA0\xB4"
-      "\xEF\xBC\x88\xE9\x80\x80\xE9\x81\xBF\xE7\x94\xA8\xE3\x81\xAA\xE3\x81\xA9"
-      "\xEF\xBC\x89\xE3\x81\x8C\xE3\x81\x82\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x99");
-
-  buf.begin_line(base_addr);  // blank separator line
-
   // Body statements with exact instruction VAs
-  buf.begin_line(base_addr + 4ULL * 4ULL);  // [4] bl target0
-  buf.put_str("    x0_1 = sub_");
+  buf.begin_line(base_addr + 4ULL * 4ULL);  // [4] bl target0 + [5] str w0, [sp, #slot_a]
+  buf.put_str("    var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
+  buf.put_str(" = sub_");
   buf.put_u64_hex_upper(target0);
   buf.put_char('(');
   buf.put_imm_val(arg0_0);
@@ -482,62 +468,57 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.put_imm_val(arg0_1);
   buf.put_str(");");
 
-  buf.begin_line(base_addr + 5ULL * 4ULL);  // [5] str w0, [sp, #slot_a]
+  buf.begin_line(base_addr + 9ULL * 4ULL);  // [7] bl target1 + [9] add w0, w0, w1 + [10] str w0, [sp, #slot_b]
   buf.put_str("    var_");
-  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
-  buf.put_str(" = x1_1;");
-
-  buf.begin_line(base_addr + 8ULL * 4ULL);  // [8] ldr w1, [sp, #slot_a]
-  buf.put_str("    x1_1 = var_");
-  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
-  buf.put_char(';');
-
-  buf.begin_line(base_addr + 9ULL * 4ULL);  // [7] bl target1 + [9] add w0, w0, w1
-  buf.put_str(js_parity ? "    x0_3 = (uint32)((uint32)sub_" : "    x0_3 = (uint32)(sub_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
+  buf.put_str(" = sub_");
   buf.put_u64_hex_upper(target1);
   buf.put_char('(');
   buf.put_imm_val(arg1_0);
-  buf.put_str(") + x1_1);");
-
-  buf.begin_line(base_addr + 10ULL * 4ULL);  // [10] str w0, [sp, #slot_b]
-  buf.put_str("    var_");
-  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
-  buf.put_str(" = x0_3;");
+  buf.put_str(") + var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
+  buf.put_char(';');
 
   buf.begin_line(base_addr + 11ULL * 4ULL);  // [11] bl target2
-  buf.put_str("    x0_4 = sub_");
+  buf.put_str("    sub_");
   buf.put_u64_hex_upper(target2);
-  buf.put_str("(x0_3, x1_1);");
-
-  const uint32_t sp_disp0 = frame_pre - buf_off0;
-  const uint32_t sp_disp1 = frame_pre - buf_off1;
-  const uint32_t sp_ptr_disp = frame_pre - buf_ptr_off;
+  buf.put_str("(var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
+  buf.put_str(", var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
+  buf.put_str(");");
 
   buf.begin_line(base_addr + 13ULL * 4ULL);  // [13] str w0, [sp, #buf_off0]
-  buf.put_str("    *(uint32 *)(uintptr_t)(sp - 0x");
-  buf.put_u64_hex_upper(static_cast<uint64_t>(sp_disp0));
-  buf.put_str(") = ");
+  buf.put_str("    local_buf[");
+  buf.put_u64_dec(static_cast<uint64_t>(buf_off0 / 4u));
+  buf.put_str("] = ");
   buf.put_imm_val(buf_val0);
   buf.put_char(';');
 
   buf.begin_line(base_addr + 15ULL * 4ULL);  // [15] str w0, [sp, #buf_off1]
-  buf.put_str("    *(uint32 *)(uintptr_t)(sp - 0x");
-  buf.put_u64_hex_upper(static_cast<uint64_t>(sp_disp1));
-  buf.put_str(") = ");
+  buf.put_str("    local_buf[");
+  buf.put_u64_dec(static_cast<uint64_t>(buf_off1 / 4u));
+  buf.put_str("] = ");
   buf.put_imm_val(buf_val1);
   buf.put_char(';');
 
   buf.begin_line(base_addr + 18ULL * 4ULL);  // [18] bl target3
-  buf.put_str("    x0_5 = sub_");
+  buf.put_str("    sub_");
   buf.put_u64_hex_upper(target3);
-  buf.put_str("((sp - 0x");
-  buf.put_u64_hex_upper(static_cast<uint64_t>(sp_ptr_disp));
-  buf.put_str("), ");
+  if (!need_u8_ptr) {
+    buf.put_str("(&local_buf[");
+    buf.put_u64_dec(static_cast<uint64_t>(buf_ptr_off / 4u));
+    buf.put_str("], ");
+  } else {
+    buf.put_str("((uint8_t *)local_buf + ");
+    buf.put_u64_dec(static_cast<uint64_t>(buf_ptr_off));
+    buf.put_str(", ");
+  }
   buf.put_imm_val(arg3_1);
   buf.put_str(");");
 
   buf.begin_line(base_addr + 21ULL * 4ULL);  // [21] ret
-  buf.put_str(js_parity ? "    return (uint32)var_" : "    return var_");
+  buf.put_str("    return var_");
   buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
   buf.put_char(';');
 
