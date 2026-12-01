@@ -13,6 +13,8 @@ struct StackWebScratch {
   uint32_t slot_uf[kMaxSlots];
   uint8_t slot_processed[kMaxSlots];
   uint8_t slot_unbounded_buf[kMaxSlots];
+  uint8_t slot_has_rw[kMaxSlots];
+  uint8_t slot_has_w0_addr_of[kMaxSlots];
 
   uint32_t group_access_idx[kMaxAccesses];
 
@@ -22,6 +24,7 @@ struct StackWebScratch {
   uint32_t seg_last_idx[kMaxDefsPerSlot + 1u];
   uint16_t seg_width[kMaxDefsPerSlot + 1u];
   uint32_t seg_type_id[kMaxDefsPerSlot + 1u];
+  uint8_t seg_init_store[kMaxDefsPerSlot + 1u];
 
   uint32_t uf_parent[kMaxDefsPerSlot + 1u];
   uint32_t access_seg[kMaxAccesses];
@@ -162,6 +165,8 @@ int32_t hex_stack_web_split(
     s.slot_uf[u] = u;
     s.slot_processed[u] = 0u;
     s.slot_unbounded_buf[u] = 0u;
+    s.slot_has_rw[u] = 0u;
+    s.slot_has_w0_addr_of[u] = 0u;
   }
   for (uint32_t i = 0u; i < access_count; ++i) {
     const int32_t off = accesses[i].stack_offset;
@@ -173,6 +178,10 @@ int32_t hex_stack_web_split(
         (accesses[i].width_bytes == 0u &&
          (accesses[i].flags &
           (HEX_STACK_ACCESS_FLAG_RANGE_BUFFER | HEX_STACK_ACCESS_FLAG_ESCAPED)) != 0u);
+    const bool is_rw =
+        accesses[i].kind == HEX_STACK_ACCESS_LOAD || accesses[i].kind == HEX_STACK_ACCESS_STORE;
+    const bool is_w0_addr_of =
+        accesses[i].kind == HEX_STACK_ACCESS_ADDR_OF && accesses[i].width_bytes == 0u;
     for (uint32_t u = 0u; u < unique_count; ++u) {
       if (s.unique_offsets[u] == off) {
         if (end > s.slot_max_end[u]) {
@@ -181,8 +190,21 @@ int32_t hex_stack_web_split(
         if (is_unbounded_buf) {
           s.slot_unbounded_buf[u] = 1u;
         }
+        if (is_rw) {
+          s.slot_has_rw[u] = 1u;
+        }
+        if (is_w0_addr_of) {
+          s.slot_has_w0_addr_of[u] = 1u;
+        }
         break;
       }
+    }
+  }
+  // An unknown-width ADDR_OF with zero direct scalar R/W at its base offset (e.g., `init(&s)`)
+  // can alias higher struct fields v > u; mark it conservatively as unbounded.
+  for (uint32_t u = 0u; u < unique_count; ++u) {
+    if (s.slot_has_w0_addr_of[u] && !s.slot_has_rw[u]) {
+      s.slot_unbounded_buf[u] = 1u;
     }
   }
 
@@ -452,6 +474,7 @@ int32_t hex_stack_web_split(
         s.seg_last_idx[cur_seg] = acc.inst_idx;
         s.seg_width[cur_seg] = acc.width_bytes;
         s.seg_type_id[cur_seg] = acc.type_id;
+        s.seg_init_store[cur_seg] = 1u;
         s.uf_parent[cur_seg] = cur_seg;
         s.access_seg[k] = cur_seg;
       } else {
@@ -462,6 +485,7 @@ int32_t hex_stack_web_split(
           s.seg_last_idx[cur_seg] = acc.inst_idx;
           s.seg_width[cur_seg] = acc.width_bytes;
           s.seg_type_id[cur_seg] = acc.type_id;
+          s.seg_init_store[cur_seg] = 0u;
           s.uf_parent[cur_seg] = cur_seg;
           s.access_seg[k] = cur_seg;
         } else {
@@ -507,7 +531,7 @@ int32_t hex_stack_web_split(
         out.first_use_idx = s.seg_first_idx[i];
         out.last_use_idx = s.seg_last_idx[i];
         out.width_bytes = s.seg_width[i];
-        out.flags = HEX_STACK_WEB_FLAG_NONE;
+        out.flags = s.seg_init_store[i] ? HEX_STACK_WEB_FLAG_INIT_STORE : HEX_STACK_WEB_FLAG_NONE;
         out.type_id = s.seg_type_id[i];
         out.reserved_ = 0u;
       } else {
@@ -522,6 +546,7 @@ int32_t hex_stack_web_split(
           out.type_id = s.seg_type_id[i];
         }
         out.flags |= HEX_STACK_WEB_FLAG_MERGED_OVERLAP | HEX_STACK_WEB_FLAG_MULTI_DEF;
+        if (!s.seg_init_store[i]) out.flags &= static_cast<uint16_t>(~HEX_STACK_WEB_FLAG_INIT_STORE);
       }
     }
 
