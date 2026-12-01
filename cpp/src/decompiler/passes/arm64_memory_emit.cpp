@@ -251,7 +251,7 @@ bool emit_expr_iterative(Arena& arena,
           if (!append_u64_dec(out, static_cast<uint64_t>(ip) + 1ULL)) return false;
           if (!append_ch(out, ']')) return false;
         } else {
-          if (!append_cstr(out, e.bits == 32u ? "((uint32_t *)(uintptr_t)a" : "((uint64 *)(uintptr_t)a")) return false;
+          if (!append_cstr(out, e.bits == 32u ? "((uint32_t *)a" : "((uint64 *)a")) return false;
           if (!append_u64_dec(out, static_cast<uint64_t>(bp) + 1ULL)) return false;
           if (!append_cstr(out, ")[a")) return false;
           if (!append_u64_dec(out, static_cast<uint64_t>(ip) + 1ULL)) return false;
@@ -1062,7 +1062,7 @@ HexStatus try_emit_arm64_memory(
   const bool need_int32 = (ret_kind == 2u) || any_param_int32;
   const bool need_uint64 = (ret_kind == 3u || any_param_uint64 || slot_count > 0u || any_struct);
   const bool need_uint32_t = uses_u32_deref || any_param_uint32;
-  const bool need_uintptr = uses_uintptr || (ret_kind == 1u);
+  const bool need_uintptr = false;
 
   Vec<char> text(&emit_arena);
   if (!text.reserve(512)) return HEX_ERR_OOM;
@@ -1249,8 +1249,7 @@ HexStatus try_emit_arm64_memory(
   if (ret_kind == 0u) {
     if (!append_cstr(text, "    return;") || !finish_line()) return HEX_ERR_OOM;
   } else if (ret_kind == 1u) {
-    const bool a1_is_ptr = (ptr_info.depth[0] > 0u || ptr_info.is_struct_ptr[0]);
-    if (!append_cstr(text, a1_is_ptr ? "    return (void *)a1;" : "    return (void *)(uintptr_t)(a1);") || !finish_line()) {
+    if (!append_cstr(text, "    return (void *)a1;") || !finish_line()) {
       return HEX_ERR_OOM;
     }
   } else {
