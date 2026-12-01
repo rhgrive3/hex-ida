@@ -887,9 +887,71 @@ inline uint32_t format_stack_slot_access_at(
       out[pos] = '\0';
       return pos;
     }
-    (void)access_width_bytes;
-    out[0] = '\0';
-    return 0u;
+    if (!is_scalar_slot_width(access_width_bytes) ||
+        rel + static_cast<int64_t>(access_width_bytes) > static_cast<int64_t>(web_width_bytes)) {
+      out[0] = '\0';
+      return 0u;
+    }
+    const char* elem_t = nullptr;
+    switch (access_width_bytes) {
+      case 1u:  elem_t = "uint8_t"; break;
+      case 2u:  elem_t = "uint16_t"; break;
+      case 4u:  elem_t = "uint32_t"; break;
+      case 8u:  elem_t = "uint64_t"; break;
+      case 16u: elem_t = "uint128"; break;
+      default:  out[0] = '\0'; return 0u;
+    }
+    uint32_t tlen = 0u;
+    while (elem_t[tlen] != '\0') ++tlen;
+    if (rel == 0ll) {
+      // `*(T *)arr_<HEX>`
+      const uint32_t total = 2u + tlen + 3u + nlen;
+      if (total + 1u > cap) { out[0] = '\0'; return 0u; }
+      uint32_t pos = 0u;
+      out[pos++] = '*'; out[pos++] = '(';
+      for (uint32_t i = 0u; i < tlen; ++i) out[pos++] = elem_t[i];
+      out[pos++] = ' '; out[pos++] = '*'; out[pos++] = ')';
+      for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+      out[pos] = '\0';
+      return pos;
+    }
+    if ((rel % static_cast<int64_t>(access_width_bytes)) == 0ll) {
+      // `((T *)arr_<HEX>)[idx]`
+      const uint32_t idx = static_cast<uint32_t>(rel / static_cast<int64_t>(access_width_bytes));
+      char digits[10];
+      uint32_t dn = 0u;
+      uint32_t v = idx;
+      do { digits[dn++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u && dn < 10u);
+      const uint32_t total = 2u + tlen + 3u + nlen + 2u + dn + 1u;
+      if (total + 1u > cap) { out[0] = '\0'; return 0u; }
+      uint32_t pos = 0u;
+      out[pos++] = '('; out[pos++] = '(';
+      for (uint32_t i = 0u; i < tlen; ++i) out[pos++] = elem_t[i];
+      out[pos++] = ' '; out[pos++] = '*'; out[pos++] = ')';
+      for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+      out[pos++] = ')'; out[pos++] = '[';
+      while (dn > 0u) out[pos++] = digits[--dn];
+      out[pos++] = ']';
+      out[pos] = '\0';
+      return pos;
+    }
+    // `*(T *)(arr_<HEX> + rel)`
+    char digits[10];
+    uint32_t dn = 0u;
+    uint32_t v = static_cast<uint32_t>(rel);
+    do { digits[dn++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u && dn < 10u);
+    const uint32_t total = 2u + tlen + 4u + nlen + 3u + dn + 1u;
+    if (total + 1u > cap) { out[0] = '\0'; return 0u; }
+    uint32_t pos = 0u;
+    out[pos++] = '*'; out[pos++] = '(';
+    for (uint32_t i = 0u; i < tlen; ++i) out[pos++] = elem_t[i];
+    out[pos++] = ' '; out[pos++] = '*'; out[pos++] = ')'; out[pos++] = '(';
+    for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+    out[pos++] = ' '; out[pos++] = '+'; out[pos++] = ' ';
+    while (dn > 0u) out[pos++] = digits[--dn];
+    out[pos++] = ')';
+    out[pos] = '\0';
+    return pos;
   }
   return format_stack_slot_access_ex(
       base_off, web_flags, access_kind, web_width_bytes,
