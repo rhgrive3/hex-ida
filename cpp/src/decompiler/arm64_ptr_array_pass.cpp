@@ -1288,9 +1288,20 @@ static bool match_offset_expr(
     return false;
   }
 
-  // 2. Byte pointer (elem_size == 1): only when allow_var_index (`readable_mode`) or simple ident/unwrapped
+  // 2. Byte pointer (elem_size == 1): allow safe non-pointer index expressions even when !allow_var_index
   if (elem_size == 1u) {
-    if (!allow_var_index) return false;
+    if (!allow_var_index) {
+      bool safe = is_simple_ident(src, s);
+      if (!safe && s.len >= 4u && src[s.off + s.len - 1u] == ']' &&
+          src[s.off] != '&' && src[s.off] != '"' && !has_lower_prec_than_mul(src, s)) {
+        safe = true;
+      }
+      if (!safe) return false;
+      *out_kind = EditKind::DEREF_EXPR_IDX;
+      *out_num = 0ULL;
+      *out_expr = s;
+      return true;
+    }
     *out_kind = EditKind::DEREF_EXPR_IDX;
     *out_num = 0ULL;
     *out_expr = unwrap_index_casts(src, s);
@@ -2093,6 +2104,7 @@ struct CastOperand {
   uint64_t lit_val;
   bool has_postfix;
   CastType next_cast;
+  Slice ident_slice;
 };
 
 static CastOperand inspect_cast_operand(const char* src, uint32_t body_end, uint32_t op_start) {
@@ -2125,6 +2137,16 @@ static CastOperand inspect_cast_operand(const char* src, uint32_t body_end, uint
     if (after < body_end && (src[after] == '[' || src[after] == '(' || src[after] == '.' ||
                              (src[after] == '-' && after + 1u < body_end && src[after + 1u] == '>'))) {
       op.has_postfix = true;
+    } else {
+      Slice inner_unwrapped = strip_outer_parens(src, {p, op.end - p});
+      uint64_t val = 0ULL;
+      if (parse_u64_lit(src, inner_unwrapped, &val)) {
+        op.kind = OpKind::INT_LIT;
+        op.lit_val = val;
+      } else if (is_simple_ident(src, inner_unwrapped)) {
+        op.kind = OpKind::IDENT;
+        op.ident_slice = inner_unwrapped;
+      }
     }
     return op;
   }
@@ -2136,6 +2158,7 @@ static CastOperand inspect_cast_operand(const char* src, uint32_t body_end, uint
     if (is_keyword(src, id)) return op;
     op.kind = OpKind::IDENT;
     op.end = q;
+    op.ident_slice = {p, q - p};
     uint32_t after = q;
     while (after < body_end && is_space(src[after])) ++after;
     if (after < body_end && src[after] == '[') {
@@ -2548,7 +2571,7 @@ static bool strip_redundant_casts_pass_b(
 
     // Rule B2: Identity cast on already-typed variable/param `(T)v` -> `v`
     if (!should_strip && op.kind == OpKind::IDENT && !op.has_postfix) {
-      int32_t vi = find_decl_var(in, dvars, dvar_count, {op.start, op.end - op.start});
+      int32_t vi = find_decl_var(in, dvars, dvar_count, op.ident_slice);
       if (vi >= 0) {
         const CastType& vt = dvars[vi].type;
         if (same_cast_type(ct, vt)) {
@@ -2717,11 +2740,15 @@ static bool strip_redundant_casts_pass_b(
       while (after_op < body_end && is_space(in[after_op])) ++after_op;
       if (after_op < body_end && in[after_op] == ';') {
         // Check `return (R)expr;`
-        if (ret_type.valid && same_cast_type(ct, ret_type) && prev_nb >= body_start + 6u) {
+        if (ret_type.valid &&
+            (same_cast_type(ct, ret_type) ||
+             (!ret_type.is_ptr && !ret_type.is_float && !ct.is_float &&
+              ct.size >= ret_type.size && ret_type.size >= 4u)) &&
+            prev_nb >= body_start + 6u) {
           uint32_t kw_start = prev_nb;
           while (kw_start > body_start && is_ident_char(in[kw_start - 1u])) --kw_start;
           if (slice_eq_cstr(in, {kw_start, prev_nb - kw_start}, "return")) {
-            if (expr_is_provably_non_pointer(in, {op.start, op.end - op.start}, dvars, dvar_count)) {
+            if (expr_is_provably_non_float_non_ptr(in, {op.start, op.end - op.start}, dvars, dvar_count)) {
               should_strip = true;
             }
           }
@@ -2795,8 +2822,11 @@ static bool strip_redundant_casts_pass_b(
             while (lhs_start > body_start && is_ident_char(in[lhs_start - 1u])) --lhs_start;
             if (lhs_end > lhs_start) {
               int32_t vi = find_decl_var(in, dvars, dvar_count, {lhs_start, lhs_end - lhs_start});
-              if (vi >= 0 && same_cast_type(ct, dvars[vi].type) &&
-                  expr_is_provably_non_pointer(in, {op.start, op.end - op.start}, dvars, dvar_count)) {
+              if (vi >= 0 && dvars[vi].type.valid &&
+                  (same_cast_type(ct, dvars[vi].type) ||
+                   (!dvars[vi].type.is_ptr && !dvars[vi].type.is_float && !ct.is_float &&
+                    ct.size >= dvars[vi].type.size && dvars[vi].type.size >= 4u)) &&
+                  expr_is_provably_non_float_non_ptr(in, {op.start, op.end - op.start}, dvars, dvar_count)) {
                 should_strip = true;
               }
             }
@@ -2811,7 +2841,7 @@ static bool strip_redundant_casts_pass_b(
           !op.next_cast.is_uintptr && ct.size >= op.next_cast.size) {
         should_strip = true;
       } else if (op.kind == OpKind::IDENT && !op.has_postfix) {
-        int32_t vi = find_decl_var(in, dvars, dvar_count, {op.start, op.end - op.start});
+        int32_t vi = find_decl_var(in, dvars, dvar_count, op.ident_slice);
         if (vi >= 0 && dvars[vi].type.valid && !dvars[vi].type.is_ptr && !dvars[vi].type.is_float &&
             ct.size >= dvars[vi].type.size && ct.sign_kind == dvars[vi].type.sign_kind) {
           uint32_t after_op = op.end;
