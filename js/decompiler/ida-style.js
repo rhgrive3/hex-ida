@@ -6757,6 +6757,230 @@ function cleanupReexecutableCasts(lines) {
     }
   }
 
+  // Narrow single-function uint64 locals that only ever hold & use 32-bit values,
+  // fold dead SUBS stores before `if (__cc_K)`, and strip redundant 32-bit casts.
+  {
+    const narrowStartRe = /^(\s*)uint64(?:_t)?\s+([^;]+);(\s*\/\/.*)?$/;
+    // Process each function body independently
+    let fnStart = 0;
+    while (fnStart < out.length) {
+      let openBrace = -1;
+      let fnRetIs32 = false;
+      for (let i = fnStart; i < out.length; i += 1) {
+        const ti = getText(out[i]);
+        if (ti.trim() === '{' && (typeof out[i] === 'string' ? ti.startsWith('{') : (out[i].indent || 0) === 0)) {
+          openBrace = i;
+          if (i > 0) {
+            const sigT = getText(out[i - 1]).trim();
+            if (/^(?:static\s+)?(?:int|int32_t|uint32_t|unsigned\s+int)\s+[A-Za-z_]/.test(sigT)) fnRetIs32 = true;
+          }
+          break;
+        }
+      }
+      if (openBrace < 0) break;
+      let closeBrace = -1;
+      for (let i = openBrace + 1; i < out.length; i += 1) {
+        if (isTopClose(out[i], getText(out[i]))) { closeBrace = i; break; }
+      }
+      if (closeBrace < 0) break;
+
+      // 1. Collect uint64 local declarations in this function
+      const u64DeclLine = new Map(); // varName -> lineIdx
+      const fnVarsU32 = new Set(varsU32);
+      const fnVarsI32 = new Set(varsI32);
+      for (let i = openBrace + 1; i < closeBrace; i += 1) {
+        const ti = getText(out[i]);
+        const m = narrowStartRe.exec(ti);
+        if (!m || m[2].includes('*') || m[2].includes('[')) continue;
+        for (const part of m[2].split(',')) {
+          const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.+))?$/.exec(part.trim());
+          if (!vm) continue;
+          const vn = vm[1];
+          if (vn === 'sp' || vn === 'stack_ptr' || vn.startsWith('__hex_') || vn.startsWith('__cc_')) continue;
+          if (!u64DeclLine.has(vn)) u64DeclLine.set(vn, { lineIdx: i, init: vm[2] ? vm[2].trim() : null });
+        }
+      }
+
+      const isBounded32Rhs = (rhs) => {
+        const r = rhs.trim();
+        if (/^(?:0x[0-9A-Fa-f]+|\d+)(?:[uU]|ULL|UL|LL|L)?$/.test(r)) {
+          try { const v = BigInt(r.replace(/[uUlL]+$/, '')); return v >= 0n && v <= 0xFFFFFFFFn; } catch { return false; }
+        }
+        if (/^-(?:0x[0-9A-Fa-f]+|\d+)$/.test(r)) {
+          try { const v = BigInt(r); return v >= -2147483648n && v <= 2147483647n; } catch { return false; }
+        }
+        if (/^\((?:uint32_t|int32_t|int|uint16_t|int16_t|uint8_t|int8_t)\)/.test(r)) return true;
+        if (/^\*\(\s*(?:uint32_t|int32_t|int|uint16_t|int16_t|uint8_t|int8_t)\s*\*\s*\)/.test(r)) return true;
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(r) && (fnVarsU32.has(r) || fnVarsI32.has(r))) return true;
+        return false;
+      };
+
+      const promotedU32 = new Set();
+      const promotedI32 = new Set();
+      for (const [vn, info] of u64DeclLine) {
+        if (info.init !== null && !isBounded32Rhs(info.init)) continue;
+        const wordRe = new RegExp(`\\b${vn}\\b`);
+        const lhsAssignRe = new RegExp(`^\\s*${vn}\\s*(=|\\+=|-=|\\*=|&=|\\|=|\\^=|<<=|>>=)(?!=)`);
+        let ok = true;
+        let has32Cast = false;
+        let hasI32Cast = false;
+        let hasU32Cast = false;
+        let hasWrapArith = false;
+        let hasUnsignedCmp = false;
+        for (let i = openBrace + 1; i < closeBrace; i += 1) {
+          if (i === info.lineIdx) continue;
+          const ti = getText(out[i]);
+          if (!wordRe.test(ti)) continue;
+          // Reject address-taken, pointer deref, pointer cast, 64-bit shift, varargs %l
+          if (new RegExp(`&\\s*${vn}\\b`).test(ti)) { ok = false; break; }
+          if (new RegExp(`\\*\\([^)]*\\*\\)[^;]*\\b${vn}\\b`).test(ti) && !new RegExp(`^\\s*${vn}\\s*=\\s*\\*\\(`).test(ti)) { ok = false; break; }
+          if (new RegExp(`\\((?:uintptr_t|intptr_t|void\\s*\\*|char\\s*\\*|const\\s+char\\s*\\*|const\\s+void\\s*\\*)\\)\\s*(?:\\(\\s*)?${vn}\\b`).test(ti)) { ok = false; break; }
+          if (new RegExp(`\\b${vn}\\s*(?:->|\\[)`).test(ti)) { ok = false; break; }
+          if (new RegExp(`\\b${vn}\\s*(?:>>|<<)\\s*(?:3[2-9]|[4-9]\\d)`).test(ti)) { ok = false; break; }
+          if (/\b(?:printf|fprintf|sprintf|snprintf|scanf|sscanf)\s*\([^;]*%[^"%]*l/.test(ti)) { ok = false; break; }
+          if (new RegExp(`\\b(?:int64_t|uint64|uint64_t)\\s*\\)\\s*${vn}\\b`).test(ti)) { ok = false; break; }
+          if (new RegExp(`0x[0-9A-Fa-f]{9,}|\\d+ULL\\b`).test(ti) && !new RegExp(`^\\s*${vn}\\s*=\\s*0ULL\\s*;`).test(ti)) { ok = false; break; }
+
+          const am = lhsAssignRe.exec(ti);
+          if (am) {
+            if (am[1] !== '=') { ok = false; break; } // compound assign on uint64 may rely on 64-bit wrap
+            const eqIdx = ti.indexOf('=');
+            const rhs = ti.slice(eqIdx + 1).replace(/;(\s*\/\/.*)?$/, '').trim();
+            if (!isBounded32Rhs(rhs)) { ok = false; break; }
+            if (rhs.includes('(uint32_t)')) { has32Cast = true; hasU32Cast = true; }
+            if (rhs.includes('(int32_t)') || rhs.includes('(int)')) { has32Cast = true; hasI32Cast = true; }
+            if (/[+\-*]|<</.test(rhs)) hasWrapArith = true;
+          } else {
+            if (new RegExp(`\\(uint32_t\\)\\s*${vn}\\b`).test(ti)) { has32Cast = true; hasU32Cast = true; }
+            if (new RegExp(`\\((?:int32_t|int)\\)\\s*${vn}\\b`).test(ti)) { has32Cast = true; hasI32Cast = true; }
+            if (new RegExp(`\\b${vn}\\s*[<>]=?\\s*`).test(ti) && !new RegExp(`\\(int(?:32_t)?\\)\\s*${vn}\\s*[<>]=?`).test(ti)) hasUnsignedCmp = true;
+            if (new RegExp(`\\b${vn}\\s*(?:[+\\-*]|<<)`).test(ti)) hasWrapArith = true;
+          }
+        }
+        if (ok && has32Cast) {
+          if (hasI32Cast && !hasU32Cast && !hasWrapArith && !hasUnsignedCmp) {
+            promotedI32.add(vn);
+            fnVarsI32.add(vn);
+          } else {
+            promotedU32.add(vn);
+            fnVarsU32.add(vn);
+          }
+        }
+      }
+
+      // Apply promoted uint32_t / int32_t decl splits
+      if (promotedU32.size > 0 || promotedI32.size > 0) {
+        const extraDecls = [];
+        for (let i = openBrace + 1; i < closeBrace; i += 1) {
+          const ti = getText(out[i]);
+          const m = narrowStartRe.exec(ti);
+          if (!m || m[2].includes('*') || m[2].includes('[')) continue;
+          const parts = m[2].split(',').map((x) => x.trim()).filter(Boolean);
+          const keep64 = [];
+          const moveU32 = [];
+          const moveI32 = [];
+          for (const part of parts) {
+            const vm = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+            if (vm && promotedU32.has(vm[1])) moveU32.push(part);
+            else if (vm && promotedI32.has(vm[1])) moveI32.push(part);
+            else keep64.push(part);
+          }
+          if (moveU32.length === 0 && moveI32.length === 0) continue;
+          const ind = m[1];
+          const cmt = m[3] || '';
+          const linesHere = [];
+          if (keep64.length > 0) linesHere.push(`${ind}uint64 ${keep64.join(', ')};${cmt}`);
+          if (moveU32.length > 0) linesHere.push(`${ind}uint32_t ${moveU32.join(', ')};`);
+          if (moveI32.length > 0) linesHere.push(`${ind}int32_t ${moveI32.join(', ')};`);
+          out[i] = setText(out[i], linesHere[0]);
+          for (let k = 1; k < linesHere.length; k += 1) extraDecls.push({ at: i + 1, text: linesHere[k], template: out[i] });
+        }
+        // Splice extra decl lines from bottom to top
+        for (let k = extraDecls.length - 1; k >= 0; k -= 1) {
+          const { at, text, template } = extraDecls[k];
+          out.splice(at, 0, setText(template, text));
+          closeBrace += 1;
+        }
+      }
+
+      // 2. Strip redundant casts across this function using fnVarsU32 / fnVarsI32 / fnRetIs32
+      for (let i = openBrace + 1; i < closeBrace; i += 1) {
+        let s = getText(out[i]);
+        const orig = s;
+        if (!s || /^\s*#/.test(s)) continue;
+        // Collapse nested (T)(uint32_t)x -> (T)x for 32-bit scalar T
+        if (s.includes(')(uint32_t)')) {
+          s = s.replace(/\((key_t|int|int32_t|uint32_t)\)\(uint32_t\)/g, '($1)');
+        }
+        if (fnVarsU32.size > 0 && s.includes('(uint32_t)')) {
+          s = s.replace(/\(uint32_t\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[([.\-])/g, (full, v) => (fnVarsU32.has(v) ? v : full));
+        }
+        if (fnVarsI32.size > 0 && (s.includes('(int32_t)') || s.includes('(int)'))) {
+          s = s.replace(/\((?:int32_t|int)\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[([.\-])/g, (full, v) => (fnVarsI32.has(v) ? v : full));
+        }
+        // Strip outer (uint32_t) on assignment to uint32_t / int32_t var
+        if (s.includes('(uint32_t)')) {
+          const am32 = /^(\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[\d+\])?\s*=\s*)\(uint32_t\)\s*(.+);(\s*\/\/.*)?$/.exec(s);
+          if (am32) {
+            const lhsName = am32[2];
+            const isArrElem = am32[1].includes('[');
+            const okLhs = isArrElem ? (typedArrWidth.get(lhsName)?.width === 4) : (fnVarsU32.has(lhsName) || fnVarsI32.has(lhsName));
+            if (okLhs) {
+              const rhs = am32[3].trim();
+              const hasSignedOp = /\(int(?:32_t)?\)/.test(rhs) ||
+                ([...fnVarsI32].some((iv) => new RegExp(`\\b${iv}\\b`).test(rhs)));
+              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs)) {
+                s = `${am32[1]}${rhs};${am32[4] || ''}`;
+              } else if (/^[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)$/.test(rhs)) {
+                s = `${am32[1]}${rhs};${am32[4] || ''}`;
+              } else if (/^\([^()]+\)$/.test(rhs) && !hasSignedOp) {
+                s = `${am32[1]}${rhs.slice(1, -1)};${am32[4] || ''}`;
+              }
+            }
+          }
+        }
+        // Strip outer (uint32_t) on `return (uint32_t)expr;` when function returns 32-bit int
+        if (fnRetIs32 && s.includes('return ') && s.includes('(uint32_t)')) {
+          const rm32 = /^(\s*return\s+)\(uint32_t\)\s*(.+);(\s*\/\/.*)?$/.exec(s);
+          if (rm32) {
+            const rhs = rm32[2].trim();
+            const hasSignedOp = /\(int(?:32_t)?\)/.test(rhs) ||
+              ([...fnVarsI32].some((iv) => new RegExp(`\\b${iv}\\b`).test(rhs)));
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs)) {
+              s = `${rm32[1]}${rhs};${rm32[3] || ''}`;
+            } else if (/^\([^()]+\)$/.test(rhs) && !hasSignedOp) {
+              s = `${rm32[1]}${rhs.slice(1, -1)};${rm32[3] || ''}`;
+            }
+          }
+        }
+        if (s !== orig) out[i] = setText(out[i], s);
+      }
+
+      // 3. Dead SUBS store elimination: `X = (uint32_t)(X - K);` right before `if ( __cc_N ) return <no X>;`
+      //    when next line after the if overwrites `X = <no X>;`
+      for (let i = openBrace + 1; i + 3 < closeBrace; i += 1) {
+        const t0 = getText(out[i]);
+        const sm = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uint32_t\)\(\1\s*[+-]\s*[^()]+\);\s*$/.exec(t0);
+        if (!sm) continue;
+        const X = sm[1];
+        const t1 = getText(out[i + 1]).trim();
+        if (!/^if\s*\(\s*!?__cc_\d+\s*\)$/.test(t1)) continue;
+        const t2 = getText(out[i + 2]).trim();
+        const xWord = new RegExp(`\\b${X}\\b`);
+        if (!/^return\b/.test(t2) || xWord.test(t2)) continue;
+        const t3 = getText(out[i + 3]).trim();
+        const ovM = new RegExp(`^${X}\\s*=(?!=)(.+);`).exec(t3);
+        if (ovM && !xWord.test(ovM[1])) {
+          out.splice(i, 1);
+          closeBrace -= 1;
+          i -= 1;
+        }
+      }
+
+      fnStart = closeBrace + 1;
+    }
+  }
+
   // Prune dead `reg = (uintptr_t)&global_XXXX;` / `reg = (uint64)&global_XXXX;` left after string literal inlining
   const deadGlobRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\((?:uintptr_t|uint64)\)&global_[0-9A-Fa-f]+;(?:\s*\/\/.*)?$/;
   for (let i = 0; i < out.length; i += 1) {
