@@ -2872,7 +2872,7 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
       ctx.used_types |= kTypeU8;
       if (is_signed) {
         if (w32) { ctx.used_types |= kTypeU32 | kTypeI32; w.puts("(uint32)(int32_t)"); }
-        else { ctx.used_types |= kTypeU64 | kTypeI64; w.puts("(uint64)(int64_t)"); }
+        else { ctx.used_types |= kTypeI64; w.puts("(int64_t)"); }
       }
       if (log2b == 0u) {
         if (is_signed) { ctx.used_types |= kTypeI8; w.puts("*(const int8_t*)("); }

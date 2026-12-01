@@ -5041,8 +5041,9 @@ function foldDeadParamAliasDecls(lines) {
     const tmpWordRe = new RegExp(`\\b${tmp}\\b`);
     let usedLater = false;
     for (let j = i + 2; j < out.length; j += 1) {
-      const tj = getText(out[j]);
-      if (/^\}/.test(tj)) break;
+      const lj = out[j];
+      const tj = getText(lj);
+      if (typeof lj === 'string' ? /^\}/.test(tj) : (lj && lj.indent === 0 && /^\}/.test(tj))) break;
       if (tmpWordRe.test(tj)) { usedLater = true; break; }
     }
     if (usedLater) continue;
@@ -5157,6 +5158,35 @@ function foldDwarfPtrParamShadows(lines) {
 function cleanupReexecutableCasts(lines) {
   const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
   const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
+  const isTopClose = (l, t) => (typeof l === 'string' ? /^\}/.test(t) : (l && l.indent === 0 && /^\}/.test(t)));
+
+  // Collect declared 32-bit scalar vars, typed stack_buf arrays, and typed global arrays.
+  const vars32 = new Set();
+  const typedArrWidth = new Map(); // name -> { elemType, width }
+  const elemWidthMap = new Map([
+    ['uint8_t', 1], ['int8_t', 1], ['char', 1], ['unsigned char', 1],
+    ['uint16_t', 2], ['int16_t', 2], ['short', 2], ['unsigned short', 2],
+    ['uint32_t', 4], ['int32_t', 4], ['uint32', 4], ['int32', 4], ['int', 4], ['unsigned int', 4], ['float', 4],
+    ['uint64_t', 8], ['int64_t', 8], ['uint64', 8], ['int64', 8], ['double', 8],
+  ]);
+  for (const line of lines) {
+    const t = getText(line);
+    // Typed global or local array: `static const uint32_t global_2B04[...]` or `uint32_t stack_buf[16]`
+    const am = /^\s*(?:static\s+)?(?:const\s+)?(uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|int|float|double|char)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*\d+\s*\]/.exec(t);
+    if (am && elemWidthMap.has(am[1])) {
+      typedArrWidth.set(am[2], { elemType: am[1], width: elemWidthMap.get(am[1]) });
+      continue;
+    }
+    // 32-bit scalar local decls (may have comma-separated vars like `int a = 0, b = 1;`)
+    const dm = /^\s*(?:unsigned\s+|signed\s+)?(int|uint32_t|int32_t|uint32|int32)\s+([^;]+);/.exec(t);
+    if (dm && !dm[2].includes('*') && !dm[2].includes('[')) {
+      for (const part of dm[2].split(',')) {
+        const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+        if (vm) vars32.add(vm[1]);
+      }
+    }
+  }
+
   const out = lines.map((line) => {
     const t = getText(line);
     if (!t || /^\s*#/.test(t) || /^\s*typedef\b/.test(t) || /^\s*static\s+_Alignas/.test(t)) return line;
@@ -5164,12 +5194,75 @@ function cleanupReexecutableCasts(lines) {
     // Collapse redundant double pointer/integer casts: (uint64)(uintptr_t) -> (uint64), (void *)(uintptr_t) -> (void *), etc.
     s = s.replace(/\(uint64\)\(uintptr_t\)(?!malloc\b)/g, '(uint64)');
     s = s.replace(/\((const\s+)?(void|char|FILE|time_t)\s*\*\*?\)\(uintptr_t\)/g, '($1$2 *)');
-    // Fix accidental `char * *` -> `char **` if ** matched
     s = s.replace(/\((const\s+)?(char)\s*\*\s*\*\)\(uintptr_t\)/g, '($1$2 **)');
     // Strip redundant (size_t) on simple integer identifiers/literals in call arguments
     s = s.replace(/(?<!\bmalloc)([(,]\s*)\(size_t\)\s*([A-Za-z_][A-Za-z0-9_]*|\d+)(?=\s*[,)])/g, '$1$2');
     // Strip redundant (const char *) before string literals
     s = s.replace(/\(\s*const\s+char\s*\*\s*\)\s*(?=")/g, '');
+    // Strip redundant (int64_t) / (void)(uint64)(int64_t) on printf-family calls
+    s = s.replace(/=\s*\(int64_t\)\s*((?:printf|__printf_chk|fprintf|__fprintf_chk|sprintf|__sprintf_chk|snprintf|__snprintf_chk|puts|putchar)\s*\()/g, '= $1');
+    s = s.replace(/^(\s*)\(void\)(?:\(uint64\))?(?:\(int64_t\))?\s*((?:printf|__printf_chk|fprintf|__fprintf_chk|sprintf|__sprintf_chk|snprintf|__snprintf_chk|puts|putchar)\s*\()/g, '$1$2');
+    // Strip redundant (uint32_t) on assignments to 32-bit scalar variables: `v = (uint32_t)expr;`
+    const am32 = /^(\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)\(uint32_t\)\s*(.+);(\s*\/\/.*)?$/.exec(s);
+    if (am32 && vars32.has(am32[2])) {
+      const rhs = am32[3];
+      // Safe when rhs is a call or a single parenthesized expression (not `+` outside parens)
+      if (/^[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)$/.test(rhs)) {
+        s = `${am32[1]}${rhs};${am32[4] || ''}`;
+      }
+    }
+    // Rewrite typed array accesses: `*(T *)((uintptr_t)&?arr + off)` -> `arr[off/W]` and `*(T *)((uintptr_t)&?arr + idx * W)` -> `arr[idx]`
+    if (typedArrWidth.size > 0 && s.includes('*)(')) {
+      s = s.replace(/\*\(\s*(uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|int|float|double|char)\s*\*\s*\)\s*\(\s*(?:\(uintptr_t\)\s*)?(&)?([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*([^()]+)\)/g, (full, castType, amp, arrName, offExpr) => {
+        const info = typedArrWidth.get(arrName);
+        if (!info) return full;
+        const cw = elemWidthMap.get(castType);
+        if (!cw || cw !== info.width) return full;
+        // Only allow exact same signedness/floatness (or uint32_t/int32_t/int on store/load when same type)
+        const sameType = (castType === info.elemType) ||
+          (castType === 'uint64_t' && info.elemType === 'uint64') ||
+          (castType === 'uint64' && info.elemType === 'uint64_t') ||
+          (castType === 'int32_t' && info.elemType === 'int') ||
+          (castType === 'int' && info.elemType === 'int32_t');
+        if (!sameType) return full;
+        const oe = offExpr.trim();
+        // Case 1: constant byte offset (decimal or hex)
+        if (/^(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*$/.test(oe)) {
+          const val = parseInt(oe.replace(/[uUlL]+$/, ''), 0);
+          if (Number.isFinite(val) && val >= 0 && val % cw === 0) {
+            return `${arrName}[${val / cw}]`;
+          }
+          return full;
+        }
+        // Case 2: single scaled index: `idx * W` or `W * idx`
+        let m2 = /^([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*$/.exec(oe);
+        if (m2 && Number(m2[2]) >= cw && Number(m2[2]) % cw === 0) {
+          const factor = Number(m2[2]) / cw;
+          return factor === 1 ? `${arrName}[${m2[1]}]` : `${arrName}[${m2[1]} * ${factor}]`;
+        }
+        m2 = /^(\d+)[uUlL]*\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(oe);
+        if (m2 && Number(m2[1]) >= cw && Number(m2[1]) % cw === 0) {
+          const factor = Number(m2[1]) / cw;
+          return factor === 1 ? `${arrName}[${m2[2]}]` : `${arrName}[${factor} * ${m2[2]}]`;
+        }
+        // Case 3: 2D scaled index: `C1 * i + j * W` or `i * C1 + j * W`
+        const m3 = /^(?:(\d+)[uUlL]*\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*)\s*\+\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*$/.exec(oe);
+        if (m3) {
+          const c1 = Number(m3[1] || m3[4]);
+          const i1 = m3[2] || m3[3];
+          const i2 = m3[5];
+          const c2 = Number(m3[6]);
+          if (c1 >= cw && c1 % cw === 0 && c2 === cw) {
+            return `${arrName}[${c1 / cw} * ${i1} + ${i2}]`;
+          }
+        }
+        // Case 4: byte-width array (`cw === 1`) with simple identifier offset
+        if (cw === 1 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(oe)) {
+          return `${arrName}[${oe}]`;
+        }
+        return full;
+      });
+    }
     return s === t ? line : setText(line, s);
   });
   // Prune dead `reg = (uintptr_t)&global_XXXX;` / `reg = (uint64)&global_XXXX;` left after string literal inlining
@@ -5183,9 +5276,8 @@ function cleanupReexecutableCasts(lines) {
     let usedBeforeKill = false;
     for (let j = i + 1; j < out.length; j += 1) {
       const tj = getText(out[j]);
-      if (/^\}/.test(tj)) break;
+      if (isTopClose(out[j], tj)) break;
       if (regAssign.test(tj)) {
-        // Check RHS does not read reg
         const rhs = tj.slice(tj.indexOf('=') + 1);
         if (regWord.test(rhs)) usedBeforeKill = true;
         break;

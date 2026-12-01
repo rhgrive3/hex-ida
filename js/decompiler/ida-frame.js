@@ -1200,7 +1200,7 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
   const castPat = String.raw`(?:\(\s*(?:uint64_t|uint64|int64_t|int64|uint32_t|int32_t|size_t|uintptr_t)\s*\)\s*)*`;
 
   const makeScaledRe = (ptrPat) => new RegExp(
-    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*\(uintptr_t\)\s*\(\s*(?:\(\s*)*(?:\(uintptr_t\)\s*\(\s*)?${ptrPat}(?:\s*\+\s*(\d+))?(?:\s*\))*\s*\)\s*\+\s*\(?\s*(?:(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*<<\s*${shift}[uUlL]*|(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*|(\d+)[uUlL]*\s*\*\s*(${castPat}[A-Za-z_][A-Za-z0-9_]*))\s*\)?\s*\)`,
+    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*(?:\(uintptr_t\)\s*)?\(?\s*${ptrPat}(?:\s*\+\s*(\d+))?\s*\)?\s*\+\s*\(?\s*(?:(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*<<\s*${shift}[uUlL]*|(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*|(\d+)[uUlL]*\s*\*\s*(${castPat}[A-Za-z_][A-Za-z0-9_]*))\s*\)?\s*\)`,
     'g',
   );
 
@@ -1211,7 +1211,7 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
   };
 
   const directScaledRe = makeScaledRe(bufName);
-  const aliasAssignRe = new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uintptr_t\)\s*\(\s*${bufName}(?:\s*\+\s*(\d+))?\s*\);$`);
+  const aliasAssignRe = new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uintptr_t\)\s*\(?\s*${bufName}(?:\s*\+\s*(\d+))?\s*\)?;$`);
 
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
