@@ -13,12 +13,13 @@ import {
 } from '../../js/analysis/signature/hex-sig-extractor.js';
 import { encodeHsig1Pack } from '../../js/analysis/signature/hex-sig-pack.js';
 import { HEXSIG_HUB_SCHEMA } from '../../js/analysis/signature/hexsig-hub-loader.js';
+import { ensureHexSigWasmReady } from '../../js/core/hex-engine-bridge.js';
 import {
   stripArm64LandingPads,
   normalizeArm64Slice,
   loadLocalArm64Packs,
   runLocalHexSigScan,
-} from '../../js/analysis/signature/hexsig-node-runner.js';
+} from '../../js/analysis/signature/hexsig-wasm-runner.js';
 
 const { Words } = globalThis;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -115,6 +116,7 @@ test('runLocalHexSigScan matches synthetic arm64 functions with and without lead
     0xd65f03c0, // ret
   ];
   const baseBytes = wordsToBytes(baseBodyWords);
+  await ensureHexSigWasmReady();
   const norm = normalizeArm64Slice(baseBytes, 32);
 
   // Build temporary HSIG1 pack containing this synthetic signature
@@ -226,8 +228,8 @@ test('runLocalHexSigScan matches synthetic arm64 functions with and without lead
   }
 });
 
-test('generated dist/hexsig-hub glibc-arm64 pack loads cleanly and contains core glibc/libm symbols', () => {
-  const idx = loadLocalArm64Packs();
+test('generated dist/hexsig-hub glibc-arm64 pack loads cleanly and contains core glibc/libm symbols', async () => {
+  const idx = await loadLocalArm64Packs();
   assert.ok(idx.packs.length >= 1, 'expected at least 1 glibc-arm64 pack');
   assert.ok(idx.entries.length >= 1500, `expected >= 1500 entries, got ${idx.entries.length}`);
   const names = new Set(idx.entries.map((e) => e.symbolName));

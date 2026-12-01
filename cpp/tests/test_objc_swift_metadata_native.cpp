@@ -1,0 +1,245 @@
+#include <vector>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+extern "C" {
+uint32_t hex_swift_unwrap_arm64_thunk_batch(
+    const uint8_t* code_buf,
+    uint32_t code_buf_len,
+    const uint8_t* reqs_ptr,
+    uint32_t req_count,
+    const uint8_t* stub_ranges_ptr,
+    uint32_t stub_range_count,
+    uint32_t arch_flags,
+    uint8_t* out_ptr,
+    uint32_t max_out);
+
+uint32_t hex_swift_resolve_vtable_labels_batch(
+    const uint8_t* methods_ptr,
+    uint32_t method_count,
+    uint8_t* out_ptr,
+    uint32_t max_out);
+}
+
+namespace {
+
+void write_u32(uint8_t* p, uint32_t off, uint32_t v) {
+  p[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+  p[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  p[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  p[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void write_u64(uint8_t* p, uint32_t off, uint64_t v) {
+  write_u32(p, off + 0, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+  write_u32(p, off + 4, static_cast<uint32_t>(v >> 32));
+}
+
+uint32_t read_u32(const uint8_t* p, uint32_t off) {
+  return static_cast<uint32_t>(p[off]) |
+         (static_cast<uint32_t>(p[off + 1]) << 8) |
+         (static_cast<uint32_t>(p[off + 2]) << 16) |
+         (static_cast<uint32_t>(p[off + 3]) << 24);
+}
+
+uint16_t read_u16(const uint8_t* p, uint32_t off) {
+  return static_cast<uint16_t>(p[off]) |
+         static_cast<uint16_t>(static_cast<uint16_t>(p[off + 1]) << 8);
+}
+
+uint32_t enc_b(int32_t disp_bytes, bool link) {
+  const uint32_t imm26 = static_cast<uint32_t>(disp_bytes >> 2) & 0x03FFFFFFu;
+  return (link ? 0x94000000u : 0x14000000u) | imm26;
+}
+
+void test_boundaries_and_max_out() {
+  uint8_t dummy[32] = {};
+  assert(hex_swift_unwrap_arm64_thunk_batch(nullptr, 16u, dummy, 1u, nullptr, 0u, 0u, dummy, 1u) == 0u);
+  assert(hex_swift_unwrap_arm64_thunk_batch(dummy, 16u, dummy, 1u, nullptr, 0u, 0u, dummy, 0u) == 0u);
+  assert(hex_swift_resolve_vtable_labels_batch(nullptr, 1u, dummy, 1u) == 0u);
+  assert(hex_swift_resolve_vtable_labels_batch(dummy, 1u, dummy, 0u) == 0u);
+}
+
+void test_three_modes_and_inline_rejections() {
+  // Stub range: [0x20000, 0x21000)
+  uint8_t stubs[16] = {};
+  write_u64(stubs, 0, 0x20000ULL);
+  write_u64(stubs, 8, 0x21000ULL);
+
+  // Code buffer holding 5 cases (each 32 bytes):
+  // 0: mode 0 (arm64e PAC witness thunk: pacibsp; bl +0x100; retab) -> valid 0x10104
+  // 1: mode 1 (valid __deallocating_deinit: pacibsp; bl +0x200 (0x10204); b +0xFFFC -> 0x20004 stub) -> valid 0x10204
+  // 2: mode 1 (inline deinit with LDP x1, x2, [x0] before BL) -> REJECTED
+  // 3: mode 2 (valid __allocating_init: bl stub 0x20000; b init 0x10500) -> valid 0x10500
+  // 4: mode 2 (inline init with STP x1, x2, [x0] after alloc BL) -> REJECTED
+  uint8_t code[160] = {};
+  // Case 0 @ VA 0x10000
+  write_u32(code, 0, 0xD503237Fu);         // pacibsp
+  write_u32(code, 4, enc_b(0x100, true));  // bl 0x10104
+  write_u32(code, 8, 0xD65F0FFFu);         // retab
+
+  // Case 1 @ VA 0x10000
+  write_u32(code, 32, 0xD503237Fu);         // pacibsp
+  write_u32(code, 36, enc_b(0x200, true));  // bl 0x10204 (non-stub)
+  write_u32(code, 40, enc_b(0x10000, false)); // b 0x20008 (stub)
+
+  // Case 2 @ VA 0x10000 (inline LDP [x0])
+  write_u32(code, 64, 0xA9400801u);         // ldp x1, x2, [x0]
+  write_u32(code, 68, enc_b(0x200, true));  // bl 0x10204
+  write_u32(code, 72, enc_b(0x10000, false)); // b 0x20008
+
+  // Case 3 @ VA 0x10000 (valid __allocating_init)
+  write_u32(code, 96, enc_b(0x10000, true)); // bl 0x20000 (stub)
+  write_u32(code, 100, enc_b(0x4FC, false)); // b 0x10500 (non-stub)
+
+  // Case 4 @ VA 0x10000 (inline STP [x0] after alloc)
+  write_u32(code, 128, enc_b(0x10000, true)); // bl 0x20000 (stub)
+  write_u32(code, 132, 0xA9000801u);          // stp x1, x2, [x0]
+  write_u32(code, 136, enc_b(0x4F8, false));  // b 0x10500
+
+  uint8_t reqs[5 * 24] = {};
+  uint32_t modes[5] = {0u, 1u, 1u, 2u, 2u};
+  for (uint32_t i = 0; i < 5u; ++i) {
+    uint8_t* r = reqs + i * 24u;
+    write_u64(r, 0, 0x10000ULL);
+    write_u32(r, 8, i * 32u);
+    write_u32(r, 12, 32u);
+    write_u32(r, 16, modes[i]);
+  }
+
+  uint8_t out[5 * 16] = {};
+  uint32_t done = hex_swift_unwrap_arm64_thunk_batch(code, sizeof(code), reqs, 5u, stubs, 1u, 0u, out, 5u);
+  assert(done == 5u);
+  assert(read_u32(out, 0 * 16 + 0) == 1u && read_u32(out, 0 * 16 + 8) == 0x10104u);
+  assert(read_u32(out, 1 * 16 + 0) == 1u && read_u32(out, 1 * 16 + 8) == 0x10204u);
+  assert(read_u32(out, 2 * 16 + 0) == 0u);  // inline LDP rejected
+  assert(read_u32(out, 3 * 16 + 0) == 1u && read_u32(out, 3 * 16 + 8) == 0x10500u);
+  assert(read_u32(out, 4 * 16 + 0) == 0u);  // inline STP rejected
+
+  // Fail-closed when stub_range_count == 0 for mode 1/2
+  uint8_t out_no_stub[5 * 16] = {};
+  hex_swift_unwrap_arm64_thunk_batch(code, sizeof(code), reqs, 5u, nullptr, 0u, 0u, out_no_stub, 5u);
+  assert(read_u32(out_no_stub, 1 * 16 + 0) == 0u);
+  assert(read_u32(out_no_stub, 3 * 16 + 0) == 0u);
+
+  // arm64_32 boundary check: target > 0xFFFFFFFF rejected when arch_flags & 1
+  uint8_t req32[24] = {};
+  write_u64(req32, 0, 0xFFFFFFF0ULL);
+  write_u32(req32, 8, 0u);
+  write_u32(req32, 12, 16u);
+  write_u32(req32, 16, 0u);
+  uint8_t out32[16] = {};
+  hex_swift_unwrap_arm64_thunk_batch(code, sizeof(code), req32, 1u, nullptr, 0u, 1u, out32, 1u);
+  assert(read_u32(out32, 0) == 0u);
+}
+
+void test_vtable_labels_fail_closed_field_idx() {
+  uint8_t in[3 * 8] = {};
+  write_u32(in, 0, 0x01u);  // Init
+  write_u32(in, 4, 0u);
+  write_u32(in, 8, 0x12u);  // Instance Getter
+  write_u32(in, 12, 1u);
+  write_u32(in, 16, 0x50u); // Instance Async Method
+  write_u32(in, 20, 2u);
+
+  uint8_t out[3 * 8] = {};
+  uint32_t done = hex_swift_resolve_vtable_labels_batch(in, 3u, out, 3u);
+  assert(done == 3u);
+  assert(read_u16(out, 0) == 1u && read_u16(out, 2) == 0xFFFFu && read_u16(out, 4) == 0u);
+  assert(read_u16(out, 8) == 2u && read_u16(out, 10) == 0xFFFFu && read_u16(out, 12) == 0xFFFFu);
+  assert(read_u16(out, 16) == 0u && read_u16(out, 18) == 0xFFFFu && (read_u16(out, 22) & 4u) != 0u);
+}
+
+
+uint64_t read_u64(const uint8_t* p, size_t off) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= (static_cast<uint64_t>(p[off + static_cast<size_t>(i)]) << (i * 8));
+  return v;
+}
+
+void test_extra_branch_overflow_clamps_and_inline_ops() {
+  // 1) B min negative (-128 MiB: imm26 = 0x02000000) valid vs underflow at 0x1000
+  //    B max positive (+128 MiB - 4: imm26 = 0x01FFFFFF) overflow at UINT64_MAX - 4
+  uint8_t bcode[8] = {};
+  write_u32(bcode, 0, 0x16000000u); // B -0x08000000
+  write_u32(bcode, 4, 0x15FFFFFFu); // B +0x07FFFFFC
+
+  uint8_t breqs[3 * 24] = {};
+  // req 0: va = 0x10000000 -> target = 0x08000000 (valid)
+  write_u64(breqs, 0, 0x10000000ULL);
+  write_u32(breqs, 8, 0u); write_u32(breqs, 12, 4u); write_u32(breqs, 16, 0u);
+  // req 1: va = 0x1000 -> underflows -> must be rejected cleanly
+  write_u64(breqs, 24, 0x1000ULL);
+  write_u32(breqs, 32, 0u); write_u32(breqs, 36, 4u); write_u32(breqs, 40, 0u);
+  // req 2: va = UINT64_MAX - 4 -> overflows -> must be rejected cleanly
+  write_u64(breqs, 48, 0xFFFFFFFFFFFFFFFBULL);
+  write_u32(breqs, 56, 4u); write_u32(breqs, 60, 4u); write_u32(breqs, 64, 0u);
+
+  uint8_t bout[3 * 16] = {};
+  uint32_t bdone = hex_swift_unwrap_arm64_thunk_batch(bcode, sizeof(bcode), breqs, 3u, nullptr, 0u, 0u, bout, 3u);
+  assert(bdone == 3u);
+  assert(read_u32(bout, 0) == 1u && read_u64(bout, 8) == 0x08000000ULL);
+  assert(read_u32(bout, 16) == 0u);
+  assert(read_u32(bout, 32) == 0u);
+
+  // 2) Clamp checks: req_count > 1024, stub_range_count > 1024, method_count > 2048
+  std::vector<uint8_t> many_reqs(1030u * 24u, 0u);
+  std::vector<uint8_t> many_out(1030u * 16u, 0u);
+  std::vector<uint8_t> many_stubs(1030u * 16u, 0u);
+  uint32_t mdone = hex_swift_unwrap_arm64_thunk_batch(
+      bcode, sizeof(bcode), many_reqs.data(), 1030u,
+      many_stubs.data(), 1030u, 0u, many_out.data(), 1030u);
+  assert(mdone == 1024u);
+
+  std::vector<uint8_t> many_v_in(2050u * 8u, 0u);
+  std::vector<uint8_t> many_v_out(2050u * 8u, 0u);
+  uint32_t vdone = hex_swift_resolve_vtable_labels_batch(many_v_in.data(), 2050u, many_v_out.data(), 2050u);
+  assert(vdone == 2048u);
+
+  // 3) -O inline side-effect rejections (LDUR, ADD x0, STUR, STLR) and non-terminated 2-BL rejection
+  // Mode 1 (__deallocating_deinit): stub range [0x20000, 0x21000)
+  uint8_t stub_r[16] = {};
+  write_u64(stub_r, 0, 0x20000ULL);
+  write_u64(stub_r, 8, 0x21000ULL);
+
+  auto check_rejected = [&](const uint32_t* insns, uint32_t cnt, uint32_t mode) {
+    uint8_t buf[32] = {};
+    for (uint32_t i = 0; i < cnt; ++i) write_u32(buf, i * 4u, insns[i]);
+    uint8_t rq[24] = {};
+    write_u64(rq, 0, 0x10000ULL);
+    write_u32(rq, 8, 0u); write_u32(rq, 12, cnt * 4u); write_u32(rq, 16, mode);
+    uint8_t ro[16] = {};
+    hex_swift_unwrap_arm64_thunk_batch(buf, cnt * 4u, rq, 1u, stub_r, 1u, 0u, ro, 1u);
+    assert(read_u32(ro, 0) == 0u);
+  };
+
+  // Mode 1 (__deallocating_deinit): LDUR x1, [x0, #8] BEFORE first BL (inline deinit indicator)
+  const uint32_t seq_ldur[3] = {0xF8408001u, 0x94000040u, 0x14004000u};
+  check_rejected(seq_ldur, 3u, 1u);
+  // Mode 1 (__deallocating_deinit): ADD x0, x0, #0x10 BEFORE first BL (inline deinit indicator)
+  const uint32_t seq_addx0[3] = {0x91004000u, 0x94000040u, 0x14004000u};
+  check_rejected(seq_addx0, 3u, 1u);
+  // Mode 2 (__allocating_init): BL stub (0x20000), STUR x1, [x0, #8], B non-stub (0x10100)
+  const uint32_t seq_stur[3] = {0x94004000u, 0xF8008001u, 0x14000040u};
+  check_rejected(seq_stur, 3u, 2u);
+  // Mode 2 (__allocating_init): BL stub (0x20000), STLR x1, [x0], B non-stub (0x10100)
+  const uint32_t seq_stlr[3] = {0x94004000u, 0xC89FFC01u, 0x14000040u};
+  check_rejected(seq_stlr, 3u, 2u);
+  // Non-terminated 2-BL without RET/B
+  const uint32_t seq_nonterm[3] = {0x94000040u, 0x94004000u, 0xD503201Fu};
+  check_rejected(seq_nonterm, 3u, 1u);
+}
+
+}  // namespace
+
+int main() {
+  test_boundaries_and_max_out();
+  test_three_modes_and_inline_rejections();
+  test_vtable_labels_fail_closed_field_idx();
+  test_extra_branch_overflow_clamps_and_inline_ops();
+  std::printf("test_objc_swift_metadata_native: ALL PASS\n");
+  return 0;
+}
+

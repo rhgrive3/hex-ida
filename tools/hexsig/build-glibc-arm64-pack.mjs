@@ -27,16 +27,17 @@ import {
   decodeHsig1Pack,
 } from '../../js/analysis/signature/hex-sig-pack.js';
 import { HEXSIG_HUB_SCHEMA } from '../../js/analysis/signature/hexsig-hub-loader.js';
+import { ensureHexSigWasmReady } from '../../js/core/hex-engine-bridge.js';
 import {
   stripArm64LandingPads,
   normalizeArm64Slice,
   computeArm64TailCrc16,
-} from '../../js/analysis/signature/hexsig-node-runner.js';
+} from '../../js/analysis/signature/hexsig-wasm-runner.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../..');
-const OUT_DIR = path.join(REPO_ROOT, 'dist/hexsig-hub');
+const OUT_DIR = path.join(REPO_ROOT, 'js/analysis/signature/packs');
 
 const ARCHIVES = [
   { path: '/usr/aarch64-linux-gnu/lib/libc.a', lib: 'libc' },
@@ -396,7 +397,8 @@ function shardEntries(entries) {
   return shards;
 }
 
-function main() {
+async function main() {
+  await ensureHexSigWasmReady();
   const rawFuncs = [];
   for (const ar of ARCHIVES) {
     const fns = extractFunctionsFromArchive(ar.path, ar.lib);
@@ -479,4 +481,4 @@ function main() {
   );
 }
 
-main();
+await main();

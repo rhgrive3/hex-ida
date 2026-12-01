@@ -765,7 +765,13 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
   const hasSwiftSections = (slice.regions || []).some((r) => typeof r?.section === 'string' && r.section.startsWith('__swift5_'));
   if (hasSwiftSections) {
     try {
-      const swiftRecovered = await swiftMetadataSymbolNames(slice, info, requestId, epoch);
+      const knownSymbols = new Set();
+      for (const e of entries) {
+        if (e?.addr != null && typeof e.name === 'string' && !/^(?:ltmp|Ltmp|L_)\d*$/.test(e.name)) {
+          knownSymbols.add(BigInt(e.addr));
+        }
+      }
+      const swiftRecovered = await swiftMetadataSymbolNames(slice, info, requestId, epoch, knownSymbols);
       for (const s of swiftRecovered) {
         entries.push({
           addr: s.addr,
@@ -1038,6 +1044,9 @@ function sanitizeStubPointer(v, base, pointerFormat = null) {
 
 let _swiftModulesPromise = null;
 function loadSwiftResolvers() {
+  if (globalThis.__HEX_SWIFT_RESOLVERS__?.buildSwiftMetadataModel && globalThis.__HEX_SWIFT_RESOLVERS__?.extractSwiftSymbolNames) {
+    return Promise.resolve(globalThis.__HEX_SWIFT_RESOLVERS__);
+  }
   if (_swiftModulesPromise) return _swiftModulesPromise;
   _swiftModulesPromise = (async () => {
     try {
@@ -1094,7 +1103,7 @@ async function readMappedVMFlexible(slice, vm, len, allowShort = false) {
   return null;
 }
 
-async function swiftMetadataSymbolNames(slice, info, requestId = null, epoch = currentEpoch) {
+async function swiftMetadataSymbolNames(slice, info, requestId = null, epoch = currentEpoch, knownSymbols = null) {
   if (!slice || cancelled(requestId, epoch)) return [];
   const mods = await loadSwiftResolvers();
   if (!mods) return [];
@@ -1115,6 +1124,9 @@ async function swiftMetadataSymbolNames(slice, info, requestId = null, epoch = c
   if (!model || cancelled(requestId, epoch)) return [];
   return mods.extractSwiftSymbolNames(model, {
     execRanges,
+    regions: slice.regions || [],
+    knownSymbols,
+    architecture: arch,
     read,
     maxSymbols: 20_000,
   });

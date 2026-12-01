@@ -4,6 +4,10 @@
 
 namespace {
 
+constexpr uint32_t kMaxSwiftThunkBatch = 1024u;
+constexpr uint32_t kMaxSwiftVtableBatch = 2048u;
+constexpr uint32_t kMaxStubRanges = 1024u;
+
 inline uint16_t read_u16_le(const uint8_t* p) {
   return static_cast<uint16_t>(p[0])
       | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
@@ -51,6 +55,90 @@ inline bool resolve_rel32_va(uint64_t sec_va, uint32_t off, int32_t disp, uint64
   return true;
 }
 
+inline bool resolve_arm64_b26(uint64_t pc, uint32_t w, bool is_arm64_32, uint64_t& out_target) {
+  const uint32_t imm26 = w & 0x03FFFFFFu;
+  uint64_t target = 0ULL;
+  if ((imm26 & 0x02000000u) != 0u) {
+    // Negative 26-bit displacement via subtraction (zero signed-shift UB)
+    const uint64_t mag_insns = static_cast<uint64_t>((1u << 26) - imm26);
+    const uint64_t mag_bytes = mag_insns << 2;
+    if (mag_bytes > pc) return false;
+    target = pc - mag_bytes;
+  } else {
+    const uint64_t pos_bytes = static_cast<uint64_t>(imm26) << 2;
+    if (pos_bytes > UINT64_MAX - pc) return false;
+    target = pc + pos_bytes;
+  }
+  if (is_arm64_32 && target > 0xFFFFFFFFULL) return false;
+  out_target = target;
+  return true;
+}
+
+inline bool is_arm64_ret_insn(uint32_t w) {
+  return w == 0xD65F03C0u ||  // ret (x30)
+         w == 0xD65F0BFFu ||  // retaa
+         w == 0xD65F0FFFu ||  // retab
+         (w & 0xFFFFFC1Fu) == 0xD65F0000u;
+}
+
+inline bool is_arm64_cond_or_indirect_branch(uint32_t w) {
+  // B.cond
+  if ((w & 0xFF000010u) == 0x54000000u) return true;
+  // CBZ / CBNZ
+  if ((w & 0x7E000000u) == 0x34000000u) return true;
+  // TBZ / TBNZ
+  if ((w & 0x7E000000u) == 0x36000000u) return true;
+  // BR / BLR
+  if ((w & 0xFFFFFC1Fu) == 0xD61F0000u || (w & 0xFFFFFC1Fu) == 0xD63F0000u) return true;
+  // BRAA / BRAB / BLRAA / BLRAB / BRAAZ / BRABZ / BLRAAZ / BLRABZ
+  if ((w & 0xFEFFF800u) == 0xD61F0800u || (w & 0xFEFFF800u) == 0xD63F0800u) return true;
+  return false;
+}
+
+// Detect LDR/LDP/LDUR/ADD|SUB (imm) using self reg (x0 or x19) as base (inline deinit indicator)
+inline bool is_self_read_or_offset_insn(uint32_t w) {
+  const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+  if (rn != 0u && rn != 19u) return false;
+  // LDR (unsigned imm): bit 22..23 != 0
+  if ((w & 0x3B000000u) == 0x39000000u && (((w >> 22) & 3u) != 0u)) return true;
+  // LDUR (unscaled imm): bit 22..23 != 0
+  if ((w & 0x3B200C00u) == 0x38000000u && (((w >> 22) & 3u) != 0u)) return true;
+  // LDP (load pair): bit 22 == 1
+  if ((w & 0x3A400000u) == 0x28400000u) return true;
+  // ADD / SUB (immediate): 0x11000000 / 0x51000000 (32/64-bit)
+  if ((w & 0x1F800000u) == 0x11000000u) return true;
+  return false;
+}
+
+// Detect STR/STP/STUR/STLR using allocated object reg (x0 or x20) as base (inline init indicator)
+inline bool is_alloc_store_insn(uint32_t w) {
+  const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+  if (rn != 0u && rn != 20u) return false;
+  // STR (unsigned imm): bit 22..23 == 0
+  if ((w & 0x3B000000u) == 0x39000000u && (((w >> 22) & 3u) == 0u)) return true;
+  // STUR (unscaled imm): bit 22..23 == 0
+  if ((w & 0x3B200C00u) == 0x38000000u && (((w >> 22) & 3u) == 0u)) return true;
+  // STP (store pair): bit 22 == 0
+  if ((w & 0x3A400000u) == 0x28000000u) return true;
+  // STLR / STLRB / STLRH (store-release): (w & 0x3FFFFC00) == 0x089FFC00
+  if ((w & 0x3FFFFC00u) == 0x089FFC00u) return true;
+  return false;
+}
+
+inline bool va_in_stub_ranges(
+    uint64_t va,
+    const uint8_t* stub_ranges_ptr,
+    uint32_t stub_range_count) {
+  if (stub_ranges_ptr == nullptr || stub_range_count == 0u) return false;
+  for (uint32_t i = 0u; i < stub_range_count; ++i) {
+    const uint8_t* r = stub_ranges_ptr + i * 16u;
+    const uint64_t lo = read_u64_le(r + 0u);
+    const uint64_t hi = read_u64_le(r + 8u);
+    if (va >= lo && va < hi) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 extern "C" {
@@ -85,7 +173,6 @@ uint32_t hex_scan_objc_ptr_list(
       continue;
     }
 
-    // Chained fixup bind entry (bit63 == 1): skip immediately without falling through.
     if (any_chained && ((raw >> 63) == 1ULL)) {
       continue;
     }
@@ -153,7 +240,6 @@ uint32_t hex_scan_swift5_rel32_list(
     const bool is_indirect = allow_indirect && ((disp & 1) != 0);
     const int32_t eff_disp = allow_indirect ? (disp & ~1) : disp;
 
-    // Skip zero effective displacement (including disp == 1 when indirect flag is active).
     if (eff_disp == 0) {
       continue;
     }
@@ -254,6 +340,266 @@ uint32_t hex_scan_swift5_fieldmd(
     *out_consumed_ptr = off;
   }
   return count;
+}
+
+HEX_WASM_EXPORT("hex_swift_unwrap_arm64_thunk_batch")
+uint32_t hex_swift_unwrap_arm64_thunk_batch(
+    const uint8_t* code_buf,
+    uint32_t code_buf_len,
+    const uint8_t* reqs_ptr,
+    uint32_t req_count,
+    const uint8_t* stub_ranges_ptr,
+    uint32_t stub_range_count,
+    uint32_t arch_flags,
+    uint8_t* out_ptr,
+    uint32_t max_out) {
+  if (code_buf == nullptr || reqs_ptr == nullptr || out_ptr == nullptr ||
+      req_count == 0u || max_out == 0u) {
+    return 0u;
+  }
+  uint32_t n = req_count < max_out ? req_count : max_out;
+  if (n > kMaxSwiftThunkBatch) n = kMaxSwiftThunkBatch;
+
+  const bool is_arm64_32 = (arch_flags & 1u) != 0u;
+  const bool allow_unverified_stub = (arch_flags & 2u) != 0u;
+  const uint32_t clamped_stub_count = stub_range_count < kMaxStubRanges ? stub_range_count : kMaxStubRanges;
+  const bool has_stubs = (stub_ranges_ptr != nullptr && clamped_stub_count > 0u);
+
+  for (uint32_t idx = 0u; idx < n; ++idx) {
+    const uint8_t* req = reqs_ptr + idx * 24u;
+    uint8_t* out = out_ptr + idx * 16u;
+    write_u32_le(out + 0u, 0u);
+    write_u32_le(out + 4u, 0u);
+    write_u32_le(out + 8u, 0u);
+    write_u32_le(out + 12u, 0u);
+
+    const uint64_t thunk_va = read_u64_le(req + 0u);
+    const uint32_t code_off = read_u32_le(req + 8u);
+    const uint32_t code_len = read_u32_le(req + 12u);
+    const uint32_t mode = read_u32_le(req + 16u);
+
+    if (mode > 2u || code_off > code_buf_len || code_len > code_buf_len - code_off || code_len < 4u) {
+      write_u32_le(out + 4u, 1u);  // invalid args/bounds
+      continue;
+    }
+
+    const uint8_t* bytes = code_buf + code_off;
+    const uint32_t max_insns = (mode == 2u) ? 16u : 12u;
+    uint32_t n_insns = code_len >> 2;
+    if (n_insns > max_insns) n_insns = max_insns;
+
+    if (mode == 0u) {
+      // Mode 0: Protocol witness 1-hop thunk (single B, or single BL followed by RET*)
+      uint64_t target_va = 0ULL;
+      uint32_t call_count = 0u;
+      bool terminated = false;
+      bool rejected = false;
+
+      for (uint32_t i = 0u; i < n_insns; ++i) {
+        const uint32_t w = read_u32_le(bytes + (i << 2));
+        if (is_arm64_cond_or_indirect_branch(w)) {
+          rejected = true;
+          break;
+        }
+        const uint64_t off_bytes = static_cast<uint64_t>(i) << 2;
+        if (off_bytes > UINT64_MAX - thunk_va) {
+          rejected = true;
+          break;
+        }
+        const uint64_t pc = thunk_va + off_bytes;
+        if ((w & 0xFC000000u) == 0x14000000u) {
+          // B
+          uint64_t t = 0ULL;
+          if (call_count != 0u || !resolve_arm64_b26(pc, w, is_arm64_32, t)) {
+            rejected = true;
+            break;
+          }
+          target_va = t;
+          call_count = 1u;
+          terminated = true;
+          break;
+        }
+        if ((w & 0xFC000000u) == 0x94000000u) {
+          // BL
+          uint64_t t = 0ULL;
+          if (call_count != 0u || !resolve_arm64_b26(pc, w, is_arm64_32, t)) {
+            rejected = true;
+            break;
+          }
+          target_va = t;
+          call_count = 1u;
+          continue;
+        }
+        if (is_arm64_ret_insn(w)) {
+          terminated = (call_count == 1u);
+          break;
+        }
+      }
+
+      if (!rejected && terminated && call_count == 1u &&
+          target_va != thunk_va &&
+          !(has_stubs && va_in_stub_ranges(target_va, stub_ranges_ptr, clamped_stub_count))) {
+        write_u32_le(out + 0u, 1u);
+        write_u32_le(out + 4u, 0u);
+        write_u32_le(out + 8u, static_cast<uint32_t>(target_va & 0xFFFFFFFFULL));
+        write_u32_le(out + 12u, static_cast<uint32_t>(target_va >> 32));
+      } else {
+        write_u32_le(out + 4u, 2u);  // rejected
+      }
+      continue;
+    }
+
+    // Mode 1 (__deallocating_deinit -> deinit) & Mode 2 (__allocating_init -> init)
+    if (!has_stubs && !allow_unverified_stub) {
+      write_u32_le(out + 4u, 3u);  // fail-closed: missing stub ranges
+      continue;
+    }
+
+    uint64_t call_targets[2] = {0ULL, 0ULL};
+    uint32_t call_count = 0u;
+    bool terminated = false;
+    bool rejected = false;
+
+    for (uint32_t i = 0u; i < n_insns; ++i) {
+      const uint32_t w = read_u32_le(bytes + (i << 2));
+      if (is_arm64_cond_or_indirect_branch(w)) {
+        rejected = true;
+        break;
+      }
+
+      const bool is_b = ((w & 0xFC000000u) == 0x14000000u);
+      const bool is_bl = ((w & 0xFC000000u) == 0x94000000u);
+
+      if (!is_b && !is_bl) {
+        if (mode == 1u && call_count == 0u && is_self_read_or_offset_insn(w)) {
+          rejected = true;
+          break;
+        }
+        if (mode == 2u && call_count == 1u && is_alloc_store_insn(w)) {
+          rejected = true;
+          break;
+        }
+        if (is_arm64_ret_insn(w)) {
+          terminated = (call_count == 2u);
+          break;
+        }
+        continue;
+      }
+
+      const uint64_t off_bytes = static_cast<uint64_t>(i) << 2;
+      if (off_bytes > UINT64_MAX - thunk_va) {
+        rejected = true;
+        break;
+      }
+      uint64_t t = 0ULL;
+      if (!resolve_arm64_b26(thunk_va + off_bytes, w, is_arm64_32, t)) {
+        rejected = true;
+        break;
+      }
+      if (call_count >= 2u) {
+        rejected = true;
+        break;
+      }
+      if (is_b) {
+        if (call_count != 1u) {
+          rejected = true;
+          break;
+        }
+        call_targets[1] = t;
+        call_count = 2u;
+        terminated = true;
+        break;
+      }
+      // BL
+      call_targets[call_count++] = t;
+    }
+
+    if (rejected || !terminated || call_count != 2u) {
+      write_u32_le(out + 4u, 4u);
+      continue;
+    }
+
+    const uint64_t t1 = call_targets[0];
+    const uint64_t t2 = call_targets[1];
+    if (t1 == t2 || t1 == thunk_va || t2 == thunk_va) {
+      write_u32_le(out + 4u, 5u);
+      continue;
+    }
+
+    if (mode == 1u) {
+      // target1 = deinit (non-stub), target2 = swift_deallocClassInstance (stub)
+      if (has_stubs) {
+        const bool t1_stub = va_in_stub_ranges(t1, stub_ranges_ptr, clamped_stub_count);
+        const bool t2_stub = va_in_stub_ranges(t2, stub_ranges_ptr, clamped_stub_count);
+        if (t1_stub || !t2_stub) {
+          write_u32_le(out + 4u, 6u);
+          continue;
+        }
+      }
+      write_u32_le(out + 0u, 1u);
+      write_u32_le(out + 4u, 0u);
+      write_u32_le(out + 8u, static_cast<uint32_t>(t1 & 0xFFFFFFFFULL));
+      write_u32_le(out + 12u, static_cast<uint32_t>(t1 >> 32));
+    } else {
+      // mode == 2: target1 = swift_allocObject (stub), target2 = init (non-stub)
+      if (has_stubs) {
+        const bool t1_stub = va_in_stub_ranges(t1, stub_ranges_ptr, clamped_stub_count);
+        const bool t2_stub = va_in_stub_ranges(t2, stub_ranges_ptr, clamped_stub_count);
+        if (!t1_stub || t2_stub) {
+          write_u32_le(out + 4u, 6u);
+          continue;
+        }
+      }
+      write_u32_le(out + 0u, 1u);
+      write_u32_le(out + 4u, 0u);
+      write_u32_le(out + 8u, static_cast<uint32_t>(t2 & 0xFFFFFFFFULL));
+      write_u32_le(out + 12u, static_cast<uint32_t>(t2 >> 32));
+    }
+  }
+
+  return n;
+}
+
+HEX_WASM_EXPORT("hex_swift_resolve_vtable_labels_batch")
+uint32_t hex_swift_resolve_vtable_labels_batch(
+    const uint8_t* methods_ptr,
+    uint32_t method_count,
+    uint8_t* out_ptr,
+    uint32_t max_out) {
+  if (methods_ptr == nullptr || out_ptr == nullptr || method_count == 0u || max_out == 0u) {
+    return 0u;
+  }
+  uint32_t n = method_count < max_out ? method_count : max_out;
+  if (n > kMaxSwiftVtableBatch) n = kMaxSwiftVtableBatch;
+
+  uint16_t init_count = 0u;
+  for (uint32_t i = 0u; i < n; ++i) {
+    const uint8_t* in_rec = methods_ptr + i * 8u;
+    const uint32_t flags = read_u32_le(in_rec + 0u);
+    const uint16_t kind = static_cast<uint16_t>(flags & 0x0Fu);
+    const bool is_instance = (flags & 0x10u) != 0u;
+    const bool is_dynamic = (flags & 0x20u) != 0u;
+    const bool is_async = (flags & 0x40u) != 0u;
+
+    uint16_t init_ord = 0xFFFFu;
+    if (kind == 1u) {
+      init_ord = init_count;
+      if (init_count < 0xFFFEu) init_count += 1u;
+    }
+
+    uint16_t out_flags = 0u;
+    if (is_instance) out_flags |= 1u;
+    if (is_dynamic) out_flags |= 2u;
+    if (is_async) out_flags |= 4u;
+
+    uint8_t* out_rec = out_ptr + i * 8u;
+    write_u16_le(out_rec + 0u, kind);
+    write_u16_le(out_rec + 2u, 0xFFFFu);  // field_idx: always 0xFFFF (fail-closed, no field count guessing)
+    write_u16_le(out_rec + 4u, init_ord);
+    write_u16_le(out_rec + 6u, out_flags);
+  }
+
+  return n;
 }
 
 }  // extern "C"

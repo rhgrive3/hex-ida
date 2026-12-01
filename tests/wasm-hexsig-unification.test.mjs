@@ -1,0 +1,351 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
+
+import {
+  HEX_SIG_ARCH_ARM64,
+  HEX_SIG_FLAG_CROSS_TOOLCHAIN,
+  HEX_SIG_FLAG_STRIP_LANDING_PADS,
+  HEX_SIG_FLAG_SHORT_STUB_GUARD,
+  HEX_SIG_FLAG_HASH_PREFILTER,
+  HEX_SIG_MATCH_PROLOGUE,
+  HEX_SIG_MATCH_AMBIGUOUS,
+  HEX_STRUCT_PASS_STRING,
+  HEX_STRUCT_PASS_SYSCALL,
+  HEX_STRUCT_PASS_SEQ20,
+  HEX_STRUCT_PASS_CALLGRAPH,
+  HEX_STRUCT_CAND_HAS_REC,
+  HEX_STRUCT_GROUP_NONE,
+  HEX_STRUCT_GROUP_PASS,
+  HEX_STRUCT_GROUP_AMBIGUOUS,
+  ensureHexSigWasmReady,
+  hexsigStripArm64LandingPads,
+  hexsigNormalizeArm64Ex,
+  hexsigMountPack,
+  hexsigMatchBatch,
+  hexsigExtractArm64StructFeaturesBatch,
+  hexsigScoreStructBatch,
+} from '../js/core/hex-engine-bridge.js';
+import { encodeHsig1Pack, decodeHsig1Pack } from '../js/analysis/signature/hex-sig-pack.js';
+import { HEXSIG_ARCH_ARM64, HEXSIG_ENTRY_FLAGS } from '../js/analysis/signature/hex-sig-extractor.js';
+import { gunzipWithLimit, gunzipBounded } from '../js/analysis/signature/hexsig-hub-loader.js';
+import {
+  mergeMultiPackMatchResults,
+  loadLocalArm64Packs,
+  loadGlibcStructDb,
+  clearHexSigRunnerCache,
+  runLocalHexSigScan,
+} from '../js/analysis/signature/hexsig-wasm-runner.js';
+import { extractArm64CodeFeatures } from '../tools/hexsig/build-glibc-arm64-struct.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function wordsToBytes(words) {
+  const out = new Uint8Array(words.length * 4);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < words.length; i++) dv.setUint32(i * 4, words[i] >>> 0, true);
+  return out;
+}
+
+test('Real WASM: landing-pad strip, cross-toolchain ADRP/ADD normalization, and 2-phase multi-pack AMBIGUOUS merge', async () => {
+  assert.equal(await ensureHexSigWasmReady(), true);
+
+  const bodyWords = [
+    0x90000001, // adrp x1, #0
+    0xa9be7bfd, // stp x29, x30, [sp, #-32]! (must preserve x1 in cross-toolchain)
+    0x91004021, // add x1, x1, #0x10
+    0x94000000, // bl #0
+    0xf100001f, // cmp x0, #0
+    0xa8c27bfd, // ldp x29, x30, [sp], #32
+    0xd65f03c0, // ret
+    0xd503201f, // nop
+  ];
+  const bodyBytes = wordsToBytes(bodyWords);
+  const withPads = wordsToBytes([0xd503245f, 0xd503233f, ...bodyWords]);
+  assert.equal(hexsigStripArm64LandingPads(withPads, 2), 8);
+
+  const norm = hexsigNormalizeArm64Ex(bodyBytes, HEX_SIG_FLAG_CROSS_TOOLCHAIN);
+  assert.ok(norm);
+  const maskDv = new DataView(norm.mask.buffer, norm.mask.byteOffset, 32);
+  assert.equal(maskDv.getUint32(8, true), 0xff8003ff, 'ADD imm after ADRP+STP must mask sh+imm12');
+
+  // Build two packs with colliding 32B prologue under different symbol names -> cross-pack AMBIGUOUS
+  const mkPack = (symName) => {
+    const raw = encodeHsig1Pack({
+      archMask: HEXSIG_ARCH_ARM64,
+      entries: [{
+        symbolName: symName,
+        arch: HEXSIG_ARCH_ARM64,
+        prologueLen: 32,
+        minFuncLen: 32,
+        pattern: norm.norm,
+        mask: norm.mask,
+        prologueHash64: norm.hash64,
+        flags: HEXSIG_ENTRY_FLAGS.HAS_WILDCARDS,
+        libId: 0,
+        baseConfidence: 920,
+      }],
+    });
+    return { packId: symName, rawBytes: raw, decoded: decodeHsig1Pack(raw) };
+  };
+
+  const p1 = mkPack('sym_pack_one');
+  const p2 = mkPack('sym_pack_two');
+  const flags = HEX_SIG_FLAG_CROSS_TOOLCHAIN | HEX_SIG_FLAG_STRIP_LANDING_PADS | HEX_SIG_FLAG_SHORT_STUB_GUARD | HEX_SIG_FLAG_HASH_PREFILTER;
+
+  assert.equal(hexsigMountPack(p1.rawBytes), true);
+  const r1 = hexsigMatchBatch(withPads, [{ codeOff: 0, codeLen: withPads.length, funcSize: withPads.length }], HEX_SIG_ARCH_ARM64, flags, 0);
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].status, HEX_SIG_MATCH_PROLOGUE);
+
+  assert.equal(hexsigMountPack(p2.rawBytes), true);
+  const r2 = hexsigMatchBatch(withPads, [{ codeOff: 0, codeLen: withPads.length, funcSize: withPads.length }], HEX_SIG_ARCH_ARM64, flags, 0);
+  assert.equal(r2.length, 1);
+  assert.equal(r2[0].status, HEX_SIG_MATCH_PROLOGUE);
+
+  const merged = mergeMultiPackMatchResults([
+    { pack: p1, results: r1 },
+    { pack: p2, results: r2 },
+  ]);
+  assert.equal(merged[0].ambiguous, true, 'conflicting symbol names across packs at equal longest prologueLen must become AMBIGUOUS');
+  assert.equal(merged[0].name, null);
+});
+
+test('Real WASM: structural feature extraction parity with build-glibc-arm64-struct.mjs + integer scoring/margin gates', async () => {
+  assert.equal(await ensureHexSigWasmReady(), true);
+
+  const insns = [
+    0xd503245f, // bti c (ignored)
+    0xb0000000, // adrp x0, +0x1000
+    0x91008000, // add x0, x0, #0x20 -> 0x401020
+    0xd2801588, // mov x8, #172 (getpid)
+    0xd4000001, // svc #0
+    0xd2824681, // mov x1, #0x1234 (distinctive const)
+    0xd65f03c0, // ret
+  ];
+  const bytes = wordsToBytes(insns);
+  const jsFeat = extractArm64CodeFeatures(bytes);
+  const [wasmFeat] = hexsigExtractArm64StructFeaturesBatch(
+    bytes,
+    [{ funcVa: 0x400000n, codeOff: 0, codeLen: bytes.length }],
+    0x401000n,
+    0x402000n,
+  );
+
+  assert.equal(wasmFeat.effectiveInsns, jsFeat.effectiveInsns);
+  assert.deepEqual(Array.from(wasmFeat.hist), jsFeat.hist);
+  assert.deepEqual(wasmFeat.syscalls, jsFeat.syscalls);
+  assert.deepEqual(wasmFeat.consts, jsFeat.consts);
+  assert.equal(wasmFeat.seq20, jsFeat.seq20);
+  assert.deepEqual(wasmFeat.rodataVas, [0x401020n]);
+
+  // Integer scoring gates:
+  // 1) Pass 1A short string (< 8 bytes) rejected when sizeSim < 650
+  const s1a = hexsigScoreStructBatch(wasmFeat.hist, 10, [{
+    candHist: wasmFeat.hist, candN: 20, passMode: HEX_STRUCT_PASS_STRING, strLen: 6, candFlags: HEX_STRUCT_CAND_HAS_REC,
+  }], 120);
+  assert.equal(s1a.group.status, HEX_STRUCT_GROUP_NONE);
+
+  // 2) Pass 1B tiny pure syscall wrapper (!rec, candN <= 4) accepted
+  const s1b = hexsigScoreStructBatch(new Uint32Array(16), 3, [{
+    candHist: new Uint32Array(16), candN: 3, passMode: HEX_STRUCT_PASS_SYSCALL, candFlags: 0,
+  }], 0);
+  assert.equal(s1b.group.status, HEX_STRUCT_GROUP_PASS);
+
+  // 3) Pass 2 hub-only 2-edge (minNeighborDeg > 16) rejected; non-hub accepted; close runner-up -> AMBIGUOUS
+  const s2Hub = hexsigScoreStructBatch(wasmFeat.hist, 20, [{
+    candHist: wasmFeat.hist, candN: 20, sharedCallees: 2, sharedCallers: 0, unionEdges: 2,
+    minNeighborDeg: 40, passMode: HEX_STRUCT_PASS_CALLGRAPH, candFlags: HEX_STRUCT_CAND_HAS_REC,
+  }], 120);
+  assert.equal(s2Hub.group.status, HEX_STRUCT_GROUP_NONE);
+
+  const s2Amb = hexsigScoreStructBatch(wasmFeat.hist, 20, [
+    { candHist: wasmFeat.hist, candN: 20, sharedCallees: 2, unionEdges: 2, minNeighborDeg: 4, passMode: HEX_STRUCT_PASS_CALLGRAPH, candFlags: HEX_STRUCT_CAND_HAS_REC },
+    { candHist: wasmFeat.hist, candN: 20, sharedCallees: 2, unionEdges: 2, minNeighborDeg: 4, passMode: HEX_STRUCT_PASS_CALLGRAPH, candFlags: HEX_STRUCT_CAND_HAS_REC },
+  ], 120);
+  assert.equal(s2Amb.group.status, HEX_STRUCT_GROUP_AMBIGUOUS);
+});
+
+test('gunzipWithLimit decompresses 593 KiB glibc-arm64-struct.json.gz while gunzipBounded still enforces 224 KiB Slot-4 cap', () => {
+  const gz = new Uint8Array(fs.readFileSync(path.join(REPO_ROOT, 'js/analysis/signature/packs/glibc-arm64-struct.json.gz')));
+  assert.throws(() => gunzipBounded(gz, 2 * 1024 * 1024, 512 * 1024), RangeError);
+  const raw = gunzipWithLimit(gz, 2 * 1024 * 1024, 512 * 1024);
+  assert.ok(raw.length > 500_000, `expected > 500 KiB raw struct DB, got ${raw.length}`);
+  const db = JSON.parse(new TextDecoder().decode(raw));
+  assert.ok(Object.keys(db.funcs || {}).length > 2000);
+});
+
+test('Browser path (Buffer undefined + mock fetch) loads glibc-manifest.json, HSIG1 packs, and struct DB cleanly', async () => {
+  const packsDir = path.join(REPO_ROOT, 'js/analysis/signature/packs');
+  const manifest = JSON.parse(fs.readFileSync(path.join(packsDir, 'manifest.json'), 'utf8'));
+  const files = new Map([
+    ['https://example.invalid/hexsig-hub/glibc-manifest.json', new TextEncoder().encode(JSON.stringify(manifest))],
+    ['https://example.invalid/hexsig-hub/glibc-arm64.hsig1.gz', new Uint8Array(fs.readFileSync(path.join(packsDir, 'glibc-arm64.hsig1.gz')))],
+    ['https://example.invalid/hexsig-hub/glibc-arm64-part2.hsig1.gz', new Uint8Array(fs.readFileSync(path.join(packsDir, 'glibc-arm64-part2.hsig1.gz')))],
+    ['https://example.invalid/hexsig-hub/glibc-arm64-struct.json.gz', new Uint8Array(fs.readFileSync(path.join(packsDir, 'glibc-arm64-struct.json.gz')))],
+  ]);
+
+  const mockFetch = async (url) => {
+    const data = files.get(String(url));
+    if (!data) return { ok: false, status: 404 };
+    return { ok: true, status: 200, arrayBuffer: async () => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) };
+  };
+
+  const origBuffer = globalThis.Buffer;
+  try {
+    globalThis.Buffer = undefined;
+    clearHexSigRunnerCache();
+    const { packs, entries } = await loadLocalArm64Packs({ fetchImpl: mockFetch, baseUrl: 'https://example.invalid/hexsig-hub' });
+    assert.equal(packs.length, 2);
+    assert.ok(entries.length >= 2300);
+    const db = await loadGlibcStructDb({ fetchImpl: mockFetch, baseUrl: 'https://example.invalid/hexsig-hub' });
+    assert.ok(db && Object.keys(db.funcs).length > 2000);
+  } finally {
+    globalThis.Buffer = origBuffer;
+    clearHexSigRunnerCache();
+  }
+});
+
+test('Browser path handles transparently decompressed JSON with rawSha256 and rejects unsafe ../ manifest filenames', async () => {
+  const packsDir = path.join(REPO_ROOT, 'js/analysis/signature/packs');
+  const gzBytes = new Uint8Array(fs.readFileSync(path.join(packsDir, 'glibc-arm64-struct.json.gz')));
+  const rawJsonBytes = new Uint8Array((await import('node:zlib')).gunzipSync(gzBytes));
+  const rawSha = (await import('node:crypto')).createHash('sha256').update(rawJsonBytes).digest('hex');
+
+  const manifestWithRaw = {
+    structDb: { file: 'glibc-arm64-struct.json.gz', rawSha256: rawSha, rawBytes: rawJsonBytes.length },
+  };
+  const mockFetchRaw = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/glibc-manifest.json')) {
+      const b = new TextEncoder().encode(JSON.stringify(manifestWithRaw));
+      return { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) };
+    }
+    if (u.endsWith('/glibc-arm64-struct.json.gz')) {
+      // Simulate proxy/CDN transparently serving decompressed JSON
+      return { ok: true, status: 200, arrayBuffer: async () => rawJsonBytes.buffer.slice(rawJsonBytes.byteOffset, rawJsonBytes.byteOffset + rawJsonBytes.byteLength) };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const unsafeManifest = {
+    packs: [{ file: '../evil.hsig1.gz', arch: 'arm64' }],
+    structDb: { file: '../evil.json.gz' },
+  };
+  const mockFetchUnsafe = async (url) => {
+    if (String(url).endsWith('/glibc-manifest.json')) {
+      const b = new TextEncoder().encode(JSON.stringify(unsafeManifest));
+      return { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const origBuffer = globalThis.Buffer;
+  try {
+    globalThis.Buffer = undefined;
+    clearHexSigRunnerCache();
+    const db = await loadGlibcStructDb({ fetchImpl: mockFetchRaw, baseUrl: 'https://example.invalid/hexsig-hub' });
+    assert.ok(db && Object.keys(db.funcs).length > 2000, 'transparent gunzip with matching rawSha256 must succeed');
+
+    clearHexSigRunnerCache();
+    const badPacks = await loadLocalArm64Packs({ fetchImpl: mockFetchUnsafe, baseUrl: 'https://example.invalid/hexsig-hub' });
+    assert.equal(badPacks.packs.length, 0, 'unsafe ../ pack filename must be rejected');
+    const badDb = await loadGlibcStructDb({ fetchImpl: mockFetchUnsafe, baseUrl: 'https://example.invalid/hexsig-hub' });
+    assert.equal(badDb, null, 'unsafe ../ structDb filename must be rejected');
+  } finally {
+    globalThis.Buffer = origBuffer;
+    clearHexSigRunnerCache();
+  }
+});
+
+test('runLocalHexSigScan respects backend.gen epoch and re-runs cleanly when switching binaries', async () => {
+  await ensureHexSigWasmReady();
+  const makeApp = (gen) => {
+    const names = new Map();
+    return {
+      backend: { gen, readAt: async () => ({ found: true, bytes: new Uint8Array(64) }) },
+      store: { get: () => [{ vmAddr: 0x10000n, size: 0x1000n, exec: true }] },
+      symbols: {
+        funcs: [0x10000n],
+        nameAt: (va) => names.get(va) ?? `sub_${va.toString(16)}`,
+        addNames: (list) => { for (const x of list) names.set(x.addr, x.name); },
+      },
+      program: { calleesOf: () => [] },
+    };
+  };
+  const app = makeApp(1);
+  const r1 = await runLocalHexSigScan(app, { enableStruct: false });
+  assert.equal(r1.packs, 2);
+  assert.equal(app._hexsigPacksAppliedEpoch, 1);
+
+  const r2 = await runLocalHexSigScan(app, { enableStruct: false });
+  assert.equal(r2.packs, 0, 'same epoch must skip redundant rescan');
+
+  app.backend.gen = 2;
+  const r3 = await runLocalHexSigScan(app, { enableStruct: false });
+  assert.equal(r3.packs, 2, 'new backend.gen epoch must trigger fresh scan');
+  assert.equal(app._hexsigPacksAppliedEpoch, 2);
+});
+
+test('prologue-only HSIG1 matches are preserved when app.program is null or textRegions is empty', async () => {
+  await ensureHexSigWasmReady();
+  const { packs } = await loadLocalArm64Packs();
+  const db = await loadGlibcStructDb();
+  // Find a real prologue-only entry (no tail CRC) whose symbol is also in struct DB
+  let sampleEntry = null;
+  for (const pack of packs) {
+    for (const e of pack.decoded.entries) {
+      if ((e.flags & 2) === 0 && e.tailLen === 0 && e.prologueLen === 32 && db?.funcs?.[e.symbolName] && db.funcs[e.symbolName].n <= 8) {
+        sampleEntry = e;
+        break;
+      }
+    }
+    if (sampleEntry) break;
+  }
+  assert.ok(sampleEntry, 'must find a prologue-only HSIG1 entry present in struct DB');
+
+  // Construct code buffer matching sampleEntry prologue and padded to roughly db.funcs[name].n insns
+  const rec = db.funcs[sampleEntry.symbolName];
+  const fnBytesLen = Math.max(32, rec.n * 4);
+  const fnBytes = new Uint8Array(fnBytesLen);
+  fnBytes.set(sampleEntry.pattern.subarray(0, 32), 0);
+
+  // Case 1: app.program === null with executable region -> runs Pass 0 (HEX_STRUCT_PASS_HSIG_VERIFY) without dropping
+  const names1 = new Map();
+  const appNoProgram = {
+    backend: { gen: 101, readAt: async (_va, len) => ({ found: true, bytes: fnBytes.subarray(0, Math.min(len, fnBytes.length)) }) },
+    store: { get: () => [{ vmAddr: 0x400000n, size: BigInt(fnBytesLen), exec: true, section: '.text' }] },
+    symbols: {
+      funcs: [0x400000n],
+      functionAt: () => ({ start: 0x400000n, end: 0x400000n + BigInt(fnBytesLen) }),
+      nameAt: (va) => names1.get(va) ?? `sub_${va.toString(16)}`,
+      addNames: (list) => { for (const x of list) names1.set(x.addr, x.name); },
+    },
+    program: null,
+  };
+  const r1 = await runLocalHexSigScan(appNoProgram, { enableStruct: true });
+  assert.ok(r1.packs >= 1);
+  assert.equal(names1.get(0x400000n), sampleEntry.symbolName, 'prologue-only HSIG1 match must pass HEX_STRUCT_PASS_HSIG_VERIFY and be applied when app.program is null');
+  assert.equal(r1.structMatched, 1);
+
+  // Case 2: textRegions === [] -> prologue-only HSIG1 match applied directly without being dropped
+  const names2 = new Map();
+  const appNoRegions = {
+    backend: { gen: 102, readAt: async (_va, len) => ({ found: true, bytes: fnBytes.subarray(0, Math.min(len, fnBytes.length)) }) },
+    store: { get: () => [] },
+    symbols: {
+      funcs: [0x400000n],
+      functionAt: () => ({ start: 0x400000n, end: 0x400000n + BigInt(fnBytesLen) }),
+      nameAt: (va) => names2.get(va) ?? `sub_${va.toString(16)}`,
+      addNames: (list) => { for (const x of list) names2.set(x.addr, x.name); },
+    },
+    program: null,
+  };
+  const r2 = await runLocalHexSigScan(appNoRegions, { enableStruct: true });
+  assert.equal(names2.get(0x400000n), sampleEntry.symbolName, 'prologue-only HSIG1 match must not be dropped when textRegions is empty');
+  assert.equal(r2.matched, 1);
+});

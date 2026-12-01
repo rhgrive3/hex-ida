@@ -1379,7 +1379,7 @@ export class App {
               for (const [imp, info] of objc.methodsByIMP) {
                 if (!info?.className || !info?.selector) continue;
                 const prefix = info.classMethod ? '+' : '-';
-                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
+                objcNames.push({ addr: imp, name: `${prefix}[${info.className} ${info.selector}]` });
               }
             }
             if (objcNames.length) {
@@ -1397,7 +1397,7 @@ export class App {
           this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
         } catch { /* best effort */ }
       }
-      if(typeof process!=='undefined'&&process.versions?.node&&this.symbols?.funcs?.length>0){
+      if(this.symbols?.funcs?.length>0){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
         const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
         if(fmt==='elf'&&(arch==='arm64'||arch==='aarch64')){
@@ -1412,11 +1412,10 @@ export class App {
           }
           if(checked>0 && unnamed*2>=checked){
             try{
-              const hexsigRunnerSpecifier = './analysis/signature/' + 'hexsig-node-runner.js';
-              const { runLocalHexSigScan } = await import(hexsigRunnerSpecifier);
+              const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-wasm-runner.js');
               await runLocalHexSigScan(this);
               this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
-            }catch{/* optional local signature pack */}
+            }catch{/* optional signature pack */}
           }
         }
       }
@@ -2182,7 +2181,7 @@ export class App {
       cachedStagedAnalysis,
       tilManifestUrl: cfg.tilManifestUrl ?? `${hubPrefix}til-hub/manifest.json`,
       tilBaseUrl: cfg.tilBaseUrl ?? `${hubPrefix}til-hub`,
-      hexsigManifestUrl: cfg.hexsigManifestUrl ?? `${hubPrefix}hexsig-hub/manifest.json`,
+      hexsigManifestUrl: cfg.hexsigManifestUrl ?? (this._hexsigPacksAppliedEpoch === this.backend?.gen ? null : `${hubPrefix}hexsig-hub/manifest.json`),
       hexsigBaseUrl: cfg.hexsigBaseUrl ?? `${hubPrefix}hexsig-hub`,
       getBinaryMeta: () => {
         const slice = this.currentSlice?.();
@@ -3506,11 +3505,15 @@ export class App {
         let names = [];
         try {
           const { extractSwiftSymbolNames } = await import('./analysis/apple/swift-method-resolver.js');
-          names = await extractSwiftSymbolNames(model, { execRanges: exec, read });
+          names = await extractSwiftSymbolNames(model, {
+            execRanges: exec,
+            regions: this.store.get('regions') || [],
+            knownSymbols: this.symbols,
+            architecture: this.store.get('architecture'),
+            read,
+          });
         } catch {
-          for (const type of model?.types || []) for (const method of type.methods || type.vtable || []) {
-            if (method?.impl != null && exec.some((r) => method.impl >= r.vmAddr && method.impl < r.vmAddr + r.size)) names.push({ addr: method.impl, name: `${type.qualifiedName || type.name || 'SwiftType'}.method_${method.index}` });
-          }
+          names = [];
         }
         if (names.length) {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
