@@ -720,6 +720,68 @@ struct EmitterCtx {
     return false;
   }
 
+  // Return true when a statement is a semantic no-op on an already-declared variable
+  // (e.g., `vN = vN;`, `vN += 0;`, `vN -= 0;`, `vN *= 1;`, `vN |= 0;`, `vN ^= 0;`, `vN <<= 0;`, `vN >>= 0;`).
+  bool is_noop_stmt(const CEmitInst& inst) const {
+    if (!readable || inst.dst == CEMIT_IR_NO_VAL || inst.dst >= max_val_id) return false;
+    if (declared[inst.dst] == 0u) return false;
+    if (inst.op == CEMIT_IR_COPY && inst.src0 == inst.dst) return true;
+    if (inst.op == CEMIT_IR_BINOP) {
+      const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+      const uint8_t w = normalize_width(inst.width);
+      uint64_t cimm = 0u;
+      if ((sub == CEMIT_BIN_ADD || sub == CEMIT_BIN_OR || sub == CEMIT_BIN_XOR) &&
+          (inst.src0 == inst.dst || inst.src1 == inst.dst)) {
+        const uint32_t other = (inst.src0 == inst.dst) ? inst.src1 : inst.src0;
+        if (is_const_imm(other, &cimm) && cimm == 0u) return true;
+      } else if ((sub == CEMIT_BIN_SUB || sub == CEMIT_BIN_SHL || sub == CEMIT_BIN_SHR) &&
+                 inst.src0 == inst.dst) {
+        const uint32_t mask = (sub == CEMIT_BIN_SUB) ? 0xffffffffu : (w == 32u ? 31u : 63u);
+        if (is_const_imm(inst.src1, &cimm) &&
+            (sub == CEMIT_BIN_SUB ? cimm == 0u : (cimm & mask) == 0u)) {
+          return true;
+        }
+      } else if (sub == CEMIT_BIN_MUL && (inst.src0 == inst.dst || inst.src1 == inst.dst)) {
+        const uint32_t other = (inst.src0 == inst.dst) ? inst.src1 : inst.src0;
+        if (is_const_imm(other, &cimm) && cimm == 1u) return true;
+      }
+    }
+    return false;
+  }
+
+  // Strip redundant 64-bit pointer cast inside `*(type*)(addr)` in readable mode.
+  uint32_t strip_addr_cast(uint32_t addr_vid) const {
+    if (!readable) return addr_vid;
+    return strip_sink_cast(addr_vid, 64u, false);
+  }
+
+  // Strip redundant cast on BINOP operand when width & signedness match C11 rules without sign-extension risk.
+  uint32_t strip_binop_operand_cast(uint32_t op_vid, uint8_t bw, bool is_s) const {
+    if (!readable || (bw != 32u && bw != 64u)) return op_vid;
+    if (op_vid == CEMIT_IR_NO_VAL || op_vid >= max_val_id || inlined[op_vid] == 0u) return op_vid;
+    const int32_t didx = def_inst[op_vid];
+    if (didx < 0 || static_cast<uint32_t>(didx) >= view.num_insts) return op_vid;
+    const CEmitInst& ci = view.insts[didx];
+    uint8_t cw = 0u;
+    bool cs = false;
+    if (ci.op == CEMIT_IR_CAST) {
+      cw = normalize_width(ci.width);
+      cs = (ci.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+    } else if (ci.op == CEMIT_IR_UNOP &&
+               (ci.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT) {
+      cw = normalize_width(ci.width);
+      cs = false;
+    } else {
+      return op_vid;
+    }
+    if (cw != bw || cs != is_s) return op_vid;
+    uint8_t src_w = 0u;
+    bool src_s = false;
+    if (!get_value_type(ci.src0, &src_w, &src_s)) return op_vid;
+    if (src_w == cw && src_s == cs) return ci.src0;
+    return op_vid;
+  }
+
   // Iterative expression emission (zero recursion).
   void emit_expr(uint32_t val_id,
                  uint8_t min_prec = 0u,
@@ -910,9 +972,12 @@ struct EmitterCtx {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
-        ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = my_prec + 1u; rhs.is_signed = bin_signed ? 1u : 0u; rhs.width = bw; rhs.val_id = inst.src1;
+        const bool bin_s_flag = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+        const uint32_t bin_lhs = strip_binop_operand_cast(inst.src0, bw, bin_s_flag);
+        const uint32_t bin_rhs = strip_binop_operand_cast(inst.src1, bw, bin_s_flag);
+        ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = my_prec + 1u; rhs.is_signed = bin_signed ? 1u : 0u; rhs.width = bw; rhs.val_id = bin_rhs;
         ExprTok op{}; op.kind = ExprTok::TOK_STR; op.str = binop_symbol(inst.flags);
-        ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL; lhs.parent_prec = js_parity ? static_cast<uint8_t>(my_prec + 1u) : my_prec; lhs.is_signed = bin_signed ? 1u : 0u; lhs.width = bw; lhs.val_id = inst.src0;
+        ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL; lhs.parent_prec = js_parity ? static_cast<uint8_t>(my_prec + 1u) : my_prec; lhs.is_signed = bin_signed ? 1u : 0u; lhs.width = bw; lhs.val_id = bin_lhs;
         if (!expr_stack.push_back(rhs) || !expr_stack.push_back(op) || !expr_stack.push_back(lhs)) {
           out.oom = true;
           break;
@@ -1086,7 +1151,7 @@ struct EmitterCtx {
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
         ExprTok rp_addr{}; rp_addr.kind = ExprTok::TOK_RPAREN;
-        ExprTok addr{}; addr.kind = ExprTok::TOK_VAL; addr.parent_prec = 0u; addr.val_id = inst.src0;
+        ExprTok addr{}; addr.kind = ExprTok::TOK_VAL; addr.parent_prec = 0u; addr.val_id = strip_addr_cast(inst.src0);
         ExprTok mid{}; mid.kind = ExprTok::TOK_STR; mid.str = "*)(";
         ExprTok tname{}; tname.kind = ExprTok::TOK_STR; tname.str = type_name_for(w, is_s);
         ExprTok star{}; star.kind = ExprTok::TOK_STR; star.str = "*(";
@@ -1148,14 +1213,12 @@ struct EmitterCtx {
       if (is_dead_inst(inst) || (dead_inst && dead_inst[i] != 0u) || is_terminator(inst.op)) continue;
       if (inst.op == CEMIT_IR_PARAM || inst.op == CEMIT_IR_PHI) continue;
       if (inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val_id && inlined[inst.dst] != 0u) continue;
-      if (readable && inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val_id && declared[inst.dst] != 0u &&
-          inst.op == CEMIT_IR_COPY && inst.src0 == inst.dst) {
-        continue;
-      }
+      if (is_noop_stmt(inst)) continue;
       if (!has_call && inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
           inst.dst < max_val_id && use_count[inst.dst] == 0u) {
         continue;
       }
+      if (is_noop_stmt(inst)) continue;
       return true;
     }
     return false;
@@ -1236,6 +1299,7 @@ struct EmitterCtx {
           inst.dst < max_val_id && use_count[inst.dst] == 0u) {
         continue;
       }
+      if (is_noop_stmt(inst)) continue;
 
       const uint64_t line_addr = inst.addr != 0u ? inst.addr : fallback_addr;
       record_stmt_linemap(bb, inst, line_addr);
@@ -1248,7 +1312,7 @@ struct EmitterCtx {
         out.put_str("*(");
         out.put_str(type_name_for(w, is_s));
         out.put_str("*)(");
-        emit_expr(inst.src0);
+        emit_expr(strip_addr_cast(inst.src0));
         out.put_str(") = ");
         emit_expr(strip_sink_cast(inst.src1, w, is_s), 0u, false, readable && is_s, w);
         out.put_str(";\n");
@@ -1295,9 +1359,6 @@ struct EmitterCtx {
         const uint8_t w = normalize_width(inst.width);
         const bool is_s = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
         const bool already_declared = (inst.dst < max_val_id && declared[inst.dst] != 0u);
-        if (readable && already_declared && inst.op == CEMIT_IR_COPY && inst.src0 == inst.dst) {
-          continue;
-        }
         if (already_declared && inst.op == CEMIT_IR_BINOP) {
           const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
           if (subop == CEMIT_BIN_ADD && (inst.src0 == inst.dst || inst.src1 == inst.dst)) {
@@ -1381,7 +1442,7 @@ struct EmitterCtx {
           out.put_str("*(");
           out.put_str(type_name_for(w, is_s));
           out.put_str("*)(");
-          emit_expr(inst.src0);
+          emit_expr(strip_addr_cast(inst.src0));
           out.put_str(")");
         } else if (inst.op == CEMIT_IR_CONST) {
           out.put_imm(inst.imm, inst.width, is_s);
@@ -1398,9 +1459,11 @@ struct EmitterCtx {
           } else {
             const uint8_t prec = binop_precedence(inst.flags);
             const bool bin_signed = readable && is_s && is_signed_arith_binop(subop);
-            emit_expr(inst.src0, prec, false, bin_signed, w);
+            const uint32_t bin_lhs = strip_binop_operand_cast(inst.src0, w, is_s);
+            const uint32_t bin_rhs = strip_binop_operand_cast(inst.src1, w, is_s);
+            emit_expr(bin_lhs, prec, false, bin_signed, w);
             out.put_str(binop_symbol(inst.flags));
-            emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u), false, bin_signed, w);
+            emit_expr(bin_rhs, static_cast<uint8_t>(prec + 1u), false, bin_signed, w);
           }
         } else if (inst.op == CEMIT_IR_UNOP) {
           const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
