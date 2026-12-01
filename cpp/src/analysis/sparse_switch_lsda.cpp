@@ -101,6 +101,8 @@ inline bool is_arm64_store(uint32_t w) {
 }
 
 inline uint8_t extract_gp_written_reg(uint32_t w) {
+  // Exclude CCMP/CCMN (reg/imm): bits [3:0] encode nzcv flags, not Rd.
+  if ((w & 0x3FE00410u) == 0x3A400000u) return kNoReg;
   const uint8_t rd = static_cast<uint8_t>(w & 31u);
   if (rd >= 31u) return kNoReg;
   if ((w & 0x1C000000u) == 0x10000000u) return rd;
@@ -662,8 +664,17 @@ HexStatus hex_sparse_switch_detect(
         has_last_cmp = false;
       }
     }
-    // Any flag-setting instruction (ADDS/SUBS/ANDS) clobbers NZCV
-    if ((w & 0x3F800000u) == 0x29000000u || (w & 0x20000000u) != 0u) {
+    // Exact ARM64 NZCV-modifying instructions (ADDS/SUBS/ANDS/BICS/ADCS/SBCS/CCMP/CCMN/FCMP/FCCMP)
+    const bool sets_nzcv =
+        (w & 0x3F800000u) == 0x31000000u ||  // ADDS/SUBS (imm)
+        (w & 0x3F000000u) == 0x2B000000u ||  // ADDS/SUBS (shifted/extended reg)
+        (w & 0x7F000000u) == 0x6A000000u ||  // ANDS/BICS (shifted reg)
+        (w & 0x7F800000u) == 0x72000000u ||  // ANDS (imm)
+        (w & 0x3FE0FC00u) == 0x3A000000u ||  // ADCS/SBCS
+        (w & 0x3FE00410u) == 0x3A400000u ||  // CCMP/CCMN (reg/imm)
+        (w & 0x5F203C00u) == 0x1E202000u ||  // FCMP/FCMPE
+        (w & 0x5F200C00u) == 0x1E200400u;    // FCCMP/FCCMPE
+    if (sets_nzcv) {
       has_last_cmp = false;
     }
   }

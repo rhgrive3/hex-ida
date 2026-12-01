@@ -291,6 +291,76 @@ static inline bool looks_like_cast_token(const char* s, uint32_t len) {
          str_eq(s + a, b - a, "int64_t") || str_eq(s + a, b - a, "size_t");
 }
 
+// True only when a cast preserves 1-byte stride for `+ offset` arithmetic:
+// pointer-width integer types or single-`*` 1-byte pointer types (rejects uint16/32/64* and **).
+static inline bool is_byte_stride_cast_token(const char* s, uint32_t len) {
+  uint32_t a = 0u, b = len;
+  while (a < b && is_space(s[a])) ++a;
+  while (b > a && is_space(s[b - 1u])) --b;
+  if (a >= b || !is_alpha(s[a])) return false;
+  uint32_t star_count = 0u;
+  for (uint32_t k = a; k < b; ++k) {
+    const char c = s[k];
+    if (c == '*') ++star_count;
+    else if (!is_ident_char(c) && !is_space(c)) return false;
+  }
+  if (star_count > 1u) return false;
+  const bool is_ptr = (star_count == 1u);
+  if (is_ptr) {
+    if (s[b - 1u] != '*') return false;
+    --b;
+    while (b > a && is_space(s[b - 1u])) --b;
+  }
+  // Strip leading cv/restrict qualifiers.
+  for (uint32_t step = 0u; step < 4u && a < b; ++step) {
+    uint32_t we = a;
+    while (we < b && is_ident_char(s[we])) ++we;
+    if (we == a) break;
+    const uint32_t wl = we - a;
+    if (str_eq(s + a, wl, "const") || str_eq(s + a, wl, "volatile") ||
+        str_eq(s + a, wl, "restrict")) {
+      a = we;
+      while (a < b && is_space(s[a])) ++a;
+      continue;
+    }
+    break;
+  }
+  // Strip trailing cv/restrict qualifiers before `*` (e.g. `uint8_t const *`).
+  for (uint32_t step = 0u; step < 4u && b > a; ++step) {
+    uint32_t ws = b;
+    while (ws > a && is_ident_char(s[ws - 1u])) --ws;
+    if (ws == b) break;
+    const uint32_t wl = b - ws;
+    if (str_eq(s + ws, wl, "const") || str_eq(s + ws, wl, "volatile") ||
+        str_eq(s + ws, wl, "restrict")) {
+      b = ws;
+      while (b > a && is_space(s[b - 1u])) --b;
+      continue;
+    }
+    break;
+  }
+  if (a >= b) return false;
+  if (!is_ptr) {
+    return str_eq(s + a, b - a, "uintptr_t") || str_eq(s + a, b - a, "intptr_t") ||
+           str_eq(s + a, b - a, "uint64") || str_eq(s + a, b - a, "uint64_t") ||
+           str_eq(s + a, b - a, "int64_t") || str_eq(s + a, b - a, "size_t");
+  }
+  // Allow `unsigned char` / `signed char`.
+  {
+    uint32_t we = a;
+    while (we < b && is_ident_char(s[we])) ++we;
+    if (we < b && (str_eq(s + a, we - a, "unsigned") || str_eq(s + a, we - a, "signed"))) {
+      uint32_t nx = we;
+      while (nx < b && is_space(s[nx])) ++nx;
+      if (nx > we && str_eq(s + nx, b - nx, "char")) return true;
+      return false;
+    }
+  }
+  return str_eq(s + a, b - a, "uint8_t") || str_eq(s + a, b - a, "int8_t") ||
+         str_eq(s + a, b - a, "uint8") || str_eq(s + a, b - a, "int8") ||
+         str_eq(s + a, b - a, "char") || str_eq(s + a, b - a, "void");
+}
+
 // Try to parse a struct field dereference starting at `line[pos] == '*'`:
 //   *(type *)((uintptr_t)(var) + offset)
 //   *(const type *)((const uint8_t *)(var) + offset)
@@ -443,6 +513,13 @@ static uint32_t try_rewrite_struct_deref(
     }
     if (d != 0u) return 0u;
     if (close < vb) {
+      const char* cast_ptr = line + va + 1u;
+      const uint32_t cast_len = (close - 1u) - (va + 1u);
+      if (plus_pos < b) {
+        if (!is_byte_stride_cast_token(cast_ptr, cast_len)) return 0u;
+      } else {
+        if (!looks_like_cast_token(cast_ptr, cast_len)) return 0u;
+      }
       va = close;
       while (va < vb && is_space(line[va])) ++va;
     } else {

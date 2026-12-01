@@ -9,7 +9,7 @@ namespace hex {
 
 inline void mem_copy(void* dst, const void* src, size_t n) {
   if (n == 0) return;
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(__wasm_bulk_memory__)
   uint8_t* d = static_cast<uint8_t*>(dst);
   const uint8_t* s = static_cast<const uint8_t*>(src);
   for (size_t i = 0; i < n; ++i) d[i] = s[i];
@@ -20,7 +20,7 @@ inline void mem_copy(void* dst, const void* src, size_t n) {
 
 inline void mem_move(void* dst, const void* src, size_t n) {
   if (n == 0 || dst == src) return;
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(__wasm_bulk_memory__)
   uint8_t* d = static_cast<uint8_t*>(dst);
   const uint8_t* s = static_cast<const uint8_t*>(src);
   if (d < s) {
@@ -35,7 +35,7 @@ inline void mem_move(void* dst, const void* src, size_t n) {
 
 inline void mem_set(void* dst, int val, size_t n) {
   if (n == 0) return;
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(__wasm_bulk_memory__)
   uint8_t* d = static_cast<uint8_t*>(dst);
   const uint8_t b = static_cast<uint8_t>(val);
   for (size_t i = 0; i < n; ++i) d[i] = b;
@@ -49,7 +49,20 @@ inline int mem_cmp(const void* a, const void* b, size_t n) {
 #if defined(__wasm__)
   const uint8_t* pa = static_cast<const uint8_t*>(a);
   const uint8_t* pb = static_cast<const uint8_t*>(b);
-  for (size_t i = 0; i < n; ++i) {
+  size_t i = 0;
+  while (n - i >= 8) {
+    uint64_t wa = 0;
+    uint64_t wb = 0;
+    __builtin_memcpy(&wa, pa + i, sizeof(wa));
+    __builtin_memcpy(&wb, pb + i, sizeof(wb));
+    if (wa != wb) {
+      for (size_t j = 0; j < 8; ++j) {
+        if (pa[i + j] != pb[i + j]) return pa[i + j] < pb[i + j] ? -1 : 1;
+      }
+    }
+    i += 8;
+  }
+  for (; i < n; ++i) {
     if (pa[i] != pb[i]) return pa[i] < pb[i] ? -1 : 1;
   }
   return 0;
