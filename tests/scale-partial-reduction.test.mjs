@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseELF } from '../js/binary/elf.js';
 import { proveFunctionEnd } from '../js/analysis/function-end-proof.js';
@@ -257,9 +259,11 @@ test('W3: proveFunctionEnd supports expanded noreturn patterns, 1-hop stripped n
 test('m-scale.mjs reports partialByReason, partialByCombo, partialMarkerCounts, unsupportedInsns, partialSamples', () => {
   const bin = '/working_dir/c_1c89f9c4918aca1b/artifacts/baseline/run-46660131993/fx-apple/swift_arm64.stripped';
   if (!fs.existsSync(bin)) return; // skip cleanly in CI if baseline artifact dir absent
-  const outPath = '/tmp/scale-partial-reduction-mscale.json';
-  execFileSync('node', ['tools/measure-arm64/m-scale.mjs', bin, '30', outPath], { stdio: 'pipe' });
-  const json = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-mscale-'));
+  const outPath = path.join(tmpDir, 'mscale.json');
+  try {
+    execFileSync('node', ['tools/measure-arm64/m-scale.mjs', bin, '30', outPath], { stdio: 'pipe' });
+    const json = JSON.parse(fs.readFileSync(outPath, 'utf8'));
   assert.equal(json.state, 'PASS');
   assert.equal(json.sampled, 30);
   assert.ok(Array.isArray(json.partialByReason));
@@ -268,10 +272,12 @@ test('m-scale.mjs reports partialByReason, partialByCombo, partialMarkerCounts, 
   assert.ok(Array.isArray(json.unsupportedInsns));
   assert.ok(json.partialSamples && typeof json.partialSamples === 'object');
   // Verify descending sort
-  for (let i = 1; i < json.partialByReason.length; i++) {
-    assert.ok(json.partialByReason[i - 1].count >= json.partialByReason[i].count);
+    for (let i = 1; i < json.partialByReason.length; i++) {
+      assert.ok(json.partialByReason[i - 1].count >= json.partialByReason[i].count);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-  fs.rmSync(outPath, { force: true });
 });
 
 test('proveFunctionEnd recognizes __clang_call_terminate noreturn call', () => {

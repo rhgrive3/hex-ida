@@ -51,3 +51,12 @@ Instead of blind-merging the experimental branches (which introduced `gotoRatio 
 - Between `192483498` (Run `46660093553`) and `d641fc3b4` (`main`), PR #9847 migrated the JS post-decompiler passes (`ida-frame`, `ida-structure`, `ida-style`, etc.) into C++20 WASM (`+64,205` lines).
 - Spot-check on `2/2_gcc_O2_g` and `3/3_gcc_O3_g` confirms `d641fc3b4` itself already had `pseudoStack=6, stateMachine=2` on `2/2_gcc_O2_g` (vs. `1, 0` at `192483498`) and `pseudoStack=6, stateMachine=8` on `3/3_gcc_O3_g` (vs. `3, 0` at `192483498`).
 - After restoring the `mode1_ok` guard in `arm64_general_emit.cpp`, our branch improves upon `d641fc3b4` (`-2` state machines, `-10.2%` casts, `-2.7%` lines, `0` pseudoStack regression) while maintaining all Prompt 6 (`libarrow` 0.0%, `libllvmlite` 0.5%) and Prompt 9 (`glibc` 72.64%, `swift` `nameWrong=0`) gains.
+
+### C. Full CI Benchmark Verification (Commit `82acd51f3`)
+- **`IDA Supremacy Benchmark` (Run `46764681311`, 160 CodeFuse cases / 7,744 user functions + Holdout)**:
+  - CodeFuse: `completeCount: 6447/7744 (83.25%)`, `pseudoStackNonVarargsAlloca: 1195`, `stateMachineCount: 266`, `castRatio: 3.057`, `goto: 844`, `bodyLineRatio: 1.244`, `mappingSymbolNamesTotal: 0` (note: as shown in Section 4B, `d641fc3b4` `main` itself already shifted `pseudoStack`/`stateMachine` from `1924834` due to PR #9847).
+  - Differential gate (`diff.json`): `match: 2759`, `matchWidth32Normalized: 403`, `mismatch: 23 (<= 29)`, `uncompilable_hex: 0`, `hex_only_crashes: 17`.
+  - Holdout (`zstd_backend_c`): `partialRate: 0.4632` (improved from `0.5152` in Run `46694766389`), `pseudoStackCount: 249` (improved from `286`).
+- **`arm64-non-decompile-measure` (Run `46764686528`, 12/12 jobs SUCCESS)**:
+  - Scale (`sampled: 200`): `libarrow.so` `setupMs: 17633 (PASS)`, `libllvmlite.so` `setupMs: 37506 (PASS)`, `swift-frontend` `setupMs: 37001 (PASS)`, `zstd.so` `setupMs: 1453 (PASS)`.
+  - Names: `glibc_static.stripped` `namedRate: 72.64%`, `nameCorrect: 72.33%`, `nameWrong: 4 (0.30% <= 1%)`; `swift_arm64.stripped` `namedRate: 16.20%`, `nameCorrect: 16.20%`, `nameWrong: 0`; `objc_arm64e.stripped` `namedRate: 99.53%`, `nameWrong: 0`.

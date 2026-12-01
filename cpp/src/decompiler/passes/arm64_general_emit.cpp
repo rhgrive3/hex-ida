@@ -11790,8 +11790,9 @@ static void detect_stack_canary_insns(
     uint64_t base_addr,
     uint8_t* skip_insn,
     hex::Arena& work_arena) {
-  if (!words || !skip_insn || word_count < 6u) return;
+  if (!skip_insn || word_count == 0u) return;
   __builtin_memset(skip_insn, 0, word_count);
+  if (!words || word_count < 6u) return;
 
   static constexpr int64_t kUnvis = SpPromoState::kUnvisited;
   int64_t* sp_off = work_arena.alloc<int64_t>(word_count);
