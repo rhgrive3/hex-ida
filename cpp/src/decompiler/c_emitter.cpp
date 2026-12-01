@@ -709,7 +709,7 @@ struct EmitterCtx {
   uint32_t strip_readable_cmp_cast(uint32_t side_vid, uint32_t other_vid, uint8_t cmp_subop) const {
     if (!readable || side_vid == CEMIT_IR_NO_VAL || side_vid >= max_val_id) return side_vid;
     uint64_t other_imm = 0u;
-    if (!is_const_imm(other_vid, &other_imm) || other_imm >= 0x80000000ULL) return side_vid;
+    const bool other_small_const = is_const_imm(other_vid, &other_imm) && other_imm < 0x80000000ULL;
     const int32_t didx = def_inst[side_vid];
     if (didx < 0 || static_cast<uint32_t>(didx) >= view.num_insts) return side_vid;
     const CEmitInst& sinst = view.insts[didx];
@@ -724,10 +724,12 @@ struct EmitterCtx {
       return side_vid;
     }
     if (cw != 32u && cw != 64u) return side_vid;
+    if (!other_small_const && !is_c11_exact_expr(other_vid, cw, false)) return side_vid;
     uint8_t src_w = 0u;
     bool src_s = false;
     if (!get_value_type(sinst.src0, &src_w, &src_s)) return side_vid;
     if (src_w > cw) return side_vid;
+    if (!other_small_const && src_w != cw) return side_vid;
     const bool is_eq = (cmp_subop == CEMIT_CMP_EQ || cmp_subop == CEMIT_CMP_NE);
     if (is_eq) {
       if (src_w == cw || !src_s) return sinst.src0;
@@ -2465,10 +2467,16 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
             }
             if (!side_hazard) inlined[sv] = 1u;
           }
-        } else if (readable_mode && dinst.op == CEMIT_IR_COPY &&
+        } else if (readable_mode &&
+                   (dinst.op == CEMIT_IR_COPY || dinst.op == CEMIT_IR_CAST ||
+                    (dinst.op == CEMIT_IR_UNOP && (dinst.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT)) &&
                    dinst.src0 != CEMIT_IR_NO_VAL && dinst.src0 < max_val &&
-                   def_count[dinst.src0] <= 1u) {
-          // Cross-block single-def single-use copy of an immutable value (`t = a1; ... use(t)`).
+                   def_count[dinst.src0] <= 1u &&
+                   (dinst.op == CEMIT_IR_COPY ||
+                    (def_inst[dinst.src0] >= 0 &&
+                     (view->insts[def_inst[dinst.src0]].op == CEMIT_IR_PARAM ||
+                      view->insts[def_inst[dinst.src0]].op == CEMIT_IR_CONST)))) {
+          // Cross-block single-def single-use copy/cast of an immutable PARAM/CONST.
           inlined[sv] = 1u;
         }
       }

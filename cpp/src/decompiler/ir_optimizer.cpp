@@ -1079,6 +1079,47 @@ HexStatus optimize_ir(
       }
     }
 
+    // Propagate any 64-bit MOVs created during Pass 2 before running CSE.
+    if (val_count > 0u) {
+      bool any_mov = false;
+      for (uint32_t v = 0; v < val_count; ++v) rep[v] = v;
+      for (uint32_t i = 0; i < inst_count; ++i) {
+        if (fn.insts[i].op == HEX_IR_OP_MOV && (fn.insts[i].flags & HEX_IR_FLAG_WIDTH32) == 0u) {
+          const uint32_t dst = fn.inst_ssa_dst[i];
+          const uint32_t src = fn.inst_ssa_arg0[i];
+          if (dst != kNone && src != kNone && dst < val_count && src < val_count &&
+              dst != src && def_count[dst] == 1u && def_count[src] <= 1u) {
+            rep[dst] = src;
+            any_mov = true;
+          }
+        }
+      }
+      if (any_mov) {
+        for (uint32_t v = 0; v < val_count; ++v) {
+          uint32_t cur = rep[v];
+          uint32_t steps = 0u;
+          while (cur < val_count && rep[cur] != cur && steps < val_count) {
+            cur = rep[cur];
+            ++steps;
+          }
+          rep[v] = (steps < val_count) ? cur : v;
+        }
+        for (uint32_t i = 0; i < inst_count; ++i) {
+          if (fn.insts[i].op == HEX_IR_OP_NOP) continue;
+          auto rw = [&](uint32_t& slot) {
+            if (slot != kNone && slot < val_count && rep[slot] != slot) {
+              slot = rep[slot];
+              ++iter_changes;
+              ++stats.copy_propagations;
+            }
+          };
+          rw(fn.inst_ssa_arg0[i]);
+          rw(fn.inst_ssa_arg1[i]);
+          rw(fn.inst_ssa_arg2[i]);
+        }
+      }
+    }
+
     // -----------------------------------------------------------------------
     // Pass 3: Deterministic Dominator-Tree CSE (Scoped OrderedMap, Non-Recursive)
     // -----------------------------------------------------------------------
