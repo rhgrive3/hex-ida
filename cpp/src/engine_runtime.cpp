@@ -580,8 +580,36 @@ static bool apply_c11_safe_post_pass(
   VarTypeTable vt;
   vt.reset();
 
+  bool has_uint32_t_typedef = false;
+  for (uint32_t p0 = 0u; p0 + 8u <= src_len; ++p0) {
+    if (slice_eq(src, p0, 7u, "typedef") || slice_eq(src, p0, 8u, "uint32_t")) {
+      // Check if line contains both `typedef` and `uint32_t;`
+      uint32_t ls = p0;
+      while (ls > 0u && src[ls - 1u] != '\n') --ls;
+      uint32_t le = p0;
+      while (le < src_len && src[le] != '\n') ++le;
+      if (le - ls >= 16u && slice_eq(src, ls, 7u, "typedef")) {
+        for (uint32_t k = ls + 7u; k + 9u <= le; ++k) {
+          if (slice_eq(src, k, 9u, "uint32_t;")) { has_uint32_t_typedef = true; break; }
+        }
+      }
+      if (has_uint32_t_typedef) break;
+      p0 = le;
+    }
+  }
+
   uint32_t dst_pos = 0u;
   bool any_changed = false;
+  auto emit_sl = [&](const char* b, uint32_t n) -> bool {
+    if (dst_pos + n >= dst_cap) return false;
+    for (uint32_t k = 0u; k < n; ++k) dst[dst_pos++] = b[k];
+    return true;
+  };
+  auto emit_cs = [&](const char* s) -> bool {
+    uint32_t n = 0u;
+    while (s[n] != '\0') ++n;
+    return emit_sl(s, n);
+  };
   int32_t brace_depth = 0;
   bool in_blk_cmt = false;
   bool prev_was_braceless_ctrl = false;
@@ -598,6 +626,53 @@ static bool apply_c11_safe_post_pass(
     while (t0 < line_end && is_ws(src[t0])) ++t0;
     uint32_t t1 = line_end;
     while (t1 > t0 && (is_ws(src[t1 - 1u]) || src[t1 - 1u] == '\r')) --t1;
+
+    // Fix `ident = __stack_chk_fail();` -> `__stack_chk_fail();` (void return)
+    if (!in_blk_cmt && t1 > t0 + 19u) {
+      uint32_t p1 = t0;
+      if (is_ident_start(src[p1])) {
+        while (p1 < t1 && is_ident_char(src[p1])) ++p1;
+        while (p1 < t1 && is_ws(src[p1])) ++p1;
+        if (p1 < t1 && src[p1] == '=') {
+          ++p1;
+          while (p1 < t1 && is_ws(src[p1])) ++p1;
+          while (p1 < t1 && src[p1] == '(') {
+            uint32_t cl = p1 + 1u, dep = 1u;
+            while (cl < t1 && dep > 0u) {
+              if (src[cl] == '(') ++dep;
+              else if (src[cl] == ')') --dep;
+              ++cl;
+            }
+            if (dep == 0u) { p1 = cl; while (p1 < t1 && is_ws(src[p1])) ++p1; }
+            else break;
+          }
+          if (t1 - p1 == 19u && slice_eq(src, p1, 19u, "__stack_chk_fail();")) {
+            if (!emit_sl(src + line_start, t0 - line_start) ||
+                !emit_cs("__stack_chk_fail();") ||
+                (has_nl && !emit_cs("\n"))) return false;
+            any_changed = true;
+            prev_was_braceless_ctrl = false;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Fix missing `uint32_t` typedef on local decls: `uint32_t x;` -> `unsigned int x;`
+    if (!in_blk_cmt && !has_uint32_t_typedef && t1 > t0 + 9u &&
+        slice_eq(src, t0, 8u, "uint32_t") && is_ws(src[t0 + 8u])) {
+      uint32_t p2 = t0 + 9u;
+      while (p2 < t1 && is_ws(src[p2])) ++p2;
+      if (p2 < t1 && is_ident_start(src[p2])) {
+        if (!emit_sl(src + line_start, t0 - line_start) ||
+            !emit_cs("unsigned int ") ||
+            !emit_sl(src + p2, t1 - p2) ||
+            (has_nl && !emit_cs("\n"))) return false;
+        any_changed = true;
+        prev_was_braceless_ctrl = false;
+        continue;
+      }
+    }
 
     // Preserve blank lines, comments, and preprocessor/typedef/static/extern header lines verbatim.
     const bool is_header_or_cmt =

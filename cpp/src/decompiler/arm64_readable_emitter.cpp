@@ -1617,12 +1617,25 @@ bool is_self_assignment_line(const char* line, uint32_t code_end) {
 
 // Rewrites `var = __stack_chk_fail();` -> `__stack_chk_fail();` (void call assignment).
 bool try_emit_void_canary_call(const char* line, uint32_t code_end, OutWriter& out) {
-  uint32_t ls = 0, ll = 0, rs = 0, re = 0;
-  if (!parse_simple_assign(line, code_end, &ls, &ll, &rs, &re)) return false;
-  while (re > rs && is_space(line[re - 1])) --re;
-  if (slice_equals(line + rs, re - rs, "__stack_chk_fail()")) {
-    uint32_t ts = 0, tl = 0;
-    trim_line(line, code_end, &ts, &tl);
+  uint32_t ts = 0, tl = 0;
+  trim_line(line, code_end, &ts, &tl);
+  if (tl < 20u) return false;
+  uint32_t i = ts;
+  const uint32_t te = ts + tl;
+  if (!is_ident_start(line[i])) return false;
+  while (i < te && is_ident_char(line[i])) ++i;
+  while (i < te && is_space(line[i])) ++i;
+  if (i >= te || line[i] != '=') return false;
+  ++i;
+  while (i < te && is_space(line[i])) ++i;
+  while (i < te && line[i] == '(') {
+    const uint32_t close = find_matching_paren(line, te, i);
+    if (close >= te) break;
+    i = close + 1u;
+    while (i < te && is_space(line[i])) ++i;
+  }
+  if (slice_equals(line + i, te - i, "__stack_chk_fail();") ||
+      slice_equals(line + i, te - i, "__stack_chk_fail()")) {
     for (uint32_t s = 0u; s < ts; ++s) out.put(line[s]);
     out.write_cstr("__stack_chk_fail();");
     return true;
@@ -2101,6 +2114,9 @@ void polish_line(
           (!is_member && !is_call && !is_label_def) ? renames.find(line + id_start, id_len) : nullptr;
       if (re) {
         out.write(re->to, re->to_len);
+      } else if (at_stmt_start && id_len == 8u && slice_equals(line + id_start, 8u, "uint32_t") &&
+                 q < code_end && is_ident_start(line[q])) {
+        out.write_cstr("unsigned int");
       } else {
         out.write(line + id_start, id_len);
       }
