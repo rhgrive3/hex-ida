@@ -176,6 +176,259 @@ static void push_linemap(HexLineMapEntry* lm, uint32_t* lm_count, uint32_t line_
 
 }  // namespace
 
+enum class ParamExprKind : uint8_t {
+  Unknown = 0,
+  Param = 1,
+  Const = 2,
+  TwiceParam = 3,
+  MulParams = 4,
+};
+
+struct ParamRegState {
+  ParamExprKind kind;
+  bool is_64;
+  uint8_t p1;
+  uint8_t p2;
+  int64_t imm;
+};
+
+// Recognize clean leaf parameter arithmetic idioms without redundant casts:
+//   - LSL #1 / ADD x, x -> `return 2 * a1;` (plus optional +/- imm -> `return 2 * a1 + C;`)
+//   - MOV reg, #1; BFI reg, a1, #1, #31/#63 -> `return 2 * a1 + 1;`
+//   - MUL w0/x0, a1, a2 -> `return a1 * a2;` (no redundant `(uint32_t)` cast)
+static HexStatus try_emit_arm64_simple_param_arith(
+    const uint32_t* words,
+    uint32_t body_start,
+    uint32_t body_end,
+    uint64_t base_addr,
+    uint64_t ret_addr,
+    const char* norm_name,
+    uint32_t norm_name_len,
+    hex::Arena& emit_arena,
+    const char** out_text,
+    uint32_t* out_len,
+    const HexLineMapEntry** out_linemap,
+    uint32_t* out_linemap_count) {
+  ParamRegState regs[31];
+  for (uint32_t r = 0u; r < 31u; ++r) {
+    regs[r] = ParamRegState{ParamExprKind::Unknown, false, 0u, 0u, 0};
+  }
+  for (uint32_t p = 0u; p < 8u; ++p) {
+    regs[p] = ParamRegState{ParamExprKind::Param, false, static_cast<uint8_t>(p), 0u, 0};
+  }
+
+  uint64_t def_addrs[kMaxDefAddrs];
+  uint32_t def_addr_count = 0u;
+  auto push_def = [&](uint64_t addr) {
+    if (def_addr_count < kMaxDefAddrs) def_addrs[def_addr_count++] = addr;
+  };
+
+  for (uint32_t i = body_start; i < body_end; ++i) {
+    const uint32_t w = words[i];
+    const uint64_t insn_addr = base_addr + static_cast<uint64_t>(i) * 4u;
+    if (w == kInsnNop) continue;
+
+    // 1. LSL Wd/Xd, Wn/Xn, #1 (UBFM alias: 32-bit 0x531F7800, 64-bit 0xD37FF800)
+    if ((w & 0xFFFFFC00u) == 0x531F7800u || (w & 0xFFFFFC00u) == 0xD37FF800u) {
+      const bool is64 = ((w & 0xFFFFFC00u) == 0xD37FF800u);
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || rn >= 31u || regs[rn].kind != ParamExprKind::Param) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      regs[rd] = ParamRegState{ParamExprKind::TwiceParam, is64, regs[rn].p1, 0u, 0};
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 2. ADD Wd/Xd, Wn/Xn, Wn/Xn (same-reg doubling: a + a -> 2 * a)
+    if ((w & 0x7FE0FC00u) == 0x0B000000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || rn >= 31u || rm != rn || regs[rn].kind != ParamExprKind::Param) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      regs[rd] = ParamRegState{ParamExprKind::TwiceParam, is64, regs[rn].p1, 0u, 0};
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 3. MOVZ Wd/Xd, #imm16 (for `mov w8, #1` preceding `bfi w8, w0, #1, #31`)
+    if ((w & 0x7F800000u) == 0x52800000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t hw = (w >> 21u) & 3u;
+      const uint32_t imm16 = (w >> 5u) & 0xFFFFu;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || (!is64 && hw >= 2u)) return HEX_ERR_UNSUPPORTED;
+      regs[rd] = ParamRegState{ParamExprKind::Const, is64, 0u, 0u,
+                               static_cast<int64_t>(static_cast<uint64_t>(imm16) << (hw * 16u))};
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 4. BFI Wd/Xd, Wn/Xn, #1, #31/#63 (32-bit 0x331F7800, 64-bit 0xB37FF800)
+    if ((w & 0xFFFFFC00u) == 0x331F7800u || (w & 0xFFFFFC00u) == 0xB37FF800u) {
+      const bool is64 = ((w & 0xFFFFFC00u) == 0xB37FF800u);
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || rn >= 31u ||
+          regs[rn].kind != ParamExprKind::Param ||
+          regs[rd].kind != ParamExprKind::Const) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      const int64_t low_bit = regs[rd].imm & 1LL;
+      regs[rd] = ParamRegState{ParamExprKind::TwiceParam, is64, regs[rn].p1, 0u, low_bit};
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 5. MOV Wd/Xd, Wm/Xm (ORR shifted register with Rn=31, shift=0, imm6=0)
+    if ((w & 0x7FE0FFE0u) == 0x2A0003E0u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || rm >= 31u) return HEX_ERR_UNSUPPORTED;
+      if (regs[rm].kind != ParamExprKind::Param && regs[rm].is_64 != is64) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      regs[rd] = regs[rm];
+      regs[rd].is_64 = is64;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 6. ADD/SUB immediate on TwiceParam (e.g. `lsl w8, w0, #1; add w0, w8, #10`)
+    const uint32_t op_hi = w & 0x7F800000u;
+    if (op_hi == 0x11000000u || op_hi == 0x51000000u) {
+      const bool is_sub = (op_hi == 0x51000000u);
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t sh = (w >> 22u) & 1u;
+      const uint32_t imm12 = (w >> 10u) & 0xFFFu;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || rn >= 31u ||
+          regs[rn].kind != ParamExprKind::TwiceParam ||
+          regs[rn].is_64 != is64) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>(imm12) << (sh ? 12u : 0u));
+      regs[rd] = regs[rn];
+      regs[rd].imm = is_sub ? (regs[rn].imm - imm) : (regs[rn].imm + imm);
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 7. MUL Wd/Xd, Wn/Xn, Wm/Xm (MADD with o0=0, Ra=31: 32-bit 0x1B007C00, 64-bit 0x9B007C00)
+    if ((w & 0xFFE0FC00u) == 0x1B007C00u || (w & 0xFFE0FC00u) == 0x9B007C00u) {
+      const bool is64 = ((w & 0xFFE0FC00u) == 0x9B007C00u);
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || rn >= 31u || rm >= 31u ||
+          regs[rn].kind != ParamExprKind::Param ||
+          regs[rm].kind != ParamExprKind::Param) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      regs[rd] = ParamRegState{ParamExprKind::MulParams, is64, regs[rn].p1, regs[rm].p1, 0};
+      push_def(insn_addr);
+      continue;
+    }
+
+    return HEX_ERR_UNSUPPORTED;
+  }
+
+  const ParamRegState& ret = regs[0];
+  if (ret.kind != ParamExprKind::TwiceParam && ret.kind != ParamExprKind::MulParams) {
+    return HEX_ERR_UNSUPPORTED;
+  }
+
+  const uint32_t num_params = (ret.kind == ParamExprKind::MulParams)
+      ? (static_cast<uint32_t>(ret.p1 > ret.p2 ? ret.p1 : ret.p2) + 1u)
+      : (static_cast<uint32_t>(ret.p1) + 1u);
+
+  const size_t arena_mark = emit_arena.used();
+  constexpr uint32_t kTextCap = 1024u;
+  char* text_buf = emit_arena.alloc<char>(kTextCap);
+  HexLineMapEntry* lm_buf = emit_arena.alloc<HexLineMapEntry>(kMaxLineMapEntries);
+  if (!text_buf || !lm_buf) {
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_OOM;
+  }
+  text_buf[0] = '\0';
+
+  TextWriter w{text_buf, kTextCap, 0u, false};
+  uint32_t lm_count = 0u;
+  uint32_t cur_line = 1u;
+
+  w.append_str("/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  const char* ty = ret.is_64 ? "int64" : "int32";
+  w.append_str(ret.is_64 ? "typedef __INT64_TYPE__ int64;\n" : "typedef __INT32_TYPE__ int32;\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  w.append_str(ty);
+  w.append_char(' ');
+  w.append_bytes(norm_name, norm_name_len);
+  w.append_char('(');
+  for (uint32_t p = 0u; p < num_params; ++p) {
+    if (p > 0u) w.append_str(", ");
+    w.append_str(ty);
+    w.append_str(" a");
+    w.append_u64_dec(static_cast<uint64_t>(p) + 1u);
+  }
+  w.append_str(")\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  w.append_str("{\n");
+  cur_line++;
+
+  w.append_str("    return ");
+  if (ret.kind == ParamExprKind::TwiceParam) {
+    w.append_str("2 * a");
+    w.append_u64_dec(static_cast<uint64_t>(ret.p1) + 1u);
+    if (ret.imm > 0) {
+      w.append_str(" + ");
+      w.append_i64_dec(ret.imm);
+    } else if (ret.imm < 0) {
+      w.append_str(" - ");
+      w.append_u64_dec(static_cast<uint64_t>(-(ret.imm + 1)) + 1u);
+    }
+  } else {
+    w.append_char('a');
+    w.append_u64_dec(static_cast<uint64_t>(ret.p1) + 1u);
+    w.append_str(" * a");
+    w.append_u64_dec(static_cast<uint64_t>(ret.p2) + 1u);
+  }
+  w.append_str(";\n");
+  if (def_addr_count > 0u) {
+    push_linemap(lm_buf, &lm_count, cur_line, def_addrs[def_addr_count - 1u]);
+    for (uint32_t k = 0u; k + 1u < def_addr_count; ++k) {
+      push_linemap(lm_buf, &lm_count, cur_line, def_addrs[k]);
+    }
+  }
+  push_linemap(lm_buf, &lm_count, cur_line, ret_addr);
+  cur_line++;
+
+  w.append_char('}');
+
+  if (w.overflow) {
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_OOM;
+  }
+
+  *out_text = text_buf;
+  *out_len = w.len;
+  *out_linemap = lm_buf;
+  *out_linemap_count = lm_count;
+  return HEX_OK;
+}
+
 HexStatus try_emit_arm64_simple(
     const uint32_t* words,
     uint32_t word_count,
@@ -276,7 +529,16 @@ HexStatus try_emit_arm64_simple(
       const uint32_t hw = (w >> 21u) & 3u;
       const uint32_t imm16 = (w >> 5u) & 0xFFFFu;
       const uint32_t rd = w & 31u;
-      if (rd != 0u || (sf == 0u && hw >= 2u)) return HEX_ERR_UNSUPPORTED;
+      if (rd != 0u || (sf == 0u && hw >= 2u)) {
+        if (!has_frame && rd < 31u && (sf != 0u || hw < 2u)) {
+          const uint64_t ret_addr = base_addr + static_cast<uint64_t>(word_count - 1u) * 4u;
+          return try_emit_arm64_simple_param_arith(
+              words, body_start, body_end, base_addr, ret_addr,
+              norm_name, norm_name_len, emit_arena,
+              out_text, out_len, out_linemap, out_linemap_count);
+        }
+        return HEX_ERR_UNSUPPORTED;
+      }
       has_r0 = true;
       r0_is_64 = (sf != 0u);
       r0_val = static_cast<uint64_t>(imm16) << (hw * 16u);
@@ -345,7 +607,15 @@ HexStatus try_emit_arm64_simple(
       continue;
     }
 
-    // Any other instruction fails closed.
+    // Any other instruction: try clean leaf parameter-arithmetic idioms (LSL #1, BFI, MUL)
+    // before failing closed.
+    if (!has_frame) {
+      const uint64_t ret_addr = base_addr + static_cast<uint64_t>(word_count - 1u) * 4u;
+      return try_emit_arm64_simple_param_arith(
+          words, body_start, body_end, base_addr, ret_addr,
+          norm_name, norm_name_len, emit_arena,
+          out_text, out_len, out_linemap, out_linemap_count);
+    }
     return HEX_ERR_UNSUPPORTED;
   }
 

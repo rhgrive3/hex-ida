@@ -64,6 +64,63 @@ bool match_movz(uint32_t w, bool* out_is64, uint8_t* out_rd, uint64_t* out_imm) 
   return true;
 }
 
+// `movn xd/wd, #imm16, lsl #(hw*16)` (e.g. `movn w0, #0` -> -1)
+bool match_movn(uint32_t w, bool* out_is64, uint8_t* out_rd, uint64_t* out_val) {
+  if (masked(w, 0x7f800000u) != 0x12800000u) return false;
+  const bool is64 = ((w >> 31) & 1u) != 0u;
+  const uint32_t hw = (w >> 21) & 3u;
+  if (!is64 && hw >= 2u) return false;
+  const uint8_t rd = reg_rd(w);
+  if (rd >= 31u) return false;
+  const uint64_t shifted = static_cast<uint64_t>((w >> 5) & 0xffffu) << (hw * 16u);
+  const uint64_t val = is64
+      ? ~shifted
+      : static_cast<uint64_t>(static_cast<uint32_t>(~static_cast<uint32_t>(shifted)));
+  if (out_is64) *out_is64 = is64;
+  if (out_rd) *out_rd = rd;
+  if (out_val) *out_val = val;
+  return true;
+}
+
+// `sub xd/wd, xn/wn, #imm` (S=0)
+bool match_sub_imm(uint32_t w, bool* out_is64, uint8_t* out_rd, uint8_t* out_rn, uint64_t* out_imm) {
+  if (masked(w, 0x7f800000u) != 0x51000000u) return false;
+  const uint8_t rd = reg_rd(w);
+  const uint8_t rn = reg_rn(w);
+  if (rd >= 31u || rn >= 31u) return false;
+  const uint32_t shift = ((w >> 22) & 1u) ? 12u : 0u;
+  const uint64_t imm = static_cast<uint64_t>((w >> 10) & 0xfffu) << shift;
+  if (out_is64) *out_is64 = ((w >> 31) & 1u) != 0u;
+  if (out_rd) *out_rd = rd;
+  if (out_rn) *out_rn = rn;
+  if (out_imm) *out_imm = imm;
+  return true;
+}
+
+// `lsl xd/wd, xn/wn, #1` or `add xd/wd, xn/wn, xn/wn` -> 2 * x
+bool match_lsl1(uint32_t w, bool* out_is64, uint8_t* out_rd, uint8_t* out_rn) {
+  if (masked(w, 0xfffffc00u) == 0x531f7800u || masked(w, 0xfffffc00u) == 0xd37ff800u) {
+    const uint8_t rd = reg_rd(w);
+    const uint8_t rn = reg_rn(w);
+    if (rd >= 31u || rn >= 31u) return false;
+    if (out_is64) *out_is64 = (masked(w, 0xfffffc00u) == 0xd37ff800u);
+    if (out_rd) *out_rd = rd;
+    if (out_rn) *out_rn = rn;
+    return true;
+  }
+  if (masked(w, 0x7fe0fc00u) == 0x0b000000u) {
+    const uint8_t rd = reg_rd(w);
+    const uint8_t rn = reg_rn(w);
+    const uint8_t rm = reg_rm(w);
+    if (rd >= 31u || rn >= 31u || rn != rm) return false;
+    if (out_is64) *out_is64 = ((w >> 31) & 1u) != 0u;
+    if (out_rd) *out_rd = rd;
+    if (out_rn) *out_rn = rn;
+    return true;
+  }
+  return false;
+}
+
 // `mov xd, xm` / `mov wd, wm` (`orr xd, xzr, xm`)
 bool match_mov_reg(uint32_t w, bool* out_is64, uint8_t* out_rd, uint8_t* out_rm) {
   if (masked(w, 0x7fe0ffe0u) != 0x2a0003e0u) return false;
@@ -282,6 +339,20 @@ struct EmitBuf {
     while (n > 0u) put_char(tmp[--n]);
   }
 
+  void put_i64_dec(int64_t v) {
+    if (v < 0) {
+      put_char('-');
+      const uint64_t mag = static_cast<uint64_t>(-(v + 1)) + 1ULL;
+      put_u64_dec(mag);
+    } else {
+      put_u64_dec(static_cast<uint64_t>(v));
+    }
+  }
+
+  void put_signed_imm32(uint32_t v) {
+    put_i64_dec(static_cast<int64_t>(static_cast<int32_t>(v)));
+  }
+
   // Matches JS decompile-base.js: decimal for < 100, uppercase 0x... for >= 100.
   void put_js_imm(uint64_t v) {
     if (v < 100ULL) {
@@ -454,11 +525,18 @@ HexStatus try_emit_dispatch_table(
   buf.put_str("    x0 = a1;\n");
 
   buf.record_line(base_addr + 24ULL);  // blr instruction VA
-  buf.put_str("    x0 = ((uint64 (*)(__HEX_ANY_ARGS))(uintptr_t)(*(uint64 *)((a1 & ");
-  buf.put_js_imm(idx_mask);
-  buf.put_str(") * ");
-  buf.put_u64_dec(stride);
-  buf.put_str(" + ");
+  buf.put_str("    x0 = ((uint64 (*)(__HEX_ANY_ARGS))(uintptr_t)(*(uint64 *)(");
+  if (lsl_shift == 1u) {
+    buf.put_str("2 * (a1 & ");
+    buf.put_js_imm(idx_mask);
+    buf.put_str(") + ");
+  } else {
+    buf.put_str("(a1 & ");
+    buf.put_js_imm(idx_mask);
+    buf.put_str(") * ");
+    buf.put_u64_dec(stride);
+    buf.put_str(" + ");
+  }
   buf.put_js_imm(table_addr);
   buf.put_str(")))(a1);\n");
 
@@ -596,10 +674,14 @@ HexStatus try_emit_standard_frame_call(
   }
 
   // Validate post-call instructions [call_idx + 1 .. word_count - 3]:
-  // support empty, `add x0, x0, #imm`, or `str x0, [sp, #off]; ldr x0, [sp, #off]`.
-  bool has_post_add = false;
-  uint64_t post_add_imm = 0ULL;
-  uint64_t post_add_va = 0ULL;
+  // support empty, `add/sub x0/w0, x0/w0, #imm`, `lsl x0/w0, x0/w0, #1`,
+  // `movz/movn x0/w0, #imm`, or `str x0, [sp, #off]; ldr x0, [sp, #off]`.
+  enum class PostKind : uint8_t { None = 0, AddImm = 1, SubImm = 2, Lsl1 = 3, ConstRet = 4 };
+  PostKind post_kind = PostKind::None;
+  bool ret_is_32 = false;
+  bool post_const_signed = false;
+  uint64_t post_imm = 0ULL;
+  uint64_t post_va = 0ULL;
   const uint32_t post_count = (word_count - 2u) - (call_idx + 1u);
 
   if (post_count == 1u) {
@@ -607,10 +689,28 @@ HexStatus try_emit_standard_frame_call(
     uint8_t rd = 31u, rn = 31u;
     uint64_t imm = 0ULL;
     const uint32_t pw = words[call_idx + 1u];
-    if (match_add_imm(pw, &is64, &rd, &rn, &imm) && is64 && rd == 0u && rn == 0u && imm > 0ULL) {
-      has_post_add = true;
-      post_add_imm = imm;
-      post_add_va = base_addr + static_cast<uint64_t>(call_idx + 1u) * 4ULL;
+    post_va = base_addr + static_cast<uint64_t>(call_idx + 1u) * 4ULL;
+    if (match_add_imm(pw, &is64, &rd, &rn, &imm) && rd == 0u && rn == 0u && imm > 0ULL) {
+      post_kind = PostKind::AddImm;
+      ret_is_32 = !is64;
+      post_imm = imm;
+    } else if (match_sub_imm(pw, &is64, &rd, &rn, &imm) && rd == 0u && rn == 0u && imm > 0ULL) {
+      post_kind = PostKind::SubImm;
+      ret_is_32 = !is64;
+      post_imm = imm;
+    } else if (match_lsl1(pw, &is64, &rd, &rn) && rd == 0u && rn == 0u) {
+      post_kind = PostKind::Lsl1;
+      ret_is_32 = !is64;
+    } else if (match_movn(pw, &is64, &rd, &imm) && rd == 0u) {
+      post_kind = PostKind::ConstRet;
+      ret_is_32 = !is64;
+      post_const_signed = true;
+      post_imm = imm;
+    } else if (match_movz(pw, &is64, &rd, &imm) && rd == 0u) {
+      post_kind = PostKind::ConstRet;
+      ret_is_32 = !is64;
+      post_const_signed = false;
+      post_imm = imm;
     } else if (!is_nop(pw)) {
       return HEX_ERR_UNSUPPORTED;
     }
@@ -652,7 +752,11 @@ HexStatus try_emit_standard_frame_call(
   if (!buf.init(emit_arena)) return HEX_ERR_OOM;
 
   buf.put_str(
-      "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+      "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n");
+  if (ret_is_32) {
+    buf.put_str("typedef __INT32_TYPE__ int32;\n");
+  }
+  buf.put_str(
       "typedef __UINT64_TYPE__ uint64;\n"
       "/* hex: standalone external prototypes (stripped by translation unit packager). */\n"
       "#ifndef __HEX_ANY_ARGS\n"
@@ -672,7 +776,7 @@ HexStatus try_emit_standard_frame_call(
   }
 
   buf.record_line(base_addr);
-  buf.put_str("uint64 ");
+  buf.put_str(ret_is_32 ? "int32 " : "uint64 ");
   buf.put_sanitized_func_name(func_name, func_name_len, base_addr);
   buf.put_char('(');
   if (param_count == 0u) {
@@ -723,13 +827,29 @@ HexStatus try_emit_standard_frame_call(
   }
 
   const uint64_t ret_va = base_addr + static_cast<uint64_t>(word_count - 1u) * 4ULL;
-  if (has_post_add) buf.record_line(post_add_va);
+  if (post_kind != PostKind::None) buf.record_line(post_va);
   buf.record_line(call_va);
   buf.record_line(ret_va);
-  buf.put_str("    return call_0");
-  if (has_post_add) {
-    buf.put_str(" + ");
-    buf.put_js_imm(post_add_imm);
+  buf.put_str("    return ");
+  if (post_kind == PostKind::Lsl1) {
+    buf.put_str("2 * call_0");
+  } else if (post_kind == PostKind::ConstRet) {
+    if (ret_is_32) {
+      buf.put_signed_imm32(static_cast<uint32_t>(post_imm));
+    } else if (post_const_signed) {
+      buf.put_i64_dec(static_cast<int64_t>(post_imm));
+    } else {
+      buf.put_js_imm(post_imm);
+    }
+  } else {
+    buf.put_str("call_0");
+    if (post_kind == PostKind::AddImm) {
+      buf.put_str(" + ");
+      buf.put_js_imm(post_imm);
+    } else if (post_kind == PostKind::SubImm) {
+      buf.put_str(" - ");
+      buf.put_js_imm(post_imm);
+    }
   }
   buf.put_str(";\n}");
 
