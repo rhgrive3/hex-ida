@@ -653,7 +653,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
     });
-    status.textContent = (addrs.length > 1 ? `${label(addrs[0])} +${addrs.length - 1}` : label(addrs[0])) + ` (${navigation.reason})`;
+    status.textContent = addrs.length > 1 ? `${label(addrs[0])} +${addrs.length - 1}` : label(addrs[0]);
+    if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); status.title = navigation.reason; }
     for (const value of addrs.slice(0, 64)) {
       details.append(uiButton(label(value), { cls:'ui-secondary-action', onClick:() => {
         if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
@@ -997,8 +998,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
   }
   status.textContent = navigation.available
     ? text('行を選ぶと元の命令を表示します。命令アドレスから逆引きもできます。', 'Select a line to inspect its instructions, or look up an instruction address.')
-    : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.') + ` (${navigation.reason})`
-    : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.') + ` (${navigation.reason})`;
+    : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.')
+    : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
+  if (!navigation.available && navigation.reason) {
+    status.setAttribute('data-reason', navigation.reason);
+    status.title = navigation.reason;
+  }
   controls.append(toolbarAddr, viewMenu);
   root.append(controls, code, status, details, history);
   if (options.initialAddr != null && (navigation.available || sourceMap)) {

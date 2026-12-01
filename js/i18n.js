@@ -52,10 +52,11 @@ const STRINGS = {
     /* ── 空の画面 ── */
     'empty.title': 'アプリの中身を、日本語で読む',
     'empty.text':
-      'iPhone / iPad アプリの実行ファイル（Mach-O）や\n' +
-      '生のバイナリの中身を、1 行ずつ日本語で説明します。\n' +
+      'iPhone / macOS の ARM64 実行ファイル（Mach-O）を中心に、\n' +
+      'ELF・生バイナリ（プレビュー）の中身を 1 行ずつ日本語で説明します。\n' +
       '\n' +
-      'ファイルは端末の中だけで解析され、どこにも送信されません。',
+      '解析は端末内で行われ、ファイル本体が自動で外部送信されることはありません。\n' +
+      '再開用に端末内へ一時保存されます（?ephemeral=1 で保存無効）。',
     'empty.firstTime': 'はじめての方へ：まずは「サンプルで練習する」がおすすめです。',
 
     /* ── 列見出し ── */
@@ -442,9 +443,10 @@ const STRINGS = {
 
     'empty.title': 'Read a binary in plain language',
     'empty.text':
-      'Open an iOS/macOS executable (Mach-O) or a raw binary and every\n' +
-      'instruction is explained line by line.\n' +
-      'Files are parsed on this device and never uploaded.',
+      'Focused on iOS/macOS ARM64 Mach-O executables, with preview support\n' +
+      'for ELF and raw binaries — explained instruction by instruction.\n' +
+      'Parsing runs locally on this device and files are never uploaded automatically.\n' +
+      'For resume, the file is cached locally in IndexedDB (use ?ephemeral=1 to disable).',
     'empty.firstTime': 'New to this? Start with “Try the sample”.',
 
     'col.address': 'ADDRESS',

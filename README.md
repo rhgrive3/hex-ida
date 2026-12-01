@@ -1,6 +1,6 @@
 # hex
 
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Proprietary-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Web%20%2F%20iPad%20Safari%20%2F%20Chrome-blue.svg)]()
 [![Engine](https://img.shields.io/badge/engine-C%2B%2B20%20WASM%20%2B%20JS-orange.svg)]()
 
@@ -148,6 +148,11 @@ npm run hubs:build              # TIL ハブおよび Rizin HEX-SIG DB のビル
 - [`ABI.md`](ABI.md) — 統合 C++20/WASM エンジン C ABI 仕様
 - [`docs/ENGINEERING_PROCESS_GUARDRAILS.md`](docs/ENGINEERING_PROCESS_GUARDRAILS.md) — 開発プロセスガードレール
 
+## 起動モードと機密モード
+
+- **ソース直起動（開発ルート）**: ビルド前の静的サーバー起動では、未生成の任意ハブ（`dist/til-hub` / `dist/hexsig-hub`）へのアクセスを既定で無効化しています。配布ビルドの検証は `dist/` 生成後に行ってください。
+- **機密モード（一時解析）**: URL に `?ephemeral=1` を付ける（または `localStorage.setItem('hex:no-local-save', '1')`）と、再開用のファイル本体 Blob 保存（IndexedDB）および任意ハブ取得を無効化できます。
+
 ## ライセンス
 
-本プロジェクトは [MIT License](LICENSE) のもとで公開されています。同梱または利用するサードパーティ資産（Capstone、LLVM Demangle、Swift Demangle、Ghidra GDT、Rizin sigdb、BinExport2 等）のライセンスは各コンポーネントの配布条件に準拠します。
+本プロジェクトはプロプライエタリ・ソフトウェアです（All Rights Reserved）。利用・改変・再配布には権利者の書面による許諾が必要です。詳細は [LICENSE](LICENSE) を参照してください。同梱または利用するサードパーティ資産（Capstone、LLVM Demangle、Swift Demangle、Ghidra GDT、Rizin sigdb、BinExport2 等）のライセンスは各コンポーネントの配布条件に準拠します。
