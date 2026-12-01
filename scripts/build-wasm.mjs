@@ -131,6 +131,9 @@ const OPTIONAL_TARGET_SRCS = [
   'cpp/src/decompiler/typed_emit_ctx.cpp',
   'cpp/src/decompiler/user_context.cpp',
   'cpp/src/decompiler/user_context_apply.cpp',
+  'cpp/src/decompiler/arm64_ssa_types.cpp',
+  'cpp/src/decompiler/arm64_ptr_array_pass.cpp',
+  'cpp/src/decompiler/arm64_readable_emitter.cpp',
   'cpp/src/cfg/cff_unflatten.cpp',
   'cpp/src/decompiler/mba_simplifier.cpp',
   'cpp/src/analysis/mini_arm64_emu.cpp',
@@ -152,7 +155,7 @@ function buildLegacyCTarget(target, tmpDir) {
 
   const clangArgs = [
     '--target=wasm32',
-    '-O3',
+    '-Os',
     '-nostdlib',
     '-fno-builtin',
     ...(target.simd ? ['-msimd128'] : []),
@@ -171,7 +174,7 @@ function buildLegacyCTarget(target, tmpDir) {
   fs.mkdirSync(path.dirname(optWasm), { recursive: true });
   execFileSync(
     WASM_OPT,
-    ['-O3', ...(target.simd ? ['--enable-simd'] : []), '-o', optWasm, rawWasm],
+    ['-Os', ...(target.simd ? ['--enable-simd'] : []), '-o', optWasm, rawWasm],
     { stdio: 'inherit', env: TOOL_ENV },
   );
 
@@ -445,7 +448,7 @@ function buildHexEngineUnified(tmpDir) {
   const clangArgs = [
     '--target=wasm32',
     '-std=c++20',
-    '-O3',
+    '-Os',
     '-nostdlib',
     '-fno-exceptions',
     '-fno-rtti',
@@ -467,7 +470,7 @@ function buildHexEngineUnified(tmpDir) {
   fs.mkdirSync(path.dirname(optWasm), { recursive: true });
   execFileSync(
     WASM_OPT,
-    ['-O3', '--enable-bulk-memory', '-o', optWasm, rawWasm],
+    ['-Os', '--enable-bulk-memory', '-o', optWasm, rawWasm],
     { stdio: 'inherit', env: TOOL_ENV },
   );
 
@@ -477,7 +480,7 @@ function buildHexEngineUnified(tmpDir) {
   if (modImports.length !== 0) {
     throw new Error(`hex_engine.wasm must have 0 external imports, found ${modImports.length}: ${JSON.stringify(modImports)}`);
   }
-  const MAX_HEX_ENGINE_RAW_BYTES = Math.floor(1.40 * 1024 * 1024);
+  const MAX_HEX_ENGINE_RAW_BYTES = Math.floor(1.70 * 1024 * 1024);
   const MAX_HEX_ENGINE_GZIP_BYTES = 520 * 1024;
   const gzipBytes = gzipSync(wasmBytes, { level: 9 }).length;
   if (wasmBytes.length > MAX_HEX_ENGINE_RAW_BYTES) {

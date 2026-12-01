@@ -7485,25 +7485,71 @@ static bool emit_flat_state_machine(
     return static_cast<int64_t>(ht_state[idx]);
   };
 
-  // Pass 1a: Collect all referenced goto targets.
+  (void)base_addr;
+  // Helper: check if `target_lid` appears among the consecutive label lines starting at `pos`.
+  auto next_labels_contain = [&](uint32_t pos, uint64_t target_lid) -> bool {
+    uint32_t p = pos;
+    while (p < tb.len) {
+      uint32_t nl = p;
+      while (nl < tb.len && tb.data[nl] != '\n') ++nl;
+      uint64_t lid = 0ULL;
+      uint32_t cr = 0u, cl = 0u;
+      const uint8_t k = parse_flat_line(tb.data + p, nl - p, &lid, &cr, &cl);
+      if (k != 1u) break;
+      if (lid == target_lid) return true;
+      p = (nl < tb.len) ? (nl + 1u) : tb.len;
+    }
+    return false;
+  };
+
+  // Pass 1a: Collect only goto targets that remain after fallthrough & branch-inversion elision.
   {
     uint32_t cur = body_start_off;
     while (cur < tb.len) {
       uint32_t nl = cur;
       while (nl < tb.len && tb.data[nl] != '\n') ++nl;
+      const uint32_t next_cur = (nl < tb.len) ? (nl + 1u) : tb.len;
       uint64_t lid = 0ULL;
       uint32_t cr = 0u, cl = 0u;
       const uint8_t kind = parse_flat_line(tb.data + cur, nl - cur, &lid, &cr, &cl);
-      if (kind == 2u || kind == 3u || kind == 4u) ht_mark_ref(lid);
-      cur = (nl < tb.len) ? (nl + 1u) : tb.len;
+      if (kind == 2u) {
+        // Check if followed immediately by `goto loc_F;` and then `loc_T:` -> invert to `if (!(cond)) goto loc_F;`.
+        bool inverted = false;
+        if (next_cur < tb.len) {
+          uint32_t nl2 = next_cur;
+          while (nl2 < tb.len && tb.data[nl2] != '\n') ++nl2;
+          const uint32_t after2 = (nl2 < tb.len) ? (nl2 + 1u) : tb.len;
+          uint64_t lid2 = 0ULL;
+          uint32_t cr2 = 0u, cl2 = 0u;
+          if (parse_flat_line(tb.data + next_cur, nl2 - next_cur, &lid2, &cr2, &cl2) == 3u &&
+              next_labels_contain(after2, lid)) {
+            ht_mark_ref(lid2);
+            cur = after2;
+            inverted = true;
+          }
+        }
+        if (!inverted) {
+          ht_mark_ref(lid);
+          cur = next_cur;
+        }
+      } else if (kind == 3u) {
+        if (!next_labels_contain(next_cur, lid)) {
+          ht_mark_ref(lid);
+        }
+        cur = next_cur;
+      } else if (kind == 4u) {
+        ht_mark_ref(lid);
+        cur = next_cur;
+      } else {
+        cur = next_cur;
+      }
     }
   }
 
-  // Pass 1b: Assign sequential state_ids to every defined & referenced label.
-  bool first_non_skip_checked = false;
-  uint32_t next_sid = 1u;
+  // Pass 1b: Mark defined labels that are actually targeted by a surviving goto.
   {
     uint32_t cur = body_start_off;
+    uint32_t next_sid = 0u;
     while (cur < tb.len) {
       uint32_t nl = cur;
       while (nl < tb.len && tb.data[nl] != '\n') ++nl;
@@ -7513,17 +7559,8 @@ static bool emit_flat_state_machine(
       if (kind == 1u) {
         const int32_t idx = ht_lookup(lid);
         if (idx >= 0 && ht_used[idx] == 1u) {
-          if (!first_non_skip_checked) {
-            first_non_skip_checked = true;
-            next_sid = 0u;
-          }
           ht_used[idx] = 2u;
           ht_state[idx] = next_sid++;
-        }
-      } else {
-        if (!first_non_skip_checked) {
-          first_non_skip_checked = true;
-          next_sid = 1u;
         }
       }
       cur = (nl < tb.len) ? (nl + 1u) : tb.len;
@@ -7553,22 +7590,6 @@ static bool emit_flat_state_machine(
         overflow = true;
       }
     };
-    auto put_u32 = [&](uint32_t v) {
-      char dbuf[12];
-      uint32_t dn = 0u;
-      if (v == 0u) dbuf[dn++] = '0';
-      else {
-        char tmp[12];
-        uint32_t tn = 0u;
-        while (v > 0u) {
-          tmp[tn++] = static_cast<char>('0' + (v % 10u));
-          v /= 10u;
-        }
-        while (tn > 0u) dbuf[dn++] = tmp[--tn];
-      }
-      put_mem(dbuf, dn);
-    };
-
     auto put_hex = [&](uint64_t v) {
       static constexpr char kHex[] = "0123456789ABCDEF";
       char hbuf[18];
@@ -7591,18 +7612,8 @@ static bool emit_flat_state_machine(
     for (uint32_t l = 1u; l < body_start_line && l <= max_orig; ++l) line_remap[l] = l;
 
     uint32_t out_line = body_start_line;
-    put_mem("    unsigned int __hex_state = 0u;\n", 35u);
-    put_mem("    while (__hex_state != 0xFFFFFFFFu) {\n", 41u);
-    put_mem("        switch (__hex_state) {\n", 31u);
-    put_mem("        case 0u: /* entry 0x", 28u);
-    put_hex(base_addr);
-    put_mem(" */\n", 4u);
-    out_line += 4u;
-
-    bool in_case = true;
-    bool case_has_stmt = false;
+    bool last_was_label = false;
     bool last_was_term = false;
-    bool first_seen = false;
 
     uint32_t cur = body_start_off;
     uint32_t cur_line = body_start_line;
@@ -7610,6 +7621,7 @@ static bool emit_flat_state_machine(
       uint32_t nl = cur;
       while (nl < tb.len && tb.data[nl] != '\n') ++nl;
       const uint32_t llen = nl - cur;
+      const uint32_t next_cur = (nl < tb.len) ? (nl + 1u) : tb.len;
       const char* s = tb.data + cur;
       uint64_t lid = 0ULL;
       uint32_t cr = 0u, cl = 0u;
@@ -7618,114 +7630,97 @@ static bool emit_flat_state_machine(
       if (kind == 1u) {
         const int64_t sid = find_state(lid);
         if (sid >= 0) {
-          if (!first_seen && sid == 0) {
-            first_seen = true;
-            if (cur_line <= max_orig && line_remap[cur_line] == 0u) {
-              line_remap[cur_line] = (out_line > 1u) ? (out_line - 1u) : 1u;
-            }
-          } else {
-            first_seen = true;
-            if (in_case && (!case_has_stmt || !last_was_term)) {
-              put_mem("            __hex_state = ", 26u);
-              put_u32(static_cast<uint32_t>(sid));
-              put_mem("u; break;\n", 10u);
-              ++out_line;
-            }
-            if (cur_line <= max_orig && line_remap[cur_line] == 0u) {
-              line_remap[cur_line] = out_line;
-            }
-            put_mem("        case ", 13u);
-            put_u32(static_cast<uint32_t>(sid));
-            put_mem("u: /* block 0x", 14u);
-            put_hex(lid);
-            put_mem(" */\n", 4u);
-            ++out_line;
-            in_case = true;
-            case_has_stmt = false;
-            last_was_term = false;
-          }
+          if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
+          put_mem("loc_", 4u);
+          put_hex(lid);
+          put_mem(":\n", 2u);
+          ++out_line;
+          last_was_label = true;
+          last_was_term = false;
         }
+        cur = next_cur;
+        ++cur_line;
       } else if (kind == 3u) {
-        first_seen = true;
-        if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
-        const int64_t sid = find_state(lid);
-        if (sid >= 0) {
-          put_mem("            __hex_state = ", 26u);
-          put_u32(static_cast<uint32_t>(sid));
-          put_mem("u; break;\n", 10u);
-        } else {
-          put_mem("        ", 8u);
-          put_mem(s, llen);
-          put_ch('\n');
+        if (next_labels_contain(next_cur, lid)) {
+          // Fallthrough directly to next label: omit redundant goto.
+          if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
+          cur = next_cur;
+          ++cur_line;
+          continue;
         }
-        ++out_line;
-        case_has_stmt = true;
-        last_was_term = true;
-      } else if (kind == 2u) {
-        first_seen = true;
         if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
-        const int64_t sid = find_state(lid);
-        if (sid >= 0) {
-          put_mem("            if (", 16u);
-          put_mem(s + cr, cl);
-          put_mem(") { __hex_state = ", 18u);
-          put_u32(static_cast<uint32_t>(sid));
-          put_mem("u; break; }\n", 12u);
-        } else {
-          put_mem("        ", 8u);
-          put_mem(s, llen);
-          put_ch('\n');
-        }
-        ++out_line;
-        case_has_stmt = true;
-        last_was_term = false;
-      } else if (kind == 4u) {
-        first_seen = true;
-        if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
-        const int64_t sid = find_state(lid);
-        if (sid >= 0) {
-          put_mem("        ", 8u);
-          put_mem(s + cr, cl);
-          put_mem("{ __hex_state = ", 16u);
-          put_u32(static_cast<uint32_t>(sid));
-          put_mem("u; continue; }\n", 15u);
-        } else {
-          put_mem("        ", 8u);
-          put_mem(s, llen);
-          put_ch('\n');
-        }
-        ++out_line;
-        case_has_stmt = true;
-        last_was_term = false;
-      } else {
-        first_seen = true;
-        if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
-        put_mem("        ", 8u);
         put_mem(s, llen);
         put_ch('\n');
         ++out_line;
-        case_has_stmt = true;
+        last_was_label = false;
+        last_was_term = true;
+        cur = next_cur;
+        ++cur_line;
+      } else if (kind == 2u) {
+        bool inverted = false;
+        if (next_cur < tb.len) {
+          uint32_t nl2 = next_cur;
+          while (nl2 < tb.len && tb.data[nl2] != '\n') ++nl2;
+          const uint32_t after2 = (nl2 < tb.len) ? (nl2 + 1u) : tb.len;
+          uint64_t lid2 = 0ULL;
+          uint32_t cr2 = 0u, cl2 = 0u;
+          if (parse_flat_line(tb.data + next_cur, nl2 - next_cur, &lid2, &cr2, &cl2) == 3u &&
+              next_labels_contain(after2, lid)) {
+            if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
+            if (cur_line + 1u <= max_orig && line_remap[cur_line + 1u] == 0u) line_remap[cur_line + 1u] = out_line;
+            put_mem("    if (!(", 10u);
+            put_mem(s + cr, cl);
+            put_mem(")) goto loc_", 12u);
+            put_hex(lid2);
+            put_mem(";\n", 2u);
+            ++out_line;
+            last_was_label = false;
+            last_was_term = false;
+            cur = after2;
+            cur_line += 2u;
+            inverted = true;
+          }
+        }
+        if (!inverted) {
+          if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
+          put_mem(s, llen);
+          put_ch('\n');
+          ++out_line;
+          last_was_label = false;
+          last_was_term = false;
+          cur = next_cur;
+          ++cur_line;
+        }
+      } else if (kind == 4u) {
+        if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
+        put_mem(s, llen);
+        put_ch('\n');
+        ++out_line;
+        last_was_label = false;
+        last_was_term = false;
+        cur = next_cur;
+        ++cur_line;
+      } else {
+        if (cur_line <= max_orig && line_remap[cur_line] == 0u) line_remap[cur_line] = out_line;
+        put_mem(s, llen);
+        put_ch('\n');
+        ++out_line;
+        last_was_label = false;
         last_was_term = (starts_with(s, llen, "    return", 10u) && llen >= 11u && s[llen - 1u] == ';') ||
                         starts_with(s, llen, "    __builtin_trap();", 21u);
+        cur = next_cur;
+        ++cur_line;
       }
-      cur = (nl < tb.len) ? (nl + 1u) : tb.len;
-      ++cur_line;
     }
 
-    if (in_case && (!case_has_stmt || !last_was_term)) {
-      put_mem("            __hex_state = 0xFFFFFFFFu; break;\n", 46u);
-      ++out_line;
-    }
-    put_mem("        default:\n", 17u);
-    put_mem("            __hex_state = 0xFFFFFFFFu;\n", 39u);
-    put_mem("            break;\n", 19u);
-    put_mem("        }\n", 10u);
-    put_mem("    }\n", 6u);
-    out_line += 5u;
-    if (fallback_ret) {
+    if (fallback_ret && !last_was_term) {
       uint32_t flen = 0u;
       while (fallback_ret[flen] != '\0') ++flen;
       put_mem(fallback_ret, flen);
+      ++out_line;
+      last_was_label = false;
+    } else if (last_was_label) {
+      put_mem("    (void)0;\n", 13u);
       ++out_line;
     }
     if (overflow || wp + 4u >= dst_cap) return false;
@@ -10102,27 +10097,56 @@ static bool structurize_c_body(
             return false;
           };
 
-          uint32_t first_non_skip = acount;
-          for (uint32_t a = 0u; a < acount; ++a) {
-            const SLine& sl = stmts[active[a]];
-            if (sl.kind == 1u && count_refs(sl.label_id, acount) == 0u) continue;
-            first_non_skip = a;
-            break;
-          }
-          uint32_t next_sid = (first_non_skip < acount && stmts[active[first_non_skip]].kind == 1u) ? 0u : 1u;
+          // Helper: check if `target_lid` is among the consecutive label lines starting at `start_a`
+          // at the same nesting depth as `from_depth`.
+          auto next_active_labels_contain = [&](uint32_t start_a, int32_t from_depth, uint64_t target_lid) -> bool {
+            for (uint32_t k = start_a; k < acount; ++k) {
+              const SLine& sk = stmts[active[k]];
+              if (sk.kind != 1u) break;
+              if (depth_arr[k] == from_depth && sk.label_id == target_lid) return true;
+            }
+            return false;
+          };
+
+          // Pass 1: record all defined labels (val=0) and verify every goto resolves.
           for (uint32_t a = 0u; a < acount && mode1_ok; ++a) {
             const SLine& sl = stmts[active[a]];
-            if (sl.kind == 1u && count_refs(sl.label_id, acount) > 0u) {
+            if (sl.kind == 1u) {
               if (st_find(sl.label_id) < 0) {
-                if (!st_insert(sl.label_id, next_sid++)) mode1_ok = false;
+                if (!st_insert(sl.label_id, 0u)) mode1_ok = false;
               }
             }
           }
-          // Verify every active goto target resolves to a valid state_id.
+          // Pass 2: mark only labels actually referenced after fallthrough & branch-inversion elision (val=1).
+          auto st_mark_live = [&](uint64_t key) -> bool {
+            uint32_t idx = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> 32u) & st_mask;
+            for (uint32_t probe = 0u; probe < st_cap; ++probe) {
+              if (st_used[idx] == 0u) return false;
+              if (st_keys[idx] == key) {
+                st_vals[idx] = 1u;
+                return true;
+              }
+              idx = (idx + 1u) & st_mask;
+            }
+            return false;
+          };
           for (uint32_t a = 0u; a < acount && mode1_ok; ++a) {
             const SLine& sl = stmts[active[a]];
-            if ((sl.kind == 2u || sl.kind == 3u) && st_find(sl.label_id) < 0) {
-              mode1_ok = false;
+            if (sl.kind == 2u) {
+              if (a + 1u < acount &&
+                  stmts[active[a + 1u]].kind == 3u &&
+                  depth_arr[a + 1u] == depth_arr[a] &&
+                  stmts[active[a + 1u]].indent == sl.indent &&
+                  next_active_labels_contain(a + 2u, depth_arr[a], sl.label_id)) {
+                if (!st_mark_live(stmts[active[a + 1u]].label_id)) mode1_ok = false;
+                ++a;
+              } else {
+                if (!st_mark_live(sl.label_id)) mode1_ok = false;
+              }
+            } else if (sl.kind == 3u) {
+              if (!next_active_labels_contain(a + 1u, depth_arr[a], sl.label_id)) {
+                if (!st_mark_live(sl.label_id)) mode1_ok = false;
+              }
             }
           }
 
@@ -10149,22 +10173,6 @@ static bool structurize_c_body(
                     overflow = true;
                   }
                 };
-                auto put_u32 = [&](uint32_t v) {
-                  char dbuf[12];
-                  uint32_t dn = 0u;
-                  if (v == 0u) dbuf[dn++] = '0';
-                  else {
-                    char tmp[12];
-                    uint32_t tn = 0u;
-                    while (v > 0u) {
-                      tmp[tn++] = static_cast<char>('0' + (v % 10u));
-                      v /= 10u;
-                    }
-                    while (tn > 0u) dbuf[dn++] = tmp[--tn];
-                  }
-                  put_mem(dbuf, dn);
-                };
-
                 auto put_hex = [&](uint64_t v) {
                   static constexpr char kHex[] = "0123456789ABCDEF";
                   char hbuf[18];
@@ -10186,71 +10194,85 @@ static bool structurize_c_body(
                 for (uint32_t l = 1u; l < body_start_line && l <= max_orig; ++l) line_remap[l] = l;
 
                 uint32_t out_line = body_start_line;
-                put_mem("    unsigned int __hex_state = 0u;\n", 35u);
-                put_mem("    while (__hex_state != 0xFFFFFFFFu) {\n", 41u);
-                put_mem("        switch (__hex_state) {\n", 31u);
-                put_mem("        case 0u: /* entry 0x", 28u);
-                put_hex(base_addr);
-                put_mem(" */\n", 4u);
-                out_line += 4u;
-
-                bool in_case = true;
-                bool case_has_stmt = false;
+                bool last_was_label = false;
                 bool last_d0_was_term = false;
-                bool first_seen = false;
 
                 for (uint32_t a = 0u; a < acount && !overflow; ++a) {
                   const SLine& sl = stmts[active[a]];
                   if (sl.kind == 1u) {
-                    const int64_t sid = st_find(sl.label_id);
-                    if (sid < 0) continue;  // unreferenced label
-                    if (!first_seen && sid == 0) {
-                      first_seen = true;
-                      if (sl.orig_line <= max_orig && line_remap[sl.orig_line] == 0u) {
-                        line_remap[sl.orig_line] = (out_line > 1u) ? (out_line - 1u) : 1u;
-                      }
-                      continue;
-                    }
-                    first_seen = true;
-                    if (in_case && (!case_has_stmt || !last_d0_was_term)) {
-                      put_mem("            __hex_state = ", 26u);
-                      put_u32(static_cast<uint32_t>(sid));
-                      put_mem("u; break;\n", 10u);
-                      ++out_line;
-                    }
+                    if (st_find(sl.label_id) != 1) continue;  // unreferenced label
                     if (sl.orig_line <= max_orig && line_remap[sl.orig_line] == 0u) {
                       line_remap[sl.orig_line] = out_line;
                     }
-                    put_mem("        case ", 13u);
-                    put_u32(static_cast<uint32_t>(sid));
-                    put_mem("u: /* block 0x", 14u);
+                    put_mem("loc_", 4u);
                     put_hex(sl.label_id);
-                    put_mem(" */\n", 4u);
+                    put_mem(":\n", 2u);
                     ++out_line;
-                    in_case = true;
-                    case_has_stmt = false;
-                    last_d0_was_term = false;
+                    last_was_label = true;
+                    if (depth_arr[a] == 0) last_d0_was_term = false;
                     continue;
                   }
 
-                  first_seen = true;
+                  if (sl.kind == 3u && next_active_labels_contain(a + 1u, depth_arr[a], sl.label_id)) {
+                    // Fallthrough directly to next label: omit redundant goto.
+                    if (sl.orig_line <= max_orig && line_remap[sl.orig_line] == 0u) {
+                      line_remap[sl.orig_line] = out_line;
+                    }
+                    continue;
+                  }
+
+                  // C11 safety: avoid label immediately followed by closing `}`.
+                  if (last_was_label && sl.kind == 4u && sl.synth &&
+                      sl.synth_len >= 1u && sl.synth[sl.synth_len - 1u] == '}' &&
+                      (sl.synth_len == 1u || sl.synth[sl.synth_len - 2u] == ' ')) {
+                    for (uint16_t sp = 0u; sp < sl.indent + 1u; ++sp) put_mem("    ", 4u);
+                    put_mem("(void)0;\n", 9u);
+                    ++out_line;
+                    last_was_label = false;
+                  }
+
+                  if (sl.kind == 2u &&
+                      a + 1u < acount &&
+                      stmts[active[a + 1u]].kind == 3u &&
+                      depth_arr[a + 1u] == depth_arr[a] &&
+                      stmts[active[a + 1u]].indent == sl.indent &&
+                      next_active_labels_contain(a + 2u, depth_arr[a], sl.label_id)) {
+                    const SLine& sl2 = stmts[active[a + 1u]];
+                    if (sl.orig_line <= max_orig && line_remap[sl.orig_line] == 0u) {
+                      line_remap[sl.orig_line] = out_line;
+                    }
+                    if (sl2.orig_line <= max_orig && line_remap[sl2.orig_line] == 0u) {
+                      line_remap[sl2.orig_line] = out_line;
+                    }
+                    const char* cptr = (sl.cond_off == 0xFFFFFFFFu && sl.synth) ? sl.synth : (tb.data + sl.cond_off);
+                    for (uint16_t sp = 0u; sp < sl.indent; ++sp) put_mem("    ", 4u);
+                    put_mem("    if (!(", 10u);
+                    put_mem(cptr, sl.cond_len);
+                    put_mem(")) goto loc_", 12u);
+                    put_hex(sl2.label_id);
+                    put_mem(";\n", 2u);
+                    ++out_line;
+                    last_was_label = false;
+                    if (depth_arr[a] == 0) last_d0_was_term = false;
+                    ++a;
+                    continue;
+                  }
+
                   if (sl.orig_line <= max_orig && line_remap[sl.orig_line] == 0u) {
                     line_remap[sl.orig_line] = out_line;
                   }
-                  for (uint16_t sp = 0u; sp < sl.indent + 2u; ++sp) put_mem("    ", 4u);
+                  for (uint16_t sp = 0u; sp < sl.indent; ++sp) put_mem("    ", 4u);
                   if (sl.kind == 3u) {
-                    const uint32_t sid = static_cast<uint32_t>(st_find(sl.label_id));
-                    put_mem("    __hex_state = ", 18u);
-                    put_u32(sid);
-                    put_mem("u; break;", 9u);
+                    put_mem("    goto loc_", 13u);
+                    put_hex(sl.label_id);
+                    put_ch(';');
                   } else if (sl.kind == 2u) {
-                    const uint32_t sid = static_cast<uint32_t>(st_find(sl.label_id));
                     const char* cptr = (sl.cond_off == 0xFFFFFFFFu && sl.synth) ? sl.synth : (tb.data + sl.cond_off);
                     put_mem("    if (", 8u);
                     put_mem(cptr, sl.cond_len);
-                    put_mem(") { __hex_state = ", 18u);
-                    put_u32(sid);
-                    put_mem("u; break; }", 11u);
+                    put_mem(") goto loc_", 11u);
+                    put_hex(sl.label_id);
+                    put_ch(';');
                   } else if (sl.kind == 4u) {
                     put_mem(sl.synth, sl.synth_len);
                   } else {
@@ -10258,26 +10280,20 @@ static bool structurize_c_body(
                   }
                   put_ch('\n');
                   ++out_line;
-                  case_has_stmt = true;
+                  last_was_label = false;
                   if (depth_arr[a] == 0) {
                     last_d0_was_term = (sl.kind == 3u) || is_return_stmt(sl) || is_trap_stmt(sl);
                   }
                 }
 
-                if (in_case && (!case_has_stmt || !last_d0_was_term)) {
-                  put_mem("            __hex_state = 0xFFFFFFFFu; break;\n", 46u);
-                  ++out_line;
-                }
-                put_mem("        default:\n", 17u);
-                put_mem("            __hex_state = 0xFFFFFFFFu;\n", 39u);
-                put_mem("            break;\n", 19u);
-                put_mem("        }\n", 10u);
-                put_mem("    }\n", 6u);
-                out_line += 5u;
-                if (fallback_ret) {
+                if (fallback_ret && !last_d0_was_term) {
                   uint32_t flen = 0u;
                   while (fallback_ret[flen] != '\0') ++flen;
                   put_mem(fallback_ret, flen);
+                  ++out_line;
+                  last_was_label = false;
+                } else if (last_was_label) {
+                  put_mem("    (void)0;\n", 13u);
                   ++out_line;
                 }
                 if (overflow || wp + 4u >= dst_cap) return false;
