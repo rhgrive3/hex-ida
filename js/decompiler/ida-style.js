@@ -23,6 +23,7 @@
 
 import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
+import { tagStdSimplifyNegate } from './ida-structure-wasm-bridge.js';
 import { tidyExpressions } from './ida-expr.js';
 import {
   HEX_IDA_EXPR_IS_FUNC_PTR_TYPE,
@@ -76,6 +77,7 @@ const DEFAULT_STAGE_HOOKS = Object.freeze({
     sig: state.sig,
     params: state.sig?.params,
     skipFlattenElse: state.options?.skipFlattenElse,
+    _engine: state.options?._engine,
   }),
   rewritePointers: (state) => {
     if (!state.sigRec || !state.openRec || !state.closeRec) return null;
@@ -2475,8 +2477,10 @@ function idaStyleCore(lines, options) {
   if (!reexecutable && options.structure !== false) {
     const structured = structureStateMachine(body, bodyIndent, {
       makeRec,
-      negate: (cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n)),
+      negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n))),
+      sig,
       isVoid: sig.ret === 'void',
+      _engine: options._engine,
     });
     if (structured) body = expandOneLiners(structured);
   }
@@ -2497,7 +2501,7 @@ function idaStyleCore(lines, options) {
       sig,
       sigRec,
       makeRec,
-      negate: (cond) => simplifyNegations(`!(${cond})`, (n) => floatsL4.has(n) || /^[dsqhb]\d+$/.test(n)),
+      negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => floatsL4.has(n) || /^[dsqhb]\d+$/.test(n))),
       options: { ...options, skipFlattenElse: true },
     }, null);
     if (looped) body = expandOneLiners(looped);

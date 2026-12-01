@@ -27,7 +27,7 @@
  * cmt, kind, blank }); `code` has string literals and block comments masked.
  */
 
-import { findTopComparisonWasm, negateConditionWasm, analyseCfgWasm } from './ida-structure-wasm-bridge.js';
+import { findTopComparisonWasm, negateConditionWasm, analyseCfgWasm, structureStateMachineWasm, structureLoopsWasm } from './ida-structure-wasm-bridge.js';
 
 const CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:(?:\s*__hexlit\d+__)*$/;
 const DEFAULT_RE = /^default\s*:(?:\s*__hexlit\d+__)*$/;
@@ -1755,6 +1755,8 @@ function toRecords(tree, base, { makeRec, negate, labelName, anchor, isFloat = n
 export function structureStateMachine(body, bodyIndent, helpers = {}) {
   try {
     if (!Array.isArray(body) || body.length === 0) return null;
+    const wasmRes = structureStateMachineWasm(body, bodyIndent, helpers);
+    if (wasmRes !== undefined) return wasmRes;
     const live = [];
     for (let i = 0; i < body.length; i++) {
       const r = body[i];
@@ -4927,6 +4929,8 @@ function passRemoveUnusedLabels(rs) {
 export function structureLoops(recs, options = {}) {
   try {
     if (!Array.isArray(recs) || recs.length === 0) return null;
+    const wasmRes = structureLoopsWasm(recs, options);
+    if (wasmRes !== undefined) return wasmRes;
     const curInit = [];
     for (let i = 0; i < recs.length; i++) {
       const r = recs[i];

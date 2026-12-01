@@ -271,3 +271,306 @@ export function analyseCfgWasm(blocks, entry, hasSideEffectCondFn, opts = null) 
     try { ex.hex_engine_scratch_reset(); } catch {}
   }
 }
+
+// ============================================================================
+// Phase 10: Full-Body `ida-structure.js` 1-Shot WASM Bridges
+// ============================================================================
+export const HEX_STD_SIMPLIFY_NEGATE = Symbol.for('hex.std_simplify_negate');
+
+export function tagStdSimplifyNegate(fn) {
+  if (typeof fn === 'function') fn[HEX_STD_SIMPLIFY_NEGATE] = true;
+  return fn;
+}
+
+const IN_BLANK     = 1 << 0;
+const IN_REMOVED   = 1 << 1;
+const IN_HAS_LITS  = 1 << 2;
+const IN_SYNTHETIC = 1 << 3;
+
+const KIND_STMT     = 0;
+const KIND_CTRL     = 1;
+const KIND_LABEL    = 2;
+const KIND_PRESERVE = 3;
+const KIND_STR = ['stmt', 'ctrl', 'label', null];
+
+const OF_PASSTHROUGH   = 1 << 0;
+const OF_CLONE_ORIG    = 1 << 1;
+const OF_MODIFIED_CODE = 1 << 2;
+const OF_SYNTHETIC     = 1 << 3;
+const OF_SYNTH_PROP    = 1 << 4;
+const OF_CLEAR_CMT     = 1 << 5;
+const OF_DROP_BLK_CMT  = 1 << 6;
+const OF_SET_BLANK     = 1 << 7;
+
+const FN_IS_VOID           = 1 << 0;
+const FN_SKIP_FLATTEN_ELSE = 1 << 1;
+const FN_USE_SIMPLIFY_NEG  = 1 << 2;
+
+const SCRATCH_BUDGET = 1300000; // safe headroom inside 1.5 MiB g_scratch_arena
+
+function kindToCode(kind) {
+  if (kind === 'stmt') return KIND_STMT;
+  if (kind === 'ctrl') return KIND_CTRL;
+  if (kind === 'label') return KIND_LABEL;
+  return KIND_PRESERVE;
+}
+
+function defaultMakeRecBridge(src, indent, code, lits = [], cmt = '', extra = {}) {
+  return { src: src ?? null, indent, code, lits: [...lits], cmt, kind: 'stmt', blank: false, removed: false, ...extra };
+}
+
+function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
+  const ex = getWasmExports(opts, exportName);
+  if (!ex) return undefined;
+  if (!Array.isArray(recs) || recs.length === 0) {
+    recordWasmCall('ida_structure');
+    recordWasmCall('ida_structure_full');
+    return null;
+  }
+  const customNeg = typeof opts?.negate === 'function' ? opts.negate : null;
+  let useSimplifyNeg = false;
+  if (customNeg) {
+    if (customNeg[HEX_STD_SIMPLIFY_NEGATE]) {
+      useSimplifyNeg = true;
+    } else {
+      recordFallback('ida_structure_full:custom_negate');
+      return undefined;
+    }
+  }
+
+  const makeRec = typeof opts?.makeRec === 'function' ? opts.makeRec : defaultMakeRecBridge;
+  const n = recs.length;
+
+  try {
+    // 1. Pack text_buf (code + cmt)
+    const chunks = [];
+    let textLen = 0;
+    const packStr = (str) => {
+      if (!str) return [0, 0];
+      const b = textEncoder.encode(String(str));
+      const off = textLen;
+      chunks.push(b);
+      textLen += b.length;
+      return [off, b.length];
+    };
+
+    const meta = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const r = recs[i];
+      if (!r) {
+        meta[i] = [0, 0, 0, 0, 0, IN_REMOVED | (KIND_PRESERVE << 4)];
+        continue;
+      }
+      const [cOff, cLen] = packStr(r.code ?? '');
+      const [mOff, mLen] = r.cmt ? packStr(r.cmt) : [0, 0];
+      if (mLen > 0xFFFF) {
+        recordFallback('ida_structure_full:cmt_len');
+        return undefined;
+      }
+      let flags = kindToCode(r.kind) << 4;
+      if (r.blank) flags |= IN_BLANK;
+      if (r.removed) flags |= IN_REMOVED;
+      if (r.lits && r.lits.length > 0) flags |= IN_HAS_LITS;
+      if (r.synthetic) flags |= IN_SYNTHETIC;
+      const ind = Math.max(0, Math.min(r.indent ?? 0, 255));
+      meta[i] = [cOff, cLen, mOff, mLen, ind, flags];
+    }
+
+    // 2. Pack float_names_buf (NUL-separated)
+    const floatSet = new Set();
+    if (opts?.sig?.params instanceof Map) {
+      for (const [k, v] of opts.sig.params) {
+        if (v === 'float' || v === 'double') floatSet.add(k);
+      }
+    }
+    if (opts?.floatNames) {
+      for (const fn of opts.floatNames) floatSet.add(fn);
+    }
+    if (typeof opts?.isFloat === 'function') {
+      const idRe = /(?<![0-9])[A-Za-z_][A-Za-z0-9_]*/g;
+      for (let i = 0; i < n; i++) {
+        const r = recs[i];
+        if (!r || r.blank || r.removed || !r.code) continue;
+        idRe.lastIndex = 0;
+        let m;
+        while ((m = idRe.exec(r.code)) !== null) {
+          if (opts.isFloat(m[0])) floatSet.add(m[0]);
+        }
+      }
+    }
+    const floatBytes = floatSet.size > 0
+      ? textEncoder.encode([...floatSet].join('\0') + '\0')
+      : new Uint8Array(0);
+
+    // 3. Pack sig_params_buf (NUL-separated pairs "name\0type\0...")
+    let sigBytes = new Uint8Array(0);
+    if (opts?.sig?.params instanceof Map && opts.sig.params.size > 0) {
+      const parts = [];
+      for (const [k, v] of opts.sig.params) {
+        parts.push(String(k), String(v));
+      }
+      sigBytes = textEncoder.encode(parts.join('\0') + '\0');
+    }
+
+    // 4. Compute scratch capacities safely within 1.5 MiB g_scratch_arena
+    const inFixedBytes = textLen + n * 16 + floatBytes.length + sigBytes.length + 128;
+    if (inFixedBytes >= SCRATCH_BUDGET - 16384) {
+      recordFallback('ida_structure_full:scratch_input_limit');
+      return undefined;
+    }
+    const avail = SCRATCH_BUDGET - inFixedBytes;
+    const desiredRecCap = Math.max(n * 3 + 64, 512);
+    const maxRecCap = Math.floor((avail * 0.45) / 20);
+    const outRecCap = Math.min(desiredRecCap, maxRecCap);
+    const outCodeCap = Math.min(Math.max(0, avail - outRecCap * 20 - 256), Math.max(textLen * 4 + 16384, 131072));
+    if (outRecCap < n + 16 || outCodeCap < Math.max(textLen, 4096)) {
+      recordFallback('ida_structure_full:scratch_out_limit');
+      return undefined;
+    }
+
+    ex.hex_engine_scratch_reset();
+    const textPtr = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
+    const inRecsPtr = ex.hex_engine_scratch_alloc(n * 16) >>> 0;
+    const floatPtr = floatBytes.length > 0 ? (ex.hex_engine_scratch_alloc(floatBytes.length) >>> 0) : 0;
+    const sigPtr = sigBytes.length > 0 ? (ex.hex_engine_scratch_alloc(sigBytes.length) >>> 0) : 0;
+    const outCodePtr = ex.hex_engine_scratch_alloc(outCodeCap) >>> 0;
+    const outRecsPtr = ex.hex_engine_scratch_alloc(outRecCap * 20) >>> 0;
+    const argsPtr = ex.hex_engine_scratch_alloc(64) >>> 0;
+    if ((textLen > 0 && !textPtr) || !inRecsPtr || (floatBytes.length > 0 && !floatPtr) || (sigBytes.length > 0 && !sigPtr) || !outCodePtr || !outRecsPtr || !argsPtr) {
+      recordFallback('ida_structure_full:oom');
+      return undefined;
+    }
+
+    const buf = ex.memory.buffer;
+    if (textLen > 0) {
+      const dst = new Uint8Array(buf, textPtr, textLen);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        dst.set(chunks[i], off);
+        off += chunks[i].length;
+      }
+    }
+    const rdv = new DataView(buf, inRecsPtr, n * 16);
+    for (let i = 0; i < n; i++) {
+      const [cOff, cLen, mOff, mLen, ind, flags] = meta[i];
+      const base = i * 16;
+      rdv.setUint32(base, cOff, true);
+      rdv.setUint32(base + 4, cLen, true);
+      rdv.setUint32(base + 8, mOff, true);
+      rdv.setUint16(base + 12, mLen, true);
+      rdv.setUint8(base + 14, ind);
+      rdv.setUint8(base + 15, flags);
+    }
+    if (floatBytes.length > 0) new Uint8Array(buf, floatPtr, floatBytes.length).set(floatBytes);
+    if (sigBytes.length > 0) new Uint8Array(buf, sigPtr, sigBytes.length).set(sigBytes);
+
+    let fnFlags = 0;
+    if (opts?.isVoid === true || opts?.sig?.ret === 'void') fnFlags |= FN_IS_VOID;
+    if (opts?.skipFlattenElse) fnFlags |= FN_SKIP_FLATTEN_ELSE;
+    if (useSimplifyNeg) fnFlags |= FN_USE_SIMPLIFY_NEG;
+
+    const adv = new DataView(buf, argsPtr, 64);
+    adv.setUint32(0, textPtr, true);
+    adv.setUint32(4, textLen >>> 0, true);
+    adv.setUint32(8, inRecsPtr, true);
+    adv.setUint32(12, n >>> 0, true);
+    adv.setUint32(16, floatPtr, true);
+    adv.setUint32(20, floatBytes.length >>> 0, true);
+    adv.setUint32(24, sigPtr, true);
+    adv.setUint32(28, sigBytes.length >>> 0, true);
+    adv.setUint32(32, (bodyIndent ?? 0) >>> 0, true);
+    adv.setUint32(36, fnFlags >>> 0, true);
+    adv.setUint32(40, outCodePtr, true);
+    adv.setUint32(44, outCodeCap >>> 0, true);
+    adv.setUint32(48, 0, true);
+    adv.setUint32(52, outRecsPtr, true);
+    adv.setUint32(56, outRecCap >>> 0, true);
+    adv.setUint32(60, 0, true);
+
+    const rc = ex[exportName](argsPtr);
+    if (rc < 0) {
+      recordFallback(`ida_structure_full:rc_${rc}`);
+      return undefined;
+    }
+    recordWasmCall('ida_structure');
+    recordWasmCall('ida_structure_full');
+    if (rc === 0) return null;
+
+    // Re-fetch memory buffer (VOLATILE_A may have called memory.grow)
+    const outBuf = ex.memory.buffer;
+    const outAdv = new DataView(outBuf, argsPtr, 64);
+    const outRecCount = outAdv.getUint32(60, true);
+    const outRdv = new DataView(outBuf, outRecsPtr, outRecCount * 20);
+    const out = new Array(outRecCount);
+
+    for (let i = 0; i < outRecCount; i++) {
+      const base = i * 20;
+      const origIdx = outRdv.getInt32(base, true);
+      const litsIdx = outRdv.getInt32(base + 4, true);
+      const codeOff = outRdv.getUint32(base + 8, true);
+      const codeLen = outRdv.getUint32(base + 12, true);
+      const indent = outRdv.getUint8(base + 16);
+      const kindCode = outRdv.getUint8(base + 17);
+      const flags = outRdv.getUint16(base + 18, true);
+      const orig = (origIdx >= 0 && origIdx < n) ? recs[origIdx] : null;
+      const litsSrc = (litsIdx >= 0 && litsIdx < n) ? recs[litsIdx] : null;
+
+      if (flags & OF_PASSTHROUGH) {
+        out[i] = orig;
+        continue;
+      }
+      if (flags & OF_SYNTHETIC) {
+        const code = codeLen > 0
+          ? textDecoder.decode(new Uint8Array(outBuf, outCodePtr + codeOff, codeLen))
+          : '';
+        const lits = litsSrc && litsSrc.lits ? [...litsSrc.lits] : [];
+        const extra = {};
+        const ks = KIND_STR[kindCode];
+        if (ks) extra.kind = ks;
+        if (flags & OF_SYNTH_PROP) extra.synthetic = true;
+        if (flags & OF_SET_BLANK) extra.blank = true;
+        let cmt = (flags & OF_CLEAR_CMT) ? '' : (orig?.cmt ?? '');
+        if ((flags & OF_DROP_BLK_CMT) && typeof cmt === 'string' && cmt.startsWith('/*')) cmt = '';
+        out[i] = makeRec(orig?.src ?? null, indent, code, lits, cmt, extra);
+        continue;
+      }
+      // Clone from orig (optionally modifying code, indent, cmt, synthetic)
+      const clone = orig ? { ...orig } : defaultMakeRecBridge(null, indent, '');
+      clone.indent = indent;
+      if (flags & OF_MODIFIED_CODE) {
+        clone.code = codeLen > 0
+          ? textDecoder.decode(new Uint8Array(outBuf, outCodePtr + codeOff, codeLen))
+          : '';
+      }
+      if (litsIdx >= 0 && litsSrc && litsSrc !== orig) {
+        clone.lits = litsSrc.lits ? [...litsSrc.lits] : [];
+      } else if (litsIdx < 0) {
+        clone.lits = [];
+      }
+      if (flags & OF_CLEAR_CMT) {
+        clone.cmt = '';
+      } else if ((flags & OF_DROP_BLK_CMT) && typeof clone.cmt === 'string' && clone.cmt.startsWith('/*')) {
+        clone.cmt = '';
+      }
+      if (flags & OF_SYNTH_PROP) clone.synthetic = true;
+      if (flags & OF_SET_BLANK) clone.blank = true;
+      const ks = KIND_STR[kindCode];
+      if (ks && (!orig || orig.kind !== ks)) clone.kind = ks;
+      out[i] = clone;
+    }
+    return out;
+  } catch {
+    recordFallback('ida_structure_full:wasm_exception');
+    return undefined;
+  } finally {
+    try { ex.hex_engine_scratch_reset(); } catch {}
+  }
+}
+
+export function structureStateMachineWasm(body, bodyIndent, helpers = null) {
+  return runStructFullWasm('hex_struct_state_machine', body, bodyIndent, helpers);
+}
+
+export function structureLoopsWasm(recs, options = null) {
+  return runStructFullWasm('hex_struct_loops', recs, 0, options);
+}

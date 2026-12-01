@@ -78,6 +78,11 @@ struct Str {
     while (s < n && is_ws(p[s])) ++s;
     return {p + s, n - s};
   }
+  Str trim_end() const {
+    uint32_t e = n;
+    while (e > 0u && is_ws(p[e - 1u])) --e;
+    return {p, e};
+  }
   int32_t find_char(char c, uint32_t from = 0u) const {
     for (uint32_t i = from; i < n; ++i) {
       if (p[i] == c) return static_cast<int32_t>(i);
