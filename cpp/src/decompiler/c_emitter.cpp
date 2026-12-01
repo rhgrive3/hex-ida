@@ -467,6 +467,7 @@ struct EmitterCtx {
   uint32_t emit_flags;
   bool js_parity;
   bool readable;
+  bool has_call;
 
   // Value metadata indexed by SSA value ID [0..max_val_id).
   uint32_t max_val_id;
@@ -1147,7 +1148,11 @@ struct EmitterCtx {
       if (is_dead_inst(inst) || (dead_inst && dead_inst[i] != 0u) || is_terminator(inst.op)) continue;
       if (inst.op == CEMIT_IR_PARAM || inst.op == CEMIT_IR_PHI) continue;
       if (inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val_id && inlined[inst.dst] != 0u) continue;
-      if (inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
+      if (readable && inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val_id && declared[inst.dst] != 0u &&
+          inst.op == CEMIT_IR_COPY && inst.src0 == inst.dst) {
+        continue;
+      }
+      if (!has_call && inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
           inst.dst < max_val_id && use_count[inst.dst] == 0u) {
         continue;
       }
@@ -1227,7 +1232,7 @@ struct EmitterCtx {
       if (is_dead_inst(inst) || (dead_inst && dead_inst[i] != 0u) || is_terminator(inst.op)) continue;
       if (inst.op == CEMIT_IR_PARAM || inst.op == CEMIT_IR_PHI) continue;
       if (inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val_id && inlined[inst.dst] != 0u) continue;
-      if (inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
+      if (!has_call && inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
           inst.dst < max_val_id && use_count[inst.dst] == 0u) {
         continue;
       }
@@ -2091,10 +2096,18 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
   }
 
   const bool readable_mode = (emit_flags & HEX_EMIT_FLAG_READABLE) != 0u;
+  bool func_has_call = false;
+  for (uint32_t i = 0u; i < view->num_insts; ++i) {
+    if (!is_dead_inst(view->insts[i]) && view->insts[i].op == CEMIT_IR_CALL) {
+      func_has_call = true;
+      break;
+    }
+  }
 
-  // In readable mode, iteratively sweep dead pure value-producing instructions (0 uses, single def)
-  // so dead temporaries and their local declarations are never emitted and live uses can fold cleanly.
-  if (readable_mode) {
+  // In readable mode (ONLY for leaf functions with no CALLs, because ARM64 CALLs implicitly read
+  // x0..x7 / d0..d7 ABI argument registers that may appear as 0-use pure defs like ADRP+ADD!),
+  // iteratively sweep dead pure value-producing instructions (0 uses, single def).
+  if (readable_mode && !func_has_call) {
     for (uint32_t pass = 0u; pass < 8u; ++pass) {
       bool changed = false;
       for (uint32_t i = 0u; i < view->num_insts; ++i) {
@@ -2186,10 +2199,8 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
               for (uint32_t mid = def_idx + 1u; mid < i; ++mid) {
                 const CEmitInst& mins = view->insts[mid];
                 if (is_dead_inst(mins) || dead_inst[mid] != 0u) continue;
-                if (mins.op == CEMIT_IR_LOAD || mins.op == CEMIT_IR_STORE || mins.op == CEMIT_IR_CALL) {
-                  side_hazard = true;
-                  break;
-                }
+                side_hazard = true;
+                break;
               }
             }
             if (!side_hazard) inlined[sv] = 1u;
@@ -2206,7 +2217,7 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
 
   // Emit function body first into body buffer so we know exact `used_types` for JS-parity prelude.
   EmitterCtx ctx{*view, arena, TextBuf(), emit_flags, (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u,
-                 (emit_flags & HEX_EMIT_FLAG_READABLE) != 0u,
+                 (emit_flags & HEX_EMIT_FLAG_READABLE) != 0u, func_has_call,
                  max_val, def_inst, def_block, use_count, inlined, dead_inst, declared,
                  block_emitted, block_needs_label, 0u, 1u, inferred_params, hex::Vec<ExprTok>(arena)};
   ctx.out.init(arena, max_bytes);
