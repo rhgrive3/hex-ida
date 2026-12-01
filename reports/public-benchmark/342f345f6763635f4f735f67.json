@@ -66,7 +66,7 @@
         "hotCache": {
           "version": "hex-artifact-hot-cache-v1",
           "entries": 1,
-          "bytes": 42066,
+          "bytes": 65360,
           "maxEntries": 256,
           "maxBytes": 8388608,
           "hits": 0,
@@ -76,19 +76,19 @@
           "evictions": 0,
           "evictionBytes": 0,
           "oversizeSkips": 0,
-          "insertedBytes": 42066
+          "insertedBytes": 65360
         },
         "backend": {
           "reads": 1,
           "readBytes": 0,
           "writes": 1,
-          "writeBytes": 40720,
-          "bytesWritten": 40720,
+          "writeBytes": 64014,
+          "bytesWritten": 64014,
           "duplicatePuts": 0,
           "deletes": 0,
           "deleteMisses": 0,
           "hasChecks": 0,
-          "bytes": 40720,
+          "bytes": 64014,
           "entries": 1
         },
         "requests": 1,
@@ -106,8 +106,8 @@
         "publishes": 1,
         "writes": 1,
         "duplicatePuts": 0,
-        "publishBytes": 40720,
-        "writeBytes": 40720,
+        "publishBytes": 64014,
+        "writeBytes": 64014,
         "cancelledPublishes": 0,
         "staleDependencyMisses": 0,
         "deletes": 0,
@@ -123,67 +123,75 @@
   "functions": [
     {
       "address": "1848",
+      "name": "_init",
+      "end": "1872",
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\n#define global_12FE0 ((uint64)(uintptr_t)&__gmon_start__)\nstatic uint64 sub_874(void);\n\nextern uint64 __gmon_start__(uint64);\nextern uint64 __gmon_start__;\nstatic uint64 sub_874(void)\n{\n    uint64 v1; // x0\n\n    v1 = global_12FE0;\n    if ( v1 == 0 )\n        return v1;\n    return __gmon_start__(v1);\n}\n\nuint64 init(uint64 a1)\n{\n    return (uint64)sub_874();\n}"
+    },
+    {
+      "address": "1872",
       "name": "$x",
-      "end": null,
-      "state": "UNSUPPORTED",
-      "completeness": "unsupported",
-      "pseudocode": null
+      "end": "1904",
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT8_TYPE__ uint8_t;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\nstatic _Alignas(16) uint8_t __hex_global_12F80_buf[128] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x2d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };\n#define global_12F80 (__hex_global_12F80_buf[0])\nvoid x(void)\n{\n    uint64 v1; // x17\n\n    v1 = global_12F80;\n    ((void (*)(void))(uintptr_t)v1)();\n}"
     },
     {
       "address": "2048",
       "name": "main",
       "end": "2080",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "void main(void)\n{\n    local_pFFFFFFFFFFFFFFF0 = local_x29;\n    local_pFFFFFFFFFFFFFFF0 = local_x29;\n    test_calling_conventions(/* arguments unknown */);\n    test_parameter_passing(/* arguments unknown */);\n    test_return_values(/* arguments unknown */);\n    return;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 test_calling_conventions(void);\nextern uint64 test_parameter_passing(void);\nextern uint64 test_return_values(void);\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint main(uint64 a1)\n{\n    test_calling_conventions();\n    test_parameter_passing();\n    test_return_values();\n    return 0;\n}"
     },
     {
       "address": "2112",
       "name": "_start",
       "end": "2164",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "void start(void)\n{\n    unknown_call(global_12FF0);\n    unknown_call(global_12FF0);\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdlib.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 __libc_start_main(uint64, uint64, uint64, uint64, uint64, uint64, uint64);\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\nstatic uint64 global_12FF0 = 0x800ULL;\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nvoid start(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7, uint64 a8, uint64 a9)\n{\n    uint8_t __hex_stack_frame[4112] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + 4096);\n    *(uint64_t*)(uintptr_t)sp = a9;\n    __libc_start_main(global_12FF0, *(uint64 *)(uintptr_t)sp, sp + 8, 0, 0, a1, sp);\n    abort();\n}"
     },
     {
       "address": "2164",
-      "name": "$x",
+      "name": "call_weak_fn",
       "end": "2184",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint64 $x(void)\n{\n    x0_1 = *(uint64 *)0x12FE0;\n    __asm(\"cbz x0, #0x884\");\n    return sub_7C0(x0_1);\n    return x0;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINTPTR_TYPE__ uintptr_t;\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 __gmon_start__(uint64);\nextern uint64 __gmon_start__;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FE0 ((uint64)(uintptr_t)&__gmon_start__)\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nuint64 call_weak_fn(void)\n{\n    uint64 v1; // x0\n\n    v1 = global_12FE0;\n    if ( v1 == 0 )\n        return v1;\n    return __gmon_start__(v1);\n}"
     },
     {
       "address": "2192",
-      "name": "$x",
-      "end": null,
+      "name": "deregister_tm_clones",
+      "end": "2240",
       "state": "PARTIAL",
       "completeness": "partial",
-      "pseudocode": "uint64 $x(void)\n    loc_8A0:\n{\n    /* cmp x1, x0 — 次の分岐のための比較 */\n    __asm(\"b.eq #0x8bc\");\n    x1 = *(uint64 *)0x12FD0;\n    __asm(\"cbz x1, #0x8bc\");\n    __asm(\"br x16\");\n    goto loc_8A0;\n    return x0;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 _ITM_deregisterTMCloneTable;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FD0 ((uint64)(uintptr_t)&_ITM_deregisterTMCloneTable)\nstatic _Alignas(16) uint64 __hex_global_13038_buf[512] = {0};\n#define global_13038 (__hex_global_13038_buf[0])\nuint64 deregister_tm_clones(void)\n{\n    uint64 v1; // x0\n    uint64 v2; // x1\n\n    v1 = (uintptr_t)&global_13038;\n    v2 = (uintptr_t)&global_13038;\n    if ( v2 == v1 )\n        return v1;\n    v2 = global_12FD0;\n    if ( v2 == 0 )\n        return v1;\n    return ((uint64 (*)(uint64, uint64))(uintptr_t)v2)(v1, v2);\n}"
     },
     {
       "address": "2240",
       "name": "register_tm_clones",
-      "end": null,
+      "end": "2300",
       "state": "PARTIAL",
       "completeness": "partial",
-      "pseudocode": "uint64 register_tm_clones(void)\n{\n    __asm(\"cbz x1, #0x8f8\");\n    x2 = *(uint64 *)0x12FF8;\n    __asm(\"cbz x2, #0x8f8\");\n    __asm(\"br x16\");\n    return x0;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 _ITM_registerTMCloneTable;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT8_TYPE__ int8_t;\ntypedef __INT16_TYPE__ int16_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __INT64_TYPE__ int64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FF8 ((uint64)(uintptr_t)&_ITM_registerTMCloneTable)\nstatic _Alignas(16) uint64 __hex_global_13038_buf[512] = {0};\n#define global_13038 (__hex_global_13038_buf[0])\nuint64 register_tm_clones(void)\n{\n    uint64 v1; // x0\n    uint64 v2; // x1\n    uint64 v3; // x2\n\n    v1 = (uintptr_t)&global_13038;\n    v2 = (uintptr_t)&global_13038 - (uintptr_t)&global_13038;\n    v2 = (int64_t)((v2 >> 63) + (uint64_t)((int64_t)v2 >> 3)) >> 1;\n    if ( v2 == 0 )\n        return v1;\n    v3 = global_12FF8;\n    if ( v3 == 0 )\n        return v1;\n    return ((uint64 (*)(uint64, uint64, uint64))(uintptr_t)v3)(v1, v2, v3);\n}"
     },
     {
       "address": "2304",
       "name": "__do_global_dtors_aux",
-      "end": null,
+      "end": "2376",
       "state": "PARTIAL",
       "completeness": "partial",
-      "pseudocode": "uint32 do_global_dtors_aux(void)\n{\n    // … ほかに 2 個の置き場（退避用など）があります\n\n    x19 = 0x13000;\n    __asm(\"cbnz w0, #0x93c\");\n    x0_1 = *(uint64 *)0x12FD8;\n    __asm(\"cbz x0, #0x930\");\n    x0_2 = sub_790(*(uint64 *)0x13008);\n    x0_3 = $x();\n    *(uint8 *)(x19 + 0x38) = 1;\n    return x0;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 __cxa_finalize(uint64);\nextern uint64 __cxa_finalize;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FD8 ((uint64)(uintptr_t)&__cxa_finalize)\nstatic uint64 global_13008 = 0x13008ULL;\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\n#define global_12FD0 ((uint64)(uintptr_t)&_ITM_deregisterTMCloneTable)\nstatic _Alignas(16) uint64 __hex_global_13038_buf[512] = {0};\n#define global_13038 (__hex_global_13038_buf[0])\nstatic uint64 sub_890(void);\n\nextern uint64 _ITM_deregisterTMCloneTable;\nstatic uint64 sub_890(void)\n{\n    uint64 v1; // x0\n    uint64 v2; // x1\n\n    v1 = (uintptr_t)&global_13038;\n    v2 = (uintptr_t)&global_13038;\n    if ( v2 == v1 )\n        return v1;\n    v2 = global_12FD0;\n    if ( v2 == 0 )\n        return v1;\n    return ((uint64 (*)(uint64, uint64))(uintptr_t)v2)(v1, v2);\n}\n\nint do_global_dtors_aux(void)\n{\n    uint64 v1; // x0\n\n    v1 = (uint8_t)global_13038;\n    if ( (uint32_t)v1 == 0 )\n    {\n        v1 = global_12FD8;\n        if ( v1 != 0 )\n            __cxa_finalize(global_13008);\n        sub_890();\n        v1 = 1;\n        global_13038 = 1;\n    }\n    return v1;\n}"
     },
     {
       "address": "2384",
       "name": "frame_dummy",
-      "end": null,
+      "end": "2388",
       "state": "PARTIAL",
       "completeness": "partial",
-      "pseudocode": "void frame_dummy(void)\n    loc_954:\n{\n    return register_tm_clones();\n}\n    goto loc_954;"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\n#define global_12FF8 ((uint64)(uintptr_t)&_ITM_registerTMCloneTable)\nstatic _Alignas(16) uint64 __hex_global_13038_buf[512] = {0};\n#define global_13038 (__hex_global_13038_buf[0])\nstatic uint64 sub_8C0(void);\n\nextern uint64 _ITM_registerTMCloneTable;\nstatic uint64 sub_8C0(void)\n{\n    uint64 v1; // x0\n    uint64 v2; // x1\n    uint64 v3; // x2\n\n    v1 = (uintptr_t)&global_13038;\n    v2 = (uintptr_t)&global_13038 - (uintptr_t)&global_13038;\n    v2 = (int64_t)((v2 >> 63) + (uint64_t)((int64_t)v2 >> 3)) >> 1;\n    if ( v2 == 0 )\n        return v1;\n    v3 = global_12FF8;\n    if ( v3 == 0 )\n        return v1;\n    return ((uint64 (*)(uint64, uint64, uint64))(uintptr_t)v3)(v1, v2, v3);\n}\n\nuint64 frame_dummy(uint64 a1)\n{\n    return sub_8C0();\n}"
     },
     {
       "address": "2388",
@@ -191,7 +199,7 @@
       "end": "2396",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void func_a(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 func_a(uint64 a1) {\n  return a1 + 10;\n}\n"
     },
     {
       "address": "2396",
@@ -199,7 +207,7 @@
       "end": "2404",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void func_b(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32;\n\nuint32 func_b(uint64 a1)\n{\n    return ((uint32)((uint32)a1 << 1));\n}\n"
     },
     {
       "address": "2404",
@@ -207,7 +215,7 @@
       "end": "2412",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void callback_func(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32;\n\nuint32 callback_func(uint64 a1)\n{\n    return ((uint32)((uint32)a1 << 1));\n}\n"
     },
     {
       "address": "2412",
@@ -215,7 +223,7 @@
       "end": "2420",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void cdecl_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 cdecl_func(uint64 a1, uint64 a2) {\n  return a1 + a2;\n}\n"
     },
     {
       "address": "2420",
@@ -223,7 +231,7 @@
       "end": "2428",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_cdecl(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_cdecl(void) {\n  return 15;\n}\n"
     },
     {
       "address": "2428",
@@ -231,7 +239,7 @@
       "end": "2436",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void stdcall_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 stdcall_func(uint64 a1, uint64 a2) {\n  return a1 * a2;\n}\n"
     },
     {
       "address": "2436",
@@ -239,7 +247,7 @@
       "end": "2444",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_stdcall(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_stdcall(void) {\n  return 50;\n}\n"
     },
     {
       "address": "2444",
@@ -247,7 +255,7 @@
       "end": "2456",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void fastcall_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 fastcall_func(uint64 a1, uint64 a2, uint64 a3) {\n  return a1 + a2 + a3;\n}\n"
     },
     {
       "address": "2456",
@@ -255,7 +263,7 @@
       "end": "2464",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_fastcall(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_fastcall(void) {\n  return 6;\n}\n"
     },
     {
       "address": "2464",
@@ -263,7 +271,7 @@
       "end": "2472",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_thiscall(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_thiscall(void) {\n  return 15;\n}\n"
     },
     {
       "address": "2472",
@@ -271,7 +279,7 @@
       "end": "2492",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void arm_aapcs_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 arm_aapcs_func(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5) {\n  return a1 + a2 + a3 + a4 + a5;\n}\n"
     },
     {
       "address": "2492",
@@ -279,7 +287,7 @@
       "end": "2500",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_arm_aapcs(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_arm_aapcs(void) {\n  return 15;\n}\n"
     },
     {
       "address": "2500",
@@ -287,7 +295,7 @@
       "end": "2516",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void mips_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 mips_func(uint64 a1, uint64 a2, uint64 a3, uint64 a4) {\n  return a1 + a2 + a3 + a4;\n}\n"
     },
     {
       "address": "2516",
@@ -295,7 +303,7 @@
       "end": "2524",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_mips(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_mips(void) {\n  return 100;\n}\n"
     },
     {
       "address": "2524",
@@ -303,7 +311,7 @@
       "end": "2548",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void amd64_sysv_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 amd64_sysv_func(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6) {\n  return a1 + a2 + a3 + a4 + a5 + a6;\n}\n"
     },
     {
       "address": "2548",
@@ -311,7 +319,7 @@
       "end": "2556",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_amd64_sysv(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_amd64_sysv(void) {\n  return 21;\n}\n"
     },
     {
       "address": "2556",
@@ -319,7 +327,7 @@
       "end": "2576",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ms_x64_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 ms_x64_func(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5) {\n  return a1 + a2 + a3 + a4 + a5;\n}\n"
     },
     {
       "address": "2576",
@@ -327,7 +335,7 @@
       "end": "2584",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ms_x64(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ms_x64(void) {\n  return 15;\n}\n"
     },
     {
       "address": "2584",
@@ -335,7 +343,7 @@
       "end": "2600",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void vectorcall_func(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 vectorcall_func(uint64 a1, uint64 a2, uint64 a3, uint64 a4) {\n  return a1 + a2 + a3 + a4;\n}\n"
     },
     {
       "address": "2600",
@@ -343,7 +351,7 @@
       "end": "2608",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_vectorcall(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_vectorcall(void) {\n  return 10;\n}\n"
     },
     {
       "address": "2608",
@@ -351,15 +359,15 @@
       "end": "2616",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void mixed_conventions_test(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 mixed_conventions_test(void) {\n  return 33;\n}\n"
     },
     {
       "address": "2616",
       "name": "varargs_func",
       "end": "2828",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint32 varargs_func(int64 a1, uint64 a2, uint64 a3, int64 a4, int64 a5, int64 a6, int64 a7, int64 a8)\n{\n    uint64 var_18, var_28, var_30, var_38, var_48, var_58, var_68, var_78;\n\n    x8 = (uint32)a1;\n    var_48 = a2;   var_48_2 = a3;\n    var_58 = a4;   var_58_2 = a5;\n    x3 = sp + 0x80;\n    x4 = 0;\n    var_68 = a6;   var_68_2 = a7;\n    x6 = x3;\n    var_78 = a8;\n    var_38 = *(uint64 *)(*(uint64 *)0x12FE8);\n    x0 = sp + 0x80;\n    var_18 = sp;   var_18_2 = sp;\n    x1 = 0xFFFFFFC8;\n    var_28 = sp - 64;\n    x0 = 0;\n    var_30 = 0xFFFFFFC8;   var_30_2 = 0;\n    /* cmp w4, w8 — 次の分岐のための比較 */\n    __asm(\"b.lt #0xab8\");\n    x1 = *(uint64 *)0x12FE8;\n    x3 = var_38 - *(uint64 *)(x1);\n    x2 = 0;\n    __asm(\"b.eq #0xb04\");\n    x0 = sub_7B0();\n    __asm(\"tbnz w1, #0x1f, #0xae0\");\n    x5 = (uint32)x1;\n    x2 = x3 + 11 & 0xFFFFFFFFFFFFFFF8;\n    loc_AC8:\n    x4 = (uint32)((uint32)x4 + 1);\n    x3 = x2;\n    x0 = (uint32)((uint32)x0 + (uint32)*(uint32 *)(x3));\n    x1 = (uint32)x5;\n    __asm(\"b #0xa90\");\n    x5 = (uint32)((uint32)x1 + 8);\n    /* cmp w5, #0 — 次の分岐のための比較 */\n    __asm(\"b.le #0xaf8\");\n    x2 = x3 + 11 & 0xFFFFFFFFFFFFFFF8;\n    __asm(\"b #0xac8\");\n    goto loc_AC8;\n    x2 = x3;\n    x3 = x6 + (int32)(uint32)x1;\n    __asm(\"b #0xac8\");\n    goto loc_AC8;\n    return x0;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern void __stack_chk_fail(void);\nextern uint64 __stack_chk_guard;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __INT64_TYPE__ int64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FE8 ((uint64)(uintptr_t)&__stack_chk_guard)\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint varargs_func(int count, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7, uint64 a8)\n{\n    uint8_t __hex_stack_frame[4096] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n    uint64 v1 = count; // x0\n    uint64 v2 = a2; // x1\n    uint64 v3 = a3; // x2\n    uint64 v4 = a5; // x4\n    uint32_t v5; // x8\n    uint64 v6 = 0; // x29\n    uint64 v7 = 0; // x30\n    sp -= 0x80;\n    *(uint64 *)(uintptr_t)sp = v6;\n    *(uint64 *)((uintptr_t)sp + 8) = v7;\n    v5 = v1;\n    v1 = global_12FE8;\n    *(uint64 *)((uintptr_t)sp + 72) = v2;\n    *(uint64 *)((uintptr_t)sp + 80) = v3;\n    *(uint64 *)((uintptr_t)sp + 88) = a4;\n    *(uint64 *)((uintptr_t)sp + 96) = v4;\n    a4 = sp + 0x80;\n    v4 = 0;\n    *(uint64 *)((uintptr_t)sp + 0x68) = a6;\n    *(uint64 *)((uintptr_t)sp + 0x70) = a7;\n    a7 = a4;\n    *(uint64 *)((uintptr_t)sp + 0x78) = a8;\n    *(uint64 *)((uintptr_t)sp + 56) = *(uint64 *)(uintptr_t)v1;\n    v1 = sp + 0x80;\n    *(uint64 *)((uintptr_t)sp + 24) = v1;\n    *(uint64 *)((uintptr_t)sp + 32) = v1;\n    v2 = 0xFFFFFFC8;\n    *(uint64 *)((uintptr_t)sp + 40) = (sp + 64);\n    v1 = 0;\n    *(uint32_t *)((uintptr_t)sp + 48) = (uint32_t)0xFFFFFFC8;\n    *(uint32_t *)((uintptr_t)sp + 52) = (uint32_t)0ULL;\n    while ( 1 )\n    {\n        if ( (int32_t)v4 >= (int32_t)v5 )\n        {\n            v2 = global_12FE8;\n            a4 = *(uint64 *)((uintptr_t)sp + 56);\n            a4 -= *(uint64 *)(uintptr_t)v2;\n            v3 = 0;\n            if ( a4 == 0 )\n                return v1;\n            __stack_chk_fail();\n        }\n        if ( ((v2 >> 31) & 1ULL) != 0 )\n        {\n            a6 = (uint32_t)(v2 + 8);\n            if ( (int32_t)a6 > 0 )\n                v3 = (a4 + 11) & 0xFFFFFFFFFFFFFFF8ULL;\n            else\n            {\n                v3 = a4;\n                a4 = a7 + (uint64)(int64_t)(int32_t)v2;\n            }\n        }\n        else\n        {\n            a6 = (uint32_t)v2;\n            v3 = (a4 + 11) & 0xFFFFFFFFFFFFFFF8ULL;\n        }\n        v2 = *(uint32_t *)(uintptr_t)a4;\n        v4 = (uint32_t)(v4 + 1);\n        a4 = v3;\n        v1 = (uint32_t)(v1 + (uint32_t)v2);\n        v2 = (uint32_t)a6;\n    }\n}"
     },
     {
       "address": "2828",
@@ -367,7 +375,7 @@
       "end": "2836",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void func_no_args(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 func_no_args(void) {\n  return 42;\n}\n"
     },
     {
       "address": "2836",
@@ -375,15 +383,15 @@
       "end": "2868",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void func_many_args(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 func_many_args(uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7, uint64 a8) {\n  return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;\n}\n"
     },
     {
       "address": "2868",
       "name": "func_mixed_args",
       "end": "2956",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint32 func_mixed_args(int64 a1, int64 a2, double a3)\n{\n    double var_20;\n\n    x19 = (uint32)a1;\n    var_20 = v8;   var_20_2 = v9;\n    v9 = v0;\n    v8 = a3;\n    __asm(\"cbz x1, #0xb84\");\n    x0_1 = a2;\n    x0 = sub_770(a2, a2, a3);\n    loc_B5C:\n    v1 = (double)v8;\n    v8 = var_20;   v9 = var_20_2;\n    x0 = (int64)v0;\n    return x0;\n    x0 = 0;\n    __asm(\"b #0xb5c\");\n}\n    goto loc_B5C;"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#define _GNU_SOURCE\n#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __INT64_TYPE__ int64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n#ifndef __HEX_UNUSED\n#if defined(__GNUC__) || defined(__clang__)\n#define __HEX_UNUSED __attribute__((unused))\n#else\n#define __HEX_UNUSED\n#endif\n#endif\n#ifndef __HEX_FP_BITCAST_HELPERS\n#define __HEX_FP_BITCAST_HELPERS\nstatic inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u) { union { uint32_t i; float f; } v; v.i = u; return v.f; }\nstatic inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u) { union { uint64_t i; double d; } v; v.i = u; return v.d; }\nstatic inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f) { union { uint32_t i; float f; } v; v.f = f; return v.i; }\nstatic inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d) { union { uint64_t i; double d; } v; v.d = d; return v.i; }\n#endif\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint func_mixed_args(int x, char * s, double d, long long int ll)\n{\n    uint64 v1 = x; // x0\n    uint64 v2 = ((uint64)(uintptr_t)s); // x1\n    uint64 v3 = d; // x2\n    uint32_t v4; // x19\n    double v5 = ll; // d0\n    double v6 = 0.0; // d8\n    double v7 = 0.0; // d9\n\n    v4 = v1;\n    v7 = v5;\n    v6 = __hex_u64_to_f64((uint64_t)v3);\n    if ( v2 == 0 )\n        v1 = 0;\n    else\n        v1 = (uint64)strlen((const char *)(uintptr_t)v2);\n    return (int64_t)(((double)(int32_t)(v1 + v4) + v7) + (double)(int64_t)__hex_f64_to_u64(v6));\n}"
     },
     {
       "address": "2956",
@@ -391,7 +399,7 @@
       "end": "2992",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void func_struct_byval(void)\n{\n    while ((uint64_t)(phi(0, x1)) + 1 != 16) {\n    }\n    return;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nvoid func_struct_byval(uint64 arg0)\n{\n    uint64 v1; // x0\n    uint64 v2; // x1\n    uint64 v3; // x2\n    uint64 v4; // x3\n\n    v3 = arg0;\n    v2 = 0;\n    v1 = 0;\n    do\n    {\n        v4 = *(uint64 *)((uintptr_t)v3 + (v2 * 8));\n        ++v2;\n        v1 += v4;\n    }\n    while ( v2 != 16 );\n}"
     },
     {
       "address": "2992",
@@ -399,15 +407,15 @@
       "end": "3016",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "uint32 func_struct_byptr(void * a1)\n{\n    __asm(\"cbz x0, #0xbc0\");\n    x1 = *(uint64 *)(x0);   x0 = *(uint64 *)(x0 + 4);\n    loc_BBC:\n    return x0;\n    __asm(\"b #0xbbc\");\n}\n    goto loc_BBC;"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nvoid func_struct_byptr(uint64 arg0)\n{\n    if ( arg0 == 0 )\n        return (int32_t)0xFFFFFFFF;\n}"
     },
     {
       "address": "3016",
       "name": "test_calling_conventions",
       "end": "3556",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint32 test_calling_conventions(void)\n    loc_BE4:\n{\n    uint64 var_118;\n\n    var_118 = *(uint64 *)(*(uint64 *)0x12FE8);\n    x0_1 = sub_7E0(0x145C, 0);\n    x0_2 = sub_7A0(1, 0x147D, 15);\n    x0_3 = sub_7A0(1, 0x148D, 50);\n    x0_4 = sub_7A0(1, 0x149D, 6);\n    x0_5 = sub_7A0(1, 0x14AD, 15);\n    x0_6 = sub_7A0(1, 0x14BD, 15);\n    x0_7 = sub_7A0(1, 0x14CD, 100);\n    x0_8 = sub_7A0(1, 0x14DD, 21);\n    x0_9 = sub_7A0(1, 0x14ED, 15);\n    x0_10 = sub_7A0(1, \" 11.4.0-1ubuntu1~22.04) 11.4.0\", 10);\n    x0_11 = sub_7A0(1, 0x150D, 33);\n    x0_12 = varargs_func(5, 1, 2, 3, 4, 5);\n    x0_13 = sub_7A0(1, 0x151D, (uint32)x0_12);\n    x0_14 = sub_7A0(1, \"\\\\t\", 42);\n    x0_15 = sub_7A0(1, 0x1567, 36);\n    x0_16 = func_mixed_args(10, 0x158E, 100);\n    x0_17 = sub_7A0(1, 0x1593, (uint32)x0_16);\n    x1 = sp - 264;\n    x0 = 0;\n    x2 = x0;\n    x0 = x0 + 1;\n    *(uint64 *)(x1 + x2 * 8) = x0;\n    /* cmp x0, #0x10 — 次の分岐のための比較 */\n    __asm(\"b.ne #0xd48\");\n    v0 = *(double *)(x1);   v1 = *(double *)(x1 + 16);\n    x0 = sp - 136;\n    x2 = 0;\n    *(double *)(x0) = *(uint128 *)(x1);   *(double *)(x0 + 16) = *(uint128 *)(x1);\n    v0 = *(double *)(x1 + 0x20);   v1 = *(double *)(x1 + 0x20 + 16);\n    *(double *)(x0 + 0x20) = *(uint128 *)(x1 + 32);   *(double *)(x0 + 0x20 + 16) = *(uint128 *)(x1 + 48);\n    v0 = *(double *)(x1 + 0x40);   v1 = *(double *)(x1 + 0x40 + 16);\n    *(double *)(x0 + 0x40) = *(uint128 *)(x1 + 64);   *(double *)(x0 + 0x40 + 16) = *(uint128 *)(x1 + 80);\n    v0 = *(double *)(x1 + 0x60);   v1 = *(double *)(x1 + 0x60 + 16);\n    x1 = 0;\n    *(double *)(x0 + 0x60) = *(uint128 *)(x1 + 96);   *(double *)(x0 + 0x60 + 16) = *(uint128 *)(x1 + 112);\n    x3 = *(uint64 *)(x0 + x1 * 8);\n    x1 = x1 + 1;\n    x2 = x2 + x3;\n    /* cmp x1, #0x10 — 次の分岐のための比較 */\n    __asm(\"b.ne #0xd88\");\n    x0_18 = sub_7A0(1, \"Q\\\\t\", x2, x3);\n    x0 = *(uint64 *)0x12FE8;\n    x2 = var_118 - *(uint64 *)(x0);\n    x1 = 0;\n    __asm(\"b.eq #0xdcc\");\n    x0 = sub_7B0(x0, x1, x2);\n    return sub_7A0(1, 0x15E7, 50);\n}\n    goto loc_BE4;"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdio.h>\ntypedef __INT64_TYPE__ int64_t;\ntypedef __UINT64_TYPE__ uint64;\nextern int __printf_chk(int, const char *, ...);\nextern void __stack_chk_fail(void);\nextern uint64 varargs_func(uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64);\nextern uint64 func_mixed_args(uint64, uint64, uint64, double);\nextern uint64 __stack_chk_guard;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\ntypedef unsigned __int128 uint128;\n#ifndef __HEX_UNUSED\n#if defined(__GNUC__) || defined(__clang__)\n#define __HEX_UNUSED __attribute__((unused))\n#else\n#define __HEX_UNUSED\n#endif\n#endif\n#ifndef __HEX_FP_BITCAST_HELPERS\n#define __HEX_FP_BITCAST_HELPERS\nstatic inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u) { union { uint32_t i; float f; } v; v.i = u; return v.f; }\nstatic inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u) { union { uint64_t i; double d; } v; v.i = u; return v.d; }\nstatic inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f) { union { uint32_t i; float f; } v; v.f = f; return v.i; }\nstatic inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d) { union { uint64_t i; double d; } v; v.d = d; return v.i; }\n#endif\n/* hex: standalone external globals (stripped by translation unit packager). */\nstatic _Alignas(16) uint8_t __hex_global_145C_buf[256] = { 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe5, 0x9f, 0xba, 0xe7, 0xa1, 0x80, 0xe8, 0xb0, 0x83, 0xe7, 0x94, 0xa8, 0xe7, 0xba, 0xa6, 0xe5, 0xae, 0x9a, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x35, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x36, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x37, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x38, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x39, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x31, 0x2d, 0x31, 0x30, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x36, 0xef, 0xbc, 0x9a, 0x76, 0x61, 0x72, 0x61, 0x72, 0x67, 0x73, 0x5f, 0x66, 0x75, 0x6e, 0x63, 0x28, 0x35, 0x2c, 0x20, 0x31, 0x2d, 0x35, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x37, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6e, 0x6f, 0x5f, 0x61, 0x72 };\n#define global_145C (__hex_global_145C_buf[0])\n#define global_147D (\"CALL-L1-01: %d\\n\"[0])\n#define global_148D (\"CALL-L1-02: %d\\n\"[0])\n#define global_149D (\"CALL-L1-03: %d\\n\"[0])\n#define global_14AD (\"CALL-L1-04: %d\\n\"[0])\n#define global_14BD (\"CALL-L1-05: %d\\n\"[0])\n#define global_14CD (\"CALL-L1-06: %d\\n\"[0])\n#define global_14DD (\"CALL-L1-07: %d\\n\"[0])\n#define global_14ED (\"CALL-L1-08: %d\\n\"[0])\n#define global_14FD (\"CALL-L1-09: %d\\n\"[0])\n#define global_150D (\"CALL-L1-10: %d\\n\"[0])\nstatic _Alignas(16) uint8_t __hex_global_151D_buf[256] = { 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x36, 0xef, 0xbc, 0x9a, 0x76, 0x61, 0x72, 0x61, 0x72, 0x67, 0x73, 0x5f, 0x66, 0x75, 0x6e, 0x63, 0x28, 0x35, 0x2c, 0x20, 0x31, 0x2d, 0x35, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x37, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6e, 0x6f, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x38, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6d, 0x61, 0x6e, 0x79, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x31, 0x2d, 0x38, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x74, 0x65, 0x73, 0x74, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x39, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6d, 0x69, 0x78, 0x65, 0x64, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x2e, 0x2e, 0x2e, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x30, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x76, 0x61, 0x6c, 0x28, 0x6c, 0x61, 0x72, 0x67, 0x65, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x31, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x70, 0x74, 0x72, 0x28, 0x7b, 0x35, 0x2c, 0x31, 0x30, 0x7d, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf };\n#define global_151D (__hex_global_151D_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_1545_buf[256] = { 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x37, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6e, 0x6f, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x38, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6d, 0x61, 0x6e, 0x79, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x31, 0x2d, 0x38, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x74, 0x65, 0x73, 0x74, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x39, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6d, 0x69, 0x78, 0x65, 0x64, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x2e, 0x2e, 0x2e, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x30, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x76, 0x61, 0x6c, 0x28, 0x6c, 0x61, 0x72, 0x67, 0x65, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x31, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x70, 0x74, 0x72, 0x28, 0x7b, 0x35, 0x2c, 0x31, 0x30, 0x7d, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe5, 0x8f, 0x82, 0xe6, 0x95, 0xb0, 0xe4, 0xbc, 0xa0, 0xe9, 0x80, 0x92, 0xe6, 0xa8, 0xa1, 0xe5, 0xbc, 0x8f, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a };\n#define global_1545 (__hex_global_1545_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_1567_buf[256] = { 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x38, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6d, 0x61, 0x6e, 0x79, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x31, 0x2d, 0x38, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x74, 0x65, 0x73, 0x74, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x39, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6d, 0x69, 0x78, 0x65, 0x64, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x2e, 0x2e, 0x2e, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x30, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x76, 0x61, 0x6c, 0x28, 0x6c, 0x61, 0x72, 0x67, 0x65, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x31, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x70, 0x74, 0x72, 0x28, 0x7b, 0x35, 0x2c, 0x31, 0x30, 0x7d, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe5, 0x8f, 0x82, 0xe6, 0x95, 0xb0, 0xe4, 0xbc, 0xa0, 0xe9, 0x80, 0x92, 0xe6, 0xa8, 0xa1, 0xe5, 0xbc, 0x8f, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a };\n#define global_1567 (__hex_global_1567_buf[0])\n#define global_158E (\"test\"[0])\nstatic _Alignas(16) uint8_t __hex_global_1593_buf[256] = { 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x39, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x6d, 0x69, 0x78, 0x65, 0x64, 0x5f, 0x61, 0x72, 0x67, 0x73, 0x28, 0x2e, 0x2e, 0x2e, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x30, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x76, 0x61, 0x6c, 0x28, 0x6c, 0x61, 0x72, 0x67, 0x65, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x31, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x70, 0x74, 0x72, 0x28, 0x7b, 0x35, 0x2c, 0x31, 0x30, 0x7d, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe5, 0x8f, 0x82, 0xe6, 0x95, 0xb0, 0xe4, 0xbc, 0xa0, 0xe9, 0x80, 0x92, 0xe6, 0xa8, 0xa1, 0xe5, 0xbc, 0x8f, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d };\n#define global_1593 (__hex_global_1593_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_15BB_buf[256] = { 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x30, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x76, 0x61, 0x6c, 0x28, 0x6c, 0x61, 0x72, 0x67, 0x65, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x31, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x70, 0x74, 0x72, 0x28, 0x7b, 0x35, 0x2c, 0x31, 0x30, 0x7d, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe5, 0x8f, 0x82, 0xe6, 0x95, 0xb0, 0xe4, 0xbc, 0xa0, 0xe9, 0x80, 0x92, 0xe6, 0xa8, 0xa1, 0xe5, 0xbc, 0x8f, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64 };\n#define global_15BB (__hex_global_15BB_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_15E7_buf[256] = { 0x43, 0x41, 0x4c, 0x4c, 0x2d, 0x4c, 0x32, 0x2d, 0x31, 0x31, 0xef, 0xbc, 0x9a, 0x66, 0x75, 0x6e, 0x63, 0x5f, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x5f, 0x62, 0x79, 0x70, 0x74, 0x72, 0x28, 0x7b, 0x35, 0x2c, 0x31, 0x30, 0x7d, 0x29, 0x20, 0x3d, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe5, 0x8f, 0x82, 0xe6, 0x95, 0xb0, 0xe4, 0xbc, 0xa0, 0xe9, 0x80, 0x92, 0xe6, 0xa8, 0xa1, 0xe5, 0xbc, 0x8f, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33 };\n#define global_15E7 (__hex_global_15E7_buf[0])\nstatic uint64 global_1818 = 0x40091EB851EB851FULL;\n#define global_12FE8 ((uint64)(uintptr_t)&__stack_chk_guard)\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nvoid test_calling_conventions(void)\n{\n    uint64 v1 = 0; // x6\n    uint64 v2 = 0; // x7\n\n    uint8_t __hex_stack_frame[4096] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n    uint64 v3; // x0\n    uint64 v4; // x1\n    uint64 v5; // x2\n    uint64 v6; // x3\n    uint64 v7 = 0; // x29\n    uint64 v8 = 0; // x30\n    uint128 v9; // q0\n    uint128 v10; // q1\n    sp -= 0x120;\n    *(uint64 *)(uintptr_t)sp = v7;\n    *(uint64 *)((uintptr_t)sp + 8) = v8;\n    *(uint64 *)((uintptr_t)sp + 0x118) = *(uint64 *)(uintptr_t)global_12FE8;\n    puts((const char *)(uintptr_t)(uintptr_t)&global_145C);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_147D, 15);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_148D, 50);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_149D, 6);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_14AD, 15);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_14BD, 15);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_14CD, 0x64);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_14DD, 21);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_14ED, 15);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_14FD, 10);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_150D, 33);\n    v6 = 3;\n    v5 = (uint32_t)varargs_func((uint32_t)5, 1, 2, 3, 4, 5, v1, v2);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_151D, v5);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1545, 42);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1567, 36);\n    v5 = (uint32_t)func_mixed_args(10, (uintptr_t)&global_158E, 0x64, __hex_u64_to_f64(global_1818));\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1593, v5);\n    v4 = sp + 24;\n    v3 = 0;\n    do\n    {\n        v5 = v3;\n        ++v3;\n        *(uint64 *)((uintptr_t)v4 + (v5 * 8)) = v3;\n    }\n    while ( v3 != 16 );\n    v9 = *(uint128 *)(uintptr_t)v4;\n    v10 = *(uint128 *)((uintptr_t)v4 + 16);\n    v3 = sp + 0x98;\n    v5 = 0;\n    *(uint128 *)(uintptr_t)v3 = v9;\n    *(uint128 *)((uintptr_t)v3 + 16) = v10;\n    v9 = *(uint128 *)((uintptr_t)v4 + 32);\n    v10 = *(uint128 *)((uintptr_t)v4 + 48);\n    *(uint128 *)((uintptr_t)v3 + 32) = v9;\n    *(uint128 *)((uintptr_t)v3 + 48) = v10;\n    v9 = *(uint128 *)((uintptr_t)v4 + 64);\n    v10 = *(uint128 *)((uintptr_t)v4 + 80);\n    *(uint128 *)((uintptr_t)v3 + 64) = v9;\n    *(uint128 *)((uintptr_t)v3 + 80) = v10;\n    v9 = *(uint128 *)((uintptr_t)v4 + 96);\n    v10 = *(uint128 *)((uintptr_t)v4 + 0x70);\n    v4 = 0;\n    *(uint128 *)((uintptr_t)v3 + 96) = v9;\n    *(uint128 *)((uintptr_t)v3 + 0x70) = v10;\n    do\n    {\n        v6 = *(uint64 *)((uintptr_t)v3 + (v4 * 8));\n        ++v4;\n        v5 += v6;\n    }\n    while ( v4 != 16 );\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_15BB);\n    v3 = global_12FE8;\n    v5 = *(uint64 *)((uintptr_t)sp + 0x118);\n    v5 -= *(uint64 *)(uintptr_t)v3;\n    if ( v5 != 0 )\n        __stack_chk_fail();\n    (void)(uint64)(int64_t)__printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_15E7, 50);\n}"
     },
     {
       "address": "3556",
@@ -415,7 +423,7 @@
       "end": "3564",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void param_by_value_int(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32;\n\nvoid param_by_value_int(uint64 arg0)\n{\n    (void)(((uint32)((uint32)arg0 << 1)));\n    return;\n}\n"
     },
     {
       "address": "3564",
@@ -423,7 +431,7 @@
       "end": "3572",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_by_value_int(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_by_value_int(void) {\n  return 15;\n}\n"
     },
     {
       "address": "3572",
@@ -431,7 +439,7 @@
       "end": "3592",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void param_by_value_ptr(void)\n{\n    a1->field_0 = ((uint32_t)a1->field_0 << 1);\n    return;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nvoid param_by_value_ptr(uint64 arg0)\n{\n    uint64 v1 = arg0; // x0\n\n    *(uint32_t *)(uintptr_t)v1 = (uint32_t)(*(uint32_t *)(uintptr_t)arg0 << 1);\n}"
     },
     {
       "address": "3592",
@@ -439,7 +447,7 @@
       "end": "3600",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_by_value_ptr(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_by_value_ptr(void) {\n  return 11;\n}\n"
     },
     {
       "address": "3600",
@@ -447,7 +455,7 @@
       "end": "3608",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void param_array_decay(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 param_array_decay(void) {\n  return 8;\n}\n"
     },
     {
       "address": "3608",
@@ -455,7 +463,7 @@
       "end": "3616",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_array_decay(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_array_decay(void) {\n  return 8;\n}\n"
     },
     {
       "address": "3616",
@@ -463,7 +471,7 @@
       "end": "3632",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void param_string(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32;\ntypedef __UINT8_TYPE__ uint8_t;\n\nvoid param_string(uint64 arg0)\n{\n    (void)(((uint32)((*(const uint8_t*)(arg0)) + (*(const uint8_t*)((const uint8_t*)(arg0) + 1)))));\n    return;\n}\n"
     },
     {
       "address": "3632",
@@ -471,7 +479,7 @@
       "end": "3640",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_string_param(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_string_param(void) {\n  return 173;\n}\n"
     },
     {
       "address": "3640",
@@ -479,47 +487,47 @@
       "end": "3684",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void param_ptr_array(void)\n{\n    while ((int32_t)a2 > (int32_t)phi(0, x2 + 1)) {\n        continue;\n    }\n    return;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nint param_ptr_array(char * * arr, int n)\n{\n    uint64 v1 = ((uint64)(uintptr_t)arr); // x0\n    uint32_t v2 = n; // x1\n    uint64 v3; // x2\n    uint64 v4; // x3\n    uint64 v5; // x4\n\n    v4 = v1;\n    v3 = 0;\n    v1 = 0;\n    while ( 1 )\n    {\n        if ( (int32_t)v2 <= (int32_t)v3 )\n            return v1;\n        v5 = *(uint64 *)((uintptr_t)v4 + (v3 * 8));\n        ++v3;\n        v1 = (uint32_t)(v1 + (uint32_t)*(uint8_t *)(uintptr_t)v5);\n    }\n}"
     },
     {
       "address": "3684",
       "name": "call_ptr_array",
       "end": "3788",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "void call_ptr_array(void)\n{\n    local_pFFFFFFFFFFFFFFD0 = local_x29;\n    local_pFFFFFFFFFFFFFFD0 = local_x29;\n    local_pFFFFFFFFFFFFFFF8 = memory_unknown;\n    local_pFFFFFFFFFFFFFFE0 = global_13010;\n    local_pFFFFFFFFFFFFFFE0 = global_13010;\n    local_pFFFFFFFFFFFFFFF0 = global_13020;\n    param_ptr_array(/* arguments unknown */);\n    if ((uint64_t)var_28 != (uint64_t)memory_unknown) {\n        unknown_call((sp + 0xFFFFFFFFFFFFFFD0) + 16);\n    }\n    return;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern void __stack_chk_fail(void);\nextern uint64 param_ptr_array(uint64, uint64);\nextern uint64 __stack_chk_guard;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FE8 ((uint64)(uintptr_t)&__stack_chk_guard)\nstatic const char *__hex_global_13010_buf[3] = { \"abc\", \"def\", \"ghi\" };\n#define global_13010 (__hex_global_13010_buf[0])\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint call_ptr_array(void)\n{\n    uint8_t __hex_stack_frame[4096] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n    uint64 v1; // x0\n    uint64 v2; // x1\n    uint64 v3; // x2\n    uint64 v4; // x3\n    uint64 v5 = 0; // x29\n    uint64 v6 = 0; // x30\n    sp -= 48;\n    *(uint64 *)(uintptr_t)sp = v5;\n    *(uint64 *)((uintptr_t)sp + 8) = v6;\n    *(uint64 *)((uintptr_t)sp + 40) = *(uint64 *)(uintptr_t)global_12FE8;\n    v1 = sp + 16;\n    v3 = *(uint64 *)(uintptr_t)(uintptr_t)&global_13010;\n    v4 = *(uint64 *)((uintptr_t)(uintptr_t)&global_13010 + 8);\n    *(uint64 *)((uintptr_t)sp + 16) = v3;\n    *(uint64 *)((uintptr_t)sp + 24) = v4;\n    *(uint64 *)((uintptr_t)v1 + 16) = *(uint64 *)((uintptr_t)(uintptr_t)&global_13010 + 16);\n    v1 = param_ptr_array(v1, 3);\n    v2 = global_12FE8;\n    v4 = *(uint64 *)((uintptr_t)sp + 40);\n    v4 -= *(uint64 *)(uintptr_t)v2;\n    if ( v4 != 0 )\n        __stack_chk_fail();\n    return v1;\n}"
     },
     {
       "address": "3788",
       "name": "param_varargs",
       "end": "4000",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint32 param_varargs(int64 a1, uint64 a2, uint64 a3, int64 a4, int64 a5, int64 a6, int64 a7, int64 a8)\n{\n    uint64 var_18, var_28, var_30, var_38, var_48, var_58, var_68, var_78;\n\n    x8 = (uint32)a1;\n    var_48 = a2;   var_48_2 = a3;\n    var_58 = a4;   var_58_2 = a5;\n    x3 = sp + 0x80;\n    x4 = 0;\n    var_68 = a6;   var_68_2 = a7;\n    x6 = x3;\n    var_78 = a8;\n    var_38 = *(uint64 *)(*(uint64 *)0x12FE8);\n    x0 = sp + 0x80;\n    var_18 = sp;   var_18_2 = sp;\n    x1 = 0xFFFFFFC8;\n    var_28 = sp - 64;\n    x0 = 0;\n    var_30 = 0xFFFFFFC8;   var_30_2 = 0;\n    /* cmp w4, w8 — 次の分岐のための比較 */\n    __asm(\"b.lt #0xf4c\");\n    x1 = *(uint64 *)0x12FE8;\n    x3 = var_38 - *(uint64 *)(x1);\n    x2 = 0;\n    __asm(\"b.eq #0xf98\");\n    x0 = sub_7B0();\n    __asm(\"tbnz w1, #0x1f, #0xf74\");\n    x5 = (uint32)x1;\n    x2 = x3 + 11 & 0xFFFFFFFFFFFFFFF8;\n    loc_F5C:\n    x4 = (uint32)((uint32)x4 + 1);\n    x3 = x2;\n    x0 = (uint32)((uint32)x0 + (uint32)*(uint32 *)(x3));\n    x1 = (uint32)x5;\n    __asm(\"b #0xf24\");\n    x5 = (uint32)((uint32)x1 + 8);\n    /* cmp w5, #0 — 次の分岐のための比較 */\n    __asm(\"b.le #0xf8c\");\n    x2 = x3 + 11 & 0xFFFFFFFFFFFFFFF8;\n    __asm(\"b #0xf5c\");\n    goto loc_F5C;\n    x2 = x3;\n    x3 = x6 + (int32)(uint32)x1;\n    __asm(\"b #0xf5c\");\n    goto loc_F5C;\n    return x0;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern void __stack_chk_fail(void);\nextern uint64 __stack_chk_guard;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __INT64_TYPE__ int64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FE8 ((uint64)(uintptr_t)&__stack_chk_guard)\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint param_varargs(int count, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7, uint64 a8)\n{\n    uint8_t __hex_stack_frame[4096] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n    uint64 v1 = count; // x0\n    uint64 v2 = a2; // x1\n    uint64 v3 = a3; // x2\n    uint64 v4 = a5; // x4\n    uint32_t v5; // x8\n    uint64 v6 = 0; // x29\n    uint64 v7 = 0; // x30\n    sp -= 0x80;\n    *(uint64 *)(uintptr_t)sp = v6;\n    *(uint64 *)((uintptr_t)sp + 8) = v7;\n    v5 = v1;\n    v1 = global_12FE8;\n    *(uint64 *)((uintptr_t)sp + 72) = v2;\n    *(uint64 *)((uintptr_t)sp + 80) = v3;\n    *(uint64 *)((uintptr_t)sp + 88) = a4;\n    *(uint64 *)((uintptr_t)sp + 96) = v4;\n    a4 = sp + 0x80;\n    v4 = 0;\n    *(uint64 *)((uintptr_t)sp + 0x68) = a6;\n    *(uint64 *)((uintptr_t)sp + 0x70) = a7;\n    a7 = a4;\n    *(uint64 *)((uintptr_t)sp + 0x78) = a8;\n    *(uint64 *)((uintptr_t)sp + 56) = *(uint64 *)(uintptr_t)v1;\n    v1 = sp + 0x80;\n    *(uint64 *)((uintptr_t)sp + 24) = v1;\n    *(uint64 *)((uintptr_t)sp + 32) = v1;\n    v2 = 0xFFFFFFC8;\n    *(uint64 *)((uintptr_t)sp + 40) = (sp + 64);\n    v1 = 0;\n    *(uint32_t *)((uintptr_t)sp + 48) = (uint32_t)0xFFFFFFC8;\n    *(uint32_t *)((uintptr_t)sp + 52) = (uint32_t)0ULL;\n    while ( 1 )\n    {\n        if ( (int32_t)v4 >= (int32_t)v5 )\n        {\n            v2 = global_12FE8;\n            a4 = *(uint64 *)((uintptr_t)sp + 56);\n            a4 -= *(uint64 *)(uintptr_t)v2;\n            v3 = 0;\n            if ( a4 == 0 )\n                return v1;\n            __stack_chk_fail();\n        }\n        if ( ((v2 >> 31) & 1ULL) != 0 )\n        {\n            a6 = (uint32_t)(v2 + 8);\n            if ( (int32_t)a6 > 0 )\n                v3 = (a4 + 11) & 0xFFFFFFFFFFFFFFF8ULL;\n            else\n            {\n                v3 = a4;\n                a4 = a7 + (uint64)(int64_t)(int32_t)v2;\n            }\n        }\n        else\n        {\n            a6 = (uint32_t)v2;\n            v3 = (a4 + 11) & 0xFFFFFFFFFFFFFFF8ULL;\n        }\n        v2 = *(uint32_t *)(uintptr_t)a4;\n        v4 = (uint32_t)(v4 + 1);\n        a4 = v3;\n        v1 = (uint32_t)(v1 + (uint32_t)v2);\n        v2 = (uint32_t)a6;\n    }\n}"
     },
     {
       "address": "4000",
       "name": "call_varargs_param",
       "end": "4024",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint32 call_varargs_param(void)\n    loc_FA4:\n{\n    return param_varargs(4, 10, 20, 30, 40);\n}\n    goto loc_FA4;"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 param_varargs(uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64);\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint call_varargs_param(void)\n{\n    uint64 v1 = 0; // x5\n    uint64 v2 = 0; // x6\n    uint64 v3 = 0; // x7\n\n    return param_varargs(4, 10, 20, 30, 40, v1, v2, v3);\n}"
     },
     {
       "address": "4024",
       "name": "param_func_ptr",
       "end": "4056",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "void param_func_ptr(void)\n{\n    local_pFFFFFFFFFFFFFFF0 = local_x29;\n    local_pFFFFFFFFFFFFFFF0 = local_x29;\n    unknown_call(a2);\n    return;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nint param_func_ptr(void * callback, int x)\n{\n    uint64 v1 = ((uint64)(uintptr_t)callback); // x0\n    uint64 v2 = x; // x1\n\n    v1 = (uint32_t)((((uint64 (*)(uint64, uint64, uint64))(uintptr_t)v1)((uint32_t)v2, v2, v1)) + 10);\n    return v1;\n}"
     },
     {
       "address": "4056",
       "name": "call_func_ptr_param",
       "end": "4072",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint64 call_func_ptr_param(void)\n    loc_FDC:\n{\n    return param_func_ptr(0x964, 5);\n}\n    goto loc_FDC;"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 param_func_ptr(uint64, uint64);\nextern uint64 callback_func();\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint call_func_ptr_param(void)\n{\n    return param_func_ptr((uintptr_t)&callback_func, 5);\n}"
     },
     {
       "address": "4072",
@@ -527,7 +535,7 @@
       "end": "4108",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "uint32 param_double_ptr(void * a1, int64 a2)\n{\n    __asm(\"cbz x0, #0x1004\");\n    x2 = *(uint64 *)(a1);\n    __asm(\"cbz x2, #0x1004\");\n    *(uint32 *)(x2) = (uint32)a2;\n    *(uint64 *)(x0) = 0;\n    loc_1000:\n    return x0;\n    __asm(\"b #0x1000\");\n}\n    goto loc_1000;"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nvoid param_double_ptr(uint64 arg0, uint64 arg1)\n{\n    uint64 v1 = arg0; // x0\n    uint64 v2; // x2\n\n    if ( arg0 == 0 )\n        return (int32_t)0xFFFFFFFF;\n    v2 = *(uint64 *)(uintptr_t)arg0;\n    if ( v2 == 0 )\n        return (int32_t)0xFFFFFFFF;\n    *(uint32_t *)(uintptr_t)v2 = (uint32_t)arg1;\n    *(uint64 *)(uintptr_t)v1 = 0ULL;\n}"
     },
     {
       "address": "4108",
@@ -535,7 +543,7 @@
       "end": "4116",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_double_ptr(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_double_ptr(void) {\n  return 21;\n}\n"
     },
     {
       "address": "4116",
@@ -543,7 +551,7 @@
       "end": "4156",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "uint32 param_complex_cast(void * a1, uint64 a2)\n{\n    __asm(\"cbnz w1, #0x1020\");\n    loc_101C:\n    return x0;\n    /* cmp w1, #1 — 次の分岐のための比較 */\n    __asm(\"b.ne #0x1034\");\n    x1 = *(uint64 *)(x0);   x0 = *(uint64 *)(x0 + 4);\n    __asm(\"b #0x101c\");\n    goto loc_101C;\n    __asm(\"b #0x101c\");\n}\n    goto loc_101C;"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nvoid param_complex_cast(uint64 arg0, uint64 arg1)\n{\n    if ( (uint32_t)arg1 != 0 )\n    {\n        if ( (uint32_t)arg1 != 1 )\n            return (int32_t)0xFFFFFFFF;\n        return (int32_t)(*(uint32_t *)(uintptr_t)arg0 + (uint32_t)*(uint32_t *)((uintptr_t)arg0 + 4));\n    }\n}"
     },
     {
       "address": "4156",
@@ -551,7 +559,7 @@
       "end": "4168",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_complex_cast(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT32_TYPE__ uint32;\n\nvoid call_complex_cast(void)\n{\n    (void)(0x12345678u);\n    return;\n}\n"
     },
     {
       "address": "4168",
@@ -559,15 +567,15 @@
       "end": "4184",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void param_struct_byval(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nvoid param_struct_byval(uint64 arg0)\n{\n    (void)((*(uint32_t *)((uintptr_t)(arg0) + 0)) + (*(uint32_t *)((uintptr_t)(arg0) + 60)));\n    return;\n}"
     },
     {
       "address": "4184",
       "name": "call_struct_byval",
       "end": "4288",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "void call_struct_byval(void)\n{\n    local_pFFFFFFFFFFFFFFA0 = local_x29;\n    local_pFFFFFFFFFFFFFFA0 = local_x29;\n    local_pFFFFFFFFFFFFFFF8 = memory_unknown;\n    (var_200 + 0xFFFFFFFFFFFFFFA0 + 24)[local_phi_217] = local_phi_217;\n    while ((uint64_t)x0 + 1 != 16) {\n    }\n    if ((uint64_t)var_58 != (uint64_t)memory_unknown) {\n        unknown_call(var_18 + var_54);\n    }\n    return;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern void __stack_chk_fail(void);\nextern uint64 __stack_chk_guard;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FE8 ((uint64)(uintptr_t)&__stack_chk_guard)\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint call_struct_byval(void)\n{\n    uint8_t __hex_stack_frame[4096] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n    uint64 v1; // x0\n    uint64 v2; // x1\n    uint64 v3; // x3\n    uint64 v4 = 0; // x29\n    uint64 v5 = 0; // x30\n    sp -= 96;\n    *(uint64 *)(uintptr_t)sp = v4;\n    *(uint64 *)((uintptr_t)sp + 8) = v5;\n    *(uint64 *)((uintptr_t)sp + 88) = *(uint64 *)(uintptr_t)global_12FE8;\n    v1 = 0;\n    v2 = sp + 24;\n    do\n    {\n        *(uint32_t *)((uintptr_t)v2 + (v1 * 4)) = (uint32_t)v1;\n        ++v1;\n    }\n    while ( v1 != 16 );\n    v1 = (uint32_t)(*(uint32_t *)((uintptr_t)sp + 24) + (uint32_t)*(uint32_t *)((uintptr_t)sp + 84));\n    v2 = global_12FE8;\n    v3 = *(uint64 *)((uintptr_t)sp + 88);\n    v3 -= *(uint64 *)(uintptr_t)v2;\n    if ( v3 != 0 )\n        __stack_chk_fail();\n    return v1;\n}"
     },
     {
       "address": "4288",
@@ -575,7 +583,7 @@
       "end": "4296",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void param_order_dep(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\ntypedef __UINT64_TYPE__ uint64;\nint32 param_order_dep(uint64 a1, uint64 a2) {\n  return a1 + a2;\n}\n"
     },
     {
       "address": "4296",
@@ -583,15 +591,15 @@
       "end": "4304",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_order_dep(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_order_dep(void) {\n  return 4;\n}\n"
     },
     {
       "address": "4304",
       "name": "test_parameter_passing",
       "end": "4568",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint32 test_parameter_passing(void)\n    loc_10D4:\n{\n    // … ほかに 1 個の置き場（退避用など）があります\n\n    x0_1 = sub_7E0(0x1614);\n    x0_2 = sub_7A0(1, 0x1635, 15);\n    x0_3 = sub_7A0(1, 0x1646, 11);\n    x0_4 = sub_7A0(1, 0x1657, 8);\n    x0_5 = sub_7A0(1, \"Q\\\\t\", 173);\n    x0_6 = call_ptr_array(x0_5);\n    x0_7 = sub_7A0(1, 0x1679, (uint32)x0_6);\n    x0_8 = call_varargs_param(x0_7);\n    x0_9 = sub_7A0(1, 0x168A, (uint32)x0_8);\n    x0_10 = call_func_ptr_param(x0_9);\n    x0_11 = sub_7A0(1, 0x169B, (uint32)x0_10);\n    x0_12 = sub_7A0(1, \" 11.4.0-1ubuntu1~22.04) 11.4.0\", 21);\n    x0_13 = sub_7A0(1, 0x16BD, 0x12345678);\n    x0_14 = call_struct_byval(x0_13);\n    x0_15 = sub_7A0(1, 0x16CE, (uint32)x0_14);\n    return sub_7A0(1, \" 11.4.0-1ubuntu1~22.04) 11.4.0\", 4);\n}\n    goto loc_10D4;"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdio.h>\ntypedef __INT64_TYPE__ int64_t;\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT64_TYPE__ uint64;\nextern int __printf_chk(int, const char *, ...);\nextern uint64 call_ptr_array(void);\nextern uint64 call_varargs_param(uint64, uint64, uint64);\nextern uint64 call_func_ptr_param(uint64, uint64, uint64);\nextern uint64 call_struct_byval(void);\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\nstatic _Alignas(16) uint8_t __hex_global_1614_buf[256] = { 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe5, 0x8f, 0x82, 0xe6, 0x95, 0xb0, 0xe4, 0xbc, 0xa0, 0xe9, 0x80, 0x92, 0xe6, 0xa8, 0xa1, 0xe5, 0xbc, 0x8f, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x50, 0x41, 0x52, 0x41, 0x4d, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x35, 0x3a, 0x20, 0x25, 0x64, 0x0a, 0x00, 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe8, 0xbf, 0x94, 0xe5, 0x9b, 0x9e, 0xe5, 0x80, 0xbc, 0xe5, 0xa4, 0x84, 0xe7, 0x90, 0x86, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31 };\n#define global_1614 (__hex_global_1614_buf[0])\n#define global_1635 (\"PARAM-L1-01: %d\\n\"[0])\n#define global_1646 (\"PARAM-L1-02: %d\\n\"[0])\n#define global_1657 (\"PARAM-L2-01: %d\\n\"[0])\n#define global_1668 (\"PARAM-L2-02: %d\\n\"[0])\n#define global_1679 (\"PARAM-L2-03: %d\\n\"[0])\n#define global_168A (\"PARAM-L2-04: %d\\n\"[0])\n#define global_169B (\"PARAM-L3-01: %d\\n\"[0])\n#define global_16AC (\"PARAM-L3-02: %d\\n\"[0])\n#define global_16BD (\"PARAM-L3-03: %d\\n\"[0])\n#define global_16CE (\"PARAM-L3-04: %d\\n\"[0])\n#define global_16DF (\"PARAM-L3-05: %d\\n\"[0])\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nvoid test_parameter_passing(void)\n{\n    uint64 v1; // x0\n    uint64 v2; // x2\n\n    puts((const char *)(uintptr_t)(uintptr_t)&global_1614);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1635, 15);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1646, 11);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1657, 8);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1668, 0xAD);\n    v2 = (uint32_t)call_ptr_array();\n    v1 = (int64_t)__printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1679, (int)v2);\n    v2 = (uint32_t)call_varargs_param(v1, (uintptr_t)&global_1679, v2);\n    v1 = (int64_t)__printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_168A, (int)v2);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_169B, (int)call_func_ptr_param(v1, (uintptr_t)&global_168A, v2));\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_16AC, 21);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_16BD, (int)0x12345678ULL);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_16CE, (int)call_struct_byval());\n    (void)(uint64)(int64_t)__printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_16DF, 4);\n}"
     },
     {
       "address": "4568",
@@ -599,7 +607,7 @@
       "end": "4576",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_basic_type(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32;\n\nuint32 ret_basic_type(uint64 a1)\n{\n    return ((uint32)((uint32)a1 << 1));\n}\n"
     },
     {
       "address": "4576",
@@ -607,7 +615,7 @@
       "end": "4584",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_basic(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ret_basic(void) {\n  return 42;\n}\n"
     },
     {
       "address": "4584",
@@ -615,7 +623,7 @@
       "end": "4592",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_pointer(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\nuint64 ret_pointer(uint64 a1) {\n  return a1 + 4;\n}\n"
     },
     {
       "address": "4592",
@@ -623,7 +631,7 @@
       "end": "4600",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_pointer(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ret_pointer(void) {\n  return 20;\n}\n"
     },
     {
       "address": "4600",
@@ -631,7 +639,7 @@
       "end": "4612",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_small_struct(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\nuint64 ret_small_struct(uint64 a1, uint64 a2)\n{\n    return;\n}"
     },
     {
       "address": "4612",
@@ -639,23 +647,23 @@
       "end": "4620",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_small_struct(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ret_small_struct(void) {\n  return 7;\n}\n"
     },
     {
       "address": "4620",
       "name": "ret_large_struct",
       "end": "4728",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "void ret_large_struct(void)\n{\n    local_pFFFFFFFFFFFFFFA0 = local_x29;\n    local_pFFFFFFFFFFFFFFA0 = local_x29;\n    local_pFFFFFFFFFFFFFFF8 = memory_unknown;\n    (var_239 + 0xFFFFFFFFFFFFFFA0 + 24)[local_phi_172] = (uint32_t)a1 + (uint32_t)local_phi_172;\n    while ((uint64_t)x2 + 1 != 16) {\n    }\n    local_x8->field_0 = local_pFFFFFFFFFFFFFFB8;\n    local_x8->field_0 = local_pFFFFFFFFFFFFFFB8;\n    local_x8->field_20 = local_pFFFFFFFFFFFFFFD8;\n    local_x8->field_20 = local_pFFFFFFFFFFFFFFD8;\n    if ((uint64_t)var_58 != (uint64_t)memory_unknown) {\n        unknown_call(global_12FE8);\n    }\n    return;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern void __stack_chk_fail(void);\nextern uint64 __stack_chk_guard;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\ntypedef unsigned __int128 uint128;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FE8 ((uint64)(uintptr_t)&__stack_chk_guard)\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nuint64 ret_large_struct(int seed)\n{\n    uint8_t __hex_stack_frame[4096] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n    uint64 v1 = seed; // x0\n    uint64 v2; // x1\n    uint64 v3; // x2\n    uint64 v4 = 0; // x8\n    uint64 v5 = 0; // x29\n    uint64 v6 = 0; // x30\n    uint128 v7; // q0\n    uint128 v8; // q1\n    sp -= 96;\n    *(uint64 *)(uintptr_t)sp = v5;\n    *(uint64 *)((uintptr_t)sp + 8) = v6;\n    *(uint64 *)((uintptr_t)sp + 88) = *(uint64 *)(uintptr_t)global_12FE8;\n    v3 = 0;\n    v2 = sp + 24;\n    do\n    {\n        *(uint32_t *)((uintptr_t)v2 + (v3 * 4)) = (uint32_t)(v1 + (uint32_t)v3);\n        ++v3;\n    }\n    while ( v3 != 16 );\n    v7 = *(uint128 *)(uintptr_t)v2;\n    v8 = *(uint128 *)((uintptr_t)v2 + 16);\n    v1 = global_12FE8;\n    *(uint128 *)(uintptr_t)v4 = v7;\n    *(uint128 *)((uintptr_t)v4 + 16) = v8;\n    v7 = *(uint128 *)((uintptr_t)v2 + 32);\n    v8 = *(uint128 *)((uintptr_t)v2 + 48);\n    *(uint128 *)((uintptr_t)v4 + 32) = v7;\n    *(uint128 *)((uintptr_t)v4 + 48) = v8;\n    v3 = *(uint64 *)((uintptr_t)sp + 88);\n    v3 -= *(uint64 *)(uintptr_t)v1;\n    if ( v3 != 0 )\n        __stack_chk_fail();\n    return v1;\n}"
     },
     {
       "address": "4728",
       "name": "call_ret_large_struct",
       "end": "4820",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "void call_ret_large_struct(void)\n{\n    local_pFFFFFFFFFFFFFFA0 = local_x29;\n    local_pFFFFFFFFFFFFFFA0 = local_x29;\n    local_pFFFFFFFFFFFFFFF8 = memory_unknown;\n    ret_large_struct(/* arguments unknown */);\n    if ((uint64_t)var_58 != (uint64_t)memory_unknown) {\n        unknown_call(var_FFFFFFFFFFFFFFB8 + var_FFFFFFFFFFFFFFF4);\n    }\n    return;\n}"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern void __stack_chk_fail(void);\nextern uint64 ret_large_struct(uint64);\nextern uint64 __stack_chk_guard;\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINT64_TYPE__ uint64_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n#define global_12FE8 ((uint64)(uintptr_t)&__stack_chk_guard)\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nint call_ret_large_struct(void)\n{\n    uint8_t __hex_stack_frame[4096] = {0};\n    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n    uint64 v1; // x0\n    uint64 v2; // x1\n    uint64 v3; // x3\n    uint64 v4 = 0; // x29\n    uint64 v5 = 0; // x30\n    sp -= 96;\n    *(uint64 *)(uintptr_t)sp = v4;\n    *(uint64 *)((uintptr_t)sp + 8) = v5;\n    *(uint64 *)((uintptr_t)sp + 88) = *(uint64 *)(uintptr_t)global_12FE8;\n    ret_large_struct(0x64);\n    v1 = (uint32_t)(*(uint32_t *)((uintptr_t)sp + 24) + (uint32_t)*(uint32_t *)((uintptr_t)sp + 84));\n    v2 = global_12FE8;\n    v3 = *(uint64 *)((uintptr_t)sp + 88);\n    v3 -= *(uint64 *)(uintptr_t)v2;\n    if ( v3 != 0 )\n        __stack_chk_fail();\n    return v1;\n}"
     },
     {
       "address": "4820",
@@ -663,7 +671,7 @@
       "end": "4848",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_func_ptr(void)\n{\n    return;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\ntypedef __UINT64_TYPE__ uint64;\nextern uint64 func_a();\nextern uint64 func_b();\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\n\nvoid ret_func_ptr(uint64 arg0)\n{\n    int __cc_0;\n\n    arg0 = (uint32_t)arg0 != 0 ? (uintptr_t)&func_b : (uintptr_t)&func_a;\n}"
     },
     {
       "address": "4848",
@@ -671,7 +679,7 @@
       "end": "4856",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_func_ptr(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ret_func_ptr(void) {\n  return 10;\n}\n"
     },
     {
       "address": "4856",
@@ -679,7 +687,7 @@
       "end": "4884",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_opaque_handle(void)\n{\n    return;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\nstatic const char *__hex_global_13010_buf[3] = { \"abc\", \"def\", \"ghi\" };\n#define global_13010 (__hex_global_13010_buf[0])\nvoid ret_opaque_handle(uint64 arg0)\n{\n    arg0 = (uint32_t)arg0 == 0 ? ((uintptr_t)&global_13010 + 24) : ((uintptr_t)&global_13010 + 32);\n}"
     },
     {
       "address": "4884",
@@ -687,7 +695,7 @@
       "end": "4896",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_opaque(void)\n{\n    return;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\nstatic uint64 global_13028 = 0x64ULL;\nvoid call_ret_opaque(void)\n{\n}"
     },
     {
       "address": "4896",
@@ -695,7 +703,7 @@
       "end": "4916",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_complex_expr(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32;\ntypedef __INT32_TYPE__ int32_t;\n\nvoid ret_complex_expr(uint64 arg0, uint64 arg1, uint64 arg2)\n{\n    (void)((((int32_t)arg0 <= (int32_t)arg1 ? ((uint32)((uint32)arg2 + 10)) : ((uint32)((uint32)arg2 << 1)))));\n    return;\n}\n"
     },
     {
       "address": "4916",
@@ -703,7 +711,7 @@
       "end": "4924",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_complex_expr(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ret_complex_expr(void) {\n  return 40;\n}\n"
     },
     {
       "address": "4924",
@@ -711,7 +719,7 @@
       "end": "4944",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_multi_branch(void)\n{\n    return;\n}"
+      "pseudocode": "typedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32;\n\nvoid ret_multi_branch(uint64 arg0)\n{\n    (void)((((uint32)arg0 < 3 ? ((uint32)(10 + ((uint32)((uint32)arg0 * 10)))) : 0xFFFFFFFFu)));\n    return;\n}\n"
     },
     {
       "address": "4944",
@@ -719,7 +727,7 @@
       "end": "4952",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_multi_branch(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ret_multi_branch(void) {\n  return 60;\n}\n"
     },
     {
       "address": "4952",
@@ -727,7 +735,7 @@
       "end": "4964",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void ret_void(void)\n{\n    a2->field_0 = (uint32_t)a1 + ((uint32_t)(uint32_t)a1 << 1);\n    return;\n}"
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT64_TYPE__ uint64;\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __INT32_TYPE__ int32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\nvoid ret_void(uint64 arg0, uint64 arg1)\n{\n    uint64 v1 = arg1; // x1\n\n    *(uint32_t *)(uintptr_t)v1 = (uint32_t)(arg0 + ((uint32_t)arg0 << 1));\n}"
     },
     {
       "address": "4964",
@@ -735,29 +743,28 @@
       "end": "4972",
       "state": "PASS",
       "completeness": "complete",
-      "pseudocode": "void call_ret_void(void)\n{\n    return;\n}"
+      "pseudocode": "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __INT32_TYPE__ int32;\nint32 call_ret_void(void) {\n  return 21;\n}\n"
     },
     {
       "address": "4972",
       "name": "test_return_values",
       "end": "5184",
-      "state": "PASS",
-      "completeness": "complete",
-      "pseudocode": "uint32 test_return_values(void)\n    loc_1370:\n{\n    // … ほかに 1 個の置き場（退避用など）があります\n\n    x0_1 = sub_7E0(0x16F0);\n    x0_2 = sub_7A0(1, 0x170E, 42);\n    x0_3 = sub_7A0(1, 0x172A, 20);\n    x0_4 = sub_7A0(1, 0x1746, 7);\n    x0_5 = call_ret_large_struct(x0_4);\n    x0_6 = sub_7A0(1, 0x1761, (uint32)x0_5);\n    x0_7 = sub_7A0(1, 0x177E, 10);\n    x0_8 = sub_7A0(1, 0x179A, (uint32)*(uint32 *)0x13028);\n    x0_9 = sub_7A0(1, 0x17B7, 40);\n    x0_10 = sub_7A0(1, 0x17D3, 60);\n    return sub_7A0(1, 0x17EF, 21);\n}\n    goto loc_1370;"
+      "state": "PARTIAL",
+      "completeness": "partial",
+      "pseudocode": "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize(\"no-strict-aliasing\")\n#endif\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdio.h>\ntypedef __INT64_TYPE__ int64_t;\ntypedef __UINT8_TYPE__ uint8_t;\ntypedef __UINT64_TYPE__ uint64;\nextern int __printf_chk(int, const char *, ...);\nextern uint64 call_ret_large_struct(void);\n/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\ntypedef __UINT32_TYPE__ uint32_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\n/* hex: standalone external globals (stripped by translation unit packager). */\nstatic _Alignas(16) uint8_t __hex_global_16F0_buf[256] = { 0x3d, 0x3d, 0x3d, 0x20, 0xe6, 0xb5, 0x8b, 0xe8, 0xaf, 0x95, 0xe8, 0xbf, 0x94, 0xe5, 0x9b, 0x9e, 0xe5, 0x80, 0xbc, 0xe5, 0xa4, 0x84, 0xe7, 0x90, 0x86, 0x20, 0x3d, 0x3d, 0x3d, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x32, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x37, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x35, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52 };\n#define global_16F0 (__hex_global_16F0_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_170E_buf[256] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x32, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x37, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x35, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63 };\n#define global_170E (__hex_global_170E_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_172A_buf[246] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x37, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x35, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_172A (__hex_global_172A_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_1746_buf[218] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x37, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x35, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_1746 (__hex_global_1746_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_1761_buf[191] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x31, 0x2d, 0x30, 0x34, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x35, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_1761 (__hex_global_1761_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_177E_buf[162] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_177E (__hex_global_177E_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_179A_buf[134] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x32, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x31, 0x30, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_179A (__hex_global_179A_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_17B7_buf[105] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x31, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x34, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_17B7 (__hex_global_17B7_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_17D3_buf[77] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x32, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x36, 0x30, 0x29, 0x0a, 0x00, 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_17D3 (__hex_global_17D3_buf[0])\nstatic _Alignas(16) uint8_t __hex_global_17EF_buf[49] = { 0x52, 0x45, 0x54, 0x2d, 0x4c, 0x33, 0x2d, 0x30, 0x33, 0x3a, 0x20, 0x25, 0x64, 0x20, 0x28, 0xe6, 0x9c, 0x9f, 0xe6, 0x9c, 0x9b, 0x3a, 0x20, 0x32, 0x31, 0x29, 0x0a, 0x00, 0x61, 0x62, 0x63, 0x00, 0x64, 0x65, 0x66, 0x00, 0x67, 0x68, 0x69, 0x00, 0x00, 0x1f, 0x85, 0xeb, 0x51, 0xb8, 0x1e, 0x09, 0x40 };\n#define global_17EF (__hex_global_17EF_buf[0])\nstatic uint64 global_13028 = 0x64ULL;\n/* hex: standalone external prototypes (stripped by translation unit packager). */\n#ifndef __HEX_ANY_ARGS\n#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS ...\n#else\n#define __HEX_ANY_ARGS\n#endif\n#endif\nvoid test_return_values(void)\n{\n    puts((const char *)(uintptr_t)(uintptr_t)&global_16F0);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_170E, 42);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_172A, 20);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1746, 7);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_1761, (uint32_t)call_ret_large_struct());\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_177E, 10);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_179A, (uint32_t)global_13028);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_17B7, 40);\n    __printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_17D3, 60);\n    (void)(uint64)(int64_t)__printf_chk(1, (const char *)(uintptr_t)(uintptr_t)&global_17EF, 21);\n}"
     },
     {
       "address": "5184",
-      "name": "$x",
-      "end": null,
-      "state": "UNSUPPORTED",
-      "completeness": "unsupported",
-      "pseudocode": null
+      "name": "_fini",
+      "end": "5204",
+      "state": "PASS",
+      "completeness": "complete",
+      "pseudocode": "void fini(void)\n{\n    return;\n}\n"
     }
   ],
   "functionStateCounts": {
-    "PARTIAL": 4,
-    "PASS": 73,
-    "UNSUPPORTED": 2
+    "PARTIAL": 22,
+    "PASS": 58
   },
   "subjectExitCode": 0,
   "subjectSignal": null,
