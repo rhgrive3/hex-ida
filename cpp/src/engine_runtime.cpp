@@ -333,7 +333,7 @@ inline uint32_t match_char_ptr_cast(const char* s, uint32_t i, uint32_t line_end
     p += 6u;
     while (p < line_end && is_ws(s[p])) ++p;
   }
-  if (p + 4u > line_end || !slice_eq(s, p, 4u, "char")) return 0u;
+  if (p + 4u > line_end || (!slice_eq(s, p, 4u, "char") && !slice_eq(s, p, 4u, "void"))) return 0u;
   p += 4u;
   while (p < line_end && is_ws(s[p])) ++p;
   if (p >= line_end || s[p] != '*') return 0u;
@@ -468,6 +468,207 @@ inline uint32_t match_typed_operand(
 }
 
 // Helper: match `(uintptr_t)` starting at '(' at pos i. Returns index after ')' or 0.
+inline bool line_has_printf_call(const char* s, uint32_t line_start, uint32_t line_end) {
+  for (uint32_t k = line_start; k + 7u <= line_end; ++k) {
+    if (slice_eq(s, k, 6u, "printf") && (k == line_start || !is_ident_char(s[k - 1u]))) {
+      uint32_t p = k + 6u;
+      while (p < line_end && is_ws(s[p])) ++p;
+      if (p < line_end && s[p] == '(') return true;
+    }
+    if (k + 8u <= line_end &&
+        (slice_eq(s, k, 7u, "fprintf") || slice_eq(s, k, 7u, "sprintf") || slice_eq(s, k, 7u, "dprintf")) &&
+        (k == line_start || !is_ident_char(s[k - 1u]))) {
+      uint32_t p = k + 7u;
+      while (p < line_end && is_ws(s[p])) ++p;
+      if (p < line_end && s[p] == '(') return true;
+    }
+    if (k + 9u <= line_end && slice_eq(s, k, 8u, "snprintf") &&
+        (k == line_start || !is_ident_char(s[k - 1u]))) {
+      uint32_t p = k + 8u;
+      while (p < line_end && is_ws(s[p])) ++p;
+      if (p < line_end && s[p] == '(') return true;
+    }
+  }
+  return false;
+}
+
+inline bool is_alloc_call_at(const char* s, uint32_t q, uint32_t line_end) {
+  static const char* const kNames[] = {"malloc", "calloc", "realloc"};
+  for (const char* nm : kNames) {
+    uint32_t nlen = 0u;
+    while (nm[nlen] != '\0') ++nlen;
+    if (q + nlen < line_end && slice_eq(s, q, nlen, nm)) {
+      uint32_t p = q + nlen;
+      while (p < line_end && is_ws(s[p])) ++p;
+      if (p < line_end && s[p] == '(') return true;
+    }
+  }
+  return false;
+}
+
+inline bool is_size_t_call_arg_ctx(const char* s, uint32_t line_start, uint32_t cast_pos) {
+  static const char* const kNames[] = {
+      "malloc", "calloc", "realloc", "memcpy", "memset", "memmove", "memcmp", "strncpy", "strncmp", "strncat"};
+  // Walk backward to nearest unmatched '('
+  int32_t dep = 0;
+  uint32_t k = cast_pos;
+  while (k > line_start) {
+    --k;
+    if (s[k] == ')') ++dep;
+    else if (s[k] == '(') {
+      if (dep == 0) {
+        uint32_t id1 = k;
+        while (id1 > line_start && is_ws(s[id1 - 1u])) --id1;
+        uint32_t id0 = id1;
+        while (id0 > line_start && is_ident_char(s[id0 - 1u])) --id0;
+        const uint32_t len = id1 - id0;
+        for (const char* nm : kNames) {
+          if (slice_eq(s, id0, len, nm)) return true;
+        }
+        return false;
+      }
+      --dep;
+    }
+  }
+  return false;
+}
+
+inline uint32_t scalar_elem_size(ScalarKind k) {
+  switch (k) {
+    case SK_U64: case SK_I64: case SK_UINTPTR: case SK_SIZE_T: return 8u;
+    case SK_U32: case SK_I32: return 4u;
+    case SK_U16: case SK_I16: return 2u;
+    case SK_U8:  case SK_I8:  return 1u;
+    default: return 0u;
+  }
+}
+
+// Rewrite `*(T *)((uintptr_t)base ± off)` or `*(T *)(base ± off)` when base is known byte-addressed
+// (has `(uintptr_t)` cast, or `vt.get(base)` is SK_U64/SK_I64/SK_UINTPTR/SK_SIZE_T, or `base == local_buf`).
+// If `off % sizeof(T) == 0`: `((T *)base)[±(off / sizeof(T))]`
+// Else: `*(T *)&((uint8_t *)base)[±off]`
+inline uint32_t try_rewrite_raw_ptr_off(
+    const char* s,
+    uint32_t star_pos,
+    uint32_t line_end,
+    const VarTypeTable& vt,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* dst_pos) {
+  if (star_pos >= line_end || s[star_pos] != '*') return 0u;
+  uint32_t p = star_pos + 1u;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p >= line_end || s[p] != '(') return 0u;
+  uint32_t t_start = p + 1u;
+  while (t_start < line_end && is_ws(s[t_start])) ++t_start;
+  uint32_t t_end = t_start;
+  while (t_end < line_end && is_ident_char(s[t_end])) ++t_end;
+  const uint32_t ty_len = t_end - t_start;
+  if (ty_len == 0u) return 0u;
+  const ScalarKind sk = parse_scalar_type(s, t_start, ty_len);
+  uint32_t elem_sz = scalar_elem_size(sk);
+  if (elem_sz == 0u) {
+    if (slice_eq(s, t_start, ty_len, "double")) elem_sz = 8u;
+    else if (slice_eq(s, t_start, ty_len, "float")) elem_sz = 4u;
+    else if (slice_eq(s, t_start, ty_len, "char")) elem_sz = 1u;
+    else return 0u;
+  }
+  uint32_t q = t_end;
+  while (q < line_end && is_ws(s[q])) ++q;
+  if (q >= line_end || s[q] != '*') return 0u;
+  ++q;
+  while (q < line_end && is_ws(s[q])) ++q;
+  if (q >= line_end || s[q] != ')') return 0u;
+  ++q;
+  while (q < line_end && is_ws(s[q])) ++q;
+  if (q >= line_end || s[q] != '(') return 0u;
+  uint32_t inner = q + 1u;
+  while (inner < line_end && is_ws(s[inner])) ++inner;
+  // Optional `(uintptr_t)` or `(uint64)`/`(uint64_t)` cast on base
+  bool had_uptr_cast = false;
+  if (inner < line_end && s[inner] == '(') {
+    uint32_t cp = inner + 1u;
+    while (cp < line_end && is_ws(s[cp])) ++cp;
+    uint32_t c0 = cp;
+    while (cp < line_end && is_ident_char(s[cp])) ++cp;
+    const uint32_t clen = cp - c0;
+    while (cp < line_end && is_ws(s[cp])) ++cp;
+    if (clen > 0u && cp < line_end && s[cp] == ')') {
+      const ScalarKind ck = parse_scalar_type(s, c0, clen);
+      if (ck == SK_UINTPTR || ck == SK_U64 || ck == SK_SIZE_T) {
+        had_uptr_cast = true;
+        inner = cp + 1u;
+        while (inner < line_end && is_ws(s[inner])) ++inner;
+      }
+    }
+  }
+  if (inner >= line_end || !is_ident_start(s[inner])) return 0u;
+  const uint32_t b0 = inner;
+  uint32_t b1 = inner + 1u;
+  while (b1 < line_end && is_ident_char(s[b1])) ++b1;
+  const uint32_t b_len = b1 - b0;
+  const ScalarKind bk = vt.get(s, b0, b_len);
+  const bool byte_base =
+      had_uptr_cast ||
+      bk == SK_UINTPTR || bk == SK_U64 || bk == SK_I64 || bk == SK_SIZE_T ||
+      slice_eq(s, b0, b_len, "local_buf");
+  if (!byte_base) return 0u;
+  uint32_t op_p = b1;
+  while (op_p < line_end && is_ws(s[op_p])) ++op_p;
+  if (op_p >= line_end || (s[op_p] != '+' && s[op_p] != '-')) return 0u;
+  const char op_ch = s[op_p];
+  uint32_t o0 = op_p + 1u;
+  while (o0 < line_end && is_ws(s[o0])) ++o0;
+  uint64_t off_val = 0ULL;
+  const uint32_t o1 = match_small_int_lit(s, o0, line_end, &off_val);
+  if (o1 == 0u) return 0u;
+  uint32_t cl = o1;
+  while (cl < line_end && is_ws(s[cl])) ++cl;
+  if (cl >= line_end || s[cl] != ')') return 0u;
+  const uint32_t end_pos = cl + 1u;
+
+  auto emit_sl = [&](const char* b, uint32_t n) -> bool {
+    if (*dst_pos + n >= dst_cap) return false;
+    for (uint32_t k = 0u; k < n; ++k) dst[(*dst_pos)++] = b[k];
+    return true;
+  };
+  auto emit_cs = [&](const char* str) -> bool {
+    uint32_t n = 0u;
+    while (str[n] != '\0') ++n;
+    return emit_sl(str, n);
+  };
+  auto emit_u64 = [&](uint64_t v) -> bool {
+    char buf[24];
+    uint32_t n = 0u;
+    if (v == 0ULL) { buf[n++] = '0'; }
+    else {
+      char rev[24];
+      uint32_t rn = 0u;
+      while (v > 0ULL) { rev[rn++] = static_cast<char>('0' + (v % 10ULL)); v /= 10ULL; }
+      while (rn > 0u) buf[n++] = rev[--rn];
+    }
+    return emit_sl(buf, n);
+  };
+
+  if ((off_val % static_cast<uint64_t>(elem_sz)) == 0ULL) {
+    const uint64_t idx_val = off_val / static_cast<uint64_t>(elem_sz);
+    if (!emit_cs("((") || !emit_sl(s + t_start, ty_len) || !emit_cs(" *)") ||
+        !emit_sl(s + b0, b_len) || !emit_cs(")[") ||
+        (op_ch == '-' && idx_val > 0ULL && !emit_cs("-")) ||
+        !emit_u64(idx_val) || !emit_cs("]")) {
+      return 0u;
+    }
+  } else {
+    if (!emit_cs("*(") || !emit_sl(s + t_start, ty_len) || !emit_cs(" *)&((uint8_t *)") ||
+        !emit_sl(s + b0, b_len) || !emit_cs(")[") ||
+        (op_ch == '-' && off_val > 0ULL && !emit_cs("-")) ||
+        !emit_u64(off_val) || !emit_cs("]")) {
+      return 0u;
+    }
+  }
+  return end_pos;
+}
+
 inline uint32_t match_uintptr_cast(const char* s, uint32_t i, uint32_t line_end) {
   if (i >= line_end || s[i] != '(') return 0u;
   uint32_t p = i + 1u;
@@ -950,6 +1151,16 @@ inline bool emit_cleaned_line(
       continue;
     }
 
+    // Check for raw pointer-offset deref `*(T *)(base ± off)` -> `((T *)base)[idx]` or `*(T *)&((uint8_t *)base)[off]`
+    if (c == '*' && (i == line_start || !is_ident_char(src[i - 1u]))) {
+      const uint32_t rw_end = try_rewrite_raw_ptr_off(src, i, line_end, vt, dst, dst_cap, dst_pos);
+      if (rw_end > i) {
+        *any_changed = true;
+        i = rw_end;
+        continue;
+      }
+    }
+
     // Check for casts at position i (not preceded by ident char).
     if (c == '(' && (i == line_start || !is_ident_char(src[i - 1u]))) {
       // 1. String literal double-cast / const-char-ptr cast:
@@ -980,6 +1191,73 @@ inline bool emit_cleaned_line(
         const uint32_t after_cast = p + 1u;
         const ScalarKind cast_kind = parse_scalar_type(src, ty0, ty_len);
         const bool is_uintptr_cast = slice_eq(src, ty0, ty_len, "uintptr_t");
+
+        // Case A0: `(uint64)(uintptr_t)malloc(...)` / `calloc(...)` / `realloc(...)` -> `malloc(...)`
+        //          when assigned to a pointer (`*(T **)... =` or `ptr =`) or preceded by a pointer cast `(T *)`.
+        if (cast_kind == SK_U64) {
+          uint32_t q = after_cast;
+          while (q < line_end && is_ws(src[q])) ++q;
+          const uint32_t after_up = match_uintptr_cast(src, q, line_end);
+          if (after_up > 0u) {
+            uint32_t r = after_up;
+            while (r < line_end && is_ws(src[r])) ++r;
+            if (is_alloc_call_at(src, r, line_end)) {
+              uint32_t prv = i;
+              while (prv > line_start && is_ws(src[prv - 1u])) --prv;
+              bool ptr_ctx = false;
+              if (prv > line_start + 3u && src[prv - 1u] == ')') {
+                uint32_t pp = prv - 1u;
+                while (pp > line_start && is_ws(src[pp - 1u])) --pp;
+                if (pp > line_start && src[pp - 1u] == '*') ptr_ctx = true;
+              } else if (prv > line_start && src[prv - 1u] == '=') {
+                // Check if LHS is `*(... **)`
+                uint32_t eqp = prv - 1u;
+                while (eqp > line_start && is_ws(src[eqp - 1u])) --eqp;
+                if (eqp > line_start + 4u && src[eqp - 1u] == ')') {
+                  uint32_t pp = eqp - 1u;
+                  while (pp > line_start && is_ws(src[pp - 1u])) --pp;
+                  if (pp >= line_start + 2u && src[pp - 1u] == '*' && src[pp - 2u] == '*') ptr_ctx = true;
+                }
+              }
+              if (ptr_ctx) {
+                *any_changed = true;
+                i = r;
+                continue;
+              }
+            }
+          }
+        }
+
+        // Case A0b: `(size_t)(expr)` inside malloc/calloc/realloc/memcpy/memset/... -> `(expr)` (or `expr`)
+        if (cast_kind == SK_SIZE_T && is_size_t_call_arg_ctx(src, line_start, i)) {
+          uint32_t q = after_cast;
+          while (q < line_end && is_ws(src[q])) ++q;
+          if (q < line_end && (src[q] == '(' || is_ident_start(src[q]) || (src[q] >= '0' && src[q] <= '9'))) {
+            // Ensure no pointer/address-of inside if parenthesized
+            bool safe_sz = true;
+            if (src[q] == '(') {
+              uint32_t dep = 1u, cl = q + 1u;
+              bool in_s = false, in_c = false;
+              while (cl < line_end && dep > 0u) {
+                const char ch = src[cl];
+                if (in_s) { if (ch == '\\' && cl + 1u < line_end) ++cl; else if (ch == '"') in_s = false; }
+                else if (in_c) { if (ch == '\\' && cl + 1u < line_end) ++cl; else if (ch == '\'') in_c = false; }
+                else if (ch == '"') in_s = true;
+                else if (ch == '\'') in_c = true;
+                else if (ch == '&' || ch == '"') { safe_sz = false; break; }
+                else if (ch == '(') ++dep;
+                else if (ch == ')') { --dep; if (dep == 0u) break; }
+                ++cl;
+              }
+              if (dep != 0u) safe_sz = false;
+            }
+            if (safe_sz) {
+              *any_changed = true;
+              i = q;
+              continue;
+            }
+          }
+        }
 
         // Case A: duplicate identical cast `(T)(T)` or `(uintptr_t)(uintptr_t)` -> drop outer cast,
         //         AND double-cast on small non-negative literal `(outer)(uint32_t)N` -> `(outer)N`.
@@ -1036,6 +1314,50 @@ inline bool emit_cleaned_line(
                   }
                 }
               }
+            } else if (r < line_end && src[r] == '(') {
+              // `(T)((T)atom)` or `(T)((T)(...))` where outer parens wrap only the single `(T)...` expr
+              uint32_t r2 = r + 1u;
+              while (r2 < line_end && is_ws(src[r2])) ++r2;
+              const uint32_t t3_0 = r2;
+              while (r2 < line_end && is_ident_char(src[r2])) ++r2;
+              const uint32_t t3_len = r2 - t3_0;
+              while (r2 < line_end && is_ws(src[r2])) ++r2;
+              if (t3_len > 0u && r2 < line_end && src[r2] == ')' &&
+                  parse_scalar_type(src, t3_0, t3_len) == cast_kind) {
+                uint32_t e = r2 + 1u;
+                while (e < line_end && is_ws(src[e])) ++e;
+                bool single_wrapped = false;
+                if (e < line_end && src[e] == '(') {
+                  uint32_t dep = 1u;
+                  uint32_t k = e + 1u;
+                  bool in_s = false, in_c = false;
+                  while (k < line_end && dep > 0u) {
+                    const char ch = src[k];
+                    if (in_s) { if (ch == '\\' && k + 1u < line_end) ++k; else if (ch == '"') in_s = false; }
+                    else if (in_c) { if (ch == '\\' && k + 1u < line_end) ++k; else if (ch == '\'') in_c = false; }
+                    else if (ch == '"') in_s = true;
+                    else if (ch == '\'') in_c = true;
+                    else if (ch == '(') ++dep;
+                    else if (ch == ')') { --dep; if (dep == 0u) break; }
+                    ++k;
+                  }
+                  if (dep == 0u && k < line_end) {
+                    uint32_t tail = k + 1u;
+                    while (tail < line_end && is_ws(src[tail])) ++tail;
+                    if (tail < line_end && src[tail] == ')') single_wrapped = true;
+                  }
+                } else if (e < line_end && (is_ident_start(src[e]) || (src[e] >= '0' && src[e] <= '9'))) {
+                  uint32_t k = e + 1u;
+                  while (k < line_end && is_ident_char(src[k])) ++k;
+                  while (k < line_end && is_ws(src[k])) ++k;
+                  if (k < line_end && src[k] == ')') single_wrapped = true;
+                }
+                if (single_wrapped) {
+                  *any_changed = true;
+                  i = q;
+                  continue;
+                }
+              }
             }
           }
         }
@@ -1046,7 +1368,11 @@ inline bool emit_cleaned_line(
           while (q < line_end && is_ws(src[q])) ++q;
           ScalarKind idx_kind = SK_NONE;
           const uint32_t idx_end = match_indexed_ptr_deref(src, q, line_end, &idx_kind);
-          if (idx_end > q && idx_kind == cast_kind) {
+          const bool printf_int_u32 =
+              (cast_kind == SK_I32 && slice_eq(src, ty0, ty_len, "int") &&
+               (idx_kind == SK_U32 || idx_kind == SK_I32) &&
+               line_has_printf_call(src, line_start, line_end));
+          if (idx_end > q && (idx_kind == cast_kind || printf_int_u32)) {
             *any_changed = true;
             i = q;
             continue;
@@ -1070,11 +1396,17 @@ inline bool emit_cleaned_line(
               if (ty2_len > 0u && t2 < line_end && src[t2] == '*') {
                 ++t2;
                 while (t2 < line_end && is_ws(src[t2])) ++t2;
-                if (t2 < line_end && src[t2] == ')' &&
-                    parse_scalar_type(src, ty2_0, ty2_len) == cast_kind) {
-                  *any_changed = true;
-                  i = q;
-                  continue;
+                if (t2 < line_end && src[t2] == ')') {
+                  const ScalarKind dk = parse_scalar_type(src, ty2_0, ty2_len);
+                  const bool printf_deref_ok =
+                      (cast_kind == SK_I32 && slice_eq(src, ty0, ty_len, "int") &&
+                       (dk == SK_U32 || dk == SK_I32) &&
+                       line_has_printf_call(src, line_start, line_end));
+                  if (dk == cast_kind || printf_deref_ok) {
+                    *any_changed = true;
+                    i = q;
+                    continue;
+                  }
                 }
               }
             }
