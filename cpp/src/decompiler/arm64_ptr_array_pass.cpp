@@ -7,6 +7,7 @@ namespace {
 
 static constexpr uint32_t kMaxVars = 128u;
 static constexpr uint32_t kMaxEdits = 512u;
+static constexpr uint32_t kMaxAllocRewrites = 128u;
 
 struct Slice {
   uint32_t off;
@@ -170,7 +171,7 @@ struct ElemTypeInfo {
   uint8_t size;
   bool is_float;
   bool is_const;
-  Slice base_type;  // without leading const/volatile
+  Slice base_type;  // without leading const/volatile/static
 };
 
 static bool parse_elem_type(const char* src, Slice raw, ElemTypeInfo* out) {
@@ -184,6 +185,10 @@ static bool parse_elem_type(const char* src, Slice raw, ElemTypeInfo* out) {
     }
     if (s.len > 9u && slice_starts_with(src, s, "volatile") && is_ws(src[s.off + 8u])) {
       s = trim_slice(src, s.off + 8u, s.off + s.len);
+      continue;
+    }
+    if (s.len > 7u && slice_starts_with(src, s, "static") && is_ws(src[s.off + 6u])) {
+      s = trim_slice(src, s.off + 6u, s.off + s.len);
       continue;
     }
     break;
@@ -274,13 +279,46 @@ static bool is_u64_int_type(const char* src, Slice raw) {
 
 static bool is_cast_int64_prefix(const char* src, Slice s) {
   return is_u64_int_type(src, s) || norm_type_eq(src, s, "size_t") ||
-         norm_type_eq(src, s, "long") || norm_type_eq(src, s, "unsigned long");
+         norm_type_eq(src, s, "long") || norm_type_eq(src, s, "unsigned long") ||
+         norm_type_eq(src, s, "long long") || norm_type_eq(src, s, "unsigned long long") ||
+         norm_type_eq(src, s, "intptr_t") || norm_type_eq(src, s, "ptrdiff_t");
+}
+
+static bool is_cast_index_int_prefix(const char* src, Slice s) {
+  return is_cast_int64_prefix(src, s) ||
+         norm_type_eq(src, s, "int") ||
+         norm_type_eq(src, s, "unsigned int") ||
+         norm_type_eq(src, s, "int32_t") ||
+         norm_type_eq(src, s, "uint32_t") ||
+         norm_type_eq(src, s, "int32") ||
+         norm_type_eq(src, s, "uint32") ||
+         norm_type_eq(src, s, "__int32") ||
+         norm_type_eq(src, s, "unsigned __int32") ||
+         norm_type_eq(src, s, "short") ||
+         norm_type_eq(src, s, "unsigned short") ||
+         norm_type_eq(src, s, "int16_t") ||
+         norm_type_eq(src, s, "uint16_t") ||
+         norm_type_eq(src, s, "ssize_t");
+}
+
+static bool is_byte_ptr_cast(const char* src, Slice s) {
+  s = trim_slice(src, s.off, s.off + s.len);
+  if (s.len < 2u || src[s.off + s.len - 1u] != '*') return false;
+  Slice before = trim_slice(src, s.off, s.off + s.len - 1u);
+  ElemTypeInfo et{};
+  return parse_elem_type(src, before, &et) && et.size == 1u;
+}
+
+static bool is_void_ptr_cast(const char* src, Slice s) {
+  s = trim_slice(src, s.off, s.off + s.len);
+  if (s.len < 2u || src[s.off + s.len - 1u] != '*') return false;
+  Slice before = trim_slice(src, s.off, s.off + s.len - 1u);
+  return norm_type_eq(src, before, "void") || norm_type_eq(src, before, "const void");
 }
 
 static bool parse_u64_lit(const char* src, Slice raw, uint64_t* out) {
   Slice s = trim_slice(src, raw.off, raw.off + raw.len);
   if (s.len == 0u) return false;
-  // Strip trailing integer suffixes (u, U, l, L)
   uint32_t end = s.off + s.len;
   while (end > s.off && (src[end - 1u] == 'u' || src[end - 1u] == 'U' ||
                          src[end - 1u] == 'l' || src[end - 1u] == 'L')) {
@@ -367,7 +405,7 @@ static Slice strip_outer_parens(const char* src, Slice s) {
   return s;
 }
 
-// Strip leading `(uintptr_t)` / `(uint64)` / `(uint64_t)` / `(size_t)` casts.
+// Strip leading `(uintptr_t)` / `(uint64)` / `(uint64_t)` / `(uint8_t *)` casts.
 static Slice unwrap_int64_casts(const char* src, Slice s) {
   s = strip_outer_parens(src, s);
   for (;;) {
@@ -375,13 +413,60 @@ static Slice unwrap_int64_casts(const char* src, Slice s) {
     uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
     if (close >= s.off + s.len - 1u) break;
     Slice cast_ty = trim_slice(src, s.off + 1u, close);
-    if (!is_cast_int64_prefix(src, cast_ty)) break;
+    if (!is_cast_int64_prefix(src, cast_ty) && !is_byte_ptr_cast(src, cast_ty)) break;
     Slice rest = trim_slice(src, close + 1u, s.off + s.len);
-    // Only unwrap if `rest` is a single unary/parenthesized operand (not `a + b` at top level).
     if (rest.len == 0u) break;
     if (src[rest.off] == '(') {
       uint32_t rc = match_delim(src, rest.off + rest.len, rest.off, '(', ')');
-      if (rc != rest.off + rest.len - 1u) break;
+      if (rc != rest.off + rest.len - 1u) {
+        // Also allow chained casts `(uint64)(uintptr_t)p` or `(uint64)(uintptr_t)&arr`
+        Slice next_cast = trim_slice(src, rest.off + 1u, rc);
+        if (is_cast_int64_prefix(src, next_cast) || is_byte_ptr_cast(src, next_cast)) {
+          s = rest;
+          continue;
+        }
+        break;
+      }
+      s = strip_outer_parens(src, rest);
+      continue;
+    }
+    if (is_simple_ident(src, rest)) {
+      s = rest;
+      continue;
+    }
+    if (src[rest.off] == '&') {
+      Slice after_amp = trim_slice(src, rest.off + 1u, rest.off + rest.len);
+      if (is_simple_ident(src, after_amp)) {
+        s = rest;
+        continue;
+      }
+    }
+    break;
+  }
+  return s;
+}
+
+// Strip leading integer casts around index expressions (e.g. `(int32_t)idx`, `(int64_t)idx`, `(uint64_t)idx`).
+static Slice unwrap_index_casts(const char* src, Slice s) {
+  s = strip_outer_parens(src, s);
+  for (;;) {
+    if (s.len < 4u || src[s.off] != '(') break;
+    uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
+    if (close >= s.off + s.len - 1u) break;
+    Slice cast_ty = trim_slice(src, s.off + 1u, close);
+    if (!is_cast_index_int_prefix(src, cast_ty)) break;
+    Slice rest = trim_slice(src, close + 1u, s.off + s.len);
+    if (rest.len == 0u) break;
+    if (src[rest.off] == '(') {
+      uint32_t rc = match_delim(src, rest.off + rest.len, rest.off, '(', ')');
+      if (rc != rest.off + rest.len - 1u) {
+        Slice next_cast = trim_slice(src, rest.off + 1u, rc);
+        if (is_cast_index_int_prefix(src, next_cast)) {
+          s = rest;
+          continue;
+        }
+        break;
+      }
       s = strip_outer_parens(src, rest);
       continue;
     }
@@ -392,6 +477,34 @@ static Slice unwrap_int64_casts(const char* src, Slice s) {
     break;
   }
   return s;
+}
+
+// Match `malloc(...)`, `calloc(...)`, or `realloc(...)` optionally wrapped in integer/void* casts.
+static bool match_alloc_call(const char* src, Slice raw, Slice* out_call) {
+  Slice s = strip_outer_parens(src, raw);
+  for (;;) {
+    if (s.len < 4u || src[s.off] != '(') break;
+    uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
+    if (close >= s.off + s.len - 1u) break;
+    Slice cast_ty = trim_slice(src, s.off + 1u, close);
+    if (!is_cast_int64_prefix(src, cast_ty) && !is_void_ptr_cast(src, cast_ty)) break;
+    s = strip_outer_parens(src, trim_slice(src, close + 1u, s.off + s.len));
+  }
+  uint32_t id_end = s.off;
+  while (id_end < s.off + s.len && is_ident_char(src[id_end])) ++id_end;
+  Slice fn = {s.off, id_end - s.off};
+  if (!slice_eq_cstr(src, fn, "malloc") &&
+      !slice_eq_cstr(src, fn, "calloc") &&
+      !slice_eq_cstr(src, fn, "realloc")) {
+    return false;
+  }
+  uint32_t open = id_end;
+  while (open < s.off + s.len && is_ws(src[open])) ++open;
+  if (open >= s.off + s.len || src[open] != '(') return false;
+  uint32_t close = match_delim(src, s.off + s.len, open, '(', ')');
+  if (close != s.off + s.len - 1u) return false;
+  if (out_call) *out_call = s;
+  return true;
 }
 
 // Find a top-level binary operator `op1` (and optional `op2`) inside `s`.
@@ -416,14 +529,12 @@ static bool split_top_binary(const char* src, Slice s, char op1, char op2, Slice
     if (c == op1) {
       if (op2 != '\0') {
         if (i + 1u < end && src[i + 1u] == op2) {
-          // Avoid matching `<<=` for `<<`
           if (op1 == '<' && i + 2u < end && src[i + 2u] == '=') { ++i; continue; }
           *lhs = trim_slice(src, s.off, i);
           *rhs = trim_slice(src, i + 2u, end);
           return lhs->len > 0u && rhs->len > 0u;
         }
       } else {
-        // Avoid matching `++`, `+=`, `*=`, `->`, or unary prefix `*`/`+`
         if (i + 1u < end && (src[i + 1u] == op1 || src[i + 1u] == '=' || (op1 == '-' && src[i + 1u] == '>'))) {
           ++i;
           continue;
@@ -470,8 +581,11 @@ struct VarEntry {
   Slice type_span;    // exact span of the type in signature/decl (for readable_mode retyping)
   uint32_t decl_line_start;
   uint32_t decl_line_end;
+  Slice alloc_init_span;  // full RHS of `uint64 v = (uint64)(uintptr_t)malloc(...);`
+  Slice alloc_call_span;  // bare `malloc(...)` call inside `alloc_init_span`
   bool is_param;
   bool is_typed_ptr;
+  bool is_typed_array;
   bool is_u64_candidate;
   bool is_const;
   bool disqualified;
@@ -482,6 +596,12 @@ struct VarEntry {
   bool promoted;
 };
 
+struct AllocRewrite {
+  uint16_t var_idx;
+  Slice rhs_span;
+  Slice call_span;
+};
+
 enum class EditKind : uint8_t {
   DEREF_ZERO,      // *p
   DEREF_CONST_IDX, // p[N]
@@ -489,6 +609,7 @@ enum class EditKind : uint8_t {
   DEREF_SHIFT_IDX, // p[expr << rem]
   DEREF_MUL_IDX,   // p[expr * q]
   RETYPE_VAR,      // replace `uint64` with `T *`
+  STRIP_ALLOC_CAST,// replace `(uint64)(uintptr_t)malloc(...)` with `malloc(...)`
 };
 
 struct Edit {
@@ -497,7 +618,7 @@ struct Edit {
   EditKind kind;
   uint16_t var_idx;
   uint64_t num_val;   // index for CONST_IDX, shift rem for SHIFT_IDX, factor for MUL_IDX
-  Slice expr;         // index expression for EXPR_IDX / SHIFT_IDX / MUL_IDX
+  Slice expr;         // index expression for EXPR_IDX / SHIFT_IDX / MUL_IDX / STRIP_ALLOC_CAST
 };
 
 static int32_t find_var(const char* src, const VarEntry* vars, uint32_t var_count, Slice name) {
@@ -534,7 +655,6 @@ static bool find_function_span(const char* src, uint32_t len, FuncSpan* out) {
     }
     if (src[line.off + line.len - 1u] == ';') continue;
 
-    // Look for `(...)` followed by `{` (either on same line or next non-blank line)
     uint32_t close_paren = len;
     uint32_t brace_pos = len;
     uint32_t tail = line.off + line.len;
@@ -546,7 +666,6 @@ static bool find_function_span(const char* src, uint32_t len, FuncSpan* out) {
       }
     } else if (src[tail - 1u] == ')') {
       close_paren = tail - 1u;
-      // Scan forward for `{` on next non-blank line
       uint32_t scan = pos;
       while (scan < len) {
         uint32_t nl = scan;
@@ -561,7 +680,6 @@ static bool find_function_span(const char* src, uint32_t len, FuncSpan* out) {
     }
     if (close_paren >= len || brace_pos >= len) continue;
 
-    // Find matching '(' walking backward from close_paren
     uint32_t depth = 0u;
     uint32_t open_paren = len;
     for (uint32_t i = close_paren + 1u; i > line.off; --i) {
@@ -577,7 +695,6 @@ static bool find_function_span(const char* src, uint32_t len, FuncSpan* out) {
     }
     if (open_paren >= len || open_paren <= line.off) continue;
 
-    // Ensure the token before '(' is a valid function identifier (not a keyword)
     Slice head = trim_slice(src, line.off, open_paren);
     uint32_t id_end = head.off + head.len;
     uint32_t id_start = id_end;
@@ -623,7 +740,6 @@ static void parse_signature_params(
     if (p < end && src[p] == ',') ++p;
     if (param.len == 0u || slice_eq_cstr(src, param, "...")) continue;
 
-    // Extract parameter identifier from end of `param`
     uint32_t pend = param.off + param.len;
     uint32_t id_start = pend;
     while (id_start > param.off && is_ident_char(src[id_start - 1u])) --id_start;
@@ -640,7 +756,6 @@ static void parse_signature_params(
     entry.decl_line_end = span.sig_close_paren + 1u;
     entry.is_param = true;
 
-    // Check if pointer type `T *` (single star, not `**`)
     if (src[ty.off + ty.len - 1u] == '*') {
       Slice before_star = trim_slice(src, ty.off, ty.off + ty.len - 1u);
       if (before_star.len > 0u && src[before_star.off + before_star.len - 1u] != '*') {
@@ -676,7 +791,6 @@ static void parse_local_decls(
     while (line_end < end && src[line_end] != '\n') ++line_end;
     pos = (line_end < end) ? (line_end + 1u) : end;
 
-    // Track brace depth across lines so we only inspect top-level body declarations
     uint32_t code_end = line_end;
     for (uint32_t i = line_start; i < line_end; ++i) {
       if (src[i] == '/' && i + 1u < line_end && src[i + 1u] == '/') {
@@ -693,11 +807,9 @@ static void parse_local_decls(
     if (line_depth != 1u || line.len < 4u) continue;
     if (src[line.off + line.len - 1u] != ';') continue;
 
-    // Strip trailing ';'
     Slice stmt = trim_slice(src, line.off, line.off + line.len - 1u);
     if (stmt.len == 0u) continue;
 
-    // Reject multi-declarator lines (top-level comma before '=' or anywhere in decl without init)
     uint32_t eq_pos = stmt.off + stmt.len;
     bool has_top_comma = false;
     {
@@ -725,10 +837,43 @@ static void parse_local_decls(
                      : Slice{0u, 0u};
     if (lhs.len == 0u) continue;
 
-    // Skip array decls `T arr[N]`
-    if (src[lhs.off + lhs.len - 1u] == ']') continue;
+    // Handle single-dimension typed array declarations `T arr[N];` or `T arr[N] = ...;`
+    if (src[lhs.off + lhs.len - 1u] == ']') {
+      uint32_t rbrack = lhs.off + lhs.len - 1u;
+      uint32_t lbrack = rbrack;
+      while (lbrack > lhs.off && src[lbrack] != '[') --lbrack;
+      if (src[lbrack] != '[') continue;
+      Slice before_brack = trim_slice(src, lhs.off, lbrack);
+      if (before_brack.len == 0u || src[before_brack.off + before_brack.len - 1u] == ']') {
+        continue;  // skip multi-dimensional arrays `T arr[M][N]`
+      }
+      uint32_t id_end = before_brack.off + before_brack.len;
+      uint32_t id_start = id_end;
+      while (id_start > before_brack.off && is_ident_char(src[id_start - 1u])) --id_start;
+      Slice name = {id_start, id_end - id_start};
+      if (!is_simple_ident(src, name)) continue;
+      if (slice_eq_cstr(src, name, "sp") || slice_starts_with(src, name, "__hex_")) continue;
+      if (find_var(src, vars, *var_count, name) >= 0) continue;
 
-    // Extract variable name from end of `lhs`
+      Slice ty = trim_slice(src, before_brack.off, id_start);
+      ElemTypeInfo et{};
+      if (parse_elem_type(src, ty, &et)) {
+        VarEntry entry{};
+        entry.name = name;
+        entry.type_span = ty;
+        entry.decl_line_start = line_start;
+        entry.decl_line_end = line_end;
+        entry.is_param = false;
+        entry.is_typed_ptr = true;
+        entry.is_typed_array = true;
+        entry.is_const = et.is_const;
+        entry.elem_size = et.size;
+        entry.elem_is_float = et.is_float;
+        vars[(*var_count)++] = entry;
+      }
+      continue;
+    }
+
     uint32_t lend = lhs.off + lhs.len;
     uint32_t id_start = lend;
     while (id_start > lhs.off && is_ident_char(src[id_start - 1u])) --id_start;
@@ -760,14 +905,19 @@ static void parse_local_decls(
         }
       }
     } else if (readable_mode && is_u64_int_type(src, ty)) {
-      // Only allow promotion of a u64 local if it has no initializer or a null/pointer-like initializer
       bool init_ok = true;
       if (init.len > 0u) {
         uint64_t lit = 0ULL;
+        Slice alloc_call{};
         if (slice_eq_cstr(src, init, "NULL") || (parse_u64_lit(src, init, &lit) && lit == 0ULL)) {
           init_ok = true;
+        } else if (match_alloc_call(src, init, &alloc_call)) {
+          init_ok = true;
+          if (alloc_call.off != init.off || alloc_call.len != init.len) {
+            entry.alloc_init_span = init;
+            entry.alloc_call_span = alloc_call;
+          }
         } else {
-          // Allow `(uint64)(uintptr_t)existing_var` where existing_var is a tracked var
           Slice unwrapped = unwrap_int64_casts(src, init);
           if (is_simple_ident(src, unwrapped) && find_var(src, vars, *var_count, unwrapped) >= 0) {
             init_ok = true;
@@ -809,6 +959,7 @@ static bool match_scaled_offset(
     const char* src,
     Slice offset_expr,
     uint8_t elem_size,
+    bool prefer_array_zero,
     EditKind* out_kind,
     uint64_t* out_num,
     Slice* out_expr) {
@@ -819,7 +970,7 @@ static bool match_scaled_offset(
   uint64_t lit = 0ULL;
   if (parse_u64_lit(src, s, &lit)) {
     if (lit == 0ULL) {
-      *out_kind = EditKind::DEREF_ZERO;
+      *out_kind = prefer_array_zero ? EditKind::DEREF_CONST_IDX : EditKind::DEREF_ZERO;
       *out_num = 0ULL;
       *out_expr = {0u, 0u};
       return true;
@@ -835,18 +986,18 @@ static bool match_scaled_offset(
   if (elem_size == 1u) {
     *out_kind = EditKind::DEREF_EXPR_IDX;
     *out_num = 0ULL;
-    *out_expr = unwrap_int64_casts(src, s);
+    *out_expr = unwrap_index_casts(src, s);
     return true;
   }
 
-  // 3. Shift: `idx << k`
+  // 3. Shift: `idx << k` (including `(int32_t)idx << k`, `(uint64_t)idx << k`, etc.)
   Slice sh_lhs{}, sh_rhs{};
   if (split_top_binary(src, s, '<', '<', &sh_lhs, &sh_rhs)) {
     uint64_t k = 0ULL;
     uint8_t lg = log2_size(elem_size);
     if (lg != 255u && parse_u64_lit(src, sh_rhs, &k) && k >= static_cast<uint64_t>(lg) && k < 64ULL) {
       uint64_t rem = k - static_cast<uint64_t>(lg);
-      Slice idx_clean = unwrap_int64_casts(src, sh_lhs);
+      Slice idx_clean = unwrap_index_casts(src, sh_lhs);
       if (rem == 0ULL) {
         *out_kind = EditKind::DEREF_EXPR_IDX;
         *out_num = 0ULL;
@@ -860,7 +1011,7 @@ static bool match_scaled_offset(
     }
   }
 
-  // 4. Multiply: `idx * S` or `S * idx` (only if no lower-precedence top-level ops)
+  // 4. Multiply: `idx * S` or `S * idx` (including `(int32_t)idx * S`, `(int64_t)idx * S`)
   if (!has_lower_prec_than_mul(src, s)) {
     Slice m_lhs{}, m_rhs{};
     if (split_top_binary(src, s, '*', '\0', &m_lhs, &m_rhs)) {
@@ -876,7 +1027,7 @@ static bool match_scaled_offset(
       }
       if (ok) {
         uint64_t q = factor / static_cast<uint64_t>(elem_size);
-        Slice idx_clean = unwrap_int64_casts(src, idx_raw);
+        Slice idx_clean = unwrap_index_casts(src, idx_raw);
         if (q == 1ULL) {
           *out_kind = EditKind::DEREF_EXPR_IDX;
           *out_num = 0ULL;
@@ -892,6 +1043,30 @@ static bool match_scaled_offset(
   }
 
   return false;
+}
+
+// Extract base variable identifier from `raw`, optionally allowing `&arr` for typed arrays.
+static int32_t match_base_var(
+    const char* src,
+    Slice raw,
+    const VarEntry* vars,
+    uint32_t var_count,
+    uint32_t* out_var_pos,
+    bool* out_is_addr_of) {
+  Slice s = unwrap_int64_casts(src, raw);
+  bool is_addr_of = false;
+  if (s.len > 1u && src[s.off] == '&') {
+    is_addr_of = true;
+    s = trim_slice(src, s.off + 1u, s.off + s.len);
+  }
+  if (!is_simple_ident(src, s)) return -1;
+  int32_t vidx = find_var(src, vars, var_count, s);
+  if (vidx < 0) return -1;
+  // `&var` is ONLY equivalent to base pointer when `var` is a typed array `T arr[N]`.
+  if (is_addr_of && !vars[vidx].is_typed_array) return -1;
+  if (out_var_pos) *out_var_pos = s.off;
+  if (out_is_addr_of) *out_is_addr_of = is_addr_of;
+  return vidx;
 }
 
 // Try to parse a `*(T *)operand` starting at `star_pos`.
@@ -918,13 +1093,13 @@ static bool try_parse_deref_at(
   while (op_start < end_pos && is_ws(src[op_start])) ++op_start;
   if (op_start >= end_pos) return false;
 
-  // Skip leading `(uintptr_t)` / `(uint64)` casts directly before the operand
+  // Skip leading `(uintptr_t)` / `(uint64)` / `(uint8_t *)` casts directly before the operand
   for (;;) {
     if (op_start >= end_pos || src[op_start] != '(') break;
     uint32_t c = match_delim(src, end_pos, op_start, '(', ')');
     if (c >= end_pos) break;
     Slice cty = trim_slice(src, op_start + 1u, c);
-    if (!is_cast_int64_prefix(src, cty)) break;
+    if (!is_cast_int64_prefix(src, cty) && !is_byte_ptr_cast(src, cty)) break;
     uint32_t next = c + 1u;
     while (next < end_pos && is_ws(src[next])) ++next;
     if (next >= end_pos) break;
@@ -936,10 +1111,22 @@ static bool try_parse_deref_at(
   if (src[op_start] == '(') {
     uint32_t c = match_delim(src, end_pos, op_start, '(', ')');
     if (c >= end_pos) return false;
-    // Reject postfix ops directly attached to the parenthesized operand
     if (c + 1u < end_pos && (src[c + 1u] == '[' || src[c + 1u] == '(' || src[c + 1u] == '.')) return false;
     op_end = c + 1u;
     parenthesized = true;
+  } else if (src[op_start] == '&') {
+    uint32_t p = op_start + 1u;
+    while (p < end_pos && is_space(src[p])) ++p;
+    if (p >= end_pos || !is_alpha(src[p])) return false;
+    op_end = p + 1u;
+    while (op_end < end_pos && is_ident_char(src[op_end])) ++op_end;
+    uint32_t after = op_end;
+    while (after < end_pos && is_space(src[after])) ++after;
+    if (after < end_pos &&
+        (src[after] == '[' || src[after] == '(' || src[after] == '.' ||
+         (src[after] == '-' && after + 1u < end_pos && src[after + 1u] == '>'))) {
+      return false;
+    }
   } else if (is_alpha(src[op_start])) {
     op_end = op_start + 1u;
     while (op_end < end_pos && is_ident_char(src[op_end])) ++op_end;
@@ -959,51 +1146,47 @@ static bool try_parse_deref_at(
   Slice operand = unwrap_int64_casts(src, {op_start, op_end - op_start});
   if (operand.len == 0u) return false;
 
-  // Case A: Direct variable `p` (zero offset)
-  if (is_simple_ident(src, operand)) {
-    int32_t vidx = find_var(src, vars, var_count, operand);
-    if (vidx < 0) return false;
-    out->span_start = star_pos;
-    out->span_end = op_end;
-    out->var_pos = operand.off;
-    out->var_idx = static_cast<uint16_t>(vidx);
-    out->elem = elem;
-    out->kind = EditKind::DEREF_ZERO;
-    out->num_val = 0ULL;
-    out->expr = {0u, 0u};
-    return true;
+  // Case A: Direct variable `p` or `&arr` (zero offset)
+  {
+    uint32_t vpos = 0u;
+    bool is_addr_of = false;
+    int32_t vidx = match_base_var(src, operand, vars, var_count, &vpos, &is_addr_of);
+    if (vidx >= 0) {
+      out->span_start = star_pos;
+      out->span_end = op_end;
+      out->var_pos = vpos;
+      out->var_idx = static_cast<uint16_t>(vidx);
+      out->elem = elem;
+      out->kind = (vars[vidx].is_typed_array && is_addr_of) ? EditKind::DEREF_CONST_IDX : EditKind::DEREF_ZERO;
+      out->num_val = 0ULL;
+      out->expr = {0u, 0u};
+      return true;
+    }
   }
 
-  // Case B: Additive expression `p + off` or `off + p` (must be parenthesized in C)
+  // Case B: Additive expression `p + off`, `off + p`, `&arr + off`, `(uintptr_t)&arr + off`
   if (!parenthesized) return false;
   Slice add_lhs{}, add_rhs{};
   if (!split_top_binary(src, operand, '+', '\0', &add_lhs, &add_rhs)) return false;
 
-  Slice base_lhs = unwrap_int64_casts(src, add_lhs);
-  Slice base_rhs = unwrap_int64_casts(src, add_rhs);
-  int32_t vidx = -1;
   uint32_t vpos = 0u;
+  bool is_addr_of = false;
   Slice off_expr{};
-  if (is_simple_ident(src, base_lhs)) {
-    vidx = find_var(src, vars, var_count, base_lhs);
-    if (vidx >= 0) {
-      vpos = base_lhs.off;
-      off_expr = add_rhs;
-    }
-  }
-  if (vidx < 0 && is_simple_ident(src, base_rhs)) {
-    vidx = find_var(src, vars, var_count, base_rhs);
-    if (vidx >= 0) {
-      vpos = base_rhs.off;
-      off_expr = add_lhs;
-    }
+  int32_t vidx = match_base_var(src, add_lhs, vars, var_count, &vpos, &is_addr_of);
+  if (vidx >= 0) {
+    off_expr = add_rhs;
+  } else {
+    vidx = match_base_var(src, add_rhs, vars, var_count, &vpos, &is_addr_of);
+    if (vidx >= 0) off_expr = add_lhs;
   }
   if (vidx < 0) return false;
 
   EditKind kind = EditKind::DEREF_ZERO;
   uint64_t num_val = 0ULL;
   Slice idx_expr{0u, 0u};
-  if (!match_scaled_offset(src, off_expr, elem.size, &kind, &num_val, &idx_expr)) return false;
+  if (!match_scaled_offset(src, off_expr, elem.size, vars[vidx].is_typed_array && is_addr_of, &kind, &num_val, &idx_expr)) {
+    return false;
+  }
 
   out->span_start = star_pos;
   out->span_end = op_end;
@@ -1019,14 +1202,11 @@ static bool try_parse_deref_at(
 // Check if an identifier occurrence at `[id_start, id_end)` is a standalone null check
 // (`p == 0`, `p != 0`, `0 == p`, `0 != p`, `!p`, `p == NULL`, `p != NULL`, `if (p)`, `while (p)`).
 static bool is_null_check_occurrence(const char* src, uint32_t body_start, uint32_t body_end, uint32_t id_start, uint32_t id_end) {
-  // Look immediately after identifier
   uint32_t a = id_end;
   while (a < body_end && is_space(src[a])) ++a;
-  // Look immediately before identifier
   uint32_t b = id_start;
   while (b > body_start && is_space(src[b - 1u])) --b;
 
-  // `p == 0` / `p != 0` / `p == NULL` / `p != NULL`
   if (a + 1u < body_end && (src[a] == '=' || src[a] == '!') && src[a + 1u] == '=') {
     uint32_t r = a + 2u;
     while (r < body_end && is_space(src[r])) ++r;
@@ -1035,7 +1215,6 @@ static bool is_null_check_occurrence(const char* src, uint32_t body_start, uint3
     Slice rhs = {r, r_end - r};
     uint64_t lit = 0ULL;
     if (slice_eq_cstr(src, rhs, "NULL") || (parse_u64_lit(src, rhs, &lit) && lit == 0ULL)) {
-      // Ensure left side is delimiter, not arithmetic
       if (b == body_start || src[b - 1u] == '(' || src[b - 1u] == ',' || src[b - 1u] == '&' ||
           src[b - 1u] == '|' || src[b - 1u] == '?' || src[b - 1u] == ':' || src[b - 1u] == '!' ||
           src[b - 1u] == '=' || src[b - 1u] == '\n') {
@@ -1044,7 +1223,6 @@ static bool is_null_check_occurrence(const char* src, uint32_t body_start, uint3
     }
   }
 
-  // `0 == p` / `0 != p` / `NULL == p` / `NULL != p`
   if (b >= body_start + 2u && src[b - 1u] == '=' && (src[b - 2u] == '=' || src[b - 2u] == '!')) {
     uint32_t l_end = b - 2u;
     while (l_end > body_start && is_space(src[l_end - 1u])) --l_end;
@@ -1060,14 +1238,12 @@ static bool is_null_check_occurrence(const char* src, uint32_t body_start, uint3
     }
   }
 
-  // `!p`
   if (b > body_start && src[b - 1u] == '!' &&
       (a >= body_end || src[a] == ')' || src[a] == ',' || src[a] == '&' || src[a] == '|' ||
        src[a] == '?' || src[a] == ':')) {
     return true;
   }
 
-  // `if (p)` / `while (p)`
   if (b > body_start && src[b - 1u] == '(' && a < body_end && src[a] == ')') {
     uint32_t kw_end = b - 1u;
     while (kw_end > body_start && is_space(src[kw_end - 1u])) --kw_end;
@@ -1082,8 +1258,99 @@ static bool is_null_check_occurrence(const char* src, uint32_t body_start, uint3
   return false;
 }
 
+// Check if an identifier occurrence at `[id_start, id_end)` is the argument to `free(...)`,
+// e.g. `free(v)`, `free((void *)v)`, `free((void *)(uintptr_t)v)`.
+static bool is_free_arg_occurrence(const char* src, uint32_t body_start, uint32_t body_end, uint32_t id_start, uint32_t id_end) {
+  uint32_t a = id_end;
+  while (a < body_end && is_space(src[a])) ++a;
+  if (a >= body_end || src[a] != ')') return false;
+
+  uint32_t b = id_start;
+  // Walk backward across optional `(void *)` / `(uintptr_t)` / `(uint64)` cast prefixes
+  for (;;) {
+    while (b > body_start && is_space(src[b - 1u])) --b;
+    if (b > body_start && src[b - 1u] == ')') {
+      uint32_t close = b - 1u;
+      uint32_t depth = 1u;
+      uint32_t open = close;
+      while (open > body_start && depth > 0u) {
+        --open;
+        if (src[open] == ')') ++depth;
+        else if (src[open] == '(') --depth;
+      }
+      if (depth != 0u) return false;
+      Slice cast_ty = trim_slice(src, open + 1u, close);
+      if (is_void_ptr_cast(src, cast_ty) || is_cast_int64_prefix(src, cast_ty)) {
+        b = open;
+        continue;
+      }
+      return false;
+    }
+    break;
+  }
+
+  if (b <= body_start || src[b - 1u] != '(') return false;
+  uint32_t fn_end = b - 1u;
+  while (fn_end > body_start && is_space(src[fn_end - 1u])) --fn_end;
+  uint32_t fn_start = fn_end;
+  while (fn_start > body_start && is_ident_char(src[fn_start - 1u])) --fn_start;
+  Slice fn = {fn_start, fn_end - fn_start};
+  return slice_eq_cstr(src, fn, "free");
+}
+
+// Check if an identifier occurrence at `[id_start, id_end)` is the LHS of an allocator
+// assignment `v = (uint64)(uintptr_t)malloc(...);` / `v = calloc(...);` / `v = realloc(...);`
+// or `v = 0;` / `v = NULL;`.
+static bool is_alloc_or_null_assign_lhs(
+    const char* src,
+    uint32_t body_start,
+    uint32_t body_end,
+    uint32_t id_start,
+    uint32_t id_end,
+    Slice* out_rhs,
+    Slice* out_call) {
+  // Must be at start of statement (only whitespace since line start / '{' / ';')
+  uint32_t b = id_start;
+  while (b > body_start && is_space(src[b - 1u])) --b;
+  if (b > body_start && src[b - 1u] != '\n' && src[b - 1u] != '{' && src[b - 1u] != ';') {
+    return false;
+  }
+
+  uint32_t a = id_end;
+  while (a < body_end && is_space(src[a])) ++a;
+  if (a >= body_end || src[a] != '=') return false;
+  if (a + 1u < body_end && src[a + 1u] == '=') return false;
+
+  // Find statement-ending ';' on this line
+  uint32_t semi = a + 1u;
+  uint32_t depth = 0u;
+  while (semi < body_end && src[semi] != '\n') {
+    char c = src[semi];
+    if (c == '(' || c == '[' || c == '{') ++depth;
+    else if (c == ')' || c == ']' || c == '}') { if (depth > 0u) --depth; }
+    else if (depth == 0u && c == ';') break;
+    ++semi;
+  }
+  if (semi >= body_end || src[semi] != ';') return false;
+
+  Slice rhs = trim_slice(src, a + 1u, semi);
+  if (rhs.len == 0u) return false;
+  uint64_t lit = 0ULL;
+  if (slice_eq_cstr(src, rhs, "NULL") || (parse_u64_lit(src, rhs, &lit) && lit == 0ULL)) {
+    if (out_rhs) *out_rhs = {0u, 0u};
+    if (out_call) *out_call = {0u, 0u};
+    return true;
+  }
+  Slice call{};
+  if (match_alloc_call(src, rhs, &call)) {
+    if (out_rhs) *out_rhs = rhs;
+    if (out_call) *out_call = call;
+    return true;
+  }
+  return false;
+}
+
 static void sort_edits(Edit* edits, uint32_t count) {
-  // Insertion sort (small N, zero heap, stable)
   for (uint32_t i = 1u; i < count; ++i) {
     Edit key = edits[i];
     uint32_t j = i;
@@ -1151,7 +1418,6 @@ bool rewrite_typed_pointers_c(
       if (try_parse_deref_at(src, body_end, i, vars, var_count, &dm)) {
         VarEntry& v = vars[dm.var_idx];
         if (v.is_typed_ptr) {
-          // For already-typed pointers, element width and floatness must match.
           if (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float) {
             if (deref_count < kMaxEdits) derefs[deref_count++] = dm;
           }
@@ -1166,7 +1432,6 @@ bool rewrite_typed_pointers_c(
             ++v.deref_count;
             if (deref_count < kMaxEdits) derefs[deref_count++] = dm;
           } else {
-            // Mixed-width or mixed-float/int deref -> disqualify candidate
             v.disqualified = true;
           }
         }
@@ -1174,8 +1439,12 @@ bool rewrite_typed_pointers_c(
     }
   }
 
+  AllocRewrite alloc_rewrites[kMaxAllocRewrites];
+  uint32_t alloc_rewrite_count = 0u;
+
   // Pass 2b (readable_mode): Verify every occurrence of each `uint64` candidate in the body
-  // is either its own declaration, a matched uniform deref base, or a null check.
+  // is its own declaration, a matched uniform deref base, a null check, an alloc/null assignment,
+  // or a `free(...)` argument.
   if (readable_mode) {
     bool any_candidate = false;
     for (uint32_t i = 0u; i < var_count; ++i) {
@@ -1214,7 +1483,6 @@ bool rewrite_typed_pointers_c(
         uint32_t id_end = i;
         --i;
 
-        // Ignore member names `.name` or `->name`
         uint32_t prev = id_start;
         while (prev > body_start && is_space(src[prev - 1u])) --prev;
         if (prev > body_start &&
@@ -1228,13 +1496,10 @@ bool rewrite_typed_pointers_c(
         VarEntry& v = vars[vidx];
         if (!v.is_u64_candidate || v.disqualified || v.deref_count == 0u) continue;
 
-        // Allow own declaration name on declaration line
         if (!v.is_param && id_start >= v.decl_line_start && id_end <= v.decl_line_end) {
-          // Ensure it's the declared variable name itself (not self-use in init)
           if (id_start == v.name.off) continue;
         }
 
-        // Check if this occurrence is the base variable of a matched deref
         bool in_matched_deref = false;
         for (uint32_t d = 0u; d < deref_count; ++d) {
           if (derefs[d].var_idx == static_cast<uint16_t>(vidx) && derefs[d].var_pos == id_start) {
@@ -1244,10 +1509,20 @@ bool rewrite_typed_pointers_c(
         }
         if (in_matched_deref) continue;
 
-        // Check if this occurrence is a null check (`p == 0`, `p != 0`, `!p`, `if (p)`)
         if (is_null_check_occurrence(src, body_start, body_end, id_start, id_end)) continue;
 
-        // Otherwise this is an unsupported/non-pointer use -> disqualify
+        if (is_free_arg_occurrence(src, body_start, body_end, id_start, id_end)) continue;
+
+        Slice rhs_span{}, call_span{};
+        if (is_alloc_or_null_assign_lhs(src, body_start, body_end, id_start, id_end, &rhs_span, &call_span)) {
+          if (rhs_span.len > 0u && call_span.len > 0u &&
+              (rhs_span.off != call_span.off || rhs_span.len != call_span.len) &&
+              alloc_rewrite_count < kMaxAllocRewrites) {
+            alloc_rewrites[alloc_rewrite_count++] = {static_cast<uint16_t>(vidx), rhs_span, call_span};
+          }
+          continue;
+        }
+
         v.disqualified = true;
       }
 
@@ -1259,7 +1534,7 @@ bool rewrite_typed_pointers_c(
     }
   }
 
-  // Pass 3: Collect final non-overlapping edits (retypes + deref rewrites).
+  // Pass 3: Collect final non-overlapping edits (retypes + alloc cast strips + deref rewrites).
   Edit edits[kMaxEdits];
   uint32_t edit_count = 0u;
 
@@ -1271,6 +1546,29 @@ bool rewrite_typed_pointers_c(
       e.end = vars[i].name.off;
       e.kind = EditKind::RETYPE_VAR;
       e.var_idx = static_cast<uint16_t>(i);
+      edits[edit_count++] = e;
+    }
+    if (vars[i].alloc_init_span.len > 0u && vars[i].alloc_call_span.len > 0u && edit_count < kMaxEdits) {
+      Edit e{};
+      e.start = vars[i].alloc_init_span.off;
+      e.end = vars[i].alloc_init_span.off + vars[i].alloc_init_span.len;
+      e.kind = EditKind::STRIP_ALLOC_CAST;
+      e.var_idx = static_cast<uint16_t>(i);
+      e.expr = vars[i].alloc_call_span;
+      edits[edit_count++] = e;
+    }
+  }
+
+  for (uint32_t a = 0u; a < alloc_rewrite_count; ++a) {
+    const AllocRewrite& ar = alloc_rewrites[a];
+    if (!vars[ar.var_idx].promoted) continue;
+    if (edit_count < kMaxEdits) {
+      Edit e{};
+      e.start = ar.rhs_span.off;
+      e.end = ar.rhs_span.off + ar.rhs_span.len;
+      e.kind = EditKind::STRIP_ALLOC_CAST;
+      e.var_idx = ar.var_idx;
+      e.expr = ar.call_span;
       edits[edit_count++] = e;
     }
   }
@@ -1299,13 +1597,16 @@ bool rewrite_typed_pointers_c(
   uint32_t cursor = 0u;
   for (uint32_t i = 0u; i < edit_count; ++i) {
     const Edit& e = edits[i];
-    if (e.start < cursor) continue;  // skip overlapping nested edit
+    if (e.start < cursor) continue;
     out.put_bytes(src + cursor, e.start - cursor);
     const VarEntry& v = vars[e.var_idx];
     switch (e.kind) {
       case EditKind::RETYPE_VAR:
         out.put_bytes(src + v.inferred_type.off, v.inferred_type.len);
         out.put_cstr(" *");
+        break;
+      case EditKind::STRIP_ALLOC_CAST:
+        out.put_bytes(src + e.expr.off, e.expr.len);
         break;
       case EditKind::DEREF_ZERO:
         out.put_ch('*');
