@@ -1575,11 +1575,54 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
       // 14. Move wide immediate (MOVZ / MOVN / MOVK)
       if ((w & 0x1F800000u) == 0x12800000u) {
         const bool sf = ((w >> 31) & 1u) != 0u;
+        const uint32_t opc = (w >> 29) & 3u;
         const uint32_t rd = w & 31u;
         kill_def(rd);
         if (rd < kArm64GprCount) {
-          if (sf ? mark_64bit(rd, false) : mark_32bit_neutral(rd)) {
+          if (opc == 0u) {
+            // MOVN: bitwise NOT of imm16 -> negative constant (-1 / 0xFFFFFFFF)
+            if (mark_signed_hint(rd, sf)) changed = true;
+          } else if (sf ? mark_64bit(rd, false) : mark_32bit_neutral(rd)) {
             changed = true;
+          }
+        }
+        continue;
+      }
+
+      // 15. FP <-> GPR conversions & moves: FCVTZS / FCVTZU / FMOV (to GPR)
+      if ((w & 0x5F200000u) == 0x1E200000u && ((w >> 10) & 0x3Fu) == 0u) {
+        const bool sf = ((w >> 31) & 1u) != 0u;
+        const uint32_t rmode = (w >> 19) & 3u;
+        const uint32_t opcode = (w >> 16) & 7u;
+        const uint32_t rd = w & 31u;
+        // rmode==3 && opcode in {0: FCVTZS, 1: FCVTZU} or rmode==0 && opcode in {4: FCVTZS, 5: FCVTZU, 6: FMOV}
+        if ((rmode == 3u && (opcode == 0u || opcode == 1u)) ||
+            (rmode == 0u && (opcode == 4u || opcode == 5u || opcode == 6u))) {
+          kill_def(rd);
+          if (rd < kArm64GprCount) {
+            if (opcode == 0u || opcode == 4u) {
+              if (mark_signed_hint(rd, sf)) changed = true;
+            } else if (opcode == 1u || opcode == 5u) {
+              if (mark_unsigned_hint(rd, sf)) changed = true;
+            } else {
+              if (sf ? mark_64bit(rd, false) : mark_32bit_neutral(rd)) changed = true;
+            }
+          }
+        }
+        continue;
+      }
+
+      // 16. NEON SMOV / UMOV to GPR
+      if ((w & 0xBFE0BC00u) == 0x0E002C00u || (w & 0xBFE0BC00u) == 0x0E003C00u) {
+        const bool is_64 = ((w >> 30) & 1u) != 0u;
+        const bool is_signed = ((w & 0xBFE0BC00u) == 0x0E002C00u);
+        const uint32_t rd = w & 31u;
+        kill_def(rd);
+        if (rd < kArm64GprCount) {
+          if (is_signed) {
+            if (mark_signed_hint(rd, is_64)) changed = true;
+          } else {
+            if (mark_unsigned_hint(rd, is_64)) changed = true;
           }
         }
         continue;
@@ -1625,6 +1668,7 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
     out->int_param_count = int_param_count_;
     out->iterations = iter;
     out->converged = converged;
+    out->ret_type = regs_[0];
     for (uint32_t i = 0; i < kArm64GprCount; ++i) out->regs[i] = regs_[i];
     for (uint32_t i = 0; i < kArm64IntParamMax; ++i) {
       out->params[i] = params_[i];
