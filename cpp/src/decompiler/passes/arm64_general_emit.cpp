@@ -49,8 +49,8 @@ static constexpr uint32_t kMaxGeneralWords = 8192u;
 static constexpr uint32_t kMaxNormNameLen = 512u;
 static constexpr uint32_t kMaxGlobals = 2048u;
 static constexpr uint32_t kMaxCallees = 2048u;
-static constexpr uint32_t kMaxTextCap = 262144u;
-static constexpr uint32_t kMaxLineMapCap = 16384u;
+static constexpr uint32_t kMaxTextCap = 131072u;
+static constexpr uint32_t kMaxLineMapCap = 8192u;
 static constexpr uint32_t kMaxJumpTables = 32u;
 static constexpr uint32_t kMaxJumpTableCases = 256u;
 static constexpr uint32_t kMaxSpSlots = 192u;
@@ -2034,7 +2034,7 @@ static void process_insn(
       } else if (ctx.returns_double) {
         tb->put_str("    return d0;\n");
       } else if (ctx.returns_int32) {
-        tb->put_str("    return (int32_t)x0;\n");
+        tb->put_str("    return x0;\n");
       } else if (ctx.returns_value) {
         tb->put_str("    return x0;\n");
       } else {

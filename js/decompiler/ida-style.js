@@ -5016,12 +5016,11 @@ function inlineRoStringGlobalDefines(lines) {
         new RegExp(`\\(\\s*(?:const\\s+)?(?:char|void)\\s*\\*\\s*\\)\\s*&\\s*${name}\\b`, 'g'),
         () => lit,
       );
-      if (s.includes(name)) {
-        // Also inline `(uintptr_t)&global_XXXX` inside calls to __HEX_ANY_ARGS / POSIX string functions
-        s = s.replace(
-          new RegExp(`(\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\([^;]*?)\\(uintptr_t\\)\\s*&\\s*${name}\\b`, 'g'),
-          (full, pre, fnName) => (anyArgsFns.has(fnName) ? `${pre}${lit}` : full),
-        );
+      if (s.includes('(uintptr_t)') && s.includes(name)) {
+        const cm = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(s);
+        if (cm && anyArgsFns.has(cm[1])) {
+          s = s.replace(new RegExp(`\\(uintptr_t\\)\\s*&\\s*${name}\\b`, 'g'), () => lit);
+        }
       }
     }
     if (s === t) return line;
@@ -5292,16 +5291,57 @@ function cleanupReexecutableCasts(lines) {
       });
       s = s.replace(/\*\(\s*([^()]+\*)\s*\)\s*\(uintptr_t\)\s*(sp|stack_ptr)\b/g, '*($1)$2');
     }
-    // Fold shift-to-multiply idioms: `(x + (x << 2)) << 1` -> `10 * x`, `x + (x << 1)` -> `3 * x`, `x + (x << 2)` -> `5 * x`
+    // Fold shift-to-multiply idioms only at safe expression boundaries (avoiding precedence hazards like `a * x + (x << 1)`)
     if (s.includes('<<')) {
-      s = s.replace(/\(([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\1\s*<<\s*2\)\)\s*<<\s*1\b/g, '10 * $1');
-      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\1\s*<<\s*1\)/g, '3 * $1');
-      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\1\s*<<\s*2\)/g, '5 * $1');
-      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\(uint32\)\1\s*<<\s*1\)/g, '3 * $1');
-      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\(uint32\)\1\s*<<\s*2\)/g, '5 * $1');
+      s = s.replace(/([=(,:?]\s*|return\s+)\(([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\s*<<\s*2\)\)\s*<<\s*1(?=\s*[;),:?])/g, '$110 * $2');
+      s = s.replace(/([=(,:?]\s*|return\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\((?:\(uint32\))?\s*<<\s*1\)(?=\s*[;),:?+])/g, '$13 * $2');
+      s = s.replace(/([=(,:?]\s*|return\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\((?:\(uint32\))?\s*<<\s*2\)(?=\s*[;),:?+])/g, '$15 * $2');
     }
     return s === t ? line : setText(line, s);
   });
+  // Retype uint64 locals that exclusively hold FILE * (from fopen/fdopen/tmpfile) or void * (from malloc/calloc/realloc)
+  {
+    const joined = out.map(getText).join('\n');
+    const uint64DeclRe = /^(\s*)uint64\s+([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*0(?:ULL)?)?;(\s*\/\/.*)?$/;
+    const retypeMap = new Map(); // varName -> 'FILE *' | 'void *'
+    for (let i = 0; i < out.length; i += 1) {
+      const m = uint64DeclRe.exec(getText(out[i]));
+      if (!m) continue;
+      const v = m[2];
+      // Check if assigned from fopen/fdopen/tmpfile and never used with pointer arithmetic or deref
+      const hasFopen = new RegExp(`\\b${v}\\s*=\\s*(?:\\(uint64\\)\\s*)?(?:fopen|fdopen|tmpfile)\\s*\\(`).test(joined);
+      const hasFileCast = new RegExp(`\\(FILE\\s*\\*\\)\\s*${v}\\b`).test(joined);
+      const badArith = new RegExp(`\\b${v}\\s*(?:[+\\-*/%&|^]|\\*\\s*\\)|\\+=|-=)|\\*\\([^)]+\\*\\)\\s*${v}\\b`).test(joined);
+      if (hasFopen && hasFileCast && !badArith) {
+        // Ensure every assignment to v is fopen/fdopen/tmpfile or 0
+        let allSafe = true;
+        for (const l of out) {
+          const lt = getText(l);
+          const am = new RegExp(`^\\s*${v}\\s*=(?!=)\\s*(.+);`).exec(lt);
+          if (am && !/^(?:\(uint64\)\s*)?(?:fopen|fdopen|tmpfile)\s*\(|^0(?:ULL)?$/.test(am[1].trim())) {
+            allSafe = false; break;
+          }
+        }
+        if (allSafe) {
+          retypeMap.set(v, 'FILE *');
+          out[i] = setText(out[i], `${m[1]}FILE *${v}${m[3] || ''};${m[4] || ''}`);
+        }
+      }
+    }
+    if (retypeMap.size > 0) {
+      for (let i = 0; i < out.length; i += 1) {
+        let s = getText(out[i]);
+        const orig = s;
+        for (const [v, ty] of retypeMap) {
+          if (ty === 'FILE *') {
+            s = s.replace(new RegExp(`(\\b${v}\\s*=\\s*)\\(uint64\\)\\s*((?:fopen|fdopen|tmpfile)\\s*\\()`, 'g'), '$1$2');
+            s = s.replace(new RegExp(`\\(FILE\\s*\\*\\)\\s*${v}\\b`, 'g'), v);
+          }
+        }
+        if (s !== orig) out[i] = setText(out[i], s);
+      }
+    }
+  }
   // Prune dead `reg = (uintptr_t)&global_XXXX;` / `reg = (uint64)&global_XXXX;` left after string literal inlining
   const deadGlobRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\((?:uintptr_t|uint64)\)&global_[0-9A-Fa-f]+;(?:\s*\/\/.*)?$/;
   for (let i = 0; i < out.length; i += 1) {

@@ -1128,6 +1128,8 @@ function parseElf64SectionsAndSyms(fileBytes) {
   const secs = [];
   const syms = new Map();
   const globalFuncSyms = new Map();
+  const localFuncSyms = new Map();
+  const dataSyms = new Map();
   if (shoff > 0 && shentsize >= 64 && shoff + shnum * shentsize <= fileBytes.length) {
     let strOff = 0, strSize = 0;
     if (shstrndx < shnum) {
@@ -1177,16 +1179,29 @@ function parseElf64SectionsAndSyms(fileBytes) {
           if (stType === 2 && stValue > 0n && stSize >= 4) {
             syms.set(stValue, stSize);
           }
-          if (stType === 2 && stShndx !== 0 && stValue > 0n && (stBind === 1 || stBind === 2) && symStrSize > 0) {
+          if ((stType === 2 || stType === 1) && stShndx !== 0 && stValue > 0n && symStrSize > 0) {
             const rawSymName = readStr(symStrOff, symStrSize, stName);
             const cleanSymName = rawSymName.split('@')[0];
             if (
               /^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanSymName)
               && !/^sub_[0-9A-Fa-f]+$/.test(cleanSymName)
+              && !/^global_[0-9A-Fa-f]+$/.test(cleanSymName)
+              && !cleanSymName.startsWith('__')
+              && !cleanSymName.startsWith('_GLOBAL_')
               && !C_RESERVED_IDENTIFIERS.has(cleanSymName)
             ) {
-              if (stBind === 1 || !globalFuncSyms.has(stValue)) {
-                globalFuncSyms.set(stValue, cleanSymName);
+              if (stType === 2) {
+                if (stBind === 1 || stBind === 2) {
+                  if (stBind === 1 || !globalFuncSyms.has(stValue)) {
+                    globalFuncSyms.set(stValue, cleanSymName);
+                  }
+                } else if (stBind === 0 && !localFuncSyms.has(stValue)) {
+                  localFuncSyms.set(stValue, cleanSymName);
+                }
+              } else if (stType === 1) {
+                if (stBind === 1 || !dataSyms.has(stValue)) {
+                  dataSyms.set(stValue, cleanSymName);
+                }
               }
             }
           }
@@ -1245,7 +1260,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
       }
     }
   }
-  const info = { secs, syms, globalFuncSyms, relativeRelocs, symbolRelocs };
+  const info = { secs, syms, globalFuncSyms, localFuncSyms, dataSyms, relativeRelocs, symbolRelocs };
   ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
@@ -3195,6 +3210,9 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         if (!isSelfCall && !rawSym && elfInfoShared?.globalFuncSyms?.has(callAddr)) {
           rawSym = elfInfoShared.globalFuncSyms.get(callAddr);
         }
+        if (!isSelfCall && !rawSym && elfInfoShared?.localFuncSyms?.has(callAddr)) {
+          rawSym = elfInfoShared.localFuncSyms.get(callAddr);
+        }
         const cName = isSelfCall
           ? outerName
           : (rawSym ? sanitizeCallSymbolName(rawSym, hex, usedNames) : null);
@@ -4010,6 +4028,25 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     finalText = applyFunctionPrototypeToC(finalText, functionPrototype);
   }
   const rawLinesArr = text.split('\n');
+  if (elfInfoShared?.dataSyms?.size > 0 && finalText.includes('global_')) {
+    const globMatches = [...new Set([...finalText.matchAll(/\bglobal_([0-9A-Fa-f]+)\b/g)].map((m) => m[1]))];
+    const usedSyms = new Set();
+    for (const hex of globMatches) {
+      let addr;
+      try { addr = BigInt(`0x${hex}`); } catch { continue; }
+      const symName = elfInfoShared.dataSyms.get(addr);
+      if (!symName || usedSyms.has(symName)) continue;
+      // Skip string literal #defines (already inlined) and extern symbols
+      if (new RegExp(`^#define\\s+global_${hex}\\s+\\("`, 'm').test(finalText)) continue;
+      // Only rename globals that have a self-contained static or #define declaration in this unit
+      const hasLocalDecl = new RegExp(`^(?:static\\s+[^;]*\\bglobal_${hex}\\b|#define\\s+global_${hex}\\s+\\([^\n]*__hex_global_)`, 'm').test(finalText);
+      if (!hasLocalDecl) continue;
+      // Avoid collision with any existing identifier in finalText
+      if (new RegExp(`\\b${symName}\\b`).test(finalText)) continue;
+      usedSyms.add(symName);
+      finalText = finalText.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), symName);
+    }
+  }
   const finalLinesArr = finalText.split('\n');
   const rawSigLine = findLastOuterFnSig(rawLinesArr)?.sigIdx ?? -1;
   const finalSigLine = findLastOuterFnSig(finalLinesArr)?.sigIdx ?? -1;
