@@ -2003,8 +2003,20 @@ function retypePointers(sigRec, recs, declRecs, sig, reexecutable = false) {
     if (reexecutable && decl == null) {
       // In reexecutable mode, only retype a uint64 parameter if it is unconditionally dereferenced
       // (no null-check guard and no return of X), so differential integer-signature tests stay intact.
-      const hasZeroCmp = recs.some((r) => r !== decl && cmpZeroIdx.test(r.code));
-      const isReturned = recs.some((r) => r !== decl && returnVarRe.test(r.code));
+      let hasZeroCmp = false;
+      let isReturned = false;
+      for (let ri = 0; ri < xRecs.length; ri++) {
+        const r = xRecs[ri];
+        if (r === decl) continue;
+        if (r.code === returnVarStr) { isReturned = true; break; }
+        if (r.code.includes('0') && (r.code.includes('==') || r.code.includes('!='))) {
+          RETYPE_CMP_ZERO_RE.lastIndex = 0;
+          for (const m of r.code.matchAll(RETYPE_CMP_ZERO_RE)) {
+            if (m[2] === X) { hasZeroCmp = true; break; }
+          }
+          if (hasZeroCmp) break;
+        }
+      }
       if (hasZeroCmp || isReturned) continue;
     }
     let P = null;

@@ -3779,9 +3779,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       );
       const defRe = new RegExp(`(?:^|\\n)\\n?#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm');
       const withoutDef = out.replace(defRe, '');
+      const hasBinaryDataRead = new RegExp(`(?:\\*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|int|short|float|double)\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:\\(uintptr_t\\)\\s*)?)?&global_${hex}\\b|(?:\\(uintptr_t\\)\\s*)?&global_${hex}\\s*[+-])`).test(withoutDef);
       if (!new RegExp(`\\bglobal_${hex}\\b`).test(withoutDef)) {
         out = withoutDef;
-      } else {
+      } else if (!hasBinaryDataRead) {
         out = out.replace(
           defRe,
           (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,

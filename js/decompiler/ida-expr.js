@@ -2160,7 +2160,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
   };
   // Strip `(unsigned __int64)p` for non-call pointers in direct 64-bit unsigned sink positions
   const stripSinkPtrU64 = (n) => {
-    if (!n) return n;
+    if (!n || reexecutable) return n;
     if (n.k === 'cast') {
       const ct = parseType(n.type);
       if (isInt(ct) && ct.w === 64 && !ct.s && typeOf(n.e, env).k === 'ptr' && n.e.k !== 'call') return n.e;
