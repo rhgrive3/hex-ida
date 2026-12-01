@@ -604,6 +604,22 @@ int32_t hex_region_promote_stack_webs(
     if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
   }
 
+  // When zero raw ArrayBuffers remain (every web is Scalar, ByrefScalar, TypedArray, or StructLocal),
+  // tag all webs with HEX_STACK_WEB_FLAG_FRAME_ELIMINATED so the emitter drops `local_buf[4096]`
+  // and `stack_ptr` / `x29` boilerplate completely.
+  uint32_t raw_array_buf_count = 0u;
+  for (uint32_t w = 0u; w < emitted_webs; ++w) {
+    if (classify_stack_web_emit_kind(out_webs[w].flags, out_webs[w].width_bytes) ==
+        StackSlotEmitKind::ArrayBuffer) {
+      raw_array_buf_count++;
+    }
+  }
+  if (raw_array_buf_count == 0u) {
+    for (uint32_t w = 0u; w < emitted_webs; ++w) {
+      out_webs[w].flags |= HEX_STACK_WEB_FLAG_FRAME_ELIMINATED;
+    }
+  }
+
   *out_web_count = emitted_webs;
   if (out_decls_len != nullptr) *out_decls_len = decl_pos;
   if (out_byref_scalar_count != nullptr) *out_byref_scalar_count = byref_count;
@@ -726,6 +742,23 @@ int32_t hex_region_promote_fp_alias_webs(
       out_webs, out_webs_cap, out_web_count, out_access_web_map,
       out_decls_buf, out_decls_cap, out_decls_len,
       out_byref_scalar_count, out_array_buffer_count);
+}
+
+// Returns 1 if the promoted web set requires zero raw `local_buf[4096]` (every web is
+// Scalar, ByrefScalar, TypedArray, or StructLocal and no DYNAMIC_SP access exists), else 0.
+HEX_WASM_EXPORT("hex_region_can_eliminate_frame_buf")
+uint32_t hex_region_can_eliminate_frame_buf(
+    const HexStackWebEntry* webs,
+    uint32_t web_count) {
+  if (webs == nullptr || web_count == 0u) return 0u;
+  for (uint32_t w = 0u; w < web_count; ++w) {
+    if (hex::decompiler::passes::frame_util::classify_stack_web_emit_kind(
+            webs[w].flags, webs[w].width_bytes) ==
+        hex::decompiler::passes::frame_util::StackSlotEmitKind::ArrayBuffer) {
+      return 0u;
+    }
+  }
+  return 1u;
 }
 
 }  // extern "C"
