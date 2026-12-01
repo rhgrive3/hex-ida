@@ -31,5 +31,6 @@ export {
 } from './function.js';
 export {
   lowerMachineEffectBundleToSemanticIr,
+  lowerMachineEffectBundleToSemanticIrFragment,
   lowerMachineEffectsToSemanticIr,
 } from './from-machine-effects.js';

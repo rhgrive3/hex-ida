@@ -14,6 +14,7 @@ import {
 } from './semantic-ir-v2-to-v1-memory.js';
 import { isCanonicalMemorySsaProducerArtifact } from '../memoryssa/build.js';
 import { isCanonicalSemanticSsaProducerArtifact } from '../ssa/build.js';
+import { deepFreeze } from '../../core/identity/index.js';
 import { createProjectionIrObserver, PROJECTION_LIMITS } from '../../core/identity/live-data.js';
 import { observedRangeAnnotationsMatch } from './legacy-value-ranges.js';
 
@@ -24,6 +25,15 @@ const expectedConstantTransitions = new WeakMap();
 const stateTransitions = new WeakMap();
 const expectedStateTransitions = new WeakMap();
 const expectedStateNormalizations = new WeakMap();
+const projectionIrObservers = new WeakMap();
+function projectionIrObserverFor(projected) {
+  let observer = projectionIrObservers.get(projected);
+  if (!observer) {
+    observer = createProjectionIrObserver();
+    projectionIrObservers.set(projected, observer);
+  }
+  return observer;
+}
 
 // Reuse only the composed write-list identity, never a match result. Internal
 // transition/range histories publish frozen arrays, so their contents cannot
@@ -148,7 +158,7 @@ export function observeProjectedOperationData(projected, transitions) {
   // also retain their normalization guards. Exact references, not equal IDs,
   // bind these descriptions; shallow freezes remain live observations.
   // Unrelated projection members are not additional observation roots.
-  const captured = createProjectionIrObserver().captureCertifiedDataGraph([projected.compat,
+  const captured = projectionIrObserverFor(projected).captureCertifiedDataGraph([projected.compat,
     ...transitions.flatMap(({ source, store, input, beforeInputs, memory, object, emptyUses }) => [source, store, input, ...beforeInputs, memory, object, emptyUses])]);
   const matches = (writes = null) => {
     if (writes != null && (!Array.isArray(writes) || writes.length > PROJECTION_LIMITS.nodes)) return false;
@@ -1075,6 +1085,14 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   // `values` table and is read through the canonical `defUseFor(ir)` accessor.
   // Attaching a closure here made the projection an unserializable carrier of
   // runtime state (structuredClone threw DataCloneError).
+  // Freeze read-only compat provenance/id lookup maps before observation so
+  // repeated producer-local captures certify them once instead of rescanning.
+  // Keep projected.compat and derivedComparisonCarriers mutable for callers.
+  deepFreeze(projected.compat.semanticNodeToLegacyInstructionIds);
+  deepFreeze(projected.compat.semanticValueToLegacyValueId);
+  deepFreeze(projected.compat.ssaValueToLegacyValueId);
+  deepFreeze(projected.compat.origins);
+  if (projected.compat.memoryDefinitionById) deepFreeze(projected.compat.memoryDefinitionById);
   sealMemoryOperandTransitions(projected, memoryTransitions);
   sealStateTransitions(projected, stateObserver);
   sealConstantTransitions(projected, constantObserver);

@@ -497,3 +497,40 @@ test('structureLoops prunes unsigned CMP+B.HI range-guarded switch cases and mov
   assert.doesNotMatch(text, /case 4:|case 5:/, 'cases above unsigned range bound 3 must be pruned');
   assert.match(text, /case 1:/);
 });
+
+test('structureLoops passLoopGotoToBreakContinue handles Allman inner switch/while without ReferenceError or mis-rewrite', () => {
+  const input = [
+    'L_head:',
+    '    while (v1 > 0) {',
+    '        switch (v2)',
+    '        {',
+    '        case 1:',
+    '            goto L_exit;',
+    '        case 2:',
+    '            goto L_head;',
+    '        default:',
+    '            break;',
+    '        }',
+    '        while (v3 > 0)',
+    '        {',
+    '            if (v4) goto L_exit;',
+    '            if (v5) goto L_head;',
+    '            v3--;',
+    '        }',
+    '        if (v6) goto L_exit;',
+    '        v1--;',
+    '    }',
+    'L_exit:',
+    '    return v1;',
+  ];
+  const out = structureLoops(toRecs(input), { isVoid: false });
+  assert.ok(out);
+  const text = renderRecs(out);
+  // goto L_exit inside Allman switch and Allman inner while must NOT become break;
+  assert.match(text, /case 1:[\s\S]*?goto L_exit;/, 'goto L_exit inside Allman switch must stay goto');
+  assert.match(text, /if \(v4\) goto L_exit;/, 'goto L_exit inside Allman inner while must stay goto');
+  assert.match(text, /if \(v5\) goto L_head;/, 'goto L_head inside Allman inner while must stay goto');
+  // goto L_head inside Allman switch can safely become continue; and outer goto L_exit becomes break;
+  assert.match(text, /case 2:[\s\S]*?continue;/, 'goto L_head inside Allman switch becomes continue');
+  assert.match(text, /if \(v6\) break;/, 'outer loop goto L_exit becomes break');
+});

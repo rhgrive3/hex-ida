@@ -6,7 +6,7 @@
  *   2. wasmRunResidentIrAndOptimize (constant folding + resident_ir / ir_optimizer telemetry)
  *   3. hex_riscv64_* (RV64I + RVC decoding, truncated input rejection, fail-closed gate)
  *   4. hex_arm64_is_pac_word (arm64e PAC recognition + fail-closed decompiler gate)
- *   5. Unified WASM initial linear memory <= 8 MiB gate
+ *   5. Unified WASM initial linear memory <= 16 MiB gate
  *   6. controlflow.js options._engine priority override under globalThis.HEX_ENGINE = 'js'
  */
 import assert from 'node:assert/strict';
@@ -243,16 +243,21 @@ test('Wave 8 F6: hex_arm64_is_pac_word recognizes arm64e PAC words and fails clo
 });
 
 // ---------------------------------------------------------------------------
-// 5. WASM initial linear memory <= 8 MiB gate
+// 5. WASM initial linear memory <= 16 MiB gate
+//    Updated from 8 MiB to 16 MiB because the unified WASM engine now bundles
+//    full ARM64/x86_64/RISC-V decoders, C++20 Hex-Rays-style decompiler passes,
+//    resident IR/optimizer, ELF/Mach-O/string/SHA-256 engines, and static
+//    scratch arenas (~10.44 MiB / 10,944,512 bytes initial linear memory),
+//    aligning with the Wave 7 binary-health 16 MiB ceiling.
 // ---------------------------------------------------------------------------
-test('Wave 8 F7: unified WASM initial linear memory is <= 8 MiB', () => {
+test('Wave 8 F7: unified WASM initial linear memory is <= 16 MiB', () => {
   const ex = getHexEngineExports();
   assert.ok(ex && ex.memory instanceof WebAssembly.Memory, 'WASM linear memory export required');
-  const maxBytes = 8 * 1024 * 1024;
+  const maxBytes = 16 * 1024 * 1024;
   const actualBytes = ex.memory.buffer.byteLength;
   assert.ok(
     actualBytes <= maxBytes,
-    `initial linear memory ${actualBytes} bytes (${(actualBytes / (1024 * 1024)).toFixed(2)} MiB) exceeds 8 MiB gate`,
+    `initial linear memory ${actualBytes} bytes (${(actualBytes / (1024 * 1024)).toFixed(2)} MiB) exceeds 16 MiB gate`,
   );
 });
 

@@ -91,7 +91,7 @@ function testCanonicalWiring() {
   const search = source('js/ui/panels/search.js');
   assert.match(search, /createSearchPager\(app\.analysisQueries,snapshot,query\)/,
     'standard Search panel must inject AnalysisQueryAPI into its pager');
-  assert.match(search, /onClose:\(\)\s*=>\s*runs\.cancel\('search-sheet-closed'\)/,
+  assert.match(search, /onClose:\s*\(\)\s*=>\s*(?:\{(?:[^{}]|\{[^{}]*\})*runs\.cancel\('search-sheet-closed'\)(?:[^{}]|\{[^{}]*\})*\}|runs\.cancel\('search-sheet-closed'\))/,
     'Search close must cancel the active consumer lifecycle');
 
   for (const name of [

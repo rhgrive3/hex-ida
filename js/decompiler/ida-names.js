@@ -32,6 +32,8 @@
 
 import { cStringLiteral } from './string-literals.js';
 import { knownCallSignature, normalizeExternalSymbol } from './call-prototypes.js';
+import { tidyExpressions } from './ida-expr.js';
+import { polishLayout } from './ida-layout.js';
 
 const KEYWORDS = new Set([
   'if', 'else', 'while', 'for', 'do', 'return', 'goto', 'switch', 'case',
@@ -134,6 +136,7 @@ const DECL_LEAD_QUAL_RE = /^(?:\*+|const\b|volatile\b|restrict\b|\s+)+/;
 const DECL_IDENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\[|=)/;
 const DECL_FN_PTR_IDENT_RE = /^\(\s*\*+\s*(?:(?:const|volatile|restrict)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)\s*\(/;
 const V_LOCAL_RE = /^v([1-9]\d*)$/;
+const RAW_REG_LOCAL_RE = /^(?:[xw](?:[0-9]|[12][0-9]|30)|q(?:[0-9]|[12][0-9]|3[01])|sp|fp|lr|xzr|wzr)$/;
 const ARG_PARAM_RE = /^arg([0-7])$/;
 const A_PARAM_RE = /^a([1-8])$/;
 const PARAM_TAIL_IDENT_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/;
@@ -949,7 +952,91 @@ function buildIdentifierRenamePlans(recs, startIdx, sigIdx) {
  * Single-pass O(L) identifier renamer that skips string/char literals,
  * line comments, and `.` / `->` / `::` member/scope accesses.
  */
-function replaceIdentifiers(code, renameMap) {
+function collectAllIdents(code, outSet) {
+  const len = code.length;
+  let i = 0;
+  while (i < len) {
+    const c = code.charCodeAt(i);
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      const quote = c;
+      i++;
+      while (i < len) {
+        const ch = code.charCodeAt(i);
+        if (ch === 92 /* \ */) { i += 2; continue; }
+        i++;
+        if (ch === quote) break;
+      }
+      continue;
+    }
+    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) break;
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
+      const start = i;
+      i++;
+      while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
+      if (!isMemberOrScopeAccess(code, start)) {
+        outSet.add(code.slice(start, i));
+      }
+      continue;
+    }
+    i++;
+  }
+}
+
+/**
+ * Renames declared local variables that still hold raw register names
+ * (`sp`, `x0..x30`, `w0..w30`, `q0..q31`, `fp`, `lr`, `xzr`, `wzr`) into
+ * clean collision-free local names (`stack_ptr` / `local_N`) without touching
+ * `v1..vN`, parameters, globals, struct fields, strings, or comments.
+ */
+function buildRegisterLocalRenameMap(recs, startIdx, sigIdx) {
+  const declaredRegs = [];
+  const declaredRegSet = new Set();
+  for (let i = startIdx; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r || r.blank || r.removed) continue;
+    const code = r.code;
+    if (isPreludeBufferLine(code) || code.trimStart().startsWith('//')) continue;
+    const declNames = extractDeclaredLocals(code, r.kind === 'decl');
+    if (!declNames) continue;
+    for (let j = 0; j < declNames.length; j++) {
+      const name = declNames[j];
+      if (RAW_REG_LOCAL_RE.test(name) && !declaredRegSet.has(name)) {
+        declaredRegSet.add(name);
+        declaredRegs.push(name);
+      }
+    }
+  }
+  if (declaredRegs.length === 0) return null;
+
+  const usedIdents = new Set();
+  if (sigIdx >= 0) collectAllIdents(recs[sigIdx].code, usedIdents);
+  for (let i = startIdx; i < recs.length; i++) {
+    const r = recs[i];
+    if (!r || r.blank || r.removed) continue;
+    const code = r.code;
+    if (isPreludeBufferLine(code) || code.trimStart().startsWith('//')) continue;
+    collectAllIdents(code, usedIdents);
+  }
+
+  const renameMap = new Map();
+  let nextLocal = 1;
+  for (let i = 0; i < declaredRegs.length; i++) {
+    const reg = declaredRegs[i];
+    let target;
+    if (reg === 'sp') {
+      target = 'stack_ptr';
+      let k = 1;
+      while (usedIdents.has(target)) target = `stack_ptr_${k++}`;
+    } else {
+      do { target = `local_${nextLocal++}`; } while (usedIdents.has(target));
+    }
+    renameMap.set(reg, target);
+    usedIdents.add(target);
+  }
+  return renameMap.size > 0 ? renameMap : null;
+}
+
+function replaceIdentifiers(code, renameMap, firstCharCodes = null) {
   let out = '';
   let last = 0;
   const len = code.length;
@@ -977,7 +1064,7 @@ function replaceIdentifiers(code, renameMap) {
       const start = i;
       i++;
       while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
-      if (c === 118 /* v */ || c === 97 /* a */) {
+      if (!firstCharCodes || firstCharCodes.has(c)) {
         const tok = code.slice(start, i);
         const repl = renameMap.get(tok);
         if (repl !== undefined && !isMemberOrScopeAccess(code, start)) {
@@ -1041,7 +1128,18 @@ function run(recs, options) {
   // Single-pass validation + signature lookup, followed by single-pass identifier pre-scan.
   const sigIdx = validateAndFindSignatureIndex(recs);
   const bodyStartIdx = sigIdx >= 0 ? sigIdx + 1 : 0;
-  const { argPlan, bodyRenameMap } = buildIdentifierRenamePlans(recs, bodyStartIdx, sigIdx);
+  const { argPlan, bodyRenameMap: baseBodyRenameMap } = buildIdentifierRenamePlans(recs, bodyStartIdx, sigIdx);
+  const regRenameMap = buildRegisterLocalRenameMap(recs, bodyStartIdx, sigIdx);
+  let bodyRenameMap = baseBodyRenameMap;
+  if (regRenameMap) {
+    bodyRenameMap = bodyRenameMap ? new Map(bodyRenameMap) : new Map();
+    for (const [k, v] of regRenameMap) if (!bodyRenameMap.has(k)) bodyRenameMap.set(k, v);
+  }
+  let bodyRenameFirstChars = null;
+  if (bodyRenameMap && bodyRenameMap.size > 0) {
+    bodyRenameFirstChars = new Set();
+    for (const k of bodyRenameMap.keys()) bodyRenameFirstChars.add(k.charCodeAt(0));
+  }
 
   let out = null;
   const writeChanged = (idx, nextRec) => {
@@ -1079,7 +1177,7 @@ function run(recs, options) {
       } else if (bodyRenameMap && idx >= bodyStartIdx) {
         const t = code.trimStart();
         if (!t.startsWith('//') && !STORAGE_SKIP_RE.test(t)) {
-          code = replaceIdentifiers(code, bodyRenameMap);
+          code = replaceIdentifiers(code, bodyRenameMap, bodyRenameFirstChars);
         }
       }
     }
@@ -1531,5 +1629,142 @@ function run(recs, options) {
     }
   }
 
-  return out;
+  let anyChanged = out !== null;
+  if (!out && opts.reexecutable === true && recs.length > 0 && recs.length <= 1200) {
+    out = recs.slice();
+  }
+  if (!out) return null;
+  // Semantic naming for reexecutable output: give loop counters (i/j/k),
+  // accumulators (sum/acc), return values (res/ret), and secondary v2..v31 temps
+  // clean C names that do not collide with ARM64 NEON register names v0..v31.
+  if (opts.reexecutable === true && out.length > 0 && out.length <= 1200) {
+    const usedIds = new Set(KEYWORDS);
+    for (const tw of TYPE_WORDS) usedIds.add(tw);
+    for (const r of out) {
+      if (!r || r.blank || !r.code) continue;
+      for (const m of r.code.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) usedIds.add(m[1]);
+    }
+    const declaredV = [];
+    const seenV = new Set();
+    for (let idx = bodyStartIdx; idx < out.length; idx++) {
+      const r = out[idx];
+      if (!r || r.blank || !r.code) continue;
+      const localNames = extractDeclaredLocals(r.code, r.kind === 'decl');
+      if (!localNames) continue;
+      for (const name of localNames) {
+        if (/^v(?:[1-9]|[12][0-9]|3[01])$/.test(name) && !seenV.has(name)) {
+          seenV.add(name);
+          declaredV.push(name);
+        }
+      }
+    }
+    if (declaredV.length >= 3) {
+      const allCode = out.filter((r) => r && !r.blank && r.code).map((r) => r.code).join('\n');
+      const alloc = (candidates, prefix) => {
+        for (const c of candidates) {
+          if (!usedIds.has(c)) { usedIds.add(c); return c; }
+        }
+        let idx = 1;
+        while (usedIds.has(`${prefix}${idx}`)) idx++;
+        const chosen = `${prefix}${idx}`;
+        usedIds.add(chosen);
+        return chosen;
+      };
+      const semRename = new Map();
+      for (const name of declaredV) {
+        const num = Number(name.slice(1));
+        const esc = name;
+        const isLoop = new RegExp(`\\bfor\\s*\\(\\s*${esc}\\b|(?:\\+\\+|--)\\s*${esc}\\b|\\b${esc}\\s*(?:\\+\\+|--)`).test(allCode);
+        if (num === 1 || (num === 2 && isLoop)) continue;
+        const isAcc = new RegExp(`\\b${esc}\\s*(?:\\+=|-=|\\*=|\\|=|&=|\\^=)`).test(allCode);
+        const isRet = new RegExp(`\\breturn\\s+(?:\\([^()]+\\)\\s*)*${esc}\\s*;`).test(allCode);
+        if (isLoop) {
+          semRename.set(name, alloc(['i', 'j', 'k', 'idx', 'cnt'], 'idx'));
+        } else if (isAcc) {
+          semRename.set(name, alloc(['sum', 'acc', 'total'], 'acc'));
+        } else if (isRet) {
+          semRename.set(name, alloc(['res', 'ret', 'ans'], 'res'));
+        } else {
+          semRename.set(name, alloc([], 't'));
+        }
+      }
+      if (semRename.size > 0) {
+        for (let idx = bodyStartIdx; idx < out.length; idx++) {
+          const r = out[idx];
+          if (!r || r.blank || !r.code) continue;
+          const t = r.code.trim();
+          if (t.startsWith('//') || STORAGE_SKIP_RE.test(t)) continue;
+          const nextCode = replaceIdentifiers(r.code, semRename);
+          if (nextCode !== r.code) {
+            out[idx] = { ...r, code: nextCode };
+            anyChanged = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (opts.reexecutable === true && out.length > 0 && out.length <= 600) {
+    const work = out.map((r) => (r ? { ...r, lits: Array.isArray(r.lits) ? r.lits.slice() : [] } : r));
+    const hasSig = sigIdx >= 0;
+    const bodySlice = hasSig ? work.slice(sigIdx + 1) : work;
+    const declRecs = [];
+    let minBodyIndent = Infinity;
+    for (let i = 0; i < bodySlice.length; i++) {
+      const r = bodySlice[i];
+      if (!r || r.blank || r.removed) continue;
+      if (Number.isInteger(r.indent) && r.indent < minBodyIndent) minBodyIndent = r.indent;
+    }
+    const bodyIndent = Number.isFinite(minBodyIndent) ? minBodyIndent : 1;
+    for (let i = 0; i < bodySlice.length; i++) {
+      const r = bodySlice[i];
+      if (!r || r.blank || r.removed) continue;
+      if ((r.indent ?? 0) === bodyIndent && extractDeclaredLocals(r.code, r.kind === 'decl')) {
+        declRecs.push(r);
+      }
+    }
+    if (declRecs.length > 0 || bodySlice.length > 0) {
+      const tidyCount = tidyExpressions({
+        recs: bodySlice,
+        declRecs,
+        params: new Map(),
+        ret: '__unknown__',
+        sigRec: hasSig ? work[sigIdx] : null,
+        globalTypes: opts.globalTypes ?? null,
+        reexecutable: true,
+      });
+      if (tidyCount > 0) anyChanged = true;
+    }
+    let finalOut = work;
+    if (hasSig) {
+      const laid = polishLayout(work, {
+        alignComments: false,
+        elideBraces: true,
+        maxVarsPerLine: 6,
+        reexecutable: true,
+      });
+      if (laid) {
+        finalOut = laid;
+        anyChanged = true;
+      }
+    } else if (bodyIndent >= 1 && !work.some((r) => !r.blank && /^(?:#|typedef\b)/.test((r.code || '').trim()))) {
+      const synthSig = { src: null, indent: bodyIndent - 1, code: 'void __hex_fn(void)', lits: [], cmt: '', kind: 'sig', blank: false };
+      const synthOpen = { src: null, indent: bodyIndent - 1, code: '{', lits: [], cmt: '', kind: null, blank: false };
+      const synthClose = { src: null, indent: bodyIndent - 1, code: '}', lits: [], cmt: '', kind: null, blank: false };
+      const laid = polishLayout([synthSig, synthOpen, ...work, synthClose], {
+        alignComments: false,
+        elideBraces: true,
+        maxVarsPerLine: 6,
+        bodyIndent,
+        reexecutable: true,
+      });
+      if (laid && laid.length >= 3) {
+        finalOut = laid.slice(2, -1);
+        anyChanged = true;
+      }
+    }
+    return anyChanged ? finalOut : null;
+  }
+
+  return anyChanged ? out : null;
 }
