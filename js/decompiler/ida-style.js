@@ -5103,7 +5103,7 @@ function foldDwarfPtrParamShadows(lines) {
   }
   if (ptrElemMap.size > 0 && sigIdx >= 0) {
     // 1. Fold `uint64 v = (uint64)(uintptr_t)p;` when v is never mutated and only safely used.
-    const shadowRe = /^(\s*)uint64\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uint64\)(?:\(uintptr_t\))?([A-Za-z_][A-Za-z0-9_]*);(?:\s*\/\/.*)?$/;
+    const shadowRe = /^(\s*)uint64\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\(uint64\))?(?:\(uintptr_t\))?([A-Za-z_][A-Za-z0-9_]*);(?:\s*\/\/.*)?$/;
     for (let i = sigIdx + 2; i < out.length; i += 1) {
       const t = getText(out[i]);
       if (/^\}/.test(t)) break;
@@ -5149,10 +5149,17 @@ function foldDwarfPtrParamShadows(lines) {
         if (!nj.includes(p)) continue;
         nj = nj.replace(new RegExp(`\\(\\s*(${info.derefRe}\\s*\\*)\\s*\\)\\s*\\(uint64\\)\\(uintptr_t\\)\\s*${p}\\b`, 'g'), `($1)${p}`);
         if (info.size > 1) {
+          const sh = info.size === 2 ? 1 : (info.size === 4 ? 2 : (info.size === 8 ? 3 : 0));
           nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*${p}\\b`, 'g'), `*${p}`);
           nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${p}\\s*\\+\\s*(\\d+)\\s*\\)`, 'g'),
             (all, off) => (Number(off) % info.size === 0 ? `${p}[${Number(off) / info.size}]` : all));
+          nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${p}\\s*\\+\\s*(?:\\((?:int32_t|int64_t|uint32_t|uint64_t)\\))?([A-Za-z_][A-Za-z0-9_]*)\\s*\\*\\s*${info.size}\\s*\\)`, 'g'), `${p}[$1]`);
+          if (sh > 0) {
+            nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${p}\\s*\\+\\s*\\(\\s*(?:\\((?:int32_t|int64_t|uint32_t|uint64_t)\\))?([A-Za-z_][A-Za-z0-9_]*)\\s*<<\\s*${sh}\\s*\\)\\s*\\)`, 'g'), `${p}[$1]`);
+          }
         }
+        // Any typed pointer parameter converts implicitly to void * / const void * in C
+        nj = nj.replace(new RegExp(`\\((?:const\\s+)?void\\s*\\*\\)\\s*${p}\\b`, 'g'), p);
       }
       if (nj !== tj) out[i] = setText(out[i], nj);
     }

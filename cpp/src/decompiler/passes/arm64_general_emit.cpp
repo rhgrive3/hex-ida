@@ -482,10 +482,6 @@ static inline CmpState make_snap_cmp(uint32_t snap_id, uint32_t snap_cond) {
 struct AnalysisCtx {
   uint32_t gpr_read_before_write;  // bits 0..30
   uint32_t gpr_written;            // bits 0..30
-  uint32_t gpr_written_64;         // bits 0..30
-  uint32_t gpr_written_32;         // bits 0..30
-  uint32_t gpr_read_64;            // bits 0..30
-  uint32_t gpr_32_only_mask;       // bits 0..30: written 32-bit only, never 64-bit read/write
   uint32_t gpr_written_insn;       // per-instruction non-call write tracker
   uint32_t gpr_read_insn;          // per-instruction GPR read tracker
   uint32_t fp_read_insn;           // per-instruction FP read tracker
@@ -572,19 +568,14 @@ struct AnalysisCtx {
   uint64_t callees[kMaxCallees];
   uint32_t callee_count;
 
-  void mark_gpr_read(uint32_t r, bool is64 = true) {
+  void mark_gpr_read(uint32_t r) {
     if (r >= 31u) return;
     gpr_used |= (1u << r);
     gpr_read_insn |= (1u << r);
-    if (is64) gpr_read_64 |= (1u << r);
     if ((gpr_written & (1u << r)) == 0u) {
       gpr_read_before_write |= (1u << r);
     }
     if (r == 0u) x0_read_since_write = true;
-  }
-
-  bool is_gpr_32_only(uint32_t r) const {
-    return r < 31u && ((gpr_32_only_mask & (1u << r)) != 0u);
   }
 
   void clear_adrp(uint32_t r) {
@@ -636,8 +627,6 @@ struct AnalysisCtx {
     gpr_used |= (1u << r);
     gpr_written |= (1u << r);
     gpr_written_insn |= (1u << r);
-    if (is64) gpr_written_64 |= (1u << r);
-    else gpr_written_32 |= (1u << r);
     clear_adrp(r);
     if (r == 0u) {
       last_ret_is_fp = false;
@@ -1374,7 +1363,7 @@ static void emit_cmp_rhs_u(TextBuf& tb, const CmpState& cmp, bool include_u_cast
   }
 }
 
-static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp, uint32_t gpr32_mask = 0u) {
+static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp) {
   if (!cmp.valid) {
     tb.put_str("(1)");
     return;
@@ -1403,13 +1392,13 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp, uint
     tb.put_char('(');
     if (cmp.ccmp_else_val) {
       tb.put_char('!');
-      emit_cond_expr(tb, cmp.ccmp_outer_cond, *cmp.ccmp_outer, gpr32_mask);
+      emit_cond_expr(tb, cmp.ccmp_outer_cond, *cmp.ccmp_outer);
       tb.put_str(" || ");
     } else {
-      emit_cond_expr(tb, cmp.ccmp_outer_cond, *cmp.ccmp_outer, gpr32_mask);
+      emit_cond_expr(tb, cmp.ccmp_outer_cond, *cmp.ccmp_outer);
       tb.put_str(" && ");
     }
-    emit_cond_expr(tb, cond, inner_only, gpr32_mask);
+    emit_cond_expr(tb, cond, inner_only);
     tb.put_char(')');
     return;
   }
@@ -1505,13 +1494,12 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp, uint
     if (c == 0x2u || c == 0x6u || c == 0x8u) { tb.put_str("(0)"); return; }
     if (c == 0x3u || c == 0x7u || c == 0x9u) { tb.put_str("(1)"); return; }
     auto emit_tst_expr = [&]() {
-      const bool lhs_is_u32 = cmp.lhs_reg < 31u && ((gpr32_mask & (1u << cmp.lhs_reg)) != 0u);
       if (cmp.rhs_kind == 3u) {
-        if (cmp.is32 && !lhs_is_u32) tb.put_str("(uint32_t)");
+        if (cmp.is32) tb.put_str("(uint32_t)");
         tb.put_reg_x(cmp.lhs_reg);
         return;
       }
-      if (cmp.is32 && !lhs_is_u32) tb.put_str("(uint32_t)");
+      if (cmp.is32) tb.put_str("(uint32_t)");
       tb.put_reg_x(cmp.lhs_reg);
       tb.put_str(cmp.is_bic ? " & ~(" : " & ");
       emit_cmp_rhs_u(tb, cmp, cmp.is32 && !cmp.is_imm);
@@ -1671,11 +1659,9 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp, uint
 
   const char* cast = cmp.is32 ? (signed_cmp ? scast : ucast) : (signed_cmp ? scast : ucast);
   const bool omit_u64_cast = (!cmp.is32 && !signed_cmp);
-  const bool omit_lhs_u32 = cmp.is32 && !signed_cmp && !cmp.lhs_is_sp && cmp.lhs_reg < 31u && ((gpr32_mask & (1u << cmp.lhs_reg)) != 0u);
-  const bool omit_rhs_u32 = cmp.is32 && !signed_cmp && !cmp.is_imm && cmp.rhs_kind == 0u && cmp.rhs_reg < 31u && ((gpr32_mask & (1u << cmp.rhs_reg)) != 0u);
 
   tb.put_char('(');
-  if (!omit_u64_cast && !omit_lhs_u32) tb.put_str(cast);
+  if (!omit_u64_cast) tb.put_str(cast);
   emit_cmp_lhs_raw(tb, cmp);
   tb.put_char(' ');
   tb.put_str(op);
@@ -1685,7 +1671,7 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp, uint
     emit_cmp_rhs_u(tb, cmp, false);
   } else {
     const bool omit_imm_cast = cmp.is_imm && (!signed_cmp || cmp.rhs_imm <= 0x7FFFFFFFULL);
-    if (!omit_u64_cast && !omit_imm_cast && !omit_rhs_u32) tb.put_str(cast);
+    if (!omit_u64_cast && !omit_imm_cast) tb.put_str(cast);
     if (cmp.is_imm) tb.put_imm(cmp.rhs_imm);
     else tb.put_reg_x(cmp.rhs_reg);
   }
@@ -2311,14 +2297,14 @@ static void process_insn(
     const int64_t delta = sign_extend((w >> 5u) & 0x7FFFFu, 19u) * 4LL;
     const uint64_t target = pc + static_cast<uint64_t>(delta);
     if (!emit) {
-      ctx.mark_gpr_read(rt, is64);
+      ctx.mark_gpr_read(rt);
       if (!is64) ctx.uses_uint32 = true;
     } else if (tb) {
       uint32_t tidx = 0u;
       if (is_internal_target(target, base_addr, word_count, &tidx)) {
         rec();
         tb->put_str("    if (");
-        if (!is64 && !ctx.is_gpr_32_only(rt)) tb->put_str("(uint32_t)");
+        if (!is64) tb->put_str("(uint32_t)");
         tb->put_reg_x(rt);
         tb->put_str(is_nz ? " != 0) goto loc_" : " == 0) goto loc_");
         tb->put_u64_hex(target, true);
@@ -2392,7 +2378,7 @@ static void process_insn(
       if (is_internal_target(target, base_addr, word_count, &tidx)) {
         rec();
         tb->put_str("    if ");
-        emit_cond_expr(*tb, cond, cmp, ctx.gpr_32_only_mask);
+        emit_cond_expr(*tb, cond, cmp);
         tb->put_str(" goto loc_");
         tb->put_u64_hex(target, true);
         tb->put_str(";\n");
@@ -2511,7 +2497,7 @@ static void process_insn(
         cmp = make_nzcv_cmp(!is64);
       }
       if (!emit) {
-        if (rn < 31u) ctx.mark_gpr_read(rn, is64);
+        if (rn < 31u) ctx.mark_gpr_read(rn);
         if (rd < 31u) ctx.mark_gpr_write(rd, is64);
         else if (!sets_flags) ctx.uses_sp = true;
         if (sets_flags) {
@@ -2545,12 +2531,11 @@ static void process_insn(
           if (opc == 1u && rn == 31u) {
             tb->put_imm(imm);
           } else {
-            const bool need_u32 = !is64 && !ctx.is_gpr_32_only(rd);
-            if (need_u32) tb->put_str("(uint32_t)(");
+            if (!is64) tb->put_str("(uint32_t)(");
             tb->put_reg_x(rn);
             tb->put_str(opc == 1u ? " | " : (opc == 2u ? " ^ " : " & "));
             tb->put_imm(imm);
-            if (need_u32) tb->put_char(')');
+            if (!is64) tb->put_char(')');
           }
           tb->put_str(";\n");
           if (rd < 31u) ctx.clear_adrp(rd);
@@ -2602,7 +2587,7 @@ static void process_insn(
 
     if (!emit) {
       if (rn == 31u) ctx.uses_sp = true;
-      else ctx.mark_gpr_read(rn, is64);
+      else ctx.mark_gpr_read(rn);
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       else if (!sets_flags) {
         ctx.uses_sp = true;
@@ -2632,17 +2617,16 @@ static void process_insn(
         if (rn == 31u && rd == 31u) return;
         if (rn == 31u && rd == 29u && !is_sub && ctx.sp_promo->omit_x29_sp_mov) return;
       }
-      const bool need_u32 = !is64 && !ctx.is_gpr_32_only(rd);
       tb->put_str("    ");
       tb->put_reg_x_or_sp(rd);
       tb->put_str(" = ");
-      if (need_u32) tb->put_str("(uint32_t)(");
+      if (!is64) tb->put_str("(uint32_t)(");
       tb->put_reg_x_or_sp(rn);
       if (imm != 0ULL) {
         tb->put_str(is_sub ? " - " : " + ");
         tb->put_imm(imm);
       }
-      if (need_u32) tb->put_char(')');
+      if (!is64) tb->put_char(')');
       tb->put_str(";\n");
       if (rd < 31u) ctx.clear_adrp(rd);
       else if (!sets_flags && !(ctx.sp_promo && ctx.sp_promo->insn_sp_off &&
@@ -2668,8 +2652,8 @@ static void process_insn(
       cmp = make_nzcv_cmp(!is64);
     }
     if (!emit) {
-      ctx.mark_gpr_read(rn, is64);
-      ctx.mark_gpr_read(rm, is64);
+      ctx.mark_gpr_read(rn);
+      ctx.mark_gpr_read(rm);
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       if (sets_flags) {
         ctx.uses_nzcv = true;
@@ -2695,10 +2679,9 @@ static void process_insn(
       if (rd < 31u) {
         rec();
         tb->put_str("    ");
-        const bool need_u32 = !is64 && !ctx.is_gpr_32_only(rd);
         tb->put_reg_x(rd);
         tb->put_str(" = ");
-        if (need_u32) tb->put_str("(uint32_t)(");
+        if (!is64) tb->put_str("(uint32_t)(");
         if (rn == 31u && is_sub) {
           tb->put_str("-");
         } else {
@@ -2706,7 +2689,7 @@ static void process_insn(
           tb->put_str(is_sub ? " - " : " + ");
         }
         emit_shifted_reg(*tb, rm, shift_type, imm6, is64);
-        if (need_u32) tb->put_char(')');
+        if (!is64) tb->put_char(')');
         tb->put_str(";\n");
         ctx.clear_adrp(rd);
       }
@@ -2765,14 +2748,13 @@ static void process_insn(
       }
       rec();
       tb->put_str("    ");
-      const bool need_u32 = !is64 && !ctx.is_gpr_32_only(rd);
       tb->put_reg_x_or_sp(rd);
       tb->put_str(" = ");
-      if (need_u32) tb->put_str("(uint32_t)(");
+      if (!is64) tb->put_str("(uint32_t)(");
       tb->put_reg_x_or_sp(rn);
       tb->put_str(is_sub ? " - " : " + ");
       emit_ext_reg(*tb, rm, option, imm3);
-      if (need_u32) tb->put_char(')');
+      if (!is64) tb->put_char(')');
       tb->put_str(";\n");
       if (rd < 31u) ctx.clear_adrp(rd);
     }
@@ -2798,8 +2780,8 @@ static void process_insn(
       cmp = make_nzcv_cmp(!is64);
     }
     if (!emit) {
-      if (rn < 31u) ctx.mark_gpr_read(rn, is64);
-      if (rm < 31u) ctx.mark_gpr_read(rm, is64);
+      if (rn < 31u) ctx.mark_gpr_read(rn);
+      if (rm < 31u) ctx.mark_gpr_read(rm);
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       if (opc == 3u) {
         ctx.uses_nzcv = true;
@@ -2831,10 +2813,9 @@ static void process_insn(
     } else if (tb && rd < 31u) {
       rec();
       tb->put_str("    ");
-      const bool need_u32 = !is64 && !ctx.is_gpr_32_only(rd);
       tb->put_reg_x(rd);
       tb->put_str(" = ");
-      if (need_u32) tb->put_str("(uint32_t)(");
+      if (!is64) tb->put_str("(uint32_t)(");
       const bool is_mov = (opc == 1u && !invert && rn == 31u && imm6 == 0u);
       if (is_mov) {
         tb->put_reg_x(rm);
@@ -2848,7 +2829,7 @@ static void process_insn(
         emit_shifted_reg(*tb, rm, shift_type, imm6, is64);
         if (invert) tb->put_char(')');
       }
-      if (need_u32) tb->put_char(')');
+      if (!is64) tb->put_char(')');
       tb->put_str(";\n");
       ctx.clear_adrp(rd);
     }
@@ -2868,7 +2849,7 @@ static void process_insn(
     const uint32_t rd = w & 31u;
     const uint32_t width = is64 ? 64u : 32u;
     if (!emit) {
-      ctx.mark_gpr_read(rn, is64);
+      ctx.mark_gpr_read(rn);
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       ctx.uses_uint32 = true;
       if (opc == 0u) {
@@ -2910,12 +2891,11 @@ static void process_insn(
       } else if (opc == 2u && imms + 1u == immr) {
         // LSL
         const uint32_t sh = (width - immr) & (width - 1u);
-        const bool need_u32 = !is64 && !ctx.is_gpr_32_only(rd);
-        if (need_u32) tb->put_str("(uint32_t)(");
+        if (!is64) tb->put_str("(uint32_t)(");
         tb->put_reg_x(rn);
         tb->put_str(" << ");
         tb->put_u64_dec(sh);
-        if (need_u32) tb->put_char(')');
+        if (!is64) tb->put_char(')');
       } else if (imms >= immr) {
         // Generic bitfield extract (UBFX / SBFX)
         const uint32_t bits = imms - immr + 1u;
@@ -2988,8 +2968,8 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rd = w & 31u;
     if (!emit) {
-      ctx.mark_gpr_read(rn, is64);
-      ctx.mark_gpr_read(rm, is64);
+      ctx.mark_gpr_read(rn);
+      ctx.mark_gpr_read(rm);
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       if (!is64) ctx.uses_uint32 = true;
       if (cmp.valid && !cmp.is_fp) {
@@ -3012,10 +2992,10 @@ static void process_insn(
         const uint32_t inv_cond = cond ^ 1u;
         tb->put_str("(uint64)");
         if (cmp.is_nzcv_var || cmp.is_snap || (!cmp.is_ccmp && cond_fusable_for_cmp(cmp, inv_cond))) {
-          emit_cond_expr(*tb, inv_cond, cmp, ctx.gpr_32_only_mask);
+          emit_cond_expr(*tb, inv_cond, cmp);
         } else {
           tb->put_str("(!");
-          emit_cond_expr(*tb, cond, cmp, ctx.gpr_32_only_mask);
+          emit_cond_expr(*tb, cond, cmp);
           tb->put_char(')');
         }
         tb->put_str(";\n");
@@ -3023,7 +3003,7 @@ static void process_insn(
         return;
       }
       if (!is64) tb->put_str("(uint32_t)(");
-      emit_cond_expr(*tb, cond, cmp, ctx.gpr_32_only_mask);
+      emit_cond_expr(*tb, cond, cmp);
       tb->put_str(" ? ");
       tb->put_reg_x(rn);
       tb->put_str(" : ");
@@ -3060,18 +3040,17 @@ static void process_insn(
     const uint32_t rn = (w >> 5u) & 31u;
     const uint32_t rd = w & 31u;
     if (!emit) {
-      ctx.mark_gpr_read(rn, is64);
-      ctx.mark_gpr_read(rm, is64);
-      if (ra < 31u) ctx.mark_gpr_read(ra, is64);
+      ctx.mark_gpr_read(rn);
+      ctx.mark_gpr_read(rm);
+      if (ra < 31u) ctx.mark_gpr_read(ra);
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       if (!is64) ctx.uses_uint32 = true;
     } else if (tb && rd < 31u) {
       rec();
       tb->put_str("    ");
-      const bool need_u32 = !is64 && !ctx.is_gpr_32_only(rd);
       tb->put_reg_x(rd);
       tb->put_str(" = ");
-      if (need_u32) tb->put_str("(uint32_t)(");
+      if (!is64) tb->put_str("(uint32_t)(");
       if (ra < 31u) {
         tb->put_reg_x(ra);
         tb->put_str(is_sub ? " - (" : " + (");
@@ -3082,7 +3061,7 @@ static void process_insn(
       tb->put_str(" * ");
       tb->put_reg_x(rm);
       if (ra < 31u || is_sub) tb->put_char(')');
-      if (need_u32) tb->put_char(')');
+      if (!is64) tb->put_char(')');
       tb->put_str(";\n");
       ctx.clear_adrp(rd);
     }
@@ -3098,8 +3077,8 @@ static void process_insn(
       const uint32_t rn = (w >> 5u) & 31u;
       const uint32_t rd = w & 31u;
       if (!emit) {
-        ctx.mark_gpr_read(rn, is64);
-        ctx.mark_gpr_read(rm, is64);
+        ctx.mark_gpr_read(rn);
+        ctx.mark_gpr_read(rm);
         if (rd < 31u) ctx.mark_gpr_write(rd, is64);
         ctx.uses_uint32 = true;
         ctx.uses_int32 = true;
@@ -3204,7 +3183,7 @@ static void process_insn(
         }
       } else {
         if (is_load) { const bool ldp64 = (opc >= 2u || is_ldpsw); ctx.mark_gpr_write(rt, ldp64); ctx.mark_gpr_write(rt2, ldp64); }
-        else { const bool stp64 = (opc >= 2u); ctx.mark_gpr_read(rt, stp64); ctx.mark_gpr_read(rt2, stp64); }
+        else { ctx.mark_gpr_read(rt); ctx.mark_gpr_read(rt2); }
       }
       if (rn == 31u) {
         const bool has_canon = (ctx.sp_promo && ctx.sp_promo->insn_sp_off &&
@@ -3436,7 +3415,7 @@ static void process_insn(
                 else { ctx.uses_int32 = true; ctx.uses_uint32 = true; }
               }
             }
-          } else ctx.mark_gpr_read(rt, size_f == 3u);
+          } else ctx.mark_gpr_read(rt);
         }
       } else if (tb) {
         rec();
@@ -4265,7 +4244,7 @@ static void process_insn(
     } else if (tb) {
       rec();
       tb->put_str("    if (");
-      emit_cond_expr(*tb, cond, cmp, ctx.gpr_32_only_mask);
+      emit_cond_expr(*tb, cond, cmp);
       tb->put_str(") { ");
       if (is64) {
         tb->put_str("uint64_t __ca = (uint64_t)");
@@ -4510,8 +4489,8 @@ static void process_insn(
       ctx.uses_nzcv = true;
       ctx.uses_uint32 = true;
       if (is64) ctx.uses_uint64_t = true;
-      if (rn < 31u) ctx.mark_gpr_read(rn, is64);
-      if (rm < 31u) ctx.mark_gpr_read(rm, is64);
+      if (rn < 31u) ctx.mark_gpr_read(rn);
+      if (rm < 31u) ctx.mark_gpr_read(rm);
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
     } else if (tb) {
       rec();
@@ -5972,7 +5951,7 @@ static void process_insn(
         tb->put_str("    ");
         tb->put_reg_d(rd);
         tb->put_str(" = ");
-        emit_cond_expr(*tb, cond, cmp, ctx.gpr_32_only_mask);
+        emit_cond_expr(*tb, cond, cmp);
         tb->put_str(" ? ");
         tb->put_reg_d(rn);
         tb->put_str(" : ");
@@ -6014,7 +5993,7 @@ static void process_insn(
       } else if (tb) {
         rec();
         tb->put_str("    if (");
-        emit_cond_expr(*tb, cond, cmp, ctx.gpr_32_only_mask);
+        emit_cond_expr(*tb, cond, cmp);
         tb->put_str(") { double __fa = ");
         tb->put_reg_d(rn);
         tb->put_str(", __fb = ");
@@ -6327,8 +6306,8 @@ static void process_insn(
       const uint32_t rd = w & 31u;
       const uint32_t width = is64 ? 64u : 32u;
       if (!emit) {
-        ctx.mark_gpr_read(rn, is64);
-        ctx.mark_gpr_read(rm, is64);
+        ctx.mark_gpr_read(rn);
+        ctx.mark_gpr_read(rm);
         if (rd < 31u) ctx.mark_gpr_write(rd, is64);
         ctx.uses_uint32 = true;
         ctx.uses_uint64_t = true;
@@ -13261,15 +13240,6 @@ HexStatus try_emit_arm64_general(
   if (ctx.uses_int8) tb.put_str("typedef __INT8_TYPE__ int8_t;\n");
   if (ctx.uses_uint16) tb.put_str("typedef __UINT16_TYPE__ uint16_t;\n");
   if (ctx.uses_int16) tb.put_str("typedef __INT16_TYPE__ int16_t;\n");
-  const uint32_t leaf_lo_mask = (ctx.callee_count == 0u && int_param_count < 8u)
-      ? (0xFEu & ~((int_param_count > 0u) ? ((1u << int_param_count) - 1u) : 0u))
-      : 0u;
-  uint32_t gpr32_only = ctx.gpr_written_32 & ~ctx.gpr_written_64 & ~ctx.gpr_read_64 & ~ctx.gpr_read_before_write & (0x1FFFFF00u | leaf_lo_mask);
-  if (ctx.has_swift_self) gpr32_only &= ~(1u << 20u);
-  if (ctx.has_swift_error) gpr32_only &= ~(1u << 21u);
-  if (ctx.has_swift_async) gpr32_only &= ~(1u << 22u);
-  ctx.gpr_32_only_mask = gpr32_only;
-  if (gpr32_only != 0u) ctx.uses_uint32 = true;
   if (ctx.uses_uint32) tb.put_str("typedef __UINT32_TYPE__ uint32_t;\n");
   if (ctx.uses_int32) tb.put_str("typedef __INT32_TYPE__ int32_t;\n");
   if (ctx.uses_uint64_t) tb.put_str("typedef __UINT64_TYPE__ uint64_t;\n");
@@ -13281,6 +13251,8 @@ HexStatus try_emit_arm64_general(
         "extern double sqrt(double); extern double ceil(double); extern double floor(double); "
         "extern double trunc(double); extern double round(double); extern double rint(double);\n");
   }
+  uint32_t fp_helper_line_off = 0u;
+  uint32_t fp_helper_line_len = 0u;
   if (ctx.uses_fp_bitcast) {
     tb.put_str(
         "#ifndef __HEX_UNUSED\n"
@@ -13291,9 +13263,12 @@ HexStatus try_emit_arm64_general(
         "#endif\n"
         "#endif\n"
         "#ifndef __HEX_FP_BITCAST_HELPERS\n"
-        "#define __HEX_FP_BITCAST_HELPERS\n"
-        "static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;} static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u){union{uint64_t i;double d;}v;v.i=u;return v.d;} static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f){union{uint32_t i;float f;}v;v.f=f;return v.i;} static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}\n"
-        "#endif\n");
+        "#define __HEX_FP_BITCAST_HELPERS\n");
+    fp_helper_line_off = tb.len;
+    tb.put_str(
+        "static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;} static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u){union{uint64_t i;double d;}v;v.i=u;return v.d;} static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f){union{uint32_t i;float f;}v;v.f=f;return v.i;} static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}\n");
+    fp_helper_line_len = tb.len - fp_helper_line_off;
+    tb.put_str("#endif\n");
   }
   if (ctx.neon_helper_mask != 0u) {
     tb.put_str(
@@ -13721,7 +13696,7 @@ HexStatus try_emit_arm64_general(
     }
     for (uint32_t r = 0u; r < 8u; ++r) {
       if ((gpr_mask & (1u << r)) != 0u) {
-        dst.put_str(ctx.is_gpr_32_only(r) ? "    uint32_t x" : "    uint64 x");
+        dst.put_str("    uint64 x");
         dst.put_u64_dec(r);
         if (r < int_param_count) {
           dst.put_str(" = a");
@@ -13734,7 +13709,7 @@ HexStatus try_emit_arm64_general(
     }
     uint32_t grp = 0u;
     for (uint32_t r = 8u; r < 31u; ++r) {
-      if ((gpr_mask & (1u << r)) != 0u && !ctx.is_gpr_32_only(r)) {
+      if ((gpr_mask & (1u << r)) != 0u) {
         if (grp == 0u) dst.put_str("    uint64 x");
         else dst.put_str(", x");
         dst.put_u64_dec(r);
@@ -13749,20 +13724,6 @@ HexStatus try_emit_arm64_general(
       }
     }
     if (grp > 0u) dst.put_str(";\n");
-    uint32_t grp32 = 0u;
-    for (uint32_t r = 8u; r < 29u; ++r) {
-      if ((gpr_mask & (1u << r)) != 0u && ctx.is_gpr_32_only(r)) {
-        if (grp32 == 0u) dst.put_str("    uint32_t x");
-        else dst.put_str(", x");
-        dst.put_u64_dec(r);
-        dst.put_str(" = 0");
-        if (++grp32 == 4u) {
-          dst.put_str(";\n");
-          grp32 = 0u;
-        }
-      }
-    }
-    if (grp32 > 0u) dst.put_str(";\n");
     for (uint32_t r = 0u; r < 32u; ++r) {
       if ((fp_mask & (1u << r)) != 0u) {
         dst.put_str("    double d");
@@ -13871,13 +13832,13 @@ HexStatus try_emit_arm64_general(
           tb.put_str(" = (");
           if (else_val) {
             tb.put_char('!');
-            emit_cond_expr(tb, outer_cond, cmp, ctx.gpr_32_only_mask);
+            emit_cond_expr(tb, outer_cond, cmp);
             tb.put_str(" || ");
           } else {
-            emit_cond_expr(tb, outer_cond, cmp, ctx.gpr_32_only_mask);
+            emit_cond_expr(tb, outer_cond, cmp);
             tb.put_str(" && ");
           }
-          emit_cond_expr(tb, sc, inner_cmp, ctx.gpr_32_only_mask);
+          emit_cond_expr(tb, sc, inner_cmp);
           tb.put_str(");\n");
           pending_label = false;
           ccmp_depth = 0u;
@@ -13918,7 +13879,7 @@ HexStatus try_emit_arm64_general(
           tb.put_str("    __cc_");
           tb.put_u64_dec(xblk_prod_id[i]);
           tb.put_str(" = ");
-          emit_cond_expr(tb, xblk_prod_cond[i], fcmp, ctx.gpr_32_only_mask);
+          emit_cond_expr(tb, xblk_prod_cond[i], fcmp);
           tb.put_str(";\n");
           pending_label = false;
         }
@@ -13930,7 +13891,7 @@ HexStatus try_emit_arm64_general(
             tb.put_str("    __cc_");
             tb.put_u64_dec(sid);
             tb.put_str(" = ");
-            emit_cond_expr(tb, sc, fcmp, ctx.gpr_32_only_mask);
+            emit_cond_expr(tb, sc, fcmp);
             tb.put_str(";\n");
             pending_label = false;
             pending_cmp = make_snap_cmp(sid, sc);
@@ -13952,7 +13913,7 @@ HexStatus try_emit_arm64_general(
             tb.put_str("    __cc_");
             tb.put_u64_dec(xblk_prod_id[i]);
             tb.put_str(" = ");
-            emit_cond_expr(tb, xblk_prod_cond[i], pre_cmp, ctx.gpr_32_only_mask);
+            emit_cond_expr(tb, xblk_prod_cond[i], pre_cmp);
             tb.put_str(";\n");
             pending_label = false;
           }
@@ -13964,7 +13925,7 @@ HexStatus try_emit_arm64_general(
               tb.put_str("    __cc_");
               tb.put_u64_dec(sid);
               tb.put_str(" = ");
-              emit_cond_expr(tb, sc, pre_cmp, ctx.gpr_32_only_mask);
+              emit_cond_expr(tb, sc, pre_cmp);
               tb.put_str(";\n");
               pending_label = false;
               pending_cmp = make_snap_cmp(sid, sc);
@@ -14154,6 +14115,53 @@ HexStatus try_emit_arm64_general(
     }
   }
   tb.put_str("}\n");
+  if (!tb.overflow && fp_helper_line_len > 0u && body_start_off > fp_helper_line_off + fp_helper_line_len && tb.len > body_start_off) {
+    auto body_has = [&](const char* needle) -> bool {
+      uint32_t nlen = 0u;
+      while (needle[nlen] != '\0') ++nlen;
+      if (nlen == 0u || tb.len < body_start_off + nlen) return false;
+      const char* hay = tb.data + body_start_off;
+      const uint32_t hlen = tb.len - body_start_off;
+      for (uint32_t i = 0u; i + nlen <= hlen; ++i) {
+        bool ok = true;
+        for (uint32_t j = 0u; j < nlen; ++j) {
+          if (hay[i + j] != needle[j]) { ok = false; break; }
+        }
+        if (ok) return true;
+      }
+      return false;
+    };
+    const bool u0 = body_has("__hex_u32_to_f32");
+    const bool u1 = body_has("__hex_u64_to_f64");
+    const bool u2 = body_has("__hex_f32_to_u32");
+    const bool u3 = body_has("__hex_f64_to_u64");
+    if (!(u0 && u1 && u2 && u3)) {
+      char fp_buf[512];
+      TextBuf fp_tb{fp_buf, sizeof(fp_buf), 0u, 1u, false, nullptr, 0u, 0u};
+      bool first = true;
+      auto add_h = [&](const char* h) {
+        if (!first) fp_tb.put_char(' ');
+        fp_tb.put_str(h);
+        first = false;
+      };
+      if (u0) add_h("static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;}");
+      if (u1) add_h("static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u){union{uint64_t i;double d;}v;v.i=u;return v.d;}");
+      if (u2) add_h("static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f){union{uint32_t i;float f;}v;v.f=f;return v.i;}");
+      if (u3) add_h("static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}");
+      fp_tb.put_char('\n');
+      if (!fp_tb.overflow && fp_tb.len < fp_helper_line_len) {
+        const uint32_t removed = fp_helper_line_len - fp_tb.len;
+        hex::mem_copy(tb.data + fp_helper_line_off, fp_tb.data, fp_tb.len);
+        const uint32_t tail_off = fp_helper_line_off + fp_helper_line_len;
+        const uint32_t tail_len = tb.len - tail_off;
+        char* dst_t = tb.data + fp_helper_line_off + fp_tb.len;
+        const char* src_t = tb.data + tail_off;
+        for (uint32_t k = 0u; k < tail_len; ++k) dst_t[k] = src_t[k];
+        tb.len -= removed;
+        tb.data[tb.len] = '\0';
+      }
+    }
+  }
   if (tb.overflow || tb.len == 0u) return HEX_ERR_OOM;
 
   // Trim trailing newline to match hex-ida convention.
