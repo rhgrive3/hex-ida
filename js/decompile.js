@@ -309,13 +309,21 @@ function tryWasmDecompile(model, opts) {
   if (
     opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
-    && /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(wasmRes.pseudocode)
+    && (
+      /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(wasmRes.pseudocode)
+      || /^[A-Za-z_][A-Za-z0-9_\s*]*?\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)\s*\{(?:\s*\/\/.*)?$/m.test(wasmRes.pseudocode)
+      || /\b(?:goto\s+\w+|stack_buf|local_sp_|phi_\d+|tmp_\d+|var_\w+)\b/.test(wasmRes.pseudocode)
+    )
   ) {
     try {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
         ? wasmRes.lines
         : wasmRes.pseudocode.split('\n');
-      const lifted = liftReexecutableLines(inputLines);
+      const liftOpts = {};
+      if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
+      if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
+      if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
+      const lifted = liftReexecutableLines(inputLines, liftOpts);
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
         const rendered = lifted.lines.map((line) => {
           if (typeof line === 'string') return line;

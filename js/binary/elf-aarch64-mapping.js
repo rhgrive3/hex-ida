@@ -1,10 +1,93 @@
 import { markELFMetadataPartial } from './elf-budget.js';
 import { sectionHasMappedAddress } from './model.js';
 
+const ELF_MAPPING_SYMBOL_RE = /^\$[xadtn](?:\..+)?$/;
+const LINK_VISIBLE_BINDINGS = new Set(['weak', 'global', 'gnu-unique']);
+
 function mappingKind(name) {
   if (typeof name !== 'string') return null;
   const match = /^\$(x|d)(?:\..+)?$/.exec(name);
   return match?.[1] === 'x' ? 'instruction' : match?.[1] === 'd' ? 'data' : null;
+}
+
+export function isElfMappingSymbol(symbol) {
+  if (!symbol || typeof symbol.name !== 'string') return false;
+  if (!ELF_MAPPING_SYMBOL_RE.test(symbol.name)) return false;
+  if (symbol.binding !== 'local' || symbol.kind !== 'type-0') return false;
+  try {
+    return BigInt(symbol.size ?? 0) === 0n;
+  } catch {
+    return false;
+  }
+}
+
+function symbolOutranksMappingMarker(symbol) {
+  if (!symbol || symbol.defined !== true || typeof symbol.name !== 'string' || !symbol.name) return false;
+  if (isElfMappingSymbol(symbol)) return false;
+  if (typeof symbol.kind === 'string' && symbol.kind !== 'type-0') return true;
+  if (LINK_VISIBLE_BINDINGS.has(symbol.binding)) return true;
+  try {
+    if (BigInt(symbol.size ?? 0) > 0n) return true;
+  } catch {}
+  return false;
+}
+
+export function suppressElfMappingSymbolFunctionNames(image) {
+  if (image?.format !== 'elf' || !Array.isArray(image.symbols) || !Array.isArray(image.functions) || !image.functions.length) {
+    return image;
+  }
+  const functionAddresses = new Set();
+  for (const seed of image.functions) {
+    if (seed?.address == null) continue;
+    try {
+      functionAddresses.add(BigInt(seed.address));
+    } catch {}
+  }
+  if (!functionAddresses.size) return image;
+
+  const strongNamedAddresses = new Set();
+  for (const symbol of image.symbols) {
+    if (symbol?.address == null || !symbolOutranksMappingMarker(symbol)) continue;
+    try {
+      const addr = BigInt(symbol.address);
+      if (functionAddresses.has(addr)) strongNamedAddresses.add(addr);
+    } catch {}
+  }
+  for (const exp of image.exports || []) {
+    if (exp?.address == null || typeof exp.name !== 'string' || !exp.name || ELF_MAPPING_SYMBOL_RE.test(exp.name)) continue;
+    try {
+      const addr = BigInt(exp.address);
+      if (functionAddresses.has(addr)) strongNamedAddresses.add(addr);
+    } catch {}
+  }
+  for (const imp of image.imports || []) {
+    if (typeof imp?.name !== 'string' || !imp.name || ELF_MAPPING_SYMBOL_RE.test(imp.name)) continue;
+    for (const site of imp.sites || []) {
+      if (site?.address == null) continue;
+      try {
+        const addr = BigInt(site.address);
+        if (functionAddresses.has(addr)) strongNamedAddresses.add(addr);
+      } catch {}
+    }
+  }
+
+  let changed = false;
+  const filtered = image.symbols.filter((symbol) => {
+    if (!isElfMappingSymbol(symbol) || symbol.address == null) return true;
+    let addr;
+    try {
+      addr = BigInt(symbol.address);
+    } catch {
+      return true;
+    }
+    if (functionAddresses.has(addr) && !strongNamedAddresses.has(addr)) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  if (changed) image.symbols = filtered;
+  return image;
 }
 
 function markPartial(image, reason, warning) {
@@ -98,5 +181,5 @@ export function applyAarch64MappingSymbols(image) {
       return false;
     });
   }
-  return image;
+  return suppressElfMappingSymbolFunctionNames(image);
 }
