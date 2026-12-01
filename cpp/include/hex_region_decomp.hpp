@@ -154,6 +154,7 @@ typedef enum HexTypedEmitTokenKind {
   HEX_EMIT_TOK_SHIFTED_PTR = 4,
   HEX_EMIT_TOK_ASM_ISLAND = 5,
   HEX_EMIT_TOK_STACK_LOCAL = 6,
+  HEX_EMIT_TOK_ARRAY_INDEX = 7,
 } HexTypedEmitTokenKind;
 
 typedef struct HEX_ALIGN8 HexTypedEmitToken {
