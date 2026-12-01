@@ -749,23 +749,25 @@ static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
     flip_dst();
   }
 
-  // Stage 2: Readable formatter (full IDA-class view when HEX_DECOMP_FLAG_READABLE is set)
-  //          or C11-safe cleanup subset (unused labels, fallthrough gotos, redundant same-type casts) by default.
+  // Stage 2: Lane 5 format_readable_c_view (Wave 5 GCC-14 C11-safe control-flow structuring,
+  //          register-comment stripping, local renaming, and redundant cast/dead-assign cleanup).
   if (cur_len <= kMaxInLen) {
-    if (readable) {
-      uint32_t out2 = 0u;
-      if (hex::decompiler::format_readable_c_view(cur, cur_len, next_dst, kBufCap, &out2) == HEX_OK &&
-          out2 > 0u && out2 < kBufCap) {
-        cur = next_dst;
-        cur_len = out2;
-      }
-    } else {
-      uint32_t out2 = 0u;
-      if (c11_safe_post::apply_c11_safe_post_pass(cur, cur_len, next_dst, kBufCap, &out2) &&
-          out2 > 0u && out2 < kBufCap) {
-        cur = next_dst;
-        cur_len = out2;
-      }
+    uint32_t out2 = 0u;
+    if (hex::decompiler::format_readable_c_view(cur, cur_len, next_dst, kBufCap, &out2) == HEX_OK &&
+        out2 > 0u && out2 < kBufCap) {
+      cur = next_dst;
+      cur_len = out2;
+      flip_dst();
+    }
+  }
+
+  // Stage 3: Lightweight O(N) C11-safe cleanup pass (fallthrough gotos, unused labels, duplicate casts).
+  if (!readable && cur_len <= kMaxInLen) {
+    uint32_t out3 = 0u;
+    if (c11_safe_post::apply_c11_safe_post_pass(cur, cur_len, next_dst, kBufCap, &out3) &&
+        out3 > 0u && out3 < kBufCap) {
+      cur = next_dst;
+      cur_len = out3;
     }
   }
 
@@ -788,6 +790,27 @@ static void maybe_apply_user_ctx_to_arm64_output() {
     g_last_text_len = applied_len;
     g_last_user_ctx_applied = true;
   }
+}
+
+// Single unified HEX_OK exit for all hex_engine_decompile_arm64 paths:
+// 1. Publishes emitter output & metadata.
+// 2. Applies active DWARF/user context first so struct fields & parameter types are preserved.
+// 3. Runs in-WASM ping-pong post-passes (rewrite_typed_pointers_c + format_readable_c_view).
+static HexStatus finish_arm64_decompile_output(
+    const char* text,
+    uint32_t text_len,
+    const HexLineMapEntry* linemap,
+    uint32_t linemap_count,
+    uint32_t loss_flags,
+    uint32_t emit_flags) {
+  g_last_text = text;
+  g_last_text_len = text_len;
+  g_last_linemap = linemap;
+  g_last_linemap_count = linemap_count;
+  g_last_loss_flags = loss_flags;
+  maybe_apply_user_ctx_to_arm64_output();
+  maybe_apply_wasm_post_passes(emit_flags);
+  return HEX_OK;
 }
 
 constexpr uint32_t kFlagVarId = 32u;
@@ -848,14 +871,9 @@ HexStatus try_specialized_arm64_passes(
         words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags,
         g_emit_arena, &txt, &txt_len, &lm, &lm_cnt);
     if (st == HEX_OK && txt && txt_len > 0u) {
-      g_last_text = txt;
-      g_last_text_len = txt_len;
-      g_last_linemap = lm;
-      g_last_linemap_count = lm_cnt;
-      g_last_loss_flags = hex::decompiler::passes::get_general_loss_flags();
-      maybe_apply_user_ctx_to_arm64_output();
-      maybe_apply_wasm_post_passes(emit_flags);
-      return HEX_OK;
+      return finish_arm64_decompile_output(
+          txt, txt_len, lm, lm_cnt,
+          hex::decompiler::passes::get_general_loss_flags(), emit_flags);
     }
   }
   return HEX_ERR_UNSUPPORTED;
@@ -1822,13 +1840,13 @@ HexStatus hex_engine_decompile_arm64(
     return static_cast<HexStatus>(emit_rc);
   }
 
-  g_last_text = hex_decomp_get_text_ptr();
-  g_last_text_len = hex_decomp_get_text_len();
-  g_last_linemap = hex_decomp_get_linemap_ptr();
-  g_last_linemap_count = hex_decomp_get_linemap_count();
-  maybe_apply_user_ctx_to_arm64_output();
-  maybe_apply_wasm_post_passes(effective_emit_flags);
-  return HEX_OK;
+  return finish_arm64_decompile_output(
+      hex_decomp_get_text_ptr(),
+      hex_decomp_get_text_len(),
+      hex_decomp_get_linemap_ptr(),
+      hex_decomp_get_linemap_count(),
+      HEX_DECOMP_LOSS_NONE,
+      effective_emit_flags);
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_get_text_ptr")
