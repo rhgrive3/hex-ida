@@ -5656,7 +5656,7 @@ function passFoldSwitchIntoDoLoop(rs) {
       const c = rs[k].code;
       if (c.startsWith('switch')) { hasNestedSwitch = true; break; }
       if (c.charCodeAt(0) === 125 /* '}' */ && bodyDepth > 0) bodyDepth--;
-      if (bodyDepth === 0 && (rs[k].indent === ind || rs[k].indent === ind + 1)) {
+      if (bodyDepth === 0) {
         const lm = /^([A-Za-z_][A-Za-z0-9_]*):$/.exec(c);
         if (lm && gotoCases.has(lm[1])) labelPos.set(lm[1], k);
       }
