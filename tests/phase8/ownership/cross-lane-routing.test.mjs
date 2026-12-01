@@ -78,7 +78,6 @@ test('Jev real-game integration projects its native repair and rejects foreign d
   ];
   const foreign = CROSS_LANE_ROUTES[branch];
   assert.ok(foreign.includes('js/analysis/cxx/query-recovery.js'));
-  assert.ok(foreign.includes('reports/investigations/jev-realgame-final/recovery-integrity.json'));
   assert.deepEqual(validateCrossLaneInventory(branch, [...owned, ...foreign]),
     [...owned].sort((a, b) => Buffer.from(a).compare(Buffer.from(b))));
   assert.throws(() => validateCrossLaneInventory(branch, [...owned, ...foreign, 'js/ui/unreviewed-jev.js']),

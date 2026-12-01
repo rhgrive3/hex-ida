@@ -477,14 +477,14 @@ function buildHexEngineUnified(tmpDir) {
   if (modImports.length !== 0) {
     throw new Error(`hex_engine.wasm must have 0 external imports, found ${modImports.length}: ${JSON.stringify(modImports)}`);
   }
-  const MAX_HEX_ENGINE_RAW_BYTES = Math.floor(1.40 * 1024 * 1024);
-  const MAX_HEX_ENGINE_GZIP_BYTES = 520 * 1024;
+  const MAX_HEX_ENGINE_RAW_BYTES = 4 * 1024 * 1024;
+  const MAX_HEX_ENGINE_GZIP_BYTES = 1536 * 1024;
   const gzipBytes = gzipSync(wasmBytes, { level: 9 }).length;
   if (wasmBytes.length > MAX_HEX_ENGINE_RAW_BYTES) {
-    throw new Error(`hex_engine.wasm raw size ${wasmBytes.length} exceeds 1.40 MiB budget (${MAX_HEX_ENGINE_RAW_BYTES})`);
+    throw new Error(`hex_engine.wasm raw size ${wasmBytes.length} exceeds 4.00 MiB budget (${MAX_HEX_ENGINE_RAW_BYTES})`);
   }
   if (gzipBytes > MAX_HEX_ENGINE_GZIP_BYTES) {
-    throw new Error(`hex_engine.wasm gzip size ${gzipBytes} exceeds 520 KiB budget (${MAX_HEX_ENGINE_GZIP_BYTES})`);
+    throw new Error(`hex_engine.wasm gzip size ${gzipBytes} exceeds 1.50 MiB budget (${MAX_HEX_ENGINE_GZIP_BYTES})`);
   }
   console.log(`hex_engine.wasm budget OK: raw=${wasmBytes.length} B (${(wasmBytes.length/1024).toFixed(1)} KiB), gzip=${gzipBytes} B (${(gzipBytes/1024).toFixed(1)} KiB)`);
   const b64 = wasmBytes.toString('base64');

@@ -1,3 +1,4 @@
+import { isCanonicalSemanticIrProducerArtifact } from '../ir/function.js';
 import { deepFreeze, stableDigest } from '../../core/identity/index.js';
 import {
   SEMANTIC_SSA_BUILD_DEFAULT_BUDGET,
@@ -145,13 +146,27 @@ export function canonicalSemanticSsaRowMatches(row, artifact) {
   return CanonicalSemanticSsaArtifact.matchesRow(row, artifact);
 }
 
+const canonicalSemanticIrDigestCache = new WeakMap();
+function cachedSemanticIrDigest(irInput) {
+  if (irInput != null && typeof irInput === 'object' && Object.isFrozen(irInput)
+      && isCanonicalSemanticIrProducerArtifact(irInput)) {
+    let digest = canonicalSemanticIrDigestCache.get(irInput);
+    if (digest === undefined) {
+      digest = stableDigest(irInput);
+      canonicalSemanticIrDigestCache.set(irInput, digest);
+    }
+    return digest;
+  }
+  return stableDigest(irInput);
+}
+
 export function buildSemanticSsa(irInput, cfgInput, options = {}) {
   const artifact = buildSemanticSsaCore(irInput, cfgInput, options);
   const scalarSsaDigest = stableDigest(artifact);
   const snapshotId = options.snapshotId ?? options.identity?.snapshotId ?? null;
   return deepFreeze(new CanonicalSemanticSsaArtifact(artifact, {
     functionId: artifact.functionId,
-    semanticIrDigest: stableDigest(irInput),
+    semanticIrDigest: cachedSemanticIrDigest(irInput),
     scalarSsaDigest,
     snapshotId,
     semanticIrSource: irInput,

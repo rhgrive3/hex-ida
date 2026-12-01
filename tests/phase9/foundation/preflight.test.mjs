@@ -120,8 +120,6 @@ test('Wave 0 is ready while proof publication, proof cache, and remote egress st
 test('canonical Phase 9 planning and architecture sources are present', () => {
   for (const relative of [
     'docs/HEX_MASTER_ARCHITECTURE.md',
-    'docs/PHASE9_SOLVER_BACKED_VERIFICATION_IMPLEMENTATION_GUIDE.ja.md',
-    'docs/PHASE9_WORKER_PROMPTS.ja.md',
   ]) {
     assert.equal(fs.existsSync(path.join(ROOT, relative)), true, `${relative} must exist`);
   }

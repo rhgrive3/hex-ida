@@ -16,6 +16,8 @@ const FIXED = new Map([
   ['fseek', 3], ['ftell', 1], ['fgetpos', 2], ['fsetpos', 2],
   ['rewind', 1], ['feof', 1], ['ferror', 1], ['clearerr', 1],
   ['perror', 1], ['remove', 1], ['rename', 2], ['fileno', 1],
+  ['fdopen', 2], ['popen', 2], ['pclose', 1], ['freopen', 3],
+  ['fseeko', 3], ['ftello', 1], ['tmpfile', 0], ['setbuf', 2],
   ['getline', 3], ['getdelim', 4], ['setvbuf', 4],
   ['vprintf', 2], ['vfprintf', 3], ['vsprintf', 3], ['vsnprintf', 4],
   // string & memory
@@ -119,6 +121,25 @@ const FIXED = new Map([
   ['std::terminate', 0], ['std::ios_base::Init::Init', 1], ['std::ios_base::Init::~Init', 1],
   ['std::type_info::name', 1],
   ['Znwm', 1], ['Znam', 1], ['ZdlPv', 1], ['ZdaPv', 1], ['ZdlPvm', 2], ['ZdaPvm', 2],
+  // Objective-C ARC / runtime (fixed-arity ABI)
+  ['objc_retainAutoreleasedReturnValue', 1], ['objc_unsafeClaimAutoreleasedReturnValue', 1],
+  ['objc_autoreleaseReturnValue', 1], ['objc_autorelease', 1],
+  ['objc_retainAutorelease', 1], ['objc_retainAutoreleaseReturnValue', 1],
+  ['objc_storeStrong', 2], ['objc_loadWeakRetained', 1], ['objc_destroyWeak', 1],
+  ['objc_initWeak', 2], ['objc_copyWeak', 2], ['objc_moveWeak', 2], ['objc_storeWeak', 2],
+  ['objc_alloc', 1], ['objc_alloc_init', 1], ['objc_opt_new', 1], ['objc_opt_self', 1],
+  ['objc_opt_class', 1], ['objc_opt_isKindOfClass', 2], ['objc_opt_respondsToSelector', 2],
+  ['objc_sync_enter', 1], ['objc_sync_exit', 1],
+  ['objc_autoreleasePoolPush', 0], ['objc_autoreleasePoolPop', 1],
+  ['objc_enumerationMutation', 1], ['objc_exception_throw', 1],
+  // Swift runtime (fixed-arity ABI)
+  ['swift_bridgeObjectRetain', 1], ['swift_bridgeObjectRelease', 1],
+  ['swift_bridgeObjectRetain_n', 2], ['swift_bridgeObjectRelease_n', 2],
+  ['swift_retain', 1], ['swift_release', 1],
+  ['swift_deallocObject', 3], ['swift_weakDestroy', 1],
+  // GCD / libdispatch (fixed-arity ABI)
+  ['dispatch_async', 2], ['dispatch_sync', 2], ['dispatch_once', 2],
+  ['dispatch_release', 1], ['dispatch_retain', 1],
   // math (1-arg double/float/long double)
   ['fabs', 1], ['fabsf', 1], ['fabsl', 1],
   ['sqrt', 1], ['sqrtf', 1], ['sqrtl', 1],
@@ -162,12 +183,8 @@ const FIXED = new Map([
   // math (3-arg)
   ['fma', 3], ['fmaf', 3], ['remquo', 3], ['remquof', 3],
   ['sincos', 3], ['sincosf', 3],
-  // Objective-C ARC runtime
-  ['objc_storeStrong', 2], ['objc_storeWeak', 2], ['objc_copyWeak', 2], ['objc_moveWeak', 2],
-  ['objc_initWeak', 2], ['objc_destroyWeak', 1], ['objc_loadWeakRetained', 1], ['objc_loadWeak', 1],
-  ['objc_retain', 1], ['objc_release', 1], ['objc_autorelease', 1],
-  ['objc_retainAutoreleasedReturnValue', 1], ['objc_autoreleaseReturnValue', 1],
-  ['objc_retainAutorelease', 1], ['objc_retainAutoreleaseReturnValue', 1],
+  // Objective-C ARC runtime (supplementing entries already listed above)
+  ['objc_retain', 1], ['objc_release', 1], ['objc_loadWeak', 1],
 ]);
 
 const VARIADIC_MIN = new Map([
@@ -525,6 +542,14 @@ const SIGNATURES = new Map([
   ['fwrite', { retType: 'size', paramTypes: ['ptr', 'size', 'size', 'ptr'] }],
   ['fgets', { retType: 'ptr', paramTypes: ['ptr', 'int', 'ptr'] }],
   ['fputs', { retType: 'int', paramTypes: ['ptr', 'ptr'] }],
+  ['fdopen', { retType: 'ptr', paramTypes: ['int', 'ptr'] }],
+  ['popen', { retType: 'ptr', paramTypes: ['ptr', 'ptr'] }],
+  ['pclose', { retType: 'int', paramTypes: ['ptr'] }],
+  ['freopen', { retType: 'ptr', paramTypes: ['ptr', 'ptr', 'ptr'] }],
+  ['fseeko', { retType: 'int', paramTypes: ['ptr', 'long', 'int'] }],
+  ['ftello', { retType: 'long', paramTypes: ['ptr'] }],
+  ['tmpfile', { retType: 'ptr', paramTypes: [] }],
+  ['setbuf', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
   ['putchar', { retType: 'int', paramTypes: ['int'] }],
   ['getchar', { retType: 'int', paramTypes: [] }],
   ['fgetc', { retType: 'int', paramTypes: ['ptr'] }],
@@ -626,6 +651,48 @@ const SIGNATURES = new Map([
   ['longjmp', { retType: 'void', paramTypes: ['ptr', 'int'] }],
   ['longjmp_chk', { retType: 'void', paramTypes: ['ptr', 'int'] }],
   ['siglongjmp', { retType: 'void', paramTypes: ['ptr', 'int'] }],
+  // Objective-C ARC / runtime (fixed-arity ABI)
+  ['objc_retainAutoreleasedReturnValue', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_unsafeClaimAutoreleasedReturnValue', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_autoreleaseReturnValue', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_autorelease', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_retainAutorelease', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_retainAutoreleaseReturnValue', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_storeStrong', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
+  ['objc_loadWeakRetained', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_destroyWeak', { retType: 'void', paramTypes: ['ptr'] }],
+  ['objc_initWeak', { retType: 'ptr', paramTypes: ['ptr', 'ptr'] }],
+  ['objc_copyWeak', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
+  ['objc_moveWeak', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
+  ['objc_storeWeak', { retType: 'ptr', paramTypes: ['ptr', 'ptr'] }],
+  ['objc_alloc', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_alloc_init', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_opt_new', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_opt_self', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_opt_class', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['objc_opt_isKindOfClass', { retType: 'int', paramTypes: ['ptr', 'ptr'] }],
+  ['objc_opt_respondsToSelector', { retType: 'int', paramTypes: ['ptr', 'ptr'] }],
+  ['objc_sync_enter', { retType: 'int', paramTypes: ['ptr'] }],
+  ['objc_sync_exit', { retType: 'int', paramTypes: ['ptr'] }],
+  ['objc_autoreleasePoolPush', { retType: 'ptr', paramTypes: [] }],
+  ['objc_autoreleasePoolPop', { retType: 'void', paramTypes: ['ptr'] }],
+  ['objc_enumerationMutation', { retType: 'void', paramTypes: ['ptr'] }],
+  ['objc_exception_throw', { retType: 'void', paramTypes: ['ptr'] }],
+  // Swift runtime (fixed-arity ABI)
+  ['swift_bridgeObjectRetain', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['swift_bridgeObjectRelease', { retType: 'void', paramTypes: ['ptr'] }],
+  ['swift_bridgeObjectRetain_n', { retType: 'ptr', paramTypes: ['ptr', 'int'] }],
+  ['swift_bridgeObjectRelease_n', { retType: 'void', paramTypes: ['ptr', 'int'] }],
+  ['swift_retain', { retType: 'ptr', paramTypes: ['ptr'] }],
+  ['swift_release', { retType: 'void', paramTypes: ['ptr'] }],
+  ['swift_deallocObject', { retType: 'void', paramTypes: ['ptr', 'size', 'size'] }],
+  ['swift_weakDestroy', { retType: 'void', paramTypes: ['ptr'] }],
+  // GCD / libdispatch (fixed-arity ABI)
+  ['dispatch_async', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
+  ['dispatch_sync', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
+  ['dispatch_once', { retType: 'void', paramTypes: ['ptr', 'ptr'] }],
+  ['dispatch_release', { retType: 'void', paramTypes: ['ptr'] }],
+  ['dispatch_retain', { retType: 'void', paramTypes: ['ptr'] }],
 ]);
 
 export function normalizeExternalSymbol(name) {

@@ -151,6 +151,67 @@ function extractX86_64Bytes(insns) {
   return bytes;
 }
 
+function normalizeStackSlotAliases(inputLines) {
+  if (!Array.isArray(inputLines) || inputLines.length === 0) return inputLines;
+  const getText = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
+  const normHex = (hex) => hex.replace(/^0+(?=[0-9A-Fa-f])/, '').toUpperCase();
+  const varByHex = new Map();
+  const localByHex = new Map();
+  const varDeclared = new Set();
+
+  const varIdentRe = /\b(var_([0-9A-Fa-f]+))\b/g;
+  const localIdentRe = /\b(local_p?([0-9A-Fa-f]+))\b/g;
+  const simpleDeclRe = /^\s*(?:(?:const|volatile|register|static)\s+)*(?:(?:unsigned|signed|long|short|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*(?:\/\/.*)?$/;
+
+  for (const line of inputLines) {
+    const text = getText(line);
+    let m;
+    varIdentRe.lastIndex = 0;
+    while ((m = varIdentRe.exec(text)) !== null) {
+      const hex = normHex(m[2]);
+      if (!varByHex.has(hex)) varByHex.set(hex, m[1]);
+    }
+    localIdentRe.lastIndex = 0;
+    while ((m = localIdentRe.exec(text)) !== null) {
+      const hex = normHex(m[2]);
+      if (!localByHex.has(hex)) localByHex.set(hex, new Set());
+      localByHex.get(hex).add(m[1]);
+    }
+    const dm = simpleDeclRe.exec(text);
+    if (dm && /^var_[0-9A-Fa-f]+$/.test(dm[1])) {
+      varDeclared.add(dm[1]);
+    }
+  }
+
+  const aliasMap = new Map();
+  for (const [hex, varName] of varByHex.entries()) {
+    const locals = localByHex.get(hex);
+    if (!locals) continue;
+    for (const loc of locals) {
+      aliasMap.set(loc, varName);
+    }
+  }
+  if (aliasMap.size === 0) return inputLines;
+
+  const out = [];
+  for (const line of inputLines) {
+    const text = getText(line);
+    const dm = simpleDeclRe.exec(text);
+    if (dm && aliasMap.has(dm[1]) && varDeclared.has(aliasMap.get(dm[1]))) {
+      continue;
+    }
+    const replaced = text.replace(/\blocal_p?[0-9A-Fa-f]+\b/g, (tok) => aliasMap.get(tok) ?? tok);
+    if (typeof line === 'string') {
+      out.push(replaced);
+    } else if (line && typeof line === 'object') {
+      out.push(replaced === text ? line : { ...line, text: replaced });
+    } else {
+      out.push(line);
+    }
+  }
+  return out;
+}
+
 function tryWasmDecompile(model, opts) {
   const effectiveMode = getEngineMode(opts);
   if (effectiveMode === 'js') {
@@ -309,13 +370,22 @@ function tryWasmDecompile(model, opts) {
   if (
     opts?.preserveRegisterLevel !== true
     && typeof wasmRes.pseudocode === 'string'
-    && /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(wasmRes.pseudocode)
+    && (
+      /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m.test(wasmRes.pseudocode)
+      || /^[A-Za-z_][A-Za-z0-9_\s*]*?\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)\s*\{(?:\s*\/\/.*)?$/m.test(wasmRes.pseudocode)
+      || /\b(?:goto\s+\w+|stack_buf|local_sp_|phi_\d+|tmp_\d+|var_\w+)\b/.test(wasmRes.pseudocode)
+    )
   ) {
     try {
       const inputLines = Array.isArray(wasmRes.lines) && wasmRes.lines.length > 0
         ? wasmRes.lines
         : wasmRes.pseudocode.split('\n');
-      const lifted = liftReexecutableLines(inputLines);
+      const liftOpts = {};
+      if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
+      if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
+      if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
+      const normalizedLines = normalizeStackSlotAliases(inputLines);
+      const lifted = liftReexecutableLines(normalizedLines, liftOpts);
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
         const rendered = lifted.lines.map((line) => {
           if (typeof line === 'string') return line;

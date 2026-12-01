@@ -1,0 +1,150 @@
+name: arm64 non-decompile measurement
+
+on:
+  push:
+    branches: [arm64-non-decompile-supremacy]
+  workflow_dispatch:
+    inputs:
+      apple_only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-non-decompile-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  fixtures-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and fetch Linux arm64 fixtures
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu llvm > /dev/null
+          F=fx/linux; mkdir -p $F/codefuse
+          aarch64-linux-gnu-gcc -O2 -static -pthread tools/measure-arm64/libc-probe.c -lm -o $F/glibc_static
+          llvm-strip -o $F/glibc_static.stripped $F/glibc_static
+          python3 - <<'PY'
+          import json, shutil, subprocess
+          m = json.load(open('benchmarks/public/codefuse-arm64/manifest.json'))
+          picked = [c for c in m['cases'] if c['id'].endswith('_no_g')][::8][:10]
+          for c in picked:
+              n = c['id'].replace('/', '_')
+              shutil.copy('benchmarks/public/codefuse-arm64/' + c['binary'], f'fx/linux/codefuse/{n}.bin')
+              subprocess.run(['llvm-strip', '-o', f'fx/linux/codefuse/{n}.stripped', f'fx/linux/codefuse/{n}.bin'], check=True)
+          PY
+          mkdir -p w && cd w
+          pip download -q --no-deps --only-binary=:all: --platform manylinux2014_aarch64 --python-version 3.12 --implementation cp --abi cp312 zstandard==0.23.0 pyarrow==17.0.0 llvmlite==0.43.0
+          for x in *.whl; do python3 -m zipfile -e "$x" ex/; done
+          cd ..
+          cp "$(find w/ex -name 'backend_c*.so' | head -1)" $F/zstd.so
+          cp "$(find w/ex -name 'libarrow.so.*' -size +10M | head -1)" $F/libarrow.so
+          cp "$(find w/ex -name 'libllvmlite.so' | head -1)" $F/libllvmlite.so
+          llvm-strip -o $F/zstd.so.stripped $F/zstd.so
+          ls -la $F $F/codefuse
+      - uses: actions/upload-artifact@v4
+        with: { name: fx-linux, path: fx/linux, retention-days: 7 }
+
+  fixtures-apple:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build iOS arm64 / arm64e ObjC and Swift fixtures
+        run: |
+          set -euxo pipefail
+          F=fx/apple; mkdir -p $F
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          python3 tools/measure-arm64/gen-objc.py objc.m
+          for a in arm64 arm64e; do
+            xcrun clang -arch $a -isysroot "$SDK" -mios-version-min=15.0 -fobjc-arc -O1 -framework Foundation objc.m -o $F/objc_$a
+            strip -o $F/objc_$a.stripped $F/objc_$a
+          done
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios15.0 -O tools/measure-arm64/fixture.swift -o $F/swift_arm64
+          strip -o $F/swift_arm64.stripped $F/swift_arm64
+          nm -j $F/swift_arm64 | sort -u > n.txt
+          xcrun swift-demangle --compact < n.txt > d.txt
+          paste n.txt d.txt > $F/swift.tsv
+          FE=$(xcrun -f swift-frontend)
+          lipo -thin arm64 "$FE" -output $F/swift-frontend.arm64 || cp "$FE" $F/swift-frontend.arm64
+          ls -la $F; file $F/*
+      - uses: actions/upload-artifact@v4
+        with: { name: fx-apple, path: fx/apple, retention-days: 7 }
+
+  measure-linux:
+    needs: [fixtures-linux]
+    if: ${{ !inputs.apple_only && !contains(github.event.head_commit.message, '[apple-only]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        lane: [names-glibc-static, names-codefuse-stripped, scale-zstd, scale-arrow, scale-llvmlite, ui-zstd]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: fx-linux, path: fx/linux }
+      - name: Tools
+        run: sudo apt-get install -y -qq llvm time > /dev/null
+      - name: Playwright (UI lanes only)
+        if: startsWith(matrix.lane, 'ui-')
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium
+      - name: Run lane
+        env:
+          FX: fx
+          OUT: out/${{ matrix.lane }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: bash tools/measure-arm64/run-lane.sh ${{ matrix.lane }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: res-${{ matrix.lane }}
+          path: out
+          retention-days: 7
+
+  measure-apple:
+    needs: [fixtures-linux, fixtures-apple]
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        lane: [names-objc, names-arm64e-swift, scale-swift-frontend, ui-objc]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: fx-linux, path: fx/linux }
+      - uses: actions/download-artifact@v4
+        with: { name: fx-apple, path: fx/apple }
+      - name: Tools
+        run: sudo apt-get install -y -qq llvm time > /dev/null
+      - name: Playwright (UI lanes only)
+        if: startsWith(matrix.lane, 'ui-')
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium
+      - name: Run lane
+        env:
+          FX: fx
+          OUT: out/${{ matrix.lane }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: bash tools/measure-arm64/run-lane.sh ${{ matrix.lane }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: res-${{ matrix.lane }}
+          path: out
+          retention-days: 7

@@ -264,6 +264,8 @@
       enter, note, base, kill, clear, control,
       get generation() { return generation; },
       get pendingEntries() { return branchEntries.size + entryKills.size; },
+      get branchEntryCount() { return branchEntries.size; },
+      entryKillsSnapshot() { return entryKills.size > 0 ? entryKills : null; },
       get pairWindow() { return window; },
     };
   }

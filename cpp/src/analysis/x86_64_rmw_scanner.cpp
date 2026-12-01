@@ -158,7 +158,7 @@ DecodedInsn decode_x86_64_insn(const uint8_t* code, uint32_t code_len, uint32_t 
   bool need_modrm = false;
   uint32_t imm_size = 0u;
   bool check_grp3_imm = false;
-  const uint32_t imm_z = d.has_66 ? 2u : 4u;
+  const uint32_t imm_z = (!d.rex_w && d.has_66) ? 2u : 4u;
   const uint32_t imm_v = d.rex_w ? 8u : (d.has_66 ? 2u : 4u);
 
   // 3. VEX 2-byte (0xC5) / 3-byte (0xC4)
@@ -895,9 +895,18 @@ uint32_t scan_x86_64_rmw_core(
     }
 
     // 5. Other GP register write invalidates pending loads using that register as base_reg
+    //    and (except cmovcc clamp) invalidates pending GP loads targeting that value register.
     const uint8_t written_gp = get_other_gp_write_reg(d);
     if (written_gp < 16u) {
       invalidate_base_reg(written_gp);
+      const bool is_cmovcc = !d.is_vex && d.map == 1u && d.opcode >= 0x40u && d.opcode <= 0x4Fu;
+      if (!is_cmovcc) {
+        for (uint32_t i = 0u; i < kMaxPending; ++i) {
+          if (pending[i].active && !pending[i].is_float && pending[i].reg == written_gp) {
+            pending[i].active = false;
+          }
+        }
+      }
     }
 
     insn_idx++;

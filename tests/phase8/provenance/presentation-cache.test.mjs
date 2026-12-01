@@ -56,7 +56,7 @@ for (const architecture of ['x86_64', 'riscv64']) test(`C4-03 ${architecture} re
       architectureSemanticVersion:current.versions.architectureSemantic, abiSemanticVersion:current.versions.abiSemantic,
       semanticSchemaVersion:OLD_SCHEMA,
       config:{ address:String(options.address), length:options.length, architecture, abiId:options.abiId, platform:'linux',
-        decoderSemanticVersion:decoderVersion, analysisVersion:current.producerVersion, functionPrototype:null,
+        decoderSemanticVersion:decoderVersion, analysisVersion:current.producerVersion, name:options.name ?? null, functionPrototype:null,
         dataEndianness:'little', instructionEndianness:'little', ...(options.riscvIsa ? { riscvIsa:options.riscvIsa } : {}) },
       keyExtras:{ decoderContract:architecture === 'x86_64' ? 'x86-64-decoded-instruction/v1' : 'riscv64-decoded-instruction/v1',
         decoderSemanticVersion:decoderVersion, semanticRoute:'machine-effects>semantic-ir-v2>cfg>ssa>memoryssa>compat>shared-decompiler' },

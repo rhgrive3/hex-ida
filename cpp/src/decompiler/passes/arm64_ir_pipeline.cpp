@@ -2733,11 +2733,22 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
     }
     case OP_SHL:
     case OP_LSR: {
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
-      emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
-      w.puts(ins.op == OP_SHL ? " << " : " >> ");
       const IrInst& s1 = ctx.insts[ins.src1];
       const uint32_t sh_mask = w32 ? 31u : 63u;
+      if (ins.op == OP_SHL && s1.op == OP_CONST && (s1.imm & sh_mask) == 1u) {
+        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+        w.puts("2 * ");
+        emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
+        if (w32) w.putc(')');
+        return;
+      }
+      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+      if (ins.op == OP_LSR) {
+        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+        else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
+      }
+      emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
+      w.puts(ins.op == OP_SHL ? " << " : " >> ");
       if (s1.op == OP_CONST) {
         w.put_u64_dec(s1.imm & sh_mask);
       } else {
@@ -2918,7 +2929,7 @@ static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins
     else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
     emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
     w.puts(" / ");
-    w.put_i64_dec(sb);
+    emit_typed_operand(ctx, w, ins.src1, ins.width, true, dg);
     w.putc(')');
     return;
   }

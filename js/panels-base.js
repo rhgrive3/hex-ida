@@ -920,9 +920,16 @@ function xrefKind(k) {
 }
 
 function pickCodeRegion(app) {
+  if (typeof app?.codeRegion === 'function') {
+    const chosen = app.codeRegion();
+    if (chosen) return chosen;
+  }
   const regions = app.store.get('regions') || [];
-  return regions.find((r) => r.section === '__text' && r.size > 0n) ||
-         regions.find((r) => r.exec && r.size > 0n) || null;
+  const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
+  if (text) return text;
+  const execs = regions.filter((r) => r.exec && r.size > 0n);
+  if (!execs.length) return null;
+  return execs.reduce((a, b) => (BigInt(b.size) > BigInt(a.size) ? b : a));
 }
 
 /* ── 命令の詳細（このアプリの主役） ──────────────────────── */

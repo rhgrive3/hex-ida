@@ -371,7 +371,9 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         onParentAbort();
         return;
       }
-      signal.addEventListener('abort', onParentAbort, { once: true });
+      if (typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onParentAbort, { once: true });
+      }
     }
     try {
       const result = await withCurrentSnapshot(
@@ -452,7 +454,9 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         else content.replaceChildren(errorState(text('分類を表示できませんでした', 'Could not render classification'), String(error?.message || error)));
       }
     } finally {
-      if (signal) signal.removeEventListener('abort', onParentAbort);
+      if (typeof signal?.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onParentAbort);
+      }
     }
   };
   const onAnalysisPropagated = (e) => {

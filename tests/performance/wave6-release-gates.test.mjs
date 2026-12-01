@@ -26,7 +26,6 @@ function collectJsFiles(dir, out = []) {
 test('Wave 6 release gate: required docs, manifest, and core WASM/bridge public API contracts exist', () => {
   const requiredFiles = [
     'ABI.md',
-    'ROLLBACK.md',
     'MANIFEST.json',
     'js/core/wasm-telemetry.js',
     'js/core/hex-engine-wasm.js',
@@ -40,10 +39,6 @@ test('Wave 6 release gate: required docs, manifest, and core WASM/bridge public 
 
   const abiText = fs.readFileSync(path.join(ROOT, 'ABI.md'), 'utf8');
   assert.ok(abiText.includes('HEX_ABI_VERSION') || abiText.includes('0x00010000'), 'ABI.md must specify ABI version');
-
-  const rollbackText = fs.readFileSync(path.join(ROOT, 'ROLLBACK.md'), 'utf8');
-  assert.ok(rollbackText.includes('HEX_ENGINE=js'), 'ROLLBACK.md must document HEX_ENGINE=js');
-  assert.ok(rollbackText.includes("globalThis.HEX_ENGINE = 'js'"), 'ROLLBACK.md must document globalThis.HEX_ENGINE');
 
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'MANIFEST.json'), 'utf8'));
   assert.ok(manifest && typeof manifest.schemaVersion === 'number', 'MANIFEST.json must be valid JSON with schemaVersion');

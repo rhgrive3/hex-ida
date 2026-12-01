@@ -899,9 +899,8 @@ function divideTermBySize(rawTerm, D, varTypes) {
           && (isSafe64OrSignedExpr(lhs, varTypes) || (rhsIs64 && isSafeAnyIntExpr(lhs, varTypes)))) {
         const q = rhsLit / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(lhs, varTypes), isZero: false };
-        const lhsClean = stripRedundantU64Cast(lhs, varTypes);
-        const lhsStr = isUnaryExpr(lhsClean) ? lhsClean : `(${lhsClean})`;
-        return { expr: `${lhsStr} * ${q}`, isZero: false };
+        const lhsStr = isUnaryExpr(lhs) ? lhs : `(${lhs})`;
+        return { expr: `${lhsStr} * ${rhsIs64 ? `${q}ULL` : q}`, isZero: false };
       }
       const lhsLit = parseIntLiteral(lhs);
       const lhsIs64 = LIT_64_SUFFIX_RE.test(lhs.trim());
@@ -909,9 +908,8 @@ function divideTermBySize(rawTerm, D, varTypes) {
           && (isSafe64OrSignedExpr(rhs, varTypes) || (lhsIs64 && isSafeAnyIntExpr(rhs, varTypes)))) {
         const q = lhsLit / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(rhs, varTypes), isZero: false };
-        const rhsClean = stripRedundantU64Cast(rhs, varTypes);
-        const rhsStr = isUnaryExpr(rhsClean) ? rhsClean : `(${rhsClean})`;
-        return { expr: `${rhsStr} * ${q}`, isZero: false };
+        const rhsStr = isUnaryExpr(rhs) ? rhs : `(${rhs})`;
+        return { expr: `${rhsStr} * ${lhsIs64 ? `${q}ULL` : q}`, isZero: false };
       }
     }
   }
@@ -1215,18 +1213,726 @@ function isSimplePointerSourceRhs(rhs, existingPtrs, candidates) {
   return null;
 }
 
+/* ── DWARF struct/union field-access rewriting pass ─────────────────── */
+
+const DWARF_FLOAT_ELEM_RE = /^(?:float|double)$/;
+
+function normalizeDwarfTypeMap(raw) {
+  if (!raw) return null;
+  if (raw instanceof Map) return raw.size > 0 ? raw : null;
+  if (typeof raw === 'object') {
+    const map = new Map();
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof k === 'string' && k && v && typeof v === 'object') map.set(k, v);
+    }
+    return map.size > 0 ? map : null;
+  }
+  return null;
+}
+
+function lookupDwarfStruct(dwarfMap, rawName) {
+  if (!dwarfMap || typeof rawName !== 'string' || !rawName) return null;
+  const direct = dwarfMap.get(rawName);
+  if (direct) return direct;
+  const stripped = rawName
+    .replace(/^(?:const|volatile)\s+/g, '')
+    .replace(/^(?:struct|union|class)\s+/, '')
+    .trim();
+  return stripped ? (dwarfMap.get(stripped) || null) : null;
+}
+
+function extractStructNameFromPtrType(typeStr, dwarfMap) {
+  if (typeof typeStr !== 'string' || !dwarfMap) return null;
+  const t = normType(typeStr);
+  if (!t.endsWith('*') || t.endsWith('**')) return null;
+  const base = t.slice(0, -1).trim();
+  const isConst = /^const\s+/.test(base);
+  const def = lookupDwarfStruct(dwarfMap, base);
+  if (!def) return null;
+  return { structName: def.name, def, isConst };
+}
+
+function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, derefIsFloat, depth = 0) {
+  if (depth > 8 || byteOffset < 0 || derefSize <= 0) return null;
+  const def = lookupDwarfStruct(dwarfMap, structName);
+  if (!def || !Array.isArray(def.fields) || def.fields.length === 0) return null;
+
+  if (def.kind === 'union') {
+    let fallback = null;
+    for (const f of def.fields) {
+      if (!f || f.isBitfield || f.offset !== byteOffset) continue;
+      if (f.isStruct && f.structName) {
+        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, 0, derefSize, derefIsFloat, depth + 1);
+        if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field };
+      }
+      const fSize = f.isPointer ? 8 : (f.size || 0);
+      if (fSize === derefSize && !f.isArray) {
+        if (Boolean(f.isFloat) === Boolean(derefIsFloat)) {
+          return { path: f.name, field: f };
+        }
+        if (!fallback) fallback = { path: f.name, field: f };
+      }
+    }
+    return fallback;
+  }
+
+  for (const f of def.fields) {
+    if (!f || f.isBitfield) continue;
+    if (f.offset === byteOffset) {
+      if (f.isStruct && f.structName) {
+        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, 0, derefSize, derefIsFloat, depth + 1);
+        if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field };
+        continue;
+      }
+      if (f.isArray && f.elemSize > 0) {
+        if (f.elemStruct) {
+          const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, 0, derefSize, derefIsFloat, depth + 1);
+          if (sub) return { path: `${f.name}[0].${sub.path}`, field: sub.field };
+        } else if (f.elemSize === derefSize) {
+          return {
+            path: `${f.name}[0]`,
+            field: {
+              ...f,
+              size: f.elemSize,
+              type: f.elemType || f.type,
+              isPointer: Boolean(f.elemIsPointer),
+              pointeeStruct: f.elemPointeeStruct || null,
+            },
+            isArrayElem: true,
+          };
+        }
+        continue;
+      }
+      const fSize = f.isPointer ? 8 : (f.size || 0);
+      if (fSize === derefSize) {
+        return { path: f.name, field: f };
+      }
+    }
+  }
+
+  for (const f of def.fields) {
+    if (!f || f.isBitfield || f.offset == null) continue;
+    if (f.isStruct && f.structName && f.size > 0 && byteOffset > f.offset && byteOffset < f.offset + f.size) {
+      const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, byteOffset - f.offset, derefSize, derefIsFloat, depth + 1);
+      if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field };
+    }
+    if (f.isArray && f.elemSize > 0 && byteOffset >= f.offset && (f.size <= 0 || byteOffset < f.offset + f.size)) {
+      const rel = byteOffset - f.offset;
+      const idx = Math.floor(rel / f.elemSize);
+      const rem = rel % f.elemSize;
+      if (idx >= 0 && (f.arrayLen == null || idx < f.arrayLen)) {
+        if (f.elemStruct) {
+          const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, rem, derefSize, derefIsFloat, depth + 1);
+          if (sub) return { path: `${f.name}[${idx}].${sub.path}`, field: sub.field };
+        } else if (rem === 0 && f.elemSize === derefSize) {
+          return {
+            path: `${f.name}[${idx}]`,
+            field: {
+              ...f,
+              size: f.elemSize,
+              type: f.elemType || f.type,
+              isPointer: Boolean(f.elemIsPointer),
+              pointeeStruct: f.elemPointeeStruct || null,
+            },
+            isArrayElem: true,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const BYTE_PTR_CAST_PREFIX_RE = /^\(\s*(?:const\s+)?(?:uint8_t|int8_t|unsigned\s+char|signed\s+char|char|_BYTE|__int8|unsigned\s+__int8)\s*\*\s*\)\s*/;
+
+function unwrapDwarfAddrExpr(expr) {
+  let t = stripOuterParens(expr);
+  for (;;) {
+    let m = U64_CAST_PREFIX_RE.exec(t) || BYTE_PTR_CAST_PREFIX_RE.exec(t);
+    if (!m) break;
+    const rest = t.slice(m[0].length).trim();
+    if (!isUnaryExpr(rest)) break;
+    t = stripOuterParens(rest);
+  }
+  return t;
+}
+
+function decomposeDwarfAddrExpr(addrExpr, X) {
+  const unwrapped = unwrapDwarfAddrExpr(addrExpr);
+  const terms = splitAdditiveTerms(unwrapped);
+  if (!terms) return null;
+  let foundIdx = -1;
+  for (let i = 0; i < terms.length; i++) {
+    const t = unwrapDwarfAddrExpr(terms[i].expr);
+    if (t === X) {
+      if (terms[i].sign !== '+' || foundIdx >= 0) return null;
+      foundIdx = i;
+    } else if (containsIdent(terms[i].expr, X)) {
+      return null;
+    }
+  }
+  if (foundIdx < 0) return null;
+  const offsetTerms = terms.filter((_, idx) => idx !== foundIdx);
+  return { offsetTerms };
+}
+
+function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSize, derefIsFloat, varTypes) {
+  const def = lookupDwarfStruct(dwarfMap, structName);
+  if (!def) return null;
+
+  let constOff = 0n;
+  const dynTerms = [];
+  for (const term of offsetTerms) {
+    const lit = parseIntLiteral(stripOuterParens(term.expr));
+    if (lit !== null) {
+      constOff += term.sign === '-' ? -lit : lit;
+    } else {
+      dynTerms.push(term);
+    }
+  }
+
+  // Case 1: Pure constant offset -> `base->field` (or `base->nested.field`)
+  if (dynTerms.length === 0) {
+    if (constOff < 0n || constOff > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    const res = resolveDwarfFieldAtOffset(dwarfMap, def.name, Number(constOff), derefSize, derefIsFloat);
+    if (!res) return null;
+    return { expr: `${baseName}->${res.path}`, field: res.field };
+  }
+
+  // Case 2: Struct array-field indexing (e.g. `g->adjList[v2]`)
+  if (constOff >= 0n && constOff <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    const cOff = Number(constOff);
+    for (const f of def.fields || []) {
+      if (!f || f.isBitfield || !f.isArray || !f.elemSize || f.elemSize <= 0) continue;
+      if (cOff < f.offset || (f.size > 0 && cOff >= f.offset + f.size)) continue;
+      const div = divideOffsetsBySize(dynTerms, BigInt(f.elemSize), varTypes);
+      if (!div || div.isZero) continue;
+      const rem = cOff - f.offset;
+      if (f.elemStruct) {
+        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, rem, derefSize, derefIsFloat);
+        if (sub) return { expr: `${baseName}->${f.name}[${div.text}].${sub.path}`, field: sub.field };
+      } else if (rem === 0 && f.elemSize === derefSize) {
+        return {
+          expr: `${baseName}->${f.name}[${div.text}]`,
+          field: {
+            ...f,
+            size: f.elemSize,
+            type: f.elemType || f.type,
+            isPointer: Boolean(f.elemIsPointer),
+            pointeeStruct: f.elemPointeeStruct || null,
+          },
+        };
+      }
+    }
+  }
+
+  // Case 3: Array-of-structs indexing (e.g. `pts[v1].x`)
+  if (def.byteSize > 0 && constOff >= 0n && constOff < BigInt(def.byteSize)) {
+    const div = divideOffsetsBySize(dynTerms, BigInt(def.byteSize), varTypes);
+    if (div && !div.isZero) {
+      const res = resolveDwarfFieldAtOffset(dwarfMap, def.name, Number(constOff), derefSize, derefIsFloat);
+      if (res) return { expr: `${baseName}[${div.text}].${res.path}`, field: res.field };
+    }
+  }
+
+  return null;
+}
+
+function dwarfScalarFieldCType(typeStr, size, isFloat) {
+  if (isFloat || typeStr === 'float' || typeStr === 'double') {
+    return size === 4 ? 'float' : 'double';
+  }
+  const unsigned = /\b(?:unsigned|uint8_t|uint16_t|uint32_t|uint64_t|uint64|size_t|uintptr_t)\b/.test(String(typeStr || ''));
+  if (size === 1) return unsigned ? 'uint8_t' : 'int8_t';
+  if (size === 2) return unsigned ? 'uint16_t' : 'int16_t';
+  if (size === 4) return unsigned ? 'uint32_t' : 'int32_t';
+  if (size === 8) return unsigned ? 'uint64_t' : 'int64_t';
+  return 'uint8_t';
+}
+
+function formatDwarfFieldDecl(dwarfMap, referenced, f) {
+  if (f.isStruct && f.structName) {
+    const dep = lookupDwarfStruct(dwarfMap, f.structName);
+    if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} ${f.name};`;
+    return f.size > 0 ? `uint8_t ${f.name}[${f.size}];` : null;
+  }
+  if (f.isPointer) {
+    if (f.pointeeStruct) {
+      const dep = lookupDwarfStruct(dwarfMap, f.pointeeStruct);
+      if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} *${f.name};`;
+    }
+    return `void *${f.name};`;
+  }
+  if (f.isArray && f.arrayLen > 0) {
+    if (f.elemStruct) {
+      const dep = lookupDwarfStruct(dwarfMap, f.elemStruct);
+      if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} ${f.name}[${f.arrayLen}];`;
+    }
+    if (f.elemIsPointer) {
+      if (f.elemPointeeStruct) {
+        const dep = lookupDwarfStruct(dwarfMap, f.elemPointeeStruct);
+        if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} *${f.name}[${f.arrayLen}];`;
+      }
+      return `void *${f.name}[${f.arrayLen}];`;
+    }
+    if (f.elemSize > 0) {
+      const ct = dwarfScalarFieldCType(f.elemType, f.elemSize, false);
+      return `${ct} ${f.name}[${f.arrayLen}];`;
+    }
+    return f.size > 0 ? `uint8_t ${f.name}[${f.size}];` : null;
+  }
+  if (f.size > 0) {
+    const ct = dwarfScalarFieldCType(f.type, f.size, Boolean(f.isFloat));
+    return `${ct} ${f.name};`;
+  }
+  return null;
+}
+
+function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames) {
+  const referenced = new Set();
+  const valueDeps = new Map();
+  const queue = [...rootStructNames];
+  while (queue.length > 0) {
+    const name = queue.shift();
+    const def = lookupDwarfStruct(dwarfMap, name);
+    if (!def || referenced.has(def.name)) continue;
+    referenced.add(def.name);
+    const deps = new Set();
+    valueDeps.set(def.name, deps);
+    for (const f of def.fields || []) {
+      if (!f || f.isBitfield) continue;
+      if (f.isStruct && f.structName && lookupDwarfStruct(dwarfMap, f.structName)) {
+        const depDef = lookupDwarfStruct(dwarfMap, f.structName);
+        deps.add(depDef.name);
+        if (!referenced.has(depDef.name)) queue.push(depDef.name);
+      }
+      if (f.elemStruct && lookupDwarfStruct(dwarfMap, f.elemStruct)) {
+        const depDef = lookupDwarfStruct(dwarfMap, f.elemStruct);
+        deps.add(depDef.name);
+        if (!referenced.has(depDef.name)) queue.push(depDef.name);
+      }
+      if (f.pointeeStruct && lookupDwarfStruct(dwarfMap, f.pointeeStruct)) {
+        const depDef = lookupDwarfStruct(dwarfMap, f.pointeeStruct);
+        if (!referenced.has(depDef.name)) queue.push(depDef.name);
+      }
+      if (f.elemPointeeStruct && lookupDwarfStruct(dwarfMap, f.elemPointeeStruct)) {
+        const depDef = lookupDwarfStruct(dwarfMap, f.elemPointeeStruct);
+        if (!referenced.has(depDef.name)) queue.push(depDef.name);
+      }
+    }
+  }
+  if (referenced.size === 0) return [];
+
+  const ordered = [];
+  const visited = new Set();
+  const visiting = new Set();
+  const visit = (name) => {
+    if (visited.has(name) || visiting.has(name)) return;
+    visiting.add(name);
+    for (const dep of valueDeps.get(name) || []) visit(dep);
+    visiting.delete(name);
+    visited.add(name);
+    ordered.push(name);
+  };
+  for (const name of [...referenced].sort()) visit(name);
+
+  const mkRec = (code, indent = 0) => ({
+    src: null,
+    indent,
+    code,
+    lits: [],
+    cmt: '',
+    blank: false,
+    kind: 'decl',
+    removed: false,
+  });
+
+  const out = [mkRec('#include <stdint.h>')];
+  for (const name of ordered) {
+    const def = lookupDwarfStruct(dwarfMap, name);
+    if (!def) continue;
+    out.push(mkRec(`${def.kind} ${def.name};`));
+  }
+
+  for (const name of ordered) {
+    const def = lookupDwarfStruct(dwarfMap, name);
+    if (!def) continue;
+    const guard = `__HEX_DWARF_TYPE_${def.name}`;
+    out.push(mkRec(`#ifndef ${guard}`));
+    out.push(mkRec(`#define ${guard}`));
+    out.push(mkRec(`${def.kind} ${def.name} {`));
+    if (def.kind === 'union') {
+      let maxFieldSize = 0;
+      for (const f of def.fields || []) {
+        if (!f || f.isBitfield) continue;
+        const decl = formatDwarfFieldDecl(dwarfMap, referenced, f);
+        if (decl) {
+          out.push(mkRec(decl, 1));
+          const fSz = f.isPointer ? 8 : (f.size || 0);
+          if (fSz > maxFieldSize) maxFieldSize = fSz;
+        }
+      }
+      if (def.byteSize > maxFieldSize) {
+        out.push(mkRec(`uint8_t __raw[${def.byteSize}];`, 1));
+      }
+    } else {
+      const sortedFields = (def.fields || [])
+        .filter((f) => f && !f.isBitfield && typeof f.offset === 'number' && f.offset >= 0)
+        .sort((a, b) => a.offset - b.offset);
+      let curOff = 0;
+      for (const f of sortedFields) {
+        const fSz = f.isPointer ? 8 : (f.size || 0);
+        if (fSz <= 0 || f.offset < curOff) continue;
+        if (f.offset > curOff) {
+          out.push(mkRec(`uint8_t __pad_${curOff}[${f.offset - curOff}];`, 1));
+          curOff = f.offset;
+        }
+        const decl = formatDwarfFieldDecl(dwarfMap, referenced, f);
+        if (!decl) continue;
+        out.push(mkRec(decl, 1));
+        curOff += fSz;
+      }
+      if (def.byteSize > curOff) {
+        out.push(mkRec(`uint8_t __pad_end[${def.byteSize - curOff}];`, 1));
+      }
+    }
+    out.push(mkRec('};'));
+    out.push(mkRec('#endif'));
+  }
+  return out;
+}
+
+function rewriteDwarfStructs(recs, options = {}) {
+  const dwarfMap = normalizeDwarfTypeMap(options.dwarfTypes);
+  if (!dwarfMap) return null;
+
+  const span = findFunctionSpan(recs);
+  if (!span) return null;
+  const { sigIdx, openIdx, closeIdx } = span;
+  const sig = parseSignature(recs[sigIdx].code);
+  if (!sig) return null;
+
+  const bodyIndices = [];
+  for (let i = openIdx + 1; i < closeIdx; i++) {
+    const r = recs[i];
+    if (!r || r.removed || r.blank) continue;
+    bodyIndices.push(i);
+  }
+  if (bodyIndices.length === 0) return null;
+
+  const varTypes = new Map();
+  const localDecls = new Map();
+  for (const p of sig.params) varTypes.set(p.name, p.type);
+  for (const idx of bodyIndices) {
+    const d = parseLocalDecl(recs[idx].code);
+    if (!d) continue;
+    localDecls.set(d.name, { idx, decl: d });
+    varTypes.set(d.name, d.kind === 'array' ? `${d.type} *` : d.type);
+  }
+
+  const structVars = new Map();
+  const fnDwarf = options.functionDwarfTypes || null;
+  const fnProto = options.functionPrototype || null;
+
+  sig.params.forEach((p, idx) => {
+    let match = null;
+    if (fnDwarf?.params) {
+      const byName = fnDwarf.params[p.name];
+      const byIdx = byName || Object.values(fnDwarf.params).find((x) => x && x.paramIndex === idx);
+      if (byIdx?.structName) {
+        const def = lookupDwarfStruct(dwarfMap, byIdx.structName);
+        if (def) match = { structName: def.name, def, isConst: Boolean(byIdx.isConst) };
+      }
+    }
+    if (!match && Array.isArray(fnProto?.params)) {
+      const pp = fnProto.params.find((x) => x && x.name === p.name) || fnProto.params[idx];
+      if (pp?.type) match = extractStructNameFromPtrType(pp.type, dwarfMap);
+    }
+    if (!match) {
+      match = extractStructNameFromPtrType(p.type, dwarfMap);
+    }
+    if (match) {
+      structVars.set(p.name, { ...match, isParam: true, paramIndex: idx, declIdx: -1 });
+    }
+  });
+
+  if (fnDwarf?.locals) {
+    for (const [lName, lInfo] of Object.entries(fnDwarf.locals)) {
+      if (structVars.has(lName) || !localDecls.has(lName)) continue;
+      const def = lookupDwarfStruct(dwarfMap, lInfo?.structName);
+      if (!def) continue;
+      const ld = localDecls.get(lName);
+      structVars.set(lName, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: Boolean(lInfo.isConst) });
+    }
+  }
+
+  if (structVars.size === 0) return null;
+
+  const addrTaken = new Set();
+  for (const idx of bodyIndices) {
+    const code = recs[idx].code;
+    for (const m of code.matchAll(/&\s*([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+      addrTaken.add(m[1]);
+    }
+  }
+
+  const canPromoteLocal = (name) => {
+    if (structVars.has(name) || addrTaken.has(name)) return false;
+    const ld = localDecls.get(name);
+    if (!ld) return false;
+    return INT64_TYPE_RE.test(ld.decl.type) || ld.decl.type === 'void *' || ld.decl.type === 'const void *';
+  };
+
+  for (let pass = 0; pass < 4; pass++) {
+    let added = false;
+    for (const [name, ld] of localDecls) {
+      if (!canPromoteLocal(name) || !ld.decl.init) continue;
+      const rhs = unwrapU64Cast(ld.decl.init);
+      if (structVars.has(rhs)) {
+        const srcInfo = structVars.get(rhs);
+        structVars.set(name, {
+          structName: srcInfo.structName,
+          def: srcInfo.def,
+          isParam: false,
+          paramIndex: -1,
+          declIdx: ld.idx,
+          isConst: srcInfo.isConst,
+        });
+        added = true;
+      }
+    }
+    const candidateAssignments = new Map();
+    const selfRefDerefs = new Map();
+    for (const idx of bodyIndices) {
+      if (parseLocalDecl(recs[idx].code)) continue;
+      const asgM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(recs[idx].code);
+      if (!asgM) continue;
+      const lhs = asgM[1];
+      if (!canPromoteLocal(lhs)) continue;
+      const rhsRaw = asgM[2].trim();
+      if (!candidateAssignments.has(lhs)) candidateAssignments.set(lhs, new Set());
+      const bucket = candidateAssignments.get(lhs);
+      if (rhsRaw === '0' || rhsRaw === '0ULL' || rhsRaw === 'NULL') continue;
+      const rhsUnwrapped = unwrapU64Cast(rhsRaw);
+      if (structVars.has(rhsUnwrapped)) {
+        bucket.add(structVars.get(rhsUnwrapped).structName);
+        continue;
+      }
+      const spans = findDerefAndCastSpans(rhsRaw);
+      if (spans.length === 1 && spans[0].kind === 'deref' && spans[0].start === 0 && spans[0].end === rhsRaw.length) {
+        const sp = spans[0];
+        const derefSize = ELEM_SIZE.get(sp.elem) ?? 0;
+        let resolvedStruct = null;
+        for (const [svName, svInfo] of structVars) {
+          if (!containsIdent(sp.operand, svName)) continue;
+          const dec = (!sp.parenthesized && unwrapDwarfAddrExpr(sp.operand) === svName)
+            ? { offsetTerms: [] }
+            : decomposeDwarfAddrExpr(sp.operand, svName);
+          if (!dec) continue;
+          const acc = resolveDwarfAccess(dwarfMap, svInfo.structName, svName, dec.offsetTerms, derefSize, DWARF_FLOAT_ELEM_RE.test(sp.elem), varTypes);
+          if (acc?.field?.pointeeStruct) {
+            resolvedStruct = acc.field.pointeeStruct;
+            break;
+          }
+        }
+        if (resolvedStruct) {
+          bucket.add(resolvedStruct);
+          continue;
+        }
+        // Defer self-referential deref `lhs = *(uint64 *)(lhs + off)` until candidate struct is known
+        if (containsIdent(sp.operand, lhs)) {
+          if (!selfRefDerefs.has(lhs)) selfRefDerefs.set(lhs, []);
+          selfRefDerefs.get(lhs).push(sp);
+          continue;
+        }
+      }
+      bucket.add('__BAD__');
+    }
+    for (const [lhs, bucket] of candidateAssignments) {
+      if (bucket.size === 1 && !bucket.has('__BAD__')) {
+        const sName = [...bucket][0];
+        const def = lookupDwarfStruct(dwarfMap, sName);
+        const ld = localDecls.get(lhs);
+        if (!def || !ld) continue;
+        // Verify any deferred self-referential derefs resolve to a pointer to the same struct
+        const deferred = selfRefDerefs.get(lhs) || [];
+        let selfOk = true;
+        for (const sp of deferred) {
+          const derefSize = ELEM_SIZE.get(sp.elem) ?? 0;
+          const dec = (!sp.parenthesized && unwrapDwarfAddrExpr(sp.operand) === lhs)
+            ? { offsetTerms: [] }
+            : decomposeDwarfAddrExpr(sp.operand, lhs);
+          if (!dec) { selfOk = false; break; }
+          const acc = resolveDwarfAccess(dwarfMap, def.name, lhs, dec.offsetTerms, derefSize, DWARF_FLOAT_ELEM_RE.test(sp.elem), varTypes);
+          if (!acc?.field?.pointeeStruct || lookupDwarfStruct(dwarfMap, acc.field.pointeeStruct)?.name !== def.name) {
+            selfOk = false;
+            break;
+          }
+        }
+        if (selfOk) {
+          structVars.set(lhs, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: false });
+          added = true;
+        }
+      }
+    }
+    if (!added) break;
+  }
+
+  const runDerefRewrites = () => {
+    const rewrites = new Map();
+    const structs = new Set();
+    for (const idx of bodyIndices) {
+      const code = recs[idx].code;
+      if (!code.includes('*')) continue;
+      const spans = findDerefAndCastSpans(code);
+      if (spans.length === 0) continue;
+      const edits = [];
+      for (const sp of spans) {
+        if (sp.kind !== 'deref') continue;
+        const derefSize = ELEM_SIZE.get(sp.elem) ?? 0;
+        if (derefSize <= 0) continue;
+        const derefIsFloat = DWARF_FLOAT_ELEM_RE.test(sp.elem);
+        for (const [svName, svInfo] of structVars) {
+          if (!containsIdent(sp.operand, svName)) continue;
+          const dec = (!sp.parenthesized && unwrapDwarfAddrExpr(sp.operand) === svName)
+            ? { offsetTerms: [] }
+            : decomposeDwarfAddrExpr(sp.operand, svName);
+          if (!dec) continue;
+          const acc = resolveDwarfAccess(dwarfMap, svInfo.structName, svName, dec.offsetTerms, derefSize, derefIsFloat, varTypes);
+          if (acc) {
+            edits.push({ start: sp.start, end: sp.end, text: acc.expr, structName: svInfo.structName });
+            break;
+          }
+        }
+      }
+      if (edits.length === 0) continue;
+      edits.sort((a, b) => b.start - a.start);
+      let next = code;
+      let lastStart = Infinity;
+      for (const e of edits) {
+        if (e.end > lastStart) continue;
+        next = next.slice(0, e.start) + e.text + next.slice(e.end);
+        lastStart = e.start;
+        structs.add(e.structName);
+      }
+      if (next !== code) rewrites.set(idx, next);
+    }
+    return { rewrites, structs };
+  };
+
+  let { rewrites: lineRewrites, structs: usedStructs } = runDerefRewrites();
+  if (lineRewrites.size === 0) return null;
+
+  const unsafeStructVars = new Set();
+  for (const [svName] of structVars) {
+    if (addrTaken.has(svName)) { unsafeStructVars.add(svName); continue; }
+    const esc = svName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const arithRe = new RegExp(`(?:\\b${esc}\\s*(?:[+\\-*/%&|^]=|<<|>>|\\+\\+|--|[+*/%&|^]|-(?!>))|(?:[+\\-*/%&|^]|<<|>>|\\+\\+|--)\\s*${esc}\\b(?!\\s*(?:->|\\[)))`);
+    for (const idx of bodyIndices) {
+      const code = lineRewrites.get(idx) ?? recs[idx].code;
+      if (!containsIdent(code, svName)) continue;
+      const ld = localDecls.get(svName);
+      if (ld && ld.idx === idx) continue;
+      if (arithRe.test(code)) {
+        unsafeStructVars.add(svName);
+        break;
+      }
+    }
+  }
+
+  if (unsafeStructVars.size > 0) {
+    for (const bad of unsafeStructVars) structVars.delete(bad);
+    if (structVars.size === 0) return null;
+    ({ rewrites: lineRewrites, structs: usedStructs } = runDerefRewrites());
+    if (lineRewrites.size === 0) return null;
+  }
+
+  for (const [, svInfo] of structVars) usedStructs.add(svInfo.structName);
+
+  const outRecs = recs.map((r) => ({ ...r }));
+  const setCode = (i, code) => { outRecs[i] = { ...outRecs[i], code }; };
+
+  let sigChanged = false;
+  const newParams = sig.params.map((p) => {
+    const sv = structVars.get(p.name);
+    if (!sv) return p;
+    const desired = `${sv.isConst ? 'const ' : ''}${sv.def.kind} ${sv.def.name} *`;
+    if (normType(p.type) !== normType(desired)) sigChanged = true;
+    return { ...p, type: desired };
+  });
+  if (sigChanged) {
+    const paramStr = newParams.map((p) => (p.type.endsWith('*') ? `${p.type}${p.name}` : `${p.type} ${p.name}`)).join(', ');
+    setCode(sigIdx, outRecs[sigIdx].code.slice(0, sig.open + 1) + paramStr + outRecs[sigIdx].code.slice(sig.close));
+  }
+
+  for (const [svName, svInfo] of structVars) {
+    if (svInfo.isParam || svInfo.declIdx < 0) continue;
+    const ld = localDecls.get(svName);
+    if (!ld) continue;
+    const typeStr = `${svInfo.isConst ? 'const ' : ''}${svInfo.def.kind} ${svInfo.def.name} *`;
+    if (ld.decl.init != null) {
+      const rhsUnwrapped = unwrapU64Cast(ld.decl.init);
+      let newInit = ld.decl.init;
+      if (structVars.has(rhsUnwrapped)) {
+        newInit = rhsUnwrapped;
+      } else if (rhsUnwrapped === '0' || rhsUnwrapped === '0ULL' || rhsUnwrapped === 'NULL') {
+        newInit = 'NULL';
+      } else {
+        newInit = `(${typeStr})(uintptr_t)(${ld.decl.init})`;
+      }
+      setCode(svInfo.declIdx, `${typeStr}${svName} = ${newInit};`);
+    } else {
+      setCode(svInfo.declIdx, `${typeStr}${svName};`);
+    }
+  }
+
+  for (const [idx, code] of lineRewrites) {
+    setCode(idx, code);
+  }
+
+  for (const [name, ld] of localDecls) {
+    if (structVars.has(name) || !ld.decl.init) continue;
+    if (!INT64_TYPE_RE.test(ld.decl.type)) continue;
+    const rhsTrim = ld.decl.init.trim();
+    if (structVars.has(rhsTrim)) {
+      setCode(ld.idx, `${ld.decl.type} ${name} = (${ld.decl.type})(uintptr_t)${rhsTrim};`);
+    }
+  }
+
+  if (options.reexecutable === true && usedStructs.size > 0) {
+    const preludeRecs = buildDwarfStructPreludeRecs(dwarfMap, usedStructs);
+    if (preludeRecs.length > 0) {
+      outRecs.splice(sigIdx, 0, ...preludeRecs);
+    }
+  }
+
+  return outRecs;
+}
+
 /* ── main pass ──────────────────────────────────────────────────────── */
 
 export function rewritePointers(recs, options = {}) {
   if (!Array.isArray(recs) || recs.length === 0) return null;
 
+  let dwarfChanged = false;
+  if (options?.dwarfTypes) {
+    const dwarfRes = rewriteDwarfStructs(recs, options);
+    if (options.reexecutable === true) return dwarfRes;
+    if (dwarfRes) {
+      recs = dwarfRes;
+      dwarfChanged = true;
+    }
+  } else if (options?.reexecutable === true) {
+    return null;
+  }
+
   const span = findFunctionSpan(recs);
-  if (!span) return null;
+  if (!span) return dwarfChanged ? recs : null;
 
   const { sigIdx, openIdx, closeIdx } = span;
   const sigRec = recs[sigIdx];
   const sig = parseSignature(sigRec.code);
-  if (!sig) return null;
+  if (!sig) return dwarfChanged ? recs : null;
 
   const bodyIndices = [];
   for (let i = openIdx + 1; i < closeIdx; i++) {
@@ -1238,7 +1944,7 @@ export function rewritePointers(recs, options = {}) {
     && (/^(?:non-)?virtual\s+thunk\s+to\s+/.test(sig.name)
       || /^_?Z(?:N(?:K)?(?:\d+|St)|Thn\d+_N|Tv\d+_n\d+_N|Z\d+.*ENK)/.test(sig.name)
       || (sig.name.includes('::') && (!sig.name.startsWith('std::') || isStdMemberName(sig.name))));
-  if (bodyIndices.length === 0 && !isEmptyCxxSig) return null;
+  if (bodyIndices.length === 0 && !isEmptyCxxSig) return dwarfChanged ? recs : null;
 
   // Collect variable types, candidates, and existing pointers
   const varTypes = new Map();
@@ -2959,10 +3665,10 @@ export function rewritePointers(recs, options = {}) {
         const derefOffsets = [];
         let ok = true;
         let derefCount = 0;
-        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||return\s)\s*)${e}\s*[!=]=\s*0(?![xX.])`, 'g'));
-        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0(?![xX.])\s*[!=]=\s*)${e}(?![\s]*[+\-*/%&|^<>=])`, 'g'));
-        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
-        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`((?:if|while)\s*\(\s*)${e}(?=\s*\))`, 'g'));
+        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
+        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
+        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
+        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
         for (const bi of bodyIndices) {
           const code = outRecs[bi].code;
           if (!code.includes(X)) continue;
@@ -3025,7 +3731,7 @@ export function rewritePointers(recs, options = {}) {
       }
     }
   }
-  return anyChange ? outRecs : null;
+  return (anyChange || dwarfChanged) ? outRecs : null;
 }
 
 function tryRewriteDirectCopyRhs(rhs, P, promoted, existingPtrs, varTypes) {

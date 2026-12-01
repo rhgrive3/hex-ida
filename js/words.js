@@ -940,7 +940,7 @@ acquire, release,
 
   function looksLikePrologue(w) {
     return isStpToSp(w) || isSubSp(w) ||
-           masked(w, 0xffffff1f) === 0xd503241f ||     // bti
+           w === 0xd503245f || w === 0xd50324df ||     // bti c / bti jc (exclude bti j and bare bti)
            w === 0xd503233f || w === 0xd503237f;        // paciasp / pacibsp
   }
 

@@ -36,6 +36,17 @@ inline uint32_t entropy_from_hist_x1000(const uint32_t hist[256], uint32_t len) 
   return static_cast<uint32_t>(h * 1000.0 + 0.5);
 }
 
+inline uint32_t entropy_from_hist_lut_x1000(const uint32_t hist[256], const double* neg_p_log2_p) {
+  double h = 0.0;
+  for (uint32_t i = 0; i < 256u; ++i) {
+    uint32_t c = hist[i];
+    if (c != 0u) h += neg_p_log2_p[c];
+  }
+  if (h < 0.0) h = 0.0;
+  if (h > 8.0) h = 8.0;
+  return static_cast<uint32_t>(h * 1000.0 + 0.5);
+}
+
 inline bool mem_eq(const uint8_t* a, const uint8_t* b, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) {
     if (a[i] != b[i]) return false;
@@ -199,6 +210,17 @@ uint32_t hex_scan_high_entropy_windows(
   if (!data || !out_pairs || max_hits == 0u || window_size == 0u || len < window_size) return 0u;
   if (step == 0u) step = window_size;
 
+  double neg_p_log2_p[1025];
+  const bool use_lut = (window_size <= 1024u && (len - window_size) / step >= 4u);
+  if (use_lut) {
+    const double inv_len = 1.0 / static_cast<double>(window_size);
+    neg_p_log2_p[0] = 0.0;
+    for (uint32_t c = 1u; c <= window_size; ++c) {
+      const double p = static_cast<double>(c) * inv_len;
+      neg_p_log2_p[c] = -(p * fast_log2(p));
+    }
+  }
+
   uint32_t hist[256];
   for (uint32_t i = 0; i < 256u; ++i) hist[i] = 0u;
   for (uint32_t i = 0; i < window_size; ++i) hist[data[i]]++;
@@ -206,7 +228,9 @@ uint32_t hex_scan_high_entropy_windows(
   uint32_t hits = 0u;
   uint32_t pos = 0u;
   while (pos <= len && window_size <= len - pos && hits < max_hits) {
-    uint32_t ent = entropy_from_hist_x1000(hist, window_size);
+    uint32_t ent = use_lut
+        ? entropy_from_hist_lut_x1000(hist, neg_p_log2_p)
+        : entropy_from_hist_x1000(hist, window_size);
     if (ent >= threshold_x1000) {
       out_pairs[hits * 2u] = pos;
       out_pairs[hits * 2u + 1u] = ent;
@@ -236,21 +260,39 @@ uint32_t hex_crypto_scan_buffer(
     uint32_t* out_triples,
     uint32_t max_hits) {
   if (!data || !out_triples || max_hits == 0u || len < 16u) return 0u;
-  uint32_t first_mask[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   constexpr uint32_t NUM_SIGS = static_cast<uint32_t>(sizeof(CRYPTO_SIGS) / sizeof(CRYPTO_SIGS[0]));
-  for (uint32_t s = 0; s < NUM_SIGS; ++s) {
-    uint8_t b0 = CRYPTO_SIGS[s].bytes[0];
-    first_mask[b0 >> 5] |= (1u << (b0 & 31u));
+  static_assert(NUM_SIGS < 127u, "NUM_SIGS exceeds int8_t bucket index range");
+
+  int8_t head[256];
+  int8_t next[NUM_SIGS];
+  uint8_t probe_off[NUM_SIGS];
+  uint8_t probe_val[NUM_SIGS];
+  for (uint32_t b = 0; b < 256u; ++b) head[b] = -1;
+  for (int32_t s = static_cast<int32_t>(NUM_SIGS) - 1; s >= 0; --s) {
+    const uint8_t* sb = CRYPTO_SIGS[s].bytes;
+    uint8_t b0 = sb[0];
+    next[s] = head[b0];
+    head[b0] = static_cast<int8_t>(s);
+    uint8_t poff = 1u;
+    for (uint8_t k = 1u; k < 16u; ++k) {
+      if (sb[k] != 0u) {
+        poff = k;
+        break;
+      }
+    }
+    probe_off[s] = poff;
+    probe_val[s] = sb[poff];
   }
 
   uint32_t hits = 0u;
   uint32_t limit = len - 16u;
   for (uint32_t i = 0; i <= limit && hits < max_hits; ++i) {
-    uint8_t b0 = data[i];
-    if ((first_mask[b0 >> 5] & (1u << (b0 & 31u))) == 0u) continue;
-    for (uint32_t s = 0; s < NUM_SIGS && hits < max_hits; ++s) {
+    int8_t s = head[data[i]];
+    if (s < 0) continue;
+    for (; s >= 0; s = next[s]) {
+      if (data[i + probe_off[s]] != probe_val[s]) continue;
       const CryptoSig& sig = CRYPTO_SIGS[s];
-      if (b0 == sig.bytes[0] && data[i + 1u] == sig.bytes[1] && mem_eq(data + i, sig.bytes, 16u)) {
+      if (mem_eq(data + i + 1u, sig.bytes + 1u, 15u)) {
         out_triples[hits * 3u] = i;
         out_triples[hits * 3u + 1u] = sig.algo_id;
         out_triples[hits * 3u + 2u] = sig.report_len;

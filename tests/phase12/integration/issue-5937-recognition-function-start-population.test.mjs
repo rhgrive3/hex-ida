@@ -43,7 +43,7 @@ test('ensureRecognition executes actual function starts, names, windows, and com
   assert.deepEqual(propagated, [0x1000n, 0x1100n], 'knowledge must visit every function start');
   assert.deepEqual(state.records.map((record)=>({ address:record.address, name:record.name, size:record.fingerprint.size })), [
     { address:0x1000n, name:'_named', size:0x100 },
-    { address:0x1100n, name:null, size:0 },
+    { address:0x1100n, name:null, size:0x100 },
   ]);
   assert.equal(await ensureRecognitionState(app, { maxFunctions:10, knowledgeLimit:10 }), state,
     'recognition results must be cached by generation');
@@ -102,7 +102,7 @@ test('ensureRecognition stays incomplete when function discovery is incomplete',
   assert.equal(sym.nameAt(0x1000n), null, 'stripped functions have no name');
   const bound = sym.functionWindowBound(0x1000n);
   assert.equal(bound, 0x1100n, 'the function-window contract bounds the first function at the next start');
-  assert.equal(sym.functionWindowBound(0x1100n), null, 'the last function has no derived window bound');
+  assert.equal(sym.functionWindowBound(0x1100n), 0x1200n, 'the last function bounds at its executable region end');
 }
 
 {
@@ -118,6 +118,6 @@ test('ensureRecognition stays incomplete when function discovery is incomplete',
   assert.equal(sym.functionCount, 1, 'data symbols are not function starts');
   assert.equal(sym.nameAt(0x1000n), null);
   assert.equal(sym.nameAt(0x2000n), '_global_ptr', 'names stay attached to their own collection');
-  assert.equal(sym.functionWindowBound(0x1000n), null,
-    'data-symbol distance must never bound a function window');
+  assert.equal(sym.functionWindowBound(0x1000n), 0x1200n,
+    'data-symbol distance must never bound a function window beyond its executable region');
 }

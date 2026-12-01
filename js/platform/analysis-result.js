@@ -1,6 +1,7 @@
 import { functionSeedConfidence, isExactFunctionSeed } from './worker-validation.js';
 import { elfLoaderEntrySectionAnalysisWindow } from '../binary/elf-mapping.js';
 import { DEBUG_DEFAULT_BUDGET, extractFunctionPrototypes, parseDebugInfo } from '../analysis/debug/dwarf.js';
+import { resolveStrippedObjcMethods } from '../analysis/apple/objc-method-resolver.js';
 
 function provenance(source, confidence = 1) {
   return { source: source || 'binary-metadata', confidence, confirmed: true };
@@ -306,16 +307,449 @@ function resolveDwarfEndian(image) {
   return 'little';
 }
 
-function extractDwarfPrototypesForImage(image, dwarfSections) {
+const DWARF_TAG = Object.freeze({
+  array_type: 0x01,
+  class_type: 0x02,
+  enumeration_type: 0x04,
+  formal_parameter: 0x05,
+  member: 0x0d,
+  pointer_type: 0x0f,
+  structure_type: 0x13,
+  subroutine_type: 0x15,
+  typedef: 0x16,
+  union_type: 0x17,
+  subrange_type: 0x21,
+  base_type: 0x24,
+  const_type: 0x26,
+  subprogram: 0x2e,
+  variable: 0x34,
+  volatile_type: 0x35,
+});
+
+const DWARF_AT = Object.freeze({
+  name: 0x03,
+  byte_size: 0x0b,
+  bit_offset: 0x0c,
+  bit_size: 0x0d,
+  low_pc: 0x11,
+  upper_bound: 0x2f,
+  count: 0x37,
+  data_member_location: 0x38,
+  declaration: 0x3c,
+  encoding: 0x3e,
+  specification: 0x47,
+  type: 0x49,
+  data_bit_offset: 0x6b,
+});
+
+const DWARF_UNIT_REL_FORMS = new Set([0x11, 0x12, 0x13, 0x14, 0x15]);
+const DWARF_NON_LOCAL_REF_FORMS = new Set([0x1c, 0x20, 0x24]);
+const DWARF_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function dwarfNumeric(value) {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Number(value);
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  return null;
+}
+
+function dwarfRefTarget(entry, owner, dies) {
+  if (!entry || entry.value == null || DWARF_NON_LOCAL_REF_FORMS.has(entry.form)) return null;
+  const raw = dwarfNumeric(entry.value);
+  if (raw == null) return null;
+  const target = DWARF_UNIT_REL_FORMS.has(entry.form) && owner?.unit ? owner.unit.start + raw : raw;
+  return dies.get(target) ?? null;
+}
+
+function dwarfAttr(die, attr) {
+  return die?.attributes?.get(attr)?.value ?? null;
+}
+
+function dwarfEffectiveAttr(die, attr, dies) {
+  if (!die) return null;
+  const direct = die.attributes?.get(attr);
+  if (direct) return { entry: direct, owner: die };
+  let cur = die;
+  const seen = new Set([die.offset]);
+  for (let depth = 0; depth < 8 && cur?.attributes?.has(DWARF_AT.specification); depth += 1) {
+    const next = dwarfRefTarget(cur.attributes.get(DWARF_AT.specification), cur, dies);
+    if (!next || seen.has(next.offset)) break;
+    seen.add(next.offset);
+    const inherited = next.attributes?.get(attr);
+    if (inherited) return { entry: inherited, owner: next };
+    cur = next;
+  }
+  return null;
+}
+
+function dwarfTypeTarget(die, dies) {
+  const eff = dwarfEffectiveAttr(die, DWARF_AT.type, dies);
+  return eff ? dwarfRefTarget(eff.entry, eff.owner, dies) : null;
+}
+
+function dwarfMemberOffset(die, isUnion) {
+  const entry = die.attributes?.get(DWARF_AT.data_member_location);
+  if (!entry || entry.value == null) return isUnion ? 0 : null;
+  const num = dwarfNumeric(entry.value);
+  if (num != null) return num;
+  // DWARF 2/3 exprloc: DW_OP_plus_uconst (0x23) followed by ULEB128
+  if (entry.value instanceof Uint8Array && entry.value.length >= 2 && entry.value[0] === 0x23) {
+    let acc = 0n;
+    let shift = 0n;
+    for (let i = 1; i < entry.value.length; i += 1) {
+      const b = entry.value[i];
+      acc |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return dwarfNumeric(acc);
+      shift += 7n;
+      if (shift > 56n) return null;
+    }
+  }
+  return null;
+}
+
+function dwarfCBaseType(name, size, encoding) {
+  const n = typeof name === 'string' ? name.trim() : '';
+  if (n === 'float' || (encoding === 0x04 && size === 4)) return 'float';
+  if (n === 'double' || (encoding === 0x04 && size === 8)) return 'double';
+  if (n === '_Bool' || n === 'bool' || encoding === 0x02) return 'bool';
+  const unsigned = encoding === 0x07 || encoding === 0x08 || /\bunsigned\b/.test(n);
+  if (size === 1) return unsigned ? 'uint8_t' : (n === 'char' ? 'char' : 'int8_t');
+  if (size === 2) return unsigned ? 'uint16_t' : 'int16_t';
+  if (size === 4) return unsigned ? 'uint32_t' : 'int32_t';
+  if (size === 8) return unsigned ? 'uint64_t' : 'int64_t';
+  return n || 'uint64_t';
+}
+
+function extractDwarfStructTypesAndFunctions(parsed) {
+  const dwarfTypes = {};
+  const functionDwarfTypes = {};
+  const dies = parsed?.dies;
+  if (!(dies instanceof Map) || dies.size === 0) return { dwarfTypes, functionDwarfTypes };
+
+  const membersByParent = new Map();
+  const subrangesByParent = new Map();
+  const paramsByParent = new Map();
+  const varsByParent = new Map();
+  const typedefsByTarget = new Map();
+
+  for (const die of dies.values()) {
+    if (die.tag === DWARF_TAG.member && die.parent != null) {
+      let list = membersByParent.get(die.parent);
+      if (!list) { list = []; membersByParent.set(die.parent, list); }
+      list.push(die);
+    } else if (die.tag === DWARF_TAG.subrange_type && die.parent != null) {
+      let list = subrangesByParent.get(die.parent);
+      if (!list) { list = []; subrangesByParent.set(die.parent, list); }
+      list.push(die);
+    } else if (die.tag === DWARF_TAG.formal_parameter && die.parent != null) {
+      let list = paramsByParent.get(die.parent);
+      if (!list) { list = []; paramsByParent.set(die.parent, list); }
+      list.push(die);
+    } else if (die.tag === DWARF_TAG.variable && die.parent != null) {
+      let list = varsByParent.get(die.parent);
+      if (!list) { list = []; varsByParent.set(die.parent, list); }
+      list.push(die);
+    } else if (die.tag === DWARF_TAG.typedef) {
+      const tdName = dwarfAttr(die, DWARF_AT.name);
+      if (typeof tdName === 'string' && DWARF_IDENT_RE.test(tdName)) {
+        const target = dwarfTypeTarget(die, dies);
+        if (target) {
+          let names = typedefsByTarget.get(target.offset);
+          if (!names) { names = []; typedefsByTarget.set(target.offset, names); }
+          if (!names.includes(tdName)) names.push(tdName);
+        }
+      }
+    }
+  }
+
+  // Assign a canonical identifier name to each complete struct/union/class DIE.
+  const structNameByOffset = new Map();
+  const structDieByName = new Map();
+  for (const die of dies.values()) {
+    if (die.tag !== DWARF_TAG.structure_type && die.tag !== DWARF_TAG.union_type && die.tag !== DWARF_TAG.class_type) continue;
+    const isDecl = Boolean(dwarfAttr(die, DWARF_AT.declaration));
+    const byteSize = dwarfNumeric(dwarfAttr(die, DWARF_AT.byte_size));
+    const members = membersByParent.get(die.offset);
+    if (isDecl || byteSize == null || !members || members.length === 0) continue;
+    const rawName = dwarfAttr(die, DWARF_AT.name);
+    const tdNames = typedefsByTarget.get(die.offset) || [];
+    const canonical = (typeof rawName === 'string' && DWARF_IDENT_RE.test(rawName))
+      ? rawName
+      : (tdNames[0] || null);
+    if (!canonical) continue;
+    structNameByOffset.set(die.offset, canonical);
+    if (!structDieByName.has(canonical)) structDieByName.set(canonical, die);
+    for (const alias of tdNames) {
+      if (!structDieByName.has(alias)) structDieByName.set(alias, die);
+    }
+  }
+
+  const unwrapQualsAndTypedefs = (die) => {
+    let cur = die;
+    let isConst = false;
+    const seen = new Set();
+    for (let depth = 0; depth < 24 && cur && !seen.has(cur.offset); depth += 1) {
+      seen.add(cur.offset);
+      if (cur.tag === DWARF_TAG.const_type) {
+        isConst = true;
+        cur = dwarfTypeTarget(cur, dies);
+      } else if (cur.tag === DWARF_TAG.volatile_type || cur.tag === DWARF_TAG.typedef) {
+        cur = dwarfTypeTarget(cur, dies);
+      } else {
+        break;
+      }
+    }
+    return { die: cur, isConst };
+  };
+
+  const resolveFieldType = (typeDie, depth = 0) => {
+    if (!typeDie || depth > 12) return { type: 'uint64_t', size: 0 };
+    const { die: base } = unwrapQualsAndTypedefs(typeDie);
+    if (!base) return { type: 'void', size: 0 };
+    const addrSize = base.unit?.addressSize ?? 8;
+
+    if (base.tag === DWARF_TAG.base_type) {
+      const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 0;
+      const enc = dwarfNumeric(dwarfAttr(base, DWARF_AT.encoding));
+      const name = dwarfAttr(base, DWARF_AT.name);
+      return { type: dwarfCBaseType(name, size, enc), size, isFloat: enc === 0x04 };
+    }
+    if (base.tag === DWARF_TAG.enumeration_type) {
+      const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 4;
+      return { type: dwarfCBaseType('int', size, 0x05), size };
+    }
+    if (base.tag === DWARF_TAG.pointer_type) {
+      const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? addrSize;
+      const target = dwarfTypeTarget(base, dies);
+      if (!target) return { type: 'void *', size, isPointer: true };
+      const { die: pointee } = unwrapQualsAndTypedefs(target);
+      if (!pointee) return { type: 'void *', size, isPointer: true };
+      if (pointee.tag === DWARF_TAG.subroutine_type) {
+        return { type: 'void *', size, isPointer: true, isFuncPtr: true };
+      }
+      const ptName = structNameByOffset.get(pointee.offset) ?? null;
+      if (ptName) {
+        const kw = pointee.tag === DWARF_TAG.union_type ? 'union' : 'struct';
+        return { type: `${kw} ${ptName} *`, size, isPointer: true, pointeeStruct: ptName };
+      }
+      const inner = resolveFieldType(pointee, depth + 1);
+      return { type: `${inner.type} *`, size, isPointer: true };
+    }
+    if (base.tag === DWARF_TAG.structure_type || base.tag === DWARF_TAG.union_type || base.tag === DWARF_TAG.class_type) {
+      const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 0;
+      const sName = structNameByOffset.get(base.offset) ?? null;
+      const kw = base.tag === DWARF_TAG.union_type ? 'union' : 'struct';
+      return {
+        type: sName ? `${kw} ${sName}` : `${kw} <anonymous>`,
+        size,
+        isStruct: true,
+        structName: sName,
+      };
+    }
+    if (base.tag === DWARF_TAG.array_type) {
+      const elemTarget = dwarfTypeTarget(base, dies);
+      const elemInfo = resolveFieldType(elemTarget, depth + 1);
+      const subranges = subrangesByParent.get(base.offset) || [];
+      let totalCount = null;
+      if (subranges.length === 1) {
+        const sr = subranges[0];
+        const count = dwarfNumeric(dwarfAttr(sr, DWARF_AT.count));
+        const upper = dwarfNumeric(dwarfAttr(sr, DWARF_AT.upper_bound));
+        if (count != null) totalCount = count;
+        else if (upper != null) totalCount = upper + 1;
+      } else if (subranges.length > 1) {
+        let prod = 1;
+        let ok = true;
+        for (const sr of subranges) {
+          const count = dwarfNumeric(dwarfAttr(sr, DWARF_AT.count));
+          const upper = dwarfNumeric(dwarfAttr(sr, DWARF_AT.upper_bound));
+          const dim = count != null ? count : (upper != null ? upper + 1 : null);
+          if (dim == null || dim <= 0) { ok = false; break; }
+          prod *= dim;
+        }
+        if (ok) totalCount = prod;
+      }
+      const elemSize = elemInfo.size || 0;
+      const totalSize = (totalCount != null && elemSize > 0) ? totalCount * elemSize : 0;
+      return {
+        type: totalCount != null ? `${elemInfo.type}[${totalCount}]` : `${elemInfo.type}[]`,
+        size: totalSize,
+        isArray: true,
+        arrayLen: totalCount,
+        elemType: elemInfo.type,
+        elemSize,
+        ...(elemInfo.isStruct && elemInfo.structName ? { elemStruct: elemInfo.structName } : {}),
+        ...(elemInfo.isPointer ? { elemIsPointer: true } : {}),
+        ...(elemInfo.pointeeStruct ? { elemPointeeStruct: elemInfo.pointeeStruct } : {}),
+      };
+    }
+    return { type: 'uint64_t', size: 0 };
+  };
+
+  for (const [name, die] of structDieByName.entries()) {
+    const canonical = structNameByOffset.get(die.offset);
+    if (canonical && canonical !== name && dwarfTypes[canonical]) {
+      dwarfTypes[name] = dwarfTypes[canonical];
+      continue;
+    }
+    const kind = die.tag === DWARF_TAG.union_type ? 'union' : 'struct';
+    const byteSize = dwarfNumeric(dwarfAttr(die, DWARF_AT.byte_size)) ?? 0;
+    const rawMembers = membersByParent.get(die.offset) || [];
+    const fields = [];
+    for (const mDie of rawMembers) {
+      const mName = dwarfAttr(mDie, DWARF_AT.name);
+      if (typeof mName !== 'string' || !DWARF_IDENT_RE.test(mName)) continue;
+      const isBitfield = mDie.attributes?.has(DWARF_AT.bit_size)
+        || mDie.attributes?.has(DWARF_AT.bit_offset)
+        || mDie.attributes?.has(DWARF_AT.data_bit_offset);
+      const offset = dwarfMemberOffset(mDie, kind === 'union');
+      if (offset == null) continue;
+      const mTypeDie = dwarfTypeTarget(mDie, dies);
+      const ft = resolveFieldType(mTypeDie);
+      fields.push({
+        name: mName,
+        offset,
+        size: ft.size,
+        type: ft.type,
+        ...(isBitfield ? { isBitfield: true } : {}),
+        ...(ft.isFloat ? { isFloat: true } : {}),
+        ...(ft.isPointer ? { isPointer: true } : {}),
+        ...(ft.isFuncPtr ? { isFuncPtr: true } : {}),
+        ...(ft.pointeeStruct ? { pointeeStruct: ft.pointeeStruct } : {}),
+        ...(ft.isStruct && ft.structName ? { isStruct: true, structName: ft.structName } : {}),
+        ...(ft.isArray ? {
+          isArray: true,
+          arrayLen: ft.arrayLen,
+          elemType: ft.elemType,
+          elemSize: ft.elemSize,
+          ...(ft.elemStruct ? { elemStruct: ft.elemStruct } : {}),
+          ...(ft.elemIsPointer ? { elemIsPointer: true } : {}),
+          ...(ft.elemPointeeStruct ? { elemPointeeStruct: ft.elemPointeeStruct } : {}),
+        } : {}),
+      });
+    }
+    if (fields.length > 0) {
+      const def = { name: canonical || name, kind, byteSize, fields };
+      dwarfTypes[canonical || name] = def;
+      if (name !== (canonical || name)) dwarfTypes[name] = def;
+    }
+  }
+
+  if (Object.keys(dwarfTypes).length === 0) return { dwarfTypes, functionDwarfTypes };
+
+  const resolveStructPointerBinding = (typeDie) => {
+    if (!typeDie) return null;
+    const { die: base } = unwrapQualsAndTypedefs(typeDie);
+    if (!base) return null;
+    if (base.tag === DWARF_TAG.pointer_type) {
+      const target = dwarfTypeTarget(base, dies);
+      if (!target) return null;
+      const { die: pointee, isConst } = unwrapQualsAndTypedefs(target);
+      if (!pointee) return null;
+      const sName = structNameByOffset.get(pointee.offset) ?? null;
+      if (sName && dwarfTypes[sName]) {
+        const kw = dwarfTypes[sName].kind;
+        return { structName: sName, type: `${isConst ? 'const ' : ''}${kw} ${sName} *`, isPointer: true, isConst };
+      }
+    }
+    return null;
+  };
+
+  for (const die of dies.values()) {
+    if (die.tag !== DWARF_TAG.subprogram) continue;
+    const lowPc = dwarfAttr(die, DWARF_AT.low_pc);
+    if (lowPc == null) continue;
+    let lowPcBig = null;
+    if (typeof lowPc === 'bigint') lowPcBig = lowPc;
+    else if (typeof lowPc === 'number' && Number.isSafeInteger(lowPc) && lowPc >= 0) lowPcBig = BigInt(lowPc);
+    if (lowPcBig == null || lowPcBig < 0n) continue;
+
+    const paramDies = paramsByParent.get(die.offset) || [];
+    const varDies = varsByParent.get(die.offset) || [];
+    const params = {};
+    let hasAny = false;
+    for (let i = 0; i < paramDies.length; i += 1) {
+      const pDie = paramDies[i];
+      const binding = resolveStructPointerBinding(dwarfTypeTarget(pDie, dies));
+      if (!binding) continue;
+      const pName = dwarfAttr(pDie, DWARF_AT.name) || `arg${i}`;
+      params[pName] = { ...binding, paramIndex: i };
+      hasAny = true;
+    }
+    const locals = {};
+    for (const vDie of varDies) {
+      const vName = dwarfAttr(vDie, DWARF_AT.name);
+      if (typeof vName !== 'string' || !DWARF_IDENT_RE.test(vName)) continue;
+      const binding = resolveStructPointerBinding(dwarfTypeTarget(vDie, dies));
+      if (!binding) continue;
+      locals[vName] = binding;
+      hasAny = true;
+    }
+    if (hasAny) {
+      functionDwarfTypes[lowPcBig.toString()] = { params, locals };
+    }
+  }
+
+  return { dwarfTypes, functionDwarfTypes };
+}
+
+function extractDwarfInfoForImage(image, dwarfSections) {
   const sections = collectDwarfSections(image, dwarfSections);
-  if (!sections) return {};
+  if (!sections) return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {} };
   try {
     const endian = resolveDwarfEndian(image);
     const parsed = parseDebugInfo(sections, DEBUG_DEFAULT_BUDGET, { endian });
-    return extractFunctionPrototypes(parsed);
+    const funcPrototypes = extractFunctionPrototypes(parsed);
+    const { dwarfTypes, functionDwarfTypes } = extractDwarfStructTypesAndFunctions(parsed);
+    return { funcPrototypes, dwarfTypes, functionDwarfTypes };
   } catch {
-    return {};
+    return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {} };
   }
+}
+
+function hasObjcMetadataSections(image) {
+  if (!image || image.format !== 'macho' || !Array.isArray(image.sections)) return false;
+  if (image.bits && image.bits !== 64) return false;
+  for (let i = 0; i < image.sections.length; i++) {
+    const name = image.sections[i]?.name;
+    if (name === '__objc_classlist' || name === '__objc_catlist') return true;
+  }
+  return false;
+}
+
+function resolveResidentBytes(image) {
+  if (!image || typeof image !== 'object') return null;
+  if (image.bytes instanceof Uint8Array) return image.bytes;
+  let cur = image.source;
+  let offset = 0n;
+  let size = null;
+  for (let depth = 0; depth < 6 && cur && typeof cur === 'object'; depth++) {
+    if (cur.bytes instanceof Uint8Array) {
+      if (offset === 0n && (size == null || size === BigInt(cur.bytes.byteLength))) {
+        return cur.bytes;
+      }
+      const start = Number(offset);
+      const len = size == null ? (cur.bytes.byteLength - start) : Number(size);
+      if (Number.isSafeInteger(start) && Number.isSafeInteger(len) && start >= 0 && len >= 0 && start + len <= cur.bytes.byteLength) {
+        return cur.bytes.subarray(start, start + len);
+      }
+      return null;
+    }
+    if (cur.parent && typeof cur.offset === 'bigint') {
+      offset += cur.offset;
+      if (size == null && typeof cur.size === 'bigint') size = cur.size;
+      cur = cur.parent;
+    } else if (cur.delegate) {
+      cur = cur.delegate;
+    } else if (cur.__rawSource) {
+      cur = cur.__rawSource;
+    } else {
+      break;
+    }
+  }
+  return null;
 }
 
 export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
@@ -347,6 +781,48 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     for (const site of imp.sites || []) {
       if (site?.address == null) continue;
       add(site.address, imp.name, 2, false, provenance(site.kind || imp.source || 'dyld-bind', 1), 30, imp);
+    }
+  }
+
+  if (hasObjcMetadataSections(image)) {
+    const rawBytes = resolveResidentBytes(image);
+    if (rawBytes && rawBytes.byteLength >= 16) {
+      try {
+        const chainedMeta = image.metadata?.chainedFixups;
+        const pointerFormat = chainedMeta && typeof chainedMeta.pointerFormat === 'number'
+          ? chainedMeta.pointerFormat
+          : null;
+        const objc = resolveStrippedObjcMethods({
+          image,
+          bytes: rawBytes,
+          sections: image.sections,
+          imageBase: image.imageBase,
+          pointerFormat,
+          stripPac: true,
+          ptrSize: 8,
+        });
+        const objcRecord = { source: 'objc-metadata' };
+        const objcMethodProv = provenance('objc-metadata', 0.95);
+        for (const [imp, info] of objc.methodsByIMP) {
+          if (!info?.className || !info?.selector) continue;
+          const prefix = info.classMethod ? '+' : '-';
+          add(imp, `${prefix}[${info.className} ${info.selector}]`, 0, false, objcMethodProv, 5, objcRecord);
+        }
+        if (objc.classSymbols?.size) {
+          const objcDataProv = provenance('objc-metadata', 0.9);
+          for (const [va, name] of objc.classSymbols) {
+            add(va, name, 0, false, objcDataProv, 5, objcRecord);
+          }
+        }
+        if (objc.ivarSymbols?.size) {
+          const objcDataProv = provenance('objc-metadata', 0.9);
+          for (const [va, name] of objc.ivarSymbols) {
+            add(va, name, 0, false, objcDataProv, 5, objcRecord);
+          }
+        }
+      } catch {
+        // ObjC metadata recovery is best-effort and must never fail analysis.
+      }
     }
   }
 
@@ -499,7 +975,7 @@ export function analysisFromBinaryImage(image, { dwarfSections = null } = {}) {
     symbolCount: addrs.length, funcCount: funcs.length, capped: false,
     allSeedsExact, discoveryComplete, functionStartsExact: discoveryComplete && allSeedsExact,
     functionDiscovery: { complete: discoveryComplete, capped: false, reasons: discoveryComplete ? [] : ['platform-function-seeds-not-exhaustive'] },
-    funcPrototypes: extractDwarfPrototypesForImage(image, dwarfSections),
+    ...extractDwarfInfoForImage(image, dwarfSections),
     symbolTruth: machoSymbolTruth(image),
     __transfer: [addrs.buffer, kinds.buffer, flags.buffer, funcs.buffer, funcEnds.buffer],
   };
@@ -512,6 +988,8 @@ export function emptyAnalysis() {
     allSeedsExact: false, discoveryComplete: false, functionStartsExact: false,
     functionDiscovery: { complete:false, capped:false, reasons:['platform-function-seeds-not-exhaustive'] },
     funcPrototypes: {},
+    dwarfTypes: {},
+    functionDwarfTypes: {},
     symbolTruth: null,
     __transfer: [addrs.buffer, kinds.buffer, flags.buffer, funcs.buffer, funcEnds.buffer],
   };

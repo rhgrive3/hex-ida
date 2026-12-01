@@ -82,6 +82,7 @@ struct PairMemOp {
   bool is_store;
   bool is_float;
   bool is_signed;
+  bool writeback;
   uint8_t width;
   uint8_t rt;
   uint8_t rt2;
@@ -90,10 +91,11 @@ struct PairMemOp {
 };
 
 inline PairMemOp decode_arm64_ldp_stp(uint32_t w) {
-  PairMemOp op{false, false, false, false, 0, 0, 0, 0, 0};
+  PairMemOp op{false, false, false, false, false, 0, 0, 0, 0, 0};
   if ((w & 0x3A000000u) != 0x28000000u) return op;
   const uint32_t opc = (w >> 30) & 3u;
   const uint32_t v = (w >> 26) & 1u;
+  const uint32_t mode = (w >> 23) & 3u;  // 0=LDNP/STNP, 1=post-index, 2=signed-off, 3=pre-index
   const uint32_t l = (w >> 22) & 1u;
 
   uint8_t width = 0u;
@@ -102,7 +104,7 @@ inline PairMemOp decode_arm64_ldp_stp(uint32_t w) {
     if (opc == 0u) {
       width = 4u;
     } else if (opc == 1u) {
-      if (l == 0u) return op;
+      if (l == 0u || mode == 0u) return op;  // STGP/UNALLOCATED when l==0 or mode==0
       width = 4u;
       is_signed = true;
     } else if (opc == 2u) {
@@ -119,12 +121,14 @@ inline PairMemOp decode_arm64_ldp_stp(uint32_t w) {
 
   int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
   if (imm7 & 0x40) imm7 |= ~0x7F;
-  const int32_t disp = imm7 * static_cast<int32_t>(width);
+  // Post-index (mode == 1) accesses [Rn + 0] and [Rn + width] before adding imm7*width to Rn.
+  const int32_t disp = (mode == 1u) ? 0 : (imm7 * static_cast<int32_t>(width));
 
   op.valid = true;
   op.is_store = (l == 0u);
   op.is_float = (v != 0u);
   op.is_signed = is_signed;
+  op.writeback = (mode == 1u || mode == 3u);
   op.width = width;
   op.rt = static_cast<uint8_t>(w & 31u);
   op.rt2 = static_cast<uint8_t>((w >> 10) & 31u);
@@ -152,6 +156,8 @@ inline bool is_arm64_call(uint32_t w) {
 
 // Identify GP destination register Rd (0..30) written by general ARM64 data-processing/load instructions
 inline uint8_t extract_gp_clobber_rd(uint32_t w) {
+  // Exclude CCMP/CCMN (reg/imm): bits [3:0] encode nzcv flags, not Rd.
+  if ((w & 0x3FE00410u) == 0x3A400000u) return kNoReg;
   const uint8_t rd = static_cast<uint8_t>(w & 31u);
   if (rd >= 31u) return kNoReg;
   // Data Processing - Immediate: ADR/ADRP, ADD/SUB imm, Logical imm, MOV wide, Bitfield, Extract
@@ -344,6 +350,10 @@ HexStatus hex_bitfield_struct_scan(
       const uint8_t thint = infer_mem_type_hint(pop.is_float, pop.width, pop.is_signed);
       emit_obs(off, pop.rn, pop.disp, pop.width, thint, flags);
       emit_obs(off, pop.rn, pop.disp + static_cast<int32_t>(pop.width), pop.width, thint, flags);
+
+      if (pop.writeback && pop.rn < 31u) {
+        regs[pop.rn] = empty_reg_track();
+      }
 
       if (!pop.is_store && !pop.is_float) {
         if (pop.rt < 31u) {

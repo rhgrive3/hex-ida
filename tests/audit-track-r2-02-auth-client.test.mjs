@@ -511,7 +511,12 @@ test('Bug 5: userscript template fails closed when bootstrap expiry is NaN / inv
     context.top = context;
 
     vm.runInNewContext(code, context);
-    await new Promise((r) => setTimeout(r, 40));
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const btn = elements.get('hex-secure-loader');
+      if (btn?.title || runtimeFetched) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const btn = elements.get('hex-secure-loader');
     return { errorTitle: btn?.title || '', runtimeFetched };
   };

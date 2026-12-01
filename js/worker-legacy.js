@@ -663,7 +663,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
   const slice = slices[sliceIndex];
   if (!slice || !slice.info) {
     return {
-      addrs: new BigUint64Array(0), kinds: new Uint8Array(0), names: [],
+      addrs: new BigUint64Array(0), kinds: new Uint8Array(0), names: [], nameProvenance: [],
       funcs: new BigUint64Array(0), symbolCount: 0, funcCount: 0, capped: false,
       allSeedsExact: false, discoveryComplete: false, functionStartsExact: false,
       functionDiscovery: { complete:false, capped:false, reasons:['no-authoritative-function-starts'] },
@@ -762,7 +762,29 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     }
   } catch { /* 読めなければ名前を足さないだけ */ }
 
-  // 同じアドレスに複数の名前が付くことがある。外部シンボル・実名を ltmp* 一時ラベルより優先。
+  const hasSwiftSections = (slice.regions || []).some((r) => typeof r?.section === 'string' && r.section.startsWith('__swift5_'));
+  if (hasSwiftSections) {
+    try {
+      const knownSymbols = new Set();
+      for (const e of entries) {
+        if (e?.addr != null && typeof e.name === 'string' && !/^(?:ltmp|Ltmp|L_)\d*$/.test(e.name)) {
+          knownSymbols.add(BigInt(e.addr));
+        }
+      }
+      const swiftRecovered = await swiftMetadataSymbolNames(slice, info, requestId, epoch, knownSymbols);
+      for (const s of swiftRecovered) {
+        entries.push({
+          addr: s.addr,
+          name: s.name,
+          kind: 0,
+          ext: false,
+          provenance: { source: 'swift-metadata', confidence: 0.9, confirmed: true },
+        });
+      }
+    } catch { /* 読めなければ名前を足さないだけ */ }
+  }
+
+  // 同じアドレスに複数の名前が付くことがある。外部シンボル・実名を ltmp* 一時ラベルや metadata 推定名より優先。
   const isTempLabel = (name) => typeof name === 'string' && /^(?:ltmp|Ltmp|L_)\d*$/.test(name);
   entries.sort((a, b) => {
     if (a.addr !== b.addr) return a.addr < b.addr ? -1 : 1;
@@ -772,17 +794,22 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     if (at !== bt) return at - bt;
     const ae = a.ext ? 0 : 1;
     const be = b.ext ? 0 : 1;
-    return ae - be;
+    if (ae !== be) return ae - be;
+    const asw = a.provenance?.source === 'swift-metadata' ? 1 : 0;
+    const bsw = b.provenance?.source === 'swift-metadata' ? 1 : 0;
+    return asw - bsw;
   });
   const addrs = new BigUint64Array(entries.length);
   const kinds = new Uint8Array(entries.length);
   const flags = new Uint8Array(entries.length);     // 1 = 外へ公開されている名前
   const names = new Array(entries.length);
+  const nameProvenance = new Array(entries.length);
   let n = 0;
   for (const e of entries) {
     if (n > 0 && addrs[n - 1] === e.addr) continue;
     addrs[n] = e.addr; kinds[n] = e.kind; names[n] = e.name;
     flags[n] = e.ext ? 1 : 0;
+    nameProvenance[n] = e.provenance || null;
     n++;
   }
 
@@ -916,6 +943,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     kinds: outKinds,
     flags: outFlags,
     names: names.slice(0, n).map((name) => String(name ?? '')),
+    nameProvenance: nameProvenance.slice(0, n),
     funcs,
     symbolCount: n,
     funcCount: funcs.length,
@@ -976,17 +1004,132 @@ const MAX_SELECTOR = 512;
  * chained fixups で書かれたポインタをほどく。objc.js の sanitizePointer と同じ考え方
  * （あちらは ES モジュールなので worker からは読めない。判定は 1 か所にまとめられない）。
  */
-function sanitizeStubPointer(v, base) {
+function sanitizeStubPointer(v, base, pointerFormat = null) {
   if (v == null || v === 0n) return null;
+  const imgBase = base != null ? BigInt(base) : null;
+  const fmt = pointerFormat == null ? null : Number(pointerFormat);
+  // Explicit arm64e chained-fixup pointer formats (ARM64E, USERLAND, SHARED_CACHE, FIRMWARE, USERLAND24).
+  if (fmt === 1 || fmt === 7 || fmt === 9 || fmt === 10 || fmt === 12) {
+    const auth = (v & 0x8000000000000000n) !== 0n;
+    const bind = (v & 0x4000000000000000n) !== 0n;
+    if (bind) return null;
+    if (auth) {
+      const off = v & 0xffffffffn;
+      if (off === 0n) return null;
+      return imgBase != null ? imgBase + off : off;
+    }
+    const target = v & 0x000007ffffffffffn;
+    if (target === 0n) return null;
+    return (fmt === 1 || fmt === 10) ? target : (imgBase != null ? imgBase + target : target);
+  }
+  if ((v & 0x8000000000000000n) !== 0n) {
+    // DYLD_CHAINED_PTR_64 / 64_OFFSET use bit 63 as bind; arm64e uses bit 63 as auth && !bit 62 as rebase.
+    if (fmt === 2 || fmt === 6) return null;
+    if ((v & 0x4000000000000000n) === 0n) {
+      const off = v & 0xffffffffn;
+      if (off === 0n) return null;
+      return imgBase != null ? imgBase + off : off;
+    }
+    return null;
+  }
   // Some chained-fixup slots contain only the image-relative low target.
   // With a known image base, values below it are offsets, not VM addresses.
-  if (base != null && v < BigInt(base)) return BigInt(base) + v;
+  if (imgBase != null && v < imgBase) return imgBase + v;
   if (v < 0x0001000000000000n) return v;
   const low = v & 0x0000000fffffffffn;
   if (low === 0n) return null;
-  if (v & 0x8000000000000000n) return null;      // 外部から入る値。メソッド名ではない
-  if (base != null && low < base) return base + low;
+  if (imgBase != null && low < imgBase) return imgBase + low;
   return low;
+}
+
+let _swiftModulesPromise = null;
+function loadSwiftResolvers() {
+  if (globalThis.__HEX_SWIFT_RESOLVERS__?.buildSwiftMetadataModel && globalThis.__HEX_SWIFT_RESOLVERS__?.extractSwiftSymbolNames) {
+    return Promise.resolve(globalThis.__HEX_SWIFT_RESOLVERS__);
+  }
+  if (_swiftModulesPromise) return _swiftModulesPromise;
+  _swiftModulesPromise = (async () => {
+    try {
+      const [swiftMod, resolverMod] = await Promise.all([
+        import('./swift.js'),
+        import('./analysis/apple/swift-method-resolver.js'),
+      ]);
+      if (swiftMod?.buildSwiftMetadataModel && resolverMod?.extractSwiftSymbolNames) {
+        return {
+          buildSwiftMetadataModel: swiftMod.buildSwiftMetadataModel,
+          extractSwiftSymbolNames: resolverMod.extractSwiftSymbolNames,
+        };
+      }
+    } catch { /* Classic VM worker without dynamic import callback falls through to Node 22 require(esm) */ }
+    try {
+      const modBuiltin = globalThis.process?.getBuiltinModule?.('node:module');
+      if (modBuiltin?.createRequire) {
+        const baseHref = typeof self !== 'undefined' && self.location?.href
+          ? self.location.href
+          : `${globalThis.process.cwd()}/js/worker-legacy.js`;
+        const req = modBuiltin.createRequire(baseHref);
+        const swiftMod = req('./swift.js');
+        const resolverMod = req('./analysis/apple/swift-method-resolver.js');
+        if (swiftMod?.buildSwiftMetadataModel && resolverMod?.extractSwiftSymbolNames) {
+          return {
+            buildSwiftMetadataModel: swiftMod.buildSwiftMetadataModel,
+            extractSwiftSymbolNames: resolverMod.extractSwiftSymbolNames,
+          };
+        }
+      }
+    } catch { /* Unavailable in isolated synthetic VM contexts */ }
+    return null;
+  })();
+  return _swiftModulesPromise;
+}
+
+async function readMappedVMFlexible(slice, vm, len, allowShort = false) {
+  const a = BigInt(vm), n = BigInt(len);
+  if (n <= 0n) return new Uint8Array(0);
+  for (const r of slice.regions || []) {
+    if (r.zerofill || r.size <= 0n) continue;
+    const end = r.vmAddr + r.size;
+    if (a < r.vmAddr || a >= end) continue;
+    const avail = end - a;
+    if (!allowShort && avail < n) continue;
+    const take = avail < n ? Number(avail) : Number(n);
+    try {
+      const b = await readRange(r.fileOffset + (a - r.vmAddr), take);
+      if (!b || !b.length) return null;
+      if (!allowShort && b.length < take) return null;
+      return b.subarray(0, Math.min(b.length, take));
+    } catch { return null; }
+  }
+  return null;
+}
+
+async function swiftMetadataSymbolNames(slice, info, requestId = null, epoch = currentEpoch, knownSymbols = null) {
+  if (!slice || cancelled(requestId, epoch)) return [];
+  const mods = await loadSwiftResolvers();
+  if (!mods) return [];
+  const imageBase = info?.textVM ?? null;
+  const pointerFormat = info?.pointerFormat ?? null;
+  const execRanges = (slice.regions || [])
+    .filter((r) => r && r.exec && r.size > 0n)
+    .map((r) => ({ start: BigInt(r.vmAddr), end: BigInt(r.vmAddr) + BigInt(r.size), exec: true }));
+  const read = (addr, len, allowShort = false) => readMappedVMFlexible(slice, addr, len, allowShort);
+  const resolvePointer = (raw) => sanitizeStubPointer(raw, imageBase, pointerFormat);
+  const arch = info?.architecture || (info?.isArm64 ? 'arm64' : null);
+  const model = await mods.buildSwiftMetadataModel(read, slice.regions || [], {
+    budget: 4096,
+    architecture: arch,
+    resolvePointer,
+    execRanges,
+  });
+  if (!model || cancelled(requestId, epoch)) return [];
+  return mods.extractSwiftSymbolNames(model, {
+    execRanges,
+    regions: slice.regions || [],
+    knownSymbols,
+    architecture: arch,
+    read,
+    maxSymbols: 20_000,
+  });
 }
 
 
@@ -1039,7 +1182,7 @@ async function objcMethodImplementationStarts(slice, lo, hi, imageBase, requestI
           const impFieldVM = r.vmAddr + BigInt(entry + 8);
           imp = impFieldVM + BigInt(dv.getInt32(entry + 8, true));
         } else {
-          imp = sanitizeStubPointer(dv.getBigUint64(entry + 16, true), imageBase);
+          imp = sanitizeStubPointer(dv.getBigUint64(entry + 16, true), imageBase, slice.info?.pointerFormat ?? null);
         }
         if (imp == null || imp < lo || imp >= hi || (imp & 3n)) { valid = false; break; }
         list.push(imp);
@@ -1190,51 +1333,92 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
             const specific = (flags >>> 16) & 0xffff;
             const metadataInit = specific & 0x3;
             const resilientSuperclass = kind === 16 && !!(specific & (1 << 13));
+            const hasVTable = kind === 16 && !!(specific & (1 << 15));
+            const hasOverrideTable = kind === 16 && !!(specific & (1 << 14));
             const fixedSize = kind === 16 ? 44 : 28;
 
-            // For non-generic/non-resilient descriptors the initialization record is
-            // the first trailing object. Singleton init is 3 relative int32 fields;
-            // foreign init is one compact relative completion-function pointer.
-            if (!generic && !resilientSuperclass && metadataInit === 1) {
-              const init = await readMappedVM(slice, desc + BigInt(fixedSize), 12);
-              if (init) {
-                const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
-                const t = addRelative(desc + BigInt(fixedSize + 8), iv.getInt32(8, true));
-                if (t != null) targets.push(t);
-              }
-            } else if (!generic && !resilientSuperclass && metadataInit === 2) {
-              const init = await readMappedVM(slice, desc + BigInt(fixedSize), 4);
-              if (init) {
-                const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
-                const t = addRelative(desc + BigInt(fixedSize), iv.getInt32(0, true));
-                if (t != null) targets.push(t);
-              }
-            }
+            if (!generic && metadataInit <= 2) {
+              let cursor = desc + BigInt(fixedSize);
+              if (resilientSuperclass) cursor += 4n;
 
-            // Simple class descriptors place VTableDescriptorHeader immediately
-            // after the 44-byte fixed record: uint32 offset, uint32 count, then
-            // {flags, relative-impl} method descriptors.
-            const hasVTable = kind === 16 && !!(specific & (1 << 15));
-            if (hasVTable && !generic && !resilientSuperclass && metadataInit === 0) {
-              const vh = await readMappedVM(slice, desc + 44n, 8);
-              if (vh) {
-                const vv = new DataView(vh.buffer, vh.byteOffset, vh.byteLength);
-                const count = vv.getUint32(4, true);
-                if (count <= 4096) {
-                  if (work + count > SWIFT_REFLECTION_WORK_MAX) {
-                    markTruncated('vtable-work-limit');
-                    descriptorTargets.set(desc, targets);
-                    for (const t of targets) out.add(t);
-                    return finish();
+              // Trailing initialization record: SingletonMetadataInitialization (12B)
+              // or ForeignMetadataInitialization (4B).
+              if (metadataInit === 1) {
+                const init = await readMappedVM(slice, cursor, 12);
+                if (init) {
+                  const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
+                  const t = addRelative(cursor + 8n, iv.getInt32(8, true));
+                  if (t != null) targets.push(t);
+                }
+                cursor += 12n;
+              } else if (metadataInit === 2) {
+                const init = await readMappedVM(slice, cursor, 4);
+                if (init) {
+                  const iv = new DataView(init.buffer, init.byteOffset, init.byteLength);
+                  const t = addRelative(cursor, iv.getInt32(0, true));
+                  if (t != null) targets.push(t);
+                }
+                cursor += 4n;
+              }
+
+              // Class VTableDescriptorHeader: uint32 offset, uint32 count, then
+              // {flags, relative-impl} method descriptors (8B each).
+              if (hasVTable) {
+                const vh = await readMappedVM(slice, cursor, 8);
+                if (vh) {
+                  const vv = new DataView(vh.buffer, vh.byteOffset, vh.byteLength);
+                  const count = vv.getUint32(4, true);
+                  if (count <= 4096) {
+                    if (work + count > SWIFT_REFLECTION_WORK_MAX) {
+                      markTruncated('vtable-work-limit');
+                      descriptorTargets.set(desc, targets);
+                      for (const t of targets) out.add(t);
+                      return finish();
+                    }
+                    work += count;
+                    if (count > 0) {
+                      const methods = await readMappedVM(slice, cursor + 8n, count * 8);
+                      if (methods) {
+                        const mv = new DataView(methods.buffer, methods.byteOffset, methods.byteLength);
+                        for (let i = 0; i < count; i++) {
+                          const fieldAddr = cursor + 8n + BigInt(i * 8 + 4);
+                          const t = addRelative(fieldAddr, mv.getInt32(i * 8 + 4, true));
+                          if (t != null) targets.push(t);
+                        }
+                      }
+                    }
+                    cursor += 8n + BigInt(count) * 8n;
+                  } else {
+                    cursor = null;
                   }
-                  work += count;
-                  const methods = await readMappedVM(slice, desc + 52n, count * 8);
-                  if (methods) {
-                    const mv = new DataView(methods.buffer, methods.byteOffset, methods.byteLength);
-                    for (let i = 0; i < count; i++) {
-                      const fieldAddr = desc + 52n + BigInt(i * 8 + 4);
-                      const t = addRelative(fieldAddr, mv.getInt32(i * 8 + 4, true));
-                      if (t != null) targets.push(t);
+                } else {
+                  cursor = null;
+                }
+              }
+
+              // Class OverrideTableHeader: uint32 count, then
+              // {classRef, methodRef, relative-impl} override descriptors (12B each).
+              if (hasOverrideTable && cursor != null) {
+                const oh = await readMappedVM(slice, cursor, 4);
+                if (oh) {
+                  const ov = new DataView(oh.buffer, oh.byteOffset, oh.byteLength);
+                  const ovCount = ov.getUint32(0, true);
+                  if (ovCount > 0 && ovCount <= 4096) {
+                    if (work + ovCount > SWIFT_REFLECTION_WORK_MAX) {
+                      markTruncated('vtable-work-limit');
+                      descriptorTargets.set(desc, targets);
+                      for (const t of targets) out.add(t);
+                      return finish();
+                    }
+                    work += ovCount;
+                    const overrides = await readMappedVM(slice, cursor + 4n, ovCount * 12);
+                    if (overrides) {
+                      const mv = new DataView(overrides.buffer, overrides.byteOffset, overrides.byteLength);
+                      for (let i = 0; i < ovCount; i++) {
+                        const fieldAddr = cursor + 4n + BigInt(i * 12 + 8);
+                        const t = addRelative(fieldAddr, mv.getInt32(i * 12 + 8, true));
+                        if (t != null) targets.push(t);
+                      }
                     }
                   }
                 }
@@ -1385,7 +1569,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
           const buf = await readMetadataRange(r.fileOffset, Number(r.size), requestId, epoch);
           const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
           for (let p = 0; p + 8 <= buf.byteLength; p += 8) {
-            const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase);
+            const t = sanitizeStubPointer(dv.getBigUint64(p, true), imageBase, slice.info?.pointerFormat ?? null);
             if (t == null || t < lo || t >= hi || (t & 3n)) continue;
             if (dataCandidates.size < cap) addAux(dataCandidates, t);
           }
@@ -1854,15 +2038,19 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     rangeStart: region.vmAddr,
     rangeEnd: region.vmAddr + region.size,
   });
-  const hasInjectedEntryKills = Boolean(
-    (provenance && provenance.pendingEntries > 0)
-    || (provenance && provenance.entryKills && provenance.entryKills.size > 0)
+  const hasExternalBranchEntries = Boolean(
+    provenance && typeof provenance.branchEntryCount === 'number'
+      ? provenance.branchEntryCount > 0
+      : (provenance && provenance.pendingEntries > 0)
   );
+  const injectedEntryKills = (provenance && typeof provenance.entryKillsSnapshot === 'function')
+    ? provenance.entryKillsSnapshot()
+    : null;
 
   // Attempt C++/WASM single-pass streaming scan (falls back cleanly to JS when
-  // HEX_ENGINE=js, unavailable, or loop-header entryKills are active).
+  // HEX_ENGINE=js, unavailable, external branchEntries exist, or entryKills exceed WASM cap).
   let wasmSession = null;
-  if (words > 0 && !hasInjectedEntryKills) {
+  if (words > 0 && !hasExternalBranchEntries) {
     try {
       const bridge = (typeof globalThis !== 'undefined' && globalThis.__HEX_ENGINE_BRIDGE__)
         || (typeof Words.initWasmBridge === 'function' ? await Words.initWasmBridge() : null);
@@ -1871,6 +2059,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
           rangeStart: region.vmAddr,
           totalWords: words,
           functionStarts: fnStarts,
+          entryKills: injectedEntryKills,
           canonicalKinds: inlineCanonicalKinds,
           tagMemWriteRefs: inlineStringRefFilter && stringRanges && stringRanges.length > 0,
         });

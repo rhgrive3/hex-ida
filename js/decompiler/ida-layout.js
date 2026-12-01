@@ -39,7 +39,7 @@ const KNOWN_TYPES = new Set([
   'void', 'char', 'short', 'int', 'long', 'float', 'double', 'bool', '_Bool',
   'size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t',
   'int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t', 'int64_t', 'uint64_t',
-  'uint8', 'uint16', 'uint32', 'uint64', 'int8', 'int16', 'int32', 'int64',
+  'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'int8', 'int16', 'int32', 'int64', 'int128',
   '__int8', '__int16', '__int32', '__int64', '__int128',
   '_BYTE', '_WORD', '_DWORD', '_QWORD', '_OWORD', '_UNKNOWN',
   'BOOL', 'BYTE', 'WORD', 'DWORD', 'QWORD', 'PVOID', 'LPVOID', 'HANDLE',
@@ -788,7 +788,7 @@ function parseTypeSpecAndStars(typeStr) {
   if (!m) return { baseType: s, stars: '', isConst: false };
   const baseType = normSpaces(m[1]);
   const stars = m[2].replace(WS_RUN_RE, '');
-  return { baseType, stars, isConst: /^const|const$/.test(baseType) };
+  return { baseType, stars, isConst: /^const\b|\bconst$/.test(baseType) };
 }
 
 function extractParamTypes(sigRec) {
@@ -1855,7 +1855,7 @@ function isSimpleSingleStmt(r) {
   if (c.includes('{') || c.includes('}')) return false;
   if (NESTED_OR_UNSAFE_STMT_RE.test(c)) return false;
   if (r.kind === 'decl' || parseLocalDecl(r)) return false;
-  return c.endsWith(';');
+  return c.endsWith(';') && c.indexOf(';') === c.length - 1;
 }
 
 function findMatchingBrace(recs, openIdx) {

@@ -27,7 +27,7 @@ Projected from `currentSupportMatrix().architectures` in `js/platform/capability
 
 Important limitations:
 
-- `arm64`: Full Semantic IR/SSA/dataflow/decompiler capability is active (with `wasm/hex_engine.wasm` acceleration and legacy ARM64 oracle parity). Because exact `MachineEffects` (`A2`) coverage is proven for a measured instruction subset rather than the entire ISA, `A2` remains **Partial** and cumulative maturity stays **A1**.
+- `arm64`: Full Semantic IR/SSA/dataflow/decompiler capability is active (with `wasm/hex_engine.wasm` as the primary engine). Because exact `MachineEffects` (`A2`) coverage is proven for a measured instruction subset rather than the entire ISA, `A2` remains **Partial** and cumulative maturity stays **A1**.
 - `arm64e`: Includes PAC decoding, `LDUR`/`STUR`, ObjC/Swift5 metadata, and `MiniArm64Emu` PAC support, while pointer-authentication data semantics and full-ISA exact `MachineEffects` remain **Partial**; cumulative maturity stays **A1**.
 - `x86_64`: Mandatory 144-tuple compiler corpus proves exact `MachineEffects`, Semantic IR, CFG, SSA, MemorySSA, and shared decompilation (`implementedLevel: A6`). Full-ISA exactness and independent x86-64 type/interprocedural proof remain **Partial**, and `A7` is **Unsupported**; cumulative maturity stays **A1**.
 - `riscv64`: Frozen **RV64IMC / LP64** profile proves 264 mandatory ELF tuples through the shared middle-end (`implementedLevel: A6`). Extensions `A`, `F`, `D`, `Q`, `V`, `Zicsr`, and privileged instructions are outside the profile and **Unsupported**; `riscv` (width-ambiguous) and `riscv32` are **Unsupported**. Cumulative maturity stays **A1**.

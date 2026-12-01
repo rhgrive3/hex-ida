@@ -1,7 +1,7 @@
 # hex-ida Unified C++/WASM Engine C ABI Specification
 
 - **ABI Version**: `HEX_ENGINE_ABI_VERSION = 0x00010000` (`hex_engine_version()`, `cpp/src/engine_runtime.hpp`)
-- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **1,247,993 bytes**, **64 freestanding C++20 units** (61 core/target/analysis units + 3 demangler units), **221 exports** [1 linear memory + 220 functions], **0 external imports**, **9.0625 MiB [145 pages]** initial linear memory, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
+- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **1,384,907 bytes** (gzip **416,712 bytes**), **66 freestanding C++20 units** (63 core/target/analysis units + 3 demangler units), **241 exports** [1 linear memory + 240 functions], **0 external imports**, **10.4375 MiB [167 pages]** initial linear memory, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
 - **Host Boundary**: `js/ui/`, `js/ai/`, `js/auth/`, `js/userscript/` MUST access WASM exclusively through `js/core/hex-engine-bridge.js`. `js/core/hex-engine-wasm.js` is a bridge-internal implementation detail and MUST NOT be imported directly from Host layers (enforced by `tests/performance/wave6-release-gates.test.mjs`).
 
 ## 1. Error Codes & Decompiler Loss Flags (`cpp/include/hex_abi.hpp`)
@@ -20,7 +20,7 @@
 - `1u << 1` (`HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS`): Call site with unknown argument arity/types
 - `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`): Tail call could not be preserved
 - `1u << 3` (`HEX_DECOMP_LOSS_UNSUPPORTED_INSN`): Unsupported instruction encountered during lifting
-- `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site encountered
+- `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site emitted without typed argument count (degraded fallback)
 
 ## 2. Exported C ABI Surface (`HEX_WASM_EXPORT`)
 
@@ -60,10 +60,10 @@
 - Region Decompiler / Stack Web / Asm Island / Typed Emit: `hex_region_extract`, `hex_stack_web_split`, `hex_asm_island_classify`, `hex_asm_island_register`, `hex_typed_emit_format`
 
 ### Analysis, Metadata, Type System (TIL), Signatures (HEX-SIG) & 4-ABI Demangler (`cpp/src/analysis/`)
-- Scanners & Metrics: `hex_scan_arm64_rmw_fields`, `hex_scan_x86_64_rmw_fields`, `hex_scan_vtables`, `hex_scan_vtables_ext`, `hex_scan_arm64_vtable_refs`, `hex_arm64_program_scan_init`, `hex_arm64_program_scan_add_func_starts`, `hex_arm64_program_scan_chunk`, `hex_scan_arm64_jumptables`, `hex_infer_arm64_abi`, `hex_scan_const_tables`, `hex_bitfield_struct_scan`, `hex_sparse_switch_detect`, `hex_lsda_parse`, `hex_scan_objc_ptr_list`, `hex_scan_swift5_rel32_list`, `hex_scan_swift5_fieldmd`
+- Scanners & Metrics: `hex_scan_arm64_rmw_fields`, `hex_scan_x86_64_rmw_fields`, `hex_scan_vtables`, `hex_scan_vtables_ext`, `hex_scan_arm64_vtable_refs`, `hex_arm64_program_scan_init`, `hex_arm64_program_scan_add_func_starts`, `hex_arm64_program_scan_chunk`, `hex_scan_arm64_jumptables`, `hex_infer_arm64_abi`, `hex_scan_const_tables`, `hex_bitfield_struct_scan`, `hex_sparse_switch_detect`, `hex_lsda_parse`, `hex_scan_objc_ptr_list`, `hex_scan_swift5_rel32_list`, `hex_scan_swift5_fieldmd`, `hex_swift_unwrap_arm64_thunk_batch`, `hex_swift_resolve_vtable_labels_batch`
 - Fingerprinting, Callgraph & Classification: `hex_fingerprint_arm64_func`, `hex_simhash_hamming64`, `hex_match_fingerprints`, `hex_callgraph_scratch_bytes`, `hex_analyze_callgraph`, `hex_analyze_callgraph_scc_order`, `hex_propagate_sig_window`, `hex_sig_prop_run`, `hex_classify_arm64_behavior`, `hex_classify_x86_64_behavior`
 - Type Arena & TIL Engine: `hex_type_arena_init`, `hex_type_arena_slot_cap`, `hex_type_arena_slot_used`, `hex_type_arena_slot_info`, `hex_type_arena_slot_ptr`, `hex_type_arena_alloc_slot`, `hex_type_arena_bump_alloc`, `hex_type_arena_reset_slot`, `hex_type_arena_reset_volatile`, `hex_type_arena_reset_all`, `hex_til_mount`, `hex_til_load`, `hex_til_mount_pack`, `hex_til_unmount_pack`, `hex_til_purge_packs`, `hex_til_lookup_symbol`, `hex_til_lookup`, `hex_til_lookup_selector`, `hex_til_lookup_type`, `hex_til_get_type`, `hex_til_get_type_name`, `hex_til_stats`
-- HEX-SIG Engine: `hex_hexsig_mount`, `hex_hexsig_normalize_arm64`, `hex_hexsig_normalize_x64`, `hex_hexsig_match_fn`
+- HEX-SIG Engine: `hex_hexsig_mount`, `hex_hexsig_normalize_arm64`, `hex_hexsig_normalize_x64`, `hex_hexsig_match_fn`, `hex_hexsig_strip_arm64_landing_pads`, `hex_hexsig_normalize_arm64_ex`, `hex_hexsig_match_fn_ex`, `hex_hexsig_match_batch`, `hex_hexsig_extract_arm64_struct_features_batch`, `hex_hexsig_score_struct_batch` (PODs in `cpp/include/hex_hexsig.hpp`: `HexSigBatchReq` 16B `alignas(4)`, `HexArm64StructReq` 16B `alignas(8)`, `HexArm64StructFeatures` 160B `alignas(8)`, `HexStructScoreCand` 88B `alignas(4)`, `HexStructScoreOut` 16B `alignas(4)`, `HexStructGroupResult` 16B `alignas(4)`; 64 KiB BSS non-recursive Heapsort index)
 - 4-ABI Symbol Demangler (Itanium C++, Rust, Apple Swift 5, Microsoft MSVC): `hex_demangle_in_buf_ptr`, `hex_demangle_in_buf_cap`, `hex_demangle_out_buf_ptr`, `hex_demangle_out_buf_cap`, `hex_demangle_out_len_ptr`, `hex_demangle_detect_kind`, `hex_demangle_symbol`
 
 ### Manual Recovery (`cpp/src/recovery/`)

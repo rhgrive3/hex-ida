@@ -1231,7 +1231,25 @@ export class App {
   /** UIの既定コードregion（全体解析自体は programRegions() 全件を使う）。 */
   codeRegion() {
     const regions=this.programRegions();
-    return regions.find((r)=>r.section==='__text') || regions[0] || this.store.get('currentRegion') || null;
+    if(!regions.length)return this.store.get('currentRegion') || null;
+    const isText=(r)=>r.section==='__text' || r.section==='.text' || r.name==='.text';
+    if(this.symbols && this.symbols.funcs && this.symbols.funcs.length>0){
+      let best=null, bestCount=-1;
+      for(const r of regions){
+        const count=typeof this.symbols.functionCountIn==='function'
+          ? this.symbols.functionCountIn(r)
+          : (typeof this.symbols.functionList==='function' ? this.symbols.functionList(r).length : 0);
+        if(count>bestCount || (count===bestCount && best && ((isText(r)&&!isText(best)) || (isText(r)===isText(best) && BigInt(r.size)>BigInt(best.size))))){
+          best=r; bestCount=count;
+        }
+      }
+      if(best && bestCount>0)return best;
+    }
+    const textRegion=regions.find(isText);
+    if(textRegion)return textRegion;
+    let largest=regions[0];
+    for(let i=1;i<regions.length;i++)if(BigInt(regions[i].size)>BigInt(largest.size))largest=regions[i];
+    return largest;
   }
 
   /**
@@ -1255,6 +1273,12 @@ export class App {
     if(!sym || sym.functionStartsComplete===true || sym.functionDiscovery?.complete===true)return sym;
     if(this.functionsBusy && this.functionsBusyEpoch===epoch)return this.functionsBusy;
     const targets=this.programRegions();
+    const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
+    if ((sym.functionCount || 0) >= 500 && totalExecBytes >= 256n * 1024n) {
+      sym.functionDiscovery = { complete: true, attempted: false, skippedLargeExactSeeds: true, regions: [], reasons: [], capped: false };
+      sym.functionStartsComplete = true;
+      return sym;
+    }
     if(region && region.exec && !targets.some((r)=>r.id===region.id))targets.push(region);
     if(!targets.length)return sym;
     const regionSetKey=targets.map((r)=>r.id).join('|');
@@ -1298,7 +1322,7 @@ export class App {
     const regions=this.programRegions();
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
-    const primary=regions.find((r)=>r.section==='__text')||regions[0];
+    const primary=this.codeRegion()||regions[0];
     if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen)return this.program;
     if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);return this.program;}
     const epoch=this.backend.gen;
@@ -1326,7 +1350,77 @@ export class App {
       }
       if(epoch!==this.backend.gen)return null;
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,primary);
+      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+      const allRegions = this.store.get('regions') || [];
+      let fileBytes = null;
+      const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
+      if (hasObjc && this.symbols?.funcs?.length > 0) {
+        try {
+          const file = this.store.get('file');
+          if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+            const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
+            fileBytes = new Uint8Array(await file.arrayBuffer());
+            const bytes = fileBytes;
+            const sl = this.currentSlice?.() || null;
+            const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
+            const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
+            const sections = allRegions.map((r) => ({
+              name: r.section || r.name || '',
+              segname: r.segment || '',
+              addr: BigInt(r.vmAddr ?? 0n),
+              size: BigInt(r.size ?? 0n),
+              offset: Number(r.fileOffset ?? 0),
+            }));
+            const execRegs = allRegions.filter((r) => r.exec && r.size > 0n);
+            const textLo = execRegs.length ? execRegs.reduce((m, r) => (BigInt(r.vmAddr) < m ? BigInt(r.vmAddr) : m), BigInt(execRegs[0].vmAddr)) : 0n;
+            const textHi = execRegs.length ? execRegs.reduce((m, r) => { const e = BigInt(r.vmAddr) + BigInt(r.size); return e > m ? e : m; }, 0n) : 0n;
+            const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
+            const objc = resolveStrippedObjcMethods({ bytes, sections, imageBase, textLo, textHi, pointerFormat, stripPac: true });
+            const objcNames = [];
+            if (objc?.methodsByIMP?.size) {
+              for (const [imp, info] of objc.methodsByIMP) {
+                if (!info?.className || !info?.selector) continue;
+                const prefix = info.classMethod ? '+' : '-';
+                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
+              }
+            }
+            if (objcNames.length) {
+              this.symbols.addNames(objcNames, { source: 'objc-metadata', confidence: 1, confirmed: true });
+              this.symbols.addFunctions(objcNames.map((x) => x.addr), { source: 'objc-metadata', confidence: 1, confirmed: true });
+              this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+            }
+          }
+        } catch { /* best effort */ }
+      }
+      const hasSwift = allRegions.some((r) => /^__swift5_/.test(r.section || ''));
+      if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
+        try {
+          await this.ensureSwift({ bytes: fileBytes });
+          this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+        } catch { /* best effort */ }
+      }
+      if(this.symbols?.funcs?.length>0){
+        const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
+        const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
+        if(fmt==='elf'&&(arch==='arm64'||arch==='aarch64')){
+          const total=this.symbols.funcs.length;
+          let unnamed=0;
+          const step=Math.max(1,Math.floor(total/64));
+          let checked=0;
+          for(let i=0;i<total;i+=step){
+            checked++;
+            const n=this.symbols.nameAt?.(this.symbols.funcs[i]);
+            if(!n||/^(sub|fn|func|loc|nullsub|j|unk)_[0-9a-f]+$/i.test(n))unnamed++;
+          }
+          if(checked>0 && unnamed*2>=checked){
+            try{
+              const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-wasm-runner.js');
+              await runLocalHexSigScan(this);
+              this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+            }catch{/* optional signature pack */}
+          }
+        }
+      }
       void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
     })().finally(()=>{if(this.programBusyEpoch===epoch){this.programBusy=null;this.programBusyEpoch=-1;}});
@@ -2089,7 +2183,7 @@ export class App {
       cachedStagedAnalysis,
       tilManifestUrl: cfg.tilManifestUrl ?? `${hubPrefix}til-hub/manifest.json`,
       tilBaseUrl: cfg.tilBaseUrl ?? `${hubPrefix}til-hub`,
-      hexsigManifestUrl: cfg.hexsigManifestUrl ?? `${hubPrefix}hexsig-hub/manifest.json`,
+      hexsigManifestUrl: cfg.hexsigManifestUrl ?? (this._hexsigPacksAppliedEpoch === this.backend?.gen ? null : `${hubPrefix}hexsig-hub/manifest.json`),
       hexsigBaseUrl: cfg.hexsigBaseUrl ?? `${hubPrefix}hexsig-hub`,
       getBinaryMeta: () => {
         const slice = this.currentSlice?.();
@@ -3089,7 +3183,7 @@ export class App {
           binaryId = await this.backend.ensureBinaryId({ priority: 'current' });
         } catch {
           if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) {
-            this._startV6AutoAnalysis(openEpoch, sliceIndex);
+            clearTimeout(this._v6AutoDeferTimer); this._v6AutoDeferTimer = setTimeout(() => { if (openEpoch === this.backend.gen && this.store.get('sliceIndex') === sliceIndex) this._startV6AutoAnalysis(openEpoch, sliceIndex); }, 5000);
           }
           return false;
         }
@@ -3326,7 +3420,8 @@ export class App {
         const imageBase = sl && sl.info ? sl.info.textVM : null;
         const executableRanges=regions.filter((r)=>r?.exec===true&&r.size>0n).map((r)=>({vmAddr:r.vmAddr,size:r.size}));
         const architecture=sl?.name||sl?.info?.arch||sl?.info?.architecture||null;
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, null, producerOptions);
+        const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
+        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, producerOptions);
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
         if (producerController.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return this.fields;
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
@@ -3379,23 +3474,75 @@ export class App {
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
     producerState.promise = (async () => {
-      const read = async (addr, len) => {
-        if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-        const request = this.backend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
-        const onAbort = () => request.cancel?.();
-        controller.signal.addEventListener('abort', onAbort, { once:true });
-        try {
-          const r = await request;
-          if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-          return r && r.found ? r.bytes : null;
-        } catch (error) {
-          if (controller.signal.aborted || error?.name === 'AbortError') throw error;
-          return null;
-        } finally {
-          controller.signal.removeEventListener('abort', onAbort);
-        }
-      };
       try {
+        let localBytes = null;
+        if (!this.patches?.size) {
+          if (opts.bytes instanceof Uint8Array && opts.bytes.byteLength > 0) {
+            localBytes = opts.bytes;
+          } else {
+            const file = this.store.get('file');
+            if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+              try {
+                const buf = await file.arrayBuffer();
+                if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+                if (!this.patches?.size) localBytes = new Uint8Array(buf);
+              } catch (error) {
+                if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+                localBytes = null;
+              }
+            }
+          }
+        }
+        const localRegions = [];
+        if (localBytes) {
+          for (let i = 0; i < regions.length; i++) {
+            const r = regions[i];
+            if (!r || r.id === 'raw' || r.zerofill || r.fileOffset == null || r.vmAddr == null) continue;
+            try {
+              const size = BigInt(r.size ?? 0);
+              if (size <= 0n) continue;
+              const vmAddr = BigInt(r.vmAddr);
+              localRegions.push({ vmAddr, vmEnd: vmAddr + size, fileOffset: BigInt(r.fileOffset) });
+            } catch { /* skip malformed region */ }
+          }
+        }
+        const read = async (addr, len) => {
+          if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+          if (localBytes && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
+            try {
+              const at = BigInt(addr);
+              const want = Math.min(Number(len) || 256, 1 << 20);
+              if (Number.isSafeInteger(want) && want > 0) {
+                const wantBig = BigInt(want);
+                for (let i = 0; i < localRegions.length; i++) {
+                  const r = localRegions[i];
+                  if (at >= r.vmAddr && at < r.vmEnd) {
+                    if (at + wantBig <= r.vmEnd) {
+                      const off = Number(r.fileOffset + (at - r.vmAddr));
+                      if (Number.isSafeInteger(off) && off >= 0 && off + want <= localBytes.length) {
+                        return localBytes.subarray(off, off + want);
+                      }
+                    }
+                    break;
+                  }
+                }
+              }
+            } catch { /* fall back to backend.readAt */ }
+          }
+          const request = this.backend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
+          const onAbort = () => request.cancel?.();
+          controller.signal.addEventListener('abort', onAbort, { once:true });
+          try {
+            const r = await request;
+            if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+            return r && r.found ? r.bytes : null;
+          } catch (error) {
+            if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+            return null;
+          } finally {
+            controller.signal.removeEventListener('abort', onAbort);
+          }
+        };
         const model=await buildSwiftMetadataModel(read,regions,{
           budget:20000,
           signal:controller.signal,
@@ -3403,19 +3550,30 @@ export class App {
           // ARM64_32 is a 64-bit Mach-O class with 4-byte native pointers: the
           // architecture is the canonical ABI authority for Swift pointer reads (#8309).
           architecture:this.store.get('architecture'),
+          execRanges:this.executableRegions(),
         });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
         if (controller.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return null;
         this.swiftModel = model; this.swiftRuntime = buildSwiftRuntimeIndex(model);
-        const exec = this.executableRegions(); const names = [];
-        for (const type of model?.types || []) for (const method of type.methods || type.vtable || []) {
-          if (method?.impl != null && exec.some((r) => method.impl >= r.vmAddr && method.impl < r.vmAddr + r.size)) names.push({ addr: method.impl, name: `${type.name || 'SwiftType'}::method_${method.index}`, source: 'swift-metadata' });
+        const exec = this.executableRegions();
+        let names = [];
+        try {
+          const { extractSwiftSymbolNames } = await import('./analysis/apple/swift-method-resolver.js');
+          names = await extractSwiftSymbolNames(model, {
+            execRanges: exec,
+            regions: this.store.get('regions') || [],
+            knownSymbols: this.symbols,
+            architecture: this.store.get('architecture'),
+            read,
+          });
+        } catch {
+          names = [];
         }
         if (names.length) {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });
           }
-          this.symbols.addNames(names);
+          this.symbols.addNames(names, { source: 'swift-metadata', confidence: 0.9, confirmed: true });
           this.symbols.addFunctions(names.map((x) => x.addr));
           this.viewer.setSymbols(this.symbols);
           this.syncSymbolsStore();
@@ -3474,10 +3632,14 @@ export class App {
   }
 
   pickDefaultRegion(regions, info) {
-    const text = regions.find((r) => r.section === '__text' && r.size > 0n);
+    const text = regions.find((r) => (r.section === '__text' || r.section === '.text' || r.name === '.text') && r.size > 0n);
     if (text) return text;
-    const exec = regions.find((r) => r.exec && r.size > 0n);
-    if (exec) return exec;
+    const execs = regions.filter((r) => r.exec && r.size > 0n);
+    if (execs.length) {
+      let largest = execs[0];
+      for (let i = 1; i < execs.length; i++) if (BigInt(execs[i].size) > BigInt(largest.size)) largest = execs[i];
+      return largest;
+    }
     const any = regions.find((r) => r.size > 0n);
     return any || info.raw;
   }

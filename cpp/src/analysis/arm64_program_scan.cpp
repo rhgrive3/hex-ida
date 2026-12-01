@@ -12,7 +12,12 @@ namespace {
 constexpr uint32_t MAX_BRANCH_BITSET_WORDS = 524288u;  // 524288 * 32 = 16,777,216 bits
 constexpr uint32_t MAX_SCAN_WORDS = MAX_BRANCH_BITSET_WORDS * 32u;
 
+constexpr uint32_t kMaxEntryKills = 131072u;
+constexpr uint32_t kPairWindow = 4096u;
+
 uint32_t g_branch_bits[MAX_BRANCH_BITSET_WORDS];
+uint32_t g_entry_kill_idx[kMaxEntryKills];
+uint32_t g_entry_kill_mask[kMaxEntryKills];
 
 struct ProgramScanState {
   uint64_t range_start;
@@ -21,7 +26,13 @@ struct ProgramScanState {
   uint32_t cur_index;
   uint32_t flags;  // bit0: canonical_kinds, bit1: tag_memwrite_refs
   uint32_t valid_mask;
+  uint32_t fallback_mask;
   uint64_t page_of[32];
+  uint32_t page_at[32];
+  uint64_t fallback_of[32];
+  uint32_t fallback_at[32];
+  uint32_t entry_kill_count;
+  uint32_t entry_kill_cursor;
   uint8_t active;
 };
 
@@ -377,8 +388,14 @@ void scan_chunk_impl(
   const uint64_t range_end = g_scan.range_end;
   const uint32_t total_words = g_scan.total_words;
   uint64_t* const page_of = g_scan.page_of;
+  uint32_t* const page_at = g_scan.page_at;
+  uint64_t* const fallback_of = g_scan.fallback_of;
+  uint32_t* const fallback_at = g_scan.fallback_at;
 
   uint32_t active_page_mask = g_scan.valid_mask;
+  uint32_t active_fallback_mask = g_scan.fallback_mask;
+  uint32_t ek_cursor = g_scan.entry_kill_cursor;
+  const uint32_t ek_count = g_scan.entry_kill_count;
   uint32_t n_calls = 0u;
   uint32_t n_refs = 0u;
   uint32_t idx = g_scan.cur_index;
@@ -406,11 +423,28 @@ void scan_chunk_impl(
   };
 
   for (uint32_t i = 0u; i < word_count; ++i, ++idx, pc += 4ULL) {
-    // provenance.enter(pc): only check branch/function-start bitset when a page is tracked.
-    // Since idx is strictly monotonic within a session, clearing past bits is unnecessary.
-    if (active_page_mask != 0u && idx < total_words &&
+    while (ek_cursor < ek_count && g_entry_kill_idx[ek_cursor] < idx) {
+      ++ek_cursor;
+    }
+    // provenance.enter(pc): full boundary clears both primary and entry-fallback
+    // provenance; selective entryKills move non-adjacent bases to entryFallback.
+    const bool has_ek = (ek_cursor < ek_count && g_entry_kill_idx[ek_cursor] == idx);
+    if ((active_page_mask | active_fallback_mask) != 0u && idx < total_words &&
         ((g_branch_bits[idx >> 5] >> (idx & 31u)) & 1u) != 0u) {
       active_page_mask = 0u;
+      active_fallback_mask = 0u;
+      if (has_ek) ++ek_cursor;
+    } else if (has_ek) {
+      uint32_t km = g_entry_kill_mask[ek_cursor++] & active_page_mask;
+      while (km != 0u) {
+        const uint32_t r = static_cast<uint32_t>(__builtin_ctz(km));
+        km &= (km - 1u);
+        if (idx > 0u && page_at[r] == idx - 1u) continue;
+        fallback_of[r] = page_of[r];
+        fallback_at[r] = page_at[r];
+        active_fallback_mask |= (1u << r);
+        active_page_mask &= ~(1u << r);
+      }
     }
 
     const uint32_t w = words_ptr[i];
@@ -418,19 +452,21 @@ void scan_chunk_impl(
     const uint8_t kind = classify_word_inline<UseCanonical>(w, &emitted_kind);
     out_kinds[i] = emitted_kind;
 
-    // Fast path when no register holds a tracked ADRP/ADR page:
+    // Fast path when no register holds a tracked ADRP/ADR page or entryFallback:
     // skip kill, pairedOffset, and memoryAccess checks for all ordinary instructions.
-    if (active_page_mask == 0u) {
+    if ((active_page_mask | active_fallback_mask) == 0u) {
       if (kind == HEX_ARM64_KIND_ADRP) {
         const uint32_t rd = w & 31u;
         const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
         const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
         if ((w & 0x80000000u) != 0u) {
           page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
+          page_at[rd] = idx;
           active_page_mask = 1u << rd;
         } else {
           const uint64_t val = pc + static_cast<uint64_t>(imm);
           page_of[rd] = val;
+          page_at[rd] = idx;
           active_page_mask = 1u << rd;
           emit_ref(pc, val, 0u);
         }
@@ -489,6 +525,7 @@ void scan_chunk_impl(
         mark_forward(target, pc);
       }
       active_page_mask &= ~kCallClobberedMask;
+      active_fallback_mask &= ~kCallClobberedMask;
       continue;
     }
 
@@ -507,26 +544,33 @@ void scan_chunk_impl(
         mark_forward(pc + static_cast<uint64_t>(delta), pc);
       }
       active_page_mask = 0u;
+      active_fallback_mask = 0u;
       continue;
     }
 
     if (kind == HEX_ARM64_KIND_RET || kind == HEX_ARM64_KIND_TRAP) {
       active_page_mask = 0u;
+      active_fallback_mask = 0u;
       continue;
     }
 
     // pcRelTarget (ADRP / ADR)
     if (kind == HEX_ARM64_KIND_ADRP) {
       const uint32_t rd = w & 31u;
+      const uint32_t rd_bit = 1u << rd;
       const uint32_t raw_imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
       const int64_t imm = static_cast<int64_t>(static_cast<int32_t>(raw_imm << 11) >> 11);
       if ((w & 0x80000000u) != 0u) {
         page_of[rd] = (pc & ~0xfffULL) + (static_cast<uint64_t>(imm) << 12);
-        active_page_mask |= (1u << rd);
+        page_at[rd] = idx;
+        active_page_mask |= rd_bit;
+        active_fallback_mask &= ~rd_bit;
       } else {
         const uint64_t val = pc + static_cast<uint64_t>(imm);
         page_of[rd] = val;
-        active_page_mask |= (1u << rd);
+        page_at[rd] = idx;
+        active_page_mask |= rd_bit;
+        active_fallback_mask &= ~rd_bit;
         emit_ref(pc, val, 0u);
       }
       continue;
@@ -535,33 +579,44 @@ void scan_chunk_impl(
     // pairedOffset: ADD (immediate, 64-bit) with optional LSL #12
     if ((w & 0xff800000u) == 0x91000000u) {
       const uint32_t rn = (w >> 5) & 31u;
-      if (((active_page_mask >> rn) & 1u) != 0u) {
+      if (((active_page_mask >> rn) & 1u) != 0u && idx >= page_at[rn] && (idx - page_at[rn]) <= kPairWindow) {
         const uint32_t rd = w & 31u;
+        const uint32_t rd_bit = 1u << rd;
         const uint64_t imm =
             static_cast<uint64_t>((w >> 10) & 0xfffu) << (((w >> 22) & 1u) ? 12u : 0u);
         const uint64_t full = page_of[rn] + imm;
         emit_ref(pc, full, 0u);
         page_of[rd] = full;
-        active_page_mask |= (1u << rd);
+        page_at[rd] = idx;
+        active_page_mask |= rd_bit;
+        active_fallback_mask &= ~rd_bit;
         continue;
       }
     } else if ((w & 0x3b000000u) == 0x39000000u && single_transfer_size_opc_valid_inline(w)) {
       // pairedOffset: LDR/STR (immediate, unsigned offset)
       const uint32_t rn = (w >> 5) & 31u;
-      if (((active_page_mask >> rn) & 1u) != 0u) {
+      const bool prefetch = (w & 0xffc00000u) == 0xf9800000u;
+      const bool has_primary = ((active_page_mask >> rn) & 1u) != 0u &&
+          idx >= page_at[rn] && (idx - page_at[rn]) <= kPairWindow;
+      const bool has_fb = !has_primary && !prefetch &&
+          ((active_fallback_mask >> rn) & 1u) != 0u &&
+          idx >= fallback_at[rn] && (idx - fallback_at[rn]) <= kPairWindow;
+      if (has_primary || has_fb) {
         const uint32_t size = (w >> 30) & 3u;
         const bool vec = ((w >> 26) & 1u) != 0u;
         const bool opc_hi = ((w >> 23) & 1u) != 0u;
         const uint32_t scale = (vec && opc_hi) ? (size + 4u) : size;
-        const bool prefetch = (w & 0xffc00000u) == 0xf9800000u;
         const bool is_load = !prefetch && (vec ? (((w >> 22) & 1u) != 0u) : (((w >> 22) & 3u) != 0u));
         const bool is_store = !is_load && !prefetch;
         const uint64_t imm = static_cast<uint64_t>((w >> 10) & 0xfffu) << scale;
-        const uint64_t full = page_of[rn] + imm;
+        const uint64_t base_val = has_primary ? page_of[rn] : fallback_of[rn];
+        const uint64_t full = base_val + imm;
         const uint8_t rk = is_load ? 1u : (is_store ? 2u : 0u);
         emit_ref(pc, full, rk);
         if (is_load && !vec) {
-          active_page_mask &= ~(1u << (w & 31u));
+          const uint32_t rt_bit = 1u << (w & 31u);
+          active_page_mask &= ~rt_bit;
+          active_fallback_mask &= ~rt_bit;
         }
         continue;
       }
@@ -575,7 +630,9 @@ void scan_chunk_impl(
         emit_ref(pc, pc + static_cast<uint64_t>(delta), 1u);
       }
       if (!is_prefetch_literal(w)) {
-        active_page_mask &= ~(1u << (w & 0x1fu));
+        const uint32_t rb = 1u << (w & 0x1fu);
+        active_page_mask &= ~rb;
+        active_fallback_mask &= ~rb;
       }
       continue;
     }
@@ -589,27 +646,45 @@ void scan_chunk_impl(
       HexArm64MemAccess mem;
       if (hex_arm64_memory_access(w, &mem)) {
         const bool ref_worthy = (mem.pair != 0u) || (mem.rmw != 0u);
-        if (ref_worthy && !mem.indexed && mem.has_disp &&
-            mem.base < 32u && ((active_page_mask >> mem.base) & 1u) != 0u) {
-          const uint64_t known_base = page_of[mem.base];
-          const uint64_t full = (mem.mode == HEX_ARM64_MEM_MODE_POST)
-              ? known_base
-              : (known_base + static_cast<uint64_t>(mem.disp));
-          uint8_t rk = mem.rmw ? 3u : (mem.load ? 1u : (mem.store ? 2u : 0u));
-          if (tag_memwrite) rk |= 0x80u;
-          emit_ref(pc, full, rk);
+        if (ref_worthy && !mem.indexed && mem.has_disp && mem.base < 32u) {
+          const bool has_primary = ((active_page_mask >> mem.base) & 1u) != 0u &&
+              idx >= page_at[mem.base] && (idx - page_at[mem.base]) <= kPairWindow;
+          const bool has_fb = !has_primary &&
+              ((active_fallback_mask >> mem.base) & 1u) != 0u &&
+              idx >= fallback_at[mem.base] && (idx - fallback_at[mem.base]) <= kPairWindow;
+          if (has_primary || has_fb) {
+            const uint64_t known_base = has_primary ? page_of[mem.base] : fallback_of[mem.base];
+            const uint64_t full = (mem.mode == HEX_ARM64_MEM_MODE_POST)
+                ? known_base
+                : (known_base + static_cast<uint64_t>(mem.disp));
+            uint8_t rk = mem.rmw ? 3u : (mem.load ? 1u : (mem.store ? 2u : 0u));
+            if (tag_memwrite) rk |= 0x80u;
+            emit_ref(pc, full, rk);
+          }
         }
         if (mem.load && !mem.vector && !mem.prefetch) {
-          if (mem.reg < 32u) active_page_mask &= ~(1u << mem.reg);
+          if (mem.reg < 32u) {
+            const uint32_t rb = 1u << mem.reg;
+            active_page_mask &= ~rb;
+            active_fallback_mask &= ~rb;
+          }
           if (mem.pair && mem.has_reg2 && mem.reg2 < 32u) {
-            active_page_mask &= ~(1u << mem.reg2);
+            const uint32_t rb2 = 1u << mem.reg2;
+            active_page_mask &= ~rb2;
+            active_fallback_mask &= ~rb2;
           }
         }
         if (mem.has_status_reg && mem.status_reg < 32u) {
-          active_page_mask &= ~(1u << mem.status_reg);
+          const uint32_t srb = 1u << mem.status_reg;
+          active_page_mask &= ~srb;
+          active_fallback_mask &= ~srb;
         }
         if (mem.mode == HEX_ARM64_MEM_MODE_PRE || mem.mode == HEX_ARM64_MEM_MODE_POST) {
-          if (mem.base < 32u) active_page_mask &= ~(1u << mem.base);
+          if (mem.base < 32u) {
+            const uint32_t bb = 1u << mem.base;
+            active_page_mask &= ~bb;
+            active_fallback_mask &= ~bb;
+          }
         }
         continue;
       }
@@ -617,12 +692,16 @@ void scan_chunk_impl(
 
     if (((kKillLowRegKinds >> kind) & 1u) != 0u) {
       if ((kind != HEX_ARM64_KIND_CSEL || !is_fp_cond_select(w)) && !is_prefetch_literal(w)) {
-        active_page_mask &= ~(1u << (w & 0x1fu));
+        const uint32_t rb = 1u << (w & 0x1fu);
+        active_page_mask &= ~rb;
+        active_fallback_mask &= ~rb;
       }
     }
   }
 
   g_scan.valid_mask = active_page_mask;
+  g_scan.fallback_mask = active_fallback_mask;
+  g_scan.entry_kill_cursor = ek_cursor;
   g_scan.cur_index = idx;
   out_counts[0] = n_calls;
   out_counts[1] = n_refs;
@@ -657,6 +736,9 @@ HexStatus hex_arm64_program_scan_init(
   g_scan.cur_index = 0u;
   g_scan.flags = flags;
   g_scan.valid_mask = 0u;
+  g_scan.fallback_mask = 0u;
+  g_scan.entry_kill_count = 0u;
+  g_scan.entry_kill_cursor = 0u;
   g_scan.active = 1u;
 
   const uint32_t bitset_words = (total_words + 31u) >> 5;
@@ -689,6 +771,41 @@ HexStatus hex_arm64_program_scan_add_func_starts(
       g_branch_bits[idx >> 5] |= (1u << (idx & 31u));
     }
   }
+  return HEX_OK;
+}
+
+// Seeds sorted ascending (word_idx, kill_mask) entry-kill pairs before chunk scanning.
+// Duplicate adjacent word_idx entries are OR-merged. Exceeding kMaxEntryKills returns
+// HEX_ERR_RESOURCE_LIMIT so the caller falls back cleanly to JS.
+HEX_WASM_EXPORT("hex_arm64_program_scan_add_entry_kills")
+HexStatus hex_arm64_program_scan_add_entry_kills(
+    const uint32_t* word_indices,
+    const uint32_t* kill_masks,
+    uint32_t count) {
+  if (!g_scan.active) return HEX_ERR_INVALID_ARG;
+  if (count == 0u) return HEX_OK;
+  if (!word_indices || !kill_masks) return HEX_ERR_INVALID_ARG;
+
+  const uint32_t tw = g_scan.total_words;
+  uint32_t out_n = g_scan.entry_kill_count;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const uint32_t widx = word_indices[i];
+    const uint32_t mask = kill_masks[i];
+    if (widx >= tw || mask == 0u) continue;
+    if (out_n > 0u) {
+      const uint32_t prev = g_entry_kill_idx[out_n - 1u];
+      if (widx < prev) return HEX_ERR_INVALID_ARG;
+      if (widx == prev) {
+        g_entry_kill_mask[out_n - 1u] |= mask;
+        continue;
+      }
+    }
+    if (out_n >= kMaxEntryKills) return HEX_ERR_RESOURCE_LIMIT;
+    g_entry_kill_idx[out_n] = widx;
+    g_entry_kill_mask[out_n] = mask;
+    ++out_n;
+  }
+  g_scan.entry_kill_count = out_n;
   return HEX_OK;
 }
 

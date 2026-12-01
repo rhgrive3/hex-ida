@@ -171,6 +171,36 @@ export class SymbolIndex {
         }
       }
     }
+    this.dwarfTypes = new Map();
+    if (r.dwarfTypes instanceof Map) {
+      for (const [name, def] of r.dwarfTypes.entries()) {
+        if (typeof name === 'string' && name && def && typeof def === 'object') {
+          this.dwarfTypes.set(name, def);
+        }
+      }
+    } else if (r.dwarfTypes && typeof r.dwarfTypes === 'object') {
+      for (const [name, def] of Object.entries(r.dwarfTypes)) {
+        if (typeof name === 'string' && name && def && typeof def === 'object') {
+          this.dwarfTypes.set(name, def);
+        }
+      }
+    }
+    this.functionDwarfTypes = new Map();
+    if (r.functionDwarfTypes instanceof Map) {
+      for (const [k, info] of r.functionDwarfTypes.entries()) {
+        const big = canonicalMetadataAddress(k);
+        if (big != null && info && typeof info === 'object') {
+          this.functionDwarfTypes.set(big.toString(), info);
+        }
+      }
+    } else if (r.functionDwarfTypes && typeof r.functionDwarfTypes === 'object') {
+      for (const [k, info] of Object.entries(r.functionDwarfTypes)) {
+        const big = canonicalMetadataAddress(k);
+        if (big != null && info && typeof info === 'object') {
+          this.functionDwarfTypes.set(big.toString(), info);
+        }
+      }
+    }
     this.functionTopologyRevision = 0;
     this.functionTopologyEnds = new Map();
     this.gen = ++SymbolIndex.gen;  // 解説のキャッシュ鍵に使う
@@ -363,6 +393,28 @@ export class SymbolIndex {
     const big = canonicalMetadataAddress(addr);
     if (big == null) return null;
     return this.funcPrototypes.get(big.toString()) || null;
+  }
+
+  /** DWARF struct/union 型定義を型名で引く。なければ null。 */
+  dwarfTypeByName(name) {
+    if (typeof name !== 'string' || !name) return null;
+    const direct = this.dwarfTypes.get(name);
+    if (direct) return direct;
+    const stripped = name.replace(/^(?:const|volatile)\s+/g, '').replace(/^(?:struct|union|class)\s+/, '').trim();
+    return stripped ? (this.dwarfTypes.get(stripped) || null) : null;
+  }
+
+  /** すべての DWARF struct/union 型定義を plain object で返す。空なら null。 */
+  allDwarfTypes() {
+    if (this.dwarfTypes.size === 0) return null;
+    return Object.fromEntries(this.dwarfTypes.entries());
+  }
+
+  /** DWARF から取得した関数ごとの struct/union ポインタ型情報をアドレスで引く。なければ null。 */
+  functionDwarfTypesAt(addr) {
+    const big = canonicalMetadataAddress(addr);
+    if (big == null) return null;
+    return this.functionDwarfTypes.get(big.toString()) || null;
   }
 
   get symbolCount() { return this.addrs.length; }
@@ -583,19 +635,28 @@ export class SymbolIndex {
    * 別領域・非実行域・0x40000 超の彼方は境界とみなさない）。無ければ null。
    * extent の主張ではなく解析窓の境界だけの話。
    */
-  _containmentBound(index) {
+  _containmentBound(index, { allowRegionEnd = true } = {}) {
     if (index < 0 || index >= this.funcs.length) return null;
     const start = this.funcs[index];
     const end = this._functionEnd(index);
     if (end != null) return end;
-    if (index + 1 >= this.funcs.length) return null;
-    const next = this.funcs[index + 1];
-    if (next <= start || next - start > 0x40000n) return null;
-    if (this.functionRegions.length) {
-      const region = this._functionRegion(start);
-      if (!region || this._functionRegion(next) !== region) return null;
+    const region = this.functionRegions.length ? this._functionRegion(start) : null;
+    const next = index + 1 < this.funcs.length ? this.funcs[index + 1] : null;
+    if (next != null) {
+      if (this.functionRegions.length) {
+        if (!region) return null;
+        if (this._functionRegion(next) === region) {
+          return (next > start && next - start <= 0x40000n) ? next : null;
+        }
+      } else {
+        return (next > start && next - start <= 0x40000n) ? next : null;
+      }
     }
-    return next;
+    if (allowRegionEnd && region && region.end > start) {
+      const cap = start + 0x40000n;
+      return region.end < cap ? region.end : cap;
+    }
+    return null;
   }
 
   /**
@@ -618,7 +679,7 @@ export class SymbolIndex {
     // A loader section end is only a ceiling. A nearer independently known
     // function start remains the stronger local boundary, so loader privilege
     // can never widen analysis across another function start.
-    const containmentBound = this._containmentBound(i);
+    const containmentBound = this._containmentBound(i, { allowRegionEnd: false });
     if (containmentBound != null && containmentBound < end) end = containmentBound;
     if (end <= start) return null;
     const sectionIndex = window.sectionIndex == null ? null : Number(window.sectionIndex);
@@ -640,7 +701,8 @@ export class SymbolIndex {
     if (i < 0) return null;
     const start = this.funcs[i];
     const loaderWindow = addr === start ? this.functionAnalysisWindow(start) : null;
-    const bound = loaderWindow?.end ?? this._containmentBound(i);
+    const hasExplicitEndTable = !!(this.funcEnds && i < this.funcEnds.length);
+    const bound = loaderWindow?.end ?? this._containmentBound(i, { allowRegionEnd: !hasExplicitEndTable });
     if (bound == null || addr >= bound) return null;
     if (this.functionRegions.length) {
       const startRegion = this._functionRegion(start);
@@ -663,7 +725,7 @@ export class SymbolIndex {
     if (i < 0) return null;
     const start = this.funcs[i];
     if (start === addr) return start;
-    const bound = this._containmentBound(i);
+    const bound = this._containmentBound(i, { allowRegionEnd: false });
     if (bound == null || addr >= bound) return null;
     if (this.functionRegions.length
       && this._functionRegion(addr) !== this._functionRegion(start)) return null;
@@ -684,6 +746,17 @@ export class SymbolIndex {
       if (!startRegion || !addrRegion || startRegion !== addrRegion) return null;
     }
     return { start, end, index: i };
+  }
+
+  /** region 内の関数数を O(log N) で返す。region が null/undefined なら全関数数。 */
+  functionCountIn(region) {
+    if (!region) return this.funcs.length;
+    if (region.vmAddr == null || region.size == null) return 0;
+    const lo = BigInt(region.vmAddr);
+    const size = BigInt(region.size);
+    if (size <= 0n) return 0;
+    const hi = lo + size;
+    return this._lowerBoundFuncs(hi) - this._lowerBoundFuncs(lo);
   }
 
   /** 関数の一覧を作る。名前があれば付ける。region で範囲を絞る。 */

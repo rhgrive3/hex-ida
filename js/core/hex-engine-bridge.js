@@ -16,6 +16,7 @@ import {
   getFallbackCount,
   resetAllTelemetry,
 } from './wasm-telemetry.js';
+import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from './standard-c-headers.js';
 
 export {
   recordWasmCall,
@@ -52,6 +53,7 @@ const textDecoder = new TextDecoder();
 
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
+import { knownCallSignature } from '../decompiler/call-prototypes.js';
 
 function noteFallback(domain, reason) {
   recordFallback(`${domain}:${reason}`);
@@ -898,9 +900,61 @@ export const WASM_GENERAL_LIBC_SPECS = {
   remove: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)remove((const char *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
   rename: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)rename((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
   unlink: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)unlink((const char *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  // Additional POSIX <stdio.h>
+  fileno: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)fileno((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  fdopen: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)fdopen((int)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  popen: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)popen((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  pclose: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)pclose((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  freopen: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)freopen((const char *)(uintptr_t)x0, (const char *)(uintptr_t)x1, (FILE *)(uintptr_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  fseeko: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)fseeko((FILE *)(uintptr_t)x0, (off_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  ftello: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)ftello((FILE *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  tmpfile: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(uintptr_t)tmpfile()', regs: ['x0'], needUintptr: true },
+  setbuf: { hdr: '<stdio.h>', ret: 'void', call: 'setbuf((FILE *)(uintptr_t)x0, (char *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  setvbuf: { hdr: '<stdio.h>', ret: 'x0', call: '(uint64)(int64_t)setvbuf((FILE *)(uintptr_t)x0, (char *)(uintptr_t)x1, (int)x2, (size_t)x3)', regs: ['x0', 'x1', 'x2', 'x3'], needUintptr: true, needInt64: true },
+  // Additional POSIX <strings.h>, <unistd.h>, <sys/*>, <pthread.h>, <signal.h>, <errno.h>
+  bcopy: { hdr: '<strings.h>', ret: 'void', call: 'bcopy((const void *)(uintptr_t)x0, (void *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  close: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)close((int)x0)', regs: ['x0'], needInt64: true },
+  read: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)read((int)x0, (void *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  write: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)write((int)x0, (const void *)(uintptr_t)x1, (size_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  lseek: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)lseek((int)x0, (off_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needInt64: true },
+  access: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)access((const char *)(uintptr_t)x0, (int)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  isatty: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)isatty((int)x0)', regs: ['x0'], needInt64: true },
+  sleep: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)sleep((unsigned int)x0)', regs: ['x0'] },
+  usleep: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)usleep((unsigned int)x0)', regs: ['x0'], needInt64: true },
+  alarm: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)alarm((unsigned int)x0)', regs: ['x0'] },
+  getpid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getpid()', regs: [], needInt64: true },
+  fork: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)fork()', regs: [], needInt64: true },
+  pipe: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)pipe((int *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  dup: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)dup((int)x0)', regs: ['x0'], needInt64: true },
+  dup2: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)dup2((int)x0, (int)x1)', regs: ['x0', 'x1'], needInt64: true },
+  sysconf: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)sysconf((int)x0)', regs: ['x0'], needInt64: true },
+  execvp: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)execvp((const char *)(uintptr_t)x0, (char *const *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  wait: { hdr: '<sys/wait.h>', ret: 'x0', call: '(uint64)(int64_t)wait((int *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  waitpid: { hdr: '<sys/wait.h>', ret: 'x0', call: '(uint64)(int64_t)waitpid((pid_t)x0, (int *)(uintptr_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  mmap: { hdr: '<sys/mman.h>', ret: 'x0', call: '(uint64)(uintptr_t)mmap((void *)(uintptr_t)x0, (size_t)x1, (int)x2, (int)x3, (int)x4, (off_t)x5)', regs: ['x0', 'x1', 'x2', 'x3', 'x4', 'x5'], needUintptr: true },
   munmap: { hdr: '<sys/mman.h>', ret: 'x0', call: '(uint64)(int64_t)munmap((void *)(uintptr_t)x0, (size_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
-  mmap: { hdr: '<sys/mman.h>', ret: 'x0', call: '(uint64)(uintptr_t)mmap((void *)(uintptr_t)x0, (size_t)x1, (int)x2, (int)x3, (int)x4, (int64_t)x5)', regs: ['x0', 'x1', 'x2', 'x3', 'x4', 'x5'], needUintptr: true, needInt64: true },
   mprotect: { hdr: '<sys/mman.h>', ret: 'x0', call: '(uint64)(int64_t)mprotect((void *)(uintptr_t)x0, (size_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  socket: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)socket((int)x0, (int)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needInt64: true },
+  bind: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)bind((int)x0, (const struct sockaddr *)(uintptr_t)x1, (socklen_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
+  listen: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)listen((int)x0, (int)x1)', regs: ['x0', 'x1'], needInt64: true },
+  setsockopt: { hdr: '<sys/socket.h>', ret: 'x0', call: '(uint64)(int64_t)setsockopt((int)x0, (int)x1, (int)x2, (const void *)(uintptr_t)x3, (socklen_t)x4)', regs: ['x0', 'x1', 'x2', 'x3', 'x4'], needUintptr: true, needInt64: true },
+  htons: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)htons((uint16_t)x0)', regs: ['x0'] },
+  htonl: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)htonl((uint32_t)x0)', regs: ['x0'] },
+  ntohs: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)ntohs((uint16_t)x0)', regs: ['x0'] },
+  ntohl: { hdr: '<arpa/inet.h>', ret: 'x0', call: '(uint64)ntohl((uint32_t)x0)', regs: ['x0'] },
+  pthread_cancel: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cancel((pthread_t)x0)', regs: ['x0'], needInt64: true },
+  pthread_cond_wait: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_wait((pthread_cond_t *)(uintptr_t)x0, (pthread_mutex_t *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  pthread_cond_signal: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_signal((pthread_cond_t *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  __errno_location: { hdr: '<errno.h>', ret: 'x0', call: '(uint64)(uintptr_t)__errno_location()', regs: ['x0'], needUintptr: true },
+  raise: { hdr: '<signal.h>', ret: 'x0', call: '(uint64)(int64_t)raise((int)x0)', regs: ['x0'], needInt64: true },
+  signal: { hdr: '<signal.h>', ret: 'x0', call: '(uint64)(uintptr_t)signal((int)x0, (void (*)(int))(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true },
+  stat: { hdr: '<sys/stat.h>', ret: 'x0', call: '(uint64)(int64_t)stat((const char *)(uintptr_t)x0, (struct stat *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  fstat: { hdr: '<sys/stat.h>', ret: 'x0', call: '(uint64)(int64_t)fstat((int)x0, (struct stat *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  ftok: { hdr: '<sys/ipc.h>', ret: 'x0', call: '(uint64)(int64_t)ftok((const char *)(uintptr_t)x0, (int)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  shmget: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(int64_t)shmget((key_t)x0, (size_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needInt64: true },
+  shmat: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(uintptr_t)shmat((int)x0, (const void *)(uintptr_t)x1, (int)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true },
+  shmdt: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(int64_t)shmdt((const void *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  shmctl: { hdr: '<sys/shm.h>', ret: 'x0', call: '(uint64)(int64_t)shmctl((int)x0, (int)x1, (struct shmid_ds *)(uintptr_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
   cabs: { hdr: '<complex.h>', ret: 'd0', call: 'cabs(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
   cabsf: { hdr: '<complex.h>', ret: 'd0', call: '(double)cabsf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
   carg: { hdr: '<complex.h>', ret: 'd0', call: 'carg(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
@@ -909,6 +963,27 @@ export const WASM_GENERAL_LIBC_SPECS = {
   crealf: { hdr: '<complex.h>', ret: 'd0', call: '(double)crealf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
   cimag: { hdr: '<complex.h>', ret: 'd0', call: 'cimag(d0 + d1 * _Complex_I)', regs: ['d0', 'd1'] },
   cimagf: { hdr: '<complex.h>', ret: 'd0', call: '(double)cimagf((float)d0 + (float)d1 * _Complex_I)', regs: ['d0', 'd1'] },
+  dprintf: {
+    hdr: '<stdio.h>',
+    ret: 'x0',
+    call: '(uint64)(int64_t)dprintf((int)x0, (const char *)(uintptr_t)x1)',
+    regs: ['x0', 'x1'],
+    needUintptr: true,
+    needInt64: true,
+    varargs: { fmtRegIndex: 1, kind: 'printf', fn: 'dprintf', retCast: '(uint64)(int64_t)', fixedPrefix: '(int)x0, (const char *)(uintptr_t)x1', fixedRegs: ['x0', 'x1'] },
+  },
+  pthread_mutex_init: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_mutex_init((pthread_mutex_t *)(uintptr_t)x0, (const pthread_mutexattr_t *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  pthread_mutex_destroy: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_mutex_destroy((pthread_mutex_t *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  pthread_cond_init: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_init((pthread_cond_t *)(uintptr_t)x0, (const pthread_condattr_t *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  pthread_cond_broadcast: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_broadcast((pthread_cond_t *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  pthread_cond_destroy: { hdr: '<pthread.h>', ret: 'x0', call: '(uint64)(int64_t)pthread_cond_destroy((pthread_cond_t *)(uintptr_t)x0)', regs: ['x0'], needUintptr: true, needInt64: true },
+  getppid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getppid()', regs: [], needInt64: true },
+  getuid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getuid()', regs: [], needInt64: true },
+  geteuid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)geteuid()', regs: [], needInt64: true },
+  getgid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getgid()', regs: [], needInt64: true },
+  getegid: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)getegid()', regs: [], needInt64: true },
+  execv: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)execv((const char *)(uintptr_t)x0, (char * const *)(uintptr_t)x1)', regs: ['x0', 'x1'], needUintptr: true, needInt64: true },
+  execve: { hdr: '<unistd.h>', ret: 'x0', call: '(uint64)(int64_t)execve((const char *)(uintptr_t)x0, (char * const *)(uintptr_t)x1, (char * const *)(uintptr_t)x2)', regs: ['x0', 'x1', 'x2'], needUintptr: true, needInt64: true },
 };
 
 const WASM_LIBC_ALIASES = {
@@ -931,7 +1006,7 @@ function normalizeLibcSymbolName(raw) {
   if (at > 0) name = name.slice(0, at);
   if (WASM_LIBC_ALIASES[name]) name = WASM_LIBC_ALIASES[name];
   if (WASM_GENERAL_LIBC_SPECS[name]) return name;
-  if (name.startsWith('_') && !name.startsWith('__') && WASM_GENERAL_LIBC_SPECS[name.slice(1)]) {
+  if (name.startsWith('_') && WASM_GENERAL_LIBC_SPECS[name.slice(1)]) {
     return name.slice(1);
   }
   return null;
@@ -950,6 +1025,8 @@ const C_RESERVED_IDENTIFIERS = new Set([
 ]);
 
 export const STANDARD_C_POSIX_DECLARED = new Set([
+  ...STANDARD_C_LIBRARY_HEADERS.keys(),
+  ...STANDARD_POSIX_LIBRARY_HEADERS.keys(),
   ...Object.entries(WASM_GENERAL_LIBC_SPECS)
     .filter(([, spec]) => spec && spec.hdr && !spec.proto)
     .map(([name]) => name),
@@ -1031,6 +1108,48 @@ function sanitizeCallSymbolName(raw, hex, usedNames) {
 }
 
 const ELF64_INFO_CACHE = new WeakMap();
+const MAX_INLINE_HELPER_WORDS = 64;
+const MAX_INLINE_HELPER_LINES_PER_CALLER = 120;
+const MAX_CACHED_HELPERS_PER_BINARY = 512;
+const MAX_CACHED_ARGREGS_PER_BINARY = 2048;
+const CALLEE_HELPER_CACHE = new WeakMap();
+const CALLEE_ARGREG_CACHE = new WeakMap();
+const NO_SYMBOL_FOR_CACHE_KEY = Object.freeze({});
+
+function getCalleeHelperCache(fileBytes, symbolFor) {
+  if (!(fileBytes instanceof Uint8Array)) return null;
+  let bySym = CALLEE_HELPER_CACHE.get(fileBytes);
+  if (!bySym) {
+    bySym = new WeakMap();
+    CALLEE_HELPER_CACHE.set(fileBytes, bySym);
+  }
+  const symKey = typeof symbolFor === 'function' ? symbolFor : NO_SYMBOL_FOR_CACHE_KEY;
+  let map = bySym.get(symKey);
+  if (!map) {
+    map = new Map();
+    bySym.set(symKey, map);
+  }
+  return map;
+}
+
+function getCalleeArgRegCache(fileBytes) {
+  if (!(fileBytes instanceof Uint8Array)) return null;
+  let map = CALLEE_ARGREG_CACHE.get(fileBytes);
+  if (!map) {
+    map = new Map();
+    CALLEE_ARGREG_CACHE.set(fileBytes, map);
+  }
+  return map;
+}
+
+function setBoundedCacheEntry(map, key, value, maxSize) {
+  if (!map) return;
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 function parseElf64SectionsAndSyms(fileBytes) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
@@ -1046,6 +1165,8 @@ function parseElf64SectionsAndSyms(fileBytes) {
   const secs = [];
   const syms = new Map();
   const globalFuncSyms = new Map();
+  const localFuncSyms = new Map();
+  const dataSyms = new Map();
   if (shoff > 0 && shentsize >= 64 && shoff + shnum * shentsize <= fileBytes.length) {
     let strOff = 0, strSize = 0;
     if (shstrndx < shnum) {
@@ -1095,16 +1216,29 @@ function parseElf64SectionsAndSyms(fileBytes) {
           if (stType === 2 && stValue > 0n && stSize >= 4) {
             syms.set(stValue, stSize);
           }
-          if (stType === 2 && stShndx !== 0 && stValue > 0n && (stBind === 1 || stBind === 2) && symStrSize > 0) {
+          if ((stType === 2 || stType === 1) && stShndx !== 0 && stValue > 0n && symStrSize > 0) {
             const rawSymName = readStr(symStrOff, symStrSize, stName);
             const cleanSymName = rawSymName.split('@')[0];
             if (
               /^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanSymName)
               && !/^sub_[0-9A-Fa-f]+$/.test(cleanSymName)
+              && !/^global_[0-9A-Fa-f]+$/.test(cleanSymName)
+              && !cleanSymName.startsWith('__')
+              && !cleanSymName.startsWith('_GLOBAL_')
               && !C_RESERVED_IDENTIFIERS.has(cleanSymName)
             ) {
-              if (stBind === 1 || !globalFuncSyms.has(stValue)) {
-                globalFuncSyms.set(stValue, cleanSymName);
+              if (stType === 2) {
+                if (stBind === 1 || stBind === 2) {
+                  if (stBind === 1 || !globalFuncSyms.has(stValue)) {
+                    globalFuncSyms.set(stValue, cleanSymName);
+                  }
+                } else if (stBind === 0 && !localFuncSyms.has(stValue)) {
+                  localFuncSyms.set(stValue, cleanSymName);
+                }
+              } else if (stType === 1) {
+                if (stBind === 1 || !dataSyms.has(stValue)) {
+                  dataSyms.set(stValue, cleanSymName);
+                }
               }
             }
           }
@@ -1163,7 +1297,7 @@ function parseElf64SectionsAndSyms(fileBytes) {
       }
     }
   }
-  const info = { secs, syms, globalFuncSyms, relativeRelocs, symbolRelocs };
+  const info = { secs, syms, globalFuncSyms, localFuncSyms, dataSyms, relativeRelocs, symbolRelocs };
   ELF64_INFO_CACHE.set(fileBytes, info);
   return info;
 }
@@ -1235,12 +1369,49 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
 
 function formatCStringBytes(bytes, startOff, maxEnd, escape = true) {
   let end = startOff;
+  let hasUtf8 = false;
   while (end < maxEnd && bytes[end] !== 0) {
     const ch = bytes[end];
-    if (ch !== 0x09 && ch !== 0x0a && ch !== 0x0d && (ch < 0x20 || ch > 0x7e)) return null;
-    end++;
+    if (ch === 0x09 || ch === 0x0a || ch === 0x0d || (ch >= 0x20 && ch <= 0x7e)) {
+      end++;
+      continue;
+    }
+    // Validate strict UTF-8 multi-byte sequences (2..4 bytes, no overlongs/surrogates)
+    if (ch >= 0xC2 && ch <= 0xDF && end + 1 < maxEnd && (bytes[end + 1] & 0xC0) === 0x80) {
+      hasUtf8 = true; end += 2; continue;
+    }
+    if (ch >= 0xE0 && ch <= 0xEF && end + 2 < maxEnd && (bytes[end + 1] & 0xC0) === 0x80 && (bytes[end + 2] & 0xC0) === 0x80) {
+      const b1 = bytes[end + 1];
+      if ((ch === 0xE0 && b1 < 0xA0) || (ch === 0xED && b1 >= 0xA0)) return null;
+      hasUtf8 = true; end += 3; continue;
+    }
+    if (ch >= 0xF0 && ch <= 0xF4 && end + 3 < maxEnd && (bytes[end + 1] & 0xC0) === 0x80 && (bytes[end + 2] & 0xC0) === 0x80 && (bytes[end + 3] & 0xC0) === 0x80) {
+      const b1 = bytes[end + 1];
+      if ((ch === 0xF0 && b1 < 0x90) || (ch === 0xF4 && b1 >= 0x90)) return null;
+      hasUtf8 = true; end += 4; continue;
+    }
+    return null;
   }
   if (end >= maxEnd || bytes[end] !== 0) return null;
+  if (hasUtf8 && (end - startOff) < 4) return null;
+  if (hasUtf8) {
+    let decoded;
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(startOff, end));
+    } catch { return null; }
+    if (!escape) return decoded;
+    let s = '';
+    for (let k = 0; k < decoded.length; k++) {
+      const c = decoded[k];
+      if (c === '\\') s += '\\\\';
+      else if (c === '"') s += '\\"';
+      else if (c === '\n') s += '\\n';
+      else if (c === '\r') s += '\\r';
+      else if (c === '\t') s += '\\t';
+      else s += c;
+    }
+    return s;
+  }
   let s = '';
   for (let k = startOff; k < end; k++) {
     const ch = bytes[k];
@@ -1554,6 +1725,42 @@ function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
     fpCount: maxFp >= 0 ? maxFp + 1 : 0,
     found: maxInt >= 0 || maxFp >= 0,
   };
+}
+
+function hasCallerX8WriteBeforeCall(lines, lineIdx, callMarker = null) {
+  let sawX8 = false;
+  const inspectStmt = (trimmed) => {
+    if (!trimmed) return false;
+    if (
+      trimmed === '{'
+      || trimmed === '}'
+      || trimmed.startsWith('return ')
+      || trimmed.startsWith('goto ')
+      || /^[A-Za-z_][A-Za-z0-9_]*:\s*$/.test(trimmed)
+    ) {
+      return true;
+    }
+    if (/\b(?:sub_[0-9A-Fa-f]+|[A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*;$/.test(trimmed) && !trimmed.includes('__hex_')) {
+      return true;
+    }
+    if (/^x8\s*=/.test(trimmed)) {
+      sawX8 = true;
+      return true;
+    }
+    return false;
+  };
+  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
+  let stopped = false;
+  for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
+    if (inspectStmt(inlineStmts[k])) { stopped = true; break; }
+  }
+  if (!stopped) {
+    const stopLine = Math.max(0, lineIdx - 16);
+    for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
+      if (inspectStmt(lines[i].trim())) break;
+    }
+  }
+  return sawX8;
 }
 
 function scanArm64EntryArgRegs(bytes) {
@@ -2015,21 +2222,80 @@ function resolveObjcIvarGlobals(text, symbolFor) {
   return out;
 }
 
-const OUTER_FN_SIG_LINE_RE = /^([A-Za-z_][A-Za-z0-9_\s*]*?)\s+([A-Za-z_][A-Za-z0-9_]*|[-+]\[[^\]]+\])\(([^)]*)\)((?:\s*\/\/.*)?)$/;
+const OUTER_FN_SIG_LINE_RE = /^([A-Za-z_][A-Za-z0-9_\s*]*?(?:\s+|\*))\s*([A-Za-z_][A-Za-z0-9_]*|[-+]\[[^\]]+\])\((.*)\)((?:\s*(?:\/\/.*|\/\*.*\*\/\s*))?)$/;
+const OUTER_FN_SIG_LINE_KR_RE = /^([A-Za-z_][A-Za-z0-9_\s*]*?(?:\s+|\*))\s*([A-Za-z_][A-Za-z0-9_]*|[-+]\[[^\]]+\])\((.*)\)\s*\{((?:\s*(?:\/\/.*|\/\*.*\*\/\s*))?)$/;
+const ALLMAN_OPEN_BRACE_LINE_RE = /^\s*\{(?:\s*(?:\/\/.*|\/\*.*\*\/\s*))?$/;
+const OUTER_FN_NON_SIG_NAMES = new Set(['if', 'for', 'while', 'switch', 'return', 'sizeof', 'else', 'do']);
+
+function findOuterFunctionSigInfo(lines, preferredName = '') {
+  const pref = typeof preferredName === 'string' ? preferredName.trim() : '';
+  let fallback = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || /^\s*(?:static|extern|typedef)\b/.test(line)) continue;
+    let match = null;
+    let isKR = false;
+    if (i + 1 < lines.length && ALLMAN_OPEN_BRACE_LINE_RE.test(lines[i + 1])) {
+      match = line.match(OUTER_FN_SIG_LINE_RE);
+    }
+    if (!match) {
+      match = line.match(OUTER_FN_SIG_LINE_KR_RE);
+      if (match) isKR = true;
+    }
+    if (!match || OUTER_FN_NON_SIG_NAMES.has(match[2].trim())) continue;
+    const info = {
+      sigIdx: i,
+      bodyStartIdx: isKR ? i + 1 : i + 2,
+      openBraceIdx: isKR ? i : i + 1,
+      isKR,
+      match,
+    };
+    if (pref && match[2].trim() === pref) return info;
+    fallback = info;
+  }
+  return fallback;
+}
+
+function findFunctionCloseLineIndex(lines, openBraceIdx) {
+  if (!Array.isArray(lines) || openBraceIdx < 0 || openBraceIdx >= lines.length) return -1;
+  let depth = 0;
+  let inBlockComment = false;
+  for (let i = openBraceIdx; i < lines.length; i += 1) {
+    const line = lines[i];
+    for (let j = 0; j < line.length; j += 1) {
+      const ch = line[j];
+      if (inBlockComment) {
+        if (ch === '*' && line[j + 1] === '/') { inBlockComment = false; j += 1; }
+        continue;
+      }
+      if (ch === '/' && line[j + 1] === '*') { inBlockComment = true; j += 1; continue; }
+      if (ch === '/' && line[j + 1] === '/') break;
+      if (ch === '"' || ch === "'") {
+        const q = ch;
+        j += 1;
+        while (j < line.length) {
+          if (line[j] === '\\' && j + 1 < line.length) { j += 2; continue; }
+          if (line[j] === q) break;
+          j += 1;
+        }
+        continue;
+      }
+      if (ch === '{') depth += 1;
+      else if (ch === '}' && depth > 0) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+  }
+  return -1;
+}
 
 function formatGeneralObjcOutput(text, rawName, preserveCustomName = false) {
   if (!rawName || (!rawName.startsWith('-[') && !rawName.startsWith('+['))) return text;
   const lines = text.split('\n');
-  let sigIdx = -1;
-  for (let i = 0; i < lines.length - 1; i += 1) {
-    if (lines[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(lines[i])) {
-      sigIdx = i;
-      break;
-    }
-  }
-  if (sigIdx < 0) return text;
-  const sigMatch = lines[sigIdx].match(OUTER_FN_SIG_LINE_RE);
-  if (!sigMatch) return text;
+  const sigInfo = findOuterFunctionSigInfo(lines, rawName);
+  if (!sigInfo) return text;
+  const { sigIdx, bodyStartIdx, isKR, match: sigMatch } = sigInfo;
   const retType = sigMatch[1].trim();
   const existingName = sigMatch[2].trim();
   const existingParams = sigMatch[3].trim();
@@ -2045,7 +2311,9 @@ function formatGeneralObjcOutput(text, rawName, preserveCustomName = false) {
   }
   const objcParams = ['id self', 'SEL _cmd', ...extraParams].join(', ');
   const outName = preserveCustomName ? existingName : rawName;
-  lines[sigIdx] = `${retType} ${outName}(${objcParams})${trailingComment}`;
+  lines[sigIdx] = isKR
+    ? `${retType} ${outName}(${objcParams}) {${trailingComment}`
+    : `${retType} ${outName}(${objcParams})${trailingComment}`;
 
   let inBlockComment = false;
   const isIdentChar = (c) => /[A-Za-z0-9_$]/.test(c);
@@ -2125,7 +2393,7 @@ function formatGeneralObjcOutput(text, rawName, preserveCustomName = false) {
     }
     return out;
   };
-  for (let i = sigIdx + 2; i < lines.length; i += 1) {
+  for (let i = bodyStartIdx; i < lines.length; i += 1) {
     const [codePart, commentSuffix] = splitLineComment(lines[i]);
     let nextCode;
     if (!inBlockComment && /^\s*uint64\s+x0\s*=\s*a1;\s*$/.test(codePart)) {
@@ -2339,21 +2607,21 @@ function sanitizeCPrototypeType(rawType, { allowVoid = false } = {}) {
 
 function applyFunctionPrototypeToC(text, proto) {
   if (!proto || typeof proto !== 'object') return text;
-  const retType = sanitizeCPrototypeType(proto.returnType, { allowVoid: true });
-  const isPtrRet = /\*/.test(retType);
   const params = Array.isArray(proto.params) ? proto.params : [];
-  const lines = text.split('\n');
-  let sigIdx = -1;
-  for (let i = 0; i < lines.length - 1; i += 1) {
-    if (lines[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(lines[i])) {
-      sigIdx = i;
-      break;
-    }
-  }
-  if (sigIdx < 0) return text;
-  const sigMatch = lines[sigIdx].match(OUTER_FN_SIG_LINE_RE);
-  if (!sigMatch) return text;
   const rawProtoName = typeof proto.name === 'string' ? proto.name.trim() : '';
+  let retType = sanitizeCPrototypeType(proto.returnType, { allowVoid: true });
+  // Incomplete DWARF concrete DIE (missing DW_AT_name / DW_AT_abstract_origin) defaults
+  // to `{ name: null, returnType: 'void', params: [] }`; never clobber a real signature with it.
+  if (!rawProtoName && params.length === 0 && retType === 'void') return text;
+  const lines = text.split('\n');
+  const sigInfo = findOuterFunctionSigInfo(lines, rawProtoName);
+  if (!sigInfo) return text;
+  const { sigIdx, bodyStartIdx, openBraceIdx, isKR, match: sigMatch } = sigInfo;
+  const origRetType = sigMatch[1].trim();
+  if (!rawProtoName && retType === 'void' && origRetType && origRetType !== 'void') {
+    retType = origRetType;
+  }
+  const isPtrRet = /\*/.test(retType);
   const fnName = (rawProtoName && isSafeCIdent(rawProtoName) && sigMatch[2].startsWith('sub_'))
     ? rawProtoName
     : sigMatch[2];
@@ -2364,23 +2632,17 @@ function applyFunctionPrototypeToC(text, proto) {
     : [];
   const origParamNames = origParamDecls.map((part) => extractCParamName(part));
 
-  let closeIdx = -1;
-  for (let i = lines.length - 1; i > sigIdx + 1; i -= 1) {
-    if (lines[i] === '}') {
-      closeIdx = i;
-      break;
-    }
-  }
-  const declaredLocals = closeIdx > sigIdx + 1
-    ? collectDeclaredLocalIdents(lines.slice(sigIdx + 2, closeIdx))
+  let closeIdx = findFunctionCloseLineIndex(lines, openBraceIdx);
+  const declaredLocals = closeIdx > bodyStartIdx
+    ? collectDeclaredLocalIdents(lines.slice(bodyStartIdx, closeIdx))
     : new Set();
 
   // Pre-collect trailing original parameter names still referenced in body so
   // partial DWARF params cannot collide with them and silently drop them.
   const trailingPreserved = [];
   const reservedTrailingNames = new Set();
-  if (origParamDecls.length > params.length && closeIdx > sigIdx + 1) {
-    const rawBodyStr = lines.slice(sigIdx + 2, closeIdx).join('\n');
+  if (origParamDecls.length > params.length && closeIdx > bodyStartIdx) {
+    const rawBodyStr = lines.slice(bodyStartIdx, closeIdx).join('\n');
     for (let idx = params.length; idx < origParamDecls.length; idx += 1) {
       const origName = origParamNames[idx];
       if (!origName || declaredLocals.has(origName)) continue;
@@ -2413,11 +2675,13 @@ function applyFunctionPrototypeToC(text, proto) {
   const paramListStr = paramEntries.length > 0
     ? paramEntries.map((p) => (p.decl ? p.decl : `${p.type} ${p.name}`)).join(', ')
     : 'void';
-  lines[sigIdx] = `${retType} ${fnName}(${paramListStr})${sigMatch[4] || ''}`;
+  lines[sigIdx] = isKR
+    ? `${retType} ${fnName}(${paramListStr}) {${sigMatch[4] || ''}`
+    : `${retType} ${fnName}(${paramListStr})${sigMatch[4] || ''}`;
 
   let needsUintptr = false;
-  if (closeIdx > sigIdx + 1) {
-    const rawBodyForRename = lines.slice(sigIdx + 2, closeIdx).join('\n');
+  if (closeIdx > bodyStartIdx) {
+    const rawBodyForRename = lines.slice(bodyStartIdx, closeIdx).join('\n');
     const renameMap = new Map();
     const ptrShadowDecls = [];
     const ptrParamNames = paramEntries
@@ -2449,14 +2713,17 @@ function applyFunctionPrototypeToC(text, proto) {
       }
     }
     if (renameMap.size > 0) {
-      const replacedBody = replaceCIdentifiersSafely(rawBodyForRename, renameMap);
+      let replacedBody = replaceCIdentifiersSafely(rawBodyForRename, renameMap);
+      // Simplify *(T *)((uint64)(uintptr_t)p) -> *(T *)p and ((uint64)(uintptr_t)p) -> (uint64)p
+      replacedBody = replacedBody.replace(/\*\s*\(([^()]+\*)\)\s*\(\(uint64\)\(uintptr_t\)([A-Za-z_][A-Za-z0-9_]*)\)/g, '*($1)$2');
+      replacedBody = replacedBody.replace(/\(\(uint64\)\(uintptr_t\)([A-Za-z_][A-Za-z0-9_]*)\)\s*(==|!=)\s*0\b/g, '$1 $2 0');
       const replacedLines = replacedBody.split('\n');
       if (ptrShadowDecls.length > 0) replacedLines.unshift(...ptrShadowDecls);
-      lines.splice(sigIdx + 2, closeIdx - (sigIdx + 2), ...replacedLines);
-      closeIdx = sigIdx + 2 + replacedLines.length;
+      lines.splice(bodyStartIdx, closeIdx - bodyStartIdx, ...replacedLines);
+      closeIdx = bodyStartIdx + replacedLines.length;
     }
 
-    const bodyLines = lines.slice(sigIdx + 2, closeIdx);
+    const bodyLines = lines.slice(bodyStartIdx, closeIdx);
     const substantive = bodyLines
       .map((l, idx) => ({ idx, trimmed: l.trim() }))
       .filter(({ trimmed }) => trimmed.length > 0 && !trimmed.startsWith('//') && !trimmed.startsWith('/*'));
@@ -2466,7 +2733,7 @@ function applyFunctionPrototypeToC(text, proto) {
       && substantive.length === 1
       && substantive[0].trimmed === 'return;'
     ) {
-      const targetLineIdx = sigIdx + 2 + substantive[0].idx;
+      const targetLineIdx = bodyStartIdx + substantive[0].idx;
       const indent = lines[targetLineIdx].match(/^\s*/)?.[0] || '    ';
       if (paramEntries.length >= 1) {
         const p0 = paramEntries[0];
@@ -2482,7 +2749,7 @@ function applyFunctionPrototypeToC(text, proto) {
       }
     } else if (retType === 'void') {
       // Void DWARF return type: rewrite `return <expr>;` so `-Werror=return-type` passes
-      for (let i = closeIdx - 1; i >= sigIdx + 2; i -= 1) {
+      for (let i = closeIdx - 1; i >= bodyStartIdx; i -= 1) {
         const rm = lines[i].match(/^(\s*)return\s+([^;]+);\s*$/);
         if (rm) {
           lines.splice(i, 1, `${rm[1]}(void)(${rm[2]});`, `${rm[1]}return;`);
@@ -2492,7 +2759,7 @@ function applyFunctionPrototypeToC(text, proto) {
     } else if (isPtrRet) {
       // Pointer DWARF return type: cast integer return expressions via uintptr_t
       const ptrNameSet = new Set(ptrParamNames);
-      for (let i = sigIdx + 2; i < closeIdx; i += 1) {
+      for (let i = bodyStartIdx; i < closeIdx; i += 1) {
         const rm = lines[i].match(/^(\s*)return\s+([^;]+);\s*$/);
         if (rm) {
           const expr = rm[2].trim();
@@ -2537,7 +2804,7 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
   });
 }
 
-function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
+export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
   const isObjcContext = (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')))
     || text.includes('typedef void * SEL;');
   let preText = text;
@@ -2582,12 +2849,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     }
     const rawLinesArr = text.split('\n');
     const finalLinesArr = earlyOut.split('\n');
-    const findSig = (arr) => {
-      for (let i = 0; i < arr.length - 1; i += 1) {
-        if (arr[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(arr[i])) return i;
-      }
-      return -1;
-    };
+    const findSig = (arr) => findOuterFunctionSigInfo(arr)?.sigIdx ?? -1;
     const rawSigLine = findSig(rawLinesArr);
     const finalSigLine = findSig(finalLinesArr);
     const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : Math.max(0, finalLinesArr.length - rawLinesArr.length);
@@ -2664,7 +2926,6 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
               if (parsed.needUintptr) needUintptr = true;
               for (const r of parsed.regs) extraRegs.add(r);
             } else {
-              hasUnprovenCallArgs = true;
               const inferred = inferCallerDefinedArgRegs(outLines, li, bareCall);
               for (let k = va.fmtRegIndex + 1; k < inferred.intCount; k += 1) {
                 vaArgs.push(`x${k}`);
@@ -2779,10 +3040,19 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
   }
   const inlinedHelperByHex = new Map();
   let inlinedCount = 0;
+  let inlinedHelperLinesTotal = 0;
+  const helperCache = getCalleeHelperCache(fileBytes, symbolFor);
   const tryInlineTextHelper = (hex, hAddr, { addCallerRegs = true, skipGlobalFuncSyms = false } = {}) => {
     const key = hex.toUpperCase();
     if (inlinedHelperByHex.has(key)) return inlinedHelperByHex.get(key);
-    if (!allowHelperInlining || !(fileBytes instanceof Uint8Array) || inlinedCount >= 32) return null;
+    if (
+      !allowHelperInlining
+      || !(fileBytes instanceof Uint8Array)
+      || inlinedCount >= 32
+      || inlinedHelperLinesTotal >= MAX_INLINE_HELPER_LINES_PER_CALLER
+    ) {
+      return null;
+    }
     if (hAddr === baseAddr) return null;
     const elfInfo = elfInfoShared || parseElf64SectionsAndSyms(fileBytes);
     if (!elfInfo) return null;
@@ -2792,9 +3062,10 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     const off0 = Number(textSec.offset + (hAddr - textSec.addr));
     if (!Number.isSafeInteger(off0) || off0 < 0 || off0 + 8 > fileBytes.length) return null;
     const symSize = elfInfo.syms.get(hAddr) || 0;
+    if (symSize > MAX_INLINE_HELPER_WORDS * 4) return null;
     let byteLen = symSize;
     if (byteLen < 4) {
-      const maxBytes = Math.min(1024, Number(textSec.addr + textSec.size - hAddr), fileBytes.length - off0);
+      const maxBytes = Math.min((MAX_INLINE_HELPER_WORDS + 1) * 4, Number(textSec.addr + textSec.size - hAddr), fileBytes.length - off0);
       const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
       for (let off = 0; off + 4 <= maxBytes; off += 4) {
         const w = dv.getUint32(off0 + off, true);
@@ -2803,73 +3074,100 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       }
     }
     const wordCnt = Math.floor(byteLen / 4);
-    if (wordCnt < 2 || wordCnt > 4096) return null;
+    if (wordCnt < 2 || wordCnt > MAX_INLINE_HELPER_WORDS) return null;
     if (off0 + wordCnt * 4 > fileBytes.length) return null;
-    inlinedCount += 1;
-    const hWords = new Uint32Array(wordCnt);
-    const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
-    for (let i = 0; i < wordCnt; i++) hWords[i] = dv.getUint32(off0 + i * 4, true);
-    const hRes = wasmDecompileArm64Function({
-      words: hWords,
-      baseAddr: hAddr,
-      funcName: `sub_${hex}`,
-      symbolFor,
-      readBytes,
-      fileBytes,
-      sections,
-      allowHelperInlining: false,
-    });
-    if (!hRes || !hRes.pseudocode) return null;
-    const sigM = hRes.pseudocode.match(/^(void|int|uint64|float|double)\s+(sub_[0-9A-Fa-f]+)\(([^)]*)\)/m);
-    if (!sigM) return null;
-    const hRet = sigM[1];
-    const hParamsStr = sigM[3].trim();
-    const hParams = hParamsStr === 'void' || !hParamsStr ? [] : hParamsStr.split(',').map((s) => s.trim());
-    const callArgs = [];
-    const callRegs = [];
-    let gi = 0, fi = 0;
-    for (const hp of hParams) {
-      if (hp.startsWith('float ') || hp.startsWith('double ')) {
-        callArgs.push(hp.startsWith('float ') ? `(float)d${fi}` : `d${fi}`);
-        if (addCallerRegs) extraRegs.add(`d${fi}`);
-        callRegs.push(`d${fi}`);
-        fi++;
-      } else if (hp.startsWith('const char *')) {
-        callArgs.push(`(const char *)(uintptr_t)x${gi}`);
-        if (addCallerRegs) {
-          needUintptr = true;
-          extraRegs.add(`x${gi}`);
-        }
-        callRegs.push(`x${gi}`);
-        gi++;
-      } else {
-        callArgs.push(`x${gi}`);
-        if (addCallerRegs) extraRegs.add(`x${gi}`);
-        callRegs.push(`x${gi}`);
-        gi++;
+
+    let cached = helperCache && helperCache.has(key) ? helperCache.get(key) : undefined;
+    if (cached === undefined) {
+      const hWords = new Uint32Array(wordCnt);
+      const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+      for (let i = 0; i < wordCnt; i++) hWords[i] = dv.getUint32(off0 + i * 4, true);
+      const hRes = wasmDecompileArm64Function({
+        words: hWords,
+        baseAddr: hAddr,
+        funcName: `sub_${hex}`,
+        symbolFor,
+        readBytes,
+        fileBytes,
+        sections,
+        allowHelperInlining: false,
+      });
+      if (!hRes || !hRes.pseudocode) {
+        setBoundedCacheEntry(helperCache, key, null, MAX_CACHED_HELPERS_PER_BINARY);
+        return null;
       }
+      const sigM = hRes.pseudocode.match(/^(void|int|uint64|float|double)\s+(sub_[0-9A-Fa-f]+)\(([^)]*)\)/m);
+      if (!sigM) {
+        setBoundedCacheEntry(helperCache, key, null, MAX_CACHED_HELPERS_PER_BINARY);
+        return null;
+      }
+      const hRet = sigM[1];
+      const hParamsStr = sigM[3].trim();
+      const hParams = hParamsStr === 'void' || !hParamsStr ? [] : hParamsStr.split(',').map((s) => s.trim());
+      const callArgs = [];
+      const callRegs = [];
+      let gi = 0, fi = 0;
+      let needsUintptr = false;
+      for (const hp of hParams) {
+        if (hp.startsWith('float ') || hp.startsWith('double ')) {
+          callArgs.push(hp.startsWith('float ') ? `(float)d${fi}` : `d${fi}`);
+          callRegs.push(`d${fi}`);
+          fi++;
+        } else if (hp.startsWith('const char *')) {
+          callArgs.push(`(const char *)(uintptr_t)x${gi}`);
+          needsUintptr = true;
+          callRegs.push(`x${gi}`);
+          gi++;
+        } else {
+          callArgs.push(`x${gi}`);
+          callRegs.push(`x${gi}`);
+          gi++;
+        }
+      }
+      cached = {
+        pseudocode: hRes.pseudocode,
+        hRet,
+        hParamsStr,
+        callArgs,
+        callRegs,
+        gi,
+        needsUintptr,
+      };
+      setBoundedCacheEntry(helperCache, key, cached, MAX_CACHED_HELPERS_PER_BINARY);
     }
-    if (addCallerRegs && (hRet === 'float' || hRet === 'double')) extraRegs.add('d0');
-    const callExpr = `sub_${hex}(${callArgs.join(', ')})`;
-    const helperInfo = { hex, hRet, hParamsStr, callExpr, callRegs, gi, def: '' };
+    if (!cached) return null;
+
+    const { pseudocode: cachedPseudo, hRet, hParamsStr, callArgs, callRegs, gi, needsUintptr } = cached;
     // Strip duplicate includes/typedefs/pragmas/preamble blocks from helper body and deduplicate globals by hex address (preferring buffer over scalar)
-    let cleanedHelper = hRes.pseudocode.replaceAll(
+    let nextSeenHexUnusedGuard = seenHexUnusedGuard;
+    let nextSeenHexAnyArgsGuard = seenHexAnyArgsGuard;
+    let cleanedHelper = cachedPseudo.replaceAll(
       '#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize("no-strict-aliasing")\n#endif\n',
       ''
     );
     cleanedHelper = cleanedHelper.replace(HEX_UNUSED_GUARD_RE, (m) => {
-      if (seenHexUnusedGuard) return '';
-      seenHexUnusedGuard = true;
+      if (nextSeenHexUnusedGuard) return '';
+      nextSeenHexUnusedGuard = true;
       return m;
     });
     cleanedHelper = cleanedHelper.replace(HEX_ANY_ARGS_GUARD_RE, (m) => {
-      if (seenHexAnyArgsGuard) return '';
-      seenHexAnyArgsGuard = true;
+      if (nextSeenHexAnyArgsGuard) return '';
+      nextSeenHexAnyArgsGuard = true;
       return m;
     });
+    const pendingHeaders = [];
+    const pendingInlineHelpers = [];
+    const pendingGlobalKinds = [];
+    const pendingGlobalRemoves = [];
+    const pendingHelperGlobals = [];
+    const pendingGlobalDefines = [];
+    const localSeenInline = new Set(seenHexInlineHelpers);
+    const localSeenGlobalKind = new Map(seenGlobalKind);
+    const localSeenGlobalDefines = new Set(seenGlobalDefines);
+
     const hLines = cleanedHelper.split('\n').filter((line) => {
       if (line.startsWith('#include ')) {
-        headers.add(line.slice(9).trim());
+        pendingHeaders.push(line.slice(9).trim());
         return false;
       }
       if (line.startsWith('#define _GNU_SOURCE') || line.startsWith('#pragma GCC optimize')) return false;
@@ -2877,39 +3175,74 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       if (line.startsWith('/* hex: standalone external ')) return false;
       const inlineM = line.match(HEX_INLINE_HELPER_LINE_RE);
       if (inlineM) {
-        if (seenHexInlineHelpers.has(inlineM[1])) return false;
-        seenHexInlineHelpers.add(inlineM[1]);
+        if (localSeenInline.has(inlineM[1])) return false;
+        localSeenInline.add(inlineM[1]);
+        pendingInlineHelpers.push(inlineM[1]);
         return true;
       }
       const gm = line.match(globalDeclRe);
       if (gm) {
         const gHex = gm[1].toUpperCase();
         const isBuf = Boolean(gm[2]);
-        const prevKind = seenGlobalKind.get(gHex);
+        const prevKind = localSeenGlobalKind.get(gHex);
         if (prevKind === 'buf') return false;
         if (prevKind === 'scalar') {
           if (!isBuf) return false;
-          // Prefer buffer over scalar: remove earlier scalar declaration from outer and lifted helper globals
-          out = out.replace(new RegExp(`^static\\s+uint64\\s+global_${gHex}\\s*=[^;]*;\\n`, 'gim'), '');
-          for (let k = helperGlobals.length - 1; k >= 0; k -= 1) {
-            if (helperGlobals[k].gHex === gHex) helperGlobals.splice(k, 1);
-          }
+          pendingGlobalRemoves.push(gHex);
         }
-        seenGlobalKind.set(gHex, isBuf ? 'buf' : 'scalar');
-        helperGlobals.push({ gHex, line });
+        localSeenGlobalKind.set(gHex, isBuf ? 'buf' : 'scalar');
+        pendingGlobalKinds.push([gHex, isBuf ? 'buf' : 'scalar']);
+        pendingHelperGlobals.push({ gHex, line });
         return false;
       }
       const dm = line.match(globalDefineRe);
       if (dm) {
         const gHex = dm[1].toUpperCase();
-        if (seenGlobalDefines.has(gHex)) return false;
-        seenGlobalDefines.add(gHex);
-        helperGlobals.push({ gHex, line });
+        if (localSeenGlobalDefines.has(gHex)) return false;
+        localSeenGlobalDefines.add(gHex);
+        pendingGlobalDefines.push(gHex);
+        pendingHelperGlobals.push({ gHex, line });
         return false;
       }
       return true;
     });
-    helperInfo.def = hLines.join('\n').replace(`${hRet} sub_${hex}(`, `static ${hRet} sub_${hex}(`);
+
+    if (inlinedHelperLinesTotal + hLines.length > MAX_INLINE_HELPER_LINES_PER_CALLER) {
+      return null;
+    }
+
+    // Commit state mutations only after helper fits within the per-caller line budget
+    inlinedCount += 1;
+    inlinedHelperLinesTotal += hLines.length;
+    seenHexUnusedGuard = nextSeenHexUnusedGuard;
+    seenHexAnyArgsGuard = nextSeenHexAnyArgsGuard;
+    for (const h of pendingHeaders) headers.add(h);
+    for (const ih of pendingInlineHelpers) seenHexInlineHelpers.add(ih);
+    for (const gHex of pendingGlobalRemoves) {
+      out = out.replace(new RegExp(`^static\\s+uint64\\s+global_${gHex}\\s*=[^;]*;\\n`, 'gim'), '');
+      for (let k = helperGlobals.length - 1; k >= 0; k -= 1) {
+        if (helperGlobals[k].gHex === gHex) helperGlobals.splice(k, 1);
+      }
+    }
+    for (const [gHex, kind] of pendingGlobalKinds) seenGlobalKind.set(gHex, kind);
+    for (const gHex of pendingGlobalDefines) seenGlobalDefines.add(gHex);
+    for (const hg of pendingHelperGlobals) helperGlobals.push(hg);
+
+    if (addCallerRegs) {
+      for (const r of callRegs) extraRegs.add(r);
+      if (needsUintptr) needUintptr = true;
+      if (hRet === 'float' || hRet === 'double') extraRegs.add('d0');
+    }
+    const callExpr = `sub_${hex}(${callArgs.join(', ')})`;
+    const helperInfo = {
+      hex,
+      hRet,
+      hParamsStr,
+      callExpr,
+      callRegs: callRegs.slice(),
+      gi,
+      def: hLines.join('\n').replace(`${hRet} sub_${hex}(`, `static ${hRet} sub_${hex}(`),
+    };
     inlinedHelpers.push(helperInfo);
     inlinedHelperByHex.set(key, helperInfo);
     return helperInfo;
@@ -3018,11 +3351,14 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
         if (!isSelfCall && !rawSym && elfInfoShared?.globalFuncSyms?.has(callAddr)) {
           rawSym = elfInfoShared.globalFuncSyms.get(callAddr);
         }
+        if (!isSelfCall && !rawSym && elfInfoShared?.localFuncSyms?.has(callAddr)) {
+          rawSym = elfInfoShared.localFuncSyms.get(callAddr);
+        }
         const cName = isSelfCall
           ? outerName
           : (rawSym ? sanitizeCallSymbolName(rawSym, hex, usedNames) : null);
 
-        // Priority 2: Callee entry ARM64 register-read scan
+        // Priority 2: Self call, knownCallSignature whitelist, 0-colon objc_msgSend$<sel>, or callee entry scan
         let argSpec = null;
         if (isSelfCall && outerSigM) {
           const pStr = outerSigM[3].trim();
@@ -3035,10 +3371,45 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
           }
           argSpec = { intCount, fpCount, proven: true };
         } else {
-          const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
-          const scanned = scanArm64EntryArgRegs(calleeBytes);
-          if (scanned) {
-            argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: !scanned.isTailThunk, isTailThunk: !!scanned.isTailThunk };
+          if (typeof rawSym === 'string' && rawSym) {
+            const sig = knownCallSignature(rawSym);
+            if (
+              sig
+              && !sig.variadic
+              && Array.isArray(sig.paramTypes)
+              && sig.paramTypes.length === sig.arity
+              && sig.paramTypes.every((t) => t === 'int' || t === 'long' || t === 'size' || t === 'ptr')
+            ) {
+              argSpec = { intCount: sig.arity, fpCount: 0, proven: true, retVoid: sig.retType === 'void' };
+            } else if (/^_?objc_msgSend\$([A-Za-z_][A-Za-z0-9_]*)$/.test(rawSym.trim())) {
+              const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
+              let sawX8Write = false;
+              for (let li = 0; li < outLines.length; li += 1) {
+                if (!outLines[li].includes(bareNeedle)) continue;
+                if (hasCallerX8WriteBeforeCall(outLines, li, bareNeedle)) {
+                  sawX8Write = true;
+                  break;
+                }
+              }
+              if (!sawX8Write) {
+                argSpec = { intCount: 1, fpCount: 0, proven: true };
+              } else {
+                hasUnprovenCallArgs = true;
+              }
+            }
+          }
+          if (!argSpec) {
+            const argRegCache = getCalleeArgRegCache(fileBytes);
+            const argCacheKey = callAddr.toString(16);
+            let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
+            if (scanned === undefined) {
+              const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
+              scanned = scanArm64EntryArgRegs(calleeBytes);
+              setBoundedCacheEntry(argRegCache, argCacheKey, scanned, MAX_CACHED_ARGREGS_PER_BINARY);
+            }
+            if (scanned) {
+              argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: !scanned.isTailThunk, isTailThunk: !!scanned.isTailThunk };
+            }
           }
         }
 
@@ -3060,12 +3431,12 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
             }
           }
           if (foundCaller) {
-            argSpec = { intCount: bestInt, fpCount: bestFp, proven: false };
-            hasUnprovenCallArgs = true;
+            // Resolved external symbol (.plt / shared lib) with concrete caller-set arg regs
+            argSpec = { intCount: bestInt, fpCount: bestFp, proven: Boolean(cName) };
+            if (!cName) hasUnprovenCallArgs = true;
           } else if (!argSpec && cName) {
-            // Named symbol with no callee bytes and no caller-set regs -> heuristic 0-arg call
-            argSpec = { intCount: 0, fpCount: 0, proven: false };
-            hasUnprovenCallArgs = true;
+            // Named symbol with no callee bytes and no caller-set regs -> 0-arg call
+            argSpec = { intCount: 0, fpCount: 0, proven: true };
           }
         }
 
@@ -3090,11 +3461,17 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
 
         changed = true;
         out = stripDummyProto(out, hex);
-        if (!isSelfCall && !STANDARD_C_POSIX_DECLARED.has(targetName)) {
-          extraProtos.add(`extern uint64 ${targetName}(${paramTypesStr});`);
+        const stdHdr1c = STANDARD_C_LIBRARY_HEADERS.get(targetName) || STANDARD_POSIX_LIBRARY_HEADERS.get(targetName);
+        if (stdHdr1c) {
+          headers.add(stdHdr1c);
         }
         const bareCall = `sub_${hex}(/* arguments unknown */)`;
-        const isVoidCallee = (isSelfCall && isCurrentFuncVoid) || STANDARD_C_VOID_RETURN_FUNCS.has(targetName);
+        const isVoidCallee = (isSelfCall && isCurrentFuncVoid)
+          || Boolean(argSpec.retVoid)
+          || STANDARD_C_VOID_RETURN_FUNCS.has(targetName);
+        if (!isSelfCall && !STANDARD_C_POSIX_DECLARED.has(targetName)) {
+          extraProtos.add(`extern ${isVoidCallee ? 'void' : 'uint64'} ${targetName}(${paramTypesStr});`);
+        }
         if (isVoidCallee) {
           const voidTailRet = isCurrentFuncVoid ? 'return;' : 'return 0;';
           out = out.replaceAll(`x0 = ${bareCall};`, `${callExpr};`);
@@ -3275,11 +3652,30 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       || new RegExp(`\\bglobal_${hex}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*global_${hex}\\b`).test(code)
       || new RegExp(`\\*[^;\\n]*&\\s*global_${hex}\\b[^;\\n]*=(?!=)`).test(code)
     );
-    const isGlobalMultiByteNumericDerefInCode = (code, hex) => (
-      new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)
-    );
+    const isGlobalMultiByteNumericDerefInCode = (code, hex) => {
+      if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|int|short|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)) {
+        return true;
+      }
+      if (new RegExp(`&\\s*global_${hex}\\b\\s*\\)?\\s*[+-]`).test(code)) {
+        return true;
+      }
+      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\\(\\s*(?:uint64|uintptr_t)\\s*\\)\\s*)*\\(?\\s*&\\s*global_${hex}\\b`, 'g');
+      let m;
+      while ((m = assignRe.exec(code)) !== null) {
+        const reg = m[1];
+        const derefRe = new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*${reg}\\b`);
+        const reassRe = new RegExp(`^\\s*${reg}\\s*=(?!=)`);
+        const afterLines = code.slice(assignRe.lastIndex).split('\n').slice(1, 12);
+        for (const ln of afterLines) {
+          if (derefRe.test(ln)) return true;
+          if (reassRe.test(ln) || /^\s*\}/.test(ln)) break;
+        }
+      }
+      return false;
+    };
     const resolvedFuncPtrGlobals = [];
     const resolvedRoStringGlobals = [];
+    const byteBufGlobals = [];
 
     out = out.replace(/^static (?:_Alignas\(\d+\) )?uint64 __hex_global_([0-9A-Fa-f]+)_buf\[512\] = \{0\};$/gm, (full, hex) => {
       const gAddr = BigInt(`0x${hex}`);
@@ -3320,10 +3716,17 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
             const symName = sanitizeCallSymbolName(rawSym, hex, fpUsedNames);
             if (symName) {
               targetFnIdent = symName;
+              const stdHdrFp = STANDARD_C_LIBRARY_HEADERS.get(symName) || STANDARD_POSIX_LIBRARY_HEADERS.get(symName);
+              if (stdHdrFp) {
+                headers.add(stdHdrFp);
+              }
               if (symName !== outerNameForFp && !STANDARD_C_POSIX_DECLARED.has(symName)) {
                 extraProtos.add(`extern uint64 ${symName}();`);
               }
             }
+          } else if (isElfFuncSym || inExecSec) {
+            targetFnIdent = `sub_${hex}`;
+            extraProtos.add(`extern uint64 sub_${hex}();`);
           }
         }
         if (targetFnIdent) {
@@ -3369,6 +3772,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       const hexParts = new Array(bytes.length);
       for (let bi = 0; bi < bytes.length; bi += 1) hexParts[bi] = HEX_BYTE_LUT[bytes[bi]];
       const arr = hexParts.join(', ');
+      if (bytes.length >= 8) byteBufGlobals.push(hex);
       return `static _Alignas(16) uint8_t __hex_global_${hex}_buf[${bytes.length}] = { ${arr} };`;
     });
     out = out.replace(/^static uint64 global_([0-9A-Fa-f]+) = 0;$/gm, (full, hex) => {
@@ -3379,13 +3783,22 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
         needUintptr = true;
         if (symRel.name === 'stdin' || symRel.name === 'stdout' || symRel.name === 'stderr') {
           headers.add('<stdio.h>');
-        } else if (!STANDARD_C_POSIX_DECLARED.has(symRel.name)) {
-          extraProtos.add(`extern uint64 ${symRel.name};`);
+        } else {
+          const stdHdrRel = STANDARD_C_LIBRARY_HEADERS.get(symRel.name) || STANDARD_POSIX_LIBRARY_HEADERS.get(symRel.name);
+          if (stdHdrRel) {
+            headers.add(stdHdrRel);
+          }
+          const escapedRel = symRel.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const fnProtoRe = new RegExp(`^extern\\s+[^(;]*?[\\s*]${escapedRel}\\s*\\(`);
+          const hasFnProto = [...extraProtos].some((pr) => fnProtoRe.test(pr));
+          if (!hasFnProto && !STANDARD_C_POSIX_DECLARED.has(symRel.name)) {
+            extraProtos.add(`extern uint64 ${symRel.name};`);
+          }
         }
         if (symRel.addend && symRel.addend !== 0n) {
           return `#define global_${hex} ((uint64)((uintptr_t)&${symRel.name} + (${symRel.addend.toString()}LL)))`;
         }
-        return `#define global_${hex} ((uint64)(uintptr_t)&${symRel.name})`;
+        return `#define global_${hex} ((uintptr_t)&${symRel.name})`;
       }
       const bytes = readBinaryBytesAt(gAddr, 8, { readBytes, fileBytes, sections });
       if (!bytes || bytes.length === 0) return full;
@@ -3400,11 +3813,34 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       out = out.replace(new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)\\n?`, 'gm'), '');
       out = out.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), targetFnIdent);
     }
+    if (byteBufGlobals.length > 0) {
+      const bodyStartForBb = out.indexOf('\n{\n');
+      const bodySlice = bodyStartForBb >= 0 ? out.slice(bodyStartForBb) : out;
+      for (const hex of byteBufGlobals) {
+        if (new RegExp(`(?<!&\\s*)\\bglobal_${hex}\\b`).test(bodySlice)) {
+          out = out.replace(
+            new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
+            `#define global_${hex} (*(uint64 *)__hex_global_${hex}_buf)`,
+          );
+        }
+      }
+    }
     for (const { hex, escapedStr } of resolvedRoStringGlobals) {
+      // Inline (const char *)&global_XXXX / (char *)&global_XXXX directly as C string literals.
       out = out.replace(
-        new RegExp(`(?:^|\\n)\\n?#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
-        (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+        new RegExp(`\\(\\s*(?:const\\s+)?char\\s*\\*\\s*\\)\\s*&global_${hex}\\b`, 'g'),
+        () => `"${escapedStr}"`,
       );
+      const defRe = new RegExp(`(?:^|\\n)\\n?#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm');
+      const withoutDef = out.replace(defRe, '');
+      if (!new RegExp(`\\bglobal_${hex}\\b`).test(withoutDef)) {
+        out = withoutDef;
+      } else {
+        out = out.replace(
+          defRe,
+          (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+        );
+      }
     }
     if (resolvedFuncPtrGlobals.length > 0 || resolvedRoStringGlobals.length > 0) {
       out = out.replace(/\n{3,}/g, '\n\n');
@@ -3488,7 +3924,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
       const hex = cm[2];
       const count = Number(cm[3]);
       if (seenHex.has(hex)) continue;
-      if (!new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'm').test(out)) {
+      if (!new RegExp(`^#define\\s+global_${hex}\\s+\\((?:__hex_global_${hex}_buf\\[0\\]|\\*\\(uint64 \\*\\)__hex_global_${hex}_buf)\\)$`, 'm').test(out)) {
         continue;
       }
       const addr = BigInt(`0x${hex}`);
@@ -3581,7 +4017,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
         }
         for (const m of cluster) {
           out = out.replace(
-            new RegExp(`^#define\\s+global_${m.hex}\\s+\\(__hex_global_${m.hex}_buf\\[0\\]\\)\\n?`, 'gm'),
+            new RegExp(`^#define\\s+global_${m.hex}\\s+\\((?:__hex_global_${m.hex}_buf\\[0\\]|\\*\\(uint64 \\*\\)__hex_global_${m.hex}_buf)\\)\\n?`, 'gm'),
             '',
           );
           if (m !== anchor) {
@@ -3625,12 +4061,7 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     }
     const rawLinesArr = text.split('\n');
     const finalLinesArr = earlyOut.split('\n');
-    const findSig = (arr) => {
-      for (let i = 0; i < arr.length - 1; i += 1) {
-        if (arr[i + 1] === '{' && OUTER_FN_SIG_LINE_RE.test(arr[i])) return i;
-      }
-      return -1;
-    };
+    const findSig = (arr) => findOuterFunctionSigInfo(arr)?.sigIdx ?? -1;
     const rawSigLine = findSig(rawLinesArr);
     const finalSigLine = findSig(finalLinesArr);
     const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : Math.max(0, finalLinesArr.length - rawLinesArr.length);
@@ -3777,9 +4208,11 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
     if (hBlock.includes('uint128') && !out.includes('typedef unsigned __int128 uint128;')) {
       hBlock = `typedef unsigned __int128 uint128;\n${hBlock}`;
     }
-    const fnSigIdx = out.search(/^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)(?:\s*\/\/[^\n]*)?\n\{/m);
-    if (fnSigIdx >= 0) {
-      out = out.slice(0, fnSigIdx) + hBlock + out.slice(fnSigIdx);
+    const outLinesForH = out.split('\n');
+    const outSigForH = findOuterFunctionSigInfo(outLinesForH, rawName);
+    if (outSigForH) {
+      outLinesForH.splice(outSigForH.sigIdx, 0, hBlock.trimEnd());
+      out = outLinesForH.join('\n');
     }
   }
   if (inlinedHelpers.length > 0 || out.includes('#ifndef __HEX_') || out.includes('__hex_u32_to_f32')) {
@@ -3793,14 +4226,35 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
   if (functionPrototype) {
     finalText = applyFunctionPrototypeToC(finalText, functionPrototype);
   }
-  const outerSigRe = /^(?:void|int|uint64|float|double)\s+[A-Za-z_][A-Za-z0-9_]*\([^)]*\)(?:\s*\/\/.*)?$/;
   const rawLinesArr = text.split('\n');
+  if (elfInfoShared?.dataSyms?.size > 0 && finalText.includes('global_')) {
+    const globMatches = [...new Set([...finalText.matchAll(/\bglobal_([0-9A-Fa-f]+)\b/g)].map((m) => m[1]))];
+    const usedSyms = new Set();
+    for (const hex of globMatches) {
+      let addr;
+      try { addr = BigInt(`0x${hex}`); } catch { continue; }
+      const symName = elfInfoShared.dataSyms.get(addr);
+      if (!symName || usedSyms.has(symName)) continue;
+      // Skip string literal #defines (already inlined) and extern symbols
+      if (new RegExp(`^#define\\s+global_${hex}\\s+\\("`, 'm').test(finalText)) continue;
+      // Only rename globals that have a self-contained static or #define declaration in this unit
+      const hasLocalDecl = new RegExp(`^(?:static\\s+[^;]*\\bglobal_${hex}\\b|#define\\s+global_${hex}\\s+\\([^\n]*__hex_global_)`, 'm').test(finalText);
+      if (!hasLocalDecl) continue;
+      // Avoid collision with any existing identifier in finalText
+      if (new RegExp(`\\b${symName}\\b`).test(finalText)) continue;
+      usedSyms.add(symName);
+      finalText = finalText.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), symName);
+    }
+  }
   const finalLinesArr = finalText.split('\n');
-  const rawSigLine = rawLinesArr.findIndex((l) => outerSigRe.test(l) || OUTER_FN_SIG_LINE_RE.test(l));
-  const finalSigLine = finalLinesArr.findIndex((l) => outerSigRe.test(l) || OUTER_FN_SIG_LINE_RE.test(l));
+  const rawSigInfo = findOuterFunctionSigInfo(rawLinesArr, rawName);
+  const finalSigInfo = findOuterFunctionSigInfo(finalLinesArr, functionPrototype?.name || rawName);
+  const rawSigLine = rawSigInfo ? rawSigInfo.sigIdx : -1;
+  const finalSigLine = finalSigInfo ? finalSigInfo.sigIdx : -1;
   const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : hdrLines.length;
   const bodyAdded = Math.max(0, (finalLinesArr.length - Math.max(0, finalSigLine)) - (rawLinesArr.length - Math.max(0, rawSigLine)));
-  return { text: finalText, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, outerSigLine: finalSigLine, hasUnprovenCallArgs };
+  const rawBodyStartLine = rawSigInfo ? rawSigInfo.bodyStartIdx : -1;
+  return { text: finalText, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, rawBodyStartLine, outerSigLine: finalSigLine, hasUnprovenCallArgs };
 }
 
 
@@ -3947,6 +4401,17 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   const syncedTypePairs = [];
   const explicitlyBoundVars = new Set();
   const renamedVars = new Set();
+  const paramSlotAliases = {
+    a1: ['x0', 'rdi', 'rcx'],
+    a2: ['x1', 'rsi', 'rdx'],
+    a3: ['x2', 'rdx', 'r8'],
+    a4: ['x3', 'rcx', 'r9'],
+    swift_self: ['x20'],
+    swift_error: ['x21'],
+    swift_async: ['x22'],
+  };
+  const receiverRenameSlots = ['a1', ...paramSlotAliases.a1];
+  const receiverBindSlots = ['a1', 'this', ...paramSlotAliases.a1];
 
   if (notes) {
     if (notes.names != null && !(notes.names instanceof Map)) needsFallback = true;
@@ -4083,15 +4548,6 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
         }
       }
       if (structNames.size > 0 && syncedTypePairs.length > 0) {
-        const aliasMap = {
-          a1: ['x0', 'rdi', 'rcx'],
-          a2: ['x1', 'rsi', 'rdx'],
-          a3: ['x2', 'rdx', 'r8'],
-          a4: ['x3', 'rcx', 'r9'],
-          swift_self: ['x20'],
-          swift_error: ['x21'],
-          swift_async: ['x22'],
-        };
         const bindIfStruct = (varName, typeStr) => {
           const clean = String(typeStr || '')
             .replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '')
@@ -4107,7 +4563,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
           bindIfStruct(slot, typeStr);
         }
         for (const [slot, typeStr] of syncedTypePairs) {
-          const aliases = aliasMap[slot];
+          const aliases = paramSlotAliases[slot];
           if (!aliases) continue;
           for (const alias of aliases) {
             if (!explicitlyBoundVars.has(alias)) {
@@ -4131,8 +4587,11 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   }
 
   if (cxx && cxxClass) {
-    if (renamedVars.has('a1') || renamedVars.has('x0') || renamedVars.has('rdi') || renamedVars.has('rcx')) {
-      needsFallback = true;
+    for (const slotName of receiverRenameSlots) {
+      if (renamedVars.has(slotName)) {
+        needsFallback = true;
+        break;
+      }
     }
     const members = hasNonEmptyArrayMembers ? cxx.members : (hasNonEmptyArrayFields ? cxx.fields : null);
     if (members) {
@@ -4162,7 +4621,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
           if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, 8) !== HEX_OK) ok = false;
           anySet = true;
         }
-        for (const recvName of ['a1', 'this', 'x0', 'rdi', 'rcx']) {
+        for (const recvName of receiverBindSlots) {
           if (explicitlyBoundVars.has(recvName)) continue;
           const rb = writeUtf8ToScratch(ex, recvName);
           if (!rb || ex.hex_engine_user_ctx_bind_var_struct(rb.ptr, rb.len, sb.ptr, sb.len) !== HEX_OK) ok = false;
@@ -4412,6 +4871,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       }
     }
 
+    const rawHadUnknownArgs = rawPseudocode.includes('/* arguments unknown */');
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed) });
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
@@ -4419,7 +4879,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     }
 
     const rawLinemap = new Map();
-    const bodyThreshold = post.rawSigLine >= 0 ? (post.rawSigLine + 2) : Infinity;
+    const bodyThreshold = post.rawBodyStartLine >= 0 ? post.rawBodyStartLine : (post.rawSigLine >= 0 ? (post.rawSigLine + 2) : Infinity);
     for (let i = 0; i < extractedLm.length; i += 1) {
       const rawLineNo = extractedLm[i].lineNo;
       const lineNo = rawLineNo + post.addedLines + (rawLineNo > bodyThreshold ? (post.bodyAddedLines || 0) : 0);
@@ -4599,13 +5059,19 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 
     const lossReasonSet = new Set();
     let lossFlags = 0;
+    const rawHadUnknownCallArgs = rawPseudocode.includes('/* arguments unknown */');
     const hasUnknownCallArgs = pseudocode.includes('/* arguments unknown */') || post.hasUnprovenCallArgs === true;
     const hasUnresolvedIndirectBranch = pseudocode.includes('/* unresolved indirect branch');
     if ((rawLossFlags & 1) !== 0 || hasUnresolvedIndirectBranch) {
       lossFlags |= 1;
       lossReasonSet.add('unresolved-indirect-branch');
     }
-    if ((rawLossFlags & 2) !== 0 || hasUnknownCallArgs) {
+    // WASM sets rawLossFlags bit 2 whenever it emits `/* arguments unknown */`
+    // placeholders for calls. Once postprocessWasmGeneralC resolves every such
+    // call with proven arguments (libc specs, inlined helpers, self-call
+    // signatures, or callee entry register-read scans), clear the stale bit
+    // rather than falsely downgrading a clean structured function to `partial`.
+    if (((rawLossFlags & 2) !== 0 && !rawHadUnknownCallArgs) || hasUnknownCallArgs) {
       lossFlags |= 2;
       lossReasonSet.add('unknown-call-arguments');
     }
@@ -4617,7 +5083,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       lossFlags |= 8;
       lossReasonSet.add('unsupported-instruction');
     }
-    if ((rawLossFlags & 16) !== 0) {
+    if ((rawLossFlags & 16) !== 0 && /\/\*\s*(?:unresolved\s+indirect|indirect\s+call|blr\b)/i.test(pseudocode)) {
       lossFlags |= 16;
       lossReasonSet.add('unresolved-indirect-call');
     }
@@ -6104,6 +6570,59 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
       }
     }
 
+    const entryKills = opts.entryKills;
+    if (entryKills && entryKills.size > 0) {
+      if (typeof ex.hex_arm64_program_scan_add_entry_kills !== 'function') {
+        return noteFallback('program_scan', 'entry_kills_unavailable');
+      }
+      const MAX_ENTRY_KILLS = 131072;
+      const rangeEnd = rangeStart + BigInt(totalWords) * 4n;
+      const killPairs = [];
+      for (const [addrKey, regs] of entryKills.entries()) {
+        const addr = BigInt(addrKey);
+        if (addr < rangeStart || addr >= rangeEnd) continue;
+        const rel = addr - rangeStart;
+        if ((rel & 3n) !== 0n) continue;
+        let killMask = 0;
+        if (regs) {
+          for (const r of regs) {
+            if (Number.isInteger(r) && r >= 0 && r < 32) {
+              killMask = (killMask | (1 << r)) >>> 0;
+            }
+          }
+        }
+        if (killMask === 0) continue;
+        killPairs.push({ wordIdx: Number(rel >> 2n) >>> 0, killMask });
+        if (killPairs.length > MAX_ENTRY_KILLS) {
+          return noteFallback('program_scan', 'entry_kills_limit');
+        }
+      }
+      if (killPairs.length > 0) {
+        killPairs.sort((a, b) => a.wordIdx - b.wordIdx);
+        const KILL_BATCH = 16384; // 128 KiB (64 KiB idx + 64 KiB mask)
+        for (let off = 0; off < killPairs.length; off += KILL_BATCH) {
+          const cnt = Math.min(KILL_BATCH, killPairs.length - off);
+          ex.hex_engine_scratch_reset();
+          try {
+            const idxPtr = ex.hex_engine_scratch_alloc(cnt * 4) >>> 0;
+            const maskPtr = ex.hex_engine_scratch_alloc(cnt * 4) >>> 0;
+            if (!idxPtr || !maskPtr) return noteFallback('program_scan', 'oom');
+            const memBuf = ex.memory.buffer;
+            const idxView = new Uint32Array(memBuf, idxPtr, cnt);
+            const maskView = new Uint32Array(memBuf, maskPtr, cnt);
+            for (let i = 0; i < cnt; i += 1) {
+              idxView[i] = killPairs[off + i].wordIdx;
+              maskView[i] = killPairs[off + i].killMask;
+            }
+            const st = ex.hex_arm64_program_scan_add_entry_kills(idxPtr, maskPtr, cnt);
+            if (st !== HEX_OK) return noteFallback('program_scan', `entry_kills_status_${st}`);
+          } finally {
+            ex.hex_engine_scratch_reset();
+          }
+        }
+      }
+    }
+
     // 32768 words/sub-chunk: 128K(words) + 32K(kinds) + 512K(calls) + 512K(refs) + 32K(refKind) + 16B = 1216 KiB < 1536 KiB
     const SUB_CHUNK_WORDS = 32768;
     const sessionGen = nextProgramScanGeneration++;
@@ -6191,3 +6710,48 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     return noteFallback('program_scan', 'wasm_exception');
   }
 }
+
+// ============================================================================
+// HEX-SIG & Swift 5 Metadata WASM Bridge Re-exports
+// ============================================================================
+export {
+  HEX_SIG_ARCH_ARM64,
+  HEX_SIG_ARCH_X64,
+  HEX_SIG_FLAG_NONE,
+  HEX_SIG_FLAG_CROSS_TOOLCHAIN,
+  HEX_SIG_FLAG_STRIP_LANDING_PADS,
+  HEX_SIG_FLAG_SHORT_STUB_GUARD,
+  HEX_SIG_FLAG_HASH_PREFILTER,
+  HEX_SIG_MATCH_NONE,
+  HEX_SIG_MATCH_PROLOGUE,
+  HEX_SIG_MATCH_FULL,
+  HEX_SIG_MATCH_AMBIGUOUS,
+  HEX_STRUCT_PASS_NONE,
+  HEX_STRUCT_PASS_STRING,
+  HEX_STRUCT_PASS_SYSCALL,
+  HEX_STRUCT_PASS_SEQ20,
+  HEX_STRUCT_PASS_CALLGRAPH,
+  HEX_STRUCT_PASS_HSIG_VERIFY,
+  HEX_STRUCT_CAND_HAS_REC,
+  HEX_STRUCT_GROUP_NONE,
+  HEX_STRUCT_GROUP_PASS,
+  HEX_STRUCT_GROUP_AMBIGUOUS,
+  ensureHexSigWasmReady,
+  hexsigStripArm64LandingPads,
+  hexsigNormalizeArm64Ex,
+  hexsigMountPack,
+  hexsigMatchBatch,
+  hexsigExtractArm64StructFeaturesBatch,
+  hexsigScoreStructBatch,
+} from './bridge-hexsig.js';
+
+export {
+  SWIFT_THUNK_MODE_WITNESS,
+  SWIFT_THUNK_MODE_DEINIT,
+  SWIFT_THUNK_MODE_INIT,
+  SWIFT_ARCH_FLAG_ARM64_32,
+  SWIFT_ARCH_FLAG_ALLOW_UNVERIFIED_STUB,
+  ensureSwiftWasmReady,
+  swiftUnwrapArm64ThunkBatch,
+  swiftResolveVtableLabelsBatch,
+} from './bridge-swift.js';

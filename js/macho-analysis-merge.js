@@ -26,16 +26,22 @@ function nameValue(value) {
   return typeof value === 'string' ? value : null;
 }
 
+function stripTransfer(result) {
+  if (!result || typeof result !== 'object' || !Object.hasOwn(result, '__transfer')) return result;
+  const { __transfer: _transfer, ...rest } = result;
+  return rest;
+}
+
 function truthFallback(reason) {
   return { source:'BinaryImage', normalized:true, complete:false, reasons:[String(reason || 'normalized-macho-analysis-unavailable')] };
 }
 
 export function markMachOSymbolTruthIncomplete(result, reason) {
-  return { ...result, symbolTruth: truthFallback(reason) };
+  return { ...stripTransfer(result), symbolTruth: truthFallback(reason) };
 }
 
 export function mergeMachOAnalysisResults(legacy, normalized) {
-  if (!legacy?.addrs) return normalized;
+  if (!legacy?.addrs) return stripTransfer(normalized);
   if (!normalized?.addrs) return markMachOSymbolTruthIncomplete(legacy, 'normalized-macho-analysis-unavailable');
   const entries = new Map();
   let normalizedInvalid = false;
@@ -67,10 +73,9 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   const addrs = new BigUint64Array(sorted.length), kinds = new Uint8Array(sorted.length), flags = new Uint8Array(sorted.length);
   for (let i = 0; i < sorted.length; i++) { addrs[i] = sorted[i].addr; kinds[i] = sorted[i].kind; flags[i] = sorted[i].flag; }
   return {
-    ...legacy, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
+    ...stripTransfer(legacy), addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
     funcPrototypes: { ...(legacy?.funcPrototypes || {}), ...(normalized?.funcPrototypes || {}) },
     symbolCount:sorted.length,
     symbolTruth:normalizedInvalid ? truthFallback('normalized-macho-symbol-record-invalid') : (normalized.symbolTruth || truthFallback('normalized-macho-completeness-unreported')),
-    __transfer:[addrs.buffer, kinds.buffer, flags.buffer, legacy.funcs?.buffer].filter(Boolean),
   };
 }

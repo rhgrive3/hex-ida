@@ -212,6 +212,7 @@ const MACHO_SPECULATIVE_MAGICS = new Set([
   0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe,
   0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca,
 ]);
+const ELF_MAGIC_BE = 0x7f454c46;
 
 // Phase 4 production cutover: ArtifactStore/scheduler is the default analysis
 // route. CURRENT remains available only through explicit route selection as the
@@ -568,13 +569,17 @@ export class Backend {
     // legacy worker for non-Mach-O formats.
     let speculativeLegacyReq = null;
     let speculativeLegacyOutcome = null;
+    let sniffedFormatId = null;
     if (typeof file?.slice === 'function' && Number(file?.size ?? 0) >= 4) {
       try {
         const header = await file.slice(0, 4).arrayBuffer();
         assertCurrent();
         if (header.byteLength >= 4) {
           const magic = new DataView(header).getUint32(0, false);
-          if (MACHO_SPECULATIVE_MAGICS.has(magic)) {
+          if (magic === ELF_MAGIC_BE) {
+            sniffedFormatId = 'elf';
+          } else if (MACHO_SPECULATIVE_MAGICS.has(magic)) {
+            sniffedFormatId = 'macho';
             speculativeLegacyReq = this._callTo('legacy', 'open', { file });
             speculativeLegacyOutcome = speculativeLegacyReq.then(
               (value) => ({ ok: true, value }),
@@ -584,6 +589,10 @@ export class Backend {
         }
       } catch (error) {
         if (error?.stale) throw error;
+      }
+    } else if (file instanceof Uint8Array && file.byteLength >= 4) {
+      if (file[0] === 0x7f && file[1] === 0x45 && file[2] === 0x4c && file[3] === 0x46) {
+        sniffedFormatId = 'elf';
       }
     }
     const awaitLegacyOpen = async () => {
@@ -690,6 +699,10 @@ export class Backend {
         );
         result=platformInfo;
       } else {
+        if (detection?.formatId === 'elf' || sniffedFormatId === 'elf' || platformError?.formatId === 'elf') {
+          cancelSpeculativeLegacy();
+          throw platformError || new Error('ELF open failed in platform worker.');
+        }
         const legacy=await awaitLegacyOpen();
         const fallbackFormatId = legacyFallbackFormatId(legacy);
         assertCurrent();

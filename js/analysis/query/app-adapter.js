@@ -29,6 +29,8 @@ const DECOMPILER_QUERY_OPTION_KEYS = Object.freeze([
   'phase8WorkBudget',
   'renderProvenanceBudget',
   'renderProvenanceBindingBudget',
+  'dwarfTypes',
+  'functionDwarfTypes',
 ]);
 
 const normalizeObjcSyntax = (v) => (v === 'c' ? 'c' : 'objc');
@@ -905,7 +907,13 @@ function imageDecompilerOptions(app, model, options = {}) {
   const explicitRelocations = options.relocations ?? model?.relocations ?? slice?.relocations ?? slice?.info?.relocations ?? platformSlice?.relocations ?? info?.relocations
     ?? storeValue(app, 'relocations') ?? image?.relocations ?? app?.backend?.relocations ?? app?.relocations ?? null;
   const parsedRelocations = explicitRelocations == null && fileBytes instanceof Uint8Array
-    ? parseElfRelativeRelocations(fileBytes)
+    ? (() => {
+        const cache = (imageDecompilerOptions.__elfRelocCache ||= new WeakMap());
+        if (cache.has(fileBytes)) return cache.get(fileBytes);
+        const parsed = parseElfRelativeRelocations(fileBytes);
+        cache.set(fileBytes, parsed);
+        return parsed;
+      })()
     : null;
   const relocations = explicitRelocations ?? (parsedRelocations?.length ? parsedRelocations : null);
   const readBytes = options.readBytes
@@ -943,6 +951,21 @@ export function decompilerOptionsFromQuery(options = {}) {
     if (Object.prototype.hasOwnProperty.call(options, key)) forwarded[key] = options[key];
   }
   return forwarded;
+}
+
+function decompilerQueryOptionsKey(options = {}) {
+  const opts = decompilerOptionsFromQuery(options);
+  const keys = Object.keys(opts).sort();
+  if (!keys.length) return '';
+  return keys.map((k) => `${k}:${String(opts[k])}`).join(',');
+}
+
+function cxxIndexCacheKey(app, options = {}) {
+  if (!supportsArm64SemanticAnalysis(architectureOf(app))) return 'none';
+  const entry = ensureCxxEvidenceProviderForApp(app);
+  const settled = entry?.__settled === true ? '1' : '0';
+  const awaitCxx = options?.awaitCxxIndex === true ? '1' : '0';
+  return `${settled}:${awaitCxx}`;
 }
 
 function storeValue(app, key) {
@@ -1638,6 +1661,8 @@ export function createAppAnalysisQueryAdapter(app) {
     const canonical = await app.backend.analyzeSemanticFunction({
       address:range.start, length, architecture, abiId:abi.abiId, platform:abi.platform, sliceIndex,
       name:name ?? undefined, functionPrototype:resolveUserFunctionPrototype(app?.notes?.types, range.start, symbols?.functionPrototypeAt?.(range.start) ?? null),
+      dwarfTypes:symbols?.dwarfTypes?.size ? symbols.allDwarfTypes() : null,
+      functionDwarfTypes:symbols?.functionDwarfTypesAt?.(range.start) ?? null,
       completeness:requestedCompleteness, signal:options.signal ?? null,
       onIdentityProgress:options.onIdentityProgress ?? options.onProgress,
     });
@@ -1664,6 +1689,9 @@ export function createAppAnalysisQueryAdapter(app) {
     return produceFunction(id, options);
   };
 
+  const isCxxMangledSymbol = (sym) =>
+    typeof sym === 'string' && (/^_?_Z/.test(sym) || sym.startsWith('?'));
+
   // Shared by ordinary decompilation and explicit member-only recovery. The
   // same IR and canonical producer establish every published binary fact.
   const projectCxxFunction = async (result, id, options = {}) => {
@@ -1673,6 +1701,15 @@ export function createAppAnalysisQueryAdapter(app) {
     if(result?.value?.model&&supportsArm64SemanticAnalysis(architectureOf(app))){
       const entry=ensureCxxEvidenceProviderForApp(app);
       if(entry){
+        if(entry.__settled===undefined){
+          entry.__settled=false;
+          entry.buildPromise.then(()=>{entry.__settled=true;},()=>{entry.__settled=true;});
+        }
+        let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
+        const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
+        const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && isCxxMangledSymbol(fnSymQuick));
+        if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
         if(cxxMemberIndexForApp(app)!==entry.provider.memberIndex())throw new Error('C++ recovery binding changed');
@@ -1680,12 +1717,13 @@ export function createAppAnalysisQueryAdapter(app) {
           let addrBig = null; try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
           const addrKey = addrBig != null ? addrBig.toString() : null;
           const fnSymName = addrBig == null ? null : app?.symbols?.nameAt?.(addrBig);
+          const indexedSymName = builtIndex.symbolNameFor?.(addrBig) ?? null;
           const isCxxCandidate = addrKey != null && (
             Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
             Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
             Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-            builtIndex.symbolNameFor?.(addrBig) != null ||
-            (typeof fnSymName === 'string' && fnSymName.startsWith('_Z'))
+            isCxxMangledSymbol(indexedSymName) ||
+            isCxxMangledSymbol(fnSymName)
           );
           if(isCxxCandidate){
             try {projectionIr=irFor(result.value.model,{...architectureDecompilerOptions(app,result.value.model,result.value,options),...(returnsValue?{returnsValue}:{}),symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null});} catch {projectionIr=null;}
@@ -2156,19 +2194,25 @@ export function createAppAnalysisQueryAdapter(app) {
         }
         const liveEpoch = app?._livePropagationEpoch ?? 0;
         const symGen = app?.symbols?.gen ?? 0;
+        const projRev = app?.projectRevision ?? 0;
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
+        const queryOptsKey = decompilerQueryOptionsKey(options);
+        const cxxKey = cxxIndexCacheKey(app, options);
         const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
         if (
           cachedRebuild
           && cachedRebuild.epoch === liveEpoch
           && cachedRebuild.symGen === symGen
+          && cachedRebuild.projRev === projRev
           && cachedRebuild.protoSig === protoSig
           && cachedRebuild.objcSyntax === objcSyntaxKey
+          && cachedRebuild.queryOptsKey === queryOptsKey
+          && cachedRebuild.cxxKey === cxxKey
         ) {
           return publish(cachedRebuild.projection, result.status?.completeness, functionStatus);
         }
-        rebuildCacheMeta = { epoch: liveEpoch, symGen, protoSig, objcSyntax: objcSyntaxKey };
+        rebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: objcSyntaxKey, queryOptsKey, cxxKey };
       }
       if (!result?.value?.model) return unsupported(id, result?.status?.reason || 'decompiler-projection-unavailable');
       // Only positive return evidence is forwarded: `false` would force a void
@@ -2187,6 +2231,20 @@ export function createAppAnalysisQueryAdapter(app) {
         cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
       );
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
+      const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
+      const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
+      const postCxxKey = cxxIndexCacheKey(app, options);
+      if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
+      const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
+        : null;
+      const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
+      if (cacheKey && decCache?.has(cacheKey)) {
+        const cached = decCache.get(cacheKey);
+        decCache.delete(cacheKey);
+        decCache.set(cacheKey, cached);
+        return cached;
+      }
       const projection = decompile(result.value.model, {
         ...imageOptions,
         ...archOptions,
@@ -2197,6 +2255,8 @@ export function createAppAnalysisQueryAdapter(app) {
         symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null,
         allowGeneralObjcWasm: true,
         ...(functionPrototype ? { functionPrototype } : {}),
+        ...(dwarfTypes ? { dwarfTypes } : {}),
+        ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
         ...(returnsValue ? { returnsValue } : {}),
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
@@ -2204,7 +2264,12 @@ export function createAppAnalysisQueryAdapter(app) {
       if (cachedDecompiler && rebuildCacheMeta) {
         rebuiltDecompilerByCached.set(cachedDecompiler, { ...rebuildCacheMeta, projection });
       }
-      return publish(projection, result.status?.completeness, functionStatus);
+      const publishedResult = publish(projection, result.status?.completeness, functionStatus);
+      if (cacheKey && decCache) {
+        if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
+        decCache.set(cacheKey, publishedResult);
+      }
+      return publishedResult;
     },
 
     async translationUnit(_snapshot, ids, options = {}) {
@@ -2259,18 +2324,22 @@ export function createAppAnalysisQueryAdapter(app) {
           } else {
             const liveEpoch = app?._livePropagationEpoch ?? 0;
             const symGen = app?.symbols?.gen ?? 0;
+            const projRev = app?.projectRevision ?? 0;
             const protoSig = prototypeSignatureKey(functionPrototype);
+            const queryOptsKey = decompilerQueryOptionsKey(options);
             const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
             if (
               cachedRebuild
               && cachedRebuild.epoch === liveEpoch
               && cachedRebuild.symGen === symGen
+              && cachedRebuild.projRev === projRev
               && cachedRebuild.protoSig === protoSig
               && cachedRebuild.objcSyntax === requestedObjcSyntax
+              && cachedRebuild.queryOptsKey === queryOptsKey
             ) {
               producer = cachedRebuild.projection;
             } else {
-              tuRebuildCacheMeta = { epoch: liveEpoch, symGen, protoSig, objcSyntax: requestedObjcSyntax };
+              tuRebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: requestedObjcSyntax, queryOptsKey };
             }
           }
         }
@@ -2291,12 +2360,13 @@ export function createAppAnalysisQueryAdapter(app) {
               let addrBig = null;
               try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
               const addrKey = addrBig != null ? addrBig.toString() : null;
+              const indexedSymName = builtIndex && !builtIndex.empty ? (builtIndex.symbolNameFor?.(addrBig) ?? null) : null;
               const isCxxCandidate = Boolean(builtIndex && !builtIndex.empty && addrKey != null && (
                 Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
                 Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
                 Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-                builtIndex.symbolNameFor?.(addrBig) != null ||
-                (typeof name === 'string' && name.startsWith('_Z'))
+                isCxxMangledSymbol(indexedSymName) ||
+                isCxxMangledSymbol(name)
               ));
               if (isCxxCandidate) {
                 try {
@@ -2318,6 +2388,8 @@ export function createAppAnalysisQueryAdapter(app) {
             cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
           );
           const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
+          const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
+          const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           producer = decompile(result.value.model, {
             ...imageOptions,
             ...archOptions,
@@ -2328,6 +2400,8 @@ export function createAppAnalysisQueryAdapter(app) {
             symbolFor,
             allowGeneralObjcWasm: true,
             ...(functionPrototype ? { functionPrototype } : {}),
+            ...(dwarfTypes ? { dwarfTypes } : {}),
+            ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(returnsValue ? { returnsValue } : {}),
             ...(projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
