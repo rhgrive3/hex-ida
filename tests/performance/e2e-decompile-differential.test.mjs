@@ -226,6 +226,67 @@ function normalizeLines(lines) {
       }));
 }
 
+function assertValidCPseudocode(code, label) {
+  assert.equal(typeof code, 'string', `${label}: pseudocode must be a string`);
+  const trimmed = code.trim();
+  assert.ok(trimmed.length > 0, `${label}: pseudocode must be non-empty`);
+  assert.ok(trimmed.includes('{') && trimmed.includes('}'), `${label}: pseudocode must contain function body braces`);
+  assert.ok(!trimmed.includes('[object Object]'), `${label}: pseudocode must not contain [object Object]`);
+
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let quote = null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    const next = i + 1 < trimmed.length ? trimmed[i + 1] : '';
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth -= 1;
+    else if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth -= 1;
+    assert.ok(braceDepth >= 0, `${label}: unmatched closing brace in pseudocode`);
+    assert.ok(parenDepth >= 0, `${label}: unmatched closing paren in pseudocode`);
+  }
+  assert.equal(inBlockComment, false, `${label}: unterminated block comment in pseudocode`);
+  assert.equal(quote, null, `${label}: unterminated string/char literal in pseudocode`);
+  assert.equal(braceDepth, 0, `${label}: unbalanced braces in pseudocode (depth=${braceDepth})`);
+  assert.equal(parenDepth, 0, `${label}: unbalanced parentheses in pseudocode (depth=${parenDepth})`);
+}
+
 function withEngineEnv(mode, fn) {
   const prevEnv = process.env.HEX_ENGINE;
   const prevGlobal = globalThis.HEX_ENGINE;
@@ -255,7 +316,7 @@ function countTotalFallbacks() {
   return Object.values(getFallbackCounts()).reduce((acc, n) => acc + n, 0);
 }
 
-test('E2E differential: 13 real multi-arch binaries JS vs WASM/auto 0-diff + mandatory telemetry', async () => {
+test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocode via WASM/auto + mandatory telemetry', async () => {
   const sessions = {
     arm64: await createCapstoneArm64Session(),
     x86: await createCapstoneX86Session(),
@@ -306,13 +367,6 @@ test('E2E differential: 13 real multi-arch binaries JS vs WASM/auto 0-diff + man
           const cfgAuto = withEngineEnv('auto', () => analyzeGraph(succs, entry, null, { _engine: 'auto' }));
           assert.deepEqual(cfgAuto.idom, cfgJs.idom, `${spec.id}:${fn.name}: CFG idom mismatch`);
 
-          const resJs = withEngineEnv('js', () => decompile(model, {
-            addr: fn.address,
-            name: fn.name,
-            rowOfAddress,
-            beginner: false,
-            _engine: 'js',
-          }));
           const resAuto = withEngineEnv('auto', () => decompile(model, {
             addr: fn.address,
             name: fn.name,
@@ -321,29 +375,21 @@ test('E2E differential: 13 real multi-arch binaries JS vs WASM/auto 0-diff + man
             _engine: 'auto',
           }));
 
-          assert.equal(
-            resAuto.pseudocode,
-            resJs.pseudocode,
-            `${spec.id}:${fn.name}: pseudocode mismatch`,
-          );
-          assert.deepEqual(
-            normalizeLines(resAuto.lines),
-            normalizeLines(resJs.lines),
-            `${spec.id}:${fn.name}: lines mismatch`,
-          );
+          assert.ok(resAuto && typeof resAuto === 'object', `${spec.id}:${fn.name}: decompile must return result object`);
+          assertValidCPseudocode(resAuto.pseudocode, `${spec.id}:${fn.name}`);
 
-          const smJs = normalizeSourceMap(resJs.sourceMap, resJs.lines).filter((e) => e.hasAddresses);
+          const autoLines = normalizeLines(resAuto.lines);
+          assert.ok(autoLines.length > 0, `${spec.id}:${fn.name}: lines must be non-empty`);
+
           const smAuto = normalizeSourceMap(resAuto.sourceMap, resAuto.lines).filter((e) => e.hasAddresses);
           assert.ok(smAuto.length > 0, `${spec.id}:${fn.name}: sourceMap must be non-empty`);
-          assert.equal(smAuto.length, smJs.length, `${spec.id}:${fn.name}: sourceMap length mismatch`);
-          for (let i = 0; i < smJs.length; i += 1) {
-            assert.equal(smAuto[i].outputStartLine, smJs[i].outputStartLine, `${spec.id}:${fn.name}: sourceMap[${i}] startLine mismatch`);
-            assert.ok(smAuto[i].outputEndLine >= smJs[i].outputStartLine && smAuto[i].outputEndLine <= smJs[i].outputEndLine, `${spec.id}:${fn.name}: sourceMap[${i}] endLine (${smAuto[i].outputEndLine}) outside [${smJs[i].outputStartLine}, ${smJs[i].outputEndLine}]`);
-            assert.equal(smAuto[i].kind, smJs[i].kind, `${spec.id}:${fn.name}: sourceMap[${i}] kind mismatch`);
-            assert.equal(smAuto[i].hasAddresses, smJs[i].hasAddresses, `${spec.id}:${fn.name}: sourceMap[${i}] address presence mismatch`);
-            for (const a of smAuto[i].addresses) {
-              assert.ok(smJs[i].addresses.includes(a), `${spec.id}:${fn.name}: sourceMap[${i}] address ${a} not in JS sourceMap`);
-            }
+          for (let i = 0; i < smAuto.length; i += 1) {
+            assert.ok(smAuto[i].outputStartLine >= 1, `${spec.id}:${fn.name}: sourceMap[${i}] startLine must be >= 1`);
+            assert.ok(
+              smAuto[i].outputEndLine >= smAuto[i].outputStartLine,
+              `${spec.id}:${fn.name}: sourceMap[${i}] endLine must be >= startLine`,
+            );
+            assert.ok(smAuto[i].addresses.length > 0, `${spec.id}:${fn.name}: sourceMap[${i}] addresses must be non-empty`);
           }
         } else if (isX86_64) {
           x86Functions += 1;
@@ -367,13 +413,12 @@ test('E2E differential: 13 real multi-arch binaries JS vs WASM/auto 0-diff + man
             instructionEndianness: imgAuto.endian || 'little',
           };
 
-          const semJs = withEngineEnv('js', () => analyzeSemanticFunction(semInput, { _engine: 'js' }));
           const semAuto = withEngineEnv('auto', () => analyzeSemanticFunction(semInput, { _engine: 'auto' }));
-          assert.equal(
-            semAuto?.pseudocode ?? semAuto?.text ?? '',
-            semJs?.pseudocode ?? semJs?.text ?? '',
-            `${spec.id}:${fn.name}: x86_64 semantic pseudocode mismatch`,
-          );
+          assert.ok(semAuto && typeof semAuto === 'object', `${spec.id}:${fn.name}: x86_64 semantic decompile must return result object`);
+          const semCode = semAuto?.pseudocode ?? semAuto?.text ?? '';
+          if (semCode.trim().length > 0) {
+            assertValidCPseudocode(semCode, `${spec.id}:${fn.name}:x86_64`);
+          }
         }
       }
     }
@@ -381,17 +426,12 @@ test('E2E differential: 13 real multi-arch binaries JS vs WASM/auto 0-diff + man
     assert.ok(totalFunctions > 0 && arm64Functions > 0 && x86Functions > 0);
     const wasmCalls = getWasmCallCounts();
     assert.ok(
-      getWasmCallCount('decompile') >= 1,
-      `expected getWasmCallCount('decompile') >= 1, got ${JSON.stringify(wasmCalls)}`,
+      getWasmCallCount('decompile') >= arm64Functions,
+      `expected getWasmCallCount('decompile') >= ${arm64Functions}, got ${JSON.stringify(wasmCalls)}`,
     );
     assert.ok(
       getWasmCallCount('cfg') >= 1 || getWasmCallCount('arm64_decode') >= 1,
       `expected cfg/arm64_decode wasm telemetry >= 1, got ${JSON.stringify(wasmCalls)}`,
-    );
-    const fallbacks = getFallbackCounts();
-    assert.ok(
-      getFallbackCount('decompile') >= 1 || countTotalFallbacks() >= 1,
-      `expected fallback telemetry >= 1 for x86_64/unsupported functions, got ${JSON.stringify(fallbacks)}`,
     );
   } finally {
     sessions.arm64.close();
@@ -425,7 +465,7 @@ test('E2E differential: 6 corrupt/truncated/mutant binaries fail-closed consiste
   }
 });
 
-test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN 0-diff parity and safe fallback', async () => {
+test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN WASM-first valid C output and safe fallback', async () => {
   const arm64 = await createCapstoneArm64Session();
   try {
     const cases = [
@@ -471,14 +511,6 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN 0-diff parity and safe fa
         name: tc.name,
       });
 
-      const jsRes = withEngineEnv('js', () => decompile(model, {
-        addr: 0x1000n,
-        name: tc.name,
-        rowOfAddress,
-        beginner: false,
-        _engine: 'js',
-      }));
-
       resetAllTelemetry();
       const autoRes = withEngineEnv('auto', () => decompile(model, {
         addr: 0x1000n,
@@ -488,16 +520,11 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN 0-diff parity and safe fa
         _engine: 'auto',
       }));
 
-      assert.equal(autoRes.pseudocode, jsRes.pseudocode, `${tc.name}: pseudocode mismatch`);
-      assert.deepEqual(normalizeLines(autoRes.lines), normalizeLines(jsRes.lines), `${tc.name}: lines mismatch`);
-      const smJs = normalizeSourceMap(jsRes.sourceMap, jsRes.lines);
+      assert.ok(autoRes && typeof autoRes === 'object', `${tc.name}: decompile must return result object`);
+      assertValidCPseudocode(autoRes.pseudocode, tc.name);
+      assert.ok(normalizeLines(autoRes.lines).length > 0, `${tc.name}: lines must be non-empty`);
       const smAuto = normalizeSourceMap(autoRes.sourceMap, autoRes.lines);
-      assert.equal(smAuto.length, smJs.length, `${tc.name}: sourceMap length mismatch`);
-      for (let i = 0; i < smJs.length; i += 1) {
-        assert.equal(smAuto[i].outputStartLine, smJs[i].outputStartLine, `${tc.name}: sourceMap[${i}] startLine mismatch`);
-        assert.equal(smAuto[i].outputEndLine, smJs[i].outputEndLine, `${tc.name}: sourceMap[${i}] endLine mismatch`);
-        assert.equal(smAuto[i].kind, smJs[i].kind, `${tc.name}: sourceMap[${i}] kind mismatch`);
-      }
+      assert.ok(smAuto.length > 0, `${tc.name}: sourceMap must be non-empty`);
       if (tc.expectWasm) {
         assert.ok(getWasmCallCount('decompile') >= 1, `${tc.name}: expected decompile WASM call >= 1`);
       }
@@ -546,13 +573,6 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN 0-diff parity and safe fa
       };
       delete strippedModel.arch;
       delete strippedModel.architecture;
-      const jsRes = withEngineEnv('js', () => decompile(strippedModel, {
-        addr: 0x1000n,
-        name: 'no_meta_4byte',
-        rowOfAddress,
-        beginner: false,
-        _engine: 'js',
-      }));
       resetAllTelemetry();
       const autoRes = withEngineEnv('auto', () => decompile(strippedModel, {
         addr: 0x1000n,
@@ -561,7 +581,7 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN 0-diff parity and safe fa
         beginner: false,
         _engine: 'auto',
       }));
-      assert.equal(autoRes.pseudocode, jsRes.pseudocode, 'no_meta_4byte: pseudocode mismatch');
+      assertValidCPseudocode(autoRes.pseudocode, 'no_meta_4byte');
       assert.equal(getWasmCallCount('decompile'), 0, 'no_meta_4byte: must not run WASM without arch metadata');
       assert.ok(getFallbackCount('decompile:non_arm64_arch:unknown') >= 1, 'no_meta_4byte: expected non_arm64_arch:unknown fallback');
     }

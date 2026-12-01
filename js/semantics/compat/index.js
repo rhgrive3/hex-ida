@@ -24,6 +24,7 @@ import {
   SEMANTIC_IR_DEFAULT_BUDGET,
   createSemanticIrFunction,
   lowerMachineEffectBundleToSemanticIr,
+  lowerMachineEffectBundleToSemanticIrFragment,
 } from '../ir/index.js';
 import {
   SEMANTIC_SSA_BUILD_VERSION,
@@ -949,7 +950,7 @@ export function buildSemanticV2CompatibilityPipeline(input, options = {}) {
         autoTargets.push({ target: target.target, blockId: targetBlock.id, ...(target.role == null ? {} : { role: target.role }) });
       }
 
-      const loweredFragment = lowerMachineEffectBundleToSemanticIr(bundle, {
+      const loweredFragment = lowerMachineEffectBundleToSemanticIrFragment(bundle, {
         functionId,
         blockId: block.id,
         entryBlockId: block.id,

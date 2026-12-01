@@ -4343,6 +4343,17 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   const syncedTypePairs = [];
   const explicitlyBoundVars = new Set();
   const renamedVars = new Set();
+  const paramSlotAliases = {
+    a1: ['x0', 'rdi', 'rcx'],
+    a2: ['x1', 'rsi', 'rdx'],
+    a3: ['x2', 'rdx', 'r8'],
+    a4: ['x3', 'rcx', 'r9'],
+    swift_self: ['x20'],
+    swift_error: ['x21'],
+    swift_async: ['x22'],
+  };
+  const receiverRenameSlots = ['a1', ...paramSlotAliases.a1];
+  const receiverBindSlots = ['a1', 'this', ...paramSlotAliases.a1];
 
   if (notes) {
     if (notes.names != null && !(notes.names instanceof Map)) needsFallback = true;
@@ -4479,15 +4490,6 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
         }
       }
       if (structNames.size > 0 && syncedTypePairs.length > 0) {
-        const aliasMap = {
-          a1: ['x0', 'rdi', 'rcx'],
-          a2: ['x1', 'rsi', 'rdx'],
-          a3: ['x2', 'rdx', 'r8'],
-          a4: ['x3', 'rcx', 'r9'],
-          swift_self: ['x20'],
-          swift_error: ['x21'],
-          swift_async: ['x22'],
-        };
         const bindIfStruct = (varName, typeStr) => {
           const clean = String(typeStr || '')
             .replace(/\b(?:const|volatile|restrict|struct|class|union)\b/g, '')
@@ -4503,7 +4505,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
           bindIfStruct(slot, typeStr);
         }
         for (const [slot, typeStr] of syncedTypePairs) {
-          const aliases = aliasMap[slot];
+          const aliases = paramSlotAliases[slot];
           if (!aliases) continue;
           for (const alias of aliases) {
             if (!explicitlyBoundVars.has(alias)) {
@@ -4527,8 +4529,11 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   }
 
   if (cxx && cxxClass) {
-    if (renamedVars.has('a1') || renamedVars.has('x0') || renamedVars.has('rdi') || renamedVars.has('rcx')) {
-      needsFallback = true;
+    for (const slotName of receiverRenameSlots) {
+      if (renamedVars.has(slotName)) {
+        needsFallback = true;
+        break;
+      }
     }
     const members = hasNonEmptyArrayMembers ? cxx.members : (hasNonEmptyArrayFields ? cxx.fields : null);
     if (members) {
@@ -4558,7 +4563,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
           if (!fb || !tb || ex.hex_engine_user_ctx_add_struct_field(sb.ptr, sb.len, off >>> 0, fb.ptr, fb.len, tb.ptr, tb.len, 8) !== HEX_OK) ok = false;
           anySet = true;
         }
-        for (const recvName of ['a1', 'this', 'x0', 'rdi', 'rcx']) {
+        for (const recvName of receiverBindSlots) {
           if (explicitlyBoundVars.has(recvName)) continue;
           const rb = writeUtf8ToScratch(ex, recvName);
           if (!rb || ex.hex_engine_user_ctx_bind_var_struct(rb.ptr, rb.len, sb.ptr, sb.len) !== HEX_OK) ok = false;

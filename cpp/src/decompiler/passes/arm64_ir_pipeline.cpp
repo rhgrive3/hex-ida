@@ -2879,7 +2879,7 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
       ctx.used_types |= kTypeU8;
       if (is_signed) {
         if (w32) { ctx.used_types |= kTypeU32 | kTypeI32; w.puts("(uint32)(int32_t)"); }
-        else { ctx.used_types |= kTypeI64; w.puts("(int64_t)"); }
+        else { ctx.used_types |= kTypeU64 | kTypeI64; w.puts("(uint64)(int64_t)"); }
       }
       if (log2b == 0u) {
         if (is_signed) { ctx.used_types |= kTypeI8; w.puts("*(const int8_t*)("); }
@@ -2929,7 +2929,7 @@ static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins
     else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
     emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
     w.puts(" / ");
-    w.put_i64_dec(sb);
+    emit_typed_operand(ctx, w, ins.src1, ins.width, true, dg);
     w.putc(')');
     return;
   }

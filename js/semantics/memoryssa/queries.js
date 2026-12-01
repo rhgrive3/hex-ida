@@ -23,6 +23,7 @@ import {
   canonicalIdentityDigest,
   canonicalMemorySsaDigest,
   canonicalStoreValueProofDigest,
+  isDeeplyFrozenPlainData,
 } from './proof.js';
 import { snapshotIdIdentity } from './contract.js';
 import { isCanonicalSemanticIrProducerArtifact } from '../ir/index.js';
@@ -414,9 +415,15 @@ function compareText(left, right) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function isCacheableImmutableIr(ir) {
+  if (!forwardingObject(ir)) return false;
+  if (isCanonicalSemanticIrProducerArtifact(ir) && Object.isFrozen(ir)) return true;
+  return isDeeplyFrozenPlainData(ir);
+}
+
 const frozenIrIndexCache = new WeakMap();
 function frozenIrIndex(ir) {
-  if (!forwardingObject(ir) || !isCanonicalSemanticIrProducerArtifact(ir) || !Object.isFrozen(ir)) return null;
+  if (!isCacheableImmutableIr(ir)) return null;
   const existing = frozenIrIndexCache.get(ir);
   if (existing !== undefined) return existing;
   const nodes = ir.nodes;
@@ -449,12 +456,15 @@ function frozenIrIndex(ir) {
 function forwardingCanonicalSourceNode(metadata, options) {
   const sourceId = metadata?.sourceEntityId ?? metadata?.nodeId ?? null;
   const ir = options?.ir;
-  const nodes = ir?.nodes;
-  if (sourceId == null || !Array.isArray(nodes)) return null;
+  if (sourceId == null || !forwardingObject(ir)) return null;
   const idx = frozenIrIndex(ir);
-  const node = idx
-    ? idx.nodesById.get(String(sourceId))
-    : nodes.find((candidate) => String(candidate?.id ?? '') === String(sourceId));
+  if (idx) {
+    const node = idx.nodesById.get(String(sourceId));
+    return node && (node.kind === 'load' || node.kind === 'store') ? node : null;
+  }
+  const nodes = ir.nodes;
+  if (!Array.isArray(nodes)) return null;
+  const node = nodes.find((candidate) => String(candidate?.id ?? '') === String(sourceId));
   return node && (node.kind === 'load' || node.kind === 'store') ? node : null;
 }
 
@@ -1312,7 +1322,7 @@ function forwardingStatusFromArtifactFull(memorySsa, options) {
         || String(options.ir.functionId ?? '') !== String(artifact.functionId)
         || String(options.ir.contractVersion ?? '') !== String(identity.semanticIrContractVersion)
         || (!canonicalMemorySsaProducerMatchesSemanticIr(artifact, options.ir)
-          && stableDigest(options.ir) !== String(identity.semanticIrDigest))) {
+          && forwardingIrDigest(options.ir) !== String(identity.semanticIrDigest))) {
       throw new ForwardingStop('stale', 'memoryssa-canonical-ir-identity-mismatch');
     }
   }
@@ -1346,7 +1356,7 @@ function forwardingStatusFromArtifact(memorySsa, options) {
     && isCanonicalMemorySsaProducerArtifact(memorySsa)
     && Object.isFrozen(memorySsa);
   const ir = options.ir;
-  const irCacheable = ir == null || (forwardingObject(ir) && isCanonicalSemanticIrProducerArtifact(ir) && Object.isFrozen(ir));
+  const irCacheable = ir == null || isCacheableImmutableIr(ir);
   const gateKey = canonicalArtifact && irCacheable && !options.skipValidation
     && options.accessMetadata == null
     && options.consumerId === CANONICAL_MEMORY_FORWARDING_CONSUMER
@@ -1625,7 +1635,7 @@ function forwardingCheckRangeWidth(range, widthBits, code) {
 const frozenIrDigestCache = new WeakMap();
 function forwardingIrDigest(ir) {
   if (ir == null) return null;
-  if (isCanonicalSemanticIrProducerArtifact(ir)) {
+  if (isCacheableImmutableIr(ir)) {
     let digest = frozenIrDigestCache.get(ir);
     if (digest !== undefined) return digest;
     digest = stableDigest(ir);

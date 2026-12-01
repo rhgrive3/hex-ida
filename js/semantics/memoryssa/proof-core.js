@@ -73,7 +73,7 @@ function cachedSubRecordDigest(value) {
   return stableDigest(value);
 }
 
-function isDeeplyFrozenPlainData(value, active = null) {
+export function isDeeplyFrozenPlainData(value, active = null) {
   if (value == null || typeof value !== 'object') return true;
   if (deeplyFrozenObjects.has(value)) return true;
   if (active !== null && active.has(value)) return false;
