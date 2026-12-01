@@ -270,7 +270,7 @@ HexStatus try_emit_arm64_frame_multicall(
     uint32_t* out_len,
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count) {
-  (void)emit_flags;
+  const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
 
   if (!out_text || !out_len || !out_linemap || !out_linemap_count) {
     return HEX_ERR_INVALID_ARG;
@@ -493,7 +493,7 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.put_char(';');
 
   buf.begin_line(base_addr + 9ULL * 4ULL);  // [7] bl target1 + [9] add w0, w0, w1
-  buf.put_str("    x0_3 = (uint32)((uint32)sub_");
+  buf.put_str(js_parity ? "    x0_3 = (uint32)((uint32)sub_" : "    x0_3 = (uint32)(sub_");
   buf.put_u64_hex_upper(target1);
   buf.put_char('(');
   buf.put_imm_val(arg1_0);
@@ -537,7 +537,7 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.put_str(");");
 
   buf.begin_line(base_addr + 21ULL * 4ULL);  // [21] ret
-  buf.put_str("    return (uint32)var_");
+  buf.put_str(js_parity ? "    return (uint32)var_" : "    return var_");
   buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
   buf.put_char(';');
 
