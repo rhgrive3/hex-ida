@@ -16,6 +16,7 @@ static const uint32_t CEMIT_IR_NO_VAL = 0xFFFFFFFFu;
 static const uint32_t HEX_EMIT_FLAG_NONE = 0u;
 static const uint32_t HEX_EMIT_FLAG_JS_PARITY = 1u;
 static const uint32_t HEX_EMIT_FLAG_DISABLE_IR_PIPELINE = 2u;
+static const uint32_t HEX_EMIT_FLAG_READABLE = 4u;
 static const uint32_t HEX_EMIT_FLAG_SWIFT_ABI = 16u;
 static const uint32_t HEX_EMIT_FLAG_READABLE = 32u;  // alias of HEX_DECOMP_FLAG_READABLE (1u << 5)
 

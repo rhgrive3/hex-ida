@@ -443,9 +443,10 @@ HexStatus optimize_ir(
   uint32_t* def_inst = val_count > 0u ? scratch.alloc<uint32_t>(val_count) : nullptr;
   uint32_t* def_phi = val_count > 0u ? scratch.alloc<uint32_t>(val_count) : nullptr;
   uint8_t* live_val = val_count > 0u ? scratch.alloc<uint8_t>(val_count) : nullptr;
+  uint8_t* bitmask_use = val_count > 0u ? scratch.alloc<uint8_t>(val_count) : nullptr;
   uint8_t* live_inst = inst_count > 0u ? scratch.alloc<uint8_t>(inst_count) : nullptr;
   uint8_t* live_phi = phi_count > 0u ? scratch.alloc<uint8_t>(phi_count) : nullptr;
-  if ((val_count > 0u && (!is_const || !const_val || !rep || !def_inst || !def_phi || !live_val)) ||
+  if ((val_count > 0u && (!is_const || !const_val || !rep || !def_inst || !def_phi || !live_val || !bitmask_use)) ||
       (inst_count > 0u && !live_inst) ||
       (phi_count > 0u && !live_phi)) {
     return HEX_ERR_OOM;
@@ -477,8 +478,14 @@ HexStatus optimize_ir(
           }
           continue;
         }
-        if (dst != kNone && src != kNone && dst < val_count && src < val_count && dst != src) {
-          rep[dst] = src;
+        if (dst != kNone && src != kNone && dst < val_count && src < val_count) {
+          if (dst == src) {
+            rewrite_to_nop(fn, i);
+            ++iter_changes;
+            ++stats.dce_eliminations;
+          } else {
+            rep[dst] = src;
+          }
         }
       }
 
@@ -553,6 +560,17 @@ HexStatus optimize_ir(
           }
         }
       }
+
+      // Immediately eliminate dead copy temporaries whose uses were all rewritten to rep[dst].
+      for (uint32_t i = 0; i < inst_count; ++i) {
+        if (fn.insts[i].op != HEX_IR_OP_MOV || (fn.insts[i].flags & HEX_IR_FLAG_WIDTH32) != 0u) continue;
+        const uint32_t dst = fn.inst_ssa_dst[i];
+        if (dst != kNone && dst < val_count && rep[dst] != dst) {
+          rewrite_to_nop(fn, i);
+          ++iter_changes;
+          ++stats.dce_eliminations;
+        }
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -560,13 +578,32 @@ HexStatus optimize_ir(
     // -----------------------------------------------------------------------
     if (val_count > 0u) {
       mem_set(is_const, 0, val_count);
+      mem_set(bitmask_use, 0, val_count);
+      for (uint32_t v = 0; v < val_count; ++v) def_inst[v] = kNone;
       for (uint32_t i = 0; i < inst_count; ++i) {
-        if (fn.insts[i].op == HEX_IR_OP_CONST) {
-          const uint32_t dst = fn.inst_ssa_dst[i];
-          if (dst != kNone && dst < val_count) {
+        const IrInst& ins = fn.insts[i];
+        if (ins.op == HEX_IR_OP_NOP) continue;
+        const uint32_t dst = fn.inst_ssa_dst[i];
+        if (dst != kNone && dst < val_count) {
+          def_inst[dst] = i;
+          if (ins.op == HEX_IR_OP_CONST) {
             is_const[dst] = 1u;
-            const_val[dst] = fn.insts[i].imm64_or_sym;
+            const_val[dst] = ins.imm64_or_sym;
           }
+        }
+        // Track values consumed in bitmask/bitfield/shift contexts so shl(x, 1) -> mul(x, 2) stays safe.
+        if (ins.op == HEX_IR_OP_BIN) {
+          const uint16_t sub = static_cast<uint16_t>(ins.flags & 0x0fu);
+          if (sub == HEX_IR_BIN_AND || sub == HEX_IR_BIN_OR || sub == HEX_IR_BIN_XOR ||
+              sub == HEX_IR_BIN_SHL || sub == HEX_IR_BIN_LSR || sub == HEX_IR_BIN_ASR) {
+            const uint32_t u0 = fn.inst_ssa_arg0[i];
+            const uint32_t u1 = fn.inst_ssa_arg1[i];
+            if (u0 != kNone && u0 < val_count) bitmask_use[u0] = 1u;
+            if (u1 != kNone && u1 < val_count) bitmask_use[u1] = 1u;
+          }
+        } else if (ins.op == HEX_IR_OP_UN && (ins.flags & 0x0fu) == HEX_IR_UN_NOT) {
+          const uint32_t u0 = fn.inst_ssa_arg0[i];
+          if (u0 != kNone && u0 < val_count) bitmask_use[u0] = 1u;
         }
       }
 
@@ -585,6 +622,66 @@ HexStatus optimize_ir(
               const_val[dst] = folded;
               ++iter_changes;
               ++stats.const_folds;
+              continue;
+            }
+          }
+          // Fold redundant width-preserving cast chains & double unary identities.
+          if (a0 != kNone && a0 < val_count && def_inst[a0] != kNone) {
+            const uint32_t di = def_inst[a0];
+            const IrInst& def = fn.insts[di];
+            const uint16_t sub = static_cast<uint16_t>(ins.flags & 0x0fu);
+            const bool w32 = (ins.flags & HEX_IR_FLAG_WIDTH32) != 0u;
+            if (sub == HEX_IR_UN_ZEXT32) {
+              // zext32(zext32(x)) -> mov(zext32(x)); zext32(op_w32) -> mov(op_w32)
+              const bool already_zext32 =
+                  (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_ZEXT32) ||
+                  ((def.op == HEX_IR_OP_BIN || def.op == HEX_IR_OP_UN) &&
+                   (def.flags & HEX_IR_FLAG_WIDTH32) != 0u);
+              if (already_zext32) {
+                rewrite_to_mov(fn, i, a0);
+                ++iter_changes;
+                ++stats.algebraic_simplifications;
+                continue;
+              }
+              // zext32(sext32(x)) -> zext32(x)
+              if (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_SEXT32) {
+                const uint32_t inner_x = fn.inst_ssa_arg0[di];
+                if (inner_x != kNone && inner_x < val_count) {
+                  fn.inst_ssa_arg0[i] = inner_x;
+                  ++iter_changes;
+                  ++stats.algebraic_simplifications;
+                  continue;
+                }
+              }
+            } else if (sub == HEX_IR_UN_SEXT32) {
+              // sext32(sext32(x)) -> mov(sext32(x))
+              if (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_SEXT32) {
+                rewrite_to_mov(fn, i, a0);
+                ++iter_changes;
+                ++stats.algebraic_simplifications;
+                continue;
+              }
+              // sext32(zext32(x)) -> sext32(x)
+              if (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_ZEXT32) {
+                const uint32_t inner_x = fn.inst_ssa_arg0[di];
+                if (inner_x != kNone && inner_x < val_count) {
+                  fn.inst_ssa_arg0[i] = inner_x;
+                  ++iter_changes;
+                  ++stats.algebraic_simplifications;
+                  continue;
+                }
+              }
+            } else if ((sub == HEX_IR_UN_NEG || sub == HEX_IR_UN_NOT) &&
+                       def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == sub &&
+                       (((def.flags & HEX_IR_FLAG_WIDTH32) != 0u) == w32)) {
+              const uint32_t inner_x = fn.inst_ssa_arg0[di];
+              if (inner_x != kNone && inner_x < val_count) {
+                if (w32) rewrite_to_zext32(fn, i, inner_x);
+                else rewrite_to_mov(fn, i, inner_x);
+                ++iter_changes;
+                ++stats.algebraic_simplifications;
+                continue;
+              }
             }
           }
         } else if (ins.op == HEX_IR_OP_BIN) {
@@ -682,6 +779,87 @@ HexStatus optimize_ir(
             }
             ++iter_changes;
             ++stats.algebraic_simplifications;
+          } else if (sub == HEX_IR_BIN_SHL && rhs_c && a0 != kNone && !bitmask_use[dst]) {
+            // Fold shift-by-1 multiply idiom: shl(x, 1) -> mul(x, 2) outside bitmask/bitfield contexts.
+            const uint32_t sh_mask = w32 ? 31u : 63u;
+            if ((static_cast<uint32_t>(rv) & sh_mask) == 1u) {
+              IrInst& mut_ins = fn.insts[i];
+              mut_ins.flags = static_cast<uint16_t>((mut_ins.flags & static_cast<uint16_t>(~0x0fu)) | HEX_IR_BIN_MUL);
+              mut_ins.arg1 = kNone;
+              fn.inst_ssa_arg1[i] = kNone;
+              mut_ins.imm64_or_sym = 2ULL;
+              ++iter_changes;
+              ++stats.algebraic_simplifications;
+            }
+          } else if (rhs_c && !lhs_c && a0 != kNone && a0 < val_count && def_inst[a0] != kNone) {
+            // Associative constant folding: (x op c1) op c2 -> x op (c1 op' c2)
+            const uint32_t di = def_inst[a0];
+            const IrInst& def = fn.insts[di];
+            if (def.op == HEX_IR_OP_BIN && (((def.flags & HEX_IR_FLAG_WIDTH32) != 0u) == w32)) {
+              const uint16_t dsub = static_cast<uint16_t>(def.flags & 0x0fu);
+              const uint32_t da0 = fn.inst_ssa_arg0[di];
+              const uint32_t da1 = fn.inst_ssa_arg1[di];
+              const bool d_rhs_c = (da1 != kNone && da1 < val_count && is_const[da1]) || (da1 == kNone);
+              if (d_rhs_c && da0 != kNone && da0 < val_count) {
+                const uint64_t drv = (da1 != kNone && da1 < val_count && is_const[da1])
+                                         ? mask_width(const_val[da1], w32)
+                                         : mask_width(def.imm64_or_sym, w32);
+                bool can_assoc = false;
+                uint64_t new_imm = 0ULL;
+                if (dsub == sub && (sub == HEX_IR_BIN_ADD || sub == HEX_IR_BIN_SUB)) {
+                  new_imm = mask_width(drv + rv, w32);
+                  can_assoc = true;
+                } else if (dsub == HEX_IR_BIN_ADD && sub == HEX_IR_BIN_SUB && drv == rv) {
+                  if (w32) rewrite_to_zext32(fn, i, da0);
+                  else rewrite_to_mov(fn, i, da0);
+                  ++iter_changes;
+                  ++stats.algebraic_simplifications;
+                  continue;
+                } else if (dsub == HEX_IR_BIN_SUB && sub == HEX_IR_BIN_ADD && drv == rv) {
+                  if (w32) rewrite_to_zext32(fn, i, da0);
+                  else rewrite_to_mov(fn, i, da0);
+                  ++iter_changes;
+                  ++stats.algebraic_simplifications;
+                  continue;
+                } else if (dsub == sub && sub == HEX_IR_BIN_MUL) {
+                  uint64_t prod = 0ULL;
+                  if (fold_bin(ins.flags, drv, rv, &prod)) {
+                    new_imm = prod;
+                    can_assoc = true;
+                  }
+                } else if (dsub == sub && (sub == HEX_IR_BIN_AND || sub == HEX_IR_BIN_OR || sub == HEX_IR_BIN_XOR)) {
+                  uint64_t comb = 0ULL;
+                  if (fold_bin(ins.flags, drv, rv, &comb)) {
+                    new_imm = comb;
+                    can_assoc = true;
+                  }
+                } else if (dsub == sub && (sub == HEX_IR_BIN_SHL || sub == HEX_IR_BIN_LSR)) {
+                  const uint32_t width_bits = w32 ? 32u : 64u;
+                  const uint32_t sh_mask = width_bits - 1u;
+                  const uint32_t s1 = static_cast<uint32_t>(drv) & sh_mask;
+                  const uint32_t s2 = static_cast<uint32_t>(rv) & sh_mask;
+                  if (s1 + s2 >= width_bits) {
+                    rewrite_to_const(fn, i, 0ULL);
+                    is_const[dst] = 1u;
+                    const_val[dst] = 0ULL;
+                    ++iter_changes;
+                    ++stats.const_folds;
+                    continue;
+                  }
+                  new_imm = static_cast<uint64_t>(s1 + s2);
+                  can_assoc = true;
+                }
+                if (can_assoc) {
+                  IrInst& mut_ins = fn.insts[i];
+                  fn.inst_ssa_arg0[i] = da0;
+                  mut_ins.arg1 = kNone;
+                  fn.inst_ssa_arg1[i] = kNone;
+                  mut_ins.imm64_or_sym = new_imm;
+                  ++iter_changes;
+                  ++stats.const_folds;
+                }
+              }
+            }
           }
         }
       }
