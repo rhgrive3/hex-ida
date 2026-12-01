@@ -153,6 +153,7 @@ function buildLegacyCTarget(target, tmpDir) {
   const clangArgs = [
     '--target=wasm32',
     '-O3',
+    '-ffreestanding',
     '-nostdlib',
     '-fno-builtin',
     ...(target.simd ? ['-msimd128'] : []),
@@ -476,6 +477,7 @@ function buildHexEngineUnified(tmpDir) {
       '--target=wasm32',
       '-std=c++20',
       '-Oz',
+      '-ffreestanding',
       '-nostdlib',
       '-fno-exceptions',
       '-fno-rtti',
@@ -501,6 +503,7 @@ function buildHexEngineUnified(tmpDir) {
     '--target=wasm32',
     '-std=c++20',
     '-O3',
+    '-ffreestanding',
     '-nostdlib',
     '-fno-exceptions',
     '-fno-rtti',
