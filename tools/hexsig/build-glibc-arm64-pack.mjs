@@ -397,10 +397,24 @@ function shardEntries(entries) {
   return shards;
 }
 
+function parseExtraArchives(argv) {
+  const extra = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--extra-archive' && argv[i + 1]) {
+      const p = argv[++i];
+      const base = path.basename(p);
+      const lib = base.startsWith('libm') ? 'libm' : base.startsWith('libpthread') ? 'libpthread' : 'libc';
+      extra.push({ path: p, lib });
+    }
+  }
+  return extra;
+}
+
 async function main() {
   await ensureHexSigWasmReady();
+  const archives = [...ARCHIVES, ...parseExtraArchives(process.argv.slice(2))];
   const rawFuncs = [];
-  for (const ar of ARCHIVES) {
+  for (const ar of archives) {
     const fns = extractFunctionsFromArchive(ar.path, ar.lib);
     console.log(`[build-glibc-arm64] ${ar.path}: extracted ${fns.length} global/weak functions`);
     rawFuncs.push(...fns);
@@ -442,7 +456,7 @@ async function main() {
       platforms: ['linux'],
       vendor: 'GNU',
       libKind: 'libc',
-      libName: i === 0 ? 'glibc-arm64 (Debian 12 libc/libm)' : `glibc-arm64 part ${i + 1}`,
+      libName: i === 0 ? 'glibc-arm64 (Debian 12 2.36 + Ubuntu 24.04 2.39 libc/libm)' : `glibc-arm64 part ${i + 1}`,
       libId: i,
       entryCount: shardEntriesList.length,
       rawBytes: rawBlob.length,

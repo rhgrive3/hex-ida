@@ -291,14 +291,33 @@ function parseElfObject(buf) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  const extraArchives = [];
+  for (let i = 2; i < process.argv.length; i++) {
+    if (process.argv[i] === '--extra-archive' && process.argv[i + 1]) {
+      extraArchives.push(process.argv[++i]);
+    }
+  }
+  const archivePaths = [...ARCHIVE_PATHS, ...extraArchives];
   const byName = new Map();
-  for (const arPath of ARCHIVE_PATHS) {
+  const allVariants = [];
+  for (const arPath of archivePaths) {
     if (!fs.existsSync(arPath)) continue;
     const members = parseArMembers(fs.readFileSync(arPath));
     for (const m of members) {
       for (const fn of parseElfObject(m.data)) {
-        if (!byName.has(fn.name) || fn.effectiveInsns > byName.get(fn.name).effectiveInsns) {
-          byName.set(fn.name, fn);
+        allVariants.push(fn);
+        if (!byName.has(fn.name)) {
+          byName.set(fn.name, { ...fn, aliases: [...fn.aliases], callees: [...fn.callees] });
+        } else {
+          const prev = byName.get(fn.name);
+          const mergedAliases = [...new Set([...prev.aliases, ...fn.aliases])];
+          const mergedCallees = [...new Set([...prev.callees, ...fn.callees])];
+          if (fn.effectiveInsns > prev.effectiveInsns) {
+            byName.set(fn.name, { ...fn, aliases: mergedAliases, callees: mergedCallees });
+          } else {
+            prev.aliases = mergedAliases;
+            prev.callees = mergedCallees;
+          }
         }
       }
     }
@@ -313,9 +332,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     fn.callees = [...new Set(fn.callees.map((c) => aliasToPrimary.get(c) || c))].filter((c) => c !== fn.name);
   }
 
-  // 1. Unique .rodata string -> function name
+  // 1. Unique .rodata string -> function name (across all glibc versions)
   const strOwners = new Map();
-  for (const fn of byName.values()) {
+  for (const fn of allVariants) {
     for (const st of fn.strings) {
       if (!strOwners.has(st)) strOwners.set(st, new Set());
       strOwners.get(st).add(fn.name);
@@ -326,18 +345,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     if (owners.size === 1) uniqueStrings[st] = [...owners][0];
   }
 
-  // 2. Unique single-syscall -> function name
+  // 2. Unique single-syscall -> function name (across all glibc versions)
   const sysOwners = new Map();
-  for (const fn of byName.values()) {
+  for (const fn of allVariants) {
     if (fn.syscalls.length === 1) {
       const nr = fn.syscalls[0];
-      if (!sysOwners.has(nr)) sysOwners.set(nr, []);
-      sysOwners.get(nr).push({ name: fn.name, n: fn.effectiveInsns });
+      if (!sysOwners.has(nr)) sysOwners.set(nr, new Map());
+      const m = sysOwners.get(nr);
+      if (!m.has(fn.name) || fn.effectiveInsns > m.get(fn.name)) m.set(fn.name, fn.effectiveInsns);
     }
   }
   const uniqueSyscalls = {};
-  for (const [nr, list] of sysOwners) {
-    if (list.length === 1) uniqueSyscalls[nr] = list[0];
+  for (const [nr, m] of sysOwners) {
+    if (m.size === 1) {
+      const [[name, n]] = [...m.entries()];
+      uniqueSyscalls[nr] = { name, n };
+    }
   }
 
   // 3. Compact function records for callgraph + opcode-class propagation
@@ -353,36 +376,36 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     };
   }
 
-  // 2b. Unique 20-insn opcode-class sequence anchors (register & stack-frame agnostic)
+  // 2b. Unique 20-insn opcode-class sequence anchors (across all glibc versions)
   const seq20Owners = new Map();
-  for (const fn of byName.values()) {
+  for (const fn of allVariants) {
     if (fn.seq20 && fn.seq20.length === 20) {
-      if (!seq20Owners.has(fn.seq20)) seq20Owners.set(fn.seq20, []);
-      seq20Owners.get(fn.seq20).push(fn.name);
+      if (!seq20Owners.has(fn.seq20)) seq20Owners.set(fn.seq20, new Set());
+      seq20Owners.get(fn.seq20).add(fn.name);
     }
   }
   const uniqueSeq20 = {};
-  for (const [seq, list] of seq20Owners) {
-    if (list.length === 1) uniqueSeq20[seq] = list[0];
+  for (const [seq, owners] of seq20Owners) {
+    if (owners.size === 1) uniqueSeq20[seq] = [...owners][0];
   }
 
-  // 2c. Unique 12-insn opcode-class sequence + exact-size-bucket anchors for medium funcs
+  // 2c. Unique 12-insn opcode-class sequence + exact-size-bucket anchors (across all glibc versions)
   const seq12Owners = new Map();
-  for (const fn of byName.values()) {
+  for (const fn of allVariants) {
     if (fn.seq12 && fn.seq12.length === 12 && fn.effectiveInsns >= 12 && fn.effectiveInsns <= 40) {
       const key = `${fn.seq12}:${Math.round(fn.effectiveInsns / 2)}`;
-      if (!seq12Owners.has(key)) seq12Owners.set(key, []);
-      seq12Owners.get(key).push(fn.name);
+      if (!seq12Owners.has(key)) seq12Owners.set(key, new Set());
+      seq12Owners.get(key).add(fn.name);
     }
   }
   const uniqueSeq12 = {};
-  for (const [k, list] of seq12Owners) {
-    if (list.length === 1) uniqueSeq12[k] = list[0];
+  for (const [k, owners] of seq12Owners) {
+    if (owners.size === 1) uniqueSeq12[k] = [...owners][0];
   }
 
   const db = {
     version: 2,
-    source: 'debian-12-glibc-2.36-arm64',
+    source: extraArchives.length ? 'debian-12-glibc-2.36+ubuntu-24.04-glibc-2.39-arm64' : 'debian-12-glibc-2.36-arm64',
     uniqueStrings,
     uniqueSyscalls,
     uniqueSeq20,
