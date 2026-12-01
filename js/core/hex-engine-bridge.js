@@ -3311,8 +3311,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     const findSig = (arr) => findOuterFunctionSigInfo(arr)?.sigIdx ?? -1;
     const rawSigLine = findSig(rawLinesArr);
     const finalSigLine = findSig(finalLinesArr);
-    const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : Math.max(0, finalLinesArr.length - rawLinesArr.length);
-    const bodyAdded = Math.max(0, (finalLinesArr.length - Math.max(0, finalSigLine)) - (rawLinesArr.length - Math.max(0, rawSigLine)));
+    const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? (finalSigLine - rawSigLine) : (finalLinesArr.length - rawLinesArr.length);
+    const bodyAdded = (rawSigLine >= 0 && finalSigLine >= 0)
+      ? ((finalLinesArr.length - finalSigLine) - (rawLinesArr.length - rawSigLine))
+      : 0;
     return { text: earlyOut, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, outerSigLine: finalSigLine, hasUnprovenCallArgs: false };
   }
 
@@ -4531,8 +4533,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
     const findSig = (arr) => findOuterFunctionSigInfo(arr)?.sigIdx ?? -1;
     const rawSigLine = findSig(rawLinesArr);
     const finalSigLine = findSig(finalLinesArr);
-    const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : Math.max(0, finalLinesArr.length - rawLinesArr.length);
-    const bodyAdded = Math.max(0, (finalLinesArr.length - Math.max(0, finalSigLine)) - (rawLinesArr.length - Math.max(0, rawSigLine)));
+    const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? (finalSigLine - rawSigLine) : (finalLinesArr.length - rawLinesArr.length);
+    const bodyAdded = (rawSigLine >= 0 && finalSigLine >= 0)
+      ? ((finalLinesArr.length - finalSigLine) - (rawLinesArr.length - rawSigLine))
+      : 0;
     return { text: earlyOut, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, outerSigLine: finalSigLine, hasUnprovenCallArgs };
   }
 
@@ -4718,8 +4722,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
   const finalSigInfo = findOuterFunctionSigInfo(finalLinesArr, functionPrototype?.name || rawName);
   const rawSigLine = rawSigInfo ? rawSigInfo.sigIdx : -1;
   const finalSigLine = finalSigInfo ? finalSigInfo.sigIdx : -1;
-  const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? Math.max(0, finalSigLine - rawSigLine) : hdrLines.length;
-  const bodyAdded = Math.max(0, (finalLinesArr.length - Math.max(0, finalSigLine)) - (rawLinesArr.length - Math.max(0, rawSigLine)));
+  const exactAdded = (rawSigLine >= 0 && finalSigLine >= 0) ? (finalSigLine - rawSigLine) : hdrLines.length;
+  const bodyAdded = (rawSigLine >= 0 && finalSigLine >= 0)
+    ? ((finalLinesArr.length - finalSigLine) - (rawLinesArr.length - rawSigLine))
+    : 0;
   const rawBodyStartLine = rawSigInfo ? rawSigInfo.bodyStartIdx : -1;
   return { text: finalText, lines: finalLinesArr, addedLines: exactAdded, bodyAddedLines: bodyAdded, rawSigLine, rawBodyStartLine, outerSigLine: finalSigLine, hasUnprovenCallArgs };
 }
