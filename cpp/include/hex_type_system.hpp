@@ -417,6 +417,9 @@ uint8_t* hex_type_arena_bump_alloc(uint32_t slot_id, uint32_t bytes, uint32_t al
 HEX_WASM_EXPORT("hex_type_arena_reset_slot")
 HexStatus hex_type_arena_reset_slot(uint32_t slot_id);
 
+HEX_WASM_EXPORT("hex_type_arena_rewind_slot")
+void hex_type_arena_rewind_slot(uint32_t slot_id, uint32_t mark);
+
 HEX_WASM_EXPORT("hex_type_arena_reset_volatile")
 void hex_type_arena_reset_volatile(void);
 

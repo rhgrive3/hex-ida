@@ -198,8 +198,9 @@ const EDIT_SIG    = 1;
 const EF_CODE     = 1 << 0;
 const EF_REMOVED  = 1 << 1;
 const EF_CMT_X2W  = 1 << 2;
+const OPT_REEXECUTABLE = 1 << 0;
 
-export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globalTypes = null }, opts = null) {
+export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globalTypes = null, reexecutable = false }, opts = null) {
   const ex = getWasmExports(opts, 'hex_expr_tidy_function');
   if (!ex) return null;
   if (!Array.isArray(recs)) {
@@ -239,6 +240,9 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
     const [sigOff, sigLen] = packStr(sigRec?.code ?? '');
     const [retOff, retLen] = packStr(ret ?? 'void');
 
+    const litChunks = [];
+    let litTotalBytes = 0;
+    const litSpans = [];
     const recMeta = new Array(recCount);
     for (let i = 0; i < recCount; i++) {
       const r = recs[i];
@@ -252,7 +256,20 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
       if (r.blank) flags |= REC_BLANK;
       if (r.removed) flags |= REC_REMOVED;
       if (declSet.has(r)) flags |= REC_IS_DECL;
-      recMeta[i] = [cOff, cLen, mOff, mLen, Math.max(0, Math.min(r.indent ?? 0, 255)), flags];
+      let litStart = 0;
+      let litCount = 0;
+      if (Array.isArray(r.lits) && r.lits.length > 0) {
+        litStart = litSpans.length;
+        const cnt = Math.min(r.lits.length, 0xFFFF);
+        for (let li = 0; li < cnt; li++) {
+          const lb = textEncoder.encode(String(r.lits[li] ?? ''));
+          litSpans.push([litTotalBytes, lb.length]);
+          litChunks.push(lb);
+          litTotalBytes += lb.length;
+        }
+        litCount = cnt;
+      }
+      recMeta[i] = [cOff, cLen, mOff, mLen, Math.max(0, Math.min(r.indent ?? 0, 255)), flags, litStart, litCount];
     }
 
     const paramEntries = params ? [...params.entries()] : [];
@@ -272,8 +289,8 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
     }
 
     const outEditsCap = recCount + 2;
-    const fixedScratch = totalBytes + recCount * 16 + paramMeta.length * 16 +
-                         globalMeta.length * 16 + outEditsCap * 16 + 256;
+    const fixedScratch = totalBytes + litTotalBytes + litSpans.length * 8 + recCount * 24 +
+                         paramMeta.length * 16 + globalMeta.length * 16 + outEditsCap * 16 + 256;
     const outCodeCap = Math.min(
       Math.max(8192, 1500 * 1024 - fixedScratch),
       Math.max(totalBytes * 2 + 4096, 8192),
@@ -281,15 +298,18 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
 
     ex.hex_engine_scratch_reset();
     const textPtr = totalBytes > 0 ? (ex.hex_engine_scratch_alloc(totalBytes) >>> 0) : 0;
-    const recsPtr = ex.hex_engine_scratch_alloc(recCount * 16) >>> 0;
+    const litTextPtr = litTotalBytes > 0 ? (ex.hex_engine_scratch_alloc(litTotalBytes) >>> 0) : 0;
+    const litsPtr = litSpans.length > 0 ? (ex.hex_engine_scratch_alloc(litSpans.length * 8) >>> 0) : 0;
+    const recsPtr = ex.hex_engine_scratch_alloc(recCount * 24) >>> 0;
     const paramsPtr = paramMeta.length > 0 ? (ex.hex_engine_scratch_alloc(paramMeta.length * 16) >>> 0) : 0;
     const globalsPtr = globalMeta.length > 0 ? (ex.hex_engine_scratch_alloc(globalMeta.length * 16) >>> 0) : 0;
     const outCodePtr = ex.hex_engine_scratch_alloc(outCodeCap) >>> 0;
     const outEditsPtr = ex.hex_engine_scratch_alloc(outEditsCap * 16) >>> 0;
     const outCountPtr = ex.hex_engine_scratch_alloc(4) >>> 0;
-    const argsPtr = ex.hex_engine_scratch_alloc(68) >>> 0;
+    const argsPtr = ex.hex_engine_scratch_alloc(88) >>> 0;
 
-    if ((totalBytes > 0 && !textPtr) || !recsPtr ||
+    if ((totalBytes > 0 && !textPtr) || (litTotalBytes > 0 && !litTextPtr) ||
+        (litSpans.length > 0 && !litsPtr) || !recsPtr ||
         (paramMeta.length > 0 && !paramsPtr) || (globalMeta.length > 0 && !globalsPtr) ||
         !outCodePtr || !outEditsPtr || !outCountPtr || !argsPtr) {
       recordFallback('ida_expr_full:oom');
@@ -302,10 +322,25 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
       mem.set(chunks[i], wp);
       wp += chunks[i].length;
     }
+    if (litTotalBytes > 0) {
+      let lwp = litTextPtr;
+      for (let i = 0; i < litChunks.length; i++) {
+        mem.set(litChunks[i], lwp);
+        lwp += litChunks[i].length;
+      }
+    }
+    if (litSpans.length > 0) {
+      const ldv = new DataView(ex.memory.buffer, litsPtr, litSpans.length * 8);
+      for (let i = 0; i < litSpans.length; i++) {
+        const b = i * 8;
+        ldv.setUint32(b, litSpans[i][0] >>> 0, true);
+        ldv.setUint32(b + 4, litSpans[i][1] >>> 0, true);
+      }
+    }
 
-    const rdv = new DataView(ex.memory.buffer, recsPtr, recCount * 16);
+    const rdv = new DataView(ex.memory.buffer, recsPtr, recCount * 24);
     for (let i = 0; i < recCount; i++) {
-      const b = i * 16;
+      const b = i * 24;
       const m = recMeta[i];
       rdv.setUint32(b, m[0], true);
       rdv.setUint32(b + 4, m[1], true);
@@ -313,6 +348,9 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
       rdv.setUint16(b + 12, m[3], true);
       rdv.setUint8(b + 14, m[4]);
       rdv.setUint8(b + 15, m[5]);
+      rdv.setUint32(b + 16, m[6] >>> 0, true);
+      rdv.setUint16(b + 20, m[7] & 0xFFFF, true);
+      rdv.setUint16(b + 22, 0, true);
     }
 
     if (paramMeta.length > 0) {
@@ -339,7 +377,7 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
       }
     }
 
-    const adv = new DataView(ex.memory.buffer, argsPtr, 68);
+    const adv = new DataView(ex.memory.buffer, argsPtr, 88);
     adv.setUint32(0, textPtr, true);
     adv.setUint32(4, totalBytes >>> 0, true);
     adv.setUint32(8, sigOff >>> 0, true);
@@ -357,6 +395,11 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
     adv.setUint32(56, outEditsPtr, true);
     adv.setUint32(60, outEditsCap >>> 0, true);
     adv.setUint32(64, outCountPtr, true);
+    adv.setUint32(68, reexecutable ? OPT_REEXECUTABLE : 0, true);
+    adv.setUint32(72, litTextPtr, true);
+    adv.setUint32(76, litTotalBytes >>> 0, true);
+    adv.setUint32(80, litsPtr, true);
+    adv.setUint32(84, litSpans.length >>> 0, true);
 
     const rc = ex.hex_expr_tidy_function(argsPtr);
     if (rc < 0) {

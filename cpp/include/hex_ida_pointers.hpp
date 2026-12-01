@@ -16,6 +16,8 @@ static const uint8_t HEX_PTR_IN_IS_SIG  = 1u << 2; // r.kind === 'sig'
 
 // Option flags (HexPtrRewriteArgs::flags)
 static const uint32_t HEX_PTR_OPT_FALLBACK_STRUCT = 1u << 0; // options.fallbackStructPtrs !== false
+static const uint32_t HEX_PTR_OPT_REEXECUTABLE    = 1u << 1; // C11-safe types & pointer-only (void*) elision
+static const uint32_t HEX_PTR_OPT_INFER_STRUCTS   = 1u << 2; // emit deterministic hex_s_<hash8> structs
 
 struct alignas(4) HexPtrInRec {
   uint32_t code_off;   // +0x00 offset in text_buf
@@ -61,6 +63,9 @@ struct alignas(4) HexPtrRewriteArgs {
   uint32_t                    out_str_cap;      // +0x38
   uint32_t*                   out_edit_count;   // +0x3C
   uint32_t*                   out_str_len;      // +0x40
+  char*                       out_typedef_buf;  // +0x44 optional: receives guarded typedef struct hex_s_<hash8> blocks
+  uint32_t                    out_typedef_cap;  // +0x48
+  uint32_t*                   out_typedef_len;  // +0x4C
 };
 
 // Return codes:
@@ -77,7 +82,7 @@ static_assert(sizeof(HexPtrSpan) == 8 && alignof(HexPtrSpan) == 4, "HexPtrSpan l
 static_assert(sizeof(HexPtrGlobalStr) == 16 && alignof(HexPtrGlobalStr) == 8, "HexPtrGlobalStr layout");
 static_assert(sizeof(HexPtrRecEdit) == 12 && alignof(HexPtrRecEdit) == 4, "HexPtrRecEdit layout");
 #if defined(__wasm32__)
-static_assert(sizeof(HexPtrRewriteArgs) == 68 && alignof(HexPtrRewriteArgs) == 4, "HexPtrRewriteArgs layout");
+static_assert(sizeof(HexPtrRewriteArgs) == 80 && alignof(HexPtrRewriteArgs) == 4, "HexPtrRewriteArgs layout");
 #endif
 #endif
 

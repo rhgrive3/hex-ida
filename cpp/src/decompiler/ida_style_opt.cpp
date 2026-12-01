@@ -774,48 +774,61 @@ static bool has_mem_write(Str code) {
   return false;
 }
 
-// /^(?:\*(?:\([^;]+?\)\s*)?\(?\s*stack_buf\b|stack_buf\s*\[)/.test(code) && !/\bglobal_/.test(code.split('=')[0])
+// Stack-local store check: stack_buf, promoted local_sp_*, *(T *)&local, or local.field (never global_).
 static bool is_stack_buf_store_only(Str code) {
-  bool ok = false;
-  if (code.starts_with_c("stack_buf")) {
-    uint32_t i = 9u;
-    while (i < code.n && is_ws(code.p[i])) ++i;
-    if (i < code.n && code.p[i] == '[') ok = true;
-  } else if (code.n > 0u && code.p[0] == '*') {
-    uint32_t i = 1u;
-    if (i < code.n && code.p[i] == '(') {
-      // Optional cast `([^;]+?)\s*`
-      int32_t cl = match_paren(code, i);
-      if (cl > 0 && code.slice(i, static_cast<uint32_t>(cl)).find_char(';') < 0) {
-        uint32_t after_cast = static_cast<uint32_t>(cl) + 1u;
-        while (after_cast < code.n && is_ws(code.p[after_cast])) ++after_cast;
-        if (after_cast < code.n && code.p[after_cast] == '(') {
-          ++after_cast;
-          while (after_cast < code.n && is_ws(code.p[after_cast])) ++after_cast;
-        }
-        if (starts_with_word_c(code.slice(after_cast, code.n), "stack_buf")) ok = true;
-      }
-      if (!ok) {
-        // `*( stack_buf...`
-        uint32_t j = i + 1u;
-        while (j < code.n && is_ws(code.p[j])) ++j;
-        if (starts_with_word_c(code.slice(j, code.n), "stack_buf")) ok = true;
-      }
-    } else {
-      while (i < code.n && is_ws(code.p[i])) ++i;
-      if (starts_with_word_c(code.slice(i, code.n), "stack_buf")) ok = true;
-    }
-  }
-  if (!ok) return false;
   int32_t eq = code.find_char('=');
-  Str lhs = (eq >= 0) ? code.slice(0u, static_cast<uint32_t>(eq)) : code;
-  // !/\bglobal_/.test(lhs)
+  Str lhs = (eq >= 0) ? code.slice(0u, static_cast<uint32_t>(eq)).trim() : code.trim();
   for (uint32_t i = 0u; i + 7u <= lhs.n; ++i) {
     if (bytes_eq(lhs.p + i, "global_", 7u) && (i == 0u || !is_word(lhs.p[i - 1u]))) {
       return false;
     }
   }
-  return true;
+  auto is_stack_base = [](Str s) -> bool {
+    if (starts_with_word_c(s, "stack_buf")) return true;
+    if (s.starts_with_c("local_sp_")) return true;
+    if (s.n > 1u && s.p[0] == '&') {
+      uint32_t k = 1u;
+      while (k < s.n && is_ws(s.p[k])) ++k;
+      if (k < s.n && (is_alpha(s.p[k]) || s.p[k] == '_')) return true;
+    }
+    return false;
+  };
+  bool ok = false;
+  if (lhs.starts_with_c("stack_buf") || lhs.starts_with_c("local_sp_")) {
+    uint32_t i = 0u;
+    while (i < lhs.n && is_word(lhs.p[i])) ++i;
+    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+    if (i < lhs.n && (lhs.p[i] == '[' || lhs.p[i] == '.')) ok = true;
+  } else if (lhs.n > 0u && (is_alpha(lhs.p[0]) || lhs.p[0] == '_')) {
+    // Direct dot-member write on a stack-allocated struct/union value (never `->`).
+    uint32_t i = 0u;
+    while (i < lhs.n && is_word(lhs.p[i])) ++i;
+    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+    if (i < lhs.n && lhs.p[i] == '.' && lhs.find_c("->") < 0) ok = true;
+  } else if (lhs.n > 0u && lhs.p[0] == '*') {
+    uint32_t i = 1u;
+    if (i < lhs.n && lhs.p[i] == '(') {
+      int32_t cl = match_paren(lhs, i);
+      if (cl > 0 && lhs.slice(i, static_cast<uint32_t>(cl)).find_char(';') < 0) {
+        uint32_t after_cast = static_cast<uint32_t>(cl) + 1u;
+        while (after_cast < lhs.n && is_ws(lhs.p[after_cast])) ++after_cast;
+        if (after_cast < lhs.n && lhs.p[after_cast] == '(') {
+          ++after_cast;
+          while (after_cast < lhs.n && is_ws(lhs.p[after_cast])) ++after_cast;
+        }
+        if (is_stack_base(lhs.slice(after_cast, lhs.n))) ok = true;
+      }
+      if (!ok) {
+        uint32_t j = i + 1u;
+        while (j < lhs.n && is_ws(lhs.p[j])) ++j;
+        if (is_stack_base(lhs.slice(j, lhs.n))) ok = true;
+      }
+    } else {
+      while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+      if (is_stack_base(lhs.slice(i, lhs.n))) ok = true;
+    }
+  }
+  return ok;
 }
 
 // /&\s*global_[0-9A-Fa-f]+\b/.test(e) && !/\bstack_buf\b/.test(e)
@@ -2682,7 +2695,8 @@ struct OptState {
       uint32_t di = decl_order[oi];
       const DeclEntry& d = decls[di];
       Str name = d.name;
-      if (d.removed || !is_renameable_name(name) || sig.params.has(name)) continue;
+      if (d.removed || !is_renameable_name(name) || sig.params.has(name) ||
+          ctx.is_protected_dwarf_name(name)) continue;
 
       Str v{};
       for (;;) {

@@ -9,12 +9,15 @@ const HEX_PTR_IN_REMOVED = 1 << 1;
 const HEX_PTR_IN_IS_SIG  = 1 << 2;
 
 const HEX_PTR_OPT_FALLBACK_STRUCT = 1 << 0;
+const HEX_PTR_OPT_REEXECUTABLE    = 1 << 1;
+const HEX_PTR_OPT_INFER_STRUCTS   = 1 << 2;
 
 const IN_REC_SIZE     = 16;
 const SPAN_SIZE       = 8;
 const GLOBAL_STR_SIZE = 16;
 const EDIT_SIZE       = 12;
-const ARGS_SIZE       = 68;
+const ARGS_SIZE       = 80;
+const TYPEDEF_CAP     = 16384;
 const SCRATCH_BUDGET  = 1_300_000;
 const U64_MAX         = 0xFFFFFFFFFFFFFFFFn;
 
@@ -47,7 +50,7 @@ function getWasmExports(opts, fnName, tag) {
  * 1-shot WASM execution of `rewritePointers(recs, options)`.
  * Strict non-destructive contract: NEVER mutates input `recs` or its element objects.
  * Returns:
- *   - new record array when modified
+ *   - new record array when modified (with optional `_inferredTypedefs` string property)
  *   - `null` when unchanged or unrecognised function shape
  *   - `undefined` when WASM is disabled/unavailable/OOM -> caller falls back to JS
  */
@@ -129,11 +132,13 @@ export function rewritePointersWasm(recs, options = null) {
   const litCount = litSpans.length;
   const globalCount = globalEntries.length;
   const outEditsCap = Math.max(n + 8, 64);
+  const inferStructs = options?.inferStructs === true;
+  const outTypedefCap = inferStructs ? TYPEDEF_CAP : 0;
 
   const fixedNeed = ARGS_SIZE + 64 + textLen + n * IN_REC_SIZE +
                     litTextLen + litCount * SPAN_SIZE +
                     (globalCount > 0 ? globalCount * GLOBAL_STR_SIZE + 8 : 0) +
-                    outEditsCap * EDIT_SIZE + 16 + 512;
+                    outEditsCap * EDIT_SIZE + outTypedefCap + 24 + 512;
   if (fixedNeed >= SCRATCH_BUDGET) {
     recordFallback('ida_pointers_full:scratch_budget');
     return undefined;
@@ -158,11 +163,12 @@ export function rewritePointersWasm(recs, options = null) {
     }
     const outEditsPtr = ex.hex_engine_scratch_alloc(outEditsCap * EDIT_SIZE) >>> 0;
     const outStrPtr = ex.hex_engine_scratch_alloc(outStrCap) >>> 0;
-    const scalarsPtr = ex.hex_engine_scratch_alloc(8) >>> 0;
+    const outTypedefPtr = outTypedefCap > 0 ? (ex.hex_engine_scratch_alloc(outTypedefCap) >>> 0) : 0;
+    const scalarsPtr = ex.hex_engine_scratch_alloc(12) >>> 0;
 
     if (!argsPtr || (textLen > 0 && !textPtr) || !recsPtr ||
         (litTextLen > 0 && !litTextPtr) || (litCount > 0 && !litsPtr) ||
-        !outEditsPtr || !outStrPtr || !scalarsPtr) {
+        !outEditsPtr || !outStrPtr || (outTypedefCap > 0 && !outTypedefPtr) || !scalarsPtr) {
       recordFallback('ida_pointers_full:scratch_oom');
       return undefined;
     }
@@ -219,7 +225,15 @@ export function rewritePointersWasm(recs, options = null) {
       litOff += g.bytes.length;
     }
 
-    const optFlags = (options?.fallbackStructPtrs !== false) ? HEX_PTR_OPT_FALLBACK_STRUCT : 0;
+    let optFlags = 0;
+    if (options?.fallbackStructPtrs !== false) optFlags |= HEX_PTR_OPT_FALLBACK_STRUCT;
+    if (options?.reexecutable === true) optFlags |= HEX_PTR_OPT_REEXECUTABLE;
+    if (inferStructs) optFlags |= HEX_PTR_OPT_INFER_STRUCTS;
+
+    // Zero-initialize output scalars
+    dv.setUint32(scalarsPtr + 0, 0, true);
+    dv.setUint32(scalarsPtr + 4, 0, true);
+    dv.setUint32(scalarsPtr + 8, 0, true);
 
     dv.setUint32(argsPtr + 0x00, textPtr, true);
     dv.setUint32(argsPtr + 0x04, textLen, true);
@@ -238,6 +252,9 @@ export function rewritePointersWasm(recs, options = null) {
     dv.setUint32(argsPtr + 0x38, outStrCap, true);
     dv.setUint32(argsPtr + 0x3C, scalarsPtr, true);
     dv.setUint32(argsPtr + 0x40, scalarsPtr + 4, true);
+    dv.setUint32(argsPtr + 0x44, outTypedefPtr, true);
+    dv.setUint32(argsPtr + 0x48, outTypedefCap, true);
+    dv.setUint32(argsPtr + 0x4C, outTypedefPtr ? (scalarsPtr + 8) : 0, true);
 
     const rc = ex.hex_pointers_rewrite(argsPtr) | 0;
     if (rc < 0) {
@@ -253,8 +270,9 @@ export function rewritePointersWasm(recs, options = null) {
     const dvAfter = new DataView(ex.memory.buffer);
     const editCount = dvAfter.getUint32(scalarsPtr, true);
     const outStrLen = dvAfter.getUint32(scalarsPtr + 4, true);
+    const outTypedefLen = outTypedefPtr ? dvAfter.getUint32(scalarsPtr + 8, true) : 0;
 
-    if (editCount > outEditsCap || outStrLen > outStrCap) {
+    if (editCount > outEditsCap || outStrLen > outStrCap || outTypedefLen > outTypedefCap) {
       recordFallback('ida_pointers_full:invalid_counts');
       return undefined;
     }
@@ -283,6 +301,16 @@ export function rewritePointersWasm(recs, options = null) {
       const sLen = dvAfter.getUint32(base + 8, true);
       const newCode = textDecoder.decode(memAfter.subarray(outStrPtr + sOff, outStrPtr + sOff + sLen));
       outRecs[recIdx] = { ...outRecs[recIdx], code: newCode };
+    }
+
+    if (outTypedefPtr && outTypedefLen > 0) {
+      const typedefText = textDecoder.decode(memAfter.subarray(outTypedefPtr, outTypedefPtr + outTypedefLen));
+      if (typedefText) {
+        outRecs._inferredTypedefs = typedefText;
+        if (Array.isArray(options?._outInferredTypedefs)) {
+          options._outInferredTypedefs.push(typedefText);
+        }
+      }
     }
 
     recordWasmCall('ida_pointers_full');

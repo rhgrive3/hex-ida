@@ -418,10 +418,11 @@ static bool rewrite_derefs_for_alias(VolatileArena& a, Str code, Str reg, Str ba
 }
 
 static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, const FpInfo& fp_x29,
-                                        uint32_t body_indent, bool* out_oom) {
+                                        const AVec<int64_t>& delta, uint32_t body_indent, bool* out_oom) {
   auto is_decl = [&](const WorkRec& r) { return r.is_decl_flag != 0u && r.indent == body_indent; };
   struct PendingEdit { uint32_t idx; Str new_code; };
   AVec<PendingEdit> edits{};
+  AVec<PendingEdit> partial_edits{};
 
   for (uint32_t i = 0u; i < recs.len; ++i) {
     WorkRec& r = recs[i];
@@ -435,19 +436,24 @@ static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, c
 
     bool ok = true;
     bool killed = false;
+    bool allow_partial = true;
     uint32_t end_idx = recs.len;
     edits.len = 0u;
+    partial_edits.len = 0u;
+    bool is_sp_base = base.eq_c("sp");
 
     for (uint32_t j = i + 1u; j < recs.len; ++j) {
       WorkRec& x = recs[j];
       if (x.removed) continue;
       if (x.indent < r.indent) { end_idx = j; break; }
       if (x.frame_adjust || is_def_re(x.code, base)) {
+        allow_partial = false;
         if (x.indent == r.indent && !has_ident_word(x.code, reg)) { end_idx = j; break; }
         ok = false;
         break;
       }
-      if (is_unstructured(x.code)) { ok = false; break; }
+      if (is_unstructured(x.code)) { allow_partial = false; ok = false; break; }
+      if (is_sp_base && delta[j] != delta[i]) { allow_partial = false; }
       if (x.indent == r.indent && is_return_prefix(x.code)) {
         if (!has_ident_word(x.code, reg)) { killed = true; break; }
         Str rewritten{};
@@ -455,6 +461,9 @@ static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, c
         bool bad_deref = false;
         if (!rewrite_derefs_for_alias(a, x.code, reg, base, base_off, &rewritten, &hit_count, &bad_deref, out_oom)) {
           return false;
+        }
+        if (hit_count > 0u && !bad_deref && allow_partial) {
+          if (!partial_edits.push(a, PendingEdit{j, rewritten})) { *out_oom = true; return false; }
         }
         if (bad_deref || has_ident_word(rewritten, reg)) { ok = false; break; }
         if (hit_count > 0u) {
@@ -477,12 +486,16 @@ static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, c
       if (!rewrite_derefs_for_alias(a, x.code, reg, base, base_off, &rewritten, &hit_count, &bad_deref, out_oom)) {
         return false;
       }
-      if (bad_deref) { ok = false; break; }
+      if (bad_deref) { allow_partial = false; ok = false; break; }
 
       if (is_def_re(rewritten, reg)) {
         uint32_t eq_at = 0u;
         while (eq_at < rewritten.n && rewritten.p[eq_at] != '=') ++eq_at;
         Str rhs{rewritten.p + eq_at + 1u, rewritten.n - eq_at - 1u};
+        if (hit_count > 0u && allow_partial && x.indent == r.indent) {
+          if (!partial_edits.push(a, PendingEdit{j, rewritten})) { *out_oom = true; return false; }
+        }
+        allow_partial = false;
         if (has_ident_word(rhs, reg)) { ok = false; break; }
         if (x.indent == r.indent) {
           if (hit_count > 0u) {
@@ -499,7 +512,16 @@ static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, c
         ok = false;
         break;
       }
-      if (has_ident_word(rewritten, reg)) { ok = false; break; }
+      if (hit_count > 0u && allow_partial) {
+        if (!partial_edits.push(a, PendingEdit{j, rewritten})) { *out_oom = true; return false; }
+      }
+      if (has_ident_word(rewritten, reg)) {
+        // Alias still used (e.g. passed to a call): cannot kill `r`, but keep folding
+        // constant-offset derefs on `reg` while `reg` is not mutated.
+        ok = false;
+        if (has_mut_re(rewritten, reg)) { allow_partial = false; break; }
+        continue;
+      }
       if (hit_count > 0u) {
         if (!edits.push(a, PendingEdit{j, rewritten})) { *out_oom = true; return false; }
       }
@@ -526,6 +548,11 @@ static bool resolve_local_frame_aliases(VolatileArena& a, AVec<WorkRec>& recs, c
       }
       r.folded_removed = 1u;
       r.removed = 1u;
+    } else if (partial_edits.len > 0u) {
+      // Partial-deref folding: rewrite constant-offset derefs while keeping `r` alive.
+      for (uint32_t e = 0u; e < partial_edits.len; ++e) {
+        recs[partial_edits[e].idx].code = partial_edits[e].new_code;
+      }
     }
   }
   return true;
@@ -1619,7 +1646,104 @@ static Str format_region_at(VolatileArena& a, Str buf_name, int64_t region_lo, c
   return sb.view();
 }
 
+static uint32_t c_abi_align_of(uint32_t w) {
+  if (w >= 16u) return 16u;
+  if (w >= 8u) return 8u;
+  if (w >= 4u) return 4u;
+  if (w >= 2u) return 2u;
+  return 1u;
+}
+
+static bool is_known_ptr_arg_call_fn(Str fn) {
+  static const char* const kPtrFns[] = {
+    "memcpy", "memmove", "memset", "memcmp", "bzero", "bcopy", "memchr",
+    "strncpy", "strcpy", "strlen", "strcmp", "strncmp", "strcat", "strncat",
+    "strchr", "strrchr", "strstr", "sscanf", "__isoc99_sscanf", "scanf", "__isoc99_scanf",
+    "fscanf", "__isoc99_fscanf", "sprintf", "snprintf", "vsprintf", "vsnprintf",
+    "fgets", "fputs", "puts", "fread", "fwrite", "read", "write", "pread", "pwrite",
+    "pthread_create", "pthread_join", "pthread_mutex_init", "pthread_mutex_lock",
+    "pthread_mutex_unlock", "pthread_mutex_destroy", "pthread_mutex_trylock",
+    "pthread_attr_init", "pthread_attr_destroy", "pipe", "pipe2", "wait", "waitpid",
+    "stat", "lstat", "fstat", "gettimeofday", "clock_gettime", "time", "localtime_r", "gmtime_r",
+    "bind", "connect", "accept", "getsockname", "getpeername", "setsockopt", "getsockopt",
+    "send", "recv", "sendto", "recvfrom", "strtol", "strtoul", "strtoll", "strtoull",
+    "strtod", "strtof", "strtold", "asprintf", "vasprintf", "getline", "getdelim"
+  };
+  for (uint32_t i = 0u; i < sizeof(kPtrFns) / sizeof(kPtrFns[0]); ++i) {
+    if (fn.eq_c(kPtrFns[i])) return true;
+  }
+  return false;
+}
+
+static bool is_void_ptr_call_fn(Str fn) {
+  static const char* const kVoidPtrFns[] = {
+    "memcpy", "memmove", "memset", "memcmp", "bzero", "bcopy", "memchr",
+    "read", "write", "pread", "pwrite", "send", "recv", "sendto", "recvfrom",
+    "fread", "fwrite"
+  };
+  for (uint32_t i = 0u; i < sizeof(kVoidPtrFns) / sizeof(kVoidPtrFns[0]); ++i) {
+    if (fn.eq_c(kVoidPtrFns[i])) return true;
+  }
+  return false;
+}
+
+static bool can_omit_uintptr_on_call_arg(Str code, uint32_t am_start, uint32_t am_end, bool is_reexec) {
+  Str dst{}, fn{}, raw_args{};
+  if (!match_call_stmt(code, &dst, &fn, &raw_args)) return false;
+  if (is_reexec) {
+    if (!is_void_ptr_call_fn(fn)) return false;
+  } else {
+    if (!is_known_ptr_arg_call_fn(fn)) return false;
+  }
+  // Ensure the matched address expression is a standalone argument inside the call's argument list
+  const char* raw_lo = raw_args.p;
+  const char* raw_hi = raw_args.p + raw_args.n;
+  const char* m_lo = code.p + am_start;
+  const char* m_hi = code.p + am_end;
+  if (m_lo < raw_lo || m_hi > raw_hi) return false;
+  // Left boundary must be ',' or '(' (not arithmetic or cast)
+  uint32_t q = am_start;
+  while (q > 0u && is_ws(code.p[q - 1u])) --q;
+  if (q == 0u || (code.p[q - 1u] != ',' && code.p[q - 1u] != '(')) return false;
+  // Right boundary must be ',' or ')' (prevents breaking e.g. memcmp(sp + 8 + idx, ...))
+  uint32_t r = am_end;
+  while (r < code.n && is_ws(code.p[r])) ++r;
+  if (r >= code.n || (code.p[r] != ',' && code.p[r] != ')')) return false;
+  return true;
+}
+
 static Str format_subregion_at(VolatileArena& a, const SubRegion& sr, int64_t key) {
+  if (sr.kind == SubRegionKind::SCALAR) {
+    if (key != sr.lo) return {nullptr, 0u};
+    StrBuf sb{};
+    if (!sb.push_ch(a, '&') || !sb.push_str(a, sr.name)) return {nullptr, 0u};
+    return sb.view();
+  }
+  if (sr.kind == SubRegionKind::STRUCT) {
+    int64_t rel = key - sr.lo;
+    StrBuf sb{};
+    if (rel == 0) {
+      if (!sb.push_ch(a, '&') || !sb.push_str(a, sr.name)) return {nullptr, 0u};
+      return sb.view();
+    }
+    for (uint32_t fi = 0u; fi < sr.fields.len; ++fi) {
+      if (sr.fields[fi].rel_off == rel) {
+        if (!sb.push_ch(a, '&') || !sb.push_str(a, sr.name) ||
+            !sb.push_ch(a, '.') || !sb.push_str(a, sr.fields[fi].name)) return {nullptr, 0u};
+        return sb.view();
+      }
+    }
+    return {nullptr, 0u};
+  }
+  if (sr.kind == SubRegionKind::RAW) {
+    int64_t byte_off = key - sr.lo;
+    if (byte_off == 0) return sr.name;
+    StrBuf sb{};
+    if (!sb.push_str(a, sr.name) || !sb.push_c(a, " + ")) return {nullptr, 0u};
+    Str bo = format_i64_dec(a, byte_off);
+    if (bo.empty() || !sb.push_str(a, bo)) return {nullptr, 0u};
+    return sb.view();
+  }
   int64_t idx = (key - sr.lo) / static_cast<int64_t>(sr.w);
   if (idx == 0) return sr.name;
   StrBuf sb{};
@@ -1671,6 +1795,17 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     return -HEX_ERR_INVALID_ARG;
   }
   if (args->text_buf_len > 0u && !args->text_buf) return -HEX_ERR_INVALID_ARG;
+  if (args->dwarf_var_count > 0u && !args->dwarf_vars) return -HEX_ERR_INVALID_ARG;
+  if (args->dwarf_str_len > 0u && !args->dwarf_str_buf) return -HEX_ERR_INVALID_ARG;
+  for (uint32_t di = 0u; di < args->dwarf_var_count; ++di) {
+    const HexFrameDwarfVar& dv = args->dwarf_vars[di];
+    if (dv.name_off > args->dwarf_str_len || dv.name_len > args->dwarf_str_len - dv.name_off) {
+      return -HEX_ERR_INVALID_ARG;
+    }
+    if (dv.type_off > args->dwarf_str_len || dv.type_len > args->dwarf_str_len - dv.type_off) {
+      return -HEX_ERR_INVALID_ARG;
+    }
+  }
 
   *args->out_edit_count = 0u;
   *args->out_decl_count = 0u;
@@ -1893,7 +2028,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
   }
 
   // Step 2.6: resolve local frame offset aliases
-  if (!resolve_local_frame_aliases(a, recs, fp_x29, body_indent, &oom)) {
+  if (!resolve_local_frame_aliases(a, recs, fp_x29, delta, body_indent, &oom)) {
     return oom ? -HEX_ERR_OOM : 0;
   }
 
@@ -2465,7 +2600,67 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     }
   }
 
-  // Sub-regions
+  // Step 4.1: Normalize & validate DWARF DW_TAG_variable descriptors (Section 2B / 4 #2)
+  struct NormDwarfVar {
+    int64_t  lo;
+    int64_t  hi;
+    uint32_t byte_size;
+    uint32_t elem_size;
+    Str      name;
+    Str      c_type;
+    uint8_t  flags;
+    bool     valid;
+  };
+  AVec<NormDwarfVar> dwarf_vars{};
+  if (args->dwarf_var_count > 0u && main_d > 0) {
+    for (uint32_t di = 0u; di < args->dwarf_var_count; ++di) {
+      const HexFrameDwarfVar& dv = args->dwarf_vars[di];
+      if (dv.byte_size == 0u || dv.name_len == 0u) continue;
+      int64_t dlo = kInfPos;
+      if (dv.base_kind == HEX_FRAME_DWARF_BASE_CFA) {
+        dlo = static_cast<int64_t>(dv.offset);
+      } else if (dv.base_kind == HEX_FRAME_DWARF_BASE_SP_POST) {
+        dlo = static_cast<int64_t>(dv.offset) - main_d;
+      } else if (dv.base_kind == HEX_FRAME_DWARF_BASE_FP) {
+        if (!fp_x29.valid) continue;
+        dlo = fp_x29.key + static_cast<int64_t>(dv.offset);
+      } else {
+        continue;
+      }
+      int64_t dhi = dlo + static_cast<int64_t>(dv.byte_size);
+      if (dlo < -main_d || dhi > 0 || dhi <= dlo) continue;
+      Str dname{args->dwarf_str_buf + dv.name_off, dv.name_len};
+      if (!is_plain_ident(dname)) continue;
+      Str dtype = dv.type_len > 0u ? Str{args->dwarf_str_buf + dv.type_off, dv.type_len} : Str{nullptr, 0u};
+      NormDwarfVar ndv{dlo, dhi, dv.byte_size, dv.elem_size, dname, dtype, dv.flags, true};
+      if (!dwarf_vars.push(a, ndv)) return -HEX_ERR_OOM;
+    }
+    // Drop overlapping sibling DW_TAG_lexical_block DWARF vars back to heuristic splitting
+    for (uint32_t i = 0u; i < dwarf_vars.len; ++i) {
+      for (uint32_t j = i + 1u; j < dwarf_vars.len; ++j) {
+        if (dwarf_vars[i].lo < dwarf_vars[j].hi && dwarf_vars[j].lo < dwarf_vars[i].hi) {
+          dwarf_vars[i].valid = false;
+          dwarf_vars[j].valid = false;
+        }
+      }
+    }
+    // Attach DWARF names to matching non-escaped chosen scalar slots
+    for (uint32_t ci = 0u; ci < chosen_slot_idxs.len; ++ci) {
+      SlotInfo& s = slots[chosen_slot_idxs[ci]];
+      for (uint32_t di = 0u; di < dwarf_vars.len; ++di) {
+        const NormDwarfVar& dv = dwarf_vars[di];
+        if (!dv.valid || (dv.flags & (HEX_FRAME_DWARF_IS_ARRAY | HEX_FRAME_DWARF_IS_STRUCT)) != 0u) continue;
+        if (dv.lo == s.key && dv.byte_size == s.w) {
+          s.dwarf_name = dv.name;
+          s.dwarf_type = dv.c_type;
+          s.dwarf_is_signed = (dv.flags & HEX_FRAME_DWARF_IS_SIGNED) != 0u;
+          break;
+        }
+      }
+    }
+  }
+
+  // Step 4.2: Disjoint per-range typed BYREF sub-regions (scalar, array, ABI-aligned struct, localized raw)
   struct SubRegionEx {
     SubRegion      sr;
     AVec<uint32_t> acc_idxs;
@@ -2476,123 +2671,353 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     if (!main_esc_idxs.push(a, ei)) return -HEX_ERR_OOM;
   }
 
-  bool has_mixed_rest_widths = false;
-  if (rest_idxs.len > 1u) {
-    uint32_t w0 = accesses[rest_idxs[0]].w;
-    for (uint32_t i = 1u; i < rest_idxs.len; ++i) {
-      if (accesses[rest_idxs[i]].w != w0) { has_mixed_rest_widths = true; break; }
-    }
-  }
-
-  if (!has_neg_ptr_deref && bounded_esc_idxs.len > 0u &&
-      (has_byte_ptr_use || escapes.len > bounded_esc_idxs.len || has_mixed_rest_widths)) {
-    AVec<uint32_t> sorted_b{};
-    for (uint32_t i = 0u; i < bounded_esc_idxs.len; ++i) {
-      if (!sorted_b.push(a, bounded_esc_idxs[i])) return -HEX_ERR_OOM;
-    }
-    for (uint32_t i = 1u; i < sorted_b.len; ++i) {
-      uint32_t tmp = sorted_b[i];
-      const Escape& et = escapes[tmp];
-      uint32_t j = i;
-      while (j > 0u) {
-        const Escape& ep = escapes[sorted_b[j - 1u]];
-        if (ep.key > et.key || (ep.key == et.key && ep.hi > et.hi)) {
-          sorted_b[j] = sorted_b[j - 1u];
-          --j;
-        } else break;
-      }
-      sorted_b[j] = tmp;
-    }
-
-    struct Interval { int64_t lo; int64_t hi; bool byte_oriented; AVec<uint32_t> escs; };
+  if (!has_neg_ptr_deref && escapes.len > 0u) {
+    struct Interval {
+      int64_t        lo;
+      int64_t        hi;
+      bool           byte_oriented;
+      bool           from_unbounded;
+      AVec<uint32_t> escs;
+    };
     AVec<Interval> intervals{};
-    for (uint32_t i = 0u; i < sorted_b.len; ++i) {
-      uint32_t ei = sorted_b[i];
-      const Escape& e = escapes[ei];
-      if (intervals.len > 0u && e.key < intervals[intervals.len - 1u].hi) {
-        Interval& last = intervals[intervals.len - 1u];
-        if (e.hi > last.hi) last.hi = e.hi;
-        if (e.byte_oriented) last.byte_oriented = true;
-        if (!last.escs.push(a, ei)) return -HEX_ERR_OOM;
-      } else {
-        Interval iv{};
-        iv.lo = e.key;
-        iv.hi = e.hi;
-        iv.byte_oriented = e.byte_oriented;
-        if (!iv.escs.push(a, ei)) return -HEX_ERR_OOM;
-        if (!intervals.push(a, iv)) return -HEX_ERR_OOM;
+
+    // (a) Merge overlapping bounded escapes into disjoint intervals
+    if (bounded_esc_idxs.len > 0u) {
+      AVec<uint32_t> sorted_b{};
+      for (uint32_t i = 0u; i < bounded_esc_idxs.len; ++i) {
+        if (!sorted_b.push(a, bounded_esc_idxs[i])) return -HEX_ERR_OOM;
+      }
+      for (uint32_t i = 1u; i < sorted_b.len; ++i) {
+        uint32_t tmp = sorted_b[i];
+        const Escape& et = escapes[tmp];
+        uint32_t j = i;
+        while (j > 0u) {
+          const Escape& ep = escapes[sorted_b[j - 1u]];
+          if (ep.key > et.key || (ep.key == et.key && ep.hi > et.hi)) {
+            sorted_b[j] = sorted_b[j - 1u];
+            --j;
+          } else break;
+        }
+        sorted_b[j] = tmp;
+      }
+      for (uint32_t i = 0u; i < sorted_b.len; ++i) {
+        uint32_t ei = sorted_b[i];
+        const Escape& e = escapes[ei];
+        if (intervals.len > 0u && e.key < intervals[intervals.len - 1u].hi) {
+          Interval& last = intervals[intervals.len - 1u];
+          if (e.hi > last.hi) last.hi = e.hi;
+          if (e.byte_oriented) last.byte_oriented = true;
+          if (!last.escs.push(a, ei)) return -HEX_ERR_OOM;
+        } else {
+          Interval iv{};
+          iv.lo = e.key;
+          iv.hi = e.hi;
+          iv.byte_oriented = e.byte_oriented;
+          iv.from_unbounded = false;
+          if (!iv.escs.push(a, ei)) return -HEX_ERR_OOM;
+          if (!intervals.push(a, iv)) return -HEX_ERR_OOM;
+        }
       }
     }
+
+    // (b) Isolate disjoint unbounded escapes when there are no dynamic/indirect accesses
+    //     that could cross neighbor boundaries (e.g. multiple local structs passed to user callees).
+    if (!has_unscaled_dyn && indirect_accesses.len == 0u && unbounded_esc_idxs.len >= 2u) {
+      AVec<int64_t> ukeys{};
+      for (uint32_t i = 0u; i < unbounded_esc_idxs.len; ++i) {
+        int64_t uk = escapes[unbounded_esc_idxs[i]].key;
+        if (uk >= 0) continue;
+        bool seen = false;
+        for (uint32_t k = 0u; k < ukeys.len; ++k) if (ukeys[k] == uk) { seen = true; break; }
+        if (!seen) {
+          if (!ukeys.push(a, uk)) return -HEX_ERR_OOM;
+        }
+      }
+      for (uint32_t i = 1u; i < ukeys.len; ++i) {
+        int64_t tmp = ukeys[i];
+        uint32_t j = i;
+        while (j > 0u && ukeys[j - 1u] > tmp) { ukeys[j] = ukeys[j - 1u]; --j; }
+        ukeys[j] = tmp;
+      }
+      // Partition [u_i, u_{i+1}) when no access or bounded escape straddles the boundary u_{i+1}
+      for (uint32_t i = 0u; i + 1u < ukeys.len; ++i) {
+        int64_t lo = ukeys[i];
+        int64_t hi = ukeys[i + 1u];
+        if (lo >= 0 || hi > 0 || hi <= lo) continue;
+        bool straddles = false;
+        for (uint32_t ri = 0u; ri < rest_idxs.len && !straddles; ++ri) {
+          const Access& acc = accesses[rest_idxs[ri]];
+          int64_t a_hi = acc.key + static_cast<int64_t>(acc.w);
+          if ((acc.key < lo && a_hi > lo) || (acc.key < hi && a_hi > hi)) straddles = true;
+        }
+        for (uint32_t bi = 0u; bi < bounded_esc_idxs.len && !straddles; ++bi) {
+          const Escape& be = escapes[bounded_esc_idxs[bi]];
+          if (be.key < hi && be.hi > lo) straddles = true;
+        }
+        if (straddles) continue;
+        Interval iv{};
+        iv.lo = lo;
+        iv.hi = hi;
+        iv.byte_oriented = false;
+        iv.from_unbounded = true;
+        for (uint32_t ui = 0u; ui < unbounded_esc_idxs.len; ++ui) {
+          uint32_t ei = unbounded_esc_idxs[ui];
+          if (escapes[ei].key == lo) {
+            if (escapes[ei].byte_oriented) iv.byte_oriented = true;
+            if (!iv.escs.push(a, ei)) return -HEX_ERR_OOM;
+          }
+        }
+        if (iv.escs.len > 0u) {
+          if (!intervals.push(a, iv)) return -HEX_ERR_OOM;
+        }
+      }
+    }
+
+    auto find_matching_dwarf = [&](int64_t lo, int64_t hi) -> const NormDwarfVar* {
+      for (uint32_t di = 0u; di < dwarf_vars.len; ++di) {
+        if (dwarf_vars[di].valid && dwarf_vars[di].lo == lo && dwarf_vars[di].hi == hi) {
+          return &dwarf_vars[di];
+        }
+      }
+      return nullptr;
+    };
+
+    auto pick_scalar_type = [&](uint32_t w, const AVec<Str>& ts, bool has_fl, const NormDwarfVar* dv) -> Str {
+      if (has_fl) return ts[0];
+      bool prefer_signed = dv && (dv->flags & HEX_FRAME_DWARF_IS_SIGNED) != 0u;
+      if (w == 1u) {
+        bool all_s = prefer_signed;
+        if (!all_s) {
+          all_s = true;
+          for (uint32_t i = 0u; i < ts.len; ++i) if (!ts[i].eq_c("int8_t")) { all_s = false; break; }
+        }
+        return all_s ? str_c("int8_t") : str_c("uint8_t");
+      }
+      if (w == 2u) {
+        bool all_s = prefer_signed;
+        if (!all_s) {
+          all_s = true;
+          for (uint32_t i = 0u; i < ts.len; ++i) if (!ts[i].eq_c("int16_t")) { all_s = false; break; }
+        }
+        return all_s ? str_c("int16_t") : str_c("uint16_t");
+      }
+      if (w == 4u) {
+        bool all_s = prefer_signed;
+        if (!all_s) {
+          all_s = true;
+          for (uint32_t i = 0u; i < ts.len; ++i) if (!ts[i].eq_c("int32_t") && !ts[i].eq_c("int32")) { all_s = false; break; }
+        }
+        return all_s ? str_c("int32_t") : str_c("uint32_t");
+      }
+      if (w == 8u) {
+        bool all_s = prefer_signed;
+        if (!all_s) {
+          all_s = true;
+          for (uint32_t i = 0u; i < ts.len; ++i) if (!ts[i].eq_c("int64_t") && !ts[i].eq_c("int64")) { all_s = false; break; }
+        }
+        return all_s ? str_c("int64_t") : str_c("uint64");
+      }
+      if (w == 16u) return str_c("uint128");
+      return {nullptr, 0u};
+    };
 
     AVec<uint32_t> split_esc_set{};
     AVec<uint32_t> split_acc_set{};
     for (uint32_t ivi = 0u; ivi < intervals.len; ++ivi) {
       const Interval& iv = intervals[ivi];
-      if (iv.byte_oriented || iv.hi > unbounded_min || iv.lo >= 0 || iv.hi > 0) continue;
-      if (escapes.len <= iv.escs.len) continue; // no other escapes
+      if (!iv.from_unbounded && iv.hi > unbounded_min) continue;
+      if (iv.lo >= 0 || iv.hi > 0 || iv.hi <= iv.lo) continue;
       AVec<uint32_t> touching{};
       for (uint32_t ri = 0u; ri < rest_idxs.len; ++ri) {
         uint32_t ai = rest_idxs[ri];
+        if (vec_has_u32(split_acc_set, ai)) continue;
         const Access& acc = accesses[ai];
         if (acc.key < iv.hi && iv.lo < acc.key + static_cast<int64_t>(acc.w)) {
           if (!touching.push(a, ai)) return -HEX_ERR_OOM;
         }
       }
       if (touching.len == 0u) continue;
+
       bool all_inside = true;
-      uint32_t w = accesses[touching[0]].w;
+      uint32_t w0 = accesses[touching[0]].w;
       bool single_w = true;
       for (uint32_t ti = 0u; ti < touching.len; ++ti) {
         const Access& acc = accesses[touching[ti]];
         if (acc.key < iv.lo || acc.key + static_cast<int64_t>(acc.w) > iv.hi) { all_inside = false; break; }
-        if (acc.w != w) { single_w = false; break; }
+        if (acc.w != w0) single_w = false;
       }
-      if (!all_inside || !single_w || (w != 4u && w != 8u)) continue;
+      if (!all_inside) continue;
+
       int64_t size = iv.hi - iv.lo;
-      if (size < static_cast<int64_t>(w) || (size % static_cast<int64_t>(w)) != 0) continue;
-      bool all_aligned = true;
-      for (uint32_t ti = 0u; ti < touching.len; ++ti) {
-        if (((accesses[touching[ti]].key - iv.lo) % static_cast<int64_t>(w)) != 0) { all_aligned = false; break; }
-      }
-      if (!all_aligned) continue;
-      for (uint32_t ei = 0u; ei < iv.escs.len; ++ei) {
-        if (((escapes[iv.escs[ei]].key - iv.lo) % static_cast<int64_t>(w)) != 0) { all_aligned = false; break; }
-      }
-      if (!all_aligned) continue;
-      AVec<Str> ts{};
-      bool has_fl = false;
-      for (uint32_t ti = 0u; ti < touching.len; ++ti) {
-        Str ty = accesses[touching[ti]].type;
-        if (is_float_type(ty)) has_fl = true;
-        if (!vec_add_unique_str(a, ts, ty)) return -HEX_ERR_OOM;
-      }
-      if (has_fl && ts.len > 1u) continue;
-      Str elem_type{};
-      if (has_fl) {
-        elem_type = ts[0];
-      } else if (w == 4u) {
-        bool all_i32 = true;
-        for (uint32_t ti = 0u; ti < ts.len; ++ti) if (!ts[ti].eq_c("int32_t") && !ts[ti].eq_c("int32")) { all_i32 = false; break; }
-        elem_type = all_i32 ? str_c("int32_t") : str_c("uint32_t");
-      } else {
-        bool all_i64 = true;
-        for (uint32_t ti = 0u; ti < ts.len; ++ti) if (!ts[ti].eq_c("int64_t") && !ts[ti].eq_c("int64")) { all_i64 = false; break; }
-        elem_type = all_i64 ? str_c("int64_t") : str_c("uint64");
-      }
+      const NormDwarfVar* dv = find_matching_dwarf(iv.lo, iv.hi);
+      bool has_other_escs_or_rest = (escapes.len > iv.escs.len) || (rest_idxs.len > touching.len);
       SubRegionEx sre{};
-      sre.sr.lo = iv.lo;
-      sre.sr.hi = iv.hi;
-      sre.sr.size = size;
-      sre.sr.w = w;
-      sre.sr.count = size / static_cast<int64_t>(w);
-      sre.sr.elem_type = elem_type;
-      sre.acc_idxs = touching;
-      if (!sub_regions.push(a, sre)) return -HEX_ERR_OOM;
-      for (uint32_t ei = 0u; ei < iv.escs.len; ++ei) {
-        if (!split_esc_set.push(a, iv.escs[ei])) return -HEX_ERR_OOM;
+      bool accepted = false;
+
+      if (!iv.byte_oriented && single_w && (w0 == 1u || w0 == 2u || w0 == 4u || w0 == 8u || w0 == 16u)) {
+        AVec<Str> ts{};
+        bool has_fl = false;
+        for (uint32_t ti = 0u; ti < touching.len; ++ti) {
+          Str ty = accesses[touching[ti]].type;
+          if (is_float_type(ty)) has_fl = true;
+          if (!vec_add_unique_str(a, ts, ty)) return -HEX_ERR_OOM;
+        }
+        bool fl_ok = !(has_fl && ts.len > 1u);
+        if (fl_ok) {
+          Str et = pick_scalar_type(w0, ts, has_fl, dv);
+          // Case 1: Scalar BYREF (exact single slot of width w0, all accesses & escapes at iv.lo)
+          bool all_at_lo = (size == static_cast<int64_t>(w0));
+          for (uint32_t ti = 0u; ti < touching.len && all_at_lo; ++ti) {
+            if (accesses[touching[ti]].key != iv.lo) all_at_lo = false;
+          }
+          for (uint32_t ei = 0u; ei < iv.escs.len && all_at_lo; ++ei) {
+            if (escapes[iv.escs[ei]].key != iv.lo) all_at_lo = false;
+          }
+          if (all_at_lo && !et.empty() && (!dv || (dv->flags & (HEX_FRAME_DWARF_IS_ARRAY | HEX_FRAME_DWARF_IS_STRUCT)) == 0u)) {
+            sre.sr.lo = iv.lo;
+            sre.sr.hi = iv.hi;
+            sre.sr.size = size;
+            sre.sr.w = w0;
+            sre.sr.count = 1;
+            sre.sr.elem_type = et;
+            sre.sr.kind = SubRegionKind::SCALAR;
+            sre.sr.is_byref = true;
+            if (dv) { sre.sr.from_dwarf = true; sre.sr.dwarf_name = dv->name; }
+            sre.acc_idxs = touching;
+            accepted = true;
+          }
+          // Case 2: Typed Array BYREF (uniform width w0, aligned accesses & escapes)
+          if (!accepted && !et.empty() && size >= static_cast<int64_t>(w0) && (size % static_cast<int64_t>(w0)) == 0) {
+            bool all_aligned = true;
+            for (uint32_t ti = 0u; ti < touching.len && all_aligned; ++ti) {
+              if (((accesses[touching[ti]].key - iv.lo) % static_cast<int64_t>(w0)) != 0) all_aligned = false;
+            }
+            for (uint32_t ei = 0u; ei < iv.escs.len && all_aligned; ++ei) {
+              if (((escapes[iv.escs[ei]].key - iv.lo) % static_cast<int64_t>(w0)) != 0) all_aligned = false;
+            }
+            if (all_aligned && (w0 >= 2u || has_other_escs_or_rest)) {
+              sre.sr.lo = iv.lo;
+              sre.sr.hi = iv.hi;
+              sre.sr.size = size;
+              sre.sr.w = w0;
+              sre.sr.count = size / static_cast<int64_t>(w0);
+              sre.sr.elem_type = et;
+              sre.sr.kind = SubRegionKind::ARRAY;
+              sre.sr.is_byref = true;
+              if (dv) { sre.sr.from_dwarf = true; sre.sr.dwarf_name = dv->name; }
+              sre.acc_idxs = touching;
+              accepted = true;
+            }
+          }
+        }
       }
-      for (uint32_t ti = 0u; ti < touching.len; ++ti) {
-        if (!split_acc_set.push(a, touching[ti])) return -HEX_ERR_OOM;
+
+      // Case 3: ABI-aligned Struct BYREF (disjoint non-overlapping mixed-width fields inside iv)
+      if (!accepted && !iv.byte_oriented && touching.len >= 2u) {
+        struct FieldCand { int64_t rel_off; uint32_t w; bool ok; AVec<Str> types; };
+        AVec<FieldCand> fcands{};
+        for (uint32_t ti = 0u; ti < touching.len; ++ti) {
+          const Access& acc = accesses[touching[ti]];
+          int64_t ro = acc.key - iv.lo;
+          int32_t fidx = -1;
+          for (uint32_t fi = 0u; fi < fcands.len; ++fi) {
+            if (fcands[fi].rel_off == ro) { fidx = static_cast<int32_t>(fi); break; }
+          }
+          if (fidx < 0) {
+            FieldCand fc{};
+            fc.rel_off = ro;
+            fc.w = acc.w;
+            fc.ok = true;
+            if (!fc.types.push(a, acc.type)) return -HEX_ERR_OOM;
+            if (!fcands.push(a, fc)) return -HEX_ERR_OOM;
+          } else {
+            FieldCand& fc = fcands[static_cast<uint32_t>(fidx)];
+            if (fc.w != acc.w) fc.ok = false;
+            if (!vec_add_unique_str(a, fc.types, acc.type)) return -HEX_ERR_OOM;
+          }
+        }
+        // Sort fields by rel_off ascending
+        for (uint32_t i = 1u; i < fcands.len; ++i) {
+          FieldCand tmp = fcands[i];
+          uint32_t j = i;
+          while (j > 0u && fcands[j - 1u].rel_off > tmp.rel_off) { fcands[j] = fcands[j - 1u]; --j; }
+          fcands[j] = tmp;
+        }
+        bool struct_ok = (fcands.len >= 2u && fcands.len <= 16u);
+        for (uint32_t fi = 0u; fi < fcands.len && struct_ok; ++fi) {
+          const FieldCand& fc = fcands[fi];
+          if (!fc.ok || fc.w == 0u) { struct_ok = false; break; }
+          uint32_t al = c_abi_align_of(fc.w);
+          if ((fc.rel_off % static_cast<int64_t>(al)) != 0) { struct_ok = false; break; }
+          if (fi + 1u < fcands.len && fc.rel_off + static_cast<int64_t>(fc.w) > fcands[fi + 1u].rel_off) {
+            struct_ok = false; break;
+          }
+          bool has_fl = false;
+          for (uint32_t k = 0u; k < fc.types.len; ++k) if (is_float_type(fc.types[k])) has_fl = true;
+          if (has_fl && fc.types.len > 1u) { struct_ok = false; break; }
+        }
+        // Every escape in iv must point to offset 0 or an exact field offset
+        for (uint32_t ei = 0u; ei < iv.escs.len && struct_ok; ++ei) {
+          int64_t erel = escapes[iv.escs[ei]].key - iv.lo;
+          if (erel == 0) continue;
+          bool hit_f = false;
+          for (uint32_t fi = 0u; fi < fcands.len; ++fi) if (fcands[fi].rel_off == erel) { hit_f = true; break; }
+          if (!hit_f) struct_ok = false;
+        }
+        if (struct_ok) {
+          AVec<StructField> sfields{};
+          for (uint32_t fi = 0u; fi < fcands.len; ++fi) {
+            const FieldCand& fc = fcands[fi];
+            bool has_fl = false;
+            for (uint32_t k = 0u; k < fc.types.len; ++k) if (is_float_type(fc.types[k])) has_fl = true;
+            Str ftype = pick_scalar_type(fc.w, fc.types, has_fl, nullptr);
+            if (ftype.empty()) { struct_ok = false; break; }
+            StrBuf fn_sb{};
+            Str off_s = format_i64_dec(a, fc.rel_off);
+            if (off_s.empty() || !fn_sb.push_ch(a, 'f') || !fn_sb.push_str(a, off_s)) return -HEX_ERR_OOM;
+            StructField sf{fc.rel_off, fc.w, ftype, copy_str_arena(a, fn_sb.view())};
+            if (sf.name.empty() || !sfields.push(a, sf)) return -HEX_ERR_OOM;
+          }
+          if (struct_ok) {
+            sre.sr.lo = iv.lo;
+            sre.sr.hi = iv.hi;
+            sre.sr.size = size;
+            sre.sr.w = 1u;
+            sre.sr.count = 1;
+            sre.sr.kind = SubRegionKind::STRUCT;
+            sre.sr.is_byref = true;
+            sre.sr.fields = sfields;
+            if (dv) { sre.sr.from_dwarf = true; sre.sr.dwarf_name = dv->name; }
+            sre.acc_idxs = touching;
+            accepted = true;
+          }
+        }
+      }
+
+      // Case 4: Localized raw byte array ONLY for genuinely conflicting/byte-oriented bounded cluster
+      // when there are other escapes or accesses outside iv (isolating conflict from neighbors).
+      if (!accepted && !iv.from_unbounded && has_other_escs_or_rest && size > 0 && size <= 4096) {
+        sre.sr.lo = iv.lo;
+        sre.sr.hi = iv.hi;
+        sre.sr.size = size;
+        sre.sr.w = 1u;
+        sre.sr.count = size;
+        sre.sr.elem_type = str_c("uint8_t");
+        sre.sr.kind = SubRegionKind::RAW;
+        sre.sr.is_byref = true;
+        if (dv) { sre.sr.from_dwarf = true; sre.sr.dwarf_name = dv->name; }
+        sre.acc_idxs = touching;
+        accepted = true;
+      }
+
+      if (accepted) {
+        if (!sub_regions.push(a, sre)) return -HEX_ERR_OOM;
+        for (uint32_t ei = 0u; ei < iv.escs.len; ++ei) {
+          if (!split_esc_set.push(a, iv.escs[ei])) return -HEX_ERR_OOM;
+        }
+        for (uint32_t ti = 0u; ti < touching.len; ++ti) {
+          if (!split_acc_set.push(a, touching[ti])) return -HEX_ERR_OOM;
+        }
       }
     }
     if (sub_regions.len > 0u) {
@@ -2859,20 +3284,45 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     }
   }
 
-  // Allocate names for chosen slots
+  // Allocate names for chosen slots (prefer validated DWARF name when present)
   for (uint32_t ci = 0u; ci < chosen_slot_idxs.len; ++ci) {
     SlotInfo& s = slots[chosen_slot_idxs[ci]];
-    Str hx = format_hex_off(a, s.key + main_d);
-    if (hx.empty()) return -HEX_ERR_OOM;
     StrBuf nb{};
-    if (!nb.push_c(a, "local_frame_") || !nb.push_str(a, hx)) return -HEX_ERR_OOM;
-    while (used.has(nb.view())) {
-      if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM;
+    if (!s.dwarf_name.empty() && !used.has(s.dwarf_name)) {
+      if (!nb.push_str(a, s.dwarf_name)) return -HEX_ERR_OOM;
+    } else {
+      Str hx = format_hex_off(a, s.key + main_d);
+      if (hx.empty()) return -HEX_ERR_OOM;
+      if (!nb.push_c(a, "local_frame_") || !nb.push_str(a, hx)) return -HEX_ERR_OOM;
+      while (used.has(nb.view())) {
+        if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM;
+      }
     }
     Str name = copy_str_arena(a, nb.view());
     if (name.empty() || !used.insert(a, name)) return -HEX_ERR_OOM;
     s.chosen_name = name;
-    s.chosen_type = s.types[0];
+    bool has_fl = false;
+    for (uint32_t ti = 0u; ti < s.types.len; ++ti) {
+      if (is_float_type(s.types[ti])) { has_fl = true; break; }
+    }
+    bool want_signed = s.dwarf_is_signed;
+    if (!want_signed && !s.dwarf_type.empty()) {
+      Str dt = s.dwarf_type;
+      if (dt.eq_c("int") || dt.eq_c("signed int") || dt.eq_c("int32_t") ||
+          dt.eq_c("long") || dt.eq_c("long long") || dt.eq_c("int64_t") ||
+          dt.eq_c("short") || dt.eq_c("int16_t") || dt.eq_c("signed char") || dt.eq_c("int8_t")) {
+        want_signed = true;
+      }
+    }
+    if (!has_fl && want_signed) {
+      if (s.w == 1u) s.chosen_type = str_c("int8_t");
+      else if (s.w == 2u) s.chosen_type = str_c("int16_t");
+      else if (s.w == 4u) s.chosen_type = str_c("int32_t");
+      else if (s.w == 8u) s.chosen_type = str_c("int64_t");
+      else s.chosen_type = s.types[0];
+    } else {
+      s.chosen_type = s.types[0];
+    }
   }
 
   struct ReplItem {
@@ -2900,12 +3350,21 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
 
   for (uint32_t si = 0u; si < sub_regions.len; ++si) {
     SubRegionEx& sre = sub_regions[si];
-    Str idx_s = format_i64_dec(a, static_cast<int64_t>(si + 1u));
-    if (idx_s.empty()) return -HEX_ERR_OOM;
     StrBuf nb{};
-    if (!nb.push_c(a, "stack_buf_") || !nb.push_str(a, idx_s)) return -HEX_ERR_OOM;
-    while (used.has(nb.view())) {
-      if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM;
+    if (sre.sr.from_dwarf && !sre.sr.dwarf_name.empty() && !used.has(sre.sr.dwarf_name)) {
+      if (!nb.push_str(a, sre.sr.dwarf_name)) return -HEX_ERR_OOM;
+    } else if (sre.sr.kind == SubRegionKind::SCALAR) {
+      Str hx = format_hex_off(a, sre.sr.lo + main_d);
+      if (hx.empty() || !nb.push_c(a, "local_var_") || !nb.push_str(a, hx)) return -HEX_ERR_OOM;
+      while (used.has(nb.view())) { if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM; }
+    } else if (sre.sr.kind == SubRegionKind::STRUCT) {
+      Str hx = format_hex_off(a, sre.sr.lo + main_d);
+      if (hx.empty() || !nb.push_c(a, "local_s_") || !nb.push_str(a, hx)) return -HEX_ERR_OOM;
+      while (used.has(nb.view())) { if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM; }
+    } else {
+      Str idx_s = format_i64_dec(a, static_cast<int64_t>(si + 1u));
+      if (idx_s.empty() || !nb.push_c(a, "stack_buf_") || !nb.push_str(a, idx_s)) return -HEX_ERR_OOM;
+      while (used.has(nb.view())) { if (!nb.push_ch(a, '_')) return -HEX_ERR_OOM; }
     }
     Str sn = copy_str_arena(a, nb.view());
     if (sn.empty() || !used.insert(a, sn)) return -HEX_ERR_OOM;
@@ -2913,17 +3372,55 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
 
     for (uint32_t k = 0u; k < sre.acc_idxs.len; ++k) {
       const Access& acc = accesses[sre.acc_idxs[k]];
-      int64_t eidx = (acc.key - sre.sr.lo) / static_cast<int64_t>(sre.sr.w);
-      Str es = format_i64_dec(a, eidx);
-      if (es.empty()) return -HEX_ERR_OOM;
-      bool same = acc.is_store || acc.type.eq(sre.sr.elem_type) ||
-                  (acc.type.eq_c("uint64_t") && sre.sr.elem_type.eq_c("uint64"));
       StrBuf sb{};
-      if (!same) {
-        if (!sb.push_c(a, "((") || !sb.push_str(a, acc.type) || !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+      if (sre.sr.kind == SubRegionKind::SCALAR) {
+        bool same = acc.is_store || acc.type.eq(sre.sr.elem_type) ||
+                    (acc.type.eq_c("uint64_t") && sre.sr.elem_type.eq_c("uint64"));
+        if (!same) {
+          if (!sb.push_c(a, "((") || !sb.push_str(a, acc.type) || !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+        }
+        if (!sb.push_str(a, sn)) return -HEX_ERR_OOM;
+        if (!same && !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+      } else if (sre.sr.kind == SubRegionKind::STRUCT) {
+        int64_t rel = acc.key - sre.sr.lo;
+        const StructField* sf = nullptr;
+        for (uint32_t fi = 0u; fi < sre.sr.fields.len; ++fi) {
+          if (sre.sr.fields[fi].rel_off == rel) { sf = &sre.sr.fields[fi]; break; }
+        }
+        if (!sf) return 0;
+        bool same = acc.is_store || acc.type.eq(sf->type) ||
+                    (acc.type.eq_c("uint64_t") && sf->type.eq_c("uint64"));
+        if (!same) {
+          if (!sb.push_c(a, "((") || !sb.push_str(a, acc.type) || !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+        }
+        if (!sb.push_str(a, sn) || !sb.push_ch(a, '.') || !sb.push_str(a, sf->name)) return -HEX_ERR_OOM;
+        if (!same && !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+      } else if (sre.sr.kind == SubRegionKind::RAW) {
+        int64_t bo = acc.key - sre.sr.lo;
+        if (acc.w == 1u) {
+          Str bos = format_i64_dec(a, bo);
+          if (bos.empty()) return -HEX_ERR_OOM;
+          if (!sb.push_str(a, sn) || !sb.push_ch(a, '[') || !sb.push_str(a, bos) || !sb.push_ch(a, ']')) return -HEX_ERR_OOM;
+        } else {
+          if (!sb.push_c(a, "*(") || !sb.push_str(a, acc.type) || !sb.push_c(a, " *)(") || !sb.push_str(a, sn)) return -HEX_ERR_OOM;
+          if (bo != 0) {
+            Str bos = format_i64_dec(a, bo);
+            if (bos.empty() || !sb.push_c(a, " + ") || !sb.push_str(a, bos)) return -HEX_ERR_OOM;
+          }
+          if (!sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+        }
+      } else {
+        int64_t eidx = (acc.key - sre.sr.lo) / static_cast<int64_t>(sre.sr.w);
+        Str es = format_i64_dec(a, eidx);
+        if (es.empty()) return -HEX_ERR_OOM;
+        bool same = acc.is_store || acc.type.eq(sre.sr.elem_type) ||
+                    (acc.type.eq_c("uint64_t") && sre.sr.elem_type.eq_c("uint64"));
+        if (!same) {
+          if (!sb.push_c(a, "((") || !sb.push_str(a, acc.type) || !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+        }
+        if (!sb.push_str(a, sn) || !sb.push_ch(a, '[') || !sb.push_str(a, es) || !sb.push_ch(a, ']')) return -HEX_ERR_OOM;
+        if (!same && !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
       }
-      if (!sb.push_str(a, sn) || !sb.push_ch(a, '[') || !sb.push_str(a, es) || !sb.push_ch(a, ']')) return -HEX_ERR_OOM;
-      if (!same && !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
       if (!repls.push(a, ReplItem{acc.rec_idx, acc.at, acc.len, sb.view()})) return -HEX_ERR_OOM;
     }
   }
@@ -3043,12 +3540,19 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
               const SubRegion& sr = sub_regions[si].sr;
               if (key >= sr.lo && key < sr.hi) {
                 matched_sr = true;
-                if (((key - sr.lo) % static_cast<int64_t>(sr.w)) != 0) { ok = false; break; }
+                if (sr.kind == SubRegionKind::ARRAY && ((key - sr.lo) % static_cast<int64_t>(sr.w)) != 0) {
+                  ok = false; break;
+                }
                 Str at_s = format_subregion_at(a, sr, key);
-                if (at_s.empty()) return -HEX_ERR_OOM;
-                StrBuf tb{};
-                if (!tb.push_c(a, "(uintptr_t)(") || !tb.push_str(a, at_s) || !tb.push_ch(a, ')')) return -HEX_ERR_OOM;
-                repl = tb.view();
+                if (at_s.empty()) { ok = false; break; }
+                bool is_reexec = (args->opt_flags & HEX_FRAME_OPT_REEXECUTABLE) != 0u;
+                if (can_omit_uintptr_on_call_arg(r.code, am.start, am.end, is_reexec)) {
+                  repl = at_s;
+                } else {
+                  StrBuf tb{};
+                  if (!tb.push_c(a, "(uintptr_t)(") || !tb.push_str(a, at_s) || !tb.push_ch(a, ')')) return -HEX_ERR_OOM;
+                  repl = tb.view();
+                }
                 break;
               }
             }
@@ -3161,13 +3665,47 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
   // Final decl order: subRegions[0..M-1] -> region -> chosen[0..K-1]
   for (uint32_t si = 0u; si < sub_regions.len; ++si) {
     const SubRegion& sr = sub_regions[si].sr;
-    Str cnt_s = format_i64_dec(a, sr.count);
     Str hx_s = format_hex_off(a, sr.lo + main_d);
-    if (cnt_s.empty() || hx_s.empty()) return -HEX_ERR_OOM;
+    if (hx_s.empty()) return -HEX_ERR_OOM;
     StrBuf cs{}, cm{};
-    if (!cs.push_str(a, sr.elem_type) || !cs.push_ch(a, ' ') || !cs.push_str(a, sr.name) ||
-        !cs.push_ch(a, '[') || !cs.push_str(a, cnt_s) || !cs.push_c(a, "] = {0};")) return -HEX_ERR_OOM;
+    if (sr.kind == SubRegionKind::SCALAR) {
+      Str decl_ty = sr.elem_type.eq_c("uint64_t") ? str_c("uint64") : sr.elem_type;
+      if (!cs.push_str(a, decl_ty) || !cs.push_ch(a, ' ') || !cs.push_str(a, sr.name) ||
+          !cs.push_c(a, " = 0;")) return -HEX_ERR_OOM;
+    } else if (sr.kind == SubRegionKind::STRUCT) {
+      if (!cs.push_c(a, "struct { ")) return -HEX_ERR_OOM;
+      int64_t cur_off = 0;
+      uint32_t pad_no = 0u;
+      for (uint32_t fi = 0u; fi < sr.fields.len; ++fi) {
+        const StructField& sf = sr.fields[fi];
+        if (sf.rel_off > cur_off) {
+          Str ps = format_i64_dec(a, sf.rel_off - cur_off);
+          Str pn = format_i64_dec(a, static_cast<int64_t>(pad_no++));
+          if (ps.empty() || pn.empty() || !cs.push_c(a, "uint8_t _pad_") || !cs.push_str(a, pn) ||
+              !cs.push_ch(a, '[') || !cs.push_str(a, ps) || !cs.push_c(a, "]; ")) return -HEX_ERR_OOM;
+        }
+        Str fty = sf.type.eq_c("uint64_t") ? str_c("uint64") : sf.type;
+        if (!cs.push_str(a, fty) || !cs.push_ch(a, ' ') || !cs.push_str(a, sf.name) ||
+            !cs.push_c(a, "; ")) return -HEX_ERR_OOM;
+        cur_off = sf.rel_off + static_cast<int64_t>(sf.w);
+      }
+      if (cur_off < sr.size) {
+        Str ps = format_i64_dec(a, sr.size - cur_off);
+        if (ps.empty() || !cs.push_c(a, "uint8_t _pad_end[") || !cs.push_str(a, ps) ||
+            !cs.push_c(a, "]; ")) return -HEX_ERR_OOM;
+      }
+      if (!cs.push_c(a, "} ") || !cs.push_str(a, sr.name) || !cs.push_c(a, " = {0};")) return -HEX_ERR_OOM;
+    } else if (sr.kind == SubRegionKind::RAW) {
+      Str sz_s = format_i64_dec(a, sr.size);
+      if (sz_s.empty() || !cs.push_c(a, "_Alignas(16) uint8_t ") || !cs.push_str(a, sr.name) ||
+          !cs.push_ch(a, '[') || !cs.push_str(a, sz_s) || !cs.push_c(a, "] = {0};")) return -HEX_ERR_OOM;
+    } else {
+      Str cnt_s = format_i64_dec(a, sr.count);
+      if (cnt_s.empty() || !cs.push_str(a, sr.elem_type) || !cs.push_ch(a, ' ') || !cs.push_str(a, sr.name) ||
+          !cs.push_ch(a, '[') || !cs.push_str(a, cnt_s) || !cs.push_c(a, "] = {0};")) return -HEX_ERR_OOM;
+    }
     if (!cm.push_c(a, "// [sp+0x") || !cm.push_str(a, hx_s) || !cm.push_ch(a, ']')) return -HEX_ERR_OOM;
+    if (sr.is_byref && !cm.push_c(a, " BYREF")) return -HEX_ERR_OOM;
     if (!push_decl(cs.view(), cm.view(), false, 0)) return -HEX_ERR_OOM;
   }
   if (has_region) {

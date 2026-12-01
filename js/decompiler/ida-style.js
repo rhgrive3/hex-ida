@@ -65,7 +65,8 @@ import { knownCallSignature } from './call-prototypes.js';
  * `null` or `undefined` (or throwing) bails out cleanly without modifying lines.
  */
 // Integration import slots (1 line per lane):
-import { rewritePointers } from './ida-pointers.js';
+import * as idaPointersMod from './ida-pointers.js';
+const { rewritePointers } = idaPointersMod;
 import { structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout } from './ida-layout.js';
@@ -2822,7 +2823,11 @@ function idaStyleCore(lines, options) {
   const rawLinesArr = Array.isArray(lines) ? lines : [];
   const hasAllmanStateMachine = rawLinesArr.some((l) => /\b__hex_state\b/.test(lineText(l)))
     && rawLinesArr.some((l) => /^[ \t]+\{\s*$/.test(lineText(l)));
-  const wasmRes = hasAllmanStateMachine ? undefined : idaStyleCoreWasm(lines, options, {
+  const dwarfStackVars = options?.dwarfStackVars ?? options?.functionDwarfTypes?.stackVars ?? null;
+  const wasmOpts = dwarfStackVars && !options?.dwarfStackVars
+    ? { ...options, dwarfStackVars }
+    : options;
+  const wasmRes = hasAllmanStateMachine ? undefined : idaStyleCoreWasm(lines, wasmOpts, {
     applyStringAt: (body, opts) => {
       applyStringAtToBody(body, opts);
       return body;
@@ -2836,7 +2841,17 @@ function idaStyleCore(lines, options) {
         options: opts,
       }, body),
   });
-  if (wasmRes !== undefined) return wasmRes;
+  if (wasmRes !== undefined) {
+    if (
+      wasmRes !== null
+      && typeof idaPointersMod.rewriteDwarfStructsOnLines === 'function'
+      && (options?.dwarfTypes || options?.functionDwarfTypes || options?.dwarfGlobals?.size || options?.inferredParamStructs?.size)
+    ) {
+      const dwarfOut = idaPointersMod.rewriteDwarfStructsOnLines(wasmRes, wasmOpts);
+      if (Array.isArray(dwarfOut)) return dwarfOut;
+    }
+    return wasmRes;
+  }
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
   // leaves a huge function less folded; it keeps the iPad UI responsive.
@@ -2943,11 +2958,43 @@ function idaStyleCore(lines, options) {
   }
   // stack slots of the emulated frame become locals where nothing else can reach them
   if (options.promoteFrame !== false) {
-    const frameOpts = options && options._engine != null ? { _engine: options._engine } : null;
-    const unguarded = dropStackProtector(body, frameOpts);
-    if (unguarded) body = unguarded;
+    const frameOpts = {
+      ...(options && options._engine != null ? { _engine: options._engine } : {}),
+      reexecutable,
+      ...(dwarfStackVars ? { dwarfStackVars } : {}),
+    };
+    if (!reexecutable) {
+      const unguarded = dropStackProtector(body, frameOpts);
+      if (unguarded) body = unguarded;
+    }
+    const unmaskedScanf = new Map();
+    for (let i = 0; i < body.length; i++) {
+      const r = body[i];
+      if (!r.blank && !r.removed && Array.isArray(r.lits) && r.lits.length > 0 &&
+          r.code.includes('scanf(') && r.code.includes('__hexlit')) {
+        unmaskedScanf.set(r, { code: r.code, lits: r.lits });
+        r.code = unmask(r.code, r.lits);
+      }
+    }
     const promoted = promoteStackSlots(body, bodyIndent, frameOpts);
-    if (promoted) body = promoted;
+    if (promoted) {
+      if (unmaskedScanf.size > 0) {
+        for (let i = 0; i < promoted.length; i++) {
+          const r = promoted[i];
+          if (!r.blank && !r.removed && r.code.includes('scanf(') && (r.code.includes('"') || r.code.includes("'"))) {
+            const m = mask(r.code);
+            r.code = m.code;
+            r.lits = m.lits;
+          }
+        }
+      }
+      body = promoted;
+    } else if (unmaskedScanf.size > 0) {
+      for (const [r, saved] of unmaskedScanf) {
+        r.code = saved.code;
+        r.lits = saved.lits;
+      }
+    }
   }
 
   // condition flags back to comparisons (before anything reads the records)
@@ -4194,9 +4241,14 @@ function idaStyleCore(lines, options) {
   let next = 1;
   const bodyIdxMap = new Map();
   for (let i = 0; i < body.length; i++) bodyIdxMap.set(body[i], i);
+  const protectedDwarfNames = new Set(
+    Array.isArray(dwarfStackVars)
+      ? dwarfStackVars.map((v) => v?.name).filter((n) => typeof n === 'string' && n.length > 0)
+      : [],
+  );
   const declOrder = [...decls].sort((x, y) => (bodyIdxMap.get(x[1].rec) ?? -1) - (bodyIdxMap.get(y[1].rec) ?? -1));
   for (const [name, d] of declOrder) {
-    if (d.removed || !RENAMEABLE_RE.test(name) || sig.params.has(name)) continue;
+    if (d.removed || !RENAMEABLE_RE.test(name) || sig.params.has(name) || protectedDwarfNames.has(name)) continue;
     let v;
     do { v = `v${next++}`; } while ((used.has(v) && !decls.has(v)) || sig.params.has(v));
     rename.set(name, v);
@@ -4234,8 +4286,14 @@ function idaStyleCore(lines, options) {
     }
   }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
-  if ((!reexecutable || options.dwarfTypes) && body.length <= 1500 && !overBudget()) {
+  if (body.length <= 1500 && !overBudget()) {
     const nowSig = parseSignature(sigRec.code) ?? sig;
+    const ptrOpts = {
+      ...options,
+      reexecutable,
+      inferStructs: options.inferStructs !== false,
+      ...(dwarfStackVars ? { dwarfStackVars } : {}),
+    };
     const ptrRes = runStageHook(options, 'rewritePointers', {
       recs: live(),
       declRecs: [...decls.values()].filter((d) => !d.removed).map((d) => d.rec),
@@ -4245,7 +4303,7 @@ function idaStyleCore(lines, options) {
       openRec: recs[open],
       closeRec: recs[close],
       bodyIndent,
-      options,
+      options: ptrOpts,
     }, null);
     if (ptrRes) {
       body = ptrRes;
@@ -6255,18 +6313,26 @@ function foldDwarfPtrParamShadows(lines) {
     const pClose = sigText.lastIndexOf(')');
     if (pOpen >= 0 && pClose > pOpen) {
       for (const part of sigText.slice(pOpen + 1, pClose).split(',')) {
-        const pm = /^(?:const\s+|volatile\s+)*(?:unsigned\s+|signed\s+)?(int|int32_t|uint32_t|uint32|int32|char|uint8_t|int8_t|uint64|uint64_t|int64_t|long|short|uint16_t|int16_t)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(part.trim());
-        if (!pm) continue;
-        const base = pm[1];
-        const pname = pm[2];
-        if (/^(?:int|int32_t|uint32_t|uint32|int32)$/.test(base)) {
-          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int32(?:_t)?|int)', size: 4 });
-        } else if (/^(?:char|uint8_t|int8_t)$/.test(base)) {
-          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int8_t|char)', size: 1 });
-        } else if (/^(?:uint64|uint64_t|int64_t|long)$/.test(base)) {
-          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int64(?:_t)?)', size: 8 });
-        } else if (/^(?:short|uint16_t|int16_t)$/.test(base)) {
-          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int16_t|short)', size: 2 });
+        const trimmedPart = part.trim();
+        const isConstPtr = /^const\b/.test(trimmedPart);
+        const pm = /^(?:const\s+|volatile\s+)*(?:unsigned\s+|signed\s+)?(int|int32_t|uint32_t|uint32|int32|char|uint8_t|int8_t|uint64|uint64_t|int64_t|long|short|uint16_t|int16_t)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmedPart);
+        if (pm) {
+          const base = pm[1];
+          const pname = pm[2];
+          if (/^(?:int|int32_t|uint32_t|uint32|int32)$/.test(base)) {
+            ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int32(?:_t)?|int)', size: 4, isConst: isConstPtr });
+          } else if (/^(?:char|uint8_t|int8_t)$/.test(base)) {
+            ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int8_t|char)', size: 1, isConst: isConstPtr });
+          } else if (/^(?:uint64|uint64_t|int64_t|long)$/.test(base)) {
+            ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int64(?:_t)?)', size: 8, isConst: isConstPtr });
+          } else if (/^(?:short|uint16_t|int16_t)$/.test(base)) {
+            ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int16_t|short)', size: 2, isConst: isConstPtr });
+          }
+          continue;
+        }
+        const gm = /^(?:const\s+|volatile\s+)*(?:void|(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*|hex_s_[0-9a-f]{8})\s*\*\s*(?:const\s+|restrict\s+)*([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmedPart);
+        if (gm) {
+          ptrElemMap.set(gm[1], { derefRe: null, size: 0, isConst: isConstPtr });
         }
       }
     }
@@ -6281,7 +6347,7 @@ function foldDwarfPtrParamShadows(lines) {
       if (!sm) continue;
       const [, , v, p] = sm;
       const info = ptrElemMap.get(p);
-      if (!info) continue;
+      if (!info || !info.derefRe) continue;
       const vWord = new RegExp(`\\b${v}\\b`, 'g');
       const vMut = new RegExp(`^\\s*${v}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|\\b${v}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${v}\\b`);
       const vDerefBare = new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*${v}\\b`, 'g');
@@ -6317,19 +6383,25 @@ function foldDwarfPtrParamShadows(lines) {
       let nj = tj;
       for (const [p, info] of ptrElemMap) {
         if (!nj.includes(p)) continue;
-        nj = nj.replace(new RegExp(`\\(\\s*(${info.derefRe}\\s*\\*)\\s*\\)\\s*\\(uint64\\)\\(uintptr_t\\)\\s*${p}\\b`, 'g'), `($1)${p}`);
-        if (info.size > 1) {
-          const sh = info.size === 2 ? 1 : (info.size === 4 ? 2 : (info.size === 8 ? 3 : 0));
-          nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*${p}\\b`, 'g'), `*${p}`);
-          nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${p}\\s*\\+\\s*(\\d+)\\s*\\)`, 'g'),
-            (all, off) => (Number(off) % info.size === 0 ? `${p}[${Number(off) / info.size}]` : all));
-          nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${p}\\s*\\+\\s*(?:\\((?:int32_t|int64_t|uint32_t|uint64_t)\\))?([A-Za-z_][A-Za-z0-9_]*)\\s*\\*\\s*${info.size}\\s*\\)`, 'g'), `${p}[$1]`);
-          if (sh > 0) {
-            nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${p}\\s*\\+\\s*\\(\\s*(?:\\((?:int32_t|int64_t|uint32_t|uint64_t)\\))?([A-Za-z_][A-Za-z0-9_]*)\\s*<<\\s*${sh}\\s*\\)\\s*\\)`, 'g'), `${p}[$1]`);
+        if (info.derefRe) {
+          nj = nj.replace(new RegExp(`\\(\\s*(${info.derefRe}\\s*\\*)\\s*\\)\\s*\\(uint64\\)\\(uintptr_t\\)\\s*${p}\\b`, 'g'), `($1)${p}`);
+          if (info.size > 1) {
+            const sh = info.size === 2 ? 1 : (info.size === 4 ? 2 : (info.size === 8 ? 3 : 0));
+            nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\)\\s*${p}\\b`, 'g'), `*${p}`);
+            nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\)\\s*\\(\\s*${p}\\s*\\+\\s*(\\d+)\\s*\\)`, 'g'),
+              (all, off) => (Number(off) % info.size === 0 ? `${p}[${Number(off) / info.size}]` : all));
+            nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\)\\s*\\(\\s*${p}\\s*\\+\\s*(?:\\((?:int32_t|int64_t|uint32_t|uint64_t)\\))?([A-Za-z_][A-Za-z0-9_]*)\\s*\\*\\s*${info.size}\\s*\\)`, 'g'), `${p}[$1]`);
+            if (sh > 0) {
+              nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\)\\s*\\(\\s*${p}\\s*\\+\\s*\\(\\s*(?:\\((?:int32_t|int64_t|uint32_t|uint64_t)\\))?([A-Za-z_][A-Za-z0-9_]*)\\s*<<\\s*${sh}\\s*\\)\\s*\\)`, 'g'), `${p}[$1]`);
+            }
           }
         }
-        // Any typed pointer parameter converts implicitly to void * / const void * in C
-        nj = nj.replace(new RegExp(`\\((?:const\\s+)?void\\s*\\*\\)\\s*${p}\\b`, 'g'), p);
+        // C11-safe void* / const void* elision: never drop const when targeting non-const void *.
+        if (info.isConst) {
+          nj = nj.replace(new RegExp(`\\(const\\s+void\\s*\\*\\)\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?${p}\\b`, 'g'), p);
+        } else {
+          nj = nj.replace(new RegExp(`\\((?:const\\s+)?void\\s*\\*\\)\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?${p}\\b`, 'g'), p);
+        }
       }
       if (nj !== tj) out[i] = setText(out[i], nj);
     }

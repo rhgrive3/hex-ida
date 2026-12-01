@@ -25,15 +25,15 @@ const ELEM_SIZE = new Map([
   ['int64_t', 8], ['uint64_t', 8], ['uint64', 8],
   ['long', 8], ['unsigned long', 8], ['long long', 8], ['unsigned long long', 8],
   ['double', 8], ['size_t', 8], ['uintptr_t', 8],
-  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16],
+  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
 ]);
 
 const INT64_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t)$/;
 const SIGNED32_TYPE_RE = /^(?:int|int32_t|int32|__int32)$/;
 const UNSIGNED32_TYPE_RE = /^(?:unsigned\s+int|uint32_t|uint32|unsigned\s+__int32)$/;
-const INT_RET_RE = /^(?:(?:unsigned|signed)\s+)?(?:__int(?:8|16|32|64)|int|char|short|long(?:\s+long)?|uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)_t|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD)$/;
+const INT_RET_RE = /^(?:(?:unsigned|signed)\s+)?(?:__int(?:8|16|32|64)|int|char|short|long(?:\s+long)?|uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64|128)(?:_t)?|__u?int128_t|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD)$/;
 
-const DEREF_TYPE_SRC = String.raw`(?:const\s+)?(?:unsigned\s+__int(?:8|16|32|64|128)|signed\s+char|unsigned\s+(?:char|short|int|long(?:\s+long)?)|long\s+long|__int(?:8|16|32|64|128)|uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)_t|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|long|float|double)`;
+const DEREF_TYPE_SRC = String.raw`(?:const\s+)?(?:unsigned\s+__int(?:8|16|32|64|128)|signed\s+char|unsigned\s+(?:char|short|int|long(?:\s+long)?)|long\s+long|__int(?:8|16|32|64|128)|__u?int128_t|uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64|128)(?:_t)?|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|long|float|double)`;
 const CAST_PTR_TYPE_SRC = String.raw`(?:const\s+)?(?:void|${DEREF_TYPE_SRC})`;
 
 const KEYWORDS = new Set([
@@ -383,7 +383,7 @@ const CANON_ELEM_TYPE = new Map([
   ['_WORD', 'u16'], ['unsigned __int16', 'u16'], ['uint16_t', 'u16'], ['uint16', 'u16'], ['unsigned short', 'u16'],
   ['_DWORD', 'u32'], ['unsigned __int32', 'u32'], ['uint32_t', 'u32'], ['uint32', 'u32'], ['unsigned int', 'u32'],
   ['_QWORD', 'u64'], ['unsigned __int64', 'u64'], ['uint64_t', 'u64'], ['uint64', 'u64'], ['uintptr_t', 'u64'], ['size_t', 'u64'],
-  ['_OWORD', 'u128'], ['unsigned __int128', 'u128'],
+  ['_OWORD', 'u128'], ['unsigned __int128', 'u128'], ['uint128', 'u128'], ['__uint128_t', 'u128'],
   ['__int32', 's32'], ['int32_t', 's32'], ['int32', 's32'], ['int', 's32'],
   ['__int64', 's64'], ['int64_t', 's64'], ['long', 's64'], ['long long', 's64'],
   ['__int16', 's16'], ['int16_t', 's16'], ['short', 's16'],
@@ -408,7 +408,7 @@ const DEREF_INT_WIDTH = new Map([
   ['int64_t', 8], ['uint64_t', 8], ['uint64', 8],
   ['long', 8], ['unsigned long', 8], ['long long', 8], ['unsigned long long', 8],
   ['size_t', 8], ['uintptr_t', 8],
-  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16],
+  ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
 ]);
 
 function sameDerefWidth(a, b) {
@@ -563,27 +563,33 @@ function isUnaryExpr(s) {
 
 function findFunctionSpan(recs) {
   let sigIdx = -1;
-  for (let i = 0; i < recs.length - 1; i++) {
+  let openIdx = -1;
+  for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
     if (!r || r.removed || r.blank) continue;
-    const code = r.code ?? '';
+    const code = (r.code ?? '').trim();
+    const isKrInlineBrace = /\)\s*\{$/.test(code);
+    const sigPart = isKrInlineBrace ? code.replace(/\s*\{$/, '').trim() : code;
     const isSig = r.kind === 'sig'
-      || (/^[A-Za-z_][\w\s*:<>,~()&'\[\]-]*\s*\(.*\)$/.test(code)
-          && !KEYWORDS.has(code.split(/[\s(]/)[0])
-          && !code.endsWith(';'));
+      || (/^[A-Za-z_][\w\s*:<>,~()&'\[\]-]*\s*\(.*\)$/.test(sigPart)
+          && !KEYWORDS.has(sigPart.split(/[\s(]/)[0])
+          && !sigPart.endsWith(';'));
     if (!isSig) continue;
+    if (isKrInlineBrace) {
+      sigIdx = i;
+      openIdx = i;
+      break;
+    }
     let j = i + 1;
     while (j < recs.length && (recs[j].removed || recs[j].blank)) j++;
     if (j < recs.length && recs[j].code === '{') {
       sigIdx = i;
+      openIdx = j;
       break;
     }
     if (r.kind === 'sig') return null;
   }
-  if (sigIdx < 0) return null;
-  let openIdx = sigIdx + 1;
-  while (openIdx < recs.length && (recs[openIdx].removed || recs[openIdx].blank)) openIdx++;
-  if (openIdx >= recs.length || recs[openIdx].code !== '{') return null;
+  if (sigIdx < 0 || openIdx < 0) return null;
 
   let closeIdx = -1;
   for (let i = recs.length - 1; i > openIdx; i--) {
@@ -595,7 +601,8 @@ function findFunctionSpan(recs) {
   return { sigIdx, openIdx, closeIdx };
 }
 
-function parseSignature(code) {
+function parseSignature(rawCode) {
+  const code = String(rawCode ?? '').replace(/\s*\{\s*$/, '');
   const parens = findSigParamParens(code);
   if (!parens) return null;
   const { open, close } = parens;
@@ -1256,7 +1263,231 @@ function extractStructNameFromPtrType(typeStr, dwarfMap) {
   return { structName: def.name, def, isConst };
 }
 
-function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, derefIsFloat, depth = 0) {
+
+/* ── Canonical FNV-1a inferred struct helpers (Section 2F #1) ────────── */
+
+function fnv1a32Hex(asciiStr) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < asciiStr.length; i++) {
+    h ^= asciiStr.charCodeAt(i) & 0xff;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function canonicalFieldKind(cType, isFloat = false, isPtr = false) {
+  if (isPtr || /\*\s*$/.test(String(cType || ''))) return 'p';
+  const t = String(cType || '').trim();
+  if (isFloat || t === 'float' || t === 'double') return 'f';
+  if (/^(?:int(?:8|16|32|64|128)(?:_t)?|__int(?:8|16|32|64|128)|signed\b|int\b|short\b|long\b|char\b)/.test(t)) return 'i';
+  return 'u';
+}
+
+function inferredFieldCType(size, kind, preferredType = null) {
+  if (preferredType && /^(?:u?int(?:8|16|32|64|128)(?:_t)?|int|float|double|char|void\s*\*)$/.test(preferredType.trim())) {
+    return preferredType.trim();
+  }
+  if (kind === 'p') return 'void *';
+  if (kind === 'f') return size === 4 ? 'float' : 'double';
+  if (kind === 'i') {
+    if (size === 1) return 'int8_t';
+    if (size === 2) return 'int16_t';
+    if (size === 4) return 'int32_t';
+    if (size === 8) return 'int64_t';
+    if (size === 16) return 'int128';
+  }
+  if (size === 1) return 'uint8_t';
+  if (size === 2) return 'uint16_t';
+  if (size === 4) return 'uint32_t';
+  if (size === 8) return 'uint64_t';
+  if (size === 16) return 'uint128';
+  return 'uint8_t';
+}
+
+export function buildCanonicalInferredStruct(rawFields) {
+  if (!Array.isArray(rawFields) || rawFields.length === 0) return null;
+  const byOff = new Map();
+  for (const f of rawFields) {
+    if (!f || !Number.isInteger(f.offset) || f.offset < 0) continue;
+    const sz = Number(f.size || 0);
+    if (sz <= 0 || ![1, 2, 4, 8, 16].includes(sz)) return null;
+    const kind = f.kind || canonicalFieldKind(f.cType || f.type, f.isFloat, f.isPointer);
+    const prev = byOff.get(f.offset);
+    if (prev) {
+      if (prev.size !== sz || prev.kind !== kind) return null;
+      continue;
+    }
+    byOff.set(f.offset, {
+      offset: f.offset,
+      size: sz,
+      kind,
+      cType: inferredFieldCType(sz, kind, f.cType),
+      name: f.name || `f${f.offset.toString(16)}`,
+    });
+  }
+  const fields = [...byOff.values()].sort((a, b) => a.offset - b.offset);
+  if (fields.length === 0) return null;
+  for (let i = 1; i < fields.length; i++) {
+    if (fields[i - 1].offset + fields[i - 1].size > fields[i].offset) return null;
+  }
+  const canon = fields.map((f) => `${f.offset}:${f.size}:${f.kind};`).join('');
+  const hash8 = fnv1a32Hex(canon);
+  const structName = `hex_s_${hash8}`;
+  const guard = `HEX_S_${hash8.toUpperCase()}_DEFINED`;
+  let needsPacked = false;
+  for (const f of fields) {
+    const align = Math.min(f.size, 8);
+    if (align > 1 && f.offset % align !== 0) { needsPacked = true; break; }
+  }
+  const lines = [
+    `#ifndef ${guard}`,
+    `#define ${guard}`,
+    needsPacked ? `typedef struct __attribute__((packed)) ${structName} {` : `typedef struct ${structName} {`,
+  ];
+  let cur = 0;
+  for (const f of fields) {
+    if (f.offset > cur) {
+      lines.push(`    uint8_t __pad_${cur.toString(16)}[${f.offset - cur}];`);
+      cur = f.offset;
+    }
+    const ct = inferredFieldCType(f.size, f.kind, f.cType);
+    const decl = ct.endsWith('*') ? `${ct}${f.name};` : `${ct} ${f.name};`;
+    lines.push(`    ${decl}`);
+    cur += f.size;
+  }
+  lines.push(`} ${structName};`);
+  lines.push('#endif');
+  return {
+    hash8,
+    structName,
+    byteSize: cur,
+    fields,
+    typedefText: lines.join('\n'),
+  };
+}
+
+export function mergeInferredStructLayouts(aLayout, bLayout) {
+  if (!aLayout) return bLayout || null;
+  if (!bLayout) return aLayout || null;
+  const combined = [...(aLayout.fields || []), ...(bLayout.fields || [])];
+  return buildCanonicalInferredStruct(combined) || aLayout;
+}
+
+function inferredStructToDwarfDef(layout) {
+  if (!layout || !layout.structName || !Array.isArray(layout.fields)) return null;
+  return {
+    name: layout.structName,
+    kind: 'struct',
+    byteSize: layout.byteSize || 0,
+    isInferredHexStruct: true,
+    hash8: layout.hash8,
+    typedefText: layout.typedefText || null,
+    fields: layout.fields.map((f) => ({
+      name: f.name || `f${f.offset.toString(16)}`,
+      offset: f.offset,
+      size: f.size,
+      type: f.cType || inferredFieldCType(f.size, f.kind),
+      isFloat: f.kind === 'f',
+      isPointer: f.kind === 'p',
+      isArray: false,
+      isStruct: false,
+      isBitfield: false,
+    })),
+  };
+}
+
+/* ── Multi-dimensional DWARF field & array resolution ────────────────── */
+
+function computeDimStrides(dims, elemSize) {
+  if (!Array.isArray(dims) || dims.length === 0 || !(elemSize > 0)) return null;
+  const strides = new Array(dims.length);
+  let stride = elemSize;
+  for (let i = dims.length - 1; i >= 0; i--) {
+    strides[i] = stride;
+    const d = Number(dims[i] || 0);
+    if (d <= 0 && i > 0) return null;
+    if (d > 0) stride *= d;
+  }
+  return strides;
+}
+
+function decomposeConstMultiDimIndices(relBytes, dims, elemSize) {
+  const strides = computeDimStrides(dims, elemSize);
+  if (!strides) return null;
+  let rem = relBytes;
+  const indices = [];
+  for (let i = 0; i < dims.length; i++) {
+    const st = strides[i];
+    const idx = Math.floor(rem / st);
+    rem %= st;
+    const bound = Number(dims[i] || 0);
+    if (idx < 0 || (bound > 0 && idx >= bound)) return null;
+    indices.push(idx);
+  }
+  return { indices, rem };
+}
+
+function formatIndicesSuffix(indices) {
+  return indices.map((x) => `[${x}]`).join('');
+}
+
+function resolveMultiDimDynamicAccess(baseExpr, dims, elemSize, dynTerms, constOff, derefSize, varTypes, derefElem = null) {
+  const strides = computeDimStrides(dims, elemSize);
+  if (!strides) return null;
+  // Special case: 1D array
+  if (dims.length === 1) {
+    const div = divideOffsetsBySize(dynTerms, BigInt(elemSize), varTypes);
+    if (!div) return null;
+    const cOff = Number(constOff);
+    if (cOff % elemSize !== 0) return null;
+    const cIdx = cOff / elemSize;
+    let idxText = div.isZero ? String(cIdx) : (cIdx === 0 ? div.text : (cIdx > 0 ? `${div.text} + ${cIdx}` : `${div.text} - ${-cIdx}`));
+    if (derefSize === elemSize) return { expr: `${baseExpr}[${idxText}]`, isVecBoundary: false };
+    if (derefSize === 16 && elemSize < 16 && derefElem) {
+      return { expr: `*(${derefElem} *)&${baseExpr}[${idxText}]`, isVecBoundary: true };
+    }
+    return null;
+  }
+
+  // Multi-D: assign each additive dynamic term to the highest dimension stride that divides it
+  const dimExprParts = Array.from({ length: dims.length }, () => []);
+  for (const term of dynTerms) {
+    let matched = false;
+    for (let d = 0; d < dims.length; d++) {
+      const div = divideOffsetsBySize([term], BigInt(strides[d]), varTypes);
+      if (div && !div.isZero) {
+        dimExprParts[d].push(div.text);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return null;
+  }
+  const cOff = Number(constOff);
+  if (cOff < 0) return null;
+  const dec = decomposeConstMultiDimIndices(cOff, dims, elemSize);
+  if (!dec || dec.rem !== 0) return null;
+  const idxTexts = [];
+  for (let d = 0; d < dims.length; d++) {
+    const parts = dimExprParts[d];
+    const c = dec.indices[d];
+    if (parts.length === 0) {
+      idxTexts.push(String(c));
+    } else {
+      let joined = parts.join(' + ').replace(/\+\s*-\s*/g, '- ');
+      if (c > 0) joined = `${joined} + ${c}`;
+      idxTexts.push(joined);
+    }
+  }
+  const target = `${baseExpr}${formatIndicesSuffix(idxTexts)}`;
+  if (derefSize === elemSize) return { expr: target, isVecBoundary: false };
+  if (derefSize === 16 && elemSize < 16 && derefElem) {
+    return { expr: `*(${derefElem} *)&${target}`, isVecBoundary: true };
+  }
+  return null;
+}
+
+function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, derefIsFloat, depth = 0, derefElem = null) {
   if (depth > 8 || byteOffset < 0 || derefSize <= 0) return null;
   const def = lookupDwarfStruct(dwarfMap, structName);
   if (!def || !Array.isArray(def.fields) || def.fields.length === 0) return null;
@@ -1266,8 +1497,8 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
     for (const f of def.fields) {
       if (!f || f.isBitfield || f.offset !== byteOffset) continue;
       if (f.isStruct && f.structName) {
-        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, 0, derefSize, derefIsFloat, depth + 1);
-        if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field };
+        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, 0, derefSize, derefIsFloat, depth + 1, derefElem);
+        if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field, isVecBoundary: sub.isVecBoundary };
       }
       const fSize = f.isPointer ? 8 : (f.size || 0);
       if (fSize === derefSize && !f.isArray) {
@@ -1284,17 +1515,19 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
     if (!f || f.isBitfield) continue;
     if (f.offset === byteOffset) {
       if (f.isStruct && f.structName) {
-        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, 0, derefSize, derefIsFloat, depth + 1);
-        if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field };
+        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, 0, derefSize, derefIsFloat, depth + 1, derefElem);
+        if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field, isVecBoundary: sub.isVecBoundary };
         continue;
       }
       if (f.isArray && f.elemSize > 0) {
+        const dims = Array.isArray(f.dims) && f.dims.length > 0 ? f.dims : (f.arrayLen > 0 ? [f.arrayLen] : [0]);
+        const zeroIdx = formatIndicesSuffix(dims.map(() => 0));
         if (f.elemStruct) {
-          const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, 0, derefSize, derefIsFloat, depth + 1);
-          if (sub) return { path: `${f.name}[0].${sub.path}`, field: sub.field };
+          const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, 0, derefSize, derefIsFloat, depth + 1, derefElem);
+          if (sub) return { path: `${f.name}${zeroIdx}.${sub.path}`, field: sub.field, isVecBoundary: sub.isVecBoundary };
         } else if (f.elemSize === derefSize) {
           return {
-            path: `${f.name}[0]`,
+            path: `${f.name}${zeroIdx}`,
             field: {
               ...f,
               size: f.elemSize,
@@ -1303,6 +1536,13 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
               pointeeStruct: f.elemPointeeStruct || null,
             },
             isArrayElem: true,
+          };
+        } else if (derefSize === 16 && f.elemSize < 16 && (f.size <= 0 || f.size >= 16) && derefElem) {
+          return {
+            path: `${f.name}${zeroIdx}`,
+            field: { ...f, size: 16, type: derefElem },
+            isArrayElem: true,
+            isVecBoundary: true,
           };
         }
         continue;
@@ -1317,17 +1557,48 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
   for (const f of def.fields) {
     if (!f || f.isBitfield || f.offset == null) continue;
     if (f.isStruct && f.structName && f.size > 0 && byteOffset > f.offset && byteOffset < f.offset + f.size) {
-      const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, byteOffset - f.offset, derefSize, derefIsFloat, depth + 1);
-      if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field };
+      const sub = resolveDwarfFieldAtOffset(dwarfMap, f.structName, byteOffset - f.offset, derefSize, derefIsFloat, depth + 1, derefElem);
+      if (sub) return { path: `${f.name}.${sub.path}`, field: sub.field, isVecBoundary: sub.isVecBoundary };
     }
     if (f.isArray && f.elemSize > 0 && byteOffset >= f.offset && (f.size <= 0 || byteOffset < f.offset + f.size)) {
       const rel = byteOffset - f.offset;
+      const dims = Array.isArray(f.dims) && f.dims.length > 0 ? f.dims : (f.arrayLen > 0 ? [f.arrayLen] : null);
+      if (dims && dims.length > 1) {
+        const dec = decomposeConstMultiDimIndices(rel, dims, f.elemSize);
+        if (dec) {
+          const suf = formatIndicesSuffix(dec.indices);
+          if (f.elemStruct) {
+            const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, dec.rem, derefSize, derefIsFloat, depth + 1, derefElem);
+            if (sub) return { path: `${f.name}${suf}.${sub.path}`, field: sub.field, isVecBoundary: sub.isVecBoundary };
+          } else if (dec.rem === 0 && f.elemSize === derefSize) {
+            return {
+              path: `${f.name}${suf}`,
+              field: {
+                ...f,
+                size: f.elemSize,
+                type: f.elemType || f.type,
+                isPointer: Boolean(f.elemIsPointer),
+                pointeeStruct: f.elemPointeeStruct || null,
+              },
+              isArrayElem: true,
+            };
+          } else if (dec.rem === 0 && derefSize === 16 && f.elemSize < 16 && (f.size <= 0 || rel + 16 <= f.size) && derefElem) {
+            return {
+              path: `${f.name}${suf}`,
+              field: { ...f, size: 16, type: derefElem },
+              isArrayElem: true,
+              isVecBoundary: true,
+            };
+          }
+        }
+        continue;
+      }
       const idx = Math.floor(rel / f.elemSize);
       const rem = rel % f.elemSize;
       if (idx >= 0 && (f.arrayLen == null || idx < f.arrayLen)) {
         if (f.elemStruct) {
-          const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, rem, derefSize, derefIsFloat, depth + 1);
-          if (sub) return { path: `${f.name}[${idx}].${sub.path}`, field: sub.field };
+          const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, rem, derefSize, derefIsFloat, depth + 1, derefElem);
+          if (sub) return { path: `${f.name}[${idx}].${sub.path}`, field: sub.field, isVecBoundary: sub.isVecBoundary };
         } else if (rem === 0 && f.elemSize === derefSize) {
           return {
             path: `${f.name}[${idx}]`,
@@ -1340,6 +1611,13 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
             },
             isArrayElem: true,
           };
+        } else if (rem === 0 && derefSize === 16 && f.elemSize < 16 && (f.size <= 0 || rel + 16 <= f.size) && derefElem) {
+          return {
+            path: `${f.name}[${idx}]`,
+            field: { ...f, size: 16, type: derefElem },
+            isArrayElem: true,
+            isVecBoundary: true,
+          };
         }
       }
     }
@@ -1347,16 +1625,24 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
   return null;
 }
 
-const BYTE_PTR_CAST_PREFIX_RE = /^\(\s*(?:const\s+)?(?:uint8_t|int8_t|unsigned\s+char|signed\s+char|char|_BYTE|__int8|unsigned\s+__int8)\s*\*\s*\)\s*/;
+const BYTE_PTR_CAST_PREFIX_RE = /^\(\s*(?:const\s+)?(?:void|uint8_t|int8_t|unsigned\s+char|signed\s+char|char|_BYTE|__int8|unsigned\s+__int8)\s*\*\s*\)\s*/;
 
 function unwrapDwarfAddrExpr(expr) {
   let t = stripOuterParens(expr);
-  for (;;) {
-    let m = U64_CAST_PREFIX_RE.exec(t) || BYTE_PTR_CAST_PREFIX_RE.exec(t);
+  for (let guard = 0; guard < 8; guard++) {
+    const m = U64_CAST_PREFIX_RE.exec(t) || BYTE_PTR_CAST_PREFIX_RE.exec(t);
     if (!m) break;
     const rest = t.slice(m[0].length).trim();
-    if (!isUnaryExpr(rest)) break;
-    t = stripOuterParens(rest);
+    if (!rest) break;
+    if (isUnaryExpr(rest)) {
+      t = stripOuterParens(rest);
+      continue;
+    }
+    if (rest.startsWith('(') && matchParen(rest, 0) === rest.length - 1) {
+      t = stripOuterParens(rest);
+      continue;
+    }
+    break;
   }
   return t;
 }
@@ -1368,7 +1654,7 @@ function decomposeDwarfAddrExpr(addrExpr, X) {
   let foundIdx = -1;
   for (let i = 0; i < terms.length; i++) {
     const t = unwrapDwarfAddrExpr(terms[i].expr);
-    if (t === X) {
+    if (t === X || t === `&${X}`) {
       if (terms[i].sign !== '+' || foundIdx >= 0) return null;
       foundIdx = i;
     } else if (containsIdent(terms[i].expr, X)) {
@@ -1380,11 +1666,14 @@ function decomposeDwarfAddrExpr(addrExpr, X) {
   return { offsetTerms };
 }
 
-function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSize, derefIsFloat, varTypes) {
+function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSize, derefIsFloat, varTypes, opts = {}) {
   const def = lookupDwarfStruct(dwarfMap, structName);
   if (!def) return null;
+  const sep = opts.isValue ? '.' : '->';
+  const baseDelta = BigInt(opts.baseDelta || 0);
+  const derefElem = opts.derefElem || null;
 
-  let constOff = 0n;
+  let constOff = baseDelta;
   const dynTerms = [];
   for (const term of offsetTerms) {
     const lit = parseIntLiteral(stripOuterParens(term.expr));
@@ -1395,29 +1684,53 @@ function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSi
     }
   }
 
-  // Case 1: Pure constant offset -> `base->field` (or `base->nested.field`)
+  // Case 1: Pure constant offset -> `base->field` or `base.field` (or `*(uint128 *)&base->arr[...]`)
   if (dynTerms.length === 0) {
     if (constOff < 0n || constOff > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-    const res = resolveDwarfFieldAtOffset(dwarfMap, def.name, Number(constOff), derefSize, derefIsFloat);
+    const res = resolveDwarfFieldAtOffset(dwarfMap, def.name, Number(constOff), derefSize, derefIsFloat, 0, derefElem);
     if (!res) return null;
-    return { expr: `${baseName}->${res.path}`, field: res.field };
+    const expr = res.isVecBoundary
+      ? `*(${derefElem} *)&${baseName}${sep}${res.path}`
+      : `${baseName}${sep}${res.path}`;
+    return { expr, field: res.field };
   }
 
-  // Case 2: Struct array-field indexing (e.g. `g->adjList[v2]`)
+  // Case 2: Struct array-field indexing (1D or multi-D, e.g. `g->adjList[v2]` or `s->grid[i][j]`)
   if (constOff >= 0n && constOff <= BigInt(Number.MAX_SAFE_INTEGER)) {
     const cOff = Number(constOff);
     for (const f of def.fields || []) {
       if (!f || f.isBitfield || !f.isArray || !f.elemSize || f.elemSize <= 0) continue;
       if (cOff < f.offset || (f.size > 0 && cOff >= f.offset + f.size)) continue;
+      const dims = Array.isArray(f.dims) && f.dims.length > 0 ? f.dims : [f.arrayLen || 0];
+      const rem = cOff - f.offset;
+      if (dims.length > 1 && !f.elemStruct) {
+        const md = resolveMultiDimDynamicAccess(`${baseName}${sep}${f.name}`, dims, f.elemSize, dynTerms, BigInt(rem), derefSize, varTypes, derefElem);
+        if (md) {
+          return {
+            expr: md.expr,
+            field: {
+              ...f,
+              size: md.isVecBoundary ? 16 : f.elemSize,
+              type: md.isVecBoundary ? derefElem : (f.elemType || f.type),
+              isPointer: Boolean(f.elemIsPointer),
+              pointeeStruct: f.elemPointeeStruct || null,
+            },
+          };
+        }
+      }
       const div = divideOffsetsBySize(dynTerms, BigInt(f.elemSize), varTypes);
       if (!div || div.isZero) continue;
-      const rem = cOff - f.offset;
       if (f.elemStruct) {
-        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, rem, derefSize, derefIsFloat);
-        if (sub) return { expr: `${baseName}->${f.name}[${div.text}].${sub.path}`, field: sub.field };
+        const sub = resolveDwarfFieldAtOffset(dwarfMap, f.elemStruct, rem, derefSize, derefIsFloat, 0, derefElem);
+        if (sub) {
+          const expr = sub.isVecBoundary
+            ? `*(${derefElem} *)&${baseName}${sep}${f.name}[${div.text}].${sub.path}`
+            : `${baseName}${sep}${f.name}[${div.text}].${sub.path}`;
+          return { expr, field: sub.field };
+        }
       } else if (rem === 0 && f.elemSize === derefSize) {
         return {
-          expr: `${baseName}->${f.name}[${div.text}]`,
+          expr: `${baseName}${sep}${f.name}[${div.text}]`,
           field: {
             ...f,
             size: f.elemSize,
@@ -1426,16 +1739,26 @@ function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSi
             pointeeStruct: f.elemPointeeStruct || null,
           },
         };
+      } else if (rem === 0 && derefSize === 16 && f.elemSize < 16 && derefElem) {
+        return {
+          expr: `*(${derefElem} *)&${baseName}${sep}${f.name}[${div.text}]`,
+          field: { ...f, size: 16, type: derefElem },
+        };
       }
     }
   }
 
   // Case 3: Array-of-structs indexing (e.g. `pts[v1].x`)
-  if (def.byteSize > 0 && constOff >= 0n && constOff < BigInt(def.byteSize)) {
+  if (!opts.isValue && def.byteSize > 0 && constOff >= 0n && constOff < BigInt(def.byteSize)) {
     const div = divideOffsetsBySize(dynTerms, BigInt(def.byteSize), varTypes);
     if (div && !div.isZero) {
-      const res = resolveDwarfFieldAtOffset(dwarfMap, def.name, Number(constOff), derefSize, derefIsFloat);
-      if (res) return { expr: `${baseName}[${div.text}].${res.path}`, field: res.field };
+      const res = resolveDwarfFieldAtOffset(dwarfMap, def.name, Number(constOff), derefSize, derefIsFloat, 0, derefElem);
+      if (res) {
+        const expr = res.isVecBoundary
+          ? `*(${derefElem} *)&${baseName}[${div.text}].${res.path}`
+          : `${baseName}[${div.text}].${res.path}`;
+        return { expr, field: res.field };
+      }
     }
   }
 
@@ -1446,11 +1769,12 @@ function dwarfScalarFieldCType(typeStr, size, isFloat) {
   if (isFloat || typeStr === 'float' || typeStr === 'double') {
     return size === 4 ? 'float' : 'double';
   }
-  const unsigned = /\b(?:unsigned|uint8_t|uint16_t|uint32_t|uint64_t|uint64|size_t|uintptr_t)\b/.test(String(typeStr || ''));
+  const unsigned = /\b(?:unsigned|uint8_t|uint16_t|uint32_t|uint64_t|uint64|uint128|size_t|uintptr_t)\b/.test(String(typeStr || ''));
   if (size === 1) return unsigned ? 'uint8_t' : 'int8_t';
   if (size === 2) return unsigned ? 'uint16_t' : 'int16_t';
   if (size === 4) return unsigned ? 'uint32_t' : 'int32_t';
   if (size === 8) return unsigned ? 'uint64_t' : 'int64_t';
+  if (size === 16) return unsigned ? 'uint128' : 'int128';
   return 'uint8_t';
 }
 
@@ -1467,21 +1791,24 @@ function formatDwarfFieldDecl(dwarfMap, referenced, f) {
     }
     return `void *${f.name};`;
   }
-  if (f.isArray && f.arrayLen > 0) {
+  if (f.isArray && (f.arrayLen > 0 || (Array.isArray(f.dims) && f.dims.length > 0))) {
+    const dimSuffix = Array.isArray(f.dims) && f.dims.length > 0
+      ? f.dims.map((d) => `[${d}]`).join('')
+      : `[${f.arrayLen}]`;
     if (f.elemStruct) {
       const dep = lookupDwarfStruct(dwarfMap, f.elemStruct);
-      if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} ${f.name}[${f.arrayLen}];`;
+      if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} ${f.name}${dimSuffix};`;
     }
     if (f.elemIsPointer) {
       if (f.elemPointeeStruct) {
         const dep = lookupDwarfStruct(dwarfMap, f.elemPointeeStruct);
-        if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} *${f.name}[${f.arrayLen}];`;
+        if (dep && referenced.has(dep.name)) return `${dep.kind} ${dep.name} *${f.name}${dimSuffix};`;
       }
-      return `void *${f.name}[${f.arrayLen}];`;
+      return `void *${f.name}${dimSuffix};`;
     }
     if (f.elemSize > 0) {
       const ct = dwarfScalarFieldCType(f.elemType, f.elemSize, false);
-      return `${ct} ${f.name}[${f.arrayLen}];`;
+      return `${ct} ${f.name}${dimSuffix};`;
     }
     return f.size > 0 ? `uint8_t ${f.name}[${f.size}];` : null;
   }
@@ -1492,7 +1819,7 @@ function formatDwarfFieldDecl(dwarfMap, referenced, f) {
   return null;
 }
 
-function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames) {
+function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames, outInferredTypedefs = null) {
   const referenced = new Set();
   const valueDeps = new Map();
   const queue = [...rootStructNames];
@@ -1554,13 +1881,21 @@ function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames) {
   const out = [mkRec('#include <stdint.h>')];
   for (const name of ordered) {
     const def = lookupDwarfStruct(dwarfMap, name);
-    if (!def) continue;
+    if (!def || def.isInferredHexStruct) continue;
     out.push(mkRec(`${def.kind} ${def.name};`));
   }
 
   for (const name of ordered) {
     const def = lookupDwarfStruct(dwarfMap, name);
     if (!def) continue;
+    if (def.isInferredHexStruct && def.typedefText) {
+      if (Array.isArray(outInferredTypedefs)) outInferredTypedefs.push(def.typedefText);
+      for (const ln of def.typedefText.split('\n')) {
+        const ind = ln.startsWith('    ') ? 1 : 0;
+        out.push(mkRec(ln.trim(), ind));
+      }
+      continue;
+    }
     const guard = `__HEX_DWARF_TYPE_${def.name}`;
     out.push(mkRec(`#ifndef ${guard}`));
     out.push(mkRec(`#define ${guard}`));
@@ -1606,9 +1941,62 @@ function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames) {
   return out;
 }
 
+function parseMultiLocalDecls(code) {
+  const single = parseLocalDecl(code);
+  if (single) return [single];
+  // Support comma-separated scalar decls like `uint64 t1, res, t3 = n;` or `uint64 t3 = (uint64)dst, t4 = (uint64)src;`
+  const m = /^((?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:long\s+long|[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+|\s+int|\s+char|\s+short|\s+long)?))\s+(.+);$/.exec(code);
+  if (!m) return null;
+  const firstWord = m[1].trim().split(/[\s*]/)[0];
+  if (KEYWORDS.has(firstWord)) return null;
+  const baseType = normType(m[1]);
+  const parts = splitTop(m[2], ',');
+  if (parts.length < 2) return null;
+  const out = [];
+  for (const raw of parts) {
+    const p = raw.trim();
+    const pm = /^(\*+\s*)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.+))?$/.exec(p);
+    if (!pm) return null;
+    const stars = pm[1] ? pm[1].replace(/\s+/g, '') : '';
+    const ty = stars ? normType(`${baseType} ${stars}`) : baseType;
+    out.push({
+      kind: stars ? 'ptr' : 'scalar',
+      type: ty,
+      name: pm[2],
+      init: pm[3] !== undefined ? pm[3].trim() : null,
+      isMultiDecl: true,
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
 function rewriteDwarfStructs(recs, options = {}) {
-  const dwarfMap = normalizeDwarfTypeMap(options.dwarfTypes);
-  if (!dwarfMap) return null;
+  const rawDwarfMap = normalizeDwarfTypeMap(options.dwarfTypes);
+  const dwarfMap = rawDwarfMap ? new Map(rawDwarfMap) : new Map();
+
+  // Convert any cross-function inferredParamStructs into synthetic dwarfMap + param map entries
+  const inferredParamsByIdx = new Map();
+  if (options?.inferredParamStructs) {
+    const entries = options.inferredParamStructs instanceof Map
+      ? [...options.inferredParamStructs.entries()]
+      : Object.entries(options.inferredParamStructs);
+    for (const [k, layout] of entries) {
+      const pIdx = Number(k);
+      if (!Number.isInteger(pIdx) || pIdx < 0 || !layout) continue;
+      const def = inferredStructToDwarfDef(layout);
+      if (!def) continue;
+      if (!dwarfMap.has(def.name)) dwarfMap.set(def.name, def);
+      inferredParamsByIdx.set(pIdx, { structName: def.name, def, isConst: false, isInferred: true });
+    }
+  }
+
+  const dwarfGlobals = options?.dwarfGlobals instanceof Map
+    ? options.dwarfGlobals
+    : (options?.dwarfGlobals && typeof options.dwarfGlobals === 'object' ? new Map(Object.entries(options.dwarfGlobals)) : null);
+
+  if (dwarfMap.size === 0 && !options?.functionDwarfTypes && (!dwarfGlobals || dwarfGlobals.size === 0)) {
+    return null;
+  }
 
   const span = findFunctionSpan(recs);
   if (!span) return null;
@@ -1628,25 +2016,36 @@ function rewriteDwarfStructs(recs, options = {}) {
   const localDecls = new Map();
   for (const p of sig.params) varTypes.set(p.name, p.type);
   for (const idx of bodyIndices) {
-    const d = parseLocalDecl(recs[idx].code);
-    if (!d) continue;
-    localDecls.set(d.name, { idx, decl: d });
-    varTypes.set(d.name, d.kind === 'array' ? `${d.type} *` : d.type);
+    const dList = parseMultiLocalDecls(recs[idx].code);
+    if (!dList) continue;
+    for (const d of dList) {
+      localDecls.set(d.name, { idx, decl: d });
+      varTypes.set(d.name, d.kind === 'array' ? `${d.type} *` : d.type);
+    }
   }
 
+  // structVars: name -> { structName, def, isParam, paramIndex, declIdx, isConst, isValue, baseDelta, rootBase }
   const structVars = new Map();
+  // arrayVars: name -> { elemType, elemSize, dims, isParam, paramIndex, declIdx, isConst, baseDelta, rootBase }
+  const arrayVars = new Map();
   const fnDwarf = options.functionDwarfTypes || null;
   const fnProto = options.functionPrototype || null;
 
   sig.params.forEach((p, idx) => {
     let match = null;
+    let arrMatch = null;
     if (fnDwarf?.params) {
       const byName = fnDwarf.params[p.name];
-      const byIdx = byName || Object.values(fnDwarf.params).find((x) => x && x.paramIndex === idx);
+      const byIdx = byName || Object.values(fnDwarf.params).find((x) => x && (x.paramIndex === idx || x.regIdx === idx));
       if (byIdx?.structName) {
         const def = lookupDwarfStruct(dwarfMap, byIdx.structName);
-        if (def) match = { structName: def.name, def, isConst: Boolean(byIdx.isConst) };
+        if (def) match = { structName: def.name, def, isConst: Boolean(byIdx.isConst), byValIndirect: Boolean(byIdx.byValIndirect) };
+      } else if (byIdx?.arrayPtr && byIdx.arrayPtr.elemSize > 0 && Array.isArray(byIdx.arrayPtr.dims) && byIdx.arrayPtr.dims.length > 0) {
+        arrMatch = { ...byIdx.arrayPtr };
       }
+    }
+    if (!match && inferredParamsByIdx.has(idx)) {
+      match = inferredParamsByIdx.get(idx);
     }
     if (!match && Array.isArray(fnProto?.params)) {
       const pp = fnProto.params.find((x) => x && x.name === p.name) || fnProto.params[idx];
@@ -1656,7 +2055,10 @@ function rewriteDwarfStructs(recs, options = {}) {
       match = extractStructNameFromPtrType(p.type, dwarfMap);
     }
     if (match) {
-      structVars.set(p.name, { ...match, isParam: true, paramIndex: idx, declIdx: -1 });
+      structVars.set(p.name, { ...match, isParam: true, paramIndex: idx, declIdx: -1, isValue: false, baseDelta: 0, rootBase: p.name });
+    } else if (arrMatch) {
+      const paramDims = arrMatch.dims[0] === 0 ? arrMatch.dims.slice() : [0, ...arrMatch.dims];
+      arrayVars.set(p.name, { ...arrMatch, dims: paramDims, isParam: true, paramIndex: idx, declIdx: -1, baseDelta: 0, rootBase: p.name });
     }
   });
 
@@ -1666,11 +2068,34 @@ function rewriteDwarfStructs(recs, options = {}) {
       const def = lookupDwarfStruct(dwarfMap, lInfo?.structName);
       if (!def) continue;
       const ld = localDecls.get(lName);
-      structVars.set(lName, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: Boolean(lInfo.isConst) });
+      structVars.set(lName, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: Boolean(lInfo.isConst), isValue: false, baseDelta: 0, rootBase: lName });
     }
   }
 
-  if (structVars.size === 0) return null;
+  // Stack local structs & multi-D arrays from DWARF stackVars
+  if (Array.isArray(fnDwarf?.stackVars)) {
+    for (const sv of fnDwarf.stackVars) {
+      if (!sv || !sv.name) continue;
+      const ld = localDecls.get(sv.name);
+      if (sv.kind === 'struct' && sv.structName) {
+        const def = lookupDwarfStruct(dwarfMap, sv.structName);
+        if (def && ld && !structVars.has(sv.name)) {
+          const isVal = ld.decl.kind !== 'ptr';
+          structVars.set(sv.name, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: false, isValue: isVal, baseDelta: 0, rootBase: sv.name });
+        }
+      } else if (sv.kind === 'array' && sv.elemSize > 0 && Array.isArray(sv.dims) && sv.dims.length > 0 && ld && !arrayVars.has(sv.name)) {
+        arrayVars.set(sv.name, { elemType: sv.elemType || sv.cType, elemSize: sv.elemSize, dims: sv.dims, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: false, baseDelta: 0, rootBase: sv.name });
+      }
+    }
+  }
+
+  // Build unique-size struct map for `malloc(sizeof(T))` / `malloc(N)` matching
+  const uniqueStructBySize = new Map();
+  for (const [, def] of dwarfMap) {
+    if (!def || def.kind !== 'struct' || !(def.byteSize >= 8)) continue;
+    if (uniqueStructBySize.has(def.byteSize)) uniqueStructBySize.set(def.byteSize, null);
+    else uniqueStructBySize.set(def.byteSize, def);
+  }
 
   const addrTaken = new Set();
   for (const idx of bodyIndices) {
@@ -1681,39 +2106,119 @@ function rewriteDwarfStructs(recs, options = {}) {
   }
 
   const canPromoteLocal = (name) => {
-    if (structVars.has(name) || addrTaken.has(name)) return false;
+    if (structVars.has(name) || arrayVars.has(name) || addrTaken.has(name)) return false;
     const ld = localDecls.get(name);
-    if (!ld) return false;
+    if (!ld || ld.decl.isMultiDecl) return false;
     return INT64_TYPE_RE.test(ld.decl.type) || ld.decl.type === 'void *' || ld.decl.type === 'const void *';
   };
+
+  // Track read-only alias-delta map (`t6 = p + 128`, `t1 = (uint64)a1`, `acc = v1; acc += 0xEC;`)
+  // even for multi-declarator locals so derefs through shadows rewrite cleanly!
+  const shadowAliases = new Map(); // varName -> { target, delta, kind: 'struct'|'array' }
+  const parseBasePlusConst = (expr) => {
+    const u = unwrapDwarfAddrExpr(expr);
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(u)) return { base: u, delta: 0 };
+    const terms = splitAdditiveTerms(u);
+    if (!terms || terms.length !== 2) return null;
+    const t0 = unwrapDwarfAddrExpr(terms[0].expr);
+    const t1 = unwrapDwarfAddrExpr(terms[1].expr);
+    const lit1 = parseIntLiteral(t1);
+    if (terms[0].sign === '+' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(t0) && lit1 !== null) {
+      const d = Number(terms[1].sign === '-' ? -lit1 : lit1);
+      if (Number.isSafeInteger(d)) return { base: t0, delta: d };
+    }
+    const lit0 = parseIntLiteral(t0);
+    if (terms[1].sign === '+' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(t1) && lit0 !== null) {
+      const d = Number(terms[0].sign === '-' ? -lit0 : lit0);
+      if (Number.isSafeInteger(d)) return { base: t1, delta: d };
+    }
+    return null;
+  };
+
+  // Detect single-assignment / constant-stepped local aliases (e.g. `t6 = stack_buf + 128;`, `acc = v1; acc += 0xEC;`)
+  const assignCounts = new Map();
+  for (const idx of bodyIndices) {
+    const code = recs[idx].code;
+    const dList = parseMultiLocalDecls(code);
+    if (dList) {
+      for (const d of dList) {
+        if (d.init != null) assignCounts.set(d.name, (assignCounts.get(d.name) || 0) + 1);
+      }
+      continue;
+    }
+    const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.exec(code);
+    if (am) assignCounts.set(am[1], (assignCounts.get(am[1]) || 0) + 1);
+  }
 
   for (let pass = 0; pass < 4; pass++) {
     let added = false;
     for (const [name, ld] of localDecls) {
-      if (!canPromoteLocal(name) || !ld.decl.init) continue;
-      const rhs = unwrapU64Cast(ld.decl.init);
-      if (structVars.has(rhs)) {
-        const srcInfo = structVars.get(rhs);
+      if (!ld.decl.init) continue;
+      const bp = parseBasePlusConst(ld.decl.init);
+      if (!bp) continue;
+      const srcStruct = structVars.get(bp.base);
+      const srcArr = arrayVars.get(bp.base);
+      if (bp.delta === 0 && srcStruct && canPromoteLocal(name)) {
         structVars.set(name, {
-          structName: srcInfo.structName,
-          def: srcInfo.def,
+          structName: srcStruct.structName,
+          def: srcStruct.def,
           isParam: false,
           paramIndex: -1,
           declIdx: ld.idx,
-          isConst: srcInfo.isConst,
+          isConst: srcStruct.isConst,
+          isValue: false,
+          baseDelta: srcStruct.baseDelta || 0,
+          rootBase: srcStruct.rootBase || bp.base,
         });
+        added = true;
+      } else if (srcStruct && !shadowAliases.has(name) && (assignCounts.get(name) || 0) <= 1) {
+        shadowAliases.set(name, { target: srcStruct.rootBase || bp.base, delta: (srcStruct.baseDelta || 0) + bp.delta, kind: 'struct', info: srcStruct });
+        added = true;
+      } else if (srcArr && !shadowAliases.has(name) && (assignCounts.get(name) || 0) <= 1) {
+        shadowAliases.set(name, { target: srcArr.rootBase || bp.base, delta: (srcArr.baseDelta || 0) + bp.delta, kind: 'array', info: srcArr });
         added = true;
       }
     }
+
     const candidateAssignments = new Map();
     const selfRefDerefs = new Map();
     for (const idx of bodyIndices) {
-      if (parseLocalDecl(recs[idx].code)) continue;
+      if (parseMultiLocalDecls(recs[idx].code)) continue;
       const asgM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(recs[idx].code);
       if (!asgM) continue;
       const lhs = asgM[1];
-      if (!canPromoteLocal(lhs)) continue;
       const rhsRaw = asgM[2].trim();
+
+      // Check malloc(N) / calloc(1, N) match to unique DWARF struct size
+      const malM = /^(?:\([^)]*\)\s*)*(?:malloc|calloc)\s*\(([^)]+)\)$/.exec(rhsRaw);
+      if (malM && canPromoteLocal(lhs)) {
+        const mArgs = splitTop(malM[1], ',').map((x) => parseIntLiteral(x.trim()));
+        let sz = null;
+        if (mArgs.length === 1 && mArgs[0] !== null) sz = Number(mArgs[0]);
+        else if (mArgs.length === 2 && mArgs[0] === 1n && mArgs[1] !== null) sz = Number(mArgs[1]);
+        const uDef = sz != null ? uniqueStructBySize.get(sz) : null;
+        if (uDef) {
+          if (!candidateAssignments.has(lhs)) candidateAssignments.set(lhs, new Set());
+          candidateAssignments.get(lhs).add(uDef.name);
+          continue;
+        }
+      }
+
+      if (!canPromoteLocal(lhs)) {
+        // Record read-only alias-delta if single assignment
+        if (!shadowAliases.has(lhs) && (assignCounts.get(lhs) || 0) === 1) {
+          const bp = parseBasePlusConst(rhsRaw);
+          if (bp && structVars.has(bp.base)) {
+            const sv = structVars.get(bp.base);
+            shadowAliases.set(lhs, { target: sv.rootBase || bp.base, delta: (sv.baseDelta || 0) + bp.delta, kind: 'struct', info: sv });
+          } else if (bp && arrayVars.has(bp.base)) {
+            const av = arrayVars.get(bp.base);
+            shadowAliases.set(lhs, { target: av.rootBase || bp.base, delta: (av.baseDelta || 0) + bp.delta, kind: 'array', info: av });
+          }
+        }
+        continue;
+      }
+
       if (!candidateAssignments.has(lhs)) candidateAssignments.set(lhs, new Set());
       const bucket = candidateAssignments.get(lhs);
       if (rhsRaw === '0' || rhsRaw === '0ULL' || rhsRaw === 'NULL') continue;
@@ -1733,7 +2238,7 @@ function rewriteDwarfStructs(recs, options = {}) {
             ? { offsetTerms: [] }
             : decomposeDwarfAddrExpr(sp.operand, svName);
           if (!dec) continue;
-          const acc = resolveDwarfAccess(dwarfMap, svInfo.structName, svName, dec.offsetTerms, derefSize, DWARF_FLOAT_ELEM_RE.test(sp.elem), varTypes);
+          const acc = resolveDwarfAccess(dwarfMap, svInfo.structName, svName, dec.offsetTerms, derefSize, DWARF_FLOAT_ELEM_RE.test(sp.elem), varTypes, { isValue: svInfo.isValue, baseDelta: svInfo.baseDelta, derefElem: sp.elem });
           if (acc?.field?.pointeeStruct) {
             resolvedStruct = acc.field.pointeeStruct;
             break;
@@ -1743,7 +2248,6 @@ function rewriteDwarfStructs(recs, options = {}) {
           bucket.add(resolvedStruct);
           continue;
         }
-        // Defer self-referential deref `lhs = *(uint64 *)(lhs + off)` until candidate struct is known
         if (containsIdent(sp.operand, lhs)) {
           if (!selfRefDerefs.has(lhs)) selfRefDerefs.set(lhs, []);
           selfRefDerefs.get(lhs).push(sp);
@@ -1758,7 +2262,6 @@ function rewriteDwarfStructs(recs, options = {}) {
         const def = lookupDwarfStruct(dwarfMap, sName);
         const ld = localDecls.get(lhs);
         if (!def || !ld) continue;
-        // Verify any deferred self-referential derefs resolve to a pointer to the same struct
         const deferred = selfRefDerefs.get(lhs) || [];
         let selfOk = true;
         for (const sp of deferred) {
@@ -1767,20 +2270,60 @@ function rewriteDwarfStructs(recs, options = {}) {
             ? { offsetTerms: [] }
             : decomposeDwarfAddrExpr(sp.operand, lhs);
           if (!dec) { selfOk = false; break; }
-          const acc = resolveDwarfAccess(dwarfMap, def.name, lhs, dec.offsetTerms, derefSize, DWARF_FLOAT_ELEM_RE.test(sp.elem), varTypes);
+          const acc = resolveDwarfAccess(dwarfMap, def.name, lhs, dec.offsetTerms, derefSize, DWARF_FLOAT_ELEM_RE.test(sp.elem), varTypes, { derefElem: sp.elem });
           if (!acc?.field?.pointeeStruct || lookupDwarfStruct(dwarfMap, acc.field.pointeeStruct)?.name !== def.name) {
             selfOk = false;
             break;
           }
         }
         if (selfOk) {
-          structVars.set(lhs, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: false });
+          structVars.set(lhs, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: false, isValue: false, baseDelta: 0, rootBase: lhs });
           added = true;
         }
       }
     }
     if (!added) break;
   }
+
+  if (structVars.size === 0 && arrayVars.size === 0 && (!dwarfGlobals || dwarfGlobals.size === 0)) return null;
+
+  const resolveGlobalDeref = (sp, derefSize, derefIsFloat) => {
+    if (!dwarfGlobals || dwarfGlobals.size === 0) return null;
+    const u = unwrapDwarfAddrExpr(sp.operand);
+    const gm = /(?:__hex_global_|&?global_)([0-9A-Fa-f]+)(?:_buf)?\b/.exec(u);
+    if (!gm) return null;
+    const hexKey = gm[1].toLowerCase();
+    const gInfo = dwarfGlobals.get(hexKey) || dwarfGlobals.get(hexKey.replace(/^0+/, '') || '0');
+    if (!gInfo) return null;
+    const gToken = gm[0].startsWith('&') ? gm[0].slice(1) : gm[0];
+    const dec = u === gm[0] ? { offsetTerms: [] } : decomposeDwarfAddrExpr(u, gToken);
+    if (!dec) return null;
+    if (gInfo.structName && lookupDwarfStruct(dwarfMap, gInfo.structName)) {
+      const acc = resolveDwarfAccess(dwarfMap, gInfo.structName, gToken, dec.offsetTerms, derefSize, derefIsFloat, varTypes, { isValue: true, derefElem: sp.elem });
+      if (acc) return { expr: acc.expr, structName: gInfo.structName };
+    }
+    if (gInfo.elemSize > 0 && Array.isArray(gInfo.dims) && gInfo.dims.length > 0) {
+      let constOff = 0n;
+      const dynTerms = [];
+      for (const t of dec.offsetTerms) {
+        const lit = parseIntLiteral(stripOuterParens(t.expr));
+        if (lit !== null) constOff += t.sign === '-' ? -lit : lit;
+        else dynTerms.push(t);
+      }
+      if (dynTerms.length === 0 && constOff >= 0n) {
+        const dc = decomposeConstMultiDimIndices(Number(constOff), gInfo.dims, gInfo.elemSize);
+        if (dc && dc.rem === 0) {
+          const target = `${gToken}${formatIndicesSuffix(dc.indices)}`;
+          if (derefSize === gInfo.elemSize) return { expr: target, structName: null };
+          if (derefSize === 16 && gInfo.elemSize < 16) return { expr: `*(${sp.elem} *)&${target}`, structName: null };
+        }
+      } else if (dynTerms.length > 0) {
+        const md = resolveMultiDimDynamicAccess(gToken, gInfo.dims, gInfo.elemSize, dynTerms, constOff, derefSize, varTypes, sp.elem);
+        if (md) return { expr: md.expr, structName: null };
+      }
+    }
+    return null;
+  };
 
   const runDerefRewrites = () => {
     const rewrites = new Map();
@@ -1796,18 +2339,101 @@ function rewriteDwarfStructs(recs, options = {}) {
         const derefSize = ELEM_SIZE.get(sp.elem) ?? 0;
         if (derefSize <= 0) continue;
         const derefIsFloat = DWARF_FLOAT_ELEM_RE.test(sp.elem);
+        let matchedEdit = null;
+
+        // 1. Direct struct vars
         for (const [svName, svInfo] of structVars) {
           if (!containsIdent(sp.operand, svName)) continue;
           const dec = (!sp.parenthesized && unwrapDwarfAddrExpr(sp.operand) === svName)
             ? { offsetTerms: [] }
             : decomposeDwarfAddrExpr(sp.operand, svName);
           if (!dec) continue;
-          const acc = resolveDwarfAccess(dwarfMap, svInfo.structName, svName, dec.offsetTerms, derefSize, derefIsFloat, varTypes);
+          const acc = resolveDwarfAccess(dwarfMap, svInfo.structName, svName, dec.offsetTerms, derefSize, derefIsFloat, varTypes, { isValue: svInfo.isValue, baseDelta: svInfo.baseDelta, derefElem: sp.elem });
           if (acc) {
-            edits.push({ start: sp.start, end: sp.end, text: acc.expr, structName: svInfo.structName });
+            matchedEdit = { start: sp.start, end: sp.end, text: acc.expr, structName: svInfo.structName };
             break;
           }
         }
+
+        // 2. Multi-D array vars (params or stackVars)
+        if (!matchedEdit && arrayVars.size > 0) {
+          for (const [avName, avInfo] of arrayVars) {
+            if (!containsIdent(sp.operand, avName)) continue;
+            const dec = (!sp.parenthesized && unwrapDwarfAddrExpr(sp.operand) === avName)
+              ? { offsetTerms: [] }
+              : decomposeDwarfAddrExpr(sp.operand, avName);
+            if (!dec) continue;
+            let constOff = BigInt(avInfo.baseDelta || 0);
+            const dynTerms = [];
+            for (const t of dec.offsetTerms) {
+              const lit = parseIntLiteral(stripOuterParens(t.expr));
+              if (lit !== null) constOff += t.sign === '-' ? -lit : lit;
+              else dynTerms.push(t);
+            }
+            if (dynTerms.length === 0 && constOff >= 0n) {
+              const dc = decomposeConstMultiDimIndices(Number(constOff), avInfo.dims, avInfo.elemSize);
+              if (dc && dc.rem === 0) {
+                const target = `${avName}${formatIndicesSuffix(dc.indices)}`;
+                if (derefSize === avInfo.elemSize) matchedEdit = { start: sp.start, end: sp.end, text: target, structName: null };
+                else if (derefSize === 16 && avInfo.elemSize < 16) matchedEdit = { start: sp.start, end: sp.end, text: `*(${sp.elem} *)&${target}`, structName: null };
+              }
+            } else if (dynTerms.length > 0) {
+              const md = resolveMultiDimDynamicAccess(avName, avInfo.dims, avInfo.elemSize, dynTerms, constOff, derefSize, varTypes, sp.elem);
+              if (md) matchedEdit = { start: sp.start, end: sp.end, text: md.expr, structName: null };
+            }
+            if (matchedEdit) break;
+          }
+        }
+
+        // 3. Shadow / alias-delta vars (`t6 = p + 128`, `t1 = (uint64)a1`)
+        if (!matchedEdit && shadowAliases.size > 0) {
+          for (const [alName, al] of shadowAliases) {
+            if (!containsIdent(sp.operand, alName)) continue;
+            const dec = (!sp.parenthesized && unwrapDwarfAddrExpr(sp.operand) === alName)
+              ? { offsetTerms: [] }
+              : decomposeDwarfAddrExpr(sp.operand, alName);
+            if (!dec) continue;
+            if (al.kind === 'struct' && structVars.has(al.target)) {
+              const svInfo = structVars.get(al.target);
+              const acc = resolveDwarfAccess(dwarfMap, svInfo.structName, al.target, dec.offsetTerms, derefSize, derefIsFloat, varTypes, { isValue: svInfo.isValue, baseDelta: al.delta, derefElem: sp.elem });
+              if (acc) {
+                matchedEdit = { start: sp.start, end: sp.end, text: acc.expr, structName: svInfo.structName };
+                break;
+              }
+            } else if (al.kind === 'array' && arrayVars.has(al.target)) {
+              const avInfo = arrayVars.get(al.target);
+              let constOff = BigInt(al.delta);
+              const dynTerms = [];
+              for (const t of dec.offsetTerms) {
+                const lit = parseIntLiteral(stripOuterParens(t.expr));
+                if (lit !== null) constOff += t.sign === '-' ? -lit : lit;
+                else dynTerms.push(t);
+              }
+              if (dynTerms.length === 0 && constOff >= 0n) {
+                const dc = decomposeConstMultiDimIndices(Number(constOff), avInfo.dims, avInfo.elemSize);
+                if (dc && dc.rem === 0) {
+                  const target = `${al.target}${formatIndicesSuffix(dc.indices)}`;
+                  if (derefSize === avInfo.elemSize) matchedEdit = { start: sp.start, end: sp.end, text: target, structName: null };
+                  else if (derefSize === 16 && avInfo.elemSize < 16) matchedEdit = { start: sp.start, end: sp.end, text: `*(${sp.elem} *)&${target}`, structName: null };
+                }
+              } else if (dynTerms.length > 0) {
+                const md = resolveMultiDimDynamicAccess(al.target, avInfo.dims, avInfo.elemSize, dynTerms, constOff, derefSize, varTypes, sp.elem);
+                if (md) matchedEdit = { start: sp.start, end: sp.end, text: md.expr, structName: null };
+              }
+              if (matchedEdit) break;
+            }
+          }
+        }
+
+        // 4. Global DWARF structs/arrays
+        if (!matchedEdit) {
+          const gRes = resolveGlobalDeref(sp, derefSize, derefIsFloat);
+          if (gRes) {
+            matchedEdit = { start: sp.start, end: sp.end, text: gRes.expr, structName: gRes.structName };
+          }
+        }
+
+        if (matchedEdit) edits.push(matchedEdit);
       }
       if (edits.length === 0) continue;
       edits.sort((a, b) => b.start - a.start);
@@ -1817,7 +2443,7 @@ function rewriteDwarfStructs(recs, options = {}) {
         if (e.end > lastStart) continue;
         next = next.slice(0, e.start) + e.text + next.slice(e.end);
         lastStart = e.start;
-        structs.add(e.structName);
+        if (e.structName) structs.add(e.structName);
       }
       if (next !== code) rewrites.set(idx, next);
     }
@@ -1828,7 +2454,8 @@ function rewriteDwarfStructs(recs, options = {}) {
   if (lineRewrites.size === 0) return null;
 
   const unsafeStructVars = new Set();
-  for (const [svName] of structVars) {
+  for (const [svName, svInfo] of structVars) {
+    if (svInfo.isValue) continue;
     if (addrTaken.has(svName)) { unsafeStructVars.add(svName); continue; }
     const esc = svName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const arithRe = new RegExp(`(?:\\b${esc}\\s*(?:[+\\-*/%&|^]=|<<|>>|\\+\\+|--|[+*/%&|^]|-(?!>))|(?:[+\\-*/%&|^]|<<|>>|\\+\\+|--)\\s*${esc}\\b(?!\\s*(?:->|\\[)))`);
@@ -1846,38 +2473,83 @@ function rewriteDwarfStructs(recs, options = {}) {
 
   if (unsafeStructVars.size > 0) {
     for (const bad of unsafeStructVars) structVars.delete(bad);
-    if (structVars.size === 0) return null;
+    if (structVars.size === 0 && arrayVars.size === 0 && (!dwarfGlobals || dwarfGlobals.size === 0)) return null;
     ({ rewrites: lineRewrites, structs: usedStructs } = runDerefRewrites());
     if (lineRewrites.size === 0) return null;
   }
 
-  for (const [, svInfo] of structVars) usedStructs.add(svInfo.structName);
+  for (const [, svInfo] of structVars) {
+    if (usedStructs.has(svInfo.structName) || lineRewrites.size > 0) {
+      usedStructs.add(svInfo.structName);
+    }
+  }
 
   const outRecs = recs.map((r) => ({ ...r }));
   const setCode = (i, code) => { outRecs[i] = { ...outRecs[i], code }; };
 
+  // In reexecutable mode, never alter the function signature for synthetic `hex_s_<hash8>` params;
+  // instead bind a typed local alias `hex_s_<hash8> *s_<name> = (hex_s_<hash8> *)(uintptr_t)<name>;`
+  // and rewrite field accesses in the body through `s_<name>` to preserve ABI compatibility.
+  const inferredParamAliases = new Map(); // paramName -> { aliasName, def, origType }
+  if (options.reexecutable === true) {
+    for (const p of sig.params) {
+      const sv = structVars.get(p.name);
+      if (sv && !sv.isValue && sv.def.isInferredHexStruct) {
+        const aliasName = `s_${p.name}`;
+        if (!varTypes.has(aliasName)) {
+          inferredParamAliases.set(p.name, { aliasName, def: sv.def, origType: p.type });
+        }
+      }
+    }
+  }
+
   let sigChanged = false;
   const newParams = sig.params.map((p) => {
     const sv = structVars.get(p.name);
-    if (!sv) return p;
-    const desired = `${sv.isConst ? 'const ' : ''}${sv.def.kind} ${sv.def.name} *`;
-    if (normType(p.type) !== normType(desired)) sigChanged = true;
-    return { ...p, type: desired };
+    if (sv && !sv.isValue) {
+      if (inferredParamAliases.has(p.name)) {
+        return { ...p, customDecl: null };
+      }
+      const desired = sv.def.isInferredHexStruct
+        ? `${sv.def.name} *`
+        : `${sv.isConst ? 'const ' : ''}${sv.def.kind} ${sv.def.name} *`;
+      if (normType(p.type) !== normType(desired)) sigChanged = true;
+      return { ...p, type: desired, customDecl: null };
+    }
+    const av = arrayVars.get(p.name);
+    if (av && av.isParam && Array.isArray(av.dims) && av.dims.length > 0) {
+      const elemCt = dwarfScalarFieldCType(av.elemType, av.elemSize, av.elemType === 'float' || av.elemType === 'double');
+      const constPfx = av.isConst ? 'const ' : '';
+      if (av.dims.length === 1) {
+        const desired = `${constPfx}${elemCt} *`;
+        if (normType(p.type) !== normType(desired)) sigChanged = true;
+        return { ...p, type: desired, customDecl: null };
+      }
+      const tailDims = av.dims.slice(1).map((d) => `[${d}]`).join('');
+      const customDecl = `${constPfx}${elemCt} (*${p.name})${tailDims}`;
+      sigChanged = true;
+      return { ...p, type: `${constPfx}${elemCt} *`, customDecl };
+    }
+    return { ...p, customDecl: null };
   });
   if (sigChanged) {
-    const paramStr = newParams.map((p) => (p.type.endsWith('*') ? `${p.type}${p.name}` : `${p.type} ${p.name}`)).join(', ');
+    const paramStr = newParams.map((p) => (p.customDecl ? p.customDecl : (p.type.endsWith('*') ? `${p.type}${p.name}` : `${p.type} ${p.name}`))).join(', ');
     setCode(sigIdx, outRecs[sigIdx].code.slice(0, sig.open + 1) + paramStr + outRecs[sigIdx].code.slice(sig.close));
   }
 
   for (const [svName, svInfo] of structVars) {
-    if (svInfo.isParam || svInfo.declIdx < 0) continue;
+    if (svInfo.isParam || svInfo.declIdx < 0 || svInfo.isValue) continue;
     const ld = localDecls.get(svName);
-    if (!ld) continue;
-    const typeStr = `${svInfo.isConst ? 'const ' : ''}${svInfo.def.kind} ${svInfo.def.name} *`;
+    if (!ld || ld.decl.isMultiDecl) continue;
+    const typeStr = svInfo.def.isInferredHexStruct
+      ? `${svInfo.def.name} *`
+      : `${svInfo.isConst ? 'const ' : ''}${svInfo.def.kind} ${svInfo.def.name} *`;
     if (ld.decl.init != null) {
       const rhsUnwrapped = unwrapU64Cast(ld.decl.init);
       let newInit = ld.decl.init;
-      if (structVars.has(rhsUnwrapped)) {
+      if (inferredParamAliases.has(rhsUnwrapped)) {
+        newInit = inferredParamAliases.get(rhsUnwrapped).aliasName;
+      } else if (structVars.has(rhsUnwrapped)) {
         newInit = rhsUnwrapped;
       } else if (rhsUnwrapped === '0' || rhsUnwrapped === '0ULL' || rhsUnwrapped === 'NULL') {
         newInit = 'NULL';
@@ -1890,27 +2562,277 @@ function rewriteDwarfStructs(recs, options = {}) {
     }
   }
 
-  for (const [idx, code] of lineRewrites) {
+  for (const [idx, rawCode] of lineRewrites) {
+    let code = rawCode;
+    for (const [pName, al] of inferredParamAliases) {
+      const esc = escapeRe(pName);
+      code = code.replace(new RegExp(String.raw`\b${esc}(?=->|\[)`, 'g'), al.aliasName);
+    }
     setCode(idx, code);
   }
 
   for (const [name, ld] of localDecls) {
-    if (structVars.has(name) || !ld.decl.init) continue;
+    if (structVars.has(name) || !ld.decl.init || ld.decl.isMultiDecl) continue;
     if (!INT64_TYPE_RE.test(ld.decl.type)) continue;
     const rhsTrim = ld.decl.init.trim();
-    if (structVars.has(rhsTrim)) {
+    if (structVars.has(rhsTrim) && !inferredParamAliases.has(rhsTrim)) {
       setCode(ld.idx, `${ld.decl.type} ${name} = (${ld.decl.type})(uintptr_t)${rhsTrim};`);
     }
   }
 
+  if (inferredParamAliases.size > 0) {
+    const aliasRecs = [];
+    const bodyIndent = outRecs[bodyIndices[0]]?.indent || 1;
+    for (const [pName, al] of inferredParamAliases) {
+      const isVoidP = al.origType.trim().endsWith('*');
+      const initExpr = isVoidP ? `(${al.def.name} *)${pName}` : `(${al.def.name} *)(uintptr_t)${pName}`;
+      aliasRecs.push({
+        src: null,
+        indent: bodyIndent,
+        code: `${al.def.name} *${al.aliasName} = ${initExpr};`,
+        lits: [],
+        cmt: '',
+        blank: false,
+        kind: 'decl',
+        removed: false,
+      });
+    }
+    outRecs.splice(openIdx + 1, 0, ...aliasRecs);
+  }
+
   if (options.reexecutable === true && usedStructs.size > 0) {
-    const preludeRecs = buildDwarfStructPreludeRecs(dwarfMap, usedStructs);
+    const preludeRecs = buildDwarfStructPreludeRecs(dwarfMap, usedStructs, options._outInferredTypedefs);
     if (preludeRecs.length > 0) {
       outRecs.splice(sigIdx, 0, ...preludeRecs);
     }
   }
 
   return outRecs;
+}
+
+/* ── Section 2F #2: Public Post-WASM/JS Helpers ──────────────────────── */
+
+function maskLineLiterals(raw) {
+  const lits = [];
+  let code = '';
+  let cmt = '';
+  let quote = null;
+  let litStart = -1;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) {
+        const idx = lits.length;
+        lits.push(raw.slice(litStart, i + 1));
+        code += `__hexlit${idx}__`;
+        quote = null;
+        litStart = -1;
+      }
+      continue;
+    }
+    if (c === '/' && raw[i + 1] === '/') {
+      cmt = raw.slice(i);
+      break;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      litStart = i;
+      continue;
+    }
+    code += c;
+  }
+  if (quote && litStart >= 0) code += raw.slice(litStart);
+  return { code: code.trim(), cmt: cmt.trim(), lits };
+}
+
+function unmaskLineLiterals(code, lits) {
+  if (!Array.isArray(lits) || lits.length === 0 || !code.includes('__hexlit')) return code;
+  return code.replace(/__hexlit(\d+)__/g, (all, n) => {
+    const idx = Number(n);
+    return idx >= 0 && idx < lits.length ? lits[idx] : all;
+  });
+}
+
+/**
+ * Pure post-WASM/JS helper (Section 2F #2): masks literals, applies `rewriteDwarfStructs`
+ * (covering DWARF structs, nested structs, multi-D arrays, stackVars, dwarfGlobals, and
+ * cross-function `inferredParamStructs`), and returns lines in the exact input shape
+ * (string[] or structured line objects).
+ */
+export function rewriteDwarfStructsOnLines(lines, options = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) return lines;
+  const usesObjects = lines.some((l) => l && typeof l === 'object');
+  const recs = lines.map((line) => {
+    const isObj = line && typeof line === 'object';
+    const rawText = isObj ? String(line.text ?? '') : String(line ?? '');
+    const indent = isObj ? (line.indent || 0) : Math.floor((rawText.match(/^(\s*)/)?.[1]?.length || 0) / 4);
+    const blank = isObj ? (line.kind === 'blank' || rawText.trim() === '') : rawText.trim() === '';
+    const { code, cmt, lits } = blank ? { code: '', cmt: '', lits: [] } : maskLineLiterals(rawText);
+    return {
+      src: isObj ? line : null,
+      indent,
+      code,
+      lits,
+      cmt,
+      blank,
+      kind: isObj ? (line.kind || (blank ? 'blank' : 'stmt')) : (blank ? 'blank' : 'stmt'),
+      removed: false,
+    };
+  });
+
+  const rewritten = rewriteDwarfStructs(recs, options);
+  if (!rewritten) return lines;
+
+  return rewritten.map((r) => {
+    if (r.blank) {
+      return usesObjects ? (r.src ? { ...r.src, kind: 'blank', text: '' } : { kind: 'blank', indent: 0, text: '' }) : '';
+    }
+    const text = unmaskLineLiterals(r.code, r.lits) + (r.cmt ? ` ${r.cmt}` : '');
+    if (usesObjects) {
+      if (r.src) return { ...r.src, indent: r.indent, text };
+      return { kind: r.kind || 'decl', indent: r.indent, text };
+    }
+    return '    '.repeat(Math.max(0, r.indent || 0)) + text;
+  });
+}
+
+/**
+ * Parses emitted `hex_s_<hash8>` typedefs and function signature/body param types
+ * into `{ paramIdx, paramName, hash8, structName, byteSize, fields, typedefText }[]`
+ * (with optional `.calleeArgs` array on the returned array for caller->callee propagation).
+ */
+export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
+  const out = [];
+  out.calleeArgs = [];
+  if (!Array.isArray(lines) || lines.length === 0) return out;
+
+  const lineTexts = lines.map((l) => (typeof l === 'string' ? l : String(l?.text ?? '')));
+  const fullText = [
+    ...(Array.isArray(rawTypedefStrings) ? rawTypedefStrings.filter((s) => typeof s === 'string') : []),
+    lineTexts.join('\n'),
+  ].join('\n');
+
+  // 1. Parse every `typedef struct [__attribute__((packed))] hex_s_<hash8> { ... } hex_s_<hash8>;`
+  const typedefByHash = new Map();
+  const tdRe = /(?:#ifndef\s+HEX_S_[0-9A-Fa-f]{8}_DEFINED\s*\n#define\s+HEX_S_[0-9A-Fa-f]{8}_DEFINED\s*\n)?typedef\s+struct(?:\s+__attribute__\(\(packed\)\))?\s+hex_s_([0-9a-f]{8})\s*\{([\s\S]*?)\}\s*hex_s_\1\s*;(?:\s*\n#endif)?/g;
+  let tm;
+  while ((tm = tdRe.exec(fullText)) !== null) {
+    const hash8 = tm[1].toLowerCase();
+    if (typedefByHash.has(hash8)) continue;
+    const body = tm[2];
+    const fields = [];
+    let curOff = 0;
+    for (const rawLine of body.split(';')) {
+      const s = rawLine.trim();
+      if (!s) continue;
+      const padM = /^uint8_t\s+__pad_[0-9A-Fa-f]+\s*\[\s*(\d+)\s*\]$/.exec(s);
+      if (padM) { curOff += Number(padM[1]); continue; }
+      const fm = /^(.+?[\s*]+)([A-Za-z_][A-Za-z0-9_]*)$/.exec(s);
+      if (!fm) continue;
+      const cType = normType(fm[1]);
+      const name = fm[2];
+      const isPtr = cType.endsWith('*');
+      const sz = isPtr ? 8 : (ELEM_SIZE.get(elemType(cType)) ?? 0);
+      if (sz <= 0) continue;
+      const align = Math.min(sz, 8);
+      if (!tm[0].includes('packed') && align > 1 && curOff % align !== 0) {
+        curOff = (curOff + align - 1) & ~(align - 1);
+      }
+      fields.push({
+        offset: curOff,
+        size: sz,
+        kind: canonicalFieldKind(cType, cType === 'float' || cType === 'double', isPtr),
+        cType,
+        name,
+      });
+      curOff += sz;
+    }
+    const layout = buildCanonicalInferredStruct(fields);
+    if (layout) {
+      typedefByHash.set(hash8, { ...layout, hash8, structName: `hex_s_${hash8}`, typedefText: tm[0].trim() });
+    }
+  }
+  if (typedefByHash.size === 0) return out;
+
+  // 2. Find function signature and map `hex_s_<hash8> *param` (and body casts/locals)
+  const varToLayout = new Map();
+  let sigIdx = -1;
+  for (let i = 0; i < lineTexts.length; i++) {
+    const s = lineTexts[i].trim();
+    if (!s || !s.includes('(') || s.endsWith(';') || KEYWORDS.has(s.split(/[\s(]/)[0])) continue;
+    if (/\)\s*\{$/.test(s) || (i + 1 < lineTexts.length && lineTexts[i + 1].trim() === '{')) {
+      sigIdx = i;
+      break;
+    }
+  }
+  const seenParamIdx = new Set();
+  if (sigIdx >= 0) {
+    const sig = parseSignature(lineTexts[sigIdx].trim());
+    if (sig) {
+      sig.params.forEach((p, idx) => {
+        const hm = /\bhex_s_([0-9a-f]{8})\s*\*/.exec(p.type);
+        if (hm && typedefByHash.has(hm[1])) {
+          const lay = typedefByHash.get(hm[1]);
+          varToLayout.set(p.name, lay);
+          seenParamIdx.add(idx);
+          out.push({ paramIdx: idx, paramName: p.name, ...lay });
+        }
+      });
+      // Also detect body local bindings `(hex_s_<hash8> *)(uintptr_t)param`
+      const bodyStr = lineTexts.slice(sigIdx + 1).join('\n');
+      sig.params.forEach((p, idx) => {
+        if (seenParamIdx.has(idx)) return;
+        const esc = escapeRe(p.name);
+        const bm = new RegExp(`\\(\\s*hex_s_([0-9a-f]{8})\\s*\\*\\s*\\)\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?${esc}\\b`).exec(bodyStr);
+        if (bm && typedefByHash.has(bm[1])) {
+          const lay = typedefByHash.get(bm[1]);
+          varToLayout.set(p.name, lay);
+          seenParamIdx.add(idx);
+          out.push({ paramIdx: idx, paramName: p.name, ...lay });
+        }
+      });
+    }
+  }
+
+  // 3. Collect local `hex_s_<hash8> *var` declarations and caller->callee argument propagation
+  for (let i = Math.max(0, sigIdx + 1); i < lineTexts.length; i++) {
+    const s = lineTexts[i].trim();
+    const lm = /\bhex_s_([0-9a-f]{8})\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\b/.exec(s);
+    if (lm && typedefByHash.has(lm[1])) {
+      varToLayout.set(lm[2], typedefByHash.get(lm[1]));
+    }
+  }
+  if (varToLayout.size > 0) {
+    const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    for (let i = Math.max(0, sigIdx + 1); i < lineTexts.length; i++) {
+      const s = lineTexts[i].trim();
+      if (!s.includes('(')) continue;
+      callRe.lastIndex = 0;
+      let cm;
+      while ((cm = callRe.exec(s)) !== null) {
+        const fnName = cm[1];
+        if (KEYWORDS.has(fnName) || LIBC_PTR_ARGS.has(fnName) || ALLOC_FUNCS.has(fnName)) continue;
+        const open = cm.index + fnName.length;
+        const close = matchParen(s, open);
+        if (close < 0) continue;
+        const args = splitTop(s.slice(open + 1, close), ',');
+        for (let ai = 0; ai < args.length; ai++) {
+          const a = unwrapDwarfAddrExpr(args[ai].trim());
+          const lay = varToLayout.get(a);
+          if (!lay) continue;
+          const subM = /^sub_([0-9A-Fa-f]+)$/.exec(fnName);
+          out.calleeArgs.push({
+            calleeName: fnName,
+            calleeAddrHex: subM ? subM[1].toLowerCase() : null,
+            argIdx: ai,
+            ...lay,
+          });
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /* ── main pass ──────────────────────────────────────────────────────── */
@@ -1920,22 +2842,20 @@ export function rewritePointers(recs, options = {}) {
   const wasmRes = rewritePointersWasm(recs, options);
   if (wasmRes !== undefined) return wasmRes;
 
+  const isReexec = options?.reexecutable === true;
   let dwarfChanged = false;
-  if (options?.dwarfTypes) {
+  if (options?.dwarfTypes || options?.functionDwarfTypes || options?.dwarfGlobals?.size || options?.inferredParamStructs?.size) {
     const dwarfRes = rewriteDwarfStructs(recs, options);
-    if (options.reexecutable === true) return dwarfRes;
     if (dwarfRes) {
       recs = dwarfRes;
       dwarfChanged = true;
     }
-  } else if (options?.reexecutable === true) {
-    return null;
   }
 
   const span = findFunctionSpan(recs);
   if (!span) return dwarfChanged ? recs : null;
 
-  const { sigIdx, openIdx, closeIdx } = span;
+  let { sigIdx, openIdx, closeIdx } = span;
   const sigRec = recs[sigIdx];
   const sig = parseSignature(sigRec.code);
   if (!sig) return dwarfChanged ? recs : null;
@@ -1960,12 +2880,50 @@ export function rewritePointers(recs, options = {}) {
   sig.params.forEach((p, idx) => {
     varTypes.set(p.name, p.type);
     if (INT64_TYPE_RE.test(p.type)) {
-      candidates.set(p.name, { name: p.name, isParam: true, paramIndex: idx, declIdx: -1, origType: p.type });
+      if (!isReexec) {
+        candidates.set(p.name, { name: p.name, isParam: true, paramIndex: idx, declIdx: -1, origType: p.type });
+      }
     } else if (p.type.endsWith('*')) {
       const base = p.type.slice(0, -1).trim();
       existingPtrs.set(p.name, { elem: elemType(base), isConst: /^const\s+/.test(base), isArray: false });
     }
   });
+
+  // Split multi-declarator `uint64` lines (e.g. `uint64 t1, res, t3 = n;`) before candidate analysis
+  if (isReexec) {
+    let anySplit = false;
+    const expanded = [];
+    for (let i = 0; i < recs.length; i++) {
+      const r = recs[i];
+      if (i > openIdx && i < closeIdx && r && !r.blank && !r.removed) {
+        const dList = parseMultiLocalDecls(r.code);
+        if (dList && dList.length > 1 && dList.some((d) => INT64_TYPE_RE.test(d.type))) {
+          anySplit = true;
+          for (const d of dList) {
+            const declCode = d.init != null ? `${d.type} ${d.name} = ${d.init};` : `${d.type} ${d.name};`;
+            expanded.push({ ...r, code: declCode, kind: 'decl' });
+          }
+          continue;
+        }
+      }
+      expanded.push(r);
+    }
+    if (anySplit) {
+      recs = expanded;
+      const newSpan = findFunctionSpan(recs);
+      if (newSpan) {
+        sigIdx = newSpan.sigIdx;
+        openIdx = newSpan.openIdx;
+        closeIdx = newSpan.closeIdx;
+        bodyIndices.length = 0;
+        for (let i = openIdx + 1; i < closeIdx; i++) {
+          const r = recs[i];
+          if (!r || r.removed || r.blank) continue;
+          bodyIndices.push(i);
+        }
+      }
+    }
+  }
 
   const declIdxSet = new Set();
   for (const idx of bodyIndices) {
@@ -2654,7 +3612,7 @@ export function rewritePointers(recs, options = {}) {
   const retIsInt = INT_RET_RE.test(sig.ret);
   const returns = bodyIndices.filter((idx) => /^return\b/.test(recs[idx].code));
   let promotedRetElem = null;
-  if (INT64_TYPE_RE.test(sig.ret) && returns.length > 0) {
+  if (!isReexec && INT64_TYPE_RE.test(sig.ret) && returns.length > 0) {
     const retElems = new Set();
     let allPtrOrZero = true;
     for (const rIdx of returns) {
@@ -3052,7 +4010,7 @@ export function rewritePointers(recs, options = {}) {
   //  (c) params passed to known pointer-taking libc/POSIX/pthread/delete/__libc_start_main calls -> `void *p`
   //  (d) copy-through params (`v = p;` where `v` is safely dereferenced / cast / passed to ptr call) -> `_BYTE *p` / `void *p`
   //  (e) NULL-guarded params (`if (p == 0)` / `if (p != 0)`) passed to helper calls with no integer use -> `void *p`
-  if (options?.fallbackStructPtrs !== false) {
+  if (!isReexec && options?.fallbackStructPtrs !== false) {
     const curSig = parseSignature(outRecs[sigIdx].code);
     if (curSig) {
       const bodyText = bodyIndices.map((idx) => outRecs[idx].code).join('\n');
@@ -3658,7 +4616,7 @@ export function rewritePointers(recs, options = {}) {
   }
   // Safe retyping of non-const `void *p` parameters that are exclusively dereferenced
   // at aligned offsets with a single exact element type `T` (e.g. `SimpleClass::setValue(void *this, int v) { *(_DWORD *)this = v; }`).
-  {
+  if (!isReexec) {
     const curSig2 = parseSignature(outRecs[sigIdx].code);
     if (curSig2 && bodyIndices.length > 0) {
       const voidRetyped = new Map(); // name -> { elem, size, isVoid: false }
@@ -3735,6 +4693,153 @@ export function rewritePointers(recs, options = {}) {
           setRecCode(sigIdx, nextSig.slice(0, sigParens.open + 1) + paramStr + nextSig.slice(sigParens.close));
         }
       }
+    }
+  }
+  // Non-DWARF inferred struct promotion (`hex_s_<hash8>`) for mixed-offset pointer bases
+  // Runs at the very end of `rewritePointers` so deferred splices never shift `sigIdx`/`openIdx`/`bodyIndices`.
+  if (options?.inferStructs === true && bodyIndices.length > 0) {
+    const inferredTypedefs = [];
+    const inferredSeenHashes = new Set();
+    const pendingDeclInserts = [];
+    const structCands = [];
+    const seenStructCand = new Set();
+    for (const [name, cand] of candidates) {
+      if (promoted.has(name) || addrTakenSetCheck(outRecs, bodyIndices, name)) continue;
+      if (name === 'sp' || name === 'stack_buf' || name.startsWith('__hex_')) continue;
+      seenStructCand.add(name);
+      structCands.push({ name, isParam: cand.isParam, declIdx: cand.declIdx, isVoidPtr: false });
+    }
+    for (const p of sig.params) {
+      if (seenStructCand.has(p.name) || promoted.has(p.name)) continue;
+      if (!INT64_TYPE_RE.test(p.type)) continue;
+      if (addrTakenSetCheck(outRecs, bodyIndices, p.name)) continue;
+      seenStructCand.add(p.name);
+      structCands.push({ name: p.name, isParam: true, declIdx: -1, isVoidPtr: false });
+    }
+    for (const [name, ex] of existingPtrs) {
+      if (seenStructCand.has(name)) continue;
+      if (ex.elem === 'void' && !ex.isConst && !ex.isArray) {
+        seenStructCand.add(name);
+        structCands.push({ name, isParam: sig.params.some((p) => p.name === name), declIdx: -1, isVoidPtr: true });
+      }
+    }
+    for (const sc of structCands) {
+      const fieldAccs = [];
+      const derefRecs = [];
+      let ok = true;
+      for (const idx of bodyIndices) {
+        if (idx === sc.declIdx) continue;
+        const code = outRecs[idx].code;
+        if (!containsIdent(code, sc.name)) continue;
+        const spans = findDerefAndCastSpans(code);
+        let matchedAny = false;
+        for (const sp of spans) {
+          if (sp.kind !== 'deref' || !containsIdent(sp.operand, sc.name)) continue;
+          const sz = ELEM_SIZE.get(sp.elem) ?? 0;
+          if (sz <= 0) { ok = false; break; }
+          const dec = (!sp.parenthesized && unwrapDwarfAddrExpr(sp.operand) === sc.name)
+            ? { offsetTerms: [] }
+            : decomposeDwarfAddrExpr(sp.operand, sc.name);
+          if (!dec) { ok = false; break; }
+          if (dec.offsetTerms.length > 1) { ok = false; break; }
+          let off = 0n;
+          if (dec.offsetTerms.length === 1) {
+            const lit = parseIntLiteral(stripOuterParens(dec.offsetTerms[0].expr));
+            if (lit === null) { ok = false; break; }
+            off = dec.offsetTerms[0].sign === '-' ? -lit : lit;
+          }
+          if (off < 0n || off > 65536n) { ok = false; break; }
+          const fKind = canonicalFieldKind(sp.elem, sp.elem === 'float' || sp.elem === 'double', false);
+          fieldAccs.push({
+            offset: Number(off),
+            size: sz,
+            kind: fKind,
+            cType: isReexec ? inferredFieldCType(sz, fKind) : sp.elem,
+          });
+          derefRecs.push({ idx, sp, offset: Number(off) });
+          matchedAny = true;
+        }
+        if (!ok) break;
+        if (!matchedAny) {
+          const esc = escapeRe(sc.name);
+          if (new RegExp(String.raw`\b${esc}\s*(?:[+\-*/%&|^]=|<<|>>|\+\+|--)`) .test(code)) { ok = false; break; }
+        }
+      }
+      if (!ok || derefRecs.length < 2) continue;
+      const distinctOffs = new Set(fieldAccs.map((f) => f.offset));
+      const distinctSizes = new Set(fieldAccs.map((f) => f.size));
+      if (distinctOffs.size < 2 || (distinctSizes.size === 1 && [...distinctOffs].every((o) => o % fieldAccs[0].size === 0))) continue;
+      const layout = buildCanonicalInferredStruct(fieldAccs);
+      if (!layout) continue;
+      const fieldByOff = new Map(layout.fields.map((f) => [f.offset, f]));
+      const aliasName = `s_${sc.name}`;
+      if (varTypes.has(aliasName)) continue;
+      const editsByRec = new Map();
+      for (const dr of derefRecs) {
+        const f = fieldByOff.get(dr.offset);
+        if (!f) continue;
+        if (!editsByRec.has(dr.idx)) editsByRec.set(dr.idx, []);
+        editsByRec.get(dr.idx).push({ start: dr.sp.start, end: dr.sp.end, text: `${aliasName}->${f.name}` });
+      }
+      if (editsByRec.size === 0) continue;
+      for (const [rIdx, edits] of editsByRec) {
+        edits.sort((a, b) => b.start - a.start);
+        let cur = outRecs[rIdx].code;
+        let lastStart = Infinity;
+        for (const e of edits) {
+          if (e.end > lastStart) continue;
+          cur = cur.slice(0, e.start) + e.text + cur.slice(e.end);
+          lastStart = e.start;
+        }
+        setRecCode(rIdx, cur);
+      }
+      const initExpr = sc.isVoidPtr ? `(${layout.structName} *)${sc.name}` : `(${layout.structName} *)(uintptr_t)${sc.name}`;
+      const insertAt = sc.declIdx >= 0 ? sc.declIdx + 1 : openIdx + 1;
+      pendingDeclInserts.push({
+        insertAt,
+        rec: {
+          src: null,
+          indent: outRecs[bodyIndices[0]]?.indent || 1,
+          code: `${layout.structName} *${aliasName} = ${initExpr};`,
+          lits: [],
+          cmt: '',
+          blank: false,
+          kind: 'decl',
+          removed: false,
+        },
+      });
+      anyChange = true;
+      if (!inferredSeenHashes.has(layout.hash8)) {
+        inferredSeenHashes.add(layout.hash8);
+        inferredTypedefs.push(layout.typedefText);
+      }
+    }
+    if (pendingDeclInserts.length > 0) {
+      pendingDeclInserts.sort((a, b) => b.insertAt - a.insertAt);
+      for (const ins of pendingDeclInserts) {
+        outRecs.splice(ins.insertAt, 0, ins.rec);
+      }
+    }
+    if (inferredTypedefs.length > 0) {
+      if (Array.isArray(options?._outInferredTypedefs)) {
+        for (const td of inferredTypedefs) options._outInferredTypedefs.push(td);
+      }
+      const tdRecs = [];
+      for (const td of inferredTypedefs) {
+        for (const ln of td.split('\n')) {
+          tdRecs.push({
+            src: null,
+            indent: ln.startsWith('    ') ? 1 : 0,
+            code: ln.trim(),
+            lits: [],
+            cmt: '',
+            blank: false,
+            kind: 'decl',
+            removed: false,
+          });
+        }
+      }
+      outRecs.splice(sigIdx, 0, ...tdRecs);
     }
   }
   return (anyChange || dwarfChanged) ? outRecs : null;
@@ -4026,6 +5131,15 @@ function rewriteLibcArgsInLine(code, promoted, varTypes) {
   return out;
 }
 
+function addrTakenSetCheck(recs, bodyIndices, name) {
+  const re = new RegExp(String.raw`&\s*${escapeRe(name)}\b`);
+  for (const idx of bodyIndices) {
+    const c = recs[idx]?.code || '';
+    if (c.includes('&') && c.includes(name) && re.test(c)) return true;
+  }
+  return false;
+}
+
 function dropRedundantLibcCasts(code, allPtrs) {
   const calls = findLibcCalls(code);
   if (calls.length === 0) return code;
@@ -4038,12 +5152,17 @@ function dropRedundantLibcCasts(code, allPtrs) {
       if (!m) continue;
       const castIsConst = Boolean(m[1]);
       const castBase = m[2];
-      const inner = stripOuterParens(m[3]);
+      // Unwrap optional `(uintptr_t)` wrapper ONLY when the underlying operand is statically proven to be a C11 object pointer
+      let rawInner = stripOuterParens(m[3]);
+      const uptrM = /^\(\s*uintptr_t\s*\)\s*(.+)$/.exec(rawInner);
+      const inner = uptrM ? stripOuterParens(uptrM[1]) : rawInner;
 
-      // Check if `inner` is a known pointer, pointer + offset, or `&global`
+      // Check if `inner` is a known pointer, pointer + offset, `&lvalue`, or string literal
       let ptrInfo = null;
-      if (/^&[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
-        ptrInfo = { elem: 'unknown', isConst: false };
+      if (/^&[A-Za-z_][A-Za-z0-9_]*(?:(?:\.[A-Za-z_][A-Za-z0-9_]*|->[A-Za-z_][A-Za-z0-9_]*|\[[^\]]+\]))*$/.test(inner)) {
+        ptrInfo = { elem: 'unknown', isConst: inner.startsWith('&global_') };
+      } else if (/^"(?:[^"\\]|\\.)*"$/.test(inner) || /^__hexlit\d+__$/.test(inner)) {
+        ptrInfo = { elem: 'char', isConst: true };
       } else {
         const terms = splitAdditiveTerms(inner);
         if (terms) {
@@ -4060,12 +5179,14 @@ function dropRedundantLibcCasts(code, allPtrs) {
       if (!ptrInfo) continue;
 
       if (castBase === 'void') {
-        // Any non-const object pointer converts to `void *`, and any object pointer converts to `const void *`
+        // Any non-const object pointer converts implicitly to `void *`, and any object pointer converts to `const void *`
         if (argKind === 'cvoid' || (argKind === 'void' && !ptrInfo.isConst && !castIsConst)) {
           edits.push({ start: arg.start, end: arg.end, text: inner });
         }
       } else if (castBase === 'char' && argKind === 'char' && ptrInfo.elem === 'char') {
-        edits.push({ start: arg.start, end: arg.end, text: inner });
+        if (!ptrInfo.isConst || castIsConst) {
+          edits.push({ start: arg.start, end: arg.end, text: inner });
+        }
       }
     }
   }

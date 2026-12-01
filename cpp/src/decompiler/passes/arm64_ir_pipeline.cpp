@@ -2072,12 +2072,13 @@ static bool build_ssa(PipelineCtx& ctx) {
 // -----------------------------------------------------------------------------
 
 static bool optimize_ssa(PipelineCtx& ctx) {
-  const uint32_t ni = ctx.num_insts;
+  uint32_t ni = ctx.num_insts;
   const uint32_t nb = ctx.num_blocks;
+  const uint32_t cap_ni = (ni + 64u < kMaxInsts) ? (ni + 64u) : kMaxInsts;
 
-  uint32_t* repl = ctx.scratch.alloc<uint32_t>(ni + 1u);
-  uint8_t* live = ctx.scratch.alloc<uint8_t>(ni + 1u);
-  uint32_t* work = ctx.scratch.alloc<uint32_t>(ni + 1u);
+  uint32_t* repl = ctx.scratch.alloc<uint32_t>(cap_ni + 1u);
+  uint8_t* live = ctx.scratch.alloc<uint8_t>(cap_ni + 1u);
+  uint32_t* work = ctx.scratch.alloc<uint32_t>(cap_ni + 1u);
   if (!repl || !live || !work) return false;
 
   auto resolve = [&](uint32_t v) -> uint32_t {
@@ -2247,7 +2248,124 @@ static bool optimize_ssa(PipelineCtx& ctx) {
           case OP_ASR:
           case OP_ROR: {
             const uint32_t sh_mask = (ins.width == 32u) ? 31u : 63u;
-            if (c1 && (v1 & sh_mask) == 0ULL) turn_into_copy(ins.src0);
+            if (c1 && (v1 & sh_mask) == 0ULL) {
+              turn_into_copy(ins.src0);
+              break;
+            }
+            // Recover signed divide-by-2^k from compiler-lowered arithmetic shift idioms:
+            //   (1) OP_ASR(OP_SELECT(r < 0 ? r + (2^k - 1) : r), k)
+            //   (2) OP_ASR(OP_ADD(r, OP_LSR(OP_ASR(r, w - 1), w - k)), k)
+            //       (and k == 1 special case: OP_ASR(OP_ADD(r, OP_LSR(r, w - 1)), 1))
+            if (ins.op == OP_ASR && c1 && ins.src0 != kNoVal) {
+              const uint32_t w = ins.width;
+              const uint32_t k = static_cast<uint32_t>(v1 & sh_mask);
+              const uint32_t max_k = (w == 32u) ? 30u : 62u;
+              if (k >= 1u && k <= max_k) {
+                const uint64_t expected_bias = (1ULL << k) - 1ULL;
+                uint32_t div_base = kNoVal;
+
+                auto is_add_const = [&](uint32_t add_id, uint32_t base_id) -> bool {
+                  if (add_id == kNoVal || add_id >= ni) return false;
+                  const IrInst& a = ctx.insts[add_id];
+                  if (a.dead || a.op != OP_ADD || a.width != w) return false;
+                  if (a.src0 == base_id && a.src1 != kNoVal && a.src1 < ni &&
+                      ctx.insts[a.src1].op == OP_CONST &&
+                      mask_width(ctx.insts[a.src1].imm, w) == expected_bias) {
+                    return true;
+                  }
+                  if (a.src1 == base_id && a.src0 != kNoVal && a.src0 < ni &&
+                      ctx.insts[a.src0].op == OP_CONST &&
+                      mask_width(ctx.insts[a.src0].imm, w) == expected_bias) {
+                    return true;
+                  }
+                  return false;
+                };
+
+                if (s0.op == OP_SELECT && s0.width == w && s0.src0 != kNoVal && s0.src0 < ni) {
+                  const IrInst& fl = ctx.insts[s0.src0];
+                  const uint8_t cond = s0.subop & 0xFu;
+                  uint32_t cmp_r = kNoVal;
+                  if ((fl.op == OP_FLAG_SUB || fl.op == OP_FLAG_ADD) && fl.width == w &&
+                      fl.src0 != kNoVal && fl.src1 != kNoVal && fl.src1 < ni &&
+                      ctx.insts[fl.src1].op == OP_CONST &&
+                      mask_width(ctx.insts[fl.src1].imm, w) == 0ULL) {
+                    cmp_r = fl.src0;
+                  } else if (fl.op == OP_FLAG_TST && fl.width == w &&
+                             fl.src0 != kNoVal && fl.src0 == fl.src1) {
+                    cmp_r = fl.src0;
+                  }
+                  if (cmp_r != kNoVal && cmp_r < ni) {
+                    // LT (0xB) / MI (0x4): r < 0 ? r + bias : r
+                    if ((cond == 0xBu || cond == 0x4u) &&
+                        s0.src2 == cmp_r && is_add_const(s0.src1, cmp_r)) {
+                      div_base = cmp_r;
+                    }
+                    // GE (0xA) / PL (0x5): r >= 0 ? r : r + bias
+                    else if ((cond == 0xAu || cond == 0x5u) &&
+                             s0.src1 == cmp_r && is_add_const(s0.src2, cmp_r)) {
+                      div_base = cmp_r;
+                    }
+                  }
+                } else if (s0.op == OP_ADD && s0.width == w && s0.src0 != kNoVal && s0.src1 != kNoVal) {
+                  auto matches_shift_bias = [&](uint32_t base_id, uint32_t bias_id) -> bool {
+                    if (bias_id == kNoVal || bias_id >= ni) return false;
+                    const IrInst& lsr = ctx.insts[bias_id];
+                    if (lsr.dead || lsr.op != OP_LSR || lsr.width != w ||
+                        lsr.src0 == kNoVal || lsr.src1 == kNoVal || lsr.src1 >= ni) {
+                      return false;
+                    }
+                    const IrInst& lsr_sh = ctx.insts[lsr.src1];
+                    if (lsr_sh.op != OP_CONST) return false;
+                    const uint32_t lsr_amt = static_cast<uint32_t>(mask_width(lsr_sh.imm, w) & sh_mask);
+                    // k == 1 direct form: OP_LSR(r, w - 1)
+                    if (k == 1u && lsr.src0 == base_id && lsr_amt == w - 1u) {
+                      return true;
+                    }
+                    // General form: OP_LSR(OP_ASR(r, w - 1), w - k)
+                    if (lsr_amt == w - k && lsr.src0 < ni) {
+                      const IrInst& sign_asr = ctx.insts[lsr.src0];
+                      if (!sign_asr.dead && sign_asr.op == OP_ASR && sign_asr.width == w &&
+                          sign_asr.src0 == base_id && sign_asr.src1 != kNoVal && sign_asr.src1 < ni &&
+                          ctx.insts[sign_asr.src1].op == OP_CONST &&
+                          (mask_width(ctx.insts[sign_asr.src1].imm, w) & sh_mask) == w - 1u) {
+                        return true;
+                      }
+                    }
+                    return false;
+                  };
+                  if (matches_shift_bias(s0.src0, s0.src1)) {
+                    div_base = s0.src0;
+                  } else if (matches_shift_bias(s0.src1, s0.src0)) {
+                    div_base = s0.src1;
+                  }
+                }
+
+                if (div_base != kNoVal && ctx.num_insts < cap_ni) {
+                  IrInst c_div{};
+                  c_div.op = OP_CONST;
+                  c_div.width = ins.width;
+                  c_div.block = ins.block;
+                  c_div.src0 = kNoVal;
+                  c_div.src1 = kNoVal;
+                  c_div.src2 = kNoVal;
+                  c_div.imm = 1ULL << k;
+                  c_div.pc = ins.pc;
+                  c_div.var_idx = -1;
+                  const uint32_t cid = ctx.add_inst(c_div);
+                  if (cid != kNoVal && cid < cap_ni) {
+                    repl[cid] = cid;
+                    live[cid] = 1u;
+                    ni = ctx.num_insts;
+                    ins.op = OP_SDIV;
+                    ins.src0 = div_base;
+                    ins.src1 = cid;
+                    ins.is_signed_hint = 1u;
+                    ctx.insts[div_base].is_signed_hint = 1u;
+                    changed = true;
+                  }
+                }
+              }
+            }
             break;
           }
           default: break;
@@ -2517,6 +2635,116 @@ static constexpr uint8_t kTypeU16 = 1u << 5u;
 static constexpr uint8_t kTypeI8  = 1u << 6u;
 static constexpr uint8_t kTypeI16 = 1u << 7u;
 
+
+// -----------------------------------------------------------------------------
+// Stage 3c: SSA Signedness Inference (2-Pass Forward & Backward Propagation)
+// -----------------------------------------------------------------------------
+
+static void infer_ssa_types(PipelineCtx& ctx) {
+  const uint32_t ni = ctx.num_insts;
+  const uint32_t nb = ctx.num_blocks;
+
+  auto is_signed_cond = [](uint8_t cond) -> bool {
+    const uint8_t c = cond & 0xFu;
+    return c == 0xAu || c == 0xBu || c == 0xCu || c == 0xDu;  // GE, LT, GT, LE
+  };
+
+  auto mark_signed_if_live = [&](uint32_t id) {
+    if (id != kNoVal && id < ni && !ctx.insts[id].dead && ctx.insts[id].op != OP_CONST) {
+      ctx.insts[id].is_signed_hint = 1u;
+    }
+  };
+
+  // Pass 1 (Forward, 2 iterations): direct signed defs -> COPY / PHI / SELECT
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    for (uint32_t i = 0u; i < ni; ++i) {
+      IrInst& ins = ctx.insts[i];
+      if (ins.dead) continue;
+
+      if (ins.op == OP_SDIV || ins.op == OP_ASR || ins.op == OP_SEXT ||
+          (ins.op == OP_LOAD && (ins.subop & 1u) != 0u)) {
+        ins.is_signed_hint = 1u;
+      } else if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < ni) {
+        if (ctx.insts[ins.src0].is_signed_hint) ins.is_signed_hint = 1u;
+      } else if (ins.op == OP_PHI && ins.phi_cnt > 0u) {
+        bool all_signed = true;
+        bool saw_non_const = false;
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t v = ctx.phi_args[ins.phi_off + k].val;
+          if (v == i) continue;
+          if (v == kNoVal || v >= ni || ctx.insts[v].dead) {
+            all_signed = false;
+            break;
+          }
+          if (ctx.insts[v].op == OP_CONST) continue;
+          saw_non_const = true;
+          if (!ctx.insts[v].is_signed_hint) {
+            all_signed = false;
+            break;
+          }
+        }
+        if (all_signed && saw_non_const) ins.is_signed_hint = 1u;
+      } else if (ins.op == OP_SELECT && ins.src1 != kNoVal && ins.src2 != kNoVal &&
+                 ins.src1 < ni && ins.src2 < ni) {
+        const IrInst& a = ctx.insts[ins.src1];
+        const IrInst& b = ctx.insts[ins.src2];
+        const bool a_s = (a.is_signed_hint != 0u);
+        const bool b_s = (b.is_signed_hint != 0u);
+        if ((a_s && b_s) || (a_s && b.op == OP_CONST) || (b_s && a.op == OP_CONST)) {
+          ins.is_signed_hint = 1u;
+        }
+      }
+    }
+  }
+
+  // Pass 2 (Backward, 2 iterations): signed uses -> operands (SDIV, ASR, signed flag cmps, PHI, COPY, SELECT)
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!ctx.cfg.reachable_mask[b]) continue;
+      const BlockTerm& tm = ctx.terms[b];
+      if (tm.op == TERM_COND_FLAG && tm.val != kNoVal && tm.val < ni && is_signed_cond(tm.cond)) {
+        const IrInst& fl = ctx.insts[tm.val];
+        if (!fl.dead && (fl.op == OP_FLAG_SUB || fl.op == OP_FLAG_ADD)) {
+          mark_signed_if_live(fl.src0);
+          mark_signed_if_live(fl.src1);
+        }
+      }
+    }
+
+    for (uint32_t ri = ni; ri > 0u; --ri) {
+      const uint32_t i = ri - 1u;
+      const IrInst& ins = ctx.insts[i];
+      if (ins.dead) continue;
+
+      if (ins.op == OP_SDIV) {
+        mark_signed_if_live(ins.src0);
+        mark_signed_if_live(ins.src1);
+      } else if (ins.op == OP_ASR) {
+        mark_signed_if_live(ins.src0);
+      } else if (ins.op == OP_SELECT) {
+        if (ins.src0 != kNoVal && ins.src0 < ni && is_signed_cond(ins.subop)) {
+          const IrInst& fl = ctx.insts[ins.src0];
+          if (!fl.dead && (fl.op == OP_FLAG_SUB || fl.op == OP_FLAG_ADD)) {
+            mark_signed_if_live(fl.src0);
+            mark_signed_if_live(fl.src1);
+          }
+        }
+        if (ins.is_signed_hint) {
+          mark_signed_if_live(ins.src1);
+          mark_signed_if_live(ins.src2);
+        }
+      } else if (ins.op == OP_PHI && ins.is_signed_hint) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t v = ctx.phi_args[ins.phi_off + k].val;
+          if (v != i) mark_signed_if_live(v);
+        }
+      } else if (ins.op == OP_COPY && ins.is_signed_hint) {
+        mark_signed_if_live(ins.src0);
+      }
+    }
+  }
+}
+
 static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t depth_guard);
 static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins, uint32_t dg);
 
@@ -2539,7 +2767,13 @@ static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uin
     }
     return;
   }
+  const bool is_decl_i32 =
+      (!ins.inlined && ins.var_idx > 0 && ins.op != OP_PARAM && ins.width == 32u && ins.is_signed_hint != 0u);
   if (as_signed) {
+    if (width == 32u && is_decl_i32) {
+      emit_expr(ctx, w, id, dg + 1u);
+      return;
+    }
     if (width == 32u) {
       ctx.used_types |= kTypeI32;
       w.puts("(int32_t)");
@@ -2553,8 +2787,8 @@ static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uin
     if (need_paren) w.putc(')');
     return;
   }
-  // Unsigned operand: omit redundant cast if width already matches
-  if (width == 32u && ins.width != 32u) {
+  // Unsigned operand: omit redundant cast if width & unsignedness already match
+  if (width == 32u && (ins.width != 32u || is_decl_i32)) {
     ctx.used_types |= kTypeU32;
     w.puts("(uint32)");
     const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM);
@@ -2565,7 +2799,12 @@ static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uin
   }
   if (width == 64u && ins.width != 64u) {
     ctx.used_types |= kTypeU64;
-    w.puts("(uint64)");
+    if (is_decl_i32) {
+      ctx.used_types |= kTypeU32;
+      w.puts("(uint64)(uint32)");
+    } else {
+      w.puts("(uint64)");
+    }
     const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM);
     if (need_paren) w.putc('(');
     emit_expr(ctx, w, id, dg + 1u);
@@ -2744,8 +2983,14 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
       }
       if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
       if (ins.op == OP_LSR) {
-        if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
-        else { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
+        const IrInst& s0_lsr = ctx.insts[ins.src0];
+        const bool s0_will_cast_u32 =
+            w32 && (s0_lsr.width != 32u ||
+                    (!s0_lsr.inlined && s0_lsr.var_idx > 0 && s0_lsr.op != OP_PARAM &&
+                     s0_lsr.width == 32u && s0_lsr.is_signed_hint != 0u));
+        const bool s0_will_cast_u64 = !w32 && s0_lsr.width != 64u;
+        if (w32 && !s0_will_cast_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)"); }
+        else if (!w32 && !s0_will_cast_u64) { ctx.used_types |= kTypeU64; w.puts("(uint64)"); }
       }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
       w.puts(ins.op == OP_SHL ? " << " : " >> ");
@@ -2760,7 +3005,9 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg)
       return;
     }
     case OP_ASR: {
-      if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+      const bool signed_i32_out = (w32 && ins.is_signed_hint != 0u && dg == 0u && ins.var_idx > 0);
+      if (signed_i32_out) { w.putc('('); }
+      else if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
       else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
       emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
       w.puts(" >> ");
@@ -2925,7 +3172,9 @@ static void emit_sdiv_guarded(PipelineCtx& ctx, TextWriter& w, const IrInst& ins
              : static_cast<int64_t>(s1.imm))
       : 0LL;
   if (s1.op == OP_CONST && sb != 0LL && sb != -1LL) {
-    if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+    const bool signed_i32_out = (w32 && ins.is_signed_hint != 0u && dg == 0u && ins.var_idx > 0);
+    if (signed_i32_out) { w.putc('('); }
+    else if (w32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
     else { ctx.used_types |= kTypeU64; w.puts("(uint64)("); }
     emit_typed_operand(ctx, w, ins.src0, ins.width, true, dg);
     w.puts(" / ");
@@ -3575,6 +3824,7 @@ HexStatus try_emit_arm64_ir_pipeline(
   // Stage 3: Build SSA + Optimize (const fold, copy prop, algebraic, DCE, inlining)
   if (!build_ssa(ctx)) return HEX_ERR_UNSUPPORTED;
   if (!optimize_ssa(ctx)) return HEX_ERR_UNSUPPORTED;
+  infer_ssa_types(ctx);
 
   // Stage 4: Emit body into temporary scratch buffer first so we know exact minimal typedefs!
   char* body_buf = scratch.alloc<char>(kMaxTextBytes);
@@ -3604,7 +3854,11 @@ HexStatus try_emit_arm64_ir_pipeline(
   for (uint32_t i = 0u; i < ctx.num_insts; ++i) {
     const IrInst& ins = ctx.insts[i];
     if (ins.dead || ins.inlined || ins.op == OP_PARAM || ins.var_idx <= 0) continue;
-    ctx.used_types |= (ins.width == 32u) ? kTypeU32 : kTypeU64;
+    if (ins.width == 32u) {
+      ctx.used_types |= (ins.is_signed_hint != 0u) ? kTypeI32 : kTypeU32;
+    } else {
+      ctx.used_types |= kTypeU64;
+    }
   }
 
   // Assemble final C output into emit_arena
@@ -3673,7 +3927,11 @@ HexStatus try_emit_arm64_ir_pipeline(
   for (uint32_t i = 0u; i < ctx.num_insts; ++i) {
     const IrInst& ins = ctx.insts[i];
     if (ins.dead || ins.inlined || ins.op == OP_PARAM || ins.var_idx <= 0) continue;
-    fw.puts(ins.width == 32u ? "    uint32 v" : "    uint64 v");
+    if (ins.width == 32u) {
+      fw.puts(ins.is_signed_hint != 0u ? "    int32_t v" : "    uint32 v");
+    } else {
+      fw.puts("    uint64 v");
+    }
     fw.put_u64_dec(static_cast<uint64_t>(ins.var_idx));
     fw.puts(";\n");
   }

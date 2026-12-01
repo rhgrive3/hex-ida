@@ -483,6 +483,27 @@ struct EmitterCtx {
     used_types |= type_bit_for(w, is_signed);
   }
 
+  // True when `src_val`'s defining instruction already has matching (width, is_signed),
+  // making an explicit CEMIT_IR_CAST or CEMIT_UN_ZEXT redundant.
+  bool src_matches_type(uint32_t src_val, uint8_t target_w, bool target_signed) const {
+    if (src_val >= max_val_id || !def_inst) return false;
+    const int32_t di = def_inst[src_val];
+    if (di < 0 || static_cast<uint32_t>(di) >= view.num_insts || !view.insts) return false;
+    const CEmitInst& s = view.insts[di];
+    if (s.op == CEMIT_IR_CONST || s.op == CEMIT_IR_PARAM) return false;
+    const bool is_zext_unop =
+        (s.op == CEMIT_IR_UNOP &&
+         static_cast<uint8_t>(s.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT);
+    // If `src_val` is inlined rather than emitted as a typed local variable, only an explicit
+    // CEMIT_IR_CAST or CEMIT_UN_ZEXT guarantees the emitted C expression has the exact width/sign.
+    if (inlined && inlined[src_val] != 0u) {
+      if (s.op != CEMIT_IR_CAST && !is_zext_unop) return false;
+    }
+    const uint8_t sw = normalize_width(s.width);
+    const bool ss = is_zext_unop ? false : ((s.flags & CEMIT_IR_FLAG_SIGNED) != 0u);
+    return sw == target_w && ss == target_signed;
+  }
+
   // Iterative expression emission (zero recursion).
   void emit_expr(uint32_t val_id, uint8_t min_prec = 0u, bool invert_cond = false) {
     expr_stack.clear();
@@ -632,6 +653,12 @@ struct EmitterCtx {
         else if (sub == CEMIT_UN_LNOT) prefix = "!";
         else if (sub == CEMIT_UN_ZEXT) {
           const uint8_t w = normalize_width(inst.width);
+          if (src_matches_type(inst.src0, w, false)) {
+            ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = tok.parent_prec;
+            inner.invert = tok.invert; inner.val_id = inst.src0;
+            if (!expr_stack.push_back(inner)) out.oom = true;
+            continue;
+          }
           note_type(w, false);
           prefix = (w == 8u) ? "(uint8)"
                  : (w == 16u) ? "(uint16)"
@@ -684,6 +711,12 @@ struct EmitterCtx {
       if (inst.op == CEMIT_IR_CAST) {
         const uint8_t w = normalize_width(inst.width);
         const bool is_s = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+        if (src_matches_type(inst.src0, w, is_s)) {
+          ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = tok.parent_prec;
+          inner.invert = tok.invert; inner.val_id = inst.src0;
+          if (!expr_stack.push_back(inner)) out.oom = true;
+          continue;
+        }
         note_type(w, is_s);
         if (tok.invert) {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
@@ -890,16 +923,21 @@ struct EmitterCtx {
           emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
         } else if (inst.op == CEMIT_IR_UNOP) {
           const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          uint8_t arg_prec = 14u;
           if (sub == CEMIT_UN_NEG) out.put_char('-');
           else if (sub == CEMIT_UN_NOT) out.put_char('~');
           else if (sub == CEMIT_UN_LNOT) out.put_char('!');
           else if (sub == CEMIT_UN_ZEXT) {
-            note_type(w, false);
-            out.put_char('(');
-            out.put_str(type_name_for(w, false));
-            out.put_char(')');
+            if (src_matches_type(inst.src0, w, false)) {
+              arg_prec = 0u;
+            } else {
+              note_type(w, false);
+              out.put_char('(');
+              out.put_str(type_name_for(w, false));
+              out.put_char(')');
+            }
           }
-          emit_expr(inst.src0, 14u);
+          emit_expr(inst.src0, arg_prec);
         } else if (inst.op == CEMIT_IR_CMP) {
           emit_expr(inst.src0, 8u);
           out.put_str(cmp_symbol(inst.flags));
@@ -911,11 +949,15 @@ struct EmitterCtx {
           out.put_str(" : ");
           emit_expr(inst.src2, 3u);
         } else if (inst.op == CEMIT_IR_CAST) {
-          note_type(w, is_s);
-          out.put_char('(');
-          out.put_str(type_name_for(w, is_s));
-          out.put_char(')');
-          emit_expr(inst.src0, 14u);
+          if (src_matches_type(inst.src0, w, is_s)) {
+            emit_expr(inst.src0, 0u);
+          } else {
+            note_type(w, is_s);
+            out.put_char('(');
+            out.put_str(type_name_for(w, is_s));
+            out.put_char(')');
+            emit_expr(inst.src0, 14u);
+          }
         } else {
           out.put_str("0");
         }

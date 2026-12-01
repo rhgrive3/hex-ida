@@ -638,16 +638,17 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
 
     int32_t label_idx = -1;
     bool safe_middle = true;
+    int32_t brace_depth = 0;
     for (uint32_t j = cursor; j < rs.len; ++j) {
       if (rs[j].blank) continue;
       Str lb = label_name_of(rs[j].code);
       if (!lb.empty()) {
-        if (lb.eq(target_label)) { label_idx = static_cast<int32_t>(j); break; }
+        if (lb.eq(target_label) && brace_depth == 0) { label_idx = static_cast<int32_t>(j); break; }
         safe_middle = false;
         break;
       }
       if (rs[j].indent < ind) { safe_middle = false; break; }
-      if (rs[j].indent == ind) {
+      if (rs[j].indent == ind && brace_depth == 0) {
         if ((!rs[j].code.empty() && rs[j].code.p[0] == '}') ||
             is_case_or_default_line(rs[j].code) ||
             is_simple_decl_code(rs[j].code)) {
@@ -655,6 +656,11 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
           break;
         }
       }
+      for (uint32_t k = 0u; k < rs[j].code.n; ++k) {
+        if (rs[j].code.p[k] == '{') ++brace_depth;
+        else if (rs[j].code.p[k] == '}') --brace_depth;
+      }
+      if (brace_depth < 0) { safe_middle = false; break; }
     }
     if (!safe_middle || label_idx < 0) continue;
     uint32_t uli = static_cast<uint32_t>(label_idx);

@@ -22,7 +22,7 @@ static bool match_kw_ws_rw(Str s, uint32_t& pos, const char* kw) {
   return true;
 }
 
-static bool is_ident_exact_rw(Str s) {
+[[maybe_unused]] static bool is_ident_exact_rw(Str s) {
   if (s.n == 0 || !is_ident_start(s.p[0])) return false;
   for (uint32_t i = 1; i < s.n; ++i) {
     if (!is_ident_char(s.p[i])) return false;
@@ -482,7 +482,67 @@ Str rewrite_libc_args_in_line(VolatileArena& a, Str code,
   return apply_edits(a, code, edits);
 }
 
-Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr>& all_ptrs) {
+static bool is_string_lit_or_masked(Str s) {
+  if (s.n >= 2 && s.p[0] == '"' && s.p[s.n - 1] == '"') return true;
+  if (s.n >= 11 && s.starts_with_c("__hexlit") && s.p[s.n - 1] == '_' && s.p[s.n - 2] == '_') {
+    for (uint32_t i = 8; i + 2 < s.n; ++i) {
+      if (!is_digit(s.p[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+static bool is_addr_of_object_expr(Str s) {
+  if (s.n < 2 || s.p[0] != '&') return false;
+  Str rest = s.slice(1, s.n).trim_start();
+  if (rest.n == 0 || !is_ident_start(rest.p[0])) return false;
+  uint32_t p = 0;
+  while (p < rest.n && is_ident_char(rest.p[p])) ++p;
+  if (p == rest.n) return true;
+  // Allow simple member/subscript chains: &a.b, &a[i], &a->b
+  while (p < rest.n) {
+    if (rest.p[p] == '.') {
+      ++p;
+      if (p >= rest.n || !is_ident_start(rest.p[p])) return false;
+      while (p < rest.n && is_ident_char(rest.p[p])) ++p;
+    } else if (rest.p[p] == '-' && p + 1 < rest.n && rest.p[p + 1] == '>') {
+      p += 2;
+      if (p >= rest.n || !is_ident_start(rest.p[p])) return false;
+      while (p < rest.n && is_ident_char(rest.p[p])) ++p;
+    } else if (rest.p[p] == '[') {
+      int depth = 1;
+      ++p;
+      while (p < rest.n && depth > 0) {
+        if (rest.p[p] == '[') ++depth;
+        else if (rest.p[p] == ']') --depth;
+        ++p;
+      }
+      if (depth != 0) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+static Str unwrap_intptr_cast_rw(Str expr) {
+  Str t = strip_outer_parens(expr);
+  for (;;) {
+    if (t.n < 12 || t.p[0] != '(') break;
+    int32_t cl = match_paren(t, 0);
+    if (cl < 8 || static_cast<uint32_t>(cl) + 1 >= t.n) break;
+    Str cty = t.slice(1, static_cast<uint32_t>(cl)).trim();
+    if (!cty.eq_c("uintptr_t") && !cty.eq_c("intptr_t")) break;
+    Str rest = t.slice(static_cast<uint32_t>(cl) + 1, t.n).trim();
+    if (!is_unary_expr(rest)) break;
+    t = strip_outer_parens(rest);
+  }
+  return t;
+}
+
+Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr>& all_ptrs, bool reexecutable) {
+  (void)reexecutable;
   AVec<LibcCall> calls;
   find_libc_calls(a, code, nullptr, 0, calls);
   if (calls.len == 0) return code;
@@ -505,15 +565,21 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
       bool cast_is_const = match_kw_ws_rw(cty, p, "const");
       Str cast_base = cty.slice(p, cty.n).trim();
       if (!cast_base.eq_c("void") && !cast_base.eq_c("char")) continue;
-      Str inner = strip_outer_parens(at.slice(static_cast<uint32_t>(cl) + 1, at.n).trim_start());
+      Str raw_inner = strip_outer_parens(at.slice(static_cast<uint32_t>(cl) + 1, at.n).trim_start());
+      Str inner = unwrap_intptr_cast_rw(raw_inner);
 
       bool has_ptr = false;
       Str ptr_elem = {nullptr, 0};
       bool ptr_is_const = false;
-      if (inner.n >= 2 && inner.p[0] == '&' && is_ident_exact_rw(inner.slice(1, inner.n))) {
+      if (is_addr_of_object_expr(inner)) {
+        Str target = inner.slice(1, inner.n).trim_start();
         has_ptr = true;
         ptr_elem = str_c("unknown");
-        ptr_is_const = false;
+        ptr_is_const = target.starts_with_c("global_") || target.starts_with_c("__hex_global_");
+      } else if (is_string_lit_or_masked(inner)) {
+        has_ptr = true;
+        ptr_elem = str_c("char");
+        ptr_is_const = true;
       } else {
         AVec<Term> terms;
         if (split_additive_terms(a, inner, terms)) {
@@ -536,7 +602,8 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
         if (arg_kind == LIBC_CVOID || (arg_kind == LIBC_VOID && !ptr_is_const && !cast_is_const)) {
           edits.push(a, {arg.start, arg.end, inner});
         }
-      } else if (cast_base.eq_c("char") && arg_kind == LIBC_CHAR && ptr_elem.eq_c("char")) {
+      } else if (cast_base.eq_c("char") && arg_kind == LIBC_CHAR && ptr_elem.eq_c("char") &&
+                 (!ptr_is_const || cast_is_const)) {
         edits.push(a, {arg.start, arg.end, inner});
       }
     }
@@ -1149,6 +1216,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
   if (!args || !args->out_edit_count || !args->out_str_len) return -1;
   *args->out_edit_count = 0u;
   *args->out_str_len = 0u;
+  if (args->out_typedef_len) *args->out_typedef_len = 0u;
   if (args->rec_count == 0u) return 0;
   if (!args->recs || (!args->text_buf && args->text_buf_len > 0u)) return -1;
   if ((args->lit_count > 0u && !args->lits) ||
@@ -1162,8 +1230,9 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
   Str* codes = arena.alloc_n<Str>(n);
   uint8_t* changed = arena.alloc_zero<uint8_t>(n);
   uint8_t* is_decl_rec = arena.alloc_zero<uint8_t>(n);
+  uint8_t* is_multi_decl_rec = arena.alloc_zero<uint8_t>(n);
   uint32_t* body_indices = arena.alloc_n<uint32_t>(n);
-  if (!codes || !changed || !is_decl_rec || !body_indices) return -2;
+  if (!codes || !changed || !is_decl_rec || !is_multi_decl_rec || !body_indices) return -2;
 
   for (uint32_t i = 0; i < n; ++i) {
     const HexPtrInRec& r = args->recs[i];
@@ -1201,13 +1270,16 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
   ctx.infos = nullptr;
   ctx.rec_spans = nullptr;
   ctx.rec_libc = nullptr;
+  ctx.is_multi_decl_rec = is_multi_decl_rec;
 
   // Collect params
   for (uint32_t idx = 0; idx < sig.param_count; ++idx) {
     const SigParam& p = sig.params[idx];
     set_var_type(arena, ctx.var_types, p.name, p.type);
     if (is_int64_type(p.type)) {
-      ctx.candidates.push(arena, {p.name, true, static_cast<int32_t>(idx), -1, p.type, false, {nullptr, 0}});
+      if (!is_reexecutable(ctx)) {
+        ctx.candidates.push(arena, {p.name, true, static_cast<int32_t>(idx), -1, p.type, false, {nullptr, 0}});
+      }
     } else if (p.type.n > 0 && p.type.p[p.type.n - 1] == '*') {
       Str base = p.type.slice(0, p.type.n - 1).trim();
       uint32_t cp = 0;
@@ -1216,11 +1288,24 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
     }
   }
 
-  // Collect local declarations
+  // Collect local declarations (including multi-declarator int64 lines)
   for (uint32_t bi = 0; bi < body_count; ++bi) {
     uint32_t idx = body_indices[bi];
     LocalDecl d;
-    if (!parse_local_decl(arena, codes[idx], d)) continue;
+    if (!parse_local_decl(arena, codes[idx], d)) {
+      Str mty;
+      AVec<MultiDeclItem> mitems;
+      if (parse_multi_local_decl(arena, codes[idx], mty, mitems)) {
+        is_decl_rec[idx] = 1u;
+        is_multi_decl_rec[idx] = 1u;
+        // Record declared types for var_types lookups, but keep multi-declarator lines
+        // out of promotion candidates so each StyleRec remains strictly a single statement.
+        for (uint32_t mi = 0; mi < mitems.len; ++mi) {
+          set_var_type(arena, ctx.var_types, mitems[mi].name, mty);
+        }
+      }
+      continue;
+    }
     is_decl_rec[idx] = 1u;
     if (d.kind == DECL_ARRAY) {
       StrBuf tb; tb.push_str(arena, d.type); tb.push_c(arena, " *");
@@ -1292,7 +1377,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
   }
 
   bool ret_is_int = is_int_ret_type(sig.ret);
-  Str promoted_ret_elem = compute_promoted_ret_elem(ctx);
+  Str promoted_ret_elem = is_reexecutable(ctx) ? Str{nullptr, 0} : compute_promoted_ret_elem(ctx);
   run_pairwise_collision_guard(ctx);
   if (arena.oom) return -2;
 
@@ -1320,6 +1405,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
 
       // 1. Local declaration
       if (is_decl_rec[idx]) {
+        if (is_multi_decl_rec[idx]) continue;
         LocalDecl d;
         if (parse_local_decl(arena, code, d)) {
           int32_t pi = find_promoted(ctx.promoted, d.name);
@@ -1434,13 +1520,18 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
         // 6. Return statement
         Str rid;
         if (match_return_ident(code, rid) && find_promoted(ctx.promoted, rid) >= 0 && ret_is_int && promoted_ret_elem.empty()) {
-          StrBuf sb; sb.push_c(arena, "return (unsigned __int64)"); sb.push_str(arena, rid); sb.push_ch(arena, ';');
+          StrBuf sb;
+          sb.push_c(arena, is_reexecutable(ctx) ? "return (uint64)(uintptr_t)" : "return (unsigned __int64)");
+          sb.push_str(arena, rid); sb.push_ch(arena, ';');
           code = sb.view();
         }
         // 6b. Store into 64-bit slot
         Str msl, msr;
         if (match_mem_store_stmt(code, msl, msr) && find_promoted(ctx.promoted, msr) >= 0) {
-          StrBuf sb; sb.push_str(arena, msl.trim()); sb.push_c(arena, " = (unsigned __int64)"); sb.push_str(arena, msr); sb.push_ch(arena, ';');
+          StrBuf sb;
+          sb.push_str(arena, msl.trim());
+          sb.push_c(arena, is_reexecutable(ctx) ? " = (uint64)(uintptr_t)" : " = (unsigned __int64)");
+          sb.push_str(arena, msr); sb.push_ch(arena, ';');
           code = sb.view();
         }
         // 7. Recursive calls
@@ -1500,20 +1591,44 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
     if (ctx.existing_ptrs.len > 0 && cur_code.find_char('*') >= 0) {
       cur_code = rewrite_existing_ptr_derefs_in_line(arena, cur_code, ctx.existing_ptrs, ctx.var_types);
     }
-    cur_code = drop_redundant_libc_casts(arena, cur_code, ctx.all_ptrs);
+    cur_code = drop_redundant_libc_casts(arena, cur_code, ctx.all_ptrs, is_reexecutable(ctx));
     if (!cur_code.eq(codes[idx])) set_rec_code(ctx, idx, cur_code);
   }
   if (arena.oom) return -2;
 
-  // Fallback struct/void* parameter promotion
-  if ((args->flags & HEX_PTR_OPT_FALLBACK_STRUCT) != 0u) {
+  // Fallback struct/void* parameter promotion (disabled in reexecutable mode to preserve C ABI)
+  if (!is_reexecutable(ctx) && (args->flags & HEX_PTR_OPT_FALLBACK_STRUCT) != 0u) {
     run_fallback_struct_ptrs(ctx);
     if (arena.oom) return -2;
   }
 
-  // Safe retyping of non-const `void *p` parameters
-  run_void_ptr_retyping(ctx);
-  if (arena.oom) return -2;
+  // Safe retyping of non-const `void *p` parameters (disabled in reexecutable mode to preserve C ABI)
+  if (!is_reexecutable(ctx)) {
+    run_void_ptr_retyping(ctx);
+    if (arena.oom) return -2;
+  }
+
+  // Deterministic inferred struct recovery (`hex_s_<hash8>`, Prompt 4B)
+  StrBuf out_typedefs;
+  if ((args->flags & HEX_PTR_OPT_INFER_STRUCTS) != 0u) {
+    uint32_t prev_all_ptrs = ctx.all_ptrs.len;
+    run_inferred_struct_recovery(ctx, out_typedefs);
+    if (arena.oom) return -2;
+    if (ctx.all_ptrs.len > prev_all_ptrs) {
+      for (uint32_t bi = 0; bi < body_count; ++bi) {
+        uint32_t idx = body_indices[bi];
+        if (is_decl_rec[idx]) continue;
+        Str cur_code = drop_redundant_libc_casts(arena, codes[idx], ctx.all_ptrs, is_reexecutable(ctx));
+        if (!cur_code.eq(codes[idx])) set_rec_code(ctx, idx, cur_code);
+      }
+      if (arena.oom) return -2;
+    }
+    if (out_typedefs.len > 0 && args->out_typedef_buf && args->out_typedef_len &&
+        out_typedefs.len <= args->out_typedef_cap) {
+      bytes_copy(args->out_typedef_buf, out_typedefs.data, out_typedefs.len);
+      *args->out_typedef_len = out_typedefs.len;
+    }
+  }
 
   if (!ctx.any_change) return 0;
 

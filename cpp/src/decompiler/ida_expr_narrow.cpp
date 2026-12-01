@@ -461,7 +461,7 @@ void TidyCtx::run_narrowing_passes() {
       const VarInfo& v = vars[vid];
       if (v.narrowed_mode != NM_NONE || opaque.has(vid) || addr_taken.has(vid)) continue;
       if (!(is_int(v.type) && v.type.w == 64u && !v.type.s)) continue;
-      if (mode == NM_FITS && v.param) continue;
+      if ((mode == NM_FITS || reexecutable) && v.param) continue;
       if (is_sp_or_dunder(v.name)) continue;
       try_narrow(vid, kU32, mode);
     }
@@ -473,7 +473,7 @@ void TidyCtx::run_narrowing_passes() {
       const VarInfo& v = vars[vid];
       if (v.narrowed_mode != NM_NONE || opaque.has(vid) || addr_taken.has(vid)) continue;
       if (!(is_int(v.type) && v.type.w == 64u && !v.type.s)) continue;
-      if (mode == NM_FITS && v.param) continue;
+      if ((mode == NM_FITS || reexecutable) && v.param) continue;
       if (is_sp_or_dunder(v.name)) continue;
       // GUARD 2 (L1046)
       if ((mode == NM_LOW || v.param) && !var_has_non_lhs[vid]) continue;
@@ -649,7 +649,11 @@ void TidyCtx::run_narrowing_passes() {
             }
             break;
           }
-          if (ot.w > W) break;
+          if (ot.w > W) {
+            uint8_t cw = cut_width(p, static_cast<uint32_t>(j), nullptr, item_idx);
+            if (cw != 0u && cw <= W) safe = true;
+            break;
+          }
           if (!ot.s && ot.w == W) { safe = true; break; }
           continue;
         }
@@ -681,7 +685,12 @@ void TidyCtx::run_narrowing_passes() {
         if (node.a == cid) { safe = true; break; }
         uint32_t other = (node.b == cid) ? node.c : node.b;
         Type ot = type_of(other, nullptr);
-        if (!is_int(ot) || ot.w > W) break;
+        if (!is_int(ot)) break;
+        if (ot.w > W) {
+          uint8_t cw = cut_width(p, static_cast<uint32_t>(j), nullptr, item_idx);
+          if (cw != 0u && cw <= W) safe = true;
+          break;
+        }
         if (!ot.s && ot.w == W) { safe = true; break; }
         continue;
       }
@@ -768,7 +777,7 @@ void TidyCtx::run_narrowing_passes() {
       const VarInfo& v = vars[vid];
       Type cur = v.live_type;
       if (!(is_int(cur) && !cur.s && (cur.w == 32u || cur.w == 64u))) continue;
-      if (is_sp_or_dunder(v.name) || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
+      if (is_sp_or_dunder(v.name) || (reexecutable && v.param) || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
       if (use_head[vid] == kNoNode) continue;
       uint32_t signed_reads = 0u;
       bool ok = true;
@@ -801,7 +810,9 @@ void TidyCtx::run_narrowing_passes() {
     uint32_t u32_cnt = 0u;
     for (uint32_t ai = 0u; ai < arrays.len; ++ai) {
       uint32_t bit = vars.len + ai;
-      if (arrays[ai].elem_type.eq_c("unsigned int") && !opaque.has(bit) && !opaque_ptr.has(bit)) {
+      Str et = arrays[ai].elem_type;
+      if ((et.eq_c("unsigned int") || et.eq_c("uint32_t") || et.eq_c("uint32")) &&
+          !opaque.has(bit) && !opaque_ptr.has(bit)) {
         u32_mask[ai] = 1u;
         ++u32_cnt;
       }
@@ -863,10 +874,14 @@ void TidyCtx::run_narrowing_passes() {
         if (ok && signed_reads > dword_casts && arrays[ai].rec_idx >= 0) {
           uint32_t ridx = static_cast<uint32_t>(arrays[ai].rec_idx);
           Str old_c = rec_code[ridx];
-          if (old_c.starts_with_c("unsigned int") && old_c.n > 12u && !is_word(old_c.p[12])) {
+          uint32_t pref_len = 0u;
+          if (old_c.starts_with_c("unsigned int") && old_c.n > 12u && !is_word(old_c.p[12])) pref_len = 12u;
+          else if (old_c.starts_with_c("uint32_t") && old_c.n > 8u && !is_word(old_c.p[8])) pref_len = 8u;
+          else if (old_c.starts_with_c("uint32") && old_c.n > 6u && !is_word(old_c.p[6])) pref_len = 6u;
+          if (pref_len > 0u) {
             StrBuf sb;
             sb.push_c(arena, "int");
-            sb.push_str(arena, old_c.slice(12u, old_c.n));
+            sb.push_str(arena, old_c.slice(pref_len, old_c.n));
             rec_code[ridx] = sb.view();
             rec_dirty[ridx] |= HEX_EXPR_EF_CODE;
             arrays[ai].elem_type = str_c("int");
@@ -878,7 +893,8 @@ void TidyCtx::run_narrowing_passes() {
     }
   }
 
-  // ── Pass 1c: 64-bit pointer inference (L1526-1608) ──
+  // ── Pass 1c: 64-bit pointer inference (L1526-1608, non-reexecutable only) ──
+  if (!reexecutable) {
   auto is_ptr_call = [&](uint32_t nid) -> bool {
     if (nid == kNoNode) return false;
     const ExprNode& e = pool.nodes[nid];
@@ -1016,6 +1032,7 @@ void TidyCtx::run_narrowing_passes() {
     set_narrowed(vid, parse_type_arena(arena, ptext), NM_PTR);
     vars[vid].ptr_text = ptext;
   }
+  } // !reexecutable
 
   // ── Pass 2 prep: globalU32 / globalI32 fixpoint (L1610-1703) ──
   uint8_t* cand_u = arena.alloc_zero<uint8_t>(vars.len ? vars.len : 1u);

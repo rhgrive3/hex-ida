@@ -159,6 +159,13 @@ struct StyleCtx {
   int32_t        body_indent;
   bool           oom;
   StrMap         global_types;
+  const char*    dwarf_str_buf;
+  uint32_t       dwarf_str_len;
+  const HexFrameDwarfVar* dwarf_vars;
+  uint32_t       dwarf_var_count;
+  char*          out_typedef_buf;
+  uint32_t       out_typedef_cap;
+  uint32_t*      out_typedef_len;
 
   explicit StyleCtx(VolatileArena& arena, uint32_t flags, uint32_t budget,
                     uint32_t init_work, uint32_t max_vars, int32_t b_indent)
@@ -169,7 +176,14 @@ struct StyleCtx {
         opt_flags(flags),
         max_vars_per_line(max_vars),
         body_indent(b_indent),
-        oom(false) {}
+        oom(false),
+        dwarf_str_buf(nullptr),
+        dwarf_str_len(0u),
+        dwarf_vars(nullptr),
+        dwarf_var_count(0u),
+        out_typedef_buf(nullptr),
+        out_typedef_cap(0u),
+        out_typedef_len(nullptr) {}
 
   bool check_oom() {
     if (a.oom) oom = true;
@@ -185,6 +199,20 @@ struct StyleCtx {
   bool opt_allman_braces() const { return (opt_flags & HEX_STYLE_OPT_ALLMAN_BRACES) != 0u; }
   bool opt_neon_dup() const { return (opt_flags & HEX_STYLE_OPT_NEON_DUP) != 0u; }
   bool opt_skip_flatten_else() const { return (opt_flags & HEX_STYLE_OPT_SKIP_FLATTEN_ELSE) != 0u; }
+  bool opt_infer_structs() const { return (opt_flags & HEX_STYLE_OPT_INFER_STRUCTS) != 0u; }
+
+  bool is_protected_dwarf_name(Str name) const {
+    if (!dwarf_vars || !dwarf_str_buf || dwarf_var_count == 0u || name.n == 0u) return false;
+    for (uint32_t i = 0u; i < dwarf_var_count; ++i) {
+      const HexFrameDwarfVar& dv = dwarf_vars[i];
+      if (dv.name_len == name.n && dv.name_off <= dwarf_str_len &&
+          dv.name_len <= dwarf_str_len - dv.name_off &&
+          bytes_eq(dwarf_str_buf + dv.name_off, name.p, name.n)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   bool over_budget(uint32_t body_len) {
     if (work <= 0xFFFFFFFFu - body_len) work += body_len;
