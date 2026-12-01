@@ -297,6 +297,30 @@ bool emit_expr_iterative(Arena& arena,
             break;
           }
         }
+        if (e.lhs < exprs.size() && exprs[e.lhs].kind == ExprKind::Param) {
+          const uint8_t bp = exprs[e.lhs].param_idx;
+          if (ptr_info.depth[bp] == 1u && ptr_info.elem_bits[bp] == e.bits && e.disp >= 0) {
+            const uint64_t elem_bytes = (e.bits == 32u) ? 4ULL : 8ULL;
+            if ((static_cast<uint64_t>(e.disp) % elem_bytes) == 0ULL) {
+              const uint64_t idx = static_cast<uint64_t>(e.disp) / elem_bytes;
+              if (idx == 0ULL) {
+                if (!append_ch(out, '*') || !append_ch(out, 'a') ||
+                    !append_u64_dec(out, static_cast<uint64_t>(bp) + 1ULL)) {
+                  return false;
+                }
+              } else {
+                if (!append_ch(out, 'a') ||
+                    !append_u64_dec(out, static_cast<uint64_t>(bp) + 1ULL) ||
+                    !append_ch(out, '[') ||
+                    !append_u64_dec(out, idx) ||
+                    !append_ch(out, ']')) {
+                  return false;
+                }
+              }
+              break;
+            }
+          }
+        }
         const bool wrap = (t.parent_is_add != 0u);
         if (wrap && !append_ch(out, '(')) return false;
         if (e.bits == 32u) {
@@ -437,6 +461,8 @@ HexStatus try_emit_arm64_memory(
   bool param_has_u32_off0[8];
   bool param_has_other_u32[8];
   bool param_has_nonzero_disp[8];
+  bool param_has_mixed_or_bad[8];
+  uint8_t param_uniform_bits[8];
   bool used_clean_ptr_feature = false;
   bool has_cond_struct_ptr = false;
   uint8_t cond_struct_param = 0u;
@@ -466,6 +492,8 @@ HexStatus try_emit_arm64_memory(
     param_has_u32_off0[p] = false;
     param_has_other_u32[p] = false;
     param_has_nonzero_disp[p] = false;
+    param_has_mixed_or_bad[p] = false;
+    param_uniform_bits[p] = 0u;
     structs[p].used = false;
     structs[p].field_count = 0u;
   }
@@ -734,6 +762,13 @@ HexStatus try_emit_arm64_memory(
           const uint8_t bp = exprs[base_id].param_idx;
           uses_uintptr = true;
           if (disp != 0) param_has_nonzero_disp[bp] = true;
+          if (disp < 0 || (static_cast<uint64_t>(disp) % (is64 ? 8ULL : 4ULL)) != 0ULL) {
+            param_has_mixed_or_bad[bp] = true;
+          } else if (param_uniform_bits[bp] == 0u) {
+            param_uniform_bits[bp] = bits;
+          } else if (param_uniform_bits[bp] != bits) {
+            param_has_mixed_or_bad[bp] = true;
+          }
           if (is64) {
             param_is_ptr64[bp] = true;
             if (!record_struct_field(structs, bp, static_cast<uint64_t>(disp))) {
@@ -998,6 +1033,16 @@ HexStatus try_emit_arm64_memory(
     ret_kind = 0u;
   }
 
+  if (stmts.empty() && slot_count == 0u && !has_cond_struct_ptr) {
+    for (uint32_t p = 0u; p < num_params; ++p) {
+      if (ptr_info.depth[p] == 0u && !ptr_info.is_struct_ptr[p] &&
+          !param_has_mixed_or_bad[p] && param_uniform_bits[p] != 0u && param_has_nonzero_disp[p]) {
+        ptr_info.depth[p] = 1u;
+        ptr_info.elem_bits[p] = param_uniform_bits[p];
+        used_clean_ptr_feature = true;
+      }
+    }
+  }
   if (used_clean_ptr_feature) {
     for (uint32_t p = 0; p < 8u; ++p) {
       if (ptr_info.depth[p] > 0u || ptr_info.is_struct_ptr[p]) {
@@ -1216,7 +1261,10 @@ HexStatus try_emit_arm64_memory(
   if (ret_kind == 0u) {
     if (!append_cstr(text, "    return;") || !finish_line()) return HEX_ERR_OOM;
   } else if (ret_kind == 1u) {
-    if (!append_cstr(text, "    return (void *)(uintptr_t)(a1);") || !finish_line()) return HEX_ERR_OOM;
+    const bool a1_is_ptr = (ptr_info.depth[0] > 0u || ptr_info.is_struct_ptr[0]);
+    if (!append_cstr(text, a1_is_ptr ? "    return (void *)a1;" : "    return (void *)(uintptr_t)(a1);") || !finish_line()) {
+      return HEX_ERR_OOM;
+    }
   } else {
     if (!append_cstr(text, "    return ") ||
         !emit_expr_iterative(emit_arena, exprs, reg_expr[0], ptr_info, text) ||
