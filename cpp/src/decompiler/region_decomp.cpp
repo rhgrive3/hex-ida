@@ -505,12 +505,14 @@ int32_t hex_region_promote_stack_webs(
     return true;
   };
   uint16_t group_width = 0u;
+  uint32_t group_type_id = 0u;
   uint32_t group_count = 0u;
   constexpr uint32_t kMaxScalarsPerLine = 4u;
 
   auto flush_scalar_group = [&]() -> bool {
     if (group_count == 0u) return true;
     group_width = 0u;
+    group_type_id = 0u;
     group_count = 0u;
     return append_str(";\n", 2u);
   };
@@ -540,11 +542,12 @@ int32_t hex_region_promote_stack_webs(
       uint32_t line_len = 0u;
       if (kind == StackSlotEmitKind::TypedArray) {
         const uint16_t ew = decode_stack_web_elem_width(entry.flags);
+        const bool is_signed_arr = (entry.type_id == HEX_STACK_TYPE_HINT_SIGNED);
         line_len = format_typed_array_decl(
             static_cast<int64_t>(entry.stack_offset),
             ew,
             entry.width_bytes,
-            false,
+            is_signed_arr,
             line,
             sizeof(line));
       } else {
@@ -566,30 +569,28 @@ int32_t hex_region_promote_stack_webs(
 
     // Group consecutive same-width scalar declarations (up to 4 per line) to
     // cut declaration line count (`uint32_t var_10, var_14 = 0;`) like IDA Pro.
+    const uint32_t norm_tid =
+        (entry.type_id == HEX_STACK_TYPE_HINT_SIGNED ||
+         entry.type_id == HEX_STACK_TYPE_HINT_FLOAT ||
+         entry.type_id == HEX_STACK_TYPE_HINT_DOUBLE ||
+         entry.type_id == HEX_STACK_TYPE_HINT_PTR)
+            ? entry.type_id
+            : 0u;
     if (group_count > 0u &&
-        (entry.width_bytes != group_width || group_count >= kMaxScalarsPerLine)) {
-      if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
-    }
-
-    const bool is_signed_hint = (entry.type_id == 0x80000001u);
-    if (group_count > 0u &&
-        ((entry.type_id == 0x80000001u) !=
-         (w > 0u && out_webs[w - 1u].type_id == 0x80000001u))) {
+        (entry.width_bytes != group_width || norm_tid != group_type_id ||
+         group_count >= kMaxScalarsPerLine)) {
       if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
     }
     if (group_count == 0u) {
       const char* ctype = nullptr;
       uint32_t tlen = 0u;
-      switch (entry.width_bytes) {
-        case 1u:  ctype = is_signed_hint ? "int8_t "  : "uint8_t ";  tlen = is_signed_hint ? 7u : 8u; break;
-        case 2u:  ctype = is_signed_hint ? "int16_t " : "uint16_t "; tlen = is_signed_hint ? 8u : 9u; break;
-        case 4u:  ctype = is_signed_hint ? "int32_t " : "uint32_t "; tlen = is_signed_hint ? 8u : 9u; break;
-        case 8u:  ctype = is_signed_hint ? "int64_t " : "uint64_t "; tlen = is_signed_hint ? 8u : 9u; break;
-        case 16u: ctype = "uint128 ";  tlen = 8u;  break;
-        default:  break;
+      if (!hex::decompiler::passes::frame_util::format_natural_c_type(
+              entry.width_bytes, norm_tid, &ctype, &tlen) ||
+          !append_str(ctype, tlen)) {
+        return HEX_ERR_RESOURCE_LIMIT;
       }
-      if (!ctype || !append_str(ctype, tlen)) return HEX_ERR_RESOURCE_LIMIT;
       group_width = entry.width_bytes;
+      group_type_id = norm_tid;
     } else {
       if (!append_str(", ", 2u)) return HEX_ERR_RESOURCE_LIMIT;
     }
@@ -673,14 +674,7 @@ uint32_t hex_region_format_stack_access_uintptr(
 }
 
 
-struct HexStackBaseAliasIn {
-  int32_t base_sp_offset;   // e.g. `var4 = stack_ptr + 96` -> +96; `var5 = stack_ptr` -> 0
-  uint32_t def_inst_idx;    // instruction index where alias is defined
-  uint32_t kill_inst_idx;   // exclusive upper bound (or 0xFFFFFFFFu if live to end)
-  uint8_t is_frame_ptr;     // 1 for x29/fp (`var4 = sp + K`), 0 for local sp alias (`var5 = sp [+ K]`)
-  uint8_t valid;            // 1 if constant-offset & non-escaping; 0 to fail closed
-  uint16_t reserved_;
-};
+// HexStackBaseAliasIn is declared in hex_region_decomp.hpp.
 
 // Normalize FP/SP-alias accesses (`*(T *)(var4 - 8)`, `*(T *)(var5 - 16)`) into
 // canonical SP-relative `HexStackAccessIn` records before running `hex_region_promote_stack_webs`.
@@ -723,17 +717,36 @@ int32_t hex_region_promote_fp_alias_webs(
     const uint32_t aidx = alias_indices[i];
     if (aidx == HEX_REGION_NO_NODE) continue;
     if (aidx >= alias_count) return HEX_ERR_INVALID_ARG;
-    const HexStackBaseAliasIn& al = aliases[aidx];
-    if (!al.valid ||
-        accesses[i].inst_idx < al.def_inst_idx ||
-        accesses[i].inst_idx >= al.kill_inst_idx) {
+
+    // Resolve up to 8 chained aliases (`var5 = var4 - 16` where `var4 = stack_ptr + 96`).
+    int64_t total_base_off = 0ll;
+    uint32_t cur = aidx;
+    bool alias_ok = true;
+    for (uint32_t hop = 0u; hop < 8u; ++hop) {
+      const HexStackBaseAliasIn& al = aliases[cur];
+      if (!al.valid ||
+          accesses[i].inst_idx < al.def_inst_idx ||
+          accesses[i].inst_idx >= al.kill_inst_idx) {
+        alias_ok = false;
+        break;
+      }
+      total_base_off += static_cast<int64_t>(al.base_sp_offset);
+      if (al.parent_alias_p1 == 0u) break;
+      const uint32_t next_idx = static_cast<uint32_t>(al.parent_alias_p1 - 1u);
+      if (next_idx >= alias_count || hop == 7u) {
+        alias_ok = false;
+        break;
+      }
+      cur = next_idx;
+    }
+    if (!alias_ok) {
       // Alias invalidated or used outside its constant-offset live range: fail closed as escaped.
       s_norm_accesses[i].flags |= HEX_STACK_ACCESS_FLAG_ESCAPED;
       continue;
     }
     int32_t norm_off = 0;
     if (!hex::decompiler::passes::frame_util::normalize_alias_stack_offset(
-            static_cast<int64_t>(al.base_sp_offset),
+            total_base_off,
             static_cast<int64_t>(accesses[i].stack_offset),
             &norm_off)) {
       s_norm_accesses[i].flags |= HEX_STACK_ACCESS_FLAG_ESCAPED;
@@ -742,6 +755,9 @@ int32_t hex_region_promote_fp_alias_webs(
     s_norm_accesses[i].stack_offset = norm_off;
     s_norm_accesses[i].flags |= HEX_STACK_ACCESS_FLAG_FP_ALIAS;
   }
+
+  // Note: if any access has DYNAMIC_SP, hex_stack_web_split marks it ESCAPED/ArrayBuffer,
+  // so hex_region_can_eliminate_frame_buf automatically returns 0.
 
   return hex_region_promote_stack_webs(
       region_block_ids, region_block_count, s_norm_accesses, access_count,
@@ -765,6 +781,30 @@ uint32_t hex_region_can_eliminate_frame_buf(
     }
   }
   return 1u;
+}
+
+HEX_WASM_EXPORT("hex_region_format_stack_access_at")
+uint32_t hex_region_format_stack_access_at(
+    const HexStackWebEntry* web,
+    int32_t access_offset,
+    uint16_t access_kind,
+    uint16_t access_width_bytes,
+    char* out_buf,
+    uint32_t out_buf_cap) {
+  if (web == nullptr || out_buf == nullptr || out_buf_cap == 0u) {
+    return 0u;
+  }
+  return hex::decompiler::passes::frame_util::format_stack_slot_access_at(
+      static_cast<int64_t>(web->stack_offset),
+      static_cast<int64_t>(access_offset),
+      web->flags,
+      access_kind,
+      web->width_bytes,
+      access_width_bytes,
+      false,
+      out_buf,
+      out_buf_cap,
+      web->web_id);
 }
 
 }  // extern "C"

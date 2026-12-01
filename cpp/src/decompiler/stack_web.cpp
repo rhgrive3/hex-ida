@@ -25,6 +25,9 @@ struct StackWebScratch {
   uint16_t seg_width[kMaxDefsPerSlot + 1u];
   uint32_t seg_type_id[kMaxDefsPerSlot + 1u];
   uint8_t seg_init_store[kMaxDefsPerSlot + 1u];
+  uint8_t seg_has_signed[kMaxDefsPerSlot + 1u];
+  uint8_t seg_has_unsigned[kMaxDefsPerSlot + 1u];
+  uint8_t seg_has_float[kMaxDefsPerSlot + 1u];
 
   uint32_t uf_parent[kMaxDefsPerSlot + 1u];
   uint32_t access_seg[kMaxAccesses];
@@ -253,6 +256,7 @@ int32_t hex_stack_web_split(
     bool has_fp_alias = false;
     bool has_signed = false;
     bool has_unsigned = false;
+    bool has_float = false;
     bool escaped = false;
     bool width_mismatch = false;
     bool multi_block = false;
@@ -295,7 +299,9 @@ int32_t hex_stack_web_split(
         has_fp_alias = true;
       }
       if (acc.kind == HEX_STACK_ACCESS_LOAD || acc.kind == HEX_STACK_ACCESS_STORE) {
-        if ((acc.flags & HEX_STACK_ACCESS_FLAG_SIGNED) != 0u) {
+        if ((acc.flags & HEX_STACK_ACCESS_FLAG_FLOAT) != 0u) {
+          has_float = true;
+        } else if ((acc.flags & HEX_STACK_ACCESS_FLAG_SIGNED) != 0u) {
           has_signed = true;
         } else if (acc.width_bytes > 0u) {
           has_unsigned = true;
@@ -396,7 +402,8 @@ int32_t hex_stack_web_split(
       bool is_typed_array = false;
       bool is_struct_local = false;
       uint16_t typed_elem_w = 0u;
-      if (is_array_buffer && !comp_unbounded_buf && !has_unbounded_escape &&
+      if ((is_array_buffer || has_partial_overlap) &&
+          !comp_unbounded_buf && !has_unbounded_escape &&
           span_bytes > 0ll && span_bytes <= 0xFFFFll && out_width > 0u) {
         uint16_t direct_w = 0u;
         bool direct_uniform = true;
@@ -476,8 +483,13 @@ int32_t hex_stack_web_split(
       out.last_use_idx = last_idx;
       out.width_bytes = out_width;
       out.flags = wflags;
-      if (voted_type == 0u && has_signed && !has_unsigned) {
-        voted_type = 0x80000001u;
+      if (voted_type == 0u) {
+        if (has_float && !has_signed && !has_unsigned) {
+          if (out_width == 4u) voted_type = HEX_STACK_TYPE_HINT_FLOAT;
+          else if (out_width == 8u) voted_type = HEX_STACK_TYPE_HINT_DOUBLE;
+        } else if (has_signed && !has_unsigned && !has_float) {
+          voted_type = HEX_STACK_TYPE_HINT_SIGNED;
+        }
       }
       out.type_id = voted_type;
       out.reserved_ = 0u;
@@ -490,6 +502,9 @@ int32_t hex_stack_web_split(
 
     for (uint32_t k = 0u; k < n; ++k) {
       const HexStackAccessIn& acc = accesses[s.group_access_idx[k]];
+      const bool acc_float = (acc.flags & HEX_STACK_ACCESS_FLAG_FLOAT) != 0u;
+      const bool acc_signed = !acc_float && (acc.flags & HEX_STACK_ACCESS_FLAG_SIGNED) != 0u;
+      const bool acc_unsigned = !acc_float && !acc_signed && acc.width_bytes > 0u;
       if (acc.kind == HEX_STACK_ACCESS_STORE) {
         cur_seg = seg_count++;
         s.seg_def_idx[cur_seg] = acc.inst_idx;
@@ -498,6 +513,9 @@ int32_t hex_stack_web_split(
         s.seg_width[cur_seg] = acc.width_bytes;
         s.seg_type_id[cur_seg] = acc.type_id;
         s.seg_init_store[cur_seg] = 1u;
+        s.seg_has_signed[cur_seg] = acc_signed ? 1u : 0u;
+        s.seg_has_unsigned[cur_seg] = acc_unsigned ? 1u : 0u;
+        s.seg_has_float[cur_seg] = acc_float ? 1u : 0u;
         s.uf_parent[cur_seg] = cur_seg;
         s.access_seg[k] = cur_seg;
       } else {
@@ -509,6 +527,9 @@ int32_t hex_stack_web_split(
           s.seg_width[cur_seg] = acc.width_bytes;
           s.seg_type_id[cur_seg] = acc.type_id;
           s.seg_init_store[cur_seg] = 0u;
+          s.seg_has_signed[cur_seg] = acc_signed ? 1u : 0u;
+          s.seg_has_unsigned[cur_seg] = acc_unsigned ? 1u : 0u;
+          s.seg_has_float[cur_seg] = acc_float ? 1u : 0u;
           s.uf_parent[cur_seg] = cur_seg;
           s.access_seg[k] = cur_seg;
         } else {
@@ -518,6 +539,9 @@ int32_t hex_stack_web_split(
           if (s.seg_type_id[cur_seg] == 0u && acc.type_id != 0u) {
             s.seg_type_id[cur_seg] = acc.type_id;
           }
+          if (acc_signed) s.seg_has_signed[cur_seg] = 1u;
+          if (acc_unsigned) s.seg_has_unsigned[cur_seg] = 1u;
+          if (acc_float) s.seg_has_float[cur_seg] = 1u;
           s.access_seg[k] = cur_seg;
         }
       }
@@ -556,7 +580,16 @@ int32_t hex_stack_web_split(
         out.width_bytes = s.seg_width[i];
         out.flags = s.seg_init_store[i] ? HEX_STACK_WEB_FLAG_INIT_STORE : HEX_STACK_WEB_FLAG_NONE;
         if (has_fp_alias) out.flags |= HEX_STACK_WEB_FLAG_FP_ALIAS_PROMOTED;
-        out.type_id = s.seg_type_id[i];
+        uint32_t seg_tid = s.seg_type_id[i];
+        if (seg_tid == 0u) {
+          if (s.seg_has_float[i] && !s.seg_has_signed[i] && !s.seg_has_unsigned[i]) {
+            if (s.seg_width[i] == 4u) seg_tid = HEX_STACK_TYPE_HINT_FLOAT;
+            else if (s.seg_width[i] == 8u) seg_tid = HEX_STACK_TYPE_HINT_DOUBLE;
+          } else if (s.seg_has_signed[i] && !s.seg_has_unsigned[i] && !s.seg_has_float[i]) {
+            seg_tid = HEX_STACK_TYPE_HINT_SIGNED;
+          }
+        }
+        out.type_id = seg_tid;
         out.reserved_ = 0u;
       } else {
         HexStackWebEntry& out = out_webs[s.root_to_out_idx[r]];

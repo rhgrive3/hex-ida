@@ -87,6 +87,13 @@ static const uint32_t HEX_STACK_ACCESS_FLAG_RETURNED_ADDR = 1u << 3;
 static const uint32_t HEX_STACK_ACCESS_FLAG_DYNAMIC_SP = 1u << 4;
 static const uint32_t HEX_STACK_ACCESS_FLAG_FP_ALIAS = 1u << 5;
 static const uint32_t HEX_STACK_ACCESS_FLAG_SIGNED = 1u << 6;
+static const uint32_t HEX_STACK_ACCESS_FLAG_FLOAT = 1u << 7;
+
+// Well-known type_id hints voted by hex_stack_web_split when no DWARF/ABI type_id is supplied.
+static const uint32_t HEX_STACK_TYPE_HINT_SIGNED = 0x80000001u;
+static const uint32_t HEX_STACK_TYPE_HINT_FLOAT  = 0x80000002u;
+static const uint32_t HEX_STACK_TYPE_HINT_DOUBLE = 0x80000003u;
+static const uint32_t HEX_STACK_TYPE_HINT_PTR    = 0x80000004u;
 
 static const uint16_t HEX_STACK_WEB_FLAG_NONE = 0u;
 static const uint16_t HEX_STACK_WEB_FLAG_ESCAPED = 1u << 0;
@@ -221,6 +228,64 @@ int32_t hex_stack_web_split(
     uint32_t out_webs_cap,
     uint32_t* out_web_count,
     uint32_t* out_access_web_map);
+
+typedef struct HEX_ALIGN8 HexStackBaseAliasIn {
+  int32_t base_sp_offset;   // e.g. `var4 = stack_ptr + 96` -> +96; `var5 = stack_ptr` -> 0
+  uint32_t def_inst_idx;    // instruction index where alias is defined
+  uint32_t kill_inst_idx;   // exclusive upper bound (or 0xFFFFFFFFu if live to end)
+  uint8_t is_frame_ptr;     // 1 for x29/fp (`var4 = sp + K`), 0 for local sp alias (`var5 = sp [+ K]`)
+  uint8_t valid;            // 1 if constant-offset & non-escaping; 0 to fail closed
+  uint16_t parent_alias_p1; // 0 = SP-relative; k+1 = chained relative to aliases[k]
+} HexStackBaseAliasIn;
+
+HEX_WASM_EXPORT("hex_region_promote_stack_webs")
+int32_t hex_region_promote_stack_webs(
+    const uint32_t* region_block_ids,
+    uint32_t region_block_count,
+    const HexStackAccessIn* accesses,
+    uint32_t access_count,
+    HexStackWebEntry* out_webs,
+    uint32_t out_webs_cap,
+    uint32_t* out_web_count,
+    uint32_t* out_access_web_map,
+    char* out_decls_buf,
+    uint32_t out_decls_cap,
+    uint32_t* out_decls_len,
+    uint32_t* out_byref_scalar_count,
+    uint32_t* out_array_buffer_count);
+
+HEX_WASM_EXPORT("hex_region_promote_fp_alias_webs")
+int32_t hex_region_promote_fp_alias_webs(
+    const uint32_t* region_block_ids,
+    uint32_t region_block_count,
+    const HexStackBaseAliasIn* aliases,
+    uint32_t alias_count,
+    const HexStackAccessIn* accesses,
+    const uint32_t* alias_indices,
+    uint32_t access_count,
+    HexStackWebEntry* out_webs,
+    uint32_t out_webs_cap,
+    uint32_t* out_web_count,
+    uint32_t* out_access_web_map,
+    char* out_decls_buf,
+    uint32_t out_decls_cap,
+    uint32_t* out_decls_len,
+    uint32_t* out_byref_scalar_count,
+    uint32_t* out_array_buffer_count);
+
+HEX_WASM_EXPORT("hex_region_can_eliminate_frame_buf")
+uint32_t hex_region_can_eliminate_frame_buf(
+    const HexStackWebEntry* webs,
+    uint32_t web_count);
+
+HEX_WASM_EXPORT("hex_region_format_stack_access_at")
+uint32_t hex_region_format_stack_access_at(
+    const HexStackWebEntry* web,
+    int32_t access_offset,
+    uint16_t access_kind,
+    uint16_t access_width_bytes,
+    char* out_buf,
+    uint32_t out_buf_cap);
 
 HEX_WASM_EXPORT("hex_asm_island_classify")
 uint32_t hex_asm_island_classify(
