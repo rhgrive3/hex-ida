@@ -343,6 +343,40 @@ inline uint32_t match_char_ptr_cast(const char* s, uint32_t i, uint32_t line_end
   return p + 1u;
 }
 
+// Helper: parse non-negative decimal or hex integer literal at q (without U/L suffix).
+// Returns end index > q if literal fits in 31-bit non-negative range (0..0x7FFFFFFF), else 0.
+inline uint32_t match_small_int_lit(const char* s, uint32_t q, uint32_t line_end, uint64_t* out_val) {
+  if (q >= line_end || s[q] < '0' || s[q] > '9') return 0u;
+  uint64_t val = 0ULL;
+  uint32_t d = q;
+  if (s[q] == '0' && q + 2u < line_end && (s[q + 1u] == 'x' || s[q + 1u] == 'X')) {
+    d = q + 2u;
+    uint32_t digits = 0u;
+    while (d < line_end) {
+      const char ch = s[d];
+      uint64_t nib = 0ULL;
+      if (ch >= '0' && ch <= '9') nib = static_cast<uint64_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') nib = static_cast<uint64_t>(10 + (ch - 'a'));
+      else if (ch >= 'A' && ch <= 'F') nib = static_cast<uint64_t>(10 + (ch - 'A'));
+      else break;
+      val = (val << 4) | nib;
+      if (val > 0x7FFFFFFFULL) return 0u;
+      ++digits;
+      ++d;
+    }
+    if (digits == 0u) return 0u;
+  } else {
+    while (d < line_end && s[d] >= '0' && s[d] <= '9') {
+      val = val * 10ULL + static_cast<uint64_t>(s[d] - '0');
+      if (val > 0x7FFFFFFFULL) return 0u;
+      ++d;
+    }
+  }
+  if (d < line_end && is_ident_char(s[d])) return 0u;
+  *out_val = val;
+  return d;
+}
+
 // Helper: match `(uintptr_t)` starting at '(' at pos i. Returns index after ')' or 0.
 inline uint32_t match_uintptr_cast(const char* s, uint32_t i, uint32_t line_end) {
   if (i >= line_end || s[i] != '(') return 0u;
@@ -876,34 +910,39 @@ inline bool emit_cleaned_line(
                 i = q;
                 continue;
               }
-              // `(outer)(uint32_t)N` / `(outer)(int32_t)N` for N in 0..255 -> drop inner cast, keep `(outer)`.
+              // `(outer)(uint32_t)N` / `(outer)(int32_t)N` for small int literal N -> drop inner cast
+              // (and drop outer too when outer is size_t/int/int32_t/uint32_t/uint32 in safe non-varargs context).
               if (inner_kind == SK_U32 || inner_kind == SK_I32) {
                 uint32_t s = r + 1u;
                 while (s < line_end && is_ws(src[s])) ++s;
-                if (s < line_end && src[s] >= '0' && src[s] <= '9') {
-                  uint32_t d1 = s;
-                  uint32_t val = 0u;
-                  while (d1 < line_end && src[d1] >= '0' && src[d1] <= '9') {
-                    val = val * 10u + static_cast<uint32_t>(src[d1] - '0');
-                    if (val > 255u) break;
-                    ++d1;
-                  }
-                  if (val <= 255u && d1 > s && (d1 == line_end || !is_ident_char(src[d1]))) {
-                    uint32_t nxt = d1;
-                    while (nxt < line_end && is_ws(src[nxt])) ++nxt;
-                    const bool is_shift_lhs =
-                        (nxt + 1u < line_end) &&
-                        ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
-                         (src[nxt] == '>' && src[nxt + 1u] == '>'));
-                    if (!is_shift_lhs) {
-                      *any_changed = true;
-                      // Emit outer `(outer)` and jump directly to `N` at index `s`
+                uint64_t lit_val = 0ULL;
+                const uint32_t d1 = match_small_int_lit(src, s, line_end, &lit_val);
+                if (d1 > s) {
+                  uint32_t nxt = d1;
+                  while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+                  const bool is_shift_lhs =
+                      (nxt + 1u < line_end) &&
+                      ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
+                       (src[nxt] == '>' && src[nxt + 1u] == '>'));
+                  const bool bad_follow =
+                      is_shift_lhs ||
+                      (nxt < line_end && (src[nxt] == '/' || src[nxt] == '%'));
+                  uint32_t prv = i;
+                  while (prv > line_start && is_ws(src[prv - 1u])) --prv;
+                  const char p_ch = (prv > line_start) ? src[prv - 1u] : '\0';
+                  if (!bad_follow && p_ch != '~' && p_ch != '-') {
+                    const bool drop_both =
+                        (cast_kind == SK_I32 || cast_kind == SK_U32 ||
+                         (cast_kind == SK_SIZE_T &&
+                          ((p_ch == '=') || (p_ch == '[') || (nxt < line_end && src[nxt] == ']'))));
+                    *any_changed = true;
+                    if (!drop_both) {
                       for (uint32_t k = i; k < after_cast; ++k) {
                         if (!put(src[k])) return false;
                       }
-                      i = s;
-                      continue;
                     }
+                    i = s;
+                    continue;
                   }
                 }
               }
@@ -911,12 +950,18 @@ inline bool emit_cleaned_line(
           }
         }
 
-        // Case A2: `(T)*(T2 *)...` where T and T2 have identical ScalarKind -> drop outer `(T)`.
+        // Case A2: `(T)*(T2 *)...` or `(T)(*(T2 *)...)` where T and T2 have identical ScalarKind -> drop outer `(T)`.
         if (is_std_scalar_kind(cast_kind)) {
           uint32_t q = after_cast;
           while (q < line_end && is_ws(src[q])) ++q;
-          if (q < line_end && src[q] == '*') {
-            uint32_t r = q + 1u;
+          uint32_t star_pos = q;
+          if (q < line_end && src[q] == '(') {
+            uint32_t qp = q + 1u;
+            while (qp < line_end && is_ws(src[qp])) ++qp;
+            star_pos = qp;
+          }
+          if (star_pos < line_end && src[star_pos] == '*') {
+            uint32_t r = star_pos + 1u;
             while (r < line_end && is_ws(src[r])) ++r;
             if (r < line_end && src[r] == '(') {
               uint32_t t2 = r + 1u;
@@ -979,11 +1024,18 @@ inline bool emit_cleaned_line(
         if (is_std_scalar_kind(cast_kind)) {
           uint32_t q = after_cast;
           while (q < line_end && is_ws(src[q])) ++q;
-          // Subcase B1: `(uint64)0ULL` / `(uint32_t)0u`
+          // Subcase B1: `(uint64)0ULL` -> `0ULL`, `(uint32_t)0u` -> `0u`, `(uint32_t)0ULL` -> `0U`
           if (cast_kind == SK_U64 && q + 4u <= line_end && slice_eq(src, q, 4u, "0ULL") &&
               (q + 4u == line_end || !is_ident_char(src[q + 4u]))) {
             *any_changed = true;
             i = q;
+            continue;
+          }
+          if (cast_kind == SK_U32 && q + 4u <= line_end && slice_eq(src, q, 4u, "0ULL") &&
+              (q + 4u == line_end || !is_ident_char(src[q + 4u]))) {
+            *any_changed = true;
+            if (!put('0') || !put('U')) return false;
+            i = q + 4u;
             continue;
           }
           if (cast_kind == SK_U32 && q + 2u <= line_end && slice_eq(src, q, 2u, "0u") &&
@@ -1015,17 +1067,12 @@ inline bool emit_cleaned_line(
               continue;
             }
           }
-          // Subcase B3: small non-negative decimal integer literal `(T)0` / `(T)1` .. `(T)255`
-          // Protect shift LHS, bitwise NOT/unary minus, and 64-bit casts in call arguments (varargs ABI).
+          // Subcase B3: non-negative decimal/hex integer literal `(T)N` (0..0x7FFFFFFF)
+          // Protect shift LHS, division/modulo, bitwise NOT/unary minus, and 64-bit casts in call arguments (varargs ABI).
           if (q < line_end && src[q] >= '0' && src[q] <= '9') {
-            uint32_t d1 = q;
-            uint32_t val = 0u;
-            while (d1 < line_end && src[d1] >= '0' && src[d1] <= '9') {
-              val = val * 10u + static_cast<uint32_t>(src[d1] - '0');
-              if (val > 255u) break;
-              ++d1;
-            }
-            if (val <= 255u && d1 > q && (d1 == line_end || !is_ident_char(src[d1]))) {
+            uint64_t lit_val = 0ULL;
+            const uint32_t d1 = match_small_int_lit(src, q, line_end, &lit_val);
+            if (d1 > q) {
               uint32_t nxt = d1;
               while (nxt < line_end && is_ws(src[nxt])) ++nxt;
               const bool is_shift_lhs =
@@ -1042,7 +1089,11 @@ inline bool emit_cleaned_line(
                   (cast_kind != SK_U64 && cast_kind != SK_I64) ||
                   (p_ch == '=' && (prv < line_start + 2u || src[prv - 2u] != '=')) ||
                   (prv >= line_start + 6u && slice_eq(src, prv - 6u, 6u, "return"));
-              if (!bad_follow && p_ch != '~' && p_ch != '-' && safe_64_ctx) {
+              const bool safe_u32_ctx =
+                  (cast_kind != SK_U32) || (lit_val <= 255ULL) ||
+                  (p_ch == '=' && (prv < line_start + 2u || src[prv - 2u] != '=')) ||
+                  (prv >= line_start + 6u && slice_eq(src, prv - 6u, 6u, "return"));
+              if (!bad_follow && p_ch != '~' && p_ch != '-' && safe_64_ctx && safe_u32_ctx) {
                 *any_changed = true;
                 i = q;
                 continue;
@@ -1057,6 +1108,149 @@ inline bool emit_cleaned_line(
     ++i;
   }
   return true;
+}
+
+// Strip redundant outer same-type cast on RHS of assignment:
+//   `v = (T)(expr);` (when vt.get(v) == T) or `*(T *)(...) = (T)(expr);` -> drop outer `(T)`.
+// Protects pointer-to-int conversions (`&`, `"`, `'`, pointer casts).
+inline bool try_strip_assign_rhs_cast(
+    const char* src,
+    uint32_t line_start,
+    uint32_t line_end,
+    const VarTypeTable& vt,
+    uint32_t* out_cast_start,
+    uint32_t* out_cast_end) {
+  uint32_t t0 = line_start;
+  while (t0 < line_end && is_ws(src[t0])) ++t0;
+  uint32_t t1 = line_end;
+  while (t1 > t0 && (is_ws(src[t1 - 1u]) || src[t1 - 1u] == '\r')) --t1;
+  if (t1 <= t0 + 6u || src[t1 - 1u] != ';') return false;
+
+  ScalarKind lhs_kind = SK_NONE;
+  uint32_t eq_pos = 0u;
+  if (is_ident_start(src[t0])) {
+    uint32_t id1 = t0 + 1u;
+    while (id1 < t1 && is_ident_char(src[id1])) ++id1;
+    uint32_t p = id1;
+    while (p < t1 && is_ws(src[p])) ++p;
+    if (p < t1 && src[p] == '=' && (p + 1u >= t1 || src[p + 1u] != '=')) {
+      lhs_kind = vt.get(src, t0, id1 - t0);
+      eq_pos = p;
+    }
+  } else if (src[t0] == '*') {
+    uint32_t p = t0 + 1u;
+    while (p < t1 && is_ws(src[p])) ++p;
+    if (p < t1 && src[p] == '(') {
+      uint32_t q = p + 1u;
+      while (q < t1 && is_ws(src[q])) ++q;
+      const uint32_t ty0 = q;
+      while (q < t1 && is_ident_char(src[q])) ++q;
+      const uint32_t ty_len = q - ty0;
+      while (q < t1 && is_ws(src[q])) ++q;
+      if (ty_len > 0u && q < t1 && src[q] == '*') {
+        ++q;
+        while (q < t1 && is_ws(src[q])) ++q;
+        if (q < t1 && src[q] == ')') {
+          lhs_kind = parse_scalar_type(src, ty0, ty_len);
+          uint32_t dep = 0u;
+          for (uint32_t k = q + 1u; k < t1; ++k) {
+            if (src[k] == '(') ++dep;
+            else if (src[k] == ')' && dep > 0u) --dep;
+            else if (dep == 0u && src[k] == '=' &&
+                     (k == q + 1u || (src[k - 1u] != '!' && src[k - 1u] != '<' && src[k - 1u] != '>')) &&
+                     (k + 1u >= t1 || src[k + 1u] != '=')) {
+              eq_pos = k;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!is_std_scalar_kind(lhs_kind) || eq_pos == 0u) return false;
+
+  uint32_t rhs = eq_pos + 1u;
+  while (rhs < t1 && is_ws(src[rhs])) ++rhs;
+  if (rhs >= t1 || src[rhs] != '(') return false;
+  uint32_t r = rhs + 1u;
+  while (r < t1 && is_ws(src[r])) ++r;
+  const uint32_t ty0 = r;
+  while (r < t1 && is_ident_char(src[r])) ++r;
+  const uint32_t ty_len = r - ty0;
+  while (r < t1 && is_ws(src[r])) ++r;
+  if (ty_len == 0u || r >= t1 || src[r] != ')') return false;
+  if (parse_scalar_type(src, ty0, ty_len) != lhs_kind) return false;
+
+  uint32_t expr = r + 1u;
+  while (expr < t1 && is_ws(src[expr])) ++expr;
+  if (expr >= t1 - 1u || src[expr] != '(') return false;
+  uint32_t dep = 1u;
+  uint32_t k = expr + 1u;
+  bool in_s = false, in_c = false;
+  while (k < t1 - 1u && dep > 0u) {
+    const char ch = src[k];
+    if (in_s) { if (ch == '\\' && k + 1u < t1) ++k; else if (ch == '"') in_s = false; }
+    else if (in_c) { if (ch == '\\' && k + 1u < t1) ++k; else if (ch == '\'') in_c = false; }
+    else if (ch == '"') in_s = true;
+    else if (ch == '\'') in_c = true;
+    else if (ch == '(') ++dep;
+    else if (ch == ')') { --dep; if (dep == 0u) break; }
+    ++k;
+  }
+  if (dep != 0u) return false;
+  uint32_t tail = k + 1u;
+  while (tail < t1 - 1u && is_ws(src[tail])) ++tail;
+  if (tail != t1 - 1u) return false;
+  uint32_t inner = expr + 1u;
+  while (inner < k && is_ws(src[inner])) ++inner;
+  if (inner >= k || src[inner] == '&' || src[inner] == '"') return false;
+  if (match_char_ptr_cast(src, inner, k) > 0u) return false;
+
+  *out_cast_start = rhs;
+  *out_cast_end = expr;
+  return true;
+}
+
+// Helper: true if `ident` appears at most once in [func_start, func_end) (i.e. only its own declaration).
+inline bool is_unused_flag_in_func(const char* src, uint32_t func_start, uint32_t len, const char* ident) {
+  uint32_t id_len = 0u;
+  while (ident[id_len] != '\0') ++id_len;
+  uint32_t hits = 0u;
+  int32_t depth = 0;
+  bool in_blk = false;
+  uint32_t pos = func_start;
+  while (pos < len) {
+    const uint32_t ls = pos;
+    while (pos < len && src[pos] != '\n') ++pos;
+    const uint32_t le = pos;
+    if (pos < len && src[pos] == '\n') ++pos;
+    bool in_s = false, in_c = false;
+    for (uint32_t k = ls; k < le; ++k) {
+      const char ch = src[k];
+      if (in_blk) { if (ch == '*' && k + 1u < le && src[k + 1u] == '/') { in_blk = false; ++k; } continue; }
+      if (in_s) { if (ch == '\\' && k + 1u < le) ++k; else if (ch == '"') in_s = false; continue; }
+      if (in_c) { if (ch == '\\' && k + 1u < le) ++k; else if (ch == '\'') in_c = false; continue; }
+      if (ch == '"') { in_s = true; continue; }
+      if (ch == '\'') { in_c = true; continue; }
+      if (ch == '/' && k + 1u < le) {
+        if (src[k + 1u] == '/') break;
+        if (src[k + 1u] == '*') { in_blk = true; ++k; continue; }
+      }
+      if (ch == '{') ++depth;
+      else if (ch == '}' && depth > 0) {
+        --depth;
+        if (depth == 0) return hits <= 1u;
+      }
+      if (k + id_len <= le &&
+          (k == ls || !is_ident_char(src[k - 1u])) &&
+          (k + id_len == le || !is_ident_char(src[k + id_len])) &&
+          slice_eq(src, k, id_len, ident)) {
+        ++hits;
+        if (hits > 1u) return false;
+      }
+    }
+  }
+  return hits <= 1u;
 }
 
 // Helper: true if trimmed line [t0, t1) starts with a declaration keyword (to avoid wrapping decls in a new scope).
@@ -1228,6 +1422,10 @@ static bool apply_c11_safe_post_pass(
   int32_t brace_depth = 0;
   bool in_blk_cmt = false;
   bool prev_was_braceless_ctrl = false;
+  bool prev_was_blank = false;
+  uint32_t cur_func_start = 0u;
+  bool drop_unused_nzcv = false;
+  bool drop_unused_cc0 = false;
 
   uint32_t pos = 0u;
   while (pos < src_len) {
@@ -1300,6 +1498,39 @@ static bool apply_c11_safe_post_pass(
       any_changed = true;
       prev_was_braceless_ctrl = false;
       continue;
+    }
+
+    // Collapse consecutive blank lines inside function bodies.
+    if (!in_blk_cmt && t0 == t1) {
+      if (prev_was_blank) {
+        any_changed = true;
+        continue;
+      }
+      prev_was_blank = true;
+    } else if (t0 < t1) {
+      prev_was_blank = false;
+    }
+
+    // Drop standalone `(void)0;` noop lines (when not under a braceless control header).
+    if (!in_blk_cmt && brace_depth > 0 && !prev_was_braceless_ctrl &&
+        t1 - t0 == 8u && slice_eq(src, t0, 8u, "(void)0;")) {
+      any_changed = true;
+      continue;
+    }
+
+    // Drop unused `unsigned int __hex_nzcv = 0;` or `int __cc_0 = 0;` at function top.
+    if (!in_blk_cmt && brace_depth == 1 && t1 > t0) {
+      if (drop_unused_nzcv &&
+          ((t1 - t0 == 28u && slice_eq(src, t0, 28u, "unsigned int __hex_nzcv = 0;")) ||
+           (t1 - t0 == 24u && slice_eq(src, t0, 24u, "uint32_t __hex_nzcv = 0;")))) {
+        any_changed = true;
+        continue;
+      }
+      if (drop_unused_cc0 &&
+          t1 - t0 == 15u && slice_eq(src, t0, 15u, "int __cc_0 = 0;")) {
+        any_changed = true;
+        continue;
+      }
     }
 
     // Preserve blank lines, comments, and preprocessor/typedef/static/extern header lines verbatim.
@@ -1476,6 +1707,9 @@ static bool apply_c11_safe_post_pass(
     if (!is_header_or_cmt && brace_depth == 0 && t1 > t0 && src[t1 - 1u] == ')') {
       vt.reset();
       record_signature_params(src, t0, t1, vt);
+      cur_func_start = line_start;
+      drop_unused_nzcv = is_unused_flag_in_func(src, cur_func_start, src_len, "__hex_nzcv");
+      drop_unused_cc0 = is_unused_flag_in_func(src, cur_func_start, src_len, "__cc_0");
     }
 
     // Track simple local scalar declarations at function body depth == 1.
@@ -1489,8 +1723,17 @@ static bool apply_c11_safe_post_pass(
       if (dst_pos + n + 2u >= dst_cap) return false;
       for (uint32_t k = 0u; k < n; ++k) dst[dst_pos++] = src[line_start + k];
     } else {
-      if (!emit_cleaned_line(src, line_start, line_end, vt, dst, dst_cap, &dst_pos, &any_changed)) {
-        return false;
+      uint32_t rc_start = 0u, rc_end = 0u;
+      if (try_strip_assign_rhs_cast(src, line_start, line_end, vt, &rc_start, &rc_end)) {
+        any_changed = true;
+        if (!emit_cleaned_line(src, line_start, rc_start, vt, dst, dst_cap, &dst_pos, &any_changed) ||
+            !emit_cleaned_line(src, rc_end, line_end, vt, dst, dst_cap, &dst_pos, &any_changed)) {
+          return false;
+        }
+      } else {
+        if (!emit_cleaned_line(src, line_start, line_end, vt, dst, dst_cap, &dst_pos, &any_changed)) {
+          return false;
+        }
       }
     }
     if (has_nl) {
@@ -1542,13 +1785,13 @@ static bool apply_c11_safe_post_pass(
 
 }  // namespace c11_safe_post
 
-static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
+static void maybe_apply_wasm_post_passes(uint32_t emit_flags, bool is_general_or_ir = false) {
   if (!g_last_text || g_last_text_len == 0u) return;
   if ((emit_flags & HEX_DECOMP_FLAG_NO_POST_PASS) != 0u) return;
   const bool readable = ((emit_flags & kReadableFlagMask) != 0u) || (g_readable_mode != 0u);
   const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
-  // Preserve strict 0-diff JS parity when not in readable mode.
-  if (js_parity && !readable) return;
+  // Preserve strict 0-diff JS parity on primary/tiny parity paths; allow C11-safe post-pass on general/IR emitters.
+  if (js_parity && !readable && !is_general_or_ir) return;
 
   static constexpr uint32_t kBufCap = static_cast<uint32_t>(sizeof(g_post_buf1));
   static constexpr uint32_t kMaxInLen = kBufCap - 4096u;
@@ -1560,9 +1803,12 @@ static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
   char* next_dst = g_post_buf1;
   auto flip_dst = [&]() { next_dst = (next_dst == g_post_buf1) ? g_post_buf2 : g_post_buf1; };
 
+  const bool run_full_stages = readable || !js_parity;
+
   // Stage 1: Typed pointer & array-indexing pass (safe mode in default C11, full promotion in readable mode).
   uint32_t out1 = 0u;
-  if (hex::decompiler::rewrite_typed_pointers_c(cur, cur_len, next_dst, kBufCap, &out1, readable) &&
+  if (run_full_stages &&
+      hex::decompiler::rewrite_typed_pointers_c(cur, cur_len, next_dst, kBufCap, &out1, readable) &&
       out1 > 0u && out1 < kBufCap) {
     cur = next_dst;
     cur_len = out1;
@@ -1572,7 +1818,7 @@ static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
   // Stage 2: Lane 5 format_readable_c_view (Wave 5 GCC-14 C11-safe control-flow structuring,
   //          register-comment stripping, local renaming, and redundant cast/dead-assign cleanup).
   bool stage2_ran = false;
-  if (cur_len <= kMaxInLen) {
+  if (run_full_stages && cur_len <= kMaxInLen) {
     uint32_t out2 = 0u;
     if (hex::decompiler::format_readable_c_view(cur, cur_len, next_dst, kBufCap, &out2) == HEX_OK &&
         out2 > 0u && out2 < kBufCap) {
@@ -1636,14 +1882,15 @@ static HexStatus finish_arm64_decompile_output(
     const HexLineMapEntry* linemap,
     uint32_t linemap_count,
     uint32_t loss_flags,
-    uint32_t emit_flags) {
+    uint32_t emit_flags,
+    bool is_general_or_ir = false) {
   g_last_text = text;
   g_last_text_len = text_len;
   g_last_linemap = linemap;
   g_last_linemap_count = linemap_count;
   g_last_loss_flags = loss_flags;
   maybe_apply_user_ctx_to_arm64_output();
-  maybe_apply_wasm_post_passes(emit_flags);
+  maybe_apply_wasm_post_passes(emit_flags, is_general_or_ir);
   return HEX_OK;
 }
 
@@ -1705,9 +1952,12 @@ HexStatus try_specialized_arm64_passes(
         words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags,
         g_emit_arena, &txt, &txt_len, &lm, &lm_cnt);
     if (st == HEX_OK && txt && txt_len > 0u) {
+      const bool is_gen_or_ir =
+          (kPasses[i].fn == &hex::decompiler::passes::try_emit_arm64_general) ||
+          (kPasses[i].fn == &hex::decompiler::passes::try_emit_arm64_ir_pipeline);
       return finish_arm64_decompile_output(
           txt, txt_len, lm, lm_cnt,
-          hex::decompiler::passes::get_general_loss_flags(), emit_flags);
+          hex::decompiler::passes::get_general_loss_flags(), emit_flags, is_gen_or_ir);
     }
   }
   return HEX_ERR_UNSUPPORTED;
