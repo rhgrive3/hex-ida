@@ -15,6 +15,7 @@ struct StackWebScratch {
   uint8_t slot_unbounded_buf[kMaxSlots];
   uint8_t slot_has_rw[kMaxSlots];
   uint8_t slot_has_w0_addr_of[kMaxSlots];
+  uint8_t slot_has_known_range[kMaxSlots];
 
   uint32_t group_access_idx[kMaxAccesses];
 
@@ -170,6 +171,7 @@ int32_t hex_stack_web_split(
     s.slot_unbounded_buf[u] = 0u;
     s.slot_has_rw[u] = 0u;
     s.slot_has_w0_addr_of[u] = 0u;
+    s.slot_has_known_range[u] = 0u;
   }
   for (uint32_t i = 0u; i < access_count; ++i) {
     const int32_t off = accesses[i].stack_offset;
@@ -187,6 +189,9 @@ int32_t hex_stack_web_split(
         accesses[i].kind == HEX_STACK_ACCESS_LOAD || accesses[i].kind == HEX_STACK_ACCESS_STORE;
     const bool is_w0_addr_of =
         accesses[i].kind == HEX_STACK_ACCESS_ADDR_OF && accesses[i].width_bytes == 0u;
+    const bool is_known_range =
+        accesses[i].width_bytes > 0u &&
+        (accesses[i].flags & HEX_STACK_ACCESS_FLAG_RANGE_BUFFER) != 0u;
     for (uint32_t u = 0u; u < unique_count; ++u) {
       if (s.unique_offsets[u] == off) {
         if (end > s.slot_max_end[u]) {
@@ -201,6 +206,9 @@ int32_t hex_stack_web_split(
         if (is_w0_addr_of) {
           s.slot_has_w0_addr_of[u] = 1u;
         }
+        if (is_known_range) {
+          s.slot_has_known_range[u] = 1u;
+        }
         break;
       }
     }
@@ -208,7 +216,7 @@ int32_t hex_stack_web_split(
   // An unknown-width ADDR_OF with zero direct scalar R/W at its base offset (e.g., `init(&s)`)
   // can alias higher struct fields v > u; mark it conservatively as unbounded.
   for (uint32_t u = 0u; u < unique_count; ++u) {
-    if (s.slot_has_w0_addr_of[u] && !s.slot_has_rw[u]) {
+    if (s.slot_has_w0_addr_of[u] && !s.slot_has_rw[u] && !s.slot_has_known_range[u]) {
       s.slot_unbounded_buf[u] = 1u;
     }
   }
@@ -402,7 +410,7 @@ int32_t hex_stack_web_split(
       bool is_typed_array = false;
       bool is_struct_local = false;
       uint16_t typed_elem_w = 0u;
-      if ((is_array_buffer || has_partial_overlap) &&
+      if ((is_array_buffer || has_partial_overlap || width_mismatch) &&
           !comp_unbounded_buf && !has_unbounded_escape &&
           span_bytes > 0ll && span_bytes <= 0xFFFFll && out_width > 0u) {
         uint16_t direct_w = 0u;
