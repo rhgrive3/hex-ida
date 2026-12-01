@@ -5000,6 +5000,12 @@ function inlineRoStringGlobalDefines(lines) {
     if (m) defs.set(m[1], m[2]);
   }
   if (defs.size === 0) return lines;
+  // Collect extern functions with untyped __HEX_ANY_ARGS prototypes (safe for string literal args without cast)
+  const anyArgsFns = new Set(['open', 'creat', 'stat', 'lstat', 'unlink', 'remove', 'rename', 'access', 'chmod', 'mkdir', 'rmdir', 'chdir', 'ftok', 'execl', 'execlp', 'execv', 'execvp', 'system', 'popen', 'dlopen', 'getenv', 'putenv', 'setenv']);
+  for (const line of lines) {
+    const em = /^extern\s+[^;(]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*__HEX_ANY_ARGS\s*\)\s*;/.exec(getText(line));
+    if (em) anyArgsFns.add(em[1]);
+  }
   const out = lines.map((line) => {
     const t = getText(line);
     if (defRe.test(t)) return line;
@@ -5010,6 +5016,13 @@ function inlineRoStringGlobalDefines(lines) {
         new RegExp(`\\(\\s*(?:const\\s+)?(?:char|void)\\s*\\*\\s*\\)\\s*&\\s*${name}\\b`, 'g'),
         () => lit,
       );
+      if (s.includes(name)) {
+        // Also inline `(uintptr_t)&global_XXXX` inside calls to __HEX_ANY_ARGS / POSIX string functions
+        s = s.replace(
+          new RegExp(`(\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\([^;]*?)\\(uintptr_t\\)\\s*&\\s*${name}\\b`, 'g'),
+          (full, pre, fnName) => (anyArgsFns.has(fnName) ? `${pre}${lit}` : full),
+        );
+      }
     }
     if (s === t) return line;
     return typeof line === 'string' ? s : { ...line, text: s };
@@ -5191,6 +5204,8 @@ function cleanupReexecutableCasts(lines) {
     const t = getText(line);
     if (!t || /^\s*#/.test(t) || /^\s*typedef\b/.test(t) || /^\s*static\s+_Alignas/.test(t)) return line;
     let s = t;
+    // Unwrap accidental parenthesized pointer decl `(T * var) = 0;`
+    s = s.replace(/^(\s*)\(([^()]+?\*)\s+([A-Za-z_][A-Za-z0-9_]*)\)\s*=/, '$1$2$3 =');
     // Collapse redundant double pointer/integer casts: (uint64)(uintptr_t) -> (uint64), (void *)(uintptr_t) -> (void *), etc.
     s = s.replace(/\(uint64\)\(uintptr_t\)(?!malloc\b)/g, '(uint64)');
     s = s.replace(/\((const\s+)?(void|char|FILE|time_t)\s*\*\*?\)\(uintptr_t\)/g, '($1$2 *)');
@@ -5262,6 +5277,28 @@ function cleanupReexecutableCasts(lines) {
         }
         return full;
       });
+    }
+    // Drop redundant (uintptr_t)& on 1-byte global/stack arrays inside pointer deref arithmetic:
+    // `*(T *)((uintptr_t)&global_XXXX + off)` -> `*(T *)(global_XXXX + off)` when global_XXXX is uint8_t[]/int8_t[]/char[]
+    if (s.includes('(uintptr_t)')) {
+      s = s.replace(/\(uintptr_t\)\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+/g, (full, arrName) => {
+        const info = typedArrWidth.get(arrName);
+        return info && info.width === 1 ? `${arrName} +` : full;
+      });
+      s = s.replace(/\(uintptr_t\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+/g, (full, arrName) => {
+        if (arrName === 'sp' || arrName === 'stack_ptr') return `${arrName} +`;
+        const info = typedArrWidth.get(arrName);
+        return info && info.width === 1 ? `${arrName} +` : full;
+      });
+      s = s.replace(/\*\(\s*([^()]+\*)\s*\)\s*\(uintptr_t\)\s*(sp|stack_ptr)\b/g, '*($1)$2');
+    }
+    // Fold shift-to-multiply idioms: `(x + (x << 2)) << 1` -> `10 * x`, `x + (x << 1)` -> `3 * x`, `x + (x << 2)` -> `5 * x`
+    if (s.includes('<<')) {
+      s = s.replace(/\(([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\1\s*<<\s*2\)\)\s*<<\s*1\b/g, '10 * $1');
+      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\1\s*<<\s*1\)/g, '3 * $1');
+      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\1\s*<<\s*2\)/g, '5 * $1');
+      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\(uint32\)\1\s*<<\s*1\)/g, '3 * $1');
+      s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*\(\(uint32\)\1\s*<<\s*2\)/g, '5 * $1');
     }
     return s === t ? line : setText(line, s);
   });

@@ -49,8 +49,8 @@ static constexpr uint32_t kMaxGeneralWords = 8192u;
 static constexpr uint32_t kMaxNormNameLen = 512u;
 static constexpr uint32_t kMaxGlobals = 2048u;
 static constexpr uint32_t kMaxCallees = 2048u;
-static constexpr uint32_t kMaxTextCap = 131072u;
-static constexpr uint32_t kMaxLineMapCap = 8192u;
+static constexpr uint32_t kMaxTextCap = 262144u;
+static constexpr uint32_t kMaxLineMapCap = 16384u;
 static constexpr uint32_t kMaxJumpTables = 32u;
 static constexpr uint32_t kMaxJumpTableCases = 256u;
 static constexpr uint32_t kMaxSpSlots = 192u;
@@ -2323,22 +2323,33 @@ static void process_insn(
     const uint64_t target = pc + static_cast<uint64_t>(delta);
     if (!emit) {
       ctx.mark_gpr_read(rt);
+      if (bit == 31u) ctx.uses_int32 = true;
+      else if (bit == 63u) ctx.uses_int64_t = true;
     } else if (tb) {
       uint32_t tidx = 0u;
       if (is_internal_target(target, base_addr, word_count, &tidx)) {
         rec();
-        if (bit == 0u) {
+        if (bit == 31u) {
+          tb->put_str("    if ((int32_t)");
+          tb->put_reg_x(rt);
+          tb->put_str(is_nz ? " < 0) goto loc_" : " >= 0) goto loc_");
+        } else if (bit == 63u) {
+          tb->put_str("    if ((int64_t)");
+          tb->put_reg_x(rt);
+          tb->put_str(is_nz ? " < 0) goto loc_" : " >= 0) goto loc_");
+        } else if (bit == 0u) {
           tb->put_str("    if ((");
           tb->put_reg_x(rt);
           tb->put_str(" & 1ULL) ");
+          tb->put_str(is_nz ? "!= 0) goto loc_" : "== 0) goto loc_");
         } else {
           tb->put_str("    if (((");
           tb->put_reg_x(rt);
           tb->put_str(" >> ");
           tb->put_u64_dec(bit);
           tb->put_str(") & 1ULL) ");
+          tb->put_str(is_nz ? "!= 0) goto loc_" : "== 0) goto loc_");
         }
-        tb->put_str(is_nz ? "!= 0) goto loc_" : "== 0) goto loc_");
         tb->put_u64_hex(target, true);
         tb->put_str(";\n");
       }
@@ -2894,7 +2905,7 @@ static void process_insn(
             tb->put_reg_x(rn);
           } else {
             const uint32_t sh = width - bits;
-            tb->put_str(is64 ? "(((int64_t)(((" : "(uint32_t)(((int32_t)(((uint32_t)");
+            tb->put_str(is64 ? "(((int64_t)(((uint64_t)" : "(uint32_t)(((int32_t)(((uint32_t)");
             tb->put_reg_x(rn);
             tb->put_str(" >> ");
             tb->put_u64_dec(immr);
@@ -2920,7 +2931,7 @@ static void process_insn(
         if (opc == 0u) {
           const uint32_t sh_l = width - bits;
           const uint32_t sh_r = immr - bits;
-          tb->put_str(is64 ? "(((int64_t)(" : "(uint32_t)(((int32_t)((uint32_t)");
+          tb->put_str(is64 ? "(((int64_t)((uint64_t)" : "(uint32_t)(((int32_t)((uint32_t)");
           tb->put_reg_x(rn);
           tb->put_str(" << ");
           tb->put_u64_dec(sh_l);
@@ -6979,6 +6990,16 @@ static void process_insn(
       }
       return;
     }
+  }
+
+  // PRFM (literal) prefetch: semantic no-op
+  if ((w & 0xFF000000u) == 0xD8000000u) {
+    return;
+  }
+
+  // HINT / BTI / PAC / AUT hints: semantic no-op
+  if ((w & 0xFFFFF01Fu) == 0xD503201Fu) {
+    return;
   }
 
   // Barriers: DSB / DMB / ISB (0xD503309F..0xD5033FDF)
