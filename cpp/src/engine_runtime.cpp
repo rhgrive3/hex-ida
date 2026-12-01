@@ -42,7 +42,7 @@ void set_scratch_reset_hook(void (*hook)(void));
 
 namespace {
 
-constexpr uint32_t kEmitArenaBytes = 1024u * 1024u;
+constexpr uint32_t kEmitArenaBytes = 3u * 1024u * 1024u;
 constexpr uint32_t kMaxParityWords = 16u;
 
 alignas(16) uint8_t g_image_storage[HEX_ENGINE_IMAGE_ARENA_BYTES];
@@ -75,27 +75,29 @@ static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
 static bool g_last_user_ctx_applied = false;
 static uint32_t g_readable_mode = 0u;
 
+alignas(16) static char g_post_buf1[512u * 1024u];
+alignas(16) static char g_post_buf2[512u * 1024u];
+
 static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
   if (!g_last_text || g_last_text_len == 0u) return;
+  if (g_last_text_len > sizeof(g_post_buf1) - 4096u) return;
   const bool readable = ((emit_flags & HEX_DECOMP_FLAG_READABLE) != 0u) || (g_readable_mode != 0u);
-  const uint32_t cap = g_last_text_len + 4096u;
-  char* dst1 = g_emit_arena.alloc<char>(cap);
-  if (dst1) {
-    uint32_t out1 = 0u;
-    if (hex::decompiler::rewrite_typed_pointers_c(g_last_text, g_last_text_len, dst1, cap, &out1, readable) && out1 > 0u) {
-      g_last_text = dst1;
-      g_last_text_len = out1;
-    }
+  uint32_t out1 = 0u;
+  if (hex::decompiler::rewrite_typed_pointers_c(
+          g_last_text, g_last_text_len, g_post_buf1, static_cast<uint32_t>(sizeof(g_post_buf1)),
+          &out1, readable) &&
+      out1 > 0u) {
+    g_last_text = g_post_buf1;
+    g_last_text_len = out1;
   }
-  if (readable) {
-    const uint32_t cap2 = g_last_text_len + 4096u;
-    char* dst2 = g_emit_arena.alloc<char>(cap2);
-    if (dst2) {
-      uint32_t out2 = 0u;
-      if (hex::decompiler::polish_readable_c(g_last_text, g_last_text_len, dst2, cap2, &out2) == HEX_OK && out2 > 0u) {
-        g_last_text = dst2;
-        g_last_text_len = out2;
-      }
+  if (readable && g_last_text_len <= sizeof(g_post_buf2) - 4096u) {
+    uint32_t out2 = 0u;
+    if (hex::decompiler::polish_readable_c(
+            g_last_text, g_last_text_len, g_post_buf2, static_cast<uint32_t>(sizeof(g_post_buf2)),
+            &out2) == HEX_OK &&
+        out2 > 0u) {
+      g_last_text = g_post_buf2;
+      g_last_text_len = out2;
     }
   }
 }
