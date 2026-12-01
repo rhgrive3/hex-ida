@@ -142,3 +142,87 @@ test('whole-app analysis (class tree build) maps worker phases onto 6 ordered st
   assert.equal(analysisStepIndex('done'), 6);
   assert.equal(analysisStepIndex('something-else'), -1);
 });
+
+test('auto-analysis card progress never moves backwards when totals arrive or counts fluctuate', () => {
+  setLang('ja');
+  withDocument(() => {
+    const app = makeApp({ fileInfo: { name: 'x' }, symbolsReady: true });
+    // Stage starts with total=0 (unknown total) → must start low (0.05/4 = 1%), not jump ahead and drop back.
+    app._renderAutoAnalysisStatus(staged('running', {
+      names: { status: 'running', completed: 0, total: 0 },
+    }, 'names'));
+    assert.equal(app.dom.stAutoFill.style.width, '1%');
+
+    // Progress advances to 50%.
+    app._renderAutoAnalysisStatus(staged('running', {
+      names: { status: 'done', completed: 10, total: 10 },
+      strings: { status: 'running', completed: 50, total: 100 },
+    }, 'strings'));
+    assert.equal(app.dom.stAutoFill.style.width, '38%');
+
+    // A later update with a larger total or earlier stage count must never pull the bar backwards.
+    app._renderAutoAnalysisStatus(staged('running', {
+      names: { status: 'done', completed: 10, total: 10 },
+      strings: { status: 'running', completed: 10, total: 200 },
+    }, 'strings'));
+    assert.equal(app.dom.stAutoFill.style.width, '38%');
+
+    // A new generation resets the monotonic high-water mark cleanly.
+    const nextGen = staged('running', {
+      names: { status: 'running', completed: 1, total: 100 },
+    }, 'names');
+    nextGen.generation = 2;
+    app._renderAutoAnalysisStatus(nextGen);
+    assert.equal(app.dom.stAutoFill.style.width, '1%');
+  });
+});
+
+test('whole-app analysis progressView never moves steps, label, or bar backwards', async () => {
+  setLang('ja');
+  const { progressView } = await import('../js/ui/panels/investigation.js');
+  withDocument((body) => {
+    globalThis.document.createElement = (tag) => {
+      const attrs = new Map();
+      const node = {
+        tagName: tag.toUpperCase(), id: '', className: '', type: '', hidden: false,
+        textContent: '', dataset: {}, style: {}, children: [], parentElement: null,
+        isConnected: true,
+        classList: {
+          add(c) { const s = new Set(String(node.className).split(/\s+/).filter(Boolean)); s.add(c); node.className = [...s].join(' '); },
+          remove(c) { node.className = String(node.className).split(/\s+/).filter((x) => x && x !== c).join(' '); },
+          contains: (c) => String(node.className).split(/\s+/).includes(c),
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        append(...nodes) { for (const n of nodes) { if (typeof n === 'object') { n.parentElement = node; node.children.push(n); } } },
+        appendChild(n) { n.parentElement = node; node.children.push(n); return n; },
+        replaceChildren(...nodes) { node.children = []; node.append(...nodes); },
+        addEventListener() {},
+        remove() { if (node.parentElement) node.parentElement.children = node.parentElement.children.filter((c) => c !== node); },
+      };
+      return node;
+    };
+    const pv = progressView(body);
+    const wrap = body.children[0];
+    const head = wrap.children[0];
+    const label = head.children[1];
+    const pct = head.children[2];
+    const bar = wrap.children[1];
+    const fill = bar.children[0];
+    const steps = wrap.children[2];
+
+    pv.update({ phase: 'goals', done: 1, all: 2 });
+    const goalsLabel = label.textContent;
+    const goalsPct = pct.textContent;
+    const goalsStatuses = steps.children.map((li) => li.dataset.status);
+    assert.deepEqual(goalsStatuses, ['done', 'done', 'done', 'current', 'todo', 'todo']);
+
+    // Out-of-order earlier phase must not move steps, label, or bar backwards.
+    pv.update({ phase: 'map', done: 1, all: 4 });
+    assert.equal(label.textContent, goalsLabel);
+    assert.equal(pct.textContent, goalsPct);
+    assert.equal(fill.style.width, goalsPct);
+    assert.deepEqual(steps.children.map((li) => li.dataset.status), goalsStatuses);
+    pv.done();
+  });
+});

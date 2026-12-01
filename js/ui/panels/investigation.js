@@ -239,7 +239,7 @@ export function analysisStepIndex(phase) {
   return ANALYSIS_STEPS.findIndex((step) => step.phases.includes(phase));
 }
 
-function progressView(body, onCancel = null, { note = '' } = {}) {
+export function progressView(body, onCancel = null, { note = '' } = {}) {
   const wrap = el('div', 'analysis-progress');
   const head = el('div', 'inv-row');
   const spinner = el('span', 'analysis-progress-spinner');
@@ -284,6 +284,7 @@ function progressView(body, onCancel = null, { note = '' } = {}) {
 
   const startedAt = Date.now();
   let best = 0;
+  let bestIndex = -1;
   const tick = () => {
     // シートを閉じて表示が消えたら、時計も止める。
     if (wrap.isConnected === false && Date.now() - startedAt > 1500) { clearInterval(timer); return; }
@@ -308,11 +309,16 @@ function progressView(body, onCancel = null, { note = '' } = {}) {
         deep:pick('有力な関数を詳しく読んでいます…', 'Reading strong candidates…'),
         done:pick('結果をまとめています…', 'Summarising results…'),
       };
-      label.textContent = names[phase] || pick('解析しています…', 'Analysing…');
-      bar.setAttribute('aria-label', label.textContent);
+      const nextLabel = names[phase] || pick('解析しています…', 'Analysing…');
       const index = analysisStepIndex(phase);
-      if (index >= 0) {
+      if (index >= 0 && index >= bestIndex) {
+        bestIndex = index;
+        label.textContent = nextLabel;
+        bar.setAttribute('aria-label', nextLabel);
         stepEls.forEach((li, i) => { li.dataset.status = i < index ? 'done' : (i === index ? 'current' : 'todo'); });
+      } else if (bestIndex < 0) {
+        label.textContent = nextLabel;
+        bar.setAttribute('aria-label', nextLabel);
       }
       let frac = 0;
       if (Number(value.all) > 0) frac = Math.max(0, Math.min(1, Number(value.done || 0) / Number(value.all)));
