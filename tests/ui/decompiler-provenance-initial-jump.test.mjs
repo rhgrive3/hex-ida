@@ -1,0 +1,214 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createDecompilerProvenanceView } from '../../js/ui/decompiler-provenance.js';
+
+function installMockDom() {
+  const previous = {
+    document: globalThis.document,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+  };
+  class El {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.className = '';
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = {};
+      this.dataset = {};
+      this.events = {};
+      this.value = '';
+      this.hidden = false;
+      this.disabled = false;
+      this.scrolled = [];
+      const classes = new Set();
+      this.classList = {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c),
+      };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur._isDocRoot) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    set textContent(v) { this._text = String(v); this.children = []; }
+    get textContent() { return (this._text ?? '') + this.children.map((c) => c.textContent).join(''); }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === 'object') {
+          if (n._isFrag) this.append(...n.children);
+          else { n.parentNode = this; this.children.push(n); }
+        }
+      }
+    }
+    prepend(...nodes) {
+      const flat = [];
+      for (const n of nodes) {
+        if (n && typeof n === 'object' && n._isFrag) flat.push(...n.children);
+        else if (n && typeof n === 'object') { n.parentNode = this; flat.push(n); }
+      }
+      this.children.unshift(...flat);
+    }
+    replaceChildren(...nodes) {
+      this._text = '';
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(k, v) { this.attributes[k] = String(v); }
+    getAttribute(k) { return this.attributes[k] ?? null; }
+    addEventListener(n, fn) { (this.events[n] ??= []).push(fn); }
+    removeEventListener() {}
+    querySelector(sel) {
+      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const stack = [...this.children];
+      while (stack.length) {
+        const node = stack.shift();
+        if (cls && (node.classList.contains(cls) || node.className.split(/\s+/).includes(cls))) return node;
+        if (node.children) stack.push(...node.children);
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children || []) {
+          if (cls && (c.classList.contains(cls) || c.className.split(/\s+/).includes(cls))) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    click() {
+      for (const fn of this.events.click ?? []) fn({ preventDefault() {} });
+    }
+    focus() {}
+    scrollIntoView(opts) {
+      this.scrolled.push({ opts, connected: this.isConnected });
+    }
+  }
+  globalThis.document = {
+    createElement: (tag) => new El(tag),
+    createDocumentFragment: () => {
+      const f = new El('#frag');
+      f._isFrag = true;
+      return f;
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  return {
+    El,
+    restore() {
+      if (previous.document === undefined) delete globalThis.document;
+      else globalThis.document = previous.document;
+      if (previous.requestAnimationFrame === undefined) delete globalThis.requestAnimationFrame;
+      else globalThis.requestAnimationFrame = previous.requestAnimationFrame;
+    },
+  };
+}
+
+test('initialAddr past INITIAL_SYNC_LINES resolves exact match instead of earlier visible nearest and scrolls after mount', async () => {
+  const dom = installMockDom();
+  const controller = new AbortController();
+  try {
+    const lines = [
+      { kind: 'sig', indent: 0, text: 'void sub_1001A5384(void *a1)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+    ];
+    // 260 statements; 0x1001A54D0 sits inside the first 160 lines, 0x1001A5AD4 sits past line 220.
+    for (let i = 0; i < 260; i++) {
+      const addr = 0x1001A5388n + BigInt(i * 4);
+      const isTarget = i === 220;
+      const effectiveAddr = isTarget ? 0x1001A5AD4n : (i === 150 ? 0x1001A54D0n : addr);
+      lines.push({
+        kind: 'stmt',
+        indent: 1,
+        text: isTarget ? 'sub_1001A5FA4(v1, t1);' : `v1 = ${i};`,
+        source: { addresses: [effectiveAddr] },
+      });
+    }
+    lines.push({ kind: 'ctrl', indent: 0, text: '}' });
+
+    const view = createDecompilerProvenanceView(
+      { snapshotId: 'snap-1', value: { lines } },
+      { signal: controller.signal, initialAddr: 0x1001A5AD4n, isCurrent: () => true },
+    );
+
+    // Simulate product-base.js mounting provenanceView.root after creation.
+    const docRoot = new dom.El('div');
+    docRoot._isDocRoot = true;
+    docRoot.replaceChildren(view.root);
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    const chip = view.root.querySelector('.ui-toolbar-addr-chip');
+    assert.equal(view.selectedAddress(), 0x1001A5AD4n);
+    assert.equal(chip?.getAttribute('data-addr')?.toLowerCase(), '0x1001a5ad4');
+
+    const selected = view.code.querySelectorAll('.selected');
+    assert.equal(selected.length, 1);
+    assert.match(selected[0].textContent, /sub_1001A5FA4\(v1, t1\)/);
+    assert.equal(selected[0].scrolled.length, 1);
+    assert.equal(selected[0].scrolled[0].connected, true);
+
+    // Ensure async chunk pump was not cancelled by selectSource() and rendered all lines.
+    assert.equal(view.code.querySelectorAll('.ui-pseudocode-line').length, lines.length);
+  } finally {
+    controller.abort();
+    dom.restore();
+  }
+});
+
+test('sourceLineFor nearest fallback picks closest address past INITIAL_SYNC_LINES rather than stopping at first 160 lines', async () => {
+  const dom = installMockDom();
+  const controller = new AbortController();
+  try {
+    const lines = [
+      { kind: 'sig', indent: 0, text: 'void sub_test(void)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+    ];
+    for (let i = 0; i < 240; i++) {
+      const addr = i === 140
+        ? 0x1001A54D0n
+        : (i === 210 ? 0x1001A5AD0n : (0x1001A5000n + BigInt(i)));
+      lines.push({
+        kind: 'stmt',
+        indent: 1,
+        text: `stmt_${i}();`,
+        source: { addresses: [addr] },
+      });
+    }
+    lines.push({ kind: 'ctrl', indent: 0, text: '}' });
+
+    const view = createDecompilerProvenanceView(
+      { snapshotId: 'snap-2', value: { lines } },
+      { signal: controller.signal, initialAddr: 0x1001A5AD4n, isCurrent: () => true },
+    );
+    const docRoot = new dom.El('div');
+    docRoot._isDocRoot = true;
+    docRoot.replaceChildren(view.root);
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(view.selectedAddress(), 0x1001A5AD0n);
+    const selected = view.code.querySelectorAll('.selected');
+    assert.equal(selected.length, 1);
+    assert.match(selected[0].textContent, /stmt_210\(\)/);
+    assert.equal(selected[0].scrolled.length, 1);
+  } finally {
+    controller.abort();
+    dom.restore();
+  }
+});
