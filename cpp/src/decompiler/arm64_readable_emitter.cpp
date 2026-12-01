@@ -3393,9 +3393,10 @@ bool structure_cfg_one_pass(
               sd += d;
             }
           }
-          if (sw_case_hits == 0u || sw_case_hits != refs.ref_count(gl, gll)) return res;
+          if (sw_case_hits == 0u) return res;
+          const bool exclusive_to_switch = (sw_case_hits == refs.ref_count(gl, gll));
 
-          const uint32_t max_loc = (sw_end + 250u < nlines) ? (sw_end + 250u) : nlines;
+          const uint32_t max_loc = (sw_end + 400u < nlines) ? (sw_end + 400u) : nlines;
           uint32_t loc_idx = nlines;
           for (uint32_t k = sw_end + 1u; k < max_loc; ++k) {
             if (g_skip_line[k]) continue;
@@ -3427,7 +3428,8 @@ bool structure_cfg_one_pass(
             break;
           }
 
-          const uint32_t max_len = unreach ? 12u : 4u;
+          const bool can_delete = (unreach && exclusive_to_switch);
+          const uint32_t max_len = can_delete ? 12u : (exclusive_to_switch ? 6u : 4u);
           const uint32_t limit = (loc_idx + 1u + max_len < nlines) ? (loc_idx + 1u + max_len) : nlines;
           int32_t bbal = 0;
           for (uint32_t k = loc_idx + 1u; k < limit; ++k) {
@@ -3435,7 +3437,8 @@ bool structure_cfg_one_pass(
             const char* bl = src + g_lines[k].start;
             const uint32_t blen = g_lines[k].len;
             uint32_t bts = 0u, btl = 0u;
-            trim_line(bl, blen, &bts, &btl);
+            const uint32_t bcmt = find_line_comment(bl, blen, false);
+            trim_line(bl, bcmt, &bts, &btl);
             const char* btr = bl + bts;
             if (btl == 0u) continue;
             if (bbal == 0) {
@@ -3445,7 +3448,7 @@ bool structure_cfg_one_pass(
                 const LabelTargetInfo::Entry* isp = special.find(ilbl, ill);
                 if (isp != nullptr && isp->kind == LabelTargetInfo::Kind::kReturn) {
                   res.valid = true;
-                  res.unreachable_above = unreach;
+                  res.unreachable_above = can_delete;
                   res.loc_idx = loc_idx;
                   res.body_start = loc_idx + 1u;
                   res.body_end = k;
@@ -3473,7 +3476,7 @@ bool structure_cfg_one_pass(
               if (slice_starts_with(btr, btl, "return ") || slice_equals(btr, btl, "return;") ||
                   slice_equals(btr, btl, "break;") || parse_goto_stmt(btr, btl, &bgl, &bgll)) {
                 res.valid = true;
-                res.unreachable_above = unreach;
+                res.unreachable_above = can_delete;
                 res.loc_idx = loc_idx;
                 res.body_start = loc_idx + 1u;
                 res.body_end = k + 1u;
@@ -3580,6 +3583,9 @@ bool structure_cfg_one_pass(
                     out.write(kl, prefix_len);
                     out.write(src + csp->stmt_start, csp->stmt_len);
                     out.put('\n');
+                    continue;
+                  }
+                  if (def_stmt != nullptr && slice_equals_slices(cstmt, clen, def_stmt, def_stmt_len)) {
                     continue;
                   }
                   const InlineSwitchBlock blk = try_find_inline_block(cgl, cgll);
@@ -3694,9 +3700,37 @@ bool structure_cfg_one_pass(
       }
     }
 
-    // Pattern D (unconditional `goto loc_R;` -> `return expr;`)
+    // Pattern D0: fallthrough `goto loc_X;` immediately followed by `loc_X:` -> elide goto
     const char* unc_lbl = nullptr;
     uint32_t unc_len = 0u;
+    if (!prev_nonblank_is_braceless_ctrl(src, g_lines, i) &&
+        parse_goto_stmt(tr, tl, &unc_lbl, &unc_len)) {
+      uint32_t nxt = i + 1u;
+      while (nxt < nlines) {
+        if (!g_skip_line[nxt]) {
+          uint32_t nts = 0u, ntl = 0u;
+          trim_line(src + g_lines[nxt].start, g_lines[nxt].len, &nts, &ntl);
+          if (ntl > 0u) break;
+        }
+        ++nxt;
+      }
+      if (nxt < nlines) {
+        uint32_t nts = 0u, ntl = 0u;
+        trim_line(src + g_lines[nxt].start, g_lines[nxt].len, &nts, &ntl);
+        const char* nl_lbl = nullptr;
+        uint32_t nl_len = 0u;
+        if (is_standalone_label_line(src + g_lines[nxt].start + nts, ntl, &nl_lbl, &nl_len) &&
+            slice_equals_slices(unc_lbl, unc_len, nl_lbl, nl_len)) {
+          changed = true;
+          ++i;
+          continue;
+        }
+      }
+    }
+
+    // Pattern D (unconditional `goto loc_R;` -> `return expr;`)
+    unc_lbl = nullptr;
+    unc_len = 0u;
     if (parse_goto_stmt(tr, tl, &unc_lbl, &unc_len)) {
       const LabelTargetInfo::Entry* sp = special.find(unc_lbl, unc_len);
       if (sp != nullptr && sp->kind == LabelTargetInfo::Kind::kReturn) {
