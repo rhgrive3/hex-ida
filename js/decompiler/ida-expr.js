@@ -1729,6 +1729,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     const t = parseType(n.type);
     const et = typeOf(n.e, env);
     if (reexecutable && (n.type.trim() === 'uintptr_t' || n.type.trim() === 'size_t')) return false;
+    if (reexecutable && n.e.k === 'call' && isInt(t) && t.s) return false;
     if (reexecutable && n.e.k === 'cast' && n.e.type.trim() === 'uintptr_t' && n.type.trim() !== 'uintptr_t') return false;
     if (sameType(t, et)) return true;
     if (t.k === 'ptr' && et.k === 'ptr' && (et.to === t.to)) return true;
@@ -1788,6 +1789,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (!isInt(targetType)) return e;
     if (isFloatWrap(e.e)) return e;
     if (reexecutable && (e.type.trim() === 'uintptr_t' || e.type.trim() === 'size_t' || (e.e.k === 'cast' && e.e.type.trim() === 'uintptr_t'))) return e;
+    if (reexecutable && e.e.k === 'call' && isInt(t) && t.s && ((isInt(et) && !et.s && et.w > t.w) || et.k === 'unknown')) return e;
     if (isInt(t) && t.w === 32 && t.s && e.e.k === 'num') {
       const nv = numVal(e.e);
       if (nv && nv.val > 2n ** 31n && nv.val < 2n ** 32n) return e;

@@ -180,7 +180,8 @@ const COMPOUND_AFTER_RE = /^\s*(?:[-+*/%&|^]=|\+\+|--)/;
 const INC_BEFORE_RE = /(?:\+\+|--)\s*$/;
 const STORE_AFTER_RE = /^\s*=(?!=)/;
 const RETURN_ANY_RE = /(?:^|;\s*)return\b/;
-const SP_WORD_RE = /\bsp\b/;
+const bitwisePtrReCache = new Map();
+const bitwisePtrRe = (v) => cachedRe(bitwisePtrReCache, v, (k) => new RegExp(String.raw`(?:\b${k}\b\s*[|&]|[|&]\s*\b${k}\b)`));
 const BASE_ADD_C_RE = new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*\+\s*${LIT}$`);
 const NEG_CONST_DEREF_RE = new RegExp(String.raw`\(uintptr_t\)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*-\s*${LIT}?`, 'g');
 const IDENT_ONLY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1267,7 +1268,7 @@ function rewriteTypedDynamicAccesses(recs, bufName, typed, bodyIndent) {
   const castPat = String.raw`(?:\(\s*(?:uint64_t|uint64|int64_t|int64|uint32_t|int32_t|size_t|uintptr_t)\s*\)\s*)*`;
 
   const makeScaledRe = (ptrPat) => new RegExp(
-    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*(?:\(uintptr_t\)\s*)?\(?\s*${ptrPat}(?:\s*\+\s*(\d+))?\s*\)?\s*\+\s*\(?\s*(?:(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*<<\s*${shift}[uUlL]*|(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*|(\d+)[uUlL]*\s*\*\s*(${castPat}[A-Za-z_][A-Za-z0-9_]*))\s*\)?\s*\)`,
+    String.raw`(&\s*)?\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*(?:\(uintptr_t\)\s*)?(?:\(\s*)*(?:\(uintptr_t\)\s*\(\s*)?${ptrPat}(?:\s*\+\s*(\d+))?(?:\s*\))*\s*\+\s*\(?\s*(?:(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*<<\s*${shift}[uUlL]*|(${castPat}[A-Za-z_][A-Za-z0-9_]*)\s*\*\s*(\d+)[uUlL]*|(\d+)[uUlL]*\s*\*\s*(${castPat}[A-Za-z_][A-Za-z0-9_]*))\s*\)?\s*\)`,
     'g',
   );
 
@@ -1888,7 +1889,7 @@ function run(body, bodyIndent) {
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
 
           // Check for bitwise alignment arithmetic on this frame base (e.g. `sp | 4`)
-          if (/[|&]/.test(r.code) && new RegExp(String.raw`(?:\b${b.base}\b\s*[|&]|[|&]\s*\b${b.base}\b)`).test(r.code)) {
+          if (/[|&]/.test(r.code) && bitwisePtrRe(b.base).test(r.code)) {
             hasBitwisePtrOp = true;
           }
           // Check for direct byte-oriented cast applied to this frame base
@@ -2056,7 +2057,7 @@ function run(body, bodyIndent) {
                   hitHolding = true;
                   if (belowRe(v).test(usedCode)) bail();
                   if (pass === 0) {
-                    if (/[|&]/.test(usedCode) && new RegExp(String.raw`(?:\b${v}\b\s*[|&]|[|&]\s*\b${v}\b)`).test(usedCode)) {
+                    if (/[|&]/.test(usedCode) && bitwisePtrRe(v).test(usedCode)) {
                       hasBitwisePtrOp = true;
                     }
                     if (hasByteCastOn(usedCode, v)) {
@@ -2294,7 +2295,7 @@ function run(body, bodyIndent) {
    *      unaligned overlaps like sp+16 u32 / sp+18 u16 fail `canAlignTo`).
    */
   let typed = null;
-  if (region && !hasNegPtrDeref && !hasBytePointerUse && !hasUnscaledDynamicAccess && (rest.length > 0 || indirectAccesses.length > 0)) {
+  if (region && !hasBitwisePtrOp && !hasBytePointerUse && !hasUnscaledDynamicAccess && (rest.length > 0 || indirectAccesses.length > 0)) {
     const allWidths = new Set(rest.map((a) => a.w));
     const allTypes = new Set(rest.map((a) => a.type));
     for (const ia of indirectAccesses) {

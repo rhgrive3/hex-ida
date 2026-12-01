@@ -4099,6 +4099,13 @@ function idaStyleCore(lines, options) {
     }, null);
     if (ptrRes) {
       body = ptrRes;
+      if (!reexecutable) {
+        for (const r of body) {
+          if (!r.blank && !r.removed && r.code.includes('ULL') && r.code.includes('[')) {
+            r.code = r.code.replace(/(\[\s*[A-Za-z_][A-Za-z0-9_]*\s*\*\s*)(\d+)ULL(\s*[+\-\]])/g, (all, pre, num, post) => (BigInt(num) < 0x80000000n ? `${pre}${num}${post}` : all));
+          }
+        }
+      }
       declRecs.clear();
       for (const r of body) {
         if (!r.blank && !r.removed && r.indent === bodyIndent && (r.kind === 'decl' || parseDecl(r.code) != null) && !/^return\b/.test(r.code)) {
@@ -6246,11 +6253,9 @@ function cleanupReexecutableCasts(lines) {
     if (s.includes('* ') && s.trimStart().startsWith('(')) {
       s = s.replace(/^(\s*)\(([^()]+?\*)\s+([A-Za-z_][A-Za-z0-9_]*)\)\s*=/, '$1$2$3 =');
     }
-    // Collapse redundant double pointer/integer casts: (uint64)(uintptr_t) -> (uint64), (T *)(uintptr_t) -> (T *)
+    // Collapse redundant double integer cast (uint64)(uintptr_t) -> (uint64); preserve (T *)(uintptr_t) for C pointer safety
     if (s.includes('(uintptr_t)')) {
       s = s.replace(/\(uint64\)\(uintptr_t\)(?!malloc\b)/g, '(uint64)');
-      s = s.replace(/(?<!\*)\((const\s+)?(void|char|FILE|time_t|int|uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64)(?:_t)?|float|double)\s*\*\*?\)\(uintptr_t\)/g, '($1$2 *)');
-      s = s.replace(/\((const\s+)?(char)\s*\*\s*\*\)\(uintptr_t\)/g, '($1$2 **)');
     }
     // Strip redundant (size_t) on simple integer identifiers/literals in call arguments
     if (s.includes('(size_t)')) {

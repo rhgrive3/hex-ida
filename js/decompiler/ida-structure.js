@@ -5113,30 +5113,35 @@ function passStructureIfGoto(rs, ctx) {
 
     let labelIdx = -1;
     let safeMiddle = true;
+    let midDepth = 0;
     for (let j = cursor; j < rs.length; j++) {
       if (rs[j].blank) continue;
-      const lb = isLabelCode(rs[j].code);
+      const jc = rs[j].code;
+      const lb = isLabelCode(jc);
       if (lb != null) {
-        if (lb === targetLabel || hasLabelAt(j, targetLabel)) { labelIdx = j; break; }
+        if (midDepth === 0 && (lb === targetLabel || hasLabelAt(j, targetLabel))) { labelIdx = j; break; }
         safeMiddle = false;
         break;
       }
-      if (rs[j].indent === ind - 1 && rs[j].code.charCodeAt(0) === 125) {
+      if (midDepth === 0 && rs[j].indent === ind - 1 && jc.charCodeAt(0) === 125) {
         if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
         safeMiddle = false;
         break;
       }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
-      if (rs[j].indent === ind) {
-        if (rs[j].code.charCodeAt(0) === 125 || CASE_RE.test(rs[j].code) || DEFAULT_RE.test(rs[j].code)) {
+      if (midDepth === 0 && rs[j].indent === ind) {
+        if (jc.charCodeAt(0) === 125 || CASE_RE.test(jc) || DEFAULT_RE.test(jc)) {
           safeMiddle = false;
           break;
         }
-        if (isSimpleDeclCode(rs[j].code)) {
+        if (isSimpleDeclCode(jc)) {
           safeMiddle = false;
           break;
         }
       }
+      if (jc.charCodeAt(0) === 125) midDepth--;
+      if (midDepth < 0) { safeMiddle = false; break; }
+      if (jc.charCodeAt(jc.length - 1) === 123) midDepth++;
     }
     if (!safeMiddle || labelIdx < 0) continue;
     let hasMid = false;
@@ -5185,26 +5190,31 @@ function passStructureIfGoto(rs, ctx) {
 
     let labelIdx = -1;
     let safeMiddle = true;
+    let midDepth = 0;
     for (let j = close + 1; j < rs.length; j++) {
       if (rs[j].blank) continue;
-      const lb = isLabelCode(rs[j].code);
+      const jc = rs[j].code;
+      const lb = isLabelCode(jc);
       if (lb != null) {
-        if (lb === targetLabel || hasLabelAt(j, targetLabel)) { labelIdx = j; break; }
+        if (midDepth === 0 && (lb === targetLabel || hasLabelAt(j, targetLabel))) { labelIdx = j; break; }
         safeMiddle = false;
         break;
       }
-      if (rs[j].indent === ind - 1 && rs[j].code.charCodeAt(0) === 125) {
+      if (midDepth === 0 && rs[j].indent === ind - 1 && jc.charCodeAt(0) === 125) {
         if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
         safeMiddle = false;
         break;
       }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
       if (rs[j].indent === ind) {
-        if (rs[j].code.charCodeAt(0) === 125 || CASE_RE.test(rs[j].code) || DEFAULT_RE.test(rs[j].code) || isSimpleDeclCode(rs[j].code)) {
+        if (jc.charCodeAt(0) === 125 || CASE_RE.test(jc) || DEFAULT_RE.test(jc) || isSimpleDeclCode(jc)) {
           safeMiddle = false;
           break;
         }
       }
+      if (jc.charCodeAt(0) === 125) midDepth--;
+      if (midDepth < 0) { safeMiddle = false; break; }
+      if (jc.charCodeAt(jc.length - 1) === 123) midDepth++;
     }
     if (!safeMiddle || labelIdx < 0) continue;
     let hasMid = false;
