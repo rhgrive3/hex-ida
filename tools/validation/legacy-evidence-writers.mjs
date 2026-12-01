@@ -93,7 +93,7 @@ export function scanEvidenceWriters(rootDir = "js") {
         for (let i = 0; i < lines.length; i++) {
           const trimmed = lines[i].trim();
           // Remove double and single quoted strings after comment lexing.
-          const withoutStrings = codeLines[i].replace(/(["'])(?:(?=(\\?))\2.)*?\1/g, '""');
+          const withoutStrings = codeLines[i].replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
           if (constructorPattern.test(withoutStrings)) {
             findings.push({
               file: full.replace(/\\/g, "/"),
