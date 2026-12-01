@@ -299,3 +299,58 @@ test('findRodataSlice: R_AARCH64_RELATIVE relocation with addend >= 2^63 does no
   });
   assert.ok(res && typeof res.pseudocode === 'string', 'High-bit R_AARCH64_RELATIVE addend must not throw RangeError');
 });
+
+test('wasmDecompileArm64Function Track A: clears lossFlags & 2 when all call sites are resolved, preserves when unresolved', () => {
+  // Known libc BL target (`puts@plt`) with concrete caller arg setup (mov x0, #1; bl +0x1000; ret)
+  const resResolved = wasmDecompileArm64Function({
+    words: [0xa9bf7bfd, 0xd2800020, 0x94000400, 0xa8c17bfd, 0xd65f03c0],
+    baseAddr: 0x1000n,
+    funcName: 'caller_resolved_libc_test',
+    symbolFor: (addr) => (addr === 0x2008n ? 'puts@plt' : null),
+  });
+  assert.ok(resResolved && typeof resResolved.pseudocode === 'string');
+  assert.equal((resResolved.lossFlags & 2), 0, 'resolved libc call must clear lossFlags & 2');
+  assert.equal(resResolved.completeness, 'complete');
+
+  // Resolved external symbol with concrete caller arg setup (Stage 1c Priority 3 with cName && foundCaller)
+  const resExtWithArgs = wasmDecompileArm64Function({
+    words: [0xa9bf7bfd, 0xd2800020, 0x94000400, 0xa8c17bfd, 0xd65f03c0],
+    baseAddr: 0x1000n,
+    funcName: 'caller_resolved_ext_args_test',
+    symbolFor: (addr) => (addr === 0x2008n ? 'PyLong_FromLong@plt' : null),
+  });
+  assert.ok(resExtWithArgs && typeof resExtWithArgs.pseudocode === 'string');
+  assert.equal((resExtWithArgs.lossFlags & 2), 0, 'resolved external symbol with caller-set args must clear lossFlags & 2');
+  assert.equal(resExtWithArgs.completeness, 'complete');
+
+  // Unresolved unnamed symbol with no callee bytes must preserve lossFlags & 2 (fail-closed)
+  const resUnresolved = wasmDecompileArm64Function({
+    words: [0xa9bf7bfd, 0x94000400, 0xa8c17bfd, 0xd65f03c0],
+    baseAddr: 0x1000n,
+    funcName: 'caller_unresolved_fail_closed',
+  });
+  assert.ok(resUnresolved && typeof resUnresolved.pseudocode === 'string');
+  assert.equal((resUnresolved.lossFlags & 2) !== 0, true, 'unresolved call must preserve lossFlags & 2');
+});
+
+test('wasmDecompileArm64Function Track A: preserves lossFlags & 2 for 0-arg external .plt (!foundCaller) and commentless rawLossFlags & 2', () => {
+  // Named external .plt symbol with zero caller-set arg registers (cName && !foundCaller) -> fail-closed lossFlags & 2
+  const resZeroArgExt = wasmDecompileArm64Function({
+    words: [0xd10043ff, 0x94000400, 0x52800000, 0x910043ff, 0xd65f03c0],
+    baseAddr: 0x1000n,
+    funcName: 'caller_zero_arg_ext_plt_test',
+    symbolFor: (addr) => (addr === 0x2004n ? 'PyEval_SaveThread@plt' : null),
+  });
+  assert.ok(resZeroArgExt && typeof resZeroArgExt.pseudocode === 'string');
+  assert.equal((resZeroArgExt.lossFlags & 2) !== 0, true, '0-arg external .plt without caller args must preserve lossFlags & 2');
+
+  // Commentless rawLossFlags & 2 path (arm64_global_thunk_emit.cpp:237: mov w1, #1; b #0x1000ed8bc) -> fail-closed lossFlags & 2
+  const resThunk = wasmDecompileArm64Function({
+    words: [0x52800021, 0x17ffffcc],
+    baseAddr: 0x1000ed98cn,
+    funcName: 'sub_1000ed98c',
+  });
+  assert.ok(resThunk && typeof resThunk.pseudocode === 'string');
+  assert.equal(resThunk.pseudocode.includes('/* arguments unknown */'), false);
+  assert.equal((resThunk.lossFlags & 2) !== 0, true, 'commentless rawLossFlags & 2 must remain fail-closed');
+});

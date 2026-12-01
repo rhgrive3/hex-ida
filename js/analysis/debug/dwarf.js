@@ -65,6 +65,7 @@ const DW_AT = Object.freeze({
   comp_dir: 0x1b,
   const_value: 0x1c,
   upper_bound: 0x2f,
+  abstract_origin: 0x31,
   producer: 0x25,
   prototyped: 0x27,
   count: 0x37,
@@ -1362,7 +1363,8 @@ function currentDebugInfoReferenceTarget(entry, owner, dies) {
 
 /** Resolves one DW_AT_specification target, honoring reference namespaces. */
 function specificationTarget(die, dies) {
-  return currentDebugInfoReferenceTarget(die.attributes.get(DW_AT.specification), die, dies);
+  const entry = die.attributes.get(DW_AT.specification) ?? die.attributes.get(DW_AT.abstract_origin);
+  return currentDebugInfoReferenceTarget(entry, die, dies);
 }
 
 /**
@@ -1375,7 +1377,7 @@ function resolveSpecificationChain(die, dies) {
   const chain = [die];
   const seen = new Set([die.offset]);
   let current = die;
-  for (let depth = 0; current.attributes.has(DW_AT.specification); depth += 1) {
+  for (let depth = 0; current.attributes.has(DW_AT.specification) || current.attributes.has(DW_AT.abstract_origin); depth += 1) {
     if (depth >= 8) return { resolved: false, chain };
     const target = specificationTarget(current, dies);
     if (!target || seen.has(target.offset)) return { resolved: false, chain };
@@ -1944,11 +1946,13 @@ export function extractFunctionPrototypes(parsed) {
     let paramDies = paramsByParent.get(die.offset) || null;
     if (!paramDies || paramDies.length === 0) {
       const spec = resolveSpecificationChain(die, dies);
-      for (let i = 1; i < spec.chain.length; i += 1) {
-        const inherited = paramsByParent.get(spec.chain[i].offset);
-        if (inherited && inherited.length > 0) {
-          paramDies = inherited;
-          break;
+      if (spec.resolved) {
+        for (let i = 1; i < spec.chain.length; i += 1) {
+          const inherited = paramsByParent.get(spec.chain[i].offset);
+          if (inherited && inherited.length > 0) {
+            paramDies = inherited;
+            break;
+          }
         }
       }
     }

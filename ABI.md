@@ -1,7 +1,7 @@
 # hex-ida Unified C++/WASM Engine C ABI Specification
 
 - **ABI Version**: `HEX_ENGINE_ABI_VERSION = 0x00010000` (`hex_engine_version()`, `cpp/src/engine_runtime.hpp`)
-- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **1,360,123 bytes** (gzip **411,463 bytes**), **66 freestanding C++20 units** (63 core/target/analysis units + 3 demangler units), **240 exports** [1 linear memory + 239 functions], **0 external imports**, **9.4375 MiB [151 pages]** initial linear memory, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
+- **Distribution Artifact**: `wasm/hex_engine.wasm` & `js/core/hex-engine-wasm.js` (Base64-embedded freestanding `hex_engine.wasm`, **1,366,780 bytes** (gzip **413,395 bytes**), **66 freestanding C++20 units** (63 core/target/analysis units + 3 demangler units), **240 exports** [1 linear memory + 239 functions], **0 external imports**, **9.4375 MiB [151 pages]** initial linear memory, built via `node scripts/build-wasm.mjs` using `clang++ --target=wasm32 -std=c++20 -O3 -nostdlib -fno-exceptions -fno-rtti -mbulk-memory` + `wasm-opt -O3 --enable-bulk-memory`, zero Emscripten)
 - **Host Boundary**: `js/ui/`, `js/ai/`, `js/auth/`, `js/userscript/` MUST access WASM exclusively through `js/core/hex-engine-bridge.js`. `js/core/hex-engine-wasm.js` is a bridge-internal implementation detail and MUST NOT be imported directly from Host layers (enforced by `tests/performance/wave6-release-gates.test.mjs`).
 
 ## 1. Error Codes & Decompiler Loss Flags (`cpp/include/hex_abi.hpp`)
@@ -20,7 +20,7 @@
 - `1u << 1` (`HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS`): Call site with unknown argument arity/types
 - `1u << 2` (`HEX_DECOMP_LOSS_DROPPED_TAIL_CALL`): Tail call could not be preserved
 - `1u << 3` (`HEX_DECOMP_LOSS_UNSUPPORTED_INSN`): Unsupported instruction encountered during lifting
-- `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site encountered
+- `1u << 4` (`HEX_DECOMP_LOSS_INDIRECT_CALL`): Indirect call site emitted without typed argument count (degraded fallback)
 
 ## 2. Exported C ABI Surface (`HEX_WASM_EXPORT`)
 

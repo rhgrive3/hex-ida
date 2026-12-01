@@ -2790,6 +2790,225 @@ void test_r5_fp_bitcast_guard_and_bl_passthrough_args() {
   hex::decompiler::passes::set_general_scratch_arena(nullptr);
 }
 
+
+void test_wasm_quality_tracks_b_c_e() {
+  static uint8_t scratch_buf[256u * 1024u];
+  hex::Arena arena, scratch;
+  arena.init_fixed(g_arena_buf, sizeof(g_arena_buf));
+  scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  // Track B: 128-bit STR Q0, [sp] overlapping 32-bit LDR W0, [sp] must NOT promote conflicting slot
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD10043FFu,  // sub sp, sp, #16
+      0x3D8003E0u,  // str q0, [sp]
+      0xB94003E0u,  // ldr w0, [sp]
+      0x910043FFu,  // add sp, sp, #16
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 5u, 0x1000D0000ULL, "track_b_q_overlap", 17u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "__hex_stack_frame"));
+    assert(!contains(txt, len, "local_sp_0"));
+  }
+
+  // Track B: 128-bit STR Q0, [sp] + non-overlapping 32-bit STR/LDR at [sp, #16] still promotes [sp, #16]
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD10083FFu,  // sub sp, sp, #32
+      0x3D8003E0u,  // str q0, [sp]
+      0xB90013E0u,  // str w0, [sp, #16]
+      0xB94013E0u,  // ldr w0, [sp, #16]
+      0x910083FFu,  // add sp, sp, #32
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x1000D0100ULL, "track_b_q_nonoverlap", 20u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "local_sp_10"));
+  }
+
+  // Track C: All Holdout + CodeFuse newly lifted instructions -> lossFlags & 8 == 0
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x9AC12C00u,  // rorv x0, x0, x1
+      0x1AC12C00u,  // rorv w0, w0, w1
+      0x6F484420u,  // sri v0.2d, v1.2d, #56
+      0x6F404420u,  // sri v0.2d, v1.2d, #64 (shift == esize UB guard)
+      0x6F485420u,  // sli v0.2d, v1.2d, #8
+      0x5EE18400u,  // add d0, d0, d1
+      0x5F435400u,  // shl d0, d0, #3
+      0x4F401420u,  // ssra v0.2d, v1.2d, #64 (shift == esize UB guard)
+      0x6EA04820u,  // clz v0.4s, v1.4s
+      0x0D408420u,  // ld1 {v0.d}[0], [x1]
+      0x4D408420u,  // ld1 {v0.d}[1], [x1]
+      0xD5033BBFu,  // dmb ish
+      0xD5033F9Fu,  // dsb sy
+      0xD5033FDFu,  // isb
+      0xD53B4402u,  // mrs x2, fpcr
+      0xD51B4402u,  // msr fpcr, x2
+      0xD53BD043u,  // mrs x3, tpidr_el0
+      0x0EA0BC00u,  // addp v0.2s, v0.2s, v0.2s
+      0x4F808020u,  // mul v0.4s, v1.4s, v0.s[0]
+      kRet,
+    };
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 20u, 0x1000D0200ULL, "track_c_all_lifted", 18u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert((hex::decompiler::passes::get_general_loss_flags() & (1u << 3)) == 0u);
+    assert(contains(txt, len, "__sync_synchronize();"));
+    assert(contains(txt, len, "__builtin_clz("));
+  }
+
+  // Track C undefined encoding exclusions: CLREX (op2=2), SRI Q=0 immh=8, ADDP Q=0 sz=3, MUL elem sz=0 -> must set lossFlags & 8
+  {
+    const uint32_t undef_words[] = {
+      0xD5033F5Fu,  // clrex (op2=2, must NOT match DMB/DSB/ISB)
+      0x2F484420u,  // sri Q=0, immh=8 (undefined)
+      0x0EE0BC00u,  // addp Q=0, size=3 (undefined)
+      0x0F008020u,  // mul elem size=0 (undefined)
+      0x68400000u,  // unallocated
+    };
+    for (uint32_t k = 0u; k < 5u; ++k) {
+      arena.reset();
+      scratch.reset();
+      const uint32_t w[] = { undef_words[k], kRet };
+      hex::decompiler::passes::reset_general_loss_flags();
+      assert(hex::decompiler::passes::try_emit_arm64_general(
+                 w, 2u, 0x1000D0300ULL + k * 16ULL, "track_c_undef", 13u, 0u,
+                 arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+      assert((hex::decompiler::passes::get_general_loss_flags() & (1u << 3)) != 0u);
+    }
+  }
+
+  // Track E: BLR Xn typed indirect call -> lossFlags == 0; unresolved BR Xn -> lossFlags & 1 != 0
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w_blr[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0xD63F0020u,  // blr x1
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      kRet,
+    };
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w_blr, 4u, 0x1000D0400ULL, "track_e_blr", 11u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert(hex::decompiler::passes::get_general_loss_flags() == 0u);
+
+    arena.reset();
+    scratch.reset();
+    const uint32_t w_br[] = { 0xD61F03C0u };  // br x30 (unresolved indirect branch)
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w_br, 1u, 0x1000D0500ULL, "track_e_br", 10u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert((hex::decompiler::passes::get_general_loss_flags() & 1u) != 0u);
+  }
+
+  // Track B extra: STP Q0, Q1 / STR B0 / LD1 single-struct post-index on SP must NOT promote overlapping scalar slots
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD10103FFu,  // sub sp, sp, #64
+      0xAD8007E0u,  // stp q0, q1, [sp]
+      0x3D0083E0u,  // str b0, [sp, #32]
+      0xB94003E0u,  // ldr w0, [sp] (overlaps stp q0)
+      0xB94023E1u,  // ldr w1, [sp, #32] (overlaps str b0)
+      0x910103FFu,  // add sp, sp, #64
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 7u, 0x1000D0600ULL, "track_b_stp_q_bt", 16u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "local_sp_0"));
+    assert(!contains(txt, len, "local_sp_20"));
+
+    // LD1 {v0.d}[1], [sp], #8 -> SP escapes (single-struct post-index), must suppress local_sp_0 even with scalar str/ldr
+    arena.reset();
+    scratch.reset();
+    const uint32_t w_ld1_post[] = {
+      0xD10043FFu,  // sub sp, sp, #16
+      0xB90003E0u,  // str w0, [sp]
+      0xB94003E1u,  // ldr w1, [sp]
+      0x4DDF87E0u,  // ld1 {v0.d}[1], [sp], #8
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w_ld1_post, 5u, 0x1000D0700ULL, "track_b_ld1_post", 16u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert(contains(txt, len, "__hex_stack_frame"));
+    assert(!contains(txt, len, "local_sp_"));
+  }
+
+  // Track C extra: FPSR, rt==31 (xzr), shift==esize no-UB check, MUL sz=3 undefined exclusion
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD53B4422u,  // mrs x2, fpsr
+      0xD51B4422u,  // msr fpsr, x2
+      0xD53B441Fu,  // mrs xzr, fpcr (rt==31 ignored)
+      0x6F404420u,  // sri v0.2d, v1.2d, #64 (shift==esize -> no >> 64)
+      0x4F401420u,  // ssra v0.2d, v1.2d, #64 (shift==esize -> >> 63, no >> 64)
+      kRet,
+    };
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 6u, 0x1000D0800ULL, "track_c_extra", 13u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert((hex::decompiler::passes::get_general_loss_flags() & (1u << 3)) == 0u);
+    assert(!contains(txt, len, ">> 64"));
+    assert(!contains(txt, len, "<< 64"));
+    assert(!contains(txt, len, "x31"));
+
+    // MUL elem sz==3 (undefined) must set kLossUnsupportedInsn
+    arena.reset();
+    scratch.reset();
+    const uint32_t w_mul_undef[] = { 0x4FC08020u, kRet };
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w_mul_undef, 2u, 0x1000D0900ULL, "track_c_mul_sz3", 15u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert((hex::decompiler::passes::get_general_loss_flags() & (1u << 3)) != 0u);
+  }
+
+  // Track E extra: BLR typed function pointer expression check
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w_blr[] = { 0xA9BF7BFDu, 0xD63F0020u, 0xA8C17BFDu, kRet };
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w_blr, 4u, 0x1000D0A00ULL, "track_e_blr_expr", 16u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert(hex::decompiler::passes::get_general_loss_flags() == 0u);
+    assert(contains(txt, len, "((uint64 (*)("));
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
 int main() {
   test_frame_adrp_bl_ret();
   test_adrp_invalidation_and_xzr_and_q_store();
@@ -2814,6 +3033,7 @@ int main() {
   test_r4_simd_fneg_fcvtn_livein_fp_ret_stack_args_adrp_spill();
   test_r5_fp_bitcast_guard_and_bl_passthrough_args();
   test_r5_advsimd_fmla_trn_st1_addl_shrn_shl_and_fp_guard();
+  test_wasm_quality_tracks_b_c_e();
   std::puts("test_arm64_general_emit_native: PASS");
   return 0;
 }
