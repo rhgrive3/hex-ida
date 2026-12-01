@@ -1080,8 +1080,15 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
             note_param_use(rm, make_uint32());
           }
           if (!(sets_flags && rd == 31u) && rd < kArm64GprCount) {
+            const bool rn_s = (rn >= kArm64GprCount) || (reg_signed_hint_[rn] && !reg_unsigned_hint_[rn]);
+            const bool rm_s = (rm >= kArm64GprCount) || (reg_signed_hint_[rm] && !reg_unsigned_hint_[rm]);
+            const bool any_s = ((rn < kArm64GprCount && reg_signed_hint_[rn]) || (rm < kArm64GprCount && reg_signed_hint_[rm]));
             kill_def(rd);
-            if (mark_32bit_neutral(rd)) changed = true;
+            if (any_s && rn_s && rm_s) {
+              if (mark_signed_hint(rd, false)) changed = true;
+            } else if (mark_32bit_neutral(rd)) {
+              changed = true;
+            }
           }
         }
         continue;
@@ -1158,8 +1165,14 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
             note_param_use(rn, make_uint32());
           }
           if (!(sets_flags && rd == 31u) && rd < kArm64GprCount) {
+            const bool rn_s = (rn < kArm64GprCount) && reg_signed_hint_[rn] && !reg_unsigned_hint_[rn];
+            const bool rm_s = (rm >= kArm64GprCount) || (option >= 4u && option <= 7u);
             kill_def(rd);
-            if (mark_32bit_neutral(rd)) changed = true;
+            if (rn_s && rm_s) {
+              if (mark_signed_hint(rd, false)) changed = true;
+            } else if (mark_32bit_neutral(rd)) {
+              changed = true;
+            }
           }
         }
         continue;
@@ -1506,11 +1519,23 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
             kill_def(rd);
             if (rd < kArm64GprCount && mark_64bit(rd, false)) changed = true;
           } else {
+            const bool rn_s = (rn >= kArm64GprCount) || (reg_signed_hint_[rn] && !reg_unsigned_hint_[rn]);
+            const bool rm_s = (rm >= kArm64GprCount) || (reg_signed_hint_[rm] && !reg_unsigned_hint_[rm]);
+            const bool ra_s = (ra >= kArm64GprCount) || (reg_signed_hint_[ra] && !reg_unsigned_hint_[ra]);
+            const bool any_s = (rn < kArm64GprCount && reg_signed_hint_[rn]) ||
+                               (rm < kArm64GprCount && reg_signed_hint_[rm]) ||
+                               (ra < kArm64GprCount && reg_signed_hint_[ra]);
             if (rn < kArm64GprCount) { if (mark_32bit_neutral(rn)) changed = true; note_param_use(rn, make_uint32()); }
             if (rm < kArm64GprCount) { if (mark_32bit_neutral(rm)) changed = true; note_param_use(rm, make_uint32()); }
             if (ra < kArm64GprCount) { if (mark_32bit_neutral(ra)) changed = true; note_param_use(ra, make_uint32()); }
             kill_def(rd);
-            if (rd < kArm64GprCount && mark_32bit_neutral(rd)) changed = true;
+            if (rd < kArm64GprCount) {
+              if (any_s && rn_s && rm_s && ra_s) {
+                if (mark_signed_hint(rd, false)) changed = true;
+              } else if (mark_32bit_neutral(rd)) {
+                changed = true;
+              }
+            }
           }
         } else if (sf && (op31 == 1u || op31 == 5u)) {
           // SMADDL / SMSUBL / UMADDL / UMSUBL: 32-bit inputs, 64-bit accumulator/output
