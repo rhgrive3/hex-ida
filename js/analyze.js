@@ -260,9 +260,18 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
   const pageOf = new Map();
   const stringRefCandidates = [];
 
+  const prefetched = new Map();
+  const PREFETCH_WINDOW = 4;
+  for (let pIdx = first; pIdx <= Math.min(last, first + PREFETCH_WINDOW - 1); pIdx++) {
+    prefetched.set(pIdx, backend.fetchChunk(region.id, pIdx, true, { signal }));
+  }
   for (let c = first; c <= last; c++) {
     throwIfAborted(signal);
-    const entry = await awaitAbortable(backend.fetchChunk(region.id, c, true, { signal }), signal);
+    const nextPrefetch = c + PREFETCH_WINDOW;
+    if (nextPrefetch <= last) prefetched.set(nextPrefetch, backend.fetchChunk(region.id, nextPrefetch, true, { signal }));
+    const req = prefetched.get(c) ?? backend.fetchChunk(region.id, c, true, { signal });
+    prefetched.delete(c);
+    const entry = await awaitAbortable(req, signal);
     throwIfAborted(signal);
     const base = c * CHUNK_ROWS;
     const from = Math.max(startRow, base);
@@ -706,23 +715,77 @@ function waitShared(map, key, entry, signal, onProgress) {
   });
 }
 
+const ADDR_EPOCHS_MAX = 1024;
+const addrEpochs = new Map();
+
+function resolveFunctionAddr(region, startRow, opts, value) {
+  const fromValue = toBigIntOrNull(value?.startAddr ?? value?.model?.startAddr);
+  if (fromValue != null) return fromValue;
+  const vmAddr = toBigIntOrNull(region?.vmAddr);
+  if (vmAddr != null && Number.isInteger(startRow)) {
+    const rawAlign = opts?.instructionAlignment;
+    const align = typeof rawAlign === 'number' && Number.isSafeInteger(rawAlign) && rawAlign > 0
+      ? BigInt(rawAlign)
+      : 4n;
+    return vmAddr + BigInt(startRow) * align;
+  }
+  return null;
+}
+
+function bumpAddrEpoch(va) {
+  const next = (addrEpochs.get(va) ?? 0) + 1;
+  if (addrEpochs.has(va)) addrEpochs.delete(va);
+  addrEpochs.set(va, next);
+  while (addrEpochs.size > ADDR_EPOCHS_MAX) {
+    addrEpochs.delete(addrEpochs.keys().next().value);
+  }
+  return next;
+}
+
 function cancelShared(map, reason) {
   for (const entry of map.values()) {
+    void Promise.resolve(entry.promise).catch(() => {});
     try { entry.controller.abort(reason); } catch { /* best effort */ }
   }
   map.clear();
+}
+
+function cancelSharedForAddr(map, targetVa, reason) {
+  for (const [k, entry] of Array.from(map.entries())) {
+    if (entry.fnAddr !== targetVa) continue;
+    map.delete(k);
+    void Promise.resolve(entry.promise).catch(() => {});
+    try { entry.controller.abort(reason); } catch { /* best effort */ }
+  }
 }
 
 let analysisCacheEpoch = 0;
 
 export function clearAnalysisCache() {
   analysisCacheEpoch += 1;
+  addrEpochs.clear();
   cache.clear();
   cancelShared(analysisInflight, 'analysis-cache-cleared');
   cancelShared(textInflight, 'analysis-cache-cleared');
 }
 
-async function ensureTextsForKey(key, backend, res, signal, opts = {}) {
+export function invalidateAnalysisCacheAt(addr) {
+  if (addr == null) {
+    clearAnalysisCache();
+    return;
+  }
+  const va = toBigIntOrNull(addr);
+  if (va == null) return;
+  bumpAddrEpoch(va);
+  for (const [k, val] of Array.from(cache.map.entries())) {
+    const cachedVa = val?._cacheFnAddr ?? toBigIntOrNull(val?.startAddr ?? val?.model?.startAddr);
+    if (cachedVa === va) cache.delete(k);
+  }
+  cancelSharedForAddr(analysisInflight, va, 'analysis-cache-invalidated');
+  cancelSharedForAddr(textInflight, va, 'analysis-cache-invalidated');
+}
+
+async function ensureTextsForKey(key, backend, res, signal, opts = {}, fnAddr = null) {
   if (res.textsResolved) return res;
   let entry = textInflight.get(key);
   if (!entry) {
@@ -736,9 +799,12 @@ async function ensureTextsForKey(key, backend, res, signal, opts = {}) {
       });
       // Only a complete resolution is final. An incomplete one leaves the entry
       // unresolved so a later request retries instead of retrying never (#5360).
-      res.textsResolved = modelTextsCompleteFor(res.model);
+      if (!producerSignal.aborted) {
+        res.textsResolved = modelTextsCompleteFor(res.model);
+      }
       return res;
     });
+    entry.fnAddr = fnAddr ?? res?._cacheFnAddr ?? resolveFunctionAddr(null, null, opts, res);
   }
   return waitShared(textInflight, key, entry, signal);
 }
@@ -750,6 +816,7 @@ export async function analyzeFunctionCached(backend, region, startRow, endRow, s
   const budget = rowBudget(opts);
   const key = cacheKey(backend, region, startRow, endRow, symbols, budget, opts);
   const wantTexts = opts.texts !== false;
+  const fnAddr = resolveFunctionAddr(region, startRow, opts, null);
   let res = cache.get(key);
   if (res) {
     if (typeof onProgress === 'function') onProgress(1);
@@ -757,23 +824,31 @@ export async function analyzeFunctionCached(backend, region, startRow, endRow, s
     let entry = analysisInflight.get(key);
     if (!entry) {
       const epoch = analysisCacheEpoch;
+      const startAddrEpoch = fnAddr == null ? 0 : (addrEpochs.get(fnAddr) ?? 0);
       entry = makeShared(analysisInflight, key, async (producerSignal, dispatchProgress) => {
         const value = await analyzeFunction(
           backend, region, startRow, endRow, symbols, dispatchProgress,
           { ...opts, maxRows: budget, signal: producerSignal },
         );
         value.textsResolved = false;
-        if (!producerSignal.aborted && epoch === analysisCacheEpoch) {
+        const resolvedAddr = resolveFunctionAddr(region, startRow, opts, value);
+        if (resolvedAddr != null) value._cacheFnAddr = resolvedAddr;
+        const effectiveAddr = fnAddr ?? resolvedAddr;
+        const currentAddrEpoch = effectiveAddr == null ? 0 : (addrEpochs.get(effectiveAddr) ?? 0);
+        const expectedAddrEpoch = fnAddr != null ? startAddrEpoch : 0;
+        if (!producerSignal.aborted && epoch === analysisCacheEpoch && currentAddrEpoch === expectedAddrEpoch) {
           cache.set(key, value);
         }
         return value;
       });
+      entry.fnAddr = fnAddr;
     }
     res = await waitShared(analysisInflight, key, entry, signal, onProgress);
   }
   if (wantTexts && !res.textsResolved) {
     try {
-      await ensureTextsForKey(key, backend, res, signal, opts);
+      const textFnAddr = fnAddr ?? res?._cacheFnAddr ?? resolveFunctionAddr(region, startRow, opts, res);
+      await ensureTextsForKey(key, backend, res, signal, opts, textFnAddr);
     } catch (error) {
       if (isAbort(error, signal)) throw error;
       /* keep analysis */

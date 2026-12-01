@@ -140,8 +140,7 @@ turn is never returned.
 This per-conversation rule is separate from the Admin-only **Dev Agent Worker
 Pool**, which may host up to six same-origin hidden Worker iframes inside one
 Supervisor tab, each owning its own ChatGPT conversation/turn controller and
-obeying the one-in-flight rule per Worker. See `improving-agent.md` for the
-canonical Dev Agent topology.
+obeying the one-in-flight rule per Worker (see [README.md](../README.md) for current entrypoints).
 
 Available model/reasoning choices are discovered from the visible picker.
 Canonical IDs such as `chatgpt-web/sol`, `chatgpt-web/terra`, and

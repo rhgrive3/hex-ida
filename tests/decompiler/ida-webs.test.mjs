@@ -1014,3 +1014,225 @@ test('W5-L5: low-32 masked uses allow coalescing while preserving wHasHighBits o
   const cCodes = liveCodes(chain.recs);
   assert.ok(!cCodes.includes('return x0 * 8;'), `wHasHighBits leaked upper bits into x0 * 8:\n${cCodes.join('\n')}`);
 });
+
+// ============================================================================
+// Wave 6 L5: for-loop CFGs, indented labels, C++ scoped decls,
+//            named-param copy forwarding, narrow-u32 defIsU32, worklist RD/liveness
+// ============================================================================
+
+test('W6-L5: supports for-loop CFGs and coalesces non-interfering copies across nested for loops', () => {
+  const { res, recs } = runSplit([
+    '    unsigned int v1;',
+    '    unsigned int v2 = 0;',
+    '    int v3;',
+    '    int v4;',
+    '    v2 = 0;',
+    '    for (v3 = 0; v3 < m; ++v3) {',
+    '        v1 = v2;',
+    '        for (v4 = 0; v4 < n; ++v4) {',
+    '            ++v1;',
+    '        }',
+    '        v2 = v1;',
+    '    }',
+    '    return v2;',
+  ], 4, []);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('v1 = v2;'), codes.join('\n'));
+  assert.ok(!codes.includes('v2 = v1;'), codes.join('\n'));
+
+  // Negative: for-loop without back-edge where init overwrites loopVar before cond reads copy MUST NOT coalesce
+  const noBackEdge = runSplit([
+    '    int x = 0;',
+    '    int v2 = 0;',
+    '    v2 = get_limit();',
+    '    x = v2;',
+    '    for (v2 = 0; v2 < x; ++v2) {',
+    '        return 1;',
+    '    }',
+    '    return 0;',
+  ], 2, []);
+  assert.ok(noBackEdge.res);
+  assert.ok(liveCodes(noBackEdge.recs).includes('x = v2;'), liveCodes(noBackEdge.recs).join('\n'));
+});
+
+test('W6-L5: supports indented labels inside blocks and C++ scoped static declarations', () => {
+  const { res, recs } = runSplit([
+    '    uint64 LifecycleClass::instance_count;',
+    '    uint64 phi_1;',
+    '    uint64 phi_2;',
+    '    if (cond) {',
+    '        phi_2 = 10;',
+    '    loc_1:',
+    '        use(phi_2);',
+    '        phi_1 = phi_2;',
+    '    } else {',
+    '        phi_1 = 20;',
+    '    }',
+    '    if (phi_1 > 0) {',
+    '        phi_2 = phi_1;',
+    '        goto loc_1;',
+    '    }',
+    '    return phi_1;',
+  ], 3, []);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('phi_1 = phi_2;'), codes.join('\n'));
+  assert.ok(!codes.includes('phi_2 = phi_1;'), codes.join('\n'));
+});
+
+test('W6-L5: forwards read-only named-parameter copies into narrower/opposite-sign locals without widening u32->u64', () => {
+  const safe = runSplit([
+    '    uint32_t local_sp_c = 0;',
+    '    uint8_t local_sp_f = 0;',
+    '    uint64 x0 = x;',
+    '    uint64 x1 = c;',
+    '    local_sp_c = (uint32_t)x0;',
+    '    local_sp_f = (uint8_t)x1;',
+    '    if ((int32_t)local_sp_c > 0) {',
+    '        local_sp_c = (uint32_t)(local_sp_c << 1);',
+    '    }',
+    '    return (int32_t)local_sp_c + local_sp_f;',
+  ], 4, ['local_sp_c', 'local_sp_f', 'x0', 'x1']);
+  assert.ok(safe.res);
+  const sCodes = liveCodes(safe.recs);
+  assert.ok(sCodes.includes('local_sp_c = x;'), sCodes.join('\n'));
+  assert.ok(sCodes.includes('local_sp_f = (uint8_t)c;'), sCodes.join('\n'));
+  assert.ok(safe.res.noEntry.has('x0'));
+  assert.ok(safe.res.noEntry.has('x1'));
+
+  // Negative: u32 -> u64 MUST NOT forward signed int param directly (would sign-extend instead of zero-extend)
+  const widening = runSplit([
+    '    uint32_t w0 = op;',
+    '    uint64 x8 = 0;',
+    '    x8 = w0;',
+    '    return x8 + 1;',
+  ], 2, ['w0', 'x8']);
+  assert.ok(widening.res);
+  assert.ok(liveCodes(widening.recs).includes('x8 = w0;'), liveCodes(widening.recs).join('\n'));
+});
+
+test('W6-L5: defIsU32 recognizes copies from uint32_t/uint8_t locals so redundant (uint32_t) self-cast is dropped', () => {
+  const { res, recs } = runSplit([
+    '    uint32_t local_sp_c = 0;',
+    '    uint64 x8 = 0;',
+    '    local_sp_c = foo();',
+    '    x8 = local_sp_c;',
+    '    x8 = (uint32_t)(x8);',
+    '    return x8 + 1;',
+  ], 2, ['local_sp_c', 'x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x8 = (uint32_t)(x8);'), codes.join('\n'));
+  assert.ok(codes.includes('x8 = local_sp_c;'), codes.join('\n'));
+});
+
+// ============================================================================
+// Wave 7 L5: O0 typed web propagation — early redundant self-copy elimination,
+//            narrow-load web split, u32-preserving coalescing, ptr-param forwarding
+// ============================================================================
+
+test('W7-L5: early redundant (uint32_t) self-copy elimination unblocks u64<-u32 coalescing', () => {
+  const { res, recs } = runSplit([
+    '    uint32_t local_sp_c = 0;',
+    '    uint64 x0 = a1;',
+    '    uint64 x8 = 0;',
+    '    local_sp_c = (uint32_t)x0;',
+    '    x8 = local_sp_c;',
+    '    x8 = (uint32_t)(x8);',
+    '    if (!((int32_t)x8 <= 0)) {',
+    '        local_sp_c = (uint32_t)(local_sp_c << 1);',
+    '    }',
+    '    return (int32_t)local_sp_c;',
+  ], 3, ['local_sp_c', 'x0', 'x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('x8 = (uint32_t)(x8);'), codes.join('\n'));
+  assert.ok(!codes.includes('x8 = local_sp_c;'), codes.join('\n'));
+  assert.ok(codes.includes('if (!((int32_t)local_sp_c <= 0)) {'), codes.join('\n'));
+});
+
+test('W7-L5: splits narrow-scalar deref load away from pointer web while keeping 64-bit pointer chasing intact', () => {
+  const { res, recs } = runSplit([
+    '    uint64 local_sp_8 = 0;',
+    '    uint64 x0 = a1;',
+    '    uint64 x8 = 0;',
+    '    local_sp_8 = x0;',
+    '    x8 = local_sp_8;',
+    '    x8 = *(uint32_t *)(uintptr_t)x8;',
+    '    return (int32_t)x8;',
+  ], 3, ['local_sp_8', 'x0', 'x8']);
+  assert.ok(res);
+  const codes = liveCodes(recs);
+  assert.ok(!codes.includes('local_sp_8 = x0;'), codes.join('\n'));
+  assert.ok(!codes.includes('x8 = local_sp_8;'), codes.join('\n'));
+  assert.ok(codes.includes('x8 = *(uint32_t *)(uintptr_t)x0;'), codes.join('\n'));
+});
+
+test('W7-L5: keeps narrower u32 owner on single-def u32<-u64 copy while preserving separate multi-def stack return slot', () => {
+  const narrow = runSplit([
+    '    uint32_t local_sp_10 = 0;',
+    '    uint64 x8 = 0;',
+    '    x8 = 5;',
+    '    local_sp_10 = (uint32_t)x8;',
+    '    return local_sp_10 + 1;',
+  ], 2, ['local_sp_10', 'x8']);
+  assert.ok(narrow.res);
+  const nCodes = liveCodes(narrow.recs);
+  assert.ok(!nCodes.includes('local_sp_10 = (uint32_t)x8;'), nCodes.join('\n'));
+  assert.ok(nCodes.includes('local_sp_10 = 5;'), nCodes.join('\n'));
+
+  // Multi-def stack return slot MUST NOT absorb another stack slot
+  const retSlot = runSplit([
+    '    uint32_t local_sp_8 = 0;',
+    '    uint32_t local_sp_c = 0;',
+    '    uint64 x8 = 0;',
+    '    local_sp_8 = get_val();',
+    '    if (flag) {',
+    '        local_sp_c = 1;',
+    '    } else {',
+    '        x8 = local_sp_8;',
+    '        local_sp_c = (uint32_t)x8;',
+    '    }',
+    '    return (int32_t)local_sp_c;',
+  ], 3, ['local_sp_8', 'local_sp_c', 'x8']);
+  assert.ok(retSlot.res);
+  const rCodes = liveCodes(retSlot.recs);
+  assert.ok(rCodes.some((c) => c.includes('local_sp_c =')), rCodes.join('\n'));
+  assert.ok(rCodes.some((c) => c.includes('local_sp_8 = get_val();')), rCodes.join('\n'));
+});
+
+test('W7-L5: forwards read-only pointer-parameter init when safe & derefUses<=1, and preserves multi-deref or raw-arith uses', () => {
+  // Safe: bare call arg + post-call web on x0 gets x0_2 so x0 decl initializer is not reused
+  const safe = runSplit([
+    '    uint64 x0 = ((uint64)(uintptr_t)s1);',
+    '    uint64 x1 = ((uint64)(uintptr_t)s2);',
+    '    x0 = strcmp(x0, x1);',
+    '    return (int32_t)x0;',
+  ], 2, ['x0', 'x1']);
+  assert.ok(safe.res);
+  const sCodes = liveCodes(safe.recs);
+  assert.ok(sCodes.includes('x0_2 = strcmp(s1, s2);'), sCodes.join('\n'));
+  assert.ok(safe.res.noEntry.has('x0'));
+  assert.ok(safe.res.noEntry.has('x1'));
+
+  // Negative 1: >=2 deref uses MUST NOT forward (avoids multiplying casts on void*/volatile int*)
+  const multiDeref = runSplit([
+    '    uint64 x0 = ((uint64)(uintptr_t)arg);',
+    '    uint64 x8 = 0;',
+    '    *(uint32_t *)((uintptr_t)(x0) + 8) = 0;',
+    '    x8 = *(uint32_t *)(uintptr_t)x0;',
+    '    return (int32_t)x8;',
+  ], 2, ['x0', 'x8']);
+  assert.ok(multiDeref.res);
+  const mCodes = liveCodes(multiDeref.recs);
+  assert.ok(mCodes.includes('x8 = *(uint32_t *)(uintptr_t)x0;'), mCodes.join('\n'));
+
+  // Negative 2: raw byte arithmetic without (uintptr_t) MUST NOT forward (would scale by sizeof(*p))
+  const rawArith = runSplit([
+    '    uint64 x0 = ((uint64)(uintptr_t)arr);',
+    '    return x0 + 4;',
+  ], 1, ['x0']);
+  assert.ok(rawArith.res);
+  assert.ok(liveCodes(rawArith.recs).includes('return x0 + 4;'), liveCodes(rawArith.recs).join('\n'));
+});

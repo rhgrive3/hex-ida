@@ -1685,7 +1685,7 @@ function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
 
 function scanArm64EntryArgRegs(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
-  const wordCount = Math.min(32, Math.floor(bytes.length / 4));
+  const wordCount = Math.min(64, Math.floor(bytes.length / 4));
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let writtenInt = 0;
   let readInt = 0;
@@ -3234,7 +3234,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           const argCacheKey = callAddr.toString(16);
           let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
           if (scanned === undefined) {
-            const calleeBytes = readBinaryBytesAt(callAddr, 128, { readBytes, fileBytes, sections });
+            const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
             scanned = scanArm64EntryArgRegs(calleeBytes);
             setBoundedCacheEntry(argRegCache, argCacheKey, scanned, MAX_CACHED_ARGREGS_PER_BINARY);
           }
@@ -6449,3 +6449,48 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
     return noteFallback('program_scan', 'wasm_exception');
   }
 }
+
+// ============================================================================
+// HEX-SIG & Swift 5 Metadata WASM Bridge Re-exports
+// ============================================================================
+export {
+  HEX_SIG_ARCH_ARM64,
+  HEX_SIG_ARCH_X64,
+  HEX_SIG_FLAG_NONE,
+  HEX_SIG_FLAG_CROSS_TOOLCHAIN,
+  HEX_SIG_FLAG_STRIP_LANDING_PADS,
+  HEX_SIG_FLAG_SHORT_STUB_GUARD,
+  HEX_SIG_FLAG_HASH_PREFILTER,
+  HEX_SIG_MATCH_NONE,
+  HEX_SIG_MATCH_PROLOGUE,
+  HEX_SIG_MATCH_FULL,
+  HEX_SIG_MATCH_AMBIGUOUS,
+  HEX_STRUCT_PASS_NONE,
+  HEX_STRUCT_PASS_STRING,
+  HEX_STRUCT_PASS_SYSCALL,
+  HEX_STRUCT_PASS_SEQ20,
+  HEX_STRUCT_PASS_CALLGRAPH,
+  HEX_STRUCT_PASS_HSIG_VERIFY,
+  HEX_STRUCT_CAND_HAS_REC,
+  HEX_STRUCT_GROUP_NONE,
+  HEX_STRUCT_GROUP_PASS,
+  HEX_STRUCT_GROUP_AMBIGUOUS,
+  ensureHexSigWasmReady,
+  hexsigStripArm64LandingPads,
+  hexsigNormalizeArm64Ex,
+  hexsigMountPack,
+  hexsigMatchBatch,
+  hexsigExtractArm64StructFeaturesBatch,
+  hexsigScoreStructBatch,
+} from './bridge-hexsig.js';
+
+export {
+  SWIFT_THUNK_MODE_WITNESS,
+  SWIFT_THUNK_MODE_DEINIT,
+  SWIFT_THUNK_MODE_INIT,
+  SWIFT_ARCH_FLAG_ARM64_32,
+  SWIFT_ARCH_FLAG_ALLOW_UNVERIFIED_STUB,
+  ensureSwiftWasmReady,
+  swiftUnwrapArm64ThunkBatch,
+  swiftResolveVtableLabelsBatch,
+} from './bridge-swift.js';

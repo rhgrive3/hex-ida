@@ -337,7 +337,7 @@ function parseSupportedSwiftSuffix(suffix) {
 
 async function relativeString(read, fieldAddr, raw) { const target = rel(fieldAddr, raw); return target == null ? null : cstring(read, target); }
 
-export async function parseSwiftNominalDescriptor(read, address) {
+export async function parseSwiftNominalDescriptor(read, address, options = {}) {
   const addr = BigInt(address);
   const prefix = await exact(read, addr, 20); if (!prefix) return null;
   const flags = u32(prefix, 0), kind = contextKind(flags); if (!['class','struct','enum'].includes(kind)) return null;
@@ -345,7 +345,8 @@ export async function parseSwiftNominalDescriptor(read, address) {
   // must not borrow today's descriptor layout or publish authoritative types.
   if (((flags >>> 8) & 0xff) !== 0) return null;
   const name = await relativeString(read, addr + 8n, i32(prefix, 8)); if (!name) return null;
-  const out = { runtime:'swift', kind, address:addr, flags, name, parent:rel(addr+4n,i32(prefix,4)), metadataAccessor:rel(addr+12n,i32(prefix,12)), fieldDescriptor:rel(addr+16n,i32(prefix,16)), generic:!!(flags&0x80), unique:!!(flags&0x40), fields:[], methods:[], vtable:[], warnings:[] };
+  const parent = await resolveRelativeIndirectablePointer(read, addr + 4n, i32(prefix, 4), options);
+  const out = { runtime:'swift', kind, address:addr, flags, name, moduleName:null, qualifiedName:name, parent, metadataAccessor:rel(addr+12n,i32(prefix,12)), fieldDescriptor:rel(addr+16n,i32(prefix,16)), generic:!!(flags&0x80), unique:!!(flags&0x40), fields:[], methods:[], vtable:[], overrides:[], completionFunction:null, singletonMetadataInitialization:null, foreignMetadataInitialization:null, destroy:null, ivarDestroyer:null, warnings:[] };
   if (kind === 'class') {
     const tail = await exact(read, addr + 20n, 24); if (!tail) return null;
     out.superclassType = rel(addr + 20n, i32(tail, 0)); out.metadataNegativeSizeInWords = u32(tail,4); out.metadataPositiveSizeInWords=u32(tail,8); out.numImmediateMembers=u32(tail,12); out.numFields=u32(tail,16); out.fieldOffsetVectorOffset=u32(tail,20);
@@ -450,7 +451,7 @@ export async function parseSwiftFieldDescriptor(read, address, budget = 4096, op
   return (await parseSwiftFieldDescriptorScan(read, address, budget, options)).fields;
 }
 
-export async function parseSwiftProtocolDescriptor(read,address){const addr=BigInt(address),b=await exact(read,addr,24);if(!b)return null;const flags=u32(b,0);if(contextKind(flags)!=='protocol')return null;const name=await relativeString(read,addr+8n,i32(b,8));if(!name)return null;return{runtime:'swift',kind:'protocol',address:addr,flags,name,parent:rel(addr+4n,i32(b,4)),numRequirementsInSignature:u32(b,12),numRequirements:u32(b,16),associatedTypeNames:rel(addr+20n,i32(b,20)),requirements:[]};}
+export async function parseSwiftProtocolDescriptor(read,address,options={}){const addr=BigInt(address),b=await exact(read,addr,24);if(!b)return null;const flags=u32(b,0);if(contextKind(flags)!=='protocol')return null;const name=await relativeString(read,addr+8n,i32(b,8));if(!name)return null;const parent=await resolveRelativeIndirectablePointer(read,addr+4n,i32(b,4),options);return{runtime:'swift',kind:'protocol',address:addr,flags,name,moduleName:null,qualifiedName:name,parent,numRequirementsInSignature:u32(b,12),numRequirements:u32(b,16),associatedTypeNames:rel(addr+20n,i32(b,20)),requirements:[]};}
 
 const SWIFT_GENERIC_REQUIREMENT_BYTES=12;
 const SWIFT_PROTOCOL_REQUIREMENT_BYTES=8;
@@ -501,30 +502,220 @@ export async function parseSwiftConformanceDescriptor(read,address,options={}){
   else if(typeReferenceKind===1) typeRef=await resolveAbsolutePointer(read,rawTypeRef,options);
   else if(typeReferenceKind===2) objcClassName=await cstring(read,rawTypeRef);
   else if(typeReferenceKind===3) objcClassReference=rawTypeRef;
-  return{runtime:'swift',kind:'conformance',address:addr,protocol,typeRef,rawTypeRef,objcClassName,objcClassReference,witnessTable,witnessTableKind,witnessTableAccessor:witnessTableKind===3?null:witnessTableBase,flags,typeReferenceKind,conditionalRequirements:(flags>>>8)&0xff,resilientWitnesses:!!(flags&(1<<16)),genericWitnessTable:!!(flags&(1<<17))};
+  const isRetroactive=!!(flags&(1<<6)), conditionalRequirements=(flags>>>8)&0xff, resilientWitnesses=!!(flags&(1<<16)), genericWitnessTable=!!(flags&(1<<17));
+  const resilientWitnessEntries=[];
+  let genericWitnessInstantiator=null;
+  if(resilientWitnesses||genericWitnessTable){
+    let cursor=addr+16n;
+    if(isRetroactive) cursor+=4n;
+    if(conditionalRequirements>0) cursor+=BigInt(conditionalRequirements*12);
+    if(resilientWitnesses){
+      const rh=await exact(read,cursor,4);
+      if(rh){
+        const numWitnesses=u32(rh,0);
+        const body=cursor+4n;
+        if(numWitnesses>0&&numWitnesses<=4096){
+          for(let i=0;i<numWitnesses;i++){
+            const at=body+BigInt(i*8), wb=await exact(read,at,8);
+            if(!wb) break;
+            const requirement=await resolveRelativeIndirectablePointer(read,at,i32(wb,0),options);
+            const impl=rel(at+4n,i32(wb,4));
+            resilientWitnessEntries.push({index:i,address:at,requirement,impl});
+          }
+          cursor=body+BigInt(numWitnesses*8);
+        } else {
+          cursor=body;
+        }
+      }
+    }
+    if(genericWitnessTable){
+      const gb=await exact(read,cursor,12);
+      if(gb) genericWitnessInstantiator=rel(cursor+4n,i32(gb,4));
+    }
+  }
+  return{runtime:'swift',kind:'conformance',address:addr,protocol,typeRef,rawTypeRef,objcClassName,objcClassReference,witnessTable,witnessTableKind,witnessTableAccessor:witnessTableKind===3?null:witnessTableBase,flags,typeReferenceKind,conditionalRequirements,resilientWitnesses,resilientWitnessEntries,genericWitnessTable,genericWitnessInstantiator};
 }
 
 const SWIFT_CLASS_HAS_VTABLE = 1 << 15;
+const SWIFT_CLASS_HAS_OVERRIDE_TABLE = 1 << 14;
 const SWIFT_CLASS_RESILIENT_SUPERCLASS = 1 << 13;
-async function discoverSwiftClassVTables(read,types,budget){
+const SWIFT_MAX_PARENT_DEPTH = 16;
+
+function isOutsideExecRanges(addr, options) {
+  if (addr == null || !options) return false;
+  if (typeof options.isExecutable === 'function') return !options.isExecutable(addr);
+  const ranges = options.execRanges;
+  if (!Array.isArray(ranges) || !ranges.length) return false;
+  for (const r of ranges) {
+    if (!r) continue;
+    if (r.exec === false) continue;
+    const start = r.start != null ? BigInt(r.start) : (r.vmAddr != null ? BigInt(r.vmAddr) : null);
+    if (start == null) continue;
+    const end = r.end != null ? BigInt(r.end) : (r.size != null ? start + BigInt(r.size) : null);
+    if (end == null) continue;
+    if (addr >= start && addr < end) return false;
+  }
+  return true;
+}
+
+async function resolveAsyncFunctionPointer(read, addr, options) {
+  if (addr == null || !isOutsideExecRanges(addr, options)) return { impl: addr, asyncFunctionPointer: null };
+  const afp = await exact(read, addr, 4);
+  if (!afp) return { impl: addr, asyncFunctionPointer: null };
+  const target = rel(addr, i32(afp, 0));
+  if (target == null || isOutsideExecRanges(target, options)) return { impl: addr, asyncFunctionPointer: null };
+  return { impl: target, asyncFunctionPointer: addr };
+}
+
+async function resolveSwiftParentChain(read, startParent, options = {}, cache = null) {
+  let cur = startParent, moduleName = null;
+  const enclosing = [], visited = new Set();
+  for (let depth = 0; cur != null && depth < SWIFT_MAX_PARENT_DEPTH; depth++) {
+    const key = cur.toString();
+    if (visited.has(key)) break;
+    visited.add(key);
+    let node = cache?.get(key);
+    if (node === undefined) {
+      const b = await exact(read, cur, 12);
+      if (!b) {
+        node = null;
+      } else {
+        const flags = u32(b, 0), kind = contextKind(flags);
+        const name = (kind === 'module' || kind === 'class' || kind === 'struct' || kind === 'enum' || kind === 'protocol')
+          ? await relativeString(read, cur + 8n, i32(b, 8))
+          : null;
+        const parent = await resolveRelativeIndirectablePointer(read, cur + 4n, i32(b, 4), options);
+        node = { kind, name, parent };
+      }
+      if (cache) cache.set(key, node);
+    }
+    if (!node) break;
+    if (node.kind === 'module') {
+      if (node.name) moduleName = node.name;
+      break;
+    }
+    if ((node.kind === 'class' || node.kind === 'struct' || node.kind === 'enum' || node.kind === 'protocol') && node.name) {
+      enclosing.unshift(node.name);
+    }
+    cur = node.parent;
+  }
+  return { moduleName, enclosing };
+}
+
+async function discoverSwiftClassVTables(read,types,budget,options={},nested=null){
   const seeds=[],warnings=[];let complete=true;
+  const ptrBytes=swiftPointerBytesFor(options);
   for(const type of types||[]){
-    if(type?.kind!=='class')continue;
+    if(!type||!['class','struct','enum'].includes(type.kind))continue;
+    const isClass=type.kind==='class';
     const specific=(Number(type.flags)>>>16)&0xffff;
-    if(!(specific&SWIFT_CLASS_HAS_VTABLE))continue;
-    const metadataInit=specific&0x3,resilient=!!(specific&SWIFT_CLASS_RESILIENT_SUPERCLASS);
-    if((type.generic&&type.genericContext?.complete!==true)||resilient||metadataInit!==0){complete=false;warnings.push(`Swift class ${type.name||type.address}: vtable layout is not proof-safe for automatic projection.`);continue;}
-    const headerAddress=type.generic?type.genericContext.endAddress:BigInt(type.address)+44n,h=await exact(read,headerAddress,8);
-    if(!h){complete=false;warnings.push(`Swift class ${type.name||type.address}: vtable header is unreadable.`);continue;}
-    const vtableOffset=u32(h,0),count=u32(h,4);
-    if(count>4096||count>budget){complete=false;warnings.push(`Swift class ${type.name||type.address}: vtable count exceeds analysis budget.`);continue;}
-    if(!count){type.vtable=[];type.methods=[];continue;}
-    seeds.push({address:headerAddress+8n,count,vtableOffset,typeAddress:type.address,typeName:type.name,source:'class-descriptor'});
+    const metadataInit=specific&0x3;
+    const resilient=isClass&&!!(specific&SWIFT_CLASS_RESILIENT_SUPERCLASS);
+    const hasVTable=isClass&&!!(specific&SWIFT_CLASS_HAS_VTABLE);
+    const hasOverrideTable=isClass&&!!(specific&SWIFT_CLASS_HAS_OVERRIDE_TABLE);
+    if(!hasVTable&&!hasOverrideTable&&metadataInit===0)continue;
+    if(type.generic&&type.genericContext?.complete!==true){
+      if(hasVTable||hasOverrideTable){complete=false;warnings.push(`Swift ${type.kind} ${type.name||type.address}: vtable layout is not proof-safe for automatic projection.`);}
+      continue;
+    }
+    let cursor=type.generic?type.genericContext.endAddress:BigInt(type.address)+(isClass?44n:28n);
+    if(resilient){
+      const rs=await exact(read,cursor,4);
+      if(rs) type.resilientSuperclass=rel(cursor,i32(rs,0));
+      cursor+=4n;
+    }
+    if(metadataInit===1){
+      const sm=await exact(read,cursor,12);
+      if(!sm){
+        if(hasVTable||hasOverrideTable){complete=false;warnings.push(`Swift ${type.kind} ${type.name||type.address}: singleton metadata initialization header is unreadable.`);}
+        continue;
+      }
+      const cache=rel(cursor,i32(sm,0));
+      const incompleteMetadata=rel(cursor+4n,i32(sm,4));
+      const completionFunction=rel(cursor+8n,i32(sm,8));
+      type.singletonMetadataInitialization={cache,incompleteMetadata,completionFunction};
+      type.completionFunction=completionFunction;
+      cursor+=12n;
+      if(isClass&&!resilient&&incompleteMetadata!=null&&ptrBytes!=null){
+        const ptrSize=BigInt(ptrBytes);
+        const destroyAddr=incompleteMetadata-2n*ptrSize;
+        const ivarDestroyerOffset=ptrBytes===8?72n:48n;
+        if(destroyAddr>=0n) type.destroy=await resolveAbsolutePointer(read,destroyAddr,options);
+        type.ivarDestroyer=await resolveAbsolutePointer(read,incompleteMetadata+ivarDestroyerOffset,options);
+      }
+    } else if(metadataInit===2){
+      const fm=await exact(read,cursor,4);
+      if(!fm){
+        if(hasVTable||hasOverrideTable){complete=false;warnings.push(`Swift ${type.kind} ${type.name||type.address}: foreign metadata initialization header is unreadable.`);}
+        continue;
+      }
+      const completionFunction=rel(cursor,i32(fm,0));
+      type.foreignMetadataInitialization={completionFunction};
+      type.completionFunction=completionFunction;
+      cursor+=4n;
+    } else if(metadataInit===3){
+      if(hasVTable||hasOverrideTable){complete=false;warnings.push(`Swift ${type.kind} ${type.name||type.address}: unknown metadata initialization kind.`);}
+      continue;
+    }
+    if(!isClass)continue;
+    if(hasVTable){
+      const h=await exact(read,cursor,8);
+      if(!h){complete=false;warnings.push(`Swift class ${type.name||type.address}: vtable header is unreadable.`);continue;}
+      const vtableOffset=u32(h,0),count=u32(h,4);
+      if(count>4096||count>budget){complete=false;warnings.push(`Swift class ${type.name||type.address}: vtable count exceeds analysis budget.`);continue;}
+      const bodyAddress=cursor+8n;
+      type.vtableAddress=bodyAddress;
+      if(!count){type.vtable=[];type.methods=[];}
+      else seeds.push({address:bodyAddress,count,vtableOffset,typeAddress:type.address,typeName:type.name,source:'class-descriptor'});
+      cursor=bodyAddress+BigInt(count)*8n;
+    }
+    if(hasOverrideTable){
+      const oh=await exact(read,cursor,4);
+      if(!oh){complete=false;warnings.push(`Swift class ${type.name||type.address}: override table header is unreadable.`);continue;}
+      const ovCount=u32(oh,0);
+      if(ovCount>4096||ovCount>budget){complete=false;warnings.push(`Swift class ${type.name||type.address}: override table count exceeds analysis budget.`);continue;}
+      if(ovCount>0){
+        if(nested&&!chargeNestedRows(nested,ovCount)){
+          complete=false;warnings.push(`Swift class ${type.name||type.address}: override table exceeds nested record budget.`);continue;
+        }
+        const ovBody=cursor+4n;
+        const overrides=[];
+        for(let i=0;i<ovCount;i++){
+          const entryAddr=ovBody+BigInt(i*12);
+          const ob=await exact(read,entryAddr,12);
+          if(!ob){complete=false;warnings.push(`Swift class ${type.name||type.address}: override table entry is unreadable.`);break;}
+          const baseClassAddress=await resolveRelativeIndirectablePointer(read,entryAddr,i32(ob,0),options);
+          const baseMethodAddress=await resolveRelativeIndirectablePointer(read,entryAddr+4n,i32(ob,4),options);
+          const impl=rel(entryAddr+8n,i32(ob,8));
+          overrides.push({index:i,address:entryAddr,baseClassAddress,baseClassName:null,baseMethodAddress,baseMethodSlot:null,baseMethodFlags:null,impl,async:false});
+        }
+        type.overrides=overrides;
+      }
+      cursor+=4n+BigInt(ovCount)*12n;
+    }
   }
   return{seeds,complete,warnings};
 }
 
-export async function parseSwiftVTable(read,address,count,budget=4096,nested=null){const n=Math.min(normalizeBudget(count,0,100000),normalizeBudget(budget,4096,100000));if(nested && !chargeNestedRows(nested,n))return [];const out=[];let at=BigInt(address);for(let i=0;i<n;i++,at+=8n){const b=await exact(read,at,8);if(!b)break;const flags=u32(b,0),impl=rel(at+4n,i32(b,4));out.push({index:i,flags,impl,kind:flags&0x0f,instance:!!(flags&0x10),dynamic:!!(flags&0x20),async:!!(flags&0x40)});}return out;}
+export async function parseSwiftVTable(read,address,count,budget=4096,nested=null,options=null){
+  const n=Math.min(normalizeBudget(count,0,100000),normalizeBudget(budget,4096,100000));
+  if(nested && !chargeNestedRows(nested,n))return [];
+  const out=[];let at=BigInt(address);
+  for(let i=0;i<n;i++,at+=8n){
+    const b=await exact(read,at,8);if(!b)break;
+    const flags=u32(b,0),isAsync=!!(flags&0x40);
+    let impl=rel(at+4n,i32(b,4)),asyncFunctionPointer=null;
+    if(isAsync&&impl!=null&&options){
+      const resolved=await resolveAsyncFunctionPointer(read,impl,options);
+      impl=resolved.impl;
+      asyncFunctionPointer=resolved.asyncFunctionPointer;
+    }
+    const row={index:i,address:at,flags,impl,kind:flags&0x0f,instance:!!(flags&0x10),dynamic:!!(flags&0x20),async:isAsync};
+    if(asyncFunctionPointer!=null) row.asyncFunctionPointer=asyncFunctionPointer;
+    out.push(row);
+  }
+  return out;
+}
 
 export async function parseSwiftWitnessTable(read,address,count,budget=4096,options={}){
   if (budget && typeof budget === 'object') { options=budget; budget=4096; }
@@ -588,7 +779,7 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
   // shared FieldDescriptor is scanned once and reused across aliasing owners;
   // the model's completeness fails closed when the aggregate is exhausted.
   const parseNested = createSwiftNestedState(budget);
-  const typeScan=await relativePointerSection(get,typeSec,budget,(r,a)=>parseSwiftNominalDescriptor(r,a,opts),{signal}), protoScan=await relativePointerSection(get,protoSec,budget,parseSwiftProtocolDescriptor,{signal}), confScan=await relativePointerSection(get,confSec,budget,(r,a)=>parseSwiftConformanceDescriptor(r,a,opts),{signal});
+  const typeScan=await relativePointerSection(get,typeSec,budget,(r,a)=>parseSwiftNominalDescriptor(r,a,opts),{signal}), protoScan=await relativePointerSection(get,protoSec,budget,(r,a)=>parseSwiftProtocolDescriptor(r,a,opts),{signal}), confScan=await relativePointerSection(get,confSec,budget,(r,a)=>parseSwiftConformanceDescriptor(r,a,opts),{signal});
   if(signal?.aborted)return null;
   const types=typeScan.items,protocols=protoScan.items,conformances=confScan.items;
   const warnings=[];
@@ -597,6 +788,16 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
   // and per auto-vtable owner. Duplicate canonical addresses that carry distinct
   // parsed descriptors are ambiguous and fail closed rather than promoting a
   // silent last-write-wins identity.
+  const parentCache=new Map();
+  for(const item of [...types,...protocols]){
+    if(signal?.aborted)return null;
+    if(item?.parent!=null){
+      const chain=await resolveSwiftParentChain(get,item.parent,opts,parentCache);
+      item.moduleName=chain.moduleName;
+      const parts=[chain.moduleName,...chain.enclosing,item.name].filter(Boolean);
+      if(parts.length>0) item.qualifiedName=parts.join('.');
+    }
+  }
   const typesByAddress=new Map(), protocolsByAddress=new Map();
   const ambiguousTypeAddrs=new Set(), ambiguousProtoAddrs=new Set();
   indexByCanonicalAddress(types,typesByAddress,ambiguousTypeAddrs);
@@ -638,16 +839,49 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
     }
   }catch(error){if(isCancellationError(error))throw error;t.fields=[];warnings.push(`Swift type ${t.name||t.address}: field metadata could not be parsed.`);typeScan.completeness.complete=false;typeScan.completeness.invalidEntries++;}}
   if(signal?.aborted)return null;
-  const autoVtables=await discoverSwiftClassVTables(get,types,budget);warnings.push(...autoVtables.warnings);
+  const autoVtables=await discoverSwiftClassVTables(get,types,budget,opts,parseNested);warnings.push(...autoVtables.warnings);
   const vtableSeedMap=new Map();for(const v of autoVtables.seeds)vtableSeedMap.set(`${String(v.typeAddress)}:${String(v.address)}`,v);for(const v of opts.vtables||[])vtableSeedMap.set(`${String(v.typeAddress)}:${String(v.address)}`,v);
   const vtables=[];let vtablesComplete=autoVtables.complete;for(const v of vtableSeedMap.values()){
     if(signal?.aborted)return null;
-    const methods=await parseSwiftVTable(get,v.address,v.count,budget,parseNested),expected=Math.min(normalizeBudget(v.count,0,100000),budget),x={...v,methods};if(methods.length!==expected||Number(v.count)>budget)vtablesComplete=false;vtables.push(x);joinWork++;const owner=joinWork>joinBudget?null:resolveCanonicalAddress(typesByAddress,ambiguousTypeAddrs,v.typeAddress);if(owner){owner.vtable=methods;owner.methods=methods;}else if(joinWork>joinBudget){vtablesComplete=false;warnings.push(`Swift vtable ${v.address}: type identity-resolution join budget exhausted, so auto-vtable projection is not proof-safe.`);}else if(v.typeAddress!=null&&ambiguousTypeAddrs.has(String(v.typeAddress))){vtablesComplete=false;warnings.push(`Swift vtable ${v.address}: type address ${v.typeAddress} is ambiguous across duplicate descriptors, so owner association is not proof-safe.`);}
+    const methods=await parseSwiftVTable(get,v.address,v.count,budget,parseNested,opts),expected=Math.min(normalizeBudget(v.count,0,100000),budget),x={...v,methods};if(methods.length!==expected||Number(v.count)>budget)vtablesComplete=false;vtables.push(x);joinWork++;const owner=joinWork>joinBudget?null:resolveCanonicalAddress(typesByAddress,ambiguousTypeAddrs,v.typeAddress);if(owner){owner.vtable=methods;owner.methods=methods;}else if(joinWork>joinBudget){vtablesComplete=false;warnings.push(`Swift vtable ${v.address}: type identity-resolution join budget exhausted, so auto-vtable projection is not proof-safe.`);}else if(v.typeAddress!=null&&ambiguousTypeAddrs.has(String(v.typeAddress))){vtablesComplete=false;warnings.push(`Swift vtable ${v.address}: type address ${v.typeAddress} is ambiguous across duplicate descriptors, so owner association is not proof-safe.`);}
+  }
+  for(const t of types){
+    if(!t?.overrides?.length)continue;
+    for(const ov of t.overrides){
+      const baseClass=resolveCanonicalAddress(typesByAddress,ambiguousTypeAddrs,ov.baseClassAddress);
+      if(baseClass){
+        ov.baseClassName=preferredTypeName(baseClass)||baseClass.name||null;
+        if(ov.baseMethodAddress!=null){
+          const matched=(baseClass.vtable||[]).find((m)=>m.address===ov.baseMethodAddress);
+          if(matched){
+            ov.baseMethodSlot=matched.index;
+            ov.baseMethodFlags=matched.flags;
+            ov.async=!!matched.async;
+          } else if(baseClass.vtableAddress!=null&&ov.baseMethodAddress>=baseClass.vtableAddress&&ov.baseMethodAddress<baseClass.vtableAddress+BigInt((baseClass.vtable||[]).length)*8n&&((ov.baseMethodAddress-baseClass.vtableAddress)%8n)===0n){
+            ov.baseMethodSlot=Number((ov.baseMethodAddress-baseClass.vtableAddress)/8n);
+          }
+        }
+      }
+      if(ov.async&&ov.impl!=null){
+        const resolved=await resolveAsyncFunctionPointer(get,ov.impl,opts);
+        ov.impl=resolved.impl;
+        if(resolved.asyncFunctionPointer!=null) ov.asyncFunctionPointer=resolved.asyncFunctionPointer;
+      }
+    }
   }
   const witnessTables=[];let witnessTablesComplete=true;
   const witnessSeeds=[...(opts.witnessTables||[])],seedAddresses=new Set(witnessSeeds.map((w)=>String(w.address)));
   for(const c of conformances){
     if(signal?.aborted)return null;
+    if(c.resilientWitnessEntries?.length){
+      const proto=resolveCanonicalAddress(protocolsByAddress,ambiguousProtoAddrs,c.protocol);
+      if(proto?.requirements?.length){
+        for(const rw of c.resilientWitnessEntries){
+          const req=proto.requirements.find((r)=>r.address===rw.requirement);
+          if(req){rw.requirementSlot=req.index;rw.requirementKind=req.kind;}
+        }
+      }
+    }
     if((c.witnessTableKind??0)!==0){witnessTablesComplete=false;warnings.push(`Swift conformance ${c.address}: witness table representation is not a concrete table, so automatic projection is not proof-safe.`);continue;}
     if(c.witnessTable==null||seedAddresses.has(c.witnessTable.toString()))continue;
     joinWork+=2;if(joinWork>joinBudget){witnessTablesComplete=false;warnings.push(`Swift conformance ${c.address}: type/protocol identity-resolution join budget exhausted, so automatic projection is not proof-safe.`);continue;}
@@ -662,7 +896,7 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
   }
   for(const w of witnessSeeds){
     if(signal?.aborted)return null;
-    const entries=await parseSwiftWitnessTable(get,w.entriesAddress??w.address,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
+    const wtEntriesAddr=w.entriesAddress??((w.includesDescriptorHeader===true&&pointerBytes!=null)?BigInt(w.address)+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes):w.address);const entries=await parseSwiftWitnessTable(get,wtEntriesAddr,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
   }
   const completeness={types:typeScan.completeness,protocols:protoScan.completeness,conformances:confScan.completeness,vtables:{complete:vtablesComplete},witnessTables:{complete:witnessTablesComplete},genericContexts:{complete:genericContextsComplete},captures:captures.completeness};
   completeness.complete=Object.values(completeness).every((x)=>x?.complete===true);

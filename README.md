@@ -16,13 +16,14 @@
   - **マネージド / VM フロントエンド**: WebAssembly (`wasm`)、Android Dalvik (`dex`)、.NET (`cil`)、Java (`jvm`)
   - 詳細な成熟度と制約は [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md)（`js/platform/capability-maturity.js` の機械可読プロファイルから投影）を参照してください。
 - **統合 C++20/WASM エンジン (`wasm/hex_engine.wasm`)**
-  - Emscripten 不使用の Freestanding C++20 エンジン（64 ユニット [本体 61 + デマングラ 3]・221 エクスポート・0 外部インポート・`bulk-memory` 対応・`1,247,993 B` / gzip 約 `380 KB`・初期リニアメモリ `9.0625 MiB` / `145` ページ）。
+  - Emscripten 不使用の Freestanding C++20 エンジン（66 ユニット [本体 63 + デマングラ 3]・232 エクスポート [1 memory + 231 functions]・0 外部インポート・`bulk-memory` 対応・`1,347,082 B` [`1.28 MiB`] / gzip `407,480 B` [約 `398 KiB`]・初期リニアメモリ `9.375 MiB` / `150` ページ）。
   - Identity ハッシュ、CFG / ループ解析、バイナリ画像ストア、文字列・バイト検索、SHA-256（>1 MiB ストリーミング対応）、ARM64 / x86_64 / RISC-V64 デコード、Resident IR・SSA・最適化・ARM64 SSA-IR C コード生成（reexec 656/656 検証済）、暗号・エントロピー解析、Callgraph / 行動分類、難読化解除（CFF Unflatten / MBA Simplifier）までを単一 WASM で高速実行。
-  - `HEX_ENGINE=js` または `globalThis.HEX_ENGINE = 'js'` による即時 JS フォールバックに対応（[`ROLLBACK.md`](ROLLBACK.md)）。
+  - 重いバイナリ走査・デコード・解析・デコンパイルは `wasm/hex_engine.wasm` を唯一のプライマリ実行エンジン（WASM-first）として実行し、JS フォールバックや 0-diff パリティは不要です。
+  - **2026-12-01 ベンチマーク到達点**（[`reports/ida-supremacy-nondecompile/round-6.md`](reports/ida-supremacy-nondecompile/round-6.md)）: stripped iOS ObjC (`arm64`/`arm64e`) メソッド名 `99.5%` (`420/422`, wrg `0`)、stripped static glibc 関数境界 `0.995 / 1.000`、callgraph `0.997–1.000 / 1.000`、大規模バイナリ（`libarrow` 57MB `30.0–33.7s` / `libllvmlite` 132MB `45.6–53.8s` / `swift-frontend` 170MB `36.3–48.3s`、いずれも `≤ 2.62 GB` RSS・crash/timeout `0`）、`10 MB` `.so` (`zstd`) `1.9–2.2s` セットアップを達成。
 - **iOS / Apple 高度なメタデータ・型ライブラリ・シグネチャ認識**
   - **ARM64e PAC & Objective-C / Swift 5**: PAC 命令・`LDUR`/`STUR` 認識、`objc_msgSend$` スタブ解決、ObjC / Swift ARC 畳み込みパス（`js/decompiler/apple-arc-swift-pass.js`）、`__objc_classlist`・Swift 5 メタデータスキャン、stripped ObjC メソッド・非仮想 C++ ctor/dtor・文字列参照復元。
   - **4-ABI ネイティブ WASM デマングラ**: LLVM Itanium C++ / Rust、Apple Swift 5、LLVM Microsoft MSVC デマングラを `wasm/hex_engine.wasm` に統合。
-  - **TIL (Type Information Library) & HEX-SIG**: Ghidra GDT（macOS / Win32 13,176 定義等）および iOS フレームワーク TIL、Rizin sigdb / iOS Mach-O HEX-SIG による高速なライブラリ関数・型・セレクタ解決。
+  - **TIL (Type Information Library) & HEX-SIG**: Ghidra GDT（macOS / Win32 13,176 定義等）および iOS フレームワーク TIL、`HSIG1` パック（`js/analysis/signature/packs/manifest.json`: `glibc-arm64` 2,104 件 + `glibc-arm64-part2` 284 件 = 計 2,388 シグネチャ、および `glibc-arm64-struct.json.gz`）と Rizin sigdb / iOS Mach-O HEX-SIG による高速なライブラリ関数・型・セレクタ解決。
   - **Unity (IL2CPP) / Go / Rust / Stripped C++ RTTI & Virtual Tree**: `global-metadata.dat` 復元、stripped C++ RTTI リゾルバ・vtable 抽出・Virtual Class Tree（`__FILE__` モジュール分類 & `Roles/Security` 分類）、Go / Rust メタデータプロバイダ。
 - **洗練されたデコンパイラ & 対話型 UX**
   - **Clean View & IDA-Style View**: `js/decompiler/clean-view.js`（callee-saved 退避/復元畳み込み、連続重複 `semantic-v2` `__asm` 集約、不要スタックスピル除去）と `js/decompiler/ida-style.js`（ポインタ型復元・定数除算復元・call arity・switch 化・NZCV フラグ比較化・one-function view・32-bit ローカル変数）、`js/decompiler/line-notes.js`（日英の行単位自然言語注釈）、`js/decompiler/string-literals.js`（rodata からの実文字列リテラル復元）を統合。
@@ -124,7 +125,7 @@ npm run resilience:test         # IndexedDB 永続化・マルチタブ同期・
 npm run wiring:test             # プロダクション UI・RTTI・DWARF・横断配線テスト
 npm run ai:test                 # AI 統合・境界・Dev Agent テスト
 npm run userscript:test         # Userscript ビルド＆プロトコルテスト
-npm run performance:test        # C++/WASM 差分・パリティ・パフォーマンスゲート
+npm run performance:test        # パフォーマンス・WASM ゲート
 npm run benchmark:reexec:test   # WASM デコンパイラ再実行ハーネス & 実コーパス Gate E テスト
 npm run auth:test               # 認証・Userscript 公開検証
 
@@ -145,7 +146,6 @@ npm run hubs:build              # TIL ハブおよび Rizin HEX-SIG DB のビル
 - [`docs/HEX_MASTER_ARCHITECTURE.md`](docs/HEX_MASTER_ARCHITECTURE.md) — マスターアーキテクチャ仕様と不変条件
 - [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) — アーキテクチャ / フォーマット / マネージド言語の能力サポートマトリクス
 - [`ABI.md`](ABI.md) — 統合 C++20/WASM エンジン C ABI 仕様
-- [`ROLLBACK.md`](ROLLBACK.md) — WASM エンジン即時ロールバック手順
 - [`docs/ENGINEERING_PROCESS_GUARDRAILS.md`](docs/ENGINEERING_PROCESS_GUARDRAILS.md) — 開発プロセスガードレール
 
 ## ライセンス

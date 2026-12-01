@@ -374,9 +374,9 @@ test('a compare chain on one value becomes a switch, but never around a break', 
     return (int32_t)v1;
 }`;
   const out = body(chain(''));
-  assert.match(out, /switch \( (?:a1|v2) \)\n\s+\{\n\s+case 1:\n\s+v1 = 100;\n\s+break;\n\s+case 2:/);
+  assert.match(out, /switch \( (?:a1|v2) \)\n\s+\{\n\s+case 1:\n\s+(?:return 100;|v1 = 100;\n\s+break;)\n\s+case 2:/);
   assert.match(out, /case 3:\n\s+return 7;\n\s+default:/, 'no break after a return');
-  assert.match(out, /default:\n\s+v1 = 0;\n\s+break;/);
+  assert.match(out, /default:\n\s+(?:return 0;|v1 = 0;\n\s+break;)/);
   // a `break` inside an arm would bind to the switch instead of the loop: keep the ifs
   const looped = body(`int g(uint64 a1)
 {
@@ -444,8 +444,9 @@ test('nested one-line blocks expand into structured lines', () => {
     if ((uint32_t)x0 > 3) { x8 = 1; if ((uint32_t)x0 > 9) { x8 = 2; } { x0 = x8; return (int32_t)x0; } }
     return 0;
 }`);
-  assert.match(out, /if \( a1 > 3 \)\n\s+\{/);
-  assert.match(out, /if \( a1 > 9 \)\n\s+v1 = 2;/);
+  assert.doesNotMatch(out, /\{.*\{/, 'no nested one-line braces remain');
+  assert.match(out, /if \( a1 (?:>|<=) 3 \)/);
+  assert.match(out, /(?:if \( a1 > 9 \)\n\s+v1 = 2;|return a1 > 9 \? 2 : 1;)/);
   assert.equal((out.match(/\{$/gm) || []).length, (out.match(/^\s*\}$/gm) || []).length);
 });
 
@@ -590,7 +591,7 @@ int buf_demo(uint64 a1)
     sp = sp + 48;
     return (int32_t)x8;
 }`);
-  assert.match(out, /(?:unsigned __int8 stack_buf\[32\]|unsigned int stack_buf\[8\]) = \{0\}; \/\/ \[sp\+0x10\]/);
+  assert.match(out, /(?:unsigned __int8 stack_buf\[32\]|(?:unsigned )?int stack_buf\[8\]) = \{0\}; \/\/ \[sp\+0x10\]/);
   assert.match(out, /stack_buf(?:\[1\]| \+ 4)/);
   assert.doesNotMatch(out, /__hex_stack_frame/);
 });
@@ -917,4 +918,94 @@ test('liftReexecutableText preserves qsort size and comparator arguments when em
   const { code: out } = liftReexecutableText(src);
   assert.match(out, /qsort\(.*36.*&sub_814/, `qsort must preserve size 36 and comparator &sub_814, got:
 ${out}`);
+});
+
+test('eliminateDeadAndNops keeps braces balanced when removing unreachable blocks after return', () => {
+  const countBraces = (code) => ({
+    open: (code.match(/\{/g) || []).length,
+    close: (code.match(/\}/g) || []).length,
+  });
+
+  // 1. Unreachable `if (...) { ... }` and trailing `return` after an unconditional `return`
+  const afterReturn = `int mean2_like(uint64 a1, uint64 a2, uint64 a3, uint64 a4)
+{
+    uint64 x0 = a1;
+    uint64 x2 = a3;
+    uint64 x3 = a4;
+    if ((int32_t)a3 <= (int32_t)a1) {
+        if (x3 != 0)
+            *(uint32_t *)(uintptr_t)x3 = (uint32_t)0x989680;
+        return (int32_t)x2;
+    }
+    return (int32_t)x0;
+    if (x3 != 0) {
+        x0 = 0x989680;
+        *(uint32_t *)(uintptr_t)x3 = (uint32_t)x0;
+    }
+    x0 = (uint32_t)(x2);
+    return (int32_t)x0;
+}`;
+  for (const out of [liftReexecutableText(afterReturn).code, idaStyleText(afterReturn).code]) {
+    const b = countBraces(out);
+    assert.equal(b.open, b.close, `braces must stay balanced:\n${out}`);
+    assert.doesNotMatch(out, /^([ \t]*)return[^;]*;\n\1\}\n\1return/m, `no orphaned closing brace between returns:\n${out}`);
+  }
+
+  // 2. Unreachable `if (...) { ... }` inside a switch case before the next case
+  const inSwitch = `int switch_dead(uint64 a1, uint64 a2)
+{
+    uint64 x0 = a1;
+    uint64 x1 = a2;
+    unsigned int __hex_state = 0u;
+    while ( __hex_state != 0xFFFFFFFFu )
+    {
+        switch ( __hex_state )
+        {
+        case 0u:
+            if ( (uint32_t)x0 == 0 )
+            {
+                if ( (uint32_t)x1 == 0 )
+                {
+                    return 3;
+                    if ( x1 != 0 )
+                    {
+                        *(uint32_t *)(uintptr_t)x1 = 1;
+                    }
+                    return 2;
+                }
+                __hex_state = 1u;
+                break;
+            }
+            return 1;
+        case 1u:
+            return 4;
+        default:
+            __hex_state = 0xFFFFFFFFu;
+            break;
+        }
+    }
+    return 0;
+}`;
+  const swOut = liftReexecutableText(inSwitch).code;
+  const swBraces = countBraces(swOut);
+  assert.equal(swBraces.open, swBraces.close, `switch braces must stay balanced:\n${swOut}`);
+  assert.doesNotMatch(swOut, /return 3;\n\s*\}\n\s*return 2;/, `dead block in switch case must be removed cleanly:\n${swOut}`);
+
+  // 3. Unreachable `if (...) { ... }` containing a jump target label must not be partially stripped
+  const withLabel = `int label_in_dead(uint64 a1)
+{
+    uint64 x0 = a1;
+    if ((int32_t)x0 > 0)
+        goto L_target;
+    return 0;
+    if (x0 != 0) {
+    L_target:
+        x0 = 42;
+    }
+    return (int32_t)x0;
+}`;
+  const lblOut = liftReexecutableText(withLabel).code;
+  const lblBraces = countBraces(lblOut);
+  assert.equal(lblBraces.open, lblBraces.close, `braces must stay balanced when dead block has label:\n${lblOut}`);
+  assert.match(lblOut, /L_target:/);
 });

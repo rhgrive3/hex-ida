@@ -64,16 +64,45 @@ const PURE_LITERAL_RE = /^(?:[+-]?\s*(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|\d+(?:\.\d*
 const DECL_MAX_LINE_LEN = 80;
 const SIMPLE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*);\s*$/;
 const LHS_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/;
-const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]])&\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+const ADDR_OF_RE = /(?:^|[^0-9A-Za-z_)\]&])&(?!&)\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 const GOTO_RE = /\bgoto\b/;
 const CALL_RE = /[A-Za-z_][A-Za-z0-9_]*\s*\(/;
 const CAST_PREFIX_RE = /\(\s*(?:(?:const|volatile|unsigned|signed|short|long|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)?\s*\)/g;
 const SIDE_EFFECT_OR_DEREF_RE = /\+\+|--|->|\[|\*/;
 const MUTATING_OP_RE = /\+\+|--/;
+const MUT_IDENT_RE = /(?:\+\+|--)\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*\)?\s*(?:\+\+|--)/g;
 const CONTROL_FLOW_START_RE = /^(?:if|else|for|while|do|switch|case|default|goto|return|break|continue)\b/;
 const REG_CMT_RE = /^\/\/\s*(?:[wxqsdhbv]\d+|sp|lr|fp|pc|xzr|wzr)(?:\s*,\s*(?:[wxqsdhbv]\d+|sp|lr|fp|pc|xzr|wzr))*$/i;
 const STACK_CMT_RE = /^\/\/\s*\[sp(?:[+-]0x[0-9a-f]+|[+-]\d+)?\](?:\s*,\s*\[sp(?:[+-]0x[0-9a-f]+|[+-]\d+)?\])*$/i;
 const FLOAT_TYPE_RE = /\b(?:float|double)\b/;
+const UNMASK_RE = /__hexlit(\d+)__/g;
+const WS_RUN_RE = /\s+/g;
+const DECL_LEAD_RE = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s+([A-Za-z_*])|(\*))/;
+const BRACE_CHAR_RE = /[{}]/;
+const BRACE_INIT_END_RE = /=\s*\{[^;]*\};$/;
+const TAG_TOK_RE = /^(?:struct|union|enum)\s+/;
+const FN_PTR_REST_RE = /^\*?\s*\(\s*\*/;
+const DECL_LHS_RE = /^(\*(?:\s*\*)*)?\s*([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\](?:\s*\[[^\]]*\])*)?$/;
+const PTR_INIT_CAST_RE = /^\(\s*([^()]+?)\s*\)\s*([A-Za-z_][A-Za-z0-9_]*|0|NULL|nullptr)$/;
+const TERM_STMT_RE = /^(?:return\b|goto\b|break\s*;|continue\s*;)/;
+const POST_STAR_QUAL_RE = /\b(?:const|volatile|restrict)\b/;
+const SIG_END_PAREN_RE = /\)\s*$/;
+const BAD_SHORT_INIT_RE = /[{}]/;
+const FN_PTR_CALL_INIT_RE = /\(\*[^)]*\)\s*\(/;
+const WIDTH_16_RE = /\b(?:__int128|_OWORD)\b/;
+const WIDTH_8_RE = /\b(?:__int64|_QWORD|QWORD|int64_t|uint64_t|int64|uint64|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|double|long)\b/;
+const WIDTH_2_RE = /\b(?:__int16|_WORD|WORD|int16_t|uint16_t|int16|uint16|short)\b/;
+const WIDTH_1_RE = /\b(?:__int8|_BYTE|BYTE|int8_t|uint8_t|int8|uint8|char|bool|_Bool)\b/;
+const WIDTH_4_RE = /\b(?:__int32|_DWORD|DWORD|int32_t|uint32_t|int32|uint32|int|BOOL|float|unsigned|signed)\b/;
+const PARAM_ARR_SUFFIX_RE = /\s*\[[^\]]*\]\s*$/;
+const PARAM_TAIL_RE = /([A-Za-z_][A-Za-z0-9_]*)$/;
+const ELSE_LEAD_RE = /^else\b/;
+const ELSE_KR_RE = /^else\s*\{$/;
+const DO_KR_RE = /^do\s*\{$/;
+const DO_CLOSE_WHILE_RE = /^\}\s*while\s*\(.*\)\s*;$/;
+const CASE_OR_DEFAULT_RE = /^(?:case\b|default\s*:)/;
+const BAD_FOLD_RHS_RE = /[;{}]/;
+const EMPTY_LITS = Object.freeze([]);
 
 const isRegComment = (cmt) => REG_CMT_RE.test((cmt || '').trim());
 const isStackComment = (cmt) => STACK_CMT_RE.test((cmt || '').trim());
@@ -102,7 +131,7 @@ function mergeAutoComments(cmts) {
 
 const cloneRec = (r) => ({
   ...r,
-  lits: Array.isArray(r.lits) ? [...r.lits] : [],
+  lits: Array.isArray(r.lits) && r.lits.length ? r.lits.slice() : EMPTY_LITS,
   code: typeof r.code === 'string' ? r.code : '',
   cmt: typeof r.cmt === 'string' ? r.cmt : '',
   indent: Number.isInteger(r.indent) ? r.indent : 0,
@@ -110,7 +139,7 @@ const cloneRec = (r) => ({
 });
 
 const unmask = (code, lits) => (Array.isArray(lits) && lits.length
-  ? code.replace(/__hexlit(\d+)__/g, (_, i) => lits[Number(i)] ?? '')
+  ? code.replace(UNMASK_RE, (_, i) => lits[Number(i)] ?? '')
   : code);
 
 function splitTop(str, sep) {
@@ -131,10 +160,11 @@ function splitTop(str, sep) {
 }
 
 function normSpaces(s) {
-  return s.trim().replace(/\s+/g, ' ');
+  return s.trim().replace(WS_RUN_RE, ' ');
 }
 
 function codeContainsIdent(code, name) {
+  if (!name || code.indexOf(name) === -1) return false;
   WORD_RE.lastIndex = 0;
   let m;
   while ((m = WORD_RE.exec(code)) !== null) {
@@ -147,11 +177,23 @@ function codeContainsIdent(code, name) {
  * Parses a top-level local variable declaration statement.
  * Returns null if the line is not a recognized local declaration.
  */
+let activeDeclCache = null;
+
 function parseLocalDecl(rec) {
   if (!rec || rec.blank) return null;
+  if (activeDeclCache !== null) {
+    const cached = activeDeclCache.get(rec);
+    if (cached !== undefined) return cached;
+  }
+  const res = parseLocalDeclUncached(rec);
+  if (activeDeclCache !== null) activeDeclCache.set(rec, res);
+  return res;
+}
+
+function parseLocalDeclUncached(rec) {
   const code = rec.code.trim();
   if (code.length < 3 || code.charCodeAt(code.length - 1) !== 59) return null;
-  const lead = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s+([A-Za-z_*])|(\*))/.exec(code);
+  const lead = DECL_LEAD_RE.exec(code);
   if (!lead) return null;
   const firstWord = lead[1];
   if (KEYWORDS.has(firstWord)) return null;
@@ -163,7 +205,7 @@ function parseLocalDecl(rec) {
     const nextCh = lead[2] || lead[3];
     if (nextCh === '*' && rec.kind !== 'decl') return null;
   }
-  if (/[{}]/.test(code) && !/=\s*\{[^;]*\};$/.test(code)) return null;
+  if (BRACE_CHAR_RE.test(code) && !BRACE_INIT_END_RE.test(code)) return null;
 
   const withoutSemi = code.slice(0, -1).trim();
 
@@ -188,7 +230,7 @@ function parseLocalDecl(rec) {
       idx++;
       continue;
     }
-    if (/^(?:struct|union|enum)\s+/.test(tok)) {
+    if (TAG_TOK_RE.test(tok)) {
       specTokens.push(normSpaces(tok));
       hasKnownOrTag = true;
       idx++;
@@ -229,12 +271,12 @@ function parseLocalDecl(rec) {
   const isProtected = PROTECTED_STORAGE.test(baseType);
 
   // Function pointer declaration like `void (*fn)(int)` -> keep as opaque decl
-  if (/^\*?\s*\(\s*\*/.test(rest)) {
+  if (FN_PTR_REST_RE.test(rest)) {
     return {
       baseType,
       isProtected: true,
       isOpaque: true,
-      hasInit: /=/.test(rest),
+      hasInit: rest.indexOf('=') !== -1,
       declarators: [],
     };
   }
@@ -252,10 +294,10 @@ function parseLocalDecl(rec) {
     if (eqParts.length === 2 && !init) return null;
 
     // Parse leading pointer stars (reject post-star qualifiers like `* const p` from merging)
-    const dm = /^(\*+)?\s*([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\](?:\s*\[[^\]]*\])*)?$/.exec(lhs);
+    const dm = DECL_LHS_RE.exec(lhs);
     if (!dm) {
       // Could be `* const p` or complex declarator: treat entire declaration as opaque
-      if (/^\*/.test(lhs) && /\b(?:const|volatile|restrict)\b/.test(lhs)) {
+      if (lhs.charCodeAt(0) === 42 && POST_STAR_QUAL_RE.test(lhs)) {
         return {
           baseType,
           isProtected: true,
@@ -267,9 +309,9 @@ function parseLocalDecl(rec) {
       return null;
     }
 
-    const stars = dm[1] || '';
+    const stars = dm[1] ? dm[1].replace(WS_RUN_RE, '') : '';
     const name = dm[2];
-    const arraySuffix = dm[3] ? dm[3].replace(/\s+/g, '') : '';
+    const arraySuffix = dm[3] ? dm[3].replace(WS_RUN_RE, '') : '';
     if (KEYWORDS.has(name)) return null;
 
     declarators.push({
@@ -298,10 +340,12 @@ function formatDecl(baseType, declarators) {
 }
 
 function countBraces(code) {
+  if (code.indexOf('{') === -1 && code.indexOf('}') === -1) return 0;
   let delta = 0;
   for (let i = 0; i < code.length; i++) {
-    if (code[i] === '{') delta++;
-    else if (code[i] === '}') delta--;
+    const c = code.charCodeAt(i);
+    if (c === 123 /* { */) delta++;
+    else if (c === 125 /* } */) delta--;
   }
   return delta;
 }
@@ -316,7 +360,7 @@ function findFunctionBounds(recs) {
   if (sigIdx < 0) return null;
   const sig = recs[sigIdx];
   if (sig.code === '{' || sig.code === '}' || PREPROC_RE.test(sig.code)) return null;
-  if (sig.kind !== 'sig' && !/\)\s*$/.test(sig.code.trim())) return null;
+  if (sig.kind !== 'sig' && !SIG_END_PAREN_RE.test(sig.code.trim())) return null;
 
   let openIdx = -1;
   for (let i = sigIdx + 1; i < recs.length; i++) {
@@ -387,10 +431,10 @@ function isSimpleShortInitDecl(rec, declInfo) {
   for (const d of declInfo.declarators) {
     if (d.arraySuffix || d.init === null) return false;
     if (d.stars !== firstStars) return false;
-    if (d.init.length > 24) return false;
-    if (/[?{}]/.test(d.init)) return false;
+    if (d.init.length > 36) return false;
+    if (BAD_SHORT_INIT_RE.test(d.init)) return false;
     if (MUTATING_OP_RE.test(d.init)) return false;
-    if (CALL_RE.test(d.init) || /\(\*[^)]*\)\s*\(/.test(d.init)) return false;
+    if (CALL_RE.test(d.init) || FN_PTR_CALL_INIT_RE.test(d.init)) return false;
   }
   return true;
 }
@@ -405,11 +449,11 @@ function declCategory(info) {
 
 function scalarWidthRank(baseType) {
   if (!baseType) return 0;
-  if (/\b(?:__int128|uint128|int128|_OWORD)\b/.test(baseType)) return 16;
-  if (/\b(?:__int64|_QWORD|QWORD|int64_t|uint64_t|int64|uint64|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|double|long)\b/.test(baseType)) return 8;
-  if (/\b(?:__int16|_WORD|WORD|int16_t|uint16_t|int16|uint16|short)\b/.test(baseType)) return 2;
-  if (/\b(?:__int8|_BYTE|BYTE|int8_t|uint8_t|int8|uint8|char|bool|_Bool)\b/.test(baseType)) return 1;
-  if (/\b(?:__int32|_DWORD|DWORD|int32_t|uint32_t|int32|uint32|int|BOOL|float|unsigned|signed)\b/.test(baseType)) return 4;
+  if (WIDTH_16_RE.test(baseType)) return 16;
+  if (WIDTH_8_RE.test(baseType)) return 8;
+  if (WIDTH_2_RE.test(baseType)) return 2;
+  if (WIDTH_1_RE.test(baseType)) return 1;
+  if (WIDTH_4_RE.test(baseType)) return 4;
   return 0;
 }
 
@@ -442,9 +486,24 @@ function recordsEqual(a, b) {
  */
 export function polishLayout(recs, options = {}) {
   if (!Array.isArray(recs) || recs.length < 3) return null;
-  if (recs.some((r) => !r || typeof r !== 'object')) return null;
+  for (let i = 0; i < recs.length; i++) {
+    if (!recs[i] || typeof recs[i] !== 'object') return null;
+  }
 
-  const cloned = recs.filter((r) => !r.removed).map(cloneRec);
+  const prevCache = activeDeclCache;
+  activeDeclCache = new Map();
+  try {
+    return polishLayoutInner(recs, options);
+  } finally {
+    activeDeclCache = prevCache;
+  }
+}
+
+function polishLayoutInner(recs, options) {
+  const cloned = [];
+  for (let i = 0; i < recs.length; i++) {
+    if (!recs[i].removed) cloned.push(cloneRec(recs[i]));
+  }
   const bounds = findFunctionBounds(cloned);
   if (!bounds) return null;
 
@@ -483,13 +542,19 @@ export function polishLayout(recs, options = {}) {
   if (doFoldDeclInit && topDecls.length && execBody.length) {
     ({ topDecls, execBody } = foldLeadingDeclInits(topDecls, execBody, bodyIndent, cloned[sigIdx], maxVarsPerLine));
   }
+  if (doFoldDeclInit && topDecls.length) {
+    topDecls = stripRedundantDeclInitCasts(topDecls, cloned[sigIdx]);
+  }
 
   // 4. Safely group homogeneous declarations (same type, pointer depth, and
   //    compatible comment class), optionally merge adjacent short initialized
   //    scalars, and cleanly order uninitialized declarations by type category.
   let groupedDecls = groupDeclarations(topDecls, maxVarsPerLine, { groupInitDecls: doGroupInitDecls });
   if (doSortDecls && groupedDecls.length > 1) {
-    groupedDecls = sortDeclBlock(groupedDecls);
+    groupedDecls = sortDeclBlock(groupedDecls, cloned[sigIdx]);
+  }
+  if (doGroupInitDecls && groupedDecls.length > 1) {
+    groupedDecls = mergeCompatibleDecls(groupedDecls, maxVarsPerLine, cloned[sigIdx]);
   }
 
   // 5. Vertically align trailing comments within the declaration block
@@ -498,7 +563,7 @@ export function polishLayout(recs, options = {}) {
   // 6. Normalize blank lines inside execBody and assemble with exact 1 blank line
   //    between declaration block and executable body
   const polishedExec = options?.elideBraces
-    ? foldElseIfChains(elideSingleStmtBraces(removeEmptyElseBlocks(execBody)))
+    ? dropRedundantElseAfterTerminator(foldElseIfChains(elideSingleStmtBraces(removeEmptyElseBlocks(execBody))))
     : execBody;
   const cleanExec = normalizeBlankLines(polishedExec);
   const finalBody = [];
@@ -532,6 +597,15 @@ export function polishLayout(recs, options = {}) {
 }
 
 function removeRedundantEmptyStatements(body) {
+  let hasStandaloneSemi = false;
+  for (let i = 0; i < body.length; i++) {
+    const r = body[i];
+    if (!r.blank && r.code.trim() === ';' && !r.cmt.trim()) {
+      hasStandaloneSemi = true;
+      break;
+    }
+  }
+  if (!hasStandaloneSemi) return body;
   const out = [];
   for (let i = 0; i < body.length; i++) {
     const r = body[i];
@@ -699,13 +773,90 @@ function extractParamNames(sigRec) {
     const trimmed = part.trim();
     if (!trimmed || trimmed === '...') continue;
     // Strip array suffix if any, then take trailing identifier
-    const base = trimmed.replace(/\s*\[[^\]]*\]\s*$/, '').trim();
-    const m = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(base);
+    const base = trimmed.replace(PARAM_ARR_SUFFIX_RE, '').trim();
+    const m = PARAM_TAIL_RE.exec(base);
     if (m && !KEYWORDS.has(m[1]) && !KNOWN_TYPES.has(m[1]) && !TYPE_SPEC_MODIFIERS.has(m[1])) {
       params.add(m[1]);
     }
   }
   return params;
+}
+
+function parseTypeSpecAndStars(typeStr) {
+  const s = normSpaces(typeStr);
+  const m = /^(.*?)(\*(?:\s*\*)*)$/.exec(s);
+  if (!m) return { baseType: s, stars: '', isConst: false };
+  const baseType = normSpaces(m[1]);
+  const stars = m[2].replace(WS_RUN_RE, '');
+  return { baseType, stars, isConst: /^const|const$/.test(baseType) };
+}
+
+function extractParamTypes(sigRec) {
+  const map = new Map();
+  const code = sigRec?.code ?? '';
+  const open = code.indexOf('(');
+  const close = code.lastIndexOf(')');
+  if (open < 0 || close <= open) return map;
+  const inner = code.slice(open + 1, close).trim();
+  if (!inner || inner === 'void') return map;
+  for (const part of splitTop(inner, ',')) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === '...') continue;
+    const base = trimmed.replace(PARAM_ARR_SUFFIX_RE, '').trim();
+    const m = PARAM_TAIL_RE.exec(base);
+    if (!m) continue;
+    const name = m[1];
+    if (KEYWORDS.has(name) || KNOWN_TYPES.has(name) || TYPE_SPEC_MODIFIERS.has(name)) continue;
+    const rawType = base.slice(0, m.index).trim();
+    if (!rawType) continue;
+    map.set(name, parseTypeSpecAndStars(rawType));
+  }
+  return map;
+}
+
+/**
+ * Strips semantically redundant `(T *)` casts from pointer declaration initializers
+ * when initializing from `0`/`NULL`/`nullptr`, an identical-type `T *` parameter,
+ * or a `void *` parameter (implicit conversion in C).
+ */
+function stripRedundantDeclInitCasts(decls, sigRec) {
+  if (!decls.length) return decls;
+  const paramTypes = extractParamTypes(sigRec);
+  let changed = false;
+  const out = decls.map((r) => {
+    if (r.blank || !r.code.includes('(')) return r;
+    const info = parseLocalDecl(r);
+    if (!info || info.isProtected || info.isOpaque || !info.hasInit) return r;
+    let recChanged = false;
+    const nextDecls = info.declarators.map((d) => {
+      if (!d.stars || d.arraySuffix || d.init === null) return d;
+      const cm = PTR_INIT_CAST_RE.exec(d.init.trim());
+      if (!cm) return d;
+      const castSpec = parseTypeSpecAndStars(cm[1]);
+      if (castSpec.baseType !== info.baseType || castSpec.stars !== d.stars) return d;
+      const rhs = cm[2];
+      let canStrip = rhs === '0' || rhs === 'NULL' || rhs === 'nullptr';
+      if (!canStrip) {
+        const pt = paramTypes.get(rhs);
+        if (pt) {
+          if (pt.baseType === info.baseType && pt.stars === d.stars) {
+            canStrip = true;
+          } else if (pt.stars === '*' && pt.baseType === 'void') {
+            canStrip = true;
+          } else if (pt.stars === '*' && pt.baseType === 'const void' && info.baseType.startsWith('const ')) {
+            canStrip = true;
+          }
+        }
+      }
+      if (!canStrip) return d;
+      recChanged = true;
+      return { ...d, init: rhs };
+    });
+    if (!recChanged) return r;
+    changed = true;
+    return { ...r, code: formatDecl(info.baseType, nextDecls) };
+  });
+  return changed ? out : decls;
 }
 
 function isPureConstOrParamExpr(rhs, allowedIdents, forbiddenIdents = null) {
@@ -814,6 +965,11 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
     }
 
     for (const d of info.declarators) {
+      if (d.arraySuffix && !info.isProtected) {
+        // An array identifier decays to a constant address; pure pointer arithmetic
+        // without deref (`stack_buf + 8`) is invariant across the function.
+        initLocals.add(d.name);
+      }
       if (d.init !== null) {
         if (!d.arraySuffix && !info.isProtected && !addrTaken.has(d.name)) {
           initLocals.add(d.name);
@@ -871,11 +1027,11 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
 
     const lhs = am[1];
     const rhs = am[2].trim();
-    if (!rhs || /[;{}]/.test(rhs)) break;
+    if (!rhs || BAD_FOLD_RHS_RE.test(rhs)) break;
     // Never fold top-level comma expressions (`v = a, b;` would declare `b`)
     if (splitTop(rhs, ',').length !== 1) break;
     // Never fold function calls into the declaration block (keeps side effects in body)
-    if (CALL_RE.test(rhs) || /\(\*[^)]*\)\s*\(/.test(rhs)) break;
+    if (CALL_RE.test(rhs) || FN_PTR_CALL_INIT_RE.test(rhs)) break;
 
     const entry = foldableByName.get(lhs);
     if (!entry) break;
@@ -957,6 +1113,8 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
 
     const usedInPrefix = new Set();
     const modifiedInPrefix = new Set();
+    const pendingByBucket = new Map();
+    const pendingSeen = new Set();
 
     for (let i = consumedExecEnd; i < execBody.length; i++) {
       const r = execBody[i];
@@ -968,19 +1126,20 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
       if (CONTROL_FLOW_START_RE.test(c) || (c.endsWith(':') && LABEL_RE.test(c))) break;
 
       const am = SIMPLE_ASSIGN_RE.exec(c);
-      let foldedThis = false;
+      let handledAsCandidate = false;
       if (am) {
         const lhs = am[1];
         const rhs = am[2].trim();
         const entry = foldableByName.get(lhs);
         if (
           entry &&
+          !pendingSeen.has(lhs) &&
           !usedInPrefix.has(lhs) &&
           rhs &&
-          !/[;{}]/.test(rhs) &&
+          !BAD_FOLD_RHS_RE.test(rhs) &&
           splitTop(rhs, ',').length === 1 &&
           !CALL_RE.test(rhs) &&
-          !/\(\*[^)]*\)\s*\(/.test(rhs)
+          !FN_PTR_CALL_INIT_RE.test(rhs)
         ) {
           let dependsOnUninit = false;
           WORD_RE.lastIndex = 0;
@@ -1002,41 +1161,32 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
             const mergedCmt = resolveFoldedComment(entry, r);
             if (mergedCmt !== null) {
               const uKey = uninitBucketKey(entry.info, entry.rec.cmt);
-              const uk = uninitBucketCount.get(uKey) || 1;
-              const deltaUninit = (uk % maxVarsPerLine === 1) ? -1 : 0;
-              const cKey = isConstRhs ? constInitBucketKey(entry.info.baseType, entry.decl.stars, mergedCmt) : null;
-              const ck = cKey ? (constInitBucketCount.get(cKey) || 0) : 0;
-              const deltaInit = (cKey && ck > 0 && (ck % maxConstPerLine) !== 0) ? 0 : 1;
-              const netDelta = -1 + deltaUninit + deltaInit;
-
-              if (netDelta < 0) {
-                let nameSet = foldedNamesByIdx.get(entry.idx);
-                if (!nameSet) {
-                  nameSet = new Set();
-                  foldedNamesByIdx.set(entry.idx, nameSet);
-                }
-                nameSet.add(lhs);
-                foldedDecls.push({
-                  ...entry.rec,
-                  code: formatDecl(entry.info.baseType, [{ ...entry.decl, init: rhs }]),
-                  lits: [...r.lits],
-                  cmt: mergedCmt,
-                  kind: entry.rec.kind ?? 'decl',
-                });
-                uninitLocals.delete(lhs);
-                foldableByName.delete(lhs);
-                pureAllowed.add(lhs);
-                uninitBucketCount.set(uKey, Math.max(0, uk - 1));
-                if (cKey) constInitBucketCount.set(cKey, ck + 1);
-                removedExecIndices.add(i);
-                foldedThis = true;
+              const bKey = constInitBucketKey(entry.info.baseType, entry.decl.stars, mergedCmt);
+              const cand = {
+                execIdx: i,
+                rec: r,
+                lhs,
+                rhs,
+                entry,
+                mergedCmt,
+                uKey,
+                bKey,
+                isConstRhs,
+              };
+              let list = pendingByBucket.get(bKey);
+              if (!list) {
+                list = [];
+                pendingByBucket.set(bKey, list);
               }
+              list.push(cand);
+              pendingSeen.add(lhs);
+              handledAsCandidate = true;
             }
           }
         }
       }
 
-      if (!foldedThis) {
+      if (!handledAsCandidate) {
         // Record all identifiers referenced in this intervening statement
         WORD_RE.lastIndex = 0;
         let wm;
@@ -1047,13 +1197,123 @@ function foldLeadingDeclInits(topDecls, execBody, bodyIndent, sigRec, maxVarsPer
         const lm = LHS_ASSIGN_RE.exec(c);
         if (lm) modifiedInPrefix.add(lm[1]);
         if (MUTATING_OP_RE.test(c)) {
-          const mutRe = /(?:\+\+|--)[\s(]*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)[\s)]*(?:\+\+|--)/g;
+          MUT_IDENT_RE.lastIndex = 0;
           let mm;
-          while ((mm = mutRe.exec(c)) !== null) {
+          while ((mm = MUT_IDENT_RE.exec(c)) !== null) {
             modifiedInPrefix.add(mm[1] || mm[2]);
           }
         }
       }
+    }
+
+    // Commit each candidate bucket whose net line delta is strictly negative,
+    // preserving exact original execution order across all committed folds.
+    const committed = [];
+    for (const [bKey, list] of pendingByBucket) {
+      // Count uninit line savings across the uninit buckets touched by `list`
+      const uRemovals = new Map();
+      for (let j = 0; j < list.length; j++) {
+        const ukKey = list[j].uKey;
+        uRemovals.set(ukKey, (uRemovals.get(ukKey) || 0) + 1);
+      }
+      let deltaUninit = 0;
+      for (const [ukKey, rem] of uRemovals) {
+        const before = uninitBucketCount.get(ukKey) || rem;
+        const after = Math.max(0, before - rem);
+        const linesBefore = before > 0 ? Math.ceil(before / maxVarsPerLine) : 0;
+        const linesAfter = after > 0 ? Math.ceil(after / maxVarsPerLine) : 0;
+        deltaUninit += (linesAfter - linesBefore);
+      }
+
+      // Estimate new init lines required (accounting for existing const-init bucket capacity and 80-char wrap)
+      const existingConst = constInitBucketCount.get(bKey) || 0;
+      const allConst = list.every((x) => x.isConstRhs);
+      let deltaInit = 0;
+      if (allConst && existingConst > 0) {
+        const beforeLines = Math.ceil(existingConst / maxConstPerLine);
+        const afterLines = Math.ceil((existingConst + list.length) / maxConstPerLine);
+        deltaInit = afterLines - beforeLines;
+      } else {
+        // Pack candidates into <= maxConstPerLine / <= DECL_MAX_LINE_LEN lines
+        const basePrefixLen = list[0].entry.info.baseType.length + 2;
+        let lineCount = 0;
+        let curCount = 0;
+        let curLen = 0;
+        for (let j = 0; j < list.length; j++) {
+          const item = list[j];
+          const itemLen = item.entry.decl.stars.length + item.lhs.length + 3 + item.rhs.length;
+          if (curCount === 0 || curCount >= maxConstPerLine || curLen + 2 + itemLen > DECL_MAX_LINE_LEN) {
+            lineCount++;
+            curCount = 1;
+            curLen = basePrefixLen + itemLen;
+          } else {
+            curCount++;
+            curLen += 2 + itemLen;
+          }
+        }
+        deltaInit = lineCount;
+      }
+
+      // Account for post-sort merging: if a single folded auto-commented short/const
+      // init can share the remaining uninit line of the exact same (baseType, stars)
+      // within maxVarsPerLine and DECL_MAX_LINE_LEN, it does not add a new decl line.
+      let mergeCredit = 0;
+      if (deltaInit === 1 && deltaUninit === 0 && list.length === 1) {
+        const only = list[0];
+        const ukBefore = uninitBucketCount.get(only.uKey) || 0;
+        const ukAfter = Math.max(0, ukBefore - 1);
+        const remOnLastLine = ukAfter > 0 ? ((ukAfter - 1) % maxVarsPerLine) + 1 : 0;
+        if (
+          remOnLastLine > 0 &&
+          remOnLastLine + 1 <= maxVarsPerLine &&
+          isAutoLocComment(only.mergedCmt) &&
+          only.rhs.length <= 36 &&
+          !BAD_SHORT_INIT_RE.test(only.rhs)
+        ) {
+          // Conservative length estimate: baseType + space + remaining vars (avg 6 chars) + this decl
+          const estLen = only.entry.info.baseType.length + 2 +
+            remOnLastLine * (only.entry.decl.stars.length + 6) +
+            only.entry.decl.stars.length + only.lhs.length + 3 + only.rhs.length;
+          if (estLen <= DECL_MAX_LINE_LEN) {
+            mergeCredit = -1;
+          }
+        } else if (
+          existingConst > 0 &&
+          existingConst < maxVarsPerLine &&
+          isAutoLocComment(only.mergedCmt) &&
+          only.rhs.length <= 36 &&
+          !BAD_SHORT_INIT_RE.test(only.rhs)
+        ) {
+          mergeCredit = -1;
+        }
+      }
+
+      const netDelta = -list.length + deltaUninit + deltaInit + mergeCredit;
+      if (netDelta < 0) {
+        for (let j = 0; j < list.length; j++) committed.push(list[j]);
+      }
+    }
+
+    committed.sort((a, b) => a.execIdx - b.execIdx);
+    for (let j = 0; j < committed.length; j++) {
+      const { execIdx, rec: r, lhs, rhs, entry, mergedCmt } = committed[j];
+      let nameSet = foldedNamesByIdx.get(entry.idx);
+      if (!nameSet) {
+        nameSet = new Set();
+        foldedNamesByIdx.set(entry.idx, nameSet);
+      }
+      nameSet.add(lhs);
+      foldedDecls.push({
+        ...entry.rec,
+        code: formatDecl(entry.info.baseType, [{ ...entry.decl, init: rhs }]),
+        lits: [...r.lits],
+        cmt: mergedCmt,
+        kind: entry.rec.kind ?? 'decl',
+      });
+      uninitLocals.delete(lhs);
+      foldableByName.delete(lhs);
+      pureAllowed.add(lhs);
+      removedExecIndices.add(execIdx);
     }
   }
 
@@ -1153,16 +1413,22 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
     const { baseType, cmtClass, isConstInit, templateRec, entries } = slot.bucket;
     const maxPerLine = isConstInit ? Math.min(4, maxVarsPerLine) : maxVarsPerLine;
     let chunk = [];
+    let chunkLen = 0;
+    const basePrefixLen = baseType.length + 2; // `${baseType} ` + `;`
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
+      const d = entry.decl;
+      const itemLen = d.stars.length + d.name.length + d.arraySuffix.length + (d.init !== null ? 3 + d.init.length : 0);
       if (chunk.length > 0) {
-        const candCode = formatDecl(baseType, [...chunk.map((e) => e.decl), entry.decl]);
-        if (chunk.length >= maxPerLine || candCode.length > DECL_MAX_LINE_LEN) {
+        const nextLen = chunkLen + 2 + itemLen; // `, ` + item
+        if (chunk.length >= maxPerLine || nextLen > DECL_MAX_LINE_LEN) {
           emitBucketChunk(baseType, cmtClass, templateRec, chunk);
           chunk = [];
+          chunkLen = 0;
         }
       }
       chunk.push(entry);
+      chunkLen = chunk.length === 1 ? basePrefixLen + itemLen : chunkLen + 2 + itemLen;
     }
     if (chunk.length > 0) {
       emitBucketChunk(baseType, cmtClass, templateRec, chunk);
@@ -1234,13 +1500,63 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
   return merged;
 }
 
-function sortDeclBlock(decls) {
+function collectDeclForbiddenParams(decls) {
+  const forbidden = new Set();
+  for (let i = 0; i < decls.length; i++) {
+    const c = decls[i].code;
+    if (c.indexOf('&') !== -1) {
+      ADDR_OF_RE.lastIndex = 0;
+      let m;
+      while ((m = ADDR_OF_RE.exec(c)) !== null) forbidden.add(m[1]);
+    }
+    if (MUTATING_OP_RE.test(c)) {
+      MUT_IDENT_RE.lastIndex = 0;
+      let m;
+      while ((m = MUT_IDENT_RE.exec(c)) !== null) forbidden.add(m[1] || m[2]);
+    }
+  }
+  return forbidden;
+}
+
+function isSimpleMergeableDecl(rec, info) {
+  if (!info || info.isProtected || info.isOpaque || !info.declarators.length) return false;
+  if (rec.lits && rec.lits.length > 0) return false;
+  if (!isAutoLocComment(rec.cmt)) return false;
+  const firstStars = info.declarators[0].stars;
+  for (let i = 0; i < info.declarators.length; i++) {
+    const d = info.declarators[i];
+    if (d.arraySuffix || d.stars !== firstStars) return false;
+    if (d.init !== null) {
+      if (d.init.length > 36) return false;
+      if (BAD_SHORT_INIT_RE.test(d.init)) return false;
+      if (MUTATING_OP_RE.test(d.init)) return false;
+      if (CALL_RE.test(d.init) || FN_PTR_CALL_INIT_RE.test(d.init)) return false;
+    }
+  }
+  return true;
+}
+
+function isPureParamInitLine(rec, info, paramNames, forbiddenParams) {
+  if (!info || info.isProtected || info.isOpaque || !info.hasInit || !info.declarators.length) return false;
+  if (rec.lits && rec.lits.length > 0) return false;
+  const firstStars = info.declarators[0].stars;
+  for (let i = 0; i < info.declarators.length; i++) {
+    const d = info.declarators[i];
+    if (d.arraySuffix || d.stars !== firstStars || d.init === null) return false;
+    if (!isPureConstOrParamExpr(d.init, paramNames, forbiddenParams)) return false;
+  }
+  return true;
+}
+
+function sortDeclBlock(decls, sigRec = null) {
   const parsed = decls.map((r) => ({ rec: r, info: parseLocalDecl(r) }));
   // Never reorder around protected/opaque/unparsed declarations
   if (parsed.some((p) => !p.info || p.info.isProtected || p.info.isOpaque)) {
     return decls;
   }
 
+  const paramNames = sigRec ? extractParamNames(sigRec) : null;
+  const forbiddenParams = paramNames && paramNames.size > 0 ? collectDeclForbiddenParams(decls) : null;
   const sortable = [];
   const inits = [];
 
@@ -1250,7 +1566,16 @@ function sortDeclBlock(decls) {
       p.info.declarators.length > 0 &&
       p.info.declarators.every((d) => d.arraySuffix && (d.init === '{0}' || d.init === '{ 0 }'));
     const isConstScalar = isSimpleConstInitDecl(p.rec, p.info);
-    if (!p.info.hasInit || isConstScalar || isZeroArray) {
+    const isPureParam = !isConstScalar && Boolean(paramNames && isPureParamInitLine(p.rec, p.info, paramNames, forbiddenParams));
+    // Keep mixed lines containing uninit/const + pure-param declarators sortable for idempotency.
+    const isMixedPureSortable = !isConstScalar && !isPureParam && p.info.hasInit && p.rec.lits.length === 0 &&
+      p.info.declarators.length > 1 &&
+      p.info.declarators.some((d) => !d.arraySuffix && (d.init === null || isPureLiteralInit(d.init))) &&
+      p.info.declarators.every((d) => !d.arraySuffix && (
+        d.init === null || isPureLiteralInit(d.init) ||
+        (paramNames && isPureConstOrParamExpr(d.init, paramNames, forbiddenParams))
+      ));
+    if (!p.info.hasInit || isConstScalar || isPureParam || isZeroArray || isMixedPureSortable) {
       const cat = declCategory(p.info);
       const width = (cat === 1 || cat === 2) ? scalarWidthRank(p.info.baseType) : 0;
       sortable.push({
@@ -1273,6 +1598,226 @@ function sortDeclBlock(decls) {
     (a.origIdx - b.origIdx)
   ));
   return [...sortable.map((u) => u.rec), ...inits];
+}
+
+function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
+  if (decls.length < 2) return decls;
+  const maxInitPerLine = Math.min(4, maxVarsPerLine);
+  const paramNames = sigRec ? extractParamNames(sigRec) : new Set();
+  const forbiddenParams = paramNames.size > 0 ? collectDeclForbiddenParams(decls) : new Set();
+
+  // Phase 1: Fold pure-param short-initialized scalar/pointer decls onto an
+  // existing earlier same-(baseType, stars) simple decl line when it fits cleanly.
+  const items = decls.map((rec) => {
+    const info = parseLocalDecl(rec);
+    return {
+      rec,
+      info,
+      decls: info && !info.isOpaque ? info.declarators.slice() : null,
+      cmts: [rec.cmt.trim()],
+      modified: false,
+      removed: false,
+    };
+  });
+
+  const countInits = (arr) => {
+    let n = 0;
+    for (let i = 0; i < arr.length; i++) if (arr[i].init !== null) n++;
+    return n;
+  };
+
+  const isPureConstOrParamLine = (it) => (
+    isSimpleConstInitDecl(it.rec, it.info) ||
+    isPureParamInitLine(it.rec, it.info, paramNames, forbiddenParams)
+  );
+
+  // Phase 1A: Fold const-init or pure-param-init lines upward onto an earlier
+  // same-(baseType, stars) simple decl line when safe and within line limits.
+  for (let i = 1; i < items.length; i++) {
+    const cur = items[i];
+    if (cur.removed || !cur.info || !isSimpleMergeableDecl(cur.rec, cur.info)) continue;
+    if (!cur.info.hasInit || !isPureConstOrParamLine(cur)) continue;
+
+    const baseType = cur.info.baseType;
+    const stars = cur.decls[0].stars;
+    const curInits = countInits(cur.decls);
+
+    for (let t = i - 1; t >= 0; t--) {
+      const cand = items[t];
+      if (cand.removed || !cand.info || !isSimpleMergeableDecl(cand.rec, cand.info)) continue;
+      if (cand.info.baseType !== baseType || cand.decls[0].stars !== stars) continue;
+      const totVars = cand.decls.length + cur.decls.length;
+      const totInits = countInits(cand.decls) + curInits;
+      const bothPureConst = isSimpleConstInitDecl(cand.rec, cand.info) && isSimpleConstInitDecl(cur.rec, cur.info);
+      const initCap = bothPureConst ? maxInitPerLine : maxVarsPerLine;
+      if (totVars > maxVarsPerLine || totInits > initCap) continue;
+      const candDecls = [...cand.decls, ...cur.decls];
+      const candCode = formatDecl(baseType, candDecls);
+      if (candCode.length > DECL_MAX_LINE_LEN) continue;
+
+      // Verify no intervening decl in [t+1..i-1] references any name declared in cur
+      let blocked = false;
+      for (let k = t + 1; k < i && !blocked; k++) {
+        if (items[k].removed) continue;
+        const kc = items[k].modified ? formatDecl(items[k].info.baseType, items[k].decls) : items[k].rec.code;
+        for (let d = 0; d < cur.decls.length; d++) {
+          if (codeContainsIdent(kc, cur.decls[d].name)) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) break;
+
+      cand.decls = candDecls;
+      cand.cmts.push(...cur.cmts);
+      cand.modified = true;
+      cur.removed = true;
+      break;
+    }
+  }
+
+  // Phase 1B: Fold an earlier uninit or const-init line downward onto a later
+  // same-(baseType, stars) short-init line when nothing in [t+1..i] references
+  // any variable from the earlier line (e.g. `int v1 = 0; ... int v2 = v3;`
+  // -> `... int v1 = 0, v2 = v3;`).
+  for (let i = 1; i < items.length; i++) {
+    const cur = items[i];
+    if (cur.removed || !cur.info || !isSimpleMergeableDecl(cur.rec, cur.info)) continue;
+    let curInits = countInits(cur.decls);
+    if (curInits === 0) continue;
+
+    const baseType = cur.info.baseType;
+    const stars = cur.decls[0].stars;
+
+    for (let t = i - 1; t >= 0; t--) {
+      const cand = items[t];
+      if (cand.removed || !cand.info || !isSimpleMergeableDecl(cand.rec, cand.info)) continue;
+      if (cand.info.baseType !== baseType || cand.decls[0].stars !== stars) continue;
+      // Only move purely uninit or pure const-init downward
+      const candInits = countInits(cand.decls);
+      if (candInits > 0 && !cand.decls.every((d) => d.init === null || isPureLiteralInit(d.init))) continue;
+      const totVars = cand.decls.length + cur.decls.length;
+      const totInits = candInits + curInits;
+      if (totVars > maxVarsPerLine || totInits > maxInitPerLine) continue;
+      const candDecls = [...cand.decls, ...cur.decls];
+      const candCode = formatDecl(baseType, candDecls);
+      if (candCode.length > DECL_MAX_LINE_LEN) continue;
+
+      // Verify nothing in [t+1..i] (including cur itself) references any name in cand
+      let blocked = false;
+      for (let k = t + 1; k <= i && !blocked; k++) {
+        if (items[k].removed) continue;
+        const kc = items[k].modified ? formatDecl(items[k].info.baseType, items[k].decls) : items[k].rec.code;
+        for (let d = 0; d < cand.decls.length; d++) {
+          if (codeContainsIdent(kc, cand.decls[d].name)) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) continue;
+
+      cur.decls = candDecls;
+      cur.cmts = [...cand.cmts, ...cur.cmts];
+      cur.modified = true;
+      cand.removed = true;
+      curInits += candInits;
+      if (cur.decls.length >= maxVarsPerLine || curInits >= maxInitPerLine) break;
+    }
+  }
+
+  const afterFold = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.removed) continue;
+    if (it.modified) {
+      afterFold.push({
+        ...it.rec,
+        code: formatDecl(it.info.baseType, it.decls),
+        cmt: mergeAutoComments(it.cmts),
+        kind: it.rec.kind ?? 'decl',
+      });
+    } else {
+      afterFold.push(it.rec);
+    }
+  }
+
+  if (afterFold.length < 2) return afterFold;
+
+  // Phase 2: Merge strictly adjacent same-(baseType, stars) decls when at least
+  // one side has an initializer (keeping uninit reg vs stack separation intact).
+  const out = [];
+  let idx = 0;
+  while (idx < afterFold.length) {
+    const r = afterFold[idx];
+    const info = parseLocalDecl(r);
+    if (!isSimpleMergeableDecl(r, info)) {
+      out.push(r);
+      idx++;
+      continue;
+    }
+    const baseType = info.baseType;
+    const stars = info.declarators[0].stars;
+    const runDecls = info.declarators.slice();
+    let runInits = countInits(runDecls);
+    const runNames = new Set(runDecls.map((d) => d.name));
+    const runCmts = [r.cmt.trim()];
+    let curCode = formatDecl(baseType, runDecls);
+    let j = idx + 1;
+
+    while (j < afterFold.length && runDecls.length < maxVarsPerLine) {
+      const nr = afterFold[j];
+      const ninfo = parseLocalDecl(nr);
+      if (!isSimpleMergeableDecl(nr, ninfo)) break;
+      if (ninfo.baseType !== baseType || ninfo.declarators[0].stars !== stars) break;
+      const nInits = countInits(ninfo.declarators);
+      // Never merge two purely uninitialized lines here (preserves reg vs stack comment grouping)
+      if (runInits === 0 && nInits === 0) break;
+      if (runDecls.length + ninfo.declarators.length > maxVarsPerLine) break;
+      const allConstRun = runDecls.every((d) => d.init !== null && isPureLiteralInit(d.init)) &&
+        ninfo.declarators.every((d) => d.init !== null && isPureLiteralInit(d.init));
+      if (runInits + nInits > (allConstRun ? maxInitPerLine : maxVarsPerLine)) break;
+
+      let hasDep = false;
+      for (const nd of ninfo.declarators) {
+        if (nd.init) {
+          for (const prevName of runNames) {
+            if (codeContainsIdent(nd.init, prevName)) {
+              hasDep = true;
+              break;
+            }
+          }
+        }
+        if (hasDep) break;
+      }
+      if (hasDep) break;
+
+      const candDecls = [...runDecls, ...ninfo.declarators];
+      const candCode = formatDecl(baseType, candDecls);
+      if (candCode.length > DECL_MAX_LINE_LEN) break;
+
+      runDecls.push(...ninfo.declarators);
+      runInits += nInits;
+      for (const nd of ninfo.declarators) runNames.add(nd.name);
+      runCmts.push(nr.cmt.trim());
+      curCode = candCode;
+      j++;
+    }
+
+    if (j === idx + 1) {
+      out.push(r);
+    } else {
+      out.push({
+        ...r,
+        code: curCode,
+        cmt: mergeAutoComments(runCmts),
+        kind: r.kind ?? 'decl',
+      });
+    }
+    idx = j;
+  }
+  return out;
 }
 
 function alignDeclComments(decls, options = {}) {
@@ -1335,7 +1880,7 @@ function consumeOneStmt(stmts, pos, indent) {
   if (r.indent !== indent) return null;
   const c = r.code.trim();
   if (!c || c === '{' || c === '}') return null;
-  if (LABEL_RE.test(c) || /^(?:case\b|default\s*:)/.test(c)) return null;
+  if (LABEL_RE.test(c) || CASE_OR_DEFAULT_RE.test(c)) return null;
   if (r.kind === 'decl' || parseLocalDecl(r)) return null;
 
   // Simple statement
@@ -1361,7 +1906,7 @@ function consumeOneStmt(stmts, pos, indent) {
   };
 
   // `do { ... } while (...);`
-  if (c === 'do' || /^do\s*\{$/.test(c)) {
+  if (c === 'do' || DO_KR_RE.test(c)) {
     const isKR = c.endsWith('{');
     const openPos = isKR ? pos : pos + 1;
     if (openPos >= stmts.length) return null;
@@ -1369,7 +1914,7 @@ function consumeOneStmt(stmts, pos, indent) {
     const closeIdx = findMatchingBrace(stmts, openPos);
     if (closeIdx <= openPos || stmts[closeIdx].indent !== indent) return null;
     const closeCode = stmts[closeIdx].code.trim();
-    if (/^\}\s*while\s*\(.*\)\s*;$/.test(closeCode)) {
+    if (DO_CLOSE_WHILE_RE.test(closeCode)) {
       return { endPos: closeIdx + 1, endsWithOpenIf: false, kind: 'do' };
     }
     if (closeCode === '}' && closeIdx + 1 < stmts.length && stmts[closeIdx + 1].indent === indent && DO_WHILE_TAIL_RE.test(stmts[closeIdx + 1].code.trim())) {
@@ -1435,7 +1980,7 @@ function removeEmptyElseBlocks(body) {
     const r = body[i];
     if (!r || r.blank) { out.push(r); continue; }
     const c = r.code.trim();
-    if (!r.cmt.trim() && (c === 'else' || /^else\s*\{$/.test(c))) {
+    if (!r.cmt.trim() && (c === 'else' || ELSE_KR_RE.test(c))) {
       const isKR = c.endsWith('{');
       let openIdx = isKR ? i : -1;
       if (!isKR) {
@@ -1465,7 +2010,7 @@ function removeEmptyElseBlocks(body) {
           const followedByElse = Boolean(
             nextNonBlank &&
             nextNonBlank.indent <= r.indent &&
-            /^else\b/.test(nextNonBlank.code.trim()),
+            ELSE_LEAD_RE.test(nextNonBlank.code.trim()),
           );
           if (!followedByElse) {
             i = closeIdx;
@@ -1508,7 +2053,7 @@ function elideSingleStmtBraces(body) {
       if (hdr !== null) {
         const closeIdx = findMatchingBrace(cur, openIdx);
         if (
-          closeIdx > openIdx + 1 &&
+          closeIdx > openIdx &&
           cur[closeIdx].code.trim() === '}' &&
           cur[closeIdx].indent === r.indent &&
           !cur[closeIdx].cmt.trim()
@@ -1516,6 +2061,12 @@ function elideSingleStmtBraces(body) {
           const innerNonBlank = [];
           for (let k = openIdx + 1; k < closeIdx; k++) {
             if (!cur[k].blank) innerNonBlank.push(cur[k]);
+          }
+          if (innerNonBlank.length === 0 && hdr !== 'else') {
+            out.push({ ...r, code: `${hdr};` });
+            i = closeIdx;
+            changed = true;
+            continue;
           }
           if (innerNonBlank.length > 0) {
             const parsed = consumeOneStmt(innerNonBlank, 0, r.indent + 1);
@@ -1530,7 +2081,7 @@ function elideSingleStmtBraces(body) {
               const followedByElse = Boolean(
                 nextNonBlank &&
                 nextNonBlank.indent <= r.indent &&
-                /^else\b/.test(nextNonBlank.code.trim()),
+                ELSE_LEAD_RE.test(nextNonBlank.code.trim()),
               );
 
               const safe = !followedByElse || !parsed.endsWithOpenIf;
@@ -1605,6 +2156,93 @@ function foldElseIfChains(body) {
           nbPos = parsed.endPos;
           changed = true;
           continue;
+        }
+      }
+      out.push(r);
+    }
+    cur = out;
+    if (!changed) break;
+  }
+  return cur;
+}
+
+/**
+ * Drops a redundant `else { ... }` wrapper immediately following a braceless
+ * terminating `if (...) return/goto/break/continue;` at the same indent when
+ * the `else` block has no top-level local declarations and the `if` is not the
+ * direct body of an unbraced enclosing control statement.
+ */
+function dropRedundantElseAfterTerminator(body) {
+  let cur = body;
+  for (let pass = 0; pass < 8; pass++) {
+    const out = [];
+    let changed = false;
+    for (let i = 0; i < cur.length; i++) {
+      const r = cur[i];
+      if (!r || r.blank || r.code.trim() !== 'else' || r.cmt.trim()) {
+        out.push(r);
+        continue;
+      }
+      // Look back in `out` for: `if (...)` at r.indent followed by a terminating stmt at r.indent + 1
+      let prev1Idx = -1;
+      for (let p = out.length - 1; p >= 0; p--) {
+        if (!out[p].blank) { prev1Idx = p; break; }
+      }
+      let prev2Idx = -1;
+      for (let p = prev1Idx - 1; p >= 0; p--) {
+        if (!out[p].blank) { prev2Idx = p; break; }
+      }
+      let prev3Idx = -1;
+      for (let p = prev2Idx - 1; p >= 0; p--) {
+        if (!out[p].blank) { prev3Idx = p; break; }
+      }
+      const prev1 = prev1Idx >= 0 ? out[prev1Idx] : null;
+      const prev2 = prev2Idx >= 0 ? out[prev2Idx] : null;
+      const prev3 = prev3Idx >= 0 ? out[prev3Idx] : null;
+      const enclosedByBraceless = Boolean(
+        prev3 && prev3.indent === r.indent - 1 && BRACELESS_CTRL_RE.test(prev3.code.trim()),
+      );
+      if (
+        !enclosedByBraceless &&
+        prev1 && prev1.indent === r.indent + 1 && TERM_STMT_RE.test(prev1.code.trim()) &&
+        prev2 && prev2.indent === r.indent && IF_HDR_RE.test(prev2.code.trim())
+      ) {
+        // Find opening `{` of `else`
+        let openIdx = -1;
+        for (let k = i + 1; k < cur.length; k++) {
+          if (cur[k].blank) continue;
+          if (cur[k].code.trim() === '{' && cur[k].indent === r.indent && !cur[k].cmt.trim()) {
+            openIdx = k;
+          }
+          break;
+        }
+        if (openIdx > i) {
+          const closeIdx = findMatchingBrace(cur, openIdx);
+          if (
+            closeIdx > openIdx &&
+            cur[closeIdx].code.trim() === '}' &&
+            cur[closeIdx].indent === r.indent &&
+            !cur[closeIdx].cmt.trim()
+          ) {
+            // Ensure no top-level local declaration inside the else block that could shadow outer scope
+            let hasLocalDecl = false;
+            for (let k = openIdx + 1; k < closeIdx; k++) {
+              const rk = cur[k];
+              if (!rk.blank && rk.indent === r.indent + 1 && (rk.kind === 'decl' || parseLocalDecl(rk))) {
+                hasLocalDecl = true;
+                break;
+              }
+            }
+            if (!hasLocalDecl) {
+              for (let k = openIdx + 1; k < closeIdx; k++) {
+                const rk = cur[k];
+                out.push(rk.blank ? rk : { ...rk, indent: Math.max(0, rk.indent - 1) });
+              }
+              i = closeIdx;
+              changed = true;
+              continue;
+            }
+          }
         }
       }
       out.push(r);

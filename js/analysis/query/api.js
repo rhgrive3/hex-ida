@@ -228,12 +228,11 @@ function deepFreezeTree(node, seen = new Map()) {
 
   seen.set(node, node);
   for (const key of Object.keys(node)) {
-    Object.defineProperty(node, key, {
-      value: deepFreezeTree(node[key], seen),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    const cur = node[key];
+    if (cur != null && typeof cur === "object") {
+      const frozen = deepFreezeTree(cur, seen);
+      if (frozen !== cur) node[key] = frozen;
+    }
   }
   return Object.freeze(node);
 }

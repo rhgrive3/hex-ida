@@ -1,7 +1,7 @@
 import { build, transform } from 'esbuild';
 import { privilegedIdentity, releaseIdentityFor, assertStandardGraph, assertPrivilegedGraph } from './auth-build-policy.mjs';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { access, readFile, mkdir, realpath, rm } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -601,6 +601,29 @@ export async function buildUserscript() {
   await writeFile(resolve(dist, 'runtime-manifest.json'), JSON.stringify(publicManifest(manifest), null, 2));
   await buildTilHub({ outDir: resolve(dist, 'til-hub'), quiet: true });
   runImportRizinSigdb({ outDir: resolve(dist, 'hexsig-hub'), quiet: true });
+  {
+    const glibcSrcDir = resolve(root, 'js/analysis/signature/packs');
+    const hubOutDir = resolve(dist, 'hexsig-hub');
+    const glibcManifest = JSON.parse(await readFile(resolve(glibcSrcDir, 'manifest.json'), 'utf8'));
+    for (const pack of glibcManifest.packs || []) {
+      if (typeof pack?.file === 'string') {
+        const bytes = await readFile(resolve(glibcSrcDir, pack.file));
+        await writeFile(resolve(hubOutDir, pack.file), bytes);
+      }
+    }
+    const structGzName = 'glibc-arm64-struct.json.gz';
+    const structGzBytes = await readFile(resolve(glibcSrcDir, structGzName));
+    const structRawBytes = gunzipSync(structGzBytes);
+    await writeFile(resolve(hubOutDir, structGzName), structGzBytes);
+    glibcManifest.structDb = {
+      file: structGzName,
+      rawBytes: structRawBytes.length,
+      gzipBytes: structGzBytes.length,
+      rawSha256: createHash('sha256').update(structRawBytes).digest('hex'),
+      gzipSha256: createHash('sha256').update(structGzBytes).digest('hex'),
+    };
+    await writeFile(resolve(hubOutDir, 'glibc-manifest.json'), JSON.stringify(glibcManifest, null, 2) + '\n');
+  }
   await publishUserscriptFiles([
     { path:committedTemplate, expected:previousTemplateBytes, content:template },
     { path:releaseStatePath, expected:previousReleaseBytes, content:JSON.stringify(release.state, null, 2) + '\n' },

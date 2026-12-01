@@ -1376,3 +1376,208 @@ test('W5-L4: structureStateMachine merges consecutive identical if-goto and emit
   assert.doesNotMatch(txt, /switch \(__hex_state\)/);
   assert.doesNotMatch(txt, /\} else \{\n\s+if \(/);
 });
+
+test('W6-L4: collapses O0 3-4 line local_sp return epilogue and preserves addr-taken slots', () => {
+  const o0Ret = recsFrom([
+    '    uint32_t local_sp_1c = 0;',
+    '    uint64 x0 = 0;',
+    '    uint64 x8 = 0;',
+    '    if (a == 0) {',
+    '        x8 = 10;',
+    '        local_sp_1c = (uint32_t)x8;',
+    '        x0 = local_sp_1c;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x8 = 20;',
+    '    local_sp_1c = (uint32_t)x8;',
+    '    x0 = local_sp_1c;',
+    '    return (int32_t)x0;',
+  ]);
+  const out = structureLoops(o0Ret);
+  assert.ok(out, 'expected O0 return epilogue to collapse and fold into ternary');
+  const txt = formatRecs(out);
+  assert.match(txt, /return a == 0 \? \(int32_t\)10 : \(int32_t\)20;/);
+
+  // Negative: address-taken local_sp slot must not be elided
+  const addrTaken = recsFrom([
+    '    uint32_t local_sp_1c = 0;',
+    '    uint64 x0 = 0;',
+    '    take(&local_sp_1c);',
+    '    local_sp_1c = (uint32_t)a;',
+    '    x0 = local_sp_1c;',
+    '    return (int32_t)x0;',
+  ]);
+  assert.equal(structureLoops(addrTaken), null);
+});
+
+test('W6-L4: pushes trailing return into closed if/else-if chain and folds 1-level nested ternary', () => {
+  const chain = recsFrom([
+    '    int v1 = 0;',
+    '    if (a == 0) {',
+    '        v1 = 10;',
+    '    } else if (a == 1) {',
+    '        v1 = 20;',
+    '    } else {',
+    '        v1 = 30;',
+    '    }',
+    '    return v1;',
+  ]);
+  const out = structureLoops(chain);
+  assert.ok(out, 'expected closed if/else-if + return v1 to push return and fold');
+  const txt = formatRecs(out);
+  assert.doesNotMatch(txt, /v1 = 10;/);
+  assert.match(txt, /return a == 0 \? 10 : \(a == 1 \? 20 : 30\);/);
+});
+
+test('W6-L4: inverts multi-stmt jump-terminated if followed by short exit (NaN-safe)', () => {
+  const earlyExit = recsFrom([
+    '    if (a > 0) {',
+    '        work(a);',
+    '        if (b > 0) {',
+    '            return 1;',
+    '        }',
+    '        return 2;',
+    '    }',
+    '    return 0;',
+  ]);
+  const out = structureLoops(earlyExit);
+  assert.ok(out, 'expected early-exit inversion');
+  const txt = formatRecs(out);
+  assert.match(txt, /if \(a <= 0\) \{\n        return 0;\n    \}/);
+
+  // Negative: NaN-sensitive float relational comparison must NOT invert to >=
+  const floatEarly = recsFrom([
+    '    double d = a;',
+    '    if (d < 1.0) {',
+    '        work();',
+    '        work2();',
+    '        return 1;',
+    '    }',
+    '    return 0;',
+  ]);
+  const outF = structureLoops(floatEarly);
+  if (outF) {
+    assert.doesNotMatch(formatRecs(outF), /d >= 1\.0/);
+  }
+});
+
+test('W6-L4: folds v = A; if (c) { v = B; } into ternary/&& and guards self-reference', () => {
+  const shortCircuit = recsFrom([
+    '    int v1 = 0;',
+    '    v1 = 0;',
+    '    if (a < b) {',
+    '        v1 = c > 0;',
+    '    }',
+    '    return v1;',
+  ]);
+  const out = structureLoops(shortCircuit);
+  assert.ok(out, 'expected v = 0; if (a < b) v = c > 0; to fold');
+  assert.match(formatRecs(out), /v1 = a < b && c > 0;/);
+
+  // Negative: condition references v1 -> must NOT fold
+  const selfRef = recsFrom([
+    '    int v1 = 0;',
+    '    v1 = a;',
+    '    if (v1 > 0) {',
+    '        v1 = 10;',
+    '    }',
+    '    return v1;',
+  ]);
+  assert.equal(structureLoops(selfRef), null);
+});
+
+test('W7-L4: folds O0 local_sp while(1) with self-loop dead __hex_nzcv into for loop and guards raw-reg init', () => {
+  // Positive: O0 local_sp_10 loop whose body has raw regs and no inner __hex_nzcv write
+  const o0Loop = recsFrom([
+    '    uint32_t __hex_nzcv = 0;',
+    '    uint32_t local_sp_10 = 0;',
+    '    uint32_t local_sp_14 = 0;',
+    '    uint64 x8 = 0;',
+    '    uint64 x9 = 0;',
+    '    local_sp_10 = (uint32_t)0ULL;',
+    '    while (1) {',
+    '        x8 = local_sp_10;',
+    '        x9 = local_sp_14;',
+    '        { uint32_t __ca = (uint32_t)x8, __cb = (uint32_t)x9; uint32_t __cr = __ca - __cb; __hex_nzcv = (((__cr >> 31) & 1u) << 3) | ((__cr == 0u) ? 4u : 0u) | ((__ca >= __cb) ? 2u : 0u) | ((((__ca ^ __cb) & (__ca ^ __cr)) >> 31) & 1u); x8 = __cr; }',
+    '        if ((((__hex_nzcv >> 3u) & 1u) == (__hex_nzcv & 1u))) {',
+    '            break;',
+    '        }',
+    '        x8 = local_sp_10;',
+    '        work(x8);',
+    '        x8 = local_sp_10;',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        local_sp_10 = (uint32_t)x8;',
+    '    }',
+    '    return 0;',
+  ]);
+  const out = structureLoops(o0Loop);
+  assert.ok(out, 'expected O0 local_sp while(1) to fold into for loop');
+  const txt = formatRecs(out);
+  assert.match(txt, /for \(local_sp_10 = \(uint32_t\)0ULL; \(int32_t\)local_sp_10 < \(int32_t\)local_sp_14; \+\+local_sp_10\) \{/);
+  assert.doesNotMatch(txt, /while \(1\)/);
+
+  // Guard: non-constant scratch-reg init `local_sp_10 = (uint32_t)x0;` must NOT be hoisted into `for` header
+  const regInit = recsFrom([
+    '    uint32_t local_sp_10 = 0;',
+    '    uint64 x0 = a1;',
+    '    uint64 x8 = 0;',
+    '    local_sp_10 = (uint32_t)x0;',
+    '    while ((int32_t)local_sp_10 < 10) {',
+    '        x8 = local_sp_10;',
+    '        work(x8);',
+    '        x8 = local_sp_10;',
+    '        x8 = (uint32_t)(x8 + 1);',
+    '        local_sp_10 = (uint32_t)x8;',
+    '    }',
+    '    return 0;',
+  ]);
+  const outReg = structureLoops(regInit);
+  assert.ok(outReg, 'expected step to still fold into for (; cond; ++local_sp_10)');
+  const txtReg = formatRecs(outReg);
+  assert.match(txtReg, /local_sp_10 = \(uint32_t\)x0;\n    for \(; \(int32_t\)local_sp_10 < 10; \+\+local_sp_10\)/);
+});
+
+test('W7-L4: merges consecutive O0 2-line return guards and preserves live loaded register', () => {
+  // Positive: two consecutive O0 2-line return guards with dead x0
+  const guards = recsFrom([
+    '    uint32_t local_sp_f = 0;',
+    '    uint64 x0 = 0;',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 <= 64) {',
+    '        x0 = local_sp_f;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 > 90) {',
+    '        x0 = local_sp_f;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x0 = local_sp_f;',
+    '    return (int32_t)x0;',
+  ]);
+  const out = structureLoops(guards);
+  assert.ok(out, 'expected consecutive O0 2-line return guards to merge');
+  const txt = formatRecs(out);
+  assert.match(txt, /if \(\(uint32_t\)local_sp_f <= 64 \|\| \(uint32_t\)local_sp_f > 90\) \{/);
+
+  // Negative: x0 is live after second `if` -> must NOT drop `x0 = local_sp_f;`
+  const liveReg = recsFrom([
+    '    uint32_t local_sp_f = 0;',
+    '    uint64 x0 = 0;',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 <= 64) {',
+    '        x0 = 1;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    x0 = local_sp_f;',
+    '    if ((uint32_t)x0 > 90) {',
+    '        x0 = 1;',
+    '        return (int32_t)x0;',
+    '    }',
+    '    return (int32_t)x0;',
+  ]);
+  const outLive = structureLoops(liveReg);
+  if (outLive) {
+    assert.doesNotMatch(formatRecs(outLive), /local_sp_f <= 64 \|\|/);
+  }
+});

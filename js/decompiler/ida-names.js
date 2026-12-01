@@ -32,8 +32,6 @@
 
 import { cStringLiteral } from './string-literals.js';
 import { knownCallSignature, normalizeExternalSymbol } from './call-prototypes.js';
-import { tidyExpressions } from './ida-expr.js';
-import { polishLayout } from './ida-layout.js';
 
 const KEYWORDS = new Set([
   'if', 'else', 'while', 'for', 'do', 'return', 'goto', 'switch', 'case',
@@ -97,8 +95,6 @@ const HEX_LIMIT_CAND = 8;
 const HEX_16_ASCII = 16;
 
 // Pre-compiled module-level RegExps (linear-time, no per-line compilation).
-const INTERESTING_LINE_RE = /0[xX]|\b(?:global|sub)_/;
-const INTERESTING_HEX_ONLY_RE = /0[xX]/;
 const HEX_STRICT_RE = /^0[xX][0-9A-Fa-f]+$/;
 const HEX_CLEAN_PREFIX_RE = /^(?:&\s*global_|global_|sub_)/i;
 const HEX_SUFFIX_RE = /[uUlL]+$/;
@@ -129,7 +125,8 @@ const GLOBAL_REF_RE = /\b(global_([0-9A-Fa-f]+))\b/g;
 const RAW_DEREF_RE = /\*\s*\(\s*[^()]*\*\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\b/g;
 const CASE_HEX2_RE = /^case\s+(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*:/;
 const CMP_HEX2_RE = /(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))\s*(0[xX][0-9A-Fa-f]{2}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{2}[uUlL]*)\s*(?:==|!=|<=|>=|(?<!<)<(?![<=])|(?<!>)>(?![>=]))/g;
-const CMP_HEX16_RE = /(?:==|!=)\s*(0[xX][0-9A-Fa-f]{16}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{16}[uUlL]*)\s*(?:==|!=)/g;
+const CMP_HEX16_RE = /(?:==|!=|\^)\s*(0[xX][0-9A-Fa-f]{14,16}[uUlL]*)\b|\b(0[xX][0-9A-Fa-f]{14,16}[uUlL]*)\s*(?:==|!=|\^)/g;
+const OR_FOLD_HEX_RE = /\b(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\s*\|\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const BITMASK_HEX_RE = /(?<![&|])([&|^])(?![&|=])\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const LIMIT_HEX_RE = /(?:==|!=|<=|>=|<|>|=(?!=)|\breturn)\s*(0[xX][0-9A-Fa-f]{8,16}[uUlL]*)\b/g;
 const DECL_TYPE_PREFIX_RE = /^(?:(?:const|volatile|unsigned|signed|struct|union|enum)\s+)*([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:const|volatile|int|long|short|char|double|__int8|__int16|__int32|__int64|__int128))*\s*/;
@@ -137,12 +134,13 @@ const DECL_LEAD_QUAL_RE = /^(?:\*+|const\b|volatile\b|restrict\b|\s+)+/;
 const DECL_IDENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\[|=)/;
 const DECL_FN_PTR_IDENT_RE = /^\(\s*\*+\s*(?:(?:const|volatile|restrict)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)\s*\(/;
 const V_LOCAL_RE = /^v([1-9]\d*)$/;
-const RAW_REG_LOCAL_RE = /^(?:[xw](?:[0-9]|[12][0-9]|30)|q(?:[0-9]|[12][0-9]|3[01])|sp|fp|lr|xzr|wzr)$/;
 const ARG_PARAM_RE = /^arg([0-7])$/;
 const A_PARAM_RE = /^a([1-8])$/;
 const PARAM_TAIL_IDENT_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/;
 const PARAM_FN_PTR_IDENT_RE = /\(\s*\*+\s*(?:(?:const|volatile|restrict)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)\s*\([^()]*\)\s*$/;
 const STORAGE_SKIP_RE = /^(?:static|extern|typedef|register)\b/;
+const FIRST_TOK_SEP_RE = /[\s*]/;
+const IF_HEAD_RE = /^if\b/;
 
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
@@ -162,6 +160,18 @@ function isHexDigitCode(c) {
 
 function isSpaceCode(c) {
   return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+}
+
+function firstNonSpaceIndex(s) {
+  let i = 0;
+  const len = s.length;
+  while (i < len && isSpaceCode(s.charCodeAt(i))) i++;
+  return i;
+}
+
+function startsWithLineComment(s) {
+  const i = firstNonSpaceIndex(s);
+  return i + 1 < s.length && s.charCodeAt(i) === 47 /* / */ && s.charCodeAt(i + 1) === 47 /* / */;
 }
 
 function hasWordPrefix(code, prefix) {
@@ -210,9 +220,10 @@ function scanHexFlags(code) {
       }
     } else if (digits >= 3) {
       flags |= HEX_3_PLUS;
+      // 12..16-digit hex constants can match 7/8-byte or OR-folded ASCII memcmp chunks.
+      if (digits >= 12 && digits <= 16) flags |= HEX_16_ASCII;
       // Only 8- or 16-digit 7F..F / 80..0 / FF..F can match LIMIT_CONSTANTS or BITMASK_CONSTANTS.
       if (digits === 8 || digits === 16) {
-        if (digits === 16) flags |= HEX_16_ASCII;
         const d0 = code.charCodeAt(idx + 2);
         const dLast = code.charCodeAt(j - 1);
         if ((d0 === 56 /* '8' */ && dLast === 48 /* '0' */)
@@ -275,7 +286,9 @@ function splitTopSpansRange(s, start, end, sepCode) {
 
 function parseHexBigInt(raw) {
   if (typeof raw !== 'string') return null;
-  let cleaned = raw.trim();
+  const rawLen = raw.length;
+  if (rawLen < 3) return null;
+  let cleaned = (isSpaceCode(raw.charCodeAt(0)) || isSpaceCode(raw.charCodeAt(rawLen - 1))) ? raw.trim() : raw;
   if (cleaned.length < 3) return null;
   if (cleaned.charCodeAt(0) !== 48 /* 0 */) {
     cleaned = cleaned.replace(HEX_CLEAN_PREFIX_RE, '0x');
@@ -379,6 +392,21 @@ function asciiCharLiteral(byte) {
  * when every byte is printable ASCII (0x20..0x7E) and at least 4 bytes are letters
  * (e.g. GCC O2 inlined 8-byte `memcmp` chunks like `"BinBench"`).
  */
+function decodeLittleEndianAsciiBigInt(val, byteCount) {
+  let out = '';
+  let letters = 0;
+  let cur = val;
+  for (let i = 0; i < byteCount; i++) {
+    const byte = Number(cur & 0xFFn);
+    cur >>= 8n;
+    if (byte < 0x20 || byte > 0x7E) return null;
+    if ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)) letters++;
+    out += String.fromCharCode(byte);
+  }
+  if (cur !== 0n || letters < 4) return null;
+  return cStringLiteral(out);
+}
+
 function decodeLittleEndianAscii8(raw) {
   let end = raw.length;
   while (end > 2) {
@@ -386,7 +414,8 @@ function decodeLittleEndianAscii8(raw) {
     if (c === 117 || c === 85 || c === 108 || c === 76) end--;
     else break;
   }
-  if (end - 2 !== 16) return null;
+  const digits = end - 2;
+  if (digits !== 16 && digits !== 14) return null;
   let out = '';
   let letters = 0;
   for (let i = end - 2; i >= 2; i -= 2) {
@@ -399,10 +428,49 @@ function decodeLittleEndianAscii8(raw) {
   return cStringLiteral(out);
 }
 
+/**
+ * Checks if any variable in `strVars` is mutated or address-taken inside the
+ * `{ ... }` block starting at `openIdx`, removing mutated variables while
+ * preserving loop-invariant string-pointer bindings across `do { ... }`.
+ */
+function pruneMutatedStrVarsInBlock(recs, openIdx, strVars) {
+  let depth = 0;
+  let closed = false;
+  for (let k = openIdx; k < recs.length; k++) {
+    const rk = recs[k];
+    if (!rk || rk.blank || rk.removed) continue;
+    const ck = rk.code;
+    for (let j = 0; j < ck.length; j++) {
+      const ch = ck.charCodeAt(j);
+      if (ch === 123 /* { */) depth++;
+      else if (ch === 125 /* } */) depth--;
+    }
+    if (k > openIdx && strVars.size > 0) {
+      const ts = ck.trimStart();
+      const lm = SIMPLE_ASSIGN_LHS_RE.exec(ts);
+      if (lm) strVars.delete(lm[1]);
+      if (ck.indexOf('&') !== -1 || ck.indexOf('++') !== -1 || ck.indexOf('--') !== -1) {
+        for (const v of strVars.keys()) {
+          if (ck.indexOf(`&${v}`) !== -1 || ck.indexOf(`${v}++`) !== -1 || ck.indexOf(`${v}--`) !== -1
+              || ck.indexOf(`++${v}`) !== -1 || ck.indexOf(`--${v}`) !== -1) {
+            strVars.delete(v);
+          }
+        }
+      }
+    }
+    if (depth <= 0) {
+      closed = depth === 0;
+      break;
+    }
+  }
+  if (!closed) strVars.clear();
+}
+
 /** Appends a factual note to an existing `// ...` comment without duplicating it. */
 function appendComment(cmt, note) {
   if (!note) return cmt;
   if (!cmt) return `// ${note}`;
+  if (cmt.indexOf(note) === -1) return `${cmt}; ${note}`;
   const body = cmt.replace(CMT_PREFIX_RE, '');
   const parts = body.split(CMT_SEP_RE);
   if (parts.includes(note)) return cmt;
@@ -553,7 +621,7 @@ function collectNonPtrSpans(code) {
 }
 
 function commentHasNote(cmt, note) {
-  if (!cmt || !note) return false;
+  if (!cmt || !note || cmt.indexOf(note) === -1) return false;
   const body = cmt.replace(CMT_PREFIX_RE, '');
   return body.split(CMT_SEP_RE).includes(note);
 }
@@ -593,7 +661,7 @@ function extractDeclaredLocals(code, isDeclKind) {
 
   const pm = DECL_TYPE_PREFIX_RE.exec(trimmed);
   if (!pm) return null;
-  const firstTokenEnd = trimmed.search(/[\s*]/);
+  const firstTokenEnd = trimmed.search(FIRST_TOK_SEP_RE);
   const firstWord = firstTokenEnd > 0 ? trimmed.slice(0, firstTokenEnd) : pm[1];
   if (KEYWORDS.has(firstWord)) return null;
   if (!isDeclKind && !TYPE_WORDS.has(firstWord) && !TYPE_WORDS.has(pm[1])) return null;
@@ -633,21 +701,26 @@ function matchParenBackward(s, close) {
  * (either explicitly marked `kind === 'sig'` or immediately preceding the
  * opening `{` of the function body).
  */
-function findSignatureRecordIndex(recs) {
-  for (let i = 0; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    if (r.kind === 'sig') return i;
-  }
+/**
+ * Validates record shapes AND locates the function signature record index in a single O(N) pass.
+ */
+function validateAndFindSignatureIndex(recs) {
+  let sigIdx = -1;
   let openIdx = -1;
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    if (r.code.trim() === '{') {
+    if (!r || typeof r !== 'object') bail();
+    if (r.blank || r.removed) continue;
+    if (typeof r.code !== 'string') bail();
+    if (r.lits != null && !Array.isArray(r.lits)) bail();
+    if (r.cmt != null && typeof r.cmt !== 'string') bail();
+    if (sigIdx < 0 && r.kind === 'sig') {
+      sigIdx = i;
+    } else if (sigIdx < 0 && openIdx < 0 && r.code.trim() === '{') {
       openIdx = i;
-      break;
     }
   }
+  if (sigIdx >= 0) return sigIdx;
   if (openIdx <= 0) return -1;
   for (let i = openIdx - 1; i >= 0; i--) {
     const r = recs[i];
@@ -655,17 +728,17 @@ function findSignatureRecordIndex(recs) {
     const t = r.code.trim();
     if (!t || t.startsWith('//')) continue;
     if (t.endsWith(';') || !t.endsWith(')')) return -1;
-    if (CTRL_HEAD_RE.test(t) || /^if\b/.test(t)) return -1;
+    if (CTRL_HEAD_RE.test(t) || IF_HEAD_RE.test(t)) return -1;
     return i;
   }
   return -1;
 }
 
 /**
- * When a function signature mixes DWARF/Clean-View `arg0..arg7` with `a1..a8`,
- * builds a collision-free `argK -> a{K+1}` rename map for signature + body.
+ * Inspects the function signature for mixed `arg0..arg7` + `a1..a8` parameters
+ * without scanning the body (the body scan is fused with local vN compaction).
  */
-function buildMixedArgRenamePlan(recs, sigIdx) {
+function parseMixedArgSignature(recs, sigIdx) {
   if (sigIdx < 0) return null;
   const sigCode = recs[sigIdx].code;
   const trimmedEnd = sigCode.trimEnd();
@@ -693,7 +766,6 @@ function buildMixedArgRenamePlan(recs, sigIdx) {
   }
   if (argParams.length === 0 || !hasAParam) return null;
 
-  // Collect all standalone `a1..a8` identifiers in signature params + body to avoid collisions.
   const usedA = new Set();
   const sigParamsSlice = sigCode.slice(open + 1, close);
   if (sigParamsSlice.indexOf('a') !== -1) {
@@ -701,27 +773,7 @@ function buildMixedArgRenamePlan(recs, sigIdx) {
       if (A_PARAM_RE.test(tok)) usedA.add(tok);
     });
   }
-  for (let i = sigIdx + 1; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    const c = r.code;
-    if (c.indexOf('a') === -1 || isPreludeBufferLine(c)) continue;
-    if (c.trimStart().startsWith('//')) continue;
-    collectIdentMatches(c, 97 /* a */, (tok) => {
-      if (A_PARAM_RE.test(tok)) usedA.add(tok);
-    });
-  }
-
-  const renameMap = new Map();
-  for (let i = 0; i < argParams.length; i++) {
-    const { name, idx } = argParams[i];
-    const target = `a${idx + 1}`;
-    if (usedA.has(target)) continue;
-    renameMap.set(name, target);
-    usedA.add(target);
-  }
-  if (renameMap.size === 0) return null;
-  return { sigIdx, paramOpen: open, paramClose: close, renameMap };
+  return { sigIdx, paramOpen: open, paramClose: close, argParams, usedA };
 }
 
 /**
@@ -789,13 +841,20 @@ function annotateHelperPageComment(code, lookupSym) {
   return last === 0 ? code : out + code.slice(last);
 }
 
-function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
+function buildIdentifierRenamePlans(recs, startIdx, sigIdx) {
+  const argSig = parseMixedArgSignature(recs, sigIdx);
+  const usedA = argSig ? argSig.usedA : null;
   const declaredVNums = new Set();
   const allVNums = new Set();
   const addVToken = (tok) => {
     const vm = V_LOCAL_RE.exec(tok);
     if (vm) allVNums.add(Number(vm[1]));
   };
+  const addAToken = usedA
+    ? (tok) => {
+      if (A_PARAM_RE.test(tok)) usedA.add(tok);
+    }
+    : null;
 
   if (sigIdx >= 0) {
     const sigCode = recs[sigIdx].code;
@@ -817,129 +876,80 @@ function buildLocalVarRenameMap(recs, startIdx, sigIdx) {
     const r = recs[i];
     if (!r || r.blank || r.removed) continue;
     const code = r.code;
-    if (code.indexOf('v') === -1 || isPreludeBufferLine(code)) continue;
-    if (code.trimStart().startsWith('//')) continue;
-    const declNames = extractDeclaredLocals(code, r.kind === 'decl');
-    if (declNames) {
-      for (let j = 0; j < declNames.length; j++) {
-        const vm = V_LOCAL_RE.exec(declNames[j]);
-        if (vm) declaredVNums.add(Number(vm[1]));
+    if (isPreludeBufferLine(code)) continue;
+    const hasV = code.indexOf('v') !== -1;
+    const hasA = usedA !== null && code.indexOf('a') !== -1;
+    if (!hasV && !hasA) continue;
+    if (startsWithLineComment(code)) continue;
+    if (hasV) {
+      const declNames = extractDeclaredLocals(code, r.kind === 'decl');
+      if (declNames) {
+        for (let j = 0; j < declNames.length; j++) {
+          const vm = V_LOCAL_RE.exec(declNames[j]);
+          if (vm) declaredVNums.add(Number(vm[1]));
+        }
       }
+      collectIdentMatches(code, 118 /* v */, addVToken);
     }
-    collectIdentMatches(code, 118 /* v */, addVToken);
-  }
-
-  if (declaredVNums.size === 0) return null;
-  const sorted = [...declaredVNums].sort((a, b) => a - b);
-  if (sorted[sorted.length - 1] === sorted.length) return null;
-
-  const reserved = new Set();
-  for (const n of allVNums) {
-    if (!declaredVNums.has(n)) reserved.add(n);
-  }
-
-  const renameMap = new Map();
-  let nextSlot = 1;
-  for (let i = 0; i < sorted.length; i++) {
-    while (reserved.has(nextSlot)) nextSlot++;
-    const orig = sorted[i];
-    if (orig !== nextSlot) {
-      renameMap.set(`v${orig}`, `v${nextSlot}`);
+    if (hasA) {
+      collectIdentMatches(code, 97 /* a */, addAToken);
     }
-    nextSlot++;
   }
-  return renameMap.size > 0 ? renameMap : null;
+
+  let argPlan = null;
+  if (argSig) {
+    const argRenameMap = new Map();
+    for (let i = 0; i < argSig.argParams.length; i++) {
+      const { name, idx } = argSig.argParams[i];
+      const target = `a${idx + 1}`;
+      if (usedA.has(target)) continue;
+      argRenameMap.set(name, target);
+      usedA.add(target);
+    }
+    if (argRenameMap.size > 0) {
+      argPlan = { sigIdx: argSig.sigIdx, paramOpen: argSig.paramOpen, paramClose: argSig.paramClose, renameMap: argRenameMap };
+    }
+  }
+
+  let localRenameMap = null;
+  if (declaredVNums.size > 0) {
+    const sorted = [...declaredVNums].sort((a, b) => a - b);
+    if (sorted[sorted.length - 1] !== sorted.length) {
+      const reserved = new Set();
+      for (const n of allVNums) {
+        if (!declaredVNums.has(n)) reserved.add(n);
+      }
+      const renameMap = new Map();
+      let nextSlot = 1;
+      for (let i = 0; i < sorted.length; i++) {
+        while (reserved.has(nextSlot)) nextSlot++;
+        const orig = sorted[i];
+        if (orig !== nextSlot) {
+          renameMap.set(`v${orig}`, `v${nextSlot}`);
+        }
+        nextSlot++;
+      }
+      if (renameMap.size > 0) localRenameMap = renameMap;
+    }
+  }
+
+  let bodyRenameMap = localRenameMap;
+  if (argPlan) {
+    if (localRenameMap) {
+      bodyRenameMap = new Map(localRenameMap);
+      for (const [k, v] of argPlan.renameMap) bodyRenameMap.set(k, v);
+    } else {
+      bodyRenameMap = argPlan.renameMap;
+    }
+  }
+  return { argPlan, bodyRenameMap };
 }
 
 /**
  * Single-pass O(L) identifier renamer that skips string/char literals,
  * line comments, and `.` / `->` / `::` member/scope accesses.
  */
-function collectAllIdents(code, outSet) {
-  const len = code.length;
-  let i = 0;
-  while (i < len) {
-    const c = code.charCodeAt(i);
-    if (c === 34 /* " */ || c === 39 /* ' */) {
-      const quote = c;
-      i++;
-      while (i < len) {
-        const ch = code.charCodeAt(i);
-        if (ch === 92 /* \ */) { i += 2; continue; }
-        i++;
-        if (ch === quote) break;
-      }
-      continue;
-    }
-    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) break;
-    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
-      const start = i;
-      i++;
-      while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
-      if (!isMemberOrScopeAccess(code, start)) {
-        outSet.add(code.slice(start, i));
-      }
-      continue;
-    }
-    i++;
-  }
-}
-
-/**
- * Renames declared local variables that still hold raw register names
- * (`sp`, `x0..x30`, `w0..w30`, `q0..q31`, `fp`, `lr`, `xzr`, `wzr`) into
- * clean collision-free local names (`stack_ptr` / `local_N`) without touching
- * `v1..vN`, parameters, globals, struct fields, strings, or comments.
- */
-function buildRegisterLocalRenameMap(recs, startIdx, sigIdx) {
-  const declaredRegs = [];
-  const declaredRegSet = new Set();
-  for (let i = startIdx; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    const code = r.code;
-    if (isPreludeBufferLine(code) || code.trimStart().startsWith('//')) continue;
-    const declNames = extractDeclaredLocals(code, r.kind === 'decl');
-    if (!declNames) continue;
-    for (let j = 0; j < declNames.length; j++) {
-      const name = declNames[j];
-      if (RAW_REG_LOCAL_RE.test(name) && !declaredRegSet.has(name)) {
-        declaredRegSet.add(name);
-        declaredRegs.push(name);
-      }
-    }
-  }
-  if (declaredRegs.length === 0) return null;
-
-  const usedIdents = new Set();
-  if (sigIdx >= 0) collectAllIdents(recs[sigIdx].code, usedIdents);
-  for (let i = startIdx; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || r.blank || r.removed) continue;
-    const code = r.code;
-    if (isPreludeBufferLine(code) || code.trimStart().startsWith('//')) continue;
-    collectAllIdents(code, usedIdents);
-  }
-
-  const renameMap = new Map();
-  let nextLocal = 1;
-  for (let i = 0; i < declaredRegs.length; i++) {
-    const reg = declaredRegs[i];
-    let target;
-    if (reg === 'sp') {
-      target = 'stack_ptr';
-      let k = 1;
-      while (usedIdents.has(target)) target = `stack_ptr_${k++}`;
-    } else {
-      do { target = `local_${nextLocal++}`; } while (usedIdents.has(target));
-    }
-    renameMap.set(reg, target);
-    usedIdents.add(target);
-  }
-  return renameMap.size > 0 ? renameMap : null;
-}
-
-function replaceIdentifiers(code, renameMap, firstCharCodes = null) {
+function replaceIdentifiers(code, renameMap) {
   let out = '';
   let last = 0;
   const len = code.length;
@@ -967,7 +977,7 @@ function replaceIdentifiers(code, renameMap, firstCharCodes = null) {
       const start = i;
       i++;
       while (i < len && isIdentCharCode(code.charCodeAt(i))) i++;
-      if (!firstCharCodes || firstCharCodes.has(c)) {
+      if (c === 118 /* v */ || c === 97 /* a */) {
         const tok = code.slice(start, i);
         const repl = renameMap.get(tok);
         if (repl !== undefined && !isMemberOrScopeAccess(code, start)) {
@@ -1027,46 +1037,25 @@ function run(recs, options) {
     : null;
 
   const hasLookups = lookupStr !== null || lookupSym !== null;
-  const quickRe = hasLookups ? INTERESTING_LINE_RE : INTERESTING_HEX_ONLY_RE;
 
-  // Validate record shapes once up front so pre-scans stay safe and linear.
-  for (let i = 0; i < recs.length; i++) {
-    const r = recs[i];
-    if (!r || typeof r !== 'object') bail();
-    if (r.blank || r.removed) continue;
-    if (typeof r.code !== 'string') bail();
-    if (r.lits != null && !Array.isArray(r.lits)) bail();
-    if (r.cmt != null && typeof r.cmt !== 'string') bail();
-  }
-
-  // 5, 6 & 7. Pre-compute O(N) identifier normalizations (mixed arg0/a1 params, local vN compaction, raw reg locals).
-  const sigIdx = findSignatureRecordIndex(recs);
-  const argPlan = buildMixedArgRenamePlan(recs, sigIdx);
+  // Single-pass validation + signature lookup, followed by single-pass identifier pre-scan.
+  const sigIdx = validateAndFindSignatureIndex(recs);
   const bodyStartIdx = sigIdx >= 0 ? sigIdx + 1 : 0;
-  const localRenameMap = buildLocalVarRenameMap(recs, bodyStartIdx, sigIdx);
-  const regRenameMap = buildRegisterLocalRenameMap(recs, bodyStartIdx, sigIdx);
-  let bodyRenameMap = null;
-  if (localRenameMap || argPlan || regRenameMap) {
-    bodyRenameMap = new Map();
-    if (localRenameMap) for (const [k, v] of localRenameMap) bodyRenameMap.set(k, v);
-    if (regRenameMap) for (const [k, v] of regRenameMap) if (!bodyRenameMap.has(k)) bodyRenameMap.set(k, v);
-    if (argPlan) for (const [k, v] of argPlan.renameMap) bodyRenameMap.set(k, v);
-  }
-  let bodyRenameFirstChars = null;
-  if (bodyRenameMap && bodyRenameMap.size > 0) {
-    bodyRenameFirstChars = new Set();
-    for (const k of bodyRenameMap.keys()) bodyRenameFirstChars.add(k.charCodeAt(0));
-  }
+  const { argPlan, bodyRenameMap } = buildIdentifierRenamePlans(recs, bodyStartIdx, sigIdx);
 
-  let anyChanged = false;
-  const out = new Array(recs.length);
+  let out = null;
+  const writeChanged = (idx, nextRec) => {
+    if (out === null) {
+      out = recs.slice();
+    }
+    out[idx] = nextRec;
+  };
   // Straight-line basic-block map from local/param name -> quoted C string literal.
   let strVars = null;
 
   for (let idx = 0; idx < recs.length; idx++) {
     const r = recs[idx];
     if (r.blank || r.removed) {
-      out[idx] = r;
       continue;
     }
 
@@ -1090,7 +1079,7 @@ function run(recs, options) {
       } else if (bodyRenameMap && idx >= bodyStartIdx) {
         const t = code.trimStart();
         if (!t.startsWith('//') && !STORAGE_SKIP_RE.test(t)) {
-          code = replaceIdentifiers(code, bodyRenameMap, bodyRenameFirstChars);
+          code = replaceIdentifiers(code, bodyRenameMap);
         }
       }
     }
@@ -1101,15 +1090,12 @@ function run(recs, options) {
     }
 
     // Standalone comment lines: only annotate helper-page `sub_XXXX` listings inline, never attach duplicate `//`.
-    if (!isPreludeBuf && code.trimStart().startsWith('//')) {
+    if (!isPreludeBuf && startsWithLineComment(code)) {
       if (lookupSym) {
         code = annotateHelperPageComment(code, lookupSym);
       }
       if (code !== origCode || cmt !== origCmt) {
-        anyChanged = true;
-        out[idx] = { ...r, code, lits, cmt };
-      } else {
-        out[idx] = r;
+        writeChanged(idx, { ...r, code, lits, cmt });
       }
       continue;
     }
@@ -1118,12 +1104,12 @@ function run(recs, options) {
     // unless a tracked straight-line string-pointer variable or string literal assignment is active.
     const hasTrackedStrVars = strVars !== null && strVars.size > 0;
     const hasExistingLit = lits.length > 0 && code.indexOf('__hexlit') !== -1;
-    if (isPreludeBuf || (!quickRe.test(code) && !hasTrackedStrVars && !hasExistingLit)) {
+    const hasInteresting = hasLookups
+      ? (code.indexOf('0x') !== -1 || code.indexOf('0X') !== -1 || code.indexOf('global_') !== -1 || code.indexOf('sub_') !== -1)
+      : (code.indexOf('0x') !== -1 || code.indexOf('0X') !== -1);
+    if (isPreludeBuf || (!hasInteresting && !hasTrackedStrVars && !hasExistingLit)) {
       if (code !== origCode || cmt !== origCmt) {
-        anyChanged = true;
-        out[idx] = { ...r, code, lits, cmt };
-      } else {
-        out[idx] = r;
+        writeChanged(idx, { ...r, code, lits, cmt });
       }
       continue;
     }
@@ -1132,9 +1118,39 @@ function run(recs, options) {
     if (hasTrackedStrVars) {
       const t0 = code.trimStart();
       const fc = t0.length > 0 ? t0.charCodeAt(0) : 0;
-      isBlockBoundary = fc === 123 /* { */ || fc === 125 /* } */
-        || CTRL_HEAD_RE.test(t0) || LABEL_LINE_RE.test(t0);
-      if (isBlockBoundary) strVars.clear();
+      const isDoHead = t0 === 'do' || t0 === 'do {';
+      if (isDoHead) {
+        let openIdx = t0 === 'do {' ? idx : -1;
+        if (openIdx < 0) {
+          for (let n = idx + 1; n < recs.length; n++) {
+            const rn = recs[n];
+            if (!rn || rn.blank || rn.removed) continue;
+            if (rn.code.trim() === '{') openIdx = n;
+            break;
+          }
+        }
+        if (openIdx >= 0) {
+          pruneMutatedStrVarsInBlock(recs, openIdx, strVars);
+        } else {
+          strVars.clear();
+        }
+        isBlockBoundary = true;
+      } else if (fc === 123 /* { */ && t0 === '{') {
+        // Opening `{` immediately after `do` already pruned strVars above; keep surviving invariant vars.
+        let prevNonBlank = null;
+        for (let p = idx - 1; p >= 0; p--) {
+          const rp = recs[p];
+          if (!rp || rp.blank || rp.removed) continue;
+          prevNonBlank = rp.code.trim();
+          break;
+        }
+        isBlockBoundary = true;
+        if (prevNonBlank !== 'do') strVars.clear();
+      } else {
+        isBlockBoundary = fc === 123 /* { */ || fc === 125 /* } */
+          || CTRL_HEAD_RE.test(t0) || LABEL_LINE_RE.test(t0);
+        if (isBlockBoundary) strVars.clear();
+      }
     }
 
     const hexFlags = scanHexFlags(code);
@@ -1474,7 +1490,23 @@ function run(recs, options) {
       }
     }
 
-    if (!cmt && (hexFlags & HEX_16_ASCII) !== 0 && (code.indexOf('==') !== -1 || code.indexOf('!=') !== -1)) {
+    if (!cmt && (hexFlags & HEX_16_ASCII) !== 0
+        && (code.indexOf('==') !== -1 || code.indexOf('!=') !== -1 || code.indexOf('^') !== -1)) {
+      const decodedHits = [];
+      if (code.indexOf('|') !== -1 && code.indexOf('^') !== -1) {
+        OR_FOLD_HEX_RE.lastIndex = 0;
+        let m;
+        while ((m = OR_FOLD_HEX_RE.exec(code)) !== null) {
+          const va = parseHexBigInt(m[1]);
+          const vb = parseHexBigInt(m[2]);
+          if (va == null || vb == null || (va & vb) !== 0n) continue;
+          const comb = va | vb;
+          if (comb <= 0xFFFFFFFFFFFFn || comb > 0xFFFFFFFFFFFFFFFFn) continue;
+          if (annotatedAddresses && annotatedAddresses.has(comb)) continue;
+          const decoded = decodeLittleEndianAsciiBigInt(comb, 8);
+          if (decoded) decodedHits.push({ pos: m.index, text: decoded });
+        }
+      }
       CMP_HEX16_RE.lastIndex = 0;
       let m;
       while ((m = CMP_HEX16_RE.exec(code)) !== null) {
@@ -1482,150 +1514,22 @@ function run(recs, options) {
         const v = parseHexBigInt(raw);
         if (v != null && annotatedAddresses && annotatedAddresses.has(v)) continue;
         const decoded = decodeLittleEndianAscii8(raw);
-        if (decoded) {
-          cmt = `// ${decoded}`;
-          break;
+        if (decoded) decodedHits.push({ pos: m.index, text: decoded });
+      }
+      if (decodedHits.length > 0) {
+        decodedHits.sort((a, b) => a.pos - b.pos);
+        const unique = [];
+        for (let di = 0; di < decodedHits.length && unique.length < 3; di++) {
+          if (!unique.includes(decodedHits[di].text)) unique.push(decodedHits[di].text);
         }
+        cmt = `// ${unique.join(', ')}`;
       }
     }
 
     if (code !== origCode || lits !== origLits || cmt !== origCmt) {
-      anyChanged = true;
-      out[idx] = { ...r, code, lits, cmt };
-    } else {
-      out[idx] = r;
+      writeChanged(idx, { ...r, code, lits, cmt });
     }
   }
 
-  // Semantic naming for reexecutable output: give loop counters (i/j/k),
-  // accumulators (sum/acc), return values (res/ret), and secondary v2..v31 temps
-  // clean C names that do not collide with ARM64 NEON register names v0..v31.
-  if (opts.reexecutable === true && out.length > 0 && out.length <= 1200) {
-    const usedIds = new Set(KEYWORDS);
-    for (const tw of TYPE_WORDS) usedIds.add(tw);
-    for (const r of out) {
-      if (!r || r.blank || !r.code) continue;
-      for (const m of r.code.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) usedIds.add(m[1]);
-    }
-    const declaredV = [];
-    const seenV = new Set();
-    for (const r of out) {
-      if (!r || r.blank || !r.code) continue;
-      const dm = /^(?:(?:unsigned|signed|const|volatile|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*\s+\*?\s*(.+);$/.exec(r.code.trim());
-      if (!dm) continue;
-      for (const vm of dm[1].matchAll(/\b(v(?:[1-9]|[12][0-9]|3[01]))\b/g)) {
-        const name = vm[1];
-        if (!seenV.has(name)) {
-          seenV.add(name);
-          declaredV.push(name);
-        }
-      }
-    }
-    if (declaredV.length >= 3) {
-      const allCode = out.filter((r) => r && !r.blank && r.code).map((r) => r.code).join('\n');
-      const alloc = (candidates, prefix) => {
-        for (const c of candidates) {
-          if (!usedIds.has(c)) { usedIds.add(c); return c; }
-        }
-        let idx = 1;
-        while (usedIds.has(`${prefix}${idx}`)) idx++;
-        const chosen = `${prefix}${idx}`;
-        usedIds.add(chosen);
-        return chosen;
-      };
-      const semRename = new Map();
-      for (const name of declaredV) {
-        const num = Number(name.slice(1));
-        const esc = name;
-        const isLoop = new RegExp(`\\bfor\\s*\\(\\s*${esc}\\b|(?:\\+\\+|--)\\s*${esc}\\b|\\b${esc}\\s*(?:\\+\\+|--)`).test(allCode);
-        if (num === 1 || (num === 2 && isLoop)) continue;
-        const isAcc = new RegExp(`\\b${esc}\\s*(?:\\+=|-=|\\*=|\\|=|&=|\\^=)`).test(allCode);
-        const isRet = new RegExp(`\\breturn\\s+(?:\\([^()]+\\)\\s*)*${esc}\\s*;`).test(allCode);
-        if (isLoop) {
-          semRename.set(name, alloc(['i', 'j', 'k', 'idx', 'cnt'], 'idx'));
-        } else if (isAcc) {
-          semRename.set(name, alloc(['sum', 'acc', 'total'], 'acc'));
-        } else if (isRet) {
-          semRename.set(name, alloc(['res', 'ret', 'ans'], 'res'));
-        } else {
-          semRename.set(name, alloc([], 't'));
-        }
-      }
-      if (semRename.size > 0) {
-        for (let idx = 0; idx < out.length; idx++) {
-          const r = out[idx];
-          if (!r || r.blank || !r.code) continue;
-          const nextCode = replaceIdentifiers(r.code, semRename);
-          if (nextCode !== r.code) {
-            out[idx] = { ...r, code: nextCode };
-            anyChanged = true;
-          }
-        }
-      }
-    }
-  }
-
-  if (opts.reexecutable === true && out.length > 0 && out.length <= 600) {
-    const work = out.map((r) => (r ? { ...r, lits: Array.isArray(r.lits) ? r.lits.slice() : [] } : r));
-    const hasSig = sigIdx >= 0;
-    const bodySlice = hasSig ? work.slice(sigIdx + 1) : work;
-    const declRecs = [];
-    let minBodyIndent = Infinity;
-    for (let i = 0; i < bodySlice.length; i++) {
-      const r = bodySlice[i];
-      if (!r || r.blank || r.removed) continue;
-      if (Number.isInteger(r.indent) && r.indent < minBodyIndent) minBodyIndent = r.indent;
-    }
-    const bodyIndent = Number.isFinite(minBodyIndent) ? minBodyIndent : 1;
-    for (let i = 0; i < bodySlice.length; i++) {
-      const r = bodySlice[i];
-      if (!r || r.blank || r.removed) continue;
-      if ((r.indent ?? 0) === bodyIndent && extractDeclaredLocals(r.code, r.kind === 'decl')) {
-        declRecs.push(r);
-      }
-    }
-    if (declRecs.length > 0 || bodySlice.length > 0) {
-      const tidyCount = tidyExpressions({
-        recs: bodySlice,
-        declRecs,
-        params: new Map(),
-        ret: '__unknown__',
-        sigRec: hasSig ? work[sigIdx] : null,
-        globalTypes: opts.globalTypes ?? null,
-        reexecutable: true,
-      });
-      if (tidyCount > 0) anyChanged = true;
-    }
-    let finalOut = work;
-    if (hasSig) {
-      const laid = polishLayout(work, {
-        alignComments: false,
-        elideBraces: true,
-        maxVarsPerLine: 6,
-        reexecutable: true,
-      });
-      if (laid) {
-        finalOut = laid;
-        anyChanged = true;
-      }
-    } else if (bodyIndent >= 1 && !work.some((r) => !r.blank && /^(?:#|typedef)/.test((r.code || '').trim()))) {
-      const synthSig = { src: null, indent: bodyIndent - 1, code: 'void __hex_fn(void)', lits: [], cmt: '', kind: 'sig', blank: false };
-      const synthOpen = { src: null, indent: bodyIndent - 1, code: '{', lits: [], cmt: '', kind: null, blank: false };
-      const synthClose = { src: null, indent: bodyIndent - 1, code: '}', lits: [], cmt: '', kind: null, blank: false };
-      const laid = polishLayout([synthSig, synthOpen, ...work, synthClose], {
-        alignComments: false,
-        elideBraces: true,
-        maxVarsPerLine: 6,
-        bodyIndent,
-        reexecutable: true,
-      });
-      if (laid && laid.length >= 3) {
-        finalOut = laid.slice(2, -1);
-        anyChanged = true;
-      }
-    }
-    return anyChanged ? finalOut : null;
-  }
-
-  return anyChanged ? out : null;
+  return out;
 }

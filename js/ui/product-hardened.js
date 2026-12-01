@@ -357,10 +357,29 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   s.body.append(content);
 
   const signal = signalOf(meta);
-  (async () => {
+  let overviewController = null;
+  const loadOverview = async () => {
+    if (overviewDisposed || signal?.aborted) return;
+    overviewController?.abort('overview-refreshed');
+    const localController = new AbortController();
+    overviewController = localController;
+    const onParentAbort = () => {
+      if (!localController.signal.aborted) localController.abort(signal?.reason || 'route-aborted');
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onParentAbort();
+        return;
+      }
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
     try {
-      const result = await withCurrentSnapshot(queries, signal, (snapshot) => queries.classification(snapshot, address, { signal }));
-      if (overviewDisposed || signal?.aborted) return;
+      const result = await withCurrentSnapshot(
+        queries,
+        localController.signal,
+        (snapshot) => queries.classification(snapshot, address, { signal: localController.signal }),
+      );
+      if (overviewDisposed || localController.signal.aborted || signal?.aborted) return;
       const value = result.value || {};
       const grid = h('div', 'ui-card-grid');
       const identity = card(text('コードの分類', 'Code identity'), {
@@ -428,14 +447,27 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       grid.append(next.root);
       content.replaceChildren(grid);
     } catch (error) {
-      if (!overviewDisposed && !signal?.aborted) {
+      if (!overviewDisposed && !localController.signal.aborted && !signal?.aborted) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) content.replaceChildren(renderBinaryUnboundCard(app));
         else content.replaceChildren(errorState(text('分類を表示できませんでした', 'Could not render classification'), String(error?.message || error)));
       }
+    } finally {
+      if (signal) signal.removeEventListener('abort', onParentAbort);
     }
-  })();
+  };
+  const onAnalysisPropagated = (e) => {
+    if (overviewDisposed || signal?.aborted) return;
+    const detail = e?.detail || {};
+    const affected = Boolean(detail.bulk)
+      || (Array.isArray(detail.affectedAddrs) && detail.affectedAddrs.some((a) => safeNonNegativeBigInt(a) === address));
+    if (!affected) return;
+    syncLiveName();
+    void loadOverview();
+  };
+  document.addEventListener('hex:analysis-propagated', onAnalysisPropagated);
+  void loadOverview();
 
-  return { root:s.root, dispose:() => { overviewDisposed = true; tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
+  return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
 function renderCanonicalClaims(app, router, route, meta, queries) {

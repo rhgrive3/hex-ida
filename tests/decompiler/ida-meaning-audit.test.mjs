@@ -1872,3 +1872,766 @@ test('W5-S2: isSimpleStmt semicolon guard prevents dead-store elimination of mul
   assert.match(out, /a\s*=\s*1;\s*side_effect\(a\);/);
   assert.match(out, /side_effect\(a\)/);
 });
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 17. Wave 6 — O0 Casts, PtrParams, Cache Isolation & Large-Function Guards
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+test('W6-C1: signed comparison (int)u32 < 0 on mixed-use unsigned int param keeps (int) cast', () => {
+  const src = `unsigned int w6_signed_cmp_u32(unsigned int u32)
+{
+    if ((int)u32 < 0) {
+        return u32 >> 1;
+    }
+    return u32 / 3u;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_signed_cmp_u32\s*\(/.test(l)) ?? '';
+  // u32 is used with unsigned right-shift and unsigned division, so it stays unsigned;
+  // stripping `(int)` turns `(int)u32 < 0` into always-false `u32 < 0`.
+  assert.match(sig, /unsigned int\s+u32\b/);
+  assert.match(out, /\(int\)\s*u32\s*<\s*0/);
+  assert.doesNotMatch(out, /(?<!\(int\)\s*)(?<!\(int\))\bu32\s*<\s*0/);
+});
+
+test('W6-C2: unsigned comparison (unsigned int)i32 >= 0x80000000u and >= bound on signed int keep unsigned semantics', () => {
+  const src = `int w6_unsigned_cmp_i32(int i32, int bound)
+{
+    if ((unsigned int)i32 >= 0x80000000u) {
+        return 1;
+    }
+    if ((unsigned int)i32 >= (unsigned int)bound) {
+        return 2;
+    }
+    return i32 / 2;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_unsigned_cmp_i32\s*\(/.test(l)) ?? '';
+  assert.match(sig, /\bint\s+i32\b/);
+  // Unsigned literal suffix `u` or `(unsigned int)` cast must survive on the 0x80000000 boundary.
+  assert.match(out, /(?:\(unsigned int\)\s*i32\s*>=\s*0x80000000u?|i32\s*>=\s*0x80000000u)/);
+  // Against signed `int bound`, `(unsigned int)` MUST survive so negative `i32` compares as unsigned.
+  assert.match(out, /\(unsigned int\)\s*i32\s*>=\s*(?:\(unsigned int\)\s*)?bound/);
+});
+
+test('W6-C3: 64-bit arithmetic after 32-bit truncation (uint32_t)(a1 + a2) preserves low-32 truncation', () => {
+  const src = `uint64 w6_trunc32_then_u64_add(uint64 a1, uint64 a2)
+{
+    uint64 x8 = (uint32_t)(a1 + a2);
+    uint64 hi = a1 >> 32;
+    return (x8 << 1) + hi + 1ULL;
+}`;
+  const out = run(src);
+  // Stripping the 32-bit truncation leaks upper 32 bits of `a1` into `(x8 << 1)`.
+  assert.match(out, /\((?:unsigned int|uint32_t)\)\s*\(\s*a1\s*\+\s*a2\s*\)/);
+  assert.doesNotMatch(out, /return\s+\(\s*\(\s*a1\s*\+\s*a2\s*\)\s*<<\s*1\s*\)/);
+});
+
+test('W6-C4: 64-bit right shift after 32-bit truncation (uint32_t)a1 preserves low-32 truncation', () => {
+  const src = `uint64 w6_trunc32_then_u64_shr(uint64 a1)
+{
+    uint64 x8 = (uint32_t)a1;
+    uint64 hi = a1 >> 32;
+    return (x8 >> 4) + hi;
+}`;
+  const out = run(src);
+  // Without 32-bit truncation, bits 32..35 of `a1` would shift down into bits 28..31.
+  assert.match(out, /\((?:unsigned int|uint32_t)\)\s*a1/);
+  assert.doesNotMatch(out, /return\s+\(\s*a1\s*>>\s*4\s*\)/);
+});
+
+test('W6-C5: POSIX extern uint64 open/read/write calls retain (int) cast on signed error checks', () => {
+  const src = `extern uint64 open();
+extern uint64 read();
+extern uint64 write();
+extern uint64 close();
+uint64 w6_posix_extern_u64(uint64 path, uint64 buf, uint64 len)
+{
+    int fd = (int)open(path, 0);
+    if (fd < 0) {
+        return (uint64)-1;
+    }
+    if ((int)read(fd, buf, len) < 0) {
+        close(fd);
+        return (uint64)-1;
+    }
+    if ((int)write(fd, buf, len) >= 0) {
+        close(fd);
+        return 0;
+    }
+    close(fd);
+    return (uint64)-1;
+}`;
+  const styled = run(src);
+  assert.match(styled, /\(int\)\s*read\(/);
+  assert.match(styled, /\(int\)\s*write\(/);
+  assert.doesNotMatch(styled, /if\s*\(\s*read\([^)]*\)\s*<\s*0\s*\)/);
+  assert.doesNotMatch(styled, /if\s*\(\s*write\([^)]*\)\s*>=\s*0\s*\)/);
+
+  const { code: lifted, applied } = liftReexecutableText(src);
+  assert.equal(applied, true);
+  assert.match(lifted, /\(int\)\s*open\(/);
+  assert.match(lifted, /\(int\)\s*read\(/);
+  assert.match(lifted, /\(int\)\s*write\(/);
+  assert.doesNotMatch(lifted, /if\s*\(\s*read\([^)]*\)\s*<\s*0\s*\)/);
+  assert.doesNotMatch(lifted, /if\s*\(\s*write\([^)]*\)\s*>=\s*0\s*\)/);
+});
+
+test('W6-C6: narrow-width (uint8_t) cast is preserved in equality check and arithmetic on unsigned int', () => {
+  const src = `int w6_narrow_u8_cast(unsigned int a1)
+{
+    if ((uint8_t)a1 == 0) {
+        return 1;
+    }
+    return (uint8_t)a1 + 1;
+}`;
+  const out = run(src);
+  // For a1 = 0x100, `(uint8_t)a1 == 0` is true while `a1 == 0` is false.
+  assert.match(out, /\((?:unsigned __int8|uint8_t|_BYTE)\)\s*a1\s*==\s*0/);
+  assert.match(out, /\((?:unsigned __int8|uint8_t|_BYTE)\)\s*a1\s*\+\s*1/);
+  assert.doesNotMatch(out, /(?<!\))\ba1\s*==\s*0/);
+});
+
+test('W6-C7: narrow-width (int16_t) sign-extending cast is preserved in sign check and arithmetic shift', () => {
+  const src = `int w6_narrow_i16_cast(int a1)
+{
+    if ((int16_t)a1 < 0) {
+        return (int16_t)a1 >> 2;
+    }
+    return (int16_t)a1;
+}`;
+  const out = run(src);
+  // For a1 = 0x8000, `(int16_t)a1` is -32768 (< 0), whereas `a1` is +32768 (> 0).
+  assert.match(out, /\((?:__int16|int16_t|short)\)\s*a1\s*<\s*0/);
+  assert.match(out, /\((?:__int16|int16_t|short)\)\s*a1\s*>>\s*2/);
+  assert.doesNotMatch(out, /(?<!\))\ba1\s*<\s*0/);
+});
+
+test('W6-P1: declaration initializer RHS multiplication 4 * a2 prevents false pointer promotion (W4-G3 variant)', () => {
+  const src = `uint32_t w6_decl_init_mul_no_ptr(uint64 a1, uint64 a2)
+{
+    uint64 addr = a1 + 4 * a2;
+    uint32_t v1 = *(uint32_t *)addr;
+    uint32_t v2 = *(uint32_t *)a2;
+    return v1 + v2;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_decl_init_mul_no_ptr\s*\(/.test(l)) ?? '';
+  // `4 * a2` inside a declaration initializer RHS forbids promoting `a2` to a pointer.
+  assert.doesNotMatch(sig, /\*\s*a2\b/);
+});
+
+test('W6-P2: declaration initializer RHS bitwise ops on a2 prevent false pointer promotion', () => {
+  const src = `uint32_t w6_decl_init_bitops_no_ptr(uint64 a1, uint64 a2)
+{
+    uint64 masked = a2 & 0xFF;
+    uint64 shifted = a2 << 3;
+    uint32_t v1 = *(uint32_t *)(a1 + shifted);
+    uint32_t v2 = *(uint32_t *)a2;
+    return v1 + v2 + (uint32_t)masked;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_decl_init_bitops_no_ptr\s*\(/.test(l)) ?? '';
+  // C forbids `&` and `<<` on pointer operands; `a2` must remain an integer type.
+  assert.doesNotMatch(sig, /\*\s*a2\b/);
+});
+
+test('W6-P3: O0 stack spill of mixed int/pointer param keeps parameter as integer', () => {
+  const src = `uint64 w6_o0_stack_spill_mixed_param(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x8 = 0;
+    uint32_t x9 = 0;
+    sp = sp - 32;
+    *(uint64 *)((uintptr_t)(sp) + 8) = a1;
+    x8 = *(uint64 *)((uintptr_t)(sp) + 8);
+    x9 = *(uint32_t *)x8;
+    x8 = (*(uint64 *)((uintptr_t)(sp) + 8) >> 3) ^ 0x55;
+    sp = sp + 32;
+    return x8 + x9;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_o0_stack_spill_mixed_param\s*\(/.test(l)) ?? '';
+  // After stack slot promotion, `a1` is both dereferenced and shifted/XORed; must stay integer.
+  assert.doesNotMatch(sig, /\*\s*a1\b/);
+  assert.match(out, />>\s*3/);
+  assert.match(out, /\^\s*0x55/);
+});
+
+test('W6-P4: size_t length parameter in memcpy/memset is never promoted to a pointer', () => {
+  const src = `void *w6_memcpy_size_t_no_ptr(uint64 a1, uint64 a2, uint64 a3)
+{
+    memcpy(a1, a2, a3);
+    memset(a1, 0, a3);
+    return (void *)a1;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_memcpy_size_t_no_ptr\s*\(/.test(l)) ?? '';
+  // `a3` is the byte count (`size_t`) for memcpy/memset and must NEVER become a pointer.
+  assert.doesNotMatch(sig, /\*\s*a3\b/);
+  assert.match(out, /memcpy\(\s*a1\s*,\s*a2\s*,\s*a3\s*\)/);
+  assert.match(out, /memset\(\s*a1\s*,\s*0\s*,\s*a3\s*\)/);
+});
+
+test('W6-P5: size_t count parameter in read/write is never promoted to a pointer', () => {
+  const src = `int64_t w6_read_write_size_t_no_ptr(int a1, uint64 a2, uint64 a3)
+{
+    int64_t n = read(a1, a2, a3);
+    if (n > 0) {
+        return write(a1, a2, a3);
+    }
+    return n;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_read_write_size_t_no_ptr\s*\(/.test(l)) ?? '';
+  // `a1` (fd) and `a3` (size_t count) must remain non-pointers.
+  assert.doesNotMatch(sig, /\*\s*a1\b/);
+  assert.doesNotMatch(sig, /\*\s*a3\b/);
+  assert.match(out, /read\(\s*a1\s*,\s*a2\s*,\s*a3\s*\)/);
+  assert.match(out, /write\(\s*a1\s*,\s*a2\s*,\s*a3\s*\)/);
+});
+
+test('W6-P6: modulo and division on uint64 parameter prevent pointer promotion even when dereferenced', () => {
+  const src = `uint32_t w6_mod_div_no_ptr(uint64 a1, uint64 a2)
+{
+    uint64 rem = a2 % 8;
+    uint64 q = a2 / 4;
+    uint32_t v = *(uint32_t *)a2;
+    return v + (uint32_t)(rem + q + *(uint32_t *)a1);
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w6_mod_div_no_ptr\s*\(/.test(l)) ?? '';
+  // C forbids `%` and `/` on pointers; `a2` must remain an integer.
+  assert.doesNotMatch(sig, /\*\s*a2\b/);
+});
+
+test('W6-L1: consecutive idaStyleText calls on distinct functions do not leak variable names or types across calls', () => {
+  const fnAlpha = `int w6_cache_alpha(char *alpha_ptr, int alpha_len)
+{
+    int alpha_sum = 0;
+    for (int alpha_idx = 0; alpha_idx < alpha_len; alpha_idx = alpha_idx + 1) {
+        alpha_sum = alpha_sum + alpha_ptr[alpha_idx];
+    }
+    return alpha_sum;
+}`;
+  const fnBeta = `uint64 w6_cache_beta(uint64 beta_val, uint64 beta_mask)
+{
+    uint64 beta_res = (beta_val & beta_mask) ^ 0x1234ULL;
+    return beta_res + 7;
+}`;
+  const outAlpha = run(fnAlpha);
+  const outBeta = run(fnBeta);
+  const outAlphaAgain = run(fnAlpha);
+
+  assert.match(outAlpha, /w6_cache_alpha/);
+  assert.match(outAlpha, /alpha_ptr/);
+  assert.doesNotMatch(outAlpha, /beta_val|beta_mask|beta_res/);
+
+  assert.match(outBeta, /w6_cache_beta/);
+  assert.match(outBeta, /beta_val/);
+  assert.doesNotMatch(outBeta, /alpha_ptr|alpha_len|alpha_sum|alpha_idx|char\s*\*/);
+
+  // Repeat call on fnAlpha must remain deterministic and unpolluted by fnBeta.
+  assert.equal(outAlphaAgain, outAlpha);
+});
+
+test('W6-L2: consecutive idaStyleText calls on identically named functions with different signatures do not return stale cache', () => {
+  const fnV1 = `int w6_same_name_fn(int a1)
+{
+    return a1 + 111;
+}`;
+  const fnV2 = `uint64 w6_same_name_fn(uint64 a1, uint64 a2)
+{
+    return (a1 ^ a2) + 222;
+}`;
+  const out1 = run(fnV1);
+  const out2 = run(fnV2);
+
+  assert.match(out1, /\b111\b/);
+  assert.doesNotMatch(out1, /\b222\b/);
+  assert.doesNotMatch(out1, /\ba2\b/);
+
+  assert.match(out2, /\b222\b/);
+  assert.match(out2, /\ba2\b/);
+  assert.doesNotMatch(out2, /\b111\b/);
+});
+
+test('W6-L3: consecutive idaStyleText and liftReexecutableText calls on the same input do not cross-contaminate caches', () => {
+  const src = `uint64 w6_mode_isolation(uint64 a1, uint64 a2)
+{
+    uint32_t x8 = *(uint32_t *)((uintptr_t)(a1) + 4);
+    uint32_t x9 = *(uint32_t *)((uintptr_t)(a2) + 8);
+    return (uint64)x8 + x9;
+}`;
+  const styled1 = run(src);
+  const lifted = liftReexecutableText(src).code;
+  const styled2 = run(src);
+
+  // Re-executable lift MUST keep `uint64` ABI params and `(uintptr_t)` casts.
+  assert.match(lifted, /uint64 w6_mode_isolation\(uint64 a1, uint64 a2\)/);
+  assert.match(lifted, /\(uintptr_t\)/);
+  // Display style pass must remain deterministic before and after re-executable lifting.
+  assert.equal(styled2, styled1);
+});
+
+test('W6-L4: large synthetic function (>500 lines) preserves semantic markers and completes quickly', () => {
+  const lines = [
+    'int w6_large_synthetic_fn(int *arr, int n)',
+    '{',
+    '    int acc = 0;',
+    '    int tmp = 0;',
+    '    mark_start(n);',
+  ];
+  for (let i = 0; i < 135; i++) {
+    lines.push(`    tmp = arr[${i}] + ${i + 1};`);
+    lines.push(`    if (tmp > ${i * 2}) {`);
+    lines.push('        acc = acc + tmp;');
+    lines.push('    }');
+    if (i === 67) {
+      lines.push('    mark_middle(acc);');
+    }
+  }
+  lines.push('    mark_end(acc);');
+  lines.push('    return acc;');
+  lines.push('}');
+  assert.ok(lines.length > 500, `expected >500 input lines, got ${lines.length}`);
+
+  const src = lines.join('\n');
+  const t0 = performance.now();
+  const out = run(src);
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(elapsedMs < 10000, `large synthetic function took too long: ${elapsedMs.toFixed(1)}ms`);
+  const posStart = out.indexOf('mark_start(');
+  const posMid = out.indexOf('mark_middle(');
+  const posEnd = out.indexOf('mark_end(');
+  const posRet = out.lastIndexOf('return ');
+  assert.ok(posStart >= 0 && posMid > posStart && posEnd > posMid && posRet > posEnd,
+    'expected mark_start -> mark_middle -> mark_end -> return in exact order');
+  assert.match(out, /arr\[0\]/);
+  assert.match(out, /arr\[134\]/);
+});
+
+test('W6-L5: label boundary LABEL_JOIN prevents dead-store elimination and constant forwarding across jump targets', () => {
+  const src = `int w6_label_cross_guard(int a1, int a2, int *out_p)
+{
+    int acc = 0;
+    if (a1 == 1) {
+        acc = 11;
+        *out_p = 100;
+        goto LABEL_JOIN;
+    }
+    if (a1 == 2) {
+        acc = 22;
+        *out_p = 200;
+        goto LABEL_JOIN;
+    }
+    acc = 33;
+    *out_p = 300;
+LABEL_JOIN:
+    audit_log(acc, *out_p);
+    acc = acc + a2;
+    return acc;
+}`;
+  const out = run(src);
+  // Every branch assignment before LABEL_JOIN must survive; `audit_log(acc, *out_p)` must NOT fold to `33, 300`.
+  assert.match(out, /LABEL_JOIN:/);
+  assert.match(out, /\*out_p\s*=\s*100\s*;/);
+  assert.match(out, /\*out_p\s*=\s*200\s*;/);
+  assert.match(out, /\*out_p\s*=\s*300\s*;/);
+  assert.match(out, /audit_log\(\s*acc\s*,\s*\*out_p\s*\)/);
+  assert.doesNotMatch(out, /audit_log\(\s*33\s*,/);
+});
+
+test('W6-L6: side-effect ordering preserves interleaved memory stores and sequential external calls', () => {
+  const src = `int w6_side_effect_order(int *p)
+{
+    int a = 0;
+    int b = 0;
+    *p = 1;
+    a = log_val(*p);
+    *p = 2;
+    b = log_val(*p);
+    step_a(a);
+    step_b(b);
+    step_c(a + b);
+    return a + b;
+}`;
+  const out = run(src);
+  const iStore1 = out.indexOf('*p = 1;');
+  const iLog1 = out.indexOf('log_val(*p)');
+  const iStore2 = out.indexOf('*p = 2;');
+  const iLog2 = out.lastIndexOf('log_val(*p)');
+  const iStepA = out.indexOf('step_a(');
+  const iStepB = out.indexOf('step_b(');
+  const iStepC = out.indexOf('step_c(');
+
+  assert.ok(iStore1 >= 0 && iLog1 > iStore1, '*p = 1 must precede first log_val(*p)');
+  assert.ok(iStore2 > iLog1 && iLog2 > iStore2, '*p = 2 must occur between the two log_val(*p) calls');
+  assert.ok(iStepA > iLog2 && iStepB > iStepA && iStepC > iStepB,
+    'step_a, step_b, step_c must remain in strict sequential order');
+});
+
+test('W6-L7: short-circuit && preserves null check before dereferencing side-effect call', () => {
+  const src = `int w6_short_circuit(int *a1)
+{
+    if (a1 != 0 && side_effect_check(*a1) != 0) {
+        return 1;
+    }
+    return 0;
+}`;
+  const out = run(src);
+  const posNullCheck = out.search(/a1\s*!=\s*0|!\s*a1\b|\ba1\s*&&/);
+  const posCall = out.indexOf('side_effect_check(*a1)');
+  // Null check must appear strictly before `side_effect_check(*a1)` so NULL is never dereferenced.
+  assert.ok(posNullCheck >= 0, 'expected null check on a1 to be preserved');
+  assert.ok(posCall > posNullCheck, 'side_effect_check(*a1) must stay guarded after null check');
+});
+
+test('W6-L8: pre-call argument snapshot prev = *p across *p = prev + 1 keeps old and new values distinct', () => {
+  const src = `int w6_pre_call_snapshot(int *p)
+{
+    int prev = *p;
+    *p = prev + 1;
+    return consume(prev, *p);
+}`;
+  const out = run(src);
+  // Forwarding `prev -> *p` across `*p = prev + 1;` would pass the mutated value twice: `consume(*p, *p)`.
+  assert.doesNotMatch(out, /consume\(\s*\*p\s*,\s*\*p\s*\)/);
+  assert.match(out, /consume\(\s*(?:prev|v\d+)\s*,\s*\*p\s*\)/);
+});
+
+test('W6-R1: dropRedundantParens preserves parens in (T)((U *)buf)[idx] so [] binds to cast pointer, not buf', () => {
+  const src = `unsigned char w6_cast_subscript(unsigned int a1)
+{
+    unsigned int stack_buf[24] = {0};
+    stack_buf[0] = a1;
+    return (unsigned char)((unsigned char *)stack_buf)[55];
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /\(unsigned __int8 \*\)stack_buf\[55\]/);
+  assert.match(out, /\(\((?:unsigned char|unsigned __int8) \*\)stack_buf\)\[55\]|\*\(_BYTE \*\)/);
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 7. Wave 7 Adversarial Meaning Audit (W7-L1 / W7-L2 / W7-L3 / W7-L6)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* --- 7.1 W7-L1 (ida-frame.js): _QWORD/_DWORD stack_buf[] & overlap guards --- */
+
+test('W7-F1: _QWORD stack_buf[] with sub-word ((unsigned __int8 *)stack_buf)[i] preserves cast-pointer parens', () => {
+  const src = `unsigned __int8 w7_qword_subword_parens(unsigned __int64 a1, int i)
+{
+    _QWORD stack_buf[8] = {0};
+    stack_buf[0] = a1;
+    return ((unsigned __int8 *)stack_buf)[i];
+}`;
+  const out = run(src);
+  // Dropping outer parens yields `(unsigned __int8 *)stack_buf[i]`, which indexes by 8 bytes instead of 1.
+  assert.doesNotMatch(out, /\((?:unsigned __int8|unsigned char|_BYTE)\s*\*\)\s*stack_buf\[/);
+  assert.match(out, /\(\((?:unsigned __int8|unsigned char|_BYTE)\s*\*\)stack_buf\)\[i\]|\*\((?:_BYTE|unsigned __int8)\s*\*\)\s*\(/);
+});
+
+test('W7-F2: _DWORD stack_buf[] with sub-word ((unsigned __int8 *)stack_buf)[i + 5] preserves parens and byte offset', () => {
+  const src = `unsigned __int8 w7_dword_subword_parens(unsigned int a1, int i)
+{
+    _DWORD stack_buf[16] = {0};
+    stack_buf[0] = a1;
+    return ((unsigned __int8 *)stack_buf)[i + 5];
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /\((?:unsigned __int8|unsigned char|_BYTE)\s*\*\)\s*stack_buf\[/);
+  assert.match(out, /\(\((?:unsigned __int8|unsigned char|_BYTE)\s*\*\)stack_buf\)\[i \+ 5\]|\*\((?:_BYTE|unsigned __int8)\s*\*\)\s*\(/);
+  assert.match(out, /\b5\b/);
+});
+
+test('W7-F3: escaped stack frame with 8-byte writes and dynamic 1-byte read preserves byte-stride offset', () => {
+  const src = `uint8_t w7_qword_buf_subword_byte(uint64 a1, uint64 a2, int idx)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint8_t x8 = 0;
+    sp = sp - 48;
+    *(uint64 *)((uintptr_t)(sp) + 8) = a1;
+    *(uint64 *)((uintptr_t)(sp) + 16) = a2;
+    *(uint64 *)((uintptr_t)(sp) + 24) = a1 ^ a2;
+    use_buf(sp + 8);
+    x8 = *(uint8_t *)((uintptr_t)(sp) + 8 + idx);
+    sp = sp + 48;
+    return x8;
+}`;
+  const out = run(src);
+  // Must keep a 1-byte read with `idx` at byte stride, never misindexing a _QWORD array by `stack_buf[idx]`.
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.match(out, /\bidx\b/);
+  assert.doesNotMatch(out, /\((?:unsigned __int8|unsigned char|_BYTE)\s*\*\)\s*stack_buf\[/);
+  assert.match(out, /\*\((?:_BYTE|unsigned __int8)\s*\*\)|\(\((?:unsigned __int8|unsigned char|_BYTE)\s*\*\)stack_buf\)\[/);
+});
+
+test('W7-F4: escaped stack frame with 4-byte writes and unaligned 1-byte read at +5 keeps exact byte offset', () => {
+  const src = `uint8_t w7_dword_buf_subword_byte(uint32_t a1, uint32_t a2)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint8_t x8 = 0;
+    sp = sp - 48;
+    *(uint32_t *)((uintptr_t)(sp) + 8) = a1;
+    *(uint32_t *)((uintptr_t)(sp) + 12) = a2;
+    *(uint32_t *)((uintptr_t)(sp) + 16) = a1 + a2;
+    use_buf(sp + 8);
+    x8 = *(uint8_t *)((uintptr_t)(sp) + 13);
+    sp = sp + 48;
+    return x8;
+}`;
+  const out = run(src);
+  // sp+13 is byte offset +5 from sp+8; must never be truncated to element index 1 of a 4-byte array.
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.match(out, /\*\((?:_BYTE|unsigned __int8)\s*\*\)\s*\(stack_buf\s*\+\s*5\)|\(\((?:unsigned __int8|unsigned char|_BYTE)\s*\*\)stack_buf\)\[5\]|\(uintptr_t\)\(sp\)\s*\+\s*13/);
+});
+
+test('W7-F5: overlapping 8-byte write and 4-byte low/high reads stay in shared memory with exact +4 offset', () => {
+  const src = `uint32_t w7_overlap_8_to_pair_4(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    sp = sp - 32;
+    *(uint64 *)((uintptr_t)(sp) + 16) = a1;
+    lo = *(uint32_t *)((uintptr_t)(sp) + 16);
+    hi = *(uint32_t *)((uintptr_t)(sp) + 20);
+    sp = sp + 32;
+    return lo ^ hi;
+}`;
+  const out = run(src);
+  // sp+16 (8-byte write) overlaps sp+16 (4-byte read) and sp+20 (4-byte read).
+  // Must stay in shared memory and must NOT be mispromoted to `_QWORD stack_buf[]` with `stack_buf[1]` (+8 bytes).
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.match(out, /\*\((?:_QWORD|unsigned __int64)\s*\*\)/);
+  assert.doesNotMatch(out, /(?:_QWORD|unsigned __int64)\s+stack_buf\[/);
+  assert.match(out, /\^/);
+});
+
+test('W7-F6: straddling 8-byte read across 4-byte slots at sp+12..sp+20 is not mispromoted to _QWORD stack_buf[]', () => {
+  const src = `uint64 w7_overlap_4_and_8_straddle(uint32_t a1, uint32_t a2, uint32_t a3)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x8 = 0;
+    sp = sp - 48;
+    *(uint32_t *)((uintptr_t)(sp) + 8) = a1;
+    *(uint32_t *)((uintptr_t)(sp) + 12) = a2;
+    *(uint32_t *)((uintptr_t)(sp) + 16) = a3;
+    use_buf(sp + 8);
+    x8 = *(uint64 *)((uintptr_t)(sp) + 12);
+    sp = sp + 48;
+    return x8;
+}`;
+  const out = run(src);
+  // sp+12 is +4 bytes from sp+8; promoting to `_QWORD stack_buf[]` would turn `stack_buf + 1` into +8 bytes.
+  assert.match(out, /stack_buf|__hex_stack_frame/);
+  assert.doesNotMatch(out, /(?:_QWORD|unsigned __int64)\s+stack_buf\[/);
+  assert.match(out, /\*\((?:_QWORD|unsigned __int64)\s*\*\)/);
+});
+
+/* --- 7.2 W7-L2/L6 (ida-expr.js / ida-style.js): pointer stride casts & u64 extension boundaries --- */
+
+test('W7-C1: (_DWORD *)p + 1 cast on char *p changes pointer stride to +4 bytes and is never stripped', () => {
+  const src = `uint32_t w7_stride_dword_cast(char *p)
+{
+    return *((uint32_t *)p + 1);
+}`;
+  const out = run(src);
+  // Stripping `(unsigned int *)` / `(_DWORD *)` turns +4 byte offset into +1 byte offset on `char *p`.
+  assert.match(out, /\(\s*(?:unsigned int|_DWORD|uint32_t)\s*\*\s*\)\s*p\s*\+\s*1/);
+  assert.doesNotMatch(out, /\*\s*\(\s*p\s*\+\s*1\s*\)|p\[1\]/);
+});
+
+test('W7-C2: (_BYTE *)p + 1 cast on uint32_t *p changes pointer stride to +1 byte and is never stripped', () => {
+  const src = `uint8_t w7_stride_byte_cast(uint32_t *p)
+{
+    return *((uint8_t *)p + 1);
+}`;
+  const out = run(src);
+  // Stripping `(unsigned __int8 *)` / `(_BYTE *)` turns +1 byte offset into +4 byte offset on `unsigned int *p`.
+  assert.match(out, /\(\s*(?:unsigned __int8|unsigned char|_BYTE|uint8_t)\s*\*\s*\)\s*p\s*\+\s*1/);
+  assert.doesNotMatch(out, /\*\s*\(\s*p\s*\+\s*1\s*\)|p\[1\]/);
+});
+
+test('W7-C3: (_QWORD *)p + 2 cast on uint32_t *p changes pointer stride to +16 bytes and is never stripped', () => {
+  const src = `uint64 w7_stride_qword_cast(uint32_t *p)
+{
+    return *((uint64 *)p + 2);
+}`;
+  const out = run(src);
+  // Stripping `(unsigned __int64 *)` / `(_QWORD *)` turns +16 byte offset into +8 byte offset on `unsigned int *p`.
+  assert.match(out, /\(\s*(?:unsigned __int64|_QWORD|uint64)\s*\*\s*\)\s*p\s*\+\s*2/);
+  assert.doesNotMatch(out, /\*\s*\(\s*p\s*\+\s*2\s*\)|p\[2\]/);
+});
+
+test('W7-C4: (_QWORD *) and (_DWORD *) stride casts on void *p are never stripped in pointer arithmetic', () => {
+  const src = `void *w7_void_and_qword_stride(void *p, int n)
+{
+    void *a = (void *)((_QWORD *)p + n);
+    void *b = (void *)((_DWORD *)p + 1);
+    return n > 0 ? a : b;
+}`;
+  const out = run(src);
+  // Stripping `(_QWORD *)` or `(_DWORD *)` on `void *p` breaks C pointer stride (+8*n vs +4 vs invalid void* + 1).
+  assert.match(out, /\(\s*(?:_QWORD|unsigned __int64)\s*\*\s*\)\s*p\s*\+\s*n/);
+  assert.match(out, /\(\s*(?:_DWORD|unsigned int)\s*\*\s*\)\s*p\s*\+\s*1/);
+});
+
+test('W7-C5: (unsigned __int64)(int)x sign-extension boundary is preserved when x is unsigned int', () => {
+  const src = `unsigned __int64 w7_u64_sext_int_mixed(unsigned int a1)
+{
+    if (a1 > 100) {
+        return (unsigned __int64)(int)a1;
+    }
+    return a1 >> 1;
+}`;
+  const out = run(src);
+  // For a1 = 0x80000001u (> 100), `(unsigned __int64)(int)a1` is 0xFFFFFFFF80000001ULL (sign-extended),
+  // whereas stripping `(int)` produces 0x0000000080000001ULL (zero-extended).
+  assert.match(out, /unsigned int\s+a1/);
+  assert.match(out, /\(int\)\s*a1/);
+});
+
+test('W7-C6: (unsigned __int64)(unsigned int)x zero-extension boundary is preserved on signed 64-bit x', () => {
+  const src = `unsigned __int64 w7_u64_zext_from_i64(long long a1)
+{
+    if (a1 < 0) {
+        return (unsigned __int64)(unsigned int)a1;
+    }
+    return (unsigned __int64)a1;
+}`;
+  const out = run(src);
+  // For a1 = -1LL, `(unsigned __int64)(unsigned int)a1` is 0xFFFFFFFFULL, whereas `a1` is 0xFFFFFFFFFFFFFFFFULL.
+  assert.match(out, /\(unsigned int\)\s*a1/);
+});
+
+/* --- 7.3 W7-L3 (ida-pointers.js / call-prototypes.js): false pointer promotion guards --- */
+
+test('W7-P1: integer flag/handle parameter with only `if (!a1)` is never promoted to a pointer', () => {
+  const src = `int w7_flag_only_not_a1(uint64 a1)
+{
+    if (!a1) {
+        return 0;
+    }
+    return 1;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w7_flag_only_not_a1\s*\(/.test(l)) ?? '';
+  assert.doesNotMatch(sig, /\*\s*a1\b/);
+});
+
+test('W7-P2: integer handle parameter with only `if (a1 != 0)` and integer call arg is never promoted to a pointer', () => {
+  const src = `int w7_handle_nonzero_check(uint64 a1)
+{
+    if (a1 != 0) {
+        notify_ready((int)a1);
+        return 1;
+    }
+    return -1;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w7_handle_nonzero_check\s*\(/.test(l)) ?? '';
+  assert.doesNotMatch(sig, /\*\s*a1\b/);
+});
+
+test('W7-P3: parameter with only integer addition `a1 + 1` and `return a1;` is never promoted to a pointer', () => {
+  const src = `uint64 w7_int_add_and_return(uint64 a1)
+{
+    uint64 next = a1 + 1;
+    consume_count(next);
+    return a1;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w7_int_add_and_return\s*\(/.test(l)) ?? '';
+  // Promoting `a1` to a typed pointer would change `a1 + 1` from +1 to +sizeof(*a1).
+  assert.doesNotMatch(sig, /\*\s*a1\b/);
+  assert.match(out, /\ba1\s*\+\s*1\b/);
+});
+
+test('W7-P4: C++ method non-this integer parameters (size_t a2, int a3) are never promoted to pointers', () => {
+  const src = `uint64 _ZN3Foo6resizeEmi(uint64 a1, uint64 a2, uint64 a3)
+{
+    uint64 cap = *(uint64 *)((uintptr_t)(a1) + 8);
+    if (a2 > cap && (int)a3 != 0) {
+        *(uint64 *)((uintptr_t)(a1) + 8) = a2;
+    }
+    return *(uint64 *)((uintptr_t)(a1) + 8) + a2;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /_ZN3Foo6resizeEmi\s*\(/.test(l)) ?? '';
+  // `this` (a1) is dereferenced and may become a pointer, but `a2` (size_t) and `a3` (int) must stay non-pointers.
+  assert.doesNotMatch(sig, /\*\s*a2\b/);
+  assert.doesNotMatch(sig, /\*\s*a3\b/);
+});
+
+test('W7-P5: call-prototypes.js size_t arguments in calloc/strncpy are never promoted to pointers', () => {
+  const src = `uint64 w7_call_proto_size_params(uint64 a1, uint64 a2, uint64 a3)
+{
+    void *p = calloc(a2, a3);
+    if (!p) {
+        return 0;
+    }
+    strncpy((char *)p, (const char *)a1, a3);
+    return (uint64)p;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w7_call_proto_size_params\s*\(/.test(l)) ?? '';
+  // `a2` (nmemb) and `a3` (size) are integer counts in calloc/strncpy and must NEVER become pointers.
+  assert.doesNotMatch(sig, /\*\s*a2\b/);
+  assert.doesNotMatch(sig, /\*\s*a3\b/);
+  assert.match(out, /calloc\(\s*a2\s*,\s*a3\s*\)/);
+  assert.match(out, /strncpy\(\s*p\s*,\s*a1\s*,\s*a3\s*\)/);
+});
+
+test('W7-P6: O0 stack-spilled integer flag/counter parameter with only `!x` and `x + 1` is never promoted to a pointer', () => {
+  const src = `uint64 w7_o0_spilled_flag_counter(uint64 a1)
+{
+    uint8_t __hex_stack_frame[4096] = {0};
+    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));
+    uint64 x8 = 0;
+    sp = sp - 32;
+    *(uint64 *)((uintptr_t)(sp) + 8) = a1;
+    x8 = *(uint64 *)((uintptr_t)(sp) + 8);
+    if (!x8) {
+        sp = sp + 32;
+        return 0;
+    }
+    x8 = *(uint64 *)((uintptr_t)(sp) + 8) + 1;
+    sp = sp + 32;
+    return x8;
+}`;
+  const out = run(src);
+  const sig = out.split('\n').find((l) => /w7_o0_spilled_flag_counter\s*\(/.test(l)) ?? '';
+  assert.doesNotMatch(sig, /\*\s*a1\b/);
+  assert.match(out, /\ba1\s*\+\s*1\b/);
+});
+
+test('W7-R1: folding unknown_call(/* arguments unknown */) into return never leaks __hexlit token', () => {
+  const src = `uint64 unknown_call ();
+uint64 call_func_ptr(uint64 a1, uint64 a2)
+{
+    uint64 call_0;
+    call_0 = unknown_call(/* arguments unknown */);
+    return call_0;
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /__hexlit\d+__/);
+  assert.match(out, /return unknown_call\(\s*\);/);
+});
+
+test('W7-R2: chained pointer cast polish never strips parameter list from function-pointer casts', () => {
+  const src = `int call_cb(uint64 a1)
+{
+    uint64 v2 = a1;
+    return v2 == 0 ? -1 : ((uint64 (*)(uint64))(uintptr_t)v2)(0);
+}`;
+  const out = run(src);
+  assert.doesNotMatch(out, /\(\*\)\)\s*v2/);
+  assert.match(out, /\(\*\)\(unsigned __int64\)/);
+});

@@ -35,6 +35,322 @@ const DECOMPILER_QUERY_OPTION_KEYS = Object.freeze([
 
 const normalizeObjcSyntax = (v) => (v === 'c' ? 'c' : 'objc');
 
+const C_TYPE_QUALIFIER_OR_SPECIFIER_WORDS = new Set([
+  'void', 'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned',
+  'bool', '_Bool', 'const', 'volatile', 'restrict', 'struct', 'union', 'enum',
+  'inline', 'static', 'extern', 'register', 'auto', 'typeof', '__typeof__',
+]);
+
+const SINGLE_C_TYPE_ALLOWED_RE = /^[A-Za-z0-9_*&:<>,\[\]()\s]+$/;
+const HAS_IDENT_RE = /[A-Za-z_][A-Za-z0-9_]*/;
+const rebuiltDecompilerByCached = new WeakMap();
+
+function hasBalancedDelimiters(text) {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') paren++;
+    else if (ch === ')') { paren--; if (paren < 0) return false; }
+    else if (ch === '[') bracket++;
+    else if (ch === ']') { bracket--; if (bracket < 0) return false; }
+    else if (ch === '<') angle++;
+    else if (ch === '>') {
+      if (i > 0 && text[i - 1] === '-') continue;
+      angle--;
+      if (angle < 0) return false;
+    }
+  }
+  return paren === 0 && bracket === 0 && angle === 0;
+}
+
+function hasTopLevelComma(text) {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') paren++;
+    else if (ch === ')') paren--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket--;
+    else if (ch === '<') angle++;
+    else if (ch === '>') {
+      if (i > 0 && text[i - 1] === '-') continue;
+      angle--;
+    } else if (ch === ',' && paren === 0 && bracket === 0 && angle === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidSingleCType(raw) {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s) return false;
+  if (/^[0-9]/.test(s)) return false;
+  if (!SINGLE_C_TYPE_ALLOWED_RE.test(s)) return false;
+  if (!HAS_IDENT_RE.test(s)) return false;
+  if (!hasBalancedDelimiters(s)) return false;
+  if (s.includes('(') || s.includes(')')) {
+    const fnPtr = s.match(/^(.+?)\(\s*\*\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\)\s*\((.*)\)$/);
+    if (!fnPtr) return false;
+    const retPart = fnPtr[1].trim();
+    const argsPart = fnPtr[2].trim();
+    if (!retPart || retPart.includes('(') || retPart.includes(')') || !isValidSingleCType(retPart)) return false;
+    if (argsPart && argsPart !== 'void') {
+      const parts = splitTopLevelParams(argsPart);
+      for (const p of parts) {
+        if (!p) return false;
+        if (p !== '...' && !isValidSingleCType(p)) return false;
+      }
+    }
+    return true;
+  }
+  if (hasTopLevelComma(s)) return false;
+  return true;
+}
+
+function splitTopLevelParams(paramStr) {
+  const parts = [];
+  let current = '';
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  for (let i = 0; i < paramStr.length; i++) {
+    const ch = paramStr[i];
+    if (ch === '(') paren++;
+    else if (ch === ')') paren--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket--;
+    else if (ch === '<') angle++;
+    else if (ch === '>') angle--;
+    if (ch === ',' && paren === 0 && bracket === 0 && angle === 0) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current.trim());
+  return parts;
+}
+
+function parseSingleParam(rawParam, index) {
+  const s = rawParam.trim();
+  if (!s) return null;
+  if (s === '...') return { name: '...', type: '...' };
+  if (!isValidSingleCType(s)) return null;
+  // Function pointer parameter, e.g. `int (*cb)(int)` or `int (*)(int)`
+  const fnPtrMatch = s.match(/^(.+?\(\s*\*\s*)([A-Za-z_][A-Za-z0-9_]*)?(\s*\)\s*\(.*\))$/);
+  if (fnPtrMatch) {
+    const paramName = fnPtrMatch[2] || `a${index + 1}`;
+    const typeOnly = `${fnPtrMatch[1].trim()}${fnPtrMatch[3]}`;
+    return { name: paramName, type: fnPtrMatch[2] ? typeOnly : s };
+  }
+  // Trailing identifier after whitespace or pointer/ref sigil
+  const trailingMatch = s.match(/^(.*[\s*&])([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (trailingMatch) {
+    const prefix = trailingMatch[1].trim();
+    const ident = trailingMatch[2];
+    const isTaggedTypeName = /(?:^|\s)(?:struct|union|enum)$/.test(prefix);
+    if (prefix && !isTaggedTypeName && !C_TYPE_QUALIFIER_OR_SPECIFIER_WORDS.has(ident)) {
+      return { name: ident, type: prefix };
+    }
+  }
+  return { name: `a${index + 1}`, type: s };
+}
+
+function parseCFunctionSignature(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/;+$/, '').trim();
+  if (!trimmed || !hasBalancedDelimiters(trimmed)) return null;
+  if (!trimmed.endsWith(')')) return null;
+
+  // Find matching '(' for the final ')'
+  let depth = 0;
+  let openIdx = -1;
+  for (let i = trimmed.length - 1; i >= 0; i--) {
+    const ch = trimmed[i];
+    if (ch === ')') depth++;
+    else if (ch === '(') {
+      depth--;
+      if (depth === 0) {
+        openIdx = i;
+        break;
+      }
+    }
+  }
+  if (openIdx <= 0) return null;
+
+  const head = trimmed.slice(0, openIdx).trim();
+  const paramStr = trimmed.slice(openIdx + 1, -1).trim();
+  // Function pointer types like `int (*)(int)` or `void (*cb)(int)` end head with `)`
+  if (!head || head.endsWith(')')) return null;
+
+  const headMatch = head.match(/^(.*[\s*&])([A-Za-z_~][A-Za-z0-9_]*(?:::[A-Za-z_~][A-Za-z0-9_]*)*)$/);
+  if (!headMatch) return null;
+  const returnType = headMatch[1].trim();
+  const fnName = headMatch[2];
+  if (!returnType || !isValidSingleCType(returnType)) return null;
+
+  const params = [];
+  if (paramStr && paramStr !== 'void') {
+    const parts = splitTopLevelParams(paramStr);
+    for (let i = 0; i < parts.length; i++) {
+      const parsed = parseSingleParam(parts[i], i);
+      if (!parsed) return null;
+      params.push(parsed);
+    }
+  }
+  return {
+    kind: 'signature',
+    returnType,
+    name: fnName,
+    params,
+    parameters: params,
+    signature: trimmed,
+  };
+}
+
+function readNotesTypeEntry(notesTypes, key) {
+  if (!notesTypes) return null;
+  let raw;
+  if (typeof notesTypes.get === 'function') raw = notesTypes.get(key);
+  else if (typeof notesTypes === 'object') raw = notesTypes[key];
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+function computeUserFunctionPrototype(notesTypes, address, fallbackProto = null) {
+  const va = normalizeGlobalEvidenceAddress(address);
+  if (va == null || !notesTypes) return { hasUser: false, prototype: fallbackProto };
+
+  const hexKey = '0x' + va.toString(16);
+  const decKey = va.toString(10);
+  const wholeRaw = readNotesTypeEntry(notesTypes, hexKey) ?? readNotesTypeEntry(notesTypes, decKey);
+
+  let hasUser = false;
+  let base = fallbackProto && typeof fallbackProto === 'object' ? { ...fallbackProto } : null;
+
+  if (wholeRaw != null) {
+    const sig = parseCFunctionSignature(wholeRaw);
+    if (sig) {
+      hasUser = true;
+      const clonedParams = sig.params.map((p) => ({ ...p }));
+      base = {
+        ...(base || {}),
+        returnType: sig.returnType,
+        params: clonedParams,
+        parameters: clonedParams,
+        signature: sig.signature,
+      };
+    } else if (isValidSingleCType(wholeRaw)) {
+      hasUser = true;
+      base = {
+        ...(base || {}),
+        returnType: wholeRaw,
+      };
+      delete base.signature;
+    }
+  }
+
+  const retRaw = readNotesTypeEntry(notesTypes, `${decKey}:ret`);
+  if (retRaw != null && isValidSingleCType(retRaw)) {
+    hasUser = true;
+    base = {
+      ...(base || {}),
+      returnType: retRaw,
+    };
+    delete base.signature;
+  }
+
+  const slotOverrides = new Map();
+  let maxArgIndex = -1;
+  for (let i = 0; i < 16; i++) {
+    const argRaw = readNotesTypeEntry(notesTypes, `${decKey}:arg${i}`);
+    if (argRaw != null && isValidSingleCType(argRaw)) {
+      slotOverrides.set(i, argRaw);
+      maxArgIndex = i;
+    }
+  }
+
+  if (slotOverrides.size > 0) {
+    hasUser = true;
+    const baseParams = Array.isArray(base?.params)
+      ? base.params
+      : (Array.isArray(base?.parameters) ? base.parameters : []);
+    const fbParams = Array.isArray(fallbackProto?.params)
+      ? fallbackProto.params
+      : (Array.isArray(fallbackProto?.parameters) ? fallbackProto.parameters : []);
+    const total = Math.max(baseParams.length, maxArgIndex + 1);
+    const params = new Array(total);
+    for (let i = 0; i < total; i++) {
+      const existing = baseParams[i] ?? fbParams[i] ?? null;
+      const existingName = existing && typeof existing === 'object' && existing.name ? existing.name : `a${i + 1}`;
+      if (slotOverrides.has(i)) {
+        params[i] = {
+          ...(existing && typeof existing === 'object' ? existing : {}),
+          name: existingName,
+          type: slotOverrides.get(i),
+        };
+      } else if (existing && typeof existing === 'object') {
+        params[i] = {
+          ...existing,
+          name: existingName,
+          type: existing.type || 'uint64_t',
+        };
+      } else {
+        params[i] = { name: existingName, type: 'uint64_t' };
+      }
+    }
+    base = {
+      ...(base || {}),
+      params,
+      parameters: params,
+    };
+    delete base.signature;
+  }
+
+  return { hasUser, prototype: hasUser ? base : fallbackProto };
+}
+
+export function hasUserFunctionPrototype(notesTypes, address) {
+  return computeUserFunctionPrototype(notesTypes, address, null).hasUser;
+}
+
+export function resolveUserFunctionPrototype(notesTypes, address, fallbackProto = null) {
+  return computeUserFunctionPrototype(notesTypes, address, fallbackProto).prototype;
+}
+
+function prototypeSignatureKey(proto) {
+  if (!proto || typeof proto !== 'object') return '';
+  const params = Array.isArray(proto.params)
+    ? proto.params.map((p) => `${p?.type ?? ''}:${p?.name ?? ''}`)
+    : null;
+  return JSON.stringify({
+    returnType: proto.returnType ?? null,
+    signature: proto.signature ?? null,
+    params,
+  });
+}
+
+function shouldBypassCachedDecompiler(app, result, address, cachedDecompiler) {
+  if (!result?.value?.model) return false;
+  if (result?.status?.producer === 'canonical-semantic-function') return false;
+  if (address != null && hasUserFunctionPrototype(app?.notes?.types, address)) return true;
+  const cachedName = cachedDecompiler?.name ?? result?.value?.name ?? null;
+  const currentSymName = address == null ? null : (app?.symbols?.nameAt?.(address) ?? null);
+  if (cachedName != null && currentSymName != null && cachedName !== currentSymName) return true;
+  if ((app?._livePropagationEpoch ?? 0) > 0) return true;
+  if (app?._livePropagationEpoch == null && (app?.symbols?.renames?.size ?? 0) > 0) return true;
+  return false;
+}
+
+
 const GLOBAL_EVIDENCE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const GLOBAL_EVIDENCE_ADDR_RE = /^(?:0[xX][0-9A-Fa-f]+|\d+)$/;
 
@@ -591,7 +907,13 @@ function imageDecompilerOptions(app, model, options = {}) {
   const explicitRelocations = options.relocations ?? model?.relocations ?? slice?.relocations ?? slice?.info?.relocations ?? platformSlice?.relocations ?? info?.relocations
     ?? storeValue(app, 'relocations') ?? image?.relocations ?? app?.backend?.relocations ?? app?.relocations ?? null;
   const parsedRelocations = explicitRelocations == null && fileBytes instanceof Uint8Array
-    ? parseElfRelativeRelocations(fileBytes)
+    ? (() => {
+        const cache = (imageDecompilerOptions.__elfRelocCache ||= new WeakMap());
+        if (cache.has(fileBytes)) return cache.get(fileBytes);
+        const parsed = parseElfRelativeRelocations(fileBytes);
+        cache.set(fileBytes, parsed);
+        return parsed;
+      })()
     : null;
   const relocations = explicitRelocations ?? (parsedRelocations?.length ? parsedRelocations : null);
   const readBytes = options.readBytes
@@ -629,6 +951,21 @@ export function decompilerOptionsFromQuery(options = {}) {
     if (Object.prototype.hasOwnProperty.call(options, key)) forwarded[key] = options[key];
   }
   return forwarded;
+}
+
+function decompilerQueryOptionsKey(options = {}) {
+  const opts = decompilerOptionsFromQuery(options);
+  const keys = Object.keys(opts).sort();
+  if (!keys.length) return '';
+  return keys.map((k) => `${k}:${String(opts[k])}`).join(',');
+}
+
+function cxxIndexCacheKey(app, options = {}) {
+  if (!supportsArm64SemanticAnalysis(architectureOf(app))) return 'none';
+  const entry = ensureCxxEvidenceProviderForApp(app);
+  const settled = entry?.__settled === true ? '1' : '0';
+  const awaitCxx = options?.awaitCxxIndex === true ? '1' : '0';
+  return `${settled}:${awaitCxx}`;
 }
 
 function storeValue(app, key) {
@@ -1323,7 +1660,7 @@ export function createAppAnalysisQueryAdapter(app) {
     const requestedCompleteness = budgeted || range.complete === false ? 'partial' : 'complete';
     const canonical = await app.backend.analyzeSemanticFunction({
       address:range.start, length, architecture, abiId:abi.abiId, platform:abi.platform, sliceIndex,
-      name:name ?? undefined, functionPrototype:symbols?.functionPrototypeAt?.(range.start) ?? null,
+      name:name ?? undefined, functionPrototype:resolveUserFunctionPrototype(app?.notes?.types, range.start, symbols?.functionPrototypeAt?.(range.start) ?? null),
       dwarfTypes:symbols?.dwarfTypes?.size ? symbols.allDwarfTypes() : null,
       functionDwarfTypes:symbols?.functionDwarfTypesAt?.(range.start) ?? null,
       completeness:requestedCompleteness, signal:options.signal ?? null,
@@ -1361,6 +1698,15 @@ export function createAppAnalysisQueryAdapter(app) {
     if(result?.value?.model&&supportsArm64SemanticAnalysis(architectureOf(app))){
       const entry=ensureCxxEvidenceProviderForApp(app);
       if(entry){
+        if(entry.__settled===undefined){
+          entry.__settled=false;
+          entry.buildPromise.then(()=>{entry.__settled=true;},()=>{entry.__settled=true;});
+        }
+        let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
+        const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
+        const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && typeof fnSymQuick === 'string' && fnSymQuick.startsWith('_Z'));
+        if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
         if(cxxMemberIndexForApp(app)!==entry.provider.memberIndex())throw new Error('C++ recovery binding changed');
@@ -1826,18 +2172,45 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(functionCompleteness?.provenance != null ? { provenance:functionCompleteness.provenance } : {}),
       };
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
+      const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
+      const cachedDecompiler = result?.value?.decompiler ?? null;
+      const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
+      const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
+      let rebuildCacheMeta = null;
       if (
-        result?.value?.decompiler
+        cachedDecompiler
         && (
           requestedObjcSyntax == null
-          || normalizeObjcSyntax(result.value.decompiler.objcSyntax) === requestedObjcSyntax
+          || normalizeObjcSyntax(cachedDecompiler.objcSyntax) === requestedObjcSyntax
           || !result.value.model
         )
       ) {
-        return publish(result.value.decompiler, result.status?.completeness, functionStatus);
+        if (!shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
+          return publish(cachedDecompiler, result.status?.completeness, functionStatus);
+        }
+        const liveEpoch = app?._livePropagationEpoch ?? 0;
+        const symGen = app?.symbols?.gen ?? 0;
+        const projRev = app?.projectRevision ?? 0;
+        const protoSig = prototypeSignatureKey(functionPrototype);
+        const objcSyntaxKey = requestedObjcSyntax ?? 'default';
+        const queryOptsKey = decompilerQueryOptionsKey(options);
+        const cxxKey = cxxIndexCacheKey(app, options);
+        const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
+        if (
+          cachedRebuild
+          && cachedRebuild.epoch === liveEpoch
+          && cachedRebuild.symGen === symGen
+          && cachedRebuild.projRev === projRev
+          && cachedRebuild.protoSig === protoSig
+          && cachedRebuild.objcSyntax === objcSyntaxKey
+          && cachedRebuild.queryOptsKey === queryOptsKey
+          && cachedRebuild.cxxKey === cxxKey
+        ) {
+          return publish(cachedRebuild.projection, result.status?.completeness, functionStatus);
+        }
+        rebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: objcSyntaxKey, queryOptsKey, cxxKey };
       }
       if (!result?.value?.model) return unsupported(id, result?.status?.reason || 'decompiler-projection-unavailable');
-      const address = addressOf(id) ?? result.value.startAddr ?? result.value.startAddress;
       // Only positive return evidence is forwarded: `false` would force a void
       // return, while an absent fact must leave return inference to the IR.
       const returnsValue = (result.value.setsReturnValue ?? result.value.model?.facts?.setsReturnValue) === true ? true : undefined;
@@ -1854,9 +2227,20 @@ export function createAppAnalysisQueryAdapter(app) {
         cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
       );
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
-      const functionPrototype = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
       const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
       const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
+      const postCxxKey = cxxIndexCacheKey(app, options);
+      if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
+      const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
+        : null;
+      const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
+      if (cacheKey && decCache?.has(cacheKey)) {
+        const cached = decCache.get(cacheKey);
+        decCache.delete(cacheKey);
+        decCache.set(cacheKey, cached);
+        return cached;
+      }
       const projection = decompile(result.value.model, {
         ...imageOptions,
         ...archOptions,
@@ -1873,7 +2257,15 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
       });
-      return publish(projection, result.status?.completeness, functionStatus);
+      if (cachedDecompiler && rebuildCacheMeta) {
+        rebuiltDecompilerByCached.set(cachedDecompiler, { ...rebuildCacheMeta, projection });
+      }
+      const publishedResult = publish(projection, result.status?.completeness, functionStatus);
+      if (cacheKey && decCache) {
+        if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
+        decCache.set(cacheKey, publishedResult);
+      }
+      return publishedResult;
     },
 
     async translationUnit(_snapshot, ids, options = {}) {
@@ -1912,12 +2304,41 @@ export function createAppAnalysisQueryAdapter(app) {
         const name = address == null ? null : symbolFor(address);
         const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : 'c';
         const cachedDecompiler = result.value.decompiler ?? null;
-        let producer = cachedDecompiler && (
-          normalizeObjcSyntax(cachedDecompiler.objcSyntax) === requestedObjcSyntax
-          || !result.value.model
-        )
-          ? cachedDecompiler
-          : null;
+        const fallbackProto = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
+        const functionPrototype = address == null ? null : resolveUserFunctionPrototype(app?.notes?.types, address, fallbackProto);
+        let tuRebuildCacheMeta = null;
+        let producer = null;
+        if (
+          cachedDecompiler
+          && (
+            normalizeObjcSyntax(cachedDecompiler.objcSyntax) === requestedObjcSyntax
+            || !result.value.model
+          )
+        ) {
+          if (!shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
+            producer = cachedDecompiler;
+          } else {
+            const liveEpoch = app?._livePropagationEpoch ?? 0;
+            const symGen = app?.symbols?.gen ?? 0;
+            const projRev = app?.projectRevision ?? 0;
+            const protoSig = prototypeSignatureKey(functionPrototype);
+            const queryOptsKey = decompilerQueryOptionsKey(options);
+            const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
+            if (
+              cachedRebuild
+              && cachedRebuild.epoch === liveEpoch
+              && cachedRebuild.symGen === symGen
+              && cachedRebuild.projRev === projRev
+              && cachedRebuild.protoSig === protoSig
+              && cachedRebuild.objcSyntax === requestedObjcSyntax
+              && cachedRebuild.queryOptsKey === queryOptsKey
+            ) {
+              producer = cachedRebuild.projection;
+            } else {
+              tuRebuildCacheMeta = { epoch: liveEpoch, symGen, projRev, protoSig, objcSyntax: requestedObjcSyntax, queryOptsKey };
+            }
+          }
+        }
         if (!producer && result.value.model) {
           // Only positive return evidence is forwarded: `false` would force a void
           // return, while an absent fact must leave return inference to the IR.
@@ -1962,7 +2383,6 @@ export function createAppAnalysisQueryAdapter(app) {
             cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
           );
           const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
-          const functionPrototype = address == null ? null : (app?.symbols?.functionPrototypeAt?.(address) ?? null);
           const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
           const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           producer = decompile(result.value.model, {
@@ -1981,6 +2401,9 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),
           });
+          if (cachedDecompiler && tuRebuildCacheMeta) {
+            rebuiltDecompilerByCached.set(cachedDecompiler, { ...tuRebuildCacheMeta, projection: producer });
+          }
         }
         producer ??= result.value;
         const producerCompleteness = completenessOf(producer, 'complete');

@@ -560,3 +560,59 @@ test('normalizes multi-slot comma-separated register and stack-slot comments whi
   assert.equal(out[3], input[3]);
   assert.equal(annotateNames(out, {}), null);
 });
+
+test('single-pass mixed arg0/a1 + vN compaction handles combined renames and returns null with zero churn on clean functions', () => {
+  const input = [
+    rec('int combine(int arg0, int a2)', { indent: 0, kind: 'sig' }),
+    rec('{', { indent: 0 }),
+    rec('int v3 = arg0 + a2;', { kind: 'decl', cmt: '// w8' }),
+    rec('return v3;'),
+    rec('}', { indent: 0 }),
+  ];
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].code, 'int combine(int a1, int a2)');
+  assert.equal(out[2].code, 'int v1 = a1 + a2;');
+  assert.equal(out[3].code, 'return v1;');
+  assert.equal(annotateNames(out, {}), null);
+});
+
+test('decodes OR-folded 8-byte and 7-byte little-endian ASCII XOR memcmp chunks while ignoring overlapping or non-ASCII masks', () => {
+  const input = [
+    rec('return ((*(_QWORD *)stack_buf ^ (0x6E65426E6942ULL | 0x6863000000000000ULL)) | (*(_QWORD *)(stack_buf + 8) ^ (0x207473655420ULL | 0x6144000000000000ULL)) | (*(_QWORD *)(stack_buf + 11) ^ 0x61746144207473)) == 0 ? 42 : 0xFFFFFFFD;'),
+    // Overlapping OR mask must not be folded
+    rec('v1 = (x ^ (0x6E65426E6942ULL | 0x0000000000000002ULL)) == 0;'),
+    // Non-ASCII bytes must not be annotated
+    rec('v2 = (x ^ 0xFF00AA5511223344ULL) == 0;'),
+  ];
+
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[0].cmt, '// "BinBench", " Test Da", "st Data"');
+  assert.equal(out[1].cmt, '');
+  assert.equal(out[2].cmt, '');
+  assert.equal(annotateNames(out, {}), null, 'second pass must be idempotent');
+});
+
+test('preserves loop-invariant string-pointer bindings across do { ... } while clearing mutated bindings', () => {
+  const input = [
+    rec('v15 = __hexlit0__;', { lits: ['"Thread-%d"'] }),
+    rec('v16 = __hexlit0__;', { lits: ['"Mutated-%d"'] }),
+    rec('do'),
+    rec('{'),
+    rec('__snprintf_chk(v3, 16, 1, 16, v15, v10);', { indent: 2 }),
+    rec('v16 = next_fmt();', { indent: 2 }),
+    rec('__snprintf_chk(v3, 16, 1, 16, v16, v10);', { indent: 2 }),
+    rec('}'),
+    rec('while ( v12 != v19 );'),
+    // After loop ends, v15 is cleared at '}'
+    rec('puts(v15);'),
+  ];
+
+  const out = annotateNames(input, {});
+  assert.ok(out);
+  assert.equal(out[4].cmt, '// "Thread-%d"');
+  assert.equal(out[6].cmt, '');
+  assert.equal(out[9].cmt, '');
+  assert.equal(annotateNames(out, {}), null, 'second pass must be idempotent');
+});

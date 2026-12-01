@@ -576,3 +576,110 @@ loc_done:
   assert.match(reexec, /\(void\)foo\(/, 'liftReexecutableText must preserve (void) call casts');
   assert.match(reexec, /\(uintptr_t\)/, 'liftReexecutableText must preserve (uintptr_t) casts');
 });
+
+test('W6-L6: O0 register-spill chain, equality-only copy, store RHS cast strip, and signedness/reexecutable guards', () => {
+  // O0 width-preserving register-spill chain (`unsigned int v2 = x; int v1 = v2;`) folds and merges into `x`
+  const spillChain = style(`int single_if_w6(int x)
+{
+    uint32_t local_sp_c = 0;
+    uint64 x0 = x;
+    local_sp_c = (uint32_t)x0;
+    x0 = local_sp_c;
+    if (!((int32_t)x0 <= 0)) {
+        x0 = local_sp_c;
+        x0 = (uint32_t)(x0 << 1);
+        local_sp_c = (uint32_t)x0;
+    }
+    x0 = local_sp_c;
+    return (int32_t)x0;
+}`);
+  assert.doesNotMatch(spillChain, /unsigned int v\d+ = x;/, 'O0 intermediate unsigned int register spill should collapse');
+  assert.match(spillChain, /if \(\s*x > 0\s*\)/, 'collapsed O0 parameter copy should merge into parameter x');
+
+  // Same-width equality-only copy (`unsigned int v2 = x;` only used in `==`/`!=` with small non-negative literals) folds
+  const eqOnly = style(`int eq_chain(int x)
+{
+    unsigned int v2 = x;
+    if (v2 == 0) return 10;
+    if (v2 != 1) return v2 != 2 ? -1 : 30;
+    return 20;
+}`);
+  assert.doesNotMatch(eqOnly, /unsigned int v2 = x;/, 'equality-only same-width copy should fold into x');
+  assert.match(eqOnly, /if \(\s*x == 0\s*\)/);
+
+  // Negative guard: unsigned relational comparison must NOT fold into signed int param
+  const relGuard = style(`int rel_guard(int x)
+{
+    unsigned int v2 = x;
+    if (v2 < 10u) return 1;
+    return 0;
+}`);
+  assert.match(relGuard, /v2 < 10|unsigned int/, 'unsigned relational compare must preserve unsignedness');
+
+  // Redundant same-type store RHS cast (`stack_buf[9] = (unsigned int)v2;` -> `stack_buf[9] = v2;`)
+  const storeCast = style(`void store_cast(int a1)
+{
+    unsigned int buf[16];
+    int v2 = a1 + 1;
+    buf[9] = (unsigned int)v2;
+    sink(buf);
+}`);
+  assert.doesNotMatch(storeCast, /buf\[9\] = \(unsigned int\)/, 'redundant same-type store RHS cast should be stripped');
+});
+
+test('W7-L6: O0 cast reductions (balanced addr-deref, byte-ptr deref, ptr/u64 assign, chained cast, void*/pthread* args, C++ extern prelude) and safety guards', () => {
+  // 1. Balanced-paren addr-deref cast: *(_DWORD *)((unsigned __int64)stack_buf + (v1 << 2)) -> stack_buf[v1]
+  const addrDeref = style(`int addr_shift(int idx)
+{
+    unsigned int stack_buf[16] = {0};
+    sink(stack_buf);
+    return *(_DWORD *)((unsigned __int64)stack_buf + (idx << 2));
+}`);
+  assert.match(addrDeref, /stack_buf\[idx\]/, 'balanced-paren shift offset should fold to stack_buf[idx]');
+  assert.doesNotMatch(addrDeref, /\(unsigned __int64\)/, 'redundant (unsigned __int64) in addr-deref should be removed');
+
+  // 2. Byte-pointer deref with aligned constant offset: *(const unsigned __int64 *)((const unsigned __int8 *)node + 8)
+  const bytePtr = style(`unsigned __int64 next_ptr(void *node)
+{
+    return *(const unsigned __int64 *)((const unsigned __int8 *)node + 8);
+}`);
+  assert.match(bytePtr, /\(\(const unsigned __int64 \*\)node\)\[1\]/, 'aligned byte-pointer offset should become typed subscript');
+  assert.doesNotMatch(bytePtr, /\(const unsigned __int8 \*\)/, 'inner byte-pointer cast should be eliminated');
+
+  // 3. Redundant pointer / u64 casts on declaration, assignment, chained cast, and (void *)/(pthread_*) args
+  const ptrCasts = style(`void *ptr_clean(void *arr, int *dst, unsigned __int64 sz)
+{
+    _DWORD *v1 = (_DWORD *)arr;
+    unsigned __int64 v2 = (unsigned __int64)dst;
+    unsigned __int64 v3 = (unsigned __int64)malloc(16);
+    unsigned int stack_buf[8] = {0};
+    pthread_mutex_lock((pthread_mutex_t *)&global_15208);
+    helper((void *)(stack_buf + 2), v1, v2, v3);
+    return (void *)(unsigned __int64)sz;
+}`);
+  assert.doesNotMatch(ptrCasts, /=\s*\(_DWORD \*\)arr/, 'redundant (_DWORD *) on void* init should be stripped');
+  assert.doesNotMatch(ptrCasts, /=\s*\(unsigned __int64\)dst/, 'redundant (unsigned __int64) on ptr init should be stripped');
+  assert.doesNotMatch(ptrCasts, /=\s*\(unsigned __int64\)malloc/, 'redundant (unsigned __int64) on malloc should be stripped');
+  assert.doesNotMatch(ptrCasts, /\(pthread_mutex_t \*\)/, 'redundant (pthread_mutex_t *) on &global should be stripped');
+  assert.doesNotMatch(ptrCasts, /\(void \*\)\(stack_buf/, 'redundant (void *) on pointer call arg should be stripped');
+  assert.doesNotMatch(ptrCasts, /\(void \*\)\(unsigned __int64\)/, 'chained (void *)(unsigned __int64) should collapse to (void *)');
+
+  // 4. C++ demangled extern prototypes are hidden in compile prelude (no leaked (int*) casts)
+  const cppExt = style(`extern uint64 std::forward<test_cpp_smart_ptr()::'lambda'(int*) const&>(uint64);
+int f(int x)
+{
+    return x + 1;
+}`);
+  assert.doesNotMatch(cppExt, /^extern\b/m, 'C++ demangled extern prototype should be hidden in IDA view');
+
+  // 5. Reexecutable safety guard: preserves (void *), (uintptr_t), and extern prelude
+  const reexecSrc = `extern uint64 std::forward<foo::'lambda'(int*)>(uint64);
+void *keep_reexec(void *arr, uint64_t sz) {
+    uint32_t *p = (uint32_t *)arr;
+    helper((void *)p);
+    return (void *)(uintptr_t)sz;
+}`;
+  const reexec = liftReexecutableText(reexecSrc).code;
+  assert.match(reexec, /^extern\b/m, 'liftReexecutableText must preserve extern prelude');
+  assert.match(reexec, /\(uintptr_t\)/, 'liftReexecutableText must preserve (uintptr_t)');
+});

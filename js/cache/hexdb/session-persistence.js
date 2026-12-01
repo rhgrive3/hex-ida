@@ -1,0 +1,909 @@
+/**
+ * HEX-DB Session Persistence & Auto-Restore
+ *
+ * Persists user-authored edits (renames, types, comments, vars, bookmarks,
+ * deletion tombstones, v2 recovery deltas) and lightweight analysis metadata
+ * into a dedicated HEX-DB shard (`session_state`, non-colliding with OPFS
+ * `delta_wal.hdb`) keyed by `session:v1:${binaryKey}`.
+ *
+ * Contracts:
+ * - Zero synchronous I/O on construction or `attachBinary()` (preserves
+ *   `loaderOpenLatency +0 ms`).
+ * - Non-destructive restore: never overwrites existing `app.notes` /
+ *   `app.bookmarks` / v2 delta entries, respects `NoteStore._snapshotState`
+ *   (`'tombstone'` skips, `'valid'` supplements only `0x...` types + bookmarks
+ *   + v2Delta + meta), never pollutes `NoteStore._localDirty` (writes directly
+ *   to Maps rather than `setName`/`setComment`), and prevents resurrection of
+ *   deleted notes/types/bookmarks via tombstones and `localDirty*` sets.
+ * - Defers restore when `app.notes === EMPTY_NOTES` until `hex:notes-attached`.
+ * - Enforces 512 KiB UTF-8 payload cap before `hexdb.put()`.
+ */
+
+import { EMPTY_NOTES } from '../../names.js';
+
+export const SESSION_SHARD = 'session_state';
+export const SESSION_SCHEMA_VERSION = 1;
+export const MAX_SESSION_BYTES = 512 * 1024;
+export const DEFAULT_SESSION_DEBOUNCE_MS = 800;
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const NOTE_KIND_TO_SECTION = Object.freeze({
+  name: 'names',
+  names: 'names',
+  comment: 'comments',
+  comments: 'comments',
+  type: 'types',
+  types: 'types',
+  var: 'vars',
+  vars: 'vars',
+});
+
+export function sessionStorageKey(binaryKey) {
+  return `session:v1:${String(binaryKey ?? '')}`;
+}
+
+function toBigIntSafe(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'bigint') return raw >= 0n ? raw : null;
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return null;
+    try {
+      const b = BigInt(s);
+      return b >= 0n ? b : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function toBookmarkDecimalKey(raw) {
+  const big = toBigIntSafe(raw);
+  return big == null ? null : big.toString(10);
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function mapToPlainObject(map) {
+  const out = {};
+  if (!(map instanceof Map)) return out;
+  for (const [k, v] of map.entries()) {
+    const ks = String(k);
+    if (UNSAFE_KEYS.has(ks)) continue;
+    if (typeof v === 'string' && v.length > 0) {
+      out[ks] = v;
+    }
+  }
+  return out;
+}
+
+function serializeBookmarks(bookmarkStore) {
+  if (!bookmarkStore) return [];
+  const rawList = typeof bookmarkStore.list === 'function'
+    ? bookmarkStore.list()
+    : (bookmarkStore.items instanceof Map ? Array.from(bookmarkStore.items.values()) : []);
+  const out = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const big = toBigIntSafe(item.addr);
+    if (big == null) continue;
+    out.push({
+      addr: `0x${big.toString(16)}`,
+      name: item.name != null && String(item.name).trim() ? String(item.name).trim().slice(0, 120) : null,
+      note: item.note != null ? String(item.note).slice(0, 500).trim() : '',
+      tag: item.tag != null ? String(item.tag).slice(0, 40).trim() : '',
+      createdAt: Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : 0,
+    });
+  }
+  return out;
+}
+
+function hydrateBookmarkItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const big = toBigIntSafe(raw.addr);
+  if (big == null) return null;
+  return {
+    addr: big,
+    name: raw.name != null && String(raw.name).trim() ? String(raw.name).trim().slice(0, 120) : null,
+    note: raw.note != null ? String(raw.note).slice(0, 500).trim() : '',
+    tag: raw.tag != null ? String(raw.tag).slice(0, 40).trim() : '',
+    createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now(),
+  };
+}
+
+function sanitizeKeyArray(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (item == null) continue;
+    const s = String(item);
+    if (!s || UNSAFE_KEYS.has(s)) continue;
+    out.push(s);
+  }
+  return out;
+}
+
+export function encodeSessionSnapshot(snapshot, { maxBytes = MAX_SESSION_BYTES } = {}) {
+  const cap = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : MAX_SESSION_BYTES;
+  let bytes;
+  try {
+    bytes = TEXT_ENCODER.encode(JSON.stringify(snapshot));
+  } catch (err) {
+    return { ok: false, bytes: null, reason: 'serialize_error', error: err };
+  }
+  if (bytes.byteLength <= cap) {
+    return { ok: true, bytes, byteLength: bytes.byteLength, trimmedMeta: false };
+  }
+  if (snapshot && typeof snapshot === 'object' && snapshot.meta != null) {
+    try {
+      const withoutMeta = { ...snapshot, meta: null };
+      const trimmedBytes = TEXT_ENCODER.encode(JSON.stringify(withoutMeta));
+      if (trimmedBytes.byteLength <= cap) {
+        return { ok: true, bytes: trimmedBytes, byteLength: trimmedBytes.byteLength, trimmedMeta: true };
+      }
+      return { ok: false, bytes: null, reason: 'payload_too_large', byteLength: trimmedBytes.byteLength };
+    } catch (err) {
+      return { ok: false, bytes: null, reason: 'serialize_error', error: err };
+    }
+  }
+  return { ok: false, bytes: null, reason: 'payload_too_large', byteLength: bytes.byteLength };
+}
+
+export function decodeSessionSnapshot(raw) {
+  if (raw == null) return null;
+  let bytes = null;
+  if (raw instanceof Uint8Array) {
+    bytes = raw;
+  } else if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw);
+  } else if (ArrayBuffer.isView(raw)) {
+    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  } else if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return isPlainObject(parsed) && parsed.version === SESSION_SCHEMA_VERSION ? parsed : null;
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_SESSION_BYTES * 2) return null;
+  try {
+    const text = TEXT_DECODER.decode(bytes);
+    const parsed = JSON.parse(text);
+    if (!isPlainObject(parsed) || parsed.version !== SESSION_SCHEMA_VERSION) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function makeEmptyTombstones() {
+  return {
+    names: new Set(),
+    comments: new Set(),
+    types: new Set(),
+    vars: new Set(),
+    bookmarks: new Set(),
+  };
+}
+
+function makeZeroCounts() {
+  return { renames: 0, types: 0, comments: 0, bookmarks: 0, v2Delta: 0 };
+}
+
+function mergeV2DeltaNonDestructive(current, incoming) {
+  if (!isPlainObject(incoming)) return { merged: null, addedCount: 0 };
+  const base = isPlainObject(current) ? current : {};
+  let addedCount = 0;
+
+  const displayHints = {};
+  if (isPlainObject(base.displayHints)) {
+    for (const [k, v] of Object.entries(base.displayHints)) {
+      if (!UNSAFE_KEYS.has(k)) displayHints[k] = v;
+    }
+  }
+  if (isPlainObject(incoming.displayHints)) {
+    for (const [k, v] of Object.entries(incoming.displayHints)) {
+      if (UNSAFE_KEYS.has(k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(displayHints, k)) {
+        displayHints[k] = v;
+        addedCount++;
+      }
+    }
+  }
+
+  const pinnedMasks = {};
+  if (isPlainObject(base.pinnedMasks)) {
+    for (const [k, v] of Object.entries(base.pinnedMasks)) {
+      if (!UNSAFE_KEYS.has(k)) pinnedMasks[k] = v;
+    }
+  }
+  if (isPlainObject(incoming.pinnedMasks)) {
+    for (const [k, v] of Object.entries(incoming.pinnedMasks)) {
+      if (UNSAFE_KEYS.has(k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(pinnedMasks, k)) {
+        pinnedMasks[k] = v;
+        addedCount++;
+      }
+    }
+  }
+
+  const mergeArray = (baseArr, incArr, keyFn) => {
+    const out = Array.isArray(baseArr) ? baseArr.map((x) => ({ ...x })) : [];
+    const seen = new Set(out.map(keyFn));
+    if (Array.isArray(incArr)) {
+      for (const item of incArr) {
+        if (!item || typeof item !== 'object') continue;
+        const k = keyFn(item);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push({ ...item });
+        addedCount++;
+      }
+    }
+    return out;
+  };
+
+  const manualSegments = mergeArray(
+    base.manualSegments,
+    incoming.manualSegments,
+    (s) => `${String(s?.startVa ?? '')}|${String(s?.size ?? s?.byteLen ?? 0)}|${String(s?.name ?? '')}`,
+  );
+  const funcChunks = mergeArray(
+    base.funcChunks,
+    incoming.funcChunks,
+    (c) => `${String(c?.ownerVa ?? c?.ownerFnVa ?? c?.funcVa ?? '')}|${String(c?.startVa ?? '')}|${String(c?.endVa ?? '')}`,
+  );
+  const customAbis = mergeArray(
+    base.customAbis,
+    incoming.customAbis,
+    (a) => `${String(a?.funcVa ?? a?.fnVa ?? '')}`,
+  );
+  const stackSlotOverrides = mergeArray(
+    base.stackSlotOverrides,
+    incoming.stackSlotOverrides,
+    (o) => `${String(o?.funcVa ?? o?.fnVa ?? '')}|${String(o?.offset ?? o?.spOffset ?? '')}`,
+  );
+  const shiftedPtrs = mergeArray(
+    base.shiftedPtrs,
+    incoming.shiftedPtrs,
+    (p) => `${String(p?.funcVa ?? p?.fnVa ?? '')}|${String(p?.key ?? '')}|${String(p?.offset ?? '')}`,
+  );
+
+  if (addedCount === 0) return { merged: null, addedCount: 0 };
+  return {
+    merged: {
+      displayHints,
+      pinnedMasks,
+      manualSegments,
+      funcChunks,
+      customAbis,
+      stackSlotOverrides,
+      shiftedPtrs,
+    },
+    addedCount,
+  };
+}
+
+export class HexDbSessionPersistence {
+  constructor(options = {}) {
+    this._app = options.app || null;
+    this._getHexdb = typeof options.getHexdb === 'function'
+      ? options.getHexdb
+      : () => options.hexdb || null;
+    this._exportV2Delta = typeof options.exportV2Delta === 'function' ? options.exportV2Delta : null;
+    this._importV2Delta = typeof options.importV2Delta === 'function' ? options.importV2Delta : null;
+    this._exportMeta = typeof options.exportMeta === 'function' ? options.exportMeta : null;
+    this._onRestoreMeta = typeof options.onRestoreMeta === 'function' ? options.onRestoreMeta : null;
+    this._enqueueHexdbOp = typeof options.enqueueHexdbOp === 'function' ? options.enqueueHexdbOp : null;
+    this._debounceMs = Number.isFinite(Number(options.debounceMs)) && Number(options.debounceMs) >= 0
+      ? Number(options.debounceMs)
+      : DEFAULT_SESSION_DEBOUNCE_MS;
+    this._maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : MAX_SESSION_BYTES;
+    this._eventTarget = options.eventTarget !== undefined
+      ? options.eventTarget
+      : (typeof globalThis.document !== 'undefined' ? globalThis.document : null);
+    this._dispatchEventImpl = typeof options.dispatchEvent === 'function'
+      ? options.dispatchEvent
+      : null;
+
+    this._binaryKey = null;
+    this._disposed = false;
+    this._isRestoring = false;
+    this._saveTimer = null;
+    this._dirtyPending = false;
+
+    this._localDirtyKeys = new Set();
+    this._localDirtyBookmarks = new Set();
+    this._localDirtyV2Delta = false;
+    this._tombstones = makeEmptyTombstones();
+    this._bookmarksCleared = false;
+    this._notesCleared = false;
+    this._pendingSnapshot = null;
+
+    this._unsubNotes = null;
+    this._subscribedNotesRef = null;
+    this._unsubBookmarks = null;
+    this._subscribedBookmarksRef = null;
+    this._eventsBound = false;
+
+    this._onTypeChanged = (ev) => this._handleTypeChanged(ev?.detail ?? ev);
+    this._onNotesAttached = () => this._handleNotesAttached();
+  }
+
+  get binaryKey() {
+    return this._binaryKey;
+  }
+
+  get disposed() {
+    return this._disposed;
+  }
+
+  hasPendingSave() {
+    return Boolean(!this._disposed && this._binaryKey && (this._saveTimer != null || this._dirtyPending));
+  }
+
+  _clearSaveTimer() {
+    if (this._saveTimer != null) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+  }
+
+  _bindDocumentEvents() {
+    if (this._eventsBound || !this._eventTarget || typeof this._eventTarget.addEventListener !== 'function') {
+      return;
+    }
+    this._eventTarget.addEventListener('hex:type-changed', this._onTypeChanged);
+    this._eventTarget.addEventListener('hex:notes-attached', this._onNotesAttached);
+    this._eventsBound = true;
+  }
+
+  _unbindDocumentEvents() {
+    if (!this._eventsBound || !this._eventTarget || typeof this._eventTarget.removeEventListener !== 'function') {
+      this._eventsBound = false;
+      return;
+    }
+    try { this._eventTarget.removeEventListener('hex:type-changed', this._onTypeChanged); } catch { /* ignore */ }
+    try { this._eventTarget.removeEventListener('hex:notes-attached', this._onNotesAttached); } catch { /* ignore */ }
+    this._eventsBound = false;
+  }
+
+  _detachStoreSubscriptions() {
+    if (typeof this._unsubNotes === 'function') {
+      try { this._unsubNotes(); } catch { /* ignore */ }
+    }
+    this._unsubNotes = null;
+    this._subscribedNotesRef = null;
+
+    if (typeof this._unsubBookmarks === 'function') {
+      try { this._unsubBookmarks(); } catch { /* ignore */ }
+    }
+    this._unsubBookmarks = null;
+    this._subscribedBookmarksRef = null;
+  }
+
+  _attachNotesSubscription() {
+    const notes = this._app?.notes;
+    if (notes === this._subscribedNotesRef) return;
+    if (typeof this._unsubNotes === 'function') {
+      try { this._unsubNotes(); } catch { /* ignore */ }
+      this._unsubNotes = null;
+      this._subscribedNotesRef = null;
+    }
+    if (!notes || notes === EMPTY_NOTES || typeof notes.subscribe !== 'function') return;
+    this._subscribedNotesRef = notes;
+    this._unsubNotes = notes.subscribe((ev) => this._handleNotesChange(ev));
+  }
+
+  _attachBookmarksSubscription() {
+    const bookmarks = this._app?.bookmarks;
+    if (bookmarks === this._subscribedBookmarksRef) return;
+    if (typeof this._unsubBookmarks === 'function') {
+      try { this._unsubBookmarks(); } catch { /* ignore */ }
+      this._unsubBookmarks = null;
+      this._subscribedBookmarksRef = null;
+    }
+    if (!bookmarks || typeof bookmarks.subscribe !== 'function') return;
+    this._subscribedBookmarksRef = bookmarks;
+    this._unsubBookmarks = bookmarks.subscribe((ev) => this._handleBookmarkChange(ev));
+  }
+
+  _handleNotesChange(ev) {
+    if (this._disposed || this._isRestoring || !this._binaryKey || !ev) return;
+    if (ev.remote || ev.kind === 'remote-sync') return;
+    if (ev.kind === 'clear') {
+      this._notesCleared = true;
+      this._dirtyPending = true;
+      this.scheduleSave();
+      return;
+    }
+    const section = NOTE_KIND_TO_SECTION[ev.kind];
+    if (!section) return;
+    const rawKey = ev.detail?.key;
+    if (rawKey != null) {
+      const k = String(rawKey);
+      if (!UNSAFE_KEYS.has(k)) {
+        this._localDirtyKeys.add(`${section}:${k}`);
+        const val = ev.detail?.value;
+        if (val == null || val === '') {
+          this._tombstones[section].add(k);
+        } else {
+          this._tombstones[section].delete(k);
+        }
+      }
+    }
+    this._dirtyPending = true;
+    this.scheduleSave();
+  }
+
+  _handleBookmarkChange(ev) {
+    if (this._disposed || this._isRestoring || !this._binaryKey || !ev) return;
+    const type = ev.type;
+    if (type === 'restore') return;
+    if (type === 'clear') {
+      this._bookmarksCleared = true;
+      this._tombstones.bookmarks.clear();
+      this._dirtyPending = true;
+      this.scheduleSave();
+      return;
+    }
+    if (type === 'add' || type === 'update') {
+      const k = toBookmarkDecimalKey(ev.addr ?? ev.item?.addr);
+      if (k) {
+        this._localDirtyBookmarks.add(k);
+        this._tombstones.bookmarks.delete(k);
+      }
+      this._dirtyPending = true;
+      this.scheduleSave();
+      return;
+    }
+    if (type === 'remove') {
+      const k = toBookmarkDecimalKey(ev.addr ?? ev.item?.addr);
+      if (k) {
+        this._localDirtyBookmarks.add(k);
+        this._tombstones.bookmarks.add(k);
+      }
+      this._dirtyPending = true;
+      this.scheduleSave();
+    }
+  }
+
+  _handleTypeChanged(detail) {
+    if (this._disposed || this._isRestoring || !this._binaryKey || !detail || typeof detail !== 'object') {
+      return;
+    }
+    const deletedKeys = Array.isArray(detail.deletedKeys) ? detail.deletedKeys : [];
+    const updatedKeys = Array.isArray(detail.updatedKeys) ? detail.updatedKeys : [];
+    const deletedKeySet = new Set();
+    for (const rawKey of deletedKeys) {
+      if (rawKey == null) continue;
+      const k = String(rawKey);
+      if (!k || UNSAFE_KEYS.has(k)) continue;
+      deletedKeySet.add(k);
+      this._localDirtyKeys.add(`types:${k}`);
+      this._tombstones.types.add(k);
+    }
+    for (const rawKey of updatedKeys) {
+      if (rawKey == null) continue;
+      const k = String(rawKey);
+      if (!k || UNSAFE_KEYS.has(k)) continue;
+      this._localDirtyKeys.add(`types:${k}`);
+      if (!deletedKeySet.has(k)) {
+        this._tombstones.types.delete(k);
+      }
+    }
+    if (detail.addr != null) {
+      const k = typeof detail.addr === 'bigint'
+        ? `0x${detail.addr.toString(16)}`
+        : String(detail.addr);
+      if (k && !UNSAFE_KEYS.has(k)) {
+        this._localDirtyKeys.add(`types:${k}`);
+        if (detail.afterType == null || detail.afterType === '') {
+          this._tombstones.types.add(k);
+        } else if (!deletedKeySet.has(k)) {
+          this._tombstones.types.delete(k);
+        }
+      }
+    }
+    this._dirtyPending = true;
+    this.scheduleSave();
+  }
+
+  _handleNotesAttached() {
+    if (this._disposed || !this._binaryKey) return;
+    this._attachNotesSubscription();
+    this._attachBookmarksSubscription();
+    const pending = this._pendingSnapshot;
+    if (!pending) return;
+    if (pending.binaryKey !== this._binaryKey) {
+      this._pendingSnapshot = null;
+      return;
+    }
+    const notes = this._app?.notes;
+    if (!notes || notes === EMPTY_NOTES) return;
+    this._pendingSnapshot = null;
+    this.applySessionSnapshot(pending.snapshot, { binaryKey: pending.binaryKey });
+  }
+
+  _emitRestoredEvent(binaryKey, counts) {
+    const detail = { binaryKey, counts: { ...counts } };
+    if (this._dispatchEventImpl) {
+      try { this._dispatchEventImpl('hex:session-restored', detail); } catch { /* ignore */ }
+      return;
+    }
+    if (this._eventTarget && typeof this._eventTarget.dispatchEvent === 'function') {
+      try {
+        const EvCtor = typeof globalThis.CustomEvent === 'function' ? globalThis.CustomEvent : null;
+        const ev = EvCtor ? new EvCtor('hex:session-restored', { detail }) : { type: 'hex:session-restored', detail };
+        this._eventTarget.dispatchEvent(ev);
+      } catch { /* ignore */ }
+    }
+  }
+
+  attachBinary(binaryKey) {
+    if (this._disposed || !binaryKey) return;
+    const key = String(binaryKey);
+    if (this._binaryKey === key) {
+      this._attachNotesSubscription();
+      this._attachBookmarksSubscription();
+      this._bindDocumentEvents();
+      return;
+    }
+    this._clearSaveTimer();
+    this._dirtyPending = false;
+    this._binaryKey = key;
+    this._localDirtyKeys.clear();
+    this._localDirtyBookmarks.clear();
+    this._localDirtyV2Delta = false;
+    this._tombstones = makeEmptyTombstones();
+    this._bookmarksCleared = false;
+    this._notesCleared = false;
+    this._pendingSnapshot = null;
+
+    this._detachStoreSubscriptions();
+    this._attachNotesSubscription();
+    this._attachBookmarksSubscription();
+    this._bindDocumentEvents();
+  }
+
+  detachBinary() {
+    this._clearSaveTimer();
+    this._dirtyPending = false;
+    this._binaryKey = null;
+    this._pendingSnapshot = null;
+    this._localDirtyKeys.clear();
+    this._localDirtyBookmarks.clear();
+    this._localDirtyV2Delta = false;
+    this._tombstones = makeEmptyTombstones();
+    this._bookmarksCleared = false;
+    this._notesCleared = false;
+    this._detachStoreSubscriptions();
+  }
+
+  notifyDeltaChanged() {
+    if (this._disposed || this._isRestoring || !this._binaryKey) return;
+    this._localDirtyV2Delta = true;
+    this._dirtyPending = true;
+    this.scheduleSave();
+  }
+
+  scheduleSave() {
+    if (this._disposed || this._isRestoring || !this._binaryKey) return;
+    this._dirtyPending = true;
+    this._clearSaveTimer();
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      void this.flush().catch(() => {});
+    }, this._debounceMs);
+    this._saveTimer?.unref?.();
+  }
+
+  captureSnapshot({ binaryKey = this._binaryKey } = {}) {
+    const key = binaryKey != null ? String(binaryKey) : '';
+    const notes = this._app?.notes;
+    const hasRealNotes = Boolean(notes && notes !== EMPTY_NOTES);
+    const notesPayload = {
+      names: hasRealNotes ? mapToPlainObject(notes.names) : {},
+      comments: hasRealNotes ? mapToPlainObject(notes.comments) : {},
+      types: hasRealNotes ? mapToPlainObject(notes.types) : {},
+      vars: hasRealNotes ? mapToPlainObject(notes.vars) : {},
+    };
+    const bookmarks = serializeBookmarks(this._app?.bookmarks);
+    const v2Delta = this._exportV2Delta ? this._exportV2Delta() : null;
+    const meta = this._exportMeta ? this._exportMeta() : null;
+
+    const liveBookmarkKeys = new Set(bookmarks.map((b) => toBookmarkDecimalKey(b.addr)).filter(Boolean));
+    return {
+      version: SESSION_SCHEMA_VERSION,
+      binaryKey: key,
+      updatedAt: Date.now(),
+      notes: notesPayload,
+      bookmarks,
+      tombstones: {
+        names: Array.from(this._tombstones.names).filter((k) => !Object.hasOwn(notesPayload.names, k)),
+        comments: Array.from(this._tombstones.comments).filter((k) => !Object.hasOwn(notesPayload.comments, k)),
+        types: Array.from(this._tombstones.types).filter((k) => !Object.hasOwn(notesPayload.types, k)),
+        vars: Array.from(this._tombstones.vars).filter((k) => !Object.hasOwn(notesPayload.vars, k)),
+        bookmarks: Array.from(this._tombstones.bookmarks).filter((k) => !liveBookmarkKeys.has(k)),
+      },
+      bookmarksCleared: Boolean(this._bookmarksCleared && bookmarks.length === 0),
+      v2Delta: isPlainObject(v2Delta) ? v2Delta : null,
+      meta: isPlainObject(meta) ? meta : null,
+    };
+  }
+
+  takePendingSavePayload() {
+    if (!this.hasPendingSave()) return null;
+    this._clearSaveTimer();
+    this._dirtyPending = false;
+    const binaryKey = this._binaryKey;
+    const snapshot = this.captureSnapshot({ binaryKey });
+    const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    if (!encoded.ok || !encoded.bytes) return null;
+    return {
+      binaryKey,
+      shard: SESSION_SHARD,
+      key: sessionStorageKey(binaryKey),
+      bytes: encoded.bytes,
+    };
+  }
+
+  async flush({ hexdb = null } = {}) {
+    this._clearSaveTimer();
+    if (this._disposed || !this._binaryKey) {
+      this._dirtyPending = false;
+      return { ok: false, reason: 'inactive' };
+    }
+    const binaryKey = this._binaryKey;
+    this._dirtyPending = false;
+    const snapshot = this.captureSnapshot({ binaryKey });
+    const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    if (!encoded.ok || !encoded.bytes) {
+      return { ok: false, reason: encoded.reason || 'encode_failed', byteLength: encoded.byteLength };
+    }
+    const storageKey = sessionStorageKey(binaryKey);
+    const performPut = async () => {
+      if (this._disposed || this._binaryKey !== binaryKey) {
+        return { ok: false, reason: 'stale_binary' };
+      }
+      const client = hexdb || this._getHexdb();
+      if (!client || typeof client.put !== 'function') {
+        if (!this._disposed && this._binaryKey === binaryKey) {
+          this._dirtyPending = true;
+        }
+        return { ok: false, reason: 'hexdb_unavailable' };
+      }
+      try {
+        await client.put(SESSION_SHARD, storageKey, encoded.bytes);
+      } catch (err) {
+        if (!this._disposed && this._binaryKey === binaryKey) {
+          this._dirtyPending = true;
+        }
+        throw err;
+      }
+      return { ok: true, bytes: encoded.bytes.byteLength, trimmedMeta: encoded.trimmedMeta };
+    };
+    if (this._enqueueHexdbOp && !hexdb) {
+      return this._enqueueHexdbOp(performPut);
+    }
+    return performPut();
+  }
+
+  async restoreForBinary(binaryKey, { hexdb = null, generationCheck = null } = {}) {
+    if (this._disposed || !binaryKey) {
+      return { restored: false, counts: makeZeroCounts() };
+    }
+    const key = String(binaryKey);
+    const client = hexdb || this._getHexdb();
+    if (!client || typeof client.get !== 'function') {
+      return { restored: false, counts: makeZeroCounts() };
+    }
+    let raw;
+    try {
+      raw = await client.get(SESSION_SHARD, sessionStorageKey(key));
+    } catch {
+      return { restored: false, counts: makeZeroCounts() };
+    }
+    if (this._disposed || this._binaryKey !== key || (typeof generationCheck === 'function' && generationCheck() === false)) {
+      return { restored: false, counts: makeZeroCounts() };
+    }
+    const snapshot = decodeSessionSnapshot(raw);
+    if (!snapshot) {
+      return { restored: false, counts: makeZeroCounts() };
+    }
+    return this.applySessionSnapshot(snapshot, { binaryKey: key });
+  }
+
+  applySessionSnapshot(snapshot, { binaryKey = this._binaryKey } = {}) {
+    const counts = makeZeroCounts();
+    if (this._disposed || !isPlainObject(snapshot) || snapshot.version !== SESSION_SCHEMA_VERSION) {
+      return { restored: false, counts };
+    }
+    const key = binaryKey != null ? String(binaryKey) : (snapshot.binaryKey ? String(snapshot.binaryKey) : '');
+    if (key && snapshot.binaryKey && snapshot.binaryKey !== key) {
+      return { restored: false, counts };
+    }
+
+    const notes = this._app?.notes;
+    if (this._app && (!notes || notes === EMPTY_NOTES)) {
+      this._pendingSnapshot = { snapshot, binaryKey: key };
+      this._bindDocumentEvents();
+      return { restored: false, deferred: true, counts };
+    }
+
+    if (notes && notes._snapshotState === 'tombstone') {
+      return { restored: false, skipped: 'notes_tombstone', counts };
+    }
+
+    const isValidNotesSnapshot = Boolean(notes && notes._snapshotState === 'valid');
+    const snapTombstones = {
+      names: new Set(sanitizeKeyArray(snapshot.tombstones?.names)),
+      comments: new Set(sanitizeKeyArray(snapshot.tombstones?.comments)),
+      types: new Set(sanitizeKeyArray(snapshot.tombstones?.types)),
+      vars: new Set(sanitizeKeyArray(snapshot.tombstones?.vars)),
+      bookmarks: new Set(sanitizeKeyArray(snapshot.tombstones?.bookmarks)),
+    };
+
+    // Preserve persisted tombstones for keys not locally modified in this session.
+    for (const section of ['names', 'comments', 'types', 'vars']) {
+      for (const k of snapTombstones[section]) {
+        if (!this._localDirtyKeys.has(`${section}:${k}`)) {
+          this._tombstones[section].add(k);
+        }
+      }
+    }
+    for (const bk of snapTombstones.bookmarks) {
+      if (!this._localDirtyBookmarks.has(bk)) {
+        this._tombstones.bookmarks.add(bk);
+      }
+    }
+
+    const restoredNames = [];
+    this._isRestoring = true;
+    try {
+      if (notes && !this._notesCleared) {
+        const snapNotes = isPlainObject(snapshot.notes) ? snapshot.notes : {};
+        const canApplyEntry = (section, k) => {
+          if (UNSAFE_KEYS.has(k)) return false;
+          if (snapTombstones[section].has(k) || this._tombstones[section].has(k)) return false;
+          if (this._localDirtyKeys.has(`${section}:${k}`)) return false;
+          if (notes._localDirty instanceof Map && notes._localDirty.has(`${section}:${k}`)) return false;
+          return true;
+        };
+
+        if (!isValidNotesSnapshot) {
+          if (notes.names instanceof Map && isPlainObject(snapNotes.names)) {
+            for (const [k, v] of Object.entries(snapNotes.names)) {
+              if (typeof v !== 'string' || !v) continue;
+              if (!canApplyEntry('names', k) || notes.names.has(k)) continue;
+              notes.names.set(k, v);
+              restoredNames.push([k, v]);
+              counts.renames++;
+            }
+          }
+          if (notes.comments instanceof Map && isPlainObject(snapNotes.comments)) {
+            for (const [k, v] of Object.entries(snapNotes.comments)) {
+              if (typeof v !== 'string' || !v) continue;
+              if (!canApplyEntry('comments', k) || notes.comments.has(k)) continue;
+              notes.comments.set(k, v);
+              counts.comments++;
+            }
+          }
+          if (notes.vars instanceof Map && isPlainObject(snapNotes.vars)) {
+            for (const [k, v] of Object.entries(snapNotes.vars)) {
+              if (typeof v !== 'string' || !v) continue;
+              if (!canApplyEntry('vars', k) || notes.vars.has(k)) continue;
+              notes.vars.set(k, v);
+            }
+          }
+          if (notes.types instanceof Map && isPlainObject(snapNotes.types)) {
+            for (const [k, v] of Object.entries(snapNotes.types)) {
+              if (typeof v !== 'string' || !v) continue;
+              if (!canApplyEntry('types', k) || notes.types.has(k)) continue;
+              notes.types.set(k, v);
+              counts.types++;
+            }
+          }
+        } else if (notes.types instanceof Map && isPlainObject(snapNotes.types)) {
+          // notes._snapshotState === 'valid': only supplement 0x... hex-keyed types non-destructively.
+          for (const [k, v] of Object.entries(snapNotes.types)) {
+            if (typeof v !== 'string' || !v) continue;
+            if (!k.startsWith('0x') && !k.startsWith('0X')) continue;
+            if (!canApplyEntry('types', k) || notes.types.has(k)) continue;
+            notes.types.set(k, v);
+            counts.types++;
+          }
+        }
+      }
+
+      // Non-destructive bookmark restore
+      const bookmarks = this._app?.bookmarks;
+      if (
+        bookmarks
+        && bookmarks.items instanceof Map
+        && !this._bookmarksCleared
+        && !snapshot.bookmarksCleared
+        && Array.isArray(snapshot.bookmarks)
+      ) {
+        const maxEntries = Number.isSafeInteger(bookmarks._maxEntries) && bookmarks._maxEntries > 0
+          ? bookmarks._maxEntries
+          : 2000;
+        for (const rawItem of snapshot.bookmarks) {
+          const hydrated = hydrateBookmarkItem(rawItem);
+          if (!hydrated) continue;
+          const dk = hydrated.addr.toString(10);
+          if (snapTombstones.bookmarks.has(dk) || this._tombstones.bookmarks.has(dk)) continue;
+          if (this._localDirtyBookmarks.has(dk)) continue;
+          if (bookmarks.items.has(dk)) continue;
+          if (bookmarks.items.size >= maxEntries) break;
+          bookmarks.items.set(dk, hydrated);
+          counts.bookmarks++;
+        }
+      }
+
+      // Non-destructive v2Delta restore (skip if local v2Delta was already mutated before late hydration)
+      if (!this._localDirtyV2Delta && isPlainObject(snapshot.v2Delta) && this._exportV2Delta && this._importV2Delta) {
+        const currentV2 = this._exportV2Delta();
+        const { merged, addedCount } = mergeV2DeltaNonDestructive(currentV2, snapshot.v2Delta);
+        if (merged && addedCount > 0) {
+          this._importV2Delta(merged);
+          counts.v2Delta += addedCount;
+        }
+      }
+
+      // Lightweight analysis metadata restore
+      if (isPlainObject(snapshot.meta) && this._onRestoreMeta) {
+        try { this._onRestoreMeta(snapshot.meta); } catch { /* ignore */ }
+      }
+
+      // Sync restored names to app.symbols and app.viewer
+      if (restoredNames.length > 0 && this._app) {
+        const symbols = this._app.symbols;
+        if (symbols && typeof symbols.rename === 'function') {
+          for (const [k, name] of restoredNames) {
+            const addr = toBigIntSafe(k);
+            if (addr != null) {
+              try { symbols.rename(addr, name); } catch { /* ignore */ }
+            }
+          }
+        }
+        if (typeof this._app.viewer?.setSymbols === 'function' && symbols) {
+          try { this._app.viewer.setSymbols(symbols); } catch { /* ignore */ }
+        }
+      }
+    } finally {
+      this._isRestoring = false;
+    }
+
+    const total = counts.renames + counts.types + counts.comments + counts.bookmarks + counts.v2Delta;
+    if (total > 0) {
+      this._emitRestoredEvent(key, counts);
+      return { restored: true, counts };
+    }
+    return { restored: false, counts };
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this.detachBinary();
+    this._unbindDocumentEvents();
+  }
+}
+
+export function createSessionPersistence(options = {}) {
+  return new HexDbSessionPersistence(options);
+}

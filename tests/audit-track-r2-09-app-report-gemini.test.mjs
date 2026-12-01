@@ -72,7 +72,7 @@ function makeSwiftMemory() {
   put(N, str('HeroSwift'));
   put(T + 44n, u32(0));
   put(T + 48n, u32(1));
-  put(T + 52n, u32(0x10));
+  put(T + 52n, u32(0x01));
   put(T + 56n, rel(T + 56n, IMPL));
   return { mem, secAddr: SEC, implAddr: IMPL };
 }
@@ -184,7 +184,7 @@ test('Bug 1c: ensureSwift guards EMPTY_INDEX and awaits analysisBaseSymbolsReady
   const model1 = await appNoBase.ensureSwift(null);
   assert.ok(model1);
   assert.notEqual(appNoBase.symbols, EMPTY_INDEX, 'ensureSwift must replace EMPTY_INDEX before mutating');
-  assert.equal(appNoBase.symbols.nameAt(implAddr), 'HeroSwift::method_0');
+  assert.equal(appNoBase.symbols.nameAt(implAddr), 'HeroSwift.__allocating_init');
   assert.equal(EMPTY_INDEX.nameAt(implAddr), null, 'EMPTY_INDEX singleton must remain unpolluted');
 
   // Case 2: with pending analysisBaseSymbolsReady, must wait so late analyze() does not erase Swift methods.
@@ -209,7 +209,7 @@ test('Bug 1c: ensureSwift guards EMPTY_INDEX and awaits analysisBaseSymbolsReady
 
   await swiftPromise;
   assert.equal(appDelayed.symbols.nameAt(baseAddr), '_swift_base', 'base symbol must remain intact');
-  assert.equal(appDelayed.symbols.nameAt(implAddr), 'HeroSwift::method_0', 'Swift method must survive late analyze()');
+  assert.equal(appDelayed.symbols.nameAt(implAddr), 'HeroSwift.__allocating_init', 'Swift method must survive late analyze()');
 });
 
 /* ── Bug 2 [P2]: js/app.js ensureShapes option argument crash ── */
