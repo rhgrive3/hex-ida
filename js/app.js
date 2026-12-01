@@ -930,7 +930,7 @@ export class App {
         const text = String(item || '').trim();
         if (!text || seen.has(text)) continue;
         seen.add(text);
-        warnings.push(text);
+        warnings.push(plainWarningText(text));
       }
     }
     if (!info || (!truncated && warnings.length === 0)) {
@@ -4097,6 +4097,17 @@ function friendly(message) {
     return t('err.unknown');
   }
   return m || t('err.unknown');
+}
+
+/** バナー用の短い言い換え。知っている形だけ訳し、知らないものは原文のまま出す。 */
+function plainWarningText(message) {
+  const m = String(message || '');
+  const sig = /^code signature structure is (\w+); validity remains unknown$/.exec(m);
+  if (sig) return pick(`コード署名は一部だけ読めました（${sig[1]}）・署名の正しさは未確認`, m);
+  if (/^chained-fixups: chained import table is incomplete/.test(m)) {
+    return pick('外部関数の結び付け表が一部欠けています（chained-fixups）', m);
+  }
+  return m;
 }
 
 /** 読み込み時の注意（英語の技術文）を、ふつうの言葉にする。分からないものは原文を残す。 */

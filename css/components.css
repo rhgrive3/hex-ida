@@ -1446,6 +1446,60 @@
   transition: width 0.18s ease;
 }
 .analysis-progress .progress.is-indeterminate > i { width: 38%; transition: none; }
+.analysis-progress { gap: 10px; padding: 14px 16px; }
+.analysis-progress .inv-row > .hint {
+  font-size: var(--ui-font-sm, 0.875rem);
+  font-weight: 600;
+  color: var(--ui-text, var(--label));
+}
+.analysis-progress .progress-pct { font-size: var(--ui-font-sm, 0.875rem); font-weight: 700; color: var(--ui-accent-strong, var(--accent)); }
+.analysis-progress-spinner {
+  flex: 0 0 auto;
+  width: 18px; height: 18px;
+  border-radius: 50%;
+  border: 2.5px solid var(--ui-surface-3, var(--fill));
+  border-top-color: var(--ui-accent, var(--accent));
+  animation: spin .8s linear infinite;
+}
+/* 6 つの段階。済んだもの・今のもの・これからのものを点と文字で示す。 */
+.analysis-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2));
+}
+.analysis-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.analysis-step::before {
+  content: "";
+  box-sizing: border-box;
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--ui-border, var(--separator));
+}
+.analysis-step[data-status="done"]::before { border-color: var(--ui-accent, var(--accent)); background: var(--ui-accent, var(--accent)); }
+.analysis-step[data-status="current"] { color: var(--ui-text, var(--label)); font-weight: 700; }
+.analysis-step[data-status="current"]::before {
+  border-color: var(--ui-accent, var(--accent));
+  background: var(--ui-accent-soft, transparent);
+  animation: auto-hud-pulse 1.2s ease-in-out infinite;
+}
+.analysis-progress-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--ui-font-xs, 0.75rem);
+  color: var(--ui-text-muted, var(--label-2));
+}
+.analysis-progress-elapsed { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) {
+  .analysis-progress-spinner { animation-duration: 2s; }
+  .analysis-step[data-status="current"]::before { animation: none; }
+}
 
 /* ── Beginner Workflow Panel (js/ui/beginner/beginner-workflow-panel.js) ── */
 .beginner-workflow-panel {
@@ -1612,4 +1666,15 @@
   line-height: 1.6;
   vertical-align: 1px;
   white-space: nowrap;
+}
+
+/* 解析中カード：シートの端から少し離し、狭い画面でも「キャンセル」を同じ行に置く。 */
+.sheet .analysis-progress { margin: 12px 16px; }
+.analysis-progress .inv-row { flex-wrap: nowrap; }
+.analysis-progress .inv-row > .hint { flex: 1 1 0; min-width: 0; line-height: 1.35; }
+.analysis-progress .inv-row > .btn { flex: 0 0 auto; }
+@media (max-width: 599px) {
+  .sheet .analysis-progress { margin: 10px 12px; padding: 12px; }
+  .analysis-steps { gap: 6px 10px; }
+  .analysis-progress-foot { flex-direction: column; gap: 4px; }
 }

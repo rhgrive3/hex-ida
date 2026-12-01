@@ -132,3 +132,13 @@ test('auto-analysis card CSS is fixed-position, clears the bottom nav, sits unde
   assert.match(css, /\.auto-hud\[hidden\] \{ display: none; \}/);
   assert.match(css, /prefers-reduced-motion: reduce\)[\s\S]*?\.auto-hud \{ animation: none; \}/);
 });
+
+test('whole-app analysis (class tree build) maps worker phases onto 6 ordered steps', async () => {
+  const { analysisStepIndex } = await import('../js/ui/panels/investigation.js');
+  const order = ['strings', 'program', 'features', 'map', 'shapes', 'goals', 'pinpoint', 'notable', 'deep'];
+  const idx = order.map(analysisStepIndex);
+  assert.deepEqual(idx, [0, 1, 2, 2, 2, 3, 4, 5, 5]);
+  for (let i = 1; i < idx.length; i++) assert.ok(idx[i] >= idx[i - 1], 'steps must never go backwards');
+  assert.equal(analysisStepIndex('done'), 6);
+  assert.equal(analysisStepIndex('something-else'), -1);
+});
