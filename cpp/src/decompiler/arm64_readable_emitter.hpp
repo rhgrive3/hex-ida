@@ -34,35 +34,26 @@ struct is_same_type<T, T> {
 //  - On output buffer overflow, safely falls back to copying the original input
 //    verbatim if it fits in dst_cap (returning HEX_OK), or returns HEX_ERR_OOM.
 //  - NEVER strips `(uintptr_t)` casts (100% GCC-14 -Werror=int-conversion safe).
-//  - Differential-safe: no speculative dead-store removal, no cross-label block
-//    motion, no variadic-call literal cast stripping, and strict signedness/width
-//    guards on sign-bit and `-1`/`-2` rewrites.
+//  - Preserves `x0..x7`, `w0..w7`, `d0..d7`, `s0..s7` in functions containing
+//    `sub_XXXX()` calls so downstream JS `postprocessWasmGeneralC` patterns
+//    (`x0 = sub_XXXX()`, `fopen`/`malloc`/`realloc`/`__stack_chk_fail`) match cleanly.
 //
 // Transformations:
 //  1. Structured control-flow recovery (up to 5 fixpoint passes):
 //       - Pattern A (do-while + break): `loc_L: <body> if (cond) goto loc_L;`
 //         -> `do { <body> } while (cond);` with loop-exit `goto loc_exit;` -> `break;`
+//       - Pattern A2 (bottom-tested while): `goto loc_hdr; loc_body: <body> loc_hdr: if (cond) goto loc_body;`
+//         -> `while (cond) { <body> }`
 //       - Pattern B (forward if): `if (cond) goto loc_L; <body> loc_L:`
 //         -> `if (!cond) { <body> }` (braceless when `<body>` is 1 simple stmt)
 //       - Pattern C (if-else): `if (cond) goto L_e; <then> goto L_end; L_e: <else> L_end:`
 //         -> `if (cond) { <else> } else { <then> }`
-//       - Pattern D (early return): `if (cond) goto L_r; ... L_r: return expr;`
-//         -> `if (cond) return expr;`
+//       - Pattern D (early return): `if (cond) goto L_r;` / `goto L_r;` -> `return expr;`
+//       - Switch exit `goto loc_end;` -> `break;` when `loc_end:` follows `switch { ... }`
 //       - Removes unreferenced standalone labels (`loc_XXXX:`).
-//  2. Single-statement block brace elision (`if`/`else` single-stmt `{ ... }`).
-//  3. Register-leak elimination:
-//       - Strips all trailing `// x0..x30`, `// w0..w30`, `// d0..d31`,
-//         `// s0..s31`, `// v0..v31`, `// q0..q31`, `// [sp+...]` comments.
-//       - Safely renames function-local register-named declarations to
-//         collision-free non-register names (`var1`, `var2`, ..., `stack_ptr`).
-//  4. Line count, void-call & C11-safe cast reduction:
-//       - Fixes void-call assignments `v = __stack_chk_fail();` -> `__stack_chk_fail();`
-//         and strips `(uint64)` casts on pointer-typed RHS assignments.
-//       - Removes unreachable `__stack_chk_fail()` canary trap blocks/guards.
-//       - Folds `v = expr; return v;` (width-safe), drops `v = v;`, collapses blanks.
-//       - Removes redundant same-type casts, duplicate casts `(T)(T)`, safe
-//         non-call small literal casts, same-type assignment RHS casts, and
-//         `(const char *)"..."`, while ALWAYS keeping `(uintptr_t)`.
+//  2. Single-statement block brace elision (`if`/`else`/`while` single-stmt `{ ... }`).
+//  3. Register-leak elimination (`// xN` comment stripping + safe local renaming).
+//  4. Line count, void-call, dead duplicate `return`, & C11-safe cast reduction.
 HexStatus polish_readable_c(
     const char* src,
     uint32_t src_len,
