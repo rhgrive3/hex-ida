@@ -273,6 +273,66 @@ inline bool normalize_alias_stack_offset(
 }
 
 
+// Map standard C integer/float type token to byte width and signedness.
+inline bool parse_c_scalar_type(
+    const char* s, uint32_t len, uint16_t* out_width, bool* out_signed) noexcept {
+  if (!s || len == 0u) return false;
+  auto eq = [&](const char* lit) -> bool {
+    uint32_t i = 0u;
+    while (lit[i] != '\0' && i < len) {
+      if (s[i] != lit[i]) return false;
+      ++i;
+    }
+    return lit[i] == '\0' && i == len;
+  };
+  if (eq("uint8_t") || eq("unsigned char")) {
+    if (out_width) *out_width = 1u;
+    if (out_signed) *out_signed = false;
+    return true;
+  }
+  if (eq("int8_t") || eq("char") || eq("signed char")) {
+    if (out_width) *out_width = 1u;
+    if (out_signed) *out_signed = true;
+    return true;
+  }
+  if (eq("uint16_t") || eq("unsigned short")) {
+    if (out_width) *out_width = 2u;
+    if (out_signed) *out_signed = false;
+    return true;
+  }
+  if (eq("int16_t") || eq("short")) {
+    if (out_width) *out_width = 2u;
+    if (out_signed) *out_signed = true;
+    return true;
+  }
+  if (eq("uint32_t") || eq("uint32") || eq("unsigned int") || eq("float")) {
+    if (out_width) *out_width = 4u;
+    if (out_signed) *out_signed = false;
+    return true;
+  }
+  if (eq("int32_t") || eq("int32") || eq("int")) {
+    if (out_width) *out_width = 4u;
+    if (out_signed) *out_signed = true;
+    return true;
+  }
+  if (eq("uint64_t") || eq("uint64") || eq("uintptr_t") || eq("size_t") || eq("double")) {
+    if (out_width) *out_width = 8u;
+    if (out_signed) *out_signed = false;
+    return true;
+  }
+  if (eq("int64_t") || eq("int64") || eq("ssize_t")) {
+    if (out_width) *out_width = 8u;
+    if (out_signed) *out_signed = true;
+    return true;
+  }
+  if (eq("uint128")) {
+    if (out_width) *out_width = 16u;
+    if (out_signed) *out_signed = false;
+    return true;
+  }
+  return false;
+}
+
 // Format concise `v_<HEX>` / `v_m<HEX>` local variable name for promoted stack slots.
 inline uint32_t format_v_stack_web(
     int64_t signed_off, uint32_t web_id, char* out, uint32_t cap) noexcept {
