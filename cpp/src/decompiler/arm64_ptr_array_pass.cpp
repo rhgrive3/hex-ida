@@ -1231,7 +1231,7 @@ static bool is_byte_unit_expr(const char* src, uint32_t preamble_end, Slice s, c
     Slice lb = unwrap_int64_casts(src, lhs);
     if (is_simple_ident(src, lb)) {
       int32_t vi = find_var(src, vars, var_count, lb);
-      if (vi >= 0 && (vars[vi].is_u64_int || (vars[vi].is_typed_ptr && vars[vi].elem_size == 1u))) {
+      if (vi >= 0 && (vars[vi].is_u64_int || vars[vi].is_void_ptr || (vars[vi].is_typed_ptr && vars[vi].elem_size == 1u))) {
         return true;
       }
     }
@@ -1532,9 +1532,9 @@ static bool try_parse_deref_at(
     }
     if (is_addr_of && !had_byte_cast) return false;
 
-    const bool byte_unit = v.is_u64_int || had_byte_cast;
-    // For `void *` without a byte-unit cast, C11 pointer arithmetic is undefined -> skip.
-    if (v.is_void_ptr && !had_byte_cast) return false;
+    // Treat `void *` pointer arithmetic as byte-unit (GNU extension in decompiled IR)
+    // and rewrite it to standard C11 `((T *)v)[idx]` / `*(T *)&((unsigned char *)v)[off]`.
+    const bool byte_unit = v.is_u64_int || v.is_void_ptr || had_byte_cast;
 
     EditKind kind = EditKind::DEREF_ZERO;
     uint64_t num_val = 0ULL;
