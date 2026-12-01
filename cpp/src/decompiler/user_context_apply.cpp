@@ -282,8 +282,11 @@ struct LocalStructBindings {
 struct LocalArrayBinding {
   char var_name[HEX_USER_CTX_IDENT_CAP];
   char type_str[HEX_USER_CTX_TYPE_CAP];
+  char base_var[HEX_USER_CTX_IDENT_CAP];
   uint16_t var_len;
   uint16_t type_len;
+  uint16_t base_var_len;
+  int32_t base_offset;
 };
 
 struct LocalArrayBindings {
@@ -305,9 +308,36 @@ struct LocalArrayBindings {
     return nullptr;
   }
 
-  void bind(const char* var, uint32_t vlen, const char* ty, uint32_t tlen) {
+  void invalidate_dependents(const char* var, uint32_t vlen) {
+    if (!var || vlen == 0u) return;
+    uint32_t dst_i = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+      bool dep = false;
+      if (entries[i].base_var_len == vlen) {
+        dep = true;
+        for (uint32_t k = 0u; k < vlen; ++k) {
+          if (entries[i].base_var[k] != var[k]) { dep = false; break; }
+        }
+      }
+      if (!dep) {
+        if (dst_i != i) entries[dst_i] = entries[i];
+        ++dst_i;
+      }
+    }
+    count = dst_i;
+  }
+
+  void bind_shifted(
+      const char* var,
+      uint32_t vlen,
+      const char* ty,
+      uint32_t tlen,
+      const char* base_v,
+      uint32_t bvlen,
+      int32_t base_off) {
     if (!var || vlen == 0u || vlen >= HEX_USER_CTX_IDENT_CAP) return;
     if (!ty || tlen == 0u || tlen >= HEX_USER_CTX_TYPE_CAP) return;
+    if (bvlen >= HEX_USER_CTX_IDENT_CAP) return;
     for (uint32_t i = 0u; i < count; ++i) {
       if (entries[i].var_len == vlen) {
         bool eq = true;
@@ -318,6 +348,10 @@ struct LocalArrayBindings {
           for (uint32_t k = 0u; k < tlen; ++k) entries[i].type_str[k] = ty[k];
           entries[i].type_str[tlen] = '\0';
           entries[i].type_len = static_cast<uint16_t>(tlen);
+          for (uint32_t k = 0u; k < bvlen; ++k) entries[i].base_var[k] = base_v[k];
+          entries[i].base_var[bvlen] = '\0';
+          entries[i].base_var_len = static_cast<uint16_t>(bvlen);
+          entries[i].base_offset = base_off;
           return;
         }
       }
@@ -330,6 +364,14 @@ struct LocalArrayBindings {
     for (uint32_t k = 0u; k < tlen; ++k) dst.type_str[k] = ty[k];
     dst.type_str[tlen] = '\0';
     dst.type_len = static_cast<uint16_t>(tlen);
+    for (uint32_t k = 0u; k < bvlen; ++k) dst.base_var[k] = base_v[k];
+    dst.base_var[bvlen] = '\0';
+    dst.base_var_len = static_cast<uint16_t>(bvlen);
+    dst.base_offset = base_off;
+  }
+
+  void bind(const char* var, uint32_t vlen, const char* ty, uint32_t tlen) {
+    bind_shifted(var, vlen, ty, tlen, "", 0u, 0);
   }
 };
 
@@ -1401,16 +1443,26 @@ static const char* resolve_var_array_type(
     const char* vname,
     uint32_t vlen,
     const char* renamed,
-    uint32_t* out_tlen) {
+    uint32_t* out_tlen,
+    const char** out_base_var = nullptr,
+    uint32_t* out_base_len = nullptr,
+    int32_t* out_base_off = nullptr) {
+  auto fill_entry = [&](const LocalArrayBinding* e) -> const char* {
+    *out_tlen = e->type_len;
+    if (e->base_var_len > 0u && out_base_var && out_base_len && out_base_off) {
+      *out_base_var = e->base_var;
+      *out_base_len = e->base_var_len;
+      *out_base_off = e->base_offset;
+    }
+    return e->type_str;
+  };
   if (local_arrays) {
     if (const LocalArrayBinding* e = local_arrays->lookup(vname, vlen)) {
-      *out_tlen = e->type_len;
-      return e->type_str;
+      return fill_entry(e);
     }
     if (renamed) {
       if (const LocalArrayBinding* e = local_arrays->lookup(renamed, cstr_len(renamed))) {
-        *out_tlen = e->type_len;
-        return e->type_str;
+        return fill_entry(e);
       }
     }
   }
@@ -1505,6 +1557,53 @@ static bool resolve_local_array_access(
     if (total_sz == 0u) return false;
     return resolve_in_member_type(
         ctx, arr_ty, arr_ty_len, total_sz, offset, deref_w, deref_fp, 0u, path_out);
+  }
+
+  // Pointer-to-array decay: `T (*)[N]` or `T (*)[N][M]` (e.g., `int (*)[3][4]` for `int a[][3][4]`).
+  {
+    uint32_t ptr_paren = arr_ty_len;
+    for (uint32_t k = 0u; k + 2u < arr_ty_len; ++k) {
+      if (arr_ty[k] == '(' && arr_ty[k + 1u] == '*' && arr_ty[k + 2u] == ')') {
+        ptr_paren = k;
+        break;
+      }
+    }
+    if (ptr_paren < arr_ty_len && ptr_paren + 3u < arr_ty_len && arr_ty[ptr_paren + 3u] == '[') {
+      uint32_t pe = ptr_paren;
+      while (pe > 0u && is_space(arr_ty[pe - 1u])) --pe;
+      const uint32_t suf_s = ptr_paren + 3u;
+      const uint32_t suf_len = arr_ty_len - suf_s;
+      char row_ty[HEX_USER_CTX_TYPE_CAP];
+      if (pe > 0u && pe + suf_len < sizeof(row_ty)) {
+        for (uint32_t k = 0u; k < pe; ++k) row_ty[k] = arr_ty[k];
+        for (uint32_t k = 0u; k < suf_len; ++k) row_ty[pe + k] = arr_ty[suf_s + k];
+        const uint32_t row_len = pe + suf_len;
+        row_ty[row_len] = '\0';
+        const uint32_t row_sz = estimate_type_size_bytes(ctx, row_ty, row_len);
+        if (row_sz > 0u) {
+          if (has_scaled) {
+            if (stride == row_sz && offset < row_sz) {
+              path_out.put_ch('[');
+              path_out.put_bytes(idx_ptr, idx_len);
+              path_out.put_ch(']');
+              return !path_out.overflow &&
+                     resolve_in_member_type(
+                         ctx, row_ty, row_len, row_sz, offset, deref_w, deref_fp, 1u, path_out);
+            }
+            return false;
+          }
+          const uint32_t idx0 = offset / row_sz;
+          const uint32_t rem0 = offset % row_sz;
+          path_out.put_ch('[');
+          path_out.put_u32(idx0);
+          path_out.put_ch(']');
+          return !path_out.overflow &&
+                 resolve_in_member_type(
+                     ctx, row_ty, row_len, row_sz, rem0, deref_w, deref_fp, 1u, path_out);
+        }
+      }
+      return false;
+    }
   }
 
   // Typed pointer `T *` (exactly one pointer star outside `<...>`).
@@ -1870,18 +1969,32 @@ static uint32_t try_rewrite_struct_deref(
 
   if (!st || slen == 0u) {
     uint32_t arr_ty_len = 0u;
+    const char* arr_base = nullptr;
+    uint32_t arr_base_len = 0u;
+    int32_t arr_base_off = 0;
     const char* arr_ty = resolve_var_array_type(
-        ctx, local_arrays, emit_var_ptr, emit_var_len, renamed, &arr_ty_len);
+        ctx, local_arrays, emit_var_ptr, emit_var_len, renamed, &arr_ty_len,
+        &arr_base, &arr_base_len, &arr_base_off);
     if (arr_ty && arr_ty_len > 0u) {
-      char apath_buf[256];
-      OutBuf apath_out{apath_buf, static_cast<uint32_t>(sizeof(apath_buf)), 0u, false};
-      if (resolve_local_array_access(
-              ctx, arr_ty, arr_ty_len, offset, has_scaled, stride,
-              line + idx_a, idx_b - idx_a, deref_w, deref_fp, apath_out)) {
-        if (renamed) out.put_cstr(renamed);
-        else out.put_bytes(emit_var_ptr, emit_var_len);
-        out.put_bytes(apath_buf, apath_out.len);
-        return q - pos;
+      const int64_t eff_arr_off = static_cast<int64_t>(offset) + static_cast<int64_t>(arr_base_off);
+      if (eff_arr_off >= 0 && eff_arr_off <= 0xFFFFFFFFll) {
+        char apath_buf[256];
+        OutBuf apath_out{apath_buf, static_cast<uint32_t>(sizeof(apath_buf)), 0u, false};
+        if (resolve_local_array_access(
+                ctx, arr_ty, arr_ty_len, static_cast<uint32_t>(eff_arr_off), has_scaled, stride,
+                line + idx_a, idx_b - idx_a, deref_w, deref_fp, apath_out)) {
+          if (arr_base && arr_base_len > 0u) {
+            const char* bren = resolve_var_rename_with_cxx(
+                ctx, arr_base, arr_base_len, cxx_rename_a1, cxx_rename_x0);
+            if (bren) out.put_cstr(bren);
+            else out.put_bytes(arr_base, arr_base_len);
+          } else {
+            if (renamed) out.put_cstr(renamed);
+            else out.put_bytes(emit_var_ptr, emit_var_len);
+          }
+          out.put_bytes(apath_buf, apath_out.len);
+          return q - pos;
+        }
       }
     }
     // Local stack_ptr / derived frame pointer -> `*(T *)&local_buf[idx]` (100% C11 safe, zero int-conversion).
@@ -2308,7 +2421,15 @@ static void record_local_array_binding(
   if (!local_arrays || !vname || vlen == 0u || !ty_str || ty_len == 0u) return;
   char elem_buf[HEX_USER_CTX_TYPE_CAP];
   uint32_t elem_len = 0u, elem_cnt = 0u;
-  if (parse_array_type(ty_str, ty_len, elem_buf, sizeof(elem_buf), &elem_len, &elem_cnt) ||
+  bool is_ptr_to_arr = false;
+  for (uint32_t k = 0u; k + 3u < ty_len; ++k) {
+    if (ty_str[k] == '(' && ty_str[k + 1u] == '*' && ty_str[k + 2u] == ')' && ty_str[k + 3u] == '[') {
+      is_ptr_to_arr = true;
+      break;
+    }
+  }
+  if (is_ptr_to_arr ||
+      parse_array_type(ty_str, ty_len, elem_buf, sizeof(elem_buf), &elem_len, &elem_cnt) ||
       count_pointer_stars(ty_str, ty_len) == 1u) {
     // Only bind if element size is known (excludes `void *`).
     if (estimate_type_size_bytes(ctx, ty_str, ty_len) > 0u) {
@@ -2662,6 +2783,30 @@ static bool try_transform_local_decl_type(
     if (renamed) {
       record_local_struct_binding(ctx, local_structs, renamed, cstr_len(renamed), eff_ty, eff_ty_len, init_ptr, init_len);
     }
+    if (init_ptr && init_len > 0u && local_arrays) {
+      uint32_t ia = 0u, ib = init_len;
+      if (strip_casts_and_parens(init_ptr, &ia, &ib, false) && ia < ib && is_alpha(init_ptr[ia])) {
+        bool all_id = true;
+        for (uint32_t k = ia; k < ib; ++k) {
+          if (!is_ident_char(init_ptr[k])) { all_id = false; break; }
+        }
+        if (all_id) {
+          uint32_t src_alen = 0u;
+          const char* src_ab = nullptr;
+          uint32_t src_ablen = 0u;
+          int32_t src_aboff = 0;
+          const char* sren = resolve_var_rename_with_cxx(ctx, init_ptr + ia, ib - ia, cxx_rename_a1, cxx_rename_x0);
+          const char* src_aty = resolve_var_array_type(
+              ctx, local_arrays, init_ptr + ia, ib - ia, sren, &src_alen, &src_ab, &src_ablen, &src_aboff);
+          if (src_aty && src_alen > 0u) {
+            const char* bptr = (src_ab && src_ablen > 0u) ? src_ab : (init_ptr + ia);
+            const uint32_t blen = (src_ab && src_ablen > 0u) ? src_ablen : (ib - ia);
+            local_arrays->bind_shifted(vname, vlen, src_aty, src_alen, bptr, blen, src_aboff);
+            if (renamed) local_arrays->bind_shifted(renamed, cstr_len(renamed), src_aty, src_alen, bptr, blen, src_aboff);
+          }
+        }
+      }
+    }
     // Also record fixed-size array declarations (`int32_t arr[10];` / `int32_t mat[4][4];` / `std::array<...>`).
     char full_arr_ty[HEX_USER_CTX_TYPE_CAP];
     const char* arr_ty_ptr = eff_ty;
@@ -2929,12 +3074,13 @@ static bool emit_linemap_comments_cursor(
 static void try_propagate_assign_struct_binding(
     const UserDecompileContext& ctx,
     LocalStructBindings* local_structs,
+    LocalArrayBindings* local_arrays,
     const char* line,
     uint32_t len,
     bool cxx_rename_a1,
     bool cxx_rename_x0,
     bool in_block_comment) {
-  if (in_block_comment || !local_structs || ctx.struct_field_count == 0u) return;
+  if (in_block_comment || !local_structs || (ctx.struct_field_count == 0u && (!local_arrays || local_arrays->count == 0u))) return;
   uint32_t i = 0u;
   while (i < len && is_space(line[i])) ++i;
   if (i >= len || (!is_alpha(line[i]) && line[i] != '*')) return;
@@ -3058,6 +3204,7 @@ static void try_propagate_assign_struct_binding(
   const uint32_t lhs_len = lhs_end - lhs_start;
   // Invalidate any shifted-pointer binding whose base_var is being reassigned.
   local_structs->invalidate_dependents(lhs_ptr, lhs_len);
+  if (local_arrays) local_arrays->invalidate_dependents(lhs_ptr, lhs_len);
 
   uint32_t ra = eq + 1u, rb = semi;
   strip_outer_parens(line, &ra, &rb);
@@ -3176,6 +3323,25 @@ static void try_propagate_assign_struct_binding(
           local_structs->bind_shifted(
               lhs_ptr, lhs_len, sh->struct_name, sh->struct_len,
               sh->base_var, sh->base_var_len, static_cast<int32_t>(chained_off));
+        }
+      }
+      return;
+    }
+    // Also propagate local array / typed-pointer bindings (`var7 = var1; var3 = var1 + 0x130;`).
+    if (local_arrays) {
+      uint32_t src_alen = 0u;
+      const char* src_ab = nullptr;
+      uint32_t src_ablen = 0u;
+      int32_t src_aboff = 0;
+      const char* src_aty = resolve_var_array_type(
+          ctx, local_arrays, line + ra, rb - ra, src_ren, &src_alen, &src_ab, &src_ablen, &src_aboff);
+      if (src_aty && src_alen > 0u) {
+        const int64_t total_off = static_cast<int64_t>(src_aboff) + static_cast<int64_t>(add_off);
+        if (total_off >= -0x7FFFFFFFll && total_off <= 0x7FFFFFFFll) {
+          const char* bptr = (src_ab && src_ablen > 0u) ? src_ab : (line + ra);
+          const uint32_t blen = (src_ab && src_ablen > 0u) ? src_ablen : (rb - ra);
+          local_arrays->bind_shifted(
+              lhs_ptr, lhs_len, src_aty, src_alen, bptr, blen, static_cast<int32_t>(total_off));
         }
       }
     }
@@ -3570,7 +3736,7 @@ HexStatus apply_user_context_to_text(
       if (!try_transform_local_decl_type(
               ctx, &local_structs, &local_arrays, &stack_frame, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, out)) {
         try_propagate_assign_struct_binding(
-            ctx, &local_structs, line, llen, cxx_rename_a1, cxx_rename_x0, in_block_comment);
+            ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0, in_block_comment);
         transform_code_line_depth(
             ctx, &local_structs, &local_arrays, &stack_frame, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, 0u, out);
       }
