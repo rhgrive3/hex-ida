@@ -571,14 +571,20 @@ int32_t hex_region_promote_stack_webs(
       if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
     }
 
+    const bool is_signed_hint = (entry.type_id == 0x80000001u);
+    if (group_count > 0u &&
+        ((entry.type_id == 0x80000001u) !=
+         (w > 0u && out_webs[w - 1u].type_id == 0x80000001u))) {
+      if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
+    }
     if (group_count == 0u) {
       const char* ctype = nullptr;
       uint32_t tlen = 0u;
       switch (entry.width_bytes) {
-        case 1u:  ctype = "uint8_t ";  tlen = 8u;  break;
-        case 2u:  ctype = "uint16_t "; tlen = 9u;  break;
-        case 4u:  ctype = "uint32_t "; tlen = 9u;  break;
-        case 8u:  ctype = "uint64_t "; tlen = 9u;  break;
+        case 1u:  ctype = is_signed_hint ? "int8_t "  : "uint8_t ";  tlen = is_signed_hint ? 7u : 8u; break;
+        case 2u:  ctype = is_signed_hint ? "int16_t " : "uint16_t "; tlen = is_signed_hint ? 8u : 9u; break;
+        case 4u:  ctype = is_signed_hint ? "int32_t " : "uint32_t "; tlen = is_signed_hint ? 8u : 9u; break;
+        case 8u:  ctype = is_signed_hint ? "int64_t " : "uint64_t "; tlen = is_signed_hint ? 8u : 9u; break;
         case 16u: ctype = "uint128 ";  tlen = 8u;  break;
         default:  break;
       }

@@ -251,6 +251,8 @@ int32_t hex_stack_web_split(
     bool has_indexed = false;
     bool has_range_buffer = false;
     bool has_fp_alias = false;
+    bool has_signed = false;
+    bool has_unsigned = false;
     bool escaped = false;
     bool width_mismatch = false;
     bool multi_block = false;
@@ -291,6 +293,13 @@ int32_t hex_stack_web_split(
       }
       if ((acc.flags & HEX_STACK_ACCESS_FLAG_FP_ALIAS) != 0u) {
         has_fp_alias = true;
+      }
+      if (acc.kind == HEX_STACK_ACCESS_LOAD || acc.kind == HEX_STACK_ACCESS_STORE) {
+        if ((acc.flags & HEX_STACK_ACCESS_FLAG_SIGNED) != 0u) {
+          has_signed = true;
+        } else if (acc.width_bytes > 0u) {
+          has_unsigned = true;
+        }
       }
       if (has_addr_of || has_unbounded_escape || has_indexed || has_range_buffer) {
         escaped = true;
@@ -467,6 +476,9 @@ int32_t hex_stack_web_split(
       out.last_use_idx = last_idx;
       out.width_bytes = out_width;
       out.flags = wflags;
+      if (voted_type == 0u && has_signed && !has_unsigned) {
+        voted_type = 0x80000001u;
+      }
       out.type_id = voted_type;
       out.reserved_ = 0u;
       continue;

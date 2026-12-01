@@ -86,6 +86,7 @@ static const uint32_t HEX_STACK_ACCESS_FLAG_RANGE_BUFFER = 1u << 2;
 static const uint32_t HEX_STACK_ACCESS_FLAG_RETURNED_ADDR = 1u << 3;
 static const uint32_t HEX_STACK_ACCESS_FLAG_DYNAMIC_SP = 1u << 4;
 static const uint32_t HEX_STACK_ACCESS_FLAG_FP_ALIAS = 1u << 5;
+static const uint32_t HEX_STACK_ACCESS_FLAG_SIGNED = 1u << 6;
 
 static const uint16_t HEX_STACK_WEB_FLAG_NONE = 0u;
 static const uint16_t HEX_STACK_WEB_FLAG_ESCAPED = 1u << 0;
@@ -104,6 +105,8 @@ static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_SHIFT = 10u;
 static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_MASK = static_cast<uint16_t>(0x7u << 10u);
 static const uint16_t HEX_STACK_WEB_FLAG_INIT_STORE = 1u << 13;
 static const uint16_t HEX_STACK_WEB_FLAG_FP_ALIAS_PROMOTED = 1u << 14;
+// Note: bit 15 is used by HEX_STACK_WEB_FLAG_FRAME_ELIMINATED; signedness is encoded
+// via voted `type_id` (or `HEX_STACK_WEB_FLAG_INIT_STORE`).
 static const uint16_t HEX_STACK_WEB_FLAG_FRAME_ELIMINATED = 1u << 15;
 
 typedef struct HEX_ALIGN8 HexStackAccessIn {
