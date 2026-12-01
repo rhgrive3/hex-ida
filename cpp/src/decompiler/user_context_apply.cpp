@@ -492,6 +492,88 @@ struct LocalStackFrameTracker {
   }
 };
 
+struct LocalPtrBinding {
+  char var_name[HEX_USER_CTX_IDENT_CAP];
+  char base_var[HEX_USER_CTX_IDENT_CAP];
+  uint16_t var_len;
+  uint16_t base_var_len;
+  int64_t base_offset;
+};
+
+struct LocalPtrBindings {
+  static constexpr uint32_t kMax = 48u;
+  LocalPtrBinding entries[kMax];
+  uint32_t count = 0u;
+
+  const LocalPtrBinding* lookup(const char* var, uint32_t vlen) const {
+    if (!var || vlen == 0u) return nullptr;
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (entries[i].var_len == vlen) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < vlen; ++k) {
+          if (entries[i].var_name[k] != var[k]) { eq = false; break; }
+        }
+        if (eq) return &entries[i];
+      }
+    }
+    return nullptr;
+  }
+
+  void remove_var_and_dependents(const char* var, uint32_t vlen) {
+    if (!var || vlen == 0u) return;
+    uint32_t dst = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+      bool match = false;
+      if (entries[i].var_len == vlen) {
+        match = true;
+        for (uint32_t k = 0u; k < vlen; ++k) {
+          if (entries[i].var_name[k] != var[k]) { match = false; break; }
+        }
+      }
+      if (!match && entries[i].base_var_len == vlen) {
+        match = true;
+        for (uint32_t k = 0u; k < vlen; ++k) {
+          if (entries[i].base_var[k] != var[k]) { match = false; break; }
+        }
+      }
+      if (!match) {
+        if (dst != i) entries[dst] = entries[i];
+        ++dst;
+      }
+    }
+    count = dst;
+  }
+
+  void bind(const char* var, uint32_t vlen, const char* base_v, uint32_t bvlen, int64_t off) {
+    if (!var || vlen == 0u || vlen >= HEX_USER_CTX_IDENT_CAP) return;
+    if (!base_v || bvlen == 0u || bvlen >= HEX_USER_CTX_IDENT_CAP) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (entries[i].var_len == vlen) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < vlen; ++k) {
+          if (entries[i].var_name[k] != var[k]) { eq = false; break; }
+        }
+        if (eq) {
+          for (uint32_t k = 0u; k < bvlen; ++k) entries[i].base_var[k] = base_v[k];
+          entries[i].base_var[bvlen] = '\0';
+          entries[i].base_var_len = static_cast<uint16_t>(bvlen);
+          entries[i].base_offset = off;
+          return;
+        }
+      }
+    }
+    if (count >= kMax) return;
+    LocalPtrBinding& dst = entries[count++];
+    for (uint32_t k = 0u; k < vlen; ++k) dst.var_name[k] = var[k];
+    dst.var_name[vlen] = '\0';
+    dst.var_len = static_cast<uint16_t>(vlen);
+    for (uint32_t k = 0u; k < bvlen; ++k) dst.base_var[k] = base_v[k];
+    dst.base_var[bvlen] = '\0';
+    dst.base_var_len = static_cast<uint16_t>(bvlen);
+    dst.base_offset = off;
+  }
+};
+
 // Extract base struct name from a type expression like `const struct Player *` -> `Player`.
 static bool extract_struct_name_from_type(
     const char* ty, uint32_t len, const char** out_ptr, uint32_t* out_len) {
@@ -1713,6 +1795,7 @@ static uint32_t try_rewrite_struct_deref(
     const LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const LocalStackFrameTracker* stack_frame,
+    const LocalPtrBindings* local_ptrs,
     const char* line,
     uint32_t len,
     uint32_t pos,
@@ -2016,6 +2099,54 @@ static uint32_t try_rewrite_struct_deref(
         }
       }
     }
+    // Pointer-parameter / derived-pointer offset: rewrite `*(T *)(var1 + off)` or `*(T *)(var1 + i * W)`
+    // to `((T *)arr)[idx]` (when aligned) or `*(T *)&((uint8_t *)arr)[off]` (unaligned).
+    if (!is_addr_of && local_ptrs) {
+      const LocalPtrBinding* pb = local_ptrs->lookup(emit_var_ptr, emit_var_len);
+      if (!pb && renamed) pb = local_ptrs->lookup(renamed, cstr_len(renamed));
+      if (pb) {
+        if (!has_scaled && has_addition) {
+          const int64_t total_off = pb->base_offset + signed_offset;
+          if (total_off >= 0 && total_off <= 0xFFFFFFFFll) {
+            const uint32_t uoff = static_cast<uint32_t>(total_off);
+            if (deref_w > 0u && (uoff % deref_w) == 0u) {
+              out.put_cstr("((");
+              out.put_bytes(line + cast_open + 1u, cast_close - (cast_open + 1u));
+              out.put_ch(')');
+              out.put_bytes(pb->base_var, pb->base_var_len);
+              out.put_cstr(")[");
+              out.put_u32(uoff / deref_w);
+              out.put_ch(']');
+              return q - pos;
+            }
+            out.put_cstr("*(");
+            out.put_bytes(line + cast_open + 1u, cast_close - (cast_open + 1u));
+            out.put_cstr(")&((uint8_t *)");
+            out.put_bytes(pb->base_var, pb->base_var_len);
+            out.put_cstr(")[");
+            out.put_u32(uoff);
+            out.put_ch(']');
+            return q - pos;
+          }
+        } else if (has_scaled && deref_w > 0u && stride == deref_w && pb->base_offset >= 0 &&
+                   ((pb->base_offset + static_cast<int64_t>(offset)) % static_cast<int64_t>(deref_w)) == 0) {
+          const uint32_t elem_off = static_cast<uint32_t>(
+              (pb->base_offset + static_cast<int64_t>(offset)) / static_cast<int64_t>(deref_w));
+          out.put_cstr("((");
+          out.put_bytes(line + cast_open + 1u, cast_close - (cast_open + 1u));
+          out.put_ch(')');
+          out.put_bytes(pb->base_var, pb->base_var_len);
+          out.put_cstr(")[");
+          out.put_bytes(line + idx_a, idx_b - idx_a);
+          if (elem_off > 0u) {
+            out.put_cstr(" + ");
+            out.put_u32(elem_off);
+          }
+          out.put_ch(']');
+          return q - pos;
+        }
+      }
+    }
     // Global byte buffer offset: `*(T *)((uint8_t *)__hex_global_XXXX_buf + off)` -> `*(T *)&((uint8_t *)__hex_global_XXXX_buf)[off]`.
     if (!is_addr_of && !has_scaled && has_addition && signed_offset >= 0 &&
         starts_with(emit_var_ptr, emit_var_len, "__hex_global_")) {
@@ -2082,6 +2213,7 @@ static void transform_code_line_depth(
     const LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const LocalStackFrameTracker* stack_frame,
+    const LocalPtrBindings* local_ptrs,
     const char* line,
     uint32_t len,
     bool cxx_rename_a1,
@@ -2096,6 +2228,7 @@ static uint32_t try_rewrite_objc_bracket(
     const LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const LocalStackFrameTracker* stack_frame,
+    const LocalPtrBindings* local_ptrs,
     const char* line,
     uint32_t len,
     uint32_t pos,
@@ -2267,7 +2400,7 @@ static uint32_t try_rewrite_objc_bracket(
   out.put_cstr("objc_msgSend(");
   bool inner_bc = false;
   transform_code_line_depth(
-      ctx, local_structs, local_arrays, stack_frame, line + recv_start, recv_end - recv_start,
+      ctx, local_structs, local_arrays, stack_frame, local_ptrs, line + recv_start, recv_end - recv_start,
       cxx_rename_a1, cxx_rename_x0, &inner_bc, rec_depth + 1u, out);
   out.put_cstr(", \"");
   out.put_bytes(sel_buf, sel_len);
@@ -2276,7 +2409,7 @@ static uint32_t try_rewrite_objc_bracket(
     out.put_cstr(", ");
     bool arg_bc = false;
     transform_code_line_depth(
-        ctx, local_structs, local_arrays, stack_frame, line + args[i].s, args[i].e - args[i].s,
+        ctx, local_structs, local_arrays, stack_frame, local_ptrs, line + args[i].s, args[i].e - args[i].s,
         cxx_rename_a1, cxx_rename_x0, &arg_bc, rec_depth + 1u, out);
   }
   out.put_ch(')');
@@ -2288,6 +2421,7 @@ static void transform_code_line_depth(
     const LocalStructBindings* local_structs,
     const LocalArrayBindings* local_arrays,
     const LocalStackFrameTracker* stack_frame,
+    const LocalPtrBindings* local_ptrs,
     const char* line,
     uint32_t len,
     bool cxx_rename_a1,
@@ -2363,7 +2497,7 @@ static void transform_code_line_depth(
     }
     if (c == '*') {
       const uint32_t consumed = try_rewrite_struct_deref(
-          ctx, local_structs, local_arrays, stack_frame, line, len, i, cxx_rename_a1, cxx_rename_x0, out);
+          ctx, local_structs, local_arrays, stack_frame, local_ptrs, line, len, i, cxx_rename_a1, cxx_rename_x0, out);
       if (consumed > 0u) {
         i += consumed;
         continue;
@@ -2371,7 +2505,7 @@ static void transform_code_line_depth(
     }
     if (c == '[' && ctx.objc_c_syntax) {
       const uint32_t consumed = try_rewrite_objc_bracket(
-          ctx, local_structs, local_arrays, stack_frame, line, len, i, cxx_rename_a1, cxx_rename_x0, rec_depth, out);
+          ctx, local_structs, local_arrays, stack_frame, local_ptrs, line, len, i, cxx_rename_a1, cxx_rename_x0, rec_depth, out);
       if (consumed > 0u) {
         i += consumed;
         continue;
@@ -2452,6 +2586,7 @@ static bool try_transform_signature_line(
     const UserDecompileContext& ctx,
     LocalStructBindings* local_structs,
     LocalArrayBindings* local_arrays,
+    LocalPtrBindings* local_ptrs,
     const char* line,
     uint32_t len,
     bool* out_cxx_rename_a1,
@@ -2617,6 +2752,12 @@ static bool try_transform_signature_line(
           record_local_struct_binding(ctx, local_structs, renamed, cstr_len(renamed), eff_ty, eff_len, nullptr, 0u);
           record_local_array_binding(ctx, local_arrays, renamed, cstr_len(renamed), eff_ty, eff_len);
         }
+        if (local_ptrs && type_has_pointer_star(eff_ty, eff_len)) {
+          const char* bname = renamed ? renamed : pname;
+          const uint32_t blen = renamed ? cstr_len(renamed) : plen;
+          local_ptrs->bind(pname, plen, bname, blen, 0);
+          if (renamed) local_ptrs->bind(renamed, cstr_len(renamed), bname, blen, 0);
+        }
         if (renamed) out.put_cstr(renamed);
         else out.put_bytes(pname, plen);
       } else {
@@ -2712,6 +2853,7 @@ static bool try_transform_local_decl_type(
     LocalStructBindings* local_structs,
     LocalArrayBindings* local_arrays,
     const LocalStackFrameTracker* stack_frame,
+    LocalPtrBindings* local_ptrs,
     const char* line,
     uint32_t len,
     bool cxx_rename_a1,
@@ -2719,7 +2861,7 @@ static bool try_transform_local_decl_type(
     bool* in_block_comment,
     OutBuf& out) {
   if (*in_block_comment) return false;
-  if (ctx.var_type_count == 0u && ctx.struct_field_count == 0u) return false;
+  if (ctx.var_type_count == 0u && ctx.struct_field_count == 0u && (!local_ptrs || local_ptrs->count == 0u)) return false;
   uint32_t i = 0u;
   while (i < len && is_space(line[i])) ++i;
   if (i == 0u || i >= len) return false;
@@ -2844,6 +2986,81 @@ static bool try_transform_local_decl_type(
     if (renamed) {
       record_local_array_binding(ctx, local_arrays, renamed, cstr_len(renamed), arr_ty_ptr, arr_ty_len);
     }
+    // Preserve pointer-width semantics for `uint64 var1 = ((uint64)arr);` (or `+ off`) when `arr` is a known pointer.
+    bool rewrite_to_uintptr = false;
+    const char* ptr_init_base = nullptr;
+    uint32_t ptr_init_blen = 0u;
+    int64_t ptr_init_boff = 0;
+    if (local_ptrs && init_ptr && init_len > 0u &&
+        (str_eq(line + i, ty_end - i, "uint64") || str_eq(line + i, ty_end - i, "uint64_t"))) {
+      uint32_t ia = 0u, ib = init_len;
+      strip_outer_parens(init_ptr, &ia, &ib);
+      int64_t init_add = 0;
+      uint32_t op_pos = ib;
+      bool is_sub = false;
+      {
+        uint32_t d = 0u;
+        for (uint32_t k = ia; k < ib; ++k) {
+          if (init_ptr[k] == '(') ++d;
+          else if (init_ptr[k] == ')' && d > 0u) --d;
+          else if (d == 0u && (init_ptr[k] == '+' || init_ptr[k] == '-')) {
+            if (init_ptr[k] == '-' && k + 1u < ib && init_ptr[k + 1u] == '>') continue;
+            uint32_t nw = ia;
+            while (nw < k && is_space(init_ptr[nw])) ++nw;
+            if (nw >= k) continue;
+            op_pos = k;
+            is_sub = (init_ptr[k] == '-');
+            break;
+          }
+        }
+      }
+      bool ok_init = true;
+      if (op_pos < ib) {
+        uint32_t mag = 0u;
+        if (!parse_u32_lit_with_suffix(init_ptr, op_pos + 1u, ib, &mag) || mag > 0x7FFFFFFFu) {
+          ok_init = false;
+        } else {
+          init_add = is_sub ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
+          ib = op_pos;
+          if (!strip_casts_and_parens(init_ptr, &ia, &ib, true)) ok_init = false;
+        }
+      } else {
+        if (!strip_casts_and_parens(init_ptr, &ia, &ib, false)) ok_init = false;
+      }
+      if (ok_init && ia < ib && is_alpha(init_ptr[ia])) {
+        bool all_id = true;
+        for (uint32_t k = ia; k < ib; ++k) {
+          if (!is_ident_char(init_ptr[k])) { all_id = false; break; }
+        }
+        if (all_id) {
+          const char* sren = resolve_var_rename_with_cxx(ctx, init_ptr + ia, ib - ia, cxx_rename_a1, cxx_rename_x0);
+          const LocalPtrBinding* pb = local_ptrs->lookup(init_ptr + ia, ib - ia);
+          if (!pb && sren) pb = local_ptrs->lookup(sren, cstr_len(sren));
+          if (pb) {
+            ptr_init_base = pb->base_var;
+            ptr_init_blen = pb->base_var_len;
+            ptr_init_boff = pb->base_offset + init_add;
+            local_ptrs->bind(vname, vlen, ptr_init_base, ptr_init_blen, ptr_init_boff);
+            if (renamed) local_ptrs->bind(renamed, cstr_len(renamed), ptr_init_base, ptr_init_blen, ptr_init_boff);
+            if (!ty_ov) rewrite_to_uintptr = true;
+          }
+        }
+      }
+    }
+    if (rewrite_to_uintptr) {
+      out.put_bytes(line, i);
+      out.put_cstr("uintptr_t ");
+      if (renamed) out.put_cstr(renamed);
+      else out.put_bytes(vname, vlen);
+      out.put_cstr(" = (uintptr_t)");
+      out.put_bytes(ptr_init_base, ptr_init_blen);
+      if (ptr_init_boff != 0) {
+        out.put_cstr(ptr_init_boff > 0 ? " + " : " - ");
+        out.put_u32(static_cast<uint32_t>(ptr_init_boff > 0 ? ptr_init_boff : -ptr_init_boff));
+      }
+      out.put_bytes(line + semi, len - semi);
+      return true;
+    }
 
     if (!ty_ov) return false;
     const uint32_t tl = cstr_len(ty_ov);
@@ -2878,7 +3095,7 @@ static bool try_transform_local_decl_type(
               out.put_cstr(ty_ov);
               out.put_bytes(")(", 2u);
               transform_code_line_depth(
-                  ctx, local_structs, local_arrays, stack_frame, init_ptr + ia, ib - ia, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+                  ctx, local_structs, local_arrays, stack_frame, local_ptrs, init_ptr + ia, ib - ia, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
               out.put_ch(')');
               out.put_bytes(line + semi, len - semi);
               return true;
@@ -2893,7 +3110,7 @@ static bool try_transform_local_decl_type(
     if (renamed) out.put_cstr(renamed);
     else out.put_bytes(vname, vlen);
     transform_code_line_depth(
-        ctx, local_structs, local_arrays, stack_frame, line + name_end, len - name_end, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
+        ctx, local_structs, local_arrays, stack_frame, local_ptrs, line + name_end, len - name_end, cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
     return true;
   }
 
@@ -2978,7 +3195,7 @@ static bool try_transform_local_decl_type(
     if (items[idx].renamed) out.put_cstr(items[idx].renamed);
     else out.put_bytes(line + items[idx].name_s, items[idx].name_e - items[idx].name_s);
     transform_code_line_depth(
-        ctx, local_structs, local_arrays, stack_frame, line + items[idx].name_e, items[idx].item_e - items[idx].name_e,
+        ctx, local_structs, local_arrays, stack_frame, local_ptrs, line + items[idx].name_e, items[idx].item_e - items[idx].name_e,
         cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
     out.put_ch(';');
     emitted_any = true;
@@ -2996,7 +3213,7 @@ static bool try_transform_local_decl_type(
       if (items[idx].ty_ov) continue;
       if (!first_rem) out.put_bytes(", ", 2u);
       transform_code_line_depth(
-          ctx, local_structs, local_arrays, stack_frame, line + items[idx].item_s, items[idx].item_e - items[idx].item_s,
+          ctx, local_structs, local_arrays, stack_frame, local_ptrs, line + items[idx].item_s, items[idx].item_e - items[idx].item_s,
           cxx_rename_a1, cxx_rename_x0, in_block_comment, 0u, out);
       first_rem = false;
     }
@@ -3093,12 +3310,16 @@ static void try_propagate_assign_struct_binding(
     const UserDecompileContext& ctx,
     LocalStructBindings* local_structs,
     LocalArrayBindings* local_arrays,
+    LocalPtrBindings* local_ptrs,
     const char* line,
     uint32_t len,
     bool cxx_rename_a1,
     bool cxx_rename_x0,
     bool in_block_comment) {
-  if (in_block_comment || !local_structs || (ctx.struct_field_count == 0u && (!local_arrays || local_arrays->count == 0u))) return;
+  if (in_block_comment || !local_structs ||
+      (ctx.struct_field_count == 0u &&
+       (!local_arrays || local_arrays->count == 0u) &&
+       (!local_ptrs || local_ptrs->count == 0u))) return;
   uint32_t i = 0u;
   while (i < len && is_space(line[i])) ++i;
   if (i >= len || (!is_alpha(line[i]) && line[i] != '*')) return;
@@ -3288,6 +3509,7 @@ static void try_propagate_assign_struct_binding(
         }
       }
     }
+    if (local_ptrs) local_ptrs->remove_var_and_dependents(lhs_ptr, lhs_len);
     return;
   }
 
@@ -3333,6 +3555,7 @@ static void try_propagate_assign_struct_binding(
     const LocalStructBinding* sh = local_structs->lookup_entry(line + ra, rb - ra);
     if (!sh && src_ren) sh = local_structs->lookup_entry(src_ren, cstr_len(src_ren));
     if (sh && sh->base_var_len > 0u) {
+      if (local_ptrs) local_ptrs->remove_var_and_dependents(lhs_ptr, lhs_len);
       const int64_t chained_off = static_cast<int64_t>(sh->base_offset) + static_cast<int64_t>(add_off);
       if (chained_off >= -0x7FFFFFFFll && chained_off <= 0x7FFFFFFFll) {
         if (chained_off == 0) {
@@ -3354,6 +3577,7 @@ static void try_propagate_assign_struct_binding(
       const char* src_aty = resolve_var_array_type(
           ctx, local_arrays, line + ra, rb - ra, src_ren, &src_alen, &src_ab, &src_ablen, &src_aboff);
       if (src_aty && src_alen > 0u) {
+        if (local_ptrs) local_ptrs->remove_var_and_dependents(lhs_ptr, lhs_len);
         const int64_t total_off = static_cast<int64_t>(src_aboff) + static_cast<int64_t>(add_off);
         if (total_off >= -0x7FFFFFFFll && total_off <= 0x7FFFFFFFll) {
           const char* bptr = (src_ab && src_ablen > 0u) ? src_ab : (line + ra);
@@ -3363,8 +3587,22 @@ static void try_propagate_assign_struct_binding(
         }
       }
     }
+    if (local_ptrs) {
+      const LocalPtrBinding* pb = local_ptrs->lookup(line + ra, rb - ra);
+      if (!pb && src_ren) pb = local_ptrs->lookup(src_ren, cstr_len(src_ren));
+      if (pb) {
+        const LocalPtrBinding pb_copy = *pb;
+        local_ptrs->remove_var_and_dependents(lhs_ptr, lhs_len);
+        local_ptrs->bind(
+            lhs_ptr, lhs_len, pb_copy.base_var, pb_copy.base_var_len,
+            pb_copy.base_offset + static_cast<int64_t>(add_off));
+      } else {
+        local_ptrs->remove_var_and_dependents(lhs_ptr, lhs_len);
+      }
+    }
     return;
   }
+  if (local_ptrs) local_ptrs->remove_var_and_dependents(lhs_ptr, lhs_len);
 
   if (add_off == 0) {
     local_structs->bind(lhs_ptr, lhs_len, st, slen);
@@ -3708,6 +3946,7 @@ HexStatus apply_user_context_to_text(
   LocalStructBindings local_structs{};
   LocalArrayBindings local_arrays{};
   LocalStackFrameTracker stack_frame{};
+  LocalPtrBindings local_ptrs{};
   uint32_t brace_depth = 0u;
   bool cxx_rename_a1 = false;
   bool cxx_rename_x0 = false;
@@ -3744,7 +3983,7 @@ HexStatus apply_user_context_to_text(
 
     bool is_sig_line = false;
     if (!sig_done && !in_block_comment) {
-      if (try_transform_signature_line(ctx, &local_structs, &local_arrays, line, llen, &cxx_rename_a1, &cxx_rename_x0, out)) {
+      if (try_transform_signature_line(ctx, &local_structs, &local_arrays, &local_ptrs, line, llen, &cxx_rename_a1, &cxx_rename_x0, out)) {
         sig_done = true;
         is_sig_line = true;
       }
@@ -3752,11 +3991,11 @@ HexStatus apply_user_context_to_text(
     if (!is_sig_line) {
       update_stack_frame_tracker(&stack_frame, line, llen, brace_depth, in_block_comment);
       if (!try_transform_local_decl_type(
-              ctx, &local_structs, &local_arrays, &stack_frame, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, out)) {
+              ctx, &local_structs, &local_arrays, &stack_frame, &local_ptrs, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, out)) {
         try_propagate_assign_struct_binding(
-            ctx, &local_structs, &local_arrays, line, llen, cxx_rename_a1, cxx_rename_x0, in_block_comment);
+            ctx, &local_structs, &local_arrays, &local_ptrs, line, llen, cxx_rename_a1, cxx_rename_x0, in_block_comment);
         transform_code_line_depth(
-            ctx, &local_structs, &local_arrays, &stack_frame, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, 0u, out);
+            ctx, &local_structs, &local_arrays, &stack_frame, &local_ptrs, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, 0u, out);
       }
     }
     // Update brace depth across lines (outside strings/comments) and reset per-function trackers at depth 0.
@@ -3789,6 +4028,7 @@ HexStatus apply_user_context_to_text(
             stack_frame.reset();
             local_structs.count = 0u;
             local_arrays.count = 0u;
+            local_ptrs.count = 0u;
           }
         }
       }
