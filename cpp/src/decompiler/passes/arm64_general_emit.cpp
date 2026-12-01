@@ -1,4 +1,5 @@
 #include "decompiler/passes/arm64_general_emit.hpp"
+#include "decompiler/arm64_ssa_types.hpp"
 
 namespace hex::decompiler::passes {
 
@@ -261,6 +262,15 @@ struct TextBuf {
   uint32_t lm_cap;
   uint32_t lm_count;
   bool readable_view = false;
+  const hex::decompiler::Arm64RegTypeResult* ssa_types = nullptr;
+
+  bool is_proven_32bit_scratch(uint32_t r) const {
+    if (!ssa_types || r < 8u || r >= 29u) return false;
+    const auto& info = ssa_types->regs[r];
+    return !info.must_be_64 &&
+           (info.kind == hex::decompiler::RegTypeKind::Int32 ||
+            info.kind == hex::decompiler::RegTypeKind::UInt32);
+  }
 
   void put_char(char c) {
     if (overflow) return;
@@ -544,6 +554,7 @@ struct AnalysisCtx {
   uint32_t fp_param_count;
   bool is_swift_abi;
   bool readable_view;
+  const hex::decompiler::Arm64RegTypeResult* ssa_types;
   bool has_swift_self;
   bool has_swift_error;
   bool has_swift_async;
@@ -1495,16 +1506,22 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp) {
     // ANDS/BICS always set C=0, V=0: HS(2)/HI(8)/VS(6) -> 0, LO(3)/LS(9)/VC(7) -> 1.
     if (c == 0x2u || c == 0x6u || c == 0x8u) { tb.put_str("(0)"); return; }
     if (c == 0x3u || c == 0x7u || c == 0x9u) { tb.put_str("(1)"); return; }
+    const bool omit_tst_u32 =
+        cmp.is32 && (c == 0x0u || c == 0x1u) &&
+        (tb.readable_view || tb.is_proven_32bit_scratch(cmp.lhs_reg));
     auto emit_tst_expr = [&]() {
       if (cmp.rhs_kind == 3u) {
-        if (cmp.is32) tb.put_str("(uint32_t)");
+        if (cmp.is32 && !omit_tst_u32) tb.put_str("(uint32_t)");
         tb.put_reg_x(cmp.lhs_reg);
         return;
       }
-      if (cmp.is32) tb.put_str("(uint32_t)");
+      if (cmp.is32 && !omit_tst_u32) tb.put_str("(uint32_t)");
       tb.put_reg_x(cmp.lhs_reg);
       tb.put_str(cmp.is_bic ? " & ~(" : " & ");
-      emit_cmp_rhs_u(tb, cmp, cmp.is32 && !cmp.is_imm);
+      const bool cast_tst_rhs =
+          cmp.is32 && !cmp.is_imm &&
+          !(omit_tst_u32 && (tb.readable_view || tb.is_proven_32bit_scratch(cmp.rhs_reg)));
+      emit_cmp_rhs_u(tb, cmp, cast_tst_rhs);
       if (cmp.is_bic) tb.put_char(')');
     };
     if (c == 0x0u || c == 0x1u) {
@@ -1575,7 +1592,10 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp) {
     if (c == 0x0u || c == 0x1u) {
       if (cmp.is_imm && cmp.rhs_imm == 0ULL) {
         tb.put_char('(');
-        if (cmp.is32) tb.put_str("(uint32_t)");
+        const bool omit_cmn_u32 =
+            cmp.is32 && !cmp.lhs_is_sp &&
+            (tb.readable_view || tb.is_proven_32bit_scratch(cmp.lhs_reg));
+        if (cmp.is32 && !omit_cmn_u32) tb.put_str("(uint32_t)");
         emit_cmp_lhs_raw(tb, cmp);
         tb.put_str(c == 0x0u ? " == 0)" : " != 0)");
         return;
@@ -1661,9 +1681,15 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp) {
 
   const char* cast = cmp.is32 ? (signed_cmp ? scast : ucast) : (signed_cmp ? scast : ucast);
   const bool omit_u64_cast = (!cmp.is32 && !signed_cmp);
+  const bool omit_u32_lhs =
+      cmp.is32 && !signed_cmp && !cmp.lhs_is_sp &&
+      (tb.readable_view || tb.is_proven_32bit_scratch(cmp.lhs_reg));
+  const bool omit_u32_rhs =
+      cmp.is32 && !signed_cmp && !cmp.is_imm &&
+      (tb.readable_view || tb.is_proven_32bit_scratch(cmp.rhs_reg));
 
   tb.put_char('(');
-  if (!omit_u64_cast) tb.put_str(cast);
+  if (!omit_u64_cast && !omit_u32_lhs) tb.put_str(cast);
   emit_cmp_lhs_raw(tb, cmp);
   tb.put_char(' ');
   tb.put_str(op);
@@ -1673,7 +1699,7 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp) {
     emit_cmp_rhs_u(tb, cmp, false);
   } else {
     const bool omit_imm_cast = cmp.is_imm && (!signed_cmp || cmp.rhs_imm <= 0x7FFFFFFFULL);
-    if (!omit_u64_cast && !omit_imm_cast) tb.put_str(cast);
+    if (!omit_u64_cast && !omit_imm_cast && !omit_u32_rhs) tb.put_str(cast);
     if (cmp.is_imm) tb.put_imm(cmp.rhs_imm);
     else tb.put_reg_x(cmp.rhs_reg);
   }
@@ -2306,7 +2332,7 @@ static void process_insn(
       if (is_internal_target(target, base_addr, word_count, &tidx)) {
         rec();
         tb->put_str("    if (");
-        if (!is64) tb->put_str("(uint32_t)");
+        if (!is64 && !(tb->readable_view || tb->is_proven_32bit_scratch(rt))) tb->put_str("(uint32_t)");
         tb->put_reg_x(rt);
         tb->put_str(is_nz ? " != 0) goto loc_" : " == 0) goto loc_");
         tb->put_u64_hex(target, true);
@@ -12741,6 +12767,102 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
   }
 }
 
+static void normalize_int32_returns_in_body(TextBuf& tb, uint32_t body_start_off, uint32_t body_start_line) {
+  if (tb.overflow || body_start_off >= tb.len) return;
+  // Pass 1: normalize direct `return 0ULL;` -> `return 0;` and `return 0xFFFFFFFF[ULL];` -> `return -1;`.
+  static const struct { const char* from; uint32_t from_len; const char* to; uint32_t to_len; } kRetPairs[] = {
+    {"return 0ULL;", 12u, "return 0;", 9u},
+    {"return (0ULL);", 14u, "return 0;", 9u},
+    {"return 0xFFFFFFFFULL;", 21u, "return -1;", 10u},
+    {"return (0xFFFFFFFFULL);", 23u, "return -1;", 10u},
+    {"return 0xFFFFFFFF;", 18u, "return -1;", 10u},
+    {"return (0xFFFFFFFF);", 20u, "return -1;", 10u},
+  };
+  for (uint32_t k = 0u; k < sizeof(kRetPairs) / sizeof(kRetPairs[0]); ++k) {
+    const char* pat = kRetPairs[k].from;
+    const uint32_t plen = kRetPairs[k].from_len;
+    const char* rep = kRetPairs[k].to;
+    const uint32_t rlen = kRetPairs[k].to_len;
+    uint32_t read_pos = body_start_off;
+    uint32_t write_pos = body_start_off;
+    while (read_pos < tb.len) {
+      if (read_pos + plen <= tb.len && starts_with(tb.data + read_pos, plen, pat, plen)) {
+        for (uint32_t c = 0u; c < rlen; ++c) tb.data[write_pos++] = rep[c];
+        read_pos += plen;
+      } else {
+        tb.data[write_pos++] = tb.data[read_pos++];
+      }
+    }
+    tb.len = write_pos;
+    tb.data[tb.len] = '\0';
+  }
+
+  // Pass 2: fold adjacent same-indent `x0 = 0[ULL];\n...return x0;\n` -> `return 0;\n`
+  // and `x0 = 0xFFFFFFFF[ULL];\n...return x0;\n` -> `return -1;\n` (no intervening label).
+  uint32_t cur_line = body_start_line;
+  uint32_t read_pos = body_start_off;
+  uint32_t write_pos = body_start_off;
+  uint32_t removed_lines = 0u;
+  while (read_pos < tb.len) {
+    const uint32_t l1_start = read_pos;
+    while (read_pos < tb.len && tb.data[read_pos] != '\n') ++read_pos;
+    if (read_pos < tb.len && tb.data[read_pos] == '\n') ++read_pos;
+    const uint32_t l1_len = read_pos - l1_start;
+
+    uint32_t ind1 = 0u;
+    while (ind1 < l1_len && tb.data[l1_start + ind1] == ' ') ++ind1;
+    const char* s1 = tb.data + l1_start + ind1;
+    const uint32_t rem1 = l1_len - ind1;
+
+    const char* folded_ret = nullptr;
+    uint32_t folded_ret_len = 0u;
+if ((rem1 == 11u && starts_with(s1, rem1, "x0 = 0ULL;\n", 11u)) ||
+        (rem1 == 8u && starts_with(s1, rem1, "x0 = 0;\n", 8u))) {
+      folded_ret = "return 0;\n";
+      folded_ret_len = 10u;
+    } else if ((rem1 == 17u && starts_with(s1, rem1, "x0 = 0xFFFFFFFF;\n", 17u)) ||
+               (rem1 == 20u && starts_with(s1, rem1, "x0 = 0xFFFFFFFFULL;\n", 20u)) ||
+               (rem1 == 9u && starts_with(s1, rem1, "x0 = -1;\n", 9u))) {
+      folded_ret = "return -1;\n";
+      folded_ret_len = 11u;
+    }
+
+    if (folded_ret && read_pos < tb.len) {
+      uint32_t l2_end = read_pos;
+      while (l2_end < tb.len && tb.data[l2_end] != '\n') ++l2_end;
+      if (l2_end < tb.len && tb.data[l2_end] == '\n') ++l2_end;
+      const uint32_t l2_len = l2_end - read_pos;
+      uint32_t ind2 = 0u;
+      while (ind2 < l2_len && tb.data[read_pos + ind2] == ' ') ++ind2;
+      const char* s2 = tb.data + read_pos + ind2;
+      const uint32_t rem2 = l2_len - ind2;
+      if (ind2 == ind1 &&
+          ((rem2 == 11u && starts_with(s2, rem2, "return x0;\n", 11u)) ||
+           (rem2 == 20u && starts_with(s2, rem2, "return (int32_t)x0;\n", 20u)))) {
+        for (uint32_t c = 0u; c < ind1; ++c) tb.data[write_pos++] = ' ';
+        for (uint32_t c = 0u; c < folded_ret_len; ++c) tb.data[write_pos++] = folded_ret[c];
+        read_pos = l2_end;
+        const uint32_t removed_line_no = cur_line - removed_lines;
+        for (uint32_t k = 0u; k < tb.lm_count; ++k) {
+          if (tb.lm[k].line_no > removed_line_no) tb.lm[k].line_no -= 1u;
+        }
+        ++removed_lines;
+        cur_line += 2u;
+        continue;
+      }
+    }
+
+    if (write_pos != l1_start) {
+      for (uint32_t c = 0u; c < l1_len; ++c) tb.data[write_pos + c] = tb.data[l1_start + c];
+    }
+    write_pos += l1_len;
+    ++cur_line;
+  }
+  tb.len = write_pos;
+  tb.data[tb.len] = '\0';
+  if (tb.line_no > removed_lines) tb.line_no -= removed_lines;
+}
+
 static bool is_ident_char_simple(char ch) {
   return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
 }
@@ -12936,14 +13058,7 @@ HexStatus try_emit_arm64_general(
   uint32_t* min_pred_idx = work_arena.alloc<uint32_t>(word_count);
   uint32_t* max_pred_idx = work_arena.alloc<uint32_t>(word_count);
   AnalysisCtx* ctx_ptr = work_arena.alloc<AnalysisCtx>(1u);
-  uint32_t text_cap = (word_count <= 512u) ? kMaxTextCap : ((word_count <= 2048u) ? 393216u : 786432u);
-  {
-    const uint32_t desired_cap = (word_count <= 512u) ? 262144u : ((word_count <= 2048u) ? 524288u : (1024u * 1024u));
-    const size_t avail = (emit_arena.capacity() > emit_arena.used()) ? (emit_arena.capacity() - emit_arena.used()) : 0u;
-    if (emit_arena.allow_wasm_grow() || avail >= (static_cast<size_t>(desired_cap) + 131072u)) {
-      text_cap = desired_cap;
-    }
-  }
+  uint32_t text_cap = (word_count <= 512u) ? kMaxTextCap : ((word_count <= 2048u) ? 262144u : 393216u);
   const uint32_t lm_cap = (word_count <= 2048u) ? 4096u : kMaxLineMapCap;
   char* text_mem = emit_arena.alloc<char>(text_cap);
   HexLineMapEntry* lm_mem = emit_arena.alloc<HexLineMapEntry>(lm_cap);
@@ -14129,7 +14244,11 @@ HexStatus try_emit_arm64_general(
     }
   }
 
-  TextBuf tb{text_mem, text_cap, 0u, 1u, false, lm_mem, lm_cap, 0u, ctx.readable_view};
+  hex::decompiler::Arm64RegTypeResult ssa_types{};
+  hex::decompiler::infer_arm64_reg_types(words, word_count, int_param_count, &ssa_types);
+  ctx.ssa_types = &ssa_types;
+
+  TextBuf tb{text_mem, text_cap, 0u, 1u, false, lm_mem, lm_cap, 0u, ctx.readable_view, ctx.ssa_types};
 
   uint32_t fp_helper_line_off = 0u;
   uint32_t fp_helper_line_len = 0u;
@@ -14947,6 +15066,9 @@ HexStatus try_emit_arm64_general(
   structurize_c_body(tb, body_start_off, body_start_line, base_addr, fallback_ret, work_arena, emit_arena);
   simplify_idempotent_casts_in_body(tb, body_start_off);
   fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
+  if (ctx.returns_int32) {
+    normalize_int32_returns_in_body(tb, body_start_off, body_start_line);
+  }
 
   // Post-structurize dead-local pruning: omit __hex_nzcv and unused zero-init scratch xN/dN.
   if (!tb.overflow && body_start_off < tb.len) {
