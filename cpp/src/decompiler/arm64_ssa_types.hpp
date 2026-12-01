@@ -153,7 +153,9 @@ class Arm64TypeLattice {
   void analyze(const uint32_t* words,
                uint32_t word_count,
                uint32_t int_param_count,
-               Arm64RegTypeResult* out) noexcept;
+               Arm64RegTypeResult* out,
+               const RegTypeInfo* seeded_params = nullptr,
+               uint32_t seeded_param_count = 0u) noexcept;
 
  private:
   static bool record_deref_into(RegTypeInfo& dst,
@@ -179,7 +181,9 @@ class Arm64TypeLattice {
 bool infer_arm64_reg_types(const uint32_t* words,
                            uint32_t word_count,
                            uint32_t int_param_count,
-                           Arm64RegTypeResult* out) noexcept;
+                           Arm64RegTypeResult* out,
+                           const RegTypeInfo* seeded_params = nullptr,
+                           uint32_t seeded_param_count = 0u) noexcept;
 
 }  // namespace decompiler
 }  // namespace hex

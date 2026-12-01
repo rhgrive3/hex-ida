@@ -381,8 +381,28 @@ void Arm64TypeLattice::finalize_hints() noexcept {
 void Arm64TypeLattice::analyze(const uint32_t* words,
                                uint32_t word_count,
                                uint32_t int_param_count,
-                               Arm64RegTypeResult* out) noexcept {
+                               Arm64RegTypeResult* out,
+                               const RegTypeInfo* seeded_params,
+                               uint32_t seeded_param_count) noexcept {
   reset(int_param_count);
+  if (seeded_params != nullptr) {
+    const uint32_t n = seeded_param_count < int_param_count_
+                           ? seeded_param_count
+                           : int_param_count_;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (seeded_params[i].kind != RegTypeKind::Unknown || seeded_params[i].must_be_64) {
+        join_param(i, seeded_params[i]);
+        join_reg(i, seeded_params[i]);
+        if (seeded_params[i].kind == RegTypeKind::Int32 || seeded_params[i].kind == RegTypeKind::Int64) {
+          reg_signed_hint_[i] = true;
+          param_signed_hint_[i] = true;
+        } else if (seeded_params[i].kind == RegTypeKind::UInt32 || seeded_params[i].kind == RegTypeKind::UInt64) {
+          reg_unsigned_hint_[i] = true;
+          param_unsigned_hint_[i] = true;
+        }
+      }
+    }
+  }
 
   if (words == nullptr || word_count == 0u) {
     if (out != nullptr) {
@@ -418,6 +438,49 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
     }
 
     LastCmpState last_cmp{};
+    static constexpr uint32_t kMaxStackSlots = 64u;
+    struct StackSlotType {
+      int64_t off = 0;
+      uint8_t bytes = 0;
+      RegTypeInfo info{};
+      bool signed_hint = false;
+      bool unsigned_hint = false;
+      bool valid = false;
+    };
+    StackSlotType stack_slots[kMaxStackSlots]{};
+
+    auto store_stack_slot = [&](int64_t off, uint8_t bytes, uint32_t rt) {
+      if (rt >= kArm64GprCount) return;
+      int32_t free_idx = -1;
+      for (uint32_t i = 0; i < kMaxStackSlots; ++i) {
+        if (stack_slots[i].valid && stack_slots[i].off == off && stack_slots[i].bytes == bytes) {
+          stack_slots[i].info = join(stack_slots[i].info, regs_[rt]);
+          if (reg_signed_hint_[rt]) stack_slots[i].signed_hint = true;
+          if (reg_unsigned_hint_[rt]) stack_slots[i].unsigned_hint = true;
+          return;
+        }
+        if (!stack_slots[i].valid && free_idx < 0) free_idx = static_cast<int32_t>(i);
+      }
+      if (free_idx >= 0) {
+        stack_slots[free_idx] = StackSlotType{
+            off, bytes, regs_[rt], reg_signed_hint_[rt], reg_unsigned_hint_[rt], true};
+      }
+    };
+
+    auto load_stack_slot = [&](int64_t off, uint8_t bytes, uint32_t rt) {
+      if (rt >= kArm64GprCount) return;
+      for (uint32_t i = 0; i < kMaxStackSlots; ++i) {
+        if (stack_slots[i].valid && stack_slots[i].off == off && stack_slots[i].bytes == bytes) {
+          if (stack_slots[i].info.kind != RegTypeKind::Unknown || stack_slots[i].info.must_be_64) {
+            if (join_reg(rt, stack_slots[i].info)) changed = true;
+          }
+          if (stack_slots[i].signed_hint && !stack_slots[i].unsigned_hint) {
+            if (mark_signed_hint(rt, bytes == 8u)) changed = true;
+          }
+          return;
+        }
+      }
+    };
 
     auto note_param_use = [&](uint32_t r, const RegTypeInfo& info) {
       if (r < kArm64GprCount && param_alias[r] >= 0) {
@@ -663,9 +726,16 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
             if (mark_32bit_neutral(rm)) changed = true;
             note_param_use(rm, make_uint32());
           }
+          const bool both_signed =
+              (rn < kArm64GprCount && reg_signed_hint_[rn] && !reg_unsigned_hint_[rn]) &&
+              (rm >= kArm64GprCount || (reg_signed_hint_[rm] && !reg_unsigned_hint_[rm]));
           kill_def(rd);
           if (rd < kArm64GprCount) {
-            if (mark_32bit_neutral(rd)) changed = true;
+            if (both_signed) {
+              if (mark_signed_hint(rd, false)) changed = true;
+            } else if (mark_32bit_neutral(rd)) {
+              changed = true;
+            }
           }
         }
         continue;
@@ -735,6 +805,16 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
                 if (mark_32bit_neutral(rt2)) changed = true;
                 note_param_use(rt2, make_uint32());
               }
+            }
+          }
+          if (rn == 31u && (opc == 0u || opc == 2u)) {
+            const uint8_t b = (opc == 2u) ? 8u : 4u;
+            if (is_load) {
+              load_stack_slot(byte_off, b, rt);
+              load_stack_slot(byte_off + static_cast<int64_t>(b), b, rt2);
+            } else {
+              store_stack_slot(byte_off, b, rt);
+              store_stack_slot(byte_off + static_cast<int64_t>(b), b, rt2);
             }
           }
         }
@@ -836,6 +916,10 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
               }
             }
           }
+          if (rn == 31u && !has_scaled && (elem_bytes == 4u || elem_bytes == 8u) && !is_signed_load) {
+            if (is_store) store_stack_slot(byte_off, elem_bytes, rt);
+            else load_stack_slot(byte_off, elem_bytes, rt);
+          }
         }
         continue;
       }
@@ -881,7 +965,13 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
               kill_def(rd);
               if (mark_64bit(rd, false)) changed = true;
               if (src_is_ptr) {
-                if (join_reg(rd, make_ptr())) changed = true;
+                const int64_t step = is_sub ? -imm : imm;
+                const bool keep_elem = src_info.uniform_elem && !src_info.elem_conflict &&
+                                       offset_aligned_to(step, src_info.elem_bytes);
+                const RegTypeInfo prop = keep_elem
+                    ? make_ptr(src_info.elem_bytes, src_info.is_signed, true)
+                    : make_ptr();
+                if (join_reg(rd, prop)) changed = true;
               }
               if (rn < kArm64GprCount && rn != rd) {
                 origins[rd].base = static_cast<uint8_t>(rn);
@@ -1545,10 +1635,12 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
 bool infer_arm64_reg_types(const uint32_t* words,
                            uint32_t word_count,
                            uint32_t int_param_count,
-                           Arm64RegTypeResult* out) noexcept {
+                           Arm64RegTypeResult* out,
+                           const RegTypeInfo* seeded_params,
+                           uint32_t seeded_param_count) noexcept {
   if (out == nullptr) return false;
   Arm64TypeLattice lattice;
-  lattice.analyze(words, word_count, int_param_count, out);
+  lattice.analyze(words, word_count, int_param_count, out, seeded_params, seeded_param_count);
   return out->converged;
 }
 
