@@ -679,7 +679,7 @@ export class SymbolIndex {
     // A loader section end is only a ceiling. A nearer independently known
     // function start remains the stronger local boundary, so loader privilege
     // can never widen analysis across another function start.
-    const containmentBound = this._containmentBound(i);
+    const containmentBound = this._containmentBound(i, { allowRegionEnd: false });
     if (containmentBound != null && containmentBound < end) end = containmentBound;
     if (end <= start) return null;
     const sectionIndex = window.sectionIndex == null ? null : Number(window.sectionIndex);
@@ -701,7 +701,8 @@ export class SymbolIndex {
     if (i < 0) return null;
     const start = this.funcs[i];
     const loaderWindow = addr === start ? this.functionAnalysisWindow(start) : null;
-    const bound = loaderWindow?.end ?? this._containmentBound(i);
+    const hasExplicitEndTable = !!(this.funcEnds && i < this.funcEnds.length);
+    const bound = loaderWindow?.end ?? this._containmentBound(i, { allowRegionEnd: !hasExplicitEndTable });
     if (bound == null || addr >= bound) return null;
     if (this.functionRegions.length) {
       const startRegion = this._functionRegion(start);

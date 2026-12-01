@@ -203,7 +203,7 @@
       "implementationRefs": ["js/platform/physical-ipad-evidence.js"],
       "testRefs": ["tests/stage2/physical-ipad-evidence.test.mjs"],
       "verifierRefs": ["tools/validation/stage2/verify.mjs"],
-      "supportTruthRefs": ["docs/POST_PHASE_COMPLETION_100_PERCENT_HARDENING.md"],
+      "supportTruthRefs": ["docs/HEX_COMPLETION_GOAL.md"],
       "proofIdentity": null
     },
     {

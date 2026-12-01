@@ -49,7 +49,7 @@ function unique(values) {
   return [...new Set(values.filter(Boolean).map(String))];
 }
 
-export function lowerMachineEffectBundleToSemanticIr(input, context = {}, options = {}) {
+function lowerMachineEffectBundleCore(input, context = {}, options = {}, finalize = true) {
   assertNotAborted(options);
   const normalized = normalizeMachineEffectBundleForSemanticIr(input, options);
   const bundle = normalized.bundle;
@@ -1320,6 +1320,18 @@ export function lowerMachineEffectBundleToSemanticIr(input, context = {}, option
     addIssue('machine-effects-bundle-is-unknown', bundle.unknownEffects?.categories ?? ['other'], bundle.unknownEffects ?? null, 'unknown');
   }
 
+  if (!finalize) {
+    return {
+      functionId,
+      entryBlockId,
+      blocks: [...blocks.values()],
+      values,
+      nodes,
+      completeness,
+      unknowns: [...issues.values()],
+    };
+  }
+
   const functionOrigin = createLoweringOrigin(
     mergeOriginSets(bundle.origin, ...nodes.map((node) => node.origin), ...values.map((value) => value.origin)),
     {
@@ -1339,6 +1351,14 @@ export function lowerMachineEffectBundleToSemanticIr(input, context = {}, option
     unknowns: [...issues.values()],
     origin: functionOrigin,
   }, options);
+}
+
+export function lowerMachineEffectBundleToSemanticIr(input, context = {}, options = {}) {
+  return lowerMachineEffectBundleCore(input, context, options, true);
+}
+
+export function lowerMachineEffectBundleToSemanticIrFragment(input, context = {}, options = {}) {
+  return lowerMachineEffectBundleCore(input, context, options, false);
 }
 
 export const lowerMachineEffectsToSemanticIr = lowerMachineEffectBundleToSemanticIr;

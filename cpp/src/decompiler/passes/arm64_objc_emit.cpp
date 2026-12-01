@@ -539,12 +539,6 @@ HexStatus try_emit_arm64_objc(
 
       emit_line("    uint64 a2;", base_addr);
 
-      w.append_str("    uint32 var_");
-      w.append_u64_hex(self_off, true);
-      w.append_str(";\n");
-      push_linemap(lm_buf, &lm_count, cur_line, entry_addr);
-      cur_line++;
-
       w.append_str("    local_m");
       w.append_u64_hex(local_self_mag, true);
       w.append_str(" = self;\n");
@@ -557,8 +551,8 @@ HexStatus try_emit_arm64_objc(
       push_linemap(lm_buf, &lm_count, cur_line, base_addr + 16ULL);
       cur_line++;
 
-      w.append_str("    return *(uint32_t *)(uintptr_t)(var_");
-      w.append_u64_hex(self_off, true);
+      w.append_str("    return *(uint32_t *)(uintptr_t)(local_m");
+      w.append_u64_hex(local_self_mag, true);
       w.append_str(" + (sext(global_");
       w.append_u64_hex(global_addr, true);
       w.append_str(")));\n");
