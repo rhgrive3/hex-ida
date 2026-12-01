@@ -31,9 +31,13 @@ static const uint32_t HEX_DECOMP_LOSS_UNSUPPORTED_INSN = 1u << 3;
 static const uint32_t HEX_DECOMP_LOSS_INDIRECT_CALL = 1u << 4;
 
 // Decompiler view-mode flags (shared with emit_flags bitmask).
-// Default (0u): recompilable C11 view (strict C11 types, (uintptr_t), helper preambles, ABI signatures).
-// HEX_DECOMP_FLAG_READABLE (1u << 5): readable IDA-class view (clean pointer/int typing, elides boilerplate typedefs/preambles/unneeded casts).
+// Default (0u): recompilable C11 view (strict C11 types, (uintptr_t), helper preambles, ABI signatures,
+//               plus C11-safe pointer/array and redundant-cast/dead-label/fallthrough-goto cleanup).
+// HEX_DECOMP_FLAG_READABLE (1u << 5): full readable IDA-class view (aggressive pointer/int typing,
+//               elides boilerplate typedefs/preambles/unneeded casts via format_readable_c_view).
+// HEX_DECOMP_FLAG_NO_POST_PASS (1u << 6): opt-out flag to bypass in-WASM post-passes for diagnostics.
 static const uint32_t HEX_DECOMP_FLAG_READABLE = 1u << 5;
+static const uint32_t HEX_DECOMP_FLAG_NO_POST_PASS = 1u << 6;
 
 #ifdef __cplusplus
 }

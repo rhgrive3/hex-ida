@@ -35,6 +35,14 @@ HexStatus polish_readable_c(
     char* dst,
     uint32_t dst_cap,
     uint32_t* out_len);
+inline HexStatus format_readable_c_view(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len) {
+  return polish_readable_c(src, src_len, dst, dst_cap, out_len);
+}
 }  // namespace decompiler
 }  // namespace hex
 #endif
@@ -114,31 +122,655 @@ static uint32_t g_readable_mode = 0u;
 alignas(16) static char g_post_buf1[512u * 1024u];
 alignas(16) static char g_post_buf2[512u * 1024u];
 
+// Unified readable-mode mask bridging HEX_DECOMP_FLAG_READABLE (1u<<5) and HEX_EMIT_FLAG_READABLE (1u<<2).
+static constexpr uint32_t kReadableFlagMask = HEX_DECOMP_FLAG_READABLE | HEX_EMIT_FLAG_READABLE;
+
+namespace c11_safe_post {
+
+inline bool is_ident_start(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+inline bool is_ident_char(char c) {
+  return is_ident_start(c) || (c >= '0' && c <= '9');
+}
+inline bool is_ws(char c) {
+  return c == ' ' || c == '\t';
+}
+
+enum ScalarKind : uint8_t {
+  SK_NONE = 0,
+  SK_U64 = 1,
+  SK_I64 = 2,
+  SK_U32 = 3,
+  SK_I32 = 4,
+};
+
+struct LabelRefSet {
+  static constexpr uint32_t kCap = 256u;
+  uint32_t offs[kCap];
+  uint32_t lens[kCap];
+  uint32_t count;
+  bool overflow;
+
+  void reset() {
+    count = 0u;
+    overflow = false;
+  }
+
+  bool add(const char* src, uint32_t off, uint32_t len) {
+    if (len == 0u) return false;
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (lens[i] == len) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < len; ++k) {
+          if (src[offs[i] + k] != src[off + k]) { eq = false; break; }
+        }
+        if (eq) return true;
+      }
+    }
+    if (count >= kCap) {
+      overflow = true;
+      return false;
+    }
+    offs[count] = off;
+    lens[count] = len;
+    ++count;
+    return true;
+  }
+
+  bool contains(const char* src, uint32_t off, uint32_t len) const {
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (lens[i] == len) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < len; ++k) {
+          if (src[offs[i] + k] != src[off + k]) { eq = false; break; }
+        }
+        if (eq) return true;
+      }
+    }
+    return false;
+  }
+};
+
+struct VarTypeTable {
+  static constexpr uint32_t kCap = 64u;
+  uint32_t offs[kCap];
+  uint32_t lens[kCap];
+  ScalarKind kinds[kCap];
+  uint32_t count;
+
+  void reset() { count = 0u; }
+
+  void put(const char* src, uint32_t off, uint32_t len, ScalarKind kind) {
+    if (len == 0u) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (lens[i] == len) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < len; ++k) {
+          if (src[offs[i] + k] != src[off + k]) { eq = false; break; }
+        }
+        if (eq) {
+          // If redeclared with a different type, invalidate conservatively.
+          if (kinds[i] != kind) kinds[i] = SK_NONE;
+          return;
+        }
+      }
+    }
+    if (count >= kCap) return;
+    offs[count] = off;
+    lens[count] = len;
+    kinds[count] = kind;
+    ++count;
+  }
+
+  ScalarKind get(const char* src, uint32_t off, uint32_t len) const {
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (lens[i] == len) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < len; ++k) {
+          if (src[offs[i] + k] != src[off + k]) { eq = false; break; }
+        }
+        if (eq) return kinds[i];
+      }
+    }
+    return SK_NONE;
+  }
+};
+
+inline bool slice_eq(const char* s, uint32_t off, uint32_t len, const char* lit) {
+  uint32_t i = 0u;
+  while (lit[i] != '\0') {
+    if (i >= len || s[off + i] != lit[i]) return false;
+    ++i;
+  }
+  return i == len;
+}
+
+inline ScalarKind parse_scalar_type(const char* s, uint32_t off, uint32_t len) {
+  if (slice_eq(s, off, len, "uint64") || slice_eq(s, off, len, "uint64_t")) return SK_U64;
+  if (slice_eq(s, off, len, "int64_t") || slice_eq(s, off, len, "int64")) return SK_I64;
+  if (slice_eq(s, off, len, "uint32_t") || slice_eq(s, off, len, "uint32")) return SK_U32;
+  if (slice_eq(s, off, len, "int32_t") || slice_eq(s, off, len, "int32") || slice_eq(s, off, len, "int")) return SK_I32;
+  return SK_NONE;
+}
+
+// Checks if trimmed line [t0, t1) is a standalone label `ident:` (excluding `default:` and `case ...:`).
+inline bool match_label_line(const char* s, uint32_t t0, uint32_t t1, uint32_t* out_off, uint32_t* out_len) {
+  if (t1 <= t0 + 1u || s[t1 - 1u] != ':') return false;
+  uint32_t end = t1 - 1u;
+  while (end > t0 && is_ws(s[end - 1u])) --end;
+  if (end <= t0 || !is_ident_start(s[t0])) return false;
+  for (uint32_t i = t0 + 1u; i < end; ++i) {
+    if (!is_ident_char(s[i])) return false;
+  }
+  const uint32_t len = end - t0;
+  if (slice_eq(s, t0, len, "default")) return false;
+  *out_off = t0;
+  *out_len = len;
+  return true;
+}
+
+// Checks if trimmed line [t0, t1) is `goto ident;`.
+inline bool match_goto_line(const char* s, uint32_t t0, uint32_t t1, uint32_t* out_off, uint32_t* out_len) {
+  if (t1 < t0 + 7u || s[t1 - 1u] != ';') return false;
+  if (!(s[t0] == 'g' && s[t0 + 1u] == 'o' && s[t0 + 2u] == 't' && s[t0 + 3u] == 'o' && is_ws(s[t0 + 4u]))) return false;
+  uint32_t p = t0 + 5u;
+  while (p < t1 - 1u && is_ws(s[p])) ++p;
+  uint32_t end = t1 - 1u;
+  while (end > p && is_ws(s[end - 1u])) --end;
+  if (end <= p || !is_ident_start(s[p])) return false;
+  for (uint32_t i = p + 1u; i < end; ++i) {
+    if (!is_ident_char(s[i])) return false;
+  }
+  *out_off = p;
+  *out_len = end - p;
+  return true;
+}
+
+// True if trimmed line [t0, t1) is a braceless control header (`if (...)`, `else`, `else if (...)`, `while (...)`, `for (...)`).
+inline bool is_braceless_ctrl_line(const char* s, uint32_t t0, uint32_t t1) {
+  if (t1 <= t0) return false;
+  const char last = s[t1 - 1u];
+  if (last == '{' || last == '}' || last == ';' || last == ':') return false;
+  if (t1 - t0 >= 4u && slice_eq(s, t0, 4u, "else")) return true;
+  if (t1 - t0 >= 2u && s[t0] == 'i' && s[t0 + 1u] == 'f' && (t0 + 2u == t1 || is_ws(s[t0 + 2u]) || s[t0 + 2u] == '(')) return true;
+  if (t1 - t0 >= 5u && slice_eq(s, t0, 5u, "while") && (t0 + 5u == t1 || is_ws(s[t0 + 5u]) || s[t0 + 5u] == '(')) return true;
+  if (t1 - t0 >= 3u && slice_eq(s, t0, 3u, "for") && (t0 + 3u == t1 || is_ws(s[t0 + 3u]) || s[t0 + 3u] == '(')) return true;
+  return false;
+}
+
+// Parse simple scalar local declaration line `<scalar_type> <ident> [= ...];` (single declarator, no pointers/arrays).
+inline void record_local_scalar_decl(const char* s, uint32_t t0, uint32_t t1, VarTypeTable& vt) {
+  if (t1 <= t0 || s[t1 - 1u] != ';') return;
+  uint32_t p = t0;
+  if (!is_ident_start(s[p])) return;
+  const uint32_t ty0 = p;
+  while (p < t1 && is_ident_char(s[p])) ++p;
+  const ScalarKind kind = parse_scalar_type(s, ty0, p - ty0);
+  if (kind == SK_NONE) return;
+  if (p >= t1 || !is_ws(s[p])) return;
+  while (p < t1 && is_ws(s[p])) ++p;
+  // Reject pointer/array/multi-declarator declarations conservatively.
+  if (p >= t1 || !is_ident_start(s[p])) return;
+  const uint32_t nm0 = p;
+  while (p < t1 && is_ident_char(s[p])) ++p;
+  const uint32_t nm_len = p - nm0;
+  while (p < t1 && is_ws(s[p])) ++p;
+  if (p < t1 && (s[p] == '[' || s[p] == '(' || s[p] == ',')) return;
+  if (p < t1 && (s[p] == ';' || s[p] == '=')) {
+    // Reject comma-separated declarations on same line if outside parens
+    uint32_t depth = 0u;
+    for (uint32_t q = p; q < t1; ++q) {
+      if (s[q] == '(') ++depth;
+      else if (s[q] == ')' && depth > 0u) --depth;
+      else if (s[q] == ',' && depth == 0u) return;
+    }
+    vt.put(s, nm0, nm_len, kind);
+  }
+}
+
+// Record scalar parameters from a function signature line `<ret> <name>(<params>)`.
+inline void record_signature_params(const char* s, uint32_t t0, uint32_t t1, VarTypeTable& vt) {
+  uint32_t open = t0;
+  while (open < t1 && s[open] != '(') ++open;
+  if (open >= t1) return;
+  uint32_t close = t1;
+  while (close > open && s[close - 1u] != ')') --close;
+  if (close <= open + 1u) return;
+  uint32_t p = open + 1u;
+  const uint32_t end = close - 1u;
+  while (p < end) {
+    while (p < end && (is_ws(s[p]) || s[p] == ',')) ++p;
+    if (p >= end) break;
+    uint32_t item_end = p;
+    while (item_end < end && s[item_end] != ',') ++item_end;
+    uint32_t q = p;
+    if (is_ident_start(s[q])) {
+      const uint32_t ty0 = q;
+      while (q < item_end && is_ident_char(s[q])) ++q;
+      const ScalarKind kind = parse_scalar_type(s, ty0, q - ty0);
+      if (kind != SK_NONE && q < item_end && is_ws(s[q])) {
+        while (q < item_end && is_ws(s[q])) ++q;
+        if (q < item_end && is_ident_start(s[q])) {
+          const uint32_t nm0 = q;
+          while (q < item_end && is_ident_char(s[q])) ++q;
+          const uint32_t nm_len = q - nm0;
+          while (q < item_end && is_ws(s[q])) ++q;
+          if (q == item_end) {
+            vt.put(s, nm0, nm_len, kind);
+          }
+        }
+      }
+    }
+    p = item_end;
+  }
+}
+
+// Pass 1: collect all label targets referenced by `goto <ident>;` or `&&<ident>` outside strings/comments.
+inline void collect_label_refs(const char* src, uint32_t len, LabelRefSet& refs) {
+  refs.reset();
+  bool in_str = false;
+  bool in_chr = false;
+  bool in_blk_cmt = false;
+  bool in_line_cmt = false;
+  for (uint32_t i = 0u; i < len; ++i) {
+    const char c = src[i];
+    if (in_line_cmt) {
+      if (c == '\n') in_line_cmt = false;
+      continue;
+    }
+    if (in_blk_cmt) {
+      if (c == '*' && i + 1u < len && src[i + 1u] == '/') { in_blk_cmt = false; ++i; }
+      continue;
+    }
+    if (in_str) {
+      if (c == '\\' && i + 1u < len) { ++i; continue; }
+      if (c == '"') in_str = false;
+      continue;
+    }
+    if (in_chr) {
+      if (c == '\\' && i + 1u < len) { ++i; continue; }
+      if (c == '\'') in_chr = false;
+      continue;
+    }
+    if (c == '"') { in_str = true; continue; }
+    if (c == '\'') { in_chr = true; continue; }
+    if (c == '/' && i + 1u < len) {
+      if (src[i + 1u] == '/') { in_line_cmt = true; ++i; continue; }
+      if (src[i + 1u] == '*') { in_blk_cmt = true; ++i; continue; }
+    }
+    if (c == '&' && i + 1u < len && src[i + 1u] == '&') {
+      uint32_t p = i + 2u;
+      while (p < len && is_ws(src[p])) ++p;
+      if (p < len && is_ident_start(src[p])) {
+        const uint32_t s0 = p;
+        while (p < len && is_ident_char(src[p])) ++p;
+        refs.add(src, s0, p - s0);
+      }
+      continue;
+    }
+    if (c == 'g' && i + 5u < len &&
+        (i == 0u || !is_ident_char(src[i - 1u])) &&
+        src[i + 1u] == 'o' && src[i + 2u] == 't' && src[i + 3u] == 'o' && is_ws(src[i + 4u])) {
+      uint32_t p = i + 5u;
+      while (p < len && is_ws(src[p])) ++p;
+      if (p < len && is_ident_start(src[p])) {
+        const uint32_t s0 = p;
+        while (p < len && is_ident_char(src[p])) ++p;
+        uint32_t q = p;
+        while (q < len && is_ws(src[q])) ++q;
+        if (q < len && src[q] == ';') {
+          refs.add(src, s0, p - s0);
+          i = q;
+        }
+      }
+    }
+  }
+}
+
+// Rewrite strictly C11-safe redundant casts within a single statement line [line_start, line_end).
+// Preserves strings, comments, (uintptr_t), pointer casts, and width/sign-changing casts.
+inline bool emit_cleaned_line(
+    const char* src,
+    uint32_t line_start,
+    uint32_t line_end,
+    const VarTypeTable& vt,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* dst_pos,
+    bool* any_changed) {
+  auto put = [&](char ch) -> bool {
+    if (*dst_pos + 1u >= dst_cap) return false;
+    dst[(*dst_pos)++] = ch;
+    return true;
+  };
+
+  bool in_str = false;
+  bool in_chr = false;
+  uint32_t i = line_start;
+  while (i < line_end) {
+    const char c = src[i];
+    if (in_str) {
+      if (!put(c)) return false;
+      if (c == '\\' && i + 1u < line_end) { ++i; if (!put(src[i])) return false; }
+      else if (c == '"') in_str = false;
+      ++i;
+      continue;
+    }
+    if (in_chr) {
+      if (!put(c)) return false;
+      if (c == '\\' && i + 1u < line_end) { ++i; if (!put(src[i])) return false; }
+      else if (c == '\'') in_chr = false;
+      ++i;
+      continue;
+    }
+    if (c == '"') { in_str = true; if (!put(c)) return false; ++i; continue; }
+    if (c == '\'') { in_chr = true; if (!put(c)) return false; ++i; continue; }
+    if (c == '/' && i + 1u < line_end && src[i + 1u] == '/') {
+      while (i < line_end) { if (!put(src[i++])) return false; }
+      break;
+    }
+    if (c == '/' && i + 1u < line_end && src[i + 1u] == '*') {
+      if (!put(src[i++])) return false;
+      if (!put(src[i++])) return false;
+      while (i < line_end) {
+        if (src[i] == '*' && i + 1u < line_end && src[i + 1u] == '/') {
+          if (!put(src[i++])) return false;
+          if (!put(src[i++])) return false;
+          break;
+        }
+        if (!put(src[i++])) return false;
+      }
+      continue;
+    }
+
+    // Check for scalar cast `(T)` at position i (not preceded by ident char or `*` deref).
+    if (c == '(' && (i == line_start || !is_ident_char(src[i - 1u]))) {
+      uint32_t p = i + 1u;
+      while (p < line_end && is_ws(src[p])) ++p;
+      const uint32_t ty0 = p;
+      while (p < line_end && is_ident_char(src[p])) ++p;
+      const uint32_t ty_len = p - ty0;
+      while (p < line_end && is_ws(src[p])) ++p;
+      if (ty_len > 0u && p < line_end && src[p] == ')') {
+        const uint32_t after_cast = p + 1u;
+        const ScalarKind cast_kind = parse_scalar_type(src, ty0, ty_len);
+        const bool is_uintptr_cast = slice_eq(src, ty0, ty_len, "uintptr_t");
+
+        // Case A: duplicate identical cast `(T)(T)` or `(uintptr_t)(uintptr_t)` -> drop outer cast.
+        if (cast_kind != SK_NONE || is_uintptr_cast) {
+          uint32_t q = after_cast;
+          while (q < line_end && is_ws(src[q])) ++q;
+          if (q < line_end && src[q] == '(') {
+            uint32_t r = q + 1u;
+            while (r < line_end && is_ws(src[r])) ++r;
+            const uint32_t ty2_0 = r;
+            while (r < line_end && is_ident_char(src[r])) ++r;
+            const uint32_t ty2_len = r - ty2_0;
+            while (r < line_end && is_ws(src[r])) ++r;
+            if (r < line_end && src[r] == ')' &&
+                ((is_uintptr_cast && slice_eq(src, ty2_0, ty2_len, "uintptr_t")) ||
+                 (cast_kind != SK_NONE && parse_scalar_type(src, ty2_0, ty2_len) == cast_kind))) {
+              *any_changed = true;
+              i = q;
+              continue;
+            }
+          }
+        }
+
+        // Case B: same-type cast on known scalar variable `(T)v` or `(T)(v)` -> `v`.
+        if (cast_kind != SK_NONE) {
+          uint32_t q = after_cast;
+          while (q < line_end && is_ws(src[q])) ++q;
+          // Subcase B1: `(uint64)0ULL` / `(uint32_t)0u`
+          if (cast_kind == SK_U64 && q + 4u <= line_end && slice_eq(src, q, 4u, "0ULL") &&
+              (q + 4u == line_end || !is_ident_char(src[q + 4u]))) {
+            *any_changed = true;
+            i = q;
+            continue;
+          }
+          if (cast_kind == SK_U32 && q + 2u <= line_end && slice_eq(src, q, 2u, "0u") &&
+              (q + 2u == line_end || !is_ident_char(src[q + 2u]))) {
+            *any_changed = true;
+            i = q;
+            continue;
+          }
+          // Subcase B2: `(T)ident` where ident has exact same declared ScalarKind
+          if (q < line_end && is_ident_start(src[q])) {
+            const uint32_t id0 = q;
+            uint32_t id1 = q + 1u;
+            while (id1 < line_end && is_ident_char(src[id1])) ++id1;
+            // Ensure ident is not followed by `(` (function call), `[`, `.`, `->`, `++`, `--`
+            uint32_t nxt = id1;
+            while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+            const bool safe_follow =
+                (nxt == line_end) ||
+                (src[nxt] != '(' && src[nxt] != '[' && src[nxt] != '.' &&
+                 !(src[nxt] == '-' && nxt + 1u < line_end && src[nxt + 1u] == '>'));
+            if (safe_follow && vt.get(src, id0, id1 - id0) == cast_kind) {
+              *any_changed = true;
+              i = id0;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    if (!put(c)) return false;
+    ++i;
+  }
+  return true;
+}
+
+// Linear O(N), zero-heap C11-safe post-pass for default (recompilable) output.
+// Returns true iff at least one transformation was applied and written to dst.
+static bool apply_c11_safe_post_pass(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len) {
+  if (!src || !dst || !out_len || src_len == 0u || dst_cap <= src_len) return false;
+  *out_len = 0u;
+
+  LabelRefSet label_refs;
+  collect_label_refs(src, src_len, label_refs);
+
+  VarTypeTable vt;
+  vt.reset();
+
+  uint32_t dst_pos = 0u;
+  bool any_changed = false;
+  int32_t brace_depth = 0;
+  bool in_blk_cmt = false;
+  bool prev_was_braceless_ctrl = false;
+
+  uint32_t pos = 0u;
+  while (pos < src_len) {
+    const uint32_t line_start = pos;
+    while (pos < src_len && src[pos] != '\n') ++pos;
+    const uint32_t line_end = pos;
+    const bool has_nl = (pos < src_len && src[pos] == '\n');
+    if (has_nl) ++pos;
+
+    uint32_t t0 = line_start;
+    while (t0 < line_end && is_ws(src[t0])) ++t0;
+    uint32_t t1 = line_end;
+    while (t1 > t0 && (is_ws(src[t1 - 1u]) || src[t1 - 1u] == '\r')) --t1;
+
+    // Preserve blank lines, comments, and preprocessor/typedef/static/extern header lines verbatim.
+    const bool is_header_or_cmt =
+        in_blk_cmt || (t0 == t1) || src[t0] == '#' ||
+        (t1 - t0 >= 2u && src[t0] == '/' && (src[t0 + 1u] == '/' || src[t0 + 1u] == '*')) ||
+        (brace_depth == 0 && (
+            (t1 - t0 >= 7u && slice_eq(src, t0, 7u, "typedef")) ||
+            (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "static")) ||
+            (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "extern"))));
+
+    // 1. Drop unreferenced standalone labels (only if label_refs did not overflow).
+    if (!in_blk_cmt && !label_refs.overflow && brace_depth > 0 && t1 > t0) {
+      uint32_t lb_off = 0u, lb_len = 0u;
+      if (match_label_line(src, t0, t1, &lb_off, &lb_len) &&
+          !label_refs.contains(src, lb_off, lb_len)) {
+        any_changed = true;
+        continue;
+      }
+    }
+
+    // 2. Drop trivial fallthrough `goto L;` immediately before `L:` (when not under braceless control parent).
+    if (!in_blk_cmt && brace_depth > 0 && !prev_was_braceless_ctrl && t1 > t0) {
+      uint32_t gt_off = 0u, gt_len = 0u;
+      if (match_goto_line(src, t0, t1, &gt_off, &gt_len)) {
+        // Peek next non-blank line(s) for stacked label matching gt_off/gt_len.
+        uint32_t peek = pos;
+        bool falls_to_label = false;
+        while (peek < src_len) {
+          const uint32_t ns = peek;
+          while (peek < src_len && src[peek] != '\n') ++peek;
+          const uint32_t ne = peek;
+          if (peek < src_len && src[peek] == '\n') ++peek;
+          uint32_t nt0 = ns;
+          while (nt0 < ne && is_ws(src[nt0])) ++nt0;
+          uint32_t nt1 = ne;
+          while (nt1 > nt0 && (is_ws(src[nt1 - 1u]) || src[nt1 - 1u] == '\r')) --nt1;
+          if (nt0 == nt1) continue;
+          uint32_t nl_off = 0u, nl_len = 0u;
+          if (!match_label_line(src, nt0, nt1, &nl_off, &nl_len)) break;
+          if (nl_len == gt_len) {
+            bool eq = true;
+            for (uint32_t k = 0u; k < gt_len; ++k) {
+              if (src[nl_off + k] != src[gt_off + k]) { eq = false; break; }
+            }
+            if (eq) { falls_to_label = true; break; }
+          }
+        }
+        if (falls_to_label) {
+          any_changed = true;
+          continue;
+        }
+      }
+    }
+
+    // Track function signature parameters at brace_depth == 0.
+    if (!is_header_or_cmt && brace_depth == 0 && t1 > t0 && src[t1 - 1u] == ')') {
+      vt.reset();
+      record_signature_params(src, t0, t1, vt);
+    }
+
+    // Track simple local scalar declarations at function body depth == 1.
+    if (!is_header_or_cmt && brace_depth == 1 && t1 > t0) {
+      record_local_scalar_decl(src, t0, t1, vt);
+    }
+
+    // Emit line (clean redundant C11-safe casts only inside function bodies).
+    if (is_header_or_cmt || brace_depth == 0) {
+      const uint32_t n = line_end - line_start;
+      if (dst_pos + n + 2u >= dst_cap) return false;
+      for (uint32_t k = 0u; k < n; ++k) dst[dst_pos++] = src[line_start + k];
+    } else {
+      if (!emit_cleaned_line(src, line_start, line_end, vt, dst, dst_cap, &dst_pos, &any_changed)) {
+        return false;
+      }
+    }
+    if (has_nl) {
+      if (dst_pos + 1u >= dst_cap) return false;
+      dst[dst_pos++] = '\n';
+    }
+
+    // Update block-comment, brace depth, and braceless-parent state for next line.
+    if (t1 > t0) {
+      prev_was_braceless_ctrl = (!in_blk_cmt && is_braceless_ctrl_line(src, t0, t1));
+    }
+    bool in_str = false;
+    bool in_chr = false;
+    for (uint32_t k = line_start; k < line_end; ++k) {
+      const char ch = src[k];
+      if (in_blk_cmt) {
+        if (ch == '*' && k + 1u < line_end && src[k + 1u] == '/') { in_blk_cmt = false; ++k; }
+        continue;
+      }
+      if (in_str) {
+        if (ch == '\\' && k + 1u < line_end) { ++k; continue; }
+        if (ch == '"') in_str = false;
+        continue;
+      }
+      if (in_chr) {
+        if (ch == '\\' && k + 1u < line_end) { ++k; continue; }
+        if (ch == '\'') in_chr = false;
+        continue;
+      }
+      if (ch == '"') { in_str = true; continue; }
+      if (ch == '\'') { in_chr = true; continue; }
+      if (ch == '/' && k + 1u < line_end) {
+        if (src[k + 1u] == '/') break;
+        if (src[k + 1u] == '*') { in_blk_cmt = true; ++k; continue; }
+      }
+      if (ch == '{') ++brace_depth;
+      else if (ch == '}' && brace_depth > 0) {
+        --brace_depth;
+        if (brace_depth == 0) vt.reset();
+      }
+    }
+  }
+
+  if (!any_changed) return false;
+  dst[dst_pos] = '\0';
+  *out_len = dst_pos;
+  return true;
+}
+
+}  // namespace c11_safe_post
+
 static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
   if (!g_last_text || g_last_text_len == 0u) return;
-  const bool readable = ((emit_flags & HEX_DECOMP_FLAG_READABLE) != 0u) || (g_readable_mode != 0u);
+  if ((emit_flags & HEX_DECOMP_FLAG_NO_POST_PASS) != 0u) return;
+  const bool readable = ((emit_flags & kReadableFlagMask) != 0u) || (g_readable_mode != 0u);
   const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
   // Preserve strict 0-diff JS parity when not in readable mode.
   if (js_parity && !readable) return;
-  if (g_last_text_len > sizeof(g_post_buf1) - 4096u) return;
+
+  static constexpr uint32_t kBufCap = static_cast<uint32_t>(sizeof(g_post_buf1));
+  static constexpr uint32_t kMaxInLen = kBufCap - 4096u;
+  if (g_last_text_len > kMaxInLen) return;
+
+  // Ping-pong static buffers to avoid extra copies and never touch g_emit_arena.
+  const char* cur = g_last_text;
+  uint32_t cur_len = g_last_text_len;
+  char* next_dst = g_post_buf1;
+  auto flip_dst = [&]() { next_dst = (next_dst == g_post_buf1) ? g_post_buf2 : g_post_buf1; };
+
+  // Stage 1: Typed pointer & array-indexing pass (safe mode in default C11, full promotion in readable mode).
   uint32_t out1 = 0u;
-  if (hex::decompiler::rewrite_typed_pointers_c(
-          g_last_text, g_last_text_len, g_post_buf1, static_cast<uint32_t>(sizeof(g_post_buf1)),
-          &out1, readable) &&
-      out1 > 0u && out1 < static_cast<uint32_t>(sizeof(g_post_buf1))) {
-    g_last_text = g_post_buf1;
-    g_last_text_len = out1;
+  if (hex::decompiler::rewrite_typed_pointers_c(cur, cur_len, next_dst, kBufCap, &out1, readable) &&
+      out1 > 0u && out1 < kBufCap) {
+    cur = next_dst;
+    cur_len = out1;
+    flip_dst();
   }
-  if (readable && g_last_text_len <= sizeof(g_post_buf2) - 4096u) {
-    uint32_t out2 = 0u;
-    if (hex::decompiler::polish_readable_c(
-            g_last_text, g_last_text_len, g_post_buf2, static_cast<uint32_t>(sizeof(g_post_buf2)),
-            &out2) == HEX_OK &&
-        out2 > 0u && out2 < static_cast<uint32_t>(sizeof(g_post_buf2))) {
-      g_last_text = g_post_buf2;
-      g_last_text_len = out2;
+
+  // Stage 2: Readable formatter (full IDA-class view when HEX_DECOMP_FLAG_READABLE is set)
+  //          or C11-safe cleanup subset (unused labels, fallthrough gotos, redundant same-type casts) by default.
+  if (cur_len <= kMaxInLen) {
+    if (readable) {
+      uint32_t out2 = 0u;
+      if (hex::decompiler::format_readable_c_view(cur, cur_len, next_dst, kBufCap, &out2) == HEX_OK &&
+          out2 > 0u && out2 < kBufCap) {
+        cur = next_dst;
+        cur_len = out2;
+      }
+    } else {
+      uint32_t out2 = 0u;
+      if (c11_safe_post::apply_c11_safe_post_pass(cur, cur_len, next_dst, kBufCap, &out2) &&
+          out2 > 0u && out2 < kBufCap) {
+        cur = next_dst;
+        cur_len = out2;
+      }
     }
   }
+
+  g_last_text = cur;
+  g_last_text_len = cur_len;
 }
 
 static void maybe_apply_user_ctx_to_arm64_output() {
@@ -835,8 +1467,10 @@ HexStatus hex_engine_decompile_arm64(
   hex::ArenaScope scratch_scope(g_scratch_arena);
 
   // Combine per-call emit_flags with global readable-mode toggle (default 0u = recompilable C11 view).
+  // Keep HEX_DECOMP_FLAG_READABLE and HEX_EMIT_FLAG_READABLE synchronized for all downstream emitters.
+  const bool want_readable = ((emit_flags & kReadableFlagMask) != 0u) || (g_readable_mode != 0u);
   const uint32_t effective_emit_flags =
-      emit_flags | (g_readable_mode ? HEX_DECOMP_FLAG_READABLE : 0u);
+      emit_flags | (want_readable ? kReadableFlagMask : 0u);
 
   // Stage 1: ARM64 capability gate (if primary straight-line SSA rejects, try specialized 0-diff passes).
   const bool js_parity_mode = (effective_emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
