@@ -131,6 +131,10 @@ inline const char* default_type_name(uint32_t type_id) {
     case 6u: return "double";
     case 7u: return "uint8_t*";
     case 8u: return "void*";
+    case 9u: return "int8_t";
+    case 10u: return "uint8_t";
+    case 11u: return "int16_t";
+    case 12u: return "uint16_t";
     default: return "uint64_t";
   }
 }
@@ -204,17 +208,35 @@ int32_t hex_typed_emit_format(
         break;
       }
       case HEX_EMIT_TOK_CAST: {
-        ok = w.write_char('(');
-        if (ok) {
-          if (op.name_len > 0u) {
-            ok = w.write_bytes(name_ptr, op.name_len);
-          } else {
-            ok = w.write_cstr(default_type_name(op.type_id));
+        // In TYPED_UI mode (without JS_PARITY), elide noisy `(uintptr_t)` wrapper around a value.
+        bool elide_uintptr = false;
+        if (((op.flags & HEX_TYPED_EMIT_FLAG_JS_PARITY) == 0u) &&
+            ((op.flags & HEX_TYPED_EMIT_FLAG_TYPED_UI) != 0u) &&
+            op.name_len == 9u && op.field_len > 0u && name_ptr != nullptr) {
+          static const char kUintptr[] = "uintptr_t";
+          elide_uintptr = true;
+          for (uint32_t ci = 0u; ci < 9u; ++ci) {
+            if (name_ptr[ci] != kUintptr[ci]) {
+              elide_uintptr = false;
+              break;
+            }
           }
         }
-        if (ok) ok = w.write_char(')');
-        if (ok && op.field_len > 0u) {
+        if (elide_uintptr) {
           ok = w.write_bytes(field_ptr, op.field_len);
+        } else {
+          ok = w.write_char('(');
+          if (ok) {
+            if (op.name_len > 0u) {
+              ok = w.write_bytes(name_ptr, op.name_len);
+            } else {
+              ok = w.write_cstr(default_type_name(op.type_id));
+            }
+          }
+          if (ok) ok = w.write_char(')');
+          if (ok && op.field_len > 0u) {
+            ok = w.write_bytes(field_ptr, op.field_len);
+          }
         }
         break;
       }
@@ -311,6 +333,33 @@ int32_t hex_typed_emit_format(
              w.write_hex_u64(mag, false) &&
              w.write_char('_') &&
              w.write_dec_u32(op.aux);
+        break;
+      }
+      case HEX_EMIT_TOK_ARRAY_INDEX: {
+        if (op.name_len == 0u) {
+          w.finish();
+          *out_written_len = w.pos;
+          if (out_token_count != nullptr) *out_token_count = emitted_tokens;
+          return HEX_ERR_INVALID_ARG;
+        }
+        ok = w.write_bytes(name_ptr, op.name_len);
+        if (ok && op.field_len > 0u) {
+          // aux == 1 selects dot access (`name.field[idx]`), otherwise arrow (`name->field[idx]`).
+          ok = (op.aux == 1u ? w.write_char('.') : w.write_bytes("->", 2u)) &&
+               w.write_bytes(field_ptr, op.field_len);
+        }
+        if (ok) {
+          ok = w.write_char('[');
+          if (ok) {
+            if (op.offset_or_imm < 0ll) {
+              const uint64_t mag = static_cast<uint64_t>(-(op.offset_or_imm + 1ll)) + 1ull;
+              ok = w.write_char('-') && w.write_dec_u32(static_cast<uint32_t>(mag));
+            } else {
+              ok = w.write_dec_u32(static_cast<uint32_t>(op.offset_or_imm));
+            }
+          }
+          if (ok) ok = w.write_char(']');
+        }
         break;
       }
       default: {
