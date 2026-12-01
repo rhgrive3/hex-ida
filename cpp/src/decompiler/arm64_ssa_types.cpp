@@ -962,6 +962,8 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
                   (rn < kArm64GprCount) && regs_[rn].is_pointer();
               const RegTypeInfo src_info =
                   (rn < kArm64GprCount) ? regs_[rn] : bottom();
+              const PtrOrigin prev_origin =
+                  (rn < kArm64GprCount) ? origins[rn] : PtrOrigin{};
               kill_def(rd);
               if (mark_64bit(rd, false)) changed = true;
               if (src_is_ptr) {
@@ -982,6 +984,11 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
                   param_alias[rd] = src_param;
                   if (src_is_ptr && join_reg(rd, src_info)) changed = true;
                 }
+              } else if (rn == rd && src_is_ptr) {
+                // Preserve root pointer origin & param alias on in-place pointer bump (`add x0, x0, #4`).
+                origins[rd] = prev_origin;
+                origins[rd].byte_offset += (is_sub ? -imm : imm);
+                param_alias[rd] = src_param;
               }
             }
           }
@@ -991,8 +998,14 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
             note_param_use(rn, make_uint32());
           }
           if (!(sets_flags && rd == 31u) && rd < kArm64GprCount) {
+            const bool rn_signed =
+                (rn < kArm64GprCount) && reg_signed_hint_[rn] && !reg_unsigned_hint_[rn];
             kill_def(rd);
-            if (mark_32bit_neutral(rd)) changed = true;
+            if (rn_signed) {
+              if (mark_signed_hint(rd, false)) changed = true;
+            } else if (mark_32bit_neutral(rd)) {
+              changed = true;
+            }
           }
         }
         continue;
@@ -1172,6 +1185,8 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
             if (rd < kArm64GprCount) {
               const RegTypeInfo src_info =
                   (rm < kArm64GprCount) ? regs_[rm] : make_uint64();
+              const bool src_signed =
+                  (rm < kArm64GprCount) && reg_signed_hint_[rm] && !reg_unsigned_hint_[rm];
               const int8_t src_param =
                   (rm < kArm64GprCount) ? param_alias[rm] : -1;
               kill_def(rd);
@@ -1179,6 +1194,9 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
                                    ? make_uint64()
                                    : src_info)) {
                 changed = true;
+              }
+              if (src_signed && !src_info.is_pointer()) {
+                if (mark_signed_hint(rd, true)) changed = true;
               }
               if (rm < kArm64GprCount && rm != rd) {
                 origins[rd].base = static_cast<uint8_t>(rm);
