@@ -1,4 +1,5 @@
 import { frameSlotRefMatchesWasm } from './ida-stages-wasm-bridge.js';
+import { dropStackProtectorWasm, promoteStackSlotsWasm } from './ida-frame-wasm-bridge.js';
 /**
  * IDA-style view: stack slots of the emulated frame become local variables.
  *
@@ -137,12 +138,12 @@ const ASSIGN_STMT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)(.*);$/;
 const SIMPLE_COPY_RE = /^(?:\([^()]*\)\s*)*([A-Za-z_][A-Za-z0-9_]*)$/;
 const ADD_EXPR_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+)$/;
 const DEREF_CAST_GLOBAL_RE = /\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(?([^;]*)/g;
-const UNSTRUCTURED_RE = /^(?:goto|switch|case|default)|^[A-Za-z_]\w*:$/;
+const UNSTRUCTURED_RE = /^(?:goto|switch|case|default)\b|^[A-Za-z_]\w*:$/;
 const COMPOUND_AFTER_RE = /^\s*(?:[-+*/%&|^]=|\+\+|--)/;
 const INC_BEFORE_RE = /(?:\+\+|--)\s*$/;
 const STORE_AFTER_RE = /^\s*=(?!=)/;
-const RETURN_ANY_RE = /(?:^|;\s*)return/;
-const SP_WORD_RE = /sp/;
+const RETURN_ANY_RE = /(?:^|;\s*)return\b/;
+const SP_WORD_RE = /\bsp\b/;
 const BASE_ADD_C_RE = new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*\+\s*${LIT}$`);
 const NEG_CONST_DEREF_RE = new RegExp(String.raw`\(uintptr_t\)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*-\s*${LIT}?`, 'g');
 const IDENT_ONLY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -654,13 +655,15 @@ function slotRefMatches(code, base, off) {
  * out, as Hex-Rays does: they only fire when memory is already corrupted. The
  * canary slot's store and loads go with them; the guard reads become dead code.
  */
-export function dropStackProtector(body) {
+export function dropStackProtector(body, opts = null) {
   let hasChk = false;
   for (let i = 0; i < body.length; i++) {
     const r = body[i];
     if (!r.blank && !r.removed && r.code.includes('__stack_chk_fail')) { hasChk = true; break; }
   }
   if (!hasChk) return null;
+  const wasmRes = dropStackProtectorWasm(body, opts);
+  if (wasmRes !== undefined) return wasmRes;
   const live = body.filter((r) => !r.blank && !r.removed);
   const drop = new Set();
   const dedent = new Set();
@@ -914,7 +917,9 @@ export function dropStackProtector(body) {
     .map((r) => (dedent.has(r) ? { ...r, indent: Math.max(0, r.indent - 1) } : r));
 }
 
-export function promoteStackSlots(body, bodyIndent) {
+export function promoteStackSlots(body, bodyIndent, opts = null) {
+  const wasmRes = promoteStackSlotsWasm(body, bodyIndent, opts);
+  if (wasmRes !== undefined) return wasmRes;
   try {
     return run(body, bodyIndent);
   } catch (e) {
