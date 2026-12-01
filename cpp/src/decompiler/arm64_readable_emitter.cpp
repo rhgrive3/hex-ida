@@ -3184,6 +3184,103 @@ bool structure_cfg_one_pass(
         }
       }
 
+      // Pattern B2: inline single-ref unreachable-from-above short block `if (cond) goto loc_T;`
+      if (refs.ref_count(target_lbl, target_len) == 1u &&
+          (sp == nullptr || sp->kind != LabelTargetInfo::Kind::kReturn)) {
+        uint32_t t_idx = nlines;
+        const uint32_t max_t = (i + 300u < nlines) ? (i + 300u) : nlines;
+        for (uint32_t k = i + if_span; k < max_t; ++k) {
+          if (g_skip_line[k]) continue;
+          uint32_t kts = 0u, ktl = 0u;
+          trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+          const char* kl = nullptr;
+          uint32_t kll = 0u;
+          if (is_standalone_label_line(src + g_lines[k].start + kts, ktl, &kl, &kll) &&
+              slice_equals_slices(kl, kll, target_lbl, target_len)) {
+            t_idx = k;
+            break;
+          }
+        }
+        if (t_idx < nlines && t_idx + 1u < nlines) {
+          bool t_unreach = false;
+          for (uint32_t p = t_idx; p > i; --p) {
+            if (g_skip_line[p - 1u]) continue;
+            uint32_t pts = 0u, ptl = 0u;
+            const uint32_t pcmt = find_line_comment(src + g_lines[p - 1u].start, g_lines[p - 1u].len, false);
+            trim_line(src + g_lines[p - 1u].start, pcmt, &pts, &ptl);
+            if (ptl == 0u) continue;
+            const char* ptr = src + g_lines[p - 1u].start + pts;
+            if ((slice_starts_with(ptr, ptl, "return ") || slice_equals(ptr, ptl, "return;") ||
+                 slice_starts_with(ptr, ptl, "goto ") || is_canary_trap_stmt(ptr, ptl) ||
+                 slice_starts_with(ptr, ptl, "exit(")) &&
+                !prev_nonblank_is_braceless_ctrl(src, g_lines, p - 1u)) {
+              t_unreach = true;
+            }
+            break;
+          }
+          if (t_unreach) {
+            uint32_t t_end = nlines;
+            int32_t tbal = 0;
+            const uint32_t t_lim = (t_idx + 1u + 6u < nlines) ? (t_idx + 1u + 6u) : nlines;
+            for (uint32_t k = t_idx + 1u; k < t_lim; ++k) {
+              if (g_skip_line[k]) break;
+              const char* bl = src + g_lines[k].start;
+              const uint32_t blen = g_lines[k].len;
+              uint32_t bts = 0u, btl = 0u;
+              const uint32_t bcmt = find_line_comment(bl, blen, false);
+              trim_line(bl, bcmt, &bts, &btl);
+              const char* btr = bl + bts;
+              if (btl == 0u) continue;
+              if (tbal == 0) {
+                const char* ilbl = nullptr;
+                uint32_t ill = 0u;
+                if (is_standalone_label_line(btr, btl, &ilbl, &ill) ||
+                    has_inline_label_prefix(btr, btl) ||
+                    slice_starts_with(btr, btl, "case ") ||
+                    slice_starts_with(btr, btl, "default:") ||
+                    slice_starts_with(btr, btl, "switch")) {
+                  break;
+                }
+              }
+              int32_t bd = 0, bm = 0;
+              scan_brace_delta(bl, blen, &bd, &bm);
+              if (tbal + bm < 0) break;
+              tbal += bd;
+              if (tbal == 0 && !prev_nonblank_is_braceless_ctrl(src, g_lines, k)) {
+                const char* bgl = nullptr;
+                uint32_t bgll = 0u;
+                if (slice_starts_with(btr, btl, "return ") || slice_equals(btr, btl, "return;") ||
+                    parse_goto_stmt(btr, btl, &bgl, &bgll) ||
+                    is_canary_trap_stmt(btr, btl) || slice_starts_with(btr, btl, "exit(")) {
+                  t_end = k + 1u;
+                  break;
+                }
+              }
+            }
+            if (t_end <= t_lim && t_end > t_idx + 1u) {
+              emit_indent(out, if_ind);
+              out.write_cstr("if (");
+              out.write(cond_ptr, cond_len);
+              out.write_cstr(") {\n");
+              for (uint32_t b = t_idx + 1u; b < t_end; ++b) {
+                uint32_t bts = 0u, btl = 0u;
+                trim_line(src + g_lines[b].start, g_lines[b].len, &bts, &btl);
+                if (btl == 0u) continue;
+                emit_indent(out, if_ind + 4u);
+                out.write(src + g_lines[b].start + bts, btl);
+                out.put('\n');
+              }
+              emit_indent(out, if_ind);
+              out.write_cstr("}\n");
+              for (uint32_t s = t_idx; s < t_end; ++s) g_skip_line[s] = true;
+              changed = true;
+              i += if_span;
+              continue;
+            }
+          }
+        }
+      }
+
       // Pattern D (early return)
       if (sp != nullptr && sp->kind == LabelTargetInfo::Kind::kReturn) {
         emit_indent(out, if_ind);
@@ -3429,7 +3526,7 @@ bool structure_cfg_one_pass(
           }
 
           const bool can_delete = (unreach && exclusive_to_switch);
-          const uint32_t max_len = can_delete ? 12u : (exclusive_to_switch ? 6u : 4u);
+          const uint32_t max_len = can_delete ? 16u : (exclusive_to_switch ? 12u : 8u);
           const uint32_t limit = (loc_idx + 1u + max_len < nlines) ? (loc_idx + 1u + max_len) : nlines;
           int32_t bbal = 0;
           for (uint32_t k = loc_idx + 1u; k < limit; ++k) {
@@ -3457,8 +3554,9 @@ bool structure_cfg_one_pass(
                   res.tail_ret_len = isp->stmt_len;
                   return res;
                 }
-                if (refs.ref_count(ilbl, ill) == 0u) continue;
-                return res;
+                // Allow falling through intermediate labels; the emission loop skips label lines
+                // and `g_skip_line` stops before deleting any label still referenced elsewhere.
+                continue;
               }
               if (has_inline_label_prefix(btr, btl)) return res;
               if (slice_starts_with(btr, btl, "case ") || slice_starts_with(btr, btl, "default:") ||
