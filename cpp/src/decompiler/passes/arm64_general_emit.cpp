@@ -173,6 +173,7 @@ struct SpPromoState {
   bool active;
   bool all_sp_promoted;
   bool omit_x29_sp_mov;
+  bool has_dynamic_sp;
   int64_t min_sp_off;
   int64_t* insn_sp_off;
   SpSlot slots[kMaxSpSlots];
@@ -10909,12 +10910,16 @@ static void analyze_sp_promotion(
         const uint32_t rn = (w >> 5u) & 31u;
         const uint32_t rd = w & 31u;
         if (!sets_flags && rd == 31u) {
-          if (rn != 31u) return;  // mov sp, xN / add sp, xN, #imm -> dynamic SP
+          if (rn != 31u) {
+            if (rn != 29u) out->has_dynamic_sp = true;
+            return;  // mov sp, xN / add sp, xN, #imm -> dynamic SP (or fp restore)
+          }
           const uint32_t sh = (w >> 22u) & 1u;
           const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
           next_off += is_sub ? -imm : imm;
         }
       } else if ((w & 0x1F800000u) == 0x12000000u && ((w >> 29u) & 3u) != 3u && (w & 31u) == 31u) {
+        out->has_dynamic_sp = true;
         return;  // logical imm writing sp
       } else if ((w & 0x1FE00000u) == 0x0B200000u && (((w >> 5u) & 31u) == 31u || (((w >> 29u) & 1u) == 0u && (w & 31u) == 31u))) {
         const bool is_sub = ((w >> 30u) & 1u) != 0u;
@@ -10929,7 +10934,8 @@ static void analyze_sp_promotion(
             resolve_const_reg_before(words, i, rm, &cval) && cval <= 0x100000ULL) {
           next_off += is_sub ? -static_cast<int64_t>(cval) : static_cast<int64_t>(cval);
         } else {
-          return;  // extended reg add/sub touching sp
+          out->has_dynamic_sp = true;
+          return;  // extended reg add/sub touching sp (alloca / VLA)
         }
       } else if ((w & 0x3A000000u) == 0x28000000u) {
         const uint32_t mode = (w >> 23u) & 3u;
@@ -11013,7 +11019,10 @@ static void analyze_sp_promotion(
       break;
     }
   }
-  if (!converged) return;
+  if (!converged) {
+    out->has_dynamic_sp = true;
+    return;
+  }
 
   // Step 2: Check for SP escape and collect all fixed [sp, #imm] accesses.
   bool has_x29_sp_mov = false;
@@ -11247,8 +11256,10 @@ static void analyze_sp_promotion(
     if (!tmp_ctx) return;
     for (uint32_t i = 0u; i < word_count; ++i) {
       const uint32_t w = words[i];
-      // Allow prologue/epilogue stp/ldp x29, ... on sp
+      // Allow prologue/epilogue stp/ldp and single str/ldr x29 on sp
       if ((w & 0x3A000000u) == 0x28000000u && (((w >> 5u) & 31u) == 31u)) continue;
+      if (((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u) &&
+          (((w >> 5u) & 31u) == 31u) && ((w & 31u) == 29u)) continue;
       if ((w & 0x1F800000u) == 0x11000000u && ((w >> 5u) & 31u) == 31u && (w & 31u) == 29u &&
           ((w >> 30u) & 1u) == 0u && ((w >> 29u) & 1u) == 0u) continue;
       __builtin_memset(tmp_ctx, 0, offsetof(AnalysisCtx, globals));
@@ -13755,11 +13766,16 @@ HexStatus try_emit_arm64_general(
       const uint64_t stack_arg_bytes = (stack_arg_count > 0u)
           ? (((static_cast<uint64_t>(stack_arg_count) * 8ULL) + 15ULL) & ~15ULL)
           : 0ULL;
-      dst.put_str("    uint8_t __hex_stack_frame[");
+      const char* frame_buf_name = sp_promo.has_dynamic_sp ? "__hex_stack_frame" : "local_buf";
+      dst.put_str(sp_promo.has_dynamic_sp ? "    uint8_t " : "    _Alignas(16) uint8_t ");
+      dst.put_str(frame_buf_name);
+      dst.put_char('[');
       dst.put_u64_dec(stack_frame_size + stack_arg_bytes);
       dst.put_str("] = {0};\n");
       if (stack_arg_bytes > 0ULL) {
-        dst.put_str("    uint64 sp = (uintptr_t)(__hex_stack_frame + ");
+        dst.put_str("    uint64 sp = (uintptr_t)(");
+        dst.put_str(frame_buf_name);
+        dst.put_str(" + ");
         dst.put_u64_dec(stack_frame_size);
         dst.put_str(");\n");
         for (uint32_t s = 0u; s < stack_arg_count; ++s) {
@@ -13786,7 +13802,11 @@ HexStatus try_emit_arm64_general(
           }
         }
       } else {
-        dst.put_str("    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));\n");
+        dst.put_str("    uint64 sp = (uintptr_t)(");
+        dst.put_str(frame_buf_name);
+        dst.put_str(" + sizeof(");
+        dst.put_str(frame_buf_name);
+        dst.put_str("));\n");
       }
     }
     if (sp_promo.active) {
