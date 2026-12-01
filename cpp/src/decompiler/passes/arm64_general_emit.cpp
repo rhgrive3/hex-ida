@@ -1742,13 +1742,7 @@ static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32
 }
 
 static void emit_mem_addr(TextBuf& tb, uint32_t rn, int64_t disp) {
-  if (rn == 31u || rn == 29u) {
-    tb.put_str("(uintptr_t)(");
-    tb.put_reg_x_or_sp(rn);
-    tb.put_char(')');
-  } else {
-    tb.put_reg_x_or_sp(rn);
-  }
+  tb.put_reg_x_or_sp(rn);
   if (disp > 0) {
     tb.put_str(" + ");
     tb.put_imm(static_cast<uint64_t>(disp));
@@ -1781,7 +1775,7 @@ static void emit_mem_deref_typed(TextBuf& tb, const char* type_name, uint32_t rn
   tb.put_str("*(");
   tb.put_str(type_name);
   if (disp == 0) {
-    tb.put_str((rn == 31u || rn == 29u) ? " *)(uintptr_t)" : " *)");
+    tb.put_str(" *)");
     tb.put_reg_x_or_sp(rn);
   } else {
     tb.put_str(" *)(");
@@ -3323,8 +3317,9 @@ static void process_insn(
               tb->put_reg_q(reg);
             } else if (bits == 32u) { tb->put_str("(float)"); tb->put_reg_d(reg); }
             else tb->put_reg_d(reg);
+          } else if (reg == 31u) {
+            tb->put_char('0');
           } else {
-            if (bits == 32u) tb->put_str("(uint32_t)");
             tb->put_reg_x(reg);
           }
           tb->put_str(";\n");
@@ -3665,14 +3660,8 @@ static void process_insn(
             tb->put_str(raw_q_sub ? " = (uint128)(" : (narrow_s32 ? " = (uint32_t)(int32_t)" : " = "));
             if (is_regoff) {
               emit_mem_load_type(*tb, bits, raw_q_sub ? false : is_signed, raw_q_sub ? false : is_fp);
-              if (rn == 31u || rn == 29u) {
-                tb->put_str("(uintptr_t)(");
-                tb->put_reg_x_or_sp(rn);
-                tb->put_str(") + ");
-              } else {
-                tb->put_reg_x_or_sp(rn);
-                tb->put_str(" + ");
-              }
+              tb->put_reg_x_or_sp(rn);
+              tb->put_str(" + ");
               auto emit_rm_idx = [&]() {
                 if (rm_opt == 2u) { tb->put_str("(uint64_t)(uint32_t)"); tb->put_reg_x(rm); }
                 else if (rm_opt == 6u) { tb->put_str("(uint64_t)(int64_t)(int32_t)"); tb->put_reg_x(rm); }
@@ -3721,14 +3710,8 @@ static void process_insn(
             tb->put_str(" = ");
           } else if (is_regoff) {
             emit_mem_load_type(*tb, bits, false, raw_q_sub ? false : is_fp);
-            if (rn == 31u || rn == 29u) {
-              tb->put_str("(uintptr_t)(");
-              tb->put_reg_x_or_sp(rn);
-              tb->put_str(") + ");
-            } else {
-              tb->put_reg_x_or_sp(rn);
-              tb->put_str(" + ");
-            }
+            tb->put_reg_x_or_sp(rn);
+            tb->put_str(" + ");
             auto emit_rm_idx = [&]() {
               if (rm_opt == 2u) { tb->put_str("(uint64_t)(uint32_t)"); tb->put_reg_x(rm); }
               else if (rm_opt == 6u) { tb->put_str("(uint64_t)(int64_t)(int32_t)"); tb->put_reg_x(rm); }
@@ -3761,10 +3744,9 @@ static void process_insn(
               if (bits == 32u) tb->put_str("(float)");
               tb->put_reg_d(rt);
             }
+          } else if (rt == 31u) {
+            tb->put_char('0');
           } else {
-            if (bits == 8u) tb->put_str("(uint8_t)");
-            else if (bits == 16u) tb->put_str("(uint16_t)");
-            else if (bits == 32u) tb->put_str("(uint32_t)");
             tb->put_reg_x(rt);
           }
           tb->put_str(";\n");
@@ -3875,10 +3857,8 @@ static void process_insn(
         tb->put_str("    ");
         emit_mem_deref(*tb, bits, false, false, rn, 0LL);
         tb->put_str(" = ");
-        if (bits == 8u) tb->put_str("(uint8_t)");
-        else if (bits == 16u) tb->put_str("(uint16_t)");
-        else if (bits == 32u) tb->put_str("(uint32_t)");
-        tb->put_reg_x(rt);
+        if (rt == 31u) tb->put_char('0');
+        else tb->put_reg_x(rt);
         tb->put_str(";\n");
         if (!is_ordered_only && rs < 31u) {
           rec();
@@ -12528,6 +12508,74 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
       tb.data[tb.len] = '\0';
     }
   }
+  // Strip redundant `(uint32_t)` / `(uint16_t)` / `(uint8_t)` directly before matching `*(uint32_t *)` / `*(uint16_t *)` / `*(uint8_t *)` loads.
+  {
+    static const struct { const char* cast; uint32_t clen; const char* deref; uint32_t dlen; } kDerefCasts[] = {
+      {"(uint32_t)*(uint32_t *)", 22u, "*(uint32_t *)", 12u},
+      {"(uint16_t)*(uint16_t *)", 22u, "*(uint16_t *)", 12u},
+      {"(uint8_t)*(uint8_t *)", 20u, "*(uint8_t *)", 11u},
+    };
+    for (uint32_t k = 0u; k < 3u; ++k) {
+      uint32_t read_pos = body_start_off;
+      uint32_t write_pos = body_start_off;
+      while (read_pos < tb.len) {
+        if (read_pos + kDerefCasts[k].clen <= tb.len &&
+            starts_with(tb.data + read_pos, kDerefCasts[k].clen, kDerefCasts[k].cast, kDerefCasts[k].clen)) {
+          for (uint32_t c = 0u; c < kDerefCasts[k].dlen; ++c) tb.data[write_pos++] = kDerefCasts[k].deref[c];
+          read_pos += kDerefCasts[k].clen;
+        } else {
+          tb.data[write_pos++] = tb.data[read_pos++];
+        }
+      }
+      tb.len = write_pos;
+      tb.data[tb.len] = '\0';
+    }
+  }
+  // Strip ` = (uint32_t)0ULL;` -> ` = 0;` and ` = (uint32_t)<small_u32_hex_or_dec>;` -> ` = <imm>;`
+  {
+    uint32_t read_pos = body_start_off;
+    uint32_t write_pos = body_start_off;
+    while (read_pos < tb.len) {
+      if (read_pos + 16u <= tb.len && starts_with(tb.data + read_pos, 13u, " = (uint32_t)", 13u)) {
+        const uint32_t vpos = read_pos + 13u;
+        if (vpos + 5u <= tb.len && starts_with(tb.data + vpos, 5u, "0ULL;", 5u)) {
+          tb.data[write_pos++] = ' '; tb.data[write_pos++] = '='; tb.data[write_pos++] = ' ';
+          tb.data[write_pos++] = '0'; tb.data[write_pos++] = ';';
+          read_pos = vpos + 5u;
+          continue;
+        }
+        // Check hex literal 0x... (1..8 hex digits) followed by ';'
+        if (vpos + 3u <= tb.len && tb.data[vpos] == '0' && (tb.data[vpos + 1u] == 'x' || tb.data[vpos + 1u] == 'X')) {
+          uint32_t h = vpos + 2u;
+          while (h < tb.len && ((tb.data[h] >= '0' && tb.data[h] <= '9') ||
+                                (tb.data[h] >= 'a' && tb.data[h] <= 'f') ||
+                                (tb.data[h] >= 'A' && tb.data[h] <= 'F'))) {
+            ++h;
+          }
+          if (h > vpos + 2u && h - (vpos + 2u) <= 8u && h < tb.len && tb.data[h] == ';') {
+            tb.data[write_pos++] = ' '; tb.data[write_pos++] = '='; tb.data[write_pos++] = ' ';
+            for (uint32_t c = vpos; c <= h; ++c) tb.data[write_pos++] = tb.data[c];
+            read_pos = h + 1u;
+            continue;
+          }
+        }
+        // Check decimal literal <= 9 digits followed by ';'
+        if (tb.data[vpos] >= '0' && tb.data[vpos] <= '9') {
+          uint32_t d = vpos;
+          while (d < tb.len && tb.data[d] >= '0' && tb.data[d] <= '9') ++d;
+          if (d - vpos <= 9u && d < tb.len && tb.data[d] == ';') {
+            tb.data[write_pos++] = ' '; tb.data[write_pos++] = '='; tb.data[write_pos++] = ' ';
+            for (uint32_t c = vpos; c <= d; ++c) tb.data[write_pos++] = tb.data[c];
+            read_pos = d + 1u;
+            continue;
+          }
+        }
+      }
+      tb.data[write_pos++] = tb.data[read_pos++];
+    }
+    tb.len = write_pos;
+    tb.data[tb.len] = '\0';
+  }
   // Strip redundant `(uint64)` / `(uint64_t)` on `xN` (0..30), `aN` (1..8), and `sp` (all declared `uint64`).
   {
     uint32_t read_pos = body_start_off;
@@ -12595,6 +12643,146 @@ static uint32_t count_ident_occurrences(const char* buf, uint32_t start, uint32_
   return count;
 }
 
+static void dead_local_reg_store_elim(TextBuf& tb, uint32_t body_start_off, uint32_t body_start_line,
+                                      hex::Arena& work_arena) {
+  if (tb.overflow || body_start_off >= tb.len) return;
+  const uint32_t max_lines = 4096u;
+  uint32_t* line_off = work_arena.alloc<uint32_t>(max_lines);
+  uint32_t* line_len = work_arena.alloc<uint32_t>(max_lines);
+  uint8_t* dead_flag = work_arena.alloc<uint8_t>(max_lines);
+  if (!line_off || !line_len || !dead_flag) return;
+
+  uint32_t nlines = 0u;
+  uint32_t p = body_start_off;
+  while (p < tb.len && nlines < max_lines) {
+    const uint32_t s = p;
+    while (p < tb.len && tb.data[p] != '\n') ++p;
+    if (p < tb.len && tb.data[p] == '\n') ++p;
+    line_off[nlines] = s;
+    line_len[nlines] = p - s;
+    dead_flag[nlines] = 0u;
+    ++nlines;
+  }
+  if (nlines < 2u || p < tb.len) return;
+
+  auto parse_reg_assign = [](const char* ln, uint32_t ll, uint32_t* out_ind,
+                             uint32_t* out_reg, uint32_t* out_name_len,
+                             uint32_t* out_rhs_off, uint32_t* out_rhs_len) -> bool {
+    if (ll < 8u || ln[ll - 1u] != '\n' || ln[ll - 2u] != ';') return false;
+    uint32_t ind = 0u;
+    while (ind < ll && ln[ind] == ' ') ++ind;
+    if (ind + 6u >= ll || ln[ind] != 'x' || ln[ind + 1u] < '0' || ln[ind + 1u] > '9') return false;
+    uint32_t reg = static_cast<uint32_t>(ln[ind + 1u] - '0');
+    uint32_t ne = ind + 2u;
+    if (ne < ll && ln[ne] >= '0' && ln[ne] <= '9') {
+      reg = reg * 10u + static_cast<uint32_t>(ln[ne] - '0');
+      ++ne;
+    }
+    if (reg >= 31u || ne + 3u >= ll) return false;
+    if (ln[ne] != ' ' || ln[ne + 1u] != '=' || ln[ne + 2u] != ' ') return false;
+    *out_ind = ind;
+    *out_reg = reg;
+    *out_name_len = ne - ind;
+    *out_rhs_off = ne + 3u;
+    *out_rhs_len = (ll - 2u) - (ne + 3u);
+    return *out_rhs_len > 0u;
+  };
+
+  auto is_pure_rhs = [](const char* rhs, uint32_t rlen) -> bool {
+    for (uint32_t k = 0u; k < rlen; ++k) {
+      const char c = rhs[k];
+      if (c == '=' || c == ',' || c == '?' || c == ':' || c == '*' || c == '[' || c == '"') return false;
+      if (c == '(' && k > 0u && is_ident_char_simple(rhs[k - 1u])) return false;
+    }
+    return true;
+  };
+
+  bool any_dead = false;
+  for (uint32_t li = 0u; li + 1u < nlines; ++li) {
+    const char* ln = tb.data + line_off[li];
+    const uint32_t ll = line_len[li];
+    uint32_t ind = 0u, reg = 0u, nlen = 0u, roff = 0u, rlen = 0u;
+    if (!parse_reg_assign(ln, ll, &ind, &reg, &nlen, &roff, &rlen)) continue;
+    if (!is_pure_rhs(ln + roff, rlen)) continue;
+    const char* rname = ln + ind;
+
+    // Scan forward in same straight-line block until x_reg is overwritten or return or block boundary.
+    bool is_dead = false;
+    for (uint32_t lj = li + 1u; lj < nlines; ++lj) {
+      const char* nxt = tb.data + line_off[lj];
+      const uint32_t nl = line_len[lj];
+      uint32_t nind = 0u;
+      while (nind < nl && nxt[nind] == ' ') ++nind;
+      if (nind != ind || nl <= nind + 1u) break;
+      const char* t = nxt + nind;
+      const uint32_t tl = nl - nind;
+      if (t[0] == '{' || t[0] == '}' ||
+          starts_with(t, tl, "loc_", 4u) || starts_with(t, tl, "if ", 3u) ||
+          starts_with(t, tl, "else", 4u) || starts_with(t, tl, "while", 5u) ||
+          starts_with(t, tl, "do", 2u) || starts_with(t, tl, "for", 3u) ||
+          starts_with(t, tl, "switch", 6u) || starts_with(t, tl, "case ", 5u) ||
+          starts_with(t, tl, "default:", 8u) || starts_with(t, tl, "goto ", 5u)) {
+        break;
+      }
+      if (starts_with(t, tl, "return", 6u)) {
+        if (count_ident_occurrences(t, 0u, tl, rname, nlen) == 0u) {
+          is_dead = true;
+        }
+        break;
+      }
+      uint32_t ind2 = 0u, reg2 = 0u, nlen2 = 0u, roff2 = 0u, rlen2 = 0u;
+      if (parse_reg_assign(nxt, nl, &ind2, &reg2, &nlen2, &roff2, &rlen2) && reg2 == reg) {
+        if (count_ident_occurrences(nxt, roff2, roff2 + rlen2, rname, nlen) == 0u) {
+          is_dead = true;
+        }
+        break;
+      }
+      if (count_ident_occurrences(nxt, 0u, nl, rname, nlen) != 0u) {
+        break;
+      }
+    }
+    if (is_dead) {
+      dead_flag[li] = 1u;
+      any_dead = true;
+    }
+  }
+
+  if (!any_dead) return;
+  char* out_buf = work_arena.alloc<char>(tb.cap);
+  uint32_t* removed_line_nos = work_arena.alloc<uint32_t>(nlines);
+  if (!out_buf || !removed_line_nos) return;
+  uint32_t out_len = 0u;
+  uint32_t removed_lines = 0u;
+  for (uint32_t li = 0u; li < nlines; ++li) {
+    if (dead_flag[li]) {
+      removed_line_nos[removed_lines++] = body_start_line + li;
+    } else {
+      const uint32_t ll = line_len[li];
+      if (out_len + ll >= tb.cap - body_start_off) return;
+      hex::mem_copy(out_buf + out_len, tb.data + line_off[li], ll);
+      out_len += ll;
+    }
+  }
+  if (body_start_off + out_len < tb.cap) {
+    hex::mem_copy(tb.data + body_start_off, out_buf, out_len);
+    tb.len = body_start_off + out_len;
+    tb.data[tb.len] = '\0';
+    if (removed_lines > 0u) {
+      for (uint32_t k = 0u; k < tb.lm_count; ++k) {
+        const uint32_t ln_no = tb.lm[k].line_no;
+        uint32_t lo = 0u, hi = removed_lines;
+        while (lo < hi) {
+          const uint32_t mid = (lo + hi) >> 1u;
+          if (removed_line_nos[mid] < ln_no) lo = mid + 1u;
+          else hi = mid;
+        }
+        tb.lm[k].line_no = ln_no - lo;
+      }
+      if (tb.line_no > removed_lines) tb.line_no -= removed_lines;
+    }
+  }
+}
+
 static void fold_single_use_scratch_temps(TextBuf& tb, uint32_t body_start_off, uint32_t body_start_line,
                                           hex::Arena& work_arena) {
   if (tb.overflow || body_start_off >= tb.len) return;
@@ -12618,7 +12806,7 @@ static void fold_single_use_scratch_temps(TextBuf& tb, uint32_t body_start_off, 
   char* out_buf = work_arena.alloc<char>(tb.cap);
   uint32_t* removed_line_nos = work_arena.alloc<uint32_t>(nlines);
   if (!out_buf || !removed_line_nos) return;
-  uint32_t total_reg_uses[10] = {};
+  uint32_t total_reg_uses[31] = {};
   for (uint32_t q = body_start_off; q < tb.len; ++q) {
     if (tb.data[q] != 'x') continue;
     if (q > body_start_off && is_ident_char_simple(tb.data[q - 1u])) continue;
@@ -12630,7 +12818,7 @@ static void fold_single_use_scratch_temps(TextBuf& tb, uint32_t body_start_off, 
       ++rend;
     }
     if (rend == tb.len || !is_ident_char_simple(tb.data[rend])) {
-      if (rnum >= 8u && rnum <= 17u) ++total_reg_uses[rnum - 8u];
+      if (rnum < 31u) ++total_reg_uses[rnum];
       q = rend - 1u;
     }
   }
@@ -12654,11 +12842,11 @@ static void fold_single_use_scratch_temps(TextBuf& tb, uint32_t body_start_off, 
           ++name_end;
         }
         const uint32_t name_len = name_end - ind;
-        if (reg >= 8u && reg <= 17u && name_end + 3u < ll &&
+        if (reg < 31u && name_end + 3u < ll &&
             ln[name_end] == ' ' && ln[name_end + 1u] == '=' && ln[name_end + 2u] == ' ') {
           const char* rhs = ln + name_end + 3u;
           const uint32_t rhs_len = (ll - 2u) - (name_end + 3u);
-          bool pure = (rhs_len > 0u && rhs_len <= 72u);
+          bool pure = (rhs_len > 0u && rhs_len <= 96u);
           for (uint32_t k = 0u; pure && k < rhs_len; ++k) {
             const char c = rhs[k];
             if (c == '=' || c == ',' || c == '?' || c == ':' || c == '*' || c == '[' || c == '"') {
@@ -12678,7 +12866,7 @@ static void fold_single_use_scratch_temps(TextBuf& tb, uint32_t body_start_off, 
                 !starts_with(nxt + nind, nlen - nind, "while", 5u) &&
                 !starts_with(nxt + nind, nlen - nind, "for", 3u)) {
               const uint32_t next_uses = count_ident_occurrences(nxt, 0u, nlen, ln + ind, name_len);
-              const uint32_t total_uses = total_reg_uses[reg - 8u];
+              const uint32_t total_uses = total_reg_uses[reg];
               if (next_uses == 1u && total_uses == 2u) {
                 uint32_t occ_pos = 0u;
                 for (uint32_t q = 0u; q + name_len <= nlen; ++q) {
@@ -14837,6 +15025,7 @@ HexStatus try_emit_arm64_general(
   structurize_c_body(tb, body_start_off, body_start_line, base_addr, fallback_ret, work_arena, emit_arena);
   simplify_idempotent_casts_in_body(tb, body_start_off);
   fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
+  dead_local_reg_store_elim(tb, body_start_off, body_start_line, work_arena);
 
   // Post-structurize dead-local pruning: omit __hex_nzcv, unused __cc_K, unused xN/dN,
   // and redundant `= 0` / `= 0.0` initializers for scratch registers unconditionally overwritten in entry block.
