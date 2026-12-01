@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include <hex_core/hex_core.hpp>
+#include "hex_region_decomp.hpp"
 
 namespace hex {
 namespace decompiler {
@@ -160,6 +161,162 @@ inline uint32_t format_var_stack_slot(int64_t signed_off, char* out, uint32_t ca
   if (!out || cap == 0u) return 0u;
   const uint64_t mag = detail::abs_i64_u64(signed_off);
   return detail::write_prefix_and_upper_hex(signed_off < 0 ? "var_m" : "var_", mag, out, cap);
+}
+
+// Decode 64-bit `add xd, sp, #imm12{, lsl #12}` (stack slot address-of `&slot`).
+// Strictly rejects `Rd == 31` (SP) and reserved shift encodings (`shift[1] == 1`).
+inline bool decode_add_sp_imm(
+    uint32_t w, uint8_t* out_rd, uint32_t* out_imm) noexcept {
+  if ((w & 0xFF800000u) != 0x91000000u) return false;
+  const uint32_t rn = (w >> 5u) & 31u;
+  const uint32_t rd = w & 31u;
+  if (rn != 31u || rd >= 31u) return false;
+  const uint32_t imm12 = (w >> 10u) & 0xFFFu;
+  const uint32_t sh = (w >> 22u) & 1u;
+  if (out_rd) *out_rd = static_cast<uint8_t>(rd);
+  if (out_imm) *out_imm = sh ? (imm12 << 12u) : imm12;
+  return true;
+}
+
+// Decode 64-bit `add/sub xd, x29, #imm12{, lsl #12}` (frame-pointer slot address-of).
+inline bool decode_fp_imm_addr(
+    uint32_t w, uint8_t* out_rd, int32_t* out_signed_off) noexcept {
+  const uint32_t op = w & 0xFF800000u;
+  if (op != 0x91000000u && op != 0xD1000000u) return false;
+  const uint32_t rn = (w >> 5u) & 31u;
+  const uint32_t rd = w & 31u;
+  if (rn != 29u || rd >= 31u) return false;
+  const uint32_t imm12 = (w >> 10u) & 0xFFFu;
+  const uint32_t sh = (w >> 22u) & 1u;
+  const int32_t mag = static_cast<int32_t>(sh ? (imm12 << 12u) : imm12);
+  if (out_rd) *out_rd = static_cast<uint8_t>(rd);
+  if (out_signed_off) *out_signed_off = (op == 0xD1000000u) ? -mag : mag;
+  return true;
+}
+
+// Emission classification for a stack web produced by `hex_stack_web_split`.
+enum class StackSlotEmitKind : uint8_t {
+  Scalar = 0u,
+  ByrefScalar = 1u,
+  ArrayBuffer = 2u,
+};
+
+inline bool is_scalar_slot_width(uint16_t width_bytes) noexcept {
+  return width_bytes == 1u || width_bytes == 2u || width_bytes == 4u ||
+         width_bytes == 8u || width_bytes == 16u;
+}
+
+inline StackSlotEmitKind classify_stack_web_emit_kind(
+    uint16_t web_flags, uint16_t width_bytes) noexcept {
+  if ((web_flags & HEX_STACK_WEB_FLAG_ARRAY_BUFFER) != 0u ||
+      (web_flags & HEX_STACK_WEB_FLAG_PARTIAL_OVERLAP) != 0u ||
+      (web_flags & HEX_STACK_WEB_FLAG_WIDTH_MISMATCH) != 0u) {
+    return StackSlotEmitKind::ArrayBuffer;
+  }
+  if ((web_flags & HEX_STACK_WEB_FLAG_BYREF_SCALAR) != 0u &&
+      is_scalar_slot_width(width_bytes)) {
+    return StackSlotEmitKind::ByrefScalar;
+  }
+  if ((web_flags & HEX_STACK_WEB_FLAG_ESCAPED) != 0u) {
+    return StackSlotEmitKind::ArrayBuffer;
+  }
+  return is_scalar_slot_width(width_bytes) ? StackSlotEmitKind::Scalar
+                                           : StackSlotEmitKind::ArrayBuffer;
+}
+
+// Format stack variable name with optional web_id suffix for split live ranges
+// (`var_10` when web_id == 0, `var_10_1` when web_id == 1, preventing redefinition).
+inline uint32_t format_var_stack_web(
+    int64_t signed_off, uint32_t web_id, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const uint32_t base_len = format_var_stack_slot(signed_off, out, cap);
+  if (base_len == 0u || web_id == 0u) return base_len;
+  char digits[10];
+  uint32_t dn = 0u;
+  uint32_t v = web_id;
+  do {
+    digits[dn++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u && dn < 10u);
+  if (dn + 2u > cap || base_len > cap - dn - 2u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  uint32_t pos = base_len;
+  out[pos++] = '_';
+  while (dn > 0u) out[pos++] = digits[--dn];
+  out[pos] = '\0';
+  return pos;
+}
+
+// Format address-of expression for a BYREF scalar stack local (`&var_<HEX>`, `&var_m<HEX>`).
+inline uint32_t format_byref_scalar_addr(
+    int64_t signed_off, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const uint64_t mag = detail::abs_i64_u64(signed_off);
+  return detail::write_prefix_and_upper_hex(
+      signed_off < 0 ? "&var_m" : "&var_", mag, out, cap);
+}
+
+// Format C local variable declaration for a promoted scalar or BYREF scalar slot
+// (e.g. `uint32_t var_10 = 0;`, `int32_t var_14 = 0;`, `uint64_t var_18 = 0;`).
+inline uint32_t format_byref_scalar_decl(
+    int64_t signed_off, uint16_t width_bytes, bool is_signed,
+    char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
+  if (!out || cap == 0u || !is_scalar_slot_width(width_bytes)) {
+    if (out && cap > 0u) out[0] = '\0';
+    return 0u;
+  }
+  const char* ctype = nullptr;
+  switch (width_bytes) {
+    case 1u:  ctype = is_signed ? "int8_t " : "uint8_t "; break;
+    case 2u:  ctype = is_signed ? "int16_t " : "uint16_t "; break;
+    case 4u:  ctype = is_signed ? "int32_t " : "uint32_t "; break;
+    case 8u:  ctype = is_signed ? "int64_t " : "uint64_t "; break;
+    case 16u: ctype = "uint128 "; break;
+    default:  out[0] = '\0'; return 0u;
+  }
+  char name[48];
+  const uint32_t nlen = format_var_stack_web(signed_off, web_id, name, sizeof(name));
+  if (nlen == 0u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  static constexpr char kInit[] = " = 0;";
+  uint32_t tlen = 0u;
+  while (ctype[tlen] != '\0') ++tlen;
+  const uint32_t total = tlen + nlen + 5u;
+  if (total + 1u > cap) {
+    out[0] = '\0';
+    return 0u;
+  }
+  uint32_t pos = 0u;
+  for (uint32_t i = 0u; i < tlen; ++i) out[pos++] = ctype[i];
+  for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+  for (uint32_t i = 0u; i < 5u; ++i) out[pos++] = kInit[i];
+  out[pos] = '\0';
+  return pos;
+}
+
+// Format a stack slot access expression using its web classification:
+// - ByrefScalar + ADDR_OF -> `&var_<HEX>`
+// - ByrefScalar + LOAD/STORE -> `var_<HEX>`
+// - Scalar -> `var_<HEX>` (or `var_<HEX>_<web_id>` when split)
+// - ArrayBuffer -> returns 0 (caller falls back to array/stack_buf emission)
+inline uint32_t format_stack_slot_access(
+    int64_t signed_off, uint16_t web_flags, uint16_t access_kind,
+    uint16_t width_bytes, char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const StackSlotEmitKind kind = classify_stack_web_emit_kind(web_flags, width_bytes);
+  if (kind == StackSlotEmitKind::ArrayBuffer) {
+    out[0] = '\0';
+    return 0u;
+  }
+  if (kind == StackSlotEmitKind::ByrefScalar &&
+      access_kind == HEX_STACK_ACCESS_ADDR_OF) {
+    return format_byref_scalar_addr(signed_off, out, cap);
+  }
+  return format_var_stack_web(signed_off, web_id, out, cap);
 }
 
 // RAII rollback guard for hex::Arena: restores arena cursor on scope exit unless commit() is called.

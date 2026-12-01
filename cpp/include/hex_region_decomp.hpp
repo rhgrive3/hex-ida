@@ -81,6 +81,8 @@ typedef enum HexStackAccessKind {
 
 static const uint32_t HEX_STACK_ACCESS_FLAG_NONE = 0u;
 static const uint32_t HEX_STACK_ACCESS_FLAG_ESCAPED = 1u << 0;
+static const uint32_t HEX_STACK_ACCESS_FLAG_INDEXED = 1u << 1;
+static const uint32_t HEX_STACK_ACCESS_FLAG_RANGE_BUFFER = 1u << 2;
 
 static const uint16_t HEX_STACK_WEB_FLAG_NONE = 0u;
 static const uint16_t HEX_STACK_WEB_FLAG_ESCAPED = 1u << 0;
@@ -89,6 +91,8 @@ static const uint16_t HEX_STACK_WEB_FLAG_WIDTH_MISMATCH = 1u << 2;
 static const uint16_t HEX_STACK_WEB_FLAG_MULTI_DEF = 1u << 3;
 static const uint16_t HEX_STACK_WEB_FLAG_CROSS_BLOCK = 1u << 4;
 static const uint16_t HEX_STACK_WEB_FLAG_PARTIAL_OVERLAP = 1u << 5;
+static const uint16_t HEX_STACK_WEB_FLAG_BYREF_SCALAR = 1u << 6;
+static const uint16_t HEX_STACK_WEB_FLAG_ARRAY_BUFFER = 1u << 7;
 
 typedef struct HEX_ALIGN8 HexStackAccessIn {
   uint32_t inst_idx;      // +0x00: Linear/RPO instruction index
