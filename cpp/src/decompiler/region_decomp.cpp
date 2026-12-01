@@ -1,4 +1,5 @@
 #include "hex_region_decomp.hpp"
+#include "decompiler/passes/arm64_frame_helpers.hpp"
 
 namespace {
 
@@ -382,6 +383,157 @@ int32_t hex_region_extract(
   }
 
   return HEX_OK;
+}
+
+
+HEX_WASM_EXPORT("hex_region_promote_stack_webs")
+int32_t hex_region_promote_stack_webs(
+    const uint32_t* region_block_ids,
+    uint32_t region_block_count,
+    const HexStackAccessIn* accesses,
+    uint32_t access_count,
+    HexStackWebEntry* out_webs,
+    uint32_t out_webs_cap,
+    uint32_t* out_web_count,
+    uint32_t* out_access_web_map,
+    char* out_decls_buf,
+    uint32_t out_decls_cap,
+    uint32_t* out_decls_len,
+    uint32_t* out_byref_scalar_count,
+    uint32_t* out_array_buffer_count) {
+  if (out_web_count == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  *out_web_count = 0u;
+  if (out_decls_len != nullptr) *out_decls_len = 0u;
+  if (out_decls_buf != nullptr && out_decls_cap > 0u) out_decls_buf[0] = '\0';
+  if (out_byref_scalar_count != nullptr) *out_byref_scalar_count = 0u;
+  if (out_array_buffer_count != nullptr) *out_array_buffer_count = 0u;
+
+  if (access_count == 0u) {
+    return HEX_OK;
+  }
+  if (accesses == nullptr || out_webs == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  if (region_block_count > 0u && region_block_ids == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  constexpr uint32_t kMaxRegionAccesses = 2048u;
+  if (access_count > kMaxRegionAccesses) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  static HexStackAccessIn s_filtered_accesses[kMaxRegionAccesses];
+  static uint32_t s_orig_idx[kMaxRegionAccesses];
+  static uint32_t s_filtered_map[kMaxRegionAccesses];
+
+  uint32_t filtered_count = 0u;
+  for (uint32_t i = 0u; i < access_count; ++i) {
+    if (out_access_web_map != nullptr) {
+      out_access_web_map[i] = HEX_REGION_NO_NODE;
+    }
+    bool in_region = (region_block_count == 0u);
+    if (!in_region) {
+      const uint32_t blk = accesses[i].block_id;
+      for (uint32_t b = 0u; b < region_block_count; ++b) {
+        if (region_block_ids[b] == blk) {
+          in_region = true;
+          break;
+        }
+      }
+    }
+    if (in_region) {
+      s_filtered_accesses[filtered_count] = accesses[i];
+      s_orig_idx[filtered_count] = i;
+      filtered_count++;
+    }
+  }
+
+  if (filtered_count == 0u) {
+    return HEX_OK;
+  }
+
+  uint32_t web_count = 0u;
+  const int32_t rc = hex_stack_web_split(
+      s_filtered_accesses,
+      filtered_count,
+      out_webs,
+      out_webs_cap,
+      &web_count,
+      out_access_web_map != nullptr ? s_filtered_map : nullptr);
+  if (rc != HEX_OK) {
+    return rc;
+  }
+
+  if (out_access_web_map != nullptr) {
+    for (uint32_t f = 0u; f < filtered_count; ++f) {
+      out_access_web_map[s_orig_idx[f]] = s_filtered_map[f];
+    }
+  }
+
+  using hex::decompiler::passes::frame_util::StackSlotEmitKind;
+  using hex::decompiler::passes::frame_util::classify_stack_web_emit_kind;
+  using hex::decompiler::passes::frame_util::format_byref_scalar_decl;
+
+  uint32_t byref_count = 0u;
+  uint32_t array_count = 0u;
+  uint32_t decl_pos = 0u;
+  for (uint32_t w = 0u; w < web_count; ++w) {
+    const HexStackWebEntry& entry = out_webs[w];
+    const StackSlotEmitKind kind =
+        classify_stack_web_emit_kind(entry.flags, entry.width_bytes);
+    if (kind == StackSlotEmitKind::ByrefScalar) {
+      byref_count++;
+    } else if (kind == StackSlotEmitKind::ArrayBuffer) {
+      array_count++;
+      continue;
+    }
+
+    // Emit individual scalar local declaration for Scalar and ByrefScalar webs
+    // (avoiding `stack_buf[]` array emission for non-overlapping BYREF scalars).
+    if (out_decls_buf != nullptr && out_decls_cap > 0u) {
+      char line[64];
+      const uint32_t line_len = format_byref_scalar_decl(
+          static_cast<int64_t>(entry.stack_offset),
+          entry.width_bytes,
+          false,
+          line,
+          sizeof(line));
+      if (line_len > 0u && decl_pos + line_len + 2u <= out_decls_cap) {
+        for (uint32_t c = 0u; c < line_len; ++c) {
+          out_decls_buf[decl_pos++] = line[c];
+        }
+        out_decls_buf[decl_pos++] = '\n';
+        out_decls_buf[decl_pos] = '\0';
+      }
+    }
+  }
+
+  *out_web_count = web_count;
+  if (out_decls_len != nullptr) *out_decls_len = decl_pos;
+  if (out_byref_scalar_count != nullptr) *out_byref_scalar_count = byref_count;
+  if (out_array_buffer_count != nullptr) *out_array_buffer_count = array_count;
+  return HEX_OK;
+}
+
+HEX_WASM_EXPORT("hex_region_format_stack_access")
+uint32_t hex_region_format_stack_access(
+    const HexStackWebEntry* web,
+    uint16_t access_kind,
+    char* out_buf,
+    uint32_t out_buf_cap) {
+  if (web == nullptr || out_buf == nullptr || out_buf_cap == 0u) {
+    return 0u;
+  }
+  return hex::decompiler::passes::frame_util::format_stack_slot_access(
+      static_cast<int64_t>(web->stack_offset),
+      web->flags,
+      access_kind,
+      web->width_bytes,
+      out_buf,
+      out_buf_cap);
 }
 
 }  // extern "C"
