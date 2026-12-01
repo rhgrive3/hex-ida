@@ -21,6 +21,28 @@ uint32_t hex_swift_resolve_vtable_labels_batch(
     uint32_t method_count,
     uint8_t* out_ptr,
     uint32_t max_out);
+
+struct HexSwiftAccessorReq {
+  uint64_t accessor_va;
+  uint32_t code_off;
+  uint32_t code_len;
+  uint64_t descriptor_va;
+};
+
+struct HexSwiftAccessorRes {
+  uint64_t static_metadata_va;
+  uint64_t generic_instantiator_va;
+  uint32_t kind_flags;
+  uint32_t reserved;
+};
+
+uint32_t hex_swift_inspect_metadata_accessor_batch(
+    const uint8_t* code_buf,
+    uint32_t code_buf_len,
+    const HexSwiftAccessorReq* reqs,
+    uint32_t req_count,
+    HexSwiftAccessorRes* out_res,
+    uint32_t out_cap_count);
 }
 
 namespace {
@@ -232,6 +254,69 @@ void test_extra_branch_overflow_clamps_and_inline_ops() {
   check_rejected(seq_nonterm, 3u, 1u);
 }
 
+
+uint32_t enc_adrp(uint32_t rd, uint64_t pc, uint64_t target_page) {
+  int64_t diff = static_cast<int64_t>(target_page) - static_cast<int64_t>(pc & ~0xFFFULL);
+  int64_t imm = diff >> 12;
+  uint32_t immlo = static_cast<uint32_t>(imm) & 3u;
+  uint32_t immhi = (static_cast<uint32_t>(imm >> 2)) & 0x7FFFFu;
+  return 0x90000000u | (immlo << 29) | (immhi << 5) | (rd & 31u);
+}
+
+uint32_t enc_add_imm(uint32_t rd, uint32_t rn, uint32_t imm12) {
+  return 0x91000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+void test_inspect_metadata_accessor_batch() {
+  uint8_t dummy[8] = {};
+  HexSwiftAccessorReq bad_req = {};
+  HexSwiftAccessorRes bad_res = {};
+  assert(hex_swift_inspect_metadata_accessor_batch(nullptr, 8u, &bad_req, 1u, &bad_res, 1u) == 0xFFFFFFFFu);
+  assert(hex_swift_inspect_metadata_accessor_batch(dummy, 8u, nullptr, 1u, &bad_res, 1u) == 0xFFFFFFFFu);
+  assert(hex_swift_inspect_metadata_accessor_batch(dummy, 8u, &bad_req, 1u, nullptr, 1u) == 0xFFFFFFFFu);
+  assert(hex_swift_inspect_metadata_accessor_batch(dummy, 8u, &bad_req, 1u, &bad_res, 0u) == 0xFFFFFFFFu);
+
+  uint8_t code[128] = {};
+  // Case 0 @ 0x100008b08: Struct Ma (adrp x0, 0x10000c000; add x0, x0, #0x468; mov x1, #0; ret)
+  write_u32(code, 0, enc_adrp(0u, 0x100008b08ULL, 0x10000c000ULL));
+  write_u32(code, 4, enc_add_imm(0u, 0u, 0x468u));
+  write_u32(code, 8, 0xD2800001u);
+  write_u32(code, 12, 0xD65F03C0u);
+
+  // Case 1 @ 0x1000067a8: Class Ma (stp; mov; adrp x0, 0x100010000; add x0, x0, #0x568; bl +0x200; mov x1, #0; ldp; ret)
+  write_u32(code, 32, 0xA9BF7BFDu);
+  write_u32(code, 36, 0x910003FDu);
+  write_u32(code, 40, enc_adrp(0u, 0x1000067b0ULL, 0x100010000ULL));
+  write_u32(code, 44, enc_add_imm(0u, 0u, 0x568u));
+  write_u32(code, 48, enc_b(0x200, true));
+  write_u32(code, 52, 0xD2800001u);
+  write_u32(code, 56, 0xA8C17BFDu);
+  write_u32(code, 60, 0xD65F03C0u);
+
+  // Case 2 @ 0x100008c30: Generic Ma (adrp x4, 0x10000a000; add x4, x4, #0x22c; b +0x4c -> 0x100008c84)
+  write_u32(code, 64, enc_adrp(4u, 0x100008c30ULL, 0x10000a000ULL));
+  write_u32(code, 68, enc_add_imm(4u, 4u, 0x22cu));
+  write_u32(code, 72, enc_b(0x4c, false));
+
+  // Case 3 @ 0x100009000: Generic Ma with mismatched descriptor_va -> must NOT report generic_instantiator_found
+  write_u32(code, 96, enc_adrp(4u, 0x100009000ULL, 0x10000a000ULL));
+  write_u32(code, 100, enc_add_imm(4u, 4u, 0x22cu));
+  write_u32(code, 104, enc_b(0x4c, false));
+
+  HexSwiftAccessorReq reqs[4] = {
+      {0x100008b08ULL, 0u, 16u, 0x10000a0c8ULL},
+      {0x1000067a8ULL, 32u, 32u, 0x10000a11cULL},
+      {0x100008c30ULL, 64u, 12u, 0x10000a22cULL},
+      {0x100009000ULL, 96u, 12u, 0x100009999ULL},
+  };
+  HexSwiftAccessorRes res[4] = {};
+  uint32_t done = hex_swift_inspect_metadata_accessor_batch(code, sizeof(code), reqs, 4u, res, 4u);
+  assert(done == 4u);
+  assert(res[0].kind_flags == 1u && res[0].static_metadata_va == 0x10000c468ULL);
+  assert(res[1].kind_flags == 5u && res[1].static_metadata_va == 0x100010568ULL);
+  assert(res[2].kind_flags == 2u && res[2].generic_instantiator_va == 0x100008c84ULL);
+  assert(res[3].kind_flags == 0u && res[3].generic_instantiator_va == 0ULL);
+}
 }  // namespace
 
 int main() {
@@ -239,6 +324,7 @@ int main() {
   test_three_modes_and_inline_rejections();
   test_vtable_labels_fail_closed_field_idx();
   test_extra_branch_overflow_clamps_and_inline_ops();
+  test_inspect_metadata_accessor_batch();
   std::printf("test_objc_swift_metadata_native: ALL PASS\n");
   return 0;
 }

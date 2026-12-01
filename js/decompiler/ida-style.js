@@ -6604,6 +6604,24 @@ function cleanupReexecutableCasts(lines) {
 }
 
 
+function ensureStringHeaderForMemset(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) return lines;
+  const usesObj = lines.some((x) => x !== null && typeof x === 'object');
+  const texts = lines.map((x) => (typeof x === 'string' ? x : String(x?.text ?? '')));
+  if (!texts.some((t) => /\bmemset\s*\(/.test(t))) return lines;
+  if (texts.some((t) => /#\s*include\s*<string\.h>|\bmemset\s*\([^)]*\)\s*;/.test(t) && /^\s*(?:#|extern\b|void\b)/.test(t))) {
+    return lines;
+  }
+  let insertAt = 0;
+  for (let i = 0; i < texts.length; i++) {
+    if (/^\s*#\s*include\b/.test(texts[i])) insertAt = i + 1;
+  }
+  const incLine = usesObj ? { kind: 'decl', indent: 0, text: '#include <string.h>', row: null, addr: null, note: null } : '#include <string.h>';
+  const out = lines.slice();
+  out.splice(insertAt, 0, incLine);
+  return out;
+}
+
 export function liftReexecutableLines(lines, options = {}) {
   const res = idaStyleLines(lines, {
     ...options,
@@ -6613,7 +6631,8 @@ export function liftReexecutableLines(lines, options = {}) {
     hideHelpers: false,
   });
   if (!res || !Array.isArray(res.lines)) return res;
-  return { ...res, lines: cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines)))) };
+  const finalLines = cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines))));
+  return { ...res, lines: ensureStringHeaderForMemset(finalLines) };
 }
 
 export function liftReexecutableText(pseudoC, options = {}) {

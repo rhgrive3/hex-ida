@@ -3135,6 +3135,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       isRelocatableObject: sliceInfo?.filetype === 1,
     });
     const toolbar = h('div', 'ui-code-toolbar');
+    const foldBar = h('button', 'ui-prelude-fold-bar');
+    foldBar.type = 'button';
+    foldBar.hidden = true;
+    foldBar.setAttribute('role', 'button');
+    foldBar.tabIndex = 0;
+    foldBar.setAttribute('aria-expanded', 'false');
     const code = h('pre', 'ui-pseudocode mono');
     code.tabIndex = 0;
 
@@ -3209,6 +3215,43 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     let initialFirstGoalHighlight = null;
     let initialGoalSummary = null;
     let activePreludeCount = 0;
+    let fallbackPreludeShown = false;
+    let fallbackToolbarToggle = null;
+    const syncFallbackPreludeUi = (count = activePreludeCount) => {
+      activePreludeCount = count;
+      const hasPrelude = count > 0;
+      const showLabel = text(`▸ 関数前の定義（${count} 行）を表示`, `▸ Show preamble definitions (${count} lines)`);
+      const hideLabel = text(`▾ 関数前の定義（${count} 行）をたたむ`, `▾ Hide preamble definitions (${count} lines)`);
+      const hint = text(
+        'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
+        'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
+      );
+      code.classList.toggle('fold-prelude', hasPrelude);
+      code.classList.toggle('show-prelude', hasPrelude && fallbackPreludeShown);
+      foldBar.hidden = !hasPrelude;
+      foldBar.setAttribute('aria-expanded', String(hasPrelude && fallbackPreludeShown));
+      foldBar.textContent = fallbackPreludeShown ? hideLabel : showLabel;
+      foldBar.title = hint;
+      if (fallbackToolbarToggle) {
+        fallbackToolbarToggle.hidden = !hasPrelude;
+        fallbackToolbarToggle.setAttribute('aria-pressed', String(hasPrelude && fallbackPreludeShown));
+        fallbackToolbarToggle.setAttribute('aria-expanded', String(hasPrelude && fallbackPreludeShown));
+        fallbackToolbarToggle.textContent = fallbackPreludeShown ? hideLabel : showLabel;
+        fallbackToolbarToggle.title = hint;
+      }
+    };
+    const toggleFallbackPrelude = () => {
+      if (activePreludeCount <= 0) return;
+      fallbackPreludeShown = !fallbackPreludeShown;
+      syncFallbackPreludeUi(activePreludeCount);
+    };
+    foldBar.addEventListener('click', toggleFallbackPrelude);
+    foldBar.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault?.();
+        toggleFallbackPrelude();
+      }
+    });
 
     const renderFallbackLines = (isInitial = false) => {
       tokHl?.destroy?.();
@@ -3225,8 +3268,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       ));
       const sigIdx = findSignatureLineIndex(activeLines);
       const prelude = preludeLength(activeLines);
-      activePreludeCount = prelude;
-      code.classList.toggle('fold-prelude', prelude > 0);
+      syncFallbackPreludeUi(prelude);
 
       const highlightLines = goalCtx && activeText ? findGoalHighlightLines(activeText, { ...goalCtx, functionAddr: addr }) : [];
       const highlightSet = new Set(highlightLines);
@@ -3354,7 +3396,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     toolbar.append(
-      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(code.textContent, text('疑似C', 'Pseudocode')) }),
+      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudocode')) }),
       uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; code.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } }),
       cleanToggle,
       notesToggle,
@@ -3362,23 +3404,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       asmBtn,
       hlBadge,
     );
-    if (activePreludeCount > 0) {
-      const preludeCount = activePreludeCount;
-      const toggle = uiButton(text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`), {
-        cls: 'ui-secondary-action',
-        pressed: false,
-        onClick: () => {
-          const shown = !code.classList.contains('show-prelude');
-          code.classList.toggle('show-prelude', shown);
-          toggle.setAttribute('aria-pressed', String(shown));
-          toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`);
-        },
-      });
-      toolbar.append(toggle);
-    }
+    fallbackToolbarToggle = uiButton('', {
+      cls: 'ui-secondary-action',
+      pressed: false,
+      onClick: toggleFallbackPrelude,
+    });
+    syncFallbackPreludeUi(activePreludeCount);
+    if (activePreludeCount > 0) toolbar.append(fallbackToolbarToggle);
     markMission(app, 'read-pseudo');
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines, initialFirstGoalHighlight) : null;
-    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, code);
+    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
@@ -3556,9 +3591,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const functionComment = app.notes?.comment?.(addr) || '';
         let wrap = false;
         let codeRef = null;
+        let provenanceViewRef = null;
         let findBarRef = null;
 
-        const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => { if (codeRef) copyText(codeRef.textContent, text('疑似C', 'Pseudocode')); } });
+        const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => {
+          const copyValue = typeof provenanceViewRef?.getCompilableText === 'function'
+            ? provenanceViewRef.getCompilableText()
+            : codeRef?.textContent;
+          if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudocode'));
+        } });
         const wrapBtn = uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; codeRef?.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } });
         const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
         findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
@@ -3606,6 +3647,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         disposeProvenanceView();
         activeFallbackTokHl?.destroy?.();
         activeFallbackTokHl = null;
+        provenanceViewRef = provenanceView;
         activeProvenanceView = provenanceView;
         markMission(app, 'read-pseudo');
         const code = provenanceView.code;

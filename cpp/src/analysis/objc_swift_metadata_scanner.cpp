@@ -606,4 +606,152 @@ uint32_t hex_swift_resolve_vtable_labels_batch(
   return n;
 }
 
+
+struct HexSwiftAccessorReq {
+  uint64_t accessor_va;
+  uint32_t code_off;
+  uint32_t code_len;
+  uint64_t descriptor_va;
+};
+
+struct HexSwiftAccessorRes {
+  uint64_t static_metadata_va;
+  uint64_t generic_instantiator_va;
+  uint32_t kind_flags;
+  uint32_t reserved;
+};
+
+static_assert(sizeof(HexSwiftAccessorReq) == 24u, "HexSwiftAccessorReq must be 24 bytes");
+static_assert(sizeof(HexSwiftAccessorRes) == 24u, "HexSwiftAccessorRes must be 24 bytes");
+
+HEX_WASM_EXPORT("hex_swift_inspect_metadata_accessor_batch")
+uint32_t hex_swift_inspect_metadata_accessor_batch(
+    const uint8_t* code_buf,
+    uint32_t code_buf_len,
+    const HexSwiftAccessorReq* reqs,
+    uint32_t req_count,
+    HexSwiftAccessorRes* out_res,
+    uint32_t out_cap_count) {
+  if (code_buf == nullptr || reqs == nullptr || out_res == nullptr || out_cap_count == 0u) {
+    return 0xFFFFFFFFu;
+  }
+  if (req_count == 0u) {
+    return 0u;
+  }
+  uint32_t n = req_count < out_cap_count ? req_count : out_cap_count;
+  if (n > kMaxSwiftThunkBatch) {
+    n = kMaxSwiftThunkBatch;
+  }
+
+  for (uint32_t idx = 0u; idx < n; ++idx) {
+    const HexSwiftAccessorReq& req = reqs[idx];
+    HexSwiftAccessorRes& res = out_res[idx];
+    res.static_metadata_va = 0ULL;
+    res.generic_instantiator_va = 0ULL;
+    res.kind_flags = 0u;
+    res.reserved = 0u;
+
+    if (req.code_off > code_buf_len || req.code_len > code_buf_len - req.code_off || req.code_len < 4u) {
+      continue;
+    }
+
+    const uint8_t* bytes = code_buf + req.code_off;
+    uint32_t n_insns = req.code_len >> 2;
+    if (n_insns > 16u) n_insns = 16u;
+
+    uint64_t page[32] = {};
+    bool has_page[32] = {};
+    uint64_t reg_va[32] = {};
+    bool has_reg_va[32] = {};
+    bool saw_bl = false;
+
+    for (uint32_t i = 0u; i < n_insns; ++i) {
+      const uint32_t w = read_u32_le(bytes + (i << 2));
+      const uint64_t off_bytes = static_cast<uint64_t>(i) << 2;
+      if (off_bytes > UINT64_MAX - req.accessor_va) {
+        break;
+      }
+      const uint64_t pc = req.accessor_va + off_bytes;
+
+      // ADRP Xd, #page
+      if ((w & 0x9F000000u) == 0x90000000u) {
+        const uint32_t rd = w & 31u;
+        if (rd != 31u) {
+          const uint32_t immlo = (w >> 29) & 3u;
+          const uint32_t immhi = (w >> 5) & 0x7FFFFu;
+          const uint32_t imm21 = (immhi << 2) | immlo;
+          const uint64_t pc_page = pc & ~0xFFFULL;
+          if ((imm21 & 0x100000u) != 0u) {
+            const uint64_t mag = static_cast<uint64_t>((1u << 21) - imm21) << 12;
+            if (mag <= pc_page) {
+              page[rd] = pc_page - mag;
+              has_page[rd] = true;
+              has_reg_va[rd] = false;
+            }
+          } else {
+            const uint64_t pos = static_cast<uint64_t>(imm21) << 12;
+            if (pos <= UINT64_MAX - pc_page) {
+              page[rd] = pc_page + pos;
+              has_page[rd] = true;
+              has_reg_va[rd] = false;
+            }
+          }
+        }
+        continue;
+      }
+
+      // ADD Xd, Xn, #imm12 (64-bit unsigned immediate)
+      if ((w & 0xFF800000u) == 0x91000000u) {
+        const uint32_t rd = w & 31u;
+        const uint32_t rn = (w >> 5) & 31u;
+        const uint32_t imm12 = (w >> 10) & 0xFFFu;
+        const uint32_t sh = (w >> 22) & 1u;
+        if (rd != 31u && rn != 31u && has_page[rn]) {
+          const uint64_t add_val = static_cast<uint64_t>(imm12) << (sh ? 12u : 0u);
+          if (add_val <= UINT64_MAX - page[rn]) {
+            reg_va[rd] = page[rn] + add_val;
+            has_reg_va[rd] = true;
+          }
+        }
+        continue;
+      }
+
+      // BL <target>
+      if ((w & 0xFC000000u) == 0x94000000u) {
+        saw_bl = true;
+        continue;
+      }
+
+      // B <target> (tail call to generic metadata instantiator)
+      if ((w & 0xFC000000u) == 0x14000000u) {
+        uint64_t target = 0ULL;
+        if (!saw_bl && resolve_arm64_b26(pc, w, false, target)) {
+          const bool desc_match =
+              (has_reg_va[4] && reg_va[4] == req.descriptor_va) ||
+              (has_reg_va[1] && reg_va[1] == req.descriptor_va);
+          if (desc_match && req.descriptor_va != 0ULL && target != req.accessor_va) {
+            res.generic_instantiator_va = target;
+            res.kind_flags |= 2u;
+          }
+        }
+        break;
+      }
+
+      // RET / RETAA / RETAB
+      if (is_arm64_ret_insn(w)) {
+        if (has_reg_va[0] && reg_va[0] != 0ULL) {
+          res.static_metadata_va = reg_va[0];
+          res.kind_flags |= 1u;
+          if (saw_bl) {
+            res.kind_flags |= 4u;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return n;
+}
+
 }  // extern "C"

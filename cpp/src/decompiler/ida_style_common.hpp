@@ -1131,6 +1131,15 @@ void run_post_tidy_polish(
     AVec<StyleRec>& body,
     StrSet& renamed_float_names);
 
+void coalesce_const_mem_stores(
+    StyleCtx& ctx,
+    const SigInfo& sig,
+    AVec<StyleRec>& body);
+
+void strip_redundant_parens_post(
+    StyleCtx& ctx,
+    AVec<StyleRec>& body);
+
 // --- ida_style_ctrl.cpp ---
 void run_post_names_ctrl(
     StyleCtx& ctx,

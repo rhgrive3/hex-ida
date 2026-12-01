@@ -2185,6 +2185,19 @@ function scanArm64EntryArgRegsJs(bytes) {
     // BR / BRAA / BRAB / BRAAZ / BRABZ / BLR / BLRAA* / unconditional B:
     // If reached before any x0..x7 / d0..d7 read, this is a .plt stub, Mach-O __stubs,
     // or tail-call thunk rather than a proven 0-argument function body.
+    if (((w & 0xFC000000) >>> 0) === 0x14000000) {
+      const imm26 = w & 0x03FFFFFF;
+      const imm = (imm26 << 6) >> 6;
+      if (imm > 0 && imm < wordCount - i) {
+        decoded += 1;
+        i = i + imm - 1;
+        continue;
+      }
+      if (readInt === 0 && readFp === 0) return null;
+      isTailThunk = true;
+      decoded += 1;
+      break;
+    }
     if (
       ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
       || ((w & 0xFFFFF81F) >>> 0) === 0xD61F081F
@@ -2192,7 +2205,6 @@ function scanArm64EntryArgRegsJs(bytes) {
       || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
       || ((w & 0xFFFFF81F) >>> 0) === 0xD63F081F
       || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800
-      || ((w & 0xFC000000) >>> 0) === 0x14000000
     ) {
       if (readInt === 0 && readFp === 0) return null;
       isTailThunk = true;
@@ -2380,6 +2392,137 @@ function scanArm64EntryArgRegsJs(bytes) {
     if ((readFp & (1 << r)) !== 0) fpCount = r + 1;
   }
   return { intCount, fpCount, isTailThunk };
+}
+
+function extractThinWrapperBranchTarget(bytes, baseAddr) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
+  let baseBig;
+  try {
+    baseBig = BigInt(baseAddr ?? 0n);
+  } catch {
+    return null;
+  }
+  const limit = Math.min(16, Math.floor(bytes.length / 4));
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < limit; i += 1) {
+    const w = dv.getUint32(i * 4, true) >>> 0;
+    if (w === 0 || w === 0xFFFFFFFF) return null;
+    if (w === 0xD65F03C0 || w === 0xD65F0BFF || w === 0xD65F0FFF) return null;
+    // Disqualify indirect branches/calls and conditional branches
+    if (
+      ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+      || ((w & 0xFFFFF81F) >>> 0) === 0xD61F081F
+      || ((w & 0xFFFFF800) >>> 0) === 0xD71F0800
+      || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
+      || ((w & 0xFFFFF81F) >>> 0) === 0xD63F081F
+      || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800
+      || ((w & 0xFF000010) >>> 0) === 0x54000000
+      || ((w & 0x7E000000) >>> 0) === 0x34000000
+      || ((w & 0x7E000000) >>> 0) === 0x36000000
+    ) {
+      return null;
+    }
+    // Unconditional B #imm26
+    if (((w & 0xFC000000) >>> 0) === 0x14000000) {
+      const imm = ((w & 0x03FFFFFF) << 6) >> 6;
+      if (imm > 0 && imm < limit - i) {
+        i = i + imm - 1;
+        continue;
+      }
+      const target = baseBig + BigInt(i * 4) + BigInt(imm * 4);
+      if (target === baseBig) return null;
+      return { target, kind: 'b' };
+    }
+    // Direct BL #imm26: allow only if no subsequent calls or non-epilogue branches follow
+    if (((w & 0xFC000000) >>> 0) === 0x94000000) {
+      const imm = ((w & 0x03FFFFFF) << 6) >> 6;
+      const target = baseBig + BigInt(i * 4) + BigInt(imm * 4);
+      if (target === baseBig) return null;
+      for (let j = i + 1; j < limit; j += 1) {
+        const nw = dv.getUint32(j * 4, true) >>> 0;
+        if (nw === 0 || nw === 0xFFFFFFFF) break;
+        if (nw === 0xD65F03C0 || nw === 0xD65F0BFF || nw === 0xD65F0FFF) break;
+        if (((nw & 0xFFE0001F) >>> 0) === 0xD4200000) break; // BRK
+        if (
+          ((nw & 0xFC000000) >>> 0) === 0x94000000
+          || ((nw & 0xFC000000) >>> 0) === 0x14000000
+          || ((nw & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+          || ((nw & 0xFFFFF81F) >>> 0) === 0xD61F081F
+          || ((nw & 0xFFFFF800) >>> 0) === 0xD71F0800
+          || ((nw & 0xFFFFFC1F) >>> 0) === 0xD63F0000
+          || ((nw & 0xFFFFF81F) >>> 0) === 0xD63F081F
+          || ((nw & 0xFFFFF800) >>> 0) === 0xD73F0800
+          || ((nw & 0xFF000010) >>> 0) === 0x54000000
+          || ((nw & 0x7E000000) >>> 0) === 0x34000000
+          || ((nw & 0x7E000000) >>> 0) === 0x36000000
+        ) {
+          return null;
+        }
+      }
+      return { target, kind: 'bl' };
+    }
+  }
+  return null;
+}
+
+function resolveThinWrapperArgSpec(startAddr, initialBytes, { symbolFor, readBytes, fileBytes, sections, argRegCache }) {
+  const visited = new Set([startAddr]);
+  let curAddr = startAddr;
+  let curBytes = initialBytes;
+  let resolvedTargetSym = null;
+  for (let hop = 0; hop < 2; hop += 1) {
+    if (!(curBytes instanceof Uint8Array) || curBytes.length < 4) break;
+    const next = extractThinWrapperBranchTarget(curBytes, curAddr);
+    if (!next || visited.has(next.target)) break;
+    visited.add(next.target);
+    let nextSym = null;
+    if (typeof symbolFor === 'function') {
+      try { nextSym = symbolFor(next.target) || null; } catch {}
+    }
+    if (nextSym && !resolvedTargetSym) resolvedTargetSym = nextSym;
+    if (nextSym) {
+      const abi = lookupCallAbiWasm(nextSym);
+      if (
+        abi
+        && !abi.isVariadic
+        && !abi.isObjcMsgSendStub
+        && abi.fixedFpArgs === 0
+        && (abi.fixedIntArgs > 0 || abi.isVoidReturn || abi.isInLibcSpecs || abi.isStdDeclared)
+      ) {
+        return {
+          intCount: abi.fixedIntArgs,
+          fpCount: 0,
+          proven: true,
+          isTailThunk: false,
+          retVoid: abi.isVoidReturn,
+          resolvedTargetSym: nextSym,
+        };
+      }
+    }
+    const nextKey = next.target.toString(16);
+    let nextScanned = argRegCache && argRegCache.has(nextKey) ? argRegCache.get(nextKey) : undefined;
+    let nextBytes = null;
+    if (nextScanned === undefined) {
+      nextBytes = readBinaryBytesAt(next.target, 256, { readBytes, fileBytes, sections });
+      nextScanned = scanArm64EntryArgRegs(nextBytes);
+      setBoundedCacheEntry(argRegCache, nextKey, nextScanned, MAX_CACHED_ARGREGS_PER_BINARY);
+    }
+    if (nextScanned && !nextScanned.isTailThunk) {
+      return {
+        intCount: nextScanned.intCount,
+        fpCount: nextScanned.fpCount,
+        proven: true,
+        isTailThunk: false,
+        resolvedTargetSym,
+      };
+    }
+    if (!nextBytes) {
+      nextBytes = readBinaryBytesAt(next.target, 256, { readBytes, fileBytes, sections });
+    }
+    curAddr = next.target;
+    curBytes = nextBytes;
+  }
+  return resolvedTargetSym ? { resolvedTargetSym } : null;
 }
 
 function extractIndirectBranchTableVas(words, baseAddr) {
@@ -3831,6 +3974,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
 
         // Priority 2: Self call, knownCallSignature whitelist, 0-colon objc_msgSend$<sel>, or callee entry scan
         let argSpec = null;
+        let resolvedWrapperSym = null;
         if (isSelfCall && outerSigM) {
           const pStr = outerSigM[3].trim();
           const params = (!pStr || pStr === 'void') ? [] : pStr.split(',').map((s) => s.trim());
@@ -3873,18 +4017,42 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             const argRegCache = getCalleeArgRegCache(fileBytes);
             const argCacheKey = callAddr.toString(16);
             let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
+            let calleeBytes = null;
             if (scanned === undefined) {
-              const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
+              calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
               scanned = scanArm64EntryArgRegs(calleeBytes);
               setBoundedCacheEntry(argRegCache, argCacheKey, scanned, MAX_CACHED_ARGREGS_PER_BINARY);
             }
             if (scanned) {
               argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: !scanned.isTailThunk, isTailThunk: !!scanned.isTailThunk };
             }
+            if (!scanned || scanned.isTailThunk) {
+              if (!calleeBytes) {
+                calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
+              }
+              const thin = resolveThinWrapperArgSpec(callAddr, calleeBytes, {
+                symbolFor, readBytes, fileBytes, sections, argRegCache,
+              });
+              if (thin) {
+                if (thin.resolvedTargetSym) resolvedWrapperSym = thin.resolvedTargetSym;
+                if (thin.proven) {
+                  const baseInt = argSpec ? argSpec.intCount : 0;
+                  const baseFp = argSpec ? argSpec.fpCount : 0;
+                  argSpec = {
+                    intCount: Math.max(baseInt, thin.intCount || 0),
+                    fpCount: Math.max(baseFp, thin.fpCount || 0),
+                    proven: true,
+                    isTailThunk: false,
+                    ...(thin.retVoid !== undefined ? { retVoid: thin.retVoid } : {}),
+                  };
+                }
+              }
+            }
           }
         }
 
         const isObjcMsgSendStub = typeof rawSym === 'string' && /^_?objc_msgSend(?:Super2?)?\$/.test(rawSym);
+        const hasProvenTargetSym = Boolean(cName || resolvedWrapperSym);
 
         // Priority 3: Caller-side defined argument registers before call site
         if (!argSpec || argSpec.isTailThunk) {
@@ -3902,11 +4070,11 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             }
           }
           if (foundCaller) {
-            // Resolved external symbol (.plt / shared lib) with concrete caller-set arg regs
-            argSpec = { intCount: bestInt, fpCount: bestFp, proven: Boolean(cName) };
-            if (!cName) hasUnprovenCallArgs = true;
-          } else if (!argSpec && cName) {
-            // Named symbol with no callee bytes and no caller-set regs -> 0-arg call
+            // Resolved external symbol (.plt / shared lib / 1-2 hop wrapper to __stubs) with concrete caller-set arg regs
+            argSpec = { intCount: bestInt, fpCount: bestFp, proven: hasProvenTargetSym };
+            if (!hasProvenTargetSym) hasUnprovenCallArgs = true;
+          } else if (!argSpec && hasProvenTargetSym) {
+            // Named symbol (or thin wrapper to named __stubs symbol) with no callee bytes and no caller-set regs -> 0-arg call
             argSpec = { intCount: 0, fpCount: 0, proven: true };
           }
         }
@@ -7210,6 +7378,7 @@ export {
   hexsigMatchBatch,
   hexsigExtractArm64StructFeaturesBatch,
   hexsigScoreStructBatch,
+  hexsigMatchFnCandidates,
 } from './bridge-hexsig.js';
 
 export {
@@ -7221,4 +7390,5 @@ export {
   ensureSwiftWasmReady,
   swiftUnwrapArm64ThunkBatch,
   swiftResolveVtableLabelsBatch,
+  swiftInspectMetadataAccessorBatch,
 } from './bridge-swift.js';

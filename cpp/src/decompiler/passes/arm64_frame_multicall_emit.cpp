@@ -270,7 +270,7 @@ HexStatus try_emit_arm64_frame_multicall(
     uint32_t* out_len,
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count) {
-  (void)emit_flags;
+  const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
 
   if (!out_text || !out_len || !out_linemap || !out_linemap_count) {
     return HEX_ERR_INVALID_ARG;
@@ -382,7 +382,7 @@ HexStatus try_emit_arm64_frame_multicall(
     return HEX_ERR_OOM;
   }
 
-  // Preamble typedefs & external prototype macro
+  if (js_parity) {
   buf.begin_line(base_addr);
   buf.put_str("/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */");
   buf.begin_line(base_addr);
@@ -547,6 +547,157 @@ HexStatus try_emit_arm64_frame_multicall(
   if (buf.overflow) {
     emit_arena.restore(arena_mark);
     return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  } else {
+  const bool need_u8_ptr = (buf_ptr_off & 3u) != 0u;
+  const uint32_t frame_words_cnt = frame_pre / 4u;
+  buf.begin_line(base_addr);
+  buf.put_str("/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */");
+  buf.begin_line(base_addr);
+  buf.put_str("typedef __UINT32_TYPE__ uint32;");
+  buf.begin_line(base_addr);
+  buf.put_str("typedef __UINT64_TYPE__ uint64;");
+  if (need_u8_ptr) {
+    buf.begin_line(base_addr);
+    buf.put_str("typedef __UINT8_TYPE__ uint8_t;");
+  }
+  buf.begin_line(base_addr);
+  buf.put_str("typedef __UINTPTR_TYPE__ uintptr_t;");
+  buf.begin_line(base_addr);
+  buf.put_str("/* hex: standalone external prototypes (stripped by translation unit packager). */");
+  buf.begin_line(base_addr);
+  buf.put_str("#ifndef __HEX_ANY_ARGS");
+  buf.begin_line(base_addr);
+  buf.put_str("#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L");
+  buf.begin_line(base_addr);
+  buf.put_str("#define __HEX_ANY_ARGS ...");
+  buf.begin_line(base_addr);
+  buf.put_str("#else");
+  buf.begin_line(base_addr);
+  buf.put_str("#define __HEX_ANY_ARGS");
+  buf.begin_line(base_addr);
+  buf.put_str("#endif");
+  buf.begin_line(base_addr);
+  buf.put_str("#endif");
+
+  // Deduplicated external prototypes in order of first appearance
+  const uint64_t raw_targets[4] = {target0, target1, target2, target3};
+  uint64_t unique_targets[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+  uint32_t unique_count = 0u;
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    bool seen = false;
+    for (uint32_t j = 0u; j < unique_count; ++j) {
+      if (unique_targets[j] == raw_targets[i]) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) unique_targets[unique_count++] = raw_targets[i];
+  }
+  for (uint32_t i = 0u; i < unique_count; ++i) {
+    buf.begin_line(base_addr);
+    buf.put_str("uint64 sub_");
+    buf.put_u64_hex_upper(unique_targets[i]);
+    buf.put_str(" (__HEX_ANY_ARGS);");
+  }
+
+  // Function signature & opening brace
+  buf.begin_line(base_addr);
+  buf.put_str("uint32 ");
+  buf.put_sanitized_func_name(func_name, func_name_len, base_addr);
+  buf.put_str("(void)");
+
+  buf.begin_line(base_addr);
+  buf.put_char('{');
+
+  // Typed local buffer (replaces pseudo-stack frame) and scalar slots
+  buf.begin_line(base_addr);
+  buf.put_str("    uint32 frame_words[");
+  buf.put_u64_dec(static_cast<uint64_t>(frame_words_cnt));
+  buf.put_str("] = {0};");
+
+  buf.begin_line(base_addr);
+  buf.put_str("    uint32 var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
+  buf.put_str(", var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
+  buf.put_char(';');
+
+  // Body statements with exact instruction VAs
+  buf.begin_line(base_addr + 4ULL * 4ULL);  // [4] bl target0 + [5] str w0, [sp, #slot_a]
+  buf.put_str("    var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
+  buf.put_str(" = sub_");
+  buf.put_u64_hex_upper(target0);
+  buf.put_char('(');
+  buf.put_imm_val(arg0_0);
+  buf.put_str(", ");
+  buf.put_imm_val(arg0_1);
+  buf.put_str(");");
+
+  buf.begin_line(base_addr + 9ULL * 4ULL);  // [7] bl target1 + [9] add w0, w0, w1 + [10] str w0, [sp, #slot_b]
+  buf.put_str("    var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
+  buf.put_str(" = sub_");
+  buf.put_u64_hex_upper(target1);
+  buf.put_char('(');
+  buf.put_imm_val(arg1_0);
+  buf.put_str(") + var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
+  buf.put_char(';');
+
+  buf.begin_line(base_addr + 11ULL * 4ULL);  // [11] bl target2
+  buf.put_str("    sub_");
+  buf.put_u64_hex_upper(target2);
+  buf.put_str("(var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
+  buf.put_str(", var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
+  buf.put_str(");");
+
+  buf.begin_line(base_addr + 13ULL * 4ULL);  // [13] str w0, [sp, #buf_off0]
+  buf.put_str("    frame_words[");
+  buf.put_u64_dec(static_cast<uint64_t>(buf_off0 / 4u));
+  buf.put_str("] = ");
+  buf.put_imm_val(buf_val0);
+  buf.put_char(';');
+
+  buf.begin_line(base_addr + 15ULL * 4ULL);  // [15] str w0, [sp, #buf_off1]
+  buf.put_str("    frame_words[");
+  buf.put_u64_dec(static_cast<uint64_t>(buf_off1 / 4u));
+  buf.put_str("] = ");
+  buf.put_imm_val(buf_val1);
+  buf.put_char(';');
+
+  buf.begin_line(base_addr + 18ULL * 4ULL);  // [18] bl target3
+  buf.put_str("    sub_");
+  buf.put_u64_hex_upper(target3);
+  if (!need_u8_ptr) {
+    buf.put_str("((uintptr_t)&frame_words[");
+    buf.put_u64_dec(static_cast<uint64_t>(buf_ptr_off / 4u));
+    buf.put_str("], ");
+  } else {
+    buf.put_str("((uintptr_t)((uint8_t *)frame_words + ");
+    buf.put_u64_dec(static_cast<uint64_t>(buf_ptr_off));
+    buf.put_str("), ");
+  }
+  buf.put_imm_val(arg3_1);
+  buf.put_str(");");
+
+  buf.begin_line(base_addr + 21ULL * 4ULL);  // [21] ret
+  buf.put_str("    return var_");
+  buf.put_u64_hex_upper(static_cast<uint64_t>(slot_b));
+  buf.put_char(';');
+
+  buf.begin_line(base_addr + 21ULL * 4ULL);
+  buf.put_char('}');
+
+  if (buf.overflow) {
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
   }
 
   *out_text = buf.data;

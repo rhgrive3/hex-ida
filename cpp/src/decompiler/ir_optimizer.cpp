@@ -587,6 +587,45 @@ HexStatus optimize_ir(
               ++stats.const_folds;
             }
           }
+        } else if (ins.op == HEX_IR_OP_UN && dst != kNone) {
+          const uint32_t a0 = fn.inst_ssa_arg0[i];
+          const uint16_t sub = static_cast<uint16_t>(ins.flags & 0x0fu);
+          if (sub == HEX_IR_UN_ZEXT32 && a0 != kNone && a0 < val_count && def_inst[a0] != kNone) {
+            const uint32_t di = def_inst[a0];
+            const IrInst& def = fn.insts[di];
+            const bool def_is_sext32 = (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_SEXT32);
+            bool def_bin_upper_zero = false;
+            if (def.op == HEX_IR_OP_BIN) {
+              const uint16_t dsub = static_cast<uint16_t>(def.flags & 0x0fu);
+              const bool dw32 = (def.flags & HEX_IR_FLAG_WIDTH32) != 0u;
+              const uint32_t da0 = fn.inst_ssa_arg0[di];
+              const uint32_t da1 = fn.inst_ssa_arg1[di];
+              const bool dlhs_c = (da0 != kNone && da0 < val_count && is_const[da0]);
+              const bool drhs_c = (da1 != kNone && da1 < val_count && is_const[da1]) || (da1 == kNone);
+              const uint64_t dlv = dlhs_c ? const_val[da0] : 0ULL;
+              const uint64_t drv = (da1 != kNone && da1 < val_count && is_const[da1])
+                                       ? const_val[da1]
+                                       : def.imm64_or_sym;
+              if (dsub == HEX_IR_BIN_AND &&
+                  ((drhs_c && drv <= 0xffffffffULL) || (dlhs_c && dlv <= 0xffffffffULL))) {
+                def_bin_upper_zero = true;
+              } else if (!dw32 && dsub == HEX_IR_BIN_LSR && drhs_c &&
+                         (static_cast<uint32_t>(drv) & 63u) >= 32u) {
+                def_bin_upper_zero = true;
+              }
+            }
+            const bool already_zext32 = !def_is_sext32 && (
+                def.op == HEX_IR_OP_CMP ||
+                def_bin_upper_zero ||
+                (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_ZEXT32) ||
+                ((def.op == HEX_IR_OP_BIN || def.op == HEX_IR_OP_UN) &&
+                 (def.flags & HEX_IR_FLAG_WIDTH32) != 0u));
+            if (already_zext32) {
+              rewrite_to_mov(fn, i, a0);
+              ++iter_changes;
+              ++stats.algebraic_simplifications;
+            }
+          }
         } else if (ins.op == HEX_IR_OP_BIN) {
           const uint32_t a0 = fn.inst_ssa_arg0[i];
           const uint32_t a1 = fn.inst_ssa_arg1[i];
@@ -638,6 +677,29 @@ HexStatus optimize_ir(
               else if (rhs_c && rv == ones && a0 != kNone) ident_src = a0;
               else if (lhs_c && lv == ones && a1 != kNone) ident_src = a1;
               else if (same_ops) ident_src = a0;
+              else if (!w32 &&
+                       ((rhs_c && rv == 0xffffffffULL && a0 != kNone) ||
+                        (lhs_c && lv == 0xffffffffULL && a1 != kNone))) {
+                const uint32_t mask_src = (rhs_c && rv == 0xffffffffULL && a0 != kNone) ? a0 : a1;
+                bool src_zext32 = false;
+                if (mask_src < val_count && def_inst[mask_src] != kNone) {
+                  const IrInst& sdef = fn.insts[def_inst[mask_src]];
+                  const bool s_is_sext32 = (sdef.op == HEX_IR_OP_UN && (sdef.flags & 0x0fu) == HEX_IR_UN_SEXT32);
+                  src_zext32 = !s_is_sext32 && (
+                      sdef.op == HEX_IR_OP_CMP ||
+                      (sdef.op == HEX_IR_OP_UN && (sdef.flags & 0x0fu) == HEX_IR_UN_ZEXT32) ||
+                      ((sdef.op == HEX_IR_OP_BIN || sdef.op == HEX_IR_OP_UN) &&
+                       (sdef.flags & HEX_IR_FLAG_WIDTH32) != 0u));
+                }
+                if (src_zext32) {
+                  rewrite_to_mov(fn, i, mask_src);
+                } else {
+                  rewrite_to_zext32(fn, i, mask_src);
+                }
+                ++iter_changes;
+                ++stats.algebraic_simplifications;
+                continue;
+              }
               break;
             case HEX_IR_BIN_OR:
               if ((rhs_c && rv == ones) || (lhs_c && lv == ones)) { to_const = true; c_out = ones; }

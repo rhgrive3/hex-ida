@@ -2,6 +2,7 @@
 import { pagedReader } from './objc-legacy.js';
 import { parseSwiftGenericContext, parseSwiftCaptureSection } from './swift-context.js';
 import { demangleSymbol } from './analysis/types/core/symbol-demangler.js';
+import { swiftInspectMetadataAccessorBatch } from './core/hex-engine-bridge.js';
 
 const MAX_NAME = 512;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -770,6 +771,311 @@ function resolveCanonicalAddress(map,ambiguous,raw){
   if(raw==null)return null;const key=String(raw);if(ambiguous.has(key))return null;
   const found=map.get(key);return found===undefined?null:found;
 }
+
+function isArm64MetadataArch(architecture) {
+  if (!architecture) return true;
+  const a = String(architecture).trim().toLowerCase();
+  return a === 'arm64' || a === 'arm64e' || a === 'aarch64' || a === 'arm64_32';
+}
+
+function inspectArm64MetadataAccessorJs(bytes, accessorVa, descriptorVa) {
+  const out = {
+    staticMetadataFound: false,
+    staticMetadataVa: null,
+    genericInstantiatorFound: false,
+    genericInstantiatorVa: null,
+    hasObjcOptSelf: false,
+    kindFlags: 0,
+  };
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return out;
+  const nInsns = Math.min(16, bytes.length >> 2);
+  const page = new Array(32).fill(0n);
+  const hasPage = new Array(32).fill(false);
+  const regVa = new Array(32).fill(0n);
+  const hasRegVa = new Array(32).fill(false);
+  let sawBl = false;
+
+  for (let i = 0; i < nInsns; i++) {
+    const w = u32(bytes, i << 2);
+    const pc = accessorVa + BigInt(i << 2);
+
+    // ADRP Xd, #page
+    if ((w & 0x9f000000) >>> 0 === 0x90000000) {
+      const rd = w & 31;
+      if (rd !== 31) {
+        const immlo = (w >>> 29) & 3;
+        const immhi = (w >>> 5) & 0x7ffff;
+        let imm21 = (immhi << 2) | immlo;
+        if (imm21 & 0x100000) imm21 -= 0x200000;
+        const pcPage = pc & ~0xfffn;
+        const nextPage = pcPage + (BigInt(imm21) << 12n);
+        if (nextPage >= 0n) {
+          page[rd] = nextPage;
+          hasPage[rd] = true;
+          hasRegVa[rd] = false;
+        }
+      }
+      continue;
+    }
+
+    // ADD Xd, Xn, #imm12
+    if ((w & 0xff800000) >>> 0 === 0x91000000) {
+      const rd = w & 31;
+      const rn = (w >>> 5) & 31;
+      const imm12 = (w >>> 10) & 0xfff;
+      const sh = (w >>> 22) & 1;
+      if (rd !== 31 && rn !== 31 && hasPage[rn]) {
+        regVa[rd] = page[rn] + (BigInt(imm12) << (sh ? 12n : 0n));
+        hasRegVa[rd] = true;
+      }
+      continue;
+    }
+
+    // BL <target>
+    if ((w & 0xfc000000) >>> 0 === 0x94000000) {
+      sawBl = true;
+      continue;
+    }
+
+    // B <target>
+    if ((w & 0xfc000000) >>> 0 === 0x14000000) {
+      let imm26 = w & 0x03ffffff;
+      if (imm26 & 0x02000000) imm26 -= 0x04000000;
+      const target = pc + (BigInt(imm26) << 2n);
+      const descMatch = descriptorVa != null && descriptorVa !== 0n &&
+        ((hasRegVa[4] && regVa[4] === descriptorVa) || (hasRegVa[1] && regVa[1] === descriptorVa));
+      if (!sawBl && descMatch && target > 0n && target !== accessorVa) {
+        out.genericInstantiatorVa = target;
+        out.genericInstantiatorFound = true;
+        out.kindFlags |= 2;
+      }
+      break;
+    }
+
+    // RET / RETAA / RETAB
+    if (w === 0xd65f03c0 || w === 0xd65f0bff || w === 0xd65f0fff || ((w & 0xfffffc1f) >>> 0) === 0xd65f0000) {
+      if (hasRegVa[0] && regVa[0] !== 0n) {
+        out.staticMetadataVa = regVa[0];
+        out.staticMetadataFound = true;
+        out.kindFlags |= 1;
+        if (sawBl) {
+          out.hasObjcOptSelf = true;
+          out.kindFlags |= 4;
+        }
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+async function parseSwiftEntrySection(read, range, options = {}) {
+  if (!range || range.invalid || range.size < 4n) return null;
+  const b = await exact(read, range.addr, 4);
+  if (!b) return null;
+  const disp = i32(b, 0);
+  if (!disp) return null;
+  const target = rel(range.addr, disp);
+  if (target == null || target <= 0n || isOutsideExecRanges(target, options)) return null;
+  if (isArm64MetadataArch(options.architecture) && (target & 3n) !== 0n) return null;
+  return target;
+}
+
+async function parseSwiftAsyncHookSection(read, range, options = {}) {
+  const ptrBytes = swiftPointerBytesFor(options);
+  if (!range || range.invalid || ptrBytes !== 8 || range.size < 0x48n) return null;
+  const readHook = async (off) => {
+    const target = await resolveAbsolutePointer(read, range.addr + off, options);
+    if (target == null || target <= 0n || isOutsideExecRanges(target, options)) return null;
+    if (isArm64MetadataArch(options.architecture) && (target & 3n) !== 0n) return null;
+    return target;
+  };
+  const taskCreateCommon = await readHook(0x30n);
+  const taskFutureWait = await readHook(0x38n);
+  const taskFutureWaitThrowing = await readHook(0x40n);
+  if (!taskCreateCommon && !taskFutureWait && !taskFutureWaitThrowing) return null;
+  return { taskCreateCommon, taskFutureWait, taskFutureWaitThrowing };
+}
+
+async function parseSwiftValueWitnessTable(read, vwtAddr, ptrBytes, options = {}) {
+  if (vwtAddr == null || (ptrBytes !== 4 && ptrBytes !== 8)) return null;
+  const stride = BigInt(ptrBytes);
+  const readWord = async (slotIdx) => {
+    const b = await exact(read, vwtAddr + BigInt(slotIdx) * stride, ptrBytes);
+    if (!b) return null;
+    return ptrBytes === 4 ? BigInt(u32(b, 0)) : u64(b, 0);
+  };
+  const readFn = async (slotIdx) => {
+    const fn = await resolveAbsolutePointer(read, vwtAddr + BigInt(slotIdx) * stride, options);
+    if (fn == null || fn <= 0n || isOutsideExecRanges(fn, options)) return null;
+    if (isArm64MetadataArch(options.architecture) && (fn & 3n) !== 0n) return null;
+    return fn;
+  };
+  const size = await readWord(8);
+  const strideVal = await readWord(9);
+  const flags = await readWord(10);
+  if (size == null || strideVal == null || flags == null) return null;
+  const isNonPOD = (flags & 0x00010000n) !== 0n;
+  const hasEnumWitnesses = (flags & 0x00200000n) !== 0n;
+  const align = Number(flags & 0xffn) + 1;
+  const slots = {
+    initializeBufferWithCopyOfBuffer: await readFn(0),
+    destroy: await readFn(1),
+    initializeWithCopy: await readFn(2),
+    assignWithCopy: await readFn(3),
+    initializeWithTake: await readFn(4),
+    assignWithTake: await readFn(5),
+    getEnumTagSinglePayload: await readFn(6),
+    storeEnumTagSinglePayload: await readFn(7),
+  };
+  if (hasEnumWitnesses) {
+    slots.getEnumTag = await readFn(11);
+    slots.destructiveProjectEnumData = await readFn(12);
+    slots.destructiveInjectEnumTag = await readFn(13);
+  }
+  return {
+    address: vwtAddr,
+    size: Number(size),
+    stride: Number(strideVal),
+    flags,
+    align,
+    isNonPOD,
+    hasEnumWitnesses,
+    slots,
+  };
+}
+
+async function enrichSwiftStaticTypeMetadata(read, types, typesByAddress, ambiguousTypeAddrs, sections, opts = {}) {
+  const ptrBytes = swiftPointerBytesFor(opts);
+  if (ptrBytes == null || !Array.isArray(types) || types.length === 0) return;
+  const stride = BigInt(ptrBytes);
+
+  // 1. Inspect metadata accessors (ARM64) via WASM-first batch helper (with JS fallback if WASM not rebuilt yet)
+  if (isArm64MetadataArch(opts.architecture)) {
+    const candidates = types.filter((t) =>
+      t && t.address != null && t.metadataAccessor != null && !isOutsideExecRanges(t.metadataAccessor, opts)
+    );
+    if (candidates.length > 0) {
+      const uniqueCode = new Map();
+      const reqs = [];
+      const reqOwners = [];
+      let totalBytes = 0;
+      const chunks = [];
+      for (const t of candidates) {
+        const key = String(t.metadataAccessor);
+        let entry = uniqueCode.get(key);
+        if (!entry) {
+          let bytes = null;
+          try { bytes = await read(t.metadataAccessor, 64, true); } catch { bytes = null; }
+          const len = bytes instanceof Uint8Array ? Math.min(bytes.length, 64) : 0;
+          entry = { codeOff: totalBytes, codeLen: len, bytes: len > 0 ? bytes.subarray(0, len) : null };
+          uniqueCode.set(key, entry);
+          if (entry.bytes) chunks.push(entry.bytes);
+          totalBytes += len;
+        }
+        if (entry.codeLen >= 4) {
+          reqs.push({
+            accessorVa: BigInt(t.metadataAccessor),
+            codeOff: entry.codeOff,
+            codeLen: entry.codeLen,
+            descriptorVa: BigInt(t.address),
+          });
+          reqOwners.push({ type: t, bytes: entry.bytes });
+        }
+      }
+
+      if (reqs.length > 0) {
+        const codeBuf = new Uint8Array(Math.max(4, totalBytes));
+        let pos = 0;
+        for (const c of chunks) {
+          codeBuf.set(c, pos);
+          pos += c.length;
+        }
+        let results = null;
+        try {
+          results = await swiftInspectMetadataAccessorBatch(codeBuf, reqs);
+        } catch {
+          results = null;
+        }
+        if (!Array.isArray(results) || results.length !== reqs.length) {
+          results = reqs.map((r, i) => inspectArm64MetadataAccessorJs(reqOwners[i].bytes, r.accessorVa, r.descriptorVa));
+        }
+
+        for (let i = 0; i < reqs.length; i++) {
+          const t = reqOwners[i].type;
+          const res = results[i];
+          if (!res) continue;
+          if (res.genericInstantiatorFound && res.genericInstantiatorVa != null && !isOutsideExecRanges(res.genericInstantiatorVa, opts)) {
+            t.genericInstantiator = res.genericInstantiatorVa;
+          }
+          if (res.staticMetadataFound && res.staticMetadataVa != null) {
+            const metaAddr = BigInt(res.staticMetadataVa);
+            if (t.kind === 'class') {
+              const descOff = ptrBytes === 8 ? 0x40n : 0x28n;
+              const desc = await resolveAbsolutePointer(read, metaAddr + descOff, opts);
+              if (desc === BigInt(t.address)) {
+                t.staticMetadata = metaAddr;
+                if (t.destroy == null && metaAddr >= 2n * stride) {
+                  const d = await resolveAbsolutePointer(read, metaAddr - 2n * stride, opts);
+                  if (d != null && !isOutsideExecRanges(d, opts)) t.destroy = d;
+                }
+                if (t.ivarDestroyer == null) {
+                  const ivOff = ptrBytes === 8 ? 0x48n : 0x2cn;
+                  const iv = await resolveAbsolutePointer(read, metaAddr + ivOff, opts);
+                  if (iv != null && !isOutsideExecRanges(iv, opts)) t.ivarDestroyer = iv;
+                }
+              }
+            } else if (t.kind === 'struct' || t.kind === 'enum') {
+              const kindBytes = await exact(read, metaAddr, ptrBytes);
+              if (kindBytes) {
+                const kindWord = ptrBytes === 4 ? BigInt(u32(kindBytes, 0)) : u64(kindBytes, 0);
+                const expectedKind = t.kind === 'struct' ? 0x200n : 0x201n;
+                if (kindWord === expectedKind) {
+                  const desc = await resolveAbsolutePointer(read, metaAddr + stride, opts);
+                  if (desc === BigInt(t.address)) {
+                    t.staticMetadata = metaAddr;
+                    if (metaAddr >= stride) {
+                      const vwtAddr = await resolveAbsolutePointer(read, metaAddr - stride, opts);
+                      if (vwtAddr != null) {
+                        const vwt = await parseSwiftValueWitnessTable(read, vwtAddr, ptrBytes, opts);
+                        if (vwt) t.valueWitnessTable = vwt;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Fallback via __objc_classlist / objc_classlist for classes whose destroy is still null
+  const classListSec = sectionRange(sections, ['__objc_classlist', 'objc_classlist']);
+  if (classListSec && !classListSec.invalid && classListSec.size >= stride) {
+    const count = Math.min(Number(classListSec.size / stride), 4096);
+    const descOff = ptrBytes === 8 ? 0x40n : 0x28n;
+    const ivOff = ptrBytes === 8 ? 0x48n : 0x2cn;
+    for (let i = 0; i < count; i++) {
+      const clsMeta = await resolveAbsolutePointer(read, classListSec.addr + BigInt(i) * stride, opts);
+      if (clsMeta == null) continue;
+      const desc = await resolveAbsolutePointer(read, clsMeta + descOff, opts);
+      if (desc == null) continue;
+      const owner = resolveCanonicalAddress(typesByAddress, ambiguousTypeAddrs, desc);
+      if (!owner || owner.kind !== 'class') continue;
+      if (owner.destroy == null && clsMeta >= 2n * stride) {
+        const d = await resolveAbsolutePointer(read, clsMeta - 2n * stride, opts);
+        if (d != null && !isOutsideExecRanges(d, opts)) owner.destroy = d;
+      }
+      if (owner.ivarDestroyer == null) {
+        const iv = await resolveAbsolutePointer(read, clsMeta + ivOff, opts);
+        if (iv != null && !isOutsideExecRanges(iv, opts)) owner.ivarDestroyer = iv;
+      }
+    }
+  }
+}
+
 export async function buildSwiftMetadataModel(read,sections,opts={}){
   const signal=opts.signal??null;
   if(signal?.aborted)return null;
@@ -778,7 +1084,7 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
   // use the same architectural width (#8309).
   const pointerBytes=swiftPointerBytesFor(opts);
   const get=typeof opts.reader==='function'?opts.reader:pagedReader(read,opts.pageBytes||65536,opts.maxPages||96,{signal});
-  const budget=normalizeBudget(opts.budget,DEFAULT_BUDGET,100000), typeSec=sectionRange(sections,['__swift5_types']), protoSec=sectionRange(sections,['__swift5_protos']), confSec=sectionRange(sections,['__swift5_proto']);
+  const budget=normalizeBudget(opts.budget,DEFAULT_BUDGET,100000), typeSec=sectionRange(sections,['__swift5_types','swift5_types']), protoSec=sectionRange(sections,['__swift5_protos','swift5_protos']), confSec=sectionRange(sections,['__swift5_proto','swift5_proto']), entrySec=sectionRange(sections,['__swift5_entry','swift5_entry']), asyncHookSec=sectionRange(sections,['__s_async_hook','.s_async_hook']);
   // One parse-wide aggregate allowance covers every nested materialization
   // (field rows, protocol requirements, vtable entries, witness entries). A
   // shared FieldDescriptor is scanned once and reused across aliasing owners;
@@ -818,10 +1124,20 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
     let context=null;
     try{context=await parseSwiftGenericContext(get,type,{...opts,budget:genericRemaining,readMangledName:readSwiftMangledName});}catch(error){if(signal?.aborted)return null;if(isCancellationError(error))throw error;context=null;}
     if(signal?.aborted)return null;
-    if(context){genericContexts.push(context);type.genericContext=context;genericRemaining-=1+context.parameters.length+context.requirements.length;if(!context.complete)genericContextsComplete=false;}else{genericContextsComplete=false;}
+    if(context){genericContexts.push(context);type.genericContext=context;genericRemaining-=1+context.parameters.length+context.requirements.length;if(!context.complete)genericContextsComplete=false;
+      if(context.defaultInstantiationPattern!=null){
+        const pat=await exact(get,context.defaultInstantiationPattern,8);
+        if(pat){
+          const instFn=rel(context.defaultInstantiationPattern,i32(pat,0));
+          if(instFn!=null&&!isOutsideExecRanges(instFn,opts)) type.instantiationFunction=instFn;
+          const compFn=rel(context.defaultInstantiationPattern+4n,i32(pat,4));
+          if(compFn!=null&&type.completionFunction==null&&!isOutsideExecRanges(compFn,opts)) type.completionFunction=compFn;
+        }
+      }
+    }else{genericContextsComplete=false;}
   }
   let captures;
-  try{captures=await parseSwiftCaptureSection(get,sectionRange(sections,['__swift5_capture']),{...opts,readMangledName:readSwiftMangledName});}catch(error){if(signal?.aborted)return null;if(isCancellationError(error))throw error;captures={descriptors:[],completeness:{present:true,complete:false,parsed:0,scannedBytes:0,reason:'capture-section-parse-error'}};}
+  try{captures=await parseSwiftCaptureSection(get,sectionRange(sections,['__swift5_capture','swift5_capture']),{...opts,readMangledName:readSwiftMangledName});}catch(error){if(signal?.aborted)return null;if(isCancellationError(error))throw error;captures={descriptors:[],completeness:{present:true,complete:false,parsed:0,scannedBytes:0,reason:'capture-section-parse-error'}};}
   if(signal?.aborted)return null;
   for(const p of protocols){
     if(signal?.aborted)return null;
@@ -903,9 +1219,12 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
     if(signal?.aborted)return null;
     const wtEntriesAddr=w.entriesAddress??((w.includesDescriptorHeader===true&&pointerBytes!=null)?BigInt(w.address)+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes):w.address);const entries=await parseSwiftWitnessTable(get,wtEntriesAddr,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
   }
+  await enrichSwiftStaticTypeMetadata(get,types,typesByAddress,ambiguousTypeAddrs,sections,opts);
+  const entryPoint=await parseSwiftEntrySection(get,entrySec,opts);
+  const asyncHooks=await parseSwiftAsyncHookSection(get,asyncHookSec,opts);
   const completeness={types:typeScan.completeness,protocols:protoScan.completeness,conformances:confScan.completeness,vtables:{complete:vtablesComplete},witnessTables:{complete:witnessTablesComplete},genericContexts:{complete:genericContextsComplete},captures:captures.completeness};
   completeness.complete=Object.values(completeness).every((x)=>x?.complete===true);
-  return{runtime:'swift',types,protocols,conformances,vtables,witnessTables,genericContexts,captureDescriptors:captures.descriptors,completeness,complete:completeness.complete,warnings};
+  return{runtime:'swift',types,protocols,conformances,vtables,witnessTables,genericContexts,captureDescriptors:captures.descriptors,entryPoint,asyncHooks,completeness,complete:completeness.complete,warnings};
 }
 
 function preferredTypeName(t){return t.qualifiedName||t.fullName||(t.moduleName&&t.name?`${t.moduleName}.${t.name}`:t.name)||null;}
