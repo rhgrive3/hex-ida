@@ -13,45 +13,52 @@
 namespace hex {
 namespace decompiler {
 
-// Freestanding, zero-heap, O(N) C11-safe readable C post-emitter.
-// Safe for both HEX_DECOMP_FLAG_READABLE and default recompilable output
-// (preserves strict C11 compilability and differential semantic equivalence).
+namespace detail {
+template <typename T, typename U>
+struct is_same_type {
+  static constexpr bool value = false;
+};
+template <typename T>
+struct is_same_type<T, T> {
+  static constexpr bool value = true;
+};
+}  // namespace detail
+
+// Freestanding, zero-heap, O(N) GCC-14 (-Werror=int-conversion) & C11-safe
+// readable C post-emitter executed on all ARM64 decompilation exits.
 //
 // Safety guarantees:
 //  - Strictly O(N) with bounded static/stack storage (zero heap allocations,
 //    no STL/libc, no implicit memset).
 //  - Overflow-safe bounds checks on dst_cap; always NUL-terminates when dst_cap > 0.
 //  - On output buffer overflow, safely falls back to copying the original input
-//    verbatim if it fits in dst_cap (returning HEX_OK), or returns HEX_ERR_OOM
-//    with *out_len = 0 and dst[0] = '\0' if even the original input cannot fit.
-//  - Preserves compile preambles (typedefs, #if/#ifndef guards), function
-//    signatures, block structure, string/char literals, single-line and
-//    multi-line comments, and all referenced control-flow labels.
+//    verbatim if it fits in dst_cap (returning HEX_OK), or returns HEX_ERR_OOM.
+//  - NEVER strips `(uintptr_t)` casts (100% GCC-14 -Werror=int-conversion safe).
+//  - Preserves all preprocessor lines, typedefs, extern/static _Alignas decls,
+//    function signatures, parameters, globals, labels, strings, and comments.
 //
 // Transformations:
-//  1. Structured control-flow recovery (C11-safe goto reduction):
-//       - Backward jump `loc_X: <body> if (cond) goto loc_X;` -> `do { <body> } while (cond);`
-//       - Single-use diamond `if (cond) goto L_else; <then> goto L_end; L_else: <else> L_end:`
+//  1. Structured control-flow recovery (up to 4 fixpoint passes):
+//       - Pattern A (do-while + break): `loc_L: <body> if (cond) goto loc_L;`
+//         -> `do { <body> } while (cond);` with loop-exit `goto loc_exit;` -> `break;`
+//       - Pattern B (forward if): `if (cond) goto loc_L; <body> loc_L:` -> `if (!cond) { <body> }`
+//       - Pattern C (if-else): `if (cond) goto L_e; <then> goto L_end; L_e: <else> L_end:`
 //         -> `if (cond) { <else> } else { <then> }`
-//       - Single-use forward jump `if (cond) goto L_end; <then> L_end:`
-//         -> `if (!cond) { <then> }`
-//       - Removes unreferenced standalone labels (`loc_X:`) while keeping every
-//         referenced label and all `case`/`default` labels intact.
-//  2. Safe local register-leak variable renaming:
-//       - Renames function-local register-named declarations (`x0..x30`,
-//         `w0..w30`, `q0..q31`, `v0..v31`, `sp`, `lr`, `fp`, etc.) to collision-free
-//         non-register names (`var1`, `var2`, ..., `stack_ptr`) strictly inside
-//         the function body (never touching strings, comments, hex literals,
-//         member accesses, function calls, or signatures).
-//  3. C11-safe cast reduction, dead-store/self-assignment cleanup, and idioms:
-//       - Removes self-assignments (`v = v;`) and immediately-overwritten pure
-//         dead assignments, plus redundant consecutive blank lines.
-//       - Tracks declared scalar types (8/16/32/64-bit signed & unsigned) and
-//         elides redundant same-type casts, same-type assignment RHS casts,
-//         safe small-literal casts, `(const char *)"..."`, and C11-safe
-//         `(uintptr_t)` casts.
-//       - Cleans signed sign-bit idioms, `0ULL`/`1ULL`, type-safe `-1`/`-2`
-//         literals, `if (v != 0)`/`if (v == 0)`, and redundant `// x0` comments.
+//       - Pattern D (early return): `if (cond) goto L_r; ... L_r: return expr;`
+//         -> `if (cond) return expr;`
+//       - Removes unreferenced standalone labels (`loc_XXXX:`).
+//  2. Register-leak elimination:
+//       - Strips all trailing `// x0..x30`, `// w0..w30`, `// d0..d31`,
+//         `// s0..s31`, `// v0..v31`, `// q0..q31`, `// [sp+...]` comments.
+//       - Safely renames function-local register-named declarations to
+//         collision-free non-register names (`var1`, `var2`, ..., `stack_ptr`).
+//  3. Line count & C11-safe cast reduction:
+//       - Removes unreachable `__stack_chk_fail()` canary trap blocks/guards.
+//       - Folds `v = expr; return v;` -> `return expr;`, drops `v = v;` and
+//         immediately-overwritten pure dead stores, and collapses extra blanks.
+//       - Removes redundant same-type casts, duplicate casts `(T)(T)`, small
+//         literal casts, same-type assignment RHS casts, and `(const char *)"..."`
+//         while ALWAYS keeping `(uintptr_t)`.
 HexStatus polish_readable_c(
     const char* src,
     uint32_t src_len,
@@ -59,7 +66,7 @@ HexStatus polish_readable_c(
     uint32_t dst_cap,
     uint32_t* out_len);
 
-// 5-argument alias returning HexStatus.
+// 5-argument uint32_t alias returning HexStatus.
 inline HexStatus format_readable_c_view(
     const char* src,
     uint32_t src_len,
@@ -67,6 +74,32 @@ inline HexStatus format_readable_c_view(
     uint32_t dst_cap,
     uint32_t* out_len) {
   return polish_readable_c(src, src_len, dst, dst_cap, out_len);
+}
+
+// 5-argument size_t overload (enabled when size_t != uint32_t, e.g. x86_64 or wasm32 ulong).
+template <typename SizeT = size_t>
+requires (!detail::is_same_type<SizeT, uint32_t>::value)
+inline HexStatus format_readable_c_view(
+    const char* src,
+    SizeT src_len,
+    char* dst,
+    SizeT dst_cap,
+    SizeT* out_len) {
+  if (!dst || !out_len) return HEX_ERR_INVALID_ARG;
+  if (src_len > 0xFFFFFFFFu || dst_cap > 0xFFFFFFFFu) {
+    *out_len = 0u;
+    if (dst_cap > 0u) dst[0] = '\0';
+    return HEX_ERR_OOM;
+  }
+  uint32_t u32_out = 0u;
+  const HexStatus st = polish_readable_c(
+      src,
+      static_cast<uint32_t>(src_len),
+      dst,
+      static_cast<uint32_t>(dst_cap),
+      &u32_out);
+  *out_len = static_cast<SizeT>(u32_out);
+  return st;
 }
 
 // 4-argument compatibility overload returning written byte length (0 on error).
