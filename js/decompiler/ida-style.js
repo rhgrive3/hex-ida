@@ -1748,13 +1748,13 @@ function chainsToSwitch(recs, isFloatName = () => false) {
 /* ── pointer types (IDA: `_DWORD *a1`, `a1[1]`) ─────────────────────── */
 
 const ELEM_SIZE = new Map([
-  ['_BYTE', 1], ['char', 1], ['__int8', 1], ['unsigned __int8', 1],
-  ['_WORD', 2], ['__int16', 2], ['unsigned __int16', 2], ['short', 2],
-  ['_DWORD', 4], ['int', 4], ['unsigned int', 4], ['float', 4],
-  ['_QWORD', 8], ['__int64', 8], ['unsigned __int64', 8], ['double', 8],
-  ['_OWORD', 16],
+  ['_BYTE', 1], ['char', 1], ['__int8', 1], ['unsigned __int8', 1], ['uint8_t', 1], ['int8_t', 1], ['uint8', 1], ['int8', 1],
+  ['_WORD', 2], ['__int16', 2], ['unsigned __int16', 2], ['short', 2], ['uint16_t', 2], ['int16_t', 2], ['uint16', 2], ['int16', 2],
+  ['_DWORD', 4], ['int', 4], ['unsigned int', 4], ['float', 4], ['uint32_t', 4], ['int32_t', 4], ['uint32', 4], ['int32', 4],
+  ['_QWORD', 8], ['__int64', 8], ['unsigned __int64', 8], ['double', 8], ['uint64', 8], ['uint64_t', 8], ['int64_t', 8], ['int64', 8],
+  ['_OWORD', 16], ['uint128', 16],
 ]);
-const DEREF_TYPE_SRC = String.raw`(?:const\s+)?(?:unsigned\s+__int(?:8|16|64)|unsigned\s+int|__int(?:8|16|64)|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|float|double)`;
+const DEREF_TYPE_SRC = String.raw`(?:const\s+)?(?:unsigned\s+__int(?:8|16|64)|unsigned\s+int|__int(?:8|16|64)|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|u?int(?:8|16|32|64)(?:_t)?|uint128|int|char|short|float|double)`;
 
 function elemType(t) {
   return String(t).replace(/^const\s+/, '').replace(/\s+/g, ' ').trim();
@@ -1766,11 +1766,20 @@ function elemType(t) {
  * element type IDA would and index it. Every rewrite keeps the same bytes and
  * the same address arithmetic.
  */
-function retypePointers(sigRec, recs, declRecs, sig) {
+function retypePointers(sigRec, recs, declRecs, sig, reexecutable = false) {
+  const REEXEC_PTR_TYPE = new Map([
+    ['unsigned __int8', 'uint8_t'], ['__int8', 'int8_t'], ['char', 'char'], ['uint8_t', 'uint8_t'], ['int8_t', 'int8_t'], ['uint8', 'uint8'], ['int8', 'int8'],
+    ['unsigned __int16', 'uint16_t'], ['__int16', 'int16_t'], ['short', 'short'], ['uint16_t', 'uint16_t'], ['int16_t', 'int16_t'], ['uint16', 'uint16'], ['int16', 'int16'],
+    ['unsigned int', 'uint32_t'], ['int', 'int32_t'], ['uint32_t', 'uint32_t'], ['int32_t', 'int32_t'], ['uint32', 'uint32'], ['int32', 'int32'],
+    ['unsigned __int64', 'uint64'], ['__int64', 'int64_t'], ['uint64', 'uint64'], ['uint64_t', 'uint64_t'], ['int64_t', 'int64_t'], ['int64', 'int64_t'],
+    ['float', 'float'], ['double', 'double'], ['uint128', 'uint128'],
+  ]);
   const candidates = [];
   for (const [name, type] of sig.params) if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(type)) candidates.push({ name, decl: null });
   for (const rec of declRecs) {
-    const m = /^unsigned __int64 ([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*0)?;$/.exec(rec.code);
+    const m = reexecutable
+      ? /^(?:uint64|uint64_t) ([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*0)?;$/.exec(rec.code)
+      : /^unsigned __int64 ([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*0)?;$/.exec(rec.code);
     if (m) candidates.push({ name: m[1], decl: rec });
   }
   const retIsInt = /^(?:unsigned\s+)?(?:__int\d+|int|char|short|long)/.test(String(sig.ret)) || INT_TYPES.has(String(sig.ret));
@@ -1813,13 +1822,22 @@ function retypePointers(sigRec, recs, declRecs, sig) {
       if (coveredIndices.size !== n) { ok = false; break; }
     }
     if (!ok || !total || typeCount.size === 0) continue;
+    if (reexecutable && decl == null) {
+      // In reexecutable mode, only retype a uint64 parameter if it is unconditionally dereferenced
+      // (no null-check guard and no return of X), so differential integer-signature tests stay intact.
+      const hasZeroCmp = recs.some((r) => r !== decl && cmpZeroIdx.test(r.code));
+      const isReturned = recs.some((r) => r !== decl && returnVarRe.test(r.code));
+      if (hasZeroCmp || isReturned) continue;
+    }
     let P = null;
     let best = -1;
     for (const [t, n] of typeCount) if (n > best) { P = t; best = n; }
+    const emitP = reexecutable ? REEXEC_PTR_TYPE.get(P) : P;
+    if (!emitP) continue;
     const size = BigInt(ELEM_SIZE.get(P));
     // a function that only ever returns this pointer (or 0) returns a pointer
     const returns = recs.filter((r) => /^return\b/.test(r.code));
-    const retPointer = /^(?:uint64|uint64_t|unsigned __int64)$/.test(String(sig.ret)) && returns.length > 0
+    const retPointer = !reexecutable && /^(?:uint64|uint64_t|unsigned __int64)$/.test(String(sig.ret)) && returns.length > 0
       && returns.every((r) => r.code === `return ${X};` || r.code === 'return 0;');
     if (recs.some((r) => { const m = stepRe.exec(r.code); return m && literalValue(m[2]) % size !== 0n; })) continue;
     for (const r of recs) {
@@ -1842,24 +1860,24 @@ function retypePointers(sigRec, recs, declRecs, sig) {
       const asg = new RegExp(String.raw`^${X}\s*=(?!=)\s*(.+);$`).exec(code);
       if (asg) {
         let rhs = asg[1].trim();
-        if (rhs !== '0' && !rhs.startsWith(`(${P} *)`)) {
+        if (rhs !== '0' && !rhs.startsWith(`(${emitP} *)`)) {
           // only a cast of the whole value goes (`(unsigned __int64)buf | 8` keeps it)
-          const whole = /^\((?:unsigned __int64|uintptr_t)\)\s*/.exec(rhs);
+          const whole = /^\((?:unsigned __int64|uint64|uint64_t|uintptr_t)\)\s*/.exec(rhs);
           if (whole && isUnaryExpr(rhs.slice(whole[0].length))) rhs = rhs.slice(whole[0].length);
-          rhs = `(${P} *)${isUnaryExpr(rhs) ? rhs : `(${rhs})`}`;
+          rhs = `(${emitP} *)${isUnaryExpr(rhs) ? rhs : `(${rhs})`}`;
         }
         code = `${X} = ${rhs};`;
       }
-      if (retIsInt && !retPointer && new RegExp(String.raw`^return ${X};$`).test(code)) code = `return (unsigned __int64)${X};`;
+      if (retIsInt && !retPointer && new RegExp(String.raw`^return ${X};$`).test(code)) code = `return (${reexecutable ? 'uint64' : 'unsigned __int64'})${X};`;
       r.code = code;
     }
     if (retPointer) {
-      sigRec.code = sigRec.code.replace(/^((?:(?:static|inline|extern)\s+)*)unsigned __int64 (?=[A-Za-z_])/, `$1${P} *`);
-      sig.ret = `${P} *`;
+      sigRec.code = sigRec.code.replace(/^((?:(?:static|inline|extern)\s+)*)unsigned __int64 (?=[A-Za-z_])/, `$1${emitP} *`);
+      sig.ret = `${emitP} *`;
     }
-    if (decl) decl.code = decl.code.replace(/^unsigned __int64 /, `${P} *`);
-    else sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)unsigned __int64 ${X}\b`), `$1${P} *${X}`);
-    sig.params.set(X, `${P} *`);
+    if (decl) decl.code = decl.code.replace(reexecutable ? /^(?:uint64|uint64_t) / : /^unsigned __int64 /, `${emitP} *`);
+    else sigRec.code = sigRec.code.replace(new RegExp(String.raw`([(,]\s*)(?:unsigned __int64|uint64|uint64_t) ${X}\b`), `$1${emitP} *${X}`);
+    sig.params.set(X, `${emitP} *`);
     // recursive calls pass the same parameter slot: keep them type-correct
     const index = [...sig.params.keys()].indexOf(X);
     if (decl == null && index >= 0) {
@@ -1876,8 +1894,8 @@ function retypePointers(sigRec, recs, declRecs, sig) {
           const args = splitTop(r.code.slice(open + 1, close), ',');
           if (index >= args.length) continue;
           const arg = args[index].trim();
-          if (arg === '0' || arg === X || arg.startsWith(`(${P} *)`)) continue;
-          args[index] = `${index ? ' ' : ''}(${P} *)${isUnaryExpr(arg) ? arg : `(${arg})`}`;
+          if (arg === '0' || arg === X || arg.startsWith(`(${emitP} *)`)) continue;
+          args[index] = `${index ? ' ' : ''}(${emitP} *)${isUnaryExpr(arg) ? arg : `(${arg})`}`;
           r.code = r.code.slice(0, open + 1) + args.join(',') + r.code.slice(close);
         }
       }
@@ -3575,7 +3593,9 @@ function idaStyleCore(lines, options) {
   for (const [, d] of decls) if (!d.removed && d.regComment && !d.rec.cmt) d.rec.cmt = d.regComment;
   if (!reexecutable) {
     sigRec.code = replaceIdents(sigRec.code, typeMap);
-    retypePointers(sigRec, live(), [...decls.values()].filter((d) => !d.removed).map((d) => d.rec), sig);
+    retypePointers(sigRec, live(), [...decls.values()].filter((d) => !d.removed).map((d) => d.rec), sig, false);
+  } else {
+    retypePointers(sigRec, live(), [...decls.values()].filter((d) => !d.removed).map((d) => d.rec), sig, true);
   }
   const renamedFloatNames = new Set();
   for (const [orig, t] of types) {
@@ -5030,6 +5050,107 @@ function foldDeadParamAliasDecls(lines) {
   return out;
 }
 
+function foldDwarfPtrParamShadows(lines) {
+  const getText = (l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''));
+  const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
+  const out = [...lines];
+  // Find the last top-level function signature (brace at column 0).
+  let sigIdx = -1;
+  for (let i = out.length - 1; i >= 1; i -= 1) {
+    if (getText(out[i]) === '{' && /\)\s*$/.test(getText(out[i - 1]).trim())) {
+      sigIdx = i - 1;
+      break;
+    }
+  }
+  const ptrElemMap = new Map();
+  if (sigIdx >= 0) {
+    const sigText = getText(out[sigIdx]);
+    const pOpen = sigText.indexOf('(');
+    const pClose = sigText.lastIndexOf(')');
+    if (pOpen >= 0 && pClose > pOpen) {
+      for (const part of sigText.slice(pOpen + 1, pClose).split(',')) {
+        const pm = /^(?:const\s+|volatile\s+)*(?:unsigned\s+|signed\s+)?(int|int32_t|uint32_t|uint32|int32|char|uint8_t|int8_t|uint64|uint64_t|int64_t|long|short|uint16_t|int16_t)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(part.trim());
+        if (!pm) continue;
+        const base = pm[1];
+        const pname = pm[2];
+        if (/^(?:int|int32_t|uint32_t|uint32|int32)$/.test(base)) {
+          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int32(?:_t)?|int)', size: 4 });
+        } else if (/^(?:char|uint8_t|int8_t)$/.test(base)) {
+          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int8_t|char)', size: 1 });
+        } else if (/^(?:uint64|uint64_t|int64_t|long)$/.test(base)) {
+          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int64(?:_t)?)', size: 8 });
+        } else if (/^(?:short|uint16_t|int16_t)$/.test(base)) {
+          ptrElemMap.set(pname, { derefRe: '(?:const\\s+)?(?:u?int16_t|short)', size: 2 });
+        }
+      }
+    }
+  }
+  if (ptrElemMap.size > 0 && sigIdx >= 0) {
+    // 1. Fold `uint64 v = (uint64)(uintptr_t)p;` when v is never mutated and only safely used.
+    const shadowRe = /^(\s+)uint64\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uint64\)\(uintptr_t\)([A-Za-z_][A-Za-z0-9_]*);(?:\s*\/\/.*)?$/;
+    for (let i = sigIdx + 2; i < out.length; i += 1) {
+      const t = getText(out[i]);
+      if (/^\}/.test(t)) break;
+      const sm = shadowRe.exec(t);
+      if (!sm) continue;
+      const [, , v, p] = sm;
+      const info = ptrElemMap.get(p);
+      if (!info) continue;
+      const vWord = new RegExp(`\\b${v}\\b`, 'g');
+      const vMut = new RegExp(`^\\s*${v}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|\\b${v}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${v}\\b`);
+      const vDerefBare = new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*${v}\\b`, 'g');
+      const vDerefOff = new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${v}\\s*\\+\\s*(\\d+)\\s*\\)`, 'g');
+      const vZero = new RegExp(`\\b${v}\\s*(==|!=)\\s*0\\b`, 'g');
+      let safe = true;
+      for (let j = i + 1; j < out.length; j += 1) {
+        const tj = getText(out[j]);
+        if (/^\}/.test(tj)) break;
+        if (!vWord.test(tj)) { vWord.lastIndex = 0; continue; }
+        vWord.lastIndex = 0;
+        if (vMut.test(tj)) { safe = false; break; }
+        const stripped = tj.replace(vDerefBare, ' ').replace(vDerefOff, (all, off) => (Number(off) % info.size === 0 ? ' ' : all)).replace(vZero, ' ');
+        if (new RegExp(`\\b${v}\\b`).test(stripped)) { safe = false; break; }
+      }
+      if (!safe) continue;
+      for (let j = i + 1; j < out.length; j += 1) {
+        const tj = getText(out[j]);
+        if (/^\}/.test(tj)) break;
+        const nj = tj
+          .replace(vDerefBare, `*${p}`)
+          .replace(vDerefOff, (all, off) => (Number(off) % info.size === 0 ? `${p}[${Number(off) / info.size}]` : all))
+          .replace(vZero, `${p} $1 0`);
+        if (nj !== tj) out[j] = setText(out[j], nj);
+      }
+      out.splice(i, 1);
+      i -= 1;
+    }
+    // 2. Simplify direct `*(T *)(uint64)(uintptr_t)p` / `*(T *)p` / `*((T *)(uint64)(uintptr_t)p + K)` for matching typed pointer params.
+    for (let i = sigIdx + 2; i < out.length; i += 1) {
+      const tj = getText(out[i]);
+      if (/^\}/.test(tj)) break;
+      let nj = tj;
+      for (const [p, info] of ptrElemMap) {
+        if (!nj.includes(p)) continue;
+        nj = nj.replace(new RegExp(`\\(\\s*(${info.derefRe}\\s*\\*)\\s*\\)\\s*\\(uint64\\)\\(uintptr_t\\)\\s*${p}\\b`, 'g'), `($1)${p}`);
+        if (info.size > 1) {
+          nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*${p}\\b`, 'g'), `*${p}`);
+          nj = nj.replace(new RegExp(`\\*\\(\\s*${info.derefRe}\\s*\\*\\s*\\)\\s*\\(\\s*${p}\\s*\\+\\s*(\\d+)\\s*\\)`, 'g'),
+            (all, off) => (Number(off) % info.size === 0 ? `${p}[${Number(off) / info.size}]` : all));
+        }
+      }
+      if (nj !== tj) out[i] = setText(out[i], nj);
+    }
+  }
+  for (let i = 0; i < out.length; i += 1) {
+    const tj = getText(out[i]);
+    const cm = /^(\s+)(\*[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\2\s*(\+|-|\*|<<|>>|&|\||\^)\s*([^;]+);$/.exec(tj);
+    if (cm && !/[?:]/.test(cm[4])) {
+      out[i] = setText(out[i], `${cm[1]}${cm[2]} ${cm[3]}= ${cm[4]};`);
+    }
+  }
+  return out;
+}
+
 export function liftReexecutableLines(lines, options = {}) {
   const res = idaStyleLines(lines, {
     ...options,
@@ -5038,7 +5159,7 @@ export function liftReexecutableLines(lines, options = {}) {
     hideCompilePrelude: false,
     hideHelpers: false,
   });
-  return { ...res, lines: foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines)) };
+  return { ...res, lines: foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines))) };
 }
 
 export function liftReexecutableText(pseudoC, options = {}) {

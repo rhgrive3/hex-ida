@@ -1736,7 +1736,13 @@ static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32
 }
 
 static void emit_mem_addr(TextBuf& tb, uint32_t rn, int64_t disp) {
-  tb.put_reg_x_or_sp(rn);
+  if (rn == 31u || rn == 29u) {
+    tb.put_str("(uintptr_t)(");
+    tb.put_reg_x_or_sp(rn);
+    tb.put_char(')');
+  } else {
+    tb.put_reg_x_or_sp(rn);
+  }
   if (disp > 0) {
     tb.put_str(" + ");
     tb.put_imm(static_cast<uint64_t>(disp));
@@ -1769,7 +1775,7 @@ static void emit_mem_deref_typed(TextBuf& tb, const char* type_name, uint32_t rn
   tb.put_str("*(");
   tb.put_str(type_name);
   if (disp == 0) {
-    tb.put_str(" *)");
+    tb.put_str((rn == 31u || rn == 29u) ? " *)(uintptr_t)" : " *)");
     tb.put_reg_x_or_sp(rn);
   } else {
     tb.put_str(" *)(");
@@ -1918,7 +1924,7 @@ static void emit_indirect_call_expr(TextBuf& tb, const char* ret_type, uint32_t 
       tb.put_str("uint64");
     }
   }
-  tb.put_str("))(uintptr_t)");
+  tb.put_str("))");
   tb.put_reg_x(fn_reg);
   tb.put_str(")(");
   for (uint32_t a = 0u; a < argc; ++a) {
@@ -10591,7 +10597,7 @@ static uint32_t scan_arm64_jumptables(
           if (didx <= i) has_back_edge[didx] = 1u;
         }
       }
-    } else if (!has_rel_add && !has_bounds && !has_table_va) {
+    } else if (!has_rel_add && !has_table_va) {
       // No jump-table pattern: treat as external indirect tail call (vtable / GOT / funcptr).
       jt.is_indirect_tail = true;
     }
