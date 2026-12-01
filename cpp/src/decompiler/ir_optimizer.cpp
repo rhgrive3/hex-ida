@@ -704,8 +704,27 @@ HexStatus optimize_ir(
                 const uint64_t drv = (da1 != kNone && da1 < val_count && is_const[da1])
                                          ? const_val[da1]
                                          : def.imm64_or_sym;
+                auto val_upper_zero = [&](uint32_t v) -> bool {
+                  if (v == kNone || v >= val_count) return false;
+                  if (is_const[v]) return const_val[v] <= 0xffffffffULL;
+                  if (def_inst[v] == kNone) return false;
+                  const IrInst& vd = fn.insts[def_inst[v]];
+                  if (vd.op == HEX_IR_OP_CMP) return true;
+                  if (vd.op == HEX_IR_OP_UN && (vd.flags & 0x0fu) == HEX_IR_UN_ZEXT32) return true;
+                  if ((vd.op == HEX_IR_OP_BIN || vd.op == HEX_IR_OP_UN) &&
+                      (vd.flags & HEX_IR_FLAG_WIDTH32) != 0u &&
+                      !(vd.op == HEX_IR_OP_UN && (vd.flags & 0x0fu) == HEX_IR_UN_SEXT32)) {
+                    return true;
+                  }
+                  return false;
+                };
                 if (dsub == HEX_IR_BIN_AND &&
-                    ((drhs_c && drv <= 0xffffffffULL) || (dlhs_c && dlv <= 0xffffffffULL))) {
+                    ((drhs_c && drv <= 0xffffffffULL) || (dlhs_c && dlv <= 0xffffffffULL) ||
+                     val_upper_zero(da0) || val_upper_zero(da1))) {
+                  def_bin_upper_zero = true;
+                } else if ((dsub == HEX_IR_BIN_OR || dsub == HEX_IR_BIN_XOR) &&
+                           val_upper_zero(da0) &&
+                           ((da1 == kNone) ? (drv <= 0xffffffffULL) : val_upper_zero(da1))) {
                   def_bin_upper_zero = true;
                 } else if (!dw32 && dsub == HEX_IR_BIN_LSR && drhs_c &&
                            (static_cast<uint32_t>(drv) & 63u) >= 32u) {
