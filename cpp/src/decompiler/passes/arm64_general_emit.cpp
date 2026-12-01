@@ -1736,13 +1736,7 @@ static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32
 }
 
 static void emit_mem_addr(TextBuf& tb, uint32_t rn, int64_t disp) {
-  if (rn == 31u || rn == 29u) {
-    tb.put_str("(uintptr_t)(");
-    tb.put_reg_x_or_sp(rn);
-    tb.put_char(')');
-  } else {
-    tb.put_reg_x_or_sp(rn);
-  }
+  tb.put_reg_x_or_sp(rn);
   if (disp > 0) {
     tb.put_str(" + ");
     tb.put_imm(static_cast<uint64_t>(disp));
@@ -1775,7 +1769,7 @@ static void emit_mem_deref_typed(TextBuf& tb, const char* type_name, uint32_t rn
   tb.put_str("*(");
   tb.put_str(type_name);
   if (disp == 0) {
-    tb.put_str((rn == 31u || rn == 29u) ? " *)(uintptr_t)" : " *)");
+    tb.put_str(" *)");
     tb.put_reg_x_or_sp(rn);
   } else {
     tb.put_str(" *)(");
@@ -3435,7 +3429,7 @@ static void process_insn(
               emit_sync_d_to_q(tb, ctx, rt, bits == 64u);
             } else if (is_fp) {
               tb->put_reg_q(rt);
-              tb->put_str(" = *(uint128 *)((uintptr_t)(&global_");
+              tb->put_str(" = *(uint128 *)((&global_");
               tb->put_u64_hex(gaddr, true);
               tb->put_str("));\n");
               emit_sync_q_to_d(tb, ctx, rt);
@@ -3457,7 +3451,7 @@ static void process_insn(
           }
         } else {
           if (is_fp && bits == 128u) {
-            tb->put_str("*(uint128 *)((uintptr_t)(&global_");
+            tb->put_str("*(uint128 *)((&global_");
             tb->put_u64_hex(gaddr, true);
             tb->put_str(")) = ");
             tb->put_reg_q(rt);
@@ -5466,10 +5460,10 @@ static void process_insn(
         const char* ut = neon_utype(esize);
         tb->put_str("    { uint128 __v0 = 0, __v1 = 0; for (int __k = 0; __k < ");
         tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { __v0 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((uintptr_t)(");
+        tb->put_str("; ++__k) { __v0 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((");
         tb->put_reg_x_or_sp(rn); tb->put_str(") + __k * "); tb->put_u64_dec(ebytes * 2u);
         tb->put_str(")) << (__k * "); tb->put_u64_dec(esize);
-        tb->put_str("); __v1 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((uintptr_t)(");
+        tb->put_str("); __v1 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((");
         tb->put_reg_x_or_sp(rn); tb->put_str(") + __k * "); tb->put_u64_dec(ebytes * 2u);
         tb->put_str(" + "); tb->put_u64_dec(ebytes); tb->put_str(")) << (__k * "); tb->put_u64_dec(esize);
         tb->put_str("); } "); tb->put_reg_q(rt); tb->put_str(" = __v0; ");
@@ -6356,7 +6350,7 @@ static void process_insn(
         tb->put_str(ut);
         tb->put_str(" __v = *(");
         tb->put_str(ut);
-        tb->put_str(" *)((uintptr_t)(");
+        tb->put_str(" *)((");
         tb->put_reg_x_or_sp(rn);
         tb->put_str(")); uint128 __vr = 0; for (int __k = 0; __k < ");
         tb->put_u64_dec(lanes);
@@ -6517,7 +6511,7 @@ static void process_insn(
               tb->put_u64_dec(r);
               tb->put_str(" |= (uint128)(*(");
               tb->put_str(ut);
-              tb->put_str(" *)((uintptr_t)(");
+              tb->put_str(" *)((");
               tb->put_reg_x_or_sp(rn);
               tb->put_str(") + (__k * ");
               tb->put_u64_dec(struct_n);
@@ -6549,7 +6543,7 @@ static void process_insn(
             for (uint32_t r = 0u; r < struct_n; ++r) {
               tb->put_str("*(");
               tb->put_str(ut);
-              tb->put_str(" *)((uintptr_t)(");
+              tb->put_str(" *)((");
               tb->put_reg_x_or_sp(rn);
               tb->put_str(") + (__k * ");
               tb->put_u64_dec(struct_n);
@@ -6839,7 +6833,7 @@ static void process_insn(
         if (is_fp) {
           if (opc == 2u) {
             tb->put_reg_q(rt);
-            tb->put_str(" = *(uint128 *)((uintptr_t)(&global_");
+            tb->put_str(" = *(uint128 *)((&global_");
             tb->put_u64_hex(target, true);
             tb->put_str("));\n");
             emit_sync_q_to_d(tb, ctx, rt);
@@ -13469,9 +13463,9 @@ HexStatus try_emit_arm64_general(
           }
           if (is_promoted) continue;
           if (s == 0u) {
-            dst.put_str("    *(uint64_t*)(uintptr_t)sp = a9;\n");
+            dst.put_str("    *(uint64_t*)sp = a9;\n");
           } else {
-            dst.put_str("    *(uint64_t*)(uintptr_t)(sp + ");
+            dst.put_str("    *(uint64_t*)(sp + ");
             dst.put_u64_dec(static_cast<uint64_t>(arg_off));
             dst.put_str(") = a");
             dst.put_u64_dec(9u + s);

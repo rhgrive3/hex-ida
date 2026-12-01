@@ -2538,7 +2538,10 @@ function applyFunctionPrototypeToC(text, proto) {
       }
     }
     if (renameMap.size > 0) {
-      const replacedBody = replaceCIdentifiersSafely(rawBodyForRename, renameMap);
+      let replacedBody = replaceCIdentifiersSafely(rawBodyForRename, renameMap);
+      // Simplify *(T *)((uint64)(uintptr_t)p) -> *(T *)p and ((uint64)(uintptr_t)p) -> (uint64)p
+      replacedBody = replacedBody.replace(/\*\s*\(([^()]+\*)\)\s*\(\(uint64\)\(uintptr_t\)([A-Za-z_][A-Za-z0-9_]*)\)/g, '*($1)$2');
+      replacedBody = replacedBody.replace(/\(\(uint64\)\(uintptr_t\)([A-Za-z_][A-Za-z0-9_]*)\)\s*(==|!=)\s*0\b/g, '$1 $2 0');
       const replacedLines = replacedBody.split('\n');
       if (ptrShadowDecls.length > 0) replacedLines.unshift(...ptrShadowDecls);
       lines.splice(bodyStartIdx, closeIdx - bodyStartIdx, ...replacedLines);
@@ -3562,13 +3565,16 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       out = out.replace(new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)\\n?`, 'gm'), '');
       out = out.replace(new RegExp(`\\bglobal_${hex}\\b`, 'g'), targetFnIdent);
     }
-    for (const hex of byteBufGlobals) {
-      const bodyOnly = out.replace(new RegExp(`^#define\\s+global_${hex}\\b.*$`, 'gm'), '');
-      if (new RegExp(`(?<!&\\s*)\\bglobal_${hex}\\b`).test(bodyOnly)) {
-        out = out.replace(
-          new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
-          `#define global_${hex} (*(uint64 *)__hex_global_${hex}_buf)`,
-        );
+    if (byteBufGlobals.length > 0) {
+      const bodyStartForBb = out.indexOf('\n{\n');
+      const bodySlice = bodyStartForBb >= 0 ? out.slice(bodyStartForBb) : out;
+      for (const hex of byteBufGlobals) {
+        if (new RegExp(`(?<!&\\s*)\\bglobal_${hex}\\b`).test(bodySlice)) {
+          out = out.replace(
+            new RegExp(`^#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm'),
+            `#define global_${hex} (*(uint64 *)__hex_global_${hex}_buf)`,
+          );
+        }
       }
     }
     for (const { hex, escapedStr } of resolvedRoStringGlobals) {
