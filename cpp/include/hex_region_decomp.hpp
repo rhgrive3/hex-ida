@@ -85,6 +85,7 @@ static const uint32_t HEX_STACK_ACCESS_FLAG_INDEXED = 1u << 1;
 static const uint32_t HEX_STACK_ACCESS_FLAG_RANGE_BUFFER = 1u << 2;
 static const uint32_t HEX_STACK_ACCESS_FLAG_RETURNED_ADDR = 1u << 3;
 static const uint32_t HEX_STACK_ACCESS_FLAG_DYNAMIC_SP = 1u << 4;
+static const uint32_t HEX_STACK_ACCESS_FLAG_FP_ALIAS = 1u << 5;
 
 static const uint16_t HEX_STACK_WEB_FLAG_NONE = 0u;
 static const uint16_t HEX_STACK_WEB_FLAG_ESCAPED = 1u << 0;
@@ -102,6 +103,7 @@ static const uint16_t HEX_STACK_WEB_FLAG_STRUCT_LOCAL = 1u << 9;
 static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_SHIFT = 10u;
 static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_MASK = static_cast<uint16_t>(0x7u << 10u);
 static const uint16_t HEX_STACK_WEB_FLAG_INIT_STORE = 1u << 13;
+static const uint16_t HEX_STACK_WEB_FLAG_FP_ALIAS_PROMOTED = 1u << 14;
 
 typedef struct HEX_ALIGN8 HexStackAccessIn {
   uint32_t inst_idx;      // +0x00: Linear/RPO instruction index
