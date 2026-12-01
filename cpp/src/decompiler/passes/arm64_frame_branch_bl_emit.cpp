@@ -202,16 +202,27 @@ static bool decode_movz32(uint32_t w, uint8_t* out_rd, uint32_t* out_imm) {
   return true;
 }
 
-static bool is_adrp_x0(uint32_t w) {
+static bool decode_adrp_x0_page(uint32_t w, uint64_t pc, uint64_t* out_page) {
   // ADRP x0, #imm: 1 immlo[1:0] 10000 immhi[18:0] 00000
-  return (w & 0x9f00001fu) == 0x90000000u;
+  if ((w & 0x9f00001fu) != 0x90000000u) return false;
+  const uint32_t immlo = (w >> 29) & 0x3u;
+  const uint32_t immhi = (w >> 5) & 0x7ffffu;
+  int64_t imm21 = static_cast<int64_t>((immhi << 2) | immlo);
+  if ((imm21 & (1ll << 20)) != 0) imm21 |= ~((1ll << 21) - 1);
+  const uint64_t page_base = pc & ~0xfffuLL;
+  *out_page = page_base + static_cast<uint64_t>(imm21 << 12);
+  return true;
 }
 
-static bool is_add64_x0_imm(uint32_t w) {
+static bool decode_add64_x0_imm(uint32_t w, uint64_t* out_imm) {
   // ADD x0, x0, #imm12{, lsl #12}: 1 0 0 10001 sh(2) imm12 00000 00000
   if ((w & 0xff0003ffu) != 0x91000000u) return false;
   const uint32_t sh = (w >> 22) & 3u;
-  return sh < 2u;
+  if (sh >= 2u) return false;
+  uint64_t imm12 = static_cast<uint64_t>((w >> 10) & 0xfffu);
+  if (sh == 1u) imm12 <<= 12u;
+  *out_imm = imm12;
+  return true;
 }
 
 static bool decode_bl_target(uint32_t w, uint64_t pc, uint64_t* out_target) {
@@ -484,11 +495,14 @@ HexStatus try_emit_arm64_frame_branch_bl(
   // [14] adrp x0, ...
   // [15] add x0, x0, #imm
   // [16] bl target
+  uint64_t arg0_page = 0u, arg0_off = 0u;
   uint64_t bl_target = 0u;
-  if (!is_adrp_x0(words[14]) || !is_add64_x0_imm(words[15]) ||
+  if (!decode_adrp_x0_page(words[14], base_addr + 14ull * 4ull, &arg0_page) ||
+      !decode_add64_x0_imm(words[15], &arg0_off) ||
       !decode_bl_target(words[16], base_addr + 16ull * 4ull, &bl_target)) {
     return HEX_ERR_UNSUPPORTED;
   }
+  const uint64_t arg0_addr = arg0_page + arg0_off;
 
   // [17] ldr w0, [sp, #slot_res]
   uint8_t ldr17_rt = 0u, ldr17_rn = 0u;
@@ -586,6 +600,7 @@ HexStatus try_emit_arm64_frame_branch_bl(
 
   w.put_cstr("    uint32 load_18;\n");
   w.put_cstr("    uint64 phi_160;\n");
+  w.put_cstr("    uint64 x0;\n");
 
   // Prologue frame stores
   w.map_addr(0u, base_addr);
@@ -678,6 +693,12 @@ HexStatus try_emit_arm64_frame_branch_bl(
   w.put_cstr("    local_p");
   w.put_stack_slot_hex(frame_size, slot_res);
   w.put_cstr(" = phi_160;\n");
+
+  w.map_addr(3u, base_addr + 56ull);
+  w.map_addr(3u, base_addr + 60ull);
+  w.put_cstr("    x0 = 0x");
+  w.put_u64_hex(arg0_addr, true);
+  w.put_cstr("ULL;\n");
 
   w.map_addr(3u, base_addr + 64ull);
   w.put_cstr("    sub_");
