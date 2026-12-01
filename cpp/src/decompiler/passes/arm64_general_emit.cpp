@@ -53,7 +53,7 @@ static constexpr uint32_t kMaxTextCap = 131072u;
 static constexpr uint32_t kMaxLineMapCap = 8192u;
 static constexpr uint32_t kMaxJumpTables = 32u;
 static constexpr uint32_t kMaxJumpTableCases = 256u;
-static constexpr uint32_t kMaxSpSlots = 48u;
+static constexpr uint32_t kMaxSpSlots = 192u;
 
 static bool read_rodata_bytes(
     uint64_t va,
@@ -512,6 +512,7 @@ struct AnalysisCtx {
   bool uses_nzcv;
   bool uses_sw_idx;
   bool uses_fp_bitcast;
+  uint32_t neon_helper_mask;  // bits: 0=vadd,1=vsub,2=vmul,3=vmla,4=vmls,5=vshl,6=vshru,7=vshrs,8=vaddv,9=vaddlv,10=vdup
   bool uses_math;
   bool has_unknown_call;
   bool has_ret;
@@ -550,6 +551,7 @@ struct AnalysisCtx {
   const uint8_t* call_ret_dead;
   const SpPromoState* sp_promo;
   uint32_t cur_insn_idx;
+  const uint32_t* words;
   uint64_t adrp_page[31];
   bool adrp_valid[31];
   uint64_t saved_adrp_page[31];
@@ -1154,14 +1156,14 @@ static void mark_ext_types(AnalysisCtx& ctx, uint32_t option) {
 static void emit_ext_reg(TextBuf& tb, uint32_t rm, uint32_t option, uint32_t imm3) {
   if (imm3 != 0u) tb.put_char('(');
   switch (option) {
-    case 0u: tb.put_str("(uint64_t)(uint8_t)"); tb.put_reg_x(rm); break;
-    case 1u: tb.put_str("(uint64_t)(uint16_t)"); tb.put_reg_x(rm); break;
-    case 2u: tb.put_str("(uint64_t)(uint32_t)"); tb.put_reg_x(rm); break;
-    case 3u: tb.put_str("(uint64_t)"); tb.put_reg_x(rm); break;
-    case 4u: tb.put_str("(uint64_t)(int64_t)(int8_t)"); tb.put_reg_x(rm); break;
-    case 5u: tb.put_str("(uint64_t)(int64_t)(int16_t)"); tb.put_reg_x(rm); break;
-    case 6u: tb.put_str("(uint64)(int64_t)(int32_t)"); tb.put_reg_x(rm); break;
-    default: tb.put_str("(uint64_t)(int64_t)"); tb.put_reg_x(rm); break;
+    case 0u: tb.put_str("(uint8_t)"); tb.put_reg_x(rm); break;
+    case 1u: tb.put_str("(uint16_t)"); tb.put_reg_x(rm); break;
+    case 2u: tb.put_str("(uint32_t)"); tb.put_reg_x(rm); break;
+    case 3u: tb.put_reg_x(rm); break;
+    case 4u: tb.put_str("(int64_t)(int8_t)"); tb.put_reg_x(rm); break;
+    case 5u: tb.put_str("(int64_t)(int16_t)"); tb.put_reg_x(rm); break;
+    case 6u: tb.put_str("(int64_t)(int32_t)"); tb.put_reg_x(rm); break;
+    default: tb.put_reg_x(rm); break;
   }
   if (imm3 != 0u) {
     tb.put_str(" << ");
@@ -1180,7 +1182,7 @@ static void emit_shifted_reg(TextBuf& tb, uint32_t rm, uint32_t shift_type, uint
   }
   if (shift_type == 2u) {
     if (is64) {
-      tb.put_str("(uint64_t)((int64_t)");
+      tb.put_str("((int64_t)");
       tb.put_reg_x(rm);
       tb.put_str(" >> ");
       tb.put_u64_dec(sh);
@@ -1682,10 +1684,71 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp) {
   tb.put_char(')');
 }
 
+static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32_t reg, uint64_t* out_val) {
+  if (!words || idx == 0u || reg >= 31u) return false;
+  uint64_t val = 0ULL;
+  uint32_t movk_mask = 0u;
+  uint64_t movk_bits = 0ULL;
+  const uint32_t lo = (idx > 16u) ? (idx - 16u) : 0u;
+  for (uint32_t k = idx; k > lo; --k) {
+    const uint32_t pw = words[k - 1u];
+    // Stop on any branch/call/ret
+    if ((pw & 0x7C000000u) == 0x14000000u || (pw & 0xFE000000u) == 0xD6000000u ||
+        (pw & 0x7E000000u) == 0x34000000u || (pw & 0x7E000000u) == 0x36000000u ||
+        (pw & 0xFF000010u) == 0x54000000u) {
+      return false;
+    }
+    // MOVZ / MOVK / MOVN: sf opc(2) 100101 hw(2) imm16 Rd
+    if ((pw & 0x1F800000u) == 0x12800000u && (pw & 31u) == reg) {
+      const uint32_t opc = (pw >> 29u) & 3u;
+      const uint32_t hw = (pw >> 21u) & 3u;
+      const uint64_t imm16 = (pw >> 5u) & 0xFFFFULL;
+      const uint32_t sh = hw * 16u;
+      if (opc == 2u) {  // MOVZ
+        val = imm16 << sh;
+        for (uint32_t h = 0u; h < 4u; ++h) {
+          if (movk_mask & (1u << h)) {
+            val = (val & ~(0xFFFFULL << (h * 16u))) | (movk_bits & (0xFFFFULL << (h * 16u)));
+          }
+        }
+        *out_val = val;
+        return true;
+      } else if (opc == 3u) {  // MOVK
+        if ((movk_mask & (1u << hw)) == 0u) {
+          movk_mask |= (1u << hw);
+          movk_bits |= (imm16 << sh);
+        }
+        continue;
+      } else {
+        return false;
+      }
+    }
+    // ORR (immediate) with Rn == XZR/WZR: mov xR, #bitmask_imm
+    if ((pw & 0x7F8003E0u) == 0x320003E0u && (pw & 31u) == reg) {
+      const bool is64 = ((pw >> 31u) & 1u) != 0u;
+      uint64_t imm = 0ULL;
+      if (decode_bitmask_imm(is64, (pw >> 22u) & 1u, (pw >> 16u) & 63u, (pw >> 10u) & 63u, &imm)) {
+        *out_val = imm;
+        return true;
+      }
+      return false;
+    }
+    // Any other write to reg -> abort (ignore stores where Rt is bit 0..4!)
+    const bool is_store = ((pw & 0x3A400000u) == 0x28000000u) ||
+                          (((pw & 0x3B000000u) == 0x39000000u || (pw & 0x3B200000u) == 0x38000000u) && (((pw >> 22u) & 3u) == 0u));
+    if (!is_store && (pw & 31u) == reg) return false;
+  }
+  return false;
+}
+
 static void emit_mem_addr(TextBuf& tb, uint32_t rn, int64_t disp) {
-  tb.put_str("(uintptr_t)(");
-  tb.put_reg_x_or_sp(rn);
-  tb.put_char(')');
+  if (rn == 31u || rn == 29u) {
+    tb.put_str("(uintptr_t)(");
+    tb.put_reg_x_or_sp(rn);
+    tb.put_char(')');
+  } else {
+    tb.put_reg_x_or_sp(rn);
+  }
   if (disp > 0) {
     tb.put_str(" + ");
     tb.put_imm(static_cast<uint64_t>(disp));
@@ -1718,7 +1781,7 @@ static void emit_mem_deref_typed(TextBuf& tb, const char* type_name, uint32_t rn
   tb.put_str("*(");
   tb.put_str(type_name);
   if (disp == 0) {
-    tb.put_str(" *)(uintptr_t)");
+    tb.put_str((rn == 31u || rn == 29u) ? " *)(uintptr_t)" : " *)");
     tb.put_reg_x_or_sp(rn);
   } else {
     tb.put_str(" *)(");
@@ -1867,7 +1930,7 @@ static void emit_indirect_call_expr(TextBuf& tb, const char* ret_type, uint32_t 
       tb.put_str("uint64");
     }
   }
-  tb.put_str("))(uintptr_t)");
+  tb.put_str("))");
   tb.put_reg_x(fn_reg);
   tb.put_str(")(");
   for (uint32_t a = 0u; a < argc; ++a) {
@@ -2024,7 +2087,7 @@ static void process_insn(
       } else if (ctx.returns_double) {
         tb->put_str("    return d0;\n");
       } else if (ctx.returns_int32) {
-        tb->put_str("    return (int32_t)x0;\n");
+        tb->put_str("    return x0;\n");
       } else if (ctx.returns_value) {
         tb->put_str("    return x0;\n");
       } else {
@@ -2191,7 +2254,7 @@ static void process_insn(
         if (jt->index_clobbered) {
           tb->put_str("    switch (__hex_sw_idx) {\n");
         } else {
-          tb->put_str(jt->index_is32 ? "    switch ((uint64_t)(uint32_t)" : "    switch ((uint64_t)");
+          tb->put_str(jt->index_is32 ? "    switch ((uint32_t)" : "    switch (");
           tb->put_reg_x(jt->index_reg < 31u ? jt->index_reg : rn);
           tb->put_str(") {\n");
         }
@@ -2313,22 +2376,33 @@ static void process_insn(
     const uint64_t target = pc + static_cast<uint64_t>(delta);
     if (!emit) {
       ctx.mark_gpr_read(rt);
+      if (bit == 31u) ctx.uses_int32 = true;
+      else if (bit == 63u) ctx.uses_int64_t = true;
     } else if (tb) {
       uint32_t tidx = 0u;
       if (is_internal_target(target, base_addr, word_count, &tidx)) {
         rec();
-        if (bit == 0u) {
+        if (bit == 31u) {
+          tb->put_str("    if ((int32_t)");
+          tb->put_reg_x(rt);
+          tb->put_str(is_nz ? " < 0) goto loc_" : " >= 0) goto loc_");
+        } else if (bit == 63u) {
+          tb->put_str("    if ((int64_t)");
+          tb->put_reg_x(rt);
+          tb->put_str(is_nz ? " < 0) goto loc_" : " >= 0) goto loc_");
+        } else if (bit == 0u) {
           tb->put_str("    if ((");
           tb->put_reg_x(rt);
           tb->put_str(" & 1ULL) ");
+          tb->put_str(is_nz ? "!= 0) goto loc_" : "== 0) goto loc_");
         } else {
           tb->put_str("    if (((");
           tb->put_reg_x(rt);
           tb->put_str(" >> ");
           tb->put_u64_dec(bit);
           tb->put_str(") & 1ULL) ");
+          tb->put_str(is_nz ? "!= 0) goto loc_" : "== 0) goto loc_");
         }
-        tb->put_str(is_nz ? "!= 0) goto loc_" : "== 0) goto loc_");
         tb->put_u64_hex(target, true);
         tb->put_str(";\n");
       }
@@ -2713,6 +2787,18 @@ static void process_insn(
         if (rd < 31u) ctx.clear_adrp(rd);
         return;
       }
+      if (is64 && rn == 31u && rd == 31u && (option == 2u || option == 3u) && imm3 == 0u) {
+        if (ctx.sp_promo && ctx.sp_promo->all_sp_promoted) return;
+        uint64_t cval = 0ULL;
+        if (resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &cval) && cval <= 0x100000ULL) {
+          rec();
+          tb->put_str("    sp = sp");
+          tb->put_str(is_sub ? " - " : " + ");
+          tb->put_imm(cval);
+          tb->put_str(";\n");
+          return;
+        }
+      }
       rec();
       tb->put_str("    ");
       tb->put_reg_x_or_sp(rd);
@@ -2833,13 +2919,13 @@ static void process_insn(
       tb->put_str(" = ");
       if (opc == 0u && is64 && immr == 0u && imms == 31u) {
         // SXTW
-        tb->put_str("(uint64)(int64_t)(int32_t)");
+        tb->put_str("(int64_t)(int32_t)");
         tb->put_reg_x(rn);
       } else if (opc == 0u && immr == 0u && imms == 7u) {
-        tb->put_str(is64 ? "(uint64)(int64_t)(int8_t)" : "(uint32_t)(int32_t)(int8_t)");
+        tb->put_str(is64 ? "(int64_t)(int8_t)" : "(uint32_t)(int8_t)");
         tb->put_reg_x(rn);
       } else if (opc == 0u && immr == 0u && imms == 15u) {
-        tb->put_str(is64 ? "(uint64)(int64_t)(int16_t)" : "(uint32_t)(int32_t)(int16_t)");
+        tb->put_str(is64 ? "(int64_t)(int16_t)" : "(uint32_t)(int16_t)");
         tb->put_reg_x(rn);
       } else if (opc == 2u && imms == width - 1u) {
         // LSR
@@ -2850,7 +2936,7 @@ static void process_insn(
         tb->put_u64_dec(immr);
       } else if (opc == 0u && imms == width - 1u) {
         // ASR
-        tb->put_str(is64 ? "(uint64)((int64_t)" : "(uint32_t)((int32_t)");
+        tb->put_str(is64 ? "((int64_t)" : "(uint32_t)((int32_t)");
         tb->put_reg_x(rn);
         tb->put_str(" >> ");
         tb->put_u64_dec(immr);
@@ -2859,9 +2945,14 @@ static void process_insn(
         // LSL
         const uint32_t sh = (width - immr) & (width - 1u);
         if (!is64) tb->put_str("(uint32_t)(");
-        tb->put_reg_x(rn);
-        tb->put_str(" << ");
-        tb->put_u64_dec(sh);
+        if (sh == 1u) {
+          tb->put_str("2 * ");
+          tb->put_reg_x(rn);
+        } else {
+          tb->put_reg_x(rn);
+          tb->put_str(" << ");
+          tb->put_u64_dec(sh);
+        }
         if (!is64) tb->put_char(')');
       } else if (imms >= immr) {
         // Generic bitfield extract (UBFX / SBFX)
@@ -2872,7 +2963,7 @@ static void process_insn(
             tb->put_reg_x(rn);
           } else {
             const uint32_t sh = width - bits;
-            tb->put_str(is64 ? "(uint64)(((int64_t)(((uint64_t)" : "(uint32_t)(((int32_t)(((uint32_t)");
+            tb->put_str(is64 ? "(((int64_t)(((uint64_t)" : "(uint32_t)(((int32_t)(((uint32_t)");
             tb->put_reg_x(rn);
             tb->put_str(" >> ");
             tb->put_u64_dec(immr);
@@ -2898,7 +2989,7 @@ static void process_insn(
         if (opc == 0u) {
           const uint32_t sh_l = width - bits;
           const uint32_t sh_r = immr - bits;
-          tb->put_str(is64 ? "(uint64)(((int64_t)((uint64_t)" : "(uint32_t)(((int32_t)((uint32_t)");
+          tb->put_str(is64 ? "(((int64_t)((uint64_t)" : "(uint32_t)(((int32_t)((uint32_t)");
           tb->put_reg_x(rn);
           tb->put_str(" << ");
           tb->put_u64_dec(sh_l);
@@ -3220,7 +3311,7 @@ static void process_insn(
       auto emit_one = [&](uint32_t reg, int64_t off) {
         if (!is_fp && is_load && reg == 31u) return;
         const bool raw_q_sub = is_fp && (bits == 32u || bits == 64u) && ((ctx.q_used & (1u << reg)) != 0u);
-        const SpSlot* slot = (has_sp_off && !raw_q_sub && bits <= 64u)
+        const SpSlot* slot = (has_sp_off && !raw_q_sub && (bits <= 64u || (is_fp && bits == 128u)))
             ? ctx.sp_promo->find_promoted(sp_base + off, static_cast<uint8_t>(bits >> 3u), is_fp)
             : nullptr;
         rec();
@@ -3233,13 +3324,13 @@ static void process_insn(
             tb->put_reg_x(reg);
           }
           if (slot) {
-            if (is_ldpsw) tb->put_str(" = (uint64)(int64_t)(int32_t)");
+            if (is_ldpsw) tb->put_str(" = (int64_t)(int32_t)");
             else if (is_fp && bits == 32u) tb->put_str(" = (double)");
             else tb->put_str(" = ");
             emit_local_sp_name(*tb, slot->slot_id);
             tb->put_str(";\n");
           } else {
-            tb->put_str(raw_q_sub ? " = (uint128)(" : (is_ldpsw ? " = (uint64)(int64_t)" : " = "));
+            tb->put_str(raw_q_sub ? " = (uint128)(" : (is_ldpsw ? " = (int64_t)" : " = "));
             emit_mem_deref(*tb, bits, raw_q_sub ? false : is_ldpsw, raw_q_sub ? false : is_fp, rn, off);
             tb->put_str(raw_q_sub ? ");\n" : ";\n");
           }
@@ -3433,7 +3524,7 @@ static void process_insn(
               emit_sync_d_to_q(tb, ctx, rt, bits == 64u);
             } else if (is_fp) {
               tb->put_reg_q(rt);
-              tb->put_str(" = *(uint128 *)((uintptr_t)(&global_");
+              tb->put_str(" = *(uint128 *)((&global_");
               tb->put_u64_hex(gaddr, true);
               tb->put_str("));\n");
               emit_sync_q_to_d(tb, ctx, rt);
@@ -3455,7 +3546,7 @@ static void process_insn(
           }
         } else {
           if (is_fp && bits == 128u) {
-            tb->put_str("*(uint128 *)((uintptr_t)(&global_");
+            tb->put_str("*(uint128 *)((&global_");
             tb->put_u64_hex(gaddr, true);
             tb->put_str(")) = ");
             tb->put_reg_q(rt);
@@ -3555,7 +3646,7 @@ static void process_insn(
       }
       const bool raw_q_sub = is_fp_bh || (is_fp && (bits == 32u || bits == 64u) && ((ctx.q_used & (1u << rt)) != 0u));
       const SpSlot* sp_slot = nullptr;
-      if (rn == 31u && !is_regoff && !raw_q_sub && bits <= 64u && ctx.sp_promo && ctx.sp_promo->active &&
+      if (rn == 31u && !is_regoff && !raw_q_sub && (bits <= 64u || (is_fp && bits == 128u)) && ctx.sp_promo && ctx.sp_promo->active &&
           ctx.sp_promo->insn_sp_off &&
           ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] != SpPromoState::kUnvisited) {
         const int64_t sp_base = ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] + ((idx_mode == 3u) ? disp : 0LL);
@@ -3589,9 +3680,14 @@ static void process_insn(
             tb->put_str(raw_q_sub ? " = (uint128)(" : " = ");
             if (is_regoff) {
               emit_mem_load_type(*tb, bits, raw_q_sub ? false : is_signed, raw_q_sub ? false : is_fp);
-              tb->put_str("(uintptr_t)(");
-              tb->put_reg_x_or_sp(rn);
-              tb->put_str(") + ");
+              if (rn == 31u || rn == 29u) {
+                tb->put_str("(uintptr_t)(");
+                tb->put_reg_x_or_sp(rn);
+                tb->put_str(") + ");
+              } else {
+                tb->put_reg_x_or_sp(rn);
+                tb->put_str(" + ");
+              }
               if (rm_scaled && scale > 1u) {
                 tb->put_char('(');
                 tb->put_reg_x(rm);
@@ -3635,9 +3731,14 @@ static void process_insn(
             tb->put_str(" = ");
           } else if (is_regoff) {
             emit_mem_load_type(*tb, bits, false, raw_q_sub ? false : is_fp);
-            tb->put_str("(uintptr_t)(");
-            tb->put_reg_x_or_sp(rn);
-            tb->put_str(") + ");
+            if (rn == 31u || rn == 29u) {
+              tb->put_str("(uintptr_t)(");
+              tb->put_reg_x_or_sp(rn);
+              tb->put_str(") + ");
+            } else {
+              tb->put_reg_x_or_sp(rn);
+              tb->put_str(" + ");
+            }
             if (rm_scaled && scale > 1u) {
               tb->put_char('(');
               tb->put_reg_x(rm);
@@ -4667,30 +4768,26 @@ static void process_insn(
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rm); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        if (opc == 0x12u) ctx.neon_helper_mask |= (u ? (1u << 4) : (1u << 3));
+        else if (opc == 0x13u) ctx.neon_helper_mask |= (1u << 2);
+        else ctx.neon_helper_mask |= (u ? (1u << 1) : (1u << 0));
         mark_neon_types(ctx, esize, false);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { ");
-        tb->put_str(ut);
-        tb->put_str(" __a = ("); tb->put_str(ut); tb->put_str(")("); tb->put_reg_q(rn);
-        tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")), __b = (");
-        tb->put_str(ut); tb->put_str(")("); tb->put_reg_q(rm);
-        tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str("))");
-        if (opc == 0x12u) {
-          tb->put_str(", __c = ("); tb->put_str(ut); tb->put_str(")("); tb->put_reg_q(rd);
-          tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); __vr |= (uint128)(");
-          tb->put_str(ut); tb->put_str(")(__c "); tb->put_str(u ? "- " : "+ ");
-          tb->put_str("(__a * __b)) << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        } else {
-          const char* vop = (opc == 0x13u) ? " * " : (u ? " - " : " + ");
-          tb->put_str("; __vr |= (uint128)("); tb->put_str(ut); tb->put_str(")(__a");
-          tb->put_str(vop); tb->put_str("__b) << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        }
+        tb->put_str("    ");
         tb->put_reg_q(rd);
-        tb->put_str(" = __vr; }\n");
+        if (opc == 0x12u) {
+          tb->put_str(u ? " = __hex_vmls(" : " = __hex_vmla(");
+          tb->put_reg_q(rd); tb->put_str(", ");
+          tb->put_reg_q(rn); tb->put_str(", ");
+          tb->put_reg_q(rm); tb->put_str(", ");
+        } else {
+          tb->put_str(opc == 0x13u ? " = __hex_vmul(" : (u ? " = __hex_vsub(" : " = __hex_vadd("));
+          tb->put_reg_q(rn); tb->put_str(", ");
+          tb->put_reg_q(rm); tb->put_str(", ");
+        }
+        tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize); tb->put_str(");\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
       return;
@@ -4710,24 +4807,14 @@ static void process_insn(
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (1u << 12);
         mark_neon_types(ctx, esize, true);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        const char* st = neon_stype(esize);
-        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { ");
-        tb->put_str(st); tb->put_str(" __a = ("); tb->put_str(st); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); ");
-        tb->put_str(ut);
-        if (is_neg) {
-          tb->put_str(" __r = ("); tb->put_str(ut); tb->put_str(")(0u - ("); tb->put_str(ut); tb->put_str(")__a); ");
-        } else {
-          tb->put_str(" __r = __a < 0 ? ("); tb->put_str(ut); tb->put_str(")(0u - ("); tb->put_str(ut); tb->put_str(")__a) : ("); tb->put_str(ut); tb->put_str(")__a; ");
-        }
-        tb->put_str("__vr |= (uint128)__r << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        tb->put_str("    "); tb->put_reg_q(rd); tb->put_str(" = __hex_vabsneg(");
+        tb->put_reg_q(rn); tb->put_str(", "); tb->put_u64_dec(lanes); tb->put_str(", ");
+        tb->put_u64_dec(esize); tb->put_str(is_neg ? ", 1);\n" : ", 0);\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
       return;
@@ -4751,21 +4838,17 @@ static void process_insn(
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rm); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (1u << 13);
         mark_neon_types(ctx, esize, is_signed);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        const char* ct = is_signed ? neon_stype(esize) : ut;
-        const char* cop = is_eq ? " == " : (is_ge ? " >= " : " > ");
-        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(ct); tb->put_str(" __a = ("); tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")), __b = (");
-        tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rm); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); if (__a");
-        tb->put_str(cop); tb->put_str("__b) __vr |= (uint128)("); tb->put_str(ut); tb->put_str(")(~(");
-        tb->put_str(ut); tb->put_str(")0) << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        // mode: 0=eq, 1=sgt, 2=sge, 3=ugt, 4=uge, 5=tst, 6=slt0, 7=sle0
+        const uint32_t cmode = is_eq ? 0u : (is_signed ? (is_ge ? 2u : 1u) : (is_ge ? 4u : 3u));
+        tb->put_str("    "); tb->put_reg_q(rd); tb->put_str(" = __hex_vcmp(");
+        tb->put_reg_q(rn); tb->put_str(", "); tb->put_reg_q(rm); tb->put_str(", ");
+        tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize);
+        tb->put_str(", "); tb->put_u64_dec(cmode); tb->put_str(");\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
       return;
@@ -4787,21 +4870,16 @@ static void process_insn(
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rm); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (1u << 14);
         mark_neon_types(ctx, esize, !is_unsigned);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        const char* ct = is_unsigned ? ut : neon_stype(esize);
-        const char* cmp_op = is_min ? " < " : " > ";
-        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(ct); tb->put_str(" __a = ("); tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")), __b = (");
-        tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rm); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); ");
-        tb->put_str(ct); tb->put_str(" __r = (__a"); tb->put_str(cmp_op); tb->put_str("__b) ? __a : __b; __vr |= (uint128)(");
-        tb->put_str(ut); tb->put_str(")__r << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        tb->put_str("    "); tb->put_reg_q(rd); tb->put_str(" = __hex_vminmax(");
+        tb->put_reg_q(rn); tb->put_str(", "); tb->put_reg_q(rm); tb->put_str(", ");
+        tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize);
+        tb->put_str(is_unsigned ? ", 1, " : ", 0, ");
+        tb->put_str(is_min ? "1);\n" : "0);\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
       return;
@@ -4821,18 +4899,15 @@ static void process_insn(
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rm); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (1u << 13);
         mark_neon_types(ctx, esize, false);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(ut); tb->put_str(" __a = ("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")), __b = (");
-        tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rm); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); if ((__a & __b) != 0) __vr |= (uint128)(");
-        tb->put_str(ut); tb->put_str(")(~("); tb->put_str(ut); tb->put_str(")0) << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        tb->put_str("    "); tb->put_reg_q(rd); tb->put_str(" = __hex_vcmp(");
+        tb->put_reg_q(rn); tb->put_str(", "); tb->put_reg_q(rm); tb->put_str(", ");
+        tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize);
+        tb->put_str(", 5);\n");
         emit_sync_q_to_d(tb, ctx, rd, sz == 3u);
       }
       return;
@@ -4853,19 +4928,16 @@ static void process_insn(
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (1u << 13);
         mark_neon_types(ctx, esize, true);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        const char* st = neon_stype(esize);
-        const char* cop = (op5 == 10u) ? " < 0" : ((op5 == 9u) ? (u ? " <= 0" : " == 0") : (u ? " >= 0" : " > 0"));
-        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(st); tb->put_str(" __a = ("); tb->put_str(st); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); if (__a");
-        tb->put_str(cop); tb->put_str(") __vr |= (uint128)("); tb->put_str(ut); tb->put_str(")(~(");
-        tb->put_str(ut); tb->put_str(")0) << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        const uint32_t cmode = (op5 == 10u) ? 6u : ((op5 == 9u) ? (u ? 7u : 0u) : (u ? 2u : 1u));
+        tb->put_str("    "); tb->put_reg_q(rd); tb->put_str(" = __hex_vcmp(");
+        tb->put_reg_q(rn); tb->put_str(", 0, ");
+        tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize);
+        tb->put_str(", "); tb->put_u64_dec(cmode); tb->put_str(");\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
       return;
@@ -4891,28 +4963,19 @@ static void process_insn(
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        if (is_shl) ctx.neon_helper_mask |= (1u << 5);
+        else ctx.neon_helper_mask |= (is_unsigned ? (1u << 6) : (1u << 7));
         mark_neon_types(ctx, esize, !is_shl && !is_unsigned);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        const char* ct = (!is_shl && !is_unsigned) ? neon_stype(esize) : ut;
-        tb->put_str("    { uint128 __vr = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(ct); tb->put_str(" __a = ("); tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); __vr |= (uint128)(");
-        tb->put_str(ut);
-        if (!is_shl && sh >= esize) {
-          if (is_unsigned) {
-            tb->put_str(")(0u");
-          } else {
-            tb->put_str(")(__a < 0 ? ~("); tb->put_str(ut); tb->put_str(")0 : 0u");
-          }
-        } else {
-          tb->put_str(")(__a "); tb->put_str(is_shl ? "<< " : ">> ");
-          tb->put_u64_dec(sh);
-        }
-        tb->put_str(") << (__k * "); tb->put_u64_dec(esize); tb->put_str("); } ");
-        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        tb->put_str("    ");
+        tb->put_reg_q(rd);
+        tb->put_str(is_shl ? " = __hex_vshl(" : (is_unsigned ? " = __hex_vshr_u(" : " = __hex_vshr_s("));
+        tb->put_reg_q(rn); tb->put_str(", ");
+        tb->put_u64_dec(sh); tb->put_str(", ");
+        tb->put_u64_dec(lanes); tb->put_str(", ");
+        tb->put_u64_dec(esize); tb->put_str(");\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
       return;
@@ -5323,18 +5386,19 @@ static void process_insn(
         } else {
           ctx.mark_fp_written_raw(rd);
         }
-        mark_neon_types(ctx, esize, false);
+        if (is_scalar) mark_neon_types(ctx, esize, false);
+        else { ctx.uses_uint64_t = true; ctx.neon_helper_mask |= (1u << 15); }
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        tb->put_str("    { "); tb->put_str(ut); tb->put_str(" __el = ("); tb->put_str(ut); tb->put_str(")");
-        if (is_gpr) {
-          if (rn == 31u) tb->put_str("0");
-          else tb->put_reg_x(rn);
-        } else {
-          tb->put_str("("); tb->put_reg_q(rn); tb->put_str(" >> "); tb->put_u64_dec(idx * esize); tb->put_str(")");
-        }
         if (is_scalar) {
+          const char* ut = neon_utype(esize);
+          tb->put_str("    { "); tb->put_str(ut); tb->put_str(" __el = ("); tb->put_str(ut); tb->put_str(")");
+          if (is_gpr) {
+            if (rn == 31u) tb->put_str("0");
+            else tb->put_reg_x(rn);
+          } else {
+            tb->put_str("("); tb->put_reg_q(rn); tb->put_str(" >> "); tb->put_u64_dec(idx * esize); tb->put_str(")");
+          }
           tb->put_str("; "); tb->put_reg_q(rd); tb->put_str(" = (uint128)__el; ");
           if (esize == 32u) {
             tb->put_reg_d(rd); tb->put_str(" = (double)__hex_u32_to_f32(__el); }\n");
@@ -5347,11 +5411,14 @@ static void process_insn(
             emit_sync_q_to_d(tb, ctx, rd);
           }
         } else {
-          tb->put_str("; uint128 __vr = 0; for (int __k = 0; __k < ");
-          tb->put_u64_dec(lanes);
-          tb->put_str("; ++__k) __vr |= (uint128)__el << (__k * ");
-          tb->put_u64_dec(esize); tb->put_str("); ");
-          tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+          tb->put_str("    "); tb->put_reg_q(rd); tb->put_str(" = __hex_vdup(");
+          if (is_gpr) {
+            if (rn == 31u) tb->put_str("0");
+            else tb->put_reg_x(rn);
+          } else {
+            tb->put_str("(uint64_t)("); tb->put_reg_q(rn); tb->put_str(" >> "); tb->put_u64_dec(idx * esize); tb->put_str(")");
+          }
+          tb->put_str(", "); tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize); tb->put_str(");\n");
           emit_sync_q_to_d(tb, ctx, rd);
         }
       }
@@ -5507,24 +5574,20 @@ static void process_insn(
     const uint32_t rd = w & 31u;
     if (sz <= 2u) {
       const uint32_t dst_esize = 8u << sz;
-      const uint32_t src_esize = dst_esize * 2u;
       const uint32_t lanes = 64u / dst_esize;
       if (!emit) {
         ctx.mark_q(rn); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
+        ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (1u << 16);
         mark_neon_types(ctx, dst_esize, false);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(dst_esize);
-        tb->put_str("    { uint128 __vr = ");
-        if (is_hi) { tb->put_str("("); tb->put_reg_q(rd); tb->put_str(" & (uint128)0xFFFFFFFFFFFFFFFFULL)"); }
-        else tb->put_str("0");
-        tb->put_str("; for (int __k = 0; __k < "); tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(ut); tb->put_str(" __a = ("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(src_esize);
-        tb->put_str(")); __vr |= (uint128)__a << ("); tb->put_u64_dec(is_hi ? 64u : 0u);
-        tb->put_str(" + __k * "); tb->put_u64_dec(dst_esize); tb->put_str("); } ");
-        tb->put_reg_q(rd); tb->put_str(" = __vr; }\n");
+        tb->put_str("    "); tb->put_reg_q(rd); tb->put_str(" = __hex_vxtn(");
+        if (is_hi) tb->put_reg_q(rd); else tb->put_str("0");
+        tb->put_str(", "); tb->put_reg_q(rn); tb->put_str(", ");
+        tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(dst_esize);
+        tb->put_str(is_hi ? ", 1);\n" : ", 0);\n");
         emit_sync_q_to_d(tb, ctx, rd);
       }
       return;
@@ -5671,22 +5734,23 @@ static void process_insn(
         ctx.mark_fp_written_raw(rd);
         ctx.uses_fp_bitcast = true;
         ctx.uses_uint32 = true;
+        ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (is_addv ? (1u << 8) : (1u << 11));
         mark_neon_types(ctx, esize, !is_addv && !is_unsigned);
       } else if (tb) {
         rec();
-        const char* ut = neon_utype(esize);
-        const char* ct = (!is_addv && !is_unsigned) ? neon_stype(esize) : ut;
-        tb->put_str("    { "); tb->put_str(ct); tb->put_str(" __acc = ("); tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")");
-        tb->put_reg_q(rn); tb->put_str("; for (int __k = 1; __k < "); tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { "); tb->put_str(ct); tb->put_str(" __v = ("); tb->put_str(ct); tb->put_str(")("); tb->put_str(ut); tb->put_str(")(");
-        tb->put_reg_q(rn); tb->put_str(" >> (__k * "); tb->put_u64_dec(esize); tb->put_str(")); ");
         if (is_addv) {
-          tb->put_str("__acc = ("); tb->put_str(ct); tb->put_str(")(__acc + __v); } ");
+          tb->put_str("    { uint32_t __acc = __hex_vaddv(");
+          tb->put_reg_q(rn); tb->put_str(", "); tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize);
+          tb->put_str("); ");
         } else {
-          tb->put_str("if (__v "); tb->put_str(is_min ? "< " : "> "); tb->put_str("__acc) __acc = __v; } ");
+          tb->put_str("    { uint32_t __acc = __hex_vminmaxv(");
+          tb->put_reg_q(rn); tb->put_str(", "); tb->put_u64_dec(lanes); tb->put_str(", "); tb->put_u64_dec(esize);
+          tb->put_str(", "); tb->put_u64_dec(is_unsigned ? 1u : 0u); tb->put_str(", "); tb->put_u64_dec(is_min ? 1u : 0u);
+          tb->put_str("); ");
         }
-        tb->put_reg_q(rd); tb->put_str(" = (uint128)("); tb->put_str(ut); tb->put_str(")__acc; ");
-        tb->put_reg_d(rd); tb->put_str(" = (double)__hex_u32_to_f32((uint32_t)("); tb->put_str(ut); tb->put_str(")__acc); }\n");
+        tb->put_reg_q(rd); tb->put_str(" = __acc; ");
+        tb->put_reg_d(rd); tb->put_str(" = __hex_u32_to_f32(__acc); }\n");
       }
       return;
     }
@@ -5793,10 +5857,10 @@ static void process_insn(
         const char* ut = neon_utype(esize);
         tb->put_str("    { uint128 __v0 = 0, __v1 = 0; for (int __k = 0; __k < ");
         tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) { __v0 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((uintptr_t)(");
+        tb->put_str("; ++__k) { __v0 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((");
         tb->put_reg_x_or_sp(rn); tb->put_str(") + __k * "); tb->put_u64_dec(ebytes * 2u);
         tb->put_str(")) << (__k * "); tb->put_u64_dec(esize);
-        tb->put_str("); __v1 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((uintptr_t)(");
+        tb->put_str("); __v1 |= (uint128)(*("); tb->put_str(ut); tb->put_str(" *)((");
         tb->put_reg_x_or_sp(rn); tb->put_str(") + __k * "); tb->put_u64_dec(ebytes * 2u);
         tb->put_str(" + "); tb->put_u64_dec(ebytes); tb->put_str(")) << (__k * "); tb->put_u64_dec(esize);
         tb->put_str("); } "); tb->put_reg_q(rt); tb->put_str(" = __v0; ");
@@ -6683,7 +6747,7 @@ static void process_insn(
         tb->put_str(ut);
         tb->put_str(" __v = *(");
         tb->put_str(ut);
-        tb->put_str(" *)((uintptr_t)(");
+        tb->put_str(" *)((");
         tb->put_reg_x_or_sp(rn);
         tb->put_str(")); uint128 __vr = 0; for (int __k = 0; __k < ");
         tb->put_u64_dec(lanes);
@@ -6876,7 +6940,7 @@ static void process_insn(
               tb->put_u64_dec(r);
               tb->put_str(" |= (uint128)(*(");
               tb->put_str(ut);
-              tb->put_str(" *)((uintptr_t)(");
+              tb->put_str(" *)((");
               tb->put_reg_x_or_sp(rn);
               tb->put_str(") + (__k * ");
               tb->put_u64_dec(struct_n);
@@ -6908,7 +6972,7 @@ static void process_insn(
             for (uint32_t r = 0u; r < struct_n; ++r) {
               tb->put_str("*(");
               tb->put_str(ut);
-              tb->put_str(" *)((uintptr_t)(");
+              tb->put_str(" *)((");
               tb->put_reg_x_or_sp(rn);
               tb->put_str(") + (__k * ");
               tb->put_u64_dec(struct_n);
@@ -7101,20 +7165,16 @@ static void process_insn(
         ctx.mark_q(rn); ctx.mark_q(rd);
         ctx.mark_fp_written_raw(rd);
         ctx.uses_uint64_t = true;
+        ctx.neon_helper_mask |= (1u << 9);
         mark_neon_types(ctx, esize, false);
       } else if (tb) {
         rec();
-        tb->put_str("    { uint64_t __s = 0; for (int __k = 0; __k < ");
-        tb->put_u64_dec(lanes);
-        tb->put_str("; ++__k) __s += (uint64_t)(");
-        tb->put_str(neon_utype(esize));
-        tb->put_str(")(");
-        tb->put_reg_q(rn);
-        tb->put_str(" >> (__k * ");
-        tb->put_u64_dec(esize);
-        tb->put_str(")); ");
+        tb->put_str("    ");
         tb->put_reg_q(rd);
-        tb->put_str(" = (uint128)__s; }\n");
+        tb->put_str(" = (uint128)__hex_vaddlv(");
+        tb->put_reg_q(rn); tb->put_str(", ");
+        tb->put_u64_dec(lanes); tb->put_str(", ");
+        tb->put_u64_dec(esize); tb->put_str(");\n");
         emit_sync_q_to_d(tb, ctx, rd, sz == 2u);
       }
       return;
@@ -7202,7 +7262,7 @@ static void process_insn(
         if (is_fp) {
           if (opc == 2u) {
             tb->put_reg_q(rt);
-            tb->put_str(" = *(uint128 *)((uintptr_t)(&global_");
+            tb->put_str(" = *(uint128 *)((&global_");
             tb->put_u64_hex(target, true);
             tb->put_str("));\n");
             emit_sync_q_to_d(tb, ctx, rt);
@@ -7339,6 +7399,162 @@ static void process_insn(
           ctx.clear_adrp(rt);
         }
         tb->put_str(" }\n");
+      }
+      return;
+    }
+  }
+
+  // PRFM (literal) prefetch: semantic no-op
+  if ((w & 0xFF000000u) == 0xD8000000u) {
+    return;
+  }
+
+  // HINT / BTI / PAC / AUT hints: semantic no-op
+  if ((w & 0xFFFFF01Fu) == 0xD503201Fu) {
+    return;
+  }
+
+  // Barriers: DSB / DMB / ISB (0xD503309F..0xD5033FDF)
+  if ((w & 0xFFFFF09Fu) == 0xD503309Fu) {
+    if (emit && tb) {
+      rec();
+      tb->put_str("    __sync_synchronize();\n");
+    }
+    return;
+  }
+
+  // CLREX (0xD503305F..0xD5033F5F)
+  if ((w & 0xFFFFF0FFu) == 0xD503305Fu) {
+    if (emit && tb) {
+      rec();
+      tb->put_str("    (void)0; /* clrex */\n");
+    }
+    return;
+  }
+
+  // MRS Xt, <sysreg> (e.g. TPIDR_EL0 = 0xD53BD040 | Rt)
+  if ((w & 0xFFF00000u) == 0xD5300000u) {
+    const uint32_t rt = w & 31u;
+    if (!emit) {
+      if (rt < 31u) ctx.mark_gpr_write(rt, true);
+    } else if (tb && rt < 31u) {
+      rec();
+      ctx.clear_adrp(rt);
+      tb->put_str("    ");
+      tb->put_reg_x(rt);
+      tb->put_str(" = 0ULL; /* mrs */\n");
+    }
+    return;
+  }
+
+  // MSR <sysreg>, Xt and SYS / SYSL
+  if ((w & 0xFFF00000u) == 0xD5100000u || (w & 0xFFF80000u) == 0xD5080000u) {
+    if (emit && tb) {
+      rec();
+      tb->put_str("    (void)0; /* sys */\n");
+    }
+    return;
+  }
+
+  // NEON ADDP Vd.<T>, Vn.<T>, Vm.<T>: 0 Q 0 01110 size 1 Rm 10111 1 Rn Rd
+  if ((w & 0xBF20FC00u) == 0x0E20BC00u) {
+    const bool q128 = ((w >> 30u) & 1u) != 0u;
+    const uint32_t sz = (w >> 22u) & 3u;
+    if (sz <= 2u || (sz == 3u && q128)) {
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      const uint32_t bw = 8u << sz;
+      const uint32_t lanes = (q128 ? 128u : 64u) / bw;
+      const uint32_t half = lanes / 2u;
+      if (!emit) {
+        ctx.uses_uint128 = true;
+        ctx.uses_uint64_t = true;
+        ctx.mark_q(rn);
+        ctx.mark_q(rm);
+        ctx.mark_q_write(rd);
+        ctx.fp_written |= (1u << rd);
+      } else if (tb) {
+        rec();
+        ctx.uses_uint128 = true;
+        tb->put_str("    { uint128 __r = 0; uint64_t __m = ");
+        if (bw == 64u) tb->put_str("~0ULL");
+        else { tb->put_str("((1ULL << "); tb->put_u64_dec(bw); tb->put_str(") - 1ULL)"); }
+        tb->put_str("; for (int __i = 0; __i < ");
+        tb->put_u64_dec(half);
+        tb->put_str("; ++__i) { uint64_t __a = (uint64_t)(");
+        tb->put_reg_q(rn);
+        tb->put_str(" >> (2 * __i * ");
+        tb->put_u64_dec(bw);
+        tb->put_str(")) & __m; uint64_t __b = (uint64_t)(");
+        tb->put_reg_q(rn);
+        tb->put_str(" >> ((2 * __i + 1) * ");
+        tb->put_u64_dec(bw);
+        tb->put_str(")) & __m; __r |= (uint128)((__a + __b) & __m) << (__i * ");
+        tb->put_u64_dec(bw);
+        tb->put_str("); uint64_t __c = (uint64_t)(");
+        tb->put_reg_q(rm);
+        tb->put_str(" >> (2 * __i * ");
+        tb->put_u64_dec(bw);
+        tb->put_str(")) & __m; uint64_t __d = (uint64_t)(");
+        tb->put_reg_q(rm);
+        tb->put_str(" >> ((2 * __i + 1) * ");
+        tb->put_u64_dec(bw);
+        tb->put_str(")) & __m; __r |= (uint128)((__c + __d) & __m) << ((__i + ");
+        tb->put_u64_dec(half);
+        tb->put_str(") * ");
+        tb->put_u64_dec(bw);
+        tb->put_str("); } ");
+        tb->put_reg_q(rd);
+        tb->put_str(" = __r; }\n");
+        emit_sync_q_to_d(tb, ctx, rd, true);
+      }
+      return;
+    }
+  }
+
+  // NEON MUL (by element): 0 Q 0 01111 size L M Rm 1000 H 0 Rn Rd
+  if ((w & 0xBF00F400u) == 0x0F008000u) {
+    const bool q128 = ((w >> 30u) & 1u) != 0u;
+    const uint32_t sz = (w >> 22u) & 3u;
+    if (sz == 1u || sz == 2u) {
+      const uint32_t L = (w >> 21u) & 1u;
+      const uint32_t M = (w >> 20u) & 1u;
+      const uint32_t rm = (w >> 16u) & 15u;
+      const uint32_t H = (w >> 11u) & 1u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      const uint32_t bw = 8u << sz;
+      const uint32_t lanes = (q128 ? 128u : 64u) / bw;
+      const uint32_t idx = (sz == 1u) ? ((H << 2u) | (L << 1u) | M) : ((H << 1u) | L);
+      if (!emit) {
+        ctx.uses_uint128 = true;
+        ctx.uses_uint64_t = true;
+        ctx.mark_q(rn);
+        ctx.mark_q(rm);
+        ctx.mark_q_write(rd);
+        ctx.fp_written |= (1u << rd);
+      } else if (tb) {
+        rec();
+        ctx.uses_uint128 = true;
+        tb->put_str("    { uint128 __r = 0; uint64_t __m = (1ULL << ");
+        tb->put_u64_dec(bw);
+        tb->put_str(") - 1ULL; uint64_t __e = (uint64_t)(");
+        tb->put_reg_q(rm);
+        tb->put_str(" >> ");
+        tb->put_u64_dec(idx * bw);
+        tb->put_str(") & __m; for (int __i = 0; __i < ");
+        tb->put_u64_dec(lanes);
+        tb->put_str("; ++__i) { uint64_t __a = (uint64_t)(");
+        tb->put_reg_q(rn);
+        tb->put_str(" >> (__i * ");
+        tb->put_u64_dec(bw);
+        tb->put_str(")) & __m; __r |= (uint128)((__a * __e) & __m) << (__i * ");
+        tb->put_u64_dec(bw);
+        tb->put_str("); } ");
+        tb->put_reg_q(rd);
+        tb->put_str(" = __r; }\n");
+        emit_sync_q_to_d(tb, ctx, rd, true);
       }
       return;
     }
@@ -10960,7 +11176,7 @@ static uint32_t scan_arm64_jumptables(
           if (didx <= i) has_back_edge[didx] = 1u;
         }
       }
-    } else if (!has_rel_add && !has_bounds && !has_table_va) {
+    } else if (!has_rel_add && !has_table_va) {
       // No jump-table pattern: treat as external indirect tail call (vtable / GOT / funcptr).
       jt.is_indirect_tail = true;
     }
@@ -10988,7 +11204,7 @@ static void analyze_sp_promotion(
 
   // Step 1: Forward constant SP-delta propagation across the CFG.
   bool converged = false;
-  for (uint32_t iter = 0u; iter < 32u; ++iter) {
+  for (uint32_t iter = 0u; iter < 128u; ++iter) {
     bool changed = false;
     for (uint32_t i = 0u; i < word_count; ++i) {
       if (sp_off[i] == kUnvisited) continue;
@@ -11010,7 +11226,20 @@ static void analyze_sp_promotion(
       } else if ((w & 0x1F800000u) == 0x12000000u && ((w >> 29u) & 3u) != 3u && (w & 31u) == 31u) {
         return;  // logical imm writing sp
       } else if ((w & 0x1FE00000u) == 0x0B200000u && (((w >> 5u) & 31u) == 31u || (((w >> 29u) & 1u) == 0u && (w & 31u) == 31u))) {
-        return;  // extended reg add/sub touching sp
+        const bool is_sub = ((w >> 30u) & 1u) != 0u;
+        const bool sets_flags = ((w >> 29u) & 1u) != 0u;
+        const uint32_t rm = (w >> 16u) & 31u;
+        const uint32_t option = (w >> 13u) & 7u;
+        const uint32_t imm3 = (w >> 10u) & 7u;
+        const uint32_t rn = (w >> 5u) & 31u;
+        const uint32_t rd = w & 31u;
+        uint64_t cval = 0ULL;
+        if (!sets_flags && rn == 31u && rd == 31u && (option == 2u || option == 3u) && imm3 == 0u &&
+            resolve_const_reg_before(words, i, rm, &cval) && cval <= 0x100000ULL) {
+          next_off += is_sub ? -static_cast<int64_t>(cval) : static_cast<int64_t>(cval);
+        } else {
+          return;  // extended reg add/sub touching sp
+        }
       } else if ((w & 0x3A000000u) == 0x28000000u) {
         const uint32_t mode = (w >> 23u) & 3u;
         const uint32_t rn = (w >> 5u) & 31u;
@@ -11273,7 +11502,7 @@ static void analyze_sp_promotion(
       }
       const uint32_t rt = w & 31u;
       const uint32_t rt2 = (w >> 10u) & 31u;
-      if (!valid) {
+      if (!valid || (bits > 64u && !(is_fp && bits == 128u))) {
         unpromoted_sp_access = true;
         continue;
       }
@@ -11422,6 +11651,8 @@ static void analyze_sp_promotion(
         if (out->slots[i].width == 1u) ctx.uses_uint8 = true;
         else if (out->slots[i].width == 2u) ctx.uses_uint16 = true;
         else if (out->slots[i].width == 4u) ctx.uses_uint32 = true;
+      } else if (out->slots[i].width == 16u) {
+        ctx.uses_uint128 = true;
       } else if (out->slots[i].live_in_arg) {
         ctx.uses_fp_bitcast = true;
         if (out->slots[i].width == 4u) ctx.uses_uint32 = true;
@@ -13457,6 +13688,7 @@ HexStatus try_emit_arm64_general(
   // Analyze non-escaping [sp, #const] stack slots for local variable promotion.
   SpPromoState sp_promo{};
   analyze_sp_promotion(words, word_count, base_addr, jts, jt_count, ctx, work_arena, &sp_promo);
+  ctx.words = words;
   ctx.sp_promo = sp_promo.active ? &sp_promo : nullptr;
   const uint32_t stack_arg_count = sp_promo.stack_arg_count;
   if (stack_arg_count > 0u) {
@@ -13490,6 +13722,8 @@ HexStatus try_emit_arm64_general(
         "extern double sqrt(double); extern double ceil(double); extern double floor(double); "
         "extern double trunc(double); extern double round(double); extern double rint(double);\n");
   }
+  uint32_t fp_helper_line_off = 0u;
+  uint32_t fp_helper_line_len = 0u;
   if (ctx.uses_fp_bitcast) {
     tb.put_str(
         "#ifndef __HEX_UNUSED\n"
@@ -13500,12 +13734,118 @@ HexStatus try_emit_arm64_general(
         "#endif\n"
         "#endif\n"
         "#ifndef __HEX_FP_BITCAST_HELPERS\n"
-        "#define __HEX_FP_BITCAST_HELPERS\n"
-        "static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u) { union { uint32_t i; float f; } v; v.i = u; return v.f; }\n"
-        "static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u) { union { uint64_t i; double d; } v; v.i = u; return v.d; }\n"
-        "static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f) { union { uint32_t i; float f; } v; v.f = f; return v.i; }\n"
-        "static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d) { union { uint64_t i; double d; } v; v.d = d; return v.i; }\n"
+        "#define __HEX_FP_BITCAST_HELPERS\n");
+    fp_helper_line_off = tb.len;
+    tb.put_str(
+        "static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;} static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u){union{uint64_t i;double d;}v;v.i=u;return v.d;} static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f){union{uint32_t i;float f;}v;v.f=f;return v.i;} static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}\n");
+    fp_helper_line_len = tb.len - fp_helper_line_off;
+    tb.put_str("#endif\n");
+  }
+  if (ctx.neon_helper_mask != 0u) {
+    tb.put_str(
+        "#ifndef __HEX_UNUSED\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "#define __HEX_UNUSED __attribute__((unused))\n"
+        "#else\n"
+        "#define __HEX_UNUSED\n"
+        "#endif\n"
         "#endif\n");
+    if (ctx.neon_helper_mask & (1u << 0)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VADD\n#define __HEX_NEON_VADD\n"
+          "static inline __HEX_UNUSED uint128 __hex_vadd(uint128 a, uint128 b, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(a >> s) + (uint64_t)(b >> s)) & m)) << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 1)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VSUB\n#define __HEX_NEON_VSUB\n"
+          "static inline __HEX_UNUSED uint128 __hex_vsub(uint128 a, uint128 b, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(a >> s) - (uint64_t)(b >> s)) & m)) << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 2)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VMUL\n#define __HEX_NEON_VMUL\n"
+          "static inline __HEX_UNUSED uint128 __hex_vmul(uint128 a, uint128 b, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(a >> s) * (uint64_t)(b >> s)) & m)) << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 3)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VMLA\n#define __HEX_NEON_VMLA\n"
+          "static inline __HEX_UNUSED uint128 __hex_vmla(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(c >> s) + (uint64_t)(a >> s) * (uint64_t)(b >> s)) & m)) << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 4)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VMLS\n#define __HEX_NEON_VMLS\n"
+          "static inline __HEX_UNUSED uint128 __hex_vmls(uint128 c, uint128 a, uint128 b, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(c >> s) - (uint64_t)(a >> s) * (uint64_t)(b >> s)) & m)) << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 5)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VSHL\n#define __HEX_NEON_VSHL\n"
+          "static inline __HEX_UNUSED uint128 __hex_vshl(uint128 a, int sh, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; r |= (uint128)((((uint64_t)(a >> s) << sh) & m)) << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 6)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VSHRU\n#define __HEX_NEON_VSHRU\n"
+          "static inline __HEX_UNUSED uint128 __hex_vshr_u(uint128 a, int sh, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t v = sh >= w ? 0ULL : (((uint64_t)(a >> s) & m) >> sh); r |= (uint128)v << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 7)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VSHRS\n#define __HEX_NEON_VSHRS\n"
+          "static inline __HEX_UNUSED uint128 __hex_vshr_s(uint128 a, int sh, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t u = (uint64_t)(a >> s) & m; int64_t sv = w == 64 ? (int64_t)u : ((int64_t)(u << (64 - w)) >> (64 - w)); uint64_t v = sh >= w ? (sv < 0 ? m : 0ULL) : ((uint64_t)(sv >> sh) & m); r |= (uint128)v << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 8)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VADDV\n#define __HEX_NEON_VADDV\n"
+          "static inline __HEX_UNUSED uint32_t __hex_vaddv(uint128 a, int n, int w) { uint64_t r = 0, m = (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) r = (r + ((uint64_t)(a >> (k * w)) & m)) & m; return (uint32_t)r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 9)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VADDLV\n#define __HEX_NEON_VADDLV\n"
+          "static inline __HEX_UNUSED uint64_t __hex_vaddlv(uint128 a, int n, int w) { uint64_t r = 0, m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) r += (uint64_t)(a >> (k * w)) & m; return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 11)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VMINMAXV\n#define __HEX_NEON_VMINMAXV\n"
+          "static inline __HEX_UNUSED uint32_t __hex_vminmaxv(uint128 a, int n, int w, int uns, int is_min) { uint64_t m = (1ULL << w) - 1ULL, acc = (uint64_t)a & m; for (int k = 1; k < n; ++k) { uint64_t u = (uint64_t)(a >> (k * w)) & m; int take; if (uns) { take = is_min ? (u < acc) : (u > acc); } else { int64_t sa = (int64_t)(acc << (64 - w)) >> (64 - w), su = (int64_t)(u << (64 - w)) >> (64 - w); take = is_min ? (su < sa) : (su > sa); } if (take) acc = u; } return (uint32_t)acc; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 12)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VABSNEG\n#define __HEX_NEON_VABSNEG\n"
+          "static inline __HEX_UNUSED uint128 __hex_vabsneg(uint128 a, int n, int w, int is_neg) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t u = (uint64_t)(a >> s) & m; int64_t sv = w == 64 ? (int64_t)u : ((int64_t)(u << (64 - w)) >> (64 - w)); uint64_t res = (is_neg || sv < 0) ? ((0ULL - u) & m) : u; r |= (uint128)res << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 13)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VCMP\n#define __HEX_NEON_VCMP\n"
+          "static inline __HEX_UNUSED uint128 __hex_vcmp(uint128 a, uint128 b, int n, int w, int mode) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (uint64_t)(a >> s) & m, ub = (uint64_t)(b >> s) & m; int64_t sa = w == 64 ? (int64_t)ua : ((int64_t)(ua << (64 - w)) >> (64 - w)), sb = w == 64 ? (int64_t)ub : ((int64_t)(ub << (64 - w)) >> (64 - w)); int hit = mode == 0 ? (ua == ub) : mode == 1 ? (sa > sb) : mode == 2 ? (sa >= sb) : mode == 3 ? (ua > ub) : mode == 4 ? (ua >= ub) : mode == 5 ? ((ua & ub) != 0) : mode == 6 ? (sa < 0) : (sa <= 0); if (hit) r |= (uint128)m << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 14)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VMINMAX\n#define __HEX_NEON_VMINMAX\n"
+          "static inline __HEX_UNUSED uint128 __hex_vminmax(uint128 a, uint128 b, int n, int w, int uns, int is_min) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) { int s = k * w; uint64_t ua = (uint64_t)(a >> s) & m, ub = (uint64_t)(b >> s) & m; int take; if (uns) { take = is_min ? (ua < ub) : (ua > ub); } else { int64_t sa = w == 64 ? (int64_t)ua : ((int64_t)(ua << (64 - w)) >> (64 - w)), sb = w == 64 ? (int64_t)ub : ((int64_t)(ub << (64 - w)) >> (64 - w)); take = is_min ? (sa < sb) : (sa > sb); } r |= (uint128)(take ? ua : ub) << s; } return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 15)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VDUP\n#define __HEX_NEON_VDUP\n"
+          "static inline __HEX_UNUSED uint128 __hex_vdup(uint64_t el, int n, int w) { uint128 r = 0; uint64_t m = w == 64 ? ~0ULL : (1ULL << w) - 1ULL; uint64_t v = el & m; for (int k = 0; k < n; ++k) r |= (uint128)v << (k * w); return r; }\n"
+          "#endif\n");
+    }
+    if (ctx.neon_helper_mask & (1u << 16)) {
+      tb.put_str(
+          "#ifndef __HEX_NEON_VXTN\n#define __HEX_NEON_VXTN\n"
+          "static inline __HEX_UNUSED uint128 __hex_vxtn(uint128 dst, uint128 src, int n, int w, int hi) { uint128 r = hi ? (dst & (uint128)0xFFFFFFFFFFFFFFFFULL) : 0; uint64_t m = (1ULL << w) - 1ULL; for (int k = 0; k < n; ++k) r |= (uint128)(((uint64_t)(src >> (k * w * 2))) & m) << ((hi ? 64 : 0) + k * w); return r; }\n"
+          "#endif\n");
+    }
   }
 
   // Emit external globals.
@@ -13772,9 +14112,9 @@ HexStatus try_emit_arm64_general(
           }
           if (is_promoted) continue;
           if (s == 0u) {
-            dst.put_str("    *(uint64_t*)(uintptr_t)sp = a9;\n");
+            dst.put_str("    *(uint64_t*)sp = a9;\n");
           } else {
-            dst.put_str("    *(uint64_t*)(uintptr_t)(sp + ");
+            dst.put_str("    *(uint64_t*)(sp + ");
             dst.put_u64_dec(static_cast<uint64_t>(arg_off));
             dst.put_str(") = a");
             dst.put_u64_dec(9u + s);
@@ -13789,15 +14129,21 @@ HexStatus try_emit_arm64_general(
       for (uint32_t s = 0u; s < sp_promo.slot_count; ++s) {
         if (sp_promo.slots[s].conflicted) continue;
         if (sp_promo.slots[s].is_fp) {
-          dst.put_str(sp_promo.slots[s].width == 4u ? "    float " : "    double ");
-          emit_local_sp_name(dst, sp_promo.slots[s].slot_id);
-          if (sp_promo.slots[s].live_in_arg) {
-            const uint32_t arg_num = 9u + static_cast<uint32_t>(sp_promo.slots[s].canon_off >> 3u);
-            dst.put_str(sp_promo.slots[s].width == 4u ? " = __hex_u32_to_f32((uint32_t)a" : " = __hex_u64_to_f64((uint64_t)a");
-            dst.put_u64_dec(arg_num);
-            dst.put_str(");\n");
+          if (sp_promo.slots[s].width == 16u) {
+            dst.put_str("    uint128 ");
+            emit_local_sp_name(dst, sp_promo.slots[s].slot_id);
+            dst.put_str(" = 0;\n");
           } else {
-            dst.put_str(sp_promo.slots[s].width == 4u ? " = 0.0f;\n" : " = 0.0;\n");
+            dst.put_str(sp_promo.slots[s].width == 4u ? "    float " : "    double ");
+            emit_local_sp_name(dst, sp_promo.slots[s].slot_id);
+            if (sp_promo.slots[s].live_in_arg) {
+              const uint32_t arg_num = 9u + static_cast<uint32_t>(sp_promo.slots[s].canon_off >> 3u);
+              dst.put_str(sp_promo.slots[s].width == 4u ? " = __hex_u32_to_f32((uint32_t)a" : " = __hex_u64_to_f64((uint64_t)a");
+              dst.put_u64_dec(arg_num);
+              dst.put_str(");\n");
+            } else {
+              dst.put_str(sp_promo.slots[s].width == 4u ? " = 0.0f;\n" : " = 0.0;\n");
+            }
           }
         } else {
           if (sp_promo.slots[s].width == 1u) dst.put_str("    uint8_t ");
@@ -14240,6 +14586,53 @@ HexStatus try_emit_arm64_general(
     }
   }
   tb.put_str("}\n");
+  if (!tb.overflow && fp_helper_line_len > 0u && body_start_off > fp_helper_line_off + fp_helper_line_len && tb.len > body_start_off) {
+    auto body_has = [&](const char* needle) -> bool {
+      uint32_t nlen = 0u;
+      while (needle[nlen] != '\0') ++nlen;
+      if (nlen == 0u || tb.len < body_start_off + nlen) return false;
+      const char* hay = tb.data + body_start_off;
+      const uint32_t hlen = tb.len - body_start_off;
+      for (uint32_t i = 0u; i + nlen <= hlen; ++i) {
+        bool ok = true;
+        for (uint32_t j = 0u; j < nlen; ++j) {
+          if (hay[i + j] != needle[j]) { ok = false; break; }
+        }
+        if (ok) return true;
+      }
+      return false;
+    };
+    const bool u0 = body_has("__hex_u32_to_f32");
+    const bool u1 = body_has("__hex_u64_to_f64");
+    const bool u2 = body_has("__hex_f32_to_u32");
+    const bool u3 = body_has("__hex_f64_to_u64");
+    if (!(u0 && u1 && u2 && u3)) {
+      char fp_buf[512];
+      TextBuf fp_tb{fp_buf, sizeof(fp_buf), 0u, 1u, false, nullptr, 0u, 0u};
+      bool first = true;
+      auto add_h = [&](const char* h) {
+        if (!first) fp_tb.put_char(' ');
+        fp_tb.put_str(h);
+        first = false;
+      };
+      if (u0) add_h("static inline __HEX_UNUSED float __hex_u32_to_f32(uint32_t u){union{uint32_t i;float f;}v;v.i=u;return v.f;}");
+      if (u1) add_h("static inline __HEX_UNUSED double __hex_u64_to_f64(uint64_t u){union{uint64_t i;double d;}v;v.i=u;return v.d;}");
+      if (u2) add_h("static inline __HEX_UNUSED uint32_t __hex_f32_to_u32(float f){union{uint32_t i;float f;}v;v.f=f;return v.i;}");
+      if (u3) add_h("static inline __HEX_UNUSED uint64_t __hex_f64_to_u64(double d){union{uint64_t i;double d;}v;v.d=d;return v.i;}");
+      fp_tb.put_char('\n');
+      if (!fp_tb.overflow && fp_tb.len < fp_helper_line_len) {
+        const uint32_t removed = fp_helper_line_len - fp_tb.len;
+        hex::mem_copy(tb.data + fp_helper_line_off, fp_tb.data, fp_tb.len);
+        const uint32_t tail_off = fp_helper_line_off + fp_helper_line_len;
+        const uint32_t tail_len = tb.len - tail_off;
+        char* dst_t = tb.data + fp_helper_line_off + fp_tb.len;
+        const char* src_t = tb.data + tail_off;
+        for (uint32_t k = 0u; k < tail_len; ++k) dst_t[k] = src_t[k];
+        tb.len -= removed;
+        tb.data[tb.len] = '\0';
+      }
+    }
+  }
   if (tb.overflow || tb.len == 0u) return HEX_ERR_OOM;
 
   // Trim trailing newline to match hex-ida convention.

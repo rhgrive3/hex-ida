@@ -243,16 +243,22 @@
       : (pos, len) => readFileBlock(ctx.file, regionFileOffset, pos, len);
     const maybeYield = createYielder(16);
 
+    const fnOffsets = new Array(fnStarts.length);
+    for (let i = 0; i < fnStarts.length; i++) fnOffsets[i] = Number(fnStarts[i] - regionVm);
+    const activeFuncs = fnOffsets.length > 0 ? new Uint8Array(fnOffsets.length + 1) : null;
+
     const edgeTargets = new Map();
     const targetSet = new Set();
     const crossChunkForwardSet = new Set();
 
     let nextFunctionStart = 0;
-    let currentFunctionStart = null;
+    let currentFuncStartOff = -1;
+    let currentFuncBucket = 0;
     let pos = chunkStart;
 
-    // Pass 1: fast bitmask scan collecting local backward loop edges AND
-    // cross-chunk forward branch/call targets.
+    // Pass 1: fast 32-bit bitmask pre-filter collecting local backward loop edges
+    // AND cross-chunk forward branch/call targets (~98% non-branch words skipped
+    // without BigInt allocation).
     while (pos < chunkEnd) {
       if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
       const want = Math.min(STREAM_SCAN_BLOCK, chunkEnd - pos);
@@ -262,33 +268,33 @@
       const dv = new DataView(blk.buffer, blk.byteOffset, count * 4);
       for (let i = 0; i < count; i++) {
         const word = dv.getUint32(i * 4, true);
-        const pc = regionVm + BigInt(pos + i * 4);
-        while (nextFunctionStart < fnStarts.length && fnStarts[nextFunctionStart] <= pc) {
-          currentFunctionStart = fnStarts[nextFunctionStart++];
-        }
-        if (Words.isCondBranch(word)) {
-          const target = Words.condBranchTarget(word, pc);
+        let branchKind = 0; // 1 = cond, 2 = branch, 3 = call
+        if (Words.isCondBranch(word)) branchKind = 1;
+        else if (Words.isBranchImm(word)) branchKind = 2;
+        else if (Words.isCallImm(word)) branchKind = 3;
+        else continue;
+
+        const byteOff = pos + i * 4;
+        const pc = regionVm + BigInt(byteOff);
+        if (branchKind !== 3) {
+          while (nextFunctionStart < fnOffsets.length && fnOffsets[nextFunctionStart] <= byteOff) {
+            currentFuncStartOff = fnOffsets[nextFunctionStart++];
+            currentFuncBucket = nextFunctionStart;
+          }
+          const target = branchKind === 1 ? Words.condBranchTarget(word, pc) : Words.branchImm26(word, pc);
           if (target != null) {
-            if (target >= chunkStartVm && target <= pc &&
-                (currentFunctionStart == null || target >= currentFunctionStart)) {
-              edgeTargets.set(pc, target);
-              targetSet.add(target);
+            if (target >= chunkStartVm && target <= pc) {
+              const targetOff = Number(target - regionVm);
+              if (currentFuncStartOff < 0 || targetOff >= currentFuncStartOff) {
+                edgeTargets.set(byteOff, targetOff);
+                targetSet.add(targetOff);
+                if (activeFuncs) activeFuncs[currentFuncBucket] = 1;
+              }
             } else if (target > pc + 4n && target >= chunkEndVm && target < regionEndVm) {
               crossChunkForwardSet.add(target);
             }
           }
-        } else if (Words.isBranchImm(word)) {
-          const target = Words.branchImm26(word, pc);
-          if (target != null) {
-            if (target >= chunkStartVm && target <= pc &&
-                (currentFunctionStart == null || target >= currentFunctionStart)) {
-              edgeTargets.set(pc, target);
-              targetSet.add(target);
-            } else if (target > pc + 4n && target >= chunkEndVm && target < regionEndVm) {
-              crossChunkForwardSet.add(target);
-            }
-          }
-        } else if (Words.isCallImm(word)) {
+        } else {
           const target = Words.branchImm26(word, pc);
           if (target != null && target > pc + 4n && target >= chunkEndVm && target < regionEndVm) {
             crossChunkForwardSet.add(target);
@@ -306,62 +312,161 @@
       await maybeYield();
     }
 
-    // Pass 2: compute local loop kills ONLY if local backward targets exist.
+    // Pass 2: compute local loop kills ONLY for functions containing backward targets.
     const entries = new Map();
     if (targetSet.size > 0) {
+      const alignUpInChunk = (off) => {
+        const rel = off - chunkStart;
+        if (rel <= 0) return chunkStart;
+        const rem = rel % 4;
+        return rem === 0 ? off : off + (4 - rem);
+      };
+      const activeRanges = [];
+      if (activeFuncs) {
+        for (let b = 0; b < activeFuncs.length; b++) {
+          if (!activeFuncs[b]) continue;
+          const rawStart = b === 0 ? chunkStart : fnOffsets[b - 1];
+          const rawEnd = b < fnOffsets.length ? fnOffsets[b] : chunkEnd;
+          const start = alignUpInChunk(rawStart);
+          const end = Math.min(chunkEnd, alignUpInChunk(rawEnd));
+          if (start < end) activeRanges.push({ start, end });
+        }
+      } else {
+        activeRanges.push({ start: chunkStart, end: chunkEnd });
+      }
+
       const K = Words.KIND;
       const values = new Array(32).fill(null);
-      const lastWrite = new Array(32).fill(null);
+      const lastWrite = new Float64Array(32);
+      lastWrite.fill(-1);
       const targetValues = new Map();
-      nextFunctionStart = 0;
-      currentFunctionStart = null;
+      let rangeIdx = 0;
       pos = chunkStart;
 
-      while (pos < chunkEnd) {
+      while (pos < chunkEnd && rangeIdx < activeRanges.length) {
         if (isCancelled && isCancelled()) return { cancelled: true, __transfer: [] };
         const want = Math.min(STREAM_SCAN_BLOCK, chunkEnd - pos);
+        while (rangeIdx < activeRanges.length && activeRanges[rangeIdx].end <= pos) rangeIdx++;
+        if (rangeIdx >= activeRanges.length) break;
+        if (activeRanges[rangeIdx].start >= pos + want) {
+          pos += want;
+          if (onProgress) {
+            const p2Done = chunkLen > 0
+              ? Math.min(chunkLen, pass1Budget + Math.floor(((pos - chunkStart) / chunkLen) * pass2Budget))
+              : chunkLen;
+            reportProgress(p2Done, entries.size + crossChunkForwardSet.size);
+          }
+          continue;
+        }
+
         const blk = await readBlock(pos, want);
         if (blk.length < 4) break;
         const count = Math.floor(blk.length / 4);
+        const blockEnd = pos + count * 4;
         const dv = new DataView(blk.buffer, blk.byteOffset, count * 4);
-        for (let i = 0; i < count; i++) {
-          const word = dv.getUint32(i * 4, true);
-          const pc = regionVm + BigInt(pos + i * 4);
-          while (nextFunctionStart < fnStarts.length && fnStarts[nextFunctionStart] <= pc) {
-            currentFunctionStart = fnStarts[nextFunctionStart++];
+
+        while (rangeIdx < activeRanges.length && activeRanges[rangeIdx].start < blockEnd) {
+          const seg = activeRanges[rangeIdx];
+          const lo = seg.start > pos ? seg.start : pos;
+          const hi = seg.end < blockEnd ? seg.end : blockEnd;
+          if (lo === seg.start) {
             values.fill(null);
-            lastWrite.fill(null);
+            lastWrite.fill(-1);
             targetValues.clear();
           }
-          if (targetSet.has(pc)) targetValues.set(pc, values.slice());
+          for (let byteOff = lo; byteOff < hi; byteOff += 4) {
+            const word = dv.getUint32(byteOff - pos, true);
+            if (targetSet.has(byteOff)) targetValues.set(byteOff, values.slice());
 
-          const kind = Words.classifyWord(word);
-          noteLoopProvenanceState(word, kind, pc, lastWrite, values, Words, writesLowReg);
-
-          const target = edgeTargets.get(pc);
-          if (target != null) {
-            const before = targetValues.get(target);
-            let killMask = 0;
-            for (let reg = 0; reg < 32; reg++) {
-              const at = lastWrite[reg];
-              if (at == null || at < target) continue;
-              const prior = before ? before[reg] : null;
-              if (prior == null || values[reg] !== prior) {
-                killMask = (killMask | (1 << reg)) >>> 0;
+            const kind = Words.classifyWord(word);
+            if (kind === K.CALL || kind === K.INDCALL) {
+              for (let reg = 0; reg <= 18; reg++) { values[reg] = null; lastWrite[reg] = byteOff; }
+              values[30] = null;
+              lastWrite[30] = byteOff;
+            } else if ((word & 0x1f000000) === 0x10000000) {
+              const rel = Words.pcRelTarget(word, regionVm + BigInt(byteOff));
+              if (rel) {
+                const r = rel.reg;
+                if (r >= 0 && r < 32) { values[r] = rel.value; lastWrite[r] = byteOff; }
+              }
+            } else {
+              const pair = Words.pairedOffset(word);
+              if (pair) {
+                if (!pair.load && !pair.store) {
+                  const r = pair.rd;
+                  if (r >= 0 && r < 32) {
+                    const rnVal = values[pair.rn];
+                    values[r] = rnVal != null ? rnVal + pair.imm : null;
+                    if (r !== pair.rn) lastWrite[r] = byteOff;
+                  }
+                } else if (pair.load && pair.gpDest !== false) {
+                  const r = pair.rd;
+                  if (r >= 0 && r < 32) { values[r] = null; lastWrite[r] = byteOff; }
+                }
+              } else if (kind === K.LITERAL) {
+                const r = word & 0x1f;
+                values[r] = null;
+                lastWrite[r] = byteOff;
+              } else {
+                const mem = Words.memoryAccess(word);
+                if (mem) {
+                  if (mem.load && !mem.vector && !mem.prefetch) {
+                    const r = mem.reg;
+                    if (r >= 0 && r < 32) { values[r] = null; lastWrite[r] = byteOff; }
+                    if (mem.pair && mem.reg2 != null) {
+                      const r2 = mem.reg2;
+                      if (r2 >= 0 && r2 < 32) { values[r2] = null; lastWrite[r2] = byteOff; }
+                    }
+                  }
+                  if (mem.statusReg != null) {
+                    const sr = mem.statusReg;
+                    if (sr >= 0 && sr < 32) { values[sr] = null; lastWrite[sr] = byteOff; }
+                  }
+                  if ((mem.mode === 'pre' || mem.mode === 'post') && !mem.vector) {
+                    const b = mem.base;
+                    if (b >= 0 && b < 32) { values[b] = null; lastWrite[b] = byteOff; }
+                  }
+                } else if (
+                  kind !== K.FARITH && kind !== K.FMUL && kind !== K.SIMD &&
+                  !(kind === K.CSEL && Words.isFpCondSelect && Words.isFpCondSelect(word)) &&
+                  writesLowReg[kind]
+                ) {
+                  const r = word & 0x1f;
+                  values[r] = null;
+                  lastWrite[r] = byteOff;
+                }
               }
             }
-            if (killMask !== 0) {
-              entries.set(target, ((entries.get(target) || 0) | killMask) >>> 0);
+
+            const targetOff = edgeTargets.get(byteOff);
+            if (targetOff !== undefined) {
+              const before = targetValues.get(targetOff);
+              let killMask = 0;
+              for (let reg = 0; reg < 32; reg++) {
+                const at = lastWrite[reg];
+                if (at < targetOff) continue;
+                const prior = before ? before[reg] : null;
+                if (prior == null || values[reg] !== prior) {
+                  killMask = (killMask | (1 << reg)) >>> 0;
+                }
+              }
+              if (killMask !== 0) {
+                const targetPc = regionVm + BigInt(targetOff);
+                entries.set(targetPc, ((entries.get(targetPc) || 0) | killMask) >>> 0);
+              }
+            }
+
+            // Reset AFTER edgeTargets.get(byteOff) (#2117) so unconditional backward B
+            // edges compute their kill set before clearing linear state.
+            if (kind === K.RET || kind === K.TRAP || kind === K.BRANCH) {
+              values.fill(null);
+              lastWrite.fill(-1);
             }
           }
-
-          // Reset AFTER edgeTargets.get(pc) (#2117) so unconditional backward B
-          // edges compute their kill set before clearing linear state.
-          if (kind === K.RET || kind === K.TRAP || kind === K.BRANCH) {
-            values.fill(null);
-            lastWrite.fill(null);
-          }
+          if (seg.end <= blockEnd) rangeIdx++;
+          else break;
         }
+
         pos += count * 4;
         if (onProgress) {
           const p2Done = chunkLen > 0
@@ -371,6 +476,9 @@
         }
         if (count * 4 < want) break;
         await maybeYield();
+      }
+      if (onProgress) {
+        reportProgress(chunkLen, entries.size + crossChunkForwardSet.size);
       }
     } else if (onProgress) {
       reportProgress(chunkLen, crossChunkForwardSet.size);

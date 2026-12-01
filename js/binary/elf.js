@@ -1,4 +1,5 @@
 import { parseELF as parseELFCore } from './elf-core.js';
+import { suppressElfMappingSymbolFunctionNames } from './elf-aarch64-mapping.js';
 import { elfExactFunctionStartRejection, elfFunctionExtentRejection, executableELFRange } from './elf-mapping.js';
 import { markELFMetadataPartial } from './elf-budget.js';
 import { functionSeed, mergeFunctionSeeds } from './model.js';
@@ -96,5 +97,7 @@ function validateElfVersion(input) {
 
 export function parseELF(input, options = {}) {
   validateElfVersion(input);
-  return retainElfLoaderEntryExtents(repairElfZeroAddressFunctionSeeds(parseELFCore(input, options)));
+  return suppressElfMappingSymbolFunctionNames(
+    retainElfLoaderEntryExtents(repairElfZeroAddressFunctionSeeds(parseELFCore(input, options))),
+  );
 }

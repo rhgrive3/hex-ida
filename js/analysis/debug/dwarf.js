@@ -1363,8 +1363,8 @@ function currentDebugInfoReferenceTarget(entry, owner, dies) {
 
 /** Resolves one DW_AT_specification target, honoring reference namespaces. */
 function specificationTarget(die, dies) {
-  const entry = die.attributes.get(DW_AT.specification) ?? die.attributes.get(DW_AT.abstract_origin);
-  return currentDebugInfoReferenceTarget(entry, die, dies);
+  const attr = die.attributes.get(DW_AT.specification) ?? die.attributes.get(DW_AT.abstract_origin);
+  return currentDebugInfoReferenceTarget(attr, die, dies);
 }
 
 /**

@@ -241,7 +241,7 @@ test('real ARM64 binaries const_param and call_weak_fn compile standalone with G
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const targets = [
     ['2/2_clang_O2_g', 'const_param', /int const_param\(const int \* p\)/],
-    ['1/1_clang_O0_g', 'call_weak_fn', /#define global_13FD0 \(\(uint64\)\(uintptr_t\)&__gmon_start__\)/],
+    ['1/1_clang_O0_g', 'call_weak_fn', /#define global_13FD0 \(\((?:uint64\)\()?uintptr_t\)&__gmon_start__\)/],
   ];
 
   for (const [caseId, fnName, expectedPattern] of targets) {

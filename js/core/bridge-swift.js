@@ -19,6 +19,7 @@ export const SWIFT_ARCH_FLAG_ALLOW_UNVERIFIED_STUB = 1 << 1;
 
 const MAX_THUNK_BATCH = 1024;
 const MAX_VTABLE_BATCH = 2048;
+const MAX_STUB_RANGES = 1024;
 const MAX_SCRATCH_BATCH_BYTES = 128 * 1024;
 const SIZEOF_THUNK_REQ = 24;
 const SIZEOF_THUNK_OUT = 16;
@@ -75,7 +76,7 @@ export async function swiftUnwrapArm64ThunkBatch(codeBuf, reqs, stubRanges = [],
       }
     }
   }
-  const stubCount = Math.min(normalizedStubs.length, 256);
+  const stubCount = Math.min(normalizedStubs.length, MAX_STUB_RANGES);
   const stubBytes = stubCount * SIZEOF_STUB_RANGE;
 
   const allOut = [];
@@ -189,6 +190,7 @@ export async function swiftResolveVtableLabelsBatch(methods) {
 
   const allOut = [];
   let cursor = 0;
+  let initOffset = 0;
   while (cursor < methods.length) {
     const n = Math.min(methods.length - cursor, MAX_VTABLE_BATCH);
     const bytes = n * SIZEOF_VTABLE_REC;
@@ -208,11 +210,15 @@ export async function swiftResolveVtableLabelsBatch(methods) {
       }
       const done = ex.hex_swift_resolve_vtable_labels_batch(inPtr, n, outPtr, n) >>> 0;
       const outDv = new DataView(ex.memory.buffer, outPtr, bytes);
+      let batchInits = 0;
       for (let i = 0; i < done; i++) {
         const o = i * SIZEOF_VTABLE_REC;
         const labelKind = outDv.getUint16(o + 0, true);
         const fieldIdx = outDv.getUint16(o + 2, true);
-        const initOrdinal = outDv.getUint16(o + 4, true);
+        const rawInitOrdinal = outDv.getUint16(o + 4, true);
+        const isInit = rawInitOrdinal !== 0xffff;
+        const initOrdinal = isInit ? Math.min(0xfffe, rawInitOrdinal + initOffset) : 0xffff;
+        if (isInit) batchInits += 1;
         const flags = outDv.getUint16(o + 6, true);
         allOut.push({
           labelKind,
@@ -223,6 +229,7 @@ export async function swiftResolveVtableLabelsBatch(methods) {
           isAsync: (flags & 4) !== 0,
         });
       }
+      initOffset += batchInits;
       recordWasmCall(DOMAIN);
     } catch {
       return noteFallback('wasm_exception');

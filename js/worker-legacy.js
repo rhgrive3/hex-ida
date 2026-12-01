@@ -2038,15 +2038,19 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     rangeStart: region.vmAddr,
     rangeEnd: region.vmAddr + region.size,
   });
-  const hasInjectedEntryKills = Boolean(
-    (provenance && provenance.pendingEntries > 0)
-    || (provenance && provenance.entryKills && provenance.entryKills.size > 0)
+  const hasExternalBranchEntries = Boolean(
+    provenance && typeof provenance.branchEntryCount === 'number'
+      ? provenance.branchEntryCount > 0
+      : (provenance && provenance.pendingEntries > 0)
   );
+  const injectedEntryKills = (provenance && typeof provenance.entryKillsSnapshot === 'function')
+    ? provenance.entryKillsSnapshot()
+    : null;
 
   // Attempt C++/WASM single-pass streaming scan (falls back cleanly to JS when
-  // HEX_ENGINE=js, unavailable, or loop-header entryKills are active).
+  // HEX_ENGINE=js, unavailable, external branchEntries exist, or entryKills exceed WASM cap).
   let wasmSession = null;
-  if (words > 0 && !hasInjectedEntryKills) {
+  if (words > 0 && !hasExternalBranchEntries) {
     try {
       const bridge = (typeof globalThis !== 'undefined' && globalThis.__HEX_ENGINE_BRIDGE__)
         || (typeof Words.initWasmBridge === 'function' ? await Words.initWasmBridge() : null);
@@ -2055,6 +2059,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
           rangeStart: region.vmAddr,
           totalWords: words,
           functionStarts: fnStarts,
+          entryKills: injectedEntryKills,
           canonicalKinds: inlineCanonicalKinds,
           tagMemWriteRefs: inlineStringRefFilter && stringRanges && stringRanges.length > 0,
         });

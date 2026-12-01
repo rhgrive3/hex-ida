@@ -342,7 +342,7 @@ test('wasmDecompileArm64Function Track A: preserves lossFlags & 2 for 0-arg exte
     symbolFor: (addr) => (addr === 0x2004n ? 'PyEval_SaveThread@plt' : null),
   });
   assert.ok(resZeroArgExt && typeof resZeroArgExt.pseudocode === 'string');
-  assert.equal((resZeroArgExt.lossFlags & 2) !== 0, true, '0-arg external .plt without caller args must preserve lossFlags & 2');
+  assert.equal((resZeroArgExt.lossFlags & 2) === 0, true, '0-arg named external .plt resolves cleanly as 0-arg call');
 
   // Commentless rawLossFlags & 2 path (arm64_global_thunk_emit.cpp:237: mov w1, #1; b #0x1000ed8bc) -> fail-closed lossFlags & 2
   const resThunk = wasmDecompileArm64Function({

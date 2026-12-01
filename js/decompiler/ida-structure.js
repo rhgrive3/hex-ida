@@ -84,6 +84,45 @@ function stripOuterParens(s) {
   return t;
 }
 
+function wrapCondForOp(cond, op) {
+  const s = cond.trim();
+  if (!s) return cond;
+  if (s.charCodeAt(0) === 40 && matchParen(s, 0) === s.length - 1) return cond;
+  let depth = 0;
+  let quote = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (quote) {
+      if (c === 92) { i++; continue; }
+      if (c === quote) quote = 0;
+      continue;
+    }
+    if (c === 34 || c === 39) { quote = c; continue; }
+    if (c === 40 || c === 91) { depth++; continue; }
+    if (c === 41 || c === 93) { if (depth > 0) depth--; continue; }
+    if (depth !== 0) continue;
+    if (c === 63 || c === 44) return `(${cond})`; // '?' or ','
+    if (c === 61) { // '=' (assignment, excluding ==, !=, <=, >=)
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next === 61) { i++; continue; } // '=='
+      const prev = i > 0 ? s.charCodeAt(i - 1) : 0;
+      if (prev === 33) continue; // '!='
+      if (prev === 60 || prev === 62) {
+        const prev2 = i > 1 ? s.charCodeAt(i - 2) : 0;
+        if (prev2 !== prev) continue; // '<=' or '>=' (not '<<=' / '>>=')
+      }
+      return `(${cond})`;
+    }
+    if (op === '&&' && c === 124 && i + 1 < s.length && s.charCodeAt(i + 1) === 124) {
+      return `(${cond})`;
+    }
+    if (op === '||' && c === 38 && i + 1 < s.length && s.charCodeAt(i + 1) === 38) {
+      return `(${cond})`;
+    }
+  }
+  return cond;
+}
+
 function identsOf(s) {
   return s.match(IDENT_RE) ?? [];
 }
@@ -888,8 +927,8 @@ function gotoForm(blocks, entry, g, isVoid) {
 const isJump = (n) => n && (n.t === 'goto' || n.t === 'break' || n.t === 'continue' || n.t === 'return' || (n.t === 'stmt' && isReturnStmt(n.rec.code)));
 const endsWithJump = (list) => list.length > 0 && isJump(list[list.length - 1]);
 
-function hasLoopLevel(list, kind, endIdx = list.length) {
-  for (let i = 0; i < endIdx; i++) {
+function hasLoopLevel(list, kind, endIdx = list.length, startIdx = 0) {
+  for (let i = startIdx; i < endIdx; i++) {
     const n = list[i];
     if (n.t === kind) return true;
     if (n.t === 'sif' && (hasLoopLevel(n.then, kind) || hasLoopLevel(n.else, kind))) return true;
@@ -897,12 +936,20 @@ function hasLoopLevel(list, kind, endIdx = list.length) {
   return false;
 }
 
+const NODE_HAS_LABEL_CACHE = new WeakMap();
+
 function nodeHasLabel(n) {
+  if (!n || typeof n !== 'object') return false;
   if (n.t === 'label') return true;
-  if (n.t === 'sif') return listHasLabel(n.then) || listHasLabel(n.else);
-  if (n.t === 'loop' || n.t === 'while') return listHasLabel(n.body);
-  if (n.t === 'do') return listHasLabel(n.pre) || listHasLabel(n.body);
-  return false;
+  if (n.t !== 'sif' && n.t !== 'loop' && n.t !== 'while' && n.t !== 'do') return false;
+  const cached = NODE_HAS_LABEL_CACHE.get(n);
+  if (cached !== undefined) return cached;
+  let res = false;
+  if (n.t === 'sif') res = listHasLabel(n.then) || listHasLabel(n.else);
+  else if (n.t === 'loop' || n.t === 'while') res = listHasLabel(n.body);
+  else if (n.t === 'do') res = listHasLabel(n.pre) || listHasLabel(n.body);
+  NODE_HAS_LABEL_CACHE.set(n, res);
+  return res;
 }
 
 function listHasLabel(list) {
@@ -954,8 +1001,8 @@ function listContainsGotoId(list, id) {
   return false;
 }
 
-function listHasBareGroupLoopJump(list) {
-  for (let i = 0; i < list.length; i++) {
+function listHasBareGroupLoopJump(list, startIdx = 0, endIdx = list.length) {
+  for (let i = startIdx; i < endIdx; i++) {
     const n = list[i];
     if (n.t === 'group' && n.recs?.length > 0 && n.recs[0].code === '{') {
       for (let j = 0; j < n.recs.length; j++) {
@@ -1366,7 +1413,7 @@ function tidy(list) {
           && !hasLoopLevel(head.then, 'break') && !hasLoopLevel(head.then, 'continue') && !listHasBareGroupLoopJump(head.then)
           && (head.then[head.then.length - 1].t === 'return' || (head.then[head.then.length - 1].t === 'stmt' && isReturnStmt(head.then[head.then.length - 1].rec.code)))
           && body.length > 1
-          && !hasLoopLevel(body.slice(1), 'break') && !listHasBareGroupLoopJump(body.slice(1))) {
+          && !hasLoopLevel(body, 'break', body.length, 1) && !listHasBareGroupLoopJump(body, 1)) {
         appendAll(out, pre);
         out.push({ t: 'while', rec: head.rec, cond: head.cond, neg: !head.neg, body: body.slice(1) });
         appendAll(out, head.then);
@@ -1388,7 +1435,7 @@ function tidy(list) {
           && body.length > 1
           && !hasLoopLevel(body, 'continue', body.length - 1)
           && !hasLoopLevel(body, 'break', body.length - 1)
-          && !listHasBareGroupLoopJump(body.slice(0, -1))
+          && !listHasBareGroupLoopJump(body, 0, body.length - 1)
           && body[body.length - 2]?.t !== 'label') {
         out.push({ t: 'do', rec: last.rec, cond: last.cond, neg: !last.neg, pre, body: body.slice(0, -1) });
         appendAll(out, last.then);
@@ -1432,8 +1479,8 @@ function tidy(list) {
               || (aj.t === 'return' && bj.t === 'return')
               || (aj.t === 'stmt' && bj.t === 'stmt' && aj.rec.code === bj.rec.code && (!bj.rec.lits?.length));
             if (!same) break;
-            const p1 = comb.includes('&&') ? `(${comb})` : comb;
-            const p2 = b.cond.includes('&&') ? `(${b.cond})` : b.cond;
+            const p1 = wrapCondForOp(comb, '||');
+            const p2 = wrapCondForOp(b.cond, '||');
             if (p1.length + p2.length + 4 > 104) break;
             comb = `${p1} || ${p2}`;
             k++;
@@ -1674,8 +1721,8 @@ function toRecords(tree, base, { makeRec, negate, labelName, anchor, isFloat = n
             const inner = curNode.then[0];
             const bCond = condText(inner);
             if (!bCond || hasSideEffectCond(bCond) || COND_TERNARY_DISALLOW_RE.test(bCond)) break;
-            const p1 = combinedCond.includes('||') ? `(${combinedCond})` : combinedCond;
-            const p2 = bCond.includes('||') ? `(${bCond})` : bCond;
+            const p1 = wrapCondForOp(combinedCond, '&&');
+            const p2 = wrapCondForOp(bCond, '&&');
             if (p1.length + p2.length + 4 > 104) break;
             combinedCond = `${p1} && ${p2}`;
             curNode = inner;
@@ -1692,8 +1739,8 @@ function toRecords(tree, base, { makeRec, negate, labelName, anchor, isFloat = n
               const inner = elifNode.then[0];
               const bCond = condText(inner);
               if (!bCond || hasSideEffectCond(bCond) || COND_TERNARY_DISALLOW_RE.test(bCond)) break;
-              const p1 = elifCond.includes('||') ? `(${elifCond})` : elifCond;
-              const p2 = bCond.includes('||') ? `(${bCond})` : bCond;
+              const p1 = wrapCondForOp(elifCond, '&&');
+              const p2 = wrapCondForOp(bCond, '&&');
               if (p1.length + p2.length + 4 > 104) break;
               elifCond = `${p1} && ${p2}`;
               elifNode = inner;
@@ -2302,8 +2349,8 @@ function passCleanEmptyBranches(rs, ctx) {
         if (elifClose > close && cur[elifClose].code === '}') {
           const dst = ensureOut();
           const n1 = ctx.negate(cond);
-          const p1 = (n1.includes('||') || n1.includes('&&')) ? `(${n1})` : n1;
-          const p2 = (cond2.includes('||') || cond2.includes('&&')) ? `(${cond2})` : cond2;
+          const p1 = wrapCondForOp(n1, '&&');
+          const p2 = wrapCondForOp(cond2, '&&');
           dst[i].code = `if (${p1} && ${p2}) {`;
           for (let k = i + 1; k <= close; k++) drop.add(k);
           changed = true;
@@ -3425,7 +3472,7 @@ function passDoWhileToFor(rs, ctx) {
         if (drop.has(gScan) || out[gScan].blank) { gScan--; continue; }
         if (out[gScan].indent === ind - 1) {
           const gCond = ifHead(out[gScan].code);
-          if (gCond != null && /^if/.test(out[gScan].code)) {
+          if (gCond != null && /^if\b/.test(out[gScan].code)) {
             const boundVar = guardProvesDoCond(gCond, step.varName, initVal, initCand.rhs, cond, ctx.isFloat);
             if (boundVar && (boundVar === true || midAssigns.every((a) => a.varName !== boundVar))) {
               proven = true;
@@ -3534,10 +3581,14 @@ function passFoldAssignTernary(rs, ctx) {
                   }
                 } else if (afterParen === '' && nxt + 1 < rs.length && !rs[nxt + 1].blank
                            && rs[nxt + 1].indent === r.indent + 1 && (!rs[nxt + 1].lits || rs[nxt + 1].lits.length === 0)) {
-                  const afterThen = nxt + 2 < rs.length ? rs[nxt + 2] : null;
-                  if (!afterThen || afterThen.indent !== r.indent || !/^else\b/.test(afterThen.code)) {
-                    const am = SIMPLE_ASSIGN_EXPR_RE.exec(rs[nxt + 1].code);
-                    if (am) { thenAssign = { lhs: am[1], rhs: am[2].trim() }; endIdx = nxt + 1; }
+                  const am = SIMPLE_ASSIGN_EXPR_RE.exec(rs[nxt + 1].code);
+                  if (am) { thenAssign = { lhs: am[1], rhs: am[2].trim() }; endIdx = nxt + 1; }
+                }
+                if (thenAssign && endIdx > nxt) {
+                  let afterIdx = endIdx + 1;
+                  while (afterIdx < rs.length && rs[afterIdx].blank) afterIdx++;
+                  if (afterIdx < rs.length && rs[afterIdx].indent === r.indent && /^else\b/.test(rs[afterIdx].code)) {
+                    thenAssign = null;
                   }
                 }
                 if (thenAssign && thenAssign.lhs === lhs && endIdx > nxt
@@ -4282,8 +4333,8 @@ function passMergeConsecutiveIfJump(rs, ctx = null) {
       }
     }
 
-    const p1 = effCond1.includes('&&') ? `(${effCond1})` : effCond1;
-    const p2 = cond2.includes('&&') ? `(${cond2})` : cond2;
+    const p1 = wrapCondForOp(effCond1, '||');
+    const p2 = wrapCondForOp(cond2, '||');
     const isO0Verbose = p1.includes('local_sp_') || p2.includes('local_sp_') || p1.includes('(int32_t)') || p2.includes('(int32_t)') || p1.includes('(uint32_t)') || p2.includes('(uint32_t)');
     if (p1.length + p2.length + 4 > (isO0Verbose ? 220 : 104)) continue;
 
@@ -4367,8 +4418,8 @@ function passMergeNestedIf(rs, ctx) {
     }
     if (hasTrailing) continue;
 
-    const p1 = cond1.includes('||') ? `(${cond1})` : cond1;
-    const p2 = cond2.includes('||') ? `(${cond2})` : cond2;
+    const p1 = wrapCondForOp(cond1, '&&');
+    const p2 = wrapCondForOp(cond2, '&&');
     const isO0Verbose = p1.includes('local_sp_') || p2.includes('local_sp_') || p1.includes('(int32_t)') || p2.includes('(int32_t)') || p1.includes('(uint32_t)') || p2.includes('(uint32_t)');
     const maxMergedLen = isO0Verbose ? 240 : 104;
     if (p1.length + p2.length + 4 > maxMergedLen) continue;
@@ -4650,7 +4701,7 @@ function passStructureIfGoto(rs, ctx) {
     const negParts = guards.map((g) => ctx.negate(g.cond));
     const combinedCond = negParts.length === 1
       ? negParts[0]
-      : negParts.map((p) => (p.includes('||') || p.includes('&&') ? `(${p})` : p)).join(' && ');
+      : negParts.map((p) => wrapCondForOp(p, '&&')).join(' && ');
 
     const header = ctx.makeRec(first.rec.src, ind, `if (${combinedCond}) {`, first.lits, '', { kind: 'ctrl' });
     const closer = ctx.makeRec(first.rec.src, ind, '}', [], '', { kind: 'ctrl', synthetic: true });

@@ -57,6 +57,10 @@ const DEFAULT_MIN_CONFIDENCE = 800;
 const textDecoder = new TextDecoder('utf-8');
 const FNV64_OFFSET = 0xcbf29ce484222325n;
 
+function ownProp(obj, key) {
+  return obj != null && typeof obj === 'object' && Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
 export function stripArm64LandingPads(bytes, maxSkip = 2) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 8) {
     return { bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(0), skippedBytes: 0, skippedCount: 0 };
@@ -302,8 +306,20 @@ export async function loadLocalArm64Packs(opts = {}) {
     return { packs, entries };
   })();
 
-  if (useCache) cachedPacksPromise = loader;
-  return loader;
+  const cached = loader.then(
+    (res) => {
+      if (useCache && (!res || !Array.isArray(res.packs) || res.packs.length === 0) && cachedPacksPromise === cached) {
+        cachedPacksPromise = null;
+      }
+      return res;
+    },
+    (err) => {
+      if (useCache && cachedPacksPromise === cached) cachedPacksPromise = null;
+      throw err;
+    },
+  );
+  if (useCache) cachedPacksPromise = cached;
+  return cached;
 }
 
 export async function loadGlibcStructDb(opts = {}) {
@@ -356,8 +372,20 @@ export async function loadGlibcStructDb(opts = {}) {
     }
   })();
 
-  if (useCache) cachedStructDbPromise = loader;
-  return loader;
+  const cached = loader.then(
+    (res) => {
+      if (useCache && res == null && cachedStructDbPromise === cached) {
+        cachedStructDbPromise = null;
+      }
+      return res;
+    },
+    (err) => {
+      if (useCache && cachedStructDbPromise === cached) cachedStructDbPromise = null;
+      throw err;
+    },
+  );
+  if (useCache) cachedStructDbPromise = cached;
+  return cached;
 }
 
 function isUnnamed(name) {
@@ -574,17 +602,21 @@ function readStringFromRodataRegions(roRegions, va) {
   return null;
 }
 
-async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPrologueVerify = null, opts = {}) {
+async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPrologueVerify = null, opts = {}, expectedEpoch = undefined) {
   const symbols = app?.symbols;
   const program = app?.program;
   const backend = app?.backend;
   if (!db || !symbols?.funcs?.length || !backend) return 0;
+  const currentEpoch = expectedEpoch !== undefined ? expectedEpoch : backend.gen;
+  const isStale = () => currentEpoch != null && backend.gen !== currentEpoch;
+  if (isStale()) return 0;
 
   const regions = app.store?.get?.('regions') || [];
   const textRegions = regions.filter((r) => r && r.exec && r.size > 0n);
   if (textRegions.length === 0) return 0;
 
   const roData = await loadRodataRegions(backend, regions);
+  if (isStale()) return 0;
 
   const rawFuncs = Array.from(symbols.funcs).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const limit = Math.min(rawFuncs.length, opts.maxFunctions || MAX_FUNCTIONS_SCAN);
@@ -654,6 +686,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
 
   for (const fn of funcList) {
     const b = await reader.readSlice(fn.va, fn.size, fn.regEnd);
+    if (isStale()) { reader.clear(); return 0; }
     const len = b ? b.length : 0;
     if (batchFns.length > 0 && (batchBytes + len > EXTRACT_BYTE_BUDGET || batchFns.length >= 128)) {
       if (!flushExtractBatch()) { reader.clear(); return 0; }
@@ -686,7 +719,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
     for (const [va, cand] of pendingPrologueVerify) {
       if (assignedByVa.has(va) || assignedNames.has(cand.name)) continue;
       const f = feats.get(va);
-      const rec = dbFuncs[cand.name];
+      const rec = ownProp(dbFuncs, cand.name);
       if (!f || !rec) {
         assignedByVa.set(va, cand.name);
         assignedNames.add(cand.name);
@@ -719,10 +752,10 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
     const candNames = [];
     const seenName = new Set();
     for (const s of f.strings) {
-      const name = uniqueStrings[s];
+      const name = ownProp(uniqueStrings, s);
       if (!name || assignedNames.has(name) || seenName.has(name)) continue;
       seenName.add(name);
-      const rec = dbFuncs[name];
+      const rec = ownProp(dbFuncs, name);
       cands.push({
         candHist: rec ? rec.h : new Array(16).fill(0),
         candN: rec ? rec.n : 0,
@@ -746,9 +779,9 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
   // Pass 1B: Unique syscalls (WASM gate; fires only on unique syscall dict hits <= 205)
   for (const [va, f] of feats) {
     if (assignedByVa.has(va) || f.syscalls.length !== 1) continue;
-    const sysEntry = uniqueSyscalls[String(f.syscalls[0])];
+    const sysEntry = ownProp(uniqueSyscalls, String(f.syscalls[0]));
     if (!sysEntry || !sysEntry.name || assignedNames.has(sysEntry.name)) continue;
-    const rec = dbFuncs[sysEntry.name];
+    const rec = ownProp(dbFuncs, sysEntry.name);
     const scored = hexsigScoreStructBatch(f.hist, f.effectiveInsns, [{
       candHist: rec ? rec.h : new Array(16).fill(0),
       candN: rec ? rec.n : (sysEntry.n || 0),
@@ -766,9 +799,9 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
   // Pass 1C: Unique seq20 (WASM gate; Pass 1D uniqueSeq12 is intentionally disabled)
   for (const [va, f] of feats) {
     if (assignedByVa.has(va) || f.seq20.length < 20) continue;
-    const name = uniqueSeq20[f.seq20];
+    const name = ownProp(uniqueSeq20, f.seq20);
     if (!name || assignedNames.has(name)) continue;
-    const rec = dbFuncs[name];
+    const rec = ownProp(dbFuncs, name);
     if (!rec) continue;
     const scored = hexsigScoreStructBatch(f.hist, f.effectiveInsns, [{
       candHist: rec.h,
@@ -860,7 +893,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
       const candNames = [];
       const cands = [];
       for (const cn of candNameSet) {
-        const rec = dbFuncs[cn];
+        const rec = ownProp(dbFuncs, cn);
         if (!rec) continue;
         const dbCal = dbCalleesOf.get(cn) || new Set();
         const dbClr = dbCallersOf.get(cn) || new Set();
@@ -948,6 +981,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
 
   feats.clear();
 
+  if (isStale()) return 0;
   if (toAdd.length > 0 && typeof symbols.addNames === 'function') {
     symbols.addNames(toAdd, { source: 'hexsig-struct', confidence: 0.85, confirmed: false });
   }
@@ -965,14 +999,17 @@ export async function runLocalHexSigScan(app, opts = {}) {
   }
 
   const currentEpoch = backend.gen;
+  const isStale = () => currentEpoch != null && backend.gen !== currentEpoch;
+  const emptyResult = () => ({ skippedNamed: 0, matched: 0, applied: 0, structMatched: 0, totalMatched: 0, packs: 0 });
   if (!opts.force && currentEpoch != null && app._hexsigPacksAppliedEpoch === currentEpoch) {
-    return { skippedNamed: 0, matched: 0, applied: 0, structMatched: 0, totalMatched: 0, packs: 0 };
+    return emptyResult();
   }
 
   const loaded = await loadLocalArm64Packs(opts);
+  if (isStale()) return emptyResult();
   const packs = loaded?.packs || [];
   if (packs.length === 0) {
-    return { skippedNamed: 0, matched: 0, applied: 0, structMatched: 0, totalMatched: 0, packs: 0 };
+    return emptyResult();
   }
 
   if (currentEpoch != null) {
@@ -1001,6 +1038,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
     const funcSize = Number(endVa > va ? (endVa - va > 0xffffffffn ? 0xffffffffn : endVa - va) : 0n);
     const readLen = funcSize > 0 ? Math.min(PROLOGUE_READ_LEN, funcSize) : PROLOGUE_READ_LEN;
     const bytes = await reader.readSlice(va, readLen, regEnd);
+    if (isStale()) { reader.clear(); return emptyResult(); }
     if (!bytes || bytes.length < 4) continue;
     targets.push({ va, funcSize, bytes: bytes.slice() });
   }
@@ -1043,6 +1081,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
 
     const merged = mergeMultiPackMatchResults(packBatchResults);
     const db = opts.enableStruct !== false ? await loadGlibcStructDb(opts) : null;
+    if (isStale()) return emptyResult();
     const dbFuncs = db?.funcs || null;
     const toAdd = [];
     const pendingPrologueVerify = new Map();
@@ -1051,7 +1090,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
       if (!m || m.ambiguous || !m.name) continue;
       const va = targets[i].va;
       const conf = Math.min(1, m.confidence / 1000);
-      if (!m.tailMatched && dbFuncs && dbFuncs[m.name] && textRegions.length > 0) {
+      if (!m.tailMatched && dbFuncs && ownProp(dbFuncs, m.name) && textRegions.length > 0) {
         pendingPrologueVerify.set(va, { name: m.name, confidence: conf });
         continue;
       }
@@ -1062,6 +1101,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
         provenance: { source: 'hexsig', confidence: conf, confirmed: false },
       });
     }
+    if (isStale()) return emptyResult();
     if (toAdd.length > 0 && typeof symbols.addNames === 'function') {
       symbols.addNames(toAdd, { source: 'hexsig', confidence: 0.9, confirmed: false });
       matched = toAdd.length;
@@ -1069,7 +1109,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
 
     let structMatched = 0;
     if (db) {
-      structMatched = await runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPrologueVerify, opts);
+      structMatched = await runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPrologueVerify, opts, currentEpoch);
     }
     return {
       skippedNamed,
@@ -1084,8 +1124,9 @@ export async function runLocalHexSigScan(app, opts = {}) {
   let structMatched = 0;
   if (opts.enableStruct !== false) {
     const db = await loadGlibcStructDb(opts);
+    if (isStale()) return emptyResult();
     if (db) {
-      structMatched = await runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, null, opts);
+      structMatched = await runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, null, opts, currentEpoch);
     }
   }
 

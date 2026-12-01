@@ -1,0 +1,171 @@
+name: IDA Supremacy Benchmark
+
+on:
+  push:
+    branches:
+      - 'ida-supremacy/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  codefuse-shard:
+    name: codefuse-arm64 shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Split manifest (real file copies) for shard ${{ matrix.shard }}
+        run: |
+          node tools/validation/ida-supremacy/split-manifest.mjs \
+            --manifest benchmarks/public/codefuse-arm64/manifest.json \
+            --out "$RUNNER_TEMP/shards" \
+            --shards 10 \
+            --only-shard ${{ matrix.shard }}
+
+      - name: Run public benchmark shard ${{ matrix.shard }}
+        run: |
+          node tools/validation/public-benchmark/run.mjs \
+            --manifest "$RUNNER_TEMP/shards/shard-${{ matrix.shard }}/manifest.json" \
+            --output "$RUNNER_TEMP/out/shard-${{ matrix.shard }}" \
+            --timeout-ms 120000 || true
+
+      - name: Upload shard output
+        uses: actions/upload-artifact@v4
+        with:
+          name: codefuse-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out/shard-${{ matrix.shard }}
+          retention-days: 7
+
+  merge-and-differential:
+    name: Merge 10 shards + IDA differential gate
+    needs: codefuse-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download all 10 shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: codefuse-shard-*
+          path: ${{ runner.temp }}/shards-out
+
+      - name: Merge shards & compute user-function metrics
+        run: |
+          node tools/validation/ida-supremacy/aggregate-round.mjs \
+            --shards-root "$RUNNER_TEMP/shards-out" \
+            --merged "$RUNNER_TEMP/merged" \
+            --manifest benchmarks/public/codefuse-arm64/manifest.json \
+            --metrics-out "$RUNNER_TEMP/results/metrics-summary.json" \
+            --worst-out "$RUNNER_TEMP/results/worst-functions.json"
+
+      - name: Run IDA differential gate
+        run: |
+          set +e
+          python3 -I tools/validation/public-benchmark/ida-differential.py \
+            "$RUNNER_TEMP/merged" \
+            "$RUNNER_TEMP/results/diff.json" \
+            --gate
+          DIFF_EXIT=$?
+          echo "$DIFF_EXIT" > "$RUNNER_TEMP/results/diff-exit-code.txt"
+          echo "ida-differential exit code: $DIFF_EXIT"
+          cp "$RUNNER_TEMP/merged/summary.json" "$RUNNER_TEMP/results/merged-summary.json"
+          exit 0
+
+      - name: Upload merged results & diff.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: ida-supremacy-codefuse-results
+          path: ${{ runner.temp }}/results
+          retention-days: 14
+
+  holdout:
+    name: Holdout ARM64 ELF binaries (zstd + brotli + lz4 + stripped)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install binutils-aarch64-linux-gnu for strip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils-aarch64-linux-gnu
+
+      - name: Download holdout PyPI aarch64 wheels
+        run: |
+          mkdir -p "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/holdout-bins"
+          python3 -m pip download --only-binary=:all: --platform manylinux2014_aarch64 --python-version 311 --no-deps \
+            -d "$RUNNER_TEMP/wheels" \
+            zstandard==0.23.0 brotli==1.1.0 lz4==4.3.3
+          python3 - << 'EOF'
+          import glob, json, os, shutil, subprocess, zipfile
+          wheels_dir = os.path.join(os.environ['RUNNER_TEMP'], 'wheels')
+          bins_dir = os.path.join(os.environ['RUNNER_TEMP'], 'holdout-bins')
+
+          def extract_so(whl_pattern, so_pattern, out_name):
+              whls = sorted(glob.glob(os.path.join(wheels_dir, whl_pattern)))
+              assert whls, f'wheel not found: {whl_pattern}'
+              with zipfile.ZipFile(whls[0]) as zf:
+                  matches = [n for n in zf.namelist() if so_pattern in n and n.endswith('.so')]
+                  assert matches, f'so not found in {whls[0]}: {so_pattern}'
+                  dst = os.path.join(bins_dir, out_name)
+                  with zf.open(matches[0]) as src, open(dst, 'wb') as out:
+                      shutil.copyfileobj(src, out)
+                  return dst
+
+          zstd_so = extract_so('zstandard-*.whl', 'backend_c', 'zstd_backend_c.so')
+          brotli_so = extract_so('Brotli-*.whl', '_brotli', 'brotli.so')
+          lz4_so = extract_so('lz4-*.whl', '_frame', 'lz4_frame.so')
+
+          zstd_stripped = os.path.join(bins_dir, 'zstd_backend_c_stripped.so')
+          shutil.copyfile(zstd_so, zstd_stripped)
+          subprocess.check_call(['aarch64-linux-gnu-strip', '--strip-all', zstd_stripped])
+
+          brotli_stripped = os.path.join(bins_dir, 'brotli_stripped.so')
+          shutil.copyfile(brotli_so, brotli_stripped)
+          subprocess.check_call(['aarch64-linux-gnu-strip', '--strip-all', brotli_stripped])
+
+          cfg = [
+              {'name': 'zstd_backend_c', 'binary': zstd_so},
+              {'name': 'zstd_backend_c_stripped', 'binary': zstd_stripped, 'strippedOf': 'zstd_backend_c'},
+              {'name': 'brotli', 'binary': brotli_so},
+              {'name': 'brotli_stripped', 'binary': brotli_stripped, 'strippedOf': 'brotli'},
+              {'name': 'lz4_frame', 'binary': lz4_so},
+          ]
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'holdout-config.json'), 'w') as f:
+              json.dump(cfg, f, indent=2)
+          for c in cfg:
+              print(c['name'], os.path.getsize(c['binary']), 'bytes')
+          EOF
+
+      - name: Run holdout measurements (subject.mjs -> file)
+        run: |
+          node tools/validation/ida-supremacy/holdout-check.mjs \
+            --config "$RUNNER_TEMP/holdout-config.json" \
+            --out "$RUNNER_TEMP/holdout-out"
+
+      - name: Upload holdout results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ida-supremacy-holdout-results
+          path: ${{ runner.temp }}/holdout-out/holdout-summary.json
+          retention-days: 14

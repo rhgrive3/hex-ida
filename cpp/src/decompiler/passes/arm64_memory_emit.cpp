@@ -213,32 +213,34 @@ bool emit_expr_iterative(Arena& arena, const Vec<ExprNode>& exprs, uint32_t root
         const bool wrap = (t.parent_is_add != 0u);
         if (wrap && !append_ch(out, '(')) return false;
         if (e.bits == 32u) {
-          if (!append_cstr(out, "*(uint32_t *)((uintptr_t)(")) return false;
+          if (!append_cstr(out, e.disp == 0 ? "*(uint32_t *)" : "*(uint32_t *)(")) return false;
         } else {
-          if (!append_cstr(out, "*(uint64 *)((uintptr_t)(")) return false;
+          if (!append_cstr(out, e.disp == 0 ? "*(uint64 *)" : "*(uint64 *)(")) return false;
         }
         // Base is guaranteed Param in supported subset; emit directly to avoid recursion.
         if (e.lhs >= exprs.size() || exprs[e.lhs].kind != ExprKind::Param) return false;
         if (!append_ch(out, 'a')) return false;
         if (!append_u64_dec(out, static_cast<uint64_t>(exprs[e.lhs].param_idx) + 1ULL)) return false;
-        if (e.bits == 32u) {
-          if (e.disp >= 0) {
-            if (!append_cstr(out, ") + ")) return false;
-            if (!append_i64_dec(out, e.disp)) return false;
+        if (e.disp != 0) {
+          if (e.bits == 32u) {
+            if (e.disp > 0) {
+              if (!append_cstr(out, " + ")) return false;
+              if (!append_i64_dec(out, e.disp)) return false;
+            } else {
+              if (!append_cstr(out, " - ")) return false;
+              if (!append_u64_dec(out, static_cast<uint64_t>(-(e.disp + 1)) + 1ULL)) return false;
+            }
           } else {
-            if (!append_cstr(out, ") - ")) return false;
-            if (!append_u64_dec(out, static_cast<uint64_t>(-(e.disp + 1)) + 1ULL)) return false;
+            if (e.disp > 0) {
+              if (!append_cstr(out, " + 0x")) return false;
+              if (!append_u64_hex(out, static_cast<uint64_t>(e.disp), true)) return false;
+            } else {
+              if (!append_cstr(out, " - 0x")) return false;
+              if (!append_u64_hex(out, static_cast<uint64_t>(-(e.disp + 1)) + 1ULL, true)) return false;
+            }
           }
-        } else {
-          if (e.disp >= 0) {
-            if (!append_cstr(out, ") + 0x")) return false;
-            if (!append_u64_hex(out, static_cast<uint64_t>(e.disp), true)) return false;
-          } else {
-            if (!append_cstr(out, ") - 0x")) return false;
-            if (!append_u64_hex(out, static_cast<uint64_t>(-(e.disp + 1)) + 1ULL, true)) return false;
-          }
+          if (!append_ch(out, ')')) return false;
         }
-        if (!append_ch(out, ')')) return false;
         if (wrap && !append_ch(out, ')')) return false;
         break;
       }
@@ -834,19 +836,22 @@ HexStatus try_emit_arm64_memory(
       }
     } else {
       if (st.bits == 32u) {
-        if (!append_cstr(text, "*(uint32_t *)((uintptr_t)(")) return HEX_ERR_OOM;
+        if (!append_cstr(text, st.disp == 0 ? "*(uint32_t *)" : "*(uint32_t *)(")) return HEX_ERR_OOM;
       } else {
-        if (!append_cstr(text, "*(uint64 *)((uintptr_t)(")) return HEX_ERR_OOM;
+        if (!append_cstr(text, st.disp == 0 ? "*(uint64 *)" : "*(uint64 *)(")) return HEX_ERR_OOM;
       }
       if (!emit_expr_iterative(emit_arena, exprs, st.base_expr, text)) return HEX_ERR_OOM;
-      if (st.bits == 32u) {
-        if (!append_cstr(text, ") + ") || !append_i64_dec(text, st.disp)) return HEX_ERR_OOM;
-      } else {
-        if (!append_cstr(text, ") + 0x") || !append_u64_hex(text, static_cast<uint64_t>(st.disp), true)) {
-          return HEX_ERR_OOM;
+      if (st.disp != 0) {
+        if (st.bits == 32u) {
+          if (!append_cstr(text, " + ") || !append_i64_dec(text, st.disp)) return HEX_ERR_OOM;
+        } else {
+          if (!append_cstr(text, " + 0x") || !append_u64_hex(text, static_cast<uint64_t>(st.disp), true)) {
+            return HEX_ERR_OOM;
+          }
         }
+        if (!append_ch(text, ')')) return HEX_ERR_OOM;
       }
-      if (!append_cstr(text, ") = ") ||
+      if (!append_cstr(text, " = ") ||
           !emit_expr_iterative(emit_arena, exprs, st.val_expr, text) ||
           !append_ch(text, ';') ||
           !finish_line()) {

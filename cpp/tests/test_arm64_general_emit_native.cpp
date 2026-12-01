@@ -2790,7 +2790,6 @@ void test_r5_fp_bitcast_guard_and_bl_passthrough_args() {
   hex::decompiler::passes::set_general_scratch_arena(nullptr);
 }
 
-
 void test_wasm_quality_tracks_b_c_e() {
   static uint8_t scratch_buf[256u * 1024u];
   hex::Arena arena, scratch;
@@ -2880,7 +2879,7 @@ void test_wasm_quality_tracks_b_c_e() {
   // Track C undefined encoding exclusions: CLREX (op2=2), SRI Q=0 immh=8, ADDP Q=0 sz=3, MUL elem sz=0 -> must set lossFlags & 8
   {
     const uint32_t undef_words[] = {
-      0xD5033F5Fu,  // clrex (op2=2, must NOT match DMB/DSB/ISB)
+      0xD503301Fu,  // op2=0 unallocated barrier (must NOT match DMB/DSB/ISB)
       0x2F484420u,  // sri Q=0, immh=8 (undefined)
       0x0EE0BC00u,  // addp Q=0, size=3 (undefined)
       0x0F008020u,  // mul elem size=0 (undefined)

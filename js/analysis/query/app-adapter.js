@@ -29,6 +29,8 @@ const DECOMPILER_QUERY_OPTION_KEYS = Object.freeze([
   'phase8WorkBudget',
   'renderProvenanceBudget',
   'renderProvenanceBindingBudget',
+  'dwarfTypes',
+  'functionDwarfTypes',
 ]);
 
 const normalizeObjcSyntax = (v) => (v === 'c' ? 'c' : 'objc');
@@ -1659,6 +1661,8 @@ export function createAppAnalysisQueryAdapter(app) {
     const canonical = await app.backend.analyzeSemanticFunction({
       address:range.start, length, architecture, abiId:abi.abiId, platform:abi.platform, sliceIndex,
       name:name ?? undefined, functionPrototype:resolveUserFunctionPrototype(app?.notes?.types, range.start, symbols?.functionPrototypeAt?.(range.start) ?? null),
+      dwarfTypes:symbols?.dwarfTypes?.size ? symbols.allDwarfTypes() : null,
+      functionDwarfTypes:symbols?.functionDwarfTypesAt?.(range.start) ?? null,
       completeness:requestedCompleteness, signal:options.signal ?? null,
       onIdentityProgress:options.onIdentityProgress ?? options.onProgress,
     });
@@ -1685,6 +1689,9 @@ export function createAppAnalysisQueryAdapter(app) {
     return produceFunction(id, options);
   };
 
+  const isCxxMangledSymbol = (sym) =>
+    typeof sym === 'string' && (/^_?_Z/.test(sym) || sym.startsWith('?'));
+
   // Shared by ordinary decompilation and explicit member-only recovery. The
   // same IR and canonical producer establish every published binary fact.
   const projectCxxFunction = async (result, id, options = {}) => {
@@ -1701,7 +1708,7 @@ export function createAppAnalysisQueryAdapter(app) {
         let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
         const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
         const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
-        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && typeof fnSymQuick === 'string' && fnSymQuick.startsWith('_Z'));
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && isCxxMangledSymbol(fnSymQuick));
         if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
@@ -1710,12 +1717,13 @@ export function createAppAnalysisQueryAdapter(app) {
           let addrBig = null; try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
           const addrKey = addrBig != null ? addrBig.toString() : null;
           const fnSymName = addrBig == null ? null : app?.symbols?.nameAt?.(addrBig);
+          const indexedSymName = builtIndex.symbolNameFor?.(addrBig) ?? null;
           const isCxxCandidate = addrKey != null && (
             Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
             Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
             Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-            builtIndex.symbolNameFor?.(addrBig) != null ||
-            (typeof fnSymName === 'string' && fnSymName.startsWith('_Z'))
+            isCxxMangledSymbol(indexedSymName) ||
+            isCxxMangledSymbol(fnSymName)
           );
           if(isCxxCandidate){
             try {projectionIr=irFor(result.value.model,{...architectureDecompilerOptions(app,result.value.model,result.value,options),...(returnsValue?{returnsValue}:{}),symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null});} catch {projectionIr=null;}
@@ -2223,6 +2231,8 @@ export function createAppAnalysisQueryAdapter(app) {
         cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
       );
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
+      const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
+      const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
       const postCxxKey = cxxIndexCacheKey(app, options);
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
@@ -2245,6 +2255,8 @@ export function createAppAnalysisQueryAdapter(app) {
         symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null,
         allowGeneralObjcWasm: true,
         ...(functionPrototype ? { functionPrototype } : {}),
+        ...(dwarfTypes ? { dwarfTypes } : {}),
+        ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
         ...(returnsValue ? { returnsValue } : {}),
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
@@ -2348,12 +2360,13 @@ export function createAppAnalysisQueryAdapter(app) {
               let addrBig = null;
               try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
               const addrKey = addrBig != null ? addrBig.toString() : null;
+              const indexedSymName = builtIndex && !builtIndex.empty ? (builtIndex.symbolNameFor?.(addrBig) ?? null) : null;
               const isCxxCandidate = Boolean(builtIndex && !builtIndex.empty && addrKey != null && (
                 Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
                 Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
                 Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-                builtIndex.symbolNameFor?.(addrBig) != null ||
-                (typeof name === 'string' && name.startsWith('_Z'))
+                isCxxMangledSymbol(indexedSymName) ||
+                isCxxMangledSymbol(name)
               ));
               if (isCxxCandidate) {
                 try {
@@ -2375,6 +2388,8 @@ export function createAppAnalysisQueryAdapter(app) {
             cachedFileBytes ? { ...options, fileBytes:options.fileBytes ?? cachedFileBytes } : options,
           );
           const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
+          const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
+          const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           producer = decompile(result.value.model, {
             ...imageOptions,
             ...archOptions,
@@ -2385,6 +2400,8 @@ export function createAppAnalysisQueryAdapter(app) {
             symbolFor,
             allowGeneralObjcWasm: true,
             ...(functionPrototype ? { functionPrototype } : {}),
+            ...(dwarfTypes ? { dwarfTypes } : {}),
+            ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
             ...(returnsValue ? { returnsValue } : {}),
             ...(projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),

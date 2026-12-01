@@ -887,7 +887,7 @@ test('W5-L3: promotes sp frame-pointer local, fixes return stack_buf[k] decl bug
     stack_buf[13] = v3;
     return stack_buf[13];
 }`);
-  assert.match(retArrOut, /v3 = stack_buf\[v2 \* 4 \+ v1\];/);
+  assert.match(retArrOut, /v3 = stack_buf\[v2 \* 4ULL \+ v1\];/);
 
   const pipeBufOut = runRewrite(`int pipe_buf(void)
 {

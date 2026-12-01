@@ -1353,8 +1353,12 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
   const fnStartOutCost = { inputBytes: 0, objects: 1, estimatedHeapBytes: 128 };
   const fnStartBatchCost = { inputBytes: 0, records: 0, objects: 0, operations: 0, estimatedHeapBytes: 0 };
   const isResident = r.view !== null && end <= r.bytes.byteLength;
+  const hasCachedSpan = !isResident && typeof r.bytes?.cachedSpan === 'function';
   const rBytes = isResident ? r.bytes : null;
-  const canBatchBudget = isResident && budget.limits != null && budget.used != null && budget.limits.wallClockMs === Infinity && !budget.stopped;
+  let spanBuf = null;
+  let spanBase = 0;
+  let spanEnd = 0;
+  const canBatchBudget = (isResident || hasCachedSpan) && budget.limits != null && budget.used != null && budget.limits.wallClockMs === Infinity && !budget.stopped;
   let batchCount = 0;
   let batchInputBytes = 0;
   let batchBudgetRemaining = 0;
@@ -1407,23 +1411,52 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
     let ulebSmall = -1;
     let ulebVal = 0n;
     let ulebBytes = 0;
-    if (isResident) {
+    let usedFastUleb = false;
+    let buf = rBytes;
+    let bufBase = 0;
+    let bufEnd = end;
+    if (!isResident && hasCachedSpan) {
+      if (spanBuf === null || p < spanBase || p >= spanEnd) {
+        const sp = r.bytes.cachedSpan(p, end);
+        if (sp && sp.byteLength > 0) {
+          spanBuf = sp;
+          spanBase = p;
+          spanEnd = p + sp.byteLength;
+        } else {
+          spanBuf = null;
+          spanBase = 0;
+          spanEnd = 0;
+        }
+      }
+      if (spanBuf !== null) {
+        buf = spanBuf;
+        bufBase = spanBase;
+        bufEnd = spanEnd;
+      }
+    }
+    if (buf !== null) {
       const startP = p;
-      let b = rBytes[p++];
+      let b = buf[p++ - bufBase];
       if (b < 0x80) {
         ulebSmall = b;
         ulebBytes = 1;
+        usedFastUleb = true;
       } else {
         let small = b & 0x7f;
         let shift = 7;
         let wide = false;
         let lebError = null;
+        let crossedSpan = false;
         for (let i = 1; i < 10; i++) {
-          if (p >= end) {
+          if (p >= bufEnd) {
+            if (bufEnd < end) {
+              crossedSpan = true;
+              break;
+            }
             lebError = `ULEB128 crosses bounded substream @ 0x${(r.base + BigInt(p)).toString(16)}`;
             break;
           }
-          b = rBytes[p++];
+          b = buf[p++ - bufBase];
           if (!wide) {
             if (shift < 28) {
               small |= (b & 0x7f) << shift;
@@ -1438,23 +1471,39 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
           if (b < 0x80) { ulebBytes = p - startP; break; }
           shift += 7;
         }
-        if (lebError === null && ulebBytes === 0) {
-          lebError = `ULEB128 is too long @ 0x${(r.base + BigInt(startP)).toString(16)}`;
-        }
-        if (lebError !== null) {
-          if (inBatch) {
-            flushBatch();
-            if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        if (crossedSpan) {
+          p = startP;
+          ulebSmall = -1;
+          ulebVal = 0n;
+          ulebBytes = 0;
+          spanBuf = null;
+          spanBase = 0;
+          spanEnd = 0;
+        } else {
+          usedFastUleb = true;
+          if (lebError === null && ulebBytes === 0) {
+            lebError = `ULEB128 is too long @ 0x${(r.base + BigInt(startP)).toString(16)}`;
           }
-          status.complete = false; status.partialReason = 'truncated-leb';
-          image.warnings.push(`LC_FUNCTION_STARTS: ${lebError}`); break;
+          if (lebError !== null) {
+            if (inBatch) {
+              flushBatch();
+              if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+            }
+            status.complete = false; status.partialReason = 'truncated-leb';
+            image.warnings.push(`LC_FUNCTION_STARTS: ${lebError}`); break;
+          }
         }
       }
-    } else {
+    }
+    if (!usedFastUleb) {
       let x;
       try { x = r.uleb(p, 10, end); }
       catch (e) {
         if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
         status.complete = false; status.partialReason = 'truncated-leb';
         image.warnings.push(`LC_FUNCTION_STARTS: ${e.message}`); break;
       }
@@ -1801,8 +1850,17 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     candCap = newCap;
   };
   const isResident = r.view !== null && fileOff + fileSize <= r.bytes.byteLength;
+  const hasCachedSpan = !isResident && typeof r.bytes?.cachedSpan === 'function';
   const rView = isResident ? r.view : null;
   const rLE = r.littleEndian;
+  let commonView = null;
+  if (hasCachedSpan && commonCount > 0) {
+    const commonBytes = commonCount * 4;
+    const commonSpan = r.bytes.cachedSpan(fileOff + commonOff, fileOff + commonOff + commonBytes);
+    if (commonSpan && commonSpan.byteLength >= commonBytes) {
+      commonView = new DataView(commonSpan.buffer, commonSpan.byteOffset, commonSpan.byteLength);
+    }
+  }
   const pageHeaderCost = { inputBytes: 8, records: 1, operations: 1, estimatedHeapBytes: 32 };
 
   // Pass 1: decode second-level pages directly into flat TypedArrays with inline order/range checks.
@@ -1815,12 +1873,21 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     if (pageSpan < 8 || !take(pageHeaderCost, 'page-header')) return;
 
     const pageAbs = fileOff + pageOff;
-    const kind = isResident ? rView.getUint32(pageAbs, rLE) : r.u32(pageAbs);
+    let pView = rView;
+    let pBase = pageAbs;
+    if (hasCachedSpan) {
+      const pageSpanBuf = r.bytes.cachedSpan(pageAbs, pageAbs + pageSpan);
+      if (pageSpanBuf && pageSpanBuf.byteLength >= pageSpan) {
+        pView = new DataView(pageSpanBuf.buffer, pageSpanBuf.byteOffset, pageSpanBuf.byteLength);
+        pBase = 0;
+      }
+    }
+    const kind = pView ? pView.getUint32(pBase, rLE) : r.u32(pageAbs);
     const pageBaseIdx = candCount;
     let count = 0;
     if (kind === 2) {
-      const entryOff = isResident ? rView.getUint16(pageAbs + 4, rLE) : r.u16(pageAbs + 4);
-      count = isResident ? rView.getUint16(pageAbs + 6, rLE) : r.u16(pageAbs + 6);
+      const entryOff = pView ? pView.getUint16(pBase + 4, rLE) : r.u16(pageAbs + 4);
+      count = pView ? pView.getUint16(pBase + 6, rLE) : r.u16(pageAbs + 6);
       const entryBytes = count * 8;
       if (!count || entryOff < 8 || !Number.isSafeInteger(entryBytes) || entryOff > pageSpan || entryBytes > pageSpan - entryOff) {
         fail('regular-page-range-invalid', `regular page ${i} entry array escapes its page`);
@@ -1828,21 +1895,21 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
       }
       if (!take({ inputBytes:entryBytes, records:count, operations:count, estimatedHeapBytes:count*24 }, 'regular-entry')) return;
       ensureCandCap(count);
-      const entriesBase = pageAbs + entryOff;
+      const entriesBase = (pView ? pBase : pageAbs) + entryOff;
       for (let k = 0; k < count; k++) {
         const at = entriesBase + k * 8;
-        candStarts[pageBaseIdx + k] = isResident ? rView.getUint32(at, rLE) : r.u32(at);
-        candEncodings[pageBaseIdx + k] = isResident ? rView.getUint32(at + 4, rLE) : r.u32(at + 4);
+        candStarts[pageBaseIdx + k] = pView ? pView.getUint32(at, rLE) : r.u32(at);
+        candEncodings[pageBaseIdx + k] = pView ? pView.getUint32(at + 4, rLE) : r.u32(at + 4);
       }
     } else if (kind === 3) {
       if (pageSpan < 12) {
         fail('compressed-page-header-truncated', `compressed page ${i} header is truncated`);
         return;
       }
-      const entryOff = isResident ? rView.getUint16(pageAbs + 4, rLE) : r.u16(pageAbs + 4);
-      count = isResident ? rView.getUint16(pageAbs + 6, rLE) : r.u16(pageAbs + 6);
-      const encodingsOff = isResident ? rView.getUint16(pageAbs + 8, rLE) : r.u16(pageAbs + 8);
-      const encodingsCount = isResident ? rView.getUint16(pageAbs + 10, rLE) : r.u16(pageAbs + 10);
+      const entryOff = pView ? pView.getUint16(pBase + 4, rLE) : r.u16(pageAbs + 4);
+      count = pView ? pView.getUint16(pBase + 6, rLE) : r.u16(pageAbs + 6);
+      const encodingsOff = pView ? pView.getUint16(pBase + 8, rLE) : r.u16(pageAbs + 8);
+      const encodingsCount = pView ? pView.getUint16(pBase + 10, rLE) : r.u16(pageAbs + 10);
       const entryBytes = count * 4;
       const encodingBytes = encodingsCount * 4;
       if (!count || entryOff < 12 || !Number.isSafeInteger(entryBytes) || entryOff > pageSpan || entryBytes > pageSpan - entryOff) {
@@ -1860,19 +1927,19 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
       if (!take({ inputBytes:entryBytes + encodingBytes, records:count, operations:count, estimatedHeapBytes:count*24 }, 'compressed-entry')) return;
       ensureCandCap(count);
       const encodingDomain = commonCount + encodingsCount;
-      const entriesBase = pageAbs + entryOff;
+      const entriesBase = (pView ? pBase : pageAbs) + entryOff;
       const commonBase = fileOff + commonOff;
-      const localEncBase = pageAbs + encodingsOff;
+      const localEncBase = (pView ? pBase : pageAbs) + encodingsOff;
       for (let k = 0; k < count; k++) {
-        const entry = isResident ? rView.getUint32(entriesBase + k * 4, rLE) : r.u32(entriesBase + k * 4);
+        const entry = pView ? pView.getUint32(entriesBase + k * 4, rLE) : r.u32(entriesBase + k * 4);
         const encodingIndex = entry >>> 24;
         if (encodingIndex >= encodingDomain) {
           fail('compressed-encoding-index-invalid', `compressed page ${i} uses encoding index ${encodingIndex} outside ${encodingDomain}`, true);
           return;
         }
         const encoding = encodingIndex < commonCount
-          ? (isResident ? rView.getUint32(commonBase + encodingIndex * 4, rLE) : r.u32(commonBase + encodingIndex * 4))
-          : (isResident ? rView.getUint32(localEncBase + (encodingIndex - commonCount) * 4, rLE) : r.u32(localEncBase + (encodingIndex - commonCount) * 4));
+          ? (isResident ? rView.getUint32(commonBase + encodingIndex * 4, rLE) : commonView ? commonView.getUint32(encodingIndex * 4, rLE) : r.u32(commonBase + encodingIndex * 4))
+          : (pView ? pView.getUint32(localEncBase + (encodingIndex - commonCount) * 4, rLE) : r.u32(localEncBase + (encodingIndex - commonCount) * 4));
         candStarts[pageBaseIdx + k] = (lower + (entry & 0x00ffffff)) >>> 0;
         candEncodings[pageBaseIdx + k] = encoding;
       }
