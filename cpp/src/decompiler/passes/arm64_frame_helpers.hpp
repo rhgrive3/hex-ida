@@ -272,6 +272,33 @@ inline bool normalize_alias_stack_offset(
   return true;
 }
 
+
+// Format concise `v_<HEX>` / `v_m<HEX>` local variable name for promoted stack slots.
+inline uint32_t format_v_stack_web(
+    int64_t signed_off, uint32_t web_id, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const uint64_t mag = detail::abs_i64_u64(signed_off);
+  const uint32_t base_len = detail::write_prefix_and_upper_hex(
+      signed_off < 0 ? "v_m" : "v_", mag, out, cap);
+  if (base_len == 0u || web_id == 0u) return base_len;
+  char digits[10];
+  uint32_t dn = 0u;
+  uint32_t v = web_id;
+  do {
+    digits[dn++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u && dn < 10u);
+  if (dn + 2u > cap || base_len > cap - dn - 2u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  uint32_t pos = base_len;
+  out[pos++] = '_';
+  while (dn > 0u) out[pos++] = digits[--dn];
+  out[pos] = '\0';
+  return pos;
+}
+
 // Format clean IDA-style local variable name (`local_<HEX>`, `local_m<HEX>`)
 // matching `local_...` convention for promoted stack slots.
 inline uint32_t format_local_stack_web(
@@ -311,6 +338,17 @@ enum class StackSlotEmitKind : uint8_t {
 inline bool is_scalar_slot_width(uint16_t width_bytes) noexcept {
   return width_bytes == 1u || width_bytes == 2u || width_bytes == 4u ||
          width_bytes == 8u || width_bytes == 16u;
+}
+
+// Normalize a scaled pointer-subscript access `((T *)alias)[elem_idx]`
+// (e.g. `((uint32_t *)var4)[-2]` -> disp = -8, `((uint32_t *)stack_ptr)[8]` -> disp = +32)
+// into a constant SP-relative offset `alias_sp_off + elem_idx * elem_width`.
+inline bool normalize_scaled_alias_subscript(
+    int64_t alias_sp_off, int64_t elem_idx, uint16_t elem_width,
+    int32_t* out_sp_off) noexcept {
+  if (!is_scalar_slot_width(elem_width)) return false;
+  const int64_t disp = elem_idx * static_cast<int64_t>(elem_width);
+  return normalize_alias_stack_offset(alias_sp_off, disp, out_sp_off);
 }
 
 inline uint16_t decode_stack_web_elem_width(uint16_t web_flags) noexcept {
