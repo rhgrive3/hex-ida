@@ -1136,6 +1136,73 @@ uint32_t count_ident_occurrences(const char* src, uint32_t start, uint32_t end, 
   return hits;
 }
 
+bool is_dead_nzcv_decl_or_stmt(const char* line, uint32_t code_end) {
+  uint32_t ts = 0u, tl = 0u;
+  trim_line(line, code_end, &ts, &tl);
+  if (tl < 18u) return false;
+  const char* tr = line + ts;
+  if (slice_equals(tr, tl, "unsigned int __hex_nzcv = 0;") ||
+      slice_equals(tr, tl, "uint32_t __hex_nzcv = 0;")) {
+    return true;
+  }
+  if (tr[0] == '{' && tr[tl - 1u] == '}' &&
+      (slice_starts_with(tr, tl, "{ unsigned int __ca =") ||
+       slice_starts_with(tr, tl, "{ uint32_t __ca ="))) {
+    // Only drop if __hex_nzcv = ...; is the LAST statement in the block (no `varX = __cr;`).
+    uint32_t last_semi = tl;
+    for (uint32_t k = tl - 1u; k > 0u; --k) {
+      if (tr[k] == ';') { last_semi = k; break; }
+    }
+    if (last_semi < tl && last_semi > 15u) {
+      uint32_t prev_semi = 0u;
+      for (uint32_t k = last_semi; k > 0u; --k) {
+        if (tr[k - 1u] == ';') { prev_semi = k; break; }
+      }
+      uint32_t st = prev_semi;
+      while (st < last_semi && is_space(tr[st])) ++st;
+      if (st + 10u < last_semi && slice_equals(tr + st, 10u, "__hex_nzcv")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool is_nzcv_never_read(const char* src, uint32_t body_start, uint32_t body_end) {
+  bool saw_any = false;
+  uint32_t cur = body_start;
+  bool in_blk = false;
+  while (cur < body_end) {
+    uint32_t nl = cur;
+    while (nl < body_end && src[nl] != '\n') ++nl;
+    const uint32_t line_len = nl - cur;
+    const char* line = src + cur;
+    cur = (nl < body_end) ? (nl + 1u) : body_end;
+    const uint32_t cmt = find_line_comment(line, line_len, in_blk);
+    // Update block comment state
+    {
+      bool ins = false, inc = false;
+      for (uint32_t k = 0u; k < cmt; ++k) {
+        const char ch = line[k];
+        if (in_blk) {
+          if (ch == '*' && k + 1u < cmt && line[k + 1] == '/') { in_blk = false; ++k; }
+          continue;
+        }
+        if (ins) { if (ch == '\\' && k + 1u < cmt) ++k; else if (ch == '"') ins = false; continue; }
+        if (inc) { if (ch == '\\' && k + 1u < cmt) ++k; else if (ch == '\'') inc = false; continue; }
+        if (ch == '"') ins = true;
+        else if (ch == '\'') inc = true;
+        else if (ch == '/' && k + 1u < cmt && line[k + 1] == '*') { in_blk = true; ++k; }
+      }
+    }
+    if (text_contains_ident(line, 0u, cmt, "__hex_nzcv", 10u)) {
+      saw_any = true;
+      if (!is_dead_nzcv_decl_or_stmt(line, cmt)) return false;
+    }
+  }
+  return saw_any;
+}
+
 bool is_dead_single_local_decl(
     const char* line,
     uint32_t code_end,
@@ -2049,6 +2116,36 @@ void polish_line(
             }
           }
 
+          // (b0) Top-level 32-bit return cast: `return (uint32_t)(expr);` -> `return expr;`
+          if (is_return_line && is_32bit_ret && skip_close_paren_idx == code_end &&
+              (cast_kind == VarTypeKind::kU32 || cast_kind == VarTypeKind::kS32) &&
+              op_s < code_end && line[op_s] == '(') {
+            uint32_t ret_kw = trim_s + 6u;
+            while (ret_kw < code_end && is_space(line[ret_kw])) ++ret_kw;
+            if (i == ret_kw) {
+              const uint32_t match_cl = find_matching_paren(line, code_end, op_s);
+              if (match_cl < code_end) {
+                uint32_t tail = match_cl + 1u;
+                while (tail < code_end && is_space(line[tail])) ++tail;
+                if (tail < code_end && line[tail] == ';') {
+                  bool has_fp = false;
+                  for (uint32_t f = op_s + 1u; f + 5u <= match_cl; ++f) {
+                    if (slice_equals(line + f, 5u, "float") ||
+                        (f + 6u <= match_cl && slice_equals(line + f, 6u, "double"))) {
+                      has_fp = true;
+                      break;
+                    }
+                  }
+                  if (!has_fp) {
+                    skip_close_paren_idx = match_cl;
+                    i = op_s + 1u;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+
           // (b) Top-level same-type assignment RHS cast: `v = (T)(expr);` -> `v = expr;`
           if (i == assign_rhs_start && assign_lhs_kind == cast_kind && skip_close_paren_idx == code_end) {
             if (op_s < code_end && line[op_s] == '(') {
@@ -2310,6 +2407,7 @@ struct LineSlice {
 
 static constexpr uint32_t kMaxStructLines = 4096u;
 static LineSlice g_lines[kMaxStructLines];
+static bool g_skip_line[kMaxStructLines];
 static constexpr uint32_t kStructScratchCap = 262144u;
 static char g_struct_buf[kStructScratchCap];
 
@@ -2398,7 +2496,8 @@ void collect_special_labels(
     }
     if (next >= nlines) continue;
     uint32_t nts = 0u, ntl = 0u;
-    trim_line(src + lines[next].start, lines[next].len, &nts, &ntl);
+    const uint32_t ncmt = find_line_comment(src + lines[next].start, lines[next].len, false);
+    trim_line(src + lines[next].start, ncmt, &nts, &ntl);
     const char* ntr = src + lines[next].start + nts;
     if (slice_starts_with(ntr, ntl, "return ") || slice_equals(ntr, ntl, "return;")) {
       if (ntr[ntl - 1] == ';') {
@@ -2866,11 +2965,14 @@ bool structure_cfg_one_pass(
   LabelTargetInfo special;
   collect_special_labels(src, g_lines, nlines, special);
 
+  for (uint32_t k = 0u; k < nlines; ++k) g_skip_line[k] = false;
+
   OutWriter out{out_buf, out_cap > 0u ? (out_cap - 1u) : 0u, 0u, false};
   bool changed = false;
 
   uint32_t i = 0u;
   while (i < nlines) {
+    if (g_skip_line[i]) { ++i; continue; }
     const char* line = src + g_lines[i].start;
     const uint32_t len = g_lines[i].len;
     uint32_t ts = 0, tl = 0;
@@ -2902,7 +3004,7 @@ bool structure_cfg_one_pass(
       }
 
       // Pattern A (do-while): `loc_L: <body> if (cond) goto loc_L;`
-      const uint32_t max_j = (i + 160u < nlines) ? (i + 160u) : nlines;
+      const uint32_t max_j = (i + 250u < nlines) ? (i + 250u) : nlines;
       uint32_t found_j = nlines;
       uint32_t found_span = 0u;
       const char* f_cond = nullptr;
@@ -2977,7 +3079,7 @@ bool structure_cfg_one_pass(
       // Pattern C & B (forward single-reference `loc_Y:`)
       if (refs.ref_count(target_lbl, target_len) == 1u) {
         const uint32_t body_start = i + if_span;
-        const uint32_t max_k = (body_start + 160u < nlines) ? (body_start + 160u) : nlines;
+        const uint32_t max_k = (body_start + 250u < nlines) ? (body_start + 250u) : nlines;
         uint32_t lbl_idx = nlines;
         for (uint32_t k = body_start; k < max_k; ++k) {
           uint32_t kts = 0, ktl = 0;
@@ -3002,7 +3104,7 @@ bool structure_cfg_one_pass(
               parse_goto_stmt(src + g_lines[lbl_idx - 1u].start + gts, gtl, &end_lbl, &end_len) &&
               is_safe_structured_body(src, g_lines, body_start, lbl_idx - 1u, true)) {
             const uint32_t else_start = lbl_idx + 1u;
-            const uint32_t max_e = (else_start + 160u < nlines) ? (else_start + 160u) : nlines;
+            const uint32_t max_e = (else_start + 250u < nlines) ? (else_start + 250u) : nlines;
             uint32_t end_idx = nlines;
             for (uint32_t e = else_start; e < max_e; ++e) {
               uint32_t ets = 0, etl = 0;
@@ -3097,7 +3199,7 @@ bool structure_cfg_one_pass(
         uint32_t body_len = 0u;
         if (is_standalone_label_line(src + g_lines[i + 1u].start + bts, btl, &body_lbl, &body_len) &&
             refs.ref_count(body_lbl, body_len) == 1u) {
-          const uint32_t max_h = (i + 162u < nlines) ? (i + 162u) : nlines;
+          const uint32_t max_h = (i + 252u < nlines) ? (i + 252u) : nlines;
           uint32_t hdr_idx = nlines;
           for (uint32_t h = i + 2u; h < max_h; ++h) {
             uint32_t hts = 0u, htl = 0u;
@@ -3147,10 +3249,13 @@ bool structure_cfg_one_pass(
       }
     }
 
-    // Switch optimization:
+    // Switch optimization (Wave 9):
     //  1. Prune unreachable `case K: <stmt>;` when switch var has proven bound [0, max_val].
     //  2. Prune redundant `case K: <stmt>;` identical to `default: <stmt>;`.
-    //  3. Rewrite switch exit `goto loc_end;` -> `break;` when `loc_end:` follows `switch`.
+    //  3. Inline `case K: goto loc_R;` / `default: goto loc_R;` when `loc_R` is `Kind::kReturn`.
+    //  4. Inline/group `case K: goto loc_XXX;` when all refs to `loc_XXX` are cases in this switch
+    //     and `loc_XXX:` is a short linear block after `sw_end`.
+    //  5. Rewrite switch exit `goto loc_end;` -> `break;` when `loc_end:` follows `switch`.
     if (slice_starts_with(tr, tl, "switch") && (tl == 6u || is_space(tr[6]) || tr[6] == '(')) {
       int32_t bal = 0;
       bool saw_open = false;
@@ -3167,7 +3272,6 @@ bool structure_cfg_one_pass(
         }
       }
       if (sw_end < nlines) {
-        // Extract switch variable if simple identifier `switch ( var )`
         const char* sw_var = nullptr;
         uint32_t sw_var_len = 0u;
         {
@@ -3191,7 +3295,6 @@ bool structure_cfg_one_pass(
         const bool has_bound = (sw_var != nullptr) &&
             infer_switch_var_upper_bound(src, g_lines, i, sw_var, sw_var_len, &sw_max);
 
-        // Find single-line `default: <stmt>;` at top level of switch
         const char* def_stmt = nullptr;
         uint32_t def_stmt_len = 0u;
         {
@@ -3208,6 +3311,15 @@ bool structure_cfg_one_pass(
               uint32_t kts = 0u, ktl = 0u;
               trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
               if (parse_single_line_default(src + g_lines[k].start + kts, ktl, &def_stmt, &def_stmt_len)) {
+                const char* dgl = nullptr;
+                uint32_t dgll = 0u;
+                if (parse_goto_stmt(def_stmt, def_stmt_len, &dgl, &dgll)) {
+                  const LabelTargetInfo::Entry* dsp = special.find(dgl, dgll);
+                  if (dsp != nullptr && dsp->kind == LabelTargetInfo::Kind::kReturn) {
+                    def_stmt = src + dsp->stmt_start;
+                    def_stmt_len = dsp->stmt_len;
+                  }
+                }
                 break;
               }
             }
@@ -3215,7 +3327,6 @@ bool structure_cfg_one_pass(
           }
         }
 
-        // Check for exit label `loc_end:` immediately after `switch { ... }`
         const char* exit_lbl = nullptr;
         uint32_t exit_len = 0u;
         if (sw_end + 1u < nlines) {
@@ -3224,7 +3335,134 @@ bool structure_cfg_one_pass(
           is_standalone_label_line(src + g_lines[sw_end + 1u].start + ets, etl, &exit_lbl, &exit_len);
         }
 
-        // Check if any pruning or break-rewrite applies
+        // Helper to extract an inlineable linear block for `loc_lbl` after `sw_end`.
+        struct InlineSwitchBlock {
+          bool valid;
+          bool unreachable_above;
+          uint32_t loc_idx;
+          uint32_t body_start;
+          uint32_t body_end;
+          uint32_t del_end;
+          const char* tail_ret;
+          uint32_t tail_ret_len;
+        };
+        auto try_find_inline_block = [&](const char* gl, uint32_t gll) -> InlineSwitchBlock {
+          InlineSwitchBlock res{false, false, 0u, 0u, 0u, 0u, nullptr, 0u};
+          uint32_t sw_case_hits = 0u;
+          {
+            int32_t sd = 0;
+            for (uint32_t k = i; k < sw_end; ++k) {
+              uint32_t kts = 0u, ktl = 0u;
+              trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+              if (sd == 1) {
+                int64_t cv = 0;
+                const char* cs = nullptr;
+                uint32_t cl = 0u;
+                const char* cgl = nullptr;
+                uint32_t cgll = 0u;
+                if (parse_single_line_case(src + g_lines[k].start + kts, ktl, &cv, &cs, &cl) &&
+                    parse_goto_stmt(cs, cl, &cgl, &cgll) &&
+                    slice_equals_slices(cgl, cgll, gl, gll)) {
+                  ++sw_case_hits;
+                }
+              }
+              int32_t d = 0, m = 0;
+              scan_brace_delta(src + g_lines[k].start, g_lines[k].len, &d, &m);
+              sd += d;
+            }
+          }
+          if (sw_case_hits == 0u || sw_case_hits != refs.ref_count(gl, gll)) return res;
+
+          const uint32_t max_loc = (sw_end + 250u < nlines) ? (sw_end + 250u) : nlines;
+          uint32_t loc_idx = nlines;
+          for (uint32_t k = sw_end + 1u; k < max_loc; ++k) {
+            if (g_skip_line[k]) continue;
+            uint32_t kts = 0u, ktl = 0u;
+            trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+            const char* kl = nullptr;
+            uint32_t kll = 0u;
+            if (is_standalone_label_line(src + g_lines[k].start + kts, ktl, &kl, &kll) &&
+                slice_equals_slices(kl, kll, gl, gll)) {
+              loc_idx = k;
+              break;
+            }
+          }
+          if (loc_idx >= nlines || loc_idx + 1u >= nlines) return res;
+
+          // Check if unreachable from above (preceded by unconditional return/goto).
+          bool unreach = false;
+          for (uint32_t p = loc_idx; p > sw_end; --p) {
+            if (g_skip_line[p - 1u]) continue;
+            uint32_t pts = 0u, ptl = 0u;
+            trim_line(src + g_lines[p - 1u].start, g_lines[p - 1u].len, &pts, &ptl);
+            if (ptl == 0u) continue;
+            const char* ptr = src + g_lines[p - 1u].start + pts;
+            if ((slice_starts_with(ptr, ptl, "return ") || slice_equals(ptr, ptl, "return;") ||
+                 slice_starts_with(ptr, ptl, "goto ")) &&
+                !prev_nonblank_is_braceless_ctrl(src, g_lines, p - 1u)) {
+              unreach = true;
+            }
+            break;
+          }
+
+          const uint32_t max_len = unreach ? 12u : 4u;
+          const uint32_t limit = (loc_idx + 1u + max_len < nlines) ? (loc_idx + 1u + max_len) : nlines;
+          int32_t bbal = 0;
+          for (uint32_t k = loc_idx + 1u; k < limit; ++k) {
+            if (g_skip_line[k]) return res;
+            const char* bl = src + g_lines[k].start;
+            const uint32_t blen = g_lines[k].len;
+            uint32_t bts = 0u, btl = 0u;
+            trim_line(bl, blen, &bts, &btl);
+            const char* btr = bl + bts;
+            if (btl == 0u) continue;
+            if (bbal == 0) {
+              const char* ilbl = nullptr;
+              uint32_t ill = 0u;
+              if (is_standalone_label_line(btr, btl, &ilbl, &ill)) {
+                const LabelTargetInfo::Entry* isp = special.find(ilbl, ill);
+                if (isp != nullptr && isp->kind == LabelTargetInfo::Kind::kReturn) {
+                  res.valid = true;
+                  res.unreachable_above = unreach;
+                  res.loc_idx = loc_idx;
+                  res.body_start = loc_idx + 1u;
+                  res.body_end = k;
+                  res.del_end = k;
+                  res.tail_ret = src + isp->stmt_start;
+                  res.tail_ret_len = isp->stmt_len;
+                  return res;
+                }
+                if (refs.ref_count(ilbl, ill) == 0u) continue;
+                return res;
+              }
+              if (has_inline_label_prefix(btr, btl)) return res;
+              if (slice_starts_with(btr, btl, "case ") || slice_starts_with(btr, btl, "default:") ||
+                  slice_starts_with(btr, btl, "switch")) {
+                return res;
+              }
+            }
+            int32_t bd = 0, bm = 0;
+            scan_brace_delta(bl, blen, &bd, &bm);
+            if (bbal + bm < 0) return res;
+            bbal += bd;
+            if (bbal == 0 && !prev_nonblank_is_braceless_ctrl(src, g_lines, k)) {
+              const char* bgl = nullptr;
+              uint32_t bgll = 0u;
+              if (slice_starts_with(btr, btl, "return ") || slice_equals(btr, btl, "return;") ||
+                  slice_equals(btr, btl, "break;") || parse_goto_stmt(btr, btl, &bgl, &bgll)) {
+                res.valid = true;
+                res.unreachable_above = unreach;
+                res.loc_idx = loc_idx;
+                res.body_start = loc_idx + 1u;
+                res.body_end = k + 1u;
+                res.del_end = k + 1u;
+                return res;
+              }
+            }
+          }
+          return res;
+        };
+
         bool will_modify = false;
         {
           int32_t sw_depth = 0;
@@ -3237,10 +3475,30 @@ bool structure_cfg_one_pass(
               const char* cstmt = nullptr;
               uint32_t clen = 0u;
               if (parse_single_line_case(ktr, ktl, &cval, &cstmt, &clen)) {
+                const char* cgl = nullptr;
+                uint32_t cgll = 0u;
+                if (parse_goto_stmt(cstmt, clen, &cgl, &cgll)) {
+                  const LabelTargetInfo::Entry* csp = special.find(cgl, cgll);
+                  if ((csp != nullptr && csp->kind == LabelTargetInfo::Kind::kReturn) ||
+                      try_find_inline_block(cgl, cgll).valid) {
+                    will_modify = true;
+                    break;
+                  }
+                }
                 if ((has_bound && (cval < 0 || static_cast<uint64_t>(cval) > sw_max)) ||
                     (def_stmt != nullptr && slice_equals_slices(cstmt, clen, def_stmt, def_stmt_len))) {
                   will_modify = true;
                   break;
+                }
+              } else if (parse_single_line_default(ktr, ktl, &cstmt, &clen)) {
+                const char* dgl = nullptr;
+                uint32_t dgll = 0u;
+                if (parse_goto_stmt(cstmt, clen, &dgl, &dgll)) {
+                  const LabelTargetInfo::Entry* dsp = special.find(dgl, dgll);
+                  if (dsp != nullptr && dsp->kind == LabelTargetInfo::Kind::kReturn) {
+                    will_modify = true;
+                    break;
+                  }
                 }
               }
               const char* gl = nullptr;
@@ -3258,6 +3516,10 @@ bool structure_cfg_one_pass(
         }
 
         if (will_modify) {
+          bool case_handled[320];
+          const uint32_t sw_span = sw_end - i;
+          for (uint32_t c = 0u; c < 320u; ++c) case_handled[c] = false;
+
           out.write(line, len);
           out.put('\n');
           int32_t sw_depth = 0;
@@ -3267,6 +3529,7 @@ bool structure_cfg_one_pass(
             sw_depth += d;
           }
           for (uint32_t k = i + 1u; k < sw_end; ++k) {
+            if ((k - i) < sw_span && (k - i) < 320u && case_handled[k - i]) continue;
             const char* kl = src + g_lines[k].start;
             const uint32_t klen = g_lines[k].len;
             uint32_t kts = 0u, ktl = 0u;
@@ -3277,9 +3540,100 @@ bool structure_cfg_one_pass(
               const char* cstmt = nullptr;
               uint32_t clen = 0u;
               if (parse_single_line_case(ktr, ktl, &cval, &cstmt, &clen)) {
-                if ((has_bound && (cval < 0 || static_cast<uint64_t>(cval) > sw_max)) ||
-                    (def_stmt != nullptr && slice_equals_slices(cstmt, clen, def_stmt, def_stmt_len))) {
+                if (has_bound && (cval < 0 || static_cast<uint64_t>(cval) > sw_max)) {
                   continue;
+                }
+                const char* cgl = nullptr;
+                uint32_t cgll = 0u;
+                if (parse_goto_stmt(cstmt, clen, &cgl, &cgll)) {
+                  const LabelTargetInfo::Entry* csp = special.find(cgl, cgll);
+                  if (csp != nullptr && csp->kind == LabelTargetInfo::Kind::kReturn) {
+                    if (def_stmt != nullptr &&
+                        slice_equals_slices(src + csp->stmt_start, csp->stmt_len, def_stmt, def_stmt_len)) {
+                      continue;
+                    }
+                    const uint32_t prefix_len = static_cast<uint32_t>(cstmt - kl);
+                    out.write(kl, prefix_len);
+                    out.write(src + csp->stmt_start, csp->stmt_len);
+                    out.put('\n');
+                    continue;
+                  }
+                  const InlineSwitchBlock blk = try_find_inline_block(cgl, cgll);
+                  if (blk.valid) {
+                    // Emit this case label and group any other cases jumping to the same label.
+                    const uint32_t prefix_len = static_cast<uint32_t>(cstmt - kl);
+                    out.write(kl, prefix_len);
+                    out.put('\n');
+                    for (uint32_t m = k + 1u; m < sw_end; ++m) {
+                      if ((m - i) >= 320u) break;
+                      uint32_t mts = 0u, mtl = 0u;
+                      trim_line(src + g_lines[m].start, g_lines[m].len, &mts, &mtl);
+                      int64_t mval = 0;
+                      const char* mstmt = nullptr;
+                      uint32_t mlen = 0u;
+                      const char* mgl = nullptr;
+                      uint32_t mgll = 0u;
+                      if (parse_single_line_case(src + g_lines[m].start + mts, mtl, &mval, &mstmt, &mlen) &&
+                          parse_goto_stmt(mstmt, mlen, &mgl, &mgll) &&
+                          slice_equals_slices(mgl, mgll, cgl, cgll)) {
+                        case_handled[m - i] = true;
+                        out.write(src + g_lines[m].start, static_cast<uint32_t>(mstmt - (src + g_lines[m].start)));
+                        out.put('\n');
+                      }
+                    }
+                    emit_indent(out, kts);
+                    out.write_cstr("{\n");
+                    for (uint32_t b = blk.body_start; b < blk.body_end; ++b) {
+                      const char* bl = src + g_lines[b].start;
+                      const uint32_t blen = g_lines[b].len;
+                      uint32_t bts = 0u, btl = 0u;
+                      trim_line(bl, blen, &bts, &btl);
+                      if (btl == 0u) continue;
+                      const char* blbl = nullptr;
+                      uint32_t blbl_len = 0u;
+                      if (is_standalone_label_line(bl + bts, btl, &blbl, &blbl_len)) continue;
+                      const char* bgl = nullptr;
+                      uint32_t bgll = 0u;
+                      if (exit_lbl != nullptr && parse_goto_stmt(bl + bts, btl, &bgl, &bgll) &&
+                          slice_equals_slices(bgl, bgll, exit_lbl, exit_len)) {
+                        emit_indent(out, kts + 4u);
+                        out.write_cstr("break;\n");
+                        continue;
+                      }
+                      emit_indent(out, kts + 4u);
+                      out.write(bl + bts, btl);
+                      out.put('\n');
+                    }
+                    if (blk.tail_ret != nullptr) {
+                      emit_indent(out, kts + 4u);
+                      out.write(blk.tail_ret, blk.tail_ret_len);
+                      out.put('\n');
+                    }
+                    emit_indent(out, kts);
+                    out.write_cstr("}\n");
+                    if (blk.unreachable_above) {
+                      for (uint32_t s = blk.loc_idx; s < blk.del_end; ++s) {
+                        g_skip_line[s] = true;
+                      }
+                    }
+                    continue;
+                  }
+                }
+                if (def_stmt != nullptr && slice_equals_slices(cstmt, clen, def_stmt, def_stmt_len)) {
+                  continue;
+                }
+              } else if (parse_single_line_default(ktr, ktl, &cstmt, &clen)) {
+                const char* dgl = nullptr;
+                uint32_t dgll = 0u;
+                if (parse_goto_stmt(cstmt, clen, &dgl, &dgll)) {
+                  const LabelTargetInfo::Entry* dsp = special.find(dgl, dgll);
+                  if (dsp != nullptr && dsp->kind == LabelTargetInfo::Kind::kReturn) {
+                    const uint32_t prefix_len = static_cast<uint32_t>(cstmt - kl);
+                    out.write(kl, prefix_len);
+                    out.write(src + dsp->stmt_start, dsp->stmt_len);
+                    out.put('\n');
+                    continue;
+                  }
                 }
               }
               const char* gl = nullptr;
@@ -3475,7 +3829,7 @@ HexStatus polish_readable_c(
   const char* cur_src = src;
   uint32_t cur_len = src_len;
   if (src_len < kStructScratchCap - 1024u) {
-    for (uint32_t round = 0u; round < 5u; ++round) {
+    for (uint32_t round = 0u; round < 8u; ++round) {
       char* target_buf = (cur_src == g_struct_buf) ? dst : g_struct_buf;
       const uint32_t target_cap = (target_buf == dst) ? dst_cap : kStructScratchCap;
       uint32_t next_len = 0u;
@@ -3513,6 +3867,7 @@ HexStatus polish_readable_c(
   RenameTable renames;
   DeadVarTable dead_vars;
   bool is_32bit_ret = false;
+  bool nzcv_unused = false;
   bool in_block_comment = false;
   bool prev_was_blank = false;
 
@@ -3574,6 +3929,7 @@ HexStatus polish_readable_c(
         const uint32_t fn_sig_start = g_lines[idx].start;
         const uint32_t fn_body_start = g_lines[idx].start + line_len;
         build_function_reg_rename_table(cur_src, fn_sig_start, fn_body_start, fn_end, renames, dead_vars);
+        nzcv_unused = is_nzcv_never_read(cur_src, fn_body_start, fn_end);
       }
 
       if (!in_block_comment) {
@@ -3581,7 +3937,11 @@ HexStatus polish_readable_c(
 
         // Drop self-assignments (`v = v;`). (Speculative 2-line dead-store removal is
         // intentionally disabled for 100% differential equivalence.)
-        if (is_self_assignment_line(line, cmt) || is_dead_single_local_decl(line, cmt, dead_vars)) continue;
+        if (is_self_assignment_line(line, cmt) ||
+            is_dead_single_local_decl(line, cmt, dead_vars) ||
+            (nzcv_unused && is_dead_nzcv_decl_or_stmt(line, cmt))) {
+          continue;
+        }
 
         // Width-safe `v = expr; return v;` folding (only when `v` is local, not preceded
         // by a braceless control-flow header, and `v`'s width matches the return).
