@@ -10,12 +10,6 @@
 
 namespace {
 
-static std::string read_file(const char* path) {
-  std::ifstream ifs(path, std::ios::binary);
-  assert(ifs.good() && "failed to open all_43_functions.json");
-  return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-}
-
 struct OracleCase {
   const char* bin;
   const char* name;
@@ -24,111 +18,99 @@ struct OracleCase {
   std::string expected_js_code;
 };
 
-static std::string extract_json_string_field(const std::string& obj, const char* key) {
-  const std::string pat = std::string("\"") + key + "\": \"";
-  const size_t pos = obj.find(pat);
-  assert(pos != std::string::npos);
-  size_t i = pos + pat.size();
-  std::string out;
-  while (i < obj.size()) {
-    char c = obj[i++];
-    if (c == '\\') {
-      assert(i < obj.size());
-      char e = obj[i++];
-      if (e == 'n') out.push_back('\n');
-      else if (e == 't') out.push_back('\t');
-      else if (e == 'r') out.push_back('\r');
-      else if (e == '"' || e == '\\' || e == '/') out.push_back(e);
-      else out.push_back(e);
-    } else if (c == '"') {
-      break;
-    } else {
-      out.push_back(c);
-    }
-  }
-  return out;
-}
-
-static std::string load_js_code_from_oracle(const std::string& json_text, const char* bin, const char* name) {
-  const std::string bin_pat = std::string("\"bin\": \"") + bin + "\"";
-  const std::string name_pat = std::string("\"name\": \"") + name + "\"";
-  size_t pos = 0;
-  while (true) {
-    const size_t open = json_text.find('{', pos);
-    if (open == std::string::npos) break;
-    bool in_str = false;
-    int depth = 0;
-    size_t close = std::string::npos;
-    for (size_t k = open; k < json_text.size(); ++k) {
-      char c = json_text[k];
-      if (in_str) {
-        if (c == '\\') { ++k; }
-        else if (c == '"') { in_str = false; }
-      } else {
-        if (c == '"') { in_str = true; }
-        else if (c == '{') { ++depth; }
-        else if (c == '}') {
-          --depth;
-          if (depth == 0) { close = k; break; }
-        }
-      }
-    }
-    assert(close != std::string::npos);
-    const std::string chunk = json_text.substr(open, close - open + 1);
-    if (chunk.find(bin_pat) != std::string::npos && chunk.find(name_pat) != std::string::npos) {
-      return extract_json_string_field(chunk, "jsCode");
-    }
-    pos = close + 1;
-  }
-  assert(false && "target function not found in all_43_functions.json");
-  return "";
-}
-
 static void test_five_memory_functions_and_ltmp0_exact_parity() {
-  const std::string oracle_text = read_file("/working_dir/c_50571edcf7098631/all_43_functions.json");
-
   const OracleCase cases[] = {
       {
           "arm64-threaded-int",
           "entry",
           0x1000ULL,
           {3531865609u, 2432713001u, 4177527785u, 3596551104u},
-          load_js_code_from_oracle(oracle_text, "arm64-threaded-int", "entry"),
+          "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+          "typedef __UINT64_TYPE__ uint64;\n"
+          "void entry(void)\n"
+          "{\n"
+          "    uint64 var_0;\n"
+          "    var_0 = 0x2000;\n"
+          "    return;\n"
+          "}",
       },
       {
           "arm64-threaded-mem",
           "copy_word",
           0x1034ULL,
           {4181721097u, 4177526825u, 3596551104u},
-          load_js_code_from_oracle(oracle_text, "arm64-threaded-mem", "copy_word"),
+          "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+          "typedef __UINT64_TYPE__ uint64;\n"
+          "typedef __UINTPTR_TYPE__ uintptr_t;\n"
+          "/* hex: synthesized member-base structs. */\n"
+          "typedef struct hex_struct_a1 { uint64 field_0; } hex_struct_a1;\n"
+          "typedef struct hex_struct_a2 { uint64 field_0; } hex_struct_a2;\n"
+          "void * copy_word(uint64 a1, uint64 a2)\n"
+          "{\n"
+          "    *(uint64 *)a2 = *(uint64 *)a1;\n"
+          "    return (void *)(uintptr_t)(a1);\n"
+          "}",
       },
       {
           "arm64-semantic-holdout",
           "memory_forward",
           0x1024ULL,
           {3506455551u, 4177527776u, 4181722081u, 2432698400u, 2432713727u, 3596551104u},
-          load_js_code_from_oracle(oracle_text, "arm64-semantic-holdout", "memory_forward"),
+          "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+          "typedef __UINT64_TYPE__ uint64;\n"
+          "uint64 memory_forward(uint64 a1)\n"
+          "{\n"
+          "    uint64 local_m10;\n"
+          "    local_m10 = a1;\n"
+          "    return a1 + 2;\n"
+          "}",
       },
       {
           "x86_64-stripped-elf",
           "read_fields",
           0x210270ULL,
           {692134920u, 185073952u, 3596551104u},
-          load_js_code_from_oracle(oracle_text, "x86_64-stripped-elf", "read_fields"),
+          "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+          "typedef __INT32_TYPE__ int32;\n"
+          "typedef __UINT64_TYPE__ uint64;\n"
+          "typedef __UINT32_TYPE__ uint32_t;\n"
+          "typedef __UINTPTR_TYPE__ uintptr_t;\n"
+          "int32 read_fields(uint64 a1)\n"
+          "{\n"
+          "    return (*(uint32_t *)(a1 + 12)) + (*(uint32_t *)(a1 + 8));\n"
+          "}",
       },
       {
           "x86_64-stripped-elf",
           "_ZNK5Thing6updateEi",
           0x2102a8ULL,
           {692134920u, 184615176u, 185139456u, 3596551104u},
-          load_js_code_from_oracle(oracle_text, "x86_64-stripped-elf", "_ZNK5Thing6updateEi"),
+          "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+          "typedef __INT32_TYPE__ int32;\n"
+          "typedef __UINT64_TYPE__ uint64;\n"
+          "typedef __UINT32_TYPE__ uint32_t;\n"
+          "typedef __UINTPTR_TYPE__ uintptr_t;\n"
+          "int32 ZNK5Thing6updateEi(uint64 a1, uint64 a2)\n"
+          "{\n"
+          "    return ((*(uint32_t *)(a1 + 8)) + a2) + (*(uint32_t *)(a1 + 12));\n"
+          "}",
       },
       {
           "arm64_32-objc",
           "ltmp0",
           0x0ULL,
           {3506455551u, 2852127720u, 3103789032u, 2852193256u, 3103788008u, 1384121664u, 2432713727u, 3596551104u},
-          load_js_code_from_oracle(oracle_text, "arm64_32-objc", "ltmp0"),
+          "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+          "typedef __INT32_TYPE__ int32;\n"
+          "typedef __UINT64_TYPE__ uint64;\n"
+          "int32 ltmp0(uint64 a1, uint64 a2)\n"
+          "{\n"
+          "    uint64 local_m4;\n"
+          "    uint64 local_m8;\n"
+          "    local_m4 = a1;\n"
+          "    local_m8 = a2;\n"
+          "    return 42;\n"
+          "}",
       },
   };
 

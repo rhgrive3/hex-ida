@@ -165,6 +165,7 @@ uint32_t hex_scan_objc_ptr_list(
   const bool strip_pac = (in_flags & 1u) != 0u;
   const bool allow_chained_offset = (in_flags & 2u) != 0u;
   const bool allow_chained_vmaddr = (in_flags & 4u) != 0u;
+  const bool allow_chained_arm64e = (in_flags & 8u) != 0u;
   const bool any_chained = (in_flags & 6u) != 0u;
 
   const uint32_t slots = data_len >> 3;
@@ -177,32 +178,73 @@ uint32_t hex_scan_objc_ptr_list(
       continue;
     }
 
-    if (any_chained && ((raw >> 63) == 1ULL)) {
-      continue;
-    }
-
     uint64_t va = 0ULL;
     uint32_t out_flags = 0u;
-    const bool chained_hi_zero =
-        (((raw >> 44) & 0x7FULL) == 0ULL) && (((raw >> 36) & 0xFFULL) == 0ULL);
-    const uint64_t target = raw & 0xFFFFFFFFFULL;
 
-    if (allow_chained_offset && image_base > 0ULL &&
-        chained_hi_zero && target != 0ULL &&
-        target < image_base && target <= UINT64_MAX - image_base) {
-      va = image_base + target;
-      out_flags = 2u;
-    } else if (allow_chained_vmaddr &&
-               chained_hi_zero && target != 0ULL &&
-               target >= image_base) {
-      va = target;
-      out_flags = 4u;
-    } else if (strip_pac) {
-      va = raw & 0x0000FFFFFFFFFFFFULL;
-      out_flags = (va != raw) ? 1u : 0u;
+    if (allow_chained_arm64e) {
+      // DYLD_CHAINED_PTR_ARM64E / ARM64E_USERLAND* / ARM64E_KERNEL:
+      // bit 63 = auth, bit 62 = bind (NOT bit 63).
+      const bool auth = ((raw >> 63) & 1ULL) != 0ULL;
+      const bool bind = ((raw >> 62) & 1ULL) != 0ULL;
+      if (bind) {
+        continue;
+      }
+      if (auth) {
+        // Authenticated rebase: 32-bit target offset in [31:0]; strip PAC diversity [47:32].
+        const uint64_t target32 = raw & 0xFFFFFFFFULL;
+        if (image_base == 0ULL || target32 == 0ULL || target32 > UINT64_MAX - image_base) {
+          continue;
+        }
+        va = image_base + target32;
+        out_flags = 3u;  // bit 0 = PAC stripped, bit 1 = chained offset
+      } else {
+        // Unauthenticated ARM64E rebase: high8 in [50:43], 43-bit target in [42:0].
+        const bool high8_zero = ((raw >> 43) & 0xFFULL) == 0ULL;
+        const uint64_t target43 = raw & 0x7FFFFFFFFFFULL;
+        if (allow_chained_offset && image_base > 0ULL &&
+            high8_zero && target43 != 0ULL &&
+            target43 < image_base && target43 <= UINT64_MAX - image_base) {
+          va = image_base + target43;
+          out_flags = 2u;
+        } else if (allow_chained_vmaddr &&
+                   high8_zero && target43 != 0ULL &&
+                   target43 >= image_base) {
+          va = target43;
+          out_flags = 4u;
+        } else if (strip_pac) {
+          va = raw & 0x0000FFFFFFFFFFFFULL;
+          out_flags = (va != raw) ? 1u : 0u;
+        } else {
+          va = raw;
+          out_flags = 0u;
+        }
+      }
     } else {
-      va = raw;
-      out_flags = 0u;
+      if (any_chained && ((raw >> 63) == 1ULL)) {
+        continue;
+      }
+
+      const bool chained_hi_zero =
+          (((raw >> 44) & 0x7FULL) == 0ULL) && (((raw >> 36) & 0xFFULL) == 0ULL);
+      const uint64_t target = raw & 0xFFFFFFFFFULL;
+
+      if (allow_chained_offset && image_base > 0ULL &&
+          chained_hi_zero && target != 0ULL &&
+          target < image_base && target <= UINT64_MAX - image_base) {
+        va = image_base + target;
+        out_flags = 2u;
+      } else if (allow_chained_vmaddr &&
+                 chained_hi_zero && target != 0ULL &&
+                 target >= image_base) {
+        va = target;
+        out_flags = 4u;
+      } else if (strip_pac) {
+        va = raw & 0x0000FFFFFFFFFFFFULL;
+        out_flags = (va != raw) ? 1u : 0u;
+      } else {
+        va = raw;
+        out_flags = 0u;
+      }
     }
 
     if (va != 0ULL && (va & 3ULL) == 0ULL) {

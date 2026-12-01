@@ -193,7 +193,42 @@ constexpr bool is_nop(uint32_t w) {
 
 constexpr bool is_system(uint32_t w) { return masked(w, 0xffc00000U) == 0xd5000000U; }
 
+constexpr bool is_svc(uint32_t w) { return masked(w, 0xffe0001fU) == 0xd4000001U; }
+
+constexpr bool is_adc_sbc(uint32_t w) { return masked(w, 0x1fe0fc00U) == 0x1a000000U; }
+
+constexpr bool is_extr(uint32_t w) {
+  if (masked(w, 0x7fa00000U) != 0x13800000U) return false;
+  const uint32_t sf = (w >> 31) & 1U;
+  const uint32_t n_bit = (w >> 22) & 1U;
+  if (sf != n_bit) return false;
+  return sf != 0U || ((w >> 10) & 0x3fU) < 32U;
+}
+
+constexpr bool is_ldapr(uint32_t w) { return masked(w, 0x3fe0fc00U) == 0x38a0c000U; }
+
+constexpr bool is_ldapur_stlur(uint32_t w) {
+  if (masked(w, 0x3f200c00U) != 0x19000000U) return false;
+  const uint32_t size = (w >> 30) & 3U;
+  const uint32_t opc = (w >> 22) & 3U;
+  return !(opc == 2U && size == 3U) && !(opc == 3U && size >= 2U);
+}
+
+constexpr bool is_ldraa_ldrab(uint32_t w) { return masked(w, 0xff200400U) == 0xf8200400U; }
+
+constexpr bool is_neon_struct_ldst(uint32_t w) {
+  return masked(w, 0xbfbf0000U) == 0x0c000000U ||
+         masked(w, 0xbfa00000U) == 0x0c800000U ||
+         masked(w, 0xbf9f0000U) == 0x0d000000U ||
+         masked(w, 0xbf800000U) == 0x0d800000U;
+}
+
 constexpr uint8_t classify_memory_kind(uint32_t w) {
+  if (is_ldapr(w) || is_ldapur_stlur(w)) return HEX_ARM64_KIND_ATOMIC;
+  if (is_ldraa_ldrab(w)) return HEX_ARM64_KIND_LOAD;
+  if (is_neon_struct_ldst(w)) {
+    return ((w >> 22) & 1U) == 1U ? HEX_ARM64_KIND_LOAD : HEX_ARM64_KIND_STORE;
+  }
   const uint32_t atomic_class = masked(w, 0x3f000000U);
   if (atomic_class == 0x08000000U) return HEX_ARM64_KIND_ATOMIC;
   if (atomic_class == 0x38000000U && ((w >> 21) & 1U) == 1U && ((w >> 10) & 3U) == 0U) {
@@ -416,6 +451,11 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
   }
   if (masked(w, 0xffe0001fU) == 0xd4200000U) {
     mn.append("brk");
+    ops.append_imm_hex((w >> 5) & 0xffffU);
+    return;
+  }
+  if (is_svc(w)) {
+    mn.append("svc");
     ops.append_imm_hex((w >> 5) & 0xffffU);
     return;
   }
@@ -720,6 +760,38 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
       }
       ops.append(", ");
       format_mem_bracket(ops, m.base, m.mode, m.has_disp != 0U, m.disp);
+      return;
+    }
+    if (!m.prefetch && m.indexed && masked(w, 0x3b200c00U) == 0x38200800U) {
+      const uint32_t opc = (w >> 22) & 3U;
+      if (m.vector) {
+        mn.append(m.load ? "ldr" : "str");
+        ops.append_fp_reg(m.reg, m.size);
+      } else {
+        const bool is_signed_load = m.load && (opc == 2U || opc == 3U);
+        if (m.size == 1U) mn.append(m.load ? (is_signed_load ? "ldrsb" : "ldrb") : "strb");
+        else if (m.size == 2U) mn.append(m.load ? (is_signed_load ? "ldrsh" : "ldrh") : "strh");
+        else if (m.size == 4U && is_signed_load) mn.append("ldrsw");
+        else mn.append(m.load ? "ldr" : "str");
+        const bool reg64 = (m.size == 8U) || (is_signed_load && opc == 2U);
+        ops.append_gp_reg(m.reg, reg64, false);
+      }
+      const uint32_t opt = (w >> 13) & 7U;
+      const bool s_bit = ((w >> 12) & 1U) != 0U;
+      const bool rm64 = (opt & 1U) != 0U;
+      ops.append(", [");
+      ops.append_gp_reg(m.base, true, true);
+      ops.append(", ");
+      ops.append_gp_reg(m.reg2, rm64, false);
+      if (opt != 3U || s_bit) {
+        ops.append(", ");
+        ops.append(opt == 3U ? "lsl" : kExtNames[opt]);
+        if (s_bit) {
+          ops.append(" #");
+          ops.append_u64_dec(static_cast<uint64_t>(m.disp));
+        }
+      }
+      ops.push(']');
       return;
     }
   }
@@ -1053,6 +1125,94 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   hex::mem_set(out, 0, sizeof(*out));
   const uint32_t atomic_class = masked(w, 0x3f000000U);
 
+  // LDAPR (FEAT_LRCPC)
+  if (is_ldapr(w)) {
+    const uint8_t size = static_cast<uint8_t>(1U << ((w >> 30) & 3U));
+    out->valid = 1U;
+    out->load = 1U;
+    out->atomic = 1U;
+    out->acquire = 1U;
+    out->gp_dest = 1U;
+    out->ordering = HEX_ARM64_ORDER_ACQUIRE;
+    out->atomic_op = HEX_ARM64_ATOMIC_ACQ_LOAD;
+    out->size = size;
+    out->element_size = size;
+    out->base = reg_rn(w);
+    out->reg = reg_rd(w);
+    out->has_disp = 1U;
+    out->disp = 0;
+    out->mode = HEX_ARM64_MEM_MODE_OFFSET;
+    return 1;
+  }
+
+  // LDAPUR / STLUR (FEAT_LRCPC2)
+  if (is_ldapur_stlur(w)) {
+    const uint32_t size_code = (w >> 30) & 3U;
+    const uint32_t opc = (w >> 22) & 3U;
+    const bool is_load = (opc != 0U);
+    const uint8_t size = static_cast<uint8_t>(1U << size_code);
+    out->valid = 1U;
+    out->load = is_load ? 1U : 0U;
+    out->store = is_load ? 0U : 1U;
+    out->atomic = 1U;
+    out->acquire = is_load ? 1U : 0U;
+    out->release = is_load ? 0U : 1U;
+    out->gp_dest = 1U;
+    out->ordering = is_load ? HEX_ARM64_ORDER_ACQUIRE : HEX_ARM64_ORDER_RELEASE;
+    out->atomic_op = is_load ? HEX_ARM64_ATOMIC_ACQ_LOAD : HEX_ARM64_ATOMIC_REL_STORE;
+    out->size = size;
+    out->element_size = size;
+    if (is_load && (opc == 2U || opc == 3U)) {
+      out->signed_ext = 1U;
+      out->sign_extend_to = (opc == 2U) ? 8U : 4U;
+    }
+    out->base = reg_rn(w);
+    out->reg = reg_rd(w);
+    out->has_disp = 1U;
+    out->disp = sign_extend((w >> 12) & 0x1ffU, 9);
+    out->mode = HEX_ARM64_MEM_MODE_OFFSET;
+    return 1;
+  }
+
+  // LDRAA / LDRAB (FEAT_PAuth authenticated load)
+  if (is_ldraa_ldrab(w)) {
+    const uint32_t simm10 = (((w >> 22) & 1U) << 9) | ((w >> 12) & 0x1ffU);
+    out->valid = 1U;
+    out->load = 1U;
+    out->gp_dest = 1U;
+    out->size = 8U;
+    out->element_size = 8U;
+    out->base = reg_rn(w);
+    out->reg = reg_rd(w);
+    out->has_disp = 1U;
+    out->disp = sign_extend(simm10, 10) * 8LL;
+    out->mode = ((w >> 11) & 1U) ? HEX_ARM64_MEM_MODE_PRE : HEX_ARM64_MEM_MODE_OFFSET;
+    return 1;
+  }
+
+  // NEON structure LD1..4 / ST1..4
+  if (is_neon_struct_ldst(w)) {
+    const bool is_load = ((w >> 22) & 1U) != 0U;
+    const bool is_post = ((w >> 23) & 1U) != 0U;
+    const bool is_q = ((w >> 30) & 1U) != 0U;
+    const uint8_t elem_size = static_cast<uint8_t>(1U << ((w >> 10) & 3U));
+    out->valid = 1U;
+    out->load = is_load ? 1U : 0U;
+    out->store = is_load ? 0U : 1U;
+    out->vector = 1U;
+    out->element_size = elem_size;
+    out->size = is_q ? 16U : 8U;
+    out->base = reg_rn(w);
+    out->reg = reg_rd(w);
+    out->mode = is_post ? HEX_ARM64_MEM_MODE_POST : HEX_ARM64_MEM_MODE_OFFSET;
+    if (is_post && reg_rm(w) != 31U) {
+      out->indexed = 1U;
+      out->has_reg2 = 1U;
+      out->reg2 = reg_rm(w);
+    }
+    return 1;
+  }
+
   // Exclusive / acquire-release / CAS / CASP
   if (atomic_class == 0x08000000U) {
     const uint32_t size_code = (w >> 30) & 3U;
@@ -1224,6 +1384,7 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   if (masked(w, 0x3b000000U) == 0x39000000U) {
     if (!single_transfer_size_opc_valid(w)) return 0;
     const uint32_t scale = transfer_scale(w);
+    const uint32_t opc = (w >> 22) & 3U;
     const bool prefetch = is_prefetch_immediate(w);
     const bool load = !prefetch && transfer_is_load(w);
     const bool vector = ((w >> 26) & 1U) == 1U;
@@ -1235,6 +1396,10 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
     out->vector = vector ? 1U : 0U;
     out->prefetch = prefetch ? 1U : 0U;
     out->gp_dest = (!prefetch && !vector) ? 1U : 0U;
+    if (!vector && load && (opc == 2U || opc == 3U)) {
+      out->signed_ext = 1U;
+      out->sign_extend_to = (opc == 2U) ? 8U : 4U;
+    }
     out->base = reg_rn(w);
     out->reg = reg_rd(w);
     out->has_disp = 1U;
@@ -1247,6 +1412,7 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   if (masked(w, 0x3b200000U) == 0x38000000U) {
     if (!single_transfer_size_opc_valid(w)) return 0;
     const uint32_t kind = (w >> 10) & 3U;
+    const uint32_t opc = (w >> 22) & 3U;
     const bool prefetch = is_single_transfer_prefetch_bits(w);
     if (prefetch && kind != 0U) return 0;
     const bool vector = ((w >> 26) & 1U) == 1U;
@@ -1261,6 +1427,10 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
     out->vector = vector ? 1U : 0U;
     out->prefetch = prefetch ? 1U : 0U;
     out->gp_dest = (!prefetch && !vector) ? 1U : 0U;
+    if (!vector && load && (opc == 2U || opc == 3U)) {
+      out->signed_ext = 1U;
+      out->sign_extend_to = (opc == 2U) ? 8U : 4U;
+    }
     out->base = reg_rn(w);
     out->reg = reg_rd(w);
     out->has_disp = 1U;
@@ -1274,21 +1444,30 @@ int32_t hex_arm64_memory_access(uint32_t w, HexArm64MemAccess* out) {
   // Register-indexed
   if (masked(w, 0x3b200c00U) == 0x38200800U) {
     if (((w >> 14) & 1U) == 0U || !single_transfer_size_opc_valid(w)) return 0;
+    const uint32_t scale = transfer_scale(w);
+    const uint32_t opc = (w >> 22) & 3U;
     const bool prefetch = is_single_transfer_prefetch_bits(w);
     const bool load = !prefetch && transfer_is_load(w);
     const bool vector = ((w >> 26) & 1U) == 1U;
+    const bool s_bit = ((w >> 12) & 1U) != 0U;
     out->valid = 1U;
     out->load = load ? 1U : 0U;
     out->store = (!load && !prefetch) ? 1U : 0U;
-    out->size = static_cast<uint8_t>(1U << transfer_scale(w));
+    out->size = static_cast<uint8_t>(1U << scale);
     out->element_size = out->size;
     out->vector = vector ? 1U : 0U;
     out->prefetch = prefetch ? 1U : 0U;
     out->gp_dest = (!prefetch && !vector) ? 1U : 0U;
+    if (!vector && load && (opc == 2U || opc == 3U)) {
+      out->signed_ext = 1U;
+      out->sign_extend_to = (opc == 2U) ? 8U : 4U;
+    }
     out->base = reg_rn(w);
     out->reg = reg_rd(w);
+    out->has_reg2 = 1U;
+    out->reg2 = reg_rm(w);
     out->has_disp = 0U;
-    out->disp = 0;
+    out->disp = s_bit ? static_cast<int64_t>(scale) : 0;
     out->indexed = 1U;
     return 1;
   }
@@ -1355,7 +1534,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
         return HEX_ARM64_KIND_LOGIC;
       }
       if (is_move_wide(w)) return HEX_ARM64_KIND_MOVIMM;
-      if (is_bitfield(w)) return HEX_ARM64_KIND_SHIFT;
+      if (is_bitfield(w) || is_extr(w)) return HEX_ARM64_KIND_SHIFT;
       return HEX_ARM64_KIND_OTHER;
     case 10:
       if (is_nop(w)) return HEX_ARM64_KIND_NOP;
@@ -1365,7 +1544,7 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       if (masked(w, 0xff000010U) == 0x54000000U || masked(w, 0x7e000000U) == 0x34000000U) {
         return HEX_ARM64_KIND_CONDBR;
       }
-      if (is_system(w)) return HEX_ARM64_KIND_SYS;
+      if (is_svc(w) || is_system(w)) return HEX_ARM64_KIND_SYS;
       return HEX_ARM64_KIND_OTHER;
     case 11:
       if (is_call_imm(w)) return HEX_ARM64_KIND_CALL;
@@ -1381,6 +1560,8 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       }
       return classify_memory_kind(w);
     case 13:
+      if (hex_arm64_is_pac_word(w) != 0) return HEX_ARM64_KIND_SYS;
+      if (is_adc_sbc(w)) return HEX_ARM64_KIND_ARITH;
       if (is_cond_compare(w)) return HEX_ARM64_KIND_CMP;
       if (is_multiply(w)) return HEX_ARM64_KIND_MUL;
       if (is_divide(w)) return HEX_ARM64_KIND_DIV;
@@ -1433,7 +1614,14 @@ uint8_t hex_arm64_looks_like_prologue(uint32_t w) {
 }
 
 uint8_t hex_arm64_looks_like_end(uint32_t w) {
-  return (is_ret(w) || masked(w, 0xfc000000U) == 0x14000000U) ? 1U : 0U;
+  return (is_ret(w) ||
+          is_branch_imm(w) ||
+          is_br(w) ||
+          w == 0xd69f03e0U ||
+          masked(w, 0xfffffbffU) == 0xd69f0bffU ||
+          masked(w, 0xffe0001fU) == 0xd4200000U)
+             ? 1U
+             : 0U;
 }
 
 HexStatus hex_arm64_decode_word(uint32_t w, uint64_t pc, HexArm64Decoded* out) {

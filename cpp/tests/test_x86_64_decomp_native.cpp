@@ -268,10 +268,18 @@ void test_negative_and_general_fallback() {
   const uint8_t cmp_imul_jcc[] = {0x89, 0xf8, 0x39, 0xf7, 0x0f, 0xaf, 0xc6, 0x74, 0x02, 0x89, 0xf0, 0xc3};
   const uint8_t cmp_xor_jcc[] = {0x89, 0xf8, 0x39, 0xf7, 0x31, 0xc0, 0x74, 0x02, 0x89, 0xf0, 0xc3};
 
+  // Truncated instruction streams must fail closed with HEX_ERR_UNSUPPORTED.
+  CHECK(hex_engine_decompile_x86_64(
+            trunc_call, sizeof(trunc_call), 0x1000ULL, nullptr, 0u,
+            HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
+  CHECK(hex_engine_decompile_x86_64(
+            trunc_mov, sizeof(trunc_mov), 0x1000ULL, nullptr, 0u,
+            HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
+  CHECK(hex_engine_decompile_x86_64(
+            trunc_lea, sizeof(trunc_lea), 0x1000ULL, nullptr, 0u,
+            HEX_X86_ABI_SYSV_AMD64, HEX_EMIT_FLAG_JS_PARITY) == HEX_ERR_UNSUPPORTED);
+
   const FallbackCase cases[] = {
-      {"trunc_call", trunc_call, sizeof(trunc_call), 0x1000ULL, nullptr, "x86_64 raw 0xE8"},
-      {"trunc_mov", trunc_mov, sizeof(trunc_mov), 0x1000ULL, nullptr, "x86_64 raw 0x48"},
-      {"trunc_lea", trunc_lea, sizeof(trunc_lea), 0x1000ULL, nullptr, "x86_64 raw 0x48"},
       {"lock_add", lock_add, sizeof(lock_add), 0x1000ULL, nullptr, "rax ="},
       {"oob_jmp", oob_jmp, sizeof(oob_jmp), 0x1000ULL, nullptr, "return sub_1042("},
       {"bare_jcc", bare_jcc, sizeof(bare_jcc), 0x1000ULL, nullptr, "return rax;"},

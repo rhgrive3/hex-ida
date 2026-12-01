@@ -51,7 +51,7 @@ void configure_fixed_slots(bool reset_usage) {
   }
 }
 
-void configure_dynamic_slots(const HexRuntimeLimits& lim) {
+void configure_dynamic_slots(const HexRuntimeLimits& lim, bool reset_usage) {
   const uint32_t off_5a = HEX_FIXED_SLOTS_TOTAL_BYTES;
   const uint32_t off_5b = off_5a + lim.slot5a_bytes;
   const uint32_t off_va = off_5b + lim.slot5b_bytes;
@@ -73,12 +73,22 @@ void configure_dynamic_slots(const HexRuntimeLimits& lim) {
 
   for (uint32_t k = 0u; k < 4u; ++k) {
     const uint32_t id = 5u + k;
-    g_type_arena.slots[id].slot_id = id;
-    g_type_arena.slots[id].base_offset = offsets[k];
-    g_type_arena.slots[id].capacity = caps[k];
-    g_type_arena.slots[id].used = 0u;
-    g_type_arena.slots[id].flags = flags[k];
-    g_type_arena.slots[id].generation += 1u;
+    HexTypeArenaSlotInfo& slot = g_type_arena.slots[id];
+    const bool preserve =
+        !reset_usage && k < 2u &&
+        slot.base_offset == offsets[k] &&
+        slot.used <= caps[k] &&
+        (slot.used > 0u || (slot.flags & HEX_ARENA_FLAG_MOUNTED) != 0u);
+    slot.slot_id = id;
+    slot.base_offset = offsets[k];
+    slot.capacity = caps[k];
+    if (preserve) {
+      slot.flags = (slot.flags & (HEX_ARENA_FLAG_COMMITTED | HEX_ARENA_FLAG_MOUNTED)) | flags[k];
+    } else {
+      slot.used = 0u;
+      slot.flags = flags[k];
+      slot.generation += 1u;
+    }
   }
 }
 
@@ -94,7 +104,7 @@ void ensure_initialized() {
   g_type_arena.committed_bytes = sizeof(g_host_arena_backing);
 #endif
   configure_fixed_slots(true);
-  configure_dynamic_slots(g_type_arena.limits);
+  configure_dynamic_slots(g_type_arena.limits, true);
   g_type_arena.initialized = true;
 }
 
@@ -155,8 +165,11 @@ HexStatus hex_set_runtime_profile(uint32_t tier) {
     return HEX_ERR_INVALID_ARG;
   }
   ensure_initialized();
+  if (g_type_arena.limits.profile_tier == tier) {
+    return HEX_OK;
+  }
   g_type_arena.limits = hex::runtime_limits_for_tier(tier);
-  configure_dynamic_slots(g_type_arena.limits);
+  configure_dynamic_slots(g_type_arena.limits, false);
   if (g_type_arena.committed_bytes > g_type_arena.limits.type_arena_max_bytes) {
     g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
   }
@@ -183,7 +196,7 @@ HexStatus hex_type_arena_init(void) {
     ensure_initialized();
   } else {
     configure_fixed_slots(true);
-    configure_dynamic_slots(g_type_arena.limits);
+    configure_dynamic_slots(g_type_arena.limits, true);
   }
   return HEX_OK;
 }

@@ -479,28 +479,11 @@ HexStatus try_emit_arm64_fp_atomic(
 
   // Pattern 3: 2-word SIMD vector ADD + ret
   //   add vD.<arr>, vN.<arr>, vM.<arr>; ret
+  // Fail-closed so the general ARM64 emitter handles full lane-wise SIMD semantics
+  // instead of silently dropping the vector computation with `void func(void) { return; }`.
   if (word_count == 2U && is_simd_vec_add(words[0]) && is_canonical_ret(words[1])) {
-    EmitWriter w;
-    if (!w.init(&emit_arena, 256U)) {
-      emit_arena.restore(arena_mark);
-      return HEX_ERR_OOM;
-    }
-
-    w.begin_line(0U, base_addr);
-    w.put("void ");
-    w.put_n(fname, flen);
-    w.put("(void)");
-
-    w.begin_line(0U, base_addr);
-    w.put_char('{');
-
-    w.begin_line(0U, base_addr + 4ULL);
-    w.put("    return;");
-
-    w.begin_line(0U, base_addr + 4ULL);
-    w.put_char('}');
-
-    return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_UNSUPPORTED;
   }
 
   // Pattern 4: 2-word 64-bit acquire load (LDAR) + ret
@@ -545,9 +528,9 @@ HexStatus try_emit_arm64_fp_atomic(
       w.put_char('{');
 
       w.begin_line(0U, base_addr);
-      w.put("    return *(uint64 *)((uintptr_t)(");
+      w.put("    return __atomic_load_n((uint64 *)((uintptr_t)(");
       w.put_arg_name(rn);
-      w.put(") + 0x0);");
+      w.put(") + 0x0), __ATOMIC_ACQUIRE);");
 
       w.begin_line(0U, base_addr + 4ULL);
       w.put_char('}');
@@ -598,11 +581,11 @@ HexStatus try_emit_arm64_fp_atomic(
       w.put_char('{');
 
       w.begin_line(0U, base_addr);
-      w.put("    *(uint64 *)((uintptr_t)(");
+      w.put("    __atomic_store_n((uint64 *)((uintptr_t)(");
       w.put_arg_name(rn);
-      w.put(") + 0x0) = ");
+      w.put(") + 0x0), ");
       w.put_arg_name(rt);
-      w.put_char(';');
+      w.put(", __ATOMIC_RELEASE);");
 
       w.begin_line(0U, base_addr + 4ULL);
       w.put("    return ");
@@ -638,20 +621,14 @@ HexStatus try_emit_arm64_fp_atomic(
       w.put(kFixedWidthHeader);
       w.begin_line(0U, base_addr);
       w.put("typedef __UINT64_TYPE__ uint64;");
+      const bool ldxr_acq = ((words[0] & (1U << 15)) != 0U);
+      const bool stxr_rel = ((words[1] & (1U << 15)) != 0U);
       w.begin_line(0U, base_addr);
-      w.put("#ifndef __hex_atomic_load_defined");
+      w.put("#ifndef __hex_atomic_store_exclusive_defined");
       w.begin_line(0U, base_addr);
-      w.put("#define __hex_atomic_load_defined");
+      w.put("#define __hex_atomic_store_exclusive_defined");
       w.begin_line(0U, base_addr);
-      w.put("#define __atomic_load(ptr) __atomic_load_n((ptr), __ATOMIC_SEQ_CST)");
-      w.begin_line(0U, base_addr);
-      w.put("#endif");
-      w.begin_line(0U, base_addr);
-      w.put("#ifndef __hex_atomic_store_defined");
-      w.begin_line(0U, base_addr);
-      w.put("#define __hex_atomic_store_defined");
-      w.begin_line(0U, base_addr);
-      w.put("#define __atomic_store(ptr, val) (__atomic_store_n((ptr), (val), __ATOMIC_SEQ_CST), 0)");
+      w.put("static inline uint64 __hex_stxr_u64(uint64 *ptr, uint64 expected, uint64 desired, int memorder) { return __atomic_compare_exchange_n(ptr, &expected, desired, 1, memorder, __ATOMIC_RELAXED) ? 0ULL : 1ULL; }");
       w.begin_line(0U, base_addr);
       w.put("#endif");
 
@@ -682,18 +659,20 @@ HexStatus try_emit_arm64_fp_atomic(
       w.begin_line(0U, base_addr);
       w.put("    ");
       w.put_gp_reg_name(rt);
-      w.put(" = __atomic_load((uint64 *)(");
+      w.put(" = __atomic_load_n((uint64 *)(");
       w.put_arg_name(rn);
-      w.put("));");
+      w.put(ldxr_acq ? "), __ATOMIC_ACQUIRE);" : "), __ATOMIC_RELAXED);");
 
       w.begin_line(0U, base_addr + 4ULL);
       w.put("    ");
       w.put_gp_reg_name(rs);
-      w.put(" = __atomic_store((uint64 *)(");
+      w.put(" = __hex_stxr_u64((uint64 *)(");
       w.put_arg_name(rn);
       w.put("), ");
       w.put_gp_reg_name(rt);
-      w.put(");");
+      w.put(", ");
+      w.put_gp_reg_name(rt);
+      w.put(stxr_rel ? ", __ATOMIC_RELEASE);" : ", __ATOMIC_RELAXED);");
 
       w.begin_line(0U, base_addr + 8ULL);
       w.put("    return ");
@@ -742,17 +721,39 @@ HexStatus try_emit_arm64_fp_atomic(
       w.begin_line(0U, base_addr);
       w.put_char('{');
 
+      const bool ldaxp_acq = ((words[0] & (1U << 15)) != 0U);
+      w.begin_line(0U, base_addr);
+      w.put("    uint128 __pair;");
+
       w.begin_line(0U, base_addr);
       w.put("    uint64 ");
       w.put_gp_reg_name(rt);
       w.put_char(';');
 
       w.begin_line(0U, base_addr);
+      w.put("    uint64 ");
+      w.put_gp_reg_name(rt2);
+      w.put_char(';');
+
+      w.begin_line(0U, base_addr);
+      w.put("    __pair = __atomic_load_n((uint128 *)(");
+      w.put_arg_name(rn);
+      w.put(ldaxp_acq ? "), __ATOMIC_ACQUIRE);" : "), __ATOMIC_RELAXED);");
+
+      w.begin_line(0U, base_addr);
       w.put("    ");
       w.put_gp_reg_name(rt);
-      w.put(" = *(uint128 *)(");
-      w.put_arg_name(rn);
-      w.put(");");
+      w.put(" = (uint64)__pair;");
+
+      w.begin_line(0U, base_addr);
+      w.put("    ");
+      w.put_gp_reg_name(rt2);
+      w.put(" = (uint64)(__pair >> 64);");
+
+      w.begin_line(0U, base_addr);
+      w.put("    (void)");
+      w.put_gp_reg_name(rt2);
+      w.put_char(';');
 
       w.begin_line(0U, base_addr + 4ULL);
       w.put("    return ");

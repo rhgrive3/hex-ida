@@ -42,13 +42,19 @@ inline uint8_t til_type_rank(TilTypeId tid) {
 }
 
 inline TilTypeId join_til_id(TilTypeId cur, TilTypeId incoming) {
-  if (incoming == TIL_TYPE_UNKNOWN || incoming == TIL_TYPE_INVALID) return cur;
-  if (cur == TIL_TYPE_UNKNOWN || cur == TIL_TYPE_INVALID) return incoming;
+  const bool cur_unk = (cur == TIL_TYPE_UNKNOWN || cur == TIL_TYPE_INVALID);
+  const bool inc_unk = (incoming == TIL_TYPE_UNKNOWN || incoming == TIL_TYPE_INVALID);
+  if (inc_unk) return cur;
+  if (cur_unk) return incoming;
+  if (cur == incoming) return cur;
   const uint8_t r_cur = til_type_rank(cur);
   const uint8_t r_inc = til_type_rank(incoming);
   if (r_inc > r_cur) return incoming;
-  if (r_inc == r_cur && cur == TIL_TYPE_VOID && incoming != TIL_TYPE_VOID) return incoming;
-  return cur;
+  if (r_cur > r_inc) return cur;
+  if (cur == TIL_TYPE_VOID) return incoming;
+  if (incoming == TIL_TYPE_VOID) return cur;
+  // Commutative, deterministic canonical tie-break on equal-rank conflicts
+  return (incoming < cur) ? incoming : cur;
 }
 
 inline uint8_t hex_type_rank(HexTypeId id) {
@@ -79,14 +85,17 @@ inline uint8_t hex_type_rank(HexTypeId id) {
 inline HexTypeId join_hex_type(HexTypeId cur, HexTypeId incoming) {
   if (hex_type_is_none(incoming) || incoming == 0u) return cur;
   if (hex_type_is_none(cur) || cur == 0u) return incoming;
+  if (cur == incoming) return cur;
   const uint8_t r_cur = hex_type_rank(cur);
   const uint8_t r_inc = hex_type_rank(incoming);
   if (r_inc > r_cur) return incoming;
-  if (r_inc == r_cur && hex_type_base_til(cur) == TIL_TYPE_VOID &&
-      hex_type_base_til(incoming) != TIL_TYPE_VOID) {
-    return incoming;
-  }
-  return cur;
+  if (r_cur > r_inc) return cur;
+  const bool cur_void = (hex_type_base_til(cur) == TIL_TYPE_VOID);
+  const bool inc_void = (hex_type_base_til(incoming) == TIL_TYPE_VOID);
+  if (cur_void && !inc_void) return incoming;
+  if (inc_void && !cur_void) return cur;
+  // Commutative, deterministic canonical tie-break on equal-rank conflicts
+  return (incoming < cur) ? incoming : cur;
 }
 
 // Explicit Lattice rank & compatibility domain for 4-bit arg_class_packed (0..12):

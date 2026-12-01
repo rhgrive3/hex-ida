@@ -4,7 +4,8 @@ name: MBPP-Decompile re-executability (WASM decompiler)
 # Builds every frozen MBPP-Decompile C task (974 tasks) for AArch64 at O0-O3
 # (3,896 cases total, or chosen --opts), decompiles via the WASM product path,
 # recompiles raw & Clean View outputs, and runs them under qemu-aarch64.
-# Also evaluates published IDA Pro and Ghidra x86-64 baselines in parallel.
+# Also evaluates published IDA Pro and Ghidra x86-64 baselines in parallel
+# (non-ARM64 reference only, not ARM64 supremacy proof).
 
 on:
   workflow_dispatch:
@@ -99,13 +100,13 @@ jobs:
       - name: Download pinned MBPP Arrow shard and build reference corpus
         run: |
           python3 -m pip install --quiet pyarrow
-          curl -sSL "https://huggingface.co/datasets/LLM4Binary/decompile-eval/resolve/b9271fae3c556e46948559f4176ffa6f8b4f9491/mbpp/data-00000-of-00001.arrow" -o "$RUNNER_TEMP/mbpp.arrow"
+          curl -fsSL "https://huggingface.co/datasets/LLM4Binary/decompile-eval/resolve/b9271fae3c556e46948559f4176ffa6f8b4f9491/mbpp/data-00000-of-00001.arrow" -o "$RUNNER_TEMP/mbpp.arrow"
           python3 tools/validation/reexec/prepare-mbpp.py --arrow "$RUNNER_TEMP/mbpp.arrow" --out "$RUNNER_TEMP/mbpp-ref.json" --include-reference --force
-      - name: Published IDA reference lane
+      - name: Published IDA x86-64 reference lane (non-ARM64 reference only)
         env:
           OPTS: ${{ inputs.opts || 'O0,O1,O2,O3' }}
         run: node tools/validation/reexec/run-ida.mjs --corpus "$RUNNER_TEMP/mbpp-ref.json" --engine ida --opts "$OPTS" --out "$RUNNER_TEMP/reexec-ida" --jobs 4
-      - name: Published Ghidra reference lane
+      - name: Published Ghidra x86-64 reference lane (non-ARM64 reference only)
         env:
           OPTS: ${{ inputs.opts || 'O0,O1,O2,O3' }}
         run: node tools/validation/reexec/run-ida.mjs --corpus "$RUNNER_TEMP/mbpp-ref.json" --engine ghidra --opts "$OPTS" --out "$RUNNER_TEMP/reexec-ghidra" --jobs 4
@@ -175,7 +176,7 @@ jobs:
             --opts "$OPTS" \
             --out "$RUNNER_TEMP/reexec" \
             --merge
-      - name: Validate and print comparison
+      - name: Validate and print comparison (x86-64 IDA/Ghidra = non-ARM64 reference only, not ARM64 supremacy proof)
         env:
           SHA: ${{ inputs.sha }}
         run: |
@@ -186,16 +187,20 @@ jobs:
             const ghidra = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/reexec-ghidra/summary.json"));
             if (s.schema !== "hex-reexec-summary/v1" || s.provenance.git.sha !== process.env.SHA) process.exit(1);
             if (s.harnessErrors.length !== 0) process.exit(1);
+            if (!ida.total || typeof ida.total.pass !== "number") process.exit(1);
+            if (!ghidra.total || typeof ghidra.total.pass !== "number") process.exit(1);
             console.log(JSON.stringify({
               suite: s.suite,
               denominator: s.denominator,
               rawWasmPass: s.metrics.total.raw.wasmPass,
               cleanWasmPass: s.metrics.total.clean.wasmPass,
+              referenceNote: "non-ARM64 reference only (not ARM64 supremacy proof)",
               idaX86_64Pass: ida.total.pass,
               ghidraX86_64Pass: ghidra.total.pass
             }));
           '
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: mbpp-reexec-${{ inputs.sha }}
           path: |

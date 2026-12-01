@@ -142,8 +142,13 @@ inline bool is_ret(uint32_t w) {
          w == 0xD65F0FFFu;                    // RETAB
 }
 
+inline bool is_pauth_br(uint32_t w) {
+  return (w & 0xFFFFF81Fu) == 0xD61F081Fu ||  // BRAAZ / BRABZ (Z=0, Rm=31)
+         (w & 0xFFFFF800u) == 0xD71F0800u;    // BRAA / BRAB (Z=1)
+}
+
 inline bool is_br_reg(uint32_t w, uint8_t& rn) {
-  if ((w & 0xFFFFFC1Fu) == 0xD61F0000u) {
+  if ((w & 0xFFFFFC1Fu) == 0xD61F0000u || is_pauth_br(w)) {
     rn = static_cast<uint8_t>((w >> 5) & 31u);
     return true;
   }
@@ -175,11 +180,35 @@ inline bool is_cond_branch(uint32_t w) {
   return false;
 }
 
+inline bool is_neon_struct_ldst(uint32_t w) {
+  return (w & 0xBFBF0000u) == 0x0C000000u ||  // LD1..4 / ST1..4 multiple (no post-index)
+         (w & 0xBFA00000u) == 0x0C800000u ||  // LD1..4 / ST1..4 multiple (post-index)
+         (w & 0xBF9F0000u) == 0x0D000000u ||  // LD1..4 / ST1..4 single (no post-index)
+         (w & 0xBF800000u) == 0x0D800000u;    // LD1..4 / ST1..4 single (post-index)
+}
+
+inline bool is_ldapr_insn(uint32_t w) {
+  return (w & 0x3FE0FC00u) == 0x38A0C000u;
+}
+
+inline bool is_ldapur_stlur_insn(uint32_t w) {
+  if ((w & 0x3F200C00u) != 0x19000000u) return false;
+  const uint32_t size = (w >> 30) & 3u;
+  const uint32_t opc = (w >> 22) & 3u;
+  return !(opc == 2u && size == 3u) && !(opc == 3u && size >= 2u);
+}
+
+inline bool is_ldraa_ldrab_insn(uint32_t w) {
+  return (w & 0xFF200400u) == 0xF8200400u;
+}
+
 inline MemOp decode_imm_mem(uint32_t w) {
   MemOp op{false, false, false, 0, 0, 0, 0};
   const bool is_unsigned_off = (w & 0x3B000000u) == 0x39000000u;
-  const bool is_unscaled_off = (w & 0x3B200C00u) == 0x38000000u;
-  if (!is_unsigned_off && !is_unscaled_off) return op;
+  const uint32_t idx_mode = (w >> 10) & 3u;
+  const bool is_imm9_off = (w & 0x3B200000u) == 0x38000000u &&
+                           (idx_mode == 0u || idx_mode == 1u || idx_mode == 3u);
+  if (!is_unsigned_off && !is_imm9_off) return op;
 
   const uint32_t size = (w >> 30) & 3u;
   const uint32_t v = (w >> 26) & 1u;
@@ -383,8 +412,9 @@ inline bool is_sub_sp_imm(uint32_t w, uint32_t& bytes) {
 }
 
 inline InsnClass classify_insn(uint32_t w) {
-  // 1. Hardware crypto
+  // 1. Hardware crypto & system calls
   if (is_hw_crypto(w)) return InsnClass::CRYPTO_SYS;
+  if ((w & 0xFFE0001Fu) == 0xD4000001u) return InsnClass::CRYPTO_SYS; // SVC
 
   // 2. Calls & Branches
   if ((w & 0xFC000000u) == 0x94000000u) return InsnClass::CALL_DIR;
@@ -429,6 +459,13 @@ inline InsnClass classify_insn(uint32_t w) {
     if (scale > 4u) return InsnClass::OTHER;
     return ((opc & 1u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
   }
+  if (is_ldapr_insn(w) || is_ldraa_ldrab_insn(w)) return InsnClass::LOAD;
+  if (is_ldapur_stlur_insn(w)) {
+    return (((w >> 22) & 3u) == 0u) ? InsnClass::STORE : InsnClass::LOAD;
+  }
+  if (is_neon_struct_ldst(w)) {
+    return (((w >> 22) & 1u) != 0u) ? InsnClass::LOAD : InsnClass::STORE;
+  }
   if ((w & 0x3A000000u) == 0x28000000u) {
     const uint32_t opc = (w >> 30) & 3u;
     const bool is_fp = ((w >> 26) & 1u) != 0u;
@@ -450,9 +487,10 @@ inline InsnClass classify_insn(uint32_t w) {
     return InsnClass::MULDIV;
   }
 
-  // 6. Integer Arithmetic
+  // 6. Integer Arithmetic (including ADC/ADCS/SBC/SBCS)
   if ((w & 0x1F800000u) == 0x11000000u ||
-      (w & 0x1F000000u) == 0x0B000000u) {
+      (w & 0x1F000000u) == 0x0B000000u ||
+      (w & 0x1FE0FC00u) == 0x1A000000u) {
     return InsnClass::ARITH;
   }
 
@@ -471,7 +509,8 @@ inline InsnClass classify_insn(uint32_t w) {
     return InsnClass::BITWISE;
   }
   if ((w & 0x1F800000u) == 0x13000000u ||
-      (w & 0x7FE0F000u) == 0x1AC02000u) {
+      (w & 0x7FE0F000u) == 0x1AC02000u ||
+      ((w & 0x7FA00000u) == 0x13800000u && ((w >> 31) & 1u) == ((w >> 22) & 1u))) {
     return InsnClass::BITWISE;
   }
 
@@ -516,9 +555,12 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     u.is_branch = true;
     return u;
   }
-  if ((w & 0xFFFFFC1Fu) == 0xD61F0000u) { // BR
+  if ((w & 0xFFFFFC1Fu) == 0xD61F0000u || is_pauth_br(w)) { // BR / BRAA*
     u.is_branch = true;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
+    if (is_pauth_br(w) && (w & 0x01000000u) != 0u) {
+      add_gp_r(static_cast<uint8_t>(w & 31u));
+    }
     return u;
   }
   if ((w & 0xFF000010u) == 0x54000000u) { // B.cond
@@ -531,19 +573,25 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     return u;
   }
 
-  // Immediate Load / Store
+  // Immediate Load / Store (unsigned offset, unscaled, pre-index, post-index)
   const MemOp mem = decode_imm_mem(w);
   if (mem.valid) {
     if (mem.rn < 31u) {
       u.gp_read |= (1u << mem.rn);
       u.gp_base_read |= (1u << mem.rn);
+      const bool is_unsigned_off = (w & 0x3B000000u) == 0x39000000u;
+      const uint32_t idx_mode = (w >> 10) & 3u;
+      if (!is_unsigned_off && (idx_mode == 1u || idx_mode == 3u)) {
+        u.gp_write |= (1u << mem.rn); // pre/post-index writeback
+      }
     }
     if (mem.is_store) {
       if (mem.is_float) add_fp_r(mem.rt);
       else add_gp_r(mem.rt);
     } else {
+      const bool is_signed64 = !mem.is_float && (((w >> 22) & 3u) == 2u);
       if (mem.is_float) add_fp_w(mem.rt, mem.width >= 8u);
-      else add_gp_w(mem.rt, mem.width >= 8u);
+      else add_gp_w(mem.rt, mem.width >= 8u || is_signed64);
     }
     return u;
   }
@@ -557,9 +605,60 @@ inline RegUsage decode_reg_usage(uint32_t w) {
         u.gp_base_read |= (1u << rn);
       }
       add_gp_r(rm);
-      add_gp_w(rt, width >= 8u);
+      const bool is_signed64 = (((w >> 22) & 3u) == 2u);
+      add_gp_w(rt, width >= 8u || is_signed64);
       return u;
     }
+  }
+
+  // LDAPR / LDAPUR / STLUR / LDRAA / LDRAB
+  if (is_ldapr_insn(w)) {
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+    if (rn < 31u) { u.gp_read |= (1u << rn); u.gp_base_read |= (1u << rn); }
+    add_gp_w(rt, ((w >> 30) & 3u) == 3u);
+    return u;
+  }
+  if (is_ldapur_stlur_insn(w)) {
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+    const uint32_t size = (w >> 30) & 3u;
+    const uint32_t opc = (w >> 22) & 3u;
+    if (rn < 31u) { u.gp_read |= (1u << rn); u.gp_base_read |= (1u << rn); }
+    if (opc == 0u) add_gp_r(rt);
+    else add_gp_w(rt, size == 3u || opc == 2u);
+    return u;
+  }
+  if (is_ldraa_ldrab_insn(w)) {
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+    if (rn < 31u) {
+      u.gp_read |= (1u << rn);
+      u.gp_base_read |= (1u << rn);
+      if (((w >> 11) & 1u) != 0u) u.gp_write |= (1u << rn);
+    }
+    add_gp_w(rt, true);
+    return u;
+  }
+
+  // NEON structure LD1..4 / ST1..4
+  if (is_neon_struct_ldst(w)) {
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+    const bool is_load = ((w >> 22) & 1u) != 0u;
+    const bool is_post = ((w >> 23) & 1u) != 0u;
+    if (rn < 31u) {
+      u.gp_read |= (1u << rn);
+      u.gp_base_read |= (1u << rn);
+      if (is_post) u.gp_write |= (1u << rn);
+    }
+    if (is_post) {
+      const uint8_t rm = static_cast<uint8_t>((w >> 16) & 31u);
+      add_gp_r(rm);
+    }
+    if (is_load) add_fp_w(rt, true);
+    else add_fp_r(rt);
+    return u;
   }
 
   // LDP / STP
@@ -641,6 +740,24 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     return u;
   }
 
+  // ADC / ADCS / SBC / SBCS
+  if ((w & 0x1FE0FC00u) == 0x1A000000u) {
+    const bool is64 = ((w >> 31) & 1u) != 0u;
+    add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
+    add_gp_r(static_cast<uint8_t>((w >> 16) & 31u));
+    add_gp_w(static_cast<uint8_t>(w & 31u), is64);
+    return u;
+  }
+
+  // EXTR (Extract register / ROR immediate)
+  if ((w & 0x7FA00000u) == 0x13800000u && ((w >> 31) & 1u) == ((w >> 22) & 1u)) {
+    const bool is64 = ((w >> 31) & 1u) != 0u;
+    add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
+    add_gp_r(static_cast<uint8_t>((w >> 16) & 31u));
+    add_gp_w(static_cast<uint8_t>(w & 31u), is64);
+    return u;
+  }
+
   // Multiply / Divide / CSEL
   if ((w & 0x1F000000u) == 0x1B000000u ||
       (w & 0x7FE0F800u) == 0x1AC00800u ||
@@ -648,6 +765,13 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     const bool is64 = ((w >> 31) & 1u) != 0u;
     add_gp_r(static_cast<uint8_t>((w >> 5) & 31u));
     add_gp_r(static_cast<uint8_t>((w >> 16) & 31u));
+    if ((w & 0x1F000000u) == 0x1B000000u) {
+      // MADD/MSUB/SMADDL/SMSUBL/UMADDL/UMSUBL read Ra (bits[14:10])
+      const uint32_t op31 = (w >> 21) & 7u;
+      if (op31 == 0u || op31 == 1u || op31 == 5u) {
+        add_gp_r(static_cast<uint8_t>((w >> 10) & 31u));
+      }
+    }
     add_gp_w(static_cast<uint8_t>(w & 31u), is64);
     return u;
   }
@@ -663,10 +787,19 @@ inline RegUsage decode_reg_usage(uint32_t w) {
     }
   }
 
-  // Scalar FP 1-source (FMOV/FABS/FNEG/FSQRT)
+  // Scalar FP 1-source (FMOV/FABS/FNEG/FSQRT/FCVT)
   if ((w & 0xFF207C00u) == 0x1E204000u) {
     const uint32_t ftype = (w >> 22) & 3u;
-    if (ftype <= 1u) {
+    const uint32_t opcode = (w >> 15) & 0x3Fu;
+    if (opcode >= 4u && opcode <= 7u) {
+      // FCVT: bits[16:15] encode destination precision (0=S/32-bit, 1=D/64-bit, 3=H/16-bit)
+      const uint32_t dst_opc = opcode & 3u;
+      if (ftype != dst_opc && ftype != 2u && dst_opc != 2u) {
+        add_fp_r(static_cast<uint8_t>((w >> 5) & 31u));
+        add_fp_w(static_cast<uint8_t>(w & 31u), dst_opc == 1u);
+        return u;
+      }
+    } else if (ftype <= 1u) {
       add_fp_r(static_cast<uint8_t>((w >> 5) & 31u));
       add_fp_w(static_cast<uint8_t>(w & 31u), ftype == 1u);
       return u;

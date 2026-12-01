@@ -10,6 +10,8 @@ namespace hex {
 
 template <typename T>
 class Vec {
+  static_assert(__is_trivially_copyable(T), "hex::Vec<T> requires trivially copyable T");
+
  public:
   explicit Vec(Arena* arena = nullptr) : arena_(arena), data_(nullptr), size_(0), cap_(0) {}
   void init(Arena* arena) { arena_ = arena; data_ = nullptr; size_ = 0; cap_ = 0; }
