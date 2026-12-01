@@ -397,6 +397,8 @@ HexStatus try_emit_arm64_frame_multicall(
     buf.put_str("typedef __UINT8_TYPE__ uint8_t;");
   }
   buf.begin_line(base_addr);
+  buf.put_str("typedef __UINTPTR_TYPE__ uintptr_t;");
+  buf.begin_line(base_addr);
   buf.put_str("/* hex: standalone external prototypes (stripped by translation unit packager). */");
   buf.begin_line(base_addr);
   buf.put_str("#ifndef __HEX_ANY_ARGS");
@@ -506,13 +508,13 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.put_str("    sub_");
   buf.put_u64_hex_upper(target3);
   if (!need_u8_ptr) {
-    buf.put_str("(&local_buf[");
+    buf.put_str("((uintptr_t)&local_buf[");
     buf.put_u64_dec(static_cast<uint64_t>(buf_ptr_off / 4u));
     buf.put_str("], ");
   } else {
-    buf.put_str("((uint8_t *)local_buf + ");
+    buf.put_str("((uintptr_t)((uint8_t *)local_buf + ");
     buf.put_u64_dec(static_cast<uint64_t>(buf_ptr_off));
-    buf.put_str(", ");
+    buf.put_str("), ");
   }
   buf.put_imm_val(arg3_1);
   buf.put_str(");");

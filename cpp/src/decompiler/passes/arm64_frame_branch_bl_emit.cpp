@@ -553,22 +553,23 @@ HexStatus try_emit_arm64_frame_branch_bl(
   w.put_cstr("(uint64 a1, uint64 a2)\n{\n");
 
   if (!js_parity) {
-    // Clean C11 emission: eliminate dead frame save/restore noise and factor repeated field pointer casts.
+    // Clean C11 emission: single (uint32_t *)(uintptr_t)a1 base pointer, zero frame-save noise.
+    const uint32_t idx_a = off_a / 4u;
+    const uint32_t idx_b = off_b / 4u;
     w.map_addr(0u, base_addr + 12ull);
-    w.put_cstr("    uint32_t *field_a = (uint32_t *)(uintptr_t)(a1 + ");
-    w.put_u64_dec(off_a);
-    w.put_cstr(");\n");
-
-    w.map_addr(0u, base_addr + 16ull);
-    w.put_cstr("    uint32_t *field_b = (uint32_t *)(uintptr_t)(a1 + ");
-    w.put_u64_dec(off_b);
-    w.put_cstr(");\n");
+    w.put_cstr("    uint32_t *base = (uint32_t *)(uintptr_t)a1;\n");
 
     w.map_addr(0u, base_addr + 24ull);
-    w.put_cstr("    uint32_t val = *field_a - a2 * *field_b;\n");
+    w.put_cstr("    uint32_t val = base[");
+    w.put_u64_dec(idx_a);
+    w.put_cstr("] - a2 * base[");
+    w.put_u64_dec(idx_b);
+    w.put_cstr("];\n");
 
     w.map_addr(0u, base_addr + 28ull);
-    w.put_cstr("    *field_a = val;\n");
+    w.put_cstr("    base[");
+    w.put_u64_dec(idx_a);
+    w.put_cstr("] = val;\n");
 
     w.map_addr(0u, base_addr + 32ull);
     w.map_addr(0u, base_addr + 36ull);
@@ -587,7 +588,9 @@ HexStatus try_emit_arm64_frame_branch_bl(
     w.put_cstr(";\n");
 
     w.map_addr(1u, base_addr + 48ull);
-    w.put_cstr("        *field_a = val;\n");
+    w.put_cstr("        base[");
+    w.put_u64_dec(idx_a);
+    w.put_cstr("] = val;\n");
     w.put_cstr("    }\n");
 
     w.map_addr(3u, base_addr + 64ull);
