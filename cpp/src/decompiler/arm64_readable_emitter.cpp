@@ -2090,6 +2090,15 @@ void polish_line(
           uint32_t op_s = after_cast;
           while (op_s < code_end && is_space(line[op_s])) ++op_s;
 
+          // (a0) `(uint64)(uintptr_t)x` / `(uint64_t)(uintptr_t)x` -> `(uintptr_t)x`
+          if ((cast_kind == VarTypeKind::kU64 || cast_kind == VarTypeKind::kS64) &&
+              op_s < code_end && line[op_s] == '(' &&
+              match_paren_cast(line, code_end, op_s, "uintptr_t") > 0u) {
+            if (out.pos > 0u && is_ident_char(out.dst[out.pos - 1])) out.put(' ');
+            i = op_s;
+            continue;
+          }
+
           // (a) Duplicate or same-bitwidth nested cast:
           //     `(T)(T)x` -> `(T)x` and `(uint32_t)(int32_t)x` -> `(uint32_t)x`
           if (op_s < code_end && line[op_s] == '(') {
@@ -2471,8 +2480,19 @@ void collect_goto_refs_from_lines(
 }
 
 bool is_canary_trap_stmt(const char* trimmed, uint32_t len) {
-  return slice_equals(trimmed, len, "__stack_chk_fail();") ||
-         slice_equals(trimmed, len, "__stack_chk_fail( );");
+  if (slice_equals(trimmed, len, "__stack_chk_fail();") ||
+      slice_equals(trimmed, len, "__stack_chk_fail( );")) {
+    return true;
+  }
+  if (len >= 21u && slice_equals(trimmed + (len - 19u), 19u, "__stack_chk_fail();")) {
+    uint32_t k = 0u;
+    if (is_ident_start(trimmed[k])) {
+      while (k < len - 19u && is_ident_char(trimmed[k])) ++k;
+      while (k < len - 19u && is_space(trimmed[k])) ++k;
+      if (k < len - 19u && trimmed[k] == '=') return true;
+    }
+  }
+  return false;
 }
 
 void collect_special_labels(
@@ -3309,7 +3329,8 @@ bool structure_cfg_one_pass(
             scan_brace_delta(src + g_lines[k].start, g_lines[k].len, &d, &m);
             if (sw_depth == 1) {
               uint32_t kts = 0u, ktl = 0u;
-              trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+              const uint32_t kcmt = find_line_comment(src + g_lines[k].start, g_lines[k].len, false);
+              trim_line(src + g_lines[k].start, kcmt, &kts, &ktl);
               if (parse_single_line_default(src + g_lines[k].start + kts, ktl, &def_stmt, &def_stmt_len)) {
                 const char* dgl = nullptr;
                 uint32_t dgll = 0u;
@@ -3353,7 +3374,8 @@ bool structure_cfg_one_pass(
             int32_t sd = 0;
             for (uint32_t k = i; k < sw_end; ++k) {
               uint32_t kts = 0u, ktl = 0u;
-              trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+              const uint32_t kcmt = find_line_comment(src + g_lines[k].start, g_lines[k].len, false);
+              trim_line(src + g_lines[k].start, kcmt, &kts, &ktl);
               if (sd == 1) {
                 int64_t cv = 0;
                 const char* cs = nullptr;
@@ -3468,7 +3490,8 @@ bool structure_cfg_one_pass(
           int32_t sw_depth = 0;
           for (uint32_t k = i; k < sw_end; ++k) {
             uint32_t kts = 0u, ktl = 0u;
-            trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+            const uint32_t kcmt = find_line_comment(src + g_lines[k].start, g_lines[k].len, false);
+            trim_line(src + g_lines[k].start, kcmt, &kts, &ktl);
             const char* ktr = src + g_lines[k].start + kts;
             if (sw_depth == 1) {
               int64_t cval = 0;
@@ -3533,7 +3556,8 @@ bool structure_cfg_one_pass(
             const char* kl = src + g_lines[k].start;
             const uint32_t klen = g_lines[k].len;
             uint32_t kts = 0u, ktl = 0u;
-            trim_line(kl, klen, &kts, &ktl);
+            const uint32_t kcmt = find_line_comment(kl, klen, false);
+            trim_line(kl, kcmt, &kts, &ktl);
             const char* ktr = kl + kts;
             if (sw_depth == 1) {
               int64_t cval = 0;
@@ -3613,6 +3637,16 @@ bool structure_cfg_one_pass(
                     out.write_cstr("}\n");
                     if (blk.unreachable_above) {
                       for (uint32_t s = blk.loc_idx; s < blk.del_end; ++s) {
+                        if (s > blk.loc_idx) {
+                          uint32_t sts = 0u, stl = 0u;
+                          trim_line(src + g_lines[s].start, g_lines[s].len, &sts, &stl);
+                          const char* slbl = nullptr;
+                          uint32_t slbl_len = 0u;
+                          if (is_standalone_label_line(src + g_lines[s].start + sts, stl, &slbl, &slbl_len) &&
+                              refs.ref_count(slbl, slbl_len) > 0u) {
+                            break;
+                          }
+                        }
                         g_skip_line[s] = true;
                       }
                     }
@@ -3697,6 +3731,67 @@ bool structure_cfg_one_pass(
 
   if (out.overflow || !changed) return false;
   out_buf[out.pos] = '\0';
+
+  // Safety invariant 0: verify brace balance in out_buf never goes negative and ends at 0.
+  {
+    int32_t obal = 0;
+    bool in_str = false, in_chr = false, in_blk = false, in_lcmt = false;
+    for (uint32_t p = 0u; p < out.pos; ++p) {
+      const char ch = out_buf[p];
+      if (in_lcmt) { if (ch == '\n') in_lcmt = false; continue; }
+      if (in_blk) { if (ch == '*' && p + 1u < out.pos && out_buf[p + 1u] == '/') { in_blk = false; ++p; } continue; }
+      if (in_str) { if (ch == '\\' && p + 1u < out.pos) ++p; else if (ch == '"') in_str = false; continue; }
+      if (in_chr) { if (ch == '\\' && p + 1u < out.pos) ++p; else if (ch == '\'') in_chr = false; continue; }
+      if (ch == '"') { in_str = true; continue; }
+      if (ch == '\'') { in_chr = true; continue; }
+      if (ch == '/' && p + 1u < out.pos) {
+        if (out_buf[p + 1u] == '/') { in_lcmt = true; ++p; continue; }
+        if (out_buf[p + 1u] == '*') { in_blk = true; ++p; continue; }
+      }
+      if (ch == '{') ++obal;
+      else if (ch == '}') {
+        --obal;
+        if (obal < 0) return false;
+      }
+    }
+    if (obal != 0) return false;
+  }
+
+  // Safety invariant: verify no `goto L;` in out_buf lost its label definition `L:`.
+  {
+    const uint32_t out_nlines = split_lines(out_buf, out.pos, g_lines, kMaxStructLines);
+    if (out_nlines > kMaxStructLines) return false;
+    GotoLabelTable out_gotos;
+    collect_goto_refs_from_lines(out_buf, g_lines, out_nlines, out_gotos);
+    if (out_gotos.saturated) return false;
+    for (uint32_t gi = 0u; gi < out_gotos.count; ++gi) {
+      const char* gname = out_gotos.entries[gi].name;
+      const uint32_t glen = out_gotos.entries[gi].name_len;
+      bool found_def = false;
+      for (uint32_t li = 0u; li < out_nlines; ++li) {
+        uint32_t lts = 0u, ltl = 0u;
+        trim_line(out_buf + g_lines[li].start, g_lines[li].len, &lts, &ltl);
+        const char* ltr = out_buf + g_lines[li].start + lts;
+        const char* dname = nullptr;
+        uint32_t dlen = 0u;
+        if (is_standalone_label_line(ltr, ltl, &dname, &dlen) &&
+            slice_equals_slices(dname, dlen, gname, glen)) {
+          found_def = true;
+          break;
+        }
+        if (ltl > glen && slice_equals_slices(ltr, glen, gname, glen)) {
+          uint32_t q = glen;
+          while (q < ltl && is_space(ltr[q])) ++q;
+          if (q < ltl && ltr[q] == ':' && (q + 1u >= ltl || ltr[q + 1u] != ':')) {
+            found_def = true;
+            break;
+          }
+        }
+      }
+      if (!found_def) return false;
+    }
+  }
+
   *out_len = out.pos;
   return true;
 }
