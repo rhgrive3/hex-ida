@@ -1938,7 +1938,14 @@ void polish_line(
       uint32_t q = i;
       while (q < code_end && is_space(line[q])) ++q;
       const bool is_call = (q < code_end && line[q] == '(' && !is_non_call_keyword(line + id_start, id_len));
-      const bool is_label_def = (q < code_end && line[q] == ':');
+      bool at_stmt_start = true;
+      for (uint32_t b = 0u; b < id_start; ++b) {
+        if (!is_space(line[b]) && line[b] != '{' && line[b] != '}' && line[b] != ';') {
+          at_stmt_start = false;
+          break;
+        }
+      }
+      const bool is_label_def = (q < code_end && line[q] == ':' && at_stmt_start);
 
       const RenameEntry* re =
           (!is_member && !is_call && !is_label_def) ? renames.find(line + id_start, id_len) : nullptr;
