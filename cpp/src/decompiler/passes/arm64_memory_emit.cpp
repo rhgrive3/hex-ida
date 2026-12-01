@@ -1033,16 +1033,7 @@ HexStatus try_emit_arm64_memory(
     ret_kind = 0u;
   }
 
-  if (stmts.empty() && slot_count == 0u && !has_cond_struct_ptr) {
-    for (uint32_t p = 0u; p < num_params; ++p) {
-      if (ptr_info.depth[p] == 0u && !ptr_info.is_struct_ptr[p] &&
-          !param_has_mixed_or_bad[p] && param_uniform_bits[p] != 0u && param_has_nonzero_disp[p]) {
-        ptr_info.depth[p] = 1u;
-        ptr_info.elem_bits[p] = param_uniform_bits[p];
-        used_clean_ptr_feature = true;
-      }
-    }
-  }
+
   if (used_clean_ptr_feature) {
     for (uint32_t p = 0; p < 8u; ++p) {
       if (ptr_info.depth[p] > 0u || ptr_info.is_struct_ptr[p]) {

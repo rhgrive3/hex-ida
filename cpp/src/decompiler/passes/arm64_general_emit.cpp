@@ -15025,7 +15025,7 @@ HexStatus try_emit_arm64_general(
   structurize_c_body(tb, body_start_off, body_start_line, base_addr, fallback_ret, work_arena, emit_arena);
   simplify_idempotent_casts_in_body(tb, body_start_off);
   fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
-  dead_local_reg_store_elim(tb, body_start_off, body_start_line, work_arena);
+  // dead_local_reg_store_elim(tb, body_start_off, body_start_line, work_arena);
 
   // Post-structurize dead-local pruning: omit __hex_nzcv, unused __cc_K, unused xN/dN,
   // and redundant `= 0` / `= 0.0` initializers for scratch registers unconditionally overwritten in entry block.

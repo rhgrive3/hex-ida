@@ -2579,6 +2579,24 @@ static bool try_transform_signature_line(
             ctx, pname, plen, cxx_rename_a1, cxx_rename_x0);
         const char* ty_ov = ctx.lookup_var_type(pname, plen);
         if (!ty_ov && renamed) ty_ov = ctx.lookup_var_type(renamed, cstr_len(renamed));
+        if (ty_ov) {
+          const uint32_t orig_stars = count_pointer_stars(line + a, ty_e - a);
+          auto has_void_kw = [](const char* buf, uint32_t blen) -> bool {
+            for (uint32_t k = 0u; k + 4u <= blen; ++k) {
+              if (buf[k] == 'v' && buf[k + 1u] == 'o' && buf[k + 2u] == 'i' && buf[k + 3u] == 'd' &&
+                  (k == 0u || !is_ident_char(buf[k - 1u])) &&
+                  (k + 4u == blen || !is_ident_char(buf[k + 4u]))) return true;
+            }
+            return false;
+          };
+          const bool orig_is_void_ptr = orig_stars > 0u && has_void_kw(line + a, ty_e - a);
+          const uint32_t ov_len = cstr_len(ty_ov);
+          const uint32_t ov_stars = count_pointer_stars(ty_ov, ov_len);
+          const bool ov_is_void_ptr = ov_stars > 0u && has_void_kw(ty_ov, ov_len);
+          if (orig_stars > 0u && !orig_is_void_ptr && (ov_stars == 0u || ov_is_void_ptr)) {
+            ty_ov = nullptr;
+          }
+        }
         if (!ty_ov && ((cxx_rename_a1 && str_eq(pname, plen, "a1")) ||
                        (cxx_rename_x0 && str_eq(pname, plen, "x0")))) {
           out.put_bytes(ctx.cxx_this_class, ctx.cxx_this_class_len);
