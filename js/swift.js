@@ -621,7 +621,12 @@ async function discoverSwiftClassVTables(read,types,budget,options={},nested=nul
     let cursor=type.generic?type.genericContext.endAddress:BigInt(type.address)+(isClass?44n:28n);
     if(resilient){
       const rs=await exact(read,cursor,4);
-      if(rs) type.resilientSuperclass=rel(cursor,i32(rs,0));
+      const rsAddr=rs?rel(cursor,i32(rs,0)):null;
+      if(rsAddr==null){
+        if(hasVTable||hasOverrideTable){complete=false;warnings.push(`Swift ${type.kind} ${type.name||type.address}: resilient superclass layout is not proof-safe for automatic projection.`);}
+        continue;
+      }
+      type.resilientSuperclass=rsAddr;
       cursor+=4n;
     }
     if(metadataInit===1){

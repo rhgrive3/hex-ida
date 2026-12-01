@@ -2330,13 +2330,15 @@ export class App {
       && typeof location.pathname === 'string'
       && location.pathname.startsWith('/embed/');
     const hubPrefix = isEmbedRoute ? '/' : (isDevRoot ? 'dist/' : '');
+    const disableOptionalHubs = this._isEphemeralMode()
+      || (isDevRoot && !(typeof globalThis !== 'undefined' && globalThis.__HEX_ENABLE_DEV_HUBS__ === true));
     return {
       isCurrent,
       cachedStagedAnalysis,
-      tilManifestUrl: cfg.tilManifestUrl ?? `${hubPrefix}til-hub/manifest.json`,
-      tilBaseUrl: cfg.tilBaseUrl ?? `${hubPrefix}til-hub`,
-      hexsigManifestUrl: cfg.hexsigManifestUrl ?? (this._hexsigPacksAppliedEpoch === this.backend?.gen ? null : `${hubPrefix}hexsig-hub/manifest.json`),
-      hexsigBaseUrl: cfg.hexsigBaseUrl ?? `${hubPrefix}hexsig-hub`,
+      tilManifestUrl: cfg.tilManifestUrl ?? (disableOptionalHubs ? null : `${hubPrefix}til-hub/manifest.json`),
+      tilBaseUrl: cfg.tilBaseUrl ?? (disableOptionalHubs ? '' : `${hubPrefix}til-hub`),
+      hexsigManifestUrl: cfg.hexsigManifestUrl ?? ((disableOptionalHubs || this._hexsigPacksAppliedEpoch === this.backend?.gen) ? null : `${hubPrefix}hexsig-hub/manifest.json`),
+      hexsigBaseUrl: cfg.hexsigBaseUrl ?? (disableOptionalHubs ? '' : `${hubPrefix}hexsig-hub`),
       getBinaryMeta: () => {
         const slice = this.currentSlice?.();
         const info = slice?.info || this.store.get('fileInfo') || {};
@@ -3326,7 +3328,8 @@ export class App {
       })
       .catch(()=>null);
     const baseSymbolsReady = this.analysisBaseSymbolsReady || this.symbolsReady || Promise.resolve();
-    if (!sampleOpen && !restoredOpen) void this.analysisResume.saveLastFile(file, { sliceIndex }).catch(() => {});
+    const ephemeralMode = this._isEphemeralMode();
+    if (!sampleOpen && !restoredOpen && !ephemeralMode) void this.analysisResume.saveLastFile(file, { sliceIndex }).catch(() => {});
     this.analysisResumeReady = Promise.allSettled([projectReady, baseSymbolsReady]).then(async () => {
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       let binaryId = this.backend.binaryId;
@@ -3341,7 +3344,7 @@ export class App {
         }
       }
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
-      if (!sampleOpen) void this.analysisResume.updateLastFileMeta({ binaryId, sliceIndex }).catch(() => {});
+      if (!sampleOpen && !ephemeralMode) void this.analysisResume.updateLastFileMeta({ binaryId, sliceIndex }).catch(() => {});
       let restored = false;
       try { restored = await this.restoreAnalysisSession(binaryId, sliceIndex, openEpoch); } catch { /* non-fatal */ }
       if (!sampleOpen) {
@@ -3349,7 +3352,7 @@ export class App {
       }
       if (openEpoch !== this.backend.gen || this.store.get('sliceIndex') !== sliceIndex) return false;
       this._startV6AutoAnalysis(openEpoch, sliceIndex);
-      if (!restored && !sampleOpen) void this.persistAnalysisSession(['symbols']);
+      if (!restored && !sampleOpen && !ephemeralMode) void this.persistAnalysisSession(['symbols']);
       if (restored && restoredOpen) toast(pick('前回の解析結果を復元しました', 'Restored the previous analysis results'));
       return restored;
     }).catch(() => false);
@@ -3794,6 +3797,18 @@ export class App {
     }
     const any = regions.find((r) => r.size > 0n);
     return any || info.raw;
+  }
+
+  _isEphemeralMode() {
+    try {
+      if (typeof globalThis !== 'undefined' && globalThis.__HEX_EPHEMERAL_MODE__ === true) return true;
+      if (typeof location !== 'undefined' && typeof location.search === 'string') {
+        const sp = new URLSearchParams(location.search);
+        if (sp.get('ephemeral') === '1' || sp.get('noLocalSave') === '1') return true;
+      }
+      if (typeof localStorage !== 'undefined' && localStorage.getItem('hex:no-local-save') === '1') return true;
+    } catch { /* ignore storage/URL errors */ }
+    return false;
   }
 
   currentSlice() {

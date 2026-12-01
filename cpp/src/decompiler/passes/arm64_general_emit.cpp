@@ -581,7 +581,8 @@ struct AnalysisCtx {
   void clear_adrp(uint32_t r) {
     if (r >= 31u) return;
     adrp_valid[r] = false;
-    if (r < 19u || r > 28u) saved_adrp_valid[r] = false;
+    saved_adrp_valid[r] = false;
+    adrp_consumed[r] = false;
   }
 
   void clear_adrp_slots() {
@@ -13785,6 +13786,8 @@ HexStatus try_emit_arm64_general(
       if (!is_blr && !is_ind_tail) continue;
       uint32_t m = static_cast<uint32_t>(raw_arg_mask[i]);
       if (pre_call_flag[i] != 0u) m |= param_mask;
+      const uint32_t target_rn = (wi >> 5u) & 31u;
+      if (target_rn < 8u) m &= ~(1u << target_rn);
       uint8_t argc = 0u;
       for (uint32_t r = 0u; r < 8u; ++r) {
         if ((m & (1u << r)) != 0u) argc = static_cast<uint8_t>(r + 1u);

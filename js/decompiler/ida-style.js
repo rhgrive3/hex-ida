@@ -23,7 +23,29 @@
 
 import { cStringLiteral } from './string-literals.js';
 import { structureStateMachine } from './ida-structure.js';
+import { tagStdSimplifyNegate } from './ida-structure-wasm-bridge.js';
 import { tidyExpressions } from './ida-expr.js';
+import {
+  HEX_IDA_EXPR_IS_FUNC_PTR_TYPE,
+  HEX_IDA_EXPR_HAS_INDIRECT_CALL,
+  HEX_IDA_EXPR_IS_PURE,
+  HEX_IDA_EXPR_IS_PTR_NARROW_GUARD,
+  HEX_IDA_EXPR_READS_MEMORY,
+  magicDivisorWasm,
+  matchMagicDivisionWasm,
+  classifyExprWasm,
+  writesAnywhereWasm,
+  replaceIdentsWasm,
+  dropRedundantParensWasm,
+  simplifyNegationsWasm,
+  sameTypeWasm,
+  parseAssignWasm,
+  bareCallWasm,
+  maskWasm,
+  unmaskWasm,
+  foldConstTernariesWasm,
+  simplifyStatementWasm,
+} from './ida-passes-wasm-bridge.js';
 import { promoteStackSlots, dropStackProtector } from './ida-frame.js';
 import { splitWebs } from './ida-webs.js';
 import { knownCallSignature } from './call-prototypes.js';
@@ -47,6 +69,7 @@ import { rewritePointers } from './ida-pointers.js';
 import { structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout } from './ida-layout.js';
+import { idaStyleCoreWasm } from './ida-style-wasm-bridge.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
 const DEFAULT_STAGE_HOOKS = Object.freeze({
   structureLoops: (state) => structureLoops(state.recs, {
@@ -55,6 +78,7 @@ const DEFAULT_STAGE_HOOKS = Object.freeze({
     sig: state.sig,
     params: state.sig?.params,
     skipFlattenElse: state.options?.skipFlattenElse,
+    _engine: state.options?._engine,
   }),
   rewritePointers: (state) => {
     if (!state.sigRec || !state.openRec || !state.closeRec) return null;
@@ -152,6 +176,8 @@ function lineText(item) {
 
 /** Masks string/char literals and comments so rewrites never touch them. */
 function mask(text) {
+  const wm = maskWasm(text);
+  if (wm !== null) return wm;
   if (!text.includes('"') && !text.includes("'") && !text.includes('//') && !text.includes('/*')) {
     return { code: text.trim(), lits: [], cmt: '' };
   }
@@ -186,6 +212,8 @@ function mask(text) {
 
 function unmask(code, lits) {
   if (!code.includes('__hexlit')) return code;
+  const wu = unmaskWasm(code, lits);
+  if (wu !== null) return wu;
   return code.replace(/__hexlit(\d+)__/g, (_, n) => lits?.[Number(n)] ?? '');
 }
 
@@ -220,6 +248,8 @@ const WRITES_RE_CACHE = new Map();
 function writesAnywhere(code, name) {
   if (!code.includes(name)) return false;
   if (!code.includes('=') && !code.includes('++') && !code.includes('--') && !code.includes('&')) return false;
+  const wasmRes = writesAnywhereWasm(code, name);
+  if (wasmRes !== null) return wasmRes;
   let re = WRITES_RE_CACHE.get(name);
   if (!re) {
     if (WRITES_RE_CACHE.size > 512) WRITES_RE_CACHE.clear();
@@ -249,6 +279,8 @@ function countIdent(code, name) {
 }
 
 function replaceIdents(code, map) {
+  const wasmRes = replaceIdentsWasm(code, map);
+  if (wasmRes !== null) return wasmRes;
   return code.replace(IDENT_RE, (id, at) => {
     if (!map.has(id)) return id;
     // never rename a member name (`p->x0`, `s.x0`)
@@ -301,6 +333,8 @@ function isPostfixExpr(e) {
 /** Removes parentheses that only wrap a primary/postfix expression or another group. */
 function dropRedundantParens(code) {
   if (!code.includes('(')) return code;
+  const wasmRes = dropRedundantParensWasm(code);
+  if (wasmRes !== null) return wasmRes;
   let s = code;
   for (let guard = 0; guard < 32; guard++) {
     let changed = false;
@@ -477,6 +511,8 @@ function normType(type) {
 }
 
 function sameType(a, b) {
+  const ws = sameTypeWasm(a, b);
+  if (ws !== null) return ws;
   const x = normType(a);
   const y = normType(b);
   if (x === y) return true;
@@ -489,6 +525,8 @@ function sameType(a, b) {
 
 function parseAssign(code) {
   if (!code.endsWith(';') || !code.includes('=')) return null;
+  const wp = parseAssignWasm(code);
+  if (wp !== undefined) return wp;
   const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
   if (!m || m[2].includes(';')) return null;
   return { lhs: m[1], rhs: m[2].trim() };
@@ -504,11 +542,16 @@ function parseCompound(code) {
 
 /** True when `s` is a C function-pointer type such as `uint64 (*)(uint64)`. */
 function isFuncPtrType(s) {
+  const wasmRes = classifyExprWasm(s, HEX_IDA_EXPR_IS_FUNC_PTR_TYPE);
+  if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_IS_FUNC_PTR_TYPE) !== 0;
   return /^[A-Za-z_][\w\s*]*\(\s*\*+\s*\)\s*\([^()]*\)$/.test(String(s).trim());
 }
 
 /** True when `e` contains an indirect call such as `((T (*)(...))fn)(args)` or `tbl[i](args)`. */
 function hasIndirectCall(e) {
+  if (!e.includes('(')) return false;
+  const wasmRes = classifyExprWasm(e, HEX_IDA_EXPR_HAS_INDIRECT_CALL);
+  if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_HAS_INDIRECT_CALL) !== 0;
   for (let i = 0; i < e.length; i++) {
     if (e.charCodeAt(i) !== 40) continue; // '('
     let p = i - 1;
@@ -538,6 +581,8 @@ function hasIndirectCall(e) {
 
 /** RHS without calls, increments, nested assignment or volatile access. */
 function isPureExpr(e) {
+  const wasmRes = classifyExprWasm(e, HEX_IDA_EXPR_IS_PURE);
+  if (wasmRes !== null) return (wasmRes & HEX_IDA_EXPR_IS_PURE) !== 0;
   if (/\+\+|--|\bvolatile\b/.test(e)) return false;
   if (/[^=!<>]=(?!=)/.test(e.replace(/[<>!=]=|==/g, '  '))) return false;
   if (hasIndirectCall(e)) return false;
@@ -553,6 +598,8 @@ function isPureExpr(e) {
 
 /** Strips leading whole-expression casts: `(T)(U)f(x)` -> `f(x)` when the rest is a call. */
 function bareCall(e) {
+  const wb = bareCallWasm(e);
+  if (wb !== undefined) return wb;
   let s = e.trim();
   for (let guard = 0; guard < 8 && s.startsWith('('); guard++) {
     const close = matchParen(s, 0);
@@ -875,6 +922,10 @@ function invertCompare(op) {
 /** `!(a >= b)` -> `a < b` for integer comparisons. */
 function simplifyNegations(code, isFloatName) {
   if (!code.includes('!(')) return code;
+  if (!identsOf(code).some(isFloatName)) {
+    const wasmRes = simplifyNegationsWasm(code, false);
+    if (wasmRes !== null) return wasmRes;
+  }
   let s = code;
   for (let guard = 0; guard < 8; guard++) {
     let changed = false;
@@ -915,6 +966,8 @@ function simplifyNegations(code, isFloatName) {
 /** `(10 != 0 ? a : b)` -> `a`: the condition is a literal compared with 0. */
 function foldConstantTernaries(code) {
   if (!code.includes('?')) return code;
+  const wf = foldConstTernariesWasm(code);
+  if (wf !== null) return wf;
   let s = code;
   for (let guard = 0; guard < 16; guard++) {
     let hit = false;
@@ -1143,6 +1196,8 @@ function simplifyExpr(code, ctx) {
 
 /** Statement-level cosmetics that need declared types. */
 function simplifyStatement(code, ctx) {
+  const ws = simplifyStatementWasm(code, ctx);
+  if (ws !== null) return ws;
   let s = code;
   const asg = parseAssign(s);
   if (asg && ctx.types.has(asg.lhs)) {
@@ -1405,6 +1460,8 @@ const truncDiv = (a, b) => (a < 0n ? -((-a) / b) : a / b);
  * random inputs and the magic constant satisfies the error bound.
  */
 export function magicDivisor(M, S, kind) {
+  const wasmRes = magicDivisorWasm(M, S, kind);
+  if (wasmRes !== undefined) return wasmRes;
   if (S < 32n || S > 63n || M <= 1n) return null;
   const pow = 1n << S;
   const base = pow / M;
@@ -1427,6 +1484,8 @@ export function magicDivisor(M, S, kind) {
 
 /** `(int)X * M >> S + (X*M >> 63)` / `... - (X >> 31)` / unsigned `X * M >> S` -> `X / D`. */
 export function matchMagicDivision(expanded) {
+  const wasmRes = matchMagicDivisionWasm(expanded);
+  if (wasmRes !== undefined) return wasmRes;
   const flat = stripForDivision(expanded);
   const id = '([A-Za-z_][A-Za-z0-9_]*)';
   const lit = '(0[xX][0-9A-Fa-f]+|\\d+)';
@@ -2408,6 +2467,53 @@ function foldIfReturnReturn(recs) {
   return out;
 }
 
+function applyStringAtToBody(out, options) {
+  for (const r of out) {
+    if (r.blank) continue;
+    const notText = new Set();
+    r.code = r.code.replace(/\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g, (all, lit) => {
+      const text = options.stringAt(lit);
+      if (text == null) return all;
+      r.lits = [...r.lits, cStringLiteral(text)];
+      return `__hexlit${r.lits.length - 1}__`;
+    });
+    if (r.code.includes('(')) {
+      const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+      let cm;
+      while ((cm = callRe.exec(r.code)) !== null) {
+        const name = cm[1];
+        if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
+        const open = cm.index + cm[0].length - 1;
+        const close = matchParen(r.code, open);
+        if (close < 0) continue;
+        const args = splitTop(r.code.slice(open + 1, close), ',');
+        let touched = false;
+        const known = knownCallSignature(name);
+        const paramTypes = known && !known.variadic && Array.isArray(known.paramTypes) ? known.paramTypes : null;
+        const next = args.map((arg, k) => {
+          if (paramTypes && paramTypes[k] && paramTypes[k] !== 'ptr') { notText.add(arg.trim()); return arg; }
+          const am = /^\s*(?:\((?:(?:const\s+)?char\s*\*|unsigned __int64|uintptr_t)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/.exec(arg);
+          const text = am ? options.stringAt(am[1]) : null;
+          if (text == null) return arg;
+          touched = true;
+          r.lits = [...r.lits, cStringLiteral(text)];
+          return `${/^\s/.test(arg) ? ' ' : ''}__hexlit${r.lits.length - 1}__`;
+        });
+        if (touched) {
+          r.code = r.code.slice(0, open + 1) + next.join(',') + r.code.slice(close);
+          callRe.lastIndex = open + 1;
+        }
+      }
+    }
+    if (!r.cmt) {
+      for (const m of r.code.matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b|&\s*(global_[0-9A-Fa-f]+)\b/g)) {
+        if (m[1] && notText.has(m[1])) continue;
+        const text = options.stringAt(m[1] ?? m[2]);
+        if (text != null) { r.cmt = `// ${cStringLiteral(text)}`; break; }
+      }
+    }
+  }
+}
 
 const STACK_SLOT_BYTES = new Map([
   ['uint8_t', 1], ['int8_t', 1], ['char', 1], ['unsigned char', 1], ['signed char', 1],
@@ -2705,6 +2811,32 @@ function repairClobberedHelperSignatures(lines, chunks, sigs, recsAll, target) {
 }
 
 function idaStyleCore(lines, options) {
+  // Safe bail guard for pathological mega-lines (e.g. 345KB single-line hash expansions)
+  let totalChars = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lineText(lines[i]);
+    if (t.length > 32768) return null;
+    totalChars += t.length;
+    if (totalChars > 1048576) return null;
+  }
+  const rawLinesArr = Array.isArray(lines) ? lines : [];
+  const hasAllmanStateMachine = rawLinesArr.some((l) => /\b__hex_state\b/.test(lineText(l)))
+    && rawLinesArr.some((l) => /^[ \t]+\{\s*$/.test(lineText(l)));
+  const wasmRes = hasAllmanStateMachine ? undefined : idaStyleCoreWasm(lines, options, {
+    applyStringAt: (body, opts) => {
+      applyStringAtToBody(body, opts);
+      return body;
+    },
+    runAnnotateNames: ({ recs: body, sigRec, bodyIndent, options: opts }) =>
+      runStageHook(opts, 'annotateNames', {
+        recs: body,
+        sigRec,
+        sig: parseSignature(sigRec.code),
+        bodyIndent,
+        options: opts,
+      }, body),
+  });
+  if (wasmRes !== undefined) return wasmRes;
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
   // leaves a huge function less folded; it keeps the iPad UI responsive.
@@ -2780,8 +2912,10 @@ function idaStyleCore(lines, options) {
   if (options.structure !== false) {
     const structured = structureStateMachine(body, bodyIndent, {
       makeRec,
-      negate: (cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n)),
+      negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n))),
+      sig,
       isVoid: sig.ret === 'void',
+      _engine: options._engine,
     });
     if (structured) body = expandOneLiners(structured);
   }
@@ -2802,16 +2936,17 @@ function idaStyleCore(lines, options) {
       sig,
       sigRec,
       makeRec,
-      negate: (cond) => simplifyNegations(`!(${cond})`, (n) => floatsL4.has(n) || /^[dsqhb]\d+$/.test(n)),
+      negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => floatsL4.has(n) || /^[dsqhb]\d+$/.test(n))),
       options: { ...options, skipFlattenElse: true },
     }, null);
     if (looped) body = expandOneLiners(looped);
   }
   // stack slots of the emulated frame become locals where nothing else can reach them
   if (options.promoteFrame !== false) {
-    const unguarded = dropStackProtector(body);
+    const frameOpts = options && options._engine != null ? { _engine: options._engine } : null;
+    const unguarded = dropStackProtector(body, frameOpts);
     if (unguarded) body = unguarded;
-    const promoted = promoteStackSlots(body, bodyIndent);
+    const promoted = promoteStackSlots(body, bodyIndent, frameOpts);
     if (promoted) body = promoted;
   }
 
@@ -2957,7 +3092,11 @@ function idaStyleCore(lines, options) {
     if (isPureExpr(stmtCode) && isGlobalOnlyRead(rhs) && isStackBufStoreOnly(stmtCode)) return false;
     return true;
   };
-  const readsMemory = (e) => /(?:^|\breturn\s+|[({[+\-*&|^~=,!?:]\s*)\*\s*[A-Za-z_(]|\*\s*\(|\[|->/.test(e) || /\bglobal_[0-9A-Fa-f]+\b/.test(e.replace(/&\s*\(*\s*global_[0-9A-Fa-f]+\b/g, ''));
+  const readsMemory = (e) => {
+    const w = classifyExprWasm(e, HEX_IDA_EXPR_READS_MEMORY);
+    if (w !== null) return (w & HEX_IDA_EXPR_READS_MEMORY) !== 0;
+    return /(?:^|\breturn\s+|[({[+\-*&|^~=,!?:]\s*)\*\s*[A-Za-z_(]|\*\s*\(|\[|->/.test(e) || /\bglobal_[0-9A-Fa-f]+\b/.test(e.replace(/&\s*\(*\s*global_[0-9A-Fa-f]+\b/g, ''));
+  };
 
   // 4. parameter register copies
   const mergeParameterCopies = () => {
@@ -3625,6 +3764,7 @@ function idaStyleCore(lines, options) {
       candidates,
       bodyIndent,
       nameTaken: (n) => taken.has(n) || decls.has(n) || sig.params.has(n),
+      _engine: options._engine,
     });
     if (split) noEntryVars = split.noEntry;
     if (split?.added.length) {
@@ -3916,6 +4056,16 @@ function idaStyleCore(lines, options) {
         reads += readsHere;
         if (!readsHere) {
           if (!ownWrite) { ok = false; break; }
+          if (rhs != null) {
+            const g3Wasm = classifyExprWasm(rhs, HEX_IDA_EXPR_IS_PTR_NARROW_GUARD);
+            const g3Hit = g3Wasm !== null
+              ? (g3Wasm & HEX_IDA_EXPR_IS_PTR_NARROW_GUARD) !== 0
+              : /(?:&global_|^\s*\(uintptr_t\)|^\s*\((?:_QWORD|uint64|void)\s*\*\))/.test(rhs);
+            if (g3Hit) {
+              ok = false;
+              break;
+            }
+          }
           continue;
         }
         const casted = (r.code.match(castedReadRe) || []).length;

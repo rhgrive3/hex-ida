@@ -1,0 +1,40 @@
+Hex-IDA Third-Party Notices
+
+This repository is licensed under the terms in LICENSE (All Rights Reserved).
+It bundles or redistributes the following third-party components, each subject
+to its own upstream license terms:
+
+1. Capstone Disassembly Framework
+   Paths:    capstone.js, capstone.wasm
+   Upstream: https://github.com/capstone-engine/capstone
+   License:  BSD-3-Clause
+
+2. fflate
+   Paths:    js/vendor/fflate.js, third_party/fflate/LICENSE
+   Upstream: https://github.com/101arrowz/fflate
+   License:  MIT (Copyright (c) 2026 Arjun Barrett)
+
+3. Google BinExport (BinExport2 protobuf schema)
+   Paths:    third_party/binexport/
+   Upstream: https://github.com/google/binexport
+   License:  Apache-2.0 (see third_party/binexport/LICENSE)
+
+4. Ghidra GDT Type Libraries
+   Paths:    third_party/ghidra-gdt/
+   Upstream: https://github.com/NationalSecurityAgency/ghidra
+   License:  Apache-2.0 (see third_party/ghidra-gdt/LICENSE)
+
+5. LLVM Demangle
+   Paths:    third_party/llvm-demangle/
+   Upstream: https://github.com/llvm/llvm-project
+   License:  Apache-2.0 WITH LLVM-exception (see third_party/llvm-demangle/LICENSE)
+
+6. Rizin Signature Database (sigdb)
+   Paths:    third_party/rizin-sigdb/
+   Upstream: https://github.com/rizinorg/sigdb
+   License:  LGPL-3.0 (see third_party/rizin-sigdb/LICENSE)
+
+7. Swift Demangle
+   Paths:    third_party/swift-demangle/
+   Upstream: https://github.com/swiftlang/swift
+   License:  Apache-2.0 WITH Swift-exception (see third_party/swift-demangle/LICENSE.txt)

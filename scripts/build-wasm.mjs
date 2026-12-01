@@ -153,6 +153,7 @@ function buildLegacyCTarget(target, tmpDir) {
   const clangArgs = [
     '--target=wasm32',
     '-O3',
+    '-ffreestanding',
     '-nostdlib',
     '-fno-builtin',
     ...(target.simd ? ['-msimd128'] : []),
@@ -438,6 +439,62 @@ function buildHexEngineUnified(tmpDir) {
     extraObjs.push(msvcObj);
   }
 
+  // Compile Phases 1-3 migration TUs with -Oz and section GC for minimal WASM footprint.
+  for (const rel of [
+    'cpp/src/analysis/bridge_phase1_wasm.cpp',
+    'cpp/src/analysis/call_abi_table_wasm.cpp',
+    'cpp/src/decompiler/clean_view_wasm.cpp',
+    'cpp/src/decompiler/ida_passes_wasm.cpp',
+    'cpp/src/decompiler/ida_structure_wasm.cpp',
+    'cpp/src/decompiler/ida_structure_common.cpp',
+    'cpp/src/decompiler/ida_structure_sm.cpp',
+    'cpp/src/decompiler/ida_structure_loops_a.cpp',
+    'cpp/src/decompiler/ida_structure_loops_b.cpp',
+  'cpp/src/decompiler/ida_webs_cfg.cpp',
+  'cpp/src/decompiler/ida_webs_solve.cpp',
+  'cpp/src/decompiler/ida_frame_match.cpp',
+  'cpp/src/decompiler/ida_frame_promote.cpp',
+  'cpp/src/decompiler/ida_pointers_parse.cpp',
+  'cpp/src/decompiler/ida_pointers_analyze.cpp',
+  'cpp/src/decompiler/ida_pointers_rewrite.cpp',
+  'cpp/src/decompiler/ida_layout_decls.cpp',
+  'cpp/src/decompiler/ida_layout_ctrl.cpp',
+  'cpp/src/decompiler/ida_style_prep.cpp',
+  'cpp/src/decompiler/ida_style_opt.cpp',
+  'cpp/src/decompiler/ida_style_post.cpp',
+  'cpp/src/decompiler/ida_style_ctrl.cpp',
+  'cpp/src/decompiler/ida_style_pipeline.cpp',
+    'cpp/src/decompiler/ida_expr_wasm.cpp',
+    'cpp/src/decompiler/ida_expr_ast.cpp',
+    'cpp/src/decompiler/ida_expr_narrow.cpp',
+    'cpp/src/decompiler/ida_expr_tidy.cpp',
+    'cpp/src/decompiler/ida_stages_wasm.cpp',
+  ]) {
+    const srcAbs = path.join(ROOT, rel);
+    if (!fs.existsSync(srcAbs)) continue;
+    const objOut = path.join(tmpDir, path.basename(rel, '.cpp') + '.o');
+    execFileSync(CLANGXX, [
+      '--target=wasm32',
+      '-std=c++20',
+      '-Oz',
+      '-ffreestanding',
+      '-nostdlib',
+      '-fno-exceptions',
+      '-fno-rtti',
+      '-mbulk-memory',
+      '-ffunction-sections',
+      '-fdata-sections',
+      '-DHEX_UNIFIED_WASM=1',
+      `-I${path.join(ROOT, 'cpp/include')}`,
+      `-I${path.join(ROOT, 'cpp/src')}`,
+      '-c',
+      '-o',
+      objOut,
+      srcAbs,
+    ], { stdio: 'inherit', env: TOOL_ENV });
+    extraObjs.push(objOut);
+  }
+
   const rawWasm = path.join(tmpDir, 'hex_engine.raw.wasm');
   const optWasm = path.join(ROOT, 'wasm', 'hex_engine.wasm');
   const outJsPath = path.join(ROOT, 'js/core/hex-engine-wasm.js');
@@ -446,6 +503,7 @@ function buildHexEngineUnified(tmpDir) {
     '--target=wasm32',
     '-std=c++20',
     '-O3',
+    '-ffreestanding',
     '-nostdlib',
     '-fno-exceptions',
     '-fno-rtti',
@@ -701,6 +759,58 @@ export async function initHexEngineWasmAsync(opts = null) {
     }
   })();
   return initPromise;
+}
+
+export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts = null) {
+  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
+  if (forced === 'js' || (forced !== 'wasm' && forced !== 'auto' && isJsEngineForced())) return null;
+  if (!isWasmBulkMemorySupported()) return null;
+  if (cachedExports !== null) return cachedExports;
+  if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
+  if (initPromise) return initPromise;
+
+  const canStream = typeof fetch === 'function' &&
+    typeof WebAssembly.instantiateStreaming === 'function' &&
+    typeof location === 'object' && location !== null &&
+    (location.protocol === 'http:' || location.protocol === 'https:');
+
+  if (!canStream) {
+    return initHexEngineWasmAsync(opts);
+  }
+
+  const gen = initGeneration;
+  let streamFailed = false;
+  initPromise = (async () => {
+    try {
+      const resp = await fetch(url);
+      if (!resp || !resp.ok) throw new Error(\`HTTP \${resp ? resp.status : 'error'}\`);
+      const result = await WebAssembly.instantiateStreaming(resp, {});
+      if (gen !== initGeneration) return null;
+      if (cachedExports !== null) return cachedExports;
+      cachedModule = result.module;
+      cachedExports = finalizeExports(result.instance);
+      cachedSource = 'streaming-fetch';
+      cachedBytes = null;
+      cachedInitFailed = false;
+      lastInitError = null;
+      return cachedExports;
+    } catch {
+      streamFailed = true;
+      return null;
+    } finally {
+      if (gen === initGeneration) {
+        initPromise = null;
+      }
+    }
+  })();
+
+  const streamed = await initPromise;
+  if (streamed) return streamed;
+  if (gen !== initGeneration) return null;
+  if (streamFailed) {
+    return initHexEngineWasmAsync(opts);
+  }
+  return cachedExports;
 }
 
 export function resetHexEngineForTest() {

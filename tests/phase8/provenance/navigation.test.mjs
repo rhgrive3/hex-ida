@@ -479,7 +479,8 @@ test('C4-03 product navigation retains full-width addresses and disables incompl
     assert.equal(lookupControls(unavailable.root.children[0])[0].disabled, true);
     assert.equal(lookupControls(unavailable.root.children[0])[1].disabled, true);
     assert.equal(unavailable.code.textContent, '    return value;');
-    assert.match(unavailable.root.children[2].textContent, /(?:missing-render-snapshot|Line-to-instruction link)/);
+    assert.match(unavailable.root.children[2].textContent, /(?:line-to-instruction map|Line-to-instruction link)/i);
+    assert.equal(unavailable.root.children[2].attributes['data-reason'], 'missing-render-snapshot');
   } finally {
     if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
   }

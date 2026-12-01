@@ -11,6 +11,15 @@
  */
 
 import { demangleSymbol, detectMangleKind, DEMANGLE_KIND } from '../analysis/types/core/symbol-demangler.js';
+import {
+  HEX_CV_FLAG_REFINE_APPLE_SWIFT,
+  HEX_CV_FLAG_APPLE_FOLD_ARC,
+  HEX_CV_FLAG_APPLE_REWRITE_OBJC,
+  HEX_CV_FLAG_APPLE_DEMANGLE,
+  HEX_CV_FLAG_APPLE_ANNOTATE_SWIFT,
+  HEX_CV_FLAG_APPLE_NO_SUMMARY,
+  runCleanViewWasm,
+} from './clean-view-wasm-bridge.js';
 
 const ARC_PASSTHROUGH_FNS = new Set([
   'objc_retain',
@@ -286,6 +295,7 @@ function rewriteDirectObjcMsgSendInLine(line, stats, depth = 0, initialInBlockCo
 }
 
 function foldArcPassthroughInLine(line, stats, initialInBlockComment = false) {
+  if (/^\s*extern\b/.test(line)) return line;
   let cur = line;
   let changed = true;
   let guard = 0;
@@ -557,7 +567,9 @@ export function refineAppleSwiftDecompile(pseudoC, {
   rewriteObjcStubs = true,
   demangleCalls = true,
   annotateSwiftAbi = true,
+  emitSummary = true,
   state = null,
+  _engine = null,
 } = {}) {
   const input = String(pseudoC ?? '');
   let inBlockComment = Boolean(state?.inBlockComment);
@@ -580,6 +592,31 @@ export function refineAppleSwiftDecompile(pseudoC, {
   }
 
   const lines = input.split('\n');
+  let wasmFlags = HEX_CV_FLAG_REFINE_APPLE_SWIFT;
+  if (foldArcNoise) wasmFlags |= HEX_CV_FLAG_APPLE_FOLD_ARC;
+  if (rewriteObjcStubs) wasmFlags |= HEX_CV_FLAG_APPLE_REWRITE_OBJC;
+  if (demangleCalls) wasmFlags |= HEX_CV_FLAG_APPLE_DEMANGLE;
+  if (annotateSwiftAbi) wasmFlags |= HEX_CV_FLAG_APPLE_ANNOTATE_SWIFT;
+  if (!emitSummary) wasmFlags |= HEX_CV_FLAG_APPLE_NO_SUMMARY;
+  const wasmRes = runCleanViewWasm(lines, wasmFlags, {
+    inBlockComment,
+    prevLineBracelessCtrl,
+    prevLineLabel,
+  }, _engine != null ? { _engine } : null);
+  if (wasmRes !== null) {
+    return {
+      code: wasmRes.lines.join('\n'),
+      stats: {
+        objcStubsRewritten: wasmRes.stats.objcStubsRewritten,
+        objcDirectRewritten: wasmRes.stats.objcDirectRewritten,
+        arcOpsFolded: wasmRes.stats.arcOpsFolded,
+        arcLinesRemoved: wasmRes.stats.arcLinesRemoved,
+        symbolsDemangled: wasmRes.stats.symbolsDemangled,
+        swiftAbiSignaturesAnnotated: wasmRes.stats.swiftAbiSignaturesAnnotated,
+      },
+      state: wasmRes.state,
+    };
+  }
   const outLines = [];
 
   const nextCodeStartsWithCloseBrace = (fromIdx, startBlockComment) => {
@@ -659,7 +696,7 @@ export function refineAppleSwiftDecompile(pseudoC, {
     outLines.push(line);
   }
 
-  if (foldArcNoise && stats.arcLinesRemoved > 0) {
+  if (emitSummary && foldArcNoise && stats.arcLinesRemoved > 0) {
     // Append a concise non-intrusive summary comment inside the function body (before final '}')
     const lastBrace = outLines.findLastIndex((l) => l.trim() === '}');
     const summary = `  /* [ARC/Swift: folded ${stats.arcOpsFolded} retain/release ops (${stats.arcLinesRemoved} lines elided)] */`;

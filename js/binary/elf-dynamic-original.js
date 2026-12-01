@@ -308,21 +308,52 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
   let sysvCount = 0;
   let gnuCount = 0;
   let gnuHashMalformed = false;
+  let gnuHashEmptyBuckets = false;
   if (one(DT_HASH) != null) sysvCount = symbolCountFromHash(r, one(DT_HASH), image);
-  if (one(DT_GNU_HASH) != null) gnuCount = symbolCountFromGnuHash(r, one(DT_GNU_HASH), image, bits, { signal, onMalformed: () => { gnuHashMalformed = true; } });
+  if (one(DT_GNU_HASH) != null) gnuCount = symbolCountFromGnuHash(r, one(DT_GNU_HASH), image, bits, {
+    signal,
+    onMalformed: () => { gnuHashMalformed = true; },
+    onEmptyBuckets: () => { gnuHashEmptyBuckets = true; },
+  });
   if (symtab != null && symentValid) {
     const sizeCount = symbolCountFromSymtabSize(one(DT_SYMTABSZ), symtab, syment, image);
     minimumSymbolCount = symbolCountFromRelocations(relocs);
+    // When DT_GNU_HASH has all-empty buckets (max == null), symoffset only marks the start of
+    // hashed entries (a lower bound), not an exact upper bound on unhashed dynamic symbols.
+    // Check if a verified SHT_DYNSYM (.dynsym) section matches symtab VA and provides exact count.
+    let dynsymSectionCount = 0;
+    if (gnuHashEmptyBuckets && Array.isArray(image.sections) && image.sections.length) {
+      for (const sec of image.sections) {
+        if (!sec || sec.size == null) continue;
+        const isDynsym = sec.type === 11 || sec.name === '.dynsym';
+        if (!isDynsym) continue;
+        const secVa = sec.address != null ? BigInt(sec.address) : (sec.addr != null ? BigInt(sec.addr) : null);
+        if (secVa == null || secVa !== BigInt(symtab)) continue;
+        const symentNum = Number(syment);
+        const secEnt = Number(sec.entsize || symentNum);
+        const secSize = Number(sec.size);
+        if (symentNum > 0 && secEnt === symentNum && Number.isSafeInteger(secSize) && secSize > 0 && secSize % symentNum === 0) {
+          dynsymSectionCount = Math.floor(secSize / symentNum);
+          break;
+        }
+      }
+    }
+    const gnuCountIsLowerBoundOnly = gnuHashEmptyBuckets
+      && (dynsymSectionCount > gnuCount || minimumSymbolCount > gnuCount);
     const exact = [
       ['sysv-hash', sysvCount],
-      ['gnu-hash', gnuCount],
+      ...(gnuCountIsLowerBoundOnly ? [] : [['gnu-hash', gnuCount]]),
       ['dt-symtabsz', sizeCount],
+      ...(dynsymSectionCount > gnuCount ? [['dynsym-section', dynsymSectionCount]] : []),
     ].filter(([, count]) => count > 0);
     if (exact.length) {
       const distinct = new Set(exact.map(([, count]) => count));
       if (distinct.size > 1) markDynamicPartial(image, `dynamic symbol count evidence disagrees: ${exact.map(([source,count]) => `${source}=${count}`).join(', ')}`);
       declaredSymbolCount = Math.min(...exact.map(([, count]) => count));
       symbolCountSource = exact.length === 1 ? exact[0][0] : 'multiple-exact-evidence';
+    } else if (gnuCountIsLowerBoundOnly && minimumSymbolCount > gnuCount) {
+      declaredSymbolCount = minimumSymbolCount;
+      symbolCountSource = 'relocation-lower-bound';
     } else {
       // #5520: a structurally malformed DT_GNU_HASH table cannot ground
       // symbol-count evidence; the layout heuristic must not paper over it.
@@ -949,7 +980,7 @@ function symbolCountFromHash(r, hashVa, image) {
   const bytes=8n+BigInt(nbucket+nchain)*4n;if(bytes>BigInt(end-range.start)){markDynamicPartial(image,'DT_HASH table crosses a file-backed PT_LOAD boundary');return 0;}return nchain;
 }
 
-function symbolCountFromGnuHash(r, hashVa, image, bits, { signal = null, onMalformed = null } = {}) {
+function symbolCountFromGnuHash(r, hashVa, image, bits, { signal = null, onMalformed = null, onEmptyBuckets = null } = {}) {
   if(hashVa==null)return 0;
   const cancelled=()=>signal?.aborted===true;
   const range=mappedELFFileRangeForVa(image,hashVa);
@@ -964,6 +995,7 @@ function symbolCountFromGnuHash(r, hashVa, image, bits, { signal = null, onMalfo
   let max=null,malformedBucket=false,chainCapacity=Math.max(0,Math.floor((end-chainsOff)/4)),remainingSteps=Math.min(10_000_000,chainCapacity);
   for(let i=0;i<nbuckets;i++){if(cancelled()){markDynamicPartial(image,'DT_GNU_HASH traversal was cancelled');return 0;}const bucket=r.u32(bucketsOff+i*4);if(!bucket)continue;if(bucket<symOffset){malformedBucket=true;continue;}let idx=bucket,p=chainsOff+(idx-symOffset)*4;for(;p+4<=end;idx++,p+=4){if(cancelled()){markDynamicPartial(image,'DT_GNU_HASH traversal was cancelled');return 0;}if(--remainingSteps<0){markDynamicPartial(image,'GNU hash chain traversal exceeded the global budget');return 0;}const chain=r.u32(p);if(max==null||idx>max)max=idx;if(chain&1)break;}if(p+4>end){markDynamicPartial(image,'DT_GNU_HASH chain crosses a file-backed PT_LOAD boundary');return 0;}}
   if(malformedBucket){markDynamicPartial(image,'DT_GNU_HASH bucket points below symoffset; malformed table cannot ground exact symbol-count evidence');onMalformed?.();return 0;}
+  if(max==null)onEmptyBuckets?.();
   return max==null?symOffset:max+1;
 }
 

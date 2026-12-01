@@ -1,3 +1,5 @@
+import { frameSlotRefMatchesWasm } from './ida-stages-wasm-bridge.js';
+import { dropStackProtectorWasm, promoteStackSlotsWasm } from './ida-frame-wasm-bridge.js';
 /**
  * IDA-style view: stack slots of the emulated frame become local variables.
  *
@@ -180,6 +182,7 @@ const COMPOUND_AFTER_RE = /^\s*(?:[-+*/%&|^]=|\+\+|--)/;
 const INC_BEFORE_RE = /(?:\+\+|--)\s*$/;
 const STORE_AFTER_RE = /^\s*=(?!=)/;
 const RETURN_ANY_RE = /(?:^|;\s*)return\b/;
+const SP_WORD_RE = /\bsp\b/;
 const bitwisePtrReCache = new Map();
 const bitwisePtrRe = (v) => cachedRe(bitwisePtrReCache, v, (k) => new RegExp(String.raw`(?:\b${k}\b\s*[|&]|[|&]\s*\b${k}\b)`));
 const BASE_ADD_C_RE = new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*\+\s*${LIT}$`);
@@ -674,6 +677,8 @@ function collectCanaryPrefix(live, branchIdx, candRegs, afterIdx, drop) {
 
 /** Match a stack-protector guard slot reference `(sp|x29) + off` (normalising hex/dec). */
 function slotRefMatches(code, base, off) {
+  const wasmHit = frameSlotRefMatchesWasm(code, base, off);
+  if (wasmHit !== null) return wasmHit;
   const re = slotRefRe(base);
   re.lastIndex = 0;
   let m;
@@ -689,13 +694,15 @@ function slotRefMatches(code, base, off) {
  * out, as Hex-Rays does: they only fire when memory is already corrupted. The
  * canary slot's store and loads go with them; the guard reads become dead code.
  */
-export function dropStackProtector(body) {
+export function dropStackProtector(body, opts = null) {
   let hasChk = false;
   for (let i = 0; i < body.length; i++) {
     const r = body[i];
     if (!r.blank && !r.removed && r.code.includes('__stack_chk_fail')) { hasChk = true; break; }
   }
   if (!hasChk) return null;
+  const wasmRes = dropStackProtectorWasm(body, opts);
+  if (wasmRes !== undefined) return wasmRes;
   const live = body.filter((r) => !r.blank && !r.removed);
   const drop = new Set();
   const dedent = new Set();
@@ -949,7 +956,9 @@ export function dropStackProtector(body) {
     .map((r) => (dedent.has(r) ? { ...r, indent: Math.max(0, r.indent - 1) } : r));
 }
 
-export function promoteStackSlots(body, bodyIndent) {
+export function promoteStackSlots(body, bodyIndent, opts = null) {
+  const wasmRes = promoteStackSlotsWasm(body, bodyIndent, opts);
+  if (wasmRes !== undefined) return wasmRes;
   try {
     return run(body, bodyIndent);
   } catch (e) {

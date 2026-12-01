@@ -17,6 +17,13 @@
  */
 
 import { knownCallSignature } from './call-prototypes.js';
+import {
+  parseTypeWasm,
+  literalTypeWasm,
+  tokenizeWasm,
+  HEX_EXPR_PARSE_ERROR_SENTINEL,
+  tidyExpressionsWasm,
+} from './ida-expr-wasm-bridge.js';
 
 const TOKEN_RE = /\s*(?:(0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*(?![.eE\w]))|(\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?|\d+[eE][-+]?\d+[fFlL]?)|("(?:\\.|[^"\\])*")|([A-Za-z_][A-Za-z0-9_]*(?:::~?[A-Za-z_][A-Za-z0-9_]*)*)|(->|\+\+|--|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:,.()[\]]))/y;
 
@@ -142,6 +149,11 @@ export function parseType(text) {
   const key = String(text);
   const cached = PARSE_TYPE_CACHE.get(key);
   if (cached) return cached;
+  const wasmRes = parseTypeWasm(key);
+  if (wasmRes != null) {
+    if (PARSE_TYPE_CACHE.size < 4096) PARSE_TYPE_CACHE.set(key, wasmRes);
+    return wasmRes;
+  }
   const t = key.replace(/\bconst\b|\bvolatile\b/g, ' ').replace(/\s+/g, ' ').replace(/\s*\*/g, '*').trim();
   let res;
   if (FN_PTR_TYPE_RE.test(t)) res = Object.freeze({ k: 'ptr', to: 'fn' });
@@ -177,6 +189,11 @@ function arith(a, b) {
 function literalType(text) {
   const cached = LITERAL_TYPE_CACHE.get(text);
   if (cached) return cached;
+  const wasmRes = literalTypeWasm(text);
+  if (wasmRes != null) {
+    if (wasmRes.k !== 'unknown' && LITERAL_TYPE_CACHE.size < 4096) LITERAL_TYPE_CACHE.set(text, wasmRes);
+    return wasmRes;
+  }
   const m = LIT_NUM_RE.exec(text);
   if (!m) return UNKNOWN;
   const v = BigInt(m[1]);
@@ -199,6 +216,9 @@ class ParseError extends Error {}
 const fail = () => { throw new ParseError(); };
 
 function tokenize(s) {
+  const wasmToks = tokenizeWasm(s);
+  if (wasmToks === HEX_EXPR_PARSE_ERROR_SENTINEL) fail();
+  if (wasmToks != null) return wasmToks;
   const out = [];
   const len = s.length;
   let at = 0;
@@ -514,6 +534,10 @@ const isModular = (n) => (n.k === 'bin' && MODULAR_BIN_OPS.has(n.op)) || (n.k ==
  * number of changed statements.
  */
 export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTypes = null, reexecutable = false }) {
+  if (!reexecutable) {
+    const wasmChanged = tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globalTypes });
+    if (wasmChanged !== null) return wasmChanged;
+  }
   // declared types
   const vars = new Map();
   for (const [name, t] of params) vars.set(name, { name, type: parseType(t), param: true, rec: null });
@@ -978,6 +1002,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     if (!v || opaque.has(name)) return false;
     const uses = allUses;
     if (addrTaken(uses, name)) return false;
+    if ((mode === 'low' || v.param) && !(uses.get(name) ?? []).some((u) => !isLhs(u.path))) return false;
     const before = envWith([]);
     const after = envWith([[name, type]]);
     // every narrowed name is checked again: one narrowing can change another's context
@@ -1028,6 +1053,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       if (!isInt(v.type) || v.type.w !== 64 || v.type.s) continue;
       if (/^(?:sp|stack_ptr|__)/.test(name)) continue;
       if ((mode === 'fits' || reexecutable) && v.param) continue;
+      if ((mode === 'low' || v.param) && !(allUses.get(name) ?? []).some((u) => !isLhs(u.path))) continue;
       cand.add(name);
     }
     if (cand.size >= 2) {

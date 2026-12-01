@@ -108,7 +108,8 @@ test('without a verified map, sourceMap enables line selection and reverse addre
     assert.ok(controls.children.length > 0);
     assert.equal(input.disabled, false, 'reverse lookup input enabled under sourceMap fallback');
     assert.equal(find.disabled, false, 'reverse lookup button enabled under sourceMap fallback');
-    assert.match(status.textContent, /missing-render-snapshot/);
+    assert.equal(status.attributes['data-reason'], 'missing-render-snapshot');
+    assert.doesNotMatch(status.textContent, /missing-render-snapshot/, 'raw internal reason ID must not leak into user-facing status text');
     assert.deepEqual(selected, [0x1008n], 'initial address selects the return line');
     assert.equal(code.children[3].classList.contains('selected'), true);
     assert.equal(code.children[0].attributes.role, undefined, 'signature line is not selectable');

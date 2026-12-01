@@ -183,6 +183,12 @@ const FIXED = new Map([
   // math (3-arg)
   ['fma', 3], ['fmaf', 3], ['remquo', 3], ['remquof', 3],
   ['sincos', 3], ['sincosf', 3],
+  // Objective-C ARC runtime
+  ['objc_storeStrong', 2], ['objc_storeWeak', 2], ['objc_copyWeak', 2], ['objc_moveWeak', 2],
+  ['objc_initWeak', 2], ['objc_destroyWeak', 1], ['objc_loadWeakRetained', 1], ['objc_loadWeak', 1],
+  ['objc_retain', 1], ['objc_release', 1], ['objc_autorelease', 1],
+  ['objc_retainAutoreleasedReturnValue', 1], ['objc_autoreleaseReturnValue', 1],
+  ['objc_retainAutorelease', 1], ['objc_retainAutoreleaseReturnValue', 1],
 ]);
 
 const VARIADIC_MIN = new Map([

@@ -1204,7 +1204,8 @@ export function analyzeDataFlow(insns, opts) {
         }
       }
       const args = [];
-      for (let a = 0; a <= 7; a++) {
+      const maxApiArgs = api && Array.isArray(api.args) && !api.variadic ? api.args.length : 8;
+      for (let a = 0; a < Math.min(8, maxApiArgs); a++) {
         const v = get('x' + a);
         if (!v) continue;
         args.push({ index: a, value: v, role: api && api.args ? (api.args[a] || null) : null });

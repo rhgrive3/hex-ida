@@ -3649,9 +3649,16 @@ function sectionBoundsForGlobal(sec) {
 
 function isUninitializedBssSection(sec) {
   if (!sec || typeof sec !== 'object') return false;
-  if (sec.nobits === true || sec.type === 8 || sec.type === 'SHT_NOBITS') return true;
+  if (sec.nobits === true || sec.zerofill === true || sec.type === 8 || sec.type === 'SHT_NOBITS') return true;
+  if (sec.fileSize != null) {
+    try { if (BigInt(sec.fileSize) === 0n) return true; } catch { /* ignore */ }
+  }
+  if (typeof sec.flags === 'number') {
+    const secType = sec.flags & 0xff;
+    if (secType === 1 || secType === 12 || secType === 18) return true; // Mach-O S_ZEROFILL / S_GB_ZEROFILL / S_THREAD_LOCAL_ZEROFILL
+  }
   const name = String(sec.name ?? sec.region ?? '');
-  return /^\.bss(?:\.|$)/i.test(name);
+  return /(?:^|,)\.bss(?:\.|$)|(?:^|,)__(?:bss|common|huge)(?:$|[\s,])/i.test(name);
 }
 
 function isReadOnlyDataSection(sec) {
@@ -3781,6 +3788,11 @@ export function createGlobalDataResolver(result, options) {
       }
       const fileOffset = entry.sec.offset ?? entry.sec.fileOffset;
       if (fileOffset != null && fileBytes) {
+        if (entry.sec.fileSize != null) {
+          try {
+            if ((addr - entry.start) >= BigInt(entry.sec.fileSize)) return null;
+          } catch { /* ignore */ }
+        }
         const pos = Number(BigInt(fileOffset) + (addr - entry.start));
         if (pos >= 0 && pos < fileBytes.length) {
           const n = Math.min(count, fileBytes.length - pos);

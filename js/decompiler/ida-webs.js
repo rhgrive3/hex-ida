@@ -1,3 +1,5 @@
+import { websRunRdWasm, websRunLivenessAdjWasm } from './ida-stages-wasm-bridge.js';
+import { splitWebsWasm } from './ida-webs-wasm-bridge.js';
 /**
  * IDA-style view: one variable per value.
  *
@@ -72,7 +74,10 @@ function splitForHeader(inner) {
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
 
-export function splitWebs(recs, { candidates, bodyIndent, nameTaken, isDecl = null }) {
+export function splitWebs(recs, opts) {
+  const wasmRes = splitWebsWasm(recs, opts);
+  if (wasmRes !== undefined) return wasmRes;
+  const { candidates, bodyIndent, nameTaken, isDecl = null } = opts;
   try {
     return run(recs, candidates, bodyIndent, nameTaken, isDecl);
   } catch (e) {
@@ -905,6 +910,13 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const rdDirty = new Uint8Array(N);
   const entryOutOff = ENTRY.id * W;
   const runRD = () => {
+    const wasmRc = websRunRdWasm({
+      N, V, W, entryId: ENTRY.id, rpoNoEntry, preds, nodes, nodeDefId, defVar, varMask, IN, OUT,
+    });
+    if (wasmRc !== null) {
+      if (wasmRc === 1) bail();
+      return;
+    }
     IN.fill(0);
     OUT.fill(0);
     rdDirty.fill(1);
@@ -1384,6 +1396,26 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       }
 
       // Backward bitset liveness in post-order (po) with dirty-node worklist
+      const nodeSkipSrc = new Int32Array(N).fill(-1);
+      for (let idx = 0; idx < rpoNoEntry.length; idx++) {
+        const n = rpoNoEntry[idx];
+        if (removedNode[n.id]) continue;
+        const d = nodeDefW[n.id];
+        if (d < 0) continue;
+        if (n.kind === 'stmt' && n.defKind === 'plain' && n.copySrc && !n.copyLow32Only) {
+          const su = n.uses.find((u) => u.name === n.copySrc);
+          if (su) {
+            const sW = wFind(rootToWeb[find(su.defId)]);
+            if (wCanonType[d] && wCanonType[d] === wCanonType[sW]) nodeSkipSrc[n.id] = sW;
+          }
+        }
+      }
+      const wasmLiveRc = websRunLivenessAdjWasm({
+        N, K, Ww, po, rpoNoEntry, preds, nodes, removedNode, nodeDefW, nodeSkipSrc, nodeUseWs,
+        liveIn, liveOut, adj,
+      });
+      if (wasmLiveRc === 1) break;
+      if (wasmLiveRc === null) {
       liveIn.fill(0);
       liveOut.fill(0);
       liveDirty.fill(1);
@@ -1492,6 +1524,8 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
             }
           }
         }
+      }
+
       }
 
       // Single-pass coalescing over copy nodes using incremental interference updates
