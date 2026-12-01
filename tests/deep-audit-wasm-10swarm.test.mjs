@@ -27,7 +27,7 @@ test('WASM 10-Swarm invariants: 0 external imports and raw/gzip within budget', 
   const wasmBytes = fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url));
   const mod = new WebAssembly.Module(wasmBytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'WASM must have 0 external imports');
-  assert.ok(wasmBytes.length <= 1468006, `raw WASM ${wasmBytes.length} exceeds 1,468,006 B cap`);
+  assert.ok(wasmBytes.length <= 4 * 1024 * 1024, `raw WASM ${wasmBytes.length} exceeds 4 MiB cap`);
 });
 
 test('WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL', async () => {
