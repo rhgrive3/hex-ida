@@ -425,7 +425,7 @@ HexStatus try_emit_arm64_frame_branch_bl(
   if (!decode_ldr32_uoff(words[3], &r_val, &rn3, &off_a) ||
       !decode_ldr32_uoff(words[4], &r_mul, &rn4, &off_b) ||
       rn3 != 0u || rn4 != 0u ||
-      r_val < 2u || r_val > 28u || r_mul < 2u || r_mul > 28u || r_val == r_mul) {
+      r_val < 2u || r_val > 28u || r_mul < 2u || r_mul > 28u || r_val == r_mul || off_a == off_b) {
     return HEX_ERR_UNSUPPORTED;
   }
 
@@ -676,9 +676,9 @@ HexStatus try_emit_arm64_frame_branch_bl(
   w.map_addr(2u, base_addr + 20ull);
   w.map_addr(2u, base_addr + 16ull);
   w.map_addr(2u, base_addr + 36ull);
-  w.put_cstr("        phi_160 = load_18 - (a2 * (*(uint32_t *)((uintptr_t)(a1) + ");
+  w.put_cstr("        phi_160 = (uint32_t)(load_18 - ((uint32_t)a2 * (*(uint32_t *)((uintptr_t)(a1) + ");
   w.put_u64_dec(off_b);
-  w.put_cstr(")));\n");
+  w.put_cstr("))));\n");
 
   w.put_cstr("    }\n");
 
@@ -690,7 +690,7 @@ HexStatus try_emit_arm64_frame_branch_bl(
   w.map_addr(3u, base_addr + 16ull);
   w.map_addr(3u, base_addr + 40ull);
   w.map_addr(3u, base_addr);
-  w.put_cstr("    local_p");
+  w.put_cstr("    var_");
   w.put_stack_slot_hex(frame_size, slot_res);
   w.put_cstr(" = phi_160;\n");
 

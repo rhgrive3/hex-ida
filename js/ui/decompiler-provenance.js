@@ -815,6 +815,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
   tokNav.append(tokCount, tokPrev, tokNext);
   controls.append(tokNav);
 
+  let setStringAtImpl = null;
+  let destroyed = false;
   const rawLines = query?.value?.lines;
   if (Array.isArray(rawLines)) {
     const indexedRaw = rawLines.map((line, origIdx) => ({ ...line, _origIdx: origIdx }));
@@ -824,9 +826,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
       refineAppleSwift: true,
     });
     const baseClean = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
-    const stringAt = typeof options.stringAt === 'function' ? options.stringAt : null;
+    let stringAt = typeof options.stringAt === 'function' ? options.stringAt : null;
     const symbolFor = typeof options.symbolFor === 'function' ? options.symbolFor : null;
-    const cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
+    let cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
     // view until the reader decides for themselves.
@@ -889,6 +891,23 @@ export function createDecompilerProvenanceView(query, options = {}) {
       return commentRow;
     };
 
+    setStringAtImpl = (nextStringAt) => {
+      if (destroyed || options.signal?.aborted) return;
+      const fn = typeof nextStringAt === 'function' ? nextStringAt : null;
+      if (fn === stringAt) return;
+      const prevAddr = currentSelectedAddr;
+      stringAt = fn;
+      noteCache.clear();
+      cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
+      renderActiveLines();
+      if (prevAddr != null) {
+        if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr));
+        else if (sourceMap) {
+          const idx = sourceLineFor(prevAddr);
+          if (idx >= 0) selectSource(idx);
+        }
+      }
+    };
     const renderActiveLines = () => {
       action++;
       currentSelectedAddr = null;
@@ -1075,6 +1094,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     root,
     code,
     navigation,
+    setStringAt: (fn) => { if (setStringAtImpl) setStringAtImpl(fn); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
     addressLookup: Object.freeze({ input, button:find }),
@@ -1089,6 +1109,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
       return true;
     },
     destroy: () => {
+      destroyed = true;
+      renderSeq++;
       detachOutside();
       tokenHighlight?.destroy?.();
       tokenHighlight = null;

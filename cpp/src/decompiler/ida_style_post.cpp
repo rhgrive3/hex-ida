@@ -397,10 +397,8 @@ static bool mem_write_conflicts(Str rhs, Str stmt_code) {
   return true;
 }
 
-static void append_lits_from(StyleCtx& ctx, StyleRec& dst, const StyleRec& src) {
-  for (uint16_t k = 0u; k < src.lit_count; ++k) {
-    ctx.append_lit_to_rec(dst, ctx.lits_pool[src.lit_start + k]);
-  }
+static bool append_lits_from(StyleCtx& ctx, StyleRec& dst, const StyleRec& src) {
+  return ctx.append_rec_lits_from(dst, src, true);
 }
 
 static bool is_if_or_switch_open(Str code, Str& out_kw, Str& out_cond) {
@@ -2381,7 +2379,8 @@ void run_post_tidy_polish(
               }
             }
             if (dead_after_if) {
-              Str repl = atom ? a_rec.rhs : paren_expr(a, a_rec.rhs);
+              Str rhs_s = (r.lit_count > 0u && use.lit_count > 0u) ? shift_hexlit_indices(a, a_rec.rhs, use.lit_count) : a_rec.rhs;
+              Str repl = atom ? rhs_s : paren_expr(a, rhs_s);
               for (uint32_t di = 0u; di < deps.items.len; ++di) {
                 mentions.bump(a, deps.items[di], cnt > 1u ? (cnt - 1u) : 0u, static_cast<int32_t>(j));
               }
@@ -2391,7 +2390,7 @@ void run_post_tidy_polish(
                 ctx.oom = true; return;
               }
               use.code = sb.view();
-              if (r.lit_count > 0u) append_lits_from(ctx, use, r);
+              if (r.lit_count > 0u && !append_lits_from(ctx, use, r)) return;
               r.set_removed(true);
               touched = true;
               continue;
@@ -2410,7 +2409,8 @@ void run_post_tidy_polish(
             if (type_safe && pure && (total == 1u || atom) && (atom || a_rec.rhs.n <= 90u) &&
                 post_dead_after(body, cur, j, v, static_cast<int32_t>(cur[i]), ctx.body_indent, mentions, has_post_goto_or_label) &&
                 (!c_reads_memory(a_rec.rhs) || (c_is_pure_expr(ustore_lhs) && c_is_pure_expr(ustore_rhs)))) {
-              Str repl = atom ? a_rec.rhs : paren_expr(a, a_rec.rhs);
+              Str rhs_s = (r.lit_count > 0u && use.lit_count > 0u) ? shift_hexlit_indices(a, a_rec.rhs, use.lit_count) : a_rec.rhs;
+              Str repl = atom ? rhs_s : paren_expr(a, rhs_s);
               for (uint32_t di = 0u; di < deps.items.len; ++di) {
                 mentions.bump(a, deps.items[di], total > 1u ? (total - 1u) : 0u, static_cast<int32_t>(j));
               }
@@ -2421,7 +2421,7 @@ void run_post_tidy_polish(
                 ctx.oom = true; return;
               }
               use.code = sb.view();
-              if (r.lit_count > 0u) append_lits_from(ctx, use, r);
+              if (r.lit_count > 0u && !append_lits_from(ctx, use, r)) return;
               r.set_removed(true);
               touched = true;
               continue;
@@ -2530,7 +2530,8 @@ void run_post_tidy_polish(
                 for (uint32_t di = 0u; di < deps.items.len; ++di) {
                   mentions.bump(a, deps.items[di], n_cnt > 1u ? (n_cnt - 1u) : 0u, static_cast<int32_t>(j));
                 }
-                Str replaced = c_replace_ident_one(a, target, v, repl);
+                Str repl_s = (r.lit_count > 0u && use.lit_count > 0u) ? shift_hexlit_indices(a, repl, use.lit_count) : repl;
+                Str replaced = c_replace_ident_one(a, target, v, repl_s);
                 StrBuf sb{};
                 if (ua.valid) {
                   if (!sb.push_str(a, ua.lhs) || !sb.push_c(a, " = ") || !sb.push_str(a, replaced) || !sb.push_ch(a, ';')) { ctx.oom = true; return; }
@@ -2545,7 +2546,7 @@ void run_post_tidy_polish(
                   if (!sb.push_str(a, replaced) || !sb.push_ch(a, ';')) { ctx.oom = true; return; }
                 }
                 use.code = sb.view();
-                if (r.lit_count > 0u) append_lits_from(ctx, use, r);
+                if (r.lit_count > 0u && !append_lits_from(ctx, use, r)) return;
                 r.set_removed(true);
                 touched = true;
                 continue;
@@ -2568,10 +2569,12 @@ void run_post_tidy_polish(
               (find_decl_by_name(post_decls, ap.lhs) >= 0 || (post_sig.valid && post_sig.params.has(ap.lhs)))) {
             AVec<Str> parts{};
             if (split_top(a, ap.rhs, ',', parts) && parts.len == 1u) {
-              Str rc = str_concat3(a, str_c("return "), ap.rhs, str_c(";"));
+              StyleRec& next_r = body[cur[i + 1u]];
+              Str rhs_s = (r.lit_count > 0u && next_r.lit_count > 0u) ? shift_hexlit_indices(a, ap.rhs, next_r.lit_count) : ap.rhs;
+              Str rc = str_concat3(a, str_c("return "), rhs_s, str_c(";"));
               if (ctx.check_oom()) return;
-              body[cur[i + 1u]].code = rc;
-              if (r.lit_count > 0u) append_lits_from(ctx, body[cur[i + 1u]], r);
+              next_r.code = rc;
+              if (r.lit_count > 0u && !append_lits_from(ctx, next_r, r)) return;
               r.set_removed(true);
               touched = true;
               continue;
@@ -2597,8 +2600,8 @@ void run_post_tidy_polish(
                 Str rhs_t = c_is_unary_expr(rest_p) ? infer_post_expr_type(post_env, unw_p) : Str{nullptr, 0u};
                 bool rhs_is_ptr = rhs_t.n > 0u && rhs_t.find_char('*') >= 0;
                 bool rhs_is_sub = is_sub_call_expr(unw_p);
-                if ((lhs_t.find_char('*') >= 0 && c_same_type(cast_t, lhs_t) && (rhs_is_ptr || rhs_is_sub)) ||
-                    (c_same_type(lhs_t, str_c("unsigned __int64")) && c_same_type(cast_t, str_c("unsigned __int64")) && rhs_is_ptr)) {
+                if (!unw_p.starts_with_c("&global_") && ((lhs_t.find_char('*') >= 0 && c_same_type(cast_t, lhs_t) && (rhs_is_ptr || rhs_is_sub)) ||
+                    (c_same_type(lhs_t, str_c("unsigned __int64")) && c_same_type(cast_t, str_c("unsigned __int64")) && rhs_is_ptr))) {
                   StrBuf sb{};
                   if (!sb.push_str(a, asg_p.lhs) || !sb.push_c(a, " = ") || !sb.push_str(a, unw_p) || !sb.push_ch(a, ';')) { ctx.oom = true; return; }
                   next = sb.view();
@@ -2624,7 +2627,7 @@ void run_post_tidy_polish(
                   } else {
                     Str rhs_t = infer_post_expr_type(post_env, unwrapped);
                     Str cast_nc = norm_type(a, strip_leading_const(raw_cast));
-                    if (rhs_t.n > 0u && rhs_t.find_char('*') >= 0 &&
+                    if (!unwrapped.starts_with_c("&global_") && rhs_t.n > 0u && rhs_t.find_char('*') >= 0 &&
                         ((lhs_t.find_char('*') >= 0 && c_same_type(cast_nc, lhs_t)) ||
                          (c_same_type(lhs_t, str_c("unsigned __int64")) && c_same_type(raw_cast, str_c("unsigned __int64"))))) {
                       StrBuf sb{};
@@ -2650,7 +2653,7 @@ void run_post_tidy_polish(
                 Str rest_r = ret_e.slice(static_cast<uint32_t>(cl) + 1u, ret_e.n).trim();
                 Str unw_r = strip_outer_paren_once(rest_r);
                 Str rhs_t = c_is_unary_expr(rest_r) ? infer_post_expr_type(post_env, unw_r) : Str{nullptr, 0u};
-                if (rhs_t.n > 0u && rhs_t.find_char('*') >= 0 &&
+                if (!unw_r.starts_with_c("&global_") && rhs_t.n > 0u && rhs_t.find_char('*') >= 0 &&
                     ((ret_t.find_char('*') >= 0 && c_same_type(cast_t, ret_t)) ||
                      (c_same_type(ret_t, str_c("unsigned __int64")) && c_same_type(cast_t, str_c("unsigned __int64"))))) {
                   next = str_concat3(a, str_c("return "), unw_r, str_c(";"));
@@ -2723,7 +2726,7 @@ void run_post_tidy_polish(
                   Str unwrapped = strip_outer_paren_once(rest);
                   bool ok_int = (c_int_info(d.type) != 0u) && c_same_type(cast_t, d.type) && is_integer_valued(a, rest, post_types);
                   Str rhs_t = !ok_int ? infer_post_expr_type(post_env, unwrapped) : Str{nullptr, 0u};
-                  bool ok_ptr = rhs_t.n > 0u && rhs_t.find_char('*') >= 0 &&
+                  bool ok_ptr = !unwrapped.starts_with_c("&global_") && rhs_t.n > 0u && rhs_t.find_char('*') >= 0 &&
                                 ((d.type.find_char('*') >= 0 && c_same_type(cast_t, d.type)) ||
                                  (c_same_type(d.type, str_c("unsigned __int64")) && c_same_type(cast_t, str_c("unsigned __int64"))));
                   if (ok_int || ok_ptr) {
@@ -2922,9 +2925,10 @@ void run_post_tidy_polish(
                   }
                   if (!dep_written) {
                     StrBuf sb{};
-                    if (!sb.push_str(a, ua.lhs) || !sb.push_c(a, " = ") || !sb.push_str(a, d.init) || !sb.push_ch(a, ';')) { ctx.oom = true; return; }
+                    Str init_s = (d_rec.lit_count > 0u && ur.lit_count > 0u) ? shift_hexlit_indices(a, d.init, ur.lit_count) : d.init;
+                    if (!sb.push_str(a, ua.lhs) || !sb.push_c(a, " = ") || !sb.push_str(a, init_s) || !sb.push_ch(a, ';')) { ctx.oom = true; return; }
                     ur.code = sb.view();
-                    if (d_rec.lit_count > 0u) append_lits_from(ctx, ur, d_rec);
+                    if (d_rec.lit_count > 0u && !append_lits_from(ctx, ur, d_rec)) return;
                     d_rec.set_removed(true);
                     d.removed = true;
                     touched = true;

@@ -487,6 +487,12 @@ HexStatus try_emit_arm64_frame_bl(
     w.append_str("    uint64 call_66;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
+    w.append_str("    uint64 x0;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+    w.append_str("    uint64 x1;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
 
     // Statements
     w.append_str("    local_m");
@@ -501,6 +507,12 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
+    w.append_str("    x0 = a2;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 8ULL);
+    cur_line++;
+    w.append_str("    x1 = a3;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 12ULL);
+    cur_line++;
     w.append_str("    call_66 = sub_");
     w.append_u64_hex(bl_target, true);
     w.append_str("(/* arguments unknown */);\n");
@@ -529,6 +541,9 @@ HexStatus try_emit_arm64_frame_bl(
     cur_line++;
 
     w.append_str("    uint64 call_95;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+    w.append_str("    uint64 x0;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
@@ -562,13 +577,18 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
+    w.append_str("    x0 = local_p");
+    w.append_u64_hex(spill_sp_rel_u64, true);
+    w.append_str(";\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 20ULL);
+    cur_line++;
     w.append_str("    call_95 = sub_");
     w.append_u64_hex(bl_target, true);
     w.append_str("(/* arguments unknown */);\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 24ULL);
     cur_line++;
 
-    w.append_str("    local_p");
+    w.append_str("    var_");
     w.append_u64_hex(spill_sp_rel_u64, true);
     w.append_str(" = call_95;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 28ULL);

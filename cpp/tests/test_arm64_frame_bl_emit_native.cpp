@@ -158,13 +158,17 @@ int main() {
         "    uint64 local_m8;\n"
         "    uint64 local_x30;\n"
         "    uint64 call_66;\n"
+        "    uint64 x0;\n"
+        "    uint64 x1;\n"
         "    local_m10 = local_x29;\n"
         "    local_m8 = local_x30;\n"
+        "    x0 = a2;\n"
+        "    x1 = a3;\n"
         "    call_66 = sub_105C(/* arguments unknown */);\n"
         "    return call_66 + 1;\n"
         "}";
     run_positive("arm64-semantic-holdout::direct_call", w, 8u, 0x103CULL, "direct_call",
-                 expected, 12u, 21u, 0x104CULL, 22u, 0x1050ULL);
+                 expected, 12u, 25u, 0x104CULL, 26u, 0x1050ULL);
   }
 
   // 3. arm64-threaded-mem::entry (exact 0-diff vs all_43_functions.json)
@@ -194,16 +198,18 @@ int main() {
         "    uint64 local_x30;\n"
         "    uint64 local_pFFFFFFFFFFFFFFF0;\n"
         "    uint64 call_95;\n"
+        "    uint64 x0;\n"
         "    uint64 var_FFFFFFFFFFFFFFF0;\n"
         "    local_m20 = local_x29;\n"
         "    local_m18 = local_x30;\n"
         "    local_pFFFFFFFFFFFFFFF0 = 0x2000;\n"
+        "    x0 = local_pFFFFFFFFFFFFFFF0;\n"
         "    call_95 = sub_102C(/* arguments unknown */);\n"
-        "    local_pFFFFFFFFFFFFFFF0 = call_95;\n"
+        "    var_FFFFFFFFFFFFFFF0 = call_95;\n"
         "    return var_FFFFFFFFFFFFFFF0;\n"
         "}";
     run_positive("arm64-threaded-mem::entry", w, 11u, 0x1000ULL, "entry",
-                 expected, 12u, 24u, 0x1018ULL, 26u, 0x1020ULL);
+                 expected, 12u, 26u, 0x1018ULL, 28u, 0x1020ULL);
   }
 
   // Generalized case: arbitrary function name, negative BL offset, different immediate & frame size (0x30)
@@ -233,13 +239,17 @@ int main() {
         "    uint64 local_m28;\n"
         "    uint64 local_x30;\n"
         "    uint64 call_66;\n"
+        "    uint64 x0;\n"
+        "    uint64 x1;\n"
         "    local_m30 = local_x29;\n"
         "    local_m28 = local_x30;\n"
+        "    x0 = a2;\n"
+        "    x1 = a3;\n"
         "    call_66 = sub_2000(/* arguments unknown */);\n"
         "    return call_66 + 7;\n"
         "}";
     run_positive("generalized_neg_bl_frame30", w, 8u, 0x2000ULL, "__custom_wrapper",
-                 expected, 12u, 21u, 0x2010ULL, 22u, 0x2014ULL);
+                 expected, 12u, 25u, 0x2010ULL, 26u, 0x2014ULL);
   }
 
   // Negative / fail-closed tests

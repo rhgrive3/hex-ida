@@ -533,6 +533,7 @@ HexStatus try_emit_standard_frame_call(
 
   // Validate pre-call instructions and infer argument count / x0 origin.
   uint32_t defined_mask = 0u;
+  uint32_t adrp_taint_mask = 0u;
   uint32_t rbw_arg_mask = 0u;
   uint8_t x0_arg_origin = 0u;  // 0..7 if x0 holds an entry argument at call site, 31 otherwise
   bool x0_tracks_arg = true;
@@ -559,28 +560,33 @@ HexStatus try_emit_standard_frame_call(
     if (is_nop(w)) continue;
     if (match_movz(w, &is64, &rd, &imm)) {
       defined_mask |= (1u << rd);
+      adrp_taint_mask &= ~(1u << rd);
       reg_origin[rd] = 31u;
       if (rd == 0u) x0_tracks_arg = false;
     } else if (match_mov_reg(w, &is64, &rd, &rm)) {
       if (!record_read(rm)) return HEX_ERR_UNSUPPORTED;
       defined_mask |= (1u << rd);
-      reg_origin[rd] = reg_origin[rm];
+      if ((adrp_taint_mask & (1u << rm)) != 0u) adrp_taint_mask |= (1u << rd); else adrp_taint_mask &= ~(1u << rd);
+      reg_origin[rd] = is64 ? reg_origin[rm] : 31u;
       if (rd == 0u) {
-        x0_tracks_arg = (reg_origin[rd] < 8u);
+        x0_tracks_arg = (is64 && reg_origin[rd] < 8u);
         x0_arg_origin = reg_origin[rd];
       }
     } else if (match_adrp(w, pc, &rd, &imm)) {
       defined_mask |= (1u << rd);
+      adrp_taint_mask |= (1u << rd);
       reg_origin[rd] = 31u;
       if (rd == 0u) x0_tracks_arg = false;
     } else if (match_add_imm(w, &is64, &rd, &rn, &imm)) {
       if (!record_read(rn)) return HEX_ERR_UNSUPPORTED;
       defined_mask |= (1u << rd);
+      if (rn < 31u && (adrp_taint_mask & (1u << rn)) != 0u) adrp_taint_mask |= (1u << rd); else adrp_taint_mask &= ~(1u << rd);
       reg_origin[rd] = 31u;
       if (rd == 0u) x0_tracks_arg = false;
     } else if (match_ldr_uoff(w, &is64, &rd, &rn, &imm)) {
       if (rn != 31u && !record_read(rn)) return HEX_ERR_UNSUPPORTED;
       defined_mask |= (1u << rd);
+      if (rn < 31u && (adrp_taint_mask & (1u << rn)) != 0u) adrp_taint_mask |= (1u << rd); else adrp_taint_mask &= ~(1u << rd);
       reg_origin[rd] = 31u;
       if (rd == 0u) x0_tracks_arg = false;
     } else if (match_str_uoff(w, &is64, &rd, &rn, &imm)) {
@@ -645,6 +651,7 @@ HexStatus try_emit_standard_frame_call(
     const bool x0_forwarded = (x0_tracks_arg && x0_arg_origin < param_count);
     if ((defined_mask & 0xFEu) != 0u) return HEX_ERR_UNSUPPORTED;
     if ((defined_mask & 0x1u) != 0u && !x0_forwarded) return HEX_ERR_UNSUPPORTED;
+    if (indirect_reg < 31u && (adrp_taint_mask & (1u << indirect_reg)) != 0u) return HEX_ERR_UNSUPPORTED;
   }
 
   const size_t emit_mark = emit_arena.used();

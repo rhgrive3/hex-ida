@@ -344,7 +344,7 @@ function shouldBypassCachedDecompiler(app, result, address, cachedDecompiler) {
   if (address != null && hasUserFunctionPrototype(app?.notes?.types, address)) return true;
   const cachedName = cachedDecompiler?.name ?? result?.value?.name ?? null;
   const currentSymName = address == null ? null : (app?.symbols?.nameAt?.(address) ?? null);
-  if (cachedName != null && currentSymName != null && cachedName !== currentSymName) return true;
+  if (currentSymName != null && cachedName !== currentSymName) return true;
   if ((app?._livePropagationEpoch ?? 0) > 0) return true;
   if (app?._livePropagationEpoch == null && (app?.symbols?.renames?.size ?? 0) > 0) return true;
   return false;

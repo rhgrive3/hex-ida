@@ -959,9 +959,16 @@ static void fold_if_return_return(StyleCtx& ctx, AVec<StyleRec>& recs) {
             uint32_t total_len = 7u + c.n + 3u + a.n + 3u + b.n + 1u; // "return " + c + " ? " + a + " : " + b + ";"
             if (total_len <= 72u) {
               StrBuf sb;
+              Str a_s = (r1.lit_count > 0u && r.lit_count > 0u)
+                  ? shift_hexlit_indices(ctx.a, a, r.lit_count)
+                  : a;
+              uint16_t b_off = static_cast<uint16_t>(r.lit_count + r1.lit_count);
+              Str b_s = (r2.lit_count > 0u && b_off > 0u)
+                  ? shift_hexlit_indices(ctx.a, b, b_off)
+                  : b;
               if (!sb.push_c(ctx.a, "return ") || !sb.push_str(ctx.a, c) ||
-                  !sb.push_c(ctx.a, " ? ") || !sb.push_str(ctx.a, a) ||
-                  !sb.push_c(ctx.a, " : ") || !sb.push_str(ctx.a, b) || !sb.push_ch(ctx.a, ';')) {
+                  !sb.push_c(ctx.a, " ? ") || !sb.push_str(ctx.a, a_s) ||
+                  !sb.push_c(ctx.a, " : ") || !sb.push_str(ctx.a, b_s) || !sb.push_ch(ctx.a, ';')) {
                 ctx.oom = true;
                 return;
               }
