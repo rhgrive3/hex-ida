@@ -584,7 +584,7 @@ inline uint32_t try_rewrite_raw_ptr_off(
   if (q >= line_end || s[q] != '(') return 0u;
   uint32_t inner = q + 1u;
   while (inner < line_end && is_ws(s[inner])) ++inner;
-  // Optional `(uintptr_t)` or `(uint64)`/`(uint64_t)` cast on base
+  // Optional `(uintptr_t)` / `(uint64)` / `(uint8_t *)` / `(uint8 *)` / `(char *)` / `(void *)` cast on base
   bool had_uptr_cast = false;
   if (inner < line_end && s[inner] == '(') {
     uint32_t cp = inner + 1u;
@@ -596,6 +596,17 @@ inline uint32_t try_rewrite_raw_ptr_off(
     if (clen > 0u && cp < line_end && s[cp] == ')') {
       const ScalarKind ck = parse_scalar_type(s, c0, clen);
       if (ck == SK_UINTPTR || ck == SK_U64 || ck == SK_SIZE_T) {
+        had_uptr_cast = true;
+        inner = cp + 1u;
+        while (inner < line_end && is_ws(s[inner])) ++inner;
+      }
+    } else if (clen > 0u && cp < line_end && s[cp] == '*') {
+      ++cp;
+      while (cp < line_end && is_ws(s[cp])) ++cp;
+      if (cp < line_end && s[cp] == ')' &&
+          (slice_eq(s, c0, clen, "uint8_t") || slice_eq(s, c0, clen, "uint8") ||
+           slice_eq(s, c0, clen, "int8_t") || slice_eq(s, c0, clen, "int8") ||
+           slice_eq(s, c0, clen, "char") || slice_eq(s, c0, clen, "void"))) {
         had_uptr_cast = true;
         inner = cp + 1u;
         while (inner < line_end && is_ws(s[inner])) ++inner;
@@ -1219,11 +1230,9 @@ inline bool emit_cleaned_line(
                   if (pp >= line_start + 2u && src[pp - 1u] == '*' && src[pp - 2u] == '*') ptr_ctx = true;
                 }
               }
-              if (ptr_ctx) {
-                *any_changed = true;
-                i = r;
-                continue;
-              }
+              *any_changed = true;
+              i = ptr_ctx ? r : q;
+              continue;
             }
           }
         }
@@ -1596,8 +1605,8 @@ inline bool emit_cleaned_line(
               }
             }
           }
-          // Subcase B4: `(T)(v)` or `(T)(lhs op rhs)` for SK_U32 / SK_U64 when both sides are T (or one is small lit)
-          if ((cast_kind == SK_U32 || cast_kind == SK_U64) && q < line_end && src[q] == '(') {
+          // Subcase B4: `(T)(v)`, `(T)(N)`, or `(T)(lhs op rhs)` for SK_U32 / SK_I32 / SK_U64
+          if ((cast_kind == SK_U32 || cast_kind == SK_I32 || cast_kind == SK_U64) && q < line_end && src[q] == '(') {
             uint32_t dep = 1u, cl = q + 1u;
             bool in_s = false, in_c = false;
             while (cl < line_end && dep > 0u) {
@@ -1616,13 +1625,37 @@ inline bool emit_cleaned_line(
               if (lhs_end > 0u) {
                 uint32_t op_p = lhs_end;
                 while (op_p < cl && is_ws(src[op_p])) ++op_p;
-                if (op_p == cl && !lit1) {
-                  // `(T)(v)` -> `(v)`
-                  *any_changed = true;
-                  i = q;
-                  continue;
+                if (op_p == cl) {
+                  if (!lit1) {
+                    // `(T)(v)` -> `(v)`
+                    *any_changed = true;
+                    i = q;
+                    continue;
+                  }
+                  // `(T)(N)` small literal
+                  uint32_t nxt = cl + 1u;
+                  while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+                  const bool is_shift_lhs =
+                      (nxt + 1u < line_end) &&
+                      ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
+                       (src[nxt] == '>' && src[nxt + 1u] == '>'));
+                  const bool bad_follow =
+                      is_shift_lhs ||
+                      (nxt < line_end && (src[nxt] == '/' || src[nxt] == '%'));
+                  uint32_t prv = i;
+                  while (prv > line_start && is_ws(src[prv - 1u])) --prv;
+                  const char p_ch = (prv > line_start) ? src[prv - 1u] : '\0';
+                  const bool safe_64_ctx =
+                      (cast_kind != SK_U64) ||
+                      (p_ch == '=' && (prv < line_start + 2u || src[prv - 2u] != '=')) ||
+                      (prv >= line_start + 6u && slice_eq(src, prv - 6u, 6u, "return"));
+                  if (!bad_follow && p_ch != '~' && p_ch != '-' && safe_64_ctx) {
+                    *any_changed = true;
+                    i = q;
+                    continue;
+                  }
                 }
-                if (op_p < cl && (src[op_p] == '+' || src[op_p] == '-' || src[op_p] == '*' ||
+                if (cast_kind != SK_I32 && op_p < cl && (src[op_p] == '+' || src[op_p] == '-' || src[op_p] == '*' ||
                                   src[op_p] == '&' || src[op_p] == '|' || src[op_p] == '^')) {
                   const uint32_t rhs_end = match_typed_operand(src, op_p + 1u, cl, cast_kind, vt, &lit2);
                   if (rhs_end > 0u && !(lit1 && lit2)) {
@@ -2099,8 +2132,9 @@ static bool apply_c11_safe_post_pass(
         (t1 - t0 >= 2u && src[t0] == '/' && (src[t0 + 1u] == '/' || src[t0 + 1u] == '*')) ||
         (brace_depth == 0 && (
             (t1 - t0 >= 7u && slice_eq(src, t0, 7u, "typedef")) ||
-            (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "static")) ||
-            (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "extern"))));
+            (src[t1 - 1u] != ')' && (
+                (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "static")) ||
+                (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "extern"))))));
 
     // 0. Drop dead `L: return expr;` whose sole `goto L;` was inlined (when non-fallthrough).
     if (ret_labels.should_drop_line(line_start)) {
