@@ -2892,9 +2892,14 @@ static void process_insn(
         // LSL
         const uint32_t sh = (width - immr) & (width - 1u);
         if (!is64) tb->put_str("(uint32_t)(");
-        tb->put_reg_x(rn);
-        tb->put_str(" << ");
-        tb->put_u64_dec(sh);
+        if (sh == 1u) {
+          tb->put_str("2 * ");
+          tb->put_reg_x(rn);
+        } else {
+          tb->put_reg_x(rn);
+          tb->put_str(" << ");
+          tb->put_u64_dec(sh);
+        }
         if (!is64) tb->put_char(')');
       } else if (imms >= immr) {
         // Generic bitfield extract (UBFX / SBFX)

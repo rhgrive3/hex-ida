@@ -5020,6 +5020,8 @@ function inlineRoStringGlobalDefines(lines) {
         const cm = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(s);
         if (cm && anyArgsFns.has(cm[1])) {
           s = s.replace(new RegExp(`\\(uintptr_t\\)\\s*&\\s*${name}\\b`, 'g'), () => lit);
+        } else if (!s.includes(`&${name} +`) && !s.includes(`&${name} -`)) {
+          s = s.replace(new RegExp(`\\(uintptr_t\\)\\s*&\\s*${name}\\b`, 'g'), () => `(uintptr_t)${lit}`);
         }
       }
     }
