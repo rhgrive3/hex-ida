@@ -102,7 +102,7 @@ export function assertWithinBudget(length, options, key) {
   if (length > budgetLimit(options, key)) fail(`semantic-ir-budget-exceeded-${key}`);
 }
 const MAX_SERIALIZABLE_DEPTH = 64;
-function strictSerializable(value, code, seen = new WeakSet(), depth = 0) {
+function strictSerializable(value, code, seen = null, depth = 0) {
   if (depth > MAX_SERIALIZABLE_DEPTH) fail(code);
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'bigint') return;
   if (typeof value === 'number') {
@@ -117,11 +117,18 @@ function strictSerializable(value, code, seen = new WeakSet(), depth = 0) {
     if (!Number.isFinite(value.getTime())) fail(code);
     return;
   }
-  if (typeof value !== 'object' || seen.has(value)) fail(code);
-  seen.add(value);
-  if (Array.isArray(value)) for (const item of value) strictSerializable(item, code, seen, depth + 1);
-  else for (const item of Object.values(value)) strictSerializable(item, code, seen, depth + 1);
-  seen.delete(value);
+  if (typeof value !== 'object') fail(code);
+  const active = seen ?? new WeakSet();
+  if (active.has(value)) fail(code);
+  active.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) strictSerializable(value[i], code, active, depth + 1);
+  } else {
+    for (const key in value) {
+      if (Object.hasOwn(value, key)) strictSerializable(value[key], code, active, depth + 1);
+    }
+  }
+  active.delete(value);
 }
 export function serializable(value, code) {
   strictSerializable(value, code);

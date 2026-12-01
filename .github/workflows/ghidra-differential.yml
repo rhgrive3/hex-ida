@@ -38,6 +38,8 @@ on:
       - 'js/comprehend.js'
       - 'js/core/artifacts/contracts.js'
       - 'js/core/artifacts/dependencies.js'
+      - 'js/core/bridge-hexsig.js'
+      - 'js/core/bridge-swift.js'
       - 'js/core/hex-engine-bridge.js'
       - 'js/core/hex-engine-wasm.js'
       - 'js/core/identity/**'

@@ -77,7 +77,8 @@ test('ROL/ROR affect only CF and count-dependent OF, with no write for an effect
     assert.equal(dwordZero.statePreservation.proven, true);
   }
 
-  const rotateModuloZero = lift('rol', [reg('al','read-write'), imm(8n)]);
+  // Intel SDM: 8-bit ROL/ROR masks count with 0x1F (so count=8 updates CF/OF; count=32 is the true zero-count NOP).
+  const rotateModuloZero = lift('rol', [reg('al','read-write'), imm(32n)]);
   assert.equal(rotateModuloZero.operations.length, 0);
   assert.equal(rotateModuloZero.statePreservation.proven, true);
 });

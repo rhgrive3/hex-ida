@@ -187,13 +187,27 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
+function safeSymbolMeta(app) {
+  if (!app || typeof app !== 'object') return null;
+  let current = app;
+  while (current) {
+    const desc = Object.getOwnPropertyDescriptor(current, 'symbols');
+    if (desc) {
+      if (typeof desc.get === 'function') return null;
+      return desc.value && typeof desc.value === 'object' ? desc.value : null;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return null;
+}
+
 function canonicalAnalysisRevision(app) {
   const rawEpoch = app?.backend?.gen ?? app?.analysisEpoch ?? null;
   if (rawEpoch == null) return null;
   const project = storeValue(app, 'project') ?? app?.workspace?.project ?? app?.project ?? null;
   const rawVersions = app?.analysisArtifactVersions ?? app?.artifactVersions;
   const artifactVersions = isPlainObject(rawVersions) ? { ...rawVersions } : {};
-  const topologyRevision = app?.symbols?.functionTopologyRevision;
+  const topologyRevision = safeSymbolMeta(app)?.functionTopologyRevision;
   if (Number.isSafeInteger(topologyRevision) && topologyRevision >= 0) {
     artifactVersions.functionTopology = { revision: topologyRevision };
   }
@@ -221,7 +235,10 @@ export function createHexAIContext(app) {
     try { return app?.backend?.binaryId ?? legacy.binaryId ?? null; }
     catch { return app?.backend?.binaryId ?? null; }
   };
-  const currentNameScope = () => JSON.stringify([currentBinaryId(), app?.backend?.gen ?? app?.analysisEpoch ?? null, app?.symbols?.gen ?? null]);
+  const currentNameScope = () => {
+    const symbols = safeSymbolMeta(app);
+    return JSON.stringify([currentBinaryId(), app?.backend?.gen ?? app?.analysisEpoch ?? null, symbols?.gen ?? null]);
+  };
   const ensureNameScope = () => {
     const activeScope = currentNameScope();
     if (activeScope !== cachedNameScope) {

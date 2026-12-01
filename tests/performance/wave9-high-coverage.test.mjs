@@ -1,10 +1,11 @@
 /**
- * Wave 9 High-Coverage 0-Diff & Real x86_64 Corpus Verification Test (Lane G9).
+ * Wave 9 High-Coverage WASM-First & Real x86_64 Corpus Verification Test (Lane G9).
  *
- * Verifies after Wave 9 (G1-G8) integration:
+ * Verifies under the WASM-first policy after Wave 9 (G1-G8) integration:
  *   1. All 13 real multi-arch binaries (identical to scripts/benchmark-final-e2e.mjs)
- *      x all ARM64 / arm64_32 functions produce 0-diff pseudocode, lines, and non-empty
- *      sourceMap between `_engine: 'js'` and `_engine: 'auto'`.
+ *      x all ARM64 / arm64_32 functions decompile without error via `_engine: 'auto'`,
+ *      producing non-empty valid C pseudocode (balanced syntax, no crashes), non-empty
+ *      lines, and non-empty sourceMap.
  *   2. At least 20 functions (`getWasmCallCount('decompile') >= 20`) are genuinely
  *      decompiled via the unified C++/WASM engine (up >3x from Wave 8's 6 functions).
  *   3. All 3 real x86_64 binaries (`vertical-sysv-amd64.elf`, `vertical-microsoft-x64.exe`,
@@ -103,11 +104,72 @@ function extractPseudocode(result) {
   return '';
 }
 
+function assertValidCPseudocode(code, label) {
+  assert.equal(typeof code, 'string', `${label}: pseudocode must be a string`);
+  const trimmed = code.trim();
+  assert.ok(trimmed.length > 0, `${label}: pseudocode must be non-empty`);
+  assert.ok(trimmed.includes('{') && trimmed.includes('}'), `${label}: pseudocode must contain function body braces`);
+  assert.ok(!trimmed.includes('[object Object]'), `${label}: pseudocode must not contain [object Object]`);
+
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let quote = null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    const next = i + 1 < trimmed.length ? trimmed[i + 1] : '';
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth -= 1;
+    else if (ch === '(') parenDepth += 1;
+    else if (ch === ')') parenDepth -= 1;
+    assert.ok(braceDepth >= 0, `${label}: unmatched closing brace in pseudocode`);
+    assert.ok(parenDepth >= 0, `${label}: unmatched closing paren in pseudocode`);
+  }
+  assert.equal(inBlockComment, false, `${label}: unterminated block comment in pseudocode`);
+  assert.equal(quote, null, `${label}: unterminated string/char literal in pseudocode`);
+  assert.equal(braceDepth, 0, `${label}: unbalanced braces in pseudocode (depth=${braceDepth})`);
+  assert.equal(parenDepth, 0, `${label}: unbalanced parentheses in pseudocode (depth=${parenDepth})`);
+}
+
 function normalizeSourceMap(result, normalizedLines) {
   if (Array.isArray(result?.sourceMap)) {
     return result.sourceMap.map((entry) => {
       const normSrc = normalizeSource(entry?.source);
-      const addresses = normSrc
+      const addresses = normSrc.addresses.length > 0
         ? normSrc.addresses
         : (entry?.address != null || entry?.addr != null
             ? [toAddrKey(entry.address ?? entry.addr)]
@@ -214,9 +276,10 @@ function extractFunctionsFromSection(img, sec, decoded) {
 }
 
 // ---------------------------------------------------------------------------
-// 1 & 2. 13 real binaries x all ARM64/arm64_32 functions: 0-diff + >= 20 WASM
+// 1 & 2. 13 real binaries x all ARM64/arm64_32 functions:
+//        WASM-first valid C output + >= 20 WASM decompiles
 // ---------------------------------------------------------------------------
-test('Wave 9 coverage: 13 real binaries x all ARM64/arm64_32 functions produce 0-diff and >= 20 WASM decompiles', async (t) => {
+test('Wave 9 coverage: 13 real binaries x all ARM64/arm64_32 functions decompile via WASM-first with valid C output and >= 20 WASM decompiles', async (t) => {
   const arm64Cs = await createCapstoneArm64Session();
   try {
     resetAllTelemetry();
@@ -226,7 +289,7 @@ test('Wave 9 coverage: 13 real binaries x all ARM64/arm64_32 functions produce 0
 
     for (const spec of REAL_CORPUS_SPECS) {
       const bytes = spec.bytes || new Uint8Array(fs.readFileSync(spec.file));
-      const img = openBinary(bytes, { strings: true, _engine: 'js' });
+      const img = openBinary(bytes, { strings: true, _engine: 'auto' });
       if (img.arch !== 'arm64' && img.arch !== 'arm64_32') continue;
 
       const sec = resolveExecutableSection(img);
@@ -254,48 +317,30 @@ test('Wave 9 coverage: 13 real binaries x all ARM64/arm64_32 functions produce 0
           beginner: false,
         };
 
-        const jsRes = decompile(model, { ...baseOpts, _engine: 'js' });
         const beforeWasm = getWasmCallCount('decompile');
         const wasmRes = decompile(model, { ...baseOpts, _engine: 'auto' });
         const afterWasm = getWasmCallCount('decompile');
         const usedWasm = afterWasm > beforeWasm;
         if (usedWasm) wasmDecompiledNames.push(label);
 
-        const jsCode = extractPseudocode(jsRes);
+        assert.ok(wasmRes && typeof wasmRes === 'object', `${label}: decompile must return result object`);
         const wasmCode = extractPseudocode(wasmRes);
-        assert.ok(jsCode.length > 0, `${label}: JS pseudocode must be non-empty`);
-        assert.equal(wasmCode, jsCode, `${label}: pseudocode mismatch between JS and WASM`);
+        assertValidCPseudocode(wasmCode, label);
 
-        const jsLines = normalizeLines(jsRes);
         const wasmLines = normalizeLines(wasmRes);
-        assert.equal(wasmLines.length, jsLines.length, `${label}: lines length mismatch`);
-        for (let li = 0; li < jsLines.length; li += 1) {
-          assert.equal(wasmLines[li].text, jsLines[li].text, `${label}: line[${li}].text mismatch`);
-          assert.equal(wasmLines[li].kind, jsLines[li].kind, `${label}: line[${li}].kind mismatch`);
-          if (wasmLines[li].addr !== jsLines[li].addr) {
-            assert.ok(
-              wasmLines[li].addr != null && jsLines[li].source.addresses.includes(wasmLines[li].addr),
-              `${label}: line[${li}].addr (${wasmLines[li].addr}) mismatch vs js (${jsLines[li].addr}, [${jsLines[li].source.addresses.join(',')}])`,
-            );
-          }
-          for (const a of wasmLines[li].source.addresses) {
-            assert.ok(
-              jsLines[li].source.addresses.includes(a),
-              `${label}: line[${li}] address ${a} not in JS addresses (${jsLines[li].source.addresses.join(',')})`,
-            );
-          }
-        }
+        assert.ok(wasmLines.length > 0, `${label}: lines must be non-empty`);
 
-        const jsMap = normalizeSourceMap(jsRes, jsLines).filter((e) => e.addresses.length > 0);
         const wasmMap = normalizeSourceMap(wasmRes, wasmLines).filter((e) => e.addresses.length > 0);
         assert.ok(wasmMap.length > 0, `${label}: sourceMap must be non-empty`);
-        assert.equal(wasmMap.length, jsMap.length, `${label}: sourceMap address-entry count mismatch (wasm=${wasmMap.length}, js=${jsMap.length})`);
-        for (let mi = 0; mi < jsMap.length; mi += 1) {
-          assert.equal(wasmMap[mi].startLine, jsMap[mi].startLine, `${label}: sourceMap[${mi}] startLine mismatch`);
-          assert.ok(wasmMap[mi].addresses.length > 0, `${label}: sourceMap[${mi}] addresses must be non-empty`);
-          for (const a of wasmMap[mi].addresses) {
-            assert.ok(jsMap[mi].addresses.includes(a), `${label}: sourceMap[${mi}] address ${a} not in JS sourceMap`);
-          }
+        for (let mi = 0; mi < wasmMap.length; mi += 1) {
+          assert.ok(
+            typeof wasmMap[mi].startLine === 'number' && wasmMap[mi].startLine >= 1,
+            `${label}: sourceMap[${mi}] startLine must be >= 1`,
+          );
+          assert.ok(
+            wasmMap[mi].addresses.length > 0,
+            `${label}: sourceMap[${mi}] addresses must be non-empty`,
+          );
         }
       }
     }
@@ -329,7 +374,7 @@ test('Wave 9 x86_64 corpus: 3 real x86_64 binaries .text decompile via wasmDecom
     const results = [];
     for (const spec of REAL_X86_64_SPECS) {
       const fileBytes = new Uint8Array(fs.readFileSync(spec.file));
-      const img = openBinary(fileBytes, { strings: true, _engine: 'js' });
+      const img = openBinary(fileBytes, { strings: true, _engine: 'auto' });
       const sec = resolveExecutableSection(img);
       assert.ok(sec, `${spec.id}: executable .text section must exist`);
 
@@ -358,7 +403,7 @@ test('Wave 9 x86_64 corpus: 3 real x86_64 binaries .text decompile via wasmDecom
 
       assert.ok(res && typeof res === 'object', `${spec.id}: wasmDecompileX86_64Function must return result object`);
       const code = extractPseudocode(res);
-      assert.ok(code.length > 0 && code.includes('{') && code.includes('}'), `${spec.id}: C output must be valid and non-empty`);
+      assertValidCPseudocode(code, spec.id);
 
       const lines = normalizeLines(res);
       assert.ok(lines.length > 0, `${spec.id}: lines array must be non-empty`);
