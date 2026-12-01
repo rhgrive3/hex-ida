@@ -70,29 +70,35 @@ export function parseTypeWasm(text, opts = null) {
       recordFallback(`ida_expr:parse_type_rc_${rc}`);
       return null;
     }
-    recordWasmCall('ida_expr');
     const buf = ex.memory.buffer;
     const dv = new DataView(buf, metaPtr, 8);
     const kind = dv.getUint8(0);
     const width = dv.getUint8(1);
     const flags = dv.getUint8(2);
     const strLen = dv.getUint32(4, true);
+    if (strLen > outCap) {
+      recordFallback('ida_expr:parse_type_bad_len');
+      return null;
+    }
+    let res;
     if (kind === TYPE_INT) {
-      return Object.freeze({ k: 'int', w: width, s: (flags & TF_SIGNED) !== 0 });
-    }
-    if (kind === TYPE_FLOAT) {
-      return width === 32 ? FROZEN_F32 : FROZEN_F64;
-    }
-    if (kind === TYPE_PTR) {
-      if (flags & TF_PTR_FN) return FROZEN_PTR_FN;
-      const to = strLen > 0 ? textDecoder.decode(new Uint8Array(buf, outPtr, strLen)) : '';
-      return Object.freeze({ k: 'ptr', to });
-    }
-    if (kind === TYPE_OTHER) {
+      res = Object.freeze({ k: 'int', w: width, s: (flags & TF_SIGNED) !== 0 });
+    } else if (kind === TYPE_FLOAT) {
+      res = width === 32 ? FROZEN_F32 : FROZEN_F64;
+    } else if (kind === TYPE_PTR) {
+      if (flags & TF_PTR_FN) res = FROZEN_PTR_FN;
+      else {
+        const to = strLen > 0 ? textDecoder.decode(new Uint8Array(buf, outPtr, strLen)) : '';
+        res = Object.freeze({ k: 'ptr', to });
+      }
+    } else if (kind === TYPE_OTHER) {
       const name = strLen > 0 ? textDecoder.decode(new Uint8Array(buf, outPtr, strLen)) : '';
-      return Object.freeze({ k: 'other', name });
+      res = Object.freeze({ k: 'other', name });
+    } else {
+      res = FROZEN_LIT[0];
     }
-    return FROZEN_LIT[0];
+    recordWasmCall('ida_expr');
+    return res;
   } catch {
     recordFallback('ida_expr:wasm_exception');
     return null;
@@ -154,7 +160,10 @@ export function tokenizeWasm(expr, opts = null) {
       recordFallback(`ida_expr:tok_rc_${rc}`);
       return null;
     }
-    recordWasmCall('ida_expr');
+    if (rc > tokCap) {
+      recordFallback('ida_expr:tok_bad_count');
+      return null;
+    }
     const buf = ex.memory.buffer;
     const dv = new DataView(buf, tokPtr, rc * 12);
     const out = new Array(rc);
@@ -163,11 +172,16 @@ export function tokenizeWasm(expr, opts = null) {
       const off = dv.getUint32(base, true);
       const len = dv.getUint32(base + 4, true);
       const kind = dv.getUint32(base + 8, true);
+      if (off > bytes.length || len > bytes.length - off || kind >= TOK_KIND_STR.length) {
+        recordFallback('ida_expr:tok_bad_span');
+        return null;
+      }
       const v = isAscii
         ? s.slice(off, off + len)
         : textDecoder.decode(new Uint8Array(buf, inPtr + off, len));
       out[i] = { t: TOK_KIND_STR[kind], v };
     }
+    recordWasmCall('ida_expr');
     return out;
   } catch {
     recordFallback('ida_expr:wasm_exception');
@@ -353,6 +367,11 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
     // Re-fetch memory.buffer after WASM call (VOLATILE_A may have grown linear memory!)
     const outBuf = ex.memory.buffer;
     const editCount = new DataView(outBuf, outCountPtr, 4).getUint32(0, true);
+    if (editCount > outEditsCap) {
+      recordFallback('ida_expr_full:bad_edit_count');
+      return null;
+    }
+    const decoded = new Array(editCount);
     if (editCount > 0) {
       const edv = new DataView(outBuf, outEditsPtr, editCount * 16);
       for (let i = 0; i < editCount; i++) {
@@ -362,16 +381,23 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
         const len = edv.getUint32(b + 8, true);
         const tkind = edv.getUint8(b + 12);
         const eflags = edv.getUint8(b + 13);
+        if ((eflags & EF_CODE) !== 0 && (off > outCodeCap || len > outCodeCap - off)) {
+          recordFallback('ida_expr_full:bad_code_span');
+          return null;
+        }
+        const codeStr = (eflags & EF_CODE) !== 0
+          ? textDecoder.decode(new Uint8Array(outBuf, outCodePtr + off, len))
+          : null;
+        decoded[i] = { tidx, tkind, eflags, codeStr };
+      }
+      for (let i = 0; i < editCount; i++) {
+        const { tidx, tkind, eflags, codeStr } = decoded[i];
         if (tkind === EDIT_SIG) {
-          if (sigRec && (eflags & EF_CODE)) {
-            sigRec.code = textDecoder.decode(new Uint8Array(outBuf, outCodePtr + off, len));
-          }
+          if (sigRec && codeStr !== null) sigRec.code = codeStr;
         } else if (tidx < recCount) {
           const r = recs[tidx];
           if (eflags & EF_REMOVED) r.removed = true;
-          if (eflags & EF_CODE) {
-            r.code = textDecoder.decode(new Uint8Array(outBuf, outCodePtr + off, len));
-          }
+          if (codeStr !== null) r.code = codeStr;
           if ((eflags & EF_CMT_X2W) && r.cmt) {
             r.cmt = r.cmt.replace('// x', '// w');
           }

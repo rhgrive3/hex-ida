@@ -88,25 +88,16 @@ static void collect_body_float_names(VolatileArena& a, const AVec<StyleRec>& bod
 }
 
 static Str rewrite_cmt_x2w(VolatileArena& a, Str cmt) {
-  if (cmt.n < 4u) return cmt;
-  // Match `// x<digits>` -> `// w<digits>`
-  int32_t sl = cmt.find_c("//");
-  if (sl < 0) return cmt;
-  uint32_t p = static_cast<uint32_t>(sl) + 2u;
-  while (p < cmt.n && is_ws(cmt.p[p])) ++p;
-  if (p + 1u < cmt.n && cmt.p[p] == 'x' && is_digit(cmt.p[p + 1u])) {
-    uint32_t q = p + 1u;
-    while (q < cmt.n && is_digit(cmt.p[q])) ++q;
-    if (q == cmt.n || !is_word(cmt.p[q])) {
-      char* buf = a.alloc_n<char>(cmt.n + 1u);
-      if (!buf) return cmt;
-      bytes_copy(buf, cmt.p, cmt.n);
-      buf[p] = 'w';
-      buf[cmt.n] = '\0';
-      return {buf, cmt.n};
-    }
-  }
-  return cmt;
+  // Match JS ida-expr-wasm-bridge.js: r.cmt.replace('// x', '// w')
+  int32_t pos = cmt.find_c("// x");
+  if (pos < 0) return cmt;
+  uint32_t p = static_cast<uint32_t>(pos);
+  char* buf = a.alloc_n<char>(cmt.n + 1u);
+  if (!buf) return cmt;
+  bytes_copy(buf, cmt.p, cmt.n);
+  buf[p + 3u] = 'w';
+  buf[cmt.n] = '\0';
+  return {buf, cmt.n};
 }
 
 static bool is_uint64_param_type(Str t) {
@@ -279,8 +270,13 @@ static bool run_structure_adapter(StyleCtx& ctx, const SigInfo* sig, AVec<StyleR
     }
   }
 
-  uint32_t out_code_cap = text_buf.len * 3u + body.len * 64u + 16384u;
-  uint32_t out_rec_cap = body.len * 3u + 256u;
+  uint32_t t3 = 0u, b64 = 0u, c_tmp = 0u, out_code_cap = 0u, b3 = 0u, out_rec_cap = 0u;
+  if (!style_safe_mul(text_buf.len, 3u, t3) || !style_safe_mul(body.len, 64u, b64) ||
+      !style_safe_add(t3, b64, c_tmp) || !style_safe_add(c_tmp, 16384u, out_code_cap) ||
+      !style_safe_mul(body.len, 3u, b3) || !style_safe_add(b3, 256u, out_rec_cap)) {
+    ctx.oom = true;
+    return false;
+  }
   char* out_code_buf = a.alloc_n<char>(out_code_cap);
   HexStructOutRec* out_recs = a.alloc_n<HexStructOutRec>(out_rec_cap);
   if (!out_code_buf || !out_recs) { ctx.oom = true; return false; }
@@ -338,8 +334,12 @@ static bool run_structure_adapter(StyleCtx& ctx, const SigInfo* sig, AVec<StyleR
                      : Str{nullptr, 0u};
       uint32_t ls = lsrc ? lsrc->lit_start : 0u;
       uint16_t lc = lsrc ? lsrc->lit_count : 0u;
+      Str scmt = ((o.flags & HEX_STRUCT_OF_CLEAR_CMT) != 0u || !orig) ? Str{nullptr, 0u} : orig->cmt;
+      if ((o.flags & HEX_STRUCT_OF_DROP_BLK_CMT) != 0u && scmt.starts_with_c("/*")) {
+        scmt = {nullptr, 0u};
+      }
       nr = ctx.make_rec(orig ? orig->src_idx : -1, static_cast<int32_t>(o.indent), code, ls, lc,
-                        {nullptr, 0u}, map_struct_to_style_kind(o.kind),
+                        scmt, map_struct_to_style_kind(o.kind),
                         (o.flags & HEX_STRUCT_OF_SET_BLANK) != 0u,
                         (o.flags & HEX_STRUCT_OF_SYNTH_PROP) != 0u, false);
     } else {
@@ -365,10 +365,11 @@ static bool run_structure_adapter(StyleCtx& ctx, const SigInfo* sig, AVec<StyleR
       if ((o.flags & HEX_STRUCT_OF_CLEAR_CMT) != 0u) {
         nr.cmt = {nullptr, 0u};
       } else if ((o.flags & HEX_STRUCT_OF_DROP_BLK_CMT) != 0u) {
-        if (nr.cmt.trim_start().starts_with_c("/*")) nr.cmt = {nullptr, 0u};
+        if (nr.cmt.starts_with_c("/*")) nr.cmt = {nullptr, 0u};
       }
       if ((o.flags & HEX_STRUCT_OF_SYNTH_PROP) != 0u) nr.set_synthetic(true);
       if ((o.flags & HEX_STRUCT_OF_SET_BLANK) != 0u) nr.set_blank(true);
+      if (o.kind != HEX_STRUCT_KIND_PRESERVE) nr.kind = map_struct_to_style_kind(o.kind);
     }
     if (!next.push(a, nr)) { ctx.oom = true; return false; }
   }
@@ -602,7 +603,7 @@ bool call_stage_webs_split(StyleCtx& ctx, AVec<StyleRec>& body, const StrSet& ca
 
   uint32_t edits_cap = body.len * 2u + 64u;
   uint32_t added_cap = body.len + 64u;
-  uint32_t no_entry_cap = candidates.items.len + 64u;
+  uint32_t no_entry_cap = body.len + candidates.items.len + 64u;
   uint32_t str_cap = text_buf.len * 2u + 32768u;
   HexWebsRecEdit* out_edits = a.alloc_n<HexWebsRecEdit>(edits_cap);
   HexWebsAddedDecl* out_added = a.alloc_n<HexWebsAddedDecl>(added_cap);
@@ -1354,6 +1355,11 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
   args->out_meta->out_close_idx = -1;
 
   if (args->rec_count == 0u) return 0;
+  // Safe bail guard for pathological mega-lines (e.g. 345KB single-line hash expansions)
+  if (args->text_buf_len > 1048576u) return 0;
+  for (uint32_t i = 0u; i < args->rec_count; ++i) {
+    if (args->recs[i].code_len > 32768u) return 0;
+  }
 
   // Parent pipeline exclusively uses VOLATILE_B so child stages can freely reset VOLATILE_A
   VolatileArena arena(HEX_ARENA_SLOT_VOLATILE_B);
@@ -1662,9 +1668,13 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     raw_body_len = body.len;
     compact_live_nonblank_body(ctx, body);
 
+    // Match JS ida-style.js:5223: evaluate overBudget() before annotateNames whenever out.length <= 600,
+    // regardless of whether stringAt is present (CAN_SKIP_NAMES).
+    bool over_names = (body.len <= 600u) ? ctx.over_budget(raw_body_len) : false;
+
     // Auto-chain POST_NAMES in-WASM when annotateNames would be skipped anyway
     if (!do_post && (args->opt_flags & HEX_STYLE_OPT_CAN_SKIP_NAMES) != 0u) {
-      if (body.len > 600u || ctx.over_budget(raw_body_len)) {
+      if (body.len > 600u || over_names) {
         do_post = true;
       }
     }

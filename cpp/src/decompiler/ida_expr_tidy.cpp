@@ -1862,7 +1862,7 @@ void TidyCtx::run_pass2_and_emit() {
     };
     auto rep_wb = [&](const char* a, const char* b, bool need_l, bool need_r) {
       Str pat = str_c(a), rep = str_c(b);
-      if (pat.empty() || next.n < pat.n) return;
+      if (pat.empty() || next.n < pat.n || next.find_c(a) < 0) return;
       StrBuf sb;
       bool ch = false;
       for (uint32_t i = 0u; i < next.n; ) {

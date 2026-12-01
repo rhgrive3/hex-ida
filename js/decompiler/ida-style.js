@@ -2452,6 +2452,14 @@ function applyStringAtToBody(out, options) {
 }
 
 function idaStyleCore(lines, options) {
+  // Safe bail guard for pathological mega-lines (e.g. 345KB single-line hash expansions)
+  let totalChars = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lineText(lines[i]);
+    if (t.length > 32768) return null;
+    totalChars += t.length;
+    if (totalChars > 1048576) return null;
+  }
   const wasmRes = idaStyleCoreWasm(lines, options, {
     applyStringAt: (body, opts) => {
       applyStringAtToBody(body, opts);
