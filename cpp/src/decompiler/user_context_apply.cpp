@@ -38,6 +38,22 @@ struct OutBuf {
     while (s[n] != '\0') ++n;
     put_bytes(s, n);
   }
+
+  inline void put_u32(uint32_t val) {
+    char tmp[10];
+    uint32_t n = 0u;
+    if (val == 0u) {
+      tmp[n++] = '0';
+    } else {
+      while (val != 0u) {
+        tmp[n++] = static_cast<char>('0' + (val % 10u));
+        val /= 10u;
+      }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+      put_ch(tmp[n - 1u - i]);
+    }
+  }
 };
 
 static inline bool is_space(char c) {
@@ -361,12 +377,749 @@ static inline bool is_byte_stride_cast_token(const char* s, uint32_t len) {
          str_eq(s + a, b - a, "char") || str_eq(s + a, b - a, "void");
 }
 
+// Parse scalar byte width of a C type expression (handling signed/unsigned aliases & pointers).
+// Returns 0 when unknown (e.g. struct/union/void/typedef).
+static uint32_t parse_scalar_type_width(
+    const char* ty, uint32_t len, bool* out_is_float, bool* out_is_ptr) {
+  if (out_is_float) *out_is_float = false;
+  if (out_is_ptr) *out_is_ptr = false;
+  uint32_t a = 0u, b = len;
+  while (a < b && is_space(ty[a])) ++a;
+  while (b > a && is_space(ty[b - 1u])) --b;
+  if (a >= b) return 0u;
+  // Array types are not scalar.
+  for (uint32_t k = a; k < b; ++k) {
+    if (ty[k] == '[') return 0u;
+  }
+  if (ty[b - 1u] == '*') {
+    if (out_is_ptr) *out_is_ptr = true;
+    return 8u;
+  }
+  // Collect tokens after stripping cv/storage qualifiers.
+  uint32_t long_count = 0u;
+  bool has_short = false;
+  bool has_char = false;
+  bool has_int = false;
+  bool has_unsigned_or_signed = false;
+  bool has_double = false;
+  bool has_float = false;
+  const char* single_tok = nullptr;
+  uint32_t single_len = 0u;
+  uint32_t tok_count = 0u;
+  uint32_t p = a;
+  while (p < b) {
+    while (p < b && is_space(ty[p])) ++p;
+    if (p >= b) break;
+    if (ty[p] == '*') {
+      if (out_is_ptr) *out_is_ptr = true;
+      return 8u;
+    }
+    uint32_t e = p;
+    while (e < b && is_ident_char(ty[e])) ++e;
+    if (e == p) return 0u;
+    const char* tok = ty + p;
+    const uint32_t tl = e - p;
+    p = e;
+    if (str_eq(tok, tl, "const") || str_eq(tok, tl, "volatile") ||
+        str_eq(tok, tl, "restrict") || str_eq(tok, tl, "static") ||
+        str_eq(tok, tl, "register")) {
+      continue;
+    }
+    if (str_eq(tok, tl, "struct") || str_eq(tok, tl, "union") ||
+        str_eq(tok, tl, "class") || str_eq(tok, tl, "enum")) {
+      return 0u;
+    }
+    if (str_eq(tok, tl, "unsigned") || str_eq(tok, tl, "signed")) {
+      has_unsigned_or_signed = true;
+      continue;
+    }
+    if (str_eq(tok, tl, "long")) { ++long_count; continue; }
+    if (str_eq(tok, tl, "short")) { has_short = true; continue; }
+    if (str_eq(tok, tl, "char")) { has_char = true; continue; }
+    if (str_eq(tok, tl, "int")) { has_int = true; continue; }
+    if (str_eq(tok, tl, "double")) { has_double = true; continue; }
+    if (str_eq(tok, tl, "float")) { has_float = true; continue; }
+    single_tok = tok;
+    single_len = tl;
+    ++tok_count;
+  }
+  if (tok_count == 0u) {
+    if (has_double) {
+      if (out_is_float) *out_is_float = true;
+      return (long_count > 0u) ? 16u : 8u;
+    }
+    if (has_float) {
+      if (out_is_float) *out_is_float = true;
+      return 4u;
+    }
+    if (has_char) return 1u;
+    if (has_short) return 2u;
+    if (long_count >= 1u) return 8u;
+    if (has_int || has_unsigned_or_signed) return 4u;
+    return 0u;
+  }
+  if (tok_count == 1u && long_count == 0u && !has_short && !has_char && !has_int &&
+      !has_double && !has_float) {
+    if (str_eq(single_tok, single_len, "int8_t") || str_eq(single_tok, single_len, "uint8_t") ||
+        str_eq(single_tok, single_len, "int8") || str_eq(single_tok, single_len, "uint8") ||
+        str_eq(single_tok, single_len, "bool") || str_eq(single_tok, single_len, "_Bool") ||
+        str_eq(single_tok, single_len, "_BYTE") || str_eq(single_tok, single_len, "BYTE") ||
+        str_eq(single_tok, single_len, "__int8")) {
+      return 1u;
+    }
+    if (str_eq(single_tok, single_len, "int16_t") || str_eq(single_tok, single_len, "uint16_t") ||
+        str_eq(single_tok, single_len, "int16") || str_eq(single_tok, single_len, "uint16") ||
+        str_eq(single_tok, single_len, "_WORD") || str_eq(single_tok, single_len, "WORD") ||
+        str_eq(single_tok, single_len, "__int16")) {
+      return 2u;
+    }
+    if (str_eq(single_tok, single_len, "int32_t") || str_eq(single_tok, single_len, "uint32_t") ||
+        str_eq(single_tok, single_len, "int32") || str_eq(single_tok, single_len, "uint32") ||
+        str_eq(single_tok, single_len, "_DWORD") || str_eq(single_tok, single_len, "DWORD") ||
+        str_eq(single_tok, single_len, "__int32")) {
+      return 4u;
+    }
+    if (str_eq(single_tok, single_len, "int64_t") || str_eq(single_tok, single_len, "uint64_t") ||
+        str_eq(single_tok, single_len, "int64") || str_eq(single_tok, single_len, "uint64") ||
+        str_eq(single_tok, single_len, "_QWORD") || str_eq(single_tok, single_len, "QWORD") ||
+        str_eq(single_tok, single_len, "__int64") || str_eq(single_tok, single_len, "size_t") ||
+        str_eq(single_tok, single_len, "ssize_t") || str_eq(single_tok, single_len, "uintptr_t") ||
+        str_eq(single_tok, single_len, "intptr_t") || str_eq(single_tok, single_len, "ptrdiff_t")) {
+      return 8u;
+    }
+    if (str_eq(single_tok, single_len, "uint128") || str_eq(single_tok, single_len, "int128") ||
+        str_eq(single_tok, single_len, "__int128") || str_eq(single_tok, single_len, "uint128_t") ||
+        str_eq(single_tok, single_len, "int128_t") || str_eq(single_tok, single_len, "_OWORD")) {
+      return 16u;
+    }
+  }
+  return 0u;
+}
+
+// Parse pointee scalar width from a dereference cast like `const uint32_t *` or `void **`.
+static uint32_t parse_deref_cast_width(
+    const char* cast_str, uint32_t len, bool* out_is_float, bool* out_is_ptr) {
+  uint32_t a = 0u, b = len;
+  while (a < b && is_space(cast_str[a])) ++a;
+  while (b > a && is_space(cast_str[b - 1u])) --b;
+  if (b <= a || cast_str[b - 1u] != '*') return 0u;
+  --b;  // Strip the single dereferenced pointer level.
+  while (b > a && is_space(cast_str[b - 1u])) --b;
+  return parse_scalar_type_width(cast_str + a, b - a, out_is_float, out_is_ptr);
+}
+
+static inline bool is_compatible_scalar_access(
+    uint32_t deref_w, bool deref_fp, uint32_t field_w, bool field_fp) {
+  if (deref_w == 0u || field_w == 0u) return true;
+  if (deref_w != field_w) return false;
+  return deref_fp == field_fp;
+}
+
+static inline bool type_has_pointer_star(const char* ty, uint32_t len) {
+  for (uint32_t k = 0u; k < len; ++k) {
+    if (ty[k] == '*') return true;
+  }
+  return false;
+}
+
+// Parse outermost fixed-size array dimension from `elem_type[N]` or `elem_type[N][M]`.
+// Writes the inner element type (with outermost `[N]` removed) into `elem_buf`.
+static bool parse_array_type(
+    const char* ty,
+    uint32_t len,
+    char* elem_buf,
+    uint32_t elem_cap,
+    uint32_t* out_elem_len,
+    uint32_t* out_count) {
+  uint32_t lb = len;
+  for (uint32_t k = 0u; k < len; ++k) {
+    if (ty[k] == '[') { lb = k; break; }
+  }
+  if (lb >= len) {
+    // Also support `array<T, N>` / `std::array<T, N>` (valid under is_valid_type_slice).
+    uint32_t a = 0u, b = len;
+    while (a < b && is_space(ty[a])) ++a;
+    while (b > a && is_space(ty[b - 1u])) --b;
+    uint32_t lt = b;
+    for (uint32_t k = a; k < b; ++k) {
+      if (ty[k] == '<') { lt = k; break; }
+    }
+    if (lt >= b || b <= lt + 2u || ty[b - 1u] != '>') return false;
+    uint32_t pe = lt;
+    while (pe > a && is_space(ty[pe - 1u])) --pe;
+    if (!(str_eq(ty + a, pe - a, "array") || str_eq(ty + a, pe - a, "std::array"))) return false;
+    // Find top-level `,` inside `<T, N>`.
+    uint32_t comma = b;
+    uint32_t ad = 0u;
+    for (uint32_t k = lt + 1u; k + 1u < b; ++k) {
+      if (ty[k] == '<') ++ad;
+      else if (ty[k] == '>' && ad > 0u) --ad;
+      else if (ad == 0u && ty[k] == ',') { comma = k; break; }
+    }
+    if (comma >= b - 1u) return false;
+    uint32_t ea = lt + 1u, eb = comma;
+    while (ea < eb && is_space(ty[ea])) ++ea;
+    while (eb > ea && is_space(ty[eb - 1u])) --eb;
+    uint32_t na = comma + 1u, nb = b - 1u;
+    while (na < nb && is_space(ty[na])) ++na;
+    while (nb > na && is_space(ty[nb - 1u])) --nb;
+    uint32_t count = 0u;
+    if (ea >= eb || !parse_u32_num(ty + na, nb - na, &count) || count == 0u) return false;
+    const uint32_t el = eb - ea;
+    if (el >= elem_cap) return false;
+    for (uint32_t k = 0u; k < el; ++k) elem_buf[k] = ty[ea + k];
+    elem_buf[el] = '\0';
+    *out_elem_len = el;
+    *out_count = count;
+    return true;
+  }
+  uint32_t rb = lb + 1u;
+  while (rb < len && ty[rb] != ']') ++rb;
+  if (rb >= len || rb <= lb + 1u) return false;
+  uint32_t na = lb + 1u, nb = rb;
+  while (na < nb && is_space(ty[na])) ++na;
+  while (nb > na && is_space(ty[nb - 1u])) --nb;
+  uint32_t count = 0u;
+  if (!parse_u32_num(ty + na, nb - na, &count) || count == 0u) return false;
+
+  uint32_t prefix_end = lb;
+  while (prefix_end > 0u && is_space(ty[prefix_end - 1u])) --prefix_end;
+  const uint32_t suffix_start = rb + 1u;
+  const uint32_t suffix_len = (suffix_start < len) ? (len - suffix_start) : 0u;
+  const uint32_t total = prefix_end + suffix_len;
+  if (total == 0u || total >= elem_cap) return false;
+  for (uint32_t k = 0u; k < prefix_end; ++k) elem_buf[k] = ty[k];
+  for (uint32_t k = 0u; k < suffix_len; ++k) elem_buf[prefix_end + k] = ty[suffix_start + k];
+  elem_buf[total] = '\0';
+  *out_elem_len = total;
+  *out_count = count;
+  return true;
+}
+
+static bool resolve_struct_field_path(
+    const UserDecompileContext& ctx,
+    const char* struct_name,
+    uint32_t struct_len,
+    uint32_t offset,
+    uint32_t deref_w,
+    bool deref_fp,
+    uint32_t depth,
+    OutBuf& path_out);
+
+// Resolve `rel_offset` inside a known member type `ty` of total byte size `total_size`.
+// Appends `.sub` or `[idx]` suffixes onto `path_out`.
+static bool resolve_in_member_type(
+    const UserDecompileContext& ctx,
+    const char* ty,
+    uint32_t ty_len,
+    uint32_t total_size,
+    uint32_t rel_offset,
+    uint32_t deref_w,
+    bool deref_fp,
+    uint32_t depth,
+    OutBuf& path_out) {
+  if (depth >= 8u) return false;
+
+  // 1. Fixed-size array member: `elem_type[N]` (including multi-dimensional & array-of-struct).
+  char elem_buf[HEX_USER_CTX_TYPE_CAP];
+  uint32_t elem_len = 0u;
+  uint32_t elem_count = 0u;
+  if (parse_array_type(ty, ty_len, elem_buf, sizeof(elem_buf), &elem_len, &elem_count)) {
+    uint32_t elem_size = 0u;
+    if (total_size > 0u && (total_size % elem_count) == 0u) {
+      elem_size = total_size / elem_count;
+    } else {
+      bool e_fp = false, e_ptr = false;
+      elem_size = parse_scalar_type_width(elem_buf, elem_len, &e_fp, &e_ptr);
+    }
+    if (elem_size == 0u) return false;
+    const uint32_t idx = rel_offset / elem_size;
+    const uint32_t rem = rel_offset % elem_size;
+    if (idx >= elem_count) return false;
+
+    const uint32_t saved_len = path_out.len;
+    const bool saved_ov = path_out.overflow;
+    path_out.put_ch('[');
+    path_out.put_u32(idx);
+    path_out.put_ch(']');
+    if (!path_out.overflow &&
+        resolve_in_member_type(
+            ctx, elem_buf, elem_len, elem_size, rem, deref_w, deref_fp, depth + 1u, path_out)) {
+      return true;
+    }
+    path_out.len = saved_len;
+    path_out.overflow = saved_ov;
+    return false;
+  }
+
+  // 2. Embedded (non-pointer) struct member in ctx (or implicit fixed-size array of that struct).
+  if (!type_has_pointer_star(ty, ty_len)) {
+    const char* sub_st = nullptr;
+    uint32_t sub_len = 0u;
+    if (extract_struct_name_from_type(ty, ty_len, &sub_st, &sub_len) &&
+        ctx_has_struct_name(ctx, sub_st, sub_len)) {
+      const uint32_t saved_len = path_out.len;
+      const bool saved_ov = path_out.overflow;
+      path_out.put_ch('.');
+      if (!path_out.overflow &&
+          resolve_struct_field_path(
+              ctx, sub_st, sub_len, rel_offset, deref_w, deref_fp, depth + 1u, path_out)) {
+        return true;
+      }
+      path_out.len = saved_len;
+      path_out.overflow = saved_ov;
+      // Check implicit array of embedded structs (`field_type = "Point"`, `size_bytes = 16`).
+      uint32_t max_end = 0u;
+      for (uint32_t si = 0u; si < ctx.struct_field_count; ++si) {
+        const StructFieldEntry& sf = ctx.struct_fields[si];
+        if (sf.struct_len != sub_len) continue;
+        bool eq = true;
+        for (uint32_t k = 0u; k < sub_len; ++k) {
+          if (sf.struct_name[k] != sub_st[k]) { eq = false; break; }
+        }
+        if (!eq) continue;
+        const uint32_t end = sf.offset + (sf.size_bytes > 0u ? sf.size_bytes : 1u);
+        if (end > max_end) max_end = end;
+      }
+      uint32_t elem_sz = 0u;
+      if (max_end > 0u && total_size > max_end) {
+        const uint32_t aligned = (max_end + 7u) & ~7u;
+        if ((total_size % max_end) == 0u) elem_sz = max_end;
+        else if (aligned > 0u && (total_size % aligned) == 0u) elem_sz = aligned;
+      }
+      if (elem_sz > 0u && rel_offset < total_size) {
+        const uint32_t idx = rel_offset / elem_sz;
+        const uint32_t rem = rel_offset % elem_sz;
+        path_out.put_ch('[');
+        path_out.put_u32(idx);
+        path_out.put_bytes("].", 2u);
+        if (!path_out.overflow &&
+            resolve_struct_field_path(
+                ctx, sub_st, sub_len, rem, deref_w, deref_fp, depth + 1u, path_out)) {
+          return true;
+        }
+        path_out.len = saved_len;
+        path_out.overflow = saved_ov;
+      }
+      return false;
+    }
+  }
+
+  // 3. Leaf scalar/pointer element (or implicit fixed-size scalar array when `total_size > f_w`).
+  bool f_fp = false, f_ptr = false;
+  uint32_t f_w = parse_scalar_type_width(ty, ty_len, &f_fp, &f_ptr);
+  if (f_w > 0u && total_size > f_w && (total_size % f_w) == 0u &&
+      rel_offset < total_size && (rel_offset % f_w) == 0u &&
+      is_compatible_scalar_access(deref_w, deref_fp, f_w, f_fp)) {
+    const uint32_t idx = rel_offset / f_w;
+    path_out.put_ch('[');
+    path_out.put_u32(idx);
+    path_out.put_ch(']');
+    return !path_out.overflow;
+  }
+  if (rel_offset != 0u) return false;
+  if (f_w == 0u) f_w = total_size;
+  return is_compatible_scalar_access(deref_w, deref_fp, f_w, f_fp);
+}
+
+// Resolve `offset` within `struct_name`, descending recursively into embedded structs and
+// fixed-size arrays when needed. Appends the resolved field path (e.g. `b.c`, `arr[2].x`).
+static bool resolve_struct_field_path(
+    const UserDecompileContext& ctx,
+    const char* struct_name,
+    uint32_t struct_len,
+    uint32_t offset,
+    uint32_t deref_w,
+    bool deref_fp,
+    uint32_t depth,
+    OutBuf& path_out) {
+  if (depth >= 8u || !struct_name || struct_len == 0u) return false;
+
+  // Pass 1: exact offset match.
+  for (uint32_t i = 0u; i < ctx.struct_field_count; ++i) {
+    const StructFieldEntry& f = ctx.struct_fields[i];
+    if (f.struct_len != struct_len || f.offset != offset) continue;
+    bool eq = true;
+    for (uint32_t k = 0u; k < struct_len; ++k) {
+      if (f.struct_name[k] != struct_name[k]) { eq = false; break; }
+    }
+    if (!eq) continue;
+
+    // If the field at `offset` is a fixed-size array, descend into `[0]` for scalar/sub-struct access.
+    char elem_buf[HEX_USER_CTX_TYPE_CAP];
+    uint32_t elem_len = 0u, elem_count = 0u;
+    if (parse_array_type(f.field_type, f.type_len, elem_buf, sizeof(elem_buf), &elem_len, &elem_count)) {
+      const uint32_t saved_len = path_out.len;
+      const bool saved_ov = path_out.overflow;
+      path_out.put_bytes(f.field_name, f.field_len);
+      if (!path_out.overflow &&
+          resolve_in_member_type(
+              ctx, f.field_type, f.type_len, f.size_bytes, 0u, deref_w, deref_fp, depth + 1u, path_out)) {
+        return true;
+      }
+      path_out.len = saved_len;
+      path_out.overflow = saved_ov;
+      continue;
+    }
+
+    // If the field at `offset` is an embedded struct in ctx, descend to its offset-0 member.
+    if (!type_has_pointer_star(f.field_type, f.type_len)) {
+      const char* sub_st = nullptr;
+      uint32_t sub_len = 0u;
+      if (extract_struct_name_from_type(f.field_type, f.type_len, &sub_st, &sub_len) &&
+          ctx_has_struct_name(ctx, sub_st, sub_len)) {
+        const uint32_t saved_len = path_out.len;
+        const bool saved_ov = path_out.overflow;
+        path_out.put_bytes(f.field_name, f.field_len);
+        path_out.put_ch('.');
+        if (!path_out.overflow &&
+            resolve_struct_field_path(
+                ctx, sub_st, sub_len, 0u, deref_w, deref_fp, depth + 1u, path_out)) {
+          return true;
+        }
+        path_out.len = saved_len;
+        path_out.overflow = saved_ov;
+        // Do not emit an embedded struct directly as a scalar dereference.
+        if (deref_w > 0u) continue;
+      }
+    }
+
+    // Leaf scalar/pointer field (or implicit fixed-size scalar array at element [0]).
+    bool f_fp = false, f_ptr = false;
+    uint32_t f_w = parse_scalar_type_width(f.field_type, f.type_len, &f_fp, &f_ptr);
+    if (f_w > 0u && f.size_bytes > f_w && (f.size_bytes % f_w) == 0u &&
+        is_compatible_scalar_access(deref_w, deref_fp, f_w, f_fp)) {
+      path_out.put_bytes(f.field_name, f.field_len);
+      path_out.put_bytes("[0]", 3u);
+      return !path_out.overflow;
+    }
+    if (f_w == 0u) f_w = f.size_bytes;
+    if (is_compatible_scalar_access(deref_w, deref_fp, f_w, f_fp)) {
+      path_out.put_bytes(f.field_name, f.field_len);
+      return !path_out.overflow;
+    }
+  }
+
+  // Pass 2: containing member (`f.offset < offset < f.offset + f.size_bytes`).
+  for (uint32_t i = 0u; i < ctx.struct_field_count; ++i) {
+    const StructFieldEntry& f = ctx.struct_fields[i];
+    if (f.struct_len != struct_len) continue;
+    if (f.size_bytes == 0u || offset <= f.offset || offset >= f.offset + f.size_bytes) continue;
+    bool eq = true;
+    for (uint32_t k = 0u; k < struct_len; ++k) {
+      if (f.struct_name[k] != struct_name[k]) { eq = false; break; }
+    }
+    if (!eq) continue;
+
+    const uint32_t rel = offset - f.offset;
+    const uint32_t saved_len = path_out.len;
+    const bool saved_ov = path_out.overflow;
+    path_out.put_bytes(f.field_name, f.field_len);
+    if (!path_out.overflow &&
+        resolve_in_member_type(
+            ctx, f.field_type, f.type_len, f.size_bytes, rel, deref_w, deref_fp, depth + 1u, path_out)) {
+      return true;
+    }
+    path_out.len = saved_len;
+    path_out.overflow = saved_ov;
+  }
+
+  return false;
+}
+
+// Compute the highest field end byte (`max(f.offset + f.size_bytes)`) for `struct_name`.
+static uint32_t struct_max_field_end(
+    const UserDecompileContext& ctx, const char* struct_name, uint32_t struct_len) {
+  uint32_t max_end = 0u;
+  for (uint32_t i = 0u; i < ctx.struct_field_count; ++i) {
+    const StructFieldEntry& f = ctx.struct_fields[i];
+    if (f.struct_len != struct_len) continue;
+    bool eq = true;
+    for (uint32_t k = 0u; k < struct_len; ++k) {
+      if (f.struct_name[k] != struct_name[k]) { eq = false; break; }
+    }
+    if (!eq) continue;
+    const uint32_t sz = (f.size_bytes > 0u) ? f.size_bytes : 1u;
+    const uint32_t end = f.offset + sz;
+    if (end > max_end) max_end = end;
+  }
+  return max_end;
+}
+
+// Resolve a dynamic indexed access into an embedded array member of `struct_name`
+// (e.g. `*(int *)(p + i * 4 + 16)` -> `p->arr[i]` or `*(int *)(p + i * 16 + 20)` -> `p->items[i].x`).
+static bool resolve_dynamic_embedded_array(
+    const UserDecompileContext& ctx,
+    const char* struct_name,
+    uint32_t struct_len,
+    uint32_t const_offset,
+    uint32_t stride,
+    const char* idx_ptr,
+    uint32_t idx_len,
+    uint32_t deref_w,
+    bool deref_fp,
+    OutBuf& path_out) {
+  if (stride == 0u || !idx_ptr || idx_len == 0u) return false;
+  for (uint32_t i = 0u; i < ctx.struct_field_count; ++i) {
+    const StructFieldEntry& f = ctx.struct_fields[i];
+    if (f.struct_len != struct_len) continue;
+    if (const_offset < f.offset) continue;
+    if (f.size_bytes > 0u && const_offset >= f.offset + f.size_bytes) continue;
+    bool eq = true;
+    for (uint32_t k = 0u; k < struct_len; ++k) {
+      if (f.struct_name[k] != struct_name[k]) { eq = false; break; }
+    }
+    if (!eq) continue;
+
+    char elem_buf[HEX_USER_CTX_TYPE_CAP];
+    uint32_t elem_len = 0u, elem_count = 0u;
+    uint32_t elem_size = 0u;
+    if (parse_array_type(f.field_type, f.type_len, elem_buf, sizeof(elem_buf), &elem_len, &elem_count)) {
+      if (f.size_bytes > 0u && (f.size_bytes % elem_count) == 0u) {
+        elem_size = f.size_bytes / elem_count;
+      } else {
+        bool e_fp = false, e_ptr = false;
+        elem_size = parse_scalar_type_width(elem_buf, elem_len, &e_fp, &e_ptr);
+      }
+    } else if (f.size_bytes > stride && (f.size_bytes % stride) == 0u) {
+      // Implicit fixed-size array where field_type is the element type and size_bytes is total array size.
+      bool e_fp = false, e_ptr = false;
+      const uint32_t sw = parse_scalar_type_width(f.field_type, f.type_len, &e_fp, &e_ptr);
+      if (sw == stride) {
+        elem_size = sw;
+        elem_len = f.type_len;
+        for (uint32_t k = 0u; k < elem_len; ++k) elem_buf[k] = f.field_type[k];
+        elem_buf[elem_len] = '\0';
+      } else if (!type_has_pointer_star(f.field_type, f.type_len)) {
+        const char* sub_st = nullptr;
+        uint32_t sub_len = 0u;
+        if (extract_struct_name_from_type(f.field_type, f.type_len, &sub_st, &sub_len) &&
+            ctx_has_struct_name(ctx, sub_st, sub_len)) {
+          const uint32_t max_end = struct_max_field_end(ctx, sub_st, sub_len);
+          const uint32_t aligned = (max_end + 7u) & ~7u;
+          if (max_end > 0u && stride >= max_end && stride <= aligned) {
+            elem_size = stride;
+            elem_len = f.type_len;
+            for (uint32_t k = 0u; k < elem_len; ++k) elem_buf[k] = f.field_type[k];
+            elem_buf[elem_len] = '\0';
+          }
+        }
+      }
+    }
+    if (elem_size != stride) continue;
+    const uint32_t rem = const_offset - f.offset;
+    if (rem >= elem_size) continue;
+
+    const uint32_t saved_len = path_out.len;
+    const bool saved_ov = path_out.overflow;
+    path_out.put_bytes(f.field_name, f.field_len);
+    path_out.put_ch('[');
+    path_out.put_bytes(idx_ptr, idx_len);
+    path_out.put_ch(']');
+    if (!path_out.overflow &&
+        resolve_in_member_type(
+            ctx, elem_buf, elem_len, elem_size, rem, deref_w, deref_fp, 1u, path_out)) {
+      return true;
+    }
+    path_out.len = saved_len;
+    path_out.overflow = saved_ov;
+  }
+  return false;
+}
+
+// Strip balanced outer parentheses and surrounding whitespace ONLY (never leading C casts).
+// Safe to call before splitting on top-level `+` so `(T)p + off` never loses its cast `(T)`.
+static void strip_outer_parens(const char* s, uint32_t* io_a, uint32_t* io_b) {
+  uint32_t a = *io_a;
+  uint32_t b = *io_b;
+  for (uint32_t iter = 0u; iter < 8u; ++iter) {
+    while (a < b && is_space(s[a])) ++a;
+    while (b > a && is_space(s[b - 1u])) --b;
+    if (a >= b || s[a] != '(') break;
+    uint32_t d = 1u;
+    uint32_t close = a + 1u;
+    while (close < b && d > 0u) {
+      if (s[close] == '(') ++d;
+      else if (s[close] == ')') --d;
+      ++close;
+    }
+    if (d != 0u || close != b) break;
+    ++a;
+    --b;
+  }
+  while (a < b && is_space(s[a])) ++a;
+  while (b > a && is_space(s[b - 1u])) --b;
+  *io_a = a;
+  *io_b = b;
+}
+
+// Strip balanced outer parentheses and up to 8 leading C cast prefixes like `(uintptr_t)`, `(uint8_t *)`.
+// When `require_byte_stride` is true (because `+ offset` arithmetic applies to this span),
+// returns false if any cast prefix is NOT a 1-byte-stride cast (e.g. rejects `(uint32_t *)p + 4`).
+static bool strip_casts_and_parens(
+    const char* s, uint32_t* io_a, uint32_t* io_b, bool require_byte_stride = false) {
+  uint32_t a = *io_a;
+  uint32_t b = *io_b;
+  for (uint32_t iter = 0u; iter < 8u; ++iter) {
+    while (a < b && is_space(s[a])) ++a;
+    while (b > a && is_space(s[b - 1u])) --b;
+    if (a >= b || s[a] != '(') break;
+    uint32_t d = 1u;
+    uint32_t close = a + 1u;
+    while (close < b && d > 0u) {
+      if (s[close] == '(') ++d;
+      else if (s[close] == ')') --d;
+      ++close;
+    }
+    if (d != 0u) return false;
+    if (close == b) {
+      // Whole span is wrapped in balanced parens: strip them.
+      ++a;
+      --b;
+      continue;
+    }
+    // Leading `(type)` cast prefix before the expression.
+    const char* cast_ptr = s + a + 1u;
+    const uint32_t cast_len = (close - 1u) - (a + 1u);
+    if (require_byte_stride) {
+      if (!is_byte_stride_cast_token(cast_ptr, cast_len)) return false;
+      a = close;
+      continue;
+    }
+    if (looks_like_cast_token(cast_ptr, cast_len)) {
+      a = close;
+      continue;
+    }
+    break;
+  }
+  while (a < b && is_space(s[a])) ++a;
+  while (b > a && is_space(s[b - 1u])) --b;
+  *io_a = a;
+  *io_b = b;
+  return true;
+}
+
+static bool parse_u32_lit_with_suffix(const char* s, uint32_t a, uint32_t b, uint32_t* out) {
+  while (a < b && is_space(s[a])) ++a;
+  while (b > a && is_space(s[b - 1u])) --b;
+  while (b > a && (s[b - 1u] == 'U' || s[b - 1u] == 'u' ||
+                   s[b - 1u] == 'L' || s[b - 1u] == 'l')) {
+    --b;
+  }
+  return parse_u32_num(s + a, b - a, out);
+}
+
+// Parse a scaled index term like `i * 16`, `16 * i`, `(int64_t)i * 16`, or `i << 4`.
+static bool parse_scaled_index_term(
+    const char* s, uint32_t a, uint32_t b,
+    uint32_t* out_idx_a, uint32_t* out_idx_b, uint32_t* out_stride) {
+  strip_casts_and_parens(s, &a, &b);
+  if (a >= b) return false;
+  uint32_t d = 0u;
+  uint32_t op_pos = b;
+  bool is_shift = false;
+  for (uint32_t k = a; k < b; ++k) {
+    if (s[k] == '(') ++d;
+    else if (s[k] == ')' && d > 0u) --d;
+    else if (d == 0u) {
+      if (s[k] == '*') { op_pos = k; is_shift = false; break; }
+      if (s[k] == '<' && k + 1u < b && s[k + 1u] == '<') { op_pos = k; is_shift = true; break; }
+    }
+  }
+  if (op_pos >= b) return false;
+
+  uint32_t la = a, lb = op_pos;
+  uint32_t ra = is_shift ? (op_pos + 2u) : (op_pos + 1u);
+  uint32_t rb = b;
+  strip_casts_and_parens(s, &la, &lb);
+  strip_casts_and_parens(s, &ra, &rb);
+
+  auto is_clean_ident = [&](uint32_t ia, uint32_t ib) -> bool {
+    if (ia >= ib || !is_alpha(s[ia])) return false;
+    for (uint32_t k = ia; k < ib; ++k) {
+      if (!is_ident_char(s[k])) return false;
+    }
+    return true;
+  };
+
+  if (is_shift) {
+    uint32_t sh = 0u;
+    if (!is_clean_ident(la, lb) || !parse_u32_lit_with_suffix(s, ra, rb, &sh) || sh > 20u) {
+      return false;
+    }
+    *out_idx_a = la;
+    *out_idx_b = lb;
+    *out_stride = 1u << sh;
+    return true;
+  }
+
+  uint32_t stride = 0u;
+  if (is_clean_ident(la, lb) && parse_u32_lit_with_suffix(s, ra, rb, &stride) && stride > 0u) {
+    *out_idx_a = la;
+    *out_idx_b = lb;
+    *out_stride = stride;
+    return true;
+  }
+  if (is_clean_ident(ra, rb) && parse_u32_lit_with_suffix(s, la, lb, &stride) && stride > 0u) {
+    *out_idx_a = ra;
+    *out_idx_b = rb;
+    *out_stride = stride;
+    return true;
+  }
+  return false;
+}
+
+// Look up the bound struct name for variable `vname` (checking explicit ctx, rename, local_structs, cxx `this`).
+static const char* resolve_var_struct_name(
+    const UserDecompileContext& ctx,
+    const LocalStructBindings* local_structs,
+    const char* vname,
+    uint32_t vlen,
+    const char* renamed,
+    uint32_t* out_slen) {
+  auto find_in_ctx = [&](const char* vn, uint32_t vl) -> const char* {
+    if (!vn || vl == 0u) return nullptr;
+    for (uint32_t j = 0u; j < ctx.var_struct_count; ++j) {
+      if (ctx.var_structs[j].var_len == vl) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < vl; ++k) {
+          if (ctx.var_structs[j].var_name[k] != vn[k]) { eq = false; break; }
+        }
+        if (eq) {
+          *out_slen = ctx.var_structs[j].struct_len;
+          return ctx.var_structs[j].struct_name;
+        }
+      }
+    }
+    return nullptr;
+  };
+  if (const char* st = find_in_ctx(vname, vlen)) return st;
+  if (renamed) {
+    if (const char* st = find_in_ctx(renamed, cstr_len(renamed))) return st;
+  }
+  if (local_structs) {
+    if (const char* st = local_structs->lookup(vname, vlen, out_slen)) return st;
+    if (renamed) {
+      if (const char* st = local_structs->lookup(renamed, cstr_len(renamed), out_slen)) return st;
+    }
+  }
+  if (ctx.has_cxx_this_class() &&
+      (str_eq(vname, vlen, "a1") || str_eq(vname, vlen, "x0") ||
+       str_eq(vname, vlen, "rdi") || str_eq(vname, vlen, "rcx") ||
+       str_eq(vname, vlen, "this"))) {
+    *out_slen = ctx.cxx_this_class_len;
+    return ctx.cxx_this_class;
+  }
+  return nullptr;
+}
+
 // Try to parse a struct field dereference starting at `line[pos] == '*'`:
 //   *(type *)((uintptr_t)(var) + offset)
 //   *(const type *)((const uint8_t *)(var) + offset)
 //   *(type *)(uintptr_t)(var + offset)
-//   *(type *)(var + offset)
-//   *(type *)(var)
+//   *(type *)(var + off1 + off2)
+//   *(type *)((uintptr_t)var + idx * stride + offset)
+//   *(type *)(uintptr_t)var
 static uint32_t try_rewrite_struct_deref(
     const UserDecompileContext& ctx,
     const LocalStructBindings* local_structs,
@@ -380,6 +1133,7 @@ static uint32_t try_rewrite_struct_deref(
   uint32_t p = pos + 1u;
   while (p < len && is_space(line[p])) ++p;
   if (p >= len || line[p] != '(') return 0u;
+  const uint32_t cast_open = p;
   uint32_t depth = 1u;
   uint32_t q = p + 1u;
   bool has_star = false;
@@ -390,14 +1144,19 @@ static uint32_t try_rewrite_struct_deref(
     ++q;
   }
   if (depth != 0u || !has_star) return 0u;
+  const uint32_t cast_close = q - 1u;
 
-  // Allow chained intermediate cast(s) such as `*(uint64*)(uintptr_t)(rdi + 16)` or `*(uint32_t*)(uintptr_t)x0`.
+  bool deref_fp = false, deref_ptr = false;
+  const uint32_t deref_w = parse_deref_cast_width(
+      line + cast_open + 1u, cast_close - (cast_open + 1u), &deref_fp, &deref_ptr);
+
+  // Allow up to 8 chained intermediate cast(s) such as `*(uint32_t*)(uintptr_t)(uint64_t)(p + 16)`.
   uint32_t expr_open = 0u;
   uint32_t expr_close = 0u;
   bool bare_zero_ident = false;
   uint32_t bare_a = 0u;
   uint32_t bare_b = 0u;
-  for (uint32_t step = 0u; step < 3u; ++step) {
+  for (uint32_t step = 0u; step < 8u; ++step) {
     while (q < len && is_space(line[q])) ++q;
     if (q >= len) return 0u;
     if (line[q] != '(') {
@@ -409,8 +1168,12 @@ static uint32_t try_rewrite_struct_deref(
         bool bad_follow = false;
         if (after < len) {
           const char fc = line[after];
-          if (fc == '(' || fc == '[' || fc == '.' || fc == '+' || fc == '-' ||
-              fc == '*' || fc == '/' || fc == '%' || fc == '&' || fc == '|' || fc == '^') {
+          const char fc2 = (after + 1u < len) ? line[after + 1u] : '\0';
+          // Only reject postfix operators that bind tighter than unary `*` / cast in C.
+          if (fc == '(' || fc == '[' || fc == '.' ||
+              (fc == '-' && fc2 == '>') ||
+              (fc == '+' && fc2 == '+') ||
+              (fc == '-' && fc2 == '-')) {
             bad_follow = true;
           }
         }
@@ -434,7 +1197,6 @@ static uint32_t try_rewrite_struct_deref(
     }
     if (depth != 0u) return 0u;
     expr_close = q - 1u;
-    // If the captured group is a cast like `(uintptr_t)` and followed by `(` or a bare identifier, keep advancing.
     uint32_t next_q = q;
     while (next_q < len && is_space(line[next_q])) ++next_q;
     if (next_q < len && (line[next_q] == '(' || is_alpha(line[next_q])) &&
@@ -446,89 +1208,99 @@ static uint32_t try_rewrite_struct_deref(
 
   uint32_t a = bare_zero_ident ? bare_a : (expr_open + 1u);
   uint32_t b = bare_zero_ident ? bare_b : expr_close;
-  while (a < b && is_space(line[a])) ++a;
-  while (b > a && is_space(line[b - 1u])) --b;
 
-  while (a < b && line[a] == '(' && line[b - 1u] == ')') {
-    uint32_t d = 0u;
-    bool wraps = true;
-    for (uint32_t k = a; k < b; ++k) {
-      if (line[k] == '(') ++d;
-      else if (line[k] == ')') {
-        --d;
-        if (d == 0u && k + 1u < b) {
-          wraps = false;
-          break;
+  // Decompose additive terms: base_var + optional scaled index + summed constant offsets.
+  // Also handles nested `((uintptr_t)p + c1) + c2` while preserving PR #9857 stride safety:
+  // never strip a leading cast `(T)` before splitting on top-level `+`, because in C `(T)p + off`
+  // binds as `((T)p) + off` and non-1-byte-stride pointer casts must be rejected.
+  uint32_t offset = 0u;
+  bool has_scaled = false;
+  bool has_addition = false;
+  uint32_t idx_a = 0u, idx_b = 0u, stride = 0u;
+  uint32_t base_a = a, base_b = b;
+
+  for (uint32_t peel = 0u; peel < 8u; ++peel) {
+    strip_outer_parens(line, &base_a, &base_b);
+    // Split `base_a..base_b` on top-level `+` into up to 8 terms.
+    uint32_t term_s[8];
+    uint32_t term_e[8];
+    uint32_t tcnt = 0u;
+    {
+      uint32_t d = 0u;
+      uint32_t ts = base_a;
+      for (uint32_t k = base_a; k < base_b; ++k) {
+        if (line[k] == '(') ++d;
+        else if (line[k] == ')' && d > 0u) --d;
+        else if (d == 0u && line[k] == '+') {
+          if (tcnt >= 7u) return 0u;
+          term_s[tcnt] = ts;
+          term_e[tcnt] = k;
+          ++tcnt;
+          ts = k + 1u;
         }
       }
+      term_s[tcnt] = ts;
+      term_e[tcnt] = base_b;
+      ++tcnt;
     }
-    if (!wraps) break;
-    ++a;
-    --b;
-    while (a < b && is_space(line[a])) ++a;
-    while (b > a && is_space(line[b - 1u])) --b;
-  }
-
-  uint32_t plus_pos = b;
-  {
-    uint32_t d = 0u;
-    for (uint32_t k = a; k < b; ++k) {
-      if (line[k] == '(') ++d;
-      else if (line[k] == ')') {
-        if (d > 0u) --d;
-      } else if (d == 0u && line[k] == '+') {
-        plus_pos = k;
-        break;
+    if (tcnt <= 1u) {
+      // No top-level `+`: peel a single leading cast wrapping the entire sub-expression
+      // (e.g. `(uintptr_t)(p + 8)` or `(const uint8_t *)p`), enforcing byte-stride if `+` was seen.
+      if (base_a < base_b && line[base_a] == '(') {
+        uint32_t d = 1u;
+        uint32_t close = base_a + 1u;
+        while (close < base_b && d > 0u) {
+          if (line[close] == '(') ++d;
+          else if (line[close] == ')') --d;
+          ++close;
+        }
+        if (d != 0u) return 0u;
+        if (close < base_b) {
+          const char* cast_ptr = line + base_a + 1u;
+          const uint32_t cast_len = (close - 1u) - (base_a + 1u);
+          if (has_addition) {
+            if (!is_byte_stride_cast_token(cast_ptr, cast_len)) return 0u;
+            base_a = close;
+            continue;
+          }
+          if (looks_like_cast_token(cast_ptr, cast_len)) {
+            base_a = close;
+            continue;
+          }
+        }
       }
+      break;
     }
-  }
+    has_addition = true;
 
-  uint32_t offset = 0u;
-  uint32_t base_end = b;
-  if (plus_pos < b) {
-    base_end = plus_pos;
-    uint32_t oa = plus_pos + 1u;
-    uint32_t ob = b;
-    while (oa < ob && is_space(line[oa])) ++oa;
-    while (ob > oa && is_space(line[ob - 1u])) --ob;
-    while (ob > oa && (line[ob - 1u] == 'U' || line[ob - 1u] == 'u' ||
-                       line[ob - 1u] == 'L' || line[ob - 1u] == 'l')) {
-      --ob;
-    }
-    if (!parse_u32_num(line + oa, ob - oa, &offset)) return 0u;
-  }
-
-  uint32_t va = a;
-  uint32_t vb = base_end;
-  while (va < vb && is_space(line[va])) ++va;
-  while (vb > va && is_space(line[vb - 1u])) --vb;
-
-  for (uint32_t iter = 0u; iter < 3u && va < vb && line[va] == '('; ++iter) {
-    uint32_t d = 1u;
-    uint32_t close = va + 1u;
-    while (close < vb && d > 0u) {
-      if (line[close] == '(') ++d;
-      else if (line[close] == ')') --d;
-      ++close;
-    }
-    if (d != 0u) return 0u;
-    if (close < vb) {
-      const char* cast_ptr = line + va + 1u;
-      const uint32_t cast_len = (close - 1u) - (va + 1u);
-      if (plus_pos < b) {
-        if (!is_byte_stride_cast_token(cast_ptr, cast_len)) return 0u;
-      } else {
-        if (!looks_like_cast_token(cast_ptr, cast_len)) return 0u;
+    uint32_t rem_idx = 8u;
+    for (uint32_t ti = 0u; ti < tcnt; ++ti) {
+      uint32_t ta = term_s[ti], tb = term_e[ti];
+      uint32_t cval = 0u;
+      if (parse_u32_lit_with_suffix(line, ta, tb, &cval)) {
+        if (cval > 0xFFFFFFFFu - offset) return 0u;
+        offset += cval;
+        continue;
       }
-      va = close;
-      while (va < vb && is_space(line[va])) ++va;
-    } else {
-      ++va;
-      --vb;
-      while (va < vb && is_space(line[va])) ++va;
-      while (vb > va && is_space(line[vb - 1u])) --vb;
+      uint32_t sia = 0u, sib = 0u, sst = 0u;
+      if (!has_scaled && parse_scaled_index_term(line, ta, tb, &sia, &sib, &sst)) {
+        has_scaled = true;
+        idx_a = sia;
+        idx_b = sib;
+        stride = sst;
+        continue;
+      }
+      if (rem_idx < 8u) return 0u;  // More than one non-constant, non-scaled base term.
+      rem_idx = ti;
     }
+    if (rem_idx >= 8u) return 0u;
+    base_a = term_s[rem_idx];
+    base_b = term_e[rem_idx];
   }
+
+  uint32_t va = base_a;
+  uint32_t vb = base_b;
+  if (!strip_casts_and_parens(line, &va, &vb, has_addition)) return 0u;
 
   if (va >= vb || !is_alpha(line[va])) return 0u;
   for (uint32_t k = va; k < vb; ++k) {
@@ -536,24 +1308,43 @@ static uint32_t try_rewrite_struct_deref(
   }
   const uint32_t vlen = vb - va;
 
-  const StructFieldEntry* field = ctx.lookup_struct_field(line + va, vlen, offset);
   const char* renamed = resolve_var_rename_with_cxx(ctx, line + va, vlen, cxx_rename_a1, cxx_rename_x0);
-  if (!field && renamed) {
-    field = ctx.lookup_struct_field(renamed, cstr_len(renamed), offset);
+  uint32_t slen = 0u;
+  const char* st = resolve_var_struct_name(ctx, local_structs, line + va, vlen, renamed, &slen);
+  if (!st || slen == 0u) return 0u;
+
+  char path_buf[256];
+  OutBuf path_out{path_buf, static_cast<uint32_t>(sizeof(path_buf)), 0u, false};
+
+  if (has_scaled) {
+    // Try embedded array member `p->arr[idx]` / `p->items[idx].field` first.
+    if (resolve_dynamic_embedded_array(
+            ctx, st, slen, offset, stride, line + idx_a, idx_b - idx_a, deref_w, deref_fp, path_out)) {
+      if (renamed) out.put_cstr(renamed);
+      else out.put_bytes(line + va, vlen);
+      out.put_bytes("->", 2u);
+      out.put_bytes(path_buf, path_out.len);
+      return q - pos;
+    }
+    // Otherwise try array-of-struct indexing `arr[idx].field` when stride matches struct size.
+    const uint32_t max_end = struct_max_field_end(ctx, st, slen);
+    const uint32_t aligned_end = (max_end + 7u) & ~7u;
+    if (max_end > 0u && offset < stride && stride >= max_end && stride <= aligned_end &&
+        resolve_struct_field_path(ctx, st, slen, offset, deref_w, deref_fp, 0u, path_out)) {
+      if (renamed) out.put_cstr(renamed);
+      else out.put_bytes(line + va, vlen);
+      out.put_ch('[');
+      out.put_bytes(line + idx_a, idx_b - idx_a);
+      out.put_bytes("].", 2u);
+      out.put_bytes(path_buf, path_out.len);
+      return q - pos;
+    }
+    return 0u;
   }
-  if (!field && local_structs) {
-    uint32_t slen = 0u;
-    const char* st = local_structs->lookup(line + va, vlen, &slen);
-    if (!st && renamed) st = local_structs->lookup(renamed, cstr_len(renamed), &slen);
-    if (st) field = ctx.lookup_struct_field_by_struct(st, slen, offset);
+
+  if (!resolve_struct_field_path(ctx, st, slen, offset, deref_w, deref_fp, 0u, path_out)) {
+    return 0u;
   }
-  if (!field && ctx.has_cxx_this_class() &&
-      (str_eq(line + va, vlen, "a1") || str_eq(line + va, vlen, "x0") ||
-       str_eq(line + va, vlen, "rdi") || str_eq(line + va, vlen, "rcx") ||
-       str_eq(line + va, vlen, "this"))) {
-    field = ctx.lookup_struct_field_by_struct(ctx.cxx_this_class, ctx.cxx_this_class_len, offset);
-  }
-  if (!field) return 0u;
 
   if (renamed) {
     out.put_cstr(renamed);
@@ -561,7 +1352,7 @@ static uint32_t try_rewrite_struct_deref(
     out.put_bytes(line + va, vlen);
   }
   out.put_bytes("->", 2u);
-  out.put_bytes(field->field_name, field->field_len);
+  out.put_bytes(path_buf, path_out.len);
   return q - pos;
 }
 
@@ -1080,8 +1871,7 @@ static void record_local_struct_binding(
   }
   if (init_str && init_len > 0u) {
     uint32_t ia = 0u, ib = init_len;
-    while (ia < ib && is_space(init_str[ia])) ++ia;
-    while (ib > ia && is_space(init_str[ib - 1u])) --ib;
+    strip_casts_and_parens(init_str, &ia, &ib);
     if (ia < ib && is_alpha(init_str[ia])) {
       bool all_ident = true;
       for (uint32_t k = ia; k < ib; ++k) {
@@ -1422,6 +2212,74 @@ static bool emit_linemap_comments_cursor(
   return emitted_any;
 }
 
+static void try_propagate_assign_struct_binding(
+    const UserDecompileContext& ctx,
+    LocalStructBindings* local_structs,
+    const char* line,
+    uint32_t len,
+    bool cxx_rename_a1,
+    bool cxx_rename_x0,
+    bool in_block_comment) {
+  if (in_block_comment || !local_structs || ctx.struct_field_count == 0u) return;
+  uint32_t i = 0u;
+  while (i < len && is_space(line[i])) ++i;
+  if (i >= len || !is_alpha(line[i])) return;
+  uint32_t lhs_end = i;
+  while (lhs_end < len && is_ident_char(line[lhs_end])) ++lhs_end;
+  if (is_control_keyword(line + i, lhs_end - i)) return;
+  uint32_t eq = lhs_end;
+  while (eq < len && is_space(line[eq])) ++eq;
+  if (eq >= len || line[eq] != '=' || (eq + 1u < len && line[eq + 1u] == '=')) return;
+  uint32_t semi = eq + 1u;
+  while (semi < len && line[semi] != ';') ++semi;
+  if (semi >= len) return;
+
+  uint32_t ra = eq + 1u, rb = semi;
+  strip_outer_parens(line, &ra, &rb);
+  // Allow optional `+ const_off` for embedded struct pointer derivation (`v3 = (uint8_t *)v1 + 8;`).
+  // Check top-level `+` before stripping leading casts so `(uint32_t *)v1 + 8` is rejected.
+  uint32_t add_off = 0u;
+  uint32_t plus_pos = rb;
+  {
+    uint32_t d = 0u;
+    for (uint32_t k = ra; k < rb; ++k) {
+      if (line[k] == '(') ++d;
+      else if (line[k] == ')' && d > 0u) --d;
+      else if (d == 0u && line[k] == '+') { plus_pos = k; break; }
+    }
+  }
+  if (plus_pos < rb) {
+    if (!parse_u32_lit_with_suffix(line, plus_pos + 1u, rb, &add_off)) return;
+    rb = plus_pos;
+    if (!strip_casts_and_parens(line, &ra, &rb, true)) return;
+  } else {
+    if (!strip_casts_and_parens(line, &ra, &rb, false)) return;
+  }
+  if (ra >= rb || !is_alpha(line[ra])) return;
+  for (uint32_t k = ra; k < rb; ++k) {
+    if (!is_ident_char(line[k])) return;
+  }
+  const char* src_ren = resolve_var_rename_with_cxx(ctx, line + ra, rb - ra, cxx_rename_a1, cxx_rename_x0);
+  uint32_t slen = 0u;
+  const char* st = resolve_var_struct_name(ctx, local_structs, line + ra, rb - ra, src_ren, &slen);
+  if (!st || slen == 0u) return;
+
+  if (add_off > 0u) {
+    // Only propagate `+ add_off` when `add_off` lands on an embedded (non-pointer) struct member.
+    const StructFieldEntry* f = ctx.lookup_struct_field_by_struct(st, slen, add_off);
+    if (!f || type_has_pointer_star(f->field_type, f->type_len)) return;
+    const char* sub_st = nullptr;
+    uint32_t sub_len = 0u;
+    if (!extract_struct_name_from_type(f->field_type, f->type_len, &sub_st, &sub_len) ||
+        !ctx_has_struct_name(ctx, sub_st, sub_len)) {
+      return;
+    }
+    st = sub_st;
+    slen = sub_len;
+  }
+  local_structs->bind(line + i, lhs_end - i, st, slen);
+}
+
 }  // namespace
 
 char* user_context_shared_out_buf() {
@@ -1485,6 +2343,8 @@ HexStatus apply_user_context_to_text(
     if (!is_sig_line) {
       if (!try_transform_local_decl_type(
               ctx, &local_structs, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, out)) {
+        try_propagate_assign_struct_binding(
+            ctx, &local_structs, line, llen, cxx_rename_a1, cxx_rename_x0, in_block_comment);
         transform_code_line_depth(
             ctx, &local_structs, line, llen, cxx_rename_a1, cxx_rename_x0, &in_block_comment, 0u, out);
       }

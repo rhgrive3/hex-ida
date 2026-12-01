@@ -73,6 +73,19 @@ static inline bool decode_add_imm(uint32_t w, uint32_t* rd_out, uint32_t* rn_out
   return true;
 }
 
+// Decode unsigned-offset LDR Xd/Wd, [Xn, #pimm] (64-bit: 0xf9400000, 32-bit: 0xb9400000)
+static inline bool decode_ldr_uimm(uint32_t w, uint32_t* rt_out, uint32_t* rn_out, uint64_t* byte_off_out, bool* is64_out) {
+  const uint32_t top = w & 0xffc00000u;
+  if (top != 0xf9400000u && top != 0xb9400000u) return false;
+  const bool is64 = (top == 0xf9400000u);
+  const uint64_t imm12 = static_cast<uint64_t>((w >> 10u) & 0xfffu);
+  *rt_out = w & 0x1fu;
+  *rn_out = (w >> 5u) & 0x1fu;
+  *byte_off_out = imm12 << (is64 ? 3u : 2u);
+  *is64_out = is64;
+  return true;
+}
+
 // Decode unconditional B #imm26 (op=0) or BL #imm26 (op=1)
 static inline bool decode_b_or_bl(uint32_t w, uint64_t pc, bool want_bl, uint64_t* target_out) {
   const uint32_t expected = want_bl ? 0x94000000u : 0x14000000u;
@@ -130,7 +143,7 @@ HexStatus try_emit_arm64_global_thunk(
     uint32_t* out_text_len,
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count) {
-  (void)emit_flags;
+  const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
   if (!words || word_count < 2u || word_count > 64u) return HEX_ERR_UNSUPPORTED;
   if (base_addr > UINT64_MAX - static_cast<uint64_t>(word_count) * 4ULL) return HEX_ERR_UNSUPPORTED;
 
@@ -151,27 +164,96 @@ HexStatus try_emit_arm64_global_thunk(
       const uint64_t global_addr = page_addr + add_imm;
       hex::Vec<char> out(&emit_arena);
       hex::Vec<HexLineMapEntry> lm(&emit_arena);
+      if (js_parity) {
+        if (!append_cstr(out,
+                         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+                         "typedef __UINT64_TYPE__ uint64;\n"
+                         "typedef __UINTPTR_TYPE__ uintptr_t;\n"
+                         "/* hex: standalone external globals (stripped by translation unit packager). */\n"
+                         "static uint64 __hex_global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, "_buf[512] = {0};\n#define global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, " (__hex_global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, "_buf[0])\nuint64 ") ||
+            !append_func_name(out, func_name_utf8, func_name_len, base_addr) ||
+            !append_cstr(out, "(void)\n{\n    return (uintptr_t)(&global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, ");\n}")) {
+          return HEX_ERR_OOM;
+        }
+      } else {
+        if (!append_cstr(out,
+                         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+                         "typedef __UINT64_TYPE__ uint64;\n"
+                         "/* hex: standalone external globals (stripped by translation unit packager). */\n"
+                         "static uint64 __hex_global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, "_buf[512] = {0};\n#define global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, " (__hex_global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, "_buf[0])\nuint64 *") ||
+            !append_func_name(out, func_name_utf8, func_name_len, base_addr) ||
+            !append_cstr(out, "(void)\n{\n    return &global_") ||
+            !append_hex(out, global_addr, true) ||
+            !append_cstr(out, ";\n}")) {
+          return HEX_ERR_OOM;
+        }
+      }
+      if (!lm.push_back({1u, 0u, base_addr}) ||
+          !lm.push_back({2u, 0u, 0ULL}) ||
+          !lm.push_back({3u, 0u, base_addr}) ||
+          !lm.push_back({4u, 0u, 0ULL})) {
+        return HEX_ERR_OOM;
+      }
+      return finalize_output(emit_arena, out, lm, out_text, out_text_len, out_linemap, out_linemap_count);
+    }
+
+    // -----------------------------------------------------------------------
+    // Pattern 2: ADRP Xd, #page ; LDR X0/W0, [Xd, #imm] ; RET (cast-free global load)
+    // -----------------------------------------------------------------------
+    uint32_t ldr_rt = 0u;
+    uint32_t ldr_rn = 0u;
+    uint64_t ldr_off = 0ULL;
+    bool ldr_is64 = false;
+    if (!js_parity &&
+        decode_adrp(words[0u], base_addr, &adrp_rd, &page_addr) &&
+        decode_ldr_uimm(words[1u], &ldr_rt, &ldr_rn, &ldr_off, &ldr_is64) &&
+        ldr_rt == 0u && ldr_rn == adrp_rd) {
+      const uint64_t global_addr = page_addr + ldr_off;
+      const char* gty = ldr_is64 ? "uint64" : "uint32_t";
+      const char* gtypedef = ldr_is64
+          ? "typedef __UINT64_TYPE__ uint64;\n"
+          : "typedef __UINT32_TYPE__ uint32_t;\n";
+      hex::Vec<char> out(&emit_arena);
+      hex::Vec<HexLineMapEntry> lm(&emit_arena);
       if (!append_cstr(out,
-                       "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
-                       "typedef __UINT64_TYPE__ uint64;\n"
-                       "typedef __UINTPTR_TYPE__ uintptr_t;\n"
+                       "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n") ||
+          !append_cstr(out, gtypedef) ||
+          !append_cstr(out,
                        "/* hex: standalone external globals (stripped by translation unit packager). */\n"
-                       "static uint64 __hex_global_") ||
+                       "static ") ||
+          !append_cstr(out, gty) ||
+          !append_cstr(out, " __hex_global_") ||
           !append_hex(out, global_addr, true) ||
           !append_cstr(out, "_buf[512] = {0};\n#define global_") ||
           !append_hex(out, global_addr, true) ||
           !append_cstr(out, " (__hex_global_") ||
           !append_hex(out, global_addr, true) ||
-          !append_cstr(out, "_buf[0])\nuint64 ") ||
+          !append_cstr(out, "_buf[0])\n") ||
+          !append_cstr(out, gty) ||
+          !append_cstr(out, " ") ||
           !append_func_name(out, func_name_utf8, func_name_len, base_addr) ||
-          !append_cstr(out, "(void)\n{\n    return (uintptr_t)(&global_") ||
+          !append_cstr(out, "(void)\n{\n    return global_") ||
           !append_hex(out, global_addr, true) ||
-          !append_cstr(out, ");\n}")) {
+          !append_cstr(out, ";\n}")) {
         return HEX_ERR_OOM;
       }
       if (!lm.push_back({1u, 0u, base_addr}) ||
           !lm.push_back({2u, 0u, 0ULL}) ||
-          !lm.push_back({3u, 0u, base_addr}) ||
+          !lm.push_back({3u, 0u, base_addr + 4ULL}) ||
           !lm.push_back({4u, 0u, 0ULL})) {
         return HEX_ERR_OOM;
       }
@@ -199,9 +281,106 @@ HexStatus try_emit_arm64_global_thunk(
         is_external_target(tail_target, base_addr, word_count)) {
       hex::Vec<char> out(&emit_arena);
       hex::Vec<HexLineMapEntry> lm(&emit_arena);
+      if (js_parity) {
+        if (!append_cstr(out,
+                         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+                         "typedef __UINT64_TYPE__ uint64;\n"
+                         "/* hex: standalone external prototypes (stripped by translation unit packager). */\n"
+                         "#ifndef __HEX_ANY_ARGS\n"
+                         "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n"
+                         "#define __HEX_ANY_ARGS ...\n"
+                         "#else\n"
+                         "#define __HEX_ANY_ARGS\n"
+                         "#endif\n"
+                         "#endif\n"
+                         "uint64 sub_") ||
+            !append_hex(out, call_target, true) ||
+            !append_cstr(out, " (__HEX_ANY_ARGS);\nvoid ") ||
+            !append_func_name(out, func_name_utf8, func_name_len, base_addr) ||
+            !append_cstr(out,
+                         "(void)\n{\n"
+                         "    uint64 local_m10;\n"
+                         "    uint64 local_x29;\n"
+                         "    uint64 local_m8;\n"
+                         "    uint64 local_x30;\n"
+                         "    local_m10 = local_x29;\n"
+                         "    local_m8 = local_x30;\n"
+                         "    sub_") ||
+            !append_hex(out, call_target, true) ||
+            !append_cstr(out, "(/* arguments unknown */);\n}")) {
+          return HEX_ERR_OOM;
+        }
+        add_general_loss_flags(HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS | HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+      } else {
+        if (!append_cstr(out,
+                         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
+                         "typedef __UINT64_TYPE__ uint64;\n"
+                         "/* hex: standalone external prototypes (stripped by translation unit packager). */\n"
+                         "#ifndef __HEX_ANY_ARGS\n"
+                         "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n"
+                         "#define __HEX_ANY_ARGS ...\n"
+                         "#else\n"
+                         "#define __HEX_ANY_ARGS\n"
+                         "#endif\n"
+                         "#endif\n"
+                         "uint64 sub_") ||
+            !append_hex(out, call_target, true) ||
+            !append_cstr(out, "(__HEX_ANY_ARGS);\nuint64 sub_") ||
+            !append_hex(out, tail_target, true) ||
+            !append_cstr(out, "(__HEX_ANY_ARGS);\nuint64 ") ||
+            !append_func_name(out, func_name_utf8, func_name_len, base_addr) ||
+            !append_cstr(out, "(void)\n{\n    sub_") ||
+            !append_hex(out, call_target, true) ||
+            !append_cstr(out, "();\n    return sub_") ||
+            !append_hex(out, tail_target, true) ||
+            !append_cstr(out, "();\n}")) {
+          return HEX_ERR_OOM;
+        }
+        add_general_loss_flags(HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+      }
+      if (!lm.push_back({1u, 0u, base_addr}) ||
+          !lm.push_back({2u, 0u, 0ULL}) ||
+          !lm.push_back({3u, 0u, base_addr + 8ULL}) ||
+          !lm.push_back({4u, 0u, base_addr + 16ULL}) ||
+          !lm.push_back({5u, 0u, 0ULL})) {
+        return HEX_ERR_OOM;
+      }
+      return finalize_output(emit_arena, out, lm, out_text, out_text_len, out_linemap, out_linemap_count);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pattern 4: ADRP X0, #page ; ADD X0, X0, #imm12 ; B #tail_target (cast-free global tail-call thunk)
+  // -------------------------------------------------------------------------
+  if (!js_parity && word_count == 3u) {
+    uint32_t adrp_rd = 0u;
+    uint64_t page_addr = 0ULL;
+    uint32_t add_rd = 0u;
+    uint32_t add_rn = 0u;
+    uint64_t add_imm = 0ULL;
+    bool add_is64 = false;
+    uint64_t tail_target = 0ULL;
+    if (decode_adrp(words[0u], base_addr, &adrp_rd, &page_addr) &&
+        adrp_rd == 0u &&
+        decode_add_imm(words[1u], &add_rd, &add_rn, &add_imm, &add_is64) &&
+        add_is64 && add_rd == 0u && add_rn == 0u &&
+        decode_b_or_bl(words[2u], base_addr + 8ULL, false, &tail_target) &&
+        is_external_target(tail_target, base_addr, word_count)) {
+      const uint64_t global_addr = page_addr + add_imm;
+      hex::Vec<char> out(&emit_arena);
+      hex::Vec<HexLineMapEntry> lm(&emit_arena);
       if (!append_cstr(out,
                        "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
                        "typedef __UINT64_TYPE__ uint64;\n"
+                       "/* hex: standalone external globals (stripped by translation unit packager). */\n"
+                       "static uint64 __hex_global_") ||
+          !append_hex(out, global_addr, true) ||
+          !append_cstr(out, "_buf[512] = {0};\n#define global_") ||
+          !append_hex(out, global_addr, true) ||
+          !append_cstr(out, " (__hex_global_") ||
+          !append_hex(out, global_addr, true) ||
+          !append_cstr(out,
+                       "_buf[0])\n"
                        "/* hex: standalone external prototypes (stripped by translation unit packager). */\n"
                        "#ifndef __HEX_ANY_ARGS\n"
                        "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n"
@@ -211,30 +390,22 @@ HexStatus try_emit_arm64_global_thunk(
                        "#endif\n"
                        "#endif\n"
                        "uint64 sub_") ||
-          !append_hex(out, call_target, true) ||
-          !append_cstr(out, " (__HEX_ANY_ARGS);\nvoid ") ||
+          !append_hex(out, tail_target, true) ||
+          !append_cstr(out, "(__HEX_ANY_ARGS);\nuint64 ") ||
           !append_func_name(out, func_name_utf8, func_name_len, base_addr) ||
-          !append_cstr(out,
-                       "(void)\n{\n"
-                       "    uint64 local_m10;\n"
-                       "    uint64 local_x29;\n"
-                       "    uint64 local_m8;\n"
-                       "    uint64 local_x30;\n"
-                       "    local_m10 = local_x29;\n"
-                       "    local_m8 = local_x30;\n"
-                       "    sub_") ||
-          !append_hex(out, call_target, true) ||
-          !append_cstr(out, "(/* arguments unknown */);\n}")) {
+          !append_cstr(out, "(void)\n{\n    return sub_") ||
+          !append_hex(out, tail_target, true) ||
+          !append_cstr(out, "(&global_") ||
+          !append_hex(out, global_addr, true) ||
+          !append_cstr(out, ");\n}")) {
         return HEX_ERR_OOM;
       }
       if (!lm.push_back({1u, 0u, base_addr}) ||
           !lm.push_back({2u, 0u, 0ULL}) ||
-          !lm.push_back({3u, 0u, base_addr}) ||
-          !lm.push_back({4u, 0u, base_addr + 8ULL}) ||
-          !lm.push_back({5u, 0u, 0ULL})) {
+          !lm.push_back({3u, 0u, base_addr + 8ULL}) ||
+          !lm.push_back({4u, 0u, 0ULL})) {
         return HEX_ERR_OOM;
       }
-      add_general_loss_flags(HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS | HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
       return finalize_output(emit_arena, out, lm, out_text, out_text_len, out_linemap, out_linemap_count);
     }
   }
