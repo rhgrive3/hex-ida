@@ -529,13 +529,17 @@ int32_t hex_region_promote_stack_webs(
             line,
             sizeof(line));
       } else {
+        const bool need_zero_init =
+            !(kind == StackSlotEmitKind::Scalar &&
+              (entry.flags & HEX_STACK_WEB_FLAG_INIT_STORE) != 0u);
         line_len = format_byref_scalar_decl(
             static_cast<int64_t>(entry.stack_offset),
             entry.width_bytes,
             false,
             line,
             sizeof(line),
-            entry.web_id);
+            entry.web_id,
+            need_zero_init);
       }
       if (line_len > 0u) {
         if (line_len + 2u > out_decls_cap || decl_pos > out_decls_cap - line_len - 2u) {

@@ -99,6 +99,7 @@ static const uint16_t HEX_STACK_WEB_FLAG_STRUCT_LOCAL = 1u << 9;
 // 0 = none, 1 = 1B, 2 = 2B, 3 = 4B, 4 = 8B, 5 = 16B.
 static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_SHIFT = 10u;
 static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_MASK = static_cast<uint16_t>(0x7u << 10u);
+static const uint16_t HEX_STACK_WEB_FLAG_INIT_STORE = 1u << 13;
 
 typedef struct HEX_ALIGN8 HexStackAccessIn {
   uint32_t inst_idx;      // +0x00: Linear/RPO instruction index

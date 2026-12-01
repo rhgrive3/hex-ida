@@ -484,7 +484,7 @@ inline uint32_t format_aligned_struct_local_decl(
 // (e.g. `uint32_t var_10 = 0;`, `int32_t var_14 = 0;`, `uint64_t var_18 = 0;`).
 inline uint32_t format_byref_scalar_decl(
     int64_t signed_off, uint16_t width_bytes, bool is_signed,
-    char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
+    char* out, uint32_t cap, uint32_t web_id = 0u, bool zero_init = true) noexcept {
   if (!out || cap == 0u || !is_scalar_slot_width(width_bytes)) {
     if (out && cap > 0u) out[0] = '\0';
     return 0u;
@@ -504,10 +504,11 @@ inline uint32_t format_byref_scalar_decl(
     out[0] = '\0';
     return 0u;
   }
-  static constexpr char kInit[] = " = 0;";
+  const char* suffix = zero_init ? " = 0;" : ";";
+  const uint32_t slen = zero_init ? 5u : 1u;
   uint32_t tlen = 0u;
   while (ctype[tlen] != '\0') ++tlen;
-  const uint32_t total = tlen + nlen + 5u;
+  const uint32_t total = tlen + nlen + slen;
   if (total + 1u > cap) {
     out[0] = '\0';
     return 0u;
@@ -515,7 +516,7 @@ inline uint32_t format_byref_scalar_decl(
   uint32_t pos = 0u;
   for (uint32_t i = 0u; i < tlen; ++i) out[pos++] = ctype[i];
   for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
-  for (uint32_t i = 0u; i < 5u; ++i) out[pos++] = kInit[i];
+  for (uint32_t i = 0u; i < slen; ++i) out[pos++] = suffix[i];
   out[pos] = '\0';
   return pos;
 }
