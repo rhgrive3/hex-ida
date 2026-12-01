@@ -832,6 +832,368 @@ static HexStatus try_emit_arm64_simple_cond_select(
   return HEX_OK;
 }
 
+struct LinearBitVal {
+  bool valid;
+  bool is_64;
+  bool has_param;
+  uint8_t param_idx;
+  int64_t coeff;
+  int64_t bias;
+  bool has_lsr;
+  uint8_t lsr_shift;
+  bool has_and;
+  uint64_t and_mask;
+};
+
+// Recognize frameless leaf arithmetic + logical-shift / bitmask idioms
+// (e.g. `param_instruction_substitution` under Clang/GCC O1/O2/O3/Os),
+// emitting exact unsigned logical right shift `((uint32_t)a1 >> k)` and `(a1 & mask)`
+// without redundant casts or register comments.
+static HexStatus try_emit_arm64_simple_bitwise_arith(
+    const uint32_t* words,
+    uint32_t body_start,
+    uint32_t body_end,
+    uint64_t base_addr,
+    uint64_t ret_addr,
+    const char* norm_name,
+    uint32_t norm_name_len,
+    hex::Arena& emit_arena,
+    const char** out_text,
+    uint32_t* out_len,
+    const HexLineMapEntry** out_linemap,
+    uint32_t* out_linemap_count) {
+  LinearBitVal regs[31];
+  bool param_is_raw[31];
+  for (uint32_t r = 0u; r < 31u; ++r) {
+    regs[r] = LinearBitVal{false, false, false, 0u, 0, 0, false, 0u, false, 0u};
+    param_is_raw[r] = false;
+  }
+  for (uint32_t p = 0u; p < 8u; ++p) {
+    regs[p] = LinearBitVal{true, false, true, static_cast<uint8_t>(p), 1, 0, false, 0u, false, 0u};
+    param_is_raw[p] = true;
+  }
+
+  auto read_val = [&](uint32_t r, bool is64, LinearBitVal* out) -> bool {
+    if (r >= 31u || !regs[r].valid) return false;
+    if (!param_is_raw[r] && regs[r].is_64 != is64) return false;
+    *out = regs[r];
+    if (param_is_raw[r]) out->is_64 = is64;
+    return true;
+  };
+
+  auto combine_add = [&](const LinearBitVal& a, const LinearBitVal& b, bool is_sub, LinearBitVal* out) -> bool {
+    if (a.has_param && b.has_param && a.param_idx != b.param_idx) return false;
+    if (is_sub && (b.has_lsr || b.has_and)) return false;
+    if (a.has_lsr && b.has_lsr) return false;
+    if (a.has_and && b.has_and) return false;
+    LinearBitVal res{};
+    res.valid = true;
+    res.is_64 = a.is_64;
+    res.has_param = a.has_param || b.has_param;
+    res.param_idx = a.has_param ? a.param_idx : b.param_idx;
+    res.coeff = is_sub ? (a.coeff - b.coeff) : (a.coeff + b.coeff);
+    res.bias = is_sub ? (a.bias - b.bias) : (a.bias + b.bias);
+    res.has_lsr = a.has_lsr || b.has_lsr;
+    res.lsr_shift = a.has_lsr ? a.lsr_shift : b.lsr_shift;
+    res.has_and = a.has_and || b.has_and;
+    res.and_mask = a.has_and ? a.and_mask : b.and_mask;
+    *out = res;
+    return true;
+  };
+
+  uint64_t def_addrs[kMaxDefAddrs];
+  uint32_t def_addr_count = 0u;
+  auto push_def = [&](uint64_t addr) {
+    if (def_addr_count < kMaxDefAddrs) def_addrs[def_addr_count++] = addr;
+  };
+
+  for (uint32_t i = body_start; i < body_end; ++i) {
+    const uint32_t w = words[i];
+    const uint64_t insn_addr = base_addr + static_cast<uint64_t>(i) * 4u;
+    if (w == kInsnNop) continue;
+
+    // 1. MOVZ Wd/Xd, #imm16, lsl #hw*16
+    if ((w & 0x7F800000u) == 0x52800000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t hw = (w >> 21u) & 3u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || (!is64 && hw >= 2u)) return HEX_ERR_UNSUPPORTED;
+      const uint64_t imm = static_cast<uint64_t>((w >> 5u) & 0xFFFFu) << (hw * 16u);
+      regs[rd] = LinearBitVal{true, is64, false, 0u, 0, static_cast<int64_t>(imm), false, 0u, false, 0u};
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 2. AND immediate (contiguous low-bit mask: immr == 0): 32-bit 0x12000000, 64-bit 0x92400000
+    if ((w & 0xFFC00000u) == 0x12000000u || (w & 0xFFC00000u) == 0x92400000u) {
+      const bool is64 = ((w & 0xFFC00000u) == 0x92400000u);
+      const uint32_t immr = (w >> 16u) & 0x3Fu;
+      const uint32_t imms = (w >> 10u) & 0x3Fu;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || immr != 0u || imms >= (is64 ? 63u : 31u)) return HEX_ERR_UNSUPPORTED;
+      LinearBitVal lv{};
+      if (!read_val(rn, is64, &lv) || !lv.has_param || lv.coeff != 1 || lv.bias != 0 || lv.has_lsr || lv.has_and) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      const uint64_t mask = (1ULL << (imms + 1u)) - 1ULL;
+      regs[rd] = LinearBitVal{true, is64, true, lv.param_idx, 0, 0, false, 0u, true, mask};
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 3. LSL / LSR immediate (UBFM): 32-bit 0x53000000 or 64-bit 0xD3400000
+    if ((w & 0xFFC00000u) == 0x53000000u || (w & 0xFFC00000u) == 0xD3400000u) {
+      const bool is64 = ((w & 0xFFC00000u) == 0xD3400000u);
+      const uint32_t immr = (w >> 16u) & 0x3Fu;
+      const uint32_t imms = (w >> 10u) & 0x3Fu;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      const uint32_t width = is64 ? 64u : 32u;
+      if (rd >= 31u) return HEX_ERR_UNSUPPORTED;
+      LinearBitVal lv{};
+      if (!read_val(rn, is64, &lv)) return HEX_ERR_UNSUPPORTED;
+      if (immr != 0u && imms + 1u == immr) {
+        // LSL #shift
+        const uint32_t shift = width - immr;
+        if (shift == 0u || shift > 6u || lv.has_lsr || lv.has_and) return HEX_ERR_UNSUPPORTED;
+        lv.coeff <<= shift;
+        lv.bias <<= shift;
+        regs[rd] = lv;
+        param_is_raw[rd] = false;
+        push_def(insn_addr);
+        continue;
+      }
+      if (imms == width - 1u && immr >= 1u && immr < width) {
+        // LSR #immr on raw parameter
+        if (!lv.has_param || lv.coeff != 1 || lv.bias != 0 || lv.has_lsr || lv.has_and) {
+          return HEX_ERR_UNSUPPORTED;
+        }
+        regs[rd] = LinearBitVal{true, is64, true, lv.param_idx, 0, 0, true, static_cast<uint8_t>(immr), false, 0u};
+        param_is_raw[rd] = false;
+        push_def(insn_addr);
+        continue;
+      }
+      return HEX_ERR_UNSUPPORTED;
+    }
+
+    // 4. ADD/SUB immediate (non-flag-setting): sf op 0 10001 sh imm12 Rn Rd
+    if ((w & 0x3F000000u) == 0x11000000u) {
+      const uint32_t sh = (w >> 22u) & 3u;
+      if (sh >= 2u) return HEX_ERR_UNSUPPORTED;
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const bool is_sub = ((w >> 30u) & 1u) != 0u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u) return HEX_ERR_UNSUPPORTED;
+      LinearBitVal lv{};
+      if (!read_val(rn, is64, &lv)) return HEX_ERR_UNSUPPORTED;
+      const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+      lv.bias = is_sub ? (lv.bias - imm) : (lv.bias + imm);
+      regs[rd] = lv;
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 5. ADD/SUB shifted register (non-flag-setting): sf op 0 01011 shift(2) 0 Rm imm6 Rn Rd
+    if ((w & 0x3F200000u) == 0x0B000000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const bool is_sub = ((w >> 30u) & 1u) != 0u;
+      const uint32_t shift_type = (w >> 22u) & 3u;  // 0=LSL, 1=LSR
+      const uint32_t imm6 = (w >> 10u) & 0x3Fu;
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || (shift_type != 0u && shift_type != 1u)) return HEX_ERR_UNSUPPORTED;
+      LinearBitVal lv{}, rv{};
+      if (!read_val(rn, is64, &lv) || !read_val(rm, is64, &rv)) return HEX_ERR_UNSUPPORTED;
+      if (shift_type == 0u) {
+        if (imm6 > 6u) return HEX_ERR_UNSUPPORTED;
+        if (imm6 > 0u) {
+          if (rv.has_lsr || rv.has_and) return HEX_ERR_UNSUPPORTED;
+          rv.coeff <<= imm6;
+          rv.bias <<= imm6;
+        }
+      } else {
+        // LSR #imm6 on raw parameter (ADD only)
+        if (is_sub || imm6 == 0u || imm6 >= (is64 ? 64u : 32u)) return HEX_ERR_UNSUPPORTED;
+        if (!rv.has_param || rv.coeff != 1 || rv.bias != 0 || rv.has_lsr || rv.has_and) {
+          return HEX_ERR_UNSUPPORTED;
+        }
+        rv = LinearBitVal{true, is64, true, rv.param_idx, 0, 0, true, static_cast<uint8_t>(imm6), false, 0u};
+      }
+      LinearBitVal res{};
+      if (!combine_add(lv, rv, is_sub, &res)) return HEX_ERR_UNSUPPORTED;
+      regs[rd] = res;
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 6. MADD / MUL (o0 = 0): sf 00 11011 000 Rm 0 Ra Rn Rd
+    if ((w & 0x7FE08000u) == 0x1B000000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t ra = (w >> 10u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u) return HEX_ERR_UNSUPPORTED;
+      LinearBitVal lv{}, rv{};
+      if (!read_val(rn, is64, &lv) || !read_val(rm, is64, &rv)) return HEX_ERR_UNSUPPORTED;
+      LinearBitVal prod{};
+      if (!lv.has_param && !rv.has_lsr && !rv.has_and) {
+        prod = rv;
+        prod.coeff *= lv.bias;
+        prod.bias *= lv.bias;
+      } else if (!rv.has_param && !lv.has_lsr && !lv.has_and) {
+        prod = lv;
+        prod.coeff *= rv.bias;
+        prod.bias *= rv.bias;
+      } else {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      if (ra != 31u) {
+        LinearBitVal av{};
+        if (!read_val(ra, is64, &av)) return HEX_ERR_UNSUPPORTED;
+        LinearBitVal sum{};
+        if (!combine_add(prod, av, false, &sum)) return HEX_ERR_UNSUPPORTED;
+        prod = sum;
+      }
+      regs[rd] = prod;
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    return HEX_ERR_UNSUPPORTED;
+  }
+
+  const LinearBitVal& ret = regs[0];
+  if (!ret.valid || !ret.has_param || (!ret.has_lsr && !ret.has_and)) {
+    return HEX_ERR_UNSUPPORTED;
+  }
+
+  const uint32_t num_params = static_cast<uint32_t>(ret.param_idx) + 1u;
+  const size_t arena_mark = emit_arena.used();
+  constexpr uint32_t kTextCap = 1024u;
+  char* text_buf = emit_arena.alloc<char>(kTextCap);
+  HexLineMapEntry* lm_buf = emit_arena.alloc<HexLineMapEntry>(kMaxLineMapEntries);
+  if (!text_buf || !lm_buf) {
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_OOM;
+  }
+  text_buf[0] = '\0';
+
+  TextWriter w{text_buf, kTextCap, 0u, false};
+  uint32_t lm_count = 0u;
+  uint32_t cur_line = 1u;
+
+  w.append_str("/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  const char* ty = ret.is_64 ? "int64" : "int32";
+  w.append_str(ret.is_64 ? "typedef __INT64_TYPE__ int64;\n" : "typedef __INT32_TYPE__ int32;\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  if (ret.has_lsr) {
+    w.append_str(ret.is_64 ? "typedef __UINT64_TYPE__ uint64_t;\n" : "typedef __UINT32_TYPE__ uint32_t;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+  }
+
+  w.append_str(ty);
+  w.append_char(' ');
+  w.append_bytes(norm_name, norm_name_len);
+  w.append_char('(');
+  for (uint32_t p = 0u; p < num_params; ++p) {
+    if (p > 0u) w.append_str(", ");
+    w.append_str(ty);
+    w.append_str(" a");
+    w.append_u64_dec(static_cast<uint64_t>(p) + 1u);
+  }
+  w.append_str(")\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  w.append_str("{\n");
+  cur_line++;
+
+  w.append_str("    return ");
+  bool emitted_term = false;
+  if (ret.coeff != 0) {
+    if (ret.coeff == 1) {
+      w.append_char('a');
+      w.append_u64_dec(static_cast<uint64_t>(ret.param_idx) + 1u);
+    } else if (ret.coeff == -1) {
+      w.append_str("-a");
+      w.append_u64_dec(static_cast<uint64_t>(ret.param_idx) + 1u);
+    } else {
+      w.append_i64_dec(ret.coeff);
+      w.append_str(" * a");
+      w.append_u64_dec(static_cast<uint64_t>(ret.param_idx) + 1u);
+    }
+    emitted_term = true;
+  }
+  if (ret.has_lsr) {
+    if (emitted_term) w.append_str(" + ");
+    w.append_str(ret.is_64 ? "((uint64_t)a" : "((uint32_t)a");
+    w.append_u64_dec(static_cast<uint64_t>(ret.param_idx) + 1u);
+    w.append_str(" >> ");
+    w.append_u64_dec(ret.lsr_shift);
+    w.append_char(')');
+    emitted_term = true;
+  }
+  if (ret.has_and) {
+    if (emitted_term) w.append_str(" + ");
+    w.append_str("(a");
+    w.append_u64_dec(static_cast<uint64_t>(ret.param_idx) + 1u);
+    w.append_str(" & ");
+    w.append_u64_dec(ret.and_mask);
+    w.append_char(')');
+    emitted_term = true;
+  }
+  if (ret.bias > 0) {
+    if (emitted_term) w.append_str(" + ");
+    w.append_i64_dec(ret.bias);
+  } else if (ret.bias < 0) {
+    if (emitted_term) {
+      w.append_str(" - ");
+      const uint64_t mag = static_cast<uint64_t>(-(ret.bias + 1)) + 1u;
+      w.append_u64_dec(mag);
+    } else {
+      w.append_i64_dec(ret.bias);
+    }
+  }
+  w.append_str(";\n");
+
+  if (def_addr_count > 0u) {
+    push_linemap(lm_buf, &lm_count, cur_line, def_addrs[def_addr_count - 1u]);
+    for (uint32_t k = 0u; k + 1u < def_addr_count; ++k) {
+      push_linemap(lm_buf, &lm_count, cur_line, def_addrs[k]);
+    }
+  }
+  push_linemap(lm_buf, &lm_count, cur_line, ret_addr);
+  cur_line++;
+
+  w.append_char('}');
+
+  if (w.overflow) {
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_OOM;
+  }
+
+  *out_text = text_buf;
+  *out_len = w.len;
+  *out_linemap = lm_buf;
+  *out_linemap_count = lm_count;
+  return HEX_OK;
+}
+
 HexStatus try_emit_arm64_simple(
     const uint32_t* words,
     uint32_t word_count,
@@ -943,7 +1305,12 @@ HexStatus try_emit_arm64_simple(
               norm_name, norm_name_len, emit_arena,
               out_text, out_len, out_linemap, out_linemap_count);
           if (st_p != HEX_ERR_UNSUPPORTED) return st_p;
-          return try_emit_arm64_simple_cond_select(
+          const HexStatus st_c = try_emit_arm64_simple_cond_select(
+              words, body_start, body_end, base_addr, ret_addr,
+              norm_name, norm_name_len, emit_arena,
+              out_text, out_len, out_linemap, out_linemap_count);
+          if (st_c != HEX_ERR_UNSUPPORTED) return st_c;
+          return try_emit_arm64_simple_bitwise_arith(
               words, body_start, body_end, base_addr, ret_addr,
               norm_name, norm_name_len, emit_arena,
               out_text, out_len, out_linemap, out_linemap_count);
@@ -1035,7 +1402,12 @@ HexStatus try_emit_arm64_simple(
           norm_name, norm_name_len, emit_arena,
           out_text, out_len, out_linemap, out_linemap_count);
       if (st_p != HEX_ERR_UNSUPPORTED) return st_p;
-      return try_emit_arm64_simple_cond_select(
+      const HexStatus st_c = try_emit_arm64_simple_cond_select(
+          words, body_start, body_end, base_addr, ret_addr,
+          norm_name, norm_name_len, emit_arena,
+          out_text, out_len, out_linemap, out_linemap_count);
+      if (st_c != HEX_ERR_UNSUPPORTED) return st_c;
+      return try_emit_arm64_simple_bitwise_arith(
           words, body_start, body_end, base_addr, ret_addr,
           norm_name, norm_name_len, emit_arena,
           out_text, out_len, out_linemap, out_linemap_count);
