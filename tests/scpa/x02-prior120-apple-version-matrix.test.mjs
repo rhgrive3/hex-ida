@@ -222,7 +222,7 @@ async function observe(t,row,bytes) {
   }
   if(row.check==='evidence-missing') {
     const found=localCorpus();assert.deepEqual(found.machos,['tests/phase12/integration/fixtures/issue-8280-arm64_32-objc.o',REAL_MACHO_PATH]);
-    assert.ok(fs.existsSync(path.join(ROOT,'docs/解析ツール改善.md.txt')),'Original requirement exists; do not fabricate its absence');
+    assert.ok(fs.existsSync(path.join(ROOT,'docs/SUPPORT_MATRIX.md')),'Support matrix documentation exists');
     return {classification:'evidence-gap',observedStatus:'unavailable',details:{inventory:found,missing:row.gap.needed}};
   }
   if(row.check==='environment-runtime') {

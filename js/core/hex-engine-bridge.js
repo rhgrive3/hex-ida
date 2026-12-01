@@ -52,7 +52,6 @@ const textDecoder = new TextDecoder();
 
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
-import { knownCallSignature } from '../decompiler/call-prototypes.js';
 
 function noteFallback(domain, reason) {
   recordFallback(`${domain}:${reason}`);
@@ -3791,15 +3790,15 @@ function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fi
           argSpec = { intCount, fpCount, proven: true };
         } else {
           if (typeof rawSym === 'string' && rawSym) {
-            const sig = knownCallSignature(rawSym);
+            const abi = lookupCallAbiWasm(rawSym);
             if (
-              sig
-              && !sig.variadic
-              && Array.isArray(sig.paramTypes)
-              && sig.paramTypes.length === sig.arity
-              && sig.paramTypes.every((t) => t === 'int' || t === 'long' || t === 'size' || t === 'ptr')
+              abi
+              && !abi.isVariadic
+              && !abi.isObjcMsgSendStub
+              && abi.fixedFpArgs === 0
+              && (abi.fixedIntArgs > 0 || abi.isVoidReturn || abi.isInLibcSpecs || abi.isStdDeclared)
             ) {
-              argSpec = { intCount: sig.arity, fpCount: 0, proven: true, retVoid: sig.retType === 'void' };
+              argSpec = { intCount: abi.fixedIntArgs, fpCount: 0, proven: true, retVoid: abi.isVoidReturn };
             } else if (/^_?objc_msgSend\$([A-Za-z_][A-Za-z0-9_]*)$/.test(rawSym.trim())) {
               const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
               let sawX8Write = false;
