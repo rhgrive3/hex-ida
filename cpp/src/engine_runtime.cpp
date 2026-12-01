@@ -640,6 +640,89 @@ inline bool match_if_goto_line(
   return true;
 }
 
+// Match single-line `case <expr>: goto L;` or `default: goto L;`.
+inline bool match_case_goto_line(
+    const char* s, uint32_t t0, uint32_t t1,
+    uint32_t* colon_end, uint32_t* lb_off, uint32_t* lb_len) {
+  if (t1 < t0 + 14u || s[t1 - 1u] != ';') return false;
+  uint32_t p = t0;
+  if (t1 - t0 >= 7u && slice_eq(s, t0, 7u, "default")) {
+    p = t0 + 7u;
+    while (p < t1 && is_ws(s[p])) ++p;
+    if (p >= t1 || s[p] != ':') return false;
+  } else if (t1 - t0 >= 5u && slice_eq(s, t0, 4u, "case") && is_ws(s[t0 + 4u])) {
+    p = t0 + 5u;
+    while (p < t1 && s[p] != ':' && s[p] != ';' && s[p] != '{' && s[p] != '}') ++p;
+    if (p >= t1 || s[p] != ':') return false;
+  } else {
+    return false;
+  }
+  const uint32_t after_colon = p + 1u;
+  uint32_t g = after_colon;
+  while (g < t1 && is_ws(s[g])) ++g;
+  if (!match_goto_line(s, g, t1, lb_off, lb_len)) return false;
+  *colon_end = after_colon;
+  return true;
+}
+
+// Verify each candidate in ReturnLabelTable has an exact single inlineable `goto L;` hit.
+inline void verify_return_label_hits(
+    const char* src, uint32_t len, ReturnLabelTable& rlt) {
+  if (rlt.count == 0u) return;
+  uint32_t hits[ReturnLabelTable::kCap] = {};
+  int32_t brace_depth = 0;
+  bool in_blk_cmt = false;
+  uint32_t pos = 0u;
+  while (pos < len) {
+    const uint32_t ls = pos;
+    while (pos < len && src[pos] != '\n') ++pos;
+    const uint32_t le = pos;
+    if (pos < len && src[pos] == '\n') ++pos;
+    uint32_t t0 = ls;
+    while (t0 < le && is_ws(src[t0])) ++t0;
+    uint32_t t1 = le;
+    while (t1 > t0 && (is_ws(src[t1 - 1u]) || src[t1 - 1u] == '\r')) --t1;
+    if (!in_blk_cmt && brace_depth > 0 && t1 > t0) {
+      uint32_t dummy = 0u, lb_off = 0u, lb_len = 0u;
+      if (match_if_goto_line(src, t0, t1, &dummy, &lb_off, &lb_len) ||
+          match_case_goto_line(src, t0, t1, &dummy, &lb_off, &lb_len) ||
+          match_goto_line(src, t0, t1, &lb_off, &lb_len)) {
+        const int32_t idx = rlt.find(src, lb_off, lb_len);
+        if (idx >= 0) ++hits[idx];
+      }
+    }
+    bool in_str = false, in_chr = false;
+    for (uint32_t k = ls; k < le; ++k) {
+      const char ch = src[k];
+      if (in_blk_cmt) {
+        if (ch == '*' && k + 1u < le && src[k + 1u] == '/') { in_blk_cmt = false; ++k; }
+        continue;
+      }
+      if (in_str) {
+        if (ch == '\\' && k + 1u < le) { ++k; continue; }
+        if (ch == '"') in_str = false;
+        continue;
+      }
+      if (in_chr) {
+        if (ch == '\\' && k + 1u < le) { ++k; continue; }
+        if (ch == '\'') in_chr = false;
+        continue;
+      }
+      if (ch == '"') { in_str = true; continue; }
+      if (ch == '\'') { in_chr = true; continue; }
+      if (ch == '/' && k + 1u < le) {
+        if (src[k + 1u] == '/') break;
+        if (src[k + 1u] == '*') { in_blk_cmt = true; ++k; continue; }
+      }
+      if (ch == '{') ++brace_depth;
+      else if (ch == '}' && brace_depth > 0) --brace_depth;
+    }
+  }
+  for (uint32_t i = 0u; i < rlt.count; ++i) {
+    if (hits[i] != 1u) rlt.drop_dead_target[i] = false;
+  }
+}
+
 // Rewrite strictly C11-safe redundant casts within a single statement line [line_start, line_end).
 // Preserves strings, comments, (uintptr_t), pointer casts, and width/sign-changing casts.
 inline bool emit_cleaned_line(
@@ -830,6 +913,7 @@ static bool apply_c11_safe_post_pass(
 
   ReturnLabelTable ret_labels;
   collect_return_labels(src, src_len, label_refs, ret_labels);
+  verify_return_label_hits(src, src_len, ret_labels);
 
   VarTypeTable vt;
   vt.reset();
@@ -928,6 +1012,19 @@ static bool apply_c11_safe_post_pass(
       }
     }
 
+    // Ensure `typedef __UINT32_TYPE__ uint32_t;` exists when `typedef __UINT32_TYPE__ uint32;` is emitted
+    // (JS post-passes may narrow locals to `uint32_t` after typedef collection).
+    if (!in_blk_cmt && !has_uint32_t_typedef && brace_depth == 0 &&
+        t1 - t0 == 31u && slice_eq(src, t0, 31u, "typedef __UINT32_TYPE__ uint32;")) {
+      if (!emit_sl(src + line_start, line_end - line_start) ||
+          (has_nl && !emit_cs("\n")) ||
+          !emit_cs("typedef __UINT32_TYPE__ uint32_t;\n")) return false;
+      has_uint32_t_typedef = true;
+      any_changed = true;
+      prev_was_braceless_ctrl = false;
+      continue;
+    }
+
     // Preserve blank lines, comments, and preprocessor/typedef/static/extern header lines verbatim.
     const bool is_header_or_cmt =
         in_blk_cmt || (t0 == t1) || src[t0] == '#' ||
@@ -974,6 +1071,19 @@ static bool apply_c11_safe_post_pass(
         const int32_t ridx = ret_labels.find(src, lb_off, lb_len);
         if (ridx >= 0) {
           if (!emit_sl(src + line_start, cond_after - line_start) ||
+              !emit_cs(" ") ||
+              !emit_sl(src + ret_labels.ret_off[ridx], ret_labels.ret_len[ridx]) ||
+              (has_nl && !emit_cs("\n"))) return false;
+          any_changed = true;
+          prev_was_braceless_ctrl = false;
+          continue;
+        }
+      }
+      uint32_t colon_end = 0u;
+      if (match_case_goto_line(src, t0, t1, &colon_end, &lb_off, &lb_len)) {
+        const int32_t ridx = ret_labels.find(src, lb_off, lb_len);
+        if (ridx >= 0) {
+          if (!emit_sl(src + line_start, colon_end - line_start) ||
               !emit_cs(" ") ||
               !emit_sl(src + ret_labels.ret_off[ridx], ret_labels.ret_len[ridx]) ||
               (has_nl && !emit_cs("\n"))) return false;
