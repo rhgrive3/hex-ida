@@ -1946,11 +1946,13 @@ export function extractFunctionPrototypes(parsed) {
     let paramDies = paramsByParent.get(die.offset) || null;
     if (!paramDies || paramDies.length === 0) {
       const spec = resolveSpecificationChain(die, dies);
-      for (let i = 1; i < spec.chain.length; i += 1) {
-        const inherited = paramsByParent.get(spec.chain[i].offset);
-        if (inherited && inherited.length > 0) {
-          paramDies = inherited;
-          break;
+      if (spec.resolved) {
+        for (let i = 1; i < spec.chain.length; i += 1) {
+          const inherited = paramsByParent.get(spec.chain[i].offset);
+          if (inherited && inherited.length > 0) {
+            paramDies = inherited;
+            break;
+          }
         }
       }
     }

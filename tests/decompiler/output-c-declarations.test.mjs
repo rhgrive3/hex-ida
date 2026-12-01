@@ -1032,3 +1032,131 @@ test('munmap/mmap/mprotect register <sys/mman.h> without conflicting uint64 exte
   const checked = clangSyntax(out.text, ['-Werror=int-conversion']);
   assert.equal(checked.ok, true, errorTail(checked.stderr));
 });
+
+test('postprocessWasmGeneralC Track D: skips static helper definitions when applying DWARF prototype, supports K&R signature, and resolves fileno/fork/execl without conflicting externs', () => {
+  // 1) Inlined static helper before outer target function must NOT be overwritten by functionPrototype
+  const rawWithHelper = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'static int sub_22F8(uint64 a1, uint64 a2)',
+    '{',
+    '    return (int)(a1 + a2);',
+    '}',
+    'int large_jump_table(uint64 a1, uint64 a2)',
+    '{',
+    '    return sub_22F8(a1, a2);',
+    '}',
+  ].join('\n');
+  const outHelper = postprocessWasmGeneralC(rawWithHelper, {
+    baseAddr: 0x2274n,
+    rawName: 'large_jump_table',
+    functionPrototype: {
+      name: 'large_jump_table',
+      returnType: 'int',
+      params: [{ name: 'op', type: 'int' }, { name: 'x', type: 'int' }],
+    },
+  });
+  assert.match(outHelper.text, /^static int sub_22F8\(uint64 a1, uint64 a2\)$/m);
+  assert.match(outHelper.text, /^int large_jump_table\(int op, int x\)$/m);
+  const chkHelper = clangSyntaxOkHost(outHelper.text);
+  assert.equal(chkHelper.ok, true, errorTail(chkHelper.stderr));
+
+  // 2) K&R opening brace on signature line (c_emitter style) receives DWARF prototype
+  const rawKR = [
+    'typedef __INT32_TYPE__ int32;',
+    'typedef __UINT64_TYPE__ uint64;',
+    'int32 process_short(uint64 a1, uint64 a2) {',
+    '  return a2 + a1;',
+    '}',
+  ].join('\n');
+  const outKR = postprocessWasmGeneralC(rawKR, {
+    baseAddr: 0x7ECn,
+    rawName: 'process_short',
+    functionPrototype: {
+      name: 'process_short',
+      returnType: 'short',
+      params: [{ name: 'a', type: 'short' }, { name: 'b', type: 'short' }],
+    },
+  });
+  assert.match(outKR.text, /^short process_short\(short a, short b\) \{$/m);
+  assert.match(outKR.text, /return b \+ a;/);
+  const chkKR = clangSyntaxOkHost(outKR.text);
+  assert.equal(chkKR.ok, true, errorTail(chkKR.stderr));
+
+  // 3) fileno / fork / execl emit exact headers and arities with zero conflicting externs
+  const rawPosix = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_800 (__HEX_ANY_ARGS);',
+    'uint64 sub_810 (__HEX_ANY_ARGS);',
+    'uint64 sub_820 (__HEX_ANY_ARGS);',
+    'int posix_combo(uint64 a1, uint64 a2)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    uint64 x2 = 0;',
+    '    x0 = sub_800(/* arguments unknown */);',
+    '    x0 = sub_810(/* arguments unknown */);',
+    '    x0 = a1;',
+    '    x1 = a2;',
+    '    x0 = sub_820(/* arguments unknown */);',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+  const outPosix = postprocessWasmGeneralC(rawPosix, {
+    baseAddr: 0x1000n,
+    symbolFor: (addr) => {
+      if (addr === 0x800n) return 'fileno@plt';
+      if (addr === 0x810n) return 'fork@plt';
+      if (addr === 0x820n) return 'execl@plt';
+      return null;
+    },
+  });
+  assert.match(outPosix.text, /^#include <stdio\.h>$/m);
+  assert.match(outPosix.text, /^#include <unistd\.h>$/m);
+  assert.doesNotMatch(outPosix.text, /extern\s+uint64\s+(?:fileno|fork|execl)\b/);
+  assert.match(outPosix.text, /fileno\(\(FILE \*\)\(uintptr_t\)x0\)/);
+  assert.match(outPosix.text, /fork\(\)/);
+  assert.match(outPosix.text, /execl\(/);
+  const chkPosix = clangSyntaxOkHost(outPosix.text);
+  assert.equal(chkPosix.ok, true, errorTail(chkPosix.stderr));
+});
+
+test('postprocessWasmGeneralC Track D: resolves pthread_cond_wait / pthread_mutex_lock and dprintf varargs without conflicting externs', () => {
+  const raw = [
+    'typedef __UINT64_TYPE__ uint64;',
+    'uint64 sub_800 (__HEX_ANY_ARGS);',
+    'uint64 sub_810 (__HEX_ANY_ARGS);',
+    'uint64 sub_820 (__HEX_ANY_ARGS);',
+    'int thread_io(uint64 a1, uint64 a2, uint64 a3)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    uint64 x1 = a2;',
+    '    uint64 x2 = a3;',
+    '    x0 = sub_800(/* arguments unknown */);',
+    '    x0 = a1;',
+    '    x1 = a2;',
+    '    x0 = sub_810(/* arguments unknown */);',
+    '    x0 = 1;',
+    '    x1 = a3;',
+    '    x2 = 42;',
+    '    x0 = sub_820(/* arguments unknown */);',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+  const out = postprocessWasmGeneralC(raw, {
+    baseAddr: 0x1000n,
+    symbolFor: (addr) => {
+      if (addr === 0x800n) return 'pthread_mutex_lock@plt';
+      if (addr === 0x810n) return 'pthread_cond_wait@plt';
+      if (addr === 0x820n) return 'dprintf@plt';
+      return null;
+    },
+  });
+  assert.match(out.text, /^#include <pthread\.h>$/m);
+  assert.match(out.text, /^#include <stdio\.h>$/m);
+  assert.doesNotMatch(out.text, /extern\s+uint64\s+(?:pthread_mutex_lock|pthread_cond_wait|dprintf)\b/);
+  assert.match(out.text, /pthread_mutex_lock\(/);
+  assert.match(out.text, /pthread_cond_wait\(/);
+  assert.match(out.text, /dprintf\(/);
+  const chk = clangSyntaxOkHost(out.text);
+  assert.equal(chk.ok, true, errorTail(chk.stderr));
+});
