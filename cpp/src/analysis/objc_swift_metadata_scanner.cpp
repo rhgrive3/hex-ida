@@ -99,10 +99,12 @@ inline bool is_arm64_cond_or_indirect_branch(uint32_t w) {
 inline bool is_self_read_or_offset_insn(uint32_t w) {
   const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
   if (rn != 0u && rn != 19u) return false;
-  // LDR (unsigned imm): bit 22..23 != 0
-  if ((w & 0x3B000000u) == 0x39000000u && (((w >> 22) & 3u) != 0u)) return true;
-  // LDUR (unscaled imm): bit 22..23 != 0
-  if ((w & 0x3B200C00u) == 0x38000000u && (((w >> 22) & 3u) != 0u)) return true;
+  // LDR (unsigned imm): bit 22..23 != 0 (exclude 128-bit SIMD STR Qt: 0x3D800000)
+  if ((w & 0x3B000000u) == 0x39000000u && (((w >> 22) & 3u) != 0u) &&
+      (w & 0xFFC00000u) != 0x3D800000u) return true;
+  // LDUR (unscaled imm): bit 22..23 != 0 (exclude 128-bit SIMD STUR Qt: 0x3C800000)
+  if ((w & 0x3B200C00u) == 0x38000000u && (((w >> 22) & 3u) != 0u) &&
+      (w & 0xFFE00C00u) != 0x3C800000u) return true;
   // LDP (load pair): bit 22 == 1
   if ((w & 0x3A400000u) == 0x28400000u) return true;
   // ADD / SUB (immediate): 0x11000000 / 0x51000000 (32/64-bit)
@@ -114,10 +116,12 @@ inline bool is_self_read_or_offset_insn(uint32_t w) {
 inline bool is_alloc_store_insn(uint32_t w) {
   const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
   if (rn != 0u && rn != 20u) return false;
-  // STR (unsigned imm): bit 22..23 == 0
-  if ((w & 0x3B000000u) == 0x39000000u && (((w >> 22) & 3u) == 0u)) return true;
-  // STUR (unscaled imm): bit 22..23 == 0
-  if ((w & 0x3B200C00u) == 0x38000000u && (((w >> 22) & 3u) == 0u)) return true;
+  // STR (unsigned imm): bit 22..23 == 0, plus 128-bit SIMD STR Qt (0x3D800000)
+  if ((w & 0x3B000000u) == 0x39000000u &&
+      ((((w >> 22) & 3u) == 0u) || (w & 0xFFC00000u) == 0x3D800000u)) return true;
+  // STUR (unscaled imm): bit 22..23 == 0, plus 128-bit SIMD STUR Qt (0x3C800000)
+  if ((w & 0x3B200C00u) == 0x38000000u &&
+      ((((w >> 22) & 3u) == 0u) || (w & 0xFFE00C00u) == 0x3C800000u)) return true;
   // STP (store pair): bit 22 == 0
   if ((w & 0x3A400000u) == 0x28000000u) return true;
   // STLR / STLRB / STLRH (store-release): (w & 0x3FFFFC00) == 0x089FFC00

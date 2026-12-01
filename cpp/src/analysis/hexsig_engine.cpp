@@ -845,6 +845,9 @@ HexStatus hex_hexsig_normalize_arm64(
   if (code_ptr == nullptr || out_norm32 == nullptr || out_mask32 == nullptr || code_len < 4u) {
     return HEX_ERR_INVALID_ARG;
   }
+  if (out_hash64 != nullptr && (reinterpret_cast<uintptr_t>(out_hash64) & 7u) != 0u) {
+    return HEX_ERR_INVALID_ARG;
+  }
   const uint32_t nlen = normalize_arm64_slice_legacy(code_ptr, code_len, out_norm32, out_mask32, 32u);
   if (out_hash64 != nullptr) {
     *out_hash64 = fnv1a_64(out_norm32, nlen);
@@ -890,6 +893,9 @@ HexStatus hex_hexsig_normalize_x64(
     uint8_t* out_mask32,
     uint64_t* out_hash64) {
   if (code_ptr == nullptr || out_norm32 == nullptr || out_mask32 == nullptr || code_len < 1u) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  if (out_hash64 != nullptr && (reinterpret_cast<uintptr_t>(out_hash64) & 7u) != 0u) {
     return HEX_ERR_INVALID_ARG;
   }
   const uint32_t nlen = normalize_x64_slice(code_ptr, code_len, out_norm32, out_mask32, 32u);
@@ -1047,17 +1053,18 @@ HexStatus hex_hexsig_match_fn_ex(
     return HEX_ERR_INVALID_ARG;
   }
 
+  const uint32_t bounded_len = (func_size > 0u && func_size < code_len) ? func_size : code_len;
   uint32_t skipped = 0u;
   if (arch == HEX_SIG_ARCH_ARM64 && (flags & HEX_SIG_FLAG_STRIP_LANDING_PADS) != 0u) {
-    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, code_len, 2u);
+    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, bounded_len, 2u);
   }
   const uint8_t* eff_ptr = code_ptr + skipped;
-  const uint32_t eff_len = code_len - skipped;
+  const uint32_t eff_len = bounded_len - skipped;
   if (eff_len < 4u) {
     return HEX_OK;
   }
 
-  const uint32_t raw_func_size = (func_size > 0u) ? func_size : code_len;
+  const uint32_t raw_func_size = (func_size > 0u) ? func_size : bounded_len;
   const uint32_t effective_func_size = (raw_func_size > skipped) ? (raw_func_size - skipped) : 0u;
 
   uint8_t q_norm[32];
@@ -1097,7 +1104,7 @@ HexStatus hex_hexsig_match_fn_ex(
 
     if (e.arch != arch) return;
     if (e.prologue_len < best_plen) return;
-    if (eff_len < e.min_func_len || q_len < e.prologue_len) return;
+    if (eff_len < e.min_func_len || effective_func_size < e.min_func_len || q_len < e.prologue_len) return;
 
     if ((flags & HEX_SIG_FLAG_SHORT_STUB_GUARD) != 0u &&
         e.prologue_len < 32u &&
@@ -1542,7 +1549,8 @@ uint32_t hex_hexsig_score_struct_batch(
       }
     } else if (c.pass_mode == HEX_STRUCT_PASS_SYSCALL) {
       if (!has_rec) {
-        if (clamped_cand_n <= 4u && clamped_fn_n <= 4u) {
+        if (clamped_cand_n >= 1u && clamped_cand_n <= 4u &&
+            clamped_fn_n >= 1u && clamped_fn_n <= 4u) {
           const uint32_t diff = (clamped_fn_n > clamped_cand_n)
                                     ? (clamped_fn_n - clamped_cand_n)
                                     : (clamped_cand_n - clamped_fn_n);

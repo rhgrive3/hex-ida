@@ -6,18 +6,27 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
   const total = Number(region?.size ?? 0n);
   if (!Number.isSafeInteger(total) || total <= 0) return { entries, cancelled:false };
 
-  const functionStarts = Array.from(functionStartsForRegion(region) || [], (value) => {
-    try { return typeof value === 'bigint' ? value : BigInt(value); } catch { return null; }
-  }).filter((value) => value != null && value >= region.vmAddr && value < region.vmAddr + region.size)
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const vmAddr = region.vmAddr;
+  const vmEnd = vmAddr + region.size;
+  const fnOffsets = Array.from(functionStartsForRegion(region) || [], (value) => {
+    try {
+      const v = typeof value === 'bigint' ? value : BigInt(value);
+      return (v >= vmAddr && v < vmEnd) ? Number(v - vmAddr) : -1;
+    } catch {
+      return -1;
+    }
+  }).filter((off) => off >= 0).sort((a, b) => a - b);
+
   const edgeTargets = new Map();
   const targetSet = new Set();
   const fastBranch = typeof Words.isCondBranch === 'function' && typeof Words.isBranchImm === 'function';
   const reader = typeof readScanBlock === 'function' ? readScanBlock : readRange;
   const blockSize = typeof STREAM_SCAN_BLOCK === 'number' ? STREAM_SCAN_BLOCK : 1024 * 1024;
   const maybeYield = typeof createYielder === 'function' ? createYielder(16) : yieldToQueue;
+  const activeFuncs = fnOffsets.length > 0 ? new Uint8Array(fnOffsets.length + 1) : null;
   let nextFunctionStart = 0;
-  let currentFunctionStart = null;
+  let currentFuncStartOff = -1;
+  let currentFuncBucket = 0;
   let pos = 0;
 
   while (pos < total) {
@@ -29,26 +38,29 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
     const dv = new DataView(blk.buffer, blk.byteOffset, count * 4);
     for (let i = 0; i < count; i++) {
       const word = dv.getUint32(i * 4, true);
-      const pc = region.vmAddr + BigInt(pos + i * 4);
-      while (nextFunctionStart < functionStarts.length && functionStarts[nextFunctionStart] <= pc) {
-        currentFunctionStart = functionStarts[nextFunctionStart++];
-      }
-      let target = null;
+      let isCond = false;
       if (fastBranch) {
-        if (Words.isCondBranch(word)) target = Words.condBranchTarget(word, pc);
-        else if (Words.isBranchImm(word)) target = Words.wordTarget(word, pc);
-        else continue;
+        if (Words.isCondBranch(word)) isCond = true;
+        else if (!Words.isBranchImm(word)) continue;
       } else {
         const kind = Words.classifyWord(word);
-        if (kind === Words.KIND.CONDBR) target = Words.condBranchTarget(word, pc);
-        else if (kind === Words.KIND.BRANCH) target = Words.wordTarget(word, pc);
-        else continue;
+        if (kind === Words.KIND.CONDBR) isCond = true;
+        else if (kind !== Words.KIND.BRANCH) continue;
       }
+      const byteOff = pos + i * 4;
+      while (nextFunctionStart < fnOffsets.length && fnOffsets[nextFunctionStart] <= byteOff) {
+        currentFuncStartOff = fnOffsets[nextFunctionStart++];
+        currentFuncBucket = nextFunctionStart;
+      }
+      const pc = vmAddr + BigInt(byteOff);
+      const target = isCond ? Words.condBranchTarget(word, pc) : Words.wordTarget(word, pc);
       if (target == null || target > pc) continue;
-      if (target < region.vmAddr || target >= region.vmAddr + region.size) continue;
-      if (currentFunctionStart != null && target < currentFunctionStart) continue;
-      edgeTargets.set(pc, target);
-      targetSet.add(target);
+      if (target < vmAddr || target >= vmEnd) continue;
+      const targetOff = Number(target - vmAddr);
+      if (currentFuncStartOff >= 0 && targetOff < currentFuncStartOff) continue;
+      edgeTargets.set(byteOff, targetOff);
+      targetSet.add(targetOff);
+      if (activeFuncs) activeFuncs[currentFuncBucket] = 1;
     }
     pos += count * 4;
     if (count * 4 < want) break;
@@ -57,59 +69,157 @@ async function __backwardLoopEntryKills(region, requestId, epoch) {
 
   if (!targetSet.size) return { entries, cancelled:false };
 
+  // Build sorted, disjoint, 4-byte-aligned byte ranges for functions that have
+  // at least one backward edge. Functions with zero back edges cannot contribute
+  // to `entries` because linear state is cleared at every function boundary.
+  const alignUp4 = (off) => {
+    const rem = off % 4;
+    return rem === 0 ? off : off + (4 - rem);
+  };
+  const activeRanges = [];
+  if (activeFuncs) {
+    for (let b = 0; b < activeFuncs.length; b++) {
+      if (!activeFuncs[b]) continue;
+      const rawStart = b === 0 ? 0 : fnOffsets[b - 1];
+      const rawEnd = b < fnOffsets.length ? fnOffsets[b] : total;
+      const start = alignUp4(rawStart);
+      const end = Math.min(total, alignUp4(rawEnd));
+      if (start < end) activeRanges.push({ start, end });
+    }
+  } else {
+    activeRanges.push({ start: 0, end: total });
+  }
+  if (!activeRanges.length) return { entries, cancelled:false };
+
+  const K = Words.KIND;
+  const writesLow = typeof WRITES_LOW_REG !== 'undefined' ? WRITES_LOW_REG : null;
   const values = new Array(32).fill(null);
-  const lastWrite = new Array(32).fill(null);
+  const lastWrite = new Float64Array(32);
+  lastWrite.fill(-1);
   const targetValues = new Map();
-  nextFunctionStart = 0;
-  currentFunctionStart = null;
+  let rangeIdx = 0;
   pos = 0;
-  while (pos < total) {
+
+  while (pos < total && rangeIdx < activeRanges.length) {
     if (cancelled(requestId, epoch)) return { entries, cancelled:true };
     const want = Math.min(blockSize, total - pos);
+    while (rangeIdx < activeRanges.length && activeRanges[rangeIdx].end <= pos) rangeIdx++;
+    if (rangeIdx >= activeRanges.length) break;
+    if (activeRanges[rangeIdx].start >= pos + want) {
+      pos += want;
+      continue;
+    }
+
     const blk = await reader(region.fileOffset + BigInt(pos), want);
     if (blk.length < 4) break;
     const count = Math.floor(blk.length / 4);
+    const blockEnd = pos + count * 4;
     const dv = new DataView(blk.buffer, blk.byteOffset, count * 4);
-    for (let i = 0; i < count; i++) {
-      const word = dv.getUint32(i * 4, true);
-      const pc = region.vmAddr + BigInt(pos + i * 4);
-      while (nextFunctionStart < functionStarts.length && functionStarts[nextFunctionStart] <= pc) {
-        currentFunctionStart = functionStarts[nextFunctionStart++];
+
+    while (rangeIdx < activeRanges.length && activeRanges[rangeIdx].start < blockEnd) {
+      const seg = activeRanges[rangeIdx];
+      const lo = seg.start > pos ? seg.start : pos;
+      const hi = seg.end < blockEnd ? seg.end : blockEnd;
+      if (lo === seg.start) {
         values.fill(null);
-        lastWrite.fill(null);
+        lastWrite.fill(-1);
         targetValues.clear();
       }
-      if (targetSet.has(pc)) targetValues.set(pc, values.slice());
+      for (let byteOff = lo; byteOff < hi; byteOff += 4) {
+        const word = dv.getUint32(byteOff - pos, true);
+        if (targetSet.has(byteOff)) targetValues.set(byteOff, values.slice());
 
-      const kind = Words.classifyWord(word);
-      __noteLoopProvenanceState(word, kind, pc, lastWrite, values);
-
-      const target = edgeTargets.get(pc);
-      if (target != null) {
-        const before = targetValues.get(target);
-        let kills = null;
-        for (let reg = 0; reg < lastWrite.length; reg++) {
-          const at = lastWrite[reg];
-          if (at == null || at < target) continue;
-          const prior = before ? before[reg] : null;
-          if (prior == null || values[reg] !== prior) {
-            if (!kills) kills = new Set();
-            kills.add(reg);
+        const kind = Words.classifyWord(word);
+        if (kind === K.CALL || kind === K.INDCALL) {
+          for (let reg = 0; reg <= 18; reg++) { values[reg] = null; lastWrite[reg] = byteOff; }
+          values[30] = null;
+          lastWrite[30] = byteOff;
+        } else if ((word & 0x1f000000) === 0x10000000) {
+          const rel = Words.pcRelTarget(word, vmAddr + BigInt(byteOff));
+          if (rel) {
+            const r = rel.reg;
+            if (r >= 0 && r < 32) { values[r] = rel.value; lastWrite[r] = byteOff; }
+          }
+        } else {
+          const pair = Words.pairedOffset(word);
+          if (pair) {
+            if (!pair.load && !pair.store) {
+              const r = pair.rd;
+              if (r >= 0 && r < 32) {
+                const rnVal = values[pair.rn];
+                values[r] = rnVal != null ? rnVal + pair.imm : null;
+                if (r !== pair.rn) lastWrite[r] = byteOff;
+              }
+            } else if (pair.load && pair.gpDest !== false) {
+              const r = pair.rd;
+              if (r >= 0 && r < 32) { values[r] = null; lastWrite[r] = byteOff; }
+            }
+          } else if (kind === K.LITERAL) {
+            const r = word & 0x1f;
+            values[r] = null;
+            lastWrite[r] = byteOff;
+          } else {
+            const mem = Words.memoryAccess(word);
+            if (mem) {
+              if (mem.load && !mem.vector) {
+                const r = mem.reg;
+                if (r >= 0 && r < 32) { values[r] = null; lastWrite[r] = byteOff; }
+                if (mem.pair && mem.reg2 != null) {
+                  const r2 = mem.reg2;
+                  if (r2 >= 0 && r2 < 32) { values[r2] = null; lastWrite[r2] = byteOff; }
+                }
+              }
+              if (mem.statusReg != null) {
+                const sr = mem.statusReg;
+                if (sr >= 0 && sr < 32) { values[sr] = null; lastWrite[sr] = byteOff; }
+              }
+              if ((mem.mode === 'pre' || mem.mode === 'post') && !mem.vector) {
+                const b = mem.base;
+                if (b >= 0 && b < 32) { values[b] = null; lastWrite[b] = byteOff; }
+              }
+            } else if (
+              kind !== K.FARITH && kind !== K.FMUL && kind !== K.SIMD &&
+              !(kind === K.CSEL && Words.isFpCondSelect?.(word)) &&
+              writesLow && writesLow[kind]
+            ) {
+              const r = word & 0x1f;
+              values[r] = null;
+              lastWrite[r] = byteOff;
+            }
           }
         }
-        if (kills?.size) {
-          const prior = entries.get(target);
-          if (prior) for (const reg of prior) kills.add(reg);
-          entries.set(target, kills);
+
+        const targetOff = edgeTargets.get(byteOff);
+        if (targetOff !== undefined) {
+          const before = targetValues.get(targetOff);
+          let kills = null;
+          for (let reg = 0; reg < 32; reg++) {
+            const at = lastWrite[reg];
+            if (at < targetOff) continue;
+            const prior = before ? before[reg] : null;
+            if (prior == null || values[reg] !== prior) {
+              if (!kills) kills = new Set();
+              kills.add(reg);
+            }
+          }
+          if (kills && kills.size) {
+            const targetPc = vmAddr + BigInt(targetOff);
+            const prior = entries.get(targetPc);
+            if (prior) for (const reg of prior) kills.add(reg);
+            entries.set(targetPc, kills);
+          }
+        }
+
+        if (kind === K.RET || kind === K.TRAP || kind === K.BRANCH) {
+          values.fill(null);
+          lastWrite.fill(-1);
+          continue;
         }
       }
-
-      if (kind === Words.KIND.RET || kind === Words.KIND.TRAP || kind === Words.KIND.BRANCH) {
-        values.fill(null);
-        lastWrite.fill(null);
-        continue;
-      }
+      if (seg.end <= blockEnd) rangeIdx++;
+      else break;
     }
+
     pos += count * 4;
     if (count * 4 < want) break;
     await maybeYield();

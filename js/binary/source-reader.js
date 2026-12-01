@@ -20,6 +20,8 @@ function throwIfSourceAborted(signal) {
   throw cancelled;
 }
 
+const EMPTY_DATA_VIEW = new DataView(new ArrayBuffer(0));
+
 export class SparseByteBuffer {
   constructor(size, options = {}) {
     this.size = nonNegativeBigInt(size, 'binary source size');
@@ -27,6 +29,7 @@ export class SparseByteBuffer {
     this.__binaryByteBacking = true;
     this.chunks = [];
     this._accessSeq = 0;
+    this._lastChunk = null;
     this.maxCachedBytes = options?.maxCachedBytes ?? null;
   }
 
@@ -68,6 +71,7 @@ export class SparseByteBuffer {
     }
     if (toRemove.size > 0) {
       this.chunks = this.chunks.filter((_, i) => !toRemove.has(i));
+      this._lastChunk = null;
     }
     return evicted;
   }
@@ -123,8 +127,10 @@ export class SparseByteBuffer {
     for (const chunk of merge) merged.set(chunk.bytes, safeNumber(chunk.start - mergeStart, 'cached chunk offset'));
     merged.set(bytes, safeNumber(start - mergeStart, 'cached input offset'));
     const access = ++this._accessSeq;
-    keep.push({ start: mergeStart, end: mergeEnd, bytes: merged, lastAccess: access }, ...this.chunks.slice(cursor));
+    const mergedView = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
+    keep.push({ start: mergeStart, end: mergeEnd, bytes: merged, view: mergedView, lastAccess: access }, ...this.chunks.slice(cursor));
     this.chunks = keep;
+    this._lastChunk = null;
     if (Number.isSafeInteger(this.maxCachedBytes) && this.maxCachedBytes > 0) {
       const total = this.cachedByteCount();
       if (total > this.maxCachedBytes) {
@@ -139,13 +145,38 @@ export class SparseByteBuffer {
     const finish = nonNegativeBigInt(end, 'cached span end');
     if (finish < begin || finish > this.size) throw new BinaryReadError('read outside file', begin);
     if (finish === begin) return new Uint8Array();
-    const chunk = this.chunks[this.#firstChunkWithEndAfter(begin)];
-    if (!chunk || chunk.start > begin) return null;
+    let chunk = this._lastChunk;
+    if (!chunk || begin < chunk.start || begin >= chunk.end) {
+      const candidate = this.chunks[this.#firstChunkWithEndAfter(begin)];
+      chunk = (candidate && candidate.start <= begin) ? candidate : null;
+    }
+    if (!chunk) return null;
     chunk.lastAccess = ++this._accessSeq;
+    this._lastChunk = chunk;
     const takeEnd = finish < chunk.end ? finish : chunk.end;
     const from = safeNumber(begin - chunk.start, 'cached span offset');
     const to = safeNumber(takeEnd - chunk.start, 'cached span end');
     return chunk.bytes.subarray(from, to);
+  }
+
+  viewAt(start, size) {
+    const begin = nonNegativeBigInt(start, 'cached view start');
+    const count = nonNegativeBigInt(size, 'cached view length');
+    const finish = begin + count;
+    if (finish > this.size) throw new BinaryReadError('read outside file', begin);
+    if (count === 0n) return { view: EMPTY_DATA_VIEW, offset: 0 };
+    let chunk = this._lastChunk;
+    if (!chunk || begin < chunk.start || finish > chunk.end) {
+      const candidate = this.chunks[this.#firstChunkWithEndAfter(begin)];
+      chunk = (candidate && candidate.start <= begin && finish <= candidate.end) ? candidate : null;
+    }
+    if (chunk) {
+      chunk.lastAccess = ++this._accessSeq;
+      this._lastChunk = chunk;
+      return { view: chunk.view, offset: safeNumber(begin - chunk.start, 'cached view offset') };
+    }
+    const bytes = this.subarray(begin, finish);
+    return { view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), offset: 0 };
   }
 
   subarray(start, end = this.size) {
@@ -154,6 +185,18 @@ export class SparseByteBuffer {
     if (finish < begin || finish > this.size) throw new BinaryReadError('read outside file', begin);
     const size = safeNumber(finish - begin, 'cached read length');
     if (!size) return new Uint8Array();
+    let fastChunk = this._lastChunk;
+    if (!fastChunk || begin < fastChunk.start || finish > fastChunk.end) {
+      const candidate = this.chunks[this.#firstChunkWithEndAfter(begin)];
+      fastChunk = (candidate && candidate.start <= begin && finish <= candidate.end) ? candidate : null;
+    }
+    if (fastChunk) {
+      fastChunk.lastAccess = ++this._accessSeq;
+      this._lastChunk = fastChunk;
+      const from = safeNumber(begin - fastChunk.start, 'cached chunk read offset');
+      const to = safeNumber(finish - fastChunk.start, 'cached chunk read end');
+      return fastChunk.bytes.subarray(from, to);
+    }
     let cursor = begin;
     for (let i = this.#firstChunkWithEndAfter(begin); i < this.chunks.length; i++) {
       const chunk = this.chunks[i];
