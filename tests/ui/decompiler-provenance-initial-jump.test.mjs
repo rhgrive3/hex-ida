@@ -212,3 +212,36 @@ test('sourceLineFor nearest fallback picks closest address past INITIAL_SYNC_LIN
     dom.restore();
   }
 });
+
+import { postprocessWasmGeneralC } from '../../js/core/hex-engine-bridge.js';
+
+test('postprocessWasmGeneralC preserves negative exactAdded when header shrinks so body linemap does not shift down', () => {
+  const rawLines = [
+    '/* arguments unknown */',
+    '#include <stdint.h>',
+    '#include <stdbool.h>',
+    '#include <stddef.h>',
+    '#include <string.h>',
+    '#include <stdio.h>',
+    '#include <stdlib.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    ...Array.from({ length: 12 }, (_, i) => `static uint64 __hex_global_${(0x100000000 + i * 8).toString(16)}_buf[1] = {0};`),
+    ...Array.from({ length: 12 }, (_, i) => `#define global_${(0x100000000 + i * 8).toString(16)} (__hex_global_${(0x100000000 + i * 8).toString(16)}_buf[0])`),
+    'uint64 sub_1001a5384(uint64 a1)',
+    '{',
+    '    uint64 x0 = a1;',
+    '    return x0 + global_100000000;',
+    '}',
+  ].join('\n');
+
+  const post = postprocessWasmGeneralC(rawLines, {
+    baseAddr: 0x1001A5384n,
+    rawName: 'sub_1001a5384',
+    allowHelperInlining: false,
+  });
+
+  assert.ok(post.rawSigLine >= 0);
+  assert.ok(post.outerSigLine >= 0);
+  assert.equal(post.addedLines, post.outerSigLine - post.rawSigLine);
+  assert.ok(post.addedLines < 0, `expected negative addedLines when unused globals shrink header, got ${post.addedLines}`);
+});
