@@ -12482,6 +12482,8 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
     {"(int32_t)(int32_t)", 18u, "(int32_t)", 9u},
     {"(uint64)(uint64_t)", 18u, "(uint64)", 8u},
     {"(uint64_t)(uint64)", 18u, "(uint64_t)", 10u},
+    {"(uint64)(uintptr_t)", 19u, "(uintptr_t)", 11u},
+    {"(uint64_t)(uintptr_t)", 21u, "(uintptr_t)", 11u},
   };
   bool any = true;
   uint32_t rounds = 0u;
@@ -12621,6 +12623,82 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
     tb.len = write_pos;
     tb.data[tb.len] = '\0';
   }
+  // Collapse `(uint32_t)((uint32_t)(...))` -> `(uint32_t)(...)` when inner parens close right before outer `)`.
+  {
+    bool collapsed = true;
+    uint32_t c_rounds = 0u;
+    while (collapsed && c_rounds < 4u) {
+      collapsed = false;
+      ++c_rounds;
+      uint32_t read_pos = body_start_off;
+      uint32_t write_pos = body_start_off;
+      while (read_pos < tb.len) {
+        if (read_pos + 22u <= tb.len && starts_with(tb.data + read_pos, 22u, "(uint32_t)((uint32_t)(", 22u)) {
+          uint32_t q = read_pos + 22u;
+          int32_t pd = 2;
+          while (q < tb.len && pd > 1) {
+            if (tb.data[q] == '(') ++pd;
+            else if (tb.data[q] == ')') --pd;
+            ++q;
+          }
+          if (pd == 1 && q < tb.len && tb.data[q] == ')') {
+            // Skip outer "(uint32_t)(" and matching outer ")" at q
+            for (uint32_t c = read_pos + 11u; c < q; ++c) tb.data[write_pos++] = tb.data[c];
+            read_pos = q + 1u;
+            collapsed = true;
+            continue;
+          }
+        }
+        tb.data[write_pos++] = tb.data[read_pos++];
+      }
+      tb.len = write_pos;
+      tb.data[tb.len] = '\0';
+    }
+  }
+  // Strip outer `(uint32_t)(...)` when assigning directly to `*(uint32_t *)<addr> = ...;`
+  {
+    uint32_t cur = body_start_off;
+    uint32_t write_pos = body_start_off;
+    while (cur < tb.len) {
+      uint32_t nl = cur;
+      while (nl < tb.len && tb.data[nl] != '\n') ++nl;
+      const uint32_t next_cur = (nl < tb.len) ? (nl + 1u) : tb.len;
+      const uint32_t llen = nl - cur;
+      const char* ln = tb.data + cur;
+      bool stripped = false;
+      if (llen > 32u && starts_with(ln, llen, "    *(uint32_t *)", 17u)) {
+        for (uint32_t k = 17u; k + 17u < llen; ++k) {
+          if (starts_with(ln + k, llen - k, " = (uint32_t)(", 14u) && ln[llen - 1u] == ';' && ln[llen - 2u] == ')') {
+            uint32_t q = k + 14u;
+            int32_t pd = 1;
+            while (q < llen - 1u && pd > 0) {
+              if (ln[q] == '(') ++pd;
+              else if (ln[q] == ')') --pd;
+              ++q;
+            }
+            if (pd == 0 && q == llen - 1u) {
+              for (uint32_t c = 0u; c < k + 3u; ++c) tb.data[write_pos++] = ln[c];
+              for (uint32_t c = k + 14u; c < llen - 2u; ++c) tb.data[write_pos++] = ln[c];
+              tb.data[write_pos++] = ';';
+              if (nl < tb.len) tb.data[write_pos++] = '\n';
+              stripped = true;
+            }
+            break;
+          }
+        }
+      }
+      if (!stripped) {
+        const uint32_t copy_len = next_cur - cur;
+        if (write_pos != cur) {
+          for (uint32_t c = 0u; c < copy_len; ++c) tb.data[write_pos + c] = tb.data[cur + c];
+        }
+        write_pos += copy_len;
+      }
+      cur = next_cur;
+    }
+    tb.len = write_pos;
+    tb.data[tb.len] = '\0';
+  }
 }
 
 static bool is_ident_char_simple(char ch) {
@@ -12678,7 +12756,7 @@ static void dead_local_reg_store_elim(TextBuf& tb, uint32_t body_start_off, uint
       reg = reg * 10u + static_cast<uint32_t>(ln[ne] - '0');
       ++ne;
     }
-    if (reg >= 31u || ne + 3u >= ll) return false;
+    if (reg < 8u || reg >= 31u || reg == 29u || ne + 3u >= ll) return false;
     if (ln[ne] != ' ' || ln[ne + 1u] != '=' || ln[ne + 2u] != ' ') return false;
     *out_ind = ind;
     *out_reg = reg;
@@ -12737,7 +12815,14 @@ static void dead_local_reg_store_elim(TextBuf& tb, uint32_t body_start_off, uint
         }
         break;
       }
-      if (count_ident_occurrences(nxt, 0u, nl, rname, nlen) != 0u) {
+      bool has_call = false;
+      for (uint32_t k = 1u; k < tl; ++k) {
+        if (t[k] == '(' && is_ident_char_simple(t[k - 1u])) {
+          has_call = true;
+          break;
+        }
+      }
+      if (has_call || count_ident_occurrences(nxt, 0u, nl, rname, nlen) != 0u) {
         break;
       }
     }
@@ -15025,7 +15110,9 @@ HexStatus try_emit_arm64_general(
   structurize_c_body(tb, body_start_off, body_start_line, base_addr, fallback_ret, work_arena, emit_arena);
   simplify_idempotent_casts_in_body(tb, body_start_off);
   fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
-  // dead_local_reg_store_elim(tb, body_start_off, body_start_line, work_arena);
+  fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
+  simplify_idempotent_casts_in_body(tb, body_start_off);
+  dead_local_reg_store_elim(tb, body_start_off, body_start_line, work_arena);
 
   // Post-structurize dead-local pruning: omit __hex_nzcv, unused __cc_K, unused xN/dN,
   // and redundant `= 0` / `= 0.0` initializers for scratch registers unconditionally overwritten in entry block.
