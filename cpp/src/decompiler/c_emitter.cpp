@@ -633,7 +633,10 @@ struct EmitterCtx {
         else if (sub == CEMIT_UN_ZEXT) {
           const uint8_t w = normalize_width(inst.width);
           note_type(w, false);
-          prefix = (w == 32u) ? "(uint32)" : "(uint64)";
+          prefix = (w == 8u) ? "(uint8)"
+                 : (w == 16u) ? "(uint16)"
+                 : (w == 32u) ? "(uint32)"
+                              : "(uint64)";
         }
         if (tok.invert) {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
@@ -972,6 +975,7 @@ struct RegionFrame {
     FRAME_CLOSE_BRACE = 1,
     FRAME_ELSE_OPEN = 2,
     FRAME_DO_WHILE_CLOSE = 3,
+    FRAME_TRANSITION = 4,
   };
   Kind kind;
   uint32_t bb;
@@ -1052,6 +1056,12 @@ static void emit_body_iterative(EmitterCtx& ctx) {
       continue;
     }
 
+    if (f.kind == RegionFrame::FRAME_TRANSITION) {
+      ctx.emit_transition(f.origin_bb, f.origin_addr, f.bb,
+                          f.loop_id, f.loop_header_bb, f.loop_exit_bb);
+      continue;
+    }
+
     // FRAME_BLOCK
     const uint32_t bb = f.bb;
     if (bb == CEMIT_IR_NO_VAL || bb >= view.num_blocks) continue;
@@ -1065,23 +1075,10 @@ static void emit_body_iterative(EmitterCtx& ctx) {
     // Check if `bb` starts a new loop (not the currently active loop header).
     const int32_t hdr_loop = find_loop_with_header(bb, view);
     if (hdr_loop >= 0 && hdr_loop != f.loop_id) {
-      const uint32_t exit_bb = find_loop_exit_block(view, hdr_loop);
       const CEmitInst* term = ctx.get_terminator(bb);
       uint32_t succs[2] = {CEMIT_IR_NO_VAL, CEMIT_IR_NO_VAL};
       const uint32_t nsucc = ctx.get_succs(bb, succs, 2u);
       const uint64_t hdr_addr = (term && term->addr != 0u) ? term->addr : get_block_origin_addr(view, bb);
-
-      // Push post-loop continuation (exit_bb) BEFORE loop close brace so it runs after loop.
-      if (exit_bb != CEMIT_IR_NO_VAL && exit_bb != f.stop_bb) {
-        RegionFrame after{};
-        after.kind = RegionFrame::FRAME_BLOCK;
-        after.bb = exit_bb;
-        after.stop_bb = f.stop_bb;
-        after.loop_id = f.loop_id;
-        after.loop_header_bb = f.loop_header_bb;
-        after.loop_exit_bb = f.loop_exit_bb;
-        if (!stack.push_back(after)) { ctx.out.oom = true; break; }
-      }
 
       // Case 1: Header-tested loop (CONDBR where one arm is inside loop and one arm exits).
       if (term && term->op == CEMIT_IR_CONDBR && nsucc == 2u) {
@@ -1092,6 +1089,18 @@ static void emit_body_iterative(EmitterCtx& ctx) {
           const uint32_t out_bb = t_in ? succs[1] : succs[0];
           const bool invert_for_continue = !t_in;
           const bool has_hdr_stmts = ctx.block_has_executable_stmts(bb);
+
+          // Push post-loop continuation (out_bb, matching body.loop_exit_bb) BEFORE close brace.
+          if (out_bb != CEMIT_IR_NO_VAL && out_bb != f.stop_bb) {
+            RegionFrame after{};
+            after.kind = RegionFrame::FRAME_BLOCK;
+            after.bb = out_bb;
+            after.stop_bb = f.stop_bb;
+            after.loop_id = f.loop_id;
+            after.loop_header_bb = f.loop_header_bb;
+            after.loop_exit_bb = f.loop_exit_bb;
+            if (!stack.push_back(after)) { ctx.out.oom = true; break; }
+          }
 
           ctx.block_emitted[bb] = 1u;
 
@@ -1140,6 +1149,17 @@ static void emit_body_iterative(EmitterCtx& ctx) {
       }
 
       // Case 2 / Case 3: General loop -> while (1) { <header + body> }
+      const uint32_t exit_bb = find_loop_exit_block(view, hdr_loop);
+      if (exit_bb != CEMIT_IR_NO_VAL && exit_bb != f.stop_bb) {
+        RegionFrame after{};
+        after.kind = RegionFrame::FRAME_BLOCK;
+        after.bb = exit_bb;
+        after.stop_bb = f.stop_bb;
+        after.loop_id = f.loop_id;
+        after.loop_header_bb = f.loop_header_bb;
+        after.loop_exit_bb = f.loop_exit_bb;
+        if (!stack.push_back(after)) { ctx.out.oom = true; break; }
+      }
       ctx.out.record_line(bb, hdr_addr);
       ctx.put_indent();
       ctx.out.put_str("while (1) {\n");
@@ -1297,7 +1317,20 @@ static void emit_body_iterative(EmitterCtx& ctx) {
 
         RegionFrame close{}; close.kind = RegionFrame::FRAME_CLOSE_BRACE;
         RegionFrame then_b = f; then_b.bb = t_bb; then_b.stop_bb = merge_bb;
-        if (!stack.push_back(close) || !stack.push_back(then_b)) {
+        if (!stack.push_back(close)) { ctx.out.oom = true; break; }
+        if (f_bb != merge_bb && f_bb < view.num_blocks) {
+          RegionFrame else_trans = f;
+          else_trans.kind = RegionFrame::FRAME_TRANSITION;
+          else_trans.bb = f_bb;
+          else_trans.origin_bb = bb;
+          else_trans.origin_addr = term_addr;
+          RegionFrame else_open{}; else_open.kind = RegionFrame::FRAME_ELSE_OPEN;
+          if (!stack.push_back(else_trans) || !stack.push_back(else_open)) {
+            ctx.out.oom = true;
+            break;
+          }
+        }
+        if (!stack.push_back(then_b)) {
           ctx.out.oom = true;
           break;
         }
@@ -1311,7 +1344,20 @@ static void emit_body_iterative(EmitterCtx& ctx) {
 
         RegionFrame close{}; close.kind = RegionFrame::FRAME_CLOSE_BRACE;
         RegionFrame else_b = f; else_b.bb = f_bb; else_b.stop_bb = merge_bb;
-        if (!stack.push_back(close) || !stack.push_back(else_b)) {
+        if (!stack.push_back(close)) { ctx.out.oom = true; break; }
+        if (t_bb != merge_bb && t_bb < view.num_blocks) {
+          RegionFrame else_trans = f;
+          else_trans.kind = RegionFrame::FRAME_TRANSITION;
+          else_trans.bb = t_bb;
+          else_trans.origin_bb = bb;
+          else_trans.origin_addr = term_addr;
+          RegionFrame else_open{}; else_open.kind = RegionFrame::FRAME_ELSE_OPEN;
+          if (!stack.push_back(else_trans) || !stack.push_back(else_open)) {
+            ctx.out.oom = true;
+            break;
+          }
+        }
+        if (!stack.push_back(else_b)) {
           ctx.out.oom = true;
           break;
         }

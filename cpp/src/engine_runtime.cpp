@@ -301,15 +301,20 @@ bool is_runtime_arm64_word_supported(uint32_t w, bool js_parity_mode) {
     if (rn == rm) return false;
   }
 
-  // Enforce JS decimal/hex literal threshold parity on MOVZ/MOVN constants.
-  if (js_parity_mode && kind == HEX_ARM64_KIND_MOVIMM) {
-    const uint32_t opc = (w >> 29) & 3u;
+  // Unconditionally reject unallocated 32-bit MOVZ/MOVN (sf == 0 && hw >= 2),
+  // and enforce JS decimal/hex literal threshold parity on MOVZ/MOVN constants.
+  if (kind == HEX_ARM64_KIND_MOVIMM) {
+    const uint32_t sf = (w >> 31) & 1u;
     const uint32_t hw = (w >> 21) & 3u;
-    const uint64_t imm16 = static_cast<uint64_t>((w >> 5) & 0xffffu);
-    uint64_t val = imm16 << (hw * 16u);
-    if (opc == 0u) val = ~val;
-    if (((w >> 31) & 1u) == 0u) val &= 0xffffffffULL;
-    if (!is_js_parity_imm_exact(val)) return false;
+    if (sf == 0u && hw >= 2u) return false;
+    if (js_parity_mode) {
+      const uint32_t opc = (w >> 29) & 3u;
+      const uint64_t imm16 = static_cast<uint64_t>((w >> 5) & 0xffffu);
+      uint64_t val = imm16 << (hw * 16u);
+      if (opc == 0u) val = ~val;
+      if (sf == 0u) val &= 0xffffffffULL;
+      if (!is_js_parity_imm_exact(val)) return false;
+    }
   }
 
   return true;
@@ -679,6 +684,9 @@ HexStatus bind_external_arenas(
   g_cfg_arena.init_fixed(g_cfg_storage, sizeof(g_cfg_storage));
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   bind_all_subsystems();
+#if defined(HEX_HAS_DECOMP_PASSES)
+  hex::decompiler::passes::clear_general_rodata_slice();
+#endif
   clear_last_output();
   g_initialized = true;
   return HEX_OK;
@@ -809,11 +817,11 @@ HexStatus hex_engine_decompile_arm64(
   if (!is_leader || !insn_to_block) return HEX_ERR_OOM;
 
   is_leader[0] = 1u;
-  const uint64_t code_end = base_addr + static_cast<uint64_t>(word_count) * 4ULL;
+  const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
   for (uint32_t i = 0u; i < word_count; ++i) {
     const HexArm64Decoded& d = decoded[i];
     if (d.has_target && (d.kind == HEX_ARM64_KIND_BRANCH || d.kind == HEX_ARM64_KIND_CONDBR)) {
-      if (d.target >= base_addr && d.target < code_end && ((d.target - base_addr) & 3ULL) == 0ULL) {
+      if (d.target >= base_addr && (d.target - base_addr) < code_bytes && ((d.target - base_addr) & 3ULL) == 0ULL) {
         const uint32_t target_idx = static_cast<uint32_t>((d.target - base_addr) / 4ULL);
         if (target_idx < word_count) is_leader[target_idx] = 1u;
       }
@@ -882,13 +890,13 @@ HexStatus hex_engine_decompile_arm64(
     if (at_block_end) {
       const HexArm64Decoded& d = decoded[i];
       if (d.kind == HEX_ARM64_KIND_BRANCH) {
-        if (d.has_target && d.target >= base_addr && d.target < code_end && ((d.target - base_addr) & 3ULL) == 0ULL) {
+        if (d.has_target && d.target >= base_addr && (d.target - base_addr) < code_bytes && ((d.target - base_addr) & 3ULL) == 0ULL) {
           const uint32_t t_idx = static_cast<uint32_t>((d.target - base_addr) / 4ULL);
           st = store.add_edge(ir_handle, blk, insn_to_block[t_idx]);
           if (st != HEX_OK) return fail_cleanup(st);
         }
       } else if (d.kind == HEX_ARM64_KIND_CONDBR) {
-        if (d.has_target && d.target >= base_addr && d.target < code_end && ((d.target - base_addr) & 3ULL) == 0ULL) {
+        if (d.has_target && d.target >= base_addr && (d.target - base_addr) < code_bytes && ((d.target - base_addr) & 3ULL) == 0ULL) {
           const uint32_t t_idx = static_cast<uint32_t>((d.target - base_addr) / 4ULL);
           st = store.add_edge(ir_handle, blk, insn_to_block[t_idx]);
           if (st != HEX_OK) return fail_cleanup(st);

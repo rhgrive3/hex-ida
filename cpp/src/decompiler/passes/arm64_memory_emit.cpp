@@ -41,6 +41,7 @@ struct ExprNode {
 struct LocalSlot {
   int64_t sp_off;      // signed offset relative to entry SP
   uint32_t cur_expr;   // forwarded expression id
+  uint8_t bytes;       // stored byte width (4 or 8)
   bool declared;
 };
 
@@ -250,7 +251,8 @@ bool emit_expr_iterative(Arena& arena, const Vec<ExprNode>& exprs, uint32_t root
 }
 
 inline int64_t sign_extend_7(uint32_t imm7) {
-  return (imm7 & 0x40u) ? static_cast<int64_t>(imm7 | ~0x7fu) : static_cast<int64_t>(imm7);
+  const uint32_t m = imm7 & 0x7fu;
+  return (m & 0x40u) ? static_cast<int64_t>(static_cast<int32_t>(m | ~0x7fu)) : static_cast<int64_t>(m);
 }
 
 struct ArenaRollback {
@@ -375,6 +377,7 @@ HexStatus try_emit_arm64_memory(
     if (slot_count >= kMaxLocalSlots) return -1;
     slots[slot_count].sp_off = sp_off;
     slots[slot_count].cur_expr = kNoExpr;
+    slots[slot_count].bytes = 0u;
     slots[slot_count].declared = true;
     return static_cast<int32_t>(slot_count++);
   };
@@ -544,9 +547,19 @@ HexStatus try_emit_arm64_memory(
 
       if (rn == 31u) {
         const int64_t slot_off = sp_delta + disp;
+        const uint8_t store_bytes = is64 ? 8u : 4u;
+        const int64_t store_end = slot_off + static_cast<int64_t>(store_bytes);
+        for (uint32_t s = 0u; s < slot_count; ++s) {
+          if (slots[s].bytes > 0u &&
+              slots[s].sp_off < store_end &&
+              slot_off < slots[s].sp_off + static_cast<int64_t>(slots[s].bytes)) {
+            slots[s].cur_expr = kNoExpr;
+          }
+        }
         const int32_t sidx = find_or_add_slot(slot_off);
         if (sidx < 0) return HEX_ERR_UNSUPPORTED;
         slots[sidx].cur_expr = val_id;
+        slots[sidx].bytes = store_bytes;
         if (stmts.size() >= kMaxStmts) return HEX_ERR_UNSUPPORTED;
         if (!stmts.push_back(Stmt{StmtKind::LocalAssign, bits, static_cast<uint16_t>(sidx), kNoExpr, val_id, 0, va})) {
           return HEX_ERR_OOM;
@@ -602,7 +615,10 @@ HexStatus try_emit_arm64_memory(
             break;
           }
         }
-        if (found < 0 || slots[found].cur_expr == kNoExpr) return HEX_ERR_UNSUPPORTED;
+        const uint8_t load_bytes = is64 ? 8u : 4u;
+        if (found < 0 || slots[found].cur_expr == kNoExpr || slots[found].bytes != load_bytes) {
+          return HEX_ERR_UNSUPPORTED;
+        }
         reg_expr[rt] = slots[found].cur_expr;
         reg_bits[rt] = bits;
         reg_written[rt] = true;

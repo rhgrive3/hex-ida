@@ -1461,17 +1461,34 @@ HexStatus hex_identity_stable_stringify(
   if (len == 0u || !json_utf8) return HEX_ERR_INVALID_ARG;
 
   hex::Arena& arena = hex::identity::active_arena();
+  const size_t entry_mark = arena.used();
   hex::identity::JsonParser parser{arena, json_utf8, static_cast<size_t>(len), 0u};
   hex::identity::JsonValue root{};
   HexStatus st = parser.parse_document(&root);
-  if (st != HEX_OK) return st;
+  if (st != HEX_OK) {
+    arena.restore(entry_mark);
+    return st;
+  }
 
   hex::StringView canonical;
   st = hex::identity::stable_stringify(arena, root, &canonical);
-  if (st != HEX_OK) return st;
+  if (st != HEX_OK) {
+    arena.restore(entry_mark);
+    return st;
+  }
 
-  *out_ptr = reinterpret_cast<uint8_t*>(const_cast<char*>(canonical.data()));
-  *out_len = static_cast<uint32_t>(canonical.size());
+  const char* src = canonical.data();
+  const size_t out_size = canonical.size();
+  arena.restore(entry_mark);
+  uint8_t* dst = arena.alloc<uint8_t>(out_size + 1u);
+  if (!dst) {
+    arena.restore(entry_mark);
+    return HEX_ERR_OOM;
+  }
+  hex::mem_move(dst, src, out_size + 1u);
+
+  *out_ptr = dst;
+  *out_len = static_cast<uint32_t>(out_size);
   return HEX_OK;
 }
 

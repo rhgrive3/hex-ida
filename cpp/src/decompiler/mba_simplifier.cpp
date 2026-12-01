@@ -573,6 +573,12 @@ HexStatus hex_mba_simplify(
       }
     }
   }
+  if (has_w32) {
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      mobius[i] = static_cast<int64_t>(
+          static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint64_t>(mobius[i]))));
+    }
+  }
   for (uint32_t i = 0u; i < 8u; ++i) out_proof->coeff[i] = mobius[i];
 
   // Stage 2: Synthesize candidate AST into temporary buffer.
