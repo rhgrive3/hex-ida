@@ -227,35 +227,18 @@ int32_t hex_typed_emit_format(
         break;
       }
       case HEX_EMIT_TOK_CAST: {
-        // In TYPED_UI mode (without JS_PARITY), elide noisy `(uintptr_t)` wrapper around a value.
-        bool elide_uintptr = false;
-        if (((op.flags & HEX_TYPED_EMIT_FLAG_JS_PARITY) == 0u) &&
-            ((op.flags & HEX_TYPED_EMIT_FLAG_TYPED_UI) != 0u) &&
-            op.name_len == 9u && op.field_len > 0u && name_ptr != nullptr) {
-          static const char kUintptr[] = "uintptr_t";
-          elide_uintptr = true;
-          for (uint32_t ci = 0u; ci < 9u; ++ci) {
-            if (name_ptr[ci] != kUintptr[ci]) {
-              elide_uintptr = false;
-              break;
-            }
+        // Always preserve explicit casts including `(uintptr_t)` for C11/C++ compilation safety.
+        ok = w.write_char('(');
+        if (ok) {
+          if (op.name_len > 0u) {
+            ok = w.write_bytes(name_ptr, op.name_len);
+          } else {
+            ok = w.write_cstr(default_type_name(op.type_id));
           }
         }
-        if (elide_uintptr) {
+        if (ok) ok = w.write_char(')');
+        if (ok && op.field_len > 0u) {
           ok = w.write_bytes(field_ptr, op.field_len);
-        } else {
-          ok = w.write_char('(');
-          if (ok) {
-            if (op.name_len > 0u) {
-              ok = w.write_bytes(name_ptr, op.name_len);
-            } else {
-              ok = w.write_cstr(default_type_name(op.type_id));
-            }
-          }
-          if (ok) ok = w.write_char(')');
-          if (ok && op.field_len > 0u) {
-            ok = w.write_bytes(field_ptr, op.field_len);
-          }
         }
         break;
       }
@@ -291,28 +274,50 @@ int32_t hex_typed_emit_format(
           return HEX_ERR_INVALID_ARG;
         }
         const bool has_target = (op.field_len > 0u);
-        ok = w.write_bytes("((", 2u);
-        if (ok) {
-          ok = has_target ? w.write_bytes(field_ptr, op.field_len)
-                          : w.write_cstr("uint8_t");
-        }
-        if (ok) ok = w.write_bytes("*)", 2u);
-        if (ok) {
-          if (op.offset_or_imm == 0ll) {
-            ok = w.write_bytes(name_ptr, op.name_len);
-          } else {
-            const bool neg = (op.offset_or_imm < 0ll);
-            const uint64_t mag = neg
-                ? (static_cast<uint64_t>(-(op.offset_or_imm + 1ll)) + 1ull)
-                : static_cast<uint64_t>(op.offset_or_imm);
-            ok = w.write_bytes("((uint8_t*)", 11u) &&
-                 w.write_bytes(name_ptr, op.name_len) &&
-                 w.write_bytes(neg ? " - " : " + ", 3u) &&
-                 w.write_hex_u64(mag, true) &&
-                 w.write_char(')');
+        bool target_is_u8 = !has_target;
+        if (has_target && op.field_len == 7u && field_ptr != nullptr) {
+          static const char kU8[] = "uint8_t";
+          target_is_u8 = true;
+          for (uint32_t ci = 0u; ci < 7u; ++ci) {
+            if (field_ptr[ci] != kU8[ci]) { target_is_u8 = false; break; }
           }
         }
-        if (ok) ok = w.write_char(')');
+        if (op.offset_or_imm != 0ll && target_is_u8 &&
+            ((op.flags & HEX_TYPED_EMIT_FLAG_JS_PARITY) == 0u)) {
+          // Avoid redundant double `((uint8_t*)((uint8_t*)p + off))`.
+          const bool neg = (op.offset_or_imm < 0ll);
+          const uint64_t mag = neg
+              ? (static_cast<uint64_t>(-(op.offset_or_imm + 1ll)) + 1ull)
+              : static_cast<uint64_t>(op.offset_or_imm);
+          ok = w.write_bytes("((uint8_t*)", 11u) &&
+               w.write_bytes(name_ptr, op.name_len) &&
+               w.write_bytes(neg ? " - " : " + ", 3u) &&
+               w.write_hex_u64(mag, true) &&
+               w.write_char(')');
+        } else {
+          ok = w.write_bytes("((", 2u);
+          if (ok) {
+            ok = has_target ? w.write_bytes(field_ptr, op.field_len)
+                            : w.write_cstr("uint8_t");
+          }
+          if (ok) ok = w.write_bytes("*)", 2u);
+          if (ok) {
+            if (op.offset_or_imm == 0ll) {
+              ok = w.write_bytes(name_ptr, op.name_len);
+            } else {
+              const bool neg = (op.offset_or_imm < 0ll);
+              const uint64_t mag = neg
+                  ? (static_cast<uint64_t>(-(op.offset_or_imm + 1ll)) + 1ull)
+                  : static_cast<uint64_t>(op.offset_or_imm);
+              ok = w.write_bytes("((uint8_t*)", 11u) &&
+                   w.write_bytes(name_ptr, op.name_len) &&
+                   w.write_bytes(neg ? " - " : " + ", 3u) &&
+                   w.write_hex_u64(mag, true) &&
+                   w.write_char(')');
+            }
+          }
+          if (ok) ok = w.write_char(')');
+        }
         break;
       }
       case HEX_EMIT_TOK_ASM_ISLAND: {

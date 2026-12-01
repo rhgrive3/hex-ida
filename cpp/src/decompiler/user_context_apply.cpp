@@ -179,16 +179,19 @@ static inline const char* resolve_var_rename_with_cxx(
 struct LocalStructBinding {
   char var_name[HEX_USER_CTX_IDENT_CAP];
   char struct_name[HEX_USER_CTX_SYMBOL_CAP];
+  char base_var[HEX_USER_CTX_IDENT_CAP];
   uint16_t var_len;
   uint16_t struct_len;
+  uint16_t base_var_len;
+  int32_t base_offset;
 };
 
 struct LocalStructBindings {
-  static constexpr uint32_t kMax = 32u;
+  static constexpr uint32_t kMax = 48u;
   LocalStructBinding entries[kMax];
   uint32_t count = 0u;
 
-  const char* lookup(const char* var, uint32_t vlen, uint32_t* out_slen) const {
+  const LocalStructBinding* lookup_entry(const char* var, uint32_t vlen) const {
     if (!var || vlen == 0u) return nullptr;
     for (uint32_t i = 0u; i < count; ++i) {
       if (entries[i].var_len == vlen) {
@@ -196,18 +199,49 @@ struct LocalStructBindings {
         for (uint32_t k = 0u; k < vlen; ++k) {
           if (entries[i].var_name[k] != var[k]) { eq = false; break; }
         }
-        if (eq) {
-          if (out_slen) *out_slen = entries[i].struct_len;
-          return entries[i].struct_name;
-        }
+        if (eq) return &entries[i];
       }
     }
     return nullptr;
   }
 
-  void bind(const char* var, uint32_t vlen, const char* st, uint32_t slen) {
+  const char* lookup(const char* var, uint32_t vlen, uint32_t* out_slen) const {
+    const LocalStructBinding* e = lookup_entry(var, vlen);
+    if (!e || e->base_var_len > 0u) return nullptr;
+    if (out_slen) *out_slen = e->struct_len;
+    return e->struct_name;
+  }
+
+  void invalidate_dependents(const char* var, uint32_t vlen) {
+    if (!var || vlen == 0u) return;
+    uint32_t dst_i = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+      bool dep = false;
+      if (entries[i].base_var_len == vlen) {
+        dep = true;
+        for (uint32_t k = 0u; k < vlen; ++k) {
+          if (entries[i].base_var[k] != var[k]) { dep = false; break; }
+        }
+      }
+      if (!dep) {
+        if (dst_i != i) entries[dst_i] = entries[i];
+        ++dst_i;
+      }
+    }
+    count = dst_i;
+  }
+
+  void bind_shifted(
+      const char* var,
+      uint32_t vlen,
+      const char* st,
+      uint32_t slen,
+      const char* base_v,
+      uint32_t bvlen,
+      int32_t base_off) {
     if (!var || vlen == 0u || vlen >= HEX_USER_CTX_IDENT_CAP) return;
     if (!st || slen == 0u || slen >= HEX_USER_CTX_SYMBOL_CAP) return;
+    if (bvlen >= HEX_USER_CTX_IDENT_CAP) return;
     for (uint32_t i = 0u; i < count; ++i) {
       if (entries[i].var_len == vlen) {
         bool eq = true;
@@ -218,6 +252,10 @@ struct LocalStructBindings {
           for (uint32_t k = 0u; k < slen; ++k) entries[i].struct_name[k] = st[k];
           entries[i].struct_name[slen] = '\0';
           entries[i].struct_len = static_cast<uint16_t>(slen);
+          for (uint32_t k = 0u; k < bvlen; ++k) entries[i].base_var[k] = base_v[k];
+          entries[i].base_var[bvlen] = '\0';
+          entries[i].base_var_len = static_cast<uint16_t>(bvlen);
+          entries[i].base_offset = base_off;
           return;
         }
       }
@@ -230,6 +268,14 @@ struct LocalStructBindings {
     for (uint32_t k = 0u; k < slen; ++k) dst.struct_name[k] = st[k];
     dst.struct_name[slen] = '\0';
     dst.struct_len = static_cast<uint16_t>(slen);
+    for (uint32_t k = 0u; k < bvlen; ++k) dst.base_var[k] = base_v[k];
+    dst.base_var[bvlen] = '\0';
+    dst.base_var_len = static_cast<uint16_t>(bvlen);
+    dst.base_offset = base_off;
+  }
+
+  void bind(const char* var, uint32_t vlen, const char* st, uint32_t slen) {
+    bind_shifted(var, vlen, st, slen, "", 0u, 0);
   }
 };
 
@@ -256,12 +302,33 @@ static bool extract_struct_name_from_type(
   }
   while (b > a && (is_space(ty[b - 1u]) || ty[b - 1u] == '*')) --b;
   if (a >= b || !is_alpha(ty[a])) return false;
+  uint32_t angle_depth = 0u;
   for (uint32_t k = a; k < b; ++k) {
-    if (!is_ident_char(ty[k]) && ty[k] != ':') return false;
+    const char c = ty[k];
+    if (c == '<') { ++angle_depth; continue; }
+    if (c == '>') {
+      if (angle_depth == 0u) return false;
+      --angle_depth;
+      continue;
+    }
+    if (angle_depth > 0u && (c == ',' || c == ' ' || c == '*')) continue;
+    if (!is_ident_char(c) && c != ':') return false;
   }
+  if (angle_depth != 0u) return false;
   *out_ptr = ty + a;
   *out_len = b - a;
   return true;
+}
+
+static inline uint32_t count_pointer_stars(const char* ty, uint32_t len) {
+  uint32_t stars = 0u;
+  uint32_t angle_depth = 0u;
+  for (uint32_t k = 0u; k < len; ++k) {
+    if (ty[k] == '<') ++angle_depth;
+    else if (ty[k] == '>' && angle_depth > 0u) --angle_depth;
+    else if (angle_depth == 0u && ty[k] == '*') ++stars;
+  }
+  return stars;
 }
 
 static bool ctx_has_struct_name(const UserDecompileContext& ctx, const char* st, uint32_t slen) {
@@ -1103,10 +1170,35 @@ static const char* resolve_var_struct_name(
       if (const char* st = local_structs->lookup(renamed, cstr_len(renamed), out_slen)) return st;
     }
   }
+  // Reverse var_renames lookup: when DWARF param/var name (e.g. `p`, `head`, `s`) was already
+  // emitted before user_context_apply, map `new_name -> old_name` (e.g. `p -> a1`) to find its struct.
+  for (uint32_t j = 0u; j < ctx.var_rename_count; ++j) {
+    if (ctx.var_renames[j].new_len == vlen) {
+      bool eq = true;
+      for (uint32_t k = 0u; k < vlen; ++k) {
+        if (ctx.var_renames[j].new_name[k] != vname[k]) { eq = false; break; }
+      }
+      if (eq) {
+        if (const char* st = find_in_ctx(ctx.var_renames[j].orig_name, ctx.var_renames[j].orig_len)) {
+          return st;
+        }
+        if (local_structs) {
+          if (const char* st = local_structs->lookup(
+                  ctx.var_renames[j].orig_name, ctx.var_renames[j].orig_len, out_slen)) {
+            return st;
+          }
+        }
+      }
+    }
+  }
+  if (str_eq(vname, vlen, "this_val")) {
+    if (const char* st = find_in_ctx("this", 4u)) return st;
+    if (const char* st = find_in_ctx("a1", 2u)) return st;
+  }
   if (ctx.has_cxx_this_class() &&
       (str_eq(vname, vlen, "a1") || str_eq(vname, vlen, "x0") ||
        str_eq(vname, vlen, "rdi") || str_eq(vname, vlen, "rcx") ||
-       str_eq(vname, vlen, "this"))) {
+       str_eq(vname, vlen, "this") || str_eq(vname, vlen, "this_val"))) {
     *out_slen = ctx.cxx_this_class_len;
     return ctx.cxx_this_class;
   }
@@ -1209,11 +1301,11 @@ static uint32_t try_rewrite_struct_deref(
   uint32_t a = bare_zero_ident ? bare_a : (expr_open + 1u);
   uint32_t b = bare_zero_ident ? bare_b : expr_close;
 
-  // Decompose additive terms: base_var + optional scaled index + summed constant offsets.
-  // Also handles nested `((uintptr_t)p + c1) + c2` while preserving PR #9857 stride safety:
-  // never strip a leading cast `(T)` before splitting on top-level `+`, because in C `(T)p + off`
+  // Decompose additive/subtractive terms: base_var + optional scaled index +/- summed constant offsets.
+  // Also handles nested `((uintptr_t)p + c1) - c2` while preserving PR #9857 stride safety:
+  // never strip a leading cast `(T)` before splitting on top-level `+`/`-`, because in C `(T)p + off`
   // binds as `((T)p) + off` and non-1-byte-stride pointer casts must be rejected.
-  uint32_t offset = 0u;
+  int64_t signed_offset = 0;
   bool has_scaled = false;
   bool has_addition = false;
   uint32_t idx_a = 0u, idx_b = 0u, stride = 0u;
@@ -1221,31 +1313,41 @@ static uint32_t try_rewrite_struct_deref(
 
   for (uint32_t peel = 0u; peel < 8u; ++peel) {
     strip_outer_parens(line, &base_a, &base_b);
-    // Split `base_a..base_b` on top-level `+` into up to 8 terms.
+    // Split `base_a..base_b` on top-level binary `+` or `-` into up to 8 terms.
     uint32_t term_s[8];
     uint32_t term_e[8];
+    bool term_neg[8];
     uint32_t tcnt = 0u;
     {
       uint32_t d = 0u;
       uint32_t ts = base_a;
+      bool cur_neg = false;
       for (uint32_t k = base_a; k < base_b; ++k) {
         if (line[k] == '(') ++d;
         else if (line[k] == ')' && d > 0u) --d;
-        else if (d == 0u && line[k] == '+') {
+        else if (d == 0u && (line[k] == '+' || line[k] == '-')) {
+          if (line[k] == '-' && k + 1u < base_b && line[k + 1u] == '>') continue;  // `->`
+          // Ensure non-empty LHS term so unary +/- is not treated as binary.
+          uint32_t non_ws = ts;
+          while (non_ws < k && is_space(line[non_ws])) ++non_ws;
+          if (non_ws >= k) continue;
           if (tcnt >= 7u) return 0u;
           term_s[tcnt] = ts;
           term_e[tcnt] = k;
+          term_neg[tcnt] = cur_neg;
           ++tcnt;
+          cur_neg = (line[k] == '-');
           ts = k + 1u;
         }
       }
       term_s[tcnt] = ts;
       term_e[tcnt] = base_b;
+      term_neg[tcnt] = cur_neg;
       ++tcnt;
     }
     if (tcnt <= 1u) {
-      // No top-level `+`: peel a single leading cast wrapping the entire sub-expression
-      // (e.g. `(uintptr_t)(p + 8)` or `(const uint8_t *)p`), enforcing byte-stride if `+` was seen.
+      // No top-level `+`/`-`: peel a single leading cast wrapping the entire sub-expression
+      // (e.g. `(uintptr_t)(p + 8)` or `(const uint8_t *)p`), enforcing byte-stride if `+`/`-` was seen.
       if (base_a < base_b && line[base_a] == '(') {
         uint32_t d = 1u;
         uint32_t close = base_a + 1u;
@@ -1278,19 +1380,24 @@ static uint32_t try_rewrite_struct_deref(
       uint32_t ta = term_s[ti], tb = term_e[ti];
       uint32_t cval = 0u;
       if (parse_u32_lit_with_suffix(line, ta, tb, &cval)) {
-        if (cval > 0xFFFFFFFFu - offset) return 0u;
-        offset += cval;
+        if (term_neg[ti]) {
+          signed_offset -= static_cast<int64_t>(cval);
+        } else {
+          signed_offset += static_cast<int64_t>(cval);
+        }
         continue;
       }
-      uint32_t sia = 0u, sib = 0u, sst = 0u;
-      if (!has_scaled && parse_scaled_index_term(line, ta, tb, &sia, &sib, &sst)) {
-        has_scaled = true;
-        idx_a = sia;
-        idx_b = sib;
-        stride = sst;
-        continue;
+      if (!term_neg[ti]) {
+        uint32_t sia = 0u, sib = 0u, sst = 0u;
+        if (!has_scaled && parse_scaled_index_term(line, ta, tb, &sia, &sib, &sst)) {
+          has_scaled = true;
+          idx_a = sia;
+          idx_b = sib;
+          stride = sst;
+          continue;
+        }
       }
-      if (rem_idx < 8u) return 0u;  // More than one non-constant, non-scaled base term.
+      if (term_neg[ti] || rem_idx < 8u) return 0u;
       rem_idx = ti;
     }
     if (rem_idx >= 8u) return 0u;
@@ -1308,10 +1415,28 @@ static uint32_t try_rewrite_struct_deref(
   }
   const uint32_t vlen = vb - va;
 
+  const char* emit_var_ptr = line + va;
+  uint32_t emit_var_len = vlen;
   const char* renamed = resolve_var_rename_with_cxx(ctx, line + va, vlen, cxx_rename_a1, cxx_rename_x0);
   uint32_t slen = 0u;
   const char* st = resolve_var_struct_name(ctx, local_structs, line + va, vlen, renamed, &slen);
+
+  // Check shifted-pointer local binding (e.g. `v6 = (uintptr_t)p + 48; ... *(T*)((uintptr_t)v6 - 48)`).
+  if ((!st || slen == 0u) && local_structs && !has_scaled) {
+    const LocalStructBinding* sh = local_structs->lookup_entry(line + va, vlen);
+    if (!sh && renamed) sh = local_structs->lookup_entry(renamed, cstr_len(renamed));
+    if (sh && sh->base_var_len > 0u) {
+      signed_offset += static_cast<int64_t>(sh->base_offset);
+      st = sh->struct_name;
+      slen = sh->struct_len;
+      emit_var_ptr = sh->base_var;
+      emit_var_len = sh->base_var_len;
+      renamed = resolve_var_rename_with_cxx(ctx, emit_var_ptr, emit_var_len, cxx_rename_a1, cxx_rename_x0);
+    }
+  }
   if (!st || slen == 0u) return 0u;
+  if (signed_offset < 0 || signed_offset > 0xFFFFFFFFll) return 0u;
+  const uint32_t offset = static_cast<uint32_t>(signed_offset);
 
   char path_buf[256];
   OutBuf path_out{path_buf, static_cast<uint32_t>(sizeof(path_buf)), 0u, false};
@@ -1321,7 +1446,7 @@ static uint32_t try_rewrite_struct_deref(
     if (resolve_dynamic_embedded_array(
             ctx, st, slen, offset, stride, line + idx_a, idx_b - idx_a, deref_w, deref_fp, path_out)) {
       if (renamed) out.put_cstr(renamed);
-      else out.put_bytes(line + va, vlen);
+      else out.put_bytes(emit_var_ptr, emit_var_len);
       out.put_bytes("->", 2u);
       out.put_bytes(path_buf, path_out.len);
       return q - pos;
@@ -1332,7 +1457,7 @@ static uint32_t try_rewrite_struct_deref(
     if (max_end > 0u && offset < stride && stride >= max_end && stride <= aligned_end &&
         resolve_struct_field_path(ctx, st, slen, offset, deref_w, deref_fp, 0u, path_out)) {
       if (renamed) out.put_cstr(renamed);
-      else out.put_bytes(line + va, vlen);
+      else out.put_bytes(emit_var_ptr, emit_var_len);
       out.put_ch('[');
       out.put_bytes(line + idx_a, idx_b - idx_a);
       out.put_bytes("].", 2u);
@@ -1349,7 +1474,7 @@ static uint32_t try_rewrite_struct_deref(
   if (renamed) {
     out.put_cstr(renamed);
   } else {
-    out.put_bytes(line + va, vlen);
+    out.put_bytes(emit_var_ptr, emit_var_len);
   }
   out.put_bytes("->", 2u);
   out.put_bytes(path_buf, path_out.len);
@@ -2224,33 +2349,148 @@ static void try_propagate_assign_struct_binding(
   uint32_t i = 0u;
   while (i < len && is_space(line[i])) ++i;
   if (i >= len || !is_alpha(line[i])) return;
-  uint32_t lhs_end = i;
-  while (lhs_end < len && is_ident_char(line[lhs_end])) ++lhs_end;
-  if (is_control_keyword(line + i, lhs_end - i)) return;
-  uint32_t eq = lhs_end;
-  while (eq < len && is_space(line[eq])) ++eq;
-  if (eq >= len || line[eq] != '=' || (eq + 1u < len && line[eq + 1u] == '=')) return;
-  uint32_t semi = eq + 1u;
+
+  // Locate first top-level `=` (not `==`, `!=`, `<=`, `>=`) before `;`.
+  uint32_t semi = i;
   while (semi < len && line[semi] != ';') ++semi;
   if (semi >= len) return;
+  uint32_t eq = semi;
+  {
+    uint32_t d = 0u;
+    for (uint32_t k = i; k < semi; ++k) {
+      if (line[k] == '(') ++d;
+      else if (line[k] == ')' && d > 0u) --d;
+      else if (d == 0u && line[k] == '=') {
+        const char prev = (k > i) ? line[k - 1u] : '\0';
+        const char next = (k + 1u < semi) ? line[k + 1u] : '\0';
+        if (next != '=' && prev != '!' && prev != '<' && prev != '>' &&
+            prev != '+' && prev != '-' && prev != '*' && prev != '/' &&
+            prev != '&' && prev != '|' && prev != '^') {
+          eq = k;
+          break;
+        }
+      }
+    }
+  }
+  if (eq >= semi) return;
+
+  // Extract LHS identifier immediately before `=`.
+  // Supports both bare `lhs = rhs;` and typed decl `uint64 this_val = (uint64)this;`.
+  uint32_t lhs_end = eq;
+  while (lhs_end > i && is_space(line[lhs_end - 1u])) --lhs_end;
+  uint32_t lhs_start = lhs_end;
+  while (lhs_start > i && is_ident_char(line[lhs_start - 1u])) --lhs_start;
+  if (lhs_start >= lhs_end || !is_alpha(line[lhs_start])) return;
+  if (is_control_keyword(line + lhs_start, lhs_end - lhs_start)) return;
+  if (lhs_start > i) {
+    // Prefix before `lhs_start` must be a clean C type declaration (no `->`, `.`, `[`, `(`).
+    uint32_t first_end = i;
+    while (first_end < lhs_start && is_ident_char(line[first_end])) ++first_end;
+    if (is_control_keyword(line + i, first_end - i)) return;
+    for (uint32_t k = i; k < lhs_start; ++k) {
+      const char c = line[k];
+      if (!is_ident_char(c) && !is_space(c) && c != '*' && c != ':') return;
+    }
+  }
+
+  const char* lhs_ptr = line + lhs_start;
+  const uint32_t lhs_len = lhs_end - lhs_start;
+  // Invalidate any shifted-pointer binding whose base_var is being reassigned.
+  local_structs->invalidate_dependents(lhs_ptr, lhs_len);
 
   uint32_t ra = eq + 1u, rb = semi;
   strip_outer_parens(line, &ra, &rb);
-  // Allow optional `+ const_off` for embedded struct pointer derivation (`v3 = (uint8_t *)v1 + 8;`).
-  // Check top-level `+` before stripping leading casts so `(uint32_t *)v1 + 8` is rejected.
-  uint32_t add_off = 0u;
-  uint32_t plus_pos = rb;
+  if (ra >= rb) return;
+
+  // Case A: Pointer-field dereference propagation: `v4 = *(const uint64 *)((const uint8_t *)v2 + 8);`
+  // or `v4 = *(uint64 *)(v2);` where the accessed field is a single-level pointer to a known struct.
+  if (line[ra] == '*') {
+    uint32_t p = ra + 1u;
+    while (p < rb && is_space(line[p])) ++p;
+    if (p < rb && line[p] == '(') {
+      uint32_t d = 1u;
+      uint32_t q = p + 1u;
+      bool has_star = false;
+      while (q < rb && d > 0u) {
+        if (line[q] == '(') ++d;
+        else if (line[q] == ')') --d;
+        else if (line[q] == '*') has_star = true;
+        ++q;
+      }
+      if (d == 0u && has_star) {
+        uint32_t ea = q, eb = rb;
+        strip_outer_parens(line, &ea, &eb);
+        uint32_t deref_off = 0u;
+        uint32_t plus_pos = eb;
+        {
+          uint32_t pd = 0u;
+          for (uint32_t k = ea; k < eb; ++k) {
+            if (line[k] == '(') ++pd;
+            else if (line[k] == ')' && pd > 0u) --pd;
+            else if (pd == 0u && line[k] == '+') { plus_pos = k; break; }
+          }
+        }
+        bool ok_deref = true;
+        if (plus_pos < eb) {
+          if (!parse_u32_lit_with_suffix(line, plus_pos + 1u, eb, &deref_off)) ok_deref = false;
+          eb = plus_pos;
+          if (ok_deref && !strip_casts_and_parens(line, &ea, &eb, true)) ok_deref = false;
+        } else {
+          if (!strip_casts_and_parens(line, &ea, &eb, false)) ok_deref = false;
+        }
+        if (ok_deref && ea < eb && is_alpha(line[ea])) {
+          bool all_id = true;
+          for (uint32_t k = ea; k < eb; ++k) {
+            if (!is_ident_char(line[k])) { all_id = false; break; }
+          }
+          if (all_id) {
+            const char* sren = resolve_var_rename_with_cxx(ctx, line + ea, eb - ea, cxx_rename_a1, cxx_rename_x0);
+            uint32_t sslen = 0u;
+            const char* sst = resolve_var_struct_name(ctx, local_structs, line + ea, eb - ea, sren, &sslen);
+            if (sst && sslen > 0u) {
+              const StructFieldEntry* f = ctx.lookup_struct_field_by_struct(sst, sslen, deref_off);
+              if (f && count_pointer_stars(f->field_type, f->type_len) == 1u) {
+                const char* target_st = nullptr;
+                uint32_t target_len = 0u;
+                if (extract_struct_name_from_type(f->field_type, f->type_len, &target_st, &target_len) &&
+                    ctx_has_struct_name(ctx, target_st, target_len)) {
+                  local_structs->bind(lhs_ptr, lhs_len, target_st, target_len);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Case B: Direct copy or shifted pointer derivation (`v3 = (uint8_t *)v1 + 8;` / `v6 = (uintptr_t)p + 48;`).
+  // Check top-level `+`/`-` before stripping leading casts so `(uint32_t *)v1 + 8` is rejected.
+  int32_t add_off = 0;
+  uint32_t op_pos = rb;
+  bool is_sub = false;
   {
     uint32_t d = 0u;
     for (uint32_t k = ra; k < rb; ++k) {
       if (line[k] == '(') ++d;
       else if (line[k] == ')' && d > 0u) --d;
-      else if (d == 0u && line[k] == '+') { plus_pos = k; break; }
+      else if (d == 0u && (line[k] == '+' || line[k] == '-')) {
+        if (line[k] == '-' && k + 1u < rb && line[k + 1u] == '>') continue;
+        uint32_t non_ws = ra;
+        while (non_ws < k && is_space(line[non_ws])) ++non_ws;
+        if (non_ws >= k) continue;
+        op_pos = k;
+        is_sub = (line[k] == '-');
+        break;
+      }
     }
   }
-  if (plus_pos < rb) {
-    if (!parse_u32_lit_with_suffix(line, plus_pos + 1u, rb, &add_off)) return;
-    rb = plus_pos;
+  if (op_pos < rb) {
+    uint32_t mag = 0u;
+    if (!parse_u32_lit_with_suffix(line, op_pos + 1u, rb, &mag) || mag > 0x7FFFFFFFu) return;
+    add_off = is_sub ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
+    rb = op_pos;
     if (!strip_casts_and_parens(line, &ra, &rb, true)) return;
   } else {
     if (!strip_casts_and_parens(line, &ra, &rb, false)) return;
@@ -2264,20 +2504,32 @@ static void try_propagate_assign_struct_binding(
   const char* st = resolve_var_struct_name(ctx, local_structs, line + ra, rb - ra, src_ren, &slen);
   if (!st || slen == 0u) return;
 
-  if (add_off > 0u) {
-    // Only propagate `+ add_off` when `add_off` lands on an embedded (non-pointer) struct member.
-    const StructFieldEntry* f = ctx.lookup_struct_field_by_struct(st, slen, add_off);
-    if (!f || type_has_pointer_star(f->field_type, f->type_len)) return;
-    const char* sub_st = nullptr;
-    uint32_t sub_len = 0u;
-    if (!extract_struct_name_from_type(f->field_type, f->type_len, &sub_st, &sub_len) ||
-        !ctx_has_struct_name(ctx, sub_st, sub_len)) {
-      return;
-    }
-    st = sub_st;
-    slen = sub_len;
+  if (add_off == 0) {
+    local_structs->bind(lhs_ptr, lhs_len, st, slen);
+    return;
   }
-  local_structs->bind(line + i, lhs_end - i, st, slen);
+  if (add_off > 0) {
+    // If `add_off` lands directly on an embedded (non-pointer) struct member, bind to that sub-struct.
+    const StructFieldEntry* f = ctx.lookup_struct_field_by_struct(st, slen, static_cast<uint32_t>(add_off));
+    if (f && !type_has_pointer_star(f->field_type, f->type_len)) {
+      const char* sub_st = nullptr;
+      uint32_t sub_len = 0u;
+      if (extract_struct_name_from_type(f->field_type, f->type_len, &sub_st, &sub_len) &&
+          ctx_has_struct_name(ctx, sub_st, sub_len)) {
+        local_structs->bind(lhs_ptr, lhs_len, sub_st, sub_len);
+        return;
+      }
+    }
+  }
+  // Otherwise record a shifted-pointer binding (e.g. `v6 = (uintptr_t)p + 48;`)
+  // so subsequent `*(T*)((uintptr_t)v6 - 48)` resolves cleanly to `p->field`.
+  bool same_var = (lhs_len == (rb - ra));
+  for (uint32_t k = 0u; same_var && k < lhs_len; ++k) {
+    if (lhs_ptr[k] != line[ra + k]) same_var = false;
+  }
+  if (!same_var) {
+    local_structs->bind_shifted(lhs_ptr, lhs_len, st, slen, line + ra, rb - ra, add_off);
+  }
 }
 
 }  // namespace
