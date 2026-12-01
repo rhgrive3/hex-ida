@@ -149,6 +149,7 @@ struct LabelRefSet {
   static constexpr uint32_t kCap = 256u;
   uint32_t offs[kCap];
   uint32_t lens[kCap];
+  uint32_t refs[kCap];
   uint32_t count;
   bool overflow;
 
@@ -165,7 +166,10 @@ struct LabelRefSet {
         for (uint32_t k = 0u; k < len; ++k) {
           if (src[offs[i] + k] != src[off + k]) { eq = false; break; }
         }
-        if (eq) return true;
+        if (eq) {
+          ++refs[i];
+          return true;
+        }
       }
     }
     if (count >= kCap) {
@@ -174,19 +178,69 @@ struct LabelRefSet {
     }
     offs[count] = off;
     lens[count] = len;
+    refs[count] = 1u;
     ++count;
     return true;
   }
 
-  bool contains(const char* src, uint32_t off, uint32_t len) const {
+  uint32_t ref_count(const char* src, uint32_t off, uint32_t len) const {
     for (uint32_t i = 0u; i < count; ++i) {
       if (lens[i] == len) {
         bool eq = true;
         for (uint32_t k = 0u; k < len; ++k) {
           if (src[offs[i] + k] != src[off + k]) { eq = false; break; }
         }
-        if (eq) return true;
+        if (eq) return refs[i];
       }
+    }
+    return 0u;
+  }
+
+  bool contains(const char* src, uint32_t off, uint32_t len) const {
+    return ref_count(src, off, len) > 0u;
+  }
+};
+
+struct ReturnLabelTable {
+  static constexpr uint32_t kCap = 64u;
+  uint32_t lb_off[kCap];
+  uint32_t lb_len[kCap];
+  uint32_t ret_off[kCap];
+  uint32_t ret_len[kCap];
+  uint32_t lb_line_start[kCap];
+  bool drop_dead_target[kCap];
+  uint32_t count;
+
+  void reset() { count = 0u; }
+
+  void add(uint32_t l_off, uint32_t l_len, uint32_t r_off, uint32_t r_len,
+           uint32_t l_line_start, bool drop_dead) {
+    if (count >= kCap || l_len == 0u || r_len == 0u) return;
+    lb_off[count] = l_off;
+    lb_len[count] = l_len;
+    ret_off[count] = r_off;
+    ret_len[count] = r_len;
+    lb_line_start[count] = l_line_start;
+    drop_dead_target[count] = drop_dead;
+    ++count;
+  }
+
+  int32_t find(const char* src, uint32_t off, uint32_t len) const {
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (lb_len[i] == len) {
+        bool eq = true;
+        for (uint32_t k = 0u; k < len; ++k) {
+          if (src[lb_off[i] + k] != src[off + k]) { eq = false; break; }
+        }
+        if (eq) return static_cast<int32_t>(i);
+      }
+    }
+    return -1;
+  }
+
+  bool should_drop_line(uint32_t line_start) const {
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (drop_dead_target[i] && lb_line_start[i] == line_start) return true;
     }
     return false;
   }
@@ -428,6 +482,164 @@ inline void collect_label_refs(const char* src, uint32_t len, LabelRefSet& refs)
   }
 }
 
+inline bool is_simple_return_line(const char* s, uint32_t t0, uint32_t t1) {
+  if (t1 < t0 + 7u || t1 - t0 > 160u || s[t1 - 1u] != ';') return false;
+  if (!(s[t0] == 'r' && s[t0 + 1u] == 'e' && s[t0 + 2u] == 't' &&
+        s[t0 + 3u] == 'u' && s[t0 + 4u] == 'r' && s[t0 + 5u] == 'n')) return false;
+  if (s[t0 + 6u] != ';' && !is_ws(s[t0 + 6u])) return false;
+  bool in_str = false;
+  bool in_chr = false;
+  for (uint32_t k = t0; k < t1 - 1u; ++k) {
+    const char ch = s[k];
+    if (in_str) {
+      if (ch == '\\' && k + 1u < t1) { ++k; continue; }
+      if (ch == '"') in_str = false;
+      continue;
+    }
+    if (in_chr) {
+      if (ch == '\\' && k + 1u < t1) { ++k; continue; }
+      if (ch == '\'') in_chr = false;
+      continue;
+    }
+    if (ch == '"') { in_str = true; continue; }
+    if (ch == '\'') { in_chr = true; continue; }
+    if (ch == '/' && k + 1u < t1 && (s[k + 1u] == '/' || s[k + 1u] == '*')) return false;
+    if (ch == ';' || ch == '{' || ch == '}') return false;
+  }
+  return !in_str && !in_chr;
+}
+
+inline bool is_terminating_stmt_line(const char* s, uint32_t t0, uint32_t t1) {
+  if (t1 <= t0 || s[t1 - 1u] != ';') return false;
+  if (is_simple_return_line(s, t0, t1)) return true;
+  uint32_t dummy_off = 0u, dummy_len = 0u;
+  if (match_goto_line(s, t0, t1, &dummy_off, &dummy_len)) return true;
+  if (t1 - t0 == 19u && slice_eq(s, t0, 19u, "__stack_chk_fail();")) return true;
+  return false;
+}
+
+// Collect single-ref top-level (brace_depth == 1) `L: return expr;` targets.
+inline void collect_return_labels(
+    const char* src,
+    uint32_t len,
+    const LabelRefSet& label_refs,
+    ReturnLabelTable& rlt) {
+  rlt.reset();
+  if (label_refs.overflow) return;
+  int32_t brace_depth = 0;
+  bool in_blk_cmt = false;
+  bool prev_terminated = false;
+  uint32_t pos = 0u;
+  while (pos < len) {
+    const uint32_t ls = pos;
+    while (pos < len && src[pos] != '\n') ++pos;
+    const uint32_t le = pos;
+    if (pos < len && src[pos] == '\n') ++pos;
+    uint32_t t0 = ls;
+    while (t0 < le && is_ws(src[t0])) ++t0;
+    uint32_t t1 = le;
+    while (t1 > t0 && (is_ws(src[t1 - 1u]) || src[t1 - 1u] == '\r')) --t1;
+
+    if (!in_blk_cmt && brace_depth == 1 && t1 > t0) {
+      uint32_t lb_off = 0u, lb_len = 0u;
+      if (match_label_line(src, t0, t1, &lb_off, &lb_len) &&
+          label_refs.ref_count(src, lb_off, lb_len) == 1u) {
+        // Peek next non-blank line
+        uint32_t peek = pos;
+        uint32_t nt0 = 0u, nt1 = 0u;
+        bool found_next = false;
+        while (peek < len) {
+          const uint32_t nls = peek;
+          while (peek < len && src[peek] != '\n') ++peek;
+          const uint32_t nle = peek;
+          if (peek < len && src[peek] == '\n') ++peek;
+          nt0 = nls;
+          while (nt0 < nle && is_ws(src[nt0])) ++nt0;
+          nt1 = nle;
+          while (nt1 > nt0 && (is_ws(src[nt1 - 1u]) || src[nt1 - 1u] == '\r')) --nt1;
+          if (nt0 < nt1) { found_next = true; break; }
+        }
+        if (found_next && is_simple_return_line(src, nt0, nt1)) {
+          rlt.add(lb_off, lb_len, nt0, nt1 - nt0, ls, prev_terminated);
+        }
+      }
+    }
+
+    if (t1 > t0 && !in_blk_cmt && src[t0] != '#') {
+      prev_terminated = is_terminating_stmt_line(src, t0, t1);
+    }
+
+    bool in_str = false;
+    bool in_chr = false;
+    for (uint32_t k = ls; k < le; ++k) {
+      const char ch = src[k];
+      if (in_blk_cmt) {
+        if (ch == '*' && k + 1u < le && src[k + 1u] == '/') { in_blk_cmt = false; ++k; }
+        continue;
+      }
+      if (in_str) {
+        if (ch == '\\' && k + 1u < le) { ++k; continue; }
+        if (ch == '"') in_str = false;
+        continue;
+      }
+      if (in_chr) {
+        if (ch == '\\' && k + 1u < le) { ++k; continue; }
+        if (ch == '\'') in_chr = false;
+        continue;
+      }
+      if (ch == '"') { in_str = true; continue; }
+      if (ch == '\'') { in_chr = true; continue; }
+      if (ch == '/' && k + 1u < le) {
+        if (src[k + 1u] == '/') break;
+        if (src[k + 1u] == '*') { in_blk_cmt = true; ++k; continue; }
+      }
+      if (ch == '{') ++brace_depth;
+      else if (ch == '}' && brace_depth > 0) --brace_depth;
+    }
+  }
+}
+
+// Match single-line `if (cond) goto L;` (not followed by else on same line).
+inline bool match_if_goto_line(
+    const char* s, uint32_t t0, uint32_t t1,
+    uint32_t* cond_end_after_paren, uint32_t* lb_off, uint32_t* lb_len) {
+  if (t1 < t0 + 12u || s[t1 - 1u] != ';') return false;
+  if (!(s[t0] == 'i' && s[t0 + 1u] == 'f')) return false;
+  uint32_t p = t0 + 2u;
+  while (p < t1 && is_ws(s[p])) ++p;
+  if (p >= t1 || s[p] != '(') return false;
+  uint32_t dep = 1u;
+  uint32_t q = p + 1u;
+  bool in_str = false, in_chr = false;
+  while (q < t1 && dep > 0u) {
+    const char ch = s[q];
+    if (in_str) {
+      if (ch == '\\' && q + 1u < t1) { ++q; }
+      else if (ch == '"') in_str = false;
+    } else if (in_chr) {
+      if (ch == '\\' && q + 1u < t1) { ++q; }
+      else if (ch == '\'') in_chr = false;
+    } else if (ch == '"') {
+      in_str = true;
+    } else if (ch == '\'') {
+      in_chr = true;
+    } else if (ch == '(') {
+      ++dep;
+    } else if (ch == ')') {
+      --dep;
+      if (dep == 0u) break;
+    }
+    ++q;
+  }
+  if (dep != 0u || q >= t1) return false;
+  const uint32_t after_paren = q + 1u;
+  uint32_t g = after_paren;
+  while (g < t1 && is_ws(s[g])) ++g;
+  if (!match_goto_line(s, g, t1, lb_off, lb_len)) return false;
+  *cond_end_after_paren = after_paren;
+  return true;
+}
+
 // Rewrite strictly C11-safe redundant casts within a single statement line [line_start, line_end).
 // Preserves strings, comments, (uintptr_t), pointer casts, and width/sign-changing casts.
 inline bool emit_cleaned_line(
@@ -543,14 +755,53 @@ inline bool emit_cleaned_line(
             // Ensure ident is not followed by `(` (function call), `[`, `.`, `->`, `++`, `--`
             uint32_t nxt = id1;
             while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+            const bool is_shift_lhs =
+                (nxt + 1u < line_end) &&
+                ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
+                 (src[nxt] == '>' && src[nxt + 1u] == '>'));
             const bool safe_follow =
-                (nxt == line_end) ||
-                (src[nxt] != '(' && src[nxt] != '[' && src[nxt] != '.' &&
-                 !(src[nxt] == '-' && nxt + 1u < line_end && src[nxt + 1u] == '>'));
+                !is_shift_lhs &&
+                ((nxt == line_end) ||
+                 (src[nxt] != '(' && src[nxt] != '[' && src[nxt] != '.' &&
+                  !(src[nxt] == '-' && nxt + 1u < line_end && src[nxt + 1u] == '>')));
             if (safe_follow && vt.get(src, id0, id1 - id0) == cast_kind) {
               *any_changed = true;
               i = id0;
               continue;
+            }
+          }
+          // Subcase B3: small non-negative decimal integer literal `(T)0` / `(T)1` .. `(T)255`
+          // Protect shift LHS, bitwise NOT/unary minus, and 64-bit casts in call arguments (varargs ABI).
+          if (q < line_end && src[q] >= '0' && src[q] <= '9') {
+            uint32_t d1 = q;
+            uint32_t val = 0u;
+            while (d1 < line_end && src[d1] >= '0' && src[d1] <= '9') {
+              val = val * 10u + static_cast<uint32_t>(src[d1] - '0');
+              if (val > 255u) break;
+              ++d1;
+            }
+            if (val <= 255u && d1 > q && (d1 == line_end || !is_ident_char(src[d1]))) {
+              uint32_t nxt = d1;
+              while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+              const bool is_shift_lhs =
+                  (nxt + 1u < line_end) &&
+                  ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
+                   (src[nxt] == '>' && src[nxt + 1u] == '>'));
+              const bool bad_follow =
+                  is_shift_lhs ||
+                  (nxt < line_end && (src[nxt] == '/' || src[nxt] == '%'));
+              uint32_t prv = i;
+              while (prv > line_start && is_ws(src[prv - 1u])) --prv;
+              const char p_ch = (prv > line_start) ? src[prv - 1u] : '\0';
+              const bool safe_64_ctx =
+                  (cast_kind != SK_U64 && cast_kind != SK_I64) ||
+                  (p_ch == '=' && (prv < line_start + 2u || src[prv - 2u] != '=')) ||
+                  (prv >= line_start + 6u && slice_eq(src, prv - 6u, 6u, "return"));
+              if (!bad_follow && p_ch != '~' && p_ch != '-' && safe_64_ctx) {
+                *any_changed = true;
+                i = q;
+                continue;
+              }
             }
           }
         }
@@ -576,6 +827,9 @@ static bool apply_c11_safe_post_pass(
 
   LabelRefSet label_refs;
   collect_label_refs(src, src_len, label_refs);
+
+  ReturnLabelTable ret_labels;
+  collect_return_labels(src, src_len, label_refs, ret_labels);
 
   VarTypeTable vt;
   vt.reset();
@@ -683,6 +937,25 @@ static bool apply_c11_safe_post_pass(
             (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "static")) ||
             (t1 - t0 >= 6u && slice_eq(src, t0, 6u, "extern"))));
 
+    // 0. Drop dead `L: return expr;` whose sole `goto L;` was inlined (when non-fallthrough).
+    if (ret_labels.should_drop_line(line_start)) {
+      // Also advance past the immediately following `return expr;` line
+      while (pos < src_len) {
+        const uint32_t nls = pos;
+        while (pos < src_len && src[pos] != '\n') ++pos;
+        const uint32_t nle = pos;
+        if (pos < src_len && src[pos] == '\n') ++pos;
+        uint32_t nt0 = nls;
+        while (nt0 < nle && is_ws(src[nt0])) ++nt0;
+        uint32_t nt1 = nle;
+        while (nt1 > nt0 && (is_ws(src[nt1 - 1u]) || src[nt1 - 1u] == '\r')) --nt1;
+        if (nt0 < nt1) break;
+      }
+      any_changed = true;
+      prev_was_braceless_ctrl = false;
+      continue;
+    }
+
     // 1. Drop unreferenced standalone labels (only if label_refs did not overflow).
     if (!in_blk_cmt && !label_refs.overflow && brace_depth > 0 && t1 > t0) {
       uint32_t lb_off = 0u, lb_len = 0u;
@@ -690,6 +963,36 @@ static bool apply_c11_safe_post_pass(
           !label_refs.contains(src, lb_off, lb_len)) {
         any_changed = true;
         continue;
+      }
+    }
+
+    // 1b. Fold `if (cond) goto L;` -> `if (cond) return expr;` and `goto L;` -> `return expr;`
+    //     for single-ref top-level `L: return expr;` targets.
+    if (!in_blk_cmt && brace_depth > 0 && ret_labels.count > 0u && t1 > t0) {
+      uint32_t cond_after = 0u, lb_off = 0u, lb_len = 0u;
+      if (match_if_goto_line(src, t0, t1, &cond_after, &lb_off, &lb_len)) {
+        const int32_t ridx = ret_labels.find(src, lb_off, lb_len);
+        if (ridx >= 0) {
+          if (!emit_sl(src + line_start, cond_after - line_start) ||
+              !emit_cs(" ") ||
+              !emit_sl(src + ret_labels.ret_off[ridx], ret_labels.ret_len[ridx]) ||
+              (has_nl && !emit_cs("\n"))) return false;
+          any_changed = true;
+          prev_was_braceless_ctrl = false;
+          continue;
+        }
+      }
+      uint32_t gt_off = 0u, gt_len = 0u;
+      if (match_goto_line(src, t0, t1, &gt_off, &gt_len)) {
+        const int32_t ridx = ret_labels.find(src, gt_off, gt_len);
+        if (ridx >= 0) {
+          if (!emit_sl(src + line_start, t0 - line_start) ||
+              !emit_sl(src + ret_labels.ret_off[ridx], ret_labels.ret_len[ridx]) ||
+              (has_nl && !emit_cs("\n"))) return false;
+          any_changed = true;
+          prev_was_braceless_ctrl = false;
+          continue;
+        }
       }
     }
 
