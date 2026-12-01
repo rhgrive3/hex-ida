@@ -32,11 +32,19 @@ struct DecodedCmp {
   uint64_t imm;
 };
 
+enum class ArithKind : uint8_t {
+  AddSub = 0,
+  Lsl1 = 1,    // 2 * rn
+  MovImm = 2,  // constant (signed for 32-bit/64-bit, e.g. -1 for MOVN #0)
+  MovReg = 3,  // passthrough rn
+};
+
 struct DecodedArith {
   bool valid;
   bool is_64;
   bool is_sub;
   bool is_imm;
+  ArithKind kind;
   uint8_t rd;
   uint8_t rn;
   uint8_t rm;
@@ -181,13 +189,71 @@ static DecodedArith decode_arith(uint32_t w) {
     const uint32_t rn = (w >> 5) & 0x1fu;
     const uint32_t rm = (w >> 16) & 0x1fu;
     if (rd == 31u || rn == 31u || rm == 31u) return out;
+    const bool is_sub = ((w >> 30) & 1u) != 0u;
     out.valid = true;
     out.is_64 = ((w >> 31) & 1u) != 0u;
-    out.is_sub = ((w >> 30) & 1u) != 0u;
+    out.is_sub = is_sub;
     out.is_imm = false;
+    out.kind = (!is_sub && rn == rm) ? ArithKind::Lsl1 : ArithKind::AddSub;
     out.rd = static_cast<uint8_t>(rd);
     out.rn = static_cast<uint8_t>(rn);
     out.rm = static_cast<uint8_t>(rm);
+    out.imm = 0u;
+    return out;
+  }
+  // LSL #1 (UBFM alias: 32-bit 0x531f7800, 64-bit 0xd37ff800) -> 2 * rn
+  if ((w & 0xfffffc00u) == 0x531f7800u || (w & 0xfffffc00u) == 0xd37ff800u) {
+    const uint32_t rd = w & 0x1fu;
+    const uint32_t rn = (w >> 5) & 0x1fu;
+    if (rd == 31u || rn == 31u) return out;
+    out.valid = true;
+    out.is_64 = ((w & 0xfffffc00u) == 0xd37ff800u);
+    out.is_sub = false;
+    out.is_imm = false;
+    out.kind = ArithKind::Lsl1;
+    out.rd = static_cast<uint8_t>(rd);
+    out.rn = static_cast<uint8_t>(rn);
+    out.rm = 0u;
+    out.imm = 0u;
+    return out;
+  }
+  // MOVZ / MOVN immediate (including MOVN w0, #0 -> -1)
+  if ((w & 0x7f800000u) == 0x52800000u || (w & 0x7f800000u) == 0x12800000u) {
+    const bool is_64 = ((w >> 31) & 1u) != 0u;
+    const bool is_movn = ((w & 0x7f800000u) == 0x12800000u);
+    const uint32_t hw = (w >> 21) & 3u;
+    if (!is_64 && hw >= 2u) return out;
+    const uint32_t rd = w & 0x1fu;
+    if (rd == 31u) return out;
+    const uint64_t shifted = static_cast<uint64_t>((w >> 5) & 0xffffu) << (hw * 16u);
+    uint64_t val = shifted;
+    if (is_movn) {
+      val = is_64 ? ~shifted : static_cast<uint64_t>(static_cast<uint32_t>(~static_cast<uint32_t>(shifted)));
+    }
+    out.valid = true;
+    out.is_64 = is_64;
+    out.is_sub = false;
+    out.is_imm = true;
+    out.kind = ArithKind::MovImm;
+    out.rd = static_cast<uint8_t>(rd);
+    out.rn = 0u;
+    out.rm = 0u;
+    out.imm = val;
+    return out;
+  }
+  // MOV (register) = ORR rd, wzr/xzr, rm
+  if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) {
+    const uint32_t rd = w & 0x1fu;
+    const uint32_t rm = (w >> 16) & 0x1fu;
+    if (rd == 31u) return out;
+    out.valid = true;
+    out.is_64 = ((w >> 31) & 1u) != 0u;
+    out.is_sub = false;
+    out.is_imm = (rm == 31u);
+    out.kind = (rm == 31u) ? ArithKind::MovImm : ArithKind::MovReg;
+    out.rd = static_cast<uint8_t>(rd);
+    out.rn = (rm == 31u) ? 0u : static_cast<uint8_t>(rm);
+    out.rm = 0u;
     out.imm = 0u;
     return out;
   }
@@ -330,6 +396,24 @@ struct EmitWriter {
     while (n > 0u) put_char(tmp[--n]);
   }
 
+  void put_i64_dec(int64_t v) {
+    if (v < 0) {
+      put_char('-');
+      const uint64_t mag = static_cast<uint64_t>(-(v + 1)) + 1ULL;
+      put_u64_dec(mag);
+    } else {
+      put_u64_dec(static_cast<uint64_t>(v));
+    }
+  }
+
+  void put_signed_const(uint64_t v, bool is_64) {
+    if (!is_64) {
+      put_i64_dec(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(v))));
+    } else {
+      put_i64_dec(static_cast<int64_t>(v));
+    }
+  }
+
   void put_u64_hex_lower(uint64_t v) {
     static const char kHex[] = "0123456789abcdef";
     char tmp[16];
@@ -405,6 +489,19 @@ static void emit_typedef_prelude(
 }
 
 static void emit_arith_rhs_params(EmitWriter& w, const DecodedArith& op) {
+  if (op.kind == ArithKind::Lsl1) {
+    w.put_cstr("2 * ");
+    w.put_param_name(op.rn);
+    return;
+  }
+  if (op.kind == ArithKind::MovImm) {
+    w.put_signed_const(op.imm, op.is_64);
+    return;
+  }
+  if (op.kind == ArithKind::MovReg) {
+    w.put_param_name(op.rn);
+    return;
+  }
   w.put_param_name(op.rn);
   w.put_cstr(op.is_sub ? " - " : " + ");
   if (op.is_imm) {
@@ -461,10 +558,10 @@ static HexStatus try_emit_if_else(
   };
   if (!track_param(cmp.rn)) return HEX_ERR_UNSUPPORTED;
   if (!cmp.is_imm && !track_param(cmp.rm)) return HEX_ERR_UNSUPPORTED;
-  if (!track_param(fall.rn)) return HEX_ERR_UNSUPPORTED;
-  if (!fall.is_imm && !track_param(fall.rm)) return HEX_ERR_UNSUPPORTED;
-  if (!track_param(taken.rn)) return HEX_ERR_UNSUPPORTED;
-  if (!taken.is_imm && !track_param(taken.rm)) return HEX_ERR_UNSUPPORTED;
+  if (fall.kind != ArithKind::MovImm && !track_param(fall.rn)) return HEX_ERR_UNSUPPORTED;
+  if (fall.kind == ArithKind::AddSub && !fall.is_imm && !track_param(fall.rm)) return HEX_ERR_UNSUPPORTED;
+  if (taken.kind != ArithKind::MovImm && !track_param(taken.rn)) return HEX_ERR_UNSUPPORTED;
+  if (taken.kind == ArithKind::AddSub && !taken.is_imm && !track_param(taken.rm)) return HEX_ERR_UNSUPPORTED;
 
   const uint32_t param_count = static_cast<uint32_t>(max_param) + 1u;
   const bool ret_is_64 = fall.is_64;
@@ -486,15 +583,23 @@ static HexStatus try_emit_if_else(
   EmitWriter w{};
   w.init(text_buf, text_cap, lm_buf, lm_cap);
 
+  // Choose clean parameter/local type matching width & signedness so branch
+  // conditions and returns need no redundant (uint32_t)/(uint64)/(int32_t) casts.
+  const bool all_32 = !ret_is_64 && !cmp.is_64;
+  const bool all_64 = ret_is_64 && cmp.is_64;
+  const bool elide_cmp_cast = (all_32 || (all_64 && !cmp_signed));
+  const char* param_ty = all_32 ? (cmp_signed ? "int32 " : "uint32_t ") : "uint64 ";
+  const char* phi_ty = ret_is_64 ? "uint64 " : "int32 ";
+
   if (js_parity) {
     emit_typedef_prelude(
         w,
-        !ret_is_64,
-        true,
-        !cmp.is_64 && cmp_signed,
-        !cmp.is_64 && !cmp_signed,
-        cmp.is_64 && cmp_signed,
-        cmp.is_64 && !cmp_signed);
+        !ret_is_64 || (all_32 && cmp_signed),
+        ret_is_64 || !all_32,
+        !elide_cmp_cast && !cmp.is_64 && cmp_signed,
+        (all_32 && !cmp_signed) || (!elide_cmp_cast && !cmp.is_64 && !cmp_signed),
+        !elide_cmp_cast && cmp.is_64 && cmp_signed,
+        !elide_cmp_cast && cmp.is_64 && !cmp_signed);
   }
 
   // Signature line
@@ -507,20 +612,22 @@ static HexStatus try_emit_if_else(
   } else {
     for (uint32_t p = 0u; p < param_count; ++p) {
       if (p > 0u) w.put_cstr(", ");
-      w.put_cstr("uint64 ");
+      w.put_cstr(param_ty);
       w.put_param_name(static_cast<uint8_t>(p));
     }
   }
   w.put_cstr(")\n{\n");
 
   // Local phi declaration
-  w.put_cstr("    uint64 phi_46;\n");
+  w.put_cstr("    ");
+  w.put_cstr(phi_ty);
+  w.put_cstr("phi_46;\n");
 
   // if (<cond>) {
   w.map_addr(0u, base_addr + 0u);
   w.map_addr(0u, base_addr + 4u);
   w.put_cstr("    if (");
-  const char* cast = cast_for_cmp(cmp.is_64, cbr.cond);
+  const char* cast = elide_cmp_cast ? "" : cast_for_cmp(cmp.is_64, cbr.cond);
   w.put_cstr(cast);
   w.put_param_name(cmp.rn);
   w.put_char(' ');
@@ -667,10 +774,10 @@ static HexStatus try_emit_counting_while(
   // Header cmp must reference at least one loop-carried register on LHS.
   if (!is_phi_reg(cmp.rn)) return HEX_ERR_UNSUPPORTED;
   if (!cmp.is_imm && !check_op_reg(cmp.rm)) return HEX_ERR_UNSUPPORTED;
-  if (!check_op_reg(body0.rn)) return HEX_ERR_UNSUPPORTED;
-  if (!body0.is_imm && !check_op_reg(body0.rm)) return HEX_ERR_UNSUPPORTED;
-  if (!check_op_reg(body1.rn)) return HEX_ERR_UNSUPPORTED;
-  if (!body1.is_imm && !check_op_reg(body1.rm)) return HEX_ERR_UNSUPPORTED;
+  if (body0.kind != ArithKind::MovImm && !check_op_reg(body0.rn)) return HEX_ERR_UNSUPPORTED;
+  if (body0.kind == ArithKind::AddSub && !body0.is_imm && !check_op_reg(body0.rm)) return HEX_ERR_UNSUPPORTED;
+  if (body1.kind != ArithKind::MovImm && !check_op_reg(body1.rn)) return HEX_ERR_UNSUPPORTED;
+  if (body1.kind == ArithKind::AddSub && !body1.is_imm && !check_op_reg(body1.rm)) return HEX_ERR_UNSUPPORTED;
 
   const CmpCond while_cond = invert_cond(exit_cbr.cond);
   const char* while_op = cond_op_str(while_cond);
@@ -694,15 +801,20 @@ static HexStatus try_emit_counting_while(
   EmitWriter w{};
   w.init(text_buf, text_cap, lm_buf, lm_cap);
 
+  const bool all_32 = !ret_is_64 && !cmp.is_64 && !body0.is_64 && !body1.is_64;
+  const bool all_64 = ret_is_64 && cmp.is_64;
+  const bool elide_cmp_cast = (all_32 || (all_64 && !cmp_signed));
+  const char* loop_ty = all_32 ? (cmp_signed ? "int32 " : "uint32_t ") : "uint64 ";
+
   if (js_parity) {
     emit_typedef_prelude(
         w,
-        !ret_is_64,
-        true,
-        !cmp.is_64 && cmp_signed,
-        !cmp.is_64 && !cmp_signed,
-        cmp.is_64 && cmp_signed,
-        cmp.is_64 && !cmp_signed);
+        !ret_is_64 || (all_32 && cmp_signed),
+        ret_is_64 || !all_32,
+        !elide_cmp_cast && !cmp.is_64 && cmp_signed,
+        (all_32 && !cmp_signed) || (!elide_cmp_cast && !cmp.is_64 && !cmp_signed),
+        !elide_cmp_cast && cmp.is_64 && cmp_signed,
+        !elide_cmp_cast && cmp.is_64 && !cmp_signed);
   }
 
   // Signature line
@@ -710,16 +822,24 @@ static HexStatus try_emit_counting_while(
   w.put_cstr(ret_is_64 ? "uint64 " : "int32 ");
   w.put_func_name(func_name, func_name_len, base_addr);
   w.put_char('(');
-  for (uint32_t p = 0u; p < param_count; ++p) {
-    if (p > 0u) w.put_cstr(", ");
-    w.put_cstr("uint64 ");
-    w.put_param_name(static_cast<uint8_t>(p));
+  if (param_count == 0u) {
+    w.put_cstr("void");
+  } else {
+    for (uint32_t p = 0u; p < param_count; ++p) {
+      if (p > 0u) w.put_cstr(", ");
+      w.put_cstr(loop_ty);
+      w.put_param_name(static_cast<uint8_t>(p));
+    }
   }
   w.put_cstr(")\n{\n");
 
   // Local phi declarations (ordered by register number: r_lo -> phi_77, r_hi -> phi_86)
-  w.put_cstr("    uint64 phi_77;\n");
-  w.put_cstr("    uint64 phi_86;\n");
+  w.put_cstr("    ");
+  w.put_cstr(loop_ty);
+  w.put_cstr("phi_77;\n");
+  w.put_cstr("    ");
+  w.put_cstr(loop_ty);
+  w.put_cstr("phi_86;\n");
 
   // Initializations in phi order
   w.map_addr(0u, base_addr + static_cast<uint64_t>(init_lo_idx) * 4u);
@@ -739,7 +859,7 @@ static HexStatus try_emit_counting_while(
   w.map_addr(1u, base_addr + 8u);
   w.map_addr(1u, base_addr + 12u);
   w.put_cstr("    while (");
-  const char* cast = cast_for_cmp(cmp.is_64, while_cond);
+  const char* cast = elide_cmp_cast ? "" : cast_for_cmp(cmp.is_64, while_cond);
   w.put_cstr(cast);
   emit_loop_reg_name(w, cmp.rn, r_lo, r_hi);
   w.put_char(' ');
@@ -760,15 +880,27 @@ static HexStatus try_emit_counting_while(
   w.map_addr(2u, base_addr + 20u);
   w.map_addr(2u, base_addr + 24u);
   w.put_cstr("        ");
+  auto emit_loop_rhs = [&](const DecodedArith& op) {
+    if (op.kind == ArithKind::Lsl1) {
+      w.put_cstr("2 * ");
+      emit_loop_reg_name(w, op.rn, r_lo, r_hi);
+    } else if (op.kind == ArithKind::MovImm) {
+      w.put_signed_const(op.imm, op.is_64);
+    } else if (op.kind == ArithKind::MovReg) {
+      emit_loop_reg_name(w, op.rn, r_lo, r_hi);
+    } else {
+      emit_loop_reg_name(w, op.rn, r_lo, r_hi);
+      w.put_cstr(op.is_sub ? " - " : " + ");
+      if (op.is_imm) {
+        w.put_u64_dec(op.imm);
+      } else {
+        emit_loop_reg_name(w, op.rm, r_lo, r_hi);
+      }
+    }
+  };
   emit_loop_reg_name(w, body0.rd, r_lo, r_hi);
   w.put_cstr(" = ");
-  emit_loop_reg_name(w, body0.rn, r_lo, r_hi);
-  w.put_cstr(body0.is_sub ? " - " : " + ");
-  if (body0.is_imm) {
-    w.put_u64_dec(body0.imm);
-  } else {
-    emit_loop_reg_name(w, body0.rm, r_lo, r_hi);
-  }
+  emit_loop_rhs(body0);
   w.put_cstr(";\n");
 
   // Loop body statement 2 (words[5])
@@ -778,13 +910,7 @@ static HexStatus try_emit_counting_while(
   w.put_cstr("        ");
   emit_loop_reg_name(w, body1.rd, r_lo, r_hi);
   w.put_cstr(" = ");
-  emit_loop_reg_name(w, body1.rn, r_lo, r_hi);
-  w.put_cstr(body1.is_sub ? " - " : " + ");
-  if (body1.is_imm) {
-    w.put_u64_dec(body1.imm);
-  } else {
-    emit_loop_reg_name(w, body1.rm, r_lo, r_hi);
-  }
+  emit_loop_rhs(body1);
   w.put_cstr(";\n");
 
   // continue;
