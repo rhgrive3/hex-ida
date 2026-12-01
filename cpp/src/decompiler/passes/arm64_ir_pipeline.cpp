@@ -3000,6 +3000,21 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg,
         return;
       }
       if (ins.op == OP_LSR) {
+        const uint32_t bits = w32 ? 32u : 64u;
+        if (!ctx.readable_view && s1.op == OP_CONST &&
+            !expr_is_strict_unsigned(ctx, ins.src0, ins.width)) {
+          const uint32_t sh = static_cast<uint32_t>(s1.imm & sh_mask);
+          if (sh >= 1u && sh < bits) {
+            const uint64_t mask = (bits - sh == 64u) ? ~0ULL : ((1ULL << (bits - sh)) - 1ULL);
+            w.putc('(');
+            emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
+            w.puts(" >> ");
+            w.put_u64_dec(sh);
+            w.puts(") & ");
+            w.put_const(mask, ins.width);
+            return;
+          }
+        }
         emit_unsigned_operand(ctx, w, ins.src0, ins.width, dg);
       } else if (ins.op == OP_SHL && !w32 && ctx.insts[ins.src0].width != 64u) {
         ctx.used_types |= kTypeU64;
@@ -3572,6 +3587,50 @@ static void emit_region(
       }
       const int32_t loop_exit = ctx.find_single_loop_exit(hdr_loop);
       const BlockTerm& htm = ctx.terms[ub];
+
+      // Pattern 1b: clean `do { ... } while (cond);` for single-block self-loops
+      // when the loop condition does not read any OP_PHI defined in `ub`.
+      if ((htm.op == TERM_COND_FLAG || htm.op == TERM_COND_ZERO || htm.op == TERM_COND_BIT) &&
+          (htm.succ_true == blk || htm.succ_false == blk) &&
+          htm.succ_true != htm.succ_false) {
+        const bool cont_on_true = (htm.succ_true == blk);
+        const int32_t exit_blk = cont_on_true ? htm.succ_false : htm.succ_true;
+        if (exit_blk == loop_exit || loop_exit < 0) {
+          auto reads_blk_phi = [&](auto& self, uint32_t vid, uint32_t depth) -> bool {
+            if (vid == kNoVal || vid >= ctx.num_insts || depth > 16u) return false;
+            const IrInst& vi = ctx.insts[vid];
+            if (vi.op == OP_PHI && vi.block == ub) return true;
+            if (!vi.inlined) return false;
+            return self(self, vi.src0, depth + 1u) ||
+                   self(self, vi.src1, depth + 1u) ||
+                   self(self, vi.src2, depth + 1u);
+          };
+          bool cond_uses_phi = false;
+          if (htm.op == TERM_COND_FLAG) {
+            const IrInst& fl = ctx.insts[htm.val];
+            cond_uses_phi = reads_blk_phi(reads_blk_phi, fl.src0, 0u) ||
+                            reads_blk_phi(reads_blk_phi, fl.src1, 0u);
+          } else {
+            cond_uses_phi = reads_blk_phi(reads_blk_phi, htm.val, 0u);
+          }
+          if (!cond_uses_phi) {
+            ctx.blk_emitted[ub] = 1u;
+            w.put_indent(indent);
+            w.puts("do {\n");
+            w.mark_line(ub, ctx.blk_addr[ub]);
+            emit_block_stmts(ctx, w, ub, indent + 1u);
+            emit_phi_copies(ctx, w, ub, blk, indent + 1u);
+            w.put_indent(indent);
+            w.puts("} while (");
+            emit_term_cond(ctx, w, htm, !cont_on_true);
+            w.puts(");\n");
+            w.mark_line(ub, htm.pc);
+            emit_phi_copies(ctx, w, ub, exit_blk, indent);
+            blk = exit_blk;
+            continue;
+          }
+        }
+      }
 
       // Pattern 1: clean `while (cond) { ... }` header
       if ((htm.op == TERM_COND_FLAG || htm.op == TERM_COND_ZERO || htm.op == TERM_COND_BIT) &&
