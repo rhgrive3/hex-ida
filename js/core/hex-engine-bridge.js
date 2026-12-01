@@ -2787,7 +2787,8 @@ function applyFunctionPrototypeToC(text, proto) {
 }
 
 export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
-  const target = `return ${oldCall};`;
+  const trimmedCall = String(oldCall).replace(/;\s*$/, '');
+  const target = `return ${trimmedCall};`;
   if (!text.includes(target)) return text;
   const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return text.replace(new RegExp(`(^|[^A-Za-z0-9_])(${escaped})`, 'gm'), (full, prefix, _m, offset, str) => {
