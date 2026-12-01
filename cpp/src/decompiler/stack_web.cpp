@@ -174,7 +174,9 @@ int32_t hex_stack_web_split(
     // Any dynamic indexed access (`sp + off + reg`), or any unknown-width range/raw escape,
     // may reach higher stack offsets v > u and must conservatively alias them.
     const bool is_unbounded_buf =
-        (accesses[i].flags & HEX_STACK_ACCESS_FLAG_INDEXED) != 0u ||
+        (accesses[i].flags &
+         (HEX_STACK_ACCESS_FLAG_INDEXED | HEX_STACK_ACCESS_FLAG_RETURNED_ADDR |
+          HEX_STACK_ACCESS_FLAG_DYNAMIC_SP)) != 0u ||
         (accesses[i].width_bytes == 0u &&
          (accesses[i].flags &
           (HEX_STACK_ACCESS_FLAG_RANGE_BUFFER | HEX_STACK_ACCESS_FLAG_ESCAPED)) != 0u);
@@ -275,7 +277,9 @@ int32_t hex_stack_web_split(
       if (acc.kind == HEX_STACK_ACCESS_ADDR_OF) {
         has_addr_of = true;
       }
-      if ((acc.flags & HEX_STACK_ACCESS_FLAG_ESCAPED) != 0u) {
+      if ((acc.flags &
+           (HEX_STACK_ACCESS_FLAG_ESCAPED | HEX_STACK_ACCESS_FLAG_RETURNED_ADDR |
+            HEX_STACK_ACCESS_FLAG_DYNAMIC_SP)) != 0u) {
         has_unbounded_escape = true;
       }
       if ((acc.flags & HEX_STACK_ACCESS_FLAG_INDEXED) != 0u) {

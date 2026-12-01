@@ -486,12 +486,35 @@ int32_t hex_region_promote_stack_webs(
   using hex::decompiler::passes::frame_util::classify_stack_web_emit_kind;
   using hex::decompiler::passes::frame_util::decode_stack_web_elem_width;
   using hex::decompiler::passes::frame_util::format_aligned_struct_local_decl;
-  using hex::decompiler::passes::frame_util::format_byref_scalar_decl;
   using hex::decompiler::passes::frame_util::format_typed_array_decl;
+  using hex::decompiler::passes::frame_util::format_var_stack_web;
+  using hex::decompiler::passes::frame_util::is_scalar_slot_width;
 
   uint32_t byref_count = 0u;
   uint32_t array_count = 0u;
   uint32_t decl_pos = 0u;
+
+  auto append_str = [&](const char* str, uint32_t len) -> bool {
+    if (len + 1u > out_decls_cap || decl_pos > out_decls_cap - len - 1u) {
+      out_decls_buf[decl_pos] = '\0';
+      if (out_decls_len != nullptr) *out_decls_len = decl_pos;
+      return false;
+    }
+    for (uint32_t c = 0u; c < len; ++c) out_decls_buf[decl_pos++] = str[c];
+    out_decls_buf[decl_pos] = '\0';
+    return true;
+  };
+  uint16_t group_width = 0u;
+  uint32_t group_count = 0u;
+  constexpr uint32_t kMaxScalarsPerLine = 4u;
+
+  auto flush_scalar_group = [&]() -> bool {
+    if (group_count == 0u) return true;
+    group_width = 0u;
+    group_count = 0u;
+    return append_str(";\n", 2u);
+  };
+
   for (uint32_t w = 0u; w < emitted_webs; ++w) {
     const HexStackWebEntry& entry = out_webs[w];
     const StackSlotEmitKind kind =
@@ -507,10 +530,12 @@ int32_t hex_region_promote_stack_webs(
       }
     }
 
-    // Emit individual scalar local declarations for Scalar/ByrefScalar webs,
-    // typed local arrays (`uint32_t arr_10[12] = {0};`) for TypedArray webs,
-    // and bounded byte arrays (`uint8_t arr_20[16] = {0};`) for StructLocal webs.
-    if (out_decls_buf != nullptr && out_decls_cap > 0u) {
+    if (out_decls_buf == nullptr || out_decls_cap == 0u) {
+      continue;
+    }
+
+    if (kind == StackSlotEmitKind::TypedArray || kind == StackSlotEmitKind::StructLocal) {
+      if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
       char line[64];
       uint32_t line_len = 0u;
       if (kind == StackSlotEmitKind::TypedArray) {
@@ -522,38 +547,61 @@ int32_t hex_region_promote_stack_webs(
             false,
             line,
             sizeof(line));
-      } else if (kind == StackSlotEmitKind::StructLocal) {
+      } else {
         line_len = format_aligned_struct_local_decl(
             static_cast<int64_t>(entry.stack_offset),
             entry.width_bytes,
             line,
             sizeof(line));
-      } else {
-        const bool need_zero_init =
-            !(kind == StackSlotEmitKind::Scalar &&
-              (entry.flags & HEX_STACK_WEB_FLAG_INIT_STORE) != 0u);
-        line_len = format_byref_scalar_decl(
-            static_cast<int64_t>(entry.stack_offset),
-            entry.width_bytes,
-            false,
-            line,
-            sizeof(line),
-            entry.web_id,
-            need_zero_init);
       }
       if (line_len > 0u) {
-        if (line_len + 2u > out_decls_cap || decl_pos > out_decls_cap - line_len - 2u) {
-          out_decls_buf[decl_pos] = '\0';
-          if (out_decls_len != nullptr) *out_decls_len = decl_pos;
+        if (!append_str(line, line_len) || !append_str("\n", 1u)) {
           return HEX_ERR_RESOURCE_LIMIT;
         }
-        for (uint32_t c = 0u; c < line_len; ++c) {
-          out_decls_buf[decl_pos++] = line[c];
-        }
-        out_decls_buf[decl_pos++] = '\n';
-        out_decls_buf[decl_pos] = '\0';
       }
+      continue;
     }
+
+    if (!is_scalar_slot_width(entry.width_bytes)) continue;
+
+    // Group consecutive same-width scalar declarations (up to 4 per line) to
+    // cut declaration line count (`uint32_t var_10, var_14 = 0;`) like IDA Pro.
+    if (group_count > 0u &&
+        (entry.width_bytes != group_width || group_count >= kMaxScalarsPerLine)) {
+      if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
+    }
+
+    if (group_count == 0u) {
+      const char* ctype = nullptr;
+      uint32_t tlen = 0u;
+      switch (entry.width_bytes) {
+        case 1u:  ctype = "uint8_t ";  tlen = 8u;  break;
+        case 2u:  ctype = "uint16_t "; tlen = 9u;  break;
+        case 4u:  ctype = "uint32_t "; tlen = 9u;  break;
+        case 8u:  ctype = "uint64_t "; tlen = 9u;  break;
+        case 16u: ctype = "uint128 ";  tlen = 8u;  break;
+        default:  break;
+      }
+      if (!ctype || !append_str(ctype, tlen)) return HEX_ERR_RESOURCE_LIMIT;
+      group_width = entry.width_bytes;
+    } else {
+      if (!append_str(", ", 2u)) return HEX_ERR_RESOURCE_LIMIT;
+    }
+
+    char name[48];
+    const uint32_t nlen = format_var_stack_web(
+        static_cast<int64_t>(entry.stack_offset), entry.web_id, name, sizeof(name));
+    if (nlen == 0u || !append_str(name, nlen)) return HEX_ERR_RESOURCE_LIMIT;
+    const bool need_zero_init =
+        !(kind == StackSlotEmitKind::Scalar &&
+          (entry.flags & HEX_STACK_WEB_FLAG_INIT_STORE) != 0u);
+    if (need_zero_init) {
+      if (!append_str(" = 0", 4u)) return HEX_ERR_RESOURCE_LIMIT;
+    }
+    group_count++;
+  }
+  if (out_decls_buf != nullptr && out_decls_cap > 0u) {
+    if (!flush_scalar_group()) return HEX_ERR_RESOURCE_LIMIT;
   }
 
   *out_web_count = emitted_webs;

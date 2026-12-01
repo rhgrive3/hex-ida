@@ -83,6 +83,8 @@ static const uint32_t HEX_STACK_ACCESS_FLAG_NONE = 0u;
 static const uint32_t HEX_STACK_ACCESS_FLAG_ESCAPED = 1u << 0;
 static const uint32_t HEX_STACK_ACCESS_FLAG_INDEXED = 1u << 1;
 static const uint32_t HEX_STACK_ACCESS_FLAG_RANGE_BUFFER = 1u << 2;
+static const uint32_t HEX_STACK_ACCESS_FLAG_RETURNED_ADDR = 1u << 3;
+static const uint32_t HEX_STACK_ACCESS_FLAG_DYNAMIC_SP = 1u << 4;
 
 static const uint16_t HEX_STACK_WEB_FLAG_NONE = 0u;
 static const uint16_t HEX_STACK_WEB_FLAG_ESCAPED = 1u << 0;
