@@ -1514,12 +1514,15 @@ function progressBox(parent, text) {
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
   parent.append(bar, meta);
+  let best = -1;
   return {
     bar, status, fill,
     set(p) {
       if (!p || !p.all) return;
-      const value = Math.max(0, Math.min(100, Math.round((p.done / p.all) * 100)));
-      if (!Number.isFinite(value)) return;
+      const raw = Math.max(0, Math.min(100, Math.round((p.done / p.all) * 100)));
+      if (!Number.isFinite(raw)) return;
+      const value = Math.max(best, raw);
+      best = value;
       bar.classList.remove('is-indeterminate');
       fill.style.width = value + '%';
       bar.setAttribute('aria-valuenow', String(value));
