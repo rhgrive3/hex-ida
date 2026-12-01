@@ -321,37 +321,33 @@ bool emit_expr_iterative(Arena& arena,
             }
           }
         }
-        const bool wrap = (t.parent_is_add != 0u);
-        if (wrap && !append_ch(out, '(')) return false;
-        if (e.bits == 32u) {
-          if (!append_cstr(out, e.disp == 0 ? "*(uint32_t *)" : "*(uint32_t *)(")) return false;
-        } else {
-          if (!append_cstr(out, e.disp == 0 ? "*(uint64 *)" : "*(uint64 *)(")) return false;
-        }
         if (e.lhs >= exprs.size() || exprs[e.lhs].kind != ExprKind::Param) return false;
-        if (!append_ch(out, 'a')) return false;
-        if (!append_u64_dec(out, static_cast<uint64_t>(exprs[e.lhs].param_idx) + 1ULL)) return false;
-        if (e.disp != 0) {
-          if (e.bits == 32u) {
-            if (e.disp > 0) {
-              if (!append_cstr(out, " + ")) return false;
-              if (!append_i64_dec(out, e.disp)) return false;
-            } else {
-              if (!append_cstr(out, " - ")) return false;
-              if (!append_u64_dec(out, static_cast<uint64_t>(-(e.disp + 1)) + 1ULL)) return false;
-            }
+        const uint64_t pnum = static_cast<uint64_t>(exprs[e.lhs].param_idx) + 1ULL;
+        if (e.disp == 0) {
+          const bool wrap = (t.parent_is_add != 0u);
+          if (wrap && !append_ch(out, '(')) return false;
+          if (!append_cstr(out, e.bits == 32u ? "*(uint32_t *)a" : "*(uint64 *)a")) return false;
+          if (!append_u64_dec(out, pnum)) return false;
+          if (wrap && !append_ch(out, ')')) return false;
+        } else {
+          const int64_t elem_sz = (e.bits == 32u) ? 4LL : 8LL;
+          if ((e.disp % elem_sz) == 0LL) {
+            if (!append_cstr(out, e.bits == 32u ? "((uint32_t *)a" : "((uint64 *)a")) return false;
+            if (!append_u64_dec(out, pnum)) return false;
+            if (!append_cstr(out, ")[")) return false;
+            if (!append_i64_dec(out, e.disp / elem_sz)) return false;
+            if (!append_ch(out, ']')) return false;
           } else {
-            if (e.disp > 0) {
-              if (!append_cstr(out, " + 0x")) return false;
-              if (!append_u64_hex(out, static_cast<uint64_t>(e.disp), true)) return false;
-            } else {
-              if (!append_cstr(out, " - 0x")) return false;
-              if (!append_u64_hex(out, static_cast<uint64_t>(-(e.disp + 1)) + 1ULL, true)) return false;
-            }
+            const bool wrap = (t.parent_is_add != 0u);
+            if (wrap && !append_ch(out, '(')) return false;
+            if (!append_cstr(out, e.bits == 32u ? "*(uint32_t *)&((uint8_t *)a" : "*(uint64 *)&((uint8_t *)a")) return false;
+            if (!append_u64_dec(out, pnum)) return false;
+            if (!append_cstr(out, ")[")) return false;
+            if (!append_i64_dec(out, e.disp)) return false;
+            if (!append_ch(out, ']')) return false;
+            if (wrap && !append_ch(out, ')')) return false;
           }
-          if (!append_ch(out, ')')) return false;
         }
-        if (wrap && !append_ch(out, ')')) return false;
         break;
       }
     }
@@ -525,6 +521,7 @@ HexStatus try_emit_arm64_memory(
   int64_t sp_delta = 0;
   bool has_mem_op = false;
   bool uses_u32_deref = false;
+  bool uses_u8_ptr = false;
   bool uses_uintptr = false;
   uint64_t r0_last_va = base_addr + static_cast<uint64_t>(word_count - 1u) * 4ULL;
 
@@ -696,6 +693,7 @@ HexStatus try_emit_arm64_memory(
         if (!read_reg(rn, &base_id)) return HEX_ERR_UNSUPPORTED;
         if (exprs[base_id].kind != ExprKind::Param) return HEX_ERR_UNSUPPORTED;
         uses_uintptr = true;
+        if (disp != 0 && (disp % (is64 ? 8LL : 4LL)) != 0LL) uses_u8_ptr = true;
         if (is64) {
           param_is_ptr64[exprs[base_id].param_idx] = true;
           if (!record_struct_field(structs, exprs[base_id].param_idx, static_cast<uint64_t>(disp))) {
@@ -757,6 +755,7 @@ HexStatus try_emit_arm64_memory(
         if (exprs[base_id].kind == ExprKind::Param) {
           const uint8_t bp = exprs[base_id].param_idx;
           uses_uintptr = true;
+          if (disp != 0 && (disp % (is64 ? 8LL : 4LL)) != 0LL) uses_u8_ptr = true;
           if (disp != 0) param_has_nonzero_disp[bp] = true;
           if (is64) {
             param_is_ptr64[bp] = true;
@@ -823,6 +822,7 @@ HexStatus try_emit_arm64_memory(
       has_mem_op = true;
       uses_uintptr = true;
       if (!is64) uses_u32_deref = true;
+      if ((disp % scale) != 0LL || ((disp + scale) % scale) != 0LL) uses_u8_ptr = true;
 
       ExprNode ln1{};
       ln1.kind = ExprKind::Load;
@@ -1090,6 +1090,9 @@ HexStatus try_emit_arm64_memory(
   if (need_uint64) {
     if (!append_cstr(text, "typedef __UINT64_TYPE__ uint64;") || !finish_line()) return HEX_ERR_OOM;
   }
+  if (uses_u8_ptr) {
+    if (!append_cstr(text, "typedef __UINT8_TYPE__ uint8_t;") || !finish_line()) return HEX_ERR_OOM;
+  }
   if (need_uint32_t) {
     if (!append_cstr(text, "typedef __UINT32_TYPE__ uint32_t;") || !finish_line()) return HEX_ERR_OOM;
   }
@@ -1210,21 +1213,26 @@ HexStatus try_emit_arm64_memory(
         return HEX_ERR_OOM;
       }
     } else {
-      if (st.bits == 32u) {
-        if (!append_cstr(text, st.disp == 0 ? "*(uint32_t *)" : "*(uint32_t *)(")) return HEX_ERR_OOM;
+      if (st.disp == 0) {
+        if (!append_cstr(text, st.bits == 32u ? "*(uint32_t *)" : "*(uint64 *)")) return HEX_ERR_OOM;
+        if (!emit_expr_iterative(emit_arena, exprs, st.base_expr, ptr_info, text)) return HEX_ERR_OOM;
       } else {
-        if (!append_cstr(text, st.disp == 0 ? "*(uint64 *)" : "*(uint64 *)(")) return HEX_ERR_OOM;
-      }
-      if (!emit_expr_iterative(emit_arena, exprs, st.base_expr, ptr_info, text)) return HEX_ERR_OOM;
-      if (st.disp != 0) {
-        if (st.bits == 32u) {
-          if (!append_cstr(text, " + ") || !append_i64_dec(text, st.disp)) return HEX_ERR_OOM;
+        const int64_t elem_sz = (st.bits == 32u) ? 4LL : 8LL;
+        if ((st.disp % elem_sz) == 0LL) {
+          if (!append_cstr(text, st.bits == 32u ? "((uint32_t *)" : "((uint64 *)")) return HEX_ERR_OOM;
+          if (!emit_expr_iterative(emit_arena, exprs, st.base_expr, ptr_info, text)) return HEX_ERR_OOM;
+          if (!append_cstr(text, ")[") || !append_i64_dec(text, st.disp / elem_sz) || !append_ch(text, ']')) {
+            return HEX_ERR_OOM;
+          }
         } else {
-          if (!append_cstr(text, " + 0x") || !append_u64_hex(text, static_cast<uint64_t>(st.disp), true)) {
+          if (!append_cstr(text, st.bits == 32u ? "*(uint32_t *)&((uint8_t *)" : "*(uint64 *)&((uint8_t *)")) {
+            return HEX_ERR_OOM;
+          }
+          if (!emit_expr_iterative(emit_arena, exprs, st.base_expr, ptr_info, text)) return HEX_ERR_OOM;
+          if (!append_cstr(text, ")[") || !append_i64_dec(text, st.disp) || !append_ch(text, ']')) {
             return HEX_ERR_OOM;
           }
         }
-        if (!append_ch(text, ')')) return HEX_ERR_OOM;
       }
       if (!append_cstr(text, " = ") ||
           !emit_expr_iterative(emit_arena, exprs, st.val_expr, ptr_info, text) ||
