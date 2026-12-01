@@ -377,6 +377,96 @@ inline uint32_t match_small_int_lit(const char* s, uint32_t q, uint32_t line_end
   return d;
 }
 
+// Helper: match `((T2 *)expr)[idx]` starting at pos q.
+// Returns index after `]` if T2 is a standard scalar kind, and sets out_kind = T2's ScalarKind; else 0.
+inline uint32_t match_indexed_ptr_deref(
+    const char* s, uint32_t q, uint32_t line_end, ScalarKind* out_kind) {
+  if (q >= line_end || s[q] != '(') return 0u;
+  uint32_t p = q + 1u;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p >= line_end || s[p] != '(') return 0u;
+  ++p;
+  while (p < line_end && is_ws(s[p])) ++p;
+  const uint32_t ty0 = p;
+  while (p < line_end && is_ident_char(s[p])) ++p;
+  const uint32_t ty_len = p - ty0;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (ty_len == 0u || p >= line_end || s[p] != '*') return 0u;
+  ++p;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p >= line_end || s[p] != ')') return 0u;
+  const ScalarKind k = parse_scalar_type(s, ty0, ty_len);
+  if (!is_std_scalar_kind(k)) return 0u;
+  // Scan to matching ')' of outer `((T2 *)expr)`
+  uint32_t dep = 1u;
+  uint32_t r = p + 1u;
+  bool in_s = false, in_c = false;
+  while (r < line_end && dep > 0u) {
+    const char ch = s[r];
+    if (in_s) { if (ch == '\\' && r + 1u < line_end) ++r; else if (ch == '"') in_s = false; }
+    else if (in_c) { if (ch == '\\' && r + 1u < line_end) ++r; else if (ch == '\'') in_c = false; }
+    else if (ch == '"') in_s = true;
+    else if (ch == '\'') in_c = true;
+    else if (ch == '(') ++dep;
+    else if (ch == ')') { --dep; if (dep == 0u) break; }
+    ++r;
+  }
+  if (dep != 0u || r >= line_end) return 0u;
+  uint32_t b = r + 1u;
+  while (b < line_end && is_ws(s[b])) ++b;
+  if (b >= line_end || s[b] != '[') return 0u;
+  uint32_t bdep = 1u;
+  uint32_t e = b + 1u;
+  in_s = false; in_c = false;
+  while (e < line_end && bdep > 0u) {
+    const char ch = s[e];
+    if (in_s) { if (ch == '\\' && e + 1u < line_end) ++e; else if (ch == '"') in_s = false; }
+    else if (in_c) { if (ch == '\\' && e + 1u < line_end) ++e; else if (ch == '\'') in_c = false; }
+    else if (ch == '"') in_s = true;
+    else if (ch == '\'') in_c = true;
+    else if (ch == '[') ++bdep;
+    else if (ch == ']') { --bdep; if (bdep == 0u) break; }
+    ++e;
+  }
+  if (bdep != 0u || e >= line_end) return 0u;
+  *out_kind = k;
+  return e + 1u;
+}
+
+// Helper: parse a simple operand in [p, end) that is guaranteed to have type target_kind (or small int literal).
+// Returns end index > p if matched, sets is_small_lit=true if it was a small non-negative int literal.
+inline uint32_t match_typed_operand(
+    const char* s, uint32_t p, uint32_t end, ScalarKind target_kind,
+    const VarTypeTable& vt, bool* is_small_lit) {
+  while (p < end && is_ws(s[p])) ++p;
+  if (p >= end) return 0u;
+  *is_small_lit = false;
+  if (s[p] >= '0' && s[p] <= '9') {
+    uint64_t val = 0ULL;
+    const uint32_t d = match_small_int_lit(s, p, end, &val);
+    if (d > p) { *is_small_lit = true; return d; }
+    return 0u;
+  }
+  if (s[p] == '(') {
+    ScalarKind idx_kind = SK_NONE;
+    const uint32_t d = match_indexed_ptr_deref(s, p, end, &idx_kind);
+    if (d > p && idx_kind == target_kind) return d;
+    return 0u;
+  }
+  if (is_ident_start(s[p])) {
+    uint32_t id1 = p + 1u;
+    while (id1 < end && is_ident_char(s[id1])) ++id1;
+    uint32_t nxt = id1;
+    while (nxt < end && is_ws(s[nxt])) ++nxt;
+    if (nxt < end && (s[nxt] == '(' || s[nxt] == '[' || s[nxt] == '.' ||
+        (s[nxt] == '-' && nxt + 1u < end && s[nxt + 1u] == '>'))) {
+      return 0u;
+    }
+    if (vt.get(s, p, id1 - p) == target_kind) return id1;
+  }
+  return 0u;
+}
+
 // Helper: match `(uintptr_t)` starting at '(' at pos i. Returns index after ')' or 0.
 inline uint32_t match_uintptr_cast(const char* s, uint32_t i, uint32_t line_end) {
   if (i >= line_end || s[i] != '(') return 0u;
@@ -950,10 +1040,17 @@ inline bool emit_cleaned_line(
           }
         }
 
-        // Case A2: `(T)*(T2 *)...` or `(T)(*(T2 *)...)` where T and T2 have identical ScalarKind -> drop outer `(T)`.
+        // Case A2: `(T)*(T2 *)...`, `(T)(*(T2 *)...)`, or `(T)((T2 *)...)[idx]` where T == T2 -> drop outer `(T)`.
         if (is_std_scalar_kind(cast_kind)) {
           uint32_t q = after_cast;
           while (q < line_end && is_ws(src[q])) ++q;
+          ScalarKind idx_kind = SK_NONE;
+          const uint32_t idx_end = match_indexed_ptr_deref(src, q, line_end, &idx_kind);
+          if (idx_end > q && idx_kind == cast_kind) {
+            *any_changed = true;
+            i = q;
+            continue;
+          }
           uint32_t star_pos = q;
           if (q < line_end && src[q] == '(') {
             uint32_t qp = q + 1u;
@@ -1012,10 +1109,52 @@ inline bool emit_cleaned_line(
                 (nxt + 1u < line_end) &&
                 ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
                  (src[nxt] == '>' && src[nxt + 1u] == '>'));
-            if (!is_shift_lhs && vt.get(src, id0, id1 - id0) == SK_UINTPTR) {
+            const ScalarKind vk = vt.get(src, id0, id1 - id0);
+            const bool safe_uptr_follow =
+                !is_shift_lhs &&
+                (nxt == line_end ||
+                 (src[nxt] != '(' && src[nxt] != '[' && src[nxt] != '.' &&
+                  !(src[nxt] == '-' && nxt + 1u < line_end && src[nxt + 1u] == '>')));
+            if (safe_uptr_follow && (vk == SK_UINTPTR || vk == SK_U64 || vk == SK_SIZE_T)) {
               *any_changed = true;
               i = id0;
               continue;
+            }
+          }
+          // `(uintptr_t)(x + off)` where x is SK_UINTPTR or SK_U64 and off is small int or SK_U64/SK_UINTPTR/SK_U32/SK_I32
+          if (q < line_end && src[q] == '(') {
+            uint32_t dep = 1u, cl = q + 1u;
+            bool in_s = false, in_c = false;
+            while (cl < line_end && dep > 0u) {
+              const char ch = src[cl];
+              if (in_s) { if (ch == '\\' && cl + 1u < line_end) ++cl; else if (ch == '"') in_s = false; }
+              else if (in_c) { if (ch == '\\' && cl + 1u < line_end) ++cl; else if (ch == '\'') in_c = false; }
+              else if (ch == '"') in_s = true;
+              else if (ch == '\'') in_c = true;
+              else if (ch == '(') ++dep;
+              else if (ch == ')') { --dep; if (dep == 0u) break; }
+              ++cl;
+            }
+            if (dep == 0u && cl < line_end) {
+              bool lit1 = false, lit2 = false;
+              uint32_t lhs_end = match_typed_operand(src, q + 1u, cl, SK_U64, vt, &lit1);
+              if (lhs_end == 0u) lhs_end = match_typed_operand(src, q + 1u, cl, SK_UINTPTR, vt, &lit1);
+              if (lhs_end > 0u && !lit1) {
+                uint32_t op_p = lhs_end;
+                while (op_p < cl && is_ws(src[op_p])) ++op_p;
+                if (op_p < cl && (src[op_p] == '+' || src[op_p] == '-')) {
+                  uint32_t rhs_end = match_typed_operand(src, op_p + 1u, cl, SK_U64, vt, &lit2);
+                  if (rhs_end == 0u) rhs_end = match_typed_operand(src, op_p + 1u, cl, SK_UINTPTR, vt, &lit2);
+                  if (rhs_end > 0u) {
+                    while (rhs_end < cl && is_ws(src[rhs_end])) ++rhs_end;
+                    if (rhs_end == cl) {
+                      *any_changed = true;
+                      i = q;
+                      continue;
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -1094,6 +1233,92 @@ inline bool emit_cleaned_line(
                   (p_ch == '=' && (prv < line_start + 2u || src[prv - 2u] != '=')) ||
                   (prv >= line_start + 6u && slice_eq(src, prv - 6u, 6u, "return"));
               if (!bad_follow && p_ch != '~' && p_ch != '-' && safe_64_ctx && safe_u32_ctx) {
+                *any_changed = true;
+                i = q;
+                continue;
+              }
+            }
+          }
+          // Subcase B3b: `(int)-N` or `(int32_t)-N` -> `-N` (1 <= N <= 0x7FFFFFFF)
+          if (cast_kind == SK_I32 && q + 1u < line_end && src[q] == '-' &&
+              src[q + 1u] >= '0' && src[q + 1u] <= '9') {
+            uint64_t lit_val = 0ULL;
+            const uint32_t d1 = match_small_int_lit(src, q + 1u, line_end, &lit_val);
+            if (d1 > q + 1u && lit_val >= 1ULL) {
+              uint32_t nxt = d1;
+              while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+              const bool is_shift_lhs =
+                  (nxt + 1u < line_end) &&
+                  ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
+                   (src[nxt] == '>' && src[nxt + 1u] == '>'));
+              const bool bad_follow =
+                  is_shift_lhs ||
+                  (nxt < line_end && (src[nxt] == '/' || src[nxt] == '%'));
+              uint32_t prv = i;
+              while (prv > line_start && is_ws(src[prv - 1u])) --prv;
+              const char p_ch = (prv > line_start) ? src[prv - 1u] : '\0';
+              if (!bad_follow && p_ch != '~' && p_ch != '-') {
+                *any_changed = true;
+                i = q;
+                continue;
+              }
+            }
+          }
+          // Subcase B4: `(T)(v)` or `(T)(lhs op rhs)` for SK_U32 / SK_U64 when both sides are T (or one is small lit)
+          if ((cast_kind == SK_U32 || cast_kind == SK_U64) && q < line_end && src[q] == '(') {
+            uint32_t dep = 1u, cl = q + 1u;
+            bool in_s = false, in_c = false;
+            while (cl < line_end && dep > 0u) {
+              const char ch = src[cl];
+              if (in_s) { if (ch == '\\' && cl + 1u < line_end) ++cl; else if (ch == '"') in_s = false; }
+              else if (in_c) { if (ch == '\\' && cl + 1u < line_end) ++cl; else if (ch == '\'') in_c = false; }
+              else if (ch == '"') in_s = true;
+              else if (ch == '\'') in_c = true;
+              else if (ch == '(') ++dep;
+              else if (ch == ')') { --dep; if (dep == 0u) break; }
+              ++cl;
+            }
+            if (dep == 0u && cl < line_end) {
+              bool lit1 = false, lit2 = false;
+              const uint32_t lhs_end = match_typed_operand(src, q + 1u, cl, cast_kind, vt, &lit1);
+              if (lhs_end > 0u) {
+                uint32_t op_p = lhs_end;
+                while (op_p < cl && is_ws(src[op_p])) ++op_p;
+                if (op_p == cl && !lit1) {
+                  // `(T)(v)` -> `(v)`
+                  *any_changed = true;
+                  i = q;
+                  continue;
+                }
+                if (op_p < cl && (src[op_p] == '+' || src[op_p] == '-' || src[op_p] == '*' ||
+                                  src[op_p] == '&' || src[op_p] == '|' || src[op_p] == '^')) {
+                  const uint32_t rhs_end = match_typed_operand(src, op_p + 1u, cl, cast_kind, vt, &lit2);
+                  if (rhs_end > 0u && !(lit1 && lit2)) {
+                    uint32_t tail = rhs_end;
+                    while (tail < cl && is_ws(src[tail])) ++tail;
+                    if (tail == cl) {
+                      *any_changed = true;
+                      i = q;
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        // Case C: statement-leading `(void)func_call(...)` -> `func_call(...)`
+        if (slice_eq(src, ty0, ty_len, "void")) {
+          uint32_t prv = i;
+          while (prv > line_start && is_ws(src[prv - 1u])) --prv;
+          if (prv == line_start) {
+            uint32_t q = after_cast;
+            while (q < line_end && is_ws(src[q])) ++q;
+            if (q < line_end && is_ident_start(src[q])) {
+              uint32_t id1 = q + 1u;
+              while (id1 < line_end && is_ident_char(src[id1])) ++id1;
+              while (id1 < line_end && is_ws(src[id1])) ++id1;
+              if (id1 < line_end && src[id1] == '(') {
                 *any_changed = true;
                 i = q;
                 continue;
@@ -1518,16 +1743,19 @@ static bool apply_c11_safe_post_pass(
       continue;
     }
 
-    // Drop unused `unsigned int __hex_nzcv = 0;` or `int __cc_0 = 0;` at function top.
+    // Drop unused `... __hex_nzcv = 0;` or `int __cc_0 = 0;` at function top.
     if (!in_blk_cmt && brace_depth == 1 && t1 > t0) {
       if (drop_unused_nzcv &&
-          ((t1 - t0 == 28u && slice_eq(src, t0, 28u, "unsigned int __hex_nzcv = 0;")) ||
-           (t1 - t0 == 24u && slice_eq(src, t0, 24u, "uint32_t __hex_nzcv = 0;")))) {
+          ((t1 - t0 >= 28u && slice_eq(src, t0, 28u, "unsigned int __hex_nzcv = 0;")) ||
+           (t1 - t0 >= 24u && slice_eq(src, t0, 24u, "uint32_t __hex_nzcv = 0;")) ||
+           (t1 - t0 >= 22u && slice_eq(src, t0, 22u, "uint32 __hex_nzcv = 0;")) ||
+           (t1 - t0 >= 22u && slice_eq(src, t0, 22u, "uint64 __hex_nzcv = 0;")))) {
         any_changed = true;
         continue;
       }
       if (drop_unused_cc0 &&
-          t1 - t0 == 15u && slice_eq(src, t0, 15u, "int __cc_0 = 0;")) {
+          ((t1 - t0 >= 15u && slice_eq(src, t0, 15u, "int __cc_0 = 0;")) ||
+           (t1 - t0 >= 19u && slice_eq(src, t0, 19u, "int32_t __cc_0 = 0;")))) {
         any_changed = true;
         continue;
       }
@@ -1664,6 +1892,76 @@ static bool apply_c11_safe_post_pass(
           }
           any_changed = true;
           prev_was_braceless_ctrl = false;
+          continue;
+        }
+      }
+    }
+
+    // 1d. Collapse trivial `else { single_simple_stmt; }` -> `else\n    single_simple_stmt;`
+    if (!in_blk_cmt && brace_depth > 0 && t1 > t0 &&
+        ((t1 - t0 == 4u && slice_eq(src, t0, 4u, "else")) ||
+         (t1 - t0 == 6u && slice_eq(src, t0, 6u, "else {")) ||
+         (t1 - t0 == 5u && slice_eq(src, t0, 5u, "else{")))) {
+      uint32_t p = pos;
+      bool saw_open = (t1 - t0 > 4u);
+      auto next_nonblank = [&](uint32_t& cur_p, uint32_t& o_ls, uint32_t& o_le, uint32_t& o_t0, uint32_t& o_t1) -> bool {
+        while (cur_p < src_len) {
+          o_ls = cur_p;
+          while (cur_p < src_len && src[cur_p] != '\n') ++cur_p;
+          o_le = cur_p;
+          if (cur_p < src_len && src[cur_p] == '\n') ++cur_p;
+          o_t0 = o_ls;
+          while (o_t0 < o_le && is_ws(src[o_t0])) ++o_t0;
+          o_t1 = o_le;
+          while (o_t1 > o_t0 && (is_ws(src[o_t1 - 1u]) || src[o_t1 - 1u] == '\r')) --o_t1;
+          if (o_t0 < o_t1) return true;
+        }
+        return false;
+      };
+      uint32_t ls1 = 0u, le1 = 0u, t0_1 = 0u, t1_1 = 0u;
+      bool ok_else = true;
+      if (!saw_open) {
+        if (!next_nonblank(p, ls1, le1, t0_1, t1_1) || t1_1 - t0_1 != 1u || src[t0_1] != '{') {
+          ok_else = false;
+        }
+      }
+      uint32_t stmt_ls = 0u, stmt_le = 0u, stmt_t0 = 0u, stmt_t1 = 0u;
+      uint32_t cls_ls = 0u, cls_le = 0u, cls_t0 = 0u, cls_t1 = 0u;
+      if (ok_else &&
+          next_nonblank(p, stmt_ls, stmt_le, stmt_t0, stmt_t1) &&
+          next_nonblank(p, cls_ls, cls_le, cls_t0, cls_t1) &&
+          cls_t1 - cls_t0 == 1u && src[cls_t0] == '}' &&
+          stmt_t1 > stmt_t0 + 1u && src[stmt_t1 - 1u] == ';' &&
+          !is_c_decl_line(src, stmt_t0, stmt_t1) &&
+          !(stmt_t1 - stmt_t0 >= 2u && slice_eq(src, stmt_t0, 2u, "if") && (is_ws(src[stmt_t0 + 2u]) || src[stmt_t0 + 2u] == '(')) &&
+          !(stmt_t1 - stmt_t0 >= 3u && slice_eq(src, stmt_t0, 3u, "for") && (is_ws(src[stmt_t0 + 3u]) || src[stmt_t0 + 3u] == '(')) &&
+          !(stmt_t1 - stmt_t0 >= 5u && slice_eq(src, stmt_t0, 5u, "while") && (is_ws(src[stmt_t0 + 5u]) || src[stmt_t0 + 5u] == '(')) &&
+          !(stmt_t1 - stmt_t0 >= 6u && slice_eq(src, stmt_t0, 6u, "switch") && (is_ws(src[stmt_t0 + 6u]) || src[stmt_t0 + 6u] == '(')) &&
+          !(stmt_t1 - stmt_t0 >= 2u && slice_eq(src, stmt_t0, 2u, "do") && (is_ws(src[stmt_t0 + 2u]) || src[stmt_t0 + 2u] == '{'))) {
+        bool clean_stmt = true;
+        bool in_s = false, in_c = false;
+        for (uint32_t k = stmt_t0; k < stmt_t1 - 1u; ++k) {
+          const char ch = src[k];
+          if (in_s) { if (ch == '\\' && k + 1u < stmt_t1) ++k; else if (ch == '"') in_s = false; }
+          else if (in_c) { if (ch == '\\' && k + 1u < stmt_t1) ++k; else if (ch == '\'') in_c = false; }
+          else if (ch == '"') in_s = true;
+          else if (ch == '\'') in_c = true;
+          else if (ch == '{' || ch == '}' || ch == ';' ||
+                   (ch == '/' && k + 1u < stmt_t1 && (src[k + 1u] == '/' || src[k + 1u] == '*'))) {
+            clean_stmt = false;
+            break;
+          }
+        }
+        if (clean_stmt) {
+          if (!emit_sl(src + line_start, t0 - line_start) ||
+              !emit_cs("else\n") ||
+              !emit_cleaned_line(src, stmt_ls, stmt_le, vt, dst, dst_cap, &dst_pos, &any_changed) ||
+              !emit_cs("\n")) {
+            return false;
+          }
+          any_changed = true;
+          prev_was_braceless_ctrl = false;
+          pos = p;
           continue;
         }
       }
