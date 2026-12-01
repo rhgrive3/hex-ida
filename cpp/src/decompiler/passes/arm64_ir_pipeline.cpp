@@ -2433,6 +2433,14 @@ static bool optimize_ssa(PipelineCtx& ctx) {
       } else if (ins.op == OP_SELECT) {
         mark_param_use(ins.src1, ins.width != 32u);
         mark_param_use(ins.src2, ins.width != 32u);
+      } else if (ins.op == OP_FLAG_TST && ins.src1 != kNoVal &&
+                 ctx.insts[ins.src1].op == OP_CONST &&
+                 (ctx.insts[ins.src1].imm & ~0xFFFFFFFFULL) == 0ULL) {
+        mark_param_use(ins.src0, false);
+      } else if (ins.op == OP_AND && ins.src1 != kNoVal &&
+                 ctx.insts[ins.src1].op == OP_CONST &&
+                 (ctx.insts[ins.src1].imm & ~0xFFFFFFFFULL) == 0ULL) {
+        mark_param_use(ins.src0, false);
       } else {
         const bool is64 = (ins.width != 32u);
         mark_param_use(ins.src0, is64);
@@ -2896,6 +2904,14 @@ static void emit_flag_cond(PipelineCtx& ctx, TextWriter& w, uint32_t flag_id, ui
         w.puts(c == 0x0u ? " >= 0" : " < 0");
         return;
       }
+      if (fl.width == 64u && (m & ~0xFFFFFFFFULL) == 0ULL && ctx.insts[fl.src0].width == 32u) {
+        w.putc('(');
+        emit_typed_operand(ctx, w, fl.src0, 32u, false, dg);
+        w.puts(" & ");
+        w.put_const(m, 32u);
+        w.puts(c == 0x0u ? ") == 0" : ") != 0");
+        return;
+      }
     }
     w.putc('(');
     emit_typed_operand(ctx, w, fl.src0, fl.width, false, dg);
@@ -3083,15 +3099,16 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg,
       }
       if (ins.imm == 8ULL) {
         ctx.used_types |= kTypeI8;
-        if (w32) { w.puts("(int8_t)"); }
+        if (w32 || !omit_outer_cast) { w.puts("(int8_t)"); }
         else { ctx.used_types |= kTypeI64; w.puts("(int64_t)(int8_t)"); }
       } else if (ins.imm == 16ULL) {
         ctx.used_types |= kTypeI16;
-        if (w32) { w.puts("(int16_t)"); }
+        if (w32 || !omit_outer_cast) { w.puts("(int16_t)"); }
         else { ctx.used_types |= kTypeI64; w.puts("(int64_t)(int16_t)"); }
       } else {
-        ctx.used_types |= kTypeI32 | kTypeI64;
-        w.puts("(int64_t)(int32_t)");
+        ctx.used_types |= kTypeI32;
+        if (!omit_outer_cast) { w.puts("(int32_t)"); }
+        else { ctx.used_types |= kTypeI64; w.puts("(int64_t)(int32_t)"); }
       }
       emit_typed_operand(ctx, w, ins.src0, ins.width, false, dg);
       if (!omit_outer_cast) w.putc(')');
@@ -3110,6 +3127,13 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg,
           const uint32_t v32 = static_cast<uint32_t>(arm.imm & 0xFFFFFFFFULL);
           if (v32 == 0xFFFFFFFFu) { w.puts("-1"); return; }
           if (v32 == 0xFFFFFFFEu) { w.puts("-2"); return; }
+        }
+        if (omit_outer_cast && arm.inlined != 0u && arm.width == ins.width &&
+            arm.op != OP_CONST && arm.op != OP_PARAM) {
+          w.putc('(');
+          emit_expr(ctx, w, arm_id, dg + 1u, true);
+          w.putc(')');
+          return;
         }
         emit_typed_operand(ctx, w, arm_id, ins.width, false, dg);
       };
