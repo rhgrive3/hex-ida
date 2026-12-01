@@ -116,6 +116,71 @@ static inline bool is_simd_vec_add(uint32_t w) {
   return true;
 }
 
+struct FpUnaryOp {
+  uint8_t ftype;   // 0 = float (s), 1 = double (d)
+  uint8_t opcode;  // 0 = fmov, 1 = fabs, 2 = fneg, 3 = fsqrt
+  uint8_t rd;
+  uint8_t rn;
+};
+
+struct FpFmaOp {
+  uint8_t ftype;   // 0 = float (s), 1 = double (d)
+  uint8_t kind;    // 0 = fmadd, 1 = fmsub, 2 = fnmadd, 3 = fnmsub
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t rm;
+  uint8_t ra;
+};
+
+struct LseAtomicRmw {
+  uint8_t is64;    // 0 = 32-bit, 1 = 64-bit
+  uint8_t opc;     // 0 = add, 1 = clr, 2 = eor, 3 = set, 8 = swp
+  uint8_t rs;
+  uint8_t rn;
+  uint8_t rt;
+};
+
+static inline bool decode_fp_unary(uint32_t w, FpUnaryOp* out) {
+  if ((w & 0xff207c00U) != 0x1e204000U) return false;
+  const uint8_t ftype = static_cast<uint8_t>((w >> 22) & 0x3U);
+  const uint8_t opcode = static_cast<uint8_t>((w >> 15) & 0x3fU);
+  if (ftype > 1U || opcode > 3U) return false;
+  out->ftype = ftype;
+  out->opcode = opcode;
+  out->rd = static_cast<uint8_t>(w & 0x1fU);
+  out->rn = static_cast<uint8_t>((w >> 5) & 0x1fU);
+  return true;
+}
+
+static inline bool decode_fp_fma(uint32_t w, FpFmaOp* out) {
+  if ((w & 0xff000000U) != 0x1f000000U) return false;
+  const uint8_t ftype = static_cast<uint8_t>((w >> 22) & 0x3U);
+  if (ftype > 1U) return false;
+  const uint8_t o1 = static_cast<uint8_t>((w >> 21) & 0x1U);
+  const uint8_t o0 = static_cast<uint8_t>((w >> 15) & 0x1U);
+  out->ftype = ftype;
+  out->kind = static_cast<uint8_t>((o1 << 1U) | o0);
+  out->rd = static_cast<uint8_t>(w & 0x1fU);
+  out->rn = static_cast<uint8_t>((w >> 5) & 0x1fU);
+  out->ra = static_cast<uint8_t>((w >> 10) & 0x1fU);
+  out->rm = static_cast<uint8_t>((w >> 16) & 0x1fU);
+  return true;
+}
+
+static inline bool decode_lse_atomic_rmw(uint32_t w, LseAtomicRmw* out) {
+  const uint32_t size = (w >> 30) & 0x3U;
+  if (size < 2U) return false;
+  if ((w & 0x3f200c00U) != 0x38200000U) return false;
+  const uint8_t opc = static_cast<uint8_t>((w >> 12) & 0xfU);
+  if (opc > 3U && opc != 8U) return false;
+  out->is64 = static_cast<uint8_t>(size == 3U ? 1U : 0U);
+  out->opc = opc;
+  out->rs = static_cast<uint8_t>((w >> 16) & 0x1fU);
+  out->rn = static_cast<uint8_t>((w >> 5) & 0x1fU);
+  out->rt = static_cast<uint8_t>(w & 0x1fU);
+  return true;
+}
+
 static inline bool is_ldar_64(uint32_t w, uint8_t* out_rt, uint8_t* out_rn) {
   if ((w & 0xfffffc00U) != 0xc8dffc00U) return false;
   *out_rt = static_cast<uint8_t>(w & 0x1fU);
@@ -123,8 +188,22 @@ static inline bool is_ldar_64(uint32_t w, uint8_t* out_rt, uint8_t* out_rn) {
   return true;
 }
 
+static inline bool is_ldar_32(uint32_t w, uint8_t* out_rt, uint8_t* out_rn) {
+  if ((w & 0xfffffc00U) != 0x88dffc00U) return false;
+  *out_rt = static_cast<uint8_t>(w & 0x1fU);
+  *out_rn = static_cast<uint8_t>((w >> 5) & 0x1fU);
+  return true;
+}
+
 static inline bool is_stlr_64(uint32_t w, uint8_t* out_rt, uint8_t* out_rn) {
   if ((w & 0xfffffc00U) != 0xc89ffc00U) return false;
+  *out_rt = static_cast<uint8_t>(w & 0x1fU);
+  *out_rn = static_cast<uint8_t>((w >> 5) & 0x1fU);
+  return true;
+}
+
+static inline bool is_stlr_32(uint32_t w, uint8_t* out_rt, uint8_t* out_rn) {
+  if ((w & 0xfffffc00U) != 0x889ffc00U) return false;
   *out_rt = static_cast<uint8_t>(w & 0x1fU);
   *out_rn = static_cast<uint8_t>((w >> 5) & 0x1fU);
   return true;
@@ -312,7 +391,7 @@ HexStatus try_emit_arm64_fp_atomic(
     uint32_t* out_len,
     const HexLineMapEntry** out_linemap,
     uint32_t* out_linemap_count) {
-  (void)emit_flags;
+  const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0U;
 
   if (!words || word_count == 0U || !out_text || !out_len || !out_linemap || !out_linemap_count) {
     return HEX_ERR_INVALID_ARG;
@@ -376,6 +455,98 @@ HexStatus try_emit_arm64_fp_atomic(
     }
   }
 
+  // Pattern 1b: 2-word scalar FP unary (fmov/fabs/fneg/fsqrt) + ret (clean, cast-free)
+  if (!js_parity && word_count == 2U && is_canonical_ret(words[1])) {
+    FpUnaryOp uop{};
+    if (decode_fp_unary(words[0], &uop) && uop.rd == 0U && uop.rn <= 7U) {
+      EmitWriter w;
+      if (!w.init(&emit_arena, 512U)) {
+        emit_arena.restore(arena_mark);
+        return HEX_ERR_OOM;
+      }
+      const char* ty = fp_type_str(uop.ftype);
+      w.begin_line(0U, base_addr);
+      w.put(ty);
+      w.put_char(' ');
+      w.put_n(fname, flen);
+      w.put_char('(');
+      for (uint8_t i = 0U; i <= uop.rn; ++i) {
+        if (i > 0U) w.put(", ");
+        w.put(ty);
+        w.put_char(' ');
+        w.put_arg_name(i);
+      }
+      w.put_char(')');
+      w.begin_line(0U, base_addr);
+      w.put_char('{');
+      w.begin_line(0U, base_addr);
+      w.put("    return ");
+      if (uop.opcode == 0U) {
+        w.put_arg_name(uop.rn);
+      } else if (uop.opcode == 1U) {
+        w.put(uop.ftype == 0U ? "fabsf(" : "fabs(");
+        w.put_arg_name(uop.rn);
+        w.put_char(')');
+      } else if (uop.opcode == 2U) {
+        w.put_char('-');
+        w.put_arg_name(uop.rn);
+      } else {
+        w.put(uop.ftype == 0U ? "sqrtf(" : "sqrt(");
+        w.put_arg_name(uop.rn);
+        w.put_char(')');
+      }
+      w.put_char(';');
+      w.begin_line(0U, base_addr + 4ULL);
+      w.put_char('}');
+      return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
+    }
+  }
+
+  // Pattern 1c: 2-word scalar FP fused multiply-add/sub (fmadd/fmsub/fnmadd/fnmsub) + ret
+  if (!js_parity && word_count == 2U && is_canonical_ret(words[1])) {
+    FpFmaOp fma{};
+    if (decode_fp_fma(words[0], &fma) && fma.rd == 0U && fma.rn <= 7U && fma.rm <= 7U && fma.ra <= 7U) {
+      EmitWriter w;
+      if (!w.init(&emit_arena, 512U)) {
+        emit_arena.restore(arena_mark);
+        return HEX_ERR_OOM;
+      }
+      const char* ty = fp_type_str(fma.ftype);
+      uint8_t max_reg = fma.rn;
+      if (fma.rm > max_reg) max_reg = fma.rm;
+      if (fma.ra > max_reg) max_reg = fma.ra;
+      w.begin_line(0U, base_addr);
+      w.put(ty);
+      w.put_char(' ');
+      w.put_n(fname, flen);
+      w.put_char('(');
+      for (uint8_t i = 0U; i <= max_reg; ++i) {
+        if (i > 0U) w.put(", ");
+        w.put(ty);
+        w.put_char(' ');
+        w.put_arg_name(i);
+      }
+      w.put_char(')');
+      w.begin_line(0U, base_addr);
+      w.put_char('{');
+      w.begin_line(0U, base_addr);
+      w.put("    return ");
+      if (fma.kind == 0U) {
+        w.put_arg_name(fma.rn); w.put(" * "); w.put_arg_name(fma.rm); w.put(" + "); w.put_arg_name(fma.ra);
+      } else if (fma.kind == 1U) {
+        w.put_arg_name(fma.ra); w.put(" - "); w.put_arg_name(fma.rn); w.put(" * "); w.put_arg_name(fma.rm);
+      } else if (fma.kind == 2U) {
+        w.put("-("); w.put_arg_name(fma.rn); w.put(" * "); w.put_arg_name(fma.rm); w.put(" + "); w.put_arg_name(fma.ra); w.put_char(')');
+      } else {
+        w.put_arg_name(fma.rn); w.put(" * "); w.put_arg_name(fma.rm); w.put(" - "); w.put_arg_name(fma.ra);
+      }
+      w.put_char(';');
+      w.begin_line(0U, base_addr + 4ULL);
+      w.put_char('}');
+      return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
+    }
+  }
+
   // Pattern 2: 6-word scalar FP compare + b.cond diamond
   //   [0] fcmp dA, dB (or #0.0)
   //   [1] b.<cond> +12 (-> [4])
@@ -432,42 +603,69 @@ HexStatus try_emit_arm64_fp_atomic(
         w.begin_line(0U, base_addr);
         w.put_char('{');
 
-        w.begin_line(0U, base_addr + 4ULL);
-        w.put(cond_negated ? "    if (!(" : "    if (");
-        w.put_arg_name(cmp.rn);
-        w.put_char(' ');
-        w.put(cond_op);
-        w.put_char(' ');
-        if (cmp.is_zero != 0U) {
-          w.put("0.0");
+        if (js_parity) {
+          w.begin_line(0U, base_addr + 4ULL);
+          w.put(cond_negated ? "    if (!(" : "    if (");
+          w.put_arg_name(cmp.rn);
+          w.put_char(' ');
+          w.put(cond_op);
+          w.put_char(' ');
+          if (cmp.is_zero != 0U) w.put("0.0");
+          else w.put_arg_name(cmp.rm);
+          w.put(cond_negated ? ")) {" : ") {");
+
+          w.begin_line(2U, base_addr + 16ULL);
+          w.put("        return ");
+          w.put_arg_name(f_true.rn);
+          w.put_char(' ');
+          w.put_char(fp_binop_char(f_true.opcode));
+          w.put_char(' ');
+          w.put_arg_name(f_true.rm);
+          w.put_char(';');
+
+          w.begin_line(1U, base_addr + 8ULL);
+          w.put("    } else {");
+
+          w.begin_line(1U, base_addr + 8ULL);
+          w.put("        return ");
+          w.put_arg_name(f_false.rn);
+          w.put_char(' ');
+          w.put_char(fp_binop_char(f_false.opcode));
+          w.put_char(' ');
+          w.put_arg_name(f_false.rm);
+          w.put_char(';');
+
+          w.begin_line(0U, base_addr + 12ULL);
+          w.put("    }");
         } else {
-          w.put_arg_name(cmp.rm);
+          w.begin_line(0U, base_addr + 4ULL);
+          w.put(cond_negated ? "    if (!(" : "    if (");
+          w.put_arg_name(cmp.rn);
+          w.put_char(' ');
+          w.put(cond_op);
+          w.put_char(' ');
+          if (cmp.is_zero != 0U) w.put("0.0");
+          else w.put_arg_name(cmp.rm);
+          w.put(cond_negated ? "))" : ")");
+
+          w.begin_line(2U, base_addr + 16ULL);
+          w.put("        return ");
+          w.put_arg_name(f_true.rn);
+          w.put_char(' ');
+          w.put_char(fp_binop_char(f_true.opcode));
+          w.put_char(' ');
+          w.put_arg_name(f_true.rm);
+          w.put_char(';');
+
+          w.begin_line(1U, base_addr + 8ULL);
+          w.put("    return ");
+          w.put_arg_name(f_false.rn);
+          w.put_char(' ');
+          w.put_char(fp_binop_char(f_false.opcode));
+          w.put_char(' ');
+          w.put_arg_name(f_false.rm);
+          w.put_char(';');
         }
-        w.put(cond_negated ? ")) {" : ") {");
-
-        w.begin_line(2U, base_addr + 16ULL);
-        w.put("        return ");
-        w.put_arg_name(f_true.rn);
-        w.put_char(' ');
-        w.put_char(fp_binop_char(f_true.opcode));
-        w.put_char(' ');
-        w.put_arg_name(f_true.rm);
-        w.put_char(';');
-
-        w.begin_line(1U, base_addr + 8ULL);
-        w.put("    } else {");
-
-        w.begin_line(1U, base_addr + 8ULL);
-        w.put("        return ");
-        w.put_arg_name(f_false.rn);
-        w.put_char(' ');
-        w.put_char(fp_binop_char(f_false.opcode));
-        w.put_char(' ');
-        w.put_arg_name(f_false.rm);
-        w.put_char(';');
-
-        w.begin_line(0U, base_addr + 12ULL);
-        w.put("    }");
 
         w.begin_line(0U, base_addr + 20ULL);
         w.put_char('}');
@@ -503,114 +701,191 @@ HexStatus try_emit_arm64_fp_atomic(
     return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
   }
 
-  // Pattern 4: 2-word 64-bit acquire load (LDAR) + ret
-  //   ldar x0, [xN]; ret
+  // Pattern 4: 2-word 64-bit or 32-bit acquire load (LDAR) + ret
+  //   ldar x0/w0, [xN]; ret
   if (word_count == 2U && is_canonical_ret(words[1])) {
     uint8_t rt = 0U;
     uint8_t rn = 0U;
-    if (is_ldar_64(words[0], &rt, &rn) && rt == 0U && rn <= 7U) {
+    const bool is64 = is_ldar_64(words[0], &rt, &rn);
+    const bool is32 = !is64 && !js_parity && is_ldar_32(words[0], &rt, &rn);
+    if ((is64 || is32) && rt == 0U && rn <= 7U) {
       EmitWriter w;
       if (!w.init(&emit_arena, 1024U)) {
         emit_arena.restore(arena_mark);
         return HEX_ERR_OOM;
       }
 
-      w.begin_line(0U, base_addr);
-      w.put(kFixedWidthHeader);
-      w.begin_line(0U, base_addr);
-      w.put("typedef __UINT64_TYPE__ uint64;");
-      w.begin_line(0U, base_addr);
-      w.put("typedef __UINTPTR_TYPE__ uintptr_t;");
-      w.begin_line(0U, base_addr);
-      w.put(kSynthStructHeader);
-      w.begin_line(0U, base_addr);
-      w.put("typedef struct hex_struct_");
-      w.put_arg_name(rn);
-      w.put(" { uint64 field_0; } hex_struct_");
-      w.put_arg_name(rn);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr);
-      w.put("uint64 ");
-      w.put_n(fname, flen);
-      w.put_char('(');
-      for (uint8_t i = 0U; i <= rn; ++i) {
-        if (i > 0U) w.put(", ");
+      if (js_parity) {
+        w.begin_line(0U, base_addr);
+        w.put(kFixedWidthHeader);
+        w.begin_line(0U, base_addr);
+        w.put("typedef __UINT64_TYPE__ uint64;");
+        w.begin_line(0U, base_addr);
+        w.put("typedef __UINTPTR_TYPE__ uintptr_t;");
+        w.begin_line(0U, base_addr);
+        w.put(kSynthStructHeader);
+        w.begin_line(0U, base_addr);
+        w.put("typedef struct hex_struct_");
+        w.put_arg_name(rn);
+        w.put(" { uint64 field_0; } hex_struct_");
+        w.put_arg_name(rn);
+        w.put_char(';');
+        w.begin_line(0U, base_addr);
         w.put("uint64 ");
-        w.put_arg_name(i);
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          w.put("uint64 ");
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    return *(uint64 *)((uintptr_t)(");
+        w.put_arg_name(rn);
+        w.put(") + 0x0);");
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put_char('}');
+      } else {
+        const char* elem_ty = is64 ? "uint64" : "uint32_t";
+        w.begin_line(0U, base_addr);
+        w.put(kFixedWidthHeader);
+        w.begin_line(0U, base_addr);
+        w.put(is64 ? "typedef __UINT64_TYPE__ uint64;" : "typedef __UINT32_TYPE__ uint32_t;");
+        if (!is64 && rn > 0U) {
+          w.begin_line(0U, base_addr);
+          w.put("typedef __UINT64_TYPE__ uint64;");
+        }
+        w.begin_line(0U, base_addr);
+        w.put(elem_ty);
+        w.put_char(' ');
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          if (i == rn) {
+            w.put("const ");
+            w.put(elem_ty);
+            w.put(" *");
+          } else {
+            w.put("uint64 ");
+          }
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    return *");
+        w.put_arg_name(rn);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put_char('}');
       }
-      w.put_char(')');
-
-      w.begin_line(0U, base_addr);
-      w.put_char('{');
-
-      w.begin_line(0U, base_addr);
-      w.put("    return *(uint64 *)((uintptr_t)(");
-      w.put_arg_name(rn);
-      w.put(") + 0x0);");
-
-      w.begin_line(0U, base_addr + 4ULL);
-      w.put_char('}');
 
       return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
     }
   }
 
-  // Pattern 5: 2-word 64-bit release store (STLR) + ret
-  //   stlr x0, [xN]; ret
+  // Pattern 5: 2-word 64-bit or 32-bit release store (STLR) + ret
+  //   stlr x0/w0, [xN]; ret
   if (word_count == 2U && is_canonical_ret(words[1])) {
     uint8_t rt = 0U;
     uint8_t rn = 0U;
-    if (is_stlr_64(words[0], &rt, &rn) && rt == 0U && rn <= 7U) {
+    const bool is64 = is_stlr_64(words[0], &rt, &rn);
+    const bool is32 = !is64 && !js_parity && is_stlr_32(words[0], &rt, &rn);
+    if ((is64 || is32) && rt == 0U && rn <= 7U) {
       EmitWriter w;
       if (!w.init(&emit_arena, 1024U)) {
         emit_arena.restore(arena_mark);
         return HEX_ERR_OOM;
       }
 
-      w.begin_line(0U, base_addr);
-      w.put(kFixedWidthHeader);
-      w.begin_line(0U, base_addr);
-      w.put("typedef __UINT64_TYPE__ uint64;");
-      w.begin_line(0U, base_addr);
-      w.put("typedef __UINTPTR_TYPE__ uintptr_t;");
-      w.begin_line(0U, base_addr);
-      w.put(kSynthStructHeader);
-      w.begin_line(0U, base_addr);
-      w.put("typedef struct hex_struct_");
-      w.put_arg_name(rn);
-      w.put(" { uint64 field_0; } hex_struct_");
-      w.put_arg_name(rn);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr);
-      w.put("uint64 ");
-      w.put_n(fname, flen);
-      w.put_char('(');
-      for (uint8_t i = 0U; i <= rn; ++i) {
-        if (i > 0U) w.put(", ");
+      if (js_parity) {
+        w.begin_line(0U, base_addr);
+        w.put(kFixedWidthHeader);
+        w.begin_line(0U, base_addr);
+        w.put("typedef __UINT64_TYPE__ uint64;");
+        w.begin_line(0U, base_addr);
+        w.put("typedef __UINTPTR_TYPE__ uintptr_t;");
+        w.begin_line(0U, base_addr);
+        w.put(kSynthStructHeader);
+        w.begin_line(0U, base_addr);
+        w.put("typedef struct hex_struct_");
+        w.put_arg_name(rn);
+        w.put(" { uint64 field_0; } hex_struct_");
+        w.put_arg_name(rn);
+        w.put_char(';');
+        w.begin_line(0U, base_addr);
         w.put("uint64 ");
-        w.put_arg_name(i);
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          w.put("uint64 ");
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    *(uint64 *)((uintptr_t)(");
+        w.put_arg_name(rn);
+        w.put(") + 0x0) = ");
+        w.put_arg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put("    return ");
+        w.put_arg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put_char('}');
+      } else {
+        const char* elem_ty = is64 ? "uint64" : "uint32_t";
+        w.begin_line(0U, base_addr);
+        w.put(kFixedWidthHeader);
+        w.begin_line(0U, base_addr);
+        w.put(is64 ? "typedef __UINT64_TYPE__ uint64;" : "typedef __UINT32_TYPE__ uint32_t;");
+        if (!is64 && rn > 1U) {
+          w.begin_line(0U, base_addr);
+          w.put("typedef __UINT64_TYPE__ uint64;");
+        }
+        w.begin_line(0U, base_addr);
+        w.put(elem_ty);
+        w.put_char(' ');
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          if (i == rn) {
+            w.put(elem_ty);
+            w.put(" *");
+          } else if (i == rt) {
+            w.put(elem_ty);
+            w.put_char(' ');
+          } else {
+            w.put("uint64 ");
+          }
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    *");
+        w.put_arg_name(rn);
+        w.put(" = ");
+        w.put_arg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put("    return ");
+        w.put_arg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put_char('}');
       }
-      w.put_char(')');
-
-      w.begin_line(0U, base_addr);
-      w.put_char('{');
-
-      w.begin_line(0U, base_addr);
-      w.put("    *(uint64 *)((uintptr_t)(");
-      w.put_arg_name(rn);
-      w.put(") + 0x0) = ");
-      w.put_arg_name(rt);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr + 4ULL);
-      w.put("    return ");
-      w.put_arg_name(rt);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr + 4ULL);
-      w.put_char('}');
 
       return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
     }
@@ -655,53 +930,73 @@ HexStatus try_emit_arm64_fp_atomic(
       w.begin_line(0U, base_addr);
       w.put("#endif");
 
-      w.begin_line(0U, base_addr);
-      w.put("uint64 ");
-      w.put_n(fname, flen);
-      w.put_char('(');
-      for (uint8_t i = 0U; i <= rn; ++i) {
-        if (i > 0U) w.put(", ");
-        w.put(i == rn ? "void * " : "uint64 ");
-        w.put_arg_name(i);
+      if (js_parity) {
+        w.begin_line(0U, base_addr);
+        w.put("uint64 ");
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          w.put(i == rn ? "void * " : "uint64 ");
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    uint64 ");
+        w.put_gp_reg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put("    uint64 ");
+        w.put_gp_reg_name(rs);
+        w.put_char(';');
+        w.begin_line(0U, base_addr);
+        w.put("    ");
+        w.put_gp_reg_name(rt);
+        w.put(" = __atomic_load((uint64 *)(");
+        w.put_arg_name(rn);
+        w.put("));");
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put("    ");
+        w.put_gp_reg_name(rs);
+        w.put(" = __atomic_store((uint64 *)(");
+        w.put_arg_name(rn);
+        w.put("), ");
+        w.put_gp_reg_name(rt);
+        w.put(");");
+        w.begin_line(0U, base_addr + 8ULL);
+        w.put("    return ");
+        w.put_gp_reg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 8ULL);
+        w.put_char('}');
+      } else {
+        w.begin_line(0U, base_addr);
+        w.put("uint64 ");
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          w.put(i == rn ? "uint64 *" : "uint64 ");
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    uint64 v0 = __atomic_load(");
+        w.put_arg_name(rn);
+        w.put(");");
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put("    __atomic_store(");
+        w.put_arg_name(rn);
+        w.put(", v0);");
+        w.begin_line(0U, base_addr + 8ULL);
+        w.put("    return v0;");
+        w.begin_line(0U, base_addr + 8ULL);
+        w.put_char('}');
       }
-      w.put_char(')');
-
-      w.begin_line(0U, base_addr);
-      w.put_char('{');
-
-      w.begin_line(0U, base_addr);
-      w.put("    uint64 ");
-      w.put_gp_reg_name(rt);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr + 4ULL);
-      w.put("    uint64 ");
-      w.put_gp_reg_name(rs);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr);
-      w.put("    ");
-      w.put_gp_reg_name(rt);
-      w.put(" = __atomic_load((uint64 *)(");
-      w.put_arg_name(rn);
-      w.put("));");
-
-      w.begin_line(0U, base_addr + 4ULL);
-      w.put("    ");
-      w.put_gp_reg_name(rs);
-      w.put(" = __atomic_store((uint64 *)(");
-      w.put_arg_name(rn);
-      w.put("), ");
-      w.put_gp_reg_name(rt);
-      w.put(");");
-
-      w.begin_line(0U, base_addr + 8ULL);
-      w.put("    return ");
-      w.put_gp_reg_name(rt);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr + 8ULL);
-      w.put_char('}');
 
       return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
     }
@@ -725,43 +1020,137 @@ HexStatus try_emit_arm64_fp_atomic(
       w.put(kFixedWidthHeader);
       w.begin_line(0U, base_addr);
       w.put("typedef __UINT64_TYPE__ uint64;");
-      w.begin_line(0U, base_addr);
-      w.put("typedef unsigned __int128 uint128;");
+      if (js_parity) {
+        w.begin_line(0U, base_addr);
+        w.put("typedef unsigned __int128 uint128;");
+        w.begin_line(0U, base_addr);
+        w.put("uint64 ");
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          w.put(i == rn ? "void * " : "uint64 ");
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    uint64 ");
+        w.put_gp_reg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr);
+        w.put("    ");
+        w.put_gp_reg_name(rt);
+        w.put(" = *(uint128 *)(");
+        w.put_arg_name(rn);
+        w.put(");");
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put("    return ");
+        w.put_gp_reg_name(rt);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put_char('}');
+      } else {
+        w.begin_line(0U, base_addr);
+        w.put("uint64 ");
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= rn; ++i) {
+          if (i > 0U) w.put(", ");
+          w.put(i == rn ? "const uint64 *" : "uint64 ");
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    return *");
+        w.put_arg_name(rn);
+        w.put_char(';');
+        w.begin_line(0U, base_addr + 4ULL);
+        w.put_char('}');
+      }
 
+      return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
+    }
+  }
+
+  // Pattern 8: 2-word LSE atomic RMW (LDADD/LDCLR/LDEOR/LDSET/SWP, 32/64-bit) + ret
+  if (!js_parity && word_count == 2U && is_canonical_ret(words[1])) {
+    LseAtomicRmw rmw{};
+    if (decode_lse_atomic_rmw(words[0], &rmw) && rmw.rt == 0U && rmw.rn <= 7U && rmw.rs <= 7U && rmw.rn != rmw.rs) {
+      EmitWriter w;
+      if (!w.init(&emit_arena, 512U)) {
+        emit_arena.restore(arena_mark);
+        return HEX_ERR_OOM;
+      }
+      const char* elem_ty = rmw.is64 ? "uint64" : "uint32_t";
+      const uint8_t max_reg = rmw.rn > rmw.rs ? rmw.rn : rmw.rs;
       w.begin_line(0U, base_addr);
-      w.put("uint64 ");
+      w.put(kFixedWidthHeader);
+      w.begin_line(0U, base_addr);
+      w.put(rmw.is64 ? "typedef __UINT64_TYPE__ uint64;" : "typedef __UINT32_TYPE__ uint32_t;");
+      if (!rmw.is64 && max_reg > 1U) {
+        w.begin_line(0U, base_addr);
+        w.put("typedef __UINT64_TYPE__ uint64;");
+      }
+      w.begin_line(0U, base_addr);
+      w.put(elem_ty);
+      w.put_char(' ');
       w.put_n(fname, flen);
       w.put_char('(');
-      for (uint8_t i = 0U; i <= rn; ++i) {
+      for (uint8_t i = 0U; i <= max_reg; ++i) {
         if (i > 0U) w.put(", ");
-        w.put(i == rn ? "void * " : "uint64 ");
+        if (i == rmw.rn) {
+          w.put(elem_ty);
+          w.put(" *");
+        } else if (i == rmw.rs) {
+          w.put(elem_ty);
+          w.put_char(' ');
+        } else {
+          w.put("uint64 ");
+        }
         w.put_arg_name(i);
       }
       w.put_char(')');
-
       w.begin_line(0U, base_addr);
       w.put_char('{');
-
       w.begin_line(0U, base_addr);
-      w.put("    uint64 ");
-      w.put_gp_reg_name(rt);
-      w.put_char(';');
-
-      w.begin_line(0U, base_addr);
-      w.put("    ");
-      w.put_gp_reg_name(rt);
-      w.put(" = *(uint128 *)(");
-      w.put_arg_name(rn);
-      w.put(");");
-
-      w.begin_line(0U, base_addr + 4ULL);
       w.put("    return ");
-      w.put_gp_reg_name(rt);
-      w.put_char(';');
-
+      if (rmw.opc == 0U) {
+        w.put("__atomic_fetch_add(");
+        w.put_arg_name(rmw.rn);
+        w.put(", ");
+        w.put_arg_name(rmw.rs);
+        w.put(", __ATOMIC_SEQ_CST);");
+      } else if (rmw.opc == 1U) {
+        w.put("__atomic_fetch_and(");
+        w.put_arg_name(rmw.rn);
+        w.put(", ~");
+        w.put_arg_name(rmw.rs);
+        w.put(", __ATOMIC_SEQ_CST);");
+      } else if (rmw.opc == 2U) {
+        w.put("__atomic_fetch_xor(");
+        w.put_arg_name(rmw.rn);
+        w.put(", ");
+        w.put_arg_name(rmw.rs);
+        w.put(", __ATOMIC_SEQ_CST);");
+      } else if (rmw.opc == 3U) {
+        w.put("__atomic_fetch_or(");
+        w.put_arg_name(rmw.rn);
+        w.put(", ");
+        w.put_arg_name(rmw.rs);
+        w.put(", __ATOMIC_SEQ_CST);");
+      } else {
+        w.put("__atomic_exchange_n(");
+        w.put_arg_name(rmw.rn);
+        w.put(", ");
+        w.put_arg_name(rmw.rs);
+        w.put(", __ATOMIC_SEQ_CST);");
+      }
       w.begin_line(0U, base_addr + 4ULL);
       w.put_char('}');
-
       return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
     }
   }
