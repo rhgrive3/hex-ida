@@ -625,21 +625,29 @@ bool has_store_after(Str after) {
 // ---------------------------------------------------------------------------
 
 bool match_sp_adj(Str code, char* out_sign, int64_t* out_c) {
-  // ^sp\s*=\s*sp\s*([+-])\s*LIT;$
-  if (code.n < 8u || code.p[code.n - 1u] != ';') return false;
+  // ^sp\s*(?:=\s*sp\s*([+-])|([+-])=)\s*LIT;$
+  if (code.n < 6u || code.p[code.n - 1u] != ';') return false;
   if (!code.starts_with_c("sp")) return false;
   uint32_t p = 2u;
   if (p < code.n && is_ident_char(code.p[p])) return false;
   while (p < code.n && is_ws(code.p[p])) ++p;
-  if (p >= code.n || code.p[p] != '=') return false;
-  ++p;
-  while (p < code.n && is_ws(code.p[p])) ++p;
-  if (p + 2u >= code.n || code.p[p] != 's' || code.p[p + 1u] != 'p') return false;
-  p += 2u;
-  if (p < code.n && is_ident_char(code.p[p])) return false;
-  while (p < code.n && is_ws(code.p[p])) ++p;
-  if (p >= code.n || (code.p[p] != '+' && code.p[p] != '-')) return false;
-  char sign = code.p[p++];
+  if (p >= code.n) return false;
+  char sign = 0;
+  if ((code.p[p] == '+' || code.p[p] == '-') && p + 1u < code.n && code.p[p + 1u] == '=') {
+    sign = code.p[p];
+    p += 2u;
+  } else if (code.p[p] == '=') {
+    ++p;
+    while (p < code.n && is_ws(code.p[p])) ++p;
+    if (p + 2u >= code.n || code.p[p] != 's' || code.p[p + 1u] != 'p') return false;
+    p += 2u;
+    if (p < code.n && is_ident_char(code.p[p])) return false;
+    while (p < code.n && is_ws(code.p[p])) ++p;
+    if (p >= code.n || (code.p[p] != '+' && code.p[p] != '-')) return false;
+    sign = code.p[p++];
+  } else {
+    return false;
+  }
   while (p < code.n && is_ws(code.p[p])) ++p;
   uint32_t end = 0u;
   int64_t v = 0;
@@ -651,12 +659,14 @@ bool match_sp_adj(Str code, char* out_sign, int64_t* out_c) {
 }
 
 bool is_sp_self_add_sub(Str code) {
-  // ^sp\s*=\s*sp\s*[+-]
+  // ^sp\s*(?:=\s*sp\s*[+-]|[+-]=)
   if (!code.starts_with_c("sp")) return false;
   uint32_t p = 2u;
   if (p < code.n && is_ident_char(code.p[p])) return false;
   while (p < code.n && is_ws(code.p[p])) ++p;
-  if (p >= code.n || code.p[p] != '=') return false;
+  if (p >= code.n) return false;
+  if ((code.p[p] == '+' || code.p[p] == '-') && p + 1u < code.n && code.p[p + 1u] == '=') return true;
+  if (code.p[p] != '=') return false;
   ++p;
   while (p < code.n && is_ws(code.p[p])) ++p;
   if (p + 2u > code.n || code.p[p] != 's' || code.p[p + 1u] != 'p') return false;
@@ -734,22 +744,15 @@ bool match_fp_def(Str code, Str* out_name, int64_t* out_off) {
 }
 
 bool is_reload_re(Str code) {
-  // ^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\*\(uint64 \*\)\s*(?:\(\(uintptr_t\)\(sp\) \+ (?:0[xX][0-9A-Fa-f]+|\d+)\)|\(uintptr_t\)sp);$
+  // ^[A-Za-z_]\w*\s*=\s*\*(?:T \*)\s*(?:\(\s*(?:\(uintptr_t\)\s*)?(?:\(\s*sp\s*\)|sp)\s*\+\s*LIT\s*\)|(?:\(uintptr_t\)\s*)?sp);$
   Str dst, rhs;
   if (!match_assign_stmt(code, &dst, &rhs)) return false;
   rhs = rhs.trim();
-  if (!rhs.starts_with_c("*(uint64 *)")) return false;
-  Str rest = rhs.slice(11u, rhs.n).trim();
-  if (rest.eq_c("(uintptr_t)sp")) return true;
-  if (!rest.starts_with_c("((uintptr_t)(sp) + ") || rest.n < 21u || rest.p[rest.n - 1u] != ')') return false;
-  Str lit = rest.slice(19u, rest.n - 1u);
-  if (lit.empty()) return false;
-  if (lit.n > 2u && lit.p[0] == '0' && (lit.p[1] == 'x' || lit.p[1] == 'X')) {
-    for (uint32_t i = 2u; i < lit.n; ++i) if (!is_hex(lit.p[i])) return false;
-    return true;
-  }
-  for (uint32_t i = 0u; i < lit.n; ++i) if (!is_digit(lit.p[i])) return false;
-  return true;
+  DerefMatch dm{};
+  if (!match_deref_at(rhs, 0u, {"sp", 2u}, &dm)) return false;
+  if (dm.has_amp || dm.end != rhs.n || dm.off < 0) return false;
+  uint32_t w = type_width_of(dm.type);
+  return w >= 4u;
 }
 
 bool is_pop_re(Str code) {
@@ -818,7 +821,7 @@ bool match_deref_at(Str code, uint32_t pos, Str base, DerefMatch* out) {
   while (p < code.n && is_ws(code.p[p])) ++p;
   if (p >= code.n) return false;
 
-  // Form 1: (\s*(uintptr_t)\s*(\s*BASE\s*)(CHAIN)\s*)
+  // Form 1: (\s*(?:(uintptr_t)\s*)?(?:(\s*BASE\s*)|BASE)(CHAIN)\s*)
   if (code.p[p] == '(') {
     uint32_t q = p + 1u;
     while (q < code.n && is_ws(code.p[q])) ++q;
@@ -826,40 +829,49 @@ bool match_deref_at(Str code, uint32_t pos, Str base, DerefMatch* out) {
     if (match_uintptr_t_cast(code, q, &au)) {
       q = au;
       while (q < code.n && is_ws(code.p[q])) ++q;
-      if (q < code.n && code.p[q] == '(') {
-        ++q;
+    }
+    bool wrapped_base = false;
+    if (q < code.n && code.p[q] == '(') {
+      wrapped_base = true;
+      ++q;
+      while (q < code.n && is_ws(code.p[q])) ++q;
+    }
+    if (q + base.n <= code.n && bytes_eq(code.p + q, base.p, base.n) &&
+        (q + base.n == code.n || !is_ident_char(code.p[q + base.n]))) {
+      q += base.n;
+      bool base_ok = true;
+      if (wrapped_base) {
         while (q < code.n && is_ws(code.p[q])) ++q;
-        if (q + base.n <= code.n && bytes_eq(code.p + q, base.p, base.n) &&
-            (q + base.n == code.n || !is_ident_char(code.p[q + base.n]))) {
-          q += base.n;
+        if (q < code.n && code.p[q] == ')') ++q;
+        else base_ok = false;
+      }
+      if (base_ok) {
+        uint32_t cend = q;
+        int64_t off = 0;
+        if (parse_offset_chain_at(code, q, &cend, &off)) {
+          q = cend;
           while (q < code.n && is_ws(code.p[q])) ++q;
           if (q < code.n && code.p[q] == ')') {
-            ++q;
-            uint32_t cend = q;
-            int64_t off = 0;
-            if (parse_offset_chain_at(code, q, &cend, &off)) {
-              q = cend;
-              while (q < code.n && is_ws(code.p[q])) ++q;
-              if (q < code.n && code.p[q] == ')') {
-                out->start = pos;
-                out->end = q + 1u;
-                out->has_amp = has_amp;
-                out->type = ty;
-                out->off = off;
-                return true;
-              }
-            }
+            out->start = pos;
+            out->end = q + 1u;
+            out->has_amp = has_amp;
+            out->type = ty;
+            out->off = off;
+            return true;
           }
         }
       }
     }
   }
 
-  // Forms 2, 3, 4 all start with (uintptr_t)
-  uint32_t au = 0u;
-  if (!match_uintptr_t_cast(code, p, &au)) return false;
-  p = au;
-  while (p < code.n && is_ws(code.p[p])) ++p;
+  // Forms 2, 3, 4: optional leading (uintptr_t)
+  {
+    uint32_t au = 0u;
+    if (match_uintptr_t_cast(code, p, &au)) {
+      p = au;
+      while (p < code.n && is_ws(code.p[p])) ++p;
+    }
+  }
 
   // Form 2 & 3 start with '('
   if (p < code.n && code.p[p] == '(') {
@@ -992,18 +1004,24 @@ bool match_dyn_deref(Str code, Str base, Str* out_type, Str* out_rest) {
     ++p;
     while (p < code.n && is_ws(code.p[p])) ++p;
     uint32_t au = 0u;
-    if (!match_uintptr_t_cast(code, p, &au)) continue;
-    p = au;
-    while (p < code.n && is_ws(code.p[p])) ++p;
-    if (p >= code.n || code.p[p] != '(') continue;
-    ++p;
-    while (p < code.n && is_ws(code.p[p])) ++p;
+    if (match_uintptr_t_cast(code, p, &au)) {
+      p = au;
+      while (p < code.n && is_ws(code.p[p])) ++p;
+    }
+    bool wrapped_b = false;
+    if (p < code.n && code.p[p] == '(') {
+      wrapped_b = true;
+      ++p;
+      while (p < code.n && is_ws(code.p[p])) ++p;
+    }
     if (p + base.n > code.n || !bytes_eq(code.p + p, base.p, base.n)) continue;
     p += base.n;
     if (p < code.n && is_ident_char(code.p[p])) continue;
-    while (p < code.n && is_ws(code.p[p])) ++p;
-    if (p >= code.n || code.p[p] != ')') continue;
-    ++p;
+    if (wrapped_b) {
+      while (p < code.n && is_ws(code.p[p])) ++p;
+      if (p >= code.n || code.p[p] != ')') continue;
+      ++p;
+    }
     while (p < code.n && is_ws(code.p[p])) ++p;
     if (p >= code.n || code.p[p] != '+') continue;
     ++p;

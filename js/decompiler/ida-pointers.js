@@ -626,6 +626,31 @@ function parseSignature(rawCode) {
     for (const raw of splitTop(inner, ',')) {
       const p = raw.trim();
       if (p === '...') return null; // variadic: bail
+      const arrPtrM = /^(.*?)\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*((?:\[\s*\d+\s*\])+)$/.exec(p);
+      if (arrPtrM) {
+        const elemType = normType(arrPtrM[1]);
+        const dims = [...arrPtrM[3].matchAll(/\[\s*(\d+)\s*\]/g)].map((d) => Number(d[1]));
+        params.push({ name: arrPtrM[2], type: normType(`${elemType} *`), raw: p, arrayPtr: { elemType, dims } });
+        continue;
+      }
+      const fnPtrM = /^(.*?)\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\([^)]*\)$/.exec(p);
+      if (fnPtrM) {
+        params.push({ name: fnPtrM[2], type: 'void *', raw: p, isFuncPtr: true });
+        continue;
+      }
+      const arrParamM = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)\s*((?:\[\s*\d*\s*\])+)$/.exec(p);
+      if (arrParamM) {
+        const elemType = normType(arrParamM[1]);
+        const dims = [...arrParamM[3].matchAll(/\[\s*(\d*)\s*\]/g)].map((d) => (d[1] ? Number(d[1]) : 0));
+        const fixedDims = dims.slice(1).filter((d) => d > 0);
+        params.push({
+          name: arrParamM[2],
+          type: normType(`${elemType} *`),
+          raw: p,
+          arrayPtr: fixedDims.length > 0 ? { elemType, dims: fixedDims } : undefined,
+        });
+        continue;
+      }
       const pm = /^(.*?[\s*])([A-Za-z_][A-Za-z0-9_]*)$/.exec(p);
       if (!pm) return null;
       params.push({ name: pm[2], type: normType(pm[1]), raw: p });
@@ -1290,18 +1315,18 @@ function inferredFieldCType(size, kind, preferredType = null) {
   if (kind === 'p') return 'void *';
   if (kind === 'f') return size === 4 ? 'float' : 'double';
   if (kind === 'i') {
-    if (size === 1) return 'int8_t';
-    if (size === 2) return 'int16_t';
-    if (size === 4) return 'int32_t';
-    if (size === 8) return 'int64_t';
-    if (size === 16) return 'int128';
+    if (size === 1) return 'signed char';
+    if (size === 2) return 'short';
+    if (size === 4) return 'int';
+    if (size === 8) return 'long long';
+    if (size === 16) return '__int128';
   }
-  if (size === 1) return 'uint8_t';
-  if (size === 2) return 'uint16_t';
-  if (size === 4) return 'uint32_t';
-  if (size === 8) return 'uint64_t';
-  if (size === 16) return 'uint128';
-  return 'uint8_t';
+  if (size === 1) return 'unsigned char';
+  if (size === 2) return 'unsigned short';
+  if (size === 4) return 'unsigned int';
+  if (size === 8) return 'unsigned long long';
+  if (size === 16) return 'unsigned __int128';
+  return 'unsigned char';
 }
 
 export function buildCanonicalInferredStruct(rawFields) {
@@ -1336,7 +1361,7 @@ export function buildCanonicalInferredStruct(rawFields) {
   const guard = `HEX_S_${hash8.toUpperCase()}_DEFINED`;
   let needsPacked = false;
   for (const f of fields) {
-    const align = Math.min(f.size, 8);
+    const align = f.size;
     if (align > 1 && f.offset % align !== 0) { needsPacked = true; break; }
   }
   const lines = [
@@ -1347,7 +1372,7 @@ export function buildCanonicalInferredStruct(rawFields) {
   let cur = 0;
   for (const f of fields) {
     if (f.offset > cur) {
-      lines.push(`    uint8_t __pad_${cur.toString(16)}[${f.offset - cur}];`);
+      lines.push(`    unsigned char __pad_${cur.toString(16)}[${f.offset - cur}];`);
       cur = f.offset;
     }
     const ct = inferredFieldCType(f.size, f.kind, f.cType);
@@ -2054,6 +2079,13 @@ function rewriteDwarfStructs(recs, options = {}) {
     if (!match) {
       match = extractStructNameFromPtrType(p.type, dwarfMap);
     }
+    if (!match && !arrMatch && p.arrayPtr && Array.isArray(p.arrayPtr.dims) && p.arrayPtr.dims.length > 0) {
+      const canonElem = CANON_ELEM_TYPE.get(p.arrayPtr.elemType) || p.arrayPtr.elemType;
+      const eSz = ELEM_SIZE.get(canonElem) || ELEM_SIZE.get(p.arrayPtr.elemType);
+      if (eSz && Number(eSz) > 0) {
+        arrMatch = { elemType: p.arrayPtr.elemType, elemSize: Number(eSz), dims: p.arrayPtr.dims };
+      }
+    }
     if (match) {
       structVars.set(p.name, { ...match, isParam: true, paramIndex: idx, declIdx: -1, isValue: false, baseDelta: 0, rootBase: p.name });
     } else if (arrMatch) {
@@ -2177,6 +2209,10 @@ function rewriteDwarfStructs(recs, options = {}) {
       } else if (srcArr && !shadowAliases.has(name) && (assignCounts.get(name) || 0) <= 1) {
         shadowAliases.set(name, { target: srcArr.rootBase || bp.base, delta: (srcArr.baseDelta || 0) + bp.delta, kind: 'array', info: srcArr });
         added = true;
+      } else if (shadowAliases.has(bp.base) && !shadowAliases.has(name) && (assignCounts.get(name) || 0) <= 1) {
+        const srcAl = shadowAliases.get(bp.base);
+        shadowAliases.set(name, { target: srcAl.target, delta: srcAl.delta + bp.delta, kind: srcAl.kind, info: srcAl.info });
+        added = true;
       }
     }
 
@@ -2214,6 +2250,11 @@ function rewriteDwarfStructs(recs, options = {}) {
           } else if (bp && arrayVars.has(bp.base)) {
             const av = arrayVars.get(bp.base);
             shadowAliases.set(lhs, { target: av.rootBase || bp.base, delta: (av.baseDelta || 0) + bp.delta, kind: 'array', info: av });
+            added = true;
+          } else if (bp && shadowAliases.has(bp.base)) {
+            const srcAl = shadowAliases.get(bp.base);
+            shadowAliases.set(lhs, { target: srcAl.target, delta: srcAl.delta + bp.delta, kind: srcAl.kind, info: srcAl.info });
+            added = true;
           }
         }
         continue;
@@ -2375,7 +2416,7 @@ function rewriteDwarfStructs(recs, options = {}) {
               if (dc && dc.rem === 0) {
                 const target = `${avName}${formatIndicesSuffix(dc.indices)}`;
                 if (derefSize === avInfo.elemSize) matchedEdit = { start: sp.start, end: sp.end, text: target, structName: null };
-                else if (derefSize === 16 && avInfo.elemSize < 16) matchedEdit = { start: sp.start, end: sp.end, text: `*(${sp.elem} *)&${target}`, structName: null };
+                else if ((derefSize === 16 || derefSize === 8) && avInfo.elemSize < derefSize) matchedEdit = { start: sp.start, end: sp.end, text: `*(${sp.elem} *)&${target}`, structName: null };
               }
             } else if (dynTerms.length > 0) {
               const md = resolveMultiDimDynamicAccess(avName, avInfo.dims, avInfo.elemSize, dynTerms, constOff, derefSize, varTypes, sp.elem);
@@ -2414,7 +2455,7 @@ function rewriteDwarfStructs(recs, options = {}) {
                 if (dc && dc.rem === 0) {
                   const target = `${al.target}${formatIndicesSuffix(dc.indices)}`;
                   if (derefSize === avInfo.elemSize) matchedEdit = { start: sp.start, end: sp.end, text: target, structName: null };
-                  else if (derefSize === 16 && avInfo.elemSize < 16) matchedEdit = { start: sp.start, end: sp.end, text: `*(${sp.elem} *)&${target}`, structName: null };
+                  else if ((derefSize === 16 || derefSize === 8) && avInfo.elemSize < derefSize) matchedEdit = { start: sp.start, end: sp.end, text: `*(${sp.elem} *)&${target}`, structName: null };
                 }
               } else if (dynTerms.length > 0) {
                 const md = resolveMultiDimDynamicAccess(al.target, avInfo.dims, avInfo.elemSize, dynTerms, constOff, derefSize, varTypes, sp.elem);
@@ -2726,7 +2767,7 @@ export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
     for (const rawLine of body.split(';')) {
       const s = rawLine.trim();
       if (!s) continue;
-      const padM = /^uint8_t\s+__pad_[0-9A-Fa-f]+\s*\[\s*(\d+)\s*\]$/.exec(s);
+      const padM = /^(?:uint8_t|unsigned char)\s+__pad_[0-9A-Fa-f]+\s*\[\s*(\d+)\s*\]$/.exec(s);
       if (padM) { curOff += Number(padM[1]); continue; }
       const fm = /^(.+?[\s*]+)([A-Za-z_][A-Za-z0-9_]*)$/.exec(s);
       if (!fm) continue;
@@ -5264,9 +5305,11 @@ export function inferParamStructsOnLines(lines, options = {}) {
 
   const isObj = typeof lines[0] === 'object' && lines[0] !== null;
   const getText = (l) => (isObj ? String(l.text ?? '') : String(l ?? ''));
+  const objHasLeadingSpaces = isObj && lines.some((l) => l && typeof l.text === 'string' && /^\s+\S/.test(l.text));
   const makeLine = (text, indent = 0, kind = 'decl') => {
     const full = `${'    '.repeat(indent)}${text}`;
-    return isObj ? { text: full, kind, indent } : full;
+    if (!isObj) return full;
+    return objHasLeadingSpaces ? { text: full, kind, indent } : { text, kind, indent };
   };
   const setText = (l, text) => (isObj ? { ...l, text } : text);
 
@@ -5286,69 +5329,205 @@ export function inferParamStructsOnLines(lines, options = {}) {
       if (s) { sigIdx = i; openIdx = i + 1; sig = s; break; }
     }
   }
-  if (sigIdx < 0 || !sig || !sig.params.length) return null;
+  if (sigIdx < 0 || !sig) return null;
 
-  // Locate matching closing brace
+  // Locate matching closing brace & record per-line brace depth
   let closeIdx = -1;
   let depth = 0;
+  const depthBefore = new Int32Array(lines.length);
+  const depthAfter = new Int32Array(lines.length);
+  const depthMin = new Int32Array(lines.length);
   for (let i = openIdx; i < lines.length; i++) {
+    depthBefore[i] = depth;
+    let minD = depth;
     const t = getText(lines[i]);
+    let inStr = false;
+    let quote = '';
     for (let k = 0; k < t.length; k++) {
-      if (t[k] === '{') depth++;
-      else if (t[k] === '}') { depth--; if (depth === 0) { closeIdx = i; break; } }
+      const ch = t[k];
+      if (inStr) {
+        if (ch === '\\') { k++; continue; }
+        if (ch === quote) inStr = false;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inStr = true; quote = ch; continue; }
+      if (ch === '/' && t[k + 1] === '/') break;
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth < minD) minD = depth;
+        if (depth === 0) { closeIdx = i; break; }
+      }
     }
+    depthMin[i] = minD;
+    depthAfter[i] = depth;
     if (closeIdx >= 0) break;
   }
   if (closeIdx <= openIdx) return null;
 
-  // Skip if DWARF already gave this param a struct type
-  const fnDwarfParams = options?.functionDwarfTypes?.params || null;
   const usedIdents = new Set();
   for (let i = openIdx; i <= closeIdx; i++) {
     for (const m of getText(lines[i]).matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) usedIdents.add(m[0]);
   }
 
-  const outLines = lines.slice();
-  const typedefs = [];
-  const seenHashes = new Set();
-  const aliasDecls = [];
-  let anyChanged = false;
+  const ZERO_INIT_RE = /^(?:0(?:[uUlL]{0,3})|NULL|\(\s*void\s*\*\s*\)\s*0)$/;
+  const BYTE_ARR_TYPE_RE = /^(?:uint8_t|unsigned __int8|unsigned char|char)$/;
+  const CTRL_PREFIX_RE = /^(?:if|else|for|while|switch|case|default|return|do|goto)\b/;
+  const LABEL_LINE_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*\s*:|case\b[^:]*:|default\s*:)/;
+
+  const getLineIndent = (idx) => {
+    if (isObj && Number.isInteger(lines[idx]?.indent) && lines[idx].indent > 0) return lines[idx].indent;
+    const lead = getText(lines[idx]).match(/^(\s*)/)[1].length;
+    return Math.max(1, Math.round(lead / 4));
+  };
+
+  const isBracelessBodyLine = (lineIdx) => {
+    for (let k = lineIdx - 1; k > openIdx; k--) {
+      const prev = getText(lines[k]).replace(/\s*\/\/.*$/, '').trim();
+      if (!prev) continue;
+      if (prev.endsWith('{') || prev.endsWith(';') || prev.endsWith('}') || prev.endsWith(':')) return false;
+      if (/^(?:if|else|for|while)\b/.test(prev) || prev.endsWith(')')) return true;
+      return false;
+    }
+    return false;
+  };
+
+  // Build candidate segments: { name, defIdx, endIdx, isParam, isVoidPtr, isArray, indent }
+  const segments = [];
+  const seenNames = new Set();
 
   for (let pi = 0; pi < sig.params.length; pi++) {
     const p = sig.params[pi];
-    if (!p || !p.name || p.name === 'sp' || p.name === 'stack_buf' || p.name.startsWith('__hex_')) continue;
+    if (!p || !p.name || p.isFuncPtr || p.name === 'sp' || p.name === 'stack_buf' || p.name.startsWith('__hex_')) continue;
     const isInt64 = INT64_TYPE_RE.test(p.type);
-    const isVoidPtr = /^void\s*\*$/.test(p.type);
+    const isVoidPtr = /^(?:const\s+)?void\s*\*$/.test(p.type);
     if (!isInt64 && !isVoidPtr) continue;
-    if (fnDwarfParams) {
-      const dp = fnDwarfParams[p.name] || Object.values(fnDwarfParams).find((x) => x && (x.paramIndex === pi || x.regIdx === pi));
-      if (dp?.structName) continue;
+    if (seenNames.has(p.name)) continue;
+    seenNames.add(p.name);
+    segments.push({ name: p.name, defIdx: openIdx, endIdx: closeIdx, isParam: true, isVoidPtr, isArray: false, indent: 1 });
+  }
+
+  // Discover eligible local declarations
+  const localCandDecls = [];
+  for (let i = openIdx + 1; i < closeIdx; i++) {
+    const raw = getText(lines[i]);
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*')) continue;
+    const dList = parseMultiLocalDecls(trimmed.replace(/\s*\/\/.*$/, '').trim());
+    if (!dList) continue;
+    for (const d of dList) {
+      if (!d || !d.name || d.name === 'sp' || d.name.startsWith('__hex_') || seenNames.has(d.name)) continue;
+      const isInt64 = d.kind !== 'array' && INT64_TYPE_RE.test(d.type);
+      const isVoidPtr = d.kind !== 'array' && /^(?:const\s+)?void\s*\*$/.test(d.type);
+      const isByteArr = d.kind === 'array' && BYTE_ARR_TYPE_RE.test(d.type);
+      if (!isInt64 && !isVoidPtr && !isByteArr) continue;
+      seenNames.add(d.name);
+      localCandDecls.push({ decl: d, declIdx: i, isInt64, isVoidPtr, isByteArr });
+    }
+  }
+
+  for (const lc of localCandDecls) {
+    const X = lc.decl.name;
+    const escX = escapeRe(X);
+    if (lc.isByteArr) {
+      segments.push({
+        name: X,
+        defIdx: lc.declIdx,
+        endIdx: closeIdx,
+        isParam: false,
+        isVoidPtr: false,
+        isArray: true,
+        indent: getLineIndent(lc.declIdx),
+      });
+      continue;
     }
 
-    // Reject if parameter is reassigned or address-taken in body
-    const X = p.name;
-    const reassignRe = new RegExp(`^\\s*${escapeRe(X)}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)`);
-    const addrRe = new RegExp(`&\\s*${escapeRe(X)}\\b`);
-    let unsafe = false;
-    for (let i = openIdx + 1; i < closeIdx; i++) {
-      const t = getText(lines[i]);
-      if (reassignRe.test(t) || addrRe.test(t) || new RegExp(`(?:\\+\\+|--)\\s*${escapeRe(X)}\\b|\\b${escapeRe(X)}\\s*(?:\\+\\+|--)`).test(t)) { unsafe = true; break; }
+    // Collect all lines that modify X (assignments, compound assigns, ++/--)
+    const anyModRe = new RegExp(`(?:^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|(?:\\+\\+|--)\\s*${escX}\\b|\\b${escX}\\s*(?:\\+\\+|--))`);
+    const addrRe = new RegExp(`&\\s*${escX}\\b(?!\\s*\\[)`);
+    const modLines = [];
+    if (lc.decl.init != null && !ZERO_INIT_RE.test(lc.decl.init.trim())) {
+      modLines.push(lc.declIdx);
     }
-    if (unsafe) continue;
+    let addrTaken = false;
+    for (let i = openIdx + 1; i < closeIdx; i++) {
+      const t = getText(lines[i]).replace(/\s*\/\/.*$/, '');
+      if (!t.includes(X)) continue;
+      if (addrRe.test(t)) { addrTaken = true; break; }
+      if (i === lc.declIdx) continue;
+      if (anyModRe.test(t)) modLines.push(i);
+    }
+    if (addrTaken || modLines.length === 0) continue;
+
+    // Partition into independent live segments [modLines[k], modLines[k+1] || closeIdx)
+    for (let k = 0; k < modLines.length; k++) {
+      const defIdx = modLines[k];
+      const endIdx = k + 1 < modLines.length ? modLines[k + 1] : closeIdx;
+      const defTrim = getText(lines[defIdx]).replace(/\s*\/\/.*$/, '').trim();
+      if (CTRL_PREFIX_RE.test(defTrim) || isBracelessBodyLine(defIdx)) continue;
+      // Only allow standalone assignment or decl init (not mid-expression ++/--)
+      if (defIdx !== lc.declIdx && !new RegExp(`^${escX}\\s*(?:[+\\-]=|=(?!=))`).test(defTrim)) continue;
+      if (!defTrim.endsWith(';')) continue;
+      segments.push({
+        name: X,
+        defIdx,
+        endIdx,
+        isParam: false,
+        isVoidPtr: lc.isVoidPtr,
+        isArray: false,
+        indent: getLineIndent(defIdx),
+      });
+    }
+  }
+
+  const outLines = lines.slice();
+  const typedefs = [];
+  const seenHashes = new Set();
+  const insertions = []; // { afterIdx, line }
+  let anyChanged = false;
+
+  for (const cand of segments) {
+    const X = cand.name;
+    const escX = escapeRe(X);
+
+    if (cand.isParam) {
+      const reassignRe = new RegExp(`^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)`);
+      const addrRe = new RegExp(`&\\s*${escX}\\b`);
+      const incDecRe = new RegExp(`(?:\\+\\+|--)\\s*${escX}\\b|\\b${escX}\\s*(?:\\+\\+|--)`);
+      let unsafe = false;
+      for (let i = openIdx + 1; i < closeIdx; i++) {
+        const t = getText(lines[i]);
+        if (reassignRe.test(t) || addrRe.test(t) || incDecRe.test(t)) { unsafe = true; break; }
+      }
+      if (unsafe) continue;
+    }
 
     // Collect constant-offset derefs: *(T *)(X + K), *(T *)((uintptr_t)X + K), *(T *)X, *(T *)(X)
     const derefRe = new RegExp(
-      String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*(?:(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?\(\s*(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?${escapeRe(X)}\s*(?:\+\s*(0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*))?\s*\)|(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?${escapeRe(X)}\b)`,
+      String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*(?:(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?\(\s*(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?${escX}\s*(?:\+\s*(0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*))?\s*\)|(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?${escX}\b(?!\s*(?:->|\.|\[)))`,
       'g',
     );
+
     const fieldMap = new Map(); // offset -> { offset, size, kind }
     const hitsByLine = new Map();
     let conflict = false;
-    for (let i = openIdx + 1; i < closeIdx; i++) {
-      const t = getText(outLines[i]);
-      if (!t.includes(X) || !t.includes('*(')) continue;
+    const defDepth = cand.isParam ? 1 : depthAfter[cand.defIdx];
+    let minDepthSinceDef = defDepth;
+    let sawLabelSinceDef = false;
+
+    for (let i = cand.defIdx + 1; i < cand.endIdx; i++) {
+      if (depthMin[i] < minDepthSinceDef) minDepthSinceDef = depthMin[i];
+      const rawLine = getText(outLines[i]);
+      const trimLine = rawLine.trim();
+      if (!cand.isParam && !cand.isArray && LABEL_LINE_RE.test(trimLine)) {
+        sawLabelSinceDef = true;
+      }
+      if (!rawLine.includes(X) || !rawLine.includes('*(')) continue;
+      // Scope & control-flow dominance check
+      if (minDepthSinceDef < defDepth || sawLabelSinceDef) { conflict = true; break; }
       const lineHits = [];
-      for (const m of t.matchAll(derefRe)) {
+      derefRe.lastIndex = 0;
+      for (const m of rawLine.matchAll(derefRe)) {
         const rawTy = m[1].trim().replace(/\s+/g, ' ');
         const elem = CANON_ELEM_TYPE.get(rawTy) || rawTy;
         const sz = ELEM_SIZE.get(elem) || ELEM_SIZE.get(rawTy);
@@ -5356,8 +5535,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
         const sizeNum = Number(sz);
         const offNum = m[2] ? Number(BigInt(m[2])) : 0;
         if (!Number.isSafeInteger(offNum) || offNum < 0 || offNum > 0x10000) { conflict = true; break; }
-        const align = Math.min(sizeNum, 8);
-        if (offNum % align !== 0) { conflict = true; break; }
         const kind = classifyInferredFieldKind(rawTy);
         const prev = fieldMap.get(offNum);
         if (prev) {
@@ -5397,8 +5574,11 @@ export function inferParamStructsOnLines(lines, options = {}) {
       outLines[li] = setText(outLines[li], t);
     }
 
-    const initExpr = isVoidPtr ? `(${layout.structName} *)${X}` : `(${layout.structName} *)(uintptr_t)${X}`;
-    aliasDecls.push(makeLine(`${layout.structName} *${aliasName} = ${initExpr};`, 1, 'decl'));
+    const initExpr = cand.isVoidPtr ? `(${layout.structName} *)${X}` : `(${layout.structName} *)(uintptr_t)${X}`;
+    insertions.push({
+      afterIdx: cand.defIdx,
+      line: makeLine(`${layout.structName} *${aliasName} = ${initExpr};`, cand.indent, 'decl'),
+    });
     anyChanged = true;
     if (!seenHashes.has(layout.hash8)) {
       seenHashes.add(layout.hash8);
@@ -5408,10 +5588,12 @@ export function inferParamStructsOnLines(lines, options = {}) {
 
   if (!anyChanged) return null;
 
-  // Insert alias decls right after openIdx (after existing decls if any? Right after openIdx is valid in C11 and before all uses!)
-  if (aliasDecls.length > 0) {
-    outLines.splice(openIdx + 1, 0, ...aliasDecls);
+  // Apply body alias insertions from highest line index to lowest so indices stay valid
+  insertions.sort((a, b) => b.afterIdx - a.afterIdx);
+  for (const ins of insertions) {
+    outLines.splice(ins.afterIdx + 1, 0, ins.line);
   }
+
   if (typedefs.length > 0) {
     if (Array.isArray(options?._outInferredTypedefs)) {
       for (const td of typedefs) options._outInferredTypedefs.push(td);

@@ -92,6 +92,16 @@ static bool is_ident_exact_local(Str s) {
 
 // ── Phase A: Candidate analysis & disqualification propagation ───────────
 
+static bool is_reexec_i64_param_ident(const GlobalCtx& ctx, Str expr) {
+  if (!is_reexecutable(ctx)) return false;
+  Str t = unwrap_u64_cast(expr.trim());
+  if (t.empty()) return false;
+  for (uint32_t i = 0; i < ctx.sig.param_count; ++i) {
+    if (ctx.sig.params[i].name.eq(t) && is_int64_type(ctx.sig.params[i].type)) return true;
+  }
+  return false;
+}
+
 static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
   VolatileArena& a = *ctx.a;
   const Candidate& cand = ctx.candidates[ci];
@@ -102,8 +112,11 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
   if (cand.decl_idx >= 0 && cand.has_init) {
     PtrSource src;
     if (!is_simple_pointer_source_rhs(a, cand.init, ctx.existing_ptrs, ctx.candidates, src)) {
-      ctx.disqualified[ci] = 1;
-      return;
+      if (!is_reexec_i64_param_ident(ctx, cand.init)) {
+        ctx.disqualified[ci] = 1;
+        return;
+      }
+      src.kind = PSRC_NONE;
     }
     if (src.kind == PSRC_COPY) {
       int32_t bi = find_candidate(ctx.candidates, src.base);
@@ -307,7 +320,12 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
     Str asg_rhs;
     if (match_assign_stmt(code, X, asg_rhs)) {
       PtrSource src;
-      if (is_simple_pointer_source_rhs(a, asg_rhs, ctx.existing_ptrs, ctx.candidates, src)) {
+      bool simple_src = is_simple_pointer_source_rhs(a, asg_rhs, ctx.existing_ptrs, ctx.candidates, src);
+      if (!simple_src && is_reexec_i64_param_ident(ctx, asg_rhs)) {
+        simple_src = true;
+        src.kind = PSRC_NONE;
+      }
+      if (simple_src) {
         add_unique_u32(a, covered, 0u);
         if (src.kind == PSRC_COPY) {
           if (src.base.eq(X)) {
@@ -3015,9 +3033,16 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
     bool is_i64 = (d.kind == DECL_SCALAR && is_int64_type(d.type));
     bool is_vp = (d.kind == DECL_PTR && d.type.eq_c("void *"));
     if (!is_i64 && !is_vp) continue;
+    auto is_i64_sig_param = [&](Str nm) -> bool {
+      if (!is_reexecutable(ctx) || nm.empty()) return false;
+      for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+        if (cur_sig.params[pi2].name.eq(nm) && is_int64_type(cur_sig.params[pi2].type)) return true;
+      }
+      return false;
+    };
     if (d.has_init) {
       Str ri = unwrap_u64_cast(d.init);
-      bool ok_init = ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL");
+      bool ok_init = ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL") || is_i64_sig_param(ri);
       if (!ok_init) {
         PtrSource psrc;
         if (is_simple_pointer_source_rhs(a, d.init, ctx.existing_ptrs, ctx.candidates, psrc) &&
@@ -3065,7 +3090,15 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
       Str asg_rhs;
       if (!sc.is_param && match_assign_stmt(code, X, asg_rhs) && !contains_ident(asg_rhs, X)) {
         Str ri = unwrap_u64_cast(asg_rhs);
-        bool ok_rhs = ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL");
+        bool is_param_copy = false;
+        if (is_reexecutable(ctx)) {
+          for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+            if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+              is_param_copy = true; break;
+            }
+          }
+        }
+        bool ok_rhs = ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL") || is_param_copy;
         if (!ok_rhs) {
           PtrSource psrc;
           if (is_simple_pointer_source_rhs(a, asg_rhs, ctx.existing_ptrs, ctx.candidates, psrc) &&
@@ -3239,9 +3272,17 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
           if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
             sb.push_c(a, "NULL");
           } else {
+            bool need_uptr = false;
+            if (is_reexecutable(ctx)) {
+              for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+                  need_uptr = true; break;
+                }
+              }
+            }
             sb.push_ch(a, '(');
             sb.push_str(a, sname);
-            sb.push_c(a, " *)");
+            sb.push_c(a, need_uptr ? " *)(uintptr_t)" : " *)");
             sb.push_str(a, ri);
           }
           sb.push_ch(a, ';');
@@ -3309,9 +3350,17 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
           if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
             sb.push_c(a, "NULL");
           } else {
+            bool need_uptr = false;
+            if (is_reexecutable(ctx)) {
+              for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
+                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+                  need_uptr = true; break;
+                }
+              }
+            }
             sb.push_ch(a, '(');
             sb.push_str(a, sname);
-            sb.push_c(a, " *)");
+            sb.push_c(a, need_uptr ? " *)(uintptr_t)" : " *)");
             sb.push_str(a, ri);
           }
         }

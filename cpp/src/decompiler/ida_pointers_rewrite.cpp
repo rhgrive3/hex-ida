@@ -328,9 +328,10 @@ Str rewrite_derefs_and_casts_in_line(VolatileArena& a, Str code,
   return apply_edits(a, code, edits);
 }
 
-Str rewrite_existing_ptr_derefs_in_line(VolatileArena& a, Str code,
+static Str rewrite_existing_ptr_derefs_in_line_impl(VolatileArena& a, Str code,
                                         const AVec<ExistingPtr>& existing_ptrs,
-                                        const AVec<VarTypeEntry>& var_types) {
+                                        const AVec<VarTypeEntry>& var_types,
+                                        bool reexecutable) {
   // Drop redundant `(T *)` on allocator calls assigned to an existing typed pointer
   Str lhs, rhs;
   if (match_any_assign_stmt(code, lhs, rhs) && find_existing_ptr(existing_ptrs, lhs) >= 0) {
@@ -345,6 +346,12 @@ Str rewrite_existing_ptr_derefs_in_line(VolatileArena& a, Str code,
                        base.eq_c("_QWORD") || base.eq_c("_OWORD") || base.eq_c("char") ||
                        base.eq_c("short") || base.eq_c("int") || base.eq_c("long") ||
                        base.eq_c("float") || base.eq_c("double") || base.starts_with_c("unsigned ");
+          if (!ok_ty && reexecutable) {
+            ok_ty = base.eq_c("uint8_t") || base.eq_c("uint16_t") || base.eq_c("uint32_t") ||
+                    base.eq_c("uint64_t") || base.eq_c("uint64") || base.eq_c("uint128") ||
+                    base.eq_c("int8_t") || base.eq_c("int16_t") || base.eq_c("int32_t") ||
+                    base.eq_c("int64_t") || base.eq_c("void");
+          }
           if (ok_ty) {
             Str call = r.slice(static_cast<uint32_t>(cl) + 1, r.n).trim();
             uint32_t fp = 0;
@@ -444,6 +451,35 @@ Str rewrite_existing_ptr_derefs_in_line(VolatileArena& a, Str code,
       }
     } else if (!ex.is_array && matched_off.len == 0 && !sp.is_const && !ex.is_const) {
       rep = ex.name; has_rep = true;
+    } else if (reexecutable && matched_off.len > 0 && !sp.is_const && !ex.is_const &&
+               same_elem_type(a, sp.elem, ex.elem)) {
+      uint32_t sz = used_byte_cast ? elem_size_of(ex.elem) : 1u;
+      if (sz > 0) {
+        DividedOffsets div;
+        if (divide_offsets_by_size(a, matched_off.data, matched_off.len, sz, used_byte_cast ? var_types : empty_vt, div)) {
+          Str addr_text = format_ptr_add(a, ex.name, div);
+          Str before = code.slice(0, sp.start).trim_end();
+          Str after = code.slice(sp.end, code.n).trim_start();
+          bool safe_before = before.empty();
+          if (!safe_before) {
+            char bc = before.p[before.n - 1];
+            if (bc == '=' || bc == ',' || bc == '(' || bc == '?' || bc == ':') safe_before = true;
+            else if (before.ends_with_c("return") && (before.n == 6 || !is_word(before.p[before.n - 7]))) safe_before = true;
+          }
+          bool safe_after = after.empty();
+          if (!safe_after) {
+            char ac = after.p[0];
+            if (ac == ';' || ac == ',' || ac == ')' || ac == ':' || ac == '?') safe_after = true;
+          }
+          if (div.is_zero || (safe_before && safe_after)) {
+            rep = addr_text;
+          } else {
+            StrBuf sb; sb.push_ch(a, '('); sb.push_str(a, addr_text); sb.push_ch(a, ')');
+            rep = sb.view();
+          }
+          has_rep = true;
+        }
+      }
     }
 
     if (has_rep && !rep.eq(code.slice(sp.start, sp.end))) {
@@ -451,6 +487,12 @@ Str rewrite_existing_ptr_derefs_in_line(VolatileArena& a, Str code,
     }
   }
   return apply_edits(a, code, edits);
+}
+
+Str rewrite_existing_ptr_derefs_in_line(VolatileArena& a, Str code,
+                                        const AVec<ExistingPtr>& existing_ptrs,
+                                        const AVec<VarTypeEntry>& var_types) {
+  return rewrite_existing_ptr_derefs_in_line_impl(a, code, existing_ptrs, var_types, false);
 }
 
 Str rewrite_libc_args_in_line(VolatileArena& a, Str code,
@@ -542,7 +584,6 @@ static Str unwrap_intptr_cast_rw(Str expr) {
 }
 
 Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr>& all_ptrs, bool reexecutable) {
-  (void)reexecutable;
   AVec<LibcCall> calls;
   find_libc_calls(a, code, nullptr, 0, calls);
   if (calls.len == 0) return code;
@@ -553,18 +594,24 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
       const LibcCallArg& arg = call.args[ai];
       if (arg.index >= MAX_LIBC_SPEC_ARGS || call.spec[arg.index] == LIBC_NONE) continue;
       uint8_t arg_kind = call.spec[arg.index];
-      // ^\(\s*(const\s+)?(void|char)\s*\*\s*\)\s*(.+)$
       Str at = arg.text;
       if (at.n < 8 || at.p[0] != '(') continue;
       int32_t cl = match_paren(at, 0);
       if (cl < 5 || static_cast<uint32_t>(cl) + 1 >= at.n) continue;
       Str cty = at.slice(1, static_cast<uint32_t>(cl)).trim();
-      if (cty.n < 5 || cty.p[cty.n - 1] != '*') continue;
-      cty = cty.slice(0, cty.n - 1).trim();
-      uint32_t p = 0;
-      bool cast_is_const = match_kw_ws_rw(cty, p, "const");
-      Str cast_base = cty.slice(p, cty.n).trim();
-      if (!cast_base.eq_c("void") && !cast_base.eq_c("char")) continue;
+      bool is_intptr_only = false;
+      bool cast_is_const = false;
+      Str cast_base = {nullptr, 0};
+      if (reexecutable && (cty.eq_c("uintptr_t") || cty.eq_c("intptr_t"))) {
+        is_intptr_only = true;
+      } else {
+        if (cty.n < 5 || cty.p[cty.n - 1] != '*') continue;
+        cty = cty.slice(0, cty.n - 1).trim();
+        uint32_t p = 0;
+        cast_is_const = match_kw_ws_rw(cty, p, "const");
+        cast_base = cty.slice(p, cty.n).trim();
+        if (!cast_base.eq_c("void") && !cast_base.eq_c("char")) continue;
+      }
       Str raw_inner = strip_outer_parens(at.slice(static_cast<uint32_t>(cl) + 1, at.n).trim_start());
       Str inner = unwrap_intptr_cast_rw(raw_inner);
 
@@ -598,7 +645,13 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
       }
       if (!has_ptr) continue;
 
-      if (cast_base.eq_c("void")) {
+      if (is_intptr_only) {
+        if (arg_kind == LIBC_CVOID ||
+            (arg_kind == LIBC_VOID && !ptr_is_const) ||
+            (arg_kind == LIBC_CHAR && ptr_elem.eq_c("char") && !ptr_is_const)) {
+          edits.push(a, {arg.start, arg.end, inner});
+        }
+      } else if (cast_base.eq_c("void")) {
         if (arg_kind == LIBC_CVOID || (arg_kind == LIBC_VOID && !ptr_is_const && !cast_is_const)) {
           edits.push(a, {arg.start, arg.end, inner});
         }
@@ -686,13 +739,27 @@ Str rewrite_recursive_calls(VolatileArena& a, Str code, const ParsedSig& sig,
 
 // ── Uniform-width byte-array promotion ──────────────────────────────────
 
-static bool match_byte_arr_decl(Str decl, Str& out_name, uint64_t& out_len, Str& out_init_suffix) {
-  // ^(unsigned\s+__int8|_BYTE)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](\s*=\s*\{0\})?;$
+static bool match_byte_arr_decl(Str decl, bool reexecutable, Str& out_name, uint64_t& out_len, Str& out_init_suffix, Str& out_align_pfx) {
+  // ^(?:_Alignas\(\d+\)\s+)?(unsigned\s+__int8|_BYTE|uint8_t)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](\s*=\s*\{0\})?;$
+  out_align_pfx = {nullptr, 0};
   if (decl.n < 10 || decl.p[decl.n - 1] != ';') return false;
   uint32_t p = 0;
+  if (reexecutable && decl.starts_with_c("_Alignas(")) {
+    int32_t cl = match_paren(decl, 8);
+    if (cl > 9) {
+      uint32_t np = static_cast<uint32_t>(cl) + 1;
+      while (np < decl.n && is_ws(decl.p[np])) ++np;
+      out_align_pfx = decl.slice(0, np);
+      p = np;
+    }
+  }
   if (match_kw_ws_rw(decl, p, "unsigned")) {
     if (!match_kw_ws_rw(decl, p, "__int8")) return false;
-  } else if (!match_kw_ws_rw(decl, p, "_BYTE")) {
+  } else if (match_kw_ws_rw(decl, p, "_BYTE")) {
+    // ok
+  } else if (reexecutable && match_kw_ws_rw(decl, p, "uint8_t")) {
+    // ok
+  } else {
     return false;
   }
   if (p >= decl.n || !is_ident_start(decl.p[p])) return false;
@@ -797,9 +864,9 @@ void run_uniform_byte_array_promotion(GlobalCtx& ctx) {
   for (uint32_t ii = 0; ii < ctx.body_count; ++ii) {
     uint32_t idx = ctx.body_indices[ii];
     if (!ctx.is_decl_rec[idx]) continue;
-    Str arr_name, init_suffix;
+    Str arr_name, init_suffix, align_pfx;
     uint64_t byte_len = 0;
-    if (!match_byte_arr_decl(ctx.codes[idx], arr_name, byte_len, init_suffix)) continue;
+    if (!match_byte_arr_decl(ctx.codes[idx], is_reexecutable(ctx), arr_name, byte_len, init_suffix, align_pfx)) continue;
 
     struct ArrOff { Term* terms; uint32_t count; Str elem; bool is_deref; };
     struct CopyFix { uint32_t b_idx; Str lhs; Str cast_type; };
@@ -926,7 +993,7 @@ void run_uniform_byte_array_promotion(GlobalCtx& ctx) {
                 StrBuf cb; cb.push_str(a, ctx.all_ptrs[exi].elem); cb.push_c(a, " *");
                 cast_type = cb.view();
               } else {
-                cast_type = str_c("unsigned __int64");
+                cast_type = is_reexecutable(ctx) ? str_c("uintptr_t") : str_c("unsigned __int64");
               }
               copy_fixups.push(a, {b_idx, cp_lhs, cast_type});
             }
@@ -987,8 +1054,10 @@ void run_uniform_byte_array_promotion(GlobalCtx& ctx) {
     }
     if (uniform_elem.empty()) continue;
 
+    if (is_reexecutable(ctx)) uniform_elem = c11_elem_type(uniform_elem);
     uint64_t elem_count = byte_len / elem_sz;
     StrBuf db;
+    if (!align_pfx.empty()) db.push_str(a, align_pfx);
     db.push_str(a, uniform_elem); db.push_ch(a, ' '); db.push_str(a, arr_name);
     db.push_ch(a, '['); db.push_u64(a, elem_count); db.push_ch(a, ']');
     db.push_str(a, init_suffix); db.push_ch(a, ';');
@@ -1521,7 +1590,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
         Str rid;
         if (match_return_ident(code, rid) && find_promoted(ctx.promoted, rid) >= 0 && ret_is_int && promoted_ret_elem.empty()) {
           StrBuf sb;
-          sb.push_c(arena, is_reexecutable(ctx) ? "return (uint64)(uintptr_t)" : "return (unsigned __int64)");
+          sb.push_c(arena, is_reexecutable(ctx) ? "return (uintptr_t)" : "return (unsigned __int64)");
           sb.push_str(arena, rid); sb.push_ch(arena, ';');
           code = sb.view();
         }
@@ -1530,7 +1599,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
         if (match_mem_store_stmt(code, msl, msr) && find_promoted(ctx.promoted, msr) >= 0) {
           StrBuf sb;
           sb.push_str(arena, msl.trim());
-          sb.push_c(arena, is_reexecutable(ctx) ? " = (uint64)(uintptr_t)" : " = (unsigned __int64)");
+          sb.push_c(arena, is_reexecutable(ctx) ? " = (uintptr_t)" : " = (unsigned __int64)");
           sb.push_str(arena, msr); sb.push_ch(arena, ';');
           code = sb.view();
         }
@@ -1589,7 +1658,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
     if (is_decl_rec[idx]) continue;
     Str cur_code = codes[idx];
     if (ctx.existing_ptrs.len > 0 && cur_code.find_char('*') >= 0) {
-      cur_code = rewrite_existing_ptr_derefs_in_line(arena, cur_code, ctx.existing_ptrs, ctx.var_types);
+      cur_code = rewrite_existing_ptr_derefs_in_line_impl(arena, cur_code, ctx.existing_ptrs, ctx.var_types, is_reexecutable(ctx));
     }
     cur_code = drop_redundant_libc_casts(arena, cur_code, ctx.all_ptrs, is_reexecutable(ctx));
     if (!cur_code.eq(codes[idx])) set_rec_code(ctx, idx, cur_code);

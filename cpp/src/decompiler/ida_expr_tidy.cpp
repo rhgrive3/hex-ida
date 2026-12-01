@@ -570,17 +570,28 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r) {
     l = strip_small_u(l, r);
     r = strip_small_u(r, l);
   }
-  // B2: stripCurU32Rel
+  // B2: stripCurU32Rel & stripCurI32Rel
   if (op.eq_c("<") || op.eq_c(">") || op.eq_c("<=") || op.eq_c(">=")) {
     auto strip_cur = [&](uint32_t side, uint32_t other) -> uint32_t {
-      if (c.pool.nodes[side].kind != NK_CAST || !is_cur_u32(c, c.pool.nodes[side].a)) return side;
+      if (c.pool.nodes[side].kind != NK_CAST) return side;
+      uint32_t se = c.pool.nodes[side].a;
       Type ct = parse_type_arena(c.arena, c.pool.nodes[side].text);
-      if (!(is_int(ct) && ct.w == 32u && !ct.s)) return side;
+      Type et = c.type_of(se, nullptr);
+      if (!is_int(ct) || !is_int(et) || ct.w != 32u) return side;
       Type ot = c.type_of(other, nullptr);
-      if (is_int(ot) && !ot.s) return c.pool.nodes[side].a;
-      if (c.pool.nodes[other].kind == NK_NUM) {
-        NumVal ov = parse_num_val(c.pool.nodes[other].text);
-        if (ov.valid && !ov.overflow_u64 && ov.val < (1ULL << 32)) return c.pool.nodes[side].a;
+      if (!ct.s && fits32_now(c, se)) {
+        if (is_int(ot) && !ot.s) return se;
+        if (c.pool.nodes[other].kind == NK_NUM) {
+          NumVal ov = parse_num_val(c.pool.nodes[other].text);
+          if (ov.valid && !ov.overflow_u64 && ov.val < (1ULL << 32)) return se;
+        }
+      }
+      if (ct.s && et.s && is_cur_i32(c, se)) {
+        if (is_int(ot) && ot.s) return se;
+        if (c.pool.nodes[other].kind == NK_NUM) {
+          NumVal ov = parse_num_val(c.pool.nodes[other].text);
+          if (ov.valid && !ov.overflow_u64 && ov.val < (1ULL << 31)) return se;
+        }
       }
       return side;
     };
@@ -807,6 +818,101 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r) {
 }
 
 // `tidy(n, w)` (ida-expr.js L2212-2466)
+struct ConstIntVal {
+  bool ok = false;
+  uint64_t bits = 0ULL;
+  Type t = kUnknown;
+};
+
+static ConstIntVal eval_const_int(TidyCtx& c, uint32_t nid, uint32_t depth = 0u) {
+  if (nid == kNoNode || depth > 16u) return {};
+  const ExprNode& n = c.pool.nodes[nid];
+  if (n.kind == NK_NUM) {
+    NumVal nv = parse_num_val(n.text);
+    if (!nv.valid || nv.overflow_u64) return {};
+    Type t = literal_type_str(n.text);
+    if (!is_int(t) || (t.w != 32u && t.w != 64u)) return {};
+    uint64_t bits = (t.w == 32u) ? (nv.val & 0xFFFFFFFFULL) : nv.val;
+    return {true, bits, t};
+  }
+  if (n.kind == NK_UN && n.text.eq_c("-")) {
+    ConstIntVal inner = eval_const_int(c, n.a, depth + 1u);
+    if (!inner.ok) return {};
+    Type pt = promote(inner.t);
+    uint64_t neg = 0ULL - inner.bits;
+    if (pt.w == 32u) neg &= 0xFFFFFFFFULL;
+    return {true, neg, pt};
+  }
+  if (n.kind == NK_CAST) {
+    Type ct = parse_type_arena(c.arena, n.text);
+    if (!is_int(ct) || (ct.w != 32u && ct.w != 64u)) return {};
+    ConstIntVal inner = eval_const_int(c, n.a, depth + 1u);
+    if (!inner.ok) return {};
+    uint64_t bits = inner.bits;
+    if (ct.w == 32u) {
+      bits &= 0xFFFFFFFFULL;
+    } else if (inner.t.w == 32u) {
+      bits = inner.t.s ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(bits))))
+                       : (bits & 0xFFFFFFFFULL);
+    }
+    return {true, bits, ct};
+  }
+  return {};
+}
+
+static uint64_t extend_const_to_common(const ConstIntVal& v, const Type& common) {
+  if (common.w == 32u) return v.bits & 0xFFFFFFFFULL;
+  if (v.t.w == 32u) {
+    return v.t.s ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(v.bits))))
+                 : (v.bits & 0xFFFFFFFFULL);
+  }
+  return v.bits;
+}
+
+static int8_t eval_const_bool(TidyCtx& c, uint32_t nid, uint32_t depth = 0u) {
+  if (nid == kNoNode || depth > 16u) return -1;
+  const ExprNode& n = c.pool.nodes[nid];
+  if (n.kind == NK_UN && n.text.eq_c("!")) {
+    int8_t iv = eval_const_bool(c, n.a, depth + 1u);
+    return (iv < 0) ? -1 : static_cast<int8_t>(iv == 0 ? 1 : 0);
+  }
+  if (n.kind == NK_BIN) {
+    if (n.text.eq_c("&&")) {
+      int8_t lv = eval_const_bool(c, n.a, depth + 1u);
+      if (lv == 0) return 0;
+      int8_t rv = eval_const_bool(c, n.b, depth + 1u);
+      if (rv == 0 && is_pure_node(c.pool, n.a)) return 0;
+      if (lv == 1 && rv == 1) return 1;
+      return -1;
+    }
+    if (n.text.eq_c("||")) {
+      int8_t lv = eval_const_bool(c, n.a, depth + 1u);
+      if (lv == 1) return 1;
+      int8_t rv = eval_const_bool(c, n.b, depth + 1u);
+      if (rv == 1 && is_pure_node(c.pool, n.a)) return 1;
+      if (lv == 0 && rv == 0) return 0;
+      return -1;
+    }
+    if (n.text.eq_c("==") || n.text.eq_c("!=")) {
+      ConstIntVal lv = eval_const_int(c, n.a, depth + 1u);
+      ConstIntVal rv = eval_const_int(c, n.b, depth + 1u);
+      if (lv.ok && rv.ok) {
+        Type common = arith_type(lv.t, rv.t);
+        if (!is_int(common) || (common.w != 32u && common.w != 64u)) return -1;
+        bool eq = (extend_const_to_common(lv, common) == extend_const_to_common(rv, common));
+        return static_cast<int8_t>(n.text.eq_c("==") ? (eq ? 1 : 0) : (eq ? 0 : 1));
+      }
+      return -1;
+    }
+  }
+  ConstIntVal ci = eval_const_int(c, nid, depth + 1u);
+  if (ci.ok) {
+    uint64_t val = (ci.t.w == 32u) ? (ci.bits & 0xFFFFFFFFULL) : ci.bits;
+    return static_cast<int8_t>(val != 0ULL ? 1 : 0);
+  }
+  return -1;
+}
+
 static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 0u) {
   if (nid == kNoNode || depth > kMaxDepth) return nid;
   const ExprNode n = c.pool.nodes[nid]; // copy by value (pool may grow)
@@ -903,9 +1009,27 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
   }
 
   if (n.kind == NK_TERN) {
-    return c.pool.make_tern(tidy_node(c, n.a, 0u, depth + 1u),
-                            tidy_node(c, n.b, w, depth + 1u),
-                            tidy_node(c, n.c, w, depth + 1u));
+    uint32_t tc_node = tidy_node(c, n.a, 0u, depth + 1u);
+    uint32_t ta_node = tidy_node(c, n.b, w, depth + 1u);
+    uint32_t tb_node = tidy_node(c, n.c, w, depth + 1u);
+    int8_t cv = eval_const_bool(c, tc_node);
+    if (cv >= 0) {
+      uint32_t chosen = (cv == 1) ? ta_node : tb_node;
+      Type ta = c.type_of(ta_node, nullptr);
+      Type tb = c.type_of(tb_node, nullptr);
+      Type tch = c.type_of(chosen, nullptr);
+      Type tt = (ta.k == TK_PTR && tb.k == TK_PTR)
+                    ? (same_type(c.arena, ta, tb) ? ta : make_ptr_c("?"))
+                    : arith_type(ta, tb);
+      if (same_type(c.arena, tch, tt) ||
+          (w != 0u && is_int(tch) && is_int(tt) && tch.w >= w && tt.w >= w)) {
+        return chosen;
+      }
+      if (is_int(tt) && tt.w == 32u && !tt.s && is_int(tch) && tch.w == 32u && tch.s) {
+        return c.pool.make_cast(str_c(c.reexecutable ? "uint32_t" : "unsigned int"), chosen);
+      }
+    }
+    return c.pool.make_tern(tc_node, ta_node, tb_node);
   }
 
   if (n.kind == NK_BIN && (n.text.eq_c("==") || n.text.eq_c("!="))) {
@@ -966,7 +1090,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
       if (!is_int(t) || !is_int(et) || t.w < 32u) return side;
       if (t.w == et.w && (lit || (is_int(ot) && ot.w == t.w))) return se;
       if (t.w > et.w && et.w >= 32u && lit) return se;
-      if (t.w == 32u && !t.s && is_cur_u32(c, se)) {
+      if (t.w == 32u && !t.s && fits32_now(c, se)) {
         if ((is_int(ot) && !ot.s) ||
             (c.pool.nodes[other].kind == NK_NUM && parse_num_val(c.pool.nodes[other].text).valid &&
              !parse_num_val(c.pool.nodes[other].text).overflow_u64 &&
@@ -975,10 +1099,13 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
         }
       }
       if (t.w == 32u && !t.s && is_cur_i32(c, se) && other_zero) return se;
+      if (t.w == 32u && t.s && et.s && is_cur_i32(c, se)) {
+        if ((is_int(ot) && ot.s) || lit) return se;
+      }
       return side;
     };
     uint32_t l2 = strip_eq_side(l, r);
-    uint32_t r2 = (l2 == l) ? strip_eq_side(r, l) : r;
+    uint32_t r2 = strip_eq_side(r, l2);
     auto is_zero_n = [&](uint32_t x) -> bool {
       return c.pool.nodes[x].kind == NK_NUM && is_zero_lit(c.pool.nodes[x].text);
     };
@@ -1941,6 +2068,7 @@ void TidyCtx::run_pass2_and_emit() {
     Str next = cur;
     auto strip_lhs_cast = [&](bool is_u64) {
       Str cast_pat = str_c(is_u64 ? "(unsigned __int64)" : "(unsigned int)");
+      Str cast_pat2 = str_c(is_u64 ? "(uint64_t)" : "(uint32_t)");
       StrBuf sb;
       bool ch = false;
       for (uint32_t i = 0u; i < next.n; ) {
@@ -1956,8 +2084,11 @@ void TidyCtx::run_pass2_and_emit() {
               if (q < next.n && next.p[q] == '=') {
                 ++q;
                 while (q < next.n && is_ws(next.p[q])) ++q;
-                if (q + cast_pat.n <= next.n && bytes_eq(next.p + q, cast_pat.p, cast_pat.n)) {
-                  q += cast_pat.n;
+                uint32_t mlen = 0u;
+                if (q + cast_pat.n <= next.n && bytes_eq(next.p + q, cast_pat.p, cast_pat.n)) mlen = cast_pat.n;
+                else if (q + cast_pat2.n <= next.n && bytes_eq(next.p + q, cast_pat2.p, cast_pat2.n)) mlen = cast_pat2.n;
+                if (mlen > 0u) {
+                  q += mlen;
                   while (q < next.n && is_ws(next.p[q])) ++q;
                   uint32_t rs = q;
                   if (q < next.n && is_ident_start(next.p[q])) {
@@ -2026,6 +2157,8 @@ void TidyCtx::run_pass2_and_emit() {
     rep_wb("__cin = (unsigned __int64)((__hex_nzcv >> 1u) & 1u)", "__cin = ((__hex_nzcv >> 1u) & 1u)", true, false);
     rep_wb("int __a = (int)(", "int __a = (", true, false);
     rep_wb("unsigned int __a = (unsigned int)(", "unsigned int __a = (", true, false);
+    rep_wb("int32_t __a = (int32_t)(", "int32_t __a = (", true, false);
+    rep_wb("uint32_t __a = (uint32_t)(", "uint32_t __a = (", true, false);
     rep_wb("unsigned __int8 __a = (unsigned __int8)(", "unsigned __int8 __a = (", true, false);
     rep_wb("unsigned __int16 __a = (unsigned __int16)(", "unsigned __int16 __a = (", true, false);
     rep_c("((unsigned int)((__cr >> 63) & 1u) << 3)", "(((__cr >> 63) & 1u) << 3)");

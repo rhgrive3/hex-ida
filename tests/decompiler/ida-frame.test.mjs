@@ -404,8 +404,11 @@ test('partially promotes independent scalar slots above a bounded pthread_join e
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.match(joined, /local_frame_30/, 'scalar above bounded 8-byte pthread_join slot must be promoted');
-  assert.doesNotMatch(joined, /local_frame_10/, 'escaped pthread_join slot must stay in stack_buf');
-  assert.match(joined, /uint64 stack_buf\[1\] = \{0\};/, 'remaining single-width 8-byte slot becomes typed stack_buf[1]');
+  assert.doesNotMatch(joined, /local_frame_10/, 'escaped pthread_join slot must be a BYREF variable, not a non-escaped local_frame');
+  assert.match(joined, /uint64 local_var_10 = 0;/, 'remaining single-width 8-byte slot becomes BYREF typed scalar local_var_10');
+  assert.match(joined, /x1 = \(uintptr_t\)\(&local_var_10\);/, 'escaped pthread_join slot passes &local_var_10');
+  assert.match(joined, /x8 = local_var_10;/, 'direct read from BYREF scalar local_var_10');
+  assert.doesNotMatch(joined, /stack_buf/, 'no monolithic stack_buf needed when all slots are typed locals');
 });
 
 test('partially promotes scalars around bounded pipe(fds) and constant-size memcpy with dead return', () => {
@@ -426,9 +429,10 @@ test('partially promotes scalars around bounded pipe(fds) and constant-size memc
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.match(joined, /local_frame_28/, 'scalar above 8-byte pipe(fds) must be promoted');
-  assert.match(joined, /uint32_t stack_buf\[2\] = \{0\};/, 'pipe fds[2] becomes uint32_t stack_buf[2]');
-  assert.match(joined, /stack_buf\[0\]/);
-  assert.match(joined, /stack_buf\[1\]/);
+  assert.match(joined, /uint32_t stack_buf_1\[2\] = \{0\};/, 'pipe fds[2] becomes disjoint typed uint32_t stack_buf_1[2]');
+  assert.match(joined, /x0 = \(uintptr_t\)\(stack_buf_1\);/);
+  assert.match(joined, /stack_buf_1\[0\]/);
+  assert.match(joined, /stack_buf_1\[1\]/);
 });
 
 test('does NOT treat pthread_create arg 3 (thread payload) as bounded', () => {
@@ -470,7 +474,7 @@ test('promotes single-width aligned stack_buf to typed array and rewrites scaled
   assert.match(joined, /stack_buf\[10\]/);
 });
 
-test('does NOT type-promote stack_buf when used with memcpy/memset/char*', () => {
+test('promotes aligned-size memset buffer with uniform 32-bit reads into typed stack_buf_1[4]', () => {
   const body = makeRecs([
     '    uint8_t __hex_stack_frame[4096] = {0};',
     '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
@@ -484,7 +488,10 @@ test('does NOT type-promote stack_buf when used with memcpy/memset/char*', () =>
   const res = promoteStackSlots(body, 1);
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
-  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/, 'byte-oriented memset must keep uint8_t stack_buf');
+  assert.match(joined, /uint32_t stack_buf_1\[4\] = \{0\};/, 'aligned 16-byte memset with uint32_t reads promotes to uint32_t stack_buf_1[4]');
+  assert.match(joined, /x0 = \(uintptr_t\)\(stack_buf_1\);/);
+  assert.match(joined, /memset\(x0, 0, 16\);/);
+  assert.match(joined, /x0 = stack_buf_1\[0\];/);
 });
 
 test('folds local frame alias across nested if block when dead afterwards', () => {
@@ -611,7 +618,10 @@ test('resolves constant size from preceding register assignment in bounded calls
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.match(joined, /local_frame_20/, 'scalar above register-sized bounded setsockopt should promote');
-  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
+  assert.match(joined, /uint32_t local_var_10 = 0;/, '4-byte setsockopt optval becomes BYREF typed scalar local_var_10');
+  assert.match(joined, /local_var_10 = 1;/);
+  assert.match(joined, /x3 = \(uintptr_t\)\(&local_var_10\);/);
+  assert.doesNotMatch(joined, /stack_buf/);
 });
 
 test('promotes aligned {4,8}-byte multi-width stack_buf to dominant typed array while keeping 8-byte accesses intact', () => {
@@ -685,9 +695,11 @@ test('promotes aligned stack_buf to typed array when initialized via aligned-siz
   const res = promoteStackSlots(body, 1);
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
-  assert.match(joined, /uint32_t stack_buf\[4\] = \{0\};/);
-  assert.match(joined, /stack_buf\[0\]/);
-  assert.match(joined, /stack_buf\[1\]/);
+  assert.match(joined, /uint32_t stack_buf_1\[4\] = \{0\};/);
+  assert.match(joined, /x0 = \(uintptr_t\)\(stack_buf_1\);/);
+  assert.match(joined, /stack_buf_1\[0\]/);
+  assert.match(joined, /stack_buf_1\[1\]/);
+  assert.match(joined, /stack_buf_1\[2\] = \(uint32_t\)\(x8 \+ x9\);/);
 });
 
 test('does NOT type-promote stack_buf when memcpy size is unaligned', () => {
@@ -707,7 +719,11 @@ test('does NOT type-promote stack_buf when memcpy size is unaligned', () => {
   const res = promoteStackSlots(body, 1);
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
-  assert.match(joined, /uint8_t stack_buf\[13\] = \{0\};/);
+  assert.match(joined, /struct \{ uint32_t f0; uint32_t f4; uint8_t _pad_end\[5\]; \} local_s_10 = \{0\};/, 'unaligned 13-byte memcpy becomes exact 13-byte BYREF struct with trailing padding');
+  assert.match(joined, /x0 = \(uintptr_t\)\(&local_s_10\);/);
+  assert.match(joined, /x8 = local_s_10\.f0;/);
+  assert.match(joined, /x9 = local_s_10\.f4;/);
+  assert.doesNotMatch(joined, /uint32_t stack_buf/, 'must not widen unaligned 13-byte region into a 16-byte uint32_t array');
 });
 
 test('rewrites self-overwriting scaled dynamic load alias into typed array indexing', () => {
@@ -752,7 +768,8 @@ test('promotes scalar slots around bounded waitpid when pointer reg is overwritt
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.match(joined, /local_frame_14/, 'independent scalar above bounded waitpid should promote');
-  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
+  assert.match(joined, /uint32_t local_var_C = 0;/);
+  assert.match(joined, /x1 = \(uintptr_t\)\(&local_var_C\);/);
 });
 
 test('normalizes 3-level nested sp offset chains and drops dead phi address assignments', () => {
@@ -825,7 +842,10 @@ test('promotes scalar slots around bounded call when pointer is copied to anothe
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
   assert.match(joined, /local_frame_14/, 'independent scalar above register-copied setsockopt must promote');
-  assert.match(joined, /uint8_t stack_buf\[4\] = \{0\};/);
+  assert.match(joined, /uint32_t local_var_10 = 0;/, 'register-copied 4-byte setsockopt optval becomes BYREF scalar local_var_10');
+  assert.match(joined, /local_var_10 = 1;/);
+  assert.match(joined, /x0 = \(uintptr_t\)\(&local_var_10\);/);
+  assert.doesNotMatch(joined, /stack_buf/);
 });
 
 test('does NOT mark stack_buf byte-oriented for sscanf output args (>= 2) or __printf_chk value args (>= 2)', () => {
@@ -845,9 +865,13 @@ test('does NOT mark stack_buf byte-oriented for sscanf output args (>= 2) or __p
   const res = promoteStackSlots(body, 1);
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
-  assert.match(joined, /uint32_t stack_buf\[6\] = \{0\};/);
-  assert.match(joined, /stack_buf\[1\]/);
-  assert.match(joined, /stack_buf\[0\]/);
+  assert.match(joined, /uint32_t local_var_8 = 0;/, 'sscanf output arg at sp+8 splits into BYREF uint32_t scalar');
+  assert.match(joined, /uint32_t stack_buf\[5\] = \{0\};/, 'sscanf output arg at sp+12 stays typed uint32_t array');
+  assert.match(joined, /x2 = \(uintptr_t\)\(stack_buf\);/);
+  assert.match(joined, /x3 = \(uintptr_t\)\(&local_var_8\);/);
+  assert.match(joined, /x8 = stack_buf\[0\];/);
+  assert.match(joined, /x9 = local_var_8;/);
+  assert.doesNotMatch(joined, /uint8_t stack_buf/, 'sscanf output args must not force byte-oriented uint8_t stack_buf');
 });
 
 test('promotes indirect-only single-width aligned stack_buf to uint64 array and rewrites dynamic indexing', () => {
@@ -1092,9 +1116,11 @@ test('splits bounded setsockopt int option into typed stack_buf_1 alongside byte
   const res = promoteStackSlots(body, 1);
   assert.ok(res);
   const joined = res.map((r) => r.code).join('\n');
-  assert.match(joined, /uint32_t stack_buf_1\[1\] = \{0\};/);
-  assert.match(joined, /stack_buf_1\[0\] = 1;/);
-  assert.match(joined, /uint8_t stack_buf\[16\] = \{0\};/);
+  assert.match(joined, /uint32_t local_var_10 = 0;/, 'bounded setsockopt int option splits into BYREF scalar local_var_10');
+  assert.match(joined, /local_var_10 = 1;/);
+  assert.match(joined, /x0 = \(uintptr_t\)\(&local_var_10\);/);
+  assert.match(joined, /_Alignas\(16\) uint8_t stack_buf_2\[16\] = \{0\};/, 'bind sockaddr buffer remains aligned byte-oriented stack_buf_2[16]');
+  assert.match(joined, /bind\(x5, stack_buf_2, 16\);/);
 });
 
 test('rewrites const-register strided dynamic indexing on typed stack_buf', () => {
