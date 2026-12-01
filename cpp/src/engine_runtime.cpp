@@ -143,6 +143,12 @@ enum ScalarKind : uint8_t {
   SK_I64 = 2,
   SK_U32 = 3,
   SK_I32 = 4,
+  SK_U16 = 5,
+  SK_I16 = 6,
+  SK_U8 = 7,
+  SK_I8 = 8,
+  SK_UINTPTR = 9,
+  SK_SIZE_T = 10,
 };
 
 struct LabelRefSet {
@@ -305,7 +311,48 @@ inline ScalarKind parse_scalar_type(const char* s, uint32_t off, uint32_t len) {
   if (slice_eq(s, off, len, "int64_t") || slice_eq(s, off, len, "int64")) return SK_I64;
   if (slice_eq(s, off, len, "uint32_t") || slice_eq(s, off, len, "uint32")) return SK_U32;
   if (slice_eq(s, off, len, "int32_t") || slice_eq(s, off, len, "int32") || slice_eq(s, off, len, "int")) return SK_I32;
+  if (slice_eq(s, off, len, "uint16_t") || slice_eq(s, off, len, "uint16")) return SK_U16;
+  if (slice_eq(s, off, len, "int16_t") || slice_eq(s, off, len, "int16")) return SK_I16;
+  if (slice_eq(s, off, len, "uint8_t") || slice_eq(s, off, len, "uint8")) return SK_U8;
+  if (slice_eq(s, off, len, "int8_t") || slice_eq(s, off, len, "int8")) return SK_I8;
+  if (slice_eq(s, off, len, "uintptr_t")) return SK_UINTPTR;
+  if (slice_eq(s, off, len, "size_t")) return SK_SIZE_T;
   return SK_NONE;
+}
+
+inline bool is_std_scalar_kind(ScalarKind k) {
+  return k >= SK_U64 && k <= SK_I8;
+}
+
+// Helper: match `(const char *)` or `(char *)` starting at '(' at pos i. Returns index after ')' or 0.
+inline uint32_t match_char_ptr_cast(const char* s, uint32_t i, uint32_t line_end) {
+  if (i >= line_end || s[i] != '(') return 0u;
+  uint32_t p = i + 1u;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p + 5u <= line_end && slice_eq(s, p, 5u, "const") && is_ws(s[p + 5u])) {
+    p += 6u;
+    while (p < line_end && is_ws(s[p])) ++p;
+  }
+  if (p + 4u > line_end || !slice_eq(s, p, 4u, "char")) return 0u;
+  p += 4u;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p >= line_end || s[p] != '*') return 0u;
+  ++p;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p >= line_end || s[p] != ')') return 0u;
+  return p + 1u;
+}
+
+// Helper: match `(uintptr_t)` starting at '(' at pos i. Returns index after ')' or 0.
+inline uint32_t match_uintptr_cast(const char* s, uint32_t i, uint32_t line_end) {
+  if (i >= line_end || s[i] != '(') return 0u;
+  uint32_t p = i + 1u;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p + 9u > line_end || !slice_eq(s, p, 9u, "uintptr_t")) return 0u;
+  p += 9u;
+  while (p < line_end && is_ws(s[p])) ++p;
+  if (p >= line_end || s[p] != ')') return 0u;
+  return p + 1u;
 }
 
 // Checks if trimmed line [t0, t1) is a standalone label `ident:` (excluding `default:` and `case ...:`).
@@ -779,8 +826,26 @@ inline bool emit_cleaned_line(
       continue;
     }
 
-    // Check for scalar cast `(T)` at position i (not preceded by ident char or `*` deref).
+    // Check for casts at position i (not preceded by ident char).
     if (c == '(' && (i == line_start || !is_ident_char(src[i - 1u]))) {
+      // 1. String literal double-cast / const-char-ptr cast:
+      //    `(const char *)(uintptr_t)"..."`, `(char *)(uintptr_t)"..."`, `(const char *)"..."` -> `"..."`
+      const uint32_t after_cptr = match_char_ptr_cast(src, i, line_end);
+      if (after_cptr > 0u) {
+        uint32_t q = after_cptr;
+        while (q < line_end && is_ws(src[q])) ++q;
+        const uint32_t after_up = match_uintptr_cast(src, q, line_end);
+        if (after_up > 0u) {
+          q = after_up;
+          while (q < line_end && is_ws(src[q])) ++q;
+        }
+        if (q < line_end && src[q] == '"') {
+          *any_changed = true;
+          i = q;
+          continue;
+        }
+      }
+
       uint32_t p = i + 1u;
       while (p < line_end && is_ws(src[p])) ++p;
       const uint32_t ty0 = p;
@@ -792,8 +857,9 @@ inline bool emit_cleaned_line(
         const ScalarKind cast_kind = parse_scalar_type(src, ty0, ty_len);
         const bool is_uintptr_cast = slice_eq(src, ty0, ty_len, "uintptr_t");
 
-        // Case A: duplicate identical cast `(T)(T)` or `(uintptr_t)(uintptr_t)` -> drop outer cast.
-        if (cast_kind != SK_NONE || is_uintptr_cast) {
+        // Case A: duplicate identical cast `(T)(T)` or `(uintptr_t)(uintptr_t)` -> drop outer cast,
+        //         AND double-cast on small non-negative literal `(outer)(uint32_t)N` -> `(outer)N`.
+        if (cast_kind != SK_NONE) {
           uint32_t q = after_cast;
           while (q < line_end && is_ws(src[q])) ++q;
           if (q < line_end && src[q] == '(') {
@@ -803,18 +869,114 @@ inline bool emit_cleaned_line(
             while (r < line_end && is_ident_char(src[r])) ++r;
             const uint32_t ty2_len = r - ty2_0;
             while (r < line_end && is_ws(src[r])) ++r;
-            if (r < line_end && src[r] == ')' &&
-                ((is_uintptr_cast && slice_eq(src, ty2_0, ty2_len, "uintptr_t")) ||
-                 (cast_kind != SK_NONE && parse_scalar_type(src, ty2_0, ty2_len) == cast_kind))) {
+            if (r < line_end && src[r] == ')') {
+              const ScalarKind inner_kind = parse_scalar_type(src, ty2_0, ty2_len);
+              if (inner_kind == cast_kind) {
+                *any_changed = true;
+                i = q;
+                continue;
+              }
+              // `(outer)(uint32_t)N` / `(outer)(int32_t)N` for N in 0..255 -> drop inner cast, keep `(outer)`.
+              if (inner_kind == SK_U32 || inner_kind == SK_I32) {
+                uint32_t s = r + 1u;
+                while (s < line_end && is_ws(src[s])) ++s;
+                if (s < line_end && src[s] >= '0' && src[s] <= '9') {
+                  uint32_t d1 = s;
+                  uint32_t val = 0u;
+                  while (d1 < line_end && src[d1] >= '0' && src[d1] <= '9') {
+                    val = val * 10u + static_cast<uint32_t>(src[d1] - '0');
+                    if (val > 255u) break;
+                    ++d1;
+                  }
+                  if (val <= 255u && d1 > s && (d1 == line_end || !is_ident_char(src[d1]))) {
+                    uint32_t nxt = d1;
+                    while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+                    const bool is_shift_lhs =
+                        (nxt + 1u < line_end) &&
+                        ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
+                         (src[nxt] == '>' && src[nxt + 1u] == '>'));
+                    if (!is_shift_lhs) {
+                      *any_changed = true;
+                      // Emit outer `(outer)` and jump directly to `N` at index `s`
+                      for (uint32_t k = i; k < after_cast; ++k) {
+                        if (!put(src[k])) return false;
+                      }
+                      i = s;
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Case A2: `(T)*(T2 *)...` where T and T2 have identical ScalarKind -> drop outer `(T)`.
+        if (is_std_scalar_kind(cast_kind)) {
+          uint32_t q = after_cast;
+          while (q < line_end && is_ws(src[q])) ++q;
+          if (q < line_end && src[q] == '*') {
+            uint32_t r = q + 1u;
+            while (r < line_end && is_ws(src[r])) ++r;
+            if (r < line_end && src[r] == '(') {
+              uint32_t t2 = r + 1u;
+              while (t2 < line_end && is_ws(src[t2])) ++t2;
+              const uint32_t ty2_0 = t2;
+              while (t2 < line_end && is_ident_char(src[t2])) ++t2;
+              const uint32_t ty2_len = t2 - ty2_0;
+              while (t2 < line_end && is_ws(src[t2])) ++t2;
+              if (ty2_len > 0u && t2 < line_end && src[t2] == '*') {
+                ++t2;
+                while (t2 < line_end && is_ws(src[t2])) ++t2;
+                if (t2 < line_end && src[t2] == ')' &&
+                    parse_scalar_type(src, ty2_0, ty2_len) == cast_kind) {
+                  *any_changed = true;
+                  i = q;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
+        // Case A3: `(uintptr_t)0` -> `0` in safe non-varargs contexts (`=`, `return`, `==`, `!=`)
+        //          and `(uintptr_t)p` -> `p` when `p` is already declared `uintptr_t`.
+        if (is_uintptr_cast) {
+          uint32_t q = after_cast;
+          while (q < line_end && is_ws(src[q])) ++q;
+          if (q < line_end && src[q] == '0' && (q + 1u == line_end || !is_ident_char(src[q + 1u]))) {
+            uint32_t prv = i;
+            while (prv > line_start && is_ws(src[prv - 1u])) --prv;
+            const char p_ch = (prv > line_start) ? src[prv - 1u] : '\0';
+            const bool safe_zero =
+                (p_ch == '=') ||
+                (prv >= line_start + 6u && slice_eq(src, prv - 6u, 6u, "return"));
+            if (safe_zero) {
               *any_changed = true;
               i = q;
+              continue;
+            }
+          }
+          if (q < line_end && is_ident_start(src[q])) {
+            const uint32_t id0 = q;
+            uint32_t id1 = q + 1u;
+            while (id1 < line_end && is_ident_char(src[id1])) ++id1;
+            uint32_t nxt = id1;
+            while (nxt < line_end && is_ws(src[nxt])) ++nxt;
+            const bool is_shift_lhs =
+                (nxt + 1u < line_end) &&
+                ((src[nxt] == '<' && src[nxt + 1u] == '<') ||
+                 (src[nxt] == '>' && src[nxt + 1u] == '>'));
+            if (!is_shift_lhs && vt.get(src, id0, id1 - id0) == SK_UINTPTR) {
+              *any_changed = true;
+              i = id0;
               continue;
             }
           }
         }
 
         // Case B: same-type cast on known scalar variable `(T)v` or `(T)(v)` -> `v`.
-        if (cast_kind != SK_NONE) {
+        if (is_std_scalar_kind(cast_kind)) {
           uint32_t q = after_cast;
           while (q < line_end && is_ws(src[q])) ++q;
           // Subcase B1: `(uint64)0ULL` / `(uint32_t)0u`
@@ -895,6 +1057,121 @@ inline bool emit_cleaned_line(
     ++i;
   }
   return true;
+}
+
+// Helper: true if trimmed line [t0, t1) starts with a declaration keyword (to avoid wrapping decls in a new scope).
+inline bool is_c_decl_line(const char* s, uint32_t t0, uint32_t t1) {
+  if (t1 <= t0) return false;
+  uint32_t p = t0;
+  if (!is_ident_start(s[p])) return false;
+  while (p < t1 && is_ident_char(s[p])) ++p;
+  const uint32_t len = p - t0;
+  if (p >= t1 || !is_ws(s[p])) return false;
+  return parse_scalar_type(s, t0, len) != SK_NONE ||
+         slice_eq(s, t0, len, "unsigned") ||
+         slice_eq(s, t0, len, "signed") ||
+         slice_eq(s, t0, len, "const") ||
+         slice_eq(s, t0, len, "volatile") ||
+         slice_eq(s, t0, len, "static") ||
+         slice_eq(s, t0, len, "struct") ||
+         slice_eq(s, t0, len, "void") ||
+         slice_eq(s, t0, len, "char") ||
+         slice_eq(s, t0, len, "short") ||
+         slice_eq(s, t0, len, "long") ||
+         slice_eq(s, t0, len, "float") ||
+         slice_eq(s, t0, len, "double") ||
+         slice_eq(s, t0, len, "bool") ||
+         slice_eq(s, t0, len, "_Bool");
+}
+
+// Match `if (cond) goto L; <1..15 stmts without decls/other labels/unmatched }> L:`.
+// Returns true and sets out_label_line_start / out_after_label_pos when safe to invert.
+inline bool match_forward_if_goto_block(
+    const char* src,
+    uint32_t src_len,
+    uint32_t after_if_pos,
+    uint32_t target_lb_off,
+    uint32_t target_lb_len,
+    uint32_t* out_label_line_start,
+    uint32_t* out_after_label_pos) {
+  uint32_t p = after_if_pos;
+  int32_t rel_depth = 0;
+  uint32_t stmt_lines = 0u;
+  bool first_non_blank = true;
+
+  while (p < src_len) {
+    const uint32_t ls = p;
+    while (p < src_len && src[p] != '\n') ++p;
+    const uint32_t le = p;
+    if (p < src_len && src[p] == '\n') ++p;
+
+    uint32_t t0 = ls;
+    while (t0 < le && is_ws(src[t0])) ++t0;
+    uint32_t t1 = le;
+    while (t1 > t0 && (is_ws(src[t1 - 1u]) || src[t1 - 1u] == '\r')) --t1;
+
+    if (t0 == t1) continue;
+
+    if (first_non_blank) {
+      first_non_blank = false;
+      if (t1 - t0 >= 4u && slice_eq(src, t0, 4u, "else") &&
+          (t0 + 4u == t1 || is_ws(src[t0 + 4u]) || src[t0 + 4u] == '{')) {
+        return false;
+      }
+    }
+
+    if (rel_depth == 0) {
+      uint32_t lb_off = 0u, lb_len = 0u;
+      if (match_label_line(src, t0, t1, &lb_off, &lb_len)) {
+        if (stmt_lines == 0u || lb_len != target_lb_len) return false;
+        for (uint32_t k = 0u; k < lb_len; ++k) {
+          if (src[lb_off + k] != src[target_lb_off + k]) return false;
+        }
+        *out_label_line_start = ls;
+        *out_after_label_pos = p;
+        return true;
+      }
+      if (is_c_decl_line(src, t0, t1)) return false;
+      if ((t1 - t0 >= 4u && slice_eq(src, t0, 4u, "case") && is_ws(src[t0 + 4u])) ||
+          (t1 - t0 >= 7u && slice_eq(src, t0, 7u, "default"))) {
+        return false;
+      }
+    } else {
+      uint32_t lb_off = 0u, lb_len = 0u;
+      if (match_label_line(src, t0, t1, &lb_off, &lb_len)) return false;
+    }
+
+    // Track brace depth within the candidate middle block; abort on unmatched '}' or block comments.
+    bool in_str = false, in_chr = false;
+    for (uint32_t k = ls; k < le; ++k) {
+      const char ch = src[k];
+      if (in_str) {
+        if (ch == '\\' && k + 1u < le) { ++k; continue; }
+        if (ch == '"') in_str = false;
+        continue;
+      }
+      if (in_chr) {
+        if (ch == '\\' && k + 1u < le) { ++k; continue; }
+        if (ch == '\'') in_chr = false;
+        continue;
+      }
+      if (ch == '"') { in_str = true; continue; }
+      if (ch == '\'') { in_chr = true; continue; }
+      if (ch == '/' && k + 1u < le) {
+        if (src[k + 1u] == '/') break;
+        if (src[k + 1u] == '*') return false;
+      }
+      if (ch == '{') ++rel_depth;
+      else if (ch == '}') {
+        --rel_depth;
+        if (rel_depth < 0) return false;
+      }
+    }
+
+    ++stmt_lines;
+    if (stmt_lines > 15u) return false;
+  }
+  return false;
 }
 
 // Linear O(N), zero-heap C11-safe post-pass for default (recompilable) output.
@@ -1099,6 +1376,61 @@ static bool apply_c11_safe_post_pass(
           if (!emit_sl(src + line_start, t0 - line_start) ||
               !emit_sl(src + ret_labels.ret_off[ridx], ret_labels.ret_len[ridx]) ||
               (has_nl && !emit_cs("\n"))) return false;
+          any_changed = true;
+          prev_was_braceless_ctrl = false;
+          continue;
+        }
+      }
+    }
+
+    // 1c. Invert forward `if (cond) goto L; <1..15 straight-line stmts> L:` -> `if (!(cond)) { ... }`.
+    if (!in_blk_cmt && brace_depth > 0 && !prev_was_braceless_ctrl && t1 > t0) {
+      uint32_t cond_after = 0u, lb_off = 0u, lb_len = 0u;
+      if (match_if_goto_line(src, t0, t1, &cond_after, &lb_off, &lb_len)) {
+        uint32_t label_ls = 0u, after_label = 0u;
+        if (match_forward_if_goto_block(src, src_len, pos, lb_off, lb_len, &label_ls, &after_label)) {
+          // Extract condition inside `if ( ... )`
+          uint32_t open_p = t0 + 2u;
+          while (open_p < cond_after && src[open_p] != '(') ++open_p;
+          uint32_t cond0 = open_p + 1u;
+          while (cond0 < cond_after - 1u && is_ws(src[cond0])) ++cond0;
+          uint32_t cond1 = cond_after - 1u;
+          while (cond1 > cond0 && is_ws(src[cond1 - 1u])) --cond1;
+
+          const uint32_t indent_len = t0 - line_start;
+          if (!emit_sl(src + line_start, indent_len) ||
+              !emit_cs("if (!(") ||
+              !emit_sl(src + cond0, cond1 - cond0) ||
+              !emit_cs(")) {\n")) return false;
+
+          // Emit middle lines with +4 spaces indentation (applying emit_cleaned_line)
+          uint32_t mp = pos;
+          while (mp < label_ls) {
+            const uint32_t mls = mp;
+            while (mp < label_ls && src[mp] != '\n') ++mp;
+            const uint32_t mle = mp;
+            if (mp < label_ls && src[mp] == '\n') ++mp;
+            uint32_t mt0 = mls;
+            while (mt0 < mle && is_ws(src[mt0])) ++mt0;
+            uint32_t mt1 = mle;
+            while (mt1 > mt0 && (is_ws(src[mt1 - 1u]) || src[mt1 - 1u] == '\r')) --mt1;
+            if (mt0 == mt1) {
+              if (!emit_cs("\n")) return false;
+            } else {
+              if (!emit_cs("    ")) return false;
+              bool dummy_chg = false;
+              if (!emit_cleaned_line(src, mls, mle, vt, dst, dst_cap, &dst_pos, &dummy_chg)) return false;
+              if (!emit_cs("\n")) return false;
+            }
+          }
+          if (!emit_sl(src + line_start, indent_len) || !emit_cs("}\n")) return false;
+
+          // Drop L: if this was its sole reference (and label_refs didn't overflow); otherwise keep L:.
+          if (!label_refs.overflow && label_refs.ref_count(src, lb_off, lb_len) == 1u) {
+            pos = after_label;
+          } else {
+            pos = label_ls;
+          }
           any_changed = true;
           prev_was_braceless_ctrl = false;
           continue;
