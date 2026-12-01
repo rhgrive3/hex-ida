@@ -260,6 +260,7 @@ struct TextBuf {
   HexLineMapEntry* lm;
   uint32_t lm_cap;
   uint32_t lm_count;
+  bool readable_view = false;
 
   void put_char(char c) {
     if (overflow) return;
@@ -542,6 +543,7 @@ struct AnalysisCtx {
   uint32_t int_param_count;
   uint32_t fp_param_count;
   bool is_swift_abi;
+  bool readable_view;
   bool has_swift_self;
   bool has_swift_error;
   bool has_swift_async;
@@ -1736,7 +1738,7 @@ static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32
 }
 
 static void emit_mem_addr(TextBuf& tb, uint32_t rn, int64_t disp) {
-  if (rn == 31u || rn == 29u) {
+  if ((rn == 31u || rn == 29u) && !tb.readable_view) {
     tb.put_str("(uintptr_t)(");
     tb.put_reg_x_or_sp(rn);
     tb.put_char(')');
@@ -1775,7 +1777,7 @@ static void emit_mem_deref_typed(TextBuf& tb, const char* type_name, uint32_t rn
   tb.put_str("*(");
   tb.put_str(type_name);
   if (disp == 0) {
-    tb.put_str((rn == 31u || rn == 29u) ? " *)(uintptr_t)" : " *)");
+    tb.put_str(((rn == 31u || rn == 29u) && !tb.readable_view) ? " *)(uintptr_t)" : " *)");
     tb.put_reg_x_or_sp(rn);
   } else {
     tb.put_str(" *)(");
@@ -13179,6 +13181,7 @@ HexStatus try_emit_arm64_general(
     if (swift_throw_pattern) break;
   }
   ctx.is_swift_abi = ((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) || swift_name || swift_throw_pattern;
+  ctx.readable_view = (emit_flags & HEX_DECOMP_FLAG_READABLE) != 0u;
   ctx.has_swift_self = ctx.is_swift_abi && ((swift_live_in & (1u << 20u)) != 0u);
   ctx.has_swift_error = ctx.is_swift_abi &&
       (((swift_live_in & (1u << 21u)) != 0u) ||
@@ -13236,9 +13239,12 @@ HexStatus try_emit_arm64_general(
     }
   }
 
-  TextBuf tb{text_mem, text_cap, 0u, 1u, false, lm_mem, lm_cap, 0u};
+  TextBuf tb{text_mem, text_cap, 0u, 1u, false, lm_mem, lm_cap, 0u, ctx.readable_view};
 
-  // Emit self-contained fixed-width typedef header.
+  uint32_t fp_helper_line_off = 0u;
+  uint32_t fp_helper_line_len = 0u;
+  if (!ctx.readable_view) {
+  // Emit self-contained fixed-width typedef header (recompilable C11 view only).
   tb.put_str("/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n");
   tb.put_str("typedef __UINT64_TYPE__ uint64;\n");
   if (ctx.uses_uint8 || ctx.uses_sp) tb.put_str("typedef __UINT8_TYPE__ uint8_t;\n");
@@ -13256,8 +13262,6 @@ HexStatus try_emit_arm64_general(
         "extern double sqrt(double); extern double ceil(double); extern double floor(double); "
         "extern double trunc(double); extern double round(double); extern double rint(double);\n");
   }
-  uint32_t fp_helper_line_off = 0u;
-  uint32_t fp_helper_line_len = 0u;
   if (ctx.uses_fp_bitcast) {
     tb.put_str(
         "#ifndef __HEX_UNUSED\n"
@@ -13423,6 +13427,7 @@ HexStatus try_emit_arm64_general(
       tb.put_str("uint64 unknown_call (__HEX_ANY_ARGS);\n");
     }
   }
+  }  // !ctx.readable_view
 
   // Snapshot single-precision FP parameter mask on stack for signature, q0..q7 seeding, and fp_reg_is_f32.
   uint32_t orig_fp_param_single_mask = 0u;

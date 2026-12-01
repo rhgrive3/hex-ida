@@ -71,6 +71,7 @@ const HexLineMapEntry* g_last_linemap = nullptr;
 uint32_t g_last_linemap_count = 0u;
 static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
 static bool g_last_user_ctx_applied = false;
+static uint32_t g_readable_mode = 0u;
 
 static void maybe_apply_user_ctx_to_arm64_output() {
   g_last_user_ctx_applied = false;
@@ -100,7 +101,7 @@ HexStatus try_specialized_arm64_passes(
     uint64_t base_addr,
     const char* func_name_utf8,
     uint32_t func_name_len,
-    uint32_t emit_flags) {
+    uint32_t emit_flags = 0u) {
   using PassFn = HexStatus (*)(
       const uint32_t*, uint32_t, uint64_t, const char*, uint32_t, uint32_t,
       hex::Arena&, const char**, uint32_t*, const HexLineMapEntry**, uint32_t*);
@@ -756,8 +757,12 @@ HexStatus hex_engine_decompile_arm64(
   const size_t scratch_entry_mark = g_scratch_arena.used();
   hex::ArenaScope scratch_scope(g_scratch_arena);
 
+  // Combine per-call emit_flags with global readable-mode toggle (default 0u = recompilable C11 view).
+  const uint32_t effective_emit_flags =
+      emit_flags | (g_readable_mode ? HEX_DECOMP_FLAG_READABLE : 0u);
+
   // Stage 1: ARM64 capability gate (if primary straight-line SSA rejects, try specialized 0-diff passes).
-  const bool js_parity_mode = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
+  const bool js_parity_mode = (effective_emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
   bool primary_supported = (word_count <= kMaxParityWords);
   if (primary_supported) {
     for (uint32_t i = 0u; i < word_count; ++i) {
@@ -791,7 +796,7 @@ HexStatus hex_engine_decompile_arm64(
     hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
     hex::decompiler::passes::set_general_scratch_arena(&g_scratch_arena);
     return try_specialized_arm64_passes(
-        words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags);
+        words, word_count, base_addr, func_name_utf8, func_name_len, effective_emit_flags);
 #else
     (void)scratch_entry_mark;
     return HEX_ERR_UNSUPPORTED;
@@ -1097,7 +1102,7 @@ HexStatus hex_engine_decompile_arm64(
 
   // c_emitter runs against g_emit_arena (physically separate from g_scratch_arena).
   hex::decompiler::bind_arena(&g_emit_arena);
-  const int32_t emit_rc = hex_decomp_emit_c_ex(&view, kMaxEmitBytes, emit_flags);
+  const int32_t emit_rc = hex_decomp_emit_c_ex(&view, kMaxEmitBytes, effective_emit_flags);
   store.release(ir_handle);
   ir_handle = 0u;
 
@@ -1163,6 +1168,16 @@ void hex_engine_decompile_clear_rodata_slice(void) {
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::clear_general_rodata_slice();
 #endif
+}
+
+HEX_WASM_EXPORT("hex_decomp_set_readable_mode")
+void hex_decomp_set_readable_mode(uint32_t enabled) {
+  g_readable_mode = enabled ? 1u : 0u;
+}
+
+HEX_WASM_EXPORT("hex_decomp_get_readable_mode")
+uint32_t hex_decomp_get_readable_mode(void) {
+  return g_readable_mode;
 }
 
 }  // extern "C"

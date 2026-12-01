@@ -454,6 +454,7 @@ struct EmitterCtx {
   TextBuf out;
   uint32_t emit_flags;
   bool js_parity;
+  bool readable_view;
 
   // Value metadata indexed by SSA value ID [0..max_val_id).
   uint32_t max_val_id;
@@ -1514,7 +1515,9 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
   }
 
   // Emit function body first into body buffer so we know exact `used_types` for JS-parity prelude.
+  const bool readable_view = (emit_flags & HEX_EMIT_FLAG_READABLE) != 0u;
   EmitterCtx ctx{*view, arena, TextBuf(), emit_flags, (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u,
+                 readable_view,
                  max_val, def_inst, def_block, use_count, inlined, declared,
                  block_emitted, block_needs_label, 0u, 1u, inferred_params, hex::Vec<ExprTok>(arena)};
   ctx.out.init(arena, max_bytes);
@@ -1535,7 +1538,7 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     sig_types |= TYPE_UINT64;
   }
 
-  if (ctx.js_parity) {
+  if (ctx.js_parity && !ctx.readable_view) {
     emit_js_parity_prelude(final_buf, sig_types);
   }
   emit_signature(final_buf, *view, inferred_params, nullptr, ctx.js_parity);

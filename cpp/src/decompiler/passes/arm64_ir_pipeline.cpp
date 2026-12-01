@@ -954,6 +954,7 @@ struct PipelineCtx {
   bool uses_swift_self;
   bool uses_swift_error;
   bool uses_swift_async;
+  bool readable_view;
 
   uint32_t add_inst(const IrInst& ins) {
     if (num_insts >= kMaxInsts) return kNoVal;
@@ -3551,7 +3552,8 @@ HexStatus try_emit_arm64_ir_pipeline(
                   nullptr, nullptr, nullptr, 0u,
                   nullptr, nullptr,
                   0u, nullptr, false, 0u, 0u, false, 0u,
-                  (((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) || is_swift_abi_symbol_name(func_name_utf8, func_name_len)), false, false, false};
+                  (((emit_flags & HEX_EMIT_FLAG_SWIFT_ABI) != 0u) || is_swift_abi_symbol_name(func_name_utf8, func_name_len)), false, false, false,
+                  ((emit_flags & HEX_DECOMP_FLAG_READABLE) != 0u)};
 
   // Call hex_cfg_analyze_arena for dominators, post-dominators, reachability
   if (hex_cfg_analyze_arena(scratch, num_blocks, succ_off, edge_cnt ? succ_dst : nullptr,
@@ -3619,24 +3621,26 @@ HexStatus try_emit_arm64_ir_pipeline(
 
   TextWriter fw{out_buf, kMaxTextBytes, 0u, 1u, false, out_lm, kMaxLineMap, 0u};
 
-  // Emit ONLY the minimal typedefs actually referenced
-  if ((ctx.used_types & kTypeU64) != 0u) fw.puts("typedef __UINT64_TYPE__ uint64;\n");
-  if ((ctx.used_types & kTypeU32) != 0u) fw.puts("typedef __UINT32_TYPE__ uint32;\n");
-  if ((ctx.used_types & kTypeI32) != 0u) fw.puts("typedef __INT32_TYPE__ int32_t;\n");
-  if ((ctx.used_types & kTypeI64) != 0u) fw.puts("typedef __INT64_TYPE__ int64_t;\n");
-  if ((ctx.used_types & kTypeU8)  != 0u) fw.puts("typedef __UINT8_TYPE__ uint8_t;\n");
-  if ((ctx.used_types & kTypeU16) != 0u) fw.puts("typedef __UINT16_TYPE__ uint16_t;\n");
-  if ((ctx.used_types & kTypeI8)  != 0u) fw.puts("typedef __INT8_TYPE__ int8_t;\n");
-  if ((ctx.used_types & kTypeI16) != 0u) fw.puts("typedef __INT16_TYPE__ int16_t;\n");
-  if (ctx.used_types != 0u) fw.putc('\n');
+  // Emit ONLY the minimal typedefs actually referenced (recompilable C11 view only)
+  if (!ctx.readable_view) {
+    if ((ctx.used_types & kTypeU64) != 0u) fw.puts("typedef __UINT64_TYPE__ uint64;\n");
+    if ((ctx.used_types & kTypeU32) != 0u) fw.puts("typedef __UINT32_TYPE__ uint32;\n");
+    if ((ctx.used_types & kTypeI32) != 0u) fw.puts("typedef __INT32_TYPE__ int32_t;\n");
+    if ((ctx.used_types & kTypeI64) != 0u) fw.puts("typedef __INT64_TYPE__ int64_t;\n");
+    if ((ctx.used_types & kTypeU8)  != 0u) fw.puts("typedef __UINT8_TYPE__ uint8_t;\n");
+    if ((ctx.used_types & kTypeU16) != 0u) fw.puts("typedef __UINT16_TYPE__ uint16_t;\n");
+    if ((ctx.used_types & kTypeI8)  != 0u) fw.puts("typedef __INT8_TYPE__ int8_t;\n");
+    if ((ctx.used_types & kTypeI16) != 0u) fw.puts("typedef __INT16_TYPE__ int16_t;\n");
+    if (ctx.used_types != 0u) fw.putc('\n');
+  }
 
   // Function signature
   if (!ctx.has_ret_val) {
     fw.puts("void ");
   } else if (ctx.ret_width == 32u) {
-    fw.puts("uint32 ");
+    fw.puts(ctx.readable_view ? "int " : "uint32 ");
   } else {
-    fw.puts("uint64 ");
+    fw.puts(ctx.readable_view ? "int64_t " : "uint64 ");
   }
   fw.put_bytes(norm_name, norm_name_len);
   fw.putc('(');
