@@ -615,7 +615,7 @@ export async function autoAnalyze(opts) {
   });
   let lastGoalYield = Date.now();
   for (let i = 0; i < GOALS.length; i++) {
-    if (cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
+    if (i > 0 && cancelled()) { sharedRankCtx = null; report.notes.push('cancelled'); return report; }
     if (i > 0) progress({ phase: 'goals', done: i, all });
     const goal = goalFromPreset(GOALS[i].id);
     const ranked = rankCandidates({

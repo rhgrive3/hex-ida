@@ -1104,7 +1104,7 @@ function parseThreadEntrypoint(r, p, cmdsize, cpu, bits) {
     const arch = cpuName(cpu);
     if ((arch === 'arm64' || arch === 'arm64_32') && flavor === ARM_THREAD_STATE64 && count === ARM_THREAD_STATE64_COUNT) return r.u64(state + ARM_THREAD_STATE64_PC_OFFSET);
     if (arch === 'x86_64' && flavor === X86_THREAD_STATE64 && count === X86_THREAD_STATE64_COUNT) return r.u64(state + X86_THREAD_STATE64_RIP_OFFSET);
-    if (arch === 'arm' && bits === 32 && flavor === ARM_THREAD_STATE && count === ARM_THREAD_STATE_COUNT) return BigInt(r.u32(state + ARM_THREAD_STATE_PC_OFFSET)) & ~1n;
+    if (arch === 'arm' && bits === 32 && flavor === ARM_THREAD_STATE && count === ARM_THREAD_STATE_COUNT) return BigInt(r.u32(state + ARM_THREAD_STATE_PC_OFFSET));
     q = state + stateBytes;
   }
   return null;
@@ -1547,7 +1547,8 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
     }
     if (!inFastRun) {
       const seg = image.segmentAt(addr);
-      if (!seg || !seg.perms.execute || (alignment > 1n && addr % alignment !== 0n) || !image.isInstructionAllowed(addr)) {
+      const sec = image.sectionAt(addr);
+      if (!seg || !seg.perms.execute || (sec && !sec.perms?.execute) || (alignment > 1n && addr % alignment !== 0n)) {
         if (inBatch) {
           flushBatch();
           if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
@@ -1566,6 +1567,15 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
         }
         status.complete = false; status.partialReason = 'invalid-entry';
         image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)} (no file-backed instruction bytes)`);
+        break;
+      }
+      if (!image.isInstructionAllowed(addr)) {
+        if (inBatch) {
+          flushBatch();
+          if (!budget.take(fnStartCost, 'function-start-record')) { status.complete = false; status.partialReason = 'metadata-budget'; break; }
+        }
+        status.complete = false; status.partialReason = 'invalid-entry';
+        image.warnings.push(`invalid LC_FUNCTION_STARTS entry 0x${addr.toString(16)}`);
         break;
       }
       if (canFastPath) {
