@@ -2934,7 +2934,7 @@ function idaStyleCore(lines, options) {
   }
 
   // the decompiler's state-machine fallback back to if / while / do
-  if (!reexecutable && options.structure !== false) {
+  if (options.structure !== false) {
     const structured = structureStateMachine(body, bodyIndent, {
       makeRec,
       negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n))),
@@ -5852,7 +5852,7 @@ function idaStyleCore(lines, options) {
   }
 
   // §3 Stage 5 (L8): layout polish hook (bails cleanly on null)
-  if (!reexecutable && out.length <= 600 && !overBudget()) out = runStageHook(options, 'polishLayout', {
+  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'polishLayout', {
     recs: out,
     sigRec,
     openRec: recs[open],

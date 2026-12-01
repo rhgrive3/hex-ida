@@ -5392,7 +5392,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
       let t = getText(outLines[li]);
       for (let k = hits.length - 1; k >= 0; k--) {
         const h = hits[k];
-        t = t.slice(0, h.start) + `${aliasName}->f${h.offset}` + t.slice(h.end);
+        t = t.slice(0, h.start) + `${aliasName}->f${h.offset.toString(16)}` + t.slice(h.end);
       }
       outLines[li] = setText(outLines[li], t);
     }

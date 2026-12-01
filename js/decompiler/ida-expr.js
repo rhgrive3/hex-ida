@@ -1763,7 +1763,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     const t = parseType(n.type);
     const et = typeOf(n.e, env);
     if (reexecutable && (n.type.trim() === 'uintptr_t' || n.type.trim() === 'size_t')) return false;
-    if (reexecutable && n.e.k === 'call' && isInt(t) && t.s) return false;
     if (reexecutable && n.e.k === 'cast' && n.e.type.trim() === 'uintptr_t' && n.type.trim() !== 'uintptr_t') return false;
     if (sameType(t, et)) return true;
     if (t.k === 'ptr' && et.k === 'ptr' && (et.to === t.to)) return true;
@@ -2540,9 +2539,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
                 args[k] = a.e;
               } else if (isInt(ct) && ct.w === 64 && !isFloatWrap(a.e) && ((isInt(et) && et.w === 64) || (et.k === 'unknown' && isSubCall(a.e)))) {
                 args[k] = a.e;
-              } else if (isInt(ct) && ct.w === 32 && !isFloatWrap(a.e) && ((isInt(et) && (et.w === 32 || (ct.s && et.w < 32))) || (!reexecutable && et.k === 'unknown' && a.e.k === 'call') || (!reexecutable && !ct.s && isCurU32(a.e)) || (!reexecutable && ct.s && isCurI32(a.e)))) {
+              } else if (isInt(ct) && ct.w === 32 && !isFloatWrap(a.e) && ((isInt(et) && (et.w === 32 || (ct.s && et.w < 32))) || (et.k === 'unknown' && a.e.k === 'call') || (!ct.s && isCurU32(a.e)) || (ct.s && isCurI32(a.e)))) {
                 args[k] = a.e;
-              } else if (isInt(ct) && ct.w === 32 && isInt(et) && (!reexecutable || et.w <= 32) && !isFloatWrap(a.e) && PRINTF_VARARGS.has(fname)) {
+              } else if (isInt(ct) && ct.w === 32 && isInt(et) && !isFloatWrap(a.e) && PRINTF_VARARGS.has(fname)) {
                 let fmtIdx = -1;
                 let fmtText = null;
                 for (let fi = 0; fi < args.length; fi++) {

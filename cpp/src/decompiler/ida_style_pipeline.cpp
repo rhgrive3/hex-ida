@@ -1688,7 +1688,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     }
 
     // 3. Stage 1: structureStateMachine (!reexecutable only, avoids goto expansion) + structureLoops
-    if (!ctx.reexecutable() && ctx.opt_structure()) {
+    if (ctx.opt_structure()) {
       if (call_stage_structure_sm(ctx, sig, body)) {
         AVec<StyleRec> tmp{};
         if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;
@@ -1866,7 +1866,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     run_post_names_ctrl(ctx, sig_rec, sig, body, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
 
-    if (!ctx.reexecutable() && body.len <= 600u && !ctx.over_budget(raw_body_len)) {
+    if (body.len <= 600u && !ctx.over_budget(raw_body_len)) {
       call_stage_layout_polish(ctx, sig_rec, open_rec, close_rec, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
       compact_live_body(ctx, body);

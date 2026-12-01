@@ -76,7 +76,6 @@ static bool same_value_cast(TidyCtx& c, uint32_t nid, uint8_t outer_w) {
   Type t = parse_type_arena(c.arena, n.text);
   Type et = c.type_of(n.a, nullptr);
   if (c.reexecutable && is_uintptr_or_size(n.text)) return false;
-  if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CALL && is_int(t) && t.s) return false;
   if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CAST &&
       is_uintptr_type(c.pool.nodes[n.a].text) && !is_uintptr_type(n.text)) return false;
   if (same_type(c.arena, t, et)) return true;
@@ -151,8 +150,6 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
   if (!is_int(target_type) || is_float_wrap(c, e.a)) return eid;
   if (c.reexecutable && (is_uintptr_or_size(e.text) ||
       (c.pool.nodes[e.a].kind == NK_CAST && is_uintptr_type(c.pool.nodes[e.a].text)))) return eid;
-  if (c.reexecutable && c.pool.nodes[e.a].kind == NK_CALL && is_int(t) && t.s &&
-      ((is_int(et) && !et.s && et.w > t.w) || et.k == TK_UNKNOWN)) return eid;
   if (is_int(t) && t.w == 32u && t.s && c.pool.nodes[e.a].kind == NK_NUM) {
     NumVal nv = parse_num_val(c.pool.nodes[e.a].text);
     if (nv.valid && !nv.overflow_u64 && nv.val > (1ULL << 31) && nv.val < (1ULL << 32)) return eid;
@@ -1244,10 +1241,10 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
             args_v[k] = ae;
           } else if (is_int(ct) && ct.w == 32u && !is_float_wrap(c, ae)) {
             bool drop = (is_int(et) && (et.w == 32u || (ct.s && et.w < 32u))) ||
-                        (!c.reexecutable && et.k == TK_UNKNOWN && c.pool.nodes[ae].kind == NK_CALL) ||
-                        (!c.reexecutable && !ct.s && is_cur_u32(c, ae)) ||
-                        (!c.reexecutable && ct.s && is_cur_i32(c, ae));
-            if (!drop && is_int(et) && (!c.reexecutable || et.w <= 32u) &&
+                        (et.k == TK_UNKNOWN && c.pool.nodes[ae].kind == NK_CALL) ||
+                        (!ct.s && is_cur_u32(c, ae)) ||
+                        (ct.s && is_cur_i32(c, ae));
+            if (!drop && is_int(et) &&
                 fmt_idx >= 0 && static_cast<int32_t>(k) > fmt_idx) {
               uint32_t si = k - static_cast<uint32_t>(fmt_idx) - 1u;
               if (si < fmt_spec_cnt && fmt_is_32[si]) drop = true;
