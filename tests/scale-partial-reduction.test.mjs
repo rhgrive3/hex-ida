@@ -273,3 +273,14 @@ test('m-scale.mjs reports partialByReason, partialByCombo, partialMarkerCounts, 
   }
   fs.rmSync(outPath, { force: true });
 });
+
+test('proveFunctionEnd recognizes __clang_call_terminate noreturn call', () => {
+  const model = makeModel([
+    ['mov', 'x0, #1'],
+    ['bl', '#0x2000', { callTarget: 0x2000n }],
+  ]);
+  model.calls.push({ row: 1, name: '__clang_call_terminate' });
+  const proof = proveFunctionEnd(model, makeRange(0x1000n, 0x1008n));
+  assert.equal(proof.proven, true);
+  assert.equal(proof.provenEnd, 0x1008n);
+});

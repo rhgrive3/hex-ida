@@ -541,9 +541,6 @@ export async function showDecompiler(app, addr) {
     }
     return cleanPreparedCache;
   }
-  function getActiveDecompiledText() {
-    return cleanView ? decompiledText({ ...out, lines: getCleanLines() }) : decompiledText(out);
-  }
 
   const rowLineMap = new WeakMap();
   codeWrap.addEventListener('click', (event) => {

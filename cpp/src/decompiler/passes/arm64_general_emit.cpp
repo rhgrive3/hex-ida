@@ -10670,7 +10670,14 @@ static bool structurize_c_body(
                      depth_arr[a] == loop_stack[loop_depth - 1u]) {
             --loop_depth;
           }
-          // Preserve structured loops in mode1 (Wave 7 Lane 2).
+          if (sl.kind == 1u && depth_arr[a] != 0) {
+            mode1_ok = false;
+            break;
+          }
+          if ((sl.kind == 2u || sl.kind == 3u) && loop_depth > 0u) {
+            mode1_ok = false;
+            break;
+          }
           if (loop_depth == 0u && sl.kind == 4u && sl.synth &&
               (ends_with(sl.synth, sl.synth_len, "break;", 6u) ||
                ends_with(sl.synth, sl.synth_len, "continue;", 9u))) {
@@ -11576,7 +11583,21 @@ static uint32_t scan_arm64_jumptables(
           return;
         } else if ((iw & 0xFF000000u) == 0x58000000u && (iw & 31u) == cur_reg) {
           return;
+        } else if (((iw & 0xFC000000u) == 0x94000000u || (iw & 0xFFFFFC1Fu) == 0xD63F0000u) && cur_reg < 19u) {
+          return;  // call clobbers caller-saved register
+        } else if ((iw & 31u) == cur_reg &&
+                   (iw & 0x1C000000u) != 0x14000000u &&  // not branch
+                   (iw & 0x3B000000u) != 0x39000000u &&  // handled below if load/store
+                   (iw & 0x3E000000u) != 0x28000000u) {  // not stp/ldp
+          // Any other data-processing instruction writing cur_reg clobbers it
+          if ((iw & 0x1F000000u) == 0x0B000000u || (iw & 0x1F000000u) == 0x11000000u ||
+              (iw & 0x1F000000u) == 0x12000000u || (iw & 0x1F000000u) == 0x13000000u ||
+              (iw & 0x1F800000u) == 0x52800000u || (iw & 0x1F800000u) == 0x72800000u ||
+              (iw & 0x1F000000u) == 0x0A000000u || (iw & 0x1F000000u) == 0x1A000000u) {
+            return;
+          }
         }
+        if (cur_reg < 19u || cur_reg > 28u) return;
         if (idx == 0u) break;
         --idx;
       }
@@ -12333,8 +12354,13 @@ static void analyze_sp_promotion(
           }
           continue;
         }
-        // Any other instruction touching x29 (e.g. add x0, x29, #off) escapes frame -> bail safely
-        if (i > init_idx && (((w >> 5u) & 31u) == 29u || ((w >> 16u) & 31u) == 29u)) {
+        // Any other instruction touching or overwriting x29 escapes or clobbers frame -> bail safely
+        const bool is_non_branch_non_store =
+            (w & 0x1C000000u) != 0x14000000u &&
+            !((w & 0x3A000000u) == 0x28000000u && ((w >> 22u) & 1u) == 0u) &&
+            !((w & 0x3B000000u) == 0x39000000u && ((w >> 22u) & 3u) == 0u);
+        if (i > init_idx && (((w >> 5u) & 31u) == 29u || ((w >> 16u) & 31u) == 29u ||
+                             (is_non_branch_non_store && (w & 31u) == 29u))) {
           x29_clean = false; break;
         }
       }

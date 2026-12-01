@@ -1676,7 +1676,6 @@ function isDeclarableStandaloneGlobal(entry, declared) {
   const name = entry?.name;
   if (!name || !entry.value || declared.has(name)) return false;
   if (!/^global_[A-Za-z0-9_]+$/.test(name)) return false;
-  if (/^__ATOMIC_/.test(name)) return false;
   if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name)) return false;
   if (entry.callTarget || entry.memberName || entry.castType || entry.tag) return false;
   if (entry.label || entry.gotoLabel) return false;

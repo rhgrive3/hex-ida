@@ -55,8 +55,7 @@ test('Lane 6 source contracts: bit flags, no dead_inst, no local_buf disguise', 
 });
 
 test('Lane 6 native C++20 functional regressions (stack_web, c_emitter, multicall, ir_pipeline, user_context)', { skip: !hasGpp() }, () => {
-  const buildDir = path.join(REPO_ROOT, '.tmp-w-port-test');
-  fs.mkdirSync(buildDir, { recursive: true });
+  const buildDir = fs.mkdtempSync(path.join(REPO_ROOT, '.tmp-w-port-test-'));
   const cppPath = path.join(buildDir, 'test_lane6.cpp');
   const binPath = path.join(buildDir, 'test_lane6');
 

@@ -40,7 +40,7 @@ const NORETURN_PATTERNS = [
   /^_*_Z(?:NSt3__1|St)\d*__throw_/,
   /^_*_ZSt9terminatev(?:\b|$)/,
   /^_*Unwind_Resume(?:_or_Rethrow)?(?:\b|$)/,
-  /^_*clang_call_terminate(?:|$)/,
+  /^_*clang_call_terminate(?:\b|$)/,
   /^std::(?:__1::)?(?:terminate|__throw_)/,
   /^_*llvm::report_fatal_error(?:\b|$)/,
   /^_*_ZN4llvm18report_fatal_error/,
