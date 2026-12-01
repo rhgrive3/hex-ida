@@ -551,6 +551,40 @@ struct EmitterCtx {
     return false;
   }
 
+  // In readable mode, strip redundant (uint32)/(uint64) casts on a comparison operand
+  // when compared against a small non-negative integer literal (< 0x80000000ULL)
+  // and no truncation or signedness change occurs.
+  uint32_t strip_readable_cmp_cast(uint32_t side_vid, uint32_t other_vid, uint8_t cmp_subop) const {
+    if (!readable || side_vid == CEMIT_IR_NO_VAL || side_vid >= max_val_id) return side_vid;
+    uint64_t other_imm = 0u;
+    if (!is_const_imm(other_vid, &other_imm) || other_imm >= 0x80000000ULL) return side_vid;
+    const int32_t didx = def_inst[side_vid];
+    if (didx < 0 || static_cast<uint32_t>(didx) >= view.num_insts) return side_vid;
+    const CEmitInst& sinst = view.insts[didx];
+    uint8_t cw = 0u;
+    if (sinst.op == CEMIT_IR_CAST) {
+      if ((sinst.flags & CEMIT_IR_FLAG_SIGNED) != 0u) return side_vid;
+      cw = normalize_width(sinst.width);
+    } else if (sinst.op == CEMIT_IR_UNOP &&
+               (sinst.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT) {
+      cw = normalize_width(sinst.width);
+    } else {
+      return side_vid;
+    }
+    if (cw != 32u && cw != 64u) return side_vid;
+    uint8_t src_w = 0u;
+    bool src_s = false;
+    if (!get_value_type(sinst.src0, &src_w, &src_s)) return side_vid;
+    if (src_w > cw) return side_vid;
+    const bool is_eq = (cmp_subop == CEMIT_CMP_EQ || cmp_subop == CEMIT_CMP_NE);
+    if (is_eq) {
+      if (src_w == cw || !src_s) return sinst.src0;
+    } else {
+      if (!src_s) return sinst.src0;
+    }
+    return side_vid;
+  }
+
   // Iterative expression emission (zero recursion).
   void emit_expr(uint32_t val_id,
                  uint8_t min_prec = 0u,
@@ -665,9 +699,11 @@ struct EmitterCtx {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
         }
-        ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = my_prec + 1u; rhs.is_signed = cmp_signed ? 1u : 0u; rhs.width = cmp_w; rhs.val_id = inst.src1;
+        const uint32_t cmp_lhs = strip_readable_cmp_cast(inst.src0, inst.src1, subop);
+        const uint32_t cmp_rhs = strip_readable_cmp_cast(inst.src1, cmp_lhs, subop);
+        ExprTok rhs{}; rhs.kind = ExprTok::TOK_VAL; rhs.parent_prec = my_prec + 1u; rhs.is_signed = cmp_signed ? 1u : 0u; rhs.width = cmp_w; rhs.val_id = cmp_rhs;
         ExprTok op{}; op.kind = ExprTok::TOK_STR; op.str = cmp_symbol(subop);
-        ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL; lhs.parent_prec = js_parity ? static_cast<uint8_t>(my_prec + 1u) : my_prec; lhs.is_signed = cmp_signed ? 1u : 0u; lhs.width = cmp_w; lhs.val_id = inst.src0;
+        ExprTok lhs{}; lhs.kind = ExprTok::TOK_VAL; lhs.parent_prec = js_parity ? static_cast<uint8_t>(my_prec + 1u) : my_prec; lhs.is_signed = cmp_signed ? 1u : 0u; lhs.width = cmp_w; lhs.val_id = cmp_lhs;
         if (!expr_stack.push_back(rhs) || !expr_stack.push_back(op) || !expr_stack.push_back(lhs)) {
           out.oom = true;
           break;
@@ -1017,10 +1053,45 @@ struct EmitterCtx {
         continue;
       }
 
-      // Value-producing statement: [type ]vN = <rhs>;
+      // Value-producing statement: [type ]vN = <rhs>; (or compound ops ++vN / --vN / vN += y / vN -= y)
       if (inst.dst != CEMIT_IR_NO_VAL) {
         const uint8_t w = normalize_width(inst.width);
         const bool is_s = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+        const bool already_declared = (inst.dst < max_val_id && declared[inst.dst] != 0u);
+        if (already_declared && inst.op == CEMIT_IR_BINOP) {
+          const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          if (subop == CEMIT_BIN_ADD && (inst.src0 == inst.dst || inst.src1 == inst.dst)) {
+            const uint32_t other = (inst.src0 == inst.dst) ? inst.src1 : inst.src0;
+            uint64_t cimm = 0u;
+            if (is_const_imm(other, &cimm) && cimm == 1u) {
+              out.put_str("++v");
+              out.put_u64_dec(inst.dst);
+              out.put_str(";\n");
+              continue;
+            }
+            out.put_char('v');
+            out.put_u64_dec(inst.dst);
+            out.put_str(" += ");
+            emit_expr(other, 0u, false, readable && is_s, w);
+            out.put_str(";\n");
+            continue;
+          }
+          if (subop == CEMIT_BIN_SUB && inst.src0 == inst.dst) {
+            uint64_t cimm = 0u;
+            if (is_const_imm(inst.src1, &cimm) && cimm == 1u) {
+              out.put_str("--v");
+              out.put_u64_dec(inst.dst);
+              out.put_str(";\n");
+              continue;
+            }
+            out.put_char('v');
+            out.put_u64_dec(inst.dst);
+            out.put_str(" -= ");
+            emit_expr(inst.src1, 0u, false, readable && is_s, w);
+            out.put_str(";\n");
+            continue;
+          }
+        }
         if (inst.dst < max_val_id && declared[inst.dst] == 0u) {
           note_type(w, is_s);
           out.put_str(type_name_for(w, is_s));
@@ -1079,9 +1150,11 @@ struct EmitterCtx {
         } else if (inst.op == CEMIT_IR_CMP) {
           const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
           const bool cmp_signed = readable && (is_signed_cmp_subop(subop) || is_s);
-          emit_expr(inst.src0, 8u, false, cmp_signed, w);
+          const uint32_t cmp_lhs = strip_readable_cmp_cast(inst.src0, inst.src1, subop);
+          const uint32_t cmp_rhs = strip_readable_cmp_cast(inst.src1, cmp_lhs, subop);
+          emit_expr(cmp_lhs, 8u, false, cmp_signed, w);
           out.put_str(cmp_symbol(inst.flags));
-          emit_expr(inst.src1, 9u, false, cmp_signed, w);
+          emit_expr(cmp_rhs, 9u, false, cmp_signed, w);
         } else if (inst.op == CEMIT_IR_SELECT) {
           emit_expr(inst.src0, 3u);
           out.put_str(" ? ");

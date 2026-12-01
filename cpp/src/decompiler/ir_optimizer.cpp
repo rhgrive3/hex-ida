@@ -444,9 +444,10 @@ HexStatus optimize_ir(
   uint32_t* def_phi = val_count > 0u ? scratch.alloc<uint32_t>(val_count) : nullptr;
   uint8_t* live_val = val_count > 0u ? scratch.alloc<uint8_t>(val_count) : nullptr;
   uint8_t* bitmask_use = val_count > 0u ? scratch.alloc<uint8_t>(val_count) : nullptr;
+  uint32_t* def_count = val_count > 0u ? scratch.alloc<uint32_t>(val_count) : nullptr;
   uint8_t* live_inst = inst_count > 0u ? scratch.alloc<uint8_t>(inst_count) : nullptr;
   uint8_t* live_phi = phi_count > 0u ? scratch.alloc<uint8_t>(phi_count) : nullptr;
-  if ((val_count > 0u && (!is_const || !const_val || !rep || !def_inst || !def_phi || !live_val || !bitmask_use)) ||
+  if ((val_count > 0u && (!is_const || !const_val || !rep || !def_inst || !def_phi || !live_val || !bitmask_use || !def_count)) ||
       (inst_count > 0u && !live_inst) ||
       (phi_count > 0u && !live_phi)) {
     return HEX_ERR_OOM;
@@ -464,9 +465,56 @@ HexStatus optimize_ir(
     // Pass 1: Copy Propagation & Redundant PHI Simplification
     // -----------------------------------------------------------------------
     if (val_count > 0u) {
-      for (uint32_t v = 0; v < val_count; ++v) rep[v] = v;
+      for (uint32_t v = 0; v < val_count; ++v) {
+        rep[v] = v;
+        def_count[v] = 0u;
+      }
 
-      // Collect copies from 64-bit HEX_IR_OP_MOV; normalize 32-bit MOV to ZEXT32.
+      bool has_call = false;
+      for (uint32_t i = 0; i < inst_count; ++i) {
+        const IrInst& ins = fn.insts[i];
+        if (ins.op == HEX_IR_OP_NOP) continue;
+        if (ins.op == HEX_IR_OP_CALL) has_call = true;
+        const uint32_t dst = fn.inst_ssa_dst[i];
+        if (dst != kNone && dst < val_count) ++def_count[dst];
+      }
+      for (uint32_t p = 0; p < phi_count; ++p) {
+        const IrPhi& phi = fn.phis[p];
+        if (phi.ssa_value_id != kNone && phi.ssa_value_id < val_count && phi.incoming_count > 0u) {
+          ++def_count[phi.ssa_value_id];
+        }
+      }
+
+      // Deduplicate unmodified single-def parameter/state reads when no CALL or STATE_WRITE
+      // reassigns that state slot in the function.
+      if (!has_call) {
+        OrderedMap<uint64_t, uint32_t> state_read_first(&scratch);
+        for (uint32_t i = 0; i < inst_count; ++i) {
+          const IrInst& ins = fn.insts[i];
+          if (ins.op != HEX_IR_OP_STATE_READ) continue;
+          const uint32_t dst = fn.inst_ssa_dst[i];
+          if (dst == kNone || dst >= val_count || def_count[dst] != 1u) continue;
+          const uint64_t slot = ins.imm64_or_sym;
+          bool slot_written = false;
+          for (uint32_t j = 0; j < inst_count; ++j) {
+            if (fn.insts[j].op == HEX_IR_OP_STATE_WRITE && fn.insts[j].imm64_or_sym == slot) {
+              slot_written = true;
+              break;
+            }
+          }
+          if (slot_written) continue;
+          if (const uint32_t* first_val = state_read_first.find(slot)) {
+            if (*first_val != dst && def_count[*first_val] <= 1u) {
+              rep[dst] = *first_val;
+            }
+          } else {
+            if (!state_read_first.set(slot, dst)) return HEX_ERR_OOM;
+          }
+        }
+      }
+
+      // Collect copies from 64-bit HEX_IR_OP_MOV (single-def parameter/local copies);
+      // normalize 32-bit MOV to ZEXT32.
       for (uint32_t i = 0; i < inst_count; ++i) {
         if (fn.insts[i].op != HEX_IR_OP_MOV) continue;
         const uint32_t dst = fn.inst_ssa_dst[i];
@@ -483,7 +531,7 @@ HexStatus optimize_ir(
             rewrite_to_nop(fn, i);
             ++iter_changes;
             ++stats.dce_eliminations;
-          } else {
+          } else if (def_count[dst] == 1u && def_count[src] <= 1u) {
             rep[dst] = src;
           }
         }
@@ -563,7 +611,9 @@ HexStatus optimize_ir(
 
       // Immediately eliminate dead copy temporaries whose uses were all rewritten to rep[dst].
       for (uint32_t i = 0; i < inst_count; ++i) {
-        if (fn.insts[i].op != HEX_IR_OP_MOV || (fn.insts[i].flags & HEX_IR_FLAG_WIDTH32) != 0u) continue;
+        const uint16_t op = fn.insts[i].op;
+        const bool is_plain_mov = (op == HEX_IR_OP_MOV && (fn.insts[i].flags & HEX_IR_FLAG_WIDTH32) == 0u);
+        if (!is_plain_mov && op != HEX_IR_OP_STATE_READ) continue;
         const uint32_t dst = fn.inst_ssa_dst[i];
         if (dst != kNone && dst < val_count && rep[dst] != dst) {
           rewrite_to_nop(fn, i);
@@ -772,7 +822,15 @@ HexStatus optimize_ir(
             ++iter_changes;
             ++stats.algebraic_simplifications;
           } else if (ident_src != kNone) {
-            if (w32) {
+            bool already_zext32 = false;
+            if (w32 && ident_src < val_count && def_inst[ident_src] != kNone) {
+              const IrInst& id_def = fn.insts[def_inst[ident_src]];
+              already_zext32 =
+                  (id_def.op == HEX_IR_OP_UN && (id_def.flags & 0x0fu) == HEX_IR_UN_ZEXT32) ||
+                  ((id_def.op == HEX_IR_OP_BIN || id_def.op == HEX_IR_OP_UN) &&
+                   (id_def.flags & HEX_IR_FLAG_WIDTH32) != 0u);
+            }
+            if (w32 && !already_zext32) {
               rewrite_to_zext32(fn, i, ident_src);
             } else {
               rewrite_to_mov(fn, i, ident_src);
