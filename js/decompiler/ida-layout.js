@@ -29,6 +29,8 @@
  *     declaration block, and remove redundant standalone empty `;` statements.
  */
 
+import { polishLayoutWasm } from './ida-layout-wasm-bridge.js';
+
 const KEYWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'return',
   'break', 'continue', 'goto', 'sizeof', 'typeof', 'typedef', 'asm', '__asm',
@@ -489,6 +491,9 @@ export function polishLayout(recs, options = {}) {
   for (let i = 0; i < recs.length; i++) {
     if (!recs[i] || typeof recs[i] !== 'object') return null;
   }
+
+  const wasmRes = polishLayoutWasm(recs, options);
+  if (wasmRes !== undefined) return wasmRes;
 
   const prevCache = activeDeclCache;
   activeDeclCache = new Map();

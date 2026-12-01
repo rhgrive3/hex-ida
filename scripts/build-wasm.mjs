@@ -456,6 +456,8 @@ function buildHexEngineUnified(tmpDir) {
   'cpp/src/decompiler/ida_pointers_parse.cpp',
   'cpp/src/decompiler/ida_pointers_analyze.cpp',
   'cpp/src/decompiler/ida_pointers_rewrite.cpp',
+  'cpp/src/decompiler/ida_layout_decls.cpp',
+  'cpp/src/decompiler/ida_layout_ctrl.cpp',
     'cpp/src/decompiler/ida_expr_wasm.cpp',
     'cpp/src/decompiler/ida_expr_ast.cpp',
     'cpp/src/decompiler/ida_expr_narrow.cpp',
