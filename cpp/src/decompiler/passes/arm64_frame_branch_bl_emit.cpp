@@ -560,7 +560,7 @@ HexStatus try_emit_arm64_frame_branch_bl(
     w.put_cstr("    uint32_t *base = (uint32_t *)(uintptr_t)a1;\n");
 
     w.map_addr(0u, base_addr + 24ull);
-    w.put_cstr("    uint32_t val = base[");
+    w.put_cstr(cmp_signed ? "    int32_t val = base[" : "    uint32_t val = base[");
     w.put_u64_dec(idx_a);
     w.put_cstr("] - a2 * base[");
     w.put_u64_dec(idx_b);
@@ -574,7 +574,6 @@ HexStatus try_emit_arm64_frame_branch_bl(
     w.map_addr(0u, base_addr + 32ull);
     w.map_addr(0u, base_addr + 36ull);
     w.put_cstr("    if (");
-    if (cmp_signed) w.put_cstr("(int32_t)");
     w.put_cstr("val ");
     w.put_cstr(clamp_op);
     w.put_char(' ');

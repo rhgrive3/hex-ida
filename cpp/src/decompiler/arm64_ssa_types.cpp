@@ -1104,10 +1104,18 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
               note_param_use(rm, make_uint32());
             }
             if (rd < kArm64GprCount) {
+              const RegTypeInfo src_info =
+                  (rm < kArm64GprCount) ? regs_[rm] : make_uint32();
+              const bool src_signed =
+                  (rm < kArm64GprCount) && reg_signed_hint_[rm] && !reg_unsigned_hint_[rm];
               const int8_t src_param =
                   (rm < kArm64GprCount) ? param_alias[rm] : -1;
               kill_def(rd);
-              if (mark_32bit_neutral(rd)) changed = true;
+              if (src_signed) {
+                if (mark_signed_hint(rd, false)) changed = true;
+              } else if (join_reg(rd, src_info.is_32bit() ? src_info : make_uint32())) {
+                changed = true;
+              }
               if (rm < kArm64GprCount && rm != rd) {
                 param_alias[rd] = src_param;
               }
@@ -1315,6 +1323,161 @@ void Arm64TypeLattice::analyze(const uint32_t* words,
             kill_def(rd);
             if (rd < kArm64GprCount && mark_32bit_neutral(rd)) changed = true;
           }
+        }
+        continue;
+      }
+
+      // 13b. TBZ / TBNZ: test bit and branch
+      if ((w & 0x7E000000u) == 0x36000000u) {
+        const bool is_64 = ((w >> 31) & 1u) != 0u;
+        const uint32_t b40 = (w >> 19) & 0x1Fu;
+        const uint32_t rt = w & 31u;
+        if (rt < kArm64GprCount) {
+          if (is_64) {
+            if (b40 == 31u) {
+              if (mark_signed_hint(rt, true)) changed = true;
+              note_param_signed(rt, true);
+            } else {
+              if (mark_64bit(rt, false)) changed = true;
+              note_param_use(rt, make_uint64());
+            }
+          } else {
+            if (b40 == 31u) {
+              if (mark_signed_hint(rt, false)) changed = true;
+              note_param_signed(rt, false);
+            } else {
+              if (mark_32bit_neutral(rt)) changed = true;
+              note_param_use(rt, make_uint32());
+            }
+          }
+        }
+        continue;
+      }
+
+      // 13c. Logical (immediate): AND / ORR / EOR / ANDS (TST)
+      if ((w & 0x1F800000u) == 0x12000000u) {
+        const bool sf = ((w >> 31) & 1u) != 0u;
+        const uint32_t opc = (w >> 29) & 3u;
+        const uint32_t rn = (w >> 5) & 31u;
+        const uint32_t rd = w & 31u;
+        if (sf) {
+          if (rn < kArm64GprCount) {
+            if (mark_64bit(rn, false)) changed = true;
+            note_param_use(rn, make_uint64());
+          }
+          if (!(opc == 3u && rd == 31u) && rd < kArm64GprCount) {
+            kill_def(rd);
+            if (mark_64bit(rd, false)) changed = true;
+          }
+        } else {
+          if (rn < kArm64GprCount) {
+            if (mark_32bit_neutral(rn)) changed = true;
+            note_param_use(rn, make_uint32());
+          }
+          if (!(opc == 3u && rd == 31u) && rd < kArm64GprCount) {
+            kill_def(rd);
+            if (mark_32bit_neutral(rd)) changed = true;
+          }
+        }
+        continue;
+      }
+
+      // 13d. Data-processing (3 source): MADD / MSUB / SMADDL / UMADDL / SMULH / UMULH
+      if ((w & 0x1F000000u) == 0x1B000000u) {
+        const bool sf = ((w >> 31) & 1u) != 0u;
+        const uint32_t op31 = (w >> 21) & 7u;
+        const uint32_t rm = (w >> 16) & 31u;
+        const uint32_t ra = (w >> 10) & 31u;
+        const uint32_t rn = (w >> 5) & 31u;
+        const uint32_t rd = w & 31u;
+        if (op31 == 0u) {
+          if (sf) {
+            if (rn < kArm64GprCount) { if (mark_64bit(rn, false)) changed = true; note_param_use(rn, make_uint64()); }
+            if (rm < kArm64GprCount) { if (mark_64bit(rm, false)) changed = true; note_param_use(rm, make_uint64()); }
+            if (ra < kArm64GprCount) { if (mark_64bit(ra, false)) changed = true; note_param_use(ra, make_uint64()); }
+            kill_def(rd);
+            if (rd < kArm64GprCount && mark_64bit(rd, false)) changed = true;
+          } else {
+            if (rn < kArm64GprCount) { if (mark_32bit_neutral(rn)) changed = true; note_param_use(rn, make_uint32()); }
+            if (rm < kArm64GprCount) { if (mark_32bit_neutral(rm)) changed = true; note_param_use(rm, make_uint32()); }
+            if (ra < kArm64GprCount) { if (mark_32bit_neutral(ra)) changed = true; note_param_use(ra, make_uint32()); }
+            kill_def(rd);
+            if (rd < kArm64GprCount && mark_32bit_neutral(rd)) changed = true;
+          }
+        } else if (sf && (op31 == 1u || op31 == 5u)) {
+          // SMADDL / SMSUBL / UMADDL / UMSUBL: 32-bit inputs, 64-bit accumulator/output
+          const bool is_s = (op31 == 1u);
+          if (rn < kArm64GprCount) {
+            if (is_s ? mark_signed_hint(rn, false) : mark_unsigned_hint(rn, false)) changed = true;
+            if (is_s) note_param_signed(rn, false); else note_param_unsigned(rn, false);
+          }
+          if (rm < kArm64GprCount) {
+            if (is_s ? mark_signed_hint(rm, false) : mark_unsigned_hint(rm, false)) changed = true;
+            if (is_s) note_param_signed(rm, false); else note_param_unsigned(rm, false);
+          }
+          if (ra < kArm64GprCount) { if (mark_64bit(ra, is_s)) changed = true; }
+          kill_def(rd);
+          if (rd < kArm64GprCount && mark_64bit(rd, is_s)) changed = true;
+        } else if (sf && (op31 == 2u || op31 == 6u)) {
+          // SMULH / UMULH
+          const bool is_s = (op31 == 2u);
+          if (rn < kArm64GprCount) { if (mark_64bit(rn, is_s)) changed = true; }
+          if (rm < kArm64GprCount) { if (mark_64bit(rm, is_s)) changed = true; }
+          kill_def(rd);
+          if (rd < kArm64GprCount && mark_64bit(rd, is_s)) changed = true;
+        }
+        continue;
+      }
+
+      // 13e. Data-processing (1 source): RBIT / REV16 / REV32 / REV / CLZ / CLS
+      if ((w & 0x5FE00000u) == 0x5AC00000u) {
+        const bool sf = ((w >> 31) & 1u) != 0u;
+        const uint32_t rn = (w >> 5) & 31u;
+        const uint32_t rd = w & 31u;
+        if (sf) {
+          if (rn < kArm64GprCount) { if (mark_64bit(rn, false)) changed = true; note_param_use(rn, make_uint64()); }
+          kill_def(rd);
+          if (rd < kArm64GprCount && mark_64bit(rd, false)) changed = true;
+        } else {
+          if (rn < kArm64GprCount) { if (mark_32bit_neutral(rn)) changed = true; note_param_use(rn, make_uint32()); }
+          kill_def(rd);
+          if (rd < kArm64GprCount && mark_32bit_neutral(rd)) changed = true;
+        }
+        continue;
+      }
+
+      // 13f. ADC / ADCS / SBC / SBCS, CCMP / CCMN, EXTR
+      if ((w & 0x1FE0FC00u) == 0x1A000000u ||
+          (w & 0x1FE00400u) == 0x3A400000u ||
+          (w & 0x1F800000u) == 0x13800000u) {
+        const bool sf = ((w >> 31) & 1u) != 0u;
+        const bool is_ccmp = (w & 0x1FE00400u) == 0x3A400000u;
+        const uint32_t rn = (w >> 5) & 31u;
+        const uint32_t rd = w & 31u;
+        if (rn < kArm64GprCount) {
+          if (sf ? mark_64bit(rn, false) : mark_32bit_neutral(rn)) changed = true;
+          note_param_use(rn, sf ? make_uint64() : make_uint32());
+        }
+        if (!is_ccmp && rd < kArm64GprCount) {
+          kill_def(rd);
+          if (sf ? mark_64bit(rd, false) : mark_32bit_neutral(rd)) changed = true;
+        }
+        continue;
+      }
+
+      // 13g. Exclusive / Acquire-Release / LSE Atomics base pointer deref
+      if ((w & 0x3F000000u) == 0x08000000u || (w & 0x3F200000u) == 0x38200000u) {
+        const uint32_t size = (w >> 30) & 3u;
+        const uint8_t elem_bytes = static_cast<uint8_t>(1u << size);
+        const uint32_t rn = (w >> 5) & 31u;
+        const uint32_t rt = w & 31u;
+        if (rn < kArm64GprCount) {
+          note_deref_with_chain(rn, elem_bytes, false, 0, false, 0u);
+        }
+        if (rt < kArm64GprCount) {
+          kill_def(rt);
+          if (size == 3u) { if (mark_64bit(rt, false)) changed = true; }
+          else { if (mark_32bit_neutral(rt)) changed = true; }
         }
         continue;
       }
