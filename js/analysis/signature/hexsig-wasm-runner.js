@@ -896,17 +896,21 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
           evaluated.push({ cand, score: cand.confidence * 1000, hasRec: false });
           continue;
         }
-        if (!checkSizeRange(f.effectiveInsns, rec)) continue;
-        const scored = hexsigScoreStructBatch(f.hist, f.effectiveInsns, [{
-          candHist: rec.h,
-          candN: rec.n,
-          passMode: HEX_STRUCT_PASS_HSIG_VERIFY,
-          candFlags: HEX_STRUCT_CAND_HAS_REC,
-        }], 0);
-        if (scored?.group?.status !== HEX_STRUCT_GROUP_PASS) continue;
-        const structScore = scored.scores?.[0]?.scoreX1000 || 0;
-        const cosX1000 = scored.scores?.[0]?.cosX1000 || 0;
-        if (cand.versionMasked && cosX1000 < 820) continue;
+        const isUniqueUnmasked = !cand.versionMasked && candList.length === 1;
+        let structScore = Math.round(cand.confidence * 1000);
+        if (!isUniqueUnmasked) {
+          if (!checkSizeRange(f.effectiveInsns, rec)) continue;
+          const scored = hexsigScoreStructBatch(f.hist, f.effectiveInsns, [{
+            candHist: rec.h,
+            candN: rec.n,
+            passMode: HEX_STRUCT_PASS_HSIG_VERIFY,
+            candFlags: HEX_STRUCT_CAND_HAS_REC,
+          }], 0);
+          if (scored?.group?.status !== HEX_STRUCT_GROUP_PASS) continue;
+          structScore = scored.scores?.[0]?.scoreX1000 || 0;
+          const cosX1000 = scored.scores?.[0]?.cosX1000 || 0;
+          if (cand.versionMasked && cosX1000 < 820) continue;
+        }
 
         const cg = evaluateCgCompatibility(va, cand.name, f);
         if (!cg.ok) continue;
