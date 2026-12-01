@@ -617,7 +617,8 @@ HexStatus try_emit_arm64_frame_branch_bl(
   w.map_addr(0u, base_addr + 16ull);
   w.put_cstr("    *(uint32_t *)((uintptr_t)(a1) + ");
   w.put_u64_dec(off_a);
-  w.put_cstr(") -= (uint32_t)a2 * *(uint32_t *)((uintptr_t)(a1) + ");
+  w.put_cstr(js_parity ? ") -= (uint32_t)a2 * *(uint32_t *)((uintptr_t)(a1) + "
+                       : ") -= a2 * *(uint32_t *)((uintptr_t)(a1) + ");
   w.put_u64_dec(off_b);
   w.put_cstr(");\n");
 
@@ -625,7 +626,11 @@ HexStatus try_emit_arm64_frame_branch_bl(
   w.map_addr(0u, base_addr + 32ull);
   w.map_addr(0u, base_addr + 36ull);
   w.put_cstr("    if (");
-  w.put_cstr(cmp_signed ? "(int32_t)" : "(uint32_t)");
+  if (cmp_signed) {
+    w.put_cstr("(int32_t)");
+  } else if (js_parity) {
+    w.put_cstr("(uint32_t)");
+  }
   w.put_cstr("*(uint32_t *)((uintptr_t)(a1) + ");
   w.put_u64_dec(off_a);
   w.put_cstr(") ");
@@ -650,7 +655,8 @@ HexStatus try_emit_arm64_frame_branch_bl(
   w.map_addr(1u, base_addr + 40ull);
   w.map_addr(1u, base_addr + 48ull);
   w.put_cstr("        phi_160 = ");
-  w.put_u64_dec(clamp_imm);
+  if (!js_parity && clamp_imm == 0xFFFFFFFFu) w.put_cstr("-1");
+  else w.put_u64_dec(clamp_imm);
   w.put_cstr(";\n");
 
   w.put_cstr("    } else {\n");
