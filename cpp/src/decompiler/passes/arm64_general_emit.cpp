@@ -11431,7 +11431,7 @@ static void analyze_sp_promotion(
       out->slots[out->slot_count++] = SpSlot{canon_off, 0u, width, is_fp, false, !is_load, live_arg};
       return true;
     }
-    return false;
+    return record_unpromoted(canon_off, width);
   };
 
   for (uint32_t i = 0u; i < word_count; ++i) {

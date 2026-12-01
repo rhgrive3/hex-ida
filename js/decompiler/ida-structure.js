@@ -31,7 +31,9 @@ const CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:(?:\s*__hexlit\
 const DEFAULT_RE = /^default\s*:(?:\s*__hexlit\d+__)*$/;
 const STATE_VAR_SRC = '__(?:hex_)?state\\d*';
 const WHILE_STATE_RE = new RegExp(`^while\\s*\\(\\s*(${STATE_VAR_SRC})\\s*!=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*\\)\\s*\\{$`);
+const WHILE_STATE_NOBRACE_RE = new RegExp(`^while\\s*\\(\\s*(${STATE_VAR_SRC})\\s*!=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*\\)$`);
 const WHILE_ONE_RE = /^while\s*\(\s*(?:1|true)\s*\)\s*\{$/;
+const WHILE_ONE_NOBRACE_RE = /^while\s*\(\s*(?:1|true)\s*\)$/;
 const SWITCH_STATE_RE = new RegExp(`^switch\\s*\\(\\s*(${STATE_VAR_SRC})\\s*\\)\\s*\\{$`);
 const LABEL_LINE_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:$/;
 const FLOAT_REG_RE = /^(?:[dsqhb]\d+|[xyz]mm\d+)$/;
@@ -252,8 +254,30 @@ function ifHead(code) {
   return code.slice(open + 1, close).trim();
 }
 
+const NORETURN_CALL_RE = /^(?:\(void\)\s*)?(?:__stack_chk_fail|abort|exit|_exit|_Exit|quick_exit|thrd_exit|__assert_fail)\s*\([^;{}]*\)\s*;$/;
+
+function isNoreturnStmt(code) {
+  return Boolean(code) && NORETURN_CALL_RE.test(code);
+}
+
 function isReturnStmt(code) {
   return code.startsWith('return') && /^return\b/.test(code) || /;\s*return\b[^;]*;$/.test(code);
+}
+
+function isBalancedSingleLineBlock(code) {
+  if (!code || !code.includes('{')) return false;
+  const last = code.charCodeAt(code.length - 1);
+  if (last !== 125 && last !== 59) return false; // '}' or ';'
+  let braces = 0;
+  let parens = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charCodeAt(i);
+    if (ch === 123) braces++;
+    else if (ch === 125) { if (--braces < 0) return false; }
+    else if (ch === 40) parens++;
+    else if (ch === 41) { if (--parens < 0) return false; }
+  }
+  return braces === 0 && parens === 0;
 }
 
 function hasSideEffectCond(cond) {
@@ -330,7 +354,7 @@ function formatReturnTernary(cond, a, b, isFloat = null, negate = null) {
 }
 
 const SIMPLE_ASSIGN_EXPR_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*);$/;
-const CALLEE_RESTORE_RE = /^(?:(?:[xdqwsv](?:19|2[0-9]|30))\s*=\s*(?:local_sp_[0-9A-Fa-f]+|\*\([^)]+\)\s*\(?\s*\(uintptr_t\)\(?sp\)?(?:\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+))?\)?)|sp\s*=\s*sp\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+))\s*;$/;
+const CALLEE_RESTORE_RE = /^(?:(?:[xdqwsv](?:19|2[0-9]|30))\s*=\s*(?:local_sp_[0-9A-Fa-f]+|\*\([^)]+\)\s*\(?\s*\(uintptr_t\)\(?sp\)?(?:\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+))?\)?)|sp\s*(?:=\s*sp\s*\+|\+=)\s*(?:0[xX][0-9A-Fa-f]+|\d+))\s*;$/;
 const VOID_CAST_STMT_RE = /^\(void\)\s*\([^;{}]+\)\s*;$/;
 
 function isShortPureTernaryVal(expr, allowOneTernary = false) {
@@ -405,6 +429,8 @@ function defaultMakeRec(src, indent, code, lits = [], cmt = '', extra = {}) {
 /* ── 1. records -> statement tree (state machine) ──────────────────────── */
 
 const STATE_MATCHER_CACHE = new Map();
+const STATE_DECL_TYPE_SRC = '(?:unsigned\\s+int|uint32_t|uint32|unsigned\\s+__int32|int32_t|int|unsigned|uint64_t|unsigned\\s+__int64)';
+
 function makeStateMatchers(stateVar) {
   let cached = STATE_MATCHER_CACHE.get(stateVar);
   if (cached) return cached;
@@ -413,24 +439,158 @@ function makeStateMatchers(stateVar) {
     stateVar,
     xferOneRe: new RegExp(`^${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;\\s*break\\s*;$`),
     xferSetRe: new RegExp(`^${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;$`),
-    declRe: new RegExp(`^(?:unsigned\\s+int|uint32_t|uint32|unsigned\\s+__int32|int32_t|int|unsigned|uint64_t|unsigned\\s+__int64)\\s+${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;$`),
-    bareDeclRe: new RegExp(`^(?:unsigned\\s+int|uint32_t|uint32|unsigned\\s+__int32|int32_t|int|unsigned|uint64_t|unsigned\\s+__int64)\\s+${sv}\\s*;$`),
+    xferTernaryOneRe: new RegExp(`^${sv}\\s*=\\s*(.+?)\\s*\\?\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*:\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;\\s*break\\s*;$`),
+    xferTernarySetRe: new RegExp(`^${sv}\\s*=\\s*(.+?)\\s*\\?\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*:\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;$`),
+    declRe: new RegExp(`^${STATE_DECL_TYPE_SRC}\\s+${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;$`),
+    bareDeclRe: new RegExp(`^${STATE_DECL_TYPE_SRC}\\s+${sv}\\s*;$`),
+    multiDeclPrefixRe: new RegExp(`^(${STATE_DECL_TYPE_SRC})\\s+(.+);$`),
+    declInitItemRe: new RegExp(`^${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*$`),
+    declBareItemRe: new RegExp(`^${sv}$`),
     oneLineIfXferRe: new RegExp(`^if\\s*\\((.+)\\)\\s*\\{\\s*${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;\\s*break\\s*;\\s*\\}$`),
     oneLineXferRestRe: new RegExp(`^\\{\\s*${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;\\s*break\\s*;\\s*\\}$`),
+    oneLinePrefixXferRestRe: new RegExp(`^\\{\\s*(.+?)\\s*${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;\\s*break\\s*;\\s*\\}$`),
+    prefixXferOneRe: new RegExp(`^(.+?;\\s*)${sv}\\s*=\\s*(-?(?:0[xX][0-9A-Fa-f]+|\\d+))[uUlL]*\\s*;\\s*break\\s*;$`),
     stateWordRe: new RegExp(`\\b${sv}\\b`),
   };
   if (STATE_MATCHER_CACHE.size < 32) STATE_MATCHER_CACHE.set(stateVar, cached);
   return cached;
 }
 
+function splitTopLevelCommas(s) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch === 40 || ch === 91 || ch === 123) depth++;
+    else if (ch === 41 || ch === 93 || ch === 125) depth--;
+    else if (ch === 44 && depth === 0) {
+      parts.push(s.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start).trim());
+  return parts;
+}
+
+function extractCombinedStateDecl(code, sm) {
+  const m = sm.multiDeclPrefixRe.exec(code);
+  if (!m) return null;
+  const typePrefix = m[1];
+  const items = splitTopLevelCommas(m[2]);
+  if (items.length < 2) return null;
+  let foundIdx = -1;
+  let init = null;
+  let bare = false;
+  for (let i = 0; i < items.length; i++) {
+    const im = sm.declInitItemRe.exec(items[i]);
+    if (im) {
+      if (foundIdx >= 0) return null;
+      foundIdx = i;
+      init = num(im[1]);
+      continue;
+    }
+    if (sm.declBareItemRe.test(items[i])) {
+      if (foundIdx >= 0) return null;
+      foundIdx = i;
+      bare = true;
+      continue;
+    }
+    if (sm.stateWordRe.test(items[i])) return null;
+  }
+  if (foundIdx < 0) return null;
+  const restItems = items.filter((_, idx) => idx !== foundIdx);
+  return { init, bare, rewrittenCode: `${typePrefix} ${restItems.join(', ')};` };
+}
+
+function isControlHeaderWithoutBrace(code) {
+  if (!code || code.endsWith('{') || code.endsWith(';') || code.endsWith(':')) return false;
+  return /^(?:while|switch|if|for)\s*\(/.test(code) || /^(?:\}\s*)?else(?:\s+if\s*\(.*\))?$/.test(code) || code === 'do';
+}
+
+/**
+ * Normalizes Allman-style standalone `{` lines and split `}` + `else` lines on a
+ * shallow copy of `live` so `structureStateMachine` handles both K&R and
+ * Allman-formatted inputs without bailing.
+ */
+function normalizeStateMachineRecords(live) {
+  const norm = [];
+  for (let i = 0; i < live.length; i++) {
+    const r = live[i];
+    const code = r.code;
+    // Merge standalone `{` onto preceding control header at the same indent
+    if (code === '{' && norm.length > 0) {
+      const prev = norm[norm.length - 1];
+      if (prev.indent === r.indent && isControlHeaderWithoutBrace(prev.code)) {
+        norm[norm.length - 1] = { ...prev, code: `${prev.code} {` };
+        continue;
+      }
+    }
+    // Merge `}` followed by `else` / `else if (...)` at the same indent
+    if (/^else\b/.test(code) && norm.length > 0) {
+      const prev = norm[norm.length - 1];
+      if (prev.indent === r.indent && prev.code === '}') {
+        norm[norm.length - 1] = { ...prev, code: `} ${code}`, lits: r.lits ?? prev.lits };
+        continue;
+      }
+    }
+    // Split compact single-line `case N: <stmt>` or `default: <stmt>` into label + indented body
+    const oneCaseM = /^(case\s+-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*:|default\s*:)\s+(.+)$/.exec(code);
+    if (oneCaseM && !/^__hexlit\d+__$/.test(oneCaseM[2].trim())) {
+      norm.push({ ...r, code: oneCaseM[1], _orig: r });
+      norm.push({ ...r, indent: r.indent + 1, code: oneCaseM[2].trim(), _orig: r });
+      continue;
+    }
+    norm.push({ ...r, _orig: r });
+  }
+  return norm;
+}
+
+function parseNodeTerminates(n) {
+  if (!n) return false;
+  if (n.t === 'xfer' || n.t === 'pending_xfer') return true;
+  if (n.t === 'stmt') return isReturnStmt(n.rec.code) || isNoreturnStmt(n.rec.code);
+  if (n.t === 'if' && n.then?.length > 0 && n.else?.length > 0) {
+    return parseNodeTerminates(n.then[n.then.length - 1]) && parseNodeTerminates(n.else[n.else.length - 1]);
+  }
+  return false;
+}
+
+function resolvePendingXfers(list) {
+  if (!list) return false;
+  let found = false;
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i];
+    if (n.t === 'pending_xfer') {
+      n.t = 'xfer';
+      found = true;
+    } else if (n.t === 'if') {
+      if (resolvePendingXfers(n.then)) found = true;
+      if (resolvePendingXfers(n.else)) found = true;
+    }
+  }
+  return found;
+}
+
+function hasPendingXfers(list) {
+  if (!list) return false;
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i];
+    if (n.t === 'pending_xfer') return true;
+    if (n.t === 'if' && (hasPendingXfers(n.then) || hasPendingXfers(n.else))) return true;
+  }
+  return false;
+}
+
 // Node kinds: { t: 'stmt', rec, hasXfer: false } | { t: 'xfer', to, rec, hasXfer: true }
 //             | { t: 'group', recs, hasXfer: false }
 //             | { t: 'if', rec, cond, then, else, recs, hasXfer }
-function parseList(rs, k, level, sm) {
+function parseList(rs, k, level, sm, opts = null) {
   const nodes = [];
   let listHasXfer = false;
   const sv = sm.stateVar;
   const len = rs.length;
+  const allowTailPending = opts?.allowTailPending === true;
   while (k < len && rs[k].indent >= level) {
     const r = rs[k];
     if (r.indent > level) bail();
@@ -438,9 +598,9 @@ function parseList(rs, k, level, sm) {
     const c0 = code.charCodeAt(0);
     if (c0 === 125) break; // '}'
     if (c0 === 105 && code.charCodeAt(1) === 102) { // 'if'
-      if (code.includes(sv) && sm.oneLineIfXferRe.test(code)) {
+      if (code.includes(sv)) {
         const open = code.indexOf('(');
-        const close = matchParen(code, open);
+        const close = open >= 0 ? matchParen(code, open) : -1;
         if (close > open) {
           const cond = code.slice(open + 1, close).trim();
           const rest = code.slice(close + 1).trim();
@@ -451,13 +611,25 @@ function parseList(rs, k, level, sm) {
             k++;
             continue;
           }
+          const pm = sm.oneLinePrefixXferRestRe.exec(rest);
+          if (pm && !sm.stateWordRe.test(pm[1]) && !/[{}]/.test(pm[1]) && !BREAK_OR_CONT_RE.test(pm[1]) && !/\bgoto\b/.test(pm[1])) {
+            const prefixStmts = pm[1].split(';').map((s) => s.trim()).filter(Boolean);
+            if (prefixStmts.length > 0 && prefixStmts.every((s) => !DISALLOWED_STMT_RE.test(s))) {
+              const thenNodes = prefixStmts.map((s) => ({ t: 'stmt', rec: { ...r, code: `${s};` }, hasXfer: false }));
+              thenNodes.push({ t: 'xfer', to: num(pm[2]), rec: r, hasXfer: true });
+              nodes.push({ t: 'if', rec: r, cond, then: thenNodes, else: null, recs: null, hasXfer: true });
+              listHasXfer = true;
+              k++;
+              continue;
+            }
+          }
         }
       }
       const cond = ifHead(code);
       if (cond != null) {
         const start = k;
         const node = { t: 'if', rec: r, cond, then: null, else: null, recs: null, hasXfer: false };
-        const thenPart = parseList(rs, k + 1, level + 1, sm);
+        const thenPart = parseList(rs, k + 1, level + 1, sm, { allowTailPending: true });
         node.then = thenPart.nodes;
         let ifHasXfer = thenPart.hasXfer;
         k = thenPart.k;
@@ -468,7 +640,7 @@ function parseList(rs, k, level, sm) {
           if (!c || c.indent !== level) bail();
           if (c.code === '}') { k++; break; }
           if (/^\}\s*else\s*\{$/.test(c.code)) {
-            const elsePart = parseList(rs, k + 1, level + 1, sm);
+            const elsePart = parseList(rs, k + 1, level + 1, sm, { allowTailPending: true });
             tail.else = elsePart.nodes;
             if (elsePart.hasXfer) ifHasXfer = true;
             k = elsePart.k;
@@ -479,13 +651,22 @@ function parseList(rs, k, level, sm) {
           const elif = /^\}\s*else\s+if\b/.test(c.code) ? ifHead(c.code) : null;
           if (elif == null) bail();
           const inner = { t: 'if', rec: c, cond: elif, then: null, else: null, recs: null, hasXfer: false };
-          const part = parseList(rs, k + 1, level + 1, sm);
+          const part = parseList(rs, k + 1, level + 1, sm, { allowTailPending: true });
           inner.then = part.nodes;
           if (part.hasXfer) ifHasXfer = true;
           k = part.k;
           tail.else = [inner];
           tail = inner;
           chain.push(inner);
+        }
+        // If any branch ended with `state = N;` (without break), require a shared `break;` immediately after
+        if (hasPendingXfers([node])) {
+          if (rs[k]?.indent === level && BREAK_RE.test(rs[k].code)) {
+            resolvePendingXfers([node]);
+            k++;
+          } else if (!allowTailPending) {
+            bail();
+          }
         }
         // Propagate hasXfer bottom-up along else-if chain
         for (let ci = chain.length - 1; ci >= 0; ci--) {
@@ -499,6 +680,57 @@ function parseList(rs, k, level, sm) {
         else node.recs = rs.slice(start, k);
         nodes.push(node);
         continue;
+      }
+      // Braceless `if (cond) stmt;` (1-line or 2-line) or 1-line braced `if (cond) { ... }` without xfer
+      const open = code.indexOf('(');
+      const close = open >= 0 ? matchParen(code, open) : -1;
+      if (close > open) {
+        const bCond = code.slice(open + 1, close).trim();
+        const bRest = code.slice(close + 1).trim();
+        if (bRest !== '') {
+          // One-line braceless or braced `if` without stateVar
+          if (!sm.stateWordRe.test(bRest) && !BREAK_OR_CONT_RE.test(bRest) && !/\bgoto\b/.test(bRest)) {
+            const nxt = rs[k + 1];
+            if (!nxt || nxt.indent !== level || !/^else\b/.test(nxt.code)) {
+              nodes.push({ t: 'group', recs: [r], hasXfer: false });
+              k++;
+              continue;
+            }
+          }
+        } else if (rs[k + 1] && rs[k + 1].indent === level + 1) {
+          // Multi-line braceless `if (cond)` + indented body (optionally followed by `else`)
+          const start = k;
+          const thenPart = parseList(rs, k + 1, level + 1, sm, { allowTailPending: true });
+          if (thenPart.nodes.length > 0) {
+            let k2 = thenPart.k;
+            const node = { t: 'if', rec: r, cond: bCond, then: thenPart.nodes, else: null, recs: null, hasXfer: thenPart.hasXfer };
+            if (rs[k2]?.indent === level && /^else\s*\{$/.test(rs[k2].code)) {
+              const elsePart = parseList(rs, k2 + 1, level + 1, sm, { allowTailPending: true });
+              if (rs[elsePart.k]?.indent !== level || rs[elsePart.k].code !== '}') bail();
+              node.else = elsePart.nodes;
+              if (elsePart.hasXfer) node.hasXfer = true;
+              k2 = elsePart.k + 1;
+            } else if (rs[k2]?.indent === level && rs[k2].code === 'else' && rs[k2 + 1]?.indent === level + 1) {
+              const elsePart = parseList(rs, k2 + 1, level + 1, sm, { allowTailPending: true });
+              node.else = elsePart.nodes;
+              if (elsePart.hasXfer) node.hasXfer = true;
+              k2 = elsePart.k;
+            }
+            if (hasPendingXfers([node])) {
+              if (rs[k2]?.indent === level && BREAK_RE.test(rs[k2].code)) {
+                resolvePendingXfers([node]);
+                k2++;
+              } else if (!allowTailPending) {
+                bail();
+              }
+            }
+            k = k2;
+            if (node.hasXfer) listHasXfer = true;
+            else node.recs = rs.slice(start, k);
+            nodes.push(node);
+            continue;
+          }
+        }
       }
     }
     if (code.charCodeAt(code.length - 1) === 123) { // '{'
@@ -516,21 +748,83 @@ function parseList(rs, k, level, sm) {
       nodes.push({ t: 'group', recs: rs.slice(start, k), hasXfer: false });
       continue;
     }
+    if (/^(?:(?:for|while)\s*\(|do\s*\{|\{)/.test(code) && isBalancedSingleLineBlock(code)
+        && !sm.stateWordRe.test(code) && !/\bgoto\b/.test(code) && !BREAK_OR_CONT_RE.test(code)) {
+      nodes.push({ t: 'group', recs: [r], hasXfer: false });
+      k++;
+      continue;
+    }
     if (DISALLOWED_STMT_RE.test(code)) bail();
     if (code.includes(sv)) {
       const one = sm.xferOneRe.exec(code);
       if (one) { nodes.push({ t: 'xfer', to: num(one[1]), rec: r, hasXfer: true }); listHasXfer = true; k++; continue; }
+      const prefOne = sm.prefixXferOneRe.exec(code);
+      if (prefOne && !sm.stateWordRe.test(prefOne[1]) && !/[{}]/.test(prefOne[1]) && !BREAK_OR_CONT_RE.test(prefOne[1]) && !/\bgoto\b/.test(prefOne[1])) {
+        const prefixStmts = prefOne[1].split(';').map((x) => x.trim()).filter(Boolean);
+        if (prefixStmts.length > 0 && prefixStmts.every((x) => !DISALLOWED_STMT_RE.test(x))) {
+          for (let pi = 0; pi < prefixStmts.length; pi++) {
+            nodes.push({ t: 'stmt', rec: { ...r, code: `${prefixStmts[pi]};` }, hasXfer: false });
+          }
+          nodes.push({ t: 'xfer', to: num(prefOne[2]), rec: r, hasXfer: true });
+          listHasXfer = true;
+          k++;
+          continue;
+        }
+      }
+      const ternOne = sm.xferTernaryOneRe.exec(code);
+      if (ternOne && !sm.stateWordRe.test(ternOne[1])) {
+        nodes.push({
+          t: 'if', rec: r, cond: stripOuterParens(ternOne[1]),
+          then: [{ t: 'xfer', to: num(ternOne[2]), rec: r, hasXfer: true }],
+          else: [{ t: 'xfer', to: num(ternOne[3]), rec: r, hasXfer: true }],
+          recs: null, hasXfer: true,
+        });
+        listHasXfer = true;
+        k++;
+        continue;
+      }
       const set = sm.xferSetRe.exec(code);
       if (set) {
-        if (rs[k + 1]?.indent !== level || !BREAK_RE.test(rs[k + 1].code)) bail();
-        nodes.push({ t: 'xfer', to: num(set[1]), rec: r, hasXfer: true });
-        listHasXfer = true;
-        k += 2;
-        continue;
+        if (rs[k + 1]?.indent === level && BREAK_RE.test(rs[k + 1].code)) {
+          nodes.push({ t: 'xfer', to: num(set[1]), rec: r, hasXfer: true });
+          listHasXfer = true;
+          k += 2;
+          continue;
+        }
+        if (allowTailPending && (!rs[k + 1] || rs[k + 1].indent < level || (rs[k + 1].indent === level && rs[k + 1].code.charCodeAt(0) === 125))) {
+          nodes.push({ t: 'pending_xfer', to: num(set[1]), rec: r, hasXfer: true });
+          listHasXfer = true;
+          k++;
+          continue;
+        }
+        bail();
+      }
+      const ternSet = sm.xferTernarySetRe.exec(code);
+      if (ternSet && !sm.stateWordRe.test(ternSet[1])) {
+        if (rs[k + 1]?.indent === level && BREAK_RE.test(rs[k + 1].code)) {
+          nodes.push({
+            t: 'if', rec: r, cond: stripOuterParens(ternSet[1]),
+            then: [{ t: 'xfer', to: num(ternSet[2]), rec: r, hasXfer: true }],
+            else: [{ t: 'xfer', to: num(ternSet[3]), rec: r, hasXfer: true }],
+            recs: null, hasXfer: true,
+          });
+          listHasXfer = true;
+          k += 2;
+          continue;
+        }
+        bail();
       }
       if (sm.stateWordRe.test(code)) bail();
     }
-    if (BREAK_RE.test(code) || BREAK_OR_CONT_RE.test(code)) bail();
+    if (BREAK_RE.test(code)) {
+      // Unreachable trailing `break;` right after a terminating statement/branch
+      if (nodes.length > 0 && parseNodeTerminates(nodes[nodes.length - 1])) {
+        k++;
+        continue;
+      }
+      bail();
+    }
+    if (BREAK_OR_CONT_RE.test(code)) bail();
     nodes.push({ t: 'stmt', rec: r, hasXfer: false });
     k++;
   }
@@ -566,7 +860,7 @@ function lowerAll(cases, exitNodes, exitState) {
       if (n.t === 'xfer') { cur.term = { t: 'goto', to: target(n.to).id }; cur = null; continue; }
       if (n.t === 'stmt') {
         cur.items.push(n);
-        if (isReturnStmt(n.rec.code)) { cur.term = { t: 'ret' }; cur = null; }
+        if (isReturnStmt(n.rec.code) || isNoreturnStmt(n.rec.code)) { cur.term = { t: 'ret' }; cur = null; }
         continue;
       }
       if (n.t === 'group' || !n.hasXfer) {
@@ -575,14 +869,17 @@ function lowerAll(cases, exitNodes, exitState) {
       }
       const thenB = newBlock();
       const elseB = n.else ? newBlock() : null;
+      const endT = lower(n.then, thenB);
+      const endE = elseB ? lower(n.else, elseB) : null;
+      if (elseB && !endT && !endE) {
+        cur.term = { t: 'if', rec: n.rec, cond: n.cond, a: thenB.id, b: elseB.id };
+        cur = null;
+        continue;
+      }
       const join = newBlock();
       cur.term = { t: 'if', rec: n.rec, cond: n.cond, a: thenB.id, b: (elseB ?? join).id };
-      const endT = lower(n.then, thenB);
       if (endT) endT.term = { t: 'goto', to: join.id };
-      if (elseB) {
-        const endE = lower(n.else, elseB);
-        if (endE) endE.term = { t: 'goto', to: join.id };
-      }
+      if (endE) endE.term = { t: 'goto', to: join.id };
       cur = join;
     }
     return cur;
@@ -902,7 +1199,13 @@ function structure(blocks, entry, g, isVoid) {
 /** Plain labels and jumps, for a graph with no structured form (irreducible). */
 function gotoForm(blocks, entry, g, isVoid) {
   const out = [];
-  const rpo = g.rpo;
+  let rpo = g.rpo;
+  const endIdx = rpo.findIndex((id) => blocks[id].term?.t === 'end');
+  if (endIdx >= 0 && endIdx !== rpo.length - 1) {
+    rpo = rpo.slice();
+    const [endId] = rpo.splice(endIdx, 1);
+    rpo.push(endId);
+  }
   for (let i = 0; i < rpo.length; i++) {
     const id = rpo[i];
     const next = i + 1 < rpo.length ? rpo[i + 1] : undefined;
@@ -924,7 +1227,7 @@ function gotoForm(blocks, entry, g, isVoid) {
 
 /* ── 5. tidy the structured tree (O(N) passes) ─────────────────────────── */
 
-const isJump = (n) => n && (n.t === 'goto' || n.t === 'break' || n.t === 'continue' || n.t === 'return' || (n.t === 'stmt' && isReturnStmt(n.rec.code)));
+const isJump = (n) => n && (n.t === 'goto' || n.t === 'break' || n.t === 'continue' || n.t === 'return' || (n.t === 'stmt' && (isReturnStmt(n.rec.code) || isNoreturnStmt(n.rec.code))));
 const endsWithJump = (list) => list.length > 0 && isJump(list[list.length - 1]);
 
 function hasLoopLevel(list, kind, endIdx = list.length, startIdx = 0) {
@@ -1251,7 +1554,7 @@ function collectReturnLabels(list, map) {
         const nxt = list[k];
         if (nxt.t === 'return') {
           map.set(n.id, [...prefix, nxt]);
-        } else if (nxt.t === 'stmt' && isReturnStmt(nxt.rec.code) && nxt.rec.code.length <= 72 && (!nxt.rec.lits || nxt.rec.lits.length === 0)) {
+        } else if (nxt.t === 'stmt' && isReturnStmt(nxt.rec.code) && nxt.rec.code.length <= 120 && (!nxt.rec.lits || nxt.rec.lits.length === 0)) {
           map.set(n.id, [...prefix, nxt]);
         }
       }
@@ -1640,22 +1943,43 @@ function dropLabels(list, used) {
     }
   }
   const srcList = kept ?? list;
-  // O(N) removal of `goto L;` right before `L:`
-  let hasFallthrough = false;
-  for (let i = 0; i + 1 < srcList.length; i++) {
-    if (srcList[i].t === 'goto' && srcList[i + 1].t === 'label' && srcList[i + 1].id === srcList[i].id) {
-      hasFallthrough = true;
-      break;
+  // O(N) removal of `goto L;` right before stacked `L:` and trailing `goto L;` in `if/else` before `L:`
+  const nextLabelSetAt = (arr, startIdx) => {
+    let set = null;
+    for (let j = startIdx; j < arr.length && arr[j].t === 'label'; j++) {
+      if (!set) set = new Set();
+      set.add(arr[j].id);
     }
-  }
-  if (!hasFallthrough) return { list: srcList, changed };
+    return set;
+  };
+  const stripTailGotoTo = (arm, labelSet) => {
+    if (!arm || arm.length === 0) return null;
+    const last = arm[arm.length - 1];
+    if (last.t === 'goto' && labelSet.has(last.id)) {
+      return arm.slice(0, -1);
+    }
+    return null;
+  };
   const out = [];
   for (let i = 0; i < srcList.length; i++) {
-    if (i + 1 < srcList.length && srcList[i].t === 'goto' && srcList[i + 1].t === 'label' && srcList[i + 1].id === srcList[i].id) {
-      changed = true;
-      continue;
+    const cur = srcList[i];
+    if (i + 1 < srcList.length && srcList[i + 1].t === 'label') {
+      const nextLabels = nextLabelSetAt(srcList, i + 1);
+      if (cur.t === 'goto' && nextLabels.has(cur.id)) {
+        changed = true;
+        continue;
+      }
+      if (cur.t === 'sif') {
+        const nt = stripTailGotoTo(cur.then, nextLabels);
+        const ne = stripTailGotoTo(cur.else, nextLabels);
+        if (nt || ne) {
+          out.push({ ...cur, then: nt ?? cur.then, else: ne ?? cur.else });
+          changed = true;
+          continue;
+        }
+      }
     }
-    out.push(srcList[i]);
+    out.push(cur);
   }
   return { list: out, changed };
 }
@@ -1796,32 +2120,36 @@ function toRecords(tree, base, { makeRec, negate, labelName, anchor, isFloat = n
 export function structureStateMachine(body, bodyIndent, helpers = {}) {
   try {
     if (!Array.isArray(body) || body.length === 0) return null;
-    const live = [];
+    const rawLive = [];
     for (let i = 0; i < body.length; i++) {
       const r = body[i];
-      if (r && !r.blank && !r.removed) live.push(r);
+      if (r && !r.blank && !r.removed) rawLive.push(r);
     }
+    const live = normalizeStateMachineRecords(rawLive);
     let whileAt = -1;
+    let whileBraced = true;
     let stateVar = null;
     let exitState = null;
     for (let i = 0; i < live.length; i++) {
       if (live[i].indent !== bodyIndent) continue;
       const code = live[i].code;
       if (code.charCodeAt(0) !== 119) continue; // 'w'
-      const wm = WHILE_STATE_RE.exec(code);
+      const wm = WHILE_STATE_RE.exec(code) || WHILE_STATE_NOBRACE_RE.exec(code);
       if (wm && live[i + 1]?.indent === bodyIndent + 1) {
         const sw = SWITCH_STATE_RE.exec(live[i + 1].code);
         if (sw && sw[1] === wm[1]) {
           whileAt = i;
+          whileBraced = code.endsWith('{');
           stateVar = wm[1];
           exitState = num(wm[2]);
           break;
         }
       }
-      if (WHILE_ONE_RE.test(code) && live[i + 1]?.indent === bodyIndent + 1) {
+      if ((WHILE_ONE_RE.test(code) || WHILE_ONE_NOBRACE_RE.test(code)) && live[i + 1]?.indent === bodyIndent + 1) {
         const sw = SWITCH_STATE_RE.exec(live[i + 1].code);
         if (sw) {
           whileAt = i;
+          whileBraced = code.endsWith('{');
           stateVar = sw[1];
           exitState = null;
           break;
@@ -1842,8 +2170,9 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
     }
     if (switchCount !== 1) return null;
 
-    // find declaration + initial value (combined or split `decl;` + `state = init;`)
+    // find declaration + initial value (standalone, combined comma-decl, or split `decl;` + `state = init;`)
     const removedSetup = new Set();
+    const rewrittenSetup = new Map();
     let init = null;
     let declAt = -1;
     for (let idx = 0; idx < whileAt; idx++) {
@@ -1855,33 +2184,50 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
     }
     if (declAt >= 0) {
       init = num(sm.declRe.exec(live[declAt].code)[1]);
-      removedSetup.add(live[declAt]);
+      removedSetup.add(live[declAt]._orig);
     } else {
-      let bareAt = -1;
+      let combinedIdx = -1;
+      let combinedInfo = null;
       for (let idx = 0; idx < whileAt; idx++) {
         const r = live[idx];
-        if (r.indent === bodyIndent && r.code.includes(stateVar) && sm.bareDeclRe.test(r.code)) {
-          bareAt = idx;
-          break;
+        if (r.indent === bodyIndent && r.code.includes(stateVar) && r.code.includes(',')) {
+          const info = extractCombinedStateDecl(r.code, sm);
+          if (info) { combinedIdx = idx; combinedInfo = info; break; }
         }
       }
-      if (bareAt < 0) return null;
-      let initAt = -1;
-      for (let idx = bareAt + 1; idx < whileAt; idx++) {
-        const r = live[idx];
-        if (r.indent === bodyIndent && r.code.includes(stateVar) && sm.xferSetRe.test(r.code)) {
-          initAt = idx;
-          break;
+      if (combinedIdx >= 0 && !combinedInfo.bare) {
+        init = combinedInfo.init;
+        rewrittenSetup.set(live[combinedIdx]._orig, combinedInfo.rewrittenCode);
+      } else {
+        let bareAt = combinedIdx;
+        if (bareAt < 0) {
+          for (let idx = 0; idx < whileAt; idx++) {
+            const r = live[idx];
+            if (r.indent === bodyIndent && r.code.includes(stateVar) && sm.bareDeclRe.test(r.code)) {
+              bareAt = idx;
+              break;
+            }
+          }
         }
+        if (bareAt < 0) return null;
+        let initAt = -1;
+        for (let idx = bareAt + 1; idx < whileAt; idx++) {
+          const r = live[idx];
+          if (r.indent === bodyIndent && r.code.includes(stateVar) && sm.xferSetRe.test(r.code)) {
+            initAt = idx;
+            break;
+          }
+        }
+        if (initAt < 0) return null;
+        init = num(sm.xferSetRe.exec(live[initAt].code)[1]);
+        if (combinedInfo) rewrittenSetup.set(live[bareAt]._orig, combinedInfo.rewrittenCode);
+        else removedSetup.add(live[bareAt]._orig);
+        removedSetup.add(live[initAt]._orig);
       }
-      if (initAt < 0) return null;
-      init = num(sm.xferSetRe.exec(live[initAt].code)[1]);
-      removedSetup.add(live[bareAt]);
-      removedSetup.add(live[initAt]);
     }
     for (let idx = 0; idx < whileAt; idx++) {
       const r = live[idx];
-      if (!removedSetup.has(r) && r.code.includes(stateVar) && sm.stateWordRe.test(r.code)) return null;
+      if (!removedSetup.has(r._orig) && !rewrittenSetup.has(r._orig) && r.code.includes(stateVar) && sm.stateWordRe.test(r.code)) return null;
     }
 
     let k = whileAt + 2; // past `while (...) {` and `switch (state) {`
@@ -1893,6 +2239,11 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
       const head = live[k];
       const isDefault = head.code.charCodeAt(0) === 100 && DEFAULT_RE.test(head.code); // 'd'
       if (isDefault) {
+        if (live[k + 1]?.indent === caseLevel && live[k + 1].code === '}') {
+          sawDefault = true;
+          k++;
+          continue;
+        }
         if (live[k + 1]?.indent === caseLevel + 1 && BREAK_RE.test(live[k + 1].code)
             && (live[k + 2]?.indent === caseLevel)) {
           sawDefault = true;
@@ -1902,11 +2253,14 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
         const part = parseList(live, k + 1, caseLevel + 1, sm);
         k = part.k;
         const only = part.nodes;
-        if (only.length === 1 && only[0].t === 'xfer' && exitState != null && only[0].to === exitState) {
+        const lastDef = only.length > 0 ? only[only.length - 1] : null;
+        if (only.length >= 1 && lastDef.t === 'xfer' && exitState != null && lastDef.to === exitState
+            && only.slice(0, -1).every((n) => !n.hasXfer)) {
           sawDefault = true;
           continue;
         }
-        if (only.length === 1 && only[0].t === 'stmt' && isReturnStmt(only[0].rec.code)) {
+        if (only.length >= 1 && lastDef.t === 'stmt' && isReturnStmt(lastDef.rec.code)
+            && only.every((n) => !n.hasXfer)) {
           sawDefault = true;
           continue;
         }
@@ -1931,8 +2285,10 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
     if (!sawDefault && !cases.length) return null;
     if (live[k]?.indent !== caseLevel || live[k].code !== '}') return null;
     k++;
-    if (live[k]?.indent !== bodyIndent || live[k].code !== '}') return null;
-    k++;
+    if (whileBraced) {
+      if (live[k]?.indent !== bodyIndent || live[k].code !== '}') return null;
+      k++;
+    }
     const rest = live.slice(k);
     for (let i = 0; i < rest.length; i++) {
       if (rest[i].code.includes(stateVar) && sm.stateWordRe.test(rest[i].code)) return null;
@@ -2013,11 +2369,16 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
     const anchor = live[whileAt];
     const out = toRecords(tree, bodyIndent, { makeRec, negate: safeNegate, labelName, anchor, isFloat });
 
+    const whileOrig = live[whileAt]._orig;
     const lead = [];
     for (let i = 0; i < body.length; i++) {
       const r = body[i];
-      if (r === live[whileAt]) break;
+      if (r === whileOrig) break;
       if (r.removed || removedSetup.has(r)) continue;
+      if (rewrittenSetup.has(r)) {
+        lead.push({ ...r, code: rewrittenSetup.get(r) });
+        continue;
+      }
       lead.push(r);
     }
     appendAll(lead, out);
@@ -2050,7 +2411,7 @@ function isSimpleDeclCode(code) {
 }
 
 function isJumpCode(code) {
-  return isReturnStmt(code) || BREAK_RE.test(code) || CONTINUE_RE.test(code) || GOTO_RE.test(code);
+  return isReturnStmt(code) || isNoreturnStmt(code) || BREAK_RE.test(code) || CONTINUE_RE.test(code) || GOTO_RE.test(code);
 }
 
 function findBlockClose(rs, openIdx) {
@@ -4521,9 +4882,9 @@ function passFlattenEarlyReturnElse(rs) {
   return null;
 }
 
-/** Pass 5a: inline `goto L;` when `L:` is immediately followed by a simple single-statement `return`. */
-function passInlineReturnGoto(rs) {
-  // Collect all labels immediately followed by a simple `return`
+/** Pass 5a: inline `goto L;` when `L:` is immediately followed by a short (1-3 line) `return` or void tail-exit block. */
+function passInlineReturnGoto(rs, ctx = null) {
+  // Collect all labels immediately followed by a simple `return` (or 1-line void/noreturn tail)
   const retTargets = new Map();
   const innerDecls = new Set();
   const minIndent = rs.reduce((m, r) => (!r.blank && !isLabelCode(r.code) ? Math.min(m, r.indent) : m), Infinity);
@@ -4538,18 +4899,29 @@ function passInlineReturnGoto(rs) {
     let nxt = i + 1;
     const epilogue = [];
     let nonRestore = 0;
+    let lastNonBlankInd = -1;
     while (nxt < rs.length && epilogue.length < 8) {
-      if (rs[nxt].blank) { nxt++; continue; }
+      if (rs[nxt].blank || isLabelCode(rs[nxt].code)) { nxt++; continue; }
       const nr = rs[nxt];
+      if (lastNonBlankInd < 0) lastNonBlankInd = nr.indent;
+      else if (nr.indent !== lastNonBlankInd) break;
       if (nr.lits && nr.lits.length > 0) break;
       if (/^return(?:\s+[^;]+)?;$/.test(nr.code)) break;
+      if (isNoreturnStmt(nr.code)) {
+        epilogue.push(nr.code);
+        nxt++;
+        break;
+      }
       if (CALLEE_RESTORE_RE.test(nr.code) || (VOID_CAST_STMT_RE.test(nr.code) && !hasSideEffectCond(nr.code))) {
         epilogue.push(nr.code);
         nxt++;
         continue;
       }
       const am = SIMPLE_ASSIGN_EXPR_RE.exec(nr.code);
-      if (am && nonRestore === 0 && !hasSideEffectCond(am[2]) && !/[*[\]]|->/.test(am[2].replace(CAST_STRIP_RE, ''))) {
+      const isSimpleStore = !am && /^\*\([^)]+\)\s*\(?[^;{}]+\)?\s*=\s*[^=][^;{}]*;$/.test(nr.code) && !hasSideEffectCond(nr.code);
+      if ((am || isSimpleStore) && nonRestore < 5 && nr.code.length <= 180
+          && !(am && hasSideEffectCond(am[2]))
+          && !/[{}]/.test(nr.code) && !isSimpleDeclCode(nr.code) && !BREAK_OR_CONT_RE.test(nr.code) && !/\bgoto\b/.test(nr.code)) {
         epilogue.push(nr.code);
         nonRestore++;
         nxt++;
@@ -4557,11 +4929,27 @@ function passInlineReturnGoto(rs) {
       }
       break;
     }
-    while (nxt < rs.length && rs[nxt].blank) nxt++;
+    if (epilogue.length > 0 && isNoreturnStmt(epilogue[epilogue.length - 1])) {
+      retTargets.set(lb, epilogue);
+      continue;
+    }
+    while (nxt < rs.length && (rs[nxt].blank || isLabelCode(rs[nxt].code))) nxt++;
     if (nxt < rs.length) {
       const nr = rs[nxt];
-      if ((!nr.lits || nr.lits.length === 0) && nr.code.length <= 72 && /^return(?:\s+[^;]+)?;$/.test(nr.code)) {
+      if ((!nr.lits || nr.lits.length === 0) && nr.code.length <= 240 && /^return(?:\s+[^;]+)?;$/.test(nr.code)) {
         retTargets.set(lb, [...epilogue, nr.code]);
+        continue;
+      }
+      // 1-line void-function tail statement right at the end of the function (implicit return)
+      if (ctx?.isVoid && epilogue.length === 0 && nr.indent === minIndent && nr.code.length <= 120
+          && (!nr.lits || nr.lits.length === 0) && nr.code.endsWith(';')
+          && !/[{}]/.test(nr.code) && !isSimpleDeclCode(nr.code) && !BREAK_OR_CONT_RE.test(nr.code)
+          && !/^(?:if|else|while|for|do|switch|goto|case|default)\b/.test(nr.code)) {
+        let tail = nxt + 1;
+        while (tail < rs.length && rs[tail].blank) tail++;
+        if (tail >= rs.length) {
+          retTargets.set(lb, [nr.code, 'return;']);
+        }
       }
     }
   }
@@ -4604,6 +4992,14 @@ function passInlineReturnGoto(rs) {
             continue;
           }
         }
+        if (reps && reps.length >= 2) {
+          out.push({ ...r, code: cgm[1].trim() });
+          for (let k = 0; k < reps.length; k++) {
+            out.push({ ...r, indent: r.indent + 1, code: reps[k], cmt: '' });
+          }
+          changed = true;
+          continue;
+        }
       }
       const gm = GOTO_RE.exec(r.code);
       if (gm) {
@@ -4637,17 +5033,59 @@ function passInlineReturnGoto(rs) {
 
 /** Pass 5: `if (c) goto L; <middle>; L:` -> `if (!c) { <middle> } L:` and redundant `goto L; L:`. */
 function passStructureIfGoto(rs, ctx) {
-  // 5a. Drop ALL redundant `goto L;` immediately before `L:` in one O(N) pass
+  // 5a. Drop ALL redundant `goto L;` immediately before `L:` (including stacked labels and across closing `}` of non-else blocks)
   const dropGoto = new Set();
+  const hasLabelAt = (startIdx, target) => {
+    for (let k = startIdx; k < rs.length; k++) {
+      if (rs[k].blank) continue;
+      const lb = isLabelCode(rs[k].code);
+      if (!lb) return false;
+      if (lb === target) return true;
+    }
+    return false;
+  };
+  /** True if reaching the closing `}` at `closeIdx` of an enclosing `if`/`else` falls directly through to `target`. */
+  const blockExitReachesLabel = (closeIdx, target, depth = 0) => {
+    if (depth > 8 || closeIdx < 0 || closeIdx >= rs.length) return false;
+    const cRec = rs[closeIdx];
+    if (cRec.blank || cRec.code.charCodeAt(0) !== 125) return false; // '}'
+    const d = cRec.indent;
+    let open = closeIdx - 1;
+    while (open >= 0 && (rs[open].blank || rs[open].indent > d || isLabelCode(rs[open].code))) open--;
+    if (open < 0 || rs[open].indent !== d) return false;
+    if (!/^(?:if\s*\(|\}?\s*else\b)/.test(rs[open].code)) return false;
+    // Skip any attached `else if` / `else` chain at indent `d`
+    let curClose = closeIdx;
+    while (curClose < rs.length && /^\}\s*else\b/.test(rs[curClose].code)) {
+      if (!rs[curClose].code.endsWith('{')) return false;
+      curClose = findBlockClose(rs, curClose);
+      if (curClose < 0) return false;
+    }
+    if (rs[curClose].code !== '}') return false;
+    let next = curClose + 1;
+    while (next < rs.length && rs[next].blank) next++;
+    if (next >= rs.length) return false;
+    if (hasLabelAt(next, target)) return true;
+    if (rs[next].indent === d - 1 && rs[next].code.charCodeAt(0) === 125) {
+      return blockExitReachesLabel(next, target, depth + 1);
+    }
+    return false;
+  };
   for (let i = 0; i + 1 < rs.length; i++) {
     const r = rs[i];
     if (r.blank || r.code.charCodeAt(0) !== 103) continue; // 'g'
     const gm = GOTO_RE.exec(r.code);
     if (!gm || isPrecededByBracelessParent(rs, i)) continue;
+    if (hasLabelAt(i + 1, gm[1])) {
+      dropGoto.add(i);
+      continue;
+    }
     let next = i + 1;
     while (next < rs.length && rs[next].blank) next++;
-    if (next < rs.length && isLabelCode(rs[next].code) === gm[1]) {
-      dropGoto.add(i);
+    if (next < rs.length && rs[next].indent === r.indent - 1 && rs[next].code.charCodeAt(0) === 125) {
+      if (blockExitReachesLabel(next, gm[1])) {
+        dropGoto.add(i);
+      }
     }
   }
   if (dropGoto.size > 0) {
@@ -4678,8 +5116,16 @@ function passStructureIfGoto(rs, ctx) {
     for (let j = cursor; j < rs.length; j++) {
       if (rs[j].blank) continue;
       const lb = isLabelCode(rs[j].code);
-      if (lb === targetLabel) { labelIdx = j; break; }
-      if (lb != null) { safeMiddle = false; break; }
+      if (lb != null) {
+        if (lb === targetLabel || hasLabelAt(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
+      if (rs[j].indent === ind - 1 && rs[j].code.charCodeAt(0) === 125) {
+        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
       if (rs[j].indent === ind) {
         if (rs[j].code.charCodeAt(0) === 125 || CASE_RE.test(rs[j].code) || DEFAULT_RE.test(rs[j].code)) {
@@ -4742,8 +5188,16 @@ function passStructureIfGoto(rs, ctx) {
     for (let j = close + 1; j < rs.length; j++) {
       if (rs[j].blank) continue;
       const lb = isLabelCode(rs[j].code);
-      if (lb === targetLabel) { labelIdx = j; break; }
-      if (lb != null) { safeMiddle = false; break; }
+      if (lb != null) {
+        if (lb === targetLabel || hasLabelAt(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
+      if (rs[j].indent === ind - 1 && rs[j].code.charCodeAt(0) === 125) {
+        if (blockExitReachesLabel(j, targetLabel)) { labelIdx = j; break; }
+        safeMiddle = false;
+        break;
+      }
       if (rs[j].indent < ind) { safeMiddle = false; break; }
       if (rs[j].indent === ind) {
         if (rs[j].code.charCodeAt(0) === 125 || CASE_RE.test(rs[j].code) || DEFAULT_RE.test(rs[j].code) || isSimpleDeclCode(rs[j].code)) {
@@ -4835,6 +5289,113 @@ function passStructureIfGoto(rs, ctx) {
     for (let j = sameGotoIdx; j < rs.length; j++) out.push(rs[j]);
     return out;
   }
+
+  // 5e. Short-middle nested tail-if fold:
+  //     `if (c1) { <pre>; if (c2) { <A>; goto L; } } <short_mid (1-2 simple stmts)>; L:`
+  //     -> `if (c1) { <pre>; if (c2) { <A>; } else { <short_mid>; } } else { <short_mid>; } L:`
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || r.code.charCodeAt(0) !== 105 || !/^if\s*\(/.test(r.code)) continue;
+    if (isPrecededByBracelessParent(rs, i)) continue;
+    if (ifHead(r.code) == null) continue;
+    const ind = r.indent;
+    const close = findBlockClose(rs, i);
+    if (close < 0 || rs[close].code !== '}') continue;
+
+    // Find the last statement inside `if (c1)`; it must be a nested `if (c2)` ending in `goto L;`
+    let innerEnd = close - 1;
+    while (innerEnd > i && rs[innerEnd].blank) innerEnd--;
+    if (innerEnd <= i) continue;
+
+    let innerStart = -1;
+    let targetLabel = null;
+    let innerBodyStart = -1;
+    let innerBodyEnd = -1;
+    let innerCond = null;
+    let innerRec = null;
+
+    if (rs[innerEnd].indent === ind + 1 && rs[innerEnd].code === '}') {
+      // Braced inner `if (c2) { <A>; goto L; }`
+      let open = innerEnd - 1;
+      while (open > i && (rs[open].blank || rs[open].indent > ind + 1 || isLabelCode(rs[open].code))) open--;
+      if (open > i && rs[open].indent === ind + 1 && /^if\s*\(/.test(rs[open].code) && !isPrecededByBracelessParent(rs, open)) {
+        const ic = ifHead(rs[open].code);
+        if (ic != null) {
+          let lastIn = innerEnd - 1;
+          while (lastIn > open && rs[lastIn].blank) lastIn--;
+          const gm = lastIn > open && rs[lastIn].indent === ind + 2 ? GOTO_RE.exec(rs[lastIn].code) : null;
+          let prevIn = lastIn - 1;
+          while (prevIn > open && rs[prevIn].blank) prevIn--;
+          if (gm && !(prevIn > open && (isLabelCode(rs[prevIn].code) || BRACELESS_CTRL_RE.test(rs[prevIn].code)))) {
+            innerStart = open;
+            targetLabel = gm[1];
+            innerBodyStart = open + 1;
+            innerBodyEnd = lastIn; // exclusive of goto L;
+            innerCond = ic;
+            innerRec = rs[open];
+          }
+        }
+      }
+    } else if (rs[innerEnd].indent === ind + 2 && GOTO_RE.test(rs[innerEnd].code)) {
+      // Braceless 2-line `if (c2)\n  goto L;`
+      let prev = innerEnd - 1;
+      while (prev > i && rs[prev].blank) prev--;
+      if (prev > i && rs[prev].indent === ind + 1 && !isPrecededByBracelessParent(rs, prev)) {
+        const mg = matchIfGoto(rs, prev);
+        if (mg && mg.endIdx === innerEnd) {
+          innerStart = prev;
+          targetLabel = mg.label;
+          innerBodyStart = innerEnd;
+          innerBodyEnd = innerEnd; // empty <A>
+          innerCond = mg.cond;
+          innerRec = mg.rec;
+        }
+      }
+    }
+    if (innerStart < 0 || !targetLabel) continue;
+
+    // Collect short middle (1-2 simple statements, no labels/decls/braces/jumps) between close and L:
+    const mid = [];
+    let labelIdx = -1;
+    let ok = true;
+    for (let j = close + 1; j < rs.length; j++) {
+      if (rs[j].blank) continue;
+      const lb = isLabelCode(rs[j].code);
+      if (lb === targetLabel) { labelIdx = j; break; }
+      if (lb != null) { ok = false; break; }
+      if (rs[j].indent !== ind) { ok = false; break; }
+      if (rs[j].code.charCodeAt(0) === 125 || /[{}]/.test(rs[j].code) || isSimpleDeclCode(rs[j].code)
+          || isJumpCode(rs[j].code) || /^(?:if|else|while|for|do|switch|case|default)\b/.test(rs[j].code)) {
+        ok = false;
+        break;
+      }
+      mid.push(rs[j]);
+      if (mid.length > 2) { ok = false; break; }
+    }
+    if (!ok || labelIdx < 0 || mid.length === 0) continue;
+
+    // Check if <A> has any non-blank statements
+    let hasA = false;
+    for (let j = innerBodyStart; j < innerBodyEnd; j++) if (!rs[j].blank) { hasA = true; break; }
+
+    const out = rs.slice(0, innerStart);
+    if (hasA) {
+      out.push(ctx.makeRec(innerRec.src, ind + 1, `if (${innerCond}) {`, innerRec.lits ?? [], '', { kind: 'ctrl' }));
+      for (let j = innerBodyStart; j < innerBodyEnd; j++) out.push(rs[j]);
+      out.push(ctx.makeRec(innerRec.src, ind + 1, '} else {', [], '', { kind: 'ctrl', synthetic: true }));
+      for (let m = 0; m < mid.length; m++) out.push({ ...mid[m], indent: ind + 2 });
+      out.push(ctx.makeRec(innerRec.src, ind + 1, '}', [], '', { kind: 'ctrl', synthetic: true }));
+    } else {
+      out.push(ctx.makeRec(innerRec.src, ind + 1, `if (${ctx.negate(innerCond)}) {`, innerRec.lits ?? [], '', { kind: 'ctrl' }));
+      for (let m = 0; m < mid.length; m++) out.push({ ...mid[m], indent: ind + 2 });
+      out.push(ctx.makeRec(innerRec.src, ind + 1, '}', [], '', { kind: 'ctrl', synthetic: true }));
+    }
+    out.push(ctx.makeRec(r.src, ind, '} else {', [], '', { kind: 'ctrl', synthetic: true }));
+    for (let m = 0; m < mid.length; m++) out.push({ ...mid[m], indent: ind + 1 });
+    out.push(ctx.makeRec(r.src, ind, '}', [], '', { kind: 'ctrl', synthetic: true }));
+    for (let j = labelIdx; j < rs.length; j++) out.push(rs[j]);
+    return out;
+  }
   return null;
 }
 
@@ -4856,15 +5417,21 @@ function passMoveSingleRefReturnBlock(rs) {
     const lb = isLabelCode(r.code);
     if (!lb || gotoCounts.get(lb) !== 1) continue;
     const gIdx = gotoPos.get(lb);
-    if (gIdx === undefined || !GOTO_RE.test(rs[gIdx].code)) continue;
-    if (isPrecededByBracelessParent(rs, gIdx)) continue;
+    if (gIdx === undefined) continue;
+    const gCode = rs[gIdx].code;
+    const isPlainGoto = GOTO_RE.test(gCode);
+    const caseGotoM = !isPlainGoto
+      ? /^((?:case\s+-?(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*|default)\s*:)\s*goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(gCode)
+      : null;
+    if (!isPlainGoto && (!caseGotoM || caseGotoM[2] !== lb)) continue;
+    if (isPlainGoto && isPrecededByBracelessParent(rs, gIdx)) continue;
 
     // Must not be reachable by fallthrough
     let prev = i - 1;
     while (prev >= 0 && rs[prev].blank) prev--;
     if (prev < 0 || !isJumpCode(rs[prev].code)) continue;
 
-    // Collect straight-line return-terminated block after label (no break/continue, no labels, no decls, no braces)
+    // Collect straight-line return-terminated block after label (allowing simple `if (c) return ...;`)
     let firstStmt = i + 1;
     while (firstStmt < rs.length && rs[firstStmt].blank) firstStmt++;
     if (firstStmt >= rs.length) continue;
@@ -4878,31 +5445,92 @@ function passMoveSingleRefReturnBlock(rs) {
       if (isLabelCode(cur.code)) break;
       if (cur.indent < blockInd || (cur.indent === blockInd && cur.code.charCodeAt(0) === 125)) break;
       if (cur.indent !== blockInd) { valid = false; break; }
-      if (isSimpleDeclCode(cur.code) || /[{}]/.test(cur.code) || BREAK_OR_CONT_RE.test(cur.code)
-          || /^(?:if|else|while|for|do|switch|case|default)\b/.test(cur.code)) { valid = false; break; }
+      if (isSimpleDeclCode(cur.code) || BREAK_OR_CONT_RE.test(cur.code)) { valid = false; break; }
+      // Allow balanced `if`/`else` sub-blocks (no labels, no decls, no loops/switch, no break/continue)
+      if (/^if\s*\(/.test(cur.code)) {
+        if (cur.code.endsWith('{')) {
+          let chainClose = findBlockClose(rs, end);
+          let chainOk = chainClose > end;
+          while (chainOk && /^\}\s*else\b/.test(rs[chainClose].code)) {
+            if (!rs[chainClose].code.endsWith('{')) { chainOk = false; break; }
+            chainClose = findBlockClose(rs, chainClose);
+            if (chainClose < 0) { chainOk = false; break; }
+          }
+          if (chainOk && rs[chainClose].code === '}') {
+            for (let m = end; m <= chainClose; m++) {
+              const mc = rs[m].code;
+              if (!rs[m].blank && (isLabelCode(mc) || isSimpleDeclCode(mc) || BREAK_OR_CONT_RE.test(mc)
+                  || /^(?:while|for|do|switch|case|default)\b/.test(mc))) {
+                chainOk = false;
+                break;
+              }
+            }
+            if (chainOk) {
+              for (let m = end; m <= chainClose; m++) block.push(rs[m]);
+              end = chainClose + 1;
+              if (block.length > 24) { valid = false; break; }
+              continue;
+            }
+          }
+        }
+        const open = cur.code.indexOf('(');
+        const close = open >= 0 ? matchParen(cur.code, open) : -1;
+        if (close > open) {
+          const rest = cur.code.slice(close + 1).trim();
+          if (rest === '' && rs[end + 1] && !rs[end + 1].blank && rs[end + 1].indent === blockInd + 1
+              && isReturnStmt(rs[end + 1].code) && !/[{}]/.test(rs[end + 1].code)) {
+            const afterIf = rs[end + 2];
+            if (!afterIf || afterIf.blank || afterIf.indent !== blockInd || !/^else\b/.test(afterIf.code)) {
+              block.push(cur, rs[end + 1]);
+              end += 2;
+              if (block.length > 24) { valid = false; break; }
+              continue;
+            }
+          } else if (isReturnStmt(rest) && !/[{}]/.test(rest)) {
+            const afterIf = rs[end + 1];
+            if (!afterIf || afterIf.blank || afterIf.indent !== blockInd || !/^else\b/.test(afterIf.code)) {
+              block.push(cur);
+              end++;
+              if (block.length > 24) { valid = false; break; }
+              continue;
+            }
+          }
+        }
+        valid = false;
+        break;
+      }
+      if (cur.code.charCodeAt(0) === 123 && isBalancedSingleLineBlock(cur.code) && !/\bgoto\b/.test(cur.code)) {
+        block.push(cur);
+        end++;
+        if (block.length > 24) { valid = false; break; }
+        continue;
+      }
+      if (/[{}]/.test(cur.code) || /^(?:else|while|for|do|switch|case|default)\b/.test(cur.code)) { valid = false; break; }
       block.push(cur);
       end++;
-      if (isReturnStmt(cur.code)) break;
-      if (block.length > 12) { valid = false; break; }
+      if (isReturnStmt(cur.code) || isNoreturnStmt(cur.code)) break;
+      if (block.length > 24) { valid = false; break; }
     }
-    if (!valid || block.length === 0 || !isReturnStmt(block[block.length - 1].code)) continue;
+    if (!valid || block.length === 0 || !(isReturnStmt(block[block.length - 1].code) || isNoreturnStmt(block[block.length - 1].code))) continue;
     // Ensure the block does not overlap the goto site
     if (gIdx >= i && gIdx < end) continue;
-    // Ensure no unreachable statements remain before next label or closing brace
-    let afterEnd = end;
-    while (afterEnd < rs.length && rs[afterEnd].blank) afterEnd++;
-    if (afterEnd < rs.length && !isLabelCode(rs[afterEnd].code)
-        && !(rs[afterEnd].indent < blockInd || (rs[afterEnd].indent === blockInd && rs[afterEnd].code.charCodeAt(0) === 125))) {
-      continue;
-    }
+    // Note: since `block` ends in `return` or noreturn, any following unlabelled statements at the same
+    // indent before the next label or `}` are already unreachable and safe to leave behind.
 
     const gInd = rs[gIdx].indent;
     const out = [];
     for (let k = 0; k < rs.length; k++) {
       if (k >= i && k < end) continue;
       if (k === gIdx) {
-        for (let b = 0; b < block.length; b++) {
-          out.push({ ...block[b], indent: gInd });
+        if (caseGotoM) {
+          out.push({ ...rs[gIdx], code: caseGotoM[1] });
+          for (let b = 0; b < block.length; b++) {
+            out.push({ ...block[b], indent: gInd + 1 + (block[b].indent - blockInd) });
+          }
+        } else {
+          for (let b = 0; b < block.length; b++) {
+            out.push({ ...block[b], indent: gInd + (block[b].indent - blockInd) });
+          }
         }
         continue;
       }
@@ -4911,6 +5539,490 @@ function passMoveSingleRefReturnBlock(rs) {
     return out;
   }
   return null;
+}
+
+/**
+ * Pass 5f: simplifies jump-table `switch` blocks with excess `goto` arms:
+ *  - Rewrites `case N: goto L_exit;` -> `case N: break;` when `L_exit:` immediately follows `}`.
+ *  - Prunes provably unreachable `case K:` arms when the switch variable is masked by `& constMask`.
+ *  - Drops redundant single-line `case K:` arms whose terminating body is identical to `default:`.
+ *  - Stacks duplicate single-line `case` labels sharing the same `goto L;` (2+) or `return`/`break` (3+).
+ */
+
+/**
+ * Folds a Duff's-device pattern where a `switch (expr)` immediately precedes
+ * a `do { ... } while (...);` loop and its `case K: goto L;` arms jump into
+ * single-referenced labels inside that `do` loop, replacing the `goto`/label
+ * pairs with standard C interleaved `case K:` labels inside the `do` loop.
+ */
+function passFoldSwitchIntoDoLoop(rs) {
+  const SWITCH_OPEN_RE = /^switch\s*\((.+)\)\s*\{?$/;
+  const ONE_LINE_CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:\s*(.+)$/;
+  const ONE_LINE_DEFAULT_RE = /^default\s*:\s*(.+)$/;
+
+  // Count total goto references per label across the entire function
+  const refCounts = new Map();
+  for (const r of rs) {
+    if (!r || r.blank || r.removed) continue;
+    for (const m of r.code.matchAll(/\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g)) {
+      refCounts.set(m[1], (refCounts.get(m[1]) || 0) + 1);
+    }
+  }
+
+  for (let i = 0; i < rs.length; i++) {
+    const hdr = rs[i];
+    if (!hdr || hdr.blank || hdr.removed) continue;
+    if (!SWITCH_OPEN_RE.test(hdr.code)) continue;
+    const ind = hdr.indent;
+    let bodyStart = i + 1;
+    let allmanSwitch = false;
+    if (!hdr.code.endsWith('{')) {
+      if (bodyStart >= rs.length || rs[bodyStart].code !== '{' || rs[bodyStart].indent !== ind) continue;
+      allmanSwitch = true;
+      bodyStart++;
+    }
+    // Find matching switch closing `}`
+    let swEnd = -1;
+    let depth = 1;
+    for (let k = bodyStart; k < rs.length; k++) {
+      const c = rs[k].code;
+      if (rs[k].indent === ind && c === '}') { swEnd = k; break; }
+      if (c === '{' || c.endsWith('{')) depth++;
+      if (c === '}' || c.startsWith('}')) depth--;
+    }
+    if (swEnd < 0) continue;
+
+    // Parse switch arms: must all be single-line case break / case goto / default terminating
+    const breakCases = [];
+    const gotoCases = new Map(); // label -> [caseLabelStr, ...]
+    const defaultArms = [];
+    let validSwitch = true;
+    for (let k = bodyStart; k < swEnd; k++) {
+      const r = rs[k];
+      if (r.blank || r.removed) continue;
+      const cm = ONE_LINE_CASE_RE.exec(r.code);
+      if (cm) {
+        const caseLbl = `case ${cm[1]}:`;
+        const stmt = cm[2].trim();
+        if (stmt === 'break;') {
+          breakCases.push(caseLbl);
+          continue;
+        }
+        const gm = /^goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(stmt);
+        if (gm && refCounts.get(gm[1]) === 1) {
+          if (!gotoCases.has(gm[1])) gotoCases.set(gm[1], []);
+          gotoCases.get(gm[1]).push(caseLbl);
+          continue;
+        }
+        validSwitch = false;
+        break;
+      }
+      const dm = ONE_LINE_DEFAULT_RE.exec(r.code);
+      if (dm && /^(?:return\b|abort\s*\(|exit\s*\(|__stack_chk_fail\s*\()/.test(dm[1].trim())) {
+        defaultArms.push(r);
+        continue;
+      }
+      validSwitch = false;
+      break;
+    }
+    if (!validSwitch || gotoCases.size < 2) continue;
+
+    // Immediately after swEnd must be `do {` (or Allman `do` + `{`) at same indent
+    let doStart = swEnd + 1;
+    while (doStart < rs.length && (rs[doStart].blank || rs[doStart].removed)) doStart++;
+    if (doStart >= rs.length) continue;
+    const doHdr = rs[doStart];
+    if (doHdr.indent !== ind) continue;
+    let doBodyStart = doStart + 1;
+    if (doHdr.code === 'do') {
+      if (doBodyStart >= rs.length || rs[doBodyStart].code !== '{' || rs[doBodyStart].indent !== ind) continue;
+      doBodyStart++;
+    } else if (doHdr.code !== 'do {') {
+      continue;
+    }
+
+    // Find matching `} while (...);` at indent `ind`
+    let doEnd = -1;
+    for (let k = doBodyStart; k < rs.length; k++) {
+      if (rs[k].indent === ind && /^}\s*while\s*\(/.test(rs[k].code)) { doEnd = k; break; }
+    }
+    if (doEnd < 0) continue;
+
+    // Verify EVERY target label in gotoCases appears as a top-level label inside the do body
+    const labelPos = new Map();
+    for (let k = doBodyStart; k < doEnd; k++) {
+      const lm = /^([A-Za-z_][A-Za-z0-9_]*):$/.exec(rs[k].code);
+      if (lm && gotoCases.has(lm[1])) labelPos.set(lm[1], k);
+    }
+    if (labelPos.size !== gotoCases.size) continue;
+
+    // Build folded switch wrapping the do-while loop
+    const out = [];
+    out.push(hdr);
+    if (allmanSwitch) out.push(rs[i + 1]);
+    for (const da of defaultArms) out.push(da);
+    for (const bc of breakCases) {
+      out.push({ src: hdr.src, indent: ind + 1, code: bc, lits: [], cmt: '', kind: 'ctrl' });
+    }
+    for (let k = doStart; k <= doEnd; k++) {
+      const r = rs[k];
+      const lm = /^([A-Za-z_][A-Za-z0-9_]*):$/.exec(r.code);
+      if (lm && gotoCases.has(lm[1])) {
+        for (const cl of gotoCases.get(lm[1])) {
+          out.push({ src: r.src, indent: ind + 1, code: cl, lits: [], cmt: '', kind: 'ctrl' });
+        }
+        continue;
+      }
+      out.push({ ...r, indent: r.indent + 1 });
+    }
+    out.push(rs[swEnd]);
+    return [...rs.slice(0, i), ...out, ...rs.slice(doEnd + 1)];
+  }
+  return null;
+}
+
+function passSimplifySwitchGotos(rs, ctx) {
+  const SWITCH_OPEN_RE = /^switch\s*\((.+)\)\s*\{?$/;
+  const ONE_LINE_CASE_RE = /^(case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:)\s*(.+)$/;
+  const ONE_LINE_DEFAULT_RE = /^(default\s*:)\s*(.+)$/;
+
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || r.code.charCodeAt(0) !== 115) continue; // 's'
+    const sm = SWITCH_OPEN_RE.exec(r.code);
+    if (!sm) continue;
+    const ind = r.indent;
+    let openIdx = i;
+    if (!r.code.endsWith('{')) {
+      let nextNb = i + 1;
+      while (nextNb < rs.length && rs[nextNb].blank) nextNb++;
+      if (nextNb >= rs.length || rs[nextNb].indent !== ind || rs[nextNb].code !== '{') continue;
+      openIdx = nextNb;
+    }
+    const close = findBlockClose(rs, openIdx);
+    if (close < 0 || rs[close].code !== '}') continue;
+
+    // Bail on this switch if any label appears inside the switch body
+    let hasInnerLabel = false;
+    for (let k = openIdx + 1; k < close; k++) {
+      if (!rs[k].blank && isLabelCode(rs[k].code)) { hasInnerLabel = true; break; }
+    }
+    if (hasInnerLabel) continue;
+
+    // Check if the first non-blank line after `}` is a label `L_exit:`
+    let afterClose = close + 1;
+    while (afterClose < rs.length && rs[afterClose].blank) afterClose++;
+    const exitLabel = afterClose < rs.length ? isLabelCode(rs[afterClose].code) : null;
+
+    // Extract switch variable name (unwrapping optional scalar cast) and check preceding `& mask` or unsigned range guard
+    const swExpr = stripOuterParens(sm[1].replace(CAST_STRIP_RE, '').trim());
+    let bitMask = null;
+    let maxBound = null;
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(swExpr)) {
+      let trackedVar = swExpr;
+      let enclosingIfIdx = -1;
+      for (let p = i - 1; p >= 0 && p >= i - 10; p--) {
+        const pr = rs[p];
+        if (pr.blank) continue;
+        if (pr.indent === ind - 1 && /^if\s*\(/.test(pr.code) && pr.code.endsWith('{')) {
+          enclosingIfIdx = p;
+          break;
+        }
+        if (pr.indent !== ind) break;
+        if (isLabelCode(pr.code) || /[{}]/.test(pr.code) || /^(?:if|else|while|for|do|switch|return|goto|break|continue)\b/.test(pr.code)) break;
+        const assignM = new RegExp(`^${escapeRe(trackedVar)}\\s*=\\s*(.+);$`).exec(pr.code);
+        if (assignM) {
+          const rhs = stripOuterParens(assignM[1].replace(CAST_STRIP_RE, '').trim());
+          const bm = /\s&\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.exec(rhs);
+          if (bm) {
+            const mv = num(bm[1]);
+            if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) bitMask = mv;
+            break;
+          }
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs)) {
+            trackedVar = rhs;
+            continue;
+          }
+          break;
+        }
+        if (new RegExp(`^${escapeRe(trackedVar)}\\s*(?:[+\\-*/%&|^]|<<|>>)?=`).test(pr.code)) break;
+      }
+      // Check enclosing `if (...)` for unsigned upper-bound guard on `trackedVar`
+      if (enclosingIfIdx >= 0) {
+        const ifCond = ifHead(rs[enclosingIfIdx].code);
+        if (ifCond) {
+          const tv = escapeRe(trackedVar);
+          // Direct `(uint32_t)v <= MAX` or `!(v > MAX)` or `v < MAX`
+          const leM = new RegExp(`^(?:\\((?:unsigned|uint32_t|uint64_t|uint64)\\)\\s*)?${tv}\\s*(<=|<)\\s*(0[xX][0-9A-Fa-f]+|\\d+)[uUlL]*$`).exec(stripOuterParens(ifCond));
+          if (leM) {
+            const mv = num(leM[2]) - (leM[1] === '<' ? 1 : 0);
+            if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) maxBound = mv;
+          }
+          // ARM64 CMP + B.HI pattern: `{ uint32_t __ca = (uint32_t)v, __cb = (uint32_t)MAX; ... __hex_nzcv = ...; }`
+          // followed by `if (!((__hex_nzcv & 2u) != 0u && (__hex_nzcv & 4u) == 0u)) {`
+          if (maxBound == null && /^!\(\(__hex_nzcv\s*&\s*2u\)\s*!=\s*0u\s*&&\s*\(__hex_nzcv\s*&\s*4u\)\s*==\s*0u\)$/.test(stripOuterParens(ifCond))) {
+            // Walk up to 4 lines before enclosingIfIdx looking for the __hex_nzcv CMP assignment (allowing simple alias copy)
+            let cmpVar = trackedVar;
+            for (let q = enclosingIfIdx - 1; q >= 0 && q >= enclosingIfIdx - 6; q--) {
+              const qr = rs[q];
+              if (qr.blank) continue;
+              if (qr.indent !== rs[enclosingIfIdx].indent) break;
+              const cmpM = /^\{\s*uint(?:32|64)_t\s+__ca\s*=\s*(?:\([^)]+\)\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*__cb\s*=\s*(?:\([^)]+\)\s*)*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*;/.exec(qr.code);
+              if (cmpM && qr.code.includes('__hex_nzcv')) {
+                if (cmpM[1] === cmpVar) {
+                  const mv = num(cmpM[2]);
+                  if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) maxBound = mv;
+                }
+                break;
+              }
+              const aliasM = new RegExp(`^${escapeRe(cmpVar)}\\s*=\\s*(?:\\([^)]+\\)\\s*)*([A-Za-z_][A-Za-z0-9_]*)\\s*;$`).exec(qr.code);
+              if (aliasM) { cmpVar = aliasM[1]; continue; }
+              if (qr.code.includes('__hex_nzcv')) break;
+            }
+          }
+        }
+      }
+    }
+
+    // Parse switch body into arms
+    const arms = [];
+    let k = openIdx + 1;
+    let parseOk = true;
+    let caseInd = -1;
+    while (k < close) {
+      if (rs[k].blank) { k++; continue; }
+      const cur = rs[k];
+      if (caseInd < 0) {
+        if (cur.indent !== ind && cur.indent !== ind + 1) { parseOk = false; break; }
+        caseInd = cur.indent;
+      }
+      if (cur.indent !== caseInd) { parseOk = false; break; }
+      const cm1 = ONE_LINE_CASE_RE.exec(cur.code);
+      if (cm1) {
+        const bodyCode = cm1[3].trim();
+        const terminates = GOTO_RE.test(bodyCode) || BREAK_RE.test(bodyCode) || isReturnStmt(bodyCode);
+        arms.push({ kind: 'case', val: num(cm1[2]), labelCode: cm1[1], bodyCode, rec: cur, singleLine: true, terminates, rawRecs: [cur] });
+        k++;
+        continue;
+      }
+      const dm1 = ONE_LINE_DEFAULT_RE.exec(cur.code);
+      if (dm1) {
+        const bodyCode = dm1[2].trim();
+        const terminates = GOTO_RE.test(bodyCode) || BREAK_RE.test(bodyCode) || isReturnStmt(bodyCode);
+        arms.push({ kind: 'default', val: null, labelCode: dm1[1], bodyCode, rec: cur, singleLine: true, terminates, rawRecs: [cur] });
+        k++;
+        continue;
+      }
+      if (CASE_RE.test(cur.code) || DEFAULT_RE.test(cur.code)) {
+        const start = k;
+        k++;
+        while (k < close && (rs[k].blank || rs[k].indent > caseInd)) k++;
+        const rawRecs = rs.slice(start, k);
+        let lastNonBlank = rawRecs.length - 1;
+        while (lastNonBlank > 0 && rawRecs[lastNonBlank].blank) lastNonBlank--;
+        const lastCode = rawRecs[lastNonBlank].code;
+        const terminates = lastNonBlank > 0 && (GOTO_RE.test(lastCode) || BREAK_RE.test(lastCode) || isReturnStmt(lastCode));
+        arms.push({ kind: DEFAULT_RE.test(cur.code) ? 'default' : 'case', val: null, labelCode: cur.code, bodyCode: null, rec: cur, singleLine: false, terminates, rawRecs });
+        continue;
+      }
+      parseOk = false;
+      break;
+    }
+    if (!parseOk || arms.length < 2) continue;
+
+    let changed = false;
+    // Track whether each arm can be entered by fallthrough from the previous arm
+    const hasFallthroughIn = arms.map((_, idx) => idx > 0 && !arms[idx - 1].terminates);
+
+    // 1. Rewrite `goto exitLabel;` -> `break;` inside single-line arms (and trailing `goto exitLabel;` in multi-line arms)
+    if (exitLabel) {
+      const exitGotoRe = new RegExp(`^goto\\s+${escapeRe(exitLabel)}\\s*;$`);
+      for (let a = 0; a < arms.length; a++) {
+        const arm = arms[a];
+        if (arm.singleLine && exitGotoRe.test(arm.bodyCode)) {
+          arm.bodyCode = 'break;';
+          arm.terminates = true;
+          arm.rawRecs = [{ ...arm.rec, code: `${arm.labelCode} break;` }];
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Prune provably unreachable single-line `case K:` arms under `& bitMask` or unsigned `<= maxBound`
+    let kept = [];
+    for (let a = 0; a < arms.length; a++) {
+      const arm = arms[a];
+      const outOfMask = bitMask != null && (arm.val < 0 || (arm.val & ~bitMask) !== 0);
+      const outOfBound = maxBound != null && (arm.val < 0 || arm.val > maxBound);
+      if ((outOfMask || outOfBound) && arm.kind === 'case' && arm.singleLine && !hasFallthroughIn[a] && arm.terminates) {
+        changed = true;
+        continue;
+      }
+      kept.push({ arm, ftIn: hasFallthroughIn[a] });
+    }
+
+    // 3. Drop single-line terminating `case` arms identical to a single-line terminating `default:` arm
+    const defItem = kept.find((x) => x.arm.kind === 'default' && x.arm.singleLine && x.arm.terminates && !x.ftIn);
+    if (defItem) {
+      const defBody = defItem.arm.bodyCode;
+      const nextKept = [];
+      for (let a = 0; a < kept.length; a++) {
+        const item = kept[a];
+        if (item.arm.kind === 'case' && item.arm.singleLine && item.arm.terminates && !item.ftIn && item.arm.bodyCode === defBody) {
+          changed = true;
+          continue;
+        }
+        nextKept.push(item);
+      }
+      kept = nextKept;
+    }
+
+    // 4. Group duplicate single-line terminating `case` arms sharing identical `goto L;` (2+) or `return`/`break` (3+)
+    const bodyCounts = new Map();
+    for (let a = 0; a < kept.length; a++) {
+      const { arm, ftIn } = kept[a];
+      if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn) {
+        bodyCounts.set(arm.bodyCode, (bodyCounts.get(arm.bodyCode) ?? 0) + 1);
+      }
+    }
+    const shouldGroup = (bodyCode) => {
+      const cnt = bodyCounts.get(bodyCode) ?? 0;
+      if (cnt < 2) return false;
+      if (GOTO_RE.test(bodyCode)) return true;
+      return cnt >= 3;
+    };
+
+    const groupedRecs = [];
+    const emittedGroups = new Set();
+    for (let a = 0; a < kept.length; a++) {
+      const { arm, ftIn } = kept[a];
+      if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn && shouldGroup(arm.bodyCode)) {
+        if (emittedGroups.has(arm.bodyCode)) { changed = true; continue; }
+        emittedGroups.add(arm.bodyCode);
+        const members = kept.filter((x) => x.arm.kind === 'case' && x.arm.singleLine && x.arm.terminates && !x.ftIn && x.arm.bodyCode === arm.bodyCode);
+        for (let m = 0; m < members.length; m++) {
+          groupedRecs.push({ ...members[m].arm.rec, indent: caseInd, code: members[m].arm.labelCode });
+        }
+        groupedRecs.push(ctx.makeRec(arm.rec.src, caseInd + 1, arm.bodyCode, arm.rec.lits ?? [], '', { kind: 'stmt' }));
+        changed = true;
+        continue;
+      }
+      for (let rIdx = 0; rIdx < arm.rawRecs.length; rIdx++) groupedRecs.push(arm.rawRecs[rIdx]);
+    }
+
+    if (!changed) continue;
+    const out = rs.slice(0, openIdx + 1);
+    for (let g = 0; g < groupedRecs.length; g++) out.push(groupedRecs[g]);
+    for (let tail = close; tail < rs.length; tail++) out.push(rs[tail]);
+    return out;
+  }
+  return null;
+}
+
+/** Pass 5g: drop unreachable `goto L;` immediately after a guaranteed noreturn call (e.g. `__stack_chk_fail();`). */
+function passDropDeadAfterNoreturn(rs) {
+  const drop = new Set();
+  for (let i = 0; i + 1 < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || !isNoreturnStmt(r.code) || isPrecededByBracelessParent(rs, i)) continue;
+    let j = i + 1;
+    while (j < rs.length && rs[j].blank) j++;
+    if (j < rs.length && rs[j].indent === r.indent && GOTO_RE.test(rs[j].code)) {
+      drop.add(j);
+    }
+  }
+  return drop.size > 0 ? rs.filter((_, idx) => !drop.has(idx)) : null;
+}
+
+/** Pass 5h: rewrite loop-exit `goto L_after;` -> `break;` and `while` loop-header `goto L_head;` -> `continue;`. */
+function passLoopGotoToBreakContinue(rs) {
+  let out = null;
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.blank || r.code.charCodeAt(r.code.length - 1) !== 123 || !LOOP_OPEN_RE.test(r.code)) continue;
+    const close = findBlockClose(rs, i);
+    if (close < 0) continue;
+    const loopInd = r.indent;
+    const isWhile = /^while\s*\(/.test(r.code);
+    const isWhileOne = WHILE_ONE_RE.test(r.code);
+
+    // Collect exit labels immediately after the loop close
+    const exitLabels = new Set();
+    for (let j = close + 1; j < rs.length; j++) {
+      if (rs[j].blank) continue;
+      const lb = isLabelCode(rs[j].code);
+      if (!lb) break;
+      exitLabels.add(lb);
+    }
+
+    // Collect header labels for `while` loops (never `for` or `do`, because `continue;` skips `for` init and jumps to `do` condition)
+    const headLabels = new Set();
+    if (isWhile) {
+      for (let j = i - 1; j >= 0; j--) {
+        if (rs[j].blank) continue;
+        const lb = isLabelCode(rs[j].code);
+        if (!lb) break;
+        headLabels.add(lb);
+      }
+      if (isWhileOne) {
+        for (let j = i + 1; j < close; j++) {
+          if (rs[j].blank) continue;
+          const lb = isLabelCode(rs[j].code);
+          if (!lb) break;
+          headLabels.add(lb);
+        }
+      }
+    }
+    if (exitLabels.size === 0 && headLabels.size === 0) continue;
+
+    const brkStack = [];
+    const contStack = [];
+    for (let k = i + 1; k < close; k++) {
+      const cur = rs[k];
+      if (cur.blank) continue;
+      const code = cur.code;
+      const ind = cur.indent;
+      while (brkStack.length > 0 && ind <= brkStack[brkStack.length - 1]) {
+        if (ind === brkStack[brkStack.length - 1] && code.charCodeAt(0) === 125) { brkStack.pop(); break; }
+        if (isLabelCode(code)) break;
+        brkStack.pop();
+      }
+      while (contStack.length > 0 && ind <= contStack[contStack.length - 1]) {
+        if (ind === contStack[contStack.length - 1] && code.charCodeAt(0) === 125) { contStack.pop(); break; }
+        if (isLabelCode(code)) break;
+        contStack.pop();
+      }
+      if (code.charCodeAt(code.length - 1) === 123) {
+        if (LOOP_OR_SWITCH_OPEN_RE.test(code)) brkStack.push(ind);
+        if (LOOP_OPEN_RE.test(code)) contStack.push(ind);
+        continue;
+      }
+      if (!code.includes('goto')) continue;
+      const gm = GOTO_RE.exec(code);
+      if (gm) {
+        if (brkStack.length === 0 && exitLabels.has(gm[1])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = 'break;';
+        } else if (contStack.length === 0 && headLabels.has(gm[1])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = 'continue;';
+        }
+        continue;
+      }
+      // Single-line `if (c) goto L;`
+      const igm = /^(if\s*\(.+\)\s*)goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$/.exec(code);
+      if (igm) {
+        if (brkStack.length === 0 && exitLabels.has(igm[2])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = `${igm[1]}break;`;
+        } else if (contStack.length === 0 && headLabels.has(igm[2])) {
+          if (!out) out = rs.map((x) => ({ ...x }));
+          out[k].code = `${igm[1]}continue;`;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /** Pass 6: remove unreferenced labels. */
@@ -5006,6 +6118,7 @@ export function structureLoops(recs, options = {}) {
       let hasLabel = false;
       let hasContinue = false;
       let hasReturn = false;
+      let hasSwitch = false;
       for (let i = 0; i < rs.length; i++) {
         const r = rs[i];
         if (r.blank) continue;
@@ -5023,10 +6136,11 @@ export function structureLoops(recs, options = {}) {
         else if (ch === 103 && c.startsWith('goto')) hasGoto = true;
         else if (ch === 99 && c.startsWith('continue')) hasContinue = true;
         else if (ch === 114 && c.startsWith('return')) hasReturn = true;
+        else if (ch === 115 && c.startsWith('switch')) hasSwitch = true;
         if (!hasGoto && c.includes('goto')) hasGoto = true;
         if (!hasLabel && c.charCodeAt(c.length - 1) === 58 && isLabelCode(c)) hasLabel = true;
       }
-      return { hasIf, hasElse, hasWhile, hasWhileOne, hasDo, hasGoto, hasLabel, hasContinue, hasReturn };
+      return { hasIf, hasElse, hasWhile, hasWhileOne, hasDo, hasGoto, hasLabel, hasContinue, hasReturn, hasSwitch };
     };
 
     const passes = [
@@ -5036,6 +6150,8 @@ export function structureLoops(recs, options = {}) {
       [(f) => f.hasElse, passFactorCommonIfElseTail],
       [(f) => f.hasElse, (rs) => passCanonicalizeIfElse(rs, ctx)],
       [(f) => f.hasIf, (rs) => passMergeNestedIf(rs, ctx)],
+      [() => true, passDropDeadAfterNoreturn],
+      [(f) => f.hasGoto && (f.hasWhile || f.hasDo), passLoopGotoToBreakContinue],
       [(f) => f.hasWhileOne, (rs) => passSimplifyWhileOne(rs, ctx)],
       [(f) => f.hasWhile, (rs) => passWhileToFor(rs, ctx)],
       [(f) => f.hasDo, (rs) => passDoWhileToFor(rs, ctx)],
@@ -5047,13 +6163,15 @@ export function structureLoops(recs, options = {}) {
       [(f) => !options.skipFlattenElse && f.hasElse, passFlattenEarlyReturnElse],
       [(f) => f.hasGoto && f.hasLabel, (rs) => passStructureIfGoto(rs, ctx)],
       [(f) => f.hasIf, (rs) => passMergeConsecutiveIfJump(rs, ctx)],
-      [(f) => f.hasGoto && f.hasLabel, passInlineReturnGoto],
+      [(f) => f.hasGoto && f.hasLabel, (rs) => passInlineReturnGoto(rs, ctx)],
       [(f) => f.hasGoto && f.hasLabel, passMoveSingleRefReturnBlock],
+      [(f) => f.hasSwitch, (rs) => passSimplifySwitchGotos(rs, ctx)],
+      [(f) => f.hasSwitch && f.hasDo, passFoldSwitchIntoDoLoop],
       [(f) => f.hasLabel, passRemoveUnusedLabels],
     ];
 
     let anyChanged = false;
-    for (let iter = 0; iter < 8; iter++) {
+    for (let iter = 0; iter < 32; iter++) {
       let stepChanged = false;
       let flags = scanFlags(cur);
       for (let p = 0; p < passes.length; p++) {
