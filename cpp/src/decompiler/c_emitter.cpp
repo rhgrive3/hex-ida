@@ -502,14 +502,22 @@ struct EmitterCtx {
     for (uint32_t step = 0u; step < 16u; ++step) {
       if (cur == CEMIT_IR_NO_VAL || cur >= max_val_id || def_inst[cur] < 0) return false;
       const CEmitInst& def = view.insts[def_inst[cur]];
-      if (def.op == CEMIT_IR_COPY) {
-        cur = def.src0;
-        continue;
-      }
       if (def.op == CEMIT_IR_PARAM) {
         *out_w = 64u;
         *out_s = false;
         return true;
+      }
+      // If emitted as a declared local variable `vN`, its C11 type is guaranteed to be its declared type.
+      if (inlined[cur] == 0u) {
+        if (def.op == CEMIT_IR_CONST) return false;
+        *out_w = normalize_width(def.width);
+        *out_s = (def.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+        return true;
+      }
+      // When `cur` is inlined as a C11 expression, only report a type if the C11 expression itself has that exact type!
+      if (def.op == CEMIT_IR_COPY) {
+        cur = def.src0;
+        continue;
       }
       if (def.op == CEMIT_IR_CMP) {
         *out_w = 32u;
@@ -522,14 +530,12 @@ struct EmitterCtx {
         *out_s = false;
         return true;
       }
-      if (def.op == CEMIT_IR_CAST || def.op == CEMIT_IR_BINOP ||
-          def.op == CEMIT_IR_UNOP || def.op == CEMIT_IR_LOAD ||
-          def.op == CEMIT_IR_CALL || def.op == CEMIT_IR_CONST ||
-          def.op == CEMIT_IR_SELECT) {
+      if (def.op == CEMIT_IR_CAST || def.op == CEMIT_IR_LOAD) {
         *out_w = normalize_width(def.width);
         *out_s = (def.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
         return true;
       }
+      // Inlined BINOP/UNOP(NEG,NOT,LNOT)/SELECT/CALL/CONST may have wider C11 operand types (e.g. uint64).
       return false;
     }
     return false;
@@ -635,12 +641,13 @@ struct EmitterCtx {
   }
 
   // In readable mode, collapse redundant inner integer casts when inner_width >= target_width
-  // (low target_width bits are preserved identically in C11).
+  // ONLY across inlined single-use expressions (never skip non-inlined variables).
   uint32_t unwrap_redundant_inner_cast(uint32_t vid, uint8_t target_w) const {
     if (!readable || target_w == 0u) return vid;
     uint32_t cur = vid;
     for (uint32_t step = 0u; step < 8u; ++step) {
       if (cur == CEMIT_IR_NO_VAL || cur >= max_val_id || def_inst[cur] < 0) break;
+      if (inlined[cur] == 0u) break;
       const CEmitInst& ci = view.insts[def_inst[cur]];
       if (ci.op == CEMIT_IR_COPY) {
         cur = ci.src0;
@@ -663,10 +670,11 @@ struct EmitterCtx {
     return cur;
   }
 
-  // In readable mode, strip an outer cast that matches the sink's implicit C11 conversion type
-  // (e.g., return value type, store lvalue type, or typed local variable declaration).
+  // In readable mode, strip an outer inlined cast that matches the sink's implicit C11 conversion type
+  // (guarding against accidental sign-extension when stripping ZEXT).
   uint32_t strip_sink_cast(uint32_t vid, uint8_t sink_w, bool sink_s) const {
     if (!readable || sink_w == 0u || vid == CEMIT_IR_NO_VAL || vid >= max_val_id) return vid;
+    if (inlined[vid] == 0u) return vid;
     const int32_t didx = def_inst[vid];
     if (didx < 0 || static_cast<uint32_t>(didx) >= view.num_insts) return vid;
     const CEmitInst& ci = view.insts[didx];
@@ -674,13 +682,24 @@ struct EmitterCtx {
       const uint8_t cw = normalize_width(ci.width);
       const bool cs = (ci.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
       if (cw == sink_w && cs == sink_s) {
-        return unwrap_redundant_inner_cast(ci.src0, sink_w);
+        uint8_t src_w = 0u;
+        bool src_s = false;
+        // Avoid stripping (uint64)(int32) -> int32 if sink_w > src_w and src is signed (C11 would sign-extend).
+        if (!cs && sink_w > 32u && get_value_type(ci.src0, &src_w, &src_s) && src_s && src_w < sink_w) {
+          return vid;
+        }
+        return ci.src0;
       }
     } else if (ci.op == CEMIT_IR_UNOP &&
                (ci.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT) {
       const uint8_t cw = normalize_width(ci.width);
       if (cw == sink_w && !sink_s) {
-        return unwrap_redundant_inner_cast(ci.src0, sink_w);
+        uint8_t src_w = 0u;
+        bool src_s = false;
+        if (sink_w > 32u && (!get_value_type(ci.src0, &src_w, &src_s) || (src_s && src_w < sink_w))) {
+          return vid;
+        }
+        return ci.src0;
       }
     }
     return vid;
@@ -1271,6 +1290,9 @@ struct EmitterCtx {
         const uint8_t w = normalize_width(inst.width);
         const bool is_s = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
         const bool already_declared = (inst.dst < max_val_id && declared[inst.dst] != 0u);
+        if (readable && already_declared && inst.op == CEMIT_IR_COPY && inst.src0 == inst.dst) {
+          continue;
+        }
         if (already_declared && inst.op == CEMIT_IR_BINOP) {
           const uint8_t subop = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
           if (subop == CEMIT_BIN_ADD && (inst.src0 == inst.dst || inst.src1 == inst.dst)) {
@@ -1382,7 +1404,9 @@ struct EmitterCtx {
           if (readable && sub == CEMIT_UN_ZEXT) {
             uint8_t src_w = 0u;
             bool src_s = false;
-            if (!already_declared || (get_value_type(un_src, &src_w, &src_s) && src_w == w && !src_s)) {
+            const bool have_src_t = get_value_type(un_src, &src_w, &src_s);
+            if ((have_src_t && src_w == w && !src_s) ||
+                (!already_declared && (w < 64u || (have_src_t && (!src_s || src_w >= w))))) {
               elided_zext = true;
             }
           }
@@ -1418,8 +1442,9 @@ struct EmitterCtx {
             uint8_t src_w = 0u;
             bool src_s = false;
             uint64_t cimm = 0u;
-            if (!already_declared ||
-                (get_value_type(cast_src, &src_w, &src_s) && src_w == w && src_s == is_s) ||
+            const bool have_src_t = get_value_type(cast_src, &src_w, &src_s);
+            if ((have_src_t && src_w == w && src_s == is_s) ||
+                (!already_declared && (w < 64u || !have_src_t || !src_s || src_w >= w || is_s)) ||
                 (!is_s && (w == 32u || w == 64u) && is_const_imm(cast_src, &cimm) && cimm < 0x80000000ULL)) {
               elided = true;
             }
@@ -2076,6 +2101,10 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
         if (dead_inst[i] != 0u) continue;
         const CEmitInst& inst = view->insts[i];
         if (!is_pure_inlineable(inst) || inst.op == CEMIT_IR_PARAM) continue;
+        if (inst.op == CEMIT_IR_BINOP) {
+          const uint8_t sub = static_cast<uint8_t>(inst.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+          if (sub == CEMIT_BIN_SDIV || sub == CEMIT_BIN_UDIV || sub == CEMIT_BIN_SREM) continue;
+        }
         if (inst.dst == CEMIT_IR_NO_VAL || inst.dst >= max_val) continue;
         if (def_count[inst.dst] != 1u || use_count[inst.dst] != 0u) continue;
         dead_inst[i] = 1u;
@@ -2106,31 +2135,61 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
         const CEmitInst& dinst = view->insts[def_idx];
         if (def_block[sv] == static_cast<int32_t>(bb)) {
           if (is_pure_inlineable(dinst)) {
-            inlined[sv] = 1u;
-          } else if (readable_mode && dinst.op == CEMIT_IR_LOAD && def_idx < i) {
-            // Safe to fold single-use LOAD into its consumer if no intervening STORE or CALL can alias.
-            bool mem_hazard = false;
-            for (uint32_t mid = def_idx + 1u; mid < i; ++mid) {
-              const CEmitInst& mins = view->insts[mid];
-              if (is_dead_inst(mins) || dead_inst[mid] != 0u) continue;
-              if (mins.op == CEMIT_IR_STORE || mins.op == CEMIT_IR_CALL) {
-                mem_hazard = true;
+            // Do not inline across intervening redefinitions of non-SSA (multi-def) operands.
+            bool mut_hazard = false;
+            const uint32_t dsrcs[3] = {dinst.src0, dinst.src1, dinst.src2};
+            for (uint32_t dk = 0u; dk < 3u; ++dk) {
+              const uint32_t dv = dsrcs[dk];
+              if (dv != CEMIT_IR_NO_VAL && dv < max_val && def_count[dv] > 1u) {
+                mut_hazard = true;
                 break;
+              }
+            }
+            if (!mut_hazard) inlined[sv] = 1u;
+          } else if (readable_mode && dinst.op == CEMIT_IR_LOAD && def_idx < i) {
+            // Safe to fold single-use LOAD into its consumer ONLY if consumer will not be re-inlined past a hazard,
+            // and no intervening STORE or CALL can alias.
+            const bool consumer_stays_anchored =
+                is_terminator(inst.op) || inst.op == CEMIT_IR_STORE || inst.op == CEMIT_IR_CALL ||
+                inst.dst == CEMIT_IR_NO_VAL || inst.dst >= max_val ||
+                def_count[inst.dst] != 1u || use_count[inst.dst] != 1u;
+            bool mem_hazard = !consumer_stays_anchored;
+            if (!mem_hazard) {
+              for (uint32_t mid = def_idx + 1u; mid < i; ++mid) {
+                const CEmitInst& mins = view->insts[mid];
+                if (is_dead_inst(mins) || dead_inst[mid] != 0u) continue;
+                if (mins.op == CEMIT_IR_STORE || mins.op == CEMIT_IR_CALL) {
+                  mem_hazard = true;
+                  break;
+                }
               }
             }
             if (!mem_hazard) inlined[sv] = 1u;
           } else if (readable_mode && dinst.op == CEMIT_IR_CALL && def_idx < i &&
-                     (inst.op == CEMIT_IR_RET || inst.op == CEMIT_IR_COPY ||
-                      inst.op == CEMIT_IR_CONDBR || inst.op == CEMIT_IR_CAST ||
-                      inst.op == CEMIT_IR_UNOP)) {
-            // Safe to fold single-use CALL into unary/terminator consumer if no intervening side effects.
-            bool side_hazard = false;
-            for (uint32_t mid = def_idx + 1u; mid < i; ++mid) {
-              const CEmitInst& mins = view->insts[mid];
-              if (is_dead_inst(mins) || dead_inst[mid] != 0u) continue;
-              if (mins.op == CEMIT_IR_LOAD || mins.op == CEMIT_IR_STORE || mins.op == CEMIT_IR_CALL) {
+                     (inst.op == CEMIT_IR_RET || inst.op == CEMIT_IR_CONDBR)) {
+            // Only fold single-use CALL into block-ending RET/CONDBR (never into pure ops that could chain-inline),
+            // when return/cond width matches and no intervening side effects or non-SSA args exist.
+            const bool type_ok =
+                (inst.op == CEMIT_IR_CONDBR) ||
+                (view->ret_width != 0u &&
+                 normalize_width(dinst.width) == normalize_width(view->ret_width) &&
+                 ((dinst.flags & CEMIT_IR_FLAG_SIGNED) != 0u) == (view->ret_is_signed != 0u));
+            bool side_hazard = !type_ok;
+            const uint32_t cargs[3] = {dinst.src0, dinst.src1, dinst.src2};
+            for (uint32_t ak = 0u; !side_hazard && ak < 3u; ++ak) {
+              const uint32_t av = cargs[ak];
+              if (av != CEMIT_IR_NO_VAL && av < max_val && def_count[av] > 1u) {
                 side_hazard = true;
-                break;
+              }
+            }
+            if (!side_hazard) {
+              for (uint32_t mid = def_idx + 1u; mid < i; ++mid) {
+                const CEmitInst& mins = view->insts[mid];
+                if (is_dead_inst(mins) || dead_inst[mid] != 0u) continue;
+                if (mins.op == CEMIT_IR_LOAD || mins.op == CEMIT_IR_STORE || mins.op == CEMIT_IR_CALL) {
+                  side_hazard = true;
+                  break;
+                }
               }
             }
             if (!side_hazard) inlined[sv] = 1u;
