@@ -461,8 +461,6 @@ HexStatus try_emit_arm64_memory(
   bool param_has_u32_off0[8];
   bool param_has_other_u32[8];
   bool param_has_nonzero_disp[8];
-  bool param_has_mixed_or_bad[8];
-  uint8_t param_uniform_bits[8];
   bool used_clean_ptr_feature = false;
   bool has_cond_struct_ptr = false;
   uint8_t cond_struct_param = 0u;
@@ -492,8 +490,6 @@ HexStatus try_emit_arm64_memory(
     param_has_u32_off0[p] = false;
     param_has_other_u32[p] = false;
     param_has_nonzero_disp[p] = false;
-    param_has_mixed_or_bad[p] = false;
-    param_uniform_bits[p] = 0u;
     structs[p].used = false;
     structs[p].field_count = 0u;
   }
@@ -762,13 +758,6 @@ HexStatus try_emit_arm64_memory(
           const uint8_t bp = exprs[base_id].param_idx;
           uses_uintptr = true;
           if (disp != 0) param_has_nonzero_disp[bp] = true;
-          if (disp < 0 || (static_cast<uint64_t>(disp) % (is64 ? 8ULL : 4ULL)) != 0ULL) {
-            param_has_mixed_or_bad[bp] = true;
-          } else if (param_uniform_bits[bp] == 0u) {
-            param_uniform_bits[bp] = bits;
-          } else if (param_uniform_bits[bp] != bits) {
-            param_has_mixed_or_bad[bp] = true;
-          }
           if (is64) {
             param_is_ptr64[bp] = true;
             if (!record_struct_field(structs, bp, static_cast<uint64_t>(disp))) {
