@@ -11524,21 +11524,66 @@ static void analyze_sp_promotion(
     if (ctx.is_swift_abi && (reg == 20u || reg == 21u || reg == 22u)) return false;
     return reg >= 19u && reg <= 30u;
   };
-  // Straight-line prologue prefix: instructions [0..prologue_end) contain only SP-adjust /
-  // stack saves / mov x29, sp / pac / nop with no branches and no writes to callee-saved regs.
-  uint32_t prologue_end = 0u;
-  while (prologue_end < word_count) {
-    const uint32_t pw = words[prologue_end];
-    const bool is_sp_addsub = ((pw & 0x1F800000u) == 0x11000000u) && (((pw >> 29u) & 1u) == 0u) &&
-                              ((((pw >> 5u) & 31u) == 31u && (pw & 31u) == 31u) ||
-                               (((pw >> 5u) & 31u) == 31u && (pw & 31u) == 29u && ((pw >> 30u) & 1u) == 0u));
-    const bool is_sp_stp = ((pw & 0x3A000000u) == 0x28000000u) && (((pw >> 5u) & 31u) == 31u) && (((pw >> 22u) & 1u) == 0u);
-    const bool is_sp_str = (((pw & 0x3B000000u) == 0x39000000u) || ((pw & 0x3B200000u) == 0x38000000u)) &&
-                           (((pw >> 5u) & 31u) == 31u) &&
-                           ((((pw >> 26u) & 1u) != 0u) ? (((pw >> 22u) & 1u) == 0u) : (((pw >> 22u) & 3u) == 0u));
-    const bool is_hint_nop = ((pw & 0xFFFFF01Fu) == 0xD503201Fu);
-    if (!is_sp_addsub && !is_sp_stp && !is_sp_str && !is_hint_nop) break;
-    ++prologue_end;
+  // Entry basic block spill tracking: allow callee-saved saves anywhere in the entry block
+  // (up to first branch/call or internal branch target) as long as the saved register has not
+  // yet been modified since function entry.
+  static constexpr uint32_t kMaxEntryBlockInsns = 128u;
+  uint32_t entry_gpr_mod[kMaxEntryBlockInsns] = {};
+  uint32_t entry_fp_mod[kMaxEntryBlockInsns] = {};
+  uint32_t entry_blk_end = 0u;
+  {
+    uint8_t* is_branch_tgt = work_arena.alloc<uint8_t>(word_count < kMaxEntryBlockInsns ? word_count : kMaxEntryBlockInsns);
+    AnalysisCtx* pctx = work_arena.alloc<AnalysisCtx>(1u);
+    const uint32_t scan_lim = (word_count < kMaxEntryBlockInsns) ? word_count : kMaxEntryBlockInsns;
+    auto is_branch_or_call_insn = [](uint32_t w) -> bool {
+      return (w & 0x7C000000u) == 0x14000000u ||
+             (w & 0xFE000000u) == 0xD6000000u ||
+             (w & 0x7E000000u) == 0x34000000u ||
+             (w & 0x7E000000u) == 0x36000000u ||
+             (w & 0xFF000010u) == 0x54000000u;
+    };
+    if (is_branch_tgt && pctx) {
+      __builtin_memset(is_branch_tgt, 0, scan_lim);
+      for (uint32_t j = 0u; j < word_count; ++j) {
+        const uint32_t wj = words[j];
+        const uint64_t jpc = base_addr + static_cast<uint64_t>(j) * 4ULL;
+        uint64_t btgt = 0ULL;
+        bool has_b = false;
+        if ((wj & 0xFC000000u) == 0x14000000u) {
+          btgt = jpc + static_cast<uint64_t>(sign_extend(wj & 0x03FFFFFFu, 26u) * 4LL);
+          has_b = true;
+        } else if ((wj & 0x7E000000u) == 0x34000000u || (wj & 0xFF000010u) == 0x54000000u) {
+          btgt = jpc + static_cast<uint64_t>(sign_extend((wj >> 5u) & 0x7FFFFu, 19u) * 4LL);
+          has_b = true;
+        } else if ((wj & 0x7E000000u) == 0x36000000u) {
+          btgt = jpc + static_cast<uint64_t>(sign_extend((wj >> 5u) & 0x3FFFu, 14u) * 4LL);
+          has_b = true;
+        }
+        uint32_t tidx = 0u;
+        if (has_b && is_internal_target(btgt, base_addr, word_count, &tidx) && tidx < scan_lim) {
+          is_branch_tgt[tidx] = 1u;
+        }
+      }
+      uint32_t cur_gmod = 0u;
+      uint32_t cur_fmod = 0u;
+      while (entry_blk_end < scan_lim) {
+        if (entry_blk_end > 0u && is_branch_tgt[entry_blk_end] != 0u) break;
+        const uint32_t pw = words[entry_blk_end];
+        if (is_branch_or_call_insn(pw) || ((pw & 0xFFE0001Fu) == 0xD4200000u) || ((pw & 0xFFFF0000u) == 0x00000000u)) {
+          break;
+        }
+        entry_gpr_mod[entry_blk_end] = cur_gmod;
+        entry_fp_mod[entry_blk_end] = cur_fmod;
+        __builtin_memset(pctx, 0, offsetof(AnalysisCtx, globals));
+        pctx->global_count = 0u;
+        pctx->callee_count = 0u;
+        CmpState tcmp{};
+        process_insn(pw, base_addr + static_cast<uint64_t>(entry_blk_end) * 4ULL, base_addr, word_count, *pctx, tcmp, false, nullptr);
+        cur_gmod |= pctx->gpr_written;
+        cur_fmod |= (pctx->fp_written | pctx->q_written);
+        ++entry_blk_end;
+      }
+    }
   }
   auto is_epilogue_reload = [&](uint32_t insn_idx) -> bool {
     const uint32_t limit = (insn_idx + 24u < word_count) ? (insn_idx + 24u) : word_count;
@@ -11580,7 +11625,10 @@ static void analyze_sp_promotion(
         return;
       }
       if (!is_load) {
-        if (insn_idx >= prologue_end || sl.spill_store_count >= 1u) {
+        const bool in_entry_unmod = (insn_idx < entry_blk_end) &&
+            (is_fp ? ((entry_fp_mod[insn_idx] & (1u << rt_reg)) == 0u)
+                   : ((entry_gpr_mod[insn_idx] & (1u << rt_reg)) == 0u));
+        if (!in_entry_unmod || sl.spill_store_count >= 1u) {
           sl.spill_bad = true;
           return;
         }
@@ -14319,14 +14367,19 @@ HexStatus try_emit_arm64_general(
   const bool orig_has_swift_error = ctx.has_swift_error;
   const bool orig_has_swift_async = ctx.has_swift_async;
 
-  // Local declarations (grouped zero-init scratch x8..x30, 4 per line).
-  auto emit_local_decls = [&](TextBuf& dst, bool emit_nzcv, uint32_t gpr_mask, uint32_t fp_mask, uint32_t q_mask) {
+  // Local declarations (grouped scratch x8..x30, 4 per line).
+  const uint64_t orig_cc_mask = (cc_snap_count >= 64u)
+      ? 0xFFFFFFFFFFFFFFFFULL
+      : ((cc_snap_count == 0u) ? 0ULL : ((1ULL << cc_snap_count) - 1ULL));
+  auto emit_local_decls = [&](TextBuf& dst, bool emit_nzcv, uint32_t gpr_mask, uint32_t fp_mask, uint32_t q_mask,
+                              uint64_t cc_mask, uint32_t no_init_gpr, uint32_t no_init_fp, uint32_t no_init_q) {
     if (emit_nzcv) {
       dst.put_str("    uint32_t __hex_nzcv = 0;\n");
     }
     if (cc_snap_count > 0u) {
       uint32_t cgrp = 0u;
       for (uint32_t c = 0u; c < cc_snap_count; ++c) {
+        if (c < 64u && (cc_mask & (1ULL << c)) == 0ULL) continue;
         if (cgrp == 0u) dst.put_str("    int __cc_");
         else dst.put_str(", __cc_");
         dst.put_u64_dec(c);
@@ -14435,7 +14488,7 @@ HexStatus try_emit_arm64_general(
         if (r < int_param_count) {
           dst.put_str(" = a");
           dst.put_u64_dec(r + 1u);
-        } else {
+        } else if ((no_init_gpr & (1u << r)) == 0u) {
           dst.put_str(" = 0");
         }
         dst.put_str(";\n");
@@ -14450,7 +14503,7 @@ HexStatus try_emit_arm64_general(
         if (r == 20u && orig_has_swift_self) dst.put_str(" = swift_self");
         else if (r == 21u && orig_has_swift_error) dst.put_str(" = swift_error");
         else if (r == 22u && orig_has_swift_async) dst.put_str(" = swift_async");
-        else dst.put_str(" = 0");
+        else if ((no_init_gpr & (1u << r)) == 0u) dst.put_str(" = 0");
         if (++grp == 4u) {
           dst.put_str(";\n");
           grp = 0u;
@@ -14465,7 +14518,7 @@ HexStatus try_emit_arm64_general(
         if (r < fp_param_count) {
           dst.put_str(" = fa");
           dst.put_u64_dec(r + 1u);
-        } else {
+        } else if ((no_init_fp & (1u << r)) == 0u) {
           dst.put_str(" = 0.0");
         }
         dst.put_str(";\n");
@@ -14485,15 +14538,17 @@ HexStatus try_emit_arm64_general(
             dst.put_u64_dec(r + 1u);
             dst.put_str(");\n");
           }
-        } else {
+        } else if ((no_init_q & (1u << r)) == 0u) {
           dst.put_str(" = 0;\n");
+        } else {
+          dst.put_str(";\n");
         }
       }
     }
   };
   const uint32_t decls_start_off = tb.len;
   const uint32_t decls_start_line = tb.line_no;
-  emit_local_decls(tb, ctx.uses_nzcv, ctx.gpr_used, ctx.fp_used, ctx.q_used);
+  emit_local_decls(tb, ctx.uses_nzcv, ctx.gpr_used, ctx.fp_used, ctx.q_used, orig_cc_mask, 0u, 0u, 0u);
 
   // Pass 2: Emit C body statements.
   const uint32_t body_start_off = tb.len;
@@ -14783,7 +14838,8 @@ HexStatus try_emit_arm64_general(
   simplify_idempotent_casts_in_body(tb, body_start_off);
   fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
 
-  // Post-structurize dead-local pruning: omit __hex_nzcv and unused zero-init scratch xN/dN.
+  // Post-structurize dead-local pruning: omit __hex_nzcv, unused __cc_K, unused xN/dN,
+  // and redundant `= 0` / `= 0.0` initializers for scratch registers unconditionally overwritten in entry block.
   if (!tb.overflow && body_start_off < tb.len) {
     auto is_id_ch = [](char ch) -> bool {
       return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
@@ -14791,6 +14847,7 @@ HexStatus try_emit_arm64_general(
     bool body_uses_nzcv = false;
     uint32_t body_gpr_used = 0u;
     uint32_t body_fp_used = 0u;
+    uint64_t body_cc_used = (cc_snap_count >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
     const char* bp = tb.data;
     const uint32_t blen = tb.len;
     for (uint32_t p = body_start_off; p < blen; ++p) {
@@ -14801,6 +14858,18 @@ HexStatus try_emit_arm64_general(
           starts_with(bp + p, 10u, "__hex_nzcv", 10u) &&
           (p + 10u == blen || !is_id_ch(bp[p + 10u]))) {
         body_uses_nzcv = true;
+      } else if (c == '_' && cc_snap_count > 0u && cc_snap_count < 64u &&
+                 p + 6u <= blen && starts_with(bp + p, 5u, "__cc_", 5u) &&
+                 bp[p + 5u] >= '0' && bp[p + 5u] <= '9') {
+        uint32_t cid = static_cast<uint32_t>(bp[p + 5u] - '0');
+        uint32_t q = p + 6u;
+        if (q < blen && bp[q] >= '0' && bp[q] <= '9') {
+          cid = cid * 10u + static_cast<uint32_t>(bp[q] - '0');
+          ++q;
+        }
+        if ((q == blen || !is_id_ch(bp[q])) && cid < 64u) {
+          body_cc_used |= (1ULL << cid);
+        }
       } else if ((c == 'x' || c == 'd') && p + 1u < blen && bp[p + 1u] >= '0' && bp[p + 1u] <= '9') {
         uint32_t reg = static_cast<uint32_t>(bp[p + 1u] - '0');
         uint32_t q = p + 2u;
@@ -14814,15 +14883,97 @@ HexStatus try_emit_arm64_general(
         }
       }
     }
+    uint32_t no_init_gpr = 0u;
+    uint32_t no_init_fp = 0u;
+    uint32_t no_init_q = 0u;
+    {
+      uint32_t seen_gpr = 0u, seen_fp = 0u, seen_q = 0u;
+      auto scan_uses = [&](uint32_t s, uint32_t e) {
+        for (uint32_t p = s; p < e; ++p) {
+          const char c = bp[p];
+          if ((c != 'x' && c != 'd' && c != 'q') || p + 1u >= e) continue;
+          if (p > s && is_id_ch(bp[p - 1u])) continue;
+          if (bp[p + 1u] < '0' || bp[p + 1u] > '9') continue;
+          uint32_t reg = static_cast<uint32_t>(bp[p + 1u] - '0');
+          uint32_t q = p + 2u;
+          if (q < e && bp[q] >= '0' && bp[q] <= '9') {
+            reg = reg * 10u + static_cast<uint32_t>(bp[q] - '0');
+            ++q;
+          }
+          if (q == e || !is_id_ch(bp[q])) {
+            if (c == 'x' && reg < 31u) seen_gpr |= (1u << reg);
+            else if (c == 'd' && reg < 32u) seen_fp |= (1u << reg);
+            else if (c == 'q' && reg < 32u) seen_q |= (1u << reg);
+          }
+        }
+      };
+      uint32_t cur = body_start_off;
+      while (cur < blen) {
+        uint32_t nl = cur;
+        while (nl < blen && bp[nl] != '\n') ++nl;
+        const uint32_t llen = nl - cur;
+        const uint32_t next_cur = (nl < blen) ? (nl + 1u) : blen;
+        if (llen == 0u) { cur = next_cur; continue; }
+        if (llen <= 4u || !starts_with(bp + cur, llen, "    ", 4u)) break;
+        const char* ln = bp + cur + 4u;
+        const uint32_t lnlen = llen - 4u;
+        if (ln[0] == '{' || ln[0] == '}' ||
+            starts_with(ln, lnlen, "if ", 3u) || starts_with(ln, lnlen, "else", 4u) ||
+            starts_with(ln, lnlen, "while", 5u) || starts_with(ln, lnlen, "do", 2u) ||
+            starts_with(ln, lnlen, "for", 3u) || starts_with(ln, lnlen, "switch", 6u) ||
+            starts_with(ln, lnlen, "case ", 5u) || starts_with(ln, lnlen, "default:", 8u) ||
+            starts_with(ln, lnlen, "goto ", 5u) || starts_with(ln, lnlen, "return", 6u)) {
+          break;
+        }
+        bool matched_assign = false;
+        if ((ln[0] == 'x' || ln[0] == 'd' || ln[0] == 'q') && lnlen >= 6u && ln[1] >= '0' && ln[1] <= '9') {
+          uint32_t reg = static_cast<uint32_t>(ln[1] - '0');
+          uint32_t r_end = 2u;
+          if (r_end < lnlen && ln[r_end] >= '0' && ln[r_end] <= '9') {
+            reg = reg * 10u + static_cast<uint32_t>(ln[r_end] - '0');
+            ++r_end;
+          }
+          if (r_end + 3u < lnlen && ln[r_end] == ' ' && ln[r_end + 1u] == '=' && ln[r_end + 2u] == ' ' && ln[lnlen - 1u] == ';') {
+            const uint32_t max_r = (ln[0] == 'x') ? 31u : 32u;
+            if (reg < max_r) {
+              matched_assign = true;
+              scan_uses(cur + 4u + r_end + 3u, cur + 4u + lnlen - 1u);
+              if (ln[0] == 'x') {
+                if ((seen_gpr & (1u << reg)) == 0u) no_init_gpr |= (1u << reg);
+                seen_gpr |= (1u << reg);
+              } else if (ln[0] == 'd') {
+                if ((seen_fp & (1u << reg)) == 0u) no_init_fp |= (1u << reg);
+                seen_fp |= (1u << reg);
+              } else {
+                if ((seen_q & (1u << reg)) == 0u) no_init_q |= (1u << reg);
+                seen_q |= (1u << reg);
+              }
+            }
+          }
+        }
+        if (!matched_assign) {
+          scan_uses(cur + 4u, nl);
+        }
+        cur = next_cur;
+      }
+    }
     const bool keep_nzcv = orig_uses_nzcv && body_uses_nzcv;
     const uint32_t param_gpr_mask = (int_param_count > 0u) ? ((1u << int_param_count) - 1u) : 0u;
     const uint32_t param_fp_mask = (fp_param_count > 0u) ? ((1u << fp_param_count) - 1u) : 0u;
     const uint32_t keep_gpr = orig_gpr_used & (body_gpr_used | param_gpr_mask);
     const uint32_t keep_fp = orig_fp_used & (body_fp_used | param_fp_mask);
-    if (keep_nzcv != orig_uses_nzcv || keep_gpr != orig_gpr_used || keep_fp != orig_fp_used) {
+    const uint64_t keep_cc = orig_cc_mask & body_cc_used;
+    no_init_gpr &= ~param_gpr_mask;
+    if (orig_has_swift_self) no_init_gpr &= ~(1u << 20u);
+    if (orig_has_swift_error) no_init_gpr &= ~(1u << 21u);
+    if (orig_has_swift_async) no_init_gpr &= ~(1u << 22u);
+    no_init_fp &= ~param_fp_mask;
+    no_init_q &= ~param_fp_mask;
+    if (keep_nzcv != orig_uses_nzcv || keep_gpr != orig_gpr_used || keep_fp != orig_fp_used ||
+        keep_cc != orig_cc_mask || no_init_gpr != 0u || no_init_fp != 0u || no_init_q != 0u) {
       char decl_buf[8192];
       TextBuf decl_tb{decl_buf, sizeof(decl_buf), 0u, 1u, false, nullptr, 0u, 0u};
-      emit_local_decls(decl_tb, keep_nzcv, keep_gpr, keep_fp, orig_q_used);
+      emit_local_decls(decl_tb, keep_nzcv, keep_gpr, keep_fp, orig_q_used, keep_cc, no_init_gpr, no_init_fp, no_init_q);
       const uint32_t old_decl_len = body_start_off - decls_start_off;
       const uint32_t old_decl_lines = body_start_line - decls_start_line;
       const uint32_t new_decl_lines = decl_tb.line_no - 1u;
