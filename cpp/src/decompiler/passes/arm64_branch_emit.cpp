@@ -586,8 +586,7 @@ static HexStatus try_emit_if_else(
   // Choose clean parameter/local type matching width & signedness so branch
   // conditions and returns need no redundant (uint32_t)/(uint64)/(int32_t) casts.
   const bool all_32 = !ret_is_64 && !cmp.is_64;
-  const bool all_64 = ret_is_64 && cmp.is_64;
-  const bool elide_cmp_cast = (all_32 || (all_64 && !cmp_signed));
+  const bool elide_cmp_cast = (all_32 || (cmp.is_64 && !cmp_signed));
   const char* param_ty = all_32 ? (cmp_signed ? "int32 " : "uint32_t ") : "uint64 ";
   const char* phi_ty = ret_is_64 ? "uint64 " : "int32 ";
 
@@ -802,8 +801,7 @@ static HexStatus try_emit_counting_while(
   w.init(text_buf, text_cap, lm_buf, lm_cap);
 
   const bool all_32 = !ret_is_64 && !cmp.is_64 && !body0.is_64 && !body1.is_64;
-  const bool all_64 = ret_is_64 && cmp.is_64;
-  const bool elide_cmp_cast = (all_32 || (all_64 && !cmp_signed));
+  const bool elide_cmp_cast = (all_32 || (cmp.is_64 && !cmp_signed));
   const char* loop_ty = all_32 ? (cmp_signed ? "int32 " : "uint32_t ") : "uint64 ";
 
   if (js_parity) {
