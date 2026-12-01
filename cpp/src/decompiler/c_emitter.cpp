@@ -587,7 +587,102 @@ struct EmitterCtx {
       return (is_c11_exact_expr(def.src0, target_w, target_s, depth + 1u) && is_matching_or_safe_imm(def.src1)) ||
              (is_c11_exact_expr(def.src1, target_w, target_s, depth + 1u) && is_matching_or_safe_imm(def.src0));
     }
+    if (def.op == CEMIT_IR_UNOP) {
+      const uint8_t sub = static_cast<uint8_t>(def.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+      if ((sub == CEMIT_UN_NEG || sub == CEMIT_UN_NOT) && normalize_width(def.width) == target_w) {
+        return is_c11_exact_expr(def.src0, target_w, target_s, depth + 1u);
+      }
+      if (sub == CEMIT_UN_LNOT) return target_w == 32u && target_s;
+    }
+    if (def.op == CEMIT_IR_SELECT) {
+      return is_c11_exact_expr(def.src1, target_w, target_s, depth + 1u) &&
+             is_c11_exact_expr(def.src2, target_w, target_s, depth + 1u);
+    }
     return false;
+  }
+
+  // Decompose an inlined `base + off` or `base - off` address into (base_vid, signed byte offset).
+  bool decompose_addr_offset(uint32_t addr_vid, uint32_t* out_base, int64_t* out_off) const {
+    if (!readable || addr_vid == CEMIT_IR_NO_VAL || addr_vid >= max_val_id) return false;
+    uint32_t cur = addr_vid;
+    for (uint32_t step = 0u; step < 4u; ++step) {
+      if (cur == CEMIT_IR_NO_VAL || cur >= max_val_id || def_inst[cur] < 0) return false;
+      if (inlined[cur] == 0u) return false;
+      const CEmitInst& ci = view.insts[def_inst[cur]];
+      if (ci.op == CEMIT_IR_COPY ||
+          (ci.op == CEMIT_IR_CAST && normalize_width(ci.width) == 64u) ||
+          (ci.op == CEMIT_IR_UNOP && (ci.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT &&
+           normalize_width(ci.width) == 64u)) {
+        cur = ci.src0;
+        continue;
+      }
+      if (ci.op == CEMIT_IR_BINOP && normalize_width(ci.width) == 64u) {
+        const uint8_t sub = static_cast<uint8_t>(ci.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+        uint64_t imm = 0u;
+        if (sub == CEMIT_BIN_ADD) {
+          if (is_const_imm(ci.src1, &imm) && imm != 0u) {
+            const int64_t soff = static_cast<int64_t>(imm);
+            if (soff >= -999LL && soff < 0x1000000LL) {
+              *out_base = strip_addr_cast(ci.src0);
+              *out_off = soff;
+              return true;
+            }
+          } else if (is_const_imm(ci.src0, &imm) && imm != 0u) {
+            const int64_t soff = static_cast<int64_t>(imm);
+            if (soff >= -999LL && soff < 0x1000000LL) {
+              *out_base = strip_addr_cast(ci.src1);
+              *out_off = soff;
+              return true;
+            }
+          }
+        } else if (sub == CEMIT_BIN_SUB && is_const_imm(ci.src1, &imm) && imm != 0u) {
+          const int64_t soff = -static_cast<int64_t>(imm);
+          if (soff >= -999LL && soff < 0x1000000LL) {
+            *out_base = strip_addr_cast(ci.src0);
+            *out_off = soff;
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
+  // Emit `((T *)base)[idx]` or `*(T *)&((uint8 *)base)[off]` for statement-level LOAD/STORE.
+  void emit_mem_lvalue(uint32_t addr_vid, uint8_t w, bool is_s) {
+    uint32_t base_vid = CEMIT_IR_NO_VAL;
+    int64_t byte_off = 0;
+    const uint8_t elem_bytes = static_cast<uint8_t>(w / 8u);
+    if (elem_bytes > 0u && decompose_addr_offset(addr_vid, &base_vid, &byte_off)) {
+      note_type(w, is_s);
+      if ((byte_off % static_cast<int64_t>(elem_bytes)) == 0) {
+        const int64_t idx = byte_off / static_cast<int64_t>(elem_bytes);
+        out.put_str("((");
+        out.put_str(type_name_for(w, is_s));
+        out.put_str(" *)");
+        emit_expr(base_vid, 14u);
+        out.put_str(")[");
+        out.put_i64_dec(idx);
+        out.put_char(']');
+        return;
+      }
+      note_type(8u, false);
+      out.put_str("*(");
+      out.put_str(type_name_for(w, is_s));
+      out.put_str(" *)&((uint8 *)");
+      emit_expr(base_vid, 14u);
+      out.put_str(")[");
+      out.put_i64_dec(byte_off);
+      out.put_char(']');
+      return;
+    }
+    note_type(w, is_s);
+    out.put_str("*(");
+    out.put_str(type_name_for(w, is_s));
+    out.put_str("*)(");
+    emit_expr(strip_addr_cast(addr_vid));
+    out.put_char(')');
   }
 
   bool is_const_imm(uint32_t vid, uint64_t* out_imm) const {
@@ -825,6 +920,7 @@ struct EmitterCtx {
     if (cw != bw || cs != is_s) return op_vid;
     uint8_t src_w = 0u;
     bool src_s = false;
+    if (is_c11_exact_expr(ci.src0, cw, cs)) return ci.src0;
     if (!get_value_type(ci.src0, &src_w, &src_s)) return op_vid;
     if (src_w == cw && src_s == cs) return ci.src0;
     return op_vid;
@@ -1196,6 +1292,49 @@ struct EmitterCtx {
         const uint8_t w = normalize_width(inst.width);
         const bool is_s = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
         note_type(w, is_s);
+        uint32_t base_vid = CEMIT_IR_NO_VAL;
+        int64_t byte_off = 0;
+        const uint8_t elem_bytes = static_cast<uint8_t>(w / 8u);
+        if (elem_bytes > 0u && decompose_addr_offset(inst.src0, &base_vid, &byte_off)) {
+          if (tok.invert) {
+            ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
+            if (!expr_stack.push_back(rp)) { out.oom = true; break; }
+          }
+          const bool aligned = (byte_off % static_cast<int64_t>(elem_bytes)) == 0;
+          const int64_t idx = aligned ? (byte_off / static_cast<int64_t>(elem_bytes)) : byte_off;
+          ExprTok rbr{}; rbr.kind = ExprTok::TOK_STR; rbr.str = "]";
+          ExprTok idx_tok{}; idx_tok.kind = ExprTok::TOK_IMM; idx_tok.width = 64u; idx_tok.is_signed = 1u; idx_tok.imm = static_cast<uint64_t>(idx);
+          ExprTok lbr{}; lbr.kind = ExprTok::TOK_STR; lbr.str = ")[";
+          ExprTok bval{}; bval.kind = ExprTok::TOK_VAL; bval.parent_prec = 14u; bval.val_id = base_vid;
+          if (!expr_stack.push_back(rbr) || !expr_stack.push_back(idx_tok) ||
+              !expr_stack.push_back(lbr) || !expr_stack.push_back(bval)) {
+            out.oom = true;
+            break;
+          }
+          if (aligned) {
+            ExprTok mid{}; mid.kind = ExprTok::TOK_STR; mid.str = " *)";
+            ExprTok tname{}; tname.kind = ExprTok::TOK_STR; tname.str = type_name_for(w, is_s);
+            ExprTok lp2{}; lp2.kind = ExprTok::TOK_STR; lp2.str = "((";
+            if (!expr_stack.push_back(mid) || !expr_stack.push_back(tname) || !expr_stack.push_back(lp2)) {
+              out.oom = true;
+              break;
+            }
+          } else {
+            note_type(8u, false);
+            ExprTok u8s{}; u8s.kind = ExprTok::TOK_STR; u8s.str = " *)&((uint8 *)";
+            ExprTok tname{}; tname.kind = ExprTok::TOK_STR; tname.str = type_name_for(w, is_s);
+            ExprTok star{}; star.kind = ExprTok::TOK_STR; star.str = "*(";
+            if (!expr_stack.push_back(u8s) || !expr_stack.push_back(tname) || !expr_stack.push_back(star)) {
+              out.oom = true;
+              break;
+            }
+          }
+          if (tok.invert) {
+            ExprTok lp{}; lp.kind = ExprTok::TOK_STR; lp.str = "!(";
+            if (!expr_stack.push_back(lp)) { out.oom = true; break; }
+          }
+          continue;
+        }
         if (tok.invert) {
           ExprTok rp{}; rp.kind = ExprTok::TOK_RPAREN;
           if (!expr_stack.push_back(rp)) { out.oom = true; break; }
@@ -1358,12 +1497,8 @@ struct EmitterCtx {
       if (inst.op == CEMIT_IR_STORE) {
         const uint8_t w = normalize_width(inst.width);
         const bool is_s = (inst.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
-        note_type(w, is_s);
-        out.put_str("*(");
-        out.put_str(type_name_for(w, is_s));
-        out.put_str("*)(");
-        emit_expr(strip_addr_cast(inst.src0));
-        out.put_str(") = ");
+        emit_mem_lvalue(inst.src0, w, is_s);
+        out.put_str(" = ");
         emit_expr(strip_sink_cast(inst.src1, w, is_s), 0u, false, readable && is_s, w);
         out.put_str(";\n");
         continue;
@@ -1488,12 +1623,7 @@ struct EmitterCtx {
         out.put_str(" = ");
 
         if (inst.op == CEMIT_IR_LOAD) {
-          note_type(w, is_s);
-          out.put_str("*(");
-          out.put_str(type_name_for(w, is_s));
-          out.put_str("*)(");
-          emit_expr(strip_addr_cast(inst.src0));
-          out.put_str(")");
+          emit_mem_lvalue(inst.src0, w, is_s);
         } else if (inst.op == CEMIT_IR_CONST) {
           out.put_imm(inst.imm, inst.width, is_s);
         } else if (inst.op == CEMIT_IR_COPY) {
