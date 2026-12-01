@@ -694,6 +694,8 @@ export class App {
     this._autoHudHideTimer = null;
     clearTimeout(this._autoHudPrepareTimer);
     this._autoHudPrepareTimer = null;
+    this._autoHudMaxFraction = 0;
+    this._autoHudProgressKey = null;
     if (this.dom?.stAuto?.classList?.contains?.('auto-hud')) this.dom.stAuto.remove?.();
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
@@ -1889,7 +1891,7 @@ export class App {
       if (st === 'running') {
         const done = Number(stages[id]?.completed || 0);
         const total = Number(stages[id]?.total || 0);
-        part = total > 0 ? Math.max(0.05, Math.min(0.95, done / total)) : 0.35;
+        part = total > 0 ? Math.max(0.05, Math.min(0.95, done / total)) : 0.05;
       } else if (st !== 'idle') {
         part = 1;
       }
@@ -1932,6 +1934,13 @@ export class App {
     if (fileInfo !== this._autoHudFileInfo) {
       this._autoHudFileInfo = fileInfo;
       this._autoHudOpenedAt = Date.now();
+      this._autoHudMaxFraction = 0;
+      this._autoHudProgressKey = null;
+    }
+    const progressKey = `${state?.binaryKey ?? ''}:${state?.generation ?? ''}`;
+    if (!hasFile || progressKey !== this._autoHudProgressKey) {
+      this._autoHudProgressKey = hasFile ? progressKey : null;
+      this._autoHudMaxFraction = 0;
     }
     const findingFunctions = this.store?.get?.('symbolsReady') === false;
     const stagedIdle = !state?.staged?.status || state.staged.status === 'idle';
@@ -1979,8 +1988,10 @@ export class App {
       this.dom.stAutoCancel.setAttribute('aria-label', pick('バックグラウンド解析を停止', 'Stop background analysis'));
     }
     const view = this._autoAnalysisStageView(state);
+    const fraction = Math.max(this._autoHudMaxFraction || 0, model.done ? 1 : view.fraction);
+    this._autoHudMaxFraction = fraction;
     if (this.dom.stAutoFill?.style) {
-      this.dom.stAutoFill.style.width = `${Math.round((model.done ? 1 : view.fraction) * 100)}%`;
+      this.dom.stAutoFill.style.width = `${Math.round(fraction * 100)}%`;
     }
     this._renderAutoHudSteps(view.items);
     // 終わったら少し見せてから、自動で引っ込める（同じ結果では二度と出さない）。
