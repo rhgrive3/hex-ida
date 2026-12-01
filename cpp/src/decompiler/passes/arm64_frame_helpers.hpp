@@ -194,11 +194,58 @@ inline bool decode_fp_imm_addr(
   return true;
 }
 
+// Decode 64-bit `sub sp, sp, #imm12{, lsl #12}` (fixed-frame prologue).
+inline bool decode_sub_sp_imm(uint32_t w, uint32_t* out_bytes) noexcept {
+  if ((w & 0xFF800000u) != 0xD1000000u) return false;
+  const uint32_t rn = (w >> 5u) & 31u;
+  const uint32_t rd = w & 31u;
+  if (rn != 31u || rd != 31u) return false;
+  const uint32_t imm12 = (w >> 10u) & 0xFFFu;
+  const uint32_t sh = (w >> 22u) & 1u;
+  const uint32_t bytes = sh ? (imm12 << 12u) : imm12;
+  if (bytes == 0u) return false;
+  if (out_bytes) *out_bytes = bytes;
+  return true;
+}
+
+// Decode 64-bit `add sp, sp, #imm12{, lsl #12}` (fixed-frame epilogue).
+inline bool decode_add_sp_sp_imm(uint32_t w, uint32_t* out_bytes) noexcept {
+  if ((w & 0xFF800000u) != 0x91000000u) return false;
+  const uint32_t rn = (w >> 5u) & 31u;
+  const uint32_t rd = w & 31u;
+  if (rn != 31u || rd != 31u) return false;
+  const uint32_t imm12 = (w >> 10u) & 0xFFFu;
+  const uint32_t sh = (w >> 22u) & 1u;
+  const uint32_t bytes = sh ? (imm12 << 12u) : imm12;
+  if (bytes == 0u) return false;
+  if (out_bytes) *out_bytes = bytes;
+  return true;
+}
+
+// Decode `add x29, sp, #imm12{, lsl #12}` (includes `mov x29, sp` when imm12 == 0).
+inline bool decode_set_fp_from_sp(uint32_t w, uint32_t* out_fp_off) noexcept {
+  uint8_t rd = 0u;
+  uint32_t imm = 0u;
+  if (!decode_add_sp_imm(w, &rd, &imm) || rd != 29u) return false;
+  if (out_fp_off) *out_fp_off = imm;
+  return true;
+}
+
+// Normalize a frame-pointer-relative offset (`x29 + fp_rel_off`) into the unified
+// entry-SP-relative signed coordinate (`sp_rel_off - frame_size`), where
+// `x29 == sp + fp_from_sp` and `sp == entry_sp - frame_size`.
+constexpr int64_t normalize_fp_offset_to_entry_sp(
+    int64_t fp_rel_off, int64_t fp_from_sp, int64_t frame_size) noexcept {
+  return (fp_from_sp - frame_size) + fp_rel_off;
+}
+
 // Emission classification for a stack web produced by `hex_stack_web_split`.
 enum class StackSlotEmitKind : uint8_t {
   Scalar = 0u,
   ByrefScalar = 1u,
   ArrayBuffer = 2u,
+  TypedArray = 3u,
+  StructLocal = 4u,
 };
 
 inline bool is_scalar_slot_width(uint16_t width_bytes) noexcept {
@@ -206,8 +253,30 @@ inline bool is_scalar_slot_width(uint16_t width_bytes) noexcept {
          width_bytes == 8u || width_bytes == 16u;
 }
 
+inline uint16_t decode_stack_web_elem_width(uint16_t web_flags) noexcept {
+  const uint16_t code = static_cast<uint16_t>(
+      (web_flags & HEX_STACK_WEB_ELEM_WIDTH_MASK) >> HEX_STACK_WEB_ELEM_WIDTH_SHIFT);
+  switch (code) {
+    case 1u: return 1u;
+    case 2u: return 2u;
+    case 3u: return 4u;
+    case 4u: return 8u;
+    case 5u: return 16u;
+    default: return 0u;
+  }
+}
+
 inline StackSlotEmitKind classify_stack_web_emit_kind(
     uint16_t web_flags, uint16_t width_bytes) noexcept {
+  if ((web_flags & HEX_STACK_WEB_FLAG_TYPED_ARRAY) != 0u) {
+    const uint16_t ew = decode_stack_web_elem_width(web_flags);
+    if (is_scalar_slot_width(ew) && width_bytes >= ew && (width_bytes % ew) == 0u) {
+      return StackSlotEmitKind::TypedArray;
+    }
+  }
+  if ((web_flags & HEX_STACK_WEB_FLAG_STRUCT_LOCAL) != 0u && width_bytes > 0u) {
+    return StackSlotEmitKind::StructLocal;
+  }
   if ((web_flags & HEX_STACK_WEB_FLAG_ARRAY_BUFFER) != 0u ||
       (web_flags & HEX_STACK_WEB_FLAG_PARTIAL_OVERLAP) != 0u ||
       (web_flags & HEX_STACK_WEB_FLAG_WIDTH_MISMATCH) != 0u) {
@@ -222,6 +291,121 @@ inline StackSlotEmitKind classify_stack_web_emit_kind(
   }
   return is_scalar_slot_width(width_bytes) ? StackSlotEmitKind::Scalar
                                            : StackSlotEmitKind::ArrayBuffer;
+}
+
+// Format typed local array name (`arr_<HEX>`, `arr_m<HEX>`).
+inline uint32_t format_typed_array_name(
+    int64_t signed_off, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const uint64_t mag = detail::abs_i64_u64(signed_off);
+  return detail::write_prefix_and_upper_hex(
+      signed_off < 0 ? "arr_m" : "arr_", mag, out, cap);
+}
+
+// Format C local typed array declaration (e.g. `uint32_t arr_10[12] = {0};`).
+inline uint32_t format_typed_array_decl(
+    int64_t signed_off, uint16_t elem_width, uint16_t total_bytes, bool is_signed,
+    char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u || !is_scalar_slot_width(elem_width) ||
+      total_bytes < elem_width || (total_bytes % elem_width) != 0u) {
+    if (out && cap > 0u) out[0] = '\0';
+    return 0u;
+  }
+  const char* ctype = nullptr;
+  switch (elem_width) {
+    case 1u:  ctype = is_signed ? "int8_t " : "uint8_t "; break;
+    case 2u:  ctype = is_signed ? "int16_t " : "uint16_t "; break;
+    case 4u:  ctype = is_signed ? "int32_t " : "uint32_t "; break;
+    case 8u:  ctype = is_signed ? "int64_t " : "uint64_t "; break;
+    case 16u: ctype = "uint128 "; break;
+    default:  out[0] = '\0'; return 0u;
+  }
+  char name[32];
+  const uint32_t nlen = format_typed_array_name(signed_off, name, sizeof(name));
+  if (nlen == 0u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  const uint32_t count = static_cast<uint32_t>(total_bytes / elem_width);
+  char digits[10];
+  uint32_t dn = 0u;
+  uint32_t v = count;
+  do {
+    digits[dn++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u && dn < 10u);
+  static constexpr char kSuffix[] = "] = {0};";
+  uint32_t tlen = 0u;
+  while (ctype[tlen] != '\0') ++tlen;
+  const uint32_t total = tlen + nlen + 1u + dn + 8u;
+  if (total + 1u > cap) {
+    out[0] = '\0';
+    return 0u;
+  }
+  uint32_t pos = 0u;
+  for (uint32_t i = 0u; i < tlen; ++i) out[pos++] = ctype[i];
+  for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+  out[pos++] = '[';
+  while (dn > 0u) out[pos++] = digits[--dn];
+  for (uint32_t i = 0u; i < 8u; ++i) out[pos++] = kSuffix[i];
+  out[pos] = '\0';
+  return pos;
+}
+
+// Format a constant-offset element access into a promoted TypedArray:
+// - ADDR_OF at base_off -> `arr_<HEX>`
+// - ADDR_OF at base_off + k*elem_width -> `&arr_<HEX>[k]`
+// - LOAD/STORE at base_off + k*elem_width -> `arr_<HEX>[k]`
+inline uint32_t format_typed_array_elem_access(
+    int64_t base_off, int64_t access_off, uint16_t elem_width, uint16_t total_bytes,
+    uint16_t access_kind, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u || !is_scalar_slot_width(elem_width)) {
+    if (out && cap > 0u) out[0] = '\0';
+    return 0u;
+  }
+  const int64_t rel = access_off - base_off;
+  if (rel < 0ll || rel >= static_cast<int64_t>(total_bytes) ||
+      (rel % static_cast<int64_t>(elem_width)) != 0ll) {
+    out[0] = '\0';
+    return 0u;
+  }
+  char name[32];
+  const uint32_t nlen = format_typed_array_name(base_off, name, sizeof(name));
+  if (nlen == 0u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  const uint32_t idx = static_cast<uint32_t>(rel / static_cast<int64_t>(elem_width));
+  if (access_kind == HEX_STACK_ACCESS_ADDR_OF && idx == 0u) {
+    if (nlen + 1u > cap) {
+      out[0] = '\0';
+      return 0u;
+    }
+    for (uint32_t i = 0u; i < nlen; ++i) out[i] = name[i];
+    out[nlen] = '\0';
+    return nlen;
+  }
+  char digits[10];
+  uint32_t dn = 0u;
+  uint32_t v = idx;
+  do {
+    digits[dn++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u && dn < 10u);
+  const bool need_amp = (access_kind == HEX_STACK_ACCESS_ADDR_OF);
+  const uint32_t total = (need_amp ? 1u : 0u) + nlen + 1u + dn + 1u;
+  if (total + 1u > cap) {
+    out[0] = '\0';
+    return 0u;
+  }
+  uint32_t pos = 0u;
+  if (need_amp) out[pos++] = '&';
+  for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+  out[pos++] = '[';
+  while (dn > 0u) out[pos++] = digits[--dn];
+  out[pos++] = ']';
+  out[pos] = '\0';
+  return pos;
 }
 
 // Format stack variable name with optional web_id suffix for split live ranges
@@ -308,9 +492,14 @@ inline uint32_t format_stack_slot_access(
     uint16_t width_bytes, char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
   if (!out || cap == 0u) return 0u;
   const StackSlotEmitKind kind = classify_stack_web_emit_kind(web_flags, width_bytes);
-  if (kind == StackSlotEmitKind::ArrayBuffer) {
+  if (kind == StackSlotEmitKind::ArrayBuffer || kind == StackSlotEmitKind::StructLocal) {
     out[0] = '\0';
     return 0u;
+  }
+  if (kind == StackSlotEmitKind::TypedArray) {
+    const uint16_t ew = decode_stack_web_elem_width(web_flags);
+    return format_typed_array_elem_access(
+        signed_off, signed_off, ew, width_bytes, access_kind, out, cap);
   }
   if (kind == StackSlotEmitKind::ByrefScalar &&
       access_kind == HEX_STACK_ACCESS_ADDR_OF) {
