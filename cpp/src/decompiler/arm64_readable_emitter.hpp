@@ -23,11 +23,18 @@ namespace decompiler {
 //     blocks, typedef __UINT*/__INT* preambles, and /* hex: ... */ comments).
 //  2. Applies linear, regex-free IDA-style readability rewrites outside string
 //     literals and comments:
+//       - Tracks declared local/parameter scalar types (fixed 64-entry table,
+//         zero heap allocs) and elides redundant same-type casts:
+//         (uint32_t)/(uint32) on u32, (int32_t)/(int) on s32,
+//         (uint64_t)/(uint64) on u64, (int64_t)/(__int64) on s64,
+//         and (const char *)"..." -> "..."
 //       - Strips (uintptr_t) casts everywhere
 //       - Collapses (uint64)(void *), (void *), (const void *), (size_t),
 //         (off_t) casts in call arguments
-//       - Cleans 0ULL -> 0, 1ULL -> 1, and return 0xFFFFFFFF / ~0ULL -> -1,
-//         return 0xFFFFFFFE -> -2
+//       - Cleans sign-bit idioms: (((uint32)x >> 31) & 1) != 0 -> x < 0
+//         (and == 0 -> x >= 0)
+//       - Cleans 0ULL -> 0, 1ULL -> 1, and 0xFFFFFFFF / ~0ULL -> -1,
+//         0xFFFFFFFE -> -2 in return statements, comparisons, and ternary arms
 //       - Simplifies if (v != 0) -> if (v) and if (v == 0) -> if (!v)
 //       - Strips redundant trailing register/stack-slot comments (// x0, // [sp+0x...])
 //
