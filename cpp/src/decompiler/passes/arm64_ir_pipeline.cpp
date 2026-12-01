@@ -2545,14 +2545,29 @@ static bool optimize_ssa(PipelineCtx& ctx) {
   };
   uint32_t* single_user_blk = ctx.scratch.alloc<uint32_t>(ni + 1u);
   uint8_t* used_by_phi = hex::arena_alloc_zeroed<uint8_t>(ctx.scratch, ni + 1u);
+  uint32_t* single_phi_dst_blk = ctx.scratch.alloc<uint32_t>(ni + 1u);
   uint8_t* no_inline = hex::arena_alloc_zeroed<uint8_t>(ctx.scratch, ni + 1u);
-  if (!single_user_blk || !used_by_phi || !no_inline) return false;
-  for (uint32_t i = 0u; i < ni; ++i) single_user_blk[i] = kNoVal;
+  uint32_t* blk_live_phis = hex::arena_alloc_zeroed<uint32_t>(ctx.scratch, nb + 1u);
+  if (!single_user_blk || !used_by_phi || !single_phi_dst_blk || !no_inline || !blk_live_phis) return false;
+  for (uint32_t i = 0u; i < ni; ++i) {
+    single_user_blk[i] = kNoVal;
+    single_phi_dst_blk[i] = kNoVal;
+  }
+  for (uint32_t i = 0u; i < ni; ++i) {
+    const IrInst& ins = ctx.insts[i];
+    if (!ins.dead && ins.op == OP_PHI && ins.block < nb) {
+      blk_live_phis[ins.block]++;
+    }
+  }
 
-  auto record_user = [&](uint32_t v, uint32_t user_blk, bool is_phi_user) {
+  auto record_user = [&](uint32_t v, uint32_t user_blk, bool is_phi_user, uint32_t phi_dst_blk = kNoVal) {
     if (v == kNoVal || v >= ni) return;
     add_use(v);
-    if (is_phi_user) used_by_phi[v] = 1u;
+    if (is_phi_user) {
+      used_by_phi[v] = 1u;
+      if (single_phi_dst_blk[v] == kNoVal) single_phi_dst_blk[v] = phi_dst_blk;
+      else if (single_phi_dst_blk[v] != phi_dst_blk) single_phi_dst_blk[v] = 0xFFFFFFFEu;
+    }
     if (single_user_blk[v] == kNoVal) single_user_blk[v] = user_blk;
     else if (single_user_blk[v] != user_blk) single_user_blk[v] = 0xFFFFFFFEu;
   };
@@ -2575,7 +2590,7 @@ static bool optimize_ssa(PipelineCtx& ctx) {
     if (ins.op == OP_PHI) {
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
         const PhiArg& pa = ctx.phi_args[ins.phi_off + k];
-        record_user(pa.val, pa.pred_blk, true);
+        record_user(pa.val, pa.pred_blk, true, ins.block);
       }
     }
   }
@@ -2621,7 +2636,20 @@ static bool optimize_ssa(PipelineCtx& ctx) {
     if (d2 > md) md = d2;
     depth[i] = static_cast<uint8_t>(md + 1u);
 
-    if (ins.use_count == 1u && !used_by_phi[i] && !no_inline[i] &&
+    auto reads_phi_in_blk = [&](auto& self, uint32_t vid, uint32_t target_blk, uint32_t dg) -> bool {
+      if (vid == kNoVal || vid >= ni || dg > 16u) return true;
+      const IrInst& vi = ctx.insts[vid];
+      if (vi.op == OP_PHI) return vi.block == target_blk;
+      if (vid != i && !vi.inlined) return false;
+      return (vi.src0 != kNoVal && self(self, vi.src0, target_blk, dg + 1u)) ||
+             (vi.src1 != kNoVal && self(self, vi.src1, target_blk, dg + 1u)) ||
+             (vi.src2 != kNoVal && self(self, vi.src2, target_blk, dg + 1u));
+    };
+    const bool phi_ok = !used_by_phi[i] ||
+        (single_phi_dst_blk[i] < nb &&
+         (blk_live_phis[single_phi_dst_blk[i]] == 1u ||
+          !reads_phi_in_blk(reads_phi_in_blk, i, single_phi_dst_blk[i], 0u)));
+    if (ins.use_count == 1u && phi_ok && !no_inline[i] &&
         single_user_blk[i] == ins.block && depth[i] <= kMaxInlineDepth) {
       ins.inlined = 1u;
     }
