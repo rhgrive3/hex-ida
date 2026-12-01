@@ -485,6 +485,7 @@ int32_t hex_region_promote_stack_webs(
   using hex::decompiler::passes::frame_util::StackSlotEmitKind;
   using hex::decompiler::passes::frame_util::classify_stack_web_emit_kind;
   using hex::decompiler::passes::frame_util::decode_stack_web_elem_width;
+  using hex::decompiler::passes::frame_util::format_aligned_struct_local_decl;
   using hex::decompiler::passes::frame_util::format_byref_scalar_decl;
   using hex::decompiler::passes::frame_util::format_typed_array_decl;
 
@@ -522,11 +523,9 @@ int32_t hex_region_promote_stack_webs(
             line,
             sizeof(line));
       } else if (kind == StackSlotEmitKind::StructLocal) {
-        line_len = format_typed_array_decl(
+        line_len = format_aligned_struct_local_decl(
             static_cast<int64_t>(entry.stack_offset),
-            1u,
             entry.width_bytes,
-            false,
             line,
             sizeof(line));
       } else {
@@ -574,6 +573,26 @@ uint32_t hex_region_format_stack_access(
       web->flags,
       access_kind,
       web->width_bytes,
+      out_buf,
+      out_buf_cap,
+      web->web_id);
+}
+
+HEX_WASM_EXPORT("hex_region_format_stack_access_uintptr")
+uint32_t hex_region_format_stack_access_uintptr(
+    const HexStackWebEntry* web,
+    uint16_t access_kind,
+    char* out_buf,
+    uint32_t out_buf_cap) {
+  if (web == nullptr || out_buf == nullptr || out_buf_cap == 0u) {
+    return 0u;
+  }
+  return hex::decompiler::passes::frame_util::format_stack_slot_access_ex(
+      static_cast<int64_t>(web->stack_offset),
+      web->flags,
+      access_kind,
+      web->width_bytes,
+      true,
       out_buf,
       out_buf_cap,
       web->web_id);
