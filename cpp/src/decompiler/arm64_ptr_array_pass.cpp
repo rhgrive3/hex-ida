@@ -1506,9 +1506,713 @@ static void sort_edits(Edit* edits, uint32_t count) {
   }
 }
 
-}  // namespace
 
-bool rewrite_typed_pointers_c(
+// ============================================================================
+// Pass B: C11-provably-safe redundant cast elimination (in-place, zero-heap)
+// ============================================================================
+
+struct CastType {
+  bool valid;
+  bool is_ptr;
+  bool is_void_ptr;
+  bool is_const;
+  bool is_float;
+  bool is_uintptr;
+  uint8_t size;
+  SignKind sign_kind;
+};
+
+static bool parse_cast_type(const char* src, Slice raw, CastType* out) {
+  *out = CastType{};
+  Slice s = trim_slice(src, raw.off, raw.off + raw.len);
+  if (s.len == 0u) return false;
+
+  // Strip leading storage/qualifier keywords for declaration return/local types
+  for (;;) {
+    if (s.len > 7u && slice_starts_with(src, s, "static") && is_ws(src[s.off + 6u])) {
+      s = trim_slice(src, s.off + 6u, s.off + s.len);
+      continue;
+    }
+    if (s.len > 7u && slice_starts_with(src, s, "inline") && is_ws(src[s.off + 6u])) {
+      s = trim_slice(src, s.off + 6u, s.off + s.len);
+      continue;
+    }
+    if (s.len > 7u && slice_starts_with(src, s, "extern") && is_ws(src[s.off + 6u])) {
+      s = trim_slice(src, s.off + 6u, s.off + s.len);
+      continue;
+    }
+    break;
+  }
+  if (s.len == 0u) return false;
+
+  if (src[s.off + s.len - 1u] == '*') {
+    Slice before = trim_slice(src, s.off, s.off + s.len - 1u);
+    if (before.len == 0u || src[before.off + before.len - 1u] == '*') return false;
+    if (norm_type_eq(src, before, "void")) {
+      out->valid = true;
+      out->is_ptr = true;
+      out->is_void_ptr = true;
+      out->size = 8u;
+      return true;
+    }
+    if (norm_type_eq(src, before, "const void")) {
+      out->valid = true;
+      out->is_ptr = true;
+      out->is_void_ptr = true;
+      out->is_const = true;
+      out->size = 8u;
+      return true;
+    }
+    ElemTypeInfo et{};
+    if (!parse_elem_type(src, before, &et)) return false;
+    out->valid = true;
+    out->is_ptr = true;
+    out->is_const = et.is_const;
+    out->is_float = et.is_float;
+    out->size = et.size;
+    out->sign_kind = et.sign_kind;
+    return true;
+  }
+
+  ElemTypeInfo et{};
+  if (!parse_elem_type(src, s, &et)) return false;
+  out->valid = true;
+  out->is_ptr = false;
+  out->is_const = et.is_const;
+  out->is_float = et.is_float;
+  out->is_uintptr = norm_type_eq(src, et.base_type, "uintptr_t");
+  out->size = et.size;
+  out->sign_kind = et.sign_kind;
+  return true;
+}
+
+static inline bool same_cast_type(const CastType& a, const CastType& b) {
+  if (!a.valid || !b.valid) return false;
+  if (a.is_ptr != b.is_ptr) return false;
+  if (a.is_ptr) {
+    if (a.is_void_ptr != b.is_void_ptr) return false;
+    if (a.is_const != b.is_const) return false;
+    if (a.is_void_ptr) return true;
+  }
+  return a.size == b.size && a.is_float == b.is_float && a.sign_kind == b.sign_kind;
+}
+
+struct DeclVar {
+  Slice name;
+  CastType type;
+};
+
+static int32_t find_decl_var(const char* src, const DeclVar* vars, uint32_t count, Slice name) {
+  for (uint32_t i = 0u; i < count; ++i) {
+    if (slice_eq(src, vars[i].name, name)) return static_cast<int32_t>(i);
+  }
+  return -1;
+}
+
+static void collect_all_decl_vars(
+    const char* src,
+    const FuncSpan& span,
+    CastType* out_ret_type,
+    DeclVar* vars,
+    uint32_t* var_count) {
+  *out_ret_type = CastType{};
+  *var_count = 0u;
+
+  // 1. Return type from signature head
+  {
+    Slice head = trim_slice(src, span.sig_start, span.sig_open_paren);
+    uint32_t id_end = head.off + head.len;
+    uint32_t id_start = id_end;
+    while (id_start > head.off && is_ident_char(src[id_start - 1u])) --id_start;
+    if (id_start > head.off) {
+      Slice ret_s = trim_slice(src, head.off, id_start);
+      parse_cast_type(src, ret_s, out_ret_type);
+    }
+  }
+
+  // 2. Signature parameters
+  {
+    Slice inner = trim_slice(src, span.sig_open_paren + 1u, span.sig_close_paren);
+    if (inner.len > 0u && !slice_eq_cstr(src, inner, "void")) {
+      uint32_t p = inner.off;
+      uint32_t end = inner.off + inner.len;
+      while (p < end && *var_count < kMaxVars) {
+        uint32_t seg = p;
+        uint32_t d = 0u;
+        while (p < end) {
+          char c = src[p];
+          if (c == '(' || c == '[') ++d;
+          else if (c == ')' || c == ']') { if (d > 0u) --d; }
+          else if (d == 0u && c == ',') break;
+          ++p;
+        }
+        Slice param = trim_slice(src, seg, p);
+        if (p < end && src[p] == ',') ++p;
+        if (param.len == 0u || slice_eq_cstr(src, param, "...")) continue;
+        uint32_t pend = param.off + param.len;
+        uint32_t id_start = pend;
+        while (id_start > param.off && is_ident_char(src[id_start - 1u])) --id_start;
+        Slice name = {id_start, pend - id_start};
+        if (!is_simple_ident(src, name)) continue;
+        Slice ty = trim_slice(src, param.off, id_start);
+        CastType ct{};
+        if (parse_cast_type(src, ty, &ct)) {
+          vars[(*var_count)++] = {name, ct};
+        }
+      }
+    }
+  }
+
+  // 3. Top-level local declarations (supports both single `T v = ...;` and multi `T v1, v2;`)
+  uint32_t pos = span.body_open_brace + 1u;
+  uint32_t end = span.body_close_brace;
+  uint32_t brace_depth = 1u;
+  while (pos < end && *var_count < kMaxVars) {
+    uint32_t line_start = pos;
+    uint32_t line_end = pos;
+    while (line_end < end && src[line_end] != '\n') ++line_end;
+    pos = (line_end < end) ? (line_end + 1u) : end;
+
+    uint32_t code_end = line_end;
+    for (uint32_t i = line_start; i < line_end; ++i) {
+      if (src[i] == '/' && i + 1u < line_end && src[i + 1u] == '/') {
+        code_end = i;
+        break;
+      }
+    }
+    Slice line = trim_slice(src, line_start, code_end);
+    uint32_t ld = brace_depth;
+    for (uint32_t i = line.off; i < line.off + line.len; ++i) {
+      if (src[i] == '{') ++brace_depth;
+      else if (src[i] == '}' && brace_depth > 0u) --brace_depth;
+    }
+    if (ld < 1u || line.len < 4u || src[line.off + line.len - 1u] != ';') continue;
+
+    Slice stmt = trim_slice(src, line.off, line.off + line.len - 1u);
+    if (stmt.len == 0u) continue;
+
+    // Split top-level declarators on ','
+    // First find the base type prefix from the first declarator (up to first ident before ',' or '=' or '[')
+    uint32_t first_stop = stmt.off + stmt.len;
+    {
+      uint32_t d = 0u;
+      for (uint32_t i = stmt.off; i < stmt.off + stmt.len; ++i) {
+        char c = src[i];
+        if (c == '(' || c == '[' || c == '{') ++d;
+        else if (c == ')' || c == ']' || c == '}') { if (d > 0u) --d; }
+        else if (d == 0u && (c == ',' || c == '=')) {
+          if (c == '=' && i + 1u < stmt.off + stmt.len && src[i + 1u] == '=') { ++i; continue; }
+          first_stop = i;
+          break;
+        }
+      }
+    }
+    Slice first_lhs = trim_slice(src, stmt.off, first_stop);
+    if (first_lhs.len == 0u || src[first_lhs.off + first_lhs.len - 1u] == ']') continue;
+    uint32_t fend = first_lhs.off + first_lhs.len;
+    uint32_t fid_start = fend;
+    while (fid_start > first_lhs.off && is_ident_char(src[fid_start - 1u])) --fid_start;
+    Slice first_name = {fid_start, fend - fid_start};
+    if (!is_simple_ident(src, first_name)) continue;
+    Slice base_ty = trim_slice(src, first_lhs.off, fid_start);
+    CastType base_ct{};
+    if (!parse_cast_type(src, base_ty, &base_ct)) continue;
+
+    {
+      int32_t existing = find_decl_var(src, vars, *var_count, first_name);
+      if (existing < 0) {
+        if (*var_count < kMaxVars) vars[(*var_count)++] = {first_name, base_ct};
+      } else if (!same_cast_type(vars[existing].type, base_ct)) {
+        vars[existing].type.valid = false;
+      }
+    }
+
+    // If multi-declarator (`T v1, v2, v3;` where base_ct is non-pointer), register remaining identifiers
+    if (!base_ct.is_ptr && first_stop < stmt.off + stmt.len && src[first_stop] == ',') {
+      uint32_t p = first_stop + 1u;
+      uint32_t send = stmt.off + stmt.len;
+      while (p < send && *var_count < kMaxVars) {
+        uint32_t seg = p;
+        uint32_t d = 0u;
+        while (p < send) {
+          char c = src[p];
+          if (c == '(' || c == '[' || c == '{') ++d;
+          else if (c == ')' || c == ']' || c == '}') { if (d > 0u) --d; }
+          else if (d == 0u && c == ',') break;
+          ++p;
+        }
+        Slice item = trim_slice(src, seg, p);
+        if (p < send && src[p] == ',') ++p;
+        // Strip optional `= init`
+        uint32_t eq = item.off + item.len;
+        for (uint32_t j = item.off; j < item.off + item.len; ++j) {
+          if (src[j] == '=') { eq = j; break; }
+        }
+        Slice nm = trim_slice(src, item.off, eq);
+        if (is_simple_ident(src, nm) && find_decl_var(src, vars, *var_count, nm) < 0) {
+          vars[(*var_count)++] = {nm, base_ct};
+        }
+      }
+    }
+  }
+}
+
+static bool is_varargs_callee(const char* src, Slice fn) {
+  return slice_eq_cstr(src, fn, "printf") ||
+         slice_eq_cstr(src, fn, "fprintf") ||
+         slice_eq_cstr(src, fn, "sprintf") ||
+         slice_eq_cstr(src, fn, "snprintf") ||
+         slice_eq_cstr(src, fn, "scanf") ||
+         slice_eq_cstr(src, fn, "fscanf") ||
+         slice_eq_cstr(src, fn, "sscanf") ||
+         slice_eq_cstr(src, fn, "__printf_chk") ||
+         slice_eq_cstr(src, fn, "__fprintf_chk") ||
+         slice_eq_cstr(src, fn, "__sprintf_chk") ||
+         slice_eq_cstr(src, fn, "__snprintf_chk") ||
+         slice_eq_cstr(src, fn, "open") ||
+         slice_eq_cstr(src, fn, "openat") ||
+         slice_eq_cstr(src, fn, "ioctl") ||
+         slice_eq_cstr(src, fn, "fcntl") ||
+         slice_eq_cstr(src, fn, "execl") ||
+         slice_eq_cstr(src, fn, "execlp") ||
+         slice_eq_cstr(src, fn, "execle");
+}
+
+// Check if position `pos` inside the body is directly inside a varargs function call argument list.
+static bool inside_varargs_call(const char* src, uint32_t body_start, uint32_t pos) {
+  uint32_t depth = 0u;
+  for (uint32_t i = pos; i > body_start; --i) {
+    char c = src[i - 1u];
+    if (c == ';') return false;
+    if (c == ')') {
+      ++depth;
+    } else if (c == '(') {
+      if (depth > 0u) {
+        --depth;
+      } else {
+        uint32_t fn_end = i - 1u;
+        while (fn_end > body_start && is_space(src[fn_end - 1u])) --fn_end;
+        uint32_t fn_start = fn_end;
+        while (fn_start > body_start && is_ident_char(src[fn_start - 1u])) --fn_start;
+        if (fn_end > fn_start && is_varargs_callee(src, {fn_start, fn_end - fn_start})) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Parse the unary/primary operand immediately following a cast `(T)` at `op_start`.
+enum class OpKind : uint8_t {
+  NONE = 0,
+  IDENT,
+  INT_LIT,
+  PAREN_EXPR,
+  CAST_PREFIX,
+  SUBSCRIPT,
+};
+
+struct CastOperand {
+  OpKind kind;
+  uint32_t start;
+  uint32_t end;
+  uint32_t base_end;
+  uint64_t lit_val;
+  bool has_postfix;
+  CastType next_cast;
+};
+
+static CastOperand inspect_cast_operand(const char* src, uint32_t body_end, uint32_t op_start) {
+  CastOperand op{};
+  uint32_t p = op_start;
+  while (p < body_end && is_ws(src[p])) ++p;
+  if (p >= body_end) return op;
+  op.start = p;
+
+  if (src[p] == '(') {
+    uint32_t close = match_delim(src, body_end, p, '(', ')');
+    if (close >= body_end) return op;
+    Slice inner = trim_slice(src, p + 1u, close);
+    CastType ct{};
+    if (parse_cast_type(src, inner, &ct)) {
+      // Check that something follows this inner cast (not a parenthesized type without operand)
+      uint32_t after = close + 1u;
+      while (after < body_end && is_ws(src[after])) ++after;
+      if (after < body_end && (is_alpha(src[after]) || is_digit(src[after]) || src[after] == '(' || src[after] == '*')) {
+        op.kind = OpKind::CAST_PREFIX;
+        op.end = close + 1u;
+        op.next_cast = ct;
+        return op;
+      }
+    }
+    op.kind = OpKind::PAREN_EXPR;
+    op.end = close + 1u;
+    uint32_t after = op.end;
+    while (after < body_end && is_space(src[after])) ++after;
+    if (after < body_end && (src[after] == '[' || src[after] == '(' || src[after] == '.' ||
+                             (src[after] == '-' && after + 1u < body_end && src[after + 1u] == '>'))) {
+      op.has_postfix = true;
+    }
+    return op;
+  }
+
+  if (is_alpha(src[p])) {
+    uint32_t q = p + 1u;
+    while (q < body_end && is_ident_char(src[q])) ++q;
+    Slice id = {p, q - p};
+    if (is_keyword(src, id)) return op;
+    op.kind = OpKind::IDENT;
+    op.end = q;
+    uint32_t after = q;
+    while (after < body_end && is_space(src[after])) ++after;
+    if (after < body_end && src[after] == '[') {
+      uint32_t close_br = match_delim(src, body_end, after, '[', ']');
+      if (close_br < body_end) {
+        uint32_t post = close_br + 1u;
+        while (post < body_end && is_space(src[post])) ++post;
+        bool chained = (post < body_end &&
+                        (src[post] == '[' || src[post] == '(' || src[post] == '.' ||
+                         (src[post] == '-' && post + 1u < body_end && src[post + 1u] == '>')));
+        if (!chained) {
+          op.kind = OpKind::SUBSCRIPT;
+          op.base_end = q;
+          op.end = close_br + 1u;
+          return op;
+        }
+      }
+      op.has_postfix = true;
+    } else if (after < body_end &&
+               (src[after] == '(' || src[after] == '.' ||
+                (src[after] == '-' && after + 1u < body_end && src[after + 1u] == '>') ||
+                (src[after] == '+' && after + 1u < body_end && src[after + 1u] == '+') ||
+                (src[after] == '-' && after + 1u < body_end && src[after + 1u] == '-'))) {
+      op.has_postfix = true;
+    }
+    return op;
+  }
+
+  if (is_digit(src[p])) {
+    uint32_t q = p;
+    while (q < body_end && (is_ident_char(src[q]) || src[q] == '.')) ++q;
+    uint64_t val = 0ULL;
+    if (parse_u64_lit(src, {p, q - p}, &val)) {
+      op.kind = OpKind::INT_LIT;
+      op.end = q;
+      op.lit_val = val;
+      return op;
+    }
+  }
+  return op;
+}
+
+// Check if `s` contains any pointer cast or `&` (conservative guard against pointer-to-int warnings).
+static bool expr_may_be_pointer(const char* src, Slice s, const DeclVar* vars, uint32_t var_count) {
+  Slice inner = strip_outer_parens(src, s);
+  if (is_simple_ident(src, inner)) {
+    int32_t vi = find_decl_var(src, vars, var_count, inner);
+    return vi < 0 || vars[vi].type.is_ptr;
+  }
+  uint32_t end = inner.off + inner.len;
+  for (uint32_t i = inner.off; i < end; ++i) {
+    char c = src[i];
+    if (c == '&') {
+      // Allow bitwise `&` / logical `&&` when preceded by operand, reject unary `&var`
+      uint32_t b = i;
+      while (b > inner.off && is_space(src[b - 1u])) --b;
+      if (b == inner.off || src[b - 1u] == '(' || src[b - 1u] == ',') return true;
+    }
+    if (c == '(' && i + 2u < end) {
+      uint32_t close = match_delim(src, end, i, '(', ')');
+      if (close < end) {
+        CastType ct{};
+        if (parse_cast_type(src, trim_slice(src, i + 1u, close), &ct) && ct.is_ptr) {
+          // Allow deref `*(T *)...`, reject bare `(T *)...`
+          uint32_t b = i;
+          while (b > inner.off && is_space(src[b - 1u])) --b;
+          if (b == inner.off || src[b - 1u] != '*') return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// In-place / buffer-to-buffer Pass B: removes C11-provably redundant casts.
+// Safe when `in == dst` because every removal strictly shrinks the text (`write_pos < read_pos`).
+static bool strip_redundant_casts_pass_b(
+    const char* in,
+    uint32_t in_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len,
+    bool readable_mode) {
+  if (!in || in_len == 0u || !dst || dst_cap <= in_len) return false;
+
+  FuncSpan span{};
+  if (!find_function_span(in, in_len, &span)) return false;
+
+  CastType ret_type{};
+  DeclVar dvars[kMaxVars];
+  uint32_t dvar_count = 0u;
+  collect_all_decl_vars(in, span, &ret_type, dvars, &dvar_count);
+
+  const uint32_t body_start = span.body_open_brace + 1u;
+  const uint32_t body_end = span.body_close_brace;
+
+  // Record cast-removal spans [start, end) (and whether a space is needed to separate adjacent idents).
+  struct StripSpan {
+    uint32_t start;
+    uint32_t end;
+    bool insert_space;
+  };
+  StripSpan strips[kMaxEdits];
+  uint32_t strip_count = 0u;
+
+  for (uint32_t i = body_start; i < body_end && strip_count < kMaxEdits; ++i) {
+    char c = in[i];
+    if (c == '"' || c == '\'') {
+      char q = c;
+      ++i;
+      while (i < body_end) {
+        if (in[i] == '\\') { i += 2u; continue; }
+        if (in[i] == q) break;
+        ++i;
+      }
+      continue;
+    }
+    if (c == '/' && i + 1u < body_end && in[i + 1u] == '/') {
+      i += 2u;
+      while (i < body_end && in[i] != '\n') ++i;
+      continue;
+    }
+    if (c == '/' && i + 1u < body_end && in[i + 1u] == '*') {
+      i += 2u;
+      while (i + 1u < body_end && !(in[i] == '*' && in[i + 1u] == '/')) ++i;
+      ++i;
+      continue;
+    }
+    if (c != '(') continue;
+
+    // Must not be a function call `foo(...)` or deref `*(T *)...`
+    if (i > body_start && is_ident_char(in[i - 1u])) continue;
+    uint32_t prev_nb = i;
+    while (prev_nb > body_start && is_space(in[prev_nb - 1u])) --prev_nb;
+    if (prev_nb > body_start && in[prev_nb - 1u] == '*') continue;
+    if (has_unsafe_left_context(in, body_start, i)) continue;
+
+    uint32_t close = match_delim(in, body_end, i, '(', ')');
+    if (close >= body_end) continue;
+
+    CastType ct{};
+    if (!parse_cast_type(in, trim_slice(in, i + 1u, close), &ct)) continue;
+
+    uint32_t after_cast = close + 1u;
+    while (after_cast < body_end && is_space(in[after_cast])) ++after_cast;
+    if (after_cast >= body_end) continue;
+
+    // Never turn `a / (int)*p` into `a / *p` if directly after `/` with no space (`a/*p`)
+    if (i > body_start && in[i - 1u] == '/' && in[after_cast] == '*') continue;
+
+    CastOperand op = inspect_cast_operand(in, body_end, after_cast);
+    if (op.kind == OpKind::NONE) continue;
+
+    bool should_strip = false;
+
+    // Rule B1: Duplicate identical cast `(T)(T)expr` -> `(T)expr`
+    if (op.kind == OpKind::CAST_PREFIX && same_cast_type(ct, op.next_cast)) {
+      should_strip = true;
+    }
+
+    // Rule B2: Identity cast on already-typed variable/param `(T)v` -> `v`
+    if (!should_strip && op.kind == OpKind::IDENT && !op.has_postfix) {
+      int32_t vi = find_decl_var(in, dvars, dvar_count, {op.start, op.end - op.start});
+      if (vi >= 0) {
+        const CastType& vt = dvars[vi].type;
+        if (same_cast_type(ct, vt) && (readable_mode || vt.is_ptr || vt.size >= 4u)) {
+          should_strip = true;
+        } else if (ct.is_uintptr && !vt.is_ptr && !vt.is_float && vt.size == 8u && vt.sign_kind == SignKind::UNSIGNED) {
+          // Rule B5a: `(uintptr_t)v` where `v` is already `uint64_t` / `uint64` / `size_t` / `uintptr_t`
+          should_strip = true;
+        } else if (ct.is_uintptr && vt.is_ptr) {
+          // Rule B5b: `(uintptr_t)p == 0` / `(uintptr_t)p != 0` null comparison on typed pointer
+          uint32_t a = op.end;
+          while (a < body_end && is_space(in[a])) ++a;
+          if (a + 1u < body_end && (in[a] == '=' || in[a] == '!') && in[a + 1u] == '=') {
+            uint32_t r = a + 2u;
+            while (r < body_end && is_space(in[r])) ++r;
+            uint32_t r_end = r;
+            while (r_end < body_end && is_ident_char(in[r_end])) ++r_end;
+            uint64_t lit = 0ULL;
+            Slice rhs = {r, r_end - r};
+            if (slice_eq_cstr(in, rhs, "NULL") || (parse_u64_lit(in, rhs, &lit) && lit == 0ULL)) {
+              should_strip = true;
+            }
+          }
+        }
+      }
+    }
+
+    // Rule B2b: Identity cast on typed pointer/array subscript `(T)p[i]` -> `p[i]`
+    if (!should_strip && op.kind == OpKind::SUBSCRIPT && !ct.is_ptr && (readable_mode || ct.size >= 4u)) {
+      int32_t vi = find_decl_var(in, dvars, dvar_count, {op.start, op.base_end - op.start});
+      if (vi >= 0 && dvars[vi].type.is_ptr && !dvars[vi].type.is_void_ptr) {
+        const CastType& pt = dvars[vi].type;
+        if (pt.size == ct.size && pt.is_float == ct.is_float && pt.sign_kind == ct.sign_kind) {
+          should_strip = true;
+        }
+      }
+    }
+
+    // Rule B3: Context-safe integer literal cast `(T)L` -> `L`
+    if (!should_strip && op.kind == OpKind::INT_LIT && !ct.is_ptr && !ct.is_float &&
+        op.lit_val <= 0x7FFFFFFFULL && !inside_varargs_call(in, body_start, i)) {
+      uint32_t after_lit = op.end;
+      while (after_lit < body_end && is_space(in[after_lit])) ++after_lit;
+      // NEVER strip cast on LHS of shift (`(uint64_t)1 << n`)!
+      bool is_shift_lhs = (after_lit + 1u < body_end &&
+                           ((in[after_lit] == '<' && in[after_lit + 1u] == '<') ||
+                            (in[after_lit] == '>' && in[after_lit + 1u] == '>')));
+      if (!is_shift_lhs) {
+        // (a) RHS of shift (`x << (uint32_t)2` / `x >> (int)4`)
+        if (op.lit_val < 64ULL && prev_nb >= body_start + 2u &&
+            ((in[prev_nb - 1u] == '<' && in[prev_nb - 2u] == '<') ||
+             (in[prev_nb - 1u] == '>' && in[prev_nb - 2u] == '>'))) {
+          should_strip = true;
+        }
+        // (b) Standalone array index `arr[(uint64_t)0]`
+        if (!should_strip && prev_nb > body_start && in[prev_nb - 1u] == '[' &&
+            after_lit < body_end && in[after_lit] == ']') {
+          should_strip = true;
+        }
+        // (c) Standalone RHS of `=`, or standalone `return (T)L;`
+        if (!should_strip && after_lit < body_end && in[after_lit] == ';') {
+          if (prev_nb > body_start && in[prev_nb - 1u] == '=' &&
+              (prev_nb < body_start + 2u || (in[prev_nb - 2u] != '=' && in[prev_nb - 2u] != '!' &&
+                                             in[prev_nb - 2u] != '<' && in[prev_nb - 2u] != '>'))) {
+            should_strip = true;
+          } else if (prev_nb >= body_start + 6u) {
+            uint32_t kw_start = prev_nb;
+            while (kw_start > body_start && is_ident_char(in[kw_start - 1u])) --kw_start;
+            if (slice_eq_cstr(in, {kw_start, prev_nb - kw_start}, "return")) {
+              should_strip = true;
+            }
+          }
+        }
+        // (d) Comparison or +/- against a declared variable of the exact same type (`x == (uint32_t)0`, `x + (uint32_t)1`)
+        if (!should_strip && prev_nb >= body_start + 2u) {
+          uint32_t op_start = prev_nb;
+          bool is_cmp_or_add = false;
+          if ((in[prev_nb - 1u] == '=' && (in[prev_nb - 2u] == '=' || in[prev_nb - 2u] == '!' ||
+                                           in[prev_nb - 2u] == '<' || in[prev_nb - 2u] == '>'))) {
+            op_start = prev_nb - 2u;
+            is_cmp_or_add = true;
+          } else if (in[prev_nb - 1u] == '<' || in[prev_nb - 1u] == '>' ||
+                     in[prev_nb - 1u] == '+' || in[prev_nb - 1u] == '-') {
+            if (prev_nb < body_start + 2u || in[prev_nb - 2u] != in[prev_nb - 1u]) {
+              op_start = prev_nb - 1u;
+              is_cmp_or_add = true;
+            }
+          }
+          if (is_cmp_or_add && after_lit < body_end &&
+              (in[after_lit] == ')' || in[after_lit] == ';' || in[after_lit] == ',' ||
+               in[after_lit] == '&' || in[after_lit] == '|')) {
+            uint32_t lhs_end = op_start;
+            while (lhs_end > body_start && is_space(in[lhs_end - 1u])) --lhs_end;
+            uint32_t lhs_start = lhs_end;
+            while (lhs_start > body_start && is_ident_char(in[lhs_start - 1u])) --lhs_start;
+            if (lhs_end > lhs_start) {
+              int32_t vi = find_decl_var(in, dvars, dvar_count, {lhs_start, lhs_end - lhs_start});
+              if (vi >= 0) {
+                const CastType& vt = dvars[vi].type;
+                if ((same_cast_type(ct, vt) && vt.size >= 4u) ||
+                    (vt.is_ptr && (in[op_start] == '+' || in[op_start] == '-' ||
+                                   (op.lit_val == 0ULL && (in[op_start] == '=' || in[op_start] == '!'))))) {
+                  should_strip = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Rule B4 & B6: Outermost redundant cast on `return (R)expr;` or `v = (T)expr;` / `T v = (T)expr;`
+    if (!should_strip && !ct.is_ptr && (op.kind == OpKind::IDENT || op.kind == OpKind::PAREN_EXPR) && !op.has_postfix) {
+      uint32_t after_op = op.end;
+      while (after_op < body_end && is_space(in[after_op])) ++after_op;
+      if (after_op < body_end && in[after_op] == ';') {
+        // Check `return (R)expr;`
+        if (ret_type.valid && same_cast_type(ct, ret_type) && prev_nb >= body_start + 6u) {
+          uint32_t kw_start = prev_nb;
+          while (kw_start > body_start && is_ident_char(in[kw_start - 1u])) --kw_start;
+          if (slice_eq_cstr(in, {kw_start, prev_nb - kw_start}, "return")) {
+            if (!expr_may_be_pointer(in, {op.start, op.end - op.start}, dvars, dvar_count)) {
+              should_strip = true;
+            }
+          }
+        }
+        // Check `v = (T)expr;` or `T v = (T)expr;`
+        if (!should_strip && prev_nb > body_start && in[prev_nb - 1u] == '=' &&
+            (prev_nb < body_start + 2u || (in[prev_nb - 2u] != '=' && in[prev_nb - 2u] != '!' &&
+                                           in[prev_nb - 2u] != '<' && in[prev_nb - 2u] != '>' &&
+                                           in[prev_nb - 2u] != '+' && in[prev_nb - 2u] != '-' &&
+                                           in[prev_nb - 2u] != '*' && in[prev_nb - 2u] != '/' &&
+                                           in[prev_nb - 2u] != '&' && in[prev_nb - 2u] != '|' &&
+                                           in[prev_nb - 2u] != '^'))) {
+          uint32_t lhs_end = prev_nb - 1u;
+          while (lhs_end > body_start && is_space(in[lhs_end - 1u])) --lhs_end;
+          uint32_t lhs_start = lhs_end;
+          while (lhs_start > body_start && is_ident_char(in[lhs_start - 1u])) --lhs_start;
+          if (lhs_end > lhs_start) {
+            int32_t vi = find_decl_var(in, dvars, dvar_count, {lhs_start, lhs_end - lhs_start});
+            if (vi >= 0 && same_cast_type(ct, dvars[vi].type) &&
+                !expr_may_be_pointer(in, {op.start, op.end - op.start}, dvars, dvar_count)) {
+              should_strip = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (should_strip) {
+      bool need_space = (i > body_start && is_ident_char(in[i - 1u]) && is_ident_char(in[after_cast]));
+      strips[strip_count++] = {i, after_cast, need_space};
+      i = after_cast - 1u;
+    }
+  }
+
+  if (strip_count == 0u) return false;
+
+  // Single linear emission pass (safe in-place when in == dst since write_pos <= read_pos).
+  uint32_t w = 0u;
+  uint32_t cursor = 0u;
+  for (uint32_t s = 0u; s < strip_count; ++s) {
+    const StripSpan& st = strips[s];
+    if (st.start < cursor) continue;
+    uint32_t copy_len = st.start - cursor;
+    if (in != dst || w != cursor) {
+      for (uint32_t k = 0u; k < copy_len; ++k) dst[w++] = in[cursor + k];
+    } else {
+      w += copy_len;
+    }
+    if (st.insert_space) dst[w++] = ' ';
+    cursor = st.end;
+  }
+  if (cursor < in_len) {
+    uint32_t tail_len = in_len - cursor;
+    if (in != dst || w != cursor) {
+      for (uint32_t k = 0u; k < tail_len; ++k) dst[w++] = in[cursor + k];
+    } else {
+      w += tail_len;
+    }
+  }
+  dst[w] = '\0';
+  *out_len = w;
+  return true;
+}
+
+static bool rewrite_ptr_array_pass_a(
     const char* src,
     uint32_t src_len,
     char* dst,
@@ -1828,6 +2532,38 @@ bool rewrite_typed_pointers_c(
   out.data[out.len] = '\0';
   *out_len = out.len;
   return true;
+}
+
+}  // namespace
+
+bool rewrite_typed_pointers_c(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len,
+    bool readable_mode) {
+  if (out_len) *out_len = 0u;
+  if (!src || src_len == 0u || !dst || dst_cap == 0u || !out_len) return false;
+
+  uint32_t mid_len = 0u;
+  const bool pass_a_changed = rewrite_ptr_array_pass_a(src, src_len, dst, dst_cap, &mid_len, readable_mode);
+  if (pass_a_changed) {
+    uint32_t final_len = mid_len;
+    if (strip_redundant_casts_pass_b(dst, mid_len, dst, dst_cap, &final_len, readable_mode)) {
+      *out_len = final_len;
+    } else {
+      *out_len = mid_len;
+    }
+    return true;
+  }
+
+  uint32_t final_len = 0u;
+  if (strip_redundant_casts_pass_b(src, src_len, dst, dst_cap, &final_len, readable_mode)) {
+    *out_len = final_len;
+    return true;
+  }
+  return false;
 }
 
 }  // namespace decompiler
