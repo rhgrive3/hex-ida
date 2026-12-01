@@ -542,39 +542,50 @@ struct EmitterCtx {
     return false;
   }
 
-  // Return true if `vid` evaluates in C11 to an expression whose static C type is already 32-bit unsigned (`uint32`).
-  // Used in readable mode to avoid wrapping `(uint32)(u32_a + u32_b)` on 32-bit unsigned arithmetic/bitwise ops.
-  bool is_c11_u32_expr(uint32_t vid, uint32_t depth = 0u) const {
-    if (depth >= 6u || vid == CEMIT_IR_NO_VAL || vid >= max_val_id || def_inst[vid] < 0) return false;
-    const CEmitInst& def = view.insts[def_inst[vid]];
-    if (inlined[vid] == 0u) {
-      if (def.op == CEMIT_IR_PARAM || def.op == CEMIT_IR_CONST) return false;
-      return normalize_width(def.width) == 32u && (def.flags & CEMIT_IR_FLAG_SIGNED) == 0u;
+  // Return true if `vid` evaluates in C11 to an expression whose static C type is already `(target_w, target_s)`.
+  // Used in readable mode to elide redundant `(uint32)/(int32)/(uint64)/(int64)` wraps on typed expressions.
+  bool is_c11_exact_expr(uint32_t vid, uint8_t target_w, bool target_s, uint32_t depth = 0u) const {
+    if (depth >= 6u || (target_w != 32u && target_w != 64u) ||
+        vid == CEMIT_IR_NO_VAL || vid >= max_val_id || def_inst[vid] < 0) {
+      return false;
     }
-    if (def.op == CEMIT_IR_COPY) return is_c11_u32_expr(def.src0, depth + 1u);
+    const CEmitInst& def = view.insts[def_inst[vid]];
+    if (def.op == CEMIT_IR_PARAM) {
+      return target_w == 64u && !target_s;
+    }
+    if (inlined[vid] == 0u) {
+      if (def.op == CEMIT_IR_CONST) return false;
+      return normalize_width(def.width) == target_w && ((def.flags & CEMIT_IR_FLAG_SIGNED) != 0u) == target_s;
+    }
+    if (def.op == CEMIT_IR_COPY) return is_c11_exact_expr(def.src0, target_w, target_s, depth + 1u);
+    if (def.op == CEMIT_IR_CMP) return target_w == 32u && target_s;
     if (def.op == CEMIT_IR_LOAD || def.op == CEMIT_IR_CAST) {
-      return normalize_width(def.width) == 32u && (def.flags & CEMIT_IR_FLAG_SIGNED) == 0u;
+      return normalize_width(def.width) == target_w && ((def.flags & CEMIT_IR_FLAG_SIGNED) != 0u) == target_s;
     }
     if (def.op == CEMIT_IR_UNOP && (def.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT) {
-      return normalize_width(def.width) == 32u;
+      return normalize_width(def.width) == target_w && !target_s;
     }
-    if (def.op == CEMIT_IR_BINOP && normalize_width(def.width) == 32u) {
+    if (def.op == CEMIT_IR_BINOP && normalize_width(def.width) == target_w) {
       const uint8_t sub = static_cast<uint8_t>(def.flags & CEMIT_IR_FLAG_SUBOP_MASK);
-      const bool is_s = (def.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
-      if (is_s && sub != CEMIT_BIN_AND && sub != CEMIT_BIN_OR && sub != CEMIT_BIN_XOR &&
-          sub != CEMIT_BIN_SHL && sub != CEMIT_BIN_SHR) {
+      const bool bin_s = (def.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+      if (target_s) {
+        if (!bin_s) return false;
+      } else if (bin_s && sub != CEMIT_BIN_AND && sub != CEMIT_BIN_OR && sub != CEMIT_BIN_XOR &&
+                 sub != CEMIT_BIN_SHL && sub != CEMIT_BIN_SHR) {
         return false;
       }
       if (sub == CEMIT_BIN_SHL || sub == CEMIT_BIN_SHR) {
-        return is_c11_u32_expr(def.src0, depth + 1u);
+        return is_c11_exact_expr(def.src0, target_w, target_s, depth + 1u);
       }
-      auto is_u32_or_small_imm = [&](uint32_t op_v) -> bool {
-        if (is_c11_u32_expr(op_v, depth + 1u)) return true;
+      auto is_matching_or_safe_imm = [&](uint32_t op_v) -> bool {
+        if (is_c11_exact_expr(op_v, target_w, target_s, depth + 1u)) return true;
         uint64_t imm = 0u;
-        return is_const_imm(op_v, &imm) && imm <= 0xffffffffULL;
+        if (!is_const_imm(op_v, &imm)) return false;
+        if (target_s) return imm <= 0x7fffffffULL;
+        return (target_w == 32u) ? (imm <= 0xffffffffULL) : (imm < 0x80000000ULL);
       };
-      return (is_c11_u32_expr(def.src0, depth + 1u) && is_u32_or_small_imm(def.src1)) ||
-             (is_c11_u32_expr(def.src1, depth + 1u) && is_u32_or_small_imm(def.src0));
+      return (is_c11_exact_expr(def.src0, target_w, target_s, depth + 1u) && is_matching_or_safe_imm(def.src1)) ||
+             (is_c11_exact_expr(def.src1, target_w, target_s, depth + 1u) && is_matching_or_safe_imm(def.src0));
     }
     return false;
   }
@@ -1044,7 +1055,7 @@ struct EmitterCtx {
           bool src_s = false;
           uint64_t cimm = 0u;
           if ((get_value_type(un_src, &src_w, &src_s) && src_w == w && !src_s) ||
-              (w == 32u && is_c11_u32_expr(un_src)) ||
+              ((w == 32u || w == 64u) && is_c11_exact_expr(un_src, w, false)) ||
               ((w == 32u || w == 64u) && is_const_imm(un_src, &cimm) && cimm < 0x80000000ULL)) {
             ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = tok.parent_prec; inner.invert = tok.invert; inner.val_id = un_src;
             if (!expr_stack.push_back(inner)) out.oom = true;
@@ -1114,7 +1125,7 @@ struct EmitterCtx {
           uint8_t src_w = 0u;
           bool src_s = false;
           if ((get_value_type(cast_src, &src_w, &src_s) && src_w == w && src_s == is_s) ||
-              (!is_s && w == 32u && is_c11_u32_expr(cast_src))) {
+              ((w == 32u || w == 64u) && is_c11_exact_expr(cast_src, w, is_s))) {
             ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = tok.parent_prec; inner.invert = tok.invert; inner.is_signed = is_s ? 1u : 0u; inner.width = w; inner.val_id = cast_src;
             if (!expr_stack.push_back(inner)) out.oom = true;
             continue;
@@ -1513,7 +1524,7 @@ struct EmitterCtx {
             bool src_s = false;
             const bool have_src_t = get_value_type(un_src, &src_w, &src_s);
             if ((have_src_t && src_w == w && !src_s) ||
-                (w == 32u && is_c11_u32_expr(un_src)) ||
+                ((w == 32u || w == 64u) && is_c11_exact_expr(un_src, w, false)) ||
                 (!already_declared && (w < 64u || (have_src_t && (!src_s || src_w >= w))))) {
               elided_zext = true;
             }
@@ -1552,7 +1563,7 @@ struct EmitterCtx {
             uint64_t cimm = 0u;
             const bool have_src_t = get_value_type(cast_src, &src_w, &src_s);
             if ((have_src_t && src_w == w && src_s == is_s) ||
-                (!is_s && w == 32u && is_c11_u32_expr(cast_src)) ||
+                ((w == 32u || w == 64u) && is_c11_exact_expr(cast_src, w, is_s)) ||
                 (!already_declared && (w < 64u || !have_src_t || !src_s || src_w >= w || is_s)) ||
                 (!is_s && (w == 32u || w == 64u) && is_const_imm(cast_src, &cimm) && cimm < 0x80000000ULL)) {
               elided = true;
@@ -2266,13 +2277,28 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
           } else if (readable_mode && dinst.op == CEMIT_IR_LOAD && def_idx < i) {
             // Safe to fold single-use LOAD into its consumer ONLY if consumer will not be re-inlined past a hazard,
             // and no intervening STORE or CALL can alias.
-            const bool consumer_stays_anchored =
+            bool consumer_stays_anchored =
                 is_terminator(inst.op) || inst.op == CEMIT_IR_STORE || inst.op == CEMIT_IR_CALL ||
                 inst.dst == CEMIT_IR_NO_VAL || inst.dst >= max_val ||
                 def_count[inst.dst] != 1u || use_count[inst.dst] != 1u;
+            uint32_t hazard_end = i;
+            if (!consumer_stays_anchored && is_pure_inlineable(inst)) {
+              // Check if `inst` is consumed by a terminator/STORE in the same block with no intervening STORE/CALL.
+              for (uint32_t j = i + 1u; j < r.end; ++j) {
+                const CEmitInst& uinst = view->insts[j];
+                if (is_dead_inst(uinst) || dead_inst[j] != 0u) continue;
+                if (uinst.src0 == inst.dst || uinst.src1 == inst.dst || uinst.src2 == inst.dst) {
+                  if (is_terminator(uinst.op) || uinst.op == CEMIT_IR_STORE || uinst.op == CEMIT_IR_CALL) {
+                    consumer_stays_anchored = true;
+                    hazard_end = j;
+                  }
+                  break;
+                }
+              }
+            }
             bool mem_hazard = !consumer_stays_anchored;
             if (!mem_hazard) {
-              for (uint32_t mid = def_idx + 1u; mid < i; ++mid) {
+              for (uint32_t mid = def_idx + 1u; mid < hazard_end; ++mid) {
                 const CEmitInst& mins = view->insts[mid];
                 if (is_dead_inst(mins) || dead_inst[mid] != 0u) continue;
                 if (mins.op == CEMIT_IR_STORE || mins.op == CEMIT_IR_CALL) {

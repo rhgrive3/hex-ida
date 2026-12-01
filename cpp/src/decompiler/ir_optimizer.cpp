@@ -798,7 +798,30 @@ HexStatus optimize_ir(
               }
             } else if (sub == HEX_IR_UN_SEXT32) {
               // sext32(sext32(x)) -> mov(sext32(x))
-              if (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_SEXT32) {
+              // sext32(cmp) -> mov(cmp), sext32(and(x, mask<=0x7fffffff)) -> mov(and),
+              // sext32(lsr64(x, sh>=33)) -> mov(lsr64) (bit 31 is guaranteed 0).
+              bool already_sext32 = (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_SEXT32) ||
+                                    (def.op == HEX_IR_OP_CMP);
+              if (!already_sext32 && def.op == HEX_IR_OP_BIN) {
+                const uint16_t dsub = static_cast<uint16_t>(def.flags & 0x0fu);
+                const bool dw32 = (def.flags & HEX_IR_FLAG_WIDTH32) != 0u;
+                const uint32_t da0 = fn.inst_ssa_arg0[di];
+                const uint32_t da1 = fn.inst_ssa_arg1[di];
+                const bool dlhs_c = (da0 != kNone && da0 < val_count && is_const[da0]);
+                const bool drhs_c = (da1 != kNone && da1 < val_count && is_const[da1]) || (da1 == kNone);
+                const uint64_t dlv = dlhs_c ? const_val[da0] : 0ULL;
+                const uint64_t drv = (da1 != kNone && da1 < val_count && is_const[da1])
+                                         ? const_val[da1]
+                                         : def.imm64_or_sym;
+                if (dsub == HEX_IR_BIN_AND &&
+                    ((drhs_c && drv <= 0x7fffffffULL) || (dlhs_c && dlv <= 0x7fffffffULL))) {
+                  already_sext32 = true;
+                } else if (!dw32 && dsub == HEX_IR_BIN_LSR && drhs_c &&
+                           (static_cast<uint32_t>(drv) & 63u) >= 33u) {
+                  already_sext32 = true;
+                }
+              }
+              if (already_sext32) {
                 rewrite_to_mov(fn, i, resolved_a0);
                 ++iter_changes;
                 ++stats.algebraic_simplifications;
