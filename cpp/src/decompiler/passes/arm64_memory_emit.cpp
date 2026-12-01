@@ -251,7 +251,7 @@ bool emit_expr_iterative(Arena& arena,
           if (!append_u64_dec(out, static_cast<uint64_t>(ip) + 1ULL)) return false;
           if (!append_ch(out, ']')) return false;
         } else {
-          if (!append_cstr(out, e.bits == 32u ? "((uint32_t *)a" : "((uint64 *)a")) return false;
+          if (!append_cstr(out, e.bits == 32u ? "((uint32_t *)(uintptr_t)a" : "((uint64 *)(uintptr_t)a")) return false;
           if (!append_u64_dec(out, static_cast<uint64_t>(bp) + 1ULL)) return false;
           if (!append_cstr(out, ")[a")) return false;
           if (!append_u64_dec(out, static_cast<uint64_t>(ip) + 1ULL)) return false;
