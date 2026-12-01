@@ -1317,12 +1317,49 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
 
 function formatCStringBytes(bytes, startOff, maxEnd, escape = true) {
   let end = startOff;
+  let hasUtf8 = false;
   while (end < maxEnd && bytes[end] !== 0) {
     const ch = bytes[end];
-    if (ch !== 0x09 && ch !== 0x0a && ch !== 0x0d && (ch < 0x20 || ch > 0x7e)) return null;
-    end++;
+    if (ch === 0x09 || ch === 0x0a || ch === 0x0d || (ch >= 0x20 && ch <= 0x7e)) {
+      end++;
+      continue;
+    }
+    // Validate strict UTF-8 multi-byte sequences (2..4 bytes, no overlongs/surrogates)
+    if (ch >= 0xC2 && ch <= 0xDF && end + 1 < maxEnd && (bytes[end + 1] & 0xC0) === 0x80) {
+      hasUtf8 = true; end += 2; continue;
+    }
+    if (ch >= 0xE0 && ch <= 0xEF && end + 2 < maxEnd && (bytes[end + 1] & 0xC0) === 0x80 && (bytes[end + 2] & 0xC0) === 0x80) {
+      const b1 = bytes[end + 1];
+      if ((ch === 0xE0 && b1 < 0xA0) || (ch === 0xED && b1 >= 0xA0)) return null;
+      hasUtf8 = true; end += 3; continue;
+    }
+    if (ch >= 0xF0 && ch <= 0xF4 && end + 3 < maxEnd && (bytes[end + 1] & 0xC0) === 0x80 && (bytes[end + 2] & 0xC0) === 0x80 && (bytes[end + 3] & 0xC0) === 0x80) {
+      const b1 = bytes[end + 1];
+      if ((ch === 0xF0 && b1 < 0x90) || (ch === 0xF4 && b1 >= 0x90)) return null;
+      hasUtf8 = true; end += 4; continue;
+    }
+    return null;
   }
   if (end >= maxEnd || bytes[end] !== 0) return null;
+  if (hasUtf8 && (end - startOff) < 4) return null;
+  if (hasUtf8) {
+    let decoded;
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(startOff, end));
+    } catch { return null; }
+    if (!escape) return decoded;
+    let s = '';
+    for (let k = 0; k < decoded.length; k++) {
+      const c = decoded[k];
+      if (c === '\\') s += '\\\\';
+      else if (c === '"') s += '\\"';
+      else if (c === '\n') s += '\\n';
+      else if (c === '\r') s += '\\r';
+      else if (c === '\t') s += '\\t';
+      else s += c;
+    }
+    return s;
+  }
   let s = '';
   for (let k = startOff; k < end; k++) {
     const ch = bytes[k];
