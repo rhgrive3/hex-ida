@@ -141,7 +141,18 @@ bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi) noexcep
   if (depth != 0) return false;
   while (p > 0u && is_ascii_ws(s[p - 1u])) --p;
   if (p == 0u) return false;
-  if (s[p - 1u] == ')') return true;
+  if (s[p - 1u] == ')') {
+    uint32_t q = p - 1u;
+    int32_t pd = 1;
+    bool has_fnptr = false;
+    while (q > 0u && pd > 0) {
+      --q;
+      if (s[q] == ')') ++pd;
+      else if (s[q] == '(') --pd;
+      if (q + 2u < p && s[q] == '(' && s[q + 1u] == '*') has_fnptr = true;
+    }
+    return has_fnptr;
+  }
   if (contains_lit(s, len, "__hex_")) return false;
   if (!is_ident_char(s[p - 1u])) return false;
   uint32_t id_start = p - 1u;
@@ -1170,7 +1181,13 @@ uint32_t hex_classify_section(
       eq_lit(sec_name, sec_len, "__const") ||
       eq_lit(sec_name, sec_len, "__ustring") ||
       eq_lit(sec_name, sec_len, "__oslog");
-  if (!is_zerofill && !is_exec) {
+  const bool macho_ro_override = !has_elf_meta && !is_zerofill &&
+      ((hints & HEX_SEC_HINT_WRITABLE_TRUE) == 0u) &&
+      (eq_lit(sec_name, sec_len, "__cstring") ||
+       eq_lit(sec_name, sec_len, "__const") ||
+       eq_lit(sec_name, sec_len, "__ustring") ||
+       eq_lit(sec_name, sec_len, "__oslog"));
+  if (!is_zerofill && (!is_exec || macho_ro_override)) {
     if (has_elf_meta) {
       const bool elf_w = (elf_flags & 0x1ULL) != 0ULL;
       const bool elf_a = (elf_flags == 0ULL) || ((elf_flags & 0x2ULL) != 0ULL);

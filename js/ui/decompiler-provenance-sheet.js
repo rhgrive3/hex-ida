@@ -35,6 +35,22 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     return sheet;
   }
   try {
+    if (app?.store?.get?.('symbolsReady') === false && app?.analysisBaseSymbolsReady) {
+      let onAbort = null;
+      try {
+        await Promise.race([
+          Promise.resolve(app.analysisBaseSymbolsReady).catch(() => {}),
+          new Promise((resolve) => {
+            if (controller.signal.aborted) { resolve(); return; }
+            onAbort = resolve;
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+      }
+      if (!isCurrent()) return sheet;
+    }
     const snapshot = await api.snapshot({ signal:controller.signal });
     if (!isCurrent()) return sheet;
     const query = await api.decompile(snapshot, address, { signal:controller.signal });

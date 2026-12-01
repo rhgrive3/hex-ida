@@ -203,9 +203,14 @@ static bool decode_mov_reg64(uint32_t w, uint32_t* rd, uint32_t* rm) {
 }
 
 // Strict 64-bit ADRP Rd, #imm: op=1, 10000.
-static bool decode_adrp(uint32_t w, uint32_t* rd) {
+static bool decode_adrp_page(uint32_t w, uint64_t pc, uint32_t* rd, uint64_t* out_page) {
   if ((w & 0x9F000000u) != 0x90000000u) return false;
   *rd = w & 31u;
+  const uint32_t immlo = (w >> 29) & 0x3u;
+  const uint32_t immhi = (w >> 5) & 0x7FFFFu;
+  int64_t imm21 = static_cast<int64_t>((immhi << 2) | immlo);
+  if ((imm21 & (1LL << 20)) != 0) imm21 |= ~((1LL << 21) - 1);
+  *out_page = (pc & ~0xFFFULL) + static_cast<uint64_t>(imm21 << 12);
   return true;
 }
 
@@ -326,6 +331,7 @@ HexStatus try_emit_arm64_frame_bl(
 
   FrameBlPattern pat = FrameBlPattern::None;
   uint64_t bl_target = 0ULL;
+  uint64_t arg0_addr = 0ULL;
   uint64_t post_add_imm = 0ULL;
   uint64_t spill_const = 0ULL;
   uint64_t spill_sp_rel_u64 = 0ULL;
@@ -333,11 +339,13 @@ HexStatus try_emit_arm64_frame_bl(
   if (word_count == 7u) {
     // Pattern 1: adrp x0; add x0, x0, #imm; bl target
     uint32_t adrp_rd = 31u;
+    uint64_t adrp_page = 0ULL;
     uint32_t add_rd = 31u, add_rn = 31u;
     uint64_t add_imm = 0ULL;
-    if (decode_adrp(words[2], &adrp_rd) && adrp_rd == 0u &&
+    if (decode_adrp_page(words[2], base_addr + 8ULL, &adrp_rd, &adrp_page) && adrp_rd == 0u &&
         decode_add_imm64(words[3], &add_rd, &add_rn, &add_imm) && add_rd == 0u && add_rn == 0u &&
         decode_bl_target(words[4], base_addr + 16ULL, &bl_target)) {
+      arg0_addr = adrp_page + add_imm;
       pat = FrameBlPattern::AdrpAddBl;
     }
   } else if (word_count == 8u) {
@@ -439,6 +447,10 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
+    w.append_str("    uint64 x0;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+
     // Statements
     w.append_str("    local_m");
     w.append_u64_hex(slot0, true);
@@ -450,6 +462,13 @@ HexStatus try_emit_arm64_frame_bl(
     w.append_u64_hex(slot1, true);
     w.append_str(" = local_x30;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+
+    w.append_str("    x0 = 0x");
+    w.append_u64_hex(arg0_addr, true);
+    w.append_str("ULL;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 8ULL);
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 12ULL);
     cur_line++;
 
     w.append_str("    call_42 = sub_");
@@ -468,6 +487,12 @@ HexStatus try_emit_arm64_frame_bl(
     w.append_str("    uint64 call_66;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
+    w.append_str("    uint64 x0;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+    w.append_str("    uint64 x1;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
 
     // Statements
     w.append_str("    local_m");
@@ -482,6 +507,12 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
+    w.append_str("    x0 = a2;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 8ULL);
+    cur_line++;
+    w.append_str("    x1 = a3;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 12ULL);
+    cur_line++;
     w.append_str("    call_66 = sub_");
     w.append_u64_hex(bl_target, true);
     w.append_str("(/* arguments unknown */);\n");
@@ -510,6 +541,9 @@ HexStatus try_emit_arm64_frame_bl(
     cur_line++;
 
     w.append_str("    uint64 call_95;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+    w.append_str("    uint64 x0;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
@@ -543,13 +577,18 @@ HexStatus try_emit_arm64_frame_bl(
     push_linemap(lm_buf, &lm_count, cur_line, base_addr);
     cur_line++;
 
+    w.append_str("    x0 = local_p");
+    w.append_u64_hex(spill_sp_rel_u64, true);
+    w.append_str(";\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr + 20ULL);
+    cur_line++;
     w.append_str("    call_95 = sub_");
     w.append_u64_hex(bl_target, true);
     w.append_str("(/* arguments unknown */);\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 24ULL);
     cur_line++;
 
-    w.append_str("    local_p");
+    w.append_str("    var_");
     w.append_u64_hex(spill_sp_rel_u64, true);
     w.append_str(" = call_95;\n");
     push_linemap(lm_buf, &lm_count, cur_line, base_addr + 28ULL);

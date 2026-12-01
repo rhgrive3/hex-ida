@@ -20,7 +20,7 @@ const MAX_LOOKUP_PARSE_CACHE = 512;
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const HAS_LETTER_DIGIT_PCT_RE = /[\p{L}\p{N}%]/u;
-const LITERAL_ADDR_RE = /\b(?:0[xX]|global_)([0-9A-Fa-f]{3,16})(?:[uU]?[lL]{0,2})\b/g;
+const LITERAL_ADDR_RE = /\b(?:0[xX]|global_)([0-9A-Fa-f]{3,16})[uUlL]*\b/g;
 const C_ESCAPE_NEEDED_RE = /[\\"\n\r\t]/;
 const C_ESCAPE_GLOBAL_RE = /[\\"\n\r\t]/g;
 const C_ESCAPE_MAP = {
@@ -125,7 +125,7 @@ function getRegionIndex(regions) {
   const entries = [];
   for (let i = 0; i < regions.length; i++) {
     const r = regions[i];
-    if (!r || r.exec || r.write || r.zerofill || r.truncated) continue;
+    if (!r || (r.exec && r.cstrings !== true) || r.write || r.zerofill || r.truncated) continue;
     const start = toBig(r.vmAddr ?? r.addr ?? r.vaddr);
     const size = toBig(r.size);
     const off = toBig(r.fileOffset ?? r.offset);
@@ -229,7 +229,7 @@ export function stringLookup(map) {
       if (parseCache.has(addr)) {
         v = parseCache.get(addr);
       } else {
-        const cleaned = addr.replace(GLOBAL_PREFIX_RE, '0x').replace(INT_SUFFIX_RE, '');
+        const cleaned = addr.trim().replace(GLOBAL_PREFIX_RE, '0x').replace(INT_SUFFIX_RE, '');
         v = toBig(cleaned);
         if (parseCache.size >= MAX_LOOKUP_PARSE_CACHE) parseCache.clear();
         parseCache.set(addr, v);

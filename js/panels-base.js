@@ -242,11 +242,7 @@ export function showFunctionSummary(app, row) {
   const sheet = new Sheet(t('functions.summaryTitle'), {
     onClose: () => controller.abort('function-summary-closed'),
   });
-  const status = el('div', 'hint', t('functions.analyzing'));
-  const bar = el('div', 'progress');
-  const fill = el('i');
-  bar.append(fill);
-  sheet.body.append(bar, status);
+  const box = progressBox(sheet.body, t('functions.analyzing'));
 
   const epoch = app.backend.gen;
   const sliceIndex = app.store?.get?.('sliceIndex');
@@ -254,18 +250,17 @@ export function showFunctionSummary(app, row) {
   analyzeFunctionCached(app.backend, region, startRow, endRow, sym,
     (p) => {
       if (controller.signal.aborted || !isCurrent()) return;
-      fill.style.width = Math.round(p * 100) + '%';
+      box.set({ done:p, all:1 });
     }, { architecture, signal: controller.signal })
     .then((res) => {
       if (controller.signal.aborted || !isCurrent()) return;
-      status.remove();
-      bar.remove();
+      box.done();
       applySemantic(app, region, res);
       renderFunctionSummary(app, sheet, res, name, region);
     })
     .catch((err) => {
       if (controller.signal.aborted || err?.name === 'AbortError' || !isCurrent()) return;
-      status.textContent = '';
+      box.done();
       alertDialog(t('search.failed'), userError(err));
     });
 }
@@ -1501,29 +1496,40 @@ function nextViewsRow(app, addr, { sheet, goal = null, exclude = [], primary = '
   return root;
 }
 
-/** 進み具合の表示。走査は worker で走るので、UI は止まらない。 */
+/** 進み具合の表示。走査は worker で走るので、UI は止まらない。
+ *  割合が届くまでは流れる帯（不確定）を出し、届いたら % を右に出す。 */
 function progressBox(parent, text) {
-  const bar = el('div', 'progress');
+  const bar = el('div', 'progress is-indeterminate');
   const fill = el('i');
   bar.append(fill);
+  const meta = el('div', 'progress-meta');
   const status = el('div', 'hint', text || '');
+  const pct = el('span', 'progress-pct', '');
+  pct.setAttribute('aria-hidden', 'true');
+  meta.append(status, pct);
   bar.setAttribute('role', 'progressbar');
   bar.setAttribute('aria-valuemin', '0');
   bar.setAttribute('aria-valuemax', '100');
-  bar.setAttribute('aria-valuenow', '0');
+  if (text) bar.setAttribute('aria-label', text);
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
-  parent.append(bar, status);
+  parent.append(bar, meta);
+  let best = -1;
   return {
     bar, status, fill,
     set(p) {
       if (!p || !p.all) return;
-      const value = Math.min(100, Math.round((p.done / p.all) * 100));
+      const raw = Math.max(0, Math.min(100, Math.round((p.done / p.all) * 100)));
+      if (!Number.isFinite(raw)) return;
+      const value = Math.max(best, raw);
+      best = value;
+      bar.classList.remove('is-indeterminate');
       fill.style.width = value + '%';
       bar.setAttribute('aria-valuenow', String(value));
+      pct.textContent = value + '%';
     },
-    say(s) { status.textContent = s; },
-    done() { bar.remove(); status.remove(); },
+    say(s) { status.textContent = s; if (s) bar.setAttribute('aria-label', s); },
+    done() { bar.remove(); meta.remove(); },
   };
 }
 

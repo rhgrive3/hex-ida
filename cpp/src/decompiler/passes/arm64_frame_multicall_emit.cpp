@@ -485,7 +485,7 @@ HexStatus try_emit_arm64_frame_multicall(
   buf.begin_line(base_addr + 5ULL * 4ULL);  // [5] str w0, [sp, #slot_a]
   buf.put_str("    var_");
   buf.put_u64_hex_upper(static_cast<uint64_t>(slot_a));
-  buf.put_str(" = x1_1;");
+  buf.put_str(" = x0_1;");
 
   buf.begin_line(base_addr + 8ULL * 4ULL);  // [8] ldr w1, [sp, #slot_a]
   buf.put_str("    x1_1 = var_");

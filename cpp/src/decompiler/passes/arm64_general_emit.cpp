@@ -13856,6 +13856,9 @@ HexStatus try_emit_arm64_general(
         } else if (r < 19u || r > 28u ||
                    (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i])) {
           ctx.adrp_valid[r] = false;
+          if (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i]) {
+            ctx.saved_adrp_valid[r] = false;
+          }
         }
       }
     }
@@ -15538,6 +15541,9 @@ HexStatus try_emit_arm64_general(
         } else if (r < 19u || r > 28u ||
                    (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i])) {
           ctx.adrp_valid[r] = false;
+          if (min_pred_idx[i] != 0xFFFFFFFFu && ctx.adrp_def_idx[r] >= min_pred_idx[i]) {
+            ctx.saved_adrp_valid[r] = false;
+          }
         }
       }
       tb.put_str("loc_");

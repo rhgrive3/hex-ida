@@ -3627,6 +3627,7 @@ function formatCStringLiteral(str) {
     else if (ch === '\r') out += '\\r';
     else if (ch === '\t') out += '\\t';
     else if (code >= 0x20 && code <= 0x7e) out += ch;
+    else if (code >= 0xa0) out += ch;
     else out += `\\${(code & 0xff).toString(8).padStart(3, '0')}`;
   }
   out += '"';
@@ -3635,7 +3636,7 @@ function formatCStringLiteral(str) {
 
 function sectionBoundsForGlobal(sec) {
   if (!sec || typeof sec !== 'object') return null;
-  const rawStart = sec.addr ?? sec.vaddr ?? sec.va ?? sec.start ?? sec.address;
+  const rawStart = sec.addr ?? sec.vaddr ?? sec.va ?? sec.start ?? sec.address ?? sec.vmAddr;
   if (rawStart == null) return null;
   let start;
   try { start = BigInt(rawStart); } catch { return null; }
@@ -3663,9 +3664,12 @@ function isUninitializedBssSection(sec) {
 
 function isReadOnlyDataSection(sec) {
   if (!sec || typeof sec !== 'object') return false;
-  if (sec.readOnly === true || sec.readonly === true) return true;
+  if (sec.writable === true || sec.write === true || sec.perms?.write === true) return false;
+  if (sec.readOnly === true || sec.readonly === true || sec.cstrings === true) return true;
   if (sec.readable === true && sec.writable === false && sec.executable === false) return true;
-  const name = String(sec.name ?? sec.region ?? '');
+  if (sec.read === true && sec.write === false && sec.exec === false) return true;
+  if (sec.perms && sec.perms.read === true && sec.perms.write === false && sec.perms.execute === false) return true;
+  const name = String(sec.name ?? sec.section ?? sec.region ?? '');
   return /(?:^|,)\.(?:rodata|rdata)(?:\.|\$|$)|(?:^|,)__(?:cstring|const|ustring|oslog)(?:$|\b)/i.test(name);
 }
 
@@ -3840,20 +3844,24 @@ export function createGlobalDataResolver(result, options) {
     if (directStringRefs.has(addr)) return directStringRefs.get(addr);
     const read = readBytesAt(addr, 256);
     if (!read || !read.bytes.length) return null;
-    const chars = [];
+    let nulIdx = -1;
+    let hasHigh = false;
     for (let i = 0; i < read.bytes.length; i += 1) {
       const b = read.bytes[i];
-      if (b === 0) {
-        if (chars.length === 0 && !isReadOnlyDataSection(read.section)) return null;
-        return String.fromCharCode(...chars);
-      }
-      if ((b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d) {
-        chars.push(b);
-      } else {
-        return null;
-      }
+      if (b === 0) { nulIdx = i; break; }
+      if (b >= 0x80) { hasHigh = true; continue; }
+      if ((b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d) continue;
+      return null;
     }
-    return null;
+    if (nulIdx < 0) return null;
+    if (nulIdx === 0 && !isReadOnlyDataSection(read.section)) return null;
+    const slice = read.bytes.subarray(0, nulIdx);
+    if (!hasHigh) return String.fromCharCode(...slice);
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(slice);
+    } catch {
+      return null;
+    }
   };
 
   const decodeLE = (bytes, offset, count) => {

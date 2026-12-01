@@ -2467,12 +2467,31 @@ function foldIfReturnReturn(recs) {
   return out;
 }
 
+function safeStringAt(stringAt, raw) {
+  if (typeof stringAt !== 'function' || raw == null) return null;
+  try {
+    const direct = stringAt(raw);
+    if (direct != null) return direct;
+  } catch { /* retry normalized */ }
+  const cleaned = String(raw).trim().replace(/^&\s*global_/, '0x').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+  if (cleaned === raw) return null;
+  try {
+    return stringAt(cleaned);
+  } catch {
+    return null;
+  }
+}
+
+const STYLE_CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|intptr_t|unsigned\s+__int64|__int64|uint64_t|uint64)\)\s*)?(?:(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\b|\(\s*(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\s*\))/g;
+const STYLE_CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}(?:(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)|\(\s*(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*\))\s*$/;
+
 function applyStringAtToBody(out, options) {
   for (const r of out) {
     if (r.blank) continue;
     const notText = new Set();
-    r.code = r.code.replace(/\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g, (all, lit) => {
-      const text = options.stringAt(lit);
+    r.code = r.code.replace(STYLE_CHAR_CAST_RE, (all, lit1, lit2) => {
+      const lit = lit1 ?? lit2;
+      const text = safeStringAt(options.stringAt, lit);
       if (text == null) return all;
       r.lits = [...r.lits, cStringLiteral(text)];
       return `__hexlit${r.lits.length - 1}__`;
@@ -2489,11 +2508,16 @@ function applyStringAtToBody(out, options) {
         const args = splitTop(r.code.slice(open + 1, close), ',');
         let touched = false;
         const known = knownCallSignature(name);
-        const paramTypes = known && !known.variadic && Array.isArray(known.paramTypes) ? known.paramTypes : null;
+        const paramTypes = known && Array.isArray(known.paramTypes) ? known.paramTypes : null;
         const next = args.map((arg, k) => {
-          if (paramTypes && paramTypes[k] && paramTypes[k] !== 'ptr') { notText.add(arg.trim()); return arg; }
-          const am = /^\s*(?:\((?:(?:const\s+)?char\s*\*|unsigned __int64|uintptr_t)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/.exec(arg);
-          const text = am ? options.stringAt(am[1]) : null;
+          if (paramTypes && k < paramTypes.length && paramTypes[k] && paramTypes[k] !== 'ptr') {
+            notText.add(arg.trim());
+            for (const hm of arg.matchAll(/\b(0[xX][0-9A-Fa-f]+[uUlL]*)\b/g)) notText.add(hm[1]);
+            return arg;
+          }
+          const am = STYLE_CALL_ARG_ADDR_RE.exec(arg);
+          const lit = am ? (am[1] ?? am[2]) : null;
+          const text = lit ? safeStringAt(options.stringAt, lit) : null;
           if (text == null) return arg;
           touched = true;
           r.lits = [...r.lits, cStringLiteral(text)];
@@ -2508,7 +2532,7 @@ function applyStringAtToBody(out, options) {
     if (!r.cmt) {
       for (const m of r.code.matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b|&\s*(global_[0-9A-Fa-f]+)\b/g)) {
         if (m[1] && notText.has(m[1])) continue;
-        const text = options.stringAt(m[1] ?? m[2]);
+        const text = safeStringAt(options.stringAt, m[1] ?? m[2]);
         if (text != null) { r.cmt = `// ${cStringLiteral(text)}`; break; }
       }
     }
@@ -5635,53 +5659,7 @@ function idaStyleCore(lines, options) {
   let out = live();
   // string literals: `(const char *)0x3B8` -> "text"; other string addresses get a comment
   if (!reexecutable && typeof options.stringAt === 'function') {
-    for (const r of out) {
-      if (r.blank) continue;
-      const notText = new Set();
-      r.code = r.code.replace(/\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g, (all, lit) => {
-        const text = options.stringAt(lit);
-        if (text == null) return all;
-        r.lits = [...r.lits, cStringLiteral(text)];
-        return `__hexlit${r.lits.length - 1}__`;
-      });
-      // call arguments that point at a string are shown as the string (IDA does the same)
-      if (r.code.includes('(')) {
-        const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
-        let cm;
-        while ((cm = callRe.exec(r.code)) !== null) {
-          const name = cm[1];
-          if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
-          const open = cm.index + cm[0].length - 1;
-        const close = matchParen(r.code, open);
-        if (close < 0) continue;
-        const args = splitTop(r.code.slice(open + 1, close), ',');
-        let touched = false;
-        // a known library call says which arguments are pointers (`malloc(0x320)` is a size)
-        const known = knownCallSignature(name);
-        const paramTypes = known && !known.variadic && Array.isArray(known.paramTypes) ? known.paramTypes : null;
-        const next = args.map((arg, k) => {
-          if (paramTypes && paramTypes[k] && paramTypes[k] !== 'ptr') { notText.add(arg.trim()); return arg; }
-          const am = /^\s*(?:\((?:(?:const\s+)?char\s*\*|unsigned __int64|uintptr_t)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/.exec(arg);
-          const text = am ? options.stringAt(am[1]) : null;
-          if (text == null) return arg;
-          touched = true;
-          r.lits = [...r.lits, cStringLiteral(text)];
-          return `${/^\s/.test(arg) ? ' ' : ''}__hexlit${r.lits.length - 1}__`;
-        });
-          if (touched) {
-            r.code = r.code.slice(0, open + 1) + next.join(',') + r.code.slice(close);
-            callRe.lastIndex = open + 1;
-          }
-        }
-      }
-      if (!r.cmt) {
-        for (const m of r.code.matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b|&\s*(global_[0-9A-Fa-f]+)\b/g)) {
-          if (m[1] && notText.has(m[1])) continue; // a size argument, not an address
-          const text = options.stringAt(m[1] ?? m[2]);
-          if (text != null) { r.cmt = `// ${cStringLiteral(text)}`; break; }
-        }
-      }
-    }
+    applyStringAtToBody(out, options);
   }
   // §3 Stage 4 (L7): name annotation hook (bails cleanly on null)
   if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'annotateNames', {

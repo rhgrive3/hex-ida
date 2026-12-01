@@ -405,6 +405,10 @@ export async function showDecompiler(app, addr) {
   let showNotes = false;
   let notesTouched = false;
   let showPrelude = false;
+  if (app?.store?.get?.('symbolsReady') === false && app?.analysisBaseSymbolsReady) {
+    try { await app.analysisBaseSymbolsReady; } catch { /* non-fatal */ }
+    if (!isAppEpochCurrent(app, snap, sheet)) return;
+  }
   try { await app.ensureObjc?.(); } catch { /* ObjC metadata is optional */ }
   if (!isAppEpochCurrent(app, snap, sheet)) return;
 

@@ -100,23 +100,32 @@ export function rewritePointersWasm(recs, options = null) {
       recLitMeta[i] = { start: 0, count: 0 };
     }
 
-    if (stringAt && codeStr.includes('&global_')) {
-      GLOBAL_REF_RE.lastIndex = 0;
+    if (stringAt && (codeStr.includes('global_') || codeStr.includes('0x') || codeStr.includes('0X'))) {
+      const addrRe = /&?\s*global_([0-9A-Fa-f]+)\b|\b0[xX]([0-9A-Fa-f]{3,16})[uUlL]*\b/g;
       let m;
-      while ((m = GLOBAL_REF_RE.exec(codeStr)) !== null) {
+      while ((m = addrRe.exec(codeStr)) !== null) {
+        const hexStr = m[1] || m[2];
         let addr;
         try {
-          addr = BigInt(`0x${m[1]}`);
+          addr = BigInt(`0x${hexStr}`);
         } catch {
           continue;
         }
         if (addr > U64_MAX) {
-          recordFallback('ida_pointers_full:global_addr_range');
-          return undefined;
+          if (m[1]) {
+            recordFallback('ida_pointers_full:global_addr_range');
+            return undefined;
+          }
+          continue;
         }
         if (globalSeen.has(addr)) continue;
         globalSeen.add(addr);
-        const resolved = stringAt(addr);
+        let resolved = null;
+        try {
+          resolved = stringAt(addr);
+        } catch {
+          resolved = null;
+        }
         if (typeof resolved === 'string') {
           const jb = textEncoder.encode(JSON.stringify(resolved));
           globalEntries.push({ addr, bytes: jb });
