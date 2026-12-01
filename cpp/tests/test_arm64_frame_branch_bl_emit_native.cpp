@@ -85,6 +85,7 @@ static void test_apply_damage_exact_js_parity() {
       "    uint64 var_FFFFFFFFFFFFFFEC;\n"
       "    uint32 load_18;\n"
       "    uint64 phi_160;\n"
+      "    uint64 x0;\n"
       "    local_m20 = local_x29;\n"
       "    local_m18 = local_x30;\n"
       "    local_pFFFFFFFFFFFFFFF0 = a1;\n"
@@ -97,6 +98,7 @@ static void test_apply_damage_exact_js_parity() {
       "        phi_160 = load_18 - (a2 * (*(uint32_t *)((uintptr_t)(a1) + 36)));\n"
       "    }\n"
       "    local_pFFFFFFFFFFFFFFEC = phi_160;\n"
+      "    x0 = 0x1000005B4ULL;\n"
       "    sub_10000053C(/* arguments unknown */);\n"
       "    return var_FFFFFFFFFFFFFFEC;\n"
       "}";
@@ -107,7 +109,7 @@ static void test_apply_damage_exact_js_parity() {
   assert(lm[0].line_no == 17u && lm[0].addr == 0x100000490ull);  // sig
   // Verify all linemap addresses are within function bounds
   for (uint32_t i = 0u; i < lm_count; ++i) {
-    assert(lm[i].line_no >= 17u && lm[i].line_no <= 42u);
+    assert(lm[i].line_no >= 17u && lm[i].line_no <= 44u);
     assert(lm[i].addr >= 0x100000490ull && lm[i].addr < 0x100000490ull + 20ull * 4ull);
   }
 }

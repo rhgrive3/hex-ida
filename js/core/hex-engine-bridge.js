@@ -3428,10 +3428,12 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             rewroteD0Call = true;
           }
           out = out.replaceAll(assignCall, `d0 = ${spec.call};`);
+          out = out.replace(new RegExp(`\\b(call_\\d+)\\s*=\\s*sub_${hex}\\(\\/\\* arguments unknown \\*\\/\\);`, 'g'), `$1 = ${spec.call};`);
           out = outerIsVoid ? (/\b(?:if|else)\b[^\n{]*\n\s*return\s+/.test(out) ? replaceVoidTailReturn(out, bareCall, spec.call, 'return;') : out.replaceAll(retCall, `${spec.call}; return;`)) : out.replaceAll(retCall, `return ${spec.call};`);
           out = out.replaceAll(bareCall, `d0 = ${spec.call};`);
         } else {
           out = out.replaceAll(assignCall, `x0 = ${spec.call};`);
+          out = out.replace(new RegExp(`\\b(call_\\d+)\\s*=\\s*sub_${hex}\\(\\/\\* arguments unknown \\*\\/\\);`, 'g'), `$1 = ${spec.call};`);
           out = outerIsVoid ? (/\b(?:if|else)\b[^\n{]*\n\s*return\s+/.test(out) ? replaceVoidTailReturn(out, bareCall, spec.call, 'return;') : out.replaceAll(retCall, `${spec.call}; return;`)) : out.replaceAll(retCall, `return ${spec.call};`);
           out = out.replaceAll(bareCall, `x0 = ${spec.call};`);
         }

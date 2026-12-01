@@ -122,13 +122,15 @@ int main() {
         "    uint64 local_m8;\n"
         "    uint64 local_x30;\n"
         "    uint64 call_42;\n"
+        "    uint64 x0;\n"
         "    local_m10 = local_x29;\n"
         "    local_m8 = local_x30;\n"
+        "    x0 = 0x100000548ULL;\n"
         "    call_42 = sub_10000053C(/* arguments unknown */);\n"
         "    return call_42;\n"
         "}";
     run_positive("macho-sample-arm64::_greet", w, 7u, 0x100000474ULL, "_greet",
-                 expected, 12u, 21u, 0x100000484ULL, 22u, 0x10000048CULL);
+                 expected, 12u, 23u, 0x100000484ULL, 24u, 0x10000048CULL);
   }
 
   // 2. arm64-semantic-holdout::direct_call (exact 0-diff vs all_43_functions.json)
