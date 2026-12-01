@@ -1,6 +1,44 @@
 #include "engine_runtime.hpp"
 #include "decompiler/user_context_apply.hpp"
 
+#if defined(__has_include)
+#if __has_include("decompiler/arm64_ptr_array_pass.hpp")
+#include "decompiler/arm64_ptr_array_pass.hpp"
+#define HEX_HAS_ARM64_PTR_ARRAY_PASS_HDR 1
+#endif
+#if __has_include("decompiler/arm64_readable_emitter.hpp")
+#include "decompiler/arm64_readable_emitter.hpp"
+#define HEX_HAS_ARM64_READABLE_EMITTER_HDR 1
+#endif
+#endif
+
+#if !defined(HEX_HAS_ARM64_PTR_ARRAY_PASS_HDR)
+namespace hex {
+namespace decompiler {
+bool rewrite_typed_pointers_c(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len,
+    bool readable_mode);
+}  // namespace decompiler
+}  // namespace hex
+#endif
+
+#if !defined(HEX_HAS_ARM64_READABLE_EMITTER_HDR)
+namespace hex {
+namespace decompiler {
+HexStatus polish_readable_c(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len);
+}  // namespace decompiler
+}  // namespace hex
+#endif
+
 #if defined(HEX_HAS_DECOMP_PASSES)
 #include "decompiler/passes/arm64_simple_emit.hpp"
 #include "decompiler/passes/arm64_memory_emit.hpp"
@@ -40,7 +78,7 @@ void set_scratch_reset_hook(void (*hook)(void));
 
 namespace {
 
-constexpr uint32_t kEmitArenaBytes = 1024u * 1024u;
+constexpr uint32_t kEmitArenaBytes = 3u * 1024u * 1024u;
 constexpr uint32_t kMaxParityWords = 16u;
 
 alignas(16) uint8_t g_image_storage[HEX_ENGINE_IMAGE_ARENA_BYTES];
@@ -71,6 +109,37 @@ const HexLineMapEntry* g_last_linemap = nullptr;
 uint32_t g_last_linemap_count = 0u;
 static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
 static bool g_last_user_ctx_applied = false;
+static uint32_t g_readable_mode = 0u;
+
+alignas(16) static char g_post_buf1[512u * 1024u];
+alignas(16) static char g_post_buf2[512u * 1024u];
+
+static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
+  if (!g_last_text || g_last_text_len == 0u) return;
+  const bool readable = ((emit_flags & HEX_DECOMP_FLAG_READABLE) != 0u) || (g_readable_mode != 0u);
+  const bool js_parity = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
+  // Preserve strict 0-diff JS parity when not in readable mode.
+  if (js_parity && !readable) return;
+  if (g_last_text_len > sizeof(g_post_buf1) - 4096u) return;
+  uint32_t out1 = 0u;
+  if (hex::decompiler::rewrite_typed_pointers_c(
+          g_last_text, g_last_text_len, g_post_buf1, static_cast<uint32_t>(sizeof(g_post_buf1)),
+          &out1, readable) &&
+      out1 > 0u && out1 < static_cast<uint32_t>(sizeof(g_post_buf1))) {
+    g_last_text = g_post_buf1;
+    g_last_text_len = out1;
+  }
+  if (readable && g_last_text_len <= sizeof(g_post_buf2) - 4096u) {
+    uint32_t out2 = 0u;
+    if (hex::decompiler::polish_readable_c(
+            g_last_text, g_last_text_len, g_post_buf2, static_cast<uint32_t>(sizeof(g_post_buf2)),
+            &out2) == HEX_OK &&
+        out2 > 0u && out2 < static_cast<uint32_t>(sizeof(g_post_buf2))) {
+      g_last_text = g_post_buf2;
+      g_last_text_len = out2;
+    }
+  }
+}
 
 static void maybe_apply_user_ctx_to_arm64_output() {
   g_last_user_ctx_applied = false;
@@ -100,7 +169,7 @@ HexStatus try_specialized_arm64_passes(
     uint64_t base_addr,
     const char* func_name_utf8,
     uint32_t func_name_len,
-    uint32_t emit_flags) {
+    uint32_t emit_flags = 0u) {
   using PassFn = HexStatus (*)(
       const uint32_t*, uint32_t, uint64_t, const char*, uint32_t, uint32_t,
       hex::Arena&, const char**, uint32_t*, const HexLineMapEntry**, uint32_t*);
@@ -153,6 +222,7 @@ HexStatus try_specialized_arm64_passes(
       g_last_linemap_count = lm_cnt;
       g_last_loss_flags = hex::decompiler::passes::get_general_loss_flags();
       maybe_apply_user_ctx_to_arm64_output();
+      maybe_apply_wasm_post_passes(emit_flags);
       return HEX_OK;
     }
   }
@@ -764,8 +834,12 @@ HexStatus hex_engine_decompile_arm64(
   const size_t scratch_entry_mark = g_scratch_arena.used();
   hex::ArenaScope scratch_scope(g_scratch_arena);
 
+  // Combine per-call emit_flags with global readable-mode toggle (default 0u = recompilable C11 view).
+  const uint32_t effective_emit_flags =
+      emit_flags | (g_readable_mode ? HEX_DECOMP_FLAG_READABLE : 0u);
+
   // Stage 1: ARM64 capability gate (if primary straight-line SSA rejects, try specialized 0-diff passes).
-  const bool js_parity_mode = (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
+  const bool js_parity_mode = (effective_emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u;
   bool primary_supported = (word_count <= kMaxParityWords);
   if (primary_supported) {
     for (uint32_t i = 0u; i < word_count; ++i) {
@@ -799,7 +873,7 @@ HexStatus hex_engine_decompile_arm64(
     hex::decompiler::passes::set_ir_pipeline_scratch_arena(&g_scratch_arena);
     hex::decompiler::passes::set_general_scratch_arena(&g_scratch_arena);
     return try_specialized_arm64_passes(
-        words, word_count, base_addr, func_name_utf8, func_name_len, emit_flags);
+        words, word_count, base_addr, func_name_utf8, func_name_len, effective_emit_flags);
 #else
     (void)scratch_entry_mark;
     return HEX_ERR_UNSUPPORTED;
@@ -1105,7 +1179,7 @@ HexStatus hex_engine_decompile_arm64(
 
   // c_emitter runs against g_emit_arena (physically separate from g_scratch_arena).
   hex::decompiler::bind_arena(&g_emit_arena);
-  const int32_t emit_rc = hex_decomp_emit_c_ex(&view, kMaxEmitBytes, emit_flags);
+  const int32_t emit_rc = hex_decomp_emit_c_ex(&view, kMaxEmitBytes, effective_emit_flags);
   store.release(ir_handle);
   ir_handle = 0u;
 
@@ -1119,6 +1193,7 @@ HexStatus hex_engine_decompile_arm64(
   g_last_linemap = hex_decomp_get_linemap_ptr();
   g_last_linemap_count = hex_decomp_get_linemap_count();
   maybe_apply_user_ctx_to_arm64_output();
+  maybe_apply_wasm_post_passes(effective_emit_flags);
   return HEX_OK;
 }
 
@@ -1171,6 +1246,16 @@ void hex_engine_decompile_clear_rodata_slice(void) {
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::clear_general_rodata_slice();
 #endif
+}
+
+HEX_WASM_EXPORT("hex_decomp_set_readable_mode")
+void hex_decomp_set_readable_mode(uint32_t enabled) {
+  g_readable_mode = enabled ? 1u : 0u;
+}
+
+HEX_WASM_EXPORT("hex_decomp_get_readable_mode")
+uint32_t hex_decomp_get_readable_mode(void) {
+  return g_readable_mode;
 }
 
 }  // extern "C"
