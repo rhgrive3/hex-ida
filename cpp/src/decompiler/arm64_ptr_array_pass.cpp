@@ -2126,6 +2126,8 @@ static bool strip_redundant_casts_pass_b(
     if (!parse_cast_type(in, trim_slice(in, i + 1u, close), &ct)) continue;
     // IRON RULE: NEVER strip `(uintptr_t)` or `(intptr_t)` casts (prevents GCC-14 -Werror=int-conversion).
     if (ct.is_uintptr) continue;
+    // Never strip any cast inside a varargs call (`printf`, `snprintf`, `open`, etc.)
+    if (inside_varargs_call(in, body_start, i)) continue;
 
     uint32_t after_cast = close + 1u;
     while (after_cast < body_end && is_space(in[after_cast])) ++after_cast;
@@ -2204,7 +2206,7 @@ static bool strip_redundant_casts_pass_b(
             }
           }
         }
-        // (d) Comparison or +/- against a declared variable of the exact same type (`x == (uint32_t)0`, `x + (uint32_t)1`)
+        // (d) Comparison or arithmetic/bitwise against a declared variable of the exact same type (`x == (uint32_t)0`, `x + (uint32_t)1`)
         if (!should_strip && prev_nb >= body_start + 2u) {
           uint32_t op_start = prev_nb;
           bool is_cmp_or_add = false;
@@ -2223,7 +2225,10 @@ static bool strip_redundant_casts_pass_b(
           }
           if (is_cmp_or_add && after_lit < body_end &&
               (in[after_lit] == ')' || in[after_lit] == ';' || in[after_lit] == ',' ||
-               in[after_lit] == '&' || in[after_lit] == '|')) {
+               in[after_lit] == '&' || in[after_lit] == '|' || in[after_lit] == '^' ||
+               in[after_lit] == '+' || in[after_lit] == '-' || in[after_lit] == '*' ||
+               in[after_lit] == '=' || in[after_lit] == '!' || in[after_lit] == '<' ||
+               in[after_lit] == '>' || in[after_lit] == '?' || in[after_lit] == ':')) {
             uint32_t lhs_end = op_start;
             while (lhs_end > body_start && is_space(in[lhs_end - 1u])) --lhs_end;
             uint32_t lhs_start = lhs_end;
@@ -2235,6 +2240,53 @@ static bool strip_redundant_casts_pass_b(
                 if ((same_cast_type(ct, vt) && vt.size >= 4u) ||
                     (vt.is_ptr && (in[op_start] == '+' || in[op_start] == '-' ||
                                    (op.lit_val == 0ULL && (in[op_start] == '=' || in[op_start] == '!'))))) {
+                  should_strip = true;
+                }
+              }
+            }
+          }
+        }
+        // (e) LHS literal comparison/arithmetic against a declared variable of the exact same type (`(uint32_t)0 == x`)
+        if (!should_strip && after_lit + 1u < body_end &&
+            (prev_nb == body_start || in[prev_nb - 1u] == '(' || in[prev_nb - 1u] == '=' ||
+             in[prev_nb - 1u] == ',' || in[prev_nb - 1u] == '&' || in[prev_nb - 1u] == '|' ||
+             in[prev_nb - 1u] == '?' || in[prev_nb - 1u] == ':')) {
+          uint32_t rhs_start = after_lit;
+          bool is_op = false;
+          if ((in[after_lit] == '=' || in[after_lit] == '!' || in[after_lit] == '<' || in[after_lit] == '>') &&
+              in[after_lit + 1u] == '=') {
+            rhs_start = after_lit + 2u;
+            is_op = true;
+          } else if (in[after_lit] == '<' || in[after_lit] == '>' ||
+                     in[after_lit] == '+' || in[after_lit] == '-' ||
+                     in[after_lit] == '*' || in[after_lit] == '&' ||
+                     in[after_lit] == '|' || in[after_lit] == '^') {
+            if (in[after_lit + 1u] != in[after_lit]) {
+              rhs_start = after_lit + 1u;
+              is_op = true;
+            }
+          }
+          if (is_op) {
+            while (rhs_start < body_end && is_space(in[rhs_start])) ++rhs_start;
+            // Allow `(T)L <op> (T)var` by skipping a matching `(T)` cast on the RHS
+            if (rhs_start < body_end && in[rhs_start] == '(') {
+              uint32_t rc = match_delim(in, body_end, rhs_start, '(', ')');
+              if (rc < body_end) {
+                CastType rct{};
+                if (parse_cast_type(in, trim_slice(in, rhs_start + 1u, rc), &rct) && same_cast_type(ct, rct)) {
+                  rhs_start = rc + 1u;
+                  while (rhs_start < body_end && is_space(in[rhs_start])) ++rhs_start;
+                }
+              }
+            }
+            if (rhs_start < body_end && is_alpha(in[rhs_start])) {
+              uint32_t rhs_end = rhs_start + 1u;
+              while (rhs_end < body_end && is_ident_char(in[rhs_end])) ++rhs_end;
+              int32_t vi = find_decl_var(in, dvars, dvar_count, {rhs_start, rhs_end - rhs_start});
+              if (vi >= 0) {
+                const CastType& vt = dvars[vi].type;
+                if ((same_cast_type(ct, vt) && vt.size >= 4u) ||
+                    (vt.is_ptr && op.lit_val == 0ULL && (in[after_lit] == '=' || in[after_lit] == '!'))) {
                   should_strip = true;
                 }
               }
