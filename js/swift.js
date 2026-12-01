@@ -896,7 +896,7 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
   }
   for(const w of witnessSeeds){
     if(signal?.aborted)return null;
-    const wtEntriesAddr=w.entriesAddress??((w.includesDescriptorHeader!==false&&pointerBytes!=null)?BigInt(w.address)+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes):w.address);const entries=await parseSwiftWitnessTable(get,wtEntriesAddr,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
+    const wtEntriesAddr=w.entriesAddress??((w.includesDescriptorHeader===true&&pointerBytes!=null)?BigInt(w.address)+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes):w.address);const entries=await parseSwiftWitnessTable(get,wtEntriesAddr,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
   }
   const completeness={types:typeScan.completeness,protocols:protoScan.completeness,conformances:confScan.completeness,vtables:{complete:vtablesComplete},witnessTables:{complete:witnessTablesComplete},genericContexts:{complete:genericContextsComplete},captures:captures.completeness};
   completeness.complete=Object.values(completeness).every((x)=>x?.complete===true);
