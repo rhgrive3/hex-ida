@@ -3250,6 +3250,7 @@ function idaStyleCore(lines, options) {
       candidates,
       bodyIndent,
       nameTaken: (n) => taken.has(n) || decls.has(n) || sig.params.has(n),
+      _engine: options._engine,
     });
     if (split) noEntryVars = split.noEntry;
     if (split?.added.length) {

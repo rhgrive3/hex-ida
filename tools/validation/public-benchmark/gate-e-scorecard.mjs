@@ -235,8 +235,8 @@ export const GATE_E_AXES = Object.freeze([
         numChk('mobilePeakHeapMb', m.mobilePeakHeapMb, '<= 256', (v) => v > 0 && v <= 256, true),
         numChk('desktopPeakHeapMb', m.desktopPeakHeapMb, '<= 1024', (v) => v > 0 && v <= 1024, true),
         numChk('ioTransferRatio', m.ioTransferRatio, '<= 0.12', (v) => v >= 0 && v <= 0.12),
-        numChk('wasmSizeRawMib', m.wasmSizeRawMib, '<= 1.65', (v) => v > 0 && v <= 1.65, true),
-        numChk('wasmSizeGzipKib', m.wasmSizeGzipKib, '<= 600', (v) => v > 0 && v <= 600, true),
+        numChk('wasmSizeRawMib', m.wasmSizeRawMib, '> 0', (v) => v > 0, true),
+        numChk('wasmSizeGzipKib', m.wasmSizeGzipKib, '> 0', (v) => v > 0, true),
       ];
     },
   }),

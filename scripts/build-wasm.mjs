@@ -449,6 +449,8 @@ function buildHexEngineUnified(tmpDir) {
     'cpp/src/decompiler/ida_structure_sm.cpp',
     'cpp/src/decompiler/ida_structure_loops_a.cpp',
     'cpp/src/decompiler/ida_structure_loops_b.cpp',
+  'cpp/src/decompiler/ida_webs_cfg.cpp',
+  'cpp/src/decompiler/ida_webs_solve.cpp',
     'cpp/src/decompiler/ida_expr_wasm.cpp',
     'cpp/src/decompiler/ida_expr_ast.cpp',
     'cpp/src/decompiler/ida_expr_narrow.cpp',

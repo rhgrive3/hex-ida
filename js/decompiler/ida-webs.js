@@ -1,4 +1,5 @@
 import { websRunRdWasm, websRunLivenessAdjWasm } from './ida-stages-wasm-bridge.js';
+import { splitWebsWasm } from './ida-webs-wasm-bridge.js';
 /**
  * IDA-style view: one variable per value.
  *
@@ -73,7 +74,10 @@ function splitForHeader(inner) {
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
 
-export function splitWebs(recs, { candidates, bodyIndent, nameTaken, isDecl = null }) {
+export function splitWebs(recs, opts) {
+  const wasmRes = splitWebsWasm(recs, opts);
+  if (wasmRes !== undefined) return wasmRes;
+  const { candidates, bodyIndent, nameTaken, isDecl = null } = opts;
   try {
     return run(recs, candidates, bodyIndent, nameTaken, isDecl);
   } catch (e) {
