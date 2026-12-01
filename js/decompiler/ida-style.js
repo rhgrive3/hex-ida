@@ -2842,15 +2842,25 @@ function idaStyleCore(lines, options) {
       }, body),
   });
   if (wasmRes !== undefined) {
+    let outWasm = wasmRes;
     if (
-      wasmRes !== null
+      outWasm !== null
       && typeof idaPointersMod.rewriteDwarfStructsOnLines === 'function'
       && (options?.dwarfTypes || options?.functionDwarfTypes || options?.dwarfGlobals?.size || options?.inferredParamStructs?.size)
     ) {
-      const dwarfOut = idaPointersMod.rewriteDwarfStructsOnLines(wasmRes, wasmOpts);
-      if (Array.isArray(dwarfOut)) return dwarfOut;
+      const dwarfOut = idaPointersMod.rewriteDwarfStructsOnLines(outWasm, wasmOpts);
+      if (Array.isArray(dwarfOut)) outWasm = dwarfOut;
     }
-    return wasmRes;
+    if (
+      outWasm !== null
+      && options?.reexecutable === true
+      && options?.inferStructs !== false
+      && typeof idaPointersMod.inferParamStructsOnLines === 'function'
+    ) {
+      const infOut = idaPointersMod.inferParamStructsOnLines(outWasm, wasmOpts);
+      if (Array.isArray(infOut)) outWasm = infOut;
+    }
+    return outWasm;
   }
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
@@ -2924,7 +2934,7 @@ function idaStyleCore(lines, options) {
   }
 
   // the decompiler's state-machine fallback back to if / while / do
-  if (options.structure !== false) {
+  if (!reexecutable && options.structure !== false) {
     const structured = structureStateMachine(body, bodyIndent, {
       makeRec,
       negate: tagStdSimplifyNegate((cond) => simplifyNegations(`!(${cond})`, (n) => FLOAT_TYPES.has(sig.params.get(n) ?? '') || /^[dsqhb]\d+$/.test(n))),
@@ -5853,7 +5863,16 @@ function idaStyleCore(lines, options) {
   }, out);
 
   const all = [...prelude, sigRec, recs[open], ...out, recs[close], ...tail];
-  return all.map((r) => recToLine(r, usesObjects));
+  let outJs = all.map((r) => recToLine(r, usesObjects));
+  if (
+    reexecutable
+    && options?.inferStructs !== false
+    && typeof idaPointersMod.inferParamStructsOnLines === 'function'
+  ) {
+    const infOut = idaPointersMod.inferParamStructsOnLines(outJs, options);
+    if (Array.isArray(infOut)) outJs = infOut;
+  }
+  return outJs;
 }
 
 /**
@@ -6425,8 +6444,13 @@ function cleanupReexecutableCasts(lines) {
   const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
   const isTopClose = (l, t) => (typeof l === 'string' ? /^\}/.test(t) : (l && l.indent === 0 && /^\}/.test(t)));
 
-  // Collect declared 32-bit scalar vars, typed arrays, and 1-byte __hex_global_*_buf macros.
+  // Collect declared 32-bit scalar vars (u32 vs i32), integer 64-bit vars, struct pointer locals, typed arrays, and 1-byte __hex_global_*_buf macros.
   const vars32 = new Set();
+  const varsU32 = new Set();
+  const varsI32 = new Set();
+  const int64Vars = new Set();
+  const structPtrLocals = new Map(); // varName -> 'struct T *'
+  let funcRetIsInt = false;
   const typedArrWidth = new Map(); // name -> { elemType, width }
   const byteGlobalMacros = new Set(); // global_XXXX backed by uint8_t __hex_global_XXXX_buf[...]
   const byteBufIds = new Set();
@@ -6457,12 +6481,45 @@ function cleanupReexecutableCasts(lines) {
         continue;
       }
     }
-    // 32-bit scalar local decls (may have comma-separated vars like `int a = 0, b = 1;`)
-    const dm = /^\s*(?:unsigned\s+|signed\s+)?(int|uint32_t|int32_t|uint32|int32)\s+([^;]+);/.exec(t);
-    if (dm && !dm[2].includes('*') && !dm[2].includes('[')) {
-      for (const part of dm[2].split(',')) {
+    // Function signature parameter types (32-bit scalar params & return type)
+    if (!t.startsWith(' ') && !t.startsWith('\t') && !t.startsWith('extern ') && !t.startsWith('typedef ') && t.includes('(') && t.includes(')') && !t.endsWith(';')) {
+      const sigM = /^(?:static\s+)?([A-Za-z_][A-Za-z0-9_\s*]*?)\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)/.exec(t.trim());
+      if (sigM) {
+        const rty = sigM[1].trim();
+        if (!rty.includes('*') && rty !== 'void' && rty !== 'float' && rty !== 'double') funcRetIsInt = true;
+        for (const p of sigM[2].split(',')) {
+          const pm = /^(?:const\s+)?(unsigned\s+int|uint32_t|uint32|int32_t|int32|int|uint64|uint64_t|int64_t|uintptr_t)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(p.trim());
+          if (!pm) continue;
+          if (pm[1] === 'uint32_t' || pm[1] === 'uint32' || pm[1] === 'unsigned int') { vars32.add(pm[2]); varsU32.add(pm[2]); }
+          else if (pm[1] === 'int32_t' || pm[1] === 'int32' || pm[1] === 'int') { vars32.add(pm[2]); varsI32.add(pm[2]); }
+          else int64Vars.add(pm[2]);
+        }
+      }
+    }
+    // Struct pointer local decls: `struct Point *v1;` or `hex_s_deadbeef *v1;`
+    const spm = /^\s*((?:const\s+)?(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*\*)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=[^;]+)?;/.exec(t);
+    if (spm) {
+      structPtrLocals.set(spm[2], spm[1].trim().replace(/\s+/g, ' '));
+    }
+    // 64-bit integer local decls
+    const dm64 = /^\s*(uint64|uint64_t|int64_t|int64|uintptr_t)\s+([^;]+);/.exec(t);
+    if (dm64 && !dm64[2].includes('*') && !dm64[2].includes('[')) {
+      for (const part of dm64[2].split(',')) {
         const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
-        if (vm) vars32.add(vm[1]);
+        if (vm) int64Vars.add(vm[1]);
+      }
+    }
+    // 32-bit scalar local decls (may have comma-separated vars like `int a = 0, b = 1;`)
+    const dm = /^\s*(unsigned\s+|signed\s+)?(int|uint32_t|int32_t|uint32|int32)\s+([^;]+);/.exec(t);
+    if (dm && !dm[3].includes('*') && !dm[3].includes('[')) {
+      const isU = Boolean(dm[1] && dm[1].trim() === 'unsigned') || dm[2] === 'uint32_t' || dm[2] === 'uint32';
+      for (const part of dm[3].split(',')) {
+        const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+        if (vm) {
+          vars32.add(vm[1]);
+          if (isU) varsU32.add(vm[1]);
+          else varsI32.add(vm[1]);
+        }
       }
     }
   }
@@ -6501,6 +6558,52 @@ function cleanupReexecutableCasts(lines) {
     if (vars32.size > 0 && s.includes('(int)') && s.includes('printf')) {
       s = s.replace(/(,\s*)\(int\)\s*([A-Za-z_][A-Za-z0-9_]*)(?=\s*[,)])/g, (full, pre, v) => (vars32.has(v) ? `${pre}${v}` : full));
     }
+    // C11 safety for DWARF-retyped struct pointer locals (prevents -Wint-conversion errors like heap_struct)
+    if (structPtrLocals.size > 0) {
+      const assignM = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);(\s*\/\/.*)?$/.exec(s);
+      if (assignM) {
+        const [, ind, lhs, rhs, cmt = ''] = assignM;
+        const lhsPtrTy = structPtrLocals.get(lhs);
+        if (lhsPtrTy) {
+          const rTrim = rhs.trim();
+          const mCast = /^\(uint64\)(?:\(uintptr_t\))?\s*(.+)$/.exec(rTrim);
+          if (mCast) {
+            const inner = mCast[1].trim();
+            if (/^(?:malloc|calloc|realloc)\s*\(/.test(inner)) {
+              s = `${ind}${lhs} = (${lhsPtrTy})${inner};${cmt}`;
+            } else {
+              s = `${ind}${lhs} = (${lhsPtrTy})(uintptr_t)${inner};${cmt}`;
+            }
+          }
+        } else if (int64Vars.has(lhs) && structPtrLocals.has(rhs.trim())) {
+          s = `${ind}${lhs} = (uint64)(uintptr_t)${rhs.trim()};${cmt}`;
+        }
+      } else if (funcRetIsInt) {
+        const retM = /^(\s*return\s+)([A-Za-z_][A-Za-z0-9_]*)\s*;(\s*\/\/.*)?$/.exec(s);
+        if (retM && structPtrLocals.has(retM[2])) {
+          s = `${retM[1]}(uint64)(uintptr_t)${retM[2]};${retM[3] || ''}`;
+        }
+      }
+    }
+    // Fold impossible INT32_MIN / -1 guard when divisor is a non--1 literal constant
+    if (s.includes('0x80000000u') && s.includes('0xFFFFFFFFu')) {
+      s = s.replace(
+        /(?:\(uint32_t\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*==\s*0x80000000u\s*&&\s*(?:0x[0-9A-Fa-f]+|\d+)u?\s*==\s*0xFFFFFFFFu\s*\?\s*0x80000000u\s*:\s*/g,
+        (match) => {
+          const km = /&&\s*(0x[0-9A-Fa-f]+|\d+)u?\s*==\s*0xFFFFFFFFu/.exec(match);
+          if (!km) return match;
+          const v = Number(BigInt(km[1]));
+          return (v !== 0xFFFFFFFF && v !== -1) ? '' : match;
+        },
+      );
+    }
+    // Strip redundant same-type casts on already-typed 32-bit scalar vars
+    if (varsU32.size > 0 && s.includes('(uint32_t)')) {
+      s = s.replace(/\(uint32_t\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[([.\-])/g, (full, v) => (varsU32.has(v) ? v : full));
+    }
+    if (varsI32.size > 0 && (s.includes('(int32_t)') || s.includes('(int)'))) {
+      s = s.replace(/\((?:int32_t|int)\)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[([.\-])/g, (full, v) => (varsI32.has(v) ? v : full));
+    }
     // Strip redundant (uint32_t) on assignments to 32-bit scalar variables or 4-byte typed array elements
     if (s.includes('(uint32_t)')) {
       const am32 = /^(\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[\d+\])?\s*=\s*)\(uint32_t\)\s*(.+);(\s*\/\/.*)?$/.exec(s);
@@ -6509,9 +6612,15 @@ function cleanupReexecutableCasts(lines) {
         const isArrElem = am32[1].includes('[');
         const okLhs = isArrElem ? (typedArrWidth.get(lhsName)?.width === 4) : vars32.has(lhsName);
         if (okLhs) {
-          const rhs = am32[3];
-          if (/^[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)$/.test(rhs) || /^\([^()]+\)$/.test(rhs)) {
+          const rhs = am32[3].trim();
+          const hasSignedOp = /\(int(?:32_t)?\)/.test(rhs) ||
+            ([...varsI32].some((iv) => new RegExp(`\\b${iv}\\b`).test(rhs)));
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs)) {
             s = `${am32[1]}${rhs};${am32[4] || ''}`;
+          } else if (/^[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)$/.test(rhs)) {
+            s = `${am32[1]}${rhs};${am32[4] || ''}`;
+          } else if (/^\([^()]+\)$/.test(rhs) && !hasSignedOp) {
+            s = `${am32[1]}${rhs.slice(1, -1)};${am32[4] || ''}`;
           }
         }
       }

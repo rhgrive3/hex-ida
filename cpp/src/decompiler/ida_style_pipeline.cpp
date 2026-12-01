@@ -1687,8 +1687,8 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       body = expanded;
     }
 
-    // 3. Stage 1: structureStateMachine + structureLoops (direct in-WASM chaining, parity with ida-style.js)
-    if (ctx.opt_structure()) {
+    // 3. Stage 1: structureStateMachine (!reexecutable only, avoids goto expansion) + structureLoops
+    if (!ctx.reexecutable() && ctx.opt_structure()) {
       if (call_stage_structure_sm(ctx, sig, body)) {
         AVec<StyleRec> tmp{};
         if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;

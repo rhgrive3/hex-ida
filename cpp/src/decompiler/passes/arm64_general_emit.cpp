@@ -487,6 +487,7 @@ struct AnalysisCtx {
   uint32_t gpr_read_64;            // bits 0..30: read as 64-bit X-op / pointer / call arg / ret
   uint32_t gpr_signed_ev;          // bits 0..30: signed 32-bit evidence (CMP W lt/le/gt/ge, ASR, SDIV, SXTW, TBZ#31)
   uint32_t gpr_unsigned_ev;        // bits 0..30: unsigned 32-bit evidence (CMP W lo/ls/hi/hs, LSR, UDIV)
+  uint32_t gpr_wrap_arith_32;      // bits 0..30: used in 32-bit wrapping ADD/SUB/MUL/LSL (keep uint32_t)
   uint32_t gpr_narrow_u32;         // bits 0..30: finalized uint32_t locals
   uint32_t gpr_narrow_i32;         // bits 0..30: finalized int32_t locals
   uint32_t gpr_written_insn;       // per-instruction non-call write tracker
@@ -593,6 +594,9 @@ struct AnalysisCtx {
 
   void mark_gpr_unsigned32(uint32_t r) {
     if (r < 31u) gpr_unsigned_ev |= (1u << r);
+  }
+  void mark_gpr_wrap32(uint32_t r) {
+    if (r < 31u) gpr_wrap_arith_32 |= (1u << r);
   }
 
   bool is_gpr_u32(uint32_t r) const {
@@ -2657,7 +2661,7 @@ static void process_insn(
           if (opc == 1u && rn == 31u) {
             tb->put_imm(imm);
           } else {
-            const bool elide_u32 = (!is64 && rd < 31u && ctx.is_gpr_u32(rd) && (rn == 31u || ctx.is_gpr_u32(rn)));
+            const bool elide_u32 = (!is64 && rd < 31u && ((ctx.is_gpr_u32(rd) && (rn == 31u || !ctx.is_gpr_i32(rn))) || (rn < 31u && ctx.is_gpr_u32(rn))));
             if (!is64 && !elide_u32) tb->put_str("(uint32_t)(");
             tb->put_reg_x(rn);
             tb->put_str(opc == 1u ? " | " : (opc == 2u ? " ^ " : " & "));
@@ -2714,7 +2718,10 @@ static void process_insn(
 
     if (!emit) {
       if (rn == 31u) ctx.uses_sp = true;
-      else ctx.mark_gpr_read(rn, is64);
+      else {
+        ctx.mark_gpr_read(rn, is64);
+        if (!is64 && imm != 0ULL) ctx.mark_gpr_wrap32(rn);
+      }
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       else if (!sets_flags) {
         ctx.uses_sp = true;
@@ -2746,7 +2753,8 @@ static void process_insn(
       }
       const bool elide_u32 = (!is64 && rd < 31u && rn < 31u &&
                               ((imm == 0ULL && ctx.is_gpr_narrow32(rd) && ctx.is_gpr_narrow32(rn)) ||
-                               (ctx.is_gpr_u32(rd) && ctx.is_gpr_u32(rn))));
+                               (ctx.is_gpr_u32(rd) && !ctx.is_gpr_i32(rn)) ||
+                               (ctx.is_gpr_u32(rn) && imm != 0ULL && imm <= 0xFFFFFFFFULL)));
       tb->put_str("    ");
       tb->put_reg_x_or_sp(rd);
       tb->put_str(" = ");
@@ -2785,6 +2793,7 @@ static void process_insn(
     if (!emit) {
       ctx.mark_gpr_read(rn, is64);
       ctx.mark_gpr_read(rm, is64);
+      if (!is64) { ctx.mark_gpr_wrap32(rn); ctx.mark_gpr_wrap32(rm); }
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       if (!is64 && imm6 != 0u && shift_type == 2u) ctx.mark_gpr_signed32(rm);
       if (!is64 && imm6 != 0u && shift_type == 1u) ctx.mark_gpr_unsigned32(rm);
@@ -2810,9 +2819,9 @@ static void process_insn(
         return;
       }
       if (rd < 31u) {
-        const bool elide_u32 = (!is64 && ctx.is_gpr_u32(rd) &&
-                                (rn == 31u || ctx.is_gpr_u32(rn)) &&
-                                (rm == 31u || ctx.is_gpr_u32(rm)) && imm6 == 0u);
+        const bool elide_u32 = (!is64 && imm6 == 0u &&
+                                ((ctx.is_gpr_u32(rd) && (rn == 31u || !ctx.is_gpr_i32(rn)) && (rm == 31u || !ctx.is_gpr_i32(rm))) ||
+                                 ((rn == 31u || ctx.is_gpr_u32(rn)) && (rm == 31u || ctx.is_gpr_u32(rm)) && (rn != 31u || rm != 31u))));
         rec();
         tb->put_str("    ");
         tb->put_reg_x(rd);
@@ -2951,9 +2960,10 @@ static void process_insn(
       rec();
       const bool is_mov = (opc == 1u && !invert && rn == 31u && imm6 == 0u);
       const bool elide_u32 = (!is64 &&
-                              ((is_mov && ctx.is_gpr_narrow32(rd) && (rm == 31u || ctx.is_gpr_narrow32(rm))) ||
-                               (!is_mov && ctx.is_gpr_u32(rd) && (rn == 31u || ctx.is_gpr_u32(rn)) &&
-                                (rm == 31u || ctx.is_gpr_u32(rm)) && imm6 == 0u)));
+                              ((is_mov && ctx.is_gpr_narrow32(rd)) ||
+                               (!is_mov && imm6 == 0u &&
+                                ((ctx.is_gpr_u32(rd) && (rn == 31u || !ctx.is_gpr_i32(rn)) && (rm == 31u || !ctx.is_gpr_i32(rm))) ||
+                                 ((rn == 31u || ctx.is_gpr_u32(rn)) && (rm == 31u || ctx.is_gpr_u32(rm)) && (rn != 31u || rm != 31u))))));
       tb->put_str("    ");
       tb->put_reg_x(rd);
       tb->put_str(" = ");
@@ -3230,13 +3240,15 @@ static void process_insn(
       ctx.mark_gpr_read(rn, is64);
       ctx.mark_gpr_read(rm, is64);
       if (ra < 31u) ctx.mark_gpr_read(ra, is64);
+      if (!is64) { ctx.mark_gpr_wrap32(rn); ctx.mark_gpr_wrap32(rm); if (ra < 31u) ctx.mark_gpr_wrap32(ra); }
       if (rd < 31u) ctx.mark_gpr_write(rd, is64);
       if (!is64) ctx.uses_uint32 = true;
     } else if (tb && rd < 31u) {
-      const bool elide_u32 = (!is64 && ctx.is_gpr_u32(rd) &&
-                              (rn == 31u || ctx.is_gpr_u32(rn)) &&
-                              (rm == 31u || ctx.is_gpr_u32(rm)) &&
-                              (ra == 31u || ctx.is_gpr_u32(ra)));
+      const bool elide_u32 = (!is64 &&
+                              ((ctx.is_gpr_u32(rd) && (rn == 31u || !ctx.is_gpr_i32(rn)) &&
+                                (rm == 31u || !ctx.is_gpr_i32(rm)) && (ra == 31u || !ctx.is_gpr_i32(ra))) ||
+                               ((rn == 31u || ctx.is_gpr_u32(rn)) && (rm == 31u || ctx.is_gpr_u32(rm)) &&
+                                (ra == 31u || ctx.is_gpr_u32(ra)) && (rn != 31u || rm != 31u))));
       rec();
       tb->put_str("    ");
       tb->put_reg_x(rd);
@@ -14066,7 +14078,7 @@ HexStatus try_emit_arm64_general(
     // Keep x0..x7 as 64-bit if function contains calls (x0..x7 serve as call args/ret).
     if (seen_any_call || ctx.callee_count > 0u || ctx.has_unknown_call) forbid_mask |= 0xFFu;
     const uint32_t pure32 = ctx.gpr_written_32 & ~forbid_mask;
-    ctx.gpr_narrow_i32 = pure32 & ctx.gpr_signed_ev & ~ctx.gpr_unsigned_ev;
+    ctx.gpr_narrow_i32 = pure32 & ctx.gpr_signed_ev & ~ctx.gpr_unsigned_ev & ~ctx.gpr_wrap_arith_32;
     ctx.gpr_narrow_u32 = pure32 & ~ctx.gpr_narrow_i32;
     if (ctx.gpr_narrow_i32 != 0u) ctx.uses_int32 = true;
     if (ctx.gpr_narrow_u32 != 0u) ctx.uses_uint32 = true;

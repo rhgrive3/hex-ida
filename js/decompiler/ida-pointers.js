@@ -5242,3 +5242,187 @@ function rewriteRecursiveCalls(code, sig, promoted, varTypes = new Map()) {
   }
   return cur;
 }
+
+
+/**
+ * C11-safe, ABI-preserving deterministic inferred struct recovery (`hex_s_<hash8>`)
+ * on `uint64` / `void *` parameters in `reexecutable` mode after WASM styling.
+ * Emits a local alias `hex_s_<hash8> *s_<p> = (hex_s_<hash8> *)(uintptr_t)<p>;`
+ * without mutating the function signature ABI.
+ */
+function classifyInferredFieldKind(rawTy) {
+  const t = String(rawTy || '').trim().replace(/\s+/g, ' ');
+  if (t === 'float' || t === 'double') return 'flt';
+  if (/\*$/.test(t)) return 'ptr';
+  if (/^(?:int8_t|int16_t|int32_t|int64_t|int|short|long|signed\b)/.test(t)) return 'sint';
+  return 'uint';
+}
+
+export function inferParamStructsOnLines(lines, options = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) return null;
+  if (options?.inferStructs === false) return null;
+
+  const isObj = typeof lines[0] === 'object' && lines[0] !== null;
+  const getText = (l) => (isObj ? String(l.text ?? '') : String(l ?? ''));
+  const makeLine = (text, indent = 0, kind = 'decl') => {
+    const full = `${'    '.repeat(indent)}${text}`;
+    return isObj ? { text: full, kind, indent } : full;
+  };
+  const setText = (l, text) => (isObj ? { ...l, text } : text);
+
+  // Locate function signature + opening brace (Allman or K&R)
+  let sigIdx = -1;
+  let openIdx = -1;
+  let sig = null;
+  for (let i = 0; i < lines.length; i++) {
+    const t = getText(lines[i]).trim();
+    if (!t || t.startsWith('#') || t.startsWith('//') || t.startsWith('/*') || t.startsWith('typedef ') || t.startsWith('extern ') || t.startsWith('static _Alignas')) continue;
+    if (t.endsWith('{')) {
+      const s = parseSignature(t.slice(0, -1).trim());
+      if (s) { sigIdx = i; openIdx = i; sig = s; break; }
+    }
+    if (i + 1 < lines.length && getText(lines[i + 1]).trim() === '{') {
+      const s = parseSignature(t);
+      if (s) { sigIdx = i; openIdx = i + 1; sig = s; break; }
+    }
+  }
+  if (sigIdx < 0 || !sig || !sig.params.length) return null;
+
+  // Locate matching closing brace
+  let closeIdx = -1;
+  let depth = 0;
+  for (let i = openIdx; i < lines.length; i++) {
+    const t = getText(lines[i]);
+    for (let k = 0; k < t.length; k++) {
+      if (t[k] === '{') depth++;
+      else if (t[k] === '}') { depth--; if (depth === 0) { closeIdx = i; break; } }
+    }
+    if (closeIdx >= 0) break;
+  }
+  if (closeIdx <= openIdx) return null;
+
+  // Skip if DWARF already gave this param a struct type
+  const fnDwarfParams = options?.functionDwarfTypes?.params || null;
+  const usedIdents = new Set();
+  for (let i = openIdx; i <= closeIdx; i++) {
+    for (const m of getText(lines[i]).matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) usedIdents.add(m[0]);
+  }
+
+  const outLines = lines.slice();
+  const typedefs = [];
+  const seenHashes = new Set();
+  const aliasDecls = [];
+  let anyChanged = false;
+
+  for (let pi = 0; pi < sig.params.length; pi++) {
+    const p = sig.params[pi];
+    if (!p || !p.name || p.name === 'sp' || p.name === 'stack_buf' || p.name.startsWith('__hex_')) continue;
+    const isInt64 = INT64_TYPE_RE.test(p.type);
+    const isVoidPtr = /^void\s*\*$/.test(p.type);
+    if (!isInt64 && !isVoidPtr) continue;
+    if (fnDwarfParams) {
+      const dp = fnDwarfParams[p.name] || Object.values(fnDwarfParams).find((x) => x && (x.paramIndex === pi || x.regIdx === pi));
+      if (dp?.structName) continue;
+    }
+
+    // Reject if parameter is reassigned or address-taken in body
+    const X = p.name;
+    const reassignRe = new RegExp(`^\\s*${escapeRe(X)}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)`);
+    const addrRe = new RegExp(`&\\s*${escapeRe(X)}\\b`);
+    let unsafe = false;
+    for (let i = openIdx + 1; i < closeIdx; i++) {
+      const t = getText(lines[i]);
+      if (reassignRe.test(t) || addrRe.test(t) || new RegExp(`(?:\\+\\+|--)\\s*${escapeRe(X)}\\b|\\b${escapeRe(X)}\\s*(?:\\+\\+|--)`).test(t)) { unsafe = true; break; }
+    }
+    if (unsafe) continue;
+
+    // Collect constant-offset derefs: *(T *)(X + K), *(T *)((uintptr_t)X + K), *(T *)X, *(T *)(X)
+    const derefRe = new RegExp(
+      String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*(?:(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?\(\s*(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?${escapeRe(X)}\s*(?:\+\s*(0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*))?\s*\)|(?:\(\s*(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64)\s*\)\s*)?${escapeRe(X)}\b)`,
+      'g',
+    );
+    const fieldMap = new Map(); // offset -> { offset, size, kind }
+    const hitsByLine = new Map();
+    let conflict = false;
+    for (let i = openIdx + 1; i < closeIdx; i++) {
+      const t = getText(outLines[i]);
+      if (!t.includes(X) || !t.includes('*(')) continue;
+      const lineHits = [];
+      for (const m of t.matchAll(derefRe)) {
+        const rawTy = m[1].trim().replace(/\s+/g, ' ');
+        const elem = CANON_ELEM_TYPE.get(rawTy) || rawTy;
+        const sz = ELEM_SIZE.get(elem) || ELEM_SIZE.get(rawTy);
+        if (!sz || sz > 16n) { conflict = true; break; }
+        const sizeNum = Number(sz);
+        const offNum = m[2] ? Number(BigInt(m[2])) : 0;
+        if (!Number.isSafeInteger(offNum) || offNum < 0 || offNum > 0x10000) { conflict = true; break; }
+        const align = Math.min(sizeNum, 8);
+        if (offNum % align !== 0) { conflict = true; break; }
+        const kind = classifyInferredFieldKind(rawTy);
+        const prev = fieldMap.get(offNum);
+        if (prev) {
+          if (prev.size !== sizeNum || prev.kind !== kind) { conflict = true; break; }
+        } else {
+          fieldMap.set(offNum, { offset: offNum, size: sizeNum, kind });
+        }
+        lineHits.push({ start: m.index, end: m.index + m[0].length, offset: offNum });
+      }
+      if (conflict) break;
+      if (lineHits.length > 0) hitsByLine.set(i, lineHits);
+    }
+    if (conflict || fieldMap.size < 2) continue;
+
+    // Sort & reject any overlapping byte ranges
+    const fields = [...fieldMap.values()].sort((a, b) => a.offset - b.offset);
+    let overlap = false;
+    for (let k = 1; k < fields.length; k++) {
+      if (fields[k - 1].offset + fields[k - 1].size > fields[k].offset) { overlap = true; break; }
+    }
+    if (overlap) continue;
+
+    const layout = buildCanonicalInferredStruct(fields);
+    if (!layout) continue;
+
+    let aliasName = `s_${X}`;
+    let suf = 1;
+    while (usedIdents.has(aliasName)) aliasName = `s_${X}_${suf++}`;
+    usedIdents.add(aliasName);
+
+    for (const [li, hits] of hitsByLine) {
+      let t = getText(outLines[li]);
+      for (let k = hits.length - 1; k >= 0; k--) {
+        const h = hits[k];
+        t = t.slice(0, h.start) + `${aliasName}->f${h.offset}` + t.slice(h.end);
+      }
+      outLines[li] = setText(outLines[li], t);
+    }
+
+    const initExpr = isVoidPtr ? `(${layout.structName} *)${X}` : `(${layout.structName} *)(uintptr_t)${X}`;
+    aliasDecls.push(makeLine(`${layout.structName} *${aliasName} = ${initExpr};`, 1, 'decl'));
+    anyChanged = true;
+    if (!seenHashes.has(layout.hash8)) {
+      seenHashes.add(layout.hash8);
+      typedefs.push(layout.typedefText);
+    }
+  }
+
+  if (!anyChanged) return null;
+
+  // Insert alias decls right after openIdx (after existing decls if any? Right after openIdx is valid in C11 and before all uses!)
+  if (aliasDecls.length > 0) {
+    outLines.splice(openIdx + 1, 0, ...aliasDecls);
+  }
+  if (typedefs.length > 0) {
+    if (Array.isArray(options?._outInferredTypedefs)) {
+      for (const td of typedefs) options._outInferredTypedefs.push(td);
+    }
+    const tdLines = [];
+    for (const td of typedefs) {
+      for (const ln of td.split('\n')) {
+        tdLines.push(makeLine(ln.trim(), ln.startsWith('    ') ? 1 : 0, 'decl'));
+      }
+    }
+    outLines.splice(sigIdx, 0, ...tdLines);
+  }
+  return outLines;
+}

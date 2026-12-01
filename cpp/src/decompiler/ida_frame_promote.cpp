@@ -217,7 +217,9 @@ static bool ends_with_return(const AVec<WorkRec>& recs, uint32_t from) {
     if (is_label_or_case_or_goto(nr.code)) return false;
     if (contains_cstr(nr.code, "sp", 2u) && has_ident_word(nr.code, str_c("sp")) &&
         !is_reload_re(nr.code) && !is_pop_re(nr.code)) {
-      return false;
+      char ks = 0;
+      int64_t kc = 0;
+      if (!(match_sp_adj(nr.code, &ks, &kc) && ks == '+')) return false;
     }
     if (has_return_stmt(nr.code)) return true;
     if (has_brace(nr.code)) return false;
@@ -1909,6 +1911,9 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
             bool tail_no_sp = (r.indent == body_indent && stack.len == 0u);
             for (uint32_t k = i + 1u; k < recs.len && tail_no_sp; ++k) {
               if (contains_cstr(recs[k].code, "sp", 2u) && has_ident_word(recs[k].code, str_c("sp"))) {
+                char ks = 0;
+                int64_t kc = 0;
+                if (match_sp_adj(recs[k].code, &ks, &kc) && ks == '+') continue;
                 tail_no_sp = false;
               }
             }
@@ -3387,14 +3392,23 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
         for (uint32_t fi = 0u; fi < sre.sr.fields.len; ++fi) {
           if (sre.sr.fields[fi].rel_off == rel) { sf = &sre.sr.fields[fi]; break; }
         }
-        if (!sf) return 0;
-        bool same = acc.is_store || acc.type.eq(sf->type) ||
-                    (acc.type.eq_c("uint64_t") && sf->type.eq_c("uint64"));
-        if (!same) {
-          if (!sb.push_c(a, "((") || !sb.push_str(a, acc.type) || !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+        if (!sf) {
+          if (!sb.push_c(a, "*(") || !sb.push_str(a, acc.type) || !sb.push_c(a, " *)((uint8_t *)&") ||
+              !sb.push_str(a, sn)) return -HEX_ERR_OOM;
+          if (rel != 0) {
+            Str bs = format_i64_dec(a, rel);
+            if (bs.empty() || !sb.push_c(a, " + ") || !sb.push_str(a, bs)) return -HEX_ERR_OOM;
+          }
+          if (!sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+        } else {
+          bool same = acc.is_store || acc.type.eq(sf->type) ||
+                      (acc.type.eq_c("uint64_t") && sf->type.eq_c("uint64"));
+          if (!same) {
+            if (!sb.push_c(a, "((") || !sb.push_str(a, acc.type) || !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
+          }
+          if (!sb.push_str(a, sn) || !sb.push_ch(a, '.') || !sb.push_str(a, sf->name)) return -HEX_ERR_OOM;
+          if (!same && !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
         }
-        if (!sb.push_str(a, sn) || !sb.push_ch(a, '.') || !sb.push_str(a, sf->name)) return -HEX_ERR_OOM;
-        if (!same && !sb.push_ch(a, ')')) return -HEX_ERR_OOM;
       } else if (sre.sr.kind == SubRegionKind::RAW) {
         int64_t bo = acc.key - sre.sr.lo;
         if (acc.w == 1u) {
