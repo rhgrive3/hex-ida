@@ -34,31 +34,35 @@ struct is_same_type<T, T> {
 //  - On output buffer overflow, safely falls back to copying the original input
 //    verbatim if it fits in dst_cap (returning HEX_OK), or returns HEX_ERR_OOM.
 //  - NEVER strips `(uintptr_t)` casts (100% GCC-14 -Werror=int-conversion safe).
-//  - Preserves all preprocessor lines, typedefs, extern/static _Alignas decls,
-//    function signatures, parameters, globals, labels, strings, and comments.
+//  - Differential-safe: no speculative dead-store removal, no cross-label block
+//    motion, no variadic-call literal cast stripping, and strict signedness/width
+//    guards on sign-bit and `-1`/`-2` rewrites.
 //
 // Transformations:
-//  1. Structured control-flow recovery (up to 4 fixpoint passes):
+//  1. Structured control-flow recovery (up to 5 fixpoint passes):
 //       - Pattern A (do-while + break): `loc_L: <body> if (cond) goto loc_L;`
 //         -> `do { <body> } while (cond);` with loop-exit `goto loc_exit;` -> `break;`
-//       - Pattern B (forward if): `if (cond) goto loc_L; <body> loc_L:` -> `if (!cond) { <body> }`
+//       - Pattern B (forward if): `if (cond) goto loc_L; <body> loc_L:`
+//         -> `if (!cond) { <body> }` (braceless when `<body>` is 1 simple stmt)
 //       - Pattern C (if-else): `if (cond) goto L_e; <then> goto L_end; L_e: <else> L_end:`
 //         -> `if (cond) { <else> } else { <then> }`
 //       - Pattern D (early return): `if (cond) goto L_r; ... L_r: return expr;`
 //         -> `if (cond) return expr;`
 //       - Removes unreferenced standalone labels (`loc_XXXX:`).
-//  2. Register-leak elimination:
+//  2. Single-statement block brace elision (`if`/`else` single-stmt `{ ... }`).
+//  3. Register-leak elimination:
 //       - Strips all trailing `// x0..x30`, `// w0..w30`, `// d0..d31`,
 //         `// s0..s31`, `// v0..v31`, `// q0..q31`, `// [sp+...]` comments.
 //       - Safely renames function-local register-named declarations to
 //         collision-free non-register names (`var1`, `var2`, ..., `stack_ptr`).
-//  3. Line count & C11-safe cast reduction:
+//  4. Line count, void-call & C11-safe cast reduction:
+//       - Fixes void-call assignments `v = __stack_chk_fail();` -> `__stack_chk_fail();`
+//         and strips `(uint64)` casts on pointer-typed RHS assignments.
 //       - Removes unreachable `__stack_chk_fail()` canary trap blocks/guards.
-//       - Folds `v = expr; return v;` -> `return expr;`, drops `v = v;` and
-//         immediately-overwritten pure dead stores, and collapses extra blanks.
-//       - Removes redundant same-type casts, duplicate casts `(T)(T)`, small
-//         literal casts, same-type assignment RHS casts, and `(const char *)"..."`
-//         while ALWAYS keeping `(uintptr_t)`.
+//       - Folds `v = expr; return v;` (width-safe), drops `v = v;`, collapses blanks.
+//       - Removes redundant same-type casts, duplicate casts `(T)(T)`, safe
+//         non-call small literal casts, same-type assignment RHS casts, and
+//         `(const char *)"..."`, while ALWAYS keeping `(uintptr_t)`.
 HexStatus polish_readable_c(
     const char* src,
     uint32_t src_len,
@@ -76,7 +80,7 @@ inline HexStatus format_readable_c_view(
   return polish_readable_c(src, src_len, dst, dst_cap, out_len);
 }
 
-// 5-argument size_t overload (enabled when size_t != uint32_t, e.g. x86_64 or wasm32 ulong).
+// 5-argument size_t overload (enabled when size_t != uint32_t).
 template <typename SizeT = size_t>
 requires (!detail::is_same_type<SizeT, uint32_t>::value)
 inline HexStatus format_readable_c_view(

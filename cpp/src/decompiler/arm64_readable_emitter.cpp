@@ -15,6 +15,7 @@ enum class VarTypeKind : uint8_t {
   kS32 = 6,
   kU64 = 7,
   kS64 = 8,
+  kPointer = 9,
 };
 
 struct VarTypeEntry {
@@ -191,8 +192,6 @@ struct GotoLabelTable {
   }
 };
 
-// Maps single-line return labels (`loc_R:\n return expr;`) and canary trap labels
-// (`loc_C:\n __stack_chk_fail();`) for Pattern D early-return inlining and canary cleanup.
 struct LabelTargetInfo {
   static constexpr uint32_t kMaxEntries = 64u;
   static constexpr uint32_t kMaxNameLen = 40u;
@@ -320,8 +319,6 @@ inline uint32_t format_uint_dec(uint32_t v, char* buf) {
   return n;
 }
 
-// Matches ARM64/x86 register names (x0..x30, w0..w30, d0..d31, s0..s31, v0..v31,
-// q0..q31, sp, lr, fp, xzr, wzr, and x86 GPRs) for safe local renaming.
 bool is_register_leak_name(const char* s, uint32_t len) {
   if (len < 2u || len > 3u) return false;
   if (slice_equals(s, len, "sp") || slice_equals(s, len, "lr") ||
@@ -444,8 +441,6 @@ uint32_t find_line_comment(const char* line, uint32_t len, bool initial_in_blk) 
   return len;
 }
 
-// Returns true for preprocessor, typedef, extern, or static _Alignas top-level lines
-// that must NEVER be rewritten.
 bool is_protected_prelude_line(const char* trimmed, uint32_t len) {
   if (len == 0u) return false;
   if (trimmed[0] == '#') return true;
@@ -481,7 +476,6 @@ VarTypeKind classify_scalar_type(const char* s, uint32_t len) {
   for (uint32_t i = 0; i < tl; ++i) {
     if (t[i] == '*') return VarTypeKind::kUnknown;
   }
-  // Never classify `uintptr_t` / `intptr_t` as an elidable scalar cast type!
   if (slice_equals(t, tl, "uintptr_t") || slice_equals(t, tl, "intptr_t")) {
     return VarTypeKind::kUnknown;
   }
@@ -586,6 +580,7 @@ bool parse_leading_decl_type(
       "DWORD",
       "WORD",
       "BYTE",
+      "FILE",
       "char",
       "bool",
       "_Bool",
@@ -610,6 +605,19 @@ bool parse_leading_decl_type(
     }
   }
   const uint32_t rem = len - i;
+  // Also support `struct Name *` / `struct Name` declarations.
+  if (rem > 7u && slice_starts_with(s + i, rem, "struct") && is_space(s[i + 6])) {
+    uint32_t j = i + 6u;
+    while (j < len && is_space(s[j])) ++j;
+    if (j < len && is_ident_start(s[j])) {
+      while (j < len && is_ident_char(s[j])) ++j;
+      if (j < len && (is_space(s[j]) || s[j] == '*')) {
+        *out_after = j;
+        *out_scalar_kind = VarTypeKind::kUnknown;
+        return true;
+      }
+    }
+  }
   for (uint32_t k = 0; k < sizeof(kSpecs) / sizeof(kSpecs[0]); ++k) {
     const uint32_t slen = cstr_len(kSpecs[k]);
     if (rem > slen && slice_starts_with(s + i, rem, kSpecs[k]) &&
@@ -634,6 +642,19 @@ bool is_standalone_label_line(const char* trimmed, uint32_t len, const char** ou
   *out_name = trimmed;
   *out_len = name_len;
   return true;
+}
+
+// Checks whether a trimmed line contains an inline label `loc_...:` before a statement
+// (conservative check so we never move a block with an inline jump target).
+bool has_inline_label_prefix(const char* trimmed, uint32_t len) {
+  if (len < 5u) return false;
+  uint32_t i = 0u;
+  if (!is_ident_start(trimmed[i])) return false;
+  while (i < len && is_ident_char(trimmed[i])) ++i;
+  if (i == 0u || i >= len) return false;
+  if (slice_equals(trimmed, i, "default") || slice_equals(trimmed, i, "case")) return false;
+  while (i < len && is_space(trimmed[i])) ++i;
+  return (i < len && trimmed[i] == ':' && (i + 1u >= len || trimmed[i + 1u] != ':'));
 }
 
 bool parse_goto_stmt(const char* trimmed, uint32_t len, const char** out_lbl, uint32_t* out_len) {
@@ -744,6 +765,20 @@ bool parse_if_head(
     *out_cond_len = ce - cs;
     *out_has_brace = true;
     return true;
+  }
+  return false;
+}
+
+bool is_braceless_ctrl_header(const char* trimmed, uint32_t len) {
+  if (len == 0u) return false;
+  if (slice_equals(trimmed, len, "else") || slice_equals(trimmed, len, "do")) return true;
+  if (trimmed[len - 1] == ')') {
+    if (slice_starts_with(trimmed, len, "if") ||
+        slice_starts_with(trimmed, len, "else if") ||
+        slice_starts_with(trimmed, len, "while") ||
+        slice_starts_with(trimmed, len, "for")) {
+      return true;
+    }
   }
   return false;
 }
@@ -872,19 +907,20 @@ bool try_record_signature_params(
     while (ps < pe && is_space(line[ps])) ++ps;
     while (pe > ps && is_space(line[pe - 1])) --pe;
     if (pe > ps && !slice_equals(line + ps, pe - ps, "void")) {
-      bool has_ptr_or_arr = false;
+      bool has_ptr = false;
+      bool has_arr_or_fn = false;
       for (uint32_t k = ps; k < pe; ++k) {
-        if (line[k] == '*' || line[k] == '[' || line[k] == '(') {
-          has_ptr_or_arr = true;
-          break;
-        }
+        if (line[k] == '*') has_ptr = true;
+        if (line[k] == '[' || line[k] == '(') has_arr_or_fn = true;
       }
-      if (!has_ptr_or_arr) {
+      if (!has_arr_or_fn) {
         uint32_t id_end = pe;
         uint32_t id_start = pe;
         while (id_start > ps && is_ident_char(line[id_start - 1])) --id_start;
         if (id_start > ps && id_start < id_end && is_ident_start(line[id_start])) {
-          const VarTypeKind kind = classify_scalar_type(line + ps, id_start - ps);
+          const VarTypeKind kind = has_ptr
+              ? VarTypeKind::kPointer
+              : classify_scalar_type(line + ps, id_start - ps);
           if (kind != VarTypeKind::kUnknown) {
             var_types.record(line + id_start, id_end - id_start, kind);
           }
@@ -905,17 +941,18 @@ void try_record_local_decls(const char* line, uint32_t code_end, VarTypeTable& v
   const uint32_t slen = trim_l - 1;
 
   uint32_t after_type = 0;
-  VarTypeKind kind = VarTypeKind::kUnknown;
-  if (!parse_leading_decl_type(s, slen, &after_type, &kind) || kind == VarTypeKind::kUnknown) {
+  VarTypeKind base_kind = VarTypeKind::kUnknown;
+  if (!parse_leading_decl_type(s, slen, &after_type, &base_kind)) {
     return;
   }
 
   uint32_t i = after_type;
   while (i < slen) {
     while (i < slen && is_space(s[i])) ++i;
-    bool is_ptr_or_arr = false;
+    bool is_ptr = false;
+    bool is_arr_or_fn = false;
     while (i < slen && s[i] == '*') {
-      is_ptr_or_arr = true;
+      is_ptr = true;
       ++i;
       while (i < slen && is_space(s[i])) ++i;
     }
@@ -924,10 +961,13 @@ void try_record_local_decls(const char* line, uint32_t code_end, VarTypeTable& v
     const uint32_t id_len = i - id_start;
     uint32_t j = i;
     while (j < slen && is_space(s[j])) ++j;
-    if (j < slen && (s[j] == '[' || s[j] == '(')) is_ptr_or_arr = true;
+    if (j < slen && (s[j] == '[' || s[j] == '(')) is_arr_or_fn = true;
 
-    if (!is_ptr_or_arr && id_len > 0u && is_ident_start(s[id_start])) {
-      var_types.record(s + id_start, id_len, kind);
+    if (!is_arr_or_fn && id_len > 0u && is_ident_start(s[id_start])) {
+      const VarTypeKind rec_kind = is_ptr ? VarTypeKind::kPointer : base_kind;
+      if (rec_kind != VarTypeKind::kUnknown) {
+        var_types.record(s + id_start, id_len, rec_kind);
+      }
     }
 
     uint32_t depth = 0;
@@ -996,10 +1036,6 @@ bool text_contains_ident(const char* src, uint32_t start, uint32_t end, const ch
   return false;
 }
 
-// Builds per-function rename map for declared local register variables
-// (`x0..x30`, `w0..w30`, `d0..d31`, `s0..s31`, `v0..v31`, `q0..q31`, `sp`, `lr`, `fp`)
-// -> `stack_ptr` (for `sp`) or `var1`, `var2`, ... (guaranteed non-register-leak
-// and collision-free against both the signature and body).
 void build_function_reg_rename_table(
     const char* src,
     uint32_t sig_start,
@@ -1054,7 +1090,6 @@ void build_function_reg_rename_table(
       uint32_t j = i;
       while (j < slen && is_space(s[j])) ++j;
       const bool is_fn_proto = (j < slen && s[j] == '(');
-      // Never rename anything that appears in the function signature (e.g. param name).
       if (!is_fn_proto && id_l > 0u && is_ident_start(s[id_s]) &&
           is_register_leak_name(s + id_s, id_l) &&
           !text_contains_ident(src, sig_start, body_start, s + id_s, id_l) &&
@@ -1134,7 +1169,7 @@ uint32_t match_scalar_cast(const char* line, uint32_t len, uint32_t pos, VarType
   while (close < len && line[close] != ')' && line[close] != '(') ++close;
   if (close >= len || line[close] != ')') return 0;
   const VarTypeKind kind = classify_scalar_type(line + pos + 1, close - (pos + 1));
-  if (kind == VarTypeKind::kUnknown) return 0;
+  if (kind == VarTypeKind::kUnknown || kind == VarTypeKind::kPointer) return 0;
   *out_kind = kind;
   return close + 1;
 }
@@ -1498,13 +1533,13 @@ bool parse_simple_assign(
   return true;
 }
 
-// Parses `return <id>;` or `return (<cast>)<id>;` on a trimmed line.
 bool parse_simple_return_var(
     const char* line,
     uint32_t code_end,
     uint32_t* out_indent,
     uint32_t* out_cast_s,
     uint32_t* out_cast_l,
+    VarTypeKind* out_cast_kind,
     uint32_t* out_id_s,
     uint32_t* out_id_l) {
   uint32_t s = 0, l = 0;
@@ -1516,12 +1551,11 @@ bool parse_simple_return_var(
   const uint32_t end = s + l - 1u;
 
   uint32_t cs = i, cl = 0u;
+  VarTypeKind ckind = VarTypeKind::kUnknown;
   if (i < end && line[i] == '(') {
     const uint32_t close = find_matching_paren(line, end, i);
     if (close >= end) return false;
-    // Must be a simple type cast `(int32_t)` etc., not a parenthesized expression.
-    VarTypeKind ck = VarTypeKind::kUnknown;
-    if (match_scalar_cast(line, end, i, &ck) == 0u) return false;
+    if (match_scalar_cast(line, end, i, &ckind) == 0u) return false;
     cs = i;
     cl = (close + 1u) - i;
     i = close + 1u;
@@ -1536,6 +1570,7 @@ bool parse_simple_return_var(
   *out_indent = s;
   *out_cast_s = cs;
   *out_cast_l = cl;
+  *out_cast_kind = ckind;
   *out_id_s = id_s;
   *out_id_l = id_l;
   return true;
@@ -1580,6 +1615,21 @@ bool is_self_assignment_line(const char* line, uint32_t code_end) {
   return slice_equals_slices(line + ls, ll, line + rs, re - rs);
 }
 
+// Rewrites `var = __stack_chk_fail();` -> `__stack_chk_fail();` (void call assignment).
+bool try_emit_void_canary_call(const char* line, uint32_t code_end, OutWriter& out) {
+  uint32_t ls = 0, ll = 0, rs = 0, re = 0;
+  if (!parse_simple_assign(line, code_end, &ls, &ll, &rs, &re)) return false;
+  while (re > rs && is_space(line[re - 1])) --re;
+  if (slice_equals(line + rs, re - rs, "__stack_chk_fail()")) {
+    uint32_t ts = 0, tl = 0;
+    trim_line(line, code_end, &ts, &tl);
+    for (uint32_t s = 0u; s < ts; ++s) out.put(line[s]);
+    out.write_cstr("__stack_chk_fail();");
+    return true;
+  }
+  return false;
+}
+
 // Rewrites a single line (GCC-14 & C11 safe — NEVER strips `(uintptr_t)`!).
 void polish_line(
     const char* line,
@@ -1606,7 +1656,6 @@ void polish_line(
   uint32_t trim_s = 0, trim_l = 0;
   trim_line(line, code_end, &trim_s, &trim_l);
 
-  // Never rewrite preprocessor, typedef, extern, static _Alignas, or function signature lines.
   if (!in_block_comment) {
     if (is_protected_prelude_line(line + trim_s, trim_l) ||
         is_function_sig_line(line, code_end)) {
@@ -1615,6 +1664,10 @@ void polish_line(
       return;
     }
     try_record_local_decls(line, code_end, var_types);
+    if (try_emit_void_canary_call(line, code_end, out)) {
+      if (keep_comment && cmt_pos < len) out.write(line + cmt_pos, len - cmt_pos);
+      return;
+    }
   }
 
   const bool is_return_line =
@@ -1628,6 +1681,34 @@ void polish_line(
       parse_simple_assign(line, code_end, &assign_lhs_s, &assign_lhs_l, &assign_rhs_start, &assign_rhs_e)) {
     assign_lhs_kind = var_types.lookup(line + assign_lhs_s, assign_lhs_l);
   }
+
+  // Also detect pointer declaration initializer `FILE *v = (uint64)...;`
+  bool decl_is_ptr_init = false;
+  uint32_t decl_init_rhs_start = code_end;
+  if (!in_block_comment && trim_l > 4u && line[trim_s + trim_l - 1] == ';') {
+    uint32_t after_t = 0u;
+    VarTypeKind bk = VarTypeKind::kUnknown;
+    if (parse_leading_decl_type(line + trim_s, trim_l - 1u, &after_t, &bk)) {
+      uint32_t p = trim_s + after_t;
+      while (p < trim_s + trim_l && is_space(line[p])) ++p;
+      if (p < trim_s + trim_l && line[p] == '*') {
+        for (uint32_t eq = p + 1u; eq < trim_s + trim_l - 1u; ++eq) {
+          if (line[eq] == '=' && (eq + 1u >= trim_s + trim_l - 1u || line[eq + 1] != '=')) {
+            uint32_t rs = eq + 1u;
+            while (rs < trim_s + trim_l - 1u && is_space(line[rs])) ++rs;
+            decl_is_ptr_init = true;
+            decl_init_rhs_start = rs;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  static constexpr uint32_t kMaxParenDepth = 64u;
+  bool paren_is_call[kMaxParenDepth];
+  uint32_t paren_depth = 0;
+  uint32_t call_depth = 0;
 
   bool in_str = false;
   bool in_chr = false;
@@ -1727,7 +1808,61 @@ void polish_line(
           continue;
         }
 
-        // 4. Redundant scalar integer casts (never touches `uintptr_t` or pointer casts):
+        // 4. Strip `(uint64)` / `(uint64_t)` when initializing or assigning to a pointer variable
+        //    (e.g. `FILE *v = (uint64)fopen(...);` or `ptr = (uint64)realloc(...);`).
+        if ((decl_is_ptr_init && i == decl_init_rhs_start) ||
+            (assign_lhs_kind == VarTypeKind::kPointer && i == assign_rhs_start)) {
+          uint32_t end_u64 = match_paren_cast(line, code_end, i, "uint64");
+          if (end_u64 == 0u) end_u64 = match_paren_cast(line, code_end, i, "uint64_t");
+          if (end_u64 > 0u) {
+            uint32_t next_i = end_u64;
+            while (next_i < code_end && is_space(line[next_i])) ++next_i;
+            // Only strip if followed by a call or pointer expression (not an integer literal).
+            if (next_i < code_end && !is_digit(line[next_i])) {
+              if (out.pos > 0u && is_ident_char(out.dst[out.pos - 1]) &&
+                  is_ident_char(line[next_i])) {
+                out.put(' ');
+              }
+              i = next_i;
+              continue;
+            }
+          }
+        }
+
+        // 5. Unwrap redundant outer parens around a single same-type cast on same-type var:
+        //    `((uint64)v)` -> `v` when `v` is `uint64`.
+        if (!prev_is_ctrl_kw && !prev_was_ident) {
+          const uint32_t outer_cl = find_matching_paren(line, code_end, i);
+          if (outer_cl < code_end) {
+            uint32_t inner_s = i + 1u;
+            while (inner_s < outer_cl && is_space(line[inner_s])) ++inner_s;
+            VarTypeKind ck = VarTypeKind::kUnknown;
+            const uint32_t aft_cast = match_scalar_cast(line, outer_cl, inner_s, &ck);
+            if (aft_cast > 0u) {
+              uint32_t op_s = aft_cast;
+              while (op_s < outer_cl && is_space(line[op_s])) ++op_s;
+              if (op_s < outer_cl && is_ident_start(line[op_s])) {
+                uint32_t op_e = op_s;
+                while (op_e < outer_cl && is_ident_char(line[op_e])) ++op_e;
+                uint32_t trail = op_e;
+                while (trail < outer_cl && is_space(line[trail])) ++trail;
+                if (trail == outer_cl && var_types.lookup(line + op_s, op_e - op_s) == ck) {
+                  if (out.pos > 0u && is_ident_char(out.dst[out.pos - 1])) out.put(' ');
+                  const RenameEntry* re = renames.find(line + op_s, op_e - op_s);
+                  if (re) out.write(re->to, re->to_len);
+                  else out.write(line + op_s, op_e - op_s);
+                  last_ident_start = op_s;
+                  last_ident_len = op_e - op_s;
+                  prev_was_ident = true;
+                  i = outer_cl + 1u;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
+        // 6. Redundant scalar integer casts:
         VarTypeKind cast_kind = VarTypeKind::kUnknown;
         const uint32_t after_cast = match_scalar_cast(line, code_end, i, &cast_kind);
         if (after_cast > 0u) {
@@ -1809,19 +1944,23 @@ void polish_line(
             }
           }
 
-          // (d) Redundant integer cast on small non-negative literal: `(uint64)0` / `(uint32_t)1`
-          if (op_s < code_end && is_digit(line[op_s])) {
+          // (d) Safe small-literal cast removal: NEVER inside function call args (varargs ABI!),
+          //     and NEVER adjacent to unary ~/-/! or binary arithmetic/shift/cmp/ternary ops.
+          if (call_depth == 0u && op_s < code_end && is_digit(line[op_s])) {
+            uint32_t pre = i;
+            while (pre > 0u && is_space(line[pre - 1])) --pre;
+            const bool risky_prev =
+                (pre > 0u) &&
+                (line[pre - 1] == '~' || line[pre - 1] == '-' || line[pre - 1] == '!' ||
+                 line[pre - 1] == '*' || line[pre - 1] == '/');
             uint32_t lit_e = op_s;
             while (lit_e < code_end && is_ident_char(line[lit_e])) ++lit_e;
-            if (is_small_nonneg_int_for_type(line + op_s, lit_e - op_s, cast_kind)) {
+            if (!risky_prev && is_small_nonneg_int_for_type(line + op_s, lit_e - op_s, cast_kind)) {
               uint32_t aft = lit_e;
               while (aft < code_end && is_space(line[aft])) ++aft;
-              const bool risky_op =
-                  (aft < code_end) &&
-                  (line[aft] == '*' ||
-                   (line[aft] == '<' && aft + 1u < code_end && line[aft + 1] == '<') ||
-                   (line[aft] == '>' && aft + 1u < code_end && line[aft + 1] == '>'));
-              if (!risky_op) {
+              const bool safe_after =
+                  (aft < code_end) && (line[aft] == ';' || line[aft] == ',' || line[aft] == ')');
+              if (safe_after) {
                 if (out.pos > 0u && is_ident_char(out.dst[out.pos - 1])) out.put(' ');
                 i = op_s;
                 continue;
@@ -1831,6 +1970,12 @@ void polish_line(
         }
       }
 
+      const bool is_call = prev_was_ident && !is_non_call_keyword(line + last_ident_start, last_ident_len);
+      if (paren_depth < kMaxParenDepth) {
+        paren_is_call[paren_depth] = is_call;
+        if (is_call) ++call_depth;
+      }
+      ++paren_depth;
       prev_was_ident = false;
       out.put('(');
       ++i;
@@ -1838,13 +1983,19 @@ void polish_line(
     }
 
     if (c == ')') {
+      if (paren_depth > 0u) {
+        --paren_depth;
+        if (paren_depth < kMaxParenDepth && paren_is_call[paren_depth] && call_depth > 0u) {
+          --call_depth;
+        }
+      }
       prev_was_ident = false;
       out.put(')');
       ++i;
       continue;
     }
 
-    // 5. Clean `~0ULL` / `~0UL` in `return` -> `-1`.
+    // 7. Clean `~0ULL` / `~0UL` in `return` -> `-1`.
     if (is_return_line && c == '~') {
       uint32_t j = i + 1;
       while (j < code_end && is_space(line[j])) ++j;
@@ -1860,18 +2011,18 @@ void polish_line(
       }
     }
 
-    // 6. Clean integer literals (never touch hex digits inside `0x...`).
+    // 8. Clean integer literals (never inside variadic/call args where ULL width may matter).
     if (is_digit(c) && (i == 0u || !is_ident_char(line[i - 1]))) {
       uint32_t j = i;
       while (j < code_end && is_ident_char(line[j])) ++j;
       const uint32_t tok_len = j - i;
-      if (slice_equals_ci(line + i, tok_len, "0ULL")) {
+      if (call_depth == 0u && slice_equals_ci(line + i, tok_len, "0ULL")) {
         out.put('0');
         prev_was_ident = false;
         i = j;
         continue;
       }
-      if (slice_equals_ci(line + i, tok_len, "1ULL")) {
+      if (call_depth == 0u && slice_equals_ci(line + i, tok_len, "1ULL")) {
         uint32_t aft = j;
         while (aft < code_end && is_space(line[aft])) ++aft;
         if (!(aft + 1u < code_end && line[aft] == '<' && line[aft + 1] == '<')) {
@@ -1924,8 +2075,7 @@ void polish_line(
       continue;
     }
 
-    // 7. Identifiers — apply safe local register-leak renaming (never member access,
-    //    calls, globals, or labels).
+    // 9. Identifiers — safe local register-leak renaming.
     if (is_ident_start(c)) {
       const uint32_t id_start = i;
       while (i < code_end && is_ident_char(line[i])) ++i;
@@ -1978,7 +2128,7 @@ void polish_line(
 }
 
 // ============================================================================
-// Structured Control-Flow Pass (Patterns A/B/C/D + canary cleanup + label prune)
+// Structured Control-Flow & Single-Stmt Brace Elision Passes
 // ============================================================================
 
 struct LineSlice {
@@ -2055,7 +2205,6 @@ bool is_canary_trap_stmt(const char* trimmed, uint32_t len) {
          slice_equals(trimmed, len, "__stack_chk_fail( );");
 }
 
-// Collects labels whose body is a single `return ...;` (Pattern D) or `__stack_chk_fail();`.
 void collect_special_labels(
     const char* src,
     const LineSlice* lines,
@@ -2068,7 +2217,6 @@ void collect_special_labels(
     const char* lbl = nullptr;
     uint32_t lbl_len = 0u;
     if (!is_standalone_label_line(src + lines[i].start + ts, tl, &lbl, &lbl_len)) continue;
-    // Look at the next non-blank line.
     uint32_t next = i + 1u;
     while (next < nlines) {
       uint32_t nts = 0u, ntl = 0u;
@@ -2150,6 +2298,7 @@ bool is_safe_structured_body(
     const char* ln = nullptr;
     uint32_t ll = 0u;
     if (is_standalone_label_line(tr, tl, &ln, &ll)) return false;
+    if (has_inline_label_prefix(tr, tl)) return false;
     if (slice_starts_with(tr, tl, "case ") || slice_starts_with(tr, tl, "default:")) return false;
     if (forbid_decls && bal == 0 && tr[tl - 1] == ';') {
       uint32_t after = 0u;
@@ -2164,8 +2313,33 @@ bool is_safe_structured_body(
   return bal == 0;
 }
 
-// Returns true if [from, to) contains no nested loop or switch, so `goto loc_exit;`
-// inside this loop body can be safely rewritten to `break;`.
+bool is_single_simple_stmt_body(const char* src, const LineSlice* lines, uint32_t from, uint32_t to) {
+  if (from + 1u != to) return false;
+  uint32_t ts = 0u, tl = 0u;
+  trim_line(src + lines[from].start, lines[from].len, &ts, &tl);
+  if (tl < 2u || src[lines[from].start + ts + tl - 1u] != ';') return false;
+  const char* tr = src + lines[from].start + ts;
+  if (slice_starts_with(tr, tl, "if") || slice_starts_with(tr, tl, "else") ||
+      slice_starts_with(tr, tl, "for") || slice_starts_with(tr, tl, "while") ||
+      slice_starts_with(tr, tl, "do") || slice_starts_with(tr, tl, "switch")) {
+    return false;
+  }
+  for (uint32_t k = 0u; k < tl; ++k) {
+    if (tr[k] == '{' || tr[k] == '}') return false;
+  }
+  return true;
+}
+
+bool prev_nonblank_is_braceless_ctrl(const char* src, const LineSlice* lines, uint32_t idx) {
+  for (uint32_t k = idx; k > 0u; --k) {
+    uint32_t ts = 0u, tl = 0u;
+    trim_line(src + lines[k - 1u].start, lines[k - 1u].len, &ts, &tl);
+    if (tl == 0u) continue;
+    return is_braceless_ctrl_header(src + lines[k - 1u].start + ts, tl);
+  }
+  return false;
+}
+
 bool body_has_no_nested_break_target(const char* src, const LineSlice* lines, uint32_t from, uint32_t to) {
   for (uint32_t k = from; k < to; ++k) {
     uint32_t ts = 0, tl = 0;
@@ -2202,8 +2376,6 @@ inline void emit_indented_body(
   }
 }
 
-// Emits a `do { ... } while` body while converting `goto exit_lbl;` / `if (c) goto exit_lbl;`
-// into `break;` / `if (c) break;` when `exit_lbl != nullptr`.
 void emit_loop_body_with_breaks(
     const char* src,
     const LineSlice* lines,
@@ -2278,8 +2450,6 @@ bool structure_cfg_one_pass(
     trim_line(line, len, &ts, &tl);
     const char* tr = line + ts;
 
-    // Unreferenced standalone label -> drop (and if it's a dead `__stack_chk_fail();`
-    // trap right after a terminating statement, drop the trap statement too).
     const char* lbl = nullptr;
     uint32_t lbl_len = 0u;
     if (is_standalone_label_line(tr, tl, &lbl, &lbl_len)) {
@@ -2319,7 +2489,8 @@ bool structure_cfg_one_pass(
         uint32_t g_ind = 0u;
         const uint32_t span = match_if_goto_at(src, g_lines, nlines, j, &c_ptr, &c_len, &g_lbl, &g_len, &g_ind);
         if (span > 0u && slice_equals_slices(g_lbl, g_len, lbl, lbl_len)) {
-          if (is_safe_structured_body(src, g_lines, i + 1u, j, true)) {
+          if (!prev_nonblank_is_braceless_ctrl(src, g_lines, j) &&
+              is_safe_structured_body(src, g_lines, i + 1u, j, true)) {
             found_j = j;
             found_span = span;
             f_cond = c_ptr;
@@ -2330,7 +2501,6 @@ bool structure_cfg_one_pass(
         }
       }
       if (found_j < nlines) {
-        // Check if the line immediately after the loop is a standalone exit label `loc_exit:`.
         const char* exit_lbl = nullptr;
         uint32_t exit_lbl_len = 0u;
         const uint32_t after_loop = found_j + found_span;
@@ -2357,16 +2527,16 @@ bool structure_cfg_one_pass(
       }
     }
 
-    // Check `if (cond) goto <target>;`
+    // Check `if (cond) goto <target>;` (never rewrite if preceded by a braceless if/else/while/for).
     const char* cond_ptr = nullptr;
     uint32_t cond_len = 0u;
     const char* target_lbl = nullptr;
     uint32_t target_len = 0u;
     uint32_t if_ind = 0u;
-    const uint32_t if_span =
-        match_if_goto_at(src, g_lines, nlines, i, &cond_ptr, &cond_len, &target_lbl, &target_len, &if_ind);
+    const uint32_t if_span = !prev_nonblank_is_braceless_ctrl(src, g_lines, i)
+        ? match_if_goto_at(src, g_lines, nlines, i, &cond_ptr, &cond_len, &target_lbl, &target_len, &if_ind)
+        : 0u;
     if (if_span > 0u) {
-      // Check canary trap guard `if (pure_cond) goto loc_canary;` -> elide dead canary guard.
       const LabelTargetInfo::Entry* sp = special.find(target_lbl, target_len);
       if (sp != nullptr && sp->kind == LabelTargetInfo::Kind::kCanaryTrap &&
           is_pure_rhs(cond_ptr, 0u, cond_len)) {
@@ -2399,6 +2569,7 @@ bool structure_cfg_one_pass(
           uint32_t end_len = 0u;
           bool did_diamond = false;
           if (lbl_idx >= body_start + 2u &&
+              !prev_nonblank_is_braceless_ctrl(src, g_lines, lbl_idx - 1u) &&
               parse_goto_stmt(src + g_lines[lbl_idx - 1u].start + gts, gtl, &end_lbl, &end_len) &&
               is_safe_structured_body(src, g_lines, body_start, lbl_idx - 1u, true)) {
             const uint32_t else_start = lbl_idx + 1u;
@@ -2438,15 +2609,23 @@ bool structure_cfg_one_pass(
           }
           if (did_diamond) continue;
 
-          // Pattern B (forward single jump -> `if (!cond) { <body> }`)
+          // Pattern B (forward single jump -> `if (!cond) { <body> }` or braceless 1-stmt)
           if (is_safe_structured_body(src, g_lines, body_start, lbl_idx, true)) {
-            emit_indent(out, if_ind);
-            out.write_cstr("if (");
-            write_negated_cond(cond_ptr, cond_len, out);
-            out.write_cstr(") {\n");
-            emit_indented_body(src, g_lines, body_start, lbl_idx, 4u, out);
-            emit_indent(out, if_ind);
-            out.write_cstr("}\n");
+            if (is_single_simple_stmt_body(src, g_lines, body_start, lbl_idx)) {
+              emit_indent(out, if_ind);
+              out.write_cstr("if (");
+              write_negated_cond(cond_ptr, cond_len, out);
+              out.write_cstr(")\n");
+              emit_indented_body(src, g_lines, body_start, lbl_idx, 4u, out);
+            } else {
+              emit_indent(out, if_ind);
+              out.write_cstr("if (");
+              write_negated_cond(cond_ptr, cond_len, out);
+              out.write_cstr(") {\n");
+              emit_indented_body(src, g_lines, body_start, lbl_idx, 4u, out);
+              emit_indent(out, if_ind);
+              out.write_cstr("}\n");
+            }
             changed = true;
             i = lbl_idx + 1u;
             continue;
@@ -2454,7 +2633,7 @@ bool structure_cfg_one_pass(
         }
       }
 
-      // Pattern D (early return): `if (cond) goto loc_R;` where `loc_R:` is `return expr;`
+      // Pattern D (early return)
       if (sp != nullptr && sp->kind == LabelTargetInfo::Kind::kReturn) {
         emit_indent(out, if_ind);
         out.write_cstr("if (");
@@ -2484,7 +2663,8 @@ bool structure_cfg_one_pass(
     }
 
     // Standalone `if (pure_cond) __stack_chk_fail();` -> elide
-    if (slice_starts_with(tr, tl, "if") && slice_equals(tr + (tl > 19u ? tl - 19u : 0u), tl > 19u ? 19u : tl, "__stack_chk_fail();")) {
+    if (slice_starts_with(tr, tl, "if") && tl >= 20u &&
+        slice_equals(tr + (tl - 19u), 19u, "__stack_chk_fail();")) {
       uint32_t p = 2u;
       while (p < tl && is_space(tr[p])) ++p;
       if (p < tl && tr[p] == '(') {
@@ -2492,6 +2672,86 @@ bool structure_cfg_one_pass(
         if (cl < tl && is_pure_rhs(tr, p + 1u, cl)) {
           changed = true;
           ++i;
+          continue;
+        }
+      }
+    }
+
+    out.write(line, len);
+    out.put('\n');
+    ++i;
+  }
+
+  if (out.overflow || !changed) return false;
+  out_buf[out.pos] = '\0';
+  *out_len = out.pos;
+  return true;
+}
+
+// Elides `{` and `}` around single-statement `if (...)`, `else if (...)`, and `else` blocks
+// (saves 2 bodyLines per occurrence; never touches `do` or nested `if`/`for`/`while`/`switch`).
+bool elide_single_stmt_braces(
+    const char* src,
+    uint32_t src_len,
+    char* out_buf,
+    uint32_t out_cap,
+    uint32_t* out_len) {
+  const uint32_t nlines = split_lines(src, src_len, g_lines, kMaxStructLines);
+  if (nlines < 3u || nlines > kMaxStructLines) return false;
+
+  OutWriter out{out_buf, out_cap > 0u ? (out_cap - 1u) : 0u, 0u, false};
+  bool changed = false;
+
+  uint32_t i = 0u;
+  while (i < nlines) {
+    const char* line = src + g_lines[i].start;
+    const uint32_t len = g_lines[i].len;
+    uint32_t ts = 0u, tl = 0u;
+    trim_line(line, len, &ts, &tl);
+    const char* tr = line + ts;
+
+    // Form 1 (3 lines): `if (cond) {\n    stmt;\n}` or `else {\n    stmt;\n}`
+    if (i + 2u < nlines && tl >= 2u && tr[tl - 1u] == '{') {
+      const bool is_if_or_else =
+          slice_starts_with(tr, tl, "if") ||
+          slice_starts_with(tr, tl, "else if") ||
+          (slice_starts_with(tr, tl, "else") && (tl == 5u || is_space(tr[4]) || tr[4] == '{'));
+      if (is_if_or_else && is_single_simple_stmt_body(src, g_lines, i + 1u, i + 2u)) {
+        uint32_t cts = 0u, ctl = 0u;
+        trim_line(src + g_lines[i + 2u].start, g_lines[i + 2u].len, &cts, &ctl);
+        if (ctl == 1u && src[g_lines[i + 2u].start + cts] == '}') {
+          uint32_t head_end = tl - 1u;
+          while (head_end > 0u && is_space(tr[head_end - 1u])) --head_end;
+          out.write(line, ts + head_end);
+          out.put('\n');
+          out.write(src + g_lines[i + 1u].start, g_lines[i + 1u].len);
+          out.put('\n');
+          changed = true;
+          i += 3u;
+          continue;
+        }
+      }
+    }
+
+    // Form 2 (4 lines): `if (cond)\n{\n    stmt;\n}` or `else\n{\n    stmt;\n}`
+    if (i + 3u < nlines && tl >= 2u && tr[tl - 1u] != '{' && tr[tl - 1u] != ';') {
+      const bool is_if_or_else =
+          slice_equals(tr, tl, "else") ||
+          ((slice_starts_with(tr, tl, "if") || slice_starts_with(tr, tl, "else if")) &&
+           tr[tl - 1u] == ')');
+      if (is_if_or_else) {
+        uint32_t ots = 0u, otl = 0u, cts = 0u, ctl = 0u;
+        trim_line(src + g_lines[i + 1u].start, g_lines[i + 1u].len, &ots, &otl);
+        trim_line(src + g_lines[i + 3u].start, g_lines[i + 3u].len, &cts, &ctl);
+        if (otl == 1u && src[g_lines[i + 1u].start + ots] == '{' &&
+            ctl == 1u && src[g_lines[i + 3u].start + cts] == '}' &&
+            is_single_simple_stmt_body(src, g_lines, i + 2u, i + 3u)) {
+          out.write(line, len);
+          out.put('\n');
+          out.write(src + g_lines[i + 2u].start, g_lines[i + 2u].len);
+          out.put('\n');
+          changed = true;
+          i += 4u;
           continue;
         }
       }
@@ -2550,12 +2810,11 @@ HexStatus polish_readable_c(
     return fallback_copy_original(src, src_len, dst, dst_cap, out_len);
   }
 
-  // Stage 1: Up to 4 rounds of C11-safe structured CFG recovery (Patterns A/B/C/D,
-  // canary trap cleanup, and unused label removal).
+  // Stage 1: Up to 5 rounds of C11-safe structured CFG recovery + 1-stmt brace elision.
   const char* cur_src = src;
   uint32_t cur_len = src_len;
   if (src_len < kStructScratchCap - 1024u) {
-    for (uint32_t round = 0u; round < 4u; ++round) {
+    for (uint32_t round = 0u; round < 5u; ++round) {
       char* target_buf = (cur_src == g_struct_buf) ? dst : g_struct_buf;
       const uint32_t target_cap = (target_buf == dst) ? dst_cap : kStructScratchCap;
       uint32_t next_len = 0u;
@@ -2564,6 +2823,16 @@ HexStatus polish_readable_c(
       }
       cur_src = target_buf;
       cur_len = next_len;
+    }
+    // Single-statement brace elision pass.
+    {
+      char* target_buf = (cur_src == g_struct_buf) ? dst : g_struct_buf;
+      const uint32_t target_cap = (target_buf == dst) ? dst_cap : kStructScratchCap;
+      uint32_t next_len = 0u;
+      if (elide_single_stmt_braces(cur_src, cur_len, target_buf, target_cap, &next_len)) {
+        cur_src = target_buf;
+        cur_len = next_len;
+      }
     }
     if (cur_src == dst) {
       if (cur_len < kStructScratchCap) {
@@ -2602,7 +2871,6 @@ HexStatus polish_readable_c(
       trim_line(line, line_len, &trim_s, &trim_l);
       const char* trimmed = line + trim_s;
 
-      // Collapse consecutive blank lines.
       if (!in_block_comment && trim_l == 0u) {
         if (prev_was_blank) continue;
         prev_was_blank = true;
@@ -2612,7 +2880,6 @@ HexStatus polish_readable_c(
       }
       prev_was_blank = false;
 
-      // Drop any remaining unreferenced standalone labels (`loc_XXXX:`).
       if (!in_block_comment && !final_refs.saturated) {
         const char* lbl_n = nullptr;
         uint32_t lbl_l = 0u;
@@ -2622,7 +2889,6 @@ HexStatus polish_readable_c(
         }
       }
 
-      // Detect function signature -> reset type/rename tables & build per-function rename map.
       if (!in_block_comment &&
           try_record_signature_params(line, find_line_comment(line, line_len, false), var_types, &is_32bit_ret)) {
         uint32_t fn_end = cur_len;
@@ -2640,56 +2906,54 @@ HexStatus polish_readable_c(
       if (!in_block_comment) {
         const uint32_t cmt = find_line_comment(line, line_len, false);
 
-        // Drop self-assignments (`v = v;`).
+        // Drop self-assignments (`v = v;`). (Speculative 2-line dead-store removal is
+        // intentionally disabled for 100% differential equivalence.)
         if (is_self_assignment_line(line, cmt)) continue;
 
+        // Width-safe `v = expr; return v;` folding (only when `v` is local, not preceded
+        // by a braceless control-flow header, and `v`'s width matches the return).
         uint32_t ls1 = 0, ll1 = 0, rs1 = 0, re1 = 0;
-        if (idx + 1u < nlines && parse_simple_assign(line, cmt, &ls1, &ll1, &rs1, &re1)) {
+        if (idx + 1u < nlines &&
+            !prev_nonblank_is_braceless_ctrl(cur_src, g_lines, idx) &&
+            parse_simple_assign(line, cmt, &ls1, &ll1, &rs1, &re1)) {
           const char* nline = cur_src + g_lines[idx + 1u].start;
           const uint32_t nlen = g_lines[idx + 1u].len;
           const uint32_t ncmt = find_line_comment(nline, nlen, false);
-
-          // Drop immediately-overwritten pure dead store (`v = pure; v = expr_without_v;`).
-          if (is_pure_rhs(line, rs1, re1)) {
-            uint32_t ls2 = 0, ll2 = 0, rs2 = 0, re2 = 0;
-            if (parse_simple_assign(nline, ncmt, &ls2, &ll2, &rs2, &re2) &&
-                ls1 == ls2 &&
-                slice_equals_slices(line + ls1, ll1, nline + ls2, ll2) &&
-                !text_contains_ident(nline, rs2, re2, line + ls1, ll1)) {
-              continue;
-            }
-          }
-
-          // Fold `v = expr; return v;` -> `return expr;` (or `return (cast)(expr);`)
-          // when `v` is a local (not `global_...`).
           uint32_t ret_ind = 0, ret_cs = 0, ret_cl = 0, ret_ids = 0, ret_idl = 0;
+          VarTypeKind ret_ckind = VarTypeKind::kUnknown;
           if (!slice_starts_with(line + ls1, ll1, "global_") &&
-              parse_simple_return_var(nline, ncmt, &ret_ind, &ret_cs, &ret_cl, &ret_ids, &ret_idl) &&
+              parse_simple_return_var(nline, ncmt, &ret_ind, &ret_cs, &ret_cl, &ret_ckind, &ret_ids, &ret_idl) &&
               ls1 == ret_ind &&
               slice_equals_slices(line + ls1, ll1, nline + ret_ids, ret_idl)) {
-            // Synthesize folded return line into a small stack buffer and polish it.
-            char fold_buf[512];
-            const uint32_t rhs_len = re1 - rs1;
-            const uint32_t needed = ret_ind + 7u + ret_cl + rhs_len + 4u;
-            if (needed < sizeof(fold_buf)) {
-              OutWriter fw{fold_buf, static_cast<uint32_t>(sizeof(fold_buf) - 1u), 0u, false};
-              emit_indent(fw, ret_ind);
-              fw.write_cstr("return ");
-              if (ret_cl > 0u) {
-                fw.write(nline + ret_cs, ret_cl);
-                fw.put('(');
-                fw.write(line + rs1, rhs_len);
-                fw.put(')');
-              } else {
-                fw.write(line + rs1, rhs_len);
-              }
-              fw.put(';');
-              if (!fw.overflow) {
-                polish_line(fold_buf, fw.pos, var_types, renames, is_32bit_ret, in_block_comment, out);
-                if (has_nl) out.put('\n');
-                if (out.overflow) return fallback_copy_original(src, src_len, dst, dst_cap, out_len);
-                ++idx;  // consume the folded return line too
-                continue;
+            const VarTypeKind lhs_k = var_types.lookup(line + ls1, ll1);
+            const bool width_safe =
+                (ret_cl > 0u && lhs_k == ret_ckind) ||
+                (ret_cl == 0u && (lhs_k == VarTypeKind::kU64 || lhs_k == VarTypeKind::kS64 ||
+                                  (is_32bit_ret && (lhs_k == VarTypeKind::kU32 || lhs_k == VarTypeKind::kS32))));
+            if (width_safe) {
+              char fold_buf[512];
+              const uint32_t rhs_len = re1 - rs1;
+              const uint32_t needed = ret_ind + 7u + ret_cl + rhs_len + 4u;
+              if (needed < sizeof(fold_buf)) {
+                OutWriter fw{fold_buf, static_cast<uint32_t>(sizeof(fold_buf) - 1u), 0u, false};
+                emit_indent(fw, ret_ind);
+                fw.write_cstr("return ");
+                if (ret_cl > 0u) {
+                  fw.write(nline + ret_cs, ret_cl);
+                  fw.put('(');
+                  fw.write(line + rs1, rhs_len);
+                  fw.put(')');
+                } else {
+                  fw.write(line + rs1, rhs_len);
+                }
+                fw.put(';');
+                if (!fw.overflow) {
+                  polish_line(fold_buf, fw.pos, var_types, renames, is_32bit_ret, in_block_comment, out);
+                  if (has_nl) out.put('\n');
+                  if (out.overflow) return fallback_copy_original(src, src_len, dst, dst_cap, out_len);
+                  ++idx;
+                  continue;
+                }
               }
             }
           }
@@ -2703,7 +2967,6 @@ HexStatus polish_readable_c(
       }
     }
   } else {
-    // Huge file fallback (> 4096 lines): single streaming pass, O(N).
     uint32_t cursor = 0u;
     while (cursor < cur_len) {
       uint32_t nl = cursor;
