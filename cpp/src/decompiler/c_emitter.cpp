@@ -542,6 +542,43 @@ struct EmitterCtx {
     return false;
   }
 
+  // Return true if `vid` evaluates in C11 to an expression whose static C type is already 32-bit unsigned (`uint32`).
+  // Used in readable mode to avoid wrapping `(uint32)(u32_a + u32_b)` on 32-bit unsigned arithmetic/bitwise ops.
+  bool is_c11_u32_expr(uint32_t vid, uint32_t depth = 0u) const {
+    if (depth >= 6u || vid == CEMIT_IR_NO_VAL || vid >= max_val_id || def_inst[vid] < 0) return false;
+    const CEmitInst& def = view.insts[def_inst[vid]];
+    if (inlined[vid] == 0u) {
+      if (def.op == CEMIT_IR_PARAM || def.op == CEMIT_IR_CONST) return false;
+      return normalize_width(def.width) == 32u && (def.flags & CEMIT_IR_FLAG_SIGNED) == 0u;
+    }
+    if (def.op == CEMIT_IR_COPY) return is_c11_u32_expr(def.src0, depth + 1u);
+    if (def.op == CEMIT_IR_LOAD || def.op == CEMIT_IR_CAST) {
+      return normalize_width(def.width) == 32u && (def.flags & CEMIT_IR_FLAG_SIGNED) == 0u;
+    }
+    if (def.op == CEMIT_IR_UNOP && (def.flags & CEMIT_IR_FLAG_SUBOP_MASK) == CEMIT_UN_ZEXT) {
+      return normalize_width(def.width) == 32u;
+    }
+    if (def.op == CEMIT_IR_BINOP && normalize_width(def.width) == 32u) {
+      const uint8_t sub = static_cast<uint8_t>(def.flags & CEMIT_IR_FLAG_SUBOP_MASK);
+      const bool is_s = (def.flags & CEMIT_IR_FLAG_SIGNED) != 0u;
+      if (is_s && sub != CEMIT_BIN_AND && sub != CEMIT_BIN_OR && sub != CEMIT_BIN_XOR &&
+          sub != CEMIT_BIN_SHL && sub != CEMIT_BIN_SHR) {
+        return false;
+      }
+      if (sub == CEMIT_BIN_SHL || sub == CEMIT_BIN_SHR) {
+        return is_c11_u32_expr(def.src0, depth + 1u);
+      }
+      auto is_u32_or_small_imm = [&](uint32_t op_v) -> bool {
+        if (is_c11_u32_expr(op_v, depth + 1u)) return true;
+        uint64_t imm = 0u;
+        return is_const_imm(op_v, &imm) && imm <= 0xffffffffULL;
+      };
+      return (is_c11_u32_expr(def.src0, depth + 1u) && is_u32_or_small_imm(def.src1)) ||
+             (is_c11_u32_expr(def.src1, depth + 1u) && is_u32_or_small_imm(def.src0));
+    }
+    return false;
+  }
+
   bool is_const_imm(uint32_t vid, uint64_t* out_imm) const {
     uint32_t cur = vid;
     for (uint32_t step = 0u; step < 16u; ++step) {
@@ -1007,6 +1044,7 @@ struct EmitterCtx {
           bool src_s = false;
           uint64_t cimm = 0u;
           if ((get_value_type(un_src, &src_w, &src_s) && src_w == w && !src_s) ||
+              (w == 32u && is_c11_u32_expr(un_src)) ||
               ((w == 32u || w == 64u) && is_const_imm(un_src, &cimm) && cimm < 0x80000000ULL)) {
             ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = tok.parent_prec; inner.invert = tok.invert; inner.val_id = un_src;
             if (!expr_stack.push_back(inner)) out.oom = true;
@@ -1075,7 +1113,8 @@ struct EmitterCtx {
         if (readable) {
           uint8_t src_w = 0u;
           bool src_s = false;
-          if (get_value_type(cast_src, &src_w, &src_s) && src_w == w && src_s == is_s) {
+          if ((get_value_type(cast_src, &src_w, &src_s) && src_w == w && src_s == is_s) ||
+              (!is_s && w == 32u && is_c11_u32_expr(cast_src))) {
             ExprTok inner{}; inner.kind = ExprTok::TOK_VAL; inner.parent_prec = tok.parent_prec; inner.invert = tok.invert; inner.is_signed = is_s ? 1u : 0u; inner.width = w; inner.val_id = cast_src;
             if (!expr_stack.push_back(inner)) out.oom = true;
             continue;
@@ -1474,6 +1513,7 @@ struct EmitterCtx {
             bool src_s = false;
             const bool have_src_t = get_value_type(un_src, &src_w, &src_s);
             if ((have_src_t && src_w == w && !src_s) ||
+                (w == 32u && is_c11_u32_expr(un_src)) ||
                 (!already_declared && (w < 64u || (have_src_t && (!src_s || src_w >= w))))) {
               elided_zext = true;
             }
@@ -1512,6 +1552,7 @@ struct EmitterCtx {
             uint64_t cimm = 0u;
             const bool have_src_t = get_value_type(cast_src, &src_w, &src_s);
             if ((have_src_t && src_w == w && src_s == is_s) ||
+                (!is_s && w == 32u && is_c11_u32_expr(cast_src)) ||
                 (!already_declared && (w < 64u || !have_src_t || !src_s || src_w >= w || is_s)) ||
                 (!is_s && (w == 32u || w == 64u) && is_const_imm(cast_src, &cimm) && cimm < 0x80000000ULL)) {
               elided = true;
