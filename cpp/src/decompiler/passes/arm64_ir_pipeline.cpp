@@ -2532,6 +2532,12 @@ static bool optimize_ssa(PipelineCtx& ctx) {
       depth[i] = 0u;
       continue;
     }
+    if (ins.op == OP_COPY && ins.src0 != kNoVal &&
+        ctx.insts[ins.src0].op == OP_PARAM && ins.width == ctx.insts[ins.src0].width) {
+      ins.inlined = 1u;
+      depth[i] = 0u;
+      continue;
+    }
     if (ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD || ins.op == OP_FLAG_TST) {
       ins.inlined = 1u;
       const uint8_t d0 = (ins.src0 != kNoVal && ctx.insts[ins.src0].inlined) ? depth[ins.src0] : 0u;
@@ -2784,7 +2790,15 @@ static void emit_unsigned_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, 
     ctx.used_types |= kTypeU64;
     w.puts("(uint64)");
   }
-  const bool need_paren = (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM && ins.op != OP_LOAD);
+  // Wrap bare same-width IDENTs (`a1` / `v1`) in parens (`(uint32)(a1)`) so
+  // downstream identity-cast stripping (arm64_ptr_array_pass Rule B2) cannot
+  // strip the unsigned cast before DWARF retyping turns `uint32 a1` into `int`.
+  const bool is_same_width_ident =
+      !ctx.readable_view &&
+      (ins.op == OP_PARAM || (!ins.inlined && ins.var_idx > 0)) &&
+      ins.width == width;
+  const bool need_paren = is_same_width_ident ||
+      (ins.inlined != 0u && ins.op != OP_CONST && ins.op != OP_PARAM && ins.op != OP_LOAD);
   if (need_paren) w.putc('(');
   emit_expr(ctx, w, id, dg + 1u);
   if (need_paren) w.putc(')');
@@ -2861,7 +2875,9 @@ static void emit_flag_cond(PipelineCtx& ctx, TextWriter& w, uint32_t flag_id, ui
       w.puts(c == 0x4u ? ") < 0" : ") >= 0");
       return;
     }
-    if (fl.width == 32u) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
+    const bool need_add_u32 = (fl.width == 32u) &&
+        (ctx.insts[fl.src0].width != 32u || ctx.insts[fl.src1].width != 32u);
+    if (need_add_u32) { ctx.used_types |= kTypeU32; w.puts("(uint32)("); }
     else { w.putc('('); }
     emit_typed_operand(ctx, w, fl.src0, fl.width, false, dg);
     w.puts(" + ");
