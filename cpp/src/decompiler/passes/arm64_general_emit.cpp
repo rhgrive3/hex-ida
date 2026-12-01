@@ -178,6 +178,9 @@ struct SpPromoState {
   bool all_sp_promoted;
   bool omit_x29_sp_mov;
   bool has_dynamic_sp;
+  bool has_fp_canon;
+  int64_t fp_canon_off;
+  uint32_t fp_setup_idx;
   int64_t min_sp_off;
   int64_t* insn_sp_off;
   SpSlot slots[kMaxSpSlots];
@@ -1771,16 +1774,62 @@ static void emit_mem_load_type(TextBuf& tb, uint32_t size_bits, bool is_signed, 
   tb.put_str(" *)(");
 }
 
+static uint32_t mem_type_elem_size(const char* t) {
+  if (t[0] == 'u' && t[1] == 'i' && t[2] == 'n' && t[3] == 't') {
+    if (t[4] == '8') return 1u;
+    if (t[4] == '1' && t[5] == '6') return 2u;
+    if (t[4] == '3' && t[5] == '2') return 4u;
+    if (t[4] == '6' && t[5] == '4') return 8u;
+    if (t[4] == '1' && t[5] == '2' && t[6] == '8') return 16u;
+  } else if (t[0] == 'i' && t[1] == 'n' && t[2] == 't') {
+    if (t[3] == '8') return 1u;
+    if (t[3] == '1' && t[4] == '6') return 2u;
+    if (t[3] == '3' && t[4] == '2') return 4u;
+    if (t[3] == '6' && t[4] == '4') return 8u;
+  } else if (t[0] == 'f' && t[1] == 'l') {
+    return 4u;
+  } else if (t[0] == 'd' && t[1] == 'o') {
+    return 8u;
+  }
+  return 1u;
+}
+
 static void emit_mem_deref_typed(TextBuf& tb, const char* type_name, uint32_t rn, int64_t disp) {
-  tb.put_str("*(");
-  tb.put_str(type_name);
   if (disp == 0) {
+    tb.put_str("*(");
+    tb.put_str(type_name);
     tb.put_str(" *)");
     tb.put_reg_x_or_sp(rn);
+    return;
+  }
+  const int64_t esz = static_cast<int64_t>(mem_type_elem_size(type_name));
+  if (esz > 0 && (disp % esz) == 0) {
+    const int64_t idx = disp / esz;
+    tb.put_str("((");
+    tb.put_str(type_name);
+    tb.put_str(" *)");
+    tb.put_reg_x_or_sp(rn);
+    tb.put_str(")[");
+    if (idx < 0) {
+      tb.put_char('-');
+      tb.put_u64_dec(static_cast<uint64_t>(-(idx + 1)) + 1ULL);
+    } else {
+      tb.put_u64_dec(static_cast<uint64_t>(idx));
+    }
+    tb.put_char(']');
   } else {
-    tb.put_str(" *)(");
-    emit_mem_addr(tb, rn, disp);
-    tb.put_char(')');
+    tb.put_str("*(");
+    tb.put_str(type_name);
+    tb.put_str(" *)&((uint8_t *)");
+    tb.put_reg_x_or_sp(rn);
+    tb.put_str(")[");
+    if (disp < 0) {
+      tb.put_char('-');
+      tb.put_u64_dec(static_cast<uint64_t>(-(disp + 1)) + 1ULL);
+    } else {
+      tb.put_u64_dec(static_cast<uint64_t>(disp));
+    }
+    tb.put_char(']');
   }
 }
 
@@ -1790,6 +1839,7 @@ static void emit_mem_deref(TextBuf& tb, uint32_t size_bits, bool is_signed, bool
 
 static void mark_mem_types(AnalysisCtx& ctx, uint32_t size_bits, bool is_signed, bool is_fp) {
   ctx.uses_uintptr = true;
+  ctx.uses_uint8 = true;
   if (is_fp) {
     if (size_bits == 128u) ctx.uses_uint128 = true;
     return;
@@ -3266,12 +3316,18 @@ static void process_insn(
       }
       const int64_t eff0 = (mode == 0u || mode == 2u) ? disp : 0;
       const int64_t eff1 = eff0 + static_cast<int64_t>(scale);
-      const bool has_sp_off = (rn == 31u && ctx.sp_promo && ctx.sp_promo->active &&
+      const bool use_fp_canon = (rn == 29u && (mode == 0u || mode == 2u) &&
+                                 ctx.sp_promo && ctx.sp_promo->active && ctx.sp_promo->has_fp_canon &&
+                                 ctx.cur_insn_idx > ctx.sp_promo->fp_setup_idx);
+      const bool has_sp_off = use_fp_canon ||
+                              (rn == 31u && ctx.sp_promo && ctx.sp_promo->active &&
                                ctx.sp_promo->insn_sp_off &&
                                ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] != SpPromoState::kUnvisited);
-      const int64_t sp_base = has_sp_off
-          ? (ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] + ((mode == 3u) ? disp : 0LL))
-          : 0LL;
+      const int64_t sp_base = use_fp_canon
+          ? ctx.sp_promo->fp_canon_off
+          : (has_sp_off
+              ? (ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] + ((mode == 3u) ? disp : 0LL))
+              : 0LL);
       auto emit_one = [&](uint32_t reg, int64_t off) {
         if (!is_fp && is_load && reg == 31u) return;
         const bool raw_q_sub = is_fp && (bits == 32u || bits == 64u) && ((ctx.q_used & (1u << reg)) != 0u);
@@ -3623,12 +3679,16 @@ static void process_insn(
       }
       const bool raw_q_sub = is_fp_bh || (is_fp && (bits == 32u || bits == 64u) && ((ctx.q_used & (1u << rt)) != 0u));
       const SpSlot* sp_slot = nullptr;
-      if (rn == 31u && !is_regoff && !raw_q_sub && (bits <= 64u || (is_fp && bits == 128u)) && ctx.sp_promo && ctx.sp_promo->active &&
-          ctx.sp_promo->insn_sp_off &&
-          ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] != SpPromoState::kUnvisited) {
-        const int64_t sp_base = ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] + ((idx_mode == 3u) ? disp : 0LL);
-        const int64_t eff_disp = (idx_mode == 1u || idx_mode == 3u) ? 0LL : disp;
-        sp_slot = ctx.sp_promo->find_promoted(sp_base + eff_disp, static_cast<uint8_t>(bits >> 3u), is_fp);
+      if (!is_regoff && !raw_q_sub && (bits <= 64u || (is_fp && bits == 128u)) && ctx.sp_promo && ctx.sp_promo->active) {
+        if (rn == 31u && ctx.sp_promo->insn_sp_off &&
+            ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] != SpPromoState::kUnvisited) {
+          const int64_t sp_base = ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] + ((idx_mode == 3u) ? disp : 0LL);
+          const int64_t eff_disp = (idx_mode == 1u || idx_mode == 3u) ? 0LL : disp;
+          sp_slot = ctx.sp_promo->find_promoted(sp_base + eff_disp, static_cast<uint8_t>(bits >> 3u), is_fp);
+        } else if (rn == 29u && (is_uoff || idx_mode == 0u) && ctx.sp_promo->has_fp_canon &&
+                   ctx.cur_insn_idx > ctx.sp_promo->fp_setup_idx) {
+          sp_slot = ctx.sp_promo->find_promoted(ctx.sp_promo->fp_canon_off + disp, static_cast<uint8_t>(bits >> 3u), is_fp);
+        }
       }
       if (sp_slot && sp_slot->is_callee_save_spill) {
         // Pure callee-saved prologue save / epilogue restore: omit dead spill.
@@ -11430,8 +11490,11 @@ static void analyze_sp_promotion(
     return;
   }
 
-  // Step 2: Check for SP escape and collect all fixed [sp, #imm] accesses.
+  // Step 2: Check for SP escape, canonical x29 frame pointer setup, and collect all fixed [sp/x29, #imm] accesses.
   bool has_x29_sp_mov = false;
+  uint32_t fp_setup_count = 0u;
+  uint32_t fp_setup_idx = 0u;
+  int64_t fp_canon_off = 0LL;
   bool sp_escaped = false;
   bool unpromoted_sp_access = false;
   int64_t min_off = 0LL;
@@ -11681,6 +11744,13 @@ static void analyze_sp_promotion(
         if (!sets_flags && rd == 31u) continue;  // constant sp adjust
         if (!sets_flags && !is_sub && rd == 29u) {
           has_x29_sp_mov = true;
+          const uint32_t sh = (w >> 22u) & 1u;
+          const int64_t fp_imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+          if (i < entry_blk_end && fp_setup_count == 0u) {
+            fp_setup_idx = i;
+            fp_canon_off = sp_off[i] + fp_imm;
+          }
+          ++fp_setup_count;
           continue;
         }
         sp_escaped = true; unpromoted_sp_access = true; continue;  // sp address escapes; keep scanning for callee-saved spills
@@ -11781,12 +11851,16 @@ static void analyze_sp_promotion(
     }
   }
 
-  // If mov x29, sp was present, check whether x29 is ever read outside prologue stp/ldp on sp.
+  // If add/mov x29, sp, #imm was present, check whether x29 can be treated as a canonical
+  // frame pointer (only read via fixed-offset [x29, #disp] loads/stores after fp_setup_idx,
+  // and never modified except by fp_setup_idx or epilogue ldp/ldr reloads).
   if (has_x29_sp_mov) {
     bool x29_read_non_save = false;
+    bool fp_canon_ok = (fp_setup_count == 1u);
     AnalysisCtx* tmp_ctx = work_arena.alloc<AnalysisCtx>(1u);
     if (!tmp_ctx) return;
     for (uint32_t i = 0u; i < word_count; ++i) {
+      if (skip_insn && skip_insn[i] != 0u) continue;
       const uint32_t w = words[i];
       // Allow prologue/epilogue stp/ldp and single str/ldr x29 on sp
       if ((w & 0x3A000000u) == 0x28000000u && (((w >> 5u) & 31u) == 31u)) continue;
@@ -11799,16 +11873,76 @@ static void analyze_sp_promotion(
       tmp_ctx->callee_count = 0u;
       CmpState tcmp{};
       process_insn(w, base_addr + static_cast<uint64_t>(i) * 4ULL, base_addr, word_count, *tmp_ctx, tcmp, false, nullptr);
+      if ((tmp_ctx->gpr_written & (1u << 29u)) != 0u && !is_epilogue_reload(i)) {
+        fp_canon_ok = false;
+      }
       if ((tmp_ctx->gpr_read_before_write & (1u << 29u)) != 0u) {
-        x29_read_non_save = true;
-        break;
+        bool is_fp_slot_insn = false;
+        if (fp_canon_ok && i > fp_setup_idx && sp_off[i] != kUnvisited) {
+          if ((w & 0x3A000000u) == 0x28000000u && (((w >> 5u) & 31u) == 29u)) {
+            const uint32_t mode = (w >> 23u) & 3u;
+            const uint32_t opc = (w >> 30u) & 3u;
+            const bool is_fp = ((w >> 26u) & 1u) != 0u;
+            const bool is_load = ((w >> 22u) & 1u) != 0u;
+            const uint32_t rt = w & 31u;
+            const uint32_t rt2 = (w >> 10u) & 31u;
+            const uint32_t bits = is_fp ? (32u << opc) : ((opc == 2u) ? 64u : 32u);
+            const bool valid = (mode == 0u || mode == 2u) &&
+                (is_fp ? (opc <= 2u) : (opc == 2u || opc == 0u || (opc == 1u && is_load))) &&
+                !(is_fp && bits <= 64u && (((ctx.q_used & (1u << rt)) != 0u) || ((ctx.q_used & (1u << rt2)) != 0u)));
+            if (valid) {
+              const uint32_t scale = bits >> 3u;
+              const int64_t disp = sign_extend((w >> 15u) & 0x7Fu, 7u) * static_cast<int64_t>(scale);
+              record_slot(fp_canon_off + disp, static_cast<uint8_t>(scale), is_fp, is_load, rt, i);
+              record_slot(fp_canon_off + disp + static_cast<int64_t>(scale), static_cast<uint8_t>(scale), is_fp, is_load, rt2, i);
+              is_fp_slot_insn = true;
+            }
+          } else if (((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u) &&
+                     (((w >> 5u) & 31u) == 29u)) {
+            const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
+            const uint32_t idx_mode = is_uoff ? 0u : ((w >> 10u) & 3u);
+            if (is_uoff || idx_mode == 0u) {
+              const uint32_t size_f = (w >> 30u) & 3u;
+              const bool is_fp = ((w >> 26u) & 1u) != 0u;
+              const uint32_t opc = (w >> 22u) & 3u;
+              const uint32_t rt = w & 31u;
+              bool valid = true;
+              uint32_t bits = 64u, scale = 8u;
+              if (is_fp) {
+                if (size_f == 0u && (opc & 2u) != 0u) { bits = 128u; scale = 16u; }
+                else if (size_f >= 2u && (opc & 2u) == 0u && (ctx.q_used & (1u << rt)) == 0u) {
+                  bits = (size_f == 2u) ? 32u : 64u;
+                  scale = (size_f == 2u) ? 4u : 8u;
+                } else valid = false;
+              } else {
+                if (size_f >= 2u && opc == 3u) valid = false;
+                else if (size_f == 3u && opc == 2u) valid = false;
+                else { bits = 8u << size_f; scale = 1u << size_f; }
+              }
+              if (valid) {
+                const int64_t disp = is_uoff
+                    ? static_cast<int64_t>(((w >> 10u) & 0xFFFu) * scale)
+                    : sign_extend((w >> 12u) & 0x1FFu, 9u);
+                const bool is_load = is_fp ? ((opc & 1u) != 0u) : (opc != 0u);
+                record_slot(fp_canon_off + disp, static_cast<uint8_t>(bits >> 3u), is_fp, is_load, rt, i);
+                is_fp_slot_insn = true;
+              }
+            }
+          }
+        }
+        if (!is_fp_slot_insn) {
+          x29_read_non_save = true;
+        }
       }
     }
-    if (x29_read_non_save) {
+    if (x29_read_non_save || !fp_canon_ok) {
       sp_escaped = true;
       unpromoted_sp_access = true;
     } else {
       out->omit_x29_sp_mov = true;
+      out->has_fp_canon = true;
+      out->fp_canon_off = fp_canon_off;
+      out->fp_setup_idx = fp_setup_idx;
     }
   }
 
@@ -12516,8 +12650,11 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
       {"(uint32_t)*(uint32_t *)", 22u, "*(uint32_t *)", 12u},
       {"(uint16_t)*(uint16_t *)", 22u, "*(uint16_t *)", 12u},
       {"(uint8_t)*(uint8_t *)", 20u, "*(uint8_t *)", 11u},
+      {"(uint32_t)((uint32_t *)", 22u, "((uint32_t *)", 12u},
+      {"(uint16_t)((uint16_t *)", 22u, "((uint16_t *)", 12u},
+      {"(uint8_t)((uint8_t *)", 20u, "((uint8_t *)", 11u},
     };
-    for (uint32_t k = 0u; k < 3u; ++k) {
+    for (uint32_t k = 0u; k < 6u; ++k) {
       uint32_t read_pos = body_start_off;
       uint32_t write_pos = body_start_off;
       while (read_pos < tb.len) {
@@ -12666,7 +12803,9 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
       const uint32_t llen = nl - cur;
       const char* ln = tb.data + cur;
       bool stripped = false;
-      if (llen > 32u && starts_with(ln, llen, "    *(uint32_t *)", 17u)) {
+      const bool is_u32_lhs = (llen > 32u && (starts_with(ln, llen, "    *(uint32_t *)", 17u) ||
+                                              starts_with(ln, llen, "    ((uint32_t *)", 17u)));
+      if (is_u32_lhs) {
         for (uint32_t k = 17u; k + 17u < llen; ++k) {
           if (starts_with(ln + k, llen - k, " = (uint32_t)(", 14u) && ln[llen - 1u] == ';' && ln[llen - 2u] == ')') {
             uint32_t q = k + 14u;
