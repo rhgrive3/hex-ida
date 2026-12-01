@@ -6011,10 +6011,11 @@ function passLoopGotoToBreakContinue(rs) {
       }
       if (/^(?:while\s*\(.*\)|for\s*\(.*\)|switch\s*\(.*\)|do)$/.test(code)) {
         let nb = k + 1;
-        while (nb < loopEnd && rs[nb].blank) nb++;
-        if (nb < loopEnd && rs[nb].code === '{' && rs[nb].indent === ind) {
+        while (nb < close && rs[nb].blank) nb++;
+        if (nb < close && rs[nb].code === '{' && rs[nb].indent === ind) {
           brkStack.push(ind);
           if (!code.startsWith('switch')) contStack.push(ind);
+          k = nb;
           continue;
         }
       }
