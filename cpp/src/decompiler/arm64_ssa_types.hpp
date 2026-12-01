@@ -54,6 +54,7 @@ struct RegTypeInfo {
 struct Arm64RegTypeResult {
   RegTypeInfo regs[kArm64GprCount];
   RegTypeInfo params[kArm64IntParamMax];
+  RegTypeInfo ret_type{};
   uint32_t int_param_count = 0;
   uint32_t iterations = 0;
   bool converged = false;
