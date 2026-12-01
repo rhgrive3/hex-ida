@@ -442,6 +442,44 @@ inline uint32_t format_byref_scalar_addr(
       signed_off < 0 ? "&var_m" : "&var_", mag, out, cap);
 }
 
+// GCC-14 `-Wint-conversion`-safe address-of expression for integer-register assignment:
+// `(uintptr_t)&var_<HEX>` / `(uintptr_t)&var_m<HEX>`.
+inline uint32_t format_byref_scalar_addr_uintptr(
+    int64_t signed_off, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const uint64_t mag = detail::abs_i64_u64(signed_off);
+  return detail::write_prefix_and_upper_hex(
+      signed_off < 0 ? "(uintptr_t)&var_m" : "(uintptr_t)&var_", mag, out, cap);
+}
+
+// Format 16-byte aligned local struct byte-storage declaration (`_Alignas(16) uint8_t arr_<HEX>[N] = {0};`)
+// so 64-bit / 128-bit field accesses inside StructLocal never suffer unaligned UB/crashes.
+inline uint32_t format_aligned_struct_local_decl(
+    int64_t signed_off, uint16_t total_bytes, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u || total_bytes == 0u) {
+    if (out && cap > 0u) out[0] = '\0';
+    return 0u;
+  }
+  static constexpr char kAlign[] = "_Alignas(16) ";
+  constexpr uint32_t kAlignLen = 13u;
+  if (cap <= kAlignLen + 1u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  char inner[64];
+  const uint32_t ilen = format_typed_array_decl(
+      signed_off, 1u, total_bytes, false, inner, sizeof(inner));
+  if (ilen == 0u || ilen > cap - kAlignLen - 1u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  uint32_t pos = 0u;
+  for (uint32_t i = 0u; i < kAlignLen; ++i) out[pos++] = kAlign[i];
+  for (uint32_t i = 0u; i < ilen; ++i) out[pos++] = inner[i];
+  out[pos] = '\0';
+  return pos;
+}
+
 // Format C local variable declaration for a promoted scalar or BYREF scalar slot
 // (e.g. `uint32_t var_10 = 0;`, `int32_t var_14 = 0;`, `uint64_t var_18 = 0;`).
 inline uint32_t format_byref_scalar_decl(
@@ -487,25 +525,71 @@ inline uint32_t format_byref_scalar_decl(
 // - ByrefScalar + LOAD/STORE -> `var_<HEX>`
 // - Scalar -> `var_<HEX>` (or `var_<HEX>_<web_id>` when split)
 // - ArrayBuffer -> returns 0 (caller falls back to array/stack_buf emission)
-inline uint32_t format_stack_slot_access(
+inline uint32_t format_stack_slot_access_ex(
     int64_t signed_off, uint16_t web_flags, uint16_t access_kind,
-    uint16_t width_bytes, char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
+    uint16_t width_bytes, bool cast_addr_to_uintptr,
+    char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
   if (!out || cap == 0u) return 0u;
   const StackSlotEmitKind kind = classify_stack_web_emit_kind(web_flags, width_bytes);
-  if (kind == StackSlotEmitKind::ArrayBuffer || kind == StackSlotEmitKind::StructLocal) {
+  if (kind == StackSlotEmitKind::ArrayBuffer) {
     out[0] = '\0';
     return 0u;
   }
+  if (kind == StackSlotEmitKind::StructLocal) {
+    if (access_kind != HEX_STACK_ACCESS_ADDR_OF) {
+      out[0] = '\0';
+      return 0u;
+    }
+    char name[32];
+    const uint32_t nlen = format_typed_array_name(signed_off, name, sizeof(name));
+    if (nlen == 0u) { out[0] = '\0'; return 0u; }
+    if (!cast_addr_to_uintptr) {
+      if (nlen + 1u > cap) { out[0] = '\0'; return 0u; }
+      for (uint32_t i = 0u; i < nlen; ++i) out[i] = name[i];
+      out[nlen] = '\0';
+      return nlen;
+    }
+    static constexpr char kCast[] = "(uintptr_t)";
+    constexpr uint32_t kCastLen = 11u;
+    if (nlen + kCastLen + 1u > cap) { out[0] = '\0'; return 0u; }
+    uint32_t pos = 0u;
+    for (uint32_t i = 0u; i < kCastLen; ++i) out[pos++] = kCast[i];
+    for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+    out[pos] = '\0';
+    return pos;
+  }
   if (kind == StackSlotEmitKind::TypedArray) {
     const uint16_t ew = decode_stack_web_elem_width(web_flags);
-    return format_typed_array_elem_access(
-        signed_off, signed_off, ew, width_bytes, access_kind, out, cap);
+    if (!cast_addr_to_uintptr || access_kind != HEX_STACK_ACCESS_ADDR_OF) {
+      return format_typed_array_elem_access(
+          signed_off, signed_off, ew, width_bytes, access_kind, out, cap);
+    }
+    char inner[48];
+    const uint32_t ilen = format_typed_array_elem_access(
+        signed_off, signed_off, ew, width_bytes, access_kind, inner, sizeof(inner));
+    static constexpr char kCast[] = "(uintptr_t)";
+    constexpr uint32_t kCastLen = 11u;
+    if (ilen == 0u || ilen + kCastLen + 1u > cap) { out[0] = '\0'; return 0u; }
+    uint32_t pos = 0u;
+    for (uint32_t i = 0u; i < kCastLen; ++i) out[pos++] = kCast[i];
+    for (uint32_t i = 0u; i < ilen; ++i) out[pos++] = inner[i];
+    out[pos] = '\0';
+    return pos;
   }
   if (kind == StackSlotEmitKind::ByrefScalar &&
       access_kind == HEX_STACK_ACCESS_ADDR_OF) {
-    return format_byref_scalar_addr(signed_off, out, cap);
+    return cast_addr_to_uintptr
+        ? format_byref_scalar_addr_uintptr(signed_off, out, cap)
+        : format_byref_scalar_addr(signed_off, out, cap);
   }
   return format_var_stack_web(signed_off, web_id, out, cap);
+}
+
+inline uint32_t format_stack_slot_access(
+    int64_t signed_off, uint16_t web_flags, uint16_t access_kind,
+    uint16_t width_bytes, char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
+  return format_stack_slot_access_ex(
+      signed_off, web_flags, access_kind, width_bytes, false, out, cap, web_id);
 }
 
 // RAII rollback guard for hex::Arena: restores arena cursor on scope exit unless commit() is called.
