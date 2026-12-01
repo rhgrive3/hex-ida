@@ -3258,11 +3258,8 @@ static void emit_expr(PipelineCtx& ctx, TextWriter& w, uint32_t id, uint32_t dg,
     case OP_SELECT: {
       auto emit_select_arm = [&](uint32_t arm_id) {
         const IrInst& arm = ctx.insts[arm_id];
-        if (omit_outer_cast && w32 && arm.op == OP_CONST) {
-          const uint32_t v32 = static_cast<uint32_t>(arm.imm & 0xFFFFFFFFULL);
-          if (v32 == 0xFFFFFFFFu) { w.puts("-1"); return; }
-          if (v32 == 0xFFFFFFFEu) { w.puts("-2"); return; }
-        }
+        // Emit 0xFFFFFFFFu / 0xFFFFFFFEu (unsigned int) rather than -1 / -2 so
+        // ternary expressions assigned/propagated to uint64 zero-extend instead of sign-extending.
         if (omit_outer_cast && arm.inlined != 0u && arm.width == ins.width &&
             arm.op != OP_CONST && arm.op != OP_PARAM) {
           w.putc('(');
@@ -3698,7 +3695,53 @@ static void emit_region(
           } else {
             cond_uses_phi = reads_blk_phi(reads_blk_phi, htm.val, 0u);
           }
-          if (!cond_uses_phi) {
+          // If any OP_PHI in `ub` modified on backedge `ub -> blk` is read outside `ub`
+          // (or along `ub -> exit_blk`), emitting backedge PHI copies unconditionally
+          // before `} while (cond);` would clobber the exit value.
+          bool phi_live_outside = false;
+          if (!cond_uses_phi && has_phi_copies(ctx, ub, blk)) {
+            const uint32_t pbeg = ctx.blk_ir_off[ub];
+            const uint32_t pend = pbeg + ctx.blk_ir_cnt[ub];
+            for (uint32_t k = pbeg; k < pend && !phi_live_outside; ++k) {
+              const uint32_t pid = ctx.blk_ir_ids[k];
+              const IrInst& phi = ctx.insts[pid];
+              if (phi.dead || phi.op != OP_PHI) continue;
+              // Check if `pid` is actually overwritten on edge `ub -> blk`
+              bool modified_on_backedge = false;
+              for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+                const PhiArg& pa = ctx.phi_args[phi.phi_off + a];
+                if (pa.pred_blk == ub && pa.val != pid) {
+                  modified_on_backedge = true;
+                  break;
+                }
+              }
+              if (!modified_on_backedge) continue;
+              for (uint32_t j = 0u; j < ctx.num_insts && !phi_live_outside; ++j) {
+                const IrInst& u = ctx.insts[j];
+                if (u.dead) continue;
+                if (u.op == OP_PHI) {
+                  if (u.block != ub) {
+                    for (uint32_t a = 0u; a < u.phi_cnt; ++a) {
+                      if (ctx.phi_args[u.phi_off + a].val == pid) {
+                        phi_live_outside = true;
+                        break;
+                      }
+                    }
+                  }
+                } else if (u.block != ub) {
+                  if (u.src0 == pid || u.src1 == pid || u.src2 == pid) {
+                    phi_live_outside = true;
+                  }
+                }
+              }
+              for (uint32_t ob = 0u; ob < ctx.num_blocks && !phi_live_outside; ++ob) {
+                if (ob != ub && ctx.terms[ob].val == pid) {
+                  phi_live_outside = true;
+                }
+              }
+            }
+          }
+          if (!cond_uses_phi && !phi_live_outside) {
             ctx.blk_emitted[ub] = 1u;
             w.put_indent(indent);
             w.puts("do {\n");
