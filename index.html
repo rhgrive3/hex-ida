@@ -149,7 +149,14 @@
 <div id="overlays"></div>
 
 <div class="loading" id="loading" hidden>
-  <div class="spinner"></div><span id="loading-text">読み込み中…</span>
+  <div class="loading-card" role="status" aria-live="polite">
+    <div class="spinner" aria-hidden="true"></div>
+    <div class="loading-body">
+      <span class="loading-title" id="loading-text">読み込み中…</span>
+      <span class="loading-meta" id="loading-meta"></span>
+      <div class="loading-track" aria-hidden="true"><i></i></div>
+    </div>
+  </div>
 </div>
 
 <script type="module" src="./js/app.js"></script>

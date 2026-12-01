@@ -236,7 +236,17 @@ function progressView(body, onCancel = null) {
     cancelBtn.addEventListener('click', () => onCancel());
     head.append(cancelBtn);
   }
-  const bar = el('div', 'progress');
+  label.setAttribute('role', 'status');
+  label.setAttribute('aria-live', 'polite');
+  const pct = el('span', 'progress-pct', '');
+  pct.setAttribute('aria-hidden', 'true');
+  head.insertBefore(pct, label.nextSibling);
+  // 割合が届くまでは流れる帯を出し、止まって見えないようにする。
+  const bar = el('div', 'progress is-indeterminate');
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-valuemin', '0');
+  bar.setAttribute('aria-valuemax', '100');
+  bar.setAttribute('aria-label', label.textContent);
   const fill = el('i');
   bar.append(fill); wrap.append(head, bar); body.append(wrap);
   return {
@@ -251,7 +261,16 @@ function progressView(body, onCancel = null) {
         deep:pick('有力な関数を詳しく読んでいます…', 'Reading strong candidates…'),
       };
       label.textContent = names[phase] || pick('解析しています…', 'Analysing…');
-      if (Number(value.all) > 0) fill.style.width = `${Math.min(100, Math.round(Number(value.done || 0) / Number(value.all) * 100))}%`;
+      bar.setAttribute('aria-label', label.textContent);
+      if (Number(value.all) > 0) {
+        const done = Math.max(0, Math.min(100, Math.round(Number(value.done || 0) / Number(value.all) * 100)));
+        if (Number.isFinite(done)) {
+          bar.classList.remove('is-indeterminate');
+          fill.style.width = `${done}%`;
+          bar.setAttribute('aria-valuenow', String(done));
+          pct.textContent = `${done}%`;
+        }
+      }
     },
     done() { wrap.remove(); },
   };

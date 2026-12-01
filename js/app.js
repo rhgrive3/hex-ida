@@ -371,6 +371,7 @@ export class App {
       empty: $('empty'),
       loading: $('loading'),
       loadingText: $('loading-text'),
+      loadingMeta: $('loading-meta'),
       stLeft: $('st-left'),
       stRight: $('st-right'),
       navHistory: $('nav-history'),
@@ -683,6 +684,8 @@ export class App {
     this._welcomeTimer = null;
     clearTimeout(this._resizeTimer);
     this._resizeTimer = null;
+    if (this._busyTimer) clearInterval(this._busyTimer);
+    this._busyTimer = null;
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
     this._unsubAutoAnalysisStatus?.();
@@ -797,8 +800,30 @@ export class App {
   }
 
   setBusy(on, text) {
-    this.dom.loading.hidden = !on;
-    if (text) this.dom.loadingText.textContent = text;
+    const dom = this.dom || {};
+    if (dom.loading) dom.loading.hidden = !on;
+    if (text && dom.loadingText) dom.loadingText.textContent = text;
+    dom.app?.setAttribute?.('aria-busy', on ? 'true' : 'false');
+    if (on) {
+      if (!this._busyStartedAt) this._busyStartedAt = Date.now();
+      // 長い読み込みでも「止まっていない」と分かるように、経過秒数を出す。
+      if (!this._busyTimer && dom.loadingMeta && typeof setInterval === 'function') {
+        const tick = () => {
+          const sec = Math.floor((Date.now() - this._busyStartedAt) / 1000);
+          if (sec < 2) { dom.loadingMeta.textContent = ''; return; }
+          const elapsed = t('status.elapsed', { s:sec });
+          dom.loadingMeta.textContent = sec >= 6 ? elapsed + ' · ' + t('status.slowHint') : elapsed;
+        };
+        tick();
+        this._busyTimer = setInterval(tick, 1000);
+        this._busyTimer?.unref?.();
+      }
+      return;
+    }
+    if (this._busyTimer) clearInterval(this._busyTimer);
+    this._busyTimer = null;
+    this._busyStartedAt = 0;
+    if (dom.loadingMeta) dom.loadingMeta.textContent = '';
   }
 
   _applySymbolRenames(entries, { replace = false } = {}) {

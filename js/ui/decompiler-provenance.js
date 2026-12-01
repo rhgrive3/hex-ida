@@ -995,10 +995,17 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const content = typeof value === 'string' ? value : value?.code;
     code.textContent = typeof content === 'string' ? content : decompiledText(content);
   }
-  status.textContent = navigation.available
+  const statusMessage = navigation.available
     ? text('行を選ぶと元の命令を表示します。命令アドレスから逆引きもできます。', 'Select a line to inspect its instructions, or look up an instruction address.')
-    : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.') + ` (${navigation.reason})`
-    : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.') + ` (${navigation.reason})`;
+    : sourceMap ? text('対応表なし。行を押すと、その行に記録された命令の位置を表示します。', 'No verified map. Tap a line to show the instructions recorded for it.')
+    : reasonText(navigation.reason) + text('行を選んで元の命令を見る機能は、この関数では使えません。', ' Selecting a line to see its instructions is not available here.');
+  // 理由コードは消さずに残す（根拠の追跡用）。ただし本文とは分けて、控えめに出す。
+  status.textContent = statusMessage;
+  if (!navigation.available && navigation.reason) {
+    const code = h('code', 'ui-reason-code', String(navigation.reason));
+    code.title = text('理由コード', 'Reason code');
+    status.append(' ', code);
+  }
   controls.append(toolbarAddr, viewMenu);
   root.append(controls, code, status, details, history);
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
