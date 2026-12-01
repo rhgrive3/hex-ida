@@ -650,4 +650,82 @@ uint32_t hex_region_format_stack_access_uintptr(
       web->web_id);
 }
 
+
+struct HexStackBaseAliasIn {
+  int32_t base_sp_offset;   // e.g. `var4 = stack_ptr + 96` -> +96; `var5 = stack_ptr` -> 0
+  uint32_t def_inst_idx;    // instruction index where alias is defined
+  uint32_t kill_inst_idx;   // exclusive upper bound (or 0xFFFFFFFFu if live to end)
+  uint8_t is_frame_ptr;     // 1 for x29/fp (`var4 = sp + K`), 0 for local sp alias (`var5 = sp [+ K]`)
+  uint8_t valid;            // 1 if constant-offset & non-escaping; 0 to fail closed
+  uint16_t reserved_;
+};
+
+// Normalize FP/SP-alias accesses (`*(T *)(var4 - 8)`, `*(T *)(var5 - 16)`) into
+// canonical SP-relative `HexStackAccessIn` records before running `hex_region_promote_stack_webs`.
+// `alias_indices[i]` maps access `i` to an entry in `aliases[0..alias_count-1]`, or `0xFFFFFFFFu`
+// if the access is already SP-relative.
+HEX_WASM_EXPORT("hex_region_promote_fp_alias_webs")
+int32_t hex_region_promote_fp_alias_webs(
+    const uint32_t* region_block_ids,
+    uint32_t region_block_count,
+    const HexStackBaseAliasIn* aliases,
+    uint32_t alias_count,
+    const HexStackAccessIn* accesses,
+    const uint32_t* alias_indices,
+    uint32_t access_count,
+    HexStackWebEntry* out_webs,
+    uint32_t out_webs_cap,
+    uint32_t* out_web_count,
+    uint32_t* out_access_web_map,
+    char* out_decls_buf,
+    uint32_t out_decls_cap,
+    uint32_t* out_decls_len,
+    uint32_t* out_byref_scalar_count,
+    uint32_t* out_array_buffer_count) {
+  if (out_web_count == nullptr) return HEX_ERR_INVALID_ARG;
+  if (access_count == 0u) {
+    return hex_region_promote_stack_webs(
+        region_block_ids, region_block_count, accesses, 0u,
+        out_webs, out_webs_cap, out_web_count, out_access_web_map,
+        out_decls_buf, out_decls_cap, out_decls_len,
+        out_byref_scalar_count, out_array_buffer_count);
+  }
+  if (accesses == nullptr || alias_indices == nullptr) return HEX_ERR_INVALID_ARG;
+  if (alias_count > 0u && aliases == nullptr) return HEX_ERR_INVALID_ARG;
+  constexpr uint32_t kMaxRegionAccesses = 4096u;
+  if (access_count > kMaxRegionAccesses) return HEX_ERR_RESOURCE_LIMIT;
+
+  static HexStackAccessIn s_norm_accesses[kMaxRegionAccesses];
+  for (uint32_t i = 0u; i < access_count; ++i) {
+    s_norm_accesses[i] = accesses[i];
+    const uint32_t aidx = alias_indices[i];
+    if (aidx == HEX_REGION_NO_NODE) continue;
+    if (aidx >= alias_count) return HEX_ERR_INVALID_ARG;
+    const HexStackBaseAliasIn& al = aliases[aidx];
+    if (!al.valid ||
+        accesses[i].inst_idx < al.def_inst_idx ||
+        accesses[i].inst_idx >= al.kill_inst_idx) {
+      // Alias invalidated or used outside its constant-offset live range: fail closed as escaped.
+      s_norm_accesses[i].flags |= HEX_STACK_ACCESS_FLAG_ESCAPED;
+      continue;
+    }
+    int32_t norm_off = 0;
+    if (!hex::decompiler::passes::frame_util::normalize_alias_stack_offset(
+            static_cast<int64_t>(al.base_sp_offset),
+            static_cast<int64_t>(accesses[i].stack_offset),
+            &norm_off)) {
+      s_norm_accesses[i].flags |= HEX_STACK_ACCESS_FLAG_ESCAPED;
+      continue;
+    }
+    s_norm_accesses[i].stack_offset = norm_off;
+    s_norm_accesses[i].flags |= HEX_STACK_ACCESS_FLAG_FP_ALIAS;
+  }
+
+  return hex_region_promote_stack_webs(
+      region_block_ids, region_block_count, s_norm_accesses, access_count,
+      out_webs, out_webs_cap, out_web_count, out_access_web_map,
+      out_decls_buf, out_decls_cap, out_decls_len,
+      out_byref_scalar_count, out_array_buffer_count);
+}
+
 }  // extern "C"

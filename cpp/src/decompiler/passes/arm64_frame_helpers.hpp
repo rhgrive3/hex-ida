@@ -261,6 +261,44 @@ constexpr int64_t normalize_fp_offset_to_entry_sp(
   return (fp_from_sp - frame_size) + fp_rel_off;
 }
 
+// Normalize a stack/frame-pointer alias access (`alias = sp + alias_sp_off`,
+// `*(T *)(alias + disp)`) into a constant SP-relative offset `alias_sp_off + disp`,
+// returning false on signed 32-bit overflow.
+inline bool normalize_alias_stack_offset(
+    int64_t alias_sp_off, int64_t access_disp, int32_t* out_sp_off) noexcept {
+  const int64_t sum = alias_sp_off + access_disp;
+  if (sum < -0x7FFFFFFFll || sum > 0x7FFFFFFFll) return false;
+  if (out_sp_off) *out_sp_off = static_cast<int32_t>(sum);
+  return true;
+}
+
+// Format clean IDA-style local variable name (`local_<HEX>`, `local_m<HEX>`)
+// matching `local_...` convention for promoted stack slots.
+inline uint32_t format_local_stack_web(
+    int64_t signed_off, uint32_t web_id, char* out, uint32_t cap) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const uint64_t mag = detail::abs_i64_u64(signed_off);
+  const uint32_t base_len = detail::write_prefix_and_upper_hex(
+      signed_off < 0 ? "local_m" : "local_", mag, out, cap);
+  if (base_len == 0u || web_id == 0u) return base_len;
+  char digits[10];
+  uint32_t dn = 0u;
+  uint32_t v = web_id;
+  do {
+    digits[dn++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u && dn < 10u);
+  if (dn + 2u > cap || base_len > cap - dn - 2u) {
+    out[0] = '\0';
+    return 0u;
+  }
+  uint32_t pos = base_len;
+  out[pos++] = '_';
+  while (dn > 0u) out[pos++] = digits[--dn];
+  out[pos] = '\0';
+  return pos;
+}
+
 // Emission classification for a stack web produced by `hex_stack_web_split`.
 enum class StackSlotEmitKind : uint8_t {
   Scalar = 0u,

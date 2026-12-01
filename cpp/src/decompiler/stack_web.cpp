@@ -250,6 +250,7 @@ int32_t hex_stack_web_split(
     bool has_unbounded_escape = false;
     bool has_indexed = false;
     bool has_range_buffer = false;
+    bool has_fp_alias = false;
     bool escaped = false;
     bool width_mismatch = false;
     bool multi_block = false;
@@ -287,6 +288,9 @@ int32_t hex_stack_web_split(
       }
       if ((acc.flags & HEX_STACK_ACCESS_FLAG_RANGE_BUFFER) != 0u) {
         has_range_buffer = true;
+      }
+      if ((acc.flags & HEX_STACK_ACCESS_FLAG_FP_ALIAS) != 0u) {
+        has_fp_alias = true;
       }
       if (has_addr_of || has_unbounded_escape || has_indexed || has_range_buffer) {
         escaped = true;
@@ -435,6 +439,9 @@ int32_t hex_stack_web_split(
       if (escaped) wflags |= HEX_STACK_WEB_FLAG_ESCAPED;
       if (is_byref_scalar) wflags |= HEX_STACK_WEB_FLAG_BYREF_SCALAR;
       if (is_array_buffer) wflags |= HEX_STACK_WEB_FLAG_ARRAY_BUFFER;
+      if (has_fp_alias && (is_byref_scalar || is_typed_array || !is_array_buffer)) {
+        wflags |= HEX_STACK_WEB_FLAG_FP_ALIAS_PROMOTED;
+      }
       if (is_typed_array) {
         wflags |= HEX_STACK_WEB_FLAG_TYPED_ARRAY | encode_elem_width_bits(typed_elem_w);
       } else if (is_struct_local) {
@@ -536,6 +543,7 @@ int32_t hex_stack_web_split(
         out.last_use_idx = s.seg_last_idx[i];
         out.width_bytes = s.seg_width[i];
         out.flags = s.seg_init_store[i] ? HEX_STACK_WEB_FLAG_INIT_STORE : HEX_STACK_WEB_FLAG_NONE;
+        if (has_fp_alias) out.flags |= HEX_STACK_WEB_FLAG_FP_ALIAS_PROMOTED;
         out.type_id = s.seg_type_id[i];
         out.reserved_ = 0u;
       } else {
