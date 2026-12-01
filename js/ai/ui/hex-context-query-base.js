@@ -193,7 +193,11 @@ function canonicalAnalysisRevision(app) {
   const project = storeValue(app, 'project') ?? app?.workspace?.project ?? app?.project ?? null;
   const rawVersions = app?.analysisArtifactVersions ?? app?.artifactVersions;
   const artifactVersions = isPlainObject(rawVersions) ? { ...rawVersions } : {};
-  const topologyRevision = app?.symbols?.functionTopologyRevision;
+  let topologyRevision = null;
+  if (!app?.analysisQueries) {
+    try { topologyRevision = app?.symbols?.functionTopologyRevision ?? null; }
+    catch { topologyRevision = null; }
+  }
   if (Number.isSafeInteger(topologyRevision) && topologyRevision >= 0) {
     artifactVersions.functionTopology = { revision: topologyRevision };
   }
@@ -221,7 +225,12 @@ export function createHexAIContext(app) {
     try { return app?.backend?.binaryId ?? legacy.binaryId ?? null; }
     catch { return app?.backend?.binaryId ?? null; }
   };
-  const currentNameScope = () => JSON.stringify([currentBinaryId(), app?.backend?.gen ?? app?.analysisEpoch ?? null, app?.symbols?.gen ?? null]);
+  const currentSymbolsGen = () => {
+    if (app?.analysisQueries) return null;
+    try { return app?.symbols?.gen ?? null; }
+    catch { return null; }
+  };
+  const currentNameScope = () => JSON.stringify([currentBinaryId(), app?.backend?.gen ?? app?.analysisEpoch ?? null, currentSymbolsGen()]);
   const ensureNameScope = () => {
     const activeScope = currentNameScope();
     if (activeScope !== cachedNameScope) {
