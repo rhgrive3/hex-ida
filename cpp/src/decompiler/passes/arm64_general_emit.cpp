@@ -2619,9 +2619,9 @@ static void process_insn(
         if (rd < 31u) ctx.clear_adrp(rd);
         return;
       }
+      if (ctx.sp_promo && rn == 31u && rd == 29u && !is_sub && ctx.sp_promo->omit_x29_sp_mov) return;
       if (ctx.sp_promo && ctx.sp_promo->all_sp_promoted) {
         if (rn == 31u && rd == 31u) return;
-        if (rn == 31u && rd == 29u && !is_sub && ctx.sp_promo->omit_x29_sp_mov) return;
       }
       tb->put_str("    ");
       tb->put_reg_x_or_sp(rd);
@@ -8145,14 +8145,19 @@ static bool structurize_c_body(
     }
     if (changed) continue;
 
-    // Rule 0b: Delete fallthrough goto / if-goto targeting the immediate next active label at same depth
+    // Rule 0b: Delete fallthrough goto / if-goto targeting any immediately following consecutive label at same depth
     for (uint32_t a = 0u; a + 1u < acount; ++a) {
       SLine& sa = stmts[active[a]];
-      const SLine& sb = stmts[active[a + 1u]];
-      if ((sa.kind == 2u || sa.kind == 3u) && sb.kind == 1u && depth_arr[a] == depth_arr[a + 1u] && sa.label_id == sb.label_id) {
-        sa.kind = 5u;
-        changed = true;
-        any_change = true;
+      if (sa.kind != 2u && sa.kind != 3u) continue;
+      for (uint32_t k = a + 1u; k < acount; ++k) {
+        const SLine& sb = stmts[active[k]];
+        if (sb.kind != 1u || depth_arr[k] != depth_arr[a]) break;
+        if (sa.label_id == sb.label_id) {
+          sa.kind = 5u;
+          changed = true;
+          any_change = true;
+          break;
+        }
       }
     }
     if (changed) continue;
@@ -8479,9 +8484,18 @@ static bool structurize_c_body(
       if (close_idx < 2) continue;
       const uint32_t ci = static_cast<uint32_t>(close_idx);
 
-      // Rule 8a: L_cont: immediately before loop closing brace
+      // Rule 8a: L_cont: immediately before loop closing brace (including consecutive labels)
       if (stmts[active[ci - 1u]].kind == 1u && depth_arr[ci - 1u] == ld + 1) {
-        const uint64_t cont_lid = stmts[active[ci - 1u]].label_id;
+        uint32_t cont_first = ci - 1u;
+        while (cont_first > a + 1u && stmts[active[cont_first - 1u]].kind == 1u && depth_arr[cont_first - 1u] == ld + 1) {
+          --cont_first;
+        }
+        auto is_cont_lbl = [&](uint64_t lid) -> bool {
+          for (uint32_t c = cont_first; c < ci; ++c) {
+            if (stmts[active[c]].label_id == lid) return true;
+          }
+          return false;
+        };
         int32_t loop_stack[32];
         uint32_t loop_depth = 0u;
         for (uint32_t k = a + 1u; k < ci - 1u; ++k) {
@@ -8499,11 +8513,11 @@ static bool structurize_c_body(
             continue;
           }
           if (loop_depth > 0u) continue;
-          if (sk.kind == 3u && sk.label_id == cont_lid) {
+          if (sk.kind == 3u && is_cont_lbl(sk.label_id)) {
             uint32_t clen2 = 0u;
             const char* ctxt = alloc_synth(work_arena, "    continue;", 13u, "", 0u, "", 0u, &clen2);
             if (ctxt) { sk.kind = 4u; sk.synth = ctxt; sk.synth_len = clen2; changed = true; any_change = true; }
-          } else if (sk.kind == 2u && sk.label_id == cont_lid) {
+          } else if (sk.kind == 2u && is_cont_lbl(sk.label_id)) {
             const char* cptr = (sk.cond_off == 0xFFFFFFFFu) ? sk.synth : (tb.data + sk.cond_off);
             uint32_t clen2 = 0u;
             const char* ctxt = alloc_synth(work_arena, "    if (", 8u, cptr, sk.cond_len, ") continue;", 11u, &clen2);
@@ -8636,7 +8650,16 @@ static bool structurize_c_body(
         nxt = stepped;
       }
       if (nxt >= acount || stmts[active[nxt]].kind != 1u || depth_arr[nxt] != cur_d) continue;
-      const uint64_t exit_lid = stmts[active[nxt]].label_id;
+      uint32_t exit_end = nxt + 1u;
+      while (exit_end < acount && stmts[active[exit_end]].kind == 1u && depth_arr[exit_end] == cur_d) {
+        ++exit_end;
+      }
+      auto is_exit_lbl = [&](uint64_t lid) -> bool {
+        for (uint32_t e = nxt; e < exit_end; ++e) {
+          if (stmts[active[e]].label_id == lid) return true;
+        }
+        return false;
+      };
       int32_t loop_stack[32];
       uint32_t loop_depth = 0u;
       for (uint32_t k = a + 1u; k < static_cast<uint32_t>(close_idx); ++k) {
@@ -8654,11 +8677,11 @@ static bool structurize_c_body(
           continue;
         }
         if (loop_depth > 0u) continue;
-        if (sk.kind == 3u && sk.label_id == exit_lid) {
+        if (sk.kind == 3u && is_exit_lbl(sk.label_id)) {
           uint32_t blen = 0u;
           const char* btxt = alloc_synth(work_arena, "    break;", 10u, "", 0u, "", 0u, &blen);
           if (btxt) { sk.kind = 4u; sk.synth = btxt; sk.synth_len = blen; changed = true; any_change = true; }
-        } else if (sk.kind == 2u && sk.label_id == exit_lid) {
+        } else if (sk.kind == 2u && is_exit_lbl(sk.label_id)) {
           uint32_t blen = 0u;
           const char* btxt = alloc_synth(work_arena, "    if (", 8u, (sk.cond_off == 0xFFFFFFFFu ? sk.synth : (tb.data + sk.cond_off)), sk.cond_len, ") break;", 8u, &blen);
           if (btxt) { sk.kind = 4u; sk.synth = btxt; sk.synth_len = blen; changed = true; any_change = true; }
@@ -10080,14 +10103,7 @@ static bool structurize_c_body(
                      depth_arr[a] == loop_stack[loop_depth - 1u]) {
             --loop_depth;
           }
-          if (sl.kind == 1u && depth_arr[a] != 0) {
-            mode1_ok = false;
-            break;
-          }
-          if ((sl.kind == 2u || sl.kind == 3u) && loop_depth > 0u) {
-            mode1_ok = false;
-            break;
-          }
+
           if (loop_depth == 0u && sl.kind == 4u && sl.synth &&
               (ends_with(sl.synth, sl.synth_len, "break;", 6u) ||
                ends_with(sl.synth, sl.synth_len, "continue;", 9u))) {
@@ -10201,6 +10217,8 @@ static bool structurize_c_body(
               if (!next_active_labels_contain(a + 1u, depth_arr[a], sl.label_id)) {
                 if (!st_mark_live(sl.label_id)) mode1_ok = false;
               }
+            } else if (sl.kind == 6u) {
+              if (!st_mark_live(sl.label_id)) mode1_ok = false;
             }
           }
 
@@ -11434,6 +11452,7 @@ static void analyze_sp_promotion(
 
   // Step 2: Check for SP escape and collect all fixed [sp, #imm] accesses.
   bool has_x29_sp_mov = false;
+  bool sp_escaped = false;
   bool unpromoted_sp_access = false;
   int64_t min_off = 0LL;
   for (uint32_t i = 0u; i < word_count; ++i) {
@@ -11636,7 +11655,7 @@ static void analyze_sp_promotion(
           has_x29_sp_mov = true;
           continue;
         }
-        return;  // sp address escapes into a register or cmp sp
+        sp_escaped = true; unpromoted_sp_access = true; continue;  // sp address escapes; keep scanning for callee-saved spills
       }
       continue;
     }
@@ -11694,7 +11713,7 @@ static void analyze_sp_promotion(
         unpromoted_sp_access = true;
         continue;
       }
-      if (is_regoff) return;  // dynamic [sp, xM] escapes SP
+      if (is_regoff) { sp_escaped = true; unpromoted_sp_access = true; continue; }
       uint32_t bits = 64u, scale = 8u;
       if (is_fp) {
         if ((!is_uoff && idx_mode == 2u) || (size_f != 0u && (opc & 2u) != 0u)) {
@@ -11728,7 +11747,9 @@ static void analyze_sp_promotion(
          (w & 0x3F208C00u) == 0x38200000u || (w & 0x3F20FC00u) == 0x38208000u ||
          (w & 0xBFBF0000u) == 0x0C000000u || (w & 0xBFA00000u) == 0x0C800000u ||
          (w & 0xBF9F0000u) == 0x0D000000u) && (((w >> 5u) & 31u) == 31u)) {
-      return;
+      sp_escaped = true;
+      unpromoted_sp_access = true;
+      continue;
     }
   }
 
@@ -11755,8 +11776,12 @@ static void analyze_sp_promotion(
         break;
       }
     }
-    if (x29_read_non_save) return;  // x29 aliases sp and is used -> sp escapes
-    out->omit_x29_sp_mov = true;
+    if (x29_read_non_save) {
+      sp_escaped = true;
+      unpromoted_sp_access = true;
+    } else {
+      out->omit_x29_sp_mov = true;
+    }
   }
 
   if (out->slot_count == 0u) return;
@@ -11786,17 +11811,20 @@ static void analyze_sp_promotion(
         out->slots[i].spill_store_count == 1u && out->slots[i].spill_reg != 0xFFu) {
       out->slots[i].is_callee_save_spill = true;
     }
+    if (sp_escaped && !out->slots[i].is_callee_save_spill) {
+      out->slots[i].conflicted = true;
+    }
     if (out->slots[i].conflicted) {
       ++conflicted_count;
     } else {
       ++promoted_count;
-      if (!out->slots[i].is_fp) {
+      if (!out->slots[i].is_callee_save_spill && !out->slots[i].is_fp) {
         if (out->slots[i].width == 1u) ctx.uses_uint8 = true;
         else if (out->slots[i].width == 2u) ctx.uses_uint16 = true;
         else if (out->slots[i].width == 4u) ctx.uses_uint32 = true;
-      } else if (out->slots[i].width == 16u) {
+      } else if (!out->slots[i].is_callee_save_spill && out->slots[i].width == 16u) {
         ctx.uses_uint128 = true;
-      } else if (out->slots[i].live_in_arg) {
+      } else if (!out->slots[i].is_callee_save_spill && out->slots[i].live_in_arg) {
         ctx.uses_fp_bitcast = true;
         if (out->slots[i].width == 4u) ctx.uses_uint32 = true;
         else ctx.uses_uint64_t = true;
@@ -12452,24 +12480,44 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
       tb.data[tb.len] = '\0';
     }
   }
-  // Strip redundant `(uint64)xN` where xN (0..30) is already declared `uint64`.
+  // Strip redundant `(uint64)` / `(uint64_t)` on `xN` (0..30), `aN` (1..8), and `sp` (all declared `uint64`).
   {
     uint32_t read_pos = body_start_off;
     uint32_t write_pos = body_start_off;
     while (read_pos < tb.len) {
-      if (read_pos + 10u <= tb.len &&
-          starts_with(tb.data + read_pos, 9u, "(uint64)x", 9u) &&
-          tb.data[read_pos + 9u] >= '0' && tb.data[read_pos + 9u] <= '9') {
-        uint32_t reg = static_cast<uint32_t>(tb.data[read_pos + 9u] - '0');
-        uint32_t end_r = read_pos + 10u;
-        if (end_r < tb.len && tb.data[end_r] >= '0' && tb.data[end_r] <= '9') {
-          reg = reg * 10u + static_cast<uint32_t>(tb.data[end_r] - '0');
-          ++end_r;
-        }
-        const bool right_ok = (end_r == tb.len) || !is_ident_char(tb.data[end_r]);
-        if (reg < 31u && right_ok) {
-          read_pos += 8u;  // skip "(uint64)"
-          continue;
+      uint32_t cast_len = 0u;
+      if (read_pos + 10u <= tb.len && starts_with(tb.data + read_pos, 8u, "(uint64)", 8u)) {
+        cast_len = 8u;
+      } else if (read_pos + 12u <= tb.len && starts_with(tb.data + read_pos, 10u, "(uint64_t)", 10u)) {
+        cast_len = 10u;
+      }
+      if (cast_len != 0u) {
+        const uint32_t id_pos = read_pos + cast_len;
+        if (id_pos + 2u <= tb.len && tb.data[id_pos] == 'x' &&
+            tb.data[id_pos + 1u] >= '0' && tb.data[id_pos + 1u] <= '9') {
+          uint32_t reg = static_cast<uint32_t>(tb.data[id_pos + 1u] - '0');
+          uint32_t end_r = id_pos + 2u;
+          if (end_r < tb.len && tb.data[end_r] >= '0' && tb.data[end_r] <= '9') {
+            reg = reg * 10u + static_cast<uint32_t>(tb.data[end_r] - '0');
+            ++end_r;
+          }
+          if (reg < 31u && (end_r == tb.len || !is_ident_char(tb.data[end_r]))) {
+            read_pos += cast_len;
+            continue;
+          }
+        } else if (id_pos + 2u <= tb.len && tb.data[id_pos] == 'a' &&
+                   tb.data[id_pos + 1u] >= '1' && tb.data[id_pos + 1u] <= '8') {
+          const uint32_t end_r = id_pos + 2u;
+          if (end_r == tb.len || !is_ident_char(tb.data[end_r])) {
+            read_pos += cast_len;
+            continue;
+          }
+        } else if (id_pos + 2u <= tb.len && tb.data[id_pos] == 's' && tb.data[id_pos + 1u] == 'p') {
+          const uint32_t end_r = id_pos + 2u;
+          if (end_r == tb.len || !is_ident_char(tb.data[end_r])) {
+            read_pos += cast_len;
+            continue;
+          }
         }
       }
       tb.data[write_pos++] = tb.data[read_pos++];
