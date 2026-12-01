@@ -30,7 +30,7 @@ function runBoth(fn) {
   return {
     jsRes,
     wasmRes,
-    calls: getWasmCallCount('ida_structure'),
+    calls: getWasmCallCount('ida_structure') + getWasmCallCount('ida_structure_full') + getWasmCallCount('ida_style_full'),
     fallbacks: getFallbackCount('ida_structure'),
   };
 }

@@ -1,0 +1,808 @@
+// WASM bridge for ida-style.js idaStyleCore (Phase 15 full-body migration).
+// Strictly INV-005 compliant: imports only from ../core/.
+
+import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8');
+
+// Struct byte sizes from cpp/include/hex_ida_style.hpp
+const LIT_SPAN_SIZE = 8;
+const KV_SIZE = 16;
+const IN_REC_SIZE = 28;
+const OUT_REC_SIZE = 32;
+const OUT_META_SIZE = 48;
+const ARGS_SIZE = 128;
+const SCRATCH_BUDGET = 1_300_000;
+
+// Execution phase masks
+const HEX_STYLE_PHASE_PRE_NAMES = 1 << 0;
+const HEX_STYLE_PHASE_POST_NAMES = 1 << 1;
+
+// Option flags
+const HEX_STYLE_OPT_REEXECUTABLE = 1 << 0;
+const HEX_STYLE_OPT_HIDE_PRELUDE = 1 << 1;
+const HEX_STYLE_OPT_STRUCTURE = 1 << 2;
+const HEX_STYLE_OPT_PROMOTE_FRAME = 1 << 3;
+const HEX_STYLE_OPT_SPLIT_VARS = 1 << 4;
+const HEX_STYLE_OPT_TIDY_EXPR = 1 << 5;
+const HEX_STYLE_OPT_ALLMAN_BRACES = 1 << 6;
+const HEX_STYLE_OPT_NEON_DUP = 1 << 7;
+const HEX_STYLE_OPT_SKIP_FLATTEN_ELSE = 1 << 8;
+const HEX_STYLE_OPT_ALIGN_COMMENTS = 1 << 9;
+const HEX_STYLE_OPT_ELIDE_BRACES = 1 << 10;
+const HEX_STYLE_OPT_FOLD_DECL_INIT = 1 << 11;
+const HEX_STYLE_OPT_SORT_DECLS = 1 << 12;
+const HEX_STYLE_OPT_GROUP_INIT_DECLS = 1 << 13;
+const HEX_STYLE_OPT_HAS_BODY_INDENT = 1 << 14;
+const HEX_STYLE_OPT_INPUT_PREMASKED = 1 << 15;
+const HEX_STYLE_OPT_CAN_SKIP_NAMES = 1 << 16;
+const HEX_STYLE_OPT_HAS_WORK_BUDGET = 1 << 17;
+
+// Record kind codes
+const HEX_STYLE_KIND_NONE = 0;
+const HEX_STYLE_KIND_SIG = 1;
+const HEX_STYLE_KIND_DECL = 2;
+const HEX_STYLE_KIND_STMT = 3;
+const HEX_STYLE_KIND_BLANK = 4;
+const HEX_STYLE_KIND_COMMENT = 5;
+const HEX_STYLE_KIND_LABEL = 6;
+
+// Record flags
+const HEX_STYLE_REC_BLANK = 1 << 0;
+const HEX_STYLE_REC_SYNTHETIC = 1 << 1;
+const HEX_STYLE_REC_IS_DECL = 1 << 2;
+const HEX_STYLE_REC_KEEP_CODE = 1 << 3;
+const HEX_STYLE_REC_KEEP_CMT = 1 << 4;
+const HEX_STYLE_REC_KEEP_LITS = 1 << 5;
+
+// Output metadata flags
+const HEX_STYLE_OUT_COMPLETED_ALL = 1 << 0;
+const HEX_STYLE_OUT_OVER_BUDGET = 1 << 1;
+
+const CUSTOM_STAGE_NAMES = Object.freeze([
+  'structureLoops',
+  'rewritePointers',
+  'annotateNames',
+  'polishLayout',
+]);
+
+function encodeKind(kind) {
+  if (kind === 'sig') return HEX_STYLE_KIND_SIG;
+  if (kind === 'decl') return HEX_STYLE_KIND_DECL;
+  if (kind === 'stmt') return HEX_STYLE_KIND_STMT;
+  if (kind === 'blank') return HEX_STYLE_KIND_BLANK;
+  if (kind === 'comment') return HEX_STYLE_KIND_COMMENT;
+  if (kind === 'label') return HEX_STYLE_KIND_LABEL;
+  return HEX_STYLE_KIND_NONE;
+}
+
+function decodeKind(code) {
+  switch (code) {
+    case HEX_STYLE_KIND_SIG: return 'sig';
+    case HEX_STYLE_KIND_DECL: return 'decl';
+    case HEX_STYLE_KIND_STMT: return 'stmt';
+    case HEX_STYLE_KIND_BLANK: return 'blank';
+    case HEX_STYLE_KIND_COMMENT: return 'comment';
+    case HEX_STYLE_KIND_LABEL: return 'label';
+    default: return null;
+  }
+}
+
+function hasCustomStageHook(options) {
+  if (!options || typeof options !== 'object') return false;
+  const stages = options.stages && typeof options.stages === 'object' ? options.stages : null;
+  for (let i = 0; i < CUSTOM_STAGE_NAMES.length; i++) {
+    const name = CUSTOM_STAGE_NAMES[i];
+    if (stages && typeof stages[name] === 'function') return true;
+    if (typeof options[name] === 'function') return true;
+  }
+  return false;
+}
+
+function rawLineText(item) {
+  return typeof item === 'string' ? item : String(item?.text ?? '');
+}
+
+function computeIndentFromLine(item, text) {
+  if (item && typeof item === 'object' && Number.isInteger(item.indent)) {
+    return item.indent | 0;
+  }
+  let spaces = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 32) spaces += 1;
+    else if (ch === 9) spaces += 4;
+    else if (ch === 13 || ch === 10 || ch === 12 || ch === 11) spaces += 1;
+    else break;
+  }
+  return Math.floor(spaces / 4) | 0;
+}
+
+function encodeGlobalTypes(globalTypes) {
+  const entries = [];
+  if (globalTypes instanceof Map) {
+    for (const [k, v] of globalTypes.entries()) {
+      if (typeof k === 'string' && typeof v === 'string' && k.length > 0 && v.length > 0) {
+        entries.push([encoder.encode(k), encoder.encode(v)]);
+      }
+    }
+  } else if (globalTypes && typeof globalTypes === 'object') {
+    const keys = Object.keys(globalTypes);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = globalTypes[k];
+      if (typeof v === 'string' && k.length > 0 && v.length > 0) {
+        entries.push([encoder.encode(k), encoder.encode(v)]);
+      }
+    }
+  }
+  let kvBufLen = 0;
+  for (let i = 0; i < entries.length; i++) {
+    kvBufLen += entries[i][0].length + entries[i][1].length;
+  }
+  return { entries, kvBufLen };
+}
+
+function buildBaseOptFlags(options) {
+  const reexecutable = Boolean(options && options.reexecutable === true);
+  let flags = 0;
+  if (reexecutable) flags |= HEX_STYLE_OPT_REEXECUTABLE;
+  if (!reexecutable && (!options || options.hideCompilePrelude !== false)) {
+    flags |= HEX_STYLE_OPT_HIDE_PRELUDE;
+  }
+  if (!options || options.structure !== false) flags |= HEX_STYLE_OPT_STRUCTURE;
+  if (!options || options.promoteFrame !== false) flags |= HEX_STYLE_OPT_PROMOTE_FRAME;
+  if (!options || options.splitVariables !== false) flags |= HEX_STYLE_OPT_SPLIT_VARS;
+  if (!options || options.tidyExpressions !== false) flags |= HEX_STYLE_OPT_TIDY_EXPR;
+  if (!options || options.allmanBraces !== false) flags |= HEX_STYLE_OPT_ALLMAN_BRACES;
+  if (options && options.neonDup) flags |= HEX_STYLE_OPT_NEON_DUP;
+  if (options && options.skipFlattenElse) flags |= HEX_STYLE_OPT_SKIP_FLATTEN_ELSE;
+  if (options && options.alignComments === true) flags |= HEX_STYLE_OPT_ALIGN_COMMENTS;
+
+  const elideBraces = !options || options.elideBraces !== false;
+  if (elideBraces) flags |= HEX_STYLE_OPT_ELIDE_BRACES;
+  const foldDeclInit = (options && options.foldDeclInit !== undefined)
+    ? Boolean(options.foldDeclInit)
+    : elideBraces;
+  if (foldDeclInit) flags |= HEX_STYLE_OPT_FOLD_DECL_INIT;
+  const sortDecls = (options && options.sortDecls !== undefined)
+    ? Boolean(options.sortDecls)
+    : elideBraces;
+  if (sortDecls) flags |= HEX_STYLE_OPT_SORT_DECLS;
+  const groupInitDecls = (options && options.groupInitDecls !== undefined)
+    ? Boolean(options.groupInitDecls)
+    : elideBraces;
+  if (groupInitDecls) flags |= HEX_STYLE_OPT_GROUP_INIT_DECLS;
+
+  let bodyIndent = 0;
+  if (options && Number.isInteger(options.bodyIndent)) {
+    flags |= HEX_STYLE_OPT_HAS_BODY_INDENT;
+    bodyIndent = options.bodyIndent | 0;
+  }
+
+  let workBudget = 400000;
+  if (options && Number.isFinite(options.workBudget)) {
+    flags |= HEX_STYLE_OPT_HAS_WORK_BUDGET;
+    workBudget = Math.max(0, Math.min(0xFFFFFFFF, Math.trunc(options.workBudget))) >>> 0;
+  }
+  const maxVarsPerLine = (options && Number.isInteger(options.maxVarsPerLine) && options.maxVarsPerLine >= 1)
+    ? (options.maxVarsPerLine >>> 0)
+    : 6;
+
+  return { flags, bodyIndent, workBudget, maxVarsPerLine, reexecutable };
+}
+
+function formatFinalLine(src, indent, code, cmt, kind, blank, usesObjects) {
+  const text = blank ? '' : code + (cmt ? (code ? ' ' : '') + cmt : '');
+  if (!usesObjects) {
+    return blank ? '' : '    '.repeat(Math.max(0, indent)) + text;
+  }
+  const base = src && typeof src === 'object'
+    ? src
+    : { row: null, addr: null, note: null, _origIdx: -1 };
+  return {
+    ...base,
+    kind: blank ? 'blank' : (base.kind ?? kind ?? 'stmt'),
+    indent,
+    text,
+  };
+}
+
+function invokeStyleCoreOnce(ex, params) {
+  const {
+    inRecs,
+    phaseMask,
+    optFlags,
+    workBudget,
+    initialWork,
+    maxVarsPerLine,
+    bodyIndent,
+    inSigIdx,
+    inOpenIdx,
+    inCloseIdx,
+    kvEncoded,
+    floatNamesBytes,
+    premasked,
+  } = params;
+
+  const recCount = inRecs.length;
+  const codeBytesArr = new Array(recCount);
+  const cmtBytesArr = new Array(recCount);
+  const litStarts = new Uint32Array(recCount);
+  const litCounts = new Uint16Array(recCount);
+  const litBytesList = [];
+  let textLen = 0;
+  let litsBufLen = 0;
+
+  for (let i = 0; i < recCount; i++) {
+    const r = inRecs[i];
+    const cb = encoder.encode(r.code);
+    const mb = r.cmt ? encoder.encode(r.cmt) : null;
+    codeBytesArr[i] = cb;
+    cmtBytesArr[i] = mb;
+    textLen += cb.length + (mb ? mb.length : 0);
+
+    if (premasked && Array.isArray(r.lits) && r.lits.length > 0) {
+      if (r.lits.length > 0xFFFF) {
+        return { status: 'fallback', reason: 'ida_style_full:lit_count_overflow' };
+      }
+      litStarts[i] = litBytesList.length;
+      litCounts[i] = r.lits.length;
+      for (let k = 0; k < r.lits.length; k++) {
+        const lb = encoder.encode(typeof r.lits[k] === 'string' ? r.lits[k] : '');
+        litBytesList.push(lb);
+        litsBufLen += lb.length;
+      }
+    }
+  }
+
+  const litSpanCount = litBytesList.length;
+  const kvCount = kvEncoded.entries.length;
+  const kvBufLen = kvEncoded.kvBufLen;
+  const floatNamesLen = floatNamesBytes ? floatNamesBytes.length : 0;
+
+  const outRecsCap = Math.max(recCount * 2 + 128, 256);
+  const outLitSpansCap = Math.max(litSpanCount * 2 + recCount + 64, 256);
+  const fixedNeed =
+    textLen +
+    recCount * IN_REC_SIZE +
+    litsBufLen +
+    litSpanCount * LIT_SPAN_SIZE +
+    kvBufLen +
+    kvCount * KV_SIZE +
+    floatNamesLen +
+    outRecsCap * OUT_REC_SIZE +
+    outLitSpansCap * LIT_SPAN_SIZE +
+    OUT_META_SIZE +
+    ARGS_SIZE +
+    256;
+
+  if (fixedNeed >= SCRATCH_BUDGET) {
+    return { status: 'fallback', reason: 'ida_style_full:scratch_budget' };
+  }
+
+  const remaining = SCRATCH_BUDGET - fixedNeed;
+  const outLitsBufCap = Math.min(Math.floor(remaining / 4), Math.max(litsBufLen * 2 + 16384, 32768));
+  const outStrCap = remaining - outLitsBufCap;
+  if (outStrCap < 1024 || outLitsBufCap < 256) {
+    return { status: 'fallback', reason: 'ida_style_full:scratch_budget' };
+  }
+
+  ex.hex_engine_scratch_reset();
+  try {
+    const pText = textLen > 0 ? (ex.hex_engine_scratch_alloc(textLen) >>> 0) : 0;
+    const pRecs = ex.hex_engine_scratch_alloc(recCount * IN_REC_SIZE) >>> 0;
+    const pLitsBuf = litsBufLen > 0 ? (ex.hex_engine_scratch_alloc(litsBufLen) >>> 0) : 0;
+    const pLitSpans = litSpanCount > 0 ? (ex.hex_engine_scratch_alloc(litSpanCount * LIT_SPAN_SIZE) >>> 0) : 0;
+    const pKvBuf = kvBufLen > 0 ? (ex.hex_engine_scratch_alloc(kvBufLen) >>> 0) : 0;
+    const pKv = kvCount > 0 ? (ex.hex_engine_scratch_alloc(kvCount * KV_SIZE) >>> 0) : 0;
+    const pFloatNames = floatNamesLen > 0 ? (ex.hex_engine_scratch_alloc(floatNamesLen) >>> 0) : 0;
+
+    const pOutRecs = ex.hex_engine_scratch_alloc(outRecsCap * OUT_REC_SIZE) >>> 0;
+    const pOutStr = ex.hex_engine_scratch_alloc(outStrCap) >>> 0;
+    const pOutLitSpans = ex.hex_engine_scratch_alloc(outLitSpansCap * LIT_SPAN_SIZE) >>> 0;
+    const pOutLitsBuf = ex.hex_engine_scratch_alloc(outLitsBufCap) >>> 0;
+    const pOutMeta = ex.hex_engine_scratch_alloc(OUT_META_SIZE) >>> 0;
+    const pArgs = ex.hex_engine_scratch_alloc(ARGS_SIZE) >>> 0;
+
+    if (!pRecs || !pOutRecs || !pOutStr || !pOutLitSpans || !pOutLitsBuf || !pOutMeta || !pArgs ||
+        (textLen > 0 && !pText) ||
+        (litsBufLen > 0 && !pLitsBuf) ||
+        (litSpanCount > 0 && !pLitSpans) ||
+        (kvBufLen > 0 && !pKvBuf) ||
+        (kvCount > 0 && !pKv) ||
+        (floatNamesLen > 0 && !pFloatNames)) {
+      return { status: 'fallback', reason: 'ida_style_full:scratch_alloc' };
+    }
+
+    const memU8 = new Uint8Array(ex.memory.buffer);
+    const dv = new DataView(ex.memory.buffer);
+
+    let textOff = 0;
+    for (let i = 0; i < recCount; i++) {
+      const r = inRecs[i];
+      const cb = codeBytesArr[i];
+      const mb = cmtBytesArr[i];
+      const codeOff = textOff;
+      if (cb.length > 0) {
+        memU8.set(cb, pText + textOff);
+        textOff += cb.length;
+      }
+      const cmtOff = textOff;
+      const cmtLen = mb ? mb.length : 0;
+      if (mb && cmtLen > 0) {
+        memU8.set(mb, pText + textOff);
+        textOff += cmtLen;
+      }
+
+      const base = pRecs + i * IN_REC_SIZE;
+      dv.setUint32(base + 0x00, codeOff, true);
+      dv.setUint32(base + 0x04, cb.length, true);
+      dv.setUint32(base + 0x08, cmtOff, true);
+      dv.setUint32(base + 0x0C, cmtLen, true);
+      dv.setInt32(base + 0x10, r.indent | 0, true);
+      dv.setUint32(base + 0x14, litStarts[i], true);
+      dv.setUint16(base + 0x18, litCounts[i], true);
+      dv.setUint8(base + 0x1A, r.kindCode & 0xFF);
+      dv.setUint8(base + 0x1B, r.recFlags & 0xFF);
+    }
+
+    if (litSpanCount > 0) {
+      let lOff = 0;
+      for (let k = 0; k < litSpanCount; k++) {
+        const lb = litBytesList[k];
+        if (lb.length > 0) {
+          memU8.set(lb, pLitsBuf + lOff);
+        }
+        const spBase = pLitSpans + k * LIT_SPAN_SIZE;
+        dv.setUint32(spBase + 0x00, lOff, true);
+        dv.setUint32(spBase + 0x04, lb.length, true);
+        lOff += lb.length;
+      }
+    }
+
+    if (kvCount > 0) {
+      let kOff = 0;
+      for (let i = 0; i < kvCount; i++) {
+        const [kb, vb] = kvEncoded.entries[i];
+        const keyOff = kOff;
+        memU8.set(kb, pKvBuf + kOff);
+        kOff += kb.length;
+        const valOff = kOff;
+        memU8.set(vb, pKvBuf + kOff);
+        kOff += vb.length;
+        const kvBase = pKv + i * KV_SIZE;
+        dv.setUint32(kvBase + 0x00, keyOff, true);
+        dv.setUint32(kvBase + 0x04, kb.length, true);
+        dv.setUint32(kvBase + 0x08, valOff, true);
+        dv.setUint32(kvBase + 0x0C, vb.length, true);
+      }
+    }
+
+    if (floatNamesLen > 0) {
+      memU8.set(floatNamesBytes, pFloatNames);
+    }
+
+    // Zero output metadata before call
+    for (let off = 0; off < OUT_META_SIZE; off += 4) {
+      dv.setUint32(pOutMeta + off, 0, true);
+    }
+
+    // Pack HexStyleArgs (128B)
+    dv.setUint32(pArgs + 0x00, pText, true);
+    dv.setUint32(pArgs + 0x04, textLen >>> 0, true);
+    dv.setUint32(pArgs + 0x08, pRecs, true);
+    dv.setUint32(pArgs + 0x0C, recCount >>> 0, true);
+    dv.setUint32(pArgs + 0x10, pLitsBuf, true);
+    dv.setUint32(pArgs + 0x14, litsBufLen >>> 0, true);
+    dv.setUint32(pArgs + 0x18, pLitSpans, true);
+    dv.setUint32(pArgs + 0x1C, litSpanCount >>> 0, true);
+    dv.setUint32(pArgs + 0x20, pKvBuf, true);
+    dv.setUint32(pArgs + 0x24, kvBufLen >>> 0, true);
+    dv.setUint32(pArgs + 0x28, pKv, true);
+    dv.setUint32(pArgs + 0x2C, kvCount >>> 0, true);
+    dv.setUint32(pArgs + 0x30, pFloatNames, true);
+    dv.setUint32(pArgs + 0x34, floatNamesLen >>> 0, true);
+
+    dv.setUint32(pArgs + 0x38, phaseMask >>> 0, true);
+    dv.setUint32(pArgs + 0x3C, optFlags >>> 0, true);
+    dv.setUint32(pArgs + 0x40, workBudget >>> 0, true);
+    dv.setUint32(pArgs + 0x44, initialWork >>> 0, true);
+    dv.setUint32(pArgs + 0x48, maxVarsPerLine >>> 0, true);
+    dv.setInt32(pArgs + 0x4C, bodyIndent | 0, true);
+    dv.setInt32(pArgs + 0x50, inSigIdx | 0, true);
+    dv.setInt32(pArgs + 0x54, inOpenIdx | 0, true);
+    dv.setInt32(pArgs + 0x58, inCloseIdx | 0, true);
+
+    dv.setUint32(pArgs + 0x5C, pOutRecs, true);
+    dv.setUint32(pArgs + 0x60, outRecsCap >>> 0, true);
+    dv.setUint32(pArgs + 0x64, pOutStr, true);
+    dv.setUint32(pArgs + 0x68, outStrCap >>> 0, true);
+    dv.setUint32(pArgs + 0x6C, pOutLitSpans, true);
+    dv.setUint32(pArgs + 0x70, outLitSpansCap >>> 0, true);
+    dv.setUint32(pArgs + 0x74, pOutLitsBuf, true);
+    dv.setUint32(pArgs + 0x78, outLitsBufCap >>> 0, true);
+    dv.setUint32(pArgs + 0x7C, pOutMeta, true);
+
+    const rc = ex.hex_ida_style_core(pArgs) | 0;
+    if (rc < 0) {
+      return { status: 'fallback', reason: `ida_style_full:rc_${rc}` };
+    }
+    if (rc === 0) {
+      return { status: 'unchanged' };
+    }
+
+    // Re-fetch memory buffer after WASM call (guard against memory.grow)
+    const outBuf = ex.memory.buffer;
+    const outDv = new DataView(outBuf);
+    const outU8 = new Uint8Array(outBuf);
+
+    const outRecCount = outDv.getUint32(pOutMeta + 0x00, true);
+    const outStrLen = outDv.getUint32(pOutMeta + 0x04, true);
+    const outLitSpanCount = outDv.getUint32(pOutMeta + 0x08, true);
+    const outLitsBufLen = outDv.getUint32(pOutMeta + 0x0C, true);
+    const outWorkUsed = outDv.getUint32(pOutMeta + 0x10, true);
+    const outBodyIndent = outDv.getInt32(pOutMeta + 0x14, true);
+    const outSigIdx = outDv.getInt32(pOutMeta + 0x18, true);
+    const outOpenIdx = outDv.getInt32(pOutMeta + 0x1C, true);
+    const outCloseIdx = outDv.getInt32(pOutMeta + 0x20, true);
+    const outFloatOff = outDv.getUint32(pOutMeta + 0x24, true);
+    const outFloatLen = outDv.getUint32(pOutMeta + 0x28, true);
+    const outFlags = outDv.getUint32(pOutMeta + 0x2C, true);
+
+    if (outRecCount > outRecsCap || outStrLen > outStrCap ||
+        outLitSpanCount > outLitSpansCap || outLitsBufLen > outLitsBufCap) {
+      return { status: 'fallback', reason: 'ida_style_full:meta_bounds' };
+    }
+    if (outFloatLen > 0 && (outFloatOff > outStrLen || outFloatLen > outStrLen - outFloatOff)) {
+      return { status: 'fallback', reason: 'ida_style_full:float_bounds' };
+    }
+    if (outSigIdx < -1 || outSigIdx >= outRecCount ||
+        outOpenIdx < -1 || outOpenIdx >= outRecCount ||
+        outCloseIdx < -1 || outCloseIdx >= outRecCount) {
+      return { status: 'fallback', reason: 'ida_style_full:idx_bounds' };
+    }
+
+    // Post-validate all output records and literal spans before materializing JS objects
+    for (let i = 0; i < outRecCount; i++) {
+      const base = pOutRecs + i * OUT_REC_SIZE;
+      const srcIdx = outDv.getInt32(base + 0x00, true);
+      const codeOff = outDv.getUint32(base + 0x08, true);
+      const codeLen = outDv.getUint32(base + 0x0C, true);
+      const cmtOff = outDv.getUint32(base + 0x10, true);
+      const cmtLen = outDv.getUint32(base + 0x14, true);
+      const litStart = outDv.getUint32(base + 0x18, true);
+      const litCount = outDv.getUint16(base + 0x1C, true);
+      const flags = outDv.getUint8(base + 0x1F);
+
+      if (srcIdx < -1 || srcIdx >= recCount) {
+        return { status: 'fallback', reason: 'ida_style_full:src_idx' };
+      }
+      const srcRec = srcIdx >= 0 ? inRecs[srcIdx] : null;
+      const keepCode = (flags & HEX_STYLE_REC_KEEP_CODE) !== 0 && srcRec !== null;
+      const keepCmt = (flags & HEX_STYLE_REC_KEEP_CMT) !== 0 && srcRec !== null;
+      const keepLits = (flags & HEX_STYLE_REC_KEEP_LITS) !== 0 && srcRec !== null && Array.isArray(srcRec.lits);
+      if (!keepCode && codeLen > 0) {
+        if (codeOff > outStrLen || codeLen > outStrLen - codeOff) {
+          return { status: 'fallback', reason: 'ida_style_full:code_bounds' };
+        }
+      }
+      if (!keepCmt && cmtLen > 0) {
+        if (cmtOff > outStrLen || cmtLen > outStrLen - cmtOff) {
+          return { status: 'fallback', reason: 'ida_style_full:cmt_bounds' };
+        }
+      }
+      if (!keepLits && litCount > 0) {
+        if (litStart > outLitSpanCount || litCount > outLitSpanCount - litStart) {
+          return { status: 'fallback', reason: 'ida_style_full:lit_span_bounds' };
+        }
+        for (let k = 0; k < litCount; k++) {
+          const spBase = pOutLitSpans + (litStart + k) * LIT_SPAN_SIZE;
+          const lo = outDv.getUint32(spBase + 0x00, true);
+          const ll = outDv.getUint32(spBase + 0x04, true);
+          if (lo > outLitsBufLen || ll > outLitsBufLen - lo) {
+            return { status: 'fallback', reason: 'ida_style_full:lit_buf_bounds' };
+          }
+        }
+      }
+    }
+
+    const decodedRecs = new Array(outRecCount);
+    for (let i = 0; i < outRecCount; i++) {
+      const base = pOutRecs + i * OUT_REC_SIZE;
+      const srcIdx = outDv.getInt32(base + 0x00, true);
+      const indent = outDv.getInt32(base + 0x04, true);
+      const codeOff = outDv.getUint32(base + 0x08, true);
+      const codeLen = outDv.getUint32(base + 0x0C, true);
+      const cmtOff = outDv.getUint32(base + 0x10, true);
+      const cmtLen = outDv.getUint32(base + 0x14, true);
+      const litStart = outDv.getUint32(base + 0x18, true);
+      const litCount = outDv.getUint16(base + 0x1C, true);
+      const kindCode = outDv.getUint8(base + 0x1E);
+      const flags = outDv.getUint8(base + 0x1F);
+
+      const srcRec = srcIdx >= 0 ? inRecs[srcIdx] : null;
+      const blank = (flags & HEX_STYLE_REC_BLANK) !== 0;
+
+      let code;
+      if ((flags & HEX_STYLE_REC_KEEP_CODE) !== 0 && srcRec) {
+        code = srcRec.code;
+      } else {
+        code = codeLen > 0
+          ? decoder.decode(outU8.subarray(pOutStr + codeOff, pOutStr + codeOff + codeLen))
+          : '';
+      }
+
+      let cmt;
+      if ((flags & HEX_STYLE_REC_KEEP_CMT) !== 0 && srcRec) {
+        cmt = srcRec.cmt;
+      } else {
+        cmt = cmtLen > 0
+          ? decoder.decode(outU8.subarray(pOutStr + cmtOff, pOutStr + cmtOff + cmtLen))
+          : '';
+      }
+
+      let lits;
+      if ((flags & HEX_STYLE_REC_KEEP_LITS) !== 0 && srcRec && Array.isArray(srcRec.lits)) {
+        lits = srcRec.lits.slice();
+      } else if (litCount > 0) {
+        lits = new Array(litCount);
+        for (let k = 0; k < litCount; k++) {
+          const spBase = pOutLitSpans + (litStart + k) * LIT_SPAN_SIZE;
+          const lo = outDv.getUint32(spBase + 0x00, true);
+          const ll = outDv.getUint32(spBase + 0x04, true);
+          lits[k] = ll > 0
+            ? decoder.decode(outU8.subarray(pOutLitsBuf + lo, pOutLitsBuf + lo + ll))
+            : '';
+        }
+      } else {
+        lits = [];
+      }
+
+      decodedRecs[i] = {
+        src: srcRec ? srcRec.src : null,
+        indent,
+        code,
+        cmt,
+        lits,
+        kind: decodeKind(kindCode) ?? (srcRec ? srcRec.kind : null),
+        kindCode,
+        blank,
+        _isDecl: (flags & HEX_STYLE_REC_IS_DECL) !== 0,
+        _synthetic: (flags & HEX_STYLE_REC_SYNTHETIC) !== 0,
+      };
+    }
+
+    const outFloatNamesBytes = outFloatLen > 0
+      ? outU8.slice(pOutStr + outFloatOff, pOutStr + outFloatOff + outFloatLen)
+      : null;
+
+    return {
+      status: 'ok',
+      recs: decodedRecs,
+      meta: {
+        outWorkUsed,
+        outBodyIndent,
+        outSigIdx,
+        outOpenIdx,
+        outCloseIdx,
+        outFlags,
+        outFloatNamesBytes,
+      },
+    };
+  } catch {
+    return { status: 'fallback', reason: 'ida_style_full:exception' };
+  } finally {
+    ex.hex_engine_scratch_reset();
+  }
+}
+
+/**
+ * Full-body WASM execution of idaStyleCore(lines, options) with optional 2-phase
+ * handoff for JS `stringAt` / `annotateNames` callbacks.
+ *
+ * Returns:
+ *   - Array<string|object>  on WASM success with transformed lines
+ *   - null                  on WASM success with no changes / not a function
+ *   - undefined             when WASM is disabled, unavailable, custom hooks exist,
+ *                           or safe fallback to JS idaStyleCore is triggered
+ */
+export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
+  const rawMode = (options && options._engine !== undefined) ? options._engine : getEngineMode();
+  const mode = typeof rawMode === 'string' ? rawMode.trim().toLowerCase() : 'auto';
+  if (mode === 'js') {
+    recordFallback('ida_style_full:wasm_disabled');
+    return undefined;
+  }
+  if (hasCustomStageHook(options)) {
+    return undefined;
+  }
+  if (!isWasmBulkMemorySupported()) {
+    recordFallback('ida_style_full:wasm_unavailable');
+    return undefined;
+  }
+
+  const ex = getHexEngineExports(options);
+  if (!ex || typeof ex.hex_ida_style_core !== 'function' ||
+      typeof ex.hex_engine_scratch_alloc !== 'function' ||
+      typeof ex.hex_engine_scratch_reset !== 'function' ||
+      !ex.memory) {
+    recordFallback('ida_style_full:wasm_unavailable');
+    return undefined;
+  }
+
+  if (!Array.isArray(lines) || lines.length === 0) return null;
+
+  // Match JS ida-style.js:3840 (non-string object item.text throws inside post-tidy and bails out cleanly).
+  for (let i = 0; i < lines.length; i++) {
+    const it = lines[i];
+    if (it !== null && typeof it === 'object' && it.text != null && typeof it.text !== 'string') {
+      return null;
+    }
+  }
+  const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
+  const inRecs1 = new Array(lines.length);
+  for (let i = 0; i < lines.length; i++) {
+    const item = lines[i];
+    const text = rawLineText(item);
+    const indent = computeIndentFromLine(item, text);
+    const kindStr = (item && typeof item === 'object' && typeof item.kind === 'string') ? item.kind : null;
+    const blank = (kindStr === 'blank') || text.trim() === '';
+    inRecs1[i] = {
+      src: item,
+      indent,
+      code: text,
+      cmt: '',
+      lits: null,
+      kind: kindStr,
+      kindCode: encodeKind(kindStr),
+      recFlags: blank ? HEX_STYLE_REC_BLANK : 0,
+    };
+  }
+
+  const kvEncoded = encodeGlobalTypes(options && options.globalTypes);
+  const { flags: baseFlags, bodyIndent, workBudget, maxVarsPerLine, reexecutable } = buildBaseOptFlags(options);
+  const hasStringAt = !reexecutable && typeof options?.stringAt === 'function';
+  const call1Flags = hasStringAt ? baseFlags : (baseFlags | HEX_STYLE_OPT_CAN_SKIP_NAMES);
+
+  // Call 1: PRE_NAMES (auto-chains POST_NAMES in-WASM when CAN_SKIP_NAMES and names stage is skippable)
+  const res1 = invokeStyleCoreOnce(ex, {
+    inRecs: inRecs1,
+    phaseMask: HEX_STYLE_PHASE_PRE_NAMES,
+    optFlags: call1Flags,
+    workBudget,
+    initialWork: 0,
+    maxVarsPerLine,
+    bodyIndent,
+    inSigIdx: -1,
+    inOpenIdx: -1,
+    inCloseIdx: -1,
+    kvEncoded,
+    floatNamesBytes: null,
+    premasked: false,
+  });
+
+  if (res1.status === 'fallback') {
+    recordFallback(res1.reason);
+    return undefined;
+  }
+  if (res1.status === 'unchanged') {
+    recordWasmCall('ida_style_full');
+    return null;
+  }
+
+  const { recs: recs1, meta: meta1 } = res1;
+
+  // Fast 1-shot completion: WASM already ran POST_NAMES + polishLayout + unmask
+  if ((meta1.outFlags & HEX_STYLE_OUT_COMPLETED_ALL) !== 0) {
+    const finalLines = new Array(recs1.length);
+    for (let i = 0; i < recs1.length; i++) {
+      const r = recs1[i];
+      finalLines[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects);
+    }
+    recordWasmCall('ida_style_full');
+    return finalLines;
+  }
+
+  // 2-phase path: run JS stringAt and/or annotateNames on the body slice, then Call 2 (POST_NAMES)
+  const sigIdx = meta1.outSigIdx;
+  const openIdx = meta1.outOpenIdx;
+  const closeIdx = meta1.outCloseIdx;
+  if (sigIdx < 0 || openIdx <= sigIdx || closeIdx <= openIdx || closeIdx >= recs1.length) {
+    recordFallback('ida_style_full:phase_split_bounds');
+    return undefined;
+  }
+
+  const prefix = recs1.slice(0, openIdx + 1);
+  let body = recs1.slice(openIdx + 1, closeIdx);
+  const suffix = recs1.slice(closeIdx);
+  const sigRec = prefix[sigIdx];
+  const resolvedBodyIndent = meta1.outBodyIndent;
+  const overBudget = (meta1.outFlags & HEX_STYLE_OUT_OVER_BUDGET) !== 0;
+
+  if (hasStringAt && callbacks && typeof callbacks.applyStringAt === 'function') {
+    try {
+      const nextBody = callbacks.applyStringAt(body, options);
+      if (Array.isArray(nextBody)) body = nextBody;
+    } catch {
+      recordFallback('ida_style_full:stringAt_exception');
+      return undefined;
+    }
+  }
+
+  if (body.length <= 600 && !overBudget && callbacks && typeof callbacks.runAnnotateNames === 'function') {
+    try {
+      const nextBody = callbacks.runAnnotateNames({
+        recs: body,
+        sigRec,
+        bodyIndent: resolvedBodyIndent,
+        options,
+      });
+      if (Array.isArray(nextBody)) body = nextBody;
+    } catch {
+      recordFallback('ida_style_full:annotateNames_exception');
+      return undefined;
+    }
+  }
+
+  const combined = new Array(prefix.length + body.length + suffix.length);
+  let w = 0;
+  for (let i = 0; i < prefix.length; i++) combined[w++] = prefix[i];
+  for (let i = 0; i < body.length; i++) combined[w++] = body[i];
+  for (let i = 0; i < suffix.length; i++) combined[w++] = suffix[i];
+
+  const inRecs2 = new Array(combined.length);
+  for (let i = 0; i < combined.length; i++) {
+    const r = combined[i];
+    let recFlags = 0;
+    if (r.blank) recFlags |= HEX_STYLE_REC_BLANK;
+    if (r._synthetic) recFlags |= HEX_STYLE_REC_SYNTHETIC;
+    if (r._isDecl) recFlags |= HEX_STYLE_REC_IS_DECL;
+    inRecs2[i] = {
+      src: r.src ?? null,
+      indent: Number.isInteger(r.indent) ? (r.indent | 0) : 0,
+      code: typeof r.code === 'string' ? r.code : '',
+      cmt: typeof r.cmt === 'string' ? r.cmt : '',
+      lits: Array.isArray(r.lits) ? r.lits : [],
+      kind: typeof r.kind === 'string' ? r.kind : null,
+      kindCode: encodeKind(r.kind),
+      recFlags,
+    };
+  }
+
+  const call2Flags = (baseFlags | HEX_STYLE_OPT_INPUT_PREMASKED | HEX_STYLE_OPT_HAS_BODY_INDENT) >>> 0;
+  const res2 = invokeStyleCoreOnce(ex, {
+    inRecs: inRecs2,
+    phaseMask: HEX_STYLE_PHASE_POST_NAMES,
+    optFlags: call2Flags,
+    workBudget,
+    initialWork: meta1.outWorkUsed,
+    maxVarsPerLine,
+    bodyIndent: resolvedBodyIndent,
+    inSigIdx: sigIdx,
+    inOpenIdx: openIdx,
+    inCloseIdx: prefix.length + body.length,
+    kvEncoded,
+    floatNamesBytes: meta1.outFloatNamesBytes,
+    premasked: true,
+  });
+
+  if (res2.status === 'fallback') {
+    recordFallback(res2.reason);
+    return undefined;
+  }
+  if (res2.status === 'unchanged') {
+    recordWasmCall('ida_style_full');
+    return null;
+  }
+
+  const finalLines = new Array(res2.recs.length);
+  for (let i = 0; i < res2.recs.length; i++) {
+    const r = res2.recs[i];
+    finalLines[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects);
+  }
+  recordWasmCall('ida_style_full');
+  return finalLines;
+}

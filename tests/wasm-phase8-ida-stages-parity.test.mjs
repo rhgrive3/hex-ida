@@ -34,9 +34,9 @@ function runBoth(fn) {
     resetAllTelemetry();
     const r = fn();
     calls = {
-      ida_webs: getWasmCallCount('ida_webs'),
-      ida_frame: getWasmCallCount('ida_frame'),
-      ida_pointers: getWasmCallCount('ida_pointers') + getWasmCallCount('ida_pointers_full'),
+      ida_webs: getWasmCallCount('ida_webs') + getWasmCallCount('ida_webs_full') + getWasmCallCount('ida_style_full'),
+      ida_frame: getWasmCallCount('ida_frame') + getWasmCallCount('ida_frame_drop_full') + getWasmCallCount('ida_frame_promote_full') + getWasmCallCount('ida_style_full'),
+      ida_pointers: getWasmCallCount('ida_pointers') + getWasmCallCount('ida_pointers_full') + getWasmCallCount('ida_style_full'),
       ida_names: getWasmCallCount('ida_names'),
     };
     fallbacks = getFallbackCount('ida_webs') + getFallbackCount('ida_frame')
@@ -132,7 +132,7 @@ test('Phase 8 end-to-end idaStyleText parity hits webs, pointers, names, frame w
   ].join('\n');
   const r = runBoth(() => idaStyleText(fn));
   assert.deepEqual(r.wasmRes, r.jsRes);
-  assert.ok(r.calls.ida_webs >= 1, `expected ida_webs >= 1, got ${JSON.stringify(r.calls)}`);
+  assert.ok((r.calls.ida_webs || 0) + (r.calls.ida_style_full || 0) >= 1, `expected ida_webs or ida_style_full >= 1, got ${JSON.stringify(r.calls)}`);
   assert.ok(r.calls.ida_pointers >= 1, `expected ida_pointers >= 1, got ${JSON.stringify(r.calls)}`);
   assert.ok(r.calls.ida_names >= 1, `expected ida_names >= 1, got ${JSON.stringify(r.calls)}`);
   assert.equal(r.fallbacks, 0);

@@ -69,6 +69,7 @@ import { rewritePointers } from './ida-pointers.js';
 import { structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
 import { polishLayout } from './ida-layout.js';
+import { idaStyleCoreWasm } from './ida-style-wasm-bridge.js';
 export const IDA_STAGE_ORDER = Object.freeze(['structure', 'types', 'variables', 'names', 'layout']);
 const DEFAULT_STAGE_HOOKS = Object.freeze({
   structureLoops: (state) => structureLoops(state.recs, {
@@ -2402,7 +2403,70 @@ function foldIfReturnReturn(recs) {
   return out;
 }
 
+function applyStringAtToBody(out, options) {
+  for (const r of out) {
+    if (r.blank) continue;
+    const notText = new Set();
+    r.code = r.code.replace(/\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|unsigned __int64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g, (all, lit) => {
+      const text = options.stringAt(lit);
+      if (text == null) return all;
+      r.lits = [...r.lits, cStringLiteral(text)];
+      return `__hexlit${r.lits.length - 1}__`;
+    });
+    if (r.code.includes('(')) {
+      const callRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+      let cm;
+      while ((cm = callRe.exec(r.code)) !== null) {
+        const name = cm[1];
+        if (KEYWORDS.has(name) || TYPE_WORDS.has(name)) continue;
+        const open = cm.index + cm[0].length - 1;
+        const close = matchParen(r.code, open);
+        if (close < 0) continue;
+        const args = splitTop(r.code.slice(open + 1, close), ',');
+        let touched = false;
+        const known = knownCallSignature(name);
+        const paramTypes = known && !known.variadic && Array.isArray(known.paramTypes) ? known.paramTypes : null;
+        const next = args.map((arg, k) => {
+          if (paramTypes && paramTypes[k] && paramTypes[k] !== 'ptr') { notText.add(arg.trim()); return arg; }
+          const am = /^\s*(?:\((?:(?:const\s+)?char\s*\*|unsigned __int64|uintptr_t)\)\s*)?(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*$/.exec(arg);
+          const text = am ? options.stringAt(am[1]) : null;
+          if (text == null) return arg;
+          touched = true;
+          r.lits = [...r.lits, cStringLiteral(text)];
+          return `${/^\s/.test(arg) ? ' ' : ''}__hexlit${r.lits.length - 1}__`;
+        });
+        if (touched) {
+          r.code = r.code.slice(0, open + 1) + next.join(',') + r.code.slice(close);
+          callRe.lastIndex = open + 1;
+        }
+      }
+    }
+    if (!r.cmt) {
+      for (const m of r.code.matchAll(/\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b|&\s*(global_[0-9A-Fa-f]+)\b/g)) {
+        if (m[1] && notText.has(m[1])) continue;
+        const text = options.stringAt(m[1] ?? m[2]);
+        if (text != null) { r.cmt = `// ${cStringLiteral(text)}`; break; }
+      }
+    }
+  }
+}
+
 function idaStyleCore(lines, options) {
+  const wasmRes = idaStyleCoreWasm(lines, options, {
+    applyStringAt: (body, opts) => {
+      applyStringAtToBody(body, opts);
+      return body;
+    },
+    runAnnotateNames: ({ recs: body, sigRec, bodyIndent, options: opts }) =>
+      runStageHook(opts, 'annotateNames', {
+        recs: body,
+        sigRec,
+        sig: parseSignature(sigRec.code),
+        bodyIndent,
+        options: opts,
+      }, body),
+  });
+  if (wasmRes !== undefined) return wasmRes;
   // The budget counts work, not time, so the same input always gives the same view.
   // Every rewrite below is meaning-preserving on its own, so stopping early only
   // leaves a huge function less folded; it keeps the iPad UI responsive.

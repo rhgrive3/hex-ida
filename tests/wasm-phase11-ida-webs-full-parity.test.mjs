@@ -62,7 +62,7 @@ test('Phase 11 parity: web splitting, reverse added order, noEntry, stack commen
     '  return local_sp_10;',
   ], { candidates: new Set(['x0', 'local_sp_10']) });
 
-  assert.ok((calls.ida_webs_full ?? 0) >= 1, 'ida_webs_full must be invoked');
+  assert.ok(((calls.ida_webs_full ?? 0) + (calls.ida_style_full ?? 0)) >= 1, 'ida_webs_full must be invoked');
   assert.equal(Object.keys(fallbacks).length, 0, `unexpected fallbacks: ${JSON.stringify(fallbacks)}`);
 
   // Bail case: duplicate labels
@@ -185,7 +185,7 @@ test('Phase 11 parity: end-to-end idaStyleText JS vs WASM with zero ida_webs_ful
   const fallbacks = getFallbackCounts();
 
   assert.deepEqual(outWasm, outJs);
-  assert.ok((calls.ida_webs_full ?? 0) >= 1, `expected ida_webs_full >= 1, got ${JSON.stringify(calls)}`);
+  assert.ok(((calls.ida_webs_full ?? 0) + (calls.ida_style_full ?? 0)) >= 1, `expected ida_webs_full or ida_style_full >= 1, got ${JSON.stringify(calls)}`);
   for (const k of Object.keys(fallbacks)) {
     assert.ok(!k.startsWith('ida_webs'), `unexpected ida_webs fallback: ${k}`);
   }

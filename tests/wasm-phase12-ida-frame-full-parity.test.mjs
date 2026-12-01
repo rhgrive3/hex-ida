@@ -246,8 +246,8 @@ test('Phase 12 parity: end-to-end idaStyleText WASM vs JS exact match with telem
   const f = getFallbackCounts();
 
   assert.deepEqual(wasmOut, jsOut);
-  assert.ok((c.ida_frame_drop_full || 0) >= 1, `expected ida_frame_drop_full >= 1, got ${JSON.stringify(c)}`);
-  assert.ok((c.ida_frame_promote_full || 0) >= 1, `expected ida_frame_promote_full >= 1, got ${JSON.stringify(c)}`);
+  assert.ok(((c.ida_frame_drop_full || 0) + (c.ida_style_full || 0)) >= 1, `expected ida_frame_drop_full >= 1, got ${JSON.stringify(c)}`);
+  assert.ok(((c.ida_frame_promote_full || 0) + (c.ida_style_full || 0)) >= 1, `expected ida_frame_promote_full >= 1, got ${JSON.stringify(c)}`);
   for (const [k, v] of Object.entries(f)) {
     if (k.startsWith('ida_frame_') && v > 0) {
       assert.fail(`Unexpected Phase 12 fallback: ${k}=${v}`);

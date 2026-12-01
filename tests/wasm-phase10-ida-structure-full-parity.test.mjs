@@ -269,5 +269,5 @@ test('Phase 10 bridge safety: custom negate fallback, tagged simplifyNegations, 
   const wasmText = idaStyleText(sample, { _engine: 'wasm' });
   assert.deepEqual(wasmText, jsText);
   assert.equal(Object.keys(getFallbackCounts()).length, 0);
-  assert.ok((getWasmCallCounts().ida_structure_full ?? 0) >= 1);
+  assert.ok(((getWasmCallCounts().ida_structure_full ?? 0) + (getWasmCallCounts().ida_style_full ?? 0)) >= 1);
 });

@@ -27,7 +27,7 @@ function runBoth(fn) {
   setEngineMode('wasm');
   resetAllTelemetry();
   const wasmRes = fn();
-  const calls = getWasmCallCount('ida_expr');
+  const calls = getWasmCallCount('ida_expr') + getWasmCallCount('ida_expr_full') + getWasmCallCount('ida_style_full');
   const fallbacks = getFallbackCount('ida_expr');
   return { jsRes, wasmRes, calls, fallbacks };
 }

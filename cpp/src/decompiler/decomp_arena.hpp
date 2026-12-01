@@ -125,7 +125,9 @@ struct VolatileArena {
 
   explicit VolatileArena(uint32_t slot = HEX_ARENA_SLOT_VOLATILE_A)
       : slot_id(slot), oom(false) {
-    hex_type_arena_init();
+    if (hex_type_arena_slot_cap(slot_id) == 0u) {
+      hex_type_arena_init();
+    }
     hex_type_arena_reset_slot(slot_id);
   }
   VolatileArena(const VolatileArena&) = delete;
