@@ -625,7 +625,22 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
   const loops = [];
   const labelNode = new Map();
   const gotos = [];
-  const inBlock = (r, level) => r.indent > level || LABEL_STMT_RE.test(r.code);
+  const nRs = rs.length;
+  const isLabel = new Uint8Array(nRs);
+  const blockEnd = new Int32Array(nRs);
+  blockEnd.fill(nRs);
+  const blockStack = [];
+  for (let bi = 0; bi < nRs; bi++) {
+    if (LABEL_STMT_RE.test(rs[bi].code)) {
+      isLabel[bi] = 1;
+      continue;
+    }
+    const ind = rs[bi].indent;
+    while (blockStack.length > 0 && rs[blockStack[blockStack.length - 1]].indent >= ind) {
+      blockEnd[blockStack.pop()] = bi;
+    }
+    blockStack.push(bi);
+  }
   const build = (from, to, level) => {
     let entry = null;
     let open = [];
@@ -661,8 +676,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       }
       // Jump-table switch: `switch (expr) { case N: goto L; ... default: return/goto/break; }`
       if (SWITCH_HEAD_RE.test(code)) {
-        let e = k + 1;
-        while (e < to && inBlock(rs[e], level)) e++;
+        const e = Math.min(to, blockEnd[k]);
         const closer = rs[e];
         if (!closer || closer.indent !== level || closer.code !== '}' || e === k + 1) bail();
         const head = mk(r, 'cond');
@@ -710,8 +724,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         let cur = head;
         let j = k + 1;
         for (;;) {
-          let e = j;
-          while (e < to && inBlock(rs[e], level)) e++;
+          const e = Math.min(to, blockEnd[j - 1]);
           const part = build(j, e, level + 1);
           if (part.entry) cur.succ.push(part.entry); else ends.push(cur);
           ends.push(...part.open);
@@ -719,8 +732,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
           if (!closer || closer.indent !== level) bail();
           if (closer.code === '}') { k = e + 1; break; }
           if (/^\}\s*else\s*\{$/.test(closer.code)) {
-            let f = e + 1;
-            while (f < to && inBlock(rs[f], level)) f++;
+            const f = Math.min(to, blockEnd[e]);
             const ep = build(e + 1, f, level + 1);
             if (ep.entry) cur.succ.push(ep.entry); else ends.push(cur);
             ends.push(...ep.open);
@@ -745,8 +757,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       }
       const form = FOR_HEAD_RE.exec(code);
       if (form) {
-        let e = k + 1;
-        while (e < to && inBlock(rs[e], level)) e++;
+        const e = Math.min(to, blockEnd[k]);
         const closer = rs[e];
         if (!closer || closer.indent !== level || closer.code !== '}' || e === k + 1) bail();
         const parts = splitForHeader(form[1]);
@@ -767,8 +778,7 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
         continue;
       }
       if (whm || code === 'do {') {
-        let e = k + 1;
-        while (e < to && inBlock(rs[e], level)) e++;
+        const e = Math.min(to, blockEnd[k]);
         const closer = rs[e];
         if (!closer || closer.indent !== level) bail();
         const isDo = code === 'do {';

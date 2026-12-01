@@ -90,12 +90,20 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
   const maxPrefetchReads = Number.isSafeInteger(options.maxReads) && options.maxReads > 0 ? options.maxReads : 4096;
   let readsUsed = 0;
   let metaBytesRead = 0;
-  const readChunk = (off, len) => {
+  const preloadedChunks = [];
+  if (prefix && prefix.byteLength > 0 && prefix.byteLength <= maxCachedBytes) {
+    preloadedChunks.push({ offset: 0n, bytes: prefix });
+  }
+  const readChunk = async (off, len, { recordPreload = true } = {}) => {
     if (readsUsed >= maxPrefetchReads) throw new Error('ELF prefetch read budget exceeded');
     if (len > 0 && metaBytesRead + len > maxCachedBytes) throw new Error('ELF prefetch byte budget exceeded');
     readsUsed++;
     metaBytesRead += len;
-    return readBoundedRange(source, off, len, signal, maxReadLimit);
+    const bytes = await readBoundedRange(source, off, len, signal, maxReadLimit);
+    if (recordPreload && bytes.byteLength > 0) {
+      preloadedChunks.push({ offset: BigInt(off), bytes });
+    }
+    return bytes;
   };
 
   if (source.size < 16n) return [];
@@ -346,6 +354,9 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     }
   }
 
+  const hasEhFrameHdr = sections.some((s) => s.name === '.eh_frame_hdr')
+    || segments.some((seg) => seg.type === PT_GNU_EH_FRAME && seg.filesz > 0n);
+
   for (const s of sections) {
     let matched = candidateSecTypes.has(s.type);
     if (s.type === SHT_STRTAB && linkedStrtabIndices.has(s.index)) {
@@ -356,6 +367,8 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     }
     if (matched) {
       addRange(s.offset, s.size, 2, `section-${s.name || s.index}`);
+    } else if (!hasEhFrameHdr && s.name === '.eh_frame' && s.size > 0n) {
+      addRange(s.offset, s.size, 3, 'section-.eh_frame');
     }
   }
 
@@ -612,8 +625,33 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     return merged;
   };
 
-  let admittedSpans = [];
-  let currentBudgetUsed = 0;
+  // Seed admittedSpans with already-read metadata chunks so discovery reads are
+  // neither double-counted against maxCachedBytes nor re-read from source.
+  let preloadedSpans = [];
+  for (const chunk of preloadedChunks) {
+    const start = chunk.offset;
+    const end = start + BigInt(chunk.bytes.byteLength);
+    if (end > start) preloadedSpans.push({ start, end });
+  }
+  preloadedSpans.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+  if (preloadedSpans.length > 1) {
+    const mergedPreloaded = [preloadedSpans[0]];
+    for (let i = 1; i < preloadedSpans.length; i++) {
+      const last = mergedPreloaded[mergedPreloaded.length - 1];
+      const cur = preloadedSpans[i];
+      if (cur.start <= last.end) {
+        if (cur.end > last.end) last.end = cur.end;
+      } else {
+        mergedPreloaded.push({ start: cur.start, end: cur.end });
+      }
+    }
+    preloadedSpans = mergedPreloaded;
+  }
+  let preloadedUniqueBytes = 0;
+  for (const span of preloadedSpans) preloadedUniqueBytes += Number(span.end - span.start);
+
+  let admittedSpans = preloadedSpans.map((span) => ({ start: span.start, end: span.end }));
+  let currentBudgetUsed = Math.max(preloadedUniqueBytes, metaBytesRead);
   let idx = 0;
   let budgetExhausted = false;
 
@@ -693,19 +731,48 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     admittedSpans = coalesced;
   }
 
-  // Now execute reads respecting source.maxReadLength, maxPageSize, and return array of { offset, bytes }
-  const maxReads = options.maxReads ?? 4096;
-  const result = [];
+  // Subtract already-read preloaded spans so we never re-read header/phdr/shdr/shstrtab/dynamic buffers.
+  const toReadSpans = [];
+  let preIdx = 0;
   for (const span of admittedSpans) {
     let cursor = span.start;
+    while (preIdx < preloadedSpans.length && preloadedSpans[preIdx].end <= cursor) {
+      preIdx++;
+    }
+    let p = preIdx;
+    while (cursor < span.end && p < preloadedSpans.length) {
+      const pre = preloadedSpans[p];
+      if (pre.start >= span.end) break;
+      if (pre.start > cursor) {
+        toReadSpans.push({ start: cursor, end: pre.start });
+      }
+      if (pre.end > cursor) cursor = pre.end;
+      if (pre.end <= span.end) p++;
+      else break;
+    }
+    if (cursor < span.end) {
+      toReadSpans.push({ start: cursor, end: span.end });
+    }
+  }
+
+  // Now execute reads respecting source.maxReadLength, maxPageSize, and return array of { offset, bytes }
+  const maxReads = options.maxReads ?? 4096;
+  const result = preloadedChunks.map((chunk) => ({ offset: chunk.offset, bytes: chunk.bytes }));
+  for (const span of toReadSpans) {
+    let cursor = span.start;
     while (cursor < span.end) {
-      if (result.length >= maxReads) break;
-      const take = Number(span.end - cursor > BigInt(maxReadLimit) ? BigInt(maxReadLimit) : span.end - cursor);
-      const bytes = await readChunk(cursor, take);
+      if (readsUsed >= maxPrefetchReads || result.length >= maxReads) break;
+      const remainingByteBudget = maxCachedBytes - metaBytesRead;
+      if (remainingByteBudget <= 0) break;
+      const spanRem = span.end - cursor;
+      const take = Number(spanRem > BigInt(maxReadLimit) ? BigInt(maxReadLimit) : spanRem);
+      const boundedTake = Math.min(take, remainingByteBudget);
+      if (boundedTake <= 0) break;
+      const bytes = await readChunk(cursor, boundedTake, { recordPreload: false });
       result.push({ offset: cursor, bytes });
       cursor += BigInt(bytes.byteLength);
     }
-    if (result.length >= maxReads) break;
+    if (readsUsed >= maxPrefetchReads || result.length >= maxReads || metaBytesRead >= maxCachedBytes) break;
   }
 
   return result;

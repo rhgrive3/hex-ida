@@ -713,6 +713,8 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
   const status = image.metadata.chainedFixups;
   status.bindingSitesComplete = status.bindingSitesComplete !== false;
   status.bindingSiteReasons ||= [];
+  status.pointerFormat ??= null;
+  status.pointerFormatsBySegment ||= {};
   let decoded = 0;
   let failureEpoch = 0;
   const fail = (message) => {
@@ -779,6 +781,13 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
     const pointerFormat = r.u16(p + 6);
     const width = chainedPointerWidth(pointerFormat);
     if (!width) markUnsupportedChainedFormat(image, pointerFormat);
+    else {
+      if (status.pointerFormat == null) status.pointerFormat = pointerFormat;
+      const segKey = (typeof seg?.name === 'string' && seg.name && seg.name !== '__proto__' && seg.name !== 'constructor' && seg.name !== 'prototype')
+        ? seg.name
+        : String(segIndex);
+      status.pointerFormatsBySegment[segKey] = pointerFormat;
+    }
     const segmentOffset = r.u64(p + 8);
     const maxValidPointer = r.u32(p + 16);
     const pageCount = r.u16(p + 20);
@@ -890,7 +899,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         completeRunEnd = null;
       }
     };
-    const isResidentView = r.view !== null;
+    const isResidentView = r.view != null && r.bytes != null;
     const rView = r.view;
     const rLE = r.littleEndian;
     const rByteLen = isResidentView ? r.bytes.byteLength : 0;

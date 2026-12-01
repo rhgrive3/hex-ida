@@ -54,7 +54,9 @@ class Vec {
   }
 
   bool push_back(const T& value) {
-    if (size_ == cap_ && !reserve(cap_ == 0 ? 8 : cap_ * 2)) return false;
+    if (size_ == cap_) {
+      if (size_ == SIZE_MAX || !reserve(size_ + 1)) return false;
+    }
     data_[size_++] = value;
     return true;
   }

@@ -901,9 +901,8 @@ function divideTermBySize(rawTerm, D, varTypes) {
           && (isSafe64OrSignedExpr(lhs, varTypes) || (rhsIs64 && isSafeAnyIntExpr(lhs, varTypes)))) {
         const q = rhsLit / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(lhs, varTypes), isZero: false };
-        const lhsClean = stripRedundantU64Cast(lhs, varTypes);
-        const lhsStr = isUnaryExpr(lhsClean) ? lhsClean : `(${lhsClean})`;
-        return { expr: `${lhsStr} * ${q}`, isZero: false };
+        const lhsStr = isUnaryExpr(lhs) ? lhs : `(${lhs})`;
+        return { expr: `${lhsStr} * ${rhsIs64 ? `${q}ULL` : q}`, isZero: false };
       }
       const lhsLit = parseIntLiteral(lhs);
       const lhsIs64 = LIT_64_SUFFIX_RE.test(lhs.trim());
@@ -911,9 +910,8 @@ function divideTermBySize(rawTerm, D, varTypes) {
           && (isSafe64OrSignedExpr(rhs, varTypes) || (lhsIs64 && isSafeAnyIntExpr(rhs, varTypes)))) {
         const q = lhsLit / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(rhs, varTypes), isZero: false };
-        const rhsClean = stripRedundantU64Cast(rhs, varTypes);
-        const rhsStr = isUnaryExpr(rhsClean) ? rhsClean : `(${rhsClean})`;
-        return { expr: `${rhsStr} * ${q}`, isZero: false };
+        const rhsStr = isUnaryExpr(rhs) ? rhs : `(${rhs})`;
+        return { expr: `${rhsStr} * ${lhsIs64 ? `${q}ULL` : q}`, isZero: false };
       }
     }
   }

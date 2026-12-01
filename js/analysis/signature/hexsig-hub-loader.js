@@ -23,7 +23,12 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
  * Streaming gzip decompression via fflate Gunzip with strict compressed & decompressed byte caps.
  * Immediately throws inside the Gunzip callback on limit violation to abort zip bombs.
  */
-export function gunzipBounded(
+/**
+ * Streaming gzip decompression via fflate Gunzip with caller-specified byte caps
+ * (no Slot-4 hard clamp). Also handles transparently decompressed HTTP responses
+ * that no longer start with the gzip magic bytes (0x1f 0x8b).
+ */
+export function gunzipWithLimit(
   gzBytes,
   maxBytes = HSIG1_MAX_SLOT4_BYTES,
   maxCompressedBytes = DEFAULT_MAX_COMPRESSED_BYTES
@@ -37,11 +42,19 @@ export function gunzipBounded(
   if (!Number.isFinite(maxCompressedBytes) || maxCompressedBytes <= 0) {
     throw new RangeError(`hexsig-hub: invalid maxCompressedBytes (${maxCompressedBytes})`);
   }
+  const limit = Math.floor(maxBytes);
+  // Transparent HTTP decompression guard: if payload lacks gzip magic 0x1f 0x8b,
+  // validate against decompressed limit and return as-is.
+  if (gzBytes.length >= 2 && !(gzBytes[0] === 0x1f && gzBytes[1] === 0x8b)) {
+    if (gzBytes.length > limit) {
+      throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${gzBytes.length} > ${limit})`);
+    }
+    return gzBytes;
+  }
   if (gzBytes.length > maxCompressedBytes) {
     throw new RangeError(`hexsig-hub: compressed pack exceeds limit (${gzBytes.length} > ${maxCompressedBytes})`);
   }
 
-  const limit = Math.min(Math.floor(maxBytes), HSIG1_MAX_SLOT4_BYTES);
   const chunks = [];
   let total = 0;
 
@@ -66,6 +79,18 @@ export function gunzipBounded(
     pos += c.length;
   }
   return out;
+}
+
+export function gunzipBounded(
+  gzBytes,
+  maxBytes = HSIG1_MAX_SLOT4_BYTES,
+  maxCompressedBytes = DEFAULT_MAX_COMPRESSED_BYTES
+) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new RangeError(`hexsig-hub: invalid maxBytes (${maxBytes})`);
+  }
+  const clamped = Math.min(Math.floor(maxBytes), HSIG1_MAX_SLOT4_BYTES);
+  return gunzipWithLimit(gzBytes, clamped, maxCompressedBytes);
 }
 
 const SHA256_K = new Uint32Array([

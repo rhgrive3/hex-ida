@@ -348,7 +348,7 @@ export function exportHtmlReport(model = {}, options = {}) {
       onIncluded();
     }
     if (rows.length > 0) {
-      bodyChunks.push(openHtml, ...rows, closeHtml);
+      bodyChunks.push(openHtml, rows.join(''), closeHtml);
       usedContentBytes += sectionBytes;
     }
   }

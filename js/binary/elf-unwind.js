@@ -282,7 +282,7 @@ function parseCie(r, image, domain, address, bits) {
   return { fdeEncoding, hasAugmentationData };
 }
 
-function parseFde(r, image, domain, fdeAddress, bits) {
+function parseFde(r, image, domain, fdeAddress, bits, cieCache = null) {
   const header = recordHeader(r, domain, fdeAddress);
   let p = header.payload;
   const cieDelta = header.idBytes === 8 ? r.u64(p) : BigInt(r.u32(p));
@@ -292,7 +292,12 @@ function parseFde(r, image, domain, fdeAddress, bits) {
   const cieAddress = pointerFieldAddress - cieDelta;
   if (!domainContains(domain, cieAddress, 4n)) throw new Error('FDE CIE pointer leaves validated .eh_frame domain');
   p += header.idBytes;
-  const cie = parseCie(r, image, domain, cieAddress, bits);
+  const cieKey = cieAddress.toString();
+  let cie = cieCache?.get(cieKey);
+  if (!cie) {
+    cie = parseCie(r, image, domain, cieAddress, bits);
+    cieCache?.set(cieKey, cie);
+  }
   const ctx = domainContext(domain, image, bits);
   const initial = decodeEhValue(r, p, cie.fdeEncoding, ctx, header.end); p = initial.next;
   const rangeEncoding = cie.fdeEncoding & 0x0f;
@@ -434,6 +439,7 @@ export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
       return;
     }
 
+    const cieCache = new Map();
     for (const row of rows) {
       // The table decode above was budgeted, but every row still ran a full
       // parseFde/parseCie + executable-range validation with no charge, so the
@@ -447,7 +453,7 @@ export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
       }
       try {
         if (!domainContains(domain, row.fde, 4n)) throw new Error('FDE pointer is outside validated .eh_frame domain');
-        const decoded = parseFde(r, image, domain, row.fde, bits);
+        const decoded = parseFde(r, image, domain, row.fde, bits, cieCache);
         if (decoded.initial !== row.initial) throw new Error('table initial location does not match decoded FDE initial location');
         if (decoded.range == null || decoded.range <= 0n) throw new Error('FDE address range is empty or invalid');
         if (!sameExecutableRange(image, decoded.initial, decoded.range)) throw new Error('FDE range is not contained in executable mapping');
@@ -520,6 +526,171 @@ export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
       `.eh_frame_hdr decode failed: ${e.message}`,
     );
     warn(image, e.message);
+  }
+}
+
+function warnSection(image, message, budget = null) {
+  if (!Array.isArray(image?.warnings)) return;
+  if (budget && !budget.take({ estimatedHeapBytes: 96 + message.length, stringBytes: message.length + 16 }, 'eh-frame-section-warning')) return;
+  image.warnings.push(`.eh_frame: ${message}`);
+}
+
+export function parseEhFrameSection(r, sec, image, bits, budget = null) {
+  if (!sec) return;
+  const secOffset = sectionOffset(sec);
+  const secSize = sectionFileSize(sec);
+  const secAddr = sectionAddress(sec);
+  if (secOffset == null || secSize < 4n || secOffset < 0n) return;
+  if (secOffset > BigInt(r.length) || secSize > BigInt(r.length) - secOffset) return;
+  if (secOffset + secSize > BigInt(Number.MAX_SAFE_INTEGER)) return;
+
+  const domain = makeDomain(secAddr, secOffset, secSize, 'section');
+  const startOffset = Number(secOffset);
+  const endOffset = Number(secOffset + secSize);
+  const cieCache = new Map();
+  const candidates = [];
+  const alignment = instructionAlignment(image);
+
+  let p = startOffset;
+  let records = 0;
+  let cies = 0;
+  let fdes = 0;
+  let invalidEntries = 0;
+  let terminated = false;
+  let complete = true;
+
+  try {
+    while (p + 4 <= endOffset) {
+      if (records >= MAX_EH_RECORDS) {
+        complete = false;
+        warnSection(image, `record count exceeded limit (${MAX_EH_RECORDS})`, budget);
+        break;
+      }
+      if (budget && !budget.take({ records: 1, operations: 8, inputBytes: 16, estimatedHeapBytes: 96 }, 'eh-frame-section')) {
+        complete = false;
+        break;
+      }
+      const initialLength = r.u32(p);
+      if (initialLength === 0) {
+        terminated = true;
+        break;
+      }
+      let payload = p + 4;
+      let length = BigInt(initialLength);
+      let idBytes = 4;
+      if (initialLength === 0xffffffff) {
+        if (p + 12 > endOffset) {
+          complete = false;
+          invalidEntries++;
+          warnSection(image, `truncated DWARF64 record header at offset 0x${(p - startOffset).toString(16)}`, budget);
+          break;
+        }
+        length = r.u64(p + 4);
+        payload = p + 12;
+        idBytes = 8;
+      }
+      if (length < BigInt(idBytes) || length > BigInt(Number.MAX_SAFE_INTEGER)) {
+        complete = false;
+        invalidEntries++;
+        warnSection(image, `invalid record length at offset 0x${(p - startOffset).toString(16)}`, budget);
+        break;
+      }
+      const recordEndBig = BigInt(payload) + length;
+      if (recordEndBig > BigInt(endOffset)) {
+        complete = false;
+        invalidEntries++;
+        warnSection(image, `record crosses .eh_frame section boundary at offset 0x${(p - startOffset).toString(16)}`, budget);
+        break;
+      }
+      const recordEnd = Number(recordEndBig);
+      const recordAddr = secAddr + BigInt(p - startOffset);
+      const cieId = idBytes === 8 ? r.u64(payload) : BigInt(r.u32(payload));
+      records++;
+
+      if (cieId === 0n) {
+        cies++;
+        try {
+          const cie = parseCie(r, image, domain, recordAddr, bits);
+          cieCache.set(recordAddr.toString(), cie);
+        } catch (cieError) {
+          if (cieError?.code === 'BINARY_SOURCE_RANGE_MISSING') throw cieError;
+          invalidEntries++;
+          warnSection(image, `CIE at 0x${recordAddr.toString(16)} rejected: ${cieError.message}`, budget);
+        }
+      } else {
+        fdes++;
+        try {
+          const decoded = parseFde(r, image, domain, recordAddr, bits, cieCache);
+          if (decoded.initial == null || decoded.range == null || decoded.range <= 0n) {
+            throw new Error('FDE address range is empty or invalid');
+          }
+          if (!sameExecutableRange(image, decoded.initial, decoded.range)) {
+            throw new Error('FDE range is not contained in executable mapping');
+          }
+          if (alignment > 1n && decoded.initial % alignment !== 0n) {
+            throw new Error('FDE initial location violates target instruction alignment');
+          }
+          const targetRejection = elfExactFunctionStartRejection(image, decoded.initial);
+          if (targetRejection) throw new Error(`FDE initial location ${targetRejection}`);
+          candidates.push({ address: decoded.initial, fdeAddress: recordAddr, domainKind: domain.kind, range: decoded.range });
+        } catch (fdeError) {
+          if (fdeError?.code === 'BINARY_SOURCE_RANGE_MISSING') throw fdeError;
+          invalidEntries++;
+          warnSection(image, `FDE at 0x${recordAddr.toString(16)} rejected: ${fdeError.message}`, budget);
+        }
+      }
+
+      p = recordEnd;
+    }
+
+    let added = 0;
+    let outputComplete = true;
+    const addedSeen = new Set();
+    const claimsByAddress = new Map();
+    for (const candidate of candidates) {
+      const claimKey = candidate.address.toString();
+      claimsByAddress.set(claimKey, (claimsByAddress.get(claimKey) || 0) + 1);
+    }
+    for (const candidate of candidates) {
+      const key = candidate.address.toString();
+      if (addedSeen.has(key)) continue;
+      if (budget && !budget.take({ objects: 1, operations: 1, estimatedHeapBytes: 128 }, 'eh-frame-section-function')) {
+        outputComplete = false;
+        break;
+      }
+      image.functions.push(functionSeed(candidate.address, {
+        ...((claimsByAddress.get(key) === 1 && candidate.range != null && candidate.range > 0n
+          && uniqueExecutableFileSpan(image, candidate.address, candidate.range))
+          ? { size: candidate.range } : {}),
+        source: 'unwind',
+        confidence: 0.985,
+        exactFunctionStart: true,
+        functionStartEvidence: { kind: 'eh-frame-section-fde', verified: true, fdeAddress: candidate.fdeAddress, domain: domain.kind },
+      }));
+      addedSeen.add(key);
+      added++;
+    }
+
+    image.metadata.ehFrameSection = {
+      cies,
+      fdes,
+      validatedEntries: candidates.length,
+      recoveredFunctions: added,
+      invalidEntries,
+      terminated,
+      complete: complete && outputComplete,
+      validation: complete && outputComplete && invalidEntries === 0 && candidates.length === fdes ? 'verified' : 'partial',
+      ...(outputComplete ? {} : { reason: 'output-budget-exhausted' }),
+      ehFrameAddress: secAddr,
+      ehFrameDomain: domain.kind,
+    };
+  } catch (e) {
+    if (e?.code === 'BINARY_SOURCE_RANGE_MISSING') throw e;
+    budget?.partial(
+      'eh-frame-section:decode',
+      `.eh_frame decode failed: ${e.message}`,
+    );
+    warnSection(image, e.message);
   }
 }
 

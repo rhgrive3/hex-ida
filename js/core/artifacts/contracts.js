@@ -264,42 +264,65 @@ function payloadViewSlice(value) {
   catch { return null; }
 }
 
-function scanForStreamedViews(value, refs, seen, sorted) {
+function scanForStreamedViews(rootValue, refs, seen, initialSorted) {
   // `sorted` marks a Map key/value or Set member whose normalized text feeds a
   // content sort: replacing a view there with a random marker token would change
   // the canonical ordering, so large views in sorted positions abort the splice.
-  if (value === null || typeof value !== 'object') return true;
-  if (value instanceof Date) return true;
-  if (seen.has(value)) return false;
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-    if (sorted) return false;
-    const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : payloadViewSlice(value);
-    if (bytes === null || !Number.isSafeInteger(bytes.byteLength) || bytes.byteLength < 0) return false;
-    if (bytes.byteLength >= STREAMED_VIEW_MIN_BYTES) refs.push(bytes);
-    return true;
-  }
-  seen.add(value);
-  if (value instanceof Map) {
-    for (const [key, entry] of value) if (!scanForStreamedViews(key, refs, seen, true) || !scanForStreamedViews(entry, refs, seen, true)) return false;
-    return true;
-  }
-  if (value instanceof Set) {
-    for (const entry of value) if (!scanForStreamedViews(entry, refs, seen, true)) return false;
-    return true;
-  }
-  if (Array.isArray(value)) {
-    if (value.length >= STREAMED_VIEW_MIN_BYTES) return false;
-    for (let index = 0; index < value.length; index += 1) {
-      if (Object.hasOwn(value, index) && !scanForStreamedViews(value[index], refs, seen, sorted)) return false;
+  // Use an explicit stack rather than recursion so large plain arrays
+  // (length >= 65536) and deep trees stay safe without disabling #8738 splicing.
+  const stack = [[rootValue, initialSorted]];
+  while (stack.length > 0) {
+    const [value, sorted] = stack.pop();
+    if (value === null || typeof value !== 'object') continue;
+    if (value instanceof Date) continue;
+    if (seen.has(value)) return false;
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+      if (sorted) return false;
+      const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : payloadViewSlice(value);
+      if (bytes === null || !Number.isSafeInteger(bytes.byteLength) || bytes.byteLength < 0) return false;
+      if (bytes.byteLength >= STREAMED_VIEW_MIN_BYTES) refs.push(bytes);
+      continue;
     }
-    return true;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return false;
-  for (const key of canonicalJsonKeys(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !('value' in descriptor)) return false;
-    if (!scanForStreamedViews(value[key], refs, seen, sorted)) return false;
+    seen.add(value);
+    if (value instanceof Map) {
+      const entries = [...value.entries()];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const [key, entry] = entries[i];
+        if (entry !== null && typeof entry === 'object') stack.push([entry, true]);
+        if (key !== null && typeof key === 'object') stack.push([key, true]);
+      }
+      continue;
+    }
+    if (value instanceof Set) {
+      const entries = [...value.values()];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i];
+        if (entry !== null && typeof entry === 'object') stack.push([entry, true]);
+      }
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (let index = value.length - 1; index >= 0; index -= 1) {
+        if (Object.hasOwn(value, index)) {
+          const entry = value[index];
+          if (entry !== null && typeof entry === 'object') stack.push([entry, sorted]);
+        }
+      }
+      continue;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return false;
+    const keys = canonicalJsonKeys(value);
+    const values = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, keys[i]);
+      if (!descriptor || !('value' in descriptor)) return false;
+      values[i] = descriptor.value;
+    }
+    for (let i = keys.length - 1; i >= 0; i -= 1) {
+      const entry = values[i];
+      if (entry !== null && typeof entry === 'object') stack.push([entry, sorted]);
+    }
   }
   return true;
 }

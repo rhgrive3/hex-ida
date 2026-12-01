@@ -184,7 +184,7 @@ void copy_cstr_bounded(char* dst, size_t dst_cap, const uint8_t* base, uint32_t 
     return;
   }
   size_t i = 0u;
-  while (i + 1u < dst_cap && (off + i) < total_len && base[off + i] != 0u) {
+  while (i + 1u < dst_cap && i < (total_len - off) && base[off + i] != 0u) {
     dst[i] = static_cast<char>(base[off + i]);
     ++i;
   }
@@ -403,6 +403,9 @@ HexStatus parse_macho_single(
           if (!add_u64_checked(static_cast<uint64_t>(sfoff), ssize, &sfend) || sfend > len) {
             return HEX_ERR_INVALID_ARG;
           }
+        }
+        if (!range_fits_u64_closed(saddr, ssize)) {
+          return HEX_ERR_INVALID_ARG;
         }
 
         sec.va = saddr;

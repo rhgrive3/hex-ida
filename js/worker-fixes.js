@@ -387,7 +387,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
     // Starts reinforce compact-unwind metadata; extents let the hardened pass
     // reject heuristic "function starts" that are actually exception cleanup
     // / landing-pad code inside an existing FDE.
-    const ehFrameRegion = (slice.regions || []).find((r) => r.section === '__eh_frame' && r.size > 0n);
+    const ehFrameRegion = (slice.regions || []).find((r) => (r.section === '__eh_frame' || r.section === '.eh_frame') && r.size > 0n);
     if (ehFrameRegion && ehFrameRegion.size < 16n * 1024n * 1024n) {
       try {
         const buf = await readMeta(ehFrameRegion.fileOffset, Number(ehFrameRegion.size));

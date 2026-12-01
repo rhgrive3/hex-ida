@@ -62,3 +62,15 @@ __pycache__/
 
 # Local WASM build scratch directory
 /.wasm-build-tmp/
+
+# Temporary, log, and editor artifacts
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*.orig
+*.rej
+.DS_Store
+/claude-handoff.txt
+/claude-session.jsonl

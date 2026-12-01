@@ -77,16 +77,17 @@ static inline bool decode_b_cond(uint32_t w, int32_t* out_imm19, uint8_t* out_co
   return true;
 }
 
-static inline const char* fp_cond_str(uint8_t cond) {
+static inline const char* fp_cond_str(uint8_t cond, bool* out_negated) {
+  *out_negated = false;
   switch (cond) {
-    case 0x0U: return "==";  // eq
-    case 0x1U: return "!=";  // ne
-    case 0x4U: return "<";   // mi
-    case 0x5U: return ">=";  // pl
-    case 0xaU: return ">=";  // ge
-    case 0xbU: return "<";   // lt
-    case 0xcU: return ">";   // gt
-    case 0xdU: return "<=";  // le
+    case 0x0U: return "==";                    // eq (ordered)
+    case 0x1U: return "!=";                    // ne (or unordered)
+    case 0x4U: return "<";                     // mi (ordered <)
+    case 0x5U: *out_negated = true; return "<";  // pl (!(a < b), true on NaN)
+    case 0xaU: return ">=";                    // ge (ordered >=)
+    case 0xbU: *out_negated = true; return ">="; // lt (!(a >= b), true on NaN)
+    case 0xcU: return ">";                     // gt (ordered >)
+    case 0xdU: *out_negated = true; return ">";  // le (!(a > b), true on NaN)
     default: return nullptr;
   }
 }
@@ -393,7 +394,8 @@ HexStatus try_emit_arm64_fp_atomic(
         imm19 == 3 &&
         decode_fp_binop(words[2], &f_false) &&
         decode_fp_binop(words[4], &f_true)) {
-      const char* cond_op = fp_cond_str(cond);
+      bool cond_negated = false;
+      const char* cond_op = fp_cond_str(cond, &cond_negated);
       if (cond_op &&
           f_false.ftype == cmp.ftype &&
           f_true.ftype == cmp.ftype &&
@@ -431,7 +433,7 @@ HexStatus try_emit_arm64_fp_atomic(
         w.put_char('{');
 
         w.begin_line(0U, base_addr + 4ULL);
-        w.put("    if (");
+        w.put(cond_negated ? "    if (!(" : "    if (");
         w.put_arg_name(cmp.rn);
         w.put_char(' ');
         w.put(cond_op);
@@ -441,7 +443,7 @@ HexStatus try_emit_arm64_fp_atomic(
         } else {
           w.put_arg_name(cmp.rm);
         }
-        w.put(") {");
+        w.put(cond_negated ? ")) {" : ") {");
 
         w.begin_line(2U, base_addr + 16ULL);
         w.put("        return ");
@@ -656,8 +658,12 @@ HexStatus try_emit_arm64_fp_atomic(
       w.begin_line(0U, base_addr);
       w.put("uint64 ");
       w.put_n(fname, flen);
-      w.put("(void * ");
-      w.put_arg_name(rn);
+      w.put_char('(');
+      for (uint8_t i = 0U; i <= rn; ++i) {
+        if (i > 0U) w.put(", ");
+        w.put(i == rn ? "void * " : "uint64 ");
+        w.put_arg_name(i);
+      }
       w.put_char(')');
 
       w.begin_line(0U, base_addr);
@@ -725,8 +731,12 @@ HexStatus try_emit_arm64_fp_atomic(
       w.begin_line(0U, base_addr);
       w.put("uint64 ");
       w.put_n(fname, flen);
-      w.put("(void * ");
-      w.put_arg_name(rn);
+      w.put_char('(');
+      for (uint8_t i = 0U; i <= rn; ++i) {
+        if (i > 0U) w.put(", ");
+        w.put(i == rn ? "void * " : "uint64 ");
+        w.put_arg_name(i);
+      }
       w.put_char(')');
 
       w.begin_line(0U, base_addr);
@@ -745,9 +755,9 @@ HexStatus try_emit_arm64_fp_atomic(
       w.put(");");
 
       w.begin_line(0U, base_addr + 4ULL);
-      w.put("    return *(uint128 *)(");
-      w.put_arg_name(rn);
-      w.put(");");
+      w.put("    return ");
+      w.put_gp_reg_name(rt);
+      w.put_char(';');
 
       w.begin_line(0U, base_addr + 4ULL);
       w.put_char('}');

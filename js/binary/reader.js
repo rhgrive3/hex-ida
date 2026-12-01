@@ -117,6 +117,7 @@ export class ByteView {
     const n = byteLength(size);
     if (n == null) throw new BinaryReadError(`read is too large to materialize (${String(size)} bytes)`, this.base + BigInt(o));
     if (this.view) return { view: this.view, offset: o };
+    if (typeof this.bytes?.viewAt === 'function') return this.bytes.viewAt(o, n);
     const end = exposedOffset(BigInt(o) + BigInt(n));
     const bytes = this.bytes.subarray(o, end);
     return { view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), offset: 0 };
@@ -325,13 +326,31 @@ export class ByteView {
     const blockSize = Number.isSafeInteger(this.bytes.readAheadSize) && this.bytes.readAheadSize > 0
       ? this.bytes.readAheadSize
       : 64 * 1024;
+    const scanStep = Math.min(blockSize, 4096);
+    const scanStepBig = BigInt(scanStep);
+    if (typeof this.bytes.cachedSpan === 'function') {
+      let p = start;
+      while (p < endBig) {
+        const span = this.bytes.cachedSpan(exposedOffset(p), exposedOffset(endBig));
+        if (span?.byteLength) {
+          const nul = span.indexOf(0);
+          if (nul >= 0) return exposedOffset(p + BigInt(nul));
+          p += BigInt(span.byteLength);
+          continue;
+        }
+        const remaining = endBig - p;
+        const winEnd = p + (scanStepBig < remaining ? scanStepBig : remaining);
+        const nul = this.bytes.subarray(exposedOffset(p), exposedOffset(winEnd)).indexOf(0);
+        if (nul >= 0) return exposedOffset(p + BigInt(nul));
+        p = winEnd;
+      }
+      return -1;
+    }
     // Forward scan in windows no wider than the source read-ahead size. Each
     // window allocates at most `scanStep` bytes (so a short terminated name
     // costs O(name) rather than O(strtable tail)); `subarray` still surfaces a
     // genuine cache miss as `BINARY_SOURCE_RANGE_MISSING` so the source-backed
     // fetch loop is unchanged.
-    const scanStep = Math.min(blockSize, 4096);
-    const scanStepBig = BigInt(scanStep);
     for (let p = start; p < endBig; p += scanStepBig) {
       const remaining = endBig - p;
       const winEnd = p + (scanStepBig < remaining ? scanStepBig : remaining);

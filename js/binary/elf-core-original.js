@@ -1,6 +1,6 @@
 import { ByteView } from './reader.js';
 import { BinaryImage, functionSeed, sectionHasMappedAddress } from './model.js';
-import { parseEhFrameHeader } from './elf-unwind.js';
+import { parseEhFrameHeader, parseEhFrameSection } from './elf-unwind.js';
 import { parseProgramDynamic } from './elf-dynamic.js';
 import { createELFMetadataBudget, markELFMetadataPartial } from './elf-budget.js';
 import { elfExactFunctionStartRejection, elfFunctionExtentRejection, elfInstructionStartAlignmentRejection, elfInstructionTargetRejection, elfLoaderEntrySectionAnalysisWindow, elfSectionFileSpanConsistentWithLoads, executableELFRange } from './elf-mapping.js';
@@ -194,10 +194,27 @@ export function parseELF(input, options = {}) {
     }
   }
 
+  const cacheBudgetExhausted = options.cacheBudgetExhausted === true;
+  const runOptionalCacheBounded = (reason, message, fn) => {
+    try {
+      return fn();
+    } catch (error) {
+      if (cacheBudgetExhausted && error?.code === 'BINARY_SOURCE_RANGE_MISSING') {
+        metadataBudget.partial(reason, message);
+        return false;
+      }
+      throw error;
+    }
+  };
+
   const symbolTables = rawSections.filter((s) => s.type === SHT_SYMTAB || s.type === SHT_DYNSYM);
   let dynsymAuthoritative = false;
   for (const s of symbolTables) {
-    const complete = parseSymbols(r, s, rawSections, image, bits, h.type, metadataBudget, options);
+    const complete = runOptionalCacheBounded(
+      `symbols:${s.index}:source-cache-budget`,
+      `ELF symbol table ${s.index} truncated by source cache limit`,
+      () => parseSymbols(r, s, rawSections, image, bits, h.type, metadataBudget, options),
+    );
     if (s.type === SHT_DYNSYM && complete) dynsymAuthoritative = true;
   }
   if (isRiscv) {
@@ -241,16 +258,31 @@ export function parseELF(input, options = {}) {
   const relocationIndexes = hasRelocations ? prepareRelocationIndexes(image, metadataBudget) : null;
   for (const s of rawSections) {
     if (metadataBudget.stopped) break;
-    if (s.type === SHT_REL || s.type === SHT_RELA) parseRelocations(r, s, rawSections, image, bits, h.type, metadataBudget, relocationIndexes);
-    else if (s.type === SHT_DYNAMIC) parseDynamic(r, s, rawSections, image, bits, metadataBudget);
+    if (s.type === SHT_REL || s.type === SHT_RELA) {
+      runOptionalCacheBounded(
+        `relocations:${s.index}:source-cache-budget`,
+        `ELF relocation section ${s.index} truncated by source cache limit`,
+        () => parseRelocations(r, s, rawSections, image, bits, h.type, metadataBudget, relocationIndexes),
+      );
+    } else if (s.type === SHT_DYNAMIC) {
+      runOptionalCacheBounded(
+        `dynamic-section:${s.index}:source-cache-budget`,
+        `ELF SHT_DYNAMIC ${s.index} truncated by source cache limit`,
+        () => parseDynamic(r, s, rawSections, image, bits, metadataBudget),
+      );
+    }
   }
   const hasDynamic = rawSections.some((s) => s.type === SHT_DYNAMIC);
-  parseProgramDynamic(r, programHeaders, image, bits, {
-    signal: options.signal,
-    symbols: !dynsymAuthoritative,
-    relocations: !hasRelocations,
-    sectionDynamicPresent: hasDynamic,
-  });
+  runOptionalCacheBounded(
+    'program-dynamic:source-cache-budget',
+    'ELF PT_DYNAMIC metadata truncated by source cache limit',
+    () => parseProgramDynamic(r, programHeaders, image, bits, {
+      signal: options.signal,
+      symbols: !dynsymAuthoritative,
+      relocations: !hasRelocations,
+      sectionDynamicPresent: hasDynamic,
+    }),
+  );
   if (!dynsymAuthoritative) reconcileDynamicSymbolFallbackEvidence(image);
   publishELFRelocationTargets(image);
   if (!metadataBudget.stopped) validateSectionRiscvVariantCcTag(image, rawSections);
@@ -259,7 +291,24 @@ export function parseELF(input, options = {}) {
     const ph = programHeaders.find((item) => item.type === PT_GNU_EH_FRAME && item.filesz > 0n);
     if (ph) ehFrameHdr = { name: 'PT_GNU_EH_FRAME', addr: ph.vaddr, offset: ph.offset, size: ph.filesz };
   }
-  if (ehFrameHdr && !metadataBudget.stopped) parseEhFrameHeader(r, ehFrameHdr, image, bits, metadataBudget);
+  if (ehFrameHdr && !metadataBudget.stopped) {
+    runOptionalCacheBounded(
+      'eh-frame-header:source-cache-budget',
+      'ELF .eh_frame_hdr metadata truncated by source cache limit',
+      () => parseEhFrameHeader(r, ehFrameHdr, image, bits, metadataBudget),
+    );
+  }
+  const validatedEhHdrEntries = image.metadata.ehFrameHeader?.validatedEntries ?? 0;
+  if ((!ehFrameHdr || validatedEhHdrEntries === 0) && !metadataBudget.stopped) {
+    const ehFrameSec = rawSections.find((s) => s.name === '.eh_frame' && s.size > 0n) || null;
+    if (ehFrameSec) {
+      runOptionalCacheBounded(
+        'eh-frame-section:source-cache-budget',
+        'ELF .eh_frame metadata truncated by source cache limit',
+        () => parseEhFrameSection(r, ehFrameSec, image, bits, metadataBudget),
+      );
+    }
+  }
   image.metadata.elfMetadata = metadataBudget.snapshot();
 
   return image.finalize();
@@ -691,12 +740,21 @@ function parseSectionHeaders(r, h, bits, image, budget) {
 function terminatedStringInTable(r, strStart, strSize, offset, maxSpan, stats = null) {
   const max = Math.min(strSize - offset, maxSpan);
   if (max <= 0) { if (stats) stats.scanned = 0; return null; }
-  const slice = r.slice(strStart + offset, max);
+  const start = strStart + offset;
+  if (typeof r.findZero === 'function' && typeof r.decodeString === 'function') {
+    const nulOffset = r.findZero(start, start + max);
+    if (nulOffset < 0) { if (stats) stats.scanned = max; return null; }
+    const nul = Number(nulOffset) - start;
+    const span = Math.min(nul + 1, max);
+    if (stats) stats.scanned = span;
+    return r.decodeString(start, nulOffset);
+  }
+  const slice = r.slice(start, max);
   const nul = slice.indexOf(0);
   if (nul < 0) { if (stats) stats.scanned = max; return null; }
   const span = Math.min(nul + 1, max);
   if (stats) stats.scanned = span;
-  return r.cstring(strStart + offset, span);
+  return r.cstring(start, span);
 }
 
 function nameSections(r, sections, h, image, budget) {

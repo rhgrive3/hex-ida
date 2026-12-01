@@ -20,12 +20,60 @@ function throwIfSourceAborted(signal) {
   throw cancelled;
 }
 
+const EMPTY_DATA_VIEW = new DataView(new ArrayBuffer(0));
+
 export class SparseByteBuffer {
-  constructor(size) {
+  constructor(size, options = {}) {
     this.size = nonNegativeBigInt(size, 'binary source size');
     this.length = this.size > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(this.size);
     this.__binaryByteBacking = true;
     this.chunks = [];
+    this._accessSeq = 0;
+    this._lastChunk = null;
+    this.maxCachedBytes = options?.maxCachedBytes ?? null;
+  }
+
+  get currentAccessSeq() {
+    return this._accessSeq;
+  }
+
+  cachedByteCount() {
+    let total = 0;
+    for (const chunk of this.chunks) total += chunk.bytes.byteLength;
+    return total;
+  }
+
+  evictLRU(bytesNeeded, options = {}) {
+    const target = Number(bytesNeeded);
+    if (!Number.isFinite(target) || target <= 0 || this.chunks.length === 0) return 0;
+    const protectedStart = options.protectedStart != null ? nonNegativeBigInt(options.protectedStart, 'protected start') : null;
+    const protectedEnd = options.protectedEnd != null ? nonNegativeBigInt(options.protectedEnd, 'protected end') : null;
+    const maxLastAccess = options.maxLastAccess ?? Infinity;
+
+    const candidates = [];
+    for (let i = 0; i < this.chunks.length; i++) {
+      const chunk = this.chunks[i];
+      if ((chunk.lastAccess ?? 0) > maxLastAccess) continue;
+      if (protectedStart != null && protectedEnd != null && chunk.start < protectedEnd && chunk.end > protectedStart) {
+        continue;
+      }
+      candidates.push({ index: i, lastAccess: chunk.lastAccess ?? 0, size: chunk.bytes.byteLength });
+    }
+    if (!candidates.length) return 0;
+    candidates.sort((a, b) => a.lastAccess - b.lastAccess || a.index - b.index);
+
+    const toRemove = new Set();
+    let evicted = 0;
+    for (const cand of candidates) {
+      if (evicted >= target) break;
+      toRemove.add(cand.index);
+      evicted += cand.size;
+    }
+    if (toRemove.size > 0) {
+      this.chunks = this.chunks.filter((_, i) => !toRemove.has(i));
+      this._lastChunk = null;
+    }
+    return evicted;
   }
 
   #firstChunkWithEndAfter(position) {
@@ -78,8 +126,17 @@ export class SparseByteBuffer {
     const merged = new Uint8Array(mergedLength);
     for (const chunk of merge) merged.set(chunk.bytes, safeNumber(chunk.start - mergeStart, 'cached chunk offset'));
     merged.set(bytes, safeNumber(start - mergeStart, 'cached input offset'));
-    keep.push({ start: mergeStart, end: mergeEnd, bytes: merged }, ...this.chunks.slice(cursor));
+    const access = ++this._accessSeq;
+    const mergedView = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
+    keep.push({ start: mergeStart, end: mergeEnd, bytes: merged, view: mergedView, lastAccess: access }, ...this.chunks.slice(cursor));
     this.chunks = keep;
+    this._lastChunk = null;
+    if (Number.isSafeInteger(this.maxCachedBytes) && this.maxCachedBytes > 0) {
+      const total = this.cachedByteCount();
+      if (total > this.maxCachedBytes) {
+        this.evictLRU(total - this.maxCachedBytes, { protectedStart: mergeStart, protectedEnd: mergeEnd });
+      }
+    }
     return added;
   }
 
@@ -88,12 +145,38 @@ export class SparseByteBuffer {
     const finish = nonNegativeBigInt(end, 'cached span end');
     if (finish < begin || finish > this.size) throw new BinaryReadError('read outside file', begin);
     if (finish === begin) return new Uint8Array();
-    const chunk = this.chunks[this.#firstChunkWithEndAfter(begin)];
-    if (!chunk || chunk.start > begin) return null;
+    let chunk = this._lastChunk;
+    if (!chunk || begin < chunk.start || begin >= chunk.end) {
+      const candidate = this.chunks[this.#firstChunkWithEndAfter(begin)];
+      chunk = (candidate && candidate.start <= begin) ? candidate : null;
+    }
+    if (!chunk) return null;
+    chunk.lastAccess = ++this._accessSeq;
+    this._lastChunk = chunk;
     const takeEnd = finish < chunk.end ? finish : chunk.end;
     const from = safeNumber(begin - chunk.start, 'cached span offset');
     const to = safeNumber(takeEnd - chunk.start, 'cached span end');
     return chunk.bytes.subarray(from, to);
+  }
+
+  viewAt(start, size) {
+    const begin = nonNegativeBigInt(start, 'cached view start');
+    const count = nonNegativeBigInt(size, 'cached view length');
+    const finish = begin + count;
+    if (finish > this.size) throw new BinaryReadError('read outside file', begin);
+    if (count === 0n) return { view: EMPTY_DATA_VIEW, offset: 0 };
+    let chunk = this._lastChunk;
+    if (!chunk || begin < chunk.start || finish > chunk.end) {
+      const candidate = this.chunks[this.#firstChunkWithEndAfter(begin)];
+      chunk = (candidate && candidate.start <= begin && finish <= candidate.end) ? candidate : null;
+    }
+    if (chunk) {
+      chunk.lastAccess = ++this._accessSeq;
+      this._lastChunk = chunk;
+      return { view: chunk.view, offset: safeNumber(begin - chunk.start, 'cached view offset') };
+    }
+    const bytes = this.subarray(begin, finish);
+    return { view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), offset: 0 };
   }
 
   subarray(start, end = this.size) {
@@ -102,6 +185,18 @@ export class SparseByteBuffer {
     if (finish < begin || finish > this.size) throw new BinaryReadError('read outside file', begin);
     const size = safeNumber(finish - begin, 'cached read length');
     if (!size) return new Uint8Array();
+    let fastChunk = this._lastChunk;
+    if (!fastChunk || begin < fastChunk.start || finish > fastChunk.end) {
+      const candidate = this.chunks[this.#firstChunkWithEndAfter(begin)];
+      fastChunk = (candidate && candidate.start <= begin && finish <= candidate.end) ? candidate : null;
+    }
+    if (fastChunk) {
+      fastChunk.lastAccess = ++this._accessSeq;
+      this._lastChunk = fastChunk;
+      const from = safeNumber(begin - fastChunk.start, 'cached chunk read offset');
+      const to = safeNumber(finish - fastChunk.start, 'cached chunk read end');
+      return fastChunk.bytes.subarray(from, to);
+    }
     let cursor = begin;
     for (let i = this.#firstChunkWithEndAfter(begin); i < this.chunks.length; i++) {
       const chunk = this.chunks[i];
@@ -112,8 +207,10 @@ export class SparseByteBuffer {
     if (cursor !== finish) throw new SourceRangeMissingError(cursor, finish - cursor);
     const out = new Uint8Array(size);
     cursor = begin;
+    const readSeq = ++this._accessSeq;
     for (let i = this.#firstChunkWithEndAfter(begin); i < this.chunks.length; i++) {
       const chunk = this.chunks[i];
+      chunk.lastAccess = readSeq;
       const takeEnd = finish < chunk.end ? finish : chunk.end;
       const from = safeNumber(cursor - chunk.start, 'cached chunk read offset');
       const to = safeNumber(takeEnd - chunk.start, 'cached chunk read end');
@@ -166,8 +263,12 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
   let reads = 0;
   let parserPasses = 0;
   let cachedBytes = 0;
+  let evictedBytes = 0;
+  let evictionCount = 0;
+  const MAX_EVICTION_EVENTS = 8;
   let totalRequestedBytes = 0;
   let largestRead = 0;
+  let cacheBudgetExhausted = false;
   const initial = options.initial || [];
   for (const item of initial) {
     throwIfSourceAborted(options.signal);
@@ -179,28 +280,50 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
 
   for (;;) {
     throwIfSourceAborted(options.signal);
+    const passStartSeq = sparse.currentAccessSeq;
     try {
       // Parsers remain synchronous. On a cache miss we fetch a bounded range
       // and restart deterministically. Callers may opt into a larger
       // maxPageSize so large metadata avoids O(n^2) restart storms without
       // removing the overall metadata memory budget.
       parserPasses++;
-      const image = parser(sparse, parserOptions);
+      const passOptions = cacheBudgetExhausted
+        ? { ...parserOptions, cacheBudgetExhausted: true }
+        : parserOptions;
+      const image = parser(sparse, passOptions);
       throwIfSourceAborted(options.signal);
       image.attachSource(source, { discardBytes: true });
       image.metadata.sourceBacked = true;
-      image.metadata.sourceReads = { requests: reads, parserPasses, cachedBytes, pageSize, maxPageSize, totalRequestedBytes, largestRead };
+      image.metadata.sourceReads = {
+        requests: reads,
+        parserPasses,
+        cachedBytes,
+        evictedBytes,
+        cacheBudgetExhausted,
+        pageSize,
+        maxPageSize,
+        totalRequestedBytes,
+        largestRead,
+      };
       return image;
     } catch (error) {
       if (error?.code !== 'BINARY_SOURCE_RANGE_MISSING') throw error;
       throwIfSourceAborted(options.signal);
+      if (cacheBudgetExhausted) {
+        throw new ByteSourceLimitError(`binary metadata exceeds the ${maxCachedBytes}-byte cache limit`);
+      }
       // The missing error spans to the end of the parser's requested range,
       // but that range's tail may already be cached. Only genuinely missing
       // spans may consume reads/budget; if none remain the cache already
       // satisfies the parser and it must simply re-run (#5554).
       const missingEnd = error.offset + error.length > source.size ? source.size : error.offset + error.length;
+      if (missingEnd - error.offset > BigInt(maxCachedBytes)) {
+        cacheBudgetExhausted = true;
+        continue;
+      }
       const spans = sparse.missingSpans(error.offset, missingEnd);
       if (!spans.length) continue;
+      let exhaustedInFetch = false;
       for (const span of spans) {
         let cursor = span.start;
         while (cursor < span.end) {
@@ -208,33 +331,60 @@ export async function parseSourceRanges(source, parser, parserOptions = {}, opti
           if (!nextMissing) break;
           cursor = nextMissing.start;
           throwIfSourceAborted(options.signal);
-          if (++reads > maxReads) throw new ByteSourceLimitError(`binary metadata required more than ${maxReads} range reads`);
-          const remaining = source.size - cursor;
-          const budgetRemaining = maxCachedBytes - cachedBytes;
-          if (budgetRemaining <= 0) throw new ByteSourceLimitError(`binary metadata exceeds the ${maxCachedBytes}-byte cache limit`);
-          const growthShift = Math.min(5, Math.floor((reads - 1) / 4));
-          const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
           const missing = span.end > cursor ? span.end - cursor : 0n;
           const wantedByParser = missing > BigInt(maxPageSize) ? maxPageSize : safeNumber(missing, 'missing source range length');
+          const growthShift = Math.min(5, Math.floor(reads / 4));
+          const adaptive = Math.min(maxPageSize, pageSize * (2 ** growthShift));
           const requested = Math.max(pageSize, adaptive, wantedByParser);
           const sourceMaxRead = Number.isFinite(source.maxReadLength) && source.maxReadLength > 0 ? source.maxReadLength : maxPageSize;
-          const requestLimit = Math.min(requested, maxPageSize, sourceMaxRead, budgetRemaining);
+          const desiredRead = Math.min(requested, maxPageSize, sourceMaxRead);
+          let budgetRemaining = maxCachedBytes - cachedBytes;
+          if (budgetRemaining < Math.min(desiredRead, Math.max(1, wantedByParser)) && evictionCount < MAX_EVICTION_EVENTS) {
+            const needToFree = Math.min(desiredRead, maxCachedBytes) - budgetRemaining;
+            const freed = sparse.evictLRU(needToFree, {
+              protectedStart: error.offset,
+              protectedEnd: missingEnd,
+              maxLastAccess: passStartSeq,
+            });
+            if (freed > 0) {
+              evictionCount++;
+              evictedBytes += freed;
+              cachedBytes = sparse.cachedByteCount();
+              budgetRemaining = maxCachedBytes - cachedBytes;
+            }
+          }
+          if (budgetRemaining <= 0) {
+            cacheBudgetExhausted = true;
+            exhaustedInFetch = true;
+            break;
+          }
+          if (++reads > maxReads) throw new ByteSourceLimitError(`binary metadata required more than ${maxReads} range reads`);
+          const requestLimit = Math.min(desiredRead, budgetRemaining);
           // A one-byte parser miss still gets a bounded read-ahead window.
           // The cache tracks the requested gap separately, so extending the
           // source read cannot change parser semantics and avoids one-read-per-byte storms.
           const availableRemaining = source.size - cursor;
           const length = Number(availableRemaining < BigInt(requestLimit) ? availableRemaining : BigInt(requestLimit));
-          if (length <= 0) throw new ByteSourceLimitError(`binary metadata exceeds the ${maxCachedBytes}-byte cache limit`);
+          if (length <= 0) {
+            cacheBudgetExhausted = true;
+            exhaustedInFetch = true;
+            break;
+          }
           const bytes = await source.readExactly(cursor, length, { signal: options.signal });
           throwIfSourceAborted(options.signal);
           const added = sparse.additionalBytes(cursor, bytes.byteLength);
-          if (added > budgetRemaining) throw new ByteSourceLimitError(`binary metadata exceeds the ${maxCachedBytes}-byte cache limit`);
+          if (added > budgetRemaining) {
+            cacheBudgetExhausted = true;
+            exhaustedInFetch = true;
+            break;
+          }
           sparse.add(cursor, bytes);
-          cachedBytes += added;
+          cachedBytes = sparse.cachedByteCount();
           totalRequestedBytes += bytes.byteLength;
           largestRead = Math.max(largestRead, bytes.byteLength);
           cursor += BigInt(bytes.byteLength);
         }
+        if (exhaustedInFetch) break;
       }
     }
   }
