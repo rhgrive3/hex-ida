@@ -1075,13 +1075,107 @@ bool text_contains_ident(const char* src, uint32_t start, uint32_t end, const ch
   return false;
 }
 
+
+bool is_pure_rhs(const char* line, uint32_t s, uint32_t e);
+
+struct DeadVarTable {
+  static constexpr uint32_t kMaxEntries = 32u;
+  static constexpr uint32_t kMaxNameLen = 32u;
+  struct Entry {
+    char name[kMaxNameLen];
+    uint8_t len;
+  };
+  Entry entries[kMaxEntries];
+  uint32_t count;
+
+  DeadVarTable() : count(0u) {}
+  inline void clear() { count = 0u; }
+
+  void add(const char* name, uint32_t len) {
+    if (len == 0u || len >= kMaxNameLen || count >= kMaxEntries) return;
+    Entry& e = entries[count++];
+    for (uint32_t j = 0; j < len; ++j) e.name[j] = name[j];
+    e.name[len] = '\0';
+    e.len = static_cast<uint8_t>(len);
+  }
+
+  bool contains(const char* name, uint32_t len) const {
+    if (len == 0u || len >= kMaxNameLen) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (entries[i].len == len && slice_equals_slices(entries[i].name, len, name, len)) return true;
+    }
+    return false;
+  }
+};
+
+uint32_t count_ident_occurrences(const char* src, uint32_t start, uint32_t end, const char* name, uint32_t nlen) {
+  uint32_t hits = 0u;
+  bool in_str = false, in_chr = false, in_blk = false, in_lcmt = false;
+  for (uint32_t i = start; i < end; ++i) {
+    const char c = src[i];
+    if (in_lcmt) { if (c == '\n') in_lcmt = false; continue; }
+    if (in_blk) { if (c == '*' && i + 1u < end && src[i + 1] == '/') { in_blk = false; ++i; } continue; }
+    if (in_str) { if (c == '\\' && i + 1u < end) ++i; else if (c == '"') in_str = false; continue; }
+    if (in_chr) { if (c == '\\' && i + 1u < end) ++i; else if (c == '\'') in_chr = false; continue; }
+    if (c == '"') { in_str = true; continue; }
+    if (c == '\'') { in_chr = true; continue; }
+    if (c == '/' && i + 1u < end) {
+      if (src[i + 1] == '/') { in_lcmt = true; ++i; continue; }
+      if (src[i + 1] == '*') { in_blk = true; ++i; continue; }
+    }
+    if (is_ident_start(c) && (i == start || !is_ident_char(src[i - 1]))) {
+      uint32_t j = i;
+      while (j < end && is_ident_char(src[j])) ++j;
+      if (j - i == nlen && slice_equals_slices(src + i, nlen, name, nlen)) {
+        ++hits;
+        if (hits >= 2u) return hits;
+      }
+      i = j - 1u;
+    }
+  }
+  return hits;
+}
+
+bool is_dead_single_local_decl(
+    const char* line,
+    uint32_t code_end,
+    const DeadVarTable& dead_vars) {
+  if (dead_vars.count == 0u) return false;
+  uint32_t ts = 0u, tl = 0u;
+  trim_line(line, code_end, &ts, &tl);
+  if (tl < 4u || line[ts + tl - 1u] != ';') return false;
+  const char* s = line + ts;
+  const uint32_t slen = tl - 1u;
+  uint32_t after_t = 0u;
+  VarTypeKind sk = VarTypeKind::kUnknown;
+  if (!parse_leading_decl_type(s, slen, &after_t, &sk) || sk == VarTypeKind::kUnknown) return false;
+  uint32_t i = after_t;
+  while (i < slen && is_space(s[i])) ++i;
+  if (i >= slen || !is_ident_start(s[i])) return false;
+  const uint32_t id_s = i;
+  while (i < slen && is_ident_char(s[i])) ++i;
+  const uint32_t id_l = i - id_s;
+  while (i < slen && is_space(s[i])) ++i;
+  if (i < slen) {
+    if (s[i] != '=') return false;  // skip multi-decls or arrays
+    if (!is_pure_rhs(s, i + 1u, slen)) return false;
+    // Also ensure no comma at top-level
+    for (uint32_t k = i + 1u; k < slen; ++k) {
+      if (s[k] == ',') return false;
+    }
+  }
+  return dead_vars.contains(s + id_s, id_l);
+}
+
 void build_function_reg_rename_table(
     const char* src,
     uint32_t sig_start,
     uint32_t body_start,
     uint32_t body_end,
-    RenameTable& renames) {
+    RenameTable& renames,
+    DeadVarTable& dead_vars) {
   renames.clear();
+  dead_vars.clear();
   const bool keep_abi_regs = body_has_sub_call(src, body_start, body_end);
   uint32_t next_var = 1u;
   uint32_t cur = body_start;
@@ -1158,6 +1252,12 @@ void build_function_reg_rename_table(
           }
         }
         renames.add(s + id_s, id_l, cand, clen);
+      }
+      if (!is_fn_proto && sk != VarTypeKind::kUnknown && id_l > 0u && is_ident_start(s[id_s]) &&
+          !(keep_abi_regs && is_abi_arg_ret_reg(s + id_s, id_l)) &&
+          !text_contains_ident(src, sig_start, body_start, s + id_s, id_l) &&
+          count_ident_occurrences(src, body_start, body_end, s + id_s, id_l) == 1u) {
+        dead_vars.add(s + id_s, id_l);
       }
       uint32_t depth = 0u;
       bool ins = false, inc = false;
@@ -2466,32 +2566,51 @@ void emit_loop_body_with_breaks(
     uint32_t extra_spaces,
     const char* exit_lbl,
     uint32_t exit_lbl_len,
+    const char* cont_lbl,
+    uint32_t cont_lbl_len,
     OutWriter& out) {
   uint32_t k = from;
   while (k < to) {
-    if (exit_lbl != nullptr) {
+    if (exit_lbl != nullptr || cont_lbl != nullptr) {
       const char* c_ptr = nullptr;
       uint32_t c_len = 0u;
       const char* g_lbl = nullptr;
       uint32_t g_len = 0u;
       uint32_t g_ind = 0u;
       const uint32_t span = match_if_goto_at(src, lines, to, k, &c_ptr, &c_len, &g_lbl, &g_len, &g_ind);
-      if (span > 0u && slice_equals_slices(g_lbl, g_len, exit_lbl, exit_lbl_len)) {
-        emit_indent(out, g_ind + extra_spaces);
-        out.write_cstr("if (");
-        out.write(c_ptr, c_len);
-        out.write_cstr(") break;\n");
-        k += span;
-        continue;
+      if (span > 0u) {
+        if (exit_lbl != nullptr && slice_equals_slices(g_lbl, g_len, exit_lbl, exit_lbl_len)) {
+          emit_indent(out, g_ind + extra_spaces);
+          out.write_cstr("if (");
+          out.write(c_ptr, c_len);
+          out.write_cstr(") break;\n");
+          k += span;
+          continue;
+        }
+        if (cont_lbl != nullptr && slice_equals_slices(g_lbl, g_len, cont_lbl, cont_lbl_len)) {
+          emit_indent(out, g_ind + extra_spaces);
+          out.write_cstr("if (");
+          out.write(c_ptr, c_len);
+          out.write_cstr(") continue;\n");
+          k += span;
+          continue;
+        }
       }
       uint32_t ts = 0u, tl = 0u;
       trim_line(src + lines[k].start, lines[k].len, &ts, &tl);
-      if (parse_goto_stmt(src + lines[k].start + ts, tl, &g_lbl, &g_len) &&
-          slice_equals_slices(g_lbl, g_len, exit_lbl, exit_lbl_len)) {
-        emit_indent(out, ts + extra_spaces);
-        out.write_cstr("break;\n");
-        ++k;
-        continue;
+      if (parse_goto_stmt(src + lines[k].start + ts, tl, &g_lbl, &g_len)) {
+        if (exit_lbl != nullptr && slice_equals_slices(g_lbl, g_len, exit_lbl, exit_lbl_len)) {
+          emit_indent(out, ts + extra_spaces);
+          out.write_cstr("break;\n");
+          ++k;
+          continue;
+        }
+        if (cont_lbl != nullptr && slice_equals_slices(g_lbl, g_len, cont_lbl, cont_lbl_len)) {
+          emit_indent(out, ts + extra_spaces);
+          out.write_cstr("continue;\n");
+          ++k;
+          continue;
+        }
       }
     }
     const char* line = src + lines[k].start;
@@ -2503,6 +2622,232 @@ void emit_loop_body_with_breaks(
     out.put('\n');
     ++k;
   }
+}
+
+
+// Parses a single-line `case <int>: <stmt>;` (no fallthrough, no multi-line).
+bool parse_single_line_case(
+    const char* trimmed,
+    uint32_t len,
+    int64_t* out_val,
+    const char** out_stmt,
+    uint32_t* out_stmt_len) {
+  if (!slice_starts_with(trimmed, len, "case") || len < 8u || !is_space(trimmed[4])) return false;
+  uint32_t i = 4u;
+  while (i < len && is_space(trimmed[i])) ++i;
+  bool neg = false;
+  if (i < len && trimmed[i] == '-') { neg = true; ++i; }
+  if (i >= len || !is_digit(trimmed[i])) return false;
+  uint64_t uval = 0u;
+  if (i + 2u < len && trimmed[i] == '0' && (trimmed[i + 1] == 'x' || trimmed[i + 1] == 'X')) {
+    i += 2u;
+    if (i >= len || !is_hex_char(trimmed[i])) return false;
+    while (i < len && is_hex_char(trimmed[i])) {
+      const char c = trimmed[i++];
+      uint64_t d = 0u;
+      if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + (c - 'a'));
+      else d = static_cast<uint64_t>(10 + (c - 'A'));
+      if (uval > 0x0FFFFFFFFFFFFFFFULL) return false;
+      uval = (uval << 4u) | d;
+    }
+  } else {
+    while (i < len && is_digit(trimmed[i])) {
+      if (uval > 0x0FFFFFFFFFFFFFFFULL) return false;
+      uval = uval * 10u + static_cast<uint64_t>(trimmed[i++] - '0');
+    }
+  }
+  while (i < len && is_space(trimmed[i])) ++i;
+  if (i >= len || trimmed[i] != ':') return false;
+  ++i;
+  while (i < len && is_space(trimmed[i])) ++i;
+  if (i >= len || trimmed[len - 1u] != ';') return false;
+  // Must be a single statement (no extra `;` or `{` / `}`).
+  for (uint32_t k = i; k + 1u < len; ++k) {
+    if (trimmed[k] == ';' || trimmed[k] == '{' || trimmed[k] == '}') return false;
+  }
+  *out_val = neg ? -static_cast<int64_t>(uval) : static_cast<int64_t>(uval);
+  *out_stmt = trimmed + i;
+  *out_stmt_len = len - i;
+  return true;
+}
+
+bool parse_single_line_default(
+    const char* trimmed,
+    uint32_t len,
+    const char** out_stmt,
+    uint32_t* out_stmt_len) {
+  if (!slice_starts_with(trimmed, len, "default")) return false;
+  uint32_t i = 7u;
+  while (i < len && is_space(trimmed[i])) ++i;
+  if (i >= len || trimmed[i] != ':') return false;
+  ++i;
+  while (i < len && is_space(trimmed[i])) ++i;
+  if (i >= len || trimmed[len - 1u] != ';') return false;
+  for (uint32_t k = i; k + 1u < len; ++k) {
+    if (trimmed[k] == ';' || trimmed[k] == '{' || trimmed[k] == '}') return false;
+  }
+  *out_stmt = trimmed + i;
+  *out_stmt_len = len - i;
+  return true;
+}
+
+bool parse_dec_or_hex_u64(const char* s, uint32_t len, uint64_t* out_val) {
+  if (len == 0u) return false;
+  // Strip trailing U/L suffixes
+  while (len > 0u && (s[len - 1u] == 'u' || s[len - 1u] == 'U' ||
+                      s[len - 1u] == 'l' || s[len - 1u] == 'L')) {
+    --len;
+  }
+  if (len == 0u) return false;
+  uint64_t v = 0u;
+  if (len >= 3u && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    for (uint32_t i = 2u; i < len; ++i) {
+      const char c = s[i];
+      uint64_t d = 0u;
+      if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + (c - 'a'));
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + (c - 'A'));
+      else return false;
+      if (v > 0x0FFFFFFFFFFFFFFFULL) return false;
+      v = (v << 4u) | d;
+    }
+    *out_val = v;
+    return true;
+  }
+  for (uint32_t i = 0u; i < len; ++i) {
+    if (!is_digit(s[i])) return false;
+    if (v > 0x0FFFFFFFFFFFFFFFULL) return false;
+    v = v * 10u + static_cast<uint64_t>(s[i] - '0');
+  }
+  *out_val = v;
+  return true;
+}
+
+// Checks if `switch (<var>)` has a proven upper bound [0, *out_max] from a
+// preceding bitmask assignment `<var> = ... & (2^k - 1);` or unsigned guard
+// `if (<var> > N) return/goto ...;`.
+bool infer_switch_var_upper_bound(
+    const char* src,
+    const LineSlice* lines,
+    uint32_t sw_idx,
+    const char* sw_var,
+    uint32_t sw_var_len,
+    uint64_t* out_max) {
+  if (sw_var_len == 0u) return false;
+  const uint32_t min_k = (sw_idx > 10u) ? (sw_idx - 10u) : 0u;
+  for (uint32_t k = sw_idx; k > min_k; --k) {
+    const char* line = src + lines[k - 1u].start;
+    const uint32_t len = lines[k - 1u].len;
+    uint32_t ts = 0u, tl = 0u;
+    trim_line(line, len, &ts, &tl);
+    if (tl == 0u) continue;
+    const char* tr = line + ts;
+    if (tr[0] == '{' || tr[0] == '}') break;
+    const char* lbl = nullptr;
+    uint32_t ll = 0u;
+    if (is_standalone_label_line(tr, tl, &lbl, &ll)) break;
+
+    // 1. `<sw_var> = ... & <MASK>;` (with optional outer cast/parens)
+    uint32_t ls = 0u, l_len = 0u, rs = 0u, re = 0u;
+    if (parse_simple_assign(line, len, &ls, &l_len, &rs, &re) &&
+        slice_equals_slices(line + ls, l_len, sw_var, sw_var_len)) {
+      // Find top-level `& <MASK>` at the tail of RHS (unwrapping outer cast/parens)
+      uint32_t s = rs;
+      uint32_t e = re;
+      while (e > s && is_space(line[e - 1u])) --e;
+      // Strip leading `(type)` cast if present
+      if (s < e && line[s] == '(') {
+        VarTypeKind ck = VarTypeKind::kUnknown;
+        const uint32_t ac = match_scalar_cast(line, e, s, &ck);
+        if (ac > 0u) {
+          s = ac;
+          while (s < e && is_space(line[s])) ++s;
+        }
+      }
+      while (e > s + 1u && line[s] == '(' && find_matching_paren(line, e, s) == e - 1u) {
+        ++s; --e;
+        while (s < e && is_space(line[s])) ++s;
+        while (e > s && is_space(line[e - 1u])) --e;
+      }
+      // Look for `& <MASK>` at depth 0
+      uint32_t depth = 0u;
+      for (uint32_t p = e; p > s; --p) {
+        const char ch = line[p - 1u];
+        if (ch == ')') { ++depth; continue; }
+        if (ch == '(' && depth > 0u) { --depth; continue; }
+        if (depth == 0u && ch == '&' && (p < 2u || line[p - 2u] != '&')) {
+          uint32_t ms = p;
+          while (ms < e && is_space(line[ms])) ++ms;
+          uint64_t mask = 0u;
+          if (parse_dec_or_hex_u64(line + ms, e - ms, &mask) &&
+              mask > 0u && mask <= 255u && ((mask & (mask + 1u)) == 0u)) {
+            *out_max = mask;
+            return true;
+          }
+          break;
+        }
+      }
+      // Variable was reassigned without a bitmask -> stop searching further back.
+      break;
+    }
+
+    // 2. `if ( <sw_var> > N ) return ...;` (when unsigned/non-negative)
+    if (slice_starts_with(tr, tl, "if") && tl > 6u) {
+      uint32_t p = 2u;
+      while (p < tl && is_space(tr[p])) ++p;
+      if (p < tl && tr[p] == '(') {
+        const uint32_t cl = find_matching_paren(tr, tl, p);
+        if (cl < tl) {
+          uint32_t cs = p + 1u, ce = cl;
+          while (cs < ce && is_space(tr[cs])) ++cs;
+          while (ce > cs && is_space(tr[ce - 1u])) --ce;
+          if (slice_starts_with(tr + cs, ce - cs, "(")) {
+            VarTypeKind ck = VarTypeKind::kUnknown;
+            const uint32_t ac = match_scalar_cast(tr, ce, cs, &ck);
+            if (ac > 0u && (ck == VarTypeKind::kU32 || ck == VarTypeKind::kU64)) {
+              cs = ac;
+              while (cs < ce && is_space(tr[cs])) ++cs;
+            }
+          }
+          if (slice_starts_with(tr + cs, ce - cs, "") &&
+              ce - cs > sw_var_len &&
+              slice_equals_slices(tr + cs, sw_var_len, sw_var, sw_var_len)) {
+            uint32_t op = cs + sw_var_len;
+            while (op < ce && is_space(tr[op])) ++op;
+            if (op < ce && tr[op] == '>' && (op + 1u >= ce || tr[op + 1u] != '>')) {
+              const bool is_ge = (op + 1u < ce && tr[op + 1u] == '=');
+              uint32_t ns = op + (is_ge ? 2u : 1u);
+              while (ns < ce && is_space(tr[ns])) ++ns;
+              uint64_t bound = 0u;
+              if (parse_dec_or_hex_u64(tr + ns, ce - ns, &bound)) {
+                const uint64_t maxv = is_ge ? (bound > 0u ? bound - 1u : 0u) : bound;
+                if (maxv <= 255u) {
+                  // Check if followed on same line or next line by return/goto
+                  uint32_t rest = cl + 1u;
+                  while (rest < tl && is_space(tr[rest])) ++rest;
+                  bool exits = slice_starts_with(tr + rest, tl - rest, "return") ||
+                               slice_starts_with(tr + rest, tl - rest, "goto ");
+                  if (!exits && rest == tl && k < sw_idx) {
+                    uint32_t nts = 0u, ntl = 0u;
+                    trim_line(src + lines[k].start, lines[k].len, &nts, &ntl);
+                    const char* ntr = src + lines[k].start + nts;
+                    exits = slice_starts_with(ntr, ntl, "return") ||
+                            slice_starts_with(ntr, ntl, "goto ");
+                  }
+                  if (exits) {
+                    *out_max = maxv;
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 bool structure_cfg_one_pass(
@@ -2598,7 +2943,9 @@ bool structure_cfg_one_pass(
         }
         emit_indent(out, f_ind);
         out.write_cstr("do {\n");
-        emit_loop_body_with_breaks(src, g_lines, i + 1u, found_j, 4u, exit_lbl, exit_lbl_len, out);
+        const char* cont_lbl = (rcnt > 1u && body_has_no_nested_break_target(src, g_lines, i + 1u, found_j)) ? lbl : nullptr;
+        const uint32_t cont_len = cont_lbl ? lbl_len : 0u;
+        emit_loop_body_with_breaks(src, g_lines, i + 1u, found_j, 4u, exit_lbl, exit_lbl_len, cont_lbl, cont_len, out);
         emit_indent(out, f_ind);
         out.write_cstr("} while (");
         out.write(f_cond, f_cond_len);
@@ -2788,7 +3135,7 @@ bool structure_cfg_one_pass(
               out.write_cstr("while (");
               out.write(wcond, wcond_len);
               out.write_cstr(") {\n");
-              emit_loop_body_with_breaks(src, g_lines, i + 2u, hdr_idx, 4u, exit_lbl, exit_lbl_len, out);
+              emit_loop_body_with_breaks(src, g_lines, i + 2u, hdr_idx, 4u, exit_lbl, exit_lbl_len, nullptr, 0u, out);
               emit_indent(out, ts);
               out.write_cstr("}\n");
               changed = true;
@@ -2800,7 +3147,10 @@ bool structure_cfg_one_pass(
       }
     }
 
-    // Switch exit `goto loc_end;` -> `break;` when `loc_end:` immediately follows `switch { ... }`.
+    // Switch optimization:
+    //  1. Prune unreachable `case K: <stmt>;` when switch var has proven bound [0, max_val].
+    //  2. Prune redundant `case K: <stmt>;` identical to `default: <stmt>;`.
+    //  3. Rewrite switch exit `goto loc_end;` -> `break;` when `loc_end:` follows `switch`.
     if (slice_starts_with(tr, tl, "switch") && (tl == 6u || is_space(tr[6]) || tr[6] == '(')) {
       int32_t bal = 0;
       bool saw_open = false;
@@ -2816,52 +3166,142 @@ bool structure_cfg_one_pass(
           break;
         }
       }
-      if (sw_end < nlines && sw_end + 1u < nlines) {
-        uint32_t ets = 0u, etl = 0u;
-        trim_line(src + g_lines[sw_end + 1u].start, g_lines[sw_end + 1u].len, &ets, &etl);
+      if (sw_end < nlines) {
+        // Extract switch variable if simple identifier `switch ( var )`
+        const char* sw_var = nullptr;
+        uint32_t sw_var_len = 0u;
+        {
+          uint32_t p = 6u;
+          while (p < tl && is_space(tr[p])) ++p;
+          if (p < tl && tr[p] == '(') {
+            const uint32_t cl = find_matching_paren(tr, tl, p);
+            if (cl < tl) {
+              uint32_t vs = p + 1u, ve = cl;
+              while (vs < ve && is_space(tr[vs])) ++vs;
+              while (ve > vs && is_space(tr[ve - 1u])) --ve;
+              if (vs < ve && is_ident_start(tr[vs])) {
+                uint32_t k = vs;
+                while (k < ve && is_ident_char(tr[k])) ++k;
+                if (k == ve) { sw_var = tr + vs; sw_var_len = ve - vs; }
+              }
+            }
+          }
+        }
+        uint64_t sw_max = 0u;
+        const bool has_bound = (sw_var != nullptr) &&
+            infer_switch_var_upper_bound(src, g_lines, i, sw_var, sw_var_len, &sw_max);
+
+        // Find single-line `default: <stmt>;` at top level of switch
+        const char* def_stmt = nullptr;
+        uint32_t def_stmt_len = 0u;
+        {
+          int32_t sw_depth = 0;
+          {
+            int32_t d0 = 0, m0 = 0;
+            scan_brace_delta(line, len, &d0, &m0);
+            sw_depth += d0;
+          }
+          for (uint32_t k = i + 1u; k < sw_end; ++k) {
+            int32_t d = 0, m = 0;
+            scan_brace_delta(src + g_lines[k].start, g_lines[k].len, &d, &m);
+            if (sw_depth == 1) {
+              uint32_t kts = 0u, ktl = 0u;
+              trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
+              if (parse_single_line_default(src + g_lines[k].start + kts, ktl, &def_stmt, &def_stmt_len)) {
+                break;
+              }
+            }
+            sw_depth += d;
+          }
+        }
+
+        // Check for exit label `loc_end:` immediately after `switch { ... }`
         const char* exit_lbl = nullptr;
         uint32_t exit_len = 0u;
-        if (is_standalone_label_line(src + g_lines[sw_end + 1u].start + ets, etl, &exit_lbl, &exit_len)) {
-          // Check if any top-level `goto exit_lbl;` exists inside [i + 1, sw_end).
-          bool any_sw_goto = false;
-          int32_t inner_nest = 0;
-          for (uint32_t k = i + 1u; k < sw_end; ++k) {
+        if (sw_end + 1u < nlines) {
+          uint32_t ets = 0u, etl = 0u;
+          trim_line(src + g_lines[sw_end + 1u].start, g_lines[sw_end + 1u].len, &ets, &etl);
+          is_standalone_label_line(src + g_lines[sw_end + 1u].start + ets, etl, &exit_lbl, &exit_len);
+        }
+
+        // Check if any pruning or break-rewrite applies
+        bool will_modify = false;
+        {
+          int32_t sw_depth = 0;
+          for (uint32_t k = i; k < sw_end; ++k) {
             uint32_t kts = 0u, ktl = 0u;
             trim_line(src + g_lines[k].start, g_lines[k].len, &kts, &ktl);
             const char* ktr = src + g_lines[k].start + kts;
-            if (slice_starts_with(ktr, ktl, "while") || slice_starts_with(ktr, ktl, "for") ||
-                slice_starts_with(ktr, ktl, "switch") || slice_equals(ktr, ktl, "do") ||
-                slice_starts_with(ktr, ktl, "do ") || slice_starts_with(ktr, ktl, "do{")) {
-              int32_t d = 0, m = 0;
-              scan_brace_delta(src + g_lines[k].start, g_lines[k].len, &d, &m);
-              if (d > 0) inner_nest += d;
-              continue;
+            if (sw_depth == 1) {
+              int64_t cval = 0;
+              const char* cstmt = nullptr;
+              uint32_t clen = 0u;
+              if (parse_single_line_case(ktr, ktl, &cval, &cstmt, &clen)) {
+                if ((has_bound && (cval < 0 || static_cast<uint64_t>(cval) > sw_max)) ||
+                    (def_stmt != nullptr && slice_equals_slices(cstmt, clen, def_stmt, def_stmt_len))) {
+                  will_modify = true;
+                  break;
+                }
+              }
+              const char* gl = nullptr;
+              uint32_t gll = 0u;
+              if (exit_lbl != nullptr && parse_goto_stmt(ktr, ktl, &gl, &gll) &&
+                  slice_equals_slices(gl, gll, exit_lbl, exit_len)) {
+                will_modify = true;
+                break;
+              }
             }
-            if (inner_nest > 0) {
-              int32_t d = 0, m = 0;
-              scan_brace_delta(src + g_lines[k].start, g_lines[k].len, &d, &m);
-              inner_nest += d;
-              if (inner_nest < 0) inner_nest = 0;
-              continue;
-            }
-            const char* gl = nullptr;
-            uint32_t gll = 0u;
-            if (parse_goto_stmt(ktr, ktl, &gl, &gll) &&
-                slice_equals_slices(gl, gll, exit_lbl, exit_len)) {
-              any_sw_goto = true;
-              break;
-            }
+            int32_t d = 0, m = 0;
+            scan_brace_delta(src + g_lines[k].start, g_lines[k].len, &d, &m);
+            sw_depth += d;
           }
-          if (any_sw_goto) {
-            out.write(line, len);
-            out.put('\n');
-            emit_loop_body_with_breaks(src, g_lines, i + 1u, sw_end, 0u, exit_lbl, exit_len, out);
-            out.write(src + g_lines[sw_end].start, g_lines[sw_end].len);
-            out.put('\n');
-            changed = true;
-            i = sw_end + 1u;
-            continue;
+        }
+
+        if (will_modify) {
+          out.write(line, len);
+          out.put('\n');
+          int32_t sw_depth = 0;
+          {
+            int32_t d = 0, m = 0;
+            scan_brace_delta(line, len, &d, &m);
+            sw_depth += d;
           }
+          for (uint32_t k = i + 1u; k < sw_end; ++k) {
+            const char* kl = src + g_lines[k].start;
+            const uint32_t klen = g_lines[k].len;
+            uint32_t kts = 0u, ktl = 0u;
+            trim_line(kl, klen, &kts, &ktl);
+            const char* ktr = kl + kts;
+            if (sw_depth == 1) {
+              int64_t cval = 0;
+              const char* cstmt = nullptr;
+              uint32_t clen = 0u;
+              if (parse_single_line_case(ktr, ktl, &cval, &cstmt, &clen)) {
+                if ((has_bound && (cval < 0 || static_cast<uint64_t>(cval) > sw_max)) ||
+                    (def_stmt != nullptr && slice_equals_slices(cstmt, clen, def_stmt, def_stmt_len))) {
+                  continue;
+                }
+              }
+              const char* gl = nullptr;
+              uint32_t gll = 0u;
+              if (exit_lbl != nullptr && parse_goto_stmt(ktr, ktl, &gl, &gll) &&
+                  slice_equals_slices(gl, gll, exit_lbl, exit_len)) {
+                emit_indent(out, kts);
+                out.write_cstr("break;\n");
+                continue;
+              }
+            }
+            out.write(kl, klen);
+            out.put('\n');
+            int32_t d = 0, m = 0;
+            scan_brace_delta(kl, klen, &d, &m);
+            sw_depth += d;
+          }
+          out.write(src + g_lines[sw_end].start, g_lines[sw_end].len);
+          out.put('\n');
+          changed = true;
+          i = sw_end + 1u;
+          continue;
         }
       }
     }
@@ -3071,6 +3511,7 @@ HexStatus polish_readable_c(
   OutWriter out{dst, dst_cap - 1u, 0u, false};
   VarTypeTable var_types;
   RenameTable renames;
+  DeadVarTable dead_vars;
   bool is_32bit_ret = false;
   bool in_block_comment = false;
   bool prev_was_blank = false;
@@ -3132,7 +3573,7 @@ HexStatus polish_readable_c(
         }
         const uint32_t fn_sig_start = g_lines[idx].start;
         const uint32_t fn_body_start = g_lines[idx].start + line_len;
-        build_function_reg_rename_table(cur_src, fn_sig_start, fn_body_start, fn_end, renames);
+        build_function_reg_rename_table(cur_src, fn_sig_start, fn_body_start, fn_end, renames, dead_vars);
       }
 
       if (!in_block_comment) {
@@ -3140,7 +3581,7 @@ HexStatus polish_readable_c(
 
         // Drop self-assignments (`v = v;`). (Speculative 2-line dead-store removal is
         // intentionally disabled for 100% differential equivalence.)
-        if (is_self_assignment_line(line, cmt)) continue;
+        if (is_self_assignment_line(line, cmt) || is_dead_single_local_decl(line, cmt, dead_vars)) continue;
 
         // Width-safe `v = expr; return v;` folding (only when `v` is local, not preceded
         // by a braceless control-flow header, and `v`'s width matches the return).
