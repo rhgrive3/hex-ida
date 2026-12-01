@@ -3605,7 +3605,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         if (symRel.addend && symRel.addend !== 0n) {
           return `#define global_${hex} ((uint64)((uintptr_t)&${symRel.name} + (${symRel.addend.toString()}LL)))`;
         }
-        return `#define global_${hex} ((uint64)(uintptr_t)&${symRel.name})`;
+        return `#define global_${hex} ((uintptr_t)&${symRel.name})`;
       }
       const bytes = readBinaryBytesAt(gAddr, 8, { readBytes, fileBytes, sections });
       if (!bytes || bytes.length === 0) return full;

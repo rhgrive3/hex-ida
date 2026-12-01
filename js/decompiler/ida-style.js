@@ -5339,7 +5339,7 @@ function cleanupReexecutableCasts(lines) {
     // Drop redundant (uintptr_t) on 1-byte global arrays, 1-byte __hex_global_*_buf macros, 1-byte stack_buf, and sp/stack_ptr
     if (s.includes('(uintptr_t)')) {
       s = s.replace(/\(uintptr_t\)\s*&([A-Za-z_][A-Za-z0-9_]*)\s*\+/g, (full, name) => {
-        if (byteGlobalMacros.has(name)) return `&${name} +`;
+        if (byteGlobalMacros.has(name) && s.includes('*)(')) return `&${name} +`;
         const info = typedArrWidth.get(name);
         return info && info.width === 1 ? `${name} +` : full;
       });
