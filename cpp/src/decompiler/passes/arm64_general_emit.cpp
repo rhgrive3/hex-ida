@@ -11939,7 +11939,6 @@ static void analyze_sp_promotion(
       sp_escaped = true;
       unpromoted_sp_access = true;
     } else {
-      out->omit_x29_sp_mov = true;
       out->has_fp_canon = true;
       out->fp_canon_off = fp_canon_off;
       out->fp_setup_idx = fp_setup_idx;
@@ -11999,6 +11998,7 @@ static void analyze_sp_promotion(
   out->min_sp_off = min_off;
   out->insn_sp_off = sp_off;
   out->all_sp_promoted = (!unpromoted_sp_access && conflicted_count == 0u);
+  out->omit_x29_sp_mov = (out->all_sp_promoted && out->has_fp_canon);
   if (out->all_sp_promoted) {
     ctx.uses_sp = false;
   }
@@ -12606,7 +12606,7 @@ static bool try_emit_magic_div_seq(const uint32_t* words, uint32_t word_count, u
   return true;
 }
 
-static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_off) {
+static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_off, const SpPromoState* sp_promo = nullptr) {
   if (tb.overflow || body_start_off >= tb.len) return;
   static const struct { const char* from; uint32_t from_len; const char* to; uint32_t to_len; } kPairs[] = {
     {"(uint64)(uint64)", 16u, "(uint64)", 8u},
@@ -12670,13 +12670,87 @@ static void simplify_idempotent_casts_in_body(TextBuf& tb, uint32_t body_start_o
       tb.data[tb.len] = '\0';
     }
   }
-  // Strip ` = (uint32_t)0ULL;` -> ` = 0;` and ` = (uint32_t)<small_u32_hex_or_dec>;` -> ` = <imm>;`
+  // Strip redundant `(uint32_t)` / `(uint64)` / `(uint64_t)` on same-type `local_sp_<id>` variables and `ULL` literals.
   {
     uint32_t read_pos = body_start_off;
     uint32_t write_pos = body_start_off;
     while (read_pos < tb.len) {
+      uint32_t clen = 0u;
+      uint32_t want_w = 0u;
+      if (read_pos + 10u <= tb.len && starts_with(tb.data + read_pos, 10u, "(uint32_t)", 10u)) {
+        clen = 10u; want_w = 4u;
+      } else if (read_pos + 8u <= tb.len && starts_with(tb.data + read_pos, 8u, "(uint64)", 8u)) {
+        clen = 8u; want_w = 8u;
+      } else if (read_pos + 10u <= tb.len && starts_with(tb.data + read_pos, 10u, "(uint64_t)", 10u)) {
+        clen = 10u; want_w = 8u;
+      }
+      if (clen != 0u) {
+        const uint32_t vp = read_pos + clen;
+        // (uint64)0ULL / (uint64_t)123ULL / (uint64)0x...ULL -> literal directly
+        if (want_w == 8u && vp < tb.len && tb.data[vp] >= '0' && tb.data[vp] <= '9') {
+          uint32_t q = vp;
+          if (q + 2u < tb.len && tb.data[q] == '0' && (tb.data[q + 1u] == 'x' || tb.data[q + 1u] == 'X')) {
+            q += 2u;
+            while (q < tb.len && ((tb.data[q] >= '0' && tb.data[q] <= '9') ||
+                                  (tb.data[q] >= 'a' && tb.data[q] <= 'f') ||
+                                  (tb.data[q] >= 'A' && tb.data[q] <= 'F'))) ++q;
+          } else {
+            while (q < tb.len && tb.data[q] >= '0' && tb.data[q] <= '9') ++q;
+          }
+          if (q + 3u <= tb.len && tb.data[q] == 'U' && tb.data[q + 1u] == 'L' && tb.data[q + 2u] == 'L' &&
+              (q + 3u == tb.len || !is_ident_char(tb.data[q + 3u]))) {
+            read_pos = vp;
+            continue;
+          }
+        }
+        // Same-type local_sp_<id>
+        if (sp_promo && sp_promo->active && vp + 10u <= tb.len &&
+            starts_with(tb.data + vp, 9u, "local_sp_", 9u) &&
+            tb.data[vp + 9u] >= '0' && tb.data[vp + 9u] <= '9') {
+          uint32_t sid = 0u;
+          uint32_t q = vp + 9u;
+          while (q < tb.len && tb.data[q] >= '0' && tb.data[q] <= '9') {
+            sid = sid * 10u + static_cast<uint32_t>(tb.data[q] - '0');
+            ++q;
+          }
+          if (q == tb.len || !is_ident_char(tb.data[q])) {
+            bool match_type = false;
+            for (uint32_t s = 0u; s < sp_promo->slot_count; ++s) {
+              const SpSlot& sl = sp_promo->slots[s];
+              if (!sl.conflicted && !sl.is_callee_save_spill && !sl.is_fp &&
+                  sl.slot_id == sid && sl.width == want_w) {
+                match_type = true;
+                break;
+              }
+            }
+            if (match_type) {
+              read_pos = vp;
+              continue;
+            }
+          }
+        }
+      }
+      tb.data[write_pos++] = tb.data[read_pos++];
+    }
+    tb.len = write_pos;
+    tb.data[tb.len] = '\0';
+  }
+  // Strip ` = (uint32_t)0ULL;` -> ` = 0;`, ` = (uint32_t)<imm>;` -> ` = <imm>;`, and ` = (uint64)<imm>;` -> ` = <imm>;`
+  {
+    uint32_t read_pos = body_start_off;
+    uint32_t write_pos = body_start_off;
+    while (read_pos < tb.len) {
+      uint32_t eq_cast_len = 0u;
       if (read_pos + 16u <= tb.len && starts_with(tb.data + read_pos, 13u, " = (uint32_t)", 13u)) {
-        const uint32_t vpos = read_pos + 13u;
+        eq_cast_len = 13u;
+      } else if (read_pos + 14u <= tb.len && starts_with(tb.data + read_pos, 11u, " = (uint64)", 11u)) {
+        eq_cast_len = 11u;
+      } else if (read_pos + 16u <= tb.len && starts_with(tb.data + read_pos, 13u, " = (uint64_t)", 13u)) {
+        eq_cast_len = 13u;
+      }
+      if (eq_cast_len != 0u) {
+        const uint32_t vpos = read_pos + eq_cast_len;
+
         if (vpos + 5u <= tb.len && starts_with(tb.data + vpos, 5u, "0ULL;", 5u)) {
           tb.data[write_pos++] = ' '; tb.data[write_pos++] = '='; tb.data[write_pos++] = ' ';
           tb.data[write_pos++] = '0'; tb.data[write_pos++] = ';';
@@ -13004,6 +13078,163 @@ static void dead_local_reg_store_elim(TextBuf& tb, uint32_t body_start_off, uint
       }
       if (tb.line_no > removed_lines) tb.line_no -= removed_lines;
     }
+  }
+}
+
+static void rewrite_raw_ptr_offsets_in_body(TextBuf& tb, uint32_t body_start_off,
+                                          AnalysisCtx& ctx, hex::Arena& work_arena) {
+  if (tb.overflow || body_start_off >= tb.len) return;
+  static const char* const kPtrTypes[] = {
+    "uint128", "uint64_t", "int64_t", "uint64", "int64",
+    "uint32_t", "int32_t", "uint32", "int32",
+    "uint16_t", "int16_t", "uint8_t", "int8_t", "double", "float"
+  };
+  char* out_buf = work_arena.alloc<char>(tb.cap);
+  if (!out_buf) return;
+  uint32_t out_len = 0u;
+  uint32_t i = body_start_off;
+  bool changed = false;
+  while (i < tb.len) {
+    bool rewrote = false;
+    if (i + 12u < tb.len && tb.data[i] == '*' && tb.data[i + 1u] == '(') {
+      const char* matched_type = nullptr;
+      uint32_t type_len = 0u;
+      for (uint32_t t = 0u; t < sizeof(kPtrTypes) / sizeof(kPtrTypes[0]); ++t) {
+        const char* tn = kPtrTypes[t];
+        uint32_t tl = 0u;
+        while (tn[tl] != '\0') ++tl;
+        if (i + 2u + tl + 3u < tb.len &&
+            starts_with(tb.data + i + 2u, tl, tn, tl) &&
+            tb.data[i + 2u + tl] == ' ' &&
+            tb.data[i + 2u + tl + 1u] == '*' &&
+            tb.data[i + 2u + tl + 2u] == ')' &&
+            tb.data[i + 2u + tl + 3u] == '(') {
+          matched_type = tn;
+          type_len = tl;
+          break;
+        }
+      }
+      if (matched_type) {
+        uint32_t q = i + 2u + type_len + 4u;
+        bool outer_paren = false;
+        if (q < tb.len && tb.data[q] == '(') {
+          // Check if it's a cast like (uintptr_t) or an extra grouping '('
+          if (q + 11u < tb.len && starts_with(tb.data + q, 11u, "(uintptr_t)", 11u)) q += 11u;
+          else if (q + 8u < tb.len && starts_with(tb.data + q, 8u, "(uint64)", 8u)) q += 8u;
+          else if (q + 10u < tb.len && starts_with(tb.data + q, 10u, "(uint64_t)", 10u)) q += 10u;
+          else { outer_paren = true; ++q; }
+        }
+        while (q < tb.len && tb.data[q] == ' ') ++q;
+        if (q < tb.len && ((tb.data[q] >= 'a' && tb.data[q] <= 'z') ||
+                           (tb.data[q] >= 'A' && tb.data[q] <= 'Z') ||
+                           tb.data[q] == '_')) {
+          const uint32_t base_start = q;
+          while (q < tb.len && is_ident_char_simple(tb.data[q])) ++q;
+          const uint32_t base_end = q;
+          while (q < tb.len && tb.data[q] == ' ') ++q;
+          if (q < tb.len && (tb.data[q] == '+' || tb.data[q] == '-')) {
+            const bool is_neg = (tb.data[q] == '-');
+            ++q;
+            while (q < tb.len && tb.data[q] == ' ') ++q;
+            uint64_t uoff = 0ULL;
+            bool ok_num = false;
+            if (q + 2u < tb.len && tb.data[q] == '0' && (tb.data[q + 1u] == 'x' || tb.data[q + 1u] == 'X')) {
+              q += 2u;
+              const uint32_t ds = q;
+              while (q < tb.len && ((tb.data[q] >= '0' && tb.data[q] <= '9') ||
+                                    (tb.data[q] >= 'a' && tb.data[q] <= 'f') ||
+                                    (tb.data[q] >= 'A' && tb.data[q] <= 'F'))) {
+                const char ch = tb.data[q];
+                const uint64_t d = (ch >= '0' && ch <= '9') ? static_cast<uint64_t>(ch - '0')
+                                 : (ch >= 'a' && ch <= 'f') ? static_cast<uint64_t>(ch - 'a' + 10)
+                                 : static_cast<uint64_t>(ch - 'A' + 10);
+                uoff = (uoff << 4u) | d;
+                ++q;
+              }
+              ok_num = (q > ds && q - ds <= 15u);
+            } else if (q < tb.len && tb.data[q] >= '0' && tb.data[q] <= '9') {
+              const uint32_t ds = q;
+              while (q < tb.len && tb.data[q] >= '0' && tb.data[q] <= '9') {
+                uoff = uoff * 10ULL + static_cast<uint64_t>(tb.data[q] - '0');
+                ++q;
+              }
+              ok_num = (q > ds && q - ds <= 15u);
+            }
+            if (ok_num) {
+              while (q < tb.len && (tb.data[q] == 'U' || tb.data[q] == 'u' || tb.data[q] == 'L' || tb.data[q] == 'l')) ++q;
+              while (q < tb.len && tb.data[q] == ' ') ++q;
+              if (outer_paren && q < tb.len && tb.data[q] == ')') ++q;
+              if (q < tb.len && tb.data[q] == ')') {
+                const int64_t disp = is_neg ? -static_cast<int64_t>(uoff) : static_cast<int64_t>(uoff);
+                const int64_t esz = static_cast<int64_t>(mem_type_elem_size(matched_type));
+                const uint32_t base_len = base_end - base_start;
+                char tmp[160];
+                uint32_t tl = 0u;
+                auto app_str = [&](const char* s) {
+                  while (*s && tl + 1u < sizeof(tmp)) tmp[tl++] = *s++;
+                };
+                auto app_slice = [&](const char* s, uint32_t n) {
+                  for (uint32_t k = 0u; k < n && tl + 1u < sizeof(tmp); ++k) tmp[tl++] = s[k];
+                };
+                auto app_i64 = [&](int64_t v) {
+                  if (v < 0) {
+                    if (tl + 1u < sizeof(tmp)) tmp[tl++] = '-';
+                    v = -v;
+                  }
+                  char db[24];
+                  uint32_t dn = 0u;
+                  uint64_t uv = static_cast<uint64_t>(v);
+                  do {
+                    db[dn++] = static_cast<char>('0' + (uv % 10ULL));
+                    uv /= 10ULL;
+                  } while (uv > 0ULL && dn < sizeof(db));
+                  while (dn > 0u && tl + 1u < sizeof(tmp)) tmp[tl++] = db[--dn];
+                };
+                if (disp == 0) {
+                  app_str("*(");
+                  app_slice(matched_type, type_len);
+                  app_str(" *)");
+                  app_slice(tb.data + base_start, base_len);
+                } else if (esz > 0 && (disp % esz) == 0) {
+                  app_str("((");
+                  app_slice(matched_type, type_len);
+                  app_str(" *)");
+                  app_slice(tb.data + base_start, base_len);
+                  app_str(")[");
+                  app_i64(disp / esz);
+                  app_str("]");
+                } else {
+                  ctx.uses_uint8 = true;
+                  app_str("*(");
+                  app_slice(matched_type, type_len);
+                  app_str(" *)&((uint8_t *)");
+                  app_slice(tb.data + base_start, base_len);
+                  app_str(")[");
+                  app_i64(disp);
+                  app_str("]");
+                }
+                if (out_len + tl < tb.cap - body_start_off) {
+                  hex::mem_copy(out_buf + out_len, tmp, tl);
+                  out_len += tl;
+                  i = q + 1u;
+                  rewrote = true;
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!rewrote) {
+      if (out_len + 1u >= tb.cap - body_start_off) return;
+      out_buf[out_len++] = tb.data[i++];
+    }
+  }
+  if (changed && body_start_off + out_len < tb.cap) {
+    hex::mem_copy(tb.data + body_start_off, out_buf, out_len);
+    tb.len = body_start_off + out_len;
+    tb.data[tb.len] = '\0';
   }
 }
 
@@ -15247,10 +15478,11 @@ HexStatus try_emit_arm64_general(
     work_arena.restore(work_entry_mark);
   }
   structurize_c_body(tb, body_start_off, body_start_line, base_addr, fallback_ret, work_arena, emit_arena);
-  simplify_idempotent_casts_in_body(tb, body_start_off);
+  simplify_idempotent_casts_in_body(tb, body_start_off, &sp_promo);
   fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
   fold_single_use_scratch_temps(tb, body_start_off, body_start_line, work_arena);
-  simplify_idempotent_casts_in_body(tb, body_start_off);
+  rewrite_raw_ptr_offsets_in_body(tb, body_start_off, ctx, work_arena);
+  simplify_idempotent_casts_in_body(tb, body_start_off, &sp_promo);
   dead_local_reg_store_elim(tb, body_start_off, body_start_line, work_arena);
 
   // Post-structurize dead-local pruning: omit __hex_nzcv, unused __cc_K, unused xN/dN,
