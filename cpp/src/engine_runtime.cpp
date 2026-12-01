@@ -751,6 +751,7 @@ static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
 
   // Stage 2: Lane 5 format_readable_c_view (Wave 5 GCC-14 C11-safe control-flow structuring,
   //          register-comment stripping, local renaming, and redundant cast/dead-assign cleanup).
+  bool stage2_ran = false;
   if (cur_len <= kMaxInLen) {
     uint32_t out2 = 0u;
     if (hex::decompiler::format_readable_c_view(cur, cur_len, next_dst, kBufCap, &out2) == HEX_OK &&
@@ -758,16 +759,29 @@ static void maybe_apply_wasm_post_passes(uint32_t emit_flags) {
       cur = next_dst;
       cur_len = out2;
       flip_dst();
+      stage2_ran = true;
     }
   }
 
-  // Stage 3: Lightweight O(N) C11-safe cleanup pass (fallthrough gotos, unused labels, duplicate casts).
-  if (!readable && cur_len <= kMaxInLen) {
+  // Stage 3: Second pass of rewrite_typed_pointers_c after structuring/renaming so newly exposed
+  //          pointer/array patterns and same-type casts on renamed locals (e.g. var1) are eliminated.
+  if (stage2_ran && cur_len <= kMaxInLen) {
     uint32_t out3 = 0u;
-    if (c11_safe_post::apply_c11_safe_post_pass(cur, cur_len, next_dst, kBufCap, &out3) &&
+    if (hex::decompiler::rewrite_typed_pointers_c(cur, cur_len, next_dst, kBufCap, &out3, readable) &&
         out3 > 0u && out3 < kBufCap) {
       cur = next_dst;
       cur_len = out3;
+      flip_dst();
+    }
+  }
+
+  // Stage 4: Lightweight O(N) C11-safe cleanup pass (fallthrough gotos, unused labels, duplicate/same-type casts).
+  if (!readable && cur_len <= kMaxInLen) {
+    uint32_t out4 = 0u;
+    if (c11_safe_post::apply_c11_safe_post_pass(cur, cur_len, next_dst, kBufCap, &out4) &&
+        out4 > 0u && out4 < kBufCap) {
+      cur = next_dst;
+      cur_len = out4;
     }
   }
 
