@@ -52,6 +52,7 @@ const textDecoder = new TextDecoder();
 
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
+import { knownCallSignature } from '../decompiler/call-prototypes.js';
 
 function noteFallback(domain, reason) {
   recordFallback(`${domain}:${reason}`);
@@ -971,7 +972,7 @@ function normalizeLibcSymbolName(raw) {
   if (at > 0) name = name.slice(0, at);
   if (WASM_LIBC_ALIASES[name]) name = WASM_LIBC_ALIASES[name];
   if (WASM_GENERAL_LIBC_SPECS[name]) return name;
-  if (name.startsWith('_') && !name.startsWith('__') && WASM_GENERAL_LIBC_SPECS[name.slice(1)]) {
+  if (name.startsWith('_') && WASM_GENERAL_LIBC_SPECS[name.slice(1)]) {
     return name.slice(1);
   }
   return null;
@@ -1681,6 +1682,42 @@ function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
     fpCount: maxFp >= 0 ? maxFp + 1 : 0,
     found: maxInt >= 0 || maxFp >= 0,
   };
+}
+
+function hasCallerX8WriteBeforeCall(lines, lineIdx, callMarker = null) {
+  let sawX8 = false;
+  const inspectStmt = (trimmed) => {
+    if (!trimmed) return false;
+    if (
+      trimmed === '{'
+      || trimmed === '}'
+      || trimmed.startsWith('return ')
+      || trimmed.startsWith('goto ')
+      || /^[A-Za-z_][A-Za-z0-9_]*:\s*$/.test(trimmed)
+    ) {
+      return true;
+    }
+    if (/\b(?:sub_[0-9A-Fa-f]+|[A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*;$/.test(trimmed) && !trimmed.includes('__hex_')) {
+      return true;
+    }
+    if (/^x8\s*=/.test(trimmed)) {
+      sawX8 = true;
+      return true;
+    }
+    return false;
+  };
+  const inlineStmts = extractInlinePrefixStmts(lines[lineIdx], callMarker);
+  let stopped = false;
+  for (let k = inlineStmts.length - 1; k >= 0; k -= 1) {
+    if (inspectStmt(inlineStmts[k])) { stopped = true; break; }
+  }
+  if (!stopped) {
+    const stopLine = Math.max(0, lineIdx - 16);
+    for (let i = lineIdx - 1; i >= stopLine; i -= 1) {
+      if (inspectStmt(lines[i].trim())) break;
+    }
+  }
+  return sawX8;
 }
 
 function scanArm64EntryArgRegs(bytes) {
@@ -3217,7 +3254,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           ? outerName
           : (rawSym ? sanitizeCallSymbolName(rawSym, hex, usedNames) : null);
 
-        // Priority 2: Callee entry ARM64 register-read scan
+        // Priority 2: Self call, knownCallSignature whitelist, 0-colon objc_msgSend$<sel>, or callee entry scan
         let argSpec = null;
         if (isSelfCall && outerSigM) {
           const pStr = outerSigM[3].trim();
@@ -3230,16 +3267,45 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           }
           argSpec = { intCount, fpCount, proven: true };
         } else {
-          const argRegCache = getCalleeArgRegCache(fileBytes);
-          const argCacheKey = callAddr.toString(16);
-          let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
-          if (scanned === undefined) {
-            const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
-            scanned = scanArm64EntryArgRegs(calleeBytes);
-            setBoundedCacheEntry(argRegCache, argCacheKey, scanned, MAX_CACHED_ARGREGS_PER_BINARY);
+          if (typeof rawSym === 'string' && rawSym) {
+            const sig = knownCallSignature(rawSym);
+            if (
+              sig
+              && !sig.variadic
+              && Array.isArray(sig.paramTypes)
+              && sig.paramTypes.length === sig.arity
+              && sig.paramTypes.every((t) => t === 'int' || t === 'long' || t === 'size' || t === 'ptr')
+            ) {
+              argSpec = { intCount: sig.arity, fpCount: 0, proven: true, retVoid: sig.retType === 'void' };
+            } else if (/^_?objc_msgSend\$([A-Za-z_][A-Za-z0-9_]*)$/.test(rawSym.trim())) {
+              const bareNeedle = `sub_${hex}(/* arguments unknown */)`;
+              let sawX8Write = false;
+              for (let li = 0; li < outLines.length; li += 1) {
+                if (!outLines[li].includes(bareNeedle)) continue;
+                if (hasCallerX8WriteBeforeCall(outLines, li, bareNeedle)) {
+                  sawX8Write = true;
+                  break;
+                }
+              }
+              if (!sawX8Write) {
+                argSpec = { intCount: 1, fpCount: 0, proven: true };
+              } else {
+                hasUnprovenCallArgs = true;
+              }
+            }
           }
-          if (scanned) {
-            argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: true };
+          if (!argSpec) {
+            const argRegCache = getCalleeArgRegCache(fileBytes);
+            const argCacheKey = callAddr.toString(16);
+            let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
+            if (scanned === undefined) {
+              const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
+              scanned = scanArm64EntryArgRegs(calleeBytes);
+              setBoundedCacheEntry(argRegCache, argCacheKey, scanned, MAX_CACHED_ARGREGS_PER_BINARY);
+            }
+            if (scanned) {
+              argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: true };
+            }
           }
         }
 
@@ -3287,11 +3353,13 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
 
         changed = true;
         out = stripDummyProto(out, hex);
-        if (!isSelfCall && !STANDARD_C_POSIX_DECLARED.has(targetName)) {
-          extraProtos.add(`extern uint64 ${targetName}(${paramTypesStr});`);
-        }
         const bareCall = `sub_${hex}(/* arguments unknown */)`;
-        const isVoidCallee = (isSelfCall && isCurrentFuncVoid) || STANDARD_C_VOID_RETURN_FUNCS.has(targetName);
+        const isVoidCallee = (isSelfCall && isCurrentFuncVoid)
+          || Boolean(argSpec.retVoid)
+          || STANDARD_C_VOID_RETURN_FUNCS.has(targetName);
+        if (!isSelfCall && !STANDARD_C_POSIX_DECLARED.has(targetName)) {
+          extraProtos.add(`extern ${isVoidCallee ? 'void' : 'uint64'} ${targetName}(${paramTypesStr});`);
+        }
         if (isVoidCallee) {
           const voidTailRet = isCurrentFuncVoid ? 'return;' : 'return 0;';
           out = out.replaceAll(`x0 = ${bareCall};`, `${callExpr};`);
@@ -6358,6 +6426,59 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
           if (st !== HEX_OK) return noteFallback('program_scan', `starts_status_${st}`);
         } finally {
           ex.hex_engine_scratch_reset();
+        }
+      }
+    }
+
+    const entryKills = opts.entryKills;
+    if (entryKills && entryKills.size > 0) {
+      if (typeof ex.hex_arm64_program_scan_add_entry_kills !== 'function') {
+        return noteFallback('program_scan', 'entry_kills_unavailable');
+      }
+      const MAX_ENTRY_KILLS = 131072;
+      const rangeEnd = rangeStart + BigInt(totalWords) * 4n;
+      const killPairs = [];
+      for (const [addrKey, regs] of entryKills.entries()) {
+        const addr = BigInt(addrKey);
+        if (addr < rangeStart || addr >= rangeEnd) continue;
+        const rel = addr - rangeStart;
+        if ((rel & 3n) !== 0n) continue;
+        let killMask = 0;
+        if (regs) {
+          for (const r of regs) {
+            if (Number.isInteger(r) && r >= 0 && r < 32) {
+              killMask = (killMask | (1 << r)) >>> 0;
+            }
+          }
+        }
+        if (killMask === 0) continue;
+        killPairs.push({ wordIdx: Number(rel >> 2n) >>> 0, killMask });
+        if (killPairs.length > MAX_ENTRY_KILLS) {
+          return noteFallback('program_scan', 'entry_kills_limit');
+        }
+      }
+      if (killPairs.length > 0) {
+        killPairs.sort((a, b) => a.wordIdx - b.wordIdx);
+        const KILL_BATCH = 16384; // 128 KiB (64 KiB idx + 64 KiB mask)
+        for (let off = 0; off < killPairs.length; off += KILL_BATCH) {
+          const cnt = Math.min(KILL_BATCH, killPairs.length - off);
+          ex.hex_engine_scratch_reset();
+          try {
+            const idxPtr = ex.hex_engine_scratch_alloc(cnt * 4) >>> 0;
+            const maskPtr = ex.hex_engine_scratch_alloc(cnt * 4) >>> 0;
+            if (!idxPtr || !maskPtr) return noteFallback('program_scan', 'oom');
+            const memBuf = ex.memory.buffer;
+            const idxView = new Uint32Array(memBuf, idxPtr, cnt);
+            const maskView = new Uint32Array(memBuf, maskPtr, cnt);
+            for (let i = 0; i < cnt; i += 1) {
+              idxView[i] = killPairs[off + i].wordIdx;
+              maskView[i] = killPairs[off + i].killMask;
+            }
+            const st = ex.hex_arm64_program_scan_add_entry_kills(idxPtr, maskPtr, cnt);
+            if (st !== HEX_OK) return noteFallback('program_scan', `entry_kills_status_${st}`);
+          } finally {
+            ex.hex_engine_scratch_reset();
+          }
         }
       }
     }

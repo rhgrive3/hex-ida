@@ -1689,6 +1689,9 @@ export function createAppAnalysisQueryAdapter(app) {
     return produceFunction(id, options);
   };
 
+  const isCxxMangledSymbol = (sym) =>
+    typeof sym === 'string' && (/^_?_Z/.test(sym) || sym.startsWith('?'));
+
   // Shared by ordinary decompilation and explicit member-only recovery. The
   // same IR and canonical producer establish every published binary fact.
   const projectCxxFunction = async (result, id, options = {}) => {
@@ -1705,7 +1708,7 @@ export function createAppAnalysisQueryAdapter(app) {
         let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
         const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
         const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
-        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && typeof fnSymQuick === 'string' && fnSymQuick.startsWith('_Z'));
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && isCxxMangledSymbol(fnSymQuick));
         if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
@@ -1714,12 +1717,13 @@ export function createAppAnalysisQueryAdapter(app) {
           let addrBig = null; try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
           const addrKey = addrBig != null ? addrBig.toString() : null;
           const fnSymName = addrBig == null ? null : app?.symbols?.nameAt?.(addrBig);
+          const indexedSymName = builtIndex.symbolNameFor?.(addrBig) ?? null;
           const isCxxCandidate = addrKey != null && (
             Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
             Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
             Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-            builtIndex.symbolNameFor?.(addrBig) != null ||
-            (typeof fnSymName === 'string' && fnSymName.startsWith('_Z'))
+            isCxxMangledSymbol(indexedSymName) ||
+            isCxxMangledSymbol(fnSymName)
           );
           if(isCxxCandidate){
             try {projectionIr=irFor(result.value.model,{...architectureDecompilerOptions(app,result.value.model,result.value,options),...(returnsValue?{returnsValue}:{}),symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null});} catch {projectionIr=null;}
@@ -2356,12 +2360,13 @@ export function createAppAnalysisQueryAdapter(app) {
               let addrBig = null;
               try { addrBig = address != null ? BigInt(address) : null; } catch { addrBig = null; }
               const addrKey = addrBig != null ? addrBig.toString() : null;
+              const indexedSymName = builtIndex && !builtIndex.empty ? (builtIndex.symbolNameFor?.(addrBig) ?? null) : null;
               const isCxxCandidate = Boolean(builtIndex && !builtIndex.empty && addrKey != null && (
                 Boolean(builtIndex.bySlotAddress?.has(addrKey)) ||
                 Boolean(builtIndex.symbolOwners?.has(addrKey)) ||
                 Boolean(builtIndex.typedArguments?.has(addrKey)) ||
-                builtIndex.symbolNameFor?.(addrBig) != null ||
-                (typeof name === 'string' && name.startsWith('_Z'))
+                isCxxMangledSymbol(indexedSymName) ||
+                isCxxMangledSymbol(name)
               ));
               if (isCxxCandidate) {
                 try {

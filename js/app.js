@@ -1352,13 +1352,15 @@ export class App {
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
       const allRegions = this.store.get('regions') || [];
+      let fileBytes = null;
       const hasObjc = allRegions.some((r) => r.section === '__objc_classlist' || r.section === '__objc_catlist');
       if (hasObjc && this.symbols?.funcs?.length > 0) {
         try {
           const file = this.store.get('file');
           if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
             const { resolveStrippedObjcMethods } = await import('./analysis/apple/objc-method-resolver.js');
-            const bytes = new Uint8Array(await file.arrayBuffer());
+            fileBytes = new Uint8Array(await file.arrayBuffer());
+            const bytes = fileBytes;
             const sl = this.currentSlice?.() || null;
             const textRegion = allRegions.find((r) => r.section === '__text' && r.size > 0n) || allRegions.find((r) => r.exec && r.size > 0n) || null;
             const imageBase = sl?.info?.textVM != null ? BigInt(sl.info.textVM) : (textRegion ? (BigInt(textRegion.vmAddr) & ~0xfffn) : 0x100000000n);
@@ -1379,7 +1381,7 @@ export class App {
               for (const [imp, info] of objc.methodsByIMP) {
                 if (!info?.className || !info?.selector) continue;
                 const prefix = info.classMethod ? '+' : '-';
-                objcNames.push({ addr: imp, name: `${prefix}[${info.className} ${info.selector}]` });
+                objcNames.push({ addr: imp, name: info.categoryName ? `${prefix}[${info.className}(${info.categoryName}) ${info.selector}]` : `${prefix}[${info.className} ${info.selector}]` });
               }
             }
             if (objcNames.length) {
@@ -1393,7 +1395,7 @@ export class App {
       const hasSwift = allRegions.some((r) => /^__swift5_/.test(r.section || ''));
       if (hasSwift && this.symbols?.funcs?.length > 0 && !this.swiftModel) {
         try {
-          await this.ensureSwift();
+          await this.ensureSwift({ bytes: fileBytes });
           this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
         } catch { /* best effort */ }
       }
@@ -3472,23 +3474,75 @@ export class App {
     this.swiftBusyAbort = controller;
     this.swiftBusyEpoch = epoch;
     producerState.promise = (async () => {
-      const read = async (addr, len) => {
-        if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-        const request = this.backend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
-        const onAbort = () => request.cancel?.();
-        controller.signal.addEventListener('abort', onAbort, { once:true });
-        try {
-          const r = await request;
-          if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
-          return r && r.found ? r.bytes : null;
-        } catch (error) {
-          if (controller.signal.aborted || error?.name === 'AbortError') throw error;
-          return null;
-        } finally {
-          controller.signal.removeEventListener('abort', onAbort);
-        }
-      };
       try {
+        let localBytes = null;
+        if (!this.patches?.size) {
+          if (opts.bytes instanceof Uint8Array && opts.bytes.byteLength > 0) {
+            localBytes = opts.bytes;
+          } else {
+            const file = this.store.get('file');
+            if (file && Number(file.size) > 0 && Number(file.size) <= 64 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+              try {
+                const buf = await file.arrayBuffer();
+                if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+                if (!this.patches?.size) localBytes = new Uint8Array(buf);
+              } catch (error) {
+                if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+                localBytes = null;
+              }
+            }
+          }
+        }
+        const localRegions = [];
+        if (localBytes) {
+          for (let i = 0; i < regions.length; i++) {
+            const r = regions[i];
+            if (!r || r.id === 'raw' || r.zerofill || r.fileOffset == null || r.vmAddr == null) continue;
+            try {
+              const size = BigInt(r.size ?? 0);
+              if (size <= 0n) continue;
+              const vmAddr = BigInt(r.vmAddr);
+              localRegions.push({ vmAddr, vmEnd: vmAddr + size, fileOffset: BigInt(r.fileOffset) });
+            } catch { /* skip malformed region */ }
+          }
+        }
+        const read = async (addr, len) => {
+          if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+          if (localBytes && localRegions.length > 0 && !this.patches?.size && addr != null && typeof addr !== 'boolean' && !(typeof addr === 'string' && !addr.trim())) {
+            try {
+              const at = BigInt(addr);
+              const want = Math.min(Number(len) || 256, 1 << 20);
+              if (Number.isSafeInteger(want) && want > 0) {
+                const wantBig = BigInt(want);
+                for (let i = 0; i < localRegions.length; i++) {
+                  const r = localRegions[i];
+                  if (at >= r.vmAddr && at < r.vmEnd) {
+                    if (at + wantBig <= r.vmEnd) {
+                      const off = Number(r.fileOffset + (at - r.vmAddr));
+                      if (Number.isSafeInteger(off) && off >= 0 && off + want <= localBytes.length) {
+                        return localBytes.subarray(off, off + want);
+                      }
+                    }
+                    break;
+                  }
+                }
+              }
+            } catch { /* fall back to backend.readAt */ }
+          }
+          const request = this.backend.readAt(addr, len, false, { priority:opts.priority === 'background' ? 'background' : 'current' });
+          const onAbort = () => request.cancel?.();
+          controller.signal.addEventListener('abort', onAbort, { once:true });
+          try {
+            const r = await request;
+            if (controller.signal.aborted) throw appProducerAbortError(controller.signal, 'Swift metadata read aborted');
+            return r && r.found ? r.bytes : null;
+          } catch (error) {
+            if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+            return null;
+          } finally {
+            controller.signal.removeEventListener('abort', onAbort);
+          }
+        };
         const model=await buildSwiftMetadataModel(read,regions,{
           budget:20000,
           signal:controller.signal,

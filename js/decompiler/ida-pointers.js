@@ -899,9 +899,8 @@ function divideTermBySize(rawTerm, D, varTypes) {
           && (isSafe64OrSignedExpr(lhs, varTypes) || (rhsIs64 && isSafeAnyIntExpr(lhs, varTypes)))) {
         const q = rhsLit / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(lhs, varTypes), isZero: false };
-        const lhsClean = stripRedundantU64Cast(lhs, varTypes);
-        const lhsStr = isUnaryExpr(lhsClean) ? lhsClean : `(${lhsClean})`;
-        return { expr: `${lhsStr} * ${q}`, isZero: false };
+        const lhsStr = isUnaryExpr(lhs) ? lhs : `(${lhs})`;
+        return { expr: `${lhsStr} * ${rhsIs64 ? `${q}ULL` : q}`, isZero: false };
       }
       const lhsLit = parseIntLiteral(lhs);
       const lhsIs64 = LIT_64_SUFFIX_RE.test(lhs.trim());
@@ -909,9 +908,8 @@ function divideTermBySize(rawTerm, D, varTypes) {
           && (isSafe64OrSignedExpr(rhs, varTypes) || (lhsIs64 && isSafeAnyIntExpr(rhs, varTypes)))) {
         const q = lhsLit / D;
         if (q === 1n) return { expr: stripRedundantU64Cast(rhs, varTypes), isZero: false };
-        const rhsClean = stripRedundantU64Cast(rhs, varTypes);
-        const rhsStr = isUnaryExpr(rhsClean) ? rhsClean : `(${rhsClean})`;
-        return { expr: `${rhsStr} * ${q}`, isZero: false };
+        const rhsStr = isUnaryExpr(rhs) ? rhs : `(${rhs})`;
+        return { expr: `${rhsStr} * ${lhsIs64 ? `${q}ULL` : q}`, isZero: false };
       }
     }
   }
@@ -2959,10 +2957,10 @@ export function rewritePointers(recs, options = {}) {
         const derefOffsets = [];
         let ok = true;
         let derefCount = 0;
-        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||return\s)\s*)${e}\s*[!=]=\s*0(?![xX.])`, 'g'));
-        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0(?![xX.])\s*[!=]=\s*)${e}(?![\s]*[+\-*/%&|^<>=])`, 'g'));
-        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
-        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`((?:if|while)\s*\(\s*)${e}(?=\s*\))`, 'g'));
+        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
+        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
+        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
+        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
         for (const bi of bodyIndices) {
           const code = outRecs[bi].code;
           if (!code.includes(X)) continue;
