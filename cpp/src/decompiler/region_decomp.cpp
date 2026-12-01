@@ -420,8 +420,8 @@ int32_t hex_region_promote_stack_webs(
     return HEX_ERR_INVALID_ARG;
   }
 
-  constexpr uint32_t kMaxRegionAccesses = 2048u;
-  constexpr uint32_t kMaxRegionWebs = 2048u;
+  constexpr uint32_t kMaxRegionAccesses = 4096u;
+  constexpr uint32_t kMaxRegionWebs = 4096u;
   if (access_count > kMaxRegionAccesses) {
     return HEX_ERR_RESOURCE_LIMIT;
   }
@@ -484,7 +484,9 @@ int32_t hex_region_promote_stack_webs(
 
   using hex::decompiler::passes::frame_util::StackSlotEmitKind;
   using hex::decompiler::passes::frame_util::classify_stack_web_emit_kind;
+  using hex::decompiler::passes::frame_util::decode_stack_web_elem_width;
   using hex::decompiler::passes::frame_util::format_byref_scalar_decl;
+  using hex::decompiler::passes::frame_util::format_typed_array_decl;
 
   uint32_t byref_count = 0u;
   uint32_t array_count = 0u;
@@ -495,22 +497,47 @@ int32_t hex_region_promote_stack_webs(
         classify_stack_web_emit_kind(entry.flags, entry.width_bytes);
     if (kind == StackSlotEmitKind::ByrefScalar) {
       byref_count++;
-    } else if (kind == StackSlotEmitKind::ArrayBuffer) {
+    } else if (kind == StackSlotEmitKind::TypedArray ||
+               kind == StackSlotEmitKind::StructLocal ||
+               kind == StackSlotEmitKind::ArrayBuffer) {
       array_count++;
-      continue;
+      if (kind == StackSlotEmitKind::ArrayBuffer) {
+        continue;
+      }
     }
 
-    // Emit individual scalar local declaration for Scalar and ByrefScalar webs
-    // (avoiding `stack_buf[]` array emission for non-overlapping BYREF scalars).
+    // Emit individual scalar local declarations for Scalar/ByrefScalar webs,
+    // typed local arrays (`uint32_t arr_10[12] = {0};`) for TypedArray webs,
+    // and bounded byte arrays (`uint8_t arr_20[16] = {0};`) for StructLocal webs.
     if (out_decls_buf != nullptr && out_decls_cap > 0u) {
       char line[64];
-      const uint32_t line_len = format_byref_scalar_decl(
-          static_cast<int64_t>(entry.stack_offset),
-          entry.width_bytes,
-          false,
-          line,
-          sizeof(line),
-          entry.web_id);
+      uint32_t line_len = 0u;
+      if (kind == StackSlotEmitKind::TypedArray) {
+        const uint16_t ew = decode_stack_web_elem_width(entry.flags);
+        line_len = format_typed_array_decl(
+            static_cast<int64_t>(entry.stack_offset),
+            ew,
+            entry.width_bytes,
+            false,
+            line,
+            sizeof(line));
+      } else if (kind == StackSlotEmitKind::StructLocal) {
+        line_len = format_typed_array_decl(
+            static_cast<int64_t>(entry.stack_offset),
+            1u,
+            entry.width_bytes,
+            false,
+            line,
+            sizeof(line));
+      } else {
+        line_len = format_byref_scalar_decl(
+            static_cast<int64_t>(entry.stack_offset),
+            entry.width_bytes,
+            false,
+            line,
+            sizeof(line),
+            entry.web_id);
+      }
       if (line_len > 0u) {
         if (line_len + 2u > out_decls_cap || decl_pos > out_decls_cap - line_len - 2u) {
           out_decls_buf[decl_pos] = '\0';
