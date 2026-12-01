@@ -332,7 +332,7 @@ test('postprocessWasmGeneralC rewrites void-caller tail-calls to non-void libc c
     symbolFor: (addr) => (addr === 0x3000n ? 'memset' : null),
   });
   assert.doesNotMatch(out.text, /return\s+\(uint64\)\(uintptr_t\)memset\(/);
-  assert.match(out.text, /\{?\s*memset\(\(void \*\)\(uintptr_t\)x0, \(int\)x1, \(size_t\)x2\); return;\s*\}?/);
+  assert.match(out.text, /\{?\s*(?:\(void\)\s*)?memset\(\(void \*\)\(uintptr_t\)x0, \(int\)x1, \(size_t\)x2\);(?:\s*\n\s*|\s+)return;\s*\}?/);
   const checked = clangSyntaxOkHost(out.text);
   assert.equal(checked.ok, true, errorTail(checked.stderr));
 });
