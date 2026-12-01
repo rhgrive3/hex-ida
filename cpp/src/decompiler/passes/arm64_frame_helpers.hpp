@@ -231,6 +231,28 @@ inline bool decode_set_fp_from_sp(uint32_t w, uint32_t* out_fp_off) noexcept {
   return true;
 }
 
+// Detect dynamic SP mutations used by VLA / alloca (`sub sp, sp, xN{, uxtx}`,
+// `add sp, sp, xN`, `and sp, sp, #imm`, or `mov sp, xN` where xN != x29).
+// Constant `sub/add sp, sp, #imm` and `mov sp, x29` return false.
+inline bool is_dynamic_sp_mutation(uint32_t w) noexcept {
+  // 1. 64-bit ADD/SUB (extended register) writing SP (Rd == 31):
+  //    encoding: 1 op 0 01011 00 1 Rm(5) opt(3) imm3(3) Rn(5) Rd(5)
+  if ((w & 0x9FE0001Fu) == 0x8B20001Fu) {
+    return true;
+  }
+  // 2. 64-bit AND (immediate) writing SP for VLA alignment: `and sp, sp, #imm`
+  //    encoding: 1 00 100100 N(1) immr(6) imms(6) Rn(5)=31 Rd(5)=31
+  if ((w & 0xFF8003FFu) == 0x920003FFu) {
+    return true;
+  }
+  // 3. `mov sp, xn` (`add sp, xn, #0`) where Rn != 29 (x29) and Rn != 31 (sp)
+  if ((w & 0xFF80001Fu) == 0x9100001Fu) {
+    const uint32_t rn = (w >> 5u) & 31u;
+    if (rn != 29u && rn != 31u) return true;
+  }
+  return false;
+}
+
 // Normalize a frame-pointer-relative offset (`x29 + fp_rel_off`) into the unified
 // entry-SP-relative signed coordinate (`sp_rel_off - frame_size`), where
 // `x29 == sp + fp_from_sp` and `sp == entry_sp - frame_size`.
