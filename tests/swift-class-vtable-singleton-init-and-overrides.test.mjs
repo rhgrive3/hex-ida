@@ -301,7 +301,12 @@ test('Swift 5 ABI: parent chain, SingletonMetadataInitialization, ResilientSuper
   assert.equal(model.conformances[1].resilientWitnessEntries[0].requirementSlot, 0);
   assert.equal(model.conformances[1].resilientWitnessEntries[0].impl, img.addrs.FN_RESILIENT_WIT);
 
-  const symbols = await extractSwiftSymbolNames(model, { execRanges, read: img.read });
+  // Default (includeSyntheticSlotNames: false) must emit ONLY confirmed non-synthetic names
+  const defaultSymbols = await extractSwiftSymbolNames(model, { execRanges, read: img.read });
+  for (const s of defaultSymbols) {
+    assert.ok(!/\.(method|getter|setter|modify|override|default)_\d+/.test(s.name), `unexpected synthetic slot name by default: ${s.name}`);
+  }
+  const symbols = await extractSwiftSymbolNames(model, { execRanges, read: img.read, includeSyntheticSlotNames: true });
   const nameByAddr = new Map(symbols.map((s) => [s.addr.toString(), s.name]));
 
   // All emitted VAs are inside execRanges and 4-byte aligned, and use dot notation (no ::)
@@ -340,7 +345,9 @@ test('worker-legacy: sanitizeStubPointer arm64e auth rebases + swiftReflectionFu
     BigInt, Map, Set, WeakMap, WeakSet, Promise, Object, Array, Math, Number,
     String, Boolean, RegExp, Error, TypeError, RangeError, JSON, Date,
     setTimeout, clearTimeout,
+    WebAssembly,
     process,
+    __HEX_SWIFT_RESOLVERS__: { buildSwiftMetadataModel, extractSwiftSymbolNames },
   });
   context.self = context;
   context.globalThis = context;
@@ -400,12 +407,22 @@ test('worker-legacy: sanitizeStubPointer arm64e auth rebases + swiftReflectionFu
   assert.equal(res.addrs.length, res.names.length);
   assert.equal(res.addrs.length, res.nameProvenance.length);
   const idxMap = new Map(res.addrs.map((a, i) => [a.toString(), i]));
-  const baseMethodIdx = idxMap.get(img.addrs.FN_BASE_METHOD1.toString());
-  assert.notEqual(baseMethodIdx, undefined, 'analyzeSlice should recover Swift vtable method');
-  assert.equal(res.names[baseMethodIdx], 'DemoMod.BaseNode.method_1');
-  assert.deepEqual({ ...res.nameProvenance[baseMethodIdx] }, { source: 'swift-metadata', confidence: 0.9, confirmed: true });
+  const baseAccIdx = idxMap.get(img.addrs.FN_BASE_ACC.toString());
+  assert.notEqual(baseAccIdx, undefined, 'analyzeSlice should recover Swift metadata accessor');
+  assert.equal(res.names[baseAccIdx], 'type metadata accessor for DemoMod.BaseNode');
+  assert.deepEqual({ ...res.nameProvenance[baseAccIdx] }, { source: 'swift-metadata', confidence: 0.9, confirmed: true });
 
+  const baseCompIdx = idxMap.get(img.addrs.FN_BASE_COMP.toString());
+  assert.notEqual(baseCompIdx, undefined, 'analyzeSlice should recover Swift completion function');
+  assert.equal(res.names[baseCompIdx], 'type metadata completion function for DemoMod.BaseNode');
+
+  const baseInitIdx = idxMap.get(img.addrs.FN_BASE_INIT.toString());
+  assert.notEqual(baseInitIdx, undefined, 'analyzeSlice should recover Swift allocating init');
+  assert.equal(res.names[baseInitIdx], 'DemoMod.BaseNode.__allocating_init');
+
+  // Synthetic slot names must NOT be emitted by default
+  const baseMethodIdx = idxMap.get(img.addrs.FN_BASE_METHOD1.toString());
+  assert.ok(baseMethodIdx === undefined || res.names[baseMethodIdx] !== 'DemoMod.BaseNode.method_1');
   const subOverrideIdx = idxMap.get(img.addrs.FN_SUB_OVERRIDE1.toString());
-  assert.notEqual(subOverrideIdx, undefined, 'analyzeSlice should recover Swift override method');
-  assert.equal(res.names[subOverrideIdx], 'DemoMod.DerivedNode.method_1');
+  assert.ok(subOverrideIdx === undefined || res.names[subOverrideIdx] !== 'DemoMod.DerivedNode.method_1');
 });

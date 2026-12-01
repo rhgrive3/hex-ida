@@ -218,7 +218,7 @@ typedef struct alignas(8) HexLsdaHeader {
 } HexLsdaHeader;
 
 // ============================================================================
-// 3. HSIG1 Binary Signature Format PODs (v6 §11)
+// 3. HSIG1 Binary Signature Format & Structural Matching PODs (v6 §11)
 // ============================================================================
 
 enum {
@@ -233,6 +233,33 @@ enum {
   HEX_SIG_ENTRY_HAS_TAIL_CRC  = 1u << 1,
   HEX_SIG_ENTRY_VENDOR_LIB    = 1u << 2,
   HEX_SIG_ENTRY_CRYPTO_LIB    = 1u << 3,
+};
+
+enum {
+  HEX_SIG_FLAG_NONE              = 0u,
+  HEX_SIG_FLAG_CROSS_TOOLCHAIN   = 1u << 0,
+  HEX_SIG_FLAG_STRIP_LANDING_PADS = 1u << 1,
+  HEX_SIG_FLAG_SHORT_STUB_GUARD  = 1u << 2,
+  HEX_SIG_FLAG_HASH_PREFILTER    = 1u << 3,
+};
+
+enum {
+  HEX_STRUCT_PASS_NONE     = 0u,
+  HEX_STRUCT_PASS_STRING   = 1u,
+  HEX_STRUCT_PASS_SYSCALL  = 2u,
+  HEX_STRUCT_PASS_SEQ20    = 3u,
+  HEX_STRUCT_PASS_CALLGRAPH = 4u,
+  HEX_STRUCT_PASS_HSIG_VERIFY = 5u,
+};
+
+enum {
+  HEX_STRUCT_CAND_HAS_REC = 1u << 0,
+};
+
+enum {
+  HEX_STRUCT_GROUP_NONE      = 0u,
+  HEX_STRUCT_GROUP_PASS      = 1u,
+  HEX_STRUCT_GROUP_AMBIGUOUS = 2u,
 };
 
 typedef enum HexSigMatchStatus {
@@ -290,6 +317,72 @@ typedef struct alignas(8) HexSigMatchResult {
   uint16_t candidate_count;    // +0x1E: entries passing prologue match
 } HexSigMatchResult;
 
+// 16 bytes (alignas(4)) — Batch HSIG1 Match Request
+typedef struct alignas(4) HexSigBatchReq {
+  uint32_t code_off;           // +0x00: byte offset into code_buf
+  uint32_t code_len;           // +0x04: slice length in bytes
+  uint32_t func_size;          // +0x08: full function size in bytes (0 = use code_len)
+  uint32_t reserved;           // +0x0C: 0
+} HexSigBatchReq;
+
+// 16 bytes (alignas(8)) — Batch ARM64 Structural Feature Request
+typedef struct alignas(8) HexArm64StructReq {
+  uint64_t func_va;            // +0x00: function virtual address
+  uint32_t code_off;           // +0x08: byte offset into code_buf
+  uint32_t code_len;           // +0x0C: slice length in bytes
+} HexArm64StructReq;
+
+// 160 bytes (alignas(8)) — ARM64 Structural Features Output (zero implicit padding)
+typedef struct alignas(8) HexArm64StructFeatures {
+  uint32_t hist[16];           // +0x00: 16-bin opcode histogram (64 B)
+  uint32_t effective_insns;    // +0x40: effective instruction count excluding NOP/BTI/PAC (4 B)
+  uint16_t syscalls[8];        // +0x44: unique syscall numbers (16 B)
+  uint16_t consts[16];         // +0x54: unique distinctive MOVZ/MOVK 16-bit constants (32 B)
+  uint8_t  seq20[20];          // +0x74: first 20 effective opcode classes (20 B)
+  uint8_t  seq20_len;          // +0x88: valid entries in seq20 (0..20)
+  uint8_t  syscall_count;      // +0x89: valid entries in syscalls (0..8)
+  uint8_t  const_count;        // +0x8A: valid entries in consts (0..16)
+  uint8_t  pad0;               // +0x8B: explicit padding (0)
+  uint32_t rodata_va_off;      // +0x8C: start index in out_rodata_vas[]
+  uint32_t rodata_va_count;    // +0x90: count in out_rodata_vas[]
+  uint32_t reserved0;          // +0x94: 0
+  uint32_t reserved1;          // +0x98: 0
+  uint32_t reserved2;          // +0x9C: 0
+} HexArm64StructFeatures;
+
+// 88 bytes (alignas(4)) — Structural Match Candidate Input (zero implicit padding)
+typedef struct alignas(4) HexStructScoreCand {
+  uint32_t cand_hist[16];      // +0x00: candidate 16-bin histogram (64 B)
+  uint32_t cand_n;             // +0x40: candidate effective instruction count (4 B)
+  uint16_t shared_callees;     // +0x44: shared resolved callees
+  uint16_t shared_callers;     // +0x46: shared resolved callers
+  uint16_t union_edges;        // +0x48: union of resolved edges
+  uint16_t min_neighbor_deg;   // +0x4A: minimum degree among shared neighbors
+  uint8_t  const_hits;         // +0x4C: matching distinctive constants count
+  uint8_t  sys_hit;            // +0x4D: 1 if syscall matches, 0 otherwise
+  uint8_t  is_anchor_neighbor; // +0x4E: 1 if shared edge touches high-confidence anchor
+  uint8_t  pass_mode;          // +0x4F: HEX_STRUCT_PASS_*
+  uint16_t str_len;            // +0x50: matched unique string byte length (Pass 1A)
+  uint16_t cand_flags;         // +0x52: HEX_STRUCT_CAND_* (bit0 = HAS_REC)
+  uint32_t reserved;           // +0x54: 0
+} HexStructScoreCand;
+
+// 16 bytes (alignas(4)) — Structural Match Candidate Score Output
+typedef struct alignas(4) HexStructScoreOut {
+  uint32_t passed;             // +0x00: 1 if passed false-positive gates, 0 otherwise
+  uint32_t score_x1000;        // +0x04: fixed-point integer score (x1000)
+  uint32_t cos_x1000;          // +0x08: fixed-point integer cosine similarity (0..1000)
+  uint32_t size_sim_x1000;     // +0x0C: fixed-point integer size similarity (0..1000)
+} HexStructScoreOut;
+
+// 16 bytes (alignas(4)) — Structural Match Function-Group Verdict Output
+typedef struct alignas(4) HexStructGroupResult {
+  uint32_t best_idx;           // +0x00: winning candidate index (0xFFFFFFFFu = none)
+  uint32_t best_score_x1000;   // +0x04: winning candidate score_x1000
+  uint32_t margin_x1000;       // +0x08: best - runner_up score_x1000
+  uint32_t status;             // +0x0C: HEX_STRUCT_GROUP_* (0=NONE, 1=PASS, 2=AMBIGUOUS)
+} HexStructGroupResult;
+
 // ============================================================================
 // 4. Static Layout Assertions (C++20)
 // ============================================================================
@@ -330,6 +423,24 @@ static_assert(alignof(HexSigEntry) == 8, "HexSigEntry alignof must be 8");
 
 static_assert(sizeof(HexSigMatchResult) == 32, "HexSigMatchResult must be 32 bytes");
 static_assert(alignof(HexSigMatchResult) == 8, "HexSigMatchResult alignof must be 8");
+
+static_assert(sizeof(HexSigBatchReq) == 16, "HexSigBatchReq must be 16 bytes");
+static_assert(alignof(HexSigBatchReq) == 4, "HexSigBatchReq alignof must be 4");
+
+static_assert(sizeof(HexArm64StructReq) == 16, "HexArm64StructReq must be 16 bytes");
+static_assert(alignof(HexArm64StructReq) == 8, "HexArm64StructReq alignof must be 8");
+
+static_assert(sizeof(HexArm64StructFeatures) == 160, "HexArm64StructFeatures must be 160 bytes");
+static_assert(alignof(HexArm64StructFeatures) == 8, "HexArm64StructFeatures alignof must be 8");
+
+static_assert(sizeof(HexStructScoreCand) == 88, "HexStructScoreCand must be 88 bytes");
+static_assert(alignof(HexStructScoreCand) == 4, "HexStructScoreCand alignof must be 4");
+
+static_assert(sizeof(HexStructScoreOut) == 16, "HexStructScoreOut must be 16 bytes");
+static_assert(alignof(HexStructScoreOut) == 4, "HexStructScoreOut alignof must be 4");
+
+static_assert(sizeof(HexStructGroupResult) == 16, "HexStructGroupResult must be 16 bytes");
+static_assert(alignof(HexStructGroupResult) == 4, "HexStructGroupResult alignof must be 4");
 #endif
 
 // ============================================================================
@@ -361,6 +472,21 @@ HexStatus hex_hexsig_normalize_arm64(
     uint8_t* out_mask32,
     uint64_t* out_hash64);
 
+HEX_WASM_EXPORT("hex_hexsig_strip_arm64_landing_pads")
+uint32_t hex_hexsig_strip_arm64_landing_pads(
+    const uint8_t* code_ptr,
+    uint32_t code_len,
+    uint32_t max_skip);
+
+HEX_WASM_EXPORT("hex_hexsig_normalize_arm64_ex")
+HexStatus hex_hexsig_normalize_arm64_ex(
+    const uint8_t* code_ptr,
+    uint32_t code_len,
+    uint32_t flags,
+    uint8_t* out_norm32,
+    uint8_t* out_mask32,
+    uint64_t* out_hash64);
+
 HEX_WASM_EXPORT("hex_hexsig_normalize_x64")
 HexStatus hex_hexsig_normalize_x64(
     const uint8_t* code_ptr,
@@ -375,6 +501,52 @@ HexStatus hex_hexsig_match_fn(
     uint32_t code_len,
     uint32_t arch,
     HexSigMatchResult* out_result);
+
+HEX_WASM_EXPORT("hex_hexsig_match_fn_ex")
+HexStatus hex_hexsig_match_fn_ex(
+    const uint8_t* code_ptr,
+    uint32_t code_len,
+    uint32_t func_size,
+    uint32_t arch,
+    uint32_t flags,
+    uint32_t min_confidence,
+    HexSigMatchResult* out_result);
+
+HEX_WASM_EXPORT("hex_hexsig_match_batch")
+uint32_t hex_hexsig_match_batch(
+    const uint8_t* code_buf,
+    uint32_t code_buf_len,
+    const HexSigBatchReq* reqs,
+    uint32_t req_count,
+    uint32_t arch,
+    uint32_t flags,
+    uint32_t min_confidence,
+    HexSigMatchResult* out_results);
+
+HEX_WASM_EXPORT("hex_hexsig_extract_arm64_struct_features_batch")
+uint32_t hex_hexsig_extract_arm64_struct_features_batch(
+    const uint8_t* code_buf,
+    uint32_t code_buf_len,
+    const HexArm64StructReq* reqs,
+    uint32_t req_count,
+    uint32_t rodata_lo_lo,
+    uint32_t rodata_lo_hi,
+    uint32_t rodata_hi_lo,
+    uint32_t rodata_hi_hi,
+    HexArm64StructFeatures* out_feats,
+    uint64_t* out_rodata_vas,
+    uint32_t max_rodata_vas,
+    uint32_t* out_rodata_total);
+
+HEX_WASM_EXPORT("hex_hexsig_score_struct_batch")
+uint32_t hex_hexsig_score_struct_batch(
+    const uint32_t* fn_hist16,
+    uint32_t fn_n,
+    const HexStructScoreCand* cands,
+    uint32_t cand_count,
+    uint32_t min_margin_x1000,
+    HexStructScoreOut* out_scores,
+    HexStructGroupResult* out_group);
 
 HEX_WASM_EXPORT("hex_sparse_switch_detect")
 HexStatus hex_sparse_switch_detect(

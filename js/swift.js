@@ -857,7 +857,7 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
             ov.baseMethodSlot=matched.index;
             ov.baseMethodFlags=matched.flags;
             ov.async=!!matched.async;
-          } else if(baseClass.vtableAddress!=null&&ov.baseMethodAddress>=baseClass.vtableAddress&&((ov.baseMethodAddress-baseClass.vtableAddress)%8n)===0n){
+          } else if(baseClass.vtableAddress!=null&&ov.baseMethodAddress>=baseClass.vtableAddress&&ov.baseMethodAddress<baseClass.vtableAddress+BigInt((baseClass.vtable||[]).length)*8n&&((ov.baseMethodAddress-baseClass.vtableAddress)%8n)===0n){
             ov.baseMethodSlot=Number((ov.baseMethodAddress-baseClass.vtableAddress)/8n);
           }
         }
@@ -896,7 +896,7 @@ export async function buildSwiftMetadataModel(read,sections,opts={}){
   }
   for(const w of witnessSeeds){
     if(signal?.aborted)return null;
-    const entries=await parseSwiftWitnessTable(get,w.entriesAddress??w.address,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
+    const wtEntriesAddr=w.entriesAddress??((w.includesDescriptorHeader!==false&&pointerBytes!=null)?BigInt(w.address)+SWIFT_WITNESS_TABLE_FIRST_REQUIREMENT_OFFSET*BigInt(pointerBytes):w.address);const entries=await parseSwiftWitnessTable(get,wtEntriesAddr,w.count,budget,{...opts,parseNested}),expected=Math.min(normalizeBudget(w.count,0,100000),budget);if(entries.length!==expected||Number(w.count)>budget||entries.some((x)=>x.resolved!==true))witnessTablesComplete=false;witnessTables.push({...w,entries});
   }
   const completeness={types:typeScan.completeness,protocols:protoScan.completeness,conformances:confScan.completeness,vtables:{complete:vtablesComplete},witnessTables:{complete:witnessTablesComplete},genericContexts:{complete:genericContextsComplete},captures:captures.completeness};
   completeness.complete=Object.values(completeness).every((x)=>x?.complete===true);

@@ -1,0 +1,311 @@
+#include "hex_hexsig.hpp"
+#include "hex_type_system.hpp"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+void write_u16(uint8_t* p, uint32_t off, uint16_t v) {
+  p[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+  p[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+void write_u32(uint8_t* p, uint32_t off, uint32_t v) {
+  p[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+  p[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  p[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  p[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void write_u64(uint8_t* p, uint32_t off, uint64_t v) {
+  write_u32(p, off + 0, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+  write_u32(p, off + 4, static_cast<uint32_t>(v >> 32));
+}
+
+uint32_t fnv32_pack(const uint8_t* p, uint32_t len) {
+  uint32_t h = 0x811C9DC5u;
+  for (uint32_t i = 0; i < len; ++i) {
+    uint8_t b = (i >= 0x1Cu && i < 0x20u) ? 0u : p[i];
+    h ^= static_cast<uint32_t>(b);
+    h *= 0x01000193u;
+  }
+  return h;
+}
+
+std::vector<uint8_t> make_pack(const std::vector<std::pair<std::string, std::vector<uint32_t>>>& items) {
+  std::vector<uint8_t> str_pool;
+  std::vector<std::pair<uint32_t, uint16_t>> str_locs;
+  for (const auto& it : items) {
+    uint32_t off = static_cast<uint32_t>(str_pool.size());
+    for (char c : it.first) str_pool.push_back(static_cast<uint8_t>(c));
+    str_pool.push_back(0u);
+    str_locs.push_back({off, static_cast<uint16_t>(it.first.size())});
+  }
+
+  const uint32_t entries_off = 32u;
+  const uint32_t entry_count = static_cast<uint32_t>(items.size());
+  const uint32_t str_pool_off = entries_off + entry_count * 96u;
+  const uint32_t total_size = str_pool_off + static_cast<uint32_t>(str_pool.size());
+
+  std::vector<uint8_t> buf(total_size, 0u);
+  buf[0] = 'H'; buf[1] = 'S'; buf[2] = 'I'; buf[3] = 'G';
+  write_u16(buf.data(), 0x04, 1u);
+  write_u16(buf.data(), 0x06, HEX_SIG_ARCH_ARM64);
+  write_u32(buf.data(), 0x08, entry_count);
+  write_u32(buf.data(), 0x0C, entries_off);
+  write_u32(buf.data(), 0x10, str_pool_off);
+  write_u32(buf.data(), 0x14, static_cast<uint32_t>(str_pool.size()));
+  write_u32(buf.data(), 0x18, total_size);
+
+  for (uint32_t i = 0; i < entry_count; ++i) {
+    const auto& words = items[i].second;
+    std::vector<uint8_t> code(words.size() * 4u, 0u);
+    for (size_t k = 0; k < words.size(); ++k) {
+      write_u32(code.data(), static_cast<uint32_t>(k * 4u), words[k]);
+    }
+    uint8_t norm[32] = {};
+    uint8_t mask[32] = {};
+    alignas(8) uint64_t hash64 = 0ULL;
+    const HexStatus st = hex_hexsig_normalize_arm64_ex(
+        code.data(), static_cast<uint32_t>(code.size()), HEX_SIG_FLAG_CROSS_TOOLCHAIN,
+        norm, mask, &hash64);
+    assert(st == HEX_OK);
+
+    const uint32_t eoff = entries_off + i * 96u;
+    const uint8_t plen = static_cast<uint8_t>(code.size() < 32u ? code.size() : 32u);
+    write_u64(buf.data(), eoff + 0x00, hash64);
+    write_u32(buf.data(), eoff + 0x08, str_locs[i].first);
+    write_u16(buf.data(), eoff + 0x0C, str_locs[i].second);
+    write_u16(buf.data(), eoff + 0x14, HEX_SIG_ENTRY_HAS_WILDCARDS);
+    buf[eoff + 0x16] = HEX_SIG_ARCH_ARM64;
+    buf[eoff + 0x17] = plen;
+    write_u16(buf.data(), eoff + 0x18, plen);
+    write_u16(buf.data(), eoff + 0x1A, 0u);
+    write_u16(buf.data(), eoff + 0x1C, 920u);
+    std::memcpy(buf.data() + eoff + 0x20, norm, 32u);
+    std::memcpy(buf.data() + eoff + 0x40, mask, 32u);
+  }
+  std::memcpy(buf.data() + str_pool_off, str_pool.data(), str_pool.size());
+  write_u32(buf.data(), 0x1C, fnv32_pack(buf.data(), total_size));
+  return buf;
+}
+
+void test_landing_pad_boundaries() {
+  assert(hex_hexsig_strip_arm64_landing_pads(nullptr, 16u, 2u) == 0u);
+  uint8_t tiny[7] = {};
+  assert(hex_hexsig_strip_arm64_landing_pads(tiny, 0u, 2u) == 0u);
+  assert(hex_hexsig_strip_arm64_landing_pads(tiny, 4u, 2u) == 0u);
+  assert(hex_hexsig_strip_arm64_landing_pads(tiny, 7u, 2u) == 0u);
+
+  uint8_t pads[16] = {};
+  write_u32(pads, 0, 0xD503245Fu);  // bti c
+  write_u32(pads, 4, 0xD503233Fu);  // paciasp
+  write_u32(pads, 8, 0xD50324DFu);  // bti jc
+  write_u32(pads, 12, 0xD65F03C0u); // ret
+  assert(hex_hexsig_strip_arm64_landing_pads(pads, 16u, 0u) == 0u);
+  assert(hex_hexsig_strip_arm64_landing_pads(pads, 16u, 2u) == 8u);
+  assert(hex_hexsig_strip_arm64_landing_pads(pads, 16u, UINT32_MAX) == 12u);
+  assert(hex_hexsig_strip_arm64_landing_pads(pads, 8u, 2u) == 4u);
+}
+
+void test_normalize_and_alignment() {
+  uint8_t code[16] = {};
+  write_u32(code, 0, 0x90000001u);  // adrp x1, #0
+  write_u32(code, 4, 0xA9BE7BFDu);  // stp x29, x30, [sp, #-32]! (must NOT clear x1 in cross-toolchain)
+  write_u32(code, 8, 0x91004021u);  // add x1, x1, #0x10
+  write_u32(code, 12, 0xD65F03C0u); // ret
+
+  uint8_t norm[32] = {};
+  uint8_t mask[32] = {};
+  alignas(8) uint8_t unaligned_buf[16] = {};
+  uint64_t* bad_ptr = reinterpret_cast<uint64_t*>(unaligned_buf + 1);
+  assert(hex_hexsig_normalize_arm64_ex(code, 16u, HEX_SIG_FLAG_CROSS_TOOLCHAIN, norm, mask, bad_ptr) == HEX_ERR_INVALID_ARG);
+
+  alignas(8) uint64_t hash = 0ULL;
+  assert(hex_hexsig_normalize_arm64_ex(code, 16u, HEX_SIG_FLAG_CROSS_TOOLCHAIN, norm, mask, &hash) == HEX_OK);
+  // Third instruction mask must be 0xFF8003FF (ADRP tracking preserved across STP)
+  const uint32_t m2 = static_cast<uint32_t>(mask[8]) |
+                      (static_cast<uint32_t>(mask[9]) << 8) |
+                      (static_cast<uint32_t>(mask[10]) << 16) |
+                      (static_cast<uint32_t>(mask[11]) << 24);
+  assert(m2 == 0xFF8003FFu);
+}
+
+void test_mount_heapsort_and_ambiguity() {
+  const std::vector<uint32_t> fnA = {
+      0xA9BE7BFDu, 0x910003FDu, 0x90000001u, 0x91004021u,
+      0x94000000u, 0xF100001Fu, 0xA8C27BFDu, 0xD65F03C0u};
+  const std::vector<uint32_t> fnShort = {0xD2800020u, 0xD65F03C0u};
+  auto pack = make_pack({
+      {"dup_sym_1", fnA},
+      {"dup_sym_2", fnA},
+      {"short_stub", fnShort},
+  });
+  assert(hex_hexsig_mount(pack.data(), static_cast<uint32_t>(pack.size())) == HEX_OK);
+
+  uint8_t qbuf[36] = {};
+  write_u32(qbuf, 0, 0xD503245Fu);  // bti c
+  for (size_t i = 0; i < fnA.size(); ++i) {
+    write_u32(qbuf, static_cast<uint32_t>(4u + i * 4u), fnA[i]);
+  }
+  HexSigMatchResult res = {};
+  const uint32_t flags = HEX_SIG_FLAG_CROSS_TOOLCHAIN |
+                         HEX_SIG_FLAG_STRIP_LANDING_PADS |
+                         HEX_SIG_FLAG_SHORT_STUB_GUARD |
+                         HEX_SIG_FLAG_HASH_PREFILTER;
+  assert(hex_hexsig_match_fn_ex(qbuf, 36u, 36u, HEX_SIG_ARCH_ARM64, flags, 0u, &res) == HEX_OK);
+  assert(res.status == HEX_SIG_MATCH_AMBIGUOUS);
+  assert(res.entry_index != 0xFFFFFFFFu);
+
+  // Short stub guard rejects 8B stub matching a 64B function
+  uint8_t sbuf[8] = {};
+  write_u32(sbuf, 0, fnShort[0]);
+  write_u32(sbuf, 4, fnShort[1]);
+  assert(hex_hexsig_match_fn_ex(sbuf, 8u, 64u, HEX_SIG_ARCH_ARM64, flags, 0u, &res) == HEX_OK);
+  assert(res.status == HEX_SIG_MATCH_NONE);
+  assert(hex_hexsig_match_fn_ex(sbuf, 8u, 8u, HEX_SIG_ARCH_ARM64, flags, 0u, &res) == HEX_OK);
+  assert(res.status == HEX_SIG_MATCH_PROLOGUE);
+}
+
+void test_struct_features_and_scoring_ub() {
+  // Test near UINT64_MAX VA, negative ADRP displacement, >4096 insns clamp, zero hist, >4096 cand hist clamp
+  std::vector<uint8_t> code(16u, 0u);
+  write_u32(code.data(), 0, 0xB0000000u);  // adrp x0, +0x1000
+  write_u32(code.data(), 4, 0x91008000u);  // add x0, x0, #0x20
+  write_u32(code.data(), 8, 0xD2801588u);  // mov x8, #172 (getpid)
+  write_u32(code.data(), 12, 0xD4000001u); // svc #0
+
+  HexArm64StructReq reqs[2] = {
+      {0x400000ULL, 0u, 16u},
+      {UINT64_MAX - 4ULL, 0u, 16u},
+  };
+  HexArm64StructFeatures feats[2] = {};
+  uint64_t rovas[16] = {};
+  uint32_t ro_total = 0u;
+  uint32_t done = hex_hexsig_extract_arm64_struct_features_batch(
+      code.data(), 16u, reqs, 2u,
+      0x401000u, 0u, 0x402000u, 0u,
+      feats, rovas, 16u, &ro_total);
+  assert(done == 2u);
+  assert(feats[0].effective_insns == 4u);
+  assert(feats[0].syscall_count == 1u && feats[0].syscalls[0] == 172u);
+  assert(feats[0].rodata_va_count == 1u && rovas[feats[0].rodata_va_off] == 0x401020ULL);
+
+  // Scoring: zero histogram -> 0, overflow-clamped cand_hist (> 4096) -> safe, tiny syscall !rec -> PASS
+  uint32_t zero_hist[16] = {};
+  HexStructScoreCand cands[2] = {};
+  cands[0].cand_n = 3u;
+  cands[0].pass_mode = HEX_STRUCT_PASS_SYSCALL;
+  cands[0].cand_flags = 0u; // !rec tiny syscall wrapper
+  cands[1].cand_n = 100000u;
+  for (int i = 0; i < 16; ++i) cands[1].cand_hist[i] = 999999u;
+  cands[1].pass_mode = HEX_STRUCT_PASS_STRING;
+  cands[1].str_len = 6u;
+  cands[1].cand_flags = HEX_STRUCT_CAND_HAS_REC;
+
+  HexStructScoreOut scores[2] = {};
+  HexStructGroupResult group = {};
+  uint32_t sd = hex_hexsig_score_struct_batch(zero_hist, 3u, cands, 2u, 120u, scores, &group);
+  assert(sd == 2u);
+  assert(scores[0].passed == 1u);
+  assert(scores[1].passed == 0u);
+  assert(group.status == HEX_STRUCT_GROUP_PASS && group.best_idx == 0u);
+}
+
+
+void test_extra_boundaries_and_hsig_verify() {
+  // 1) 4100-insn (16400 B) real clamp + negative ADRP displacement (valid + underflow at func_va = 0)
+  std::vector<uint8_t> big_code(4100u * 4u, 0u);
+  // Insn 0: ADRP x0, -1 page (immhi = 0x7FFFF, immlo = 3 => imm21 = 0x1FFFFF => -1 page)
+  // Encoding: 0x90000000 | (3 << 29) | (0x7FFFF << 5) | 0 = 0xF0FFFFE0
+  const uint32_t adrp_neg1 = 0xF0FFFFE0u;
+  // Insn 1: ADD x0, x0, #0x40 => 0x91010000
+  const uint32_t add_x0_40 = 0x91010000u;
+  // Remaining insns: ADD x1, x1, #1 => 0x91000421
+  for (uint32_t i = 0; i < 4100u; ++i) {
+    uint32_t w = (i == 0u) ? adrp_neg1 : ((i == 1u) ? add_x0_40 : 0x91000421u);
+    big_code[i * 4u + 0u] = static_cast<uint8_t>(w & 0xFFu);
+    big_code[i * 4u + 1u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+    big_code[i * 4u + 2u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+    big_code[i * 4u + 3u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+  }
+  HexArm64StructReq reqs[2] = {};
+  reqs[0].func_va = 0x402000ULL; // -1 page => 0x401000 + 0x40 = 0x401040 (valid)
+  reqs[0].code_off = 0u;
+  reqs[0].code_len = static_cast<uint32_t>(big_code.size());
+  reqs[1].func_va = 0x0ULL; // -1 page underflows => rejected without UB
+  reqs[1].code_off = 0u;
+  reqs[1].code_len = 8u;
+
+  HexArm64StructFeatures feats[2] = {};
+  uint64_t ro_vas[32] = {};
+  uint32_t ro_total = 0u;
+  uint32_t done = hex_hexsig_extract_arm64_struct_features_batch(
+      big_code.data(), static_cast<uint32_t>(big_code.size()),
+      reqs, 2u, 0u, 0u, 0u, 0u, feats, ro_vas, 32u, &ro_total);
+  assert(done == 2u);
+  assert(feats[0].effective_insns == 4096u); // clamped from 4100 to kMaxStructInsns (4096)
+  assert(feats[0].rodata_va_count == 1u);
+  assert(ro_vas[feats[0].rodata_va_off] == 0x401040ULL);
+  assert(feats[1].rodata_va_count == 0u);
+
+  // 2) hex_hexsig_match_batch boundaries: req_count=0, req_count=257 clamp, code_off=UINT32_MAX, func_size=0/<skipped, code_len=1/3
+  HexSigMatchResult out_res[260] = {};
+  assert(hex_hexsig_match_batch(big_code.data(), 64u, nullptr, 0u, HEX_SIG_ARCH_ARM64, 0u, 800u, out_res) == 0u);
+  std::vector<HexSigBatchReq> breqs(257u);
+  for (uint32_t i = 0; i < 257u; ++i) {
+    breqs[i].code_off = (i == 0u) ? 0xFFFFFFFFu : 0u;
+    breqs[i].code_len = (i == 1u) ? 1u : ((i == 2u) ? 3u : 32u);
+    breqs[i].func_size = (i == 3u) ? 0u : ((i == 4u) ? 2u : 32u);
+    breqs[i].reserved = 0u;
+  }
+  uint32_t bdone = hex_hexsig_match_batch(
+      big_code.data(), 64u, breqs.data(), 257u,
+      HEX_SIG_ARCH_ARM64,
+      HEX_SIG_FLAG_STRIP_LANDING_PADS | HEX_SIG_FLAG_SHORT_STUB_GUARD | HEX_SIG_FLAG_HASH_PREFILTER,
+      800u, out_res);
+  assert(bdone == 256u); // clamped to kMaxBatchReqs
+  assert(out_res[0].status == HEX_SIG_MATCH_NONE);
+  assert(out_res[1].status == HEX_SIG_MATCH_NONE);
+  assert(out_res[2].status == HEX_SIG_MATCH_NONE);
+
+  // 3) HEX_STRUCT_PASS_HSIG_VERIFY gate: size_sim >= 650 && cos >= 800 passes; size_sim=611 rejects
+  uint32_t qh[16] = {1u, 0u, 0u, 2u, 10u, 0u, 5u, 4u, 6u, 8u, 2u, 4u, 6u, 4u, 1u, 1u}; // n=54
+  HexStructScoreCand vcands[2] = {};
+  for (int i = 0; i < 16; ++i) {
+    vcands[0].cand_hist[i] = qh[i];
+    vcands[1].cand_hist[i] = qh[i];
+  }
+  vcands[0].cand_n = 50u; // size_sim = 50/54 = 925 >= 650, cos = 1000 >= 800 -> PASS
+  vcands[0].pass_mode = HEX_STRUCT_PASS_HSIG_VERIFY;
+  vcands[0].cand_flags = HEX_STRUCT_CAND_HAS_REC;
+  vcands[1].cand_n = 33u; // size_sim = 33/54 = 611 < 650 -> REJECT
+  vcands[1].pass_mode = HEX_STRUCT_PASS_HSIG_VERIFY;
+  vcands[1].cand_flags = HEX_STRUCT_CAND_HAS_REC;
+
+  HexStructScoreOut vscores[2] = {};
+  HexStructGroupResult vgroup = {};
+  uint32_t vd = hex_hexsig_score_struct_batch(qh, 54u, vcands, 2u, 0u, vscores, &vgroup);
+  assert(vd == 2u);
+  assert(vscores[0].passed == 1u);
+  assert(vscores[1].passed == 0u);
+  assert(vgroup.status == HEX_STRUCT_GROUP_PASS && vgroup.best_idx == 0u);
+}
+
+}  // namespace
+
+int main() {
+  test_landing_pad_boundaries();
+  test_normalize_and_alignment();
+  test_mount_heapsort_and_ambiguity();
+  test_struct_features_and_scoring_ub();
+  test_extra_boundaries_and_hsig_verify();
+  std::printf("test_hexsig_engine_native: ALL PASS\n");
+  return 0;
+}
+
