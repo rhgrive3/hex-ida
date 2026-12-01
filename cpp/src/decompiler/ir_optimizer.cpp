@@ -516,6 +516,39 @@ HexStatus optimize_ir(
             if (!state_read_first_inst.set(slot, i)) return HEX_ERR_OOM;
           }
         }
+      } else {
+        // Even when the function contains CALLs, deduplicate consecutive STATE_READs
+        // of the same slot within the same basic block as long as no CALL or STATE_WRITE intervenes.
+        for (uint32_t b = 0; b < n; ++b) {
+          if (!fn.reachable_mask[b]) continue;
+          const uint32_t ib = fn.block_inst_off[b];
+          const uint32_t ie = fn.block_inst_off[b + 1u];
+          OrderedMap<uint64_t, uint32_t> blk_reads(&scratch);
+          for (uint32_t idx = ib; idx < ie; ++idx) {
+            const uint32_t id = fn.block_inst_ids[idx];
+            const IrInst& ins = fn.insts[id];
+            if (ins.op == HEX_IR_OP_NOP) continue;
+            if (ins.op == HEX_IR_OP_CALL || ins.op == HEX_IR_OP_UNKNOWN) {
+              blk_reads.clear();
+              continue;
+            }
+            if (ins.op == HEX_IR_OP_STATE_WRITE) {
+              blk_reads.erase(ins.imm64_or_sym);
+              continue;
+            }
+            if (ins.op != HEX_IR_OP_STATE_READ) continue;
+            const uint32_t dst = fn.inst_ssa_dst[id];
+            if (dst == kNone || dst >= val_count || def_count[dst] != 1u) continue;
+            const uint64_t slot = ins.imm64_or_sym;
+            if (const uint32_t* first_val = blk_reads.find(slot)) {
+              if (*first_val != dst && def_count[*first_val] <= 1u) {
+                rep[dst] = *first_val;
+              }
+            } else {
+              if (!blk_reads.set(slot, dst)) return HEX_ERR_OOM;
+            }
+          }
+        }
       }
 
       // Collect copies from 64-bit HEX_IR_OP_MOV (single-def parameter/local copies);
@@ -681,8 +714,18 @@ HexStatus optimize_ir(
             }
           }
           // Fold redundant width-preserving cast chains & double unary identities.
-          if (a0 != kNone && a0 < val_count && def_inst[a0] != kNone) {
-            const uint32_t di = def_inst[a0];
+          uint32_t resolved_a0 = a0;
+          for (uint32_t step = 0u; step < 4u && resolved_a0 != kNone && resolved_a0 < val_count && def_inst[resolved_a0] != kNone; ++step) {
+            const IrInst& md = fn.insts[def_inst[resolved_a0]];
+            if (md.op == HEX_IR_OP_MOV && (md.flags & HEX_IR_FLAG_WIDTH32) == 0u &&
+                fn.inst_ssa_arg0[def_inst[resolved_a0]] != kNone) {
+              resolved_a0 = fn.inst_ssa_arg0[def_inst[resolved_a0]];
+            } else {
+              break;
+            }
+          }
+          if (resolved_a0 != kNone && resolved_a0 < val_count && def_inst[resolved_a0] != kNone) {
+            const uint32_t di = def_inst[resolved_a0];
             const IrInst& def = fn.insts[di];
             const uint16_t sub = static_cast<uint16_t>(ins.flags & 0x0fu);
             const bool w32 = (ins.flags & HEX_IR_FLAG_WIDTH32) != 0u;
@@ -738,7 +781,7 @@ HexStatus optimize_ir(
                   ((def.op == HEX_IR_OP_BIN || def.op == HEX_IR_OP_UN) &&
                    (def.flags & HEX_IR_FLAG_WIDTH32) != 0u));
               if (already_zext32) {
-                rewrite_to_mov(fn, i, a0);
+                rewrite_to_mov(fn, i, resolved_a0);
                 ++iter_changes;
                 ++stats.algebraic_simplifications;
                 continue;
@@ -756,7 +799,7 @@ HexStatus optimize_ir(
             } else if (sub == HEX_IR_UN_SEXT32) {
               // sext32(sext32(x)) -> mov(sext32(x))
               if (def.op == HEX_IR_OP_UN && (def.flags & 0x0fu) == HEX_IR_UN_SEXT32) {
-                rewrite_to_mov(fn, i, a0);
+                rewrite_to_mov(fn, i, resolved_a0);
                 ++iter_changes;
                 ++stats.algebraic_simplifications;
                 continue;
