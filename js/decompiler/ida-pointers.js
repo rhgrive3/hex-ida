@@ -1,4 +1,5 @@
 import { ptrScanSpansWasm } from './ida-stages-wasm-bridge.js';
+import { rewritePointersWasm } from './ida-pointers-wasm-bridge.js';
 /*
  * Standalone pointer retyping and array indexing pass for IDA-style pseudocode.
  *
@@ -1222,6 +1223,8 @@ function isSimplePointerSourceRhs(rhs, existingPtrs, candidates) {
 
 export function rewritePointers(recs, options = {}) {
   if (!Array.isArray(recs) || recs.length === 0) return null;
+  const wasmRes = rewritePointersWasm(recs, options);
+  if (wasmRes !== undefined) return wasmRes;
 
   const span = findFunctionSpan(recs);
   if (!span) return null;
@@ -2962,10 +2965,10 @@ export function rewritePointers(recs, options = {}) {
         const derefOffsets = [];
         let ok = true;
         let derefCount = 0;
-        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||return\s)\s*)${e}\s*[!=]=\s*0(?![xX.])`, 'g'));
-        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0(?![xX.])\s*[!=]=\s*)${e}(?![\s]*[+\-*/%&|^<>=])`, 'g'));
-        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
-        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`((?:if|while)\s*\(\s*)${e}(?=\s*\))`, 'g'));
+        const nullCmp1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
+        const nullCmp2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
+        const boolNot = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
+        const condBare = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
         for (const bi of bodyIndices) {
           const code = outRecs[bi].code;
           if (!code.includes(X)) continue;

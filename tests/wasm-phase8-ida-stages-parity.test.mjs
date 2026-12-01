@@ -36,7 +36,7 @@ function runBoth(fn) {
     calls = {
       ida_webs: getWasmCallCount('ida_webs'),
       ida_frame: getWasmCallCount('ida_frame'),
-      ida_pointers: getWasmCallCount('ida_pointers'),
+      ida_pointers: getWasmCallCount('ida_pointers') + getWasmCallCount('ida_pointers_full'),
       ida_names: getWasmCallCount('ida_names'),
     };
     fallbacks = getFallbackCount('ida_webs') + getFallbackCount('ida_frame')
