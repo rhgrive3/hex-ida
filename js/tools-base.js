@@ -42,7 +42,7 @@ import { EXAMPLE_PLUGIN, MAX_PLUGIN_SOURCE_BYTES } from './plugins.js';
 import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_METADATA_BYTES } from './il2cpp.js';
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
 import { brief } from './arm64.js';
-import { pick, lang } from './i18n.js';
+import { pick, lang, t } from './i18n.js';
 import { EMPTY_INDEX } from './symbols.js';
 
 function captureAppEpoch(app) {
@@ -480,7 +480,7 @@ export async function showDecompiler(app, addr) {
     render();
   });
   chips.append(cleanChip, asmChip, noteChip);
-  chips.append(button('コピー', 'chip', () => copyText(getActiveDecompiledText(), '逆コンパイル結果')));
+  chips.append(button(t('btn.copy'), 'chip', () => copyText(decompiledText(out), pick('逆コンパイル結果', 'Pseudocode'))));
   chips.append(button('命令との双方向対応', 'chip', () => showDecompilerProvenanceSheet(app, addr)));
   chips.append(button('図で見る', 'chip', () => { sheet.close(); showCfg(app, addr); }));
   head.append(chips);
@@ -545,9 +545,6 @@ export async function showDecompiler(app, addr) {
     }
     return cleanPreparedCache;
   }
-  function getActiveDecompiledText() {
-    return cleanView ? decompiledText({ ...out, lines: getCleanLines() }) : decompiledText(out);
-  }
 
   const rowLineMap = new WeakMap();
   codeWrap.addEventListener('click', (event) => {
@@ -569,16 +566,32 @@ export async function showDecompiler(app, addr) {
     for (let i = 0; i < preparedLines.length; i++) {
       const entry = preparedLines[i];
       const l = entry.l;
-      if (entry.prelude && foldPrelude) {
+      if (entry.prelude && !cleanView) {
         if (!preludeShown) {
           preludeShown = true;
-          const fold = el('div', 'cl note tappable');
-          fold.append(el('span', 'cl-addr'), el('span', 'cl-text',
-            '// 型の定義など ' + preludeCount + ' 行をたたんでいます（押すと表示。コピーには含まれます）'));
-          fold.addEventListener('click', (event) => { event.stopPropagation(); showPrelude = true; render(); });
-          container.append(fold);
+          const toggleRow = el('div', 'cl note tappable');
+          toggleRow.setAttribute('role', 'button');
+          toggleRow.tabIndex = 0;
+          toggleRow.setAttribute('aria-expanded', String(!foldPrelude));
+          const toggleLabel = foldPrelude
+            ? t('pseudo.preludeFoldClassic', { n: preludeCount })
+            : t('pseudo.preludeExpandedClassic', { n: preludeCount });
+          toggleRow.append(el('span', 'cl-addr'), el('span', 'cl-text', toggleLabel));
+          const toggleClassicPrelude = (event) => {
+            event.stopPropagation?.();
+            showPrelude = !showPrelude;
+            render();
+          };
+          toggleRow.addEventListener('click', toggleClassicPrelude);
+          toggleRow.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault?.();
+              toggleClassicPrelude(event);
+            }
+          });
+          container.append(toggleRow);
         }
-        continue;
+        if (foldPrelude) continue;
       }
       if (entry.blank) {
         if (foldPrelude && i > 0 && preparedLines[i - 1].prelude) continue;

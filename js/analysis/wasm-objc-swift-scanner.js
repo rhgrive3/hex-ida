@@ -688,6 +688,9 @@ const SWIFT5_REL32_SECTION_MAP = Object.freeze({
   __swift5_types: 'types',
   __swift5_proto: 'proto',
   __swift5_protos: 'protos',
+  swift5_types: 'types',
+  swift5_proto: 'proto',
+  swift5_protos: 'protos',
 });
 
 function normalizeSectionName(sec) {
@@ -777,7 +780,7 @@ export function scanObjcSwiftMetadataFromImage(image, opts = {}) {
         bucket.push(res.entries[j]);
       }
       sectionsScanned.push(name);
-    } else if (name === '__swift5_fieldmd') {
+    } else if (name === '__swift5_fieldmd' || name === 'swift5_fieldmd') {
       const slice = extractSectionSlice(sec, imageBytes);
       if (!slice) continue;
       const res = scanSwift5FieldMd(slice, {

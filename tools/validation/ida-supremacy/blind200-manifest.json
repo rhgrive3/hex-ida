@@ -1,0 +1,3241 @@
+{
+  "schema": "hex.ida-supremacy.blind200-manifest.v1",
+  "frozen": true,
+  "seed": "blind200-v1",
+  "sourceRun": {
+    "gitSha": "192483498171cf8e84c22c3521b112ec6899b120",
+    "manifestSha256": "de5d7726ef6bb18649a0b8cc5e4d261e01873eb7ae2c5734d203fed7c8eef992"
+  },
+  "count": 200,
+  "stratification": {
+    "byCompiler": {
+      "clang": 100,
+      "gcc": 100
+    },
+    "byOptimization": {
+      "O0": 40,
+      "O1": 40,
+      "O2": 40,
+      "O3": 40,
+      "Os": 40
+    },
+    "byDebug": {
+      "g": 100,
+      "no_g": 100
+    },
+    "byCategory": {
+      "1": 28,
+      "2": 28,
+      "3": 28,
+      "4": 28,
+      "6": 28,
+      "7": 27,
+      "5-1": 5,
+      "5-23": 28
+    },
+    "nonTrivialIdaBodyLinesGe5": 138,
+    "uniqueCanonicalNames": 198
+  },
+  "pairs": [
+    {
+      "pairId": "B200-001",
+      "caseId": "1/1_clang_O0_g",
+      "caseFile": "312f315f636c616e675f4f305f67.json",
+      "referencePath": "reference/1/1_clang_O0_g.c",
+      "address": "0x1338",
+      "canonicalName": "ternary_op",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-002",
+      "caseId": "1/1_clang_O0_g",
+      "caseFile": "312f315f636c616e675f4f305f67.json",
+      "referencePath": "reference/1/1_clang_O0_g.c",
+      "address": "0x1e98",
+      "canonicalName": "call_virtual_func",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-003",
+      "caseId": "2/2_clang_O0_g",
+      "caseFile": "322f325f636c616e675f4f305f67.json",
+      "referencePath": "reference/2/2_clang_O0_g.c",
+      "address": "0xc28",
+      "canonicalName": "array_string",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 13
+      }
+    },
+    {
+      "pairId": "B200-004",
+      "caseId": "3/3_clang_O0_g",
+      "caseFile": "332f335f636c616e675f4f305f67.json",
+      "referencePath": "reference/3/3_clang_O0_g.c",
+      "address": "0xf1c",
+      "canonicalName": "test_stack_memory",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 39,
+        "hexBodyLines": 31
+      }
+    },
+    {
+      "pairId": "B200-005",
+      "caseId": "4/4_clang_O0_g",
+      "caseFile": "342f345f636c616e675f4f305f67.json",
+      "referencePath": "reference/4/4_clang_O0_g.c",
+      "address": "0x1548",
+      "canonicalName": "call_double_ptr",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-006",
+      "caseId": "4/4_clang_O0_g",
+      "caseFile": "342f345f636c616e675f4f305f67.json",
+      "referencePath": "reference/4/4_clang_O0_g.c",
+      "address": "0x1c34",
+      "canonicalName": "ret_void",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-007",
+      "caseId": "5-1/5-1_clang_O0_g",
+      "caseFile": "352d312f352d315f636c616e675f4f305f67.json",
+      "referencePath": "reference/5-1/5-1_clang_O0_g.c",
+      "address": "0x2b90",
+      "canonicalName": "main",
+      "category": "5-1",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 6
+      }
+    },
+    {
+      "pairId": "B200-008",
+      "caseId": "5-23/5-23_clang_O0_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f305f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O0_g.c",
+      "address": "0x103c",
+      "canonicalName": "param_asm_multi_insn",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-009",
+      "caseId": "6/6_clang_O0_g",
+      "caseFile": "362f365f636c616e675f4f305f67.json",
+      "referencePath": "reference/6/6_clang_O0_g.c",
+      "address": "0x1920",
+      "canonicalName": "call_strcmp",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-010",
+      "caseId": "7/7_clang_O0_g",
+      "caseFile": "372f375f636c616e675f4f305f67.json",
+      "referencePath": "reference/7/7_clang_O0_g.c",
+      "address": "0x1214",
+      "canonicalName": "call_buffer_overflow",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 6,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-011",
+      "caseId": "1/1_clang_O0_no_g",
+      "caseFile": "312f315f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/1/1_clang_O0_no_g.c",
+      "address": "0x1e7c",
+      "canonicalName": "triple_value",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-012",
+      "caseId": "2/2_clang_O0_no_g",
+      "caseFile": "322f325f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/2/2_clang_O0_no_g.c",
+      "address": "0x149c",
+      "canonicalName": "ptr_offset",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-013",
+      "caseId": "2/2_clang_O0_no_g",
+      "caseFile": "322f325f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/2/2_clang_O0_no_g.c",
+      "address": "0x1d28",
+      "canonicalName": "binary_tree_sum",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 15,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-014",
+      "caseId": "3/3_clang_O0_no_g",
+      "caseFile": "332f335f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_O0_no_g.c",
+      "address": "0x1c98",
+      "canonicalName": "global_array_access",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 12
+      }
+    },
+    {
+      "pairId": "B200-015",
+      "caseId": "4/4_clang_O0_no_g",
+      "caseFile": "342f345f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/4/4_clang_O0_no_g.c",
+      "address": "0x194c",
+      "canonicalName": "ret_large_struct",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 14
+      }
+    },
+    {
+      "pairId": "B200-016",
+      "caseId": "5-1/5-1_clang_O0_no_g",
+      "caseFile": "352d312f352d315f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/5-1/5-1_clang_O0_no_g.c",
+      "address": "0x2b90",
+      "canonicalName": "main",
+      "category": "5-1",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 6
+      }
+    },
+    {
+      "pairId": "B200-017",
+      "caseId": "5-23/5-23_clang_O0_no_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O0_no_g.c",
+      "address": "0xa28",
+      "canonicalName": "param_macro_functions",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-018",
+      "caseId": "5-23/5-23_clang_O0_no_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O0_no_g.c",
+      "address": "0xcf4",
+      "canonicalName": "call_variadic_macro",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-019",
+      "caseId": "6/6_clang_O0_no_g",
+      "caseFile": "362f365f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/6/6_clang_O0_no_g.c",
+      "address": "0x2b84",
+      "canonicalName": "param_pthread_create",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 21,
+        "hexBodyLines": 36
+      }
+    },
+    {
+      "pairId": "B200-020",
+      "caseId": "7/7_clang_O0_no_g",
+      "caseFile": "372f375f636c616e675f4f305f6e6f5f67.json",
+      "referencePath": "reference/7/7_clang_O0_no_g.c",
+      "address": "0x131c",
+      "canonicalName": "call_integer_overflow",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 6,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-021",
+      "caseId": "1/1_clang_O1_g",
+      "caseFile": "312f315f636c616e675f4f315f67.json",
+      "referencePath": "reference/1/1_clang_O1_g.c",
+      "address": "0x1168",
+      "canonicalName": "tail_recursion",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 6,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-022",
+      "caseId": "2/2_clang_O1_g",
+      "caseFile": "322f325f636c616e675f4f315f67.json",
+      "referencePath": "reference/2/2_clang_O1_g.c",
+      "address": "0x1170",
+      "canonicalName": "linked_list",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 11,
+        "hexBodyLines": 19
+      }
+    },
+    {
+      "pairId": "B200-023",
+      "caseId": "3/3_clang_O1_g",
+      "caseFile": "332f335f636c616e675f4f315f67.json",
+      "referencePath": "reference/3/3_clang_O1_g.c",
+      "address": "0x1b14",
+      "canonicalName": "memop_unaligned_access",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 6
+      }
+    },
+    {
+      "pairId": "B200-024",
+      "caseId": "4/4_clang_O1_g",
+      "caseFile": "342f345f636c616e675f4f315f67.json",
+      "referencePath": "reference/4/4_clang_O1_g.c",
+      "address": "0xc74",
+      "canonicalName": "param_varargs",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 45,
+        "hexBodyLines": 62
+      }
+    },
+    {
+      "pairId": "B200-025",
+      "caseId": "5-1/5-1_clang_O1_g",
+      "caseFile": "352d312f352d315f636c616e675f4f315f67.json",
+      "referencePath": "reference/5-1/5-1_clang_O1_g.c",
+      "address": "0x2050",
+      "canonicalName": "main",
+      "category": "5-1",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 6
+      }
+    },
+    {
+      "pairId": "B200-026",
+      "caseId": "5-23/5-23_clang_O1_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f315f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O1_g.c",
+      "address": "0xa00",
+      "canonicalName": "call_macro_functions",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-027",
+      "caseId": "6/6_clang_O1_g",
+      "caseFile": "362f365f636c616e675f4f315f67.json",
+      "referencePath": "reference/6/6_clang_O1_g.c",
+      "address": "0x1914",
+      "canonicalName": "param_memcmp",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-028",
+      "caseId": "6/6_clang_O1_g",
+      "caseFile": "362f365f636c616e675f4f315f67.json",
+      "referencePath": "reference/6/6_clang_O1_g.c",
+      "address": "0x1940",
+      "canonicalName": "param_printf",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 6
+      }
+    },
+    {
+      "pairId": "B200-029",
+      "caseId": "7/7_clang_O1_g",
+      "caseFile": "372f375f636c616e675f4f315f67.json",
+      "referencePath": "reference/7/7_clang_O1_g.c",
+      "address": "0xb08",
+      "canonicalName": "param_tail_call_optimized",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 10,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-030",
+      "caseId": "7/7_clang_O1_g",
+      "caseFile": "372f375f636c616e675f4f315f67.json",
+      "referencePath": "reference/7/7_clang_O1_g.c",
+      "address": "0xb34",
+      "canonicalName": "call_tail_call_optimized",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-031",
+      "caseId": "1/1_clang_O1_no_g",
+      "caseFile": "312f315f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/1/1_clang_O1_no_g.c",
+      "address": "0x14f8",
+      "canonicalName": "non_local_jump",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 10,
+        "hexBodyLines": 17
+      }
+    },
+    {
+      "pairId": "B200-032",
+      "caseId": "1/1_clang_O1_no_g",
+      "caseFile": "312f315f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/1/1_clang_O1_no_g.c",
+      "address": "0x1774",
+      "canonicalName": "opaque_predicate",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-033",
+      "caseId": "2/2_clang_O1_no_g",
+      "caseFile": "322f325f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/2/2_clang_O1_no_g.c",
+      "address": "0x1134",
+      "canonicalName": "enum_switch",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-034",
+      "caseId": "3/3_clang_O1_no_g",
+      "caseFile": "332f335f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_O1_no_g.c",
+      "address": "0x1330",
+      "canonicalName": "heap_overflow",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 27,
+        "hexBodyLines": 20
+      }
+    },
+    {
+      "pairId": "B200-035",
+      "caseId": "3/3_clang_O1_no_g",
+      "caseFile": "332f335f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_O1_no_g.c",
+      "address": "0x1aa0",
+      "canonicalName": "memop_bzero",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-036",
+      "caseId": "4/4_clang_O1_no_g",
+      "caseFile": "342f345f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/4/4_clang_O1_no_g.c",
+      "address": "0x864",
+      "canonicalName": "call_arm_aapcs",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-037",
+      "caseId": "4/4_clang_O1_no_g",
+      "caseFile": "342f345f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/4/4_clang_O1_no_g.c",
+      "address": "0xa04",
+      "canonicalName": "func_struct_byval",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 16,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-038",
+      "caseId": "5-23/5-23_clang_O1_no_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O1_no_g.c",
+      "address": "0xaf0",
+      "canonicalName": "param_include_guard",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-039",
+      "caseId": "6/6_clang_O1_no_g",
+      "caseFile": "362f365f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/6/6_clang_O1_no_g.c",
+      "address": "0x2458",
+      "canonicalName": "call_shmget_shmat",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-040",
+      "caseId": "7/7_clang_O1_no_g",
+      "caseFile": "372f375f636c616e675f4f315f6e6f5f67.json",
+      "referencePath": "reference/7/7_clang_O1_no_g.c",
+      "address": "0xb50",
+      "canonicalName": "param_non_tail_call",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-041",
+      "caseId": "1/1_clang_O2_g",
+      "caseFile": "312f315f636c616e675f4f325f67.json",
+      "referencePath": "reference/1/1_clang_O2_g.c",
+      "address": "0xb14",
+      "canonicalName": "switch_small",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-042",
+      "caseId": "2/2_clang_O2_g",
+      "caseFile": "322f325f636c616e675f4f325f67.json",
+      "referencePath": "reference/2/2_clang_O2_g.c",
+      "address": "0x113c",
+      "canonicalName": "ptr_func_complex",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 6,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-043",
+      "caseId": "2/2_clang_O2_g",
+      "caseFile": "322f325f636c616e675f4f325f67.json",
+      "referencePath": "reference/2/2_clang_O2_g.c",
+      "address": "0xa94",
+      "canonicalName": "array_3d",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 38,
+        "hexBodyLines": 95
+      }
+    },
+    {
+      "pairId": "B200-044",
+      "caseId": "3/3_clang_O2_g",
+      "caseFile": "332f335f636c616e675f4f325f67.json",
+      "referencePath": "reference/3/3_clang_O2_g.c",
+      "address": "0xca0",
+      "canonicalName": "alloca_usage",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 64,
+        "hexBodyLines": 52
+      }
+    },
+    {
+      "pairId": "B200-045",
+      "caseId": "4/4_clang_O2_g",
+      "caseFile": "342f345f636c616e675f4f325f67.json",
+      "referencePath": "reference/4/4_clang_O2_g.c",
+      "address": "0x814",
+      "canonicalName": "cdecl_func",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-046",
+      "caseId": "5-23/5-23_clang_O2_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f325f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O2_g.c",
+      "address": "0x102c",
+      "canonicalName": "test_asm_features",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 32,
+        "hexBodyLines": 43
+      }
+    },
+    {
+      "pairId": "B200-047",
+      "caseId": "5-23/5-23_clang_O2_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f325f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O2_g.c",
+      "address": "0xe14",
+      "canonicalName": "param_atomic_c11",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 25
+      }
+    },
+    {
+      "pairId": "B200-048",
+      "caseId": "6/6_clang_O2_g",
+      "caseFile": "362f365f636c616e675f4f325f67.json",
+      "referencePath": "reference/6/6_clang_O2_g.c",
+      "address": "0x1f84",
+      "canonicalName": "call_linux_syscall",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 13,
+        "hexBodyLines": 15
+      }
+    },
+    {
+      "pairId": "B200-049",
+      "caseId": "7/7_clang_O2_g",
+      "caseFile": "372f375f636c616e675f4f325f67.json",
+      "referencePath": "reference/7/7_clang_O2_g.c",
+      "address": "0xaa4",
+      "canonicalName": "call_string_encryption",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 29,
+        "hexBodyLines": 25
+      }
+    },
+    {
+      "pairId": "B200-050",
+      "caseId": "7/7_clang_O2_g",
+      "caseFile": "372f375f636c616e675f4f325f67.json",
+      "referencePath": "reference/7/7_clang_O2_g.c",
+      "address": "0xe5c",
+      "canonicalName": "param_buffer_overflow_heap",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-051",
+      "caseId": "1/1_clang_O2_no_g",
+      "caseFile": "312f315f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/1/1_clang_O2_no_g.c",
+      "address": "0xc54",
+      "canonicalName": "loop_break",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 28,
+        "hexBodyLines": 18
+      }
+    },
+    {
+      "pairId": "B200-052",
+      "caseId": "2/2_clang_O2_no_g",
+      "caseFile": "322f325f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/2/2_clang_O2_no_g.c",
+      "address": "0x1188",
+      "canonicalName": "opaque_handle_op",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-053",
+      "caseId": "3/3_clang_O2_no_g",
+      "caseFile": "332f335f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_O2_no_g.c",
+      "address": "0x1ad8",
+      "canonicalName": "memop_memory_barrier",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-054",
+      "caseId": "3/3_clang_O2_no_g",
+      "caseFile": "332f335f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_O2_no_g.c",
+      "address": "0xb90",
+      "canonicalName": "large_stack_frame",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 25,
+        "hexBodyLines": 20
+      }
+    },
+    {
+      "pairId": "B200-055",
+      "caseId": "4/4_clang_O2_no_g",
+      "caseFile": "342f345f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/4/4_clang_O2_no_g.c",
+      "address": "0xdb0",
+      "canonicalName": "param_double_ptr",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 14
+      }
+    },
+    {
+      "pairId": "B200-056",
+      "caseId": "5-23/5-23_clang_O2_no_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O2_no_g.c",
+      "address": "0xee0",
+      "canonicalName": "param_memory_protection",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 29,
+        "hexBodyLines": 24
+      }
+    },
+    {
+      "pairId": "B200-057",
+      "caseId": "6/6_clang_O2_no_g",
+      "caseFile": "362f365f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/6/6_clang_O2_no_g.c",
+      "address": "0x22e4",
+      "canonicalName": "param_shmget_shmat",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 45,
+        "hexBodyLines": 29
+      }
+    },
+    {
+      "pairId": "B200-058",
+      "caseId": "6/6_clang_O2_no_g",
+      "caseFile": "362f365f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/6/6_clang_O2_no_g.c",
+      "address": "0x2d5c",
+      "canonicalName": "thread_tls_test",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 16
+      }
+    },
+    {
+      "pairId": "B200-059",
+      "caseId": "7/7_clang_O2_no_g",
+      "caseFile": "372f375f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/7/7_clang_O2_no_g.c",
+      "address": "0xe08",
+      "canonicalName": "call_null_pointer_deref",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 11,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-060",
+      "caseId": "7/7_clang_O2_no_g",
+      "caseFile": "372f375f636c616e675f4f325f6e6f5f67.json",
+      "referencePath": "reference/7/7_clang_O2_no_g.c",
+      "address": "0xec4",
+      "canonicalName": "call_implementation_defined",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-061",
+      "caseId": "1/1_clang_O3_g",
+      "caseFile": "312f315f636c616e675f4f335f67.json",
+      "referencePath": "reference/1/1_clang_O3_g.c",
+      "address": "0xb48",
+      "canonicalName": "switch_default",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-062",
+      "caseId": "2/2_clang_O3_g",
+      "caseFile": "322f325f636c616e675f4f335f67.json",
+      "referencePath": "reference/2/2_clang_O3_g.c",
+      "address": "0x1274",
+      "canonicalName": "union_type",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 16
+      }
+    },
+    {
+      "pairId": "B200-063",
+      "caseId": "3/3_clang_O3_g",
+      "caseFile": "332f335f636c616e675f4f335f67.json",
+      "referencePath": "reference/3/3_clang_O3_g.c",
+      "address": "0x1090",
+      "canonicalName": "heap_array",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 69,
+        "hexBodyLines": 56
+      }
+    },
+    {
+      "pairId": "B200-064",
+      "caseId": "4/4_clang_O3_g",
+      "caseFile": "342f345f636c616e675f4f335f67.json",
+      "referencePath": "reference/4/4_clang_O3_g.c",
+      "address": "0x1004",
+      "canonicalName": "param_order_dep",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-065",
+      "caseId": "4/4_clang_O3_g",
+      "caseFile": "342f345f636c616e675f4f335f67.json",
+      "referencePath": "reference/4/4_clang_O3_g.c",
+      "address": "0x1200",
+      "canonicalName": "ret_multi_branch",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-066",
+      "caseId": "5-23/5-23_clang_O3_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f335f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O3_g.c",
+      "address": "0x10ac",
+      "canonicalName": "param_memory_clobber_demo",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-067",
+      "caseId": "5-23/5-23_clang_O3_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f335f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O3_g.c",
+      "address": "0xcb4",
+      "canonicalName": "param_asm_clobber",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 52,
+        "hexBodyLines": 48
+      }
+    },
+    {
+      "pairId": "B200-068",
+      "caseId": "6/6_clang_O3_g",
+      "caseFile": "362f365f636c616e675f4f335f67.json",
+      "referencePath": "reference/6/6_clang_O3_g.c",
+      "address": "0x2910",
+      "canonicalName": "param_pthread_join",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 34,
+        "hexBodyLines": 54
+      }
+    },
+    {
+      "pairId": "B200-069",
+      "caseId": "6/6_clang_O3_g",
+      "caseFile": "362f365f636c616e675f4f335f67.json",
+      "referencePath": "reference/6/6_clang_O3_g.c",
+      "address": "0x2bfc",
+      "canonicalName": "call_mutex_lock",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-070",
+      "caseId": "7/7_clang_O3_g",
+      "caseFile": "372f375f636c616e675f4f335f67.json",
+      "referencePath": "reference/7/7_clang_O3_g.c",
+      "address": "0xeb8",
+      "canonicalName": "param_undefined_behavior",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-071",
+      "caseId": "1/1_clang_O3_no_g",
+      "caseFile": "312f315f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/1/1_clang_O3_no_g.c",
+      "address": "0xa94",
+      "canonicalName": "nested_if_deep",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 10
+      }
+    },
+    {
+      "pairId": "B200-072",
+      "caseId": "1/1_clang_O3_no_g",
+      "caseFile": "312f315f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/1/1_clang_O3_no_g.c",
+      "address": "0xb34",
+      "canonicalName": "switch_large",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-073",
+      "caseId": "2/2_clang_O3_no_g",
+      "caseFile": "322f325f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/2/2_clang_O3_no_g.c",
+      "address": "0x1404",
+      "canonicalName": "binary_tree",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-074",
+      "caseId": "2/2_clang_O3_no_g",
+      "caseFile": "322f325f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/2/2_clang_O3_no_g.c",
+      "address": "0xfa8",
+      "canonicalName": "ptr_void",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-075",
+      "caseId": "3/3_clang_O3_no_g",
+      "caseFile": "332f335f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_O3_no_g.c",
+      "address": "0x19e0",
+      "canonicalName": "memop_memset",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-076",
+      "caseId": "3/3_clang_O3_no_g",
+      "caseFile": "332f335f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_O3_no_g.c",
+      "address": "0x1b8c",
+      "canonicalName": "test_memory_op_functions",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 15,
+        "hexBodyLines": 21
+      }
+    },
+    {
+      "pairId": "B200-077",
+      "caseId": "4/4_clang_O3_no_g",
+      "caseFile": "342f345f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/4/4_clang_O3_no_g.c",
+      "address": "0xb90",
+      "canonicalName": "test_calling_conventions",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 24,
+        "hexBodyLines": 26
+      }
+    },
+    {
+      "pairId": "B200-078",
+      "caseId": "5-23/5-23_clang_O3_no_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_clang_O3_no_g.c",
+      "address": "0xd50",
+      "canonicalName": "param_asm_simd",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-079",
+      "caseId": "6/6_clang_O3_no_g",
+      "caseFile": "362f365f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/6/6_clang_O3_no_g.c",
+      "address": "0x2e08",
+      "canonicalName": "thread_atomic_load_store",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-080",
+      "caseId": "7/7_clang_O3_no_g",
+      "caseFile": "372f375f636c616e675f4f335f6e6f5f67.json",
+      "referencePath": "reference/7/7_clang_O3_no_g.c",
+      "address": "0xcec",
+      "canonicalName": "div_zero_handler",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 5,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-081",
+      "caseId": "1/1_clang_Os_g",
+      "caseFile": "312f315f636c616e675f4f735f67.json",
+      "referencePath": "reference/1/1_clang_Os_g.c",
+      "address": "0xae4",
+      "canonicalName": "if_elseif_chain",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-082",
+      "caseId": "2/2_clang_Os_g",
+      "caseFile": "322f325f636c616e675f4f735f67.json",
+      "referencePath": "reference/2/2_clang_Os_g.c",
+      "address": "0x1264",
+      "canonicalName": "test_composite_types",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 105,
+        "hexBodyLines": 96
+      }
+    },
+    {
+      "pairId": "B200-083",
+      "caseId": "2/2_clang_Os_g",
+      "caseFile": "322f325f636c616e675f4f735f67.json",
+      "referencePath": "reference/2/2_clang_Os_g.c",
+      "address": "0x85c",
+      "canonicalName": "process_bool",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-084",
+      "caseId": "3/3_clang_Os_g",
+      "caseFile": "332f335f636c616e675f4f735f67.json",
+      "referencePath": "reference/3/3_clang_Os_g.c",
+      "address": "0x1854",
+      "canonicalName": "test_static_global",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 30,
+        "hexBodyLines": 42
+      }
+    },
+    {
+      "pairId": "B200-085",
+      "caseId": "3/3_clang_Os_g",
+      "caseFile": "332f335f636c616e675f4f735f67.json",
+      "referencePath": "reference/3/3_clang_Os_g.c",
+      "address": "0xb54",
+      "canonicalName": "local_vars",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-086",
+      "caseId": "4/4_clang_Os_g",
+      "caseFile": "342f345f636c616e675f4f735f67.json",
+      "referencePath": "reference/4/4_clang_Os_g.c",
+      "address": "0x1018",
+      "canonicalName": "func_b",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-087",
+      "caseId": "5-23/5-23_clang_Os_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f735f67.json",
+      "referencePath": "reference/5-23/5-23_clang_Os_g.c",
+      "address": "0xaf8",
+      "canonicalName": "call_include_guard",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-088",
+      "caseId": "5-23/5-23_clang_Os_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f735f67.json",
+      "referencePath": "reference/5-23/5-23_clang_Os_g.c",
+      "address": "0xf04",
+      "canonicalName": "call_asm_privileged",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-089",
+      "caseId": "6/6_clang_Os_g",
+      "caseFile": "362f365f636c616e675f4f735f67.json",
+      "referencePath": "reference/6/6_clang_Os_g.c",
+      "address": "0x2564",
+      "canonicalName": "thread_sum",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 13,
+        "hexBodyLines": 12
+      }
+    },
+    {
+      "pairId": "B200-090",
+      "caseId": "7/7_clang_Os_g",
+      "caseFile": "372f375f636c616e675f4f735f67.json",
+      "referencePath": "reference/7/7_clang_Os_g.c",
+      "address": "0xc9c",
+      "canonicalName": "param_null_pointer_deref",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 16
+      }
+    },
+    {
+      "pairId": "B200-091",
+      "caseId": "1/1_clang_Os_no_g",
+      "caseFile": "312f315f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/1/1_clang_Os_no_g.c",
+      "address": "0x17c8",
+      "canonicalName": "overlapped_code",
+      "category": "1",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-092",
+      "caseId": "2/2_clang_Os_no_g",
+      "caseFile": "322f325f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/2/2_clang_Os_no_g.c",
+      "address": "0xf3c",
+      "canonicalName": "test_pointer_types",
+      "category": "2",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 18,
+        "hexBodyLines": 18
+      }
+    },
+    {
+      "pairId": "B200-093",
+      "caseId": "3/3_clang_Os_no_g",
+      "caseFile": "332f335f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/3/3_clang_Os_no_g.c",
+      "address": "0x1474",
+      "canonicalName": "dangling_pointer",
+      "category": "3",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-094",
+      "caseId": "4/4_clang_Os_no_g",
+      "caseFile": "342f345f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/4/4_clang_Os_no_g.c",
+      "address": "0xc84",
+      "canonicalName": "param_string",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-095",
+      "caseId": "4/4_clang_Os_no_g",
+      "caseFile": "342f345f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/4/4_clang_Os_no_g.c",
+      "address": "0xe38",
+      "canonicalName": "call_struct_byval",
+      "category": "4",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 5,
+        "hexBodyLines": 10
+      }
+    },
+    {
+      "pairId": "B200-096",
+      "caseId": "5-23/5-23_clang_Os_no_g",
+      "caseFile": "352d32332f352d32335f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_clang_Os_no_g.c",
+      "address": "0xcf0",
+      "canonicalName": "call_asm_multi_insn",
+      "category": "5-23",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-097",
+      "caseId": "6/6_clang_Os_no_g",
+      "caseFile": "362f365f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/6/6_clang_Os_no_g.c",
+      "address": "0x1a64",
+      "canonicalName": "param_fread_fwrite",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 35,
+        "hexBodyLines": 29
+      }
+    },
+    {
+      "pairId": "B200-098",
+      "caseId": "6/6_clang_Os_no_g",
+      "caseFile": "362f365f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/6/6_clang_Os_no_g.c",
+      "address": "0x2284",
+      "canonicalName": "param_signal_handling",
+      "category": "6",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 52,
+        "hexBodyLines": 62
+      }
+    },
+    {
+      "pairId": "B200-099",
+      "caseId": "7/7_clang_Os_no_g",
+      "caseFile": "372f375f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/7/7_clang_Os_no_g.c",
+      "address": "0x918",
+      "canonicalName": "call_fake_branch",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-100",
+      "caseId": "7/7_clang_Os_no_g",
+      "caseFile": "372f375f636c616e675f4f735f6e6f5f67.json",
+      "referencePath": "reference/7/7_clang_Os_no_g.c",
+      "address": "0xc38",
+      "canonicalName": "call_division_by_zero",
+      "category": "7",
+      "compiler": "clang",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-101",
+      "caseId": "1/1_gcc_O0_g",
+      "caseFile": "312f315f6763635f4f305f67.json",
+      "referencePath": "reference/1/1_gcc_O0_g.c",
+      "address": "0x1778",
+      "canonicalName": "infinite_loop",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 15
+      }
+    },
+    {
+      "pairId": "B200-102",
+      "caseId": "1/1_gcc_O0_g",
+      "caseFile": "312f315f6763635f4f305f67.json",
+      "referencePath": "reference/1/1_gcc_O0_g.c",
+      "address": "0x2290",
+      "canonicalName": "op_and",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-103",
+      "caseId": "2/2_gcc_O0_g",
+      "caseFile": "322f325f6763635f4f305f67.json",
+      "referencePath": "reference/2/2_gcc_O0_g.c",
+      "address": "0x1dd8",
+      "canonicalName": "graph_traverse",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 13,
+        "hexBodyLines": 32
+      }
+    },
+    {
+      "pairId": "B200-104",
+      "caseId": "3/3_gcc_O0_g",
+      "caseFile": "332f335f6763635f4f305f67.json",
+      "referencePath": "reference/3/3_gcc_O0_g.c",
+      "address": "0x1618",
+      "canonicalName": "heap_struct",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 13,
+        "hexBodyLines": 14
+      }
+    },
+    {
+      "pairId": "B200-105",
+      "caseId": "4/4_gcc_O0_g",
+      "caseFile": "342f345f6763635f4f305f67.json",
+      "referencePath": "reference/4/4_gcc_O0_g.c",
+      "address": "0x1e9c",
+      "canonicalName": "test_return_values",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 31,
+        "hexBodyLines": 22
+      }
+    },
+    {
+      "pairId": "B200-106",
+      "caseId": "5-1/5-1_gcc_O0_g",
+      "caseFile": "352d312f352d315f6763635f4f305f67.json",
+      "referencePath": "reference/5-1/5-1_gcc_O0_g.c",
+      "address": "0x28bc",
+      "canonicalName": "std::__uniq_ptr_data_int_test_cpp_smart_ptr()::_lambda(int_)__true_false_::__uniq_ptr_data_const_test_cpp_smart_ptr()::_lambda(int_)_&_",
+      "category": "5-1",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 10,
+        "hexBodyLines": 22
+      }
+    },
+    {
+      "pairId": "B200-107",
+      "caseId": "5-1/5-1_gcc_O0_g",
+      "caseFile": "352d312f352d315f6763635f4f305f67.json",
+      "referencePath": "reference/5-1/5-1_gcc_O0_g.c",
+      "address": "0x2bf0",
+      "canonicalName": "std::__get_helper_1_test_cpp_smart_ptr()::_lambda(int_)___",
+      "category": "5-1",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 5,
+        "hexBodyLines": 10
+      }
+    },
+    {
+      "pairId": "B200-108",
+      "caseId": "5-23/5-23_gcc_O0_g",
+      "caseFile": "352d32332f352d32335f6763635f4f305f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O0_g.c",
+      "address": "0x127c",
+      "canonicalName": "param_simd_intrinsics",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 15
+      }
+    },
+    {
+      "pairId": "B200-109",
+      "caseId": "6/6_gcc_O0_g",
+      "caseFile": "362f365f6763635f4f305f67.json",
+      "referencePath": "reference/6/6_gcc_O0_g.c",
+      "address": "0x1800",
+      "canonicalName": "init_have_lse_atomics",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-110",
+      "caseId": "7/7_gcc_O0_g",
+      "caseFile": "372f375f6763635f4f305f67.json",
+      "referencePath": "reference/7/7_gcc_O0_g.c",
+      "address": "0xe48",
+      "canonicalName": "call_non_tail_call",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-111",
+      "caseId": "1/1_gcc_O0_no_g",
+      "caseFile": "312f315f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_O0_no_g.c",
+      "address": "0x1b4c",
+      "canonicalName": "loop_external_state",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 10,
+        "hexBodyLines": 13
+      }
+    },
+    {
+      "pairId": "B200-112",
+      "caseId": "2/2_gcc_O0_no_g",
+      "caseFile": "322f325f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_O0_no_g.c",
+      "address": "0x8ac",
+      "canonicalName": "process_char",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-113",
+      "caseId": "2/2_gcc_O0_no_g",
+      "caseFile": "322f325f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_O0_no_g.c",
+      "address": "0xa34",
+      "canonicalName": "volatile_access",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-114",
+      "caseId": "3/3_gcc_O0_no_g",
+      "caseFile": "332f335f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/3/3_gcc_O0_no_g.c",
+      "address": "0x13a8",
+      "canonicalName": "heap_calloc",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 20
+      }
+    },
+    {
+      "pairId": "B200-115",
+      "caseId": "4/4_gcc_O0_no_g",
+      "caseFile": "342f345f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/4/4_gcc_O0_no_g.c",
+      "address": "0x1a18",
+      "canonicalName": "call_ret_pointer",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 13
+      }
+    },
+    {
+      "pairId": "B200-116",
+      "caseId": "4/4_gcc_O0_no_g",
+      "caseFile": "342f345f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/4/4_gcc_O0_no_g.c",
+      "address": "0x1c20",
+      "canonicalName": "ret_func_ptr",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-117",
+      "caseId": "5-23/5-23_gcc_O0_no_g",
+      "caseFile": "352d32332f352d32335f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O0_no_g.c",
+      "address": "0x15d8",
+      "canonicalName": "param_clobber_importance",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-118",
+      "caseId": "6/6_gcc_O0_no_g",
+      "caseFile": "362f365f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_O0_no_g.c",
+      "address": "0x1d44",
+      "canonicalName": "param_scanf",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 13,
+        "hexBodyLines": 13
+      }
+    },
+    {
+      "pairId": "B200-119",
+      "caseId": "6/6_gcc_O0_no_g",
+      "caseFile": "362f365f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_O0_no_g.c",
+      "address": "0x2130",
+      "canonicalName": "call_memset",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 14
+      }
+    },
+    {
+      "pairId": "B200-120",
+      "caseId": "7/7_gcc_O0_no_g",
+      "caseFile": "372f375f6763635f4f305f6e6f5f67.json",
+      "referencePath": "reference/7/7_gcc_O0_no_g.c",
+      "address": "0xe60",
+      "canonicalName": "param_vectorized_loop",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O0",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 22
+      }
+    },
+    {
+      "pairId": "B200-121",
+      "caseId": "1/1_gcc_O1_g",
+      "caseFile": "312f315f6763635f4f315f67.json",
+      "referencePath": "reference/1/1_gcc_O1_g.c",
+      "address": "0x13b4",
+      "canonicalName": "conditional_return",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-122",
+      "caseId": "1/1_gcc_O1_g",
+      "caseFile": "312f315f6763635f4f315f67.json",
+      "referencePath": "reference/1/1_gcc_O1_g.c",
+      "address": "0xfac",
+      "canonicalName": "loop_continue",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 19,
+        "hexBodyLines": 22
+      }
+    },
+    {
+      "pairId": "B200-123",
+      "caseId": "2/2_gcc_O1_g",
+      "caseFile": "322f325f6763635f4f315f67.json",
+      "referencePath": "reference/2/2_gcc_O1_g.c",
+      "address": "0x1324",
+      "canonicalName": "struct_bitfields",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-124",
+      "caseId": "3/3_gcc_O1_g",
+      "caseFile": "332f335f6763635f4f315f67.json",
+      "referencePath": "reference/3/3_gcc_O1_g.c",
+      "address": "0x13e0",
+      "canonicalName": "memory_leak",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 19,
+        "hexBodyLines": 16
+      }
+    },
+    {
+      "pairId": "B200-125",
+      "caseId": "3/3_gcc_O1_g",
+      "caseFile": "332f335f6763635f4f315f67.json",
+      "referencePath": "reference/3/3_gcc_O1_g.c",
+      "address": "0x178c",
+      "canonicalName": "call_static_func",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-126",
+      "caseId": "4/4_gcc_O1_g",
+      "caseFile": "342f345f6763635f4f315f67.json",
+      "referencePath": "reference/4/4_gcc_O1_g.c",
+      "address": "0x10e0",
+      "canonicalName": "param_struct_byval",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-127",
+      "caseId": "5-23/5-23_gcc_O1_g",
+      "caseFile": "352d32332f352d32335f6763635f4f315f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O1_g.c",
+      "address": "0xa94",
+      "canonicalName": "call_conditional_compile",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-128",
+      "caseId": "5-23/5-23_gcc_O1_g",
+      "caseFile": "352d32332f352d32335f6763635f4f315f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O1_g.c",
+      "address": "0xff8",
+      "canonicalName": "param_dynamic_code",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 13,
+        "hexBodyLines": 15
+      }
+    },
+    {
+      "pairId": "B200-129",
+      "caseId": "6/6_gcc_O1_g",
+      "caseFile": "362f365f6763635f4f315f67.json",
+      "referencePath": "reference/6/6_gcc_O1_g.c",
+      "address": "0x1964",
+      "canonicalName": "thread_compute",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-130",
+      "caseId": "7/7_gcc_O1_g",
+      "caseFile": "372f375f6763635f4f315f67.json",
+      "referencePath": "reference/7/7_gcc_O1_g.c",
+      "address": "0xf90",
+      "canonicalName": "param_integer_overflow",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 34,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-131",
+      "caseId": "1/1_gcc_O1_no_g",
+      "caseFile": "312f315f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_O1_no_g.c",
+      "address": "0x1384",
+      "canonicalName": "multi_return",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-132",
+      "caseId": "1/1_gcc_O1_no_g",
+      "caseFile": "312f315f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_O1_no_g.c",
+      "address": "0xb5c",
+      "canonicalName": "op_add",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-133",
+      "caseId": "2/2_gcc_O1_no_g",
+      "caseFile": "322f325f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_O1_no_g.c",
+      "address": "0x12e8",
+      "canonicalName": "struct_nested",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-134",
+      "caseId": "3/3_gcc_O1_no_g",
+      "caseFile": "332f335f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/3/3_gcc_O1_no_g.c",
+      "address": "0x1768",
+      "canonicalName": "static_local",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 10,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-135",
+      "caseId": "4/4_gcc_O1_no_g",
+      "caseFile": "342f345f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/4/4_gcc_O1_no_g.c",
+      "address": "0xb10",
+      "canonicalName": "func_mixed_args",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 12
+      }
+    },
+    {
+      "pairId": "B200-136",
+      "caseId": "5-23/5-23_gcc_O1_no_g",
+      "caseFile": "352d32332f352d32335f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O1_no_g.c",
+      "address": "0xa54",
+      "canonicalName": "param_macro_constants",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-137",
+      "caseId": "6/6_gcc_O1_no_g",
+      "caseFile": "362f365f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_O1_no_g.c",
+      "address": "0x1cd0",
+      "canonicalName": "call_strlen",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-138",
+      "caseId": "6/6_gcc_O1_no_g",
+      "caseFile": "362f365f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_O1_no_g.c",
+      "address": "0x3294",
+      "canonicalName": "test_thread_concurrency",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 22,
+        "hexBodyLines": 17
+      }
+    },
+    {
+      "pairId": "B200-139",
+      "caseId": "7/7_gcc_O1_no_g",
+      "caseFile": "372f375f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/7/7_gcc_O1_no_g.c",
+      "address": "0xbdc",
+      "canonicalName": "param_string_encryption",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 13
+      }
+    },
+    {
+      "pairId": "B200-140",
+      "caseId": "7/7_gcc_O1_no_g",
+      "caseFile": "372f375f6763635f4f315f6e6f5f67.json",
+      "referencePath": "reference/7/7_gcc_O1_no_g.c",
+      "address": "0xdd4",
+      "canonicalName": "call_link_time_optimization",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O1",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-141",
+      "caseId": "1/1_gcc_O2_g",
+      "caseFile": "312f315f6763635f4f325f67.json",
+      "referencePath": "reference/1/1_gcc_O2_g.c",
+      "address": "0x1bb0",
+      "canonicalName": "state_machine",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 36,
+        "hexBodyLines": 16
+      }
+    },
+    {
+      "pairId": "B200-142",
+      "caseId": "2/2_gcc_O2_g",
+      "caseFile": "322f325f6763635f4f325f67.json",
+      "referencePath": "reference/2/2_gcc_O2_g.c",
+      "address": "0xd24",
+      "canonicalName": "test_array_types",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 127,
+        "hexBodyLines": 100
+      }
+    },
+    {
+      "pairId": "B200-143",
+      "caseId": "3/3_gcc_O2_g",
+      "caseFile": "332f335f6763635f4f325f67.json",
+      "referencePath": "reference/3/3_gcc_O2_g.c",
+      "address": "0x1360",
+      "canonicalName": "tree_heap_traversal",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 32,
+        "hexBodyLines": 31
+      }
+    },
+    {
+      "pairId": "B200-144",
+      "caseId": "3/3_gcc_O2_g",
+      "caseFile": "332f335f6763635f4f325f67.json",
+      "referencePath": "reference/3/3_gcc_O2_g.c",
+      "address": "0x1560",
+      "canonicalName": "test_heap_memory",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 163,
+        "hexBodyLines": 143
+      }
+    },
+    {
+      "pairId": "B200-145",
+      "caseId": "4/4_gcc_O2_g",
+      "caseFile": "342f345f6763635f4f325f67.json",
+      "referencePath": "reference/4/4_gcc_O2_g.c",
+      "address": "0xe40",
+      "canonicalName": "param_by_value_ptr",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-146",
+      "caseId": "5-23/5-23_gcc_O2_g",
+      "caseFile": "352d32332f352d32335f6763635f4f325f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O2_g.c",
+      "address": "0xb90",
+      "canonicalName": "param_variadic_macro",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 5,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-147",
+      "caseId": "5-23/5-23_gcc_O2_g",
+      "caseFile": "352d32332f352d32335f6763635f4f325f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O2_g.c",
+      "address": "0xe40",
+      "canonicalName": "call_asm_basic",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-148",
+      "caseId": "6/6_gcc_O2_g",
+      "caseFile": "362f365f6763635f4f325f67.json",
+      "referencePath": "reference/6/6_gcc_O2_g.c",
+      "address": "0x1a54",
+      "canonicalName": "consumer_thread",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 13,
+        "hexBodyLines": 21
+      }
+    },
+    {
+      "pairId": "B200-149",
+      "caseId": "7/7_gcc_O2_g",
+      "caseFile": "372f375f6763635f4f325f67.json",
+      "referencePath": "reference/7/7_gcc_O2_g.c",
+      "address": "0x10e0",
+      "canonicalName": "param_implementation_defined",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-150",
+      "caseId": "7/7_gcc_O2_g",
+      "caseFile": "372f375f6763635f4f325f67.json",
+      "referencePath": "reference/7/7_gcc_O2_g.c",
+      "address": "0xeb0",
+      "canonicalName": "param_division_by_zero",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 20
+      }
+    },
+    {
+      "pairId": "B200-151",
+      "caseId": "1/1_gcc_O2_no_g",
+      "caseFile": "312f315f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_O2_no_g.c",
+      "address": "0x1d80",
+      "canonicalName": "test_control_flow_l3",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 28,
+        "hexBodyLines": 28
+      }
+    },
+    {
+      "pairId": "B200-152",
+      "caseId": "1/1_gcc_O2_no_g",
+      "caseFile": "312f315f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_O2_no_g.c",
+      "address": "0xc20",
+      "canonicalName": "op_or",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-153",
+      "caseId": "2/2_gcc_O2_no_g",
+      "caseFile": "322f325f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_O2_no_g.c",
+      "address": "0x1004",
+      "canonicalName": "ptr_const",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-154",
+      "caseId": "2/2_gcc_O2_no_g",
+      "caseFile": "322f325f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_O2_no_g.c",
+      "address": "0x1414",
+      "canonicalName": "doubly_linked_list",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 11,
+        "hexBodyLines": 14
+      }
+    },
+    {
+      "pairId": "B200-155",
+      "caseId": "3/3_gcc_O2_no_g",
+      "caseFile": "332f335f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/3/3_gcc_O2_no_g.c",
+      "address": "0x1a20",
+      "canonicalName": "tls_access",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-156",
+      "caseId": "4/4_gcc_O2_no_g",
+      "caseFile": "342f345f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/4/4_gcc_O2_no_g.c",
+      "address": "0xa50",
+      "canonicalName": "call_vectorcall",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-157",
+      "caseId": "4/4_gcc_O2_no_g",
+      "caseFile": "342f345f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/4/4_gcc_O2_no_g.c",
+      "address": "0xa70",
+      "canonicalName": "varargs_func",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 45,
+        "hexBodyLines": 49
+      }
+    },
+    {
+      "pairId": "B200-158",
+      "caseId": "5-23/5-23_gcc_O2_no_g",
+      "caseFile": "352d32332f352d32335f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O2_no_g.c",
+      "address": "0xc40",
+      "canonicalName": "param_builtin_macros",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 6
+      }
+    },
+    {
+      "pairId": "B200-159",
+      "caseId": "6/6_gcc_O2_no_g",
+      "caseFile": "362f365f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_O2_no_g.c",
+      "address": "0x20f0",
+      "canonicalName": "param_malloc_free",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 33,
+        "hexBodyLines": 22
+      }
+    },
+    {
+      "pairId": "B200-160",
+      "caseId": "7/7_gcc_O2_no_g",
+      "caseFile": "372f375f6763635f4f325f6e6f5f67.json",
+      "referencePath": "reference/7/7_gcc_O2_no_g.c",
+      "address": "0xbf0",
+      "canonicalName": "decrypt_string",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O2",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 22,
+        "hexBodyLines": 18
+      }
+    },
+    {
+      "pairId": "B200-161",
+      "caseId": "1/1_gcc_O3_g",
+      "caseFile": "312f315f6763635f4f335f67.json",
+      "referencePath": "reference/1/1_gcc_O3_g.c",
+      "address": "0x1660",
+      "canonicalName": "loop_multi_exit",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 64,
+        "hexBodyLines": 32
+      }
+    },
+    {
+      "pairId": "B200-162",
+      "caseId": "2/2_gcc_O3_g",
+      "caseFile": "322f325f6763635f4f335f67.json",
+      "referencePath": "reference/2/2_gcc_O3_g.c",
+      "address": "0x15b0",
+      "canonicalName": "struct_with_ptr",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 10,
+        "hexBodyLines": 15
+      }
+    },
+    {
+      "pairId": "B200-163",
+      "caseId": "3/3_gcc_O3_g",
+      "caseFile": "332f335f6763635f4f335f67.json",
+      "referencePath": "reference/3/3_gcc_O3_g.c",
+      "address": "0x14c4",
+      "canonicalName": "linked_list_heap",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 62,
+        "hexBodyLines": 45
+      }
+    },
+    {
+      "pairId": "B200-164",
+      "caseId": "3/3_gcc_O3_g",
+      "caseFile": "332f335f6763635f4f335f67.json",
+      "referencePath": "reference/3/3_gcc_O3_g.c",
+      "address": "0xc90",
+      "canonicalName": "local_array",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 9
+      }
+    },
+    {
+      "pairId": "B200-165",
+      "caseId": "4/4_gcc_O3_g",
+      "caseFile": "342f345f6763635f4f335f67.json",
+      "referencePath": "reference/4/4_gcc_O3_g.c",
+      "address": "0x1310",
+      "canonicalName": "ret_small_struct",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-166",
+      "caseId": "4/4_gcc_O3_g",
+      "caseFile": "342f345f6763635f4f335f67.json",
+      "referencePath": "reference/4/4_gcc_O3_g.c",
+      "address": "0xd40",
+      "canonicalName": "func_struct_byptr",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 12
+      }
+    },
+    {
+      "pairId": "B200-167",
+      "caseId": "5-23/5-23_gcc_O3_g",
+      "caseFile": "352d32332f352d32335f6763635f4f335f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O3_g.c",
+      "address": "0x1080",
+      "canonicalName": "call_asm_atomic",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 28
+      }
+    },
+    {
+      "pairId": "B200-168",
+      "caseId": "5-23/5-23_gcc_O3_g",
+      "caseFile": "352d32332f352d32335f6763635f4f335f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O3_g.c",
+      "address": "0xe30",
+      "canonicalName": "param_asm_basic",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-169",
+      "caseId": "6/6_gcc_O3_g",
+      "caseFile": "362f365f6763635f4f335f67.json",
+      "referencePath": "reference/6/6_gcc_O3_g.c",
+      "address": "0x2940",
+      "canonicalName": "param_strchr_strstr",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 21,
+        "hexBodyLines": 10
+      }
+    },
+    {
+      "pairId": "B200-170",
+      "caseId": "7/7_gcc_O3_g",
+      "caseFile": "372f375f6763635f4f335f67.json",
+      "referencePath": "reference/7/7_gcc_O3_g.c",
+      "address": "0xb60",
+      "canonicalName": "param_division_by_zero_1",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 15
+      }
+    },
+    {
+      "pairId": "B200-171",
+      "caseId": "1/1_gcc_O3_no_g",
+      "caseFile": "312f315f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_O3_no_g.c",
+      "address": "0xd24",
+      "canonicalName": "op_mod",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-172",
+      "caseId": "2/2_gcc_O3_no_g",
+      "caseFile": "322f325f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_O3_no_g.c",
+      "address": "0x964",
+      "canonicalName": "process_ld",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 10
+      }
+    },
+    {
+      "pairId": "B200-173",
+      "caseId": "2/2_gcc_O3_no_g",
+      "caseFile": "322f325f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_O3_no_g.c",
+      "address": "0xfb0",
+      "canonicalName": "array_oob",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 42,
+        "hexBodyLines": 46
+      }
+    },
+    {
+      "pairId": "B200-174",
+      "caseId": "3/3_gcc_O3_no_g",
+      "caseFile": "332f335f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/3/3_gcc_O3_no_g.c",
+      "address": "0x1fd0",
+      "canonicalName": "memop_memmove",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-175",
+      "caseId": "4/4_gcc_O3_no_g",
+      "caseFile": "342f345f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/4/4_gcc_O3_no_g.c",
+      "address": "0x1140",
+      "canonicalName": "param_complex_cast",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 8,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-176",
+      "caseId": "5-23/5-23_gcc_O3_no_g",
+      "caseFile": "352d32332f352d32335f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_O3_no_g.c",
+      "address": "0xab4",
+      "canonicalName": "call_macro_constants",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-177",
+      "caseId": "6/6_gcc_O3_no_g",
+      "caseFile": "362f365f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_O3_no_g.c",
+      "address": "0x29b0",
+      "canonicalName": "test_standard_library_functions",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 77,
+        "hexBodyLines": 61
+      }
+    },
+    {
+      "pairId": "B200-178",
+      "caseId": "6/6_gcc_O3_no_g",
+      "caseFile": "362f365f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_O3_no_g.c",
+      "address": "0x2d50",
+      "canonicalName": "call_win32_api",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-179",
+      "caseId": "7/7_gcc_O3_no_g",
+      "caseFile": "372f375f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/7/7_gcc_O3_no_g.c",
+      "address": "0xb00",
+      "canonicalName": "segv_handler",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 5,
+        "hexBodyLines": 8
+      }
+    },
+    {
+      "pairId": "B200-180",
+      "caseId": "7/7_gcc_O3_no_g",
+      "caseFile": "372f375f6763635f4f335f6e6f5f67.json",
+      "referencePath": "reference/7/7_gcc_O3_no_g.c",
+      "address": "0xc40",
+      "canonicalName": "param_instruction_substitution",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "O3",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-181",
+      "caseId": "1/1_gcc_Os_g",
+      "caseFile": "312f315f6763635f4f735f67.json",
+      "referencePath": "reference/1/1_gcc_Os_g.c",
+      "address": "0xed8",
+      "canonicalName": "goto_forward",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 6,
+        "hexBodyLines": 7
+      }
+    },
+    {
+      "pairId": "B200-182",
+      "caseId": "2/2_gcc_Os_g",
+      "caseFile": "322f325f6763635f4f735f67.json",
+      "referencePath": "reference/2/2_gcc_Os_g.c",
+      "address": "0x1324",
+      "canonicalName": "enum_type",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-183",
+      "caseId": "2/2_gcc_Os_g",
+      "caseFile": "322f325f6763635f4f735f67.json",
+      "referencePath": "reference/2/2_gcc_Os_g.c",
+      "address": "0xf44",
+      "canonicalName": "ptr_increment",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 14
+      }
+    },
+    {
+      "pairId": "B200-184",
+      "caseId": "3/3_gcc_Os_g",
+      "caseFile": "332f335f6763635f4f735f67.json",
+      "referencePath": "reference/3/3_gcc_Os_g.c",
+      "address": "0x12c8",
+      "canonicalName": "create_tree_node",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 12
+      }
+    },
+    {
+      "pairId": "B200-185",
+      "caseId": "4/4_gcc_Os_g",
+      "caseFile": "342f345f6763635f4f735f67.json",
+      "referencePath": "reference/4/4_gcc_Os_g.c",
+      "address": "0xa30",
+      "canonicalName": "mixed_conventions_test",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-186",
+      "caseId": "4/4_gcc_Os_g",
+      "caseFile": "342f345f6763635f4f735f67.json",
+      "referencePath": "reference/4/4_gcc_Os_g.c",
+      "address": "0xb0c",
+      "canonicalName": "func_no_args",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-187",
+      "caseId": "5-23/5-23_gcc_Os_g",
+      "caseFile": "352d32332f352d32335f6763635f4f735f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_Os_g.c",
+      "address": "0xadc",
+      "canonicalName": "param_multi_branch_compile",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-188",
+      "caseId": "5-23/5-23_gcc_Os_g",
+      "caseFile": "352d32332f352d32335f6763635f4f735f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_Os_g.c",
+      "address": "0xc04",
+      "canonicalName": "test_preprocessing_features",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 19,
+        "hexBodyLines": 21
+      }
+    },
+    {
+      "pairId": "B200-189",
+      "caseId": "6/6_gcc_Os_g",
+      "caseFile": "362f365f6763635f4f735f67.json",
+      "referencePath": "reference/6/6_gcc_Os_g.c",
+      "address": "0x245c",
+      "canonicalName": "param_fork_exec",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 20,
+        "hexBodyLines": 25
+      }
+    },
+    {
+      "pairId": "B200-190",
+      "caseId": "7/7_gcc_Os_g",
+      "caseFile": "372f375f6763635f4f735f67.json",
+      "referencePath": "reference/7/7_gcc_Os_g.c",
+      "address": "0xd1c",
+      "canonicalName": "call_vectorized_loop",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": true,
+      "baselineMetrics": {
+        "idaBodyLines": 12,
+        "hexBodyLines": 22
+      }
+    },
+    {
+      "pairId": "B200-191",
+      "caseId": "1/1_gcc_Os_no_g",
+      "caseFile": "312f315f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_Os_no_g.c",
+      "address": "0x1a8c",
+      "canonicalName": "obfuscated_cf",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-192",
+      "caseId": "1/1_gcc_Os_no_g",
+      "caseFile": "312f315f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/1/1_gcc_Os_no_g.c",
+      "address": "0xc1c",
+      "canonicalName": "state_error",
+      "category": "1",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 7,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-193",
+      "caseId": "2/2_gcc_Os_no_g",
+      "caseFile": "322f325f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/2/2_gcc_Os_no_g.c",
+      "address": "0xbe8",
+      "canonicalName": "array_pointer",
+      "category": "2",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 14,
+        "hexBodyLines": 11
+      }
+    },
+    {
+      "pairId": "B200-194",
+      "caseId": "3/3_gcc_Os_no_g",
+      "caseFile": "332f335f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/3/3_gcc_Os_no_g.c",
+      "address": "0x1088",
+      "canonicalName": "heap_realloc",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 36,
+        "hexBodyLines": 20
+      }
+    },
+    {
+      "pairId": "B200-195",
+      "caseId": "3/3_gcc_Os_no_g",
+      "caseFile": "332f335f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/3/3_gcc_Os_no_g.c",
+      "address": "0x1794",
+      "canonicalName": "set_file_static",
+      "category": "3",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 5,
+        "hexBodyLines": 6
+      }
+    },
+    {
+      "pairId": "B200-196",
+      "caseId": "4/4_gcc_Os_no_g",
+      "caseFile": "342f345f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/4/4_gcc_Os_no_g.c",
+      "address": "0x12f0",
+      "canonicalName": "call_ret_func_ptr",
+      "category": "4",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 4
+      }
+    },
+    {
+      "pairId": "B200-197",
+      "caseId": "5-23/5-23_gcc_Os_no_g",
+      "caseFile": "352d32332f352d32335f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/5-23/5-23_gcc_Os_no_g.c",
+      "address": "0xd3c",
+      "canonicalName": "call_asm_clobber",
+      "category": "5-23",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 9,
+        "hexBodyLines": 15
+      }
+    },
+    {
+      "pairId": "B200-198",
+      "caseId": "6/6_gcc_Os_no_g",
+      "caseFile": "362f365f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_Os_no_g.c",
+      "address": "0x2104",
+      "canonicalName": "param_memset",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 15,
+        "hexBodyLines": 12
+      }
+    },
+    {
+      "pairId": "B200-199",
+      "caseId": "6/6_gcc_Os_no_g",
+      "caseFile": "362f365f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/6/6_gcc_Os_no_g.c",
+      "address": "0x2624",
+      "canonicalName": "call_pipe_communication",
+      "category": "6",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 4,
+        "hexBodyLines": 5
+      }
+    },
+    {
+      "pairId": "B200-200",
+      "caseId": "7/7_gcc_Os_no_g",
+      "caseFile": "372f375f6763635f4f735f6e6f5f67.json",
+      "referencePath": "reference/7/7_gcc_Os_no_g.c",
+      "address": "0xb20",
+      "canonicalName": "param_opaque_predicate",
+      "category": "7",
+      "compiler": "gcc",
+      "optimization": "Os",
+      "debug": false,
+      "baselineMetrics": {
+        "idaBodyLines": 20,
+        "hexBodyLines": 15
+      }
+    }
+  ]
+}

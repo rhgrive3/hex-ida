@@ -212,7 +212,17 @@ HexStatus try_emit_arm64_global_thunk(
                        "#endif\n"
                        "uint64 sub_") ||
           !append_hex(out, call_target, true) ||
-          !append_cstr(out, " (__HEX_ANY_ARGS);\nvoid ") ||
+          !append_cstr(out, " (__HEX_ANY_ARGS);\n")) {
+        return HEX_ERR_OOM;
+      }
+      if (tail_target != call_target) {
+        if (!append_cstr(out, "uint64 sub_") ||
+            !append_hex(out, tail_target, true) ||
+            !append_cstr(out, " (__HEX_ANY_ARGS);\n")) {
+          return HEX_ERR_OOM;
+        }
+      }
+      if (!append_cstr(out, "void ") ||
           !append_func_name(out, func_name_utf8, func_name_len, base_addr) ||
           !append_cstr(out,
                        "(void)\n{\n"
@@ -224,6 +234,8 @@ HexStatus try_emit_arm64_global_thunk(
                        "    local_m8 = local_x30;\n"
                        "    sub_") ||
           !append_hex(out, call_target, true) ||
+          !append_cstr(out, "(/* arguments unknown */);\n    sub_") ||
+          !append_hex(out, tail_target, true) ||
           !append_cstr(out, "(/* arguments unknown */);\n}")) {
         return HEX_ERR_OOM;
       }
@@ -231,10 +243,11 @@ HexStatus try_emit_arm64_global_thunk(
           !lm.push_back({2u, 0u, 0ULL}) ||
           !lm.push_back({3u, 0u, base_addr}) ||
           !lm.push_back({4u, 0u, base_addr + 8ULL}) ||
-          !lm.push_back({5u, 0u, 0ULL})) {
+          !lm.push_back({5u, 0u, base_addr + 16ULL}) ||
+          !lm.push_back({6u, 0u, 0ULL})) {
         return HEX_ERR_OOM;
       }
-      add_general_loss_flags(HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS | HEX_DECOMP_LOSS_DROPPED_TAIL_CALL);
+      add_general_loss_flags(HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
       return finalize_output(emit_arena, out, lm, out_text, out_text_len, out_linemap, out_linemap_count);
     }
   }

@@ -517,6 +517,10 @@ static bool match_arm64_insn_comment(Str raw, Str& out_hex_no_0x) {
 }
 
 // Exact JS: /\[|->|(?:^|[(+\-*&|^~=,!?:\s])\*/
+static bool has_atomic_builtin_call(Str s) {
+  return s.find_c("__atomic_") >= 0;
+}
+
 static bool has_mem_read_in_void_nop(Str s) {
   for (uint32_t i = 0u; i < s.n; ++i) {
     char c = s.p[i];
@@ -559,7 +563,7 @@ static bool is_safe_nop_stmt(const StyleCtx& ctx, const StyleRec& r) {
   if (code.starts_with_c("(void)") && code.n >= 8u && code.p[code.n - 1u] == ';') {
     Str inner = code.slice(6u, code.n - 1u).trim();
     if (inner.n > 0u && c_is_pure_expr(inner) && !inner.has_word(str_c("volatile")) &&
-        !has_mem_read_in_void_nop(inner)) {
+        !has_atomic_builtin_call(inner) && !has_mem_read_in_void_nop(inner)) {
       return true;
     }
   }
@@ -2350,13 +2354,13 @@ struct OptState {
         uint32_t ri = writes[wi].rs_idx;
         if (ri > 0u && is_braceless_head(body[rs[ri - 1u]].code)) { ok = false; break; }
         Str rhs = writes[wi].a.rhs;
-        if (!c_is_pure_expr(rhs) && c_bare_call(rhs).n == 0u) { ok = false; break; }
+        if ((!c_is_pure_expr(rhs) || has_atomic_builtin_call(rhs)) && c_bare_call(rhs).n == 0u) { ok = false; break; }
       }
       if (!ok) continue;
       for (uint32_t wi = 0u; wi < writes.len; ++wi) {
         StyleRec& r = body[rs[writes[wi].rs_idx]];
         Str rhs = writes[wi].a.rhs;
-        if (c_is_pure_expr(rhs)) {
+        if (c_is_pure_expr(rhs) && !has_atomic_builtin_call(rhs)) {
           r.set_removed(true);
         } else {
           Str bc = c_bare_call(rhs);
@@ -2403,7 +2407,7 @@ struct OptState {
             !dead_after(ss, i, a.lhs, 0u, 0u, cf_cache)) {
           continue;
         }
-        if (c_is_pure_expr(a.rhs)) {
+        if (c_is_pure_expr(a.rhs) && !has_atomic_builtin_call(a.rhs)) {
           r.set_removed(true);
           changed = true;
         } else {

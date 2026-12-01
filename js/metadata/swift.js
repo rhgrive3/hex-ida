@@ -200,6 +200,7 @@ export class SwiftMetadataProvider extends LanguageMetadataProvider {
       protocols: model.protocols?.length || 0,
       conformances: model.conformances?.length || 0,
       vtables: model.vtables?.length || 0,
+      ...(model.entryPoint != null ? { entryPoint: 1 } : {}),
     };
 
     return createLanguageMetadataResult({

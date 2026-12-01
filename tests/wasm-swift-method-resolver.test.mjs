@@ -211,3 +211,147 @@ test('genericWitnessInstantiator is emitted by default and multiple init slots a
   assert.equal(byAddr.has(0x10300n.toString()), false, 'synthetic vtable_method_N must be omitted by default');
   assert.equal(byAddr.get(0x10400n.toString()), 'protocol witness table instantiator for App.Builder.BuildProto');
 });
+
+test('Lane 10: entryPoint, asyncHooks, generic instantiationFunction, VWT, and known stdlib PWT emit exact names without synthetics', async () => {
+  const { buildSwiftMetadataModel } = await import('../js/swift.js');
+
+  const base = 0x10000n;
+  const mem = new Uint8Array(0x4000);
+  const dv = new DataView(mem.buffer);
+  const writeU32 = (off, v) => dv.setUint32(off, v >>> 0, true);
+  const writeI32 = (off, v) => dv.setInt32(off, v | 0, true);
+  const writeU64 = (off, v) => dv.setBigUint64(off, BigInt(v), true);
+  const writeStr = (off, s) => {
+    for (let i = 0; i < s.length; i++) mem[off + i] = s.charCodeAt(i);
+    mem[off + s.length] = 0;
+  };
+  const encAdrp = (rd, pc, targetPage) => {
+    const imm = Number((BigInt(targetPage) - (BigInt(pc) & ~0xfffn)) >> 12n);
+    const immlo = imm & 3;
+    const immhi = (imm >> 2) & 0x7ffff;
+    return (0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 31)) >>> 0;
+  };
+  const encAddImm = (rd, rn, imm12) => (0x91000000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+
+  // Layout inside [0x10000, 0x14000):
+  // 0x10000..0x10800: __text (exec)
+  //   0x10020: main
+  //   0x10040: Rect Ma (adrp x0, 0x12000; add x0, x0, #0x108; mov x1, #0; ret)
+  //   0x10060: Rect VWT wet
+  //   0x10080: Rect VWT wst
+  //   0x100a0: __swift_noop_void_return (ret)
+  //   0x100b0: __swift_memcpy16_8
+  //   0x100c0: Swift.Equatable.== witness
+  //   0x100e0: swift56override_swift_task_create_common
+  //   0x10100: swift56override_swift_task_future_wait
+  //   0x10120: swift56override_swift_task_future_wait_throwing
+  writeU32(0x0040, encAdrp(0, 0x10040, 0x12000));
+  writeU32(0x0044, encAddImm(0, 0, 0x108));
+  writeU32(0x0048, 0xd2800001);
+  writeU32(0x004c, 0xd65f03c0);
+  writeU32(0x00a0, 0xd65f03c0); // ret
+
+  // 0x11000: strings & descriptors (ELF names: swift5_types, swift5_entry, swift5_protos, swift5_proto)
+  writeStr(0x1000, 'App');
+  writeStr(0x1010, 'Rect');
+  writeStr(0x1020, 'Swift');
+  writeStr(0x1030, 'Equatable');
+  // Module descriptor at 0x11040 (flags=0, parent=0, name=0x11000)
+  writeU32(0x1040, 0);
+  writeI32(0x1044, 0);
+  writeI32(0x1048, 0x11000 - 0x11048);
+  // Swift Module descriptor at 0x11050 (flags=0, parent=0, name=0x11020)
+  writeU32(0x1050, 0);
+  writeI32(0x1054, 0);
+  writeI32(0x1058, 0x11020 - 0x11058);
+  // Rect StructDescriptor at 0x11100 (flags=0x51, parent=0x11040, name=0x11010, ma=0x10040)
+  writeU32(0x1100, 0x51);
+  writeI32(0x1104, 0x11040 - 0x11104);
+  writeI32(0x1108, 0x11010 - 0x11108);
+  writeI32(0x110c, 0x10040 - 0x1110c);
+  writeI32(0x1110, 0);
+  writeU32(0x1114, 0);
+  writeU32(0x1118, 0);
+  // Swift.Equatable ProtocolDescriptor at 0x11140 (numReq=1)
+  writeU32(0x1140, 3);
+  writeI32(0x1144, 0x11050 - 0x11144);
+  writeI32(0x1148, 0x11030 - 0x11148);
+  writeU32(0x114c, 0);
+  writeU32(0x1150, 1);
+  writeI32(0x1154, 0);
+  writeU32(0x1158, 0x11); // kind=1 (method), callable
+  writeI32(0x115c, 0);
+  // ConformanceDescriptor at 0x11180 (Rect : Equatable, wt=0x12200)
+  writeI32(0x1180, 0x11140 - 0x11180);
+  writeI32(0x1184, 0x11100 - 0x11184);
+  writeI32(0x1188, 0x12200 - 0x11188);
+  writeU32(0x118c, 0);
+
+  // ELF sections at 0x11800..
+  writeI32(0x1800, 0x11100 - 0x11800); // swift5_types
+  writeI32(0x1810, 0x11140 - 0x11810); // swift5_protos
+  writeI32(0x1820, 0x11180 - 0x11820); // swift5_proto
+  writeI32(0x1830, 0x10020 - 0x11830); // swift5_entry -> main
+
+  // 0x12000: VWT (0x12000..0x12060), Rect FullMetadata (0x12108), WitnessTable (0x12200), __s_async_hook (0x12300)
+  writeU64(0x2000, 0x100b0); // initializeBufferWithCopyOfBuffer
+  writeU64(0x2008, 0x100a0); // destroy -> __swift_noop_void_return
+  writeU64(0x2010, 0x100b0); // initializeWithCopy
+  writeU64(0x2018, 0x100b0); // assignWithCopy
+  writeU64(0x2020, 0x100b0); // initializeWithTake
+  writeU64(0x2028, 0x100b0); // assignWithTake
+  writeU64(0x2030, 0x10060); // getEnumTagSinglePayload
+  writeU64(0x2038, 0x10080); // storeEnumTagSinglePayload
+  writeU64(0x2040, 16);      // size
+  writeU64(0x2048, 16);      // stride
+  writeU64(0x2050, 7);       // flags: POD, align=8
+  // FullMetadata at 0x12108: -8=VWT(0x12000), +0=0x200(struct), +8=Desc(0x11100)
+  writeU64(0x2100, 0x12000);
+  writeU64(0x2108, 0x200);
+  writeU64(0x2110, 0x11100);
+  // WitnessTable at 0x12200: +0=conf, +8=0x100c0
+  writeU64(0x2200, 0x11180);
+  writeU64(0x2208, 0x100c0);
+  // __s_async_hook at 0x12300
+  writeU64(0x2330, 0x100e0);
+  writeU64(0x2338, 0x10100);
+  writeU64(0x2340, 0x10120);
+
+  const read = async (addr, len) => {
+    const off = Number(BigInt(addr) - base);
+    if (off < 0 || off >= mem.length) return null;
+    return mem.subarray(off, Math.min(mem.length, off + len));
+  };
+  const sections = [
+    { section: '__text', vmAddr: 0x10000n, size: 0x1000n, exec: true },
+    { section: 'swift5_types', vmAddr: 0x11800n, size: 4n },
+    { section: 'swift5_protos', vmAddr: 0x11810n, size: 4n },
+    { section: 'swift5_proto', vmAddr: 0x11820n, size: 4n },
+    { section: 'swift5_entry', vmAddr: 0x11830n, size: 4n },
+    { section: '__s_async_hook', vmAddr: 0x12300n, size: 0x50n },
+  ];
+  const execRanges = [{ start: 0x10000n, end: 0x11000n, exec: true }];
+  const model = await buildSwiftMetadataModel(read, sections, {
+    architecture: 'arm64',
+    allowRawPointers: true,
+    execRanges,
+  });
+  const names = await extractSwiftSymbolNames(model, {
+    architecture: 'arm64',
+    execRanges,
+    regions: sections,
+    read,
+    includeSyntheticSlotNames: false,
+  });
+  const byAddr = new Map(names.map((x) => [x.addr, x.name]));
+  assert.equal(byAddr.get(0x10020n), 'main');
+  assert.equal(byAddr.get(0x10040n), 'type metadata accessor for App.Rect');
+  assert.equal(byAddr.get(0x10060n), 'getEnumTagSinglePayload value witness for App.Rect');
+  assert.equal(byAddr.get(0x10080n), 'storeEnumTagSinglePayload value witness for App.Rect');
+  assert.equal(byAddr.get(0x100a0n), '__swift_noop_void_return');
+  assert.equal(byAddr.get(0x100b0n), '__swift_memcpy16_8');
+  assert.equal(byAddr.get(0x100c0n), 'App.Rect.==');
+  assert.equal(byAddr.get(0x100e0n), 'swift56override_swift_task_create_common');
+  assert.equal(byAddr.get(0x10100n), 'swift56override_swift_task_future_wait');
+  assert.equal(byAddr.get(0x10120n), 'swift56override_swift_task_future_wait_throwing');
+});
