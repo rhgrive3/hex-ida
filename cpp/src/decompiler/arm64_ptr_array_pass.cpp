@@ -666,6 +666,7 @@ enum class EditKind : uint8_t {
   CAST_PTR_EXPR_IDX,       // ((T *)base)[expr]
   CAST_PTR_SHIFT_IDX,      // ((T *)base)[expr << rem]
   CAST_PTR_MUL_IDX,        // ((T *)base)[expr * q]
+  CAST_PTR_UNALIGNED_IDX,  // *(T *)&((unsigned char *)base)[off]
 };
 
 struct Edit {
@@ -680,6 +681,7 @@ struct Edit {
   Slice var_name;
   Slice inferred_type;
   bool is_neg;
+  bool base_is_byte_ptr;
 };
 
 static int32_t find_var(const char* src, const VarEntry* vars, uint32_t var_count, Slice name) {
@@ -1090,6 +1092,7 @@ struct DerefMatch {
   bool had_byte_cast_zero;
   bool is_neg;
   bool is_cast_ptr;
+  bool base_is_byte_ptr;
   Slice base_expr;
   Slice cast_type_span;
 };
@@ -1268,7 +1271,12 @@ static bool match_offset_expr(
       *out_expr = {0u, 0u};
       return true;
     }
-    if ((lit % static_cast<uint64_t>(elem_size)) != 0ULL) return false;
+    if ((lit % static_cast<uint64_t>(elem_size)) != 0ULL) {
+      *out_kind = EditKind::CAST_PTR_UNALIGNED_IDX;
+      *out_num = lit;
+      *out_expr = {0u, 0u};
+      return true;
+    }
     *out_kind = EditKind::DEREF_CONST_IDX;
     *out_num = lit / static_cast<uint64_t>(elem_size);
     *out_expr = {0u, 0u};
@@ -1555,7 +1563,8 @@ static bool try_parse_deref_at(
     out->cast_close_pos = cast_close;
     out->had_byte_cast_zero = (had_byte_cast && !is_addr_of && kind == EditKind::DEREF_ZERO);
     out->is_neg = is_sub_op;
-    out->is_cast_ptr = (!direct_typed && can_cast_ptr);
+    out->is_cast_ptr = (kind == EditKind::CAST_PTR_UNALIGNED_IDX) || (!direct_typed && can_cast_ptr);
+    out->base_is_byte_ptr = (v.is_typed_ptr && v.elem_size == 1u && !v.is_const);
     out->base_expr = v.name;
     out->cast_type_span = trim_slice(src, star_pos + 2u, cast_close);
     return true;
@@ -2517,6 +2526,14 @@ static bool strip_redundant_casts_pass_b(
               if (vi >= 0 && dvars[vi].type.valid && dvars[vi].type.is_ptr) safe_ptr_ctx = true;
             } else if (after_cast < body_end && (in[after_cast] == '&' || in[after_cast] == '"')) {
               safe_ptr_ctx = true;
+            } else if (u_op.kind == OpKind::PAREN_EXPR && !u_op.has_postfix) {
+              Slice pu = strip_outer_parens(in, {u_op.start, u_op.end - u_op.start});
+              if (pu.len > 0u && (in[pu.off] == '&' || in[pu.off] == '"')) {
+                safe_ptr_ctx = true;
+              } else if (is_simple_ident(in, pu)) {
+                int32_t vi = find_decl_var(in, dvars, dvar_count, pu);
+                if (vi >= 0 && dvars[vi].type.valid && dvars[vi].type.is_ptr) safe_ptr_ctx = true;
+              }
             }
           }
         }
@@ -2569,13 +2586,21 @@ static bool strip_redundant_casts_pass_b(
       }
     }
 
-    // Rule B2: Identity cast on already-typed variable/param `(T)v` -> `v`
-    if (!should_strip && op.kind == OpKind::IDENT && !op.has_postfix) {
-      int32_t vi = find_decl_var(in, dvars, dvar_count, op.ident_slice);
-      if (vi >= 0) {
-        const CastType& vt = dvars[vi].type;
-        if (same_cast_type(ct, vt)) {
-          should_strip = true;
+    // Rule B2: Identity cast on already-typed variable/param `(T)v` -> `v` (and `((T *)p)[idx]` -> `(p)[idx]`)
+    if (!should_strip && op.kind == OpKind::IDENT) {
+      bool allow_b2 = !op.has_postfix;
+      if (!allow_b2 && ct.is_ptr && in[op.start] != '(') {
+        uint32_t ap = op.end;
+        while (ap < body_end && is_space(in[ap])) ++ap;
+        if (ap < body_end && in[ap] == '[') allow_b2 = true;
+      }
+      if (allow_b2) {
+        int32_t vi = find_decl_var(in, dvars, dvar_count, op.ident_slice);
+        if (vi >= 0) {
+          const CastType& vt = dvars[vi].type;
+          if (same_cast_type(ct, vt)) {
+            should_strip = true;
+          }
         }
       }
     }
@@ -2950,7 +2975,12 @@ static bool rewrite_ptr_array_pass_a(
           continue;
         }
         VarEntry& v = vars[dm.var_idx];
-        if (v.is_typed_ptr || v.is_void_ptr) {
+        if (dm.kind == EditKind::CAST_PTR_UNALIGNED_IDX) {
+          if (v.is_u64_candidate) v.disqualified = true;
+          if ((v.is_typed_ptr || v.is_void_ptr || v.is_u64_int) && deref_count < kMaxEdits) {
+            derefs[deref_count++] = dm;
+          }
+        } else if (v.is_typed_ptr || v.is_void_ptr) {
           const bool type_matches = v.is_typed_ptr && (readable_mode
               ? (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float)
               : (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float &&
@@ -3159,6 +3189,7 @@ static bool rewrite_ptr_array_pass_a(
         e.var_name = (dm.var_idx != 0xFFFFu) ? vars[dm.var_idx].name : Slice{0u, 0u};
         e.num_val = dm.num_val;
         e.is_neg = dm.is_neg;
+        e.base_is_byte_ptr = dm.base_is_byte_ptr;
         e.base_expr = dm.base_expr;
         e.cast_type_span = dm.cast_type_span;
         if (is_cast_ptr) {
@@ -3239,6 +3270,28 @@ static bool rewrite_ptr_array_pass_a(
         out.put_ch('[');
         out.put_bytes(src + e.expr.off, e.expr.len);
         out.put_cstr(" * ");
+        out.put_u64(e.num_val);
+        out.put_ch(']');
+        break;
+      case EditKind::CAST_PTR_UNALIGNED_IDX:
+        out.put_cstr("*(");
+        out.put_bytes(src + e.cast_type_span.off, e.cast_type_span.len);
+        out.put_cstr(")&");
+        if (!e.base_is_byte_ptr) {
+          out.put_cstr("((unsigned char *)");
+          if (!is_simple_ident(src, e.base_expr)) {
+            out.put_ch('(');
+            out.put_bytes(src + e.base_expr.off, e.base_expr.len);
+            out.put_ch(')');
+          } else {
+            out.put_bytes(src + e.base_expr.off, e.base_expr.len);
+          }
+          out.put_ch(')');
+        } else {
+          out.put_bytes(src + e.base_expr.off, e.base_expr.len);
+        }
+        out.put_ch('[');
+        if (e.is_neg && e.num_val > 0ULL) out.put_ch('-');
         out.put_u64(e.num_val);
         out.put_ch(']');
         break;
