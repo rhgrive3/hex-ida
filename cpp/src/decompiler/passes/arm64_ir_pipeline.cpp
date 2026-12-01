@@ -2276,6 +2276,26 @@ static bool optimize_ssa(PipelineCtx& ctx) {
           changed = true;
           continue;
         }
+        if (ins.op == OP_ZEXT) {
+          bool redundant_zext = (ins.imm >= ins.width && s0.width == ins.width);
+          if (!redundant_zext && s0.op == OP_LOAD && (s0.subop & 1u) == 0u) {
+            const uint64_t load_bits = 8ULL << ((s0.subop >> 1u) & 3u);
+            if (load_bits <= ins.imm) redundant_zext = true;
+          }
+          if (!redundant_zext && s0.op == OP_ZEXT && s0.imm <= ins.imm) {
+            redundant_zext = true;
+          }
+          if (!redundant_zext && s0.op == OP_AND && s0.src1 != kNoVal &&
+              ctx.insts[s0.src1].op == OP_CONST && ins.imm < 64ULL) {
+            const uint64_t mask = (1ULL << ins.imm) - 1ULL;
+            if ((ctx.insts[s0.src1].imm & ~mask) == 0ULL) redundant_zext = true;
+          }
+          if (redundant_zext) {
+            ins.op = OP_COPY;
+            changed = true;
+            continue;
+          }
+        }
       }
 
       // Select simplification
@@ -2300,6 +2320,47 @@ static bool optimize_ssa(PipelineCtx& ctx) {
             changed = true;
             continue;
           }
+        }
+      }
+    }
+
+    // 2b. Narrow mutually-recursive OP_PHI cycles whose non-PHI inputs are all 32-bit
+    {
+      uint8_t* phi_64 = live; // reuse live[] scratch buffer before DCE
+      hex::mem_set(phi_64, 0, ni);
+      for (uint32_t i = 0u; i < ni; ++i) {
+        const IrInst& ins = ctx.insts[i];
+        if (ins.dead || ins.op != OP_PHI || ins.width == 32u) continue;
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t v = ctx.phi_args[ins.phi_off + k].val;
+          if (v == i) continue;
+          if (v == kNoVal || (ctx.insts[v].op != OP_PHI && ctx.insts[v].width != 32u)) {
+            phi_64[i] = 1u;
+            break;
+          }
+        }
+      }
+      bool phi_prop = true;
+      while (phi_prop) {
+        phi_prop = false;
+        for (uint32_t i = 0u; i < ni; ++i) {
+          const IrInst& ins = ctx.insts[i];
+          if (ins.dead || ins.op != OP_PHI || ins.width == 32u || phi_64[i]) continue;
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+            const uint32_t v = ctx.phi_args[ins.phi_off + k].val;
+            if (v != i && v != kNoVal && ctx.insts[v].op == OP_PHI && phi_64[v]) {
+              phi_64[i] = 1u;
+              phi_prop = true;
+              break;
+            }
+          }
+        }
+      }
+      for (uint32_t i = 0u; i < ni; ++i) {
+        IrInst& ins = ctx.insts[i];
+        if (!ins.dead && ins.op == OP_PHI && ins.width != 32u && !phi_64[i]) {
+          ins.width = 32u;
+          changed = true;
         }
       }
     }
@@ -2732,6 +2793,30 @@ static void emit_typed_operand(PipelineCtx& ctx, TextWriter& w, uint32_t id, uin
     if (ctx.readable_view && ins.op == OP_PARAM && ins.width == width) {
       emit_expr(ctx, w, id, dg + 1u);
       return;
+    }
+    if (ins.inlined != 0u && ins.width == width) {
+      if (ins.op == OP_SEXT) {
+        emit_expr(ctx, w, id, dg + 1u, true);
+        return;
+      }
+      if (ins.op == OP_LOAD && (ins.subop & 1u) != 0u) {
+        const uint8_t log2b = static_cast<uint8_t>((ins.subop >> 1u) & 3u);
+        if (width == 32u && log2b == 2u) {
+          emit_expr(ctx, w, id, dg + 1u, true);
+          return;
+        }
+        if (width == 32u) { ctx.used_types |= kTypeI32; w.puts("(int32_t)"); }
+        else { ctx.used_types |= kTypeI64; w.puts("(int64_t)"); }
+        emit_expr(ctx, w, id, dg + 1u, true);
+        return;
+      }
+      if (ins.op == OP_SDIV || ins.op == OP_ASR) {
+        if (width == 32u) { ctx.used_types |= kTypeI32; w.puts("(int32_t)("); }
+        else { ctx.used_types |= kTypeI64; w.puts("(int64_t)("); }
+        emit_expr(ctx, w, id, dg + 1u, true);
+        w.putc(')');
+        return;
+      }
     }
     if (width == 32u) {
       ctx.used_types |= kTypeI32;
@@ -3834,13 +3919,13 @@ static void emit_region(
         w.mark_line(ub, tm.pc);
         emit_phi_copies(ctx, w, ub, f_blk, indent + 1u);
         emit_region(ctx, w, f_blk, inner_stop, active_loop, active_loop_header, active_loop_exit, indent + 1u, rec_depth + 1u);
+        if (has_phi_copies(ctx, ub, t_blk)) {
+          w.put_indent(indent);
+          w.puts("} else {\n");
+          emit_phi_copies(ctx, w, ub, t_blk, indent + 1u);
+        }
         w.put_indent(indent);
         w.puts("}\n");
-        if (has_phi_copies(ctx, ub, t_blk)) {
-          // Rare edge: phi copy on empty branch -> emit as else
-          ctx.struct_failed = true;
-          return;
-        }
       } else if (f_empty && !t_empty) {
         w.put_indent(indent);
         w.puts("if (");
@@ -3849,12 +3934,13 @@ static void emit_region(
         w.mark_line(ub, tm.pc);
         emit_phi_copies(ctx, w, ub, t_blk, indent + 1u);
         emit_region(ctx, w, t_blk, inner_stop, active_loop, active_loop_header, active_loop_exit, indent + 1u, rec_depth + 1u);
+        if (has_phi_copies(ctx, ub, f_blk)) {
+          w.put_indent(indent);
+          w.puts("} else {\n");
+          emit_phi_copies(ctx, w, ub, f_blk, indent + 1u);
+        }
         w.put_indent(indent);
         w.puts("}\n");
-        if (has_phi_copies(ctx, ub, f_blk)) {
-          ctx.struct_failed = true;
-          return;
-        }
       } else {
         w.put_indent(indent);
         w.puts("if (");
