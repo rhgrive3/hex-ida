@@ -5419,20 +5419,35 @@ export function showWelcome(app, force) {
       /* 挿絵は外の置き場を見に行っていて、そのぶん 404 が出ていた。
          ここは端末の中だけで動くので、絵も画面の中で描く。 */
       const visual = el('div', 'guide-visual');
-      visual.innerHTML =
-        '<svg viewBox="0 0 320 120" role="img" aria-label="' +
-        pick('命令から根拠、答えへ進む図', 'From instructions through evidence to an answer') +
-        '"><g fill="none" stroke="currentColor" stroke-width="2">' +
-        '<rect x="8" y="20" width="78" height="80" rx="6" opacity=".45"/>' +
-        '<rect x="121" y="34" width="78" height="52" rx="6" opacity=".7"/>' +
-        '<rect x="234" y="44" width="78" height="32" rx="6"/>' +
-        '<path d="M90 60h27M203 60h27" stroke-linecap="round"/>' +
-        '</g><g fill="currentColor" opacity=".55">' +
-        '<rect x="18" y="32" width="52" height="4" rx="2"/><rect x="18" y="44" width="44" height="4" rx="2"/>' +
-        '<rect x="18" y="56" width="58" height="4" rx="2"/><rect x="18" y="68" width="38" height="4" rx="2"/>' +
-        '<rect x="18" y="80" width="50" height="4" rx="2"/>' +
-        '<rect x="133" y="48" width="54" height="4" rx="2"/><rect x="133" y="62" width="40" height="4" rx="2"/>' +
-        '<rect x="246" y="58" width="54" height="4" rx="2"/></g></svg>';
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      const svgEl = (tag, attrs) => {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        return node;
+      };
+      const svg = svgEl('svg', {
+        viewBox: '0 0 320 120',
+        role: 'img',
+        'aria-label': pick('命令から根拠、答えへ進む図', 'From instructions through evidence to an answer'),
+      });
+      const gStroke = svgEl('g', { fill: 'none', stroke: 'currentColor', 'stroke-width': '2' });
+      gStroke.append(
+        svgEl('rect', { x: '8', y: '20', width: '78', height: '80', rx: '6', opacity: '.45' }),
+        svgEl('rect', { x: '121', y: '34', width: '78', height: '52', rx: '6', opacity: '.7' }),
+        svgEl('rect', { x: '234', y: '44', width: '78', height: '32', rx: '6' }),
+        svgEl('path', { d: 'M90 60h27M203 60h27', 'stroke-linecap': 'round' }),
+      );
+      const gFill = svgEl('g', { fill: 'currentColor', opacity: '.55' });
+      for (const [x, y, w] of [
+        ['18', '32', '52'], ['18', '44', '44'], ['18', '56', '58'],
+        ['18', '68', '38'], ['18', '80', '50'],
+        ['133', '48', '54'], ['133', '62', '40'],
+        ['246', '58', '54'],
+      ]) {
+        gFill.append(svgEl('rect', { x, y, width: w, height: '4', rx: '2' }));
+      }
+      svg.append(gStroke, gFill);
+      visual.append(svg);
       holder.append(visual);
     }
     holder.append(el('h3', 'guide-title', pick(p.title[0], p.title[1])));

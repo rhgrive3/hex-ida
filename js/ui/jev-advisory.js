@@ -43,7 +43,8 @@ export function appendJevAlternativeAction(app, goal, current, host, parentSigna
         'Sends only the query and candidate metadata (class, offset, type, routine names). Binary bytes are never sent.')));
       keyInput = el('input'); keyInput.type = 'password'; keyInput.autocomplete = 'off';
       keyInput.value = sessionJevApiKey;
-      keyInput.placeholder = 'OpenJev API key'; keyInput.setAttribute('aria-label', 'OpenJev API key');
+      const apiKeyLabel = pick('OpenJev APIキー', 'OpenJev API key');
+      keyInput.placeholder = apiKeyLabel; keyInput.setAttribute('aria-label', apiKeyLabel);
       sheet.body.append(keyInput, para(pick('キーはメモリ上のみ保持し、ディスクには保存しません。', 'Key stays in memory for this session only and is never saved to disk.')));
       const status = el('div'); let running = false;
       const controls = el('div', 'chips');

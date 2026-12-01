@@ -1716,16 +1716,25 @@ export class V6Workbench {
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
     }
+    const prevFocus = doc.activeElement && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(doc.activeElement))
+      ? doc.activeElement
+      : null;
     const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
       || mounted?.element;
     if (focusTarget && typeof focusTarget.focus === 'function') {
       try { focusTarget.focus(); } catch { /* ignore */ }
     }
     this._activePopoverCleanup = () => {
+      const activeEl = doc.activeElement;
+      const shouldRestore = !activeEl || activeEl === doc.body || activeEl === doc.documentElement
+        || (mounted?.element && typeof mounted.element.contains === 'function' && mounted.element.contains(activeEl));
       teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
       invokeUserOnClose();
+      if (shouldRestore && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
+      }
     };
     return { kind, controller, mounted: true, view: mounted };
   }

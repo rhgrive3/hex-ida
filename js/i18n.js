@@ -399,6 +399,22 @@ const STRINGS = {
     'xref.none': 'このセクションの中には見つかりませんでした。',
     'xref.count': '{n} か所から参照されています',
     'xref.hint': 'この場所へ飛んだり、この場所のアドレスを作ったりしている命令です。',
+    'btn.xrefs': '参照元',
+
+    /* ── クイックスタート・サンプル ── */
+    'quickstart.title': '{name} — クイックスタート',
+    'quickstart.dismiss': '閉じる',
+    'quickstart.dismissAria': 'クイックスタートを閉じる',
+    'quickstart.startByGoal': '目的から探す',
+    'quickstart.topClasses': '主なクラス・モジュール',
+    'quickstart.frequentFunctions': 'よく呼ばれる関数',
+    'sample.aboutTitle': 'サンプルの中身',
+    'sample.functionsInside': '入っている関数',
+
+    /* ── 値スライス ── */
+    'slice.deobfOverlays': '難読化解除: {n} 件',
+    'slice.noDeobfOverlays': '難読化解除なし',
+    'slice.budgetCap': '探索上限に到達 ({visited}/{max} ノード・深さ {depth}/{maxDepth})',
   },
 
   en: {
@@ -764,14 +780,44 @@ const STRINGS = {
     'xref.none': 'Nothing in this section refers to it.',
     'xref.count': 'Referenced from {n} places',
     'xref.hint': 'Instructions that branch here, or that build this address.',
+    'btn.xrefs': 'Xrefs',
+
+    'quickstart.title': '{name} — Quick Start',
+    'quickstart.dismiss': 'Dismiss',
+    'quickstart.dismissAria': 'Dismiss quick start',
+    'quickstart.startByGoal': 'Start by goal',
+    'quickstart.topClasses': 'Top classes & modules',
+    'quickstart.frequentFunctions': 'Frequently called functions',
+    'sample.aboutTitle': 'About the sample',
+    'sample.functionsInside': 'Functions inside',
+
+    'slice.deobfOverlays': 'Deobf overlays: {n}',
+    'slice.noDeobfOverlays': 'No deobf overlays',
+    'slice.budgetCap': 'Budget cap reached ({visited}/{max} nodes, depth {depth}/{maxDepth})',
   },
 };
 
 let current = 'ja';
 
+function normalizeLang(l) {
+  if (typeof l !== 'string') return null;
+  const trimmed = l.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (Object.hasOwn(STRINGS, trimmed)) return trimmed;
+  const base = trimmed.split(/[-_]/)[0];
+  if (Object.hasOwn(STRINGS, base)) return base;
+  return null;
+}
+
 export function setLang(l) {
-  current = typeof l === 'string' && Object.hasOwn(STRINGS, l) ? l : 'ja';
-  uiRoot()?.setAttribute('lang', current);
+  current = normalizeLang(l) || 'ja';
+  const root = uiRoot();
+  if (root) {
+    root.setAttribute?.('lang', current);
+    if ('lang' in root && root.lang !== current) {
+      try { root.lang = current; } catch { /* read-only in custom mocks */ }
+    }
+  }
 }
 
 export function lang() { return current; }

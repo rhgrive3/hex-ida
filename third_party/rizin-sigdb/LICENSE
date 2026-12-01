@@ -1,0 +1,20 @@
+Rizin Signature Database (sigdb)
+Upstream: https://github.com/rizinorg/sigdb
+Source:   https://github.com/rizinorg/sigdb-source
+License:  GNU Lesser General Public License v3.0 (LGPL-3.0)
+
+The FLIRT signature database files (*.sig) in this directory are redistributed
+from the Rizin Signature Database (rizin.re). Per the upstream repository
+README (archived at third_party/oss-dictionaries/rizin-sigdb-readme.md), these
+files are distributed under the GNU Lesser General Public License, Version 3.0
+(LGPL-3.0).
+
+Full license text: https://www.gnu.org/licenses/lgpl-3.0.txt
+
+Bundled files:
+- elf_arm_64_android-ndk.sig
+- elf_x86_64_android-ndk.sig
+- elf_x86_64_fedora-zlib.sig
+- elf_x86_64_ubuntu-libc++-15.sig
+- elf_x86_64_ubuntu-libgcc-12.sig
+- elf_x86_64_ubuntu-openssl.sig

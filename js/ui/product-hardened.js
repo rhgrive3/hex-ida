@@ -8,12 +8,18 @@ import { showRename, showComment, showPatches } from '../tools.js';
 import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 
 import { uiRoot } from '../ui-root.js';
+import { isJa as i18nIsJa } from '../i18n.js';
 import { libraryInfoAt, isFoldable, libraryKindLabel } from '../analysis/library-code.js';
 import { markMission } from './mission.js';
 
 // Follow the in-app language setting (the UI root's lang), not only the
 // browser locale, so these screens switch language with the rest of Hex.
-const ja = () => (uiRoot()?.lang || globalThis.navigator?.language || 'ja').toLowerCase().startsWith('ja');
+const ja = () => {
+  const root = uiRoot();
+  const rootLang = root?.getAttribute?.('lang') || root?.lang;
+  if (rootLang) return String(rootLang).toLowerCase().startsWith('ja');
+  return i18nIsJa();
+};
 const text = (j, e) => ja() ? j : e;
 const CLAIM_PAGE_SIZE = 500;
 const STRING_PAGE_SIZE = 200;
@@ -651,7 +657,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         let rowAction = null;
         if (bigAddr != null) {
           const wrap = h('span', 'ui-row-actions');
-          const xrefBtn = uiButton('Xrefs', {
+          const xrefBtn = uiButton(text('参照元', 'Xrefs'), {
             cls: 'ui-secondary-action ui-row-xrefs',
             ariaLabel: text('参照元を見る', 'Show cross-references'),
             onClick: (event) => {

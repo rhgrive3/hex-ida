@@ -212,6 +212,58 @@ export async function initHexEngineWasmAsync(opts = null) {
   return initPromise;
 }
 
+export async function preloadHexEngineWasm(url = './wasm/hex_engine.wasm', opts = null) {
+  const forced = opts && opts._engine != null ? String(opts._engine).trim().toLowerCase() : null;
+  if (forced === 'js' || (forced !== 'wasm' && forced !== 'auto' && isJsEngineForced())) return null;
+  if (!isWasmBulkMemorySupported()) return null;
+  if (cachedExports !== null) return cachedExports;
+  if (typeof WebAssembly !== 'object' || WebAssembly === null) return null;
+  if (initPromise) return initPromise;
+
+  const canStream = typeof fetch === 'function' &&
+    typeof WebAssembly.instantiateStreaming === 'function' &&
+    typeof location === 'object' && location !== null &&
+    (location.protocol === 'http:' || location.protocol === 'https:');
+
+  if (!canStream) {
+    return initHexEngineWasmAsync(opts);
+  }
+
+  const gen = initGeneration;
+  let streamFailed = false;
+  initPromise = (async () => {
+    try {
+      const resp = await fetch(url);
+      if (!resp || !resp.ok) throw new Error(`HTTP ${resp ? resp.status : 'error'}`);
+      const result = await WebAssembly.instantiateStreaming(resp, {});
+      if (gen !== initGeneration) return null;
+      if (cachedExports !== null) return cachedExports;
+      cachedModule = result.module;
+      cachedExports = finalizeExports(result.instance);
+      cachedSource = 'streaming-fetch';
+      cachedBytes = null;
+      cachedInitFailed = false;
+      lastInitError = null;
+      return cachedExports;
+    } catch {
+      streamFailed = true;
+      return null;
+    } finally {
+      if (gen === initGeneration) {
+        initPromise = null;
+      }
+    }
+  })();
+
+  const streamed = await initPromise;
+  if (streamed) return streamed;
+  if (gen !== initGeneration) return null;
+  if (streamFailed) {
+    return initHexEngineWasmAsync(opts);
+  }
+  return cachedExports;
+}
+
 export function resetHexEngineForTest() {
   initGeneration += 1;
   cachedBytes = null;
