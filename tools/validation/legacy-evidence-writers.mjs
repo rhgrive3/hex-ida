@@ -76,6 +76,40 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function stripStringLiterals(line) {
+  if (!line || (!line.includes('"') && !line.includes("'"))) return line;
+  let out = "";
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    const ch = line[i];
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      let closed = false;
+      while (j < n) {
+        if (line[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (line[j] === ch) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        out += '""';
+        i = j;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 export function scanEvidenceWriters(rootDir = "js") {
   const findings = [];
   function walk(dir) {
@@ -93,7 +127,7 @@ export function scanEvidenceWriters(rootDir = "js") {
         for (let i = 0; i < lines.length; i++) {
           const trimmed = lines[i].trim();
           // Remove double and single quoted strings after comment lexing.
-          const withoutStrings = codeLines[i].replace(/(["'])(?:(?=(\\?))\2.)*?\1/g, '""');
+          const withoutStrings = stripStringLiterals(codeLines[i]);
           if (constructorPattern.test(withoutStrings)) {
             findings.push({
               file: full.replace(/\\/g, "/"),

@@ -6422,14 +6422,9 @@ function cleanupReexecutableCasts(lines) {
   const setText = (l, t) => (typeof l === 'string' ? t : { ...l, text: t });
   const isTopClose = (l, t) => (typeof l === 'string' ? /^\}/.test(t) : (l && l.indent === 0 && /^\}/.test(t)));
 
-  // Collect declared 32-bit scalar vars (u32 vs i32), integer 64-bit vars, struct pointer locals, typed arrays, and 1-byte __hex_global_*_buf macros.
-  const vars32 = new Set();
-  const varsU32 = new Set();
-  const varsI32 = new Set();
-  const int64Vars = new Set();
-  const structPtrLocals = new Map(); // varName -> 'struct T *'
-  let funcRetIsInt = false;
-  const typedArrWidth = new Map(); // name -> { elemType, width }
+  // Collect file-wide global metadata plus per-function scoped type tables
+  // so multi-function TUs never leak local/param types across functions.
+  const globalTypedArrWidth = new Map(); // name -> { elemType, width }
   const byteGlobalMacros = new Set(); // global_XXXX backed by uint8_t __hex_global_XXXX_buf[...]
   const byteBufIds = new Set();
   const elemWidthMap = new Map([
@@ -6438,8 +6433,22 @@ function cleanupReexecutableCasts(lines) {
     ['uint32_t', 4], ['int32_t', 4], ['uint32', 4], ['int32', 4], ['int', 4], ['unsigned int', 4], ['float', 4],
     ['uint64_t', 8], ['int64_t', 8], ['uint64', 8], ['int64', 8], ['double', 8],
   ]);
+  const makeFnScope = () => ({
+    vars32: new Set(),
+    varsU32: new Set(),
+    varsI32: new Set(),
+    int64Vars: new Set(),
+    structPtrLocals: new Map(),
+    typedArrWidth: new Map(globalTypedArrWidth),
+    funcRetIsInt: false,
+  });
+  const emptyScope = makeFnScope();
+  const scopeOfLine = new Array(lines.length).fill(emptyScope);
   let hasFopenInLines = false;
-  for (const line of lines) {
+  let curScope = null;
+  let inFuncBody = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const t = getText(line);
     if (!hasFopenInLines && (t.includes('fopen(') || t.includes('fdopen(') || t.includes('tmpfile('))) hasFopenInLines = true;
     // Detect `static (const) (_Alignas(N)) uint8_t __hex_global_XXXX_buf[N]`
@@ -6451,40 +6460,60 @@ function cleanupReexecutableCasts(lines) {
       const dm = /^#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+\(__hex_global_([0-9A-Fa-f]+)_buf\[0\]\)/.exec(t);
       if (dm && byteBufIds.has(dm[2])) { byteGlobalMacros.add(dm[1]); continue; }
     }
+    // Function signature line starts a fresh per-function scope
+    if (!inFuncBody && !t.startsWith(' ') && !t.startsWith('\t') && !t.startsWith('extern ') && !t.startsWith('typedef ') && t.includes('(') && t.includes(')') && !t.endsWith(';')) {
+      const sigM = /^(?:static\s+)?([A-Za-z_][A-Za-z0-9_\s*]*?)\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)/.exec(t.trim());
+      if (sigM) {
+        curScope = makeFnScope();
+        scopeOfLine[i] = curScope;
+        if (/\{\s*$/.test(t.trim())) inFuncBody = true;
+        const rty = sigM[1].trim();
+        if (!rty.includes('*') && rty !== 'void' && rty !== 'float' && rty !== 'double') curScope.funcRetIsInt = true;
+        for (const p of sigM[2].split(',')) {
+          const pm = /^(?:const\s+)?(unsigned\s+int|uint32_t|uint32|int32_t|int32|int|uint64|uint64_t|int64_t|uintptr_t)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(p.trim());
+          if (!pm) continue;
+          if (pm[1] === 'uint32_t' || pm[1] === 'uint32' || pm[1] === 'unsigned int') { curScope.vars32.add(pm[2]); curScope.varsU32.add(pm[2]); }
+          else if (pm[1] === 'int32_t' || pm[1] === 'int32' || pm[1] === 'int') { curScope.vars32.add(pm[2]); curScope.varsI32.add(pm[2]); }
+          else curScope.int64Vars.add(pm[2]);
+        }
+        continue;
+      }
+    }
+    if (!inFuncBody && curScope && t.trim() === '{' && (typeof line === 'string' ? t.startsWith('{') : (line.indent || 0) === 0)) {
+      inFuncBody = true;
+      scopeOfLine[i] = curScope;
+      continue;
+    }
+    if (inFuncBody && curScope) {
+      scopeOfLine[i] = curScope;
+      if (isTopClose(line, t)) {
+        inFuncBody = false;
+        curScope = null;
+        continue;
+      }
+    }
     // Typed global or local array: `static const uint32_t global_2B04[...]` or `uint32_t stack_buf[16]`
     if (t.includes('[')) {
       const am = /^\s*(?:static\s+)?(?:const\s+)?(?:_Alignas\(\d+\)\s+)?(uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|int|float|double|char)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*\d+\s*\]/.exec(t);
       if (am && elemWidthMap.has(am[1])) {
-        typedArrWidth.set(am[2], { elemType: am[1], width: elemWidthMap.get(am[1]) });
+        const entry = { elemType: am[1], width: elemWidthMap.get(am[1]) };
+        if (curScope) curScope.typedArrWidth.set(am[2], entry);
+        else globalTypedArrWidth.set(am[2], entry);
         continue;
       }
     }
-    // Function signature parameter types (32-bit scalar params & return type)
-    if (!t.startsWith(' ') && !t.startsWith('\t') && !t.startsWith('extern ') && !t.startsWith('typedef ') && t.includes('(') && t.includes(')') && !t.endsWith(';')) {
-      const sigM = /^(?:static\s+)?([A-Za-z_][A-Za-z0-9_\s*]*?)\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)/.exec(t.trim());
-      if (sigM) {
-        const rty = sigM[1].trim();
-        if (!rty.includes('*') && rty !== 'void' && rty !== 'float' && rty !== 'double') funcRetIsInt = true;
-        for (const p of sigM[2].split(',')) {
-          const pm = /^(?:const\s+)?(unsigned\s+int|uint32_t|uint32|int32_t|int32|int|uint64|uint64_t|int64_t|uintptr_t)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(p.trim());
-          if (!pm) continue;
-          if (pm[1] === 'uint32_t' || pm[1] === 'uint32' || pm[1] === 'unsigned int') { vars32.add(pm[2]); varsU32.add(pm[2]); }
-          else if (pm[1] === 'int32_t' || pm[1] === 'int32' || pm[1] === 'int') { vars32.add(pm[2]); varsI32.add(pm[2]); }
-          else int64Vars.add(pm[2]);
-        }
-      }
-    }
-    // Struct pointer local decls: `struct Point *v1;` or `hex_s_deadbeef *v1;`
+    if (!curScope) continue;
+    // Struct pointer local decls: `struct Point *v1;` or `union U *v1;`
     const spm = /^\s*((?:const\s+)?(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*\*)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=[^;]+)?;/.exec(t);
     if (spm) {
-      structPtrLocals.set(spm[2], spm[1].trim().replace(/\s+/g, ' '));
+      curScope.structPtrLocals.set(spm[2], spm[1].trim().replace(/\s+/g, ' '));
     }
     // 64-bit integer local decls
     const dm64 = /^\s*(uint64|uint64_t|int64_t|int64|uintptr_t)\s+([^;]+);/.exec(t);
     if (dm64 && !dm64[2].includes('*') && !dm64[2].includes('[')) {
       for (const part of dm64[2].split(',')) {
         const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
-        if (vm) int64Vars.add(vm[1]);
+        if (vm) curScope.int64Vars.add(vm[1]);
       }
     }
     // 32-bit scalar local decls (may have comma-separated vars like `int a = 0, b = 1;`)
@@ -6494,15 +6523,16 @@ function cleanupReexecutableCasts(lines) {
       for (const part of dm[3].split(',')) {
         const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
         if (vm) {
-          vars32.add(vm[1]);
-          if (isU) varsU32.add(vm[1]);
-          else varsI32.add(vm[1]);
+          curScope.vars32.add(vm[1]);
+          if (isU) curScope.varsU32.add(vm[1]);
+          else curScope.varsI32.add(vm[1]);
         }
       }
     }
   }
 
-  const out = lines.map((line) => {
+  const out = lines.map((line, lineIdx) => {
+    const { vars32, varsU32, varsI32, int64Vars, structPtrLocals, typedArrWidth, funcRetIsInt } = scopeOfLine[lineIdx];
     const t = getText(line);
     if (!t || /^\s*#/.test(t) || /^\s*typedef\b/.test(t) || /^\s*static\s+_Alignas/.test(t)) return line;
     let s = t;
@@ -6762,10 +6792,44 @@ function cleanupReexecutableCasts(lines) {
       }
       if (closeBrace < 0) break;
 
-      // 1. Collect uint64 local declarations in this function
+      // 1. Collect uint64 local declarations and per-function 32-bit vars/arrays in this function
       const u64DeclLine = new Map(); // varName -> lineIdx
-      const fnVarsU32 = new Set(varsU32);
-      const fnVarsI32 = new Set(varsI32);
+      const fnVarsU32 = new Set();
+      const fnVarsI32 = new Set();
+      const fnTypedArrWidth = new Map(globalTypedArrWidth);
+      if (openBrace > 0) {
+        const sigT = getText(out[openBrace - 1]).trim();
+        const sigM = /^(?:static\s+)?[A-Za-z_][A-Za-z0-9_\s*]*?\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)/.exec(sigT);
+        if (sigM) {
+          for (const p of sigM[1].split(',')) {
+            const pm = /^(?:const\s+)?(unsigned\s+int|uint32_t|uint32|int32_t|int32|int)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(p.trim());
+            if (!pm) continue;
+            if (pm[1] === 'uint32_t' || pm[1] === 'uint32' || pm[1] === 'unsigned int') fnVarsU32.add(pm[2]);
+            else fnVarsI32.add(pm[2]);
+          }
+        }
+      }
+      for (let i = openBrace + 1; i < closeBrace; i += 1) {
+        const ti = getText(out[i]);
+        if (ti.includes('[')) {
+          const am = /^\s*(?:static\s+)?(?:const\s+)?(?:_Alignas\(\d+\)\s+)?(uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)(?:_t)?|int|float|double|char)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*\d+\s*\]/.exec(ti);
+          if (am && elemWidthMap.has(am[1])) {
+            fnTypedArrWidth.set(am[2], { elemType: am[1], width: elemWidthMap.get(am[1]) });
+            continue;
+          }
+        }
+        const dm32 = /^\s*(unsigned\s+|signed\s+)?(int|uint32_t|int32_t|uint32|int32)\s+([^;]+);/.exec(ti);
+        if (dm32 && !dm32[3].includes('*') && !dm32[3].includes('[')) {
+          const isU = Boolean(dm32[1] && dm32[1].trim() === 'unsigned') || dm32[2] === 'uint32_t' || dm32[2] === 'uint32';
+          for (const part of dm32[3].split(',')) {
+            const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+            if (vm) {
+              if (isU) fnVarsU32.add(vm[1]);
+              else fnVarsI32.add(vm[1]);
+            }
+          }
+        }
+      }
       for (let i = openBrace + 1; i < closeBrace; i += 1) {
         const ti = getText(out[i]);
         const m = narrowStartRe.exec(ti);
@@ -6779,6 +6843,34 @@ function cleanupReexecutableCasts(lines) {
         }
       }
 
+      const isWholeExprAfterCast = (expr) => {
+        const e = expr.trim();
+        if (!e) return false;
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(e)) return true;
+        if (/^-?(?:0x[0-9A-Fa-f]+|\d+)(?:[uU]|ULL|UL|LL|L)?$/.test(e)) return true;
+        // Single balanced parenthesized group `(...)` spanning to end of expr
+        let startParen = -1;
+        if (e.startsWith('(')) {
+          startParen = 0;
+        } else {
+          // Single call `fn(...)` spanning to end of expr
+          const cm = /^[A-Za-z_][A-Za-z0-9_]*\s*\(/.exec(e);
+          if (cm) startParen = cm[0].length - 1;
+        }
+        if (startParen >= 0) {
+          let depth = 0;
+          for (let k = startParen; k < e.length; k += 1) {
+            if (e[k] === '(') depth += 1;
+            else if (e[k] === ')') {
+              depth -= 1;
+              if (depth === 0) return k === e.length - 1;
+              if (depth < 0) return false;
+            }
+          }
+        }
+        return false;
+      };
+
       const isBounded32Rhs = (rhs) => {
         const r = rhs.trim();
         if (/^(?:0x[0-9A-Fa-f]+|\d+)(?:[uU]|ULL|UL|LL|L)?$/.test(r)) {
@@ -6787,8 +6879,10 @@ function cleanupReexecutableCasts(lines) {
         if (/^-(?:0x[0-9A-Fa-f]+|\d+)$/.test(r)) {
           try { const v = BigInt(r); return v >= -2147483648n && v <= 2147483647n; } catch { return false; }
         }
-        if (/^\((?:uint32_t|int32_t|int|uint16_t|int16_t|uint8_t|int8_t)\)/.test(r)) return true;
-        if (/^\*\(\s*(?:uint32_t|int32_t|int|uint16_t|int16_t|uint8_t|int8_t)\s*\*\s*\)/.test(r)) return true;
+        const castM = /^\((?:uint32_t|int32_t|int|uint16_t|int16_t|uint8_t|int8_t)\)\s*(.+)$/.exec(r);
+        if (castM) return isWholeExprAfterCast(castM[1]);
+        const derefM = /^\*\(\s*(?:uint32_t|int32_t|int|uint16_t|int16_t|uint8_t|int8_t)\s*\*\s*\)\s*(.+)$/.exec(r);
+        if (derefM) return isWholeExprAfterCast(derefM[1]);
         if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(r) && (fnVarsU32.has(r) || fnVarsI32.has(r))) return true;
         return false;
       };
@@ -6818,6 +6912,7 @@ function cleanupReexecutableCasts(lines) {
           if (/\b(?:printf|fprintf|sprintf|snprintf|scanf|sscanf)\s*\([^;]*%[^"%]*l/.test(ti)) { ok = false; break; }
           if (new RegExp(`\\b(?:int64_t|uint64|uint64_t)\\s*\\)\\s*${vn}\\b`).test(ti)) { ok = false; break; }
           if (new RegExp(`0x[0-9A-Fa-f]{9,}|\\d+ULL\\b`).test(ti) && !new RegExp(`^\\s*${vn}\\s*=\\s*0ULL\\s*;`).test(ti)) { ok = false; break; }
+          if (!fnRetIs32 && new RegExp(`\\breturn\\s+${vn}\\s*;`).test(ti)) { ok = false; break; }
 
           const am = lhsAssignRe.exec(ti);
           if (am) {
@@ -6839,7 +6934,7 @@ function cleanupReexecutableCasts(lines) {
           if (hasI32Cast && !hasU32Cast && !hasWrapArith && !hasUnsignedCmp) {
             promotedI32.add(vn);
             fnVarsI32.add(vn);
-          } else {
+          } else if (fnRetIs32 || !hasI32Cast) {
             promotedU32.add(vn);
             fnVarsU32.add(vn);
           }
@@ -6902,7 +6997,7 @@ function cleanupReexecutableCasts(lines) {
           if (am32) {
             const lhsName = am32[2];
             const isArrElem = am32[1].includes('[');
-            const okLhs = isArrElem ? (typedArrWidth.get(lhsName)?.width === 4) : (fnVarsU32.has(lhsName) || fnVarsI32.has(lhsName));
+            const okLhs = isArrElem ? (fnTypedArrWidth.get(lhsName)?.width === 4) : (fnVarsU32.has(lhsName) || fnVarsI32.has(lhsName));
             if (okLhs) {
               const rhs = am32[3].trim();
               const hasSignedOp = /\(int(?:32_t)?\)/.test(rhs) ||

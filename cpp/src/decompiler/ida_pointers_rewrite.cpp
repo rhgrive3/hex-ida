@@ -612,7 +612,9 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
         cast_base = cty.slice(p, cty.n).trim();
         if (!cast_base.eq_c("void") && !cast_base.eq_c("char")) continue;
       }
-      Str raw_inner = strip_outer_parens(at.slice(static_cast<uint32_t>(cl) + 1, at.n).trim_start());
+      Str after_cast = at.slice(static_cast<uint32_t>(cl) + 1, at.n).trim_start();
+      if (!is_unary_expr(after_cast)) continue;
+      Str raw_inner = strip_outer_parens(after_cast);
       Str inner = unwrap_intptr_cast_rw(raw_inner);
 
       bool has_ptr = false;
@@ -620,9 +622,21 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
       bool ptr_is_const = false;
       if (is_addr_of_object_expr(inner)) {
         Str target = inner.slice(1, inner.n).trim_start();
+        uint32_t bp = 0;
+        while (bp < target.n && is_ident_char(target.p[bp])) ++bp;
+        Str base_id = target.slice(0, bp);
+        bool has_deref_chain = (bp < target.n && (target.p[bp] == '[' || (target.p[bp] == '-' && bp + 1 < target.n && target.p[bp + 1] == '>')));
         has_ptr = true;
         ptr_elem = str_c("unknown");
         ptr_is_const = target.starts_with_c("global_") || target.starts_with_c("__hex_global_");
+        if (!ptr_is_const) {
+          int32_t ei = find_existing_ptr(all_ptrs, base_id);
+          if (ei >= 0) {
+            if (all_ptrs[ei].is_const) ptr_is_const = true;
+          } else if (has_deref_chain) {
+            ptr_is_const = true;
+          }
+        }
       } else if (is_string_lit_or_masked(inner)) {
         has_ptr = true;
         ptr_elem = str_c("char");

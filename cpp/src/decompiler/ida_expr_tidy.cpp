@@ -78,6 +78,7 @@ static bool same_value_cast(TidyCtx& c, uint32_t nid, uint8_t outer_w) {
   if (c.reexecutable && is_uintptr_or_size(n.text)) return false;
   if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CAST &&
       is_uintptr_type(c.pool.nodes[n.a].text) && !is_uintptr_type(n.text)) return false;
+  if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CALL && is_int(t) && t.w <= 32u && t.s) return false;
   if (same_type(c.arena, t, et)) return true;
   if (t.k == TK_PTR && et.k == TK_PTR && et.str.eq(t.str)) return true;
   if (is_int(t) && t.w == 32u && t.s && is_int(et) && et.w < 32u) return true;
@@ -150,6 +151,7 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
   if (!is_int(target_type) || is_float_wrap(c, e.a)) return eid;
   if (c.reexecutable && (is_uintptr_or_size(e.text) ||
       (c.pool.nodes[e.a].kind == NK_CAST && is_uintptr_type(c.pool.nodes[e.a].text)))) return eid;
+  if (c.reexecutable && c.pool.nodes[e.a].kind == NK_CALL && target_type.w <= 32u && target_type.s) return eid;
   if (is_int(t) && t.w == 32u && t.s && c.pool.nodes[e.a].kind == NK_NUM) {
     NumVal nv = parse_num_val(c.pool.nodes[e.a].text);
     if (nv.valid && !nv.overflow_u64 && nv.val > (1ULL << 31) && nv.val < (1ULL << 32)) return eid;

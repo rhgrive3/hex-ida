@@ -1553,6 +1553,7 @@ bool pass_move_single_ref_return_block(StructCtx& ctx, const AVec<WorkRec>& rs, 
       if (is_return_stmt(cur.code) || is_noreturn_stmt(cur.code)) break;
     }
     if (!valid || block_len == 0u ||
+        block[block_len - 1u]->indent != block_ind ||
         !(is_return_stmt(block[block_len - 1u]->code) || is_noreturn_stmt(block[block_len - 1u]->code))) {
       continue;
     }
@@ -1783,14 +1784,16 @@ bool pass_simplify_switch_gotos(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
       int64_t val = 0LL;
       if (parse_one_line_case(cur.code, &lbl_code, &num_str, &val, &body_code)) {
         Str gl;
-        bool term = match_goto_stmt(body_code, &gl) || is_break_stmt(body_code) || is_return_stmt(body_code);
+        bool term = match_goto_stmt(body_code, &gl) || is_break_stmt(body_code) ||
+                    is_return_stmt(body_code) || is_noreturn_stmt(body_code);
         arms.push(ctx.arena, {false, true, term, true, val, lbl_code, body_code, k, k + 1u});
         ++k;
         continue;
       }
       if (parse_one_line_default(cur.code, &lbl_code, &body_code)) {
         Str gl;
-        bool term = match_goto_stmt(body_code, &gl) || is_break_stmt(body_code) || is_return_stmt(body_code);
+        bool term = match_goto_stmt(body_code, &gl) || is_break_stmt(body_code) ||
+                    is_return_stmt(body_code) || is_noreturn_stmt(body_code);
         arms.push(ctx.arena, {true, true, term, false, 0LL, lbl_code, body_code, k, k + 1u});
         ++k;
         continue;
@@ -1803,7 +1806,8 @@ bool pass_simplify_switch_gotos(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
         while (last_nb > start && rs[last_nb].blank) --last_nb;
         Str gl;
         bool term = (last_nb > start) &&
-                    (match_goto_stmt(rs[last_nb].code, &gl) || is_break_stmt(rs[last_nb].code) || is_return_stmt(rs[last_nb].code));
+                    (match_goto_stmt(rs[last_nb].code, &gl) || is_break_stmt(rs[last_nb].code) ||
+                     is_return_stmt(rs[last_nb].code) || is_noreturn_stmt(rs[last_nb].code));
         arms.push(ctx.arena, {starts_with_kw(cur.code, "default"), false, term, false, 0LL, cur.code, {nullptr, 0u}, start, k});
         continue;
       }
@@ -2064,7 +2068,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
       valid_sw = false;
       break;
     }
-    if (!valid_sw || goto_cases.len < 2u) continue;
+    if (!valid_sw || goto_cases.len < 2u || default_arms.len == 0u) continue;
 
     // Immediately after sw_end must be `do {` (or Allman `do` + `{`) at same indent
     uint32_t do_start = usw_end + 1u;
@@ -2312,27 +2316,43 @@ bool pass_remove_unused_labels(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wor
       has_any_label = true;
       continue;
     }
-    if (c.find_c("goto") < 0) continue;
-    uint32_t p = 0u;
-    while (p + 4u <= c.n) {
-      int32_t at = c.find_c("goto", p);
-      if (at < 0) break;
-      uint32_t uat = static_cast<uint32_t>(at);
-      bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
-      uint32_t q = uat + 4u;
-      if (lb_ok && q < c.n && is_ws(c.p[q])) {
+    if (c.find_c("goto") >= 0) {
+      uint32_t p = 0u;
+      while (p + 4u <= c.n) {
+        int32_t at = c.find_c("goto", p);
+        if (at < 0) break;
+        uint32_t uat = static_cast<uint32_t>(at);
+        bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
+        uint32_t q = uat + 4u;
+        if (lb_ok && q < c.n && is_ws(c.p[q])) {
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          if (q < c.n && is_ident_start(c.p[q])) {
+            uint32_t ls = q;
+            while (q < c.n && is_word(c.p[q])) ++q;
+            uint32_t le = q;
+            while (q < c.n && is_ws(c.p[q])) ++q;
+            if (q < c.n && c.p[q] == ';') {
+              str_set_add(ctx.arena, used, c.slice(ls, le));
+            }
+          }
+        }
+        p = uat + 4u;
+      }
+    }
+    if (c.find_c("&&") >= 0) {
+      uint32_t p = 0u;
+      while (p + 2u <= c.n) {
+        int32_t at = c.find_c("&&", p);
+        if (at < 0) break;
+        uint32_t q = static_cast<uint32_t>(at) + 2u;
         while (q < c.n && is_ws(c.p[q])) ++q;
         if (q < c.n && is_ident_start(c.p[q])) {
           uint32_t ls = q;
           while (q < c.n && is_word(c.p[q])) ++q;
-          uint32_t le = q;
-          while (q < c.n && is_ws(c.p[q])) ++q;
-          if (q < c.n && c.p[q] == ';') {
-            str_set_add(ctx.arena, used, c.slice(ls, le));
-          }
+          str_set_add(ctx.arena, used, c.slice(ls, q));
         }
+        p = static_cast<uint32_t>(at) + 2u;
       }
-      p = uat + 4u;
     }
   }
   if (!has_any_label) return false;

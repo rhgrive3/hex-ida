@@ -1675,6 +1675,7 @@ bool divide_term_by_size(VolatileArena& a, Str raw_term, uint64_t D,
         }
         sb.push_c(a, " * ");
         sb.push_u64(a, q);
+        if (rhs_is64) sb.push_c(a, "ULL");
         out_expr = sb.view();
         out_is_zero = false;
         return true;
@@ -1694,6 +1695,7 @@ bool divide_term_by_size(VolatileArena& a, Str raw_term, uint64_t D,
         }
         sb.push_c(a, " * ");
         sb.push_u64(a, q);
+        if (lhs_is64) sb.push_c(a, "ULL");
         out_expr = sb.view();
         out_is_zero = false;
         return true;

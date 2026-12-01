@@ -2767,7 +2767,7 @@ export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
     for (const rawLine of body.split(';')) {
       const s = rawLine.trim();
       if (!s) continue;
-      const padM = /^(?:uint8_t|unsigned char)\s+__pad_[0-9A-Fa-f]+\s*\[\s*(\d+)\s*\]$/.exec(s);
+      const padM = /^(?:uint8_t|unsigned char)\s+_{1,2}pad_?[0-9A-Fa-f]+\s*\[\s*(\d+)\s*\]$/.exec(s);
       if (padM) { curOff += Number(padM[1]); continue; }
       const fm = /^(.+?[\s*]+)([A-Za-z_][A-Za-z0-9_]*)$/.exec(s);
       if (!fm) continue;
@@ -2776,7 +2776,7 @@ export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
       const isPtr = cType.endsWith('*');
       const sz = isPtr ? 8 : (ELEM_SIZE.get(elemType(cType)) ?? 0);
       if (sz <= 0) continue;
-      const align = Math.min(sz, 8);
+      const align = sz;
       if (!tm[0].includes('packed') && align > 1 && curOff % align !== 0) {
         curOff = (curOff + align - 1) & ~(align - 1);
       }
@@ -4039,7 +4039,7 @@ export function rewritePointers(recs, options = {}) {
     if (existingPtrs.size > 0 && curCode.includes('*')) {
       curCode = rewriteExistingPtrDerefsInLine(curCode, existingPtrs, varTypes);
     }
-    curCode = dropRedundantLibcCasts(curCode, allPtrs);
+    curCode = dropRedundantLibcCasts(curCode, allPtrs, varTypes);
     if (curCode !== outRecs[idx].code) {
       setRecCode(idx, curCode);
     }
@@ -5181,7 +5181,7 @@ function addrTakenSetCheck(recs, bodyIndices, name) {
   return false;
 }
 
-function dropRedundantLibcCasts(code, allPtrs) {
+function dropRedundantLibcCasts(code, allPtrs, varTypes = null) {
   const calls = findLibcCalls(code);
   if (calls.length === 0) return code;
   const edits = [];
@@ -5193,15 +5193,28 @@ function dropRedundantLibcCasts(code, allPtrs) {
       if (!m) continue;
       const castIsConst = Boolean(m[1]);
       const castBase = m[2];
-      // Unwrap optional `(uintptr_t)` wrapper ONLY when the underlying operand is statically proven to be a C11 object pointer
+      // Require unary operand after the outer cast (never rewrite `(char *)p + 4` -> `p + 4`)
+      if (!isUnaryExpr(m[3])) continue;
+      // Unwrap optional `(uintptr_t)` wrapper ONLY when its operand is unary (never `(uintptr_t)p + 4` -> `p + 4`)
+      // and statically proven to be a C11 object pointer
       let rawInner = stripOuterParens(m[3]);
       const uptrM = /^\(\s*uintptr_t\s*\)\s*(.+)$/.exec(rawInner);
+      if (uptrM && !isUnaryExpr(uptrM[1])) continue;
       const inner = uptrM ? stripOuterParens(uptrM[1]) : rawInner;
 
       // Check if `inner` is a known pointer, pointer + offset, `&lvalue`, or string literal
       let ptrInfo = null;
-      if (/^&[A-Za-z_][A-Za-z0-9_]*(?:(?:\.[A-Za-z_][A-Za-z0-9_]*|->[A-Za-z_][A-Za-z0-9_]*|\[[^\]]+\]))*$/.test(inner)) {
-        ptrInfo = { elem: 'unknown', isConst: inner.startsWith('&global_') };
+      const addrM = /^&([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*|->[A-Za-z_][A-Za-z0-9_]*|\[[^\]]+\])*)$/.exec(inner);
+      if (addrM) {
+        const baseName = addrM[1];
+        const hasSuffix = addrM[2].length > 0;
+        const basePtr = allPtrs.get(baseName);
+        const baseVarTy = varTypes?.get(baseName) || '';
+        const isConst = baseName.startsWith('global_')
+          || Boolean(basePtr?.isConst)
+          || /\bconst\b/.test(baseVarTy)
+          || (hasSuffix && !basePtr && !baseVarTy);
+        ptrInfo = { elem: 'unknown', isConst };
       } else if (/^"(?:[^"\\]|\\.)*"$/.test(inner) || /^__hexlit\d+__$/.test(inner)) {
         ptrInfo = { elem: 'char', isConst: true };
       } else {
@@ -5293,10 +5306,7 @@ function rewriteRecursiveCalls(code, sig, promoted, varTypes = new Map()) {
  */
 function classifyInferredFieldKind(rawTy) {
   const t = String(rawTy || '').trim().replace(/\s+/g, ' ');
-  if (t === 'float' || t === 'double') return 'flt';
-  if (/\*$/.test(t)) return 'ptr';
-  if (/^(?:int8_t|int16_t|int32_t|int64_t|int|short|long|signed\b)/.test(t)) return 'sint';
-  return 'uint';
+  return canonicalFieldKind(t);
 }
 
 export function inferParamStructsOnLines(lines, options = {}) {

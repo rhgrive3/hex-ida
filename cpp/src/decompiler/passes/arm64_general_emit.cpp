@@ -560,6 +560,7 @@ struct AnalysisCtx {
   const SpPromoState* sp_promo;
   uint32_t cur_insn_idx;
   const uint32_t* words;
+  const uint8_t* is_label;
   uint64_t adrp_page[31];
   bool adrp_valid[31];
   uint64_t saved_adrp_page[31];
@@ -1793,13 +1794,15 @@ static void emit_cond_expr(TextBuf& tb, uint32_t cond, const CmpState& cmp, cons
   tb.put_char(')');
 }
 
-static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32_t reg, uint64_t* out_val) {
+static bool resolve_const_reg_before(const uint32_t* words, uint32_t idx, uint32_t reg, uint64_t* out_val, const uint8_t* is_label = nullptr) {
   if (!words || idx == 0u || reg >= 31u) return false;
   uint64_t val = 0ULL;
   uint32_t movk_mask = 0u;
   uint64_t movk_bits = 0ULL;
   const uint32_t lo = (idx > 16u) ? (idx - 16u) : 0u;
   for (uint32_t k = idx; k > lo; --k) {
+    // Stop at CFG merge label boundary so we never fold a constant from a single predecessor.
+    if (is_label && is_label[k] != 0u) return false;
     const uint32_t pw = words[k - 1u];
     // Stop on any branch/call/ret
     if ((pw & 0x7C000000u) == 0x14000000u || (pw & 0xFE000000u) == 0xD6000000u ||
@@ -2922,7 +2925,7 @@ static void process_insn(
       if (is64 && rn == 31u && rd == 31u && (option == 2u || option == 3u) && imm3 == 0u) {
         if (ctx.sp_promo && ctx.sp_promo->all_sp_promoted) return;
         uint64_t cval = 0ULL;
-        if (resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &cval) && cval <= 0x100000ULL) {
+        if (resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &cval, ctx.is_label) && cval <= 0x100000ULL) {
           rec();
           tb->put_str("    sp = sp");
           tb->put_str(is_sub ? " - " : " + ");
@@ -3373,7 +3376,7 @@ static void process_insn(
         if (op2 == 2u) {
           // UDIV (guard division by zero at exact operand width; direct when divisor is non-zero const)
           uint64_t div_c = 0ULL;
-          const bool has_const_div = resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &div_c);
+          const bool has_const_div = resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &div_c, ctx.is_label);
           if (!is64 && has_const_div && static_cast<uint32_t>(div_c) != 0u) {
             const uint32_t d32 = static_cast<uint32_t>(div_c);
             const bool elide_outer = ctx.is_gpr_u32(rd) || ctx.is_gpr_u32(rn);
@@ -3410,7 +3413,7 @@ static void process_insn(
         } else if (op2 == 3u) {
           // SDIV (direct when divisor is const != 0 and != -1; otherwise guard /0 and INT_MIN/-1 UB)
           uint64_t div_c = 0ULL;
-          const bool has_const_div = resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &div_c);
+          const bool has_const_div = resolve_const_reg_before(ctx.words, ctx.cur_insn_idx, rm, &div_c, ctx.is_label);
           if (!is64) {
             const int32_t d32 = static_cast<int32_t>(static_cast<uint32_t>(div_c));
             if (has_const_div && d32 != 0 && d32 != -1) {
@@ -11604,7 +11607,7 @@ static void analyze_sp_promotion(
         const uint32_t rd = w & 31u;
         uint64_t cval = 0ULL;
         if (!sets_flags && rn == 31u && rd == 31u && (option == 2u || option == 3u) && imm3 == 0u &&
-            resolve_const_reg_before(words, i, rm, &cval) && cval <= 0x100000ULL) {
+            resolve_const_reg_before(words, i, rm, &cval, ctx.is_label) && cval <= 0x100000ULL) {
           next_off += is_sub ? -static_cast<int64_t>(cval) : static_cast<int64_t>(cval);
         } else {
           return;  // extended reg add/sub touching sp
@@ -14179,6 +14182,7 @@ HexStatus try_emit_arm64_general(
   }
 
   // Analyze non-escaping [sp, #const] stack slots for local variable promotion.
+  ctx.is_label = is_label;
   SpPromoState sp_promo{};
   analyze_sp_promotion(words, word_count, base_addr, jts, jt_count, ctx, work_arena, &sp_promo);
 
@@ -14215,15 +14219,18 @@ HexStatus try_emit_arm64_general(
     // Keep x0 as 64-bit when function makes calls (x0 receives call return values).
     // Only forbid all x0..x7 for unknown/external tail calls; for normal calls, registers in x1..x7
     // that are strictly 32-bit can safely narrow to uint32_t (zero-extending to uint64 at call sites
-    // identically to ARM64 W-reg writes), and x1..x7 not passed to any call can even narrow to int32_t.
+    // identically to ARM64 W-reg writes), while excluding x1..x7 from signed int32_t so CFG-crossing
+    // call arguments can never be sign-extended to uint64.
     if (ctx.has_ext_tail_call || ctx.has_unknown_call) {
       forbid_mask |= 0xFFu;
     } else if (seen_any_call || ctx.callee_count > 0u) {
       forbid_mask |= 1u;
     }
     const uint32_t pure32 = ctx.gpr_written_32 & ~forbid_mask;
+    const uint32_t i32_call_exclude =
+        call_arg_used_mask | ((seen_any_call || ctx.callee_count > 0u || ctx.has_unknown_call) ? 0xFEu : 0u);
     ctx.gpr_narrow_i32 =
-        pure32 & ctx.gpr_signed_ev & ~ctx.gpr_unsigned_ev & ~ctx.gpr_wrap_arith_32 & ~call_arg_used_mask;
+        pure32 & ctx.gpr_signed_ev & ~ctx.gpr_unsigned_ev & ~ctx.gpr_wrap_arith_32 & ~i32_call_exclude;
     ctx.gpr_narrow_u32 = pure32 & ~ctx.gpr_narrow_i32;
     if (ctx.gpr_narrow_i32 != 0u) ctx.uses_int32 = true;
     if (ctx.gpr_narrow_u32 != 0u) ctx.uses_uint32 = true;
