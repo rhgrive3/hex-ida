@@ -1,4 +1,5 @@
 #include "hex_region_decomp.hpp"
+#include "decompiler/passes/arm64_frame_helpers.hpp"
 
 namespace {
 
@@ -382,6 +383,173 @@ int32_t hex_region_extract(
   }
 
   return HEX_OK;
+}
+
+
+HEX_WASM_EXPORT("hex_region_promote_stack_webs")
+int32_t hex_region_promote_stack_webs(
+    const uint32_t* region_block_ids,
+    uint32_t region_block_count,
+    const HexStackAccessIn* accesses,
+    uint32_t access_count,
+    HexStackWebEntry* out_webs,
+    uint32_t out_webs_cap,
+    uint32_t* out_web_count,
+    uint32_t* out_access_web_map,
+    char* out_decls_buf,
+    uint32_t out_decls_cap,
+    uint32_t* out_decls_len,
+    uint32_t* out_byref_scalar_count,
+    uint32_t* out_array_buffer_count) {
+  if (out_web_count == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  *out_web_count = 0u;
+  if (out_decls_len != nullptr) *out_decls_len = 0u;
+  if (out_decls_buf != nullptr && out_decls_cap > 0u) out_decls_buf[0] = '\0';
+  if (out_byref_scalar_count != nullptr) *out_byref_scalar_count = 0u;
+  if (out_array_buffer_count != nullptr) *out_array_buffer_count = 0u;
+
+  if (access_count == 0u) {
+    return HEX_OK;
+  }
+  if (accesses == nullptr || out_webs == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  if (region_block_count > 0u && region_block_ids == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  constexpr uint32_t kMaxRegionAccesses = 2048u;
+  constexpr uint32_t kMaxRegionWebs = 2048u;
+  if (access_count > kMaxRegionAccesses) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+
+  // Run stack-web splitting over ALL function accesses FIRST so that out-of-region
+  // overlaps, dynamic indexing, range-buffer escapes, and cross-block uses are never
+  // dropped before alias/overlap classification.
+  static HexStackWebEntry s_all_webs[kMaxRegionWebs];
+  static uint32_t s_all_access_map[kMaxRegionAccesses];
+  static uint32_t s_web_remap[kMaxRegionWebs];
+
+  uint32_t all_web_count = 0u;
+  const int32_t rc = hex_stack_web_split(
+      accesses,
+      access_count,
+      s_all_webs,
+      kMaxRegionWebs,
+      &all_web_count,
+      s_all_access_map);
+  if (rc != HEX_OK) {
+    return rc;
+  }
+
+  for (uint32_t w = 0u; w < all_web_count; ++w) {
+    s_web_remap[w] = HEX_REGION_NO_NODE;
+  }
+
+  uint32_t emitted_webs = 0u;
+  for (uint32_t i = 0u; i < access_count; ++i) {
+    if (out_access_web_map != nullptr) {
+      out_access_web_map[i] = HEX_REGION_NO_NODE;
+    }
+    bool in_region = (region_block_count == 0u);
+    if (!in_region) {
+      const uint32_t blk = accesses[i].block_id;
+      for (uint32_t b = 0u; b < region_block_count; ++b) {
+        if (region_block_ids[b] == blk) {
+          in_region = true;
+          break;
+        }
+      }
+    }
+    if (!in_region) continue;
+
+    const uint32_t orig_w = s_all_access_map[i];
+    if (orig_w >= all_web_count) {
+      return HEX_ERR_INTERNAL;
+    }
+    if (s_web_remap[orig_w] == HEX_REGION_NO_NODE) {
+      if (emitted_webs >= out_webs_cap) {
+        return HEX_ERR_RESOURCE_LIMIT;
+      }
+      s_web_remap[orig_w] = emitted_webs;
+      out_webs[emitted_webs++] = s_all_webs[orig_w];
+    }
+    if (out_access_web_map != nullptr) {
+      out_access_web_map[i] = s_web_remap[orig_w];
+    }
+  }
+
+  using hex::decompiler::passes::frame_util::StackSlotEmitKind;
+  using hex::decompiler::passes::frame_util::classify_stack_web_emit_kind;
+  using hex::decompiler::passes::frame_util::format_byref_scalar_decl;
+
+  uint32_t byref_count = 0u;
+  uint32_t array_count = 0u;
+  uint32_t decl_pos = 0u;
+  for (uint32_t w = 0u; w < emitted_webs; ++w) {
+    const HexStackWebEntry& entry = out_webs[w];
+    const StackSlotEmitKind kind =
+        classify_stack_web_emit_kind(entry.flags, entry.width_bytes);
+    if (kind == StackSlotEmitKind::ByrefScalar) {
+      byref_count++;
+    } else if (kind == StackSlotEmitKind::ArrayBuffer) {
+      array_count++;
+      continue;
+    }
+
+    // Emit individual scalar local declaration for Scalar and ByrefScalar webs
+    // (avoiding `stack_buf[]` array emission for non-overlapping BYREF scalars).
+    if (out_decls_buf != nullptr && out_decls_cap > 0u) {
+      char line[64];
+      const uint32_t line_len = format_byref_scalar_decl(
+          static_cast<int64_t>(entry.stack_offset),
+          entry.width_bytes,
+          false,
+          line,
+          sizeof(line),
+          entry.web_id);
+      if (line_len > 0u) {
+        if (line_len + 2u > out_decls_cap || decl_pos > out_decls_cap - line_len - 2u) {
+          out_decls_buf[decl_pos] = '\0';
+          if (out_decls_len != nullptr) *out_decls_len = decl_pos;
+          return HEX_ERR_RESOURCE_LIMIT;
+        }
+        for (uint32_t c = 0u; c < line_len; ++c) {
+          out_decls_buf[decl_pos++] = line[c];
+        }
+        out_decls_buf[decl_pos++] = '\n';
+        out_decls_buf[decl_pos] = '\0';
+      }
+    }
+  }
+
+  *out_web_count = emitted_webs;
+  if (out_decls_len != nullptr) *out_decls_len = decl_pos;
+  if (out_byref_scalar_count != nullptr) *out_byref_scalar_count = byref_count;
+  if (out_array_buffer_count != nullptr) *out_array_buffer_count = array_count;
+  return HEX_OK;
+}
+
+HEX_WASM_EXPORT("hex_region_format_stack_access")
+uint32_t hex_region_format_stack_access(
+    const HexStackWebEntry* web,
+    uint16_t access_kind,
+    char* out_buf,
+    uint32_t out_buf_cap) {
+  if (web == nullptr || out_buf == nullptr || out_buf_cap == 0u) {
+    return 0u;
+  }
+  return hex::decompiler::passes::frame_util::format_stack_slot_access(
+      static_cast<int64_t>(web->stack_offset),
+      web->flags,
+      access_kind,
+      web->width_bytes,
+      out_buf,
+      out_buf_cap,
+      web->web_id);
 }
 
 }  // extern "C"
