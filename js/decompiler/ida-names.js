@@ -113,14 +113,14 @@ const HELPER_PAGE_CMT_RE = /^\/\/\s*helper functions shown on their own pages:\s
 
 const CALL_HEAD_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
 const HEX_TOKEN_RE = /\b0[xX][0-9A-Fa-f]+[uUlL]*\b/g;
-const CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}(?:(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)|\(\s*(&\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*\))\s*$/;
+const CALL_ARG_ADDR_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}(?:(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)|\(\s*(&?\s*global_[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]{3,}[uUlL]*)\s*\))\s*$/;
 const CALL_ARG_IDENT_RE = /^\s*(?:\((?:(?:const\s+)?(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*|unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\)\s*){0,2}([A-Za-z_][A-Za-z0-9_]*)\s*$/;
 const STR_VAR_ASSIGN_RE = /^(?:(?:const\s+)?(?:(?:char|void|unsigned\s+__int8|uint8_t|_BYTE)\s*\*\s*|(?:unsigned\s+__int64|__int64|uintptr_t|intptr_t|uint64_t|uint64)\s+))?([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+?)\s*;$/;
 const SIMPLE_ASSIGN_LHS_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/;
 const CTRL_HEAD_RE = /^(?:else|while|for|do|switch|case|default|goto)\b/;
 const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*\s*:$/;
 const HEUR_LIT_ONLY_RE = /^__hexlit(\d+)__$/;
-const CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|intptr_t|unsigned\s+__int64|__int64|uint64_t|uint64)\)\s*)?(0[xX][0-9A-Fa-f]+[uUlL]*|&\s*global_[0-9A-Fa-f]+)\b/g;
+const CHAR_CAST_RE = /\((?:const\s+)?char\s*\*\)\s*(?:\((?:uintptr_t|intptr_t|unsigned\s+__int64|__int64|uint64_t|uint64)\)\s*)?(?:(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\b|\(\s*(0[xX][0-9A-Fa-f]+[uUlL]*|&?\s*global_[0-9A-Fa-f]+)\s*\))/g;
 const REMAINING_ADDR_RE = /&\s*(global_[0-9A-Fa-f]+)\b|\b(0[xX][0-9A-Fa-f]{3,}[uUlL]*)\b/g;
 const SUB_REF_RE = /\b(sub_([0-9A-Fa-f]+))\b/g;
 const FN_PTR_CALL_RE = /\(\s*\*?\s*\([^()]*\(\s*\*[^()]*\)\s*\([^()]*\)\s*\)\s*(0[xX][0-9A-Fa-f]{3,16}[uUlL]*)\s*\)\s*\(/g;
@@ -1332,7 +1332,8 @@ function run(recs, options) {
 
       if (code.indexOf('char') !== -1) {
         CHAR_CAST_RE.lastIndex = 0;
-        code = code.replace(CHAR_CAST_RE, (all, lit) => {
+        code = code.replace(CHAR_CAST_RE, (all, lit1, lit2) => {
+          const lit = lit1 ?? lit2;
           const text = lookupStr(lit);
           if (text == null) return all;
           const quoted = cStringLiteral(text);

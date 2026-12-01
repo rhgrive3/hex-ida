@@ -1687,7 +1687,7 @@ static void emit_abi_call_args(GenTextBuf& tb, uint32_t abi_id, bool use_six_if_
   if (abi_id == HEX_X86_ABI_MICROSOFT_X64) {
     tb.put_str("rcx, rdx, r8, r9");
   } else {
-    if (use_six_if_sysv && ((gpr_used_mask & ((1u << 8u) | (1u << 9u))) == ((1u << 8u) | (1u << 9u)))) {
+    if (use_six_if_sysv && ((gpr_used_mask & (1u << 9u)) != 0u)) {
       tb.put_str("rdi, rsi, rdx, rcx, r8, r9");
     } else if (use_six_if_sysv && ((gpr_used_mask & (1u << 8u)) != 0u)) {
       tb.put_str("rdi, rsi, rdx, rcx, r8");
@@ -3046,6 +3046,9 @@ HexStatus try_emit_x86_64_general(
       const uint8_t preg = (abi_id == HEX_X86_ABI_MICROSOFT_X64) ? kWin64Params[p_i] : kSysVParams[p_i];
       gpr_used |= (1u << preg);
     }
+  }
+  if (abi_id != HEX_X86_ABI_MICROSOFT_X64 && callee_count > 0u && ((gpr_used & (1u << 9u)) != 0u)) {
+    gpr_used |= (1u << 8u);
   }
   auto emit_local_decls = [&](GenTextBuf& dst, bool keep_stack, bool keep_cmp,
                               uint32_t keep_gpr_mask, uint32_t keep_xmm_mask) {

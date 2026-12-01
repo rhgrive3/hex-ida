@@ -87,7 +87,7 @@ static void test_main_0diff_oracle() {
       "\xEF\xBC\x89\xE3\x81\x8C\xE3\x81\x82\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x99\n"
       "\n"
       "    x0_1 = sub_100000440(3, 4);\n"
-      "    var_8 = x1_1;\n"
+      "    var_8 = x0_1;\n"
       "    x1_1 = var_8;\n"
       "    x0_3 = (uint32)((uint32)sub_100000450(10) + x1_1);\n"
       "    var_C = x0_3;\n"

@@ -254,6 +254,7 @@ struct StyleCtx {
   }
 
   uint32_t append_lit_to_rec(StyleRec& r, Str lit) {
+    if (r.lit_count == 0xFFFFu) { oom = true; return 0u; }
     uint32_t new_start = lits_pool.len;
     for (uint16_t i = 0u; i < r.lit_count; ++i) {
       if (!lits_pool.push(a, lits_pool[r.lit_start + i])) { oom = true; return 0u; }
@@ -263,6 +264,26 @@ struct StyleCtx {
     uint32_t idx = r.lit_count;
     r.lit_count = static_cast<uint16_t>(r.lit_count + 1u);
     return idx;
+  }
+
+  bool append_rec_lits_from(StyleRec& dst, const StyleRec& src, bool strip_comments) {
+    if (src.lit_count == 0u) return true;
+    const uint32_t total = static_cast<uint32_t>(dst.lit_count) + static_cast<uint32_t>(src.lit_count);
+    if (total > 0xFFFFu) { oom = true; return false; }
+    const uint32_t new_start = lits_pool.len;
+    for (uint16_t i = 0u; i < dst.lit_count; ++i) {
+      if (!lits_pool.push(a, lits_pool[dst.lit_start + i])) { oom = true; return false; }
+    }
+    for (uint16_t k = 0u; k < src.lit_count; ++k) {
+      Str lit = lits_pool[src.lit_start + k];
+      if (strip_comments && (lit.starts_with_c("/*") || lit.starts_with_c("//"))) {
+        lit = Str{"", 0u};
+      }
+      if (!lits_pool.push(a, lit)) { oom = true; return false; }
+    }
+    dst.lit_start = new_start;
+    dst.lit_count = static_cast<uint16_t>(total);
+    return true;
   }
 };
 
@@ -1149,6 +1170,52 @@ bool run_pre_tidy_optimization(
     SigInfo& sig,
     AVec<StyleRec>& body,
     StrSet& renamed_float_names);
+
+
+// Offset every __hexlit<k>__ placeholder in `expr` by `offset` so literals spliced
+// from `src` into `dst` (which already holds `offset` literals) never collide.
+inline Str shift_hexlit_indices(VolatileArena& a, Str expr, uint16_t offset) {
+  if (offset == 0u || expr.n < 11u) return expr;
+  bool found = false;
+  for (uint32_t i = 0u; i + 10u < expr.n; ++i) {
+    if (expr.p[i] == '_' && expr.p[i + 1u] == '_' &&
+        expr.slice(i, i + 8u).eq_c("__hexlit")) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return expr;
+  StrBuf sb{};
+  uint32_t i = 0u;
+  while (i < expr.n) {
+    if (i + 10u < expr.n && expr.p[i] == '_' && expr.p[i + 1u] == '_' &&
+        expr.slice(i, i + 8u).eq_c("__hexlit")) {
+      uint32_t j = i + 8u;
+      uint32_t val = 0u;
+      uint32_t digits = 0u;
+      bool ovf = false;
+      while (j < expr.n && expr.p[j] >= '0' && expr.p[j] <= '9') {
+        uint32_t d = static_cast<uint32_t>(expr.p[j] - '0');
+        if (val > (0xFFFFu - d) / 10u) { ovf = true; }
+        else { val = val * 10u + d; }
+        ++j;
+        ++digits;
+      }
+      if (!ovf && digits > 0u && j + 1u < expr.n && expr.p[j] == '_' && expr.p[j + 1u] == '_' &&
+          val <= 0xFFFFu - static_cast<uint32_t>(offset)) {
+        uint32_t shifted = val + static_cast<uint32_t>(offset);
+        if (!sb.push_c(a, "__hexlit") || !sb.push_u64(a, shifted) || !sb.push_c(a, "__")) {
+          return expr;
+        }
+        i = j + 2u;
+        continue;
+      }
+    }
+    if (!sb.push_ch(a, expr.p[i])) return expr;
+    ++i;
+  }
+  return sb.view();
+}
 
 // --- ida_style_post.cpp ---
 void run_post_tidy_polish(

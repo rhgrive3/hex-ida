@@ -47,7 +47,7 @@ export function regionsForImage(image, prefix = 'p0_') {
   }
 
   const regions = usefulSections.map((item, index) => regionFrom(item, `${prefix}s${index}`, 'section'));
-  const mappedExecSections = usefulSections.filter((s) => sectionHasMappedAddress(s) && !!s.perms?.execute);
+  const mappedExecSections = usefulSections.filter((s) => sectionHasMappedAddress(s));
 
   let extraIndex = usefulSections.length;
   for (const seg of segments) {

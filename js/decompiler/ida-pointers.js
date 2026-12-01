@@ -1364,24 +1364,24 @@ export function buildCanonicalInferredStruct(rawFields) {
     const align = f.size;
     if (align > 1 && f.offset % align !== 0) { needsPacked = true; break; }
   }
-  const lines = [
-    `#ifndef ${guard}`,
-    `#define ${guard}`,
-    needsPacked ? `typedef struct __attribute__((packed)) ${structName} {` : `typedef struct ${structName} {`,
-  ];
+  const members = [];
   let cur = 0;
   for (const f of fields) {
     if (f.offset > cur) {
-      lines.push(`    unsigned char __pad_${cur.toString(16)}[${f.offset - cur}];`);
+      members.push(`unsigned char __pad_${cur.toString(16)}[${f.offset - cur}];`);
       cur = f.offset;
     }
     const ct = inferredFieldCType(f.size, f.kind, f.cType);
-    const decl = ct.endsWith('*') ? `${ct}${f.name};` : `${ct} ${f.name};`;
-    lines.push(`    ${decl}`);
+    members.push(ct.endsWith('*') ? `${ct}${f.name};` : `${ct} ${f.name};`);
     cur += f.size;
   }
-  lines.push(`} ${structName};`);
-  lines.push('#endif');
+  const head = needsPacked ? `typedef struct __attribute__((packed)) ${structName}` : `typedef struct ${structName}`;
+  const lines = [
+    `#ifndef ${guard}`,
+    `#define ${guard}`,
+    `${head} { ${members.join(' ')} } ${structName};`,
+    '#endif',
+  ];
   return {
     hash8,
     structName,

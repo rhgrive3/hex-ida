@@ -1213,11 +1213,11 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
               if (c.pool.nodes[ae].kind == NK_NUM && is_zero_lit(c.pool.nodes[ae].text)) {
                 args_v[k] = ae;
               } else if (is_void_ptr_call(fname) && ct.str.eq_c("void") &&
-                         (et.k == TK_PTR || (!c.reexecutable && is_int(et) && et.w == 64u))) {
+                         (et.k == TK_PTR || (!c.reexecutable && is_int(et) && et.w == 64u && c.pool.nodes[ae].kind != NK_NUM))) {
                 args_v[k] = ae;
               } else if (is_char_ptr_call(fname) && ct.str.eq_c("char") &&
                          ((et.k == TK_PTR && (!c.reexecutable || et.str.eq_c("char"))) ||
-                          (!c.reexecutable && is_int(et) && et.w == 64u))) {
+                          (!c.reexecutable && is_int(et) && et.w == 64u && c.pool.nodes[ae].kind != NK_NUM))) {
                 args_v[k] = ae;
               }
             } else if ((pk == hex_known_sigs::PK_INT || pk == hex_known_sigs::PK_SIZE) &&
@@ -1361,7 +1361,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
           Type et = c.type_of(ae, nullptr);
           if (ct.k == TK_PTR && (ct.str.eq_c("void") || ct.str.eq_c("char")) &&
               ((et.k == TK_PTR && (!c.reexecutable || ct.str.eq_c("void") || et.str.eq_c("char"))) ||
-               (!c.reexecutable && is_int(et) && et.w == 64u))) {
+               (!c.reexecutable && is_int(et) && et.w == 64u && c.pool.nodes[ae].kind != NK_NUM))) {
             args_v[k] = ae;
           } else if (is_int(ct) && ct.w == 64u && !is_float_wrap(c, ae) &&
                      ((is_int(et) && et.w == 64u) || (et.k == TK_UNKNOWN && is_sub_call(c, ae)))) {

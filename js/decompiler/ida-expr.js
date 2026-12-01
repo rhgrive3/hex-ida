@@ -2610,8 +2610,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               if (a.e.k === 'num' && /^0[uUlL]*$/.test(a.e.text)) { args[k] = a.e; return; }
               const ct = parseType(a.type);
               const et = typeOf(a.e, env);
-              if (VOID_PTR_CALLS.has(fname) && ct.to === 'void' && (et.k === 'ptr' || (!reexecutable && isInt(et) && et.w === 64))) { args[k] = a.e; return; }
-              if (CHAR_PTR_CALLS.has(fname) && ct.to === 'char' && ((et.k === 'ptr' && (!reexecutable || et.to === 'char')) || (!reexecutable && isInt(et) && et.w === 64))) { args[k] = a.e; return; }
+              if (VOID_PTR_CALLS.has(fname) && ct.to === 'void' && (et.k === 'ptr' || (!reexecutable && isInt(et) && et.w === 64 && a.e.k !== 'num'))) { args[k] = a.e; return; }
+              if (CHAR_PTR_CALLS.has(fname) && ct.to === 'char' && ((et.k === 'ptr' && (!reexecutable || et.to === 'char')) || (!reexecutable && isInt(et) && et.w === 64 && a.e.k !== 'num'))) { args[k] = a.e; return; }
             }
             if (a.k !== 'cast' || !(pt === 'int' || pt === 'size')) return;
             if (reexecutable && a.type.trim() === 'size_t') return;
@@ -2671,7 +2671,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             if (a.k === 'cast') {
               const ct = parseType(a.type);
               const et = typeOf(a.e, env);
-              if (ct.k === 'ptr' && (ct.to === 'void' || ct.to === 'char') && ((et.k === 'ptr' && (!reexecutable || ct.to === 'void' || et.to === 'char')) || (!reexecutable && isInt(et) && et.w === 64))) {
+              if (ct.k === 'ptr' && (ct.to === 'void' || ct.to === 'char') && ((et.k === 'ptr' && (!reexecutable || ct.to === 'void' || et.to === 'char')) || (!reexecutable && isInt(et) && et.w === 64 && a.e.k !== 'num'))) {
                 args[k] = a.e;
               } else if (isInt(ct) && ct.w === 64 && !isFloatWrap(a.e) && ((isInt(et) && et.w === 64) || (et.k === 'unknown' && isSubCall(a.e)))) {
                 args[k] = a.e;
