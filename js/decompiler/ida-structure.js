@@ -5648,13 +5648,21 @@ function passFoldSwitchIntoDoLoop(rs) {
     }
     if (doEnd < 0) continue;
 
-    // Verify EVERY target label in gotoCases appears as a top-level label inside the do body
+    // Verify EVERY target label in gotoCases appears as a top-level label (braceDepth === 0) inside the do body
     const labelPos = new Map();
+    let hasNestedSwitch = false;
+    let bodyDepth = 0;
     for (let k = doBodyStart; k < doEnd; k++) {
-      const lm = /^([A-Za-z_][A-Za-z0-9_]*):$/.exec(rs[k].code);
-      if (lm && gotoCases.has(lm[1])) labelPos.set(lm[1], k);
+      const c = rs[k].code;
+      if (c.startsWith('switch')) { hasNestedSwitch = true; break; }
+      if (c.charCodeAt(0) === 125 /* '}' */ && bodyDepth > 0) bodyDepth--;
+      if (bodyDepth === 0 && (rs[k].indent === ind || rs[k].indent === ind + 1)) {
+        const lm = /^([A-Za-z_][A-Za-z0-9_]*):$/.exec(c);
+        if (lm && gotoCases.has(lm[1])) labelPos.set(lm[1], k);
+      }
+      if (c.charCodeAt(c.length - 1) === 123 /* '{' */) bodyDepth++;
     }
-    if (labelPos.size !== gotoCases.size) continue;
+    if (hasNestedSwitch || labelPos.size !== gotoCases.size) continue;
 
     // Build folded switch wrapping the do-while loop
     const out = [];
@@ -5718,6 +5726,7 @@ function passSimplifySwitchGotos(rs, ctx) {
     const swExpr = stripOuterParens(sm[1].replace(CAST_STRIP_RE, '').trim());
     let bitMask = null;
     let maxBound = null;
+    let isUnsignedBound = false;
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(swExpr)) {
       let trackedVar = swExpr;
       let enclosingIfIdx = -1;
@@ -5753,10 +5762,13 @@ function passSimplifySwitchGotos(rs, ctx) {
         if (ifCond) {
           const tv = escapeRe(trackedVar);
           // Direct `(uint32_t)v <= MAX` or `!(v > MAX)` or `v < MAX`
-          const leM = new RegExp(`^(?:\\((?:unsigned|uint32_t|uint64_t|uint64)\\)\\s*)?${tv}\\s*(<=|<)\\s*(0[xX][0-9A-Fa-f]+|\\d+)[uUlL]*$`).exec(stripOuterParens(ifCond));
+          const leM = new RegExp(`^(\\((?:unsigned|uint32_t|uint64_t|uint64)\\)\\s*)?${tv}\\s*(<=|<)\\s*(0[xX][0-9A-Fa-f]+|\\d+)[uUlL]*$`).exec(stripOuterParens(ifCond));
           if (leM) {
-            const mv = num(leM[2]) - (leM[1] === '<' ? 1 : 0);
-            if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) maxBound = mv;
+            const mv = num(leM[3]) - (leM[2] === '<' ? 1 : 0);
+            if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) {
+              maxBound = mv;
+              isUnsignedBound = Boolean(leM[1]);
+            }
           }
           // ARM64 CMP + B.HI pattern: `{ uint32_t __ca = (uint32_t)v, __cb = (uint32_t)MAX; ... __hex_nzcv = ...; }`
           // followed by `if (!((__hex_nzcv & 2u) != 0u && (__hex_nzcv & 4u) == 0u)) {`
@@ -5771,7 +5783,7 @@ function passSimplifySwitchGotos(rs, ctx) {
               if (cmpM && qr.code.includes('__hex_nzcv')) {
                 if (cmpM[1] === cmpVar) {
                   const mv = num(cmpM[2]);
-                  if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) maxBound = mv;
+                  if (Number.isInteger(mv) && mv >= 0 && mv <= 0x7FFFFFFF) { maxBound = mv; isUnsignedBound = true; }
                 }
                 break;
               }
@@ -5853,7 +5865,7 @@ function passSimplifySwitchGotos(rs, ctx) {
     for (let a = 0; a < arms.length; a++) {
       const arm = arms[a];
       const outOfMask = bitMask != null && (arm.val < 0 || (arm.val & ~bitMask) !== 0);
-      const outOfBound = maxBound != null && (arm.val < 0 || arm.val > maxBound);
+      const outOfBound = maxBound != null && ((isUnsignedBound && arm.val < 0) || arm.val > maxBound);
       if ((outOfMask || outOfBound) && arm.kind === 'case' && arm.singleLine && !hasFallthroughIn[a] && arm.terminates) {
         changed = true;
         continue;
@@ -5997,6 +6009,15 @@ function passLoopGotoToBreakContinue(rs) {
         if (LOOP_OPEN_RE.test(code)) contStack.push(ind);
         continue;
       }
+      if (/^(?:while\s*\(.*\)|for\s*\(.*\)|switch\s*\(.*\)|do)$/.test(code)) {
+        let nb = k + 1;
+        while (nb < loopEnd && rs[nb].blank) nb++;
+        if (nb < loopEnd && rs[nb].code === '{' && rs[nb].indent === ind) {
+          brkStack.push(ind);
+          if (!code.startsWith('switch')) contStack.push(ind);
+          continue;
+        }
+      }
       if (!code.includes('goto')) continue;
       const gm = GOTO_RE.exec(code);
       if (gm) {
@@ -6114,6 +6135,7 @@ export function structureLoops(recs, options = {}) {
       let hasWhile = false;
       let hasWhileOne = false;
       let hasDo = false;
+      let hasFor = false;
       let hasGoto = false;
       let hasLabel = false;
       let hasContinue = false;
@@ -6133,6 +6155,7 @@ export function structureLoops(recs, options = {}) {
           hasWhile = true;
           if (!hasWhileOne && WHILE_ONE_RE.test(c)) hasWhileOne = true;
         } else if (ch === 100 && (c === 'do {' || c === 'do')) hasDo = true;
+        else if (ch === 102 && c.startsWith('for')) hasFor = true;
         else if (ch === 103 && c.startsWith('goto')) hasGoto = true;
         else if (ch === 99 && c.startsWith('continue')) hasContinue = true;
         else if (ch === 114 && c.startsWith('return')) hasReturn = true;
@@ -6140,7 +6163,7 @@ export function structureLoops(recs, options = {}) {
         if (!hasGoto && c.includes('goto')) hasGoto = true;
         if (!hasLabel && c.charCodeAt(c.length - 1) === 58 && isLabelCode(c)) hasLabel = true;
       }
-      return { hasIf, hasElse, hasWhile, hasWhileOne, hasDo, hasGoto, hasLabel, hasContinue, hasReturn, hasSwitch };
+      return { hasIf, hasElse, hasWhile, hasWhileOne, hasDo, hasFor, hasGoto, hasLabel, hasContinue, hasReturn, hasSwitch };
     };
 
     const passes = [
@@ -6151,7 +6174,7 @@ export function structureLoops(recs, options = {}) {
       [(f) => f.hasElse, (rs) => passCanonicalizeIfElse(rs, ctx)],
       [(f) => f.hasIf, (rs) => passMergeNestedIf(rs, ctx)],
       [() => true, passDropDeadAfterNoreturn],
-      [(f) => f.hasGoto && (f.hasWhile || f.hasDo), passLoopGotoToBreakContinue],
+      [(f) => f.hasGoto && (f.hasWhile || f.hasDo || f.hasFor), passLoopGotoToBreakContinue],
       [(f) => f.hasWhileOne, (rs) => passSimplifyWhileOne(rs, ctx)],
       [(f) => f.hasWhile, (rs) => passWhileToFor(rs, ctx)],
       [(f) => f.hasDo, (rs) => passDoWhileToFor(rs, ctx)],

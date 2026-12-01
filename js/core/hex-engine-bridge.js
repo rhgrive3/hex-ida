@@ -3599,10 +3599,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       || new RegExp(`\\*[^;\\n]*&\\s*global_${hex}\\b[^;\\n]*=(?!=)`).test(code)
     );
     const isGlobalMultiByteNumericDerefInCode = (code, hex) => {
-      if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)) {
+      if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|int|short|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)) {
         return true;
       }
-      if (new RegExp(`&\\s*global_${hex}\\b\\s*\\)?\\s*[+-]\\s*(?:0x[0-9A-Fa-f]+|[1-9]\\d*)`).test(code)) {
+      if (new RegExp(`&\\s*global_${hex}\\b\\s*\\)?\\s*[+-]`).test(code)) {
         return true;
       }
       const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\\(\\s*(?:uint64|uintptr_t)\\s*\\)\\s*)*\\(?\\s*&\\s*global_${hex}\\b`, 'g');
@@ -3779,10 +3779,9 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       );
       const defRe = new RegExp(`(?:^|\\n)\\n?#define\\s+global_${hex}\\s+\\(__hex_global_${hex}_buf\\[0\\]\\)$`, 'gm');
       const withoutDef = out.replace(defRe, '');
-      const hasBinaryDataRead = new RegExp(`(?:\\*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|int|short|float|double)\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:\\(uintptr_t\\)\\s*)?)?&global_${hex}\\b|(?:\\(uintptr_t\\)\\s*)?&global_${hex}\\s*[+-])`).test(withoutDef);
       if (!new RegExp(`\\bglobal_${hex}\\b`).test(withoutDef)) {
         out = withoutDef;
-      } else if (!hasBinaryDataRead) {
+      } else {
         out = out.replace(
           defRe,
           (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,

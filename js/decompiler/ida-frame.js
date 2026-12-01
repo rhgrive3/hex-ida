@@ -46,22 +46,17 @@ const hex = (n) => (n < 0 ? `m${(-n).toString(16).toUpperCase()}` : n.toString(1
 
 const spRegexCache = new Map();
 function getSpRegexes(spName) {
-  let cached = spRegexCache.get(spName);
-  if (!cached) {
-    cached = {
-      adj: new RegExp(String.raw`^${spName}\s*(?:=\s*${spName}\s*([+-])|([+-])=)\s*${LIT};$`),
-      mut: new RegExp(String.raw`\b${spName}\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)`),
-      fpDef: new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${spName}(?:\s*\+\s*${LIT})?;$`),
-      reload: new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\*\((?:uint64|uint64_t|int64_t|int64|uint32_t|int32_t|uint32|int32|double|float|uint128) \*\)\s*(?:\(\s*(?:\(uintptr_t\)\s*)?(?:\(\s*${spName}\s*\)|${spName})\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\)|(?:\(uintptr_t\)\s*)?${spName});$`),
-      pop: new RegExp(String.raw`^${spName}\s*(?:=\s*${spName}\s*\+|\+=)\s*(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*;$`),
-      saveReg: new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${spName};$`),
-      restoreReg: new RegExp(String.raw`^${spName}\s*=\s*([A-Za-z_][A-Za-z0-9_]*);$`),
-      deref: derefRe(spName),
-      word: new RegExp(String.raw`\b${spName}\b`),
-    };
-    spRegexCache.set(spName, cached);
-  }
-  return cached;
+  return cachedRe(spRegexCache, spName, (name) => ({
+    adj: new RegExp(String.raw`^${name}\s*(?:=\s*${name}\s*([+-])|([+-])=)\s*${LIT};$`),
+    mut: new RegExp(String.raw`\b${name}\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)`),
+    fpDef: new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${name}(?:\s*\+\s*${LIT})?;$`),
+    reload: new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\*\((?:uint64|uint64_t|int64_t|int64|uint32_t|int32_t|uint32|int32|double|float|uint128) \*\)\s*(?:\(\s*(?:\(uintptr_t\)\s*)?(?:\(\s*${name}\s*\)|${name})\s*\+\s*(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\)|(?:\(uintptr_t\)\s*)?${name});$`),
+    pop: new RegExp(String.raw`^${name}\s*(?:=\s*${name}\s*\+|\+=)\s*(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*;$`),
+    saveReg: new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${name};$`),
+    restoreReg: new RegExp(String.raw`^${name}\s*=\s*([A-Za-z_][A-Za-z0-9_]*);$`),
+    deref: derefRe(name),
+    word: new RegExp(String.raw`\b${name}\b`),
+  }));
 }
 
 /** Extract register-comment aliases (e.g. `uint64 v2 = 0; // x29`) from decl records. */
@@ -180,12 +175,12 @@ const ASSIGN_STMT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)(.*);$/;
 const SIMPLE_COPY_RE = /^(?:\([^()]*\)\s*)*([A-Za-z_][A-Za-z0-9_]*)$/;
 const ADD_EXPR_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+)$/;
 const DEREF_CAST_GLOBAL_RE = /\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(?([^;]*)/g;
-const UNSTRUCTURED_RE = /^(?:goto|switch|case|default)|^[A-Za-z_]\w*:$/;
+const UNSTRUCTURED_RE = /^(?:goto|switch|case|default)\b|^[A-Za-z_]\w*:$/;
 const COMPOUND_AFTER_RE = /^\s*(?:[-+*/%&|^]=|\+\+|--)/;
 const INC_BEFORE_RE = /(?:\+\+|--)\s*$/;
 const STORE_AFTER_RE = /^\s*=(?!=)/;
-const RETURN_ANY_RE = /(?:^|;\s*)return/;
-const SP_WORD_RE = /sp/;
+const RETURN_ANY_RE = /(?:^|;\s*)return\b/;
+const SP_WORD_RE = /\bsp\b/;
 const BASE_ADD_C_RE = new RegExp(String.raw`^[A-Za-z_][A-Za-z0-9_]*\s*\+\s*${LIT}$`);
 const NEG_CONST_DEREF_RE = new RegExp(String.raw`\(uintptr_t\)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*-\s*${LIT}?`, 'g');
 const IDENT_ONLY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1115,13 +1110,12 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
   const baseNames = [spName, ...fps.keys()];
   const basePat = baseNames.join('|');
   const aliasDefRe = getAliasDefRe(basePat);
-  const unstructuredRe = /^(?:goto|switch|case|default)\b|^[A-Za-z_]\w*:$/;
 
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
     if (r.removed || isDecl(r) || r._frameAdjust) continue;
     if (!r.code.includes('=')) continue;
-    if (fps.size === 0 && !r.code.includes('sp')) continue;
+    if (fps.size === 0 && !r.code.includes(spName)) continue;
     const m = aliasDefRe.exec(r.code);
     if (!m) continue;
     const [, reg, base, chain] = m;
@@ -1796,7 +1790,7 @@ function run(body, bodyIndent) {
   for (const r of recs) {
     if (isDecl(r) || r._frameAdjust || r.removed) continue;
     if (!r.code.includes('(')) continue;
-    if (baseNames.length === 1 ? !r.code.includes('sp') : !baseNames.some((bn) => r.code.includes(bn))) continue;
+    if (baseNames.length === 1 ? !r.code.includes(spName) : !baseNames.some((bn) => r.code.includes(bn))) continue;
     for (let pass = 0; pass < 3; pass++) {
       nestedBaseOffRe.lastIndex = 0;
       const next = r.code.replace(nestedBaseOffRe, (_, b, c1, c2) => {
@@ -1815,7 +1809,7 @@ function run(body, bodyIndent) {
     const r2 = recs[i + 1];
     if (isDecl(r1) || r1._frameAdjust || r1.indent !== r2.indent) continue;
     if (!r1.code.includes('=')) continue;
-    if (baseNames.length === 1 && !r1.code.includes('sp')) continue;
+    if (baseNames.length === 1 && !r1.code.includes(spName)) continue;
     const m1 = baseDefRe.exec(r1.code);
     if (!m1) continue;
     const [, reg, base, chain1] = m1;

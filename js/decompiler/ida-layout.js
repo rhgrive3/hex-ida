@@ -788,7 +788,7 @@ function parseTypeSpecAndStars(typeStr) {
   if (!m) return { baseType: s, stars: '', isConst: false };
   const baseType = normSpaces(m[1]);
   const stars = m[2].replace(WS_RUN_RE, '');
-  return { baseType, stars, isConst: /^const|const$/.test(baseType) };
+  return { baseType, stars, isConst: /^const\b|\bconst$/.test(baseType) };
 }
 
 function extractParamTypes(sigRec) {

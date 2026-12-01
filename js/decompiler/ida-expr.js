@@ -2209,7 +2209,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       // (T *)(unsigned __int64)p -> (T *)p, and (T *)(unsigned __int64)i32 -> (T *)i32
       if (t.k === 'ptr' && inner.k === 'cast' && isInt(parseType(inner.type)) && parseType(inner.type).w === 64) {
         const iet = typeOf(inner.e, env);
-        if (iet.k === 'ptr' || (isInt(iet) && iet.w >= 32)) {
+        if (iet.k === 'ptr' || (!reexecutable && isInt(iet) && iet.w >= 32)) {
           return tidy({ ...n, e: inner.e }, w);
         }
       }
@@ -2608,7 +2608,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
     const { st } = it;
     if (st.kind === 'while' || st.kind === 'switch' || st.kind === 'case-expr' || st.kind === 'case-return') {
       resetCurState();
-    } else if (st.kind === 'if' && /^}\s*else/.test(st.head ?? '')) {
+    } else if (st.kind === 'if' && /^}\s*else\b/.test(st.head ?? '')) {
       resetCurState();
     }
     if (st.kind === 'for') {

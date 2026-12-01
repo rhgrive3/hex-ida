@@ -1646,13 +1646,13 @@ function run(recs, options) {
     }
     const declaredV = [];
     const seenV = new Set();
-    for (const r of out) {
+    for (let idx = bodyStartIdx; idx < out.length; idx++) {
+      const r = out[idx];
       if (!r || r.blank || !r.code) continue;
-      const dm = /^(?:(?:unsigned|signed|const|volatile|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*\s+\*?\s*(.+);$/.exec(r.code.trim());
-      if (!dm) continue;
-      for (const vm of dm[1].matchAll(/\b(v(?:[1-9]|[12][0-9]|3[01]))\b/g)) {
-        const name = vm[1];
-        if (!seenV.has(name)) {
+      const localNames = extractDeclaredLocals(r.code, r.kind === 'decl');
+      if (!localNames) continue;
+      for (const name of localNames) {
+        if (/^v(?:[1-9]|[12][0-9]|3[01])$/.test(name) && !seenV.has(name)) {
           seenV.add(name);
           declaredV.push(name);
         }
@@ -1689,9 +1689,11 @@ function run(recs, options) {
         }
       }
       if (semRename.size > 0) {
-        for (let idx = 0; idx < out.length; idx++) {
+        for (let idx = bodyStartIdx; idx < out.length; idx++) {
           const r = out[idx];
           if (!r || r.blank || !r.code) continue;
+          const t = r.code.trim();
+          if (t.startsWith('//') || STORAGE_SKIP_RE.test(t)) continue;
           const nextCode = replaceIdentifiers(r.code, semRename);
           if (nextCode !== r.code) {
             out[idx] = { ...r, code: nextCode };
@@ -1745,7 +1747,7 @@ function run(recs, options) {
         finalOut = laid;
         anyChanged = true;
       }
-    } else if (bodyIndent >= 1 && !work.some((r) => !r.blank && /^(?:#|typedef)/.test((r.code || '').trim()))) {
+    } else if (bodyIndent >= 1 && !work.some((r) => !r.blank && /^(?:#|typedef\b)/.test((r.code || '').trim()))) {
       const synthSig = { src: null, indent: bodyIndent - 1, code: 'void __hex_fn(void)', lits: [], cmt: '', kind: 'sig', blank: false };
       const synthOpen = { src: null, indent: bodyIndent - 1, code: '{', lits: [], cmt: '', kind: null, blank: false };
       const synthClose = { src: null, indent: bodyIndent - 1, code: '}', lits: [], cmt: '', kind: null, blank: false };
