@@ -886,10 +886,30 @@ HexStatus optimize_ir(
             case HEX_IR_BIN_ADD:
               if (rhs_c && rv == 0ULL && a0 != kNone) ident_src = a0;
               else if (lhs_c && lv == 0ULL && a1 != kNone) ident_src = a1;
+              else if (a1 != kNone && a1 < val_count && def_inst[a1] != kNone &&
+                       fn.insts[def_inst[a1]].op == HEX_IR_OP_UN &&
+                       (fn.insts[def_inst[a1]].flags & 0x0fu) == HEX_IR_UN_NEG &&
+                       (((fn.insts[def_inst[a1]].flags & HEX_IR_FLAG_WIDTH32) != 0u) == w32) &&
+                       fn.inst_ssa_arg0[def_inst[a1]] == a0) {
+                to_const = true; c_out = 0ULL;
+              } else if (a0 != kNone && a0 < val_count && def_inst[a0] != kNone &&
+                         fn.insts[def_inst[a0]].op == HEX_IR_OP_UN &&
+                         (fn.insts[def_inst[a0]].flags & 0x0fu) == HEX_IR_UN_NEG &&
+                         (((fn.insts[def_inst[a0]].flags & HEX_IR_FLAG_WIDTH32) != 0u) == w32) &&
+                         fn.inst_ssa_arg0[def_inst[a0]] == a1) {
+                to_const = true; c_out = 0ULL;
+              }
               break;
             case HEX_IR_BIN_SUB:
               if (rhs_c && rv == 0ULL && a0 != kNone) ident_src = a0;
               else if (same_ops) { to_const = true; c_out = 0ULL; }
+              else if (lhs_c && lv == 0ULL && a1 != kNone && a1 < val_count && def_inst[a1] != kNone &&
+                       fn.insts[def_inst[a1]].op == HEX_IR_OP_UN &&
+                       (fn.insts[def_inst[a1]].flags & 0x0fu) == HEX_IR_UN_NEG &&
+                       (((fn.insts[def_inst[a1]].flags & HEX_IR_FLAG_WIDTH32) != 0u) == w32) &&
+                       fn.inst_ssa_arg0[def_inst[a1]] != kNone) {
+                ident_src = fn.inst_ssa_arg0[def_inst[a1]];
+              }
               break;
             case HEX_IR_BIN_MUL:
               if ((rhs_c && rv == 0ULL) || (lhs_c && lv == 0ULL)) { to_const = true; c_out = 0ULL; }
