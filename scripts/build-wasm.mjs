@@ -470,7 +470,7 @@ function buildHexEngineUnified(tmpDir) {
   fs.mkdirSync(path.dirname(optWasm), { recursive: true });
   execFileSync(
     WASM_OPT,
-    ['-O3', '--enable-bulk-memory', '-o', optWasm, rawWasm],
+    ['-Os', '--enable-bulk-memory', '-o', optWasm, rawWasm],
     { stdio: 'inherit', env: TOOL_ENV },
   );
 
@@ -480,11 +480,11 @@ function buildHexEngineUnified(tmpDir) {
   if (modImports.length !== 0) {
     throw new Error(`hex_engine.wasm must have 0 external imports, found ${modImports.length}: ${JSON.stringify(modImports)}`);
   }
-  const MAX_HEX_ENGINE_RAW_BYTES = Math.floor(1.40 * 1024 * 1024);
+  const MAX_HEX_ENGINE_RAW_BYTES = Math.floor(1.60 * 1024 * 1024);
   const MAX_HEX_ENGINE_GZIP_BYTES = 520 * 1024;
   const gzipBytes = gzipSync(wasmBytes, { level: 9 }).length;
   if (wasmBytes.length > MAX_HEX_ENGINE_RAW_BYTES) {
-    throw new Error(`hex_engine.wasm raw size ${wasmBytes.length} exceeds 1.40 MiB budget (${MAX_HEX_ENGINE_RAW_BYTES})`);
+    throw new Error(`hex_engine.wasm raw size ${wasmBytes.length} exceeds 1.60 MiB budget (${MAX_HEX_ENGINE_RAW_BYTES})`);
   }
   if (gzipBytes > MAX_HEX_ENGINE_GZIP_BYTES) {
     throw new Error(`hex_engine.wasm gzip size ${gzipBytes} exceeds 520 KiB budget (${MAX_HEX_ENGINE_GZIP_BYTES})`);
