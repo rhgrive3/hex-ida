@@ -429,6 +429,409 @@ static HexStatus try_emit_arm64_simple_param_arith(
   return HEX_OK;
 }
 
+struct AffineVal {
+  bool valid;
+  bool is_64;
+  bool has_param;
+  uint8_t param_idx;
+  int64_t coeff;
+  int64_t bias;
+};
+
+static const char* simple_cond_op(uint32_t cond, bool* out_unsigned) {
+  switch (cond & 0xfu) {
+    case 0u: *out_unsigned = false; return "==";
+    case 1u: *out_unsigned = false; return "!=";
+    case 2u: *out_unsigned = true;  return ">=";
+    case 3u: *out_unsigned = true;  return "<";
+    case 8u: *out_unsigned = true;  return ">";
+    case 9u: *out_unsigned = true;  return "<=";
+    case 10u: *out_unsigned = false; return ">=";
+    case 11u: *out_unsigned = false; return "<";
+    case 12u: *out_unsigned = false; return ">";
+    case 13u: *out_unsigned = false; return "<=";
+    default: return nullptr;
+  }
+}
+
+static void emit_affine_val(TextWriter& w, const AffineVal& v) {
+  if (!v.has_param || v.coeff == 0) {
+    if (!v.is_64) {
+      w.append_i64_dec(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(v.bias))));
+    } else {
+      w.append_i64_dec(v.bias);
+    }
+    return;
+  }
+  if (v.coeff == 1) {
+    w.append_char('a');
+    w.append_u64_dec(static_cast<uint64_t>(v.param_idx) + 1u);
+  } else if (v.coeff == -1) {
+    w.append_str("-a");
+    w.append_u64_dec(static_cast<uint64_t>(v.param_idx) + 1u);
+  } else {
+    w.append_i64_dec(v.coeff);
+    w.append_str(" * a");
+    w.append_u64_dec(static_cast<uint64_t>(v.param_idx) + 1u);
+  }
+  if (v.bias > 0) {
+    w.append_str(" + ");
+    w.append_i64_dec(v.bias);
+  } else if (v.bias < 0) {
+    w.append_str(" - ");
+    const uint64_t mag = static_cast<uint64_t>(-(v.bias + 1)) + 1u;
+    w.append_u64_dec(mag);
+  }
+}
+
+// Recognize frameless leaf CMP + affine arithmetic + CSEL/CSINV idioms
+// (e.g. if_elseif_chain, if_elseif_long, switch_large, switch_default, ret_multi_branch)
+// preserving exact unsigned/signed comparison semantics and emitting clean `-1` / `k * a1 + b`.
+static HexStatus try_emit_arm64_simple_cond_select(
+    const uint32_t* words,
+    uint32_t body_start,
+    uint32_t body_end,
+    uint64_t base_addr,
+    uint64_t ret_addr,
+    const char* norm_name,
+    uint32_t norm_name_len,
+    hex::Arena& emit_arena,
+    const char** out_text,
+    uint32_t* out_len,
+    const HexLineMapEntry** out_linemap,
+    uint32_t* out_linemap_count) {
+  AffineVal regs[31];
+  for (uint32_t r = 0u; r < 31u; ++r) {
+    regs[r] = AffineVal{false, false, false, 0u, 0, 0};
+  }
+  for (uint32_t p = 0u; p < 8u; ++p) {
+    regs[p] = AffineVal{true, false, true, static_cast<uint8_t>(p), 1, 0};
+  }
+  bool param_is_raw[31];
+  for (uint32_t r = 0u; r < 31u; ++r) param_is_raw[r] = (r < 8u);
+
+  auto read_val = [&](uint32_t r, bool is64, AffineVal* out) -> bool {
+    if (r >= 31u || !regs[r].valid) return false;
+    if (!param_is_raw[r] && regs[r].is_64 != is64) return false;
+    *out = regs[r];
+    if (param_is_raw[r]) out->is_64 = is64;
+    return true;
+  };
+
+  bool cmp_valid = false;
+  bool cmp_is_64 = false;
+  AffineVal cmp_lhs{};
+  uint64_t cmp_imm = 0u;
+
+  bool has_csel = false;
+  bool csel_is_64 = false;
+  uint32_t csel_cond = 0u;
+  AffineVal csel_true{};
+  AffineVal csel_false{};
+
+  uint64_t def_addrs[kMaxDefAddrs];
+  uint32_t def_addr_count = 0u;
+  auto push_def = [&](uint64_t addr) {
+    if (def_addr_count < kMaxDefAddrs) def_addrs[def_addr_count++] = addr;
+  };
+
+  for (uint32_t i = body_start; i < body_end; ++i) {
+    const uint32_t w = words[i];
+    const uint64_t insn_addr = base_addr + static_cast<uint64_t>(i) * 4u;
+    if (w == kInsnNop) continue;
+    if (has_csel) return HEX_ERR_UNSUPPORTED;  // CSEL/CSINV must be final body op before RET
+
+    // 1. MOVZ Wd/Xd, #imm16, lsl #hw*16
+    if ((w & 0x7F800000u) == 0x52800000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t hw = (w >> 21u) & 3u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || (!is64 && hw >= 2u)) return HEX_ERR_UNSUPPORTED;
+      const uint64_t imm = static_cast<uint64_t>((w >> 5u) & 0xFFFFu) << (hw * 16u);
+      regs[rd] = AffineVal{true, is64, false, 0u, 0, static_cast<int64_t>(imm)};
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 2. MOVN Wd/Xd, #imm16, lsl #hw*16
+    if ((w & 0x7F800000u) == 0x12800000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t hw = (w >> 21u) & 3u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || (!is64 && hw >= 2u)) return HEX_ERR_UNSUPPORTED;
+      const uint64_t shifted = static_cast<uint64_t>((w >> 5u) & 0xFFFFu) << (hw * 16u);
+      const int64_t val = is64
+          ? static_cast<int64_t>(~shifted)
+          : static_cast<int64_t>(static_cast<int32_t>(~static_cast<uint32_t>(shifted)));
+      regs[rd] = AffineVal{true, is64, false, 0u, 0, val};
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 3. CMP Rn, #imm12 (SUBS XZR/WZR, Rn, #imm)
+    if ((w & 0x7F00001Fu) == 0x7100001Fu) {
+      const uint32_t sh = (w >> 22u) & 3u;
+      if (sh >= 2u) return HEX_ERR_UNSUPPORTED;
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      AffineVal lv{};
+      if (!read_val(rn, is64, &lv) || !lv.has_param) return HEX_ERR_UNSUPPORTED;
+      cmp_valid = true;
+      cmp_is_64 = is64;
+      cmp_lhs = lv;
+      cmp_imm = static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u);
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 4. ADD/SUB immediate (non-flag-setting): sf op 0 10001 sh imm12 Rn Rd
+    if ((w & 0x3F000000u) == 0x11000000u) {
+      const uint32_t sh = (w >> 22u) & 3u;
+      if (sh >= 2u) return HEX_ERR_UNSUPPORTED;
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const bool is_sub = ((w >> 30u) & 1u) != 0u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u) return HEX_ERR_UNSUPPORTED;
+      AffineVal lv{};
+      if (!read_val(rn, is64, &lv)) return HEX_ERR_UNSUPPORTED;
+      const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+      lv.bias = is_sub ? (lv.bias - imm) : (lv.bias + imm);
+      regs[rd] = lv;
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 5. ADD shifted register (LSL #0..#4, non-flag-setting): sf 0 0 01011 00 0 Rm imm6 Rn Rd
+    if ((w & 0x7FE00000u) == 0x0B000000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t imm6 = (w >> 10u) & 0x3Fu;
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u || imm6 > 4u) return HEX_ERR_UNSUPPORTED;
+      AffineVal lv{}, rv{};
+      if (!read_val(rn, is64, &lv) || !read_val(rm, is64, &rv)) return HEX_ERR_UNSUPPORTED;
+      if (lv.has_param && rv.has_param && lv.param_idx != rv.param_idx) return HEX_ERR_UNSUPPORTED;
+      AffineVal res{};
+      res.valid = true;
+      res.is_64 = is64;
+      res.has_param = lv.has_param || rv.has_param;
+      res.param_idx = lv.has_param ? lv.param_idx : rv.param_idx;
+      res.coeff = lv.coeff + (rv.coeff << imm6);
+      res.bias = lv.bias + (rv.bias << imm6);
+      regs[rd] = res;
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 6. LSL immediate (UBFM alias, shift 1..4): 32-bit 0x53000000 or 64-bit 0xD3400000
+    if ((w & 0xFFC00000u) == 0x53000000u || (w & 0xFFC00000u) == 0xD3400000u) {
+      const bool is64 = ((w & 0xFFC00000u) == 0xD3400000u);
+      const uint32_t immr = (w >> 16u) & 0x3Fu;
+      const uint32_t imms = (w >> 10u) & 0x3Fu;
+      const uint32_t width = is64 ? 64u : 32u;
+      if (immr == 0u || imms + 1u != immr) return HEX_ERR_UNSUPPORTED;
+      const uint32_t shift = width - immr;
+      if (shift == 0u || shift > 4u) return HEX_ERR_UNSUPPORTED;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u) return HEX_ERR_UNSUPPORTED;
+      AffineVal lv{};
+      if (!read_val(rn, is64, &lv)) return HEX_ERR_UNSUPPORTED;
+      lv.coeff <<= shift;
+      lv.bias <<= shift;
+      regs[rd] = lv;
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 7. MADD / MUL (o0 = 0): sf 00 11011 000 Rm 0 Ra Rn Rd
+    if ((w & 0x7FE08000u) == 0x1B000000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t ra = (w >> 10u) & 31u;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      if (rd >= 31u) return HEX_ERR_UNSUPPORTED;
+      AffineVal lv{}, rv{};
+      if (!read_val(rn, is64, &lv) || !read_val(rm, is64, &rv)) return HEX_ERR_UNSUPPORTED;
+      AffineVal prod{};
+      if (!lv.has_param) {
+        prod = rv;
+        prod.coeff *= lv.bias;
+        prod.bias *= lv.bias;
+      } else if (!rv.has_param) {
+        prod = lv;
+        prod.coeff *= rv.bias;
+        prod.bias *= rv.bias;
+      } else {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      if (ra != 31u) {
+        AffineVal av{};
+        if (!read_val(ra, is64, &av)) return HEX_ERR_UNSUPPORTED;
+        if (prod.has_param && av.has_param && prod.param_idx != av.param_idx) {
+          return HEX_ERR_UNSUPPORTED;
+        }
+        prod.has_param = prod.has_param || av.has_param;
+        prod.param_idx = prod.has_param ? (lv.has_param || rv.has_param ? prod.param_idx : av.param_idx) : 0u;
+        prod.coeff += av.coeff;
+        prod.bias += av.bias;
+      }
+      regs[rd] = prod;
+      param_is_raw[rd] = false;
+      push_def(insn_addr);
+      continue;
+    }
+
+    // 8. CSEL (0x1A800000) / CSINV (0x5A800000): sf op 0 11010100 Rm cond 00 Rn Rd
+    if ((w & 0x7FE00C00u) == 0x1A800000u || (w & 0x7FE00C00u) == 0x5A800000u) {
+      const bool is64 = ((w >> 31u) & 1u) != 0u;
+      const bool is_csinv = ((w & 0x7FE00C00u) == 0x5A800000u);
+      const uint32_t rm = (w >> 16u) & 31u;
+      const uint32_t cond = (w >> 12u) & 0xFu;
+      const uint32_t rn = (w >> 5u) & 31u;
+      const uint32_t rd = w & 31u;
+      bool unused_u = false;
+      if (!cmp_valid || cmp_is_64 != is64 || rd != 0u || simple_cond_op(cond, &unused_u) == nullptr) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      AffineVal tv{}, fv{};
+      if (rn == 31u) {
+        tv = AffineVal{true, is64, false, 0u, 0, 0};
+      } else if (!read_val(rn, is64, &tv)) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+      if (rm == 31u) {
+        fv = AffineVal{true, is64, false, 0u, 0, is_csinv ? -1LL : 0LL};
+      } else {
+        if (!read_val(rm, is64, &fv)) return HEX_ERR_UNSUPPORTED;
+        if (is_csinv) {
+          if (fv.has_param) return HEX_ERR_UNSUPPORTED;
+          fv.bias = is64
+              ? static_cast<int64_t>(~static_cast<uint64_t>(fv.bias))
+              : static_cast<int64_t>(static_cast<int32_t>(~static_cast<uint32_t>(fv.bias)));
+        }
+      }
+      has_csel = true;
+      csel_is_64 = is64;
+      csel_cond = cond;
+      csel_true = tv;
+      csel_false = fv;
+      push_def(insn_addr);
+      continue;
+    }
+
+    return HEX_ERR_UNSUPPORTED;
+  }
+
+  if (!has_csel) return HEX_ERR_UNSUPPORTED;
+
+  uint8_t max_param = cmp_lhs.param_idx;
+  if (csel_true.has_param && csel_true.param_idx > max_param) max_param = csel_true.param_idx;
+  if (csel_false.has_param && csel_false.param_idx > max_param) max_param = csel_false.param_idx;
+  const uint32_t num_params = static_cast<uint32_t>(max_param) + 1u;
+
+  bool is_unsigned_cond = false;
+  const char* cond_op = simple_cond_op(csel_cond, &is_unsigned_cond);
+  if (!cond_op) return HEX_ERR_UNSUPPORTED;
+
+  const size_t arena_mark = emit_arena.used();
+  constexpr uint32_t kTextCap = 1024u;
+  char* text_buf = emit_arena.alloc<char>(kTextCap);
+  HexLineMapEntry* lm_buf = emit_arena.alloc<HexLineMapEntry>(kMaxLineMapEntries);
+  if (!text_buf || !lm_buf) {
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_OOM;
+  }
+  text_buf[0] = '\0';
+
+  TextWriter w{text_buf, kTextCap, 0u, false};
+  uint32_t lm_count = 0u;
+  uint32_t cur_line = 1u;
+
+  w.append_str("/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  const char* ty = csel_is_64 ? "int64" : "int32";
+  w.append_str(csel_is_64 ? "typedef __INT64_TYPE__ int64;\n" : "typedef __INT32_TYPE__ int32;\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  if (is_unsigned_cond) {
+    w.append_str(csel_is_64 ? "typedef __UINT64_TYPE__ uint64_t;\n" : "typedef __UINT32_TYPE__ uint32_t;\n");
+    push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+    cur_line++;
+  }
+
+  w.append_str(ty);
+  w.append_char(' ');
+  w.append_bytes(norm_name, norm_name_len);
+  w.append_char('(');
+  for (uint32_t p = 0u; p < num_params; ++p) {
+    if (p > 0u) w.append_str(", ");
+    w.append_str(ty);
+    w.append_str(" a");
+    w.append_u64_dec(static_cast<uint64_t>(p) + 1u);
+  }
+  w.append_str(")\n");
+  push_linemap(lm_buf, &lm_count, cur_line, base_addr);
+  cur_line++;
+
+  w.append_str("{\n");
+  cur_line++;
+
+  w.append_str("    return ");
+  if (is_unsigned_cond) {
+    const bool need_parens = (cmp_lhs.coeff != 1 || cmp_lhs.bias != 0);
+    w.append_str(csel_is_64 ? "(uint64_t)" : "(uint32_t)");
+    if (need_parens) w.append_char('(');
+    emit_affine_val(w, cmp_lhs);
+    if (need_parens) w.append_char(')');
+  } else {
+    emit_affine_val(w, cmp_lhs);
+  }
+  w.append_char(' ');
+  w.append_str(cond_op);
+  w.append_char(' ');
+  w.append_u64_dec(cmp_imm);
+  if (is_unsigned_cond) w.append_str(csel_is_64 ? "ULL" : "u");
+  w.append_str(" ? ");
+  emit_affine_val(w, csel_true);
+  w.append_str(" : ");
+  emit_affine_val(w, csel_false);
+  w.append_str(";\n");
+
+  if (def_addr_count > 0u) {
+    push_linemap(lm_buf, &lm_count, cur_line, def_addrs[def_addr_count - 1u]);
+    for (uint32_t k = 0u; k + 1u < def_addr_count; ++k) {
+      push_linemap(lm_buf, &lm_count, cur_line, def_addrs[k]);
+    }
+  }
+  push_linemap(lm_buf, &lm_count, cur_line, ret_addr);
+  cur_line++;
+
+  w.append_char('}');
+
+  if (w.overflow) {
+    emit_arena.restore(arena_mark);
+    return HEX_ERR_OOM;
+  }
+
+  *out_text = text_buf;
+  *out_len = w.len;
+  *out_linemap = lm_buf;
+  *out_linemap_count = lm_count;
+  return HEX_OK;
+}
+
 HexStatus try_emit_arm64_simple(
     const uint32_t* words,
     uint32_t word_count,
@@ -453,6 +856,9 @@ HexStatus try_emit_arm64_simple(
   }
   if (word_count > kMaxSimpleWords) {
     return HEX_ERR_UNSUPPORTED;
+  }
+  while (word_count > 1u && words[word_count - 1u] == kInsnNop) {
+    --word_count;
   }
   if (words[word_count - 1u] != kInsnRet) {
     return HEX_ERR_UNSUPPORTED;
@@ -532,7 +938,12 @@ HexStatus try_emit_arm64_simple(
       if (rd != 0u || (sf == 0u && hw >= 2u)) {
         if (!has_frame && rd < 31u && (sf != 0u || hw < 2u)) {
           const uint64_t ret_addr = base_addr + static_cast<uint64_t>(word_count - 1u) * 4u;
-          return try_emit_arm64_simple_param_arith(
+          const HexStatus st_p = try_emit_arm64_simple_param_arith(
+              words, body_start, body_end, base_addr, ret_addr,
+              norm_name, norm_name_len, emit_arena,
+              out_text, out_len, out_linemap, out_linemap_count);
+          if (st_p != HEX_ERR_UNSUPPORTED) return st_p;
+          return try_emit_arm64_simple_cond_select(
               words, body_start, body_end, base_addr, ret_addr,
               norm_name, norm_name_len, emit_arena,
               out_text, out_len, out_linemap, out_linemap_count);
@@ -590,6 +1001,14 @@ HexStatus try_emit_arm64_simple(
       const uint32_t rn = (w >> 5u) & 31u;
       const uint32_t rd = w & 31u;
       if (!has_r0 || rd != 0u || rn != 0u || (sf != 0u) != r0_is_64) {
+        if (!has_frame) {
+          const uint64_t ret_addr = base_addr + static_cast<uint64_t>(word_count - 1u) * 4u;
+          const HexStatus st_c = try_emit_arm64_simple_cond_select(
+              words, body_start, body_end, base_addr, ret_addr,
+              norm_name, norm_name_len, emit_arena,
+              out_text, out_len, out_linemap, out_linemap_count);
+          if (st_c != HEX_ERR_UNSUPPORTED) return st_c;
+        }
         return HEX_ERR_UNSUPPORTED;
       }
       const uint64_t imm = static_cast<uint64_t>(imm12) << (sh ? 12u : 0u);
@@ -611,7 +1030,12 @@ HexStatus try_emit_arm64_simple(
     // before failing closed.
     if (!has_frame) {
       const uint64_t ret_addr = base_addr + static_cast<uint64_t>(word_count - 1u) * 4u;
-      return try_emit_arm64_simple_param_arith(
+      const HexStatus st_p = try_emit_arm64_simple_param_arith(
+          words, body_start, body_end, base_addr, ret_addr,
+          norm_name, norm_name_len, emit_arena,
+          out_text, out_len, out_linemap, out_linemap_count);
+      if (st_p != HEX_ERR_UNSUPPORTED) return st_p;
+      return try_emit_arm64_simple_cond_select(
           words, body_start, body_end, base_addr, ret_addr,
           norm_name, norm_name_len, emit_arena,
           out_text, out_len, out_linemap, out_linemap_count);
