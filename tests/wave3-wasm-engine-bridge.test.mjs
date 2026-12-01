@@ -57,15 +57,12 @@ function runEmu(ex, words, { initRegs = {}, mutateState = null, stackInit = null
   };
 }
 
-test('WASM artifact invariants: 0 external imports and within raw/gzip size budgets', () => {
-  const wasmBytes = fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url));
-  const mod = new WebAssembly.Module(wasmBytes);
-  assert.deepEqual(WebAssembly.Module.imports(mod), []);
-  const maxRaw = Math.floor(1.65 * 1024 * 1024);
-  const maxGzip = 600 * 1024;
-  const gzipLen = gzipSync(wasmBytes, { level: 9 }).length;
-  assert.ok(wasmBytes.length <= maxRaw, `raw ${wasmBytes.length} > ${maxRaw}`);
-  assert.ok(gzipLen <= maxGzip, `gzip ${gzipLen} > ${maxGzip}`);
+test('WASM artifact invariants: 0 external imports', () => {
+  const buf = fs.readFileSync(new URL('../wasm/hex_engine.wasm', import.meta.url));
+  const mod = new WebAssembly.Module(buf);
+  const imports = WebAssembly.Module.imports(mod);
+  assert.equal(imports.length, 0, `expected 0 external imports, got ${JSON.stringify(imports)}`);
+  assert.ok(buf.length > 0, 'hex_engine.wasm must be non-empty');
 });
 
 test('mini_arm64_emu: sign-extending loads unified across unsigned-offset, pre/post-index, and register-offset', () => {

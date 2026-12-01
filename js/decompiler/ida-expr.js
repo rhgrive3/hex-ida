@@ -22,6 +22,7 @@ import {
   literalTypeWasm,
   tokenizeWasm,
   HEX_EXPR_PARSE_ERROR_SENTINEL,
+  tidyExpressionsWasm,
 } from './ida-expr-wasm-bridge.js';
 
 const TOKEN_RE = /\s*(?:(0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*(?![.eE\w]))|(\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?|\d+[eE][-+]?\d+[fFlL]?)|("(?:\\.|[^"\\])*")|([A-Za-z_][A-Za-z0-9_]*(?:::~?[A-Za-z_][A-Za-z0-9_]*)*)|(->|\+\+|--|<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:,.()[\]]))/y;
@@ -528,6 +529,8 @@ const isModular = (n) => (n.k === 'bin' && MODULAR_BIN_OPS.has(n.op)) || (n.k ==
  * number of changed statements.
  */
 export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTypes = null }) {
+  const wasmChanged = tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globalTypes });
+  if (wasmChanged !== null) return wasmChanged;
   // declared types
   const vars = new Map();
   for (const [name, t] of params) vars.set(name, { name, type: parseType(t), param: true, rec: null });
