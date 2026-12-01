@@ -41,6 +41,7 @@ on:
       - 'js/core/bridge-hexsig.js'
       - 'js/core/bridge-swift.js'
       - 'js/core/hex-engine-bridge.js'
+      - 'js/core/standard-c-headers.js'
       - 'js/core/bridge-hexsig.js'
       - 'js/core/bridge-swift.js'
       - 'js/core/hex-engine-wasm.js'
