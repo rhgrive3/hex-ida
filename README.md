@@ -1,6 +1,6 @@
 # hex
 
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Proprietary-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Web%20%2F%20iPad%20Safari%20%2F%20Chrome-blue.svg)]()
 [![Engine](https://img.shields.io/badge/engine-C%2B%2B20%20WASM%20%2B%20JS-orange.svg)]()
 
@@ -10,16 +10,26 @@
 
 ## 主な特徴
 
-- **マルチアーキテクチャ & マルチフォーマット対応**
-  - **ネイティブアーキテクチャ**: `arm64`（AArch64）、`arm64e`（Pointer Authentication / PAC 対応）、`x86_64`（SysV / Win64）、`riscv64`（RV64IMC / LP64 プロファイル）
-  - **ネイティブバイナリ形式**: Mach-O（Fat / Thin / `MH_OBJECT` / Chained Fixups）、ELF（32/64-bit）、PE / PE32+、生バイナリ
-  - **マネージド / VM フロントエンド**: WebAssembly (`wasm`)、Android Dalvik (`dex`)、.NET (`cil`)、Java (`jvm`)
-  - 詳細な成熟度と制約は [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md)（`js/platform/capability-maturity.js` の機械可読プロファイルから投影）を参照してください。
+- **マルチアーキテクチャ & マルチフォーマット対応（実装到達段階と累積証明成熟度の区別）**
+  - 本プロジェクトでは [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md)（`js/platform/capability-maturity.js` の機械可読プロファイルから投影）に従い、機能が存在する最遠段階（`implementedLevel`）と、前提段階をすべて満たした累積証明成熟度（`level` / `fullySatisfiedLevel`）を厳密に区別しています。
+  - **ネイティブアーキテクチャ（累積証明: `A1` / 実装到達: `A6`）**:
+    - `arm64`（AArch64）— **Preview**: Semantic IR / SSA / データフロー / デコンパイル（`A6`）まで稼働。全 ISA 厳密 `MachineEffects`（`A2`）は測定サブセット証明のため `Partial`、累積成熟度は `A1`。
+    - `arm64e`（PAC 対応）— **Preview**: PAC デコード・`LDUR`/`STUR`・ObjC/Swift 5 メタデータ・`MiniArm64Emu` PAC 対応まで実装（`A6`）。PAC データ意味論および全 ISA `A2` は `Partial`、累積成熟度は `A1`。
+    - `x86_64`（SysV / Win64）— **Experimental**: 144 タプル必須コーパスで `A6` まで実装済みだが、全 ISA 厳密性（`A2`）と独立型・手続き間証明（`A5`）は `Partial`、`A7` は `Unsupported`、累積成熟度は `A1`。
+    - `riscv64`（RV64IMC / LP64 プロファイル）— **Experimental**: 264 必須 ELF タプルで `A6` まで実装済みだが、`A`/`F`/`D`/`Q`/`V`/`Zicsr` 拡張・特権命令・`riscv32` は `Unsupported`、`A2`/`A5` は `Partial`、`A7` は `Unsupported`、累積成熟度は `A1`。
+  - **ネイティブバイナリ形式（累積証明: `F2` / 実装到達: `F4`–`F5`）**:
+    - Mach-O（Fat / Thin / `MH_OBJECT` / Chained Fixups）— **Preview**（累積 `F2` / 実装到達 `F5`：`F3`–`F5` は `Partial`、検証済み再構築 `F6` は `Unsupported`）
+    - ELF（32/64-bit）・PE / PE32+ — **Preview**（累積 `F2` / 実装到達 `F4`：`F3`–`F4` は `Partial`、`F5`–`F6` は `Unsupported`）
+    - 生バイナリ（Raw）— ベースアドレス／アーキテクチャ指定ロードに対応
+  - **マネージド / VM フロントエンド（累積証明: `M5` / 実装到達: `M5`）**:
+    - WebAssembly (`wasm`)、Android Dalvik (`dex`)、.NET (`cil`)、Java (`jvm`) — **Stable (`M0`–`M5`)**: 静的解析・`VMEffects`・CFG/SSA・型解析・デコンパイルまで累積証明済み。ライブ実行／デバッグ（`M6`）は `Unsupported`。
+  - **拡張機能群（`knowledgePackages` / `capabilityRules` / `collaboration` / `patterns` / `rebuild`）**:
+    - **Experimental (`Partial`)**: 提案専用・ローカル正本・`R0-shadow-only` 等の制約下で提供（証拠ゲート昇格条件は `js/platform/stage2-capability-maturity.js` および [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) を参照）。
 - **統合 C++20/WASM エンジン (`wasm/hex_engine.wasm`)**
   - Emscripten 不使用の Freestanding C++20 エンジン（66 ユニット [本体 63 + デマングラ 3]・232 エクスポート [1 memory + 231 functions]・0 外部インポート・`bulk-memory` 対応・`1,347,082 B` [`1.28 MiB`] / gzip `407,480 B` [約 `398 KiB`]・初期リニアメモリ `9.375 MiB` / `150` ページ）。
-  - Identity ハッシュ、CFG / ループ解析、バイナリ画像ストア、文字列・バイト検索、SHA-256（>1 MiB ストリーミング対応）、ARM64 / x86_64 / RISC-V64 デコード、Resident IR・SSA・最適化・ARM64 SSA-IR C コード生成（reexec 656/656 検証済）、暗号・エントロピー解析、Callgraph / 行動分類、難読化解除（CFF Unflatten / MBA Simplifier）までを単一 WASM で高速実行。
+  - Identity ハッシュ、CFG / ループ解析、バイナリ画像ストア、文字列・バイト検索、SHA-256（>1 MiB ストリーミング対応）、ARM64 / x86_64 / RISC-V64 デコード、Resident IR・SSA・最適化・ARM64 SSA-IR C コード生成（reexec 656/656 検証済、`npm run benchmark:reexec:test`）、暗号・エントロピー解析、Callgraph / 行動分類、難読化解除（CFF Unflatten / MBA Simplifier）までを単一 WASM で高速実行。
   - 重いバイナリ走査・デコード・解析・デコンパイルは `wasm/hex_engine.wasm` を唯一のプライマリ実行エンジン（WASM-first）として実行し、JS フォールバックや 0-diff パリティは不要です。
-  - **2026-12-01 ベンチマーク到達点**（[`reports/ida-supremacy-nondecompile/round-6.md`](reports/ida-supremacy-nondecompile/round-6.md)）: stripped iOS ObjC (`arm64`/`arm64e`) メソッド名 `99.5%` (`420/422`, wrg `0`)、stripped static glibc 関数境界 `0.995 / 1.000`、callgraph `0.997–1.000 / 1.000`、大規模バイナリ（`libarrow` 57MB `30.0–33.7s` / `libllvmlite` 132MB `45.6–53.8s` / `swift-frontend` 170MB `36.3–48.3s`、いずれも `≤ 2.62 GB` RSS・crash/timeout `0`）、`10 MB` `.so` (`zstd`) `1.9–2.2s` セットアップを達成。
+  - **2026-12-01 社内参考計測値（非公開・ローカル検証バイナリによる参考値）**（[`reports/ida-supremacy-nondecompile/round-6.md`](reports/ida-supremacy-nondecompile/round-6.md) / ハーネス [`scripts/benchmark-final-e2e.mjs`](scripts/benchmark-final-e2e.mjs)）: stripped iOS ObjC (`arm64`/`arm64e`) メソッド名 `99.5%` (`420/422`, wrg `0`)、stripped static glibc 関数境界 `0.995 / 1.000`、callgraph `0.997–1.000 / 1.000`、大規模バイナリ（`libarrow` 57MB `30.0–33.7s` / `libllvmlite` 132MB `45.6–53.8s` / `swift-frontend` 170MB `36.3–48.3s`、いずれも `≤ 2.62 GB` RSS・crash/timeout `0`）、`10 MB` `.so` (`zstd`) `1.9–2.2s` セットアップ。※これらは開発環境上のローカル検証バイナリに対する参考計測値であり、第三者が公開データセットのみで同一数値を再現できる公的ベンチマークではありません。
 - **iOS / Apple 高度なメタデータ・型ライブラリ・シグネチャ認識**
   - **ARM64e PAC & Objective-C / Swift 5**: PAC 命令・`LDUR`/`STUR` 認識、`objc_msgSend$` スタブ解決、ObjC / Swift ARC 畳み込みパス（`js/decompiler/apple-arc-swift-pass.js`）、`__objc_classlist`・Swift 5 メタデータスキャン、stripped ObjC メソッド・非仮想 C++ ctor/dtor・文字列参照復元。
   - **4-ABI ネイティブ WASM デマングラ**: LLVM Itanium C++ / Rust、Apple Swift 5、LLVM Microsoft MSVC デマングラを `wasm/hex_engine.wasm` に統合。
@@ -27,7 +37,7 @@
   - **Unity (IL2CPP) / Go / Rust / Stripped C++ RTTI & Virtual Tree**: `global-metadata.dat` 復元、stripped C++ RTTI リゾルバ・vtable 抽出・Virtual Class Tree（`__FILE__` モジュール分類 & `Roles/Security` 分類）、Go / Rust メタデータプロバイダ。
 - **洗練されたデコンパイラ & 対話型 UX**
   - **Clean View & IDA-Style View**: `js/decompiler/clean-view.js`（callee-saved 退避/復元畳み込み、連続重複 `semantic-v2` `__asm` 集約、不要スタックスピル除去）と `js/decompiler/ida-style.js`（ポインタ型復元・定数除算復元・call arity・switch 化・NZCV フラグ比較化・one-function view・32-bit ローカル変数）、`js/decompiler/line-notes.js`（日英の行単位自然言語注釈）、`js/decompiler/string-literals.js`（rodata からの実文字列リテラル復元）を統合。
-  - **V6 バックグラウンド自動解析 & UX スイート**: 専用 Pinpoint Worker を含む V6 バックグラウンド自動解析パイプライン（総時間 7.28x / `autoAnalyze` 8.15x 高速化）と、ライブラリ折りたたみ・調査レポート・I/O テーブル・ビュー同期・エントリーパス・ミッションガイドを備えた初心者〜実戦向け UX。
+  - **V6 バックグラウンド自動解析 & UX スイート**: 専用 Pinpoint Worker を含む V6 バックグラウンド自動解析パイプライン（社内参考計測で総時間 7.28x / `autoAnalyze` 8.15x 高速化）と、ライブラリ折りたたみ・調査レポート・I/O テーブル・ビュー同期・エントリーパス・ミッションガイドを備えた初心者〜実戦向け UX。
   - **GraphView (CFG / Callgraph) i18n & Omnibox**: SVG ベースのインタラクティブな制御フローグラフ・コールグラフ（日英ローカライズ対応）、厳密アドレスジャンプ・シンボル検索を備えた Omnibox、キャンセル可能なデコンパイル実行。
   - **目的指向解析 (Pinpoint / Goal-Oriented Analysis)**: 証拠ベースのスコアリングにより、関心領域（数値計算・課金・通信・暗号など）の関数やフィールド候補を根拠付きで特定。
 - **ARM64 エミュレータ (`MiniArm64Emu` & ブラウザ内エミュレータ)**
@@ -42,7 +52,7 @@
 
 ### 動作要件
 - モダンブラウザ（Safari / iPadOS Safari, Chrome, Firefox, Edge）
-- 開発・テスト実行には Node.js（ESM 対応）が必要
+- 開発・テスト実行には **Node.js 22 LTS**（`.nvmrc` / `package.json` の `engines` 準拠、ESM 対応）が必要
 
 ### ローカルでの起動
 
@@ -148,6 +158,11 @@ npm run hubs:build              # TIL ハブおよび Rizin HEX-SIG DB のビル
 - [`ABI.md`](ABI.md) — 統合 C++20/WASM エンジン C ABI 仕様
 - [`docs/ENGINEERING_PROCESS_GUARDRAILS.md`](docs/ENGINEERING_PROCESS_GUARDRAILS.md) — 開発プロセスガードレール
 
+## 起動モードと機密モード
+
+- **ソース直起動（開発ルート）**: ビルド前の静的サーバー起動では、未生成の任意ハブ（`dist/til-hub` / `dist/hexsig-hub`）へのアクセスを既定で無効化しています。配布ビルドの検証は `dist/` 生成後に行ってください。
+- **機密モード（一時解析）**: URL に `?ephemeral=1` を付ける（または `localStorage.setItem('hex:no-local-save', '1')`）と、再開用のファイル本体 Blob 保存（IndexedDB）および任意ハブ取得を無効化できます。
+
 ## ライセンス
 
-本プロジェクトは [MIT License](LICENSE) のもとで公開されています。同梱または利用するサードパーティ資産（Capstone、LLVM Demangle、Swift Demangle、Ghidra GDT、Rizin sigdb、BinExport2 等）のライセンスは各コンポーネントの配布条件に準拠します。
+本プロジェクトはプロプライエタリ・ソフトウェアです（All Rights Reserved）。利用・改変・再配布には権利者の書面による許諾が必要です。詳細は [LICENSE](LICENSE) を参照してください。同梱または利用するサードパーティ資産（Capstone、LLVM Demangle、Swift Demangle、Ghidra GDT、Rizin sigdb、BinExport2 等）のライセンスは各コンポーネントの配布条件に準拠します。

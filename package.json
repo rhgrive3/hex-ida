@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "description": "Browser-first universal binary analysis platform for Mach-O, ELF and PE, optimized for iPad.",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "lint": "node tests/check.mjs",
     "freebuff:setup": "node scripts/freebuff-setup.mjs",
@@ -116,7 +119,8 @@
     "wave5:test": "node --test tests/wave5-ai-context-local-window.test.mjs tests/wave5-ai-provider-registry.test.mjs tests/wave5-app-panels-provenance.test.mjs tests/wave5-ui-workbench-css.test.mjs",
     "wiring:test": "node --test tests/browser-rtti-wiring.test.mjs tests/ui-wiring-completeness.test.mjs tests/dwarf-and-rename-wiring.test.mjs tests/cross-pr-wiring-consistency.test.mjs",
     "full-review:test": "node --test tests/full-review-track-01.test.mjs tests/full-review-track-02.test.mjs tests/full-review-track-03.test.mjs tests/full-review-track-04.test.mjs tests/full-review-track-05.test.mjs tests/full-review-track-06.test.mjs tests/full-review-track-07.test.mjs tests/full-review-track-08.test.mjs tests/full-review-track-09.test.mjs tests/full-review-track-10.test.mjs",
-    "differentiation:test": "node --test tests/live-propagation.test.mjs tests/hexdb-session-persistence.test.mjs tests/html-report-exporter.test.mjs tests/hex-ida-mcp.test.mjs tests/differentiation-integration.test.mjs"
+    "differentiation:test": "node --test tests/live-propagation.test.mjs tests/hexdb-session-persistence.test.mjs tests/html-report-exporter.test.mjs tests/hex-ida-mcp.test.mjs tests/differentiation-integration.test.mjs",
+    "audit:bainary-test": "node scripts/bainary-test-audit.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

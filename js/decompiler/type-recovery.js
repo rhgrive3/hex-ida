@@ -1179,11 +1179,12 @@ export function inferSemanticTypes(ir, model, opts = {}) {
     if (def.op === OP.PHI) return phiIncomingValues(def).some((a) => isFloatOrFloatChain(a, seen));
     return false;
   };
+  const isStateReadOfUninit = (v) => v?.def?.op === OP.MOV && v.def.extra?.stateRead != null && !valueOf(v.def.args?.[0])?.def;
   const findFpReturnVals = () => {
     for (const regName of fpCandidates) {
       const found = rets.map((r) => reachingRegisterTypeValue(ir, r, regName))
         .filter((value) => {
-          if (!value || !value.def) return false;
+          if (!value || !value.def || isStateReadOfUninit(value)) return false;
           if (regName === 'v0') return isFloatOrFloatChain(value);
           return true;
         });
@@ -1211,7 +1212,7 @@ export function inferSemanticTypes(ir, model, opts = {}) {
       vals = rets.map((r) => reachingRegisterTypeValue(ir, r, returnRegister))
         .filter((value) => {
           if (!value) return false;
-          if (value.def) return true;
+          if (value.def && !isStateReadOfUninit(value)) return true;
           if (ir.args?.get?.(returnRegister) === value && !value.clobbered) {
             return (value.uses || []).length > 0 || passThroughRegs.has(returnRegister);
           }
@@ -1231,7 +1232,6 @@ export function inferSemanticTypes(ir, model, opts = {}) {
       const maxGpRow = Math.max(...vals.map((v) => v.def?.row ?? -1));
       const maxFpRow = Math.max(...fpVals.map((v) => v.def?.row ?? -1));
       const allGpVoidCall = allGpFromHelperCall && vals.every((v) => knownCallSignature(calleeNameOf(v.def))?.retType === 'void');
-      const isStateReadOfUninit = (v) => v?.def?.op === OP.MOV && v.def.extra?.stateRead != null && !valueOf(v.def.args?.[0])?.def;
       const allGpUninitOrConst = vals.every((v) => {
         if (!v?.def || isStateReadOfUninit(v) || v.def.op === OP.CONST) return true;
         if (v.def.op !== OP.PHI) return false;

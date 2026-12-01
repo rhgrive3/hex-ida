@@ -7,7 +7,7 @@
  * construction (`textContent` only, never `innerHTML`).
  */
 
-import { pick } from '../i18n.js';
+import { pick, t } from '../i18n.js';
 
 export const SLICE_DIRECTIONS = Object.freeze(['backward', 'forward']);
 
@@ -293,13 +293,32 @@ export function renderSlicePanel(controller, options = {}) {
   const closeBtn = el('button', 'hex-drawer-close', '×');
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', pick('閉じる', 'Close'));
+  const prevFocus = doc.activeElement ?? null;
   let destroyed = false;
   let destroy = () => {};
-  closeBtn.addEventListener('click', () => {
+  const restoreFocusIfMissing = () => {
+    const active = doc.activeElement;
+    const lost = !active || active === doc.body || active === doc.documentElement || (typeof root.contains === 'function' && root.contains(active));
+    if (lost && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
+      try { prevFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+  };
+  const closeDrawer = () => {
     controller.close();
     destroy();
     if (typeof options.onClose === 'function') options.onClose();
-  }, { signal });
+    restoreFocusIfMissing();
+  };
+  closeBtn.addEventListener('click', closeDrawer, { signal });
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener('keydown', (ev) => {
+      if (ev?.isComposing || ev?.keyCode === 229) return;
+      if (ev?.key !== 'Escape' || ev.defaultPrevented) return;
+      if (!controller.getState().open) return;
+      ev.preventDefault?.();
+      closeDrawer();
+    }, { signal });
+  }
   header.appendChild(titleEl);
   header.appendChild(targetMeta);
   header.appendChild(closeBtn);
@@ -374,17 +393,26 @@ export function renderSlicePanel(controller, options = {}) {
     deobfOnlyCheck.checked = snap.filter.onlyDeobfuscated;
 
     if (snap.rootTarget) {
-      targetMeta.textContent = `${snap.rootTarget.varName || snap.rootTarget.expr} in ${snap.rootTarget.funcName} (${snap.rootTarget.va})`;
+      const targetName = snap.rootTarget.varName || snap.rootTarget.expr;
+      targetMeta.textContent = pick(
+        `${targetName}（${snap.rootTarget.funcName} / ${snap.rootTarget.va}）`,
+        `${targetName} in ${snap.rootTarget.funcName} (${snap.rootTarget.va})`,
+      );
     } else {
       targetMeta.textContent = '';
     }
 
     summaryBadge.textContent = snap.deobfSummary.total > 0
-      ? `Deobf overlays: ${snap.deobfSummary.total}`
-      : 'No deobf overlays';
+      ? t('slice.deobfOverlays', { n: snap.deobfSummary.total })
+      : t('slice.noDeobfOverlays');
 
     if (snap.budgetStatus.truncated) {
-      budgetBanner.textContent = `Budget cap reached (${snap.budgetStatus.visitedNodes}/${snap.budgetStatus.maxNodes} nodes, depth ${snap.budgetStatus.depth}/${snap.budgetStatus.maxDepth})`;
+      budgetBanner.textContent = t('slice.budgetCap', {
+        visited: snap.budgetStatus.visitedNodes,
+        max: snap.budgetStatus.maxNodes,
+        depth: snap.budgetStatus.depth,
+        maxDepth: snap.budgetStatus.maxDepth,
+      });
       budgetBanner.setAttribute('data-truncated', 'true');
     } else {
       budgetBanner.textContent = '';

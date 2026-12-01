@@ -52,10 +52,11 @@ const STRINGS = {
     /* ── 空の画面 ── */
     'empty.title': 'アプリの中身を、日本語で読む',
     'empty.text':
-      'iPhone / iPad アプリの実行ファイル（Mach-O）や\n' +
-      '生のバイナリの中身を、1 行ずつ日本語で説明します。\n' +
+      'iPhone / macOS の ARM64 実行ファイル（Mach-O）を中心に、\n' +
+      'ELF・生バイナリ（プレビュー）の中身を 1 行ずつ日本語で説明します。\n' +
       '\n' +
-      'ファイルは端末の中だけで解析され、どこにも送信されません。',
+      '解析は端末内で行われ、ファイル本体が自動で外部送信されることはありません。\n' +
+      '再開用に端末内へ一時保存されます（?ephemeral=1 で保存無効）。',
     'empty.firstTime': 'はじめての方へ：まずは「サンプルで練習する」がおすすめです。',
 
     /* ── 列見出し ── */
@@ -398,6 +399,22 @@ const STRINGS = {
     'xref.none': 'このセクションの中には見つかりませんでした。',
     'xref.count': '{n} か所から参照されています',
     'xref.hint': 'この場所へ飛んだり、この場所のアドレスを作ったりしている命令です。',
+    'btn.xrefs': '参照元',
+
+    /* ── クイックスタート・サンプル ── */
+    'quickstart.title': '{name} — クイックスタート',
+    'quickstart.dismiss': '閉じる',
+    'quickstart.dismissAria': 'クイックスタートを閉じる',
+    'quickstart.startByGoal': '目的から探す',
+    'quickstart.topClasses': '主なクラス・モジュール',
+    'quickstart.frequentFunctions': 'よく呼ばれる関数',
+    'sample.aboutTitle': 'サンプルの中身',
+    'sample.functionsInside': '入っている関数',
+
+    /* ── 値スライス ── */
+    'slice.deobfOverlays': '難読化解除: {n} 件',
+    'slice.noDeobfOverlays': '難読化解除なし',
+    'slice.budgetCap': '探索上限に到達 ({visited}/{max} ノード・深さ {depth}/{maxDepth})',
   },
 
   en: {
@@ -442,9 +459,10 @@ const STRINGS = {
 
     'empty.title': 'Read a binary in plain language',
     'empty.text':
-      'Open an iOS/macOS executable (Mach-O) or a raw binary and every\n' +
-      'instruction is explained line by line.\n' +
-      'Files are parsed on this device and never uploaded.',
+      'Focused on iOS/macOS ARM64 Mach-O executables, with preview support\n' +
+      'for ELF and raw binaries — explained instruction by instruction.\n' +
+      'Parsing runs locally on this device and files are never uploaded automatically.\n' +
+      'For resume, the file is cached locally in IndexedDB (use ?ephemeral=1 to disable).',
     'empty.firstTime': 'New to this? Start with “Try the sample”.',
 
     'col.address': 'ADDRESS',
@@ -762,14 +780,44 @@ const STRINGS = {
     'xref.none': 'Nothing in this section refers to it.',
     'xref.count': 'Referenced from {n} places',
     'xref.hint': 'Instructions that branch here, or that build this address.',
+    'btn.xrefs': 'Xrefs',
+
+    'quickstart.title': '{name} — Quick Start',
+    'quickstart.dismiss': 'Dismiss',
+    'quickstart.dismissAria': 'Dismiss quick start',
+    'quickstart.startByGoal': 'Start by goal',
+    'quickstart.topClasses': 'Top classes & modules',
+    'quickstart.frequentFunctions': 'Frequently called functions',
+    'sample.aboutTitle': 'About the sample',
+    'sample.functionsInside': 'Functions inside',
+
+    'slice.deobfOverlays': 'Deobf overlays: {n}',
+    'slice.noDeobfOverlays': 'No deobf overlays',
+    'slice.budgetCap': 'Budget cap reached ({visited}/{max} nodes, depth {depth}/{maxDepth})',
   },
 };
 
 let current = 'ja';
 
+function normalizeLang(l) {
+  if (typeof l !== 'string') return null;
+  const trimmed = l.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (Object.hasOwn(STRINGS, trimmed)) return trimmed;
+  const base = trimmed.split(/[-_]/)[0];
+  if (Object.hasOwn(STRINGS, base)) return base;
+  return null;
+}
+
 export function setLang(l) {
-  current = typeof l === 'string' && Object.hasOwn(STRINGS, l) ? l : 'ja';
-  uiRoot()?.setAttribute('lang', current);
+  current = normalizeLang(l) || 'ja';
+  const root = uiRoot();
+  if (root) {
+    root.setAttribute?.('lang', current);
+    if ('lang' in root && root.lang !== current) {
+      try { root.lang = current; } catch { /* read-only in custom mocks */ }
+    }
+  }
 }
 
 export function lang() { return current; }

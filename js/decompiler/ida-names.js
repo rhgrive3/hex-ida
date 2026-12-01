@@ -1,3 +1,4 @@
+import { namesScanHexFlagsWasm, namesIsSafePtrHexWasm } from './ida-stages-wasm-bridge.js';
 /**
  * IDA-style view: names, string literals and factual annotations.
  *
@@ -191,6 +192,8 @@ function hasWordPrefix(code, prefix) {
  * with zero allocations so downstream regexes only run when a matching width exists.
  */
 function scanHexFlags(code) {
+  const wasmFlags = namesScanHexFlagsWasm(code);
+  if (wasmFlags !== null) return wasmFlags;
   let pos = code.indexOf('0x');
   let upperPos = code.indexOf('0X');
   if (pos === -1 && upperPos === -1) return 0;
@@ -543,6 +546,8 @@ function normalizeRegStackComment(cmt) {
 
 /** True when a bare hex literal at `[start, end)` sits in a safe pointer context. O(1). */
 function isSafePointerHexContext(code, start, end) {
+  const wasmOk = namesIsSafePtrHexWasm(code, start, end);
+  if (wasmOk !== null) return wasmOk;
   let li = start - 1;
   while (li >= 0 && isSpaceCode(code.charCodeAt(li))) li--;
   let ri = end;

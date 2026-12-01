@@ -1,0 +1,1192 @@
+#include "hex_bridge_phase1.hpp"
+
+namespace {
+
+inline uint32_t read_u32_le(const uint8_t* p, uint32_t off) noexcept {
+  return static_cast<uint32_t>(p[off])
+       | (static_cast<uint32_t>(p[off + 1u]) << 8)
+       | (static_cast<uint32_t>(p[off + 2u]) << 16)
+       | (static_cast<uint32_t>(p[off + 3u]) << 24);
+}
+
+inline bool is_ascii_ws(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+inline bool is_ascii_digit(char c) noexcept {
+  return c >= '0' && c <= '9';
+}
+
+inline bool is_ascii_alpha(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+inline bool is_ident_start(char c) noexcept {
+  return is_ascii_alpha(c) || c == '_';
+}
+
+inline bool is_ident_char(char c) noexcept {
+  return is_ident_start(c) || is_ascii_digit(c);
+}
+
+inline char to_lower_ascii(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline bool eq_bytes(const char* a, uint32_t alen, const char* b, uint32_t blen) noexcept {
+  if (alen != blen) return false;
+  for (uint32_t i = 0; i < alen; ++i) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+inline bool eq_lit(const char* a, uint32_t alen, const char* lit) noexcept {
+  uint32_t i = 0;
+  while (lit[i] != '\0') {
+    if (i >= alen || a[i] != lit[i]) return false;
+    ++i;
+  }
+  return i == alen;
+}
+
+inline bool eq_lit_icase(const char* a, uint32_t alen, const char* lit) noexcept {
+  uint32_t i = 0;
+  while (lit[i] != '\0') {
+    if (i >= alen || to_lower_ascii(a[i]) != to_lower_ascii(lit[i])) return false;
+    ++i;
+  }
+  return i == alen;
+}
+
+inline bool starts_with_lit(const char* a, uint32_t alen, const char* lit) noexcept {
+  uint32_t i = 0;
+  while (lit[i] != '\0') {
+    if (i >= alen || a[i] != lit[i]) return false;
+    ++i;
+  }
+  return true;
+}
+
+inline bool starts_with_lit_icase(const char* a, uint32_t alen, const char* lit) noexcept {
+  uint32_t i = 0;
+  while (lit[i] != '\0') {
+    if (i >= alen || to_lower_ascii(a[i]) != to_lower_ascii(lit[i])) return false;
+    ++i;
+  }
+  return true;
+}
+
+inline bool contains_lit(const char* a, uint32_t alen, const char* lit) noexcept {
+  uint32_t llen = 0;
+  while (lit[llen] != '\0') ++llen;
+  if (llen == 0u || llen > alen) return false;
+  for (uint32_t i = 0; i <= alen - llen; ++i) {
+    bool ok = true;
+    for (uint32_t j = 0; j < llen; ++j) {
+      if (a[i + j] != lit[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+inline void trim_span(const char* s, uint32_t& lo, uint32_t& hi) noexcept {
+  while (lo < hi && is_ascii_ws(s[lo])) ++lo;
+  while (hi > lo && is_ascii_ws(s[hi - 1u])) --hi;
+}
+
+// Check if trimmed statement matches:
+//   /^(?:case\b[^:]*|default|[A-Za-z_][A-Za-z0-9_]*):\s*$/
+bool is_label_stmt(const char* s, uint32_t len) noexcept {
+  if (len < 2u || s[len - 1u] != ':') return false;
+  if (starts_with_lit(s, len, "case") && len > 4u && !is_ident_char(s[4])) {
+    for (uint32_t i = 4u; i + 1u < len; ++i) {
+      if (s[i] == ':') return false;
+    }
+    return true;
+  }
+  if (eq_lit(s, len, "default:")) return true;
+  if (!is_ident_start(s[0])) return false;
+  for (uint32_t i = 1u; i + 1u < len; ++i) {
+    if (!is_ident_char(s[i])) return false;
+  }
+  return true;
+}
+
+// Check if trimmed statement matches prior call barrier in inferCallerDefinedArgRegs:
+//   (!contains("__hex_") && (sub_<HEX>|<ident>)(...);) || )(...);
+// When implicit_semi is true, the statement is an inline prefix segment without trailing ';'.
+bool is_prior_call_stmt(const char* s, uint32_t len, bool implicit_semi) noexcept {
+  uint32_t p = len;
+  if (!implicit_semi) {
+    if (len < 4u || s[len - 1u] != ';') return false;
+    p = len - 1u;
+  } else {
+    if (len < 3u) return false;
+  }
+  while (p > 0u && is_ascii_ws(s[p - 1u])) --p;
+  if (p == 0u || s[p - 1u] != ')') return false;
+  --p;  // at ')'
+  int32_t depth = 1;
+  while (p > 0u && depth > 0) {
+    --p;
+    if (s[p] == ';') return false;
+    if (s[p] == ')') ++depth;
+    else if (s[p] == '(') --depth;
+  }
+  if (depth != 0) return false;
+  while (p > 0u && is_ascii_ws(s[p - 1u])) --p;
+  if (p == 0u) return false;
+  if (s[p - 1u] == ')') return true;
+  if (contains_lit(s, len, "__hex_")) return false;
+  if (!is_ident_char(s[p - 1u])) return false;
+  uint32_t id_start = p - 1u;
+  while (id_start > 0u && is_ident_char(s[id_start - 1u])) --id_start;
+  return is_ident_start(s[id_start]);
+}
+
+// Process one trimmed statement for inferCallerDefinedArgRegs.
+// Returns true to STOP backward scanning.
+bool process_caller_stmt(
+    const char* s,
+    uint32_t len,
+    int32_t& max_int,
+    int32_t& max_fp,
+    bool implicit_semi) noexcept {
+  if (len == 0u) return false;
+  // Exact-statement `{` or `}` barrier (matches JS `trimmed === '{' || trimmed === '}'`)
+  if (eq_lit(s, len, "{") || eq_lit(s, len, "}")) return true;
+  if (starts_with_lit(s, len, "return ") || starts_with_lit(s, len, "goto ") ||
+      eq_lit(s, len, implicit_semi ? "break" : "break;") || is_label_stmt(s, len)) {
+    return true;
+  }
+  if (is_prior_call_stmt(s, len, implicit_semi)) {
+    if (len >= 3u && s[0] == 'x' && s[1] == '0') {
+      uint32_t p = 2u;
+      while (p < len && is_ascii_ws(s[p])) ++p;
+      if (p < len && s[p] == '=' && (p + 1u >= len || s[p + 1u] != '=')) {
+        if (max_int < 0) max_int = 0;
+      }
+    }
+    if (len >= 3u && s[0] == 'd' && s[1] == '0') {
+      uint32_t p = 2u;
+      while (p < len && is_ascii_ws(s[p])) ++p;
+      if (p < len && s[p] == '=' && (p + 1u >= len || s[p + 1u] != '=')) {
+        if (max_fp < 0) max_fp = 0;
+      }
+    }
+    return true;
+  }
+  if (len >= 3u && (s[0] == 'x' || s[0] == 'd') && s[1] >= '0' && s[1] <= '7') {
+    uint32_t p = 2u;
+    while (p < len && is_ascii_ws(s[p])) ++p;
+    if (p < len && s[p] == '=' && (p + 1u >= len || s[p + 1u] != '=')) {
+      int32_t k = static_cast<int32_t>(s[1] - '0');
+      if (s[0] == 'x') {
+        if (k > max_int) max_int = k;
+      } else {
+        if (k > max_fp) max_fp = k;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+// Find matching '(' for closing ')' at s[close_idx], skipping strings, chars, and /* ... */.
+// Returns open index or UINT32_MAX if unmatched.
+uint32_t find_matching_open_paren(const char* s, uint32_t lo, uint32_t close_idx) noexcept {
+  // Scan forward from lo to close_idx tracking paren stack depths on a tiny stack?
+  // Even simpler: forward scan recording the open_idx for each depth up to 64.
+  uint32_t stack[64];
+  uint32_t sp = 0u;
+  bool in_str = false;
+  bool in_chr = false;
+  bool in_blk = false;
+  for (uint32_t i = lo; i <= close_idx; ++i) {
+    char c = s[i];
+    if (in_blk) {
+      if (c == '*' && i + 1u <= close_idx && s[i + 1u] == '/') {
+        in_blk = false;
+        ++i;
+      }
+      continue;
+    }
+    if (in_str) {
+      if (c == '\\' && i + 1u <= close_idx) { ++i; continue; }
+      if (c == '"') in_str = false;
+      continue;
+    }
+    if (in_chr) {
+      if (c == '\\' && i + 1u <= close_idx) { ++i; continue; }
+      if (c == '\'') in_chr = false;
+      continue;
+    }
+    if (c == '/' && i + 1u <= close_idx && s[i + 1u] == '*') {
+      in_blk = true;
+      ++i;
+      continue;
+    }
+    if (c == '"') { in_str = true; continue; }
+    if (c == '\'') { in_chr = true; continue; }
+    if (c == '(') {
+      if (sp < 64u) stack[sp] = i;
+      ++sp;
+    } else if (c == ')') {
+      if (sp == 0u) return UINT32_MAX;
+      --sp;
+      if (i == close_idx) {
+        return (sp < 64u) ? stack[sp] : UINT32_MAX;
+      }
+    }
+  }
+  return UINT32_MAX;
+}
+
+// Check if a trimmed prefix before `return` is a braceless control header or switch label:
+//   - `} else`, `else`
+//   - `} else if (...)`, `else if (...)`, `if (...)`, `while (...)`, `for (...)`, `if (a) if (b)`
+//   - `case ...:` or `default:` (only when wrap_case_labels is true)
+bool needs_brace_wrap_for_prefix(const char* s, uint32_t lo, uint32_t hi, bool wrap_case_labels) noexcept {
+  trim_span(s, lo, hi);
+  // Strip trailing `/* ... */` comments
+  while (hi >= lo + 4u && s[hi - 2u] == '*' && s[hi - 1u] == '/') {
+    uint32_t k = hi - 2u;
+    bool found = false;
+    while (k >= lo + 2u) {
+      if (s[k - 2u] == '/' && s[k - 1u] == '*') {
+        hi = k - 2u;
+        trim_span(s, lo, hi);
+        found = true;
+        break;
+      }
+      --k;
+    }
+    if (!found) break;
+  }
+  if (lo >= hi) return false;
+  uint32_t len = hi - lo;
+  const char* p = s + lo;
+
+  // Trailing `else` (at start or preceded by whitespace, `}`, `;`, `:`)
+  if (len >= 4u && p[len - 4u] == 'e' && p[len - 3u] == 'l' && p[len - 2u] == 's' && p[len - 1u] == 'e') {
+    if (len == 4u || is_ascii_ws(p[len - 5u]) || p[len - 5u] == '}' || p[len - 5u] == ';' || p[len - 5u] == ':') {
+      return true;
+    }
+  }
+
+  // `case ...:` / `default:`
+  if (wrap_case_labels && p[len - 1u] == ':') {
+    // Check `default :`
+    uint32_t cpos = len - 1u;
+    while (cpos > 0u && is_ascii_ws(p[cpos - 1u])) --cpos;
+    if (cpos >= 7u && eq_lit(p + cpos - 7u, 7u, "default") &&
+        (cpos == 7u || !is_ident_char(p[cpos - 8u]))) {
+      return true;
+    }
+    if (starts_with_lit(p, len, "case") && len > 4u && !is_ident_char(p[4])) {
+      return true;
+    }
+  }
+
+  // Trailing `if (...)`, `else if (...)`, `while (...)`, `for (...)`
+  if (p[len - 1u] != ')') return false;
+  uint32_t open_rel = find_matching_open_paren(p, 0u, len - 1u);
+  if (open_rel == UINT32_MAX) return false;
+
+  // Walk backwards over whitespace before '(' to find keyword
+  uint32_t kw_hi = open_rel;
+  while (kw_hi > 0u && is_ascii_ws(p[kw_hi - 1u])) --kw_hi;
+  if (kw_hi < 2u) return false;
+
+  auto is_boundary_before = [&](uint32_t pos) noexcept -> bool {
+    if (pos == 0u) return true;
+    char ch = p[pos - 1u];
+    return is_ascii_ws(ch) || ch == '}' || ch == ';' || ch == ':' || ch == ')';
+  };
+
+  if (kw_hi >= 2u && p[kw_hi - 2u] == 'i' && p[kw_hi - 1u] == 'f' && is_boundary_before(kw_hi - 2u)) {
+    return true;
+  }
+  if (kw_hi >= 5u && eq_lit(p + kw_hi - 5u, 5u, "while") && is_boundary_before(kw_hi - 5u)) {
+    return true;
+  }
+  if (kw_hi >= 3u && eq_lit(p + kw_hi - 3u, 3u, "for") && is_boundary_before(kw_hi - 3u)) {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+extern "C" {
+
+// ============================================================================
+// 1. hex_scan_arm64_entry_arg_regs
+// ============================================================================
+HEX_WASM_EXPORT("hex_scan_arm64_entry_arg_regs")
+uint32_t hex_scan_arm64_entry_arg_regs(const uint8_t* code, uint32_t byte_len) {
+  if (!code || byte_len < 4u) return 0u;
+  uint32_t word_count = byte_len >> 2;
+  if (word_count > 64u) word_count = 64u;
+
+  uint32_t written_int = 0u;
+  uint32_t read_int = 0u;
+  uint32_t written_fp = 0u;
+  uint32_t read_fp = 0u;
+  uint32_t decoded = 0u;
+  bool is_tail_thunk = false;
+
+  auto mark_read_int = [&](uint32_t r) noexcept {
+    if (r <= 7u && (written_int & (1u << r)) == 0u) read_int |= (1u << r);
+  };
+  auto mark_write_int = [&](uint32_t r) noexcept {
+    if (r <= 7u) written_int |= (1u << r);
+  };
+  auto mark_read_fp = [&](uint32_t r) noexcept {
+    if (r <= 7u && (written_fp & (1u << r)) == 0u) read_fp |= (1u << r);
+  };
+  auto mark_write_fp = [&](uint32_t r) noexcept {
+    if (r <= 7u) written_fp |= (1u << r);
+  };
+
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    const uint32_t w = read_u32_le(code, i * 4u);
+    if (w == 0u || w == 0xFFFFFFFFu) break;
+
+    if ((w & 0xFFFFF01Fu) == 0xD503201Fu) {
+      decoded += 1u;
+      continue;
+    }
+
+    if ((w & 0xFFFFFC1Fu) == 0xD61F0000u ||
+        (w & 0xFFFFF81Fu) == 0xD61F081Fu ||
+        (w & 0xFFFFF800u) == 0xD71F0800u ||
+        (w & 0xFFFFFC1Fu) == 0xD63F0000u ||
+        (w & 0xFFFFF81Fu) == 0xD63F081Fu ||
+        (w & 0xFFFFF800u) == 0xD73F0800u ||
+        (w & 0xFC000000u) == 0x14000000u) {
+      if (read_int == 0u && read_fp == 0u) return 0u;
+      is_tail_thunk = true;
+      decoded += 1u;
+      break;
+    }
+
+    if ((w & 0xFC000000u) == 0x94000000u) {
+      if (read_int == 0u && read_fp == 0u && (written_int & 0xFFu) == 0u && (written_fp & 0xFFu) == 0u) {
+        return 0u;
+      }
+      decoded += 1u;
+      break;
+    }
+
+    if (w == 0xD65F03C0u || w == 0xD65F0BFFu || w == 0xD65F0FFFu) {
+      decoded += 1u;
+      break;
+    }
+
+    const uint32_t rd = w & 0x1Fu;
+    const uint32_t rn = (w >> 5) & 0x1Fu;
+    const uint32_t rm = (w >> 16) & 0x1Fu;
+    const uint32_t ra = (w >> 10) & 0x1Fu;
+    const uint32_t op0 = (w >> 25) & 0x0Fu;
+
+    if ((op0 & 0x0Eu) == 0x08u && ((w >> 24) & 0x1Fu) == 0x10u) {
+      mark_write_int(rd);
+      decoded += 1u;
+      continue;
+    }
+
+    if ((op0 & 0x0Eu) == 0x08u) {
+      const uint32_t op23_25 = (w >> 23) & 0x07u;
+      if (op23_25 == 2u || op23_25 == 3u) {
+        mark_read_int(rn);
+        mark_write_int(rd);
+      } else if (op23_25 == 4u) {
+        mark_read_int(rn);
+        mark_write_int(rd);
+      } else if (op23_25 == 5u) {
+        const uint32_t opc = (w >> 29) & 3u;
+        if (opc == 3u) mark_read_int(rd);
+        mark_write_int(rd);
+      } else if (op23_25 == 6u || op23_25 == 7u) {
+        mark_read_int(rn);
+        if (op23_25 == 7u) mark_read_int(rm);
+        mark_write_int(rd);
+      }
+      decoded += 1u;
+      continue;
+    }
+
+    if ((op0 & 0x0Eu) == 0x0Au) {
+      const uint32_t top = (w >> 24) & 0x7Fu;
+      if (top == 0x34u || top == 0x35u || top == 0x36u || top == 0x37u) {
+        mark_read_int(rd);
+      }
+      decoded += 1u;
+      continue;
+    }
+
+    if ((op0 & 0x05u) == 0x04u) {
+      const uint32_t is_fp = (w >> 26) & 1u;
+      const uint32_t op28_29 = (w >> 28) & 3u;
+      const uint32_t op23_25 = (w >> 23) & 7u;
+      if (op28_29 == 2u && (op23_25 <= 3u || op23_25 == 5u)) {
+        const uint32_t is_load = (w >> 22) & 1u;
+        const uint32_t rt2 = (w >> 10) & 0x1Fu;
+        mark_read_int(rn);
+        if (is_load) {
+          if (is_fp) { mark_write_fp(rd); mark_write_fp(rt2); }
+          else { mark_write_int(rd); mark_write_int(rt2); }
+        } else {
+          if (is_fp) { mark_read_fp(rd); mark_read_fp(rt2); }
+          else { mark_read_int(rd); mark_read_int(rt2); }
+        }
+      } else if (op28_29 == 3u) {
+        const uint32_t is_store = (((w >> 22) & 3u) == 0u) ? 1u : 0u;
+        mark_read_int(rn);
+        if (is_store) {
+          if (is_fp) mark_read_fp(rd);
+          else mark_read_int(rd);
+        } else {
+          if (is_fp) mark_write_fp(rd);
+          else mark_write_int(rd);
+        }
+      }
+      decoded += 1u;
+      continue;
+    }
+
+    if ((op0 & 0x07u) == 0x05u) {
+      const uint32_t op21_24 = (w >> 21) & 0x0Fu;
+      const uint32_t op28 = (w >> 28) & 1u;
+      if (op28 == 1u && (op21_24 & 0x08u) == 0x08u) {
+        mark_read_int(rn);
+        mark_read_int(rm);
+        mark_read_int(ra);
+        mark_write_int(rd);
+      } else {
+        mark_read_int(rn);
+        mark_read_int(rm);
+        mark_write_int(rd);
+      }
+      decoded += 1u;
+      continue;
+    }
+
+    if ((w & 0x9F000400u) == 0x0F000400u) {
+      mark_write_fp(rd);
+      decoded += 1u;
+      continue;
+    }
+    if ((w & 0xBFE0FC00u) == 0x2E201C00u && rn == rm) {
+      mark_write_fp(rd);
+      decoded += 1u;
+      continue;
+    }
+
+    if ((op0 & 0x07u) == 0x07u && ((w >> 24) & 0x1Fu) == 0x1Eu) {
+      const uint32_t bit21 = (w >> 21) & 1u;
+      const uint32_t op16_20 = (w >> 16) & 0x1Fu;
+      const uint32_t op10_15 = (w >> 10) & 0x3Fu;
+      if (bit21 == 1u && (op10_15 & 3u) == 0u) {
+        const uint32_t opcode = op16_20 & 7u;
+        if (opcode == 2u || opcode == 3u || opcode == 7u) {
+          mark_read_int(rn);
+          mark_write_fp(rd);
+        } else {
+          mark_read_fp(rn);
+          mark_write_int(rd);
+        }
+      } else if (bit21 == 1u && (op10_15 & 0x0Fu) == 0x08u) {
+        mark_read_fp(rn);
+        if ((rd & 8u) == 0u) mark_read_fp(rm);
+      } else if (bit21 == 1u && (op10_15 & 3u) == 2u) {
+        mark_read_fp(rn);
+        mark_read_fp(rm);
+        mark_write_fp(rd);
+      } else {
+        mark_read_fp(rn);
+        mark_write_fp(rd);
+      }
+      decoded += 1u;
+      continue;
+    }
+
+    decoded += 1u;
+  }
+
+  if (decoded == 0u) return 0u;
+  return HEX_SCAN_ARG_VALID_BIT
+       | (read_int & 0xFFu)
+       | ((read_fp & 0xFFu) << 8)
+       | (is_tail_thunk ? HEX_SCAN_ARG_TAIL_THUNK_BIT : 0u);
+}
+
+// ============================================================================
+// 2. hex_infer_caller_arg_regs
+// ============================================================================
+HEX_WASM_EXPORT("hex_infer_caller_arg_regs")
+uint32_t hex_infer_caller_arg_regs(
+    const char* c_text_utf8,
+    uint32_t c_text_len,
+    uint32_t call_byte_offset) {
+  if (!c_text_utf8 || c_text_len == 0u || call_byte_offset > c_text_len) return 0u;
+
+  int32_t max_int = -1;
+  int32_t max_fp = -1;
+  bool stopped = false;
+
+  uint32_t line_start = call_byte_offset;
+  while (line_start > 0u && c_text_utf8[line_start - 1u] != '\n') --line_start;
+
+  // 1. Inline prefix statements on the same line before call_byte_offset (no arbitrary 512B cap)
+  if (call_byte_offset > line_start) {
+    uint32_t pref_lo = line_start;
+    const uint32_t pref_hi = call_byte_offset;
+    for (uint32_t k = pref_hi; k > pref_lo; --k) {
+      if (c_text_utf8[k - 1u] == '{') {
+        pref_lo = k;
+        break;
+      }
+    }
+    uint32_t seg_end = pref_hi;
+    while (seg_end > pref_lo && !stopped) {
+      uint32_t seg_start = seg_end;
+      while (seg_start > pref_lo && c_text_utf8[seg_start - 1u] != ';') --seg_start;
+      uint32_t tlo = seg_start;
+      uint32_t thi = seg_end;
+      trim_span(c_text_utf8, tlo, thi);
+      if (thi > tlo) {
+        if (process_caller_stmt(c_text_utf8 + tlo, thi - tlo, max_int, max_fp, /*implicit_semi=*/true)) {
+          stopped = true;
+        }
+      }
+      if (seg_start <= pref_lo) break;
+      seg_end = seg_start - 1u;
+    }
+  }
+
+  // 2. Walk up to 16 preceding lines backward
+  uint32_t cur_end = line_start;
+  for (uint32_t lines_back = 0u; lines_back < 16u && cur_end > 0u && !stopped; ++lines_back) {
+    uint32_t prev_hi = cur_end - 1u;
+    if (prev_hi > 0u && c_text_utf8[prev_hi - 1u] == '\r') --prev_hi;
+    uint32_t prev_lo = cur_end - 1u;
+    while (prev_lo > 0u && c_text_utf8[prev_lo - 1u] != '\n') --prev_lo;
+
+    uint32_t tlo = prev_lo;
+    uint32_t thi = prev_hi;
+    trim_span(c_text_utf8, tlo, thi);
+    if (thi > tlo) {
+      if (process_caller_stmt(c_text_utf8 + tlo, thi - tlo, max_int, max_fp, /*implicit_semi=*/false)) {
+        stopped = true;
+      }
+    }
+    cur_end = prev_lo;
+  }
+
+  const uint32_t int_count = (max_int >= 0) ? static_cast<uint32_t>(max_int + 1) : 0u;
+  const uint32_t fp_count = (max_fp >= 0) ? static_cast<uint32_t>(max_fp + 1) : 0u;
+  const uint32_t found = (max_int >= 0 || max_fp >= 0) ? HEX_CALLER_ARG_FOUND_BIT : 0u;
+  return (int_count & 0xFFu) | ((fp_count & 0xFFu) << 8) | found;
+}
+
+// ============================================================================
+// 3. hex_parse_format_specifiers
+// ============================================================================
+HEX_WASM_EXPORT("hex_parse_format_specifiers")
+int32_t hex_parse_format_specifiers(
+    const uint8_t* fmt_utf8,
+    uint32_t fmt_len,
+    uint32_t flags,
+    uint8_t* out_kinds,
+    uint32_t out_cap,
+    uint32_t* out_total_count,
+    uint32_t* out_status_flags) {
+  if ((fmt_len > 0u && !fmt_utf8) || (out_cap > 0u && !out_kinds)) {
+    return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+  }
+  if (out_cap > 0x7FFFFFFFu) out_cap = 0x7FFFFFFFu;
+
+  const bool is_scanf = (flags & HEX_FMT_FLAG_SCANF) != 0u;
+  const bool allow_objc_at = (flags & HEX_FMT_FLAG_ALLOW_OBJC_AT) != 0u;
+  const bool darwin_stack = (flags & HEX_FMT_FLAG_DARWIN_ARM64_STK) != 0u;
+
+  uint32_t status = darwin_stack ? HEX_FMT_STATUS_DARWIN_STACK : 0u;
+  uint32_t seq_count = 0u;
+  bool seen_positional = false;
+  bool seen_sequential = false;
+
+  constexpr uint32_t kMaxPosSlots = 64u;
+  uint8_t pos_slots[kMaxPosSlots];
+  for (uint32_t k = 0u; k < kMaxPosSlots; ++k) pos_slots[k] = HEX_FMT_ARG_NONE;
+  uint32_t max_pos_idx = 0u;
+
+  auto emit_seq = [&](uint8_t kind) noexcept {
+    seen_sequential = true;
+    if (seq_count < out_cap) {
+      out_kinds[seq_count] = kind;
+    } else {
+      status |= HEX_FMT_STATUS_OVERFLOW_CAP;
+    }
+    ++seq_count;
+  };
+
+  auto emit_pos = [&](uint32_t one_based_idx, uint8_t kind) noexcept {
+    seen_positional = true;
+    status |= HEX_FMT_STATUS_HAS_POSITIONAL;
+    if (one_based_idx == 0u) {
+      status |= HEX_FMT_STATUS_MALFORMED;
+      return;
+    }
+    if (one_based_idx > kMaxPosSlots) {
+      status |= HEX_FMT_STATUS_MALFORMED | HEX_FMT_STATUS_OVERFLOW_CAP;
+      return;
+    }
+    pos_slots[one_based_idx - 1u] = kind;
+    if (one_based_idx > max_pos_idx) max_pos_idx = one_based_idx;
+  };
+
+  uint32_t i = 0u;
+  while (i < fmt_len) {
+    if (fmt_utf8[i] == 0u) break;
+    if (fmt_utf8[i] != '%') {
+      ++i;
+      continue;
+    }
+    ++i;
+    if (i >= fmt_len || fmt_utf8[i] == 0u) {
+      status |= HEX_FMT_STATUS_TRUNCATED;
+      break;
+    }
+    if (fmt_utf8[i] == '%') {
+      ++i;
+      continue;
+    }
+
+    if (is_scanf) {
+      bool suppressed = false;
+      if (fmt_utf8[i] == '*') {
+        suppressed = true;
+        ++i;
+      }
+      while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') ++i;
+      while (i < fmt_len) {
+        uint8_t c = fmt_utf8[i];
+        if (c == 'h' || c == 'l' || c == 'j' || c == 'z' || c == 't' || c == 'L') ++i;
+        else break;
+      }
+      if (i >= fmt_len || fmt_utf8[i] == 0u) {
+        status |= HEX_FMT_STATUS_TRUNCATED;
+        break;
+      }
+      uint8_t conv = fmt_utf8[i++];
+      if (conv == '[') {
+        if (i < fmt_len && fmt_utf8[i] == '^') ++i;
+        if (i < fmt_len && fmt_utf8[i] == ']') ++i;
+        bool closed = false;
+        while (i < fmt_len && fmt_utf8[i] != 0u) {
+          if (fmt_utf8[i] == ']') { ++i; closed = true; break; }
+          ++i;
+        }
+        if (!closed) {
+          status |= HEX_FMT_STATUS_TRUNCATED;
+          break;
+        }
+      }
+      if (!suppressed) {
+        emit_seq(HEX_FMT_ARG_PTR_VOID);
+      }
+      continue;
+    }
+
+    uint32_t pos_arg_idx = 0u;
+    if (i < fmt_len && fmt_utf8[i] >= '1' && fmt_utf8[i] <= '9') {
+      uint32_t save_i = i;
+      uint32_t val = 0u;
+      while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') {
+        if (val < 1000u) val = val * 10u + static_cast<uint32_t>(fmt_utf8[i] - '0');
+        ++i;
+      }
+      if (i < fmt_len && fmt_utf8[i] == '$') {
+        pos_arg_idx = val;
+        ++i;
+      } else {
+        i = save_i;
+      }
+    }
+
+    while (i < fmt_len) {
+      uint8_t c = fmt_utf8[i];
+      if (c == '-' || c == '+' || c == ' ' || c == '#' || c == '0' || c == '\'') ++i;
+      else break;
+    }
+
+    if (i < fmt_len && fmt_utf8[i] == '*') {
+      ++i;
+      uint32_t w_pos = 0u;
+      if (i < fmt_len && fmt_utf8[i] >= '1' && fmt_utf8[i] <= '9') {
+        uint32_t save_i = i;
+        uint32_t val = 0u;
+        while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') {
+          if (val < 1000u) val = val * 10u + static_cast<uint32_t>(fmt_utf8[i] - '0');
+          ++i;
+        }
+        if (i < fmt_len && fmt_utf8[i] == '$') {
+          w_pos = val;
+          ++i;
+        } else {
+          i = save_i;
+        }
+      }
+      if (w_pos > 0u) emit_pos(w_pos, HEX_FMT_ARG_INT32);
+      else emit_seq(HEX_FMT_ARG_INT32);
+    } else {
+      while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') ++i;
+    }
+
+    if (i < fmt_len && fmt_utf8[i] == '.') {
+      ++i;
+      if (i < fmt_len && fmt_utf8[i] == '*') {
+        ++i;
+        uint32_t p_pos = 0u;
+        if (i < fmt_len && fmt_utf8[i] >= '1' && fmt_utf8[i] <= '9') {
+          uint32_t save_i = i;
+          uint32_t val = 0u;
+          while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') {
+            if (val < 1000u) val = val * 10u + static_cast<uint32_t>(fmt_utf8[i] - '0');
+            ++i;
+          }
+          if (i < fmt_len && fmt_utf8[i] == '$') {
+            p_pos = val;
+            ++i;
+          } else {
+            i = save_i;
+          }
+        }
+        if (p_pos > 0u) emit_pos(p_pos, HEX_FMT_ARG_INT32);
+        else emit_seq(HEX_FMT_ARG_INT32);
+      } else {
+        while (i < fmt_len && fmt_utf8[i] >= '0' && fmt_utf8[i] <= '9') ++i;
+      }
+    }
+
+    bool is_wide = false;
+    while (i < fmt_len) {
+      uint8_t c = fmt_utf8[i];
+      if (c == 'h' || c == 'l' || c == 'j' || c == 'z' || c == 't' || c == 'L') {
+        if (c == 'l' || c == 'j' || c == 'z' || c == 't') is_wide = true;
+        ++i;
+      } else {
+        break;
+      }
+    }
+
+    if (i >= fmt_len || fmt_utf8[i] == 0u) {
+      status |= HEX_FMT_STATUS_TRUNCATED;
+      break;
+    }
+
+    const uint8_t conv = fmt_utf8[i++];
+    uint8_t arg_kind = HEX_FMT_ARG_NONE;
+    if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+        conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
+      arg_kind = HEX_FMT_ARG_FP64;
+    } else if (conv == 's') {
+      arg_kind = HEX_FMT_ARG_PTR_CSTR;
+    } else if (conv == 'p') {
+      arg_kind = HEX_FMT_ARG_PTR_VOID;
+    } else if (conv == 'd' || conv == 'i' || conv == 'o' ||
+               conv == 'u' || conv == 'x' || conv == 'X' || conv == 'c') {
+      arg_kind = is_wide ? HEX_FMT_ARG_INT64 : HEX_FMT_ARG_INT32;
+    } else if (conv == 'n') {
+      arg_kind = HEX_FMT_ARG_PTR_INT;
+    } else if (conv == '@' && allow_objc_at) {
+      arg_kind = HEX_FMT_ARG_OBJC_ID;
+    } else if (conv == '%') {
+      if (pos_arg_idx > 0u) status |= HEX_FMT_STATUS_MALFORMED;
+      continue;
+    } else {
+      status |= HEX_FMT_STATUS_MALFORMED;
+      continue;
+    }
+
+    if (pos_arg_idx > 0u) emit_pos(pos_arg_idx, arg_kind);
+    else emit_seq(arg_kind);
+  }
+
+  uint32_t total = seq_count;
+  uint32_t written = (seq_count < out_cap) ? seq_count : out_cap;
+
+  if (seen_positional) {
+    if (seen_sequential) status |= HEX_FMT_STATUS_MALFORMED;
+    total = max_pos_idx;
+    written = (max_pos_idx < out_cap) ? max_pos_idx : out_cap;
+    if (max_pos_idx > out_cap) status |= HEX_FMT_STATUS_OVERFLOW_CAP;
+    for (uint32_t k = 0u; k < max_pos_idx; ++k) {
+      if (pos_slots[k] == HEX_FMT_ARG_NONE) {
+        status |= HEX_FMT_STATUS_POSITIONAL_HOLE;
+        if (k < written) out_kinds[k] = HEX_FMT_ARG_INT64;
+      } else if (k < written) {
+        out_kinds[k] = pos_slots[k];
+      }
+    }
+  }
+
+  if (out_total_count) *out_total_count = total;
+  if (out_status_flags) *out_status_flags = status;
+  return static_cast<int32_t>(written);
+}
+
+// ============================================================================
+// 4. hex_rewrite_void_tail_returns (multi-line emission preserves isSimpleStmt)
+// ============================================================================
+HEX_WASM_EXPORT("hex_rewrite_void_tail_returns")
+HexStatus hex_rewrite_void_tail_returns(
+    const char* src_utf8, uint32_t src_len,
+    const char* old_call_utf8, uint32_t old_call_len,
+    const char* new_call_utf8, uint32_t new_call_len,
+    const char* tail_ret_utf8, uint32_t tail_ret_len,
+    uint32_t flags,
+    char* out_buf, uint32_t out_cap,
+    uint32_t* out_len) {
+  if (!out_len || (src_len > 0u && !src_utf8) || (old_call_len > 0u && !old_call_utf8) ||
+      (new_call_len > 0u && !new_call_utf8) || (tail_ret_len > 0u && !tail_ret_utf8) ||
+      (out_cap > 0u && !out_buf)) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  while (old_call_len > 0u && (is_ascii_ws(old_call_utf8[old_call_len - 1u]) || old_call_utf8[old_call_len - 1u] == ';')) {
+    --old_call_len;
+  }
+  while (new_call_len > 0u && (is_ascii_ws(new_call_utf8[new_call_len - 1u]) || new_call_utf8[new_call_len - 1u] == ';')) {
+    --new_call_len;
+  }
+
+  const bool wrap_case = (flags & HEX_VOID_TAIL_FLAG_WRAP_CASE_LABELS) != 0u;
+  uint32_t dst = 0u;
+
+  auto append_bytes = [&](const char* p, uint32_t n) noexcept -> bool {
+    if (n > out_cap - dst) return false;
+    for (uint32_t k = 0u; k < n; ++k) out_buf[dst + k] = p[k];
+    dst += n;
+    return true;
+  };
+  auto append_char = [&](char c) noexcept -> bool {
+    if (dst >= out_cap) return false;
+    out_buf[dst++] = c;
+    return true;
+  };
+
+  if (old_call_len == 0u || src_len == 0u) {
+    if (!append_bytes(src_utf8, src_len)) return HEX_ERR_RESOURCE_LIMIT;
+    *out_len = dst;
+    return HEX_OK;
+  }
+
+  uint32_t i = 0u;
+  uint32_t line_start = 0u;
+  uint32_t line_code_lo = 0u;
+  uint32_t line_code_hi = 0u;
+  bool line_has_code = false;
+  uint32_t prev_code_lo = 0u;
+  uint32_t prev_code_hi = 0u;
+  bool in_block_comment = false;
+  bool in_line_comment = false;
+  bool in_str = false;
+  bool in_chr = false;
+
+  auto record_code_byte = [&](uint32_t pos) noexcept {
+    if (!is_ascii_ws(src_utf8[pos])) {
+      if (!line_has_code) {
+        line_code_lo = pos;
+        line_has_code = true;
+      }
+      line_code_hi = pos + 1u;
+    }
+  };
+
+  auto reset_line = [&](uint32_t next_start) noexcept {
+    line_start = next_start;
+    line_has_code = false;
+    line_code_lo = next_start;
+    line_code_hi = next_start;
+  };
+
+  while (i < src_len) {
+    char c = src_utf8[i];
+
+    if (c == '\n') {
+      if (line_has_code) {
+        prev_code_lo = line_code_lo;
+        prev_code_hi = line_code_hi;
+      }
+      in_line_comment = false;
+      if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+      ++i;
+      reset_line(i);
+      continue;
+    }
+
+    if (in_line_comment) {
+      if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+      ++i;
+      continue;
+    }
+    if (in_block_comment) {
+      if (c == '*' && i + 1u < src_len && src_utf8[i + 1u] == '/') {
+        if (!append_bytes(src_utf8 + i, 2u)) return HEX_ERR_RESOURCE_LIMIT;
+        i += 2u;
+        in_block_comment = false;
+      } else {
+        if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+        ++i;
+      }
+      continue;
+    }
+    if (in_str) {
+      record_code_byte(i);
+      if (c == '\\' && i + 1u < src_len) {
+        if (!append_bytes(src_utf8 + i, 2u)) return HEX_ERR_RESOURCE_LIMIT;
+        if (src_utf8[i + 1u] == '\n') {
+          i += 2u;
+          reset_line(i);
+        } else {
+          record_code_byte(i + 1u);
+          i += 2u;
+        }
+      } else {
+        if (c == '"') in_str = false;
+        if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+        ++i;
+      }
+      continue;
+    }
+    if (in_chr) {
+      record_code_byte(i);
+      if (c == '\\' && i + 1u < src_len) {
+        if (!append_bytes(src_utf8 + i, 2u)) return HEX_ERR_RESOURCE_LIMIT;
+        if (src_utf8[i + 1u] == '\n') {
+          i += 2u;
+          reset_line(i);
+        } else {
+          record_code_byte(i + 1u);
+          i += 2u;
+        }
+      } else {
+        if (c == '\'') in_chr = false;
+        if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+        ++i;
+      }
+      continue;
+    }
+
+    if (c == '/' && i + 1u < src_len && src_utf8[i + 1u] == '/') {
+      in_line_comment = true;
+      if (!append_bytes(src_utf8 + i, 2u)) return HEX_ERR_RESOURCE_LIMIT;
+      i += 2u;
+      continue;
+    }
+    if (c == '/' && i + 1u < src_len && src_utf8[i + 1u] == '*') {
+      in_block_comment = true;
+      if (!append_bytes(src_utf8 + i, 2u)) return HEX_ERR_RESOURCE_LIMIT;
+      i += 2u;
+      continue;
+    }
+    if (c == '"') {
+      record_code_byte(i);
+      in_str = true;
+      if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+      ++i;
+      continue;
+    }
+    if (c == '\'') {
+      record_code_byte(i);
+      in_chr = true;
+      if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+      ++i;
+      continue;
+    }
+
+    // Match identifier-bounded `return <ws> <old_call> <ws?> ;`
+    if (c == 'r' && (src_len - i > 6u) &&
+        (i == 0u || !is_ident_char(src_utf8[i - 1u])) &&
+        starts_with_lit(src_utf8 + i, src_len - i, "return") &&
+        is_ascii_ws(src_utf8[i + 6u])) {
+      uint32_t p = i + 6u;
+      while (p < src_len && (src_utf8[p] == ' ' || src_utf8[p] == '\t')) ++p;
+      if (old_call_len <= src_len - p &&
+          eq_bytes(src_utf8 + p, old_call_len, old_call_utf8, old_call_len)) {
+        uint32_t q = p + old_call_len;
+        while (q < src_len && (src_utf8[q] == ' ' || src_utf8[q] == '\t')) ++q;
+        if (q < src_len && src_utf8[q] == ';') {
+          bool wrap = false;
+          if (line_has_code && line_code_lo < i) {
+            wrap = needs_brace_wrap_for_prefix(src_utf8, line_code_lo, i, wrap_case);
+          } else if (!line_has_code && prev_code_hi > prev_code_lo) {
+            wrap = needs_brace_wrap_for_prefix(src_utf8, prev_code_lo, prev_code_hi, false);
+          }
+
+          // Extract leading indentation of current line
+          uint32_t indent_end = line_start;
+          while (indent_end < i && (src_utf8[indent_end] == ' ' || src_utf8[indent_end] == '\t')) {
+            ++indent_end;
+          }
+          const uint32_t indent_len = indent_end - line_start;
+
+          // Emit `new_call;` and `tail_ret` on SEPARATE lines so downstream `ida-style.js`
+          // `isSimpleStmt` / `foldCalleeSaved` / copy-folding continue to recognize both lines!
+          if (wrap) {
+            if (!append_bytes("{\n", 2u) ||
+                !append_bytes(src_utf8 + line_start, indent_len) ||
+                !append_bytes("  ", 2u) ||
+                !append_bytes(new_call_utf8, new_call_len) ||
+                !append_bytes(";\n", 2u) ||
+                !append_bytes(src_utf8 + line_start, indent_len) ||
+                !append_bytes("  ", 2u) ||
+                !append_bytes(tail_ret_utf8, tail_ret_len) ||
+                !append_char('\n') ||
+                !append_bytes(src_utf8 + line_start, indent_len) ||
+                !append_char('}')) {
+              return HEX_ERR_RESOURCE_LIMIT;
+            }
+          } else {
+            if (!append_bytes(new_call_utf8, new_call_len) ||
+                !append_bytes(";\n", 2u) ||
+                !append_bytes(src_utf8 + line_start, indent_len) ||
+                !append_bytes(tail_ret_utf8, tail_ret_len)) {
+              return HEX_ERR_RESOURCE_LIMIT;
+            }
+          }
+          record_code_byte(q);
+          i = q + 1u;
+          continue;
+        }
+      }
+    }
+
+    record_code_byte(i);
+    if (!append_char(c)) return HEX_ERR_RESOURCE_LIMIT;
+    ++i;
+  }
+
+  *out_len = dst;
+  return HEX_OK;
+}
+
+// ============================================================================
+// 6. hex_classify_section
+// ============================================================================
+HEX_WASM_EXPORT("hex_classify_section")
+uint32_t hex_classify_section(
+    const char* name_ptr, uint32_t name_len,
+    uint32_t elf_type,
+    uint32_t macho_flags,
+    uint64_t elf_flags,
+    uint64_t file_size,
+    uint32_t hints) {
+  const char* full_name = name_ptr ? name_ptr : "";
+  uint32_t full_len = name_ptr ? name_len : 0u;
+  const char* sec_name = full_name;
+  uint32_t sec_len = full_len;
+  for (uint32_t i = 0u; i < full_len; ++i) {
+    if (full_name[i] == ',') {
+      sec_name = full_name + i + 1u;
+      sec_len = full_len - i - 1u;
+      break;
+    }
+  }
+
+  uint32_t cls = 0u;
+  const bool has_elf_meta = (hints & HEX_SEC_HINT_HAS_ELF_META) != 0u;
+  const bool is_exec =
+      ((hints & HEX_SEC_HINT_EXECUTABLE) != 0u) ||
+      (has_elf_meta && ((elf_flags & 0x4ULL) != 0ULL));
+  const bool is_readonly_hint = (hints & HEX_SEC_HINT_READONLY) != 0u;
+
+  // 1. ZEROFILL / BSS check (Mach-O flags gated off when ELF metadata is present;
+  //    file_size == 0 only triggers when not executable, not readOnly, and not SHT_PROGBITS).
+  const uint32_t macho_sec_type = macho_flags & 0xFFu;
+  const bool macho_zerofill = !has_elf_meta &&
+                              (macho_sec_type == 1u /* S_ZEROFILL */ ||
+                               macho_sec_type == 12u /* S_GB_ZEROFILL */ ||
+                               macho_sec_type == 18u /* S_THREAD_LOCAL_ZEROFILL */);
+  const bool name_is_bss =
+      eq_lit_icase(sec_name, sec_len, ".bss") ||
+      starts_with_lit_icase(sec_name, sec_len, ".bss.") ||
+      eq_lit_icase(sec_name, sec_len, "__bss") ||
+      eq_lit_icase(sec_name, sec_len, "__common") ||
+      eq_lit_icase(sec_name, sec_len, "__huge");
+  const bool is_zerofill =
+      ((hints & (HEX_SEC_HINT_NOBITS | HEX_SEC_HINT_ZEROFILL)) != 0u) ||
+      (elf_type == 8u /* SHT_NOBITS */) ||
+      macho_zerofill ||
+      ((hints & HEX_SEC_HINT_HAS_FILE_SIZE) != 0u && file_size == 0ULL &&
+       !is_exec && !is_readonly_hint && elf_type != 1u /* SHT_PROGBITS */) ||
+      name_is_bss;
+  if (is_zerofill) cls |= HEX_SEC_CLASS_ZEROFILL;
+
+  // 2. String data section check
+  const bool is_str_sec =
+      eq_lit(sec_name, sec_len, ".rodata") ||
+      starts_with_lit(sec_name, sec_len, ".rodata.") ||
+      starts_with_lit_icase(sec_name, sec_len, ".rodata$") ||
+      eq_lit(sec_name, sec_len, "__cstring") ||
+      eq_lit(sec_name, sec_len, "__const") ||
+      eq_lit(sec_name, sec_len, "__data") ||
+      eq_lit(sec_name, sec_len, "__cfstring") ||
+      eq_lit_icase(sec_name, sec_len, ".rdata") ||
+      starts_with_lit_icase(sec_name, sec_len, ".rdata.") ||
+      starts_with_lit_icase(sec_name, sec_len, ".rdata$");
+  if (is_str_sec && !is_zerofill) cls |= HEX_SEC_CLASS_STRING_DATA;
+
+  // 3. Read-only data section check
+  const bool name_is_rodata =
+      eq_lit(sec_name, sec_len, ".rodata") ||
+      starts_with_lit(sec_name, sec_len, ".rodata.") ||
+      starts_with_lit_icase(sec_name, sec_len, ".rodata$") ||
+      eq_lit_icase(sec_name, sec_len, ".rdata") ||
+      starts_with_lit_icase(sec_name, sec_len, ".rdata.") ||
+      starts_with_lit_icase(sec_name, sec_len, ".rdata$") ||
+      eq_lit(sec_name, sec_len, "__cstring") ||
+      eq_lit(sec_name, sec_len, "__const") ||
+      eq_lit(sec_name, sec_len, "__ustring") ||
+      eq_lit(sec_name, sec_len, "__oslog");
+  if (!is_zerofill && !is_exec) {
+    if (has_elf_meta) {
+      const bool elf_w = (elf_flags & 0x1ULL) != 0ULL;
+      const bool elf_a = (elf_flags == 0ULL) || ((elf_flags & 0x2ULL) != 0ULL);
+      if (!elf_w && elf_a && !eq_lit(sec_name, sec_len, ".data") && !starts_with_lit(sec_name, sec_len, ".data.")) {
+        cls |= HEX_SEC_CLASS_RODATA;
+      }
+    } else if (((hints & HEX_SEC_HINT_WRITABLE_TRUE) == 0u) &&
+               (is_readonly_hint || name_is_rodata)) {
+      cls |= HEX_SEC_CLASS_RODATA;
+    }
+  }
+
+  // 4. Writable data section check
+  if (!is_exec && ((hints & HEX_SEC_HINT_WRITABLE_FALSE) == 0u)) {
+    const bool name_is_writable =
+        eq_lit(sec_name, sec_len, ".data") ||
+        starts_with_lit(sec_name, sec_len, ".data.") ||
+        eq_lit(sec_name, sec_len, "__data") ||
+        name_is_bss;
+    if (has_elf_meta) {
+      if (((elf_flags & 0x1ULL) != 0ULL) || elf_type == 8u || name_is_writable) {
+        cls |= HEX_SEC_CLASS_WRITABLE_DATA;
+      }
+    } else if (((hints & HEX_SEC_HINT_WRITABLE_TRUE) != 0u) || is_zerofill || name_is_writable) {
+      cls |= HEX_SEC_CLASS_WRITABLE_DATA;
+    }
+  }
+
+  return cls;
+}
+
+}  // extern "C"

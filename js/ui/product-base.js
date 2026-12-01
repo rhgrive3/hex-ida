@@ -7,9 +7,9 @@ import {
   tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs } from './primitives.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
-import { pick, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
+import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
 import { formatProjectError } from '../project/errors.js';
-import { menu, copyText, toast, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
+import { menu, copyText, toast, closeTopSheet, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
   currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches,
 } from '../tools.js';
@@ -234,12 +234,23 @@ function parseAddressInput(app, q, { allowBareSymbol = true } = {}) {
   return direct != null && direct >= 0n ? direct : null;
 }
 
+const rootLangOf = () => {
+  const root = uiRoot();
+  return root?.getAttribute?.('lang') || root?.lang || '';
+};
 const ja = () => {
-  const rootLang = uiRoot()?.lang;
+  const rootLang = rootLangOf();
   if (rootLang) return String(rootLang).toLowerCase().startsWith('ja');
   return i18nIsJa();
 };
-const text = (j, e) => (uiRoot()?.lang ? (ja() ? j : e) : pick(j, e));
+const text = (j, e) => (rootLangOf() ? (ja() ? j : e) : pick(j, e));
+const tText = (key, vars, jaFallback, enFallback) => {
+  const rl = rootLangOf();
+  if (rl && String(rl).toLowerCase().startsWith('ja') !== i18nIsJa()) {
+    return ja() ? jaFallback : enFallback;
+  }
+  return t(key, vars);
+};
 
 function safeBigInt(value) {
   if (value == null) return null;
@@ -766,21 +777,21 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
     fnCount > 0 ? text(`関数 ${fnCount.toLocaleString()} 件`, `${fnCount.toLocaleString()} functions`) : null,
     text('まずは気になる目的やクラス・関数から選んで解析を始められます。', 'Pick a goal, class, or frequently called function to get started.'),
   ].filter(Boolean);
-  const c = card(text(`${fileName} — クイックスタート`, `${fileName} — Quick Start`), {
+  const c = card(tText('quickstart.title', { name: fileName }, `${fileName} — クイックスタート`, `${fileName} — Quick Start`), {
     subtitle: subtitleParts.join(' · '),
     className: 'ui-quickstart-card',
   });
   if (typeof onDismiss === 'function') {
-    const dismissBtn = uiButton(text('閉じる', 'Dismiss'), {
+    const dismissBtn = uiButton(tText('quickstart.dismiss', null, '閉じる', 'Dismiss'), {
       cls: 'ui-secondary-action ui-quickstart-dismiss',
-      ariaLabel: text('クイックスタートを閉じる', 'Dismiss quick start'),
+      ariaLabel: tText('quickstart.dismissAria', null, 'クイックスタートを閉じる', 'Dismiss quick start'),
       onClick: onDismiss,
     });
     c.body.append(dismissBtn);
   }
 
   const goalsWrap = h('div', 'ui-quickstart-section ui-quickstart-goals');
-  goalsWrap.append(h('h3', 'ui-quickstart-heading', text('目的から探す', 'Start by goal')));
+  goalsWrap.append(h('h3', 'ui-quickstart-heading', tText('quickstart.startByGoal', null, '目的から探す', 'Start by goal')));
   if (isTruncatedWithoutFunctions(app)) goalsWrap.append(buildTruncatedGoalWarning());
   const goalBar = h('div', 'ui-goal-suggestions');
   for (const preset of [
@@ -811,7 +822,7 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
   const classes = collectTopClassesOrModules(app, 5);
   if (classes.length) {
     const classWrap = h('div', 'ui-quickstart-section ui-quickstart-classes');
-    classWrap.append(h('h3', 'ui-quickstart-heading', text('主なクラス・モジュール', 'Top classes & modules')));
+    classWrap.append(h('h3', 'ui-quickstart-heading', tText('quickstart.topClasses', null, '主なクラス・モジュール', 'Top classes & modules')));
     const list = h('div', 'ui-list');
     for (const item of classes) {
       list.append(listRow({
@@ -827,7 +838,7 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
   const hotFns = collectFrequentFunctions(app, 5);
   if (hotFns.length) {
     const fnWrap = h('div', 'ui-quickstart-section ui-quickstart-functions');
-    fnWrap.append(h('h3', 'ui-quickstart-heading', text('よく呼ばれる関数', 'Frequently called functions')));
+    fnWrap.append(h('h3', 'ui-quickstart-heading', tText('quickstart.frequentFunctions', null, 'よく呼ばれる関数', 'Frequently called functions')));
     const list = h('div', 'ui-list');
     for (const fn of hotFns) {
       list.append(listRow({
@@ -2290,7 +2301,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
       let big;
       try { big = BigInt(rawAddr); } catch { return null; }
       const wrap = h('span', 'ui-row-actions');
-      const xrefBtn = uiButton('Xrefs', {
+      const xrefBtn = uiButton(text('参照元', 'Xrefs'), {
         cls: 'ui-secondary-action ui-row-xrefs',
         ariaLabel: text('参照元を見る', 'Show cross-references'),
         onClick: (event) => {
@@ -5652,6 +5663,55 @@ export function installProductUI(app) {
   let lastDeltaToken = null;
   let appliedDeltaRouteToken = null;
   let userNavigatedSinceFileOpen = false;
+  let lastFocusBeforeOverlay = null;
+  const overlaysRoot = () => document.getElementById('overlays');
+  const hasActiveModalOverlay = () => Boolean(
+    overlaysRoot()?.querySelector?.('.sheet:not(.parked), .dialog')
+    || document.querySelector?.('.dialog, .hex-modal:not([data-open="false"])'),
+  );
+  const isFocusableVisible = (node) => Boolean(
+    node
+    && node.isConnected !== false
+    && !node.disabled
+    && !node.hidden
+    && typeof node.focus === 'function'
+    && !node.closest?.('[hidden], [inert], .parked'),
+  );
+  const restoreFocusIfMissing = (preferred = null) => {
+    const active = document.activeElement;
+    const overlaysEl = overlaysRoot();
+    const insideOverlay = Boolean(active && overlaysEl && typeof overlaysEl.contains === 'function' && overlaysEl.contains(active));
+    const missing = !active || active === document.body || active === document.documentElement || active.isConnected === false || insideOverlay;
+    if (!missing) return;
+    const hasFile = !!app.store?.get?.('fileInfo');
+    const candidates = [
+      preferred,
+      lastFocusBeforeOverlay,
+      ...(hasFile
+        ? [
+            !landingHost.hidden ? landingHost.querySelector?.('.ui-quickstart-dismiss') : null,
+            !routeHost.hidden ? routeHost : null,
+            document.getElementById('btn-open'),
+          ]
+        : [
+            document.getElementById('empty-sample'),
+            document.getElementById('empty-open'),
+            document.getElementById('btn-open'),
+          ]),
+    ];
+    for (const candidate of candidates) {
+      if (isFocusableVisible(candidate) && !(overlaysEl && typeof overlaysEl.contains === 'function' && overlaysEl.contains(candidate))) {
+        try { candidate.focus({ preventScroll: true }); return; } catch { /* best effort */ }
+      }
+    }
+  };
+  const scheduleFocusRestore = (preferred = null) => {
+    const run = () => {
+      if (!hasActiveModalOverlay()) restoreFocusIfMissing(preferred);
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    else queueMicrotask(run);
+  };
   const clearLandingHost = () => {
     landingHost.firstElementChild?._cleanupMission?.();
     landingHost.replaceChildren();
@@ -5659,7 +5719,7 @@ export function installProductUI(app) {
   const syncLandingCard = () => {
     const onBareCode = router?.current?.route?.id === 'code' && !router?.current?.params?.address;
     const hasFile = !!app.store?.get?.('fileInfo');
-    if (!onBareCode || !hasFile || userNavigatedSinceFileOpen || landingDismissed) {
+    if (!onBareCode || !hasFile || userNavigatedSinceFileOpen || landingDismissed || hasActiveModalOverlay()) {
       landingHost.hidden = true;
       clearLandingHost();
       return;
@@ -5670,10 +5730,53 @@ export function installProductUI(app) {
         landingDismissed = true;
         landingHost.hidden = true;
         clearLandingHost();
+        restoreFocusIfMissing();
       },
     }));
     landingHost.hidden = false;
   };
+  let hadModalOverlay = hasActiveModalOverlay();
+  const syncModalCoordination = () => {
+    const overlaysEl = overlaysRoot();
+    if (overlaysEl && typeof overlaysEl.querySelectorAll === 'function') {
+      const activeSheets = [...overlaysEl.querySelectorAll('.sheet:not(.parked)')];
+      if (activeSheets.length > 1) {
+        for (let i = 0; i < activeSheets.length - 1; i++) {
+          const older = activeSheets[i];
+          older.classList?.add?.('parked');
+          older.setAttribute?.('inert', '');
+          older.setAttribute?.('aria-hidden', 'true');
+        }
+      }
+    }
+    const nowHasModal = hasActiveModalOverlay();
+    if (nowHasModal && !hadModalOverlay) {
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement
+          && !(overlaysEl && typeof overlaysEl.contains === 'function' && overlaysEl.contains(active))) {
+        lastFocusBeforeOverlay = active;
+      }
+      if (!landingHost.hidden) {
+        landingHost.hidden = true;
+        clearLandingHost();
+      }
+    } else if (!nowHasModal && hadModalOverlay) {
+      syncLandingCard();
+      scheduleFocusRestore();
+    }
+    hadModalOverlay = nowHasModal;
+  };
+  let overlayObserver = null;
+  if (typeof MutationObserver === 'function' && overlaysRoot()) {
+    overlayObserver = new MutationObserver(() => syncModalCoordination());
+    overlayObserver.observe(overlaysRoot(), { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden'] });
+  }
+  const onSampleOrOpenCtaClick = (event) => {
+    const cta = event?.target?.closest?.('#empty-sample, #empty-open');
+    if (!cta) return;
+    if (hasActiveModalOverlay()) closeAllSheets();
+  };
+  document.addEventListener('click', onSampleOrOpenCtaClick, true);
   const resolveRestoredRoutePath = (rawPath) => {
     const path = String(rawPath || '').trim();
     if (!path || !path.startsWith('/')) return null;
@@ -5941,6 +6044,14 @@ export function installProductUI(app) {
         }
       }
     }
+    const activeSheetEl = overlaysRoot()?.querySelector?.('.sheet:not(.parked)') || null;
+    if (event.key === 'Escape' && activeSheetEl && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (closeTopSheet()) {
+        event.preventDefault();
+        scheduleFocusRestore();
+        return;
+      }
+    }
     if (typing) return;
     const hasOverlay = !!Boolean(document.getElementById('overlays')?.querySelector('.sheet:not(.parked), .menu, .dialog') || document.querySelector('.menu, .dialog, .hex-popover:not([data-open="false"]), .hex-drawer:not([data-open="false"]), .hex-modal:not([data-open="false"])'));
     if (!hasOverlay && (event.metaKey || event.ctrlKey) && !event.altKey) {
@@ -5973,6 +6084,14 @@ export function installProductUI(app) {
       if (openFindBar) {
         openFindBar.querySelector('.ui-find-close')?.click();
         event.preventDefault();
+        return;
+      }
+      if (!landingHost.hidden) {
+        landingDismissed = true;
+        landingHost.hidden = true;
+        clearLandingHost();
+        event.preventDefault();
+        restoreFocusIfMissing();
         return;
       }
       if (!aiOpen && !hasRangeMode && !hasTokHit && canGoBack()) {
@@ -6158,6 +6277,7 @@ export function installProductUI(app) {
    * and the assistant is the thing you call when you have a question about it.
    */
   const onFileOpened = () => {
+    closeAllSheets();
     app._pseudocodeCache?.clear?.();
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
@@ -6204,6 +6324,9 @@ export function installProductUI(app) {
   actions.register('ai.ask', (question, options) => assistant?.ask(question, options));
 
   const destroy = () => {
+    overlayObserver?.disconnect?.();
+    overlayObserver = null;
+    document.removeEventListener('click', onSampleOrOpenCtaClick, true);
     router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
     document.removeEventListener('keydown', captureShortcut, true);
     app?.v6?.closeActivePopover?.();

@@ -27,6 +27,8 @@
  * cmt, kind, blank }); `code` has string literals and block comments masked.
  */
 
+import { findTopComparisonWasm, negateConditionWasm, analyseCfgWasm, structureStateMachineWasm, structureLoopsWasm } from './ida-structure-wasm-bridge.js';
+
 const CASE_RE = /^case\s+(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\s*:(?:\s*__hexlit\d+__)*$/;
 const DEFAULT_RE = /^default\s*:(?:\s*__hexlit\d+__)*$/;
 const STATE_VAR_SRC = '__(?:hex_)?state\\d*';
@@ -166,6 +168,8 @@ function couldBeFloatExpr(expr, isFloat) {
 }
 
 function findTopComparison(expr) {
+  const wasmRes = findTopComparisonWasm(expr);
+  if (wasmRes !== undefined) return wasmRes;
   let found = null;
   let depth = 0;
   const len = expr.length;
@@ -203,6 +207,8 @@ const INVERT_REL = { '<': '>=', '<=': '>', '>': '<=', '>=': '<' };
  * floating-point (because `!(NaN < x)` is true while `NaN >= x` is false).
  */
 function negateCondition(cond, isFloat, customNegate = null) {
+  const wasmRes = negateConditionWasm(cond, isFloat, customNegate);
+  if (wasmRes != null) return wasmRes;
   const s = stripOuterParens(cond);
   if (!s) return cond;
   if (s.charCodeAt(0) === 33) { // '!'
@@ -2120,6 +2126,8 @@ function toRecords(tree, base, { makeRec, negate, labelName, anchor, isFloat = n
 export function structureStateMachine(body, bodyIndent, helpers = {}) {
   try {
     if (!Array.isArray(body) || body.length === 0) return null;
+    const wasmRes = structureStateMachineWasm(body, bodyIndent, helpers);
+    if (wasmRes != null) return wasmRes;
     const rawLive = [];
     for (let i = 0; i < body.length; i++) {
       const r = body[i];
@@ -2298,8 +2306,17 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
     if (!seenStates.has(init)) return null;
 
     const { blocks, caseBlock } = lowerAll(cases, exitPart.nodes, exitState);
-    const entry = threadJumps(blocks, caseBlock.get(init).id);
-    const g = analyse(blocks, entry);
+    const initId = caseBlock.get(init).id;
+    const wasmCfg = analyseCfgWasm(blocks, initId, hasSideEffectCond);
+    let entry;
+    let g;
+    if (wasmCfg) {
+      entry = wasmCfg.entry;
+      g = wasmCfg.graph;
+    } else {
+      entry = threadJumps(blocks, initId);
+      g = analyse(blocks, entry);
+    }
     let tree;
     try {
       tree = structure(blocks, entry, g, helpers.isVoid === true);
@@ -6107,6 +6124,21 @@ function passRemoveUnusedLabels(rs) {
 export function structureLoops(recs, options = {}) {
   try {
     if (!Array.isArray(recs) || recs.length === 0) return null;
+    const hasLoopHead = recs.some((r) => r && !r.removed && !r.blank && /^(?:while|for|do)\b/.test(r.code));
+    const hasPost9856LoopPattern = recs.some((r) => r && !r.removed && !r.blank && (
+      /\bswitch\s*\(/.test(r.code)
+      || /\b(?:abort|exit|_exit|_Exit|__stack_chk_fail|__assert_fail)\s*\(/.test(r.code)
+      || r.code === '{'
+      || (hasLoopHead && /\bgoto\s+L_/.test(r.code))
+    ));
+    if (!hasPost9856LoopPattern) {
+      const wasmRes = structureLoopsWasm(recs, options);
+      if (wasmRes !== undefined) {
+        const stillHasGotoL = Array.isArray(wasmRes) && wasmRes.some((r) => r && !r.removed && !r.blank && /\bgoto\s+L_/.test(r.code));
+        const inputHadGotoL = wasmRes === null && recs.some((r) => r && !r.removed && !r.blank && /\bgoto\s+L_/.test(r.code));
+        if (!stillHasGotoL && !inputHadGotoL) return wasmRes;
+      }
+    }
     const curInit = [];
     for (let i = 0; i < recs.length; i++) {
       const r = recs[i];
