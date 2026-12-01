@@ -272,6 +272,75 @@ inline bool normalize_alias_stack_offset(
   return true;
 }
 
+// Fold chained fixed-frame prologue instructions (`stp x29, x30, [sp, #-N]!`,
+// `sub sp, sp, #N`, `add x29, sp, #C`) into unified entry-SP-relative coordinates.
+// Returns false (fail-closed) if any dynamic SP mutation (VLA/alloca) is present.
+inline bool fold_fixed_frame_prologues(
+    const uint32_t* insns, uint32_t count,
+    int32_t* out_sp_from_entry, int32_t* out_fp_from_entry,
+    uint8_t* out_has_fp) noexcept {
+  int64_t sp_from_entry = 0ll;
+  int64_t fp_from_entry = 0ll;
+  bool has_fp = false;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const uint32_t w = insns[i];
+    if (is_dynamic_sp_mutation(w)) {
+      if (out_has_fp) *out_has_fp = 0u;
+      return false;
+    }
+    uint32_t bytes = 0u;
+    if (decode_stp_fp_lr_pre(w, &bytes) || decode_sub_sp_imm(w, &bytes)) {
+      sp_from_entry -= static_cast<int64_t>(bytes);
+      continue;
+    }
+    if (decode_ldp_fp_lr_post(w, &bytes) || decode_add_sp_sp_imm(w, &bytes)) {
+      sp_from_entry += static_cast<int64_t>(bytes);
+      continue;
+    }
+    uint32_t fp_off = 0u;
+    if (decode_set_fp_from_sp(w, &fp_off)) {
+      fp_from_entry = sp_from_entry + static_cast<int64_t>(fp_off);
+      has_fp = true;
+    }
+  }
+  if (sp_from_entry < -0x7FFFFFFFll || sp_from_entry > 0x7FFFFFFFll ||
+      fp_from_entry < -0x7FFFFFFFll || fp_from_entry > 0x7FFFFFFFll) {
+    return false;
+  }
+  if (out_sp_from_entry) *out_sp_from_entry = static_cast<int32_t>(sp_from_entry);
+  if (out_fp_from_entry) *out_fp_from_entry = static_cast<int32_t>(fp_from_entry);
+  if (out_has_fp) *out_has_fp = has_fp ? 1u : 0u;
+  return true;
+}
+
+// Map width_bytes + HEX_STACK_TYPE_HINT_* to natural C type declaration prefix (with trailing space).
+inline bool format_natural_c_type(
+    uint16_t width_bytes, uint32_t type_id,
+    const char** out_ctype, uint32_t* out_len) noexcept {
+  const char* ctype = nullptr;
+  uint32_t tlen = 0u;
+  if (type_id == HEX_STACK_TYPE_HINT_FLOAT && width_bytes == 4u) {
+    ctype = "float "; tlen = 6u;
+  } else if (type_id == HEX_STACK_TYPE_HINT_DOUBLE && width_bytes == 8u) {
+    ctype = "double "; tlen = 7u;
+  } else if (type_id == HEX_STACK_TYPE_HINT_PTR && width_bytes == 8u) {
+    ctype = "uintptr_t "; tlen = 10u;
+  } else {
+    const bool is_signed = (type_id == HEX_STACK_TYPE_HINT_SIGNED);
+    switch (width_bytes) {
+      case 1u:  ctype = is_signed ? "int8_t "  : "uint8_t ";  tlen = is_signed ? 7u : 8u; break;
+      case 2u:  ctype = is_signed ? "int16_t " : "uint16_t "; tlen = is_signed ? 8u : 9u; break;
+      case 4u:  ctype = is_signed ? "int32_t " : "uint32_t "; tlen = is_signed ? 8u : 9u; break;
+      case 8u:  ctype = is_signed ? "int64_t " : "uint64_t "; tlen = is_signed ? 8u : 9u; break;
+      case 16u: ctype = "uint128 ";  tlen = 8u; break;
+      default:  return false;
+    }
+  }
+  if (out_ctype) *out_ctype = ctype;
+  if (out_len) *out_len = tlen;
+  return true;
+}
+
 
 // Map standard C integer/float type token to byte width and signedness.
 inline bool parse_c_scalar_type(
@@ -749,6 +818,82 @@ inline uint32_t format_stack_slot_access(
     uint16_t width_bytes, char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
   return format_stack_slot_access_ex(
       signed_off, web_flags, access_kind, width_bytes, false, out, cap, web_id);
+}
+
+// Format a stack slot access at an arbitrary byte offset `access_off` within a web
+// rooted at `base_off` (supports TypedArray element indexing `arr_<HEX>[k]` and
+// StructLocal base/offset without raw `local_buf` or `((uint32_t *)var4)` casts).
+inline uint32_t format_stack_slot_access_at(
+    int64_t base_off, int64_t access_off, uint16_t web_flags, uint16_t access_kind,
+    uint16_t web_width_bytes, uint16_t access_width_bytes,
+    bool cast_addr_to_uintptr, char* out, uint32_t cap, uint32_t web_id = 0u) noexcept {
+  if (!out || cap == 0u) return 0u;
+  const StackSlotEmitKind kind = classify_stack_web_emit_kind(web_flags, web_width_bytes);
+  if (kind == StackSlotEmitKind::TypedArray) {
+    const uint16_t ew = decode_stack_web_elem_width(web_flags);
+    if (!cast_addr_to_uintptr || access_kind != HEX_STACK_ACCESS_ADDR_OF) {
+      return format_typed_array_elem_access(
+          base_off, access_off, ew, web_width_bytes, access_kind, out, cap);
+    }
+    char inner[48];
+    const uint32_t ilen = format_typed_array_elem_access(
+        base_off, access_off, ew, web_width_bytes, access_kind, inner, sizeof(inner));
+    static constexpr char kCast[] = "(uintptr_t)";
+    constexpr uint32_t kCastLen = 11u;
+    if (ilen == 0u || ilen + kCastLen + 1u > cap) { out[0] = '\0'; return 0u; }
+    uint32_t pos = 0u;
+    for (uint32_t i = 0u; i < kCastLen; ++i) out[pos++] = kCast[i];
+    for (uint32_t i = 0u; i < ilen; ++i) out[pos++] = inner[i];
+    out[pos] = '\0';
+    return pos;
+  }
+  if (kind == StackSlotEmitKind::StructLocal) {
+    const int64_t rel = access_off - base_off;
+    if (rel < 0ll || rel >= static_cast<int64_t>(web_width_bytes)) {
+      out[0] = '\0';
+      return 0u;
+    }
+    if (access_kind == HEX_STACK_ACCESS_ADDR_OF && rel == 0ll) {
+      return format_stack_slot_access_ex(
+          base_off, web_flags, access_kind, web_width_bytes,
+          cast_addr_to_uintptr, out, cap, web_id);
+    }
+    char name[32];
+    const uint32_t nlen = format_typed_array_name(base_off, name, sizeof(name));
+    if (nlen == 0u) { out[0] = '\0'; return 0u; }
+    if (access_kind == HEX_STACK_ACCESS_ADDR_OF) {
+      // `&arr_<HEX>[rel]` (or `(uintptr_t)(arr_<HEX> + rel)`)
+      char digits[10];
+      uint32_t dn = 0u;
+      uint32_t v = static_cast<uint32_t>(rel);
+      do { digits[dn++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u && dn < 10u);
+      const uint32_t prefix_len = cast_addr_to_uintptr ? 11u : 1u;
+      if (prefix_len + nlen + 2u + dn + 1u > cap) { out[0] = '\0'; return 0u; }
+      uint32_t pos = 0u;
+      if (cast_addr_to_uintptr) {
+        static constexpr char kCast[] = "(uintptr_t)";
+        for (uint32_t i = 0u; i < 11u; ++i) out[pos++] = kCast[i];
+        for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+        out[pos++] = '[';
+        out[pos++] = '\0'; // overwritten below
+        pos--;
+      } else {
+        out[pos++] = '&';
+        for (uint32_t i = 0u; i < nlen; ++i) out[pos++] = name[i];
+        out[pos++] = '[';
+      }
+      while (dn > 0u) out[pos++] = digits[--dn];
+      out[pos++] = ']';
+      out[pos] = '\0';
+      return pos;
+    }
+    (void)access_width_bytes;
+    out[0] = '\0';
+    return 0u;
+  }
+  return format_stack_slot_access_ex(
+      base_off, web_flags, access_kind, web_width_bytes,
+      cast_addr_to_uintptr, out, cap, web_id);
 }
 
 // RAII rollback guard for hex::Arena: restores arena cursor on scope exit unless commit() is called.
