@@ -2411,6 +2411,43 @@ function run(body, bodyIndent, opts = null) {
   if (!accesses.length && !escapes.length) {
     return body.filter((r, i) => i !== frameAt && i !== spAt && !r._frameAdjust && !r.removed).map((r) => { delete r._frameAdjust; delete r._noopSpRestore; return r; });
   }
+  if (!accesses.length) {
+    rollback();
+    return null;
+  }
+
+  // Lane 4: mainD === 0 negative-offset (sp - K) frame support.
+  // Keep delta[i] === 0 and real mainD === 0 for all key math, fpCfaOff, and DWARF sp_post;
+  // use separate virtualD = align16(maxNeg) strictly for non-negative naming, frameSlot,
+  // DWARF lower-bound filtering, and alignment bounds.
+  let virtualD = mainD;
+  if (mainD === 0) {
+    const MAX_NEG_FRAME_BYTES = 4096;
+    let maxNeg = 0;
+    for (const acc of accesses) {
+      if (acc.key < -MAX_NEG_FRAME_BYTES || acc.key >= 0 || acc.key + acc.w > 0) {
+        rollback();
+        return null;
+      }
+      if (-acc.key > maxNeg) maxNeg = -acc.key;
+    }
+    for (const esc of escapes) {
+      if (esc.key < -MAX_NEG_FRAME_BYTES || esc.key >= 0) {
+        rollback();
+        return null;
+      }
+      if (esc.bounded && esc.hi > 0) {
+        rollback();
+        return null;
+      }
+      if (-esc.key > maxNeg) maxNeg = -esc.key;
+    }
+    if (maxNeg <= 0 || maxNeg > MAX_NEG_FRAME_BYTES) {
+      rollback();
+      return null;
+    }
+    virtualD = (maxNeg + 15) & ~15;
+  }
 
   // an escaped address can come back through memory or a call: if any non-frame
   // pointer is dereferenced below its base, it could reach below `minEscape`,
@@ -2499,7 +2536,7 @@ function run(body, bodyIndent, opts = null) {
   const rawDwarfVars = opts?.dwarfStackVars ?? opts?.functionDwarfTypes?.stackVars ?? null;
   const fpCfaOff = fps.size === 1 ? [...fps.values()][0].key : null;
   const dwarfVars = [];
-  if (Array.isArray(rawDwarfVars) && rawDwarfVars.length > 0) {
+  if (Array.isArray(rawDwarfVars) && rawDwarfVars.length > 0 && virtualD > 0) {
     const rawNorm = [];
     for (const dv of rawDwarfVars) {
       if (!dv || typeof dv !== 'object') continue;
@@ -2516,7 +2553,7 @@ function run(body, bodyIndent, opts = null) {
         lo = off;
       }
       const hi = lo + bsz;
-      if (mainD > 0 ? (lo < -mainD || hi > 0) : (lo >= 0 || hi > 0)) continue;
+      if (lo < -virtualD || hi > 0 || hi <= lo) continue;
       const cleanName = typeof dv.name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(dv.name) ? dv.name : null;
       rawNorm.push({
         lo,
@@ -2878,7 +2915,7 @@ function run(body, bodyIndent, opts = null) {
         if (!mainEscapes.every((e) => !e.byteOriented)) continue;
         const loPad = ((region.lo % w) + w) % w;
         const loAligned = region.lo - loPad;
-        if (loPad > 0 && (mainD === 0 || loAligned < -mainD)) continue;
+        if (loPad > 0 && (virtualD === 0 || loAligned < -virtualD)) continue;
         if (loPad > 0 && chosen.some((s) => s.key < region.lo && s.key + s.w > loAligned)) continue;
         const hiRem = (regionEnd - loAligned) % w;
         const hiPad = hiRem === 0 ? 0 : w - hiRem;
@@ -2945,7 +2982,7 @@ function run(body, bodyIndent, opts = null) {
   for (const s of chosen) {
     const dvSlot = dwarfByLo.get(s.key);
     const dvOk = dvSlot && dvSlot.byteSize === s.w && dvSlot.name;
-    let n = dvOk ? dvSlot.name : `local_frame_${hex(s.key + mainD)}`;
+    let n = dvOk ? dvSlot.name : `local_frame_${hex(s.key + virtualD)}`;
     while (used.has(n)) n += '_';
     used.add(n);
     nameOf.set(s.key, n);
@@ -2968,9 +3005,9 @@ function run(body, bodyIndent, opts = null) {
     let sn = sr.dwarfName && !used.has(sr.dwarfName)
       ? sr.dwarfName
       : sr.kind === 'scalar'
-        ? `local_var_${hex(sr.lo + mainD)}`
+        ? `local_var_${hex(sr.lo + virtualD)}`
         : sr.kind === 'struct'
-          ? `local_s_${hex(sr.lo + mainD)}`
+          ? `local_s_${hex(sr.lo + virtualD)}`
           : `stack_buf_${si + 1}`;
     while (used.has(sn)) sn += '_';
     used.add(sn);
@@ -3081,7 +3118,7 @@ function run(body, bodyIndent, opts = null) {
   }
   const decls = chosen.map((s) => {
     const ref = body[spAt];
-    return { ...ref, code: `${s.type === 'uint64_t' ? 'uint64' : s.type} ${nameOf.get(s.key)} = 0;`, lits: [], cmt: '', kind: 'decl', indent: bodyIndent, blank: false, frameSlot: s.key + mainD };
+    return { ...ref, code: `${s.type === 'uint64_t' ? 'uint64' : s.type} ${nameOf.get(s.key)} = 0;`, lits: [], cmt: '', kind: 'decl', indent: bodyIndent, blank: false, frameSlot: s.key + virtualD };
   });
 
   // addresses inside the array(s)
@@ -3131,7 +3168,7 @@ function run(body, bodyIndent, opts = null) {
       const declCode = typed
         ? `${alignPrefix}${typed.elemType} ${bufName}[${typed.count}] = {0};`
         : `${alignPrefix}uint8_t ${bufName}[${region.size}] = {0};`;
-      decls.unshift({ ...ref, code: declCode, lits: [], cmt: `// [sp+0x${hex(region.lo + mainD)}]`, kind: 'decl', indent: bodyIndent, blank: false });
+      decls.unshift({ ...ref, code: declCode, lits: [], cmt: `// [sp+0x${hex(region.lo + virtualD)}]`, kind: 'decl', indent: bodyIndent, blank: false });
     }
     for (let si = subRegions.length - 1; si >= 0; si--) {
       const sr = subRegions[si];
@@ -3145,7 +3182,7 @@ function run(body, bodyIndent, opts = null) {
       } else {
         srDecl = `${sr.elemType} ${sr.name}[${sr.count}] = {0};`;
       }
-      decls.unshift({ ...ref, code: srDecl, lits: [], cmt: `// [sp+0x${hex(sr.lo + mainD)}] BYREF`, kind: 'decl', indent: bodyIndent, blank: false });
+      decls.unshift({ ...ref, code: srDecl, lits: [], cmt: `// [sp+0x${hex(sr.lo + virtualD)}] BYREF`, kind: 'decl', indent: bodyIndent, blank: false });
     }
   }
 
