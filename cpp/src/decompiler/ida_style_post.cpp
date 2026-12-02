@@ -2278,8 +2278,9 @@ void run_post_tidy_polish(
       for (uint32_t k = 0u; k < c.n; ++k) {
         if (c.p[k] != '&') continue;
         if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
+        if (k > 0u && c.p[k - 1u] == '&') continue;
         uint32_t p = k + 1u;
-        while (p < c.n && is_ws(c.p[p])) ++p;
+        while (p < c.n && (is_ws(c.p[p]) || c.p[p] == '(')) ++p;
         if (p < c.n && is_ident_start(c.p[p])) {
           uint32_t ns = p;
           while (p < c.n && is_word(c.p[p])) ++p;

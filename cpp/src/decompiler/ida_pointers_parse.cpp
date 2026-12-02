@@ -2798,11 +2798,13 @@ void collect_char_call_sub_matches(VolatileArena& a, Str code, Str X, AVec<uint3
 }
 
 bool has_addr_of(Str code, Str name) {
-  // &\s*name\b
+  // (?<!&)&(?!&)[\s(]*name\b
   for (uint32_t i = 0; i < code.n; ++i) {
     if (code.p[i] != '&') continue;
+    if (i + 1 < code.n && code.p[i + 1] == '&') { ++i; continue; }
+    if (i > 0 && code.p[i - 1] == '&') continue;
     uint32_t q = i + 1;
-    while (q < code.n && is_ws(code.p[q])) ++q;
+    while (q < code.n && (is_ws(code.p[q]) || code.p[q] == '(')) ++q;
     if (q + name.n <= code.n && bytes_eq(code.p + q, name.p, name.n) &&
         (q + name.n == code.n || !is_word(code.p[q + name.n]))) {
       return true;
