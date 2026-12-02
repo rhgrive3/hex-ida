@@ -3232,6 +3232,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const functionPrototype = resolveUserFunctionPrototype(app.notes?.types, addr, fallbackProto);
     const out = decompile(res.model, {
       ...imageOptions,
+      allowGeneralObjcWasm: true,
       name: app.symbols?.nameAt?.(addr), addr,
       rowOfAddress: map.rowOfAddress, addrOfRow: map.addrOfRow,
       symbolFor,
