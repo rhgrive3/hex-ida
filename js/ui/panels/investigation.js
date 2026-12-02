@@ -1,6 +1,7 @@
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
+import { recordPinpointEvidence } from '../../analysis/pinpoint-evidence-store.js';
 import { VERDICT } from '../../evidence.js';
 import { investigationServiceFor } from '../../analysis/investigation-service.js';
 import { pick } from '../../i18n.js';
@@ -428,6 +429,7 @@ export function showCandidates(app, goal) {
       },
     });
     const pin = result.pin;
+    recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates, pinpointResult: pin });
     const findCandidateByAddr = (targetAddr) => {
       if (targetAddr == null) return null;
       try {
