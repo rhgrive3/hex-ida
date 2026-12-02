@@ -18,7 +18,7 @@ import {
   pinpointFunction as legacyPinpointFunction,
   pinpointLocation as legacyPinpointLocation,
   groupSites,
-} from './pinpoint-legacy.js';
+} from './pinpoint/location-function.js';
 import {
   narrowedPriorCount,
   byRecallLane,
@@ -28,7 +28,7 @@ import {
 import { withCxxSemanticPreference } from './analysis/query/cxx-semantic-preference.js';
 import { entriesAtOffset } from './shapes.js';
 
-export * from './pinpoint-legacy.js';
+export * from './pinpoint/location-function.js';
 
 export const DEFAULT_PER_FUNCTION_BUDGET_MS = 1500;
 export const PER_FUNCTION_BUDGET_EXCEEDED_REASON = 'per-function-budget-exceeded';
