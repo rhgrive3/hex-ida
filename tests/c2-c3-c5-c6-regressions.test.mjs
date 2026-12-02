@@ -987,3 +987,106 @@ test('r14/c3: Pass B after rewritePointers re-run does not corrupt uint32_t *x_p
   assert.doesNotMatch(wasm2, /\(uint32_t\s*\*\s*x_p\d+\)/, 'annotateNames must never corrupt Pass B alias declaration');
   assertCompilesC11(wasm2, 'r14-pass-b-reexec-ptr-2sp');
 });
+
+test('r15/c3: Pass A multi-decl splitting with sibling guard, shmat/alloca, and static/const exclusion (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stdlib.h>',
+    'typedef uint64_t uint64;',
+    'extern void *shmat(int, const void *, int);',
+    'extern void sink_u64(uint64);',
+    'void r15_pass_a_multi(uint64 a)',
+    '{',
+    '    uint64 t1 = (uintptr_t)malloc(16), t2 = (uintptr_t)shmat(0, 0, 0), keep = a + 1;',
+    '    uint64 s1 = (uintptr_t)malloc(16), s2 = s1 + 8;',
+    '    ((uint32_t *)t2)[0] = 1;',
+    '    ((uint32_t *)t2)[1] = 2;',
+    '    free((void *)t1);',
+    '    free((void *)s1);',
+    '    sink_u64(keep);',
+    '    sink_u64(s2);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r15-pass-a-multi');
+  assert.match(code, /void\s*\*t1\s*=\s*malloc\(16\)/, 't1 should split to void *');
+  assert.match(code, /uint32_t\s*\*t2\s*=\s*shmat\(0,\s*0,\s*0\)/, 't2 should split to uint32_t *');
+  assert.match(code, /uint64\s+keep\s*=\s*a\s*\+\s*1/, 'keep must remain uint64');
+  assert.match(code, /uint64\s+(?:s1|v1)\s*=\s*\(uintptr_t\)malloc\(16\)/, 's1 referenced by sibling s2 must not split/promote');
+  assertCompilesC11(code, 'r15-pass-a-multi');
+});
+
+test('r15/c3: Pass H promotes 32-bit-bounded uint64 locals to uint32_t with self-read/switch/variadic guards (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stdio.h>',
+    'typedef uint64_t uint64;',
+    'extern uint32_t get_u32(void);',
+    'extern void sink_i64(int64_t);',
+    'int r15_pass_h(uint32_t x, uint32_t y, uint32_t cond, uint32_t *out)',
+    '{',
+    '    uint64 v1 = 0;',
+    '    uint64 v2 = get_u32();',
+    '    uint64 v3 = get_u32();',
+    '    if (cond) {',
+    '        v1 = (uint32_t)(x + y);',
+    '    } else {',
+    '        v1 = (uint32_t)(x * 2U);',
+    '    }',
+    '    v1 = (uint32_t)(v1 + 3);',
+    '    *out = (uint32_t)v1;',
+    '    v2 = (uint32_t)(v2 >> 1);',
+    '    *out = (uint32_t)v2;',
+    '    if (cond) v3 = (uint32_t)(x + y);',
+    '    printf("%u", (uint32_t)v3);',
+    '    if ((uint32_t)v1 < 100U) {',
+    '        sink_i64((int32_t)v1);',
+    '    }',
+    '    return 0;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'r15-pass-h');
+  assert.match(code, /uint32_t\s+v1\s*=/, 'v1 should promote to uint32_t');
+  assert.match(code, /\*out\s*=\s*v1;/, '(uint32_t)v1 should strip');
+  assert.match(code, /sink_i64\(\(int32_t\)v1\)/, '(int32_t)v1 must be preserved');
+  assert.match(code, /uint64\s+(?:v2|t1)\s*=/, 'v2 with self-read >> must stay uint64');
+  assert.match(code, /printf\("%u",\s*(?:\(uint32_t\))?(?:v3|t2)\)/, 'variadic printf arg preserved');
+  assertCompilesC11(code, 'r15-pass-h');
+});
+
+test('r15/c3: Pass B supports comma-separated 0-write with init and 1-write before first control-flow label/goto (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef uint64_t uint64;',
+    'extern uint64 get_ptr(void);',
+    'uint32_t r15_pass_b(int cond)',
+    '{',
+    '    uint64 p1 = get_ptr(), p2 = get_ptr();',
+    '    uint64 q1;',
+    '    uint64 bad;',
+    '    q1 = get_ptr();',
+    '    ((uint32_t *)p1)[0] = 1;',
+    '    ((uint32_t *)p1)[1] = 2;',
+    '    ((uint32_t *)q1)[0] = 3;',
+    '    ((uint32_t *)q1)[1] = 4;',
+    '    if (cond) goto done;',
+    '    bad = get_ptr();',
+    '    ((uint32_t *)bad)[0] = 5;',
+    '    ((uint32_t *)bad)[1] = 6;',
+    'done:',
+    '    return *(uint32_t *)p2;',
+    '}',
+  ].join('\n');
+
+  const jsStyled = idaStyleText(src, { reexecutable: true, _engine: 'js' });
+  const wasmStyled = idaStyleText(src, { reexecutable: true, _engine: 'wasm' });
+  assert.equal(wasmStyled.code, jsStyled.code, 'r15-pass-b idaStyleText WASM diverged from JS');
+  assert.match(wasmStyled.code, /uint32_t\s*\*p1_p2\s*=\s*\(uint32_t\s*\*\)p1;/, 'comma-separated p1 with init should be aliased');
+  assert.match(wasmStyled.code, /uint32_t\s*\*(?:q1|v1)_p2\s*=\s*\(uint32_t\s*\*\)(?:q1|v1);/, '1-write q1 before first goto should be aliased');
+  assert.doesNotMatch(wasmStyled.code, /bad_p\d+/, '1-write bad after goto must not be aliased');
+  assertCompilesC11(wasmStyled.code, 'r15-pass-b-styled');
+
+  const { code } = liftWithParity(src, 'r15-pass-b');
+  assertCompilesC11(code, 'r15-pass-b');
+});
