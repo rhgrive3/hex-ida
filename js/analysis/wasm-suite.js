@@ -31,6 +31,8 @@ import { buildVirtualFolderTree } from './virtual-tree.js';
 import { buildSemanticNames } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
+import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 
 export {
   scanArm64RmwFields,
@@ -63,6 +65,15 @@ export {
   buildSemanticNames,
   aggregateClassFields,
   classifyTinyFunctions,
+  HEX_FIELD_VERIFIER_ABI_VERSION,
+  HEX_FIELD_ARCH,
+  HEX_FIELD_CALL_CONV,
+  HEX_FIELD_VERIFY_MODE,
+  HEX_FIELD_HELPER_ID,
+  HEX_FIELD_VIA,
+  HEX_FIELD_COMPLETENESS,
+  HEX_FIELD_RES_FLAG,
+  verifyFieldAccessBatch,
 };
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -1340,4 +1351,526 @@ export function runWasmStructuralAnalysis(opts = {}) {
   }
 
   return out;
+}
+
+/* ── Field Access Batch Verifier (WASM ABI v1: hex_verify_field_access_batch) ── */
+
+const HEX_FIELD_VERIFIER_ABI_VERSION = 1;
+const HEX_FIELD_REG_DEFAULT = 0xFF;
+const HEX_FIELD_DEFAULT_MAX_INSNS = 64;
+const HEX_FIELD_NO_MATCH_OFF = 0xFFFFFFFF;
+const HEX_FIELD_HELPER_ENTRY_BYTES = 16;
+const HEX_FIELD_IVAR_ENTRY_BYTES = 16;
+const HEX_FIELD_REQ_BYTES = 40;
+const HEX_FIELD_RES_BYTES = 32;
+// Reserve 256 KiB of the 1.5 MiB scratch arena for headroom/alignment.
+const HEX_FIELD_SCRATCH_BUDGET_BYTES = 1280 * 1024;
+
+const HEX_FIELD_ARCH = Object.freeze({
+  ARM64: 0,
+  ARM64E: 1,
+  X86_64: 2,
+});
+
+const HEX_FIELD_CALL_CONV = Object.freeze({
+  DARWIN_ARM64: 0,
+  SYSV_X86_64: 1,
+  WIN64_X86_64: 2,
+  SWIFT: 3,
+  CXX_THIS: 4,
+  CXX_WIN64: 5,
+});
+
+const HEX_FIELD_VERIFY_MODE = Object.freeze({
+  ANY: 0,
+  GETTER: 1,
+  SETTER: 2,
+});
+
+const HEX_FIELD_HELPER_ID = Object.freeze({
+  NONE: 0,
+  OBJC_GET_PROPERTY: 1,
+  OBJC_SET_PROPERTY: 2,
+  OBJC_SET_PROPERTY4: 3,
+  OBJC_STORE_STRONG: 4,
+  OBJC_LOAD_WEAK: 5,
+  OBJC_STORE_WEAK: 6,
+  OBJC_COPY_STRUCT: 7,
+  ARC_IDENTITY: 8,
+  ARC_RELEASE: 9,
+});
+
+const HEX_FIELD_VIA = Object.freeze({
+  NONE: 0,
+  DIRECT: 1,
+  INDEXED_IVAR: 2,
+  GET_PROPERTY: 3,
+  SET_PROPERTY: 4,
+  SET_PROPERTY4: 5,
+  STORE_STRONG: 6,
+  LOAD_WEAK: 7,
+  STORE_WEAK: 8,
+  COPY_STRUCT: 9,
+  SWIFT_SELF: 10,
+  CXX_THIS: 11,
+});
+
+const HEX_FIELD_VIA_NAMES = Object.freeze([
+  'none',
+  'direct',
+  'indexed-ivar',
+  'getProperty',
+  'setProperty',
+  'setProperty4',
+  'storeStrong',
+  'loadWeak',
+  'storeWeak',
+  'copyStruct',
+  'swift-self',
+  'cxx-this',
+]);
+
+const HEX_FIELD_COMPLETENESS = Object.freeze({
+  EXACT: 0,
+  PARTIAL: 1,
+  UNSUPPORTED: 2,
+  TRUNCATED: 3,
+});
+
+const HEX_FIELD_COMPLETENESS_NAMES = Object.freeze([
+  'exact',
+  'partial',
+  'unsupported',
+  'truncated',
+]);
+
+const HEX_FIELD_RES_FLAG = Object.freeze({
+  TAIL_CALL: 1 << 0,
+  PAC_PRESENT: 1 << 1,
+  ARC_PASSTHROUGH: 1 << 2,
+  INDEXED_RESOLVED: 1 << 3,
+  INDIRECT_HELPER: 1 << 4,
+});
+
+function align8(n) {
+  return (n + 7) & ~7;
+}
+
+function toU8OrNull(bytes) {
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) {
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  return null;
+}
+
+function normalizeHelperEntries(helperTable) {
+  const out = [];
+  if (!helperTable) return out;
+  const push = (rawVa, rawId, rawFlags = 0) => {
+    const va = toBigIntOrNull(rawVa);
+    const id = Number(rawId) >>> 0;
+    if (va != null && id > 0) {
+      out.push({ stubVa: va, helperId: id & 0xFFFF, flags: (Number(rawFlags) >>> 0) & 0xFFFF });
+    }
+  };
+  if (helperTable instanceof Map) {
+    for (const [k, v] of helperTable.entries()) push(k, v, 0);
+  } else if (Array.isArray(helperTable)) {
+    for (const item of helperTable) {
+      if (!item) continue;
+      push(item.stubVa ?? item.stub_va ?? item.va ?? item.addr, item.helperId ?? item.helper_id ?? item.id, item.flags ?? 0);
+    }
+  } else if (typeof helperTable === 'object') {
+    for (const [k, v] of Object.entries(helperTable)) push(k, v, 0);
+  }
+  return out;
+}
+
+function normalizeIvarEntries(ivarOffsetTable) {
+  const out = [];
+  if (!ivarOffsetTable) return out;
+  const push = (rawVa, rawOff) => {
+    const va = toBigIntOrNull(rawVa);
+    const off = toBigIntOrNull(rawOff);
+    if (va != null && off != null) {
+      out.push({ varVa: va, constOffset: off });
+    }
+  };
+  if (ivarOffsetTable instanceof Map) {
+    for (const [k, v] of ivarOffsetTable.entries()) push(k, v);
+  } else if (Array.isArray(ivarOffsetTable)) {
+    for (const item of ivarOffsetTable) {
+      if (!item) continue;
+      push(item.varVa ?? item.var_va ?? item.va ?? item.addr, item.constOffset ?? item.const_offset ?? item.offset);
+    }
+  } else if (typeof ivarOffsetTable === 'object') {
+    for (const [k, v] of Object.entries(ivarOffsetTable)) push(k, v);
+  }
+  return out;
+}
+
+function normalizeArchEnum(arch) {
+  if (typeof arch === 'number' && Number.isInteger(arch)) return arch & 0xFF;
+  if (typeof arch === 'string') {
+    const norm = arch.trim().toLowerCase();
+    if (norm === 'arm64e') return HEX_FIELD_ARCH.ARM64E;
+    if (norm === 'x86_64' || norm === 'x64' || norm === 'amd64') return HEX_FIELD_ARCH.X86_64;
+  }
+  return HEX_FIELD_ARCH.ARM64;
+}
+
+function normalizeCallConvEnum(callConv, archEnum) {
+  if (typeof callConv === 'number' && Number.isInteger(callConv)) return callConv & 0xFF;
+  if (typeof callConv === 'string') {
+    const norm = callConv.trim().toLowerCase();
+    if (norm === 'darwin-arm64' || norm === 'objc') return HEX_FIELD_CALL_CONV.DARWIN_ARM64;
+    if (norm === 'sysv' || norm === 'sysv-x86_64') return HEX_FIELD_CALL_CONV.SYSV_X86_64;
+    if (norm === 'win64' || norm === 'win64-x86_64') return HEX_FIELD_CALL_CONV.WIN64_X86_64;
+    if (norm === 'swift') return HEX_FIELD_CALL_CONV.SWIFT;
+    if (norm === 'cxx' || norm === 'cxx-this') return HEX_FIELD_CALL_CONV.CXX_THIS;
+    if (norm === 'cxx-win64') return HEX_FIELD_CALL_CONV.CXX_WIN64;
+  }
+  return archEnum === HEX_FIELD_ARCH.X86_64
+    ? HEX_FIELD_CALL_CONV.SYSV_X86_64
+    : HEX_FIELD_CALL_CONV.DARWIN_ARM64;
+}
+
+function normalizeModeEnum(mode) {
+  if (typeof mode === 'number' && Number.isInteger(mode)) return mode & 0xFF;
+  if (typeof mode === 'string') {
+    const norm = mode.trim().toLowerCase();
+    if (norm === 'getter') return HEX_FIELD_VERIFY_MODE.GETTER;
+    if (norm === 'setter') return HEX_FIELD_VERIFY_MODE.SETTER;
+  }
+  return HEX_FIELD_VERIFY_MODE.ANY;
+}
+
+function makeUnavailableFieldVerifyResult(reason = 'wasm-unavailable') {
+  return {
+    verified: false,
+    getter: false,
+    setter: false,
+    exclusive: false,
+    fromArgument: false,
+    measuredSize: null,
+    via: 'none',
+    otherOffsets: 0,
+    completeness: 'unsupported',
+    insnsScanned: 0,
+    matchInsnOff: null,
+    matchVa: null,
+    flags: 0,
+    engine: 'none',
+    reason,
+  };
+}
+
+function resolveFieldVerifierExports(opts) {
+  const engineOpts = opts && opts.engine != null && opts._engine == null
+    ? { ...opts, _engine: opts.engine }
+    : (opts || null);
+  if (getEngineMode(engineOpts) === 'js') {
+    recordFallback('field_access_verifier:wasm_disabled');
+    return { ex: null, detail: 'wasm-disabled' };
+  }
+  if (!isWasmBulkMemorySupported()) {
+    recordFallback('field_access_verifier:no_bulk_memory');
+    return { ex: null, detail: 'no-bulk-memory' };
+  }
+  try {
+    const ex = opts && opts.wasmExports ? opts.wasmExports : getHexEngineExports(engineOpts);
+    if (
+      !ex
+      || !ex.memory
+      || !(ex.memory.buffer instanceof ArrayBuffer)
+      || typeof ex.hex_verify_field_access_batch !== 'function'
+      || typeof ex.hex_engine_scratch_alloc !== 'function'
+      || typeof ex.hex_engine_scratch_reset !== 'function'
+    ) {
+      recordFallback('field_access_verifier:exports_missing');
+      return { ex: null, detail: 'exports-missing' };
+    }
+    if (
+      typeof ex.hex_field_verifier_abi_version === 'function'
+      && (ex.hex_field_verifier_abi_version() >>> 0) !== HEX_FIELD_VERIFIER_ABI_VERSION
+    ) {
+      recordFallback('field_access_verifier:abi_mismatch');
+      return { ex: null, detail: 'abi-mismatch' };
+    }
+    return { ex, detail: null };
+  } catch {
+    recordFallback('field_access_verifier:init_error');
+    return { ex: null, detail: 'init-error' };
+  }
+}
+
+/**
+ * Batch field-access verification via WASM `hex_verify_field_access_batch` (ABI v1).
+ *
+ * Strictly marshals:
+ *   - HexFieldHelperEntry (16B): +0 u64 stub_va, +8 u16 helper_id, +10 u16 flags, +12 u32 reserved
+ *   - HexFieldIvarOffsetEntry (16B): +0 u64 var_va, +8 i64 const_offset
+ *   - HexFieldVerifyReq (40B): +0 u64 func_va, +8 u32 code_off, +12 u32 code_len,
+ *       +16 i64 target_offset, +24 u32 target_size, +28 u8 arch, +29 u8 call_conv,
+ *       +30 u8 self_reg, +31 u8 mode, +32 u32 max_insns, +36 u32 flags
+ *   - HexFieldVerifyRes (32B): +0 u8 getter, +1 u8 setter, +2 u8 exclusive,
+ *       +3 u8 from_argument, +4 u8 via, +5 u8 completeness, +6 u16 measured_size,
+ *       +8 u32 other_offsets, +12 u32 insns_scanned, +16 u32 match_insn_off,
+ *       +20 u32 flags, +24 u64 match_va
+ *
+ * Fail-closed when WASM or `hex_verify_field_access_batch` is unavailable.
+ */
+function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = null, opts = null) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const { ex, detail } = resolveFieldVerifierExports(opts);
+  if (!ex) {
+    return {
+      ok: false,
+      engine: 'none',
+      reason: 'wasm-unavailable',
+      detail,
+      results: list.map(() => makeUnavailableFieldVerifyResult('wasm-unavailable')),
+    };
+  }
+  if (list.length === 0) {
+    return { ok: true, engine: 'wasm', reason: null, detail: null, results: [] };
+  }
+
+  const helpers = normalizeHelperEntries(helperTable);
+  const ivars = normalizeIvarEntries(ivarOffsetTable);
+  const helperBytes = helpers.length * HEX_FIELD_HELPER_ENTRY_BYTES;
+  const ivarBytes = ivars.length * HEX_FIELD_IVAR_ENTRY_BYTES;
+  const fixedBytes = align8(helperBytes) + align8(ivarBytes);
+
+  if (fixedBytes >= HEX_FIELD_SCRATCH_BUDGET_BYTES - 1024) {
+    recordFallback('field_access_verifier:scratch_oom');
+    return {
+      ok: false,
+      engine: 'none',
+      reason: 'wasm-unavailable',
+      detail: 'scratch-oom',
+      results: list.map(() => makeUnavailableFieldVerifyResult('wasm-unavailable')),
+    };
+  }
+
+  const chunkBudget = HEX_FIELD_SCRATCH_BUDGET_BYTES - fixedBytes;
+  const results = new Array(list.length);
+
+  // Normalize tasks upfront.
+  const normTasks = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i] || {};
+    const bytes = toU8OrNull(t.bytes);
+    const funcVa = toBigIntOrNull(t.funcVa ?? t.func_va ?? t.startVa ?? t.va) ?? 0n;
+    const targetOffset = toBigIntOrNull(t.targetOffset ?? t.target_offset ?? t.offset) ?? 0n;
+    const targetSize = (Number(t.targetSize ?? t.target_size ?? t.size ?? 0) >>> 0);
+    const arch = normalizeArchEnum(t.arch);
+    const callConv = normalizeCallConvEnum(t.callConv ?? t.call_conv ?? t.abi, arch);
+    const selfReg = t.selfReg != null ? (Number(t.selfReg) & 0xFF) : HEX_FIELD_REG_DEFAULT;
+    const mode = normalizeModeEnum(t.mode);
+    const maxInsns = t.maxInsns != null && Number(t.maxInsns) > 0
+      ? (Number(t.maxInsns) >>> 0)
+      : HEX_FIELD_DEFAULT_MAX_INSNS;
+    const flags = (Number(t.flags ?? 0) >>> 0);
+    normTasks[i] = {
+      bytes,
+      codeLen: bytes ? bytes.length : 0,
+      funcVa,
+      targetOffset,
+      targetSize,
+      arch,
+      callConv,
+      selfReg,
+      mode,
+      maxInsns,
+      flags,
+    };
+  }
+
+  let cursor = 0;
+  while (cursor < normTasks.length) {
+    let chunkEnd = cursor;
+    let chunkCodeBytes = 0;
+    while (chunkEnd < normTasks.length) {
+      const nextCode = chunkCodeBytes + normTasks[chunkEnd].codeLen;
+      const nextCount = (chunkEnd - cursor) + 1;
+      const needed = align8(Math.max(1, nextCode))
+        + align8(nextCount * HEX_FIELD_REQ_BYTES)
+        + align8(nextCount * HEX_FIELD_RES_BYTES);
+      if (needed > chunkBudget) {
+        if (chunkEnd === cursor) {
+          // Single task exceeds scratch budget: fail-closed for this task.
+          results[chunkEnd] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+          chunkEnd++;
+        }
+        break;
+      }
+      chunkCodeBytes = nextCode;
+      chunkEnd++;
+    }
+
+    if (chunkEnd === cursor) break;
+    // Skip if single oversized task was already marked fail-closed.
+    if (chunkEnd === cursor + 1 && results[cursor] !== undefined) {
+      cursor = chunkEnd;
+      continue;
+    }
+
+    const chunkCount = chunkEnd - cursor;
+    const allocCodeLen = Math.max(1, chunkCodeBytes);
+    const reqBytes = chunkCount * HEX_FIELD_REQ_BYTES;
+    const resBytes = chunkCount * HEX_FIELD_RES_BYTES;
+
+    try {
+      ex.hex_engine_scratch_reset();
+      const codePtr = ex.hex_engine_scratch_alloc(allocCodeLen) >>> 0;
+      const reqPtr = ex.hex_engine_scratch_alloc(reqBytes) >>> 0;
+      const helperPtr = helperBytes > 0 ? (ex.hex_engine_scratch_alloc(helperBytes) >>> 0) : 0;
+      const ivarPtr = ivarBytes > 0 ? (ex.hex_engine_scratch_alloc(ivarBytes) >>> 0) : 0;
+      const outPtr = ex.hex_engine_scratch_alloc(resBytes) >>> 0;
+
+      if (
+        codePtr === 0
+        || reqPtr === 0
+        || outPtr === 0
+        || (helperBytes > 0 && helperPtr === 0)
+        || (ivarBytes > 0 && ivarPtr === 0)
+      ) {
+        recordFallback('field_access_verifier:scratch_oom');
+        for (let i = cursor; i < chunkEnd; i++) {
+          results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+        }
+        cursor = chunkEnd;
+        continue;
+      }
+
+      const memBuf = ex.memory.buffer;
+      const codeU8 = new Uint8Array(memBuf, codePtr, allocCodeLen);
+      const reqDv = new DataView(memBuf, reqPtr, reqBytes);
+
+      let codeOff = 0;
+      for (let j = 0; j < chunkCount; j++) {
+        const t = normTasks[cursor + j];
+        const len = t.codeLen;
+        if (len > 0 && t.bytes) {
+          codeU8.set(t.bytes, codeOff);
+        }
+        const off = j * HEX_FIELD_REQ_BYTES;
+        reqDv.setBigUint64(off + 0, BigInt.asUintN(64, t.funcVa), true);
+        reqDv.setUint32(off + 8, codeOff >>> 0, true);
+        reqDv.setUint32(off + 12, len >>> 0, true);
+        reqDv.setBigInt64(off + 16, BigInt.asIntN(64, t.targetOffset), true);
+        reqDv.setUint32(off + 24, t.targetSize >>> 0, true);
+        reqDv.setUint8(off + 28, t.arch & 0xFF);
+        reqDv.setUint8(off + 29, t.callConv & 0xFF);
+        reqDv.setUint8(off + 30, t.selfReg & 0xFF);
+        reqDv.setUint8(off + 31, t.mode & 0xFF);
+        reqDv.setUint32(off + 32, t.maxInsns >>> 0, true);
+        reqDv.setUint32(off + 36, t.flags >>> 0, true);
+        codeOff += len;
+      }
+
+      if (helperBytes > 0) {
+        const helperDv = new DataView(memBuf, helperPtr, helperBytes);
+        for (let i = 0; i < helpers.length; i++) {
+          const h = helpers[i];
+          const off = i * HEX_FIELD_HELPER_ENTRY_BYTES;
+          helperDv.setBigUint64(off + 0, BigInt.asUintN(64, h.stubVa), true);
+          helperDv.setUint16(off + 8, h.helperId & 0xFFFF, true);
+          helperDv.setUint16(off + 10, h.flags & 0xFFFF, true);
+          helperDv.setUint32(off + 12, 0, true);
+        }
+      }
+
+      if (ivarBytes > 0) {
+        const ivarDv = new DataView(memBuf, ivarPtr, ivarBytes);
+        for (let i = 0; i < ivars.length; i++) {
+          const iv = ivars[i];
+          const off = i * HEX_FIELD_IVAR_ENTRY_BYTES;
+          ivarDv.setBigUint64(off + 0, BigInt.asUintN(64, iv.varVa), true);
+          ivarDv.setBigInt64(off + 8, BigInt.asIntN(64, iv.constOffset), true);
+        }
+      }
+
+      const processed = ex.hex_verify_field_access_batch(
+        codePtr,
+        allocCodeLen >>> 0,
+        reqPtr,
+        chunkCount >>> 0,
+        helperPtr,
+        helpers.length >>> 0,
+        ivarPtr,
+        ivars.length >>> 0,
+        outPtr,
+        chunkCount >>> 0,
+      ) >>> 0;
+
+      // Re-read ex.memory.buffer after WASM call in case memory grew.
+      const outDv = new DataView(ex.memory.buffer, outPtr, resBytes);
+      for (let j = 0; j < chunkCount; j++) {
+        if (j >= processed) {
+          results[cursor + j] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+          continue;
+        }
+        const off = j * HEX_FIELD_RES_BYTES;
+        const getter = outDv.getUint8(off + 0) !== 0;
+        const setter = outDv.getUint8(off + 1) !== 0;
+        const exclusive = outDv.getUint8(off + 2) !== 0;
+        const fromArgument = outDv.getUint8(off + 3) !== 0;
+        const viaCode = outDv.getUint8(off + 4);
+        const compCode = outDv.getUint8(off + 5);
+        const rawSize = outDv.getUint16(off + 6, true);
+        const otherOffsets = outDv.getUint32(off + 8, true);
+        const insnsScanned = outDv.getUint32(off + 12, true);
+        const rawMatchOff = outDv.getUint32(off + 16, true);
+        const flags = outDv.getUint32(off + 20, true);
+        const rawMatchVa = outDv.getBigUint64(off + 24, true);
+
+        const mode = normTasks[cursor + j].mode;
+        const verified = mode === HEX_FIELD_VERIFY_MODE.GETTER
+          ? getter
+          : mode === HEX_FIELD_VERIFY_MODE.SETTER
+            ? setter
+            : (getter || setter);
+
+        results[cursor + j] = {
+          verified,
+          getter,
+          setter,
+          exclusive,
+          fromArgument,
+          measuredSize: rawSize > 0 ? rawSize : null,
+          via: HEX_FIELD_VIA_NAMES[viaCode] ?? 'none',
+          otherOffsets,
+          completeness: HEX_FIELD_COMPLETENESS_NAMES[compCode] ?? 'unsupported',
+          insnsScanned,
+          matchInsnOff: rawMatchOff === HEX_FIELD_NO_MATCH_OFF ? null : rawMatchOff,
+          matchVa: rawMatchOff === HEX_FIELD_NO_MATCH_OFF ? null : rawMatchVa,
+          flags,
+          engine: 'wasm',
+          reason: null,
+        };
+      }
+      recordWasmCall('field_access_verifier');
+    } catch {
+      recordFallback('field_access_verifier:wasm_exception');
+      for (let i = cursor; i < chunkEnd; i++) {
+        results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+      }
+    } finally {
+      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+    }
+
+    cursor = chunkEnd;
+  }
+
+  return {
+    ok: true,
+    engine: 'wasm',
+    reason: null,
+    detail: null,
+    results,
+  };
 }
