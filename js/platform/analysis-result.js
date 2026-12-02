@@ -1,6 +1,6 @@
 import { functionSeedConfidence, isExactFunctionSeed } from './worker-validation.js';
 import { elfLoaderEntrySectionAnalysisWindow } from '../binary/elf-mapping.js';
-import { DEBUG_DEFAULT_BUDGET, extractFunctionPrototypes, parseDebugInfo } from '../analysis/debug/dwarf.js';
+import { DEBUG_DEFAULT_BUDGET, decodeDwarfFrameBase, decodeDwarfLocation, extractFunctionPrototypes, parseDebugInfo } from '../analysis/debug/dwarf.js';
 import { resolveStrippedObjcMethods } from '../analysis/apple/objc-method-resolver.js';
 
 function provenance(source, confidence = 1) {
@@ -312,12 +312,16 @@ const DWARF_TAG = Object.freeze({
   class_type: 0x02,
   enumeration_type: 0x04,
   formal_parameter: 0x05,
+  lexical_block: 0x0b,
   member: 0x0d,
   pointer_type: 0x0f,
+  compile_unit: 0x11,
+  partial_unit: 0x12,
   structure_type: 0x13,
   subroutine_type: 0x15,
   typedef: 0x16,
   union_type: 0x17,
+  inlined_subroutine: 0x1d,
   subrange_type: 0x21,
   base_type: 0x24,
   const_type: 0x26,
@@ -327,16 +331,19 @@ const DWARF_TAG = Object.freeze({
 });
 
 const DWARF_AT = Object.freeze({
+  location: 0x02,
   name: 0x03,
   byte_size: 0x0b,
   bit_offset: 0x0c,
   bit_size: 0x0d,
   low_pc: 0x11,
   upper_bound: 0x2f,
+  abstract_origin: 0x31,
   count: 0x37,
   data_member_location: 0x38,
   declaration: 0x3c,
   encoding: 0x3e,
+  frame_base: 0x40,
   specification: 0x47,
   type: 0x49,
   data_bit_offset: 0x6b,
@@ -373,8 +380,9 @@ function dwarfEffectiveAttr(die, attr, dies) {
   if (direct) return { entry: direct, owner: die };
   let cur = die;
   const seen = new Set([die.offset]);
-  for (let depth = 0; depth < 8 && cur?.attributes?.has(DWARF_AT.specification); depth += 1) {
-    const next = dwarfRefTarget(cur.attributes.get(DWARF_AT.specification), cur, dies);
+  for (let depth = 0; depth < 8 && (cur?.attributes?.has(DWARF_AT.specification) || cur?.attributes?.has(DWARF_AT.abstract_origin)); depth += 1) {
+    const refAttr = cur.attributes.get(DWARF_AT.specification) ?? cur.attributes.get(DWARF_AT.abstract_origin);
+    const next = dwarfRefTarget(refAttr, cur, dies);
     if (!next || seen.has(next.offset)) break;
     seen.add(next.offset);
     const inherited = next.attributes?.get(attr);
@@ -422,11 +430,12 @@ function dwarfCBaseType(name, size, encoding) {
   return n || 'uint64_t';
 }
 
-function extractDwarfStructTypesAndFunctions(parsed) {
+export function extractDwarfStructTypesAndFunctions(parsed) {
   const dwarfTypes = {};
   const functionDwarfTypes = {};
+  const dwarfGlobals = new Map();
   const dies = parsed?.dies;
-  if (!(dies instanceof Map) || dies.size === 0) return { dwarfTypes, functionDwarfTypes };
+  if (!(dies instanceof Map) || dies.size === 0) return { dwarfTypes, functionDwarfTypes, dwarfGlobals };
 
   const membersByParent = new Map();
   const subrangesByParent = new Map();
@@ -506,7 +515,7 @@ function extractDwarfStructTypesAndFunctions(parsed) {
 
   const resolveFieldType = (typeDie, depth = 0) => {
     if (!typeDie || depth > 12) return { type: 'uint64_t', size: 0 };
-    const { die: base } = unwrapQualsAndTypedefs(typeDie);
+    const { die: base, isConst } = unwrapQualsAndTypedefs(typeDie);
     if (!base) return { type: 'void', size: 0 };
     const addrSize = base.unit?.addressSize ?? 8;
 
@@ -514,28 +523,46 @@ function extractDwarfStructTypesAndFunctions(parsed) {
       const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 0;
       const enc = dwarfNumeric(dwarfAttr(base, DWARF_AT.encoding));
       const name = dwarfAttr(base, DWARF_AT.name);
-      return { type: dwarfCBaseType(name, size, enc), size, isFloat: enc === 0x04 };
+      const isFloat = enc === 0x04;
+      const isBool = enc === 0x02 || name === '_Bool' || name === 'bool';
+      const unsigned = enc === 0x07 || enc === 0x08 || (typeof name === 'string' && /\bunsigned\b/.test(name));
+      const isSigned = !isFloat && !isBool && !unsigned;
+      return { type: dwarfCBaseType(name, size, enc), size, isFloat, isSigned };
     }
     if (base.tag === DWARF_TAG.enumeration_type) {
       const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 4;
-      return { type: dwarfCBaseType('int', size, 0x05), size };
+      return { type: dwarfCBaseType('int', size, 0x05), size, isSigned: true };
     }
     if (base.tag === DWARF_TAG.pointer_type) {
       const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? addrSize;
       const target = dwarfTypeTarget(base, dies);
-      if (!target) return { type: 'void *', size, isPointer: true };
-      const { die: pointee } = unwrapQualsAndTypedefs(target);
-      if (!pointee) return { type: 'void *', size, isPointer: true };
+      if (!target) return { type: 'void *', size, isPointer: true, isConst };
+      const { die: pointee, isConst: pointeeConst } = unwrapQualsAndTypedefs(target);
+      if (!pointee) return { type: 'void *', size, isPointer: true, isConst: isConst || pointeeConst };
       if (pointee.tag === DWARF_TAG.subroutine_type) {
-        return { type: 'void *', size, isPointer: true, isFuncPtr: true };
+        return { type: 'void *', size, isPointer: true, isFuncPtr: true, isConst: isConst || pointeeConst };
       }
       const ptName = structNameByOffset.get(pointee.offset) ?? null;
       if (ptName) {
         const kw = pointee.tag === DWARF_TAG.union_type ? 'union' : 'struct';
-        return { type: `${kw} ${ptName} *`, size, isPointer: true, pointeeStruct: ptName };
+        return { type: `${kw} ${ptName} *`, size, isPointer: true, pointeeStruct: ptName, isConst: pointeeConst };
       }
       const inner = resolveFieldType(pointee, depth + 1);
-      return { type: `${inner.type} *`, size, isPointer: true };
+      if (inner.isArray && Array.isArray(inner.dims) && inner.dims.length > 0) {
+        return {
+          type: `${inner.elemType} *`,
+          size,
+          isPointer: true,
+          isConst: pointeeConst,
+          arrayPtr: {
+            elemType: inner.elemType,
+            elemSize: inner.elemSize,
+            dims: inner.dims.slice(),
+            isConst: Boolean(pointeeConst),
+          },
+        };
+      }
+      return { type: `${inner.type} *`, size, isPointer: true, isConst: pointeeConst };
     }
     if (base.tag === DWARF_TAG.structure_type || base.tag === DWARF_TAG.union_type || base.tag === DWARF_TAG.class_type) {
       const size = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 0;
@@ -546,41 +573,44 @@ function extractDwarfStructTypesAndFunctions(parsed) {
         size,
         isStruct: true,
         structName: sName,
+        isConst,
       };
     }
     if (base.tag === DWARF_TAG.array_type) {
       const elemTarget = dwarfTypeTarget(base, dies);
       const elemInfo = resolveFieldType(elemTarget, depth + 1);
       const subranges = subrangesByParent.get(base.offset) || [];
-      let totalCount = null;
-      if (subranges.length === 1) {
-        const sr = subranges[0];
+      const ownDims = [];
+      let dimsComplete = subranges.length > 0;
+      for (const sr of subranges) {
         const count = dwarfNumeric(dwarfAttr(sr, DWARF_AT.count));
         const upper = dwarfNumeric(dwarfAttr(sr, DWARF_AT.upper_bound));
-        if (count != null) totalCount = count;
-        else if (upper != null) totalCount = upper + 1;
-      } else if (subranges.length > 1) {
-        let prod = 1;
-        let ok = true;
-        for (const sr of subranges) {
-          const count = dwarfNumeric(dwarfAttr(sr, DWARF_AT.count));
-          const upper = dwarfNumeric(dwarfAttr(sr, DWARF_AT.upper_bound));
-          const dim = count != null ? count : (upper != null ? upper + 1 : null);
-          if (dim == null || dim <= 0) { ok = false; break; }
-          prod *= dim;
-        }
-        if (ok) totalCount = prod;
+        const dim = count != null ? count : (upper != null ? upper + 1 : null);
+        if (dim == null || dim <= 0) { dimsComplete = false; break; }
+        ownDims.push(dim);
       }
-      const elemSize = elemInfo.size || 0;
-      const totalSize = (totalCount != null && elemSize > 0) ? totalCount * elemSize : 0;
+      const innerDims = (elemInfo.isArray && Array.isArray(elemInfo.dims)) ? elemInfo.dims : [];
+      const dims = dimsComplete ? [...ownDims, ...innerDims] : [];
+      let totalCount = null;
+      if (dims.length > 0) {
+        let prod = 1;
+        for (const d of dims) prod *= d;
+        totalCount = prod;
+      }
+      const leafElemType = elemInfo.isArray ? elemInfo.elemType : elemInfo.type;
+      const leafElemSize = elemInfo.isArray ? (elemInfo.elemSize || 0) : (elemInfo.size || 0);
+      const totalSize = (totalCount != null && leafElemSize > 0) ? totalCount * leafElemSize : 0;
+      const dimSuffix = dims.length > 0 ? dims.map((d) => `[${d}]`).join('') : '[]';
       return {
-        type: totalCount != null ? `${elemInfo.type}[${totalCount}]` : `${elemInfo.type}[]`,
+        type: `${leafElemType}${dimSuffix}`,
         size: totalSize,
         isArray: true,
         arrayLen: totalCount,
-        elemType: elemInfo.type,
-        elemSize,
+        dims,
+        elemType: leafElemType,
+        elemSize: leafElemSize,
         ...(elemInfo.isStruct && elemInfo.structName ? { elemStruct: elemInfo.structName } : {}),
+        ...(elemInfo.isArray && elemInfo.elemStruct ? { elemStruct: elemInfo.elemStruct } : {}),
         ...(elemInfo.isPointer ? { elemIsPointer: true } : {}),
         ...(elemInfo.pointeeStruct ? { elemPointeeStruct: elemInfo.pointeeStruct } : {}),
       };
@@ -622,6 +652,7 @@ function extractDwarfStructTypesAndFunctions(parsed) {
         ...(ft.isArray ? {
           isArray: true,
           arrayLen: ft.arrayLen,
+          dims: ft.dims || [],
           elemType: ft.elemType,
           elemSize: ft.elemSize,
           ...(ft.elemStruct ? { elemStruct: ft.elemStruct } : {}),
@@ -636,8 +667,6 @@ function extractDwarfStructTypesAndFunctions(parsed) {
       if (name !== (canonical || name)) dwarfTypes[name] = def;
     }
   }
-
-  if (Object.keys(dwarfTypes).length === 0) return { dwarfTypes, functionDwarfTypes };
 
   const resolveStructPointerBinding = (typeDie) => {
     if (!typeDie) return null;
@@ -657,6 +686,58 @@ function extractDwarfStructTypesAndFunctions(parsed) {
     return null;
   };
 
+  const dieEndian = (die) => (die?.unit?.littleEndian === false ? 'big' : 'little');
+  const dieAddrSize = (die) => (die?.unit?.addressSize === 4 ? 4 : 8);
+
+  // Extract global variables with DW_OP_addr locations (compile_unit/partial_unit or static locals).
+  for (const die of dies.values()) {
+    if (die.tag !== DWARF_TAG.variable) continue;
+    const locBytes = dwarfAttr(die, DWARF_AT.location);
+    if (!(locBytes instanceof Uint8Array) || locBytes.length === 0) continue;
+    const loc = decodeDwarfLocation(locBytes, null, dieEndian(die), dieAddrSize(die));
+    if (!loc || loc.kind !== 'addr') continue;
+    const vName = dwarfEffectiveAttr(die, DWARF_AT.name, dies)?.entry?.value;
+    if (typeof vName !== 'string' || !DWARF_IDENT_RE.test(vName)) continue;
+    const typeDie = dwarfTypeTarget(die, dies);
+    if (!typeDie) continue;
+    const ft = resolveFieldType(typeDie);
+    const addrHex = loc.addrHex.toLowerCase();
+    if (!dwarfGlobals.has(addrHex)) {
+      dwarfGlobals.set(addrHex, {
+        name: vName,
+        cType: ft.type,
+        byteSize: ft.size || 0,
+        elemSize: ft.isArray ? (ft.elemSize || 0) : (ft.size || 0),
+        dims: ft.isArray && Array.isArray(ft.dims) ? ft.dims.slice() : [],
+        structName: ft.isPointer ? null : (ft.structName || ft.elemStruct || null),
+      });
+    }
+  }
+
+  // Recursively collect DW_TAG_variable DIEs inside a subprogram and its DW_TAG_lexical_block children.
+  const collectSubprogramVars = (subprogramDie) => {
+    const out = [];
+    const seen = new Set([subprogramDie.offset]);
+    const walk = (parentDie, depth) => {
+      if (depth > 16) return;
+      const directVars = varsByParent.get(parentDie.offset);
+      if (directVars) {
+        for (const vDie of directVars) out.push(vDie);
+      }
+      for (const childOff of parentDie.children || []) {
+        if (seen.has(childOff)) continue;
+        seen.add(childOff);
+        const child = dies.get(childOff);
+        if (!child) continue;
+        if (child.tag === DWARF_TAG.lexical_block) {
+          walk(child, depth + 1);
+        }
+      }
+    };
+    walk(subprogramDie, 0);
+    return out;
+  };
+
   for (const die of dies.values()) {
     if (die.tag !== DWARF_TAG.subprogram) continue;
     const lowPc = dwarfAttr(die, DWARF_AT.low_pc);
@@ -666,46 +747,165 @@ function extractDwarfStructTypesAndFunctions(parsed) {
     else if (typeof lowPc === 'number' && Number.isSafeInteger(lowPc) && lowPc >= 0) lowPcBig = BigInt(lowPc);
     if (lowPcBig == null || lowPcBig < 0n) continue;
 
+    const endian = dieEndian(die);
+    const addrSize = dieAddrSize(die);
+    const frameBaseBytes = dwarfAttr(die, DWARF_AT.frame_base);
+    const frameBaseInfo = frameBaseBytes instanceof Uint8Array
+      ? decodeDwarfFrameBase(frameBaseBytes, endian)
+      : null;
+
     const paramDies = paramsByParent.get(die.offset) || [];
-    const varDies = varsByParent.get(die.offset) || [];
+    const varDies = collectSubprogramVars(die);
     const params = {};
+    const locals = {};
+    const stackVars = [];
     let hasAny = false;
+
+    const pushStackVar = (vDie, fallbackName = null) => {
+      const locBytes = dwarfAttr(vDie, DWARF_AT.location);
+      if (!(locBytes instanceof Uint8Array) || locBytes.length === 0) return;
+      const loc = decodeDwarfLocation(locBytes, frameBaseInfo, endian, addrSize);
+      if (!loc || loc.kind !== 'stack') return;
+      const rawName = dwarfEffectiveAttr(vDie, DWARF_AT.name, dies)?.entry?.value ?? fallbackName;
+      if (typeof rawName !== 'string' || !DWARF_IDENT_RE.test(rawName)) return;
+      const typeDie = dwarfTypeTarget(vDie, dies);
+      if (!typeDie) return;
+      const ft = resolveFieldType(typeDie);
+      if (!ft || !ft.size || ft.size <= 0) return;
+      const kind = ft.isArray ? 'array' : ft.isStruct ? 'struct' : ft.isPointer ? 'pointer' : 'scalar';
+      stackVars.push({
+        name: rawName,
+        base: loc.base,
+        offset: loc.offset,
+        byteSize: ft.size,
+        elemSize: ft.isArray ? (ft.elemSize || ft.size) : ft.size,
+        kind,
+        cType: ft.isArray ? (ft.elemType || ft.type) : ft.type,
+        elemType: ft.isArray ? (ft.elemType || null) : null,
+        dims: ft.isArray && Array.isArray(ft.dims) ? ft.dims.slice() : [],
+        structName: ft.structName || ft.pointeeStruct || ft.elemStruct || null,
+        isSigned: Boolean(ft.isSigned),
+      });
+      hasAny = true;
+    };
+
+    let gpRegIdx = 0;
     for (let i = 0; i < paramDies.length; i += 1) {
       const pDie = paramDies[i];
-      const binding = resolveStructPointerBinding(dwarfTypeTarget(pDie, dies));
-      if (!binding) continue;
-      const pName = dwarfAttr(pDie, DWARF_AT.name) || `arg${i}`;
-      params[pName] = { ...binding, paramIndex: i };
-      hasAny = true;
+      const pName = dwarfEffectiveAttr(pDie, DWARF_AT.name, dies)?.entry?.value || `arg${i}`;
+      const pTypeDie = dwarfTypeTarget(pDie, dies);
+      const binding = resolveStructPointerBinding(pTypeDie);
+      if (binding) {
+        params[pName] = {
+          ...binding,
+          name: pName,
+          paramIndex: i,
+          regIdx: gpRegIdx,
+          byValIndirect: false,
+          arrayPtr: null,
+        };
+        gpRegIdx += 1;
+        hasAny = true;
+      } else if (pTypeDie) {
+        const { die: base, isConst } = unwrapQualsAndTypedefs(pTypeDie);
+        const ft = resolveFieldType(pTypeDie);
+        const isScalarFloat = Boolean(ft?.isFloat && !ft.isPointer && !ft.isArray && !ft.isStruct);
+        if (base && (base.tag === DWARF_TAG.structure_type || base.tag === DWARF_TAG.union_type || base.tag === DWARF_TAG.class_type)) {
+          const sName = structNameByOffset.get(base.offset) ?? null;
+          const byteSize = dwarfNumeric(dwarfAttr(base, DWARF_AT.byte_size)) ?? 0;
+          if (sName && dwarfTypes[sName] && byteSize > 16) {
+            const kw = dwarfTypes[sName].kind;
+            params[pName] = {
+              name: pName,
+              structName: sName,
+              type: `${isConst ? 'const ' : ''}${kw} ${sName} *`,
+              isPointer: true,
+              isConst,
+              paramIndex: i,
+              regIdx: gpRegIdx,
+              byValIndirect: true,
+              arrayPtr: null,
+            };
+            gpRegIdx += 1;
+            hasAny = true;
+          } else {
+            gpRegIdx += byteSize > 8 ? 2 : 1;
+          }
+        } else if (ft.isPointer && ft.arrayPtr) {
+          params[pName] = {
+            name: pName,
+            type: ft.type,
+            isPointer: true,
+            isConst: Boolean(ft.isConst),
+            paramIndex: i,
+            regIdx: gpRegIdx,
+            byValIndirect: false,
+            structName: null,
+            arrayPtr: ft.arrayPtr,
+          };
+          gpRegIdx += 1;
+          hasAny = true;
+        } else if (!isScalarFloat) {
+          gpRegIdx += 1;
+        }
+      } else {
+        gpRegIdx += 1;
+      }
+      pushStackVar(pDie, pName);
     }
-    const locals = {};
+
     for (const vDie of varDies) {
-      const vName = dwarfAttr(vDie, DWARF_AT.name);
-      if (typeof vName !== 'string' || !DWARF_IDENT_RE.test(vName)) continue;
-      const binding = resolveStructPointerBinding(dwarfTypeTarget(vDie, dies));
-      if (!binding) continue;
-      locals[vName] = binding;
-      hasAny = true;
+      const vName = dwarfEffectiveAttr(vDie, DWARF_AT.name, dies)?.entry?.value;
+      if (typeof vName === 'string' && DWARF_IDENT_RE.test(vName)) {
+        const binding = resolveStructPointerBinding(dwarfTypeTarget(vDie, dies));
+        if (binding) {
+          locals[vName] = binding;
+          hasAny = true;
+        }
+      }
+      pushStackVar(vDie);
     }
+
+    let returnType = null;
+    const retTypeDie = dwarfTypeTarget(die, dies);
+    if (retTypeDie) {
+      const retBinding = resolveStructPointerBinding(retTypeDie);
+      const retFt = resolveFieldType(retTypeDie);
+      if (retBinding) {
+        returnType = { type: retBinding.type, structName: retBinding.structName, isStructPtr: true };
+        hasAny = true;
+      } else if (retFt && retFt.type && retFt.type !== 'void') {
+        returnType = {
+          type: retFt.type,
+          structName: retFt.structName || retFt.pointeeStruct || null,
+          isStructPtr: false,
+        };
+      }
+    }
+
+    if (stackVars.length > 1) {
+      stackVars.sort((a, b) => (a.base < b.base ? -1 : a.base > b.base ? 1 : (a.offset - b.offset) || (a.byteSize - b.byteSize)));
+    }
+
     if (hasAny) {
-      functionDwarfTypes[lowPcBig.toString()] = { params, locals };
+      functionDwarfTypes[lowPcBig.toString()] = { params, returnType, locals, stackVars };
     }
   }
 
-  return { dwarfTypes, functionDwarfTypes };
+  return { dwarfTypes, functionDwarfTypes, dwarfGlobals };
 }
 
 function extractDwarfInfoForImage(image, dwarfSections) {
   const sections = collectDwarfSections(image, dwarfSections);
-  if (!sections) return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {} };
+  if (!sections) return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
   try {
     const endian = resolveDwarfEndian(image);
     const parsed = parseDebugInfo(sections, DEBUG_DEFAULT_BUDGET, { endian });
     const funcPrototypes = extractFunctionPrototypes(parsed);
-    const { dwarfTypes, functionDwarfTypes } = extractDwarfStructTypesAndFunctions(parsed);
-    return { funcPrototypes, dwarfTypes, functionDwarfTypes };
+    const { dwarfTypes, functionDwarfTypes, dwarfGlobals } = extractDwarfStructTypesAndFunctions(parsed);
+    return { funcPrototypes, dwarfTypes, functionDwarfTypes, dwarfGlobals };
   } catch {
-    return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {} };
+    return { funcPrototypes: {}, dwarfTypes: {}, functionDwarfTypes: {}, dwarfGlobals: new Map() };
   }
 }
 
@@ -990,6 +1190,7 @@ export function emptyAnalysis() {
     funcPrototypes: {},
     dwarfTypes: {},
     functionDwarfTypes: {},
+    dwarfGlobals: new Map(),
     symbolTruth: null,
     __transfer: [addrs.buffer, kinds.buffer, flags.buffer, funcs.buffer, funcEnds.buffer],
   };

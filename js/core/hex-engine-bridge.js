@@ -4320,22 +4320,65 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       || new RegExp(`\\*[^;\\n]*&\\s*global_${hex}\\b[^;\\n]*=(?!=)`).test(code)
     );
     const isGlobalMultiByteNumericDerefInCode = (code, hex) => {
-      if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|int|short|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)) {
+      const numericPtrTypes = '(?:u?int(?:16|32|64|128)(?:_t)?|int|short|long(?:\\s+long)?|float|double)';
+      if (new RegExp(`\\*\\s*\\(\\s*${numericPtrTypes}\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:uintptr_t|uint64|uint64_t)\\s*\\)\\s*|\\(\\s*)*&\\s*global_${hex}\\b`).test(code)) {
         return true;
       }
       if (new RegExp(`&\\s*global_${hex}\\b\\s*\\)?\\s*[+-]`).test(code)) {
         return true;
       }
-      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\\(\\s*(?:uint64|uintptr_t)\\s*\\)\\s*)*\\(?\\s*&\\s*global_${hex}\\b`, 'g');
+      const ptrCastPrefix = `(?:\\(\\s*(?:uint64|uint64_t|int64_t|uintptr_t|(?:const\\s+)?(?:void|char|${numericPtrTypes})\\s*\\*)\\s*\\)\\s*|\\(\\s*)*`;
+      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*${ptrCastPrefix}&\\s*global_${hex}\\b`, 'g');
+      const lineAssignRe = new RegExp(`^\\s*(?:((?:const\\s+)?(?:u?int(?:8|16|32|64|128)(?:_t)?|int|short|long(?:\\s+long)?|float|double|size_t|uintptr_t|void|char)(?:\\s*\\*)?)\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*=(?!=)\\s*([^;]+);?`);
+      const numericPtrDeclRe = new RegExp(`^(?:const\\s+)?${numericPtrTypes}\\s*\\*$`);
+      const numericPtrCastRe = new RegExp(`\\(\\s*(?:const\\s+)?${numericPtrTypes}\\s*\\*\\s*\\)`);
+      const lineCompoundOffRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[+-]=\s*/;
       let m;
       while ((m = assignRe.exec(code)) !== null) {
-        const reg = m[1];
-        const derefRe = new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*${reg}\\b`);
-        const reassRe = new RegExp(`^\\s*${reg}\\s*=(?!=)`);
-        const afterLines = code.slice(assignRe.lastIndex).split('\n').slice(1, 12);
-        for (const ln of afterLines) {
+        const live = new Set([m[1]]);
+        const typedNumPtrs = new Set();
+        const rawLines = code.slice(assignRe.lastIndex).split('\n').slice(0, 65);
+        const firstSemi = rawLines[0].indexOf(';');
+        const stmts = [];
+        if (firstSemi >= 0) {
+          const tail = rawLines[0].slice(firstSemi + 1).trim();
+          if (tail) stmts.push(...tail.split(';'));
+        }
+        for (let li = 1; li < rawLines.length; li += 1) {
+          stmts.push(rawLines[li]);
+        }
+        for (const ln of stmts) {
+          if (live.size === 0 || /^\}/.test(ln)) break;
+          const aliasAlt = [...live].join('|');
+          const derefRe = new RegExp(
+            `\\*\\s*\\(\\s*${numericPtrTypes}\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:uintptr_t|uint64|uint64_t)\\s*\\)\\s*|\\(\\s*)*\\b(?:${aliasAlt})\\b`,
+          );
           if (derefRe.test(ln)) return true;
-          if (reassRe.test(ln) || /^\s*\}/.test(ln)) break;
+          if (typedNumPtrs.size > 0) {
+            const numPtrAlt = [...typedNumPtrs].join('|');
+            const typedDerefRe = new RegExp(`(?:\\*\\s*\\(?\\s*\\b(?:${numPtrAlt})\\b|\\b(?:${numPtrAlt})\\s*\\[)`);
+            if (typedDerefRe.test(ln)) return true;
+          }
+          const am = lineAssignRe.exec(ln);
+          if (am) {
+            const declType = (am[1] || '').trim();
+            const dst = am[2];
+            const rhs = am[3].trim();
+            const copyRe = new RegExp(
+              `^${ptrCastPrefix}\\b(?:${aliasAlt})\\b(?:\\s*\\))*(?:\\s*[+-]\\s*(?:0x[0-9A-Fa-f]+|\\d+)[uUlL]*\\s*\\)*)?$`,
+            );
+            if (copyRe.test(rhs)) {
+              live.add(dst);
+              if (numericPtrDeclRe.test(declType) || numericPtrCastRe.test(rhs)) {
+                typedNumPtrs.add(dst);
+              }
+            } else {
+              live.delete(dst);
+              typedNumPtrs.delete(dst);
+            }
+          } else if (!lineCompoundOffRe.test(ln)) {
+            // Non-assignment statement (call, branch, etc.) preserves live alias set.
+          }
         }
       }
       return false;
@@ -4430,7 +4473,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         const escapedStr = formatCStringBytes(bytes, 0, bytes.length, true);
         if (escapedStr !== null && escapedStr.length >= 1) {
           changed = true;
-          resolvedRoStringGlobals.push({ hex, escapedStr });
+          resolvedRoStringGlobals.push({ hex, escapedStr, bytes });
           return '';
         }
       }
@@ -4492,7 +4535,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         }
       }
     }
-    for (const { hex, escapedStr } of resolvedRoStringGlobals) {
+    for (const { hex, escapedStr, bytes } of resolvedRoStringGlobals) {
       // Inline (const char *)&global_XXXX / (char *)&global_XXXX directly as C string literals.
       out = out.replace(
         new RegExp(`\\(\\s*(?:const\\s+)?char\\s*\\*\\s*\\)\\s*&global_${hex}\\b`, 'g'),
@@ -4503,10 +4546,33 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       if (!new RegExp(`\\bglobal_${hex}\\b`).test(withoutDef)) {
         out = withoutDef;
       } else {
-        out = out.replace(
-          defRe,
-          (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+        const looksLikeSingleCtrlInt32 = Boolean(
+          bytes && bytes.length >= 4
+          && bytes[0] < 0x20 && bytes[1] === 0 && bytes[2] === 0 && bytes[3] === 0,
         );
+        const hasNonAddrUse = new RegExp(`(?<!&\\s*)\\bglobal_${hex}\\b`).test(withoutDef);
+        if (
+          bytes && bytes.length > 0
+          && (isGlobalMultiByteNumericDerefInCode(withoutDef, hex) || hasNonAddrUse || looksLikeSingleCtrlInt32)
+        ) {
+          needUint8 = true;
+          const hexParts = new Array(bytes.length);
+          for (let bi = 0; bi < bytes.length; bi += 1) hexParts[bi] = HEX_BYTE_LUT[bytes[bi]];
+          const arr = hexParts.join(', ');
+          const bufDecl = `static _Alignas(16) uint8_t __hex_global_${hex}_buf[${bytes.length}] = { ${arr} };`;
+          const macroRhs = (hasNonAddrUse && bytes.length >= 8)
+            ? `(*(uint64 *)__hex_global_${hex}_buf)`
+            : `(__hex_global_${hex}_buf[0])`;
+          out = out.replace(
+            defRe,
+            (m) => `${m.startsWith('\n') ? '\n' : ''}${bufDecl}\n#define global_${hex} ${macroRhs}`,
+          );
+        } else {
+          out = out.replace(
+            defRe,
+            (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+          );
+        }
       }
     }
     if (resolvedFuncPtrGlobals.length > 0 || resolvedRoStringGlobals.length > 0) {

@@ -438,6 +438,7 @@ HexStatus optimize_ir(
 
   // Reusable per-iteration work arrays on scratch.
   uint8_t* is_const = val_count > 0u ? scratch.alloc<uint8_t>(val_count) : nullptr;
+  uint8_t* is_zext32 = val_count > 0u ? scratch.alloc<uint8_t>(val_count) : nullptr;
   uint64_t* const_val = val_count > 0u ? scratch.alloc<uint64_t>(val_count) : nullptr;
   uint32_t* rep = val_count > 0u ? scratch.alloc<uint32_t>(val_count) : nullptr;
   uint32_t* def_inst = val_count > 0u ? scratch.alloc<uint32_t>(val_count) : nullptr;
@@ -445,7 +446,7 @@ HexStatus optimize_ir(
   uint8_t* live_val = val_count > 0u ? scratch.alloc<uint8_t>(val_count) : nullptr;
   uint8_t* live_inst = inst_count > 0u ? scratch.alloc<uint8_t>(inst_count) : nullptr;
   uint8_t* live_phi = phi_count > 0u ? scratch.alloc<uint8_t>(phi_count) : nullptr;
-  if ((val_count > 0u && (!is_const || !const_val || !rep || !def_inst || !def_phi || !live_val)) ||
+  if ((val_count > 0u && (!is_const || !is_zext32 || !const_val || !rep || !def_inst || !def_phi || !live_val)) ||
       (inst_count > 0u && !live_inst) ||
       (phi_count > 0u && !live_phi)) {
     return HEX_ERR_OOM;
@@ -560,13 +561,54 @@ HexStatus optimize_ir(
     // -----------------------------------------------------------------------
     if (val_count > 0u) {
       mem_set(is_const, 0, val_count);
+      mem_set(is_zext32, 0, val_count);
       for (uint32_t i = 0; i < inst_count; ++i) {
-        if (fn.insts[i].op == HEX_IR_OP_CONST) {
-          const uint32_t dst = fn.inst_ssa_dst[i];
-          if (dst != kNone && dst < val_count) {
-            is_const[dst] = 1u;
-            const_val[dst] = fn.insts[i].imm64_or_sym;
+        const IrInst& ins = fn.insts[i];
+        const uint32_t dst = fn.inst_ssa_dst[i];
+        if (dst == kNone || dst >= val_count) continue;
+        if (ins.op == HEX_IR_OP_CONST) {
+          is_const[dst] = 1u;
+          const_val[dst] = ins.imm64_or_sym;
+          if ((ins.imm64_or_sym >> 32) == 0ULL) is_zext32[dst] = 1u;
+        } else if (ins.op == HEX_IR_OP_CMP) {
+          is_zext32[dst] = 1u;
+        } else if (ins.op == HEX_IR_OP_BIN && (ins.flags & HEX_IR_FLAG_WIDTH32) != 0u) {
+          is_zext32[dst] = 1u;
+        } else if (ins.op == HEX_IR_OP_UN) {
+          const uint16_t un_sub = static_cast<uint16_t>(ins.flags & 0x0fu);
+          if (un_sub == HEX_IR_UN_ZEXT32 ||
+              ((ins.flags & HEX_IR_FLAG_WIDTH32) != 0u && un_sub != HEX_IR_UN_SEXT32)) {
+            is_zext32[dst] = 1u;
           }
+        }
+      }
+      // Propagate proven 32-bit zero-extension through PHIs and 64-bit MOVs.
+      for (uint32_t zp = 0u; zp < 2u; ++zp) {
+        for (uint32_t i = 0; i < inst_count; ++i) {
+          if (fn.insts[i].op == HEX_IR_OP_MOV) {
+            const uint32_t dst = fn.inst_ssa_dst[i];
+            const uint32_t src = fn.inst_ssa_arg0[i];
+            if (dst != kNone && dst < val_count && src != kNone && src < val_count && is_zext32[src]) {
+              is_zext32[dst] = 1u;
+            }
+          }
+        }
+        for (uint32_t p = 0; p < phi_count; ++p) {
+          const IrPhi& phi = fn.phis[p];
+          if (phi.ssa_value_id == kNone || phi.ssa_value_id >= val_count || phi.incoming_count == 0u) continue;
+          if (is_zext32[phi.ssa_value_id]) continue;
+          bool all_z32 = true;
+          bool saw_other = false;
+          for (uint32_t k = 0; k < phi.incoming_count; ++k) {
+            const uint32_t inc = fn.phi_incoming[phi.incoming_offset + k].ssa_value_id;
+            if (inc == phi.ssa_value_id) continue;
+            if (inc == kNone || inc >= val_count || !is_zext32[inc]) {
+              all_z32 = false;
+              break;
+            }
+            saw_other = true;
+          }
+          if (all_z32 && saw_other) is_zext32[phi.ssa_value_id] = 1u;
         }
       }
 
@@ -583,9 +625,17 @@ HexStatus optimize_ir(
               rewrite_to_const(fn, i, folded);
               is_const[dst] = 1u;
               const_val[dst] = folded;
+              if ((folded >> 32) == 0ULL) is_zext32[dst] = 1u;
               ++iter_changes;
               ++stats.const_folds;
             }
+          } else if (static_cast<uint16_t>(ins.flags & 0x0fu) == HEX_IR_UN_ZEXT32 &&
+                     a0 != kNone && a0 < val_count && is_zext32[a0]) {
+            // Redundant ZEXT32 on an already proven 32-bit zero-extended value -> 64-bit MOV (elided by copy prop).
+            rewrite_to_mov(fn, i, a0);
+            is_zext32[dst] = 1u;
+            ++iter_changes;
+            ++stats.algebraic_simplifications;
           }
         } else if (ins.op == HEX_IR_OP_UN && dst != kNone) {
           const uint32_t a0 = fn.inst_ssa_arg0[i];
@@ -738,7 +788,12 @@ HexStatus optimize_ir(
             ++stats.algebraic_simplifications;
           } else if (ident_src != kNone) {
             if (w32) {
-              rewrite_to_zext32(fn, i, ident_src);
+              if (ident_src < val_count && is_zext32[ident_src]) {
+                rewrite_to_mov(fn, i, ident_src);
+              } else {
+                rewrite_to_zext32(fn, i, ident_src);
+              }
+              is_zext32[dst] = 1u;
             } else {
               rewrite_to_mov(fn, i, ident_src);
             }

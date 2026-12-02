@@ -201,6 +201,22 @@ export class SymbolIndex {
         }
       }
     }
+    this.dwarfGlobals = new Map();
+    if (r.dwarfGlobals instanceof Map) {
+      for (const [k, info] of r.dwarfGlobals.entries()) {
+        const key = typeof k === 'string' ? k.replace(/^0x/i, '').toLowerCase() : null;
+        if (key && info && typeof info === 'object') {
+          this.dwarfGlobals.set(key, info);
+        }
+      }
+    } else if (r.dwarfGlobals && typeof r.dwarfGlobals === 'object') {
+      for (const [k, info] of Object.entries(r.dwarfGlobals)) {
+        const key = typeof k === 'string' ? k.replace(/^0x/i, '').toLowerCase() : null;
+        if (key && info && typeof info === 'object') {
+          this.dwarfGlobals.set(key, info);
+        }
+      }
+    }
     this.functionTopologyRevision = 0;
     this.functionTopologyEnds = new Map();
     this.gen = ++SymbolIndex.gen;  // 解説のキャッシュ鍵に使う
@@ -415,6 +431,19 @@ export class SymbolIndex {
     const big = canonicalMetadataAddress(addr);
     if (big == null) return null;
     return this.functionDwarfTypes.get(big.toString()) || null;
+  }
+
+  /** DWARF から取得したグローバル変数の型情報をアドレスで引く。なければ null。 */
+  dwarfGlobalAt(addr) {
+    const big = canonicalMetadataAddress(addr);
+    if (big == null) return null;
+    return this.dwarfGlobals.get(big.toString(16)) || null;
+  }
+
+  /** すべての DWARF グローバル変数型情報 Map を返す。空なら null。 */
+  allDwarfGlobals() {
+    if (this.dwarfGlobals.size === 0) return null;
+    return this.dwarfGlobals;
   }
 
   get symbolCount() { return this.addrs.length; }

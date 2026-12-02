@@ -14,10 +14,57 @@ import {
 } from './core/hex-engine-bridge.js';
 import { recordWasmCall } from './core/wasm-telemetry.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
+import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
+
+// Per-binary WeakMap-isolated registry for cross-function inferred struct sharing (Section 2F #3).
+// Keyed by `opts.fileBytes` (Uint8Array) so separate binaries never pollute each other and GC cleanly.
+const INFERRED_STRUCT_REGISTRIES = new WeakMap();
+
+function getBinaryInferredStructRegistry(fileBytes) {
+  if (fileBytes && (fileBytes instanceof Uint8Array || ArrayBuffer.isView(fileBytes))) {
+    let reg = INFERRED_STRUCT_REGISTRIES.get(fileBytes);
+    if (!reg) {
+      reg = new Map();
+      INFERRED_STRUCT_REGISTRIES.set(fileBytes, reg);
+    }
+    return reg;
+  }
+  return new Map();
+}
+
+function mergeIntoStructRegistry(registry, fnKey, paramIdx, layout) {
+  if (!registry || !fnKey || !Number.isInteger(paramIdx) || paramIdx < 0 || !layout) return;
+  let paramMap = registry.get(fnKey);
+  if (!paramMap) {
+    paramMap = new Map();
+    registry.set(fnKey, paramMap);
+  }
+  const prev = paramMap.get(paramIdx);
+  const merged = prev ? mergeInferredStructLayouts(prev, layout) : layout;
+  if (merged) paramMap.set(paramIdx, merged);
+}
+
+function lookupInferredParamStructs(registry, addrHex, fnName) {
+  if (!registry || registry.size === 0) return null;
+  const byAddr = addrHex ? registry.get(`addr:${addrHex}`) : null;
+  const byName = fnName ? registry.get(`name:${fnName}`) : null;
+  if (!byAddr && !byName) return null;
+  const out = new Map();
+  if (byAddr) {
+    for (const [idx, lay] of byAddr) out.set(idx, lay);
+  }
+  if (byName) {
+    for (const [idx, lay] of byName) {
+      out.set(idx, out.has(idx) ? (mergeInferredStructLayouts(out.get(idx), lay) || lay) : lay);
+    }
+  }
+  return out.size > 0 ? out : null;
+}
+
 
 function canonicalSnapshot(model) {
   const snapshot = model?.__canonicalDecompiler ?? null;
@@ -384,8 +431,33 @@ function tryWasmDecompile(model, opts) {
       if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
       if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
       if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
+      const dwarfGlobals = opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null;
+      if (dwarfGlobals) liftOpts.dwarfGlobals = dwarfGlobals;
+      const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;
+      const structRegistry = getBinaryInferredStructRegistry(binaryBytes);
+      const addrHex = baseAddr != null ? BigInt(baseAddr).toString(16).toLowerCase() : '';
+      const knownInferred = lookupInferredParamStructs(structRegistry, addrHex, funcName);
+      if (knownInferred) liftOpts.inferredParamStructs = knownInferred;
+      liftOpts._outInferredTypedefs = [];
       const normalizedLines = normalizeStackSlotAliases(inputLines);
       const lifted = liftReexecutableLines(normalizedLines, liftOpts);
+      if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
+        try {
+          const extracted = extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
+          for (const entry of extracted) {
+            if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry);
+            if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry);
+          }
+          if (Array.isArray(extracted.calleeArgs)) {
+            for (const ca of extracted.calleeArgs) {
+              if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca);
+              if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca);
+            }
+          }
+        } catch {
+          // Fail-closed: cross-function struct propagation is best-effort.
+        }
+      }
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
         const rendered = lifted.lines.map((line) => {
           if (typeof line === 'string') return line;

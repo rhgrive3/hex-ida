@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "hex_abi.hpp"
+#include "hex_ida_frame.hpp"
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,7 @@ static const uint32_t HEX_STYLE_OPT_HAS_BODY_INDENT    = 1u << 14;
 static const uint32_t HEX_STYLE_OPT_INPUT_PREMASKED    = 1u << 15; // true for POST_NAMES call
 static const uint32_t HEX_STYLE_OPT_CAN_SKIP_NAMES     = 1u << 16; // allow PRE_NAMES to auto-chain POST_NAMES if out.len > 600 or overBudget
 static const uint32_t HEX_STYLE_OPT_HAS_WORK_BUDGET    = 1u << 17;
+static const uint32_t HEX_STYLE_OPT_INFER_STRUCTS      = 1u << 18;
 
 // Record kind codes
 static const uint8_t HEX_STYLE_KIND_NONE    = 0u;
@@ -153,6 +155,15 @@ struct alignas(4) HexStyleArgs {
   char*                        out_lits_buf;      // +0x74
   uint32_t                     out_lits_buf_cap;  // +0x78
   struct HexStyleOutMeta*      out_meta;          // +0x7C
+
+  // Optional DWARF stack locals & inferred struct typedef output
+  const char*                    dwarf_str_buf;     // +0x80
+  uint32_t                       dwarf_str_len;     // +0x84
+  const struct HexFrameDwarfVar* dwarf_vars;        // +0x88
+  uint32_t                       dwarf_var_count;   // +0x8C
+  char*                          out_typedef_buf;   // +0x90
+  uint32_t                       out_typedef_cap;   // +0x94
+  uint32_t*                      out_typedef_len;   // +0x98
 };
 
 #ifdef __cplusplus
@@ -167,8 +178,8 @@ static_assert(sizeof(HexStyleOutRec) == 32 && alignof(HexStyleOutRec) == 4,
 static_assert(sizeof(HexStyleOutMeta) == 48 && alignof(HexStyleOutMeta) == 4,
               "HexStyleOutMeta must be 48B POD");
 #if defined(__wasm32__)
-static_assert(sizeof(HexStyleArgs) == 128 && alignof(HexStyleArgs) == 4,
-              "HexStyleArgs must be 128B POD on wasm32");
+static_assert(sizeof(HexStyleArgs) == 156 && alignof(HexStyleArgs) == 4,
+              "HexStyleArgs must be 156B POD on wasm32");
 #endif
 #endif
 
