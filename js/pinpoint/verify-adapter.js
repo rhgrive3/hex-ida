@@ -37,7 +37,7 @@ export {
 
 const DEFAULT_MAX_FUNC_BYTES = 4096;
 const DEFAULT_MAX_INSNS = 64;
-const MAX_OUTLINER_THUNK_INSNS = 8;
+const MAX_OUTLINER_THUNK_INSNS = 12;
 const ARM64_IMM26_MIN = -33554432n; // -(1 << 25)
 const ARM64_IMM26_MAX = 33554431n;  // (1 << 25) - 1
 
