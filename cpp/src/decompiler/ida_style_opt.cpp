@@ -1160,7 +1160,7 @@ struct OptState {
         if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
         if (k > 0u && c.p[k - 1u] == '&') continue;
         uint32_t j = k + 1u;
-        while (j < c.n && is_ws(c.p[j])) ++j;
+        while (j < c.n && (is_ws(c.p[j]) || c.p[j] == '(')) ++j;
         if (j < c.n && is_ident_start(c.p[j])) {
           uint32_t s = j;
           ++j;
