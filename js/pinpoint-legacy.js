@@ -49,8 +49,21 @@ import {
   collectCxxRttiGoalSeeds,
   collectIndirectCallers,
   collectReaderToWriterSeeds,
+  collectSharedDataWriterSeeds,
   propagateCallGraphContext,
 } from './analysis/func-context-propagation.js';
+
+const STRINGS_BY_FN_CACHE = new WeakMap();
+function getCachedStringsByFunction(program, strings) {
+  if (!program || typeof program.collectStringsByFunction !== 'function' || !Array.isArray(strings) || strings.length === 0) {
+    return null;
+  }
+  const hit = STRINGS_BY_FN_CACHE.get(program);
+  if (hit && hit.stringsRef === strings) return hit.map;
+  const map = program.collectStringsByFunction(strings);
+  STRINGS_BY_FN_CACHE.set(program, { stringsRef: strings, map });
+  return map;
+}
 
 /* 目的 → 地図の部品。クラスの担当が目的と合っているかを見るために使う。 */
 const GOAL_TO_CATEGORY = {
@@ -1277,14 +1290,15 @@ export async function pinpointFunction(opts) {
   const rmwByFunc = buildRmwCountByFunction(o.wasmAnalysis);
   const stringsByFunc = o.stringsByFunc instanceof Map
     ? o.stringsByFunc
-    : (o.program && typeof o.program.collectStringsByFunction === 'function' && Array.isArray(o.strings) && o.strings.length > 0
-      ? o.program.collectStringsByFunction(o.strings)
-      : null);
+    : getCachedStringsByFunction(o.program, o.strings);
   const rttiSeeds = goal && cxxRtti
     ? collectCxxRttiGoalSeeds(goal, {
       cxxRtti,
       wasmAnalysis: o.wasmAnalysis,
+      program: o.program,
       matchText,
+      vendorOf,
+      vendorConflicts,
       rmwByFunc,
       stringsByFunc,
       maxSeeds: 24,
@@ -1384,14 +1398,34 @@ export async function pinpointFunction(opts) {
     }
   }
 
-  // Demote pure display/asset/log leaf functions when seeking state-mutating logic.
-  if (goal.expects?.store) {
-    for (const c of candidates) {
-      const rmwCount = rmwByFunc.get(c.addr) || 0;
-      const leaf = classifyDisplayOrLogLeaf(c.strings, rmwCount);
-      if (leaf.isDisplayLeaf && !c.evidence.some((e) => e.code === 'fn-field-rmw' || e.code === 'fn-field-rmw-clamped' || e.code === 'fn-writes-field')) {
-        c.evidence.push(evidence('fn-too-large', 0.6, { via: 'display-or-log-leaf', assetCount: leaf.assetCount, logCount: leaf.logCount }));
-      }
+  // Cross-function shared-data Reader -> Writer correlation (low-fanout non-string globals with RMW writers).
+  if (goal.expects?.store && o.program && rmwByFunc.size > 0) {
+    const readerAnchors = candidates
+      .filter((c) => (c.strings || []).length > 0 || c.evidence.some((e) => e.code === 'fn-owner-class'))
+      .slice(0, 6)
+      .map((c) => ({ addr: c.addr, name: c.name || c.owner?.className || null }));
+    const sharedWriters = collectSharedDataWriterSeeds(readerAnchors, {
+      program: o.program,
+      wasmAnalysis: o.wasmAnalysis,
+      rmwByFunc,
+      stringsByFunc,
+      strings: o.strings,
+      excludeKeys: new Set(candByKey.keys()),
+      maxSeeds: 8,
+    });
+    for (const sw of sharedWriters) {
+      const key = sw.addr.toString();
+      if (candByKey.has(key)) continue;
+      const name = typeof o.symbols?.nameAt === 'function' ? (o.symbols.nameAt(sw.addr) || null) : null;
+      const cand = buildFunctionCandidate({ addr: sw.addr, name, reasons: [], strings: [] }, goal, o);
+      cand.evidence.push(evidence('fn-callee-match', Math.max(0.3, Math.min(0.7, sw.score)), {
+        to: sw.anchorAddr, toName: sw.anchorName, dataAddr: sw.dataAddr, sharedUsers: sw.sharedUsers, via: sw.via,
+      }));
+      cand.evidence.push(evidence('fn-field-rmw', Math.min(1, 0.55 + 0.15 * sw.rmwCount), {
+        count: sw.rmwCount, via: 'wasm-rmw',
+      }));
+      candidates.push(cand);
+      candByKey.set(key, cand);
     }
   }
 

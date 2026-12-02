@@ -4,21 +4,22 @@ import {
   collectCxxRttiGoalSeeds,
   collectIndirectCallers,
   collectReaderToWriterSeeds,
+  collectSharedDataWriterSeeds,
   propagateCallGraphContext,
 } from '../js/analysis/func-context-propagation.js';
 import { ProgramIndex } from '../js/program.js';
 import { pinpointFunction } from '../js/pinpoint-legacy.js';
 import { parseGoal } from '../js/goals.js';
+import { vendorOf, vendorConflicts } from '../js/vendors.js';
 
-
-function mockSymbols(starts) {
+function mockSymbols(starts, defaultSize = 0x100n) {
   return {
     functionCount: starts.length,
     functionAt(addr) {
       for (let i = starts.length - 1; i >= 0; i--) {
-        if (addr >= starts[i]) {
-          return { start: starts[i], end: i + 1 < starts.length ? starts[i + 1] : starts[i] + 0x100n };
-        }
+        const s = starts[i];
+        const e = i + 1 < starts.length ? starts[i + 1] : s + defaultSize;
+        if (addr >= s && addr < e) return { start: s, end: e };
       }
       return null;
     },
@@ -37,15 +38,15 @@ function mockSymbols(starts) {
   assert.equal(logicWithRmw.isDisplayLeaf, false, 'function with RMW hits should not be flagged as display-only leaf');
 }
 
-// 2. ProgramIndex.indirectCallersOf merges direct calls + ADRP+ADD function-pointer refs
+// 2. ProgramIndex.indirectCallersOf merges direct calls + ADRP+ADD func-ptr refs on entry points only
 {
   const prog = new ProgramIndex({
     vmAddr: 0x1000n,
     callFrom: new BigUint64Array([0x1104n]),
     callTo: new BigUint64Array([0x1200n]),
-    refFrom: new BigUint64Array([0x1308n, 0x1204n]),
-    refTo: new BigUint64Array([0x1200n, 0x1200n]),
-    refKind: new Uint8Array([1, 1]),
+    refFrom: new BigUint64Array([0x1308n, 0x1204n, 0x1310n]),
+    refTo: new BigUint64Array([0x1200n, 0x1200n, 0x1208n]),
+    refKind: new Uint8Array([1, 1, 1]),
     words: 256,
     kinds: new Uint8Array(256),
   }, mockSymbols([0x1100n, 0x1200n, 0x1300n]));
@@ -55,7 +56,7 @@ function mockSymbols(starts) {
   assert.equal(direct[0].addr, 0x1100n);
 
   const indirect = prog.indirectCallersOf(0x1200n);
-  assert.equal(indirect.length, 2, 'should include both direct call and ADRP+ADD func-ptr ref (excluding self)');
+  assert.equal(indirect.length, 2, 'should include direct call + func-ptr ref to entry (excluding self)');
   assert.deepEqual(
     indirect.map((x) => ({ addr: x.addr, via: x.via })),
     [
@@ -63,49 +64,70 @@ function mockSymbols(starts) {
       { addr: 0x1300n, via: 'func-ptr' },
     ],
   );
+
+  // Mid-function address must NOT attach func-ptr refs
+  const mid = prog.indirectCallersOf(0x1208n);
+  assert.equal(mid.length, 0, 'non-entry address must not treat data/mid-fn refs as func-ptr callers');
 }
 
-// 3. collectCxxRttiGoalSeeds ranks core logic class/method above UI class & asset leaf
+// 3. collectCxxRttiGoalSeeds: demotes 3rd-party vendor/UI classes, skips tiny stubs & inherited base methods
 {
-  const goal = parseGoal('coin');
+  const goal = parseGoal('timer');
+  const prog = new ProgramIndex({
+    vmAddr: 0x2000n,
+    words: 2048,
+    kinds: new Uint8Array(2048),
+  }, {
+    functionCount: 4,
+    functionAt(addr) {
+      if (addr === 0x2000n) return { start: 0x2000n, end: 0x2100n };
+      if (addr === 0x3000n) return { start: 0x3000n, end: 0x3010n }; // 16B trivial stub
+      if (addr === 0x3100n) return { start: 0x3100n, end: 0x3400n }; // 768B logic method
+      if (addr === 0x3500n) return { start: 0x3500n, end: 0x3600n }; // inherited base
+      return null;
+    },
+  });
   const cxxRtti = {
     classes: [
       {
-        className: 'LayerDialogBuyCoin',
-        baseClassNames: ['Layer'],
+        className: 'cocos2d::CCProgressTimer',
+        baseClassNames: ['cocos2d::CCNode'],
         methods: [{ fnVa: 0x2000n, slotIndex: 0 }],
       },
       {
-        className: 'App::System::Coin::Default',
-        baseClassNames: ['App::System::Coin::Interface'],
+        className: 'App::SessionTimer',
+        baseClassNames: ['cocos2d::CCObject'],
         methods: [
-          { fnVa: 0x3000n, slotIndex: 3 }, // asset loader
-          { fnVa: 0x3100n, slotIndex: 9 }, // core logic with RMW
+          { fnVa: 0x3500n, slotIndex: 0 }, // inherited CCObject method
+          { fnVa: 0x3000n, slotIndex: 1 }, // trivial 16B destructor/stub
+          { fnVa: 0x3100n, slotIndex: 2 }, // real 768B timer logic with RMW
         ],
       },
     ],
+    byFunction: new Map([
+      [0x2000n, { primaryOwner: 'cocos2d::CCProgressTimer' }],
+      [0x3500n, { primaryOwner: 'cocos2d::CCObject' }],
+      [0x3000n, { primaryOwner: 'App::SessionTimer' }],
+      [0x3100n, { primaryOwner: 'App::SessionTimer' }],
+    ]),
   };
-  const rmwByFunc = new Map([[0x3100n, 3]]);
-  const stringsByFunc = new Map([
-    [0x2000n, ['ui/buy_coin.png']],
-    [0x3000n, ['ui/coin_icon.png', 'ui/coin_icon.plist']],
-    [0x3100n, []],
-  ]);
   const seeds = collectCxxRttiGoalSeeds(goal, {
     cxxRtti,
-    matchText: (g, text) => (/coin/i.test(text) ? { score: 0.9 } : null),
-    rmwByFunc,
-    stringsByFunc,
+    program: prog,
+    vendorOf,
+    vendorConflicts,
+    matchText: (g, text) => (/timer/i.test(text) ? { score: 0.9 } : null),
+    rmwByFunc: new Map([[0x3100n, 2]]),
   });
-  assert.equal(seeds.length, 3);
-  assert.equal(seeds[0].addr, 0x3100n, 'core class RMW method must rank 1st ahead of UI class and asset leaf');
+  assert.equal(seeds.length, 2, 'should filter out inherited CCObject method and 16B trivial stub');
+  assert.equal(seeds[0].addr, 0x3100n, 'app class logic method should outrank 3rd-party cocos2d::CCProgressTimer');
 }
 
 // 4. collectReaderToWriterSeeds correlates classFields RMW writers
 {
   const classFields = {
     byClass: new Map([
-      ['App::System::Balance', {
+      ['App::Balance', {
         fields: [
           { offset: 0x28, hasRmw: false, functions: [0x4000n] },
           { offset: 0x28, hasRmw: true, rmwCount: 2, writerFunctions: [0x4100n] },
@@ -113,13 +135,34 @@ function mockSymbols(starts) {
       }],
     ]),
   };
-  const rw = collectReaderToWriterSeeds(new Set(['App::System::Balance']), { classFields });
+  const rw = collectReaderToWriterSeeds(new Set(['App::Balance']), { classFields });
   assert.equal(rw.length, 1);
   assert.equal(rw[0].addr, 0x4100n);
   assert.equal(rw[0].offset, 0x28);
 }
 
-// 5. propagateCallGraphContext bridges across ADRP+ADD func-ptr references
+// 5. collectSharedDataWriterSeeds bridges Reader UI function -> Writer logic function via shared global
+{
+  // 0x5100 (UI reader) and 0x5200 (stringless RMW writer) both reference global singleton 0x90000
+  const prog = new ProgramIndex({
+    vmAddr: 0x5000n,
+    refFrom: new BigUint64Array([0x5104n, 0x5208n]),
+    refTo: new BigUint64Array([0x90000n, 0x90000n]),
+    refKind: new Uint8Array([1, 1]),
+    words: 256,
+    kinds: new Uint8Array(256),
+  }, mockSymbols([0x5100n, 0x5200n]));
+
+  const shared = collectSharedDataWriterSeeds([{ addr: 0x5100n, name: 'UIReader' }], {
+    program: prog,
+    rmwByFunc: new Map([[0x5200n, 3]]),
+  });
+  assert.equal(shared.length, 1, 'should find RMW writer co-referencing the same low-fanout global data');
+  assert.equal(shared[0].addr, 0x5200n);
+  assert.equal(shared[0].dataAddr, 0x90000n);
+}
+
+// 6. propagateCallGraphContext bridges across ADRP+ADD func-ptr references
 {
   const prog = new ProgramIndex({
     vmAddr: 0x5000n,
@@ -146,18 +189,18 @@ function mockSymbols(starts) {
   assert.ok(addrs.includes(0x5100n), '2-hop func-ptr caller should be reached across indirect bridge');
 }
 
-// 6. pinpointFunction works end-to-end with zero ranked strings when cxxRtti has matching class
+// 7. pinpointFunction works end-to-end with zero ranked strings when cxxRtti has matching class
 {
   const goal = parseGoal('coin');
   const cxxRtti = {
     classes: [
       {
-        className: 'App::System::Coin::Default',
+        className: 'App::CoinWallet',
         baseClassNames: [],
         methods: [{ fnVa: 0x6100n, slotIndex: 2 }],
       },
     ],
-    byFunction: new Map([[0x6100n, { primaryOwner: 'App::System::Coin::Default', slotIndex: 2 }]]),
+    byFunction: new Map([[0x6100n, { primaryOwner: 'App::CoinWallet', slotIndex: 2 }]]),
   };
   const res = await pinpointFunction({
     goal,
@@ -168,6 +211,8 @@ function mockSymbols(starts) {
   });
   assert.ok(res.candidates.length >= 1, 'pinpointFunction should produce candidates from cxxRtti even when ranked is empty');
   assert.equal(res.candidates[0].addr, 0x6100n);
+  // Ensure no bogus fn-too-large evidence is ever emitted for display leaves
+  assert.ok(!res.candidates[0].evidence.some((e) => e.code === 'fn-too-large'));
 }
 
 console.log('func-context-propagation.test.mjs: ALL PASS');
