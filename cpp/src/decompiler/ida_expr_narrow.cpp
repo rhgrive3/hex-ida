@@ -663,7 +663,7 @@ void TidyCtx::run_narrowing_passes() {
         }
         if (depth_ok && depth == 0) {
           auto is_redef_of = [&](uint32_t ri, Str vname, uint32_t* out_rhs, bool* out_is_for) -> bool {
-            if (ri >= rec_count || prev_braceless[ri]) return false;
+            if (ri >= rec_count || rec_depth[ri] != 0 || rec_indent[ri] != top_indent || prev_braceless[ri]) return false;
             int32_t iidx = item_idx_of_rec[ri];
             if (iidx < 0) return false;
             const Stmt& st = items[static_cast<uint32_t>(iidx)].st;
@@ -694,11 +694,7 @@ void TidyCtx::run_narrowing_passes() {
             if (out_is_for) *out_is_for = is_for;
             return true;
           };
-          auto is_loop_header_str = [](Str rc) -> bool {
-            return (rc.starts_with_c("for") && (rc.n == 3u || !is_word(rc.p[3]))) ||
-                   (rc.starts_with_c("while") && (rc.n == 5u || !is_word(rc.p[5]))) ||
-                   (rc.starts_with_c("do") && (rc.n == 2u || !is_word(rc.p[2])));
-          };
+
           auto name_in_use = [&](Str cand) -> bool {
             if (find_var(cand) >= 0 || find_array(cand) >= 0) return true;
             if (args && args->globals) {
@@ -770,31 +766,19 @@ void TidyCtx::run_narrowing_passes() {
                 if (!found_for_close) { ++ri; continue; }
               }
 
-              // Find end of this live range at depth0:
-              // next unconditional redef of `v`, `return`, `break;` (if depth0 > 0),
-              // closing `}` at < depth0 (if depth0 > 0), or end of function when depth0 == 0.
+              // Find end of this live range at (depth0 == 0, indent0 == top_indent):
+              // next unconditional redef of `v` or `return`, or end of function.
+              const uint8_t indent0 = rec_indent[ri];
               uint32_t end_ri = rec_count - 1u;
               bool found_end = (depth0 == 0);
-              bool stopped_at_redef = false;
               for (uint32_t k = scan_start; k < rec_count; ++k) {
                 if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
                 if (rec_depth[k] < depth0) {
-                  if (depth0 > 0) {
-                    end_ri = k - 1u;
-                    found_end = true;
-                  } else {
-                    found_end = false;
-                  }
+                  found_end = false;
                   break;
                 }
-                if (rec_depth[k] == depth0 && !prev_braceless[k]) {
+                if (rec_depth[k] == depth0 && rec_indent[k] == indent0 && !prev_braceless[k]) {
                   if (is_redef_of(k, v.name, nullptr, nullptr)) {
-                    end_ri = k - 1u;
-                    found_end = true;
-                    stopped_at_redef = true;
-                    break;
-                  }
-                  if (depth0 > 0 && rec_code[k].trim().eq_c("break;")) {
                     end_ri = k - 1u;
                     found_end = true;
                     break;
@@ -807,53 +791,6 @@ void TidyCtx::run_narrowing_passes() {
                 }
               }
               if (!found_end || end_ri < ri) { ++ri; continue; }
-
-              // For depth0 > 0, if not terminated by an unconditional redef at depth0,
-              // verify `v` has zero reads after `end_ri` before a top-level redef,
-              // and is not read earlier in an enclosing loop.
-              if (depth0 > 0 && !stopped_at_redef) {
-                bool dead_after = true;
-                uint32_t redef_after_ri = rec_count;
-                for (uint32_t k = end_ri + 1u; k < rec_count; ++k) {
-                  if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
-                  if (rec_depth[k] == 0 && !prev_braceless[k] && is_redef_of(k, v.name, nullptr, nullptr)) {
-                    redef_after_ri = k;
-                    break;
-                  }
-                }
-                for (uint32_t ui = use_head[vid]; ui != kNoNode; ui = use_next[ui]) {
-                  const UseEntry& u = all_uses[ui];
-                  uint32_t uri = items[u.item_idx].rec_idx;
-                  if (uri > end_ri && uri < redef_after_ri) {
-                    const uint32_t* p = path_nodes.data + u.path_off;
-                    if (!is_lhs(p, u.path_len)) { dead_after = false; break; }
-                  }
-                }
-                if (dead_after) {
-                  // Check if ri is inside an enclosing loop whose earlier lines read v
-                  int32_t loop_open = -1;
-                  for (int32_t k = static_cast<int32_t>(ri) - 1; k >= 0; --k) {
-                    uint32_t uk = static_cast<uint32_t>(k);
-                    if ((rec_flags[uk] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
-                    if (rec_depth[uk] < depth0 && is_loop_header_str(rec_code[uk].trim()) &&
-                        rec_code[uk].trim().ends_with_c("{")) {
-                      loop_open = k;
-                      break;
-                    }
-                  }
-                  if (loop_open >= 0) {
-                    for (uint32_t ui = use_head[vid]; ui != kNoNode; ui = use_next[ui]) {
-                      const UseEntry& u = all_uses[ui];
-                      uint32_t uri = items[u.item_idx].rec_idx;
-                      if (uri >= static_cast<uint32_t>(loop_open) && uri < ri) {
-                        const uint32_t* p = path_nodes.data + u.path_off;
-                        if (!is_lhs(p, u.path_len)) { dead_after = false; break; }
-                      }
-                    }
-                  }
-                }
-                if (!dead_after) { ++ri; continue; }
-              }
 
               // Reject if any control-flow jump/label or unparsed record mentioning `v.name` exists in [ri, end_ri]
               bool range_ok = true;

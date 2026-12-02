@@ -867,7 +867,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (depthOk && depth === 0) {
         const isRedefOf = (ri, vname) => {
-          if (ri >= recs.length || prevBraceless[ri]) return null;
+          if (ri >= recs.length || recDepth[ri] !== 0 || (recs[ri].indent ?? 0) !== topIndent || prevBraceless[ri]) return null;
           const it = itemByRec0.get(recs[ri]);
           if (!it) return null;
           let en = null;
@@ -893,7 +893,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           if (nodeContainsId(en.r, vname)) return null;
           return { rhs: en.r, isFor };
         };
-        const isLoopHeaderStr = (rc) => /^(?:for|while|do)(?:\s|\(|$)/.test(rc);
         const nameInUse = (cand) => {
           if (vars.has(cand) || arrays.has(cand)) return true;
           if (globalTypes && globalTypes.has(cand)) return true;
@@ -951,28 +950,17 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               if (!foundForClose) { ri++; continue; }
             }
 
+            const indent0 = recs[ri].indent ?? 0;
             let endRi = recs.length - 1;
             let foundEnd = depth0 === 0;
-            let stoppedAtRedef = false;
             for (let k = scanStart; k < recs.length; k++) {
               if (recs[k].blank || recs[k].removed) continue;
               if (recDepth[k] < depth0) {
-                if (depth0 > 0) {
-                  endRi = k - 1;
-                  foundEnd = true;
-                } else {
-                  foundEnd = false;
-                }
+                foundEnd = false;
                 break;
               }
-              if (recDepth[k] === depth0 && !prevBraceless[k]) {
+              if (recDepth[k] === depth0 && (recs[k].indent ?? 0) === indent0 && !prevBraceless[k]) {
                 if (isRedefOf(k, vname)) {
-                  endRi = k - 1;
-                  foundEnd = true;
-                  stoppedAtRedef = true;
-                  break;
-                }
-                if (depth0 > 0 && (recs[k].code ?? '').trim() === 'break;') {
                   endRi = k - 1;
                   foundEnd = true;
                   break;
@@ -985,46 +973,6 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               }
             }
             if (!foundEnd || endRi < ri) { ri++; continue; }
-
-            if (depth0 > 0 && !stoppedAtRedef) {
-              let deadAfter = true;
-              let redefAfterRi = recs.length;
-              for (let k = endRi + 1; k < recs.length; k++) {
-                if (recs[k].blank || recs[k].removed) continue;
-                if (recDepth[k] === 0 && !prevBraceless[k] && isRedefOf(k, vname)) {
-                  redefAfterRi = k;
-                  break;
-                }
-              }
-              for (const u of vUses) {
-                const uri = recIndexMap.get(u.it.r);
-                if (uri != null && uri > endRi && uri < redefAfterRi && !isLhs(u.path)) {
-                  deadAfter = false;
-                  break;
-                }
-              }
-              if (deadAfter) {
-                let loopOpen = -1;
-                for (let k = ri - 1; k >= 0; k--) {
-                  if (recs[k].blank || recs[k].removed) continue;
-                  const tc = (recs[k].code ?? '').trim();
-                  if (recDepth[k] < depth0 && isLoopHeaderStr(tc) && tc.endsWith('{')) {
-                    loopOpen = k;
-                    break;
-                  }
-                }
-                if (loopOpen >= 0) {
-                  for (const u of vUses) {
-                    const uri = recIndexMap.get(u.it.r);
-                    if (uri != null && uri >= loopOpen && uri < ri && !isLhs(u.path)) {
-                      deadAfter = false;
-                      break;
-                    }
-                  }
-                }
-              }
-              if (!deadAfter) { ri++; continue; }
-            }
 
             let rangeOk = true;
             for (let k = ri; k <= endRi; k++) {
