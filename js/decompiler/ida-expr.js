@@ -817,7 +817,14 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         default: break;
       }
     };
-    const isUnstructRec = (rc) => /^(?:goto|switch|case|default)(?:$|\W)/.test(rc) || /^[A-Za-z_][A-Za-z0-9_]*:$/.test(rc);
+    const isUnstructRec = (rc) => /^goto(?:$|\W)/.test(rc) || (/^[A-Za-z_][A-Za-z0-9_]*:$/.test(rc) && rc !== 'default:');
+    const hasSegmentCtrlJump = (rc, allowReturn) => {
+      if (!rc) return false;
+      if (rc.endsWith(':')) return true;
+      if (/\b(?:case|default|switch|break|continue|goto)\b/.test(rc)) return true;
+      if (!allowReturn && /\breturn\b/.test(rc)) return true;
+      return false;
+    };
     const isBracelessCtrl = (rc) => {
       if (!rc || rc.endsWith('{') || rc.endsWith(';')) return false;
       if (/^(?:if|else|while|for|do)(?:$|\W)/.test(rc)) return true;
@@ -855,8 +862,8 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         if (rc.endsWith('{')) depth++;
       }
       if (depthOk && depth === 0) {
-        const isTopRedefOf = (ri, vname) => {
-          if (ri >= recs.length || recDepth[ri] !== 0 || (recs[ri].indent ?? 0) !== topIndent || prevBraceless[ri]) return null;
+        const isRedefOf = (ri, vname) => {
+          if (ri >= recs.length || prevBraceless[ri]) return null;
           const it = itemByRec0.get(recs[ri]);
           if (!it || it.st.kind !== 'expr' || !it.st.e) return null;
           const en = it.st.e;
@@ -887,8 +894,10 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
           let splitSeq = 1;
           let ri = 0;
           while (ri < recs.length) {
-            const rhsNode = isTopRedefOf(ri, vname);
+            const rhsNode = isRedefOf(ri, vname);
             if (!rhsNode) { ri++; continue; }
+            const depth0 = recDepth[ri];
+            const indent0 = recs[ri].indent ?? 0;
 
             let hasPriorUse = !!(v.init != null && !/^0[uUlL]*$|^0x0+[uUlL]*$/i.test(v.init.trim()));
             if (!hasPriorUse) {
@@ -899,20 +908,39 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             if (!hasPriorUse) { ri++; continue; }
 
             let endRi = recs.length - 1;
+            let foundEnd = depth0 === 0;
+            let endedAtReturn = false;
             for (let k = ri + 1; k < recs.length; k++) {
               if (recs[k].blank || recs[k].removed) continue;
-              if (isTopRedefOf(k, vname)) { endRi = k - 1; break; }
-              if (recDepth[k] === 0 && (recs[k].indent ?? 0) === topIndent && !prevBraceless[k] &&
-                  itemByRec0.get(recs[k])?.st.kind === 'return') {
-                endRi = k;
+              if (recDepth[k] < depth0) {
+                foundEnd = false;
                 break;
               }
+              if (recDepth[k] === depth0 && (recs[k].indent ?? 0) === indent0 && !prevBraceless[k]) {
+                if (isRedefOf(k, vname)) {
+                  endRi = k - 1;
+                  foundEnd = true;
+                  break;
+                }
+                if (itemByRec0.get(recs[k])?.st.kind === 'return') {
+                  endRi = k;
+                  foundEnd = true;
+                  endedAtReturn = true;
+                  break;
+                }
+              }
             }
+            if (!foundEnd) { ri++; continue; }
 
             let rangeOk = true;
-            for (let k = ri + 1; k <= endRi; k++) {
+            for (let k = ri; k <= endRi; k++) {
               if (recs[k].blank || recs[k].removed) continue;
-              if (!itemByRec0.has(recs[k]) && containsWord(recs[k].code ?? '', vname)) {
+              if (k < endRi && recDepth[k] < depth0) { rangeOk = false; break; }
+              if (hasSegmentCtrlJump((recs[k].code ?? '').trim(), endedAtReturn && k === endRi)) {
+                rangeOk = false;
+                break;
+              }
+              if (k > ri && !itemByRec0.has(recs[k]) && containsWord(recs[k].code ?? '', vname)) {
                 rangeOk = false;
                 break;
               }

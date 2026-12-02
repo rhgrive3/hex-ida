@@ -4908,9 +4908,15 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           );
         if (isRoWritten) continue;
 
-        // Match direct typed dereferences: *(uint32_t *)&global_HEX, *(int32_t *)(&global_HEX + off), etc.
+        // Match direct typed dereferences `*(T *)(&global_HEX ...)` AND already-indexed `((T *)(&global_HEX))[idx]`
+        const tyAlt = 'uint32_t|int32_t|int64_t|uint64_t|uint64|uint16_t|int16_t|uint8_t|int8_t|unsigned\\s+char|int';
+        const byteCastAlt = '\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*';
         const derefRe = new RegExp(
-          `\\*\\s*\\(\\s*(uint32_t|int32_t|int64_t|int|uint64_t|uint64)\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b(?:\\s*\\+\\s*([^);,]+?))?\\s*\\)|(?:(\\(\\s*(?:uintptr_t|uint64|uint64_t|(?:const\\s+)?(?:uint8_t|char)\\s*\\*)\\s*\\)\\s*))?&\\s*global_${hex}\\b)`,
+          `\\*\\s*\\(\\s*(${tyAlt})\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:(${byteCastAlt}))?&\\s*global_${hex}\\b(?:\\s*\\+\\s*([^);,]+?))?\\s*\\)|(?:(${byteCastAlt}))?&\\s*global_${hex}\\b)`,
+          'g',
+        );
+        const indexedRe = new RegExp(
+          `\\(\\s*\\(\\s*(${tyAlt})\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:${byteCastAlt})?&\\s*global_${hex}\\b\\s*\\)|(?:${byteCastAlt})?&\\s*global_${hex}\\b)\\s*\\)\\s*\\[([^\\[\\]]+)\\]`,
           'g',
         );
         const matches = [];
@@ -4918,24 +4924,38 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         let targetWidth = 0;
         let targetSigned = false;
         let uniformOk = true;
-        let m;
-        while ((m = derefRe.exec(bodyText)) !== null) {
-          const rawCastTy = m[1];
-          const castTy = rawCastTy === 'int' ? 'int32_t' : rawCastTy;
-          const normWidth = (castTy === 'uint32_t' || castTy === 'int32_t') ? 4 : 8;
-          const isSigned = castTy === 'int32_t' || castTy === 'int64_t';
+        const recordCastType = (rawCastTy) => {
+          const normRaw = rawCastTy.replace(/\s+/g, ' ').trim();
+          const castTy = normRaw === 'int' ? 'int32_t' : (normRaw === 'unsigned char' ? 'uint8_t' : normRaw);
+          const normWidth = (castTy === 'uint8_t' || castTy === 'int8_t') ? 1
+            : (castTy === 'uint16_t' || castTy === 'int16_t') ? 2
+              : (castTy === 'uint32_t' || castTy === 'int32_t') ? 4 : 8;
+          const isSigned = castTy === 'int8_t' || castTy === 'int16_t' || castTy === 'int32_t' || castTy === 'int64_t';
           if (targetType === null) {
             targetType = castTy;
             targetWidth = normWidth;
             targetSigned = isSigned;
           } else if (targetWidth !== normWidth || targetSigned !== isSigned) {
-            uniformOk = false;
-            break;
+            return null;
           }
+          return castTy;
+        };
+        let m;
+        while ((m = derefRe.exec(bodyText)) !== null) {
+          const castTy = recordCastType(m[1]);
+          if (castTy === null) { uniformOk = false; break; }
           const hasByteCast = Boolean(m[2] || m[4]);
           const rawOff = m[3] ? m[3].trim() : null;
-          matches.push({ start: m.index, end: m.index + m[0].length, castTy, hasByteCast, rawOff });
+          matches.push({ start: m.index, end: m.index + m[0].length, castTy, hasByteCast, rawOff, isIndexed: false, rawIdx: null });
         }
+        if (uniformOk) {
+          while ((m = indexedRe.exec(bodyText)) !== null) {
+            const castTy = recordCastType(m[1]);
+            if (castTy === null) { uniformOk = false; break; }
+            matches.push({ start: m.index, end: m.index + m[0].length, castTy, hasByteCast: false, rawOff: null, isIndexed: true, rawIdx: m[2].trim() });
+          }
+        }
+        matches.sort((a, b) => a.start - b.start);
         // Allow standalone `&global_HEX` address arguments (e.g. memcpy/memcmp/func(&global_HEX))
         // as long as no non-deref occurrence is `&global_HEX +/- off`, bare `global_HEX`, or an unmatched deref.
         let standaloneAddrOk = true;
@@ -4989,7 +5009,17 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         // Validate and compute element index for every match
         const replacements = [];
         for (const mt of matches) {
-          if (mt.rawOff === null) {
+          if (mt.isIndexed) {
+            const rawIdx = mt.rawIdx;
+            if (!rawIdx || /[;=,?]/.test(rawIdx)) { uniformOk = false; break; }
+            if (/^-?(?:\d+|0[xX][0-9A-Fa-f]+)[uUlL]*$/.test(rawIdx)) {
+              const cVal = parseIntConst(rawIdx);
+              if (!Number.isSafeInteger(cVal) || cVal < 0 || cVal >= newCount) { uniformOk = false; break; }
+              replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}[${cVal}]` });
+            } else {
+              replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}[${rawIdx}]` });
+            }
+          } else if (mt.rawOff === null) {
             replacements.push({ start: mt.start, end: mt.end, text: `global_${hex}[0]` });
           } else if (elemType === 'uint8_t' || mt.hasByteCast) {
             const idxExpr = parseScaledOffset(mt.rawOff, stride, newCount);
@@ -5030,7 +5060,21 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           const dv = new DataView(rawBuf.buffer);
           const elemLits = new Array(newCount);
           for (let ei = 0; ei < newCount; ei += 1) {
-            if (stride === 4) {
+            if (stride === 1) {
+              if (targetSigned) {
+                elemLits[ei] = String(dv.getInt8(ei));
+              } else {
+                const v = dv.getUint8(ei);
+                elemLits[ei] = v === 0 ? '0U' : `0x${v.toString(16)}U`;
+              }
+            } else if (stride === 2) {
+              if (targetSigned) {
+                elemLits[ei] = String(dv.getInt16(ei * 2, true));
+              } else {
+                const v = dv.getUint16(ei * 2, true);
+                elemLits[ei] = v === 0 ? '0U' : `0x${v.toString(16)}U`;
+              }
+            } else if (stride === 4) {
               if (targetSigned) {
                 const v = dv.getInt32(ei * 4, true);
                 elemLits[ei] = v === -2147483648 ? '(-2147483647 - 1)' : String(v);

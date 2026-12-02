@@ -135,12 +135,34 @@ static bool is_ext_addr_atom_an(Str s) {
   return true;
 }
 
+static bool is_hexlit_an(Str s) {
+  if (s.n <= 10u || !s.starts_with_c("__hexlit") || !s.ends_with_c("__")) return false;
+  for (uint32_t i = 8u; i + 2u < s.n; ++i) {
+    if (!is_digit(s.p[i])) return false;
+  }
+  return true;
+}
+
+static bool is_void_ptr_ret_an(Str ret) {
+  Str t = ret.trim();
+  if (t.n < 2u || t.p[t.n - 1u] != '*') return false;
+  Str base = t.slice(0u, t.n - 1u).trim();
+  return base.eq_c("void") || base.eq_c("const void");
+}
+
+static bool is_const_char_ptr_ret_an(Str ret) {
+  Str t = ret.trim();
+  if (t.n < 2u || t.p[t.n - 1u] != '*') return false;
+  Str base = t.slice(0u, t.n - 1u).trim();
+  return base.eq_c("const char");
+}
+
 static bool is_ext_ptr_source_an(VolatileArena& a, Str rhs, PtrSource& out) {
   out = {};
   Str uncast = unwrap_u64_cast(rhs.trim());
   if (uncast.empty()) return false;
-  // String literal `(uintptr_t)"..."` or `(const char *)"..."`
-  if (uncast.n >= 2u && uncast.p[0] == '"' && uncast.p[uncast.n - 1u] == '"') {
+  // String literal `(uintptr_t)"..."`, `(const char *)"..."`, or masked `__hexlitN__`
+  if ((uncast.n >= 2u && uncast.p[0] == '"' && uncast.p[uncast.n - 1u] == '"') || is_hexlit_an(uncast)) {
     out.kind = PSRC_CHARRET;
     out.expr = uncast;
     return true;
@@ -1232,6 +1254,7 @@ void run_component_promotion(GlobalCtx& ctx) {
     bool has_step = false;
     bool has_non_zero_offset = false;
     bool has_byte_sub = false;
+    bool has_return = false;
     uint32_t total_uses = 0;
 
     for (uint32_t k = 0; k < comp.len; ++k) {
@@ -1241,6 +1264,7 @@ void run_component_promotion(GlobalCtx& ctx) {
       if (st.has_step) has_step = true;
       if (st.has_non_zero_offset) has_non_zero_offset = true;
       if (st.has_byte_sub) has_byte_sub = true;
+      if (st.has_return) has_return = true;
       libc_char += st.libc_char_count;
       libc_void += st.libc_void_count;
       for (uint32_t j = 0; j < st.deref_types.len; ++j) add_str_count(a, deref_types, st.deref_types[j].key, st.deref_types[j].count);
@@ -1249,8 +1273,13 @@ void run_component_promotion(GlobalCtx& ctx) {
       for (uint32_t j = 0; j < st.offsets.len; ++j) all_offsets.push(a, st.offsets[j]);
     }
 
+    bool sig_ret_is_void_ptr = is_void_ptr_ret_an(ctx.sig.ret);
+    bool sig_ret_is_const_char_ptr = is_const_char_ptr_ret_an(ctx.sig.ret);
+    bool has_ret_ptr_ev = has_return && (sig_ret_is_void_ptr || sig_ret_is_const_char_ptr);
+
     if (total_uses == 0) continue;
-    if (deref_types.len == 0 && cast_types.len == 0 && libc_char == 0 && libc_void == 0 && existing_links.len == 0) continue;
+    if (deref_types.len == 0 && cast_types.len == 0 && libc_char == 0 && libc_void == 0 &&
+        existing_links.len == 0 && !has_ret_ptr_ev) continue;
 
     AVec<Str> try_types;
     auto add_try = [&](Str t) {
@@ -1289,12 +1318,12 @@ void run_component_promotion(GlobalCtx& ctx) {
     sort_str_counts_desc(sorted_casts);
     for (uint32_t j = 0; j < sorted_casts.len; ++j) add_try(sorted_casts[j].key);
 
+    bool can_try_void = !has_deref && !has_step && !has_non_zero_offset && !has_byte_sub &&
+                        !has_str_count(deref_types, str_c("_BYTE")) && !has_str_count(deref_types, str_c("char")) &&
+                        !has_str_count(cast_types, str_c("char")) &&
+                        (libc_void > 0 || has_str_count(cast_types, str_c("void")) || (has_return && sig_ret_is_void_ptr));
+    if (can_try_void) add_try(str_c("void"));
     if (libc_char > 0) add_try(str_c("char"));
-    if (!has_deref && !has_step && !has_non_zero_offset &&
-        !has_str_count(deref_types, str_c("_BYTE")) && !has_str_count(deref_types, str_c("char")) &&
-        libc_char == 0 && (libc_void > 0 || has_str_count(cast_types, str_c("void")))) {
-      add_try(str_c("void"));
-    }
 
     bool has_byte_deref_or_cast = false;
     for (uint32_t j = 0; j < deref_types.len; ++j) {
@@ -1324,9 +1353,12 @@ void run_component_promotion(GlobalCtx& ctx) {
       for (uint32_t j = 0; j < cast_types.len; ++j) {
         if (!cast_types[j].key.eq_c("char")) return false;
       }
-      if (libc_char == 0 && !has_str_count(cast_types, str_c("char"))) return false;
+      if (libc_char == 0 && !has_str_count(cast_types, str_c("char")) &&
+          !(has_return && sig_ret_is_const_char_ptr)) return false;
 
-      static const char* kRoStrFns[5] = {"strlen", "strcmp", "strncmp", "puts", "perror"};
+      static const char* kRoStrFns[7] = {"strlen", "strcmp", "strncmp", "puts", "perror", "fopen", "strdup"};
+      static const char* kRoFmtFns[8] = {"printf", "__printf_chk", "fprintf", "__fprintf_chk",
+                                         "sprintf", "__sprintf_chk", "snprintf", "__snprintf_chk"};
       bool saw_ro_str_call = false;
       for (uint32_t k = 0; k < comp.len; ++k) {
         const Candidate& cc = ctx.candidates[comp[k]];
@@ -1347,7 +1379,7 @@ void run_component_promotion(GlobalCtx& ctx) {
           }
           AVec<uint32_t> ok_pos;
           collect_null_and_cond_matches(a, code, X, ok_pos, false);
-          for (uint32_t fi = 0u; fi < 5u; ++fi) {
+          for (uint32_t fi = 0u; fi < 7u; ++fi) {
             uint32_t search = 0u;
             while (search < code.n) {
               int32_t fp = code.find_c(kRoStrFns[fi], search);
@@ -1373,7 +1405,7 @@ void run_component_promotion(GlobalCtx& ctx) {
                 }
                 if (dp == 0 && ch == ',') {
                   bool valid_slot = (arg_idx == 0u) ||
-                                    (arg_idx == 1u && (fi == 1u || fi == 2u)); // strcmp/strncmp arg 1
+                                    (arg_idx == 1u && (fi == 1u || fi == 2u || fi == 5u)); // strcmp/strncmp/fopen arg 1
                   if (valid_slot) {
                     Str at = code.slice(a_st, j).trim();
                     if (at.starts_with_c("(const char *)")) at = at.slice(14u, at.n).trim();
@@ -1392,6 +1424,58 @@ void run_component_promotion(GlobalCtx& ctx) {
                   }
                   ++arg_idx;
                   a_st = j + 1u;
+                }
+              }
+            }
+          }
+          // printf/fprintf/sprintf/snprintf %s or format string args (excluding dst arg 0 of sprintf/snprintf)
+          const AVec<LibcCall>& lcalls = ctx.rec_libc[idx];
+          for (uint32_t ci2 = 0u; ci2 < lcalls.len; ++ci2) {
+            const LibcCall& lc = lcalls[ci2];
+            bool is_fmt_fn = false;
+            bool skip_arg0 = false;
+            for (uint32_t k2 = 0u; k2 < 8u; ++k2) {
+              if (lc.fn.eq_c(kRoFmtFns[k2])) {
+                is_fmt_fn = true;
+                skip_arg0 = (k2 >= 4u);
+                break;
+              }
+            }
+            if (!is_fmt_fn) continue;
+            for (uint32_t ai = 0u; ai < lc.arg_count; ++ai) {
+              const LibcCallArg& arg = lc.args[ai];
+              if (skip_arg0 && arg.index == 0u) continue;
+              if (arg.index >= MAX_LIBC_SPEC_ARGS || lc.spec[arg.index] != LIBC_CHAR) continue;
+              Str at = arg.text.trim();
+              if (at.starts_with_c("(const char *)")) at = at.slice(14u, at.n).trim();
+              else if (at.starts_with_c("(const char*)")) at = at.slice(13u, at.n).trim();
+              else if (at.starts_with_c("(char *)")) at = at.slice(8u, at.n).trim();
+              else if (at.starts_with_c("(char*)")) at = at.slice(7u, at.n).trim();
+              at = unwrap_u64_cast(at);
+              if (strip_outer_parens(at).eq(X)) {
+                for (uint32_t pi2 = 0u; pi2 < pos.len; ++pi2) {
+                  if (pos[pi2] >= arg.start && pos[pi2] < arg.end) {
+                    add_unique_u32(a, ok_pos, pos[pi2]);
+                    saw_ro_str_call = true;
+                  }
+                }
+              }
+            }
+          }
+          // `return X;` or `return (const char *)X;` when function returns `const char *`
+          if (sig_ret_is_const_char_ptr) {
+            Str tc = code.trim();
+            if (tc.starts_with_c("return") && tc.n > 7u && is_ws(tc.p[6]) && tc.p[tc.n - 1u] == ';') {
+              Str re = tc.slice(6u, tc.n - 1u).trim();
+              if (re.starts_with_c("(const char *)")) re = re.slice(14u, re.n).trim();
+              else if (re.starts_with_c("(const char*)")) re = re.slice(13u, re.n).trim();
+              else if (re.starts_with_c("(char *)")) re = re.slice(8u, re.n).trim();
+              else if (re.starts_with_c("(char*)")) re = re.slice(7u, re.n).trim();
+              re = unwrap_u64_cast(re);
+              if (strip_outer_parens(re).eq(X)) {
+                for (uint32_t pi2 = 0u; pi2 < pos.len; ++pi2) {
+                  add_unique_u32(a, ok_pos, pos[pi2]);
+                  saw_ro_str_call = true;
                 }
               }
             }
@@ -1473,7 +1557,7 @@ void run_component_promotion(GlobalCtx& ctx) {
     for (uint32_t k = 0; k < comp.len; ++k) {
       if (ctx.candidates[comp[k]].is_param) { has_param = true; break; }
     }
-    bool saves_cast = (chosen_void && (has_str_count(cast_types, str_c("void")) || libc_void > 0)) ||
+    bool saves_cast = (chosen_void && (has_str_count(cast_types, str_c("void")) || libc_void > 0 || (has_return && sig_ret_is_void_ptr))) ||
                       chosen_elem.eq_c("const char") ||
                       (!chosen_void && (has_str_count(deref_types, chosen_elem) ||
                                         has_same_elem_in(deref_types, chosen_elem) ||

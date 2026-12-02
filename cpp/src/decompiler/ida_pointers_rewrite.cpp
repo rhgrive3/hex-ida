@@ -11,6 +11,18 @@ static bool contains_sub_rw(Str hay, Str needle) {
   return false;
 }
 
+static bool is_int_scalar_type_rw(Str ty) {
+  Str t = ty.trim();
+  if (t.empty() || t.find_char('*') >= 0 || t.find_char('[') >= 0) return false;
+  return is_int64_type(t) || t.eq_c("uintptr_t") || t.eq_c("intptr_t") ||
+         t.eq_c("size_t") || t.eq_c("ssize_t") || t.eq_c("uint32_t") ||
+         t.eq_c("int32_t") || t.eq_c("uint16_t") || t.eq_c("int16_t") ||
+         t.eq_c("uint8_t") || t.eq_c("int8_t") || t.eq_c("int") ||
+         t.eq_c("unsigned int") || t.eq_c("unsigned") || t.eq_c("long") ||
+         t.eq_c("unsigned long") || t.eq_c("long long") ||
+         t.eq_c("unsigned long long") || t.eq_c("_QWORD") || t.eq_c("_DWORD");
+}
+
 static bool match_kw_ws_rw(Str s, uint32_t& pos, const char* kw) {
   uint32_t klen = 0;
   while (kw[klen]) ++klen;
@@ -1982,6 +1994,19 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
                 set_rec_code(ctx, idx, sb.view());
               }
             }
+          } else if (is_reexecutable(ctx) && d.kind == DECL_SCALAR && d.has_init &&
+                     find_existing_ptr(ctx.existing_ptrs, d.name) < 0 &&
+                     is_int_scalar_type_rw(d.type)) {
+            Str rhs_id = strip_outer_parens(d.init.trim());
+            if (find_promoted(ctx.promoted, rhs_id) >= 0) {
+              int32_t eq_idx = code.find_char('=');
+              if (eq_idx >= 0) {
+                StrBuf sb;
+                sb.push_str(arena, code.slice(0, static_cast<uint32_t>(eq_idx) + 1));
+                sb.push_c(arena, " (uintptr_t)"); sb.push_str(arena, rhs_id); sb.push_ch(arena, ';');
+                set_rec_code(ctx, idx, sb.view());
+              }
+            }
           }
         }
         continue;
@@ -2049,6 +2074,20 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
               code = sb.view();
             }
             handled_whole = true;
+          } else if (is_reexecutable(ctx) && find_existing_ptr(ctx.existing_ptrs, alhs) < 0) {
+            Str lty = lookup_var_type(ctx.var_types, alhs);
+            if (!lty.empty() && is_int_scalar_type_rw(lty)) {
+              Str rhs_id = strip_outer_parens(arhs.trim());
+              if (find_promoted(ctx.promoted, rhs_id) >= 0) {
+                StrBuf sb;
+                sb.push_str(arena, alhs);
+                sb.push_c(arena, " = (uintptr_t)");
+                sb.push_str(arena, rhs_id);
+                sb.push_ch(arena, ';');
+                code = sb.view();
+                handled_whole = true;
+              }
+            }
           }
         }
       }

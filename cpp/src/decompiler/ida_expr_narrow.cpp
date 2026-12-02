@@ -576,16 +576,28 @@ static bool code_has_ident_word(Str code, Str name) {
 static bool is_unstructured_rec(Str rc) {
   if (rc.empty()) return false;
   if (rc.starts_with_c("goto") && (rc.n == 4u || !is_word(rc.p[4]))) return true;
-  if (rc.starts_with_c("switch") && (rc.n == 6u || !is_word(rc.p[6]))) return true;
-  if (rc.starts_with_c("case") && (rc.n == 4u || !is_word(rc.p[4]))) return true;
-  if (rc.starts_with_c("default") && (rc.n == 7u || !is_word(rc.p[7]))) return true;
   if (rc.p[rc.n - 1u] == ':' && is_ident_start(rc.p[0])) {
     bool all_id = true;
     for (uint32_t k = 1u; k + 1u < rc.n; ++k) {
       if (!is_word(rc.p[k])) { all_id = false; break; }
     }
-    if (all_id) return true;
+    if (all_id && !rc.eq_c("default:")) return true;
   }
+  return false;
+}
+
+static bool has_segment_ctrl_jump(Str rc, bool allow_return) {
+  if (rc.empty()) return false;
+  if (rc.p[rc.n - 1u] == ':') return true;
+  if (code_has_ident_word(rc, Str{"case", 4u}) ||
+      code_has_ident_word(rc, Str{"default", 7u}) ||
+      code_has_ident_word(rc, Str{"switch", 6u}) ||
+      code_has_ident_word(rc, Str{"break", 5u}) ||
+      code_has_ident_word(rc, Str{"continue", 8u}) ||
+      code_has_ident_word(rc, Str{"goto", 4u})) {
+    return true;
+  }
+  if (!allow_return && code_has_ident_word(rc, Str{"return", 6u})) return true;
   return false;
 }
 
@@ -651,8 +663,8 @@ void TidyCtx::run_narrowing_passes() {
           if (rc.n > 0u && rc.p[rc.n - 1u] == '{') ++depth;
         }
         if (depth_ok && depth == 0) {
-          auto is_top_redef_of = [&](uint32_t ri, Str vname, uint32_t* out_rhs) -> bool {
-            if (ri >= rec_count || rec_depth[ri] != 0 || rec_indent[ri] != top_indent || prev_braceless[ri]) return false;
+          auto is_redef_of = [&](uint32_t ri, Str vname, uint32_t* out_rhs) -> bool {
+            if (ri >= rec_count || prev_braceless[ri]) return false;
             int32_t iidx = item_idx_of_rec[ri];
             if (iidx < 0) return false;
             const Stmt& st = items[static_cast<uint32_t>(iidx)].st;
@@ -696,7 +708,9 @@ void TidyCtx::run_narrowing_passes() {
             uint32_t ri = 0u;
             while (ri < rec_count) {
               uint32_t rhs_node = kNoNode;
-              if (!is_top_redef_of(ri, v.name, &rhs_node)) { ++ri; continue; }
+              if (!is_redef_of(ri, v.name, &rhs_node)) { ++ri; continue; }
+              const int32_t depth0 = rec_depth[ri];
+              const uint8_t indent0 = rec_indent[ri];
 
               // Require `v` to be genuinely reused (has at least one use before `ri`,
               // or non-zero initializer on decl)
@@ -708,23 +722,43 @@ void TidyCtx::run_narrowing_passes() {
               }
               if (!has_prior_use) { ++ri; continue; }
 
-              // Find end of this live range (next top-level redef of `v` or top-level return)
+              // Find end of this live range at the same (depth0, indent0):
+              // next unconditional redef of `v` or `return`, or end of function when depth0 == 0.
               uint32_t end_ri = rec_count - 1u;
+              bool found_end = (depth0 == 0);
+              bool ended_at_return = false;
               for (uint32_t k = ri + 1u; k < rec_count; ++k) {
                 if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
-                if (is_top_redef_of(k, v.name, nullptr)) { end_ri = k - 1u; break; }
-                if (rec_depth[k] == 0 && rec_indent[k] == top_indent && !prev_braceless[k] &&
-                    item_idx_of_rec[k] >= 0 && items[static_cast<uint32_t>(item_idx_of_rec[k])].st.kind == SK_RETURN) {
-                  end_ri = k;
+                if (rec_depth[k] < depth0) {
+                  found_end = false;
                   break;
                 }
+                if (rec_depth[k] == depth0 && rec_indent[k] == indent0 && !prev_braceless[k]) {
+                  if (is_redef_of(k, v.name, nullptr)) {
+                    end_ri = k - 1u;
+                    found_end = true;
+                    break;
+                  }
+                  if (item_idx_of_rec[k] >= 0 && items[static_cast<uint32_t>(item_idx_of_rec[k])].st.kind == SK_RETURN) {
+                    end_ri = k;
+                    found_end = true;
+                    ended_at_return = true;
+                    break;
+                  }
+                }
               }
+              if (!found_end) { ++ri; continue; }
 
-              // Reject if any unparsed record in (ri, end_ri] mentions `v.name`
+              // Reject if any control-flow jump/label or unparsed record mentioning `v.name` exists in [ri, end_ri]
               bool range_ok = true;
-              for (uint32_t k = ri + 1u; k <= end_ri; ++k) {
+              for (uint32_t k = ri; k <= end_ri; ++k) {
                 if ((rec_flags[k] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
-                if (item_idx_of_rec[k] < 0 && code_has_ident_word(rec_code[k], v.name)) {
+                if (k < end_ri && rec_depth[k] < depth0) { range_ok = false; break; }
+                if (has_segment_ctrl_jump(rec_code[k].trim(), ended_at_return && k == end_ri)) {
+                  range_ok = false;
+                  break;
+                }
+                if (k > ri && item_idx_of_rec[k] < 0 && code_has_ident_word(rec_code[k], v.name)) {
                   range_ok = false;
                   break;
                 }
