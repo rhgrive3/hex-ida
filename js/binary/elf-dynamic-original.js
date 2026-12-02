@@ -40,6 +40,7 @@ const DT_JMPREL = 23n;
 const DT_GNU_HASH = 0x6ffffef5n;
 const EM_AARCH64 = 183;
 const R_AARCH64_JUMP_SLOT = 1026;
+const R_AARCH64_TLSDESC = 1031;
 const AAELF64_PLT_RESOLVER_BYTES = 32n;
 const AAELF64_PLT_THUNK_BYTES = 16n;
 const AAELF64_PLT_RELA_BYTES = 24n;
@@ -290,7 +291,7 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
     signal,
     onLimit(message) { markDynamicPartial(image, `relocation decode budget exceeded: ${message}`); },
   });
-  const relocs = collectDynamicRelocations(r, tags, image, bits, relocationBudget);
+  const { relocs, jmprelDecodeComplete } = collectDynamicRelocations(r, tags, image, bits, relocationBudget);
   if (!relocationBudget.stopped) collectRelrRelocations(r, tags, image, bits, { budget: relocationBudget, out: relocs });
   if (!relocationBudget.stopped) collectAndroidPackedRelocations(r, tags, image, bits, { budget: relocationBudget, out: relocs });
   image.metadata.programDynamicRelocationBudget = relocationBudget.snapshot(relocs.length);
@@ -392,7 +393,7 @@ export function parseProgramDynamic(r, programHeaders, image, bits, opts = {}) {
   image.metadata.programDynamicSymbolBudget = symbolBudget.snapshot();
   if (opts.relocations !== false) attachDynamicRelocations(image, relocs, symbols);
   checkRiscvVariantCcTag(image, tags, relocs, symbols);
-  attachAarch64StructuralPltResolver(r, tags, image, bits, relocs, !relocationBudget.stopped, symbols, symbolBudget);
+  attachAarch64StructuralPltResolver(r, tags, image, bits, relocs, jmprelDecodeComplete, symbols, symbolBudget);
 
   image.metadata.programDynamic = {
     entries: ordered.length,
@@ -498,7 +499,10 @@ function dynamicAarch64JumpSlots(tags, image, bits, relocs, relocationDecodeComp
   for (let i = 0; i < count; i++) {
     const recordOffset = spanStart + AAELF64_PLT_RELA_BYTES * BigInt(i);
     const rel = byRecordOffset.get(recordOffset.toString());
-    if (!rel || Number(rel.type) !== R_AARCH64_JUMP_SLOT) return null;
+    if (!rel) return null;
+    const rtype = Number(rel.type);
+    if (rtype === R_AARCH64_TLSDESC) continue;
+    if (rtype !== R_AARCH64_JUMP_SLOT) return null;
     const offset = BigInt(rel.address);
     const key = offset.toString();
     if (seen.has(key)) return null;
@@ -506,6 +510,7 @@ function dynamicAarch64JumpSlots(tags, image, bits, relocs, relocationDecodeComp
     jumpSlots.push(offset);
     jumpEntries.push({ gotSlot: offset, symIndex: rel.symIndex });
   }
+  if (jumpSlots.length === 0) return null;
   return { dtPltgot, jumpSlots, jumpEntries };
 }
 
@@ -836,22 +841,23 @@ function collectDynamicRelocations(r, tags, image, bits, budget) {
   const seenPhysicalRecords = new Set();
   const one = (tag) => tags.get(tag)?.[0] ?? null;
   const addTable = (va, size, ent, rela, source) => {
-    if (budget.stopped || va == null || size == null || size <= 0n) return;
+    if (budget.stopped || va == null || size == null || size <= 0n) return false;
     const n = toSafeNumber(size);
     const standard = BigInt(bits === 64 ? (rela ? 24 : 16) : (rela ? 12 : 8));
     const requested = ent ?? standard;
-    if (requested !== standard) { markDynamicPartial(image, `${source} entry size ${requested} does not match the supported ${standard}-byte ${rela ? 'Rela' : 'Rel'} layout`); return; }
+    if (requested !== standard) { markDynamicPartial(image, `${source} entry size ${requested} does not match the supported ${standard}-byte ${rela ? 'Rela' : 'Rel'} layout`); return false; }
     const e = toSafeNumber(requested);
     const span = n == null ? null : mappedELFFileSpanForVa(image, va, n);
-    if (!span || e == null || e <= 0) { markDynamicPartial(image, `${source} table crosses a file-backed PT_LOAD boundary`); return; }
+    if (!span || e == null || e <= 0) { markDynamicPartial(image, `${source} table crosses a file-backed PT_LOAD boundary`); return false; }
     const off = span.start;
-    if (!budget.claimInput(n, source)) return;
+    if (!budget.claimInput(n, source)) return false;
     if (n % e !== 0) {
       markDynamicPartial(image, `${source} size ${n} is not a multiple of entry size ${e}`);
     }
     const count = Math.floor(n / e);
-    for (let i = 0; i < count && !budget.stopped; i++) {
-      if (!budget.step()) break;
+    let completed = true;
+    for (let i = 0; i < count; i++) {
+      if (budget.stopped || !budget.step()) { completed = false; break; }
       const q = off + i * e;
       let address, addend = null, symIndex, type;
       if (bits === 64) {
@@ -869,19 +875,26 @@ function collectDynamicRelocations(r, tags, image, bits, budget) {
         recordIndex: i,
         recordFileOffset: BigInt(q),
         recordEncoding: rela ? 'RELA' : 'REL',
-      }, source)) break;
+      }, source)) { completed = false; break; }
     }
+    return completed && !budget.stopped;
   };
 
-  addTable(one(DT_RELA), one(DT_RELASZ), one(DT_RELAENT), true, 'PT_DYNAMIC-RELA');
-  addTable(one(DT_REL), one(DT_RELSZ), one(DT_RELENT), false, 'PT_DYNAMIC-REL');
+  let jmprelDecodeComplete = false;
   const jmprel = one(DT_JMPREL), pltsz = one(DT_PLTRELSZ), pltrel = one(DT_PLTREL);
   if (!budget.stopped && jmprel != null && pltsz != null) {
-    if (pltrel === DT_RELA) addTable(jmprel, pltsz, one(DT_RELAENT), true, 'PT_DYNAMIC-JMPREL-RELA');
-    else if (pltrel === DT_REL) addTable(jmprel, pltsz, one(DT_RELENT), false, 'PT_DYNAMIC-JMPREL-REL');
+    if (pltrel === DT_RELA) jmprelDecodeComplete = addTable(jmprel, pltsz, one(DT_RELAENT), true, 'PT_DYNAMIC-JMPREL-RELA');
+    else if (pltrel === DT_REL) jmprelDecodeComplete = addTable(jmprel, pltsz, one(DT_RELENT), false, 'PT_DYNAMIC-JMPREL-REL');
     else markDynamicPartial(image, `DT_PLTREL has unsupported value ${pltrel == null ? '<missing>' : pltrel}; JMPREL was not decoded`);
   }
-  return out;
+  if (!budget.stopped) addTable(one(DT_RELA), one(DT_RELASZ), one(DT_RELAENT), true, 'PT_DYNAMIC-RELA');
+  if (!budget.stopped) addTable(one(DT_REL), one(DT_RELSZ), one(DT_RELENT), false, 'PT_DYNAMIC-REL');
+  // JMPREL is decoded first so a relocation budget keeps import (PLT) records,
+  // but the published order stays the ELF composition order: DT_RELA, DT_REL,
+  // then DT_JMPREL. The sort is stable, so record order inside a table holds.
+  const tableRank = (source) => (source === 'PT_DYNAMIC-RELA' ? 0 : source === 'PT_DYNAMIC-REL' ? 1 : 2);
+  out.sort((left, right) => tableRank(left.source) - tableRank(right.source));
+  return { relocs: out, jmprelDecodeComplete };
 }
 
 const EM_RISCV = 243;

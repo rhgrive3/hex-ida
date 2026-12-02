@@ -98,19 +98,47 @@ const CALL_STMT_RE = /^(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\([^;()]*\)\s*)*)?([
 const CONST_SIZE_RE = new RegExp(String.raw`^${LIT}$`);
 const LEADING_CAST_RE = /^\(\s*(?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\**\s*\)\s*/;
 
-const VOID_MEM_FNS = new Set(['memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'bcopy', 'setsockopt', 'getsockopt']);
+const VOID_MEM_FNS = new Set([
+  'memcpy', 'memset', 'memmove', 'memcmp',
+  '__memcpy_chk', '__memmove_chk', '__memset_chk',
+  'bzero', 'bcopy', 'setsockopt', 'getsockopt',
+]);
 const BYTE_ORIENTED_FNS = new Set([
   ...VOID_MEM_FNS, 'memchr',
-  'strncpy', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr',
-  'snprintf', 'sprintf', 'vsnprintf', 'vsprintf', 'sscanf', 'fgets', 'fputs', 'puts',
+  'strncpy', '__strncpy_chk', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr',
+  'snprintf', '__snprintf_chk', 'sprintf', 'vsnprintf', 'vsprintf',
+  'sscanf', '__isoc99_sscanf', 'fscanf', '__isoc99_fscanf', 'scanf', '__isoc99_scanf',
+  'asprintf', 'vasprintf', 'fgets', 'fputs', 'puts',
+  'strtol', 'strtoul', 'strtoll', 'strtoull', 'strtod', 'strtof', 'strtold',
   'read', 'write', 'pread', 'pwrite', 'fread', 'fwrite',
   'printf', '__printf_chk', 'fprintf',
   'stat', 'lstat', 'fstat', 'open', 'fopen',
-  'bind', 'connect', 'accept', 'send', 'recv', 'sendto', 'recvfrom', 'setsockopt', 'getsockopt',
+  'bind', 'connect', 'accept', 'getsockname', 'getpeername', 'send', 'recv', 'sendto', 'recvfrom', 'setsockopt', 'getsockopt',
   'gettimeofday', 'clock_gettime',
 ]);
 const BYTE_ORIENTED_ARG_IDXS = new Map([
   ['sscanf', new Set([0, 1])],
+  ['__isoc99_sscanf', new Set([0, 1])],
+  ['fscanf', new Set([1])],
+  ['__isoc99_fscanf', new Set([1])],
+  ['scanf', new Set([0])],
+  ['__isoc99_scanf', new Set([0])],
+  ['asprintf', new Set([1])],
+  ['vasprintf', new Set([1])],
+  ['stat', new Set([0])],
+  ['lstat', new Set([0])],
+  ['fstat', new Set()],
+  ['accept', new Set([1])],
+  ['getsockname', new Set([1])],
+  ['getpeername', new Set([1])],
+  ['getsockopt', new Set([3])],
+  ['strtol', new Set([0])],
+  ['strtoul', new Set([0])],
+  ['strtoll', new Set([0])],
+  ['strtoull', new Set([0])],
+  ['strtod', new Set([0])],
+  ['strtof', new Set([0])],
+  ['strtold', new Set([0])],
   ['printf', new Set([0])],
   ['__printf_chk', new Set([1])],
   ['fprintf', new Set([1])],
@@ -118,7 +146,48 @@ const BYTE_ORIENTED_ARG_IDXS = new Map([
   ['snprintf', new Set([0, 2])],
   ['vsprintf', new Set([0, 1])],
   ['vsnprintf', new Set([0, 2])],
+  ['__memcpy_chk', new Set([0, 1])],
+  ['__memmove_chk', new Set([0, 1])],
+  ['__memset_chk', new Set([0])],
+  ['__strncpy_chk', new Set([0, 1])],
+  ['__snprintf_chk', new Set([0])],
 ]);
+const KNOWN_PTR_ARG_CALL_FNS = new Set([
+  'memcpy', 'memmove', 'memset', 'memcmp', 'bzero', 'bcopy', 'memchr',
+  'strncpy', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat',
+  'strchr', 'strrchr', 'strstr', 'sscanf', '__isoc99_sscanf', 'scanf', '__isoc99_scanf',
+  'fscanf', '__isoc99_fscanf', 'sprintf', 'snprintf', 'vsprintf', 'vsnprintf',
+  'fgets', 'fputs', 'puts', 'fread', 'fwrite', 'read', 'write', 'pread', 'pwrite',
+  'pthread_create', 'pthread_join', 'pthread_mutex_init', 'pthread_mutex_lock',
+  'pthread_mutex_unlock', 'pthread_mutex_destroy', 'pthread_mutex_trylock',
+  'pthread_attr_init', 'pthread_attr_destroy', 'pipe', 'pipe2', 'wait', 'waitpid',
+  'stat', 'lstat', 'fstat', 'gettimeofday', 'clock_gettime', 'time', 'localtime_r', 'gmtime_r',
+  'bind', 'connect', 'accept', 'getsockname', 'getpeername', 'setsockopt', 'getsockopt',
+  'send', 'recv', 'sendto', 'recvfrom', 'strtol', 'strtoul', 'strtoll', 'strtoull',
+  'strtod', 'strtof', 'strtold', 'asprintf', 'vasprintf', 'getline', 'getdelim',
+]);
+const VOID_PTR_CALL_FNS = new Set([
+  'memcpy', 'memmove', 'memset', 'memcmp', 'bzero', 'bcopy', 'memchr',
+  'read', 'write', 'pread', 'pwrite', 'send', 'recv', 'sendto', 'recvfrom',
+  'fread', 'fwrite',
+]);
+
+function canOmitUintptrOnCallArg(code, amStart, amEnd, isReexec) {
+  const cm = CALL_STMT_RE.exec(code);
+  if (!cm) return false;
+  const fnName = cm[2];
+  if (isReexec ? !VOID_PTR_CALL_FNS.has(fnName) : !KNOWN_PTR_ARG_CALL_FNS.has(fnName)) return false;
+  const argsStart = code.indexOf('(', code.indexOf(fnName)) + 1;
+  const argsEnd = code.lastIndexOf(')');
+  if (amStart < argsStart || amEnd > argsEnd) return false;
+  let q = amStart;
+  while (q > 0 && /\s/.test(code[q - 1])) q--;
+  if (q === 0 || (code[q - 1] !== ',' && code[q - 1] !== '(')) return false;
+  let r = amEnd;
+  while (r < code.length && /\s/.test(code[r])) r++;
+  if (r >= code.length || (code[r] !== ',' && code[r] !== ')')) return false;
+  return true;
+}
 
 class Bail extends Error {}
 const bail = () => { throw new Bail(); };
@@ -323,16 +392,143 @@ function resolveConstSize(expr, recs, callIdx, stopIndent) {
  * if the call may access beyond a statically known bound or retain/return the
  * pointer.
  */
-function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf) {
+/** Resolve a quoted string literal from an argument (supporting masked `__hexlitN__` tokens). */
+function resolveStringLiteralArg(expr, callRec) {
+  if (!expr) return null;
+  let s = stripCastsAndParens(expr);
+  const lm = /^__hexlit(\d+)__$/.exec(s);
+  if (lm && Array.isArray(callRec?.lits)) {
+    const idx = Number(lm[1]);
+    if (idx >= 0 && idx < callRec.lits.length) s = String(callRec.lits[idx]).trim();
+  }
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1);
+  }
+  return null;
+}
+
+/**
+ * Parse a `scanf`/`sscanf`/`fscanf` format string and return the provably accessed
+ * byte size for the `specIdx`-th output pointer argument, or `null` if unbounded/unknown.
+ */
+function parseScanfFormatArgSize(fmtExpr, specIdx, callRec) {
+  if (specIdx < 0) return null;
+  const fmt = resolveStringLiteralArg(fmtExpr, callRec);
+  if (fmt == null) return null;
+  let curArg = 0;
+  for (let i = 0; i < fmt.length; i++) {
+    if (fmt[i] === '\\') { i++; continue; }
+    if (fmt[i] !== '%') continue;
+    i++;
+    if (i >= fmt.length) break;
+    if (fmt[i] === '%') continue;
+    let suppressed = false;
+    if (fmt[i] === '*') { suppressed = true; i++; }
+    let width = 0;
+    while (i < fmt.length && fmt[i] >= '0' && fmt[i] <= '9') {
+      width = width * 10 + (fmt.charCodeAt(i) - 48);
+      i++;
+    }
+    let lenMod = '';
+    if (i + 1 < fmt.length && ((fmt[i] === 'h' && fmt[i + 1] === 'h') || (fmt[i] === 'l' && fmt[i + 1] === 'l'))) {
+      lenMod = fmt.slice(i, i + 2);
+      i += 2;
+    } else if (i < fmt.length && 'hlztjL'.includes(fmt[i])) {
+      lenMod = fmt[i];
+      i++;
+    }
+    if (i >= fmt.length) break;
+    const conv = fmt[i];
+    let sz = null;
+    if (conv === '[') {
+      i++;
+      if (i < fmt.length && fmt[i] === '^') i++;
+      if (i < fmt.length && fmt[i] === ']') i++;
+      while (i < fmt.length && fmt[i] !== ']') i++;
+      if (width > 0 && width <= 65535) sz = width + 1;
+    } else if (conv === 's') {
+      if (width > 0 && width <= 65535) sz = width + 1;
+    } else if (conv === 'c') {
+      sz = width > 0 ? (width <= 65536 ? width : null) : 1;
+    } else if ('diuoxXn'.includes(conv)) {
+      if (lenMod === 'hh') sz = 1;
+      else if (lenMod === 'h') sz = 2;
+      else if (lenMod === 'l' || lenMod === 'll' || lenMod === 'z' || lenMod === 't' || lenMod === 'j') sz = 8;
+      else sz = 4;
+    } else if ('eEfFgGaA'.includes(conv)) {
+      if (lenMod === 'l') sz = 8;
+      else if (lenMod === 'L') sz = 16;
+      else sz = 4;
+    } else if (conv === 'p') {
+      sz = 8;
+    }
+    if (!suppressed) {
+      if (curArg === specIdx) return sz;
+      curArg++;
+    }
+  }
+  return null;
+}
+
+function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf, callRec = null) {
   switch (fnName) {
     case 'pthread_join': return argIdx === 1 ? 8 : null;
     case 'pthread_create': return argIdx === 0 ? 8 : null;
+    case 'pthread_mutex_init': return argIdx === 0 ? 48 : argIdx === 1 ? 4 : null;
+    case 'pthread_mutex_destroy':
+    case 'pthread_mutex_lock':
+    case 'pthread_mutex_unlock':
+    case 'pthread_mutex_trylock': return argIdx === 0 ? 48 : null;
+    case 'pthread_mutexattr_init':
+    case 'pthread_mutexattr_destroy':
+    case 'pthread_mutexattr_settype':
+    case 'pthread_mutexattr_gettype': return argIdx === 0 ? 4 : null;
+    case 'pthread_attr_init':
+    case 'pthread_attr_destroy':
+    case 'pthread_attr_setdetachstate':
+    case 'pthread_attr_getdetachstate':
+    case 'pthread_attr_setstacksize':
+    case 'pthread_attr_getstacksize': return argIdx === 0 ? 64 : null;
+    case 'pthread_cond_init':
+    case 'pthread_cond_destroy':
+    case 'pthread_cond_signal':
+    case 'pthread_cond_broadcast': return argIdx === 0 ? 48 : null;
+    case 'pthread_cond_wait': return (argIdx === 0 || argIdx === 1) ? 48 : null;
     case 'pipe':
     case 'pipe2': return argIdx === 0 ? 8 : null;
     case 'wait': return argIdx === 0 ? 4 : null;
     case 'waitpid': return argIdx === 1 ? 4 : null;
+    case 'stat':
+    case 'lstat':
+    case 'fstat': return argIdx === 1 ? 128 : null;
+    case 'time': return argIdx === 0 ? 8 : null;
+    case 'localtime_r':
+    case 'gmtime_r': return argIdx === 0 ? 8 : argIdx === 1 ? 56 : null;
+    case 'strtol':
+    case 'strtoul':
+    case 'strtoll':
+    case 'strtoull':
+    case 'strtod':
+    case 'strtof':
+    case 'strtold': return argIdx === 1 ? 8 : null;
+    case 'asprintf':
+    case 'vasprintf': return argIdx === 0 ? 8 : null;
+    case 'getline':
+    case 'getdelim': return (argIdx === 0 || argIdx === 1) ? 8 : null;
+    case 'accept':
+    case 'getsockname':
+    case 'getpeername': return argIdx === 2 ? 4 : null;
+    case 'getsockopt': return argIdx === 4 ? 4 : null;
+    case 'scanf':
+    case '__isoc99_scanf': return argIdx >= 1 ? parseScanfFormatArgSize(args[0], argIdx - 1, callRec) : null;
+    case 'sscanf':
+    case '__isoc99_sscanf':
+    case 'fscanf':
+    case '__isoc99_fscanf': return argIdx >= 2 ? parseScanfFormatArgSize(args[1], argIdx - 2, callRec) : null;
     case 'gettimeofday': return argIdx === 0 ? 16 : argIdx === 1 ? 8 : null;
     case 'clock_gettime': return argIdx === 1 ? 16 : null;
+    case 'nanosleep': return (argIdx === 0 || argIdx === 1) ? 16 : null;
+    case 'posix_memalign': return argIdx === 0 ? 8 : null;
     case 'bzero': return argIdx === 0 ? sizeOf(args[1]) : null;
     case 'bcopy': return (argIdx === 0 || argIdx === 1) ? sizeOf(args[2]) : null;
     case 'memcmp':
@@ -346,7 +542,8 @@ function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf) {
     case 'sendto':
     case 'recvfrom': return argIdx === 1 ? sizeOf(args[2]) : null;
     case 'snprintf':
-    case 'vsnprintf': return argIdx === 0 ? sizeOf(args[1]) : null;
+    case 'vsnprintf':
+    case '__snprintf_chk': return argIdx === 0 ? sizeOf(args[1]) : null;
     case 'setsockopt': return argIdx === 3 ? sizeOf(args[4]) : null;
     case 'bind':
     case 'connect': return argIdx === 1 ? sizeOf(args[2]) : null;
@@ -359,12 +556,16 @@ function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf) {
     }
     case 'memcpy':
     case 'memmove':
-    case 'strncpy': {
+    case 'strncpy':
+    case '__memcpy_chk':
+    case '__memmove_chk':
+    case '__strncpy_chk': {
       if (argIdx === 1) return sizeOf(args[2]);
       if (argIdx === 0 && retDead) return sizeOf(args[2]);
       return null;
     }
-    case 'memset': return argIdx === 0 && retDead ? sizeOf(args[2]) : null;
+    case 'memset':
+    case '__memset_chk': return argIdx === 0 && retDead ? sizeOf(args[2]) : null;
     case 'fgets': return argIdx === 0 && retDead ? sizeOf(args[1]) : null;
     default: return null;
   }
@@ -595,17 +796,21 @@ function matchBoundedCall(callRec, callIdx, recs, bodyIndent, matchArg) {
   const retDead = !dst || isRegDeadAfterInBlock(recs, callIdx + 1, dst, callRec.indent, bodyIndent);
   const sizeOf = (expr) => resolveConstSize(expr, recs, callIdx, callRec.indent);
   let matchedSize = null;
+  let argByteOriented = false;
+  const isByteFn = BYTE_ORIENTED_FNS.has(fnName);
+  const byteArgFilter = BYTE_ORIENTED_ARG_IDXS.get(fnName);
   for (let a = 0; a < args.length; a++) {
     const hit = matchArg(args[a]);
     if (hit === 'partial') return null; // used in an arithmetic/complex sub-expression
     if (hit === 'exact') {
-      const sz = getBoundedCallArgSize(fnName, args, a, retDead, sizeOf);
+      const sz = getBoundedCallArgSize(fnName, args, a, retDead, sizeOf, callRec);
       if (!sz) return null;
       matchedSize = matchedSize == null ? sz : Math.max(matchedSize, sz);
+      if (isByteFn && (!byteArgFilter || byteArgFilter.has(a))) argByteOriented = true;
     }
   }
   if (matchedSize == null) return null;
-  return { size: matchedSize, byteOriented: BYTE_ORIENTED_FNS.has(fnName), voidMem: VOID_MEM_FNS.has(fnName), fnName };
+  return { size: matchedSize, byteOriented: argByteOriented, voidMem: VOID_MEM_FNS.has(fnName), fnName };
 }
 
 const CHK_FAIL_CALL_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*|return\s+(?:\([^;()]*\)\s*)?))?__stack_chk_fail\s*\([^;]*\);$/;
@@ -960,7 +1165,7 @@ export function promoteStackSlots(body, bodyIndent, opts = null) {
   const wasmRes = promoteStackSlotsWasm(body, bodyIndent, opts);
   if (wasmRes !== undefined) return wasmRes;
   try {
-    return run(body, bodyIndent);
+    return run(body, bodyIndent, opts);
   } catch (e) {
     if (e instanceof Bail) return null;
     throw e;
@@ -1116,7 +1321,7 @@ function formatDeref(type, base, off) {
 const aliasDefReCache = new Map();
 const getAliasDefRe = (basePat) => cachedRe(aliasDefReCache, basePat, (p) => new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(${p})(${OFF_CHAIN})?;$`));
 
-function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, spName = 'sp') {
+function resolveLocalFrameAliases(recs, fps, delta, isDecl, foldedRemoved, bodyIndent, spName = 'sp') {
   const baseNames = [spName, ...fps.keys()];
   const basePat = baseNames.join('|');
   const aliasDefRe = getAliasDefRe(basePat);
@@ -1138,8 +1343,12 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
 
     let ok = true;
     let killed = false;
+    let allowPartial = true;
     let endIdx = recs.length;
+    const isSpBase = base === spName;
+    const regMutRe = mutRe(reg);
     const edits = []; // { rec, newCode }
+    const partialEdits = []; // { rec, newCode }
     for (let j = i + 1; j < recs.length; j++) {
       const x = recs[j];
       if (x.removed) continue;
@@ -1148,6 +1357,7 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
         break;
       }
       if (x._frameAdjust || baseMutRe.test(x.code)) {
+        allowPartial = false;
         if (x.indent === r.indent && !useRe.test(x.code)) {
           endIdx = j;
           break;
@@ -1156,8 +1366,12 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
         break;
       }
       if (UNSTRUCTURED_RE.test(x.code)) {
+        allowPartial = false;
         ok = false;
         break;
+      }
+      if (isSpBase && delta && delta.get(x) !== delta.get(r)) {
+        allowPartial = false;
       }
       if (x.indent === r.indent && /^return\b/.test(x.code)) {
         if (!useRe.test(x.code)) {
@@ -1182,6 +1396,9 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
           hitCount++;
           return formatDeref(type, base, baseOff + subOff);
         });
+        if (hitCount > 0 && !badDeref && allowPartial) {
+          partialEdits.push({ rec: x, newCode: rewritten });
+        }
         if (badDeref || useRe.test(rewritten)) { ok = false; break; }
         if (hitCount > 0) edits.push({ rec: x, newCode: rewritten });
         killed = true;
@@ -1210,10 +1427,14 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
         hitCount++;
         return formatDeref(type, base, baseOff + subOff);
       });
-      if (badDeref) { ok = false; break; }
+      if (badDeref) { allowPartial = false; ok = false; break; }
 
       if (dRe.test(rewritten)) {
         const rhs = rewritten.slice(rewritten.indexOf('=') + 1);
+        if (hitCount > 0 && allowPartial && x.indent === r.indent) {
+          partialEdits.push({ rec: x, newCode: rewritten });
+        }
+        allowPartial = false;
         if (useRe.test(rhs)) { ok = false; break; }
         if (x.indent === r.indent) {
           if (hitCount > 0) edits.push({ rec: x, newCode: rewritten });
@@ -1228,7 +1449,16 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
         ok = false;
         break;
       }
-      if (useRe.test(rewritten)) { ok = false; break; }
+      if (hitCount > 0 && allowPartial) {
+        partialEdits.push({ rec: x, newCode: rewritten });
+      }
+      if (useRe.test(rewritten)) {
+        // Non-deref use (e.g. passed to a call): alias def `r` must remain alive,
+        // stop immediately if `reg` is mutated at any indent.
+        ok = false;
+        if (regMutRe.test(rewritten)) { allowPartial = false; break; }
+        continue;
+      }
       if (hitCount > 0) edits.push({ rec: x, newCode: rewritten });
     }
 
@@ -1254,6 +1484,9 @@ function resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, 
       for (const e of edits) e.rec.code = e.newCode;
       foldedRemoved.add(r);
       r.removed = true;
+    } else if (partialEdits.length > 0) {
+      // Partial-deref folding: rewrite constant-offset derefs onto `base` while keeping `r` alive
+      for (const e of partialEdits) e.rec.code = e.newCode;
     }
   }
 }
@@ -1626,7 +1859,7 @@ function getBaseSpec(base) {
     entrySave: new RegExp(String.raw`=\s*${b};$`),
     targetAssign: new RegExp(String.raw`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${b}\b`),
     word: wordRe(b),
-    exactBaseArgRe: new RegExp(String.raw`^${b}(?:${OFF_CHAIN})?$`),
+    exactBaseArgRe: new RegExp(String.raw`^(?:\(uintptr_t\)\s*)?(?:\(\s*${b}\s*\)|${b})(${OFF_CHAIN})?$`),
     dynDerefRe: new RegExp(String.raw`\*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*\)\s*\(\s*(?:\(uintptr_t\)\s*)?(?:\(\s*${b}\s*\)|${b})\s*\+\s*([^;]+)\)`),
   }));
 }
@@ -1638,7 +1871,7 @@ const SCALED_IDX_RE = new Map([
   [16, /^\(?\s*(?:(?:\([^()]*\)\s*)*[A-Za-z_]\w*\s*<<\s*4[uUlL]*|(?:\([^()]*\)\s*)*[A-Za-z_]\w*\s*\*\s*16[uUlL]*|16[uUlL]*\s*\*\s*(?:\([^()]*\)\s*)*[A-Za-z_]\w*)\s*\)?$/],
 ]);
 
-function run(body, bodyIndent) {
+function run(body, bodyIndent, opts = null) {
   const frameAt = body.findIndex((r) => !r.blank && /^(?:uint8_t|unsigned\s+__int8|unsigned\s+char)\s+__hex_stack_frame\[\d+\]\s*=\s*\{\s*0\s*\};$/.test(r.code));
   const spDeclRe = /^(?:uint64|uint64_t|unsigned\s+__int64)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(uintptr_t\)\(__hex_stack_frame\s*\+\s*(?:sizeof\(__hex_stack_frame\)|\d+)\);$/;
   let spAt = -1;
@@ -1653,7 +1886,7 @@ function run(body, bodyIndent) {
   const recs = body.filter((r, i) => !r.blank && !r.removed && i !== frameAt && i !== spAt);
   if (recs.some((r) => r.code.includes('__hex_stack_frame'))) return null;
   const declStmtRe = /^(?:(?:const|unsigned|signed|struct|static|register|volatile)\s+)*(?:uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64)(?:_t)?|__int(?:8|16|32|64)|uintptr_t|intptr_t|size_t|ssize_t|char|short|int|long|float|double|bool|_Bool|void)\b(?:\s+\*+|\s+[A-Za-z_])/;
-  const isDecl = (r) => r.indent === bodyIndent && (r.kind === 'decl' || declStmtRe.test(r.code));
+  const isDecl = (r) => r.indent === bodyIndent && (r.kind === 'decl' || (!r.kind && declStmtRe.test(r.code))) && !r.code.includes('*(') && !(r.code.includes(spName) && spRe.word.test(r.code));
   const { fpAliasNames, calleeSavedAliases } = collectRegCommentAliases(recs, isDecl);
   const isCalleeSaved = (name) => CALLEE_SAVED_RE.test(name) || calleeSavedAliases.has(name);
   const hasUnstructured = recs.some((r) => /^[A-Za-z_]\w*:$|^goto\b|\bswitch\s*\(|^case\b/.test(r.code));
@@ -1836,7 +2069,7 @@ function run(body, bodyIndent) {
   }
 
   /* 2.6. fold non-escaping local frame offset aliases (`x2 = sp + 32; *x2 = ...; x2 = ...;`) */
-  resolveLocalFrameAliases(recs, fps, isDecl, foldedRemoved, bodyIndent, spName);
+  resolveLocalFrameAliases(recs, fps, delta, isDecl, foldedRemoved, bodyIndent, spName);
 
   const rollback = () => {
     for (const [r, code] of before) r.code = code;
@@ -1910,7 +2143,9 @@ function run(body, bodyIndent) {
           // Check if `r` is a direct bounded call passing `base ± C`
           const directCall = matchBoundedCall(r, idx, recs, bodyIndent, (arg) => {
             if (!arg.includes(b.base) || !b.word.test(arg)) return 'none';
-            return b.exactBaseArgRe.test(stripCastsAndParens(arg)) ? 'exact' : 'partial';
+            const em = b.exactBaseArgRe.exec(stripCastsAndParens(arg));
+            if (!em) return 'partial';
+            return sumOffsetChain(em[1]) === c ? 'exact' : 'none';
           });
           if (directCall) {
             if (directCall.voidMem) {
@@ -2024,6 +2259,41 @@ function run(body, bodyIndent) {
                   if (bHolding.size === 0) break;
                 }
                 continue;
+              }
+              // Also allow constant-offset direct dereferences through any held alias register
+              if (x.code.includes('*(')) {
+                let derefOnly = true;
+                let derefMax = 0;
+                let stripped = x.code;
+                for (const v of bHolding) {
+                  if (!stripped.includes(v) || !identRe(v).test(stripped)) continue;
+                  const vDre = derefRe(v);
+                  vDre.lastIndex = 0;
+                  stripped = stripped.replace(vDre, (full, amp, type, c1, c2a, c2b, c3) => {
+                    const dw = TYPE_WIDTH.get(type);
+                    const subOff = sumOffsetChain(c1) + sumOffsetChain(c2a) + sumOffsetChain(c2b) + sumOffsetChain(c3);
+                    if (amp || !dw || subOff < 0) { derefOnly = false; return full; }
+                    derefMax = Math.max(derefMax, subOff + dw);
+                    return ' ';
+                  });
+                  if (!derefOnly) break;
+                  if (xAssign && xAssign[1] === v) {
+                    const rhsPart = stripped.slice(stripped.indexOf('=') + 1);
+                    if (identRe(v).test(rhsPart)) { derefOnly = false; break; }
+                  } else if (identRe(v).test(stripped)) {
+                    derefOnly = false;
+                    break;
+                  }
+                }
+                if (derefOnly && derefMax > 0) {
+                  maxSz = Math.max(maxSz, derefMax);
+                  lastUseIdx = j;
+                  if (xAssign && bHolding.has(xAssign[1])) {
+                    bHolding.delete(xAssign[1]);
+                    if (bHolding.size === 0) break;
+                  }
+                  continue;
+                }
               }
               allBounded = false;
               break;
@@ -2141,6 +2411,43 @@ function run(body, bodyIndent) {
   if (!accesses.length && !escapes.length) {
     return body.filter((r, i) => i !== frameAt && i !== spAt && !r._frameAdjust && !r.removed).map((r) => { delete r._frameAdjust; delete r._noopSpRestore; return r; });
   }
+  if (!accesses.length) {
+    rollback();
+    return null;
+  }
+
+  // Lane 4: mainD === 0 negative-offset (sp - K) frame support.
+  // Keep delta[i] === 0 and real mainD === 0 for all key math, fpCfaOff, and DWARF sp_post;
+  // use separate virtualD = align16(maxNeg) strictly for non-negative naming, frameSlot,
+  // DWARF lower-bound filtering, and alignment bounds.
+  let virtualD = mainD;
+  if (mainD === 0) {
+    const MAX_NEG_FRAME_BYTES = 4096;
+    let maxNeg = 0;
+    for (const acc of accesses) {
+      if (acc.key < -MAX_NEG_FRAME_BYTES || acc.key >= 0 || acc.key + acc.w > 0) {
+        rollback();
+        return null;
+      }
+      if (-acc.key > maxNeg) maxNeg = -acc.key;
+    }
+    for (const esc of escapes) {
+      if (esc.key < -MAX_NEG_FRAME_BYTES || esc.key >= 0) {
+        rollback();
+        return null;
+      }
+      if (esc.bounded && esc.hi > 0) {
+        rollback();
+        return null;
+      }
+      if (-esc.key > maxNeg) maxNeg = -esc.key;
+    }
+    if (maxNeg <= 0 || maxNeg > MAX_NEG_FRAME_BYTES) {
+      rollback();
+      return null;
+    }
+    virtualD = (maxNeg + 15) & ~15;
+  }
 
   // an escaped address can come back through memory or a call: if any non-frame
   // pointer is dereferenced below its base, it could reach below `minEscape`,
@@ -2225,54 +2532,291 @@ function run(body, bodyIndent) {
   const chosenKeys = new Set(chosen.map((s) => s.key));
   let rest = accesses.filter((a) => !chosenKeys.has(a.key));
 
-  // Split disjoint, non-byte-oriented, single-width aligned bounded escape intervals
-  // (e.g. `int fds[2]` for `pipe(fds)` alongside a `char buf[32]` for `read`)
-  // into their own typed stack arrays when the remaining frame stays byte-oriented.
-  const subRegions = []; // { lo, hi, size, elemType, w, count, accesses, name, at }
-  let mainEscapes = escapes;
-  const hasMixedRestWidths = rest.length > 1 && new Set(rest.map((a) => a.w)).size > 1;
-  if (!hasNegPtrDeref && boundedEscapes.length > 0 && (hasBytePointerUse || escapes.length > boundedEscapes.length || hasMixedRestWidths)) {
-    // Merge overlapping bounded escapes into disjoint intervals
-    const sortedB = [...boundedEscapes].sort((a, b) => a.key - b.key || a.hi - b.hi);
-    const intervals = [];
-    for (const e of sortedB) {
-      const last = intervals[intervals.length - 1];
-      if (last && e.key < last.hi) {
-        last.hi = Math.max(last.hi, e.hi);
-        last.byteOriented = last.byteOriented || e.byteOriented;
-        last.escs.push(e);
+  // Normalize optional DWARF stackVars into validated non-overlapping CFA-relative intervals
+  const rawDwarfVars = opts?.dwarfStackVars ?? opts?.functionDwarfTypes?.stackVars ?? null;
+  const fpCfaOff = fps.size === 1 ? [...fps.values()][0].key : null;
+  const dwarfVars = [];
+  if (Array.isArray(rawDwarfVars) && rawDwarfVars.length > 0 && virtualD > 0) {
+    const rawNorm = [];
+    for (const dv of rawDwarfVars) {
+      if (!dv || typeof dv !== 'object') continue;
+      const off = Number(dv.offset);
+      const bsz = Number(dv.byteSize);
+      if (!Number.isFinite(off) || !Number.isFinite(bsz) || bsz <= 0 || bsz > 65536) continue;
+      let lo;
+      if (dv.base === 'sp_post' || dv.baseKind === 1) {
+        lo = off - mainD;
+      } else if (dv.base === 'fp' || dv.baseKind === 2) {
+        if (fpCfaOff === null) continue;
+        lo = fpCfaOff + off;
       } else {
-        intervals.push({ lo: e.key, hi: e.hi, byteOriented: e.byteOriented, escs: [e] });
+        lo = off;
+      }
+      const hi = lo + bsz;
+      if (lo < -virtualD || hi > 0 || hi <= lo) continue;
+      const cleanName = typeof dv.name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(dv.name) ? dv.name : null;
+      rawNorm.push({
+        lo,
+        hi,
+        byteSize: bsz,
+        elemSize: Number.isFinite(Number(dv.elemSize)) && Number(dv.elemSize) > 0 ? Number(dv.elemSize) : bsz,
+        name: cleanName,
+        cType: typeof dv.cType === 'string' && dv.cType ? dv.cType : (typeof dv.type === 'string' ? dv.type : ''),
+        kind: dv.kind || (dv.isArray ? 'array' : dv.isStruct ? 'struct' : dv.isPtr ? 'pointer' : 'scalar'),
+        isSigned: Boolean(dv.isSigned),
+      });
+    }
+    // Drop overlapping sibling lexical-block DWARF slots back to heuristic splitting
+    for (let i = 0; i < rawNorm.length; i++) {
+      let overlaps = false;
+      for (let j = 0; j < rawNorm.length; j++) {
+        if (i !== j && rawNorm[i].lo < rawNorm[j].hi && rawNorm[j].lo < rawNorm[i].hi) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) dwarfVars.push(rawNorm[i]);
+    }
+  }
+  const dwarfByLo = new Map(dwarfVars.map((dv) => [dv.lo, dv]));
+
+  // Helper: pick canonical scalar C99 type for width `w` and observed types (+ optional DWARF hint)
+  const pickScalarType = (w, ts, dvHint = null) => {
+    if (ts.some((t) => FLOATS.has(t))) {
+      return ts.length === 1 ? ts[0] : null;
+    }
+    if (w === 1) return (dvHint?.isSigned || (ts.length > 0 && ts.every((t) => t === 'int8_t'))) ? 'int8_t' : 'uint8_t';
+    if (w === 2) return (dvHint?.isSigned || (ts.length > 0 && ts.every((t) => t === 'int16_t'))) ? 'int16_t' : 'uint16_t';
+    if (w === 4) return (dvHint?.isSigned || (ts.length > 0 && ts.every((t) => t === 'int32_t' || t === 'int32'))) ? 'int32_t' : 'uint32_t';
+    if (w === 8) return (dvHint?.isSigned || (ts.length > 0 && ts.every((t) => t === 'int64_t' || t === 'int64'))) ? 'int64_t' : 'uint64';
+    if (w === 16) return 'uint128';
+    return null;
+  };
+
+  // Split disjoint bounded escape intervals into per-range typed `BYREF` locals:
+  //   - scalar `BYREF` (`int v = 0; // [sp+...] BYREF`)
+  //   - uniform typed array `BYREF` (`uint32_t arr[N] = {0}; // [sp+...] BYREF`)
+  //   - ABI-aligned anonymous struct `BYREF` (`struct { ... } s = {0}; // [sp+...] BYREF`)
+  //   - localized overlapping byte/word array `BYREF` (isolating conflicting-width clusters)
+  const subRegions = []; // { kind: 'scalar'|'array'|'struct', lo, hi, size, elemType, w, count, fields, accesses, dwarfName, name, at }
+  let mainEscapes = escapes;
+  if (!hasNegPtrDeref && escapes.length > 0) {
+    const intervals = [];
+    // (a) Merge overlapping bounded escapes into disjoint intervals
+    if (boundedEscapes.length > 0) {
+      const sortedB = [...boundedEscapes].sort((a, b) => a.key - b.key || a.hi - b.hi);
+      for (const e of sortedB) {
+        const last = intervals[intervals.length - 1];
+        if (last && e.key < last.hi) {
+          last.hi = Math.max(last.hi, e.hi);
+          last.byteOriented = last.byteOriented || e.byteOriented;
+          last.escs.push(e);
+        } else {
+          intervals.push({ lo: e.key, hi: e.hi, byteOriented: e.byteOriented, fromUnbounded: false, escs: [e] });
+        }
       }
     }
+    // (b) Isolate disjoint unbounded escapes when there are no dynamic/indirect accesses
+    if (!hasUnscaledDynamicAccess && indirectAccesses.length === 0 && unboundedEscapes.length >= 2) {
+      const ukeys = [...new Set(unboundedEscapes.map((e) => e.key).filter((k) => k < 0))].sort((a, b) => a - b);
+      for (let ui = 0; ui + 1 < ukeys.length; ui++) {
+        const lo = ukeys[ui];
+        const hi = ukeys[ui + 1];
+        if (lo >= 0 || hi > 0 || hi <= lo) continue;
+        let straddles = false;
+        for (const acc of rest) {
+          const aHi = acc.key + acc.w;
+          if ((acc.key < lo && aHi > lo) || (acc.key < hi && aHi > hi)) { straddles = true; break; }
+        }
+        if (!straddles) {
+          for (const be of boundedEscapes) {
+            if (be.key < hi && be.hi > lo) { straddles = true; break; }
+          }
+        }
+        if (straddles) continue;
+        const matchedEscs = unboundedEscapes.filter((e) => e.key === lo);
+        if (matchedEscs.length > 0) {
+          intervals.push({
+            lo,
+            hi,
+            byteOriented: matchedEscs.some((e) => e.byteOriented),
+            fromUnbounded: true,
+            escs: matchedEscs,
+          });
+        }
+      }
+    }
+
     const splitEscSet = new Set();
     const splitAccSet = new Set();
     for (const iv of intervals) {
-      if (iv.byteOriented || iv.hi > unboundedMin || iv.lo >= 0 || iv.hi > 0) continue;
-      // Only split if there is still another escape or access outside this interval
-      const otherEscapes = escapes.filter((e) => !iv.escs.includes(e));
-      if (!otherEscapes.length) continue;
-      const touching = rest.filter((a) => a.key < iv.hi && iv.lo < a.key + a.w);
-      if (!touching.length) continue;
+      if (!iv.fromUnbounded && iv.hi > unboundedMin) continue;
+      if (iv.lo >= 0 || iv.hi > 0 || iv.hi <= iv.lo) continue;
+      const touching = rest.filter((a) => !splitAccSet.has(a) && a.key < iv.hi && iv.lo < a.key + a.w);
+      if (!touching.length) {
+        const sz0 = iv.hi - iv.lo;
+        const allAtLo0 = !iv.byteOriented && !iv.fromUnbounded && (sz0 === 4 || sz0 === 8) &&
+          iv.escs.every((e) => e.key === iv.lo);
+        if (allAtLo0) {
+          const dvHint0 = dwarfByLo.get(iv.lo);
+          const dv0 = dvHint0 && dvHint0.hi === iv.hi ? dvHint0 : null;
+          if (!dv0 || (dv0.kind !== 'array' && dv0.kind !== 'struct')) {
+            const sign0 = Boolean(dv0?.signed);
+            subRegions.push({
+              kind: 'scalar',
+              lo: iv.lo,
+              hi: iv.hi,
+              size: sz0,
+              elemType: sz0 === 4 ? (sign0 ? 'int32_t' : 'uint32_t') : (sign0 ? 'int64_t' : 'uint64'),
+              w: sz0,
+              count: 1,
+              accesses: [],
+              dwarfName: dv0?.name || null,
+            });
+            for (const e of iv.escs) splitEscSet.add(e);
+          }
+        }
+        continue;
+      }
       if (!touching.every((a) => a.key >= iv.lo && a.key + a.w <= iv.hi)) continue;
-      const ws = new Set(touching.map((a) => a.w));
-      if (ws.size !== 1) continue;
-      const w = [...ws][0];
-      if (w !== 4 && w !== 8) continue;
       const size = iv.hi - iv.lo;
-      if (size < w || size % w !== 0) continue;
-      if (!touching.every((a) => (a.key - iv.lo) % w === 0)) continue;
-      if (!iv.escs.every((e) => (e.key - iv.lo) % w === 0)) continue;
-      const ts = [...new Set(touching.map((a) => a.type))];
-      if (ts.some((t) => FLOATS.has(t)) && ts.length > 1) continue;
-      const elemType = ts.some((t) => FLOATS.has(t))
-        ? ts[0]
-        : w === 4
-          ? (ts.every((t) => t === 'int32_t' || t === 'int32') ? 'int32_t' : 'uint32_t')
-          : (ts.every((t) => t === 'int64_t' || t === 'int64') ? 'int64_t' : 'uint64');
-      subRegions.push({ lo: iv.lo, hi: iv.hi, size, elemType, w, count: size / w, accesses: touching });
-      for (const e of iv.escs) splitEscSet.add(e);
-      for (const a of touching) splitAccSet.add(a);
+      const dvHint = dwarfByLo.get(iv.lo);
+      const dvMatch = dvHint && dvHint.hi === iv.hi ? dvHint : null;
+      const hasOtherEscsOrRest = (escapes.length > iv.escs.length) || (rest.length > touching.length);
+
+      const ws = new Set(touching.map((a) => a.w));
+      const singleW = ws.size === 1;
+      const w0 = touching[0].w;
+      let accepted = false;
+
+      if (!iv.byteOriented && singleW && (w0 === 1 || w0 === 2 || w0 === 4 || w0 === 8 || w0 === 16)) {
+        const ts = [...new Set(touching.map((a) => a.type))];
+        const elemType = pickScalarType(w0, ts, dvMatch);
+        // Case 1: Scalar BYREF (exact single slot of width w0, all accesses & escapes at iv.lo)
+        const allAtLo = size === w0 &&
+          touching.every((a) => a.key === iv.lo) &&
+          iv.escs.every((e) => e.key === iv.lo);
+        if (allAtLo && elemType && (!dvMatch || (dvMatch.kind !== 'array' && dvMatch.kind !== 'struct'))) {
+          subRegions.push({
+            kind: 'scalar',
+            lo: iv.lo,
+            hi: iv.hi,
+            size,
+            elemType,
+            w: w0,
+            count: 1,
+            accesses: touching,
+            dwarfName: dvMatch?.name || null,
+          });
+          accepted = true;
+        }
+        // Case 2: Typed Array BYREF (uniform width w0, aligned accesses & escapes)
+        if (!accepted && elemType && size >= w0 && size % w0 === 0 &&
+            touching.every((a) => (a.key - iv.lo) % w0 === 0) &&
+            iv.escs.every((e) => (e.key - iv.lo) % w0 === 0) &&
+            (w0 >= 2 || hasOtherEscsOrRest)) {
+          subRegions.push({
+            kind: 'array',
+            lo: iv.lo,
+            hi: iv.hi,
+            size,
+            elemType,
+            w: w0,
+            count: size / w0,
+            accesses: touching,
+            dwarfName: dvMatch?.name || null,
+          });
+          accepted = true;
+        }
+      }
+
+      // Case 3: ABI-aligned Struct BYREF (disjoint non-overlapping mixed-width fields inside iv)
+      if (!accepted && !iv.byteOriented && touching.length >= 2) {
+        const fieldMap = new Map();
+        let fieldsOk = true;
+        for (const a of touching) {
+          const relOff = a.key - iv.lo;
+          if (relOff % Math.min(a.w, 16) !== 0) { fieldsOk = false; break; }
+          const prev = fieldMap.get(relOff);
+          if (prev) {
+            if (prev.w !== a.w) { fieldsOk = false; break; }
+            prev.types.add(a.type);
+            prev.accesses.push(a);
+          } else {
+            fieldMap.set(relOff, { relOff, w: a.w, types: new Set([a.type]), accesses: [a] });
+          }
+        }
+        if (fieldsOk && fieldMap.size >= 2 && fieldMap.size <= 16) {
+          const fields = [...fieldMap.values()].sort((a, b) => a.relOff - b.relOff);
+          for (let fi = 0; fi + 1 < fields.length; fi++) {
+            if (fields[fi].relOff + fields[fi].w > fields[fi + 1].relOff) { fieldsOk = false; break; }
+          }
+          // Every escape in iv must point to offset 0 or an exact field offset
+          if (fieldsOk) {
+            for (const e of iv.escs) {
+              const erel = e.key - iv.lo;
+              if (erel !== 0 && !fieldMap.has(erel)) { fieldsOk = false; break; }
+            }
+          }
+          if (fieldsOk) {
+            let curOff = 0;
+            let padNo = 0;
+            const declMembers = [];
+            for (const f of fields) {
+              const fType = pickScalarType(f.w, [...f.types]);
+              if (!fType) { fieldsOk = false; break; }
+              if (curOff < f.relOff) {
+                declMembers.push(`uint8_t _pad_${padNo++}[${f.relOff - curOff}];`);
+                curOff = f.relOff;
+              }
+              f.cType = fType;
+              f.fname = `f${f.relOff}`;
+              declMembers.push(`${fType === 'uint64_t' ? 'uint64' : fType} ${f.fname};`);
+              curOff = f.relOff + f.w;
+            }
+            if (fieldsOk && curOff < size) {
+              declMembers.push(`uint8_t _pad_end[${size - curOff}];`);
+            }
+            if (fieldsOk) {
+              subRegions.push({
+                kind: 'struct',
+                lo: iv.lo,
+                hi: iv.hi,
+                size,
+                w: 1,
+                count: 1,
+                fields,
+                fieldByRel: new Map(fields.map((f) => [f.relOff, f])),
+                declMembers,
+                accesses: touching,
+                dwarfName: dvMatch?.name || null,
+              });
+              accepted = true;
+            }
+          }
+        }
+      }
+
+      // Case 4: Localized raw byte array ONLY for genuinely conflicting/byte-oriented bounded cluster
+      if (!accepted && !iv.fromUnbounded && hasOtherEscsOrRest && size > 0 && size <= 4096) {
+        subRegions.push({
+          kind: 'raw',
+          lo: iv.lo,
+          hi: iv.hi,
+          size,
+          elemType: 'uint8_t',
+          w: 1,
+          count: size,
+          accesses: touching,
+          dwarfName: dvMatch?.name || null,
+        });
+        accepted = true;
+      }
+
+      if (accepted) {
+        for (const e of iv.escs) splitEscSet.add(e);
+        for (const a of touching) splitAccSet.add(a);
+      }
     }
     if (subRegions.length) {
       rest = rest.filter((a) => !splitAccSet.has(a));
@@ -2371,7 +2915,7 @@ function run(body, bodyIndent) {
         if (!mainEscapes.every((e) => !e.byteOriented)) continue;
         const loPad = ((region.lo % w) + w) % w;
         const loAligned = region.lo - loPad;
-        if (loPad > 0 && (mainD === 0 || loAligned < -mainD)) continue;
+        if (loPad > 0 && (virtualD === 0 || loAligned < -virtualD)) continue;
         if (loPad > 0 && chosen.some((s) => s.key < region.lo && s.key + s.w > loAligned)) continue;
         const hiRem = (regionEnd - loAligned) % w;
         const hiPad = hiRem === 0 ? 0 : w - hiRem;
@@ -2436,11 +2980,18 @@ function run(body, bodyIndent) {
   }
   const nameOf = new Map();
   for (const s of chosen) {
-    let n = `local_frame_${hex(s.key + mainD)}`;
+    const dvSlot = dwarfByLo.get(s.key);
+    const dvOk = dvSlot && dvSlot.byteSize === s.w && dvSlot.name;
+    let n = dvOk ? dvSlot.name : `local_frame_${hex(s.key + virtualD)}`;
     while (used.has(n)) n += '_';
     used.add(n);
     nameOf.set(s.key, n);
-    s.type = [...s.types][0];
+    const ts = [...s.types];
+    if (dvOk && dvSlot.isSigned && !ts.some((t) => FLOATS.has(t))) {
+      s.type = s.w === 4 ? 'int32_t' : s.w === 8 ? 'int64_t' : s.w === 2 ? 'int16_t' : s.w === 1 ? 'int8_t' : ts[0];
+    } else {
+      s.type = ts[0];
+    }
   }
   const byRec = new Map();
   for (const s of chosen) {
@@ -2451,21 +3002,71 @@ function run(body, bodyIndent) {
   }
   for (let si = 0; si < subRegions.length; si++) {
     const sr = subRegions[si];
-    let sn = `stack_buf_${si + 1}`;
+    let sn = sr.dwarfName && !used.has(sr.dwarfName)
+      ? sr.dwarfName
+      : sr.kind === 'scalar'
+        ? `local_var_${hex(sr.lo + virtualD)}`
+        : sr.kind === 'struct'
+          ? `local_s_${hex(sr.lo + virtualD)}`
+          : `stack_buf_${si + 1}`;
     while (used.has(sn)) sn += '_';
     used.add(sn);
     sr.name = sn;
-    sr.at = (key) => {
-      const idx = (key - sr.lo) / sr.w;
-      return idx === 0 ? sn : `${sn} + ${idx}`;
-    };
-    for (const a of sr.accesses) {
-      if (!byRec.has(a.r)) byRec.set(a.r, []);
-      const idx = (a.key - sr.lo) / sr.w;
-      const elemExpr = `${sn}[${idx}]`;
-      const same = a.isStore || a.type === sr.elemType || (a.type === 'uint64_t' && sr.elemType === 'uint64');
-      const text = same ? elemExpr : `((${a.type})${elemExpr})`;
-      byRec.get(a.r).push({ ...a, text, raw: true });
+    if (sr.kind === 'scalar') {
+      sr.at = (key) => (key === sr.lo ? `&${sn}` : null);
+      for (const a of sr.accesses) {
+        if (!byRec.has(a.r)) byRec.set(a.r, []);
+        const same = a.isStore || a.type === sr.elemType || (a.type === 'uint64_t' && sr.elemType === 'uint64');
+        const text = same ? sn : `((${a.type})${sn})`;
+        byRec.get(a.r).push({ ...a, text, raw: true });
+      }
+    } else if (sr.kind === 'struct') {
+      sr.at = (key) => {
+        const deltaB = key - sr.lo;
+        if (deltaB === 0) return `&${sn}`;
+        const f = sr.fieldByRel.get(deltaB);
+        return f ? `&${sn}.${f.fname}` : null;
+      };
+      for (const a of sr.accesses) {
+        if (!byRec.has(a.r)) byRec.set(a.r, []);
+        const f = sr.fieldByRel.get(a.key - sr.lo);
+        const fieldExpr = `${sn}.${f.fname}`;
+        const same = a.isStore || a.type === f.cType || (a.type === 'uint64_t' && f.cType === 'uint64');
+        const text = same ? fieldExpr : `((${a.type})${fieldExpr})`;
+        byRec.get(a.r).push({ ...a, text, raw: true });
+      }
+    } else if (sr.kind === 'raw') {
+      sr.at = (key) => {
+        const bo = key - sr.lo;
+        return bo === 0 ? sn : `${sn} + ${bo}`;
+      };
+      for (const a of sr.accesses) {
+        if (!byRec.has(a.r)) byRec.set(a.r, []);
+        const bo = a.key - sr.lo;
+        const text = a.w === 1 ? `${sn}[${bo}]` : `*(${a.type} *)(${bo === 0 ? sn : `${sn} + ${bo}`})`;
+        byRec.get(a.r).push({ ...a, text, raw: true });
+      }
+    } else {
+      sr.at = (key) => {
+        const byteOff = key - sr.lo;
+        if (sr.w > 1 && byteOff % sr.w !== 0) return `(uint8_t *)${sn} + ${byteOff}`;
+        const idx = byteOff / sr.w;
+        return idx === 0 ? sn : `${sn} + ${idx}`;
+      };
+      for (const a of sr.accesses) {
+        if (!byRec.has(a.r)) byRec.set(a.r, []);
+        const byteOff = a.key - sr.lo;
+        let text;
+        if (byteOff % sr.w === 0 && a.w === sr.w && FLOATS.has(a.type) === FLOATS.has(sr.elemType)) {
+          const idx = byteOff / sr.w;
+          const elemExpr = `${sn}[${idx}]`;
+          const same = a.isStore || a.type === sr.elemType || (a.type === 'uint64_t' && sr.elemType === 'uint64');
+          text = same ? elemExpr : `((${a.type})${elemExpr})`;
+        } else {
+          text = `*(${a.type} *)(${sr.at(a.key)})`;
+        }
+        byRec.get(a.r).push({ ...a, text, raw: true });
+      }
     }
   }
   let bufName = null;
@@ -2517,7 +3118,7 @@ function run(body, bodyIndent) {
   }
   const decls = chosen.map((s) => {
     const ref = body[spAt];
-    return { ...ref, code: `${s.type === 'uint64_t' ? 'uint64' : s.type} ${nameOf.get(s.key)} = 0;`, lits: [], cmt: '', kind: 'decl', indent: bodyIndent, blank: false, frameSlot: s.key + mainD };
+    return { ...ref, code: `${s.type === 'uint64_t' ? 'uint64' : s.type} ${nameOf.get(s.key)} = 0;`, lits: [], cmt: '', kind: 'decl', indent: bodyIndent, blank: false, frameSlot: s.key + virtualD };
   });
 
   // addresses inside the array(s)
@@ -2532,13 +3133,19 @@ function run(body, bodyIndent) {
         if (!r.code.includes(b.base)) continue;
         if (b.fp && (b.restore.test(r.code) || b.entrySave.test(r.code))) continue;
         b.addrReplace.lastIndex = 0;
-        r.code = r.code.replace(b.addrReplace, (allMatch, chain) => {
+        const isReexec = Boolean(opts?.reexecutable);
+        r.code = r.code.replace(b.addrReplace, (allMatch, chain, ...tail) => {
+          const amStart = tail[tail.length - 2];
+          const fullStr = tail[tail.length - 1];
+          const amEnd = amStart + allMatch.length;
           const c = sumOffsetChain(chain);
           const key = b.fp ? b.fp.key + c : c - delta.get(r);
           for (const sr of subRegions) {
             if (key >= sr.lo && key < sr.hi) {
-              if ((key - sr.lo) % sr.w !== 0) { ok = false; return allMatch; }
-              return `(uintptr_t)(${sr.at(key)})`;
+              if (sr.kind === 'array' && (key - sr.lo) % sr.w !== 0) { ok = false; return allMatch; }
+              const sExpr = sr.at(key);
+              if (!sExpr) { ok = false; return allMatch; }
+              return canOmitUintptrOnCallArg(fullStr, amStart, amEnd, isReexec) ? sExpr : `(uintptr_t)(${sExpr})`;
             }
           }
           if (!region || key < region.lo || key > regionEnd) { ok = false; return allMatch; }
@@ -2561,11 +3168,21 @@ function run(body, bodyIndent) {
       const declCode = typed
         ? `${alignPrefix}${typed.elemType} ${bufName}[${typed.count}] = {0};`
         : `${alignPrefix}uint8_t ${bufName}[${region.size}] = {0};`;
-      decls.unshift({ ...ref, code: declCode, lits: [], cmt: `// [sp+0x${hex(region.lo + mainD)}]`, kind: 'decl', indent: bodyIndent, blank: false });
+      decls.unshift({ ...ref, code: declCode, lits: [], cmt: `// [sp+0x${hex(region.lo + virtualD)}]`, kind: 'decl', indent: bodyIndent, blank: false });
     }
     for (let si = subRegions.length - 1; si >= 0; si--) {
       const sr = subRegions[si];
-      decls.unshift({ ...ref, code: `${sr.elemType} ${sr.name}[${sr.count}] = {0};`, lits: [], cmt: `// [sp+0x${hex(sr.lo + mainD)}]`, kind: 'decl', indent: bodyIndent, blank: false });
+      let srDecl;
+      if (sr.kind === 'scalar') {
+        srDecl = `${sr.elemType === 'uint64_t' ? 'uint64' : sr.elemType} ${sr.name} = 0;`;
+      } else if (sr.kind === 'struct') {
+        srDecl = `struct { ${sr.declMembers.join(' ')} } ${sr.name} = {0};`;
+      } else if (sr.kind === 'raw') {
+        srDecl = `_Alignas(16) uint8_t ${sr.name}[${sr.size}] = {0};`;
+      } else {
+        srDecl = `${sr.elemType} ${sr.name}[${sr.count}] = {0};`;
+      }
+      decls.unshift({ ...ref, code: srDecl, lits: [], cmt: `// [sp+0x${hex(sr.lo + virtualD)}] BYREF`, kind: 'decl', indent: bodyIndent, blank: false });
     }
   }
 

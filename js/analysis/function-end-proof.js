@@ -42,6 +42,15 @@ const NORETURN_PATTERNS = [
   /^_*Unwind_Resume(?:_or_Rethrow)?(?:\b|$)/,
   /^_*clang_call_terminate(?:\b|$)/,
   /^std::(?:__1::)?(?:terminate|__throw_)/,
+  /^_*llvm::report_fatal_error(?:\b|$)/,
+  /^_*_ZN4llvm18report_fatal_error/,
+  /^_*llvm::llvm_unreachable_internal(?:\b|$)/,
+  /^_*_ZN4llvm25llvm_unreachable_internal/,
+  /^_*swift_Concurrency_fatalError(?:\b|$)/,
+  /^_*swift_reportError(?:\b|$)/,
+  /^_*swift_stdlib_reportFatalError(?:\b|$)/,
+  /^_*swift_abortRetainUnowned(?:\b|$)/,
+  /^_*__assert_fail(?:\b|$)/,
 ];
 
 function toBigIntOrNull(value) {
@@ -111,6 +120,158 @@ function isPltOrObjcTailStubBranch(insn, blockInsns = null, idx = -1) {
   if (sawAdr || sawLiteralLdr) return true;
   if (idx <= 3 && sawGotLdr) return true;
   return false;
+}
+
+const EPILOGUE_STACK_MN_RE = /^(?:ldp|ldr)$/;
+const EPILOGUE_SP_OR_LR_RE = /\b(?:x29|x30|fp|lr|sp)\b/i;
+const SP_OPERAND_RE = /\[\s*sp\b/i;
+const ADD_SP_IMM_RE = /^\s*sp\s*,\s*sp\s*,\s*#/i;
+const MOV_SP_X29_RE = /^\s*sp\s*,\s*x29\b/i;
+const REG_ADD_ANY_RE = /^\s*x\d+\s*,\s*x\d+\s*,\s*x\d+/i;
+const SWIFT_ASYNC_CONT_LOAD_RE = /\[\s*x22\b/i;
+
+function getIndirectBranchTargetRegName(insn) {
+  const op0 = Array.isArray(insn?.ops) ? insn.ops[0] : null;
+  if (op0 && op0.k === 'reg' && op0.cls === 'gp' && Number.isInteger(op0.num)) {
+    return `x${op0.num}`;
+  }
+  const ops = typeof insn?.operands === 'string' ? insn.operands.trim() : '';
+  const m = ops.match(/^(x\d+)\b/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function isSwiftAsyncContinuationBranch(insn, blockInsns = null, idx = -1) {
+  if (!Array.isArray(blockInsns) || idx <= 0) return false;
+  const targetReg = getIndirectBranchTargetRegName(insn);
+  if (!targetReg) return false;
+  const minIdx = Math.max(0, idx - 4);
+  for (let i = idx - 1; i >= minIdx; i--) {
+    const prev = blockInsns[i];
+    if (!prev) break;
+    const prevBase = typeof prev.mnemonic === 'string' ? prev.mnemonic.trim().toLowerCase() : '';
+    if (!prevBase || CONTROL_FLOW_STOP_MN_RE.test(prevBase)) break;
+    const prevOps = typeof prev.operands === 'string' ? prev.operands.trim() : '';
+    if ((prevBase === 'ldp' || prevBase === 'ldr') && SWIFT_ASYNC_CONT_LOAD_RE.test(prevOps)) {
+      if (new RegExp(`\\b${targetReg}\\b`, 'i').test(prevOps)) return true;
+    }
+  }
+  return false;
+}
+
+function isEpilogueIndirectTailCall(insn, blockInsns = null, idx = -1) {
+  if (!Array.isArray(blockInsns) || idx <= 0) return false;
+  let sawEpilogue = false;
+  const minIdx = Math.max(0, idx - 8);
+  for (let i = idx - 1; i >= minIdx; i--) {
+    const prev = blockInsns[i];
+    if (!prev) break;
+    const prevBase = typeof prev.mnemonic === 'string' ? prev.mnemonic.trim().toLowerCase() : '';
+    if (!prevBase || CONTROL_FLOW_STOP_MN_RE.test(prevBase)) break;
+    const prevOps = typeof prev.operands === 'string' ? prev.operands.trim() : '';
+
+    // Disqualify jump-table index/offset arithmetic
+    if (prevBase === 'add' && REG_ADD_ANY_RE.test(prevOps)) return false;
+    if (DISQUALIFYING_COMPUTE_MN_RE.test(prevBase) && !/^\s*sp\b/i.test(prevOps)) return false;
+    if (COMPUTED_LOAD_MN_RE.test(prevBase) && REG_INDEXED_MEM_RE.test(prevOps)) return false;
+
+    if (EPILOGUE_STACK_MN_RE.test(prevBase) && SP_OPERAND_RE.test(prevOps) && EPILOGUE_SP_OR_LR_RE.test(prevOps)) {
+      sawEpilogue = true;
+    } else if (prevBase === 'add' && ADD_SP_IMM_RE.test(prevOps)) {
+      sawEpilogue = true;
+    } else if (prevBase === 'mov' && MOV_SP_X29_RE.test(prevOps)) {
+      sawEpilogue = true;
+    } else if (prevBase === 'autiasp' || prevBase === 'autibsp') {
+      sawEpilogue = true;
+    }
+  }
+  return sawEpilogue;
+}
+
+const strippedNoreturnCache = new WeakMap();
+
+function readRegionU32(region, addr) {
+  const bytes = region?.bytes;
+  if (!(bytes instanceof Uint8Array) || region?.vmAddr == null) return null;
+  let vmAddr;
+  try { vmAddr = BigInt(region.vmAddr); } catch { return null; }
+  if (addr < vmAddr || (addr & 3n) !== 0n) return null;
+  const off = Number(addr - vmAddr);
+  if (!Number.isSafeInteger(off) || off < 0 || off + 4 > bytes.length) return null;
+  return (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+}
+
+function signExtend26(v) {
+  const x = v & 0x03ffffff;
+  return (x & 0x02000000) !== 0 ? (x - 0x04000000) : x;
+}
+
+function isStrippedNoreturnTarget(targetAddr, range, symbols, depth = 0, visiting = null) {
+  if (targetAddr == null || depth >= 2) return false;
+  if (symbols) {
+    try {
+      const symName = symbols.nameAt?.(targetAddr) ?? symbols.label?.(targetAddr) ?? null;
+      if (isKnownNoreturnName(symName)) return true;
+    } catch {}
+  }
+  const region = range?.region;
+  if (!(region?.bytes instanceof Uint8Array)) return false;
+
+  let cache = strippedNoreturnCache.get(region.bytes);
+  if (!cache) {
+    cache = new Map();
+    strippedNoreturnCache.set(region.bytes, cache);
+  }
+  const key = `${targetAddr}:${depth}`;
+  const activeKey = targetAddr.toString();
+  if (cache.has(key)) return cache.get(key);
+
+  const active = visiting || new Set();
+  if (active.has(activeKey)) return false;
+  active.add(activeKey);
+
+  let result = false;
+  let cur = targetAddr;
+  for (let step = 0; step < 24; step++) {
+    const w = readRegionU32(region, cur);
+    if (w == null) break;
+    // RET / RETAA / RETAB
+    if (w === 0xd65f03c0 || (w & 0xfffffbff) === 0xd65f0bff) {
+      result = false;
+      break;
+    }
+    // BRK #imm16 or UDF #imm16
+    if ((w & 0xffe0001f) === 0xd4200000 || (w & 0xffff0000) === 0x00000000) {
+      result = true;
+      break;
+    }
+    // B #imm26
+    if ((w & 0xfc000000) === 0x14000000) {
+      const bTarget = cur + BigInt(signExtend26(w)) * 4n;
+      result = isStrippedNoreturnTarget(bTarget, range, symbols, depth + 1, active);
+      break;
+    }
+    // BL #imm26
+    if ((w & 0xfc000000) === 0x94000000) {
+      const blTarget = cur + BigInt(signExtend26(w)) * 4n;
+      if (isStrippedNoreturnTarget(blTarget, range, symbols, depth + 1, active)) {
+        result = true;
+        break;
+      }
+      cur += 4n;
+      continue;
+    }
+    // Conditional branches or indirect branches: fail-closed in 1-hop probe
+    if ((w & 0xff000010) === 0x54000000 || (w & 0x7e000000) === 0x34000000 ||
+        (w & 0x7e000000) === 0x36000000 || (w & 0xfe1ffc1f) === 0xd61f0000) {
+      result = false;
+      break;
+    }
+    cur += 4n;
+  }
+
+  active.delete(activeKey);
+  cache.set(key, result);
+  return result;
 }
 
 function provenEndProvenance(range) {
@@ -260,8 +421,10 @@ export function proveFunctionEnd(model, range, symbols = null) {
         }
         continue;
       }
-      if (isPltOrObjcTailStubBranch(insn, insns, idx)) {
-        // PLT/GOT/ObjC tail-call stub via x16/x17
+      if (isPltOrObjcTailStubBranch(insn, insns, idx) ||
+          isSwiftAsyncContinuationBranch(insn, insns, idx) ||
+          isEpilogueIndirectTailCall(insn, insns, idx)) {
+        // PLT/GOT/ObjC tail-call stub, Swift async continuation, or epilogue indirect tail call
         continue;
       }
       return unproven;
@@ -292,6 +455,11 @@ export function proveFunctionEnd(model, range, symbols = null) {
         const calleeName = resolveCallName(insn, callNameByRow, symbols);
         if (isKnownNoreturnName(calleeName)) {
           // Known noreturn call closes this path
+          continue;
+        }
+        const blTarget = toBigIntOrNull(insn.callTarget);
+        if (blTarget != null && isStrippedNoreturnTarget(blTarget, range, symbols, 0)) {
+          // 1-hop stripped noreturn callee closes this path
           continue;
         }
       }

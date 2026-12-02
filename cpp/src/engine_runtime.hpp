@@ -27,6 +27,25 @@ static const uint32_t HEX_ENGINE_CFG_ARENA_BYTES = 512u * 1024u;
 static const uint32_t HEX_ENGINE_LOOP_ARENA_BYTES = 512u * 1024u;
 static const uint32_t HEX_ENGINE_MAX_DECOMP_WORDS = 8192u;
 
+typedef enum HexDecompTier {
+  HEX_DECOMP_TIER_NONE = -1,
+  HEX_DECOMP_TIER_T0_RESIDENT_IR = 0,
+  HEX_DECOMP_TIER_PASS_SIMPLE = 1,
+  HEX_DECOMP_TIER_PASS_MEMORY = 2,
+  HEX_DECOMP_TIER_PASS_BRANCH_LOOP = 3,
+  HEX_DECOMP_TIER_PASS_FP_ATOMIC = 4,
+  HEX_DECOMP_TIER_PASS_CALLS = 5,
+  HEX_DECOMP_TIER_PASS_FRAME_BL = 6,
+  HEX_DECOMP_TIER_PASS_FRAME_VCALL = 7,
+  HEX_DECOMP_TIER_PASS_FRAME_BRANCH_BL = 8,
+  HEX_DECOMP_TIER_PASS_FRAME_MULTICALL = 9,
+  HEX_DECOMP_TIER_PASS_OBJC = 10,
+  HEX_DECOMP_TIER_PASS_UDF_TAIL = 11,
+  HEX_DECOMP_TIER_PASS_GLOBAL_THUNK = 12,
+  HEX_DECOMP_TIER_PASS_IR_PIPELINE = 13,
+  HEX_DECOMP_TIER_PASS_GENERAL = 14,
+} HexDecompTier;
+
 typedef struct HexEngineArenaStats {
   uint32_t image_used;
   uint32_t image_cap;
@@ -71,6 +90,18 @@ uint32_t hex_engine_decompile_get_linemap_count(void);
 
 HEX_WASM_EXPORT("hex_engine_decompile_was_user_ctx_applied")
 uint32_t hex_engine_decompile_was_user_ctx_applied(void);
+
+HEX_WASM_EXPORT("hex_engine_decompile_last_tier")
+int32_t hex_engine_decompile_last_tier(void);
+
+HEX_WASM_EXPORT("hex_engine_rewrite_typed_pointers_c")
+HexStatus hex_engine_rewrite_typed_pointers_c(
+    const char* src,
+    uint32_t src_len,
+    char* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len,
+    uint32_t readable_mode);
 
 #ifdef __cplusplus
 }  // extern "C"

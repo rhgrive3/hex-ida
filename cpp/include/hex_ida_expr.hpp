@@ -123,13 +123,18 @@ static const uint8_t HEX_EXPR_EF_CODE     = 1u << 0;
 static const uint8_t HEX_EXPR_EF_REMOVED  = 1u << 1;
 static const uint8_t HEX_EXPR_EF_CMT_X2W  = 1u << 2;
 
+static const uint32_t HEX_EXPR_OPT_REEXECUTABLE = 1u << 0; // C99 types (int/uint32_t/long long/uint64) + compilability guards
+
 struct alignas(4) HexExprTidyRec {
-  uint32_t code_off;  // +0x00 offset into text_buf
-  uint32_t code_len;  // +0x04 byte length
-  uint32_t cmt_off;   // +0x08 offset into text_buf (0 if none)
-  uint16_t cmt_len;   // +0x0C byte length (0 if none)
-  uint8_t  indent;    // +0x0E record indent level (0..255)
-  uint8_t  flags;     // +0x0F HEX_EXPR_REC_*
+  uint32_t code_off;     // +0x00 offset into text_buf
+  uint32_t code_len;     // +0x04 byte length
+  uint32_t cmt_off;      // +0x08 offset into text_buf (0 if none)
+  uint16_t cmt_len;      // +0x0C byte length (0 if none)
+  uint8_t  indent;       // +0x0E record indent level (0..255)
+  uint8_t  flags;        // +0x0F HEX_EXPR_REC_*
+  uint32_t lit_start;    // +0x10 start index in args->lits[] (0 when no literals)
+  uint16_t lit_count;    // +0x14 number of __hexlitN__ entries on this record
+  uint16_t lit_reserved; // +0x16 0
 };
 
 struct alignas(4) HexExprTidyKv {
@@ -166,6 +171,11 @@ struct alignas(4) HexExprTidyArgs {
   struct HexExprTidyEdit*      out_edits;      // +0x38
   uint32_t                     out_edits_cap;  // +0x3C
   uint32_t*                    out_edit_count; // +0x40
+  uint32_t                     opt_flags;      // +0x44 HEX_EXPR_OPT_*
+  const char*                  lit_text_buf;   // +0x48 optional masked literal text pool
+  uint32_t                     lit_text_len;   // +0x4C
+  const struct HexExprSpan*    lits;           // +0x50 optional array of HexExprSpan indexed by rec.lit_start + N
+  uint32_t                     lit_count;      // +0x54 total spans in lits[]
 };
 
 HEX_WASM_EXPORT("hex_expr_tidy_function")
@@ -180,15 +190,15 @@ static_assert(sizeof(HexExprSpan) == 8 && alignof(HexExprSpan) == 4,
               "HexExprSpan must be 8B POD");
 static_assert(sizeof(HexExprBatchResult) == 12 && alignof(HexExprBatchResult) == 4,
               "HexExprBatchResult must be 12B POD");
-static_assert(sizeof(HexExprTidyRec) == 16 && alignof(HexExprTidyRec) == 4,
-              "HexExprTidyRec must be 16B POD");
+static_assert(sizeof(HexExprTidyRec) == 24 && alignof(HexExprTidyRec) == 4,
+              "HexExprTidyRec must be 24B POD");
 static_assert(sizeof(HexExprTidyKv) == 16 && alignof(HexExprTidyKv) == 4,
               "HexExprTidyKv must be 16B POD");
 static_assert(sizeof(HexExprTidyEdit) == 16 && alignof(HexExprTidyEdit) == 4,
               "HexExprTidyEdit must be 16B POD");
 #if defined(__wasm32__)
-static_assert(sizeof(HexExprTidyArgs) == 68 && alignof(HexExprTidyArgs) == 4,
-              "HexExprTidyArgs must be 68B POD on wasm32");
+static_assert(sizeof(HexExprTidyArgs) == 88 && alignof(HexExprTidyArgs) == 4,
+              "HexExprTidyArgs must be 88B POD on wasm32");
 #endif
 #endif
 

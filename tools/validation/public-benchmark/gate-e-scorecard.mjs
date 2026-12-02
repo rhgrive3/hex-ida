@@ -91,6 +91,50 @@ function numChk(name, actual, thresholdDesc, predicate, disqualifierOnFail = fal
   });
 }
 
+/**
+ * Evaluates a check relative to a required IDA baseline metric (Fail-Closed):
+ * - NEVER substitutes hardcoded fallback baselines when the IDA baseline is null/undefined.
+ * - Non-finite / non-numeric actual or baseline -> immediate disqualifier FAIL.
+ * - Missing (null/undefined) actual or baseline -> `unmeasured: true, passed: false`.
+ */
+function relativeNumChk(name, actual, baselineName, baselineVal, thresholdDescFn, predicate, disqualifierOnFail = false) {
+  if (actual !== undefined && actual !== null && !isFiniteNumber(actual)) {
+    return Object.freeze({
+      name,
+      actual: Number.isNaN(actual) ? 'NaN' : actual,
+      threshold: `requires measured ${baselineName}`,
+      passed: false,
+      unmeasured: false,
+      disqualifier: true,
+      reason: 'non-finite-or-non-numeric',
+    });
+  }
+  if (baselineVal !== undefined && baselineVal !== null && !isFiniteNumber(baselineVal)) {
+    return Object.freeze({
+      name,
+      actual: actual ?? null,
+      threshold: `requires finite ${baselineName}`,
+      passed: false,
+      unmeasured: false,
+      disqualifier: true,
+      reason: 'non-finite-or-non-numeric-baseline',
+      missingBaseline: baselineName,
+    });
+  }
+  if (actual === undefined || actual === null || baselineVal === undefined || baselineVal === null) {
+    return Object.freeze({
+      name,
+      actual: actual ?? null,
+      threshold: `requires measured ${baselineName}`,
+      passed: false,
+      unmeasured: true,
+      disqualifier: false,
+      missingBaseline: baselineVal === undefined || baselineVal === null ? baselineName : null,
+    });
+  }
+  return numChk(name, actual, thresholdDescFn(baselineVal), (v) => predicate(v, baselineVal), disqualifierOnFail);
+}
+
 export const GATE_E_AXES = Object.freeze([
   Object.freeze({
     number: 1,
@@ -132,13 +176,10 @@ export const GATE_E_AXES = Object.freeze([
     specRef: '§4 / §14.1 (Axis 3)',
     targetCategory: 'PARITY_OR_BETTER',
     evaluate(m = {}) {
-      const idaF1 = isFiniteNumber(m.idaMacroF1) ? m.idaMacroF1 : 0.85;
-      const idaBfF1 = isFiniteNumber(m.idaBitfieldF1) ? m.idaBitfieldF1 : 0.75;
-      const idaStructF1 = isFiniteNumber(m.idaStructF1) ? m.idaStructF1 : 0.85;
       return [
-        numChk('macroF1', m.macroF1, `>= max(0.85, ${idaF1} - 0.01)`, (v) => v >= 0.85 && v >= idaF1 - 0.01),
-        numChk('bitfieldF1', m.bitfieldF1, `>= ${idaBfF1} + 0.05`, (v) => v >= idaBfF1 + 0.05),
-        numChk('structF1', m.structF1, `>= ${idaStructF1}`, (v) => v >= idaStructF1),
+        relativeNumChk('macroF1', m.macroF1, 'idaMacroF1', m.idaMacroF1, (b) => `>= max(0.85, ${b} - 0.01)`, (v, b) => v >= 0.85 && v >= b - 0.01),
+        relativeNumChk('bitfieldF1', m.bitfieldF1, 'idaBitfieldF1', m.idaBitfieldF1, (b) => `>= ${b} + 0.05`, (v, b) => v >= b + 0.05),
+        relativeNumChk('structF1', m.structF1, 'idaStructF1', m.idaStructF1, (b) => `>= ${b}`, (v, b) => v >= b),
         numChk('falseCertaintyRate', m.falseCertaintyRate, '<= 0.015 (disq > 0.02)', (v) => v >= 0 && v <= 0.015, (v) => v > 0.02 || v < 0),
       ];
     },
@@ -179,11 +220,11 @@ export const GATE_E_AXES = Object.freeze([
     specRef: '§11 / §14.1 (Axis 4)',
     targetCategory: 'CLEAR_WIN',
     evaluate(m = {}) {
-      const idaSame = isFiniteNumber(m.idaFlirtSameOptF1) ? m.idaFlirtSameOptF1 : 0.90;
-      const idaCross = isFiniteNumber(m.idaFlirtCrossOptF1) ? m.idaFlirtCrossOptF1 : 0.55;
+      const idaSameVal = Object.prototype.hasOwnProperty.call(m, 'idaSameOptF1') ? m.idaSameOptF1 : m.idaFlirtSameOptF1;
+      const idaCrossVal = Object.prototype.hasOwnProperty.call(m, 'idaCrossOptF1') ? m.idaCrossOptF1 : m.idaFlirtCrossOptF1;
       return [
-        numChk('sameOptF1', m.sameOptF1, `>= max(0.90, ${idaSame} - 0.02)`, (v) => v >= 0.90 && v >= idaSame - 0.02),
-        numChk('crossOptF1', m.crossOptF1, `>= ${idaCross} + 0.15`, (v) => v >= idaCross + 0.15),
+        relativeNumChk('sameOptF1', m.sameOptF1, 'idaSameOptF1', idaSameVal, (b) => `>= max(0.90, ${b} - 0.02)`, (v, b) => v >= 0.90 && v >= b - 0.02),
+        relativeNumChk('crossOptF1', m.crossOptF1, 'idaCrossOptF1', idaCrossVal, (b) => `>= ${b} + 0.15`, (v, b) => v >= b + 0.15),
         numChk('crossOptFpr', m.crossOptFpr, '<= 0.005', (v) => v >= 0 && v <= 0.005, true),
         numChk('deltaPortAccuracy', m.deltaPortAccuracy, '>= 0.95', (v) => v >= 0.95),
       ];

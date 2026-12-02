@@ -156,16 +156,38 @@ struct SlotInfo {
   AVec<uint32_t> acc_idxs;   // indices into accesses[]
   Str            chosen_name;
   Str            chosen_type;
+  Str            dwarf_name; // optional DWARF variable name
+  Str            dwarf_type; // optional DWARF C type string
+  bool           dwarf_is_signed = false;
+};
+
+enum class SubRegionKind : uint8_t {
+  ARRAY  = 0u,  // T name[count] = {0};
+  SCALAR = 1u,  // T name = 0;
+  STRUCT = 2u,  // struct { ... } name = {0};
+  RAW    = 3u,  // uint8_t name[size] = {0};
+};
+
+struct StructField {
+  int64_t  rel_off;   // offset relative to SubRegion::lo
+  uint32_t w;         // byte width
+  Str      type;      // C field type
+  Str      name;      // C field name (e.g. "f0", "f8")
 };
 
 struct SubRegion {
-  int64_t  lo;
-  int64_t  hi;
-  int64_t  size;
-  uint32_t w;
-  int64_t  count;
-  Str      elem_type;
-  Str      name;
+  int64_t           lo = 0;
+  int64_t           hi = 0;
+  int64_t           size = 0;
+  uint32_t          w = 0u;
+  int64_t           count = 0;
+  Str               elem_type{};
+  Str               name{};
+  SubRegionKind     kind = SubRegionKind::ARRAY;
+  bool              is_byref = true;
+  bool              from_dwarf = false;
+  Str               dwarf_name{};
+  AVec<StructField> fields{};
 };
 
 struct TypedInfo {
@@ -244,6 +266,7 @@ bool     match_deref_cast_global_at(Str code, uint32_t pos, Str* out_type, Str* 
 bool     match_neg_const_deref_at(Str code, uint32_t pos, Str* out_var, int64_t* out_neg_off, uint32_t* out_end);
 bool     is_void_mem_fn(Str fn);
 bool     is_byte_oriented_fn(Str fn);
+uint32_t parse_scanf_arg_size(Str fmt_expr, uint32_t out_arg_offset);
 uint32_t get_bounded_call_arg_size(VolatileArena& a, Str fn_name, const AVec<Str>& args, uint32_t arg_idx, bool ret_dead,
                                    const AVec<WorkRec>& recs, uint32_t call_idx, uint16_t stop_indent);
 

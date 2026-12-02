@@ -235,11 +235,50 @@ function lineTextOf(line) {
   return typeof line === 'string' ? line : String(line?.text ?? '');
 }
 
+function scanBracesOutsideStrings(line, inBlockComment) {
+  let delta = 0;
+  let inStr = null;
+  let blockComment = inBlockComment;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (blockComment) {
+      if (ch === '*' && next === '/') { blockComment = false; i++; }
+      continue;
+    }
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '/' && next === '*') { blockComment = true; i++; continue; }
+    if (ch === '/' && next === '/') break;
+    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '{') delta++;
+    else if (ch === '}') delta--;
+  }
+  return { delta, inBlockComment: blockComment };
+}
+
+function isStaticInlineHelperLine(trimmed) {
+  if (!/^static\s+(?:inline\b|__inline__\b|__HEX_UNUSED\b)/.test(trimmed)) return false;
+  if (!trimmed.includes('{')) return false;
+  const { delta } = scanBracesOutsideStrings(trimmed, false);
+  return delta === 0 && /\}\s*(?:\/\/.*|\/\*.*\*\/)?$/.test(trimmed);
+}
+
+function isTypeBlockStart(trimmed) {
+  return /^(?:typedef\s+(?:struct|union|enum)\b|(?:struct|union|enum)\b)/.test(trimmed)
+    && trimmed.includes('{')
+    && !/;\s*$/.test(trimmed);
+}
+
 function isPreludeLine(line, hasSigAhead) {
   if (typeof line === 'object' && line?.kind === 'sig') return false;
   const text = lineTextOf(line).trim();
   if (!text) return hasSigAhead;
   if (/^\/\/\s*helper functions\b/i.test(text)) return false;
+  if (isStaticInlineHelperLine(text)) return true;
   if (/^(\/\*.*\*\/|\/\/|#(?:if|ifdef|ifndef|elif|else|endif|pragma|include|define)\b)/.test(text)) return true;
   // A helper definition header (`static T sub_x(...)` without `;`) starts real
   // code; folding it would leave its body's `{` orphaned on screen.
@@ -252,18 +291,42 @@ function isPreludeLine(line, hasSigAhead) {
 export function findSignatureLineIndex(rawLines) {
   if (!Array.isArray(rawLines) || !rawLines.length) return -1;
   let inBlockComment = false;
+  let inDefineCont = false;
+  let braceDepth = 0;
   for (let i = 0; i < rawLines.length; i++) {
-    const trimmed = lineTextOf(rawLines[i]).trim();
+    const raw = lineTextOf(rawLines[i]);
+    const trimmed = raw.trim();
+    if (inDefineCont) {
+      inDefineCont = trimmed.endsWith('\\');
+      continue;
+    }
     if (inBlockComment) {
       if (trimmed.includes('*/')) inBlockComment = false;
       continue;
     }
     if (!trimmed) continue;
+    if (braceDepth > 0) {
+      const scanned = scanBracesOutsideStrings(raw, false);
+      braceDepth = Math.max(0, braceDepth + scanned.delta);
+      inBlockComment = scanned.inBlockComment;
+      continue;
+    }
     if (trimmed.startsWith('/*')) {
       if (!trimmed.includes('*/')) inBlockComment = true;
       continue;
     }
-    if (trimmed.startsWith('//') || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('//')) continue;
+    if (trimmed.startsWith('#')) {
+      if (/^#define\b/.test(trimmed) && trimmed.endsWith('\\')) inDefineCont = true;
+      continue;
+    }
+    if (isStaticInlineHelperLine(trimmed)) continue;
+    if (isTypeBlockStart(trimmed)) {
+      const scanned = scanBracesOutsideStrings(raw, false);
+      braceDepth = Math.max(0, scanned.delta);
+      inBlockComment = scanned.inBlockComment;
+      continue;
+    }
     if (/^(?:typedef|static|extern)\b/.test(trimmed) && /;\s*$/.test(trimmed)) continue;
     if (/;\s*$/.test(trimmed) && !trimmed.includes('{') && !trimmed.includes('}')) continue;
     return i;
@@ -278,9 +341,51 @@ export function preludeLength(lines) {
     firstSig = findSignatureLineIndex(lines);
   }
   const limit = firstSig >= 0 ? firstSig : lines.length;
+  const hasSigAhead = firstSig >= 0;
   let count = 0;
+  let inBlockComment = false;
+  let inDefineCont = false;
+  let braceDepth = 0;
   while (count < limit) {
-    if (!isPreludeLine(lines[count], firstSig >= 0)) break;
+    const line = lines[count];
+    if (typeof line === 'object' && line?.kind === 'sig') break;
+    const raw = lineTextOf(line);
+    const trimmed = raw.trim();
+    if (inDefineCont) {
+      inDefineCont = trimmed.endsWith('\\');
+      count++;
+      continue;
+    }
+    if (inBlockComment) {
+      if (trimmed.includes('*/')) inBlockComment = false;
+      count++;
+      continue;
+    }
+    if (braceDepth > 0) {
+      const scanned = scanBracesOutsideStrings(raw, false);
+      braceDepth = Math.max(0, braceDepth + scanned.delta);
+      inBlockComment = scanned.inBlockComment;
+      count++;
+      continue;
+    }
+    if (trimmed.startsWith('/*')) {
+      if (!trimmed.includes('*/')) inBlockComment = true;
+      count++;
+      continue;
+    }
+    if (trimmed.startsWith('#')) {
+      if (/^#define\b/.test(trimmed) && trimmed.endsWith('\\')) inDefineCont = true;
+      count++;
+      continue;
+    }
+    if (isTypeBlockStart(trimmed)) {
+      const scanned = scanBracesOutsideStrings(raw, false);
+      braceDepth = Math.max(0, scanned.delta);
+      inBlockComment = scanned.inBlockComment;
+      count++;
+      continue;
+    }
+    if (!isPreludeLine(line, hasSigAhead)) break;
     count++;
   }
   return count;
@@ -434,12 +539,23 @@ export function createDecompilerNavigation(query, { currentSnapshot, isCurrent =
 /** Product pseudocode consumer. Text and navigation share the same logical
  * lines; a wrapped display never changes the canonical line/entity mapping.
  */
+let provenanceViewSeq = 0;
+
 export function createDecompilerProvenanceView(query, options = {}) {
   const text = options.text ?? ((_ja, en) => en);
   const navigation = createDecompilerNavigation(query, options);
   const root = h('div', 'ui-decompiler-provenance');
+  const codeId = `ui-pseudocode-${++provenanceViewSeq}`;
   const code = h('pre', 'ui-pseudocode mono');
+  code.id = codeId;
   code.tabIndex = 0;
+  const foldBar = h('button', 'ui-prelude-fold-bar');
+  foldBar.type = 'button';
+  foldBar.hidden = true;
+  foldBar.setAttribute('role', 'button');
+  foldBar.tabIndex = 0;
+  foldBar.setAttribute('aria-expanded', 'false');
+  foldBar.setAttribute('aria-controls', codeId);
   const status = h('p', 'ui-hint');
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
@@ -841,6 +957,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let setStringAtImpl = null;
   let destroyed = false;
   const rawLines = query?.value?.lines;
+  const compilableText = (typeof query?.value?.pseudocode === 'string' && query.value.pseudocode)
+    || (typeof query?.value?.text === 'string' && query.value.text)
+    || (Array.isArray(rawLines)
+      ? decompiledText(query.value)
+      : (() => {
+        const val = query?.value;
+        const c = typeof val === 'string' ? val : val?.code;
+        return typeof c === 'string' ? c : decompiledText(c);
+      })());
+
   if (Array.isArray(rawLines)) {
     const indexedRaw = rawLines.map((line, origIdx) => ({ ...line, _origIdx: origIdx }));
     const cleanedResult = formatCleanViewLines(indexedRaw, {
@@ -858,17 +984,48 @@ export function createDecompilerProvenanceView(query, options = {}) {
     let notesOn = options.lineNotes ?? !cleanViewOn;
     let notesTouched = options.lineNotes != null;
 
-    const prelude = preludeLength(rawLines);
-    if (prelude > 0) {
-      code.classList.add('fold-prelude');
-      const toggle = uiButton(text(`型の定義を表示（${prelude} 行）`, `Show type definitions (${prelude} lines)`), { cls:'ui-secondary-action', pressed:false, onClick:() => {
-        const shown = !code.classList.contains('show-prelude');
-        code.classList.toggle('show-prelude', shown);
-        toggle.setAttribute('aria-pressed', String(shown));
-        toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${prelude} 行）`, `Show type definitions (${prelude} lines)`);
-      } });
-      addViewToggle(toggle);
-    }
+    let preludeShown = false;
+    let activePreludeCount = 0;
+    const menuPreludeToggle = uiButton('', {
+      cls: 'ui-secondary-action',
+      pressed: false,
+      onClick: () => togglePrelude(),
+    });
+    const syncPreludeUi = (count = activePreludeCount) => {
+      activePreludeCount = count;
+      const hasPrelude = count > 0;
+      const showLabel = text(`▸ 関数前の定義（${count} 行）を表示`, `▸ Show preamble definitions (${count} lines)`);
+      const hideLabel = text(`▾ 関数前の定義（${count} 行）をたたむ`, `▾ Hide preamble definitions (${count} lines)`);
+      const hint = text(
+        'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
+        'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
+      );
+      code.classList.toggle('fold-prelude', hasPrelude);
+      code.classList.toggle('show-prelude', hasPrelude && preludeShown);
+      foldBar.hidden = !hasPrelude;
+      foldBar.setAttribute('aria-expanded', String(hasPrelude && preludeShown));
+      foldBar.textContent = preludeShown ? hideLabel : showLabel;
+      foldBar.title = hint;
+      menuPreludeToggle.hidden = !hasPrelude;
+      menuPreludeToggle.setAttribute('aria-pressed', String(hasPrelude && preludeShown));
+      menuPreludeToggle.setAttribute('aria-expanded', String(hasPrelude && preludeShown));
+      menuPreludeToggle.textContent = preludeShown ? hideLabel : showLabel;
+      menuPreludeToggle.title = hint;
+    };
+    const togglePrelude = () => {
+      if (activePreludeCount <= 0) return;
+      preludeShown = !preludeShown;
+      syncPreludeUi(activePreludeCount);
+    };
+    foldBar.addEventListener('click', togglePrelude);
+    foldBar.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault?.();
+        togglePrelude();
+      }
+    });
+    addViewToggle(menuPreludeToggle);
+    syncPreludeUi(preludeLength(cleanViewOn ? cleanLines : indexedRaw));
     const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
       cls: 'ui-secondary-action',
       pressed: cleanViewOn,
@@ -946,6 +1103,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rows.length = 0;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       const activePrelude = preludeLength(activeLines);
+      syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
       activeOrigIndices = new Set();
       const origToActivePos = new Map();
@@ -1100,7 +1258,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.title = navigation.reason;
   }
   controls.append(toolbarAddr, viewMenu);
-  root.append(controls, code, status, details, history);
+  root.append(controls, foldBar, code, status, details, history);
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     let initAddr = null;
     try { initAddr = typeof options.initialAddr === 'bigint' ? options.initialAddr : BigInt(options.initialAddr); } catch { initAddr = null; }
@@ -1116,7 +1274,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   return Object.freeze({
     root,
     code,
+    foldBar,
     navigation,
+    getCompilableText: () => compilableText,
     setStringAt: (fn) => { if (setStringAtImpl) setStringAtImpl(fn); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,

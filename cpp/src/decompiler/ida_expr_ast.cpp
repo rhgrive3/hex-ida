@@ -625,6 +625,15 @@ bool is_neon_vec_call(Str s) {
   return false;
 }
 
+bool is_atomic_builtin(Str s) {
+  return s.eq_c("__atomic_fetch_add") || s.eq_c("__atomic_fetch_sub") ||
+         s.eq_c("__atomic_fetch_and") || s.eq_c("__atomic_fetch_or") ||
+         s.eq_c("__atomic_fetch_xor") || s.eq_c("__atomic_exchange_n") ||
+         s.eq_c("__atomic_compare_exchange_n") || s.eq_c("__atomic_load_n") ||
+         s.eq_c("__atomic_store_n") || s.eq_c("__atomic_load") ||
+         s.eq_c("__atomic_store") || s.starts_with_c("__atomic_");
+}
+
 bool is_sub_call_name(Str s) {
   if (s.n <= 4u || !bytes_eq(s.p, "sub_", 4u)) return false;
   for (uint32_t i = 4u; i < s.n; ++i) if (!is_hex(s.p[i])) return false;
@@ -984,10 +993,63 @@ uint32_t parse_expr(AstPool& pool, Str text, IsVarFn is_var, void* ctx) {
   return root;
 }
 
-static bool bin_child_needs_paren(const ExprNode& parent, const ExprNode& child, bool right) {
+static bool is_unsigned_lit_str(Str s) {
+  if (s.empty() || (!is_digit(s.p[0]) && s.p[0] != '\'')) return false;
+  for (uint32_t i = s.n; i > 0u; --i) {
+    char c = s.p[i - 1u];
+    if (c == 'u' || c == 'U') return true;
+    if (c != 'l' && c != 'L') break;
+  }
+  return false;
+}
+
+static bool is_unsigned_cast_type_str(Str t) {
+  Str s = t.trim();
+  return s.eq_c("unsigned") || s.eq_c("unsigned int") || s.eq_c("unsigned long") ||
+         s.eq_c("unsigned long long") || s.eq_c("unsigned __int64") ||
+         s.eq_c("unsigned __int32") || s.eq_c("unsigned __int16") ||
+         s.eq_c("unsigned __int8") || s.eq_c("unsigned __int128") ||
+         s.eq_c("uint8_t") || s.eq_c("uint16_t") || s.eq_c("uint32_t") ||
+         s.eq_c("uint64_t") || s.eq_c("uint128") || s.eq_c("uint64") ||
+         s.eq_c("uint32") || s.eq_c("size_t") || s.eq_c("uintptr_t") ||
+         s.eq_c("_DWORD") || s.eq_c("_QWORD") || s.eq_c("_WORD") || s.eq_c("_BYTE");
+}
+
+static bool expr_is_explicit_unsigned_int(const AstPool& pool, uint32_t id, uint32_t depth = 0u) {
+  if (id == kNoNode || id >= pool.nodes.len || depth > 16u) return false;
+  const ExprNode& n = pool.nodes[id];
+  if (n.kind == NK_NUM) return is_unsigned_lit_str(n.text);
+  if (n.kind == NK_CAST) return is_unsigned_cast_type_str(n.text);
+  if (n.kind == NK_BIN) {
+    if (n.text.eq_c("+") || n.text.eq_c("*") || n.text.eq_c("-") ||
+        n.text.eq_c("&") || n.text.eq_c("|") || n.text.eq_c("^") ||
+        n.text.eq_c("<<") || n.text.eq_c(">>")) {
+      return expr_is_explicit_unsigned_int(pool, n.a, depth + 1u) &&
+             expr_is_explicit_unsigned_int(pool, n.b, depth + 1u);
+    }
+  }
+  return false;
+}
+
+static bool is_bit_or_logic_assoc_op(Str op) {
+  return op.eq_c("&") || op.eq_c("|") || op.eq_c("^") || op.eq_c("&&") || op.eq_c("||");
+}
+
+static bool bin_child_needs_paren(const AstPool& pool, const ExprNode& parent, const ExprNode& child, bool right) {
   int p = node_prec(parent);
   int cp = node_prec(child);
-  if (cp < p || (right && cp == p)) return true;
+  if (cp < p) return true;
+  if (right && cp == p) {
+    if (child.kind == NK_BIN && child.text.eq(parent.text)) {
+      if (is_bit_or_logic_assoc_op(parent.text)) return false;
+      if ((parent.text.eq_c("+") || parent.text.eq_c("*")) &&
+          expr_is_explicit_unsigned_int(pool, parent.a) &&
+          expr_is_explicit_unsigned_int(pool, parent.b)) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (child.kind != NK_BIN) return false;
   OpFamily fam = op_family(parent.text);
   OpFamily cf = op_family(child.text);
@@ -995,6 +1057,9 @@ static bool bin_child_needs_paren(const ExprNode& parent, const ExprNode& child,
     return fam == FAM_LOGIC && cf == FAM_LOGIC && !child.text.eq(parent.text);
   }
   if (cf != fam && (fam == FAM_SHIFT || fam == FAM_BIT || cf == FAM_SHIFT || cf == FAM_BIT)) {
+    if (fam == FAM_SHIFT && (child.text.eq_c("*") || child.text.eq_c("/") || child.text.eq_c("%"))) {
+      return false;
+    }
     return true;
   }
   if (fam == FAM_BIT && cf == FAM_BIT && !child.text.eq(parent.text)) return true;
@@ -1056,9 +1121,9 @@ bool print_expr(const AstPool& pool, uint32_t id, StrBuf& out, uint32_t depth) {
       return wrap(n.a, node_prec(pool.nodes[n.a]) < 16) &&
              out.push_c(a, n.flags ? "->" : ".") && out.push_str(a, n.text);
     case NK_BIN:
-      return wrap(n.a, bin_child_needs_paren(n, pool.nodes[n.a], false)) &&
+      return wrap(n.a, bin_child_needs_paren(pool, n, pool.nodes[n.a], false)) &&
              out.push_ch(a, ' ') && out.push_str(a, n.text) && out.push_ch(a, ' ') &&
-             wrap(n.b, bin_child_needs_paren(n, pool.nodes[n.b], true));
+             wrap(n.b, bin_child_needs_paren(pool, n, pool.nodes[n.b], true));
     case NK_TERN:
       return wrap(n.a, node_prec(pool.nodes[n.a]) <= 3) && out.push_c(a, " ? ") &&
              wrap(n.b, node_prec(pool.nodes[n.b]) <= 2) && out.push_c(a, " : ") &&

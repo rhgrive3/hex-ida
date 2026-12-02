@@ -14,10 +14,57 @@ import {
 } from './core/hex-engine-bridge.js';
 import { recordWasmCall } from './core/wasm-telemetry.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
+import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
+
+// Per-binary WeakMap-isolated registry for cross-function inferred struct sharing (Section 2F #3).
+// Keyed by `opts.fileBytes` (Uint8Array) so separate binaries never pollute each other and GC cleanly.
+const INFERRED_STRUCT_REGISTRIES = new WeakMap();
+
+function getBinaryInferredStructRegistry(fileBytes) {
+  if (fileBytes && (fileBytes instanceof Uint8Array || ArrayBuffer.isView(fileBytes))) {
+    let reg = INFERRED_STRUCT_REGISTRIES.get(fileBytes);
+    if (!reg) {
+      reg = new Map();
+      INFERRED_STRUCT_REGISTRIES.set(fileBytes, reg);
+    }
+    return reg;
+  }
+  return new Map();
+}
+
+function mergeIntoStructRegistry(registry, fnKey, paramIdx, layout) {
+  if (!registry || !fnKey || !Number.isInteger(paramIdx) || paramIdx < 0 || !layout) return;
+  let paramMap = registry.get(fnKey);
+  if (!paramMap) {
+    paramMap = new Map();
+    registry.set(fnKey, paramMap);
+  }
+  const prev = paramMap.get(paramIdx);
+  const merged = prev ? mergeInferredStructLayouts(prev, layout) : layout;
+  if (merged) paramMap.set(paramIdx, merged);
+}
+
+function lookupInferredParamStructs(registry, addrHex, fnName) {
+  if (!registry || registry.size === 0) return null;
+  const byAddr = addrHex ? registry.get(`addr:${addrHex}`) : null;
+  const byName = fnName ? registry.get(`name:${fnName}`) : null;
+  if (!byAddr && !byName) return null;
+  const out = new Map();
+  if (byAddr) {
+    for (const [idx, lay] of byAddr) out.set(idx, lay);
+  }
+  if (byName) {
+    for (const [idx, lay] of byName) {
+      out.set(idx, out.has(idx) ? (mergeInferredStructLayouts(out.get(idx), lay) || lay) : lay);
+    }
+  }
+  return out.size > 0 ? out : null;
+}
+
 
 function canonicalSnapshot(model) {
   const snapshot = model?.__canonicalDecompiler ?? null;
@@ -85,7 +132,7 @@ function toBigIntSafe(value) {
   return null;
 }
 
-function extractArm64Words(insns) {
+export function extractArm64Words(insns) {
   if (!Array.isArray(insns) || insns.length === 0) return null;
   const words = new Uint32Array(insns.length);
   const hasFirstAddr = insns[0]?.address != null;
@@ -104,9 +151,20 @@ function extractArm64Words(insns) {
     } else if (ins?.address != null) {
       return null;
     }
-    if (typeof ins?.word === 'number' && Number.isFinite(ins.word)) {
-      words[i] = ins.word >>> 0;
-    } else if (ins?.rawBytes instanceof Uint8Array && ins.rawBytes.length === 4) {
+    const hasWord = ins?.word !== undefined && ins?.word !== null;
+    const hasRawBytes = ins?.rawBytes instanceof Uint8Array && ins.rawBytes.length === 4;
+    if (hasWord) {
+      if (typeof ins.word !== 'number' || !Number.isInteger(ins.word) || ins.word < 0 || ins.word > 0xFFFFFFFF) {
+        return null;
+      }
+      const wordVal = ins.word >>> 0;
+      if (hasRawBytes) {
+        const b = ins.rawBytes;
+        const rawVal = ((b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0);
+        if (rawVal !== wordVal) return null;
+      }
+      words[i] = wordVal;
+    } else if (hasRawBytes) {
       const b = ins.rawBytes;
       words[i] = ((b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0);
     } else {
@@ -151,16 +209,17 @@ function extractX86_64Bytes(insns) {
   return bytes;
 }
 
-function normalizeStackSlotAliases(inputLines) {
+export function normalizeStackSlotAliases(inputLines) {
   if (!Array.isArray(inputLines) || inputLines.length === 0) return inputLines;
   const getText = (line) => (typeof line === 'string' ? line : String(line?.text ?? ''));
   const normHex = (hex) => hex.replace(/^0+(?=[0-9A-Fa-f])/, '').toUpperCase();
   const varByHex = new Map();
-  const localByHex = new Map();
+  const negLocalByHex = new Map();
+  const twosCompNegLocals = new Map();
   const varDeclared = new Set();
 
   const varIdentRe = /\b(var_([0-9A-Fa-f]+))\b/g;
-  const localIdentRe = /\b(local_p?([0-9A-Fa-f]+))\b/g;
+  const localIdentRe = /\b(local_(p?)([0-9A-Fa-f]+))\b/g;
   const simpleDeclRe = /^\s*(?:(?:const|volatile|register|static)\s+)*(?:(?:unsigned|signed|long|short|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*(?:\/\/.*)?$/;
 
   for (const line of inputLines) {
@@ -173,9 +232,28 @@ function normalizeStackSlotAliases(inputLines) {
     }
     localIdentRe.lastIndex = 0;
     while ((m = localIdentRe.exec(text)) !== null) {
-      const hex = normHex(m[2]);
-      if (!localByHex.has(hex)) localByHex.set(hex, new Set());
-      localByHex.get(hex).add(m[1]);
+      const full = m[1];
+      const isPositivePrefix = m[2] === 'p';
+      const rawHex = m[3];
+      if (!isPositivePrefix) {
+        // `local_<HEX>` (without `p`) is a negative stack slot matching `var_<HEX>`.
+        const hex = normHex(rawHex);
+        if (!negLocalByHex.has(hex)) negLocalByHex.set(hex, new Set());
+        negLocalByHex.get(hex).add(full);
+      } else if (rawHex.length === 16) {
+        // `local_p<16-hex>` with bit 63 set is a 64-bit two's-complement negative offset
+        // (e.g. `local_pFFFFFFFFFFFFFFF0` == `-0x10` -> `var_10`). Keep genuine positive
+        // `local_p<HEX>` slots strictly distinct from negative `var_<HEX>` slots.
+        try {
+          const val = BigInt(`0x${rawHex}`);
+          if (val >= 0x8000000000000000n && val <= 0xFFFFFFFFFFFFFFFFn) {
+            const magHex = normHex((0x10000000000000000n - val).toString(16));
+            twosCompNegLocals.set(full, magHex);
+          }
+        } catch {
+          // Ignore unparseable hex tokens.
+        }
+      }
     }
     const dm = simpleDeclRe.exec(text);
     if (dm && /^var_[0-9A-Fa-f]+$/.test(dm[1])) {
@@ -185,20 +263,29 @@ function normalizeStackSlotAliases(inputLines) {
 
   const aliasMap = new Map();
   for (const [hex, varName] of varByHex.entries()) {
-    const locals = localByHex.get(hex);
+    const locals = negLocalByHex.get(hex);
     if (!locals) continue;
     for (const loc of locals) {
       aliasMap.set(loc, varName);
     }
   }
+  for (const [loc, magHex] of twosCompNegLocals.entries()) {
+    const targetVar = varByHex.get(magHex) ?? `var_${magHex}`;
+    aliasMap.set(loc, targetVar);
+  }
   if (aliasMap.size === 0) return inputLines;
 
+  const emittedVarDecls = new Set(varDeclared);
   const out = [];
   for (const line of inputLines) {
     const text = getText(line);
     const dm = simpleDeclRe.exec(text);
-    if (dm && aliasMap.has(dm[1]) && varDeclared.has(aliasMap.get(dm[1]))) {
-      continue;
+    if (dm && aliasMap.has(dm[1])) {
+      const targetVar = aliasMap.get(dm[1]);
+      if (emittedVarDecls.has(targetVar)) {
+        continue;
+      }
+      emittedVarDecls.add(targetVar);
     }
     const replaced = text.replace(/\blocal_p?[0-9A-Fa-f]+\b/g, (tok) => aliasMap.get(tok) ?? tok);
     if (typeof line === 'string') {
@@ -231,7 +318,8 @@ function tryWasmDecompile(model, opts) {
     return null;
   }
   const arch = detectModelArchitecture(model, opts);
-  const isArm64 = arch === 'arm64' || arch === 'aarch64' || arch === 'arm64_32' || arch === 'arm64e';
+  const isArm64Ilp32 = arch === 'arm64_32';
+  const isArm64 = arch === 'arm64' || arch === 'aarch64' || isArm64Ilp32 || arch === 'arm64e';
   const isX86_64 = arch === 'x86_64' || arch === 'amd64';
   if (!isArm64 && !isX86_64) {
     recordFallback(`decompile:non_arm64_arch:${arch}`);
@@ -337,11 +425,15 @@ function tryWasmDecompile(model, opts) {
     return null;
   }
   const overlayActive = hasOverlayWork(opts);
+  const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
   const wasmRes = wasmDecompileArm64Function({
     words,
     baseAddr,
     funcName,
     insns,
+    arch,
+    pointerSizeBytes,
+    ilp32: isArm64Ilp32,
     symbolFor: opts?.symbolFor ?? model?.symbolFor ?? null,
     readBytes: opts?.readBytes ?? model?.readBytes ?? null,
     fileBytes: opts?.fileBytes ?? model?.fileBytes ?? null,
@@ -381,11 +473,37 @@ function tryWasmDecompile(model, opts) {
         ? wasmRes.lines
         : wasmRes.pseudocode.split('\n');
       const liftOpts = {};
+      if (isArm64Ilp32) liftOpts.pointerSizeBytes = 4;
       if (opts?.dwarfTypes) liftOpts.dwarfTypes = opts.dwarfTypes;
       if (opts?.functionDwarfTypes) liftOpts.functionDwarfTypes = opts.functionDwarfTypes;
       if (opts?.functionPrototype) liftOpts.functionPrototype = opts.functionPrototype;
+      const dwarfGlobals = opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null;
+      if (dwarfGlobals) liftOpts.dwarfGlobals = dwarfGlobals;
+      const binaryBytes = opts?.fileBytes ?? model?.fileBytes ?? null;
+      const structRegistry = getBinaryInferredStructRegistry(binaryBytes);
+      const addrHex = baseAddr != null ? BigInt(baseAddr).toString(16).toLowerCase() : '';
+      const knownInferred = lookupInferredParamStructs(structRegistry, addrHex, funcName);
+      if (knownInferred) liftOpts.inferredParamStructs = knownInferred;
+      liftOpts._outInferredTypedefs = [];
       const normalizedLines = normalizeStackSlotAliases(inputLines);
       const lifted = liftReexecutableLines(normalizedLines, liftOpts);
+      if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
+        try {
+          const extracted = extractInferredParamStructs(lifted.lines, liftOpts._outInferredTypedefs);
+          for (const entry of extracted) {
+            if (addrHex) mergeIntoStructRegistry(structRegistry, `addr:${addrHex}`, entry.paramIdx, entry);
+            if (funcName) mergeIntoStructRegistry(structRegistry, `name:${funcName}`, entry.paramIdx, entry);
+          }
+          if (Array.isArray(extracted.calleeArgs)) {
+            for (const ca of extracted.calleeArgs) {
+              if (ca.calleeAddrHex) mergeIntoStructRegistry(structRegistry, `addr:${ca.calleeAddrHex}`, ca.argIdx, ca);
+              if (ca.calleeName) mergeIntoStructRegistry(structRegistry, `name:${ca.calleeName}`, ca.argIdx, ca);
+            }
+          }
+        } catch {
+          // Fail-closed: cross-function struct propagation is best-effort.
+        }
+      }
       if (lifted?.applied && Array.isArray(lifted.lines) && lifted.lines.length > 0) {
         const rendered = lifted.lines.map((line) => {
           if (typeof line === 'string') return line;
@@ -430,11 +548,15 @@ function tryWasmDecompile(model, opts) {
   const partial = Boolean(wasmRes.partial);
   const completeness = wasmRes.completeness || (partial ? 'partial' : 'complete');
   const lossFlags = wasmRes.lossFlags ?? 0;
+  const warnings = lossReasons.length > 0 ? lossReasons.slice() : [];
+  if (isArm64Ilp32 && !warnings.includes('arm64_32_ilp32_pointer_width:4')) {
+    warnings.push('arm64_32_ilp32_pointer_width:4');
+  }
   const baseOut = {
     pseudocode: finalPseudocode,
     lines: finalLines,
     sourceMap: finalSourceMap,
-    warnings: lossReasons.length > 0 ? lossReasons.slice() : [],
+    warnings,
     evidence: [],
     semantic: false,
     wasmAccelerated: true,
@@ -442,6 +564,7 @@ function tryWasmDecompile(model, opts) {
     partial,
     lossFlags,
     lossReasons,
+    ...(isArm64Ilp32 ? { arch: 'arm64_32', pointerSizeBytes: 4, abiModel: 'ilp32' } : {}),
   };
   if (overlayActive && !wasmRes.userContextApplied) {
     return applyWasmUserOverlay(baseOut, { ...opts, addr: baseAddr, name: funcName });

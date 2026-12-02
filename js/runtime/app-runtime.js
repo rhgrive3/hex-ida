@@ -1,3 +1,4 @@
+import { regionContainingAddress } from '../binary/region-lookup.js';
 import { RuntimeAnalysisPlatform } from './index.js';
 import { RuntimeProviderPlatform } from './provider-platform.js';
 
@@ -264,7 +265,7 @@ export function createAppRuntimeIO(app, source = null) {
   const symbols = app?.symbols;
   const architecture = activeArchitecture(app);
   const regions = (app?.store?.get?.('regions') || []).filter((r) => r.exec && r.size > 0n);
-  const regionAt = (addr) => regions.find((r) => addr >= r.vmAddr && addr < r.vmAddr + r.size) || null;
+  const regionAt = (addr) => regionContainingAddress(regions, addr);
   const isCurrent = () => sourceBindingIsCurrent(app, binding);
   return {
     read: async (addr, len) => {

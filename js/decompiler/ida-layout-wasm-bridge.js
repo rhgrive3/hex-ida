@@ -338,6 +338,6 @@ export function polishLayoutWasm(recs, options = null) {
     recordFallback('ida_layout_full:exception');
     return undefined;
   } finally {
-    ex.hex_engine_scratch_reset();
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
   }
 }

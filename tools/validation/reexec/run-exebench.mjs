@@ -251,6 +251,107 @@ export function buildDecompiledSource(realDeps, decompiledCode, funcName) {
   return `${deps}\n${stdHeaders}\n${code}${alias}\n`;
 }
 
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const JSON_NUM_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/;
+
+/**
+ * Parses JSON while preserving exact integer precision for integers outside
+ * IEEE-754 safe integer range (> 2^53 - 1 or < -(2^53 - 1)) as BigInt.
+ */
+export function parseJsonPreservingLargeInts(text) {
+  const s = String(text);
+  let i = 0;
+  const skipWs = () => {
+    while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r')) i++;
+  };
+  const parseString = () => {
+    const start = i;
+    if (s[i] !== '"') throw new SyntaxError(`Expected '"' at ${i}`);
+    i++;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"') {
+        i++;
+        return JSON.parse(s.slice(start, i));
+      }
+      i++;
+    }
+    throw new SyntaxError('Unterminated JSON string');
+  };
+  const parseValue = () => {
+    skipWs();
+    if (i >= s.length) throw new SyntaxError('Unexpected end of JSON');
+    const ch = s[i];
+    if (ch === '"') return parseString();
+    if (ch === '{') {
+      i++;
+      skipWs();
+      const obj = {};
+      if (s[i] === '}') { i++; return obj; }
+      while (true) {
+        skipWs();
+        const key = parseString();
+        skipWs();
+        if (s[i] !== ':') throw new SyntaxError(`Expected ':' at ${i}`);
+        i++;
+        obj[key] = parseValue();
+        skipWs();
+        if (s[i] === ',') { i++; continue; }
+        if (s[i] === '}') { i++; return obj; }
+        throw new SyntaxError(`Expected ',' or '}' at ${i}`);
+      }
+    }
+    if (ch === '[') {
+      i++;
+      skipWs();
+      const arr = [];
+      if (s[i] === ']') { i++; return arr; }
+      while (true) {
+        arr.push(parseValue());
+        skipWs();
+        if (s[i] === ',') { i++; continue; }
+        if (s[i] === ']') { i++; return arr; }
+        throw new SyntaxError(`Expected ',' or ']' at ${i}`);
+      }
+    }
+    if (s.startsWith('true', i)) { i += 4; return true; }
+    if (s.startsWith('false', i)) { i += 5; return false; }
+    if (s.startsWith('null', i)) { i += 4; return null; }
+    const m = JSON_NUM_RE.exec(s.slice(i));
+    if (m) {
+      const token = m[0];
+      i += token.length;
+      if (!/[.eE]/.test(token)) {
+        const bi = BigInt(token);
+        if (bi >= MIN_SAFE_BIGINT && bi <= MAX_SAFE_BIGINT) return Number(bi);
+        return bi;
+      }
+      return Number(token);
+    }
+    throw new SyntaxError(`Unexpected token '${ch}' at ${i}`);
+  };
+  const value = parseValue();
+  skipWs();
+  if (i !== s.length) throw new SyntaxError(`Unexpected trailing content at ${i}`);
+  return value;
+}
+
+export function stringifyJsonWithBigInt(value) {
+  if (typeof value === 'bigint') return value.toString();
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? 'null' : stringifyJsonWithBigInt(v))).join(',')}]`;
+  }
+  const entries = [];
+  for (const [k, v] of Object.entries(value)) {
+    if (v === undefined) continue;
+    entries.push(`${JSON.stringify(k)}:${stringifyJsonWithBigInt(v)}`);
+  }
+  return `{${entries.join(',')}}`;
+}
+
 export function buildIoInputJson(ioEntry) {
   const obj = {};
   const vars = ioEntry?.var || [];
@@ -258,7 +359,7 @@ export function buildIoInputJson(ioEntry) {
   for (let i = 0; i < vars.length; i++) {
     const raw = vals[i];
     try {
-      obj[vars[i]] = JSON.parse(raw);
+      obj[vars[i]] = parseJsonPreservingLargeInts(raw);
     } catch {
       obj[vars[i]] = raw;
     }
@@ -270,10 +371,20 @@ export function normalizeExpectedJson(ioOut) {
   return buildIoInputJson(ioOut);
 }
 
-function jsonEqual(a, b) {
+export function jsonEqual(a, b) {
   if (a === b) return true;
+  if (typeof a === 'bigint' || typeof b === 'bigint') {
+    if (typeof a === 'bigint' && typeof b === 'bigint') return a === b;
+    const bi = typeof a === 'bigint' ? a : b;
+    const other = typeof a === 'bigint' ? b : a;
+    if (typeof other !== 'number' || !Number.isSafeInteger(other)) return false;
+    return BigInt(other) === bi;
+  }
   if (typeof a === 'number' && typeof b === 'number') {
     if (Number.isNaN(a) && Number.isNaN(b)) return true;
+    // Require exact equality for integers; apply relative FP tolerance ONLY to non-integer floats.
+    if (Number.isInteger(a) && Number.isInteger(b)) return a === b;
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return a === b;
     return Math.abs(a - b) <= 1e-5 * Math.max(1, Math.abs(a), Math.abs(b));
   }
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -285,6 +396,18 @@ function jsonEqual(a, b) {
     return ka.length === kb.length && ka.every((k, i) => k === kb[i] && jsonEqual(a[k], b[k]));
   }
   return false;
+}
+
+export function validateIoPairs(ioPairs) {
+  const inputs = ioPairs?.input ?? [];
+  const outputs = ioPairs?.output ?? [];
+  if (!Array.isArray(inputs) || !Array.isArray(outputs)) {
+    throw new Error('ioPairs.input and ioPairs.output must be arrays');
+  }
+  if (inputs.length !== outputs.length) {
+    throw new Error(`ioPairs length mismatch: inputs (${inputs.length}) !== outputs (${outputs.length})`);
+  }
+  return { inputs, outputs, count: inputs.length };
 }
 
 function ensureSynthesizerStub(dir) {
@@ -333,21 +456,26 @@ async function compileAndRunWrapper({ workDir, cCode, realDeps, funcHead, wrappe
       exePath: null,
     };
   }
-  const inputs = ioPairs?.input || [];
-  const outputs = ioPairs?.output || [];
-  const count = Math.min(inputs.length, outputs.length);
+  let inputs;
+  let outputs;
+  let count;
+  try {
+    ({ inputs, outputs, count } = validateIoPairs(ioPairs));
+  } catch (err) {
+    return { state: 'IO_LENGTH_MISMATCH', log: String(err?.message || err), objPath, exePath };
+  }
   if (count === 0) return { state: 'NO_IO', log: 'no io pairs', objPath, exePath };
   for (let i = 0; i < count; i++) {
     const inFile = path.join(workDir, `in_${i}.json`);
     const outFile = path.join(workDir, `out_${i}.json`);
-    fs.writeFileSync(inFile, JSON.stringify(buildIoInputJson(inputs[i])));
+    fs.writeFileSync(inFile, stringifyJsonWithBigInt(buildIoInputJson(inputs[i])));
     const runRes = await runProc(RUNNER, ['-L', SYSROOT, exePath, inFile, outFile], { cwd: workDir, timeoutMs: 10_000 });
     if (runRes.timedOut) return { state: 'RUN_TIMEOUT', log: `io[${i}] timeout`, objPath, exePath };
     if (runRes.code !== 0 || !fs.existsSync(outFile)) {
       return { state: 'RUN_FAIL', log: `io[${i}] exit=${runRes.code} ${runRes.stderr}`.slice(-800), objPath, exePath };
     }
     try {
-      const actual = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+      const actual = parseJsonPreservingLargeInts(fs.readFileSync(outFile, 'utf8'));
       const expected = normalizeExpectedJson(outputs[i]);
       if (!jsonEqual(actual, expected)) return { state: 'RUN_FAIL', log: `io[${i}] output mismatch`, objPath, exePath };
     } catch {
@@ -364,7 +492,7 @@ function tailLog(log, limit = 600) {
   return s.slice(-limit);
 }
 
-async function runOneCase({ task, opt, outDir }) {
+async function runOneCase({ task, opt, outDir, provenance = null }) {
   const workRoot = path.join(outDir, 'work', `${task.id}-${opt}`);
   const origDir = path.join(workRoot, 'orig');
   fs.rmSync(workRoot, { recursive: true, force: true });
@@ -385,6 +513,7 @@ async function runOneCase({ task, opt, outDir }) {
     return {
       id: `${task.id}-${opt}`,
       opt,
+      provenance,
       original: orig.state,
       originalLog: tailLog(orig.log),
       engine: null,
@@ -404,6 +533,7 @@ async function runOneCase({ task, opt, outDir }) {
     return {
       id: `${task.id}-${opt}`,
       opt,
+      provenance,
       original: 'PASS',
       engine: null,
       raw: 'NO_OUTPUT',
@@ -440,6 +570,7 @@ async function runOneCase({ task, opt, outDir }) {
   return {
     id: `${task.id}-${opt}`,
     opt,
+    provenance,
     original: 'PASS',
     engine: parsed.engine ?? null,
     raw: results.raw,
@@ -447,6 +578,73 @@ async function runOneCase({ task, opt, outDir }) {
     rawLog: logs.raw,
     cleanLog: logs.clean,
   };
+}
+
+function receiptGitSha(git) {
+  if (!git || typeof git !== 'object') return null;
+  const candidate = git.sha ?? git.headSha ?? null;
+  return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : null;
+}
+
+/**
+ * Validates receipt identity (`id`, `opt`) and `provenance.git` SHA consistency
+ * across all merged receipts. Throws if any receipt is missing provenance or
+ * disagrees on `id`, `opt`, git SHA, or corpus SHA.
+ */
+export function validateMergedReceipts(receipts, { tasks, opt, expectedGit = null, expectedCorpusSha256 = null }) {
+  if (!Array.isArray(receipts) || !Array.isArray(tasks) || receipts.length !== tasks.length) {
+    throw new Error(`merge receipt count mismatch: got ${receipts?.length ?? 0}, expected ${tasks?.length ?? 0}`);
+  }
+  const expectedGitSha = expectedGit ? receiptGitSha(expectedGit) : null;
+  let baselineGit = null;
+  let baselineGitSha = null;
+  let baselineGitDirty = null;
+
+  for (let i = 0; i < tasks.length; i++) {
+    const task = tasks[i];
+    const receipt = receipts[i];
+    const expectedId = `${task.id}-${opt}`;
+    if (!receipt || typeof receipt !== 'object') {
+      throw new Error(`merge receipt[${i}] (${expectedId}): invalid receipt object`);
+    }
+    if (receipt.id !== expectedId) {
+      throw new Error(`merge receipt[${i}]: id mismatch (got ${JSON.stringify(receipt.id)}, expected ${JSON.stringify(expectedId)})`);
+    }
+    if (receipt.opt !== opt) {
+      throw new Error(`merge receipt ${expectedId}: opt mismatch (got ${JSON.stringify(receipt.opt)}, expected ${JSON.stringify(opt)})`);
+    }
+    const rGit = receipt.provenance?.git;
+    const rSha = receiptGitSha(rGit);
+    if (!rSha) {
+      throw new Error(`merge receipt ${expectedId}: missing provenance.git SHA`);
+    }
+    const rDirty = Boolean(rGit.dirty);
+    if (baselineGitSha === null) {
+      baselineGit = rGit;
+      baselineGitSha = rSha;
+      baselineGitDirty = rDirty;
+    } else if (rSha !== baselineGitSha || rDirty !== baselineGitDirty) {
+      throw new Error(
+        `merge receipt ${expectedId}: provenance.git mismatch (got sha=${rSha} dirty=${rDirty}, expected sha=${baselineGitSha} dirty=${baselineGitDirty})`,
+      );
+    }
+    if (expectedGitSha && rSha !== expectedGitSha) {
+      throw new Error(
+        `merge receipt ${expectedId}: stale provenance.git SHA (${rSha}) does not match checkout SHA (${expectedGitSha})`,
+      );
+    }
+    if (expectedGit && expectedGit.sha != null && rGit.sha !== expectedGit.sha) {
+      throw new Error(
+        `merge receipt ${expectedId}: provenance.git clean sha (${rGit.sha}) does not match checkout clean sha (${expectedGit.sha})`,
+      );
+    }
+    if (expectedCorpusSha256 && receipt.provenance?.corpusSha256 && receipt.provenance.corpusSha256 !== expectedCorpusSha256) {
+      throw new Error(
+        `merge receipt ${expectedId}: corpusSha256 mismatch (${receipt.provenance.corpusSha256} !== ${expectedCorpusSha256})`,
+      );
+    }
+  }
+  return { git: baselineGit ?? expectedGit };
 }
 
 async function main() {
@@ -473,6 +671,9 @@ async function main() {
   const tasks = corpus.tasks.slice(0, limit);
   const casesDir = path.join(outDir, 'cases');
   fs.mkdirSync(casesDir, { recursive: true });
+  const currentGit = gitIdentity();
+  const corpusSha256 = sha256(corpusBytes);
+  const runProvenance = { git: currentGit, corpusSha256 };
 
   if (!mergeOnly) {
     const targets = shardTotal != null ? tasks.filter((_, i) => i % shardTotal === shardIndex) : tasks;
@@ -480,7 +681,7 @@ async function main() {
     await Promise.all(Array.from({ length: Math.max(1, jobs) }, async () => {
       while (next < targets.length) {
         const t = targets[next++];
-        const receipt = await runOneCase({ task: t, opt, outDir });
+        const receipt = await runOneCase({ task: t, opt, outDir, provenance: runProvenance });
         atomicWriteJson(path.join(casesDir, `${t.id}-${opt}.json`), receipt);
       }
     }));
@@ -491,6 +692,12 @@ async function main() {
   }
 
   const receipts = tasks.map((t) => JSON.parse(fs.readFileSync(path.join(casesDir, `${t.id}-${opt}.json`), 'utf8')));
+  const validated = validateMergedReceipts(receipts, {
+    tasks,
+    opt,
+    expectedGit: currentGit,
+    expectedCorpusSha256: corpusSha256,
+  });
   const wasmPass = (pres) => receipts.filter((r) => r.engine === 'wasm' && r[pres] === 'PASS').length;
   const summary = {
     schema: EXEBENCH_SUMMARY_SCHEMA,
@@ -498,7 +705,7 @@ async function main() {
     opt,
     measuredAt: new Date().toISOString(),
     denominator: tasks.length,
-    provenance: { git: gitIdentity(), corpusSha256: sha256(corpusBytes) },
+    provenance: { git: validated.git, corpusSha256 },
     originalPass: receipts.filter((r) => r.original === 'PASS').length,
     rawWasmPass: wasmPass('raw'),
     cleanWasmPass: wasmPass('clean'),

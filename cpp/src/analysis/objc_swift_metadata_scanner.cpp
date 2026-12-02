@@ -165,6 +165,7 @@ uint32_t hex_scan_objc_ptr_list(
   const bool strip_pac = (in_flags & 1u) != 0u;
   const bool allow_chained_offset = (in_flags & 2u) != 0u;
   const bool allow_chained_vmaddr = (in_flags & 4u) != 0u;
+  const bool allow_chained_arm64e = (in_flags & 8u) != 0u;
   const bool any_chained = (in_flags & 6u) != 0u;
 
   const uint32_t slots = data_len >> 3;
@@ -177,32 +178,73 @@ uint32_t hex_scan_objc_ptr_list(
       continue;
     }
 
-    if (any_chained && ((raw >> 63) == 1ULL)) {
-      continue;
-    }
-
     uint64_t va = 0ULL;
     uint32_t out_flags = 0u;
-    const bool chained_hi_zero =
-        (((raw >> 44) & 0x7FULL) == 0ULL) && (((raw >> 36) & 0xFFULL) == 0ULL);
-    const uint64_t target = raw & 0xFFFFFFFFFULL;
 
-    if (allow_chained_offset && image_base > 0ULL &&
-        chained_hi_zero && target != 0ULL &&
-        target < image_base && target <= UINT64_MAX - image_base) {
-      va = image_base + target;
-      out_flags = 2u;
-    } else if (allow_chained_vmaddr &&
-               chained_hi_zero && target != 0ULL &&
-               target >= image_base) {
-      va = target;
-      out_flags = 4u;
-    } else if (strip_pac) {
-      va = raw & 0x0000FFFFFFFFFFFFULL;
-      out_flags = (va != raw) ? 1u : 0u;
+    if (allow_chained_arm64e) {
+      // DYLD_CHAINED_PTR_ARM64E / ARM64E_USERLAND* / ARM64E_KERNEL:
+      // bit 63 = auth, bit 62 = bind (NOT bit 63).
+      const bool auth = ((raw >> 63) & 1ULL) != 0ULL;
+      const bool bind = ((raw >> 62) & 1ULL) != 0ULL;
+      if (bind) {
+        continue;
+      }
+      if (auth) {
+        // Authenticated rebase: 32-bit target offset in [31:0]; strip PAC diversity [47:32].
+        const uint64_t target32 = raw & 0xFFFFFFFFULL;
+        if (image_base == 0ULL || target32 == 0ULL || target32 > UINT64_MAX - image_base) {
+          continue;
+        }
+        va = image_base + target32;
+        out_flags = 3u;  // bit 0 = PAC stripped, bit 1 = chained offset
+      } else {
+        // Unauthenticated ARM64E rebase: high8 in [50:43], 43-bit target in [42:0].
+        const bool high8_zero = ((raw >> 43) & 0xFFULL) == 0ULL;
+        const uint64_t target43 = raw & 0x7FFFFFFFFFFULL;
+        if (allow_chained_offset && image_base > 0ULL &&
+            high8_zero && target43 != 0ULL &&
+            target43 < image_base && target43 <= UINT64_MAX - image_base) {
+          va = image_base + target43;
+          out_flags = 2u;
+        } else if (allow_chained_vmaddr &&
+                   high8_zero && target43 != 0ULL &&
+                   target43 >= image_base) {
+          va = target43;
+          out_flags = 4u;
+        } else if (strip_pac) {
+          va = raw & 0x0000FFFFFFFFFFFFULL;
+          out_flags = (va != raw) ? 1u : 0u;
+        } else {
+          va = raw;
+          out_flags = 0u;
+        }
+      }
     } else {
-      va = raw;
-      out_flags = 0u;
+      if (any_chained && ((raw >> 63) == 1ULL)) {
+        continue;
+      }
+
+      const bool chained_hi_zero =
+          (((raw >> 44) & 0x7FULL) == 0ULL) && (((raw >> 36) & 0xFFULL) == 0ULL);
+      const uint64_t target = raw & 0xFFFFFFFFFULL;
+
+      if (allow_chained_offset && image_base > 0ULL &&
+          chained_hi_zero && target != 0ULL &&
+          target < image_base && target <= UINT64_MAX - image_base) {
+        va = image_base + target;
+        out_flags = 2u;
+      } else if (allow_chained_vmaddr &&
+                 chained_hi_zero && target != 0ULL &&
+                 target >= image_base) {
+        va = target;
+        out_flags = 4u;
+      } else if (strip_pac) {
+        va = raw & 0x0000FFFFFFFFFFFFULL;
+        out_flags = (va != raw) ? 1u : 0u;
+      } else {
+        va = raw;
+        out_flags = 0u;
+      }
     }
 
     if (va != 0ULL && (va & 3ULL) == 0ULL) {
@@ -601,6 +643,154 @@ uint32_t hex_swift_resolve_vtable_labels_batch(
     write_u16_le(out_rec + 2u, 0xFFFFu);  // field_idx: always 0xFFFF (fail-closed, no field count guessing)
     write_u16_le(out_rec + 4u, init_ord);
     write_u16_le(out_rec + 6u, out_flags);
+  }
+
+  return n;
+}
+
+
+struct HexSwiftAccessorReq {
+  uint64_t accessor_va;
+  uint32_t code_off;
+  uint32_t code_len;
+  uint64_t descriptor_va;
+};
+
+struct HexSwiftAccessorRes {
+  uint64_t static_metadata_va;
+  uint64_t generic_instantiator_va;
+  uint32_t kind_flags;
+  uint32_t reserved;
+};
+
+static_assert(sizeof(HexSwiftAccessorReq) == 24u, "HexSwiftAccessorReq must be 24 bytes");
+static_assert(sizeof(HexSwiftAccessorRes) == 24u, "HexSwiftAccessorRes must be 24 bytes");
+
+HEX_WASM_EXPORT("hex_swift_inspect_metadata_accessor_batch")
+uint32_t hex_swift_inspect_metadata_accessor_batch(
+    const uint8_t* code_buf,
+    uint32_t code_buf_len,
+    const HexSwiftAccessorReq* reqs,
+    uint32_t req_count,
+    HexSwiftAccessorRes* out_res,
+    uint32_t out_cap_count) {
+  if (code_buf == nullptr || reqs == nullptr || out_res == nullptr || out_cap_count == 0u) {
+    return 0xFFFFFFFFu;
+  }
+  if (req_count == 0u) {
+    return 0u;
+  }
+  uint32_t n = req_count < out_cap_count ? req_count : out_cap_count;
+  if (n > kMaxSwiftThunkBatch) {
+    n = kMaxSwiftThunkBatch;
+  }
+
+  for (uint32_t idx = 0u; idx < n; ++idx) {
+    const HexSwiftAccessorReq& req = reqs[idx];
+    HexSwiftAccessorRes& res = out_res[idx];
+    res.static_metadata_va = 0ULL;
+    res.generic_instantiator_va = 0ULL;
+    res.kind_flags = 0u;
+    res.reserved = 0u;
+
+    if (req.code_off > code_buf_len || req.code_len > code_buf_len - req.code_off || req.code_len < 4u) {
+      continue;
+    }
+
+    const uint8_t* bytes = code_buf + req.code_off;
+    uint32_t n_insns = req.code_len >> 2;
+    if (n_insns > 16u) n_insns = 16u;
+
+    uint64_t page[32] = {};
+    bool has_page[32] = {};
+    uint64_t reg_va[32] = {};
+    bool has_reg_va[32] = {};
+    bool saw_bl = false;
+
+    for (uint32_t i = 0u; i < n_insns; ++i) {
+      const uint32_t w = read_u32_le(bytes + (i << 2));
+      const uint64_t off_bytes = static_cast<uint64_t>(i) << 2;
+      if (off_bytes > UINT64_MAX - req.accessor_va) {
+        break;
+      }
+      const uint64_t pc = req.accessor_va + off_bytes;
+
+      // ADRP Xd, #page
+      if ((w & 0x9F000000u) == 0x90000000u) {
+        const uint32_t rd = w & 31u;
+        if (rd != 31u) {
+          const uint32_t immlo = (w >> 29) & 3u;
+          const uint32_t immhi = (w >> 5) & 0x7FFFFu;
+          const uint32_t imm21 = (immhi << 2) | immlo;
+          const uint64_t pc_page = pc & ~0xFFFULL;
+          if ((imm21 & 0x100000u) != 0u) {
+            const uint64_t mag = static_cast<uint64_t>((1u << 21) - imm21) << 12;
+            if (mag <= pc_page) {
+              page[rd] = pc_page - mag;
+              has_page[rd] = true;
+              has_reg_va[rd] = false;
+            }
+          } else {
+            const uint64_t pos = static_cast<uint64_t>(imm21) << 12;
+            if (pos <= UINT64_MAX - pc_page) {
+              page[rd] = pc_page + pos;
+              has_page[rd] = true;
+              has_reg_va[rd] = false;
+            }
+          }
+        }
+        continue;
+      }
+
+      // ADD Xd, Xn, #imm12 (64-bit unsigned immediate)
+      if ((w & 0xFF800000u) == 0x91000000u) {
+        const uint32_t rd = w & 31u;
+        const uint32_t rn = (w >> 5) & 31u;
+        const uint32_t imm12 = (w >> 10) & 0xFFFu;
+        const uint32_t sh = (w >> 22) & 1u;
+        if (rd != 31u && rn != 31u && has_page[rn]) {
+          const uint64_t add_val = static_cast<uint64_t>(imm12) << (sh ? 12u : 0u);
+          if (add_val <= UINT64_MAX - page[rn]) {
+            reg_va[rd] = page[rn] + add_val;
+            has_reg_va[rd] = true;
+          }
+        }
+        continue;
+      }
+
+      // BL <target>
+      if ((w & 0xFC000000u) == 0x94000000u) {
+        saw_bl = true;
+        continue;
+      }
+
+      // B <target> (tail call to generic metadata instantiator)
+      if ((w & 0xFC000000u) == 0x14000000u) {
+        uint64_t target = 0ULL;
+        if (!saw_bl && resolve_arm64_b26(pc, w, false, target)) {
+          const bool desc_match =
+              (has_reg_va[4] && reg_va[4] == req.descriptor_va) ||
+              (has_reg_va[1] && reg_va[1] == req.descriptor_va);
+          if (desc_match && req.descriptor_va != 0ULL && target != req.accessor_va) {
+            res.generic_instantiator_va = target;
+            res.kind_flags |= 2u;
+          }
+        }
+        break;
+      }
+
+      // RET / RETAA / RETAB
+      if (is_arm64_ret_insn(w)) {
+        if (has_reg_va[0] && reg_va[0] != 0ULL) {
+          res.static_metadata_va = reg_va[0];
+          res.kind_flags |= 1u;
+          if (saw_bl) {
+            res.kind_flags |= 4u;
+          }
+        }
+        break;
+      }
+    }
   }
 
   return n;

@@ -517,6 +517,10 @@ static bool match_arm64_insn_comment(Str raw, Str& out_hex_no_0x) {
 }
 
 // Exact JS: /\[|->|(?:^|[(+\-*&|^~=,!?:\s])\*/
+static bool has_atomic_builtin_call(Str s) {
+  return s.find_c("__atomic_") >= 0;
+}
+
 static bool has_mem_read_in_void_nop(Str s) {
   for (uint32_t i = 0u; i < s.n; ++i) {
     char c = s.p[i];
@@ -559,7 +563,7 @@ static bool is_safe_nop_stmt(const StyleCtx& ctx, const StyleRec& r) {
   if (code.starts_with_c("(void)") && code.n >= 8u && code.p[code.n - 1u] == ';') {
     Str inner = code.slice(6u, code.n - 1u).trim();
     if (inner.n > 0u && c_is_pure_expr(inner) && !inner.has_word(str_c("volatile")) &&
-        !has_mem_read_in_void_nop(inner)) {
+        !has_atomic_builtin_call(inner) && !has_mem_read_in_void_nop(inner)) {
       return true;
     }
   }
@@ -774,48 +778,61 @@ static bool has_mem_write(Str code) {
   return false;
 }
 
-// /^(?:\*(?:\([^;]+?\)\s*)?\(?\s*stack_buf\b|stack_buf\s*\[)/.test(code) && !/\bglobal_/.test(code.split('=')[0])
+// Stack-local store check: stack_buf, promoted local_sp_*, *(T *)&local, or local.field (never global_).
 static bool is_stack_buf_store_only(Str code) {
-  bool ok = false;
-  if (code.starts_with_c("stack_buf")) {
-    uint32_t i = 9u;
-    while (i < code.n && is_ws(code.p[i])) ++i;
-    if (i < code.n && code.p[i] == '[') ok = true;
-  } else if (code.n > 0u && code.p[0] == '*') {
-    uint32_t i = 1u;
-    if (i < code.n && code.p[i] == '(') {
-      // Optional cast `([^;]+?)\s*`
-      int32_t cl = match_paren(code, i);
-      if (cl > 0 && code.slice(i, static_cast<uint32_t>(cl)).find_char(';') < 0) {
-        uint32_t after_cast = static_cast<uint32_t>(cl) + 1u;
-        while (after_cast < code.n && is_ws(code.p[after_cast])) ++after_cast;
-        if (after_cast < code.n && code.p[after_cast] == '(') {
-          ++after_cast;
-          while (after_cast < code.n && is_ws(code.p[after_cast])) ++after_cast;
-        }
-        if (starts_with_word_c(code.slice(after_cast, code.n), "stack_buf")) ok = true;
-      }
-      if (!ok) {
-        // `*( stack_buf...`
-        uint32_t j = i + 1u;
-        while (j < code.n && is_ws(code.p[j])) ++j;
-        if (starts_with_word_c(code.slice(j, code.n), "stack_buf")) ok = true;
-      }
-    } else {
-      while (i < code.n && is_ws(code.p[i])) ++i;
-      if (starts_with_word_c(code.slice(i, code.n), "stack_buf")) ok = true;
-    }
-  }
-  if (!ok) return false;
   int32_t eq = code.find_char('=');
-  Str lhs = (eq >= 0) ? code.slice(0u, static_cast<uint32_t>(eq)) : code;
-  // !/\bglobal_/.test(lhs)
+  Str lhs = (eq >= 0) ? code.slice(0u, static_cast<uint32_t>(eq)).trim() : code.trim();
   for (uint32_t i = 0u; i + 7u <= lhs.n; ++i) {
     if (bytes_eq(lhs.p + i, "global_", 7u) && (i == 0u || !is_word(lhs.p[i - 1u]))) {
       return false;
     }
   }
-  return true;
+  auto is_stack_base = [](Str s) -> bool {
+    if (starts_with_word_c(s, "stack_buf")) return true;
+    if (s.starts_with_c("local_sp_")) return true;
+    if (s.n > 1u && s.p[0] == '&') {
+      uint32_t k = 1u;
+      while (k < s.n && is_ws(s.p[k])) ++k;
+      if (k < s.n && (is_alpha(s.p[k]) || s.p[k] == '_')) return true;
+    }
+    return false;
+  };
+  bool ok = false;
+  if (lhs.starts_with_c("stack_buf") || lhs.starts_with_c("local_sp_")) {
+    uint32_t i = 0u;
+    while (i < lhs.n && is_word(lhs.p[i])) ++i;
+    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+    if (i < lhs.n && (lhs.p[i] == '[' || lhs.p[i] == '.')) ok = true;
+  } else if (lhs.n > 0u && (is_alpha(lhs.p[0]) || lhs.p[0] == '_')) {
+    // Direct dot-member write on a stack-allocated struct/union value (never `->`).
+    uint32_t i = 0u;
+    while (i < lhs.n && is_word(lhs.p[i])) ++i;
+    while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+    if (i < lhs.n && lhs.p[i] == '.' && lhs.find_c("->") < 0) ok = true;
+  } else if (lhs.n > 0u && lhs.p[0] == '*') {
+    uint32_t i = 1u;
+    if (i < lhs.n && lhs.p[i] == '(') {
+      int32_t cl = match_paren(lhs, i);
+      if (cl > 0 && lhs.slice(i, static_cast<uint32_t>(cl)).find_char(';') < 0) {
+        uint32_t after_cast = static_cast<uint32_t>(cl) + 1u;
+        while (after_cast < lhs.n && is_ws(lhs.p[after_cast])) ++after_cast;
+        if (after_cast < lhs.n && lhs.p[after_cast] == '(') {
+          ++after_cast;
+          while (after_cast < lhs.n && is_ws(lhs.p[after_cast])) ++after_cast;
+        }
+        if (is_stack_base(lhs.slice(after_cast, lhs.n))) ok = true;
+      }
+      if (!ok) {
+        uint32_t j = i + 1u;
+        while (j < lhs.n && is_ws(lhs.p[j])) ++j;
+        if (is_stack_base(lhs.slice(j, lhs.n))) ok = true;
+      }
+    } else {
+      while (i < lhs.n && is_ws(lhs.p[i])) ++i;
+      if (is_stack_base(lhs.slice(i, lhs.n))) ok = true;
+    }
+  }
+  return ok;
 }
 
 // /&\s*global_[0-9A-Fa-f]+\b/.test(e) && !/\bstack_buf\b/.test(e)
@@ -1143,7 +1160,7 @@ struct OptState {
         if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
         if (k > 0u && c.p[k - 1u] == '&') continue;
         uint32_t j = k + 1u;
-        while (j < c.n && is_ws(c.p[j])) ++j;
+        while (j < c.n && (is_ws(c.p[j]) || c.p[j] == '(')) ++j;
         if (j < c.n && is_ident_start(c.p[j])) {
           uint32_t s = j;
           ++j;
@@ -2350,13 +2367,13 @@ struct OptState {
         uint32_t ri = writes[wi].rs_idx;
         if (ri > 0u && is_braceless_head(body[rs[ri - 1u]].code)) { ok = false; break; }
         Str rhs = writes[wi].a.rhs;
-        if (!c_is_pure_expr(rhs) && c_bare_call(rhs).n == 0u) { ok = false; break; }
+        if ((!c_is_pure_expr(rhs) || has_atomic_builtin_call(rhs)) && c_bare_call(rhs).n == 0u) { ok = false; break; }
       }
       if (!ok) continue;
       for (uint32_t wi = 0u; wi < writes.len; ++wi) {
         StyleRec& r = body[rs[writes[wi].rs_idx]];
         Str rhs = writes[wi].a.rhs;
-        if (c_is_pure_expr(rhs)) {
+        if (c_is_pure_expr(rhs) && !has_atomic_builtin_call(rhs)) {
           r.set_removed(true);
         } else {
           Str bc = c_bare_call(rhs);
@@ -2367,6 +2384,178 @@ struct OptState {
       remove_decl(name);
       changed = true;
     }
+    return changed;
+  }
+
+
+  // ---- Pass 5b: O(N) sound dead pre-call argument store elimination (JS ida-precall-dce.js) ----
+
+  static bool is_direct_call_expr(Str expr) {
+    Str s = expr.trim();
+    if (s.n == 0u || !is_ident_start(s.p[0])) return false;
+    uint32_t q = 1u;
+    while (q < s.n && is_word(s.p[q])) ++q;
+    Str callee = s.slice(0u, q);
+    if (callee.eq_c("if") || callee.eq_c("else") || callee.eq_c("while") ||
+        callee.eq_c("for") || callee.eq_c("switch") || callee.eq_c("return") ||
+        callee.eq_c("sizeof") || callee.eq_c("typeof") || callee.eq_c("_Alignof")) {
+      return false;
+    }
+    while (q < s.n && (s.p[q] == ' ' || s.p[q] == '\t')) ++q;
+    if (q >= s.n || s.p[q] != '(') return false;
+    int32_t depth = 0;
+    for (uint32_t i = q; i < s.n; ++i) {
+      if (s.p[i] == '(') ++depth;
+      else if (s.p[i] == ')') {
+        --depth;
+        if (depth == 0) return (i + 1u == s.n);
+      }
+    }
+    return false;
+  }
+
+  static bool is_direct_call_stmt(Str code) {
+    AssignPair a = c_parse_assign(code);
+    if (a.valid) return is_direct_call_expr(a.rhs);
+    Str t = code.trim();
+    if (t.n == 0u || t.p[t.n - 1u] != ';') return false;
+    return is_direct_call_expr(t.slice(0u, t.n - 1u));
+  }
+
+  static bool stmt_reads_ident(Str code, Str name) {
+    AssignPair a = c_parse_assign(code);
+    if (a.valid) return c_count_ident(a.rhs, name) > 0u;
+    return c_count_ident(code, name) > 0u;
+  }
+
+  bool add_read_idents_to_set(Str expr, StrSet& read_set) {
+    uint32_t i = 0u;
+    while (i < expr.n) {
+      if (is_ident_start(expr.p[i])) {
+        uint32_t s = i;
+        ++i;
+        while (i < expr.n && is_word(expr.p[i])) ++i;
+        Str tok = expr.slice(s, i);
+        if (is_local(tok)) {
+          if (!read_set.add(ctx.a, tok)) { ctx.oom = true; return false; }
+        }
+      } else {
+        ++i;
+      }
+    }
+    return true;
+  }
+
+  static bool starts_with_ctrl_kw(Str code) {
+    return starts_with_word_c(code, "if") || starts_with_word_c(code, "else") ||
+           starts_with_word_c(code, "while") || starts_with_word_c(code, "for") ||
+           starts_with_word_c(code, "do") || starts_with_word_c(code, "switch") ||
+           starts_with_word_c(code, "return");
+  }
+
+  bool eliminate_dead_pre_call_stores() {
+    if (ctx.over_budget_step(body.len) || ctx.check_oom()) return false;
+    AVec<uint32_t> ss{};
+    collect_stmt_idxs(ss);
+    if (ctx.check_oom() || ss.len < 2u) return false;
+
+    // O(N) precomputation of read_set and addr_taken across the entire function body
+    StrSet read_set{};
+    for (uint32_t bi = 0u; bi < body.len; ++bi) {
+      if (ctx.check_oom()) return false;
+      const StyleRec& r = body[bi];
+      if (r.removed() || r.blank() || r.code.n == 0u) continue;
+      if (is_decl_rec_id(r.rec_id)) {
+        int32_t eq = r.code.find_char('=');
+        if (eq >= 0) {
+          if (!add_read_idents_to_set(r.code.slice(static_cast<uint32_t>(eq) + 1u, r.code.n), read_set)) {
+            return false;
+          }
+        }
+        continue;
+      }
+      AssignPair a = c_parse_assign(r.code);
+      if (a.valid) {
+        if (!add_read_idents_to_set(a.rhs, read_set)) return false;
+      } else {
+        if (!add_read_idents_to_set(r.code, read_set)) return false;
+      }
+    }
+    refresh_addr_taken();
+    if (ctx.check_oom()) return false;
+
+    constexpr uint32_t kMaxLookback = 8u;
+    constexpr uint32_t kMaxForward = 16u;
+    bool changed = false;
+
+    for (uint32_t c_idx = 0u; c_idx < ss.len; ++c_idx) {
+      if (ctx.check_oom()) break;
+      const StyleRec& call_rec = body[ss[c_idx]];
+      if (call_rec.removed() || !is_simple_stmt(call_rec) || !is_direct_call_stmt(call_rec.code)) continue;
+      AssignPair call_assign = c_parse_assign(call_rec.code);
+      Str call_read_expr = call_assign.valid ? call_assign.rhs : call_rec.code;
+      int32_t call_indent = call_rec.indent;
+
+      for (uint32_t k = 1u; k <= kMaxLookback && k <= c_idx; ++k) {
+        uint32_t i = c_idx - k;
+        StyleRec& r = body[ss[i]];
+        if (r.removed()) continue;
+        if (r.indent != call_indent) break;
+        if (!is_simple_stmt(r) || starts_with_ctrl_kw(r.code)) break;
+
+        AssignPair a = c_parse_assign(r.code);
+        if (!a.valid) break;
+
+        // Mandatory safety guards
+        if (i > 0u && is_braceless_head(body[ss[i - 1u]].code)) continue;
+        if (!is_local(a.lhs) || addr_taken(a.lhs)) continue;
+        if (!c_is_pure_expr(a.rhs) || has_atomic_builtin_call(a.rhs)) continue;
+
+        // Must not be read in any intervening statement or in the call statement itself
+        bool read_before_or_at_call = c_count_ident(call_read_expr, a.lhs) > 0u;
+        for (uint32_t m = i + 1u; m < c_idx && !read_before_or_at_call; ++m) {
+          if (body[ss[m]].removed()) continue;
+          if (stmt_reads_ident(body[ss[m]].code, a.lhs)) read_before_or_at_call = true;
+        }
+        if (read_before_or_at_call) continue;
+
+        // Sound deadness proof:
+        // (a) Zero reads across the ENTIRE function
+        bool is_dead = !read_set.has(a.lhs);
+
+        // (b) Unconditional overwrite at the call itself (`lhs = fn(...)`) or within <= 16
+        //     straight-line same-indent statements after the call before any read/control-flow
+        if (!is_dead) {
+          if (call_assign.valid && call_assign.lhs.eq(a.lhs)) {
+            is_dead = true;
+          } else {
+            uint32_t fwd_end = (c_idx + 1u + kMaxForward < ss.len) ? (c_idx + 1u + kMaxForward) : ss.len;
+            for (uint32_t f = c_idx + 1u; f < fwd_end; ++f) {
+              const StyleRec& fr = body[ss[f]];
+              if (fr.removed()) continue;
+              if (fr.indent != call_indent) break;
+              if (!is_simple_stmt(fr) || starts_with_ctrl_kw(fr.code)) break;
+              AssignPair fa = c_parse_assign(fr.code);
+              if (fa.valid && fa.lhs.eq(a.lhs)) {
+                if (c_count_ident(fa.rhs, a.lhs) == 0u) is_dead = true;
+                break;
+              }
+              if (fa.valid) {
+                if (c_count_ident(fa.rhs, a.lhs) > 0u) break;
+              } else if (c_count_ident(fr.code, a.lhs) > 0u) {
+                break;
+              }
+            }
+          }
+        }
+
+        if (is_dead) {
+          r.set_removed(true);
+          changed = true;
+        }
+      }
+    }
+
     return changed;
   }
 
@@ -2403,7 +2592,7 @@ struct OptState {
             !dead_after(ss, i, a.lhs, 0u, 0u, cf_cache)) {
           continue;
         }
-        if (c_is_pure_expr(a.rhs)) {
+        if (c_is_pure_expr(a.rhs) && !has_atomic_builtin_call(a.rhs)) {
           r.set_removed(true);
           changed = true;
         } else {
@@ -2414,6 +2603,8 @@ struct OptState {
           }
         }
       }
+
+      changed = eliminate_dead_pre_call_stores() || changed;
 
       // Single literal assignment that dominates every read
       collect_stmt_idxs(ss);
@@ -2690,7 +2881,8 @@ struct OptState {
       uint32_t di = decl_order[oi];
       const DeclEntry& d = decls[di];
       Str name = d.name;
-      if (d.removed || !is_renameable_name(name) || sig.params.has(name)) continue;
+      if (d.removed || !is_renameable_name(name) || sig.params.has(name) ||
+          ctx.is_protected_dwarf_name(name)) continue;
 
       Str v{};
       for (;;) {

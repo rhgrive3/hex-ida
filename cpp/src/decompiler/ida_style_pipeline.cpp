@@ -88,16 +88,23 @@ static void collect_body_float_names(VolatileArena& a, const AVec<StyleRec>& bod
 }
 
 static Str rewrite_cmt_x2w(VolatileArena& a, Str cmt) {
-  // Match JS ida-expr-wasm-bridge.js: r.cmt.replace('// x', '// w')
-  int32_t pos = cmt.find_c("// x");
-  if (pos < 0) return cmt;
-  uint32_t p = static_cast<uint32_t>(pos);
-  char* buf = a.alloc_n<char>(cmt.n + 1u);
-  if (!buf) return cmt;
-  bytes_copy(buf, cmt.p, cmt.n);
-  buf[p + 3u] = 'w';
-  buf[cmt.n] = '\0';
-  return {buf, cmt.n};
+  // Only rewrite `// x<digit>` register comments (e.g. `// x0`), never `// xref` or `// xor`.
+  uint32_t off = 0u;
+  while (off + 4u < cmt.n) {
+    int32_t rel = cmt.slice(off, cmt.n).find_c("// x");
+    if (rel < 0) return cmt;
+    uint32_t p = off + static_cast<uint32_t>(rel);
+    if (p + 4u < cmt.n && is_digit(cmt.p[p + 4u])) {
+      char* buf = a.alloc_n<char>(cmt.n + 1u);
+      if (!buf) return cmt;
+      bytes_copy(buf, cmt.p, cmt.n);
+      buf[p + 3u] = 'w';
+      buf[cmt.n] = '\0';
+      return {buf, cmt.n};
+    }
+    off = p + 4u;
+  }
+  return cmt;
 }
 
 static bool is_uint64_param_type(Str t) {
@@ -438,25 +445,45 @@ bool call_stage_frame_drop(StyleCtx& ctx, AVec<StyleRec>& body) {
   return true;
 }
 
+static bool mask_raw_line(StyleCtx& ctx, Str trimmed, Str& out_code, Str& out_cmt,
+                          uint32_t& out_lit_start, uint16_t& out_lit_count);
+static Str unmask_rec_code(StyleCtx& ctx, const StyleRec& r);
+
 bool call_stage_frame_promote(StyleCtx& ctx, AVec<StyleRec>& body) {
   if (ctx.oom || body.len == 0u) return false;
   VolatileArena& a = ctx.a;
+  const uint32_t arena_mark = a.mark();
+  auto skip_on_oom = [&]() -> bool {
+    a.rewind(arena_mark);
+    ctx.oom = false;
+    hex_type_arena_reset_slot(HEX_ARENA_SLOT_VOLATILE_A);
+    return false;
+  };
 
   StrBuf text_buf{};
   HexFrameInRec* in_recs = a.alloc_n<HexFrameInRec>(body.len);
-  if (!in_recs) { ctx.oom = true; return false; }
+  uint8_t* unmasked_flags = a.alloc_zero<uint8_t>(body.len);
+  if (!in_recs || !unmasked_flags) return skip_on_oom();
 
   for (uint32_t i = 0u; i < body.len; ++i) {
     const StyleRec& r = body[i];
+    Str packed_code = r.code;
+    if (!r.blank() && !r.removed() && r.lit_count > 0u &&
+        r.code.find_c("scanf(") >= 0 && r.code.find_c("__hexlit") >= 0) {
+      Str expanded = unmask_rec_code(ctx, r);
+      if (ctx.oom || a.oom) return skip_on_oom();
+      packed_code = expanded;
+      unmasked_flags[i] = 1u;
+    }
     uint32_t c_off = text_buf.len;
-    if (!text_buf.push_str(a, r.code)) { ctx.oom = true; return false; }
+    if (!text_buf.push_str(a, packed_code)) return skip_on_oom();
     uint8_t fl = 0u;
     if (r.blank()) fl |= HEX_FRAME_IN_BLANK;
     if (r.removed()) fl |= HEX_FRAME_IN_REMOVED;
     // Match ida-frame-wasm-bridge.js:247 (only explicit kind==='decl')
     if (r.kind == HEX_STYLE_KIND_DECL) fl |= HEX_FRAME_IN_IS_DECL;
     in_recs[i].code_off = c_off;
-    in_recs[i].code_len = r.code.n;
+    in_recs[i].code_len = packed_code.n;
     in_recs[i].indent = clamp_u16_indent(r.indent);
     in_recs[i].flags = fl;
     in_recs[i].reserved = 0u;
@@ -468,7 +495,7 @@ bool call_stage_frame_promote(StyleCtx& ctx, AVec<StyleRec>& body) {
   HexFrameRecEdit* out_edits = a.alloc_n<HexFrameRecEdit>(edits_cap);
   HexFrameNewDecl* out_decls = a.alloc_n<HexFrameNewDecl>(decls_cap);
   char* out_str_buf = a.alloc_n<char>(str_cap);
-  if (!out_edits || !out_decls || !out_str_buf) { ctx.oom = true; return false; }
+  if (!out_edits || !out_decls || !out_str_buf) return skip_on_oom();
 
   uint32_t edit_count = 0u;
   uint32_t decl_count = 0u;
@@ -493,12 +520,20 @@ bool call_stage_frame_promote(StyleCtx& ctx, AVec<StyleRec>& body) {
   pa.out_str_len = &str_len;
   pa.out_sp_at = &sp_at;
   pa.out_sp_left = &sp_left;
+  pa.dwarf_str_buf = ctx.dwarf_str_buf;
+  pa.dwarf_str_len = ctx.dwarf_str_len;
+  pa.dwarf_vars = ctx.dwarf_vars;
+  pa.dwarf_var_count = ctx.dwarf_var_count;
+  pa.opt_flags = ctx.reexecutable() ? HEX_FRAME_OPT_REEXECUTABLE : 0u;
 
   int32_t rc = hex_frame_promote(&pa);
-  if (rc == 0) return false;
-  if (rc < 0 || edit_count > edits_cap || decl_count > decls_cap || str_len > str_cap) {
-    ctx.oom = true;
+  if (rc == 0) {
+    a.rewind(arena_mark);
     return false;
+  }
+  if (rc == -HEX_ERR_OOM) return skip_on_oom();
+  if (rc < 0 || edit_count > edits_cap || decl_count > decls_cap || str_len > str_cap) {
+    return skip_on_oom();
   }
 
   uint8_t* omit = a.alloc_zero<uint8_t>(body.len);
@@ -508,7 +543,21 @@ bool call_stage_frame_promote(StyleCtx& ctx, AVec<StyleRec>& body) {
     const HexFrameRecEdit& e = out_edits[i];
     if (e.rec_idx >= body.len) continue;
     if ((e.edit_flags & HEX_FRAME_EF_CODE) != 0u && span_ok(e.str_off, e.str_len, str_len)) {
-      body[e.rec_idx].code = {out_str_buf + e.str_off, e.str_len};
+      Str edited{out_str_buf + e.str_off, e.str_len};
+      if (unmasked_flags[e.rec_idx] != 0u) {
+        Str remasked_code{};
+        Str ignored_cmt{};
+        uint32_t new_lstart = 0u;
+        uint16_t new_lcnt = 0u;
+        if (!mask_raw_line(ctx, edited, remasked_code, ignored_cmt, new_lstart, new_lcnt)) {
+          return false;
+        }
+        body[e.rec_idx].code = remasked_code;
+        body[e.rec_idx].lit_start = new_lstart;
+        body[e.rec_idx].lit_count = new_lcnt;
+      } else {
+        body[e.rec_idx].code = edited;
+      }
     }
     if ((e.edit_flags & HEX_FRAME_EF_REMOVED) != 0u) {
       body[e.rec_idx].set_removed(true);
@@ -684,53 +733,76 @@ bool call_stage_expr_tidy(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open
   (void)close_rec;
   if (ctx.oom || body.len == 0u) return false;
   VolatileArena& a = ctx.a;
+  const uint32_t arena_mark = a.mark();
+  auto skip_on_oom = [&]() -> bool {
+    a.rewind(arena_mark);
+    hex_type_arena_reset_slot(HEX_ARENA_SLOT_VOLATILE_A);
+    return false;
+  };
 
   SigInfo now = parse_signature(a, sig_rec.code);
-  if (!now.valid) return false;
+  if (a.oom) return skip_on_oom();
+  if (!now.valid) {
+    a.rewind(arena_mark);
+    return false;
+  }
 
   StrBuf text_buf{};
+  StrBuf lit_text_buf{};
+  AVec<HexExprSpan> lits{};
   uint32_t sig_off = text_buf.len;
-  if (!text_buf.push_str(a, sig_rec.code)) { ctx.oom = true; return false; }
+  if (!text_buf.push_str(a, sig_rec.code)) return skip_on_oom();
   uint32_t ret_off = text_buf.len;
-  if (!text_buf.push_str(a, now.ret)) { ctx.oom = true; return false; }
+  if (!text_buf.push_str(a, now.ret)) return skip_on_oom();
 
   uint32_t pcnt = now.params.items.len;
   HexExprTidyKv* params_kv = pcnt > 0u ? a.alloc_n<HexExprTidyKv>(pcnt) : nullptr;
-  if (pcnt > 0u && !params_kv) { ctx.oom = true; return false; }
+  if (pcnt > 0u && !params_kv) return skip_on_oom();
   for (uint32_t i = 0u; i < pcnt; ++i) {
     params_kv[i].key_off = text_buf.len;
     params_kv[i].key_len = now.params.items[i].key.n;
-    if (!text_buf.push_str(a, now.params.items[i].key)) { ctx.oom = true; return false; }
+    if (!text_buf.push_str(a, now.params.items[i].key)) return skip_on_oom();
     params_kv[i].val_off = text_buf.len;
     params_kv[i].val_len = now.params.items[i].val.n;
-    if (!text_buf.push_str(a, now.params.items[i].val)) { ctx.oom = true; return false; }
+    if (!text_buf.push_str(a, now.params.items[i].val)) return skip_on_oom();
   }
 
   uint32_t gcnt = ctx.global_types.items.len;
   HexExprTidyKv* globals_kv = gcnt > 0u ? a.alloc_n<HexExprTidyKv>(gcnt) : nullptr;
-  if (gcnt > 0u && !globals_kv) { ctx.oom = true; return false; }
+  if (gcnt > 0u && !globals_kv) return skip_on_oom();
   for (uint32_t i = 0u; i < gcnt; ++i) {
     globals_kv[i].key_off = text_buf.len;
     globals_kv[i].key_len = ctx.global_types.items[i].key.n;
-    if (!text_buf.push_str(a, ctx.global_types.items[i].key)) { ctx.oom = true; return false; }
+    if (!text_buf.push_str(a, ctx.global_types.items[i].key)) return skip_on_oom();
     globals_kv[i].val_off = text_buf.len;
     globals_kv[i].val_len = ctx.global_types.items[i].val.n;
-    if (!text_buf.push_str(a, ctx.global_types.items[i].val)) { ctx.oom = true; return false; }
+    if (!text_buf.push_str(a, ctx.global_types.items[i].val)) return skip_on_oom();
   }
 
   HexExprTidyRec* in_recs = a.alloc_n<HexExprTidyRec>(body.len);
-  if (!in_recs) { ctx.oom = true; return false; }
+  if (!in_recs) return skip_on_oom();
   for (uint32_t i = 0u; i < body.len; ++i) {
     const StyleRec& r = body[i];
     uint32_t c_off = text_buf.len;
-    if (!text_buf.push_str(a, r.code)) { ctx.oom = true; return false; }
+    if (!text_buf.push_str(a, r.code)) return skip_on_oom();
     uint32_t m_off = 0u;
     uint16_t m_len = 0u;
     if (r.cmt.n > 0u) {
       m_off = text_buf.len;
       uint32_t cl = r.cmt.n > 65535u ? 65535u : r.cmt.n;
-      if (!text_buf.push_str(a, {r.cmt.p, cl})) { ctx.oom = true; return false; }
+      if (!text_buf.push_str(a, {r.cmt.p, cl})) return skip_on_oom();
       m_len = static_cast<uint16_t>(cl);
+    }
+    uint32_t lstart = lits.len;
+    uint16_t actual_lcnt = 0u;
+    if (r.lit_count > 0u && span_ok(r.lit_start, r.lit_count, ctx.lits_pool.len)) {
+      for (uint16_t k = 0u; k < r.lit_count; ++k) {
+        Str ls = ctx.lits_pool[r.lit_start + k];
+        uint32_t loff = lit_text_buf.len;
+        if (!lit_text_buf.push_str(a, ls)) return skip_on_oom();
+        if (!lits.push(a, HexExprSpan{loff, ls.n})) return skip_on_oom();
+        actual_lcnt++;
+      }
     }
     uint8_t fl = 0u;
     if (r.blank()) fl |= HEX_EXPR_REC_BLANK;
@@ -742,13 +814,16 @@ bool call_stage_expr_tidy(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open
     in_recs[i].cmt_len = m_len;
     in_recs[i].indent = clamp_u8_indent(r.indent);
     in_recs[i].flags = fl;
+    in_recs[i].lit_start = lstart;
+    in_recs[i].lit_count = actual_lcnt;
+    in_recs[i].lit_reserved = 0u;
   }
 
   uint32_t out_code_cap = text_buf.len * 2u + 32768u;
   uint32_t out_edits_cap = body.len * 2u + 64u;
   char* out_code_buf = a.alloc_n<char>(out_code_cap);
   HexExprTidyEdit* out_edits = a.alloc_n<HexExprTidyEdit>(out_edits_cap);
-  if (!out_code_buf || !out_edits) { ctx.oom = true; return false; }
+  if (!out_code_buf || !out_edits) return skip_on_oom();
   uint32_t edit_count = 0u;
 
   HexExprTidyArgs ea{};
@@ -769,10 +844,18 @@ bool call_stage_expr_tidy(StyleCtx& ctx, StyleRec& sig_rec, const StyleRec& open
   ea.out_edits = out_edits;
   ea.out_edits_cap = out_edits_cap;
   ea.out_edit_count = &edit_count;
+  ea.opt_flags = ctx.reexecutable() ? HEX_EXPR_OPT_REEXECUTABLE : 0u;
+  ea.lit_text_buf = lit_text_buf.data;
+  ea.lit_text_len = lit_text_buf.len;
+  ea.lits = lits.data;
+  ea.lit_count = lits.len;
 
   int32_t rc = hex_expr_tidy_function(&ea);
-  if (rc < 0 || edit_count > out_edits_cap) { ctx.oom = true; return false; }
-  if (edit_count == 0u) return false;
+  if (rc == -HEX_ERR_OOM || rc < 0 || edit_count > out_edits_cap) return skip_on_oom();
+  if (edit_count == 0u) {
+    a.rewind(arena_mark);
+    return false;
+  }
 
   for (uint32_t i = 0u; i < edit_count; ++i) {
     const HexExprTidyEdit& e = out_edits[i];
@@ -801,10 +884,19 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
                                  const StyleRec& close_rec, AVec<StyleRec>& body) {
   if (ctx.oom || body.len == 0u) return false;
   VolatileArena& a = ctx.a;
+  const uint32_t slot_cap = hex_type_arena_slot_cap(a.slot_id);
+  const uint32_t arena_mark = a.mark();
+  if (slot_cap > 0u && slot_cap - arena_mark < 65536u) return false;
+  auto skip_on_oom = [&]() -> bool {
+    a.rewind(arena_mark);
+    hex_type_arena_reset_slot(HEX_ARENA_SLOT_VOLATILE_A);
+    if (ctx.out_typedef_len) *ctx.out_typedef_len = 0u;
+    return false;
+  };
 
   // Build live list: full = [sig_rec, open_rec, ...live(body), close_rec]
   AVec<uint32_t> live_map{};
-  if (!live_map.reserve(a, body.len)) { ctx.oom = true; return false; }
+  if (!live_map.reserve(a, body.len)) return skip_on_oom();
   for (uint32_t i = 0u; i < body.len; ++i) {
     if (!body[i].removed()) live_map.push(a, i);
   }
@@ -814,7 +906,7 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
   StrBuf lit_text_buf{};
   AVec<HexPtrSpan> lits{};
   HexPtrInRec* in_recs = a.alloc_n<HexPtrInRec>(full_count);
-  if (!in_recs) { ctx.oom = true; return false; }
+  if (!in_recs) return skip_on_oom();
 
   auto pack_rec = [&](uint32_t dst_idx, const StyleRec& r, bool is_sig) -> bool {
     uint32_t c_off = text_buf.len;
@@ -843,22 +935,23 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
     return true;
   };
 
-  if (!pack_rec(0u, sig_rec, true) || !pack_rec(1u, open_rec, false)) {
-    ctx.oom = true;
-    return false;
-  }
+  if (!pack_rec(0u, sig_rec, true) || !pack_rec(1u, open_rec, false)) return skip_on_oom();
   for (uint32_t i = 0u; i < live_map.len; ++i) {
-    if (!pack_rec(2u + i, body[live_map[i]], false)) { ctx.oom = true; return false; }
+    if (!pack_rec(2u + i, body[live_map[i]], false)) return skip_on_oom();
   }
-  if (!pack_rec(full_count - 1u, close_rec, false)) { ctx.oom = true; return false; }
+  if (!pack_rec(full_count - 1u, close_rec, false)) return skip_on_oom();
 
   uint32_t edits_cap = full_count + 16u;
   uint32_t str_cap = text_buf.len * 2u + 32768u;
   HexPtrRecEdit* out_edits = a.alloc_n<HexPtrRecEdit>(edits_cap);
   char* out_str_buf = a.alloc_n<char>(str_cap);
-  if (!out_edits || !out_str_buf) { ctx.oom = true; return false; }
+  if (!out_edits || !out_str_buf) return skip_on_oom();
   uint32_t edit_count = 0u;
   uint32_t str_len = 0u;
+
+  uint32_t ptr_flags = HEX_PTR_OPT_FALLBACK_STRUCT;
+  if (ctx.reexecutable()) ptr_flags |= HEX_PTR_OPT_REEXECUTABLE;
+  if (ctx.opt_infer_structs()) ptr_flags |= HEX_PTR_OPT_INFER_STRUCTS;
 
   HexPtrRewriteArgs pa{};
   pa.text_buf = text_buf.data ? text_buf.data : "";
@@ -871,17 +964,25 @@ bool call_stage_pointers_rewrite(StyleCtx& ctx, StyleRec& sig_rec, const StyleRe
   pa.lit_count = lits.len;
   pa.global_strs = nullptr;
   pa.global_str_count = 0u;
-  pa.flags = HEX_PTR_OPT_FALLBACK_STRUCT;
+  pa.flags = ptr_flags;
   pa.out_edits = out_edits;
   pa.out_edits_cap = edits_cap;
   pa.out_str_buf = out_str_buf;
   pa.out_str_cap = str_cap;
   pa.out_edit_count = &edit_count;
   pa.out_str_len = &str_len;
+  pa.out_typedef_buf = ctx.out_typedef_buf;
+  pa.out_typedef_cap = ctx.out_typedef_cap;
+  pa.out_typedef_len = ctx.out_typedef_len;
 
   int32_t rc = hex_pointers_rewrite(&pa);
-  if (rc == 0) return false;
-  if (rc < 0 || edit_count > edits_cap || str_len > str_cap) { ctx.oom = true; return false; }
+  if (rc == 0) {
+    a.rewind(arena_mark);
+    return false;
+  }
+  if (rc == -HEX_ERR_OOM || rc < 0 || edit_count > edits_cap || str_len > str_cap) {
+    return skip_on_oom();
+  }
 
   for (uint32_t i = 0u; i < edit_count; ++i) {
     const HexPtrRecEdit& e = out_edits[i];
@@ -1164,6 +1265,16 @@ static bool validate_style_args(const HexStyleArgs* args) {
     if (!span_ok(kv.key_off, kv.key_len, args->kv_buf_len)) return false;
     if (!span_ok(kv.val_off, kv.val_len, args->kv_buf_len)) return false;
   }
+  if (args->dwarf_var_count > 0u) {
+    if (!args->dwarf_vars) return false;
+    if (args->dwarf_str_len > 0u && !args->dwarf_str_buf) return false;
+    for (uint32_t i = 0u; i < args->dwarf_var_count; ++i) {
+      const HexFrameDwarfVar& dv = args->dwarf_vars[i];
+      if (!span_ok(dv.name_off, dv.name_len, args->dwarf_str_len)) return false;
+      if (!span_ok(dv.type_off, dv.type_len, args->dwarf_str_len)) return false;
+    }
+  }
+  if (args->out_typedef_cap > 0u && (!args->out_typedef_buf || !args->out_typedef_len)) return false;
   return true;
 }
 
@@ -1375,6 +1486,16 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     if (!ctx.global_types.set(arena, k, v)) return -HEX_ERR_OOM;
   }
 
+  // Wire optional DWARF stack locals & typedef output buffer
+  ctx.dwarf_str_buf = args->dwarf_str_buf;
+  ctx.dwarf_str_len = args->dwarf_str_len;
+  ctx.dwarf_vars = args->dwarf_vars;
+  ctx.dwarf_var_count = args->dwarf_var_count;
+  ctx.out_typedef_buf = args->out_typedef_buf;
+  ctx.out_typedef_cap = args->out_typedef_cap;
+  ctx.out_typedef_len = args->out_typedef_len;
+  if (ctx.out_typedef_len) *ctx.out_typedef_len = 0u;
+
   AVec<StyleRec> prelude{};
   StyleRec sig_rec{};
   StyleRec open_rec{};
@@ -1573,8 +1694,8 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       body = expanded;
     }
 
-    // 3. Stage 1: structureStateMachine + structureLoops (direct in-WASM chaining)
-    if (!ctx.reexecutable() && ctx.opt_structure()) {
+    // 3. Stage 1: structureStateMachine (!reexecutable only, avoids goto expansion) + structureLoops
+    if (ctx.opt_structure()) {
       if (call_stage_structure_sm(ctx, sig, body)) {
         AVec<StyleRec> tmp{};
         if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;
@@ -1582,7 +1703,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       }
       if (ctx.check_oom()) return -HEX_ERR_OOM;
     }
-    if (!ctx.reexecutable() && ctx.opt_structure() && body.len <= 450u && !ctx.over_budget(body.len)) {
+    if (ctx.opt_structure() && body.len <= 2000u && !ctx.over_budget(body.len)) {
       if (call_stage_structure_loops(ctx, sig, body)) {
         AVec<StyleRec> tmp{};
         if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;
@@ -1595,11 +1716,13 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       return -HEX_ERR_OOM;
     }
 
-    // 4. Frame stages: dropStackProtector + promoteStackSlots
-    if (!ctx.reexecutable() && ctx.opt_promote_frame()) {
+    // 4. Frame stages: dropStackProtector (!reexecutable only) + promoteStackSlots
+    if (ctx.opt_promote_frame()) {
       refresh_decl_flags(body, ctx.body_indent);
-      call_stage_frame_drop(ctx, body);
-      if (ctx.check_oom()) return -HEX_ERR_OOM;
+      if (!ctx.reexecutable()) {
+        call_stage_frame_drop(ctx, body);
+        if (ctx.check_oom()) return -HEX_ERR_OOM;
+      }
       call_stage_frame_promote(ctx, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
     }
@@ -1626,7 +1749,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     }
 
     // 7. Stage: tidyExpressions
-    if (!ctx.reexecutable() && ctx.opt_tidy_expr() && !ctx.over_budget(body.len)) {
+    if (ctx.opt_tidy_expr() && !ctx.over_budget(body.len)) {
       bool tidy_changed = call_stage_expr_tidy(ctx, sig_rec, open_rec, close_rec, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
       if (tidy_changed) {
@@ -1641,7 +1764,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     }
 
     // 8. Stage: rewritePointers
-    if (!ctx.reexecutable() && body.len <= 450u && !ctx.over_budget(body.len)) {
+    if (body.len <= 1500u && !ctx.over_budget(body.len)) {
       bool ptr_changed = call_stage_pointers_rewrite(ctx, sig_rec, open_rec, close_rec, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
       if (ptr_changed) {
@@ -1658,6 +1781,14 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     // 9. Post-tidy polish (forward subst, copy prop, final cast polish, while(1) rewrite)
     run_post_tidy_polish(ctx, all_input_recs, sig_rec, sig, body, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
+
+    // 9b. P5-3 NEON 0-clear / uniform-byte constant store coalescing & P5-1 final paren cleanup
+    if (!ctx.over_budget(body.len)) {
+      coalesce_const_mem_stores(ctx, sig, body);
+      if (ctx.check_oom()) return -HEX_ERR_OOM;
+      strip_redundant_parens_post(ctx, body);
+      if (ctx.check_oom()) return -HEX_ERR_OOM;
+    }
     if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
                                all_input_recs, sig, renamed_float_names)) {
       return -HEX_ERR_OOM;
@@ -1750,7 +1881,7 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     run_post_names_ctrl(ctx, sig_rec, sig, body, renamed_float_names);
     if (ctx.check_oom()) return -HEX_ERR_OOM;
 
-    if (!ctx.reexecutable() && body.len <= 600u && !ctx.over_budget(raw_body_len)) {
+    if (body.len <= 600u && !ctx.over_budget(raw_body_len)) {
       call_stage_layout_polish(ctx, sig_rec, open_rec, close_rec, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
       compact_live_body(ctx, body);

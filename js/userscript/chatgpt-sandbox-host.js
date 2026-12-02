@@ -139,6 +139,11 @@ export function createChatGPTSandboxHost(options = {}) {
         signal: generationAbort.signal,
       });
       const transfer = protectedRuntimeSource.slice(0);
+      if (!token) throw stageError('runtime-transfer', 'Missing sandbox token for runtime transfer.');
+      // Security boundary: sandbox="allow-scripts allow-downloads" srcdoc iframe has an opaque
+      // 'null' origin, which per the HTML spec requires targetOrigin '*' for parent->child
+      // postMessage. Authenticated by generation + per-iframe sandboxToken (constant-time check)
+      // and SHA-256 runtime digest verification inside sandboxBootstrapSource.
       iframe.contentWindow.postMessage({
         type: SANDBOX_RUNTIME,
         protocol: EMBED_PROTOCOL,
@@ -159,6 +164,10 @@ export function createChatGPTSandboxHost(options = {}) {
       if (!isCurrent(currentGeneration)) { closePort(channel.port1); closePort(channel.port2); return; }
 
       const readyPromise = waitForEmbedReady(port, { nonce, timeoutMs: readyTimeoutMs, signal: generationAbort.signal });
+      if (!token || !nonce) throw stageError('handshake', 'Missing sandbox token or embed nonce.');
+      // Security boundary: opaque 'null'-origin sandboxed iframe requires targetOrigin '*'
+      // for initial MessageChannel port2 handoff. Authenticated by one-time embed nonce,
+      // generation, and per-iframe sandboxToken verified by the child before attaching port2.
       iframe.contentWindow.postMessage({
         type: 'hex.embed.attach',
         protocol: EMBED_PROTOCOL,

@@ -26,6 +26,12 @@ export const HEX_SIG_MATCH_PROLOGUE = 1;
 export const HEX_SIG_MATCH_FULL = 2;
 export const HEX_SIG_MATCH_AMBIGUOUS = 3;
 
+export const HEX_SIG_CAND_MATCH_NONE = 0;
+export const HEX_SIG_CAND_MATCH_FULL = 1;
+export const HEX_SIG_CAND_MATCH_PROLOGUE = 2;
+export const HEX_SIG_CAND_MATCH_TAIL_ONLY = 3;
+export const HEX_SIG_CAND_MATCH_VERSION_MASKED = 4;
+
 export const HEX_STRUCT_PASS_NONE = 0;
 export const HEX_STRUCT_PASS_STRING = 1;
 export const HEX_STRUCT_PASS_SYSCALL = 2;
@@ -40,6 +46,7 @@ export const HEX_STRUCT_GROUP_PASS = 1;
 export const HEX_STRUCT_GROUP_AMBIGUOUS = 2;
 
 const SIZEOF_MATCH_RESULT = 32;
+const SIZEOF_CANDIDATE = 16;
 const SIZEOF_BATCH_REQ = 16;
 const SIZEOF_STRUCT_REQ = 16;
 const SIZEOF_STRUCT_FEAT = 160;
@@ -100,7 +107,7 @@ export function hexsigStripArm64LandingPads(codeBytes, maxSkip = 2) {
     noteFallback('wasm_exception');
     return 0;
   } finally {
-    ex.hex_engine_scratch_reset();
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
   }
 }
 
@@ -135,7 +142,7 @@ export function hexsigNormalizeArm64Ex(codeBytes, flags = HEX_SIG_FLAG_CROSS_TOO
   } catch {
     return noteFallback('wasm_exception');
   } finally {
-    ex.hex_engine_scratch_reset();
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
   }
 }
 
@@ -270,7 +277,7 @@ export function hexsigMatchBatch(
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      ex.hex_engine_scratch_reset();
+      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
     }
   }
 
@@ -417,7 +424,7 @@ export function hexsigExtractArm64StructFeaturesBatch(
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      ex.hex_engine_scratch_reset();
+      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
     }
   }
 
@@ -528,7 +535,7 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
     } catch {
       return noteFallback('wasm_exception');
     } finally {
-      ex.hex_engine_scratch_reset();
+      try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
     }
   }
 
@@ -544,4 +551,66 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
     scores: allScores,
     group: { bestIdx, bestScoreX1000: bestScore, marginX1000, status },
   };
+}
+
+export function hexsigMatchFnCandidates(
+  codeBytes,
+  {
+    funcSize = 0,
+    arch = HEX_SIG_ARCH_ARM64,
+    flags = HEX_SIG_FLAG_CROSS_TOOLCHAIN | HEX_SIG_FLAG_STRIP_LANDING_PADS | HEX_SIG_FLAG_SHORT_STUB_GUARD | HEX_SIG_FLAG_HASH_PREFILTER,
+    minConfidence = 0,
+    maxCandidates = 8,
+  } = {},
+) {
+  if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4) return [];
+  const ex = getExportsSafe();
+  if (!ex || typeof ex.hex_hexsig_match_fn_candidates !== 'function') {
+    return noteFallback('wasm_unavailable');
+  }
+  const len = Math.min(codeBytes.length, MAX_SCRATCH_BATCH_BYTES - 1024);
+  const cap = Math.max(1, Math.min(8, maxCandidates | 0));
+  ex.hex_engine_scratch_reset();
+  try {
+    const codePtr = ex.hex_engine_scratch_alloc(len) >>> 0;
+    const outPtr = ex.hex_engine_scratch_alloc(cap * SIZEOF_CANDIDATE) >>> 0;
+    if (!codePtr || !outPtr) {
+      return noteFallback('scratch_oom');
+    }
+    new Uint8Array(ex.memory.buffer, codePtr, len).set(codeBytes.subarray(0, len));
+    const count = ex.hex_hexsig_match_fn_candidates(
+      codePtr,
+      len >>> 0,
+      (funcSize >>> 0),
+      arch >>> 0,
+      flags >>> 0,
+      minConfidence >>> 0,
+      cap >>> 0,
+      outPtr,
+      cap >>> 0,
+    ) >>> 0;
+    if (count === 0xffffffff) {
+      return noteFallback('match_candidates_err');
+    }
+    const n = Math.min(count, cap);
+    const dv = new DataView(ex.memory.buffer, outPtr, n * SIZEOF_CANDIDATE);
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const o = i * SIZEOF_CANDIDATE;
+      out[i] = {
+        nameOff: dv.getUint32(o + 0, true),
+        nameLen: dv.getUint32(o + 4, true),
+        confidence: dv.getUint16(o + 8, true),
+        matchKind: dv.getUint8(o + 10),
+        prologueLen: dv.getUint8(o + 11),
+        entryIndex: dv.getUint32(o + 12, true),
+      };
+    }
+    recordWasmCall(DOMAIN);
+    return out;
+  } catch {
+    return noteFallback('wasm_exception');
+  } finally {
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
+  }
 }

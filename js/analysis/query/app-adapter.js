@@ -31,6 +31,7 @@ const DECOMPILER_QUERY_OPTION_KEYS = Object.freeze([
   'renderProvenanceBindingBudget',
   'dwarfTypes',
   'functionDwarfTypes',
+  'dwarfGlobals',
 ]);
 
 const normalizeObjcSyntax = (v) => (v === 'c' ? 'c' : 'objc');
@@ -1663,6 +1664,7 @@ export function createAppAnalysisQueryAdapter(app) {
       name:name ?? undefined, functionPrototype:resolveUserFunctionPrototype(app?.notes?.types, range.start, symbols?.functionPrototypeAt?.(range.start) ?? null),
       dwarfTypes:symbols?.dwarfTypes?.size ? symbols.allDwarfTypes() : null,
       functionDwarfTypes:symbols?.functionDwarfTypesAt?.(range.start) ?? null,
+      dwarfGlobals:symbols?.dwarfGlobals?.size ? symbols.allDwarfGlobals() : null,
       completeness:requestedCompleteness, signal:options.signal ?? null,
       onIdentityProgress:options.onIdentityProgress ?? options.onProgress,
     });
@@ -1705,10 +1707,12 @@ export function createAppAnalysisQueryAdapter(app) {
           entry.__settled=false;
           entry.buildPromise.then(()=>{entry.__settled=true;},()=>{entry.__settled=true;});
         }
-        let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
-        const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
         const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
-        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && isCxxMangledSymbol(fnSymQuick));
+        // Small binaries always wait for the C++ index: it is cheap there, and
+        // skipping it made the same function decompile differently depending
+        // on timing (a non-mangled method lost its vtable-proven receiver type).
+        // Large binaries keep the non-blocking path.
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || !isLargeBinary;
         if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);
@@ -2233,6 +2237,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
       const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
       const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
+      const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
       const postCxxKey = cxxIndexCacheKey(app, options);
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
@@ -2257,6 +2262,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(functionPrototype ? { functionPrototype } : {}),
         ...(dwarfTypes ? { dwarfTypes } : {}),
         ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
+        ...(dwarfGlobals ? { dwarfGlobals } : {}),
         ...(returnsValue ? { returnsValue } : {}),
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
@@ -2390,6 +2396,7 @@ export function createAppAnalysisQueryAdapter(app) {
           const archOptions = architectureDecompilerOptions(app, result.value.model, result.value, options);
           const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
           const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
+          const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
           producer = decompile(result.value.model, {
             ...imageOptions,
             ...archOptions,
@@ -2402,6 +2409,7 @@ export function createAppAnalysisQueryAdapter(app) {
             ...(functionPrototype ? { functionPrototype } : {}),
             ...(dwarfTypes ? { dwarfTypes } : {}),
             ...(functionDwarfTypes ? { functionDwarfTypes } : {}),
+            ...(dwarfGlobals ? { dwarfGlobals } : {}),
             ...(returnsValue ? { returnsValue } : {}),
             ...(projectionIr ? { ir:projectionIr } : {}),
             ...(cxxEvidence ? { cxxEvidence } : {}),

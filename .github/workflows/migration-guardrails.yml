@@ -30,6 +30,9 @@ on:
       - '.github/workflows/migration-guardrails.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: migration-guardrails-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

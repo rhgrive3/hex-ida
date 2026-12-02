@@ -774,6 +774,8 @@ function compilePackFromSig(spec, sigPath, outDir) {
   return {
     packId: spec.packId,
     file: outFile,
+    license: 'LGPL-3.0',
+    licenseNotice: 'Derived from third_party/rizin-sigdb (LGPL-3.0); separate opt-in signature pack — do not bundle into proprietary builds without LGPL-3.0 compliance.',
     sourceSig: spec.file,
     libName: parsed.libName,
     vendor: spec.vendor,
@@ -1014,9 +1016,14 @@ function compileIosArm64MachoPack({ sigDir, iosObjDir, outDir }) {
   const outFile = 'ios-arm64-macho.hsig1.gz';
   fs.writeFileSync(path.join(outDir, outFile), gzBlob);
 
+  const includesRizinSigdb = sigExtracted > 0;
   return {
     packId: 'ios-arm64-macho',
     file: outFile,
+    license: includesRizinSigdb ? 'LGPL-3.0' : 'All-Rights-Reserved',
+    ...(includesRizinSigdb ? {
+      licenseNotice: 'Includes signatures derived from third_party/rizin-sigdb (LGPL-3.0); separate opt-in signature pack — do not bundle into proprietary builds without LGPL-3.0 compliance.',
+    } : {}),
     sourceSig: 'ios_arm64_crypto.o + ios_arm64e_pac_crypto.o + aarch64-compiler-rt',
     libName: 'iOS ARM64 / ARM64e Mach-O Crypto & Runtime',
     vendor: 'apple-ios-macho',
@@ -1086,9 +1093,14 @@ export function runImportRizinSigdb({
     }
   }
 
+  const hasLgplPacks = packs.some((p) => p.license === 'LGPL-3.0');
   const manifest = {
     schema: 'hex-hexsig-hub/v1',
     format: 'HSIG1',
+    license: hasLgplPacks ? 'LGPL-3.0' : 'All-Rights-Reserved',
+    licenseNotice: hasLgplPacks
+      ? 'Contains LGPL-3.0 packs derived from third_party/rizin-sigdb; distribute separately from proprietary All-Rights-Reserved builds unless LGPL-3.0 compliant.'
+      : 'Proprietary All-Rights-Reserved build (no LGPL-3.0 packs included).',
     generatedAt: new Date().toISOString(),
     totalExtracted,
     totalEntries,

@@ -81,6 +81,10 @@ typedef enum HexStackAccessKind {
 
 static const uint32_t HEX_STACK_ACCESS_FLAG_NONE = 0u;
 static const uint32_t HEX_STACK_ACCESS_FLAG_ESCAPED = 1u << 0;
+static const uint32_t HEX_STACK_ACCESS_FLAG_INDEXED = 1u << 1;
+static const uint32_t HEX_STACK_ACCESS_FLAG_RANGE_BUFFER = 1u << 2;
+static const uint32_t HEX_STACK_ACCESS_FLAG_RETURNED_ADDR = 1u << 3;
+static const uint32_t HEX_STACK_ACCESS_FLAG_DYNAMIC_SP = 1u << 4;
 
 static const uint16_t HEX_STACK_WEB_FLAG_NONE = 0u;
 static const uint16_t HEX_STACK_WEB_FLAG_ESCAPED = 1u << 0;
@@ -89,6 +93,15 @@ static const uint16_t HEX_STACK_WEB_FLAG_WIDTH_MISMATCH = 1u << 2;
 static const uint16_t HEX_STACK_WEB_FLAG_MULTI_DEF = 1u << 3;
 static const uint16_t HEX_STACK_WEB_FLAG_CROSS_BLOCK = 1u << 4;
 static const uint16_t HEX_STACK_WEB_FLAG_PARTIAL_OVERLAP = 1u << 5;
+static const uint16_t HEX_STACK_WEB_FLAG_BYREF_SCALAR = 1u << 6;
+static const uint16_t HEX_STACK_WEB_FLAG_ARRAY_BUFFER = 1u << 7;
+static const uint16_t HEX_STACK_WEB_FLAG_TYPED_ARRAY = 1u << 8;
+static const uint16_t HEX_STACK_WEB_FLAG_STRUCT_LOCAL = 1u << 9;
+// Encoded scalar element width for HEX_STACK_WEB_FLAG_TYPED_ARRAY in bits [12:10]:
+// 0 = none, 1 = 1B, 2 = 2B, 3 = 4B, 4 = 8B, 5 = 16B.
+static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_SHIFT = 10u;
+static const uint16_t HEX_STACK_WEB_ELEM_WIDTH_MASK = static_cast<uint16_t>(0x7u << 10u);
+static const uint16_t HEX_STACK_WEB_FLAG_INIT_STORE = 1u << 13;
 
 typedef struct HEX_ALIGN8 HexStackAccessIn {
   uint32_t inst_idx;      // +0x00: Linear/RPO instruction index

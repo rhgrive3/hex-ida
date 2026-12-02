@@ -258,6 +258,7 @@ __attribute__((noinline)) static bool is_pure_expr(Str e) {
     uint32_t j = i;
     while (j < e.n && is_ws(e.p[j])) ++j;
     if (j < e.n && e.p[j] == '(') {
+      if (name.n >= 9u && str_eq({name.p, 9u}, "__atomic_", 9u)) return false;
       if (!is_pure_helper(name) && !is_neon_intrinsic_name(name) && !is_type_word(name)) return false;
     }
   }
@@ -980,6 +981,13 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
       if ((prev == ',' || prev == '(') && after.n > 0 && (after.p[0] == ',' || after.p[0] == ')') &&
           !has_top_level_comma(inner) && inner.p[0] != '{') {
         unwrap = true;
+      }
+      // 1b. Whole RHS of assignment `x = (expr);` or `return (expr);`
+      if (!unwrap && after.n > 0 && after.p[0] == ';' && !has_top_level_comma(inner) && inner.p[0] != '{') {
+        bool rhs_eq = (prev == '=' && !(before.n >= 2 && (before.p[before.n - 2] == '=' || before.p[before.n - 2] == '!' || before.p[before.n - 2] == '<' || before.p[before.n - 2] == '>')));
+        if (rhs_eq || ends_with_kw(before, "return")) {
+          unwrap = true;
+        }
       }
       // 2. Ternary condition `(cmp) ? a : b`
       if (!unwrap && after.n > 0 && after.p[0] == '?' && !has_ternary_unsafe_char(inner)) {

@@ -36,7 +36,8 @@ static void test_pure_tail_call_thunk() {
   hex::Arena arena;
   arena.init_fixed(mem, sizeof(mem));
 
-  // mov w1, #1 ; b #0x1000ed8bc (external)
+  // mov w1, #1 ; b #0x1000ed8bc (external): intentionally returns HEX_ERR_UNSUPPORTED
+  // so tail-call thunks fall through to arm64_general_emit instead of dropping the tail call.
   const uint32_t words[2] = {0x52800021u, 0x17ffffccu};
   const char* text = nullptr;
   uint32_t text_len = 0u;
@@ -45,8 +46,7 @@ static void test_pure_tail_call_thunk() {
   const HexStatus st = hex::decompiler::passes::try_emit_arm64_global_thunk(
       words, 2u, 0x1000ed98cULL, "sub_1000ed98c", 13u, 0u,
       arena, &text, &text_len, &lm, &lm_count);
-  assert(st == HEX_OK);
-  assert(std::strcmp(text, "void sub_1000ed98c(void)\n{\n}") == 0);
+  assert(st == HEX_ERR_UNSUPPORTED);
 
   // Guard: reading x0 before definition must return HEX_ERR_UNSUPPORTED
   arena.reset();
@@ -130,11 +130,11 @@ static void test_security_and_parity_regressions() {
   }
   // 6) Unnamed fallback function uses uppercase hex (sub_100ABC)
   {
-    const uint32_t words[2] = {0x52800021u, 0x14000400u};
+    const uint32_t words[3] = {0x90000000u | (1u << 29u), 0x91000000u, 0xd65f03c0u};
     arena.reset();
     assert(hex::decompiler::passes::try_emit_arm64_global_thunk(
-               words, 2u, 0x100abcULL, nullptr, 0u, 0u, arena, &text, &text_len, &lm, &lm_count) == HEX_OK);
-    assert(std::strcmp(text, "void sub_100ABC(void)\n{\n}") == 0);
+               words, 3u, 0x100abcULL, nullptr, 0u, 0u, arena, &text, &text_len, &lm, &lm_count) == HEX_OK);
+    assert(text != nullptr && std::strstr(text, "uint64 sub_100ABC(void)") != nullptr);
   }
 }
 

@@ -233,6 +233,7 @@ enum {
   HEX_SIG_ENTRY_HAS_TAIL_CRC  = 1u << 1,
   HEX_SIG_ENTRY_VENDOR_LIB    = 1u << 2,
   HEX_SIG_ENTRY_CRYPTO_LIB    = 1u << 3,
+  HEX_SIG_ENTRY_VERSION_MASKED = 1u << 4,
 };
 
 enum {
@@ -570,6 +571,40 @@ HexStatus hex_lsda_parse(
     uint32_t max_sites,
     HexLsdaAction* out_actions,
     uint32_t max_actions);
+
+
+typedef enum HexSigMatchKind {
+  HEX_SIG_CAND_MATCH_NONE           = 0u,
+  HEX_SIG_CAND_MATCH_FULL           = 1u,
+  HEX_SIG_CAND_MATCH_PROLOGUE       = 2u,
+  HEX_SIG_CAND_MATCH_TAIL_ONLY      = 3u,
+  HEX_SIG_CAND_MATCH_VERSION_MASKED = 4u,
+} HexSigMatchKind;
+
+typedef struct HexSigCandidate {
+  uint32_t name_off;
+  uint32_t name_len;
+  uint16_t confidence;
+  uint8_t match_kind;
+  uint8_t prologue_len;
+  uint32_t entry_index;
+} HexSigCandidate;
+
+#ifdef __cplusplus
+static_assert(sizeof(HexSigCandidate) == 16, "HexSigCandidate must be 16 bytes");
+#endif
+
+HEX_WASM_EXPORT("hex_hexsig_match_fn_candidates")
+uint32_t hex_hexsig_match_fn_candidates(
+    const uint8_t* fn_bytes,
+    uint32_t fn_bytes_len,
+    uint32_t func_size,
+    uint32_t arch,
+    uint32_t flags,
+    uint32_t min_confidence,
+    uint32_t max_candidates,
+    HexSigCandidate* out_candidates,
+    uint32_t out_cap_count);
 
 #ifdef __cplusplus
 }

@@ -790,7 +790,7 @@ function validateMappedRange(label, address, size, fileOffset, fileSize, image) 
 
 function validateSectionRange(label, saddr, ssize, fileOffset, fileSize, seg, image, zeroFill, sflags = 0) {
   if (saddr < seg.address || saddr > seg.address + seg.size || ssize > seg.address + seg.size - saddr) throw new Error(`${label} VM range escapes parent segment`);
-  if (!zeroFill) {
+  if (!zeroFill && fileSize > 0n) {
     if (fileOffset < seg.fileOffset || fileOffset > seg.fileOffset + seg.fileSize || fileSize > seg.fileOffset + seg.fileSize - fileOffset) throw new Error(`${label} file range escapes parent segment`);
     // #8962 — Parent-segment byte provenance is authoritative for ordinary
     // file-backed sections. A section in a file-backed parent segment must
@@ -2110,9 +2110,42 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     }
   }
 
-  if (!take({ objects:candCount*2, operations:candCount, estimatedHeapBytes:candCount*256 }, 'output')) return;
   const baseSafe = imageBase >= 0n && imageBase <= MAX_SAFE_BIGINT - 0xffffffffn;
   const baseNum = baseSafe ? Number(imageBase) : 0;
+
+  // Decode LSDA index entries delimited by adjacent first-level `lsdaOff` pointers.
+  const lsdaEntries = [];
+  const lsdaByFuncOffset = new Map();
+  const lsdaByFunction = new Map();
+  for (let i = 0; i < indexCount - 1; i++) {
+    const lsdaStart = indexes[i].lsdaOff;
+    const lsdaEnd = indexes[i + 1].lsdaOff;
+    if (!lsdaStart || !lsdaEnd || lsdaEnd <= lsdaStart || lsdaEnd > fileSize) continue;
+    const pairCount = Math.floor((lsdaEnd - lsdaStart) / 8);
+    if (pairCount <= 0) continue;
+    if (!take({ inputBytes: pairCount * 8, records: pairCount, operations: pairCount, estimatedHeapBytes: pairCount * 48 }, 'lsda')) return;
+    for (let k = 0; k < pairCount; k++) {
+      const at = fileOff + lsdaStart + k * 8;
+      const fnOff = r.u32(at);
+      const lsdaTargetOff = r.u32(at + 4);
+      if (lsdaTargetOff === 0) continue;
+      const functionStart = baseSafe ? BigInt(baseNum + fnOff) : imageBase + BigInt(fnOff);
+      const lsda = baseSafe ? BigInt(baseNum + lsdaTargetOff) : imageBase + BigInt(lsdaTargetOff);
+      if (!lsdaByFuncOffset.has(fnOff)) {
+        lsdaByFuncOffset.set(fnOff, lsda);
+        lsdaByFunction.set(functionStart, lsda);
+      }
+      lsdaEntries.push({
+        functionStart,
+        functionOffset: fnOff,
+        lsda,
+        lsdaOffset: lsdaTargetOff,
+        pageIndex: i,
+      });
+    }
+  }
+
+  if (!take({ objects:candCount*2, operations:candCount, estimatedHeapBytes:candCount*256 }, 'output')) return;
   const unwindEntries = image.unwindEntries;
   const functions = image.functions;
   let lastPrimaryStart = 0n;
@@ -2123,6 +2156,7 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
     const end = baseSafe ? BigInt(baseNum + endOff) : imageBase + BigInt(endOff);
     const sizeBytes = endOff - startOff;
     const ownerIdx = ownerIdxByEntry[i];
+    const lsda = lsdaByFuncOffset.get(startOff);
     if (ownerIdx < 0) {
       lastPrimaryStart = start;
       unwindEntries.push({
@@ -2131,6 +2165,7 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
         sizeBytes,
         primary: true,
         source: 'compact-unwind',
+        ...(lsda !== undefined ? { lsda } : {}),
       });
       functions.push(functionSeed(start, UNWIND_SEED_OPTS));
     } else {
@@ -2141,10 +2176,15 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
         primary: false,
         ownerStart: lastPrimaryStart,
         source: 'compact-unwind',
+        ...(lsda !== undefined ? { lsda } : {}),
       });
     }
   }
   status.recovered = candCount;
+  status.lsdaCount = lsdaEntries.length;
+  status.lsdaEntries = lsdaEntries;
+  status.lsdaByFunction = lsdaByFunction;
+  image.unwindLsdaEntries = lsdaEntries;
 }
 
 

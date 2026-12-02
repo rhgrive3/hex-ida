@@ -1,6 +1,72 @@
 #include "hex_deobf.hpp"
 
+#include <limits.h>
+
 namespace {
+
+static constexpr HexArm64EmuFault kFaultUninitRead = HEX_ARM64_FAULT_MEM_OOB;
+
+struct EmuInitShadow {
+  const HexArm64EmuState* key = nullptr;
+  uint32_t gpr_init_mask = 0u;
+  bool nzcv_known = false;
+  uint64_t shadow_x[31] = {};
+  uint32_t shadow_nzcv = 0u;
+  uint8_t shadow_stack[HEX_ARM64_EMU_STACK_SIZE] = {};
+  uint8_t stack_init[HEX_ARM64_EMU_STACK_SIZE / 8u] = {};
+};
+
+static constexpr uint32_t kShadowSlots = 16u;
+EmuInitShadow g_shadows[kShadowSlots];
+uint32_t g_shadow_next = 0u;
+
+EmuInitShadow* find_shadow(const HexArm64EmuState* s) {
+  for (uint32_t i = 0u; i < kShadowSlots; ++i) {
+    if (g_shadows[i].key == s) return &g_shadows[i];
+  }
+  return nullptr;
+}
+
+EmuInitShadow* alloc_shadow(const HexArm64EmuState* s) {
+  EmuInitShadow* slot = find_shadow(s);
+  if (slot == nullptr) {
+    slot = &g_shadows[g_shadow_next % kShadowSlots];
+    ++g_shadow_next;
+  }
+  slot->key = s;
+  slot->gpr_init_mask = (1u << 30) | (1u << 31);  // LR (x30) and SP initialized at entry
+  slot->nzcv_known = false;
+  for (uint32_t i = 0u; i < 31u; ++i) slot->shadow_x[i] = 0ULL;
+  slot->shadow_x[30] = HEX_ARM64_EMU_SENTINEL_LR;
+  slot->shadow_nzcv = 0u;
+  for (uint32_t i = 0u; i < HEX_ARM64_EMU_STACK_SIZE; ++i) {
+    slot->shadow_stack[i] = 0u;
+  }
+  for (uint32_t i = 0u; i < (HEX_ARM64_EMU_STACK_SIZE / 8u); ++i) {
+    slot->stack_init[i] = 0u;
+  }
+  return slot;
+}
+
+// Detect direct external writes to state->x[i] or state->nzcv made after hex_arm64_emu_init.
+void sync_external_writes(const HexArm64EmuState* s, EmuInitShadow* sh) {
+  for (uint32_t i = 0u; i < 31u; ++i) {
+    if (s->x[i] != sh->shadow_x[i]) {
+      sh->shadow_x[i] = s->x[i];
+      sh->gpr_init_mask |= (1u << i);
+    }
+  }
+  if (s->nzcv != sh->shadow_nzcv) {
+    sh->shadow_nzcv = s->nzcv;
+    sh->nzcv_known = true;
+  }
+  for (uint32_t i = 0u; i < HEX_ARM64_EMU_STACK_SIZE; ++i) {
+    if (s->stack[i] != sh->shadow_stack[i]) {
+      sh->shadow_stack[i] = s->stack[i];
+      sh->stack_init[i >> 3u] |= static_cast<uint8_t>(1u << (i & 7u));
+    }
+  }
+}
 
 inline int64_t sign_extend(uint64_t val, uint32_t bits) {
   const uint32_t shift = 64u - bits;
@@ -26,23 +92,43 @@ inline void write_le_bytes(uint8_t* p, uint32_t width, uint64_t v) {
   }
 }
 
-inline uint64_t read_gpr(const HexArm64EmuState* s, uint32_t reg, bool sp_mode, bool is64) {
+inline bool read_gpr(const HexArm64EmuState* s, const EmuInitShadow* sh,
+                     uint32_t reg, bool sp_mode, bool is64, uint64_t& out) {
   uint64_t v = 0ULL;
   if (reg == 31u) {
-    v = sp_mode ? s->sp : 0ULL;
+    if (!sp_mode) {
+      out = 0ULL;
+      return true;
+    }
+    if (((sh->gpr_init_mask >> 31u) & 1u) == 0u) return false;
+    v = s->sp;
   } else {
+    if (((sh->gpr_init_mask >> reg) & 1u) == 0u) return false;
     v = s->x[reg];
   }
-  return is64 ? v : (v & 0xFFFFFFFFULL);
+  out = is64 ? v : (v & 0xFFFFFFFFULL);
+  return true;
 }
 
-inline void write_gpr(HexArm64EmuState* s, uint32_t reg, uint64_t val, bool sp_mode, bool is64) {
+inline void write_gpr(HexArm64EmuState* s, EmuInitShadow* sh,
+                      uint32_t reg, uint64_t val, bool sp_mode, bool is64) {
   const uint64_t masked = is64 ? val : (val & 0xFFFFFFFFULL);
   if (reg == 31u) {
-    if (sp_mode) s->sp = masked;
+    if (sp_mode) {
+      s->sp = masked;
+      sh->gpr_init_mask |= (1u << 31u);
+    }
   } else {
     s->x[reg] = masked;
+    sh->shadow_x[reg] = masked;
+    sh->gpr_init_mask |= (1u << reg);
   }
+}
+
+inline void set_nzcv(HexArm64EmuState* s, EmuInitShadow* sh, uint32_t nzcv) {
+  s->nzcv = nzcv;
+  sh->shadow_nzcv = nzcv;
+  sh->nzcv_known = true;
 }
 
 inline uint64_t shift_reg(uint64_t v, uint32_t shift_type, uint32_t amount, bool is64) {
@@ -188,7 +274,8 @@ bool mem_can_write(const HexArm64EmuState* s, uint64_t addr, uint32_t width) {
   return false;
 }
 
-bool mem_read(const HexArm64EmuState* s, const uint8_t* code_ptr, uint32_t code_len,
+bool mem_read(const HexArm64EmuState* s, const EmuInitShadow* sh,
+              const uint8_t* code_ptr, uint32_t code_len,
               uint64_t addr, uint32_t width, uint64_t& out_val) {
   if (width == 0u || width > 8u) return false;
   if (addr >= s->stack_base && addr < s->stack_top && (s->stack_top - addr) >= width) {
@@ -196,6 +283,12 @@ bool mem_read(const HexArm64EmuState* s, const uint8_t* code_ptr, uint32_t code_
     if (off64 <= static_cast<uint64_t>(HEX_ARM64_EMU_STACK_SIZE) &&
         static_cast<uint64_t>(width) <= static_cast<uint64_t>(HEX_ARM64_EMU_STACK_SIZE) - off64) {
       const uint32_t off = static_cast<uint32_t>(off64);
+      for (uint32_t i = 0u; i < width; ++i) {
+        const uint32_t b = off + i;
+        if ((sh->stack_init[b >> 3u] & static_cast<uint8_t>(1u << (b & 7u))) == 0u) {
+          return false;
+        }
+      }
       out_val = read_le_bytes(s->stack + off, width);
       return true;
     }
@@ -210,11 +303,39 @@ bool mem_read(const HexArm64EmuState* s, const uint8_t* code_ptr, uint32_t code_
   return false;
 }
 
-bool mem_write(HexArm64EmuState* s, uint64_t addr, uint32_t width, uint64_t val) {
+bool mem_write(HexArm64EmuState* s, EmuInitShadow* sh, uint64_t addr, uint32_t width, uint64_t val) {
   if (!mem_can_write(s, addr, width)) return false;
   const uint32_t off = static_cast<uint32_t>(addr - s->stack_base);
   write_le_bytes(s->stack + off, width, val);
+  for (uint32_t i = 0u; i < width; ++i) {
+    const uint32_t b = off + i;
+    sh->shadow_stack[b] = s->stack[b];
+    sh->stack_init[b >> 3u] |= static_cast<uint8_t>(1u << (b & 7u));
+  }
   return true;
+}
+
+inline uint32_t bswap32(uint32_t v) {
+  return ((v & 0x000000FFu) << 24) |
+         ((v & 0x0000FF00u) << 8) |
+         ((v & 0x00FF0000u) >> 8) |
+         ((v & 0xFF000000u) >> 24);
+}
+
+inline uint64_t bswap64(uint64_t v) {
+  return (static_cast<uint64_t>(bswap32(static_cast<uint32_t>(v))) << 32) |
+         static_cast<uint64_t>(bswap32(static_cast<uint32_t>(v >> 32)));
+}
+
+inline uint64_t rev16_val(uint64_t v, bool is64) {
+  const uint32_t count = is64 ? 4u : 2u;
+  uint64_t out = 0ULL;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const uint64_t h = (v >> (i * 16u)) & 0xFFFFULL;
+    const uint64_t sw = ((h & 0xFFULL) << 8) | ((h >> 8) & 0xFFULL);
+    out |= (sw << (i * 16u));
+  }
+  return out;
 }
 
 HexStatus set_fault(HexArm64EmuState* s, HexArm64EmuFault fault, HexStatus status) {
@@ -226,6 +347,20 @@ HexStatus set_fault(HexArm64EmuState* s, HexArm64EmuFault fault, HexStatus statu
 }  // namespace
 
 extern "C" {
+
+// Internal helper for C++ callers (e.g. deobf_eval_arm64.cpp) that explicitly seed
+// GPRs including 0ULL values without changing HexArm64EmuState ABI layout.
+void hex_arm64_emu_mark_gpr_init(const HexArm64EmuState* state, uint32_t reg_mask) {
+  if (state == nullptr) return;
+  EmuInitShadow* sh = find_shadow(state);
+  if (sh == nullptr) sh = alloc_shadow(state);
+  sh->gpr_init_mask |= reg_mask;
+  for (uint32_t i = 0u; i < 31u; ++i) {
+    if (((reg_mask >> i) & 1u) != 0u) {
+      sh->shadow_x[i] = state->x[i];
+    }
+  }
+}
 
 HEX_WASM_EXPORT("hex_arm64_emu_init")
 HexStatus hex_arm64_emu_init(
@@ -250,6 +385,7 @@ HexStatus hex_arm64_emu_init(
   for (uint32_t i = 0u; i < HEX_ARM64_EMU_STACK_SIZE; ++i) {
     state->stack[i] = 0u;
   }
+  alloc_shadow(state);
   return HEX_OK;
 }
 
@@ -262,6 +398,12 @@ HexStatus hex_arm64_emu_step(
   if (state->halted != 0u) {
     return (state->fault_code == HEX_ARM64_FAULT_HALTED_RET) ? HEX_OK : HEX_ERR_RESOURCE_LIMIT;
   }
+
+  EmuInitShadow* sh = find_shadow(state);
+  if (sh == nullptr) {
+    sh = alloc_shadow(state);
+  }
+  sync_external_writes(state, sh);
 
   if (state->pc == HEX_ARM64_EMU_SENTINEL_LR) {
     return set_fault(state, HEX_ARM64_FAULT_HALTED_RET, HEX_OK);
@@ -292,19 +434,29 @@ HexStatus hex_arm64_emu_step(
   // 2. Unconditional Branch Register: BR / BLR / RET
   if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u) {
     const uint32_t rn = (insn >> 5) & 31u;
-    state->pc = read_gpr(state, rn, false, true);
+    uint64_t target = 0ULL;
+    if (!read_gpr(state, sh, rn, false, true, target)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    state->pc = target;
     return HEX_OK;
   }
   if ((insn & 0xFFFFFC1Fu) == 0xD63F0000u) {
     const uint32_t rn = (insn >> 5) & 31u;
-    const uint64_t target = read_gpr(state, rn, false, true);
-    state->x[30] = next_pc;
+    uint64_t target = 0ULL;
+    if (!read_gpr(state, sh, rn, false, true, target)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    write_gpr(state, sh, 30u, next_pc, false, true);
     state->pc = target;
     return HEX_OK;
   }
   if ((insn & 0xFFFFFC1Fu) == 0xD65F0000u || insn == 0xD65F0BFFu || insn == 0xD65F0FFFu) {
     const uint32_t rn = (insn == 0xD65F0BFFu || insn == 0xD65F0FFFu) ? 30u : ((insn >> 5) & 31u);
-    const uint64_t target = read_gpr(state, rn, false, true);
+    uint64_t target = 0ULL;
+    if (!read_gpr(state, sh, rn, false, true, target)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     state->pc = target;
     if (target == HEX_ARM64_EMU_SENTINEL_LR) {
       return set_fault(state, HEX_ARM64_FAULT_HALTED_RET, HEX_OK);
@@ -316,7 +468,7 @@ HexStatus hex_arm64_emu_step(
   if ((insn & 0x7C000000u) == 0x14000000u) {
     const bool is_bl = ((insn >> 31) & 1u) != 0u;
     const int64_t delta = sign_extend(insn & 0x03FFFFFFu, 26u) << 2;
-    if (is_bl) state->x[30] = next_pc;
+    if (is_bl) write_gpr(state, sh, 30u, next_pc, false, true);
     state->pc = cur_pc + static_cast<uint64_t>(delta);
     return HEX_OK;
   }
@@ -324,6 +476,9 @@ HexStatus hex_arm64_emu_step(
   // 4. Conditional Branch: B.cond
   if ((insn & 0xFF000010u) == 0x54000000u) {
     const uint32_t cond = insn & 0xFu;
+    if ((cond >> 1) != 7u && !sh->nzcv_known) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     if (eval_cond(state->nzcv, cond)) {
       const int64_t delta = sign_extend((insn >> 5) & 0x7FFFFu, 19u) << 2;
       next_pc = cur_pc + static_cast<uint64_t>(delta);
@@ -337,7 +492,10 @@ HexStatus hex_arm64_emu_step(
     const bool is64 = ((insn >> 31) & 1u) != 0u;
     const bool is_nz = ((insn >> 24) & 1u) != 0u;
     const uint32_t rt = insn & 31u;
-    const uint64_t val = read_gpr(state, rt, false, is64);
+    uint64_t val = 0ULL;
+    if (!read_gpr(state, sh, rt, false, is64, val)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     const bool taken = is_nz ? (val != 0ULL) : (val == 0ULL);
     if (taken) {
       const int64_t delta = sign_extend((insn >> 5) & 0x7FFFFu, 19u) << 2;
@@ -354,7 +512,10 @@ HexStatus hex_arm64_emu_step(
     const uint32_t bit_pos = (b5 << 5) | b40;
     const bool is_nz = ((insn >> 24) & 1u) != 0u;
     const uint32_t rt = insn & 31u;
-    const uint64_t val = read_gpr(state, rt, false, true);
+    uint64_t val = 0ULL;
+    if (!read_gpr(state, sh, rt, false, true, val)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     const bool bit_set = ((val >> bit_pos) & 1ULL) != 0ULL;
     if (is_nz ? bit_set : !bit_set) {
       const int64_t delta = sign_extend((insn >> 5) & 0x3FFFu, 14u) << 2;
@@ -377,7 +538,7 @@ HexStatus hex_arm64_emu_step(
     } else {
       res = cur_pc + static_cast<uint64_t>(imm21);
     }
-    write_gpr(state, rd, res, false, true);
+    write_gpr(state, sh, rd, res, false, true);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -399,12 +560,15 @@ HexStatus hex_arm64_emu_step(
     } else if (opc == 2u) {
       res = imm16 << shift;
     } else if (opc == 3u) {
-      const uint64_t cur = read_gpr(state, rd, false, is64);
+      uint64_t cur = 0ULL;
+      if (!read_gpr(state, sh, rd, false, is64, cur)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
       res = (cur & ~(0xFFFFULL << shift)) | (imm16 << shift);
     } else {
       return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
     }
-    write_gpr(state, rd, res, false, is64);
+    write_gpr(state, sh, rd, res, false, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -414,17 +578,20 @@ HexStatus hex_arm64_emu_step(
     const bool is64 = ((insn >> 31) & 1u) != 0u;
     const bool is_sub = ((insn >> 30) & 1u) != 0u;
     const bool set_flags = ((insn >> 29) & 1u) != 0u;
-    const uint32_t sh = (insn >> 22) & 1u;
-    const uint64_t imm = static_cast<uint64_t>((insn >> 10) & 0xFFFu) << (sh ? 12u : 0u);
+    const uint32_t sh_bit = (insn >> 22) & 1u;
+    const uint64_t imm = static_cast<uint64_t>((insn >> 10) & 0xFFFu) << (sh_bit ? 12u : 0u);
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
-    const uint64_t a = read_gpr(state, rn, true, is64);
+    uint64_t a = 0ULL;
+    if (!read_gpr(state, sh, rn, true, is64, a)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     const uint64_t res = is_sub ? (a - imm) : (a + imm);
     if (set_flags) {
-      state->nzcv = is_sub ? compute_sub_flags(a, imm, res, is64)
-                           : compute_add_flags(a, imm, res, is64);
+      set_nzcv(state, sh, is_sub ? compute_sub_flags(a, imm, res, is64)
+                                 : compute_add_flags(a, imm, res, is64));
     }
-    write_gpr(state, rd, res, !set_flags, is64);
+    write_gpr(state, sh, rd, res, !set_flags, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -442,14 +609,19 @@ HexStatus hex_arm64_emu_step(
     const uint32_t rm = (insn >> 16) & 31u;
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
-    const uint64_t a = read_gpr(state, rn, false, is64);
-    const uint64_t b = shift_reg(read_gpr(state, rm, false, is64), shift_type, imm6, is64);
+    uint64_t a = 0ULL;
+    uint64_t b_raw = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a) ||
+        !read_gpr(state, sh, rm, false, is64, b_raw)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    const uint64_t b = shift_reg(b_raw, shift_type, imm6, is64);
     const uint64_t res = is_sub ? (a - b) : (a + b);
     if (set_flags) {
-      state->nzcv = is_sub ? compute_sub_flags(a, b, res, is64)
-                           : compute_add_flags(a, b, res, is64);
+      set_nzcv(state, sh, is_sub ? compute_sub_flags(a, b, res, is64)
+                                 : compute_add_flags(a, b, res, is64));
     }
-    write_gpr(state, rd, res, false, is64);
+    write_gpr(state, sh, rd, res, false, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -467,17 +639,22 @@ HexStatus hex_arm64_emu_step(
     const uint32_t rm = (insn >> 16) & 31u;
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
-    const uint64_t a = read_gpr(state, rn, false, is64);
-    uint64_t b = shift_reg(read_gpr(state, rm, false, is64), shift_type, imm6, is64);
+    uint64_t a = 0ULL;
+    uint64_t b_raw = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a) ||
+        !read_gpr(state, sh, rm, false, is64, b_raw)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    uint64_t b = shift_reg(b_raw, shift_type, imm6, is64);
     if (invert) b = ~b;
     uint64_t res = 0ULL;
     if (opc == 0u || opc == 3u) res = a & b;
     else if (opc == 1u) res = a | b;
     else res = a ^ b;
     if (opc == 3u) {
-      state->nzcv = compute_logic_flags(res, is64);
+      set_nzcv(state, sh, compute_logic_flags(res, is64));
     }
-    write_gpr(state, rd, res, false, is64);
+    write_gpr(state, sh, rd, res, false, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -495,15 +672,18 @@ HexStatus hex_arm64_emu_step(
     if (!decode_bitmask_imm(is64, N, immr, imms, imm)) {
       return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
     }
-    const uint64_t a = read_gpr(state, rn, false, is64);
+    uint64_t a = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     uint64_t res = 0ULL;
     if (opc == 0u || opc == 3u) res = a & imm;
     else if (opc == 1u) res = a | imm;
     else res = a ^ imm;
     if (opc == 3u) {
-      state->nzcv = compute_logic_flags(res, is64);
+      set_nzcv(state, sh, compute_logic_flags(res, is64));
     }
-    write_gpr(state, rd, res, opc != 3u, is64);
+    write_gpr(state, sh, rd, res, opc != 3u, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -516,11 +696,16 @@ HexStatus hex_arm64_emu_step(
     const uint32_t ra = (insn >> 10) & 31u;
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
-    const uint64_t a = read_gpr(state, rn, false, is64);
-    const uint64_t b = read_gpr(state, rm, false, is64);
-    const uint64_t acc = read_gpr(state, ra, false, is64);
+    uint64_t a = 0ULL;
+    uint64_t b = 0ULL;
+    uint64_t acc = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a) ||
+        !read_gpr(state, sh, rm, false, is64, b) ||
+        !read_gpr(state, sh, ra, false, is64, acc)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     const uint64_t res = is_sub ? (acc - a * b) : (acc + a * b);
-    write_gpr(state, rd, res, false, is64);
+    write_gpr(state, sh, rd, res, false, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -534,15 +719,192 @@ HexStatus hex_arm64_emu_step(
     const bool o2 = ((insn >> 10) & 1u) != 0u;
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
+    if ((cond >> 1) != 7u && !sh->nzcv_known) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     uint64_t res = 0ULL;
     if (eval_cond(state->nzcv, cond)) {
-      res = read_gpr(state, rn, false, is64);
+      if (!read_gpr(state, sh, rn, false, is64, res)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
     } else {
-      res = read_gpr(state, rm, false, is64);
+      if (!read_gpr(state, sh, rm, false, is64, res)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
       if (op) res = ~res;
       if (o2) res += 1ULL;
     }
-    write_gpr(state, rd, res, false, is64);
+    write_gpr(state, sh, rd, res, false, is64);
+    state->pc = next_pc;
+    return HEX_OK;
+  }
+
+  // 14b. Conditional Compare (Register & Immediate): CCMP / CCMN
+  if ((insn & 0x3FE00C10u) == 0x3A400000u || (insn & 0x3FE00C10u) == 0x3A400800u) {
+    const bool is64 = ((insn >> 31) & 1u) != 0u;
+    const bool is_sub = ((insn >> 30) & 1u) != 0u;
+    const bool is_imm = ((insn >> 11) & 1u) != 0u;
+    const uint32_t cond = (insn >> 12) & 15u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t imm_nzcv = insn & 15u;
+    if ((cond >> 1) != 7u && !sh->nzcv_known) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    uint64_t a = 0ULL;
+    uint64_t b = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    if (is_imm) {
+      b = static_cast<uint64_t>((insn >> 16) & 31u);
+    } else {
+      const uint32_t rm = (insn >> 16) & 31u;
+      if (!read_gpr(state, sh, rm, false, is64, b)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+    }
+    if (eval_cond(state->nzcv, cond)) {
+      const uint64_t res = is_sub ? (a - b) : (a + b);
+      set_nzcv(state, sh, is_sub ? compute_sub_flags(a, b, res, is64)
+                                 : compute_add_flags(a, b, res, is64));
+    } else {
+      set_nzcv(state, sh, imm_nzcv << 28u);
+    }
+    state->pc = next_pc;
+    return HEX_OK;
+  }
+
+  // 14c. Data Processing (2 source): UDIV / SDIV / LSLV / LSRV / ASRV / RORV
+  if ((insn & 0x7FE00000u) == 0x1AC00000u) {
+    const bool is64 = ((insn >> 31) & 1u) != 0u;
+    const uint32_t rm = (insn >> 16) & 31u;
+    const uint32_t opcode = (insn >> 10) & 63u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rd = insn & 31u;
+    uint64_t a = 0ULL;
+    uint64_t b = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a) ||
+        !read_gpr(state, sh, rm, false, is64, b)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    uint64_t res = 0ULL;
+    if (opcode == 0x02u) {  // UDIV
+      if (is64) {
+        res = (b == 0ULL) ? 0ULL : (a / b);
+      } else {
+        const uint32_t a32 = static_cast<uint32_t>(a);
+        const uint32_t b32 = static_cast<uint32_t>(b);
+        res = (b32 == 0u) ? 0ULL : static_cast<uint64_t>(a32 / b32);
+      }
+    } else if (opcode == 0x03u) {  // SDIV
+      if (is64) {
+        const int64_t sa = static_cast<int64_t>(a);
+        const int64_t sb = static_cast<int64_t>(b);
+        if (sb == 0) res = 0ULL;
+        else if (sa == INT64_MIN && sb == -1) res = static_cast<uint64_t>(INT64_MIN);
+        else res = static_cast<uint64_t>(sa / sb);
+      } else {
+        const int32_t sa = static_cast<int32_t>(static_cast<uint32_t>(a));
+        const int32_t sb = static_cast<int32_t>(static_cast<uint32_t>(b));
+        if (sb == 0) res = 0ULL;
+        else if (sa == INT32_MIN && sb == -1) res = 0x80000000ULL;
+        else res = static_cast<uint64_t>(static_cast<uint32_t>(sa / sb));
+      }
+    } else if (opcode >= 0x08u && opcode <= 0x0Bu) {  // LSLV / LSRV / ASRV / RORV
+      const uint32_t shift_type = opcode - 0x08u;
+      const uint32_t amt = static_cast<uint32_t>(b & (is64 ? 63ULL : 31ULL));
+      res = shift_reg(a, shift_type, amt, is64);
+    } else {
+      return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
+    }
+    write_gpr(state, sh, rd, res, false, is64);
+    state->pc = next_pc;
+    return HEX_OK;
+  }
+
+  // 14d. Data Processing (1 source): RBIT / REV16 / REV32 / REV / CLZ / CLS
+  if ((insn & 0x7FFF0000u) == 0x5AC00000u) {
+    const bool is64 = ((insn >> 31) & 1u) != 0u;
+    const uint32_t opcode = (insn >> 10) & 63u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rd = insn & 31u;
+    uint64_t a = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    uint64_t res = 0ULL;
+    if (opcode == 0x00u) {  // RBIT
+      const uint32_t bits = is64 ? 64u : 32u;
+      for (uint32_t i = 0u; i < bits; ++i) {
+        res = (res << 1) | ((a >> i) & 1ULL);
+      }
+    } else if (opcode == 0x01u) {  // REV16
+      res = rev16_val(a, is64);
+    } else if (opcode == 0x02u) {  // REV (32-bit) / REV32 (64-bit)
+      if (!is64) {
+        res = static_cast<uint64_t>(bswap32(static_cast<uint32_t>(a)));
+      } else {
+        const uint32_t lo = bswap32(static_cast<uint32_t>(a));
+        const uint32_t hi = bswap32(static_cast<uint32_t>(a >> 32));
+        res = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+      }
+    } else if (opcode == 0x03u) {  // REV (64-bit)
+      if (!is64) {
+        return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
+      }
+      res = bswap64(a);
+    } else if (opcode == 0x04u) {  // CLZ
+      const uint32_t bits = is64 ? 64u : 32u;
+      uint32_t cnt = 0u;
+      for (int32_t i = static_cast<int32_t>(bits) - 1; i >= 0; --i) {
+        if (((a >> i) & 1ULL) != 0ULL) break;
+        ++cnt;
+      }
+      res = cnt;
+    } else if (opcode == 0x05u) {  // CLS
+      const uint32_t bits = is64 ? 64u : 32u;
+      const uint64_t sign_bit = (a >> (bits - 1u)) & 1ULL;
+      uint32_t cnt = 0u;
+      for (int32_t i = static_cast<int32_t>(bits) - 2; i >= 0; --i) {
+        if (((a >> i) & 1ULL) != sign_bit) break;
+        ++cnt;
+      }
+      res = cnt;
+    } else {
+      return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
+    }
+    write_gpr(state, sh, rd, res, false, is64);
+    state->pc = next_pc;
+    return HEX_OK;
+  }
+
+  // 14e. Extract: EXTR (includes ROR immediate alias when Rn == Rm)
+  if ((insn & 0x7FA00000u) == 0x13800000u) {
+    const bool is64 = ((insn >> 31) & 1u) != 0u;
+    const uint32_t N = (insn >> 22) & 1u;
+    const uint32_t imms = (insn >> 10) & 63u;
+    const uint32_t bits = is64 ? 64u : 32u;
+    if (N != (is64 ? 1u : 0u) || imms >= bits) {
+      return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
+    }
+    const uint32_t rm = (insn >> 16) & 31u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rd = insn & 31u;
+    uint64_t a = 0ULL;
+    uint64_t b = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, a) ||
+        !read_gpr(state, sh, rm, false, is64, b)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    uint64_t res = 0ULL;
+    if (imms == 0u) {
+      res = b;
+    } else if (is64) {
+      res = (b >> imms) | (a << (64u - imms));
+    } else {
+      res = ((b >> imms) | (a << (32u - imms))) & 0xFFFFFFFFULL;
+    }
+    write_gpr(state, sh, rd, res, false, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -560,7 +922,10 @@ HexStatus hex_arm64_emu_step(
     }
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
-    const uint64_t src = read_gpr(state, rn, false, is64);
+    uint64_t src = 0ULL;
+    if (!read_gpr(state, sh, rn, false, is64, src)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     uint64_t res = 0ULL;
     if (opc == 2u) {  // UBFM
       if (imms >= immr) {
@@ -587,7 +952,7 @@ HexStatus hex_arm64_emu_step(
     } else {
       return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
     }
-    write_gpr(state, rd, res, false, is64);
+    write_gpr(state, sh, rd, res, false, is64);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -600,20 +965,20 @@ HexStatus hex_arm64_emu_step(
     const uint32_t rt = insn & 31u;
     uint64_t val = 0ULL;
     if (opc == 0u) {
-      if (!mem_read(state, code_ptr, eff_len, addr, 4u, val)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, 4u, val)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, val, false, false);
+      write_gpr(state, sh, rt, val, false, false);
     } else if (opc == 1u) {
-      if (!mem_read(state, code_ptr, eff_len, addr, 8u, val)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, 8u, val)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, val, false, true);
+      write_gpr(state, sh, rt, val, false, true);
     } else if (opc == 2u) {
-      if (!mem_read(state, code_ptr, eff_len, addr, 4u, val)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, 4u, val)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(val, 32u)), false, true);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(val, 32u)), false, true);
     } else {
       return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
     }
@@ -635,7 +1000,10 @@ HexStatus hex_arm64_emu_step(
     const uint32_t rt2 = (insn >> 10) & 31u;
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rt = insn & 31u;
-    const uint64_t base = read_gpr(state, rn, true, true);
+    uint64_t base = 0ULL;
+    if (!read_gpr(state, sh, rn, true, true, base)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     const uint64_t addr = (mode == 1u) ? base : (base + static_cast<uint64_t>(imm7));
     if (addr > UINT64_MAX - static_cast<uint64_t>(width)) {
       return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
@@ -645,23 +1013,27 @@ HexStatus hex_arm64_emu_step(
     if (is_load) {
       uint64_t v1 = 0ULL;
       uint64_t v2 = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v1) ||
-          !mem_read(state, code_ptr, eff_len, addr2, width, v2)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v1) ||
+          !mem_read(state, sh, code_ptr, eff_len, addr2, width, v2)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, v1, false, is64);
-      write_gpr(state, rt2, v2, false, is64);
+      write_gpr(state, sh, rt, v1, false, is64);
+      write_gpr(state, sh, rt2, v2, false, is64);
     } else {
+      uint64_t v1 = 0ULL;
+      uint64_t v2 = 0ULL;
+      if (!read_gpr(state, sh, rt, false, is64, v1) ||
+          !read_gpr(state, sh, rt2, false, is64, v2)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
       if (!mem_can_write(state, addr, width) || !mem_can_write(state, addr2, width)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      const uint64_t v1 = read_gpr(state, rt, false, is64);
-      const uint64_t v2 = read_gpr(state, rt2, false, is64);
-      mem_write(state, addr, width, v1);
-      mem_write(state, addr2, width, v2);
+      mem_write(state, sh, addr, width, v1);
+      mem_write(state, sh, addr2, width, v2);
     }
     if (mode == 1u || mode == 3u) {
-      write_gpr(state, rn, base + static_cast<uint64_t>(imm7), true, true);
+      write_gpr(state, sh, rn, base + static_cast<uint64_t>(imm7), true, true);
     }
     state->pc = next_pc;
     return HEX_OK;
@@ -671,7 +1043,6 @@ HexStatus hex_arm64_emu_step(
   if ((insn & 0x3F000000u) == 0x39000000u) {
     const uint32_t size = (insn >> 30) & 3u;
     const uint32_t opc = (insn >> 22) & 3u;
-    // Reject PRFM (size==3 && opc==2) and unallocated (opc==3 && size>=2)
     if ((size == 3u && opc == 2u) || (opc == 3u && size >= 2u)) {
       return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
     }
@@ -679,32 +1050,38 @@ HexStatus hex_arm64_emu_step(
     const uint64_t imm = static_cast<uint64_t>((insn >> 10) & 0xFFFu) << size;
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rt = insn & 31u;
-    const uint64_t addr = read_gpr(state, rn, true, true) + imm;
+    uint64_t base = 0ULL;
+    if (!read_gpr(state, sh, rn, true, true, base)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    const uint64_t addr = base + imm;
 
     if (opc == 0u) {
-      const uint64_t v = read_gpr(state, rt, false, size == 3u);
-      if (!mem_write(state, addr, width, v)) {
+      uint64_t v = 0ULL;
+      if (!read_gpr(state, sh, rt, false, size == 3u, v)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+      if (!mem_write(state, sh, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
     } else if (opc == 1u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, v, false, size == 3u);
+      write_gpr(state, sh, rt, v, false, size == 3u);
     } else if (opc == 2u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
     } else {
-      // opc == 3u && size < 2u: 32-bit sign-extending LDRSB/LDRSH Wt
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
     }
     state->pc = next_pc;
     return HEX_OK;
@@ -722,35 +1099,40 @@ HexStatus hex_arm64_emu_step(
     const int64_t imm9 = sign_extend((insn >> 12) & 0x1FFu, 9u);
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rt = insn & 31u;
-    const uint64_t base = read_gpr(state, rn, true, true);
+    uint64_t base = 0ULL;
+    if (!read_gpr(state, sh, rn, true, true, base)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     const uint64_t addr = (mode == 1u) ? base : (base + static_cast<uint64_t>(imm9));
 
     if (opc == 0u) {
-      const uint64_t v = read_gpr(state, rt, false, size == 3u);
-      if (!mem_write(state, addr, width, v)) {
+      uint64_t v = 0ULL;
+      if (!read_gpr(state, sh, rt, false, size == 3u, v)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+      if (!mem_write(state, sh, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
     } else if (opc == 1u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, v, false, size == 3u);
+      write_gpr(state, sh, rt, v, false, size == 3u);
     } else if (opc == 2u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
     } else {
-      // opc == 3u && size < 2u: 32-bit sign-extending LDRSB/LDRSH Wt (pre/post-index)
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
     }
-    write_gpr(state, rn, base + static_cast<uint64_t>(imm9), true, true);
+    write_gpr(state, sh, rn, base + static_cast<uint64_t>(imm9), true, true);
     state->pc = next_pc;
     return HEX_OK;
   }
@@ -760,7 +1142,6 @@ HexStatus hex_arm64_emu_step(
     const uint32_t size = (insn >> 30) & 3u;
     const uint32_t opc = (insn >> 22) & 3u;
     const uint32_t opt = (insn >> 13) & 7u;
-    // Reject PRFM (size==3 && opc==2), unallocated (opc==3 && size>=2), and invalid extend option (must be 2, 3, 6, or 7)
     if ((size == 3u && opc == 2u) || (opc == 3u && size >= 2u) ||
         (opt != 2u && opt != 3u && opt != 6u && opt != 7u)) {
       return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
@@ -771,35 +1152,42 @@ HexStatus hex_arm64_emu_step(
     const uint32_t rt = insn & 31u;
     const uint32_t width = 1u << size;
     const uint32_t shift = S ? size : 0u;
-    uint64_t idx_val = read_gpr(state, rm, false, true);
+    uint64_t base = 0ULL;
+    uint64_t idx_val = 0ULL;
+    if (!read_gpr(state, sh, rn, true, true, base) ||
+        !read_gpr(state, sh, rm, false, true, idx_val)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
     if (opt == 2u) idx_val = idx_val & 0xFFFFFFFFULL;
     else if (opt == 6u) idx_val = static_cast<uint64_t>(sign_extend(idx_val, 32u));
-    const uint64_t addr = read_gpr(state, rn, true, true) + (idx_val << shift);
+    const uint64_t addr = base + (idx_val << shift);
 
     if (opc == 0u) {
-      const uint64_t v = read_gpr(state, rt, false, size == 3u);
-      if (!mem_write(state, addr, width, v)) {
+      uint64_t v = 0ULL;
+      if (!read_gpr(state, sh, rt, false, size == 3u, v)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+      if (!mem_write(state, sh, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
     } else if (opc == 1u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, v, false, size == 3u);
+      write_gpr(state, sh, rt, v, false, size == 3u);
     } else if (opc == 2u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
     } else {
-      // opc == 3u && size < 2u: 32-bit sign-extending LDRSB/LDRSH Wt (register offset)
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
     }
     state->pc = next_pc;
     return HEX_OK;
@@ -809,7 +1197,6 @@ HexStatus hex_arm64_emu_step(
   if ((insn & 0x3F200C00u) == 0x38000000u) {
     const uint32_t size = (insn >> 30) & 3u;
     const uint32_t opc = (insn >> 22) & 3u;
-    // Reject PRFUM (size==3 && opc==2) and unallocated (opc==3 && size>=2)
     if ((size == 3u && opc == 2u) || (opc == 3u && size >= 2u)) {
       return set_fault(state, HEX_ARM64_FAULT_UNSUPPORTED_INSN, HEX_ERR_UNSUPPORTED);
     }
@@ -817,32 +1204,38 @@ HexStatus hex_arm64_emu_step(
     const int64_t imm9 = sign_extend((insn >> 12) & 0x1FFu, 9u);
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rt = insn & 31u;
-    const uint64_t addr = read_gpr(state, rn, true, true) + static_cast<uint64_t>(imm9);
+    uint64_t base = 0ULL;
+    if (!read_gpr(state, sh, rn, true, true, base)) {
+      return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+    }
+    const uint64_t addr = base + static_cast<uint64_t>(imm9);
 
     if (opc == 0u) {
-      const uint64_t v = read_gpr(state, rt, false, size == 3u);
-      if (!mem_write(state, addr, width, v)) {
+      uint64_t v = 0ULL;
+      if (!read_gpr(state, sh, rt, false, size == 3u, v)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+      if (!mem_write(state, sh, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
     } else if (opc == 1u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, v, false, size == 3u);
+      write_gpr(state, sh, rt, v, false, size == 3u);
     } else if (opc == 2u) {
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, true);
     } else {
-      // opc == 3u && size < 2u: 32-bit sign-extending LDURSB/LDURSH Wt
       uint64_t v = 0ULL;
-      if (!mem_read(state, code_ptr, eff_len, addr, width, v)) {
+      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, v)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
-      write_gpr(state, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
+      write_gpr(state, sh, rt, static_cast<uint64_t>(sign_extend(v, width * 8u)), false, false);
     }
     state->pc = next_pc;
     return HEX_OK;

@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 
 import {
   HEXSIG_ARCH_ARM64,
@@ -57,6 +57,35 @@ const STB_GLOBAL = 1;
 const STB_WEAK = 2;
 
 const MIN_FUNC_BYTES = 16;
+const MIN_CONSENSUS_BITS = 160;
+const EXTRA_LANDING_PADS = new Set([
+  0xd503201f, // nop
+  0xd503241f, // bti
+  0xd503245f, // bti c
+  0xd503249f, // bti j
+  0xd50324df, // bti jc
+  0xd503233f, // paciasp
+  0xd503237f, // pacibsp
+]);
+
+function stripLandingPadsEx(bytes, maxSkip = 3) {
+  const { bytes: afterWasm, skippedCount } = stripArm64LandingPads(bytes, maxSkip);
+  let cur = afterWasm;
+  let totalSkipped = skippedCount;
+  while (totalSkipped < maxSkip && cur.length >= 8) {
+    const w = (cur[0] | (cur[1] << 8) | (cur[2] << 16) | (cur[3] << 24)) >>> 0;
+    if (!EXTRA_LANDING_PADS.has(w)) break;
+    cur = cur.subarray(4);
+    totalSkipped++;
+  }
+  return { bytes: cur, skippedCount: totalSkipped };
+}
+
+function isUsefulLocalSymbol(name) {
+  if (!name || name.length < 4) return false;
+  if (/^(CSWTCH|__func__|__PRETTY_FUNCTION__|C\.|__compound_literal)/i.test(name)) return false;
+  return true;
+}
 const MIN_ACTIVE_BITS_FULL = 128; // >= 128 significant bits for 32-byte prologues
 const MIN_ACTIVE_BITS_SHORT = 96; // >= 96 significant bits for 16..28-byte functions
 
@@ -166,7 +195,7 @@ function extractFunctionsFromArchive(arPath, libTag) {
         const stSize = Number(dv.getBigUint64(p + 16, true));
 
         if (stType !== STT_FUNC && stType !== STT_GNU_IFUNC) continue;
-        if (stBind !== STB_GLOBAL && stBind !== STB_WEAK) continue;
+        if (stBind !== STB_GLOBAL && stBind !== STB_WEAK && stBind !== STB_LOCAL) continue;
         if (stShndx === 0 || stShndx >= sections.length) continue;
         if (stSize < MIN_FUNC_BYTES) continue;
 
@@ -179,6 +208,7 @@ function extractFunctionsFromArchive(arPath, libTag) {
         const rawName = readCString(strBuf, stName);
         const name = cleanSymbolName(rawName);
         if (!name) continue;
+        if (stBind === STB_LOCAL && !isUsefulLocalSymbol(name)) continue;
 
         const key = `${stShndx}:${stValue}`;
         const rank = aliasNameRank(name, stBind);
@@ -220,7 +250,7 @@ function buildSignatureEntries(rawFuncs) {
   const candidates = [];
 
   for (const fn of rawFuncs) {
-    const { bytes: effBytes } = stripArm64LandingPads(fn.bytes);
+    const { bytes: effBytes } = stripLandingPadsEx(fn.bytes, 3);
     if (effBytes.length < MIN_FUNC_BYTES) continue;
 
     const prologueLen = Math.min(HEXSIG_PATTERN_LEN, effBytes.length) & ~3;
@@ -234,6 +264,7 @@ function buildSignatureEntries(rawFuncs) {
 
     candidates.push({
       symbolName: fn.name,
+      bind: fn.bind,
       rank: fn.rank,
       libTag: fn.libTag,
       effBytes,
@@ -266,8 +297,10 @@ function buildSignatureEntries(rawFuncs) {
 
     if (distinctNames.size === 1) {
       // Unique prologue across all archives — keep without requiring tail CRC for max cross-version recall
-      const c = group[0];
-      const baseConfidence = c.prologueLen === HEXSIG_PATTERN_LEN ? 920 : 880;
+      const bestInGroup = group.reduce((a, b) => (a.rank <= b.rank ? a : b));
+      const c = bestInGroup;
+      const isLocalOnly = group.every((x) => x.bind === STB_LOCAL);
+      const baseConfidence = c.prologueLen === HEXSIG_PATTERN_LEN ? (isLocalOnly ? 880 : 920) : (isLocalOnly ? 840 : 880);
       entries.push({
         symbolName: c.symbolName,
         rank: c.rank,
@@ -363,11 +396,81 @@ function buildSignatureEntries(rawFuncs) {
     droppedCollisions += remaining.length;
   }
 
+  // Build cross-version consensus VERSION_MASKED entries for functions with multiple 32B variants
+  const byName32 = new Map();
+  for (const c of candidates) {
+    if (c.prologueLen !== HEXSIG_PATTERN_LEN) continue;
+    let arr = byName32.get(c.symbolName);
+    if (!arr) { arr = []; byName32.set(c.symbolName, arr); }
+    arr.push(c);
+  }
+
+  let versionMaskedCount = 0;
+  const all32 = candidates.filter((c) => c.prologueLen === HEXSIG_PATTERN_LEN);
+  for (const [symName, list] of byName32) {
+    const distinctKeys = new Set(list.map((x) => x.pKey));
+    if (distinctKeys.size < 2) continue;
+
+    const cPat = new Uint8Array(HEXSIG_PATTERN_LEN);
+    const cMask = new Uint8Array(HEXSIG_PATTERN_LEN);
+    let fixedBits = 0;
+    for (let b = 0; b < HEXSIG_PATTERN_LEN; b++) {
+      let commonMask = 0xff;
+      const refVal = list[0].pattern[b];
+      for (let i = 0; i < list.length; i++) {
+        commonMask &= list[i].mask[b];
+        commonMask &= ~(list[i].pattern[b] ^ refVal);
+      }
+      commonMask &= 0xff;
+      cMask[b] = commonMask;
+      cPat[b] = refVal & commonMask;
+      let v = commonMask;
+      while (v) { v &= v - 1; fixedBits++; }
+    }
+    if (fixedBits < MIN_CONSENSUS_BITS) continue;
+
+    // Verify zero collision against all other symbol names' 32B prologues
+    let collides = false;
+    for (const other of all32) {
+      if (other.symbolName === symName) continue;
+      let ok = true;
+      for (let b = 0; b < HEXSIG_PATTERN_LEN; b++) {
+        const m = cMask[b] & other.mask[b];
+        if ((other.pattern[b] & m) !== (cPat[b] & m)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) { collides = true; break; }
+    }
+    if (collides) continue;
+
+    const bestRank = Math.min(...list.map((x) => x.rank));
+    const isLocalOnly = list.every((x) => x.bind === STB_LOCAL);
+    versionMaskedCount++;
+    entries.push({
+      symbolName: symName,
+      rank: bestRank + 5, // place after exact entries in shard priority
+      arch: HEXSIG_ARCH_ARM64,
+      prologueLen: HEXSIG_PATTERN_LEN,
+      minFuncLen: HEXSIG_PATTERN_LEN,
+      pattern: cPat,
+      mask: cMask,
+      prologueHash64: 0n,
+      tailOffset: 0,
+      tailLen: 0,
+      tailCrc16: 0,
+      flags: HEXSIG_ENTRY_FLAGS.HAS_WILDCARDS | HEXSIG_ENTRY_FLAGS.VERSION_MASKED,
+      libId: 0,
+      baseConfidence: isLocalOnly ? 830 : 860,
+    });
+  }
+
   // Sort by canonical public symbol priority (cleanest public libc/libm names first in shard 1),
   // then lexicographically by symbolName for deterministic builds.
   entries.sort((a, b) => (a.rank - b.rank) || (a.symbolName < b.symbolName ? -1 : a.symbolName > b.symbolName ? 1 : 0));
 
-  return { entries, droppedCollisions, disambiguatedByTail };
+  return { entries, droppedCollisions, disambiguatedByTail, versionMaskedCount };
 }
 
 /**
@@ -397,22 +500,57 @@ function shardEntries(entries) {
   return shards;
 }
 
-function parseExtraArchives(argv) {
+function parseCliArgs(argv) {
   const extra = [];
+  let archivesIndexPath = path.join(REPO_ROOT, '.cache/glibc-arm64/archives-index.json');
+  let useDefaultSystem = true;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--extra-archive' && argv[i + 1]) {
       const p = argv[++i];
       const base = path.basename(p);
       const lib = base.startsWith('libm') ? 'libm' : base.startsWith('libpthread') ? 'libpthread' : 'libc';
       extra.push({ path: p, lib });
+    } else if (argv[i] === '--archives-index' && argv[i + 1]) {
+      archivesIndexPath = path.resolve(argv[++i]);
+    } else if (argv[i] === '--no-system') {
+      useDefaultSystem = false;
     }
   }
-  return extra;
+  return { extra, archivesIndexPath, useDefaultSystem };
 }
 
 async function main() {
   await ensureHexSigWasmReady();
-  const archives = [...ARCHIVES, ...parseExtraArchives(process.argv.slice(2))];
+  const { extra, archivesIndexPath, useDefaultSystem } = parseCliArgs(process.argv.slice(2));
+  const archives = [];
+  const seenPaths = new Set();
+  const sourceTags = [];
+  if (fs.existsSync(archivesIndexPath)) {
+    const idx = JSON.parse(fs.readFileSync(archivesIndexPath, 'utf8'));
+    for (const ent of (idx.entries || [])) {
+      sourceTags.push(`${ent.distro} ${ent.glibcVersion}`);
+      for (const a of (ent.archives || [])) {
+        if (a?.path && fs.existsSync(a.path) && !seenPaths.has(a.path)) {
+          seenPaths.add(a.path);
+          archives.push({ path: a.path, lib: a.lib || 'libc' });
+        }
+      }
+    }
+  }
+  if (useDefaultSystem) {
+    for (const a of ARCHIVES) {
+      if (fs.existsSync(a.path) && !seenPaths.has(a.path)) {
+        seenPaths.add(a.path);
+        archives.push(a);
+      }
+    }
+  }
+  for (const a of extra) {
+    if (fs.existsSync(a.path) && !seenPaths.has(a.path)) {
+      seenPaths.add(a.path);
+      archives.push(a);
+    }
+  }
   const rawFuncs = [];
   for (const ar of archives) {
     const fns = extractFunctionsFromArchive(ar.path, ar.lib);
@@ -424,10 +562,15 @@ async function main() {
     throw new Error('No AArch64 glibc functions found in /usr/aarch64-linux-gnu/lib/*.a');
   }
 
-  const { entries, droppedCollisions, disambiguatedByTail } = buildSignatureEntries(rawFuncs);
+  const { entries, droppedCollisions, disambiguatedByTail, versionMaskedCount } = buildSignatureEntries(rawFuncs);
   const shards = shardEntries(entries);
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
+  for (const fname of fs.readdirSync(OUT_DIR)) {
+    if (/^glibc-arm64(-part\d+)?\.hsig1\.gz$/.test(fname)) {
+      fs.unlinkSync(path.join(OUT_DIR, fname));
+    }
+  }
 
   const packMetas = [];
   for (let i = 0; i < shards.length; i++) {
@@ -438,6 +581,9 @@ async function main() {
       entries: shardEntriesList.map((e) => ({ ...e, libId: i })),
       archMask: HEXSIG_ARCH_ARM64,
     });
+    if (rawBlob.length > HSIG1_MAX_SLOT4_BYTES) {
+      throw new Error(`Shard ${packId} exceeds Slot 4 limit: ${rawBlob.length} > ${HSIG1_MAX_SLOT4_BYTES}`);
+    }
     // Round-trip validate
     const decoded = decodeHsig1Pack(rawBlob);
     if (decoded.entryCount !== shardEntriesList.length) {
@@ -456,7 +602,7 @@ async function main() {
       platforms: ['linux'],
       vendor: 'GNU',
       libKind: 'libc',
-      libName: i === 0 ? 'glibc-arm64 (Debian 12 2.36 + Ubuntu 24.04 2.39 libc/libm)' : `glibc-arm64 part ${i + 1}`,
+      libName: i === 0 ? `glibc-arm64 (${sourceTags.length > 0 ? sourceTags.join(', ') : 'multi-version libc/libm'})` : `glibc-arm64 part ${i + 1}`,
       libId: i,
       entryCount: shardEntriesList.length,
       rawBytes: rawBlob.length,
@@ -482,16 +628,31 @@ async function main() {
     } catch { /* overwrite corrupt manifest */ }
   }
 
+  let structDbMeta = undefined;
+  const structGzPath = path.join(OUT_DIR, 'glibc-arm64-struct.json.gz');
+  if (fs.existsSync(structGzPath)) {
+    const gz = fs.readFileSync(structGzPath);
+    const raw = gunzipSync(gz);
+    structDbMeta = {
+      file: 'glibc-arm64-struct.json.gz',
+      rawBytes: raw.length,
+      gzipBytes: gz.length,
+      rawSha256: sha256Hex(raw),
+      gzipSha256: sha256Hex(gz),
+    };
+  }
+
   const manifest = {
     schema: HEXSIG_HUB_SCHEMA,
     format: 'HSIG1',
     generatedBy: 'tools/hexsig/build-glibc-arm64-pack.mjs',
     packs: [...preservedPacks, ...packMetas],
+    ...(structDbMeta ? { structDb: structDbMeta } : {}),
   };
 
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   console.log(
-    `[build-glibc-arm64] total entries=${entries.length}, shards=${shards.length}, disambiguatedByTail=${disambiguatedByTail}, droppedCollisions=${droppedCollisions}`
+    `[build-glibc-arm64] total entries=${entries.length}, shards=${shards.length}, versionMasked=${versionMaskedCount}, disambiguatedByTail=${disambiguatedByTail}, droppedCollisions=${droppedCollisions}`
   );
 }
 

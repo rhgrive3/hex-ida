@@ -21,7 +21,7 @@ static const StrU32 kElemSize[] = {
   {"int64_t", 8}, {"uint64_t", 8}, {"uint64", 8},
   {"long", 8}, {"unsigned long", 8}, {"long long", 8}, {"unsigned long long", 8},
   {"double", 8}, {"size_t", 8}, {"uintptr_t", 8},
-  {"_OWORD", 16}, {"__int128", 16}, {"unsigned __int128", 16},
+  {"_OWORD", 16}, {"__int128", 16}, {"unsigned __int128", 16}, {"uint128", 16}, {"int128", 16}, {"uint128_t", 16}, {"int128_t", 16},
 };
 
 uint32_t elem_size_of(Str elem) {
@@ -41,15 +41,21 @@ struct StrCanon {
   CanonElem   v;
 };
 
+static constexpr CanonElem kCanonS8  = static_cast<CanonElem>(9u);
+static constexpr CanonElem kCanonF32 = static_cast<CanonElem>(10u);
+static constexpr CanonElem kCanonF64 = static_cast<CanonElem>(11u);
+
 static const StrCanon kCanonElem[] = {
   {"_BYTE", CANON_U8}, {"unsigned __int8", CANON_U8}, {"uint8_t", CANON_U8}, {"uint8", CANON_U8}, {"unsigned char", CANON_U8},
   {"_WORD", CANON_U16}, {"unsigned __int16", CANON_U16}, {"uint16_t", CANON_U16}, {"uint16", CANON_U16}, {"unsigned short", CANON_U16},
   {"_DWORD", CANON_U32}, {"unsigned __int32", CANON_U32}, {"uint32_t", CANON_U32}, {"uint32", CANON_U32}, {"unsigned int", CANON_U32},
   {"_QWORD", CANON_U64}, {"unsigned __int64", CANON_U64}, {"uint64_t", CANON_U64}, {"uint64", CANON_U64}, {"uintptr_t", CANON_U64}, {"size_t", CANON_U64},
-  {"_OWORD", CANON_U128}, {"unsigned __int128", CANON_U128},
+  {"_OWORD", CANON_U128}, {"unsigned __int128", CANON_U128}, {"uint128", CANON_U128}, {"uint128_t", CANON_U128},
+  {"__int8", kCanonS8}, {"int8_t", kCanonS8}, {"char", kCanonS8}, {"signed char", kCanonS8},
   {"__int32", CANON_S32}, {"int32_t", CANON_S32}, {"int32", CANON_S32}, {"int", CANON_S32},
   {"__int64", CANON_S64}, {"int64_t", CANON_S64}, {"long", CANON_S64}, {"long long", CANON_S64},
   {"__int16", CANON_S16}, {"int16_t", CANON_S16}, {"short", CANON_S16},
+  {"float", kCanonF32}, {"double", kCanonF64},
 };
 
 CanonElem canon_elem_of(Str elem) {
@@ -74,6 +80,7 @@ bool is_keyword(Str s) {
 static const char* const kAllocFuncs[] = {
   "malloc", "calloc", "realloc", "aligned_alloc", "mmap", "mmap64",
   "shmat", "_Znwm", "_Znam", "Znwm", "Znam",
+  "objc_alloc", "objc_alloc_init", "swift_allocObject",
 };
 
 bool is_alloc_func(Str s) {
@@ -175,6 +182,8 @@ static const LibcEntry kLibcPtrArgs[] = {
   {"open", LC(0)},
   {"read", LV(1)},
   {"write", LCV(1)},
+  {"send", LCV(1)},
+  {"recv", LV(1)},
   {"pthread_mutex_lock", LV(0)},
   {"pthread_mutex_unlock", LV(0)},
   {"pthread_mutex_init", LV(0) | LV(1)},
@@ -1155,6 +1164,95 @@ bool parse_local_decl(VolatileArena& a, Str code, LocalDecl& out) {
   return false;
 }
 
+Str c11_elem_type(Str elem) {
+  if (elem.eq_c("_BYTE") || elem.eq_c("unsigned __int8") || elem.eq_c("uint8") || elem.eq_c("unsigned char")) {
+    return str_c("uint8_t");
+  }
+  if (elem.eq_c("__int8") || elem.eq_c("signed char")) {
+    return str_c("int8_t");
+  }
+  if (elem.eq_c("_WORD") || elem.eq_c("unsigned __int16") || elem.eq_c("uint16") || elem.eq_c("unsigned short")) {
+    return str_c("uint16_t");
+  }
+  if (elem.eq_c("__int16") || elem.eq_c("short")) {
+    return str_c("int16_t");
+  }
+  if (elem.eq_c("_DWORD") || elem.eq_c("unsigned __int32") || elem.eq_c("uint32") || elem.eq_c("unsigned int")) {
+    return str_c("uint32_t");
+  }
+  if (elem.eq_c("__int32") || elem.eq_c("int32") || elem.eq_c("int")) {
+    return str_c("int32_t");
+  }
+  if (elem.eq_c("_QWORD") || elem.eq_c("unsigned __int64") || elem.eq_c("uint64_t") ||
+      elem.eq_c("unsigned long") || elem.eq_c("unsigned long long") ||
+      elem.eq_c("uintptr_t") || elem.eq_c("size_t")) {
+    return str_c("uint64");
+  }
+  if (elem.eq_c("__int64") || elem.eq_c("long") || elem.eq_c("long long")) {
+    return str_c("int64_t");
+  }
+  if (elem.eq_c("_OWORD") || elem.eq_c("unsigned __int128") || elem.eq_c("__int128") ||
+      elem.eq_c("uint128_t") || elem.eq_c("int128") || elem.eq_c("int128_t")) {
+    return str_c("uint128");
+  }
+  return elem;
+}
+
+bool parse_multi_local_decl(VolatileArena& a, Str code, Str& out_type, AVec<MultiDeclItem>& out_items) {
+  out_items.len = 0;
+  if (code.n < 6 || code.p[code.n - 1] != ';') return false;
+  Str body = code.slice(0, code.n - 1).trim();
+  if (body.find_char(',') < 0) return false;
+
+  // Match leading int64 scalar type (e.g. `uint64`, `uint64_t`, `int64_t`, `uintptr_t`, `unsigned __int64`, `__int64`).
+  uint32_t p = 0;
+  uint32_t save = 0;
+  uint32_t e = 0;
+  if (match_kw_ws(body, p, "unsigned")) {
+    if (match_word_exact(body, p, "__int64", e)) {
+      p = e;
+    } else {
+      return false;
+    }
+  } else {
+    p = save;
+    while (p < body.n && is_ident_char(body.p[p])) ++p;
+    if (p == 0 || p >= body.n) return false;
+  }
+  Str raw_ty = norm_type(a, body.slice(0, p));
+  if (!is_int64_type(raw_ty)) return false;
+  if (p >= body.n || !is_ws(body.p[p])) return false;
+  while (p < body.n && is_ws(body.p[p])) ++p;
+  if (p >= body.n) return false;
+
+  Str rest = body.slice(p, body.n);
+  AVec<Str> parts;
+  if (!split_top(a, rest, ',', parts) || parts.len < 2) return false;
+
+  for (uint32_t i = 0; i < parts.len; ++i) {
+    Str item = parts[i].trim();
+    if (item.n == 0 || !is_ident_start(item.p[0])) return false;
+    uint32_t q = 0;
+    while (q < item.n && is_ident_char(item.p[q])) ++q;
+    Str nm = item.slice(0, q);
+    if (is_keyword(nm)) return false;
+    while (q < item.n && is_ws(item.p[q])) ++q;
+    bool has_init = false;
+    Str init = {nullptr, 0};
+    if (q < item.n) {
+      if (item.p[q] != '=') return false; // reject arrays/pointers/invalid syntax
+      ++q;
+      while (q < item.n && is_ws(item.p[q])) ++q;
+      if (q >= item.n) return false;
+      has_init = true;
+      init = item.slice(q, item.n).trim();
+    }
+    if (!out_items.push(a, {nm, has_init, init})) return false;
+  }
+  out_type = raw_ty;
+  return out_items.len >= 2;
+}
+
 // ── Additive expression & divisibility algebra ──────────────────────────
 
 static bool is_prev_op_char(char c) {
@@ -1584,6 +1682,7 @@ bool divide_term_by_size(VolatileArena& a, Str raw_term, uint64_t D,
         }
         sb.push_c(a, " * ");
         sb.push_u64(a, q);
+        if (rhs_is64) sb.push_c(a, "ULL");
         out_expr = sb.view();
         out_is_zero = false;
         return true;
@@ -1603,6 +1702,7 @@ bool divide_term_by_size(VolatileArena& a, Str raw_term, uint64_t D,
         }
         sb.push_c(a, " * ");
         sb.push_u64(a, q);
+        if (lhs_is64) sb.push_c(a, "ULL");
         out_expr = sb.view();
         out_is_zero = false;
         return true;
@@ -1799,7 +1899,7 @@ bool match_deref_type(Str s, uint32_t& out_len) {
     }
   }
   static const char* const kSingleTypes[] = {
-    "__int128", "__int64", "__int32", "__int16", "__int8",
+    "__int128", "uint128_t", "int128_t", "uint128", "int128", "__int64", "__int32", "__int16", "__int8",
     "uint64_t", "uint32_t", "uint16_t", "uint8_t",
     "uint64", "uint32", "uint16", "uint8",
     "int64_t", "int32_t", "int16_t", "int8_t",
@@ -2698,11 +2798,13 @@ void collect_char_call_sub_matches(VolatileArena& a, Str code, Str X, AVec<uint3
 }
 
 bool has_addr_of(Str code, Str name) {
-  // &\s*name\b
+  // (?<!&)&(?!&)[\s(]*name\b
   for (uint32_t i = 0; i < code.n; ++i) {
     if (code.p[i] != '&') continue;
+    if (i + 1 < code.n && code.p[i + 1] == '&') { ++i; continue; }
+    if (i > 0 && code.p[i - 1] == '&') continue;
     uint32_t q = i + 1;
-    while (q < code.n && is_ws(code.p[q])) ++q;
+    while (q < code.n && (is_ws(code.p[q]) || code.p[q] == '(')) ++q;
     if (q + name.n <= code.n && bytes_eq(code.p + q, name.p, name.n) &&
         (q + name.n == code.n || !is_word(code.p[q + name.n]))) {
       return true;

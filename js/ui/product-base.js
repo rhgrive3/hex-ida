@@ -1,3 +1,4 @@
+import { regionContainingAddress } from '../binary/region-lookup.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import {
   ROUTES, PRIMARY_NAV, EXPLORER_SCOPES, FUNCTION_TABS, createActionRegistry,
@@ -13,7 +14,7 @@ import { pick, t, isJa as i18nIsJa, lang as i18nLang } from '../i18n.js';
 import { formatProjectError } from '../project/errors.js';
 import { menu, copyText, toast, closeTopSheet, closeAllSheets, closeMenu, Sheet, el, button, alertDialog } from '../ui.js';
 import {
-  currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches,
+  currentFunctionAddr, showTools, showRename, showComment, showDebugger, showGlobals, showPatches, prettyName,
 } from '../tools.js';
 import { findGlobals, importList } from '../linkage.js';
 import { findCxxClasses } from '../rtti.js';
@@ -291,7 +292,7 @@ export function isFunctionStart(app, rawAddr) {
   let big;
   try { big = BigInt(rawAddr); } catch { return false; }
   const regions = app?.store?.get?.('regions') || [];
-  const region = regions.find((r) => r && r.size > 0n && big >= r.vmAddr && big < r.vmAddr + r.size);
+  const region = regionContainingAddress(regions, big);
   if (region && !region.exec) return false;
   const sym = app?.symbols;
   if (!sym) return false;
@@ -315,7 +316,7 @@ export function bookmarkLabel(app, rawAddr) {
   let big;
   try { big = BigInt(rawAddr); } catch { return String(rawAddr); }
   const regions = app?.store?.get?.('regions') || [];
-  const region = regions.find((r) => r && r.size > 0n && big >= r.vmAddr && big < r.vmAddr + r.size);
+  const region = regionContainingAddress(regions, big);
   const sym = app?.symbols;
   const exactSym = sym && (sym.nameAt?.(big) || sym.label?.(big)) || null;
   if (!region || region.exec) {
@@ -339,7 +340,7 @@ export function openAddressTarget(app, router, rawAddr, { preferTab } = {}) {
   let big;
   try { big = BigInt(rawAddr); } catch { return false; }
   const regions = app?.store?.get?.('regions') || [];
-  const region = regions.find((r) => r && r.size > 0n && big >= r.vmAddr && big < r.vmAddr + r.size);
+  const region = regionContainingAddress(regions, big);
   const isExec = !region || !!region.exec;
   if (isExec && isFunctionStart(app, big)) {
     const verified = app?.validatedFunctionRange?.(big);
@@ -2221,8 +2222,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const itemAddr = safeBigInt(item.addr);
           if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
           const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
+          // Show C++/Swift/Rust names demangled, as a disassembler list does.
           return listRow({
-            title: item.name,
+            title: prettyName(item.name) || item.name,
             subtitle: buildFnSubtitle(itemAddr),
             meta: item.size != null ? String(item.size) + ' B' : '',
             badge: makeEditedBadge(itemAddr.toString()),
@@ -2265,8 +2267,9 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const itemAddr = safeBigInt(item.addr);
           if (itemAddr == null) return listRow({ title: String(item?.name || '—'), subtitle: '' });
           const action = makeFnRowAction(itemAddr, item.name, () => syncFilterChips());
+          // Show C++/Swift/Rust names demangled, as a disassembler list does.
           return listRow({
-            title: item.name,
+            title: prettyName(item.name) || item.name,
             subtitle: [buildFnSubtitle(itemAddr), libraryLabel(itemAddr)].filter(Boolean).join(' · '),
             meta: item.size != null ? String(item.size) + ' B' : '',
             badge: makeEditedBadge(itemAddr.toString()),
@@ -3143,6 +3146,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       isRelocatableObject: sliceInfo?.filetype === 1,
     });
     const toolbar = h('div', 'ui-code-toolbar');
+    const foldBar = h('button', 'ui-prelude-fold-bar');
+    foldBar.type = 'button';
+    foldBar.hidden = true;
+    foldBar.setAttribute('role', 'button');
+    foldBar.tabIndex = 0;
+    foldBar.setAttribute('aria-expanded', 'false');
     const code = h('pre', 'ui-pseudocode mono');
     code.tabIndex = 0;
 
@@ -3217,6 +3226,43 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     let initialFirstGoalHighlight = null;
     let initialGoalSummary = null;
     let activePreludeCount = 0;
+    let fallbackPreludeShown = false;
+    let fallbackToolbarToggle = null;
+    const syncFallbackPreludeUi = (count = activePreludeCount) => {
+      activePreludeCount = count;
+      const hasPrelude = count > 0;
+      const showLabel = text(`▸ 関数前の定義（${count} 行）を表示`, `▸ Show preamble definitions (${count} lines)`);
+      const hideLabel = text(`▾ 関数前の定義（${count} 行）をたたむ`, `▾ Hide preamble definitions (${count} lines)`);
+      const hint = text(
+        'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
+        'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
+      );
+      code.classList.toggle('fold-prelude', hasPrelude);
+      code.classList.toggle('show-prelude', hasPrelude && fallbackPreludeShown);
+      foldBar.hidden = !hasPrelude;
+      foldBar.setAttribute('aria-expanded', String(hasPrelude && fallbackPreludeShown));
+      foldBar.textContent = fallbackPreludeShown ? hideLabel : showLabel;
+      foldBar.title = hint;
+      if (fallbackToolbarToggle) {
+        fallbackToolbarToggle.hidden = !hasPrelude;
+        fallbackToolbarToggle.setAttribute('aria-pressed', String(hasPrelude && fallbackPreludeShown));
+        fallbackToolbarToggle.setAttribute('aria-expanded', String(hasPrelude && fallbackPreludeShown));
+        fallbackToolbarToggle.textContent = fallbackPreludeShown ? hideLabel : showLabel;
+        fallbackToolbarToggle.title = hint;
+      }
+    };
+    const toggleFallbackPrelude = () => {
+      if (activePreludeCount <= 0) return;
+      fallbackPreludeShown = !fallbackPreludeShown;
+      syncFallbackPreludeUi(activePreludeCount);
+    };
+    foldBar.addEventListener('click', toggleFallbackPrelude);
+    foldBar.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault?.();
+        toggleFallbackPrelude();
+      }
+    });
 
     const renderFallbackLines = (isInitial = false) => {
       tokHl?.destroy?.();
@@ -3233,8 +3279,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       ));
       const sigIdx = findSignatureLineIndex(activeLines);
       const prelude = preludeLength(activeLines);
-      activePreludeCount = prelude;
-      code.classList.toggle('fold-prelude', prelude > 0);
+      syncFallbackPreludeUi(prelude);
 
       const highlightLines = goalCtx && activeText ? findGoalHighlightLines(activeText, { ...goalCtx, functionAddr: addr }) : [];
       const highlightSet = new Set(highlightLines);
@@ -3362,7 +3407,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     toolbar.append(
-      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(code.textContent, text('疑似C', 'Pseudocode')) }),
+      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudocode')) }),
       uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; code.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } }),
       cleanToggle,
       notesToggle,
@@ -3370,23 +3415,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       asmBtn,
       hlBadge,
     );
-    if (activePreludeCount > 0) {
-      const preludeCount = activePreludeCount;
-      const toggle = uiButton(text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`), {
-        cls: 'ui-secondary-action',
-        pressed: false,
-        onClick: () => {
-          const shown = !code.classList.contains('show-prelude');
-          code.classList.toggle('show-prelude', shown);
-          toggle.setAttribute('aria-pressed', String(shown));
-          toggle.textContent = shown ? text('型の定義をたたむ', 'Hide type definitions') : text(`型の定義を表示（${preludeCount} 行）`, `Show type definitions (${preludeCount} lines)`);
-        },
-      });
-      toolbar.append(toggle);
-    }
+    fallbackToolbarToggle = uiButton('', {
+      cls: 'ui-secondary-action',
+      pressed: false,
+      onClick: toggleFallbackPrelude,
+    });
+    syncFallbackPreludeUi(activePreludeCount);
+    if (activePreludeCount > 0) toolbar.append(fallbackToolbarToggle);
     markMission(app, 'read-pseudo');
     const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines, initialFirstGoalHighlight) : null;
-    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, code);
+    content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
     if (structuredRawLines && structuredRawLines.length > 0 && !fallbackSignal?.aborted && !routeSignal.aborted) {
@@ -3564,9 +3602,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const functionComment = app.notes?.comment?.(addr) || '';
         let wrap = false;
         let codeRef = null;
+        let provenanceViewRef = null;
         let findBarRef = null;
 
-        const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => { if (codeRef) copyText(codeRef.textContent, text('疑似C', 'Pseudocode')); } });
+        const copyBtn = uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => {
+          const copyValue = typeof provenanceViewRef?.getCompilableText === 'function'
+            ? provenanceViewRef.getCompilableText()
+            : codeRef?.textContent;
+          if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudocode'));
+        } });
         const wrapBtn = uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; codeRef?.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } });
         const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
         findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
@@ -3623,6 +3667,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         disposeProvenanceView();
         activeFallbackTokHl?.destroy?.();
         activeFallbackTokHl = null;
+        provenanceViewRef = provenanceView;
         activeProvenanceView = provenanceView;
         if (pendingStringLoad && stringsMod && typeof provenanceView?.setStringAt === 'function') {
           const loadRef = pendingStringLoad;
@@ -4688,14 +4733,20 @@ function decompileNotice(res) {
   const value = res?.value || {};
   const warnings = Array.isArray(value.warnings) ? value.warnings.map(String) : [];
   const partial = res?.completeness && res.completeness !== 'complete';
-  const fallback = value.semantic === false;
+  // The C++20/WASM engine is the canonical decompiler. Its results carry
+  // `semantic: false` (they are not the JS Semantic IR pipeline) but they are
+  // not a fallback, so they must not be labelled as one.
+  const nativeEngine = value.wasmAccelerated === true;
+  const fallback = value.semantic === false && !nativeEngine;
   if (!partial && !fallback && !warnings.length) return null;
   const root = h('div', 'ui-decompile-notice');
   root.setAttribute('role', 'note');
   const lines = [];
   lines.push(fallback
     ? text('簡易版の逆コンパイラの結果です（意味解析の結果ではありません）。', 'Produced by the fallback decompiler, not the Semantic IR pipeline.')
-    : text('意味解析（Semantic IR）の結果です。', 'Produced by the Semantic IR pipeline.'));
+    : nativeEngine
+      ? text('C++ エンジン（WASM）の結果です。', 'Produced by the C++ (WASM) decompiler engine.')
+      : text('意味解析（Semantic IR）の結果です。', 'Produced by the Semantic IR pipeline.'));
   if (partial) {
     const reason = res?.status?.reason;
     const mappedReason = reason ? reasonText(reason) : null;
@@ -4708,7 +4759,7 @@ function decompileNotice(res) {
   // One compact line above the code; the full explanation stays one tap away.
   const unique = [...new Set(lines)];
   const summaryText = [
-    fallback ? text('簡易版の逆コンパイラ', 'Fallback decompiler') : text('意味解析', 'Semantic IR'),
+    fallback ? text('簡易版の逆コンパイラ', 'Fallback decompiler') : nativeEngine ? text('C++ エンジン', 'C++ engine') : text('意味解析', 'Semantic IR'),
     partial ? text('一部の結果', 'partial') : null,
     warnings.length ? text(`注意 ${warnings.length} 件`, `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`) : null,
   ].filter(Boolean).join(' · ');
@@ -5887,7 +5938,7 @@ export function installProductUI(app) {
           try {
             const target = safeNonNegativeBigInt(raw);
             if (target == null) throw new RangeError('Invalid code address');
-            const region = (app.store.get('regions') || []).find((r) => r.size > 0n && target >= r.vmAddr && target < r.vmAddr + r.size);
+            const region = regionContainingAddress(app.store.get('regions') || [], target);
             /* Data (a string, a constant) is not code: show its bytes in Hex
                instead of disassembling it into meaningless instructions. */
             if (region && !region.exec) {
@@ -6232,7 +6283,7 @@ export function installProductUI(app) {
           const lineAddr = activeLineAddr();
           if (lineAddr != null) {
             const regions = app.store?.get?.('regions') || [];
-            const region = regions.find((r) => r && r.size > 0n && lineAddr >= r.vmAddr && lineAddr < r.vmAddr + r.size);
+            const region = regionContainingAddress(regions, lineAddr);
             const fnAtLine = region?.exec ? currentFunctionAddr(app) : null;
             if ((region && !region.exec) || fnAtLine == null) {
               showXrefs(app, lineAddr);

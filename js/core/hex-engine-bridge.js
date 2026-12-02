@@ -43,10 +43,9 @@ const HEX_IR_NONE = 0xffffffff;
 // Known ARM64 regression guards kept explicitly blocked in JS before WASM
 // invocation; all other instructions are delegated directly to C++'s strict
 // 0-diff gate (`hex_engine_decompile_arm64` -> HEX_OK vs HEX_ERR_UNSUPPORTED).
-const EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS = Object.freeze(new Set([
-  'mneg',
-  'smull',
-]));
+// Both `mneg` and `smull` are supported by the WASM general emitter (`arm64_general_emit.cpp`);
+// tiny JS-parity functions are gated directly by C++ (`HEX_ERR_UNSUPPORTED`).
+export const EXPLICIT_UNSUPPORTED_ARM64_MNEMONICS = Object.freeze(new Set([]));
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -55,6 +54,12 @@ const textDecoder = new TextDecoder();
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
 function noteFallback(domain, reason) {
+  if (reason === 'wasm_exception') {
+    activeProgramScanGeneration = 0;
+    if (wasmModuleApi && typeof wasmModuleApi.invalidateHexEngineInstanceOnTrap === 'function') {
+      wasmModuleApi.invalidateHexEngineInstanceOnTrap();
+    }
+  }
   recordFallback(`${domain}:${reason}`);
   return null;
 }
@@ -582,13 +587,7 @@ function classifyUnsupportedArm64Insn(word, insn, wordCount = 0) {
   if (isNonAliasOrrRegister(w, mn, ops) || isOrrImmediate(w)) {
     return 'unsupported_insn:orr';
   }
-  // Bit-level fallback guards for MNEG and SMULL when mnemonic metadata is omitted (FMOV imm is handled natively in WASM).
-  if (((w & 0x7fe0fc00) >>> 0) === 0x1b00fc00) {
-    return 'unsupported_insn:mneg';
-  }
-  if (((w & 0xffe0fc00) >>> 0) === 0x9b207c00) {
-    return 'unsupported_insn:smull';
-  }
+  // MNEG and SMULL are delegated directly to C++ (general emitter supports both).
   if (wordCount === 2 && ((w & 0x7f800000) >>> 0) === 0x12800000) {
     return 'unsupported_insn:movn';
   }
@@ -2200,6 +2199,19 @@ function scanArm64EntryArgRegsJs(bytes) {
     // BR / BRAA / BRAB / BRAAZ / BRABZ / BLR / BLRAA* / unconditional B:
     // If reached before any x0..x7 / d0..d7 read, this is a .plt stub, Mach-O __stubs,
     // or tail-call thunk rather than a proven 0-argument function body.
+    if (((w & 0xFC000000) >>> 0) === 0x14000000) {
+      const imm26 = w & 0x03FFFFFF;
+      const imm = (imm26 << 6) >> 6;
+      if (imm > 0 && imm < wordCount - i) {
+        decoded += 1;
+        i = i + imm - 1;
+        continue;
+      }
+      if (readInt === 0 && readFp === 0) return null;
+      isTailThunk = true;
+      decoded += 1;
+      break;
+    }
     if (
       ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
       || ((w & 0xFFFFF81F) >>> 0) === 0xD61F081F
@@ -2207,7 +2219,6 @@ function scanArm64EntryArgRegsJs(bytes) {
       || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
       || ((w & 0xFFFFF81F) >>> 0) === 0xD63F081F
       || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800
-      || ((w & 0xFC000000) >>> 0) === 0x14000000
     ) {
       if (readInt === 0 && readFp === 0) return null;
       isTailThunk = true;
@@ -2395,6 +2406,137 @@ function scanArm64EntryArgRegsJs(bytes) {
     if ((readFp & (1 << r)) !== 0) fpCount = r + 1;
   }
   return { intCount, fpCount, isTailThunk };
+}
+
+function extractThinWrapperBranchTarget(bytes, baseAddr) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
+  let baseBig;
+  try {
+    baseBig = BigInt(baseAddr ?? 0n);
+  } catch {
+    return null;
+  }
+  const limit = Math.min(16, Math.floor(bytes.length / 4));
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < limit; i += 1) {
+    const w = dv.getUint32(i * 4, true) >>> 0;
+    if (w === 0 || w === 0xFFFFFFFF) return null;
+    if (w === 0xD65F03C0 || w === 0xD65F0BFF || w === 0xD65F0FFF) return null;
+    // Disqualify indirect branches/calls and conditional branches
+    if (
+      ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+      || ((w & 0xFFFFF81F) >>> 0) === 0xD61F081F
+      || ((w & 0xFFFFF800) >>> 0) === 0xD71F0800
+      || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
+      || ((w & 0xFFFFF81F) >>> 0) === 0xD63F081F
+      || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800
+      || ((w & 0xFF000010) >>> 0) === 0x54000000
+      || ((w & 0x7E000000) >>> 0) === 0x34000000
+      || ((w & 0x7E000000) >>> 0) === 0x36000000
+    ) {
+      return null;
+    }
+    // Unconditional B #imm26
+    if (((w & 0xFC000000) >>> 0) === 0x14000000) {
+      const imm = ((w & 0x03FFFFFF) << 6) >> 6;
+      if (imm > 0 && imm < limit - i) {
+        i = i + imm - 1;
+        continue;
+      }
+      const target = baseBig + BigInt(i * 4) + BigInt(imm * 4);
+      if (target === baseBig) return null;
+      return { target, kind: 'b' };
+    }
+    // Direct BL #imm26: allow only if no subsequent calls or non-epilogue branches follow
+    if (((w & 0xFC000000) >>> 0) === 0x94000000) {
+      const imm = ((w & 0x03FFFFFF) << 6) >> 6;
+      const target = baseBig + BigInt(i * 4) + BigInt(imm * 4);
+      if (target === baseBig) return null;
+      for (let j = i + 1; j < limit; j += 1) {
+        const nw = dv.getUint32(j * 4, true) >>> 0;
+        if (nw === 0 || nw === 0xFFFFFFFF) break;
+        if (nw === 0xD65F03C0 || nw === 0xD65F0BFF || nw === 0xD65F0FFF) break;
+        if (((nw & 0xFFE0001F) >>> 0) === 0xD4200000) break; // BRK
+        if (
+          ((nw & 0xFC000000) >>> 0) === 0x94000000
+          || ((nw & 0xFC000000) >>> 0) === 0x14000000
+          || ((nw & 0xFFFFFC1F) >>> 0) === 0xD61F0000
+          || ((nw & 0xFFFFF81F) >>> 0) === 0xD61F081F
+          || ((nw & 0xFFFFF800) >>> 0) === 0xD71F0800
+          || ((nw & 0xFFFFFC1F) >>> 0) === 0xD63F0000
+          || ((nw & 0xFFFFF81F) >>> 0) === 0xD63F081F
+          || ((nw & 0xFFFFF800) >>> 0) === 0xD73F0800
+          || ((nw & 0xFF000010) >>> 0) === 0x54000000
+          || ((nw & 0x7E000000) >>> 0) === 0x34000000
+          || ((nw & 0x7E000000) >>> 0) === 0x36000000
+        ) {
+          return null;
+        }
+      }
+      return { target, kind: 'bl' };
+    }
+  }
+  return null;
+}
+
+function resolveThinWrapperArgSpec(startAddr, initialBytes, { symbolFor, readBytes, fileBytes, sections, argRegCache }) {
+  const visited = new Set([startAddr]);
+  let curAddr = startAddr;
+  let curBytes = initialBytes;
+  let resolvedTargetSym = null;
+  for (let hop = 0; hop < 2; hop += 1) {
+    if (!(curBytes instanceof Uint8Array) || curBytes.length < 4) break;
+    const next = extractThinWrapperBranchTarget(curBytes, curAddr);
+    if (!next || visited.has(next.target)) break;
+    visited.add(next.target);
+    let nextSym = null;
+    if (typeof symbolFor === 'function') {
+      try { nextSym = symbolFor(next.target) || null; } catch {}
+    }
+    if (nextSym && !resolvedTargetSym) resolvedTargetSym = nextSym;
+    if (nextSym) {
+      const abi = lookupCallAbiWasm(nextSym);
+      if (
+        abi
+        && !abi.isVariadic
+        && !abi.isObjcMsgSendStub
+        && abi.fixedFpArgs === 0
+        && (abi.fixedIntArgs > 0 || abi.isVoidReturn || abi.isInLibcSpecs || abi.isStdDeclared)
+      ) {
+        return {
+          intCount: abi.fixedIntArgs,
+          fpCount: 0,
+          proven: true,
+          isTailThunk: false,
+          retVoid: abi.isVoidReturn,
+          resolvedTargetSym: nextSym,
+        };
+      }
+    }
+    const nextKey = next.target.toString(16);
+    let nextScanned = argRegCache && argRegCache.has(nextKey) ? argRegCache.get(nextKey) : undefined;
+    let nextBytes = null;
+    if (nextScanned === undefined) {
+      nextBytes = readBinaryBytesAt(next.target, 256, { readBytes, fileBytes, sections });
+      nextScanned = scanArm64EntryArgRegs(nextBytes);
+      setBoundedCacheEntry(argRegCache, nextKey, nextScanned, MAX_CACHED_ARGREGS_PER_BINARY);
+    }
+    if (nextScanned && !nextScanned.isTailThunk) {
+      return {
+        intCount: nextScanned.intCount,
+        fpCount: nextScanned.fpCount,
+        proven: true,
+        isTailThunk: false,
+        resolvedTargetSym,
+      };
+    }
+    if (!nextBytes) {
+      nextBytes = readBinaryBytesAt(next.target, 256, { readBytes, fileBytes, sections });
+    }
+    curAddr = next.target;
+    curBytes = nextBytes;
+  }
+  return resolvedTargetSym ? { resolvedTargetSym } : null;
 }
 
 function extractIndirectBranchTableVas(words, baseAddr) {
@@ -3283,14 +3425,27 @@ function replaceVoidTailReturnJs(text, oldCall, newCall, tailRetStmt) {
   });
 }
 
-export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false } = {}) {
+export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitMeta = null } = {}) {
   const isObjcContext = (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')))
     || text.includes('typedef void * SEL;');
   let preText = text;
   if (isObjcContext) {
     preText = resolveObjcIvarGlobals(preText, symbolFor);
   }
-  const isGeneral = preText.includes('/* arguments unknown */') || preText.includes('__hex_global_') || preText.includes('static uint64 global_') || (typeof symbolFor === 'function' && preText.includes('uint64 x0 = '));
+  const explicitIsGeneral = typeof isGeneralOutput === 'boolean'
+    ? isGeneralOutput
+    : (typeof emitterKind === 'string' && emitterKind.trim().length > 0
+      ? emitterKind.trim().toLowerCase() === 'general'
+      : (typeof emitMeta?.isGeneral === 'boolean'
+        ? emitMeta.isGeneral
+        : (typeof emitMeta?.emitterKind === 'string' && emitMeta.emitterKind.trim().length > 0
+          ? emitMeta.emitterKind.trim().toLowerCase() === 'general'
+          : null)));
+  const inferredIsGeneral = preText.includes('/* arguments unknown */')
+    || preText.includes('__hex_global_')
+    || preText.includes('static uint64 global_')
+    || (typeof symbolFor === 'function' && preText.includes('uint64 x0 = '));
+  const isGeneral = explicitIsGeneral !== null ? explicitIsGeneral : inferredIsGeneral;
   if (!isGeneral) {
     let earlyOut = preText;
     if (allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+['))) {
@@ -3859,6 +4014,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
 
         // Priority 2: Self call, knownCallSignature whitelist, 0-colon objc_msgSend$<sel>, or callee entry scan
         let argSpec = null;
+        let resolvedWrapperSym = null;
         if (isSelfCall && outerSigM) {
           const pStr = outerSigM[3].trim();
           const params = (!pStr || pStr === 'void') ? [] : pStr.split(',').map((s) => s.trim());
@@ -3901,18 +4057,42 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             const argRegCache = getCalleeArgRegCache(fileBytes);
             const argCacheKey = callAddr.toString(16);
             let scanned = argRegCache && argRegCache.has(argCacheKey) ? argRegCache.get(argCacheKey) : undefined;
+            let calleeBytes = null;
             if (scanned === undefined) {
-              const calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
+              calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
               scanned = scanArm64EntryArgRegs(calleeBytes);
               setBoundedCacheEntry(argRegCache, argCacheKey, scanned, MAX_CACHED_ARGREGS_PER_BINARY);
             }
             if (scanned) {
               argSpec = { intCount: scanned.intCount, fpCount: scanned.fpCount, proven: !scanned.isTailThunk, isTailThunk: !!scanned.isTailThunk };
             }
+            if (!scanned || scanned.isTailThunk) {
+              if (!calleeBytes) {
+                calleeBytes = readBinaryBytesAt(callAddr, 256, { readBytes, fileBytes, sections });
+              }
+              const thin = resolveThinWrapperArgSpec(callAddr, calleeBytes, {
+                symbolFor, readBytes, fileBytes, sections, argRegCache,
+              });
+              if (thin) {
+                if (thin.resolvedTargetSym) resolvedWrapperSym = thin.resolvedTargetSym;
+                if (thin.proven) {
+                  const baseInt = argSpec ? argSpec.intCount : 0;
+                  const baseFp = argSpec ? argSpec.fpCount : 0;
+                  argSpec = {
+                    intCount: Math.max(baseInt, thin.intCount || 0),
+                    fpCount: Math.max(baseFp, thin.fpCount || 0),
+                    proven: true,
+                    isTailThunk: false,
+                    ...(thin.retVoid !== undefined ? { retVoid: thin.retVoid } : {}),
+                  };
+                }
+              }
+            }
           }
         }
 
         const isObjcMsgSendStub = typeof rawSym === 'string' && /^_?objc_msgSend(?:Super2?)?\$/.test(rawSym);
+        const hasProvenTargetSym = Boolean(cName || resolvedWrapperSym);
 
         // Priority 3: Caller-side defined argument registers before call site
         if (!argSpec || argSpec.isTailThunk) {
@@ -3930,11 +4110,11 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
             }
           }
           if (foundCaller) {
-            // Resolved external symbol (.plt / shared lib) with concrete caller-set arg regs
-            argSpec = { intCount: bestInt, fpCount: bestFp, proven: Boolean(cName) };
-            if (!cName) hasUnprovenCallArgs = true;
-          } else if (!argSpec && cName) {
-            // Named symbol with no callee bytes and no caller-set regs -> 0-arg call
+            // Resolved external symbol (.plt / shared lib / 1-2 hop wrapper to __stubs) with concrete caller-set arg regs
+            argSpec = { intCount: bestInt, fpCount: bestFp, proven: hasProvenTargetSym };
+            if (!hasProvenTargetSym) hasUnprovenCallArgs = true;
+          } else if (!argSpec && hasProvenTargetSym) {
+            // Named symbol (or thin wrapper to named __stubs symbol) with no callee bytes and no caller-set regs -> 0-arg call
             argSpec = { intCount: 0, fpCount: 0, proven: true };
           }
         }
@@ -4152,22 +4332,65 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       || new RegExp(`\\*[^;\\n]*&\\s*global_${hex}\\b[^;\\n]*=(?!=)`).test(code)
     );
     const isGlobalMultiByteNumericDerefInCode = (code, hex) => {
-      if (new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|int|short|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*&\\s*global_${hex}\\b`).test(code)) {
+      const numericPtrTypes = '(?:u?int(?:16|32|64|128)(?:_t)?|int|short|long(?:\\s+long)?|float|double)';
+      if (new RegExp(`\\*\\s*\\(\\s*${numericPtrTypes}\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:uintptr_t|uint64|uint64_t)\\s*\\)\\s*|\\(\\s*)*&\\s*global_${hex}\\b`).test(code)) {
         return true;
       }
       if (new RegExp(`&\\s*global_${hex}\\b\\s*\\)?\\s*[+-]`).test(code)) {
         return true;
       }
-      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\\(\\s*(?:uint64|uintptr_t)\\s*\\)\\s*)*\\(?\\s*&\\s*global_${hex}\\b`, 'g');
+      const ptrCastPrefix = `(?:\\(\\s*(?:uint64|uint64_t|int64_t|uintptr_t|(?:const\\s+)?(?:void|char|${numericPtrTypes})\\s*\\*)\\s*\\)\\s*|\\(\\s*)*`;
+      const assignRe = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*${ptrCastPrefix}&\\s*global_${hex}\\b`, 'g');
+      const lineAssignRe = new RegExp(`^\\s*(?:((?:const\\s+)?(?:u?int(?:8|16|32|64|128)(?:_t)?|int|short|long(?:\\s+long)?|float|double|size_t|uintptr_t|void|char)(?:\\s*\\*)?)\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*=(?!=)\\s*([^;]+);?`);
+      const numericPtrDeclRe = new RegExp(`^(?:const\\s+)?${numericPtrTypes}\\s*\\*$`);
+      const numericPtrCastRe = new RegExp(`\\(\\s*(?:const\\s+)?${numericPtrTypes}\\s*\\*\\s*\\)`);
+      const lineCompoundOffRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[+-]=\s*/;
       let m;
       while ((m = assignRe.exec(code)) !== null) {
-        const reg = m[1];
-        const derefRe = new RegExp(`\\*\\s*\\(\\s*(?:u?int(?:16|32|64|128)(?:_t)?|float|double)\\s*\\*\\s*\\)\\s*\\(?\\s*(?:\\(\\s*uintptr_t\\s*\\)\\s*)?\\(?\\s*${reg}\\b`);
-        const reassRe = new RegExp(`^\\s*${reg}\\s*=(?!=)`);
-        const afterLines = code.slice(assignRe.lastIndex).split('\n').slice(1, 12);
-        for (const ln of afterLines) {
+        const live = new Set([m[1]]);
+        const typedNumPtrs = new Set();
+        const rawLines = code.slice(assignRe.lastIndex).split('\n').slice(0, 65);
+        const firstSemi = rawLines[0].indexOf(';');
+        const stmts = [];
+        if (firstSemi >= 0) {
+          const tail = rawLines[0].slice(firstSemi + 1).trim();
+          if (tail) stmts.push(...tail.split(';'));
+        }
+        for (let li = 1; li < rawLines.length; li += 1) {
+          stmts.push(rawLines[li]);
+        }
+        for (const ln of stmts) {
+          if (live.size === 0 || /^\}/.test(ln)) break;
+          const aliasAlt = [...live].join('|');
+          const derefRe = new RegExp(
+            `\\*\\s*\\(\\s*${numericPtrTypes}\\s*\\*\\s*\\)\\s*(?:\\(\\s*(?:uintptr_t|uint64|uint64_t)\\s*\\)\\s*|\\(\\s*)*\\b(?:${aliasAlt})\\b`,
+          );
           if (derefRe.test(ln)) return true;
-          if (reassRe.test(ln) || /^\s*\}/.test(ln)) break;
+          if (typedNumPtrs.size > 0) {
+            const numPtrAlt = [...typedNumPtrs].join('|');
+            const typedDerefRe = new RegExp(`(?:\\*\\s*\\(?\\s*\\b(?:${numPtrAlt})\\b|\\b(?:${numPtrAlt})\\s*\\[)`);
+            if (typedDerefRe.test(ln)) return true;
+          }
+          const am = lineAssignRe.exec(ln);
+          if (am) {
+            const declType = (am[1] || '').trim();
+            const dst = am[2];
+            const rhs = am[3].trim();
+            const copyRe = new RegExp(
+              `^${ptrCastPrefix}\\b(?:${aliasAlt})\\b(?:\\s*\\))*(?:\\s*[+-]\\s*(?:0x[0-9A-Fa-f]+|\\d+)[uUlL]*\\s*\\)*)?$`,
+            );
+            if (copyRe.test(rhs)) {
+              live.add(dst);
+              if (numericPtrDeclRe.test(declType) || numericPtrCastRe.test(rhs)) {
+                typedNumPtrs.add(dst);
+              }
+            } else {
+              live.delete(dst);
+              typedNumPtrs.delete(dst);
+            }
+          } else if (!lineCompoundOffRe.test(ln)) {
+            // Non-assignment statement (call, branch, etc.) preserves live alias set.
+          }
         }
       }
       return false;
@@ -4262,7 +4485,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         const escapedStr = formatCStringBytes(bytes, 0, bytes.length, true);
         if (escapedStr !== null && escapedStr.length >= 1) {
           changed = true;
-          resolvedRoStringGlobals.push({ hex, escapedStr });
+          resolvedRoStringGlobals.push({ hex, escapedStr, bytes });
           return '';
         }
       }
@@ -4324,7 +4547,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         }
       }
     }
-    for (const { hex, escapedStr } of resolvedRoStringGlobals) {
+    for (const { hex, escapedStr, bytes } of resolvedRoStringGlobals) {
       // Inline (const char *)&global_XXXX / (char *)&global_XXXX directly as C string literals.
       out = out.replace(
         new RegExp(`\\(\\s*(?:const\\s+)?char\\s*\\*\\s*\\)\\s*&global_${hex}\\b`, 'g'),
@@ -4335,10 +4558,33 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       if (!new RegExp(`\\bglobal_${hex}\\b`).test(withoutDef)) {
         out = withoutDef;
       } else {
-        out = out.replace(
-          defRe,
-          (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+        const looksLikeSingleCtrlInt32 = Boolean(
+          bytes && bytes.length >= 4
+          && bytes[0] < 0x20 && bytes[1] === 0 && bytes[2] === 0 && bytes[3] === 0,
         );
+        const hasNonAddrUse = new RegExp(`(?<!&\\s*)\\bglobal_${hex}\\b`).test(withoutDef);
+        if (
+          bytes && bytes.length > 0
+          && (isGlobalMultiByteNumericDerefInCode(withoutDef, hex) || hasNonAddrUse || looksLikeSingleCtrlInt32)
+        ) {
+          needUint8 = true;
+          const hexParts = new Array(bytes.length);
+          for (let bi = 0; bi < bytes.length; bi += 1) hexParts[bi] = HEX_BYTE_LUT[bytes[bi]];
+          const arr = hexParts.join(', ');
+          const bufDecl = `static _Alignas(16) uint8_t __hex_global_${hex}_buf[${bytes.length}] = { ${arr} };`;
+          const macroRhs = (hasNonAddrUse && bytes.length >= 8)
+            ? `(*(uint64 *)__hex_global_${hex}_buf)`
+            : `(__hex_global_${hex}_buf[0])`;
+          out = out.replace(
+            defRe,
+            (m) => `${m.startsWith('\n') ? '\n' : ''}${bufDecl}\n#define global_${hex} ${macroRhs}`,
+          );
+        } else {
+          out = out.replace(
+            defRe,
+            (m) => `${m.startsWith('\n') ? '\n' : ''}#define global_${hex} ("${escapedStr}"[0])`,
+          );
+        }
       }
     }
     if (resolvedFuncPtrGlobals.length > 0 || resolvedRoStringGlobals.length > 0) {
@@ -5154,7 +5400,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
     throw err;
   }
 }
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false } = {}) {
+export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -5371,7 +5617,10 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     }
 
     const rawHadUnknownArgs = rawPseudocode.includes('/* arguments unknown */');
-    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed) });
+    const wasmEmitterKind = typeof ex.hex_engine_decompile_get_emitter_kind === 'function'
+      ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
+      : null;
+    const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind });
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');
@@ -7242,6 +7491,7 @@ export {
   hexsigMatchBatch,
   hexsigExtractArm64StructFeaturesBatch,
   hexsigScoreStructBatch,
+  hexsigMatchFnCandidates,
 } from './bridge-hexsig.js';
 
 export {
@@ -7253,4 +7503,74 @@ export {
   ensureSwiftWasmReady,
   swiftUnwrapArm64ThunkBatch,
   swiftResolveVtableLabelsBatch,
+  swiftInspectMetadataAccessorBatch,
 } from './bridge-swift.js';
+
+/**
+ * Runs the in-WASM typed-pointer / array-subscript / safe-cast rewrite pass
+ * (`hex_engine_rewrite_typed_pointers_c`) on a flat C text buffer.
+ *
+ * Uses non-overlapping scratch arena buffers and always resets scratch in `finally`.
+ * Never touches `g_last_text` or `g_last_linemap`.
+ *
+ * @param {string} text
+ * @param {boolean} [readableMode=false]
+ * @returns {string|null} Rewritten text when modified, or `null` when unchanged/unavailable/error.
+ */
+export function rewriteTypedPointersWasm(text, readableMode = false) {
+  if (typeof text !== 'string' || text.length === 0) return null;
+  if (getEngineMode() === 'js') return null;
+  if (!isWasmBulkMemorySupported()) return null;
+  const ex = getHexEngineExportsSafe();
+  if (
+    !ex
+    || !ex.memory
+    || typeof ex.hex_engine_rewrite_typed_pointers_c !== 'function'
+    || typeof ex.hex_engine_scratch_alloc !== 'function'
+    || typeof ex.hex_engine_scratch_reset !== 'function'
+  ) {
+    return null;
+  }
+
+  const srcBytes = textEncoder.encode(text);
+  const srcLen = srcBytes.length;
+  if (srcLen === 0 || srcLen > 512 * 1024) return null;
+  const dstCap = Math.min(Math.max(srcLen * 2 + 4096, 65536), 768 * 1024);
+
+  try {
+    ex.hex_engine_scratch_reset();
+    const srcPtr = ex.hex_engine_scratch_alloc(srcLen + 1) >>> 0;
+    const dstPtr = ex.hex_engine_scratch_alloc(dstCap) >>> 0;
+    const outLenPtr = ex.hex_engine_scratch_alloc(4) >>> 0;
+    if (!srcPtr || !dstPtr || !outLenPtr) return null;
+
+    const u8 = new Uint8Array(ex.memory.buffer);
+    u8.set(srcBytes, srcPtr);
+    u8[srcPtr + srcLen] = 0;
+    new DataView(ex.memory.buffer).setUint32(outLenPtr, 0, true);
+
+    const status = ex.hex_engine_rewrite_typed_pointers_c(
+      srcPtr,
+      srcLen,
+      dstPtr,
+      dstCap,
+      outLenPtr,
+      readableMode ? 1 : 0,
+    );
+    if (status !== 0) return null;
+
+    const outLen = new DataView(ex.memory.buffer).getUint32(outLenPtr, true);
+    recordWasmCall('ida_ptr_array');
+    if (outLen === 0 || outLen >= dstCap) return null;
+
+    return textDecoder.decode(new Uint8Array(ex.memory.buffer, dstPtr, outLen));
+  } catch {
+    return null;
+  } finally {
+    try {
+      ex.hex_engine_scratch_reset();
+    } catch {
+      // ignore scratch reset failure during cleanup
+    }
+  }
+}

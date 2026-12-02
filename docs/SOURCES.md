@@ -36,7 +36,8 @@ Rules:
 - Symbolic & Runtime: `js/symbolic/`, `js/runtime/`, `js/runtime-evidence/`, `js/trace/`
 - AI, Userscript & Auth: `js/ai/`, `js/userscript/`, `userscript/`, `js/auth/`, `worker-entry.js`
 - Platform & Capability Truth: `js/platform/` (`capability-maturity.js`, `stage2-capability-maturity.js`, `plugin-api.js`)
-- Third-party permissive assets: `third_party/` (`llvm-demangle`, `swift-demangle`, `ghidra-gdt`, `rizin-sigdb`, etc.)
+- Third-party permissive assets: `third_party/` (`llvm-demangle`, `swift-demangle`, `ghidra-gdt`, `binexport`, `fflate`, etc.)
+- Third-party LGPL-3.0 opt-in assets (separate packaging): `third_party/rizin-sigdb/` (see Section 2b)
 
 ## 2. Integrated / Permissive Upstream Assets & Toolchains
 
@@ -44,8 +45,12 @@ Rules:
 - **LLVM Project — Demangle (Itanium / Rust / Microsoft) & MC / TableGen** (Apache-2.0 WITH LLVM-exception): https://github.com/llvm/llvm-project | https://llvm.org/docs/LangRef.html
 - **Apple Swift Demangling** (Apache-2.0 WITH Runtime Library Exception): https://github.com/swiftlang/swift/tree/main/lib/Demangling
 - **Ghidra — SLEIGH / P-code / Decompiler / GDT Type Libraries** (Apache-2.0): https://github.com/NationalSecurityAgency/ghidra | https://ghidra.re/ghidra_docs/languages/html/sleigh.html
-- **Rizin / sigdb** (LGPL/MIT per component; verify asset license): https://github.com/rizinorg/rizin | https://github.com/rizinorg/sigdb
 - **Google BinExport / BinDiff** (Apache-2.0): https://github.com/google/binexport | https://github.com/google/bindiff
+
+## 2b. LGPL-3.0 (Copyleft / Separate Packaging)
+
+- **Rizin Signature Database (`third_party/rizin-sigdb/`)** (**LGPL-3.0**, GNU Lesser General Public License v3.0 — see `third_party/rizin-sigdb/LICENSE`): https://github.com/rizinorg/sigdb | https://github.com/rizinorg/rizin
+  - **Compliance requirement:** `third_party/rizin-sigdb/*.sig` files and any HSIG1 signature packs compiled from them (`dist/hexsig-hub/`) are governed by **LGPL-3.0** (copyleft) and are isolated / opt-in only for separate external signature pack builds. They **must not be bundled into proprietary All-Rights-Reserved builds** without full LGPL-3.0 compliance (preserving `license: "LGPL-3.0"` metadata, license text, and corresponding source/relinking obligations).
 
 ## 3. Reverse Engineering, Decompiler & Analysis References
 

@@ -123,6 +123,7 @@ bool is_printf_varargs_call(Str s);
 bool is_zero_eq_int_call(Str s);
 bool is_known_int_ret_call(Str s);
 bool is_neon_vec_call(Str s);
+bool is_atomic_builtin(Str s);
 bool is_sub_call_name(Str s);
 bool is_hexlit_name(Str s);
 bool is_global_name(Str s);

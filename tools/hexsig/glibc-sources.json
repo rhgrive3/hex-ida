@@ -1,0 +1,70 @@
+{
+  "schema": "hex-glibc-arm64-sources/v1",
+  "note": "Official Debian & Ubuntu arm64 libc6-dev packages pinned by SHA-256. Never sourced from test binaries.",
+  "sources": [
+    {
+      "id": "debian-11-arm64",
+      "distro": "debian-11",
+      "glibcVersion": "2.31",
+      "packageVersion": "2.31-13+deb11u11",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6-dev_2.31-13+deb11u11_arm64.deb",
+      "sha256": "28d478134722dcd4b0bd2045a199301d18713bf95947b9fce66634e7aeacab2e"
+    },
+    {
+      "id": "ubuntu-20.04-arm64",
+      "distro": "ubuntu-20.04",
+      "glibcVersion": "2.31",
+      "packageVersion": "2.31-0ubuntu9.18",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc6-dev_2.31-0ubuntu9.18_arm64.deb",
+      "sha256": "a690787a4ed5ad1bb9ce6aebe0bef3300e483e7ed97d11a6af3cdb107e642292"
+    },
+    {
+      "id": "ubuntu-22.04-arm64",
+      "distro": "ubuntu-22.04",
+      "glibcVersion": "2.35",
+      "packageVersion": "2.35-0ubuntu3.18",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc6-dev_2.35-0ubuntu3.18_arm64.deb",
+      "sha256": "debdc254b6dd8a95d91411475683b589e2094bfa7c5038b4fc5408120d3f3eab"
+    },
+    {
+      "id": "debian-12-arm64",
+      "distro": "debian-12",
+      "glibcVersion": "2.36",
+      "packageVersion": "2.36-9+deb12u14",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6-dev_2.36-9+deb12u14_arm64.deb",
+      "sha256": "8bc395bf2ee9939f1a6ae395f974cffdcf541d98f99adfe89ce7e4bef36d159e"
+    },
+    {
+      "id": "ubuntu-24.04-arm64",
+      "distro": "ubuntu-24.04",
+      "glibcVersion": "2.39",
+      "packageVersion": "2.39-0ubuntu8.12",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc6-dev_2.39-0ubuntu8.12_arm64.deb",
+      "sha256": "b8411b504a468c19a2acf4ff38a2015997853d078138afac76ff89c9599794b2"
+    },
+    {
+      "id": "debian-13-arm64",
+      "distro": "debian-13",
+      "glibcVersion": "2.41",
+      "packageVersion": "2.41-12+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_arm64.deb",
+      "sha256": "ff13ef61799ef4a9526a9e9568a8b91311f25f4211ea2ab1dd63028c000b0451"
+    },
+    {
+      "id": "ubuntu-25.10-arm64",
+      "distro": "ubuntu-25.10",
+      "glibcVersion": "2.42",
+      "packageVersion": "2.42-0ubuntu3",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc6-dev_2.42-0ubuntu3_arm64.deb",
+      "sha256": "2166191d66e36fabb126eaf728bcc8c0407b081c0c1e8005f6d876c6322aab80"
+    },
+    {
+      "id": "ubuntu-26.04-arm64",
+      "distro": "ubuntu-26.04",
+      "glibcVersion": "2.43",
+      "packageVersion": "2.43-2ubuntu2",
+      "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc6-dev_2.43-2ubuntu2_arm64.deb",
+      "sha256": "26060610ffbcb3e7260d113e659dbedfe0bacd5dd116affa3bde72431184d328"
+    }
+  ]
+}

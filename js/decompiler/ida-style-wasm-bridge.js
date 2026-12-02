@@ -13,8 +13,19 @@ const KV_SIZE = 16;
 const IN_REC_SIZE = 28;
 const OUT_REC_SIZE = 32;
 const OUT_META_SIZE = 48;
-const ARGS_SIZE = 128;
+const DWARF_VAR_SIZE = 32;
+const ARGS_SIZE = 156;
+const OUT_TYPEDEF_CAP = 32768;
 const SCRATCH_BUDGET = 1_300_000;
+
+// DWARF frame var constants (matching cpp/include/hex_ida_frame.hpp)
+const HEX_FRAME_DWARF_BASE_CFA = 0;
+const HEX_FRAME_DWARF_BASE_SP_POST = 1;
+const HEX_FRAME_DWARF_BASE_FP = 2;
+const HEX_FRAME_DWARF_IS_ARRAY = 1 << 0;
+const HEX_FRAME_DWARF_IS_STRUCT = 1 << 1;
+const HEX_FRAME_DWARF_IS_SIGNED = 1 << 2;
+const HEX_FRAME_DWARF_IS_PTR = 1 << 3;
 
 // Execution phase masks
 const HEX_STYLE_PHASE_PRE_NAMES = 1 << 0;
@@ -39,6 +50,7 @@ const HEX_STYLE_OPT_HAS_BODY_INDENT = 1 << 14;
 const HEX_STYLE_OPT_INPUT_PREMASKED = 1 << 15;
 const HEX_STYLE_OPT_CAN_SKIP_NAMES = 1 << 16;
 const HEX_STYLE_OPT_HAS_WORK_BUDGET = 1 << 17;
+const HEX_STYLE_OPT_INFER_STRUCTS = 1 << 18;
 
 // Record kind codes
 const HEX_STYLE_KIND_NONE = 0;
@@ -145,6 +157,48 @@ function encodeGlobalTypes(globalTypes) {
   return { entries, kvBufLen };
 }
 
+function encodeDwarfStackVars(dwarfStackVars) {
+  const entries = [];
+  let strBufLen = 0;
+  if (!Array.isArray(dwarfStackVars) || dwarfStackVars.length === 0) {
+    return { entries, strBufLen };
+  }
+  for (let i = 0; i < dwarfStackVars.length; i++) {
+    const v = dwarfStackVars[i];
+    if (!v || typeof v !== 'object') continue;
+    const byteSize = Number(v.byteSize);
+    if (!Number.isFinite(byteSize) || byteSize <= 0) continue;
+    const offset = Number(v.offset);
+    if (!Number.isFinite(offset)) continue;
+    const elemSize = Number.isFinite(Number(v.elemSize)) && Number(v.elemSize) > 0
+      ? Math.trunc(Number(v.elemSize)) >>> 0
+      : (Math.trunc(byteSize) >>> 0);
+    const nameStr = typeof v.name === 'string' ? v.name : '';
+    const typeStr = typeof v.cType === 'string' ? v.cType : (typeof v.type === 'string' ? v.type : '');
+    const nameBytes = nameStr ? encoder.encode(nameStr) : new Uint8Array(0);
+    const typeBytes = typeStr ? encoder.encode(typeStr) : new Uint8Array(0);
+    let baseKind = HEX_FRAME_DWARF_BASE_CFA;
+    if (v.base === 'sp_post' || v.baseKind === HEX_FRAME_DWARF_BASE_SP_POST) baseKind = HEX_FRAME_DWARF_BASE_SP_POST;
+    else if (v.base === 'fp' || v.baseKind === HEX_FRAME_DWARF_BASE_FP) baseKind = HEX_FRAME_DWARF_BASE_FP;
+    let flags = 0;
+    if (v.kind === 'array' || (Array.isArray(v.dims) && v.dims.length > 0)) flags |= HEX_FRAME_DWARF_IS_ARRAY;
+    if (v.kind === 'struct' || Boolean(v.structName)) flags |= HEX_FRAME_DWARF_IS_STRUCT;
+    if (v.isSigned === true) flags |= HEX_FRAME_DWARF_IS_SIGNED;
+    if (v.kind === 'pointer') flags |= HEX_FRAME_DWARF_IS_PTR;
+    entries.push({
+      offset: Math.trunc(offset) | 0,
+      byteSize: Math.trunc(byteSize) >>> 0,
+      elemSize,
+      nameBytes,
+      typeBytes,
+      baseKind,
+      flags,
+    });
+    strBufLen += nameBytes.length + typeBytes.length;
+  }
+  return { entries, strBufLen };
+}
+
 function buildBaseOptFlags(options) {
   const reexecutable = Boolean(options && options.reexecutable === true);
   let flags = 0;
@@ -160,6 +214,7 @@ function buildBaseOptFlags(options) {
   if (options && options.neonDup) flags |= HEX_STYLE_OPT_NEON_DUP;
   if (options && options.skipFlattenElse) flags |= HEX_STYLE_OPT_SKIP_FLATTEN_ELSE;
   if (options && options.alignComments === true) flags |= HEX_STYLE_OPT_ALIGN_COMMENTS;
+  if (!options || options.inferStructs !== false) flags |= HEX_STYLE_OPT_INFER_STRUCTS;
 
   const elideBraces = !options || options.elideBraces !== false;
   if (elideBraces) flags |= HEX_STYLE_OPT_ELIDE_BRACES;
@@ -223,6 +278,8 @@ function invokeStyleCoreOnce(ex, params) {
     inOpenIdx,
     inCloseIdx,
     kvEncoded,
+    dwarfEncoded = null,
+    captureTypedefs = false,
     floatNamesBytes,
     premasked,
   } = params;
@@ -261,6 +318,9 @@ function invokeStyleCoreOnce(ex, params) {
   const litSpanCount = litBytesList.length;
   const kvCount = kvEncoded.entries.length;
   const kvBufLen = kvEncoded.kvBufLen;
+  const dwarfCount = dwarfEncoded ? dwarfEncoded.entries.length : 0;
+  const dwarfStrLen = dwarfEncoded ? dwarfEncoded.strBufLen : 0;
+  const outTypedefCap = captureTypedefs ? OUT_TYPEDEF_CAP : 0;
   const floatNamesLen = floatNamesBytes ? floatNamesBytes.length : 0;
 
   const outRecsCap = Math.max(recCount * 2 + 128, 256);
@@ -272,6 +332,10 @@ function invokeStyleCoreOnce(ex, params) {
     litSpanCount * LIT_SPAN_SIZE +
     kvBufLen +
     kvCount * KV_SIZE +
+    dwarfStrLen +
+    dwarfCount * DWARF_VAR_SIZE +
+    outTypedefCap +
+    (captureTypedefs ? 4 : 0) +
     floatNamesLen +
     outRecsCap * OUT_REC_SIZE +
     outLitSpansCap * LIT_SPAN_SIZE +
@@ -298,12 +362,16 @@ function invokeStyleCoreOnce(ex, params) {
     const pLitSpans = litSpanCount > 0 ? (ex.hex_engine_scratch_alloc(litSpanCount * LIT_SPAN_SIZE) >>> 0) : 0;
     const pKvBuf = kvBufLen > 0 ? (ex.hex_engine_scratch_alloc(kvBufLen) >>> 0) : 0;
     const pKv = kvCount > 0 ? (ex.hex_engine_scratch_alloc(kvCount * KV_SIZE) >>> 0) : 0;
+    const pDwarfStr = dwarfStrLen > 0 ? (ex.hex_engine_scratch_alloc(dwarfStrLen) >>> 0) : 0;
+    const pDwarfVars = dwarfCount > 0 ? (ex.hex_engine_scratch_alloc(dwarfCount * DWARF_VAR_SIZE) >>> 0) : 0;
     const pFloatNames = floatNamesLen > 0 ? (ex.hex_engine_scratch_alloc(floatNamesLen) >>> 0) : 0;
 
     const pOutRecs = ex.hex_engine_scratch_alloc(outRecsCap * OUT_REC_SIZE) >>> 0;
     const pOutStr = ex.hex_engine_scratch_alloc(outStrCap) >>> 0;
     const pOutLitSpans = ex.hex_engine_scratch_alloc(outLitSpansCap * LIT_SPAN_SIZE) >>> 0;
     const pOutLitsBuf = ex.hex_engine_scratch_alloc(outLitsBufCap) >>> 0;
+    const pOutTypedefBuf = outTypedefCap > 0 ? (ex.hex_engine_scratch_alloc(outTypedefCap) >>> 0) : 0;
+    const pOutTypedefLen = captureTypedefs ? (ex.hex_engine_scratch_alloc(4) >>> 0) : 0;
     const pOutMeta = ex.hex_engine_scratch_alloc(OUT_META_SIZE) >>> 0;
     const pArgs = ex.hex_engine_scratch_alloc(ARGS_SIZE) >>> 0;
 
@@ -313,6 +381,10 @@ function invokeStyleCoreOnce(ex, params) {
         (litSpanCount > 0 && !pLitSpans) ||
         (kvBufLen > 0 && !pKvBuf) ||
         (kvCount > 0 && !pKv) ||
+        (dwarfStrLen > 0 && !pDwarfStr) ||
+        (dwarfCount > 0 && !pDwarfVars) ||
+        (outTypedefCap > 0 && !pOutTypedefBuf) ||
+        (captureTypedefs && !pOutTypedefLen) ||
         (floatNamesLen > 0 && !pFloatNames)) {
       return { status: 'fallback', reason: 'ida_style_full:scratch_alloc' };
     }
@@ -381,6 +453,34 @@ function invokeStyleCoreOnce(ex, params) {
       }
     }
 
+    if (dwarfCount > 0) {
+      let dOff = 0;
+      for (let i = 0; i < dwarfCount; i++) {
+        const d = dwarfEncoded.entries[i];
+        const nameOff = dOff;
+        if (d.nameBytes.length > 0) {
+          memU8.set(d.nameBytes, pDwarfStr + dOff);
+          dOff += d.nameBytes.length;
+        }
+        const typeOff = dOff;
+        if (d.typeBytes.length > 0) {
+          memU8.set(d.typeBytes, pDwarfStr + dOff);
+          dOff += d.typeBytes.length;
+        }
+        const dBase = pDwarfVars + i * DWARF_VAR_SIZE;
+        dv.setInt32(dBase + 0x00, d.offset | 0, true);
+        dv.setUint32(dBase + 0x04, d.byteSize >>> 0, true);
+        dv.setUint32(dBase + 0x08, d.elemSize >>> 0, true);
+        dv.setUint32(dBase + 0x0C, nameOff >>> 0, true);
+        dv.setUint32(dBase + 0x10, d.nameBytes.length >>> 0, true);
+        dv.setUint32(dBase + 0x14, typeOff >>> 0, true);
+        dv.setUint32(dBase + 0x18, d.typeBytes.length >>> 0, true);
+        dv.setUint8(dBase + 0x1C, d.baseKind & 0xFF);
+        dv.setUint8(dBase + 0x1D, d.flags & 0xFF);
+        dv.setUint16(dBase + 0x1E, 0, true);
+      }
+    }
+
     if (floatNamesLen > 0) {
       memU8.set(floatNamesBytes, pFloatNames);
     }
@@ -389,8 +489,11 @@ function invokeStyleCoreOnce(ex, params) {
     for (let off = 0; off < OUT_META_SIZE; off += 4) {
       dv.setUint32(pOutMeta + off, 0, true);
     }
+    if (pOutTypedefLen) {
+      dv.setUint32(pOutTypedefLen, 0, true);
+    }
 
-    // Pack HexStyleArgs (128B)
+    // Pack HexStyleArgs (156B)
     dv.setUint32(pArgs + 0x00, pText, true);
     dv.setUint32(pArgs + 0x04, textLen >>> 0, true);
     dv.setUint32(pArgs + 0x08, pRecs, true);
@@ -425,6 +528,13 @@ function invokeStyleCoreOnce(ex, params) {
     dv.setUint32(pArgs + 0x74, pOutLitsBuf, true);
     dv.setUint32(pArgs + 0x78, outLitsBufCap >>> 0, true);
     dv.setUint32(pArgs + 0x7C, pOutMeta, true);
+    dv.setUint32(pArgs + 0x80, pDwarfStr, true);
+    dv.setUint32(pArgs + 0x84, dwarfStrLen >>> 0, true);
+    dv.setUint32(pArgs + 0x88, pDwarfVars, true);
+    dv.setUint32(pArgs + 0x8C, dwarfCount >>> 0, true);
+    dv.setUint32(pArgs + 0x90, pOutTypedefBuf, true);
+    dv.setUint32(pArgs + 0x94, outTypedefCap >>> 0, true);
+    dv.setUint32(pArgs + 0x98, pOutTypedefLen, true);
 
     const rc = ex.hex_ida_style_core(pArgs) | 0;
     if (rc < 0) {
@@ -579,6 +689,14 @@ function invokeStyleCoreOnce(ex, params) {
       ? outU8.slice(pOutStr + outFloatOff, pOutStr + outFloatOff + outFloatLen)
       : null;
 
+    let outTypedefsText = '';
+    if (captureTypedefs && pOutTypedefLen && pOutTypedefBuf) {
+      const tdLen = outDv.getUint32(pOutTypedefLen, true);
+      if (tdLen > 0 && tdLen <= outTypedefCap) {
+        outTypedefsText = decoder.decode(outU8.subarray(pOutTypedefBuf, pOutTypedefBuf + tdLen));
+      }
+    }
+
     return {
       status: 'ok',
       recs: decodedRecs,
@@ -590,12 +708,13 @@ function invokeStyleCoreOnce(ex, params) {
         outCloseIdx,
         outFlags,
         outFloatNamesBytes,
+        outTypedefsText,
       },
     };
   } catch {
     return { status: 'fallback', reason: 'ida_style_full:exception' };
   } finally {
-    ex.hex_engine_scratch_reset();
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
   }
 }
 
@@ -663,9 +782,34 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   }
 
   const kvEncoded = encodeGlobalTypes(options && options.globalTypes);
+  const dwarfStackVars = options?.dwarfStackVars ?? options?.functionDwarfTypes?.stackVars ?? null;
+  const dwarfEncoded = encodeDwarfStackVars(dwarfStackVars);
   const { flags: baseFlags, bodyIndent, workBudget, maxVarsPerLine, reexecutable } = buildBaseOptFlags(options);
   const hasStringAt = !reexecutable && typeof options?.stringAt === 'function';
   const call1Flags = hasStringAt ? baseFlags : (baseFlags | HEX_STYLE_OPT_CAN_SKIP_NAMES);
+
+  const attachInferredTypedefs = (finalLines, typedefsText) => {
+    if (!typedefsText || !typedefsText.trim()) return finalLines;
+    if (options && Array.isArray(options._outInferredTypedefs)) {
+      options._outInferredTypedefs.push(typedefsText);
+    }
+    const tdLines = typedefsText.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n')
+      .map((ln) => formatFinalLine(null, 0, ln, '', 'decl', ln.trim() === '', usesObjects));
+    // Insert right before the function signature (after #include/typedef compile prelude) so stdint types are in scope.
+    let insertAt = 0;
+    for (let i = finalLines.length - 1; i >= 1; i--) {
+      const t = rawLineText(finalLines[i]).trim();
+      const prev = rawLineText(finalLines[i - 1]).trim();
+      if (t === '{' && /\)\s*$/.test(prev)) {
+        insertAt = i - 1;
+        break;
+      }
+    }
+    if (insertAt > 0) {
+      return [...finalLines.slice(0, insertAt), ...tdLines, ...finalLines.slice(insertAt)];
+    }
+    return [...tdLines, ...finalLines];
+  };
 
   // Call 1: PRE_NAMES (auto-chains POST_NAMES in-WASM when CAN_SKIP_NAMES and names stage is skippable)
   const res1 = invokeStyleCoreOnce(ex, {
@@ -680,6 +824,8 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     inOpenIdx: -1,
     inCloseIdx: -1,
     kvEncoded,
+    dwarfEncoded,
+    captureTypedefs: true,
     floatNamesBytes: null,
     premasked: false,
   });
@@ -694,6 +840,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   }
 
   const { recs: recs1, meta: meta1 } = res1;
+  const inferredTypedefsText = meta1.outTypedefsText || '';
 
   // Fast 1-shot completion: WASM already ran POST_NAMES + polishLayout + unmask
   if ((meta1.outFlags & HEX_STYLE_OUT_COMPLETED_ALL) !== 0) {
@@ -703,7 +850,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       finalLines[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects);
     }
     recordWasmCall('ida_style_full');
-    return finalLines;
+    return attachInferredTypedefs(finalLines, inferredTypedefsText);
   }
 
   // 2-phase path: run JS stringAt and/or annotateNames on the body slice, then Call 2 (POST_NAMES)
@@ -785,6 +932,8 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     inOpenIdx: openIdx,
     inCloseIdx: prefix.length + body.length,
     kvEncoded,
+    dwarfEncoded: null,
+    captureTypedefs: false,
     floatNamesBytes: meta1.outFloatNamesBytes,
     premasked: true,
   });
@@ -804,5 +953,5 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     finalLines[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects);
   }
   recordWasmCall('ida_style_full');
-  return finalLines;
+  return attachInferredTypedefs(finalLines, inferredTypedefsText);
 }

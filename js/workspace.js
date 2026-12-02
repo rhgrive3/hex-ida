@@ -1,3 +1,4 @@
+import { regionContainingAddress } from './binary/region-lookup.js';
 import { Backend } from './backend.js';
 import { SymbolIndex } from './symbols.js';
 import {
@@ -553,7 +554,7 @@ export function applyWorkspaceProject(app, project){
         // addresses stay silently skipped exactly as before (#5944).
         const regions=app.store?.get?.('regions')||[];
         const matchesAddr=(r)=>Boolean(r&&!r.zerofill&&r.size>0n&&curAddr>=r.vmAddr&&curAddr<r.vmAddr+r.size);
-        let target=regions.find(matchesAddr)||null;
+        let target=regionContainingAddress(regions,curAddr,(r)=>!r.zerofill);
         if(!target){
           const raw=app.store?.get?.('fileInfo')?.raw||null;
           if(raw&&(regions.length===0||app.store?.get?.('currentRegion')===raw)&&matchesAddr(raw))target=raw;
@@ -718,7 +719,9 @@ export class ProductWorkspace{
     return this.project;
   }
   snapshot(){if(!this.identity)return null;this.project=snapshotWorkspace(this.app,this.identity);this.app.project=this.project;return this.project;}
+  _isEphemeral(){return Boolean(this.app?._isEphemeralMode?.());}
   async _writeIdbPayload(key,serialized,bindingRevision=this.bindingRevision){
+    if(this._isEphemeral())return false;
     if(!this.idb||typeof this.idb.saveProject!=='function')return false;
     const revision=++this._autosaveRevision;
     try{
@@ -737,6 +740,7 @@ export class ProductWorkspace{
     }
   }
   async _performIdbAutosave(expectedRevision=null){
+    if(this._isEphemeral())return false;
     if(expectedRevision!=null&&this.bindingRevision!==expectedRevision)return false;
     if(!this.identity||!this.idb||typeof this.idb.saveProject!=='function')return false;
     const bindingRevision=expectedRevision??this.bindingRevision;
@@ -757,6 +761,7 @@ export class ProductWorkspace{
     return this._writeIdbPayload(key,serialized,bindingRevision);
   }
   autosave({immediate=false}={}){
+    if(this._isEphemeral())return false;
     if(!this.identity)return false;
     if(this.idb&&typeof this.idb.saveProject==='function'){
       this._cancelAutosaveTimer();
@@ -804,6 +809,10 @@ export class ProductWorkspace{
     }
   }
   async flushAutosave(){
+    if(this._isEphemeral()){
+      this._cancelAutosaveTimer();
+      return false;
+    }
     if(this._autosaveTimer!=null){
       this._cancelAutosaveTimer();
       if(this.idb&&typeof this.idb.saveProject==='function'&&this.identity){
@@ -841,6 +850,7 @@ export class ProductWorkspace{
   }
   _localKey(identity){return LOCAL_PREFIX+identity.hash+':'+keyOf(identity.metadata?.sliceIndex)+':'+keyOf(identity.metadata?.uuid||identity.metadata?.architecture);}
   async _loadLocal(identity){
+    if(this._isEphemeral())return null;
     const keys=[this._localKey(identity)];
     if(identity?.legacyHash && identity.legacyHash!==identity.hash){
       keys.push(this._localKey({...identity,hash:identity.legacyHash}));
@@ -965,7 +975,12 @@ export class ProductWorkspace{
       result.provenance={baselineHash:baseline.hash,currentHash:this.identity?.hash||null,architecture:baseline.architecture,currentArchitecture:this.identity?.metadata?.architecture||null,baselineName:baseline.info?.name||baseline.file?.name||null,currentName:this.identity?.metadata?.name||null,complete:false,functionSetsComplete:inputsComplete,fingerprintProfile:before.evidenceProfile,evidenceSymmetric:true};
       assertCurrent();
       this.diffState=result;return result;
-    })().finally(()=>{settled=true;if(this.busy===task){this.busy=null;this._busyKey=null;this._busyJoin=null;this._busyAbortController=null;}});
+    })().catch((error)=>{
+      // Rebinding (another binary) or replacing the baseline aborts the shared
+      // signal (#9804). Report that as a stale workspace, not as a user abort.
+      if(revision!==this.bindingRevision||this.baseline!==baseline)throw staleWorkspaceError();
+      throw error;
+    }).finally(()=>{settled=true;if(this.busy===task){this.busy=null;this._busyKey=null;this._busyJoin=null;this._busyAbortController=null;}});
     task.catch(()=>{});
     this.busy=task;this._busyKey=optionsKey;this._busyJoin=(signal)=>attachWaiter(task,signal);this._busyAbortController=sharedController;
     return attachWaiter(task,options.signal);

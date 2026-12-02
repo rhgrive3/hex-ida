@@ -762,7 +762,7 @@ async function analyzeSlice({ sliceIndex, id: requestId, epoch }) {
     }
   } catch { /* 読めなければ名前を足さないだけ */ }
 
-  const hasSwiftSections = (slice.regions || []).some((r) => typeof r?.section === 'string' && r.section.startsWith('__swift5_'));
+  const hasSwiftSections = (slice.regions || []).some((r) => typeof r?.section === 'string' && /^(?:__)?swift5_/.test(r.section));
   if (hasSwiftSections) {
     try {
       const knownSymbols = new Set();
@@ -1299,7 +1299,7 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
   const markTruncated = (reason) => { if (!truncationReason) truncationReason = reason; };
   const descriptorTargets = new Map();   // desc address -> resolved targets (negative cache included)
   let work = 0;
-  const typeSections = (slice.regions || []).filter((r) => r.section === '__swift5_types' && r.size > 0n);
+  const typeSections = (slice.regions || []).filter((r) => (r.section === '__swift5_types' || r.section === 'swift5_types') && r.size > 0n);
   const addRelative = (field, raw) => {
     if (!raw) return null;
     const target = field + BigInt(raw);
@@ -1433,6 +1433,17 @@ async function swiftReflectionFunctionStarts(slice, lo, hi, requestId, epoch = c
       }
       if (cancelled(requestId, epoch)) { markTruncated('cancelled'); return finish(); }
     }
+  }
+  const entrySections = (slice.regions || []).filter((r) => (r.section === '__swift5_entry' || r.section === 'swift5_entry') && r.size >= 4n);
+  for (const esec of entrySections) {
+    try {
+      const eb = await readMetadataRange(esec.fileOffset, 4, requestId, epoch);
+      if (eb && eb.byteLength >= 4) {
+        const ev = new DataView(eb.buffer, eb.byteOffset, eb.byteLength);
+        const target = addRelative(esec.vmAddr, ev.getInt32(0, true));
+        if (target != null) out.add(target);
+      }
+    } catch { /* ignore */ }
   }
   function finish() {
     if (truncationReason) { out.truncated = true; out.truncationReason = truncationReason; }
