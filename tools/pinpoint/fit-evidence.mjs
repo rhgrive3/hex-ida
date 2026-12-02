@@ -4,17 +4,17 @@
  *
  * Reads the deterministic JSONL corpus produced by `tools/pinpoint/build-labeled-corpus.mjs`
  * and estimates:
- *   1. Per-evidence-code likelihood ratios via Laplace-smoothed frequency ratios.
+ *   1. Per-evidence-code likelihood ratios via Laplace-smoothed frequency ratios
+ *      (retaining prior LR for registered codes unobserved in the corpus).
  *   2. Per-family positive log-LR caps from empirical family contribution distributions.
  *   3. A monotone calibration curve via weighted Pool-Adjacent-Violators (PAV) isotonic
  *      regression in the exact `[{score, observed, n, fromScore, toScore}]` schema consumed
  *      by `js/evidence.js` `fuse({ calibration })`.
- *   4. Leave-One-Binary-Out (LOBO) cross-validation metrics (top-1, top-3, raw/calibrated
- *      Brier score and ECE, confirmed precision, false-confident count).
+ *   4. Leave-One-Binary-Out (LOBO) cross-validation metrics (`aggregate` + `folds`).
  *
  * Identity:
  *   Bound strictly to `corpusSha256` (no timestamps). Hand-editing output tables is
- *   detected by `--check`.
+ *   detected by `contentSha256` / `tableSha256` and `--check`.
  *
  * Usage:
  *   node tools/pinpoint/fit-evidence.mjs --corpus=.cache/pinpoint-corpus/pinpoint-corpus.jsonl
@@ -26,16 +26,61 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { EVIDENCE, FAMILY } from '../../js/evidence.js';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
 
-export const EVIDENCE_TABLE_SCHEMA = 'pinpoint-evidence-table/v2';
+export const EVIDENCE_TABLE_SCHEMA = 'hex.pinpoint.evidence-table.v2';
 
 const MIN_LR = 1e-3;
 const MAX_LR = 1e4;
+const MAX_SCHEMA_LR = 1e6;
 const MIN_FAMILY_CAP = 2.0;
 const MAX_FAMILY_CAP = 1e5;
 const LN = Math.log;
+
+const REQUIRED_FAMILIES = Object.freeze([
+  'name',
+  'type',
+  'context',
+  'usage',
+  'struct',
+  'verified',
+  'naming',
+]);
+
+const DEFAULT_FAMILY_CAPS = Object.freeze({
+  name: 120,
+  type: 6,
+  context: 25,
+  usage: 80,
+  struct: 12,
+  verified: 4000,
+  naming: 1e9,
+});
+
+const ALLOWED_FAMILIES = new Set(REQUIRED_FAMILIES);
+const ALLOWED_KINDS = new Set(['verified', 'fact', 'inference']);
+
+const FAMILY_TO_GROUP = Object.freeze({
+  name: 'metadata',
+  context: 'metadata',
+  type: 'structural',
+  struct: 'structural',
+  usage: 'dataflow',
+  verified: 'dataflow',
+  naming: 'semantic',
+});
+
+/* Fallback metadata for Wave-2 evidence codes prior to L4/L1/L2 merge into js/evidence.js.
+   When a code is already registered in EVIDENCE, EVIDENCE always takes strict precedence. */
+const EXTENDED_EVIDENCE_META = Object.freeze({
+  'field-name-exact-spelling': { lr: 400, family: FAMILY.NAME, kind: 'fact', id: true },
+  'field-name-exact-normalized': { lr: 160, family: FAMILY.NAME, kind: 'fact', id: true },
+  'storage-consistent': { lr: 1.6, family: FAMILY.STRUCT, kind: 'fact', id: false },
+  'access-proven': { lr: 40, family: FAMILY.VERIFIED, kind: 'verified', id: false },
+});
 
 function cmpStr(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -43,10 +88,16 @@ function cmpStr(a, b) {
 
 function round6(n) {
   if (typeof n !== 'number' || !Number.isFinite(n)) return null;
-  return Math.round(n * 1e6) / 1e6;
+  const r = Math.round(n * 1e6) / 1e6;
+  return Object.is(r, -0) ? 0 : r;
 }
 
-function canonicalJson(value) {
+function clamp01(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+export function canonicalJson(value) {
   if (value === null || value === undefined) return 'null';
   const t = typeof value;
   if (t === 'boolean') return value ? 'true' : 'false';
@@ -72,6 +123,44 @@ function sha256Hex(input) {
   return crypto.createHash('sha256').update(input).digest('hex');
 }
 
+function omitKeys(obj, keysToOmit) {
+  const omitSet = new Set(keysToOmit);
+  const out = {};
+  for (const k of Object.keys(obj)) {
+    if (!omitSet.has(k)) out[k] = obj[k];
+  }
+  return out;
+}
+
+function resolveCodeMeta(code, observedEv = null) {
+  if (Object.hasOwn(EVIDENCE, code)) {
+    const e = EVIDENCE[code];
+    return {
+      lr: e.lr,
+      family: e.family,
+      kind: e.kind,
+      id: Boolean(e.id),
+    };
+  }
+  if (Object.hasOwn(EXTENDED_EVIDENCE_META, code)) {
+    const e = EXTENDED_EVIDENCE_META[code];
+    return {
+      lr: e.lr,
+      family: e.family,
+      kind: e.kind,
+      id: Boolean(e.id),
+    };
+  }
+  const fam = ALLOWED_FAMILIES.has(observedEv?.family) ? observedEv.family : 'context';
+  const kind = ALLOWED_KINDS.has(observedEv?.kind) ? observedEv.kind : 'fact';
+  return {
+    lr: typeof observedEv?.lr === 'number' && Number.isFinite(observedEv.lr) && observedEv.lr > 0 ? observedEv.lr : 1,
+    family: fam,
+    kind,
+    id: false,
+  };
+}
+
 /* ── Load JSONL corpus ────────────────────────────────────────── */
 
 export function loadCorpusJsonl(filePath) {
@@ -86,18 +175,18 @@ export function loadCorpusJsonl(filePath) {
   return { records, corpusSha256 };
 }
 
-/* ── Laplace-smoothed LR estimation ───────────────────────────── */
+/* ── Laplace-smoothed LR estimation (L4 lrTable schema) ───────── */
 
 export function estimateEvidenceLRs(records, alpha = 1.0) {
-  let posCandidates = 0;
-  let negCandidates = 0;
-  const codeStats = new Map(); // code -> { pos, neg, family, kind }
+  let totalPos = 0;
+  let totalNeg = 0;
+  const codeStats = new Map(); // code -> { pos, neg, sampleEv }
 
   for (const rec of records) {
     for (const cand of rec.candidates || []) {
       const isPos = cand.isTruth === true;
-      if (isPos) posCandidates++;
-      else negCandidates++;
+      if (isPos) totalPos++;
+      else totalNeg++;
 
       // Count each evidence code once per candidate (presence/absence)
       const seenCodes = new Set();
@@ -106,7 +195,7 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
         seenCodes.add(ev.code);
         let st = codeStats.get(ev.code);
         if (!st) {
-          st = { pos: 0, neg: 0, family: ev.family || 'context', kind: ev.kind || 'fact' };
+          st = { pos: 0, neg: 0, sampleEv: ev };
           codeStats.set(ev.code, st);
         }
         if (isPos) st.pos++;
@@ -115,39 +204,68 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
     }
   }
 
-  const evidenceTable = {};
-  for (const code of [...codeStats.keys()].sort(cmpStr)) {
-    const st = codeStats.get(code);
-    const pGivenPos = (st.pos + alpha) / (posCandidates + 2 * alpha);
-    const pGivenNeg = (st.neg + alpha) / (negCandidates + 2 * alpha);
-    const rawLr = pGivenNeg > 0 ? pGivenPos / pGivenNeg : MAX_LR;
-    const lr = Math.max(MIN_LR, Math.min(MAX_LR, rawLr));
-    evidenceTable[code] = {
-      lr: round6(lr),
-      logLr: round6(LN(lr)),
-      family: st.family,
-      kind: st.kind,
-      posCount: st.pos,
-      negCount: st.neg,
-      pGivenPos: round6(pGivenPos),
-      pGivenNeg: round6(pGivenNeg),
-    };
+  const allCodes = new Set([...Object.keys(EVIDENCE), ...codeStats.keys()]);
+  const lrTable = {};
+  const alphaRounded = round6(alpha);
+
+  for (const code of [...allCodes].sort(cmpStr)) {
+    const st = codeStats.get(code) || null;
+    const meta = resolveCodeMeta(code, st?.sampleEv || null);
+    const observed = st !== null && (st.pos > 0 || st.neg > 0);
+
+    if (observed) {
+      const pGivenPos = (st.pos + alpha) / (totalPos + 2 * alpha);
+      const pGivenNeg = (st.neg + alpha) / (totalNeg + 2 * alpha);
+      const rawLr = pGivenNeg > 0 ? pGivenPos / pGivenNeg : MAX_LR;
+      const lr = Math.max(MIN_LR, Math.min(MAX_LR, rawLr));
+      lrTable[code] = {
+        lr: round6(lr),
+        family: meta.family,
+        kind: meta.kind,
+        id: Boolean(meta.id),
+        fit: {
+          method: 'empirical-laplace',
+          posCount: st.pos,
+          negCount: st.neg,
+          totalPos,
+          totalNeg,
+          alpha: alphaRounded,
+        },
+      };
+    } else {
+      const retainedLr = Math.max(MIN_LR, Math.min(MAX_SCHEMA_LR, meta.lr));
+      lrTable[code] = {
+        lr: round6(retainedLr),
+        family: meta.family,
+        kind: meta.kind,
+        id: Boolean(meta.id),
+        fit: {
+          method: 'retained-prior',
+          posCount: 0,
+          negCount: 0,
+          totalPos,
+          totalNeg,
+          alpha: alphaRounded,
+        },
+      };
+    }
   }
 
   return {
-    posCandidates,
-    negCandidates,
-    evidence: evidenceTable,
+    posCandidates: totalPos,
+    negCandidates: totalNeg,
+    lrTable,
   };
 }
 
-/* ── Family cap estimation ────────────────────────────────────── */
+/* ── Family cap estimation (all 7 required families) ──────────── */
 
 /**
  * Estimate per-family positive LR cap from the 95th percentile of positive
  * family log-LR sums among true-positive candidates (bounded to [MIN_FAMILY_CAP, MAX_FAMILY_CAP]).
+ * Families unobserved in positive candidates retain their default cap (> 1).
  */
-export function estimateFamilyCaps(records, evidenceTable) {
+export function estimateFamilyCaps(records, lrTable) {
   const familyPosSums = new Map(); // family -> number[]
 
   for (const rec of records) {
@@ -155,7 +273,7 @@ export function estimateFamilyCaps(records, evidenceTable) {
       if (cand.isTruth !== true) continue;
       const byFam = new Map();
       for (const ev of cand.evidence || []) {
-        const entry = evidenceTable[ev.code];
+        const entry = lrTable[ev.code];
         if (!entry) continue;
         const delta = LN(Math.max(MIN_LR, entry.lr)) * (ev.strength ?? 1);
         if (delta <= 0) continue;
@@ -170,31 +288,49 @@ export function estimateFamilyCaps(records, evidenceTable) {
   }
 
   const familyCaps = {};
-  for (const fam of [...familyPosSums.keys()].sort(cmpStr)) {
-    const vals = familyPosSums.get(fam).slice().sort((a, b) => a - b);
-    const p95Idx = Math.min(vals.length - 1, Math.floor(vals.length * 0.95));
-    const capLog = vals[p95Idx];
-    const cap = Math.max(MIN_FAMILY_CAP, Math.min(MAX_FAMILY_CAP, Math.exp(capLog)));
-    familyCaps[fam] = round6(cap);
+  for (const fam of REQUIRED_FAMILIES) {
+    const rawVals = familyPosSums.get(fam);
+    if (rawVals && rawVals.length > 0) {
+      const vals = rawVals.slice().sort((a, b) => a - b);
+      const p95Idx = Math.min(vals.length - 1, Math.floor(vals.length * 0.95));
+      const capLog = vals[p95Idx];
+      const cap = Math.max(MIN_FAMILY_CAP, Math.min(MAX_FAMILY_CAP, Math.exp(capLog)));
+      familyCaps[fam] = round6(cap);
+    } else {
+      familyCaps[fam] = DEFAULT_FAMILY_CAPS[fam];
+    }
   }
   return familyCaps;
 }
 
 /* ── Lightweight scorer using fitted table ────────────────────── */
 
-function scoreCandidateWithTable(cand, priorCandidates, evidenceTable, familyCaps) {
+function scoreCandidateWithTable(cand, priorCandidates, lrTable, familyCaps) {
   const n = Math.max(2, (priorCandidates || 200) + 40);
   const prior = 1 / n;
   let logOdds = LN(prior / (1 - prior));
 
   const posPerFam = new Map();
   const counted = new Map();
+  const groupNet = new Map();
+  let identifying = 0;
+  let nameScore = 0;
+  let verifiedCount = 0;
+
   const items = [];
   for (const ev of cand.evidence || []) {
-    const entry = evidenceTable[ev.code];
+    const entry = lrTable[ev.code];
     if (!entry) continue;
-    const rawDelta = LN(Math.max(MIN_LR, entry.lr)) * (ev.strength ?? 1);
-    items.push({ code: ev.code, family: entry.family, rawDelta, absDelta: Math.abs(rawDelta) });
+    const strength = ev.strength ?? 1;
+    const rawDelta = LN(Math.max(MIN_LR, entry.lr)) * strength;
+    items.push({
+      code: ev.code,
+      family: entry.family,
+      kind: entry.kind,
+      id: Boolean(entry.id),
+      rawDelta,
+      absDelta: Math.abs(rawDelta),
+    });
   }
   items.sort((a, b) => b.absDelta - a.absDelta || cmpStr(a.code, b.code));
 
@@ -205,6 +341,9 @@ function scoreCandidateWithTable(cand, priorCandidates, evidenceTable, familyCap
       const nth = counted.get(key) || 0;
       counted.set(key, nth + 1);
       if (nth > 0) delta /= (1 + nth * 1.2);
+      if (it.family === 'name') {
+        nameScore = Math.max(nameScore, it.rawDelta);
+      }
       const cap = Object.hasOwn(familyCaps, it.family) ? LN(familyCaps[it.family]) : LN(20);
       const used = posPerFam.get(it.family) || 0;
       const room = Math.max(0, cap - used);
@@ -212,38 +351,175 @@ function scoreCandidateWithTable(cand, priorCandidates, evidenceTable, familyCap
       posPerFam.set(it.family, used + delta);
     }
     logOdds += delta;
+    if (delta > 0 && it.id) identifying++;
+    if (delta > 0 && it.kind === 'verified') verifiedCount++;
+    const grp = FAMILY_TO_GROUP[it.family] || 'metadata';
+    groupNet.set(grp, (groupNet.get(grp) || 0) + delta);
   }
 
-  if (!cand.verified) {
+  const isVerified = Boolean(cand.verified || verifiedCount > 0);
+  if (!isVerified) {
     const unverifiedCeil = LN(0.97 / 0.03);
     if (logOdds > unverifiedCeil) logOdds = unverifiedCeil;
   }
+
+  const positiveGroups = [];
+  for (const [grp, net] of groupNet.entries()) {
+    if (net > 0) positiveGroups.push(grp);
+  }
+  positiveGroups.sort(cmpStr);
+
   const probability = 1 / (1 + Math.exp(-logOdds));
-  return { logOdds, probability };
+  return {
+    logOdds,
+    probability,
+    verified: isVerified,
+    identifying,
+    nameScore,
+    independentGroups: positiveGroups.length,
+    groups: positiveGroups,
+  };
+}
+
+function decideScoredQuery(scored) {
+  if (!scored.length) return 'none';
+  const top = scored[0];
+  const runner = scored[1] || null;
+  const margin = runner ? top.logOdds - runner.logOdds : Infinity;
+  const hasUnverifiedRival = Boolean(
+    top.nameScore > 0
+    && scored.slice(1).some((r) => !r.verified && r.nameScore >= top.nameScore - 1e-12)
+  );
+  const canConfirm = Boolean(
+    top.identifying > 0
+    && top.verified
+    && !hasUnverifiedRival
+    && top.independentGroups >= 3
+    && top.calP >= 0.99
+    && margin >= LN(20)
+  );
+  if (canConfirm) return 'confirmed';
+
+  const trustedTwoGroup = top.independentGroups === 2
+    && top.groups.includes('metadata')
+    && top.groups.includes('structural');
+  const canLikely = Boolean(
+    top.identifying > 0
+    && (top.independentGroups >= 3 || trustedTwoGroup)
+    && top.calP >= 0.85
+    && margin >= LN(4)
+  );
+  if (canLikely) return 'likely';
+  if (top.calP >= 0.05) return 'ambiguous';
+  return 'none';
 }
 
 /* ── Monotone PAV isotonic calibration curve ──────────────────── */
 
+function ensureStrictMonotoneCurve(blocks, sortedValid) {
+  let pts = blocks.map((b) => ({
+    score: clamp01(round6(b.scoreWeight / b.weight)),
+    observed: clamp01(round6(b.hitWeight / b.weight)),
+    n: b.weight,
+    fromScore: clamp01(round6(b.fromScore)),
+    toScore: clamp01(round6(b.toScore)),
+  }));
+
+  // Ensure at least 2 points with strictly ascending score and monotone non-decreasing observed
+  if (pts.length < 2) {
+    if (sortedValid.length >= 2) {
+      const mid = Math.floor(sortedValid.length / 2);
+      const left = sortedValid.slice(0, mid);
+      const right = sortedValid.slice(mid);
+      const avg = (arr, fn) => arr.reduce((s, x) => s + fn(x), 0) / arr.length;
+      const leftObs = avg(left, (x) => (x.correct ? 1 : 0));
+      const rightObs = avg(right, (x) => (x.correct ? 1 : 0));
+      const pooledObs = avg(sortedValid, (x) => (x.correct ? 1 : 0));
+      const lObs = leftObs <= rightObs ? leftObs : pooledObs;
+      const rObs = leftObs <= rightObs ? rightObs : pooledObs;
+      let lScore = clamp01(round6(avg(left, (x) => x.p)));
+      let rScore = clamp01(round6(avg(right, (x) => x.p)));
+      if (rScore <= lScore) {
+        lScore = clamp01(round6(Math.max(0, lScore - 1e-6)));
+        rScore = clamp01(round6(Math.min(1, lScore + 1e-6)));
+      }
+      pts = [
+        {
+          score: lScore,
+          observed: clamp01(round6(lObs)),
+          n: left.length,
+          fromScore: clamp01(round6(left[0].p)),
+          toScore: clamp01(round6(left[left.length - 1].p)),
+        },
+        {
+          score: rScore,
+          observed: clamp01(round6(rObs)),
+          n: right.length,
+          fromScore: clamp01(round6(right[0].p)),
+          toScore: clamp01(round6(right[right.length - 1].p)),
+        },
+      ];
+    } else {
+      const p0 = sortedValid.length === 1 ? clamp01(round6(sortedValid[0].p)) : 0;
+      const obs = sortedValid.length === 1 ? (sortedValid[0].correct ? 1 : 0) : 0;
+      pts = [
+        { score: 0, observed: obs, n: 1, fromScore: 0, toScore: p0 },
+        { score: 1, observed: obs, n: 1, fromScore: p0, toScore: 1 },
+      ];
+    }
+  }
+
+  // Enforce strict ascending score & non-decreasing observed after rounding
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i].observed < pts[i - 1].observed) {
+      pts[i].observed = pts[i - 1].observed;
+    }
+    if (pts[i].score <= pts[i - 1].score) {
+      pts[i].score = clamp01(round6(pts[i - 1].score + 1e-6));
+    }
+    if (pts[i].toScore < pts[i].fromScore) {
+      pts[i].toScore = pts[i].fromScore;
+    }
+  }
+  return pts;
+}
+
 export function fitIsotonicCalibration(samples, binCount = 10) {
-  const valid = samples.filter((s) => Number.isFinite(s.probability) && typeof s.correct === 'boolean');
-  if (valid.length < 10) return [];
+  const valid = samples
+    .filter((s) => Number.isFinite(s.probability) && typeof s.correct === 'boolean')
+    .map((s) => ({ p: clamp01(s.probability), correct: s.correct }))
+    .sort((a, b) => a.p - b.p);
+
+  if (valid.length < 2) {
+    return ensureStrictMonotoneCurve([], valid);
+  }
 
   const count = Math.max(2, Math.min(100, binCount));
-  const bins = Array.from({ length: count }, () => ({ n: 0, conf: 0, hits: 0 }));
+  const bins = Array.from({ length: count }, () => ({ n: 0, conf: 0, hits: 0, minP: 1, maxP: 0 }));
   for (const s of valid) {
-    const p = Math.max(0, Math.min(1, s.probability));
-    const idx = Math.min(count - 1, Math.floor(p * count));
-    bins[idx].n++;
-    bins[idx].conf += p;
-    bins[idx].hits += s.correct ? 1 : 0;
+    const idx = Math.min(count - 1, Math.floor(s.p * count));
+    const b = bins[idx];
+    b.n++;
+    b.conf += s.p;
+    b.hits += s.correct ? 1 : 0;
+    if (s.p < b.minP) b.minP = s.p;
+    if (s.p > b.maxP) b.maxP = s.p;
   }
 
   const points = bins
     .filter((b) => b.n >= 1)
-    .map((b) => ({ score: b.conf / b.n, observed: b.hits / b.n, n: b.n }))
+    .map((b) => ({
+      score: b.conf / b.n,
+      observed: b.hits / b.n,
+      n: b.n,
+      fromScore: b.minP,
+      toScore: b.maxP,
+    }))
     .sort((a, b) => a.score - b.score);
 
-  if (points.length < 2) return [];
+  if (points.length < 2) {
+    return ensureStrictMonotoneCurve([], valid);
+  }
 
   // Pool-Adjacent-Violators (weighted)
   const blocks = [];
@@ -252,8 +528,8 @@ export function fitIsotonicCalibration(samples, binCount = 10) {
       scoreWeight: pt.score * pt.n,
       hitWeight: pt.observed * pt.n,
       weight: pt.n,
-      fromScore: pt.score,
-      toScore: pt.score,
+      fromScore: pt.fromScore,
+      toScore: pt.toScore,
     });
     while (blocks.length >= 2) {
       const right = blocks[blocks.length - 1];
@@ -269,34 +545,28 @@ export function fitIsotonicCalibration(samples, binCount = 10) {
     }
   }
 
-  return blocks.map((b) => ({
-    score: round6(b.scoreWeight / b.weight),
-    observed: round6(b.hitWeight / b.weight),
-    n: b.weight,
-    fromScore: round6(b.fromScore),
-    toScore: round6(b.toScore),
-  }));
+  return ensureStrictMonotoneCurve(blocks, valid);
 }
 
 function applyCalibration(score, curve) {
-  if (!Array.isArray(curve) || !curve.length) return Math.max(0, Math.min(1, score));
+  if (!Array.isArray(curve) || !curve.length) return clamp01(score);
   if (score <= curve[0].score) return curve[0].observed;
   for (let i = 1; i < curve.length; i++) {
     if (score > curve[i].score) continue;
     const a = curve[i - 1];
     const b = curve[i];
     const t = (score - a.score) / Math.max(1e-12, b.score - a.score);
-    return Math.max(0, Math.min(1, a.observed + (b.observed - a.observed) * t));
+    return clamp01(a.observed + (b.observed - a.observed) * t);
   }
   return curve[curve.length - 1].observed;
 }
 
 function computeBrierAndEce(samples, binCount = 10) {
-  if (!samples.length) return { brier: null, ece: null };
+  if (!samples.length) return { brier: 0, ece: 0 };
   let brierSum = 0;
   const bins = Array.from({ length: binCount }, () => ({ n: 0, conf: 0, hits: 0 }));
   for (const s of samples) {
-    const p = Math.max(0, Math.min(1, s.probability));
+    const p = clamp01(s.probability);
     const y = s.correct ? 1 : 0;
     brierSum += (p - y) ** 2;
     const idx = Math.min(binCount - 1, Math.floor(p * binCount));
@@ -310,48 +580,119 @@ function computeBrierAndEce(samples, binCount = 10) {
     ece += (b.n / samples.length) * Math.abs(b.hits / b.n - b.conf / b.n);
   }
   return {
-    brier: round6(brierSum / samples.length),
-    ece: round6(ece),
+    brier: clamp01(round6(brierSum / samples.length)),
+    ece: clamp01(round6(ece)),
   };
 }
 
-/* ── Evaluate fitted model on a set of records ────────────────── */
+/* ── Evaluate fitted model on a set of records (L4 loboMetric) ── */
 
-function evaluateRecords(records, evidenceTable, familyCaps, calibrationCurve, binCount = 10) {
-  let queries = 0;
-  let top1 = 0;
-  let top3 = 0;
-  const rawSamples = [];
-  const calSamples = [];
+function buildLoboMetric(evalState, binCount = 10) {
+  const rawCal = computeBrierAndEce(evalState.rawSamples, binCount);
+  const calCal = computeBrierAndEce(evalState.calSamples, binCount);
+  const sampleCount = Math.max(1, evalState.queries);
+  return {
+    sampleCount,
+    brierBefore: rawCal.brier,
+    brierAfter: calCal.brier,
+    eceBefore: rawCal.ece,
+    eceAfter: calCal.ece,
+    top1Accuracy: evalState.queries > 0 ? clamp01(round6(evalState.top1 / evalState.queries)) : 0,
+    confirmedCount: evalState.confirmedCount,
+    confirmedPrecision: evalState.confirmedCount > 0
+      ? clamp01(round6(evalState.confirmedCorrect / evalState.confirmedCount))
+      : null,
+    falseConfidentCount: evalState.falseConfidentCount,
+    likelyCount: evalState.likelyCount,
+    likelyPrecision: evalState.likelyCount > 0
+      ? clamp01(round6(evalState.likelyCorrect / evalState.likelyCount))
+      : null,
+  };
+}
+
+function evaluateRecordsState(records, lrTable, familyCaps, calibrationCurve) {
+  const state = {
+    queries: 0,
+    top1: 0,
+    confirmedCount: 0,
+    confirmedCorrect: 0,
+    falseConfidentCount: 0,
+    likelyCount: 0,
+    likelyCorrect: 0,
+    rawSamples: [],
+    calSamples: [],
+  };
 
   for (const rec of records) {
     const cands = rec.candidates || [];
     if (!cands.length) continue;
-    queries++;
+    state.queries++;
     const scored = cands.map((c) => {
-      const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, evidenceTable, familyCaps);
-      return { cand: c, logOdds: s.logOdds, rawP: s.probability, calP: applyCalibration(s.probability, calibrationCurve) };
+      const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, lrTable, familyCaps);
+      return {
+        cand: c,
+        ...s,
+        rawP: s.probability,
+        calP: applyCalibration(s.probability, calibrationCurve),
+      };
     });
     scored.sort((a, b) => b.logOdds - a.logOdds || a.cand.rank - b.cand.rank);
-    if (scored[0].cand.isTruth) top1++;
-    if (scored.slice(0, 3).some((x) => x.cand.isTruth)) top3++;
+
+    const topCorrect = scored[0].cand.isTruth === true;
+    if (topCorrect) state.top1++;
+
+    const verdict = decideScoredQuery(scored);
+    if (verdict === 'confirmed') {
+      state.confirmedCount++;
+      if (topCorrect) state.confirmedCorrect++;
+      else state.falseConfidentCount++;
+    } else if (verdict === 'likely') {
+      state.likelyCount++;
+      if (topCorrect) state.likelyCorrect++;
+    }
+
     for (const x of scored) {
-      rawSamples.push({ probability: x.rawP, correct: x.cand.isTruth === true });
-      calSamples.push({ probability: x.calP, correct: x.cand.isTruth === true });
+      state.rawSamples.push({ probability: x.rawP, correct: x.cand.isTruth === true });
+      state.calSamples.push({ probability: x.calP, correct: x.cand.isTruth === true });
     }
   }
 
-  const rawCal = computeBrierAndEce(rawSamples, binCount);
-  const calCal = computeBrierAndEce(calSamples, binCount);
-  return {
-    queries,
-    top1Rate: queries ? round6(top1 / queries) : null,
-    top3Rate: queries ? round6(top3 / queries) : null,
-    rawBrier: rawCal.brier,
-    rawEce: rawCal.ece,
-    calibratedBrier: calCal.brier,
-    calibratedEce: calCal.ece,
+  return state;
+}
+
+function mergeEvalStates(states) {
+  const merged = {
+    queries: 0,
+    top1: 0,
+    confirmedCount: 0,
+    confirmedCorrect: 0,
+    falseConfidentCount: 0,
+    likelyCount: 0,
+    likelyCorrect: 0,
+    rawSamples: [],
+    calSamples: [],
   };
+  for (const st of states) {
+    merged.queries += st.queries;
+    merged.top1 += st.top1;
+    merged.confirmedCount += st.confirmedCount;
+    merged.confirmedCorrect += st.confirmedCorrect;
+    merged.falseConfidentCount += st.falseConfidentCount;
+    merged.likelyCount += st.likelyCount;
+    merged.likelyCorrect += st.likelyCorrect;
+    for (const s of st.rawSamples) merged.rawSamples.push(s);
+    for (const s of st.calSamples) merged.calSamples.push(s);
+  }
+  return merged;
+}
+
+function resolveHeldOutBinarySha256(testRecords) {
+  for (const r of testRecords) {
+    if (typeof r.binarySha256 === 'string' && /^[0-9a-f]{64}$/.test(r.binarySha256)) {
+      return r.binarySha256;
+    }
+  }
+  return sha256Hex(canonicalJson(testRecords));
 }
 
 /* ── Full fit + Leave-One-Binary-Out CV ───────────────────────── */
@@ -360,68 +701,92 @@ export function fitEvidenceModel(records, corpusSha256, opts = {}) {
   const alpha = typeof opts.alpha === 'number' && Number.isFinite(opts.alpha) && opts.alpha > 0 ? opts.alpha : 1.0;
   const binCount = Number.isSafeInteger(opts.bins) && opts.bins >= 2 && opts.bins <= 100 ? opts.bins : 10;
 
-  const binaries = [...new Set(records.map((r) => r.binary))].sort(cmpStr);
+  const binaries = [...new Set(records.map((r) => r.binary).filter(Boolean))].sort(cmpStr);
 
   // Full-corpus fit
   const fullEst = estimateEvidenceLRs(records, alpha);
-  const fullCaps = estimateFamilyCaps(records, fullEst.evidence);
+  const fullCaps = estimateFamilyCaps(records, fullEst.lrTable);
 
   // Collect raw probabilities on full corpus for isotonic calibration
   const allSamples = [];
   for (const rec of records) {
     for (const c of rec.candidates || []) {
-      const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, fullEst.evidence, fullCaps);
+      const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, fullEst.lrTable, fullCaps);
       allSamples.push({ probability: s.probability, correct: c.isTruth === true });
     }
   }
   const calibrationCurve = fitIsotonicCalibration(allSamples, binCount);
 
   // Leave-One-Binary-Out (LOBO) cross-validation
-  const loboFolds = {};
+  const folds = [];
+  const foldStates = [];
   if (binaries.length >= 2) {
     for (const heldOut of binaries) {
       const train = records.filter((r) => r.binary !== heldOut);
       const test = records.filter((r) => r.binary === heldOut);
       const foldEst = estimateEvidenceLRs(train, alpha);
-      const foldCaps = estimateFamilyCaps(train, foldEst.evidence);
+      const foldCaps = estimateFamilyCaps(train, foldEst.lrTable);
       const trainSamples = [];
       for (const rec of train) {
         for (const c of rec.candidates || []) {
-          const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, foldEst.evidence, foldCaps);
+          const s = scoreCandidateWithTable(c, rec.priorCandidates || rec.universe || 200, foldEst.lrTable, foldCaps);
           trainSamples.push({ probability: s.probability, correct: c.isTruth === true });
         }
       }
       const foldCurve = fitIsotonicCalibration(trainSamples, binCount);
-      loboFolds[heldOut] = {
-        trainQueries: train.length,
-        testQueries: test.length,
-        metrics: evaluateRecords(test, foldEst.evidence, foldCaps, foldCurve, binCount),
-      };
+      const state = evaluateRecordsState(test, foldEst.lrTable, foldCaps, foldCurve);
+      foldStates.push(state);
+      folds.push({
+        heldOutBinaryId: heldOut,
+        heldOutBinarySha256: resolveHeldOutBinarySha256(test),
+        ...buildLoboMetric(state, binCount),
+      });
     }
+  } else {
+    const heldOut = binaries[0] || 'single-corpus';
+    const state = evaluateRecordsState(records, fullEst.lrTable, fullCaps, calibrationCurve);
+    foldStates.push(state);
+    folds.push({
+      heldOutBinaryId: heldOut,
+      heldOutBinarySha256: resolveHeldOutBinarySha256(records),
+      ...buildLoboMetric(state, binCount),
+    });
   }
 
-  const output = {
-    schema: EVIDENCE_TABLE_SCHEMA,
+  const leaveOneBinaryOutMetrics = {
+    aggregate: buildLoboMetric(mergeEvalStates(foldStates), binCount),
+    folds,
+  };
+
+  const basePayload = {
+    schemaVersion: EVIDENCE_TABLE_SCHEMA,
     corpusSha256,
-    hyperparameters: {
-      alpha: round6(alpha),
-      bins: binCount,
-    },
-    binaries,
-    counts: {
-      queries: records.length,
-      positiveCandidates: fullEst.posCandidates,
-      negativeCandidates: fullEst.negCandidates,
-    },
-    evidence: fullEst.evidence,
+    lrTable: fullEst.lrTable,
     familyCaps: fullCaps,
-    calibration: calibrationCurve,
-    leaveOneBinaryOut: loboFolds,
+    calibrationCurve,
+    leaveOneBinaryOutMetrics,
+  };
+
+  const tableSha256 = sha256Hex(canonicalJson(basePayload));
+  const payloadWithTableSha = {
+    ...basePayload,
+    tableSha256,
+  };
+  const contentSha256 = sha256Hex(canonicalJson(payloadWithTableSha));
+
+  const output = {
+    schemaVersion: EVIDENCE_TABLE_SCHEMA,
+    corpusSha256,
+    contentSha256,
+    tableSha256,
+    lrTable: fullEst.lrTable,
+    familyCaps: fullCaps,
+    calibrationCurve,
+    leaveOneBinaryOutMetrics,
   };
 
   const outputBody = canonicalJson(output) + '\n';
-  const tableSha256 = sha256Hex(outputBody);
-  return { output, outputBody, tableSha256 };
+  return { output, outputBody, tableSha256, contentSha256 };
 }
 
 /* ── CLI entry point ──────────────────────────────────────────── */
@@ -452,34 +817,55 @@ function main() {
     throw new Error(`Corpus JSONL not found: ${opts.corpus} (run build-labeled-corpus.mjs first)`);
   }
   const { records, corpusSha256 } = loadCorpusJsonl(opts.corpus);
-  const { output, tableSha256 } = fitEvidenceModel(records, corpusSha256, opts);
+  const { output, outputBody, tableSha256, contentSha256 } = fitEvidenceModel(records, corpusSha256, opts);
   const formatted = JSON.stringify(output, null, 2) + '\n';
 
   if (opts.check) {
     if (!fs.existsSync(opts.out)) {
       // Self-consistency determinism check across 2 fits
       const second = fitEvidenceModel(records, corpusSha256, opts);
-      if (second.tableSha256 !== tableSha256) {
-        process.stderr.write(`[L8] FAIL: fit-evidence non-deterministic (${tableSha256} vs ${second.tableSha256})\n`);
+      if (second.tableSha256 !== tableSha256 || second.contentSha256 !== contentSha256 || second.outputBody !== outputBody) {
+        process.stderr.write(
+          `[L8] FAIL: fit-evidence non-deterministic\n`
+          + `  run1 tableSha256=${tableSha256} contentSha256=${contentSha256}\n`
+          + `  run2 tableSha256=${second.tableSha256} contentSha256=${second.contentSha256}\n`
+        );
         process.exitCode = 1;
         return;
       }
-      process.stdout.write(`PASS: fit-evidence deterministic (tableSha256=${tableSha256}, corpusSha256=${corpusSha256})\n`);
+      process.stdout.write(
+        `PASS: fit-evidence deterministic (tableSha256=${tableSha256}, contentSha256=${contentSha256}, corpusSha256=${corpusSha256})\n`
+      );
       return;
     }
+
     const existingRaw = fs.readFileSync(opts.out, 'utf8');
     const existingObj = JSON.parse(existingRaw);
-    const existingSha = sha256Hex(canonicalJson(existingObj) + '\n');
-    if (existingSha !== tableSha256) {
+    const recomputedContentSha = sha256Hex(canonicalJson(omitKeys(existingObj, ['contentSha256'])));
+    const existingCanonical = canonicalJson(existingObj) + '\n';
+
+    if (
+      existingObj.corpusSha256 !== corpusSha256
+      || existingObj.contentSha256 !== recomputedContentSha
+      || existingObj.contentSha256 !== contentSha256
+      || existingObj.tableSha256 !== tableSha256
+      || existingCanonical !== outputBody
+    ) {
       process.stderr.write(
-        `[L8] FAIL: evidence table drift detected against ${opts.out}\n`
-        + `  expected tableSha256: ${tableSha256}\n`
-        + `  actual   tableSha256: ${existingSha}\n`
+        `[L8] FAIL: evidence table drift or hand-edit detected against ${opts.out}\n`
+        + `  expected corpusSha256:  ${corpusSha256}\n`
+        + `  actual   corpusSha256:  ${existingObj.corpusSha256}\n`
+        + `  expected contentSha256: ${contentSha256}\n`
+        + `  actual   contentSha256: ${existingObj.contentSha256} (recomputed=${recomputedContentSha})\n`
+        + `  expected tableSha256:   ${tableSha256}\n`
+        + `  actual   tableSha256:   ${existingObj.tableSha256}\n`
       );
       process.exitCode = 1;
       return;
     }
-    process.stdout.write(`PASS: evidence table matches tool output (tableSha256=${tableSha256}, corpusSha256=${corpusSha256})\n`);
+    process.stdout.write(
+      `PASS: evidence table matches tool output (tableSha256=${tableSha256}, contentSha256=${contentSha256}, corpusSha256=${corpusSha256})\n`
+    );
     return;
   }
 
@@ -488,7 +874,9 @@ function main() {
   if (opts.json) {
     process.stdout.write(formatted);
   } else {
-    process.stdout.write(`Wrote ${opts.out} (tableSha256=${tableSha256}, corpusSha256=${corpusSha256})\n`);
+    process.stdout.write(
+      `Wrote ${opts.out} (tableSha256=${tableSha256}, contentSha256=${contentSha256}, corpusSha256=${corpusSha256})\n`
+    );
   }
 }
 

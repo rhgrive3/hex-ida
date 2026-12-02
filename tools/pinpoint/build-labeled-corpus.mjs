@@ -67,6 +67,28 @@ export const TYPE_CLASSES = Object.freeze([
   'unknown',
 ]);
 
+export const TRACKED_NEW_EVIDENCE_CODES = Object.freeze([
+  'field-name-exact-spelling',
+  'field-name-exact-normalized',
+  'storage-consistent',
+  'access-proven',
+]);
+
+const EXACT_NAME_EVIDENCE_CODES = new Set([
+  'field-name-exact-spelling',
+  'field-name-exact-normalized',
+  'field-name-asked',
+]);
+
+const VERIFIED_EVIDENCE_CODES = new Set([
+  'access-proven',
+  'getter-verified',
+  'setter-verified',
+  'access-verified',
+  'rmw-verified',
+  'guard-verified',
+]);
+
 const DEFAULT_TARGETS = Object.freeze([
   {
     id: 'battlecats',
@@ -221,9 +243,10 @@ function parseMachO64Sections(bytes) {
 
 function extractCxxRttiStats(binaryAbsPath) {
   const bytes = new Uint8Array(fs.readFileSync(binaryAbsPath));
+  const binarySha256 = sha256Hex(bytes);
   const parsed = parseMachO64Sections(bytes);
   if (!parsed) {
-    return { vtables: 0, uniqueClasses: 0, linkedFunctions: 0, namedVtables: 0 };
+    return { binarySha256, vtables: 0, uniqueClasses: 0, linkedFunctions: 0, namedVtables: 0 };
   }
   const aggVtables = [];
   for (const s of parsed.sections) {
@@ -251,6 +274,7 @@ function extractCxxRttiStats(binaryAbsPath) {
     ptrSize: 8,
   });
   return {
+    binarySha256,
     vtables: aggVtables.length,
     namedVtables: cxxRtti.stats?.namedVtables ?? 0,
     uniqueClasses: cxxRtti.stats?.uniqueClasses ?? 0,
@@ -607,7 +631,8 @@ async function diagnoseTruthAccessor(truthCand, world, diagCache) {
 
   const hasVerifiedGetter = (truthCand.evidence || []).some((e) => e.code === 'getter-verified');
   const hasVerifiedSetter = (truthCand.evidence || []).some((e) => e.code === 'setter-verified');
-  const verified = hasVerifiedGetter || hasVerifiedSetter || !!truthCand.verified;
+  const hasAccessProven = (truthCand.evidence || []).some((e) => e.code === 'access-proven');
+  const verified = hasVerifiedGetter || hasVerifiedSetter || hasAccessProven || !!truthCand.verified;
 
   const failureReasons = [];
   if (!verified && world.analyze) {
@@ -632,11 +657,49 @@ async function diagnoseTruthAccessor(truthCand, world, diagCache) {
     hasGetter: Boolean(getter),
     hasSetter: Boolean(setter),
     verified,
+    verifiedVia: verified ? extractCandidateVerifiedVias(truthCand) : [],
     failureReasons: [...new Set(failureReasons)].sort(cmpStr),
   };
 }
 
-/* ── Candidate serialization (compact, canonical, no binary bytes) ── */
+/* ── Verification `via` extraction & candidate serialization ──── */
+
+export function extractEvidenceVia(ev) {
+  const raw = ev?.detail?.via ?? ev?.via ?? null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function extractCandidateVerifiedVias(cand) {
+  const vias = new Set();
+  const isVerified = Boolean(cand?.verified || (cand?.fusion?.verified && cand.fusion.verified > 0));
+  for (const e of cand?.evidence || []) {
+    if (!e) continue;
+    const isVerEv = e.kind === 'verified' || VERIFIED_EVIDENCE_CODES.has(e.code);
+    if (!isVerEv) continue;
+    const via = extractEvidenceVia(e);
+    if (via) vias.add(via);
+  }
+  const candProofVia = cand?.proof?.via ?? cand?.verification?.via ?? null;
+  if (typeof candProofVia === 'string' && candProofVia.trim()) {
+    vias.add(candProofVia.trim());
+  }
+  if (Array.isArray(cand?.proofs)) {
+    for (const pr of cand.proofs) {
+      if (typeof pr?.via === 'string' && pr.via.trim()) vias.add(pr.via.trim());
+    }
+  }
+  if (Array.isArray(cand?.verifiedVia)) {
+    for (const v of cand.verifiedVia) {
+      if (typeof v === 'string' && v.trim()) vias.add(v.trim());
+    }
+  }
+  if (vias.size === 0 && isVerified) {
+    vias.add('unspecified');
+  }
+  return [...vias].sort(cmpStr);
+}
 
 function serializeCandidate(cand, rank, isTruth) {
   const fusion = cand.fusion || {};
@@ -644,16 +707,23 @@ function serializeCandidate(cand, rank, isTruth) {
   for (const it of fusion.items || []) {
     appliedByCode.set(it.code, (appliedByCode.get(it.code) || 0) + (it.applied || 0));
   }
-  const evList = (cand.evidence || []).map((e) => ({
-    code: e.code,
-    family: e.family || null,
-    kind: e.kind || null,
-    strength: round6(e.strength ?? 1),
-    lr: round6(e.lr ?? 1),
-    applied: round6(appliedByCode.get(e.code) ?? 0),
-  }));
+  const evList = (cand.evidence || []).map((e) => {
+    const item = {
+      code: e.code,
+      family: e.family || null,
+      kind: e.kind || null,
+      strength: round6(e.strength ?? 1),
+      lr: round6(e.lr ?? 1),
+      applied: round6(appliedByCode.get(e.code) ?? 0),
+    };
+    const via = extractEvidenceVia(e);
+    if (via !== null) item.via = via;
+    if (e.detail?.measured === true) item.measured = true;
+    return item;
+  });
   const typeObj = cand.type || cand.field?.type || cand.field?.declaredType || null;
   const rawType = typeObj?.raw || null;
+  const verified = Boolean(cand.verified || (fusion.verified && fusion.verified > 0));
   return {
     rank,
     isTruth,
@@ -664,7 +734,8 @@ function serializeCandidate(cand, rank, isTruth) {
     typeClass: classifyTypeClass(typeObj, rawType),
     source: cand.source || 'objc',
     recallLane: Boolean(cand.recallLane),
-    verified: Boolean(cand.verified || (fusion.verified && fusion.verified > 0)),
+    verified,
+    verifiedVia: verified ? extractCandidateVerifiedVias(cand) : [],
     probability: round6(fusion.probability ?? cand.probability ?? 0),
     rawProbability: round6(fusion.rawProbability ?? fusion.probability ?? 0),
     logOdds: round6(fusion.logOdds ?? 0),
@@ -696,17 +767,27 @@ function createMetricsAccumulator() {
   for (const tc of TYPE_CLASSES) {
     typeStats[tc] = {
       total: 0, top1Correct: 0, confirmed: 0, likely: 0,
-      hasSizeFits: 0, verified: 0,
+      hasSizeFits: 0, hasStorageConsistent: 0, hasAccessProven: 0, verified: 0,
     };
+  }
+  const evidenceCounts = {};
+  for (const code of TRACKED_NEW_EVIDENCE_CODES) {
+    evidenceCounts[code] = { total: 0, truth: 0 };
   }
   return {
     totalQueries: 0,
     perBinary: {},
+    evidenceCounts,
+    verifiedByVia: {
+      truth: {},
+      allCandidates: {},
+    },
     D1: typeStats,
     D2: {
       totalWithAccessor: 0,
       verifiedCount: 0,
       unverifiedCount: 0,
+      verifiedByVia: {},
       failureReasons: {
         'indexed-ivar': 0,
         'objc_setProperty': 0,
@@ -755,16 +836,29 @@ function mergeAccumulators(dest, part) {
   for (const [binId, b] of Object.entries(part.perBinary)) {
     dest.perBinary[binId] = b;
   }
+  for (const [code, counts] of Object.entries(part.evidenceCounts || {})) {
+    if (!dest.evidenceCounts[code]) dest.evidenceCounts[code] = { total: 0, truth: 0 };
+    dest.evidenceCounts[code].total += counts.total || 0;
+    dest.evidenceCounts[code].truth += counts.truth || 0;
+  }
+  for (const bucket of ['truth', 'allCandidates']) {
+    for (const [via, count] of Object.entries(part.verifiedByVia?.[bucket] || {})) {
+      dest.verifiedByVia[bucket][via] = (dest.verifiedByVia[bucket][via] || 0) + (count || 0);
+    }
+  }
   for (const tc of TYPE_CLASSES) {
     const d = dest.D1[tc];
     const p = part.D1[tc];
-    for (const k of ['total', 'top1Correct', 'confirmed', 'likely', 'hasSizeFits', 'verified']) {
-      d[k] += p[k];
+    for (const k of ['total', 'top1Correct', 'confirmed', 'likely', 'hasSizeFits', 'hasStorageConsistent', 'hasAccessProven', 'verified']) {
+      d[k] += p[k] || 0;
     }
   }
   dest.D2.totalWithAccessor += part.D2.totalWithAccessor;
   dest.D2.verifiedCount += part.D2.verifiedCount;
   dest.D2.unverifiedCount += part.D2.unverifiedCount;
+  for (const [via, count] of Object.entries(part.D2.verifiedByVia || {})) {
+    dest.D2.verifiedByVia[via] = (dest.D2.verifiedByVia[via] || 0) + (count || 0);
+  }
   for (const k of Object.keys(dest.D2.failureReasons)) {
     dest.D2.failureReasons[k] += part.D2.failureReasons[k] || 0;
   }
@@ -776,6 +870,12 @@ function mergeAccumulators(dest, part) {
 function finalizeMetrics(acc, corpusSha256, config) {
   const rate = (num, den) => (den > 0 ? round6(num / den) : null);
 
+  const sortCountMap = (obj) => {
+    const out = {};
+    for (const k of Object.keys(obj || {}).sort(cmpStr)) out[k] = obj[k];
+    return out;
+  };
+
   const d1Final = {};
   for (const tc of TYPE_CLASSES) {
     const s = acc.D1[tc];
@@ -785,13 +885,25 @@ function finalizeMetrics(acc, corpusSha256, config) {
       confirmedRate: rate(s.confirmed, s.total),
       likelyRate: rate(s.likely, s.total),
       sizeFitsRate: rate(s.hasSizeFits, s.total),
+      storageConsistentRate: rate(s.hasStorageConsistent, s.total),
+      accessProvenRate: rate(s.hasAccessProven, s.total),
       verifiedRate: rate(s.verified, s.total),
     };
   }
 
   const d2Final = {
     ...acc.D2,
+    verifiedByVia: sortCountMap(acc.D2.verifiedByVia),
     verifiedRate: rate(acc.D2.verifiedCount, acc.D2.totalWithAccessor),
+  };
+
+  const evidenceCountsFinal = {};
+  for (const code of Object.keys(acc.evidenceCounts || {}).sort(cmpStr)) {
+    evidenceCountsFinal[code] = acc.evidenceCounts[code];
+  }
+  const verifiedByViaFinal = {
+    truth: sortCountMap(acc.verifiedByVia?.truth),
+    allCandidates: sortCountMap(acc.verifiedByVia?.allCandidates),
   };
 
   const d12Final = {
@@ -812,6 +924,7 @@ function finalizeMetrics(acc, corpusSha256, config) {
       };
     }
     perBinaryFinal[binId] = {
+      binarySha256: b.binarySha256 || null,
       extraction: b.extraction,
       totalQueries: b.totalQueries,
       top1Correct: b.top1Correct,
@@ -831,6 +944,8 @@ function finalizeMetrics(acc, corpusSha256, config) {
     totalQueries: acc.totalQueries,
     perBinary: perBinaryFinal,
     metrics: {
+      evidenceCounts: evidenceCountsFinal,
+      verifiedByVia: verifiedByViaFinal,
       D1: d1Final,
       D2: d2Final,
       D6: acc.D6,
@@ -883,6 +998,7 @@ async function buildSingleTarget(target, options) {
 
   const acc = createMetricsAccumulator();
   const binAcc = {
+    binarySha256: cxxRtti.binarySha256,
     extraction: {
       objcOracleClasses: objcOracleClassesCount,
       objcFieldIndexClasses: world.fields.classCount,
@@ -960,7 +1076,7 @@ async function buildSingleTarget(target, options) {
       let d11Collision = false;
       let d11SpellingDistinct = false;
       if (kind === 'exact') {
-        const askedCands = cands.filter((c) => (c.evidence || []).some((e) => e.code === 'field-name-asked'));
+        const askedCands = cands.filter((c) => (c.evidence || []).some((e) => EXACT_NAME_EVIDENCE_CODES.has(e.code)));
         if (askedCands.length >= 2) {
           d11Collision = true;
           const exactPlainMatches = askedCands.filter((c) => {
@@ -973,7 +1089,8 @@ async function buildSingleTarget(target, options) {
 
       const topNameRank = (c) => {
         const codes = new Set((c?.evidence || []).map((e) => e.code));
-        if (codes.has('field-name-asked')) return 4;
+        if (codes.has('field-name-exact-spelling')) return 5;
+        if (codes.has('field-name-exact-normalized') || codes.has('field-name-asked')) return 4;
         if (codes.has('field-name-contains')) return 3;
         if (codes.has('field-name-exact')) return 3;
         if (codes.has('field-name-words')) return 2;
@@ -1032,12 +1149,18 @@ async function buildSingleTarget(target, options) {
       if (verdict === 'confirmed' && topCorrect) d1.confirmed++;
       if (verdict === 'likely' && topCorrect) d1.likely++;
       if (truthCand && (truthCand.evidence || []).some((e) => e.code === 'size-fits')) d1.hasSizeFits++;
+      if (truthCand && (truthCand.evidence || []).some((e) => e.code === 'storage-consistent')) d1.hasStorageConsistent++;
+      if (truthCand && (truthCand.evidence || []).some((e) => e.code === 'access-proven')) d1.hasAccessProven++;
       if (truthCand && (truthCand.verified || truthCand.fusion?.verified > 0)) d1.verified++;
 
       if (truthAccessorDiag) {
         acc.D2.totalWithAccessor++;
-        if (truthAccessorDiag.verified) acc.D2.verifiedCount++;
-        else {
+        if (truthAccessorDiag.verified) {
+          acc.D2.verifiedCount++;
+          for (const via of truthAccessorDiag.verifiedVia || []) {
+            acc.D2.verifiedByVia[via] = (acc.D2.verifiedByVia[via] || 0) + 1;
+          }
+        } else {
           acc.D2.unverifiedCount++;
           for (const reason of truthAccessorDiag.failureReasons) {
             if (Object.hasOwn(acc.D2.failureReasons, reason)) acc.D2.failureReasons[reason]++;
@@ -1086,8 +1209,28 @@ async function buildSingleTarget(target, options) {
         serializedCands.push(serializeCandidate(cands[truthIdx], truthIdx + 1, true));
       }
 
+      for (const sc of serializedCands) {
+        const seenEvCodes = new Set();
+        for (const ev of sc.evidence || []) {
+          if (!ev?.code || seenEvCodes.has(ev.code)) continue;
+          seenEvCodes.add(ev.code);
+          if (!acc.evidenceCounts[ev.code]) acc.evidenceCounts[ev.code] = { total: 0, truth: 0 };
+          acc.evidenceCounts[ev.code].total++;
+          if (sc.isTruth) acc.evidenceCounts[ev.code].truth++;
+        }
+        if (sc.verified) {
+          for (const via of sc.verifiedVia || []) {
+            acc.verifiedByVia.allCandidates[via] = (acc.verifiedByVia.allCandidates[via] || 0) + 1;
+            if (sc.isTruth) {
+              acc.verifiedByVia.truth[via] = (acc.verifiedByVia.truth[via] || 0) + 1;
+            }
+          }
+        }
+      }
+
       const record = {
         binary: target.id,
+        binarySha256: cxxRtti.binarySha256,
         queryId: `${target.id}:${kind}:${i}`,
         kind,
         query: q.query,
