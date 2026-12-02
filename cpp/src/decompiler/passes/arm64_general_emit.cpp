@@ -11548,6 +11548,9 @@ static void analyze_sp_promotion(
   uint32_t fp_setup_idx = 0u;
   int64_t fp_canon_off = 0LL;
   bool sp_escaped = false;
+  bool sp_hard_escaped = false;
+  bool has_sp_add_escape = false;
+  int64_t min_esc_canon_off = INT64_MAX;
   bool unpromoted_sp_access = false;
   int64_t min_off = 0LL;
   for (uint32_t i = 0u; i < word_count; ++i) {
@@ -11805,7 +11808,18 @@ static void analyze_sp_promotion(
           ++fp_setup_count;
           continue;
         }
-        sp_escaped = true; unpromoted_sp_access = true; continue;  // sp address escapes; keep scanning for callee-saved spills
+        sp_escaped = true;
+        unpromoted_sp_access = true;
+        if (!sets_flags && !is_sub) {
+          const uint32_t sh = (w >> 22u) & 1u;
+          const int64_t esc_imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+          const int64_t esc_off = sp_off[i] + esc_imm;
+          has_sp_add_escape = true;
+          if (esc_off < min_esc_canon_off) min_esc_canon_off = esc_off;
+        } else {
+          sp_hard_escaped = true;
+        }
+        continue;  // sp address escapes; keep scanning for callee-saved spills
       }
       continue;
     }
@@ -11863,7 +11877,7 @@ static void analyze_sp_promotion(
         unpromoted_sp_access = true;
         continue;
       }
-      if (is_regoff) { sp_escaped = true; unpromoted_sp_access = true; continue; }
+      if (is_regoff) { sp_escaped = true; sp_hard_escaped = true; unpromoted_sp_access = true; continue; }
       uint32_t bits = 64u, scale = 8u;
       if (is_fp) {
         if ((!is_uoff && idx_mode == 2u) || (size_f != 0u && (opc & 2u) != 0u)) {
@@ -11898,6 +11912,7 @@ static void analyze_sp_promotion(
          (w & 0xBFBF0000u) == 0x0C000000u || (w & 0xBFA00000u) == 0x0C800000u ||
          (w & 0xBF9F0000u) == 0x0D000000u) && (((w >> 5u) & 31u) == 31u)) {
       sp_escaped = true;
+      sp_hard_escaped = true;
       unpromoted_sp_access = true;
       continue;
     }
@@ -11989,6 +12004,7 @@ static void analyze_sp_promotion(
     }
     if (x29_read_non_save || !fp_canon_ok) {
       sp_escaped = true;
+      sp_hard_escaped = true;
       unpromoted_sp_access = true;
     } else {
       out->has_fp_canon = true;
@@ -12025,7 +12041,10 @@ static void analyze_sp_promotion(
       out->slots[i].is_callee_save_spill = true;
     }
     if (sp_escaped && !out->slots[i].is_callee_save_spill) {
-      out->slots[i].conflicted = true;
+      if (sp_hard_escaped || !has_sp_add_escape ||
+          out->slots[i].canon_off + static_cast<int64_t>(out->slots[i].width) > min_esc_canon_off) {
+        out->slots[i].conflicted = true;
+      }
     }
     if (out->slots[i].conflicted) {
       ++conflicted_count;
