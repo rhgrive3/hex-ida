@@ -16,6 +16,7 @@ export const HEXSIG_ENTRY_FLAGS = Object.freeze({
   HAS_TAIL_CRC: 1 << 1,
   VENDOR_LIB: 1 << 2,
   CRYPTO_LIB: 1 << 3,
+  VERSION_MASKED: 1 << 4,
 });
 
 const FNV64_OFFSET = 0xcbf29ce484222325n;

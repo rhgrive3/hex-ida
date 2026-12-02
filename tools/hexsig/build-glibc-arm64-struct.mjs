@@ -35,23 +35,23 @@ const LANDING_OR_NOP = new Set([
 export function classifyArm64Insn(w) {
   w = w >>> 0;
   if (LANDING_OR_NOP.has(w)) return -1;
-  if (w === 0xd65f03c0 || (w & 0xfffffc1f) === 0xd65f0000) return 0; // RET
+  if (w === 0xd65f03c0 || ((w & 0xfffffc1f) >>> 0) === 0xd65f0000) return 0; // RET
   if (w === 0xd4000001) return 1; // SVC #0
-  if ((w & 0xfc000000) === 0x94000000) return 2; // BL
-  if ((w & 0xfc000000) === 0x14000000) return 3; // B
-  if ((w & 0xff000010) === 0x54000000 || (w & 0x7e000000) === 0x34000000 || (w & 0x7e000000) === 0x36000000) return 4; // B.cond/CBZ/TBZ
-  if ((w & 0xfffffc1f) === 0xd63f0000 || (w & 0xfffffc1f) === 0xd61f0000) return 5; // BLR/BR
-  if ((w & 0x1f000000) === 0x10000000) return 6; // ADR/ADRP
-  if ((w & 0x3a000000) === 0x28000000) return 7; // LDP/STP
-  if ((w & 0x3b000000) === 0x39000000 || (w & 0x3b200c00) === 0x38000000 || (w & 0x3b000000) === 0x18000000) {
+  if (((w & 0xfc000000) >>> 0) === 0x94000000) return 2; // BL
+  if (((w & 0xfc000000) >>> 0) === 0x14000000) return 3; // B
+  if (((w & 0xff000010) >>> 0) === 0x54000000 || ((w & 0x7e000000) >>> 0) === 0x34000000 || ((w & 0x7e000000) >>> 0) === 0x36000000) return 4; // B.cond/CBZ/TBZ
+  if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000 || ((w & 0xfffffc1f) >>> 0) === 0xd61f0000) return 5; // BLR/BR
+  if (((w & 0x1f000000) >>> 0) === 0x10000000) return 6; // ADR/ADRP
+  if (((w & 0x3a000000) >>> 0) === 0x28000000) return 7; // LDP/STP
+  if (((w & 0x3b000000) >>> 0) === 0x39000000 || ((w & 0x3b200c00) >>> 0) === 0x38000000 || ((w & 0x3b000000) >>> 0) === 0x18000000) {
     return ((w >>> 22) & 3) === 0 ? 8 : 9; // STR vs LDR
   }
-  if ((w & 0x1f800000) === 0x12800000) return 10; // MOVZ/MOVN/MOVK
-  if ((w & 0x1f000000) === 0x11000000 || (w & 0x1f000000) === 0x0b000000) {
+  if (((w & 0x1f800000) >>> 0) === 0x12800000) return 10; // MOVZ/MOVN/MOVK
+  if (((w & 0x1f000000) >>> 0) === 0x11000000 || ((w & 0x1f000000) >>> 0) === 0x0b000000) {
     return (w & 0x20000000) ? 11 : 12; // ADDS/SUBS (CMP) vs ADD/SUB
   }
-  if ((w & 0x1f000000) === 0x12000000 || (w & 0x1f000000) === 0x0a000000 || (w & 0x1f800000) === 0x13000000) return 13; // Logical / bitfield
-  if ((w & 0x1f000000) === 0x1b000000 || (w & 0x1fe00000) === 0x1ac00000) return 14; // MUL/DIV/data-proc 2-src
+  if (((w & 0x1f000000) >>> 0) === 0x12000000 || ((w & 0x1f000000) >>> 0) === 0x0a000000 || ((w & 0x1f800000) >>> 0) === 0x13000000) return 13; // Logical / bitfield
+  if (((w & 0x1f000000) >>> 0) === 0x1b000000 || ((w & 0x1fe00000) >>> 0) === 0x1ac00000) return 14; // MUL/DIV/data-proc 2-src
   return 15; // SIMD/FP/atomics/other
 }
 
@@ -292,31 +292,91 @@ function parseElfObject(buf) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const extraArchives = [];
+  let archivesIndexPath = path.join(REPO_ROOT, '.cache/glibc-arm64/archives-index.json');
+  let useDefaultSystem = true;
   for (let i = 2; i < process.argv.length; i++) {
     if (process.argv[i] === '--extra-archive' && process.argv[i + 1]) {
       extraArchives.push(process.argv[++i]);
+    } else if (process.argv[i] === '--archives-index' && process.argv[i + 1]) {
+      archivesIndexPath = path.resolve(process.argv[++i]);
+    } else if (process.argv[i] === '--no-system') {
+      useDefaultSystem = false;
     }
   }
-  const archivePaths = [...ARCHIVE_PATHS, ...extraArchives];
+
+  const archivePaths = [];
+  const sourceLabels = [];
+  if (fs.existsSync(archivesIndexPath)) {
+    const idx = JSON.parse(fs.readFileSync(archivesIndexPath, 'utf8'));
+    for (const ent of (idx.entries || [])) {
+      sourceLabels.push(`${ent.distro}:${ent.glibcVersion}`);
+      for (const a of (ent.archives || [])) {
+        if (a?.path && fs.existsSync(a.path)) archivePaths.push(a.path);
+      }
+    }
+  }
+  if (useDefaultSystem) {
+    for (const p of ARCHIVE_PATHS) {
+      if (fs.existsSync(p) && !archivePaths.includes(p)) archivePaths.push(p);
+    }
+  }
+  for (const p of extraArchives) {
+    if (fs.existsSync(p) && !archivePaths.includes(p)) archivePaths.push(p);
+  }
+  if (archivePaths.length === 0) {
+    throw new Error('No glibc arm64 static archives found. Run tools/hexsig/fetch-glibc-arm64-archives.mjs first.');
+  }
+
   const byName = new Map();
   const allVariants = [];
+  const calleeCounts = new Map();
+  const variantCounts = new Map();
+
   for (const arPath of archivePaths) {
-    if (!fs.existsSync(arPath)) continue;
     const members = parseArMembers(fs.readFileSync(arPath));
     for (const m of members) {
       for (const fn of parseElfObject(m.data)) {
         allVariants.push(fn);
+        variantCounts.set(fn.name, (variantCounts.get(fn.name) || 0) + 1);
+        let cmap = calleeCounts.get(fn.name);
+        if (!cmap) { cmap = new Map(); calleeCounts.set(fn.name, cmap); }
+        for (const c of fn.callees) cmap.set(c, (cmap.get(c) || 0) + 1);
+
         if (!byName.has(fn.name)) {
-          byName.set(fn.name, { ...fn, aliases: [...fn.aliases], callees: [...fn.callees] });
+          byName.set(fn.name, {
+            ...fn,
+            nMin: fn.effectiveInsns,
+            nMax: fn.effectiveInsns,
+            aliases: [...fn.aliases],
+            callees: [...fn.callees],
+            consts: [...fn.consts],
+            syscalls: [...fn.syscalls],
+          });
         } else {
           const prev = byName.get(fn.name);
           const mergedAliases = [...new Set([...prev.aliases, ...fn.aliases])];
           const mergedCallees = [...new Set([...prev.callees, ...fn.callees])];
+          const mergedConsts = [...new Set([...prev.consts, ...fn.consts])].slice(0, 16);
+          const mergedSyscalls = [...new Set([...prev.syscalls, ...fn.syscalls])].slice(0, 8);
+          const nMin = Math.min(prev.nMin, fn.effectiveInsns);
+          const nMax = Math.max(prev.nMax, fn.effectiveInsns);
           if (fn.effectiveInsns > prev.effectiveInsns) {
-            byName.set(fn.name, { ...fn, aliases: mergedAliases, callees: mergedCallees });
+            byName.set(fn.name, {
+              ...fn,
+              nMin,
+              nMax,
+              aliases: mergedAliases,
+              callees: mergedCallees,
+              consts: mergedConsts,
+              syscalls: mergedSyscalls,
+            });
           } else {
+            prev.nMin = nMin;
+            prev.nMax = nMax;
             prev.aliases = mergedAliases;
             prev.callees = mergedCallees;
+            prev.consts = mergedConsts;
+            prev.syscalls = mergedSyscalls;
           }
         }
       }
@@ -330,6 +390,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   }
   for (const fn of byName.values()) {
     fn.callees = [...new Set(fn.callees.map((c) => aliasToPrimary.get(c) || c))].filter((c) => c !== fn.name);
+    const totalV = variantCounts.get(fn.name) || 1;
+    const cmap = calleeCounts.get(fn.name) || new Map();
+    const coreSet = new Set();
+    for (const [rawC, cnt] of cmap) {
+      const nc = aliasToPrimary.get(rawC) || rawC;
+      if (nc !== fn.name && cnt * 2 >= totalV) coreSet.add(nc);
+    }
+    fn.coreCallees = [...coreSet];
   }
 
   // 1. Unique .rodata string -> function name (across all glibc versions)
@@ -367,13 +435,19 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const funcs = {};
   for (const fn of byName.values()) {
     if (fn.effectiveInsns < 4) continue;
-    funcs[fn.name] = {
+    const rec = {
       n: fn.effectiveInsns,
       h: fn.hist,
       c: fn.callees,
       k: fn.consts,
       s: fn.syscalls,
     };
+    if (fn.nMin !== fn.effectiveInsns) rec.nMin = fn.nMin;
+    if (fn.nMax !== fn.effectiveInsns) rec.nMax = fn.nMax;
+    if (fn.coreCallees && fn.coreCallees.length > 0 && fn.coreCallees.length < fn.callees.length) {
+      rec.cc = fn.coreCallees;
+    }
+    funcs[fn.name] = rec;
   }
 
   // 2b. Unique 20-insn opcode-class sequence anchors (across all glibc versions)
@@ -404,8 +478,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   }
 
   const db = {
-    version: 2,
-    source: extraArchives.length ? 'debian-12-glibc-2.36+ubuntu-24.04-glibc-2.39-arm64' : 'debian-12-glibc-2.36-arm64',
+    version: 3,
+    source: sourceLabels.length > 0 ? sourceLabels.join(',') : 'debian-12-glibc-2.36-arm64',
     uniqueStrings,
     uniqueSyscalls,
     uniqueSeq20,
@@ -416,5 +490,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const gz = gzipSync(Buffer.from(json, 'utf8'), { level: 9 });
   fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });
   fs.writeFileSync(OUT_FILE, gz);
-  console.log(`Built ${OUT_FILE}: ${Object.keys(funcs).length} funcs, ${Object.keys(uniqueStrings).length} unique strings, ${Object.keys(uniqueSyscalls).length} unique syscalls (${gz.length} B gz)`);
+  console.log(`Built ${OUT_FILE} (v3): ${Object.keys(funcs).length} funcs, ${Object.keys(uniqueStrings).length} unique strings, ${Object.keys(uniqueSyscalls).length} unique syscalls, ${Object.keys(uniqueSeq20).length} seq20 (raw=${json.length} B, gz=${gz.length} B)`);
 }

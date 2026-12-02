@@ -14,13 +14,13 @@
       ],
       "vendor": "GNU",
       "libKind": "libc",
-      "libName": "glibc-arm64 (Debian 12 2.36 + Ubuntu 24.04 2.39 libc/libm)",
+      "libName": "glibc-arm64 (debian-11 2.31, ubuntu-20.04 2.31, ubuntu-22.04 2.35, debian-12 2.36, ubuntu-24.04 2.39, debian-13 2.41, ubuntu-25.10 2.42, ubuntu-26.04 2.43)",
       "libId": 0,
-      "entryCount": 2242,
-      "rawBytes": 229030,
-      "gzipBytes": 62911,
-      "rawSha256": "a83795be71f3b69fab736afc187840bba4a3f6c89f47d3e9dde610a5352f6d0b",
-      "gzipSha256": "be23f9bc9f82e0146acf654ef746f2e9ee448280d33ea40466cc8357baca04f9"
+      "entryCount": 2299,
+      "rawBytes": 229092,
+      "gzipBytes": 60244,
+      "rawSha256": "0d10877fe4dbf89bf1c22729aee076653e04684086ede9381f76485029a9d969",
+      "gzipSha256": "da9822d08daa4f3782f028c501f70ca4ee7e642bf2b6f8cc143ebacbd604b07d"
     },
     {
       "packId": "glibc-arm64-part2",
@@ -35,11 +35,94 @@
       "libKind": "libc",
       "libName": "glibc-arm64 part 2",
       "libId": 1,
-      "entryCount": 1996,
-      "rawBytes": 216475,
-      "gzipBytes": 62185,
-      "rawSha256": "4a3ad406a0bf105077193e46ca131d54861ef3cf2903737dca27c43ced9bd5c2",
-      "gzipSha256": "2dfddc315bc9ea7d80d33819aeb37f5b9c41a2d3ba16a50b559f6dc025026649"
+      "entryCount": 2306,
+      "rawBytes": 229078,
+      "gzipBytes": 58801,
+      "rawSha256": "ceaadbfec7547b9fb04e58653231190aa0358363c4714cc9f9401489d84fbe21",
+      "gzipSha256": "ff3e1093507d51ebefa4ef58980f2a26a26d0f60dae88c044afc4f92aaf592a8"
+    },
+    {
+      "packId": "glibc-arm64-part3",
+      "file": "glibc-arm64-part3.hsig1.gz",
+      "arch": "arm64",
+      "archMask": 1,
+      "format": "elf",
+      "platforms": [
+        "linux"
+      ],
+      "vendor": "GNU",
+      "libKind": "libc",
+      "libName": "glibc-arm64 part 3",
+      "libId": 2,
+      "entryCount": 2248,
+      "rawBytes": 229046,
+      "gzipBytes": 62477,
+      "rawSha256": "980588a3f470a9efdb9aa2bbad5ddc06fa5c59413f28fbc04733253accc96ca8",
+      "gzipSha256": "3b4c0ad2154c7b9ea421250455fc320faba1ca81a32efd7b92bcb6a2ccb54713"
+    },
+    {
+      "packId": "glibc-arm64-part4",
+      "file": "glibc-arm64-part4.hsig1.gz",
+      "arch": "arm64",
+      "archMask": 1,
+      "format": "elf",
+      "platforms": [
+        "linux"
+      ],
+      "vendor": "GNU",
+      "libKind": "libc",
+      "libName": "glibc-arm64 part 4",
+      "libId": 3,
+      "entryCount": 2264,
+      "rawBytes": 229088,
+      "gzipBytes": 61486,
+      "rawSha256": "f89602f945444a7bcff961a9179d053f4481bbcd90925350ca52109c7a309be8",
+      "gzipSha256": "52cd4f638b0ca3d9ad88abecda521c25f79226b670e7bc0853fbb0ccba7ccc91"
+    },
+    {
+      "packId": "glibc-arm64-part5",
+      "file": "glibc-arm64-part5.hsig1.gz",
+      "arch": "arm64",
+      "archMask": 1,
+      "format": "elf",
+      "platforms": [
+        "linux"
+      ],
+      "vendor": "GNU",
+      "libKind": "libc",
+      "libName": "glibc-arm64 part 5",
+      "libId": 4,
+      "entryCount": 2252,
+      "rawBytes": 229077,
+      "gzipBytes": 62840,
+      "rawSha256": "193e04103bdd36a7789ca20d191502e4bcb12a3b3dfe22c6fe546fbf8927c3d0",
+      "gzipSha256": "3767eac00c4d5e8b2f59e0224b8c7ba56fb0ae1e10efc2b7cfd6792b913f5bac"
+    },
+    {
+      "packId": "glibc-arm64-part6",
+      "file": "glibc-arm64-part6.hsig1.gz",
+      "arch": "arm64",
+      "archMask": 1,
+      "format": "elf",
+      "platforms": [
+        "linux"
+      ],
+      "vendor": "GNU",
+      "libKind": "libc",
+      "libName": "glibc-arm64 part 6",
+      "libId": 5,
+      "entryCount": 822,
+      "rawBytes": 84133,
+      "gzipBytes": 24381,
+      "rawSha256": "174c386a563c0150fd09ce60b35559bc4f7622566233d50489749163f29da2e3",
+      "gzipSha256": "92c89b9df42e19967ab4082560f21ef087bb6b05fd7df45f3754067da42a72af"
     }
-  ]
+  ],
+  "structDb": {
+    "file": "glibc-arm64-struct.json.gz",
+    "rawBytes": 1163401,
+    "gzipBytes": 288856,
+    "rawSha256": "2ef041b2a0d151b38b6a0a1e5b6e72e4954b0f792227b2c8071d85d0d7f129d4",
+    "gzipSha256": "6ccaba2423dd6d9a7af858d750c9dab769b771f4b3453f7e20f6d0e757b9f6e5"
+  }
 }

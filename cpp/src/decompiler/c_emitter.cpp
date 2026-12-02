@@ -454,6 +454,7 @@ struct EmitterCtx {
   TextBuf out;
   uint32_t emit_flags;
   bool js_parity;
+  bool has_call;
 
   // Value metadata indexed by SSA value ID [0..max_val_id).
   uint32_t max_val_id;
@@ -753,7 +754,7 @@ struct EmitterCtx {
       if (is_dead_inst(inst) || is_terminator(inst.op)) continue;
       if (inst.op == CEMIT_IR_PARAM || inst.op == CEMIT_IR_PHI) continue;
       if (inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val_id && inlined[inst.dst] != 0u) continue;
-      if (inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
+      if (!has_call && inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
           inst.dst < max_val_id && use_count[inst.dst] == 0u) {
         continue;
       }
@@ -833,7 +834,7 @@ struct EmitterCtx {
       if (is_dead_inst(inst) || is_terminator(inst.op)) continue;
       if (inst.op == CEMIT_IR_PARAM || inst.op == CEMIT_IR_PHI) continue;
       if (inst.dst != CEMIT_IR_NO_VAL && inst.dst < max_val_id && inlined[inst.dst] != 0u) continue;
-      if (inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
+      if (!has_call && inst.op == CEMIT_IR_CONST && inst.dst != CEMIT_IR_NO_VAL &&
           inst.dst < max_val_id && use_count[inst.dst] == 0u) {
         continue;
       }
@@ -1601,8 +1602,17 @@ static int32_t emit_c_impl(const CEmitFunctionView* view,
     }
   }
 
+  bool func_has_call = false;
+  for (uint32_t i = 0u; i < view->num_insts; ++i) {
+    if (!is_dead_inst(view->insts[i]) && view->insts[i].op == CEMIT_IR_CALL) {
+      func_has_call = true;
+      break;
+    }
+  }
+
   // Emit function body first into body buffer so we know exact `used_types` for JS-parity prelude.
   EmitterCtx ctx{*view, arena, TextBuf(), emit_flags, (emit_flags & HEX_EMIT_FLAG_JS_PARITY) != 0u,
+                 func_has_call,
                  max_val, def_inst, def_block, use_count, inlined, declared,
                  block_emitted, block_needs_label, 0u, 1u, inferred_params, hex::Vec<ExprTok>(arena)};
   ctx.out.init(arena, max_bytes);

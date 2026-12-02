@@ -241,3 +241,113 @@ export async function swiftResolveVtableLabelsBatch(methods) {
 
   return allOut;
 }
+
+const SIZEOF_ACCESSOR_REQ = 24;
+const SIZEOF_ACCESSOR_RES = 24;
+
+export async function swiftInspectMetadataAccessorBatch(codeBuf, reqs) {
+  if (!(codeBuf instanceof Uint8Array) || !Array.isArray(reqs) || reqs.length === 0) {
+    return [];
+  }
+  await ensureSwiftWasmReady();
+  const ex = getExportsSafe();
+  if (!ex || typeof ex.hex_swift_inspect_metadata_accessor_batch !== 'function') {
+    return noteFallback('wasm_unavailable');
+  }
+
+  const allOut = [];
+  let cursor = 0;
+
+  while (cursor < reqs.length) {
+    const batch = [];
+    let batchCodeBytes = 0;
+
+    while (cursor < reqs.length && batch.length < MAX_THUNK_BATCH) {
+      const r = reqs[cursor];
+      const len = Math.min(64, Math.max(0, Number(r.codeLen) | 0));
+      const projected =
+        batchCodeBytes + len +
+        (batch.length + 1) * (SIZEOF_ACCESSOR_REQ + SIZEOF_ACCESSOR_RES) +
+        64;
+      if (batch.length > 0 && projected > MAX_SCRATCH_BATCH_BYTES) break;
+      batch.push({
+        accessorVa: BigInt(r.accessorVa),
+        codeOff: r.codeOff | 0,
+        codeLen: len,
+        descriptorVa: r.descriptorVa != null ? BigInt(r.descriptorVa) : 0n,
+      });
+      batchCodeBytes += len;
+      cursor += 1;
+    }
+
+    const n = batch.length;
+    const allocCode = Math.max(4, batchCodeBytes);
+
+    ex.hex_engine_scratch_reset();
+    try {
+      const codePtr = ex.hex_engine_scratch_alloc(allocCode) >>> 0;
+      const reqsPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_ACCESSOR_REQ) >>> 0;
+      const outPtr = ex.hex_engine_scratch_alloc(n * SIZEOF_ACCESSOR_RES) >>> 0;
+      if (!codePtr || !reqsPtr || !outPtr) {
+        return noteFallback('scratch_oom');
+      }
+
+      const buf = ex.memory.buffer;
+      const memU8 = new Uint8Array(buf);
+      const reqDv = new DataView(buf, reqsPtr, n * SIZEOF_ACCESSOR_REQ);
+      let writeOff = 0;
+      for (let i = 0; i < n; i++) {
+        const r = batch[i];
+        const srcStart = Math.max(0, Math.min(codeBuf.length, r.codeOff));
+        const srcEnd = Math.max(srcStart, Math.min(codeBuf.length, srcStart + r.codeLen));
+        const actualLen = srcEnd - srcStart;
+        if (actualLen > 0) {
+          memU8.set(codeBuf.subarray(srcStart, srcEnd), codePtr + writeOff);
+        }
+        const roff = i * SIZEOF_ACCESSOR_REQ;
+        reqDv.setBigUint64(roff + 0, r.accessorVa, true);
+        reqDv.setUint32(roff + 8, writeOff, true);
+        reqDv.setUint32(roff + 12, actualLen, true);
+        reqDv.setBigUint64(roff + 16, r.descriptorVa, true);
+        writeOff += actualLen;
+      }
+
+      const done = ex.hex_swift_inspect_metadata_accessor_batch(
+        codePtr,
+        writeOff,
+        reqsPtr,
+        n,
+        outPtr,
+        n,
+      ) >>> 0;
+      if (done === 0xffffffff) {
+        return noteFallback('wasm_invalid_result');
+      }
+
+      const outDv = new DataView(ex.memory.buffer, outPtr, n * SIZEOF_ACCESSOR_RES);
+      for (let i = 0; i < done; i++) {
+        const o = i * SIZEOF_ACCESSOR_RES;
+        const staticMetadataVa = outDv.getBigUint64(o + 0, true);
+        const genericInstantiatorVa = outDv.getBigUint64(o + 8, true);
+        const kindFlags = outDv.getUint32(o + 16, true);
+        const staticMetadataFound = (kindFlags & 1) !== 0 && staticMetadataVa !== 0n;
+        const genericInstantiatorFound = (kindFlags & 2) !== 0 && genericInstantiatorVa !== 0n;
+        allOut.push({
+          staticMetadataFound,
+          staticMetadataVa: staticMetadataFound ? staticMetadataVa : null,
+          genericInstantiatorFound,
+          genericInstantiatorVa: genericInstantiatorFound ? genericInstantiatorVa : null,
+          hasObjcOptSelf: (kindFlags & 4) !== 0,
+          kindFlags,
+        });
+      }
+      recordWasmCall(DOMAIN);
+    } catch {
+      return noteFallback('wasm_exception');
+    } finally {
+      ex.hex_engine_scratch_reset();
+    }
+  }
+
+  return allOut;
+}

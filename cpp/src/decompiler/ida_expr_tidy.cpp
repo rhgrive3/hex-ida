@@ -34,6 +34,37 @@ static bool fits_signed32_now(TidyCtx& c, uint32_t nid) {
   return c.fits_signed32(nid, nullptr);
 }
 
+static bool has_atomic_call_node(const AstPool& pool, uint32_t nid, uint32_t depth = 0u) {
+  if (nid == kNoNode || nid >= pool.nodes.len || depth > kMaxDepth) return false;
+  const ExprNode& n = pool.nodes[nid];
+  switch (n.kind) {
+    case NK_CALL:
+      if (n.a != kNoNode && pool.nodes[n.a].kind == NK_ID && is_atomic_builtin(pool.nodes[n.a].text)) {
+        return true;
+      }
+      if (has_atomic_call_node(pool, n.a, depth + 1u)) return true;
+      for (uint32_t k = 0u; k < n.c; ++k) {
+        if (has_atomic_call_node(pool, pool.call_args[n.b + k], depth + 1u)) return true;
+      }
+      return false;
+    case NK_CAST:
+    case NK_UN:
+    case NK_POST:
+    case NK_MEM:
+      return has_atomic_call_node(pool, n.a, depth + 1u);
+    case NK_BIN:
+    case NK_ASG:
+    case NK_IDX:
+      return has_atomic_call_node(pool, n.a, depth + 1u) || has_atomic_call_node(pool, n.b, depth + 1u);
+    case NK_TERN:
+      return has_atomic_call_node(pool, n.a, depth + 1u) ||
+             has_atomic_call_node(pool, n.b, depth + 1u) ||
+             has_atomic_call_node(pool, n.c, depth + 1u);
+    default:
+      return false;
+  }
+}
+
 static bool is_sub_call(const TidyCtx& c, uint32_t nid) {
   if (nid == kNoNode) return false;
   const ExprNode& n = c.pool.nodes[nid];
@@ -1901,7 +1932,7 @@ void TidyCtx::run_pass2_and_emit() {
       bool noop_self = (en.kind == NK_ASG && en.text.eq_c("=") &&
                         pool.nodes[en.a].kind == NK_ID && pool.nodes[en.b].kind == NK_ID &&
                         pool.nodes[en.a].text.eq(pool.nodes[en.b].text) && find_var(pool.nodes[en.a].text) >= 0);
-      bool noop_void = (en.kind == NK_CAST && en.text.eq_c("void") && is_pure_node(pool, en.a));
+      bool noop_void = (en.kind == NK_CAST && en.text.eq_c("void") && is_pure_node(pool, en.a) && !has_atomic_call_node(pool, en.a));
       if (noop_self || noop_void) {
         rec_flags[ri] |= HEX_EXPR_REC_REMOVED;
         rec_dirty[ri] |= HEX_EXPR_EF_REMOVED;

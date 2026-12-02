@@ -417,6 +417,13 @@ const STRINGS = {
     'slice.deobfOverlays': '難読化解除: {n} 件',
     'slice.noDeobfOverlays': '難読化解除なし',
     'slice.budgetCap': '探索上限に到達 ({visited}/{max} ノード・深さ {depth}/{maxDepth})',
+
+    /* ── 疑似C 関数前定義折りたたみ ── */
+    'pseudo.preludeShow': '▸ 関数前の定義（{n} 行）を表示',
+    'pseudo.preludeHide': '▾ 関数前の定義（{n} 行）をたたむ',
+    'pseudo.preludeHint': 'typedef・#pragma・#define・extern などの定義です。コピーやエクスポートには常に含まれます。',
+    'pseudo.preludeFoldClassic': '// 型の定義など {n} 行をたたんでいます（押すと表示。コピーには含まれます）',
+    'pseudo.preludeExpandedClassic': '// 型の定義など {n} 行を表示中（押すとたたみます）',
   },
 
   en: {
@@ -798,6 +805,12 @@ const STRINGS = {
     'slice.deobfOverlays': 'Deobf overlays: {n}',
     'slice.noDeobfOverlays': 'No deobf overlays',
     'slice.budgetCap': 'Budget cap reached ({visited}/{max} nodes, depth {depth}/{maxDepth})',
+
+    'pseudo.preludeShow': '▸ Show preamble definitions ({n} lines)',
+    'pseudo.preludeHide': '▾ Hide preamble definitions ({n} lines)',
+    'pseudo.preludeHint': 'Includes typedef, #pragma, #define, and extern definitions. Always included in Copy and Export.',
+    'pseudo.preludeFoldClassic': '// {n} preamble definition lines folded (tap to show; always included in Copy)',
+    'pseudo.preludeExpandedClassic': '// Showing {n} preamble definition lines (tap to fold)',
   },
 };
 

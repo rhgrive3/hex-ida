@@ -43,6 +43,18 @@ const PROTO_REQ_KIND_LABELS = {
   5: 'read',
   6: 'modify',
 };
+
+const KNOWN_STDLIB_PROTO_REQS = new Map([
+  ['Swift.Equatable:1', ['==']],
+  ['Swift.CustomStringConvertible:1', ['description.getter']],
+  ['Swift.CustomDebugStringConvertible:1', ['debugDescription.getter']],
+  ['Swift.Identifiable:1', ['id.getter']],
+]);
+
+function isRetInstructionWord(w) {
+  return w === 0xd65f03c0 || w === 0xd65f0bff || w === 0xd65f0fff || ((w & 0xfffffc1f) >>> 0) === 0xd65f0000;
+}
+
 function protoReqKindLabel(kind) {
   if (typeof kind === 'string' && kind) return kind;
   return PROTO_REQ_KIND_LABELS[kind] || 'method';
@@ -194,13 +206,35 @@ export async function extractSwiftSymbolNames(model, opts = {}) {
   // Collect wrapper/thunk unwrap jobs for a single batched WASM call
   const unwrapJobs = []; // { va, mode, onResolved(targetVa) }
 
-  // Step 1: Type metadata accessors, completion functions, deallocating_deinit, ivar_destroyer
+  // Step 0: Swift entry point & async compatibility hooks
+  if (model.entryPoint != null) {
+    emit(model.entryPoint, 'main');
+  }
+  if (model.asyncHooks) {
+    if (model.asyncHooks.taskCreateCommon != null) {
+      emit(model.asyncHooks.taskCreateCommon, 'swift56override_swift_task_create_common');
+    }
+    if (model.asyncHooks.taskFutureWait != null) {
+      emit(model.asyncHooks.taskFutureWait, 'swift56override_swift_task_future_wait');
+    }
+    if (model.asyncHooks.taskFutureWaitThrowing != null) {
+      emit(model.asyncHooks.taskFutureWaitThrowing, 'swift56override_swift_task_future_wait_throwing');
+    }
+  }
+
+  // Step 1: Type metadata accessors, instantiation/completion functions, deallocating_deinit, ivar_destroyer
   for (const t of types) {
     const q = qualName(t);
     if (!q) continue;
     const acc = t.metadataAccessor ?? t.accessFunction ?? null;
     if (acc != null) {
       emit(acc, `type metadata accessor for ${q}`);
+    }
+    if (t.instantiationFunction != null) {
+      emit(t.instantiationFunction, `type metadata instantiation function for ${q}`);
+    }
+    if (t.genericInstantiator != null) {
+      emit(t.genericInstantiator, '___swift_instantiateGenericMetadata');
     }
     const comp = t.completionFunction ?? t.metadataInitialization?.completionFunction ?? null;
     if (comp != null) {
@@ -219,6 +253,77 @@ export async function extractSwiftSymbolNames(model, opts = {}) {
     }
     if (t.ivarDestroyer != null) {
       emit(t.ivarDestroyer, `${q}.__ivar_destroyer`);
+    }
+  }
+
+
+  // Step 1b: Value Witness Table (VWT) witnesses & POD shared runtime helpers
+  const vwtSlotRefCount = new Map();
+  for (const t of types) {
+    const slots = t?.valueWitnessTable?.slots;
+    if (!slots) continue;
+    const perTypeSeen = new Set();
+    for (const va of Object.values(slots)) {
+      if (va == null) continue;
+      const k = BigInt(va).toString();
+      if (perTypeSeen.has(k)) continue;
+      perTypeSeen.add(k);
+      vwtSlotRefCount.set(k, (vwtSlotRefCount.get(k) || 0) + 1);
+    }
+  }
+  const VWT_ENUM_SLOTS = [
+    'getEnumTagSinglePayload',
+    'storeEnumTagSinglePayload',
+    'getEnumTag',
+    'destructiveProjectEnumData',
+    'destructiveInjectEnumTag',
+  ];
+  const VWT_VALUE_SLOTS = [
+    'initializeBufferWithCopyOfBuffer',
+    'destroy',
+    'initializeWithCopy',
+    'assignWithCopy',
+    'initializeWithTake',
+    'assignWithTake',
+  ];
+  for (const t of types) {
+    const q = qualName(t);
+    const vwt = t?.valueWitnessTable;
+    if (!q || !vwt?.slots) continue;
+    const slots = vwt.slots;
+    for (const slotName of VWT_ENUM_SLOTS) {
+      const va = slots[slotName];
+      if (va != null && vwtSlotRefCount.get(BigInt(va).toString()) === 1) {
+        emit(va, `${slotName} value witness for ${q}`);
+      }
+    }
+    if (!vwt.isNonPOD) {
+      if (slots.destroy != null && arm64 && read) {
+        let dBytes = null;
+        try { dBytes = await read(BigInt(slots.destroy), 4, true); } catch { dBytes = null; }
+        if (dBytes instanceof Uint8Array && dBytes.length >= 4) {
+          const w = (dBytes[0] | (dBytes[1] << 8) | (dBytes[2] << 16) | (dBytes[3] << 24)) >>> 0;
+          if (isRetInstructionWord(w)) {
+            emit(slots.destroy, '__swift_noop_void_return');
+          }
+        }
+      }
+      const copyKeys = ['initializeBufferWithCopyOfBuffer', 'initializeWithCopy', 'assignWithCopy', 'initializeWithTake', 'assignWithTake'];
+      const copyVas = copyKeys.map((k) => slots[k]).filter((v) => v != null).map((v) => BigInt(v));
+      if (copyVas.length === copyKeys.length && copyVas.every((v) => v === copyVas[0])) {
+        const sz = vwt.size;
+        const al = vwt.align;
+        if (Number.isInteger(sz) && sz > 0 && Number.isInteger(al) && al > 0 && (al & (al - 1)) === 0) {
+          emit(copyVas[0], `__swift_memcpy${sz}_${al}`);
+        }
+      }
+    } else {
+      for (const slotName of VWT_VALUE_SLOTS) {
+        const va = slots[slotName];
+        if (va != null && vwtSlotRefCount.get(BigInt(va).toString()) === 1) {
+          emit(va, `${slotName} value witness for ${q}`);
+        }
+      }
     }
   }
 
@@ -324,32 +429,45 @@ export async function extractSwiftSymbolNames(model, opts = {}) {
     }
   }
 
-  // Step 5: Protocol witness entries & resilient witness entries (synthetic slot names gated)
+  // Step 5: Protocol witness entries & resilient witness entries (synthetic slot names gated; exact stdlib protocols allowed)
   const witnessUnwrapCandidates = []; // { thunkVa, targetName, thunkName }
-  if (includeSyntheticSlotNames) {
-    for (const wt of witnessTables) {
-      const type = wt.typeAddress != null ? typesByAddr.get(BigInt(wt.typeAddress).toString()) : null;
-      const proto = wt.protocolAddress != null ? protosByAddr.get(BigInt(wt.protocolAddress).toString()) : null;
-      const tq = qualName(type) || wt.typeName;
-      const pShort = proto?.name || (wt.protocolName ? String(wt.protocolName).split('.').pop() : null);
-      if (!tq || !pShort || !Array.isArray(wt.entries)) continue;
-      const reqs = Array.isArray(proto?.requirements) ? proto.requirements : [];
+  for (const wt of witnessTables) {
+    const type = wt.typeAddress != null ? typesByAddr.get(BigInt(wt.typeAddress).toString()) : null;
+    const proto = wt.protocolAddress != null ? protosByAddr.get(BigInt(wt.protocolAddress).toString()) : null;
+    const tq = qualName(type) || wt.typeName;
+    const pq = qualName(proto) || wt.protocolName;
+    const pShort = proto?.name || (wt.protocolName ? String(wt.protocolName).split('.').pop() : null);
+    if (!tq || !pShort || !Array.isArray(wt.entries)) continue;
+    const reqs = Array.isArray(proto?.requirements) ? proto.requirements : [];
+    const stdlibNames = pq ? KNOWN_STDLIB_PROTO_REQS.get(`${pq}:${wt.entries.length}`) : null;
+    if (!includeSyntheticSlotNames && !stdlibNames) continue;
 
-      for (let i = 0; i < wt.entries.length; i++) {
-        const e = wt.entries[i];
-        const impl = e?.impl ?? e?.target ?? null;
-        if (impl == null) continue;
-        const req = reqs[i];
-        const kindLabel = protoReqKindLabel(req?.kind);
-        const baseName = `${tq}.${pShort}_${kindLabel}_${i}`;
-        const thunkVa = BigInt(impl);
+    for (let i = 0; i < wt.entries.length; i++) {
+      const e = wt.entries[i];
+      const impl = e?.impl ?? e?.target ?? null;
+      if (impl == null) continue;
+      const thunkVa = BigInt(impl);
+      if (stdlibNames && stdlibNames[i]) {
+        const exactName = `protocol witness for ${pq}.${stdlibNames[i]} in conformance ${tq} : ${pq}`;
         if (arm64 && read) {
-          witnessUnwrapCandidates.push({ thunkVa, targetName: baseName, thunkName: `${baseName}_thunk` });
+          witnessUnwrapCandidates.push({ thunkVa, targetName: `${tq}.${stdlibNames[i]}`, thunkName: exactName });
         } else {
-          emit(thunkVa, baseName);
+          emit(thunkVa, exactName);
         }
+        continue;
+      }
+      if (!includeSyntheticSlotNames) continue;
+      const req = reqs[i];
+      const kindLabel = protoReqKindLabel(req?.kind);
+      const baseName = `${tq}.${pShort}_${kindLabel}_${i}`;
+      if (arm64 && read) {
+        witnessUnwrapCandidates.push({ thunkVa, targetName: baseName, thunkName: `${baseName}_thunk` });
+      } else {
+        emit(thunkVa, baseName);
       }
     }
+  }
+  if (includeSyntheticSlotNames) {
 
     for (const c of conformances) {
       if (!Array.isArray(c.resilientWitnessEntries) || c.resilientWitnessEntries.length === 0) continue;

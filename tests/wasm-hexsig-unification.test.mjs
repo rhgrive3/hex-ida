@@ -34,12 +34,13 @@ import { HEXSIG_ARCH_ARM64, HEXSIG_ENTRY_FLAGS } from '../js/analysis/signature/
 import { gunzipWithLimit, gunzipBounded } from '../js/analysis/signature/hexsig-hub-loader.js';
 import {
   mergeMultiPackMatchResults,
+  mergeMultiPackCandidates,
   loadLocalArm64Packs,
   loadGlibcStructDb,
   clearHexSigRunnerCache,
   runLocalHexSigScan,
 } from '../js/analysis/signature/hexsig-wasm-runner.js';
-import { extractArm64CodeFeatures } from '../tools/hexsig/build-glibc-arm64-struct.mjs';
+import { extractArm64CodeFeatures, classifyArm64Insn } from '../tools/hexsig/build-glibc-arm64-struct.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -184,10 +185,11 @@ test('Browser path (Buffer undefined + mock fetch) loads glibc-manifest.json, HS
   const manifest = JSON.parse(fs.readFileSync(path.join(packsDir, 'manifest.json'), 'utf8'));
   const files = new Map([
     ['https://example.invalid/hexsig-hub/glibc-manifest.json', new TextEncoder().encode(JSON.stringify(manifest))],
-    ['https://example.invalid/hexsig-hub/glibc-arm64.hsig1.gz', new Uint8Array(fs.readFileSync(path.join(packsDir, 'glibc-arm64.hsig1.gz')))],
-    ['https://example.invalid/hexsig-hub/glibc-arm64-part2.hsig1.gz', new Uint8Array(fs.readFileSync(path.join(packsDir, 'glibc-arm64-part2.hsig1.gz')))],
     ['https://example.invalid/hexsig-hub/glibc-arm64-struct.json.gz', new Uint8Array(fs.readFileSync(path.join(packsDir, 'glibc-arm64-struct.json.gz')))],
   ]);
+  for (const pm of manifest.packs) {
+    files.set(`https://example.invalid/hexsig-hub/${pm.file}`, new Uint8Array(fs.readFileSync(path.join(packsDir, pm.file))));
+  }
 
   const mockFetch = async (url) => {
     const data = files.get(String(url));
@@ -200,7 +202,7 @@ test('Browser path (Buffer undefined + mock fetch) loads glibc-manifest.json, HS
     globalThis.Buffer = undefined;
     clearHexSigRunnerCache();
     const { packs, entries } = await loadLocalArm64Packs({ fetchImpl: mockFetch, baseUrl: 'https://example.invalid/hexsig-hub' });
-    assert.equal(packs.length, 2);
+    assert.equal(packs.length, manifest.packs.length);
     assert.ok(entries.length >= 2300);
     const db = await loadGlibcStructDb({ fetchImpl: mockFetch, baseUrl: 'https://example.invalid/hexsig-hub' });
     assert.ok(db && Object.keys(db.funcs).length > 2000);
@@ -279,7 +281,7 @@ test('runLocalHexSigScan respects backend.gen epoch and re-runs cleanly when swi
   };
   const app = makeApp(1);
   const r1 = await runLocalHexSigScan(app, { enableStruct: false });
-  assert.equal(r1.packs, 2);
+  assert.ok(r1.packs >= 2);
   assert.equal(app._hexsigPacksAppliedEpoch, 1);
 
   const r2 = await runLocalHexSigScan(app, { enableStruct: false });
@@ -287,7 +289,7 @@ test('runLocalHexSigScan respects backend.gen epoch and re-runs cleanly when swi
 
   app.backend.gen = 2;
   const r3 = await runLocalHexSigScan(app, { enableStruct: false });
-  assert.equal(r3.packs, 2, 'new backend.gen epoch must trigger fresh scan');
+  assert.equal(r3.packs, r1.packs, 'new backend.gen epoch must trigger fresh scan');
   assert.equal(app._hexsigPacksAppliedEpoch, 2);
 });
 
@@ -348,4 +350,79 @@ test('prologue-only HSIG1 matches are preserved when app.program is null or text
   const r2 = await runLocalHexSigScan(appNoRegions, { enableStruct: true });
   assert.equal(names2.get(0x400000n), sampleEntry.symbolName, 'prologue-only HSIG1 match must not be dropped when textRegions is empty');
   assert.equal(r2.matched, 1);
+});
+
+test('mergeMultiPackCandidates deduplicates same symbol and ranks across shards', () => {
+  const mkPack = (syms) => ({
+    decoded: { entries: syms.map((symbolName) => ({ symbolName })) },
+  });
+  const p1 = mkPack(['alpha', 'beta']);
+  const p2 = mkPack(['alpha', 'gamma']);
+  const merged = mergeMultiPackCandidates([
+    { pack: p1, candidates: [[
+      { entryIndex: 0, prologueLen: 32, matchKind: 2, confidence: 880 },
+      { entryIndex: 1, prologueLen: 24, matchKind: 2, confidence: 860 },
+    ]] },
+    { pack: p2, candidates: [[
+      { entryIndex: 0, prologueLen: 32, matchKind: 1, confidence: 980 },
+      { entryIndex: 1, prologueLen: 32, matchKind: 4, confidence: 850 },
+    ]] },
+  ], 8);
+  assert.equal(merged[0].length, 3);
+  assert.equal(merged[0][0].name, 'alpha');
+  assert.equal(merged[0][0].tailMatched, true);
+  assert.equal(merged[0][1].name, 'gamma');
+  assert.equal(merged[0][1].versionMasked, true);
+  assert.equal(merged[0][2].name, 'beta');
+});
+
+test('classifyArm64Insn classifies BL, BLR, BR, RET with unsigned bitmasks', () => {
+  assert.equal(classifyArm64Insn(0x94000010), 2); // BL
+  assert.equal(classifyArm64Insn(0xd63f0020), 5); // BLR
+  assert.equal(classifyArm64Insn(0xd61f0040), 5); // BR
+  assert.equal(classifyArm64Insn(0xd65f03c0), 0); // RET
+  assert.equal(classifyArm64Insn(0xd65f0060), 0); // RET x3
+});
+
+test('CG contradiction gate rejects prologue-only HSIG1 false positive when callees contradict DB', async () => {
+  await ensureHexSigWasmReady();
+  const { packs } = await loadLocalArm64Packs();
+  const db = await loadGlibcStructDb();
+  // Find a prologue-only entry in pack whose DB record has >=1 callee and non-empty hist
+  let targetEntry = null;
+  for (const pack of packs) {
+    for (const e of pack.decoded.entries) {
+      const rec = db?.funcs?.[e.symbolName];
+      if ((e.flags & 2) === 0 && e.tailLen === 0 && e.prologueLen === 32 && rec && Array.isArray(rec.c) && rec.c.length >= 1 && rec.n >= 8 && rec.n <= 24) {
+        targetEntry = e;
+        break;
+      }
+    }
+    if (targetEntry) break;
+  }
+  assert.ok(targetEntry, 'must find suitable HSIG1 entry with DB callees');
+  const rec = db.funcs[targetEntry.symbolName];
+  // Pick a non-hub known name that is NOT in rec.c
+  const wrongCalleeName = Object.keys(db.funcs).find((n) => n !== targetEntry.symbolName && !rec.c.includes(n) && n.length > 6 && !/^(memcpy|memset|strlen|strcmp|malloc|free)$/.test(n));
+  assert.ok(wrongCalleeName);
+
+  const fnBytes = new Uint8Array(Math.max(32, rec.n * 4));
+  fnBytes.set(targetEntry.pattern.subarray(0, 32), 0);
+
+  const names = new Map([[0x500000n, wrongCalleeName]]);
+  const app = {
+    backend: { gen: 777, readAt: async (_va, len) => ({ found: true, bytes: fnBytes.subarray(0, Math.min(len, fnBytes.length)) }) },
+    store: { get: () => [{ vmAddr: 0x400000n, size: 0x200000n, exec: true, section: '.text' }] },
+    symbols: {
+      funcs: [0x400000n, 0x500000n],
+      functionAt: (va) => ({ start: va, end: va + BigInt(fnBytes.length) }),
+      nameAt: (va) => names.get(va) ?? `sub_${va.toString(16)}`,
+      addNames: (list) => { for (const x of list) names.set(x.addr, x.name); },
+    },
+    program: {
+      calleesOf: (va) => (va === 0x400000n ? [0x500000n] : []),
+    },
+  };
+  await runLocalHexSigScan(app, { enableStruct: true });
+  assert.notEqual(names.get(0x400000n), targetEntry.symbolName, 'contradicting callee must block false-positive prologue match');
 });

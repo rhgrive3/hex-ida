@@ -80,7 +80,7 @@ export async function showDecompilerProvenanceSheet(app, address, { SheetClass =
     const toolbar = h('div', 'ui-code-toolbar');
     let wrap = false;
     toolbar.append(
-      uiButton(pick('コピー', 'Copy'), { cls:'ui-secondary-action', onClick:() => copyText(view.code.textContent, pick('疑似C', 'Pseudocode')) }),
+      uiButton(pick('コピー', 'Copy'), { cls:'ui-secondary-action', onClick:() => copyText(typeof view.getCompilableText === 'function' ? view.getCompilableText() : view.code.textContent, pick('疑似C', 'Pseudocode')) }),
       uiButton(pick('折り返し', 'Wrap'), { cls:'ui-secondary-action', pressed:false, onClick:event => {
         wrap = !wrap;
         view.code.classList.toggle('wrap', wrap);
