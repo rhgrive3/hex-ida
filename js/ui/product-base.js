@@ -5,7 +5,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs } from './primitives.js';
+  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
@@ -5925,7 +5925,7 @@ export function installProductUI(app) {
       routeHost.append(view.root);
       updateScreenTitle(view.root);
       syncRouteNavigation(app, router, route, routeContext);
-      requestAnimationFrame(() => routeHost.focus({ preventScroll: true }));
+      focusRouteHostSoon(routeHost);
       const originalGet = view.getState;
       return {
         ...view,

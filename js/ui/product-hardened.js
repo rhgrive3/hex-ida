@@ -1,7 +1,7 @@
 import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product.js';
 import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner } from './registry.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
 import { showRename, showComment, showPatches } from '../tools.js';
@@ -743,7 +743,7 @@ export function installHardenedProductUI(app) {
     routeHost.append(view.root);
     updateScreenTitle(view.root);
     syncRouteNavigation(app, router, route, safeMeta);
-    requestAnimationFrame(() => routeHost.focus({ preventScroll:true }));
+    focusRouteHostSoon(routeHost);
     return wrapRouteView(view, routeHost);
   };
 
