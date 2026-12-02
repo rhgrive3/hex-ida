@@ -1045,10 +1045,6 @@ static void parse_local_decls(
       }
     } else if (is_u64_int_type(src, ty)) {
       entry.is_u64_int = true;
-      if (!readable_mode) {
-        vars[(*var_count)++] = entry;
-        continue;
-      }
       bool init_ok = true;
       if (init.len > 0u) {
         uint64_t lit = 0ULL;
@@ -3020,9 +3016,9 @@ static bool rewrite_ptr_array_pass_a(
   FreeCastRewrite free_rewrites[kMaxFreeRewrites];
   uint32_t free_rewrite_count = 0u;
 
-  // Pass 2b (readable_mode): Verify every occurrence of each `uint64` candidate in the body
+  // Pass 2b: Verify every occurrence of each `uint64` candidate in the body
   // and collect redundant `free((void *)(uintptr_t)v)` simplifications.
-  if (readable_mode) {
+  {
     bool any_candidate = false;
     for (uint32_t i = 0u; i < var_count; ++i) {
       if (vars[i].is_u64_candidate && !vars[i].disqualified && vars[i].deref_count > 0u) {
