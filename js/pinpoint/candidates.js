@@ -978,25 +978,46 @@ export function narrowFieldCandidates(candidates, universe, opts = {}) {
   let asked;
   let lexicalRescueCount = 0;
 
-  const hasNegativeEvidence = (/** @type {any} */ c) => Array.isArray(c.evidence) && c.evidence.some((/** @type {any} */ e) => e && (
-    e.code === 'type-conflict'
-    || e.code === 'third-party-class'
-    || e.code === 'library-prefix-class'
-    || (typeof e.lr === 'number' && Number.isFinite(e.lr) && e.lr < 1)
-  ));
+  /**
+   * 候補が持つ負の証拠（lr < 1）の積（(0, 1]、負の証拠なし = 1）を返す。
+   * 値が小さいほど強い負の証拠（type-conflict / third-party-class / 複数重複）を持つ。
+   * @param {any} c
+   * @returns {number}
+   */
+  const negativeEvidenceProduct = (c) => {
+    if (!Array.isArray(c.evidence)) return 1;
+    let prod = 1;
+    for (const e of c.evidence) {
+      if (!e) continue;
+      if (typeof e.lr === 'number' && Number.isFinite(e.lr) && e.lr > 0 && e.lr < 1) {
+        prod *= e.lr;
+      } else if (e.code === 'third-party-class') {
+        prod *= 0.01;
+      } else if (e.code === 'type-conflict') {
+        prod *= 0.06;
+      } else if (e.code === 'library-prefix-class') {
+        prod *= 0.12;
+      }
+    }
+    return prod;
+  };
   /**
    * 強い一致段（spelling > normalized、sequence > words、pluralSequence > pluralWords）が存在するとき、
-   * 弱い段の候補を recallLane へ移す。ただし強い段が負の証拠（SDK / 型矛盾）しか持たず
-   * 弱い段がクリーン（アプリ本体）である場合は降格しない（cleanliness × matchTier の半順序）。
+   * 弱い段の候補を recallLane へ移す。ただし強い段の最良候補より負の証拠が少ない（negativeEvidenceProduct が大きい）
+   * 弱い段候補は降格せず logOdds の競合に委ねる（negativeEvidenceProduct × matchTier の半順序）。
    * @param {Array<any>} pool
    * @param {(c: any) => boolean} isStronger
    */
   const demoteWeakerTier = (pool, isStronger) => {
     const stronger = pool.filter(isStronger);
     if (!stronger.length || stronger.length === pool.length) return;
-    const hasCleanStronger = stronger.some((c) => !hasNegativeEvidence(c));
+    let bestStrongerNeg = 0;
+    for (const c of stronger) {
+      const p = negativeEvidenceProduct(c);
+      if (p > bestStrongerNeg) bestStrongerNeg = p;
+    }
     for (const c of pool) {
-      if (!isStronger(c) && (hasCleanStronger || hasNegativeEvidence(c))) {
+      if (!isStronger(c) && bestStrongerNeg >= negativeEvidenceProduct(c)) {
         c.recallLane = true;
       }
     }

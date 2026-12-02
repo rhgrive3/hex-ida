@@ -245,7 +245,7 @@ test('narrowFieldCandidates: unverified third-party SDK spelling match must not 
     recallLane: false,
     verified: false,
     evidence: [
-      evidence('field-name-spelling', 1),
+      evidence('field-name-exact-spelling', 1),
       evidence('third-party-class', 1, { vendor: 'Firebase' }),
     ],
   };
@@ -261,7 +261,7 @@ test('narrowFieldCandidates: unverified third-party SDK spelling match must not 
     recallLane: false,
     verified: true,
     evidence: [
-      evidence('field-name-normalized', 1),
+      evidence('field-name-exact-normalized', 1),
       evidence('access-verified', 1),
     ],
   };
@@ -272,5 +272,57 @@ test('narrowFieldCandidates: unverified third-party SDK spelling match must not 
 
   const ranked = rankAndDecideFieldCandidates(narrowed.candidates, 500, {});
   assert.equal(ranked.candidates[0]?.key, 'PlayerWallet.m_coin', 'verified app candidate must win rank 1 over unverified SDK spelling match');
+  assert.ok(ranked.margin > 0, `expected positive margin, got ${ranked.margin}`);
+});
+
+test('narrowFieldCandidates: stronger tier with heavier negative evidence (type-conflict + third-party) must not demote lighter library-prefix weaker tier', async () => {
+  const { narrowFieldCandidates } = await import('../js/pinpoint/candidates.js');
+  const { rankAndDecideFieldCandidates } = await import('../js/pinpoint/rank-core.js');
+  const { evidence } = await import('../js/evidence.js');
+
+  const terrible = {
+    key: 'Terrible#0#_retryCount',
+    cls: 'Terrible',
+    askedByName: true,
+    askedBySpelling: true,
+    askedByIvarSpelling: true,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    askedByPluralSequence: false,
+    recallLane: false,
+    verified: false,
+    evidence: [
+      evidence('field-name-exact-spelling', 1),
+      evidence('type-conflict', 1),
+      evidence('third-party-class', 1),
+    ],
+  };
+  const lib = {
+    key: 'Lib#0#_RetryCount',
+    cls: 'Lib',
+    askedByName: true,
+    askedBySpelling: false,
+    askedByIvarSpelling: false,
+    askedBySequence: false,
+    askedByWords: false,
+    askedByPlural: false,
+    askedByPluralSequence: false,
+    recallLane: false,
+    verified: true,
+    evidence: [
+      evidence('field-name-exact-normalized', 1),
+      evidence('library-prefix-class', 1),
+      evidence('getter-verified', 1),
+      evidence('setter-verified', 1),
+    ],
+  };
+
+  const narrowed = narrowFieldCandidates([terrible, lib], 500);
+  const libAfter = narrowed.candidates.find((c) => c.key === 'Lib#0#_RetryCount');
+  assert.equal(libAfter?.recallLane, false, 'lighter-penalty weaker tier must not be demoted by heavier-penalty stronger tier');
+
+  const ranked = rankAndDecideFieldCandidates(narrowed.candidates, 500, {});
+  assert.equal(ranked.candidates[0]?.key, 'Lib#0#_RetryCount');
   assert.ok(ranked.margin > 0, `expected positive margin, got ${ranked.margin}`);
 });
