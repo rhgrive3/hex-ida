@@ -158,7 +158,12 @@ export function parseELF(input, options = {}) {
     const mappingInconsistent = !fileSpanInvalid && h.type !== ET_REL
       && (s.flags & SHF_ALLOC) !== 0n && s.size > 0n
       && !elfSectionFileSpanConsistentWithLoads(image, s.addr, s.size, s.offset, noBits);
-    if (mappingInconsistent) {
+    // A SHF_TLS NOBITS section (.tbss) is the zero-initialised part of the TLS
+    // template: its sh_addr overlaps the next file-backed sections by design
+    // and it never occupies the PT_LOAD image. It stays unmapped (so it cannot
+    // shadow .init_array/.got) but is ordinary toolchain output, not a warning.
+    const tlsZeroFillTemplate = noBits && (s.flags & 0x400n) !== 0n;
+    if (mappingInconsistent && !tlsZeroFillTemplate) {
       image.warnings.push(`ELF section ${s.index} (${s.name || 'unnamed'}) has a sh_addr/sh_offset relation inconsistent with the runtime PT_LOAD mapping and is excluded from virtual mapping authority`);
     }
     if (fileSpanInvalid) {

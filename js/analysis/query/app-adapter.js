@@ -1707,10 +1707,12 @@ export function createAppAnalysisQueryAdapter(app) {
           entry.__settled=false;
           entry.buildPromise.then(()=>{entry.__settled=true;},()=>{entry.__settled=true;});
         }
-        let addrBigQuick=null; try { addrBigQuick = address != null ? BigInt(address) : null; } catch { addrBigQuick = null; }
-        const fnSymQuick = addrBigQuick == null ? null : app?.symbols?.nameAt?.(addrBigQuick);
         const isLargeBinary = (app?.symbols?.funcs?.length ?? 0) > 4000;
-        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || (!isLargeBinary && isCxxMangledSymbol(fnSymQuick));
+        // Small binaries always wait for the C++ index: it is cheap there, and
+        // skipping it made the same function decompile differently depending
+        // on timing (a non-mangled method lost its vtable-proven receiver type).
+        // Large binaries keep the non-blocking path.
+        const shouldAwaitCxx = options.awaitCxxIndex === true || entry.__settled === true || !isLargeBinary;
         if(!shouldAwaitCxx) return { projectionIr: null, cxxEvidence: null };
         const builtIndex=await entry.buildPromise;
         throwIfAborted(options.signal);

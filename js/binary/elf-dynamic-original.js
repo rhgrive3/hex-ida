@@ -889,6 +889,11 @@ function collectDynamicRelocations(r, tags, image, bits, budget) {
   }
   if (!budget.stopped) addTable(one(DT_RELA), one(DT_RELASZ), one(DT_RELAENT), true, 'PT_DYNAMIC-RELA');
   if (!budget.stopped) addTable(one(DT_REL), one(DT_RELSZ), one(DT_RELENT), false, 'PT_DYNAMIC-REL');
+  // JMPREL is decoded first so a relocation budget keeps import (PLT) records,
+  // but the published order stays the ELF composition order: DT_RELA, DT_REL,
+  // then DT_JMPREL. The sort is stable, so record order inside a table holds.
+  const tableRank = (source) => (source === 'PT_DYNAMIC-RELA' ? 0 : source === 'PT_DYNAMIC-REL' ? 1 : 2);
+  out.sort((left, right) => tableRank(left.source) - tableRank(right.source));
   return { relocs: out, jmprelDecodeComplete };
 }
 

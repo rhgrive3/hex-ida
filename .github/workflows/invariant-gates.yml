@@ -168,6 +168,14 @@ jobs:
         id: install
         run: npm ci --no-audit --no-fund
 
+      # `npm run check` includes real-browser proofs (MachineEffects x86
+      # Chromium/WebKit sessions, Phase 8 UI). Without the pinned Playwright
+      # browsers those files exit 1 before testing anything, which kept every
+      # main push red since 2026-09.
+      - name: Install pinned Playwright browsers
+        id: browsers
+        run: npx --no-install playwright install --with-deps chromium webkit
+
       # Phase 5 and MachineEffects native-oracle proofs are intentionally pinned to
       # LLVM/Clang 18. Any lane that can execute either contract must provision it.
       - name: Install the frozen native proof toolchain

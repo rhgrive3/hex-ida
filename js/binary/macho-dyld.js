@@ -1118,7 +1118,9 @@ function decodeChainedPointerInto(raw, format, width, base, maxValidPointerBig, 
     const bind = ((raw >> 62n) & 1n) !== 0n;
     out.bind = bind;
     out.next = Number((raw >> 51n) & 0x7ffn);
-    out.stride = format === 1 ? 8 : 4;
+    // dyld strideSize(): ARM64E (1), ARM64E_USERLAND (9) and ARM64E_USERLAND24 (12)
+    // chain in 8-byte units; only ARM64E_KERNEL (7) and ARM64E_FIRMWARE (10) use 4.
+    out.stride = (format === 1 || format === 9 || format === 12) ? 8 : 4;
     out.authenticated = auth;
     if (auth) {
       const keyIndex = Number((raw >> 49n) & 0x3n);
@@ -1318,7 +1320,7 @@ export function decodeChainedPointer(raw, format, imageBase = null, options = {}
       if (a & 0x40000) a -= 0x80000;
       addend = BigInt(a);
     }
-    const stride = format === 1 ? 8 : 4;
+    const stride = (format === 1 || format === 9 || format === 12) ? 8 : 4;
     const authCompat = auth ? { authenticationKey: keyIndex, discriminator: diversity, addressDiversity } : {};
     if (bind) return { bind, ordinal, addend, next, stride, storageWidth: width, target: null, authenticated: auth, authentication, ...authCompat };
     if (auth) {
