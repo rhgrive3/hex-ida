@@ -370,6 +370,13 @@ function findRecognitionRecord(app, address) {
   }) || null;
 }
 
+/* The function model publishes its CFG as `basicBlocks`; older producers used
+   `blocks`. Counting only `blocks` left the overview stuck on 「計算中」. */
+function functionBlockCount(model) {
+  const blocks = model?.basicBlocks || model?.blocks;
+  return Array.isArray(blocks) ? blocks.length : 0;
+}
+
 export function buildClassificationInput(app, address, result) {
   const owner = app.ownerOf?.(address);
   const model = result?.model || {};
@@ -523,7 +530,7 @@ export function createProductSurfaceQueries(app) {
         refinement:{ classification:refined.classification, confidence:refined.confidence, evidence:refined.evidence, from:baseResult?.classification || null },
         subsystems,
         refinementReason:baseResult && baseResult.classification !== refined.classification ? 'semantic-evidence-refined-classification' : 'semantic-evidence-confirmed-classification',
-        facts:{ instructions:local.instructions || local.model?.instructions?.length || 0, blocks:local.model?.blocks?.length || 0, address },
+        facts:{ instructions:local.instructions || local.model?.instructions?.length || 0, blocks:functionBlockCount(local.model), address },
       };
       await assertCurrentSnapshot(app, snapshot, options);
       return queryEnvelope(snapshot, value, local?.completeness?.complete === false || local?.truncated ? 'partial' : 'complete', {

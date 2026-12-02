@@ -907,11 +907,17 @@
 .product-ui-ready .ui-entry-arrow { color: var(--ui-text-muted); }
 .product-ui-ready .ui-entry-step { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .product-ui-ready .ui-entry-step.is-self { font-weight: 600; opacity: 1; }
-.product-ui-ready .ui-mission-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
-.product-ui-ready .ui-mission-step { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 36px; color: var(--ui-text-muted); }
-.product-ui-ready .ui-mission-step.is-next { color: var(--ui-text); font-weight: 600; }
-.product-ui-ready .ui-mission-step.is-done .ui-mission-label { text-decoration: line-through; }
-.product-ui-ready .ui-mission-mark { display: inline-flex; width: 20px; height: 20px; align-items: center; justify-content: center; border: 1px solid var(--ui-border); border-radius: 50%; font-size: 12px; color: var(--ui-confirmed, var(--ui-accent)); flex: none; }
+.product-ui-ready .ui-mission-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; counter-reset: mission-step; grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr)); }
+.product-ui-ready .ui-mission-step { counter-increment: mission-step; display: flex; align-items: center; gap: var(--ui-space-2); min-height: 44px; padding: 6px 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: var(--ui-surface); color: var(--ui-text-muted); font-size: var(--ui-font-sm); }
+.product-ui-ready .ui-mission-step .ui-mission-label { flex: 1 1 auto; min-width: 0; }
+.product-ui-ready .ui-mission-step > button { flex: none; min-height: 32px; padding: 4px 10px; font-size: var(--ui-font-xs); }
+.product-ui-ready .ui-mission-step.is-next { border-color: color-mix(in srgb, var(--ui-accent) 55%, var(--ui-border)); background: var(--ui-accent-soft); color: var(--ui-text); font-weight: 600; }
+.product-ui-ready .ui-mission-step.is-done { background: transparent; border-style: dashed; }
+.product-ui-ready .ui-mission-step.is-done .ui-mission-label { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ui-text-muted) 60%, transparent); }
+.product-ui-ready .ui-mission-mark { display: inline-flex; width: 22px; height: 22px; align-items: center; justify-content: center; border: 1px solid var(--ui-border); border-radius: 50%; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ui-text-muted); flex: none; }
+.product-ui-ready .ui-mission-mark:empty::before { content: counter(mission-step); }
+.product-ui-ready .ui-mission-step.is-next .ui-mission-mark { border-color: var(--ui-accent); background: var(--ui-accent); color: var(--ui-surface); }
+.product-ui-ready .ui-mission-step.is-done .ui-mission-mark { border-color: color-mix(in srgb, var(--ui-confirmed) 50%, transparent); background: color-mix(in srgb, var(--ui-confirmed) 14%, var(--ui-surface)); color: var(--ui-confirmed); }
 
 /* Wave 5 Part A: Goal highlight gutter preservation & missing UI component styles */
 .product-ui-ready .ui-pseudocode-line.hex-goal-highlight {
@@ -939,8 +945,29 @@
   color: var(--ui-text-muted);
 }
 .product-ui-ready .ui-quickstart-dismiss {
-  margin-bottom: var(--ui-space-3);
+  position: absolute;
+  top: var(--ui-space-3);
+  right: var(--ui-space-3);
 }
+.product-ui-ready .ui-quickstart-card.has-dismiss > .ui-card-title,
+.product-ui-ready .ui-quickstart-card.has-dismiss > .ui-card-subtitle { padding-right: 48px; }
+.product-ui-ready .ui-icon-button {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-sm);
+  background: transparent;
+  color: var(--ui-text-muted);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.product-ui-ready .ui-icon-button:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+.product-ui-ready .ui-icon-button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+@media (pointer: coarse) { .product-ui-ready .ui-icon-button { width: var(--ui-touch); height: var(--ui-touch); } }
 .product-ui-ready .ui-row-actions {
   display: inline-flex;
   align-items: center;
@@ -1118,6 +1145,8 @@
   box-shadow: var(--ui-shadow);
 }
 .product-ui-ready .ui-view-menu-panel[hidden] { display: none; }
+.product-ui-ready .ui-view-menu-panel { overflow-y: auto; overscroll-behavior: contain; }
+.product-ui-ready .ui-view-menu-panel.opens-up { top: auto; bottom: calc(100% + 4px); }
 .product-ui-ready .ui-view-menu-panel > .ui-view-toggle {
   justify-content: flex-start;
   width: 100%;
@@ -1382,8 +1411,12 @@
 /* Short landscape screens: title, tabs and actions share one row. */
 @media (max-height: 520px) {
   .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { flex: 0 1 auto; max-width: 30%; }
-  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 2; flex: 1 1 0; flex-basis: auto; min-width: 0; }
-  .product-ui-ready .ui-workspace-head .ui-tab { min-height: 36px; }
+  /* One row, always: with longer (English) tab labels the actions used to
+     wrap to a second row and push the code below the middle of the screen. */
+  .product-ui-ready .ui-screen[data-screen="function"] > .ui-screen-head.ui-workspace-head { flex-wrap: nowrap; }
+  .product-ui-ready .ui-workspace-head > .ui-tabs { order: 2; flex: 1 1 0; flex-basis: auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .product-ui-ready .ui-workspace-head > .ui-screen-actions { flex: none; }
+  .product-ui-ready .ui-workspace-head .ui-tab { min-height: 36px; padding-inline: 10px; flex: none; }
   .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-height: 36px; min-width: 36px; }
   .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action,
   .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-decompile-notice-raw > summary { min-height: 36px; }
@@ -1392,6 +1425,13 @@
   .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:not(.ui-provenance-details) { gap: 4px; padding: 4px; }
   .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action { padding-inline: 10px; }
   .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { padding-inline: 8px; }
+}
+/* 375px phones: Copy · Find · Assembly · ⓘ · More overflowed the row by a
+   pixel and wrapped, which pushed the code a full row down the screen. */
+@media (max-width: 400px) {
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child .ui-secondary-action { padding-inline: 8px; }
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-view-menu > summary,
+  .product-ui-ready .ui-decompiler-provenance > .ui-code-toolbar:first-child > .ui-view-menu > button { padding-inline: 8px; }
 }
 @media (max-width: 599px) {
   /* 16px avoids iOS zoom-on-focus. */
