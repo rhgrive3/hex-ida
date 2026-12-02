@@ -4720,12 +4720,18 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           }
         }
 
+        const hasNonZeroDelta = cluster.some((m) => Number(m.addr - base.addr) > 0);
+        const allDelta8Aligned = cluster.every((m) => (Number(m.addr - base.addr) % 8) === 0);
+        const useByteCluster = lastNonZero >= 0 || (hasNonZeroDelta && !allDelta8Aligned);
         const blockLines = [];
         if (lastNonZero >= 0) {
           needUint8 = true;
           const hexParts = new Array(lastNonZero + 1);
           for (let bi = 0; bi <= lastNonZero; bi += 1) hexParts[bi] = HEX_BYTE_LUT[initBytes[bi]];
           blockLines.push(`static _Alignas(16) uint8_t __hex_global_${base.hex}_buf[${bufBytes}] = { ${hexParts.join(', ')} };`);
+        } else if (useByteCluster) {
+          needUint8 = true;
+          blockLines.push(`static _Alignas(16) uint8_t __hex_global_${base.hex}_buf[${bufBytes}] = {0};`);
         } else {
           blockLines.push(`static _Alignas(16) uint64 __hex_global_${base.hex}_buf[${bufBytes / 8}] = {0};`);
         }
@@ -4733,9 +4739,10 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
           const delta = Number(m.addr - base.addr);
           if (delta === 0) {
             blockLines.push(`#define global_${m.hex} (__hex_global_${base.hex}_buf[0])`);
+          } else if (useByteCluster) {
+            blockLines.push(`#define global_${m.hex} (*(uint64 *)&__hex_global_${base.hex}_buf[${delta}])`);
           } else {
-            needUint8 = true;
-            blockLines.push(`#define global_${m.hex} (*(uint64 *)((uint8_t *)__hex_global_${base.hex}_buf + ${delta}))`);
+            blockLines.push(`#define global_${m.hex} (__hex_global_${base.hex}_buf[${delta / 8}])`);
           }
         }
         const clusterBlock = blockLines.join('\n');
@@ -4766,6 +4773,29 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       if (clusteredAny) {
         out = out.replace(/\n{3,}/g, '\n\n');
       }
+    }
+  }
+
+  // Prune unreferenced `#define global_XXXX ((uintptr_t)&...)` prelude macros when unused anywhere in the TU
+  if (out.includes('#define global_')) {
+    const undefCandRe = /^#define\s+(global_[0-9A-Fa-f]+)\s+\(\((?:uint64\)\(\()?uintptr_t\)&[^\n]+$/gm;
+    const toRemove = [];
+    let dm;
+    while ((dm = undefCandRe.exec(out)) !== null) {
+      const fullLine = dm[0];
+      const gName = dm[1];
+      const withoutLine = out.slice(0, dm.index) + out.slice(dm.index + fullLine.length);
+      if (!new RegExp(`\\b${gName}\\b`).test(withoutLine)) {
+        toRemove.push(fullLine);
+      }
+    }
+    if (toRemove.length > 0) {
+      for (const line of toRemove) {
+        out = out.replace(`${line}\n`, '');
+        out = out.replace(line, '');
+      }
+      out = out.replace(/\n{3,}/g, '\n\n');
+      changed = true;
     }
   }
 

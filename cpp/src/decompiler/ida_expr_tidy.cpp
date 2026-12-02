@@ -108,7 +108,10 @@ static bool same_value_cast(TidyCtx& c, uint32_t nid, uint8_t outer_w) {
   Type et = c.type_of(n.a, nullptr);
   if (c.reexecutable && is_uintptr_or_size(n.text)) return false;
   if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CAST &&
-      is_uintptr_type(c.pool.nodes[n.a].text) && !is_uintptr_type(n.text)) return false;
+      is_uintptr_type(c.pool.nodes[n.a].text) && !is_uintptr_type(n.text)) {
+    if (is_int(t) && t.w == 64u && !t.s) return true;
+    return false;
+  }
   if (c.reexecutable && c.pool.nodes[n.a].kind == NK_CALL && is_int(t) && t.w <= 32u && t.s) return false;
   if (same_type(c.arena, t, et)) return true;
   if (t.k == TK_PTR && et.k == TK_PTR && et.str.eq(t.str)) return true;
@@ -180,8 +183,11 @@ static uint32_t strip_sink_cast(TidyCtx& c, uint32_t eid, const Type& target_typ
     return eid;
   }
   if (!is_int(target_type) || is_float_wrap(c, e.a)) return eid;
-  if (c.reexecutable && (is_uintptr_or_size(e.text) ||
-      (c.pool.nodes[e.a].kind == NK_CAST && is_uintptr_type(c.pool.nodes[e.a].text)))) return eid;
+  if (c.reexecutable && is_uintptr_or_size(e.text)) return eid;
+  if (c.reexecutable && c.pool.nodes[e.a].kind == NK_CAST && is_uintptr_type(c.pool.nodes[e.a].text)) {
+    if (is_int(t) && t.w == 64u && !t.s && target_type.w == 64u && !target_type.s) return e.a;
+    return eid;
+  }
   if (c.reexecutable && c.pool.nodes[e.a].kind == NK_CALL && target_type.w <= 32u && target_type.s) return eid;
   if (is_int(t) && t.w == 32u && t.s && c.pool.nodes[e.a].kind == NK_NUM) {
     NumVal nv = parse_num_val(c.pool.nodes[e.a].text);
@@ -968,6 +974,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
       Type t2 = parse_type_arena(c.arena, c.pool.nodes[inner].text);
       Type et2 = c.type_of(c.pool.nodes[inner].a, nullptr);
       bool keep_uintptr = c.reexecutable && is_uintptr_type(c.pool.nodes[inner].text) && !is_uintptr_type(n.text);
+      if (keep_uintptr && is_int(t) && t.w == 64u && !t.s) return tidy_node(c, inner, w, depth + 1u);
       if (!keep_uintptr && same_type(c.arena, t, t2)) return tidy_node(c, inner, w, depth + 1u);
       if (!keep_uintptr && is_int(t) && is_int(t2) && is_int(et2) && t2.w >= t.w) {
         return tidy_node(c, c.pool.make_cast(n.text, c.pool.nodes[inner].a), w, depth + 1u);
@@ -990,6 +997,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
       Type t2 = parse_type_arena(c.arena, c.pool.nodes[e].text);
       Type et2 = c.type_of(c.pool.nodes[e].a, nullptr);
       bool keep_uintptr = c.reexecutable && is_uintptr_type(c.pool.nodes[e].text) && !is_uintptr_type(n.text);
+      if (keep_uintptr && is_int(t) && t.w == 64u && !t.s) return e;
       if (!keep_uintptr && same_type(c.arena, t, t2)) return e;
       if (t.k == TK_FLOAT && t.w == 32u && t2.k == TK_FLOAT && t2.w == 64u && et2.k == TK_FLOAT && et2.w == 32u) {
         return c.pool.nodes[e].a;
@@ -1045,6 +1053,23 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
     uint32_t tc_node = tidy_node(c, n.a, 0u, depth + 1u);
     uint32_t ta_node = tidy_node(c, n.b, w, depth + 1u);
     uint32_t tb_node = tidy_node(c, n.c, w, depth + 1u);
+    auto strip_u64_tern_branch = [&](uint32_t br, uint32_t other) -> uint32_t {
+      if (c.pool.nodes[br].kind != NK_CAST) return br;
+      if (c.reexecutable && is_uintptr_or_size(c.pool.nodes[br].text)) return br;
+      Type ct = parse_type_arena(c.arena, c.pool.nodes[br].text);
+      if (!(is_int(ct) && ct.w == 64u && !ct.s)) return br;
+      Type ot = c.type_of(other, nullptr);
+      if (!(is_int(ot) && ot.w == 64u && !ot.s)) return br;
+      uint32_t inner = c.pool.nodes[br].a;
+      if (is_float_wrap(c, inner)) return br;
+      Type et = c.type_of(inner, nullptr);
+      if (!is_int(et)) return br;
+      if (c.reexecutable && c.pool.nodes[inner].kind == NK_CAST &&
+          is_uintptr_type(c.pool.nodes[inner].text)) return br;
+      return inner;
+    };
+    ta_node = strip_u64_tern_branch(ta_node, tb_node);
+    tb_node = strip_u64_tern_branch(tb_node, ta_node);
     int8_t cv = eval_const_bool(c, tc_node);
     if (cv >= 0) {
       uint32_t chosen = (cv == 1) ? ta_node : tb_node;
@@ -1694,6 +1719,46 @@ void TidyCtx::run_pass2_and_emit() {
   BitSet mod_tmp;
   mod_tmp.init(arena, vars.len + 1u);
 
+  struct IfFrame {
+    uint8_t indent;
+    bool tainted;
+    bool in_else;
+    BitSet pre_u32;
+    BitSet pre_i32;
+    BitSet pre_zero;
+    BitSet modified;
+  };
+  static constexpr uint32_t kMaxIfDepth = 16u;
+  IfFrame if_stack[kMaxIfDepth];
+  uint32_t if_depth = 0u;
+  auto copy_bs = [&](const BitSet& src_bs, BitSet& dst_bs) {
+    dst_bs.clear();
+    for (uint32_t v = 0u; v < vars.len; ++v) {
+      if (src_bs.has(v)) dst_bs.set(v);
+    }
+  };
+  auto taint_if_stack = [&]() {
+    for (uint32_t k = 0u; k < if_depth; ++k) if_stack[k].tainted = true;
+  };
+  auto mark_if_mod_var = [&](uint32_t vid) {
+    if (if_depth > 0u && vid < vars.len) if_stack[if_depth - 1u].modified.set(vid);
+  };
+  auto mark_if_mod_bs = [&](const BitSet& bs) {
+    if (if_depth == 0u) return;
+    BitSet& dst = if_stack[if_depth - 1u].modified;
+    for (uint32_t v = 0u; v < vars.len; ++v) {
+      if (bs.has(v)) dst.set(v);
+    }
+  };
+  auto restore_pre_if = [&](const IfFrame& f) {
+    copy_bs(f.pre_u32, cur_u32);
+    copy_bs(f.pre_i32, cur_i32);
+    copy_bs(f.pre_zero, zero_vars);
+    for (uint32_t v = 0u; v < vars.len; ++v) {
+      if (addr_taken.has(v)) { cur_u32.reset(v); cur_i32.reset(v); zero_vars.reset(v); }
+    }
+  };
+
   for (uint32_t ri = 0u; ri < rec_count; ++ri) {
     cur_rec_idx = ri;
     if ((rec_flags[ri] & (HEX_EXPR_REC_BLANK | HEX_EXPR_REC_REMOVED)) != 0u) continue;
@@ -1704,18 +1769,62 @@ void TidyCtx::run_pass2_and_emit() {
     }
     int32_t iidx = item_idx_of_rec[ri];
     if (iidx < 0) {
-      if (!is_array_decl_rec[ri] && decl_vid_of_rec[ri] < 0) reset_cur_state(*this);
+      if (!is_array_decl_rec[ri] && decl_vid_of_rec[ri] < 0) {
+        Str rc = rec_code[ri].trim();
+        if (rc.eq_c("} else {") || rc.eq_c("else {")) {
+          if (if_depth > 0u && if_stack[if_depth - 1u].indent == r_indent && !if_stack[if_depth - 1u].tainted) {
+            if_stack[if_depth - 1u].in_else = true;
+            restore_pre_if(if_stack[if_depth - 1u]);
+          } else {
+            reset_cur_state(*this);
+            taint_if_stack();
+            if_depth = 0u;
+          }
+        } else if (rc.eq_c("}")) {
+          if (if_depth > 0u && if_stack[if_depth - 1u].indent == r_indent) {
+            IfFrame& f = if_stack[--if_depth];
+            if (!f.tainted) {
+              restore_pre_if(f);
+              for (uint32_t v = 0u; v < vars.len; ++v) {
+                if (f.modified.has(v)) { cur_u32.reset(v); cur_i32.reset(v); zero_vars.reset(v); }
+              }
+              if (if_depth > 0u) mark_if_mod_bs(f.modified);
+            } else {
+              reset_cur_state(*this);
+              taint_if_stack();
+            }
+          } else {
+            reset_cur_state(*this);
+            if_depth = 0u;
+          }
+        } else {
+          reset_cur_state(*this);
+          taint_if_stack();
+        }
+      }
       continue;
     }
     const StmtItem& it = items[static_cast<uint32_t>(iidx)];
     const Stmt& st = it.st;
+    bool is_else_if = (st.kind == SK_IF && st.head.n > 0u && st.head.p[0] == '}');
     if (st.kind == SK_WHILE || st.kind == SK_SWITCH || st.kind == SK_CASE_EXPR || st.kind == SK_CASE_RETURN) {
       reset_cur_state(*this);
+      taint_if_stack();
+    } else if (is_else_if) {
+      if (if_depth > 0u && if_stack[if_depth - 1u].indent == r_indent && !if_stack[if_depth - 1u].tainted) {
+        if_stack[if_depth - 1u].in_else = true;
+        restore_pre_if(if_stack[if_depth - 1u]);
+      } else {
+        reset_cur_state(*this);
+        taint_if_stack();
+        if_depth = 0u;
+      }
     }
     // Note: JS ida-expr.js L2607 has literal `\x08` instead of `\b`, so `} else if` does not trigger resetCurState.
 
     if (st.kind == SK_FOR) {
       reset_cur_state(*this);
+      taint_if_stack();
       // Bounded `for (v = 0; v < K / != K / <= K; ++v)` detection
       if (st.e != kNoNode && st.b != kNoNode && st.c != kNoNode) {
         const ExprNode& init_n = pool.nodes[st.e];
@@ -1961,6 +2070,7 @@ void TidyCtx::run_pass2_and_emit() {
           ++changed;
         }
       }
+      mark_if_mod_var(static_cast<uint32_t>(it.decl_vid));
       update_cur_after_assign(*this, static_cast<uint32_t>(it.decl_vid), e);
       continue;
     }
@@ -1985,20 +2095,47 @@ void TidyCtx::run_pass2_and_emit() {
     // Post-statement flow update (L2794-2806)
     if (st.kind == SK_DOWHILE || st.kind == SK_WHILE || st.kind == SK_SWITCH) {
       reset_cur_state(*this);
+      taint_if_stack();
     } else if (st.kind == SK_EXPR && pool.nodes[e].kind == NK_ASG && pool.nodes[e].text.eq_c("=") &&
                pool.nodes[pool.nodes[e].a].kind == NK_ID) {
       mod_tmp.clear();
       collect_modified(*this, pool.nodes[e].b, mod_tmp);
+      mark_if_mod_bs(mod_tmp);
       for (uint32_t v = 0u; v < vars.len; ++v) {
         if (mod_tmp.has(v)) { cur_u32.reset(v); cur_i32.reset(v); zero_vars.reset(v); }
       }
       int32_t lvid = find_var(pool.nodes[pool.nodes[e].a].text);
-      if (lvid >= 0) update_cur_after_assign(*this, static_cast<uint32_t>(lvid), pool.nodes[e].b);
+      if (lvid >= 0) {
+        mark_if_mod_var(static_cast<uint32_t>(lvid));
+        update_cur_after_assign(*this, static_cast<uint32_t>(lvid), pool.nodes[e].b);
+      }
     } else {
       mod_tmp.clear();
       collect_modified(*this, e, mod_tmp);
+      mark_if_mod_bs(mod_tmp);
       for (uint32_t v = 0u; v < vars.len; ++v) {
         if (mod_tmp.has(v)) { cur_u32.reset(v); cur_i32.reset(v); zero_vars.reset(v); }
+      }
+      if (st.kind == SK_IF && !is_else_if) {
+        Str rc = rec_code[ri].trim();
+        if (rc.n > 0u && rc.p[rc.n - 1u] == '{') {
+          if (if_depth < kMaxIfDepth) {
+            IfFrame& f = if_stack[if_depth++];
+            f.indent = r_indent;
+            f.tainted = false;
+            f.in_else = false;
+            f.pre_u32.init(arena, vars.len + 1u);
+            f.pre_i32.init(arena, vars.len + 1u);
+            f.pre_zero.init(arena, vars.len + 1u);
+            f.modified.init(arena, vars.len + 1u);
+            copy_bs(cur_u32, f.pre_u32);
+            copy_bs(cur_i32, f.pre_i32);
+            copy_bs(zero_vars, f.pre_zero);
+          } else {
+            reset_cur_state(*this);
+            taint_if_stack();
+          }
+        }
       }
     }
   }

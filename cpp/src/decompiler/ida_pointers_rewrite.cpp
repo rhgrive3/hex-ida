@@ -101,7 +101,9 @@ bool try_rewrite_direct_copy_rhs(VolatileArena& a, Str rhs, const PromotedInfo& 
         }
       }
       int32_t ei = find_existing_ptr(existing_ptrs, base);
-      if (ei >= 0 && same_elem_type(a, existing_ptrs[ei].elem, P.elem) && terms.len == 1) {
+      if (ei >= 0 && terms.len == 1 &&
+          (same_elem_type(a, existing_ptrs[ei].elem, P.elem) ||
+           (existing_ptrs[ei].elem.eq_c("void") && !existing_ptrs[ei].is_const))) {
         out = base;
         return true;
       }
@@ -124,7 +126,11 @@ Str wrap_assigned_rhs(VolatileArena& a, Str rhs, const PromotedInfo& P,
       int32_t pi = find_promoted(promoted, base);
       if (pi >= 0 && same_elem_type(a, promoted[pi].elem, P.elem)) return t;
       int32_t ei = find_existing_ptr(existing_ptrs, base);
-      if (ei >= 0 && same_elem_type(a, existing_ptrs[ei].elem, P.elem)) return t;
+      if (ei >= 0 &&
+          (same_elem_type(a, existing_ptrs[ei].elem, P.elem) ||
+           (terms.len == 1 && existing_ptrs[ei].elem.eq_c("void") && !existing_ptrs[ei].is_const))) {
+        return t;
+      }
     }
   }
 
@@ -676,6 +682,152 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
     }
   }
   return apply_edits(a, code, edits);
+}
+
+static bool is_u128_elem_rw(Str ty) {
+  return ty.eq_c("uint128") || ty.eq_c("int128") || ty.eq_c("uint128_t") || ty.eq_c("int128_t") ||
+         ty.eq_c("unsigned __int128") || ty.eq_c("__int128") || ty.eq_c("_OWORD");
+}
+
+static bool has_side_effect_rw(Str s) {
+  for (uint32_t i = 0; i < s.n; ++i) {
+    char c = s.p[i];
+    if (c == '+' && i + 1 < s.n && s.p[i + 1] == '+') return true;
+    if (c == '-' && i + 1 < s.n && s.p[i + 1] == '-') return true;
+    if (c == '=' && (i == 0 || (s.p[i - 1] != '!' && s.p[i - 1] != '=' && s.p[i - 1] != '<' && s.p[i - 1] != '>')) &&
+        (i + 1 >= s.n || s.p[i + 1] != '=')) return true;
+    if (c == '(' && i > 0) {
+      uint32_t q = i;
+      while (q > 0 && is_ws(s.p[q - 1])) --q;
+      if (q > 0 && is_ident_char(s.p[q - 1])) return true;
+    }
+  }
+  return false;
+}
+
+static bool parse_u128_deref_side_rw(Str s, Str& out_elem, Str& out_ptr_expr) {
+  s = s.trim();
+  if (s.n < 12 || s.p[0] != '*' || s.p[1] != '(') return false;
+  int32_t cl = match_paren(s, 1);
+  if (cl < 4 || static_cast<uint32_t>(cl) + 1 >= s.n) return false;
+  Str cty = s.slice(2, static_cast<uint32_t>(cl)).trim();
+  if (cty.n < 2 || cty.p[cty.n - 1] != '*') return false;
+  Str base = cty.slice(0, cty.n - 1).trim();
+  uint32_t cp = 0;
+  match_kw_ws_rw(base, cp, "const");
+  Str elem = base.slice(cp, base.n).trim();
+  if (!is_u128_elem_rw(elem)) return false;
+  Str after = s.slice(static_cast<uint32_t>(cl) + 1, s.n).trim();
+  if (after.empty() || !is_unary_expr(after)) return false;
+  out_elem = elem;
+  out_ptr_expr = strip_outer_parens(after);
+  return !out_ptr_expr.empty();
+}
+
+enum CopyBaseKind : uint8_t { CBK_NONE = 0, CBK_LOCAL_ARR, CBK_LOCAL_ADDR, CBK_GLOBAL, CBK_PTR };
+
+static bool classify_u128_copy_ptr(VolatileArena& a, Str expr, const AVec<ExistingPtr>& all_ptrs,
+                                   bool& out_is_const, CopyBaseKind& out_kind, Str& out_base) {
+  if (expr.empty() || has_side_effect_rw(expr)) return false;
+  auto classify_addr = [&](Str e, bool& ic, CopyBaseKind& bk, Str& bn) -> bool {
+    if (!is_addr_of_object_expr(e)) return false;
+    Str target = e.slice(1, e.n).trim_start();
+    uint32_t bp = 0;
+    while (bp < target.n && is_ident_char(target.p[bp])) ++bp;
+    Str base_id = target.slice(0, bp);
+    bool has_deref_chain = (bp < target.n && (target.p[bp] == '[' || (target.p[bp] == '-' && bp + 1 < target.n && target.p[bp + 1] == '>')));
+    bool is_glob = target.starts_with_c("global_") || target.starts_with_c("__hex_global_");
+    ic = is_glob;
+    if (!ic) {
+      int32_t ei = find_existing_ptr(all_ptrs, base_id);
+      if (ei >= 0) {
+        if (all_ptrs[ei].is_const) ic = true;
+      } else if (has_deref_chain) {
+        ic = true;
+      }
+    }
+    bk = is_glob ? CBK_GLOBAL : (has_deref_chain ? CBK_PTR : CBK_LOCAL_ADDR);
+    bn = base_id;
+    return true;
+  };
+  if (classify_addr(expr, out_is_const, out_kind, out_base)) return true;
+
+  AVec<Term> terms;
+  if (!split_additive_terms(a, expr, terms) || terms.len == 0) return false;
+  uint32_t ptr_cnt = 0;
+  bool found_void = false;
+  for (uint32_t i = 0; i < terms.len; ++i) {
+    Str te = strip_outer_parens(terms[i].expr);
+    bool ic = false;
+    CopyBaseKind bk = CBK_NONE;
+    Str bn = {nullptr, 0};
+    if (terms[i].sign == '+' && classify_addr(te, ic, bk, bn)) {
+      if (ptr_cnt > 0) return false;
+      out_is_const = ic;
+      out_kind = bk;
+      out_base = bn;
+      ++ptr_cnt;
+      continue;
+    }
+    if (terms[i].sign == '+') {
+      int32_t ei = find_existing_ptr(all_ptrs, te);
+      if (ei >= 0) {
+        if (ptr_cnt > 0) return false;
+        out_is_const = all_ptrs[ei].is_const;
+        out_kind = all_ptrs[ei].is_array ? CBK_LOCAL_ARR : CBK_PTR;
+        out_base = all_ptrs[ei].name;
+        if (all_ptrs[ei].elem.eq_c("void")) found_void = true;
+        ++ptr_cnt;
+        continue;
+      }
+    }
+    if (te.find_char('(') >= 0) return false;
+  }
+  if (ptr_cnt != 1) return false;
+  if (terms.len > 1 && found_void) return false;
+  return true;
+}
+
+static Str rewrite_u128_copy_in_line(VolatileArena& a, Str code, const AVec<ExistingPtr>& all_ptrs, bool reexecutable) {
+  if (!reexecutable || code.n < 28 || code.p[code.n - 1] != ';') return code;
+  if (code.p[0] != '*' || code.find_char('=') < 0) return code;
+  int32_t eq = -1;
+  int depth = 0;
+  for (uint32_t i = 0; i + 1 < code.n; ++i) {
+    char c = code.p[i];
+    if (c == '(' || c == '[') ++depth;
+    else if (c == ')' || c == ']') --depth;
+    else if (depth == 0 && c == '=') {
+      if (i > 0 && (code.p[i - 1] == '!' || code.p[i - 1] == '=' || code.p[i - 1] == '<' ||
+                    code.p[i - 1] == '>' || code.p[i - 1] == '+' || code.p[i - 1] == '-' ||
+                    code.p[i - 1] == '*' || code.p[i - 1] == '/' || code.p[i - 1] == '%' ||
+                    code.p[i - 1] == '&' || code.p[i - 1] == '|' || code.p[i - 1] == '^')) return code;
+      if (i + 1 < code.n && code.p[i + 1] == '=') return code;
+      if (eq >= 0) return code;
+      eq = static_cast<int32_t>(i);
+    }
+  }
+  if (eq <= 0) return code;
+  Str lhs = code.slice(0, static_cast<uint32_t>(eq)).trim();
+  Str rhs = code.slice(static_cast<uint32_t>(eq) + 1, code.n - 1).trim();
+  Str lelem, lptr, relem, rptr;
+  if (!parse_u128_deref_side_rw(lhs, lelem, lptr) || !parse_u128_deref_side_rw(rhs, relem, rptr)) return code;
+  bool dst_const = false, src_const = false;
+  CopyBaseKind dst_kind = CBK_NONE, src_kind = CBK_NONE;
+  Str dst_base = {nullptr, 0}, src_base = {nullptr, 0};
+  if (!classify_u128_copy_ptr(a, lptr, all_ptrs, dst_const, dst_kind, dst_base)) return code;
+  if (dst_const) return code;
+  if (!classify_u128_copy_ptr(a, rptr, all_ptrs, src_const, src_kind, src_base)) return code;
+  bool disjoint = (dst_kind == CBK_LOCAL_ARR && src_kind == CBK_GLOBAL) ||
+                  (dst_kind == CBK_LOCAL_ADDR && src_kind == CBK_GLOBAL) ||
+                  (dst_kind == CBK_LOCAL_ARR && src_kind == CBK_LOCAL_ARR && !dst_base.eq(src_base));
+  StrBuf sb;
+  sb.push_c(a, disjoint ? "memcpy(" : "memmove(");
+  sb.push_str(a, lptr);
+  sb.push_c(a, ", ");
+  sb.push_str(a, rptr);
+  sb.push_c(a, ", 16);");
+  return sb.view();
 }
 
 Str rewrite_recursive_calls(VolatileArena& a, Str code, const ParsedSig& sig,
@@ -1674,6 +1826,7 @@ extern "C" int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args) {
     if (ctx.existing_ptrs.len > 0 && cur_code.find_char('*') >= 0) {
       cur_code = rewrite_existing_ptr_derefs_in_line_impl(arena, cur_code, ctx.existing_ptrs, ctx.var_types, is_reexecutable(ctx));
     }
+    cur_code = rewrite_u128_copy_in_line(arena, cur_code, ctx.all_ptrs, is_reexecutable(ctx));
     cur_code = drop_redundant_libc_casts(arena, cur_code, ctx.all_ptrs, is_reexecutable(ctx));
     if (!cur_code.eq(codes[idx])) set_rec_code(ctx, idx, cur_code);
   }

@@ -209,6 +209,337 @@ static bool is_o0_verbose_cond(Str s) {
   return s.find_c("local_sp_") >= 0 || s.find_c("(int32_t)") >= 0 || s.find_c("(uint32_t)") >= 0;
 }
 
+
+struct LabelRefCount {
+  Str      label;
+  uint32_t count = 0u;
+};
+
+static void collect_goto_ref_counts(VolatileArena& arena, const AVec<WorkRec>& rs, AVec<LabelRefCount>& refs) {
+  auto add_ref = [&](Str lb) {
+    for (uint32_t k = 0u; k < refs.len; ++k) {
+      if (refs[k].label.eq(lb)) { ++refs[k].count; return; }
+    }
+    refs.push(arena, {lb, 1u});
+  };
+  for (uint32_t i = 0u; i < rs.len; ++i) {
+    if (rs[i].blank || rs[i].code.find_c("goto") < 0) continue;
+    Str c = rs[i].code;
+    uint32_t p = 0u;
+    while (p + 4u <= c.n) {
+      int32_t at = c.find_c("goto", p);
+      if (at < 0) break;
+      uint32_t uat = static_cast<uint32_t>(at);
+      bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
+      uint32_t q = uat + 4u;
+      if (lb_ok && q < c.n && is_ws(c.p[q])) {
+        while (q < c.n && is_ws(c.p[q])) ++q;
+        if (q < c.n && is_ident_start(c.p[q])) {
+          uint32_t ls = q;
+          while (q < c.n && is_word(c.p[q])) ++q;
+          uint32_t le = q;
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          if (q < c.n && c.p[q] == ';') add_ref(c.slice(ls, le));
+        }
+      }
+      p = uat + 4u;
+    }
+  }
+}
+
+static uint32_t lookup_goto_ref_count(const AVec<LabelRefCount>& refs, Str lb) {
+  for (uint32_t k = 0u; k < refs.len; ++k) {
+    if (refs[k].label.eq(lb)) return refs[k].count;
+  }
+  return 0u;
+}
+
+static void push_i64_dec(StrBuf& b, VolatileArena& arena, int64_t v) {
+  if (v < 0) {
+    b.push_ch(arena, '-');
+    uint64_t uv = static_cast<uint64_t>(-(v + 1)) + 1ULL;
+    char tmp[24];
+    uint32_t n = 0u;
+    do { tmp[n++] = static_cast<char>('0' + (uv % 10ULL)); uv /= 10ULL; } while (uv > 0ULL);
+    while (n > 0u) b.push_ch(arena, tmp[--n]);
+  } else {
+    uint64_t uv = static_cast<uint64_t>(v);
+    char tmp[24];
+    uint32_t n = 0u;
+    do { tmp[n++] = static_cast<char>('0' + (uv % 10ULL)); uv /= 10ULL; } while (uv > 0ULL);
+    while (n > 0u) b.push_ch(arena, tmp[--n]);
+  }
+}
+
+static bool line_has_kw_token(Str s, const char* kw) {
+  uint32_t klen = 0u;
+  while (kw[klen]) ++klen;
+  if (klen == 0u || s.n < klen) return false;
+  uint32_t p = 0u;
+  while (p + klen <= s.n) {
+    int32_t at = s.find_c(kw, p);
+    if (at < 0) return false;
+    uint32_t uat = static_cast<uint32_t>(at);
+    bool left_ok = (uat == 0u || !is_word(s.p[uat - 1u]));
+    bool right_ok = (uat + klen == s.n || !is_word(s.p[uat + klen]));
+    if (left_ok && right_ok) return true;
+    p = uat + klen;
+  }
+  return false;
+}
+
+static bool line_has_ident_token(Str s, Str ident) {
+  if (ident.n == 0u || s.n < ident.n) return false;
+  for (uint32_t p = 0u; p + ident.n <= s.n; ++p) {
+    if (s.slice(p, p + ident.n).eq(ident)) {
+      bool lok = (p == 0u || !is_word(s.p[p - 1u]));
+      bool rok = (p + ident.n == s.n || !is_word(s.p[p + ident.n]));
+      if (lok && rok) return true;
+    }
+  }
+  return false;
+}
+
+static int32_t find_matching_open_for_close(const WorkRec* rs, uint32_t close_idx) {
+  if (close_idx == 0u) return -1;
+  uint8_t ind = rs[close_idx].indent;
+  int32_t depth = 1;
+  for (int32_t k = static_cast<int32_t>(close_idx) - 1; k >= 0; --k) {
+    if (rs[k].blank) continue;
+    Str c = rs[k].code;
+    for (int32_t p = static_cast<int32_t>(c.n) - 1; p >= 0; --p) {
+      if (c.p[p] == '}') ++depth;
+      else if (c.p[p] == '{') {
+        --depth;
+        if (depth == 0) {
+          if (c.eq_c("{") && k > 0) {
+            int32_t prev = k - 1;
+            while (prev > 0 && rs[prev].blank) --prev;
+            if (!rs[prev].blank && rs[prev].indent == ind) return prev;
+          }
+          return k;
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+// Returns true ONLY when rs[close_idx] is a closing `}` of a non-loop block (if/else/switch/bare)
+// with NO trailing `else` clause. Strictly rejects while/for/do closing braces.
+static bool is_non_loop_non_else_close(const WorkRec* rs, uint32_t n, uint32_t close_idx) {
+  if (close_idx >= n || rs[close_idx].blank || !rs[close_idx].code.eq_c("}")) return false;
+  uint32_t nxt = close_idx + 1u;
+  while (nxt < n && rs[nxt].blank) ++nxt;
+  if (nxt < n && starts_with_kw(rs[nxt].code, "else")) return false;
+  int32_t open_idx = find_matching_open_for_close(rs, close_idx);
+  if (open_idx < 0) return false;
+  Str hdr = rs[open_idx].code;
+  if (is_loop_open(hdr) || starts_with_kw(hdr, "while") || starts_with_kw(hdr, "for") || starts_with_kw(hdr, "do")) {
+    return false;
+  }
+  return true;
+}
+
+static bool has_uncaptured_break_or_continue(
+    const WorkRec* rs, uint32_t start, uint32_t end, bool check_break, bool check_continue) {
+  int32_t brk_depth = 0;
+  int32_t cont_depth = 0;
+  int32_t brace_depth = 0;
+  int32_t brk_open_depths[32];
+  int32_t cont_open_depths[32];
+  for (uint32_t k = start; k < end; ++k) {
+    if (rs[k].blank) continue;
+    Str c = rs[k].code;
+    if (!c.empty() && c.p[0] == '}') {
+      if (brace_depth > 0) --brace_depth;
+      while (brk_depth > 0 && brk_open_depths[brk_depth - 1] >= brace_depth) --brk_depth;
+      while (cont_depth > 0 && cont_open_depths[cont_depth - 1] >= brace_depth) --cont_depth;
+    }
+    if (check_break && brk_depth == 0 && line_has_kw_token(c, "break")) return true;
+    if (check_continue && cont_depth == 0 && line_has_kw_token(c, "continue")) return true;
+    if (!c.empty() && c.p[c.n - 1u] == '{') {
+      if ((is_loop_open(c) || starts_with_kw(c, "switch")) && brk_depth < 32) brk_open_depths[brk_depth++] = brace_depth;
+      if (is_loop_open(c) && cont_depth < 32) cont_open_depths[cont_depth++] = brace_depth;
+      ++brace_depth;
+      continue;
+    }
+    bool is_allman_sw = starts_with_kw(c, "switch") && !has_brace_char(c);
+    bool is_allman_lp = (starts_with_kw(c, "while") || starts_with_kw(c, "for") || c.eq_c("do")) && !has_brace_char(c);
+    if (is_allman_sw || is_allman_lp) {
+      uint32_t nb = k + 1u;
+      while (nb < end && rs[nb].blank) ++nb;
+      if (nb < end && rs[nb].code.eq_c("{")) {
+        if (brk_depth < 32) brk_open_depths[brk_depth++] = brace_depth;
+        if (!is_allman_sw && cont_depth < 32) cont_open_depths[cont_depth++] = brace_depth;
+        ++brace_depth;
+        k = nb;
+        continue;
+      }
+    }
+  }
+  return false;
+}
+
+static bool has_external_entry_into_range(
+    const WorkRec* rs, uint32_t n, uint32_t range_start, uint32_t range_end) {
+  for (uint32_t k = range_start; k < range_end; ++k) {
+    if (rs[k].blank) continue;
+    Str lb = label_name_of(rs[k].code);
+    if (lb.empty()) continue;
+    for (uint32_t j = 0u; j < n; ++j) {
+      if (j >= range_start && j < range_end) continue;
+      if (rs[j].blank || rs[j].code.find_c("goto") < 0) continue;
+      Str c = rs[j].code;
+      uint32_t p = 0u;
+      while (p + 4u <= c.n) {
+        int32_t at = c.find_c("goto", p);
+        if (at < 0) break;
+        uint32_t uat = static_cast<uint32_t>(at);
+        bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
+        uint32_t q = uat + 4u;
+        if (lb_ok && q < c.n && is_ws(c.p[q])) {
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          uint32_t ls = q;
+          while (q < c.n && is_word(c.p[q])) ++q;
+          uint32_t le = q;
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          if (q < c.n && c.p[q] == ';' && c.slice(ls, le).eq(lb)) return true;
+        }
+        p = uat + 4u;
+      }
+    }
+  }
+  return false;
+}
+
+static bool is_decl_ptr_or_float_var(const StructCtx& ctx, const WorkRec* rs, uint32_t n, Str var) {
+  if (ctx.is_float_name(var)) return true;
+  for (uint32_t i = 0u; i < n; ++i) {
+    if (rs[i].blank) continue;
+    Str c = rs[i].code;
+    if (is_ctrl_kw_line(c)) break;
+    if (!is_simple_decl_code(c)) continue;
+    if (!line_has_ident_token(c, var)) continue;
+    if (starts_with_kw(c, "float") || starts_with_kw(c, "double") || c.find_c("*") >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Parse single-var integer comparison: `<ctrl_expr> <op> <int_const>`
+// Returns op code: 0=invalid, 1=(==), 2=(!=), 3=(>), 4=(>=), 5=(<), 6=(<=)
+static uint8_t parse_scalar_int_cmp(
+    Str cond, Str* out_ctrl_expr, Str* out_base_var, uint8_t* out_cast_kind, int64_t* out_val) {
+  Str s = cond.trim();
+  while (s.n >= 2u && s.p[0] == '(' && match_paren(s, 0u) == static_cast<int32_t>(s.n - 1u)) {
+    s = s.slice(1u, s.n - 1u).trim();
+  }
+  int32_t depth = 0;
+  int32_t op_pos = -1;
+  uint32_t op_len = 0u;
+  uint8_t op_kind = 0u;
+  for (uint32_t i = 0u; i < s.n; ++i) {
+    char ch = s.p[i];
+    if (ch == '(') { ++depth; continue; }
+    if (ch == ')') { --depth; continue; }
+    if (depth != 0) continue;
+    if (ch == '&' || ch == '|') return 0u;
+    if (i + 1u < s.n && s.p[i + 1u] == '=') {
+      if (ch == '=') { op_pos = static_cast<int32_t>(i); op_len = 2u; op_kind = 1u; break; }
+      if (ch == '!') { op_pos = static_cast<int32_t>(i); op_len = 2u; op_kind = 2u; break; }
+      if (ch == '>') { op_pos = static_cast<int32_t>(i); op_len = 2u; op_kind = 4u; break; }
+      if (ch == '<') { op_pos = static_cast<int32_t>(i); op_len = 2u; op_kind = 6u; break; }
+    }
+    if (ch == '>' && (i == 0u || s.p[i - 1u] != '-') && (i + 1u >= s.n || s.p[i + 1u] != '>')) {
+      op_pos = static_cast<int32_t>(i); op_len = 1u; op_kind = 3u; break;
+    }
+    if (ch == '<' && (i + 1u >= s.n || s.p[i + 1u] != '<')) {
+      op_pos = static_cast<int32_t>(i); op_len = 1u; op_kind = 5u; break;
+    }
+  }
+  if (op_pos <= 0 || op_kind == 0u) return 0u;
+  Str lhs = s.slice(0u, static_cast<uint32_t>(op_pos)).trim();
+  Str rhs = s.slice(static_cast<uint32_t>(op_pos) + op_len, s.n).trim();
+  int64_t val = 0LL;
+  if (!parse_i64_lit(rhs, &val)) return 0u;
+  uint8_t ckind = 0u;
+  Str base = lhs;
+  if (lhs.n > 3u && lhs.p[0] == '(') {
+    int32_t cp = match_paren(lhs, 0u);
+    if (cp > 1 && static_cast<uint32_t>(cp) + 1u < lhs.n) {
+      Str ty = lhs.slice(1u, static_cast<uint32_t>(cp)).trim();
+      if (ty.eq_c("int32_t") || ty.eq_c("int")) ckind = 1u;
+      else if (ty.eq_c("uint32_t") || ty.eq_c("uint32") || ty.eq_c("unsigned int")) ckind = 2u;
+      else if (ty.eq_c("int64_t")) ckind = 3u;
+      else if (ty.eq_c("uint64_t") || ty.eq_c("uint64")) ckind = 4u;
+      else return 0u;
+      base = lhs.slice(static_cast<uint32_t>(cp) + 1u, lhs.n).trim();
+    }
+  }
+  if (base.empty() || !is_ident_start(base.p[0])) return 0u;
+  for (uint32_t bi = 1u; bi < base.n; ++bi) {
+    if (!is_word(base.p[bi])) return 0u;
+  }
+  *out_ctrl_expr = lhs;
+  *out_base_var = base;
+  *out_cast_kind = ckind;
+  *out_val = val;
+  return op_kind;
+}
+
+static bool eval_range_guard(uint8_t op_kind, uint8_t cast_kind, int64_t case_val, int64_t guard_val) {
+  if (cast_kind == 2u) {
+    uint32_t a = static_cast<uint32_t>(case_val);
+    uint32_t b = static_cast<uint32_t>(guard_val);
+    if (op_kind == 3u) return a > b;
+    if (op_kind == 4u) return a >= b;
+    if (op_kind == 5u) return a < b;
+    if (op_kind == 6u) return a <= b;
+    return false;
+  }
+  if (cast_kind == 1u) {
+    int32_t a = static_cast<int32_t>(case_val);
+    int32_t b = static_cast<int32_t>(guard_val);
+    if (op_kind == 3u) return a > b;
+    if (op_kind == 4u) return a >= b;
+    if (op_kind == 5u) return a < b;
+    if (op_kind == 6u) return a <= b;
+    return false;
+  }
+  if (cast_kind == 4u) {
+    uint64_t a = static_cast<uint64_t>(case_val);
+    uint64_t b = static_cast<uint64_t>(guard_val);
+    if (op_kind == 3u) return a > b;
+    if (op_kind == 4u) return a >= b;
+    if (op_kind == 5u) return a < b;
+    if (op_kind == 6u) return a <= b;
+    return false;
+  }
+  if (op_kind == 3u) return case_val > guard_val;
+  if (op_kind == 4u) return case_val >= guard_val;
+  if (op_kind == 5u) return case_val < guard_val;
+  if (op_kind == 6u) return case_val <= guard_val;
+  return false;
+}
+
+static bool is_pure_trampoline_stmt(Str code) {
+  if (code.empty() || code.p[code.n - 1u] != ';') return false;
+  if (has_brace_char(code) || is_ctrl_kw_line(code) || is_case_or_default_line(code) ||
+      is_label_code(code) || is_simple_decl_code(code)) return false;
+  if (code.find_c("goto") >= 0 || code.find_c("return") >= 0 ||
+      code.find_c("break") >= 0 || code.find_c("continue") >= 0) return false;
+  if (code.find_c("++") >= 0 || code.find_c("--") >= 0 ||
+      code.find_c("[") >= 0 || code.find_c("]") >= 0 ||
+      code.find_c("->") >= 0 || code.find_c("(") >= 0) return false;
+  int32_t eq = code.find_c("=");
+  if (eq <= 0 || static_cast<uint32_t>(eq) + 1u >= code.n) return false;
+  if (code.p[eq + 1] == '=' || code.p[eq - 1] == '!' || code.p[eq - 1] == '<' || code.p[eq - 1] == '>') return false;
+  if (code.find_c("*") >= 0) return false;
+  return true;
+}
+
 } // namespace
 
 // ============================================================================
@@ -585,10 +916,162 @@ bool pass_flatten_early_return_else(StructCtx& ctx, const AVec<WorkRec>& rs, AVe
 }
 
 // ============================================================================
+// Pass 15b: bare backward-goto loop structurer (`do-while`, `while(1)`, `while(c)`)
+// ============================================================================
+bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  AVec<LabelRefCount> refs;
+  collect_goto_ref_counts(ctx.arena, rs, refs);
+
+  for (uint32_t i = 0u; i < rs.len; ++i) {
+    if (rs[i].blank) continue;
+    Str lbl = label_name_of(rs[i].code);
+    if (lbl.empty() || lookup_goto_ref_count(refs, lbl) != 1u) continue;
+
+    uint32_t body_start = i + 1u;
+    while (body_start < rs.len && rs[body_start].blank) ++body_start;
+    if (body_start >= rs.len) continue;
+    const WorkRec& first = rs[body_start];
+    if (first.code.empty() || first.code.p[0] == '}' || is_case_or_default_line(first.code)) continue;
+    uint8_t ind = first.indent;
+
+    // Pattern C: `L: if (c) { <body> goto L; }` (NO trailing else) -> `while (c) { <body> }`
+    if (starts_with_if_paren(first.code) && first.code.p[first.code.n - 1u] == '{' &&
+        !is_preceded_by_braceless_parent(rs.data, body_start)) {
+      int32_t close = find_block_close(rs.data, rs.len, body_start);
+      if (close > static_cast<int32_t>(body_start) + 1) {
+        uint32_t uclose = static_cast<uint32_t>(close);
+        uint32_t after_close = uclose + 1u;
+        while (after_close < rs.len && rs[after_close].blank) ++after_close;
+        bool no_else = rs[uclose].code.eq_c("}") &&
+                       (after_close >= rs.len || !starts_with_kw(rs[after_close].code, "else"));
+        if (no_else) {
+          int32_t last_stmt = static_cast<int32_t>(uclose) - 1;
+          while (last_stmt > static_cast<int32_t>(body_start) && rs[last_stmt].blank) --last_stmt;
+          Str gl;
+          if (last_stmt > static_cast<int32_t>(body_start) &&
+              rs[last_stmt].indent == static_cast<uint8_t>(ind + 1u) &&
+              match_goto_stmt(rs[last_stmt].code, &gl) && gl.eq(lbl) &&
+              !is_preceded_by_braceless_parent(rs.data, static_cast<uint32_t>(last_stmt))) {
+            uint32_t ulast = static_cast<uint32_t>(last_stmt);
+            bool safe = !has_uncaptured_break_or_continue(rs.data, body_start + 1u, ulast, true, true) &&
+                        !has_external_entry_into_range(rs.data, rs.len, body_start + 1u, ulast);
+            int32_t bd = 0;
+            for (uint32_t k = body_start + 1u; safe && k < ulast; ++k) {
+              if (rs[k].blank) continue;
+              if (bd == 0 && (is_simple_decl_code(rs[k].code) || is_case_or_default_line(rs[k].code))) {
+                safe = false;
+                break;
+              }
+              for (uint32_t p = 0u; p < rs[k].code.n; ++p) {
+                if (rs[k].code.p[p] == '{') ++bd;
+                else if (rs[k].code.p[p] == '}') --bd;
+              }
+              if (bd < 0) safe = false;
+            }
+            if (safe && bd == 0) {
+              int32_t op = first.code.find_c("(");
+              int32_t cp = (op >= 0) ? match_paren(first.code, static_cast<uint32_t>(op)) : -1;
+              if (cp > op) {
+                StrBuf wb;
+                wb.push_c(ctx.arena, "while ");
+                wb.push_str(ctx.arena, first.code.slice(static_cast<uint32_t>(op), static_cast<uint32_t>(cp) + 1u));
+                wb.push_c(ctx.arena, " {");
+                out.reserve(ctx.arena, rs.len);
+                for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
+                for (uint32_t t = i + 1u; t < body_start; ++t) out.push(ctx.arena, rs[t]);
+                out.push(ctx.arena, clone_rec_code(first, wb.view()));
+                for (uint32_t t = body_start + 1u; t < ulast; ++t) out.push(ctx.arena, rs[t]);
+                for (uint32_t t = ulast + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Pattern A (`L: <body> if (c) goto L;` -> `do { <body> } while (c);`)
+    // Pattern B (`L: <body> goto L;` -> `while (1) { <body> }`)
+    int32_t bd = 0;
+    bool safe_body = true;
+    int32_t match_idx = -1;
+    uint32_t match_end = 0u;
+    bool is_do_while = false;
+    Str do_cond;
+
+    for (uint32_t j = body_start; j < rs.len; ++j) {
+      if (rs[j].blank) continue;
+      Str c = rs[j].code;
+      if (!is_label_code(c) && rs[j].indent < ind) { safe_body = false; break; }
+      if (bd == 0 && rs[j].indent == ind && j > body_start) {
+        IfJumpMatch ij;
+        if (match_if_goto(rs.data, rs.len, j, ind, &ij) && ij.target.eq(lbl) &&
+            !is_preceded_by_braceless_parent(rs.data, j)) {
+          uint32_t after_ij = ij.end_idx + 1u;
+          while (after_ij < rs.len && rs[after_ij].blank) ++after_ij;
+          if (after_ij < rs.len && starts_with_kw(rs[after_ij].code, "else")) {
+            safe_body = false;
+            break;
+          }
+          match_idx = static_cast<int32_t>(j);
+          match_end = ij.end_idx;
+          is_do_while = true;
+          do_cond = ij.cond;
+          break;
+        }
+        Str gl;
+        if (match_goto_stmt(c, &gl) && gl.eq(lbl) && !is_preceded_by_braceless_parent(rs.data, j)) {
+          match_idx = static_cast<int32_t>(j);
+          match_end = j;
+          is_do_while = false;
+          break;
+        }
+      }
+      if (bd == 0 && !is_label_code(c) && rs[j].indent == ind) {
+        if ((!c.empty() && c.p[0] == '}') || is_case_or_default_line(c) || is_simple_decl_code(c)) {
+          safe_body = false;
+          break;
+        }
+      }
+      for (uint32_t p = 0u; p < c.n; ++p) {
+        if (c.p[p] == '{') ++bd;
+        else if (c.p[p] == '}') --bd;
+      }
+      if (bd < 0) { safe_body = false; break; }
+    }
+    if (!safe_body || match_idx < 0 || bd != 0) continue;
+    uint32_t umatch = static_cast<uint32_t>(match_idx);
+    if (has_uncaptured_break_or_continue(rs.data, body_start, umatch, true, true)) continue;
+    if (has_external_entry_into_range(rs.data, rs.len, body_start, umatch)) continue;
+
+    out.reserve(ctx.arena, rs.len + 2u);
+    for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
+    out.push(ctx.arena, make_synth_rec(first.orig_idx, ind, is_do_while ? str_c("do {") : str_c("while ( 1 ) {"), -1, HEX_STRUCT_KIND_CTRL, false));
+    for (uint32_t t = body_start; t < umatch; ++t) {
+      const WorkRec& r = rs[t];
+      if (r.blank || is_label_code(r.code)) out.push(ctx.arena, r);
+      else out.push(ctx.arena, clone_rec_indent(r, static_cast<uint8_t>(r.indent + 1u)));
+    }
+    if (is_do_while) {
+      StrBuf cb;
+      cb.push_c(ctx.arena, "} while ( ");
+      cb.push_str(ctx.arena, do_cond.trim());
+      cb.push_c(ctx.arena, " );");
+      out.push(ctx.arena, make_synth_rec(rs[umatch].orig_idx, ind, cb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+    } else {
+      out.push(ctx.arena, make_synth_rec(rs[umatch].orig_idx, ind, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, false));
+    }
+    for (uint32_t t = match_end + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+    return true;
+  }
+  return false;
+}
+
+// ============================================================================
 // Pass 16 (5): `if (c) goto L; <middle>; L:` & redundant `goto L; L:`
 // ============================================================================
 bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
-  // 5a. Drop ALL redundant `goto L;` immediately before `L:` in one O(N) pass
+  // 5a. Drop ALL redundant `goto L;` separated from `L:` only by blank lines or non-loop/non-else closing `}`
   uint8_t* drop_goto = ctx.arena.alloc_zero<uint8_t>(rs.len ? rs.len : 1u);
   if (!drop_goto) return false;
   bool any_drop = false;
@@ -598,7 +1081,11 @@ bool pass_structure_if_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRe
     Str gl;
     if (!match_goto_stmt(r.code, &gl) || is_preceded_by_braceless_parent(rs.data, i)) continue;
     uint32_t next = i + 1u;
-    while (next < rs.len && rs[next].blank) ++next;
+    while (next < rs.len) {
+      if (rs[next].blank) { ++next; continue; }
+      if (is_non_loop_non_else_close(rs.data, rs.len, next)) { ++next; continue; }
+      break;
+    }
     if (next < rs.len && label_name_of(rs[next].code).eq(gl)) {
       drop_goto[i] = 1u;
       any_drop = true;
@@ -1949,50 +2436,233 @@ bool pass_simplify_switch_gotos(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
 }
 
 // ============================================================================
-// Pass 5f-2: fold Duff's-device `switch` + `do { ... } while (...)`
+// Pass 5f-1b: convert single-scalar-integer-var `if (v == K) goto/return` chains to `switch`
 // ============================================================================
-bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
-  struct RefEntry {
-    Str      label;
-    uint32_t count = 0u;
+bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  AVec<LabelRefCount> refs;
+  collect_goto_ref_counts(ctx.arena, rs, refs);
+
+  struct CaseArm {
+    int64_t val = 0LL;
+    Str     stmt;
   };
-  AVec<RefEntry> refs;
-  auto add_ref = [&](Str lb) {
-    for (uint32_t k = 0u; k < refs.len; ++k) {
-      if (refs[k].label.eq(lb)) { ++refs[k].count; return; }
-    }
-    refs.push(ctx.arena, {lb, 1u});
+  struct RangeGuard {
+    uint8_t op_kind = 0u;
+    uint8_t cast_kind = 0u;
+    int64_t val = 0LL;
   };
-  auto get_ref = [&](Str lb) -> uint32_t {
-    for (uint32_t k = 0u; k < refs.len; ++k) {
-      if (refs[k].label.eq(lb)) return refs[k].count;
+
+  auto try_match_chain = [&](uint32_t start, uint32_t limit, uint8_t ind, bool wrapped,
+                             Str outer_base, int64_t outer_val, bool outer_has_u32_init,
+                             Str* out_ctrl, AVec<CaseArm>& out_cases, Str* out_default, uint32_t* out_end) -> bool {
+    Str ctrl_expr;
+    Str base_var = outer_base;
+    uint8_t eq_cast_kind = 0u;
+    AVec<RangeGuard> rguards;
+    Str range_stmt;
+    uint32_t k = start;
+
+    while (k < limit) {
+      if (rs[k].blank) { ++k; continue; }
+      if (rs[k].indent != ind) break;
+      if (!starts_with_if_paren(rs[k].code) || has_brace_char(rs[k].code)) break;
+      int32_t op = rs[k].code.find_c("(");
+      int32_t cp = (op >= 0) ? match_paren(rs[k].code, static_cast<uint32_t>(op)) : -1;
+      if (cp <= op) break;
+      Str cond = rs[k].code.slice(static_cast<uint32_t>(op) + 1u, static_cast<uint32_t>(cp)).trim();
+      Str tail = rs[k].code.slice(static_cast<uint32_t>(cp) + 1u, rs[k].code.n).trim();
+      uint32_t stmt_end = k;
+      if (tail.empty()) {
+        uint32_t nxt = k + 1u;
+        while (nxt < limit && rs[nxt].blank) ++nxt;
+        if (nxt >= limit || rs[nxt].indent <= ind) break;
+        tail = rs[nxt].code.trim();
+        stmt_end = nxt;
+      }
+      uint32_t after_stmt = stmt_end + 1u;
+      while (after_stmt < limit && rs[after_stmt].blank) ++after_stmt;
+      if (after_stmt < limit && starts_with_kw(rs[after_stmt].code, "else")) break;
+
+      Str gl;
+      bool is_goto_ok = match_goto_stmt(tail, &gl) && lookup_goto_ref_count(refs, gl) == 1u;
+      bool is_ret_ok = is_return_stmt(tail) || is_noreturn_stmt(tail);
+      if (!is_goto_ok && !is_ret_ok) break;
+
+      Str ce, bv;
+      uint8_t ckind = 0u;
+      int64_t val = 0LL;
+      uint8_t opk = parse_scalar_int_cmp(cond, &ce, &bv, &ckind, &val);
+      if (opk == 0u || opk == 2u) break;
+      if (is_decl_ptr_or_float_var(ctx, rs.data, rs.len, bv)) break;
+      if (base_var.empty()) base_var = bv;
+      else if (!base_var.eq(bv)) break;
+
+      if (opk == 1u) {
+        if (ctrl_expr.empty()) {
+          ctrl_expr = ce;
+          eq_cast_kind = ckind;
+        } else if (!ctrl_expr.eq(ce)) {
+          break;
+        }
+        bool dup = (wrapped && val == outer_val);
+        for (uint32_t c = 0u; !dup && c < out_cases.len; ++c) {
+          if (out_cases[c].val == val) dup = true;
+        }
+        if (dup) return false;
+        for (uint32_t rg = 0u; rg < rguards.len; ++rg) {
+          if (eval_range_guard(rguards[rg].op_kind, rguards[rg].cast_kind, val, rguards[rg].val)) {
+            return false;
+          }
+        }
+        out_cases.push(ctx.arena, {val, tail});
+      } else {
+        if (!is_ret_ok) break;
+        if (range_stmt.empty()) range_stmt = tail;
+        else if (!range_stmt.eq(tail)) return false;
+        rguards.push(ctx.arena, {opk, ckind, val});
+      }
+      k = stmt_end + 1u;
     }
-    return 0u;
+
+    uint32_t min_cases = wrapped ? 2u : 3u;
+    if (out_cases.len < min_cases || ctrl_expr.empty()) return false;
+    if (wrapped && eq_cast_kind != 0u && !outer_has_u32_init) return false;
+
+    while (k < limit && rs[k].blank) ++k;
+    if (k >= limit || rs[k].indent != ind) return false;
+    Str fb = rs[k].code.trim();
+    Str fb_gl;
+    bool fb_ok = is_return_stmt(fb) || is_noreturn_stmt(fb) ||
+                 (match_goto_stmt(fb, &fb_gl) && lookup_goto_ref_count(refs, fb_gl) == 1u);
+    if (!fb_ok) return false;
+    if (!range_stmt.empty() && !range_stmt.eq(fb)) return false;
+    if (wrapped) {
+      uint32_t rem = k + 1u;
+      while (rem < limit && rs[rem].blank) ++rem;
+      if (rem != limit) return false;
+    }
+    *out_ctrl = ctrl_expr;
+    *out_default = fb;
+    *out_end = k;
+    return true;
   };
 
   for (uint32_t i = 0u; i < rs.len; ++i) {
-    if (rs[i].blank || rs[i].code.find_c("goto") < 0) continue;
-    Str c = rs[i].code;
-    uint32_t p = 0u;
-    while (p + 4u <= c.n) {
-      int32_t at = c.find_c("goto", p);
-      if (at < 0) break;
-      uint32_t uat = static_cast<uint32_t>(at);
-      bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
-      uint32_t q = uat + 4u;
-      if (lb_ok && q < c.n && is_ws(c.p[q])) {
-        while (q < c.n && is_ws(c.p[q])) ++q;
-        if (q < c.n && is_ident_start(c.p[q])) {
-          uint32_t ls = q;
-          while (q < c.n && is_word(c.p[q])) ++q;
-          uint32_t le = q;
-          while (q < c.n && is_ws(c.p[q])) ++q;
-          if (q < c.n && c.p[q] == ';') add_ref(c.slice(ls, le));
+    if (rs[i].blank || !starts_with_if_paren(rs[i].code)) continue;
+    uint8_t ind = rs[i].indent;
+    if (is_preceded_by_braceless_parent(rs.data, i)) continue;
+
+    // Form 1: Wrapped `if (v != K0) { <chain> <fallback> }` (no else)
+    if (rs[i].code.p[rs[i].code.n - 1u] == '{') {
+      int32_t op = rs[i].code.find_c("(");
+      int32_t cp = (op >= 0) ? match_paren(rs[i].code, static_cast<uint32_t>(op)) : -1;
+      if (cp > op) {
+        Str cond = rs[i].code.slice(static_cast<uint32_t>(op) + 1u, static_cast<uint32_t>(cp)).trim();
+        Str oce, obv;
+        uint8_t ock = 0u;
+        int64_t oval = 0LL;
+        if (parse_scalar_int_cmp(cond, &oce, &obv, &ock, &oval) == 2u &&
+            !is_decl_ptr_or_float_var(ctx, rs.data, rs.len, obv)) {
+          int32_t close = find_block_close(rs.data, rs.len, i);
+          if (close > static_cast<int32_t>(i) + 2) {
+            uint32_t uclose = static_cast<uint32_t>(close);
+            uint32_t after_close = uclose + 1u;
+            while (after_close < rs.len && rs[after_close].blank) ++after_close;
+            if (rs[uclose].code.eq_c("}") &&
+                (after_close >= rs.len || !starts_with_kw(rs[after_close].code, "else"))) {
+              bool has_u32_init = (ock != 0u);
+              if (!has_u32_init && i > 0u) {
+                int32_t p = static_cast<int32_t>(i) - 1;
+                while (p >= 0 && rs[p].blank) --p;
+                if (p >= 0 && rs[p].code.n > obv.n && rs[p].code.slice(0u, obv.n).eq(obv) &&
+                    rs[p].code.find_c("= (uint32_t)") >= 0) {
+                  has_u32_init = true;
+                }
+              }
+              Str ctrl_expr, def_stmt;
+              AVec<CaseArm> cases;
+              uint32_t end_k = 0u;
+              if (try_match_chain(i + 1u, uclose, static_cast<uint8_t>(ind + 1u), true,
+                                  obv, oval, has_u32_init, &ctrl_expr, cases, &def_stmt, &end_k)) {
+                out.reserve(ctx.arena, rs.len + cases.len + 4u);
+                for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
+                StrBuf sh;
+                sh.push_c(ctx.arena, "switch ( ");
+                sh.push_str(ctx.arena, ctrl_expr);
+                sh.push_c(ctx.arena, " ) {");
+                out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, ind, sh.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+                {
+                  StrBuf cb;
+                  cb.push_c(ctx.arena, "case ");
+                  push_i64_dec(cb, ctx.arena, oval);
+                  cb.push_c(ctx.arena, ": break;");
+                  out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, static_cast<uint8_t>(ind + 1u), cb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+                }
+                for (uint32_t c = 0u; c < cases.len; ++c) {
+                  StrBuf cb;
+                  cb.push_c(ctx.arena, "case ");
+                  push_i64_dec(cb, ctx.arena, cases[c].val);
+                  cb.push_c(ctx.arena, ": ");
+                  cb.push_str(ctx.arena, cases[c].stmt);
+                  out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, static_cast<uint8_t>(ind + 1u), cb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+                }
+                {
+                  StrBuf db;
+                  db.push_c(ctx.arena, "default: ");
+                  db.push_str(ctx.arena, def_stmt);
+                  out.push(ctx.arena, make_synth_rec(rs[end_k].orig_idx, static_cast<uint8_t>(ind + 1u), db.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+                }
+                out.push(ctx.arena, make_synth_rec(rs[uclose].orig_idx, ind, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, false));
+                for (uint32_t t = uclose + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+                return true;
+              }
+            }
+          }
         }
       }
-      p = uat + 4u;
+      continue;
+    }
+
+    // Form 2: Flat `if (v == K) goto/ret; ... <fallback>`
+    Str ctrl_expr, def_stmt;
+    AVec<CaseArm> cases;
+    uint32_t end_k = 0u;
+    if (try_match_chain(i, rs.len, ind, false, {nullptr, 0u}, 0LL, true, &ctrl_expr, cases, &def_stmt, &end_k)) {
+      out.reserve(ctx.arena, rs.len + cases.len + 4u);
+      for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
+      StrBuf sh;
+      sh.push_c(ctx.arena, "switch ( ");
+      sh.push_str(ctx.arena, ctrl_expr);
+      sh.push_c(ctx.arena, " ) {");
+      out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, ind, sh.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+      for (uint32_t c = 0u; c < cases.len; ++c) {
+        StrBuf cb;
+        cb.push_c(ctx.arena, "case ");
+        push_i64_dec(cb, ctx.arena, cases[c].val);
+        cb.push_c(ctx.arena, ": ");
+        cb.push_str(ctx.arena, cases[c].stmt);
+        out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, static_cast<uint8_t>(ind + 1u), cb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+      }
+      {
+        StrBuf db;
+        db.push_c(ctx.arena, "default: ");
+        db.push_str(ctx.arena, def_stmt);
+        out.push(ctx.arena, make_synth_rec(rs[end_k].orig_idx, static_cast<uint8_t>(ind + 1u), db.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+      }
+      out.push(ctx.arena, make_synth_rec(rs[end_k].orig_idx, ind, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, false));
+      for (uint32_t t = end_k + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+      return true;
     }
   }
+  return false;
+}
+
+// ============================================================================
+// Pass 5f-2: fold Duff's-device `switch` + `do`/`while(1)`/`L: ... goto L;`
+// ============================================================================
+bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  AVec<LabelRefCount> refs;
+  collect_goto_ref_counts(ctx.arena, rs, refs);
 
   for (uint32_t i = 0u; i < rs.len; ++i) {
     const WorkRec& hdr = rs[i];
@@ -2023,6 +2693,8 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
     AVec<Str> break_cases;
     AVec<GotoCaseGroup> goto_cases;
     AVec<uint32_t> default_arms;
+    Str default_goto_lbl;
+    int32_t default_goto_arm = -1;
     bool valid_sw = true;
 
     for (uint32_t k = body_start; k < usw_end; ++k) {
@@ -2041,7 +2713,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
           continue;
         }
         Str gl;
-        if (match_goto_stmt(stmt, &gl) && get_ref(gl) == 1u) {
+        if (match_goto_stmt(stmt, &gl) && lookup_goto_ref_count(refs, gl) == 1u) {
           int32_t gi = -1;
           for (uint32_t g = 0u; g < goto_cases.len; ++g) {
             if (goto_cases[g].label.eq(gl)) { gi = static_cast<int32_t>(g); break; }
@@ -2064,39 +2736,297 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
           default_arms.push(ctx.arena, k);
           continue;
         }
+        Str dgl;
+        if (default_goto_arm < 0 && match_goto_stmt(stmt, &dgl)) {
+          default_goto_lbl = dgl;
+          default_goto_arm = static_cast<int32_t>(k);
+          default_arms.push(ctx.arena, k);
+          continue;
+        }
       }
       valid_sw = false;
       break;
     }
     if (!valid_sw || goto_cases.len < 2u || default_arms.len == 0u) continue;
 
-    // Immediately after sw_end must be `do {` (or Allman `do` + `{`) at same indent
-    uint32_t do_start = usw_end + 1u;
-    while (do_start < rs.len && rs[do_start].blank) ++do_start;
-    if (do_start >= rs.len) continue;
-    const WorkRec& do_hdr = rs[do_start];
-    if (do_hdr.indent != ind) continue;
-    uint32_t do_body_start = do_start + 1u;
-    if (do_hdr.code.eq_c("do")) {
-      if (do_body_start >= rs.len || !rs[do_body_start].code.eq_c("{") || rs[do_body_start].indent != ind) continue;
-      ++do_body_start;
-    } else if (!do_hdr.code.eq_c("do {")) {
+    auto check_default_goto_exit = [&](uint32_t after_idx) -> bool {
+      if (default_goto_arm < 0) return true;
+      uint32_t nxt = after_idx;
+      while (nxt < rs.len) {
+        if (rs[nxt].blank) { ++nxt; continue; }
+        if (is_non_loop_non_else_close(rs.data, rs.len, nxt)) { ++nxt; continue; }
+        break;
+      }
+      return nxt < rs.len && label_name_of(rs[nxt].code).eq(default_goto_lbl);
+    };
+
+    uint32_t after_sw = usw_end + 1u;
+    while (after_sw < rs.len && rs[after_sw].blank) ++after_sw;
+    if (after_sw >= rs.len) continue;
+
+    // Shape 1: Direct `do { ... } while (...);` or `while ( 1 ) { ... }`
+    uint32_t loop_start = after_sw;
+    uint32_t loop_body_start = loop_start + 1u;
+    int32_t loop_end = -1;
+    bool is_direct_do = false;
+    bool is_direct_w1 = false;
+    if (rs[loop_start].indent == ind) {
+      if (rs[loop_start].code.eq_c("do")) {
+        if (loop_body_start < rs.len && rs[loop_body_start].code.eq_c("{") && rs[loop_body_start].indent == ind) {
+          ++loop_body_start;
+          is_direct_do = true;
+        }
+      } else if (rs[loop_start].code.eq_c("do {")) {
+        is_direct_do = true;
+      } else if (is_while_one(rs[loop_start].code) && rs[loop_start].code.p[rs[loop_start].code.n - 1u] == '{') {
+        is_direct_w1 = true;
+      }
+    }
+
+    if (is_direct_do || is_direct_w1) {
+      if (is_direct_do) {
+        for (uint32_t k = loop_body_start; k < rs.len; ++k) {
+          if (rs[k].indent == ind && rs[k].code.starts_with_c("}") && rs[k].code.find_c("while") >= 0) {
+            loop_end = static_cast<int32_t>(k);
+            break;
+          }
+        }
+      } else {
+        loop_end = find_block_close(rs.data, rs.len, loop_start);
+      }
+      if (loop_end >= 0) {
+        uint32_t uloop_end = static_cast<uint32_t>(loop_end);
+        if (!check_default_goto_exit(uloop_end + 1u)) continue;
+        bool has_nested_sw = false;
+        uint32_t found_cnt = 0u;
+        int32_t body_depth = 0;
+        for (uint32_t k = loop_body_start; k < uloop_end; ++k) {
+          Str c = rs[k].code;
+          if (c.empty()) continue;
+          if (starts_with_kw(c, "switch")) { has_nested_sw = true; break; }
+          if (c.p[0] == '}' && body_depth > 0) --body_depth;
+          if (body_depth == 0) {
+            Str lb = label_name_of(c);
+            if (!lb.empty()) {
+              for (uint32_t g = 0u; g < goto_cases.len; ++g) {
+                if (goto_cases[g].label.eq(lb)) {
+                  if (goto_cases[g].found_pos < 0) ++found_cnt;
+                  goto_cases[g].found_pos = static_cast<int32_t>(k);
+                }
+              }
+            }
+          }
+          if (c.p[c.n - 1u] == '{') ++body_depth;
+        }
+        if (!has_nested_sw && found_cnt == goto_cases.len) {
+          out.reserve(ctx.arena, rs.len + break_cases.len + goto_cases.len * 2u);
+          for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
+          out.push(ctx.arena, hdr);
+          if (allman_sw) out.push(ctx.arena, rs[i + 1u]);
+          for (uint32_t d = 0u; d < default_arms.len; ++d) {
+            if (static_cast<int32_t>(default_arms[d]) == default_goto_arm) {
+              out.push(ctx.arena, clone_rec_code(rs[default_arms[d]], str_c("default: break;")));
+            } else {
+              out.push(ctx.arena, rs[default_arms[d]]);
+            }
+          }
+          for (uint32_t b = 0u; b < break_cases.len; ++b) {
+            out.push(ctx.arena, make_synth_rec(hdr.orig_idx, static_cast<uint8_t>(ind + 1u), break_cases[b], -1, HEX_STRUCT_KIND_CTRL, false));
+          }
+          for (uint32_t k = loop_start; k <= uloop_end; ++k) {
+            const WorkRec& r = rs[k];
+            Str lb = label_name_of(r.code);
+            if (!lb.empty()) {
+              int32_t gi = -1;
+              for (uint32_t g = 0u; g < goto_cases.len; ++g) {
+                if (goto_cases[g].label.eq(lb)) { gi = static_cast<int32_t>(g); break; }
+              }
+              if (gi >= 0) {
+                const GotoCaseGroup& grp = goto_cases[static_cast<uint32_t>(gi)];
+                for (uint32_t cl = 0u; cl < grp.case_lbls.len; ++cl) {
+                  out.push(ctx.arena, make_synth_rec(r.orig_idx, static_cast<uint8_t>(ind + 1u), grp.case_lbls[cl], -1, HEX_STRUCT_KIND_CTRL, false));
+                }
+                continue;
+              }
+            }
+            out.push(ctx.arena, r.blank ? r : clone_rec_indent(r, static_cast<uint8_t>(r.indent + 1u)));
+          }
+          out.push(ctx.arena, rs[usw_end]);
+          for (uint32_t t = uloop_end + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+          return true;
+        }
+      }
       continue;
     }
 
+    // Shape 1b: Bare backward-goto Duff loop immediately after switch (`L_head: <body> goto L_head;`)
+    // where interior labels are exclusively targeted by this switch's goto_cases.
+    {
+      Str head_lb = label_name_of(rs[after_sw].code);
+      if (!head_lb.empty() && lookup_goto_ref_count(refs, head_lb) == 1u) {
+        int32_t back_idx = -1;
+        int32_t bd = 0;
+        bool ok_bare = true;
+        uint32_t found_cnt = 0u;
+        for (uint32_t k = after_sw + 1u; k < rs.len; ++k) {
+          if (rs[k].blank) continue;
+          Str c = rs[k].code;
+          if (!is_label_code(c) && rs[k].indent < ind) { ok_bare = false; break; }
+          if (bd == 0 && rs[k].indent == ind) {
+            Str gl;
+            if (match_goto_stmt(c, &gl) && gl.eq(head_lb) && !is_preceded_by_braceless_parent(rs.data, k)) {
+              back_idx = static_cast<int32_t>(k);
+              break;
+            }
+            if ((!c.empty() && c.p[0] == '}') || is_case_or_default_line(c) || is_simple_decl_code(c) ||
+                starts_with_kw(c, "switch")) {
+              ok_bare = false;
+              break;
+            }
+          }
+          if (bd == 0) {
+            Str lb = label_name_of(c);
+            if (!lb.empty()) {
+              for (uint32_t g = 0u; g < goto_cases.len; ++g) {
+                if (goto_cases[g].label.eq(lb)) {
+                  if (goto_cases[g].found_pos < 0) ++found_cnt;
+                  goto_cases[g].found_pos = static_cast<int32_t>(k);
+                }
+              }
+            }
+          }
+          for (uint32_t p = 0u; p < c.n; ++p) {
+            if (c.p[p] == '{') ++bd;
+            else if (c.p[p] == '}') --bd;
+          }
+          if (bd < 0) { ok_bare = false; break; }
+        }
+        if (ok_bare && back_idx > static_cast<int32_t>(after_sw) + 1 && bd == 0 &&
+            found_cnt == goto_cases.len &&
+            check_default_goto_exit(static_cast<uint32_t>(back_idx) + 1u) &&
+            !has_uncaptured_break_or_continue(rs.data, after_sw + 1u, static_cast<uint32_t>(back_idx), true, true)) {
+          uint32_t uback = static_cast<uint32_t>(back_idx);
+          out.reserve(ctx.arena, rs.len + break_cases.len + goto_cases.len * 2u + 4u);
+          for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
+          out.push(ctx.arena, hdr);
+          if (allman_sw) out.push(ctx.arena, rs[i + 1u]);
+          for (uint32_t d = 0u; d < default_arms.len; ++d) {
+            if (static_cast<int32_t>(default_arms[d]) == default_goto_arm) {
+              out.push(ctx.arena, clone_rec_code(rs[default_arms[d]], str_c("default: break;")));
+            } else {
+              out.push(ctx.arena, rs[default_arms[d]]);
+            }
+          }
+          for (uint32_t b = 0u; b < break_cases.len; ++b) {
+            out.push(ctx.arena, make_synth_rec(hdr.orig_idx, static_cast<uint8_t>(ind + 1u), break_cases[b], -1, HEX_STRUCT_KIND_CTRL, false));
+          }
+          out.push(ctx.arena, make_synth_rec(rs[after_sw].orig_idx, static_cast<uint8_t>(ind + 1u), str_c("while ( 1 ) {"), -1, HEX_STRUCT_KIND_CTRL, false));
+          for (uint32_t k = after_sw + 1u; k < uback; ++k) {
+            const WorkRec& r = rs[k];
+            Str lb = label_name_of(r.code);
+            if (!lb.empty()) {
+              int32_t gi = -1;
+              for (uint32_t g = 0u; g < goto_cases.len; ++g) {
+                if (goto_cases[g].label.eq(lb)) { gi = static_cast<int32_t>(g); break; }
+              }
+              if (gi >= 0) {
+                const GotoCaseGroup& grp = goto_cases[static_cast<uint32_t>(gi)];
+                for (uint32_t cl = 0u; cl < grp.case_lbls.len; ++cl) {
+                  out.push(ctx.arena, make_synth_rec(r.orig_idx, static_cast<uint8_t>(ind + 1u), grp.case_lbls[cl], -1, HEX_STRUCT_KIND_CTRL, false));
+                }
+                continue;
+              }
+            }
+            out.push(ctx.arena, r.blank ? r : clone_rec_indent(r, static_cast<uint8_t>(r.indent + 2u)));
+          }
+          out.push(ctx.arena, make_synth_rec(rs[uback].orig_idx, static_cast<uint8_t>(ind + 1u), str_c("}"), -1, HEX_STRUCT_KIND_CTRL, false));
+          out.push(ctx.arena, rs[usw_end]);
+          for (uint32_t t = uback + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+          return true;
+        }
+      }
+    }
+
+    // Shape 2: Peeled straight-line statements + guarded `if (cond) { [L_head:] do { ... } while (...); }`
+    int32_t guard_if = -1;
+    bool peel_ok = true;
+    uint32_t peel_stmts = 0u;
+    for (uint32_t k = after_sw; k < rs.len && peel_stmts <= 24u; ++k) {
+      if (rs[k].blank) continue;
+      if (rs[k].indent != ind) { peel_ok = false; break; }
+      Str c = rs[k].code;
+      if (starts_with_if_paren(c) && c.p[c.n - 1u] == '{') {
+        guard_if = static_cast<int32_t>(k);
+        break;
+      }
+      if (has_brace_char(c) || is_ctrl_kw_line(c) || is_case_or_default_line(c) ||
+          is_label_code(c) || is_simple_decl_code(c) ||
+          line_has_kw_token(c, "break") || line_has_kw_token(c, "continue") || line_has_kw_token(c, "switch")) {
+        peel_ok = false;
+        break;
+      }
+      ++peel_stmts;
+    }
+    if (!peel_ok || guard_if < 0) continue;
+    uint32_t uguard_if = static_cast<uint32_t>(guard_if);
+    int32_t guard_close = find_block_close(rs.data, rs.len, uguard_if);
+    if (guard_close < 0) continue;
+    uint32_t uguard_close = static_cast<uint32_t>(guard_close);
+    uint32_t after_guard = uguard_close + 1u;
+    while (after_guard < rs.len && rs[after_guard].blank) ++after_guard;
+    if (!rs[uguard_close].code.eq_c("}") ||
+        (after_guard < rs.len && starts_with_kw(rs[after_guard].code, "else"))) continue;
+    if (!check_default_goto_exit(uguard_close + 1u)) continue;
+
+    uint32_t cur_k = uguard_if + 1u;
+    while (cur_k < uguard_close && rs[cur_k].blank) ++cur_k;
+    int32_t head_lbl_idx = -1;
+    Str head_lbl;
+    if (cur_k < uguard_close) {
+      Str lb = label_name_of(rs[cur_k].code);
+      if (!lb.empty()) {
+        head_lbl_idx = static_cast<int32_t>(cur_k);
+        head_lbl = lb;
+        ++cur_k;
+        while (cur_k < uguard_close && rs[cur_k].blank) ++cur_k;
+      }
+    }
+    if (cur_k >= uguard_close || rs[cur_k].indent != static_cast<uint8_t>(ind + 1u)) continue;
+    uint32_t do_start = cur_k;
+    uint32_t do_body_start = do_start + 1u;
+    if (rs[do_start].code.eq_c("do")) {
+      if (do_body_start >= uguard_close || !rs[do_body_start].code.eq_c("{") ||
+          rs[do_body_start].indent != static_cast<uint8_t>(ind + 1u)) continue;
+      ++do_body_start;
+    } else if (!rs[do_start].code.eq_c("do {")) {
+      continue;
+    }
     int32_t do_end = -1;
-    for (uint32_t k = do_body_start; k < rs.len; ++k) {
-      if (rs[k].indent == ind && rs[k].code.starts_with_c("}") && rs[k].code.find_c("while") >= 0) {
+    for (uint32_t k = do_body_start; k < uguard_close; ++k) {
+      if (rs[k].indent == static_cast<uint8_t>(ind + 1u) &&
+          rs[k].code.starts_with_c("}") && rs[k].code.find_c("while") >= 0) {
         do_end = static_cast<int32_t>(k);
         break;
       }
     }
     if (do_end < 0) continue;
     uint32_t udo_end = static_cast<uint32_t>(do_end);
+    bool tail_blank = true;
+    for (uint32_t k = udo_end + 1u; k < uguard_close; ++k) {
+      if (!rs[k].blank) { tail_blank = false; break; }
+    }
+    if (!tail_blank) continue;
 
-    // Verify EVERY target label appears at braceDepth == 0 inside the do body, with no nested switch
     bool has_nested_sw = false;
     uint32_t found_cnt = 0u;
+    if (head_lbl_idx >= 0) {
+      for (uint32_t g = 0u; g < goto_cases.len; ++g) {
+        if (goto_cases[g].label.eq(head_lbl)) {
+          if (goto_cases[g].found_pos < 0) ++found_cnt;
+          goto_cases[g].found_pos = head_lbl_idx;
+        }
+      }
+    }
     int32_t body_depth = 0;
     for (uint32_t k = do_body_start; k < udo_end; ++k) {
       Str c = rs[k].code;
@@ -2122,11 +3052,17 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
     for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
     out.push(ctx.arena, hdr);
     if (allman_sw) out.push(ctx.arena, rs[i + 1u]);
-    for (uint32_t d = 0u; d < default_arms.len; ++d) out.push(ctx.arena, rs[default_arms[d]]);
+    for (uint32_t d = 0u; d < default_arms.len; ++d) {
+      if (static_cast<int32_t>(default_arms[d]) == default_goto_arm) {
+        out.push(ctx.arena, clone_rec_code(rs[default_arms[d]], str_c("default: break;")));
+      } else {
+        out.push(ctx.arena, rs[default_arms[d]]);
+      }
+    }
     for (uint32_t b = 0u; b < break_cases.len; ++b) {
       out.push(ctx.arena, make_synth_rec(hdr.orig_idx, static_cast<uint8_t>(ind + 1u), break_cases[b], -1, HEX_STRUCT_KIND_CTRL, false));
     }
-    for (uint32_t k = do_start; k <= udo_end; ++k) {
+    for (uint32_t k = after_sw; k <= uguard_close; ++k) {
       const WorkRec& r = rs[k];
       Str lb = label_name_of(r.code);
       if (!lb.empty()) {
@@ -2137,7 +3073,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
         if (gi >= 0) {
           const GotoCaseGroup& grp = goto_cases[static_cast<uint32_t>(gi)];
           for (uint32_t cl = 0u; cl < grp.case_lbls.len; ++cl) {
-            out.push(ctx.arena, make_synth_rec(r.orig_idx, static_cast<uint8_t>(ind + 1u), grp.case_lbls[cl], -1, HEX_STRUCT_KIND_CTRL, false));
+            out.push(ctx.arena, make_synth_rec(r.orig_idx, static_cast<uint8_t>(ind + 2u), grp.case_lbls[cl], -1, HEX_STRUCT_KIND_CTRL, false));
           }
           continue;
         }
@@ -2145,7 +3081,7 @@ bool pass_fold_switch_into_do_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
       out.push(ctx.arena, r.blank ? r : clone_rec_indent(r, static_cast<uint8_t>(r.indent + 1u)));
     }
     out.push(ctx.arena, rs[usw_end]);
-    for (uint32_t t = udo_end + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+    for (uint32_t t = uguard_close + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
     return true;
   }
   return false;
@@ -2176,6 +3112,105 @@ bool pass_drop_dead_after_noreturn(StructCtx& ctx, const AVec<WorkRec>& rs, AVec
     if (!drop[i]) out.push(ctx.arena, rs[i]);
   }
   return true;
+}
+
+// ============================================================================
+// Pass 5g-2: hoist non-loop return tail out of `while ( 1 ) { ... }`
+// ============================================================================
+bool pass_hoist_loop_return_tail(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  for (uint32_t i = 0u; i < rs.len; ++i) {
+    const WorkRec& hdr = rs[i];
+    if (hdr.blank || hdr.code.empty() || hdr.code.p[hdr.code.n - 1u] != '{' || !is_while_one(hdr.code)) continue;
+    int32_t close = find_block_close(rs.data, rs.len, i);
+    if (close < 0) continue;
+    uint32_t uclose = static_cast<uint32_t>(close);
+    uint8_t ind = hdr.indent;
+
+    // Mandatory safety: NO top-level `break;` anywhere in the `while ( 1 )` body.
+    if (has_uncaptured_break_or_continue(rs.data, i + 1u, uclose, true, false)) continue;
+
+    int32_t last_k = static_cast<int32_t>(uclose) - 1;
+    while (last_k > static_cast<int32_t>(i) && rs[last_k].blank) --last_k;
+    if (last_k <= static_cast<int32_t>(i)) continue;
+    if (rs[last_k].indent != static_cast<uint8_t>(ind + 1u)) continue;
+    if (!is_return_stmt(rs[last_k].code) && !is_noreturn_stmt(rs[last_k].code)) continue;
+
+    int32_t last_cont = -1;
+    int32_t bd = 0;
+    for (uint32_t k = i + 1u; k < uclose; ++k) {
+      if (rs[k].blank) continue;
+      Str c = rs[k].code;
+      if (!c.empty() && c.p[0] == '}' && bd > 0) --bd;
+      if (bd == 0 && line_has_kw_token(c, "continue")) {
+        last_cont = static_cast<int32_t>(k);
+      }
+      if (!c.empty() && c.p[c.n - 1u] == '{') ++bd;
+    }
+    if (last_cont < 0 || static_cast<uint32_t>(last_cont) >= static_cast<uint32_t>(last_k)) continue;
+
+    uint32_t after_cont = static_cast<uint32_t>(last_cont) + 1u;
+    while (after_cont < uclose && rs[after_cont].blank) ++after_cont;
+    if (after_cont >= uclose) continue;
+
+    uint32_t tail_start = after_cont;
+    int32_t tbd = 0;
+    for (uint32_t k = after_cont; k < uclose; ++k) {
+      if (rs[k].blank) continue;
+      Str c = rs[k].code;
+      if (!c.empty() && c.p[0] == '}' && tbd > 0) --tbd;
+      if (tbd == 0 && !label_name_of(c).empty()) {
+        tail_start = k;
+        break;
+      }
+      if (!c.empty() && c.p[c.n - 1u] == '{') ++tbd;
+    }
+
+    if (has_uncaptured_break_or_continue(rs.data, tail_start, uclose, true, true)) continue;
+    int32_t tail_bd = 0;
+    bool tail_safe = true;
+    for (uint32_t k = tail_start; k < uclose; ++k) {
+      if (rs[k].blank) continue;
+      Str c = rs[k].code;
+      for (uint32_t p = 0u; p < c.n; ++p) {
+        if (c.p[p] == '{') ++tail_bd;
+        else if (c.p[p] == '}') --tail_bd;
+      }
+      if (tail_bd < 0) { tail_safe = false; break; }
+      if (c.find_c("goto") >= 0) {
+        uint32_t p = 0u;
+        while (p + 4u <= c.n) {
+          int32_t at = c.find_c("goto", p);
+          if (at < 0) break;
+          uint32_t uat = static_cast<uint32_t>(at);
+          uint32_t q = uat + 4u;
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          uint32_t ls = q;
+          while (q < c.n && is_word(c.p[q])) ++q;
+          Str gl = c.slice(ls, q);
+          for (uint32_t m = i + 1u; m < tail_start; ++m) {
+            if (!rs[m].blank && label_name_of(rs[m].code).eq(gl)) { tail_safe = false; break; }
+          }
+          if (!tail_safe) break;
+          p = uat + 4u;
+        }
+        if (!tail_safe) break;
+      }
+    }
+    if (!tail_safe || tail_bd != 0) continue;
+
+    out.reserve(ctx.arena, rs.len + 2u);
+    for (uint32_t t = 0u; t < tail_start; ++t) out.push(ctx.arena, rs[t]);
+    out.push(ctx.arena, make_synth_rec(rs[tail_start].orig_idx, static_cast<uint8_t>(ind + 1u), str_c("break;"), -1, HEX_STRUCT_KIND_CTRL, false));
+    out.push(ctx.arena, rs[uclose]);
+    for (uint32_t t = tail_start; t < uclose; ++t) {
+      const WorkRec& r = rs[t];
+      if (r.blank || is_label_code(r.code) || r.indent == 0u) out.push(ctx.arena, r);
+      else out.push(ctx.arena, clone_rec_indent(r, static_cast<uint8_t>(r.indent - 1u)));
+    }
+    for (uint32_t t = uclose + 1u; t < rs.len; ++t) out.push(ctx.arena, rs[t]);
+    return true;
+  }
+  return false;
 }
 
 // ============================================================================
@@ -2301,6 +3336,127 @@ bool pass_loop_goto_to_break_continue(StructCtx& ctx, const AVec<WorkRec>& rs, A
     }
   }
   return modified;
+}
+
+// ============================================================================
+// Pass 19b: inline short 1-2 stmt side-effect-free trampoline blocks (`L_t: x = y; goto L_dst;`)
+// ============================================================================
+bool pass_inline_short_trampoline(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkRec>& out) {
+  AVec<LabelRefCount> refs;
+  collect_goto_ref_counts(ctx.arena, rs, refs);
+
+  struct TrampInfo {
+    Str      lbl;
+    Str      dst;
+    uint32_t stmts[2];
+    uint32_t stmt_cnt = 0u;
+  };
+  AVec<TrampInfo> tramps;
+
+  for (uint32_t i = 0u; i < rs.len; ++i) {
+    if (rs[i].blank) continue;
+    Str lb = label_name_of(rs[i].code);
+    if (lb.empty()) continue;
+    uint32_t rc = lookup_goto_ref_count(refs, lb);
+    if (rc == 0u || rc > 4u) continue;
+    uint32_t k = i + 1u;
+    TrampInfo ti{};
+    ti.lbl = lb;
+    while (k < rs.len && ti.stmt_cnt < 2u) {
+      if (rs[k].blank) { ++k; continue; }
+      if (!is_pure_trampoline_stmt(rs[k].code)) break;
+      ti.stmts[ti.stmt_cnt++] = k;
+      ++k;
+    }
+    while (k < rs.len && rs[k].blank) ++k;
+    if (ti.stmt_cnt == 0u || k >= rs.len) continue;
+    Str dst;
+    if (!match_goto_stmt(rs[k].code, &dst) || dst.eq(lb)) continue;
+    tramps.push(ctx.arena, ti);
+    tramps[tramps.len - 1u].dst = dst;
+  }
+  if (tramps.len == 0u) return false;
+
+  for (uint32_t t = 0u; t < tramps.len; ++t) {
+    bool dst_is_tramp = false;
+    for (uint32_t u = 0u; u < tramps.len; ++u) {
+      if (tramps[u].lbl.eq(tramps[t].dst)) { dst_is_tramp = true; break; }
+    }
+    if (dst_is_tramp) continue;
+
+    const TrampInfo& ti = tramps[t];
+    for (uint32_t i = 0u; i < rs.len; ++i) {
+      if (rs[i].blank || rs[i].code.find_c("goto") < 0) continue;
+      Str gl;
+      if (match_goto_stmt(rs[i].code, &gl) && gl.eq(ti.lbl)) {
+        bool braceless_parent = is_preceded_by_braceless_parent(rs.data, i);
+        if (braceless_parent) {
+          int32_t p = static_cast<int32_t>(i) - 1;
+          while (p >= 0 && rs[p].blank) --p;
+          if (p < 0 || !starts_with_if_paren(rs[p].code) || has_brace_char(rs[p].code)) continue;
+          uint32_t up = static_cast<uint32_t>(p);
+          out.reserve(ctx.arena, rs.len + ti.stmt_cnt + 3u);
+          for (uint32_t m = 0u; m < up; ++m) out.push(ctx.arena, rs[m]);
+          StrBuf ih;
+          ih.push_str(ctx.arena, rs[up].code);
+          ih.push_c(ctx.arena, " {");
+          out.push(ctx.arena, clone_rec_code(rs[up], ih.view()));
+          for (uint32_t s = 0u; s < ti.stmt_cnt; ++s) {
+            out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, rs[i].indent, rs[ti.stmts[s]].code, -1, HEX_STRUCT_KIND_STMT, false));
+          }
+          StrBuf gb;
+          gb.push_c(ctx.arena, "goto ");
+          gb.push_str(ctx.arena, ti.dst);
+          gb.push_ch(ctx.arena, ';');
+          out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, rs[i].indent, gb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+          out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, rs[up].indent, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, false));
+          for (uint32_t m = i + 1u; m < rs.len; ++m) out.push(ctx.arena, rs[m]);
+          return true;
+        } else {
+          out.reserve(ctx.arena, rs.len + ti.stmt_cnt + 1u);
+          for (uint32_t m = 0u; m < i; ++m) out.push(ctx.arena, rs[m]);
+          for (uint32_t s = 0u; s < ti.stmt_cnt; ++s) {
+            out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, rs[i].indent, rs[ti.stmts[s]].code, -1, HEX_STRUCT_KIND_STMT, false));
+          }
+          StrBuf gb;
+          gb.push_c(ctx.arena, "goto ");
+          gb.push_str(ctx.arena, ti.dst);
+          gb.push_ch(ctx.arena, ';');
+          out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, rs[i].indent, gb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+          for (uint32_t m = i + 1u; m < rs.len; ++m) out.push(ctx.arena, rs[m]);
+          return true;
+        }
+      }
+      if (starts_with_if_paren(rs[i].code) && !has_brace_char(rs[i].code)) {
+        int32_t op = rs[i].code.find_c("(");
+        int32_t cp = (op >= 0) ? match_paren(rs[i].code, static_cast<uint32_t>(op)) : -1;
+        if (cp > op) {
+          Str tail = rs[i].code.slice(static_cast<uint32_t>(cp) + 1u, rs[i].code.n).trim();
+          if (match_goto_stmt(tail, &gl) && gl.eq(ti.lbl)) {
+            out.reserve(ctx.arena, rs.len + ti.stmt_cnt + 3u);
+            for (uint32_t m = 0u; m < i; ++m) out.push(ctx.arena, rs[m]);
+            StrBuf ih;
+            ih.push_str(ctx.arena, rs[i].code.slice(0u, static_cast<uint32_t>(cp) + 1u));
+            ih.push_c(ctx.arena, " {");
+            out.push(ctx.arena, clone_rec_code(rs[i], ih.view()));
+            uint8_t body_ind = static_cast<uint8_t>(rs[i].indent + 1u);
+            for (uint32_t s = 0u; s < ti.stmt_cnt; ++s) {
+              out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, body_ind, rs[ti.stmts[s]].code, -1, HEX_STRUCT_KIND_STMT, false));
+            }
+            StrBuf gb;
+            gb.push_c(ctx.arena, "goto ");
+            gb.push_str(ctx.arena, ti.dst);
+            gb.push_ch(ctx.arena, ';');
+            out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, body_ind, gb.view(), -1, HEX_STRUCT_KIND_CTRL, false));
+            out.push(ctx.arena, make_synth_rec(rs[i].orig_idx, rs[i].indent, str_c("}"), -1, HEX_STRUCT_KIND_CTRL, false));
+            for (uint32_t m = i + 1u; m < rs.len; ++m) out.push(ctx.arena, rs[m]);
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 // ============================================================================
@@ -2484,6 +3640,7 @@ int32_t hex_struct_loops(struct HexStructFuncArgs* args) {
     run_pass(flags.has_else,                                          hex_struct::pass_canonicalize_if_else);
     run_pass(flags.has_if,                                            hex_struct::pass_merge_nested_if);
     run_pass(flags.has_goto,                                          hex_struct::pass_drop_dead_after_noreturn);
+    run_pass(flags.has_while_one && flags.has_continue && flags.has_return, hex_struct::pass_hoist_loop_return_tail);
     run_pass(flags.has_goto && (flags.has_while || flags.has_do || flags.has_for), hex_struct::pass_loop_goto_to_break_continue);
     run_pass(flags.has_while_one,                                     hex_struct::pass_simplify_while_one);
     run_pass(flags.has_while,                                         hex_struct::pass_while_to_for);
@@ -2494,12 +3651,15 @@ int32_t hex_struct_loops(struct HexStructFuncArgs* args) {
     run_pass(flags.has_else && flags.has_return,                      hex_struct::pass_push_return_into_closed_if_else);
     run_pass(flags.has_if,                                            hex_struct::pass_invert_early_exit);
     run_pass(!ctx.skip_flatten_else && flags.has_else,                hex_struct::pass_flatten_early_return_else);
+    run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_backward_goto_to_loop);
     run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_structure_if_goto);
     run_pass(flags.has_if,                                            hex_struct::pass_merge_consecutive_if_jump);
     run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_inline_return_goto);
     run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_move_single_ref_return_block);
     run_pass(flags.has_switch,                                        hex_struct::pass_simplify_switch_gotos);
-    run_pass(flags.has_switch && flags.has_do,                        hex_struct::pass_fold_switch_into_do_loop);
+    run_pass(flags.has_if && flags.has_goto,                          hex_struct::pass_if_chain_to_switch);
+    run_pass(flags.has_switch && (flags.has_do || flags.has_while_one || flags.has_label), hex_struct::pass_fold_switch_into_do_loop);
+    run_pass(flags.has_goto && flags.has_label,                       hex_struct::pass_inline_short_trampoline);
     run_pass(flags.has_label,                                         hex_struct::pass_remove_unused_labels);
 
     if (ctx.arena.oom) return -HEX_ERR_OOM;

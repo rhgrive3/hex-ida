@@ -640,7 +640,7 @@ int mix(uint64 a1, uint64 a2)
 }`);
   assert.match(out, /\(unsigned __int128\)0x100000001ULL << 64/, 'the shift must stay 128 bits wide');
   // the 64-bit product is shifted before it is cut to 32 bits
-  assert.match(out, /\(\(unsigned __int64\)a1 \* [^;]*\) >> 35/);
+  assert.match(out, /\(?\(unsigned __int64\)a1 \* [^;]*\)? >> 35/);
 });
 
 test('a reused register becomes one variable per value', () => {
@@ -727,9 +727,9 @@ test('liftReexecutableText merges parameter copies, renames locals, and preserve
   // Parameter copies merged and locals renamed to v1..vN with standard C types
   assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
   assert.match(code, /^\s*uint32_t v1; \/\/ x8$/m);
-  // Standard C pointer casts and (uintptr_t) preserved; no IDA-only types
-  assert.match(code, /\*\(uint32_t \*\)\(uintptr_t\)a1/);
-  assert.match(code, /\*\(uint64 \*\)\(\(uintptr_t\)a1 \+ 8\)/);
+  // Standard C pointer casts preserved (redundant LP64 (uintptr_t) on uint64 stripped); no IDA-only types
+  assert.match(code, /\*\(uint32_t \*\)(?:\(uintptr_t\))?a1/);
+  assert.match(code, /\*\(uint64 \*\)\((?:\(uintptr_t\))?a1 \+ 8\)/);
   assert.doesNotMatch(code, /_DWORD|_QWORD|__int64|unsigned __int8/);
 });
 
@@ -767,7 +767,7 @@ uint64 main_fn(uint64 a1)
   assert.match(code, /^#ifndef __HEX_UNUSED$/m);
   assert.match(code, /^static uint64 global_flag = 0ULL;$/m);
   assert.match(code, /^uint64 main_fn\(uint64 a1\)$/m);
-  assert.match(code, /\(uint64\)\(uintptr_t\)malloc\(\(size_t\)a1\)/);
+  assert.match(code, /(?:\(uint64\))?\(uintptr_t\)malloc\(\(size_t\)a1\)/);
   assert.doesNotMatch(code, /helper functions shown on their own pages/);
   assert.doesNotMatch(code, /vaddq_u32|vaddvq_u32/);
   assert.doesNotMatch(code, /^\s*(?:uint64 x\d+|double d\d+|uint128 q\d+) = /m);
@@ -787,8 +787,8 @@ test('liftReexecutableLines preserves line object metadata (row, addr, kind, ind
   const sig = out.find((l) => l.text === 'uint64 find(uint64 a1, uint64 a2)');
   assert.ok(sig, 'signature line survives with exact ABI');
   assert.equal(sig.kind, 'sig');
-  const load = out.find((l) => l.text.includes('*(uint32_t *)(uintptr_t)a1'));
-  assert.ok(load, 'dereference line keeps standard C cast and uintptr_t');
+  const load = out.find((l) => /\*\(uint32_t \*\)(?:\(uintptr_t\))?a1/.test(l.text));
+  assert.ok(load, 'dereference line keeps standard C cast');
   assert.equal(load.kind, 'stmt');
   assert.equal(typeof load.row, 'number');
   assert.equal(typeof load.addr, 'bigint');

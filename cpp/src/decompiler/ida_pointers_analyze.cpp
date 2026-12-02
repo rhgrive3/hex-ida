@@ -142,6 +142,8 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
       add_str_count(a, st.cast_types, src.elem);
     } else if (src.kind == PSRC_CHARRET) {
       st.libc_char_count++;
+    } else if (src.kind == PSRC_ALLOC && is_reexecutable(ctx)) {
+      st.libc_void_count++;
     } else if (src.kind == PSRC_MEMLOAD) {
       st.has_mem_load_assign = true;
     }
@@ -363,6 +365,8 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
           }
         } else if (src.kind == PSRC_CHARRET) {
           st.libc_char_count++;
+        } else if (src.kind == PSRC_ALLOC && is_reexecutable(ctx)) {
+          st.libc_void_count++;
         } else if (src.kind == PSRC_MEMLOAD) {
           st.has_mem_load_assign = true;
         }
@@ -646,10 +650,24 @@ void run_component_promotion(GlobalCtx& ctx) {
       if (!t.empty() && !has_str(try_types, t)) try_types.push(a, t);
     };
 
+    auto has_same_elem_in = [&](const AVec<StrCount>& sc, Str target) -> bool {
+      for (uint32_t j = 0; j < sc.len; ++j) {
+        if (same_elem_type(a, sc[j].key, target)) return true;
+      }
+      return false;
+    };
+    auto all_derefs_same_elem = [&](Str target) -> bool {
+      for (uint32_t j = 0; j < deref_types.len; ++j) {
+        if (!same_elem_type(a, deref_types[j].key, target)) return false;
+      }
+      return true;
+    };
     sort_str_counts_desc(deref_types);
     if (existing_links.len == 1) {
       Str only = existing_links[0];
-      if (elem_size_of(only) > 0 && (deref_types.len == 0 || has_str_count(deref_types, only))) add_try(only);
+      if (elem_size_of(only) > 0 && (deref_types.len == 0 || has_str_count(deref_types, only) || all_derefs_same_elem(only))) {
+        add_try(only);
+      }
     }
     for (uint32_t j = 0; j < deref_types.len; ++j) add_try(deref_types[j].key);
     if (existing_links.len == 1) {
@@ -741,6 +759,7 @@ void run_component_promotion(GlobalCtx& ctx) {
     }
     bool saves_cast = (chosen_void && (has_str_count(cast_types, str_c("void")) || libc_void > 0)) ||
                       (!chosen_void && (has_str_count(deref_types, chosen_elem) ||
+                                        has_same_elem_in(deref_types, chosen_elem) ||
                                         has_str_count(cast_types, chosen_elem) ||
                                         has_str_count(cast_types, str_c("void")) ||
                                         libc_char > 0 || libc_void > 0));
@@ -3272,17 +3291,11 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
           if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
             sb.push_c(a, "NULL");
           } else {
-            bool need_uptr = false;
-            if (is_reexecutable(ctx)) {
-              for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
-                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
-                  need_uptr = true; break;
-                }
-              }
-            }
+            // `ri` is verified above to be either a 64-bit integer param or PSRC_ALLOC (never float/double/<64-bit),
+            // so direct `(sname *)ri` is LP64 C11 legal without an intermediate `(uintptr_t)` cast.
             sb.push_ch(a, '(');
             sb.push_str(a, sname);
-            sb.push_c(a, need_uptr ? " *)(uintptr_t)" : " *)");
+            sb.push_c(a, " *)");
             sb.push_str(a, ri);
           }
           sb.push_ch(a, ';');
@@ -3350,17 +3363,11 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
           if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
             sb.push_c(a, "NULL");
           } else {
-            bool need_uptr = false;
-            if (is_reexecutable(ctx)) {
-              for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
-                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
-                  need_uptr = true; break;
-                }
-              }
-            }
+            // `ri` is verified above to be either a 64-bit integer param or PSRC_ALLOC (never float/double/<64-bit),
+            // so direct `(sname *)ri` is LP64 C11 legal without an intermediate `(uintptr_t)` cast.
             sb.push_ch(a, '(');
             sb.push_str(a, sname);
-            sb.push_c(a, need_uptr ? " *)(uintptr_t)" : " *)");
+            sb.push_c(a, " *)");
             sb.push_str(a, ri);
           }
         }

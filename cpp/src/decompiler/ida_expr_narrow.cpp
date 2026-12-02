@@ -885,6 +885,115 @@ void TidyCtx::run_narrowing_passes() {
     if (!promoted) break;
   }
 
+  // Pass 1b-ubsafe: promote uint32_t locals used strictly in signed-cast /
+  // equality / copy / plain-assignment / switch / logical-test contexts with
+  // NO signed-overflow-UB operators (+, -, *, <<, unary -, ++, --) and
+  // NO unsigned-semantics-sensitive operators (unsigned rel, /, %, >>).
+  {
+    auto is_ubsafe_u32_read = [&](const uint32_t* p, uint32_t plen, uint32_t item_idx,
+                                  uint32_t& signed_reads) -> bool {
+      if (plen < 2u) {
+        const Stmt& st = items[item_idx].st;
+        if (st.kind == SK_IF || st.kind == SK_WHILE || st.kind == SK_DOWHILE ||
+            st.kind == SK_FOR || st.kind == SK_SWITCH || st.kind == SK_EXPR ||
+            st.kind == SK_CASE_EXPR) return true;
+        if (st.kind == SK_RETURN || st.kind == SK_CASE_RETURN) {
+          return is_int(ret_type) && ret_type.w <= 32u;
+        }
+        if (st.kind == SK_DECL && items[item_idx].decl_vid >= 0) {
+          Type dt = vars[static_cast<uint32_t>(items[item_idx].decl_vid)].live_type;
+          return is_int(dt) && dt.w <= 32u;
+        }
+        return false;
+      }
+      const ExprNode& parent = pool.nodes[p[plen - 2u]];
+      uint32_t cid = p[plen - 1u];
+      if (parent.kind == NK_CAST) {
+        Type ct = parse_type_arena(arena, parent.text);
+        if (is_int(ct) && ct.w <= 32u) {
+          if (ct.w == 32u && ct.s) ++signed_reads;
+          return true;
+        }
+        return false;
+      }
+      if (parent.kind == NK_ASG) {
+        if (parent.a == cid || !parent.text.eq_c("=")) return false;
+        Type lt = type_of(parent.a, nullptr);
+        return is_int(lt) && lt.w <= 32u;
+      }
+      if (parent.kind == NK_UN) {
+        return parent.text.eq_c("!");
+      }
+      if (parent.kind == NK_BIN) {
+        Str op = parent.text;
+        if (op.eq_c("&&") || op.eq_c("||")) return true;
+        if (op.eq_c("==") || op.eq_c("!=")) {
+          uint32_t other = (parent.a == cid) ? parent.b : parent.a;
+          Type ot = type_of(other, nullptr);
+          if (is_int(ot) && ot.w <= 32u) return true;
+          if (pool.nodes[other].kind == NK_NUM) {
+            NumVal ov = parse_num_val(pool.nodes[other].text);
+            if (ov.valid && !ov.overflow_u64 &&
+                (ov.val == 0ULL || (ov.suf.empty() && ov.val < (1ULL << 31)))) return true;
+          }
+          return false;
+        }
+        return false;
+      }
+      if (parent.kind == NK_CALL && parent.a != cid) {
+        const ExprNode& fn = pool.nodes[parent.a];
+        if (fn.kind == NK_ID && find_var(fn.text) < 0) {
+          if (is_varargs_call(fn.text)) return true;
+          int32_t arg_idx = -1;
+          for (uint32_t k = 0u; k < parent.c; ++k) {
+            if (pool.call_args[parent.b + k] == cid) { arg_idx = static_cast<int32_t>(k); break; }
+          }
+          if (arg_idx >= 0) {
+            const hex_known_sigs::KnownSig* ks = hex_known_sigs::lookup(fn.text.p, fn.text.n);
+            if (ks && (ks->flags & 1u) == 0u && (ks->flags & 2u) != 0u &&
+                static_cast<uint32_t>(arg_idx) < ks->param_count &&
+                ks->params[arg_idx] == hex_known_sigs::PK_INT) return true;
+            if (!self_name.empty() && fn.text.eq(self_name) &&
+                static_cast<uint32_t>(arg_idx) < param_vids.len) {
+              Type pt = vars[param_vids[static_cast<uint32_t>(arg_idx)]].live_type;
+              if (is_int(pt) && pt.w == 32u) return true;
+            }
+            HelperSig hs{};
+            if (lookup_helper_sig(fn.text, &hs) &&
+                static_cast<uint32_t>(arg_idx) < hs.param_count) {
+              Type pt = hs.params[static_cast<uint32_t>(arg_idx)];
+              if (is_int(pt) && pt.w == 32u) return true;
+            }
+          }
+        }
+        return false;
+      }
+      return false;
+    };
+    for (uint32_t vid = 0u; vid < vars.len; ++vid) {
+      const VarInfo& v = vars[vid];
+      Type cur = v.live_type;
+      if (!(is_int(cur) && !cur.s && cur.w == 32u)) continue;
+      if (v.param || is_sp_or_dunder(v.name) || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
+      if (use_head[vid] == kNoNode) continue;
+      uint32_t signed_reads = 0u;
+      bool ok = true;
+      for (uint32_t ui = use_head[vid]; ui != kNoNode && ok; ui = use_next[ui]) {
+        const UseEntry& u = all_uses[ui];
+        const uint32_t* p = path_nodes.data + u.path_off;
+        if (is_lhs(p, u.path_len)) {
+          const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+          if (!(parent.kind == NK_ASG && parent.text.eq_c("="))) ok = false;
+          continue;
+        }
+        if (!is_ubsafe_u32_read(p, u.path_len, u.item_idx, signed_reads)) ok = false;
+      }
+      if (ok && signed_reads > 0u) {
+        set_narrowed(vid, kI32, NM_SIGN);
+      }
+    }
+  }
+
   // ── Pass 1b-array: unsigned int arr[N] -> int arr[N] (L1322-1524) ──
   if (arrays.len > 0u) {
     uint8_t* u32_mask = arena.alloc_zero<uint8_t>(arrays.len);

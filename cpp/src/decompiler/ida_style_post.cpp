@@ -2022,6 +2022,808 @@ static Str strip_call_void_ptr_casts(VolatileArena& a, Str next,
 }  // namespace
 
 // ============================================================================
+// C11-Safe `(T *)(uintptr_t)expr` -> `(T *)expr` & Immediate Single-Use Sub
+// (Runs in BOTH reexecutable and non-reexecutable modes)
+// ============================================================================
+
+static Str strip_qual_prefix_post(Str t) {
+  t = t.trim();
+  for (;;) {
+    if (t.starts_with_c("const") && t.n > 5u && is_ws(t.p[5])) {
+      t = t.slice(6u, t.n).trim();
+    } else if (t.starts_with_c("volatile") && t.n > 8u && is_ws(t.p[8])) {
+      t = t.slice(9u, t.n).trim();
+    } else if (t.starts_with_c("restrict") && t.n > 8u && is_ws(t.p[8])) {
+      t = t.slice(9u, t.n).trim();
+    } else {
+      break;
+    }
+  }
+  return t;
+}
+
+static bool is_64bit_int_type_post(Str t) {
+  t = strip_qual_prefix_post(t);
+  if (t.n == 0u || is_float_type(t)) return false;
+  if (is_intptr_type_name(t) || t.eq_c("size_t") || t.eq_c("ssize_t") ||
+      t.eq_c("ptrdiff_t") || t.eq_c("unsigned long") || t.eq_c("long") ||
+      t.eq_c("unsigned long long") || t.eq_c("long long")) {
+    return true;
+  }
+  uint32_t info = c_int_info(t);
+  return info != 0u && c_int_width(info) == 64u;
+}
+
+static bool is_ptr_or_array_type_post(Str t) {
+  if (t.n == 0u) return false;
+  return t.find_char('*') >= 0 || t.find_char('[') >= 0;
+}
+
+static bool is_safe_ptrcast_ident_post(const StrMap& types, const StrMap& arr_types,
+                                       const StrSet& floats, Str name) {
+  if (name.n == 0u || floats.has(name)) return false;
+  if (name.eq_c("stack_ptr") || arr_types.has(name)) return true;
+  Str t = types.get(name);
+  if (t.n == 0u || is_float_type(t)) return false;
+  return is_ptr_or_array_type_post(t) || is_64bit_int_type_post(t);
+}
+
+static bool is_any_int_or_ptr_ident_post(const StrMap& types, const StrMap& arr_types,
+                                         const StrSet& floats, Str name) {
+  if (name.n == 0u || floats.has(name)) return false;
+  if (name.eq_c("stack_ptr") || arr_types.has(name)) return true;
+  Str t = types.get(name);
+  if (t.n == 0u || is_float_type(t)) return false;
+  if (is_ptr_or_array_type_post(t) || is_64bit_int_type_post(t)) return true;
+  return c_int_info(strip_qual_prefix_post(t)) != 0u;
+}
+
+static bool is_c_type_kw_post(Str w) {
+  return w.eq_c("const") || w.eq_c("volatile") || w.eq_c("restrict") ||
+         w.eq_c("unsigned") || w.eq_c("signed") || w.eq_c("struct") ||
+         w.eq_c("union") || w.eq_c("enum") || w.eq_c("void") ||
+         w.eq_c("char") || w.eq_c("short") || w.eq_c("int") || w.eq_c("long") ||
+         w.eq_c("uintptr_t") || w.eq_c("intptr_t") || w.eq_c("size_t") ||
+         w.eq_c("ssize_t") || w.eq_c("ptrdiff_t") || w.eq_c("uint64_t") ||
+         w.eq_c("int64_t") || w.eq_c("uint32_t") || w.eq_c("int32_t") ||
+         w.eq_c("uint16_t") || w.eq_c("int16_t") || w.eq_c("uint8_t") ||
+         w.eq_c("int8_t") || w.eq_c("uint64") || w.eq_c("int64") ||
+         w.eq_c("uint32") || w.eq_c("int32") || w.eq_c("__int64") ||
+         w.eq_c("__int32") || w.eq_c("__int16") || w.eq_c("__int8") ||
+         w.eq_c("_BYTE") || w.eq_c("_WORD") || w.eq_c("_DWORD") || w.eq_c("_QWORD");
+}
+
+static bool is_safe_ptrcast_u64_lit_post(Str lit, bool allow_zero) {
+  if (lit.n == 0u || !is_digit(lit.p[0])) return false;
+  uint32_t p = 0u;
+  bool is_hex_lit = false;
+  if (lit.n >= 2u && lit.p[0] == '0' && (lit.p[1] == 'x' || lit.p[1] == 'X')) {
+    is_hex_lit = true;
+    p = 2u;
+    if (p >= lit.n || !is_hex(lit.p[p])) return false;
+    while (p < lit.n && is_hex(lit.p[p])) ++p;
+  } else {
+    while (p < lit.n && is_digit(lit.p[p])) ++p;
+  }
+  uint32_t num_end = p;
+  Str suf = lit.slice(num_end, lit.n);
+  for (uint32_t k = 0u; k < suf.n; ++k) {
+    char c = suf.p[k];
+    if (c != 'u' && c != 'U' && c != 'l' && c != 'L') return false;
+  }
+  if (suf.find_c("ll") >= 0 || suf.find_c("LL") >= 0) return true;
+  uint64_t val = 0ULL;
+  uint32_t ds = is_hex_lit ? 2u : 0u;
+  for (uint32_t k = ds; k < num_end; ++k) {
+    uint64_t d = 0ULL;
+    char c = lit.p[k];
+    if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+    else return false;
+    uint64_t base = is_hex_lit ? 16ULL : 10ULL;
+    if (val > (0xFFFFFFFFFFFFFFFFULL - d) / base) return true;
+    val = val * base + d;
+  }
+  return (allow_zero && val == 0ULL) || val > 0xFFFFFFFFULL;
+}
+
+static bool ends_with_ptr_cast_post(Str pre) {
+  uint32_t end = pre.n;
+  while (end > 0u && is_ws(pre.p[end - 1u])) --end;
+  if (end < 4u || pre.p[end - 1u] != ')') return false;
+  int32_t open = -1;
+  for (int32_t k = static_cast<int32_t>(end) - 2; k >= 0; --k) {
+    if (pre.p[k] == ')') return false;
+    if (pre.p[k] == '(') { open = k; break; }
+  }
+  if (open < 0) return false;
+  Str inside = pre.slice(static_cast<uint32_t>(open) + 1u, end - 1u).trim();
+  if (inside.n < 2u) return false;
+  for (;;) {
+    if (inside.n > 5u && bytes_eq(inside.p + inside.n - 5u, "const", 5u) &&
+        (is_ws(inside.p[inside.n - 6u]) || inside.p[inside.n - 6u] == '*')) {
+      inside = inside.slice(0u, inside.n - 5u).trim();
+    } else if (inside.n > 8u && bytes_eq(inside.p + inside.n - 8u, "volatile", 8u) &&
+               (is_ws(inside.p[inside.n - 9u]) || inside.p[inside.n - 9u] == '*')) {
+      inside = inside.slice(0u, inside.n - 8u).trim();
+    } else if (inside.n > 8u && bytes_eq(inside.p + inside.n - 8u, "restrict", 8u) &&
+               (is_ws(inside.p[inside.n - 9u]) || inside.p[inside.n - 9u] == '*')) {
+      inside = inside.slice(0u, inside.n - 8u).trim();
+    } else {
+      break;
+    }
+  }
+  if (inside.n < 2u || inside.p[inside.n - 1u] != '*') return false;
+  while (inside.n > 0u && (inside.p[inside.n - 1u] == '*' || is_ws(inside.p[inside.n - 1u]))) {
+    --inside.n;
+  }
+  if (inside.n == 0u || !is_ident_start(inside.p[0])) return false;
+  for (uint32_t k = 0u; k < inside.n; ++k) {
+    char c = inside.p[k];
+    if (!is_word(c) && !is_ws(c)) return false;
+  }
+  return true;
+}
+
+static bool match_addr_of_atom_post(Str s, uint32_t pos, uint32_t& end_out) {
+  if (pos >= s.n || s.p[pos] != '&') return false;
+  if (pos + 1u < s.n && s.p[pos + 1u] == '&') return false;
+  uint32_t p = pos + 1u;
+  while (p < s.n && is_ws(s.p[p])) ++p;
+  if (p >= s.n || !is_ident_start(s.p[p])) return false;
+  while (p < s.n && is_word(s.p[p])) ++p;
+  for (;;) {
+    uint32_t q = p;
+    while (q < s.n && is_ws(s.p[q])) ++q;
+    if (q < s.n && s.p[q] == '[') {
+      int32_t depth = 1;
+      uint32_t r = q + 1u;
+      while (r < s.n && depth > 0) {
+        if (s.p[r] == '[') ++depth;
+        else if (s.p[r] == ']') --depth;
+        ++r;
+      }
+      if (depth != 0) return false;
+      p = r;
+    } else if (q < s.n && s.p[q] == '.') {
+      uint32_t r = q + 1u;
+      while (r < s.n && is_ws(s.p[r])) ++r;
+      if (r >= s.n || !is_ident_start(s.p[r])) return false;
+      while (r < s.n && is_word(s.p[r])) ++r;
+      p = r;
+    } else if (q + 1u < s.n && s.p[q] == '-' && s.p[q + 1u] == '>') {
+      uint32_t r = q + 2u;
+      while (r < s.n && is_ws(s.p[r])) ++r;
+      if (r >= s.n || !is_ident_start(s.p[r])) return false;
+      while (r < s.n && is_word(s.p[r])) ++r;
+      p = r;
+    } else {
+      break;
+    }
+  }
+  uint32_t after = p;
+  while (after < s.n && is_ws(s.p[after])) ++after;
+  if (after < s.n && s.p[after] == '(') return false;
+  end_out = p;
+  return true;
+}
+
+static bool has_postfix_after_post(Str s, uint32_t pos) {
+  while (pos < s.n && is_ws(s.p[pos])) ++pos;
+  if (pos >= s.n) return false;
+  char c = s.p[pos];
+  if (c == '(' || c == '[' || c == '.') return true;
+  if (c == '-' && pos + 1u < s.n && (s.p[pos + 1u] == '>' || s.p[pos + 1u] == '-')) return true;
+  if (c == '+' && pos + 1u < s.n && s.p[pos + 1u] == '+') return true;
+  return false;
+}
+
+static bool is_safe_ptrcast_paren_expr_post(const StrMap& types, const StrMap& arr_types,
+                                            const StrSet& floats, Str inner, uint32_t rec_depth) {
+  if (rec_depth > 3u) return false;
+  inner = inner.trim();
+  while (inner.n >= 2u && inner.p[0] == '(' && inner.p[inner.n - 1u] == ')') {
+    int32_t d = 0;
+    bool wraps_all = true;
+    for (uint32_t k = 0u; k + 1u < inner.n; ++k) {
+      if (inner.p[k] == '(') ++d;
+      else if (inner.p[k] == ')') {
+        --d;
+        if (d == 0) { wraps_all = false; break; }
+      }
+    }
+    if (!wraps_all || d != 1) break;
+    inner = inner.slice(1u, inner.n - 1u).trim();
+  }
+  if (inner.n == 0u) return false;
+
+  uint32_t addr_e = 0u;
+  if (match_addr_of_atom_post(inner, 0u, addr_e) && addr_e == inner.n) return true;
+
+  if (is_ident_start(inner.p[0])) {
+    uint32_t k = 0u;
+    while (k < inner.n && is_word(inner.p[k])) ++k;
+    if (k == inner.n) return is_safe_ptrcast_ident_post(types, arr_types, floats, inner);
+  } else if (is_digit(inner.p[0])) {
+    uint32_t k = 0u;
+    while (k < inner.n && is_word(inner.p[k])) ++k;
+    if (k == inner.n) return is_safe_ptrcast_u64_lit_post(inner, true);
+  }
+
+  for (uint32_t k = 0u; k < inner.n; ++k) {
+    char c = inner.p[k];
+    if (c == ',' || c == '?' || c == ';' || c == '"' || c == '\'' ||
+        c == '[' || c == ']' || c == '.') {
+      return false;
+    }
+    if (c == '=' && (k == 0u || (inner.p[k - 1u] != '=' && inner.p[k - 1u] != '!' &&
+                                 inner.p[k - 1u] != '<' && inner.p[k - 1u] != '>')) &&
+        (k + 1u >= inner.n || inner.p[k + 1u] != '=')) {
+      return false;
+    }
+    if (c == '-' && k + 1u < inner.n && inner.p[k + 1u] == '>') return false;
+  }
+
+  bool has_64bit_top = false;
+  int32_t depth = 0;
+  uint32_t i = 0u;
+  bool expect_operand = true;
+  while (i < inner.n) {
+    if (is_ws(inner.p[i])) { ++i; continue; }
+    char c = inner.p[i];
+    if (c == '(') {
+      int32_t cl = -1;
+      int32_t d2 = 1;
+      for (uint32_t j = i + 1u; j < inner.n; ++j) {
+        if (inner.p[j] == '(') ++d2;
+        else if (inner.p[j] == ')') {
+          --d2;
+          if (d2 == 0) { cl = static_cast<int32_t>(j); break; }
+        }
+      }
+      if (cl < 0) return false;
+      Str sub = inner.slice(i + 1u, static_cast<uint32_t>(cl)).trim();
+      if (sub.n == 0u) return false;
+      bool is_cast_tok = false;
+      bool cast_is_64 = false;
+      bool cast_is_ptr = false;
+      if (sub.find_char('(') < 0 && sub.find_char(')') < 0) {
+        if (ends_with_ptr_cast_post(inner.slice(i, static_cast<uint32_t>(cl) + 1u))) {
+          is_cast_tok = true;
+          cast_is_ptr = true;
+        } else {
+          Str st = strip_qual_prefix_post(sub);
+          if (is_float_type(st)) return false;
+          if (is_64bit_int_type_post(st)) {
+            is_cast_tok = true;
+            cast_is_64 = true;
+          } else if (c_int_info(st) != 0u) {
+            is_cast_tok = true;
+          }
+        }
+      }
+      if (is_cast_tok && expect_operand) {
+        if (depth == 0 && !cast_is_64 && !cast_is_ptr && i == 0u) return false;
+        if (depth == 0 && (cast_is_64 || cast_is_ptr)) has_64bit_top = true;
+        i = static_cast<uint32_t>(cl) + 1u;
+        expect_operand = true;
+        continue;
+      }
+      if (depth == 0 && is_safe_ptrcast_paren_expr_post(types, arr_types, floats, sub, rec_depth + 1u)) {
+        has_64bit_top = true;
+      }
+      ++depth;
+      ++i;
+      expect_operand = true;
+      continue;
+    }
+    if (c == ')') {
+      if (depth <= 0) return false;
+      --depth;
+      ++i;
+      expect_operand = false;
+      continue;
+    }
+    if (is_ident_start(c)) {
+      uint32_t s0 = i;
+      while (i < inner.n && is_word(inner.p[i])) ++i;
+      Str id = inner.slice(s0, i);
+      uint32_t q = i;
+      while (q < inner.n && is_ws(inner.p[q])) ++q;
+      if (q < inner.n && inner.p[q] == '(') return false;
+      if (is_c_type_kw_post(id)) return false;
+      if (!is_any_int_or_ptr_ident_post(types, arr_types, floats, id)) return false;
+      if (depth == 0 && is_safe_ptrcast_ident_post(types, arr_types, floats, id)) has_64bit_top = true;
+      expect_operand = false;
+      continue;
+    }
+    if (is_digit(c)) {
+      uint32_t s0 = i;
+      while (i < inner.n && is_word(inner.p[i])) ++i;
+      Str lit = inner.slice(s0, i);
+      bool is_hex_l = lit.n >= 2u && lit.p[0] == '0' && (lit.p[1] == 'x' || lit.p[1] == 'X');
+      for (uint32_t k = is_hex_l ? 2u : 0u; k < lit.n; ++k) {
+        char lc = lit.p[k];
+        if (!is_hex_l && (lc == 'e' || lc == 'E' || lc == 'f' || lc == 'F')) return false;
+        if (is_hex_l && (lc == 'p' || lc == 'P')) return false;
+      }
+      if (depth == 0 && is_safe_ptrcast_u64_lit_post(lit, false)) has_64bit_top = true;
+      expect_operand = false;
+      continue;
+    }
+    if (c == '*' && expect_operand) return false;
+    if (depth == 0) {
+      if ((c == '=' || c == '!') && i + 1u < inner.n && inner.p[i + 1u] == '=') return false;
+      if (c == '<' && (i + 1u >= inner.n || inner.p[i + 1u] != '<')) return false;
+      if (c == '>' && (i + 1u >= inner.n || inner.p[i + 1u] != '>')) return false;
+      if ((c == '&' || c == '|') && i + 1u < inner.n && inner.p[i + 1u] == c) return false;
+    }
+    if (i + 1u < inner.n && ((c == '<' && inner.p[i + 1u] == '<') ||
+                             (c == '>' && inner.p[i + 1u] == '>') ||
+                             (c == '&' && inner.p[i + 1u] == '&') ||
+                             (c == '|' && inner.p[i + 1u] == '|') ||
+                             ((c == '=' || c == '!' || c == '<' || c == '>') && inner.p[i + 1u] == '='))) {
+      i += 2u;
+    } else {
+      ++i;
+    }
+    expect_operand = true;
+  }
+  return depth == 0 && has_64bit_top;
+}
+
+static Str strip_ptrcast_uintptr_post(VolatileArena& a, Str s,
+                                      const StrMap& types, const StrMap& arr_types,
+                                      const StrSet& floats) {
+  if (s.find_c("(uintptr_t)") < 0) return s;
+  StrBuf sb{};
+  bool changed = false;
+  uint32_t i = 0u;
+  while (i < s.n) {
+    if (i + 11u <= s.n && bytes_eq(s.p + i, "(uintptr_t)", 11u) &&
+        ends_with_ptr_cast_post(sb.view())) {
+      uint32_t p = i + 11u;
+      while (p < s.n && is_ws(s.p[p])) ++p;
+      bool can_strip = false;
+      if (p < s.n && s.p[p] == '(') {
+        int32_t depth = 1;
+        uint32_t q = p + 1u;
+        bool in_str = false;
+        char qch = 0;
+        while (q < s.n && depth > 0) {
+          char ch = s.p[q];
+          if (in_str) {
+            if (ch == '\\' && q + 1u < s.n) { q += 2u; continue; }
+            if (ch == qch) in_str = false;
+          } else {
+            if (ch == '"' || ch == '\'') { in_str = true; qch = ch; }
+            else if (ch == '(') ++depth;
+            else if (ch == ')') --depth;
+          }
+          ++q;
+        }
+        if (depth == 0 && !has_postfix_after_post(s, q)) {
+          Str inner = s.slice(p + 1u, q - 1u);
+          if (is_safe_ptrcast_paren_expr_post(types, arr_types, floats, inner, 0u)) {
+            can_strip = true;
+          }
+        }
+      } else if (p < s.n && s.p[p] == '&') {
+        uint32_t ae = 0u;
+        if (match_addr_of_atom_post(s, p, ae)) {
+          can_strip = true;
+        }
+      } else if (p < s.n && is_ident_start(s.p[p])) {
+        uint32_t ae = p;
+        while (ae < s.n && is_word(s.p[ae])) ++ae;
+        if (!has_postfix_after_post(s, ae) &&
+            is_safe_ptrcast_ident_post(types, arr_types, floats, s.slice(p, ae))) {
+          can_strip = true;
+        }
+      } else if (p < s.n && is_digit(s.p[p])) {
+        uint32_t ae = p;
+        while (ae < s.n && is_word(s.p[ae])) ++ae;
+        if (ae >= s.n || s.p[ae] != '.') {
+          if (is_safe_ptrcast_u64_lit_post(s.slice(p, ae), true)) {
+            can_strip = true;
+          }
+        }
+      }
+      if (can_strip) {
+        i = p;
+        changed = true;
+        continue;
+      }
+    }
+    if (!sb.push_ch(a, s.p[i])) return s;
+    ++i;
+  }
+  return changed ? sb.view() : s;
+}
+
+static bool match_x_plus_one_expr(Str rhs, Str x) {
+  rhs = rhs.trim();
+  if (rhs.n < x.n + 2u) return false;
+  if (!bytes_eq(rhs.p, x.p, x.n)) return false;
+  uint32_t p = x.n;
+  while (p < rhs.n && is_ws(rhs.p[p])) ++p;
+  if (p >= rhs.n || rhs.p[p] != '+') return false;
+  ++p;
+  while (p < rhs.n && is_ws(rhs.p[p])) ++p;
+  Str one = rhs.slice(p, rhs.n).trim();
+  return one.eq_c("1") || one.eq_c("1u") || one.eq_c("1U") ||
+         one.eq_c("1ul") || one.eq_c("1UL") || one.eq_c("1ull") || one.eq_c("1ULL");
+}
+
+static bool parse_signed_int_imm_fitting_type(Str imm, uint32_t int_info, bool& is_neg_out, uint64_t& mag_out) {
+  imm = imm.trim();
+  if (imm.n == 0u || int_info == 0u) return false;
+  uint32_t width = c_int_width(int_info);
+  bool is_signed = c_int_signed(int_info);
+  if (width != 8u && width != 16u && width != 32u && width != 64u) return false;
+
+  bool neg = false;
+  uint32_t p = 0u;
+  if (imm.p[0] == '-') {
+    if (!is_signed) return false; // negative literal into unsigned type changes sign/value
+    neg = true;
+    p = 1u;
+    while (p < imm.n && is_ws(imm.p[p])) ++p;
+  }
+  if (p >= imm.n || !is_digit(imm.p[p])) return false;
+
+  uint32_t num_s = p;
+  bool is_hex_l = false;
+  if (p + 2u <= imm.n && imm.p[p] == '0' && (imm.p[p + 1u] == 'x' || imm.p[p + 1u] == 'X')) {
+    is_hex_l = true;
+    p += 2u;
+    if (p >= imm.n || !is_hex(imm.p[p])) return false;
+    while (p < imm.n && is_hex(imm.p[p])) ++p;
+  } else {
+    while (p < imm.n && is_digit(imm.p[p])) ++p;
+  }
+  uint32_t num_e = p;
+  Str suf = imm.slice(num_e, imm.n);
+  bool suf_unsigned = false;
+  for (uint32_t k = 0u; k < suf.n; ++k) {
+    char c = suf.p[k];
+    if (c == 'u' || c == 'U') suf_unsigned = true;
+    else if (c != 'l' && c != 'L') return false;
+  }
+  if (neg && suf_unsigned) return false;
+
+  uint64_t val = 0ULL;
+  uint32_t ds = is_hex_l ? (num_s + 2u) : num_s;
+  uint64_t base = is_hex_l ? 16ULL : 10ULL;
+  for (uint32_t k = ds; k < num_e; ++k) {
+    uint64_t d = 0ULL;
+    char c = imm.p[k];
+    if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+    else return false;
+    if (val > (0xFFFFFFFFFFFFFFFFULL - d) / base) return false;
+    val = val * base + d;
+  }
+
+  if (!is_signed) {
+    if (width == 8u && val > 0xFFULL) return false;
+    if (width == 16u && val > 0xFFFFULL) return false;
+    if (width == 32u && val > 0xFFFFFFFFULL) return false;
+    if (val > 2147483647ULL && !suf_unsigned) return false;
+    if (width == 32u && (suf.find_c("ll") >= 0 || suf.find_c("LL") >= 0)) return false;
+  } else {
+    if (!neg) {
+      if (width == 8u && val > 127ULL) return false;
+      if (width == 16u && val > 32767ULL) return false;
+      if (width == 32u && val > 2147483647ULL) return false;
+      if (width == 64u && val > 9223372036854775807ULL) return false;
+    } else {
+      if (width == 8u && val > 128ULL) return false;
+      if (width == 16u && val > 32768ULL) return false;
+      if (width == 32u && val > 2147483648ULL) return false;
+      if (width == 64u && val > 9223372036854775807ULL) return false;
+    }
+  }
+  is_neg_out = neg;
+  mag_out = val;
+  return true;
+}
+
+static bool is_dead_after_loop_safe(const AVec<StyleRec>& body, const AVec<uint32_t>& cur,
+                                    uint32_t def_cur_idx, uint32_t use_cur_idx,
+                                    Str name, int32_t body_indent, bool has_goto_or_label) {
+  // Check total mentions across ALL live non-decl lines + decl initializers in body
+  uint32_t def_bi = cur[def_cur_idx];
+  uint32_t use_bi = cur[use_cur_idx];
+  bool mentioned_elsewhere = false;
+  bool mentioned_after = false;
+  for (uint32_t bi = 0u; bi < body.len; ++bi) {
+    const StyleRec& r = body[bi];
+    if (r.removed() || r.blank()) continue;
+    if (bi == def_bi || bi == use_bi) continue;
+    if (r.is_decl()) {
+      ParsedDecl d = parse_decl(r.code);
+      if (d.valid && d.name.eq(name)) {
+        if (d.has_init && c_count_ident(d.init, name) > 0u) {
+          mentioned_elsewhere = true;
+        }
+        continue;
+      }
+      if (c_count_ident(r.code, name) > 0u) mentioned_elsewhere = true;
+      continue;
+    }
+    if (c_count_ident(r.code, name) > 0u) {
+      mentioned_elsewhere = true;
+      if (bi > use_bi) mentioned_after = true;
+    }
+  }
+  // Case 1: Only mentioned at def and use in entire function -> unconditionally dead even with loops/gotos
+  if (!mentioned_elsewhere) return true;
+
+  // Case 2: Top-level straight-line (not inside any loop/block) with no gotos/labels and no mentions after use
+  int32_t ind = body[use_bi].indent;
+  if (!has_goto_or_label && ind == body_indent && !mentioned_after) return true;
+
+  // Case 3: Unconditional straight-line overwrite or return in the same block before any branch/label/read
+  for (uint32_t k = use_cur_idx + 1u; k < cur.len; ++k) {
+    const StyleRec& n = body[cur[k]];
+    if (n.removed() || n.blank()) continue;
+    if (n.indent != ind) return false;
+    if (is_label_code(n.code) || starts_with_kw(n.code, "case") || starts_with_kw(n.code, "default")) return false;
+    if (n.code.find_char('{') >= 0 || n.code.find_char('}') >= 0) return false;
+    if (starts_with_kw(n.code, "return")) return c_count_ident(n.code, name) == 0u;
+    if (!is_simple_stmt_post(n)) return false;
+    AssignPair ap = c_parse_assign(n.code);
+    if (ap.valid && ap.lhs.eq(name)) return c_count_ident(ap.rhs, name) == 0u;
+    if (c_count_ident(n.code, name) > 0u) return false;
+  }
+  return !has_goto_or_label && ind == body_indent;
+}
+
+static bool match_simple_if_eq_v(Str code, Str v, Str& prefix_out, Str& suffix_out) {
+  // Match `if (<lhs> == v)` / `if (<lhs> != v)` / `if (v == <rhs>)` / `if (v != <rhs>)`
+  // with optional trailing ` {`
+  if (!starts_with_kw(code, "if")) return false;
+  uint32_t p = 2u;
+  while (p < code.n && is_ws(code.p[p])) ++p;
+  if (p >= code.n || code.p[p] != '(') return false;
+  int32_t depth = 1;
+  uint32_t q = p + 1u;
+  while (q < code.n && depth > 0) {
+    if (code.p[q] == '(') ++depth;
+    else if (code.p[q] == ')') --depth;
+    ++q;
+  }
+  if (depth != 0) return false;
+  uint32_t cond_s = p + 1u;
+  uint32_t cond_e = q - 1u;
+  Str cond = code.slice(cond_s, cond_e);
+  if (c_count_ident(cond, v) != 1u) return false;
+  if (cond.find_c("&&") >= 0 || cond.find_c("||") >= 0 || cond.find_char('?') >= 0 || cond.find_char(',') >= 0) {
+    return false;
+  }
+  // Find top-level `==` or `!=`
+  int32_t op_pos = -1;
+  int32_t cd = 0;
+  for (uint32_t k = 0u; k + 1u < cond.n; ++k) {
+    if (cond.p[k] == '(') ++cd;
+    else if (cond.p[k] == ')') --cd;
+    else if (cd == 0 && (cond.p[k] == '=' || cond.p[k] == '!') && cond.p[k + 1u] == '=') {
+      if (op_pos >= 0) return false; // multiple top-level ==/!=
+      op_pos = static_cast<int32_t>(k);
+      ++k;
+    }
+  }
+  if (op_pos < 0) return false;
+  Str lhs = cond.slice(0u, static_cast<uint32_t>(op_pos)).trim();
+  Str rhs = cond.slice(static_cast<uint32_t>(op_pos) + 2u, cond.n).trim();
+  if (rhs.eq(v) && lhs.n > 0u) {
+    uint32_t rhs_start = cond_s + static_cast<uint32_t>(op_pos) + 2u;
+    while (rhs_start < cond_e && is_ws(code.p[rhs_start])) ++rhs_start;
+    uint32_t rhs_end = rhs_start + v.n;
+    prefix_out = code.slice(0u, rhs_start);
+    suffix_out = code.slice(rhs_end, code.n);
+    return true;
+  }
+  if (lhs.eq(v) && rhs.n > 0u) {
+    uint32_t lhs_start = cond_s;
+    while (lhs_start < cond_e && is_ws(code.p[lhs_start])) ++lhs_start;
+    uint32_t lhs_end = lhs_start + v.n;
+    prefix_out = code.slice(0u, lhs_start);
+    suffix_out = code.slice(lhs_end, code.n);
+    return true;
+  }
+  return false;
+}
+
+static void run_reexec_safe_polish(
+    StyleCtx& ctx,
+    StyleRec& sig_rec,
+    const SigInfo& sig,
+    AVec<StyleRec>& body,
+    const StrSet& renamed_float_names) {
+  VolatileArena& a = ctx.a;
+  if (ctx.check_oom()) return;
+
+  SigInfo cur_sig = parse_signature(a, sig_rec.code);
+  const SigInfo& active_sig = cur_sig.valid ? cur_sig : sig;
+
+  StrMap types{};
+  StrMap arr_types{};
+  StrSet floats{};
+  StrSet local_vars{};
+
+  for (uint32_t i = 0u; i < renamed_float_names.items.len; ++i) {
+    if (!floats.add(a, renamed_float_names.items[i])) { ctx.oom = true; return; }
+  }
+  for (uint32_t i = 0u; i < active_sig.params.items.len; ++i) {
+    Str k = active_sig.params.items[i].key;
+    Str v = active_sig.params.items[i].val;
+    if (!types.set(a, k, v)) { ctx.oom = true; return; }
+    if (!local_vars.add(a, k)) { ctx.oom = true; return; }
+    if (is_float_type(v)) {
+      if (!floats.add(a, k)) { ctx.oom = true; return; }
+    }
+  }
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const StyleRec& r = body[i];
+    if (r.removed() || r.blank()) continue;
+    if (r.is_decl()) {
+      ParsedDecl d = parse_decl(r.code);
+      if (d.valid) {
+        if (!types.set(a, d.name, d.type)) { ctx.oom = true; return; }
+        if (!local_vars.add(a, d.name)) { ctx.oom = true; return; }
+        if (is_float_type(d.type)) {
+          if (!floats.add(a, d.name)) { ctx.oom = true; return; }
+        }
+        continue;
+      }
+    }
+    Str arr_t{nullptr, 0u}, arr_n{nullptr, 0u};
+    if (match_array_decl_line(r.code, arr_t, arr_n)) {
+      if (!arr_types.set(a, arr_n, norm_type(a, arr_t))) { ctx.oom = true; return; }
+    }
+  }
+
+  // 1. Strip redundant `(T *)(uintptr_t)expr` -> `(T *)expr` on all live non-decl lines
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    StyleRec& r = body[i];
+    if (r.removed() || r.blank() || r.is_decl()) continue;
+    if (r.code.find_c("(uintptr_t)") >= 0) {
+      Str next = strip_ptrcast_uintptr_post(a, r.code, types, arr_types, floats);
+      if (ctx.check_oom()) return;
+      if (!next.eq(r.code)) r.code = next;
+    }
+  }
+
+  // 2. Collect address-taken variables across body (including `&(v)`)
+  StrSet addr_taken{};
+  bool has_goto_or_label = false;
+  for (uint32_t i = 0u; i < body.len; ++i) {
+    const StyleRec& r = body[i];
+    if (r.removed() || r.blank()) continue;
+    Str c = r.code;
+    if (!r.is_decl() && (is_label_code(c) || starts_with_kw(c, "goto"))) {
+      has_goto_or_label = true;
+    }
+    if (c.find_char('&') < 0) continue;
+    for (uint32_t k = 0u; k < c.n; ++k) {
+      if (c.p[k] != '&') continue;
+      if (k + 1u < c.n && c.p[k + 1u] == '&') { ++k; continue; }
+      uint32_t p = k + 1u;
+      while (p < c.n && (is_ws(c.p[p]) || c.p[p] == '(')) ++p;
+      if (p < c.n && is_ident_start(c.p[p])) {
+        uint32_t ns = p;
+        while (p < c.n && is_word(c.p[p])) ++p;
+        uint32_t q = p;
+        while (q < c.n && is_ws(c.p[q])) ++q;
+        if (q >= c.n || (c.p[q] != '&' && c.p[q] != '=')) {
+          if (!addr_taken.add(a, c.slice(ns, p))) { ctx.oom = true; return; }
+        }
+      }
+    }
+  }
+
+  // 3. Safe immediate single-use forward substitution (up to 2 passes)
+  Str ret_norm = active_sig.ret.n > 0u ? norm_type(a, active_sig.ret) : Str{nullptr, 0u};
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    if (ctx.check_oom()) return;
+    bool touched = false;
+    AVec<uint32_t> cur{};
+    for (uint32_t i = 0u; i < body.len; ++i) {
+      if (!body[i].removed() && !body[i].blank() && !body[i].is_decl()) {
+        if (!cur.push(a, i)) { ctx.oom = true; return; }
+      }
+    }
+    for (uint32_t i = 0u; i + 1u < cur.len; ++i) {
+      StyleRec& r1 = body[cur[i]];
+      StyleRec& r2 = body[cur[i + 1u]];
+      if (r1.removed() || r2.removed()) continue;
+      if (r1.indent != r2.indent) continue;
+      if (i > 0u && is_braceless_head(body[cur[i - 1u]].code)) continue;
+      // No label/case/default/{/} on r1 or between r1 and r2
+      if (is_label_code(r1.code) || starts_with_kw(r1.code, "case") || starts_with_kw(r1.code, "default")) continue;
+      if (r1.code.find_char('{') >= 0 || r1.code.find_char('}') >= 0) continue;
+
+      AssignPair ap = c_parse_assign(r1.code);
+      if (!ap.valid) continue;
+      Str v = ap.lhs;
+      if (!local_vars.has(v) || addr_taken.has(v)) continue;
+      if (v.starts_with_c("global_") || v.starts_with_c("g_") || v.eq_c("sp") || v.starts_with_c("__")) continue;
+
+      // Pattern A: `v = pure_expr; return v;` -> `return pure_expr;`
+      Str ret_e{nullptr, 0u};
+      if (match_return_expr(r2.code, ret_e) && ret_e.eq(v) && c_is_pure_expr(ap.rhs)) {
+        Str vt = types.get(v);
+        bool ret_type_ok = (vt.n > 0u && ret_norm.n > 0u && c_same_type(norm_type(a, vt), ret_norm));
+        if (ret_type_ok) {
+          AVec<Str> parts{};
+          if (split_top(a, ap.rhs, ',', parts) && parts.len == 1u) {
+            Str rhs_s = (r1.lit_count > 0u && r2.lit_count > 0u)
+                            ? shift_hexlit_indices(a, ap.rhs, r2.lit_count)
+                            : ap.rhs;
+            Str rc = str_concat3(a, str_c("return "), rhs_s, str_c(";"));
+            if (ctx.check_oom()) return;
+            r2.code = rc;
+            if (r1.lit_count > 0u && !append_lits_from(ctx, r2, r1)) return;
+            r1.set_removed(true);
+            touched = true;
+            continue;
+          }
+        }
+      }
+
+      // Pattern B: `t = x + 1u; x = t;` -> `++x;` (same unsigned integer type, t dead after)
+      if (r1.lit_count == 0u && is_simple_stmt_post(r2)) {
+        AssignPair ap2 = c_parse_assign(r2.code);
+        if (ap2.valid && ap2.rhs.eq(v) && !ap2.lhs.eq(v) && match_x_plus_one_expr(ap.rhs, ap2.lhs)) {
+          Str vt = types.get(v);
+          Str xt = types.get(ap2.lhs);
+          uint32_t vi = c_int_info(strip_qual_prefix_post(vt));
+          uint32_t xi = c_int_info(strip_qual_prefix_post(xt));
+          if (vi != 0u && xi != 0u && !c_int_signed(vi) && !c_int_signed(xi) &&
+              c_int_width(vi) == c_int_width(xi) &&
+              c_count_ident(ap.rhs, v) == 0u &&
+              is_dead_after_loop_safe(body, cur, i, i + 1u, v, ctx.body_indent, has_goto_or_label)) {
+            Str inc = str_concat3(a, str_c("++"), ap2.lhs, str_c(";"));
+            if (ctx.check_oom()) return;
+            r2.code = inc;
+            r1.set_removed(true);
+            touched = true;
+            continue;
+          }
+        }
+      }
+
+      // Pattern C: `v = IMM; if (a == v)` -> `if (a == IMM)` (IMM fits v's type without truncation/sign change, v dead after)
+      if (r1.lit_count == 0u && starts_with_kw(r2.code, "if")) {
+        Str vt = types.get(v);
+        uint32_t vi = c_int_info(strip_qual_prefix_post(vt));
+        bool is_neg = false;
+        uint64_t mag = 0ULL;
+        Str pref{nullptr, 0u}, suff{nullptr, 0u};
+        if (vi != 0u &&
+            parse_signed_int_imm_fitting_type(ap.rhs, vi, is_neg, mag) &&
+            match_simple_if_eq_v(r2.code, v, pref, suff) &&
+            is_dead_after_loop_safe(body, cur, i, i + 1u, v, ctx.body_indent, has_goto_or_label)) {
+          (void)is_neg;
+          (void)mag;
+          Str new_if = str_concat3(a, pref, ap.rhs.trim(), suff);
+          if (ctx.check_oom()) return;
+          r2.code = new_if;
+          r1.set_removed(true);
+          touched = true;
+          continue;
+        }
+      }
+    }
+    if (!touched) break;
+  }
+}
+
+// ============================================================================
 // Main Entry: run_post_tidy_polish (js/decompiler/ida-style.js L3744-5105)
 // ============================================================================
 
@@ -3235,6 +4037,11 @@ void run_post_tidy_polish(
     }
   }
 
+  // C11-safe `(T *)(uintptr_t)expr` reduction & immediate single-use forward sub (both modes)
+  if (!ctx.check_oom()) {
+    run_reexec_safe_polish(ctx, sig_rec, sig, body, renamed_float_names);
+  }
+
   // --------------------------------------------------------------------------
   // `while (1)` loop polishing (L5045-5105)
   // --------------------------------------------------------------------------
@@ -3846,10 +4653,11 @@ void coalesce_const_mem_stores(
     if (!folded_array_init) {
       Str btype = var_types.get(base);
       bool base_is_int = base.eq_c("stack_ptr") || is_integer_type_str(btype);
+      bool base_is_64 = base.eq_c("stack_ptr") || is_64bit_int_type_post(btype);
       StrBuf sb{};
       sb.push_c(a, "memset(");
       if (base_is_int) {
-        sb.push_c(a, "(void *)(uintptr_t)");
+        sb.push_c(a, base_is_64 ? "(void *)" : "(void *)(uintptr_t)");
         if (min_off == 0) {
           if (is_ident_exact(base)) {
             sb.push_str(a, base);

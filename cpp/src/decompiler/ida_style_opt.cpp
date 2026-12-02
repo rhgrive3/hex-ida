@@ -570,6 +570,153 @@ static bool is_safe_nop_stmt(const StyleCtx& ctx, const StyleRec& r) {
   return false;
 }
 
+static bool is_strict_pure_dce_rhs(Str rhs) {
+  Str t = rhs.trim();
+  if (t.n == 0u) return false;
+  if (!c_is_pure_expr(t) || has_atomic_builtin_call(t) || c_reads_memory(t)) return false;
+  for (uint32_t i = 0u; i < t.n; ++i) {
+    char c = t.p[i];
+    if (c == '/' || c == '%' || c == '[' || c == ']') return false;
+    if (c == '-' && i + 1u < t.n && (t.p[i + 1u] == '>' || t.p[i + 1u] == '-')) return false;
+    if (c == '+' && i + 1u < t.n && t.p[i + 1u] == '+') return false;
+    if (c == '(' && i > 0u) {
+      int32_t j = static_cast<int32_t>(i) - 1;
+      while (j >= 0 && (t.p[j] == ' ' || t.p[j] == '\t')) --j;
+      if (j >= 0 && is_word(t.p[j])) {
+        int32_t end = j + 1;
+        while (j >= 0 && is_word(t.p[j])) --j;
+        Str kw = t.slice(static_cast<uint32_t>(j + 1), static_cast<uint32_t>(end));
+        if (!kw.eq_c("sizeof")) return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool is_straight_line_dce_stmt(const StyleRec& r) {
+  if (r.removed() || r.blank() || is_decl_rec(r)) return false;
+  Str c = r.code;
+  if (c.n == 0u || c.p[c.n - 1u] != ';') return false;
+  if (c.find_char(';') != static_cast<int32_t>(c.n - 1u)) return false;
+  if (c.find_char('{') >= 0 || c.find_char('}') >= 0) return false;
+  if (is_label_code(c) || is_case_or_default(c) || is_braceless_head(c)) return false;
+  if (starts_with_word_c(c, "goto") || starts_with_word_c(c, "break") ||
+      starts_with_word_c(c, "continue") || starts_with_word_c(c, "return") ||
+      starts_with_word_c(c, "if") || starts_with_word_c(c, "else") ||
+      starts_with_word_c(c, "while") || starts_with_word_c(c, "for") ||
+      starts_with_word_c(c, "do") || starts_with_word_c(c, "switch")) {
+    return false;
+  }
+  return true;
+}
+
+static bool eliminate_straight_line_dead_local_assigns(StyleCtx& ctx, AVec<StyleRec>& body,
+                                                       const AVec<uint32_t>& idxs) {
+  if (idxs.len < 2u) return false;
+  StrSet local_scalars{};
+  StrSet addr_taken_set{};
+  for (uint32_t bi = 0u; bi < body.len; ++bi) {
+    const StyleRec& r = body[bi];
+    if (r.removed() || r.blank()) continue;
+    if (r.indent == ctx.body_indent && is_decl_rec(r)) {
+      if (!r.code.has_word(str_c("static")) && !r.code.has_word(str_c("extern")) &&
+          !r.code.has_word(str_c("volatile"))) {
+        ParsedDecl d = parse_decl(r.code);
+        if (d.valid && !d.is_array && d.name.n > 0u) {
+          if (!local_scalars.add(ctx.a, d.name)) { ctx.oom = true; return false; }
+        }
+      }
+    }
+    Str c = r.code;
+    for (uint32_t p = 0u; p < c.n; ++p) {
+      if (c.p[p] != '&') continue;
+      if (p + 1u < c.n && c.p[p + 1u] == '&') { ++p; continue; }
+      if (p > 0u && c.p[p - 1u] == '&') continue;
+      uint32_t q = p + 1u;
+      while (q < c.n && (c.p[q] == ' ' || c.p[q] == '\t' || c.p[q] == '(')) ++q;
+      if (q < c.n && is_ident_start(c.p[q])) {
+        uint32_t st = q;
+        while (q < c.n && is_word(c.p[q])) ++q;
+        if (!addr_taken_set.add(ctx.a, c.slice(st, q))) { ctx.oom = true; return false; }
+      }
+    }
+  }
+  if (local_scalars.items.len == 0u) return false;
+
+  bool changed = false;
+  for (int32_t ii = static_cast<int32_t>(idxs.len) - 1; ii >= 0; --ii) {
+    if (ctx.check_oom()) return changed;
+    uint32_t i = static_cast<uint32_t>(ii);
+    StyleRec& r = body[idxs[i]];
+    if (!is_straight_line_dce_stmt(r)) continue;
+
+    // Guard !after_braceless and !label_before_end using live neighbors
+    const StyleRec* prev = nullptr;
+    for (int32_t pi = ii - 1; pi >= 0; --pi) {
+      const StyleRec& cand = body[idxs[static_cast<uint32_t>(pi)]];
+      if (!cand.removed() && !cand.blank()) { prev = &cand; break; }
+    }
+    if (prev && is_braceless_head(prev->code)) continue;
+    bool after_label = prev && (is_label_code(prev->code) || is_case_or_default(prev->code));
+    if (after_label) {
+      const StyleRec* next = nullptr;
+      for (uint32_t ni = i + 1u; ni < idxs.len; ++ni) {
+        const StyleRec& cand = body[idxs[ni]];
+        if (!cand.removed() && !cand.blank()) { next = &cand; break; }
+      }
+      if (!next || next->code.eq_c("}")) continue;
+    }
+
+    AssignPair asg = c_parse_assign(r.code);
+    if (!asg.valid || !local_scalars.has(asg.lhs) || addr_taken_set.has(asg.lhs)) continue;
+    if (!is_strict_pure_dce_rhs(asg.rhs)) continue;
+
+    Str v = asg.lhs;
+    bool dead = false;
+    bool stopped = false;
+    for (uint32_t k = i + 1u; k < idxs.len; ++k) {
+      const StyleRec& n = body[idxs[k]];
+      if (n.removed() || n.blank()) continue;
+      if (n.indent != r.indent) { stopped = true; break; }
+      if (is_label_code(n.code) || is_case_or_default(n.code) || is_braceless_head(n.code)) {
+        stopped = true;
+        break;
+      }
+      if (n.code.find_char('{') >= 0 || n.code.find_char('}') >= 0) {
+        stopped = true;
+        break;
+      }
+      if (starts_with_word_c(n.code, "return")) {
+        dead = (c_count_ident(n.code, v) == 0u);
+        stopped = true;
+        break;
+      }
+      if (!is_straight_line_dce_stmt(n)) {
+        stopped = true;
+        break;
+      }
+      AssignPair na = c_parse_assign(n.code);
+      if (na.valid && na.lhs.eq(v)) {
+        dead = (c_count_ident(na.rhs, v) == 0u);
+        stopped = true;
+        break;
+      }
+      if (c_count_ident(n.code, v) > 0u) {
+        stopped = true;
+        break;
+      }
+    }
+    if (!stopped && r.indent == ctx.body_indent) {
+      dead = true;
+    }
+    if (dead) {
+      r.set_removed(true);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 }  // namespace
 
 bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
@@ -677,6 +824,9 @@ bool eliminate_dead_and_nops_indices(StyleCtx& ctx, AVec<StyleRec>& body,
         changed = true;
       }
     }
+  }
+  if (!ctx.check_oom() && eliminate_straight_line_dead_local_assigns(ctx, body, idxs)) {
+    changed = true;
   }
   return changed;
 }

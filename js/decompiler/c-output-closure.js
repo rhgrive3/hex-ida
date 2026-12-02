@@ -3878,12 +3878,12 @@ export function createGlobalDataResolver(result, options) {
       const target = relativeRelocs.get(addr);
       const str = resolveCStringAt(target);
       if (str !== null) {
-        return { expr: `(uint64)(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
+        return { expr: `(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
       }
     }
     if (indirectStringRefs.has(addr)) {
       const str = indirectStringRefs.get(addr);
-      return { expr: `(uint64)(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
+      return { expr: `(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
     }
     const read = readBytesAt(addr, 8);
     if (!read || read.bytes.length < 4) return null;
@@ -4699,7 +4699,7 @@ export function closeFunctionOutput(result, options = {}) {
               row: null, addr: null, note: null, source: entrySource,
             },
             {
-              kind: 'decl', indent: 0, text: `static uint64 ${entry.name} = (uint64)(uintptr_t)&${backingName};`,
+              kind: 'decl', indent: 0, text: `static uint64 ${entry.name} = (uintptr_t)&${backingName};`,
               row: null, addr: null, note: null, source: entrySource,
             },
           );

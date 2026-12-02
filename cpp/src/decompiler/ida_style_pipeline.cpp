@@ -1709,12 +1709,19 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
       return -HEX_ERR_OOM;
     }
 
-    // 4. Frame stages: dropStackProtector (!reexecutable only) + promoteStackSlots
+    // 4. Frame stages: dropStackProtector (also enabled in reexecutable mode) + post-drop structureLoops + promoteStackSlots
     if (ctx.opt_promote_frame()) {
       refresh_decl_flags(body, ctx.body_indent);
-      if (!ctx.reexecutable()) {
-        call_stage_frame_drop(ctx, body);
+      bool frame_dropped = call_stage_frame_drop(ctx, body);
+      if (ctx.check_oom()) return -HEX_ERR_OOM;
+      if (frame_dropped && ctx.opt_structure() && body.len <= 2000u && !ctx.over_budget(body.len)) {
+        if (call_stage_structure_loops(ctx, sig, body)) {
+          AVec<StyleRec> tmp{};
+          if (!expand_one_liners(ctx, body, tmp)) return -HEX_ERR_OOM;
+          body = tmp;
+        }
         if (ctx.check_oom()) return -HEX_ERR_OOM;
+        refresh_decl_flags(body, ctx.body_indent);
       }
       call_stage_frame_promote(ctx, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
@@ -1779,8 +1786,10 @@ int32_t hex_ida_style_core(const struct HexStyleArgs* args) {
     if (!ctx.over_budget(body.len)) {
       coalesce_const_mem_stores(ctx, sig, body);
       if (ctx.check_oom()) return -HEX_ERR_OOM;
-      strip_redundant_parens_post(ctx, body);
-      if (ctx.check_oom()) return -HEX_ERR_OOM;
+      if (ctx.reexecutable()) {
+        strip_redundant_parens_post(ctx, body);
+        if (ctx.check_oom()) return -HEX_ERR_OOM;
+      }
     }
     if (!compact_doc_if_needed(ctx, prelude, sig_rec, open_rec, body, close_rec, tail,
                                all_input_recs, sig, renamed_float_names)) {

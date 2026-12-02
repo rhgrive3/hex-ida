@@ -175,14 +175,26 @@ struct SpSlot {
 struct SpPromoState {
   static constexpr int64_t kUnvisited = (-9223372036854775807LL - 1LL);
   static constexpr uint32_t kMaxStackArgs = 16u;
+  static constexpr uint32_t kMaxProbeAllocas = 4u;
+  struct ProbeAlloca {
+    uint32_t emit_idx;
+    uint32_t hi_reg;
+    uint32_t rem_reg;
+    bool has_rem;
+  };
   bool active;
   bool all_sp_promoted;
   bool omit_x29_sp_mov;
+  bool x29_fixed_valid;
   bool has_dynamic_sp;
   bool alloca_split_active;
+  bool sp_used_after_alloca;
   int64_t x29_canon_off;
   int64_t min_sp_off;
   int64_t* insn_sp_off;
+  uint8_t* elide_sp_restore;
+  ProbeAlloca probe_allocas[kMaxProbeAllocas];
+  uint32_t probe_alloca_count;
   SpSlot slots[kMaxSpSlots];
   uint32_t slot_count;
   uint32_t stack_arg_count;
@@ -2794,7 +2806,10 @@ static void process_insn(
       if (ctx.sp_promo && rn == 31u && rd == 29u && !is_sub && ctx.sp_promo->omit_x29_sp_mov) return;
       if (ctx.sp_promo && ctx.sp_promo->all_sp_promoted) {
         if (rn == 31u && rd == 31u) return;
+        if (rd == 31u && rn < 31u && !is_sub && imm == 0ULL) return;
       }
+      if (ctx.sp_promo && rd == 31u && rn < 31u && !is_sub && imm == 0ULL &&
+          ctx.sp_promo->elide_sp_restore && ctx.sp_promo->elide_sp_restore[ctx.cur_insn_idx] != 0u) return;
       if (ctx.sp_promo && ctx.sp_promo->alloca_split_active && rn == 31u && rd == 31u) return;
       if (ctx.sp_promo && ctx.sp_promo->alloca_split_active && rn == 29u && rd == 31u && !is_sub && imm == 0ULL) return;
       const bool elide_u32 = (!is64 && rd < 31u && rn < 31u &&
@@ -2932,12 +2947,42 @@ static void process_insn(
         if (rd < 31u) ctx.clear_adrp(rd);
         return;
       }
-      if (is64 && rn == 31u && rd == 31u && ctx.sp_promo && ctx.sp_promo->alloca_split_active && is_sub) {
-        rec();
-        tb->put_str("    sp = (uintptr_t)__builtin_alloca((size_t)(");
-        emit_ext_reg(*tb, rm, option, imm3);
-        tb->put_str("));\n");
-        return;
+      if (is64 && rn == 31u && ctx.sp_promo && ctx.sp_promo->alloca_split_active && is_sub) {
+        for (uint32_t pi = 0u; pi < ctx.sp_promo->probe_alloca_count; ++pi) {
+          if (ctx.sp_promo->probe_allocas[pi].emit_idx == ctx.cur_insn_idx) {
+            rec();
+            tb->put_str("    sp = (uintptr_t)__builtin_alloca((size_t)(");
+            tb->put_reg_x(ctx.sp_promo->probe_allocas[pi].hi_reg);
+            if (ctx.sp_promo->probe_allocas[pi].has_rem && ctx.sp_promo->probe_allocas[pi].rem_reg < 31u) {
+              tb->put_str(" + ");
+              tb->put_reg_x(ctx.sp_promo->probe_allocas[pi].rem_reg);
+            }
+            tb->put_str(" + 32ULL));\n");
+            return;
+          }
+        }
+        if (rd == 31u) {
+          rec();
+          tb->put_str("    sp = (uintptr_t)__builtin_alloca((size_t)(");
+          emit_ext_reg(*tb, rm, option, imm3);
+          tb->put_str("));\n");
+          return;
+        }
+        if (rd < 31u) {
+          rec();
+          tb->put_str("    ");
+          tb->put_reg_x(rd);
+          tb->put_str(" = (uintptr_t)__builtin_alloca((size_t)(");
+          emit_ext_reg(*tb, rm, option, imm3);
+          tb->put_str("));\n");
+          if (ctx.sp_promo->sp_used_after_alloca) {
+            tb->put_str("    sp = ");
+            tb->put_reg_x(rd);
+            tb->put_str(";\n");
+          }
+          ctx.clear_adrp(rd);
+          return;
+        }
       }
       if (is64 && rn == 31u && rd == 31u && (option == 2u || option == 3u) && imm3 == 0u) {
         if (ctx.sp_promo && ctx.sp_promo->all_sp_promoted) return;
@@ -3649,7 +3694,8 @@ static void process_insn(
           ((rt == 29u && rt2 == 30u) || (rt == 30u && rt2 == 29u))) {
         return;
       }
-      const bool is_x29_alloca = (rn == 29u && ctx.sp_promo && ctx.sp_promo->active && ctx.sp_promo->alloca_split_active);
+      const bool is_x29_alloca = (rn == 29u && mode == 2u && ctx.sp_promo && ctx.sp_promo->active &&
+                                  (ctx.sp_promo->alloca_split_active || ctx.sp_promo->x29_fixed_valid));
       const bool has_sp_off = is_x29_alloca || (rn == 31u && ctx.sp_promo && ctx.sp_promo->active &&
                                ctx.sp_promo->insn_sp_off &&
                                ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] != SpPromoState::kUnvisited);
@@ -4010,7 +4056,7 @@ static void process_insn(
       const SpSlot* sp_slot = nullptr;
       if (!is_regoff && !raw_q_sub && (bits <= 64u || (is_fp && bits == 128u)) && ctx.sp_promo && ctx.sp_promo->active &&
           ((rn == 31u && ctx.sp_promo->insn_sp_off && ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] != SpPromoState::kUnvisited) ||
-           (rn == 29u && ctx.sp_promo->alloca_split_active && is_uoff))) {
+           (rn == 29u && (ctx.sp_promo->alloca_split_active || ctx.sp_promo->x29_fixed_valid) && (is_uoff || idx_mode == 0u)))) {
         const int64_t sp_base = (rn == 29u)
             ? ctx.sp_promo->x29_canon_off
             : (ctx.sp_promo->insn_sp_off[ctx.cur_insn_idx] + ((idx_mode == 3u) ? disp : 0LL));
@@ -12391,7 +12437,7 @@ static void analyze_sp_promotion(
     uint64_t base_addr,
     const JumpTableInfo* jts,
     uint32_t jt_count,
-    const uint8_t* skip_insn,
+    uint8_t* skip_insn,
     AnalysisCtx& ctx,
     hex::Arena& work_arena,
     SpPromoState* out) {
@@ -12404,16 +12450,40 @@ static void analyze_sp_promotion(
   for (uint32_t i = 0u; i < word_count; ++i) sp_off[i] = kUnvisited;
   sp_off[0] = 0LL;
 
-  // Step 1: Forward constant SP-delta propagation across the CFG.
+  // Step 1: Forward constant SP-delta propagation across the CFG with GPR SP-copy tracking.
+  static constexpr int32_t kGprUnvis = 0x7FFFFFFF;
+  static constexpr int32_t kGprBad = 0x7FFFFFFE;
+  int32_t* gpr_sp = (word_count <= 4096u) ? work_arena.alloc<int32_t>(word_count * 31u) : nullptr;
+  uint8_t* elide_sp_restore = work_arena.alloc<uint8_t>(word_count);
+  if (elide_sp_restore) __builtin_memset(elide_sp_restore, 0, word_count);
+  if (gpr_sp) {
+    for (uint32_t k = 0u; k < word_count * 31u; ++k) gpr_sp[k] = kGprUnvis;
+    for (uint32_t r = 0u; r < 31u; ++r) gpr_sp[r] = kGprBad;
+  }
+
   bool converged = false;
   for (uint32_t iter = 0u; iter < 128u; ++iter) {
     bool changed = false;
     for (uint32_t i = 0u; i < word_count; ++i) {
       if (sp_off[i] == kUnvisited) continue;
+      int32_t cur_gpr[31];
+      if (gpr_sp) {
+        const int32_t* row = gpr_sp + i * 31u;
+        for (uint32_t r = 0u; r < 31u; ++r) cur_gpr[r] = row[r];
+      }
       if (skip_insn && skip_insn[i] != 0u) {
-        if (i + 1u < word_count && sp_off[i + 1u] == kUnvisited) {
-          sp_off[i + 1u] = sp_off[i];
-          changed = true;
+        if (i + 1u < word_count) {
+          if (sp_off[i + 1u] == kUnvisited) {
+            sp_off[i + 1u] = sp_off[i];
+            changed = true;
+          }
+          if (gpr_sp) {
+            int32_t* nrow = gpr_sp + (i + 1u) * 31u;
+            for (uint32_t r = 0u; r < 31u; ++r) {
+              if (nrow[r] == kGprUnvis) { nrow[r] = cur_gpr[r]; changed = true; }
+              else if (nrow[r] != cur_gpr[r] && nrow[r] != kGprBad) { nrow[r] = kGprBad; changed = true; }
+            }
+          }
         }
         continue;
       }
@@ -12421,19 +12491,72 @@ static void analyze_sp_promotion(
       const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
       int64_t next_off = sp_off[i];
 
-      if ((w & 0x1F800000u) == 0x11000000u) {
+      const bool is_bl = ((w & 0xFC000000u) == 0x94000000u);
+      const bool is_blr = ((w & 0xFFFFFC1Fu) == 0xD63F0000u || (w & 0xFFFFF81Fu) == 0xD63F081Fu || (w & 0xFFFFF800u) == 0xD73F0800u);
+      if (is_bl || is_blr) {
+        if (gpr_sp) {
+          for (uint32_t r = 0u; r < 19u; ++r) cur_gpr[r] = kGprBad;
+        }
+      } else if ((w & 0x1F800000u) == 0x11000000u) {
         const bool is_sub = ((w >> 30u) & 1u) != 0u;
         const bool sets_flags = ((w >> 29u) & 1u) != 0u;
+        const bool is64 = ((w >> 31u) & 1u) != 0u;
         const uint32_t rn = (w >> 5u) & 31u;
         const uint32_t rd = w & 31u;
+        const uint32_t sh = (w >> 22u) & 1u;
+        const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
         if (!sets_flags && rd == 31u) {
           if (rn != 31u) {
-            if (rn != 29u) out->has_dynamic_sp = true;
-            return;  // mov sp, xN / add sp, xN, #imm
+            if (is64 && gpr_sp && cur_gpr[rn] != kGprUnvis && cur_gpr[rn] != kGprBad) {
+              const int64_t restored = static_cast<int64_t>(cur_gpr[rn]) + (is_sub ? -imm : imm);
+              if (!is_sub && imm == 0LL && elide_sp_restore && sp_off[i] == restored) {
+                elide_sp_restore[i] = 1u;
+              }
+              next_off = restored;
+            } else {
+              out->has_dynamic_sp = true;
+              goto check_alloca_split;
+            }
+          } else {
+            next_off += is_sub ? -imm : imm;
           }
-          const uint32_t sh = (w >> 22u) & 1u;
-          const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
-          next_off += is_sub ? -imm : imm;
+        } else if (rd < 31u && gpr_sp) {
+          if (is64 && !sets_flags && rn == 31u && !is_sub) {
+            const int64_t v = next_off + imm;
+            cur_gpr[rd] = (v >= -16777216LL && v <= 16777216LL) ? static_cast<int32_t>(v) : kGprBad;
+          } else if (is64 && !sets_flags && rn < 31u && cur_gpr[rn] != kGprUnvis && cur_gpr[rn] != kGprBad) {
+            const int64_t v = static_cast<int64_t>(cur_gpr[rn]) + (is_sub ? -imm : imm);
+            cur_gpr[rd] = (v >= -16777216LL && v <= 16777216LL) ? static_cast<int32_t>(v) : kGprBad;
+          } else {
+            cur_gpr[rd] = kGprBad;
+          }
+        }
+      } else if ((w & 0xFF800000u) == 0xB2000000u) {
+        // 64-bit ORR (immediate): Rn=31 is XZR (NEVER SP!). Only match tracked 16B-aligned GPR xN with imm < 16.
+        const uint32_t rn = (w >> 5u) & 31u;
+        const uint32_t rd = w & 31u;
+        if (rd == 31u) {
+          out->has_dynamic_sp = true;
+          return;
+        }
+        if (gpr_sp) {
+          uint64_t bimm = 0ULL;
+          if (rn < 31u && cur_gpr[rn] != kGprUnvis && cur_gpr[rn] != kGprBad &&
+              (cur_gpr[rn] & 15) == 0 &&
+              decode_bitmask_imm((w >> 22u) & 1u, (w >> 10u) & 0x3Fu, (w >> 16u) & 0x3Fu, true, &bimm) &&
+              bimm < 16ULL) {
+            const int64_t v = static_cast<int64_t>(cur_gpr[rn]) + static_cast<int64_t>(bimm);
+            cur_gpr[rd] = (v >= -16777216LL && v <= 16777216LL) ? static_cast<int32_t>(v) : kGprBad;
+          } else {
+            cur_gpr[rd] = kGprBad;
+          }
+        }
+      } else if ((w & 0xFFE0FFE0u) == 0xAA0003E0u) {
+        // MOV xD, xM (ORR xD, xzr, xM)
+        const uint32_t rm = (w >> 16u) & 31u;
+        const uint32_t rd = w & 31u;
+        if (gpr_sp && rd < 31u) {
+          cur_gpr[rd] = (rm < 31u) ? cur_gpr[rm] : kGprBad;
         }
       } else if ((w & 0x1F800000u) == 0x12000000u && ((w >> 29u) & 3u) != 3u && (w & 31u) == 31u) {
         out->has_dynamic_sp = true;
@@ -12451,16 +12574,19 @@ static void analyze_sp_promotion(
             resolve_const_reg_before(words, i, rm, &cval, ctx.is_label) && cval <= 0x100000ULL) {
           next_off += is_sub ? -static_cast<int64_t>(cval) : static_cast<int64_t>(cval);
         } else {
-          if (frame_util::is_dynamic_sp_mutation(w)) { out->has_dynamic_sp = true; goto check_alloca_split; }
+          if (frame_util::is_dynamic_sp_mutation(w) || (!sets_flags && is_sub && rn == 31u && rd < 31u)) {
+            out->has_dynamic_sp = true;
+            goto check_alloca_split;
+          }
           return;  // extended reg add/sub touching sp
         }
       } else if ((w & 0x3A000000u) == 0x28000000u) {
         const uint32_t mode = (w >> 23u) & 3u;
         const uint32_t rn = (w >> 5u) & 31u;
+        const bool is_fp = ((w >> 26u) & 1u) != 0u;
+        const bool is_load = ((w >> 22u) & 1u) != 0u;
         if (rn == 31u && (mode == 1u || mode == 3u)) {
           const uint32_t opc = (w >> 30u) & 3u;
-          const bool is_fp = ((w >> 26u) & 1u) != 0u;
-          const bool is_load = ((w >> 22u) & 1u) != 0u;
           const bool valid_pair = (opc != 3u) && (is_fp || opc != 1u || is_load);
           if (valid_pair) {
             const int64_t imm7 = sign_extend((w >> 15u) & 0x7Fu, 7u);
@@ -12468,13 +12594,21 @@ static void analyze_sp_promotion(
             next_off += imm7 * static_cast<int64_t>(scale);
           }
         }
+        if (gpr_sp) {
+          if (!is_fp && is_load) {
+            const uint32_t rt1 = w & 31u, rt2 = (w >> 10u) & 31u;
+            if (rt1 < 31u) cur_gpr[rt1] = kGprBad;
+            if (rt2 < 31u) cur_gpr[rt2] = kGprBad;
+          }
+          if (rn < 31u && (mode == 1u || mode == 3u)) cur_gpr[rn] = kGprBad;
+        }
       } else if ((w & 0x3B200000u) == 0x38000000u && (w & 0x3B200C00u) != 0x38200800u) {
         const uint32_t idx_mode = (w >> 10u) & 3u;
         const uint32_t rn = (w >> 5u) & 31u;
+        const bool is_fp = ((w >> 26u) & 1u) != 0u;
+        const uint32_t opc = (w >> 22u) & 3u;
         if (rn == 31u && (idx_mode == 1u || idx_mode == 3u)) {
           const uint32_t size_f = (w >> 30u) & 3u;
-          const bool is_fp = ((w >> 26u) & 1u) != 0u;
-          const uint32_t opc = (w >> 22u) & 3u;
           const bool valid_ldst = is_fp
               ? !(size_f != 0u && (opc & 2u) != 0u)
               : (!(size_f >= 2u && opc == 3u) && !(size_f == 3u && opc == 2u));
@@ -12482,13 +12616,31 @@ static void analyze_sp_promotion(
             next_off += sign_extend((w >> 12u) & 0x1FFu, 9u);
           }
         }
+        if (gpr_sp) {
+          if (!is_fp && opc != 0u && (w & 31u) < 31u) cur_gpr[w & 31u] = kGprBad;
+          if (rn < 31u && (idx_mode == 1u || idx_mode == 3u)) cur_gpr[rn] = kGprBad;
+        }
       } else if ((w & 0xBF800000u) == 0x0D800000u && (((w >> 5u) & 31u) == 31u)) {
         return;  // LD1/ST1 single-structure post-index mutating SP
+      } else if (gpr_sp) {
+        const bool is_branch_or_cmp = ((w & 0x1C000000u) == 0x14000000u) ||
+                                      ((w & 0x3B000000u) == 0x39000000u && ((w >> 22u) & 3u) == 0u) ||
+                                      ((w & 0x3B200C00u) == 0x38200800u && ((w >> 22u) & 3u) == 0u);
+        if (!is_branch_or_cmp && (w & 31u) < 31u) {
+          cur_gpr[w & 31u] = kGprBad;
+        }
       }
       if (next_off < -16777216LL || next_off > 16777216LL) return;
 
       auto prop = [&](uint32_t tgt_idx) -> bool {
         if (tgt_idx >= word_count) return true;
+        if (gpr_sp) {
+          int32_t* trow = gpr_sp + tgt_idx * 31u;
+          for (uint32_t r = 0u; r < 31u; ++r) {
+            if (trow[r] == kGprUnvis) { trow[r] = cur_gpr[r]; changed = true; }
+            else if (trow[r] != cur_gpr[r] && trow[r] != kGprBad) { trow[r] = kGprBad; changed = true; }
+          }
+        }
         if (sp_off[tgt_idx] == kUnvisited) {
           sp_off[tgt_idx] = next_off;
           changed = true;
@@ -12505,7 +12657,7 @@ static void analyze_sp_promotion(
       if (is_b) {
         const uint64_t tgt = pc + static_cast<uint64_t>(sign_extend(w & 0x03FFFFFFu, 26u) * 4LL);
         uint32_t tidx = 0u;
-        if (is_internal_target(tgt, base_addr, word_count, &tidx) && !prop(tidx)) return;
+        if (is_internal_target(tgt, base_addr, word_count, &tidx) && !prop(tidx)) { out->has_dynamic_sp = true; goto check_alloca_split; }
         continue;
       }
       if (is_br) {
@@ -12513,11 +12665,11 @@ static void analyze_sp_promotion(
           if (jts[j].br_idx == i && jts[j].resolved) {
             for (uint32_t c = 0u; c < jts[j].case_count; ++c) {
               uint32_t tidx = 0u;
-              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx) && !prop(tidx)) return;
+              if (is_internal_target(jts[j].case_targets[c], base_addr, word_count, &tidx) && !prop(tidx)) { out->has_dynamic_sp = true; goto check_alloca_split; }
             }
             if (jts[j].has_default_target) {
               uint32_t didx = 0u;
-              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx) && !prop(didx)) return;
+              if (is_internal_target(jts[j].default_target, base_addr, word_count, &didx) && !prop(didx)) { out->has_dynamic_sp = true; goto check_alloca_split; }
             }
           }
         }
@@ -12526,55 +12678,270 @@ static void analyze_sp_promotion(
       if ((w & 0x7E000000u) == 0x34000000u || (w & 0xFF000010u) == 0x54000000u) {
         const uint64_t tgt = pc + static_cast<uint64_t>(sign_extend((w >> 5u) & 0x7FFFFu, 19u) * 4LL);
         uint32_t tidx = 0u;
-        if (is_internal_target(tgt, base_addr, word_count, &tidx) && !prop(tidx)) return;
+        if (is_internal_target(tgt, base_addr, word_count, &tidx) && !prop(tidx)) { out->has_dynamic_sp = true; goto check_alloca_split; }
       } else if ((w & 0x7E000000u) == 0x36000000u) {
         const uint64_t tgt = pc + static_cast<uint64_t>(sign_extend((w >> 5u) & 0x3FFFu, 14u) * 4LL);
         uint32_t tidx = 0u;
-        if (is_internal_target(tgt, base_addr, word_count, &tidx) && !prop(tidx)) return;
+        if (is_internal_target(tgt, base_addr, word_count, &tidx) && !prop(tidx)) { out->has_dynamic_sp = true; goto check_alloca_split; }
       }
-      if (i + 1u < word_count && !prop(i + 1u)) return;
+      if (i + 1u < word_count && !prop(i + 1u)) { out->has_dynamic_sp = true; goto check_alloca_split; }
     }
     if (!changed) {
       converged = true;
       break;
     }
   }
+  out->elide_sp_restore = elide_sp_restore;
   if (!converged) {
     out->has_dynamic_sp = true;
   check_alloca_split:
-    // Dynamic SP split-promotion (P7 pseudoStack < 38):
-    // When x29 frame pointer is established in prologue and never reassigned/escaped,
-    // promote fixed [x29, #imm] / pre-alloca [sp, #imm] slots to local variables and
-    // map `sub sp, sp, xM` to `__builtin_alloca(...)` without emitting `__hex_stack_frame`.
+    // Dynamic SP split-promotion (VLA / alloca / stack-clash-protection):
     int64_t x29_off = 0LL;
     bool found_x29_init = false;
     uint32_t dyn_sub_count = 0u;
     bool dyn_bad = false;
     uint32_t init_idx = word_count;
+    uint8_t* local_skip = work_arena.alloc<uint8_t>(word_count);
+    if (!local_skip) return;
+    __builtin_memset(local_skip, 0, word_count);
+
+    // 1. Scan for x29 init (shrink-wrap safe: do NOT stop at first early ret/branch).
     for (uint32_t i = 0u; i < word_count; ++i) {
       if (skip_insn && skip_insn[i] != 0u) continue;
       const uint32_t w = words[i];
-      if (!found_x29_init) {
-        if ((w & 0xFF8003FFu) == 0x910003FDu) {  // add x29, sp, #imm (mov x29, sp)
-          if (sp_off[i] == kUnvisited) { dyn_bad = true; break; }
-          const uint32_t sh = (w >> 22u) & 1u;
-          const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
-          x29_off = sp_off[i] + imm;
+      if ((w & 0xFF8003FFu) == 0x910003FDu) {  // add x29, sp, #imm (mov x29, sp)
+        if (sp_off[i] == kUnvisited) { dyn_bad = true; break; }
+        const uint32_t sh = (w >> 22u) & 1u;
+        const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+        const int64_t cand_off = sp_off[i] + imm;
+        if (!found_x29_init) {
+          x29_off = cand_off;
           found_x29_init = true;
           init_idx = i;
-        } else if ((w & 0x7C000000u) == 0x14000000u || (w & 0xFE000000u) == 0xD6000000u) {
+        } else if (x29_off != cand_off) {
+          dyn_bad = true;
           break;
         }
       }
-      if (frame_util::is_dynamic_sp_mutation(w)) {
-        const bool is_sub = ((w >> 30u) & 1u) != 0u;
-        const uint32_t rn = (w >> 5u) & 31u;
-        const uint32_t rd = w & 31u;
-        if (!is_sub || rn != 31u || rd != 31u) { dyn_bad = true; break; }
+    }
+
+    // 2. Detect GCC -fstack-clash-protection probe loops and emit unconditionally at loop entry.
+    if (found_x29_init && !dyn_bad) {
+      for (uint32_t i = 0u; i + 4u < word_count && out->probe_alloca_count < SpPromoState::kMaxProbeAllocas; ++i) {
+        if ((skip_insn && skip_insn[i] != 0u) || local_skip[i] != 0u) continue;
+        const uint32_t w0 = words[i];
+        if ((w0 & 0xFFE00000u) != 0xCB200000u) continue;
+        const uint32_t rn0 = (w0 >> 5u) & 31u;
+        const uint32_t x_tgt = w0 & 31u;
+        const uint32_t x_hi = (w0 >> 16u) & 31u;
+        if (rn0 != 31u || x_tgt >= 31u || x_hi >= 31u) continue;
+        uint32_t probe_sub_idx = word_count;
+        uint32_t probe_bne_idx = word_count;
+        for (uint32_t k = i + 1u; k < word_count && k <= i + 14u; ++k) {
+          const uint32_t wk = words[k];
+          if ((wk & 0xFFC003FFu) == 0xD14003FFu) {
+            const uint32_t imm12 = (wk >> 10u) & 0xFFFu;
+            if (imm12 == 1u || imm12 == 16u) {
+              probe_sub_idx = k;
+              break;
+            }
+          }
+        }
+        if (probe_sub_idx >= word_count || probe_sub_idx + 2u >= word_count) continue;
+        bool saw_probe_str = false;
+        bool saw_cmp_tgt = false;
+        // Check for pre-loop `cmp sp, x_tgt` as well (while-loop form in GCC O0/O1/Os)
+        for (uint32_t k = i + 1u; k < probe_sub_idx; ++k) {
+          if ((words[k] & 0xFFE003FFu) == 0xEB2003FFu && ((words[k] >> 16u) & 31u) == x_tgt) {
+            saw_cmp_tgt = true;
+          }
+        }
+        for (uint32_t k = probe_sub_idx + 1u; k < word_count && k <= probe_sub_idx + 6u; ++k) {
+          const uint32_t wk = words[k];
+          if ((wk & 0xFFC003FFu) == 0xF90003FFu || (wk & 0xFFE00FFFu) == 0xF80003FFu) {
+            saw_probe_str = true;
+          } else if ((wk & 0xFFE003FFu) == 0xEB2003FFu && ((wk >> 16u) & 31u) == x_tgt) {
+            saw_cmp_tgt = true;
+          } else if (((wk & 0xFF00001Fu) == 0x54000001u || (wk & 0xFC000000u) == 0x14000000u) && saw_cmp_tgt) {
+            const int64_t delta = ((wk & 0xFC000000u) == 0x14000000u)
+                ? sign_extend(wk & 0x03FFFFFFu, 26u)
+                : sign_extend((wk >> 5u) & 0x7FFFFu, 19u);
+            const int64_t tgt_k = static_cast<int64_t>(k) + delta;
+            if (tgt_k >= static_cast<int64_t>(i + 1u) && tgt_k <= static_cast<int64_t>(probe_sub_idx)) {
+              probe_bne_idx = k;
+              break;
+            }
+          }
+        }
+        if (!saw_probe_str || !saw_cmp_tgt || probe_bne_idx >= word_count) continue;
+        uint32_t rem_reg = 31u;
+        uint32_t total_reg = 31u;
+        bool has_rem = false;
+        uint32_t end_skip = probe_bne_idx;
+        for (uint32_t k = probe_bne_idx + 1u; k < word_count && k <= probe_bne_idx + 8u; ++k) {
+          const uint32_t wk = words[k];
+          // Optional `and x_rem, reg_total, #0xFFFF` (64-bit logical AND imm)
+          if ((wk & 0xFF800000u) == 0x92000000u && !has_rem) {
+            uint64_t bimm = 0ULL;
+            if (decode_bitmask_imm((wk >> 22u) & 1u, (wk >> 10u) & 0x3Fu, (wk >> 16u) & 0x3Fu, true, &bimm) &&
+                bimm == 0xFFFFULL) {
+              rem_reg = wk & 31u;
+              total_reg = (wk >> 5u) & 31u;
+              end_skip = k;
+              continue;
+            }
+          }
+          if ((wk & 0x7F000000u) == 0x34000000u && !has_rem) {
+            rem_reg = wk & 31u;
+            end_skip = k;
+            continue;
+          }
+          if ((wk & 0xFFE003FFu) == 0xCB2003FFu) {
+            const uint32_t rm = (wk >> 16u) & 31u;
+            if (!has_rem && (rem_reg == 31u || rem_reg == rm)) {
+              rem_reg = rm;
+              has_rem = true;
+              end_skip = k;
+              // Skip post-remainder probe stores: `str xzr, [sp]` and optional `[and xR, total, #0xFFFF]; cmp xR, #0x400; b.lo; str xzr, [sp, #0x400]`
+              uint32_t pk = k + 1u;
+              while (pk < word_count && pk <= k + 8u) {
+                const uint32_t pw = words[pk];
+                if ((pw & 0xFFC003FFu) == 0xF90003FFu || (pw & 0xFFE00FFFu) == 0xF80003FFu) {
+                  end_skip = pk;
+                  ++pk;
+                  continue;
+                }
+                if ((pw & 0xFF800000u) == 0x92000000u && pk + 3u < word_count &&
+                    (words[pk + 1u] & 0xFFFFFC1Fu) == 0xF110001Fu &&
+                    (words[pk + 2u] & 0xFF000010u) == 0x54000000u &&
+                    (words[pk + 3u] & 0xFFC003FFu) == 0xF90003FFu) {
+                  end_skip = pk + 3u;
+                  pk += 4u;
+                  continue;
+                }
+                if ((pw & 0xFFFFFC1Fu) == 0xF110001Fu && pk + 2u < word_count &&
+                    (words[pk + 1u] & 0xFF000010u) == 0x54000000u &&
+                    (words[pk + 2u] & 0xFFC003FFu) == 0xF90003FFu) {
+                  end_skip = pk + 2u;
+                  pk += 3u;
+                  continue;
+                }
+                break;
+              }
+              break;
+            }
+          }
+          if (!has_rem && ((wk & 0xFFC003FFu) == 0xF90003FFu || (wk & 0xFFE00FFFu) == 0xF80003FFu)) {
+            end_skip = k;
+            continue;
+          }
+          break;
+        }
+        // Prefer un-clobbered `total_reg` (full size before `& 0xFFFF`) when available; otherwise fall back to `x_hi + rem_reg`.
+        if (total_reg < 31u) {
+          out->probe_allocas[out->probe_alloca_count++] = SpPromoState::ProbeAlloca{i, total_reg, 31u, false};
+        } else {
+          if (x_tgt == x_hi) continue;
+          out->probe_allocas[out->probe_alloca_count++] = SpPromoState::ProbeAlloca{i, x_hi, rem_reg, has_rem};
+        }
+        for (uint32_t k = i + 1u; k <= end_skip; ++k) local_skip[k] = 1u;
         ++dyn_sub_count;
       }
     }
-    if (found_x29_init && !dyn_bad && dyn_sub_count > 0u) {
+
+    // 3. Count remaining dynamic SP mutations and detect non-shared Clang O0 VLA SP save/restore slots.
+    bool sp_read_after_dyn = false;
+    bool seen_dyn_sub = false;
+    if (!dyn_bad) {
+      for (uint32_t i = 0u; i < word_count; ++i) {
+        if ((skip_insn && skip_insn[i] != 0u) || local_skip[i] != 0u) continue;
+        const uint32_t w = words[i];
+        bool is_probe_emit = false;
+        for (uint32_t pi = 0u; pi < out->probe_alloca_count; ++pi) {
+          if (out->probe_allocas[pi].emit_idx == i) { is_probe_emit = true; break; }
+        }
+        if (is_probe_emit) { seen_dyn_sub = true; continue; }
+        const bool is_ext_sub_sp = ((w & 0xFFE00000u) == 0xCB200000u) && (((w >> 5u) & 31u) == 31u);
+        if (frame_util::is_dynamic_sp_mutation(w) || is_ext_sub_sp) {
+          const bool is_sub = ((w >> 30u) & 1u) != 0u;
+          const uint32_t rn = (w >> 5u) & 31u;
+          if (!is_sub || rn != 31u) { dyn_bad = true; break; }
+          ++dyn_sub_count;
+          seen_dyn_sub = true;
+          continue;
+        }
+        if (seen_dyn_sub && (((w >> 5u) & 31u) == 31u)) {
+          const bool is_epil_ldp = ((w & 0x3A000000u) == 0x28000000u) && (((w >> 22u) & 1u) != 0u);
+          const bool is_epil_add = ((w & 0xFF8003FFu) == 0x910003FFu);
+          if (!is_epil_ldp && !is_epil_add) sp_read_after_dyn = true;
+        }
+        if (found_x29_init && (w & 0xFFFFFFE0u) == 0x910003E0u && (w & 31u) < 31u && (w & 31u) != 29u && i + 1u < word_count) {
+          const uint32_t xs = w & 31u;
+          const uint32_t wn = words[i + 1u];
+          int64_t soff = 0LL;
+          bool matched_st = false;
+          if ((wn & 0xFFE00C00u) == 0xF8000000u && ((wn >> 5u) & 31u) == 29u && (wn & 31u) == xs) {
+            soff = x29_off + sign_extend((wn >> 12u) & 0x1FFu, 9u);
+            matched_st = true;
+          } else if ((wn & 0xFFC00000u) == 0xF9000000u && ((wn >> 5u) & 31u) == 29u && (wn & 31u) == xs) {
+            soff = x29_off + static_cast<int64_t>((wn >> 10u) & 0xFFFu) * 8LL;
+            matched_st = true;
+          }
+          if (matched_st) {
+            uint32_t other_uses = 0u;
+            uint32_t restore_cnt = 0u;
+            for (uint32_t k = 0u; k < word_count; ++k) {
+              if (k == i + 1u) continue;
+              const uint32_t wk = words[k];
+              int64_t koff = 0LL;
+              bool is_ld = false, is_acc = false;
+              if (((wk & 0xFFE00C00u) == 0xF8400000u || (wk & 0xFFE00C00u) == 0xF8000000u) && ((wk >> 5u) & 31u) == 29u) {
+                koff = x29_off + sign_extend((wk >> 12u) & 0x1FFu, 9u);
+                is_ld = ((wk & 0xFFE00C00u) == 0xF8400000u);
+                is_acc = true;
+              } else if (((wk & 0xFFC00000u) == 0xF9400000u || (wk & 0xFFC00000u) == 0xF9000000u) && ((wk >> 5u) & 31u) == 29u) {
+                koff = x29_off + static_cast<int64_t>((wk >> 10u) & 0xFFFu) * 8LL;
+                is_ld = ((wk & 0xFFC00000u) == 0xF9400000u);
+                is_acc = true;
+              }
+              if (is_acc && koff == soff) {
+                if (is_ld && k + 1u < word_count &&
+                    (words[k + 1u] & 0xFFFFFC1Fu) == 0x9100001Fu &&
+                    ((words[k + 1u] >> 5u) & 31u) == (wk & 31u)) {
+                  ++restore_cnt;
+                } else {
+                  ++other_uses;
+                }
+              }
+            }
+            if (other_uses == 0u && restore_cnt > 0u) {
+              local_skip[i] = 1u;
+              local_skip[i + 1u] = 1u;
+              for (uint32_t k = 0u; k + 1u < word_count; ++k) {
+                const uint32_t wk = words[k];
+                int64_t koff = 0LL;
+                bool is_ld = false;
+                if ((wk & 0xFFE00C00u) == 0xF8400000u && ((wk >> 5u) & 31u) == 29u) {
+                  koff = x29_off + sign_extend((wk >> 12u) & 0x1FFu, 9u);
+                  is_ld = true;
+                } else if ((wk & 0xFFC00000u) == 0xF9400000u && ((wk >> 5u) & 31u) == 29u) {
+                  koff = x29_off + static_cast<int64_t>((wk >> 10u) & 0xFFFu) * 8LL;
+                  is_ld = true;
+                }
+                if (is_ld && koff == soff &&
+                    (words[k + 1u] & 0xFFFFFC1Fu) == 0x9100001Fu &&
+                    ((words[k + 1u] >> 5u) & 31u) == (wk & 31u)) {
+                  local_skip[k] = 1u;
+                  local_skip[k + 1u] = 1u;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!dyn_bad && dyn_sub_count > 0u) {
       bool x29_clean = true;
       int64_t a_min_off = 0LL;
       auto add_a_slot = [&](int64_t canon_off, uint8_t width, bool is_fp, bool is_load) -> bool {
@@ -12591,28 +12958,35 @@ static void analyze_sp_promotion(
         return true;
       };
       for (uint32_t i = 0u; i < word_count && x29_clean; ++i) {
-        if (skip_insn && skip_insn[i] != 0u) continue;
+        if ((skip_insn && skip_insn[i] != 0u) || local_skip[i] != 0u) continue;
         const uint32_t w = words[i];
-        // Ignore prologue x29 init & epilogue mov sp, x29
-        if (i == init_idx) continue;
-        if ((w & 0xFFFFFFFFu) == 0x910003BFu) continue;  // mov sp, x29
-        // Allow [sp, #imm] only if before dynamic SP (sp_off[i] != kUnvisited)
+        if (found_x29_init && (i == init_idx || (w & 0xFF8003FFu) == 0x910003FDu)) continue;
+        if (found_x29_init && (w & 0xFFFFFFFFu) == 0x910003BFu) continue;
+        if ((w & 0xFFFFFC1Fu) == 0x9100001Fu && ((w >> 5u) & 31u) < 31u) {
+          const uint32_t src_r = (w >> 5u) & 31u;
+          if (i > 0u && ((words[i - 1u] & 0xFFE00000u) == 0xCB200000u) &&
+              (((words[i - 1u] >> 5u) & 31u) == 31u) && (words[i - 1u] & 31u) == src_r) {
+            local_skip[i] = 1u;
+            continue;
+          }
+        }
         if (sp_off[i] == kUnvisited && ((w >> 5u) & 31u) == 31u) {
-          // Allow epilogue ldp/ldr/add sp after mov sp, x29, or sub sp, sp, xM, or and sp, sp, #imm
-          const bool is_dyn = frame_util::is_dynamic_sp_mutation(w);
+          const bool is_dyn = frame_util::is_dynamic_sp_mutation(w) ||
+                              (((w & 0xFFE00000u) == 0xCB200000u) && (((w >> 5u) & 31u) == 31u));
           const bool is_and_sp = ((w & 0xFF8003FFu) == 0x920003FFu);
           const bool is_ldp_sp = ((w & 0x3A000000u) == 0x28000000u) && (((w >> 22u) & 1u) != 0u);
           const bool is_add_sp_imm = ((w & 0xFF8003FFu) == 0x910003FFu);
-          if (!is_dyn && !is_and_sp && !is_ldp_sp && !is_add_sp_imm) { x29_clean = false; break; }
+          const bool is_add_xbuf_sp = ((w & 0xFF8003E0u) == 0x910003E0u) && ((w & 31u) < 31u);
+          if (!is_dyn && !is_and_sp && !is_ldp_sp && !is_add_sp_imm && !is_add_xbuf_sp) { x29_clean = false; break; }
         }
-        // Check x29 usage
         const bool is_stp_ldp = ((w & 0x3A000000u) == 0x28000000u);
         const bool is_uoff_ldr = ((w & 0x3B400000u) == 0x39400000u) || ((w & 0x3B400000u) == 0x39000000u);
+        const bool is_unsc_ldr = ((w & 0x3B200C00u) == 0x38000000u);
         if (is_stp_ldp && (((w >> 5u) & 31u) == 29u || ((w >> 5u) & 31u) == 31u)) {
           const uint32_t rn = (w >> 5u) & 31u;
           const uint32_t mode = (w >> 23u) & 3u;
-          if (rn == 29u && mode != 2u) { x29_clean = false; break; }
-          if (rn == 31u && sp_off[i] == kUnvisited) continue;  // epilogue ldp
+          if (rn == 29u && (!found_x29_init || mode != 2u)) { x29_clean = false; break; }
+          if (rn == 31u && sp_off[i] == kUnvisited) continue;
           const uint32_t opc = (w >> 30u) & 3u;
           const bool is_fp = ((w >> 26u) & 1u) != 0u;
           const bool is_load = ((w >> 22u) & 1u) != 0u;
@@ -12629,14 +13003,17 @@ static void analyze_sp_promotion(
           }
           continue;
         }
-        if (is_uoff_ldr && (((w >> 5u) & 31u) == 29u || ((w >> 5u) & 31u) == 31u)) {
+        if ((is_uoff_ldr || is_unsc_ldr) && (((w >> 5u) & 31u) == 29u || ((w >> 5u) & 31u) == 31u)) {
           const uint32_t rn = (w >> 5u) & 31u;
+          if (rn == 29u && !found_x29_init) { x29_clean = false; break; }
           if (rn == 31u && sp_off[i] == kUnvisited) { x29_clean = false; break; }
           const uint32_t size_f = (w >> 30u) & 3u;
           const bool is_fp = ((w >> 26u) & 1u) != 0u;
           const uint32_t opc = (w >> 22u) & 3u;
           const uint32_t bits = is_fp ? (8u << (size_f | ((opc & 2u) << 1u))) : (8u << size_f);
-          const int64_t disp = static_cast<int64_t>((w >> 10u) & 0xFFFu) * static_cast<int64_t>(bits >> 3u);
+          const int64_t disp = is_uoff_ldr
+              ? (static_cast<int64_t>((w >> 10u) & 0xFFFu) * static_cast<int64_t>(bits >> 3u))
+              : sign_extend((w >> 12u) & 0x1FFu, 9u);
           const bool is_load = is_fp ? ((opc & 1u) != 0u) : (opc != 0u);
           const int64_t base = (rn == 29u) ? x29_off : sp_off[i];
           if (!add_a_slot(base + disp, static_cast<uint8_t>(bits >> 3u), is_fp, is_load)) {
@@ -12644,17 +13021,17 @@ static void analyze_sp_promotion(
           }
           continue;
         }
-        // Any other instruction touching or overwriting x29 escapes or clobbers frame -> bail safely
         const bool is_non_branch_non_store =
             (w & 0x1C000000u) != 0x14000000u &&
             !((w & 0x3A000000u) == 0x28000000u && ((w >> 22u) & 1u) == 0u) &&
-            !((w & 0x3B000000u) == 0x39000000u && ((w >> 22u) & 3u) == 0u);
-        if (i > init_idx && (((w >> 5u) & 31u) == 29u || ((w >> 16u) & 31u) == 29u ||
+            !((w & 0x3B000000u) == 0x39000000u && ((w >> 22u) & 3u) == 0u) &&
+            !((w & 0x3B200C00u) == 0x38000000u && ((w >> 22u) & 3u) == 0u);
+        if (found_x29_init && i > init_idx && (((w >> 5u) & 31u) == 29u || ((w >> 16u) & 31u) == 29u ||
                              (is_non_branch_non_store && (w & 31u) == 29u))) {
           x29_clean = false; break;
         }
       }
-      if (x29_clean && out->slot_count > 0u) {
+      if (x29_clean) {
         bool any_conf = false;
         for (uint32_t s = 0u; s < out->slot_count; ++s) {
           for (uint32_t t = s + 1u; t < out->slot_count; ++t) {
@@ -12677,9 +13054,17 @@ static void analyze_sp_promotion(
               ctx.uses_uint128 = true;
             }
           }
+          if (skip_insn) {
+            for (uint32_t k = 0u; k < word_count; ++k) {
+              if (local_skip[k] != 0u) skip_insn[k] = 1u;
+            }
+          }
+          ctx.uses_uintptr = true;
           out->active = true;
           out->alloca_split_active = true;
-          out->omit_x29_sp_mov = true;
+          out->x29_fixed_valid = found_x29_init;
+          out->sp_used_after_alloca = sp_read_after_dyn;
+          out->omit_x29_sp_mov = found_x29_init;
           out->x29_canon_off = x29_off;
           out->min_sp_off = a_min_off;
           out->insn_sp_off = sp_off;
@@ -12687,12 +13072,38 @@ static void analyze_sp_promotion(
         }
       }
       out->slot_count = 0u;
+      out->probe_alloca_count = 0u;
     }
     return;
   }
 
-  // Step 2: Check for SP escape and collect all fixed [sp, #imm] accesses.
+  // Step 2: Check for SP escape and collect all fixed [sp, #imm] / [x29, #imm] accesses.
   bool has_x29_sp_mov = false;
+  bool x29_fixed_cand = false;
+  bool x29_fixed_broken = false;
+  bool x29_has_unpromoted_use = false;
+  int64_t x29_fixed_off = 0LL;
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    if (sp_off[i] == kUnvisited || (skip_insn && skip_insn[i] != 0u)) continue;
+    const uint32_t w = words[i];
+    if ((w & 0xFF8003FFu) == 0x910003FDu) {
+      const uint32_t sh = (w >> 22u) & 1u;
+      const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+      const int64_t off = sp_off[i] + imm;
+      if (!x29_fixed_cand) { x29_fixed_cand = true; x29_fixed_off = off; }
+      else if (x29_fixed_off != off) { x29_fixed_broken = true; }
+      continue;
+    }
+    if ((w & 0x3A000000u) == 0x28000000u && (((w >> 5u) & 31u) == 31u)) continue;
+    if (((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u) &&
+        (((w >> 5u) & 31u) == 31u) && ((w & 31u) == 29u)) continue;
+    const bool is_br_or_st = ((w & 0x1C000000u) == 0x14000000u) ||
+                             ((w & 0x3A000000u) == 0x28000000u && ((w >> 22u) & 1u) == 0u) ||
+                             ((w & 0x3B000000u) == 0x39000000u && ((w >> 22u) & 3u) == 0u) ||
+                             ((w & 0x3B200000u) == 0x38000000u && ((w >> 22u) & 3u) == 0u);
+    if (!is_br_or_st && (w & 31u) == 29u) { x29_fixed_broken = true; }
+  }
+  const bool use_x29_fixed = x29_fixed_cand && !x29_fixed_broken;
   bool sp_escaped = false;
   bool unpromoted_sp_access = false;
   bool has_sp_escape = false;
@@ -12941,12 +13352,23 @@ static void analyze_sp_promotion(
         }
         sp_escaped = true; unpromoted_sp_access = true; continue;  // sp address escapes; keep scanning for callee-saved spills
       }
+      if (use_x29_fixed && rn == 29u && !sets_flags && !is_sub && rd < 31u) {
+        const uint32_t sh = (w >> 22u) & 1u;
+        const int64_t imm = static_cast<int64_t>(static_cast<uint64_t>((w >> 10u) & 0xFFFu) << (sh ? 12u : 0u));
+        const int64_t esc_off = x29_fixed_off + imm;
+        if (!has_sp_escape || esc_off < min_escape_off) min_escape_off = esc_off;
+        has_sp_escape = true;
+        escaped_sp_regs |= (1u << rd);
+        unpromoted_sp_access = true;
+        x29_has_unpromoted_use = true;
+        continue;
+      }
       continue;
     }
     // LDP / STP
     if ((w & 0x3A000000u) == 0x28000000u) {
       const uint32_t rn = (w >> 5u) & 31u;
-      if (rn != 31u) continue;
+      if (rn != 31u && !(use_x29_fixed && rn == 29u && ((w >> 23u) & 3u) == 2u)) continue;
       const uint32_t opc = (w >> 30u) & 3u;
       const bool is_fp = ((w >> 26u) & 1u) != 0u;
       const uint32_t mode = (w >> 23u) & 3u;
@@ -12972,7 +13394,7 @@ static void analyze_sp_promotion(
         continue;
       }
       const int64_t disp = imm7 * static_cast<int64_t>(scale);
-      const int64_t base = sp_off[i] + ((mode == 3u) ? disp : 0LL);
+      const int64_t base = (rn == 29u) ? x29_fixed_off : (sp_off[i] + ((mode == 3u) ? disp : 0LL));
       const int64_t eff0 = (mode == 0u || mode == 2u) ? disp : 0LL;
       const int64_t eff1 = eff0 + static_cast<int64_t>(scale);
       const bool is_q128 = (is_fp && bits == 128u);
@@ -12990,7 +13412,9 @@ static void analyze_sp_promotion(
     // LDR / STR
     if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u) {
       const uint32_t rn = (w >> 5u) & 31u;
-      if (rn != 31u) continue;
+      const bool is_uoff_or_unsc = ((w & 0x3B000000u) == 0x39000000u) ||
+                                   (((w & 0x3B200C00u) != 0x38200800u) && (((w >> 10u) & 3u) == 0u));
+      if (rn != 31u && !(use_x29_fixed && rn == 29u && is_uoff_or_unsc)) continue;
       const uint32_t size_f = (w >> 30u) & 3u;
       const bool is_fp = ((w >> 26u) & 1u) != 0u;
       const uint32_t opc = (w >> 22u) & 3u;
@@ -13033,7 +13457,7 @@ static void analyze_sp_promotion(
       const int64_t disp = is_uoff
           ? static_cast<int64_t>(((w >> 10u) & 0xFFFu) * scale)
           : sign_extend((w >> 12u) & 0x1FFu, 9u);
-      const int64_t base = sp_off[i] + ((idx_mode == 3u) ? disp : 0LL);
+      const int64_t base = (rn == 29u) ? x29_fixed_off : (sp_off[i] + ((idx_mode == 3u) ? disp : 0LL));
       const int64_t eff = (idx_mode == 1u || idx_mode == 3u) ? 0LL : disp;
       if (fp_unpromotable) {
         if (!record_unpromoted(base + eff, static_cast<uint8_t>(bits >> 3u))) return;
@@ -13132,7 +13556,13 @@ static void analyze_sp_promotion(
         break;
       }
     }
-    if (x29_read_non_save) {
+    if (use_x29_fixed) {
+      out->x29_fixed_valid = true;
+      out->x29_canon_off = x29_fixed_off;
+      if (!x29_has_unpromoted_use && !x29_read_non_save) {
+        out->omit_x29_sp_mov = true;
+      }
+    } else if (x29_read_non_save) {
       sp_escaped = true;
       unpromoted_sp_access = true;
     } else {
@@ -13164,10 +13594,7 @@ static void analyze_sp_promotion(
     if (!out->slots[i].conflicted) {
       const int64_t s_lo = out->slots[i].canon_off;
       const int64_t s_hi = s_lo + static_cast<int64_t>(out->slots[i].width);
-      if (has_sp_escape && s_hi > min_escape_off) {
-        out->slots[i].conflicted = true;
-      }
-      for (uint32_t u = 0u; !out->slots[i].conflicted && u < unpromoted_count; ++u) {
+      for (uint32_t u = 0u; u < unpromoted_count; ++u) {
         const int64_t u_lo = unpromoted_ranges[u].off;
         const int64_t u_hi = u_lo + static_cast<int64_t>(unpromoted_ranges[u].width);
         if (s_lo < u_hi && u_lo < s_hi) {
@@ -13181,6 +13608,10 @@ static void analyze_sp_promotion(
         out->slots[i].written && !out->slots[i].spill_bad &&
         out->slots[i].spill_store_count == 1u && out->slots[i].spill_reg != 0xFFu) {
       out->slots[i].is_callee_save_spill = true;
+    }
+    if (!out->slots[i].conflicted && !out->slots[i].is_callee_save_spill &&
+        has_sp_escape && (out->slots[i].canon_off + static_cast<int64_t>(out->slots[i].width)) > min_escape_off) {
+      out->slots[i].conflicted = true;
     }
     if (sp_escaped && !out->slots[i].is_callee_save_spill) {
       out->slots[i].conflicted = true;

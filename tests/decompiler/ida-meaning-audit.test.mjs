@@ -484,8 +484,8 @@ L1:
     return x9;
 }`;
   const out = run(src);
-  // On the second iteration via `goto L1`, x8 is 20 so x9 is 21, NOT constant 11.
-  assert.match(out, /L1:/);
+  // On the second iteration via `goto L1` (or structured loop), x8 is 20 so x9 is 21, NOT constant 11.
+  assert.match(out, /(?:L1:|while\s*\(\s*1\s*\)|do\s*\{)/);
   assert.match(out, /10/);
   assert.match(out, /20/);
   assert.doesNotMatch(out, /return\s+11\s*;/);
@@ -1020,11 +1020,11 @@ L1:
     return x9;
 }`;
   const out = run(src);
-  // Folding `x8 = step_val(a1)` into `int x8 = step_val(a1);` above `L1:` skips step_val on `goto L1`.
-  const labelPos = out.indexOf('L1:');
+  // Folding `x8 = step_val(a1)` into `int x8 = step_val(a1);` above loop entry skips step_val on back-edge.
+  const entryPos = out.indexOf('L1:') >= 0 ? out.indexOf('L1:') : out.search(/\b(?:do|while)\b/);
   const callPos = out.indexOf('step_val(');
-  assert.ok(labelPos >= 0, 'expected label L1: to remain');
-  assert.ok(callPos > labelPos, 'expected step_val() to remain after label L1:');
+  assert.ok(entryPos >= 0, 'expected loop entry or label L1: to remain');
+  assert.ok(callPos > entryPos, 'expected step_val() to remain inside loop / after label L1:');
 });
 
 test('W2-L8-4: declaration+assignment folding never reorders side-effectful initializers', () => {
@@ -1603,8 +1603,8 @@ uint64 target_abi(uint64 a1, uint64 a2)
   assert.match(code, /typedef unsigned long long uint64;/);
   assert.match(code, /static uint32_t helper_load\(uint64 a1\)/);
   assert.match(code, /uint64 target_abi\(uint64 a1, uint64 a2\)/);
-  assert.match(code, /\(uintptr_t\)\s*\(?a1\)?\s*\+\s*4/);
-  assert.match(code, /\(uintptr_t\)\s*\(?a2\)?\s*\+\s*8/);
+  assert.match(code, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)/);
+  assert.match(code, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a2\)?\s*\+\s*8\)/);
   assert.doesNotMatch(code, /_DWORD\s*\*\s*a[12]/);
 });
 
@@ -1630,7 +1630,7 @@ test('W4-R2: liftReexecutableLines preserves line metadata (kind, row, addr) and
   assert.equal(retLine.kind, 'stmt');
   assert.equal(retLine.row, 5);
   assert.equal(retLine.addr, 0x100c);
-  assert.match(retLine.text, /\(uintptr_t\)/);
+  assert.match(retLine.text, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)/);
 });
 
 test('W4-G1: (void) cast stripping preserves memory-deref traps while stripping pure (void)0;', () => {
@@ -2168,9 +2168,9 @@ test('W6-L3: consecutive idaStyleText and liftReexecutableText calls on the same
   const lifted = liftReexecutableText(src).code;
   const styled2 = run(src);
 
-  // Re-executable lift MUST keep `uint64` ABI params and `(uintptr_t)` casts.
+  // Re-executable lift MUST keep `uint64` ABI params and standard C pointer derefs.
   assert.match(lifted, /uint64 w6_mode_isolation\(uint64 a1, uint64 a2\)/);
-  assert.match(lifted, /\(uintptr_t\)/);
+  assert.match(lifted, /\*\(uint32_t \*\)\((?:\(uintptr_t\))?\(?a1\)?\s*\+\s*4\)/);
   // Display style pass must remain deterministic before and after re-executable lifting.
   assert.equal(styled2, styled1);
 });

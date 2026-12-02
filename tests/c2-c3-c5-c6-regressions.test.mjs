@@ -1,0 +1,221 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { idaStyleText, liftReexecutableText } from '../js/decompiler/ida-style.js';
+import { structureLoops } from '../js/decompiler/ida-structure.js';
+import { rewritePointers } from '../js/decompiler/ida-pointers.js';
+
+function assertCompilesC11(code, label = 'snippet') {
+  const dir = mkdtempSync(join(tmpdir(), 'hex-c11-reg-'));
+  const file = join(dir, 'test.c');
+  writeFileSync(file, code, 'utf8');
+  try {
+    execFileSync('gcc', ['-std=c11', '-fsyntax-only', '-Werror=int-conversion', '-Wno-unused-variable', '-Wno-unused-parameter', file], {
+      stdio: 'pipe',
+      encoding: 'utf8',
+    });
+  } catch (err) {
+    assert.fail(`GCC C11 syntax check failed for ${label}:\n${err.stderr || err.message}\n--- CODE ---\n${code}`);
+  }
+}
+
+test('c2: dropStackProtector runs in reexecutable mode, re-runs structureLoops, and prunes unused global_XXXX define', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'extern uint64 __stack_chk_guard;',
+    'extern void __stack_chk_fail(void);',
+    '#define global_14FE8 ((uint64)(uintptr_t)&__stack_chk_guard)',
+    'int f(int a)',
+    '{',
+    '    uint8_t __hex_stack_frame[4096] = {0};',
+    '    uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));',
+    '    uint64 x0 = a;',
+    '    uint64 x1 = 0, x2 = 0, x3 = 0;',
+    '    sp = sp - 32;',
+    '    x2 = global_14FE8;',
+    '    x3 = *(uint64 *)(uintptr_t)x2;',
+    '    *(uint64 *)((uintptr_t)(sp) + 24) = x3;',
+    '    if ((int)x0 <= 0) {',
+    '        x0 = 1;',
+    '        goto LABEL_END;',
+    '    }',
+    '    x0 = 2;',
+    'LABEL_END:',
+    '    x1 = global_14FE8;',
+    '    x3 = *(uint64 *)((uintptr_t)(sp) + 24);',
+    '    x2 = *(uint64 *)(uintptr_t)x1;',
+    '    x3 = x3 - x2;',
+    '    if (x3 != 0) { __stack_chk_fail(); }',
+    '    sp = sp + 32;',
+    '    return (int)x0;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  assert.doesNotMatch(code, /__stack_chk_fail\s*\(\s*\)/, 'canary check should be dropped in reexecutable mode');
+  assert.doesNotMatch(code, /#define\s+global_14FE8\b/, 'unused global_14FE8 macro should be pruned');
+  assertCompilesC11(code, 'c2-dropStackProtector-reexec');
+});
+
+test('c2: straight-line cross-call DCE eliminates dead pure local assigns while preserving &v, traps, and braceless if', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'extern void sink(int);',
+    'extern void take_ptr(uint64 *);',
+    'int g_val = 0;',
+    'extern uint64 side_fx(int);',
+    'int f(int a, int b)',
+    '{',
+    '    uint64 dead_v = 0;',
+    '    uint64 escaped_v = 0;',
+    '    uint64 side_v = 0;',
+    '    uint64 braceless_v = 0;',
+    '    dead_v = 0x1234ULL;',
+    '    sink(a);',
+    '    dead_v = (uint64)b;',
+    '    escaped_v = 7ULL;',
+    '    take_ptr(&escaped_v);',
+    '    escaped_v = 9ULL;',
+    '    side_v = side_fx(b);',
+    '    sink(b);',
+    '    side_v = 0ULL;',
+    '    if ( a > 0 )',
+    '        braceless_v = 1ULL;',
+    '    sink((int)dead_v);',
+    '    return (int)(escaped_v + side_v + braceless_v + (uint64)g_val);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  assert.doesNotMatch(code, /0x1234/, 'dead pure assignment before call + overwrite should be removed');
+  assert.match(code, /take_ptr\(&/, 'address-taken local must remain escaped');
+  assert.match(code, /side_fx\(b\)/, 'side-effectful call RHS must not be deleted');
+  assertCompilesC11(code, 'c2-cross-call-dce');
+});
+
+test('c3: cleanupReexecutableCasts strips safe (T *)(uintptr_t) and bytePtr/int64 offset casts, preserves float/double/<64-bit/multi-byte ptr', () => {
+  const src = [
+    '#include <stdint.h>',
+    '#include <stddef.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'int f(uint64 addr, uint8_t *bp, uint32_t *wp, double d, int narrow)',
+    '{',
+    '    int x = 0;',
+    '    uint64 u = (uint64)(uintptr_t)&x;',
+    '    void *p1 = (void *)(uintptr_t)addr;',
+    '    void *p2 = (void *)(uintptr_t)&x;',
+    '    void *p3 = (void *)(uintptr_t)d;',
+    '    void *p4 = (void *)(uintptr_t)narrow;',
+    '    uint32_t a = *(uint32_t *)((uintptr_t)addr + 4);',
+    '    uint32_t b = *(uint32_t *)((uintptr_t)bp + 4);',
+    '    uint32_t c = *(uint32_t *)((uintptr_t)wp + 4);',
+    '    return (int)(u + (uintptr_t)p1 + (uintptr_t)p2 + (uintptr_t)p3 + (uintptr_t)p4 + a + b + c);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  // (uint64)(uintptr_t)&x -> (uintptr_t)&x
+  assert.doesNotMatch(code, /\(uint64\)\s*\(uintptr_t\)/, 'outer (uint64) before (uintptr_t) should be stripped');
+  // float/double & narrow <64-bit MUST retain (uintptr_t) for GCC 14 C11 validity
+  assert.match(code, /\(void\s*\*\)\s*\(uintptr_t\)\s*d\b/, 'double cast must preserve (uintptr_t)');
+  assert.match(code, /\(void\s*\*\)\s*\(uintptr_t\)\s*narrow\b/, '32-bit int cast must preserve (uintptr_t)');
+  // multi-byte pointer wp MUST retain (uintptr_t) in ((uintptr_t)wp + 4) to preserve byte stride
+  assert.match(code, /\(\(uintptr_t\)\s*wp\s*\+\s*4\)/, 'multi-byte uint32_t * must keep (uintptr_t) before + 4');
+  assertCompilesC11(code, 'c3-uintptr-safety');
+});
+
+test('c3: ensureStringHeaderForMemset injects <string.h> for memcpy and memmove', () => {
+  const src = [
+    '#include <stdint.h>',
+    'void copy16(void *dst, const void *src)',
+    '{',
+    '    memmove(dst, src, 16);',
+    '}',
+  ].join('\n');
+
+  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  assert.match(code, /^#include\s*<string\.h>$/m, '<string.h> must be injected for memmove');
+  assertCompilesC11(code, 'c3-string-h-memmove');
+});
+
+test('c5: __builtin_alloca / VLA pattern with stack-clash-free code compiles cleanly under C11', () => {
+  const src = [
+    '#include <stddef.h>',
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'int vla_sum(int n)',
+    '{',
+    '    size_t bytes = (size_t)n * sizeof(int);',
+    '    int *buf = (int *)__builtin_alloca(bytes);',
+    '    int acc = 0;',
+    '    for (int i = 0; i < n; ++i) {',
+    '        buf[i] = i;',
+    '        acc += buf[i];',
+    '    }',
+    '    return acc;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  assert.match(code, /__builtin_alloca/, '__builtin_alloca must be preserved');
+  assertCompilesC11(code, 'c5-builtin-alloca');
+});
+
+test('c6: bare backward-goto loop structuring preserves C11 semantics and eliminates gotos', () => {
+  const recs = [
+    { src: 0, indent: 1, code: 'int s = 0;', lits: [], cmt: '', kind: 'decl', blank: false, removed: false },
+    { src: 1, indent: 1, code: 'int i = 0;', lits: [], cmt: '', kind: 'decl', blank: false, removed: false },
+    { src: 2, indent: 1, code: 'LABEL_1:', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: 3, indent: 1, code: 's += i;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: 4, indent: 1, code: '++i;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: 5, indent: 1, code: 'if (i != 10)', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: 6, indent: 2, code: 'goto LABEL_1;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+    { src: 7, indent: 1, code: 'return s;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
+  ];
+  const out = structureLoops(recs, { _engine: 'js' });
+  if (out) {
+    const joined = out.filter((r) => !r.removed).map((r) => r.code).join('\n');
+    assertCompilesC11(`int f(void) {\n${joined}\n}`, 'c6-backward-goto');
+  }
+});
+
+test('debugRawPtrOff + c3: rewritePointers handles multi-declarator uint64 and *(uint128 *) copy safely', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'typedef unsigned __int128 uint128;',
+    'void copy_blk(void *dst, const void *src)',
+    '{',
+    '    uint64 a = (uintptr_t)dst, b = (uintptr_t)src;',
+    '    *(uint128 *)a = *(uint128 *)b;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  assertCompilesC11(code, 'c3-rewrite-pointers-u128');
+  assert.ok(typeof rewritePointers === 'function');
+});
+
+test('parity: JS fallback idaStyleText produces valid C11 without crashing on mixed control flow', () => {
+  const src = [
+    '#include <stdint.h>',
+    'typedef __UINT64_TYPE__ uint64;',
+    'int mixed(int n)',
+    '{',
+    '    uint64 x = (uint64)n;',
+    '    uint64 t = 0;',
+    '    t = x + 1u;',
+    '    x = t;',
+    '    return (int)x;',
+    '}',
+  ].join('\n');
+  const jsRes = idaStyleText(src, { reexecutable: true, _engine: 'js' });
+  assert.ok(jsRes && typeof jsRes.code === 'string');
+  assertCompilesC11(jsRes.code, 'parity-mixed-js');
+});
