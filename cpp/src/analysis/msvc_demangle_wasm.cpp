@@ -427,13 +427,14 @@ class OutputBuffer {
     if (N == 0u || Pos > CurrentPosition) return;
     const size_t max_len = BufferCapacity > 0u ? BufferCapacity - 1u : 0u;
     const size_t tail = CurrentPosition - Pos;
-    const size_t new_pos = Pos + N;
-    if (new_pos + tail > max_len) {
+    const bool pos_overflow = (Pos > max_len) || (N > max_len - Pos);
+    const bool total_overflow = pos_overflow || (tail > max_len - Pos - N);
+    if (total_overflow) {
       Overflowed = true;
       hex_msvc_demangle_detail::g_out_overflow = true;
     }
-    const size_t keep_tail = (new_pos < max_len) ? std::min(tail, max_len - new_pos) : 0u;
-    if (keep_tail > 0u) hex::mem_move(Buffer + new_pos, Buffer + Pos, keep_tail);
+    const size_t keep_tail = (!pos_overflow) ? std::min(tail, max_len - (Pos + N)) : 0u;
+    if (keep_tail > 0u) hex::mem_move(Buffer + Pos + N, Buffer + Pos, keep_tail);
     const size_t copy_n = (Pos < max_len) ? std::min(N, max_len - Pos) : 0u;
     if (copy_n > 0u) hex::mem_copy(Buffer + Pos, S, copy_n);
     CurrentPosition = Pos + copy_n + keep_tail;

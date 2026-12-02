@@ -22,7 +22,7 @@ check('pseudo-C and the flow diagram are offered, not only the assembly',
   FUNCTION_VIEWS.map((v) => v.id).join(','));
 check('every view is labelled and explained in both languages',
   FUNCTION_VIEWS.every((v) => v.ja && v.en && v.hintJa && v.hintEn));
-check('labels resolve by id and language', viewLabel('pseudocode', true) === '疑似Cで読む' && viewLabel('pseudocode', false) === 'Read as pseudo-C');
+check('labels resolve by id and language', viewLabel('pseudocode', true) === '疑似C' && viewLabel('pseudocode', false) === 'Pseudo-C');
 check('an unknown view has no label', viewLabel('nope') === '');
 
 check('the canonical view list and every definition entry are frozen',
@@ -50,7 +50,7 @@ check('canonical view mutation is rejected without poisoning route or metadata',
   routeMutationRejected && metadataMutationRejected
   && isolatedReportView.route === '/function/123/overview'
   && isolatedPseudoView.legacy === 'decompiler'
-  && isolatedPseudoView.label === '疑似Cで読む'
+  && isolatedPseudoView.label === '疑似C'
   && isolatedPseudoView.available === false);
 
 /* ── destinations are canonical routes ──────────────────────── */

@@ -3333,7 +3333,7 @@ function buildIdentStats(rs, sig = null) {
     if (r.blank) continue;
     const code = r.code;
     if (code.includes('&')) {
-      for (const m of code.matchAll(/(?<!&)&([A-Za-z_][A-Za-z0-9_]*)\b/g)) addrTaken.add(m[1]);
+      for (const m of code.matchAll(/(?<!&)&(?!&)[\s(]*([A-Za-z_][A-Za-z0-9_]*)\b/g)) addrTaken.add(m[1]);
     }
     const dm = DECL_WIDTH_RE.exec(code);
     if (dm && !code.includes('*')) varBits.set(dm[2], typeBits(dm[1]));

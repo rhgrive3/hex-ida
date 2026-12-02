@@ -271,6 +271,6 @@ export function splitWebsWasm(recs, opts = null) {
     recordFallback('ida_webs_full:wasm_throw');
     return undefined;
   } finally {
-    ex.hex_engine_scratch_reset();
+    try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
   }
 }
