@@ -1,0 +1,49 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <hex_core/hex_core.hpp>
+
+#include "decompiler/c_emitter.hpp"
+#include "decompiler/ir/c_ast.hpp"
+
+namespace hex::decompiler::ir {
+
+struct CPrinterOptions {
+  uint32_t indent_spaces = 2u;
+  uint32_t max_text_bytes = 256u * 1024u;
+  uint32_t max_linemap_entries = 4096u;
+  bool emit_function_header = true;
+  bool emit_decls_at_top = true;
+  bool elide_redundant_casts = true;
+  bool minimal_parens = true;
+};
+
+struct CPrintResult {
+  const char* text = nullptr;
+  uint32_t text_len = 0u;
+  const HexLineMapEntry* linemap = nullptr;
+  uint32_t linemap_count = 0u;
+  uint32_t line_count = 0u;
+  bool ok = false;
+  bool truncated = false;
+};
+
+// Prints a complete CFuncAst (header + aggregated top declarations + 2-space indented body)
+// and directly generates HexLineMapEntry[] from AST source_addr without post-hoc line counting.
+CPrintResult print_c_function(hex::Arena& arena,
+                              const CFuncAst& func,
+                              const CPrinterOptions& opts = {});
+
+// Prints a standalone CStmt (useful for unit tests and partial AST rendering).
+CPrintResult print_c_stmt(hex::Arena& arena,
+                          const CStmt* stmt,
+                          const CPrinterOptions& opts = {});
+
+// Prints a standalone CExpr (useful for expression precedence and cast elision tests).
+CPrintResult print_c_expr(hex::Arena& arena,
+                          const CExpr* expr,
+                          const CPrinterOptions& opts = {});
+
+}  // namespace hex::decompiler::ir

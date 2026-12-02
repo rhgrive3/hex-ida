@@ -1,0 +1,265 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../src/decompiler/ir/c_ast.hpp"
+#include "../src/decompiler/ir/c_printer.hpp"
+
+using namespace hex::decompiler::ir;
+
+static bool contains(const char* haystack, const char* needle) {
+  return haystack != nullptr && needle != nullptr && std::strstr(haystack, needle) != nullptr;
+}
+
+static uint32_t find_line_no(const char* text, const char* needle) {
+  const char* hit = std::strstr(text, needle);
+  if (!hit) return 0u;
+  uint32_t line = 1u;
+  for (const char* p = text; p < hit; ++p) {
+    if (*p == '\n') ++line;
+  }
+  return line;
+}
+
+static bool linemap_has(const HexLineMapEntry* lm, uint32_t cnt, uint32_t line_no, uint64_t addr, uint32_t blk) {
+  for (uint32_t i = 0u; i < cnt; ++i) {
+    if (lm[i].line_no == line_no && lm[i].addr == addr && lm[i].block_id == blk) return true;
+  }
+  return false;
+}
+
+static void init_arena(uint8_t* storage, size_t cap, hex::Arena& arena) {
+  std::memset(storage, 0, cap);
+  arena.init_fixed(storage, cap);
+}
+
+static void test_minimal_parens_and_casts() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CExpr* va = b.make_var("a", CType::i(32u));
+  CExpr* vb = b.make_var("b", CType::i(32u));
+  CExpr* vc = b.make_var("c", CType::i(32u));
+  CExpr* vp = b.make_var("p", CType::ptr_to(CType::i(32u)));
+
+  // 1. a + b * c (no parens needed)
+  {
+    CExpr* e = b.make_binary(CBIN_ADD, va, b.make_binary(CBIN_MUL, vb, vc));
+    CPrintResult pr = print_c_expr(arena, e);
+    assert(pr.ok && std::strcmp(pr.text, "a + b * c") == 0);
+  }
+  // 2. (a + b) * c (parens required on lhs)
+  {
+    CExpr* e = b.make_binary(CBIN_MUL, b.make_binary(CBIN_ADD, va, vb), vc);
+    CPrintResult pr = print_c_expr(arena, e);
+    assert(pr.ok && std::strcmp(pr.text, "(a + b) * c") == 0);
+  }
+  // 3. a - b - c vs a - (b - c)
+  {
+    CExpr* left_assoc = b.make_binary(CBIN_SUB, b.make_binary(CBIN_SUB, va, vb), vc);
+    CPrintResult pr1 = print_c_expr(arena, left_assoc);
+    assert(pr1.ok && std::strcmp(pr1.text, "a - b - c") == 0);
+
+    CExpr* right_grp = b.make_binary(CBIN_SUB, va, b.make_binary(CBIN_SUB, vb, vc));
+    CPrintResult pr2 = print_c_expr(arena, right_grp);
+    assert(pr2.ok && std::strcmp(pr2.text, "a - (b - c)") == 0);
+  }
+  // 4. (a | b) & c (bitwise OR lower precedence than bitwise AND)
+  {
+    CExpr* e = b.make_binary(CBIN_BIT_AND, b.make_binary(CBIN_BIT_OR, va, vb), vc);
+    CPrintResult pr = print_c_expr(arena, e);
+    assert(pr.ok && std::strcmp(pr.text, "(a | b) & c") == 0);
+  }
+  // 5. *p + 1 vs *(p + 1)
+  {
+    CExpr* one = b.make_const_int(1ULL);
+    CExpr* e1 = b.make_binary(CBIN_ADD, b.make_deref(vp), one);
+    CPrintResult pr1 = print_c_expr(arena, e1);
+    assert(pr1.ok && std::strcmp(pr1.text, "*p + 1") == 0);
+
+    CExpr* e2 = b.make_deref(b.make_binary(CBIN_ADD, vp, one));
+    CPrintResult pr2 = print_c_expr(arena, e2);
+    assert(pr2.ok && std::strcmp(pr2.text, "*(p + 1)") == 0);
+  }
+  // 6. Field, index, addr_of, call, ternary
+  {
+    CExpr* idx = b.make_index(vp, b.make_binary(CBIN_ADD, va, b.make_const_int(1ULL)));
+    assert(std::strcmp(print_c_expr(arena, idx).text, "p[a + 1]") == 0);
+
+    CExpr* fld = b.make_field(vp, "next", true);
+    assert(std::strcmp(print_c_expr(arena, fld).text, "p->next") == 0);
+
+    CExpr* dfld = b.make_field(b.make_deref(vp), "val", true);
+    assert(std::strcmp(print_c_expr(arena, dfld).text, "(*p)->val") == 0);
+
+    CExpr* addr = b.make_addr_of(va);
+    assert(std::strcmp(print_c_expr(arena, addr).text, "&a") == 0);
+
+    CExpr* args[2] = {va, b.make_const_str("hi\n")};
+    CExpr* call = b.make_call("log_msg", args, 2u, CType::void_t());
+    assert(std::strcmp(print_c_expr(arena, call).text, "log_msg(a, \"hi\\n\")") == 0);
+
+    CExpr* tern = b.make_ternary(b.make_compare(CCMP_GT, va, vb), va, vb);
+    assert(std::strcmp(print_c_expr(arena, tern).text, "a > b ? a : b") == 0);
+  }
+  // 7. Minimal casts: redundant cast elided, type-changing cast preserved
+  {
+    CExpr* redundant = b.make_cast(CType::i(32u), va);
+    CPrintResult pr1 = print_c_expr(arena, redundant);
+    assert(pr1.ok && std::strcmp(pr1.text, "a") == 0);
+
+    CExpr* necessary = b.make_cast(CType::u(64u), va);
+    CPrintResult pr2 = print_c_expr(arena, necessary);
+    assert(pr2.ok && std::strcmp(pr2.text, "(uint64_t)a") == 0);
+
+    CExpr* dup_cast = b.make_cast(CType::u(64u), b.make_cast(CType::u(64u), va));
+    CPrintResult pr3 = print_c_expr(arena, dup_cast);
+    assert(pr3.ok && std::strcmp(pr3.text, "(uint64_t)a") == 0);
+  }
+  // 8. Constants: hex, negative INT64_MIN, float 1.5
+  {
+    CExpr* hx = b.make_const_int(0xDEADBEEFULL, CType::u(32u), false, true);
+    assert(std::strcmp(print_c_expr(arena, hx).text, "0xDEADBEEF") == 0);
+
+    CExpr* f15 = b.make_const_float_bits(0x3FF8000000000000ULL, false);  // 1.5
+    assert(std::strcmp(print_c_expr(arena, f15).text, "1.5") == 0);
+  }
+}
+
+static void test_decl_aggregation_indent_and_linemap() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CDecl params[2] = {
+      b.make_decl("arr", CType::ptr_to(CType::i(32u)), nullptr, {}, 0x10000ULL, 0u, true),
+      b.make_decl("n", CType::i(32u), nullptr, {}, 0x10000ULL, 0u, true),
+  };
+  CDecl locals[2] = {
+      b.make_decl("sum", CType::i(32u), b.make_const_int(0ULL), "accumulator", 0x10004ULL, 0u),
+      b.make_decl("i", CType::i(32u), nullptr, {}, 0x10008ULL, 0u),
+  };
+
+  CExpr* varr = b.make_var("arr", CType::ptr_to(CType::i(32u)), 0x10020ULL, 2u);
+  CExpr* vn = b.make_var("n", CType::i(32u), 0x10010ULL, 1u);
+  CExpr* vsum = b.make_var("sum", CType::i(32u), 0x10020ULL, 2u);
+  CExpr* vi = b.make_var("i", CType::i(32u), 0x10010ULL, 1u);
+
+  CStmt* init_s = b.make_assign(vi, b.make_const_int(0ULL), CASSIGN_EQ, 0x1000CULL, 0u);
+  CExpr* cond_e = b.make_compare(CCMP_LT, vi, vn, 0x10010ULL, 1u);
+  CExpr* step_e = b.make_unary(CUN_PRE_INC, vi, CType::i(32u), 0x10028ULL, 2u);
+  CStmt* body_add = b.make_assign(vsum, b.make_index(varr, vi, CType::i(32u), 0x10020ULL, 2u),
+                                  CASSIGN_ADD, 0x10020ULL, 2u);
+  CStmt* loop_body = b.make_block(&body_add, 1u, 0x10020ULL, 2u);
+  CStmt* for_s = b.make_for(init_s, cond_e, step_e, loop_body, 0x10010ULL, 1u);
+  CStmt* ret_s = b.make_return(vsum, 0x10030ULL, 3u);
+  CStmt* top_stmts[2] = {for_s, ret_s};
+
+  CFuncAst fn{};
+  fn.name = "sum_array";
+  fn.ret_type = CType::i(32u);
+  fn.params = params;
+  fn.param_count = 2u;
+  fn.locals = locals;
+  fn.local_count = 2u;
+  fn.body = b.make_block(top_stmts, 2u, 0x10000ULL, 0u);
+  fn.entry_addr = 0x10000ULL;
+  fn.entry_block = 0u;
+
+  CPrintResult pr = print_c_function(arena, fn);
+  assert(pr.ok && !pr.truncated);
+  assert(pr.text_len == std::strlen(pr.text));
+
+  // Verify 2-space indent & aggregated declarations at top.
+  const char* expected_prefix =
+      "int32_t sum_array(int32_t* arr, int32_t n)\n"
+      "{\n"
+      "  int32_t sum = 0; // accumulator\n"
+      "  int32_t i;\n"
+      "\n"
+      "  for (i = 0; i < n; ++i) {\n"
+      "    sum += arr[i];\n"
+      "  }\n"
+      "  return sum;\n"
+      "}\n";
+  assert(std::strcmp(pr.text, expected_prefix) == 0);
+
+  // Verify direct HexLineMapEntry[] accuracy (1-based line numbers match exact emitted lines).
+  const uint32_t ln_hdr = find_line_no(pr.text, "int32_t sum_array");
+  const uint32_t ln_sum = find_line_no(pr.text, "int32_t sum = 0;");
+  const uint32_t ln_i = find_line_no(pr.text, "int32_t i;");
+  const uint32_t ln_for = find_line_no(pr.text, "for (i = 0;");
+  const uint32_t ln_add = find_line_no(pr.text, "sum += arr[i];");
+  const uint32_t ln_ret = find_line_no(pr.text, "return sum;");
+
+  assert(ln_hdr == 1u);
+  assert(ln_sum == 3u);
+  assert(ln_i == 4u);
+  assert(ln_for == 6u);
+  assert(ln_add == 7u);
+  assert(ln_ret == 9u);
+
+  assert(linemap_has(pr.linemap, pr.linemap_count, ln_hdr, 0x10000ULL, 0u));
+  assert(linemap_has(pr.linemap, pr.linemap_count, ln_sum, 0x10004ULL, 0u));
+  assert(linemap_has(pr.linemap, pr.linemap_count, ln_i, 0x10008ULL, 0u));
+  assert(linemap_has(pr.linemap, pr.linemap_count, ln_for, 0x10010ULL, 1u));
+  assert(linemap_has(pr.linemap, pr.linemap_count, ln_add, 0x10020ULL, 2u));
+  assert(linemap_has(pr.linemap, pr.linemap_count, ln_ret, 0x10030ULL, 3u));
+}
+
+static void test_two_run_byte_determinism() {
+  static uint8_t buf1[256 * 1024];
+  static uint8_t buf2[256 * 1024];
+
+  auto run_once = [](uint8_t* storage, size_t cap) -> CPrintResult {
+    hex::Arena arena;
+    init_arena(storage, cap, arena);
+    CAstBuilder b(&arena);
+
+    CDecl params[1] = {b.make_decl("x", CType::i(32u), nullptr, {}, 0x20000ULL, 0u, true)};
+    CDecl locals[1] = {b.make_decl("y", CType::i(32u), nullptr, "tmp", 0x20004ULL, 0u)};
+    CExpr* vx = b.make_var("x", CType::i(32u), 0x20008ULL, 0u);
+    CExpr* vy = b.make_var("y", CType::i(32u), 0x20008ULL, 0u);
+
+    CStmt* s1 = b.make_assign(vy, b.make_binary(CBIN_MUL, b.make_binary(CBIN_ADD, vx, b.make_const_int(3ULL)),
+                                                b.make_const_int(2ULL)),
+                              CASSIGN_EQ, 0x20008ULL, 0u);
+    CStmt* s2 = b.make_comment("done", 0x2000CULL, 0u);
+    CStmt* s3 = b.make_return(b.make_cast(CType::i(32u), vy), 0x20010ULL, 0u);
+    CStmt* all[3] = {s1, s2, s3};
+
+    CFuncAst fn{};
+    fn.name = "det_fn";
+    fn.ret_type = CType::i(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(all, 3u, 0x20000ULL, 0u);
+    fn.entry_addr = 0x20000ULL;
+
+    CPrintResult pr = print_c_function(arena, fn);
+    assert(pr.ok);
+    return pr;
+  };
+
+  CPrintResult r1 = run_once(buf1, sizeof(buf1));
+  CPrintResult r2 = run_once(buf2, sizeof(buf2));
+  assert(r1.text_len == r2.text_len);
+  assert(std::memcmp(r1.text, r2.text, r1.text_len) == 0);
+  assert(r1.linemap_count == r2.linemap_count);
+  assert(r1.linemap_count > 0u);
+  assert(std::memcmp(r1.linemap, r2.linemap, r1.linemap_count * sizeof(HexLineMapEntry)) == 0);
+}
+
+int main() {
+  test_minimal_parens_and_casts();
+  test_decl_aggregation_indent_and_linemap();
+  test_two_run_byte_determinism();
+  std::printf("test_c_printer_native: ALL PASS\n");
+  return 0;
+}

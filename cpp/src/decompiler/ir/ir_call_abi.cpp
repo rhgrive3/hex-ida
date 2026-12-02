@@ -1,0 +1,263 @@
+#include "ir_call_abi.hpp"
+
+namespace hex {
+namespace decomp {
+namespace ir {
+
+namespace {
+
+CallReturnKind classify_return_kind(const hex::abi::ClassifiedReturn& ret) {
+  if (ret.is_void) return CallReturnKind::VOID;
+  if (ret.partial && !ret.indirect && ret.reg_count == 0u) return CallReturnKind::UNKNOWN;
+  if (ret.indirect || ret.hidden_result_ptr_reg == 8u) return CallReturnKind::SRET_X8;
+  if (ret.abi_class == hex::abi::AbiClass::SWIFT_DIRECT_AGGREGATE_RETURN) {
+    return CallReturnKind::SWIFT_MULTI;
+  }
+  if (ret.abi_class == hex::abi::AbiClass::HFA || ret.abi_class == hex::abi::AbiClass::HVA) {
+    return CallReturnKind::HFA_HVA;
+  }
+  if (ret.reg_count == 1u && ret.regs[0].bank == hex::abi::RegBank::FP) {
+    return CallReturnKind::FP_SCALAR;
+  }
+  if (ret.reg_count >= 3u && ret.regs[0].bank == hex::abi::RegBank::GP) {
+    return CallReturnKind::SWIFT_MULTI;
+  }
+  if (ret.reg_count == 2u && ret.regs[0].bank == hex::abi::RegBank::GP) {
+    return CallReturnKind::GPR2;
+  }
+  if (ret.reg_count == 1u && ret.regs[0].bank == hex::abi::RegBank::GP) {
+    return CallReturnKind::GPR1;
+  }
+  return CallReturnKind::UNKNOWN;
+}
+
+}  // namespace
+
+void materialize_call_abi(
+    hex::abi::Arm64AbiVariant variant,
+    uint64_t call_target,
+    const hex::abi::CallPrototype& proto,
+    IrCallSiteMaterialization& out) {
+  __builtin_memset(&out, 0, sizeof(out));
+  out.variant = variant;
+  out.call_target = call_target;
+  out.ret.sret_reg = hex::abi::kNoReg;
+  out.ret.swift_error_reg = hex::abi::kNoReg;
+  out.call_inst_id = HEX_IR_NONE;
+  for (uint32_t i = 0u; i < hex::abi::kMaxClassifierPieces; ++i) {
+    out.ret.ir_value_ids[i] = HEX_IR_NONE;
+  }
+
+  hex::abi::ClassifiedCallArgs classified_args{};
+  hex::abi::classify_arguments(variant, proto, classified_args);
+
+  hex::abi::ClassifiedReturn classified_ret{};
+  hex::abi::classify_call_return(variant, proto, classified_ret);
+
+  out.partial = classified_args.partial || classified_ret.partial;
+  out.stack_arg_bytes = classified_args.total_stack_bytes;
+
+  // Materialize return binding.
+  out.ret.kind = classify_return_kind(classified_ret);
+  out.ret.reg_count = classified_ret.reg_count;
+  out.ret.bits = classified_ret.bits;
+  out.ret.bytes = classified_ret.bytes;
+  out.ret.sret_reg = classified_ret.hidden_result_ptr_reg;
+  out.ret.swift_throws = classified_ret.swift_throws;
+  out.ret.swift_error_reg = classified_ret.swift_error_reg;
+
+  for (uint8_t i = 0u; i < classified_ret.reg_count && i < hex::abi::kMaxClassifierPieces; ++i) {
+    out.ret.regs[i] = classified_ret.regs[i];
+    if (classified_ret.regs[i].bank == hex::abi::RegBank::GP && classified_ret.regs[i].index < 31u) {
+      out.gp_ret_mask |= (1u << classified_ret.regs[i].index);
+    } else if (classified_ret.regs[i].bank == hex::abi::RegBank::FP && classified_ret.regs[i].index < 32u) {
+      out.fp_ret_mask |= (1u << classified_ret.regs[i].index);
+    }
+  }
+  if (out.ret.kind == CallReturnKind::SRET_X8) {
+    out.uses_x8_sret = true;
+    out.gp_arg_mask |= (1u << 8);
+  }
+
+  // Materialize argument bindings (skipping variadic unknown speculative tail entries).
+  for (uint32_t i = 0u; i < classified_args.arg_count && out.arg_count < hex::abi::kMaxClassifierArgs; ++i) {
+    const hex::abi::ClassifiedArg& a = classified_args.args[i];
+    if (a.index < 0 && a.possible && !a.must_use) {
+      continue;
+    }
+    IrCallArgBinding b{};
+    b.param_index = a.index;
+    b.reg_count = a.reg_count;
+    b.stack_offset = a.stack_offset;
+    b.bits = a.bits;
+    b.bytes = a.bytes;
+    b.is_variadic_anonymous = a.variadic_anonymous;
+    b.is_compact_darwin_slot = a.compact_darwin_slot;
+    b.extension = a.extension;
+    b.swift_role = a.swift_role;
+    b.ir_value_id = HEX_IR_NONE;
+
+    for (uint8_t r = 0u; r < a.reg_count && r < hex::abi::kMaxClassifierPieces; ++r) {
+      b.regs[r] = a.regs[r];
+      if (a.regs[r].bank == hex::abi::RegBank::GP && a.regs[r].index < 31u) {
+        out.gp_arg_mask |= (1u << a.regs[r].index);
+      } else if (a.regs[r].bank == hex::abi::RegBank::FP && a.regs[r].index < 32u) {
+        out.fp_arg_mask |= (1u << a.regs[r].index);
+      }
+    }
+
+    if (a.swift_role != hex::abi::SwiftParamRole::NONE) {
+      b.kind = CallArgBindingKind::SWIFT_DEDICATED;
+    } else if (a.abi_class == hex::abi::AbiClass::AGGREGATE_INDIRECT_COPY) {
+      b.kind = (a.location == hex::abi::ArgLocation::STACK)
+                   ? CallArgBindingKind::INDIRECT_STACK
+                   : CallArgBindingKind::INDIRECT_REG;
+    } else if (a.location == hex::abi::ArgLocation::STACK) {
+      b.kind = CallArgBindingKind::STACK;
+    } else if (a.location == hex::abi::ArgLocation::REGISTER ||
+               a.location == hex::abi::ArgLocation::REGISTERS) {
+      if (a.reg_count <= 1u) b.kind = CallArgBindingKind::REG;
+      else if (a.reg_count == 2u) b.kind = CallArgBindingKind::REG_PAIR;
+      else b.kind = CallArgBindingKind::REG_MULTI;
+    } else {
+      b.kind = CallArgBindingKind::UNKNOWN;
+    }
+
+    out.args[out.arg_count++] = b;
+  }
+
+  // Implicit Swift error/async registers on throwing/async calls.
+  if (classified_args.swift_throws) {
+    out.gp_arg_mask |= (1u << 21);
+  }
+  if (classified_args.swift_async) {
+    out.gp_arg_mask |= (1u << 22);
+  }
+}
+
+HexStatus emit_call_abi_to_ir(
+    hex::ir::IrStore& store,
+    HexIrHandle ir_handle,
+    uint32_t block_id,
+    uint32_t next_var_id_start,
+    IrCallSiteMaterialization& mat,
+    uint32_t* out_next_var_id) {
+  uint32_t next_var = next_var_id_start;
+  uint32_t call_args[3] = {HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE};
+  uint32_t call_arg_slot = 0u;
+
+  // 1. If indirect sret via x8, materialize x8 state read before OP_CALL.
+  if (mat.uses_x8_sret) {
+    const uint32_t sret_var = next_var++;
+    uint32_t inst_id = HEX_IR_NONE;
+    const HexStatus st = store.add_inst(
+        ir_handle, block_id, HEX_IR_OP_STATE_READ, 0u,
+        sret_var, HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE,
+        8ULL, &inst_id);
+    if (st != HEX_OK) return st;
+    mat.ret.ir_value_ids[0] = sret_var;
+    if (call_arg_slot < 3u) call_args[call_arg_slot++] = sret_var;
+  }
+
+  // 2. Materialize argument reads (register STATE_READ or stack LOAD [sp + offset]).
+  uint32_t sp_var = HEX_IR_NONE;
+  for (uint32_t i = 0u; i < mat.arg_count; ++i) {
+    IrCallArgBinding& b = mat.args[i];
+    if (b.kind == CallArgBindingKind::UNKNOWN) continue;
+
+    if (b.kind == CallArgBindingKind::STACK || b.kind == CallArgBindingKind::INDIRECT_STACK) {
+      if (sp_var == HEX_IR_NONE) {
+        sp_var = next_var++;
+        uint32_t sp_inst = HEX_IR_NONE;
+        const HexStatus st = store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_STATE_READ, 0u,
+            sp_var, HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE,
+            static_cast<uint64_t>(kIrRegSp), &sp_inst);
+        if (st != HEX_OK) return st;
+      }
+      const uint32_t val_var = next_var++;
+      const uint16_t flags = (b.bits > 0u && b.bits <= 32u) ? HEX_IR_FLAG_WIDTH32 : 0u;
+      uint32_t load_inst = HEX_IR_NONE;
+      const HexStatus st = store.add_inst(
+          ir_handle, block_id, HEX_IR_OP_LOAD, flags,
+          val_var, sp_var, HEX_IR_NONE, HEX_IR_NONE,
+          static_cast<uint64_t>(b.stack_offset), &load_inst);
+      if (st != HEX_OK) return st;
+      b.ir_value_id = val_var;
+      if (call_arg_slot < 3u) call_args[call_arg_slot++] = val_var;
+    } else if (b.reg_count > 0u) {
+      for (uint8_t r = 0u; r < b.reg_count; ++r) {
+        const uint32_t reg_id = encode_ir_reg_id(b.regs[r]);
+        const uint32_t val_var = next_var++;
+        const uint16_t flags = (b.bits > 0u && b.bits <= 32u && b.reg_count == 1u)
+                                   ? HEX_IR_FLAG_WIDTH32
+                                   : 0u;
+        uint32_t rd_inst = HEX_IR_NONE;
+        const HexStatus st = store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_STATE_READ, flags,
+            val_var, HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE,
+            static_cast<uint64_t>(reg_id), &rd_inst);
+        if (st != HEX_OK) return st;
+        if (r == 0u) {
+          b.ir_value_id = val_var;
+          if (call_arg_slot < 3u) call_args[call_arg_slot++] = val_var;
+        }
+      }
+    }
+  }
+
+  // 3. Emit HEX_IR_OP_CALL.
+  const uint32_t primary_ret_var =
+      (mat.ret.kind != CallReturnKind::VOID && mat.ret.kind != CallReturnKind::SRET_X8 &&
+       mat.ret.kind != CallReturnKind::UNKNOWN)
+          ? next_var++
+          : HEX_IR_NONE;
+  const uint16_t call_flags =
+      (mat.ret.bits > 0u && mat.ret.bits <= 32u && mat.ret.reg_count == 1u)
+          ? HEX_IR_FLAG_WIDTH32
+          : 0u;
+  uint32_t call_id = HEX_IR_NONE;
+  {
+    const HexStatus st = store.add_inst(
+        ir_handle, block_id, HEX_IR_OP_CALL, call_flags,
+        primary_ret_var, call_args[0], call_args[1], call_args[2],
+        mat.call_target, &call_id);
+    if (st != HEX_OK) return st;
+    mat.call_inst_id = call_id;
+  }
+
+  // 4. Emit return-value register writes (GPR1/GPR2/FP/HFA v0..v3/Swift multi x0..x3).
+  if (mat.ret.kind != CallReturnKind::VOID &&
+      mat.ret.kind != CallReturnKind::SRET_X8 &&
+      mat.ret.kind != CallReturnKind::UNKNOWN) {
+    for (uint8_t r = 0u; r < mat.ret.reg_count && r < hex::abi::kMaxClassifierPieces; ++r) {
+      const uint32_t reg_id = encode_ir_reg_id(mat.ret.regs[r]);
+      const uint32_t ret_val = (r == 0u) ? primary_ret_var : next_var++;
+      mat.ret.ir_value_ids[r] = ret_val;
+      uint32_t wr_inst = HEX_IR_NONE;
+      const HexStatus st = store.add_inst(
+          ir_handle, block_id, HEX_IR_OP_STATE_WRITE, 0u,
+          HEX_IR_NONE, ret_val, HEX_IR_NONE, HEX_IR_NONE,
+          static_cast<uint64_t>(reg_id), &wr_inst);
+      if (st != HEX_OK) return st;
+    }
+  }
+
+  // 5. If Swift throwing call, materialize x21 error output state write.
+  if (mat.ret.swift_throws && mat.ret.swift_error_reg == 21u) {
+    const uint32_t err_var = next_var++;
+    uint32_t wr_inst = HEX_IR_NONE;
+    const HexStatus st = store.add_inst(
+        ir_handle, block_id, HEX_IR_OP_STATE_WRITE, 0u,
+        HEX_IR_NONE, err_var, HEX_IR_NONE, HEX_IR_NONE,
+        21ULL, &wr_inst);
+    if (st != HEX_OK) return st;
+  }
+
+  if (out_next_var_id) *out_next_var_id = next_var;
+  return HEX_OK;
+}
+
+}  // namespace ir
+}  // namespace decomp
+}  // namespace hex
