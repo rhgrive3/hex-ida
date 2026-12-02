@@ -279,7 +279,7 @@ jobs:
         run: |
           set -euo pipefail
           core='sections,funcs,funcs-guess,disasm,kinds,calls,refs,imports,objc,selstub,strings,xrefs,funcname,selffield,role,apimeaning,summary,expr,formula'
-          pinpoint='pinpoint,pinpoint-partial'
+          pinpoint='pinpoint,pinpoint-partial,pinpoint-full,pinpoint-partial-full,pinpoint-exact-identity,pinpoint-typeclass,pinpoint-verdict,pinpoint-cxx,pinpoint-swift'
           for target in BattleCats YWP TsumTsum; do
             node tests/accuracy-result-validate.mjs "accuracy-part-${target}-core.json" --expect="$core"
             node tests/accuracy-result-validate.mjs "accuracy-part-${target}-pinpoint.json" --expect="$pinpoint"

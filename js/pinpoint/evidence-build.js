@@ -163,6 +163,7 @@ export function buildAccessProvenEvidence(proof, intentContext) {
   return evidence('access-proven', 1, {
     proofId: proof.proofId.trim(),
     provenance: proof.provenance,
+    source: proof.provenance?.language ?? null,
     className: proof.className ?? null,
     offset: proof.offset ?? null,
     size: proof.size ?? null,

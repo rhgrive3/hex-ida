@@ -22,7 +22,7 @@ assert.match(measure,/accuracy-pseudoc-parallel\.mjs/);
 assert.match(measure,/--workers=2 --shard-index="\$shard" --shard-count=4/);
 
 assert.deepEqual(partitions.core,['sections','funcs','funcs-guess','disasm','kinds','calls','refs','imports','objc','selstub','strings','xrefs','funcname','selffield','role','apimeaning','summary','expr','formula']);
-assert.deepEqual(partitions.pinpoint,['pinpoint','pinpoint-partial']);
+assert.deepEqual(partitions.pinpoint,['pinpoint','pinpoint-partial','pinpoint-full','pinpoint-partial-full','pinpoint-exact-identity','pinpoint-typeclass','pinpoint-verdict','pinpoint-cxx','pinpoint-swift']);
 for(let i=0;i<4;i++) assert.deepEqual(partitions[`pseudoc-${i}`],['pseudoc']);
 
 const root=process.cwd();
