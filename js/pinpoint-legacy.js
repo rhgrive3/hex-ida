@@ -283,8 +283,10 @@ export async function pinpointField(opts) {
        * 上げながら analyze 呼び出しは 152→100 に減る）。verify は元からの
        * 完全一致候補だけに当てる。
        */
-      const targets = ranked.filter((c) => c.source !== 'cxx' && !verified.has(c.key) && !c.recallLane)
-        .slice(0, VERIFY_ROUND);
+      const pool = ranked.filter((c) => c.source !== 'cxx' && !verified.has(c.key) && !c.recallLane);
+      const seqTargets = pool.filter((c) => c.askedBySequence);
+      const otherTargets = pool.filter((c) => !c.askedBySequence);
+      const targets = seqTargets.concat(otherTargets).slice(0, VERIFY_ROUND);
       if (!targets.length) break;
 
       const dirty = [];
@@ -300,7 +302,9 @@ export async function pinpointField(opts) {
            * クラスのメソッドを何本も読むのは重い。それは上位 2 つだけにする。
            * 3 位以下を深追いしても、決着には効かないので。
            */
-          await verifyCandidate(c, goal, o, { deep: ranked.indexOf(c) < 4 }, fields);
+          const rankIdx = ranked.indexOf(c);
+          const allowDeep = rankIdx < 4 || (Boolean(c.askedBySequence) && rankIdx < 12);
+          await verifyCandidate(c, goal, o, { deep: allowDeep }, fields);
         } catch (err) {
           if (isCancellationError(err)) {
             aborted = true;
