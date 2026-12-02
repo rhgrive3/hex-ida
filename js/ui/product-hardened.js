@@ -233,16 +233,24 @@ function completenessLabel(value) { return labelFrom(COMPLETENESS_LABELS, value)
  * Consolidates completeness + evidence level into a single non-contradictory
  * status badge (avoids conflicting dual labels like "可能性が高い / 一部のみ").
  */
-export function formatAnalysisStatus(completeness) {
+export function formatAnalysisStatus(completeness, classification = null) {
   const key = String(completeness || '').toLowerCase();
+  const clsKey = classification != null ? String(classification).trim().toUpperCase() : null;
   let badgeKey = 'unverified';
   let label = text('未確認', 'Unverified');
   if (key === 'complete') {
-    badgeKey = 'confirmed';
-    label = text('確認済み', 'Confirmed');
+    if (clsKey === 'UNKNOWN') {
+      badgeKey = 'unverified';
+      label = text('解析完了（役割は未分類）', 'Analysis complete (role unclassified)');
+    } else {
+      badgeKey = 'confirmed';
+      label = text('確認済み', 'Confirmed');
+    }
   } else if (key === 'partial') {
     badgeKey = 'likely';
-    label = text('一部のみ確認（可能性が高い）', 'Partially verified (likely)');
+    label = clsKey === 'UNKNOWN'
+      ? text('一部のみ解析（役割は未分類）', 'Partially analyzed (role unclassified)')
+      : text('一部のみ確認（可能性が高い）', 'Partially verified (likely)');
   } else if (key === 'unsupported') {
     badgeKey = 'unverified';
     label = text('未対応', 'Unsupported');
@@ -441,8 +449,18 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
       facts.body.append(listRow({ title:text('命令数', 'Instructions'), meta:String(value.facts?.instructions ?? '—') }));
       facts.body.append(listRow({ title:text('ブロック数', 'Basic blocks'), meta:formatBlockCount(value.facts?.blocks, { instructions: value.facts?.instructions, size: value.facts?.size }) }));
       facts.body.append(listRow({ title:text('アドレス', 'Address'), meta:addressText(address), mono:true }));
-      const unifiedStatus = formatAnalysisStatus(result.completeness);
-      facts.body.append(listRow({ title:text('解析状態', 'Analysis status'), badge:unifiedStatus.badge }));
+      const roleClass = value.classification || 'UNKNOWN';
+      facts.body.append(listRow({
+        title: text('役割の分類', 'Role classification'),
+        meta: classificationLabel(roleClass),
+        badge: evidenceBadge(roleClass === 'UNKNOWN' ? 'unverified' : 'likely'),
+      }));
+      const unifiedStatus = formatAnalysisStatus(result.completeness, roleClass);
+      facts.body.append(listRow({
+        title: text('解析の完了度', 'Analysis completeness'),
+        meta: completenessLabel(result.completeness),
+        badge: unifiedStatus.badge,
+      }));
       grid.append(facts.root);
 
       const next = card(text('関連ビュー', 'Related views'));

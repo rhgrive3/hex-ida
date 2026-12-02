@@ -43,6 +43,7 @@ import * as explorerIndex from './explorer-index.js';
 import { reportFile } from './investigation-report.js';
 import { setSyncAddress, syncAddressFor, highlightGraphNode } from './view-sync.js';
 import { findEntryPaths } from '../analysis/entry-paths.js';
+import { getCanonicalCounts } from './canonical-counts.js';
 import { markMission, missionSteps, missionFunction, notifyMission } from './mission.js';
 import { probeFunction, summarize as summarizeProbe, arityFromPseudocode, formatArgs, formatValue } from '../analysis/io-probe.js';
 import { libraryIndexFor, libraryInfoAt, isFoldable, libraryKindLabel, classifyClassName, recognitionVendorContext } from '../analysis/library-code.js';
@@ -577,7 +578,7 @@ export function isTruncatedWithoutFunctions(app) {
   const canDisassemble = app?.store?.get?.('canDisassemble');
   const symbolsReady = app?.store?.get?.('symbolsReady');
   if (canDisassemble !== false && symbolsReady !== true) return false;
-  const fnCount = Number(app?.symbols?.functionCount ?? app?.symbols?.funcs?.length ?? 0);
+  const fnCount = getCanonicalCounts(app).functions.discovered;
   return fnCount === 0;
 }
 
@@ -851,9 +852,19 @@ function collectTopClassesOrModules(app, limit = 5) {
 export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) {
   const fileInfo = app?.store?.get?.('fileInfo') || {};
   const fileName = String(fileInfo.name || fileInfo.fileName || text('開いたバイナリ', 'Opened binary'));
-  const fnCount = Number(app?.symbols?.functionCount ?? app?.symbols?.funcs?.length ?? 0);
+  const counts = getCanonicalCounts(app);
+  const fnCount = counts.functions.discovered;
+  const inProgressSuffix = counts.functions.inProgress ? t('l5.counts.inProgressSuffix') : '';
   const subtitleParts = [
-    fnCount > 0 ? text(`関数 ${fnCount.toLocaleString()} 件`, `${fnCount.toLocaleString()} functions`) : null,
+    fnCount > 0
+      ? text(
+          `${t('l5.counts.discoveredFunctions')} ${fnCount.toLocaleString()} 件${inProgressSuffix}`,
+          `${fnCount.toLocaleString()} ${t('l5.counts.discoveredFunctions')}${inProgressSuffix}`,
+        )
+      : (counts.functions.inProgress ? text(`${t('l5.counts.discoveredFunctions')} 解析中…`, `Discovering functions…`) : null),
+    counts.bytes.file != null
+      ? `${t('l5.counts.fileSize')} ${sizeText(counts.bytes.file)}`
+      : null,
   ].filter(Boolean);
   const c = card(tText('quickstart.title', { name: fileName }, fileName, fileName), {
     subtitle: subtitleParts.join(' · '),
@@ -2094,9 +2105,13 @@ function renderExplorer(app, router, route, routeContext = {}) {
       const end = page.offset + items.length;
       const total = Number.isSafeInteger(page.total) && page.total >= 0 ? page.total : null;
       const continuation = Number.isSafeInteger(page.next) && page.next > page.offset;
+      const counts = scope === 'functions' ? getCanonicalCounts(app) : null;
+      const countSuffix = scope === 'functions'
+        ? ` (${t('l5.counts.discoveredFunctions')}${counts?.functions?.inProgress ? t('l5.counts.inProgressSuffix') : ''})`
+        : '';
       status.textContent = !items.length ? text('0 件', '0 results') : total != null
-        ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results`)
-        : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}`);
+        ? text(`${start.toLocaleString()}–${end.toLocaleString()} / ${total.toLocaleString()} 件${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} results${countSuffix}`)
+        : text(`${start.toLocaleString()}–${end.toLocaleString()} 件${continuation ? '（続きがあります）' : ''}${countSuffix}`, `${start.toLocaleString()}–${end.toLocaleString()} results${continuation ? ' (more available)' : ''}${countSuffix}`);
       content.append(status);
       if (continuation || page.offset > 0) {
         const pager = h('form', 'ui-explorer-pagination');
@@ -5022,7 +5037,7 @@ function installAddressBar(app, router, addrbar) {
     if (addr != null && cur) cur.textContent = addrHex(addr);
     const sym = app.symbols;
     let start = null;
-    if (addr != null && region?.exec && sym?.functionCount) {
+    if (addr != null && region?.exec && getCanonicalCounts(app).functions.discovered > 0) {
       try { start = sym.functionAt?.(addr)?.start ?? sym.functionStartAt?.(addr) ?? null; } catch { start = null; }
     }
     fnStart = start;
