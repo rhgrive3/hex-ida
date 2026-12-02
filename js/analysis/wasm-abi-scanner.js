@@ -35,8 +35,11 @@ export const ABI_V2_RET_CLASS = Object.freeze({
   VOID: 0,
   GPR1: 1,
   GPR2: 2,
-  HFA: 3,
+  FP_SCALAR: 3,
+  HFA_HVA: 4,
+  HFA: 4,
   HVA: 4,
+  SRET_X8: 5,
   SRET: 5,
   SWIFT_MULTI: 6,
 });
@@ -48,10 +51,11 @@ export const ABI_V2_ARG_CLASS = Object.freeze({
 });
 
 export const ABI_V2_COMPLETENESS_CODE = Object.freeze({
-  UNKNOWN: 0,
-  EXACT: 1,
-  PARTIAL: 2,
-  TRUNCATED: 3,
+  COMPLETE: 0,
+  EXACT: 0,
+  PARTIAL: 1,
+  TRUNCATED: 2,
+  UNKNOWN: 255,
 });
 
 export const ABI_V2_COMPLETENESS = Object.freeze({
@@ -62,7 +66,6 @@ export const ABI_V2_COMPLETENESS = Object.freeze({
 });
 
 const COMPLETENESS_BY_CODE = Object.freeze([
-  ABI_V2_COMPLETENESS.UNKNOWN,
   ABI_V2_COMPLETENESS.EXACT,
   ABI_V2_COMPLETENESS.PARTIAL,
   ABI_V2_COMPLETENESS.TRUNCATED,
@@ -196,28 +199,28 @@ function allocWasmBuffers(ex, codeLen, outBytes = OUT_STRUCT_BYTES) {
 /**
  * Decode a `hex_infer_arm64_abi_v2` binary output struct from WASM linear memory.
  *
- * Wire layout (little-endian, 56-byte fixed header + optional 8-byte arg descriptors):
+ * Wire layout (little-endian, matches C++ `HexArm64AbiScanV2` 56-byte struct + optional 8-byte arg descriptors):
  *   +0x00 u32 magic              (0x32494241 = "ABI2")
  *   +0x04 u32 version            (2)
  *   +0x08 u32 size               (total written bytes, >= 56)
  *   +0x0C u32 gp_arg_mask
  *   +0x10 u32 fp_arg_mask
  *   +0x14 u32 gp_ptr_mask
- *   +0x18 u8  ret_kind
- *   +0x19 u8  flags              (bit0=hasFrame, bit1=hasThis, bit2=hasX8Sret)
- *   +0x1A u8  gp_arg_count
- *   +0x1B u8  fp_arg_count
- *   +0x1C u32 stack_frame_bytes
- *   +0x20 u32 insn_scanned
- *   +0x24 u32 variadic_evidence
- *   +0x28 u32 stack_arg_bytes
- *   +0x2C u8  ret_class          (ABI_V2_RET_CLASS)
- *   +0x2D u8  ret_hfa_count      (0..4)
- *   +0x2E u8  ret_hfa_elem_bytes (0/2/4/8/16)
- *   +0x2F u8  completeness       (ABI_V2_COMPLETENESS_CODE)
- *   +0x30 u32 fp_ret_mask
- *   +0x34 u32 arg_count          (count of trailing 8-byte arg descriptors)
- *   +0x38 [arg_count * 8B]       { u8 argClass, u8 widthBytes, u8 extKind, u8 regIndex, u32 stackOffset }
+ *   +0x18 u32 fp_ret_mask
+ *   +0x1C u32 gp_ret_mask
+ *   +0x20 u32 stack_frame_bytes
+ *   +0x24 u32 stack_arg_bytes
+ *   +0x28 u32 insn_scanned
+ *   +0x2C u32 total_insns
+ *   +0x30 u8  ret_kind
+ *   +0x31 u8  ret_class          (ABI_V2_RET_CLASS)
+ *   +0x32 u8  flags              (bit0=hasFrame, bit1=hasThis, bit2=hasX8Sret, bit3=hasSwiftSelf, bit4=hasSwiftError, bit5=hasSwiftAsync)
+ *   +0x33 u8  gp_arg_count
+ *   +0x34 u8  fp_arg_count
+ *   +0x35 u8  variadic_evidence
+ *   +0x36 u8  completeness       (ABI_V2_COMPLETENESS_CODE: 0=complete/exact, 1=partial, 2=truncated)
+ *   +0x37 u8  reserved
+ *   +0x38 [optional trailing 8B arg descriptors when size > 56]
  *
  * @param {ArrayBuffer} buffer
  * @param {number} byteOffset
@@ -244,27 +247,25 @@ export function decodeArm64AbiV2Buffer(buffer, byteOffset, { truncated = false, 
   const gpArgMask = dv.getUint32(0x0C, true);
   const fpArgMask = dv.getUint32(0x10, true);
   const gpPtrMask = dv.getUint32(0x14, true);
-  const retKind = dv.getUint8(0x18);
-  const flags = dv.getUint8(0x19);
-  const gpArgCount = dv.getUint8(0x1A);
-  const fpArgCount = dv.getUint8(0x1B);
-  const stackFrameBytes = dv.getUint32(0x1C, true);
-  const insnScanned = dv.getUint32(0x20, true);
+  const fpRetMask = dv.getUint32(0x18, true);
+  const gpRetMask = dv.getUint32(0x1C, true);
+  const stackFrameBytes = dv.getUint32(0x20, true);
+  const stackArgBytes = dv.getUint32(0x24, true);
+  const insnScanned = dv.getUint32(0x28, true);
+  const totalInsns = dv.getUint32(0x2C, true);
 
-  const variadicEvidence = dv.getUint32(0x24, true);
-  const stackArgBytes = dv.getUint32(0x28, true);
-  const retClass = dv.getUint8(0x2C);
-  const retHfaCount = dv.getUint8(0x2D);
-  const retHfaElemBytes = dv.getUint8(0x2E);
-  const rawCompleteness = decodeAbiCompleteness(dv.getUint8(0x2F));
-  const fpRetMask = dv.getUint32(0x30, true);
-  const argCount = dv.getUint32(0x34, true);
+  const retKind = dv.getUint8(0x30);
+  const retClass = dv.getUint8(0x31);
+  const flags = dv.getUint8(0x32);
+  const gpArgCount = dv.getUint8(0x33);
+  const fpArgCount = dv.getUint8(0x34);
+  const variadicEvidence = dv.getUint8(0x35);
+  const rawCompleteness = decodeAbiCompleteness(dv.getUint8(0x36));
 
-  const maxDecodableArgs = Math.floor((size - ABI_V2_HEADER_BYTES) / ABI_V2_ARG_ENTRY_BYTES);
-  const safeArgCount = Math.min(argCount, maxDecodableArgs);
+  const trailingArgCount = Math.floor((size - ABI_V2_HEADER_BYTES) / ABI_V2_ARG_ENTRY_BYTES);
   /** @type {Array<{ argClass: number, widthBytes: number, extKind: number, regIndex: number, stackOffset: number }>} */
   const args = [];
-  for (let i = 0; i < safeArgCount; i += 1) {
+  for (let i = 0; i < trailingArgCount; i += 1) {
     const off = ABI_V2_HEADER_BYTES + i * ABI_V2_ARG_ENTRY_BYTES;
     args.push({
       argClass: dv.getUint8(off),
@@ -289,20 +290,23 @@ export function decodeArm64AbiV2Buffer(buffer, byteOffset, { truncated = false, 
     gpArgMask,
     fpArgMask,
     gpPtrMask,
+    fpRetMask,
+    gpRetMask,
     gpArgCount,
     fpArgCount,
     retKind,
+    retClass,
     hasFrame: (flags & 1) !== 0,
     hasThis: (flags & 2) !== 0,
     hasX8Sret: (flags & 4) !== 0,
+    hasSwiftSelf: (flags & 8) !== 0,
+    hasSwiftError: (flags & 16) !== 0,
+    hasSwiftAsync: (flags & 32) !== 0,
     stackFrameBytes,
-    insnScanned,
-    variadicEvidence,
     stackArgBytes,
-    retClass,
-    retHfaCount,
-    retHfaElemBytes,
-    fpRetMask,
+    insnScanned,
+    totalInsns,
+    variadicEvidence,
     completeness,
     args,
     engine: 'wasm',

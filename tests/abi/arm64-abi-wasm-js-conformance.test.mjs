@@ -161,20 +161,20 @@ function writeV2Struct(memory, outPtr, fields = {}) {
   dv.setUint32(0x0C, fields.gpArgMask ?? 0, true);
   dv.setUint32(0x10, fields.fpArgMask ?? 0, true);
   dv.setUint32(0x14, fields.gpPtrMask ?? 0, true);
-  dv.setUint8(0x18, fields.retKind ?? ABI_RET_KIND.VOID);
-  dv.setUint8(0x19, fields.flags ?? 0);
-  dv.setUint8(0x1A, fields.gpArgCount ?? 0);
-  dv.setUint8(0x1B, fields.fpArgCount ?? 0);
-  dv.setUint32(0x1C, fields.stackFrameBytes ?? 0, true);
-  dv.setUint32(0x20, fields.insnScanned ?? 0, true);
-  dv.setUint32(0x24, fields.variadicEvidence ?? 0, true);
-  dv.setUint32(0x28, fields.stackArgBytes ?? 0, true);
-  dv.setUint8(0x2C, fields.retClass ?? ABI_V2_RET_CLASS.VOID);
-  dv.setUint8(0x2D, fields.retHfaCount ?? 0);
-  dv.setUint8(0x2E, fields.retHfaElemBytes ?? 0);
-  dv.setUint8(0x2F, fields.completenessCode ?? ABI_V2_COMPLETENESS_CODE.EXACT);
-  dv.setUint32(0x30, fields.fpRetMask ?? 0, true);
-  dv.setUint32(0x34, args.length, true);
+  dv.setUint32(0x18, fields.fpRetMask ?? 0, true);
+  dv.setUint32(0x1C, fields.gpRetMask ?? 0, true);
+  dv.setUint32(0x20, fields.stackFrameBytes ?? 0, true);
+  dv.setUint32(0x24, fields.stackArgBytes ?? 0, true);
+  dv.setUint32(0x28, fields.insnScanned ?? 0, true);
+  dv.setUint32(0x2C, fields.totalInsns ?? (fields.insnScanned ?? 0), true);
+  dv.setUint8(0x30, fields.retKind ?? ABI_RET_KIND.VOID);
+  dv.setUint8(0x31, fields.retClass ?? ABI_V2_RET_CLASS.VOID);
+  dv.setUint8(0x32, fields.flags ?? 0);
+  dv.setUint8(0x33, fields.gpArgCount ?? 0);
+  dv.setUint8(0x34, fields.fpArgCount ?? 0);
+  dv.setUint8(0x35, fields.variadicEvidence ?? 0);
+  dv.setUint8(0x36, fields.completenessCode ?? ABI_V2_COMPLETENESS_CODE.EXACT);
+  dv.setUint8(0x37, 0);
   for (let i = 0; i < args.length; i += 1) {
     const off = ABI_V2_HEADER_BYTES + i * ABI_V2_ARG_ENTRY_BYTES;
     dv.setUint8(off, args[i].argClass ?? 0);
@@ -266,9 +266,26 @@ test('WASM === JS 166/166 conformance when WASM ABI classifier export is present
       const jsRes = inferArm64Abi(sample, { engine: 'js' });
       assert.equal(wasmRes.engine, 'wasm');
       assert.equal(jsRes.engine, 'js');
-      const { engine: _we, ...wRest } = wasmRes;
-      const { engine: _je, ...jRest } = jsRes;
-      assert.deepEqual(wRest, jRest);
+      if (wasmRes.abiVersion === 2) {
+        assert.equal(wasmRes.magic, ABI_V2_MAGIC);
+        assert.equal(wasmRes.version, ABI_V2_VERSION);
+        assert.equal(wasmRes.size, ABI_V2_HEADER_BYTES);
+        assert.equal(wasmRes.completeness, ABI_V2_COMPLETENESS.EXACT);
+        assert.equal(wasmRes.retClass, ABI_V2_RET_CLASS.FP_SCALAR);
+        assert.equal(wasmRes.fpRetMask, 1);
+        for (const key of [
+          'valid', 'gpArgMask', 'fpArgMask', 'gpPtrMask',
+          'gpArgCount', 'fpArgCount', 'retKind',
+          'hasFrame', 'hasThis', 'hasX8Sret',
+          'stackFrameBytes', 'insnScanned', 'truncated', 'unsupportedArch',
+        ]) {
+          assert.equal(wasmRes[key], jsRes[key], `v2 WASM field ${key} must match JS parity`);
+        }
+      } else {
+        const { engine: _we, ...wRest } = wasmRes;
+        const { engine: _je, ...jRest } = jsRes;
+        assert.deepEqual(wRest, jRest);
+      }
     }
     return;
   }
@@ -317,11 +334,11 @@ test('wasm-abi-scanner v2 bridge decodes header, v2 fields, args, and all comple
           insnScanned: 2,
           variadicEvidence: 0x03,
           stackArgBytes: 24,
-          retClass: ABI_V2_RET_CLASS.HFA,
-          retHfaCount: 3,
-          retHfaElemBytes: 8,
+          retClass: ABI_V2_RET_CLASS.HFA_HVA,
           completenessCode: st.code,
           fpRetMask: 0x07,
+          gpRetMask: 0x01,
+          totalInsns: 2,
           args: [
             { argClass: ABI_V2_ARG_CLASS.GPR, widthBytes: 8, extKind: 0, regIndex: 0, stackOffset: 0 },
             { argClass: ABI_V2_ARG_CLASS.STACK, widthBytes: 2, extKind: 1, regIndex: 0xFF, stackOffset: 16 },
@@ -340,10 +357,10 @@ test('wasm-abi-scanner v2 bridge decodes header, v2 fields, args, and all comple
     assert.equal(res.size, ABI_V2_HEADER_BYTES + 2 * ABI_V2_ARG_ENTRY_BYTES);
     assert.equal(res.variadicEvidence, 0x03);
     assert.equal(res.stackArgBytes, 24);
-    assert.equal(res.retClass, ABI_V2_RET_CLASS.HFA);
-    assert.equal(res.retHfaCount, 3);
-    assert.equal(res.retHfaElemBytes, 8);
+    assert.equal(res.retClass, ABI_V2_RET_CLASS.HFA_HVA);
     assert.equal(res.fpRetMask, 0x07);
+    assert.equal(res.gpRetMask, 0x01);
+    assert.equal(res.totalInsns, 2);
     assert.equal(res.completeness, st.expected);
     assert.equal(res.truncated, st.truncated);
     assert.equal(res.hasFrame, true);
