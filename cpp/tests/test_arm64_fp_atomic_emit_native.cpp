@@ -152,7 +152,7 @@ static void test_all_7_oracle_functions() {
         "#define __hex_atomic_store_defined\n"
         "#define __atomic_store(ptr, val) (__atomic_store_n((ptr), (val), __ATOMIC_SEQ_CST), 0)\n"
         "#endif\n"
-        "uint64 exclusive_pair(void * a2)\n"
+        "uint64 exclusive_pair(uint64 a1, void * a2)\n"
         "{\n"
         "    uint64 x0;\n"
         "    uint64 x2;\n"
@@ -170,11 +170,11 @@ static void test_all_7_oracle_functions() {
         "/* hex: fixed-width integer types (self-contained; standard names stay identical to <stdint.h>). */\n"
         "typedef __UINT64_TYPE__ uint64;\n"
         "typedef unsigned __int128 uint128;\n"
-        "uint64 unsupported_pair_exclusive(void * a3)\n"
+        "uint64 unsupported_pair_exclusive(uint64 a1, uint64 a2, void * a3)\n"
         "{\n"
         "    uint64 x0;\n"
         "    x0 = *(uint128 *)(a3);\n"
-        "    return *(uint128 *)(a3);\n"
+        "    return x0;\n"
         "}";
     verify_exact_case("unsupported_pair_exclusive", words, 2U, 0x1064ULL, expected, 9U);
   }
@@ -336,6 +336,91 @@ static void test_wave9_review_regressions() {
   }
 }
 
+static bool text_contains(const char* s, uint32_t len, const char* needle) {
+  if (!s || !needle) return false;
+  const size_t nlen = std::strlen(needle);
+  if (nlen == 0U) return true;
+  if (len < nlen) return false;
+  for (uint32_t i = 0U; i + nlen <= len; ++i) {
+    if (std::memcmp(s + i, needle, nlen) == 0) return true;
+  }
+  return false;
+}
+
+static void test_w12_compact_llsc_atomic_rmw() {
+  static uint8_t arena_buf[65536];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  const char* out_text = nullptr;
+  uint32_t out_len = 0U;
+  const HexLineMapEntry* out_linemap = nullptr;
+  uint32_t out_linemap_count = 0U;
+
+  struct OrderCase {
+    const char* name;
+    uint32_t ld_word;
+    uint32_t st_word;
+    bool with_dmb;
+    const char* expected_order;
+  };
+  const OrderCase cases[] = {
+    // 32-bit: rn=1 (x1), rt=0 (w0), add w8, w0, w2, status=w9
+    {"llsc_relaxed", 0x885F7C20U, 0x88097C28U, false, "__ATOMIC_RELAXED"},
+    {"llsc_acquire", 0x885FFC20U, 0x88097C28U, false, "__ATOMIC_ACQUIRE"},
+    {"llsc_release", 0x885F7C20U, 0x8809FC28U, false, "__ATOMIC_RELEASE"},
+    {"llsc_acq_rel", 0x885FFC20U, 0x8809FC28U, false, "__ATOMIC_ACQ_REL"},
+    {"llsc_seq_cst", 0x885FFC20U, 0x8809FC28U, true,  "__ATOMIC_SEQ_CST"},
+  };
+
+  for (const auto& c : cases) {
+    uint32_t words[6];
+    uint32_t n = 0U;
+    words[n++] = c.ld_word;      // ldxr/ldaxr w0, [x1]
+    words[n++] = 0x0B020008U;    // add w8, w0, w2
+    words[n++] = c.st_word;      // stxr/stlxr w9, w8, [x1]
+    words[n++] = 0x35FFFFA9U;    // cbnz w9, #-12
+    if (c.with_dmb) {
+      words[n++] = 0xD5033BBFU;  // dmb ish
+    }
+    words[n++] = 0xD65F03C0U;    // ret
+
+    arena.reset();
+    out_text = nullptr;
+    out_len = 0U;
+    out_linemap = nullptr;
+    out_linemap_count = 0U;
+    const HexStatus st = hex::decompiler::passes::try_emit_arm64_fp_atomic(
+        words, n, 0x2000ULL, c.name, static_cast<uint32_t>(std::strlen(c.name)), 0U, arena,
+        &out_text, &out_len, &out_linemap, &out_linemap_count);
+    assert(st == HEX_OK);
+    assert(out_text != nullptr && out_len > 0U);
+    assert(text_contains(out_text, out_len, "__atomic_fetch_add("));
+    assert(text_contains(out_text, out_len, c.expected_order));
+  }
+
+  // s_flag == rt (w0 clobbers loaded return value x0) must fail closed
+  {
+    const uint32_t words[] = {
+      0xC85FFC20U,  // ldaxr x0, [x1]
+      0x8B020008U,  // add x8, x0, x2
+      0xC800FC28U,  // stlxr w0, x8, [x1] (s_flag == rt == 0 -> clobbers return value!)
+      0x35FFFFA0U,  // cbnz w0, #-12
+      0xD65F03C0U,  // ret
+    };
+    arena.reset();
+    out_text = nullptr;
+    out_len = 0U;
+    out_linemap = nullptr;
+    out_linemap_count = 0U;
+    const HexStatus st = hex::decompiler::passes::try_emit_arm64_fp_atomic(
+        words, 5U, 0x2100ULL, "llsc_clobber_rt", 15U, 0U, arena,
+        &out_text, &out_len, &out_linemap, &out_linemap_count);
+    assert(st == HEX_ERR_UNSUPPORTED);
+    assert(arena.used() == 0U);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -343,6 +428,7 @@ int main() {
   test_generalization_no_hardcoding();
   test_fail_closed_and_error_handling();
   test_wave9_review_regressions();
+  test_w12_compact_llsc_atomic_rmw();
   std::printf("test_arm64_fp_atomic_emit_native (7 oracle 0-diff + generalization + fail-closed, ASan+UBSan): ALL PASS\n");
   return 0;
 }

@@ -391,6 +391,68 @@ function findFunctionBounds(recs) {
   return { sigIdx, openIdx, closeIdx };
 }
 
+const SIMPLE_SCALAR_BASE_TYPES = new Set([
+  'uint64', 'int64', 'uint64_t', 'int64_t', 'unsigned __int64', '__int64',
+  'uint32', 'int32', 'uint32_t', 'int32_t', 'unsigned __int32', '__int32',
+  'uint16', 'int16', 'uint16_t', 'int16_t', 'unsigned __int16', '__int16',
+  'uint8', 'int8', 'uint8_t', 'int8_t', 'unsigned __int8', '__int8',
+  'int', 'unsigned int', 'signed int', 'unsigned', 'signed',
+  'short', 'unsigned short', 'signed short',
+  'char', 'unsigned char', 'signed char',
+  'long', 'unsigned long', 'signed long',
+  'long long', 'unsigned long long', 'signed long long',
+  'size_t', 'ssize_t', 'uintptr_t', 'intptr_t', 'ptrdiff_t',
+  '_BYTE', '_WORD', '_DWORD', '_QWORD',
+  'bool', '_Bool',
+]);
+
+function isSimpleScalarBaseType(t) {
+  return typeof t === 'string' && SIMPLE_SCALAR_BASE_TYPES.has(t.trim());
+}
+
+function stripBalancedOuterParens(s) {
+  let t = typeof s === 'string' ? s.trim() : '';
+  while (t.length >= 2 && t.charCodeAt(0) === 40 && t.charCodeAt(t.length - 1) === 41) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < t.length; i++) {
+      const c = t.charCodeAt(i);
+      if (c === 40) depth++;
+      else if (c === 41) {
+        depth--;
+        if (depth === 0 && i + 1 < t.length) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll || depth !== 0) break;
+    t = t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function isSimpleScalarConstInit(init) {
+  const t = stripBalancedOuterParens(init);
+  if (!t) return false;
+  if (PURE_LITERAL_RE.test(t)) return true;
+  if (t.charCodeAt(0) !== 40) return false;
+  let closePos = -1;
+  for (let i = 1; i < t.length; i++) {
+    const ch = t[i];
+    if (ch === '(' || ch === '*') return false;
+    if (ch === ')') {
+      closePos = i;
+      break;
+    }
+  }
+  if (closePos <= 1 || closePos + 1 >= t.length) return false;
+  const castType = t.slice(1, closePos).trim().replace(/\s+/g, ' ');
+  if (!SIMPLE_SCALAR_BASE_TYPES.has(castType)) return false;
+  const rest = stripBalancedOuterParens(t.slice(closePos + 1));
+  return Boolean(rest) && PURE_LITERAL_RE.test(rest);
+}
+
 function isPureLiteralInit(init) {
   return typeof init === 'string' && PURE_LITERAL_RE.test(init.trim());
 }
@@ -416,10 +478,15 @@ function isSimpleConstInitDecl(rec, declInfo) {
   if (!declInfo.declarators.length) return false;
   if (rec && rec.lits && rec.lits.length > 0) return false;
   const firstStars = declInfo.declarators[0].stars;
+  if (firstStars) return false;
+  const isSimpleScalar = isSimpleScalarBaseType(declInfo.baseType);
   for (const d of declInfo.declarators) {
     if (d.arraySuffix || d.init === null) return false;
     if (d.stars !== firstStars) return false;
-    if (!isPureLiteralInit(d.init)) return false;
+    if (!isPureLiteralInit(d.init) &&
+        !(isSimpleScalar && isSimpleScalarConstInit(d.init))) {
+      return false;
+    }
   }
   return true;
 }
@@ -430,6 +497,7 @@ function isSimpleShortInitDecl(rec, declInfo) {
   if (rec.lits && rec.lits.length > 0) return false;
   if (!isAutoLocComment(rec.cmt)) return false;
   const firstStars = declInfo.declarators[0].stars;
+  if (firstStars) return false;
   for (const d of declInfo.declarators) {
     if (d.arraySuffix || d.init === null) return false;
     if (d.stars !== firstStars) return false;
@@ -1416,7 +1484,8 @@ function groupDeclarations(topDecls, maxVarsPerLine, options = {}) {
       continue;
     }
     const { baseType, cmtClass, isConstInit, templateRec, entries } = slot.bucket;
-    const maxPerLine = isConstInit ? Math.min(4, maxVarsPerLine) : maxVarsPerLine;
+    const allowFullConstScalar = doGroupInit && isConstInit && !slot.bucket.stars && isSimpleScalarBaseType(baseType);
+    const maxPerLine = (isConstInit && !allowFullConstScalar) ? Math.min(4, maxVarsPerLine) : maxVarsPerLine;
     let chunk = [];
     let chunkLen = 0;
     const basePrefixLen = baseType.length + 2; // `${baseType} ` + `;`
@@ -1646,6 +1715,7 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
     const baseType = cur.info.baseType;
     const stars = cur.decls[0].stars;
     const curInits = countInits(cur.decls);
+    if (stars && curInits > 0) continue;
 
     for (let t = i - 1; t >= 0; t--) {
       const cand = items[t];
@@ -1654,7 +1724,8 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
       const totVars = cand.decls.length + cur.decls.length;
       const totInits = countInits(cand.decls) + curInits;
       const bothPureConst = isSimpleConstInitDecl(cand.rec, cand.info) && isSimpleConstInitDecl(cur.rec, cur.info);
-      const initCap = bothPureConst ? maxInitPerLine : maxVarsPerLine;
+      const simpleScalarConst = bothPureConst && !stars && isSimpleScalarBaseType(baseType);
+      const initCap = (bothPureConst && !simpleScalarConst) ? maxInitPerLine : maxVarsPerLine;
       if (totVars > maxVarsPerLine || totInits > initCap) continue;
       const candDecls = [...cand.decls, ...cur.decls];
       const candCode = formatDecl(baseType, candDecls);
@@ -1694,6 +1765,7 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
 
     const baseType = cur.info.baseType;
     const stars = cur.decls[0].stars;
+    if (stars) continue;
 
     for (let t = i - 1; t >= 0; t--) {
       const cand = items[t];
@@ -1701,7 +1773,8 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
       if (cand.info.baseType !== baseType || cand.decls[0].stars !== stars) continue;
       // Only move purely uninit or pure const-init downward
       const candInits = countInits(cand.decls);
-      if (candInits > 0 && !cand.decls.every((d) => d.init === null || isPureLiteralInit(d.init))) continue;
+      const candSimpleScalar = !stars && isSimpleScalarBaseType(cand.info.baseType);
+      if (candInits > 0 && !cand.decls.every((d) => d.init === null || isPureLiteralInit(d.init) || (candSimpleScalar && isSimpleScalarConstInit(d.init)))) continue;
       const totVars = cand.decls.length + cur.decls.length;
       const totInits = candInits + curInits;
       if (totVars > maxVarsPerLine || totInits > maxInitPerLine) continue;
@@ -1779,6 +1852,8 @@ function mergeCompatibleDecls(decls, maxVarsPerLine, sigRec = null) {
       const nInits = countInits(ninfo.declarators);
       // Never merge two purely uninitialized lines here (preserves reg vs stack comment grouping)
       if (runInits === 0 && nInits === 0) break;
+      // Never merge initialized pointer declarations (plan §4.5: scalar-only const-init grouping)
+      if (stars && (runInits > 0 || nInits > 0)) break;
       if (runDecls.length + ninfo.declarators.length > maxVarsPerLine) break;
       const allConstRun = runDecls.every((d) => d.init !== null && isPureLiteralInit(d.init)) &&
         ninfo.declarators.every((d) => d.init !== null && isPureLiteralInit(d.init));

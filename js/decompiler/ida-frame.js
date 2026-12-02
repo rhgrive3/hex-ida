@@ -98,11 +98,15 @@ const CALL_STMT_RE = /^(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\([^;()]*\)\s*)*)?([
 const CONST_SIZE_RE = new RegExp(String.raw`^${LIT}$`);
 const LEADING_CAST_RE = /^\(\s*(?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\**\s*\)\s*/;
 
-const VOID_MEM_FNS = new Set(['memcpy', 'memset', 'memmove', 'memcmp', 'bzero', 'bcopy', 'setsockopt', 'getsockopt']);
+const VOID_MEM_FNS = new Set([
+  'memcpy', 'memset', 'memmove', 'memcmp',
+  '__memcpy_chk', '__memmove_chk', '__memset_chk',
+  'bzero', 'bcopy', 'setsockopt', 'getsockopt',
+]);
 const BYTE_ORIENTED_FNS = new Set([
   ...VOID_MEM_FNS, 'memchr',
-  'strncpy', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr',
-  'snprintf', 'sprintf', 'vsnprintf', 'vsprintf',
+  'strncpy', '__strncpy_chk', 'strcpy', 'strlen', 'strcmp', 'strncmp', 'strcat', 'strncat', 'strchr', 'strrchr', 'strstr',
+  'snprintf', '__snprintf_chk', 'sprintf', 'vsnprintf', 'vsprintf',
   'sscanf', '__isoc99_sscanf', 'fscanf', '__isoc99_fscanf', 'scanf', '__isoc99_scanf',
   'asprintf', 'vasprintf', 'fgets', 'fputs', 'puts',
   'strtol', 'strtoul', 'strtoll', 'strtoull', 'strtod', 'strtof', 'strtold',
@@ -142,6 +146,11 @@ const BYTE_ORIENTED_ARG_IDXS = new Map([
   ['snprintf', new Set([0, 2])],
   ['vsprintf', new Set([0, 1])],
   ['vsnprintf', new Set([0, 2])],
+  ['__memcpy_chk', new Set([0, 1])],
+  ['__memmove_chk', new Set([0, 1])],
+  ['__memset_chk', new Set([0])],
+  ['__strncpy_chk', new Set([0, 1])],
+  ['__snprintf_chk', new Set([0])],
 ]);
 const KNOWN_PTR_ARG_CALL_FNS = new Set([
   'memcpy', 'memmove', 'memset', 'memcmp', 'bzero', 'bcopy', 'memchr',
@@ -518,6 +527,8 @@ function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf, callRec = 
     case '__isoc99_fscanf': return argIdx >= 2 ? parseScanfFormatArgSize(args[1], argIdx - 2, callRec) : null;
     case 'gettimeofday': return argIdx === 0 ? 16 : argIdx === 1 ? 8 : null;
     case 'clock_gettime': return argIdx === 1 ? 16 : null;
+    case 'nanosleep': return (argIdx === 0 || argIdx === 1) ? 16 : null;
+    case 'posix_memalign': return argIdx === 0 ? 8 : null;
     case 'bzero': return argIdx === 0 ? sizeOf(args[1]) : null;
     case 'bcopy': return (argIdx === 0 || argIdx === 1) ? sizeOf(args[2]) : null;
     case 'memcmp':
@@ -531,7 +542,8 @@ function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf, callRec = 
     case 'sendto':
     case 'recvfrom': return argIdx === 1 ? sizeOf(args[2]) : null;
     case 'snprintf':
-    case 'vsnprintf': return argIdx === 0 ? sizeOf(args[1]) : null;
+    case 'vsnprintf':
+    case '__snprintf_chk': return argIdx === 0 ? sizeOf(args[1]) : null;
     case 'setsockopt': return argIdx === 3 ? sizeOf(args[4]) : null;
     case 'bind':
     case 'connect': return argIdx === 1 ? sizeOf(args[2]) : null;
@@ -544,12 +556,16 @@ function getBoundedCallArgSize(fnName, args, argIdx, retDead, sizeOf, callRec = 
     }
     case 'memcpy':
     case 'memmove':
-    case 'strncpy': {
+    case 'strncpy':
+    case '__memcpy_chk':
+    case '__memmove_chk':
+    case '__strncpy_chk': {
       if (argIdx === 1) return sizeOf(args[2]);
       if (argIdx === 0 && retDead) return sizeOf(args[2]);
       return null;
     }
-    case 'memset': return argIdx === 0 && retDead ? sizeOf(args[2]) : null;
+    case 'memset':
+    case '__memset_chk': return argIdx === 0 && retDead ? sizeOf(args[2]) : null;
     case 'fgets': return argIdx === 0 && retDead ? sizeOf(args[1]) : null;
     default: return null;
   }
@@ -2600,7 +2616,31 @@ function run(body, bodyIndent, opts = null) {
       if (!iv.fromUnbounded && iv.hi > unboundedMin) continue;
       if (iv.lo >= 0 || iv.hi > 0 || iv.hi <= iv.lo) continue;
       const touching = rest.filter((a) => !splitAccSet.has(a) && a.key < iv.hi && iv.lo < a.key + a.w);
-      if (!touching.length) continue;
+      if (!touching.length) {
+        const sz0 = iv.hi - iv.lo;
+        const allAtLo0 = !iv.byteOriented && !iv.fromUnbounded && (sz0 === 4 || sz0 === 8) &&
+          iv.escs.every((e) => e.key === iv.lo);
+        if (allAtLo0) {
+          const dvHint0 = dwarfByLo.get(iv.lo);
+          const dv0 = dvHint0 && dvHint0.hi === iv.hi ? dvHint0 : null;
+          if (!dv0 || (dv0.kind !== 'array' && dv0.kind !== 'struct')) {
+            const sign0 = Boolean(dv0?.signed);
+            subRegions.push({
+              kind: 'scalar',
+              lo: iv.lo,
+              hi: iv.hi,
+              size: sz0,
+              elemType: sz0 === 4 ? (sign0 ? 'int32_t' : 'uint32_t') : (sign0 ? 'int64_t' : 'uint64'),
+              w: sz0,
+              count: 1,
+              accesses: [],
+              dwarfName: dv0?.name || null,
+            });
+            for (const e of iv.escs) splitEscSet.add(e);
+          }
+        }
+        continue;
+      }
       if (!touching.every((a) => a.key >= iv.lo && a.key + a.w <= iv.hi)) continue;
       const size = iv.hi - iv.lo;
       const dvHint = dwarfByLo.get(iv.lo);

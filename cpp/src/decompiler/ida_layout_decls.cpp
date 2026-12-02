@@ -340,6 +340,88 @@ bool is_pure_literal_init(Str init) {
   return is_pure_literal_str(str_trim(init));
 }
 
+static bool is_simple_scalar_base_type(Str t) {
+  t = str_trim(t);
+  if (t.n == 0) return false;
+  static const char* const kScalarTypes[] = {
+    "uint64", "int64", "uint64_t", "int64_t", "unsigned __int64", "__int64",
+    "uint32", "int32", "uint32_t", "int32_t", "unsigned __int32", "__int32",
+    "uint16", "int16", "uint16_t", "int16_t", "unsigned __int16", "__int16",
+    "uint8", "int8", "uint8_t", "int8_t", "unsigned __int8", "__int8",
+    "int", "unsigned int", "signed int", "unsigned", "signed",
+    "short", "unsigned short", "signed short",
+    "char", "unsigned char", "signed char",
+    "long", "unsigned long", "signed long",
+    "long long", "unsigned long long", "signed long long",
+    "size_t", "ssize_t", "uintptr_t", "intptr_t", "ptrdiff_t",
+    "_BYTE", "_WORD", "_DWORD", "_QWORD",
+    "bool", "_Bool",
+  };
+  for (size_t i = 0; i < sizeof(kScalarTypes) / sizeof(kScalarTypes[0]); ++i) {
+    if (str_eq_c(t, kScalarTypes[i])) return true;
+  }
+  return false;
+}
+
+static Str strip_balanced_outer_parens(Str t) {
+  t = str_trim(t);
+  while (t.n >= 2 && t.p[0] == '(' && t.p[t.n - 1] == ')') {
+    int32_t depth = 0;
+    bool wraps_all = true;
+    for (uint32_t i = 0; i < t.n; ++i) {
+      if (t.p[i] == '(') ++depth;
+      else if (t.p[i] == ')') {
+        --depth;
+        if (depth == 0 && i + 1 < t.n) {
+          wraps_all = false;
+          break;
+        }
+      }
+    }
+    if (!wraps_all || depth != 0) break;
+    t = str_trim(Str{t.p + 1, t.n - 2});
+  }
+  return t;
+}
+
+static bool is_simple_scalar_const_init(Str init) {
+  Str t = strip_balanced_outer_parens(init);
+  if (t.n == 0) return false;
+  if (is_pure_literal_str(t)) return true;
+  if (t.p[0] != '(') return false;
+  uint32_t close_pos = 0;
+  bool found_close = false;
+  for (uint32_t i = 1; i < t.n; ++i) {
+    char c = t.p[i];
+    if (c == '(' || c == '*') return false;
+    if (c == ')') {
+      close_pos = i;
+      found_close = true;
+      break;
+    }
+  }
+  if (!found_close || close_pos <= 1 || close_pos + 1 >= t.n) return false;
+  // Normalize whitespace inside cast type into a small stack buffer
+  char norm[48];
+  uint32_t nlen = 0;
+  bool prev_ws = true;
+  for (uint32_t i = 1; i < close_pos; ++i) {
+    char c = t.p[i];
+    if (is_ws(c)) {
+      if (!prev_ws && nlen < sizeof(norm)) norm[nlen++] = ' ';
+      prev_ws = true;
+    } else {
+      if (nlen >= sizeof(norm)) return false;
+      norm[nlen++] = c;
+      prev_ws = false;
+    }
+  }
+  while (nlen > 0 && norm[nlen - 1] == ' ') --nlen;
+  if (!is_simple_scalar_base_type(Str{norm, nlen})) return false;
+  Str rest = strip_balanced_outer_parens(Str{t.p + close_pos + 1, t.n - close_pos - 1});
+  return is_pure_literal_str(rest);
+}
+
 // CALL_RE: /[A-Za-z_][A-Za-z0-9_]*\s*\(/
 bool has_call_in_code(Str code) {
   uint32_t i = 0;
@@ -1070,10 +1152,15 @@ bool is_simple_const_init_decl(const Rec& rec, const DeclInfo& info) {
   if (info.declarators.len == 0) return false;
   if (rec.lit_count > 0) return false;
   Str first_stars = info.declarators[0].stars;
+  if (first_stars.n > 0) return false;
+  bool is_simple_scalar = is_simple_scalar_base_type(info.base_type);
   for (uint32_t i = 0; i < info.declarators.len; ++i) {
     const Declarator& d = info.declarators[i];
     if (d.array_suffix.n > 0 || !d.has_init || !str_eq(d.stars, first_stars)) return false;
-    if (!is_pure_literal_init(d.init)) return false;
+    if (!is_pure_literal_init(d.init) &&
+        !(is_simple_scalar && is_simple_scalar_const_init(d.init))) {
+      return false;
+    }
   }
   return true;
 }
@@ -1084,6 +1171,7 @@ bool is_simple_short_init_decl(const Rec& rec, const DeclInfo& info) {
   if (rec.lit_count > 0) return false;
   if (!is_auto_loc_comment(rec.cmt)) return false;
   Str first_stars = info.declarators[0].stars;
+  if (first_stars.n > 0) return false;
   for (uint32_t i = 0; i < info.declarators.len; ++i) {
     const Declarator& d = info.declarators[i];
     if (d.array_suffix.n > 0 || !d.has_init || !str_eq(d.stars, first_stars)) return false;
@@ -2341,7 +2429,10 @@ void group_declarations(LayoutCtx& ctx, const AVec<Rec>& top_decls, uint32_t max
       stage1.push(a, s.rec);
       continue;
     }
-    uint32_t max_per_line = s.is_const_init
+    bool allow_full_const_scalar =
+        do_group_init && s.is_const_init && s.key.stars.n == 0 &&
+        is_simple_scalar_base_type(s.key.base_type);
+    uint32_t max_per_line = (s.is_const_init && !allow_full_const_scalar)
         ? (max_vars_per_line < 4u ? max_vars_per_line : 4u)
         : max_vars_per_line;
     uint32_t base_prefix_len = s.key.base_type.n + 2u;
@@ -2687,6 +2778,7 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
     if (!cur.info.has_init || !is_pure_const_or_param_line(cur)) continue;
     Str cur_stars = cur.decls[0].stars;
     uint32_t cur_inits = count_inits(cur.decls);
+    if (cur_stars.n > 0 && cur_inits > 0) continue;
 
     for (int32_t t = static_cast<int32_t>(i) - 1; t >= 0; --t) {
       MergeItem& cand = items[t];
@@ -2698,7 +2790,11 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
       uint32_t tot_inits = cand_inits + cur_inits;
       bool both_pure_const = is_simple_const_init_decl(cand.rec, cand.info) &&
                              is_simple_const_init_decl(cur.rec, cur.info);
-      uint32_t init_cap = both_pure_const ? max_init_per_line : max_vars_per_line;
+      bool simple_scalar_const =
+          both_pure_const && cur_stars.n == 0 &&
+          is_simple_scalar_base_type(cur.info.base_type);
+      uint32_t init_cap = (both_pure_const && !simple_scalar_const)
+          ? max_init_per_line : max_vars_per_line;
       if (tot_vars > max_vars_per_line || tot_inits > init_cap) continue;
 
       AVec<Declarator> cand_decls;
@@ -2736,6 +2832,7 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
     uint32_t cur_inits = count_inits(cur.decls);
     if (cur_inits == 0) continue;
     Str cur_stars = cur.decls[0].stars;
+    if (cur_stars.n > 0) continue;
 
     for (int32_t t = static_cast<int32_t>(i) - 1; t >= 0; --t) {
       MergeItem& cand = items[t];
@@ -2745,8 +2842,12 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
       uint32_t cand_inits = count_inits(cand.decls);
       if (cand_inits > 0) {
         bool all_lit = true;
+        bool cand_simple_scalar =
+            (cur_stars.n == 0) && is_simple_scalar_base_type(cand.info.base_type);
         for (uint32_t k = 0; k < cand.decls.len; ++k) {
-          if (cand.decls[k].has_init && !is_pure_literal_init(cand.decls[k].init)) {
+          if (cand.decls[k].has_init &&
+              !is_pure_literal_init(cand.decls[k].init) &&
+              !(cand_simple_scalar && is_simple_scalar_const_init(cand.decls[k].init))) {
             all_lit = false;
             break;
           }
@@ -2845,6 +2946,7 @@ void merge_compatible_decls(LayoutCtx& ctx, const AVec<Rec>& decls, uint32_t max
       if (!str_eq(ninfo.base_type, info.base_type) || !str_eq(ninfo.declarators[0].stars, stars)) break;
       uint32_t n_inits = count_inits(ninfo.declarators);
       if (run_inits == 0 && n_inits == 0) break;
+      if (stars.n > 0 && (run_inits > 0 || n_inits > 0)) break;
       if (run_decls.len + ninfo.declarators.len > max_vars_per_line) break;
 
       bool all_const_run = true;

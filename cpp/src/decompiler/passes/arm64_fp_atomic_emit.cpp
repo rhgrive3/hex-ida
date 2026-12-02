@@ -130,6 +130,62 @@ static inline bool is_stlr_64(uint32_t w, uint8_t* out_rt, uint8_t* out_rn) {
   return true;
 }
 
+static inline bool is_ldxr_any(uint32_t w, bool* out_is64, bool* out_acq, uint8_t* out_rt, uint8_t* out_rn) {
+  // 32/64-bit LDXR (o0=0) / LDAXR (o0=1)
+  if ((w & 0xBFFF7C00U) != 0x885F7C00U) return false;
+  *out_is64 = ((w >> 30U) & 1U) != 0U;
+  *out_acq = ((w >> 15U) & 1U) != 0U;
+  *out_rt = static_cast<uint8_t>(w & 0x1FU);
+  *out_rn = static_cast<uint8_t>((w >> 5U) & 0x1FU);
+  return true;
+}
+
+static inline bool is_stxr_any(
+    uint32_t w, bool* out_is64, bool* out_rel, uint8_t* out_rs, uint8_t* out_rt, uint8_t* out_rn) {
+  // 32/64-bit STXR (o0=0) / STLXR (o0=1)
+  if ((w & 0xBFE07C00U) != 0x88007C00U) return false;
+  *out_is64 = ((w >> 30U) & 1U) != 0U;
+  *out_rel = ((w >> 15U) & 1U) != 0U;
+  *out_rs = static_cast<uint8_t>((w >> 16U) & 0x1FU);
+  *out_rn = static_cast<uint8_t>((w >> 5U) & 0x1FU);
+  *out_rt = static_cast<uint8_t>(w & 0x1FU);
+  return true;
+}
+
+enum class LlscAluOp : uint8_t { Add = 0, Sub = 1, And = 2, Or = 3, Xor = 4 };
+
+static inline bool decode_llsc_alu(
+    uint32_t w, bool* out_is64, LlscAluOp* out_op, uint8_t* out_rd, uint8_t* out_rn, uint8_t* out_rm) {
+  // Unshifted 32/64-bit ADD/SUB/AND/ORR/EOR (shifted register, shift=0, imm6=0)
+  const uint32_t masked = w & 0x7FE0FC00U;
+  if (masked == 0x0B000000U) *out_op = LlscAluOp::Add;
+  else if (masked == 0x4B000000U) *out_op = LlscAluOp::Sub;
+  else if (masked == 0x0A000000U) *out_op = LlscAluOp::And;
+  else if (masked == 0x2A000000U) *out_op = LlscAluOp::Or;
+  else if (masked == 0x4A000000U) *out_op = LlscAluOp::Xor;
+  else return false;
+  *out_is64 = ((w >> 31U) & 1U) != 0U;
+  *out_rd = static_cast<uint8_t>(w & 0x1FU);
+  *out_rn = static_cast<uint8_t>((w >> 5U) & 0x1FU);
+  *out_rm = static_cast<uint8_t>((w >> 16U) & 0x1FU);
+  return true;
+}
+
+static inline bool is_cbnz_32_rel_words(uint32_t w, uint8_t* out_rt, int32_t* out_rel_words) {
+  if ((w & 0xFF000000U) != 0x35000000U) return false;
+  *out_rt = static_cast<uint8_t>(w & 0x1FU);
+  const uint32_t raw = (w >> 5U) & 0x7FFFFU;
+  const int32_t imm19 = (raw & 0x40000U) ? static_cast<int32_t>(raw | 0xFFF80000U)
+                                         : static_cast<int32_t>(raw);
+  *out_rel_words = imm19;
+  return true;
+}
+
+static inline bool is_dmb_full_barrier(uint32_t w) {
+  // DMB ISH (0xD5033BBF) or DMB SY (0xD5033FBF)
+  return w == 0xD5033BBFU || w == 0xD5033FBFU;
+}
+
 static inline bool is_ldxr_64(uint32_t w, uint8_t* out_rt, uint8_t* out_rn) {
   // 64-bit LDXR (o0=0) / LDAXR (o0=1)
   if ((w & 0xffff7c00U) != 0xc85f7c00U) return false;
@@ -763,6 +819,145 @@ HexStatus try_emit_arm64_fp_atomic(
       w.put_char('}');
 
       return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
+    }
+  }
+
+  // Pattern 8: 4..6-word closed LL/SC atomic RMW loop
+  //   (LDXR/LDAXR + [ALU] + STXR/STLXR + CBNZ + [DMB ISH/SY] + RET)
+  if (word_count >= 4U && word_count <= 6U && is_canonical_ret(words[word_count - 1U])) {
+    const bool has_dmb = (word_count >= 5U && is_dmb_full_barrier(words[word_count - 2U]));
+    const uint32_t core_words = has_dmb ? (word_count - 2U) : (word_count - 1U);
+    bool ld64 = false;
+    bool ld_acq = false;
+    bool st_rel = false;
+    uint8_t rt = 0U;
+    uint8_t rn = 0U;
+    if ((core_words == 3U || core_words == 4U) &&
+        is_ldxr_any(words[0], &ld64, &ld_acq, &rt, &rn) &&
+        rt == 0U && rn <= 7U && rn != rt) {
+      bool ok = false;
+      bool is_exchange = false;
+      bool returns_new = false;
+      LlscAluOp alu_op = LlscAluOp::Add;
+      uint8_t arg_reg = 0U;
+      if (core_words == 4U) {
+        bool alu64 = false;
+        bool st64 = false;
+        uint8_t rd = 0U;
+        uint8_t arn = 0U;
+        uint8_t arm = 0U;
+        uint8_t s_flag = 0U;
+        uint8_t s_val = 0U;
+        uint8_t s_rn = 0U;
+        uint8_t cb_rt = 0U;
+        int32_t cb_rel = 0;
+        if (decode_llsc_alu(words[1], &alu64, &alu_op, &rd, &arn, &arm) &&
+            alu64 == ld64 && rd <= 30U && rd != rn &&
+            ((arn == rt && arm <= 7U && arm != rn && arm != rt) ||
+             (arm == rt && arn <= 7U && arn != rn && arn != rt && alu_op != LlscAluOp::Sub))) {
+          arg_reg = (arn == rt) ? arm : arn;
+          if (rd != arg_reg &&
+              is_stxr_any(words[2], &st64, &st_rel, &s_flag, &s_val, &s_rn) &&
+              st64 == ld64 && s_val == rd && s_rn == rn &&
+              s_flag <= 30U && s_flag != rt && s_flag != rn &&
+              s_flag != arg_reg && s_flag != rd &&
+              is_cbnz_32_rel_words(words[3], &cb_rt, &cb_rel) &&
+              cb_rt == s_flag && cb_rel == -3) {
+            returns_new = (rd == rt);
+            ok = true;
+          }
+        }
+      } else {
+        // 3-word exchange loop: ldxr/ldaxr x0, [xN]; stxr/stlxr wFlag, xS, [xN]; cbnz wFlag, #-8
+        bool st64 = false;
+        uint8_t s_flag = 0U;
+        uint8_t s_val = 0U;
+        uint8_t s_rn = 0U;
+        uint8_t cb_rt = 0U;
+        int32_t cb_rel = 0;
+        if (is_stxr_any(words[1], &st64, &st_rel, &s_flag, &s_val, &s_rn) &&
+            st64 == ld64 && s_rn == rn && s_val <= 7U && s_val != rn && s_val != rt &&
+            s_flag <= 30U && s_flag != rt && s_flag != rn && s_flag != s_val &&
+            is_cbnz_32_rel_words(words[2], &cb_rt, &cb_rel) &&
+            cb_rt == s_flag && cb_rel == -2) {
+          arg_reg = s_val;
+          is_exchange = true;
+          ok = true;
+        }
+      }
+      if (ok) {
+        EmitWriter w;
+        if (!w.init(&emit_arena, 512U)) {
+          emit_arena.restore(arena_mark);
+          return HEX_ERR_OOM;
+        }
+        const char* elem_ty = ld64 ? "uint64" : "uint32_t";
+        const uint8_t max_reg = rn > arg_reg ? rn : arg_reg;
+        const char* mem_order = "__ATOMIC_RELAXED";
+        if (has_dmb) {
+          mem_order = "__ATOMIC_SEQ_CST";
+        } else if (ld_acq && st_rel) {
+          mem_order = "__ATOMIC_ACQ_REL";
+        } else if (ld_acq) {
+          mem_order = "__ATOMIC_ACQUIRE";
+        } else if (st_rel) {
+          mem_order = "__ATOMIC_RELEASE";
+        }
+
+        w.begin_line(0U, base_addr);
+        w.put(kFixedWidthHeader);
+        w.begin_line(0U, base_addr);
+        w.put(ld64 ? "typedef __UINT64_TYPE__ uint64;" : "typedef __UINT32_TYPE__ uint32_t;");
+        if (!ld64) {
+          w.begin_line(0U, base_addr);
+          w.put("typedef __UINT64_TYPE__ uint64;");
+        }
+        w.begin_line(0U, base_addr);
+        w.put(elem_ty);
+        w.put_char(' ');
+        w.put_n(fname, flen);
+        w.put_char('(');
+        for (uint8_t i = 0U; i <= max_reg; ++i) {
+          if (i > 0U) w.put(", ");
+          if (i == rn) {
+            w.put(elem_ty);
+            w.put(" *");
+          } else if (i == arg_reg) {
+            w.put(elem_ty);
+            w.put_char(' ');
+          } else {
+            w.put("uint64 ");
+          }
+          w.put_arg_name(i);
+        }
+        w.put_char(')');
+        w.begin_line(0U, base_addr);
+        w.put_char('{');
+        w.begin_line(0U, base_addr);
+        w.put("    return ");
+        if (is_exchange) {
+          w.put("__atomic_exchange_n(");
+        } else if (alu_op == LlscAluOp::Add) {
+          w.put(returns_new ? "__atomic_add_fetch(" : "__atomic_fetch_add(");
+        } else if (alu_op == LlscAluOp::Sub) {
+          w.put(returns_new ? "__atomic_sub_fetch(" : "__atomic_fetch_sub(");
+        } else if (alu_op == LlscAluOp::And) {
+          w.put(returns_new ? "__atomic_and_fetch(" : "__atomic_fetch_and(");
+        } else if (alu_op == LlscAluOp::Or) {
+          w.put(returns_new ? "__atomic_or_fetch(" : "__atomic_fetch_or(");
+        } else {
+          w.put(returns_new ? "__atomic_xor_fetch(" : "__atomic_fetch_xor(");
+        }
+        w.put_arg_name(rn);
+        w.put(", ");
+        w.put_arg_name(arg_reg);
+        w.put(", ");
+        w.put(mem_order);
+        w.put(");");
+        w.begin_line(0U, base_addr + static_cast<uint64_t>(word_count - 1U) * 4ULL);
+        w.put_char('}');
+        return finalize_output(w, emit_arena, arena_mark, out_text, out_len, out_linemap, out_linemap_count);
+      }
     }
   }
 
