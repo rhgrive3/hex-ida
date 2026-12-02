@@ -1,5 +1,6 @@
 /* Binary patching and the small ARM64 patch assembler. */
 import { parseOperands } from './arm64.js';
+import { encodeArm64Extended, encodeMovImmediate } from './patch-arm64-asm.js';
 
 export function instructionPatchArchitectureSupported(value) {
   const architecture = String(value || '').toLowerCase();
@@ -38,8 +39,11 @@ function patchBytes(value, name) {
 }
 
 export class PatchSet {
-  constructor() { this.items = new Map(); }
+  constructor() { this.items = new Map(); this.disabled = new Map(); this.version = 0; }
+  /** Number of active (enabled) patches — what export / emulation apply. */
   get size() { return this.items.size; }
+  /** Active + parked (disabled) patches. */
+  get totalSize() { return this.items.size + this.disabled.size; }
 
   add(fileOffset, before, after, meta) {
     const offset = integerBigInt(fileOffset, 'fileOffset');
@@ -64,12 +68,68 @@ export class PatchSet {
     }
     Object.assign(item, { offset, before: beforeBytes, after: afterBytes });
     this.items.set(key, item);
+    this.disabled.delete(key);
+    this.version++;
   }
 
-  remove(fileOffset) { this.items.delete(integerBigInt(fileOffset, 'fileOffset').toString()); }
-  clear() { this.items.clear(); }
-  list() { return Array.from(this.items.values()).sort((a, b) => (a.offset < b.offset ? -1 : a.offset > b.offset ? 1 : 0)); }
+  remove(fileOffset) { const key = integerBigInt(fileOffset, 'fileOffset').toString(); this.items.delete(key); this.disabled.delete(key); this.version++; }
+  clear() { this.items.clear(); this.disabled.clear(); this.version++; }
+  /** Active patches only, sorted by file offset (export / emulator / views use this). */
+  list() { return sortByOffset(Array.from(this.items.values())); }
+  /** Disabled (parked) patches, sorted by file offset. */
+  listDisabled() { return sortByOffset(Array.from(this.disabled.values())); }
+  /** Every patch with an `enabled` flag, for patch managers. */
+  listAll() {
+    return sortByOffset([
+      ...Array.from(this.items.values(), (item) => ({ item, enabled: true })),
+      ...Array.from(this.disabled.values(), (item) => ({ item, enabled: false })),
+    ].map(({ item, enabled }) => Object.assign(Object.create(null), item, { enabled })));
+  }
+  isEnabled(fileOffset) { return this.items.has(integerBigInt(fileOffset, 'fileOffset').toString()); }
+  /**
+   * Park or re-activate a patch without losing it. Re-enabling fails closed
+   * when an active patch now overlaps the same bytes.
+   */
+  setEnabled(fileOffset, enabled) {
+    const key = integerBigInt(fileOffset, 'fileOffset').toString();
+    if (enabled) {
+      const item = this.disabled.get(key);
+      if (!item) return this.items.has(key);
+      const end = item.offset + BigInt(item.after.length);
+      for (const other of this.items.values()) {
+        const otherEnd = other.offset + BigInt(other.after.length);
+        if (item.offset < otherEnd && other.offset < end) throw new Error(`patch overlaps existing patch at +${other.offset.toString(16)}`);
+      }
+      this.disabled.delete(key);
+      this.items.set(key, item);
+      this.version++;
+      return true;
+    }
+    const item = this.items.get(key);
+    if (!item) return this.disabled.has(key);
+    this.items.delete(key);
+    this.disabled.set(key, item);
+    this.version++;
+    return true;
+  }
+  /** Add a patch directly in the parked (disabled) state (session restore). */
+  addDisabled(fileOffset, before, after, meta) {
+    const probe = new PatchSet();
+    probe.add(fileOffset, before, after, meta);
+    const [item] = probe.list();
+    this.disabled.set(item.offset.toString(), item);
+    this.version++;
+  }
   at(fileOffset) { return this.items.get(integerBigInt(fileOffset, 'fileOffset').toString()) || null; }
+  /** Active or disabled patch at an exact file offset. */
+  anyAt(fileOffset) { const key = integerBigInt(fileOffset, 'fileOffset').toString(); return this.items.get(key) || this.disabled.get(key) || null; }
+  /** Active patch covering a file offset (not only starting at it). */
+  covering(fileOffset) {
+    let off;
+    try { off = integerBigInt(fileOffset, 'fileOffset'); } catch { return null; }
+    for (const it of this.items.values()) if (off >= it.offset && off < it.offset + BigInt(it.after.length)) return it;
+    return null;
+  }
   byAddress(addr) { const wanted = canonicalAddress(addr); if (wanted == null) return null; for (const it of this.items.values()) if (it.addr != null && canonicalAddress(it.addr) === wanted) return it; return null; }
 
   async apply(file) {
@@ -92,28 +152,128 @@ export class PatchSet {
   }
 }
 
+const displayCache = new WeakMap();
+
+/** Per-word display text of a staged patch (`lines` meta, else `text`, else decoded). */
+export function patchWordTexts(item) {
+  const count = Math.floor((item?.after?.length || 0) / 4);
+  const out = [];
+  const lines = Array.isArray(item?.lines) ? item.lines : (typeof item?.text === 'string' && !isHexBytes(item.text) ? patchSourceStatements(item.text) : null);
+  const usable = lines && lines.length === count ? lines : null;
+  for (let k = 0; k < count; k++) {
+    if (usable) {
+      const line = String(usable[k]).trim();
+      const sp = line.indexOf(' ');
+      out.push(sp < 0 ? { mn: line, ops: '' } : { mn: line.slice(0, sp), ops: line.slice(sp + 1).trim() });
+      continue;
+    }
+    const b = item.after;
+    const w = (b[k * 4] | (b[k * 4 + 1] << 8) | (b[k * 4 + 2] << 16) | (b[k * 4 + 3] << 24)) >>> 0;
+    let at = 0n;
+    try { at = item.addr != null ? BigInt(item.addr) + BigInt(k * 4) : 0n; } catch { at = 0n; }
+    const dec = decodeArm64PatchWord(w, at);
+    out.push(dec ? { mn: dec.mn, ops: dec.ops } : { mn: '.inst', ops: '0x' + w.toString(16).padStart(8, '0') });
+  }
+  return out;
+}
+
+/**
+ * What a disassembly row should show for a patched address: `{ mn, ops, bytes,
+ * first, offset }` for active patches with a known address, else null.
+ * Cached per PatchSet version so the viewer hot path is a map lookup.
+ */
+export function patchedInstructionDisplay(patchSet, address) {
+  if (!patchSet || !(patchSet.items?.size > 0) || address == null) return null;
+  let cache = displayCache.get(patchSet);
+  if (!cache || cache.version !== patchSet.version) {
+    const map = new Map();
+    for (const item of patchSet.items.values()) {
+      if (item.addr == null) continue;
+      let base;
+      try { base = BigInt(item.addr); } catch { continue; }
+      const texts = patchWordTexts(item);
+      texts.forEach((t, k) => {
+        map.set((base + BigInt(k * 4)).toString(), { mn: t.mn, ops: t.ops, bytes: item.after.subarray(k * 4, k * 4 + 4), first: k === 0, offset: item.offset });
+      });
+    }
+    cache = { version: patchSet.version, map };
+    displayCache.set(patchSet, cache);
+  }
+  let key;
+  try { key = BigInt(address).toString(); } catch { return null; }
+  return cache.map.get(key) || null;
+}
+
+function sortByOffset(items) { return items.sort((a, b) => (a.offset < b.offset ? -1 : a.offset > b.offset ? 1 : 0)); }
+
 const CONDS = ['eq', 'ne', 'cs', 'cc', 'mi', 'pl', 'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le', 'al', 'nv'];
 const COND_ALIASES = Object.freeze({ hs: 'cs', lo: 'cc' });
 
-export function assemble(text, at) {
-  const raw = String(text || '');
-  const parts = raw.split(/[;\n]+/).map((s) => s.trim()).filter(Boolean);
-  if (!parts.length) return { error: '命令が空です。' };
-  const base = BigInt.asUintN(64, BigInt(at ?? 0n));
-  if (parts.length === 1) return assembleOne(parts[0], base);
-  const out = new Uint8Array(parts.length * 4);
-  for (let i = 0; i < parts.length; i++) {
-    const built = assembleOne(parts[i], BigInt.asUintN(64, base + BigInt(i * 4)));
-    if (built.error) return { error: `${i + 1} 命令目 (${parts[i]}): ${built.error}` };
-    out.set(built.bytes, i * 4);
-  }
-  return { bytes: out };
+/**
+ * Split patch source into instruction statements. `;` and newlines separate
+ * statements; `//` starts a comment (kept out of the encoded text).
+ */
+export function patchSourceStatements(text) {
+  return String(text || '')
+    .split(/\n/)
+    .flatMap((line) => line.replace(/\/\/.*$/, '').split(';'))
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
-function assembleOne(text, at) {
-  const src = String(text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+/**
+ * Assemble one or more ARM64 instructions at `at`.
+ *
+ * Returns `{ bytes, lines }` where `lines[i]` is the canonical text of the
+ * 32-bit word at `bytes[i*4]` (pseudo-instructions such as a large `mov`
+ * expand into several lines), or `{ error, errorEn?, line? }`.
+ * `options.resolveSymbol(name)` lets branch / adr / literal targets use symbol
+ * names (`bl _strlen`).
+ */
+export function assemble(text, at, options = {}) {
+  const parts = patchSourceStatements(text);
+  if (!parts.length) return { error: '命令が空です。', errorEn: 'No instruction.' };
+  const base = BigInt.asUintN(64, BigInt(at ?? 0n));
+  const words = [];
+  const lines = [];
+  const sources = [];
+  for (let i = 0; i < parts.length; i++) {
+    const built = assembleOne(parts[i], BigInt.asUintN(64, base + BigInt(words.length * 4)), options);
+    if (built.error) {
+      if (parts.length === 1) return built;
+      return { error: `${i + 1} 命令目 (${parts[i]}): ${built.error}`, errorEn: `Instruction ${i + 1} (${parts[i]}): ${built.errorEn || built.error}`, line: i };
+    }
+    const n = built.bytes.length / 4;
+    for (let k = 0; k < n; k++) {
+      words.push(built.bytes[k * 4] | (built.bytes[k * 4 + 1] << 8) | (built.bytes[k * 4 + 2] << 16) | (built.bytes[k * 4 + 3] << 24));
+      lines.push(built.lines?.[k] || parts[i].toLowerCase().replace(/\s+/g, ' '));
+      sources.push(i);
+    }
+  }
+  const out = new Uint8Array(words.length * 4);
+  words.forEach((w, k) => { out[k * 4] = w & 0xff; out[k * 4 + 1] = (w >>> 8) & 0xff; out[k * 4 + 2] = (w >>> 16) & 0xff; out[k * 4 + 3] = (w >>> 24) & 0xff; });
+  return { bytes: out, lines, sources };
+}
+
+function assembleOne(text, at, options = {}) {
+  const res = assembleOneRaw(text, at, options);
+  if (res.bytes && !res.lines) {
+    const orig = String(text || '').trim().replace(/\s+/g, ' ');
+    const src = orig.toLowerCase();
+    const sp = src.indexOf(' ');
+    res.lines = [symbolCaseLine(orig, src, parseOperands(sp < 0 ? '' : src.slice(sp + 1)))];
+  }
+  return res;
+}
+
+function assembleOneRaw(text, at, options = {}) {
+  const orig = String(text || '').trim().replace(/\s+/g, ' ');
+  const src = orig.toLowerCase();
   if (!src) return { error: '命令が空です。' };
   const sp = src.indexOf(' '); const mn = sp < 0 ? src : src.slice(0, sp); const rest = sp < 0 ? '' : src.slice(sp + 1); const ops = parseOperands(rest);
+  // Symbol operands (`bl _objcMsgSend`) are case-sensitive: keep their original
+  // spelling while registers / mnemonics stay case-insensitive.
+  const line = symbolCaseLine(orig, src, ops);
   // Surplus operands change the requested instruction (e.g. `ret x0` into the
   // x30 default) or are silently dropped by handlers that only read the leading
   // operands — validate the exact arity per supported mnemonic first (#5795).
@@ -149,7 +309,12 @@ function assembleOne(text, at) {
         const inv = Number(-1n - imm);
         return word((sf << 31) | (0x25 << 23) | (inv << 5) | d);
       }
-      if (imm < 0n || imm > 0xFFFFn) return { error: 'この簡易アセンブラでは -65536〜65535（movz は 0〜65535）の値だけ書けます。' };
+      if ((imm < 0n || imm > 0xFFFFn) && mn === 'mov') {
+        const wide = encodeMovImmediate(dst, imm);
+        if (wide.error) return wide;
+        return wordsOf(wide);
+      }
+      if (imm < 0n || imm > 0xFFFFn) return { error: 'movz の値は 0〜65535 です（大きな値は mov を使うと自動で分割します）。', errorEn: 'movz takes 0–65535 (use mov for larger values; it expands automatically).' };
       return word((sf << 31) | (0xA5 << 23) | (hw << 21) | (Number(imm) << 5) | d);
     }
     const srcReg = regInfo(ops[1]); const m = srcReg && srcReg.num;
@@ -160,7 +325,7 @@ function assembleOne(text, at) {
     return word((sf << 31) | (0x150 << 21) | (m << 16) | (31 << 5) | d);
   }
   if (mn === 'b' || mn === 'bl') {
-    const target = immOf(ops[0]); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。' };
+    const target = branchTarget(ops[0], options); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。', errorEn: 'Cannot read the branch target (write it as 0x… or a symbol name).' };
     if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
     const delta = (target - at) / 4n; if (delta < -(1n << 25n) || delta >= (1n << 25n)) return { error: '飛び先が遠すぎます（±128 MB まで）。' };
     return word(((mn === 'bl' ? 1 : 0) << 31) | (0x05 << 26) | Number(BigInt.asUintN(26, delta)));
@@ -168,7 +333,7 @@ function assembleOne(text, at) {
   if (mn === 'cbz' || mn === 'cbnz') {
     const rt = regInfo(ops[0]);
     if (!rt || rt.sp) return { error: `${mn} の 1 つ目は汎用レジスタ（w0〜w30 / x0〜x30）で指定してください。` };
-    const target = immOf(ops[1]); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。' };
+    const target = branchTarget(ops[1], options); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。', errorEn: 'Cannot read the branch target.' };
     if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
     const delta = (target - at) / 4n; if (delta < -(1n << 18n) || delta >= (1n << 18n)) return { error: '条件分岐の飛び先が遠すぎます（±1 MB まで）。' };
     const sf = rt.bits === 64 ? 1 : 0;
@@ -181,7 +346,7 @@ function assembleOne(text, at) {
     const bit = immOf(ops[1]);
     const maxBit = rt.bits === 64 ? 63n : 31n;
     if (bit == null || bit < 0n || bit > maxBit) return { error: `${mn} のビット番号は 0〜${maxBit} で指定してください。` };
-    const target = immOf(ops[2]); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。' };
+    const target = branchTarget(ops[2], options); if (target == null) return { error: '飛び先のアドレスが読めません（0x… の形で書いてください）。', errorEn: 'Cannot read the branch target.' };
     if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
     const delta = (target - at) / 4n; if (delta < -(1n << 13n) || delta >= (1n << 13n)) return { error: `${mn} の飛び先が遠すぎます（±32 KB まで）。` };
     const bitNum = Number(bit);
@@ -194,12 +359,48 @@ function assembleOne(text, at) {
   if (bc) {
     const condName = COND_ALIASES[bc[1]] || bc[1];
     const cond = CONDS.indexOf(condName); if (cond < 0) return { error: '知らない条件です: ' + bc[1] };
-    const target = immOf(ops[0]); if (target == null) return { error: '飛び先のアドレスが読めません。' };
+    const target = branchTarget(ops[0], options); if (target == null) return { error: '飛び先のアドレスが読めません。', errorEn: 'Cannot read the branch target.' };
     if ((target - at) % 4n !== 0n) return { error: '飛び先は 4 バイト境界で指定してください。' };
     const delta = (target - at) / 4n; if (delta < -(1n << 18n) || delta >= (1n << 18n)) return { error: '条件分岐の飛び先が遠すぎます（±1 MB まで）。' };
     return word((0x54 << 24) | (Number(BigInt.asUintN(19, delta)) << 5) | cond);
   }
-  return { error: 'この簡易アセンブラは ' + mn + ' に対応していません。16 進で直接指定してください。' };
+  const ext = encodeArm64Extended(mn, ops, at, options, line);
+  if (ext) return ext.error ? ext : wordsOf(ext);
+  return { error: 'このアセンブラは ' + mn + ' に対応していません。16 進で直接指定してください。', errorEn: `The assembler does not support ${mn}. Enter raw hex bytes instead.` };
+}
+
+function symbolCaseLine(orig, src, ops) {
+  if (!ops.some((op) => op && op.k === 'other')) return src;
+  const sp = orig.indexOf(' ');
+  const origOps = sp < 0 ? [] : parseOperands(orig.slice(sp + 1));
+  if (origOps.length !== ops.length) return src;
+  let line = src;
+  ops.forEach((op, i) => {
+    if (!op || op.k !== 'other' || origOps[i]?.k !== 'other') return;
+    line = line.replace(op.text, origOps[i].text);
+    op.text = origOps[i].text;
+  });
+  return line;
+}
+
+function wordsOf(res) {
+  const out = new Uint8Array(res.words.length * 4);
+  res.words.forEach((w, k) => { out[k * 4] = w & 0xff; out[k * 4 + 1] = (w >>> 8) & 0xff; out[k * 4 + 2] = (w >>> 16) & 0xff; out[k * 4 + 3] = (w >>> 24) & 0xff; });
+  return { bytes: out, lines: res.lines };
+}
+
+function branchTarget(op, options) {
+  const direct = immOf(op);
+  if (direct != null) return direct;
+  if (!op || op.k !== 'other' || typeof options?.resolveSymbol !== 'function') return null;
+  const m = /^([A-Za-z_.$][\w.$@]*)(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?$/i.exec(op.text);
+  if (!m) return null;
+  let base = null;
+  try { base = options.resolveSymbol(m[1]); } catch { base = null; }
+  if (base == null) return null;
+  try { base = BigInt(base); } catch { return null; }
+  if (!m[2]) return base;
+  return m[2] === '+' ? base + BigInt(m[3]) : base - BigInt(m[3]);
 }
 
 /** Decode a 32-bit ARM64 instruction word produced by the patch assembler. */
