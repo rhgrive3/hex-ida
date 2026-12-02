@@ -977,7 +977,8 @@ const SAFE_SCALED_VAR_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|
 const ANY_INT_VAR_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t|int|int32_t|int32|__int32|signed|signed\s+int|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|size_t|ptrdiff_t|ssize_t|uint32_t|uint32|unsigned\s+int|unsigned|_DWORD|uint16_t|uint16|unsigned\s+short|short|int16_t|int16|uint8_t|uint8|unsigned\s+char|int8_t|int8|signed\s+char|char)$/;
 const SAFE_SCALED_CAST_RE = /^(?:int64_t|uint64_t|uint64|size_t|uintptr_t|ptrdiff_t|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|int|int32_t)$/;
 
-function isSafeScaledIdx(expr, varTypes, allowU32With64Scale = false) {
+function isSafeScaledIdx(expr, varTypes, allowU32With64Scale = false, depth = 0) {
+  if (depth > 8) return false;
   let t = stripOuterParens(expr);
   if (!t) return false;
   let hasSafeCast = false;
@@ -996,6 +997,60 @@ function isSafeScaledIdx(expr, varTypes, allowU32With64Scale = false) {
     const ty = varTypes.get(t);
     if (!ty) return false;
     return allowU32With64Scale ? ANY_INT_VAR_TYPE_RE.test(ty) : SAFE_SCALED_VAR_TYPE_RE.test(ty);
+  }
+  if (!allowU32With64Scale) return false;
+  if (depth > 0 && parseIntLiteral(t) !== null) return true;
+  // Reject calls, derefs, subscripts, member access, side effects, strings, ternary, comparisons
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (c === '[' || c === ']' || c === '.' || c === '?' || c === ':' || c === ',' ||
+        c === '"' || c === '\'' || c === '=' || c === '!') return false;
+    if (c === '(' && i > 0) {
+      let q = i;
+      while (q > 0 && /\s/.test(t[q - 1])) q--;
+      if (q > 0 && isIdentChar(t[q - 1])) return false;
+    }
+    if (c === '+' && i + 1 < t.length && t[i + 1] === '+') return false;
+    if (c === '-' && i + 1 < t.length && (t[i + 1] === '-' || t[i + 1] === '>')) return false;
+  }
+  const splitLowest = (op1, op2) => {
+    let dp = 0;
+    let found = -1;
+    let flen = 0;
+    for (let i = 0; i < t.length; i++) {
+      const c = t[i];
+      if (c === '(') { dp++; continue; }
+      if (c === ')') { dp--; continue; }
+      if (dp !== 0 || i === 0) continue;
+      let q = i;
+      while (q > 0 && /\s/.test(t[q - 1])) q--;
+      if (q === 0 || (!isIdentChar(t[q - 1]) && t[q - 1] !== ')')) continue;
+      const matchOp = (op) => {
+        if (!op) return 0;
+        if (i + op.length > t.length || !t.startsWith(op, i)) return 0;
+        if (op.length === 1 && i + 1 < t.length && t[i + 1] === op[0]) return 0;
+        return op.length;
+      };
+      const l1 = matchOp(op1);
+      const l2 = l1 ? 0 : matchOp(op2);
+      const ml = l1 || l2;
+      if (ml > 0) { found = i; flen = ml; i += ml - 1; }
+    }
+    if (found <= 0) return null;
+    const ol = t.slice(0, found).trim();
+    const orhs = t.slice(found + flen).trim();
+    return (ol && orhs) ? [ol, orhs] : null;
+  };
+  const sp = splitLowest('|', null) || splitLowest('^', null) ||
+             splitLowest('&', null) || splitLowest('<<', '>>') ||
+             splitLowest('+', '-') || splitLowest('*', '/') ||
+             splitLowest('%', null);
+  if (sp) {
+    return isSafeScaledIdx(sp[0], varTypes, true, depth + 1) &&
+           isSafeScaledIdx(sp[1], varTypes, true, depth + 1);
+  }
+  if ((t[0] === '-' || t[0] === '+' || t[0] === '~') && t.length > 1) {
+    return isSafeScaledIdx(t.slice(1), varTypes, true, depth + 1);
   }
   return false;
 }
@@ -3773,6 +3828,199 @@ export function rewritePointers(recs, options = {}) {
     if (!disqualified.has(name)) analyzeCandidate(name);
   }
 
+  const collectNullAndCondMatchCount = (code, X) => {
+    const matched = new Set();
+    const n1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
+    const n2 = varRe('nullCmp2', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\|)\s*0\b(?![xX.])\s*[!=]=\s*)${e}\b(?![\s]*[+\-*/%&|^<>=])`, 'g'));
+    const bn = varRe('boolNot', X, (e) => new RegExp(String.raw`((?:^|[(?:,]|&&|\|\|)\s*!\s*)${e}\b(?=\s*(?:[),?:]|&&|\|\||$))`, 'g'));
+    const cb = varRe('condBare', X, (e) => new RegExp(String.raw`(\b(?:if|while)\s*\(\s*)${e}\b(?=\s*\))`, 'g'));
+    for (const m of code.matchAll(n1)) matched.add(m.index + m[1].length);
+    for (const m of code.matchAll(n2)) matched.add(m.index + m[1].length);
+    if (code.includes('!')) for (const m of code.matchAll(bn)) matched.add(m.index + m[1].length);
+    if (code.includes('if') || code.includes('while')) for (const m of code.matchAll(cb)) matched.add(m.index + m[1].length);
+    return matched.size;
+  };
+
+  const dstUsesSrcBeforeOverwrite = (srcName, dstName) => {
+    const dstCand = candidates.get(dstName);
+    if (!dstCand) return true;
+
+    for (const idx of bodyIndices) {
+      if (idx === dstCand.declIdx) continue;
+      const code = recs[idx].code.trim();
+      if (/^goto\s/.test(code) || code.endsWith(':')) return true;
+    }
+
+    let holdsSrc = !!(dstCand.declIdx >= 0 && dstCand.init != null && containsIdent(dstCand.init, srcName));
+    const assignRe = varRe('assign', dstName, (e) => new RegExp(String.raw`^${e}\s*=(?!=)\s*(.+);$`));
+    const frames = [];
+    const lframes = [];
+    let braceDepth = 0;
+
+    const hasNonNullUse = (code) => {
+      if (!containsIdent(code, dstName)) return false;
+      return collectNullAndCondMatchCount(code, dstName) < findIdentPositions(code, dstName).length;
+    };
+
+    const markLoopNonNullUse = () => {
+      for (const lf of lframes) lf.sawDstNonNullUse = true;
+    };
+
+    const popDoneBraceless = (nextIsElse) => {
+      while (frames.length > 0 && frames[frames.length - 1].braceless && frames[frames.length - 1].bodyDone &&
+             braceDepth === frames[frames.length - 1].depth) {
+        const top = frames[frames.length - 1];
+        if (nextIsElse && !top.inElse) break;
+        frames.pop();
+        holdsSrc = holdsSrc || (top.inElse ? top.thenEndHolds : top.entryHolds);
+      }
+      while (lframes.length > 0 && lframes[lframes.length - 1].braceless &&
+             braceDepth === lframes[lframes.length - 1].depth) {
+        const lf = lframes.pop();
+        if (lf.sawSrcAssign && lf.sawDstNonNullUse) holdsSrc = true;
+        else holdsSrc = holdsSrc || lf.sawSrcAssign || lf.sawBreakWhileHolding ||
+                        (!lf.alwaysEnters && lf.entryHolds);
+      }
+    };
+
+    const finishBracelessStmt = () => {
+      if (frames.length > 0 && frames[frames.length - 1].braceless && !frames[frames.length - 1].bodyDone &&
+          braceDepth === frames[frames.length - 1].depth) {
+        frames[frames.length - 1].bodyDone = true;
+      }
+      while (lframes.length > 0 && lframes[lframes.length - 1].braceless &&
+             braceDepth === lframes[lframes.length - 1].depth) {
+        const lf = lframes.pop();
+        if (lf.sawSrcAssign && lf.sawDstNonNullUse) holdsSrc = true;
+        else holdsSrc = holdsSrc || lf.sawSrcAssign || lf.sawBreakWhileHolding ||
+                        (!lf.alwaysEnters && lf.entryHolds);
+      }
+    };
+
+    for (const idx of bodyIndices) {
+      if (idx === dstCand.declIdx) continue;
+      const code = recs[idx].code.trim();
+      if (!code) continue;
+
+      const startsElse = /^else(?:\s|\{|$)/.test(code) || code.startsWith('} else');
+      popDoneBraceless(startsElse);
+
+      if (code[0] === '}' && braceDepth > 0) {
+        braceDepth--;
+        while (lframes.length > 0 && braceDepth <= lframes[lframes.length - 1].depth) {
+          const lf = lframes.pop();
+          if (lf.sawSrcAssign && lf.sawDstNonNullUse) return true;
+          holdsSrc = holdsSrc || lf.sawSrcAssign || lf.sawBreakWhileHolding ||
+                          (!lf.alwaysEnters && lf.entryHolds);
+        }
+        while (frames.length > 0 && braceDepth <= frames[frames.length - 1].depth) {
+          const top = frames[frames.length - 1];
+          if (code.startsWith('} else') && !top.inElse && braceDepth === top.depth) {
+            top.thenEndHolds = holdsSrc;
+            top.inElse = true;
+            top.braceless = !code.endsWith('{');
+            top.bodyDone = false;
+            holdsSrc = top.entryHolds;
+            if (code.endsWith('{')) braceDepth++;
+            break;
+          }
+          frames.pop();
+          holdsSrc = holdsSrc || (top.inElse ? top.thenEndHolds : top.entryHolds);
+        }
+        if (code.startsWith('} while')) {
+          if (hasNonNullUse(code)) {
+            if (holdsSrc) return true;
+            markLoopNonNullUse();
+          }
+          continue;
+        }
+        if (code.startsWith('} else') || code === '}') continue;
+      }
+
+      if (/^else(?:\s|\{|$)/.test(code)) {
+        if (frames.length > 0 && !frames[frames.length - 1].inElse && braceDepth === frames[frames.length - 1].depth) {
+          const top = frames[frames.length - 1];
+          top.thenEndHolds = holdsSrc;
+          top.inElse = true;
+          top.braceless = !code.endsWith('{');
+          top.bodyDone = false;
+          holdsSrc = top.entryHolds;
+          if (code.endsWith('{')) braceDepth++;
+        }
+        continue;
+      }
+
+      if (/^if(?:\s|\(|$)/.test(code)) {
+        if (hasNonNullUse(code)) {
+          if (holdsSrc) return true;
+          markLoopNonNullUse();
+        }
+        const hasBrace = code.endsWith('{');
+        if (frames.length < 16) {
+          frames.push({ depth: braceDepth, entryHolds: holdsSrc, thenEndHolds: holdsSrc, inElse: false, braceless: !hasBrace, bodyDone: false });
+        }
+        if (hasBrace) braceDepth++;
+        continue;
+      }
+
+      const isDo = /^do(?:\s|\{|$)/.test(code);
+      if (/^(?:while|for)(?:\s|\(|$)/.test(code) || isDo) {
+        if (hasNonNullUse(code)) {
+          if (holdsSrc) return true;
+          markLoopNonNullUse();
+        }
+        const hasBrace = code.endsWith('{');
+        const alwaysEnters = isDo || /^while\s*\(\s*1\s*\)/.test(code);
+        if (lframes.length < 16) {
+          lframes.push({ depth: braceDepth, entryHolds: holdsSrc, alwaysEnters, braceless: !hasBrace, sawSrcAssign: false, sawDstNonNullUse: false, sawBreakWhileHolding: false });
+        }
+        if (hasBrace) braceDepth++;
+        continue;
+      }
+
+      if (/^switch(?:\s|\(|$)/.test(code)) {
+        if (hasNonNullUse(code)) {
+          if (holdsSrc) return true;
+          markLoopNonNullUse();
+        }
+        if (code.endsWith('{')) braceDepth++;
+        continue;
+      }
+
+      if (code === 'break;' && lframes.length > 0 && holdsSrc) {
+        lframes[lframes.length - 1].sawBreakWhileHolding = true;
+      }
+
+      const am = assignRe.exec(code);
+      if (am) {
+        const rhs = am[1];
+        if (containsIdent(rhs, srcName)) {
+          holdsSrc = true;
+          for (const lf of lframes) {
+            lf.sawSrcAssign = true;
+            if (lf.sawDstNonNullUse) return true;
+          }
+        } else if (containsIdent(rhs, dstName)) {
+          if (holdsSrc) return true;
+          markLoopNonNullUse();
+          holdsSrc = false;
+        } else {
+          holdsSrc = false;
+        }
+        finishBracelessStmt();
+        continue;
+      }
+
+      if (hasNonNullUse(code)) {
+        if (holdsSrc) return true;
+        markLoopNonNullUse();
+      }
+      if (code.endsWith('{')) braceDepth++;
+      else finishBracelessStmt();
+    }
+    return false;
+  };
+
   // Propagate disqualification across disqBackLinks (sink -> source and bidirectional comparisons)
   let changedDisq = true;
   while (changedDisq) {
@@ -3780,7 +4028,7 @@ export function rewritePointers(recs, options = {}) {
     for (const [name, st] of info) {
       if (disqualified.has(name)) continue;
       for (const other of st.disqBackLinks) {
-        if (disqualified.has(other)) {
+        if (disqualified.has(other) && dstUsesSrcBeforeOverwrite(name, other)) {
           disqualified.add(name);
           changedDisq = true;
           break;

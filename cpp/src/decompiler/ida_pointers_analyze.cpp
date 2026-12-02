@@ -698,6 +698,223 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
   }
 }
 
+// Returns true if `dst` actually uses a value copied from `src` in a non-NULL-check way
+// (or before `dst` is overwritten on all paths). If `dst` only performs `== 0` / `!= 0` NULL
+// checks on `src` and is then overwritten, disqualifying `dst` must NOT back-disqualify `src`.
+static bool dst_uses_src_before_overwrite(GlobalCtx& ctx, uint32_t src_ci, uint32_t dst_ci) {
+  VolatileArena& a = *ctx.a;
+  const Candidate& dst_c = ctx.candidates[dst_ci];
+  Str src_X = ctx.candidates[src_ci].name;
+  Str dst_X = dst_c.name;
+
+  // Unstructured CFG (goto / labels / switch cases) can jump around overwrites: stay conservative.
+  for (uint32_t bi = 0u; bi < ctx.body_count; ++bi) {
+    uint32_t idx = ctx.body_indices[bi];
+    if (static_cast<int32_t>(idx) == dst_c.decl_idx) continue;
+    Str code = ctx.codes[idx].trim();
+    if ((code.starts_with_c("goto") && code.n > 4u && is_ws(code.p[4])) || code.ends_with_c(":")) {
+      return true;
+    }
+  }
+
+  bool holds_src = (dst_c.decl_idx >= 0 && dst_c.has_init && contains_ident(dst_c.init, src_X));
+
+  struct BranchFrame {
+    uint32_t depth;
+    bool     entry_holds;
+    bool     then_end_holds;
+    bool     in_else;
+    bool     braceless;
+    bool     body_done;
+  };
+  struct LoopFrame {
+    uint32_t depth;
+    bool     entry_holds;
+    bool     always_enters;
+    bool     braceless;
+    bool     saw_src_assign;
+    bool     saw_dst_non_null_use;
+    bool     saw_break_while_holding;
+  };
+  BranchFrame frames[16]{};
+  LoopFrame lframes[16]{};
+  uint32_t nf = 0u;
+  uint32_t nl = 0u;
+  uint32_t brace_depth = 0u;
+
+  auto has_non_null_use = [&](Str code) -> bool {
+    if (!contains_ident(code, dst_X)) return false;
+    AVec<uint32_t> pos, nc_pos;
+    find_ident_positions(a, code, dst_X, pos);
+    collect_null_and_cond_matches(a, code, dst_X, nc_pos, true);
+    return nc_pos.len < pos.len;
+  };
+
+  auto mark_loop_non_null_use = [&]() {
+    for (uint32_t li = 0u; li < nl; ++li) {
+      lframes[li].saw_dst_non_null_use = true;
+    }
+  };
+
+  auto pop_done_braceless = [&](bool next_is_else) {
+    while (nf > 0u && frames[nf - 1u].braceless && frames[nf - 1u].body_done &&
+           brace_depth == frames[nf - 1u].depth) {
+      if (next_is_else && !frames[nf - 1u].in_else) break;
+      holds_src = holds_src || (frames[nf - 1u].in_else ? frames[nf - 1u].then_end_holds
+                                                        : frames[nf - 1u].entry_holds);
+      --nf;
+    }
+    while (nl > 0u && lframes[nl - 1u].braceless && brace_depth == lframes[nl - 1u].depth) {
+      const LoopFrame& lf = lframes[nl - 1u];
+      if (lf.saw_src_assign && lf.saw_dst_non_null_use) holds_src = true;
+      else holds_src = holds_src || lf.saw_src_assign || lf.saw_break_while_holding ||
+                       (!lf.always_enters && lf.entry_holds);
+      --nl;
+    }
+  };
+
+  auto finish_braceless_stmt = [&]() {
+    if (nf > 0u && frames[nf - 1u].braceless && !frames[nf - 1u].body_done &&
+        brace_depth == frames[nf - 1u].depth) {
+      frames[nf - 1u].body_done = true;
+    }
+    while (nl > 0u && lframes[nl - 1u].braceless && brace_depth == lframes[nl - 1u].depth) {
+      const LoopFrame& lf = lframes[nl - 1u];
+      if (lf.saw_src_assign && lf.saw_dst_non_null_use) holds_src = true;
+      else holds_src = holds_src || lf.saw_src_assign || lf.saw_break_while_holding ||
+                       (!lf.always_enters && lf.entry_holds);
+      --nl;
+    }
+  };
+
+  for (uint32_t bi = 0u; bi < ctx.body_count; ++bi) {
+    uint32_t idx = ctx.body_indices[bi];
+    if (static_cast<int32_t>(idx) == dst_c.decl_idx) continue;
+    Str code = ctx.codes[idx].trim();
+    if (code.empty()) continue;
+
+    bool starts_else = (code.starts_with_c("else") && (code.n == 4u || is_ws(code.p[4]) || code.p[4] == '{')) ||
+                       code.starts_with_c("} else");
+    pop_done_braceless(starts_else);
+
+    if (code.p[0] == '}' && brace_depth > 0u) {
+      --brace_depth;
+      while (nl > 0u && brace_depth <= lframes[nl - 1u].depth) {
+        const LoopFrame& lf = lframes[nl - 1u];
+        if (lf.saw_src_assign && lf.saw_dst_non_null_use) return true;
+        holds_src = holds_src || lf.saw_src_assign || lf.saw_break_while_holding ||
+                    (!lf.always_enters && lf.entry_holds);
+        --nl;
+      }
+      while (nf > 0u && brace_depth <= frames[nf - 1u].depth) {
+        if (code.starts_with_c("} else") && !frames[nf - 1u].in_else && brace_depth == frames[nf - 1u].depth) {
+          frames[nf - 1u].then_end_holds = holds_src;
+          frames[nf - 1u].in_else = true;
+          frames[nf - 1u].braceless = !code.ends_with_c("{");
+          frames[nf - 1u].body_done = false;
+          holds_src = frames[nf - 1u].entry_holds;
+          if (code.ends_with_c("{")) ++brace_depth;
+          break;
+        }
+        holds_src = holds_src || (frames[nf - 1u].in_else ? frames[nf - 1u].then_end_holds
+                                                          : frames[nf - 1u].entry_holds);
+        --nf;
+      }
+      if (code.starts_with_c("} while")) {
+        if (has_non_null_use(code)) {
+          if (holds_src) return true;
+          mark_loop_non_null_use();
+        }
+        continue;
+      }
+      if (code.starts_with_c("} else") || code.eq_c("}")) continue;
+    }
+
+    if (code.starts_with_c("else") && (code.n == 4u || is_ws(code.p[4]) || code.p[4] == '{')) {
+      if (nf > 0u && !frames[nf - 1u].in_else && brace_depth == frames[nf - 1u].depth) {
+        frames[nf - 1u].then_end_holds = holds_src;
+        frames[nf - 1u].in_else = true;
+        frames[nf - 1u].braceless = !code.ends_with_c("{");
+        frames[nf - 1u].body_done = false;
+        holds_src = frames[nf - 1u].entry_holds;
+        if (code.ends_with_c("{")) ++brace_depth;
+      }
+      continue;
+    }
+
+    if (code.starts_with_c("if") && (code.n == 2u || is_ws(code.p[2]) || code.p[2] == '(')) {
+      if (has_non_null_use(code)) {
+        if (holds_src) return true;
+        mark_loop_non_null_use();
+      }
+      bool has_brace = code.ends_with_c("{");
+      if (nf < 16u) {
+        frames[nf++] = {brace_depth, holds_src, holds_src, false, !has_brace, false};
+      }
+      if (has_brace) ++brace_depth;
+      continue;
+    }
+
+    bool is_while = code.starts_with_c("while") && (code.n == 5u || is_ws(code.p[5]) || code.p[5] == '(');
+    bool is_for = code.starts_with_c("for") && (code.n == 3u || is_ws(code.p[3]) || code.p[3] == '(');
+    bool is_do = code.starts_with_c("do") && (code.n == 2u || is_ws(code.p[2]) || code.p[2] == '{');
+    if (is_while || is_for || is_do) {
+      if (has_non_null_use(code)) {
+        if (holds_src) return true;
+        mark_loop_non_null_use();
+      }
+      bool has_brace = code.ends_with_c("{");
+      bool always_enters = is_do || code.starts_with_c("while ( 1 )") || code.starts_with_c("while (1)") ||
+                           code.starts_with_c("while(1)");
+      if (nl < 16u) {
+        lframes[nl++] = {brace_depth, holds_src, always_enters, !has_brace, false, false, false};
+      }
+      if (has_brace) ++brace_depth;
+      continue;
+    }
+
+    if (code.starts_with_c("switch") && (code.n == 6u || is_ws(code.p[6]) || code.p[6] == '(')) {
+      if (has_non_null_use(code)) {
+        if (holds_src) return true;
+        mark_loop_non_null_use();
+      }
+      if (code.ends_with_c("{")) ++brace_depth;
+      continue;
+    }
+
+    if (code.eq_c("break;") && nl > 0u && holds_src) {
+      lframes[nl - 1u].saw_break_while_holding = true;
+    }
+
+    Str asg_rhs;
+    if (match_assign_stmt(code, dst_X, asg_rhs)) {
+      if (contains_ident(asg_rhs, src_X)) {
+        holds_src = true;
+        for (uint32_t li = 0u; li < nl; ++li) {
+          lframes[li].saw_src_assign = true;
+          if (lframes[li].saw_dst_non_null_use) return true;
+        }
+      } else if (contains_ident(asg_rhs, dst_X)) {
+        if (holds_src) return true;
+        mark_loop_non_null_use();
+        holds_src = false;
+      } else {
+        holds_src = false;
+      }
+      finish_braceless_stmt();
+      continue;
+    }
+
+    if (has_non_null_use(code)) {
+      if (holds_src) return true;
+      mark_loop_non_null_use();
+    }
+    if (code.ends_with_c("{")) ++brace_depth;
+    else finish_braceless_stmt();
+  }
+  return false;
+}
+
 void run_candidate_analysis(GlobalCtx& ctx) {
   for (uint32_t i = 0; i < ctx.candidates.len; ++i) {
     if (!ctx.disqualified[i]) analyze_one_candidate(ctx, i);
@@ -709,7 +926,7 @@ void run_candidate_analysis(GlobalCtx& ctx) {
       if (ctx.disqualified[i]) continue;
       const AVec<uint32_t>& bl = ctx.infos[i].disq_back_links;
       for (uint32_t j = 0; j < bl.len; ++j) {
-        if (ctx.disqualified[bl[j]]) {
+        if (ctx.disqualified[bl[j]] && dst_uses_src_before_overwrite(ctx, i, bl[j])) {
           ctx.disqualified[i] = 1;
           changed = true;
           break;
@@ -766,7 +983,9 @@ static bool is_any_int_var_type_an(Str vt) {
          vt.eq_c("int8_t") || vt.eq_c("int8") || vt.eq_c("signed char") || vt.eq_c("char");
 }
 
-static bool is_safe_scaled_idx_an(Str expr, const AVec<VarTypeEntry>& var_types, bool allow_u32_with_64_scale = false) {
+static bool is_safe_scaled_idx_an(Str expr, const AVec<VarTypeEntry>& var_types,
+                                  bool allow_u32_with_64_scale = false, int depth = 0) {
+  if (depth > 8) return false;
   Str t = strip_outer_parens(expr);
   if (t.empty()) return false;
   bool has_safe_cast = false;
@@ -800,6 +1019,67 @@ static bool is_safe_scaled_idx_an(Str expr, const AVec<VarTypeEntry>& var_types,
       }
       return false;
     }
+  }
+  if (!allow_u32_with_64_scale) return false;
+  if (depth > 0) {
+    uint64_t lit = 0ULL;
+    if (parse_int_literal(t, lit)) return true;
+  }
+  // Reject calls, derefs, subscripts, member access, side effects, strings, ternary, comparisons
+  for (uint32_t i = 0u; i < t.n; ++i) {
+    char c = t.p[i];
+    if (c == '[' || c == ']' || c == '.' || c == '?' || c == ':' || c == ',' ||
+        c == '"' || c == '\'' || c == '=' || c == '!') return false;
+    if (c == '(' && i > 0u) {
+      uint32_t q = i;
+      while (q > 0u && is_ws(t.p[q - 1u])) --q;
+      if (q > 0u && is_ident_char(t.p[q - 1u])) return false;
+    }
+    if (c == '+' && i + 1u < t.n && t.p[i + 1u] == '+') return false;
+    if (c == '-' && i + 1u < t.n && (t.p[i + 1u] == '-' || t.p[i + 1u] == '>')) return false;
+  }
+  // Split lowest-precedence top-level binary integer op: |, ^, &, << / >>, + / -, * / / %
+  auto split_lowest = [&](const char* op1, const char* op2, Str& ol, Str& orhs) -> bool {
+    int32_t dp = 0;
+    int32_t found = -1;
+    uint32_t flen = 0u;
+    for (uint32_t i = 0u; i < t.n; ++i) {
+      char c = t.p[i];
+      if (c == '(') { ++dp; continue; }
+      if (c == ')') { --dp; continue; }
+      if (dp != 0) continue;
+      if (i == 0u) continue;
+      uint32_t q = i;
+      while (q > 0u && is_ws(t.p[q - 1u])) --q;
+      if (q == 0u || (!is_ident_char(t.p[q - 1u]) && t.p[q - 1u] != ')')) continue;
+      auto match_op = [&](const char* op) -> uint32_t {
+        if (!op) return 0u;
+        uint32_t n = 0u;
+        while (op[n]) ++n;
+        if (i + n > t.n || !bytes_eq(t.p + i, op, n)) return 0u;
+        if (n == 1u && i + 1u < t.n && t.p[i + 1u] == op[0]) return 0u;
+        return n;
+      };
+      uint32_t l1 = match_op(op1);
+      uint32_t l2 = l1 ? 0u : match_op(op2);
+      uint32_t ml = l1 ? l1 : l2;
+      if (ml > 0u) { found = static_cast<int32_t>(i); flen = ml; i += ml - 1u; }
+    }
+    if (found <= 0) return false;
+    ol = t.slice(0u, static_cast<uint32_t>(found)).trim();
+    orhs = t.slice(static_cast<uint32_t>(found) + flen, t.n).trim();
+    return ol.n > 0u && orhs.n > 0u;
+  };
+  Str bl, br;
+  if (split_lowest("|", nullptr, bl, br) || split_lowest("^", nullptr, bl, br) ||
+      split_lowest("&", nullptr, bl, br) || split_lowest("<<", ">>", bl, br) ||
+      split_lowest("+", "-", bl, br) || split_lowest("*", "/", bl, br) ||
+      split_lowest("%", nullptr, bl, br)) {
+    return is_safe_scaled_idx_an(bl, var_types, true, depth + 1) &&
+           is_safe_scaled_idx_an(br, var_types, true, depth + 1);
+  }
+  if ((t.p[0] == '-' || t.p[0] == '+' || t.p[0] == '~') && t.n > 1u) {
+    return is_safe_scaled_idx_an(t.slice(1u, t.n), var_types, true, depth + 1);
   }
   return false;
 }

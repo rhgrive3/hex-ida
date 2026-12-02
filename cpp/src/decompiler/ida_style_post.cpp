@@ -3922,8 +3922,30 @@ static bool validate_bulk_copy_src_ptr_post(
 //   `((T *)arr)[idx] = *(T *)src;` (or `*(T *)arr = *(T *)src;`)
 // -> `memcpy(&arr[byte_off / sizeof(E)], src, <sizeof(T)>);` (or `memmove` if overlap possible).
 // Eliminates 2 casts per line and avoids C11 strict-aliasing UB.
+static bool is_int_zero_lit_post(Str expr) {
+  Str t = strip_all_outer_parens(expr).trim();
+  if (t.empty()) return false;
+  if (t.p[0] == '(') {
+    int32_t cp = match_paren(t, 0u);
+    if (cp <= 1 || static_cast<uint32_t>(cp) + 1u >= t.n) return false;
+    Str cast_t = strip_qual_prefix_post(t.slice(1u, static_cast<uint32_t>(cp)));
+    if (cast_t.empty() || cast_t.find_char('*') >= 0 || cast_t.find_char('(') >= 0 ||
+        is_float_type(cast_t)) {
+      return false;
+    }
+    if (known_type_size_post(cast_t) == 0ULL && c_int_info(cast_t) == 0u &&
+        !is_64bit_int_type_post(cast_t)) {
+      return false;
+    }
+    t = strip_all_outer_parens(t.slice(static_cast<uint32_t>(cp) + 1u, t.n)).trim();
+  }
+  uint64_t val = 1ULL;
+  return parse_nonneg_u64_lit_post(t, val) && val == 0ULL;
+}
+
 static Str rewrite_arr_bulk_copy_to_memcpy_post(
-    VolatileArena& a, Str code, const StrMap& types, const StrMap& arr_types, const StrSet& const_vars) {
+    VolatileArena& a, Str code, const StrMap& types, const StrMap& arr_types,
+    const StrMap& arr_counts, const StrSet& const_vars) {
   Str s = code.trim();
   if (s.n < 16u || s.p[s.n - 1u] != ';') return code;
   if (s.find_char('{') >= 0 || s.find_char('}') >= 0) return code;
@@ -3965,7 +3987,7 @@ static Str rewrite_arr_bulk_copy_to_memcpy_post(
 
   Str lhs = body_s.slice(0u, static_cast<uint32_t>(eq_pos)).trim();
   Str rhs = body_s.slice(static_cast<uint32_t>(eq_pos) + 1u, body_s.n).trim();
-  if (lhs.n < 8u || rhs.n < 8u) return code;
+  if (lhs.n < 8u || rhs.empty()) return code;
 
   // Parse LHS: `((T *)arr)[idx]` or `*(T *)arr`
   Str lhs_t{nullptr, 0u};
@@ -4057,6 +4079,21 @@ static Str rewrite_arr_bulk_copy_to_memcpy_post(
   if (byte_off % e_sz != 0ULL) return code;
   uint64_t elem_idx = byte_off / e_sz;
 
+  // Zero-literal RHS (`sizeof(T) >= 8`, integer type `T`, `elem_idx < N`) -> `memset(&arr[elem_idx], 0, sizeof(T));`
+  if (t_sz >= 8ULL && !strip_qual_prefix_post(lhs_t).eq_c("double") && is_int_zero_lit_post(rhs)) {
+    Str cnt_s = arr_counts.get(arr_name);
+    uint64_t arr_n_val = 0ULL;
+    if (cnt_s.n > 0u && parse_nonneg_u64_lit_post(cnt_s, arr_n_val) && elem_idx < arr_n_val) {
+      StrBuf sb{};
+      if (!sb.push_c(a, "memset(&") || !sb.push_str(a, arr_name) ||
+          !sb.push_ch(a, '[') || !sb.push_u64(a, elem_idx) || !sb.push_c(a, "], 0, ") ||
+          !sb.push_u64(a, t_sz) || !sb.push_c(a, ");")) {
+        return code;
+      }
+      return sb.view();
+    }
+  }
+
   // Parse RHS: `*(T *)src` or `*(const T *)src`
   if (rhs.p[0] != '*') return code;
   uint32_t rp = 1u;
@@ -4114,6 +4151,7 @@ static void run_reexec_safe_polish(
 
   StrMap types{};
   StrMap arr_types{};
+  StrMap arr_counts{};
   StrSet floats{};
   StrSet local_vars{};
   StrSet const_vars{};
@@ -4161,6 +4199,15 @@ static void run_reexec_safe_polish(
     }
     if (match_array_decl_line(decl_code, arr_t, arr_n)) {
       if (!arr_types.set(a, arr_n, norm_type(a, arr_t))) { ctx.oom = true; return; }
+      int32_t lb = decl_code.find_char('[');
+      int32_t rb = (lb >= 0) ? match_bracket(decl_code, static_cast<uint32_t>(lb)) : -1;
+      if (lb >= 0 && rb > lb + 1) {
+        Str cnt_tok = decl_code.slice(static_cast<uint32_t>(lb) + 1u, static_cast<uint32_t>(rb)).trim();
+        uint64_t cnt_val = 0ULL;
+        if (parse_nonneg_u64_lit_post(cnt_tok, cnt_val) && cnt_val > 0ULL) {
+          if (!arr_counts.set(a, arr_n, cnt_tok)) { ctx.oom = true; return; }
+        }
+      }
       continue;
     }
     collect_decl_line_types_post(a, r.code, types, arr_types, floats, local_vars);
@@ -4185,8 +4232,8 @@ static void run_reexec_safe_polish(
       if (ctx.check_oom()) return;
       if (!next.eq(r.code)) r.code = next;
     }
-    if (arr_types.items.len > 0u && (r.code.find_c("*(") >= 0 || r.code.find_c("* (") >= 0)) {
-      Str next = rewrite_arr_bulk_copy_to_memcpy_post(a, r.code, types, arr_types, const_vars);
+    if (arr_types.items.len > 0u && (r.code.find_c("*(") >= 0 || r.code.find_c("* (") >= 0 || r.code.find_c("*)") >= 0)) {
+      Str next = rewrite_arr_bulk_copy_to_memcpy_post(a, r.code, types, arr_types, arr_counts, const_vars);
       if (ctx.check_oom()) return;
       if (!next.eq(r.code)) r.code = next;
     }

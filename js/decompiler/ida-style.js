@@ -6581,6 +6581,7 @@ function idaStyleCore(lines, options) {
     const activeSig = curSigPost ?? sig;
     const types = new Map();
     const arrTypes = new Map();
+    const arrCounts = new Map();
     const floats = new Set(renamedFloatNames);
     const localVars = new Set();
     const constVars = new Set();
@@ -6588,6 +6589,14 @@ function idaStyleCore(lines, options) {
     const staticVolatileVars = new Set();
 
     const stripQualPrefix = (t) => String(t ?? '').trim().replace(/^(?:(?:const|volatile|register|static)\s+)+/, '').trim();
+    const parseNonnegU64LitPost = (s) => {
+      const t = String(s ?? '').trim();
+      if (!t || t.startsWith('-')) return null;
+      const m = /^(?:0[xX]([0-9A-Fa-f]+)|([0-9]+))[uUlL]*$/.exec(t);
+      if (!m) return null;
+      const v = BigInt(m[1] ? `0x${m[1]}` : m[2]);
+      return v <= 0xFFFFFFFFFFFFFFFFn ? v : null;
+    };
     const isConstQualified = (t) => /\bconst\b/.test(String(t ?? ''));
     const isNonConstObjPtrType = (t) => {
       const s = String(t ?? '');
@@ -6712,10 +6721,12 @@ function idaStyleCore(lines, options) {
         }
       }
       const arrDeclCode = r.code.trim().replace(/^_Alignas\(\s*\d+\s*\)\s+/, '');
-      const am = /^([A-Za-z_][A-Za-z0-9_\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]+\]\s*(?:=[^;]*)?;/.exec(arrDeclCode);
+      const am = /^([A-Za-z_][A-Za-z0-9_\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[([^\]]+)\]\s*(?:=[^;]*)?;/.exec(arrDeclCode);
       if (am && !/^(?:return|goto|if|while|for|switch|else|do|break|continue|case|default)\b/.test(am[1].trim())) {
         arrTypes.set(am[2], normType(am[1].trim()));
         if (isConstQualified(am[1])) constVars.add(am[2]);
+        const cntVal = parseNonnegU64LitPost(am[3].trim());
+        if (cntVal !== null && cntVal > 0n) arrCounts.set(am[2], cntVal);
         continue;
       }
       collectDeclLineTypesPost(r.code);
@@ -7145,14 +7156,7 @@ function idaStyleCore(lines, options) {
     ]);
 
     const knownTypeSizePost = (rawTy) => ELEM_SIZE_POST.get(stripQualPrefix(rawTy)) ?? 0n;
-    const parseNonnegU64LitPost = (s) => {
-      const t = String(s ?? '').trim();
-      if (!t || t.startsWith('-')) return null;
-      const m = /^(?:0[xX]([0-9A-Fa-f]+)|([0-9]+))[uUlL]*$/.exec(t);
-      if (!m) return null;
-      const v = BigInt(m[1] ? `0x${m[1]}` : m[2]);
-      return v <= 0xFFFFFFFFFFFFFFFFn ? v : null;
-    };
+
     const isU8ElemTypePost = (rawTy) => {
       const t = stripQualPrefix(rawTy);
       return t === 'uint8_t' || t === 'unsigned char' || t === 'unsigned __int8' || t === '_BYTE';
@@ -7576,6 +7580,21 @@ function idaStyleCore(lines, options) {
       return null;
     };
 
+    const isIntZeroLitPost = (expr) => {
+      let t = stripAllOuterParens(expr);
+      if (!t) return false;
+      if (t[0] === '(') {
+        const cp = matchParen(t, 0);
+        if (cp <= 1 || cp + 1 >= t.length) return false;
+        const castT = stripQualPrefix(t.slice(1, cp));
+        if (!castT || castT.includes('*') || castT.includes('(') || FLOAT_TYPES.has(castT)) return false;
+        if (knownTypeSizePost(castT) === 0n && intInfo(castT) == null) return false;
+        t = stripAllOuterParens(t.slice(cp + 1));
+      }
+      const val = parseNonnegU64LitPost(t);
+      return val !== null && val === 0n;
+    };
+
     const rewriteTypedArrCopyPost = (code) => {
       const s = code.trim();
       if (s.length < 16 || !s.endsWith(';')) return code;
@@ -7606,7 +7625,7 @@ function idaStyleCore(lines, options) {
       if (eqPos <= 0 || dp !== 0) return code;
       const lhs = bodyS.slice(0, eqPos).trim();
       const rhs = bodyS.slice(eqPos + 1).trim();
-      if (lhs.length < 8 || rhs.length < 8) return code;
+      if (lhs.length < 8 || !rhs) return code;
 
       let lhsTy = '';
       let arrName = '';
@@ -7682,7 +7701,15 @@ function idaStyleCore(lines, options) {
       if (byteOff % eSz !== 0n) return code;
       const elemIdx = byteOff / eSz;
 
-      if (rhs[0] !== '*') return code;
+      // Zero-literal RHS (`sizeof(T) >= 8`, integer type `T`, `elemIdx < N`) -> `memset(&arr[elemIdx], 0, sizeof(T));`
+      if (tSz >= 8n && stripQualPrefix(lhsTy) !== 'double' && isIntZeroLitPost(rhs)) {
+        const arrNVal = arrCounts.get(arrName);
+        if (arrNVal !== undefined && elemIdx < arrNVal) {
+          return `memset(&${arrName}[${elemIdx.toString()}], 0, ${tSz.toString()});`;
+        }
+      }
+
+      if (rhs.length < 8 || rhs[0] !== '*') return code;
       let rp = 1;
       while (rp < rhs.length && /\s/.test(rhs[rp])) rp++;
       if (rp >= rhs.length || rhs[rp] !== '(') return code;
@@ -7738,7 +7765,7 @@ function idaStyleCore(lines, options) {
         const next = rewriteArrAndBytePtrDerefsPost(r.code);
         if (next !== r.code) r.code = next;
       }
-      if (arrTypes.size > 0 && (r.code.includes('*(') || r.code.includes('* ('))) {
+      if (arrTypes.size > 0 && (r.code.includes('*(') || r.code.includes('* (') || r.code.includes('*)'))) {
         const next = rewriteTypedArrCopyPost(r.code);
         if (next !== r.code) r.code = next;
       }
