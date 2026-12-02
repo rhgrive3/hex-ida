@@ -640,7 +640,9 @@ int mix(uint64 a1, uint64 a2)
 }`);
   assert.match(out, /\(unsigned __int128\)0x100000001ULL << 64/, 'the shift must stay 128 bits wide');
   // the 64-bit product is shifted before it is cut to 32 bits
-  assert.match(out, /\(\(unsigned __int64\)a1 \* [^;]*\) >> 35/);
+  // (`a * b >> 35` already parses as `(a * b) >> 35`; redundant parentheses
+  // may be dropped by the noise pass.)
+  assert.match(out, /\(\(unsigned __int64\)a1 \* [^;]*\) >> 35|\(\(unsigned __int64\)a1 \* [^;>()]* >> 35\)/);
 });
 
 test('a reused register becomes one variable per value', () => {

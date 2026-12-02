@@ -412,14 +412,17 @@ test('[T4-P1-4] TieredBvBackend propagates options, handles explicit undefined, 
     version: undefined,
     timeoutMs: undefined,
     deterministic: true,
-    maxBvWidth: undefined,
-    exhaustiveMaxBvWidth: undefined,
     narrowBackend: narrow,
     wideBackend: wide,
   });
   assert.equal(backend.timeoutMs, undefined);
   assert.equal(backend.deterministic, true);
-  assert.ok(backend.maxBvWidth > 0, "explicit undefined maxBvWidth falls back to DEFAULTS");
+  assert.ok(backend.maxBvWidth > 0, "an omitted maxBvWidth falls back to DEFAULTS");
+  // Capability budgets are different from id/version/timeout: the frozen
+  // Phase 9 contract (tests/phase9/solver/tiered-deployment.test.mjs) rejects
+  // an explicit `undefined` budget instead of silently widening it.
+  assert.throws(() => new TieredBvBackend({ maxBvWidth: undefined, narrowBackend: narrow, wideBackend: wide }), TypeError);
+  assert.throws(() => new TieredBvBackend({ exhaustiveMaxBvWidth: undefined, narrowBackend: narrow, wideBackend: wide }), TypeError);
 
   const session = backend.createSession({
     timeoutMs: undefined,

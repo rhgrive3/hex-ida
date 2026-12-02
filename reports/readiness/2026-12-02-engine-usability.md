@@ -39,11 +39,16 @@
 | 11 | 解析の表示が出ない（テストでは毎回） | phase7 のテスト 2 件 | `_analyzeSeq` が未初期化だと `NaN` になる | 未初期化でも 1 から数える |
 | 12 | CI のテストがブラウザなしで落ちる | `effects:test` の 11 ファイル。**main が 3 か月赤い主な原因** | `invariant-gates.yml` が Playwright のブラウザを入れていない | chromium と webkit を入れる手順を追加 |
 | 13 | phase8 の UI テストが部品の順番で選んでいた | 10 件 | プロンプト 5 のたたむボタンで順番がずれた | テストを「種類で選ぶ」形にした（製品の Tab 順は変えない） |
+| 14 | **実際のゲームで「うろ覚えの名前で探す」精度が下がった**（BattleCats 92.5%、TsumTsum 95%、目標 100%） | 11/22 から main の `Cross-binary accuracy` が赤 | (a) ログインの除外ルール `(…\|ast)token` に単語の区切りがなく、`last token`（l**ast token**）を隠していた（#9698）。(b) 11/26 に足した複数形の一致が、打った語そのものと同じ強さだった | (a) 単語か camelCase の始まりだけにする。(b) 複数形だけの一致は 1 段弱い一致にする。BattleCats でローカル計測：37/40 → **40/40** |
+| 15 | phase8 の 1 件（記号の解決の順番） | `semantic-suppression` テスト | #9847 が、ARC の呼び出しを畳むたびに戻り値を先に調べていた | 名前の条件を先に調べる（意味は同じ） |
+| 16 | CI の C++ テスト用バイナリが別のコンパイラで作られる | phase7 の C++ テスト約 25 件（CI だけ） | Ubuntu 26.04 の runner では `clang++` が LLVM 18 ではない | CI で `CLANG`/`CLANGXX`/`LD_LLD` を 18 に固定 |
+| 17 | デプロイのテストが `dist/` に依存していた | `npm test` が最初で止まり、その先が CI で一度も実行されていなかった | テストが前回のビルドの `dist/` を前提にしていた | テストが自分で設定と `dist/` を用意する |
 
 回帰テスト（同じバグが戻ったら落ちるテスト）を足しました。
 
 - `tests/phase4/binary/elf-unmapped-section-navigation.test.mjs`（1, 2, 3）
 - `tests/phase4/binary/macho-arm64e-userland-chain-stride.test.mjs`（4）
+- `tests/pinpoint-partial-query-recall.test.mjs` に 1 件追加（14）
 
 ## 4. まだ直していないこと（エンジン）
 
