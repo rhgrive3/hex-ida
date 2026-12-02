@@ -1235,3 +1235,168 @@ test('r16/c3: Component 5 NEON USHLL/UADDW/USUBW cast cleanup preserves signed a
   assert.match(text, /__vr \|= \(uint128\)\(uint32_t\)\(__a \+ __b\) << \(__k << 5\);/, 'must keep (uint32_t) wrap on signed SADDW');
   assertCompilesC11(text, 'r16-neon-widen');
 });
+
+test('r17/c3: Component 1 Pass B ((T *)x)[k] clean alias and direct same-type x[k] with sizeof/call/const guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stddef.h>',
+    'extern uint32_t *r17_get_ptr(uint32_t *p);',
+    'extern void r17_touch(void *p);',
+    'uint32_t r17_pass_b_sub(void *raw, uint32_t *same_p, const uint32_t *cp)',
+    '{',
+    '    uint32_t s = 0;',
+    '    r17_touch(raw);',
+    '    s += ((uint32_t *)raw)[0];',
+    '    s += ((uint32_t *)raw)[1];',
+    '    s += ((uint32_t *)same_p)[2];',
+    '    s += (uint32_t)sizeof(((uint32_t *)raw)[0]);',
+    '    s += r17_get_ptr((uint32_t *)raw)[0];',
+    '    s += ((uint32_t *)cp)[0];',
+    '    return s;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r17-pass-b-sub: WASM diverged from JS');
+  assert.match(wasmOut, /uint32_t\s+\*raw_p[23]\s*=\s*(?:\(uint32_t \*\))?raw;/, 'expected Pass B alias for raw');
+  assert.match(wasmOut, /s \+= raw_p[23]\[0\];/, 'expected clean raw_pN[0] without extra parens');
+  assert.match(wasmOut, /s \+= raw_p[23]\[1\];/, 'expected clean raw_pN[1] without extra parens');
+  assert.match(wasmOut, /s \+= same_p\[2\];/, 'expected direct same-type ((uint32_t *)same_p)[2] -> same_p[2]');
+  assert.match(wasmOut, /sizeof\(\(\(uint32_t \*\)raw\)\[0\]\)/, 'must NOT rewrite inside sizeof(...)');
+  assertCompilesC11(wasmOut, 'r17-pass-b-sub');
+});
+
+test('r17/c3: Components 2 & 3 Pass D strict 32-bit sinks and Pass H *(uint32_t *) load + 32-bit var sink with guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stdbool.h>',
+    'extern uint64 r17_get(void);',
+    'extern void r17_use64(uint64 x);',
+    'int r17_pd_ph(uint64 a, uint64 b, void *p, uint32_t *arr)',
+    '{',
+    '    uint64 v = 0;',
+    '    uint64 h = 0;',
+    '    uint64 bad_bool = 0;',
+    '    uint64 bad_arr = 0;',
+    '    uint64 bad_s32 = 0;',
+    '    uint32_t acc = 0;',
+    '    bool flag = false;',
+    '    v = (uint32_t)(a + b);',
+    '    acc += v;',
+    '    acc += (uint32_t)v;',
+    '    v = r17_get();',
+    '    r17_use64(v);',
+    '    r17_use64(v + 1);',
+    '    h = *(uint32_t *)p;',
+    '    acc += h;',
+    '    acc += (uint32_t)h;',
+    '    acc += (uint32_t)h;',
+    '    bad_bool = (uint32_t)(a + b);',
+    '    flag = bad_bool;',
+    '    acc += (uint32_t)bad_bool;',
+    '    bad_bool = r17_get();',
+    '    r17_use64(bad_bool);',
+    '    r17_use64(bad_bool + 1);',
+    '    bad_arr = (uint32_t)(a + b);',
+    '    acc = arr[bad_arr];',
+    '    acc += (uint32_t)bad_arr;',
+    '    bad_arr = r17_get();',
+    '    r17_use64(bad_arr);',
+    '    r17_use64(bad_arr + 1);',
+    '    bad_s32 = *(int32_t *)p;',
+    '    acc += (uint32_t)bad_s32;',
+    '    acc += (uint32_t)bad_s32;',
+    '    return acc + (int)flag;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r17-pd-ph: WASM diverged from JS');
+  assert.match(wasmOut, /v = a \+ b;/, 'expected Pass D to strip (uint32_t) before strict 32-bit acc += v');
+  assert.match(wasmOut, /uint32_t h\b/, 'expected Pass H to promote h with *(uint32_t *)p load and acc += h sink');
+  assert.match(wasmOut, /bad_bool = \(uint32_t\)\(a \+ b\);|flag = \(uint32_t\)\(a \+ b\);/, 'must NOT strip (uint32_t) when sink is bool');
+  assert.match(wasmOut, /bad_arr = \(uint32_t\)\(a \+ b\);|arr\[\(uint32_t\)\(a \+ b\)\]/, 'must NOT strip (uint32_t) when read via arr[bad_arr]');
+  assert.match(wasmOut, /bad_s32 = \*\(int32_t \*\)p;/, 'must keep signed *(int32_t *)p load');
+  assertCompilesC11('#include <stdint.h>\ntypedef uint64_t uint64;\n' + wasmOut, 'r17-pd-ph');
+});
+
+test('r17/c3: Component 4 same-scalar assign strip and Pass A variadic exact identity cast with guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    '#include <stdio.h>',
+    'extern void *malloc(size_t);',
+    'extern void r17_bar(void);',
+    'uint64 r17_comp4(uint32_t a, uint32_t b, int cond)',
+    '{',
+    '    uint32_t x = 0;',
+    '    uint64 y = 0;',
+    '    uint64 s = 0;',
+    '    uint64 vp = 0;',
+    '    x = (uint32_t)(a + b);',
+    '    r17_bar();',
+    '    y = (uint64)a + b;',
+    '    r17_bar();',
+    '    if (cond) {',
+    '        s = (uintptr_t)"hello";',
+    '    } else {',
+    '        s = (uintptr_t)"world";',
+    '    }',
+    '    printf("%s\\n", (const char *)s);',
+    '    vp = (uintptr_t)malloc(16);',
+    '    r17_bar();',
+    '    printf("%p\\n", (void *)vp);',
+    '    return y + x;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r17-comp4: WASM diverged from JS');
+  assert.match(wasmOut, /x = a \+ b;/, 'expected same-scalar assign strip on x = (uint32_t)(a + b)');
+  assert.match(wasmOut, /y = \(uint64\)a \+ b;/, 'must NOT strip non-whole-RHS cast in y = (uint64)a + b');
+  assert.match(wasmOut, /const char \*s\b/, 'expected Pass A const char * promotion for variadic printf');
+  assert.match(wasmOut, /printf\("%s\\n", s\);/, 'expected variadic exact identity (const char *)s strip');
+  assert.match(wasmOut, /void \*vp\b/, 'expected Pass A void * promotion for variadic printf');
+  assert.match(wasmOut, /printf\("%p\\n", vp\);/, 'expected variadic exact identity (void *)vp strip');
+  assertCompilesC11('#include <stdint.h>\ntypedef uint64_t uint64;\n' + wasmOut, 'r17-comp4');
+});
+
+test('r17/c3: Component 5 dead pure 32-bit assign elimination with loop/braceless/else guards (JS + WASM parity)', () => {
+  const input = [
+    '#include <stdint.h>',
+    'extern void r17_bar(void);',
+    'uint64 r17_comp5(uint64 a, uint64 b, int cond)',
+    '{',
+    '    uint64 dead_v = 0;',
+    '    uint64 else_v = 0;',
+    '    uint64 loop_v = 0;',
+    '    uint64 br_v = 0;',
+    '    int i = 0;',
+    '    dead_v = (uint32_t)(a + b);',
+    '    r17_bar();',
+    '    dead_v = a;',
+    '    else_v = (uint32_t)(a + 1);',
+    '    if (cond) {',
+    '        else_v = 99;',
+    '    } else {',
+    '        dead_v += else_v;',
+    '    }',
+    '    for (i = 0; i < 2; i++) {',
+    '        dead_v += loop_v;',
+    '        loop_v = (uint32_t)(a + i);',
+    '    }',
+    '    if (cond)',
+    '        br_v = (uint32_t)(a + 2);',
+    '    r17_bar();',
+    '    br_v = br_v + 1;',
+    '    return dead_v + br_v;',
+    '}',
+  ].join('\n');
+  const jsOut = idaStyleText(input, { reexecutable: true, _engine: 'js' }).code;
+  const wasmOut = idaStyleText(input, { reexecutable: true, _engine: 'wasm' }).code;
+  assert.equal(wasmOut, jsOut, 'r17-comp5: WASM diverged from JS');
+  assert.doesNotMatch(wasmOut, /dead_v = \(uint32_t\)\(a \+ b\);/, 'expected dead pure dead_v = (uint32_t)(a + b) to be removed');
+  assert.match(wasmOut, /else_v = a \+ 1;|else_v = \(uint32_t\)\(a \+ 1\);/, 'must KEEP else_v read in } else { branch');
+  assert.match(wasmOut, /loop_v = a \+ i;|loop_v = \(uint32_t\)\(a \+ i\);/, 'must KEEP loop-carried assign inside for loop');
+  assert.match(wasmOut, /br_v = \(uint32_t\)\(a \+ 2\);/, 'must KEEP assign under braceless if');
+  assertCompilesC11('#include <stdint.h>\ntypedef uint64_t uint64;\n' + wasmOut, 'r17-comp5');
+});
