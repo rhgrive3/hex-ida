@@ -670,9 +670,27 @@ const FRAME = `<!doctype html><meta charset="utf-8">
     };
     worker.postMessage({ t: 'start' }, [control.port2]);
   };
-  addEventListener('message', (event) => {
+  const frameNonce = (() => {
+    try {
+      const b = new Uint8Array(16);
+      crypto.getRandomValues(b);
+      return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    } catch {
+      return String(Math.random()).slice(2) + String(Date.now());
+    }
+  })();
+  const parentOriginMeta = typeof document !== 'undefined' && document.querySelector
+    ? document.querySelector('meta[name="hex-parent-origin"]')
+    : null;
+  const parentOriginAttr = parentOriginMeta ? parentOriginMeta.getAttribute('content') : '';
+  const parentTargetOrigin = parentOriginAttr && parentOriginAttr !== 'null' ? parentOriginAttr : '*';
+  const onInit = (event) => {
+    if (event.source !== undefined && event.source !== parent) return;
+    if (parentTargetOrigin !== '*' && event.origin !== parentTargetOrigin) return;
+    if (event.data !== undefined && (!event.data || event.data.t !== 'init' || event.data.nonce !== frameNonce)) return;
     const p = event.ports && event.ports[0];
     if (!p || port) return;
+    if (typeof removeEventListener === 'function') removeEventListener('message', onInit);
     port = p;
     port.onmessage = (e) => {
       const m = e.data || {};
@@ -686,9 +704,12 @@ const FRAME = `<!doctype html><meta charset="utf-8">
     };
     port.start();
     port.postMessage({ t: 'ready' });
-  }, { once: true });
+  };
+  addEventListener('message', onInit);
   addEventListener('pagehide', stop, { once: true });
-  parent.postMessage({ t: 'hexSandboxFrameReady' }, '*');
+  // Security boundary: use explicit parent origin from meta when available; '*' is used only
+  // when the parent itself has an opaque ('null') origin. Handshake is bound by frameNonce.
+  parent.postMessage({ t: 'hexSandboxFrameReady', nonce: frameNonce }, parentTargetOrigin);
 })();
 </script>`;
 
@@ -889,12 +910,30 @@ function inheritedCspNonce(doc = typeof document !== 'undefined' ? document : nu
   return '';
 }
 
-function buildFrameSrcdoc(nonce = inheritedCspNonce()) {
+function validHttpOrigin(origin) {
+  if (typeof origin !== 'string' || !origin || origin === 'null') return '';
+  try {
+    const parsed = new URL(origin);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === origin) {
+      return parsed.origin;
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+
+function buildFrameSrcdoc(nonce = inheritedCspNonce(), parentOrigin = '') {
   const validNonce = typeof nonce === 'string' && NONCE_RE.test(nonce.trim()) ? nonce.trim() : '';
-  if (!validNonce) return FRAME;
-  return FRAME
-    .replace("script-src 'unsafe-inline' blob:;", `script-src 'nonce-${validNonce}' blob:;`)
-    .replace('<script>\n', `<script nonce="${validNonce}">\n`);
+  const validOrigin = validHttpOrigin(parentOrigin);
+  let html = FRAME;
+  if (validNonce) {
+    html = html
+      .replace("script-src 'unsafe-inline' blob:;", `script-src 'nonce-${validNonce}' blob:;`)
+      .replace('<script>\n', `<script nonce="${validNonce}">\n`);
+  }
+  if (validOrigin) {
+    html = html.replace('<script', `<meta name="hex-parent-origin" content="${validOrigin}">\n<script`);
+  }
+  return html;
 }
 
 export function runInSandbox({ source, mode = 'script', index = 0, api, out, timeout = 30000, signal, expectedDefinition }) {
@@ -947,8 +986,15 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
 
     function onFrameReady(event) {
       if (event.source !== frame.contentWindow || !event.data || event.data.t !== 'hexSandboxFrameReady') return;
+      if (event.origin !== undefined && event.origin !== 'null') return;
+      const frameNonce = typeof event.data.nonce === 'string' && event.data.nonce.length >= 16 ? event.data.nonce : '';
       window.removeEventListener('message', onFrameReady);
-      frame.contentWindow.postMessage({ t: 'init' }, '*', [channel.port2]);
+      // Security boundary: sandbox="allow-scripts" iframe has an opaque 'null' origin,
+      // so '*' is required by the HTML spec for initial MessageChannel port2 handoff.
+      // Authenticated via event.source === frame.contentWindow, opaque origin check,
+      // and one-time frameNonce verified by the iframe before accepting port2.
+      const initPayload = frameNonce ? { t: 'init', nonce: frameNonce } : { t: 'init' };
+      frame.contentWindow.postMessage(initPayload, '*', [channel.port2]);
     }
     window.addEventListener('message', onFrameReady);
 
@@ -1098,7 +1144,8 @@ export function runInSandbox({ source, mode = 'script', index = 0, api, out, tim
     };
 
     try {
-      frame.srcdoc = buildFrameSrcdoc();
+      const parentOrigin = typeof window !== 'undefined' && window.location ? validHttpOrigin(window.location.origin) : '';
+      frame.srcdoc = buildFrameSrcdoc(inheritedCspNonce(), parentOrigin);
       if (!document.body) throw new Error('document.body is unavailable');
       document.body.append(frame);
     } catch (err) {

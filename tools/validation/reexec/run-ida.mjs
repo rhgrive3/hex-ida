@@ -71,6 +71,37 @@ export function idaUnit(task, pseudo) {
   return `#include "${COMPAT}"\n${task.funcDep}\n${pseudo}\n\n${task.test}\n`;
 }
 
+export function buildIdaReferenceSummary({ corpus, engine, opts, receipts, provenance }) {
+  const count = (rows, pred) => rows.filter(pred).length;
+  const block = (rows) => {
+    const states = {};
+    for (const r of rows) states[r.state] = (states[r.state] ?? 0) + 1;
+    return {
+      denominator: rows.length,
+      originalPass: count(rows, (r) => r.original === 'PASS'),
+      pass: count(rows, (r) => r.state === 'PASS'),
+      reexecRate: rows.length > 0 ? Number((count(rows, (r) => r.state === 'PASS') / rows.length).toFixed(6)) : 0,
+      states,
+      compatLimited: count(rows, (r) => r.compatLimited),
+    };
+  };
+  return {
+    schema: IDA_SUMMARY_SCHEMA,
+    suite: `${corpus.suite || 'humaneval-decompile-c-aarch64'}-x86_64-published-${engine}`,
+    engine,
+    artifactArch: 'x86_64',
+    targetArch: corpus.arch || 'aarch64',
+    archMatch: false,
+    validForArm64Supremacy: false,
+    measuredAt: new Date().toISOString(),
+    claimScope: `published ${engine === 'ghidra' ? 'Ghidra' : 'IDA Pro'} x86-64 artifact under hex compat header v1; not a native run; not ARM64`,
+    provenance,
+    total: block(receipts),
+    byOpt: Object.fromEntries(opts.map((o) => [o, block(receipts.filter((r) => r.opt === o))])),
+    receipts: receipts.map(({ log, ...r }) => r),
+  };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const out = path.resolve(opt(args, '--out', ''));
@@ -106,35 +137,18 @@ async function main() {
       };
     }
   }));
-  const count = (rows, pred) => rows.filter(pred).length;
-  const block = (rows) => {
-    const states = {};
-    for (const r of rows) states[r.state] = (states[r.state] ?? 0) + 1;
-    return {
-      denominator: rows.length,
-      originalPass: count(rows, (r) => r.original === 'PASS'),
-      pass: count(rows, (r) => r.state === 'PASS'),
-      reexecRate: Number((count(rows, (r) => r.state === 'PASS') / rows.length).toFixed(6)),
-      states,
-      compatLimited: count(rows, (r) => r.compatLimited),
-    };
-  };
-  const summary = {
-    schema: IDA_SUMMARY_SCHEMA,
-    suite: `${corpus.suite || 'humaneval-decompile-c-aarch64'}-x86_64-published-${engine}`,
+  const summary = buildIdaReferenceSummary({
+    corpus,
     engine,
-    measuredAt: new Date().toISOString(),
-    claimScope: `published ${engine === 'ghidra' ? 'Ghidra' : 'IDA Pro'} x86-64 artifact under hex compat header v1; not a native run; not ARM64`,
+    opts,
+    receipts,
     provenance: {
       git: gitIdentity(),
       corpus: { sha256: createHash('sha256').update(corpusBytes).digest('hex'), source: corpus.source },
       compatHeaderSha256: createHash('sha256').update(fs.readFileSync(COMPAT)).digest('hex'),
       hostCc: String(spawnSync(CC, ['--version'], { encoding: 'utf8' }).stdout ?? '').split('\n')[0] || null,
     },
-    total: block(receipts),
-    byOpt: Object.fromEntries(opts.map((o) => [o, block(receipts.filter((r) => r.opt === o))])),
-    receipts: receipts.map(({ log, ...r }) => r),
-  };
+  });
   const file = path.join(out, 'summary.json');
   const tmp = `${file}.tmp-${randomUUID()}`;
   fs.writeFileSync(tmp, `${JSON.stringify(summary, null, 2)}\n`);

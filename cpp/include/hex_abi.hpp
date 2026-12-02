@@ -39,17 +39,23 @@ namespace hex {
 
 class Arena {
  public:
-  Arena() : base_(nullptr), cursor_(0), capacity_(0), allow_wasm_grow_(false) {}
+  Arena() : base_(nullptr), cursor_(0), capacity_(0), max_capacity_(0), allow_wasm_grow_(false) {}
 
-  void init_external(uint8_t* buffer, size_t capacity, bool allow_wasm_grow = true) {
+  void init_external(uint8_t* buffer, size_t capacity, bool allow_wasm_grow = true, size_t max_capacity = 0) {
     base_ = buffer;
     cursor_ = 0;
     if (!buffer) {
       capacity_ = 0;
+      max_capacity_ = 0;
       allow_wasm_grow_ = false;
       return;
     }
     capacity_ = capacity;
+    if (max_capacity > 0) {
+      max_capacity_ = (max_capacity < capacity) ? capacity : max_capacity;
+    } else {
+      max_capacity_ = allow_wasm_grow ? 0 : capacity;
+    }
     allow_wasm_grow_ = allow_wasm_grow;
   }
 
@@ -58,11 +64,17 @@ class Arena {
     cursor_ = 0;
     if (!buffer) {
       capacity_ = 0;
+      max_capacity_ = 0;
       allow_wasm_grow_ = false;
       return;
     }
     capacity_ = capacity;
+    max_capacity_ = capacity;
     allow_wasm_grow_ = false;
+  }
+
+  void set_max_capacity(size_t max_cap) {
+    max_capacity_ = (max_cap > 0 && max_cap < capacity_) ? capacity_ : max_cap;
   }
 
   void reset() { cursor_ = 0; }
@@ -73,6 +85,7 @@ class Arena {
   uint8_t* base() const { return base_; }
   size_t used() const { return cursor_; }
   size_t capacity() const { return capacity_; }
+  size_t max_capacity() const { return max_capacity_; }
   bool allow_wasm_grow() const { return allow_wasm_grow_; }
 
   void* alloc_bytes(size_t bytes, size_t align = 8) {
@@ -89,12 +102,20 @@ class Arena {
     if (bytes > static_cast<size_t>(-1) - aligned) return nullptr;
     const size_t next = aligned + bytes;
     if (next > capacity_) {
+      if (max_capacity_ > 0 && next > max_capacity_) return nullptr;
 #if defined(__wasm__)
       if (!allow_wasm_grow_) return nullptr;
       const uint64_t cur_mem_bytes = static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * 65536ULL;
       const uint64_t base_u64 = static_cast<uint64_t>(base_addr);
       const uint64_t next_u64 = static_cast<uint64_t>(next);
       if (base_u64 > cur_mem_bytes || next_u64 > static_cast<uint64_t>(UINT32_MAX) - base_u64) return nullptr;
+      // Guard against expanding past this arena's owned range into trailing arenas/regions.
+      if (max_capacity_ == 0) {
+        const uint64_t cap_u64 = static_cast<uint64_t>(capacity_);
+        if (cap_u64 <= cur_mem_bytes - base_u64 && base_u64 + cap_u64 < cur_mem_bytes) {
+          return nullptr;
+        }
+      }
       const uint64_t end_u64 = base_u64 + next_u64;
       if (end_u64 > cur_mem_bytes) {
         const uint64_t diff = end_u64 - cur_mem_bytes;
@@ -103,10 +124,16 @@ class Arena {
         if (__builtin_wasm_memory_grow(0, static_cast<int32_t>(pages)) < 0) return nullptr;
         const uint64_t new_mem_bytes = static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * 65536ULL;
         if (new_mem_bytes < base_u64) return nullptr;
-        const uint64_t avail = new_mem_bytes - base_u64;
+        uint64_t avail = new_mem_bytes - base_u64;
+        if (max_capacity_ > 0 && avail > static_cast<uint64_t>(max_capacity_)) {
+          avail = static_cast<uint64_t>(max_capacity_);
+        }
         capacity_ = static_cast<size_t>(avail > static_cast<uint64_t>(SIZE_MAX) ? static_cast<uint64_t>(SIZE_MAX) : avail);
       } else {
-        const uint64_t avail = cur_mem_bytes - base_u64;
+        uint64_t avail = cur_mem_bytes - base_u64;
+        if (max_capacity_ > 0 && avail > static_cast<uint64_t>(max_capacity_)) {
+          avail = static_cast<uint64_t>(max_capacity_);
+        }
         capacity_ = static_cast<size_t>(avail > static_cast<uint64_t>(SIZE_MAX) ? static_cast<uint64_t>(SIZE_MAX) : avail);
       }
       if (next > capacity_) return nullptr;
@@ -130,6 +157,7 @@ class Arena {
   uint8_t* base_;
   size_t cursor_;
   size_t capacity_;
+  size_t max_capacity_;
   bool allow_wasm_grow_;
 };
 

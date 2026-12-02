@@ -151,10 +151,11 @@ jobs:
           '
         env:
           SHA: ${{ inputs.sha }}
-      # Gate E stays UNMEASURED on its other axes, so its exit code is informational here.
+      # Enforce Gate E exit code so Gate E failures fail the workflow.
       - name: Gate E with measured re-executability
-        run: node tools/validation/public-benchmark/run-gate-e-live.mjs --reexec "$RUNNER_TEMP/reexec/summary.json" || true
+        run: node tools/validation/public-benchmark/run-gate-e-live.mjs --reexec "$RUNNER_TEMP/reexec/summary.json"
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: humaneval-reexec-${{ inputs.sha }}
           path: |

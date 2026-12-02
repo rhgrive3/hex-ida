@@ -75,6 +75,36 @@ inline bool is_fp_cond_select(uint32_t w) {
   return (w & 0x5f200c00u) == 0x1e200c00u;
 }
 
+// Returns true when an instruction classified under kKillLowRegKinds writes
+// an FP/SIMD destination register (sN/dN/hN/vN) rather than a GPR (wN/xN).
+inline bool writes_fp_dest_reg(uint32_t w, uint8_t kind) {
+  if (kind == HEX_ARM64_KIND_CSEL) {
+    return is_fp_cond_select(w);
+  }
+  if (kind == HEX_ARM64_KIND_MOVIMM) {
+    // FMOV (immediate): writes sN/dN/hN.
+    return (w & 0x5f201c00u) == 0x1e201000u;
+  }
+  if (kind == HEX_ARM64_KIND_FCONV) {
+    // FP 1-source (FMOV dN, dM; FCVT; FRINT*; etc.) and scalar SIMD FCVT write FP/SIMD.
+    if ((w & 0x5f207c00u) == 0x1e204000u || (w & 0xdf3ffc00u) == 0x5e21d800u) {
+      return true;
+    }
+    // FP <-> fixed-point (bit21 == 0): opcode 2 (SCVTF) & 3 (UCVTF) write FP; 0/1 write GPR.
+    if ((w & 0x5f200000u) == 0x1e000000u) {
+      const uint32_t opcode = (w >> 16) & 7u;
+      return opcode == 2u || opcode == 3u;
+    }
+    // FP <-> integer (bit21 == 1): opcode 2 (SCVTF), 3 (UCVTF), 7 (FMOV dN, xN) write FP;
+    // opcode 0, 1, 4, 5 (FCVT*S/U) and 6 (FMOV xN, dN / FJCVTZS) write GPR.
+    if ((w & 0x5f20fc00u) == 0x1e200000u) {
+      const uint32_t opcode = (w >> 16) & 7u;
+      return opcode == 2u || opcode == 3u || opcode == 7u;
+    }
+  }
+  return false;
+}
+
 inline uint32_t transfer_scale_inline(uint32_t w) {
   const uint32_t size = (w >> 30) & 3u;
   const bool vector = ((w >> 26) & 1u) != 0u;
@@ -629,7 +659,7 @@ void scan_chunk_impl(
             static_cast<int64_t>(static_cast<int32_t>(((w >> 5) & 0x7ffffu) << 13) >> 13) * 4LL;
         emit_ref(pc, pc + static_cast<uint64_t>(delta), 1u);
       }
-      if (!is_prefetch_literal(w)) {
+      if (!is_prefetch_literal(w) && ((w >> 26) & 1u) == 0u) {
         const uint32_t rb = 1u << (w & 0x1fu);
         active_page_mask &= ~rb;
         active_fallback_mask &= ~rb;
@@ -691,7 +721,7 @@ void scan_chunk_impl(
     }
 
     if (((kKillLowRegKinds >> kind) & 1u) != 0u) {
-      if ((kind != HEX_ARM64_KIND_CSEL || !is_fp_cond_select(w)) && !is_prefetch_literal(w)) {
+      if (!writes_fp_dest_reg(w, kind) && !is_prefetch_literal(w)) {
         const uint32_t rb = 1u << (w & 0x1fu);
         active_page_mask &= ~rb;
         active_fallback_mask &= ~rb;

@@ -119,7 +119,7 @@ void test_bcond_lslv_asrv_div_sp_prfm_ldnp_fcvtau_cas_csel() {
              words, 18u, 0x100002000ULL, "review_regressions", 18u, 0u,
              arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
   assert_parens_balanced(txt, len);
-  assert(contains(txt, len, "if (!(1)) {"));
+  assert(!contains(txt, len, "if (!(1))") && !contains(txt, len, "if (1)"));
   assert(contains(txt, len, "x0 = (uint64)((int64_t)x0 >> (x1 & 63));"));
   assert(contains(txt, len, "x0 = (uint32_t)((int32_t)x0 >> (x1 & 31));"));
   assert(contains(txt, len, "((uint32_t)x1 != 0 ?"));
@@ -3005,6 +3005,190 @@ void test_wasm_quality_tracks_b_c_e() {
 }
 
 
+void test_swarm1_audit_fixes() {
+  static uint8_t buf[1536u * 1024u];
+  static uint8_t scratch_buf[2560u * 1024u];
+  hex::Arena arena;
+  hex::Arena scratch;
+  arena.init_fixed(buf, sizeof(buf));
+  scratch.init_fixed(scratch_buf, sizeof(scratch_buf));
+  hex::decompiler::passes::set_general_scratch_arena(&scratch);
+  const char* txt = nullptr;
+  uint32_t len = 0u;
+  const HexLineMapEntry* lm = nullptr;
+  uint32_t lm_cnt = 0u;
+  constexpr uint32_t kRet = 0xD65F03C0u;
+
+  // (1) AAPCS64 x8 (sret) live-in parameter instead of `uint64 x8 = 0;`
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xF9000100u,  // str x0, [x8]
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 2u, 0x1000E0000ULL, "aapcs_sret_fn", 13u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "void *sret"));
+    assert(contains(txt, len, "x8 = (uintptr_t)sret"));
+    assert(!contains(txt, len, "x8 = 0"));
+  }
+
+  // (2) AAPCS64 (x0, x1) pair return: preserve x1 before return x0
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD2800020u,  // mov x0, #1
+      0xD2800041u,  // mov x1, #2
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 3u, 0x1000E0100ULL, "aapcs_pair_ret", 14u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "(void)x1; /* ret_pair: (x0, x1) */"));
+    assert(contains(txt, len, "return x0;"));
+  }
+
+  // (3) MRS TPIDR_EL0 emits __builtin_thread_pointer() instead of 0ULL
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0xD53BD040u,  // mrs x0, tpidr_el0
+      kRet,
+    };
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 2u, 0x1000E0200ULL, "mrs_tpidr_fn", 12u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "__builtin_thread_pointer()"));
+    assert(!contains(txt, len, "x0 = 0ULL;"));
+  }
+
+  // (4) Unknown instruction invalidates ADRP tracking & marks loss flag
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x90000008u,  // adrp x8, #0x1000E0000
+      0x04000000u,  // unknown/unallocated insn
+      0xF9400900u,  // ldr x0, [x8, #0x10] (must NOT emit global_1000E0010)
+      kRet,
+    };
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 4u, 0x1000E0300ULL, "unk_adrp_inv", 12u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert((hex::decompiler::passes::get_general_loss_flags() & (1u << 3)) != 0u);
+    assert(!contains(txt, len, "global_1000E0010"));
+  }
+
+  // (5) Argument inference: do not truncate x4..x7 when x3 is unused
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x8B010000u,  // add x0, x0, x1
+      0x8B020000u,  // add x0, x0, x2
+      0x8B040000u,  // add x0, x0, x4 (x3 unused, x4 live-in!)
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 4u, 0x1000E0400ULL, "sparse_x4_arg", 13u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "uint64 a5"));
+    assert(contains(txt, len, "x4 = a5"));
+  }
+
+  // (6) Linear-index ADRP tracking: invalidate x19..x28 across CFG joins
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x90000013u,  // 0x00: adrp x19, #0x1000E0000
+      0xB4000040u,  // 0x04: cbz x0, +8 (0x0C -> L_join)
+      0xAA0103F3u,  // 0x08: mov x19, x1 (overwrites x19 on fallthrough path)
+      0xF9400A60u,  // 0x0C: L_join: ldr x0, [x19, #0x10] (must NOT emit global_1000E0010)
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 5u, 0x1000E0500ULL, "adrp_x19_join", 13u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "global_1000E0010"));
+  }
+
+  // (7) Constant branch B.AL emits direct unconditional branch (no `if (1)` / `if (!(1))`)
+  {
+    arena.reset();
+    scratch.reset();
+    const uint32_t w[] = {
+      0x5400004Eu,  // 0x00: b.al +8 (0x08)
+      0xD2800C60u,  // 0x04: mov x0, #99 (dead)
+      0xD2800020u,  // 0x08: mov x0, #1
+      kRet,
+    };
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 4u, 0x1000E0600ULL, "bal_uncond", 10u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(!contains(txt, len, "if (1)"));
+    assert(!contains(txt, len, "if (!(1))"));
+  }
+
+  // (8) Switch >= 257 cases sets HEX_DECOMP_LOSS_UNSUPPORTED_INSN instead of silently truncating with lossFlags=0
+  {
+    arena.reset();
+    scratch.reset();
+    // 0x00: cmp w0, #299 (0x12B -> ec = 300 > 256)
+    // 0x04: b.hi +28 (0x20 -> default)
+    // 0x08: adr x9, +32 (0x28 -> table_va)
+    // 0x0C: ldr w10, [x9, x0, lsl #2]
+    // 0x10: add x10, x9, w10, sxtw
+    // 0x14: br x10
+    // 0x18: mov x0, #1; ret (case target at 0x18, offset -16 from table_va 0x28)
+    // 0x20: mov x0, #0; ret (default at 0x20)
+    static uint8_t ro_tbl[300 * 4];
+    for (uint32_t c = 0u; c < 300u; ++c) {
+      int32_t rel = -16;  // 0x1000E1028 + (-16) = 0x1000E1018
+      ro_tbl[c * 4u + 0u] = static_cast<uint8_t>(static_cast<uint32_t>(rel) & 0xFFu);
+      ro_tbl[c * 4u + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(rel) >> 8u) & 0xFFu);
+      ro_tbl[c * 4u + 2u] = static_cast<uint8_t>((static_cast<uint32_t>(rel) >> 16u) & 0xFFu);
+      ro_tbl[c * 4u + 3u] = static_cast<uint8_t>((static_cast<uint32_t>(rel) >> 24u) & 0xFFu);
+    }
+    const uint32_t w[] = {
+      0x7104AC1Fu,  // 0x00: cmp w0, #299
+      0x540000E8u,  // 0x04: b.hi +28 (0x20)
+      0x10000109u,  // 0x08: adr x9, +32 (0x28)
+      0xB860792Au,  // 0x0C: ldr w10, [x9, x0, lsl #2]
+      0x8B2AC12Au,  // 0x10: add x10, x9, w10, sxtw
+      0xD61F0140u,  // 0x14: br x10
+      0xD2800020u,  // 0x18: mov x0, #1
+      kRet,         // 0x1C: ret
+      0xD2800000u,  // 0x20: mov x0, #0
+      kRet,         // 0x24: ret
+    };
+    hex::decompiler::passes::set_general_rodata_slice(0x1000E1028ULL, ro_tbl, sizeof(ro_tbl));
+    hex::decompiler::passes::reset_general_loss_flags();
+    assert(hex::decompiler::passes::try_emit_arm64_general(
+               w, 10u, 0x1000E1000ULL, "big_switch_300", 14u, 0u,
+               arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
+    hex::decompiler::passes::clear_general_rodata_slice();
+    assert_parens_balanced(txt, len);
+    assert((hex::decompiler::passes::get_general_loss_flags() & (1u << 3)) != 0u);
+    hex::decompiler::passes::reset_general_loss_flags();
+  }
+
+  hex::decompiler::passes::set_general_scratch_arena(nullptr);
+}
+
 void test_p5_p6_p7_lane2_features() {
   // 1. P7: Stack canary removal + callee-saved spill removal
   {
@@ -3491,6 +3675,7 @@ int main() {
   test_r5_fp_bitcast_guard_and_bl_passthrough_args();
   test_r5_advsimd_fmla_trn_st1_addl_shrn_shl_and_fp_guard();
   test_wasm_quality_tracks_b_c_e();
+  test_swarm1_audit_fixes();
   test_p5_p6_p7_lane2_features();
   test_w13_spilled_clang_o0_jumptable();
   std::puts("test_arm64_general_emit_native: PASS");
