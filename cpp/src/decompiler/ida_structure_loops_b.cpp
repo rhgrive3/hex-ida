@@ -462,8 +462,7 @@ static bool is_decl_32bit_int_var(const WorkRec* rs, uint32_t n, Str var) {
     if (c.find_c("*") >= 0 || c.find_c("[") >= 0) continue;
     if (!line_has_ident_token(c, var)) continue;
     if (starts_with_kw(c, "uint32_t") || starts_with_kw(c, "uint32") ||
-        starts_with_kw(c, "int32_t") || starts_with_kw(c, "int32") ||
-        starts_with_kw(c, "int") || c.starts_with_c("unsigned int ")) {
+        c.starts_with_c("unsigned int ")) {
       return true;
     }
   }
@@ -1665,9 +1664,12 @@ bool pass_inline_return_goto(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
     Str epilogue[8];
     uint32_t ep_len = 0u;
     uint32_t non_restore = 0u;
+    int32_t last_non_blank_ind = -1;
     while (nxt < rs.len && ep_len < 8u) {
       if (rs[nxt].blank || is_label_code(rs[nxt].code)) { ++nxt; continue; }
       const WorkRec& nr = rs[nxt];
+      if (last_non_blank_ind < 0) last_non_blank_ind = static_cast<int32_t>(nr.indent);
+      else if (static_cast<int32_t>(nr.indent) != last_non_blank_ind) break;
       if (nr.has_lits) break;
       if (is_simple_return_line(nr.code)) break;
       if (is_callee_restore(nr.code) || (is_void_cast_stmt(nr.code) && !has_side_effect_cond(nr.code))) {

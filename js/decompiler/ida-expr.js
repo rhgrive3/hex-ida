@@ -929,6 +929,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               if (uri == null || uri <= ri || uri > endRi) continue;
               const p = u.path;
               if (isLhs(p)) {
+                if (p.length !== 2) { rangeOk = false; break; }
                 const parent = p[p.length - 2];
                 if (parent.k === 'asg' && parent.op === '=') continue;
                 if (parent.k === 'asg' && ['+=', '-=', '*=', '&=', '|=', '^=', '<<='].includes(parent.op)) {
@@ -971,6 +972,22 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             }
 
             if (!rangeOk || readsInRange === 0 || cast32Reads === 0) { ri = endRi + 1; continue; }
+            let canReprint = true;
+            for (let k = ri + 1; k <= endRi && canReprint; k++) {
+              const kit = itemByRec0.get(recs[k]);
+              if (!kit) continue;
+              const touched = kit.st.kind === 'for'
+                ? (nodeContainsId(kit.st.init, vname) || nodeContainsId(kit.st.cond, vname) || nodeContainsId(kit.st.step, vname))
+                : nodeContainsId(kit.st.e, vname);
+              if (!touched) continue;
+              if (kit.st.kind === 'decl') {
+                if (!kit.decl || !(recs[k].code ?? '').includes('=')) canReprint = false;
+              } else {
+                const chk = printStatement(kit.st);
+                if (!chk) canReprint = false;
+              }
+            }
+            if (!canReprint) { ri = endRi + 1; continue; }
 
             let newName = null;
             while (splitSeq <= 16) {
@@ -999,12 +1016,29 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
             for (let k = ri + 1; k <= endRi; k++) {
               const kit = itemByRec0.get(recs[k]);
               if (!kit) continue;
+              let touched = false;
               if (kit.st.kind === 'for') {
-                renameIdInNode(kit.st.init, vname, newName);
-                renameIdInNode(kit.st.cond, vname, newName);
-                renameIdInNode(kit.st.step, vname, newName);
-              } else {
+                if (nodeContainsId(kit.st.init, vname)) { renameIdInNode(kit.st.init, vname, newName); touched = true; }
+                if (nodeContainsId(kit.st.cond, vname)) { renameIdInNode(kit.st.cond, vname, newName); touched = true; }
+                if (nodeContainsId(kit.st.step, vname)) { renameIdInNode(kit.st.step, vname, newName); touched = true; }
+              } else if (nodeContainsId(kit.st.e, vname)) {
                 renameIdInNode(kit.st.e, vname, newName);
+                touched = true;
+              }
+              if (!touched) continue;
+              if (kit.st.kind === 'decl' && kit.decl) {
+                const pr = print(kit.st.e);
+                if (pr && (recs[k].code ?? '').includes('=')) {
+                  recs[k].code = recs[k].code.replace(/=\s*.+;$/, `= ${pr};`);
+                  kit.decl.init = pr;
+                  splitChanged++;
+                }
+              } else {
+                const txt = printStatement(kit.st);
+                if (txt && txt !== recs[k].code) {
+                  recs[k].code = txt;
+                  splitChanged++;
+                }
               }
             }
 
@@ -1414,6 +1448,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       if (narrowed.has(name) || v.param || opaque.has(name) || opaquePtr.has(name) || addrTakenVars.has(name)) continue;
       if (!(isInt(v.type) && v.type.w === 64 && !v.type.s)) continue;
       if (/^(?:sp|stack_ptr|__)/.test(name)) continue;
+      if (v.rec && (containsWord(v.rec.code ?? '', 'static') || containsWord(v.rec.code ?? '', 'volatile'))) continue;
       const list = allUses.get(name);
       if (!list || !list.length) continue;
 
@@ -1425,6 +1460,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       for (const u of list) {
         const p = u.path;
         if (isLhs(p)) {
+          if (p.length !== 2) { ok = false; break; }
           const parent = p[p.length - 2];
           if (!(parent.k === 'asg' && parent.op === '=')) { ok = false; break; }
           continue;
@@ -1462,7 +1498,21 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       }
       if (!ok || reads === 0 || cast32Reads === 0) continue;
 
-      const useSigned = signedReads > 0 && unsignedReads === 0;
+      let useSigned = signedReads > 0 && unsignedReads === 0;
+      if (useSigned) {
+        const chkI32 = envWith([[name, I32]]);
+        if (v.init != null && !deadInit(name)) {
+          const declIt = items.find((it) => it.decl === v);
+          if (!declIt || !fitsSigned32(declIt.st.e, chkI32)) useSigned = false;
+        }
+        for (const u of list) {
+          if (!useSigned) break;
+          if (isLhs(u.path)) {
+            const parent = u.path[u.path.length - 2];
+            if (!fitsSigned32(parent.r, chkI32)) useSigned = false;
+          }
+        }
+      }
       const targetT = useSigned ? I32 : U32;
       const targetM = useSigned ? 'fitsSigned' : 'low';
       const before = envWith([]);
@@ -1471,9 +1521,11 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       for (const [prevName, prevMode] of narrowedMode) {
         for (const u of allUses.get(prevName) ?? []) {
           if (isLhs(u.path)) {
-            if (prevMode === 'fits') {
+            if (prevMode === 'fits' || prevMode === 'fitsSigned') {
               const parent = u.path[u.path.length - 2];
-              if (parent.k !== 'asg' || parent.op !== '=' || u.path.length !== 2 || !fits32(parent.r, after)) { safeWithPrev = false; break; }
+              const fitsOk = parent.k === 'asg' && parent.op === '=' && u.path.length === 2 &&
+                (prevMode === 'fits' ? fits32(parent.r, after) : fitsSigned32(parent.r, after));
+              if (!fitsOk) { safeWithPrev = false; break; }
             }
             continue;
           }

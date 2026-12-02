@@ -305,8 +305,10 @@ static void analyze_one_candidate(GlobalCtx& ctx, uint32_t ci) {
       for (uint32_t fi = 0u; fi < 4u; ++fi) {
         int32_t fn_pos = code.find_c(kMutexFns[fi]);
         if (fn_pos < 0) continue;
+        if (fn_pos > 0 && is_ident_char(code.p[fn_pos - 1])) continue;
         uint32_t p = static_cast<uint32_t>(fn_pos);
         while (p < code.n && is_ident_char(code.p[p])) ++p;
+        if (!code.slice(static_cast<uint32_t>(fn_pos), p).eq_c(kMutexFns[fi])) continue;
         while (p < code.n && is_ws(code.p[p])) ++p;
         if (p >= code.n || code.p[p] != '(') continue;
         int32_t cl = match_paren(code, p);
@@ -3372,8 +3374,8 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
         // Self-deref linked-list node step: `X = *(uint64 *)(X + f_off);`
         AVec<DerefCastSpan> rhs_spans;
         find_deref_and_cast_spans(a, asg_rhs, rhs_spans);
-        if (rhs_spans.len == 1u && rhs_spans[0].start == 0u && rhs_spans[0].end == asg_rhs.n &&
-            contains_ident(rhs_spans[0].operand, X)) {
+        if (rhs_spans.len == 1u && rhs_spans[0].is_deref && rhs_spans[0].start == 0u &&
+            rhs_spans[0].end == asg_rhs.n && contains_ident(rhs_spans[0].operand, X)) {
           uint32_t f_off = 0u;
           uint32_t f_sz = elem_size_of(rhs_spans[0].elem);
           if (f_sz == 8u && extract_const_offset_for_base(a, rhs_spans[0], X, f_off) && (f_off % 8u) == 0u) {
@@ -3545,10 +3547,27 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
             if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
               sb.push_c(a, "NULL");
             } else {
+              bool wrap_ri = false;
+              int32_t dp = 0;
+              for (uint32_t k = 0u; k < ri.n; ++k) {
+                char c = ri.p[k];
+                if (c == '(' || c == '[') ++dp;
+                else if (c == ')' || c == ']') --dp;
+                else if (dp == 0 && k > 0u) {
+                  if (c == '-' && k + 1u < ri.n && ri.p[k + 1u] == '>') { ++k; continue; }
+                  if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
+                      c == '&' || c == '|' || c == '^' || c == '<' || c == '>' ||
+                      c == '?' || c == ':' || c == ',' || c == '=') {
+                    wrap_ri = true;
+                    break;
+                  }
+                }
+              }
               sb.push_ch(a, '(');
               sb.push_str(a, sname);
-              sb.push_c(a, " *)");
+              sb.push_c(a, wrap_ri ? " *)(" : " *)");
               sb.push_str(a, ri);
+              if (wrap_ri) sb.push_ch(a, ')');
             }
             sb.push_ch(a, ';');
             set_rec_code(ctx, idx, sb.view());
@@ -3556,8 +3575,8 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
           }
           AVec<DerefCastSpan> rhs_spans;
           find_deref_and_cast_spans(a, asg_rhs, rhs_spans);
-          if (rhs_spans.len == 1u && rhs_spans[0].start == 0u && rhs_spans[0].end == asg_rhs.n &&
-              contains_ident(rhs_spans[0].operand, X)) {
+          if (rhs_spans.len == 1u && rhs_spans[0].is_deref && rhs_spans[0].start == 0u &&
+              rhs_spans[0].end == asg_rhs.n && contains_ident(rhs_spans[0].operand, X)) {
             uint32_t f_off = 0u;
             if (elem_size_of(rhs_spans[0].elem) == 8u &&
                 extract_const_offset_for_base(a, rhs_spans[0], X, f_off) && (f_off % 8u) == 0u) {
@@ -3636,12 +3655,29 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
           if (ri.eq_c("0") || ri.eq_c("0ULL") || ri.eq_c("NULL")) {
             sb.push_c(a, "NULL");
           } else {
-            // `ri` is verified above to be either a 64-bit integer param or PSRC_ALLOC (never float/double/<64-bit),
-            // so direct `(sname *)ri` is LP64 C11 legal without an intermediate `(uintptr_t)` cast.
+            // `ri` is verified above to be a 64-bit integer param, PSRC_ALLOC, or PSRC_ADDR (never float/double/<64-bit).
+            // Parenthesize non-unary expressions (e.g. `arr + 16`) so `(sname *)` binds to the whole address expression.
+            bool wrap_ri = false;
+            int32_t dp = 0;
+            for (uint32_t k = 0u; k < ri.n; ++k) {
+              char c = ri.p[k];
+              if (c == '(' || c == '[') ++dp;
+              else if (c == ')' || c == ']') --dp;
+              else if (dp == 0 && k > 0u) {
+                if (c == '-' && k + 1u < ri.n && ri.p[k + 1u] == '>') { ++k; continue; }
+                if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
+                    c == '&' || c == '|' || c == '^' || c == '<' || c == '>' ||
+                    c == '?' || c == ':' || c == ',' || c == '=') {
+                  wrap_ri = true;
+                  break;
+                }
+              }
+            }
             sb.push_ch(a, '(');
             sb.push_str(a, sname);
-            sb.push_c(a, " *)");
+            sb.push_c(a, wrap_ri ? " *)(" : " *)");
             sb.push_str(a, ri);
+            if (wrap_ri) sb.push_ch(a, ')');
           }
         }
         sb.push_ch(a, ';');

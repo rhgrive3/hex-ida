@@ -12801,15 +12801,21 @@ static void analyze_sp_promotion(
         }
         return;
       }
-      // LDR/STR unsigned imm / unscaled / reg-offset
-      if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200C00u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u) {
+      // LDR/STR unsigned imm / unscaled / pre-post / reg-offset
+      if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u) {
+        const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
+        const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
+        const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;
         const bool is_fp = ((w >> 26u) & 1u) != 0u;
         const uint32_t opc = (w >> 22u) & 3u;
         const bool is_load = is_fp ? ((opc & 1u) != 0u) : (opc != 0u);
         const uint32_t rn = (w >> 5u) & 31u;
         const uint32_t rt = w & 31u;
-        if (rn == reg) *out_reads = true;
-        if ((w & 0x3B200C00u) == 0x38200800u && ((w >> 16u) & 31u) == reg) *out_reads = true;
+        if (rn == reg) {
+          *out_reads = true;
+          if (!is_uoff && !is_regoff && (idx_mode == 1u || idx_mode == 3u)) *out_writes = true;
+        }
+        if (is_regoff && ((w >> 16u) & 31u) == reg) *out_reads = true;
         if (!is_fp && rt == reg) {
           if (is_load) *out_writes = true; else *out_reads = true;
         }
@@ -12830,8 +12836,9 @@ static void analyze_sp_promotion(
         }
         return;
       }
-      if (((w >> 5u) & 31u) == reg || ((w >> 16u) & 31u) == reg) *out_reads = true;
-      if ((w & 31u) == reg) *out_writes = true;
+      // Conservative fallback: treat Rn/Rm/Ra as read, and Rd/Rt as BOTH written and read (safe for STXR/CAS/SWP/etc.)
+      if (((w >> 5u) & 31u) == reg || ((w >> 16u) & 31u) == reg || ((w >> 10u) & 31u) == reg) *out_reads = true;
+      if ((w & 31u) == reg) { *out_writes = true; *out_reads = true; }
     };
     for (uint32_t j = 0u; j < word_count; ++j) {
       if (elide_sp_restore[j] == 0u) continue;
@@ -12842,7 +12849,12 @@ static void analyze_sp_promotion(
       uint32_t save_idx = word_count;
       for (int64_t bi = static_cast<int64_t>(j) - 1LL; bi >= 0LL; --bi) {
         const uint32_t ui = static_cast<uint32_t>(bi);
+        if (ctx.is_label && ctx.is_label[ui + 1u]) break;
         const uint32_t wb = words[ui];
+        // Stop at any control-flow boundary (B/BL/B.cond/CBZ/TBZ/RET/BR/BLR) to stay within same basic block
+        if ((wb & 0x7C000000u) == 0x14000000u || (wb & 0xFF000010u) == 0x54000000u ||
+            (wb & 0x7E000000u) == 0x34000000u || (wb & 0x7E000000u) == 0x36000000u ||
+            (wb & 0xFE000000u) == 0xD6000000u) break;
         if ((wb & 0xFFFFFFE0u) == 0x910003E0u && (wb & 31u) == xr) {
           if (sp_off[ui] == sp_off[j]) save_idx = ui;
           break;
@@ -12855,6 +12867,7 @@ static void analyze_sp_promotion(
       if (save_idx >= word_count) continue;
       bool dead_after = false;
       for (uint32_t fi = j + 1u; fi < word_count; ++fi) {
+        if (ctx.is_label && ctx.is_label[fi]) break;
         const uint32_t wf = words[fi];
         if ((wf & 0xFC000000u) == 0x14000000u || (wf & 0xFF000010u) == 0x54000000u ||
             (wf & 0x7E000000u) == 0x34000000u || (wf & 0x7E000000u) == 0x36000000u) break;
@@ -13073,7 +13086,11 @@ static void analyze_sp_promotion(
           if (((w >> 5u) & 31u) == reg && ((w >> 23u) & 3u) != 2u) return true;
           return !is_fp && is_load && ((w & 31u) == reg || ((w >> 10u) & 31u) == reg);
         }
-        if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200C00u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u) {
+        if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u) {
+          const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
+          const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
+          const uint32_t idx_mode = (!is_uoff && !is_regoff) ? ((w >> 10u) & 3u) : 0u;
+          if (!is_uoff && !is_regoff && (idx_mode == 1u || idx_mode == 3u) && ((w >> 5u) & 31u) == reg) return true;
           const bool is_fp = ((w >> 26u) & 1u) != 0u;
           const uint32_t opc = (w >> 22u) & 3u;
           const bool is_load = is_fp ? ((opc & 1u) != 0u) : (opc != 0u);
@@ -13082,6 +13099,65 @@ static void analyze_sp_promotion(
         if (((w & 0x1F800000u) == 0x11000000u || (w & 0x1F200000u) == 0x0B000000u || (w & 0x1F200000u) == 0x0B200000u) &&
             (w & 31u) == 31u) return false;
         return (w & 31u) == reg;
+      };
+      auto insn_reads_reg = [](uint32_t w, uint32_t reg) -> bool {
+        if (reg == 31u) {
+          // SP reads: ADD/SUB imm, ADD/SUB ext reg, LDP/STP, LDR/STR, atomics/SIMD LD/ST on Rn=31
+          if ((w & 0x1F800000u) == 0x11000000u || (w & 0x1FE00000u) == 0x0B200000u) {
+            return ((w >> 5u) & 31u) == 31u;
+          }
+          if ((w & 0x3A000000u) == 0x28000000u ||
+              (w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u) {
+            return ((w >> 5u) & 31u) == 31u;
+          }
+          if (((w & 0x3F000000u) == 0x08000000u || (w & 0x3FA07C00u) == 0x08A07C00u ||
+               (w & 0x3F208C00u) == 0x38200000u || (w & 0x3F20FC00u) == 0x38208000u ||
+               (w & 0xBFBF0000u) == 0x0C000000u || (w & 0xBFA00000u) == 0x0C800000u ||
+               (w & 0xBF9F0000u) == 0x0D000000u || (w & 0xBF800000u) == 0x0D800000u) &&
+              (((w >> 5u) & 31u) == 31u)) {
+            return true;
+          }
+          return false;
+        }
+        // BL / BLR: reads argument regs x0..x7 and BLR target Rn
+        if ((w & 0xFC000000u) == 0x94000000u ||
+            (w & 0xFFFFFC1Fu) == 0xD63F0000u || (w & 0xFFFFF81Fu) == 0xD63F081Fu || (w & 0xFFFFF800u) == 0xD73F0800u) {
+          return reg < 8u || (((w & 0xFC000000u) != 0x94000000u) && ((w >> 5u) & 31u) == reg);
+        }
+        // B / B.cond
+        if ((w & 0xFC000000u) == 0x14000000u || (w & 0xFF000010u) == 0x54000000u) return false;
+        // CBZ / CBNZ / TBZ / TBNZ
+        if ((w & 0x7E000000u) == 0x34000000u || (w & 0x7E000000u) == 0x36000000u) return (w & 31u) == reg;
+        // RET / BR
+        if ((w & 0xFFFFFC1Fu) == 0xD65F0000u) return reg == 0u || ((w >> 5u) & 31u) == reg;
+        if ((w & 0xFFFFFC1Fu) == 0xD61F0000u) return ((w >> 5u) & 31u) == reg;
+        // LDP / STP
+        if ((w & 0x3A000000u) == 0x28000000u) {
+          const bool is_fp = ((w >> 26u) & 1u) != 0u;
+          const bool is_load = ((w >> 22u) & 1u) != 0u;
+          if (((w >> 5u) & 31u) == reg) return true;
+          return !is_fp && !is_load && ((w & 31u) == reg || ((w >> 10u) & 31u) == reg);
+        }
+        // LDR / STR
+        if ((w & 0x3B000000u) == 0x39000000u || (w & 0x3B200000u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u) {
+          const bool is_uoff = ((w & 0x3B000000u) == 0x39000000u);
+          const bool is_regoff = (!is_uoff && (w & 0x3B200C00u) == 0x38200800u);
+          const bool is_fp = ((w >> 26u) & 1u) != 0u;
+          const uint32_t opc = (w >> 22u) & 3u;
+          const bool is_load = is_fp ? ((opc & 1u) != 0u) : (opc != 0u);
+          if (((w >> 5u) & 31u) == reg) return true;
+          if (is_regoff && ((w >> 16u) & 31u) == reg) return true;
+          return !is_fp && !is_load && (w & 31u) == reg;
+        }
+        // ADD / SUB imm
+        if ((w & 0x1F800000u) == 0x11000000u) return ((w >> 5u) & 31u) == reg;
+        // MOVZ / MOVN / MOVK, ADR / ADRP
+        if ((w & 0x1F800000u) == 0x12800000u || (w & 0x1F000000u) == 0x10000000u) {
+          return (w & 0x1F800000u) == 0x12800000u && ((w >> 29u) & 3u) == 3u && (w & 31u) == reg;
+        }
+        // Conservative fallback (covers ADD/SUB reg, logical, shifts, MADD/MSUB, atomics/STXR, etc.)
+        return ((w >> 5u) & 31u) == reg || ((w >> 16u) & 31u) == reg ||
+               ((w >> 10u) & 31u) == reg || (w & 31u) == reg;
       };
       for (uint32_t i = 0u; i < word_count; ++i) {
         if ((skip_insn && skip_insn[i] != 0u) || local_skip[i] != 0u) continue;
@@ -13103,7 +13179,8 @@ static void analyze_sp_promotion(
             if (xm < 31u && xm != xd) sub_idx = ui;
             break;
           }
-          if (insn_clobbers_reg(ws, xd)) break;
+          // Reject if any instruction between sub_idx and i clobbers xD or reads/modifies sp
+          if (insn_clobbers_reg(ws, xd) || insn_reads_reg(ws, 31u)) break;
         }
         if (sub_idx < word_count && out->reg_alloca_count < SpPromoState::kMaxRegAllocas) {
           uint32_t mov_idx = word_count;
@@ -13116,7 +13193,8 @@ static void analyze_sp_promotion(
               mov_idx = ui;
               break;
             }
-            if (insn_clobbers_reg(wm, xd)) break;
+            // Reject if any instruction between mov_idx and sub_idx clobbers OR reads xD
+            if (insn_clobbers_reg(wm, xd) || insn_reads_reg(wm, xd)) break;
           }
           if (mov_idx < word_count) {
             out->reg_allocas[out->reg_alloca_count++] = SpPromoState::RegAlloca{sub_idx, xd};
@@ -13126,20 +13204,21 @@ static void analyze_sp_promotion(
             continue;
           }
         }
-        // Case B: register-saved VLA scope SP restore (`MOV xS, sp; ...; MOV sp, xS`) where xS is never clobbered.
+        // Case B: register-saved VLA scope SP restore (`MOV xS, sp; ...; MOV sp, xS`)
+        // Strictly require xS is never clobbered AND never read by any instruction other than `MOV sp, xS`.
         uint32_t save_idx = word_count;
         uint32_t save_cnt = 0u;
-        bool clobbered = false;
+        bool unsafe_xs = false;
         for (uint32_t k = 0u; k < word_count; ++k) {
           if (k == i) continue;
           const uint32_t wk = words[k];
           if ((wk & 0xFFFFFFE0u) == 0x910003E0u && (wk & 31u) == xd) {
-            if (k < i) { save_idx = k; ++save_cnt; } else { clobbered = true; break; }
+            if (k < i) { save_idx = k; ++save_cnt; } else { unsafe_xs = true; break; }
             continue;
           }
-          if (insn_clobbers_reg(wk, xd)) { clobbered = true; break; }
+          if (insn_clobbers_reg(wk, xd) || insn_reads_reg(wk, xd)) { unsafe_xs = true; break; }
         }
-        if (!clobbered && save_cnt == 1u && save_idx < i) {
+        if (!unsafe_xs && save_cnt == 1u && save_idx < i) {
           local_skip[save_idx] = 1u;
           local_skip[i] = 1u;
         }

@@ -743,6 +743,7 @@ void TidyCtx::run_narrowing_passes() {
                 if (uri <= ri || uri > end_ri) continue;
                 const uint32_t* p = path_nodes.data + u.path_off;
                 if (is_lhs(p, u.path_len)) {
+                  if (u.path_len != 2u) { range_ok = false; break; }
                   const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
                   if (parent.kind == NK_ASG && parent.text.eq_c("=")) continue;
                   if (parent.kind == NK_ASG &&
@@ -790,6 +791,25 @@ void TidyCtx::run_narrowing_passes() {
                 ri = end_ri + 1u;
                 continue;
               }
+              // Pre-verify every affected item in (ri, end_ri] can be reprinted cleanly
+              bool can_reprint = true;
+              for (uint32_t k = ri + 1u; k <= end_ri && can_reprint; ++k) {
+                int32_t ki = item_idx_of_rec[k];
+                if (ki < 0) continue;
+                const StmtItem& kit = items[static_cast<uint32_t>(ki)];
+                const Stmt& kst = kit.st;
+                bool touched = (kst.kind == SK_FOR)
+                    ? (node_contains_id(pool, kst.e, v.name) || node_contains_id(pool, kst.b, v.name) || node_contains_id(pool, kst.c, v.name))
+                    : node_contains_id(pool, kst.e, v.name);
+                if (!touched) continue;
+                if (kst.kind == SK_DECL) {
+                  if (kit.decl_vid < 0 || rec_code[k].find_char('=') < 0) can_reprint = false;
+                } else {
+                  StrBuf chk_sb;
+                  if (!print_statement(pool, kst, chk_sb) || chk_sb.view().empty()) can_reprint = false;
+                }
+              }
+              if (!can_reprint) { ri = end_ri + 1u; continue; }
 
               // Choose fresh non-colliding name `v_w1`, `v_w2`, ...
               Str new_name{nullptr, 0u};
@@ -838,17 +858,47 @@ void TidyCtx::run_narrowing_passes() {
               start_it.st.e = rhs_node;
               start_it.decl_vid = static_cast<int32_t>(new_vid);
 
-              // Rename `v.name` -> `new_name` in all items in (ri, end_ri]
+              // Rename `v.name` -> `new_name` in all items in (ri, end_ri] and sync rec_code[k]
               for (uint32_t k = ri + 1u; k <= end_ri; ++k) {
                 int32_t ki = item_idx_of_rec[k];
                 if (ki < 0) continue;
-                Stmt& kst = items[static_cast<uint32_t>(ki)].st;
+                StmtItem& kit = items[static_cast<uint32_t>(ki)];
+                Stmt& kst = kit.st;
+                bool touched = false;
                 if (kst.kind == SK_FOR) {
-                  if (kst.e != kNoNode) rename_id_in_node(pool, kst.e, v.name, new_name);
-                  if (kst.b != kNoNode) rename_id_in_node(pool, kst.b, v.name, new_name);
-                  if (kst.c != kNoNode) rename_id_in_node(pool, kst.c, v.name, new_name);
-                } else if (kst.e != kNoNode) {
+                  if (kst.e != kNoNode && node_contains_id(pool, kst.e, v.name)) { rename_id_in_node(pool, kst.e, v.name, new_name); touched = true; }
+                  if (kst.b != kNoNode && node_contains_id(pool, kst.b, v.name)) { rename_id_in_node(pool, kst.b, v.name, new_name); touched = true; }
+                  if (kst.c != kNoNode && node_contains_id(pool, kst.c, v.name)) { rename_id_in_node(pool, kst.c, v.name, new_name); touched = true; }
+                } else if (kst.e != kNoNode && node_contains_id(pool, kst.e, v.name)) {
                   rename_id_in_node(pool, kst.e, v.name, new_name);
+                  touched = true;
+                }
+                if (!touched) continue;
+                if (kst.kind == SK_DECL && kit.decl_vid >= 0) {
+                  Str pr = print_expr_str(pool, kst.e);
+                  int32_t eq = rec_code[k].find_char('=');
+                  if (!pr.empty() && eq >= 0) {
+                    StrBuf rsb;
+                    rsb.push_str(arena, rec_code[k].slice(0u, static_cast<uint32_t>(eq)));
+                    rsb.push_c(arena, "= ");
+                    rsb.push_str(arena, pr);
+                    rsb.push_ch(arena, ';');
+                    if (arena.oom) return;
+                    rec_code[k] = rsb.view();
+                    rec_dirty[k] |= HEX_EXPR_EF_CODE;
+                    vars[static_cast<uint32_t>(kit.decl_vid)].init_str = pr;
+                    ++changed;
+                  }
+                } else {
+                  StrBuf rsb;
+                  if (print_statement(pool, kst, rsb)) {
+                    Str txt = rsb.view();
+                    if (!txt.empty() && !txt.eq(rec_code[k])) {
+                      rec_code[k] = txt;
+                      rec_dirty[k] |= HEX_EXPR_EF_CODE;
+                      ++changed;
+                    }
+                  }
                 }
               }
 
@@ -1086,6 +1136,11 @@ void TidyCtx::run_narrowing_passes() {
       if (v.narrowed_mode != NM_NONE || v.param || opaque.has(vid) || opaque_ptr.has(vid) || addr_taken.has(vid)) continue;
       if (!(is_int(v.type) && v.type.w == 64u && !v.type.s)) continue;
       if (is_sp_or_dunder(v.name) || use_head[vid] == kNoNode) continue;
+      if (v.rec_idx >= 0 && static_cast<uint32_t>(v.rec_idx) < rec_count) {
+        Str dcode = rec_code[static_cast<uint32_t>(v.rec_idx)];
+        if (code_has_ident_word(dcode, Str{"static", 6u}) ||
+            code_has_ident_word(dcode, Str{"volatile", 8u})) continue;
+      }
 
       bool ok = true;
       uint32_t reads = 0u;
@@ -1096,6 +1151,7 @@ void TidyCtx::run_narrowing_passes() {
         const UseEntry& u = all_uses[ui];
         const uint32_t* p = path_nodes.data + u.path_off;
         if (is_lhs(p, u.path_len)) {
+          if (u.path_len != 2u) { ok = false; break; }
           const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
           if (!(parent.kind == NK_ASG && parent.text.eq_c("="))) { ok = false; break; }
           continue;
@@ -1134,7 +1190,23 @@ void TidyCtx::run_narrowing_passes() {
       }
       if (!ok || reads == 0u || cast32_reads == 0u) continue;
 
-      const bool use_signed = (signed_reads > 0u && unsigned_reads == 0u);
+      bool use_signed = (signed_reads > 0u && unsigned_reads == 0u);
+      if (use_signed) {
+        EnvOverride chk_i32{static_cast<int32_t>(vid), kI32, nullptr, kUnknown};
+        if (v.has_init && !dead_init(vid)) {
+          if (v.decl_item_idx < 0 || !fits_signed32(items[static_cast<uint32_t>(v.decl_item_idx)].st.e, &chk_i32)) {
+            use_signed = false;
+          }
+        }
+        for (uint32_t ui = use_head[vid]; ui != kNoNode && use_signed; ui = use_next[ui]) {
+          const UseEntry& u = all_uses[ui];
+          const uint32_t* p = path_nodes.data + u.path_off;
+          if (is_lhs(p, u.path_len)) {
+            const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
+            if (!fits_signed32(parent.b, &chk_i32)) use_signed = false;
+          }
+        }
+      }
       const Type target_t = use_signed ? kI32 : kU32;
       const NarrowMode target_m = use_signed ? NM_FITS_SIGNED : NM_LOW;
       EnvOverride after{static_cast<int32_t>(vid), target_t, nullptr, kUnknown};
@@ -1146,10 +1218,11 @@ void TidyCtx::run_narrowing_passes() {
           const UseEntry& u = all_uses[ui];
           const uint32_t* p = path_nodes.data + u.path_off;
           if (is_lhs(p, u.path_len)) {
-            if (pm == NM_FITS) {
+            if (pm == NM_FITS || pm == NM_FITS_SIGNED) {
               const ExprNode& parent = pool.nodes[p[u.path_len - 2u]];
-              if (!(parent.kind == NK_ASG && parent.text.eq_c("=") && u.path_len == 2u &&
-                    fits32(parent.b, &after))) { safe_prev = false; break; }
+              bool fits_ok = (parent.kind == NK_ASG && parent.text.eq_c("=") && u.path_len == 2u) &&
+                             (pm == NM_FITS ? fits32(parent.b, &after) : fits_signed32(parent.b, &after));
+              if (!fits_ok) { safe_prev = false; break; }
             }
           } else {
             if (!read_safe(p, u.path_len, u.item_idx, nullptr, &after, pm)) { safe_prev = false; break; }

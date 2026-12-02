@@ -780,8 +780,10 @@ Str drop_redundant_libc_casts(VolatileArena& a, Str code, const AVec<ExistingPtr
     for (uint32_t fi = 0u; fi < 4u; ++fi) {
       int32_t fn_pos = code.find_c(kMutexFns[fi]);
       if (fn_pos < 0) continue;
+      if (fn_pos > 0 && is_ident_char(code.p[fn_pos - 1])) continue;
       uint32_t p = static_cast<uint32_t>(fn_pos);
       while (p < code.n && is_ident_char(code.p[p])) ++p;
+      if (!code.slice(static_cast<uint32_t>(fn_pos), p).eq_c(kMutexFns[fi])) continue;
       while (p < code.n && is_ws(code.p[p])) ++p;
       if (p >= code.n || code.p[p] != '(') continue;
       int32_t cl = match_paren(code, p);

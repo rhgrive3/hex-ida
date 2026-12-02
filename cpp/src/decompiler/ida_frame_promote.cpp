@@ -171,6 +171,44 @@ static bool match_case0(Str code) {
   return false;
 }
 
+static bool is_fp_reg_name(Str reg) {
+  return reg.eq_c("x29") || reg.eq_c("fp");
+}
+
+static bool is_reg_mutated_or_addr_taken(Str code, Str reg) {
+  if (reg.empty() || code.n < reg.n + 1u) return false;
+  for (uint32_t p = 0u; p + reg.n <= code.n; ++p) {
+    if (!bytes_eq(code.p + p, reg.p, reg.n)) continue;
+    bool lb = (p == 0u || !is_ident_char(code.p[p - 1u]));
+    bool rb = (p + reg.n == code.n || !is_ident_char(code.p[p + reg.n]));
+    if (!lb || !rb) continue;
+    // Preceding `&` (not `&&`), `++`, `--`
+    uint32_t b = p;
+    while (b > 0u && is_ws(code.p[b - 1u])) --b;
+    if (b > 0u) {
+      if (code.p[b - 1u] == '&' && (b < 2u || code.p[b - 2u] != '&')) return true;
+      if (b >= 2u && ((code.p[b - 2u] == '+' && code.p[b - 1u] == '+') ||
+                      (code.p[b - 2u] == '-' && code.p[b - 1u] == '-'))) return true;
+    }
+    // Following `=` (not `==`), `++`, `--`, `[+-*/%&|^]=`, `<<=`, `>>=`
+    uint32_t a = p + reg.n;
+    while (a < code.n && is_ws(code.p[a])) ++a;
+    if (a < code.n) {
+      char ch = code.p[a];
+      if (ch == '=' && (a + 1u >= code.n || code.p[a + 1u] != '=')) return true;
+      if (a + 1u < code.n) {
+        char ch2 = code.p[a + 1u];
+        if ((ch == '+' && ch2 == '+') || (ch == '-' && ch2 == '-')) return true;
+        if ((ch == '+' || ch == '-' || ch == '*' || ch == '/' ||
+             ch == '%' || ch == '&' || ch == '|' || ch == '^') && ch2 == '=') return true;
+      }
+      if (a + 2u < code.n && (ch == '<' || ch == '>') &&
+          code.p[a + 1u] == ch && code.p[a + 2u] == '=') return true;
+    }
+  }
+  return false;
+}
+
 static bool match_sp_restore_reg_stmt(Str code, Str* out_reg) {
   Str dst{}, rhs{};
   if (!match_assign_stmt(code, &dst, &rhs)) return false;
@@ -652,7 +690,7 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
       continue;
     }
     Str rreg{};
-    if (match_sp_restore_reg_stmt(code, &rreg) && rreg.eq_c("x29") && ends_with_return(recs, i)) {
+    if (match_sp_restore_reg_stmt(code, &rreg) && is_fp_reg_name(rreg) && ends_with_return(recs, i)) {
       continue;
     }
     if (has_sp_mut_outside_deref(a, code)) {
@@ -768,7 +806,7 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
       } else if (contains_cstr(r.code, "sp", 2u)) {
         Str fn{};
         int64_t foff = 0;
-        if (match_fp_def(r.code, &fn, &foff) && fn.eq_c("x29")) {
+        if (match_fp_def(r.code, &fn, &foff) && is_fp_reg_name(fn)) {
           has_fp_delta = true;
           fp_x29_delta = cur_d - foff;
         }
@@ -788,7 +826,7 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
     }
     Str rreg{};
     if (contains_cstr(r.code, "sp", 2u) && match_sp_restore_reg_stmt(r.code, &rreg)) {
-      if (!has_fp_delta || !rreg.eq_c("x29") || !ends_with_return(recs, i)) return false;
+      if (!has_fp_delta || !is_fp_reg_name(rreg) || !ends_with_return(recs, i)) return false;
       (*out_delta)[i] = cur_d;
       cur_d = fp_x29_delta;
       r.frame_adjust = 1u;
@@ -813,7 +851,7 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
     if (contains_cstr(r.code, "sp", 2u) && !has_fp_delta) {
       Str fn{};
       int64_t foff = 0;
-      if (match_fp_def(r.code, &fn, &foff) && fn.eq_c("x29")) {
+      if (match_fp_def(r.code, &fn, &foff) && is_fp_reg_name(fn)) {
         has_fp_delta = true;
         fp_x29_delta = cur_d - foff;
       }
@@ -2412,6 +2450,8 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
   int64_t main_d = 0;
   bool oom = false;
   AVec<InlineSpStrip> inline_sp_strips{};
+  AVec<uint32_t> noop_sp_restores{};
+  AVec<uint32_t> dead_noop_sp_saves{};
 
   if (has_unstructured) {
     if (!compute_constant_frame_deltas(a, recs, body_indent, &delta, &main_d, &inline_sp_strips, &oom)) {
@@ -2449,27 +2489,7 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
       *out_reg = rt;
       return true;
     };
-    auto match_mutated_lhs = [](Str code, Str* out_reg) -> bool {
-      uint32_t p = 0u;
-      while (p < code.n && is_ws(code.p[p])) ++p;
-      if (p >= code.n || !is_ident_start(code.p[p])) return false;
-      uint32_t s = p;
-      while (p < code.n && is_ident_char(code.p[p])) ++p;
-      Str id{code.p + s, p - s};
-      while (p < code.n && is_ws(code.p[p])) ++p;
-      if (p >= code.n) return false;
-      if (code.p[p] == '=' && (p + 1u >= code.n || code.p[p + 1u] != '=')) { *out_reg = id; return true; }
-      if (p + 1u < code.n &&
-          ((code.p[p] == '+' && code.p[p + 1u] == '+') ||
-           (code.p[p] == '-' && code.p[p + 1u] == '-') ||
-           ((code.p[p] == '+' || code.p[p] == '-' || code.p[p] == '*' || code.p[p] == '/' ||
-             code.p[p] == '%' || code.p[p] == '&' || code.p[p] == '|' || code.p[p] == '^') &&
-            code.p[p + 1u] == '='))) {
-        *out_reg = id;
-        return true;
-      }
-      return false;
-    };
+
     int64_t D = 0;
     for (uint32_t i = 0u; i < recs.len; ++i) {
       WorkRec& r = recs[i];
@@ -2518,11 +2538,11 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
           if (sidx >= 0 && sp_saves[static_cast<uint32_t>(sidx)].D == D &&
               sp_saves[static_cast<uint32_t>(sidx)].depth == stack.len) {
             r.frame_adjust = 1u;
-            r.removed = 1u;
+            if (!noop_sp_restores.push(a, i)) return -HEX_ERR_OOM;
             continue;
           }
           if (sidx >= 0 && sp_saves[static_cast<uint32_t>(sidx)].depth == 0u &&
-              restore_reg.eq_c("x29") && ends_with_return(recs, i)) {
+              is_fp_reg_name(restore_reg) && ends_with_return(recs, i)) {
             D = sp_saves[static_cast<uint32_t>(sidx)].D;
             r.frame_adjust = 1u;
             if (stack.len > 0u) stack[stack.len - 1u].returned = true;
@@ -2561,14 +2581,10 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
         }
       }
       if (sp_saves.len > 0u && !is_decl(r) && !is_save_line) {
-        Str wreg{};
-        if (match_mutated_lhs(r.code, &wreg)) {
-          for (uint32_t si = sp_saves.len; si > 0u; --si) {
-            if (sp_saves[si - 1u].reg.eq(wreg)) {
-              sp_saves[si - 1u] = sp_saves[sp_saves.len - 1u];
-              --sp_saves.len;
-              break;
-            }
+        for (uint32_t si = sp_saves.len; si > 0u; --si) {
+          if (is_reg_mutated_or_addr_taken(r.code, sp_saves[si - 1u].reg)) {
+            sp_saves[si - 1u] = sp_saves[sp_saves.len - 1u];
+            --sp_saves.len;
           }
         }
       }
@@ -2843,11 +2859,16 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
           while (eq_at < r.code.n && r.code.p[eq_at] != '=') ++eq_at;
           if (eq_at < r.code.n && r.code.n > 0u && r.code.p[r.code.n - 1u] == ';') {
             Str rhs_clean = strip_casts_and_parens(Str{r.code.p + eq_at + 1u, r.code.n - eq_at - 2u});
-            if (!rhs_clean.empty() && match_exact_base_arg(rhs_clean, bname) &&
-                is_reg_dead_after_in_block(recs, idx + 1u, target_reg, r.indent, body_indent, static_cast<int32_t>(idx))) {
-              r.removed = 1u;
-              r.folded_removed = 1u;
-              continue;
+            if (!rhs_clean.empty() && match_exact_base_arg(rhs_clean, bname)) {
+              for (uint32_t ni = 0u; ni < noop_sp_restores.len; ++ni) recs[noop_sp_restores[ni]].removed = 1u;
+              bool reg_dead = is_reg_dead_after_in_block(recs, idx + 1u, target_reg, r.indent, body_indent, static_cast<int32_t>(idx));
+              for (uint32_t ni = 0u; ni < noop_sp_restores.len; ++ni) recs[noop_sp_restores[ni]].removed = 0u;
+              if (reg_dead) {
+                r.removed = 1u;
+                r.folded_removed = 1u;
+                if (noop_sp_restores.len > 0u && !dead_noop_sp_saves.push(a, idx)) return -HEX_ERR_OOM;
+                continue;
+              }
             }
           }
 
@@ -4323,14 +4344,32 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
     }
   }
 
+  bool other_sp_left = false;
+  for (uint32_t i = 0u; i < recs.len; ++i) {
+    const WorkRec& x = recs[i];
+    if (fp_x29.valid && static_cast<int32_t>(i) == fp_x29.def_idx) continue;
+    if (!x.removed && !x.frame_adjust && !is_decl(x) &&
+        contains_cstr(x.code, "sp", 2u) && has_ident_word(x.code, str_c("sp"))) {
+      other_sp_left = true;
+      break;
+    }
+  }
+
   // fpDead check
   if (fp_x29.valid) {
     Str fp_name = str_c("x29");
     bool dead = true;
     for (uint32_t i = 0u; i < recs.len; ++i) {
       const WorkRec& x = recs[i];
-      if (static_cast<int32_t>(i) == fp_x29.def_idx || is_decl(x) || x.removed || x.frame_adjust) continue;
+      if (static_cast<int32_t>(i) == fp_x29.def_idx || is_decl(x) || x.removed) continue;
       if (!contains_cstr(x.code, "x29", 3u) || !has_ident_word(x.code, fp_name)) continue;
+      if (x.frame_adjust) {
+        if (other_sp_left) {
+          dead = false;
+          break;
+        }
+        continue;
+      }
       if (!is_fp_restore_line(x.code, fp_name) && !is_fp_entry_save_line(x.code, fp_name)) {
         bool only_inline_lhs = false;
         for (uint32_t si = 0u; si < inline_sp_strips.len; ++si) {
@@ -4365,6 +4404,11 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
         contains_cstr(x.code, "sp", 2u) && has_ident_word(x.code, str_c("sp"))) {
       sp_left = true;
       break;
+    }
+  }
+  if (sp_left && dead_noop_sp_saves.len > 0u) {
+    for (uint32_t si = 0u; si < dead_noop_sp_saves.len; ++si) {
+      recs[dead_noop_sp_saves[si]].removed = 0u;
     }
   }
 

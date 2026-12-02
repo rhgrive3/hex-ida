@@ -204,10 +204,12 @@ function hexIntrinsicHelperDef(name) {
     if (/\bZ\b/.test(condExpr)) flags.push('int Z = (!unord && fa == fb);');
     if (/\bC\b/.test(condExpr)) flags.push('int C = (unord || fa >= fb);');
     if (/\bV\b/.test(condExpr)) flags.push('int V = unord;');
-    const flagStr = flags.length ? ` ${flags.join(' ')}` : '';
+    if (flags.length === 0) {
+      return `static inline int ${name}(uint64_t a __attribute__((unused)), uint64_t b __attribute__((unused))) { return ${condExpr}; }`;
+    }
     const uaInit = is32 ? '(uint32_t)a' : 'a';
     const ubInit = is32 ? '(uint32_t)b' : 'b';
-    return `static inline int ${name}(uint64_t a, uint64_t b) { union { ${ut} u; ${ft} f; } ua = { ${uaInit} }, ub = { ${ubInit} }; ${ft} fa = ua.f, fb = ub.f; int unord = (fa != fa || fb != fb);${flagStr} return ${condExpr}; }`;
+    return `static inline int ${name}(uint64_t a, uint64_t b) { union { ${ut} u; ${ft} f; } ua = { ${uaInit} }, ub = { ${ubInit} }; ${ft} fa = ua.f, fb = ub.f; int unord = (fa != fa || fb != fb); ${flags.join(' ')} return ${condExpr}; }`;
   }
   const m = /^__arm64_nzcv_(add|sub|and)_([a-z]+)_(8|16|32|64)$/.exec(name);
   if (!m) return null;
@@ -226,8 +228,11 @@ function hexIntrinsicHelperDef(name) {
   const needZ = /\bZ\b/.test(condExpr);
   const needC = /\bC\b/.test(condExpr);
   const needV = /\bV\b/.test(condExpr);
+  const emitN = needN || bits === '8' || bits === '16';
+  const needR = emitN || needZ || (needC && op === 'add') || (needV && op !== 'and');
+  const needUaUb = needR || (needC && op === 'sub');
   const flags = [];
-  if (needN || bits === '8' || bits === '16') {
+  if (emitN) {
     flags.push(`int N${needN ? '' : ' __attribute__((unused))'} = (r >> ${shift}) & ${one};`);
   }
   if (needZ) flags.push(`int Z = (r == ${zero});`);
@@ -244,7 +249,15 @@ function hexIntrinsicHelperDef(name) {
     );
   }
   const opExpr = op === 'add' ? 'ua + ub' : op === 'sub' ? 'ua - ub' : 'ua & ub';
-  return `static inline int ${name}(uint64_t a, uint64_t b) { ${ut} ua = ${uaInit}, ub = ${ubInit}; ${ut} r = ${opExpr}; ${flags.join(' ')} return ${condExpr}; }`;
+  const bodyParts = [];
+  if (needUaUb) bodyParts.push(`${ut} ua = ${uaInit}, ub = ${ubInit};`);
+  if (needR) bodyParts.push(`${ut} r = ${opExpr};`);
+  if (flags.length) bodyParts.push(flags.join(' '));
+  bodyParts.push(`return ${condExpr};`);
+  const params = needUaUb
+    ? 'uint64_t a, uint64_t b'
+    : 'uint64_t a __attribute__((unused)), uint64_t b __attribute__((unused))';
+  return `static inline int ${name}(${params}) { ${bodyParts.join(' ')} }`;
 }
 
 const ARITY_GUARDED_INTRINSICS = Object.freeze(new Map([

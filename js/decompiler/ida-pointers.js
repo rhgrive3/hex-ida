@@ -916,15 +916,11 @@ function divideTermBySize(rawTerm, D, varTypes) {
     return { expr: term, isZero: false };
   }
 
-  // 1. Constant literal or `sizeof(T)` (including negative -K and 64-bit two's-complement negative offsets)
+  // 1. Constant literal or standalone `sizeof(T)` (1:1 with C++ divide_scaled_term_an/_rw)
   const cVal = parseScaleConstOrSizeof(term);
   if (cVal !== null) {
-    let v = cVal.val;
-    if (v >= 0xFFFFFFFFFFFF0000n && v <= 0xFFFFFFFFFFFFFFFFn) {
-      v -= (1n << 64n);
-    }
-    if (v % D !== 0n) return null;
-    const q = v / D;
+    if (cVal.val % D !== 0n) return null;
+    const q = cVal.val / D;
     return { expr: q.toString(), isZero: q === 0n };
   }
 
@@ -3122,9 +3118,7 @@ export function rewritePointers(recs, options = {}) {
     info.set(name, {
       derefTypes: new Map(), // elem -> count
       castTypes: new Map(),  // elem -> count (includes 'void')
-      libcTypes: new Map(),
-      libcConstCharCount: 0,
-      libcMutCharCount: 0,  // 'char' | 'void' -> count
+      libcTypes: new Map(),  // 'char' | 'void' -> count
       existingLinks: new Set(), // elemType from existingPtrs
       links: new Set(),      // other candidate names (type-sharing component)
       disqBackLinks: new Set(), // if other is disqualified, X must also be disqualified
@@ -3319,22 +3313,47 @@ export function rewritePointers(recs, options = {}) {
           if (innerPositions.length !== 1) continue;
           const dec = decomposeAddrExpr(arg.text, X);
           if (dec) {
-            const isMutexArg = arg.index === 0
-              && /^pthread_mutex_(?:lock|unlock|init|destroy|trylock|timedlock)$/.test(call.fn);
-            const ltype = isMutexArg ? 'pthread_mutex_t' : (argKind === 'char' ? 'char' : 'void');
+            const ltype = argKind === 'char' ? 'char' : 'void';
             st.libcTypes.set(ltype, (st.libcTypes.get(ltype) ?? 0) + 1);
-            if (argKind === 'char') {
-              const isRoChar = /^(?:strlen|strnlen|strcmp|strncmp|strcasecmp|strncasecmp|puts|fputs|fopen|freopen|getenv|strchr|strrchr|strstr|strpbrk|strspn|strcspn|atoi|atol|atoll|atof|strtol|strtoul|strtoll|strtoull|strtod|stat|lstat|access|unlink|remove|rename|rmdir|mkdir|chdir|opendir|open|printf|fprintf|sprintf|snprintf)$/.test(call.fn)
-                && !(call.fn === 'sprintf' && arg.index === 0)
-                && !(call.fn === 'snprintf' && arg.index === 0);
-              if (isRoChar) st.libcConstCharCount++;
-              else st.libcMutCharCount++;
-            }
             if (dec.offsetTerms.length > 0) {
               st.hasNonZeroOffset = true;
               st.offsets.push({ offsetTerms: dec.offsetTerms, derefElem: null, kind: 'libc' });
             }
             covered.add(innerPositions[0]);
+          }
+        }
+      }
+
+      // 2b. Single-role POSIX pthread_mutex_lock/unlock/init/destroy first argument (1:1 with C++ ida_pointers_analyze.cpp:299-341)
+      if (code.includes('pthread_mutex_')) {
+        const mutexFns = ['pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_init', 'pthread_mutex_destroy'];
+        for (const fn of mutexFns) {
+          const fnPos = code.indexOf(fn);
+          if (fnPos < 0) continue;
+          let p = fnPos;
+          while (p < code.length && /[A-Za-z0-9_]/.test(code[p])) p++;
+          while (p < code.length && /\s/.test(code[p])) p++;
+          if (p >= code.length || code[p] !== '(') continue;
+          const cl = matchParen(code, p);
+          if (cl <= p + 1) continue;
+          const aStart = p + 1;
+          let aEnd = cl;
+          let dp = 0;
+          for (let k = aStart; k < cl; k++) {
+            if (code[k] === '(') dp++;
+            else if (code[k] === ')') dp--;
+            else if (code[k] === ',' && dp === 0) { aEnd = k; break; }
+          }
+          const innerPos = positions.filter((pos) => pos >= aStart && pos < aEnd && !covered.has(pos));
+          if (innerPos.length !== 1) continue;
+          let a0 = code.slice(aStart, aEnd).trim();
+          if (a0.startsWith('(pthread_mutex_t *)')) a0 = a0.slice(19).trim();
+          else if (a0.startsWith('(pthread_mutex_t*)')) a0 = a0.slice(18).trim();
+          else if (a0.startsWith('(void *)')) a0 = a0.slice(8).trim();
+          a0 = unwrapU64Cast(a0);
+          if (stripOuterParens(a0) === X) {
+            st.castTypes.set('pthread_mutex_t', (st.castTypes.get('pthread_mutex_t') ?? 0) + 1);
+            covered.add(innerPos[0]);
           }
         }
       }
@@ -3627,14 +3646,10 @@ export function rewritePointers(recs, options = {}) {
     let hasNonZeroOffset = false;
     let hasByteSub = false;
     let totalUses = 0;
-    let libcConstChar = 0;
-    let libcMutChar = 0;
 
     for (const v of comp) {
       const st = info.get(v);
       totalUses += st.totalUses;
-      libcConstChar += st.libcConstCharCount || 0;
-      libcMutChar += st.libcMutCharCount || 0;
       if (st.hasDeref) hasDeref = true;
       if (st.hasStep) hasStep = true;
       if (st.hasNonZeroOffset) hasNonZeroOffset = true;
@@ -3680,20 +3695,10 @@ export function rewritePointers(recs, options = {}) {
     for (const [t] of sortedCasts) addTry(t);
 
     const hasParamInComp = comp.some((v) => candidates.get(v).isParam);
-    if (!hasParamInComp && !hasDeref && !hasStep && !hasNonZeroOffset && !hasByteSub
-        && derefTypes.size === 0 && castTypes.size === 0
-        && libcTypes.has('pthread_mutex_t') && !libcTypes.has('char') && !libcTypes.has('void')) {
-      addTry('pthread_mutex_t');
-    }
-    if (!hasParamInComp && isReexec && !hasDeref && !hasStep && !hasNonZeroOffset && !hasByteSub
-        && derefTypes.size === 0 && castTypes.size === 0
-        && libcConstChar > 0 && libcMutChar === 0 && !libcTypes.has('void') && !libcTypes.has('pthread_mutex_t')) {
-      addTry('const char');
-    }
     if (libcTypes.has('char')) addTry('char');
     if (!hasDeref && !hasStep && !hasNonZeroOffset
         && !derefTypes.has('_BYTE') && !derefTypes.has('char') && !libcTypes.has('char')
-        && (libcTypes.has('void') || (!hasParamInComp && libcTypes.has('pthread_mutex_t')) || castTypes.has('void'))) {
+        && (libcTypes.has('void') || castTypes.has('void'))) {
       addTry('void');
     }
     const hasByteDerefOrCast = [...derefTypes.keys(), ...castTypes.keys()].some((t) => isByteElem(t));
@@ -3705,14 +3710,15 @@ export function rewritePointers(recs, options = {}) {
     // Pick the first candidate type that satisfies all alignment/divisibility & safety invariants
     let chosen = null;
     for (const P of tryTypes) {
-      if (P === 'void' || P === 'pthread_mutex_t') {
+      if (P === 'void') {
         if (hasDeref || hasStep || hasNonZeroOffset || hasByteSub) continue;
-        chosen = { elem: P, size: 0n, isVoid: true };
+        chosen = { elem: 'void', size: 0n, isVoid: true };
         break;
       }
-      if (P === 'const char') {
-        if (hasDeref || hasStep || hasNonZeroOffset || hasByteSub) continue;
-        chosen = { elem: 'const char', size: 1n, isVoid: false };
+      if (P === 'pthread_mutex_t') {
+        if (hasParamInComp || hasDeref || hasStep || hasNonZeroOffset || hasByteSub
+            || libcTypes.has('char') || libcTypes.has('void') || castTypes.size !== 1) continue;
+        chosen = { elem: 'pthread_mutex_t', size: 0n, isVoid: false };
         break;
       }
       const sizeNum = ELEM_SIZE.get(P);
@@ -3754,7 +3760,7 @@ export function rewritePointers(recs, options = {}) {
 
     // Verify we actually gain value (promote a param or eliminate a cast)
     const hasParam = comp.some((v) => candidates.get(v).isParam);
-    const savesCast = (chosen.isVoid && (castTypes.has('void') || libcTypes.has('void') || libcTypes.has('pthread_mutex_t')))
+    const savesCast = (chosen.isVoid && (castTypes.has('void') || libcTypes.has('void')))
       || (!chosen.isVoid && (
         derefTypes.has(chosen.elem)
         || hasSameElemIn(derefTypes, chosen.elem)
@@ -5444,8 +5450,8 @@ function classifyU128CopyPtr(expr, allPtrs) {
 }
 
 function rewriteUint128CopyInLine(code, allPtrs, isReexec) {
-  if (!isReexec || code.length < 20 || !code.endsWith(';')) return code;
-  if (!code.includes('=')) return code;
+  if (!isReexec || code.length < 28 || !code.endsWith(';')) return code;
+  if (code[0] !== '*' || !code.includes('=')) return code;
   let eq = -1;
   let depth = 0;
   for (let i = 0; i + 1 < code.length; i++) {
@@ -5462,22 +5468,9 @@ function rewriteUint128CopyInLine(code, allPtrs, isReexec) {
   if (eq <= 0) return code;
   const lhs = code.slice(0, eq).trim();
   const rhs = code.slice(eq + 1, -1).trim();
-  const rSide = parseU128DerefSideRw(rhs);
-  if (!rSide) return code;
   const lSide = parseU128DerefSideRw(lhs);
-  if (!lSide) {
-    // Lane 3 parity: addressable non-bitfield lvalue = *(uint128 *)src; -> memcpy(&lvalue, src, 16);
-    if (!/^[A-Za-z_][A-Za-z0-9_]*(?:\s*(?:\[[^\]]+\]|\.[A-Za-z_][A-Za-z0-9_]*|->[A-Za-z_][A-Za-z0-9_]*))*$/.test(lhs)) {
-      return code;
-    }
-    const baseM = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(lhs);
-    if (!baseM) return code;
-    const basePtr = allPtrs.get(baseM[1]);
-    if (basePtr?.isConst) return code;
-    const srcInfo = classifyU128CopyPtr(rSide.ptrExpr, allPtrs);
-    if (!srcInfo) return code;
-    return `memcpy(&${lhs}, ${rSide.ptrExpr}, 16);`;
-  }
+  const rSide = parseU128DerefSideRw(rhs);
+  if (!lSide || !rSide) return code;
   const dst = classifyU128CopyPtr(lSide.ptrExpr, allPtrs);
   if (!dst || dst.isConst) return code;
   const src = classifyU128CopyPtr(rSide.ptrExpr, allPtrs);
@@ -5617,6 +5610,56 @@ function addrTakenSetCheck(recs, bodyIndices, name) {
 }
 
 function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false) {
+  if (code.includes('pthread_mutex_') && code.includes('(pthread_mutex_t')) {
+    const medits = [];
+    const mutexFns = ['pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_init', 'pthread_mutex_destroy'];
+    for (const fn of mutexFns) {
+      const fnPos = code.indexOf(fn);
+      if (fnPos < 0) continue;
+      let p = fnPos;
+      while (p < code.length && /[A-Za-z0-9_]/.test(code[p])) p++;
+      while (p < code.length && /\s/.test(code[p])) p++;
+      if (p >= code.length || code[p] !== '(') continue;
+      const cl = matchParen(code, p);
+      if (cl <= p + 1) continue;
+      let aStart = p + 1;
+      let aEnd = cl;
+      let dp = 0;
+      for (let k = aStart; k < cl; k++) {
+        if (code[k] === '(') dp++;
+        else if (code[k] === ')') dp--;
+        else if (code[k] === ',' && dp === 0) { aEnd = k; break; }
+      }
+      while (aStart < aEnd && /\s/.test(code[aStart])) aStart++;
+      while (aEnd > aStart && /\s/.test(code[aEnd - 1])) aEnd--;
+      const arg0 = code.slice(aStart, aEnd);
+      let rest = null;
+      if (arg0.startsWith('(pthread_mutex_t *)')) rest = arg0.slice(19).trim();
+      else if (arg0.startsWith('(pthread_mutex_t*)')) rest = arg0.slice(18).trim();
+      else continue;
+      let inner = stripOuterParens(rest);
+      for (let g = 0; g < 4; g++) {
+        const um = /^\(\s*(?:uintptr_t|unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|size_t)\s*\)\s*(.+)$/.exec(inner);
+        if (!um || !isUnaryExpr(um[1].trim())) break;
+        inner = stripOuterParens(um[1].trim());
+      }
+      const ex = allPtrs.get(inner);
+      if (ex && ex.elem === 'pthread_mutex_t' && !ex.isConst) {
+        medits.push({ start: aStart, end: aEnd, text: inner });
+      }
+    }
+    if (medits.length > 0) {
+      medits.sort((a, b) => b.start - a.start);
+      let curM = code;
+      let lastStartM = Infinity;
+      for (const e of medits) {
+        if (e.end > lastStartM) continue;
+        curM = curM.slice(0, e.start) + e.text + curM.slice(e.end);
+        lastStartM = e.start;
+      }
+      code = curM;
+    }
+  }
   const calls = findLibcCalls(code);
   if (calls.length === 0) return code;
   const edits = [];

@@ -5687,7 +5687,7 @@ function passIfChainToSwitch(rs, ctx = null) {
       const c = rs[i].code;
       if (/^(?:if|else|while|for|do|switch|return|goto|break|continue)\b/.test(c)) break;
       if (!isSimpleDeclCode(c) || c.includes('*') || c.includes('[') || !vRe.test(c)) continue;
-      if (/^(?:uint32_t|uint32|int32_t|int32|int|unsigned\s+int)\b/.test(c)) return true;
+      if (/^(?:uint32_t|uint32|unsigned\s+int)\b/.test(c)) return true;
     }
     return false;
   };
@@ -5698,7 +5698,7 @@ function passIfChainToSwitch(rs, ctx = null) {
     while (p >= 0 && rs[p].blank) p--;
     if (p < 0) return false;
     const c = rs[p].code.trim();
-    return new RegExp(`^${v}\s*=\s*\(uint32_t\)`).test(c);
+    return new RegExp(`^${v}\\s*=\\s*\\(uint32_t\\)`).test(c);
   };
 
   const parseScalarIntCmp = (cond) => {

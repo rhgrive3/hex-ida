@@ -2278,11 +2278,14 @@ function run(body, bodyIndent, opts = null) {
           spSaveDelta.set(sm[1], { D, depth: stack.length });
         }
       }
-      // Invalidate any saved sp alias if that register is modified
-      if (spSaveDelta.size && !isDecl(r)) {
-        const wm = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)/.exec(r.code);
-        if (wm && !(r.code.includes(spName) && spRe.saveReg.test(r.code))) {
-          spSaveDelta.delete(wm[1]);
+      // Invalidate any saved sp alias if that register is modified or has its address taken anywhere on the line
+      if (spSaveDelta.size && !isDecl(r) && !(r.code.includes(spName) && spRe.saveReg.test(r.code))) {
+        for (const reg of [...spSaveDelta.keys()]) {
+          if (!r.code.includes(reg)) continue;
+          if (mutRe(reg).test(r.code) ||
+              new RegExp(String.raw`(?:(?<![&])&|\+\+|--)\s*\b${reg}\b|\b${reg}\s*(?:<<|>>)=`).test(r.code)) {
+            spSaveDelta.delete(reg);
+          }
         }
       }
       if (r.code.startsWith('return') && /^return\b/.test(r.code) && stack.length) stack[stack.length - 1].returned = true;
@@ -3464,6 +3467,7 @@ function run(body, bodyIndent, opts = null) {
   }
 
   // the frame itself goes when nothing reaches it any more
+  const otherSpLeft = recs.some((x) => !x.removed && !x._frameAdjust && !isDecl(x) && !fpDefs.has(x) && x.code.includes(spName) && spRe.word.test(x.code));
   const fpDead = (name, fp) => {
     const spec = getBaseSpec(name);
     const wRe = spec.word;
@@ -3472,6 +3476,10 @@ function run(body, bodyIndent, opts = null) {
     for (const x of recs) {
       if (x === fp.def || isDecl(x) || x.removed) continue;
       if (!x.code.includes(name) || !wRe.test(x.code)) continue;
+      if (x._frameAdjust) {
+        if (otherSpLeft) return false;
+        continue;
+      }
       if (!rRe.test(x.code) && !sRe.test(x.code)) {
         if (inlineSpStrips.has(x)) {
           const allLhs = [...x.code.matchAll(new RegExp(String.raw`\b${name}\b`, 'g'))]
