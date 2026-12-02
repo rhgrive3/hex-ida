@@ -2266,6 +2266,7 @@ static bool is_safe_ptrcast_paren_expr_post(const StrMap& types, const StrMap& a
   }
 
   bool has_64bit_top = false;
+  bool after_top_shift = false;
   int32_t depth = 0;
   uint32_t i = 0u;
   bool expect_operand = true;
@@ -2305,12 +2306,12 @@ static bool is_safe_ptrcast_paren_expr_post(const StrMap& types, const StrMap& a
       }
       if (is_cast_tok && expect_operand) {
         if (depth == 0 && !cast_is_64 && !cast_is_ptr && i == 0u) return false;
-        if (depth == 0 && (cast_is_64 || cast_is_ptr)) has_64bit_top = true;
+        if (depth == 0 && !after_top_shift && (cast_is_64 || cast_is_ptr)) has_64bit_top = true;
         i = static_cast<uint32_t>(cl) + 1u;
         expect_operand = true;
         continue;
       }
-      if (depth == 0 && is_safe_ptrcast_paren_expr_post(types, arr_types, floats, sub, rec_depth + 1u)) {
+      if (depth == 0 && !after_top_shift && is_safe_ptrcast_paren_expr_post(types, arr_types, floats, sub, rec_depth + 1u)) {
         has_64bit_top = true;
       }
       ++depth;
@@ -2334,7 +2335,7 @@ static bool is_safe_ptrcast_paren_expr_post(const StrMap& types, const StrMap& a
       if (q < inner.n && inner.p[q] == '(') return false;
       if (is_c_type_kw_post(id)) return false;
       if (!is_any_int_or_ptr_ident_post(types, arr_types, floats, id)) return false;
-      if (depth == 0 && is_safe_ptrcast_ident_post(types, arr_types, floats, id)) has_64bit_top = true;
+      if (depth == 0 && !after_top_shift && is_safe_ptrcast_ident_post(types, arr_types, floats, id)) has_64bit_top = true;
       expect_operand = false;
       continue;
     }
@@ -2348,7 +2349,7 @@ static bool is_safe_ptrcast_paren_expr_post(const StrMap& types, const StrMap& a
         if (!is_hex_l && (lc == 'e' || lc == 'E' || lc == 'f' || lc == 'F')) return false;
         if (is_hex_l && (lc == 'p' || lc == 'P')) return false;
       }
-      if (depth == 0 && is_safe_ptrcast_u64_lit_post(lit, false)) has_64bit_top = true;
+      if (depth == 0 && !after_top_shift && is_safe_ptrcast_u64_lit_post(lit, false)) has_64bit_top = true;
       expect_operand = false;
       continue;
     }
@@ -2358,6 +2359,12 @@ static bool is_safe_ptrcast_paren_expr_post(const StrMap& types, const StrMap& a
       if (c == '<' && (i + 1u >= inner.n || inner.p[i + 1u] != '<')) return false;
       if (c == '>' && (i + 1u >= inner.n || inner.p[i + 1u] != '>')) return false;
       if ((c == '&' || c == '|') && i + 1u < inner.n && inner.p[i + 1u] == c) return false;
+      if ((c == '<' && i + 1u < inner.n && inner.p[i + 1u] == '<') ||
+          (c == '>' && i + 1u < inner.n && inner.p[i + 1u] == '>')) {
+        after_top_shift = true;
+      } else if (c == '&' || c == '|' || c == '^') {
+        after_top_shift = false;
+      }
     }
     if (i + 1u < inner.n && ((c == '<' && inner.p[i + 1u] == '<') ||
                              (c == '>' && inner.p[i + 1u] == '>') ||
@@ -2512,6 +2519,7 @@ static bool parse_signed_int_imm_fitting_type(Str imm, uint32_t int_info, bool& 
     if (width == 16u && val > 0xFFFFULL) return false;
     if (width == 32u && val > 0xFFFFFFFFULL) return false;
     if (val > 2147483647ULL && !suf_unsigned) return false;
+    if (width == 64u && val >= 0x80000000ULL && suf.find_c("ll") < 0 && suf.find_c("LL") < 0) return false;
     if (width == 32u && (suf.find_c("ll") >= 0 || suf.find_c("LL") >= 0)) return false;
   } else {
     if (!neg) {

@@ -23,7 +23,14 @@ function assertCompilesC11(code, label = 'snippet') {
   }
 }
 
-test('c2: dropStackProtector runs in reexecutable mode, re-runs structureLoops, and prunes unused global_XXXX define', () => {
+function liftWithParity(src, label) {
+  const jsRes = liftReexecutableText(src, { _engine: 'js' });
+  const wasmRes = liftReexecutableText(src, { _engine: 'wasm' });
+  assert.equal(wasmRes.code, jsRes.code, `${label}: WASM diverged from JS`);
+  return wasmRes;
+}
+
+test('c2: dropStackProtector runs in reexecutable mode, re-runs structureLoops, and prunes unused global_XXXX define (JS + WASM parity)', () => {
   const src = [
     '#include <stdint.h>',
     'typedef __UINT64_TYPE__ uint64;',
@@ -56,13 +63,13 @@ test('c2: dropStackProtector runs in reexecutable mode, re-runs structureLoops, 
     '}',
   ].join('\n');
 
-  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  const { code } = liftWithParity(src, 'c2-dropStackProtector-reexec');
   assert.doesNotMatch(code, /__stack_chk_fail\s*\(\s*\)/, 'canary check should be dropped in reexecutable mode');
   assert.doesNotMatch(code, /#define\s+global_14FE8\b/, 'unused global_14FE8 macro should be pruned');
   assertCompilesC11(code, 'c2-dropStackProtector-reexec');
 });
 
-test('c2: straight-line cross-call DCE eliminates dead pure local assigns while preserving &v, traps, and braceless if', () => {
+test('c2: straight-line cross-call DCE eliminates dead pure local assigns while preserving &v, side effects, and braceless if (JS + WASM parity)', () => {
   const src = [
     '#include <stdint.h>',
     'typedef __UINT64_TYPE__ uint64;',
@@ -92,14 +99,14 @@ test('c2: straight-line cross-call DCE eliminates dead pure local assigns while 
     '}',
   ].join('\n');
 
-  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  const { code } = liftWithParity(src, 'c2-cross-call-dce');
   assert.doesNotMatch(code, /0x1234/, 'dead pure assignment before call + overwrite should be removed');
   assert.match(code, /take_ptr\(&/, 'address-taken local must remain escaped');
   assert.match(code, /side_fx\(b\)/, 'side-effectful call RHS must not be deleted');
   assertCompilesC11(code, 'c2-cross-call-dce');
 });
 
-test('c3: cleanupReexecutableCasts strips safe (T *)(uintptr_t) and bytePtr/int64 offset casts, preserves float/double/<64-bit/multi-byte ptr', () => {
+test('c3: cleanupReexecutableCasts strips safe (T *)(uintptr_t) and bytePtr/int64 offset casts, preserves float/double/<64-bit/multi-byte ptr (JS + WASM parity)', () => {
   const src = [
     '#include <stdint.h>',
     '#include <stddef.h>',
@@ -119,18 +126,34 @@ test('c3: cleanupReexecutableCasts strips safe (T *)(uintptr_t) and bytePtr/int6
     '}',
   ].join('\n');
 
-  const { code } = liftReexecutableText(src, { _engine: 'js' });
-  // (uint64)(uintptr_t)&x -> (uintptr_t)&x
+  const { code } = liftWithParity(src, 'c3-uintptr-safety');
   assert.doesNotMatch(code, /\(uint64\)\s*\(uintptr_t\)/, 'outer (uint64) before (uintptr_t) should be stripped');
-  // float/double & narrow <64-bit MUST retain (uintptr_t) for GCC 14 C11 validity
   assert.match(code, /\(void\s*\*\)\s*\(uintptr_t\)\s*d\b/, 'double cast must preserve (uintptr_t)');
   assert.match(code, /\(void\s*\*\)\s*\(uintptr_t\)\s*narrow\b/, '32-bit int cast must preserve (uintptr_t)');
-  // multi-byte pointer wp MUST retain (uintptr_t) in ((uintptr_t)wp + 4) to preserve byte stride
   assert.match(code, /\(\(uintptr_t\)\s*wp\s*\+\s*4\)/, 'multi-byte uint32_t * must keep (uintptr_t) before + 4');
   assertCompilesC11(code, 'c3-uintptr-safety');
 });
 
-test('c3: ensureStringHeaderForMemset injects <string.h> for memcpy and memmove', () => {
+test('c3: bytePtrVars top-level comma split ignores call args in `uint8_t *p = foo(a, wp);` and non-pointer `uint8_t *p, b;` (JS + WASM parity)', () => {
+  const src = [
+    '#include <stdint.h>',
+    'extern uint8_t *foo(int, uint32_t *);',
+    'uint32_t f(int a, uint32_t *wp)',
+    '{',
+    '    uint8_t *p = foo(a, wp);',
+    '    uint8_t *q = p, b = 1;',
+    '    uint32_t v1 = *(uint32_t *)((uintptr_t)wp + 4);',
+    '    uint32_t v2 = *(uint32_t *)((uintptr_t)q + 4);',
+    '    return v1 + v2 + b;',
+    '}',
+  ].join('\n');
+
+  const { code } = liftWithParity(src, 'c3-byteptr-top-comma');
+  assert.match(code, /\(\(uintptr_t\)\s*wp\s*\+\s*4\)/, 'wp from foo(a, wp) must NOT be misclassified as bytePtrVars');
+  assertCompilesC11(code, 'c3-byteptr-top-comma');
+});
+
+test('c3: ensureStringHeaderForMemset injects <string.h> for memcpy and memmove (JS + WASM parity)', () => {
   const src = [
     '#include <stdint.h>',
     'void copy16(void *dst, const void *src)',
@@ -139,12 +162,12 @@ test('c3: ensureStringHeaderForMemset injects <string.h> for memcpy and memmove'
     '}',
   ].join('\n');
 
-  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  const { code } = liftWithParity(src, 'c3-string-h-memmove');
   assert.match(code, /^#include\s*<string\.h>$/m, '<string.h> must be injected for memmove');
   assertCompilesC11(code, 'c3-string-h-memmove');
 });
 
-test('c5: __builtin_alloca / VLA pattern with stack-clash-free code compiles cleanly under C11', () => {
+test('c5: __builtin_alloca / VLA pattern with stack-clash-free code compiles cleanly under C11 (JS + WASM parity)', () => {
   const src = [
     '#include <stddef.h>',
     '#include <stdint.h>',
@@ -162,12 +185,12 @@ test('c5: __builtin_alloca / VLA pattern with stack-clash-free code compiles cle
     '}',
   ].join('\n');
 
-  const { code } = liftReexecutableText(src, { _engine: 'js' });
+  const { code } = liftWithParity(src, 'c5-builtin-alloca');
   assert.match(code, /__builtin_alloca/, '__builtin_alloca must be preserved');
   assertCompilesC11(code, 'c5-builtin-alloca');
 });
 
-test('c6: bare backward-goto loop structuring preserves C11 semantics and eliminates gotos', () => {
+test('c6: bare backward-goto loop structuring preserves C11 semantics and eliminates gotos (WASM)', () => {
   const recs = [
     { src: 0, indent: 1, code: 'int s = 0;', lits: [], cmt: '', kind: 'decl', blank: false, removed: false },
     { src: 1, indent: 1, code: 'int i = 0;', lits: [], cmt: '', kind: 'decl', blank: false, removed: false },
@@ -178,14 +201,15 @@ test('c6: bare backward-goto loop structuring preserves C11 semantics and elimin
     { src: 6, indent: 2, code: 'goto LABEL_1;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
     { src: 7, indent: 1, code: 'return s;', lits: [], cmt: '', kind: 'stmt', blank: false, removed: false },
   ];
-  const out = structureLoops(recs, { _engine: 'js' });
-  if (out) {
-    const joined = out.filter((r) => !r.removed).map((r) => r.code).join('\n');
-    assertCompilesC11(`int f(void) {\n${joined}\n}`, 'c6-backward-goto');
-  }
+  const out = structureLoops(recs, { _engine: 'wasm' });
+  assert.ok(Array.isArray(out), 'WASM structureLoops should structure bare backward-goto loop');
+  const joined = out.filter((r) => !r.removed).map((r) => r.code).join('\n');
+  assert.doesNotMatch(joined, /\bgoto\b/, 'bare backward goto should be eliminated');
+  assert.match(joined, /\bdo\s*\{/, 'should become do-while loop');
+  assertCompilesC11(`int f(void) {\n${joined}\n}`, 'c6-backward-goto');
 });
 
-test('debugRawPtrOff + c3: rewritePointers handles multi-declarator uint64 and *(uint128 *) copy safely', () => {
+test('debugRawPtrOff + c3: rewritePointers handles multi-declarator uint64 and *(uint128 *) copy safely (JS + WASM)', () => {
   const src = [
     '#include <stdint.h>',
     'typedef __UINT64_TYPE__ uint64;',
@@ -197,12 +221,14 @@ test('debugRawPtrOff + c3: rewritePointers handles multi-declarator uint64 and *
     '}',
   ].join('\n');
 
-  const { code } = liftReexecutableText(src, { _engine: 'js' });
-  assertCompilesC11(code, 'c3-rewrite-pointers-u128');
+  const jsRes = liftReexecutableText(src, { _engine: 'js' });
+  const wasmRes = liftReexecutableText(src, { _engine: 'wasm' });
+  assertCompilesC11(jsRes.code, 'c3-rewrite-pointers-u128-js');
+  assertCompilesC11(wasmRes.code, 'c3-rewrite-pointers-u128-wasm');
   assert.ok(typeof rewritePointers === 'function');
 });
 
-test('parity: JS fallback idaStyleText produces valid C11 without crashing on mixed control flow', () => {
+test('parity: idaStyleText JS vs WASM 1:1 parity on mixed control flow', () => {
   const src = [
     '#include <stdint.h>',
     'typedef __UINT64_TYPE__ uint64;',
@@ -216,6 +242,8 @@ test('parity: JS fallback idaStyleText produces valid C11 without crashing on mi
     '}',
   ].join('\n');
   const jsRes = idaStyleText(src, { reexecutable: true, _engine: 'js' });
+  const wasmRes = idaStyleText(src, { reexecutable: true, _engine: 'wasm' });
   assert.ok(jsRes && typeof jsRes.code === 'string');
-  assertCompilesC11(jsRes.code, 'parity-mixed-js');
+  assert.equal(wasmRes.code, jsRes.code, 'mixed: idaStyleText WASM diverged from JS');
+  assertCompilesC11(wasmRes.code, 'parity-mixed-wasm');
 });

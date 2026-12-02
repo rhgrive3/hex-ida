@@ -1063,7 +1063,7 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
       uint32_t inner = c.pool.nodes[br].a;
       if (is_float_wrap(c, inner)) return br;
       Type et = c.type_of(inner, nullptr);
-      if (!is_int(et)) return br;
+      if (!is_int(et) || et.w > 64u) return br;
       if (c.reexecutable && c.pool.nodes[inner].kind == NK_CAST &&
           is_uintptr_type(c.pool.nodes[inner].text)) return br;
       return inner;
@@ -1811,7 +1811,9 @@ void TidyCtx::run_pass2_and_emit() {
       reset_cur_state(*this);
       taint_if_stack();
     } else if (is_else_if) {
-      if (if_depth > 0u && if_stack[if_depth - 1u].indent == r_indent && !if_stack[if_depth - 1u].tainted) {
+      Str rc_if = rec_code[ri].trim();
+      bool else_if_has_brace = (rc_if.n > 0u && rc_if.p[rc_if.n - 1u] == '{');
+      if (else_if_has_brace && if_depth > 0u && if_stack[if_depth - 1u].indent == r_indent && !if_stack[if_depth - 1u].tainted) {
         if_stack[if_depth - 1u].in_else = true;
         restore_pre_if(if_stack[if_depth - 1u]);
       } else {

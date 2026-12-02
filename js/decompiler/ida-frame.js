@@ -1213,6 +1213,8 @@ function matchInlineSpEpilogue(code, expectedD, spName, spRe) {
   const bodyHi = closePos;
   let spStmtLo = -1;
   let spStmtHi = -1;
+  let spStmtIdx = 0;
+  let semiCount = 0;
   let spC = 0;
   let stStart = bodyLo;
   let pdepth = 0;
@@ -1243,6 +1245,7 @@ function matchInlineSpEpilogue(code, expectedD, spName, spRe) {
         if (expectedD >= 0 && c !== expectedD) return null;
         spStmtLo = stStart;
         spStmtHi = stEnd;
+        spStmtIdx = semiCount;
         spC = c;
       } else if (spStmtLo >= 0) {
         if (stmt.includes(spName) && spRe.word.test(stmt)) return null;
@@ -1252,14 +1255,69 @@ function matchInlineSpEpilogue(code, expectedD, spName, spRe) {
         return null;
       }
     }
+    semiCount++;
     stStart = stEnd;
   }
 
   if (spStmtLo < 0 || !hasTailAfter) return null;
   if (!/(?:^|;\s*)return\b/.test(lastAfter) && !/[A-Za-z_]\w*\s*\(/.test(lastAfter)) return null;
   const lead = code.indexOf(tr);
+  const spStmt = tr.slice(spStmtLo, spStmtHi);
   const stripped = code.slice(0, lead + spStmtLo) + code.slice(lead + spStmtHi);
-  return { c: spC, stripped };
+  return { c: spC, stripped, stmtIdx: spStmtIdx, spStmt };
+}
+
+function reinsertInlineSpStmt(code, stmtIdx, spStmt) {
+  let scan = 0;
+  while (scan < code.length && /\s/.test(code[scan])) scan++;
+  if (scan < code.length && code[scan] === '}') scan++;
+  const openPos = code.indexOf('{', scan);
+  if (openPos < 0) return code;
+  let insPos = openPos + 1;
+  if (stmtIdx > 0) {
+    let seen = 0;
+    let pdepth = 0;
+    let bdepth = 0;
+    let found = false;
+    for (let p = openPos + 1; p < code.length; p++) {
+      const ch = code[p];
+      if (ch === '(') pdepth++;
+      else if (ch === ')') pdepth--;
+      else if (ch === '{') bdepth++;
+      else if (ch === '}') { if (bdepth === 0) break; bdepth--; }
+      else if (ch === ';' && pdepth === 0 && bdepth === 0) {
+        seen++;
+        if (seen === stmtIdx) { insPos = p + 1; found = true; break; }
+      }
+    }
+    if (!found) return code;
+  }
+  return code.slice(0, insPos) + spStmt + code.slice(insPos);
+}
+
+function isPureDerefExpr(rhs) {
+  const r = rhs.trim();
+  if (r.length < 6 || r[0] !== '*' || r[1] !== '(') return false;
+  let p = 2;
+  let depth = 1;
+  while (p < r.length && depth > 0) {
+    if (r[p] === '(') depth++;
+    else if (r[p] === ')') depth--;
+    p++;
+  }
+  if (depth !== 0) return false;
+  while (p < r.length && /\s/.test(r[p])) p++;
+  if (p >= r.length || r[p] !== '(') return false;
+  depth = 0;
+  for (let k = p; k < r.length; k++) {
+    if (r[k] === '(') depth++;
+    else if (r[k] === ')') {
+      depth--;
+      if (depth === 0) return k === r.length - 1;
+      if (depth < 0) return false;
+    }
+  }
+  return false;
 }
 
 function checkInframeConstNegOffsets(code, v, key, mainD) {
@@ -1300,7 +1358,9 @@ function checkInframeConstNegOffsets(code, v, key, mainD) {
     if (litE < n && /[A-Za-z0-9_]/.test(code[litE])) return null;
     let aft = litE;
     while (aft < n && /\s/.test(code[aft])) aft++;
-    if (aft < n && /[*/%<>]/.test(code[aft])) return null;
+    if (aft < n && /[*/%<>-]/.test(code[aft])) return null;
+    while (aft < n && (code[aft] === ')' || /\s/.test(code[aft]))) aft++;
+    if (aft < n && code[aft] === '-' && code[aft + 1] !== '>') return null;
     if (key - kVal < -mainD) return null;
     if (kVal > maxK) maxK = kVal;
   }
@@ -1415,7 +1475,7 @@ function computeConstantFrameDeltas(recs, bodyIndent, endsWithReturn, spName, sp
       if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) {
         const inl = matchInlineSpEpilogue(r.code, curD, spName, spRe);
         if (!inl) bail();
-        if (inlineSpStrips) inlineSpStrips.set(r, inl.stripped);
+        if (inlineSpStrips) inlineSpStrips.set(r, inl);
       }
       const rm = spRe.restoreReg.exec(r.code);
       if (rm) {
@@ -2102,7 +2162,7 @@ function run(body, bodyIndent, opts = null) {
         if (spRe.mut.test(r.code.replace(spRe.deref, ' ')) && !spRe.adj.test(r.code)) {
           const inl = matchInlineSpEpilogue(r.code, D, spName, spRe);
           if (!inl) bail();
-          inlineSpStrips.set(r, inl.stripped);
+          inlineSpStrips.set(r, inl);
           continue;
         }
         const sm = spRe.saveReg.exec(r.code);
@@ -2171,7 +2231,7 @@ function run(body, bodyIndent, opts = null) {
 
   /* 2.4. normalize nested constant base offset chains: `(((sp - 64) + 48) - 8)` -> `(sp - 24)` */
   const before = new Map(recs.map((r) => [r, r.code]));
-  for (const [r, stripped] of inlineSpStrips) r.code = stripped;
+  for (const [r, inl] of inlineSpStrips) r.code = inl.stripped;
   const foldedRemoved = new Set();
   const baseNames = [spName, ...fps.keys()];
   const basePat = baseNames.join('|');
@@ -2482,7 +2542,7 @@ function run(body, bodyIndent, opts = null) {
                   if (!usedCode.includes(v) || !countName(usedCode, v)) continue;
                   hitHolding = true;
                   if (belowRe(v).test(usedCode)) {
-                    if (!b.fp) bail();
+                    if (!b.fp || (xAssign && !isPureDerefExpr(xRhs))) bail();
                     const mk = checkInframeConstNegOffsets(usedCode, v, key, mainD);
                     if (mk == null) bail();
                     if (mk > negShiftK) negShiftK = mk;
@@ -3294,7 +3354,7 @@ function run(body, bodyIndent, opts = null) {
   for (const [name, fp] of fps) if (fpDead(name, fp)) fp.def.removed = true;
   const spLeft = recs.some((x) => !x.removed && !x._frameAdjust && !isDecl(x) && x.code.includes(spName) && spRe.word.test(x.code));
   if (spLeft) {
-    for (const [r] of inlineSpStrips) r.code = before.get(r);
+    for (const [r, inl] of inlineSpStrips) r.code = reinsertInlineSpStmt(r.code, inl.stmtIdx, inl.spStmt);
   }
   const out = [];
   body.forEach((r, i) => {

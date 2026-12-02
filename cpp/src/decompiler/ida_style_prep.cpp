@@ -2493,6 +2493,7 @@ static bool is_safe_ptrcast_paren_expr_prep(const SimplifyEnv& env, Str inner, u
   // Walk tokens: reject floats/unknowns/calls/derefs/top-level comparisons/outer narrow casts,
   // and verify at least one top-level 64-bit integer/pointer term.
   bool has_64bit_top = false;
+  bool after_top_shift = false;
   int32_t depth = 0;
   uint32_t i = 0u;
   bool expect_operand = true;
@@ -2534,13 +2535,13 @@ static bool is_safe_ptrcast_paren_expr_prep(const SimplifyEnv& env, Str inner, u
       if (is_cast_tok && expect_operand) {
         // If a narrow cast starts at position 0 and wraps the entire expr (e.g. `(uint32_t)(v1 + 8)`), reject
         if (depth == 0 && !cast_is_64 && !cast_is_ptr && i == 0u) return false;
-        if (depth == 0 && (cast_is_64 || cast_is_ptr)) has_64bit_top = true;
+        if (depth == 0 && !after_top_shift && (cast_is_64 || cast_is_ptr)) has_64bit_top = true;
         i = static_cast<uint32_t>(cl) + 1u;
         expect_operand = true;
         continue;
       }
       // Parenthesized sub-expression
-      if (depth == 0 && is_safe_ptrcast_paren_expr_prep(env, sub, rec_depth + 1u)) {
+      if (depth == 0 && !after_top_shift && is_safe_ptrcast_paren_expr_prep(env, sub, rec_depth + 1u)) {
         has_64bit_top = true;
       }
       ++depth;
@@ -2564,7 +2565,7 @@ static bool is_safe_ptrcast_paren_expr_prep(const SimplifyEnv& env, Str inner, u
       if (q < inner.n && inner.p[q] == '(') return false; // function call
       if (is_c_type_kw_prep(id)) return false;
       if (!is_any_int_or_ptr_ident_prep(env, id)) return false;
-      if (depth == 0 && is_safe_ptrcast_ident_prep(env, id)) has_64bit_top = true;
+      if (depth == 0 && !after_top_shift && is_safe_ptrcast_ident_prep(env, id)) has_64bit_top = true;
       expect_operand = false;
       continue;
     }
@@ -2579,7 +2580,7 @@ static bool is_safe_ptrcast_paren_expr_prep(const SimplifyEnv& env, Str inner, u
         if (!is_hex_l && (lc == 'e' || lc == 'E' || lc == 'f' || lc == 'F')) return false;
         if (is_hex_l && (lc == 'p' || lc == 'P')) return false;
       }
-      if (depth == 0 && is_safe_ptrcast_u64_lit_prep(lit, false)) has_64bit_top = true;
+      if (depth == 0 && !after_top_shift && is_safe_ptrcast_u64_lit_prep(lit, false)) has_64bit_top = true;
       expect_operand = false;
       continue;
     }
@@ -2589,6 +2590,12 @@ static bool is_safe_ptrcast_paren_expr_prep(const SimplifyEnv& env, Str inner, u
       if (c == '<' && (i + 1u >= inner.n || inner.p[i + 1u] != '<')) return false;
       if (c == '>' && (i + 1u >= inner.n || inner.p[i + 1u] != '>')) return false;
       if ((c == '&' || c == '|') && i + 1u < inner.n && inner.p[i + 1u] == c) return false;
+      if ((c == '<' && i + 1u < inner.n && inner.p[i + 1u] == '<') ||
+          (c == '>' && i + 1u < inner.n && inner.p[i + 1u] == '>')) {
+        after_top_shift = true;
+      } else if (c == '&' || c == '|' || c == '^') {
+        after_top_shift = false;
+      }
     }
     // Consume multi-char ops
     if (i + 1u < inner.n && ((c == '<' && inner.p[i + 1u] == '<') ||

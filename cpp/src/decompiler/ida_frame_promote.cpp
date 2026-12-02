@@ -252,7 +252,8 @@ static bool is_clean_tail_epilogue(const AVec<WorkRec>& recs, uint32_t from, uin
 // mutation, no `sp` reference after `sp = sp + C;`, and a terminating return/call tail.
 // When `out_stripped` is non-null, writes the line with ONLY the `sp = sp + C;` substring removed.
 static bool match_inline_sp_epilogue(VolatileArena& a, Str code, int64_t expected_d,
-                                     int64_t* out_c, Str* out_stripped, bool* out_oom) {
+                                     int64_t* out_c, Str* out_stripped, uint32_t* out_stmt_idx,
+                                     Str* out_sp_stmt, bool* out_oom) {
   Str tr = str_trim(code);
   if (tr.n < 12u) return false;
   // Must start with `if` (optionally after `} else `)
@@ -292,6 +293,8 @@ static bool match_inline_sp_epilogue(VolatileArena& a, Str code, int64_t expecte
   uint32_t body_hi = static_cast<uint32_t>(close_pos);
   int32_t sp_stmt_lo = -1;
   int32_t sp_stmt_hi = -1;
+  uint32_t sp_stmt_idx = 0u;
+  uint32_t semi_count = 0u;
   int64_t sp_c = 0;
   uint32_t st_start = body_lo;
   int32_t pdepth = 0;
@@ -321,6 +324,7 @@ static bool match_inline_sp_epilogue(VolatileArena& a, Str code, int64_t expecte
         if (expected_d >= 0 && c != expected_d) return false;
         sp_stmt_lo = static_cast<int32_t>(st_start);
         sp_stmt_hi = static_cast<int32_t>(st_end);
+        sp_stmt_idx = semi_count;
         sp_c = c;
       } else {
         if (sp_stmt_lo >= 0) {
@@ -334,12 +338,15 @@ static bool match_inline_sp_epilogue(VolatileArena& a, Str code, int64_t expecte
         }
       }
     }
+    ++semi_count;
     st_start = st_end;
   }
 
   if (sp_stmt_lo < 0 || !has_tail_after) return false;
   if (!has_return_stmt(last_after) && !has_call_expr(last_after)) return false;
   if (out_c) *out_c = sp_c;
+  if (out_stmt_idx) *out_stmt_idx = sp_stmt_idx;
+  if (out_sp_stmt) *out_sp_stmt = tr.slice(static_cast<uint32_t>(sp_stmt_lo), static_cast<uint32_t>(sp_stmt_hi));
   if (out_stripped) {
     // Remove ONLY the `sp = sp + C;` substring (keeping `if (...) { ... <tail_call>; }`)
     StrBuf sb{};
@@ -407,12 +414,17 @@ static bool check_inframe_const_neg_offsets(Str code, Str var, int64_t key, int6
     // Skip optional integer suffixes (u/U/l/L)
     while (lit_e < code.n && (code.p[lit_e] == 'u' || code.p[lit_e] == 'U' ||
                               code.p[lit_e] == 'l' || code.p[lit_e] == 'L')) ++lit_e;
-    // Reject if followed by ident char or higher-precedence operator (`*`, `/`, `%`, `<<`, `>>`)
+    // Reject if followed by ident char, chained `-`, or higher-precedence operator (`*`, `/`, `%`, `<<`, `>>`)
     if (lit_e < code.n && is_ident_char(code.p[lit_e])) return false;
     uint32_t aft = lit_e;
     while (aft < code.n && is_ws(code.p[aft])) ++aft;
     if (aft < code.n && (code.p[aft] == '*' || code.p[aft] == '/' || code.p[aft] == '%' ||
-                         code.p[aft] == '<' || code.p[aft] == '>')) {
+                         code.p[aft] == '<' || code.p[aft] == '>' || code.p[aft] == '-')) {
+      return false;
+    }
+    // Also reject `)` followed by `-` (e.g. `(v - 8) - x`, `((uintptr_t)(v) - 8) - 16`)
+    while (aft < code.n && (code.p[aft] == ')' || is_ws(code.p[aft]))) ++aft;
+    if (aft < code.n && code.p[aft] == '-' && !(aft + 1u < code.n && code.p[aft + 1u] == '>')) {
       return false;
     }
     if (key - k_val < -main_d) return false;
@@ -421,10 +433,78 @@ static bool check_inframe_const_neg_offsets(Str code, Str var, int64_t key, int6
   return true;
 }
 
+// Check that `rhs` is a single pure memory dereference `*(T *)(...)` (so assigning `x_dst = rhs`
+// produces a loaded value, never a negative-offset derived pointer `w = v - K`).
+static bool is_pure_deref_expr(Str rhs) {
+  Str r = str_trim(rhs);
+  if (r.n < 6u || r.p[0] != '*' || r.p[1] != '(') return false;
+  uint32_t p = 2u;
+  int32_t depth = 1;
+  while (p < r.n && depth > 0) {
+    if (r.p[p] == '(') ++depth;
+    else if (r.p[p] == ')') --depth;
+    ++p;
+  }
+  if (depth != 0) return false;
+  while (p < r.n && is_ws(r.p[p])) ++p;
+  if (p >= r.n || r.p[p] != '(') return false;
+  depth = 0;
+  for (uint32_t k = p; k < r.n; ++k) {
+    if (r.p[k] == '(') ++depth;
+    else if (r.p[k] == ')') {
+      --depth;
+      if (depth == 0) return k == r.n - 1u;
+      if (depth < 0) return false;
+    }
+  }
+  return false;
+}
+
 struct InlineSpStrip {
   uint32_t rec_idx;
-  Str orig_code;
+  uint32_t stmt_idx;
+  Str sp_stmt;
 };
+
+// Re-insert the exact stripped `sp = sp + C;` statement at `stmt_idx` inside `{ ... }`
+// without clobbering Step 5 slot/buffer rewrites performed on the same line.
+static bool reinsert_inline_sp_stmt(VolatileArena& a, Str code, uint32_t stmt_idx, Str sp_stmt,
+                                    Str* out_code) {
+  uint32_t scan = 0u;
+  while (scan < code.n && is_ws(code.p[scan])) ++scan;
+  if (scan < code.n && code.p[scan] == '}') ++scan;
+  uint32_t open_pos = code.n;
+  for (uint32_t p = scan; p < code.n; ++p) {
+    if (code.p[p] == '{') { open_pos = p; break; }
+  }
+  if (open_pos >= code.n) return false;
+  uint32_t ins_pos = open_pos + 1u;
+  if (stmt_idx > 0u) {
+    uint32_t seen = 0u;
+    int32_t pdepth = 0;
+    int32_t bdepth = 0;
+    bool found = false;
+    for (uint32_t p = open_pos + 1u; p < code.n; ++p) {
+      if (code.p[p] == '(') ++pdepth;
+      else if (code.p[p] == ')') --pdepth;
+      else if (code.p[p] == '{') ++bdepth;
+      else if (code.p[p] == '}') { if (bdepth == 0) break; --bdepth; }
+      else if (code.p[p] == ';' && pdepth == 0 && bdepth == 0) {
+        ++seen;
+        if (seen == stmt_idx) { ins_pos = p + 1u; found = true; break; }
+      }
+    }
+    if (!found) return false;
+  }
+  StrBuf sb{};
+  if (!sb.push_str(a, Str{code.p, ins_pos}) ||
+      !sb.push_str(a, sp_stmt) ||
+      !sb.push_str(a, Str{code.p + ins_pos, code.n - ins_pos})) {
+    return false;
+  }
+  *out_code = sb.view();
+  return true;
+}
 
 static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs, uint32_t body_indent,
                                           AVec<int64_t>* out_delta, int64_t* out_main_d,
@@ -443,7 +523,7 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
       continue;
     }
     if (has_sp_mut_outside_deref(a, code) && !is_sp_self_add_sub(code)) {
-      if (!match_inline_sp_epilogue(a, code, -1, nullptr, nullptr, out_oom)) return false;
+      if (!match_inline_sp_epilogue(a, code, -1, nullptr, nullptr, nullptr, nullptr, out_oom)) return false;
       if (*out_oom) return false;
     }
   }
@@ -536,10 +616,11 @@ static bool compute_constant_frame_deltas(VolatileArena& a, AVec<WorkRec>& recs,
       continue;
     }
     if (contains_cstr(r.code, "sp", 2u) && has_sp_mut_outside_deref(a, r.code) && !is_sp_self_add_sub(r.code)) {
-      Str stripped{};
-      if (!match_inline_sp_epilogue(a, r.code, cur_d, nullptr, &stripped, out_oom)) return false;
+      Str stripped{}, sp_stmt{};
+      uint32_t stmt_idx = 0u;
+      if (!match_inline_sp_epilogue(a, r.code, cur_d, nullptr, &stripped, &stmt_idx, &sp_stmt, out_oom)) return false;
       if (*out_oom) return false;
-      if (out_inline_strips && !out_inline_strips->push(a, InlineSpStrip{i, r.code})) { *out_oom = true; return false; }
+      if (out_inline_strips && !out_inline_strips->push(a, InlineSpStrip{i, stmt_idx, sp_stmt})) { *out_oom = true; return false; }
       r.code = stripped;
     }
     (*out_delta)[i] = cur_d;
@@ -2139,11 +2220,12 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
           continue;
         }
         if (has_sp_mut_outside_deref(a, r.code) && !is_sp_self_add_sub(r.code)) {
-          Str stripped{};
-          if (!match_inline_sp_epilogue(a, r.code, D, nullptr, &stripped, &oom)) {
+          Str stripped{}, sp_stmt{};
+          uint32_t stmt_idx = 0u;
+          if (!match_inline_sp_epilogue(a, r.code, D, nullptr, &stripped, &stmt_idx, &sp_stmt, &oom)) {
             return oom ? -HEX_ERR_OOM : 0;
           }
-          if (!inline_sp_strips.push(a, InlineSpStrip{i, r.code})) return -HEX_ERR_OOM;
+          if (!inline_sp_strips.push(a, InlineSpStrip{i, stmt_idx, sp_stmt})) return -HEX_ERR_OOM;
           r.code = stripped;
           continue;
         }
@@ -2535,7 +2617,8 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
                 if (!contains_substr(used_code, v) || !has_ident_word(used_code, v)) continue;
                 hit_holding = true;
                 if (has_below_expr(used_code, v)) {
-                  if (!is_fp || !check_inframe_const_neg_offsets(used_code, v, key, main_d, &neg_shift_k)) {
+                  if (!is_fp || (is_x_assign && !is_pure_deref_expr(x_rhs)) ||
+                      !check_inframe_const_neg_offsets(used_code, v, key, main_d, &neg_shift_k)) {
                     return 0; // bail
                   }
                 }
@@ -3920,7 +4003,12 @@ int32_t hex_frame_promote(const struct HexFramePromoteArgs* args) {
 
   if (sp_left) {
     for (uint32_t si = 0u; si < inline_sp_strips.len; ++si) {
-      recs[inline_sp_strips[si].rec_idx].code = inline_sp_strips[si].orig_code;
+      const InlineSpStrip& st = inline_sp_strips[si];
+      Str restored{};
+      if (!reinsert_inline_sp_stmt(a, recs[st.rec_idx].code, st.stmt_idx, st.sp_stmt, &restored)) {
+        return -HEX_ERR_OOM;
+      }
+      recs[st.rec_idx].code = restored;
     }
   } else {
     if (!push_edit(static_cast<uint32_t>(frame_at), HEX_FRAME_EF_OMIT, {})) return -HEX_ERR_OOM;

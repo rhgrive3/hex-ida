@@ -223,26 +223,51 @@ static void collect_goto_ref_counts(VolatileArena& arena, const AVec<WorkRec>& r
     refs.push(arena, {lb, 1u});
   };
   for (uint32_t i = 0u; i < rs.len; ++i) {
-    if (rs[i].blank || rs[i].code.find_c("goto") < 0) continue;
+    if (rs[i].blank) continue;
     Str c = rs[i].code;
-    uint32_t p = 0u;
-    while (p + 4u <= c.n) {
-      int32_t at = c.find_c("goto", p);
-      if (at < 0) break;
-      uint32_t uat = static_cast<uint32_t>(at);
-      bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
-      uint32_t q = uat + 4u;
-      if (lb_ok && q < c.n && is_ws(c.p[q])) {
-        while (q < c.n && is_ws(c.p[q])) ++q;
-        if (q < c.n && is_ident_start(c.p[q])) {
-          uint32_t ls = q;
-          while (q < c.n && is_word(c.p[q])) ++q;
-          uint32_t le = q;
+    if (c.find_c("goto") >= 0) {
+      uint32_t p = 0u;
+      while (p + 4u <= c.n) {
+        int32_t at = c.find_c("goto", p);
+        if (at < 0) break;
+        uint32_t uat = static_cast<uint32_t>(at);
+        bool lb_ok = (uat == 0u || !is_word(c.p[uat - 1u]));
+        uint32_t q = uat + 4u;
+        if (lb_ok && q < c.n && is_ws(c.p[q])) {
           while (q < c.n && is_ws(c.p[q])) ++q;
-          if (q < c.n && c.p[q] == ';') add_ref(c.slice(ls, le));
+          if (q < c.n && is_ident_start(c.p[q])) {
+            uint32_t ls = q;
+            while (q < c.n && is_word(c.p[q])) ++q;
+            uint32_t le = q;
+            while (q < c.n && is_ws(c.p[q])) ++q;
+            if (q < c.n && c.p[q] == ';') add_ref(c.slice(ls, le));
+          }
         }
+        p = uat + 4u;
       }
-      p = uat + 4u;
+    }
+    // GNU computed-goto label address reference `&&<ident>`
+    if (c.find_c("&&") >= 0) {
+      uint32_t p = 0u;
+      while (p + 2u < c.n) {
+        int32_t at = c.find_c("&&", p);
+        if (at < 0) break;
+        uint32_t uat = static_cast<uint32_t>(at);
+        // Unary `&&label` cannot immediately follow an operand token (`ident`, `)`, `]`)
+        int32_t prev = static_cast<int32_t>(uat) - 1;
+        while (prev >= 0 && is_ws(c.p[prev])) --prev;
+        bool unary_ok = (prev < 0) || (!is_word(c.p[prev]) && c.p[prev] != ')' && c.p[prev] != ']');
+        if (unary_ok) {
+          uint32_t q = uat + 2u;
+          while (q < c.n && is_ws(c.p[q])) ++q;
+          if (q < c.n && is_ident_start(c.p[q])) {
+            uint32_t ls = q;
+            while (q < c.n && is_word(c.p[q])) ++q;
+            add_ref(c.slice(ls, q));
+          }
+        }
+        p = uat + 2u;
+      }
     }
   }
 }
@@ -2453,7 +2478,7 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
   };
 
   auto try_match_chain = [&](uint32_t start, uint32_t limit, uint8_t ind, bool wrapped,
-                             Str outer_base, int64_t outer_val, bool outer_has_u32_init,
+                             Str outer_base, int64_t outer_val, uint8_t outer_cast_kind, bool outer_has_u32_init,
                              Str* out_ctrl, AVec<CaseArm>& out_cases, Str* out_default, uint32_t* out_end) -> bool {
     Str ctrl_expr;
     Str base_var = outer_base;
@@ -2526,7 +2551,11 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
 
     uint32_t min_cases = wrapped ? 2u : 3u;
     if (out_cases.len < min_cases || ctrl_expr.empty()) return false;
-    if (wrapped && eq_cast_kind != 0u && !outer_has_u32_init) return false;
+    if (wrapped) {
+      const bool exact_width_match = (outer_cast_kind == eq_cast_kind);
+      const bool u32_init_ok = (outer_cast_kind == 0u && outer_has_u32_init && eq_cast_kind == 2u);
+      if (!exact_width_match && !u32_init_ok) return false;
+    }
 
     while (k < limit && rs[k].blank) ++k;
     if (k >= limit || rs[k].indent != ind) return false;
@@ -2570,8 +2599,8 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
             while (after_close < rs.len && rs[after_close].blank) ++after_close;
             if (rs[uclose].code.eq_c("}") &&
                 (after_close >= rs.len || !starts_with_kw(rs[after_close].code, "else"))) {
-              bool has_u32_init = (ock != 0u);
-              if (!has_u32_init && i > 0u) {
+              bool has_u32_init = false;
+              if (ock == 0u && i > 0u) {
                 int32_t p = static_cast<int32_t>(i) - 1;
                 while (p >= 0 && rs[p].blank) --p;
                 if (p >= 0 && rs[p].code.n > obv.n && rs[p].code.slice(0u, obv.n).eq(obv) &&
@@ -2583,7 +2612,7 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
               AVec<CaseArm> cases;
               uint32_t end_k = 0u;
               if (try_match_chain(i + 1u, uclose, static_cast<uint8_t>(ind + 1u), true,
-                                  obv, oval, has_u32_init, &ctrl_expr, cases, &def_stmt, &end_k)) {
+                                  obv, oval, ock, has_u32_init, &ctrl_expr, cases, &def_stmt, &end_k)) {
                 out.reserve(ctx.arena, rs.len + cases.len + 4u);
                 for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
                 StrBuf sh;
@@ -2627,7 +2656,7 @@ bool pass_if_chain_to_switch(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<WorkR
     Str ctrl_expr, def_stmt;
     AVec<CaseArm> cases;
     uint32_t end_k = 0u;
-    if (try_match_chain(i, rs.len, ind, false, {nullptr, 0u}, 0LL, true, &ctrl_expr, cases, &def_stmt, &end_k)) {
+    if (try_match_chain(i, rs.len, ind, false, {nullptr, 0u}, 0LL, 0u, false, &ctrl_expr, cases, &def_stmt, &end_k)) {
       out.reserve(ctx.arena, rs.len + cases.len + 4u);
       for (uint32_t t = 0u; t < i; ++t) out.push(ctx.arena, rs[t]);
       StrBuf sh;
@@ -3142,7 +3171,23 @@ bool pass_hoist_loop_return_tail(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<W
       Str c = rs[k].code;
       if (!c.empty() && c.p[0] == '}' && bd > 0) --bd;
       if (bd == 0 && line_has_kw_token(c, "continue")) {
-        last_cont = static_cast<int32_t>(k);
+        // (b) Exclude braceless inner loop `while (...) continue;` / `for (...) continue;`
+        bool braceless_inner_loop =
+            starts_with_kw(c, "while") || starts_with_kw(c, "for") || starts_with_kw(c, "do");
+        if (!braceless_inner_loop && k > i + 1u) {
+          int32_t pk = static_cast<int32_t>(k) - 1;
+          while (pk > static_cast<int32_t>(i) && rs[pk].blank) --pk;
+          if (pk > static_cast<int32_t>(i)) {
+            Str pc = rs[pk].code;
+            if (!has_brace_char(pc) &&
+                (starts_with_kw(pc, "while") || starts_with_kw(pc, "for") || pc.eq_c("do"))) {
+              braceless_inner_loop = true;
+            }
+          }
+        }
+        if (!braceless_inner_loop) {
+          last_cont = static_cast<int32_t>(k);
+        }
       }
       if (!c.empty() && c.p[c.n - 1u] == '{') ++bd;
     }
@@ -3164,6 +3209,40 @@ bool pass_hoist_loop_return_tail(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<W
       }
       if (!c.empty() && c.p[c.n - 1u] == '{') ++tbd;
     }
+
+    // (a) Reject if tail_start begins with `else` (would create orphaned else after `}`)
+    if (starts_with_kw(rs[tail_start].code, "else") || is_close_else_any(rs[tail_start].code)) continue;
+
+    // (c) Abort if any local variable declared in [i + 1, tail_start) is referenced in [tail_start, uclose)
+    bool decl_escapes_to_tail = false;
+    for (uint32_t m = i + 1u; !decl_escapes_to_tail && m < tail_start; ++m) {
+      if (rs[m].blank || !is_simple_decl_code(rs[m].code)) continue;
+      Str dc = rs[m].code;
+      uint32_t p = 0u;
+      while (p < dc.n && !decl_escapes_to_tail) {
+        if (!is_ident_start(dc.p[p])) { ++p; continue; }
+        uint32_t s = p;
+        while (p < dc.n && is_word(dc.p[p])) ++p;
+        Str tok = dc.slice(s, p);
+        // Skip common C type/qualifier keywords
+        if (tok.eq_c("int") || tok.eq_c("uint32_t") || tok.eq_c("int32_t") || tok.eq_c("uint64") ||
+            tok.eq_c("uint64_t") || tok.eq_c("int64_t") || tok.eq_c("uint8_t") || tok.eq_c("int8_t") ||
+            tok.eq_c("uint16_t") || tok.eq_c("int16_t") || tok.eq_c("uint128") || tok.eq_c("uintptr_t") ||
+            tok.eq_c("size_t") || tok.eq_c("char") || tok.eq_c("short") || tok.eq_c("long") ||
+            tok.eq_c("unsigned") || tok.eq_c("signed") || tok.eq_c("const") || tok.eq_c("volatile") ||
+            tok.eq_c("struct") || tok.eq_c("void") || tok.eq_c("double") || tok.eq_c("float") ||
+            tok.eq_c("bool") || tok.eq_c("static")) {
+          continue;
+        }
+        for (uint32_t k = tail_start; k < uclose; ++k) {
+          if (!rs[k].blank && line_has_ident_token(rs[k].code, tok)) {
+            decl_escapes_to_tail = true;
+            break;
+          }
+        }
+      }
+    }
+    if (decl_escapes_to_tail) continue;
 
     if (has_uncaptured_break_or_continue(rs.data, tail_start, uclose, true, true)) continue;
     int32_t tail_bd = 0;

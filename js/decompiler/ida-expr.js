@@ -2613,7 +2613,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const inner = br.e;
         if (isFloatWrap(inner)) return br;
         const et = typeOf(inner, env);
-        if (!isInt(et)) return br;
+        if (!isInt(et) || et.w > 64) return br;
         if (reexecutable && inner.k === 'cast' && inner.type.trim() === 'uintptr_t') return br;
         return inner;
       };
@@ -3031,8 +3031,9 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       resetCurState();
       taintIfStack();
     } else if (isElseIf) {
+      const elseIfHasBrace = (r.code ?? '').trim().endsWith('{');
       const top = ifStack[ifStack.length - 1];
-      if (top && top.indent === rIndent && !top.tainted) {
+      if (elseIfHasBrace && top && top.indent === rIndent && !top.tainted) {
         top.inElse = true;
         restorePreIf(top);
       } else {

@@ -6739,10 +6739,33 @@ function cleanupReexecutableCasts(lines) {
       curScope.structPtrLocals.set(spm[2], spm[1].trim().replace(/\s+/g, ' '));
       curScope.ptrOrArrVars.add(spm[2]);
     }
+    const splitTopDecl = (declList) => {
+      const parts = [];
+      let depth = 0;
+      let start = 0;
+      let quote = 0;
+      for (let ci = 0; ci < declList.length; ci++) {
+        const ch = declList.charCodeAt(ci);
+        if (quote) {
+          if (ch === 92) { ci++; continue; } // '\'
+          if (ch === quote) quote = 0;
+          continue;
+        }
+        if (ch === 34 || ch === 39) { quote = ch; continue; }
+        if (ch === 40 || ch === 91 || ch === 123) { depth++; continue; }
+        if (ch === 41 || ch === 93 || ch === 125) { if (depth > 0) depth--; continue; }
+        if (ch === 44 && depth === 0) {
+          parts.push(declList.slice(start, ci));
+          start = ci + 1;
+        }
+      }
+      parts.push(declList.slice(start));
+      return parts;
+    };
     // Float / double local decls (strictly excluded from (T *)(uintptr_t) stripping)
     const dfm = /^\s*(?:const\s+)?(?:float|double)\s+([^;]+);/.exec(t);
     if (dfm && !dfm[1].includes('*') && !dfm[1].includes('[')) {
-      for (const part of dfm[1].split(',')) {
+      for (const part of splitTopDecl(dfm[1])) {
         const vm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
         if (vm) curScope.floatVars.add(vm[1]);
       }
@@ -6750,14 +6773,20 @@ function cleanupReexecutableCasts(lines) {
     // Byte pointer local decls (`(?:const )?(?:uint8_t|char|unsigned char) *v`)
     const dbpm = /^\s*(?:const\s+)?(?:uint8_t|char|unsigned\s+char)\s*\*\s*([^;]+);/.exec(t);
     if (dbpm && !dbpm[1].includes('[')) {
-      for (const part of dbpm[1].split(',')) {
+      const parts = splitTopDecl(dbpm[1]);
+      for (let idx = 0; idx < parts.length; idx++) {
+        const part = parts[idx];
+        if (idx > 0 && !/^\s*\*/.test(part)) continue;
         const vm = /^\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
         if (vm) { curScope.bytePtrVars.add(vm[1]); curScope.ptrOrArrVars.add(vm[1]); }
       }
     } else if (t.includes('*') && !t.includes('(') && /^\s*(?:const\s+)?(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*[^;]+;/.test(t)) {
       const dpm = /^\s*(?:const\s+)?(?:(?:struct|union|enum)\s+)?[A-Za-z_][A-Za-z0-9_\s]*\*\s*([^;]+);/.exec(t);
       if (dpm && !dpm[1].includes('[')) {
-        for (const part of dpm[1].split(',')) {
+        const parts = splitTopDecl(dpm[1]);
+        for (let idx = 0; idx < parts.length; idx++) {
+          const part = parts[idx];
+          if (idx > 0 && !/^\s*\*/.test(part)) continue;
           const vm = /^\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
           if (vm) curScope.ptrOrArrVars.add(vm[1]);
         }
