@@ -39,6 +39,9 @@ const MAX_SCHEMA_LR = 1e6;
 const MIN_FAMILY_CAP = 2.0;
 const MAX_FAMILY_CAP = 1e5;
 const DEFAULT_PRIOR_WEIGHT = 10.0;
+const POSITIVE_SUPPORT_LR_FLOOR = 1.05;
+const STRICT_TIER_MIN_RATIO = 1.05;
+const FAMILY_CAP_HEADROOM_FACTOR = 1.25;
 const LN = Math.log;
 
 /* Inclusion hierarchy for field-name match evidence (strongest -> weakest).
@@ -51,6 +54,32 @@ export const NAME_MATCH_HIERARCHY = Object.freeze([
   'field-name-words',
   'field-name-exact',
 ]);
+
+/* Strict name-match inclusion chain (must satisfy strict > ordering). */
+export const STRICT_NAME_HIERARCHY = Object.freeze([
+  'field-name-exact-spelling',
+  'field-name-exact-normalized',
+  'field-name-contains',
+  'field-name-words',
+]);
+
+const POSITIVE_SUPPORT_CODES = new Set([
+  'property-name',
+  'accessor-name',
+  'storage-consistent',
+  'getter-verified',
+  'setter-verified',
+  'access-verified',
+  'access-proven',
+  'rmw-verified',
+]);
+
+function isPositiveSupportCode(code, meta) {
+  if (code.startsWith('field-name-')) return true;
+  if (POSITIVE_SUPPORT_CODES.has(code)) return true;
+  if (meta && meta.family === 'verified' && meta.lr >= 1.0) return true;
+  return false;
+}
 
 const REQUIRED_FAMILIES = Object.freeze([
   'name',
@@ -235,9 +264,9 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
       const nObs = st.pos + st.neg;
       const shrunkLogLr = (nObs * LN(empLr) + DEFAULT_PRIOR_WEIGHT * LN(priorLr)) / (nObs + DEFAULT_PRIOR_WEIGHT);
       let lr = Math.max(MIN_LR, Math.min(MAX_LR, Math.exp(shrunkLogLr)));
-      // Positive corroborating verification proofs (VERIFIED family with prior >= 1) never invert to < 1.0
-      if (meta.family === 'verified' && meta.lr >= 1.0 && lr < 1.0) {
-        lr = 1.0;
+      // Positive support & corroborating proof codes never invert below 1.05 due to candidate-set conditioning bias
+      if (isPositiveSupportCode(code, meta) && lr < POSITIVE_SUPPORT_LR_FLOOR) {
+        lr = POSITIVE_SUPPORT_LR_FLOOR;
       }
       lrTable[code] = {
         lr: round6(lr),
@@ -310,6 +339,35 @@ export function estimateEvidenceLRs(records, alpha = 1.0) {
         lrTable[currCode].lr = lrTable[prevCode].lr;
       }
     }
+
+    // Enforce strict ordering on STRICT_NAME_HIERARCHY:
+    // field-name-exact-spelling > field-name-exact-normalized > field-name-contains > field-name-words
+    const strictWeakToStrong = STRICT_NAME_HIERARCHY
+      .slice()
+      .reverse()
+      .filter((code) => Object.hasOwn(lrTable, code));
+    for (let i = 1; i < strictWeakToStrong.length; i++) {
+      const weaker = strictWeakToStrong[i - 1];
+      const stronger = strictWeakToStrong[i];
+      if (lrTable[stronger].lr <= lrTable[weaker].lr) {
+        lrTable[stronger].lr = round6(
+          Math.min(MAX_LR, Math.max(POSITIVE_SUPPORT_LR_FLOOR, lrTable[weaker].lr * STRICT_TIER_MIN_RATIO))
+        );
+      }
+    }
+    // Keep field-name-asked consistent with [contains, exact-normalized]
+    if (
+      Object.hasOwn(lrTable, 'field-name-asked')
+      && Object.hasOwn(lrTable, 'field-name-contains')
+      && Object.hasOwn(lrTable, 'field-name-exact-normalized')
+    ) {
+      lrTable['field-name-asked'].lr = round6(
+        Math.max(
+          lrTable['field-name-contains'].lr,
+          Math.min(lrTable['field-name-exact-normalized'].lr, lrTable['field-name-asked'].lr)
+        )
+      );
+    }
   }
 
   return {
@@ -362,15 +420,20 @@ export function estimateFamilyCaps(records, lrTable) {
     }
   }
 
-  // D5 guard: familyCaps.name must not crush the strongest name-family code LR
-  let maxNameLr = MIN_FAMILY_CAP;
-  for (const entry of Object.values(lrTable || {})) {
-    if (entry && entry.family === 'name' && typeof entry.lr === 'number' && Number.isFinite(entry.lr)) {
-      if (entry.lr > maxNameLr) maxNameLr = entry.lr;
+  // D5 structural guard: every familyCap must exceed max(LR of codes in that family) * 1.25
+  for (const fam of REQUIRED_FAMILIES) {
+    let maxCodeLr = 0;
+    for (const entry of Object.values(lrTable || {})) {
+      if (entry && entry.family === fam && typeof entry.lr === 'number' && Number.isFinite(entry.lr)) {
+        if (entry.lr > maxCodeLr) maxCodeLr = entry.lr;
+      }
     }
-  }
-  if (familyCaps.name < maxNameLr) {
-    familyCaps.name = round6(Math.min(MAX_FAMILY_CAP, maxNameLr));
+    if (maxCodeLr > 0) {
+      const minFloor = round6(Math.min(MAX_SCHEMA_LR, Math.max(MIN_FAMILY_CAP, maxCodeLr * FAMILY_CAP_HEADROOM_FACTOR)));
+      if (familyCaps[fam] < minFloor) {
+        familyCaps[fam] = minFloor;
+      }
+    }
   }
 
   return familyCaps;

@@ -1055,6 +1055,8 @@ async function buildSingleTarget(target, options) {
         analyze: useVerify ? world.analyze : null,
         scanAccess: null,
         limit: 400,
+        legacySizeFits: false,
+        mapExactTierToAsked: false,
         evidenceTable: null,
         calibration: null,
       });
