@@ -18,6 +18,12 @@
  *   - 分岐で飛び込まれる行をまたいだら、そこで追跡をやめる（前提が崩れるため）。
  */
 import { SCORE, ev, levelOf } from './blocks.js';
+import {
+  isArcIdentityHelper,
+  lookupPropertyHelper,
+  lookupPointerHelper,
+  lookupStructCopyHelper,
+} from './analysis/objc-runtime-helpers.js';
 
 /** レジスタを 1 つの鍵にする。zr は値を持たないので追跡しない。 */
 export function regKeyOf(op) {
@@ -46,9 +52,6 @@ export function locationKey(mem) {
 /* 引数レジスタ。Objective-C のメソッドは x0=self, x1=_cmd, x2 以降が引数。 */
 const ARG0 = 'x0';
 
-/** 受け取ったものをそのまま返す ARC の下働き。x0 の中身は変わらない。 */
-const IDENTITY_HELPER =
-  /objc_(retain|autorelease|retainAutorelease|retainAutoreleaseReturnValue|retainAutoreleasedReturnValue|autoreleaseReturnValue|unsafeClaimAutoreleasedReturnValue|retainBlock)$/;
 
 /** ORR が register MOV alias (`orr Xd, XZR, Xm`) だと構造的に確認できるか。 */
 function isOrrMovAlias(insn) {
@@ -107,7 +110,7 @@ export function selfRegisters(model) {
   */
   const identityCalls = new Set();
   for (const c of (model && model.calls) || []) {
-    if (typeof c?.name === 'string' && IDENTITY_HELPER.test(c.name)) identityCalls.add(c.row);
+    if (isArcIdentityHelper(c?.name)) identityCalls.add(c.row);
   }
 
   for (const insn of insns) {
@@ -560,35 +563,9 @@ export function amountOf(model, update) {
  * 増減ではないので確度は下げるが、**何をしているかは命令から確実に言える**。
  */
 /*
- * ARC が用意する property の代行関数。
- *
- *   objc_getProperty(self, _cmd, offset, atomic)                  … 位置は x2
- *   objc_setProperty*(self, _cmd, offset, value, …)               … 位置は x2、値は x3
- *
- * この形のとき、フィールドの位置は命令の中の即値としてそのまま書いてある。
+ * Objective-C ランタイム代行関数（property / pointer-slot / struct-copy）の ABI 表は
+ * js/analysis/objc-runtime-helpers.js を唯一の真実として参照する。
  */
-const PROPERTY_HELPERS = [
-  { re: /objc_getProperty/, kind: 'read', reg: 'x2', valueReg: 'x0' },
-  { re: /objc_setProperty_(?:atomic|nonatomic)(?:_copy)?\b/, kind: 'write', reg: 'x3', valueReg: 'x2' },
-  { re: /objc_setProperty/, kind: 'write', reg: 'x2', valueReg: 'x3' },
-];
-
-/*
- * もう 1 つの形。フィールドの**場所**を作って、その番地を代行関数へ渡す。
- *
- *   -[ADJActivityHandler logger]:
- *       add x0, x0, #0x90            ← self の +0x90 の番地
- *       bl  _objc_loadWeakRetained   ← そこから読む
- *       b   _objc_autoreleaseReturnValue
- *
- * weak な参照や ARC の代入はすべてこの形になる。x0 に何を作ったかを見れば、
- * 触っているフィールドがそのまま分かる。
- */
-const POINTER_HELPERS = [
-  { re: /objc_loadWeakRetained|objc_loadWeak\b/, kind: 'read' },
-  { re: /objc_storeStrong|objc_storeWeak|objc_initWeak|objc_copyWeak|objc_moveWeak/, kind: 'write' },
-  { re: /objc_destroyWeak/, kind: 'write' },
-];
 
 /** 代行関数に渡している位置（直前の mov で作られた即値）。 */
 function immediateArg(insns, at, reg) {
@@ -666,18 +643,33 @@ function propertyHelperUpdates(model, insns, self) {
   const out = [];
   for (const c of model.calls || []) {
     if (!c.name) continue;
-    const ptr = POINTER_HELPERS.find((h) => h.re.test(c.name));
+    const ptr = lookupPointerHelper(c.name);
     if (ptr) {
       const at2 = insns.findIndex((i) => i.row === c.row);
-      const where = at2 < 0 ? null : selfOffsetIn(model, insns, at2, self, 'x0');
-      if (where) out.push(helperUpdate(ptr.kind, where, c));
+      const where = at2 < 0 ? null : selfOffsetIn(model, insns, at2, self, ptr.slotReg);
+      if (where) out.push(helperUpdate(ptr.kind, where, c, ptr.valueReg));
       continue;
     }
-    const hit = PROPERTY_HELPERS.find((h) => h.re.test(c.name));
+    const structCopy = lookupStructCopyHelper(c.name);
+    if (structCopy) {
+      const atS = insns.findIndex((i) => i.row === c.row);
+      if (atS < 0) continue;
+      const sizeVal = immediateArg(insns, atS, structCopy.sizeReg);
+      const size = sizeVal != null && sizeVal > 0n ? Number(sizeVal) : 8;
+      const dstWhere = selfOffsetIn(model, insns, atS, self, structCopy.destReg);
+      if (dstWhere) {
+        out.push(helperUpdate('write', dstWhere, c, structCopy.srcReg, size));
+        continue;
+      }
+      const srcWhere = selfOffsetIn(model, insns, atS, self, structCopy.srcReg);
+      if (srcWhere) out.push(helperUpdate('read', srcWhere, c, structCopy.destReg, size));
+      continue;
+    }
+    const hit = lookupPropertyHelper(c.name);
     if (!hit) continue;
     const at = insns.findIndex((i) => i.row === c.row);
     if (at < 0) continue;
-    const disp = immediateArg(insns, at, hit.reg);
+    const disp = immediateArg(insns, at, hit.offsetReg);
     if (disp == null) continue;
     out.push(helperUpdate(hit.kind, { disp }, c, hit.valueReg));
   }
@@ -685,15 +677,15 @@ function propertyHelperUpdates(model, insns, self) {
 }
 
 /** 代行関数ごしのフィールド操作を、ふつうの読み書きと同じ形にそろえる。 */
-function helperUpdate(kind, where, call, valueReg = null) {
-  const reg = valueReg ?? (kind === 'read' ? 'x0' : 'x3');
+function helperUpdate(kind, where, call, valueReg = undefined, size = 8) {
+  const reg = valueReg !== undefined ? valueReg : (kind === 'read' ? 'x0' : 'x3');
   const disp = where.disp != null ? where.disp : null;
   const indexAddr = where.indexAddr != null ? where.indexAddr : null;
   const key = 'x0@' + (indexAddr != null ? 'iv' + indexAddr.toString() : String(disp));
   return {
     kind,
-    location: { base: 'x0', disp, size: 8, stack: false, key, indexAddr, self: true },
-    from: kind === 'read' ? { row: call.row, address: call.address, base: 'x0', disp, size: 8 } : null,
+    location: { base: 'x0', disp, size, stack: false, key, indexAddr, self: true },
+    from: kind === 'read' ? { row: call.row, address: call.address, base: 'x0', disp, size } : null,
     steps: [],
     store: { row: call.row, address: call.address, reg },
     register: reg,
@@ -742,9 +734,9 @@ function delegatedAccessor(model, insns) {
    * 確定しているなら、その ABI を優先する。
    */
   const tailCall = (model.calls || []).find((c) => c.row === tail.row && c.name);
+  const tailHelper = tailCall ? lookupPropertyHelper(tailCall.name) : null;
   let kind = takesValue ? 'write' : 'read';
-  if (tailCall && /objc_setProperty/.test(tailCall.name)) kind = 'write';
-  else if (tailCall && /objc_getProperty/.test(tailCall.name)) kind = 'read';
+  if (tailHelper) kind = tailHelper.kind;
   return {
     kind,
     location: {
