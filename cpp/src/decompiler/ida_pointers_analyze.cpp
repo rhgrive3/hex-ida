@@ -2834,6 +2834,39 @@ void run_void_ptr_retyping(GlobalCtx& ctx) {
   }
 }
 
+static bool is_safe_struct_cast_source(Str type_str) {
+  Str t = type_str.trim();
+  while (t.n > 0) {
+    if (t.n > 6 && bytes_eq(t.p, "const", 5) && is_ws(t.p[5])) {
+      t = t.slice(5, t.n).trim();
+      continue;
+    }
+    if (t.n > 9 && bytes_eq(t.p, "volatile", 8) && is_ws(t.p[8])) {
+      t = t.slice(8, t.n).trim();
+      continue;
+    }
+    if (t.n > 9 && bytes_eq(t.p, "restrict", 8) && is_ws(t.p[8])) {
+      t = t.slice(8, t.n).trim();
+      continue;
+    }
+    break;
+  }
+  if (t.n == 0) return false;
+  bool has_star = false;
+  for (uint32_t i = 0; i < t.n; ++i) {
+    if (t.p[i] == '(') return false;
+    if (t.p[i] == '*') has_star = true;
+  }
+  if (has_star) return true;
+  return t.eq_c("uint64") || t.eq_c("uint64_t") ||
+         t.eq_c("int64") || t.eq_c("int64_t") ||
+         t.eq_c("uintptr_t") || t.eq_c("intptr_t") ||
+         t.eq_c("size_t") || t.eq_c("ssize_t") ||
+         t.eq_c("unsigned __int64") || t.eq_c("__int64") ||
+         t.eq_c("long") || t.eq_c("unsigned long") ||
+         t.eq_c("long long") || t.eq_c("unsigned long long");
+}
+
 // ── Deterministic Inferred Struct Recovery (`hex_s_<hash8>`, Prompt 4B) ──
 
 struct InferredField {
@@ -3275,7 +3308,7 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
             bool need_uptr = false;
             if (is_reexecutable(ctx)) {
               for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
-                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+                if (cur_sig.params[pi2].name.eq(ri) && !is_safe_struct_cast_source(cur_sig.params[pi2].type)) {
                   need_uptr = true; break;
                 }
               }
@@ -3353,7 +3386,7 @@ void run_inferred_struct_recovery(GlobalCtx& ctx, StrBuf& out_typedefs) {
             bool need_uptr = false;
             if (is_reexecutable(ctx)) {
               for (uint32_t pi2 = 0; pi2 < cur_sig.param_count; ++pi2) {
-                if (cur_sig.params[pi2].name.eq(ri) && is_int64_type(cur_sig.params[pi2].type)) {
+                if (cur_sig.params[pi2].name.eq(ri) && !is_safe_struct_cast_source(cur_sig.params[pi2].type)) {
                   need_uptr = true; break;
                 }
               }

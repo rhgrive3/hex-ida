@@ -2927,6 +2927,13 @@ function isSafeUintptrStripOperand(after, postTypes) {
     if (hasW7PostfixAfter(after, acl + 1)) return false;
     const inner = after.slice(1, acl).trim();
     if (!inner) return false;
+    // 4a. Parenthesized single identifier `(ident)` in postTypes (64-bit int or non-fn ptr)
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) && !inner.startsWith('global_')) {
+      const ty = postTypes.get(inner);
+      if (!ty) return false;
+      const tr = ty.trim();
+      return W7_INT64_TYPES.has(tr) || isW7NonFnPtrType(tr);
+    }
     let depth = 0;
     let opPos = -1;
     for (let k = 0; k < inner.length; k++) {
@@ -2959,15 +2966,56 @@ function isSafeUintptrStripOperand(after, postTypes) {
   return false;
 }
 
+function isFnPtrCastInside(inside) {
+  const lp = inside.indexOf('(');
+  if (lp <= 0) return false;
+  let p = lp + 1;
+  while (p < inside.length && /\s/.test(inside[p])) p++;
+  if (p >= inside.length || inside[p] !== '*') return false;
+  const rp = matchParen(inside, lp);
+  if (rp < 0) return false;
+  let q = rp + 1;
+  while (q < inside.length && /\s/.test(inside[q])) q++;
+  if (q >= inside.length || inside[q] !== '(') return false;
+  const argRp = matchParen(inside, q);
+  return argRp >= 0 && argRp + 1 === inside.length;
+}
+
 function applyW7ChainedPtrU64(s, postTypes, postCtx) {
   let out = '';
   let changed = false;
   let i = 0;
   while (i < s.length) {
     if (s[i] === '(') {
-      const cl = s.indexOf(')', i + 1);
+      const cl = matchParen(s, i);
       if (cl > i + 1) {
         const inside = s.slice(i + 1, cl).trim();
+        if (inside === 'uint64' || inside === 'uint64_t') {
+          let p = cl + 1;
+          while (p < s.length && /\s/.test(s[p])) p++;
+          if (s.slice(p).startsWith('(uintptr_t)')) {
+            i = p;
+            changed = true;
+            continue;
+          }
+        }
+        if (inside.includes('(') && isFnPtrCastInside(inside)) {
+          let p = cl + 1;
+          while (p < s.length && /\s/.test(s[p])) p++;
+          const tail = s.slice(p);
+          if (tail.startsWith('(uintptr_t)') || tail.startsWith('(intptr_t)')) {
+            const castLen = tail.startsWith('(uintptr_t)') ? 11 : 10;
+            let afterPos = p + castLen;
+            while (afterPos < s.length && /\s/.test(s[afterPos])) afterPos++;
+            const after = s.slice(afterPos);
+            if (isW7ZeroIntLitPrefix(after)) {
+              out += s.slice(i, cl + 1);
+              i = afterPos;
+              changed = true;
+              continue;
+            }
+          }
+        }
         if (!inside.includes('(') && inside.length > 1 && inside.endsWith('*')) {
           let q = 0;
           while (q < inside.length && inside[inside.length - 1 - q] === '*') q++;
@@ -3100,6 +3148,135 @@ function splitBaseAndOffsetJs(addrExpr) {
   }
   if (!/^&?[A-Za-z_][A-Za-z0-9_]*$/.test(base)) return null;
   return { base, off: opCh === '-' ? -offVal : offVal, hadByteCast };
+}
+
+const POST_DCE_CTRL_KW_RE = /^(?:if|else|while|for|do|switch|return)\b/;
+const POST_DCE_SKIP_KW_RE = /^(?:goto|break|continue|case|default)\b/;
+const POST_DCE_ATOMIC_RE = /\b__atomic_[A-Za-z0-9_]*\s*\(/;
+const POST_DCE_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=][\s\S]*);\s*$/;
+
+function postDceIsWordChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function postDceIsIdentStart(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function postDceIsSimpleStmt(r, postDeclRecs) {
+  if (!r || r.removed || r.blank) return false;
+  if (r.kind === 'decl' || postDeclRecs.has(r)) return false;
+  const c = r.code;
+  if (!c) return false;
+  const len = c.length;
+  if (c.charCodeAt(len - 1) !== 59) return false;
+  if (c.indexOf(';') !== len - 1 || c.includes('{') || c.includes('}')) return false;
+  return !LABEL_RE.test(c) && !BRACELESS_HEAD_RE.test(c) && !POST_DCE_SKIP_KW_RE.test(c);
+}
+
+function postDceAddReadIdents(expr, localSet, readSet) {
+  if (!expr) return;
+  IDENT_RE.lastIndex = 0;
+  let m;
+  while ((m = IDENT_RE.exec(expr)) !== null) {
+    if (localSet.has(m[0])) readSet.add(m[0]);
+  }
+}
+
+function eliminatePostTidyDeadStores(body, activeParams, postDecls, overBudgetStep, markRemoved) {
+  if (overBudgetStep && overBudgetStep()) return;
+  const paramSet = new Set();
+  if (activeParams) {
+    for (const [pn] of activeParams) paramSet.add(pn);
+  }
+  const localSet = new Set();
+  const postDeclRecs = new Set();
+  for (const [name, de] of postDecls) {
+    if (de && de.rec) postDeclRecs.add(de.rec);
+    if (!name || !de || de.removed || de.rec?.removed) continue;
+    if (name.startsWith('global_') || paramSet.has(name)) continue;
+    if (String(de.type ?? '').trim().startsWith('hex_s_')) continue;
+    localSet.add(name);
+  }
+  if (localSet.size === 0) return;
+
+  const addrTaken = new Set();
+  const readSet = new Set();
+  for (let bi = 0; bi < body.length; bi++) {
+    const r = body[bi];
+    if (!r || r.removed || r.blank || !r.code) continue;
+    const c = r.code;
+    if (c.includes('&')) {
+      for (let k = 0; k < c.length; k++) {
+        if (c[k] !== '&') continue;
+        if (k + 1 < c.length && c[k + 1] === '&') { k++; continue; }
+        if (k > 0 && c[k - 1] === '&') continue;
+        let j = k + 1;
+        while (j < c.length && (c[j] === ' ' || c[j] === '\t')) j++;
+        let hadLp = false;
+        if (j < c.length && c[j] === '(') {
+          hadLp = true;
+          j++;
+          while (j < c.length && (c[j] === ' ' || c[j] === '\t')) j++;
+        }
+        if (j < c.length && postDceIsIdentStart(c[j])) {
+          const s = j++;
+          while (j < c.length && postDceIsWordChar(c[j])) j++;
+          let after = j;
+          while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
+          if (hadLp) {
+            if (after >= c.length || c[after] !== ')') continue;
+            after++;
+            while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
+          }
+          if (after < c.length && (c[after] === '&' || c[after] === '=')) continue;
+          addrTaken.add(c.slice(s, j));
+        }
+      }
+    }
+    const isDecl = r.kind === 'decl' || postDeclRecs.has(r);
+    if (isDecl) {
+      const eq = c.indexOf('=');
+      if (eq >= 0) postDceAddReadIdents(c.slice(eq + 1), localSet, readSet);
+      continue;
+    }
+    if (postDceIsSimpleStmt(r, postDeclRecs)) {
+      const am = POST_DCE_ASSIGN_RE.exec(c.trim());
+      if (am) {
+        postDceAddReadIdents(am[2].trim(), localSet, readSet);
+        continue;
+      }
+    }
+    postDceAddReadIdents(c, localSet, readSet);
+  }
+
+  let prevCode = '';
+  for (let bi = 0; bi < body.length; bi++) {
+    const r = body[bi];
+    if (!r || r.removed || r.blank) continue;
+    const curCode = r.code;
+    const prevBraceless = prevCode.length > 0 && BRACELESS_HEAD_RE.test(prevCode);
+    if (!prevBraceless && postDceIsSimpleStmt(r, postDeclRecs) && !POST_DCE_CTRL_KW_RE.test(curCode)) {
+      const am = POST_DCE_ASSIGN_RE.exec(curCode.trim());
+      if (am) {
+        const lhs = am[1];
+        const rhs = am[2].trim();
+        if (
+          localSet.has(lhs)
+          && !addrTaken.has(lhs)
+          && !readSet.has(lhs)
+          && isPureExpr(rhs)
+          && !POST_DCE_ATOMIC_RE.test(rhs)
+        ) {
+          markRemoved(r);
+          continue;
+        }
+      }
+    }
+    prevCode = curCode;
+  }
 }
 
 function coalesceContiguousMemCopiesJs(sig, body) {
@@ -3626,7 +3803,7 @@ function idaStyleCore(lines, options) {
       const r = body[i];
       if (r.removed || r.blank || !r.code.includes('&')) continue;
       const c = r.code.includes('&&') ? r.code.replace(/&&/g, '  ') : r.code;
-      for (const m of c.matchAll(/&\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[&=])/g)) addrTakenSet.add(m[1]);
+      for (const m of c.matchAll(/&\s*(?:\(\s*)?([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*\))?(?!\s*[&=])/g)) addrTakenSet.add(m[1]);
     }
   };
   refreshAddrTaken();
@@ -6149,6 +6326,8 @@ function idaStyleCore(lines, options) {
         if (next !== r.code) r.code = next;
       }
     }
+    // Self-contained post-tidy zero-read pure local store cleanup (1:1 mirror of C++ eliminate_post_tidy_dead_stores)
+    eliminatePostTidyDeadStores(body, postSig ? postSig.params : sig.params, postDecls, overBudgetStep, markRecRemoved);
     dropDefinitelyAssignedInits(live(), postDecls, { skipEarlyExit: true });
   }
 
