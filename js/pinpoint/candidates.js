@@ -1002,6 +1002,9 @@ export function narrowFieldCandidates(candidates, universe, opts = {}) {
     asked = byName.concat(lexical);
   } else {
     asked = list.filter((c) => c.askedBySequence || c.askedByWords);
+    if (!asked.length) {
+      asked = list.filter((/** @type {any} */ c) => c.askedByPlural);
+    }
   }
 
   const narrowed = asked.length > 0 && (asked.length < list.length || asked.length < universe);

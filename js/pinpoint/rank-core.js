@@ -792,6 +792,7 @@ export async function runFieldPinpointCore(opts = {}) {
       askedByIvarSpelling: r.nameHit?.exactTier === 'spelling',
       askedBySequence: builtEv.askedBySequence,
       askedByWords: builtEv.askedByWords,
+      askedByPlural: !!builtEv.askedByPlural,
       exactTier: builtEv.exactTier,
       typeClass: builtEv.typeClass,
       anonymous: !!r.iv.anonymous,

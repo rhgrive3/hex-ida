@@ -451,6 +451,19 @@ export function estimateFamilyCaps(records, lrTable) {
       }
     }
   }
+  if (
+    Object.hasOwn(familyCaps, 'verified')
+    && lrTable?.['access-verified']?.lr > 1
+    && lrTable?.['rmw-verified']?.lr > 1
+  ) {
+    const rmwHeadroom = round6(Math.min(
+      MAX_FAMILY_CAP,
+      lrTable['access-verified'].lr * lrTable['rmw-verified'].lr * FAMILY_CAP_HEADROOM_FACTOR,
+    ));
+    if (familyCaps.verified < rmwHeadroom) {
+      familyCaps.verified = rmwHeadroom;
+    }
+  }
 
   return familyCaps;
 }

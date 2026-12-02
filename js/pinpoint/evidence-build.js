@@ -332,8 +332,6 @@ export function buildFieldEvidence(candidate, goal, opts = {}) {
       ev.push(evidence('field-name-contains', 1, { name: primaryName, term: primaryNameHit.term }));
     } else if (!isPreset && primaryNameHit.literal && primaryNameHit.words) {
       ev.push(evidence('field-name-words', 1, { name: primaryName, term: primaryNameHit.term }));
-    } else if (!isPreset && primaryNameHit.isPluralMatch && primaryNameHit.score >= 0.7 && primaryNameHit.term === goal.text) {
-      ev.push(evidence('field-name-words', primaryNameHit.score, { name: primaryName, term: primaryNameHit.term, plural: true }));
     } else if (primaryNameHit.exact && (isPreset || primaryNameHit.score >= 0.85)) {
       ev.push(evidence('field-name-exact', primaryNameHit.score, { name: primaryName, term: primaryNameHit.term }));
     } else if (primaryNameHit.score >= 0.6) {
@@ -346,10 +344,8 @@ export function buildFieldEvidence(candidate, goal, opts = {}) {
   const askedByName = !isPreset && !!(nameIsExactLiteral || propIsExactLiteral);
   const askedBySequence = !isPreset && !!((nameHit && nameHit.literal && nameHit.sequence) || (pm && pm.literal && pm.sequence));
   const isFullPluralHit = (/** @type {any} */ hit) => !!(hit && hit.isPluralMatch && hit.score >= 0.7 && hit.term === goal.text);
-  const askedByWords = !isPreset && !!(
-    (nameHit && ((nameHit.literal && nameHit.words) || isFullPluralHit(nameHit)))
-    || (pm && ((pm.literal && pm.words) || isFullPluralHit(pm)))
-  );
+  const askedByWords = !isPreset && !!((nameHit && nameHit.literal && nameHit.words) || (pm && pm.literal && pm.words));
+  const askedByPlural = !isPreset && !!(isFullPluralHit(nameHit) || isFullPluralHit(pm));
 
   if (prop) {
     if (pm) {
@@ -442,6 +438,7 @@ export function buildFieldEvidence(candidate, goal, opts = {}) {
     askedByName,
     askedBySequence,
     askedByWords,
+    askedByPlural,
     exactTier: primaryExactTier,
     typeClass: classifyFieldTypeClass(iv),
     accessors,

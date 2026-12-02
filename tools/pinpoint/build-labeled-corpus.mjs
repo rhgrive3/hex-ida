@@ -35,6 +35,8 @@ import { fileURLToPath } from 'node:url';
 
 import { openBinary } from '../../tests/harness.mjs';
 import { pinpointField } from '../../js/pinpoint.js';
+import { buildFieldEvidence } from '../../js/pinpoint/evidence-build.js';
+import { fuse } from '../../js/evidence.js';
 import { parseGoal, normalizeFieldName } from '../../js/goals.js';
 import { buildSwiftMetadataModel } from '../../js/swift.js';
 import { scanVtables } from '../../js/analysis/wasm-vtable-scanner.js';
@@ -1036,6 +1038,20 @@ async function buildSingleTarget(target, options) {
   const jsonlLines = [];
   const diagCache = new Map();
 
+  const realBgPool = [];
+  if (world.fields && world.fields.classes instanceof Map) {
+    for (const cls of world.fields.classes.values()) {
+      const propMap = new Map((cls.properties || []).map((pr) => [pr.ivar, pr]));
+      for (const iv of cls.ivars || []) {
+        if (!iv || !iv.name) continue;
+        realBgPool.push({ cls, iv, prop: propMap.get(iv.name) || null });
+      }
+    }
+    realBgPool.sort((a, b) =>
+      (a.cls.name < b.cls.name ? -1 : a.cls.name > b.cls.name ? 1 : 0)
+      || (a.iv.name < b.iv.name ? -1 : a.iv.name > b.iv.name ? 1 : 0));
+  }
+
   for (const kind of QUERY_KINDS) {
     const sampled = stride(allByKind[kind], sample);
     const kt0 = performance.now();
@@ -1212,38 +1228,44 @@ async function buildSingleTarget(target, options) {
       if (truthIdx >= keepLimit) {
         serializedCands.push(serializeCandidate(cands[truthIdx], truthIdx + 1, true));
       }
-      // Stratified background negatives outside the narrowed shortlist prevent selection-bias
-      // collapse of name-evidence LRs and low-score calibration bins as narrowing improves.
+      // Stratified real-ivar background negatives outside the narrowed shortlist prevent
+      // selection-bias collapse of name-evidence LRs and low-score calibration bins as
+      // narrowing improves, while preserving true non-name H0 distributions (e.g. storage-consistent).
       const bgTargetCount = Math.min(8, Math.max(0, maxCandidates - serializedCands.length));
-      if (bgTargetCount > 0 && truthInCandidates) {
-        const bgPrior = 1 / Math.max(2, (res?.priorCandidates || res?.universe || 200) + 40);
-        const bgLogOdds = Math.log(bgPrior / (1 - bgPrior));
+      if (bgTargetCount > 0 && truthInCandidates && realBgPool.length > 0) {
+        const priorN = res?.priorCandidates || res?.universe || 200;
         const seenKeys = new Set(serializedCands.map((sc) => `${sc.className || ''}.${sc.fieldName || ''}`));
+        const truthKey = `${q.truth?.className || ''}.${q.truth?.fieldName || ''}`;
+        const seed = (i * 131 + kind.length * 17 + realBgPool.length) % realBgPool.length;
+        const step = Math.max(1, Math.floor(realBgPool.length / (bgTargetCount + 3)));
         let added = 0;
-        for (let bi = 0; bi < bgTargetCount; bi++) {
-          const syntheticName = `__bg_neg_${kind}_${i}_${bi}`;
-          if (seenKeys.has(`__bg__.${syntheticName}`)) continue;
-          added++;
-          serializedCands.push({
-            rank: serializedCands.length + 1,
-            isTruth: false,
-            source: 'background',
+        for (let probe = 0; probe < realBgPool.length && added < bgTargetCount; probe++) {
+          const item = realBgPool[(seed + probe * step) % realBgPool.length];
+          const k = `${item.cls.name}.${item.iv.name}`;
+          if (k === truthKey || seenKeys.has(k)) continue;
+          seenKeys.add(k);
+          const builtEv = buildFieldEvidence({
+            cls: item.cls,
+            iv: item.iv,
+            prop: item.prop,
+            nameHit: null,
+            propHit: null,
+            source: 'objc',
+          }, goal, { pointerBytes: 8 });
+          const fused = fuse(builtEv.evidence, { candidates: priorN });
+          serializedCands.push(serializeCandidate({
+            className: item.cls.name,
+            field: item.iv,
+            source: 'objc',
             recallLane: false,
-            className: '__background__',
-            fieldName: syntheticName,
-            offset: null,
-            typeClass: 'unknown',
-            typeRaw: null,
-            probability: Number(bgPrior.toFixed(6)),
-            rawLogOdds: Number(bgLogOdds.toFixed(6)),
-            logOdds: Number(bgLogOdds.toFixed(6)),
-            independentGroups: 0,
-            groups: [],
+            typeClass: builtEv.typeClass,
+            fusion: fused,
             verified: false,
-            verifiedVia: [],
+            verifications: [],
             askedByName: false,
-            evidence: [],
-          });
+            evidence: builtEv.evidence,
+          }, serializedCands.length + 1, false));
+          added++;
         }
       }
 
