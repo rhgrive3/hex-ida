@@ -28,9 +28,11 @@ import { classifyFunction, discoverSubsystems } from '../recognition/classifier.
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
 import { installAssistant } from '../ai/ui/assistant.js';
 import {
-  classifyOmnibox, intentLabel, COMMANDS,
-  rankSearchResults, scoreSearchMatch, matchGoalForQuery,
+  classifyOmnibox, intentLabel,
 } from '../ai/interaction/omnibox.js';
+import {
+  buildOmniboxCandidatesSync, buildOmniboxCandidates, dispatchOmniboxItem,
+} from './omnibox-dispatch.js';
 import { buildGoalCandidateSummary, findGoalHighlightLines } from './function-analysis-presentation.js';
 import { invalidateScopedAnalysis } from '../analysis/query/scoped-host.js';
 import { LRU } from '../lru.js';
@@ -5142,7 +5144,30 @@ function getSymbolLookupMap(sym) {
   return getSymbolLookupEntry(sym).map;
 }
 
-function resolveUniqueExactSymbol(app, name, { requireFunction = false } = {}) {
+function isExternalSymbolAddr(app, addr) {
+  let big;
+  try { big = BigInt(addr); } catch { return false; }
+  const sym = app?.symbols;
+  const ex = sym?.exact?.(big);
+  if (ex && (ex.kind === 1 || ex.kind === 2)) return true;
+  const regions = app?.store?.get?.('regions') || [];
+  const region = regionContainingAddress(regions, big);
+  const sec = String(region?.section || region?.name || '').trim();
+  if (/^(?:__stubs|__objc_stubs|__auth_stubs|__got|__la_symbol_ptr|__nl_symbol_ptr|\.plt(?:\.|$)|\.got(?:\.|$))$/i.test(sec)) {
+    return true;
+  }
+  if (Array.isArray(sym?.imports)) {
+    for (const imp of sym.imports) {
+      const impAddr = imp?.addr ?? imp?.address;
+      if (impAddr != null) {
+        try { if (BigInt(impAddr) === big) return true; } catch { /* ignore */ }
+      }
+    }
+  }
+  return false;
+}
+
+function resolveUniqueExactSymbol(app, name, { requireFunction = false, excludeExternal = false } = {}) {
   const wanted = String(name || '').trim().toLowerCase();
   if (!wanted) return { addr: null, ambiguous: false };
   const sym = app?.symbols;
@@ -5152,7 +5177,9 @@ function resolveUniqueExactSymbol(app, name, { requireFunction = false } = {}) {
   for (const key of candidates) {
     const set = exact.get(key);
     if (!set || !set.size) continue;
-    const matches = requireFunction ? [...set].filter((a) => isFunctionStart(app, a)) : [...set];
+    let matches = [...set];
+    if (excludeExternal) matches = matches.filter((a) => !isExternalSymbolAddr(app, a));
+    if (requireFunction) matches = matches.filter((a) => isFunctionStart(app, a));
     if (!matches.length) continue;
     if (matches.length === 1) return { addr: matches[0], ambiguous: false };
     const fnMatches = requireFunction ? matches : matches.filter((a) => isFunctionStart(app, a));
@@ -5220,6 +5247,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   form.append(input, hint, go, results);
 
   let dropdownItems = [];
+  let dropdownQuery = '';
   let activeIndex = -1;
   let dropdownTimer = 0;
   let dropdownSerial = 0;
@@ -5250,6 +5278,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     dropdownController?.abort?.('dropdown-closed');
     dropdownController = null;
     dropdownItems = [];
+    dropdownQuery = '';
     activeIndex = -1;
     results.hidden = true;
     results.replaceChildren();
@@ -5271,47 +5300,92 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     activeRow?.scrollIntoView?.({ block: 'nearest' });
   };
 
-  const openDropdownItem = (item, { toCode = false } = {}) => {
-    if (!item) return;
-    if (item.kind === 'command') {
-      hideResults();
-      input.blur();
-      runCommand({ kind: 'command', command: item.command, value: item.command });
-      return;
+  const runCommand = (intent) => {
+    const cmdId = intent.command || (/^(class-?tree|tree|クラスツリー|ツリー)$/i.test(String(intent.value || '').trim()) ? 'classtree' : null);
+    switch (cmdId) {
+      case 'classtree': requireFile(app, () => openClassTreeFromProduct(app)); return true;
+      case 'code': router.navigate('/code'); return true;
+      case 'explorer': router.navigate('/explorer/functions'); return true;
+      case 'results': router.navigate('/results'); return true;
+      case 'settings': router.navigate('/settings'); return true;
+      case 'help': router.navigate('/help'); return true;
+      case 'learn': router.navigate('/learn'); return true;
+      case 'advanced': router.navigate('/advanced'); return true;
+      case 'search': requireFile(app, () => showSearchPanel(app)); return true;
+      case 'jump': requireFile(app, () => showJump(app)); return true;
+      case 'patch': requireFile(app, () => showPatches(app)); return true;
+      case 'export': requireFile(app, () => exportProjectFromProduct(app)); return true;
+      case 'import': requireFile(app, () => importProjectFromProduct(app)); return true;
+      case 'diff': router.navigate('/diff'); return true;
+      case 'pseudocode': requireFile(app, () => {
+        const target = currentFunctionAddr(app);
+        if (target != null) router.navigate('/function/' + BigInt(target).toString() + '/pseudocode');
+        else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
+      }); return true;
+      case 'investigate': router.navigate('/investigate'); return true;
+      case 'ai': getAssistant()?.open(); return true;
+      case 'agent': getAssistant()?.open({ mode: 'agent' }); return true;
+      default: return false;
     }
-    if (item.kind === 'investigate') {
-      hideResults();
-      input.blur();
-      rememberQuery(item.query, app);
-      if (item.goal) {
-        if (typeof app.showCandidates === 'function') app.showCandidates(item.goal);
-        else showCandidates(app, item.goal);
-      } else {
-        runInvestigation(app, item.query);
-      }
-      return;
-    }
-    if (item.addr == null) return;
-    const addr = BigInt(item.addr);
-    hideResults();
-    input.blur();
-    if (item.kind === 'recent') {
-      router.navigate('/code/' + addr.toString());
-      return;
-    }
-    if (toCode || item.kind === 'address') {
-      if (app.goToAddress(addr, { announce: true })) router.navigate('/code/' + addr.toString());
-      return;
-    }
-    if (item.kind === 'saved') {
-      openAddressTarget(app, router, addr);
-      return;
-    }
-    openAddressTarget(app, router, addr, { preferTab: 'pseudocode' });
   };
 
-  const renderDropdown = (items, { autoSelectFirst = false } = {}) => {
+  const showNoResultsNextActions = (query) => {
+    const q = String(query || '').trim();
+    const sheet = new Sheet(text('見つかりませんでした', 'No matches found'));
+    sheet.body.append(
+      el('div', 'hint', text(
+        `「${q}」に一致する関数・文字列・シンボルが見つかりませんでした。代わりに次の方法を選べます：`,
+        `No functions, strings, or symbols matched "${q}". You can try one of these next steps:`,
+      )),
+      button(text('自動解析で探す', 'Auto-investigate'), 'chip', () => {
+        sheet.close();
+        rememberQuery(q, app);
+        runInvestigation(app, q);
+      }),
+      button(text('AIに聞く', 'Ask AI'), 'chip', () => {
+        sheet.close();
+        const assistant = getAssistant?.();
+        if (assistant) assistant.ask(q);
+        else router.navigate('/investigate?q=' + encodeURIComponent(q));
+      }),
+      button(text('文字列一覧を開く', 'Open Strings Explorer'), 'chip', () => {
+        sheet.close();
+        router.navigate('/explorer/strings?q=' + encodeURIComponent(q));
+      }),
+      button(text('関数一覧を開く', 'Open Functions Explorer'), 'chip', () => {
+        sheet.close();
+        router.navigate('/explorer/functions?q=' + encodeURIComponent(q));
+      }),
+    );
+  };
+
+  const dispatchCtx = {
+    app,
+    router,
+    ja,
+    runCommand,
+    toast,
+    getAssistant,
+    rememberQuery,
+    showGoalCandidates: (a, goal) => {
+      if (typeof a.showCandidates === 'function') a.showCandidates(goal);
+      else showCandidates(a, goal);
+    },
+    runInvestigation,
+    openAddressTarget,
+    showNoResultsNextActions,
+  };
+
+  const openDropdownItem = (item, { toCode = false } = {}) => {
+    if (!item) return;
+    hideResults();
+    input.blur();
+    dispatchOmniboxItem(item, { ...dispatchCtx, toCode });
+  };
+
+  const renderDropdown = (items, { autoSelectFirst = false, query = '' } = {}) => {
     dropdownItems = items.slice(0, 10);
+    dropdownQuery = query;
     activeIndex = -1;
     results.replaceChildren();
     if (!dropdownItems.length) {
@@ -5329,7 +5403,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       if (item.badge) left.append(h('span', 'ui-command-result-badge', item.badge));
       left.append(h('span', 'ui-command-result-title', item.title));
       if (item.note) left.append(h('span', 'ui-command-result-note', item.note));
-      const rightText = (item.kind === 'command' || item.kind === 'investigate')
+      const rightText = (
+        item.kind === 'command'
+        || item.kind === 'unknown-command'
+        || item.kind === 'investigate'
+        || item.kind === 'ai-ask'
+        || item.kind === 'search-strings'
+        || item.kind === 'search-all'
+        || item.kind === 'no-results-next'
+      )
         ? String(item.subtitle || '')
         : (item.addr != null ? addressText(item.addr) : '');
       const right = h('span', 'ui-command-result-addr mono', rightText);
@@ -5352,157 +5434,51 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     return Array.isArray(raw) ? raw : [];
   };
 
+  const hasVirtualTree = () => {
+    try { return Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { return false; }
+  };
+
+  const candidateDeps = (signal = null) => ({
+    parseAddressInput,
+    resolveUniqueExactSymbol,
+    isFunctionStart,
+    isExternalSymbolAddr,
+    symbolAddress,
+    bookmarkListOf,
+    bookmarkLabel,
+    functionName,
+    matchingFunctionItems,
+    externalItems,
+    queryStrings: (a, q, opts) => {
+      const rows = a?.store?.get?.('strings') || a?.strings || [];
+      return Array.isArray(rows) && rows.length ? explorerIndex.queryStrings(rows, q, opts) : [];
+    },
+    recentNavEntries,
+    hasVirtualTree,
+    ja,
+    signal,
+  });
+
   const refreshDropdown = async () => {
     const serial = ++dropdownSerial;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
     if (document.activeElement !== input) return;
     const raw = input.value.trim();
-    const intent = classifyOmnibox(raw);
-    if (intent.kind === 'ai') { hideResults(); return; }
-    const classTreeCommand = { id: 'classtree', ja: 'クラスツリーを開く', en: 'Open class tree', match: /^(class-?tree|tree|クラスツリー|ツリー)$/i };
-    const hasVirtualTree = () => {
-      try { return Boolean(app.v6Workbench?.getVirtualTree?.()); } catch { return false; }
-    };
-    if (intent.kind === 'command') {
-      const cq = String(intent.value || '').trim().toLowerCase();
-      const cmdItems = [];
-      const availableCommands = hasVirtualTree() ? [...COMMANDS, classTreeCommand] : COMMANDS;
-      for (const cmd of availableCommands) {
-        if (!cq
-          || cmd.id.toLowerCase().includes(cq)
-          || cmd.ja.toLowerCase().includes(cq)
-          || cmd.en.toLowerCase().includes(cq)
-          || cmd.match.test(intent.value)) {
-          cmdItems.push({
-            kind: 'command',
-            badge: '>',
-            title: ja() ? cmd.ja : cmd.en,
-            subtitle: '>' + cmd.id,
-            command: cmd.id,
-          });
-        }
-      }
-      renderDropdown(cmdItems, { autoSelectFirst: true });
+    const syncRes = buildOmniboxCandidatesSync(app, input.value, candidateDeps());
+    if (syncRes.syncHandled) {
+      renderDropdown(syncRes.items, { autoSelectFirst: syncRes.autoSelectFirst, query: raw });
       return;
     }
-    const out = [];
-    const seen = new Set();
-    const pushUnique = (entry) => {
-      if (!entry || entry.addr == null || out.length >= 10) return;
-      let key;
-      try { key = BigInt(entry.addr).toString(); } catch { return; }
-      if (seen.has(key)) return;
-      seen.add(key);
-      out.push({ ...entry, addr: BigInt(entry.addr) });
-    };
-    const clipNote = (val) => {
-      const sVal = String(val || '').replace(/\s+/g, ' ').trim();
-      return sVal.length > 44 ? sVal.slice(0, 43) + '…' : sVal;
-    };
-
-    if (!raw) {
-      const saved = bookmarkListOf(app);
-      for (const bm of saved.slice(0, 6)) {
-        if (bm?.addr == null) continue;
-        pushUnique({
-          kind: 'saved',
-          badge: '★',
-          title: bm.name || bookmarkLabel(app, bm.addr),
-          note: clipNote(bm.note),
-          addr: bm.addr,
-        });
-      }
-      const recents = recentNavEntries();
-      for (let i = recents.length - 1; i >= 0 && out.length < 10; i--) {
-        const entry = recents[i];
-        const a = entry?.addr ?? entry?.address ?? entry;
-        if (a == null) continue;
-        try {
-          const big = BigInt(a);
-          pushUnique({
-            kind: 'recent',
-            badge: '↺',
-            title: entry?.label || entry?.name || bookmarkLabel(app, big),
-            addr: big,
-          });
-        } catch { /* ignore */ }
-      }
-      renderDropdown(out, { autoSelectFirst: false });
-      return;
+    const controller = new AbortController();
+    dropdownController = controller;
+    try {
+      const res = await buildOmniboxCandidates(app, input.value, candidateDeps(controller.signal));
+      if (serial !== dropdownSerial || controller.signal.aborted || document.activeElement !== input) return;
+      renderDropdown(res.items, { autoSelectFirst: res.autoSelectFirst, query: raw });
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
     }
-
-    const parsed = parseAddressInput(app, raw, { allowBareSymbol: false });
-    if (parsed != null) {
-      pushUnique({ kind: 'address', badge: '→', title: bookmarkLabel(app, parsed), addr: parsed });
-    }
-    const ql = raw.toLowerCase();
-    for (const bm of bookmarkListOf(app)) {
-      if (out.length >= 10) break;
-      if (bm?.addr == null) continue;
-      const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
-      const hay = [bm?.name, bm?.note, tags, addressText(bm.addr)].filter(Boolean).join(' ').toLowerCase();
-      if (hay.includes(ql)) {
-        pushUnique({
-          kind: 'saved',
-          badge: '★',
-          title: bm.name || bookmarkLabel(app, bm.addr),
-          note: clipNote(bm.note),
-          addr: bm.addr,
-        });
-      }
-    }
-    if (app.store?.get?.('fileInfo') && out.length < 10) {
-      const controller = new AbortController();
-      dropdownController = controller;
-      try {
-        const fns = await matchingFunctionItems(app, raw, { limit: 1000, signal: controller.signal });
-        if (serial !== dropdownSerial || controller.signal.aborted || document.activeElement !== input) return;
-        const len = Number(fns?.length || 0);
-        const rawFns = [];
-        for (let i = 0; i < len; i++) {
-          const item = Array.isArray(fns) ? fns[i] : fns.itemAt?.(i);
-          if (item?.addr != null) {
-            const name = item.name || functionName(app, item.addr);
-            rawFns.push({ name, addr: item.addr, score: scoreSearchMatch(name, raw) });
-          }
-        }
-        const rankedFns = rankSearchResults(rawFns, raw, (it) => it.name);
-        const orderedFns = rankedFns.length ? rankedFns : rawFns;
-        for (const item of orderedFns) {
-          if (out.length >= 10) break;
-          pushUnique({ kind: 'function', badge: '', title: item.name, addr: item.addr });
-        }
-      } catch (error) {
-        if (error?.name === 'AbortError') return;
-      }
-    }
-    if (serial !== dropdownSerial || document.activeElement !== input) return;
-    if (raw && app.store?.get?.('fileInfo') && parsed == null) {
-      const goalMatch = matchGoalForQuery(raw);
-      if (goalMatch) {
-        out.unshift({
-          kind: 'investigate',
-          badge: '◎',
-          title: goalMatch.actionLabel,
-          subtitle: text('目的', 'Goal'),
-          query: raw,
-          goal: goalMatch.goal,
-        });
-      } else {
-        const compiled = compileGoal(raw);
-        if (compiled?.goal) {
-          out.push({
-            kind: 'investigate',
-            badge: '◎',
-            title: text(`「${raw}」を自動解析で探す`, `Auto-investigate "${raw}"`),
-            subtitle: text('自動解析', 'Auto'),
-            query: raw,
-          });
-        }
-      }
-    }
-    renderDropdown(out, { autoSelectFirst: Boolean(raw) });
   };
 
   const scheduleDropdown = () => {
@@ -5521,6 +5497,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
     dropdownItems = [];
+    dropdownQuery = '';
     activeIndex = -1;
     results.hidden = true;
     results.replaceChildren();
@@ -5555,84 +5532,32 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   };
   document.addEventListener('pointerdown', onDocPointerDown);
 
-  const runCommand = (intent) => {
-    const cmdId = intent.command || (/^(class-?tree|tree|クラスツリー|ツリー)$/i.test(String(intent.value || '').trim()) ? 'classtree' : null);
-    switch (cmdId) {
-      case 'classtree': requireFile(app, () => openClassTreeFromProduct(app)); return true;
-      case 'code': router.navigate('/code'); return true;
-      case 'explorer': router.navigate('/explorer/functions'); return true;
-      case 'results': router.navigate('/results'); return true;
-      case 'settings': router.navigate('/settings'); return true;
-      case 'help': router.navigate('/help'); return true;
-      case 'learn': router.navigate('/learn'); return true;
-      case 'advanced': router.navigate('/advanced'); return true;
-      case 'search': requireFile(app, () => showSearchPanel(app)); return true;
-      case 'jump': requireFile(app, () => showJump(app)); return true;
-      case 'patch': requireFile(app, () => showPatches(app)); return true;
-      case 'export': requireFile(app, () => exportProjectFromProduct(app)); return true;
-      case 'import': requireFile(app, () => importProjectFromProduct(app)); return true;
-      case 'diff': router.navigate('/diff'); return true;
-      case 'pseudocode': requireFile(app, () => {
-        const target = currentFunctionAddr(app);
-        if (target != null) router.navigate('/function/' + BigInt(target).toString() + '/pseudocode');
-        else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
-      }); return true;
-      case 'investigate': router.navigate('/investigate'); return true;
-      case 'ai': getAssistant()?.open(); return true;
-      case 'agent': getAssistant()?.open({ mode: 'agent' }); return true;
-      default: return false;
-    }
-  };
-
-  form.addEventListener('submit', (event) => {
+  form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    const rawValue = input.value;
+    const rawTrimmed = rawValue.trim();
+    if (!rawTrimmed) { hideResults(); return; }
+    const activeItem = !results.hidden && dropdownQuery === rawTrimmed && dropdownItems.length
+      ? dropdownItems[activeIndex >= 0 ? activeIndex : 0]
+      : null;
     hideResults();
-    const intent = classifyOmnibox(input.value);
-    if (intent.kind === 'empty') return;
     input.blur();
-    if (intent.kind === 'ai') {
-      const explicitAi = /^[?？]/.test(String(intent.raw || '').trim());
-      const assistant = getAssistant();
-      if (!explicitAi && app.store?.get?.('fileInfo')) {
-        const compiled = compileGoal(intent.value);
-        if (compiled?.goal) {
-          rememberQuery(intent.value, app);
-          runInvestigation(app, intent.value);
-          input.value = '';
-          refreshHint();
-          return;
-        }
+    if (activeItem) {
+      dispatchOmniboxItem(activeItem, { ...dispatchCtx, toCode: activeItem.kind === 'address' });
+      if (activeItem.kind === 'ai-ask' || activeItem.kind === 'investigate') {
+        input.value = '';
+        refreshHint();
       }
-      if (assistant) { assistant.ask(intent.value); input.value = ''; refreshHint(); return; }
-      router.navigate('/investigate?q=' + encodeURIComponent(intent.value));
       return;
     }
-    if (intent.kind === 'command') {
-      if (runCommand(intent)) return;
-      toast(text(`不明なコマンドです: >${intent.value}`, `Unknown command: >${intent.value}`));
-      return;
+    const res = await buildOmniboxCandidates(app, rawValue, candidateDeps());
+    const top = res.items[0];
+    if (!top) return;
+    dispatchOmniboxItem(top, { ...dispatchCtx, toCode: top.kind === 'address' });
+    if (top.kind === 'ai-ask' || top.kind === 'investigate') {
+      input.value = '';
+      refreshHint();
     }
-    if (intent.kind === 'address') {
-      const addr = parseAddressInput(app, intent.value);
-      // Navigate only when the address exists; a failed jump already explained why.
-      if (addr != null) { if (app.goToAddress(addr, { announce: true })) router.navigate('/code/' + addr.toString()); return; }
-    }
-    if (intent.kind === 'string') {
-      router.navigate('/explorer/strings?q=' + encodeURIComponent(intent.value));
-      return;
-    }
-    if (intent.kind === 'symbol' || intent.kind === 'search') {
-      const exact = resolveUniqueExactSymbol(app, intent.value, { requireFunction: intent.kind !== 'symbol' });
-      if (exact.addr != null && (intent.kind === 'symbol' || isFunctionStart(app, exact.addr))) {
-        openAddressTarget(app, router, exact.addr, { preferTab: 'pseudocode' });
-        return;
-      }
-      if (!exact.ambiguous && intent.kind === 'symbol') {
-        const addr = symbolAddress(app, intent.value);
-        if (addr != null) { openAddressTarget(app, router, addr, { preferTab: 'pseudocode' }); return; }
-      }
-    }
-    router.navigate('/explorer/functions?q=' + encodeURIComponent(intent.value));
   });
   host.append(form);
   actions.register('command.focus', () => { input.focus(); input.select(); });

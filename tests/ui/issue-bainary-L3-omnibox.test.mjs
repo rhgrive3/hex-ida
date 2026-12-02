@@ -1,0 +1,404 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildOmniboxCandidates, dispatchOmniboxItem } from '../../js/ui/omnibox-dispatch.js';
+import { SYM_DEFINED, SYM_STUB } from '../../js/symbols.js';
+
+class MockClassList {
+  constructor() { this.set = new Set(); }
+  add(...tokens) { for (const t of tokens) if (t) this.set.add(t); }
+  remove(...tokens) { for (const t of tokens) this.set.delete(t); }
+  contains(t) { return this.set.has(t); }
+  toggle(t, force) {
+    if (force === undefined) {
+      if (this.set.has(t)) { this.set.delete(t); return false; }
+      this.set.add(t); return true;
+    }
+    if (force) this.set.add(t); else this.set.delete(t);
+    return Boolean(force);
+  }
+}
+
+class MockElement {
+  constructor(tag = 'div') {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.classList = new MockClassList();
+    this.attributes = new Map();
+    this.style = {
+      map: new Map(),
+      setProperty(k, v) { this.map.set(k, String(v)); },
+      getPropertyValue(k) { return this.map.get(k) || ''; },
+    };
+    this.dataset = {};
+    this.id = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.value = '';
+    this.type = '';
+    this._textContent = '';
+    this.isConnected = true;
+  }
+  get childNodes() { return this.children; }
+  set className(v) { this.classList.set = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+  get className() { return [...this.classList.set].join(' '); }
+  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+  get textContent() { return this.children.length ? this.children.map((c) => c.textContent).join('') : this._textContent; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === 'string') {
+        const span = new MockElement('span');
+        span.textContent = n;
+        span.parentNode = this;
+        this.children.push(span);
+      } else {
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+  }
+  prepend(...nodes) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i];
+      if (!n || typeof n === 'string') continue;
+      n.parentNode = this;
+      this.children.unshift(n);
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._textContent = ''; this.append(...nodes); }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+  dispatchEvent(ev) {
+    const event = typeof ev === 'string' ? { type: ev, target: this, preventDefault() {} } : ev;
+    if (!event.target) event.target = this;
+    for (const fn of [...(this.listeners.get(event.type) || [])]) fn(event);
+  }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  removeAttribute(k) { this.attributes.delete(k); }
+  getBoundingClientRect() { return { top: 0, left: 0, right: 300, bottom: 40, width: 300, height: 40 }; }
+  focus() { if (globalThis.document) globalThis.document.activeElement = this; this.dispatchEvent('focus'); }
+  blur() { if (globalThis.document?.activeElement === this) globalThis.document.activeElement = null; }
+  select() {}
+  click() { this.dispatchEvent({ type: 'click', target: this, preventDefault() {} }); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    const walk = (node) => {
+      for (const child of node.children) {
+        if ((cls && child.classList.contains(cls)) || (!cls && child.tagName === sel.toUpperCase())) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+function setupMockDom() {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevUiRoot = globalThis.__HEX_UI_ROOT__;
+  const body = new MockElement('body');
+  const overlays = new MockElement('div');
+  overlays.id = 'overlays';
+  body.append(overlays);
+  const documentElement = new MockElement('html');
+  const mockDoc = {
+    body,
+    documentElement,
+    activeElement: null,
+    createElement: (tag) => new MockElement(tag),
+    createDocumentFragment: () => new MockElement('#fragment'),
+    getElementById: (id) => {
+      const find = (node) => {
+        if (node.id === id) return node;
+        for (const c of node.children) { const r = find(c); if (r) return r; }
+        return null;
+      };
+      return find(body);
+    },
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const mockWin = {
+    innerWidth: 1024,
+    visualViewport: { addEventListener() {}, removeEventListener() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = mockDoc;
+  globalThis.window = mockWin;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  globalThis.matchMedia = mockWin.matchMedia;
+  globalThis.__HEX_UI_ROOT__ = documentElement;
+  return {
+    body,
+    mockDoc,
+    restore() {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.matchMedia = prevMatchMedia;
+      globalThis.__HEX_UI_ROOT__ = prevUiRoot;
+    },
+  };
+}
+
+const flush = (ms = 110) => new Promise((r) => setTimeout(r, ms));
+
+// Synthetic binary fixture for omnibox decision table
+const INTERNAL_ADDR = 0x2000n;
+const EXTERNAL_ADDR = 0x9000n;
+const CODE_ADDR = 0x1000n;
+
+function createSyntheticApp(events) {
+  const regions = [
+    { name: '__text', section: '__text', vmAddr: 0x1000n, size: 0x4000n, exec: true, read: true },
+    { name: '__stubs', section: '__stubs', vmAddr: 0x9000n, size: 0x1000n, exec: true, read: true },
+  ];
+  const strings = [
+    { addr: 0x5000n, text: 'ステージ選択画面' },
+    { addr: 0x5040n, text: 'debug_banner' },
+  ];
+  const funcs = new BigUint64Array([CODE_ADDR, INTERNAL_ADDR, EXTERNAL_ADDR]);
+  const symAddrs = new BigUint64Array([CODE_ADDR, INTERNAL_ADDR, EXTERNAL_ADDR]);
+  const symKinds = new Uint8Array([SYM_DEFINED, SYM_DEFINED, SYM_STUB]);
+  const symFlags = new Uint8Array([0, 0, 0]);
+  const symNames = ['entry_main', 'calc_damage', '_malloc'];
+
+  return {
+    symbols: {
+      addrs: symAddrs,
+      kinds: symKinds,
+      flags: symFlags,
+      names: symNames,
+      funcs,
+      imports: [{ name: '_malloc', readable: 'malloc', addr: EXTERNAL_ADDR }],
+      exact(addr) {
+        const idx = symAddrs.indexOf(BigInt(addr));
+        return idx >= 0 ? { name: symNames[idx], addr: symAddrs[idx], kind: symKinds[idx] } : null;
+      },
+      nameAt(addr) {
+        const idx = symAddrs.indexOf(BigInt(addr));
+        return idx >= 0 ? symNames[idx] : null;
+      },
+      functionAt(addr) {
+        const big = BigInt(addr);
+        return funcs.includes(big) ? { start: big } : null;
+      },
+      functionStartAt(addr) {
+        const big = BigInt(addr);
+        return funcs.includes(big) ? big : null;
+      },
+    },
+    store: {
+      get(key) {
+        if (key === 'fileInfo') return { name: 'synthetic.bin', size: 0x10000 };
+        if (key === 'regions') return regions;
+        if (key === 'strings') return strings;
+        return null;
+      },
+    },
+    navigation: { entries: () => [] },
+    bookmarks: { list: () => [] },
+    goToAddress(addr) {
+      events.push({ type: 'goToAddress', addr: BigInt(addr).toString() });
+      return true;
+    },
+    showCandidates(goal) {
+      events.push({ type: 'showCandidates', goalId: goal?.id || 'free', text: goal?.text || '' });
+    },
+  };
+}
+
+test('omnibox decision table: priority order, external symbol restraint, and Japanese free-text routing', async () => {
+  const events = [];
+  const app = createSyntheticApp(events);
+
+  const deps = {
+    parseAddressInput: (_a, raw) => (/^0x[0-9a-f]+$/i.test(raw) ? BigInt(raw) : null),
+    resolveUniqueExactSymbol: (_a, name, { excludeExternal = false } = {}) => {
+      const n = name.toLowerCase();
+      if (n === 'calc_damage') return { addr: INTERNAL_ADDR, ambiguous: false };
+      if ((n === '_malloc' || n === 'malloc' || n === 'imp__malloc') && !excludeExternal) {
+        return { addr: EXTERNAL_ADDR, ambiguous: false };
+      }
+      return { addr: null, ambiguous: false };
+    },
+    isFunctionStart: (_a, addr) => BigInt(addr) === INTERNAL_ADDR || BigInt(addr) === CODE_ADDR,
+    isExternalSymbolAddr: (_a, addr) => BigInt(addr) === EXTERNAL_ADDR,
+    symbolAddress: (_a, name) => (name.toLowerCase() === 'imp__malloc' ? EXTERNAL_ADDR : null),
+    bookmarkListOf: () => [],
+    bookmarkLabel: (_a, addr) => `0x${BigInt(addr).toString(16)}`,
+    functionName: (_a, addr) => (BigInt(addr) === INTERNAL_ADDR ? 'calc_damage' : '_malloc'),
+    matchingFunctionItems: async (_a, q) => {
+      const ql = q.toLowerCase();
+      const all = [
+        { name: 'calc_damage', addr: INTERNAL_ADDR },
+        { name: '_malloc', addr: EXTERNAL_ADDR },
+      ];
+      return all.filter((x) => x.name.toLowerCase().includes(ql));
+    },
+    externalItems: (_a, q) => ('_malloc'.includes(q.toLowerCase()) ? [{ name: 'malloc', addr: EXTERNAL_ADDR, meta: 'Imported API' }] : []),
+    queryStrings: async (_a, q) => (q.includes('ステージ') ? [{ addr: 0x5000n, text: 'ステージ選択画面' }] : []),
+    recentNavEntries: () => [],
+    hasVirtualTree: () => false,
+    ja: () => true,
+  };
+
+  // Decision table: [inputKind, query, expectedTopKind, expectedRouteOrAction]
+  const DECISION_TABLE = [
+    ['address', '0x1000', 'address', 'code:4096'],
+    ['internal-function', 'calc_damage', 'function', 'pseudocode:8192'],
+    ['external-no-prefix', '_malloc', 'search-all', 'explorer:external:_malloc'],
+    ['external-with-prefix', 'imp__malloc', 'function', `pseudocode:${EXTERNAL_ADDR.toString()}`],
+    ['goal-ja', 'コインを増やす', 'investigate', 'goal:money'],
+    ['goal-en', 'Increase coins', 'investigate', 'goal:money'],
+    ['ja-compilable-free', 'プレイヤーのHPを減らす', 'investigate', 'goal:hp'],
+    ['ja-string-free', 'ステージ選択', 'search-strings', 'explorer:strings:ステージ選択'],
+    ['ja-zero-hit-free', '全く存在しない謎の処理', 'no-results-next', 'next-actions:全く存在しない謎の処理'],
+  ];
+
+  for (const [label, query, expectedKind, expectedOutcome] of DECISION_TABLE) {
+    const res = await buildOmniboxCandidates(app, query, deps);
+    assert.ok(res.items.length > 0, `${label}: must produce at least one item`);
+    const top = res.items[0];
+    assert.equal(top.kind, expectedKind, `${label}: top kind mismatch`);
+
+    if (label === 'external-no-prefix') {
+      assert.ok(res.items.some((x) => x.kind === 'external'), `${label}: external symbol must still appear as a candidate`);
+    }
+
+    const recorded = [];
+    const ctx = {
+      app,
+      router: {
+        navigate(url) { recorded.push(`nav:${url}`); return true; },
+      },
+      ja: () => true,
+      runCommand: () => true,
+      toast: (msg) => recorded.push(`toast:${msg}`),
+      getAssistant: () => null,
+      rememberQuery: () => {},
+      showGoalCandidates: (_a, goal) => recorded.push(`goal:${goal.id}`),
+      runInvestigation: (_a, q) => recorded.push(`investigate:${q}`),
+      openAddressTarget: (_a, _r, addr, opts) => recorded.push(`${opts?.preferTab || 'code'}:${BigInt(addr).toString()}`),
+      showNoResultsNextActions: (q) => recorded.push(`next-actions:${q}`),
+      toCode: top.kind === 'address',
+    };
+    dispatchOmniboxItem(top, ctx);
+
+    if (expectedOutcome.startsWith('code:')) {
+      assert.ok(recorded.includes(`nav:/code/${expectedOutcome.slice(5)}`), `${label}: ${JSON.stringify(recorded)}`);
+    } else if (expectedOutcome.startsWith('pseudocode:')) {
+      assert.ok(recorded.includes(expectedOutcome), `${label}: ${JSON.stringify(recorded)}`);
+    } else if (expectedOutcome.startsWith('explorer:')) {
+      const [, scope, q] = expectedOutcome.split(':');
+      assert.ok(recorded.includes(`nav:/explorer/${scope}?q=${encodeURIComponent(q)}`), `${label}: ${JSON.stringify(recorded)}`);
+    } else {
+      assert.ok(recorded.includes(expectedOutcome), `${label}: ${JSON.stringify(recorded)}`);
+    }
+  }
+});
+
+test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across all 6 query classes', async () => {
+  const dom = setupMockDom();
+  try {
+    const { installCommandCenter } = await import('../../js/ui/product-base.js');
+    const host = new MockElement('div');
+    const actions = { register() {} };
+    const actionsLog = [];
+    const router = {
+      navigate(url) { actionsLog.push(`nav:${url}`); return true; },
+    };
+    const app = createSyntheticApp([]);
+    app.goToAddress = (addr) => { actionsLog.push(`goto:${BigInt(addr).toString()}`); return true; };
+    app.showCandidates = (goal) => { actionsLog.push(`goal:${goal?.id || 'free'}`); };
+
+    const cc = installCommandCenter(app, router, actions, host, () => null);
+    const form = host.querySelector('.ui-command-center');
+    const results = host.querySelector('.ui-command-results');
+    const goBtn = host.querySelector('.ui-command-go');
+    assert.ok(form && results && goBtn);
+
+    const sixCases = [
+      { name: 'address', query: '0x1000' },
+      { name: 'internal-fn', query: 'calc_damage' },
+      { name: 'external-sym', query: '_malloc' },
+      { name: 'goal-ja', query: 'コインを増やす' },
+      { name: 'goal-en', query: 'Increase coins' },
+      { name: 'ja-free-text', query: '全く存在しない謎の処理' },
+    ];
+
+    for (const tc of sixCases) {
+      // 1. Dropdown top item click
+      actionsLog.length = 0;
+      cc.input.focus();
+      cc.input.value = tc.query;
+      cc.input.dispatchEvent('input');
+      await flush(120);
+      assert.equal(results.hidden, false, `${tc.name}: dropdown should open`);
+      assert.ok(results.children.length > 0, `${tc.name}: dropdown should have items`);
+      results.children[0].click();
+      const dropdownSheets = dom.body.querySelectorAll('.sheet').length;
+      const dropdownOutcome = [...actionsLog, `sheets:${dropdownSheets}`];
+
+      // 2. Enter (before dropdown opens — form submit)
+      actionsLog.length = 0;
+      cc.input.focus();
+      cc.input.value = tc.query;
+      form.dispatchEvent({ type: 'submit', target: form, preventDefault() {} });
+      await flush(30);
+      const enterSheets = dom.body.querySelectorAll('.sheet').length;
+      const enterOutcome = [...actionsLog, `sheets:${enterSheets - dropdownSheets}`];
+
+      // 3. Go button click (submit)
+      actionsLog.length = 0;
+      cc.input.focus();
+      cc.input.value = tc.query;
+      form.dispatchEvent({ type: 'submit', target: goBtn, preventDefault() {} });
+      await flush(30);
+      const goSheets = dom.body.querySelectorAll('.sheet').length;
+      const goOutcome = [...actionsLog, `sheets:${goSheets - enterSheets}`];
+
+      assert.ok(dropdownOutcome.length > 0, `${tc.name}: dropdown click must perform an action`);
+      assert.deepEqual(enterOutcome, dropdownOutcome, `${tc.name}: Enter must match dropdown top item`);
+      assert.deepEqual(goOutcome, dropdownOutcome, `${tc.name}: Go button must match dropdown top item`);
+    }
+
+    cc.destroy();
+  } finally {
+    dom.restore();
+  }
+});

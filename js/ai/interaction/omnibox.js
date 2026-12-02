@@ -262,7 +262,7 @@ export function classifyOmnibox(input) {
 
   if (/^[?？]/.test(value)) {
     const q = stripPrefix(value, /^[?？]+\s*/);
-    return q ? { kind: 'ai', value: q, raw } : { kind: 'empty', value: '', raw };
+    return q ? { kind: 'ai', value: q, raw, explicit: true } : { kind: 'empty', value: '', raw };
   }
   if (/^[>＞]/.test(value)) {
     const body = stripPrefix(value, /^[>＞]+\s*/);
@@ -285,7 +285,7 @@ export function classifyOmnibox(input) {
   const naturalLanguage = QUESTION_TAIL.test(value)
     || (HAS_JA.test(value) && (JA_QUESTION.test(value) || value.length >= 8))
     || words.length >= 4;
-  if (naturalLanguage) return { kind: 'ai', value, raw };
+  if (naturalLanguage) return { kind: 'ai', value, raw, explicit: false };
 
   if (words.length === 1 && IDENTIFIER.test(value) && (/[_$]|::|\./.test(value) || value.length >= 12)) {
     return { kind: 'symbol', value, raw };
@@ -304,6 +304,21 @@ export function intentLabel(kind, ja = true) {
     case 'search': return ja ? '検索' : 'Search';
     default: return '';
   }
+}
+
+/**
+ * True when the user wrote an explicit symbol-jump prefix (e.g. sub_, imp_, j_, -[...], +[...]).
+ * External symbols without an explicit prefix are shown as candidates instead of auto-jumping.
+ */
+export function hasExplicitSymbolPrefix(value) {
+  const v = String(value ?? '').trim();
+  return /^(?:imp_|j_|sub_)/i.test(v) || OBJC_METHOD.test(v);
+}
+
+/** True when the input contains non-ASCII characters (e.g. Japanese free text). */
+export function hasNonAsciiText(value) {
+  // eslint-disable-next-line no-control-regex
+  return /[^\x00-\x7F]/.test(String(value ?? ''));
 }
 
 export default classifyOmnibox;
