@@ -84,7 +84,7 @@ Scope: (A) デコンパイラ主経路の一本化 / (B) Apple ARM64 ABI とエ�
 | G8 | One semantic truth: shadow 実行は**計測のみ**で、結果を黙って差し替える fallback にしない。ABI 分類器は移行期間中も「正規はどちらか 1 つ」を常に明示する | レビュー + ベクタテスト |
 | G9 | 根拠のない名前・型を作らない。TIL / user_context / DWARF / ABI は証拠。衝突は優先順位で解決し、診断に残す | 型衝突テスト |
 | G10 | iPad Safari 制約: SharedArrayBuffer / threads / memory64 / relaxed-simd を前提にしない。メモリ上限を上げる変更は iPadOS 実機の instantiate + grow 証拠が必須（EP-022） | 実機ログ |
-| G11 | Exact-head 証拠のみ有効。重いスイートは `rhgrive3/actions` の `hex-suite-runner.yml` / `hex-lane-{quality,realgames,perf}.yml` を exact SHA で並列実行し、run ID・結論・検証済み artifact を記録 | 台帳 |
+| G11 | Exact-head 証拠のみ有効。重いスイート（実ゲーム・性能・品質ベンチ）は CI で exact SHA に対して実行し、run ID・結論・検証済み artifact を記録 | 台帳 |
 | G12 | 能力主張は計測と一致させる（`js/platform/capability-maturity.js`、`docs/SUPPORT_MATRIX.md`） | `tests/phase6/foundation/capability-truth.test.mjs` |
 
 ---
@@ -329,8 +329,7 @@ npm run test:cpp-native -- --filter "ir_|c_printer"
 node tests/decompiler/run.mjs
 node scripts/run-cpp-native-tests.mjs --sanitize
 node scripts/build-wasm.mjs
-# 重いもの（exact SHA、rhgrive3/actions 上で並列）
-#   hex-lane-quality.yml / hex-lane-realgames.yml / hex-lane-perf.yml / ida-supremacy-bench.yml
+# 重いもの（CI、exact SHA）: 品質・実ゲーム・性能の各スイート、.github/workflows/ida-supremacy-bench.yml
 ```
 **完了条件**: shadow で general が勝つ関数の IR 成功率 ≥ 99%、kPasses[0..11] 対象で 100%、品質指標が全カテゴリで現行以上、real-games レーン緑。
 
@@ -365,7 +364,7 @@ node tests/decompiler/run.mjs
 NODE_OPTIONS=--experimental-global-webcrypto node --test \
   tests/phase6/foundation/capability-truth.test.mjs tests/phase9/foundation/preflight.test.mjs
 node scripts/run-quiet-command.mjs --label check -- npm run check
-# rhgrive3/actions: hex-suite-runner.yml + hex-lane-{quality,realgames,perf}.yml を exact SHA で
+# CI（exact SHA）: フルスイート + 品質・実ゲーム・性能スイート
 ```
 **完了条件**: ARM64 デコンパイルの採用経路が IR（+ 明示理由付き fallback）だけ、`kPasses[0..11]` と T0 の ARM64 利用が 0、JS_PARITY が ARM64 で no-op、テキスト後処理が ARM64 IR 出力に適用されない、サイズ net ≤ 0、全ゲート緑。
 
@@ -437,7 +436,7 @@ npm run test:cpp-native
 node scripts/run-cpp-native-tests.mjs --sanitize
 node scripts/build-wasm.mjs
 node scripts/run-quiet-command.mjs --label check -- npm run check
-# rhgrive3/actions: hex-lane-perf.yml（メモリ/時間の退行なし）、iPad 実機証拠
+# CI（exact SHA）: 性能スイート（メモリ/時間の退行なし）、iPad 実機証拠
 ```
 **完了条件**: broker 外の `memory.grow` 0、可変グローバル数がベースライン以下で単調減少、Desktop で 8192 語超の関数が完走、Mobile は従来上限で同等以上、iPad 実機証拠あり。
 
@@ -480,13 +479,7 @@ node scripts/run-quiet-command.mjs --label check -- npm run check
 
 ## §5. 10 スワーム・ループ改善プロトコル（常時適用）
 
-### 5.1 方式（`AGENTS.md`「Subagent delegation」に従う）
-- 組み込みサブエージェント（Sonnet/Opus spawn 等）は**使わない**。
-- 既定: `opencode --auto "<task prompt>"`（Gemini 3.8 Flash High: `proxlane/gemini-3.8-flash-high`）。
-- 使えない場合: `./cline-<N>`（1–8、DeepSeek v4.1 Flash xhigh → Muse Spark 1.3 Contributor xhigh → MiMo 2.6 Flash）または `./freebuff-<N>`（1–12、残高 ~10 以下では DeepSeek を使わない）。ユーザーが方式を指定したらそれに従う。
-- 待機はリアクティブ通知のみ。短間隔ポーリング禁止。
-
-### 5.2 常設 10 レーン（ファイル所有は重ならない）
+### 5.1 常設 10 レーン（ファイル所有は重ならない）
 
 | レーン | 担当 | 所有パス（例） |
 |---|---|---|
@@ -504,15 +497,15 @@ node scripts/run-quiet-command.mjs --label check -- npm run check
 - 親（統合オーナー）が所有: `engine_runtime.cpp` の経路表、`scripts/build-wasm.mjs`、生成物、`package.json`、`.github/workflows/**`、台帳、`docs/ENGINEERING_PROCESS_GUARDRAILS.md`。
 - 現フェーズで仕事が無いレーンは、そのフェーズの**敵対的レビュー・反例探索・ベクタ追加・ベンチ分析**に回る（10 レーンは常に稼働）。
 
-### 5.3 1 イテレーションの手順
+### 5.2 1 イテレーションの手順
 1. 親: フェーズの凍結契約（不変条件、所有パス、完了条件、ベースライン SHA）を各レーンに配る。
 2. 実装レーン: 自分の worktree で所有パスだけ変更 → 自分の追加テストを単独で緑にする（EP-031）→ 変更ファイル一覧・テスト結果・SHA を返す。
 3. S10 + 手の空いたレーン: 反例（入力ベクタ）・意味的差分・境界値・sanitize を当てる。見つけた不具合は**最小再現ベクタ**として返す。
-4. 親: 候補マージツリーで focused gate → 生成物を一時ビルド → 重いスイートを `rhgrive3/actions` に exact SHA で並列投入（同時ジョブ数は EP-014 の範囲）。
-5. 失敗: 最初の決定的乖離を特定し、担当レーンへハンドオフ（`TASK / DONE / REMAINING / CHANGED FILES / TEST STATUS / IMPORTANT FINDINGS`）。
+4. 親: 候補マージツリーで focused gate → 生成物を一時ビルド → 重いスイートを CI で exact SHA に対して並列実行（同時ジョブ数は EP-014 の範囲）。
+5. 失敗: 最初の決定的乖離を特定し、最小再現と一緒に担当レーンへ戻す。
 6. 2〜5 をループ。
 
-### 5.4 ループの終了条件（「完璧」の機械的定義）
+### 5.3 ループの終了条件（「完璧」の機械的定義）
 - そのフェーズの完了条件と G1–G12 が**同じ exact SHA で**すべて真。
 - S10 の直近 1 ラウンドで新しい反例が 0。
 - golden/ベクタの決定性確認（同一 SHA で 2 回実行して byte 一致）。
@@ -557,8 +550,6 @@ node scripts/run-quiet-command.mjs --label check -- npm run check
 1. docs/HEX_ARCH_CONSOLIDATION_IMPLEMENTATION_PROMPT.md（この設計。§1〜§8 が仕様）
 2. docs/HEX_COMPLETION_GOAL.md
 3. docs/ENGINEERING_PROCESS_GUARDRAILS.md（MUST/MUST NOT はマージブロック。§10 チェックリスト）
-4. AGENTS.md（Subagent delegation / Low-token test execution / Parent supervision）
-5. CLAUDE.md
 </must_read_first>
 
 <goal>
@@ -595,16 +586,13 @@ C. Page Broker、g_* の文脈化、上限緩和（8192 語 / 64 MiB / hexsig）
 </invariants>
 
 <swarm_protocol>
-常に 10 レーン（S1–S10、設計書 §5.2）を稼働させる。
-- 方式: 組み込みサブエージェント禁止。既定は `opencode --auto "<task>"`（Gemini 3.8 Flash High）。
-  使えなければ ./cline-<N> または ./freebuff-<N>（AGENTS.md の規則どおり）。ユーザー指定があればそれに従う。
+常に 10 レーン（S1–S10、設計書 §5.1）を稼働させる。
 - 各レーンへの指示には: 目的 / 所有パス / 禁止事項 / 必須テスト / 完了条件 を必ず書く。
 - 仕事の無いレーンは現フェーズの敵対的レビュー・反例ベクタ・ベンチ分析を担当する。
 - ループ: 実装 → 単独テスト → S10 反例 → 親が候補マージツリーで検証 → 最初の決定的乖離を担当へ返す → 繰り返す。
 - 終了: 完了条件 + G1–G12 が同一 exact SHA で真、直近ラウンドの新規反例 0、2 回実行で byte 一致。
-- 停止したレーンは再起動せず、TASK/DONE/REMAINING/CHANGED FILES/TEST STATUS/IMPORTANT FINDINGS で引き継ぐ。
-- 待機はリアクティブ通知のみ。ポーリング禁止。
-- サブエージェントの「できた」は信じない。git diff / テスト / CI / ベンチで親が確認する。
+- 止まったレーンの残り作業は、変更ファイルとテスト状況を添えて別レーンへ渡す。
+- レーンの完了報告は、親が差分・テスト・CI・ベンチで確かめてから受け入れる。
 </swarm_protocol>
 
 <verification>
@@ -617,9 +605,8 @@ C. Page Broker、g_* の文脈化、上限緩和（8192 語 / 64 MiB / hexsig）
   NODE_OPTIONS=--experimental-global-webcrypto node --test \
     tests/phase6/foundation/capability-truth.test.mjs tests/phase9/foundation/preflight.test.mjs
   node scripts/run-quiet-command.mjs --label check -- npm run check
-重いもの（exact SHA、rhgrive3/actions、並列、run ID と artifact を記録）:
-  hex-suite-runner.yml, hex-lane-quality.yml, hex-lane-realgames.yml, hex-lane-perf.yml, ida-supremacy-bench.yml
-失敗時は bounded tail を見て、最小の失敗コマンドだけ HEX_TEST_OUTPUT=verbose で再実行。
+重いもの（CI、exact SHA、並列、run ID と artifact を記録）:
+  品質・実ゲーム・性能の各スイート、.github/workflows/ida-supremacy-bench.yml
 テスト・検証器・分母・exact-head 判定を弱めない、スキップしない。
 </verification>
 
