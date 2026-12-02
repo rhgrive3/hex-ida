@@ -1,0 +1,142 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cfg/cfg_engine.hpp"
+#include "cfg/loop_engine.hpp"
+#include "decompiler/ir/arm64_decode.hpp"
+#include "decompiler/ir/ir_core.hpp"
+#include "hex_abi.hpp"
+
+namespace hex::decompiler::ir {
+
+// Maximum supported function word count (matches HEX_ENGINE_MAX_DECOMP_WORDS).
+static constexpr uint32_t kMaxSsaWords = 8192u;
+
+// Subop encodings for OP_NEON_INTRINSIC
+enum IrNeonSubop : uint8_t {
+  IR_NEON_ADD = 0,
+  IR_NEON_SUB = 1,
+  IR_NEON_AND = 2,
+  IR_NEON_ORR = 3,
+  IR_NEON_EOR = 4,
+  IR_NEON_FADD = 5,
+  IR_NEON_FMUL = 6,
+  IR_NEON_DUP_GEN = 16,
+  IR_NEON_DUP_ELEM = 17,
+  IR_NEON_MOVI = 32,
+};
+
+// Subop encodings for OP_SYS_INTRINSIC
+enum IrSysSubop : uint8_t {
+  IR_SYS_MRS = 0,
+  IR_SYS_MSR = 1,
+};
+
+// Optional external switch-table target hint for indirect branch (DEC_BR -> OP_SWITCH / TERM_SWITCH).
+struct SsaSwitchHint {
+  uint32_t br_word_idx = 0u;
+  const uint32_t* target_idxs = nullptr;
+  uint32_t target_count = 0u;
+};
+
+struct SsaBuildOptions {
+  bool is_swift_abi = false;
+  bool run_optimize = true;
+  const SsaSwitchHint* switch_hints = nullptr;
+  uint32_t switch_hint_count = 0u;
+};
+
+struct SsaFunction {
+  uint64_t base_addr = 0ULL;
+  uint32_t word_count = 0u;
+  uint32_t num_slots = 0u;
+
+  // Decoded instructions [word_count]
+  DecInsn* dec = nullptr;
+
+  // Basic blocks & CFG
+  uint32_t num_blocks = 0u;
+  uint32_t* blk_start = nullptr;     // [num_blocks]
+  uint32_t* blk_end = nullptr;       // [num_blocks]
+  uint64_t* blk_addr = nullptr;      // [num_blocks]
+  uint32_t* insn_to_blk = nullptr;   // [word_count]
+
+  uint32_t num_edges = 0u;
+  uint32_t* succ_off = nullptr;      // [num_blocks + 1]
+  int32_t* succ_dst = nullptr;       // [num_edges]
+  uint32_t* pred_off = nullptr;      // [num_blocks + 1]
+  int32_t* pred_src = nullptr;       // [num_edges]
+
+  HexCfgResult cfg{};
+  HexLoopResult loops{};
+  bool irreducible_cfg = false;      // Recorded without failing SSA construction
+
+  // SSA IR instructions & PHI/switch argument pool
+  IrInst* insts = nullptr;           // [inst_cap]
+  uint32_t num_insts = 0u;
+  uint32_t inst_cap = 0u;
+
+  PhiArg* phi_args = nullptr;        // [phi_arg_cap]
+  uint32_t num_phi_args = 0u;
+  uint32_t phi_arg_cap = 0u;
+
+  BlockTerm* terms = nullptr;        // [num_blocks]
+
+  // Per-block instruction index arrays (PHIs first, then program order)
+  uint32_t* blk_ir_off = nullptr;    // [num_blocks + 1]
+  uint32_t* blk_ir_cnt = nullptr;    // [num_blocks]
+  uint32_t* blk_ir_ids = nullptr;    // [total_blk_ir]
+  uint32_t total_blk_ir = 0u;
+
+  // Dominator tree children CSR
+  uint32_t* dom_child_off = nullptr; // [num_blocks + 1]
+  uint32_t* dom_child_dst = nullptr; // [num_blocks]
+
+  // Summary metadata
+  uint32_t entry_mem_token = kNoVal;
+  uint32_t max_param_count = 0u;
+  uint8_t ret_width = 0u;
+  bool has_ret_val = false;
+  uint32_t live_inst_count = 0u;
+
+  bool dominates(int32_t d, int32_t n) const {
+    if (d < 0 || n < 0) return false;
+    const uint32_t ud = static_cast<uint32_t>(d);
+    const uint32_t un = static_cast<uint32_t>(n);
+    if (ud >= num_blocks || un >= num_blocks) return false;
+    if (!cfg.reachable_mask || !cfg.reachable_mask[ud] || !cfg.reachable_mask[un]) return false;
+    const int32_t tin_d = cfg.dom_tin[ud];
+    return tin_d >= 0 && tin_d <= cfg.dom_tin[un] && cfg.dom_tout[un] <= cfg.dom_tout[ud];
+  }
+};
+
+// Build CFG, dominators, loops, irreducibility flag, and full register-space SSA IR
+// (x0..x30, sp, flags, v0..v31, mem_token) using dynamic allocations from `arena`.
+// Irreducible CFGs are accepted (sets out->irreducible_cfg = true).
+HexStatus build_arm64_ssa(
+    hex::Arena& arena,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const SsaBuildOptions* opts,
+    SsaFunction* out);
+
+// Optimize SSA IR in-place: copy propagation, trivial PHI elimination, integer constant
+// folding & algebraic simplification, deterministic bit-level FP transforms (no host float),
+// and side-effect-aware dead-code elimination.
+HexStatus optimize_arm64_ssa(
+    hex::Arena& arena,
+    SsaFunction& fn);
+
+// Convenience entrypoint: build_arm64_ssa followed by optimize_arm64_ssa (if opts->run_optimize).
+HexStatus build_and_optimize_arm64_ssa(
+    hex::Arena& arena,
+    const uint32_t* words,
+    uint32_t word_count,
+    uint64_t base_addr,
+    const SsaBuildOptions* opts,
+    SsaFunction* out);
+
+}  // namespace hex::decompiler::ir

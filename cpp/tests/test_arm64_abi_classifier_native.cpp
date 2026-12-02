@@ -1,0 +1,927 @@
+#include <cassert>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "abi/arm64_abi_classifier.hpp"
+#include "decompiler/ir/ir_call_abi.hpp"
+#include "semantics/resident_ir.hpp"
+
+extern "C" {
+uint32_t hex_infer_arm64_abi(const uint8_t* code_ptr, uint32_t code_len, uint8_t* out_ptr);
+uint32_t hex_infer_arm64_abi_v2(const uint8_t* code_ptr, uint32_t code_len, uint8_t* out_ptr, uint32_t out_cap);
+}
+
+namespace {
+
+// ============================================================================
+// Minimal self-contained JSON parser (for native test harness only)
+// ============================================================================
+
+struct JsonValue {
+  enum Kind { NUL, BOOL, NUM, STR, ARR, OBJ } kind = NUL;
+  bool b = false;
+  double num = 0.0;
+  std::string str;
+  std::vector<JsonValue> arr;
+  std::map<std::string, JsonValue> obj;
+
+  bool is_null() const { return kind == NUL; }
+  bool is_bool() const { return kind == BOOL; }
+  bool is_num() const { return kind == NUM; }
+  bool is_str() const { return kind == STR; }
+  bool is_arr() const { return kind == ARR; }
+  bool is_obj() const { return kind == OBJ; }
+
+  bool has(const char* k) const { return kind == OBJ && obj.find(k) != obj.end(); }
+  const JsonValue& at(const char* k) const {
+    auto it = obj.find(k);
+    assert(it != obj.end());
+    return it->second;
+  }
+  int64_t as_i64() const { assert(kind == NUM); return static_cast<int64_t>(num); }
+  uint32_t as_u32() const { assert(kind == NUM); return static_cast<uint32_t>(num); }
+  bool as_bool() const { assert(kind == BOOL); return b; }
+  const std::string& as_str() const { assert(kind == STR); return str; }
+};
+
+class JsonParser {
+ public:
+  explicit JsonParser(const std::string& s) : s_(s), pos_(0) {}
+
+  JsonValue parse() {
+    skip_ws();
+    return parse_value();
+  }
+
+ private:
+  const std::string& s_;
+  size_t pos_;
+
+  void skip_ws() {
+    while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r')) {
+      ++pos_;
+    }
+  }
+
+  JsonValue parse_value() {
+    skip_ws();
+    assert(pos_ < s_.size());
+    char c = s_[pos_];
+    if (c == '{') return parse_obj();
+    if (c == '[') return parse_arr();
+    if (c == '"') {
+      JsonValue v;
+      v.kind = JsonValue::STR;
+      v.str = parse_string();
+      return v;
+    }
+    if (c == 't') {
+      pos_ += 4;
+      JsonValue v;
+      v.kind = JsonValue::BOOL;
+      v.b = true;
+      return v;
+    }
+    if (c == 'f') {
+      pos_ += 5;
+      JsonValue v;
+      v.kind = JsonValue::BOOL;
+      v.b = false;
+      return v;
+    }
+    if (c == 'n') {
+      pos_ += 4;
+      return JsonValue{};
+    }
+    return parse_number();
+  }
+
+  std::string parse_string() {
+    assert(s_[pos_] == '"');
+    ++pos_;
+    std::string out;
+    while (pos_ < s_.size() && s_[pos_] != '"') {
+      if (s_[pos_] == '\\') {
+        ++pos_;
+        char esc = s_[pos_++];
+        switch (esc) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          default: out.push_back(esc); break;
+        }
+      } else {
+        out.push_back(s_[pos_++]);
+      }
+    }
+    assert(pos_ < s_.size() && s_[pos_] == '"');
+    ++pos_;
+    return out;
+  }
+
+  JsonValue parse_number() {
+    size_t start = pos_;
+    if (s_[pos_] == '-') ++pos_;
+    while (pos_ < s_.size() && (std::isdigit(static_cast<unsigned char>(s_[pos_])) ||
+                                s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E' ||
+                                s_[pos_] == '+' || s_[pos_] == '-')) {
+      ++pos_;
+    }
+    JsonValue v;
+    v.kind = JsonValue::NUM;
+    v.num = std::strtod(s_.c_str() + start, nullptr);
+    return v;
+  }
+
+  JsonValue parse_arr() {
+    assert(s_[pos_] == '[');
+    ++pos_;
+    JsonValue v;
+    v.kind = JsonValue::ARR;
+    skip_ws();
+    if (pos_ < s_.size() && s_[pos_] == ']') {
+      ++pos_;
+      return v;
+    }
+    while (true) {
+      v.arr.push_back(parse_value());
+      skip_ws();
+      if (s_[pos_] == ',') {
+        ++pos_;
+      } else {
+        assert(s_[pos_] == ']');
+        ++pos_;
+        break;
+      }
+    }
+    return v;
+  }
+
+  JsonValue parse_obj() {
+    assert(s_[pos_] == '{');
+    ++pos_;
+    JsonValue v;
+    v.kind = JsonValue::OBJ;
+    skip_ws();
+    if (pos_ < s_.size() && s_[pos_] == '}') {
+      ++pos_;
+      return v;
+    }
+    while (true) {
+      skip_ws();
+      std::string key = parse_string();
+      skip_ws();
+      assert(s_[pos_] == ':');
+      ++pos_;
+      v.obj[key] = parse_value();
+      skip_ws();
+      if (s_[pos_] == ',') {
+        ++pos_;
+      } else {
+        assert(s_[pos_] == '}');
+        ++pos_;
+        break;
+      }
+    }
+    return v;
+  }
+};
+
+struct OwnedTypeStorage {
+  std::vector<hex::abi::MemberDesc> members;
+  std::vector<hex::abi::PaddingSpan> padding;
+};
+
+hex::abi::TypeDesc parse_type_desc(const JsonValue& j, OwnedTypeStorage& storage, bool is_return) {
+  hex::abi::TypeDesc d{};
+  if (is_return) {
+    if (j.has("returnType") && j.at("returnType").is_str()) d.type_name = j.at("returnType").as_str().c_str();
+    if (j.has("returnClass") && j.at("returnClass").is_str()) d.abi_class_hint = j.at("returnClass").as_str().c_str();
+    else if (j.has("abiClass") && j.at("abiClass").is_str()) d.abi_class_hint = j.at("abiClass").as_str().c_str();
+    if (j.has("returnBits") && j.at("returnBits").is_num()) d.bits = j.at("returnBits").as_u32();
+    else if (j.has("bits") && j.at("bits").is_num()) d.bits = j.at("bits").as_u32();
+    if (j.has("void") && j.at("void").is_bool()) d.is_void = j.at("void").as_bool();
+    if (j.has("returnsValue") && j.at("returnsValue").is_bool()) d.returns_value = j.at("returnsValue").as_bool();
+  } else {
+    if (j.has("type") && j.at("type").is_str()) d.type_name = j.at("type").as_str().c_str();
+    if (j.has("abiClass") && j.at("abiClass").is_str()) d.abi_class_hint = j.at("abiClass").as_str().c_str();
+    if (j.has("bits") && j.at("bits").is_num()) d.bits = j.at("bits").as_u32();
+  }
+  if (j.has("bytes") && j.at("bytes").is_num()) {
+    d.bytes = j.at("bytes").as_u32();
+    d.has_explicit_bytes = true;
+  }
+  if (j.has("alignment") && j.at("alignment").is_num()) d.alignment = j.at("alignment").as_u32();
+  if (j.has("elementBits") && j.at("elementBits").is_num()) d.element_bits = j.at("elementBits").as_u32();
+  if (j.has("pointer") && j.at("pointer").is_bool()) {
+    d.is_pointer = j.at("pointer").as_bool() ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+  }
+  if (j.has("signed") && j.at("signed").is_bool()) {
+    d.is_signed = j.at("signed").as_bool() ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+  }
+  if (j.has("vector") && j.at("vector").is_bool()) {
+    d.is_vector = j.at("vector").as_bool() ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+  }
+  if (j.has("hfa") && j.at("hfa").is_bool()) {
+    d.is_hfa = j.at("hfa").as_bool() ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+  }
+  if (j.has("hva") && j.at("hva").is_bool()) {
+    d.is_hva = j.at("hva").as_bool() ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+  }
+  if (j.has("aggregate") && j.at("aggregate").is_bool()) {
+    d.is_aggregate = j.at("aggregate").as_bool() ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+  }
+  if (j.has("variadic") && j.at("variadic").is_bool() && j.at("variadic").as_bool()) d.variadic_param = true;
+  if (j.has("unnamed") && j.at("unnamed").is_bool() && j.at("unnamed").as_bool()) d.variadic_param = true;
+  if (j.has("indirectResult") && j.at("indirectResult").is_bool()) d.indirect_result = j.at("indirectResult").as_bool();
+
+  if (j.has("layout") && j.at("layout").is_obj()) {
+    d.has_layout = true;
+    const JsonValue& lay = j.at("layout");
+    if (d.bits == 0u && lay.has("bits") && lay.at("bits").is_num()) d.bits = lay.at("bits").as_u32();
+    if (d.bytes == 0u && lay.has("bytes") && lay.at("bytes").is_num()) d.bytes = lay.at("bytes").as_u32();
+    if (lay.has("members") && lay.at("members").is_arr()) {
+      for (const auto& jm : lay.at("members").arr) {
+        hex::abi::MemberDesc md{};
+        if (jm.has("type") && jm.at("type").is_str()) md.type_name = jm.at("type").as_str().c_str();
+        if (jm.has("bits") && jm.at("bits").is_num()) md.bits = jm.at("bits").as_u32();
+        if (jm.has("bytes") && jm.at("bytes").is_num()) md.bytes = jm.at("bytes").as_u32();
+        if (jm.has("byteOffset") && jm.at("byteOffset").is_num()) md.byte_offset = jm.at("byteOffset").as_u32();
+        if (jm.has("alignment") && jm.at("alignment").is_num()) md.alignment = jm.at("alignment").as_u32();
+        storage.members.push_back(md);
+      }
+      d.members = storage.members.data();
+      d.member_count = static_cast<uint32_t>(storage.members.size());
+    }
+    if (lay.has("padding") && lay.at("padding").is_arr()) {
+      for (const auto& jp : lay.at("padding").arr) {
+        hex::abi::PaddingSpan ps{};
+        if (jp.has("byteOffset") && jp.at("byteOffset").is_num()) ps.byte_offset = jp.at("byteOffset").as_u32();
+        if (jp.has("bytes") && jp.at("bytes").is_num()) ps.bytes = jp.at("bytes").as_u32();
+        storage.padding.push_back(ps);
+      }
+      d.padding = storage.padding.data();
+      d.padding_count = static_cast<uint32_t>(storage.padding.size());
+    }
+  }
+  return d;
+}
+
+std::string reg_to_str(hex::abi::RegRef r) {
+  if (r.bank == hex::abi::RegBank::GP) return "x" + std::to_string(r.index);
+  if (r.bank == hex::abi::RegBank::FP) return "v" + std::to_string(r.index);
+  return "";
+}
+
+uint32_t run_abi_vector_file(const char* path, hex::abi::Arm64AbiVariant variant) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    std::fprintf(stderr, "Failed to open ABI vector file: %s\n", path);
+    std::exit(1);
+  }
+  std::stringstream ss;
+  ss << ifs.rdbuf();
+  const std::string json_text = ss.str();
+  JsonParser parser(json_text);
+  JsonValue root = parser.parse();
+  const auto& vectors = root.at("vectors").arr;
+
+  uint32_t passed = 0u;
+  for (size_t vi = 0; vi < vectors.size(); ++vi) {
+    const JsonValue& vec = vectors[vi];
+    const std::string& id = vec.at("id").as_str();
+    const std::string& op = vec.at("operation").as_str();
+    const JsonValue& inp = vec.at("input");
+    const JsonValue& exp = vec.at("expected");
+
+    if (op == "classifyArguments") {
+      const JsonValue& cp = inp.at("callPrototype");
+      std::vector<OwnedTypeStorage> storages;
+      std::vector<hex::abi::TypeDesc> arg_descs;
+      hex::abi::CallPrototype proto{};
+      proto.fixed_param_count = -1;
+      if (cp.has("variadic") && cp.at("variadic").is_bool()) proto.variadic = cp.at("variadic").as_bool();
+      if (cp.has("fixedParameterCount") && cp.at("fixedParameterCount").is_num()) {
+        proto.fixed_param_count = static_cast<int32_t>(cp.at("fixedParameterCount").as_i64());
+      }
+      if (cp.has("args") && cp.at("args").is_arr()) {
+        proto.has_args = true;
+        const auto& jargs = cp.at("args").arr;
+        storages.resize(jargs.size());
+        arg_descs.resize(jargs.size());
+        for (size_t ai = 0; ai < jargs.size(); ++ai) {
+          arg_descs[ai] = parse_type_desc(jargs[ai], storages[ai], false);
+        }
+        proto.args = arg_descs.data();
+        proto.arg_count = static_cast<uint32_t>(arg_descs.size());
+      }
+
+      hex::abi::ClassifiedCallArgs got{};
+      hex::abi::classify_arguments(variant, proto, got);
+
+      auto fail = [&](const std::string& msg) {
+        std::fprintf(stderr, "[FAIL] %s (%s): %s\n", path, id.c_str(), msg.c_str());
+        std::exit(1);
+      };
+
+      if (got.partial != exp.at("partial").as_bool()) fail("partial mismatch");
+      if (got.stack_args_unknown != exp.at("stackArgsUnknown").as_bool()) fail("stackArgsUnknown mismatch");
+      if (got.stack_args_may_contain_pointers != exp.at("stackArgsMayContainPointers").as_bool()) {
+        fail("stackArgsMayContainPointers mismatch");
+      }
+      if (exp.has("evidence") && exp.at("evidence").is_str()) {
+        if (!got.evidence || std::string(got.evidence) != exp.at("evidence").as_str()) {
+          fail("evidence mismatch: got=" + std::string(got.evidence ? got.evidence : "null") +
+               " exp=" + exp.at("evidence").as_str());
+        }
+      }
+
+      // Check srcs
+      const auto& esrcs = exp.at("srcs").arr;
+      if (got.src_count != esrcs.size()) {
+        fail("src_count mismatch: got=" + std::to_string(got.src_count) + " exp=" + std::to_string(esrcs.size()));
+      }
+      for (size_t si = 0; si < esrcs.size(); ++si) {
+        if (reg_to_str(got.srcs[si].reg) != esrcs[si].at("reg").as_str()) {
+          fail("src[" + std::to_string(si) + "] reg mismatch");
+        }
+        if (got.srcs[si].bits != esrcs[si].at("bits").as_u32()) {
+          fail("src[" + std::to_string(si) + "] bits mismatch");
+        }
+        if (got.srcs[si].possible != esrcs[si].at("possible").as_bool()) {
+          fail("src[" + std::to_string(si) + "] possible mismatch");
+        }
+        if (got.srcs[si].must_use != esrcs[si].at("mustUse").as_bool()) {
+          fail("src[" + std::to_string(si) + "] mustUse mismatch");
+        }
+      }
+
+      // Check arguments
+      const auto& eargs = exp.at("arguments").arr;
+      if (got.arg_count != eargs.size()) {
+        fail("arg_count mismatch: got=" + std::to_string(got.arg_count) + " exp=" + std::to_string(eargs.size()));
+      }
+      for (size_t ai = 0; ai < eargs.size(); ++ai) {
+        const auto& ea = eargs[ai];
+        const auto& ga = got.args[ai];
+        const int32_t exp_idx = ea.at("index").is_null() ? -1 : static_cast<int32_t>(ea.at("index").as_i64());
+        if (ga.index != exp_idx) fail("arg[" + std::to_string(ai) + "] index mismatch");
+        if (std::string(hex::abi::arg_location_name(ga.location)) != ea.at("location").as_str()) {
+          fail("arg[" + std::to_string(ai) + "] location mismatch: got=" +
+               hex::abi::arg_location_name(ga.location) + " exp=" + ea.at("location").as_str());
+        }
+        if (std::string(hex::abi::abi_class_name(ga.abi_class)) != ea.at("abiClass").as_str()) {
+          fail("arg[" + std::to_string(ai) + "] abiClass mismatch: got=" +
+               hex::abi::abi_class_name(ga.abi_class) + " exp=" + ea.at("abiClass").as_str());
+        }
+        if (ea.has("reg") && ea.at("reg").is_str()) {
+          if (ga.reg_count < 1u || reg_to_str(ga.regs[0]) != ea.at("reg").as_str()) {
+            fail("arg[" + std::to_string(ai) + "] reg mismatch");
+          }
+        }
+        if (ea.has("regs") && ea.at("regs").is_arr()) {
+          const auto& eregs = ea.at("regs").arr;
+          if (ga.reg_count != eregs.size()) fail("arg[" + std::to_string(ai) + "] regs count mismatch");
+          for (size_t ri = 0; ri < eregs.size(); ++ri) {
+            if (reg_to_str(ga.regs[ri]) != eregs[ri].as_str()) {
+              fail("arg[" + std::to_string(ai) + "] regs[" + std::to_string(ri) + "] mismatch");
+            }
+          }
+        }
+        if (ea.has("offset") && ea.at("offset").is_num()) {
+          if (ga.stack_offset != ea.at("offset").as_u32()) {
+            fail("arg[" + std::to_string(ai) + "] stack offset mismatch: got=" +
+                 std::to_string(ga.stack_offset) + " exp=" + std::to_string(ea.at("offset").as_u32()));
+          }
+        }
+        if (ea.has("bytes") && ea.at("bytes").is_num()) {
+          if (ga.bytes != ea.at("bytes").as_u32()) {
+            fail("arg[" + std::to_string(ai) + "] bytes mismatch: got=" +
+                 std::to_string(ga.bytes) + " exp=" + std::to_string(ea.at("bytes").as_u32()));
+          }
+        }
+        if (ea.has("alignmentBytes") && ea.at("alignmentBytes").is_num()) {
+          if (ga.alignment_bytes != ea.at("alignmentBytes").as_u32()) {
+            fail("arg[" + std::to_string(ai) + "] alignmentBytes mismatch");
+          }
+        }
+        if (ea.has("bits") && ea.at("bits").is_num()) {
+          if (ga.bits != ea.at("bits").as_u32()) {
+            fail("arg[" + std::to_string(ai) + "] bits mismatch");
+          }
+        }
+        if (ea.has("callerCopy") && ea.at("callerCopy").is_bool()) {
+          if (ga.caller_copy != ea.at("callerCopy").as_bool()) fail("callerCopy mismatch");
+        }
+        if (ea.has("variadicAnonymous") && ea.at("variadicAnonymous").is_bool()) {
+          if (ga.variadic_anonymous != ea.at("variadicAnonymous").as_bool()) fail("variadicAnonymous mismatch");
+        }
+        if (ea.has("compactDarwinSlot") && ea.at("compactDarwinSlot").is_bool()) {
+          if (ga.compact_darwin_slot != ea.at("compactDarwinSlot").as_bool()) fail("compactDarwinSlot mismatch");
+        }
+        if (ea.has("callerExtended") && ea.at("callerExtended").is_bool()) {
+          if (ga.caller_extended != ea.at("callerExtended").as_bool()) fail("callerExtended mismatch");
+        }
+        if (ea.has("pieces") && ea.at("pieces").is_arr()) {
+          const auto& ep = ea.at("pieces").arr;
+          if (ga.piece_count != ep.size()) fail("arg pieces count mismatch");
+          for (size_t pi = 0; pi < ep.size(); ++pi) {
+            if (ep[pi].has("reg") && ep[pi].at("reg").is_str()) {
+              if (reg_to_str(ga.pieces[pi].reg) != ep[pi].at("reg").as_str()) fail("piece reg mismatch");
+            }
+            if (ep[pi].has("stackOffset") && ep[pi].at("stackOffset").is_num()) {
+              if (ga.pieces[pi].stack_offset != ep[pi].at("stackOffset").as_u32()) fail("piece stackOffset mismatch");
+            }
+            if (ga.pieces[pi].bits != ep[pi].at("bits").as_u32()) fail("piece bits mismatch");
+            if (ga.pieces[pi].bytes != ep[pi].at("bytes").as_u32()) fail("piece bytes mismatch");
+            if (ga.pieces[pi].byte_offset != ep[pi].at("byteOffset").as_u32()) fail("piece byteOffset mismatch");
+          }
+        }
+      }
+
+      // Check stackArguments count
+      if (got.stack_arg_count != exp.at("stackArguments").arr.size()) {
+        fail("stackArguments count mismatch");
+      }
+      ++passed;
+    } else if (op == "classifyCallReturn" || op == "classifyFunctionReturn") {
+      const JsonValue& proto_j = (op == "classifyCallReturn")
+                                     ? inp.at("callPrototype")
+                                     : inp.at("functionPrototype");
+      OwnedTypeStorage ret_storage;
+      hex::abi::CallPrototype proto{};
+      proto.has_return = true;
+      proto.ret = parse_type_desc(proto_j, ret_storage, true);
+
+      hex::abi::ClassifiedReturn got{};
+      if (op == "classifyCallReturn") {
+        hex::abi::classify_call_return(variant, proto, got);
+      } else {
+        hex::abi::classify_function_return(variant, proto, got);
+      }
+
+      auto fail = [&](const std::string& msg) {
+        std::fprintf(stderr, "[FAIL] %s (%s): %s\n", path, id.c_str(), msg.c_str());
+        std::exit(1);
+      };
+
+      if (exp.is_null()) {
+        if (!got.is_void) fail("expected void return");
+      } else {
+        if (got.is_void) fail("unexpected void return");
+        if (exp.has("reg")) {
+          if (exp.at("reg").is_null()) {
+            if (got.reg_count != 0u) fail("expected null reg");
+          } else {
+            if (got.reg_count < 1u || reg_to_str(got.regs[0]) != exp.at("reg").as_str()) {
+              fail("return reg mismatch");
+            }
+          }
+        }
+        if (exp.has("regs") && exp.at("regs").is_arr()) {
+          const auto& eregs = exp.at("regs").arr;
+          if (got.reg_count != eregs.size()) fail("return regs count mismatch");
+          for (size_t ri = 0; ri < eregs.size(); ++ri) {
+            if (reg_to_str(got.regs[ri]) != eregs[ri].as_str()) fail("return regs[i] mismatch");
+          }
+        }
+        if (exp.has("bits") && exp.at("bits").is_num()) {
+          if (got.bits != exp.at("bits").as_u32()) fail("return bits mismatch");
+        }
+        if (exp.has("bytes") && exp.at("bytes").is_num()) {
+          if (got.bytes != exp.at("bytes").as_u32()) fail("return bytes mismatch");
+        }
+        if (exp.has("indirect") && exp.at("indirect").is_bool()) {
+          if (got.indirect != exp.at("indirect").as_bool()) fail("return indirect mismatch");
+        }
+        if (exp.has("hiddenResultPointer") && exp.at("hiddenResultPointer").is_str()) {
+          if (exp.at("hiddenResultPointer").as_str() == "x8" && got.hidden_result_ptr_reg != 8u) {
+            fail("return hiddenResultPointer mismatch");
+          }
+        }
+        if (exp.has("partial") && exp.at("partial").is_bool()) {
+          if (got.partial != exp.at("partial").as_bool()) fail("return partial mismatch");
+        }
+        if (exp.has("abiClass") && exp.at("abiClass").is_str()) {
+          if (std::string(hex::abi::abi_class_name(got.abi_class)) != exp.at("abiClass").as_str()) {
+            fail("return abiClass mismatch: got=" + std::string(hex::abi::abi_class_name(got.abi_class)) +
+                 " exp=" + exp.at("abiClass").as_str());
+          }
+        }
+        if (exp.has("pieces") && exp.at("pieces").is_arr()) {
+          const auto& ep = exp.at("pieces").arr;
+          if (got.piece_count != ep.size()) fail("return pieces count mismatch");
+          for (size_t pi = 0; pi < ep.size(); ++pi) {
+            if (reg_to_str(got.pieces[pi].reg) != ep[pi].at("reg").as_str()) fail("ret piece reg mismatch");
+            if (got.pieces[pi].bits != ep[pi].at("bits").as_u32()) fail("ret piece bits mismatch");
+            if (got.pieces[pi].bytes != ep[pi].at("bytes").as_u32()) fail("ret piece bytes mismatch");
+            if (got.pieces[pi].byte_offset != ep[pi].at("byteOffset").as_u32()) fail("ret piece byteOffset mismatch");
+          }
+        }
+      }
+      ++passed;
+    } else {
+      std::fprintf(stderr, "Unknown operation: %s\n", op.c_str());
+      std::exit(1);
+    }
+  }
+  return passed;
+}
+
+void test_recursive_hfa_hva_flattening() {
+  // Nested struct { struct { float a; float b; }; float arr[2]; } => 4-element float HFA
+  const hex::abi::MemberDesc inner_pair[2] = {
+      {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 1u, 0u},
+      {"float", 32u, 4u, 4u, 4u, nullptr, 0u, 1u, 0u},
+  };
+  const hex::abi::MemberDesc outer[2] = {
+      {"struct Pair", 64u, 8u, 0u, 4u, inner_pair, 2u, 1u, 0u},
+      {"float", 32u, 4u, 8u, 4u, nullptr, 0u, 2u, 4u},
+  };
+  hex::abi::MemberDesc leaves[4]{};
+  uint32_t count = 0u, elem_bits = 0u, elem_bytes = 0u;
+  bool is_hfa = false, is_hva = false;
+  assert(hex::abi::flatten_homogeneous_aggregate(
+      outer, 2u, 16u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
+  assert(count == 4u && is_hfa && !is_hva && elem_bits == 32u && elem_bytes == 4u);
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    assert(leaves[i].byte_offset == i * 4u);
+  }
+
+  // Mixed float + double MUST NOT be HFA
+  const hex::abi::MemberDesc mixed[2] = {
+      {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 1u, 0u},
+      {"double", 64u, 8u, 8u, 8u, nullptr, 0u, 1u, 0u},
+  };
+  assert(!hex::abi::flatten_homogeneous_aggregate(
+      mixed, 2u, 16u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
+
+  // Nested HVA: float32x4_t[3] => 3-element 128-bit HVA
+  const hex::abi::MemberDesc vec_arr[1] = {
+      {"float32x4_t", 128u, 16u, 0u, 16u, nullptr, 0u, 3u, 16u},
+  };
+  assert(hex::abi::flatten_homogeneous_aggregate(
+      vec_arr, 1u, 48u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
+  assert(count == 3u && !is_hfa && is_hva && elem_bits == 128u && elem_bytes == 16u);
+}
+
+void test_swift_multi_value_abi() {
+  // Swift call with swiftself (x20), two GPR args (x0, x1), swift_throws (x21), and 32B direct tuple return (x0..x3).
+  hex::abi::TypeDesc args[3]{};
+  args[0].type_name = "void *";
+  args[0].bits = 64u;
+  args[0].bytes = 8u;
+  args[0].swift_role = hex::abi::SwiftParamRole::SWIFT_SELF;
+
+  args[1].type_name = "int64_t";
+  args[1].bits = 64u;
+  args[1].bytes = 8u;
+
+  args[2].type_name = "int64_t";
+  args[2].bits = 64u;
+  args[2].bytes = 8u;
+
+  hex::abi::CallPrototype proto{};
+  proto.args = args;
+  proto.arg_count = 3u;
+  proto.has_args = true;
+  proto.fixed_param_count = -1;
+  proto.swift_throws = true;
+  proto.has_return = true;
+  proto.ret.type_name = "struct SwiftTuple4";
+  proto.ret.abi_class_hint = "tuple";
+  proto.ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+  proto.ret.bits = 256u;
+  proto.ret.bytes = 32u;
+
+  hex::abi::ClassifiedCallArgs ca{};
+  hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, proto, ca);
+  assert(ca.swift_self && ca.swift_throws && !ca.swift_async);
+  assert(ca.arg_count == 3u);
+  assert(ca.args[0].regs[0].bank == hex::abi::RegBank::GP && ca.args[0].regs[0].index == 20u);
+  assert(ca.args[1].regs[0].bank == hex::abi::RegBank::GP && ca.args[1].regs[0].index == 0u);
+  assert(ca.args[2].regs[0].bank == hex::abi::RegBank::GP && ca.args[2].regs[0].index == 1u);
+
+  hex::abi::ClassifiedReturn cr{};
+  hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, proto, cr);
+  assert(!cr.is_void && !cr.indirect && !cr.partial);
+  assert(cr.abi_class == hex::abi::AbiClass::SWIFT_DIRECT_AGGREGATE_RETURN);
+  assert(cr.reg_count == 4u);
+  for (uint8_t i = 0u; i < 4u; ++i) {
+    assert(cr.regs[i].bank == hex::abi::RegBank::GP && cr.regs[i].index == i);
+  }
+  assert(cr.swift_throws && cr.swift_error_reg == 21u);
+
+  // > 32B Swift return falls back to indirect x8 sret
+  proto.ret.bits = 320u;
+  proto.ret.bytes = 40u;
+  hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, proto, cr);
+  assert(cr.indirect && cr.hidden_result_ptr_reg == 8u && cr.swift_throws && cr.swift_error_reg == 21u);
+}
+
+void write_u32(std::vector<uint8_t>& buf, uint32_t insn) {
+  buf.push_back(static_cast<uint8_t>(insn & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((insn >> 8) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((insn >> 16) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((insn >> 24) & 0xFFu));
+}
+
+struct ScanV2View {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t size;
+  uint32_t gp_arg_mask;
+  uint32_t fp_arg_mask;
+  uint32_t gp_ptr_mask;
+  uint32_t fp_ret_mask;
+  uint32_t gp_ret_mask;
+  uint32_t stack_frame_bytes;
+  uint32_t stack_arg_bytes;
+  uint32_t insn_scanned;
+  uint32_t total_insns;
+  uint8_t ret_kind;
+  uint8_t ret_class;
+  uint8_t flags;
+  uint8_t gp_arg_count;
+  uint8_t fp_arg_count;
+  uint8_t variadic_evidence;
+  uint8_t completeness;
+  uint8_t reserved;
+};
+static_assert(sizeof(ScanV2View) == 56u, "ScanV2View size must match 56B");
+
+void test_scanner_v1_invariance_and_v2() {
+  // 1. v1 invariance check (G4): sub sp, sp, #32; stp x29, x30, [sp, #16]; ldr x0, [x0]; add x0, x0, x1; ret
+  std::vector<uint8_t> code;
+  write_u32(code, 0xD10083FFu);  // sub sp, sp, #32
+  write_u32(code, 0xA9017BFDu);  // stp x29, x30, [sp, #16]
+  write_u32(code, 0xF9400000u);  // ldr x0, [x0]
+  write_u32(code, 0x8B010000u);  // add x0, x0, x1
+  write_u32(code, 0xD65F03C0u);  // ret
+
+  uint8_t out_v1[24]{};
+  assert(hex_infer_arm64_abi(code.data(), static_cast<uint32_t>(code.size()), out_v1) == 1u);
+  uint32_t gp_mask = 0u, fp_mask = 0u, ptr_mask = 0u, frame = 0u, insns = 0u;
+  std::memcpy(&gp_mask, out_v1 + 0, 4);
+  std::memcpy(&fp_mask, out_v1 + 4, 4);
+  std::memcpy(&ptr_mask, out_v1 + 8, 4);
+  std::memcpy(&frame, out_v1 + 16, 4);
+  std::memcpy(&insns, out_v1 + 20, 4);
+  assert(gp_mask == 0x3u);   // x0, x1
+  assert(fp_mask == 0x0u);
+  assert(ptr_mask == 0x1u);  // x0
+  assert(out_v1[12] == 2u);  // i64 ret
+  assert(out_v1[13] == 3u);  // has_frame (1) | has_this (2)
+  assert(out_v1[14] == 2u);  // gp_arg_count
+  assert(out_v1[15] == 0u);  // fp_arg_count
+  assert(frame == 32u);
+  assert(insns == 5u);
+
+  // 2. v2 buffer too small rejected
+  ScanV2View v2{};
+  assert(hex_infer_arm64_abi_v2(code.data(), static_cast<uint32_t>(code.size()),
+                                reinterpret_cast<uint8_t*>(&v2), 24u) == 0u);
+
+  // 3. v2 normal function check
+  assert(hex_infer_arm64_abi_v2(code.data(), static_cast<uint32_t>(code.size()),
+                                reinterpret_cast<uint8_t*>(&v2), sizeof(v2)) == 1u);
+  assert(v2.magic == 0x32494241u);
+  assert(v2.version == 2u);
+  assert(v2.size == 56u);
+  assert(v2.gp_arg_mask == 0x3u);
+  assert(v2.ret_class == 1u);     // GPR1
+  assert(v2.completeness == 0u);  // COMPLETE
+  assert(v2.insn_scanned == 5u && v2.total_insns == 5u);
+
+  // 4. v2 HFA return (v0..v3 written before ret) + stack arg load + variadic evidence
+  std::vector<uint8_t> hfa_code;
+  write_u32(hfa_code, 0xD10083FFu);  // sub sp, sp, #32
+  write_u32(hfa_code, 0xF94013E9u);  // ldr x9, [sp, #32] -> caller stack offset 0, width 8 => stack_arg_bytes >= 8
+  write_u32(hfa_code, 0x910083EAu);  // add x10, sp, #32  -> variadic_evidence bit 0
+  write_u32(hfa_code, 0x1E204000u);  // fmov s0, s0 (reads s0, writes s0)
+  write_u32(hfa_code, 0x1E204021u);  // fmov s1, s1
+  write_u32(hfa_code, 0x1E204042u);  // fmov s2, s2
+  write_u32(hfa_code, 0x1E204063u);  // fmov s3, s3
+  write_u32(hfa_code, 0xD65F03C0u);  // ret
+  assert(hex_infer_arm64_abi_v2(hfa_code.data(), static_cast<uint32_t>(hfa_code.size()),
+                                reinterpret_cast<uint8_t*>(&v2), sizeof(v2)) == 1u);
+  assert(v2.fp_ret_mask == 0x0Fu);
+  assert(v2.ret_class == 4u);  // HFA_HVA
+  assert(v2.stack_arg_bytes == 8u);
+  assert((v2.variadic_evidence & 0x01u) != 0u);
+  assert(v2.completeness == 0u);  // COMPLETE
+
+  // 5. v2 Swift multi-register return (x0, x1, x2 written before ret)
+  std::vector<uint8_t> swift_code;
+  write_u32(swift_code, 0xD2800020u);  // mov x0, #1
+  write_u32(swift_code, 0xD2800041u);  // mov x1, #2
+  write_u32(swift_code, 0xD2800062u);  // mov x2, #3
+  write_u32(swift_code, 0xD65F03C0u);  // ret
+  assert(hex_infer_arm64_abi_v2(swift_code.data(), static_cast<uint32_t>(swift_code.size()),
+                                reinterpret_cast<uint8_t*>(&v2), sizeof(v2)) == 1u);
+  assert(v2.gp_ret_mask == 0x07u);
+  assert(v2.ret_class == 6u);  // SWIFT_MULTI
+
+  // 6. G6: exact 4096 insns => COMPLETE; 4097 insns => TRUNCATED!
+  std::vector<uint8_t> big4096;
+  big4096.reserve(4096u * 4u);
+  for (uint32_t i = 0u; i < 4095u; ++i) write_u32(big4096, 0xD503201Fu);  // nop
+  write_u32(big4096, 0xD65F03C0u);                                        // ret
+  assert(hex_infer_arm64_abi_v2(big4096.data(), static_cast<uint32_t>(big4096.size()),
+                                reinterpret_cast<uint8_t*>(&v2), sizeof(v2)) == 1u);
+  assert(v2.completeness == 0u);  // COMPLETE
+  assert(v2.insn_scanned == 4096u && v2.total_insns == 4096u);
+
+  std::vector<uint8_t> big4097 = big4096;
+  write_u32(big4097, 0xD65F03C0u);  // 4097th insn
+  assert(hex_infer_arm64_abi_v2(big4097.data(), static_cast<uint32_t>(big4097.size()),
+                                reinterpret_cast<uint8_t*>(&v2), sizeof(v2)) == 1u);
+  assert(v2.completeness == 2u);  // TRUNCATED (G6)
+  assert(v2.insn_scanned == 4096u && v2.total_insns == 4097u);
+}
+
+void test_ir_call_abi_materialization() {
+  alignas(16) static uint8_t persist_buf[256u * 1024u];
+  alignas(16) static uint8_t scratch_buf[256u * 1024u];
+  hex::Arena persist_arena;
+  hex::Arena scratch_arena;
+  persist_arena.init_fixed(persist_buf, sizeof(persist_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  hex::ir::IrStore store;
+  store.init(&persist_arena, &scratch_arena);
+
+  // Case 1: HFA float4 return (v0..v3) + Darwin sub-8B stack packed args
+  {
+    hex::abi::TypeDesc args[10]{};
+    for (int i = 0; i < 8; ++i) {
+      args[i].type_name = "uint64_t";
+      args[i].bits = 64u;
+      args[i].bytes = 8u;
+    }
+    args[8].type_name = "uint8_t";
+    args[8].bits = 8u;
+    args[8].bytes = 1u;
+    args[9].type_name = "uint16_t";
+    args[9].bits = 16u;
+    args[9].bytes = 2u;
+
+    hex::abi::MemberDesc ret_m[4] = {
+        {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 1u, 0u},
+        {"float", 32u, 4u, 4u, 4u, nullptr, 0u, 1u, 0u},
+        {"float", 32u, 4u, 8u, 4u, nullptr, 0u, 1u, 0u},
+        {"float", 32u, 4u, 12u, 4u, nullptr, 0u, 1u, 0u},
+    };
+    hex::abi::CallPrototype proto{};
+    proto.args = args;
+    proto.arg_count = 10u;
+    proto.has_args = true;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.type_name = "struct Vec4f";
+    proto.ret.is_hfa = hex::abi::TriBool::TRUE_VAL;
+    proto.ret.bits = 128u;
+    proto.ret.bytes = 16u;
+    proto.ret.element_bits = 32u;
+    proto.ret.has_layout = true;
+    proto.ret.members = ret_m;
+    proto.ret.member_count = 4u;
+
+    hex::decomp::ir::IrCallSiteMaterialization mat{};
+    hex::decomp::ir::materialize_call_abi(
+        hex::abi::Arm64AbiVariant::DARWIN_ARM64, 0x100001000ULL, proto, mat);
+    assert(mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA);
+    assert(mat.ret.reg_count == 4u && mat.fp_ret_mask == 0x0Fu);
+    assert(mat.gp_arg_mask == 0xFFu);
+    assert(mat.args[8].kind == hex::decomp::ir::CallArgBindingKind::STACK && mat.args[8].stack_offset == 0u);
+    assert(mat.args[9].kind == hex::decomp::ir::CallArgBindingKind::STACK && mat.args[9].stack_offset == 2u);
+    assert(mat.stack_arg_bytes == 4u);
+
+    HexIrHandle h = 0u;
+    assert(store.create(0u, &h) == HEX_OK);
+    uint32_t b0 = 0u;
+    assert(store.add_block(h, &b0) == HEX_OK);
+    uint32_t next_var = 10u;
+    assert(hex::decomp::ir::emit_call_abi_to_ir(store, h, b0, next_var, mat, &next_var) == HEX_OK);
+    assert(mat.call_inst_id != HEX_IR_NONE);
+    assert(store.run_cfg_and_ssa(h) == HEX_OK);
+    const hex::ir::IrFunction* fn = store.lookup(h);
+    assert(fn != nullptr && fn->insts[mat.call_inst_id].op == HEX_IR_OP_CALL);
+    assert(fn->insts[mat.call_inst_id].imm64_or_sym == 0x100001000ULL);
+    assert(store.release(h) == HEX_OK);
+  }
+
+  // Case 2: Indirect x8 sret (24B struct)
+  {
+    hex::abi::MemberDesc m3[3] = {
+        {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 1u, 0u},
+        {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 1u, 0u},
+        {"uint64_t", 64u, 8u, 16u, 8u, nullptr, 0u, 1u, 0u},
+    };
+    hex::abi::CallPrototype proto{};
+    proto.has_args = true;
+    proto.arg_count = 0u;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.type_name = "struct TripleU64";
+    proto.ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    proto.ret.bits = 192u;
+    proto.ret.bytes = 24u;
+    proto.ret.has_layout = true;
+    proto.ret.members = m3;
+    proto.ret.member_count = 3u;
+
+    hex::decomp::ir::IrCallSiteMaterialization mat{};
+    hex::decomp::ir::materialize_call_abi(
+        hex::abi::Arm64AbiVariant::DARWIN_ARM64, 0x100002000ULL, proto, mat);
+    assert(mat.ret.kind == hex::decomp::ir::CallReturnKind::SRET_X8);
+    assert(mat.uses_x8_sret && mat.ret.sret_reg == 8u);
+    assert((mat.gp_arg_mask & (1u << 8)) != 0u);
+  }
+
+  // Case 3: GPR2 (16B struct) & Swift multi-register return (x0..x2 + x21 error)
+  {
+    hex::abi::MemberDesc m2[2] = {
+        {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 1u, 0u},
+        {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 1u, 0u},
+    };
+    hex::abi::CallPrototype proto{};
+    proto.has_args = true;
+    proto.arg_count = 0u;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.type_name = "struct PairU64";
+    proto.ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    proto.ret.bits = 128u;
+    proto.ret.bytes = 16u;
+    proto.ret.has_layout = true;
+    proto.ret.members = m2;
+    proto.ret.member_count = 2u;
+
+    hex::decomp::ir::IrCallSiteMaterialization mat{};
+    hex::decomp::ir::materialize_call_abi(
+        hex::abi::Arm64AbiVariant::AAPCS64, 0x100003000ULL, proto, mat);
+    assert(mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2);
+    assert(mat.ret.reg_count == 2u && mat.gp_ret_mask == 0x03u);
+
+    proto.swift_throws = true;
+    proto.ret.type_name = "struct SwiftTriple";
+    proto.ret.abi_class_hint = "tuple";
+    proto.ret.bits = 192u;
+    proto.ret.bytes = 24u;
+    proto.ret.has_layout = false;
+    proto.ret.members = nullptr;
+    proto.ret.member_count = 0u;
+
+    hex::decomp::ir::materialize_call_abi(
+        hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, 0x100004000ULL, proto, mat);
+    assert(mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI);
+    assert(mat.ret.reg_count == 3u && mat.gp_ret_mask == 0x07u);
+    assert(mat.ret.swift_throws && mat.ret.swift_error_reg == 21u);
+
+    HexIrHandle h = 0u;
+    assert(store.create(0u, &h) == HEX_OK);
+    uint32_t b0 = 0u;
+    assert(store.add_block(h, &b0) == HEX_OK);
+    uint32_t next_var = 100u;
+    assert(hex::decomp::ir::emit_call_abi_to_ir(store, h, b0, next_var, mat, &next_var) == HEX_OK);
+    assert(mat.ret.ir_value_ids[0] != HEX_IR_NONE);
+    assert(mat.ret.ir_value_ids[1] != HEX_IR_NONE);
+    assert(mat.ret.ir_value_ids[2] != HEX_IR_NONE);
+    assert(store.release(h) == HEX_OK);
+  }
+}
+
+}  // namespace
+
+int main() {
+  const uint32_t aapcs_passed = run_abi_vector_file(
+      "tests/fixtures/abi-vectors/arm64-aapcs64.json",
+      hex::abi::Arm64AbiVariant::AAPCS64);
+  assert(aapcs_passed == 83u);
+
+  const uint32_t darwin_passed = run_abi_vector_file(
+      "tests/fixtures/abi-vectors/arm64-darwin.json",
+      hex::abi::Arm64AbiVariant::DARWIN_ARM64);
+  assert(darwin_passed == 83u);
+
+  test_recursive_hfa_hva_flattening();
+  test_swift_multi_value_abi();
+  test_scanner_v1_invariance_and_v2();
+  test_ir_call_abi_materialization();
+
+  std::printf("[PASS] test_arm64_abi_classifier_native: %u/83 AAPCS64 + %u/83 Darwin (%u/166 total), v2(56B+TRUNCATED), ir_call_abi\n",
+              aapcs_passed, darwin_passed, aapcs_passed + darwin_passed);
+  return 0;
+}
