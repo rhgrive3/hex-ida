@@ -3674,7 +3674,7 @@ function idaStyleCore(lines, options) {
     if (structured) body = expandOneLiners(structured);
   }
   // §3 Stage 1 (L1 -> L4): loop structuring hook (bails cleanly on null)
-  if (options.structure !== false && body.length <= 2000 && !overBudget()) {
+  if (options.structure !== false && !overBudget()) {
     const floatsL4 = new Set();
     if (sig?.params) {
       for (const [pn, pt] of sig.params) if (FLOAT_TYPES.has(pt)) floatsL4.add(pn);
@@ -5043,7 +5043,7 @@ function idaStyleCore(lines, options) {
     }
   }
   // §3 Stage 2 (L2 -> L3): pointer rewrite hook (bails cleanly on null)
-  if (body.length <= 1500 && !overBudget()) {
+  if (!overBudget()) {
     const nowSig = parseSignature(sigRec.code) ?? sig;
     const ptrOpts = {
       ...options,
@@ -6452,7 +6452,7 @@ function idaStyleCore(lines, options) {
     applyStringAtToBody(out, options);
   }
   // §3 Stage 4 (L7): name annotation hook (bails cleanly on null)
-  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'annotateNames', {
+  if (!overBudget()) out = runStageHook(options, 'annotateNames', {
     recs: out,
     sigRec,
     sig: parseSignature(sigRec.code) ?? sig,
@@ -6552,7 +6552,7 @@ function idaStyleCore(lines, options) {
   }
 
   // §3 Stage 5 (L8): layout polish hook (bails cleanly on null)
-  if (out.length <= 600 && !overBudget()) out = runStageHook(options, 'polishLayout', {
+  if (!overBudget()) out = runStageHook(options, 'polishLayout', {
     recs: out,
     sigRec,
     openRec: recs[open],

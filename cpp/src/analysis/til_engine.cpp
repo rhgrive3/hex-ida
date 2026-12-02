@@ -1,4 +1,4 @@
-#include "hex_type_system.hpp"
+#include "til_engine.hpp"
 #include "hex_core/types.hpp"
 
 namespace {
@@ -734,3 +734,322 @@ HexStatus hex_til_stats(struct HexTilStats* out_stats) {
 }
 
 }  // extern "C"
+
+// ============================================================================
+// Internal C++ API (namespace hex::til) — bypasses WASM C exports
+// ============================================================================
+
+namespace hex {
+namespace til {
+
+namespace {
+
+inline uint32_t cstr_len(const char* s) {
+  if (s == nullptr) return 0u;
+  uint32_t n = 0u;
+  while (s[n] != '\0') ++n;
+  return n;
+}
+
+bool lookup_symbol_impl(
+    const uint8_t* sym,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask,
+    uint32_t lookup_flags) {
+  if (sym == nullptr || len == 0u || out_rec == nullptr) return false;
+  const uint32_t eff_mask = (slot_mask == 0u) ? 0x0Fu : (slot_mask & 0x0Fu);
+  if (eff_mask == 0u) return false;
+  const uint32_t eff_flags = (lookup_flags == 0u) ? HEX_TIL_LOOKUP_DEFAULT : lookup_flags;
+
+  if (try_lookup_with_priority(sym, len, eff_mask, out_rec)) {
+    g_til.lookup_hits += 1u;
+    return true;
+  }
+
+  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) == 0u && !is_mangled_prefix(sym, len)) {
+    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP1) != 0u && len > 1u && sym[0] == '_') {
+      if (try_lookup_with_priority(sym + 1u, len - 1u, eff_mask, out_rec)) {
+        g_til.lookup_hits += 1u;
+        return true;
+      }
+    }
+    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP_ALL) != 0u) {
+      uint32_t skip = 0u;
+      while (skip < len && sym[skip] == '_') skip += 1u;
+      if (skip > 1u && skip < len) {
+        if (try_lookup_with_priority(sym + skip, len - skip, eff_mask, out_rec)) {
+          g_til.lookup_hits += 1u;
+          return true;
+        }
+      }
+    }
+  }
+
+  g_til.lookup_misses += 1u;
+  return false;
+}
+
+bool lookup_selector_impl(
+    const uint8_t* key,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask) {
+  if (key == nullptr || len == 0u || out_rec == nullptr) return false;
+  const uint32_t eff_mask = (slot_mask == 0u) ? 0x0Fu : (slot_mask & 0x0Fu);
+  if (eff_mask == 0u) return false;
+  for (int32_t s = 3; s >= 0; --s) {
+    const uint32_t sid = static_cast<uint32_t>(s);
+    if ((eff_mask & (1u << sid)) == 0u) continue;
+    if (lookup_selector_in_slot(sid, key, len, out_rec)) {
+      g_til.lookup_hits += 1u;
+      return true;
+    }
+  }
+  g_til.lookup_misses += 1u;
+  return false;
+}
+
+bool lookup_type_impl(TilTypeId tid, uint32_t slot_mask, HexTypeRecord* out_rec) {
+  if (out_rec == nullptr || tid == TIL_TYPE_UNKNOWN || tid == TIL_TYPE_INVALID) return false;
+  const uint32_t eff_mask = (slot_mask == 0u) ? 0x0Fu : (slot_mask & 0x0Fu);
+  if (eff_mask == 0u) return false;
+  for (int32_t s = 3; s >= 0; --s) {
+    const uint32_t sid = static_cast<uint32_t>(s);
+    if ((eff_mask & (1u << sid)) == 0u) continue;
+    const uint8_t* tp = find_type_in_slot(sid, tid);
+    if (tp == nullptr) continue;
+
+    const MountedTilSlot& slot = g_til.slots[sid];
+    const uint16_t kind = read_u16_le(tp + 0u);
+    const uint8_t bits = tp[2u];
+    const uint8_t qualifiers = tp[3u];
+    const uint16_t raw_pointee = read_u16_le(tp + 4u);
+    const uint32_t name_off = read_u32_le(tp + 8u);
+
+    uint8_t aux = 0u;
+    if (kind == HEX_TYPE_KIND_SCALAR) {
+      if ((qualifiers & (1u << 3u)) != 0u) aux = HEX_AUX_SCALAR_BITMASK;
+      else if ((qualifiers & (1u << 2u)) != 0u) aux = HEX_AUX_SCALAR_ENUM;
+    }
+
+    hex::mem_set(out_rec, 0, sizeof(HexTypeRecord));
+    out_rec->type_id = hex_type_make(
+        tid, 0u, (qualifiers & 1u) != 0u ? 1u : 0u, 0u, static_cast<uint8_t>(kind & 7u), aux);
+    out_rec->name_off = name_off;
+    out_rec->byte_size = static_cast<uint32_t>(bits) >> 3u;
+    out_rec->first_member_idx = 0u;
+    out_rec->member_count = 0u;
+    out_rec->pointee_tid = remap_tid(slot, raw_pointee);
+    out_rec->kind = static_cast<uint8_t>(kind & 0xFFu);
+    out_rec->align_log2 = 0u;
+    out_rec->qualifiers = qualifiers;
+    out_rec->slot_id = static_cast<uint8_t>(sid);
+    return true;
+  }
+  return false;
+}
+
+bool get_type_impl(TilTypeId tid, uint32_t slot_mask, uint8_t* out_desc12, uint8_t* out_slot_id) {
+  if (out_desc12 == nullptr || tid == TIL_TYPE_UNKNOWN || tid == TIL_TYPE_INVALID) return false;
+  const uint32_t eff_mask = (slot_mask == 0u) ? 0x0Fu : (slot_mask & 0x0Fu);
+  if (eff_mask == 0u) return false;
+  for (int32_t s = 3; s >= 0; --s) {
+    const uint32_t sid = static_cast<uint32_t>(s);
+    if ((eff_mask & (1u << sid)) == 0u) continue;
+    const uint8_t* tp = find_type_in_slot(sid, tid);
+    if (tp == nullptr) continue;
+
+    const MountedTilSlot& slot = g_til.slots[sid];
+    hex::mem_copy(out_desc12, tp, 12u);
+    const uint16_t remapped_pointee = remap_tid(slot, read_u16_le(tp + 4u));
+    out_desc12[4u] = static_cast<uint8_t>(remapped_pointee & 0xFFu);
+    out_desc12[5u] = static_cast<uint8_t>((remapped_pointee >> 8u) & 0xFFu);
+    if (out_slot_id != nullptr) *out_slot_id = static_cast<uint8_t>(sid);
+    return true;
+  }
+  return false;
+}
+
+bool get_type_name_impl(
+    TilTypeId tid,
+    uint32_t slot_mask,
+    uint8_t* out_utf8,
+    uint32_t cap,
+    uint32_t* out_len) {
+  if (out_len == nullptr || tid == TIL_TYPE_UNKNOWN || tid == TIL_TYPE_INVALID) return false;
+  const uint32_t eff_mask = (slot_mask == 0u) ? 0x0Fu : (slot_mask & 0x0Fu);
+  if (eff_mask == 0u) return false;
+  for (int32_t s = 3; s >= 0; --s) {
+    const uint32_t sid = static_cast<uint32_t>(s);
+    if ((eff_mask & (1u << sid)) == 0u) continue;
+    const uint8_t* tp = find_type_in_slot(sid, tid);
+    if (tp == nullptr) continue;
+
+    const MountedTilSlot& slot = g_til.slots[sid];
+    const uint32_t name_off = read_u32_le(tp + 8u);
+    const uint32_t abs_off = slot.header.str_pool_off + name_off;
+    uint32_t slen = 0u;
+    while (abs_off + slen < slot.str_pool_end && slot.data[abs_off + slen] != 0u) {
+      slen += 1u;
+    }
+    *out_len = slen;
+    if (out_utf8 != nullptr && cap > 0u) {
+      const uint32_t copy_len = (slen < cap) ? slen : cap;
+      hex::mem_copy(out_utf8, slot.data + abs_off, copy_len);
+    }
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+uint32_t mounted_slot_mask() {
+  uint32_t mask = 0u;
+  for (uint32_t i = 0u; i < kTilSlotCount; ++i) {
+    if (is_slot_live(i)) mask |= (1u << i);
+  }
+  return mask;
+}
+
+bool is_mounted() {
+  return mounted_slot_mask() != 0u;
+}
+
+TilView current_view() {
+  return TilView{mounted_slot_mask()};
+}
+
+bool TilView::lookup_symbol(
+    const uint8_t* sym,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask,
+    uint32_t lookup_flags) const {
+  if (is_empty()) return false;
+  const uint32_t eff_mask = (slot_mask == 0u) ? mounted_slot_mask : (mounted_slot_mask & slot_mask);
+  if (eff_mask == 0u) return false;
+  return lookup_symbol_impl(sym, len, out_rec, eff_mask, lookup_flags);
+}
+
+bool TilView::lookup_symbol(
+    const char* sym,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask,
+    uint32_t lookup_flags) const {
+  return lookup_symbol(
+      reinterpret_cast<const uint8_t*>(sym), len, out_rec, slot_mask, lookup_flags);
+}
+
+bool TilView::lookup_symbol(
+    const char* sym_cstr,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask,
+    uint32_t lookup_flags) const {
+  if (sym_cstr == nullptr) return false;
+  return lookup_symbol(sym_cstr, cstr_len(sym_cstr), out_rec, slot_mask, lookup_flags);
+}
+
+bool TilView::lookup_selector(
+    const uint8_t* key,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask) const {
+  if (is_empty()) return false;
+  const uint32_t eff_mask = (slot_mask == 0u) ? mounted_slot_mask : (mounted_slot_mask & slot_mask);
+  if (eff_mask == 0u) return false;
+  return lookup_selector_impl(key, len, out_rec, eff_mask);
+}
+
+bool TilView::lookup_selector(
+    const char* key,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask) const {
+  return lookup_selector(reinterpret_cast<const uint8_t*>(key), len, out_rec, slot_mask);
+}
+
+bool TilView::lookup_type(TilTypeId tid, HexTypeRecord* out_rec) const {
+  if (is_empty()) return false;
+  return lookup_type_impl(tid, mounted_slot_mask, out_rec);
+}
+
+bool TilView::get_type(TilTypeId tid, uint8_t* out_desc12, uint8_t* out_slot_id) const {
+  if (is_empty()) return false;
+  return get_type_impl(tid, mounted_slot_mask, out_desc12, out_slot_id);
+}
+
+bool TilView::get_type(TilTypeId tid, HexTilTypeDesc* out_desc, uint8_t* out_slot_id) const {
+  if (is_empty() || out_desc == nullptr) return false;
+  uint8_t raw[12];
+  if (!get_type_impl(tid, mounted_slot_mask, raw, out_slot_id)) return false;
+  out_desc->kind = read_u16_le(raw + 0u);
+  out_desc->bits = raw[2u];
+  out_desc->qualifiers = raw[3u];
+  out_desc->pointee_tid = read_u16_le(raw + 4u);
+  out_desc->local_tid = read_u16_le(raw + 6u);
+  out_desc->name_off = read_u32_le(raw + 8u);
+  return true;
+}
+
+bool TilView::get_type_name(
+    TilTypeId tid,
+    char* out_utf8,
+    uint32_t cap,
+    uint32_t* out_len) const {
+  if (is_empty()) return false;
+  return get_type_name_impl(
+      tid, mounted_slot_mask, reinterpret_cast<uint8_t*>(out_utf8), cap, out_len);
+}
+
+bool lookup_symbol(
+    const uint8_t* sym,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask,
+    uint32_t lookup_flags) {
+  return current_view().lookup_symbol(sym, len, out_rec, slot_mask, lookup_flags);
+}
+
+bool lookup_symbol(
+    const char* sym,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask,
+    uint32_t lookup_flags) {
+  return current_view().lookup_symbol(sym, len, out_rec, slot_mask, lookup_flags);
+}
+
+bool lookup_selector(
+    const uint8_t* key,
+    uint32_t len,
+    HexTilSigRecord64* out_rec,
+    uint32_t slot_mask) {
+  return current_view().lookup_selector(key, len, out_rec, slot_mask);
+}
+
+bool lookup_type(TilTypeId tid, HexTypeRecord* out_rec) {
+  return current_view().lookup_type(tid, out_rec);
+}
+
+bool get_type(TilTypeId tid, uint8_t* out_desc12, uint8_t* out_slot_id) {
+  return current_view().get_type(tid, out_desc12, out_slot_id);
+}
+
+bool get_type(TilTypeId tid, HexTilTypeDesc* out_desc, uint8_t* out_slot_id) {
+  return current_view().get_type(tid, out_desc, out_slot_id);
+}
+
+bool get_type_name(
+    TilTypeId tid,
+    uint8_t* out_utf8,
+    uint32_t cap,
+    uint32_t* out_len) {
+  return current_view().get_type_name(
+      tid, reinterpret_cast<char*>(out_utf8), cap, out_len);
+}
+
+}  // namespace til
+}  // namespace hex
