@@ -10812,11 +10812,63 @@ static uint32_t scan_arm64_jumptables(
             for (uint32_t k = 1u; k <= kMaxCmpLookback && k <= idx; ++k) {
               const uint32_t cw = words[idx - k];
               if ((cw & 0xFFFFFC1Fu) == 0xD65F0000u) break;
-              if ((cw & 0x1F800000u) == 0x11000000u && ((cw >> 29u) & 3u) == 3u && (cw & 31u) == 31u) {
+              if ((cw & 0x1F800000u) == 0x11000000u && ((cw >> 29u) & 3u) == 3u) {
                 const uint8_t cmp_rn = static_cast<uint8_t>((cw >> 5u) & 31u);
                 const uint32_t sh = (cw >> 22u) & 1u;
                 const uint32_t imm = ((cw >> 10u) & 0xFFFu) << (sh ? 12u : 0u);
-                if (!has_load || cmp_rn == index_reg) {
+                bool idx_matches = (!has_load || cmp_rn == index_reg);
+                if (!idx_matches && has_load && index_reg < 31u && is_hi_hs) {
+                  // Check if `index_reg` was reloaded from stack after `idx` (clang -O0 spill pattern)
+                  // and `cmp_rn` was stored to that same stack offset before `idx`.
+                  int64_t reload_off = 0;
+                  uint32_t reload_base = 0xFFu;
+                  bool found_reload = false;
+                  for (uint32_t rj = idx + 1u; rj < i; ++rj) {
+                    const uint32_t rw = words[rj];
+                    // Unsigned-offset LDR/LDRSW/LDUR to index_reg from sp(31) or x29(29)
+                    if ((rw & 31u) == index_reg) {
+                      const uint32_t rrn = (rw >> 5u) & 31u;
+                      if (rrn == 31u || rrn == 29u) {
+                        if ((rw & 0x3B000000u) == 0x39000000u && ((rw >> 26u) & 1u) == 0u && ((rw >> 22u) & 3u) != 0u) {
+                          const uint32_t sc = 1u << ((rw >> 30u) & 3u);
+                          reload_off = static_cast<int64_t>(((rw >> 10u) & 0xFFFu) * sc);
+                          reload_base = rrn;
+                          found_reload = true;
+                          break;
+                        } else if ((rw & 0x3B200C00u) == 0x38000000u && ((rw >> 26u) & 1u) == 0u && ((rw >> 22u) & 3u) != 0u) {
+                          reload_off = sign_extend((rw >> 12u) & 0x1FFu, 9u);
+                          reload_base = rrn;
+                          found_reload = true;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                  if (found_reload) {
+                    const uint32_t s_lo = (idx > 12u) ? (idx - 12u) : 0u;
+                    for (uint32_t sj = idx; sj > s_lo; --sj) {
+                      const uint32_t sw = words[sj - 1u];
+                      const uint32_t srn = (sw >> 5u) & 31u;
+                      if (srn != reload_base) continue;
+                      if ((sw & 31u) != cmp_rn) continue;
+                      int64_t soff = 0;
+                      bool is_st = false;
+                      if ((sw & 0x3B000000u) == 0x39000000u && ((sw >> 26u) & 1u) == 0u && ((sw >> 22u) & 3u) == 0u) {
+                        const uint32_t sc = 1u << ((sw >> 30u) & 3u);
+                        soff = static_cast<int64_t>(((sw >> 10u) & 0xFFFu) * sc);
+                        is_st = true;
+                      } else if ((sw & 0x3B200C00u) == 0x38000000u && ((sw >> 26u) & 1u) == 0u && ((sw >> 22u) & 3u) == 0u) {
+                        soff = sign_extend((sw >> 12u) & 0x1FFu, 9u);
+                        is_st = true;
+                      }
+                      if (is_st && soff == reload_off) {
+                        idx_matches = true;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (idx_matches) {
                   const uint32_t ec = is_inclusive ? (imm + 1u) : imm;
                   if (ec >= 2u && ec <= kMaxJumpTableCases) {
                     has_bounds = true;
