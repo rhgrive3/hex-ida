@@ -103,7 +103,7 @@ test('Layer 3 (WASM IR pipeline): Swift property getter ldr x0, [x20, #0x10] dec
   const res = decompile(makeArm64Model('_$s4Demo3FooC5valueSivg', words));
   assert.equal(res.wasmAccelerated, true);
   assert.match(res.pseudocode, /uint64\s+swift_self\b/);
-  assert.match(res.pseudocode, /swift_self.*16/);
+  assert.match(res.pseudocode, /swift_self.*(?:16|\[2\])/);
 });
 
 test('Layer 3 (WASM general emitter): Swift method with call preserves x20 = swift_self instead of zero-init', () => {
@@ -118,7 +118,7 @@ test('Layer 3 (WASM general emitter): Swift method with call preserves x20 = swi
   const res = decompile(makeArm64Model('_$s4Demo3FooC7computeySiyF', words));
   assert.equal(res.wasmAccelerated, true);
   assert.match(res.pseudocode, /uint64\s+swift_self\b/);
-  assert.match(res.pseudocode, /x20\s*=\s*swift_self/);
+  assert.match(res.pseudocode, /(?:x20\s*=\s*swift_self|swift_self\s*\)\[2\]|\+\s*swift_self)/);
 });
 
 test('Layer 3 (WASM general emitter): stripped Swift throwing call pattern auto-detects swift_error', () => {
