@@ -157,10 +157,10 @@ export function narrowedPriorCount(candidates, universe) {
  */
 export function byRecallLane(a, b) {
   return ((a.recallLane ? 1 : 0) - (b.recallLane ? 1 : 0))
-    || ((b.askedBySpelling ? 1 : 0) - (a.askedBySpelling ? 1 : 0))
-    || ((b.askedByIvarSpelling ? 1 : 0) - (a.askedByIvarSpelling ? 1 : 0))
     || (b.fusion.logOdds - a.fusion.logOdds)
     || ((b.fusion.rawLogOdds ?? b.fusion.logOdds) - (a.fusion.rawLogOdds ?? a.fusion.logOdds))
+    || ((b.askedBySpelling ? 1 : 0) - (a.askedBySpelling ? 1 : 0))
+    || ((b.askedByIvarSpelling ? 1 : 0) - (a.askedByIvarSpelling ? 1 : 0))
     || (a.source === 'cxx' || b.source === 'cxx'
       ? Number(a.source === 'cxx') - Number(b.source === 'cxx') || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
       : 0);

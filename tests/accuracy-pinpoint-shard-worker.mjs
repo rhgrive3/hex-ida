@@ -11,7 +11,7 @@ function makeCachedAnalyze(rawAnalyze) {
   const cache = new Map();
   const MAX_CACHE = 4096;
   return async (addr, ...rest) => {
-    const key = typeof addr === 'bigint' ? addr.toString() : String(addr);
+    const key = `${typeof addr === 'bigint' ? addr.toString() : String(addr)}:${rest[0] ?? ''}`;
     if (cache.has(key)) return cache.get(key);
     const res = await rawAnalyze(addr, ...rest);
     if (cache.size >= MAX_CACHE) cache.clear();

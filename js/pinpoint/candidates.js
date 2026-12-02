@@ -426,15 +426,18 @@ function addWordTrigrams(map, text, cls) {
 
 function getFieldTrigramIndex(fields) {
   if (!fields || !fields.classes) return null;
+  let totalIvarsNow = 0;
+  for (const cls of fields.classes.values()) totalIvarsNow += (cls.ivars || []).length;
   let cached = FIELD_TRIGRAM_INDEX_CACHE.get(fields);
-  if (cached && cached.size === fields.classes.size) return cached;
+  if (cached && cached.size === fields.classes.size && cached.totalIvars === totalIvarsNow && cached.fieldCount === fields.fieldCount) {
+    return cached;
+  }
   const trigrams = new Map();
   const alwaysInclude = [];
-  let totalIvars = 0;
   for (const cls of fields.classes.values()) {
     const ivars = cls.ivars || [];
-    totalIvars += ivars.length;
-    if (cls.source === 'cxx') {
+    const hasCxx = cls.source === 'cxx' || ivars.some((iv) => iv && iv.source === 'cxx');
+    if (hasCxx) {
       alwaysInclude.push(cls);
       continue;
     }
@@ -445,19 +448,21 @@ function getFieldTrigramIndex(fields) {
       if (iv?.property?.name) addWordTrigrams(trigrams, iv.property.name, cls);
     }
   }
-  cached = { size: fields.classes.size, totalIvars, trigrams, alwaysInclude };
+  cached = { size: fields.classes.size, totalIvars: totalIvarsNow, fieldCount: fields.fieldCount, trigrams, alwaysInclude };
   FIELD_TRIGRAM_INDEX_CACHE.set(fields, cached);
   return cached;
 }
 
 function selectCandidateClassesForGoal(goal, fields, categoryOf) {
-  if (!goal || goal.isPreset || (categoryOf && categoryOf.size > 0)) return null;
-  if (Array.isArray(goal.extraTerms) && goal.extraTerms.length > 0) return null;
+  if (!goal || goal.isPreset || (goal.id && goal.id !== 'free') || (categoryOf && categoryOf.size > 0)) return null;
+  if ((Array.isArray(goal.strong) && goal.strong.length > 0) || (Array.isArray(goal.weak) && goal.weak.length > 0)) return null;
   const toks = goalAsciiPrefilterTokens(goal);
   if (!toks || toks.length === 0) return null;
-  // Require every token to be >= 3 chars so 3-gram lookup is 100% sound (zero false negatives)
+  // Require every token to be >= 3 chars and not a 3-char -y / 5-char -ies stem (dry/dries, try/tries)
   for (let i = 0; i < toks.length; i++) {
-    if (toks[i].length < 3) return null;
+    const tk = toks[i];
+    if (tk.length < 3) return null;
+    if ((tk.length === 3 && tk.endsWith('y')) || (tk.length === 5 && tk.endsWith('ies'))) return null;
   }
   const idx = getFieldTrigramIndex(fields);
   if (!idx) return null;
@@ -479,13 +484,16 @@ function getPreparedStrings(strings) {
   if (cached) return cached;
   const prepared = [];
   const trigrams = new Map();
+  const longIndices = [];
   for (let i = 0; i < strings.length; i++) {
     const item = strings[i];
     if (!item || typeof item.text !== 'string' || item.text.length < 2) continue;
     const lower = item.text.toLowerCase();
     const idx = prepared.length;
     prepared.push({ s: item, lower });
-    const limit = Math.min(lower.length - 2, 128);
+    const maxStart = lower.length - 2;
+    if (maxStart > 128) longIndices.push(idx);
+    const limit = Math.min(maxStart, 128);
     if (limit > 0) {
       const seen = new Set();
       for (let j = 0; j < limit; j++) {
@@ -507,7 +515,7 @@ function getPreparedStrings(strings) {
       }
     }
   }
-  cached = { prepared, trigrams };
+  cached = { prepared, trigrams, longIndices };
   STRING_SEARCH_CACHE.set(strings, cached);
   return cached;
 }
@@ -516,13 +524,15 @@ function goalAsciiPrefilterTokens(goal) {
   if (!goal) return null;
   const toks = new Set();
   const addFrom = (str) => {
-    if (typeof str !== 'string') return;
+    if (typeof str !== 'string') return true;
+    if (/[^\x00-\x7f]/.test(str)) return false;
     const norm = normalizeFieldName(str);
     for (const w of norm.split(' ')) {
       if (w.length >= 2 && /^[a-z0-9]+$/.test(w)) toks.add(w);
     }
+    return true;
   };
-  if (goal.text) addFrom(goal.text);
+  if (goal.text && !addFrom(goal.text)) return null;
   if (Array.isArray(goal.words)) {
     for (const w of goal.words) {
       const lw = String(w || '').toLowerCase();
@@ -563,11 +573,13 @@ export function classesReferencingGoalStrings(goal, opts) {
     if (!strings || !strings.length) return out;
     const preTokens = goalAsciiPrefilterTokens(goal);
     if (preTokens) {
-      const { prepared, trigrams } = getPreparedStrings(strings);
+      const { prepared, trigrams, longIndices } = getPreparedStrings(strings);
       const tLen = preTokens.length;
-      const allGte3 = preTokens.every((t) => t.length >= 3);
-      if (allGte3) {
-        const candIdx = new Set();
+      const allSafeTrigram = preTokens.every(
+        (t) => t.length >= 3 && !(t.length === 3 && t.endsWith('y')) && !(t.length === 5 && t.endsWith('ies'))
+      );
+      if (allSafeTrigram) {
+        const candIdx = new Set(longIndices);
         for (let j = 0; j < tLen; j++) {
           const arr = trigrams.get(preTokens[j].slice(0, 3));
           if (arr) {

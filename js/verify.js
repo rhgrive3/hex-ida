@@ -3,6 +3,7 @@
  * 実際の命令とdataflowで裏取りできないものは確定扱いしない。
  */
 import { findValueUpdates, constantComparisons, regKeyOf, selfRegisters, stripHeavyIrRefs } from './dataflow.js';
+import { findValueUpdates as legacyFindValueUpdates } from './dataflow-legacy.js';
 
 const ARG2 = 'x2';
 const FP_ARG0 = 'v0';
@@ -249,8 +250,10 @@ export function fieldUse(model, offset, opts) {
   if (!out.sites.length) return out;
 
   const allowHeavyIr = !(o.skipHeavyIr === true || (Number.isSafeInteger(o.maxHeavyIrInsns) && insns.length > o.maxHeavyIrInsns));
-  if (allowHeavyIr && out.loads > 0 && out.stores > 0) {
-    for (const u of findValueUpdates(model)) {
+  if (!allowHeavyIr) out.heavyIrSkipped = true;
+  if (out.loads > 0 && out.stores > 0) {
+    const updates = allowHeavyIr ? findValueUpdates(model) : legacyFindValueUpdates(model);
+    for (const u of updates) {
       if (u.kind !== 'read-modify-write' || !u.location || u.location.stack || u.location.disp !== want) continue;
       if (selfOnly && !u.location.self) continue;
       out.rmw.push(stripHeavyIrRefs(u));
