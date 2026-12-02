@@ -123,7 +123,10 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
       return { value: value.slice(0, MAX_CANONICAL_ITEMS), completeness: 'partial', status };
     }
     pages += 1;
-    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE }, options);
+    const pageOptions = options?.continueScan === true
+      ? (offset === 0 ? options : { ...options, continueScan:false })
+      : options;
+    const result = await queries.strings(snapshot, filter, { offset, limit:STRING_PAGE_SIZE }, pageOptions);
     const rows = Array.isArray(result?.value) ? result.value : null;
     if (!rows) return { value, completeness:'partial', status:result?.status || status };
     value.push(...rows);
@@ -634,7 +637,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
   let queryController = null;
   let virtual = null;
 
-  const run = async () => {
+  const run = async ({ continueScan = false } = {}) => {
     queryController?.abort('query-replaced');
     if (!app.store?.get?.('fileInfo')) {
       virtual?.dispose(); virtual = null;
@@ -650,12 +653,40 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     const filter = { text:search.value.trim() };
     host.replaceChildren(loadingState(text('文字列を検索しています…', 'Searching string artifact…')));
     try {
-      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, { signal }));
+      const loadOpts = continueScan ? { signal, continueScan:true } : { signal };
+      const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalStrings(queries, snapshot, filter, loadOpts));
       if (disposed || signal.aborted) return;
       virtual?.dispose(); virtual = null;
       const items = result.value || [];
+      const scanned = Number(result.status?.scannedRegions || 0);
+      const total = Number(result.status?.totalRegions || 0);
+      const epochReset = Boolean(result.status?.epochReset);
+      const epochNote = epochReset
+        ? text('解析世代が変わったため、前回の走査カーソルを破棄してやり直しました。', 'Analysis generation changed; the previous scan cursor was discarded. ')
+        : '';
+      const buildPartialNotice = () => {
+        const lead = epochNote + text(
+          `一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`,
+          `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`,
+        );
+        return statusNotice(result.status?.reason || 'partial-strings', {
+          lead,
+          actionLabel: text('続きを調べる', 'Continue scanning'),
+          onAction: () => { pendingVirtualState = null; void run({ continueScan:true }); },
+        });
+      };
       if (!items.length) {
-        host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), result.completeness === 'complete' ? text('完全走査済みです。', 'The relevant scope was completely scanned.') : text('まだ未走査領域があります。', 'There are still unscanned regions.')));
+        if (result.completeness === 'complete') {
+          host.replaceChildren(emptyState(text('見つかりません', 'Nothing found'), text('完全走査済みです。', 'The relevant scope was completely scanned.')));
+        } else {
+          host.replaceChildren(
+            buildPartialNotice(),
+            emptyState(
+              text('見つかりません', 'Nothing found'),
+              text(`まだ未走査領域があります（${scanned}/${total} 領域を検索済み）。「続きを調べる」で残りを走査できます。`, `There are still unscanned regions (${scanned}/${total} scanned). Use Continue scanning to search remaining regions.`),
+            ),
+          );
+        }
         return;
       }
       const renderRow = (item) => {
@@ -690,11 +721,10 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
       virtual = new VirtualList({ items, rowHeight:64, ariaLabel:text('文字列検索結果', 'String search results'), renderRow });
       const nodes = [];
       if (result.completeness !== 'complete') {
-        const scanned = Number(result.status?.scannedRegions || 0);
-        const total = Number(result.status?.totalRegions || 0);
-        const lead = text(`一部の結果です（${scanned}/${total} 領域を検索済み）。まだ検索していない領域に「無い」とは判断しません。`, `Partial result: scanned ${scanned}/${total} regions; unscanned regions are not treated as negative evidence.`);
-        if (result.status?.reason) nodes.push(statusNotice(result.status.reason, { lead }));
-        else nodes.push(h('p', 'ui-partial-note', lead));
+        nodes.push(buildPartialNotice());
+      } else if (total > 0) {
+        const doneText = epochNote + text(`すべての領域（${total}/${total} 領域）を調べ終えました。`, `Completed scanning all ${total}/${total} regions.`);
+        nodes.push(h('p', 'ui-partial-note ui-complete-note', doneText));
       }
       nodes.push(virtual.root);
       host.replaceChildren(...nodes);

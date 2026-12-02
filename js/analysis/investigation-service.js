@@ -1,4 +1,4 @@
-import { StringCollectionBudget, STRING_SCAN_BUDGET } from '../string-budget.js';
+import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
 import { rankCandidates } from '../rank.js';
 import { vendorsOf } from '../vendors.js';
@@ -458,7 +458,6 @@ export class InvestigationService {
     const config = budgetConfig(options, 'strings', STRING_SCAN_BUDGET);
     const profile = budgetProfileKey(config);
     return this.#shared(`strings:${epoch}:${profile}`, async (signal) => {
-      const budget = new StringCollectionBudget(config);
       // Section names are prioritization hints, not proof that other
       // regions contain no strings. Scan every positive-size region so a
       // complete result and its global cache cover the whole binary (#5801).
@@ -466,43 +465,112 @@ export class InvestigationService {
       const regions = (storeValue(this.app, 'regions') || []).filter((r) => BigInt(r?.size ?? 0) > 0n);
       const hinted = new Set(targets);
       const ordered = [...targets, ...regions.filter((region) => !hinted.has(region))];
-      const use = [], skipped = [];
-      for (const region of ordered) {
-        const bytes = budget.requestBytes(Number(region.size));
-        if (bytes <= 0) { skipped.push(region); continue; }
-        use.push({ region, bytes });
-        if (bytes < Number(region.size)) skipped.push(region);
-      }
-      const rows = [];
-      let scannedBytes = 0, backendPartial = false;
-      for (let index = 0; index < use.length; index++) {
-        abortIfNeeded(signal);
-        if (epoch !== epochOf(this.app)) throw Object.assign(new Error('stale investigation strings'), { stale:true });
-        if (budget.exhausted) { skipped.push(...use.slice(index).map((x) => x.region)); break; }
-        const { region, bytes } = use[index];
-        const limit = budget.requestLimit();
-        if (limit <= 0) { skipped.push(...use.slice(index).map((x) => x.region)); break; }
-        const request = this.app.backend.strings({ regionId:region.id, min:4, maxBytes:bytes, limit }, (p) => progress(options, { phase:'strings', region:region.id, done:index + (p?.all ? Math.min(1, p.done / p.all) : 0), all:use.length }));
-        const result = await requestWithSignal(request, signal);
-        scannedBytes += Number(result?.scannedBytes || 0);
-        if (result?.complete !== true) { backendPartial = true; if (!skipped.includes(region)) skipped.push(region); }
-        for (const item of result?.results || []) {
-          if (!budget.accept(item.text)) break;
-          rows.push({ addr:item.addr, text:item.text, region });
-        }
-        if (result?.capped && !budget.truncationReason) budget.truncationReason = result.truncationReason || 'result-budget';
-      }
-      const truncated = !!budget.truncationReason || skipped.length > 0 || backendPartial;
+      const totalInputBytes = ordered.reduce((sum, r) => sum + Number(r?.size || 0), 0);
+      const hasCustomBudget = Boolean(options?.budget?.strings || options?.budget);
+      const batchConfig = hasCustomBudget
+        ? { ...config, compact: true }
+        : computeStringBatchBudget(totalInputBytes, config);
+      const sliceIndex = Number(storeValue(this.app, 'sliceIndex') ?? -1);
+      const table = new CompactStringTable();
+      const cursor = createStringCursor({ regionIndex: 0, byteOffset: 0, acceptedInRegion: 0, epoch, sliceIndex });
+      const res = await scanStringBatch({
+        backend: this.app.backend,
+        targets: ordered,
+        table,
+        cursor,
+        batchConfig,
+        signal,
+        epoch,
+        awaitRequest: requestWithSignal,
+        isStale: () => epoch !== epochOf(this.app),
+        onProgress: (p) => progress(options, { phase:'strings', region:p.region, done:p.regionIndex + (p.all ? Math.min(1, p.done / p.all) : 0), all:ordered.length }),
+      });
+      const rows = table.toArray();
       Object.assign(rows, {
-        complete:!truncated,
-        truncated,
-        truncationReason:budget.truncationReason || (skipped.length ? 'input-budget' : backendPartial ? 'backend-partial' : null),
-        scannedBytes,
-        unscannedRegions:[...new Set(skipped.map((r) => r.id))],
+        complete:res.complete,
+        truncated:res.truncated,
+        truncationReason:res.truncationReason,
+        scannedBytes:res.scannedBytes,
+        scannedRegions:res.scannedRegions,
+        totalRegions:res.totalRegions,
+        cursor:res.cursor,
+        estimatedHeapBytes:res.estimatedHeapBytes,
+        epochReset:false,
+        unscannedRegions:[...new Set(res.skippedRegions.map((r) => r.id))],
       });
       Object.defineProperty(rows, 'budgetProfile', { value:Object.freeze({ ...config }), enumerable:false, configurable:true });
+      this._stringScanState = {
+        table,
+        cursor,
+        ordered,
+        batchConfig,
+        epoch,
+        sliceIndex,
+        scannedBytes:res.scannedBytes,
+        backendIncomplete:res.backendIncomplete,
+        rows,
+        config,
+      };
       if (epoch === epochOf(this.app) && rows.complete === true) this.app.stringIndex = rows;
       return rows;
+    }, options);
+  }
+
+  continueStrings(options = {}) {
+    const epoch = this.#syncEpoch();
+    const sliceIndex = Number(storeValue(this.app, 'sliceIndex') ?? -1);
+    const state = this._stringScanState;
+    if (!state || isStringCursorStale(state.cursor, epoch, sliceIndex)) {
+      const hadPrevious = Boolean(state);
+      this._stringScanState = null;
+      return this.collectStrings(options).then((rows) => {
+        if (rows && hadPrevious) rows.epochReset = true;
+        return rows;
+      });
+    }
+    if (state.rows?.complete === true) return Promise.resolve(state.rows);
+    const profile = budgetProfileKey(state.config);
+    const seq = `${state.cursor.regionIndex}:${state.cursor.byteOffset}`;
+    return this.#shared(`strings-continue:${epoch}:${profile}:${seq}`, async (signal) => {
+      const prevLen = state.table.length;
+      const prevRegions = state.cursor.regionIndex;
+      let res = null;
+      while (state.cursor.regionIndex < state.ordered.length) {
+        abortIfNeeded(signal);
+        res = await scanStringBatch({
+          backend: this.app.backend,
+          targets: state.ordered,
+          table: state.table,
+          cursor: state.cursor,
+          batchConfig: state.batchConfig,
+          signal,
+          epoch,
+          awaitRequest: requestWithSignal,
+          isStale: () => epoch !== epochOf(this.app),
+          onProgress: (p) => progress(options, { phase:'strings', region:p.region, done:p.regionIndex + (p.all ? Math.min(1, p.done / p.all) : 0), all:state.ordered.length }),
+        });
+        state.scannedBytes += res.scannedBytes;
+        if (res.backendIncomplete) state.backendIncomplete = true;
+        if (res.complete || state.table.length > prevLen || state.cursor.regionIndex > prevRegions) break;
+      }
+      if (state.table.length > prevLen) {
+        state.rows.push(...state.table.sliceRows(prevLen));
+      }
+      const complete = Boolean(res?.complete) && !state.backendIncomplete;
+      Object.assign(state.rows, {
+        complete,
+        truncated:!complete,
+        truncationReason:complete ? null : (res?.truncationReason || 'input-budget'),
+        scannedBytes:state.scannedBytes,
+        scannedRegions:Math.min(state.cursor.regionIndex, state.ordered.length),
+        totalRegions:state.ordered.length,
+        cursor:{ ...state.cursor, epoch },
+        estimatedHeapBytes:state.table.estimatedHeapBytes,
+        epochReset:false,
+        unscannedRegions:[...new Set((res?.skippedRegions || []).map((r) => r.id))],
+      });
+      if (epoch === epochOf(this.app) && state.rows.complete === true) this.app.stringIndex = state.rows;
+      return state.rows;
     }, options);
   }
 

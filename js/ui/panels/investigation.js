@@ -421,7 +421,11 @@ export function showCandidates(app, goal) {
     const candidates = result.ranked?.candidates || [];
     appendCompleteness(host, result, {
       app,
-      onContinue: () => { sheet.destroy(); showCandidates(app, goal); },
+      onContinue: async () => {
+        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        sheet.destroy();
+        showCandidates(app, goal);
+      },
     });
     const pin = result.pin;
     const findCandidateByAddr = (targetAddr) => {
@@ -550,7 +554,11 @@ export function showOverview(app) {
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
     appendCompleteness(host, result, {
       app,
-      onContinue: () => { sheet.destroy(); showOverview(app); },
+      onContinue: async () => {
+        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        sheet.destroy();
+        showOverview(app);
+      },
     });
     const report = result.report;
     const summary = list();
