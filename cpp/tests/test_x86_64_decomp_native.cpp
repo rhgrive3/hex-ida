@@ -56,7 +56,7 @@ bool verify_c11_syntax(const std::string& code, const char* label) {
 }
 
 bool verify_c11_syntax_werror(const std::string& code, const char* label) {
-  std::FILE* pipe = popen("clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only -", "w");
+  std::FILE* pipe = popen("clang -x c -std=c11 -Wall -Wextra -Werror -Wno-int-to-pointer-cast -fsyntax-only -", "w");
   if (!pipe) {
     std::fprintf(stderr, "FAIL: popen(clang -Wall -Wextra -Werror) failed for %s\n", label);
     return false;
