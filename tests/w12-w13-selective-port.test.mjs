@@ -350,7 +350,8 @@ test('Pattern A3 while(1) structuring: C++/JS 1:1 parity and safety guards', () 
   ];
   const outBraceless = assertLoopParity('a3-guard-braceless-if', bracelessIf);
   if (outBraceless !== null) {
-    assert.match(outBraceless, /\bgoto\s+L_braceless;/);
+    assert.doesNotMatch(outBraceless, /while \(1\)/);
+    assert.match(outBraceless, /(?:\bgoto\s+L_braceless;|\bdo\s*\{[\s\S]*\}\s*while\s*\(v1 > 0\);)/);
   }
 
   // Negative 3b: braceless if immediately before label must NOT wrap label..goto into while(1)
