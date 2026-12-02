@@ -215,6 +215,10 @@ test('partial query: typed words beat a plural variant and are not hidden inside
   assert.equal(matchField(parseGoal('token response'), '_lastTokenResponse')?.sequence, true);
   assert.ok(score('generic param', '_auctionResponseGenericParam') > score('generic param', '_genericParams'));
   assert.ok(score('video event', '_hasHandledVideoEvent') > score('video event', '_rewardedVideoEvents'));
+  // Reordered words found only through a plural variant stay below the typed
+  // sequence (TsumTsum: `session tasks` must pick `assetUrlSessionTasks`).
+  assert.ok(score('session tasks', 'assetUrlSessionTasks') > score('session tasks', 'downloadTaskSession'));
+  assert.notEqual(matchField(parseGoal('session tasks'), 'downloadTaskSession')?.literal, true);
   // A stem-only match still finds the field when nothing exact exists.
   assert.ok(score('generic param', '_genericParams') > 0);
   // The parser-token avoid rule still applies at a real word/camel start.

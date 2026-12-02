@@ -358,20 +358,21 @@ function wordSequenceMatches(haystack, needle) {
 }
 
 /** needle の語のうち、avoid 範囲の外で何割が haystack に入っているか。 */
-function wordCoverage(haystack, needle, blocked = []) {
+function wordCoverage(haystack, needle, blocked = [], stems = true) {
   const words = needle.split(' ').filter((w) => w.length >= 2);
   if (!words.length) return 0;
   const have = new Set();
   for (const match of haystack.matchAll(/\S+/g)) {
     if (!overlaps(blocked, match.index, match[0].length)) {
       have.add(match[0]);
+      if (!stems) continue;
       const stem = singularizeToken(match[0]);
       if (stem !== match[0]) have.add(stem);
     }
   }
   let hit = 0;
   for (const w of words) {
-    if (have.has(w) || have.has(singularizeToken(w))) hit++;
+    if (have.has(w) || (stems && have.has(singularizeToken(w)))) hit++;
   }
   return hit / words.length;
 }
@@ -592,7 +593,11 @@ export function matchField(goal, name) {
       }
       if (!matchedSeq) {
         const cover = wordCoverage(norm, asked, blocked);
-        if (cover >= 0.99) consider(0.95, goal.text, false, true, false, null, true);
+        // All typed words present only through a plural/singular variant
+        // (`session tasks` vs `downloadTaskSession`) is a vocabulary-strength
+        // match, not the literal typed words.
+        if (cover >= 0.99 && wordCoverage(norm, asked, blocked, false) >= 0.99) consider(0.95, goal.text, false, true, false, null, true);
+        else if (cover >= 0.99) consider(0.85, goal.text, false, false, false, null, false);
         else if (cover >= 0.6) consider(0.45 * cover, goal.text, false, true);
       }
     }
