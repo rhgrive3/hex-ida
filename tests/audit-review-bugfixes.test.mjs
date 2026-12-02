@@ -8,7 +8,13 @@ import { App } from '../js/app.js';
 import { ProductWorkspace } from '../js/workspace.js';
 import { idaStyleLines } from '../js/decompiler/ida-style.js';
 import { eliminateDeadPreCallStores } from '../js/decompiler/ida-precall-dce.js';
+import { foldCalleeSavedStackSpills, formatCleanViewLines } from '../js/decompiler/clean-view.js';
 import { decompile } from '../js/decompile.js';
+import { parseMachO } from '../js/binary/macho-core.js';
+import { parseCHPELoadConfig } from '../js/binary/pe-chpe.js';
+import { ByteView } from '../js/binary/reader.js';
+import { demangleSymbol } from '../js/analysis/types/core/symbol-demangler.js';
+import { recordFallback } from '../js/core/wasm-telemetry.js';
 import {
   getHexEngineExports,
   invalidateHexEngineInstanceOnTrap,
@@ -249,4 +255,223 @@ test('Previously unpinned CI workflows declare explicit least-privilege permissi
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.match(text, /^permissions:\s*\n\s+contents:\s*read\b/m, `${rel} must declare least-privilege permissions`);
   }
+});
+
+test('App.prototype methods handle partial stubs without _isEphemeralMode (no TypeError)', async () => {
+  const fakeApp = {
+    disposed: false,
+    _openSequence: 0,
+    sampleOpen: false,
+    _syncAutoReportWasmAnalysis: () => {},
+    analysisResume: { loadLastFile: async () => null },
+    store: { get: () => null },
+    backend: { gen: 1 },
+  };
+  const restored = await App.prototype.restoreLastAnalysisFile.call(fakeApp);
+  assert.equal(restored, false);
+  const persisted = await App.prototype.persistAnalysisSession.call(fakeApp, ['symbols']);
+  assert.equal(persisted, false);
+  const scheduled = App.prototype.scheduleDeltaSave.call(fakeApp);
+  assert.equal(scheduled, false);
+});
+
+test('parseMachO accepts valid empty (size=0, offset=0) S_REGULAR section inside non-zero fileOffset segment', () => {
+  const buf = new Uint8Array(0x600);
+  const dv = new DataView(buf.buffer);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) buf[off + i] = s.charCodeAt(i); };
+
+  // 64-bit little-endian Mach-O header (32 bytes)
+  dv.setUint32(0, 0xfeedfacf, true);      // MH_MAGIC_64
+  dv.setUint32(4, 0x0100000c, true);      // CPU_TYPE_ARM64
+  dv.setUint32(8, 0, true);               // cpusubtype
+  dv.setUint32(12, 2, true);              // MH_EXECUTE
+  dv.setUint32(16, 1, true);              // ncmds = 1
+  const segCmdSize = 72 + 2 * 80;         // LC_SEGMENT_64 + 2 sections
+  dv.setUint32(20, segCmdSize, true);     // sizeofcmds
+  dv.setUint32(24, 0, true);              // flags
+  dv.setUint32(28, 0, true);              // reserved
+
+  // LC_SEGMENT_64 at offset 32
+  const segOff = 32;
+  dv.setUint32(segOff + 0, 0x19, true);   // LC_SEGMENT_64
+  dv.setUint32(segOff + 4, segCmdSize, true);
+  writeStr(segOff + 8, '__TEXT');
+  dv.setBigUint64(segOff + 24, 0x100000000n, true); // vmaddr
+  dv.setBigUint64(segOff + 32, 0x200n, true);       // vmsize
+  dv.setBigUint64(segOff + 40, 0x400n, true);       // fileoff > 0
+  dv.setBigUint64(segOff + 48, 0x200n, true);       // filesize
+  dv.setUint32(segOff + 56, 5, true);     // maxprot (R|X)
+  dv.setUint32(segOff + 60, 5, true);     // initprot (R|X)
+  dv.setUint32(segOff + 64, 2, true);     // nsects = 2
+  dv.setUint32(segOff + 68, 0, true);     // flags
+
+  // Section 0: non-empty __text at offset 0x400, size 0x10
+  const s0 = segOff + 72;
+  writeStr(s0 + 0, '__text');
+  writeStr(s0 + 16, '__TEXT');
+  dv.setBigUint64(s0 + 32, 0x100000000n, true);
+  dv.setBigUint64(s0 + 40, 0x10n, true);
+  dv.setUint32(s0 + 48, 0x400, true);     // offset
+  dv.setUint32(s0 + 52, 2, true);         // align
+  dv.setUint32(s0 + 64, 0x80000400, true); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+
+  // Section 1: empty S_REGULAR section with size = 0, offset = 0 (must NOT throw!)
+  const s1 = s0 + 80;
+  writeStr(s1 + 0, '__empty');
+  writeStr(s1 + 16, '__TEXT');
+  dv.setBigUint64(s1 + 32, 0x100000010n, true);
+  dv.setBigUint64(s1 + 40, 0n, true);     // size = 0
+  dv.setUint32(s1 + 48, 0, true);         // offset = 0 (< seg.fileoff 0x400)
+  dv.setUint32(s1 + 64, 0, true);         // S_REGULAR
+
+  const image = parseMachO(buf);
+  assert.equal(image.format, 'macho');
+  assert.equal(image.sections.length, 2);
+  assert.equal(image.sections[1].segment, '__TEXT');
+  assert.equal(image.sections[1].name, '__empty');
+  assert.equal(image.sections[1].size, 0n);
+});
+
+test('parseCHPELoadConfig handles null image.imageBase without BigInt TypeError', () => {
+  const buf = new Uint8Array(0x400);
+  const dv = new DataView(buf.buffer);
+  const loadCfgOff = 0x20;
+  const loadCfgSize = 216;
+  const chpeMetaRva = 0x120;
+  const codeMapRva = 0x160;
+
+  // Load config declared size + CHPEMetadataPointer at offset +200 (64-bit)
+  dv.setUint32(loadCfgOff, loadCfgSize, true);
+  dv.setUint32(loadCfgOff + 200, chpeMetaRva, true);
+  dv.setUint32(loadCfgOff + 204, 0, true);
+
+  // CHPE metadata header at 0x120: Version=1, CodeMap=0x160, CodeMapCount=1
+  dv.setUint32(chpeMetaRva + 0, 1, true);
+  dv.setUint32(chpeMetaRva + 4, codeMapRva, true);
+  dv.setUint32(chpeMetaRva + 8, 1, true);
+
+  // 1 code map entry at 0x160: startRva=0x200 | type=1 (arm64ec), length=0x40
+  dv.setUint32(codeMapRva + 0, 0x200 | 1, true);
+  dv.setUint32(codeMapRva + 4, 0x40, true);
+
+  const image = { format: 'pe', bits: 64, imageBase: null, metadata: { sizeOfImage: 0x400 } };
+  const budget = { take: () => true, partial: () => {} };
+  const spanForRva = (_img, rva, len) => (rva + len <= buf.length ? { start: rva, spanEnd: rva + len } : null);
+
+  parseCHPELoadConfig(new ByteView(buf, { littleEndian: true }), loadCfgOff, loadCfgSize, image, budget, null, spanForRva);
+  assert.equal(image.chpeCodeMap.length, 1);
+  assert.equal(image.chpeCodeMap[0].arch, 'arm64ec');
+  assert.equal(image.chpeCodeMap[0].startAddress, 0x200n);
+  assert.equal(image.chpeCodeMap[0].endAddress, 0x240n);
+});
+
+test('clean-view detects &(var)/&(reg) as address-taken and excludes logical && (JS & WASM parity)', () => {
+  const addrTakenCase = [
+    'int f(int a) {',
+    '    uint64_t local_sp_16 = 0;',
+    '    local_sp_16 = x19_0;',
+    '    uint64_t *p = &((local_sp_16));',
+    '    use_ptr(p);',
+    '    x19_1 = local_sp_16;',
+    '    return a;',
+    '}',
+  ];
+  for (const engine of ['js', 'wasm']) {
+    const out = linesOf(formatCleanViewLines(addrTakenCase, { foldSpills: true, _engine: engine }));
+    assert.match(out, /local_sp_16 = x19_0;/, `${engine}: address-taken &((local_sp_16)) spill must not be folded`);
+  }
+
+  const logicalAndCase = [
+    'int g(int cond) {',
+    '    uint64_t x19_0 = x19;',
+    '    uint64_t local_sp_16 = 0;',
+    '    local_sp_16 = x19_0;',
+    '    int ok = (cond && x19);',
+    '    x19 = local_sp_16;',
+    '    return ok;',
+    '}',
+  ];
+  const jsOut = linesOf(formatCleanViewLines(logicalAndCase, { foldSpills: true, _engine: 'js' }));
+  const wasmOut = linesOf(formatCleanViewLines(logicalAndCase, { foldSpills: true, _engine: 'wasm' }));
+  assert.equal(wasmOut, jsOut, 'clean-view JS and WASM must agree on logical && vs unary &');
+
+  // Mutating x19 via &(x19) BEFORE saving it means it is not a prologue save of incoming x19.
+  const regAddrBeforeSave = [
+    'int h(void) {',
+    '    mutate(&(x19));',
+    '    *(uint64_t *)(sp + 16) = x19;',
+    '    do_work();',
+    '    x19 = *(uint64_t *)(sp + 16);',
+    '    return 0;',
+    '}',
+  ];
+  const regJs = linesOf(formatCleanViewLines(regAddrBeforeSave, { foldSpills: true, _engine: 'js' }));
+  const regWasm = linesOf(formatCleanViewLines(regAddrBeforeSave, { foldSpills: true, _engine: 'wasm' }));
+  assert.equal(regWasm, regJs, 'clean-view JS and WASM must agree on mutate(&(x19)) before save');
+  assert.match(regJs, /\*\(uint64_t \*\)\(sp \+ 16\) = x19;/, 'spill after mutate(&(x19)) must be preserved');
+  assert.equal(typeof foldCalleeSavedStackSpills, 'function');
+});
+
+test('ida-style / layout / pointers / structure / webs preserve &((x)) and exclude && (JS & WASM parity)', () => {
+  const sample = [
+    'uint64_t f(uint64_t a1) {',
+    '    uint64_t x;',
+    '    x = a1;',
+    '    uint64_t *p = &((x));',
+    '    touch(p);',
+    '    if (a1 && x) {',
+    '        return x;',
+    '    }',
+    '    return 0;',
+    '}',
+  ];
+  const jsOut = linesOf(idaStyleLines(sample, { _engine: 'js', reexecutable: true }));
+  const wasmOut = linesOf(idaStyleLines(sample, { _engine: 'wasm', reexecutable: true }));
+  for (const [label, out] of [['js', jsOut], ['wasm', wasmOut]]) {
+    assert.match(out, /touch\s*\(/, `${label}: touch(p) must remain`);
+    assert.match(out, /&[\s(]*x/, `${label}: &((x)) address-of must not be eliminated`);
+  }
+});
+
+test('WASM demangler handles LLONG_MIN, std::array, array dims, and long MSVC symbols without UB or false rejects', () => {
+  const itaniumMin = demangleSymbol('_Z1fILxn9223372036854775808EEvv', { _engine: 'wasm' });
+  assert.ok(typeof itaniumMin === 'string' && itaniumMin.includes('-9223372036854775808'), `expected LLONG_MIN demangle, got: ${itaniumMin}`);
+
+  const stdArray = demangleSymbol('_ZNSt5arrayIiLm64EE4sizeEv', { _engine: 'wasm' });
+  assert.ok(typeof stdArray === 'string' && stdArray.includes('array<int, 64'), `expected std::array demangle, got: ${stdArray}`);
+
+  const bitset = demangleSymbol('_ZNSt6bitsetILm128EE4testEm', { _engine: 'wasm' });
+  assert.ok(typeof bitset === 'string' && bitset.includes('bitset<128'), `expected std::bitset demangle, got: ${bitset}`);
+
+  const arrParam = demangleSymbol('_Z1fPA256_i', { _engine: 'wasm' });
+  assert.ok(typeof arrParam === 'string' && arrParam.includes('256'), `expected array dim demangle, got: ${arrParam}`);
+
+  // Deeply-nested MSVC mangled symbol exercises OutputBuffer::insert without 32-bit wraparound or trap
+  const longMsvc = '?foo@@YA' + 'PA'.repeat(400) + 'HXZ';
+  const msvcRes = demangleSymbol(longMsvc, { _engine: 'wasm' });
+  assert.ok(msvcRes === null || typeof msvcRes === 'string');
+  // Engine must still be healthy after stress input
+  const sanity = demangleSymbol('?bar@@YAHH@Z', { _engine: 'wasm' });
+  assert.ok(typeof sanity === 'string' && sanity.includes('bar'), `WASM demangler must stay healthy: ${sanity}`);
+});
+
+test('recordFallback automatically invalidates poisoned WASM instance on any bridge trap', () => {
+  const exBefore = getHexEngineExports({ _engine: 'wasm' });
+  assert.ok(exBefore && exBefore.memory);
+  const bufBefore = exBefore.memory.buffer;
+
+  // Non-WASM JS callback exceptions must NOT discard the WASM instance
+  recordFallback('ida_style_full:stringAt_exception');
+  const exSame = getHexEngineExports({ _engine: 'wasm' });
+  assert.strictEqual(exSame.memory.buffer, bufBefore, 'JS callback fallback must not invalidate WASM instance');
+
+  // Bridge WASM trap/exception fallbacks MUST discard the poisoned instance
+  recordFallback('clean_view:wasm_exception');
+  const exAfterTrap = getHexEngineExports({ _engine: 'wasm' });
+  assert.notStrictEqual(exAfterTrap.memory.buffer, bufBefore, 'clean_view:wasm_exception must invalidate trapped WASM instance');
+
+  const bufAfterTrap = exAfterTrap.memory.buffer;
+  recordFallback('ida_webs_full:wasm_throw');
+  const exAfterThrow = getHexEngineExports({ _engine: 'wasm' });
+  assert.notStrictEqual(exAfterThrow.memory.buffer, bufAfterTrap, 'ida_webs_full:wasm_throw must invalidate trapped WASM instance');
 });

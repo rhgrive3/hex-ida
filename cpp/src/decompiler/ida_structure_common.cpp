@@ -1587,12 +1587,16 @@ const IdentStats& StructCtx::get_ident_stats(const WorkRec* recs, uint32_t count
   for (uint32_t i = 0u; i < count; ++i) {
     if (recs[i].blank) continue;
     Str c = recs[i].code;
-    // Scan &ident (not &&)
+    // Scan &ident / & ident / &(ident) (not &&)
     for (uint32_t k = 0u; k + 1u < c.n; ++k) {
-      if (c.p[k] == '&' && (k == 0u || c.p[k - 1u] != '&') && is_ident_start(c.p[k + 1u])) {
-        uint32_t s = k + 1u, e = s + 1u;
-        while (e < c.n && is_word(c.p[e])) ++e;
-        if (IdentEntry* ie = get_or_add(c.slice(s, e))) ie->addr_taken = 1u;
+      if (c.p[k] == '&' && (k == 0u || c.p[k - 1u] != '&') && c.p[k + 1u] != '&') {
+        uint32_t s = k + 1u;
+        while (s < c.n && (is_ws(c.p[s]) || c.p[s] == '(')) ++s;
+        if (s < c.n && is_ident_start(c.p[s])) {
+          uint32_t e = s + 1u;
+          while (e < c.n && is_word(c.p[e])) ++e;
+          if (IdentEntry* ie = get_or_add(c.slice(s, e))) ie->addr_taken = 1u;
+        }
       }
     }
     // Check DECL_WIDTH_RE (non-pointer integer local decl)
