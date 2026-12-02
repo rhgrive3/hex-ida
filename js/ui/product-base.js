@@ -3224,14 +3224,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       isRelocatableObject: sliceInfo?.filetype === 1,
     });
     const toolbar = h('div', 'ui-code-toolbar');
+    const code = h('pre', 'ui-pseudocode mono');
+    code.id = `ui-pseudocode-fb-${addr.toString(16)}`;
+    code.tabIndex = 0;
     const foldBar = h('button', 'ui-prelude-fold-bar');
     foldBar.type = 'button';
     foldBar.hidden = true;
     foldBar.setAttribute('role', 'button');
     foldBar.tabIndex = 0;
     foldBar.setAttribute('aria-expanded', 'false');
-    const code = h('pre', 'ui-pseudocode mono');
-    code.tabIndex = 0;
+    foldBar.setAttribute('aria-controls', code.id);
 
     const structuredRawLines = Array.isArray(out?.lines) ? out.lines : null;
     const fallbackRawText = decompiledText(out);
@@ -4804,10 +4806,14 @@ function renderAdvanced(app) {
  * to a complete Semantic IR decompilation.
  */
 const DECOMPILE_WARNING_TEXT = [
-  [/^Semantic IR is explicitly truncated/, ['意味解析の範囲が途中で切れています。関数の後ろのほうは含まれていないことがあります。', 'The Semantic IR is truncated; later parts of the function may be missing.']],
-  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks/, ['意味解析がすべての基本ブロックを扱えなかったため、簡易版の逆コンパイラで出しています。', 'Semantic IR did not cover every basic block, so the simpler fallback decompiler was used.']],
-  [/^Semantic IR decompiler fallback/, ['意味解析の途中でエラーが出たため、簡易版の逆コンパイラで出しています。', 'Semantic IR failed, so the simpler fallback decompiler was used.']],
-  [/^Semantic IR is unavailable/, ['この関数は意味解析ができないため、簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the simpler fallback decompiler was used.']],
+  [/^Semantic IR is explicitly truncated/, () => ['意味解析の範囲が途中で切れています（関数の後ろのほうは未解析のため部分表示）。', 'The Semantic IR is truncated; later parts of the function may be missing (partial).']],
+  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; detached exception regions/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、分離した例外領域を lossless に保てなかったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but detached exception regions could not be preserved losslessly, so the entire function used the fallback decompiler.`]],
+  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks; disconnected or indirect targets/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックまで対応しましたが、未接続または間接分岐先があるため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered ${m[1]}/${m[2]} basic blocks, but disconnected or indirect targets caused the entire function to use the fallback decompiler.`]],
+  [/^Semantic IR covers (\d+)\/(\d+) Basic Blocks/, (m) => [`意味解析が ${m[1]}/${m[2]} 基本ブロックしか扱えなかったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR covered only ${m[1]}/${m[2]} basic blocks, so the entire function used the fallback decompiler.`]],
+  [/^(\d+) exception landing-pad Basic Block\(s\)/, (m) => [`通常本体は意味解析で生成し、分離した例外ランディングパッド ${m[1]} ブロックのみ局所的に簡易版／アセンブリで補っています（部分フォールバック）。`, `Main body uses Semantic IR; only ${m[1]} isolated exception landing-pad block(s) use local fallback/assembly (partial fallback).`]],
+  [/^Semantic IR has (\d+) unsupported instruction\(s\)/, (m) => [`未対応命令が ${m[1]} 個あったため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR encountered ${m[1]} unsupported instruction(s), so the entire function used the fallback decompiler.`]],
+  [/^Semantic IR decompiler fallback:\s*(.+)/, (m) => [`意味解析の途中でエラー（${m[1]}）が出たため、関数全体を簡易版の逆コンパイラで出しています。`, `Semantic IR failed (${m[1]}), so the entire function used the fallback decompiler.`]],
+  [/^Semantic IR is unavailable/, () => ['この関数は意味解析が利用できないため、関数全体を簡易版の逆コンパイラで出しています。', 'Semantic IR is unavailable, so the entire function used the fallback decompiler.']],
 ];
 
 function decompileNotice(res) {
@@ -4835,7 +4841,10 @@ function decompileNotice(res) {
   }
   for (const warning of warnings.slice(0, 6)) {
     const hit = DECOMPILE_WARNING_TEXT.find(([pattern]) => pattern.test(warning));
-    if (hit) lines.push(text(hit[1][0], hit[1][1]));
+    if (hit) {
+      const pair = typeof hit[1] === 'function' ? hit[1](warning.match(hit[0])) : hit[1];
+      lines.push(text(pair[0], pair[1]));
+    }
   }
   // One compact line above the code; the full explanation stays one tap away.
   const unique = [...new Set(lines)];
