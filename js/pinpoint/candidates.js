@@ -398,19 +398,118 @@ export function composeCandidateFields(fields, cxxFields, swiftInput = null, cxx
  * @param {{ program?: object, fields?: object, strings?: Array, matchedStrings?: Array }} opts
  * @returns {Map<string, number>}
  */
+const FIELD_TRIGRAM_INDEX_CACHE = new WeakMap();
+
+function addWordTrigrams(map, text, cls) {
+  if (typeof text !== 'string' || text.length < 3) return;
+  const lower = text.toLowerCase();
+  for (let i = 0; i <= lower.length - 3; i++) {
+    const c0 = lower.charCodeAt(i);
+    const c1 = lower.charCodeAt(i + 1);
+    const c2 = lower.charCodeAt(i + 2);
+    // Only index alphanumeric trigrams (matchField normalizes to [a-z0-9 ])
+    if (
+      ((c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57)) &&
+      ((c1 >= 97 && c1 <= 122) || (c1 >= 48 && c1 <= 57)) &&
+      ((c2 >= 97 && c2 <= 122) || (c2 >= 48 && c2 <= 57))
+    ) {
+      const tri = lower.slice(i, i + 3);
+      let bucket = map.get(tri);
+      if (!bucket) {
+        bucket = new Set();
+        map.set(tri, bucket);
+      }
+      bucket.add(cls);
+    }
+  }
+}
+
+function getFieldTrigramIndex(fields) {
+  if (!fields || !fields.classes) return null;
+  let cached = FIELD_TRIGRAM_INDEX_CACHE.get(fields);
+  if (cached && cached.size === fields.classes.size) return cached;
+  const trigrams = new Map();
+  const alwaysInclude = [];
+  let totalIvars = 0;
+  for (const cls of fields.classes.values()) {
+    const ivars = cls.ivars || [];
+    totalIvars += ivars.length;
+    if (cls.source === 'cxx') {
+      alwaysInclude.push(cls);
+      continue;
+    }
+    addWordTrigrams(trigrams, cls.name, cls);
+    for (let i = 0; i < ivars.length; i++) {
+      const iv = ivars[i];
+      if (iv?.name) addWordTrigrams(trigrams, iv.name, cls);
+      if (iv?.property?.name) addWordTrigrams(trigrams, iv.property.name, cls);
+    }
+  }
+  cached = { size: fields.classes.size, totalIvars, trigrams, alwaysInclude };
+  FIELD_TRIGRAM_INDEX_CACHE.set(fields, cached);
+  return cached;
+}
+
+function selectCandidateClassesForGoal(goal, fields, categoryOf) {
+  if (!goal || goal.isPreset || (categoryOf && categoryOf.size > 0)) return null;
+  if (Array.isArray(goal.extraTerms) && goal.extraTerms.length > 0) return null;
+  const toks = goalAsciiPrefilterTokens(goal);
+  if (!toks || toks.length === 0) return null;
+  // Require every token to be >= 3 chars so 3-gram lookup is 100% sound (zero false negatives)
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].length < 3) return null;
+  }
+  const idx = getFieldTrigramIndex(fields);
+  if (!idx) return null;
+  const selected = new Set(idx.alwaysInclude);
+  for (let i = 0; i < toks.length; i++) {
+    const tri = toks[i].slice(0, 3);
+    const bucket = idx.trigrams.get(tri);
+    if (bucket) {
+      for (const cls of bucket) selected.add(cls);
+    }
+  }
+  return { classes: selected, totalIvars: idx.totalIvars };
+}
+
 const STRING_SEARCH_CACHE = new WeakMap();
 
 function getPreparedStrings(strings) {
-  let prepared = STRING_SEARCH_CACHE.get(strings);
-  if (prepared) return prepared;
-  prepared = [];
+  let cached = STRING_SEARCH_CACHE.get(strings);
+  if (cached) return cached;
+  const prepared = [];
+  const trigrams = new Map();
   for (let i = 0; i < strings.length; i++) {
     const item = strings[i];
     if (!item || typeof item.text !== 'string' || item.text.length < 2) continue;
-    prepared.push({ s: item, lower: item.text.toLowerCase() });
+    const lower = item.text.toLowerCase();
+    const idx = prepared.length;
+    prepared.push({ s: item, lower });
+    const limit = Math.min(lower.length - 2, 128);
+    if (limit > 0) {
+      const seen = new Set();
+      for (let j = 0; j < limit; j++) {
+        const c0 = lower.charCodeAt(j);
+        const c1 = lower.charCodeAt(j + 1);
+        const c2 = lower.charCodeAt(j + 2);
+        if (
+          ((c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57)) &&
+          ((c1 >= 97 && c1 <= 122) || (c1 >= 48 && c1 <= 57)) &&
+          ((c2 >= 97 && c2 <= 122) || (c2 >= 48 && c2 <= 57))
+        ) {
+          const tri = lower.slice(j, j + 3);
+          if (seen.has(tri)) continue;
+          seen.add(tri);
+          let arr = trigrams.get(tri);
+          if (!arr) { arr = []; trigrams.set(tri, arr); }
+          arr.push(idx);
+        }
+      }
+    }
   }
-  STRING_SEARCH_CACHE.set(strings, prepared);
-  return prepared;
+  cached = { prepared, trigrams };
+  STRING_SEARCH_CACHE.set(strings, cached);
+  return cached;
 }
 
 function goalAsciiPrefilterTokens(goal) {
@@ -464,17 +563,38 @@ export function classesReferencingGoalStrings(goal, opts) {
     if (!strings || !strings.length) return out;
     const preTokens = goalAsciiPrefilterTokens(goal);
     if (preTokens) {
-      const prepared = getPreparedStrings(strings);
+      const { prepared, trigrams } = getPreparedStrings(strings);
       const tLen = preTokens.length;
-      for (let i = 0; i < prepared.length; i++) {
-        const entry = prepared[i];
-        let hit = false;
+      const allGte3 = preTokens.every((t) => t.length >= 3);
+      if (allGte3) {
+        const candIdx = new Set();
         for (let j = 0; j < tLen; j++) {
-          if (entry.lower.includes(preTokens[j])) { hit = true; break; }
+          const arr = trigrams.get(preTokens[j].slice(0, 3));
+          if (arr) {
+            for (let k = 0; k < arr.length; k++) candIdx.add(arr[k]);
+          }
         }
-        if (!hit) continue;
-        const m = matchText(goal, entry.s.text);
-        if (m && m.score >= 0.5) matched.push({ s: entry.s, m });
+        for (const i of candIdx) {
+          const entry = prepared[i];
+          let hit = false;
+          for (let j = 0; j < tLen; j++) {
+            if (entry.lower.includes(preTokens[j])) { hit = true; break; }
+          }
+          if (!hit) continue;
+          const m = matchText(goal, entry.s.text);
+          if (m && m.score >= 0.5) matched.push({ s: entry.s, m });
+        }
+      } else {
+        for (let i = 0; i < prepared.length; i++) {
+          const entry = prepared[i];
+          let hit = false;
+          for (let j = 0; j < tLen; j++) {
+            if (entry.lower.includes(preTokens[j])) { hit = true; break; }
+          }
+          if (!hit) continue;
+          const m = matchText(goal, entry.s.text);
+          if (m && m.score >= 0.5) matched.push({ s: entry.s, m });
+        }
       }
     } else {
       for (const s of strings) {
@@ -737,9 +857,12 @@ export function collectFieldCandidates(goal, opts) {
   });
   const vendors = vendorsOf(fields);
 
-  let universe = 0;
+  const indexedSelection = selectCandidateClassesForGoal(goal, fields, categoryOf);
+  let universe = indexedSelection ? indexedSelection.totalIvars : 0;
+  const countUniverseInLoop = !indexedSelection;
+  const iterClasses = indexedSelection ? indexedSelection.classes : fields.classes.values();
   const raw = [];
-  for (const cls of fields.classes.values()) {
+  for (const cls of iterClasses) {
     const ivars = cls.ivars || [];
     const clsCxx = cls.source === 'cxx';
     // ivar ごとの matchField を 1 回だけ計算して siblings 集計と候補抽出で共有する
@@ -758,14 +881,14 @@ export function collectFieldCandidates(goal, opts) {
       const wanted = goal && Object.hasOwn(GOAL_TO_CATEGORY, goal.id) ? GOAL_TO_CATEGORY[goal.id] : [];
       const catHit = !!(info && wanted.includes(info.category));
       if (!catHit && !matchText(goal, cls.name)) {
-        universe += ivars.length;
+        if (countUniverseInLoop) universe += ivars.length;
         continue;
       }
     }
     const ctx = buildClassContext(cls, goal, categoryOf, classStringHits, vendors, siblings);
     for (let i = 0; i < ivars.length; i++) {
       const iv = ivars[i];
-      universe++;
+      if (countUniverseInLoop) universe++;
       const canonicalCxx = isCxxMemberField(iv, cls);
       const isAdaptedCxx = !canonicalCxx && (
         adaptedCxxMembers.has(iv) ||

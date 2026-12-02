@@ -157,6 +157,8 @@ export function narrowedPriorCount(candidates, universe) {
  */
 export function byRecallLane(a, b) {
   return ((a.recallLane ? 1 : 0) - (b.recallLane ? 1 : 0))
+    || ((b.askedBySpelling ? 1 : 0) - (a.askedBySpelling ? 1 : 0))
+    || ((b.askedByIvarSpelling ? 1 : 0) - (a.askedByIvarSpelling ? 1 : 0))
     || (b.fusion.logOdds - a.fusion.logOdds)
     || ((b.fusion.rawLogOdds ?? b.fusion.logOdds) - (a.fusion.rawLogOdds ?? a.fusion.logOdds))
     || (a.source === 'cxx' || b.source === 'cxx'
@@ -490,7 +492,7 @@ function makeDefaultDeepVerifier(o, fields) {
       chargeBudget(o.budget, 1);
       const model = await o.analyze(m.addr, endOf(m.addr));
       if (!model) continue;
-      const use = verifyFunctionHandlesField(model, offset);
+      const use = verifyFunctionHandlesField(model, offset, { maxHeavyIrInsns: 120 });
       if (!use || !use.touches) continue;
       c.verified = true;
       if (!Array.isArray(c.sites)) c.sites = [];
@@ -786,6 +788,7 @@ export async function runFieldPinpointCore(opts = {}) {
       accessors: builtEv.accessors,
       askedByName: builtEv.askedByName,
       askedBySpelling: builtEv.exactTier === 'spelling',
+      askedByIvarSpelling: r.nameHit?.exactTier === 'spelling',
       askedBySequence: builtEv.askedBySequence,
       askedByWords: builtEv.askedByWords,
       exactTier: builtEv.exactTier,

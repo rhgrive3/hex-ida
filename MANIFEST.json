@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-02T13:40:09.516Z",
-  "baseCommit": "717eee8db",
+  "generatedAt": "2026-12-02T16:29:07.614Z",
+  "baseCommit": "d3f7d430d",
   "summary": {
     "totalFiles": 1179,
-    "totalLines": 533923,
-    "totalFunctions": 14927,
+    "totalLines": 534051,
+    "totalFunctions": 14930,
     "totalClasses": 311,
-    "totalConstants": 7086,
+    "totalConstants": 7087,
     "totalExports": 6930,
     "totalGlobals": 204,
     "parseErrors": 0,
@@ -26,7 +26,7 @@
       },
       "root": {
         "files": 116,
-        "lines": 90180,
+        "lines": 90182,
         "functions": 2080,
         "classes": 24
       },
@@ -158,8 +158,8 @@
       },
       "pinpoint": {
         "files": 5,
-        "lines": 4469,
-        "functions": 97,
+        "lines": 4595,
+        "functions": 100,
         "classes": 0
       },
       "platform": {
@@ -35999,7 +35999,7 @@
       "path": "js/pinpoint/candidates.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 887,
+      "lines": 1010,
       "dependencies": [
         "js/analysis/cxx/member-index.js",
         "js/fields.js",
@@ -36017,6 +36017,9 @@
         "adaptCxxMembers",
         "collectAdaptedClasses",
         "composeCandidateFields",
+        "addWordTrigrams",
+        "getFieldTrigramIndex",
+        "selectCandidateClassesForGoal",
         "getPreparedStrings",
         "goalAsciiPrefilterTokens",
         "classesReferencingGoalStrings",
@@ -36033,6 +36036,7 @@
         "NAME_MATCH_TIER",
         "UTF8_ENCODER",
         "adaptedCxxMembers",
+        "FIELD_TRIGRAM_INDEX_CACHE",
         "STRING_SEARCH_CACHE"
       ],
       "exports": [
@@ -36201,7 +36205,7 @@
       "path": "js/pinpoint/rank-core.js",
       "group": "pinpoint",
       "sourceType": "module",
-      "lines": 873,
+      "lines": 876,
       "dependencies": [
         "js/evidence.js",
         "js/pinpoint/candidates.js",
@@ -54885,7 +54889,7 @@
       "path": "js/verify.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 352,
+      "lines": 354,
       "dependencies": [
         "js/dataflow.js"
       ],

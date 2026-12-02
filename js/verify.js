@@ -248,7 +248,8 @@ export function fieldUse(model, offset, opts) {
   }
   if (!out.sites.length) return out;
 
-  if (out.loads > 0 && out.stores > 0) {
+  const allowHeavyIr = !(o.skipHeavyIr === true || (Number.isSafeInteger(o.maxHeavyIrInsns) && insns.length > o.maxHeavyIrInsns));
+  if (allowHeavyIr && out.loads > 0 && out.stores > 0) {
     for (const u of findValueUpdates(model)) {
       if (u.kind !== 'read-modify-write' || !u.location || u.location.stack || u.location.disp !== want) continue;
       if (selfOnly && !u.location.self) continue;
@@ -261,6 +262,7 @@ export function fieldUse(model, offset, opts) {
   const byRow = new Map(insns.map((i) => [i.row, i]));
   let comparisonByRow = null;
   const getComparisonByRow = () => {
+    if (!allowHeavyIr) return new Map();
     if (!comparisonByRow) {
       comparisonByRow = new Map(constantComparisons(model, { allowUnscopedPropagated: true }).map((c) => [c.row, c]));
     }
@@ -332,8 +334,8 @@ export function verifyGuard(model, offset) {
   return { guards: use.compares.map((c) => ({ row: c.row, address: c.address, value: c.value, float: c.float, mnemonic: c.mnemonic, engine: c.engine || null, propagated: !!c.propagated })), loads: use.loads, stores: use.stores };
 }
 
-export function verifyFunctionHandlesField(model, offset) {
-  const use = fieldUse(model, offset);
+export function verifyFunctionHandlesField(model, offset, opts) {
+  const use = fieldUse(model, offset, opts);
   return { touches: use.sites.length > 0, writes: use.stores > 0, rmw: use.rmw.length > 0, guard: use.compares.length > 0, use };
 }
 

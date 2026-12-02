@@ -19,7 +19,64 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import { fork } from 'node:child_process';
 import { openBinary } from './harness.mjs';
+
+async function runPinpointShardPool(targetPath, cases, opts = {}) {
+  const maxWorkers = Math.max(
+    1,
+    Math.min(10, Number(process.env.HEX_PINPOINT_WORKERS) || Math.min(10, Math.max(2, os.cpus().length))),
+  );
+  const workerCount = Math.min(maxWorkers, Math.max(1, Math.ceil(cases.length / 40)));
+  const shards = Array.from({ length: workerCount }, () => []);
+  for (let i = 0; i < cases.length; i++) shards[i % workerCount].push(cases[i]);
+  const workerPath = path.join(HERE, 'accuracy-pinpoint-shard-worker.mjs');
+
+  const results = await Promise.all(
+    shards.filter((sh) => sh.length > 0).map((shard) => new Promise((resolve, reject) => {
+      const child = fork(workerPath, [], {
+        execArgv: ['--max-old-space-size=1536'],
+        stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      });
+      let settled = false;
+      child.on('message', (msg) => {
+        if (settled) return;
+        settled = true;
+        if (msg && msg.ok) resolve(msg);
+        else reject(new Error(msg?.error || 'pinpoint-shard-worker-failed'));
+      });
+      child.on('error', (err) => { if (!settled) { settled = true; reject(err); } });
+      child.on('exit', (code) => {
+        if (!settled) { settled = true; reject(new Error(`pinpoint-shard-worker exited with ${code}`)); }
+      });
+      child.send({
+        targetPath,
+        cases: shard,
+        includeScanAccess: opts.includeScanAccess === true,
+        includeStrings: opts.includeStrings !== false,
+      });
+    })),
+  );
+
+  let hit = 0;
+  let decided = 0;
+  const miss = [];
+  const byKind = {};
+  for (const r of results) {
+    hit += r.hit || 0;
+    decided += r.decided || 0;
+    for (const m of r.miss || []) {
+      if (miss.length < 3) miss.push(m);
+    }
+    for (const [k, v] of Object.entries(r.byKind || {})) {
+      if (!byKind[k]) byKind[k] = { hit: 0, total: 0 };
+      byKind[k].hit += v.hit || 0;
+      byKind[k].total += v.total || 0;
+    }
+  }
+  return { hit, decided, miss, byKind };
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -830,22 +887,11 @@ feature('pinpoint-full', '目的から場所を全数で決める', async ({ w, 
   }
   const unique = [...count.entries()].filter(([, n]) => n === 1).map(([n]) => n).sort();
   if (!unique.length) return { score: 0, detail: '0/0（出題 0 件）' };
-  let hit = 0, decided = 0;
-  const miss = [];
-  for (const n of unique) {
+  const cases = unique.map((n) => {
     const [cls, ivName] = owner.get(n);
-    const goal = parseGoal(n);
-    if (!goal) continue;
-    const res = await pinpointField({
-      goal, fields: w.fields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-    });
-    const top = res && res.top;
-    if (!top) { if (miss.length < 3) miss.push(n + ' → 決まらず'); continue; }
-    decided++;
-    if (top.className === cls && (top.field && top.field.name) === ivName) hit++;
-    else if (miss.length < 3) miss.push(`${n} → ${top.className}.${top.field && top.field.name}`);
-  }
+    return { query: n, cls, ivName };
+  });
+  const { hit, decided, miss } = await runPinpointShardPool(TARGET, cases, { includeScanAccess: false });
   return {
     score: hit / unique.length,
     detail: `${hit}/${unique.length} 正解（決着 ${decided}）` + (miss.length ? ' 例: ' + miss[0] : ''),
@@ -904,32 +950,9 @@ feature('pinpoint-partial-full', '部分一致・語順逆転・複数形を全�
     if (seqCount === 1) cases.push({ kind: 'head', query: head, cls, ivName });
   }
   if (!cases.length) return { score: 0, detail: '0/0（出題 0 件）' };
-  const stats = {
-    tail: { hit: 0, total: 0 },
-    head: { hit: 0, total: 0 },
-    reversed: { hit: 0, total: 0 },
-    plural: { hit: 0, total: 0 },
-  };
-  let hit = 0;
-  const miss = [];
-  for (const tc of cases) {
-    stats[tc.kind].total++;
-    const goal = parseGoal(tc.query);
-    if (!goal) continue;
-    const res = await pinpointField({
-      goal, fields: w.fields, program: w.program, symbols: w.symbols,
-      strings: w.strings, analyze: w.analyze, scanAccess: w.scanAccess,
-    });
-    const top = res && res.top;
-    if (top && top.className === tc.cls && top.field && top.field.name === tc.ivName) {
-      hit++;
-      stats[tc.kind].hit++;
-    } else if (miss.length < 3) {
-      miss.push(`[${tc.kind}] ${tc.query} → ${top ? `${top.className}.${top.field && top.field.name}` : '決まらず'}`);
-    }
-  }
-  const breakdown = Object.entries(stats)
-    .map(([k, v]) => `${k}:${v.hit}/${v.total}`)
+  const { hit, miss, byKind } = await runPinpointShardPool(TARGET, cases, { includeScanAccess: false });
+  const breakdown = ['tail', 'head', 'reversed', 'plural']
+    .map((k) => `${k}:${byKind[k]?.hit || 0}/${byKind[k]?.total || 0}`)
     .join(' ');
   return {
     score: hit / cases.length,
