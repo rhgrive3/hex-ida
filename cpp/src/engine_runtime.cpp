@@ -72,6 +72,7 @@ const HexLineMapEntry* g_last_linemap = nullptr;
 uint32_t g_last_linemap_count = 0u;
 static uint32_t g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
 static bool g_last_user_ctx_applied = false;
+static int32_t g_last_decomp_tier = HEX_DECOMP_TIER_NONE;
 
 static void maybe_apply_user_ctx_to_arm64_output() {
   g_last_user_ctx_applied = false;
@@ -126,6 +127,10 @@ HexStatus try_specialized_arm64_passes(
     {&hex::decompiler::passes::try_emit_arm64_ir_pipeline,      1u, 512u},
     {&hex::decompiler::passes::try_emit_arm64_general,          1u,  HEX_ENGINE_MAX_DECOMP_WORDS},
   };
+  static_assert(
+      sizeof(kPasses) / sizeof(kPasses[0]) ==
+          static_cast<size_t>(HEX_DECOMP_TIER_GENERAL - HEX_DECOMP_TIER_PASS_BASE + 1),
+      "HexDecompTier enum must stay aligned with kPasses table");
   // O(1) pre-filter: passes 0..11 all reject word_count > 64; jump straight to general.
   const size_t start_idx = (word_count > 64u) ? 12u : 0u;
   for (size_t i = start_idx; i < sizeof(kPasses) / sizeof(kPasses[0]); ++i) {
@@ -153,10 +158,12 @@ HexStatus try_specialized_arm64_passes(
       g_last_linemap = lm;
       g_last_linemap_count = lm_cnt;
       g_last_loss_flags = hex::decompiler::passes::get_general_loss_flags();
+      g_last_decomp_tier = static_cast<int32_t>(HEX_DECOMP_TIER_PASS_BASE) + static_cast<int32_t>(i);
       maybe_apply_user_ctx_to_arm64_output();
       return HEX_OK;
     }
   }
+  g_last_decomp_tier = HEX_DECOMP_TIER_NONE;
   return HEX_ERR_UNSUPPORTED;
 }
 #endif
@@ -168,6 +175,7 @@ void clear_last_output() {
   g_last_linemap_count = 0u;
   g_last_loss_flags = HEX_DECOMP_LOSS_NONE;
   g_last_user_ctx_applied = false;
+  g_last_decomp_tier = HEX_DECOMP_TIER_NONE;
 #if defined(HEX_HAS_DECOMP_PASSES)
   hex::decompiler::passes::reset_general_loss_flags();
 #endif
@@ -1224,6 +1232,7 @@ HexStatus hex_engine_decompile_arm64(
   g_last_text_len = hex_decomp_get_text_len();
   g_last_linemap = hex_decomp_get_linemap_ptr();
   g_last_linemap_count = hex_decomp_get_linemap_count();
+  g_last_decomp_tier = HEX_DECOMP_TIER_T0_RESIDENT_IR;
   maybe_apply_user_ctx_to_arm64_output();
   return HEX_OK;
 }
@@ -1256,6 +1265,11 @@ uint32_t hex_engine_decompile_get_linemap_count(void) {
 HEX_WASM_EXPORT("hex_engine_decompile_get_loss_flags")
 uint32_t hex_engine_decompile_get_loss_flags(void) {
   return g_last_loss_flags;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_last_tier")
+int32_t hex_engine_decompile_last_tier(void) {
+  return g_last_decomp_tier;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_set_rodata_slice")
