@@ -21,7 +21,7 @@ import { clearBriefCache } from './arm64.js';
 import { clearAnalysisCache, analyzeFunctionCached, supportsArm64SemanticAnalysis } from './analyze.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from './analysis/function-end-proof.js';
 import { buildOverlay } from './narrate.js';
-import { buildObjcRuntimeModel, buildObjcRuntimeIndex } from './objc.js';
+import { buildObjcRuntimeModel, buildObjcRuntimeIndex, filterSharedImpNames } from './objc.js';
 import { buildSwiftMetadataModel, buildSwiftRuntimeIndex, resolveSwiftDispatch } from './swift.js';
 import { rankApplicationFunctions } from './recognition/classifier.js';
 import { KnowledgeDB } from './knowledge/index.js';
@@ -3567,13 +3567,23 @@ export class App {
     this.objcBusyEpoch = epoch;
     const producerController = new AbortController();
     const producerState = { controller:producerController, waiters:0, settled:false, promise:null };
-    const producerOptions = { ...opts, signal:producerController.signal };
+    const producerOptions = { ...opts, signal: producerController.signal, requireFunctionStartProof: true, strictSelectorArity: true };
     producerState.promise = (async () => {
+      const activeRequests = new Set();
+      const onProducerAbort = () => {
+        for (const req of activeRequests) {
+          try { req?.cancel?.(); } catch { /* ignore */ }
+        }
+        activeRequests.clear();
+      };
+      producerController.signal.addEventListener('abort', onProducerAbort, { once: true });
       const read = async (addr, len) => {
         if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
-        const request = this.backend.readAt(addr, len, false, { priority:producerOptions.priority === 'background' ? 'background' : 'current' });
-        const onAbort = () => request.cancel?.();
-        producerController.signal.addEventListener('abort', onAbort, { once:true });
+        const request = this.backend.readAt(addr, len, false, {
+          priority: producerOptions.priority === 'background' ? 'background' : 'current',
+          readAhead: true,
+        });
+        activeRequests.add(request);
         try {
           const r = await request;
           if (producerController.signal.aborted) throw appProducerAbortError(producerController.signal, 'Objective-C metadata read aborted');
@@ -3582,7 +3592,7 @@ export class App {
           if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
           return null;
         } finally {
-          producerController.signal.removeEventListener('abort', onAbort);
+          activeRequests.delete(request);
         }
       };
       try {
@@ -3592,7 +3602,7 @@ export class App {
         const executableRanges=regions.filter((r)=>r?.exec===true&&r.size>0n).map((r)=>({vmAddr:r.vmAddr,size:r.size}));
         const architecture=sl?.name||sl?.info?.arch||sl?.info?.architecture||null;
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
-        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, producerOptions);
+        const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
         if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
         if (producerController.signal.aborted || epoch !== this.backend.gen || this.store.get('sliceIndex') !== slice) return this.fields;
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
@@ -3603,7 +3613,8 @@ export class App {
           if (!this.symbols || this.symbols === EMPTY_INDEX) {
             this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });
           }
-          const added = this.symbols.addNames(model.names, { source: 'objc-runtime', confidence: 1, confirmed: true });
+          const uniqueNames = filterSharedImpNames(model.names);
+          const added = this.symbols.addNames(uniqueNames, { source: 'objc-runtime', confidence: 1, confirmed: true });
           this.symbols.addFunctions(model.names.map((n) => n.addr), { source: 'objc-runtime', confidence: 1, confirmed: true });
           this.viewer.setSymbols(this.symbols);
           this.syncSymbolsStore();
@@ -3621,7 +3632,11 @@ export class App {
         if (producerController.signal.aborted || error?.name === 'AbortError') throw error;
         /* fail-soft on partial Apple metadata */
       }
-      finally { if (this.objcBusyEpoch === epoch) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; } }
+      finally {
+        producerController.signal.removeEventListener('abort', onProducerAbort);
+        activeRequests.clear();
+        if (this.objcBusyEpoch === epoch) { this.objcBusy=null; this.objcBusyEpoch=-1; this.objcBusyState=null; }
+      }
       return epoch === this.backend.gen ? this.fields : EMPTY_FIELDS;
     })();
     producerState.promise = producerState.promise.finally(() => { producerState.settled = true; });
